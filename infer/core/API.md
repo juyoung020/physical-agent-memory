@@ -1,4 +1,4 @@
-# pam-infer core — 고정 API (v2.5, 2026-11-24)
+# pam-infer core — 고정 API (v2.6, 2026-11-24)
 
 PAM 의 신경망 추론 바탕. 모델(PE-Core · DINOv3 · SAM 3 · DA3 여러 시점 · SAM 3D)은 safetensors 를 직접 읽어 **직접 짠 CUDA 커널**로만 돈다
 (텐서 코어 GEMM, flash 식 주의, 퓨즈드 LN · RoPE · 활성). 언어는 C++17 · CUDA 12.8(sm_120). 파이썬 · TensorRT · cuBLAS 없음.
@@ -173,6 +173,7 @@ void pam_free_mesh(pam_mesh*);
 
 ## 8. 규칙
 
+- v2.6(2026-11-24): 할당 실패(OOM)는 그 호출만 -1(오류 지우고 커널 안 돎), sticky CUDA 오류 뒤에는 모든 호출 -10 · `pam_device_ok()` = 0(부르는 쪽 감시자가 프로세스를 다시 띄움).
 - v2.5(2026-11-24): 프로세스 풀 상한은 `pam_open` 마다 가장 큰 값으로(줄이지 않음), `memory_limit()`. `pam_depth_config`(스트리밍 깊이의 새 키프레임 기준 · 시점 고르기) 와 `Model::depth_config` 추가.
 - v2.4(2026-11-24): `pam_depth_step` · `pam_depth_step_frame` · `pam_depth_reset`(스트리밍 깊이) 와 `Model::depth_step` · `depth_step_frame` · `depth_reset` 추가.
 - v2.3(2026-11-24): `pam_object_mesh` 에 깊이(`depth`, 미터) 인자, `pam_mesh.face_label`(관측/추정 면) 추가. `Model::object_mesh` 도 같게.

@@ -1,5 +1,6 @@
 // C ABI: kind → 등록된 모델. 예외는 경계에서 잡아 문자열로
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -38,13 +39,29 @@ bool register_model(const std::string& kind, Factory f) {
 }
 }  // namespace pam
 
+// 장치 문맥이 망가졌는지(illegal address 같은 sticky 오류): 한 번 망가지면 프로세스의 모든 CUDA 호출이 실패하므로
+// 더 부르지 않고 -10 을 돌려줌. 부르는 쪽(감시자)은 pam_device_ok() 로 보고 프로세스를 다시 띄운다
+static std::atomic<int> g_dead{0};
+static bool sticky(cudaError_t e) {
+  return e == cudaErrorIllegalAddress || e == cudaErrorLaunchFailure || e == cudaErrorIllegalInstruction || e == cudaErrorMisalignedAddress ||
+         e == cudaErrorHardwareStackError || e == cudaErrorInvalidPc || e == cudaErrorAssert || e == cudaErrorECCUncorrectable;
+}
 template <class F>
 static int guard(pam_model* m, F f) {
+  if (g_dead.load()) {
+    if (m) m->err = "CUDA context is broken (sticky error); restart the process";
+    return -10;
+  }
   try {
-    return f();
-  } catch (const std::exception& e) {
-    if (m) m->err = e.what();
-    return -1;
+    const int r = f();
+    const cudaError_t e = cudaPeekAtLastError();
+    if (sticky(e)) g_dead = 1;
+    return r;
+  } catch (const std::exception& ex) {
+    if (m) m->err = ex.what();
+    const cudaError_t e = cudaGetLastError();
+    if (sticky(e) || sticky(cudaStreamQuery(nullptr))) g_dead = 1;
+    return g_dead.load() ? -10 : -1;
   }
 }
 
@@ -152,6 +169,7 @@ int pam_depth_reset(pam_model* m) {
 int pam_depth_config(pam_model* m, const pam_depth_stream_opts* o) {
   return guard(m, [&] { return m->m->depth_config(o); });
 }
+int pam_device_ok(void) { return g_dead.load() ? 0 : 1; }
 int pam_last_prof(pam_model* m, pam_prof* o) {
   if (!m || !o) return -1;
   auto& r = m->m->last_prof;

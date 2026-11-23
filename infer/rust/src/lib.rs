@@ -76,6 +76,7 @@ pub struct DepthStreamOpts {
 }
 
 unsafe extern "C" {
+    fn pam_device_ok() -> c_int;
     fn pam_depth_step(m: *mut RawModel, rgb: *const u8, w: c_int, h: c_int, k: *const f32, t_wc: *const f32, kv: c_int, d: *mut f32, c: *mut f32, info: *mut DepthStepInfo) -> c_int;
     fn pam_depth_reset(m: *mut RawModel) -> c_int;
     fn pam_depth_config(m: *mut RawModel, o: *const DepthStreamOpts) -> c_int;
@@ -239,4 +240,9 @@ impl Drop for Model {
     fn drop(&mut self) {
         unsafe { pam_close(self.m) };
     }
+}
+
+/// 장치 문맥이 멀쩡한지(sticky CUDA 오류 뒤에는 false: 프로세스를 다시 띄워야 함)
+pub fn device_ok() -> bool {
+    unsafe { pam_device_ok() != 0 }
 }

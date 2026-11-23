@@ -94,7 +94,13 @@ Tensor Tensor::empty(Shape s, DType t, Stream& st) {
   const size_t b = x.bytes();
   PAM_CHECK(g_used + b <= g_limit, "GPU memory limit %zu MB reached (in use %zu MB, asked %zu MB)", size_t(g_limit) >> 20,
             size_t(g_used) >> 20, b >> 20);
-  if (b) PAM_CUDA(cudaMallocAsync(&x.p_, b, x.s_));
+  if (b) {
+    const cudaError_t e = cudaMallocAsync(&x.p_, b, x.s_);
+    if (e != cudaSuccess) {
+      cudaGetLastError();  // 할당 실패는 sticky 가 아님: 지우고 이 작업만 실패로(뒤 커널은 돌지 않음)
+      PAM_CHECK(false, "cudaMallocAsync %zu MB: %s", b >> 20, cudaGetErrorString(e));
+    }
+  }
   g_used += b;
   x.owned_ = true;
   return x;
