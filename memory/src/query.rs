@@ -176,16 +176,23 @@ pub fn query(m: &Memory, q: &str, t: f64, enc: Encode, vocab: &[(String, Arc<Vec
                 State::Moved => {}
             }
             let rest = if o.state == State::Moved { 1.0 } else { 1.0 - c };
+            // 마지막으로 본 자리가 자주 있던 곳들의 마지막 방문보다 새로우면(옮긴 뒤 새 자리에서 봤음) 그 자리가 지금 자리
+            let habits = o.habits();
+            let newer = habits.iter().all(|h| o.last_seen >= h.last + 1.0 || ((h.x - o.pos[0]).powi(2) + (h.y - o.pos[1]).powi(2)).sqrt() < 0.04);
+            if o.state == State::Moved && newer {
+                places.push((c.max(0.3), "last_seen", [o.pos[0], o.pos[1]], o.yaw));
+            }
             // 자주 있던 곳은 그 물체가 옮겨졌거나 가려졌을 때만, 그 물체의 마지막 관측 기준으로 하루마다 감쇠
             let use_habits = matches!(o.state, State::Moved | State::Occluded);
-            for h in o.habits().into_iter().filter(|_| use_habits) {
-                let same_place = ((h.x - o.pos[0]).powi(2) + (h.y - o.pos[1]).powi(2)).sqrt() < 0.04 && o.state != State::Moved;
-                let w = (-(o.last_seen - h.last).max(0.0) / 86400.0).exp();
+            for h in habits.into_iter().filter(|_| use_habits) {
+                let same_place = ((h.x - o.pos[0]).powi(2) + (h.y - o.pos[1]).powi(2)).sqrt() < 0.04 && (o.state != State::Moved || newer);
+                // 마지막 관측보다 오래된 자주 있던 곳은 약하게
+                let w = (-(o.last_seen - h.last).max(0.0) / 86400.0).exp() * if newer { 0.3 } else { 1.0 };
                 if !same_place && h.share >= 0.05 {
                     places.push((rest * h.share * w, "habitual", [h.x, h.y], o.yaw));
                 }
             }
-            if o.state == State::Moved {
+            if o.state == State::Moved && !newer {
                 // 옮겨짐(꺼질 때 쥐고 있던 것 포함): 마지막 자리도 후보로(확신도 절반)
                 places.push(((0.5 * c).max(0.05), "last_seen_moved", [o.pos[0], o.pos[1]], o.yaw));
             }
