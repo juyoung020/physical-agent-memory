@@ -1,6 +1,8 @@
 // pam-infer core 직접 연산: 텐서 코어 GEMM(WMMA), flash 식 주의, 퓨즈드 LN · RoPE, 조각 묻기 등
 #include <mma.h>
 
+#include <cstdlib>
+
 #include "pam/ops.hpp"
 #include "pam/safetensors.hpp"
 
@@ -220,6 +222,121 @@ __global__ void k_gather(const __half* x, const int* idx, __half* y, int dim) {
   const int r = blockIdx.x;
   for (int i = threadIdx.x; i < dim; i += blockDim.x) y[int64_t(r) * dim + i] = x[int64_t(idx[r]) * dim + i];
 }
+
+// 텐서 코어 flash 주의(D = 64 · 128): 블록 = 질의 64 개(워프 4 개 × 16), 키 · 값 64 개씩. S = Q·Kᵀ 와 P·V 는 WMMA, softmax 는 F32 온라인
+template <int D>
+__global__ void __launch_bounds__(128) k_attn_tc(const __half* __restrict__ q, Strides sq, const __half* __restrict__ k, Strides sk,
+                                                 const __half* __restrict__ v, Strides sv, __half* o, Strides so, int H, int Nq, int Nk, float scale,
+                                                 const float* __restrict__ bias) {
+  constexpr int T = 64, LD = D + 8, LS = T + 4, LP = T + 8;
+  extern __shared__ __align__(32) unsigned char smem[];
+  __half* Qs = reinterpret_cast<__half*>(smem);                 // [64][LD]
+  __half* Ks = Qs + T * LD;                                     // [64][LD]
+  __half* Vs = Ks + T * LD;                                     // [64][LD]
+  float* Ss = reinterpret_cast<float*>(Vs + T * LD);            // [4][16][LS]
+  __half* Ps = reinterpret_cast<__half*>(Ss + 4 * 16 * LS);     // [4][16][LP]
+  float* Os = reinterpret_cast<float*>(Ps + 4 * 16 * LP);       // [4][16][D+4]
+  float* Ms = Os + 4 * 16 * (D + 4);                            // [4][16] 행 최대
+  float* Ls = Ms + 64;                                          // [4][16] 행 합
+  const int bh = blockIdx.y, b = bh / H, h = bh % H, q0 = blockIdx.x * T;
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  // Q 타일 읽기(범위 밖은 0)
+  for (int e = tid; e < T * D / 8; e += 128) {
+    const int r = e / (D / 8), c = (e % (D / 8)) * 8;
+    uint4 val = make_uint4(0, 0, 0, 0);
+    if (q0 + r < Nq) val = *reinterpret_cast<const uint4*>(q + b * sq.b + h * sq.h + int64_t(q0 + r) * sq.n + c);
+    *reinterpret_cast<uint4*>(&Qs[r * LD + c]) = val;
+  }
+  float* Sw = Ss + warp * 16 * LS;
+  __half* Pw = Ps + warp * 16 * LP;
+  float* Ow = Os + warp * 16 * (D + 4);
+  for (int i = lane; i < 16 * (D + 4); i += 32) Ow[i] = 0.f;
+  if (lane < 16) {
+    Ms[warp * 16 + lane] = -1e30f;
+    Ls[warp * 16 + lane] = 0.f;
+  }
+  for (int j0 = 0; j0 < Nk; j0 += T) {
+    __syncthreads();
+    for (int e = tid; e < T * D / 8; e += 128) {
+      const int r = e / (D / 8), c = (e % (D / 8)) * 8;
+      uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+      if (j0 + r < Nk) {
+        kv = *reinterpret_cast<const uint4*>(k + b * sk.b + h * sk.h + int64_t(j0 + r) * sk.n + c);
+        vv = *reinterpret_cast<const uint4*>(v + b * sv.b + h * sv.h + int64_t(j0 + r) * sv.n + c);
+      }
+      *reinterpret_cast<uint4*>(&Ks[r * LD + c]) = kv;
+      *reinterpret_cast<uint4*>(&Vs[r * LD + c]) = vv;
+    }
+    __syncthreads();
+    // S(16×64) = Q_w(16×D) · Kᵀ
+    for (int nt = 0; nt < T / 16; ++nt) {
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+      wmma::fill_fragment(acc, 0.f);
+      for (int kk = 0; kk < D; kk += 16) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+        wmma::load_matrix_sync(fa, &Qs[(warp * 16) * LD + kk], LD);
+        wmma::load_matrix_sync(fb, &Ks[(nt * 16) * LD + kk], LD);
+        wmma::mma_sync(acc, fa, fb, acc);
+      }
+      wmma::store_matrix_sync(&Sw[nt * 16], acc, LS, wmma::mem_row_major);
+    }
+    __syncwarp();
+    // 온라인 softmax: 행 16 개, 행마다 레인 2 개(각 32 열)
+    {
+      const int r = lane / 2, half = lane % 2, qi = q0 + warp * 16 + r;
+      float mx = -1e30f;
+      for (int c = half * 32; c < half * 32 + 32; ++c) {
+        float sv_ = Sw[r * LS + c] * scale;
+        if (j0 + c >= Nk) sv_ = -1e30f;
+        else if (bias && qi < Nq) sv_ += bias[(int64_t(h) * Nq + qi) * Nk + j0 + c];
+        Sw[r * LS + c] = sv_;
+        mx = fmaxf(mx, sv_);
+      }
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
+      const float mold = Ms[warp * 16 + r], mnew = fmaxf(mold, mx);
+      float sum = 0.f;
+      for (int c = half * 32; c < half * 32 + 32; ++c) {
+        const float p = __expf(Sw[r * LS + c] - mnew);
+        Pw[r * LP + c] = __float2half(p);
+        sum += p;
+      }
+      sum += __shfl_xor_sync(0xffffffff, sum, 1);
+      const float corr = __expf(mold - mnew);
+      for (int d = half; d < D; d += 2) Ow[r * (D + 4) + d] *= corr;
+      __syncwarp();
+      if (half == 0) {
+        Ms[warp * 16 + r] = mnew;
+        Ls[warp * 16 + r] = Ls[warp * 16 + r] * corr + sum;
+      }
+    }
+    __syncwarp();
+    // O += P(16×64) · V(64×D)
+    for (int dt = 0; dt < D / 16; ++dt) {
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+      wmma::load_matrix_sync(acc, &Ow[dt * 16], D + 4, wmma::mem_row_major);
+      for (int kk = 0; kk < T; kk += 16) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb;
+        wmma::load_matrix_sync(fa, &Pw[kk], LP);
+        wmma::load_matrix_sync(fb, &Vs[kk * LD + dt * 16], LD);
+        wmma::mma_sync(acc, fa, fb, acc);
+      }
+      wmma::store_matrix_sync(&Ow[dt * 16], acc, D + 4, wmma::mem_row_major);
+    }
+    __syncwarp();
+  }
+  // 나눠 쓰기
+  for (int e = lane; e < 16 * D; e += 32) {
+    const int r = e / D, d = e % D, qi = q0 + warp * 16 + r;
+    if (qi < Nq) o[b * so.b + h * so.h + int64_t(qi) * so.n + d] = __float2half(Ow[r * (D + 4) + d] / Ls[warp * 16 + r]);
+  }
+}
+template <int D>
+size_t attn_tc_smem() {
+  constexpr int T = 64, LD = D + 8, LS = T + 4, LP = T + 8;
+  return size_t(3) * T * LD * 2 + size_t(4) * 16 * LS * 4 + size_t(4) * 16 * LP * 2 + size_t(4) * 16 * (D + 4) * 4 + 128 * 4;
+}
 inline int nb(int64_t n) { return int((n + 255) / 256); }
 }  // namespace
 
@@ -240,6 +357,22 @@ void gemm_ls(const __half* A, int lda, const __half* W, const float* bias, const
 void attention_strided(const __half* q, Strides sq, const __half* k, Strides sk, const __half* v, Strides sv, __half* o, Strides so, int B, int H,
                        int Nq, int Nk, int D, float scale, const float* bias, cudaStream_t s) {
   dim3 g((Nq + 63) / 64, B * H);
+  // 텐서 코어판: D 64 · 128, 간격이 8 원소 단위(uint4 읽기)일 때
+  // D 128 은 공유 메모리가 99 KB(블록 상한)를 넘어 스칼라판으로
+  const bool tc_ok = D == 64 && Nq >= 16 && sq.n % 8 == 0 && sk.n % 8 == 0 && sv.n % 8 == 0 && getenv("PAM_ATTN_SCALAR") == nullptr;
+  if (tc_ok) {
+    if (D == 64) {
+      static bool once = (cudaFuncSetAttribute(k_attn_tc<64>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(attn_tc_smem<64>())), true);
+      (void)once;
+      k_attn_tc<64><<<g, 128, attn_tc_smem<64>(), s>>>(q, sq, k, sk, v, sv, o, so, H, Nq, Nk, scale, bias);
+    } else {
+      static bool once = (cudaFuncSetAttribute(k_attn_tc<128>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(attn_tc_smem<128>())), true);
+      (void)once;
+      k_attn_tc<128><<<g, 128, attn_tc_smem<128>(), s>>>(q, sq, k, sk, v, sv, o, so, H, Nq, Nk, scale, bias);
+    }
+    prof().launch();
+    return;
+  }
   switch (D) {
     case 16: k_attn<16><<<g, 64, 0, s>>>(q, sq, k, sk, v, sv, o, so, H, Nq, Nk, scale, bias); break;
     case 32: k_attn<32><<<g, 64, 0, s>>>(q, sq, k, sk, v, sv, o, so, H, Nq, Nk, scale, bias); break;

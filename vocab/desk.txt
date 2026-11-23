@@ -1,87 +1,87 @@
-# 책상 물체 이름 표(한 줄에 하나, "이름: 설명; 설명"). skmem encode-vocab vocab/desk.txt vocab/desk.voc
-eraser: a white rubber eraser block; a rectangular white eraser
-pencil
-pen
-marker
-highlighter
-ruler
-scissors
-tape: a roll of adhesive tape; a roll of clear tape
-masking tape
-glue stick
-stapler
-paper clip
-binder clip
-sticky notes
-notebook
-paper: a sheet of white paper
-book
-envelope
-card
-magnifier: a magnifying glass on a stand; a helping hands magnifier with clips
-lamp
-screwdriver
-pliers
-tweezers
-wire cutter
-soldering iron
-solder
-multimeter
-battery
-cable: an electric cable; a usb cable
-wire: a thin electric wire
-connector
-circuit board: a printed circuit board; a green electronics board
-breadboard
-servo motor
-motor
-screw
-nut
-bolt
-spring
-zip tie
-cup: a coffee mug
-bottle
-can
-glass
-bowl
-plate
-spoon
-phone: a smartphone
-remote control
-mouse: a computer mouse
-keyboard: a computer keyboard
-laptop computer
-monitor
-headphones
-charger
-power bank
-usb stick
-sd card
-camera
-box: a small cardboard box
-plastic bag: a clear plastic zip bag
-bag
-case
-container: a small plastic container
-toy
-ball
-block: a toy building block
-cube: a small cube
-dice
-coin
-key
-wallet
-watch
-glasses
-tissue
-towel
-sponge
-cloth
-brush
-knife
-toothbrush
-clamp
-hand
-robot gripper: a robot arm gripper jaw
-desk mat: a black desk mat
+# 책상 물체 이름 표(한 줄에 하나, "이름|별칭,별칭: 설명; 설명"). 별칭(한국어 등)은 질의 글자로 맞춰 영어 이름으로 바꿈(PE-Core 글 인코더는 영어). pam encode-vocab vocab/desk.txt vocab/desk.voc
+eraser|지우개: a white rubber eraser block; a rectangular white eraser
+pencil|연필
+pen|펜,볼펜
+marker|마커,매직
+highlighter|형광펜
+ruler|자
+scissors|가위
+tape|테이프: a roll of adhesive tape; a roll of clear tape
+masking tape|마스킹 테이프
+glue stick|풀,딱풀
+stapler|스테이플러,호치키스
+paper clip|클립
+binder clip|집게,바인더 클립
+sticky notes|포스트잇,메모지
+notebook|공책,노트
+paper|종이: a sheet of white paper
+book|책
+envelope|봉투
+card|카드
+magnifier|돋보기: a magnifying glass on a stand; a helping hands magnifier with clips
+lamp|스탠드,전등
+screwdriver|드라이버
+pliers|펜치
+tweezers|핀셋
+wire cutter|니퍼
+soldering iron|인두
+solder|납
+multimeter|멀티미터
+battery|배터리,건전지
+cable|케이블,선: an electric cable; a usb cable
+wire|전선: a thin electric wire
+connector|커넥터
+circuit board|회로기판,기판: a printed circuit board; a green electronics board
+breadboard|브레드보드
+servo motor|서보모터
+motor|모터
+screw|나사
+nut|너트
+bolt|볼트
+spring|스프링
+zip tie|케이블 타이
+cup|컵,머그: a coffee mug
+bottle|병,물병
+can|캔
+glass|유리컵
+bowl|그릇
+plate|접시
+spoon|숟가락
+phone|휴대폰,핸드폰: a smartphone
+remote control|리모컨
+mouse|마우스: a computer mouse
+keyboard|키보드: a computer keyboard
+laptop computer|노트북
+monitor|모니터
+headphones|헤드폰
+charger|충전기
+power bank|보조배터리
+usb stick|USB,유에스비
+sd card|SD카드
+camera|카메라
+box|상자,박스: a small cardboard box
+plastic bag|비닐봉지,지퍼백: a clear plastic zip bag
+bag|가방
+case|케이스
+container|통,용기: a small plastic container
+toy|장난감
+ball|공
+block|블록: a toy building block
+cube|큐브: a small cube
+dice|주사위
+coin|동전
+key|열쇠
+wallet|지갑
+watch|시계
+glasses|안경
+tissue|휴지,티슈
+towel|수건
+sponge|스펀지
+cloth|천,걸레
+brush|솔,붓
+knife|칼
+toothbrush|칫솔
+clamp|클램프
+hand|손
+robot gripper|집게 손,그리퍼: a robot arm gripper jaw
+desk mat|책상 매트: a black desk mat

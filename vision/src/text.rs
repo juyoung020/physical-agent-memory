@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 
 pub struct TextEnc {
     m: Arc<Mutex<pam_infer::Model>>,
+    /// 별칭(소문자) → 영어 이름, 긴 별칭 먼저(PE-Core 글 인코더는 영어라 한국어 질의를 글자로 바꿈)
+    aliases: Mutex<Vec<(String, String)>>,
     tok: tokenizers::Tokenizer,
     cache: Mutex<HashMap<String, Arc<Vec<f32>>>>,
 }
@@ -15,12 +17,39 @@ impl TextEnc {
     /// `dir` = PE-Core 폴더(tokenizer.json · open_clip_model.safetensors)
     pub fn load(dir: &Path, _threads: usize) -> Result<TextEnc, String> {
         let tok = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}"))?;
-        Ok(TextEnc { m: crate::pe::model(dir)?, tok, cache: Mutex::new(HashMap::new()) })
+        Ok(TextEnc { m: crate::pe::model(dir)?, tok, aliases: Mutex::new(vec![]), cache: Mutex::new(HashMap::new()) })
     }
 
-    /// 글 → 길이 1 벡터(소문자로, 결과는 기억해 둠)
+    /// 이름 목록 파일들(`이름|별칭,별칭: 설명`)에서 별칭을 읽음(desk.txt 의 물체 이름 + ko_en.txt 의 꾸밈말)
+    pub fn load_aliases(&self, lists: &[std::path::PathBuf]) -> usize {
+        let t: String = lists.iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect::<Vec<_>>().join("\n");
+        let mut v = vec![];
+        for l in t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let head = l.split(':').next().unwrap_or("");
+            if let Some((name, al)) = head.split_once('|') {
+                for a in al.split(',').map(str::trim).filter(|a| !a.is_empty()) {
+                    v.push((a.to_lowercase(), name.trim().to_string()));
+                }
+            }
+        }
+        v.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
+        let n = v.len();
+        *self.aliases.lock().unwrap() = v;
+        n
+    }
+    /// 질의의 별칭을 영어 이름으로(예 "지우개" → "eraser")
+    pub fn translate(&self, text: &str) -> String {
+        let mut t = text.trim().to_lowercase();
+        for (a, n) in self.aliases.lock().unwrap().iter() {
+            if t.contains(a.as_str()) {
+                t = t.replace(a.as_str(), n);
+            }
+        }
+        t
+    }
+    /// 글 → 길이 1 벡터(소문자로, 별칭은 영어 이름으로, 결과는 기억해 둠)
     pub fn encode(&self, text: &str) -> Result<Arc<Vec<f32>>, String> {
-        let key = text.trim().to_lowercase();
+        let key = self.translate(text);
         if let Some(v) = self.cache.lock().unwrap().get(&key) {
             return Ok(v.clone());
         }
@@ -89,8 +118,8 @@ impl Vocab {
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .map(|l| match l.split_once(':') {
-                Some((n, d)) => (n.trim(), d.split(';').map(str::trim).filter(|x| !x.is_empty()).collect()),
-                None => (l, vec![]),
+                Some((n, d)) => (n.split('|').next().unwrap_or(n).trim(), d.split(';').map(str::trim).filter(|x| !x.is_empty()).collect()),
+                None => (l.split('|').next().unwrap_or(l).trim(), vec![]),
             })
             .collect();
         let mean = |texts: &[String]| -> Result<Vec<f32>, String> {

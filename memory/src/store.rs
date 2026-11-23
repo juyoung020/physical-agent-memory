@@ -247,6 +247,13 @@ pub fn save(m: &mut Memory, dir: &Path, t: f64) -> std::io::Result<usize> {
                 write_atomic(&p, &b)?;
                 n += 1;
             }
+            if !o.dino.is_empty() {
+                let bd: Vec<u8> = o.dino.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let pd = dir.join(format!("emb/O{}_dino.bin", o.id));
+                if std::fs::read(&pd).ok().as_deref() != Some(&bd[..]) {
+                    write_atomic(&pd, &bd)?;
+                }
+            }
         }
         let j = serde_json::to_vec_pretty(&objects_json(m, t))?;
         write_atomic(&dir.join("objects.json"), &j)?;
@@ -278,6 +285,9 @@ pub fn load(m: &mut Memory, dir: &Path) -> Result<usize, String> {
             let mut it = f.chunks(crate::DIM).map(|c| c.to_vec());
             o.emb = it.next().unwrap_or_default();
             o.exemplars = it.collect();
+        }
+        if let Ok(b) = std::fs::read(dir.join(format!("emb/O{}_dino.bin", o.id))) {
+            o.dino = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         }
         m.objects.push(o);
     }

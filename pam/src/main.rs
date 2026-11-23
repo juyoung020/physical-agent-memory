@@ -204,7 +204,10 @@ fn load_models(a: &Args) -> (pipe::Perception, Option<Arc<vision::text::TextEnc>
     // 사진 · 글 벡터: PE-Core L14-336(pam-infer 직접 CUDA, 모델 하나를 함께 씀)
     let pe_dir = a.models.join("pe-core-l14-336");
     let emb = vision::embed::Embed::new(&pe_dir).unwrap_or_else(|e| panic!("pe-core: {e}"));
-    let text = vision::text::TextEnc::load(&pe_dir, 4).ok().map(Arc::new);
+    let text = vision::text::TextEnc::load(&pe_dir, 4).ok().map(|t| {
+        t.load_aliases(&[a.vocab.with_extension("txt"), a.vocab.with_file_name("ko_en.txt")]);
+        Arc::new(t)
+    });
     if !a.vocab.exists() {
         let list = a.vocab.with_extension("txt");
         let enc = text.as_ref().expect("이름 표를 만들려면 글 인코더가 필요");
@@ -228,8 +231,10 @@ fn load_models(a: &Args) -> (pipe::Perception, Option<Arc<vision::text::TextEnc>
             Some(mo)
         }
     };
+    let dino = vision::dino::Dino::new(&a.models.join("dinov3-vitb16")).map_err(|e| eprintln!("dinov3: {e} (재식별은 PE 만)")).ok();
+    let eq = embedq::Worker::start(emb, dino, vocab);
     let per = pipe::Perception {
-        seg, emb, vocab, depth: Box::new(kin::DeskPlane { desk_z: kin::DESK_Z }), mono, depth_ms: 0.0, plane_h: 0.006,
+        seg, eq, depth: Box::new(kin::DeskPlane { desk_z: kin::DESK_Z }), mono, depth_ms: 0.0, plane_h: 0.006,
         pmap: Default::default(), obj_pts: Default::default(), obj_dirty: Default::default(), pmap_ms: 0.0, cur_path: None, keys: Default::default(), mvs_ms: 0.0, mvs_pts: 0,
     };
     (per, text, qv)
@@ -279,6 +284,7 @@ fn main() {
             let mut mem = Memory::new(robot, Params::default());
             memory::store::load(&mut mem, &a.mem).unwrap();
             let text = vision::text::TextEnc::load(&a.models.join("pe-core-l14-336"), 4).unwrap();
+            text.load_aliases(&[a.vocab.with_extension("txt"), a.vocab.with_file_name("ko_en.txt")]);
             let vocab = vision::text::Vocab::read(&a.vocab).unwrap();
             let qv: Vec<(String, Arc<Vec<f32>>)> = vocab.names.iter().cloned().zip(vocab.vecs.iter().cloned()).collect();
             let enc = |s: &str| text.encode(s).ok();

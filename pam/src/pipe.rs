@@ -2,13 +2,13 @@
 
 use memory::{Frame, Memory, Obs};
 use std::time::Instant;
-use vision::embed::{Embed, crop_box};
+use vision::embed::crop_box;
 use vision::seg::{Det, Seg};
 
 pub struct Perception {
     pub seg: Seg,
-    pub emb: Embed,
-    pub vocab: vision::text::Vocab,
+    /// 사진 벡터 · 개체 특징 비동기 일꾼(장면 고리 밖)
+    pub eq: crate::embedq::Worker,
     pub depth: Box<dyn kin::DepthSource>,
     /// 단안 깊이(선택, `--depth da2-small` 등): 장면마다 책상에 맞춰 depth 대신 씀
     pub mono: Option<crate::depth::Mono>,
@@ -236,32 +236,25 @@ impl Perception {
         tm.geom_ms = t2.elapsed().as_secs_f64() * 1e3;
         let t3 = Instant::now();
         let boxes: Vec<[usize; 4]> = kept.iter().map(|(k, _, _)| crop_box([dets[*k].x0, dets[*k].y0, dets[*k].x1, dets[*k].y1], w, h, 0.15)).collect();
-        // 물체 사진: 상자를 넓힌 정사각 영역, 마스크 밖은 회색(배경이 바뀌어도 같은 물체가 같은 벡터를 내게)
-        let ims: Vec<(Vec<u8>, usize, usize)> = kept
-            .iter()
-            .zip(&boxes)
-            .map(|((k, _, _), cb)| {
-                let d = &dets[*k];
-                let (cw, ch) = (cb[2] - cb[0], cb[3] - cb[1]);
-                let mut im = vec![128u8; cw * ch * 3];
-                for y in cb[1]..cb[3] {
-                    for x in cb[0]..cb[2] {
-                        if d.at(x, y) {
-                            let o = ((y - cb[1]) * cw + (x - cb[0])) * 3;
-                            im[o..o + 3].copy_from_slice(&rgb[(y * w + x) * 3..(y * w + x) * 3 + 3]);
-                        }
+        // 비동기 결과(지난 요청들)를 기억에 넣음: 사진 벡터 · 개체 특징 · 이름 투표
+        for r in self.eq.drain() {
+            mem.apply_embedding(r.id, &r.pe, &r.dino);
+            if let (Some((n, p)), Some(o)) = (r.name, mem.objects.iter_mut().find(|o| o.id == r.id)) {
+                if p >= 0.1 {
+                    *o.name_votes.entry(n).or_insert(0.0) += p;
+                    let tot: f32 = o.name_votes.values().sum();
+                    if let Some((bn, bv)) = o.name_votes.iter().max_by(|a, b| a.1.total_cmp(b.1)) {
+                        o.name = bn.clone();
+                        o.name_p = bv / tot.max(1e-6);
                     }
                 }
-                (im, cw, ch)
-            })
-            .collect();
-        let embs = self.emb.run_images(&ims)?;
+            }
+        }
         tm.embed_ms = t3.elapsed().as_secs_f64() * 1e3;
         let t4 = Instant::now();
         let obs: Vec<Obs> = kept
             .iter()
-            .zip(embs)
-            .map(|((k, fp, partial), e)| {
+            .map(|(k, fp, partial)| {
                 let d = &dets[*k];
                 Obs {
                     bbox: [d.x0, d.y0, d.x1, d.y1],
@@ -271,7 +264,8 @@ impl Perception {
                     len: fp.len,
                     wid: fp.wid,
                     partial: *partial,
-                    emb: e,
+                    emb: vec![],
+                    dino: vec![],
                     color: memory::geom::color_hist(&rgb, w, &d.mask, [d.x0, d.y0, d.x1, d.y1]),
                     ray: fp.ray,
                     off_center: fp.off_center,
@@ -295,20 +289,14 @@ impl Perception {
         let excluded = |u: f64, v: f64| ex.contains(u, v);
         let _ = held_dets;
         let frame = Frame { t, cam, intr, joints, grip: state[5], tcp, moving, obs, covered: &covered_any, excluded: &excluded };
-        let emb = &mut self.emb;
         let rgb_ref = &rgb;
         let mut recheck = |bb: &[usize; 4]| -> Option<Vec<f32>> {
-            // 투영 상자 밖은 회색(관측 사진과 같은 꼴)
-            let cb = crop_box(*bb, w, h, 0.15);
-            let (cw, ch) = (cb[2] - cb[0], cb[3] - cb[1]);
-            let mut im = vec![128u8; cw * ch * 3];
-            for y in bb[1].max(cb[1])..bb[3].min(cb[3]) {
-                for x in bb[0].max(cb[0])..bb[2].min(cb[2]) {
-                    let o = ((y - cb[1]) * cw + (x - cb[0])) * 3;
-                    im[o..o + 3].copy_from_slice(&rgb_ref[(y * w + x) * 3..(y * w + x) * 3 + 3]);
-                }
+            let (x0, y0, x1, y1) = (bb[0].min(w), bb[1].min(h), bb[2].min(w), bb[3].min(h));
+            if x1 <= x0 + 2 || y1 <= y0 + 2 {
+                return None;
             }
-            emb.run_images(&[(im, cw, ch)]).ok().and_then(|mut v| v.pop())
+            let m = vec![1u8; (x1 - x0) * (y1 - y0)];
+            Some(memory::geom::color_hist(rgb_ref, w, &m, [x0, y0, x1, y1]))
         };
         let before: Vec<(u32, Option<[f64; 5]>)> = mem.objects.iter().map(|o| (o.id, o.best_view.map(|b| b.0))).collect();
         let report = mem.observe(&frame, &mut recheck);
@@ -316,7 +304,11 @@ impl Perception {
         if !moving {
             let tp = Instant::now();
             let skip = |u: usize, v: usize| ex.contains(u as f64, v as f64);
-            self.pmap.integrate(&rgb, w, h, &cam, &intr, depth, &skip);
+            // 지도: 깊이 지도(책상에 맞춘 단안, 없으면 책상 평면) + 물체 마스크(책상 맞춤에서 물체 화소는 높이 그대로)
+            let obj = |u: usize, v: usize| kept.iter().any(|(k, _, _)| dets[*k].at(u, v));
+            let zmap = mono_src.as_ref().and_then(|m| m.a.as_ref()).map(|a| &a.z[..]);
+            let mf = crate::pointmap::MapFrame { rgb: &rgb, w, h, cam, intr, z: zmap, conf: None, skip: &skip, obj: Some(&obj) };
+            self.pmap.integrate(&mf);
             // 여러 자세 스테레오: 새 키 사진이면 이웃 둘과 높이 평면 훑기 → 실제 높이 점
             if self.keys.back().is_none_or(|k| kin::norm(kin::sub(k.cam.p, cam.p)) > 0.015) {
                 let tm = Instant::now();
@@ -362,20 +354,28 @@ impl Perception {
             }
             self.pmap_ms = tp.elapsed().as_secs_f64() * 1e3;
         }
-        // 이름: 관측 사진마다 이름 표에서 가장 닮은 이름의 몫(0.1 이상)을 그 물체 표에 더하고, 최다 득표를 이름으로(깜빡임 없이)
+        // 사진 벡터 요청: 짝지은 물체마다 새 물체이거나 더 좋은 사진(크기 · 가운데)이면, 마스크 밖 회색으로 잘라 일꾼에게
         for (j, id) in report.matched.iter().enumerate() {
-            let Some(id) = id else { continue };
-            let Some((n, p)) = self.vocab.look_name(&frame.obs[j].emb) else { continue };
-            if let Some(o) = mem.objects.iter_mut().find(|o| o.id == *id) {
-                if p >= 0.1 {
-                    *o.name_votes.entry(n).or_insert(0.0) += p;
-                    let tot: f32 = o.name_votes.values().sum();
-                    if let Some((bn, bv)) = o.name_votes.iter().max_by(|a, b| a.1.total_cmp(b.1)) {
-                        o.name = bn.clone();
-                        o.name_p = bv / tot.max(1e-6);
+            let (Some(id), Some((k, _, partial))) = (id, kept.get(j)) else { continue };
+            let d = &dets[*k];
+            let ob = &frame.obs[j];
+            let q = (d.area as f64).sqrt() * (1.0 - ob.off_center.min(1.0)) * if *partial { 0.3 } else { 1.0 };
+            let has = mem.objects.iter().find(|o| o.id == *id).is_some_and(|o| !o.emb.is_empty());
+            if !self.eq.wants(*id, has, q, t) {
+                continue;
+            }
+            let cb = boxes[j];
+            let (cw, ch) = (cb[2] - cb[0], cb[3] - cb[1]);
+            let mut im = vec![128u8; cw * ch * 3];
+            for y in cb[1]..cb[3] {
+                for x in cb[0]..cb[2] {
+                    if d.at(x, y) {
+                        let o = ((y - cb[1]) * cw + (x - cb[0])) * 3;
+                        im[o..o + 3].copy_from_slice(&rgb[(y * w + x) * 3..(y * w + x) * 3 + 3]);
                     }
                 }
             }
+            self.eq.submit(crate::embedq::Req { id: *id, quality: q, im: (im, cw, ch) }, t);
         }
         // 사진: 잘 본 자세가 이번 장면으로 바뀐 물체(또는 사진이 아직 없는 물체)
         for (j, id) in report.matched.iter().enumerate() {

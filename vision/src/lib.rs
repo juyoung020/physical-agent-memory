@@ -1,5 +1,6 @@
 //! 인식: PE-Core 사진 · 글 벡터(pam-infer, 직접 CUDA) · ObjectSAM 분할(SAM 3 가 올 때까지 ONNX Runtime, `--ep cpu|cuda`).
 
+pub mod dino;
 pub mod embed;
 pub mod pe;
 pub mod seg;

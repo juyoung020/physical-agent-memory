@@ -148,6 +148,9 @@ pub struct Object {
     pub emb: Vec<f32>,
     #[serde(skip)]
     pub exemplars: Vec<Vec<f32>>,
+    /// DINOv3 개체 특징(CLS 768, 길이 1, 이동 평균) — 같은 종류 안에서 개체 구분용. 파일 `emb/O<id>_dino.bin`
+    #[serde(skip)]
+    pub dino: Vec<f32>,
 }
 
 impl Object {
@@ -170,6 +173,10 @@ impl Object {
         (if self.confirmed { c.max(0.05) } else { c }) as f32
     }
     /// 사진 벡터 닮음: 평균과 대표 사진 중 가장 큰 코사인
+    /// DINOv3 특징 닮음(없으면 None)
+    pub fn dino_sim(&self, d: &[f32]) -> Option<f32> {
+        (!self.dino.is_empty() && self.dino.len() == d.len()).then(|| cos(&self.dino, d))
+    }
     pub fn look_sim(&self, e: &[f32]) -> f32 {
         let mut s = cos(&self.emb, e);
         for x in &self.exemplars {
@@ -256,6 +263,8 @@ pub struct Obs {
     /// 마스크가 화면 가장자리에 닿음(일부만 보임: 크기·자리는 덜 믿음)
     pub partial: bool,
     pub emb: Vec<f32>,
+    /// DINOv3 특징(빈 벡터 = 없음)
+    pub dino: Vec<f32>,
     pub color: Vec<f32>,
     /// 마스크 중심 광선(높이 추정용)
     pub ray: (V3, V3),
@@ -352,6 +361,13 @@ impl Memory {
             dl < 0.35 * o.size[0].max(ob.len) + 0.01 && dw < 0.35 * o.size[1].max(ob.wid) + 0.01
         };
         let near = self.p.near_m.max(0.4 * o.size[0].min(0.15));
+        // 사진 벡터 없는 관측(벡터는 따로 비동기로 계산): 같은 자리 · 색 · 크기로만
+        if ob.emb.is_empty() {
+            if d < near && col > 0.3 && size_ok {
+                return Some((2.0 + 0.5 * col - (d / near) as f32, false));
+            }
+            return None;
+        }
         if d < near && look >= self.p.local_cos && col > 0.25 {
             let s = 2.0 + look + 0.5 * col - (d / near) as f32;
             return Some((s, false));
@@ -359,7 +375,11 @@ impl Memory {
         // 자리가 다름: 옮겨졌다고 볼 근거(그 자리에서 없음 확인 · 놓음 · 30 초 넘게 못 봄)가 있고
         // 생김새(평균 벡터) · 색 · 크기가 모두 맞아야 같은 물체(옮겨짐). 대표 사진 최대값은 다른 물체와도 잘 맞아 쓰지 않음
         let may_move = o.state == State::Moved || self.now - o.last_seen > 30.0;
-        if may_move && cos(&o.emb, &ob.emb) >= self.p.reid_cos && col >= 0.5 && size_ok && o.confirmed && !ob.partial {
+        // 생김새: PE(종류 · 이름 쪽) 평균 코사인 ≥ reid_cos, 그리고 DINOv3(개체 쪽)가 있으면 ≥ 0.55 — 또는 DINOv3 가 아주 닮음(≥ 0.8) 이고 PE ≥ 0.78
+        let pe = cos(&o.emb, &ob.emb);
+        let dn = o.dino_sim(&ob.dino);
+        let looks = (pe >= self.p.reid_cos && dn.is_none_or(|d| d >= 0.55)) || (dn.is_some_and(|d| d >= 0.8) && pe >= 0.78);
+        if may_move && looks && col >= 0.5 && size_ok && o.confirmed && !ob.partial {
             let s = look + 0.5 * col - (d as f32).min(0.5);
             return Some((s, true));
         }
@@ -368,7 +388,8 @@ impl Memory {
 
     /// 장면 하나를 기억에 넣는다. `recheck_look` 은 화면 안에 있어야 하는데 짝이 없는 물체를 그 자리 사진으로 다시 보고
     /// 사진 벡터 코사인을 돌려준다(검출기가 놓친 경우를 안 보임으로 세지 않기 위해, 장면마다 몇 개만)
-    pub fn observe(&mut self, f: &Frame, recheck_look: &mut dyn FnMut(&[usize; 4]) -> Option<Vec<f32>>) -> FrameReport {
+    /// `recheck_color` 은 화면 안에 있어야 하는데 짝이 없는 물체 자리의 색 분포(RGB 4×4×4)를 돌려준다(검출기가 놓친 경우를 안 보임으로 세지 않기 위해)
+    pub fn observe(&mut self, f: &Frame, recheck_color: &mut dyn FnMut(&[usize; 4]) -> Option<Vec<f32>>) -> FrameReport {
         let t = f.t;
         self.now = t;
         let mut rep = FrameReport { matched: vec![None; f.obs.len()], ..Default::default() };
@@ -437,7 +458,8 @@ impl Memory {
                 last_cam: f.cam.p,
                 spread: 0.0,
                 emb: ob.emb.clone(),
-                exemplars: vec![ob.emb.clone()],
+                dino: ob.dino.clone(),
+                exemplars: if ob.emb.is_empty() { vec![] } else { vec![ob.emb.clone()] },
             };
             o.visits.push(Visit { t0: t, t1: t, x: ob.ctr[0], y: ob.ctr[1], yaw: ob.yaw, n: 1 });
             o.n_obs = 1;
@@ -505,8 +527,8 @@ impl Memory {
             if rechecks < 2 {
                 rechecks += 1;
                 rep.recheck.push((o.id, bb));
-                if let Some(e) = recheck_look(&bb) {
-                    if self.objects[i].look_sim(&e) >= self.p.local_cos + 0.1 {
+                if let Some(c) = recheck_color(&bb) {
+                    if hist_sim(&self.objects[i].color, &c) >= 0.65 {
                         // 거기 있음: 본 것으로(자리는 그대로)
                         let o = &mut self.objects[i];
                         o.last_seen = t;
@@ -593,7 +615,7 @@ impl Memory {
         o.conf = (o.conf + 0.25 * (1.0 - o.conf) + 0.05).min(1.0);
         o.state = State::Seen;
         // 사진 벡터: 평균(이동 평균) + 대표 사진(가장 닮은 것과 코사인 0.95 미만이면 더함, 8 장까지 — 넘치면 서로 가장 닮은 것을 뺌)
-        if o.emb.len() == ob.emb.len() {
+        if !ob.emb.is_empty() && o.emb.len() == ob.emb.len() {
             for (a, b) in o.emb.iter_mut().zip(&ob.emb) {
                 *a = 0.9 * *a + 0.1 * b;
             }
@@ -601,7 +623,7 @@ impl Memory {
             o.emb.iter_mut().for_each(|x| *x /= n);
         }
         let mx = o.exemplars.iter().map(|x| cos(x, &ob.emb)).fold(0.0, f32::max);
-        if mx < 0.95 {
+        if !ob.emb.is_empty() && mx < 0.95 {
             o.exemplars.push(ob.emb.clone());
             if o.exemplars.len() > 8 {
                 let mut worst = (0, -1.0f32);
@@ -612,6 +634,17 @@ impl Memory {
                     }
                 }
                 o.exemplars.remove(worst.0);
+            }
+        }
+        if !ob.dino.is_empty() {
+            if o.dino.len() != ob.dino.len() {
+                o.dino = ob.dino.clone();
+            } else {
+                for (a, b) in o.dino.iter_mut().zip(&ob.dino) {
+                    *a = 0.9 * *a + 0.1 * b;
+                }
+                let n = o.dino.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
+                o.dino.iter_mut().for_each(|x| *x /= n);
             }
         }
         for (a, b) in o.color.iter_mut().zip(&ob.color) {
@@ -717,7 +750,9 @@ impl Memory {
                     let same_place = d < 0.5 * oa.size[1].max(ob.size[1]) + 0.015 && cos(&oa.emb, &ob.emb) >= 0.74 && size_ok;
                     // 한 번도 함께 보인 적 없음(A 를 마지막으로 본 뒤에 B 가 처음 보임) + 생김새 · 색 · 크기 같음 → A 가 B 자리로 옮겨진 것
                     let col = hist_sim(&oa.color, &ob.color);
-                    let moved_here = oa.confirmed && ob.confirmed && ob.first_seen > oa.last_seen && cos(&oa.emb, &ob.emb) >= self.p.reid_cos && col >= 0.5 && size_ok;
+                    let dn = oa.dino_sim(&ob.dino);
+                    let moved_here = oa.confirmed && ob.confirmed && ob.first_seen > oa.last_seen && cos(&oa.emb, &ob.emb) >= self.p.reid_cos
+                        && dn.is_none_or(|d| d >= 0.55) && col >= 0.5 && size_ok;
                     if same_place || moved_here {
                         pair = Some((a, b, moved_here && !same_place));
                         break 'outer;
@@ -759,6 +794,41 @@ impl Memory {
             self.ev(t, a, if moved { "moved_here" } else { "merged" }, Some(format!("O{} 를 O{ida} 로 합침", ob.id)));
         }
         merged
+    }
+
+    /// 비동기로 계산한 사진 벡터(PE) · 개체 특징(DINOv3)을 물체에 넣음(처음이면 그대로, 아니면 이동 평균 + 대표 사진)
+    pub fn apply_embedding(&mut self, id: u32, pe: &[f32], dino: &[f32]) {
+        let Some(o) = self.objects.iter_mut().find(|o| o.id == id) else { return };
+        if !pe.is_empty() {
+            if o.emb.len() != pe.len() {
+                o.emb = pe.to_vec();
+            } else {
+                for (a, b) in o.emb.iter_mut().zip(pe) {
+                    *a = 0.7 * *a + 0.3 * b;
+                }
+                let n = o.emb.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
+                o.emb.iter_mut().for_each(|x| *x /= n);
+            }
+            let mx = o.exemplars.iter().map(|x| cos(x, pe)).fold(0.0, f32::max);
+            if mx < 0.95 {
+                o.exemplars.push(pe.to_vec());
+                if o.exemplars.len() > 8 {
+                    o.exemplars.remove(0);
+                }
+            }
+        }
+        if !dino.is_empty() {
+            if o.dino.len() != dino.len() {
+                o.dino = dino.to_vec();
+            } else {
+                for (a, b) in o.dino.iter_mut().zip(dino) {
+                    *a = 0.7 * *a + 0.3 * b;
+                }
+                let n = o.dino.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
+                o.dino.iter_mut().for_each(|x| *x /= n);
+            }
+        }
+        self.dirty = true;
     }
 
     /// 사람·에이전트가 이름을 붙임
