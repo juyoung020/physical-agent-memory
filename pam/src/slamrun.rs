@@ -272,8 +272,11 @@ impl SlamRun {
                 self.traj.pop_front();
             }
             // 자세 확신 게이트: 놓침 · 새 지도 뒤 5 장 넘게 이어 추적, SLAM↔FK ≤ 3 mm · 0.5°, 깊이 배율 믿음, 임시 위치 아님
-            let ok = self.since_reset > 5 && d_mm <= gate().0 && d_deg <= gate().1 && p.depth_ok && of.flags & slam::stream::PROVISIONAL == 0;
-            self.pose_ok = ok;
+            // 자세 확신(기억 · 물체 자리용): 자세만 봄 — 물체 발자국은 FK 광선 ∩ 책상 평면이라 깊이 배율과 무관.
+            // 지도에 넣기는 여기에 깊이 믿음(depth_ok)까지 더함
+            let pose_sure = self.since_reset > 5 && d_mm <= gate().0 && d_deg <= gate().1 && of.flags & slam::stream::PROVISIONAL == 0;
+            let ok = pose_sure && p.depth_ok;
+            self.pose_ok = pose_sure;
             if ok {
                 self.n_ok += 1;
                 // 사진 시각 → 지도에 넣을 자세가 나온 때(깊이 일꾼 + SLAM 큐 + 위치 루프)

@@ -348,6 +348,14 @@ pub fn main(args: &[String]) {
             let sh = shots(&robot, &recs, kin::CAM_LAG_S, 1);
             println!("{}", stereounit(&sh));
         }
+        Some("tcp") => {
+            // mapeval tcp <관절 5 개 rad, 쉼표>: PAM 운동학의 집게 TCP 위치(mm) · 카메라 위치 · 광축
+            let q5: Vec<f64> = args[1].split(',').map(|x| x.parse().unwrap()).collect();
+            let q = [q5[0], q5[1], q5[2], q5[3], q5[4], 0.0];
+            let t = robot.tcp(&q);
+            let c = robot.camera(&q);
+            println!("tcp_mm {:?} cam_mm {:?} fwd {:?}", t.p.map(|x| (x * 10000.0).round() / 10.0), c.p.map(|x| (x * 10000.0).round() / 10.0), kin::scale(kin::col(&c.r, 2), -1.0).map(|x| (x * 1000.0).round() / 1000.0));
+        }
         Some("foot") => {
             let pts = read_ply(&crate::home(&args[1]));
             let (x, y): (f64, f64) = (args[2].parse().unwrap(), args[3].parse().unwrap());
@@ -776,6 +784,8 @@ pub fn eraser(robot: &kin::Robot, eps: &[std::path::PathBuf], stereo: bool, bmin
     let excl = pipe::Excl::new(robot, &crate::home("~/skillarm/models/so101/assets"));
     let lag: f64 = std::env::var("PAM_LAG").ok().and_then(|s| s.parse().ok()).unwrap_or(kin::CAM_LAG_S);
     let (mut hs, mut ls, mut ws, mut st_pts) = (vec![], vec![], vec![], 0usize);
+    let mut cerr: Vec<(f64, f64, f64, f64, f64)> = vec![];
+    let ctr_r: f64 = std::env::var("PAM_CTR_R").ok().and_then(|s| s.parse().ok()).unwrap_or(0.05);
     for e in eps {
         let items = source::load(e, lag).unwrap_or_else(|x| panic!("{x}"));
         let Some((_, ctr, short, _)) = items.iter().find_map(|i| i.gt) else { continue };
@@ -823,6 +833,23 @@ pub fn eraser(robot: &kin::Robot, eps: &[std::path::PathBuf], stereo: bool, bmin
                 bl.push(b);
             }
         }
+        // 지도 위 지우개 자리(정답 둘레 5 cm 안, 책상 위 4–20 mm 점의 중앙값) ↔ 데모 정답 중심(잡은 자리): 위치 오차(mm)
+        {
+            let mut xs: Vec<f64> = vec![];
+            let mut ys: Vec<f64> = vec![];
+            for (p, _) in &pts {
+                let hz = p[2] as f64 - kin::DESK_Z;
+                if (0.004..0.020).contains(&hz) && (p[0] as f64 - ctr[0]).hypot(p[1] as f64 - ctr[1]) < ctr_r {
+                    xs.push(p[0] as f64);
+                    ys.push(p[1] as f64);
+                }
+            }
+            if xs.len() >= 50 {
+                let (mx, my) = (med(&mut xs), med(&mut ys));
+                let d = [mx - ctr[0], my - ctr[1]];
+                cerr.push((d[0].hypot(d[1]) * 1000.0, (d[0] * long[0] + d[1] * long[1]) * 1000.0, (d[0] * short[0] + d[1] * short[1]) * 1000.0, d[0] * 1000.0, d[1] * 1000.0));
+            }
+        }
         if al.len() >= 50 {
             al.sort_by(|x, y| x.total_cmp(y));
             bl.sort_by(|x, y| x.total_cmp(y));
@@ -833,7 +860,10 @@ pub fn eraser(robot: &kin::Robot, eps: &[std::path::PathBuf], stereo: bool, bmin
     }
     serde_json::json!({"episodes": eps.len(), "stereo": stereo, "baseline_min_m": bmin, "stereo_points": st_pts,
         "height_mm_p50": med(&mut hs.clone()), "height_err_mm_p50": med(&mut hs.iter().map(|h| (h - 12.0).abs()).collect::<Vec<_>>()), "n_height": hs.len(),
-        "length_mm_p50": med(&mut ls.clone()), "width_mm_p50": med(&mut ws.clone()), "n_size": ls.len()})
+        "length_mm_p50": med(&mut ls.clone()), "width_mm_p50": med(&mut ws.clone()), "n_size": ls.len(),
+        "ctr_err_mm_p50": med(&mut cerr.iter().map(|c| c.0).collect::<Vec<_>>()), "ctr_err_long_mm_p50": med(&mut cerr.iter().map(|c| c.1).collect::<Vec<_>>()),
+        "ctr_err_short_mm_p50": med(&mut cerr.iter().map(|c| c.2).collect::<Vec<_>>()), "ctr_err_x_mm_p50": med(&mut cerr.iter().map(|c| c.3).collect::<Vec<_>>()),
+        "ctr_err_y_mm_p50": med(&mut cerr.iter().map(|c| c.4).collect::<Vec<_>>()), "n_ctr": cerr.len()})
 }
 
 /// 위에서 본 지도 영상(점마다 가장 높은 점 색): x 오른쪽 → 열, y 위 → 행(위가 +y). 돌려줌: (영상, 열 수, 행 수)
