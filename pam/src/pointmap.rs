@@ -18,7 +18,7 @@ pub const CELL: f64 = 0.001;
 /// 표본 간격(화소)
 const STEP: usize = 2;
 /// 카메라 거리 범위(m)
-const RANGE: (f64, f64) = (0.08, 0.6);
+const RANGE: (f64, f64) = (0.08, 1.2);
 /// 무게 상한(이 넘으면 비례로 줄여 새 관측이 따라가게)
 const WMAX: f32 = 40.0;
 
@@ -46,7 +46,7 @@ struct Surfel {
 }
 impl Surfel {
     fn new(cam: kin::V3, fr: u32) -> Surfel {
-        Surfel { p: [0.0; 3], n: [0.0; 3], c: [0.0; 3], cw: 0.0, best: f32::MAX, w: 0.0, support: 0, conflict: 0, frames: 0, last: fr, cam0: f3(cam), multi: false, desk: false }
+        Surfel { p: [0.0; 3], n: [0.0; 3], c: [0.0; 3], cw: 0.0, best: 0.0, w: 0.0, support: 0, conflict: 0, frames: 0, last: fr, cam0: f3(cam), multi: false, desk: false }
     }
     fn pos(&self) -> kin::V3 {
         let k = 1.0 / self.w.max(1e-9);
@@ -69,18 +69,11 @@ impl Surfel {
             self.n[i] += w * n[i] as f32;
         }
         self.w += w;
-        if !sat || self.cw == 0.0 {
-            if d * 2.0 < self.best || self.cw == 0.0 {
-                self.c = c;
-                self.cw = 1.0;
-                self.best = d;
-            } else if d <= 2.0 * self.best {
-                self.cw = (self.cw + 1.0).min(16.0);
-                for i in 0..3 {
-                    self.c[i] += (c[i] - self.c[i]) / self.cw;
-                }
-                self.best = self.best.min(d);
-            }
+        // 색: 가장 정면 · 가깝고 · 선명한 관측 하나(점수 d 가 클수록 좋음, 10 % 넘게 나은 관측이 오면 바꿈)
+        if (!sat || self.cw == 0.0) && (self.cw == 0.0 || d > self.best * 1.1) {
+            self.c = c;
+            self.cw = 1.0;
+            self.best = d;
         }
         if self.last != fr || self.frames == 0 {
             self.frames = self.frames.saturating_add(1);
@@ -127,7 +120,7 @@ fn key(p: kin::V3) -> Key {
     ((p[0] / CELL).floor() as i32, (p[1] / CELL).floor() as i32, (p[2] / CELL).floor() as i32)
 }
 fn in_box(p: kin::V3) -> bool {
-    (-0.15..0.6).contains(&p[0]) && (-0.45..0.45).contains(&p[1]) && (kin::DESK_Z - 0.006..kin::DESK_Z + 0.15).contains(&p[2])
+    (-0.4..1.2).contains(&p[0]) && (-0.9..0.9).contains(&p[1]) && (kin::DESK_Z - 0.006..kin::DESK_Z + 0.6).contains(&p[2])
 }
 
 #[derive(Default)]
@@ -143,6 +136,7 @@ pub struct HeightMap {
     oct: Oct,
     /// 32 mm 덩어리 → 칸(시야 안 덩어리만 확인하려고)
     blk: HashMap<Key, Vec<Key>>,
+    sharp_ref: f32,
     /// 표면 지도(TSDF + Surface Nets), 면은 1 초에 한 번
     pub tsdf: crate::tsdf::Tsdf,
     mesh_written: Option<std::time::Instant>,
@@ -272,7 +266,7 @@ impl HeightMap {
         }
         // 표면 지도(TSDF): 걸러진 표본 깊이(책상 맞춤 반영)
         let tt = std::time::Instant::now();
-        let zg: Vec<f32> = s.iter().map(|a| if a.ok { -kin::mtv(&f.cam.r, kin::sub(a.p, f.cam.p))[2] as f32 } else { 0.0 }).collect();
+        let zg: Vec<f32> = s.iter().map(|a| if a.ok && !a.desk { -kin::mtv(&f.cam.r, kin::sub(a.p, f.cam.p))[2] as f32 } else { 0.0 }).collect();
         self.tsdf.integrate(&crate::tsdf::Grid { z: &zg, gw, gh, s: STEP }, f.rgb, w, &f.cam, &f.intr);
         st.ms_tsdf = tt.elapsed().as_secs_f64() * 1e3;
         st.ms_prep = t0.elapsed().as_secs_f64() * 1e3;
@@ -380,6 +374,23 @@ impl HeightMap {
             ratios.sort_by(|a, b| a.total_cmp(b));
             st.gain = ratios[ratios.len() / 2].clamp(0.5, 2.0);
         }
+        // 사진 선명도(4 px 간격 라플라시안 절댓값 평균) ÷ 지수 평균 → 0.3–1.5
+        let ks = {
+            let g = |x: usize, y: usize| {
+                let o = (y * w + x) * 3;
+                (f.rgb[o] as f32 + f.rgb[o + 1] as f32 + f.rgb[o + 2] as f32) / 3.0
+            };
+            let (mut s2, mut n2) = (0f32, 0f32);
+            for y in (4..h - 4).step_by(8) {
+                for x in (4..w - 4).step_by(8) {
+                    s2 += (4.0 * g(x, y) - g(x - 2, y) - g(x + 2, y) - g(x, y - 2) - g(x, y + 2)).abs();
+                    n2 += 1.0;
+                }
+            }
+            let sh = s2 / n2.max(1.0);
+            self.sharp_ref = if self.sharp_ref == 0.0 { sh } else { 0.95 * self.sharp_ref + 0.05 * sh };
+            (sh / self.sharp_ref.max(1e-3)).clamp(0.3, 1.5)
+        };
         // 4. 녹이기
         let mut n = 0;
         for gy in 1..gh.saturating_sub(1) {
@@ -420,7 +431,9 @@ impl HeightMap {
                     self.blk.entry(blk_of(k)).or_default().push(k);
                 }
                 let e = self.cells.entry(k).or_insert_with(|| Surfel::new(f.cam.p, fr));
-                e.add(a.p, nrm, col, wt, sat, a.z, f.cam.p, fr, a.desk);
+                // 색 점수: cos(보는 각) × (0.25 m / 거리)² × 사진 선명도
+                let score = cosv as f32 * (0.25 / a.z).powi(2) * ks;
+                e.add(a.p, nrm, col, wt, sat, score, f.cam.p, fr, a.desk);
                 self.dirty.insert(k);
                 n += 1;
                 if a.desk {

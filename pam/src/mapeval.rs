@@ -630,7 +630,7 @@ pub fn rebuild(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) -> s
             }
             let q = kin::rec_to_rad(&it.state);
             let cam = robot.camera(&q);
-            if -cam.r[2][2] > -0.34 || cam.p[2] - kin::DESK_Z < 0.06 {
+            if cam.p[2] - kin::DESK_Z < 0.06 {
                 continue;
             }
             let got = match mv.as_mut() {

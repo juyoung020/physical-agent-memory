@@ -222,9 +222,10 @@ fn load_models(a: &Args) -> (pipe::Perception, Option<Arc<vision::text::TextEnc>
     let mono = match a.depth.as_str() {
         "plane" => None,
         "da3mv" => {
-            // 실시간 여러 시점 깊이(DA3-LARGE any-view, pam-infer), K = PAM_DA3MV_K(기본 2)
-            let k = std::env::var("PAM_DA3MV_K").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
-            Some(depth::Mono::da3mv(&a.models.join("da3/DA3-LARGE"), k).unwrap_or_else(|e| panic!("da3mv: {e}")))
+            // 실시간 여러 시점 깊이(DA3-LARGE any-view, pam-infer), K = PAM_DA3MV_K(기본 4)
+            let k = std::env::var("PAM_DA3MV_K").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+            // 비동기 일꾼(장면 고리는 기다리지 않음), PAM_DA3MV_SYNC 면 장면마다 기다림
+            Some(if std::env::var("PAM_DA3MV_SYNC").is_ok() { depth::Mono::da3mv(&a.models.join("da3/DA3-LARGE"), k) } else { depth::Mono::da3mv_async(&a.models.join("da3/DA3-LARGE"), k) }.unwrap_or_else(|e| panic!("da3mv: {e}")))
         }
         "da3file" => {
             // 재생 검증용: 미리 계산한 DA3 Metric-L(손목 사진 7,196 장), FK 평면 × 비^0.27
@@ -347,6 +348,15 @@ fn main() {
                 models.truncate(1);
             }
             eval::depthcmp(&mut per, &dir, &load_robot(), &models, a.lag);
+        }
+        "robotbox" => {
+            // 확인용: pam robotbox <ticks 6 개, 쉼표> → MJCF 메쉬 경계 상자 mm(뷰어 Box3 와 견줌)
+            let t: Vec<f64> = it.next().expect("ticks").split(',').map(|x| x.parse().unwrap()).collect();
+            let robot = load_robot();
+            let q = kin::ticks_to_rad(&t);
+            let (lo, hi) = robot.mesh_bbox(&home("~/skillarm/models/so101/assets"), &q).unwrap();
+            let mm = |v: kin::V3| v.map(|x| (x * 1000.0).round());
+            println!("min {:?} max {:?} size {:?}", mm(lo), mm(hi), mm(kin::sub(hi, lo)));
         }
         "robot-assets" => {
             // sgview 로봇 모델(robot.json + GLB)을 MJCF 에서: pam robot-assets viewer/sgview/assets/robot

@@ -70,6 +70,10 @@ pub struct Mono {
     /// 실시간 여러 시점 깊이(있으면 모델 · 파일 대신). 쓰기 전 `pose` 에 지금 자세를 넣음
     pub mv: Option<Da3MvLive>,
     pub pose: Option<(kin::Pose, kin::Intr)>,
+    /// 마지막 책상 맞춤 a · b(책상이 안 보이는 장면용)
+    pub last_fit: Option<(f64, f64)>,
+    /// 실시간 여러 시점 깊이 일꾼(있으면 지도는 이 결과로만, 장면 고리는 기다리지 않음)
+    pub worker: Option<Da3MvWorker>,
     /// 미리 계산한 깊이 파일(있으면 모델 대신)
     pub file: Option<Da3File>,
     sess: Option<ort::session::Session>,
@@ -86,15 +90,22 @@ impl Mono {
     /// 실시간 여러 시점 깊이(DA3 any-view, K 장): 책상 선형 맞춤(gamma None)
     pub fn da3mv(dir: &Path, k: usize) -> Result<Mono, String> {
         let mv = Da3MvLive::open(dir, k, 2048)?;
-        Ok(Mono { mv: Some(mv), pose: None, file: None, sess: None, kind: Kind::Depth, gamma: None, name: format!("da3mv K={k}"), mw: 0, mh: 0, buf: vec![] })
+        Ok(Mono { mv: Some(mv), pose: None, last_fit: None, worker: None, file: None, sess: None, kind: Kind::Depth, gamma: None, name: format!("da3mv K={k}"), mw: 0, mh: 0, buf: vec![] })
+    }
+    /// 실시간 여러 시점 깊이(비동기 일꾼, K 장)
+    pub fn da3mv_async(dir: &Path, k: usize) -> Result<Mono, String> {
+        let w = Da3MvWorker::start(dir, k)?;
+        Ok(Mono { mv: None, pose: None, last_fit: None, worker: Some(w), file: None, sess: None, kind: Kind::Depth, gamma: None, name: format!("da3mv K={k} (async)"), mw: 0, mh: 0, buf: vec![] })
     }
     pub fn new(path: &Path, kind: Kind, threads: usize) -> Result<Mono, String> {
         if path.extension().is_some_and(|e| e == "dl") {
-            return Ok(Mono { mv: None, pose: None, file: Some(Da3File::open(path)?), sess: None, kind: Kind::Depth, gamma: Some(1.0), name: "da3-metric-large(file)".into(), mw: 0, mh: 0, buf: vec![] });
+            return Ok(Mono { mv: None, pose: None, last_fit: None, worker: None, file: Some(Da3File::open(path)?), sess: None, kind: Kind::Depth, gamma: Some(1.0), name: "da3-metric-large(file)".into(), mw: 0, mh: 0, buf: vec![] });
         }
         Ok(Mono {
             mv: None,
             pose: None,
+            last_fit: None,
+            worker: None,
             file: None,
             sess: Some(vision::session(path, threads)?),
             kind,
@@ -142,6 +153,8 @@ pub struct Aligned {
     pub h: usize,
     /// 맞춤에 쓴 책상 화소의 상대 오차 중앙값(신뢰도)
     pub fit_absrel: f64,
+    /// 맞춘 a · b(모델값 → 목표, 시차 모델은 1/깊이). 책상이 안 보이는 장면에 다시 씀
+    pub ab: (f64, f64),
     #[allow(dead_code)]
     pub n_fit: usize,
 }
@@ -263,7 +276,22 @@ pub fn align(
             }
         }
     }
-    Some(Aligned { z, w, h, fit_absrel: rel[rel.len() / 2], n_fit: rel.len() })
+    Some(Aligned { z, w, h, fit_absrel: rel[rel.len() / 2], ab: (a, b), n_fit: rel.len() })
+}
+
+/// 책상이 안 보이는 장면(앞 · 옆을 봄): 마지막으로 책상에 맞춘 a · b 를 그대로 써 모델값 → 광축 거리(같은 카메라 · 비슷한 장면이면 축척이 이어짐)
+pub fn apply_fit(raw: &[f32], ow: usize, oh: usize, kind: Kind, w: usize, h: usize, ab: (f64, f64)) -> Aligned {
+    let mut z = vec![0f32; w * h];
+    for v in 0..h {
+        for u in 0..w {
+            let x = ((u as f64 + 0.5) * ow as f64 / w as f64) as usize;
+            let y = ((v as f64 + 0.5) * oh as f64 / h as f64) as usize;
+            let m = raw[y.min(oh - 1) * ow + x.min(ow - 1)] as f64;
+            let t = ab.0 * m + ab.1;
+            z[v * w + u] = if kind == Kind::Disparity { if t > 1e-3 { (1.0 / t) as f32 } else { 0.0 } } else { t as f32 };
+        }
+    }
+    Aligned { z, w, h, fit_absrel: f64::NAN, ab, n_fit: 0 }
 }
 
 impl Aligned {
@@ -386,5 +414,80 @@ impl Da3MvLive {
         }
         self.last_ms = t0.elapsed().as_secs_f64() * 1e3;
         Ok((z, w, h))
+    }
+}
+
+/// 실시간 여러 시점 깊이를 장면 고리 밖 일꾼 스레드에서: 비어 있으면 지금 장면을 맡기고, 끝난 결과를 다음 장면들이 받아 지도에 넣는다
+/// (카메라 15 장/초 중 처리할 수 있는 가장 새 장면만, 지도는 결과가 도착한 순서로)
+pub struct DepthJob {
+    pub rgb: Vec<u8>,
+    pub w: usize,
+    pub h: usize,
+    pub cam: kin::Pose,
+    pub intr: kin::Intr,
+    pub q: [f64; 6],
+    pub t: f64,
+}
+pub struct DepthDone {
+    pub job: DepthJob,
+    /// 미터 깊이(광축 거리, w×h)
+    pub z: Vec<f32>,
+    pub ms: f64,
+}
+pub struct Da3MvWorker {
+    tx: std::sync::mpsc::Sender<DepthJob>,
+    rx: std::sync::mpsc::Receiver<DepthDone>,
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl Da3MvWorker {
+    pub fn start(dir: &Path, k: usize) -> Result<Da3MvWorker, String> {
+        let (tx, jrx) = std::sync::mpsc::channel::<DepthJob>();
+        let (dtx, rx) = std::sync::mpsc::channel::<DepthDone>();
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let b2 = busy.clone();
+        let (otx, orx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let dir = dir.to_path_buf();
+        std::thread::Builder::new()
+            .name("da3mv".into())
+            .spawn(move || {
+                let mut mv = match Da3MvLive::open(&dir, k, 2048) {
+                    Ok(m) => {
+                        let _ = otx.send(Ok(()));
+                        m
+                    }
+                    Err(e) => {
+                        let _ = otx.send(Err(e));
+                        return;
+                    }
+                };
+                while let Ok(job) = jrx.recv() {
+                    let t0 = std::time::Instant::now();
+                    if let Ok((z, _, _)) = mv.run(&job.rgb, job.w, job.h, &job.cam, &job.intr) {
+                        let _ = dtx.send(DepthDone { job, z, ms: t0.elapsed().as_secs_f64() * 1e3 });
+                    }
+                    b2.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        orx.recv().map_err(|e| e.to_string())??;
+        Ok(Da3MvWorker { tx, rx, busy })
+    }
+    /// 일꾼이 비어 있으면 맡김(참), 바쁘면 건너뜀
+    pub fn submit(&self, job: DepthJob) -> bool {
+        if self.busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        self.tx.send(job).is_ok()
+    }
+    pub fn drain(&self) -> Vec<DepthDone> {
+        self.rx.try_iter().collect()
+    }
+}
+
+/// 미터 깊이(여러 시점) → 책상 선형 맞춤(`desk` 화소, 실패하면 미터 그대로)
+pub fn align_metric(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, desk: &dyn Fn(usize, usize) -> bool) -> Vec<f32> {
+    match align(z, w, h, Kind::Depth, cam, intr, desk, None, None) {
+        Some(a) if a.fit_absrel < 0.06 => a.z,
+        _ => z.to_vec(),
     }
 }

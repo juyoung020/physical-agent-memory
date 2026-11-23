@@ -897,3 +897,25 @@ mod dist_tests {
         }
     }
 }
+
+impl Robot {
+    /// 메쉬 경계 상자(세계, m): 관절값 q 에서 모든 몸체의 보이는 메쉬 꼭짓점(뷰어 크기 확인용)
+    pub fn mesh_bbox(&self, meshdir: &Path, q: &[f64; 6]) -> Result<(V3, V3), String> {
+        let w = self.bodies_world(q);
+        let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+        for (bi, b) in self.bodies.iter().enumerate() {
+            for (mesh, pos, rot) in &b.meshes {
+                for t in load_mesh(meshdir, mesh)? {
+                    for v in t {
+                        let p = add(w[bi].p, mv(&w[bi].r, add(*pos, mv(rot, v))));
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(p[k]);
+                            hi[k] = hi[k].max(p[k]);
+                        }
+                    }
+                }
+            }
+        }
+        Ok((lo, hi))
+    }
+}

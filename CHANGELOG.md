@@ -6,6 +6,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- Frames that do not look at the desk (monitor, shelves) still build the map; the map keeps tall structures up to 0.6 m above the desk and 1.2 m from the camera.
+- `--depth da3mv` runs in a worker thread (K = 4) so the frame loop never waits for depth.
+- `pam robotbox` and the viewer `?dbg=robotbox` check the drawn robot size against the MJCF meshes.
 - `--depth da3mv`: live multi-view metric depth (DA3-LARGE any-view with FK poses of recent keyframes).
 - The whole arm (base to wrist) is masked out of segmentation and the map in its current pose, not only the gripper.
 - Surface map: TSDF fusion with Surface Nets meshes per 64 mm region (ported from the webcam-depth ondevice), coloured from the sharp point map and drawn under the points.
