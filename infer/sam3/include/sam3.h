@@ -1,0 +1,51 @@
+/* SAM 3 C ABI(pam-infer sam3): 글 프롬프트 분할(여러 프롬프트 한 번에) + 키프레임 사이 추적.
+ * 모든 함수: 0 = 성공, 음수 = 실패(sam3_error). 한 ctx 를 여러 스레드가 동시에 부르지 않음. */
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct sam3_ctx sam3_ctx;
+
+typedef struct {
+  int max_prompts; /* 검출기 한 번에 도는 프롬프트 수(기본 4). 프롬프트가 더 많으면 나눠 돎 */
+  int max_objs;    /* 추적기 한 번에 도는 물체 수(기본 6) */
+  int tracker;     /* 1 = 검출 결과로 추적기 씨앗(기본), 0 = 검출만 */
+  int max_tracks;  /* 동시에 추적하는 물체 수 상한(기본 16) */
+  int mem_frames;  /* 추적 메모리 프레임 수(기본 7 = 모델 그대로, 3 이면 추적 단계가 약 2배 빠름) */
+} sam3_opts;
+
+typedef struct {
+  int prompt;       /* prompts[] 의 번호(추적 결과도 처음 검출한 프롬프트 번호) */
+  float score;      /* sigmoid(로짓)·sigmoid(존재). 추적 결과는 마지막 키프레임 검출 점수 */
+  float box[4];     /* 모델 상자 xyxy(화소, 검출일 때) */
+  int x0, y0, x1, y1; /* 마스크를 감싸는 상자(화소, 반열림) */
+  int track_id;     /* 추적기 물체 번호(추적기 끄면 -1) */
+  uint8_t* mask;    /* (x1-x0)*(y1-y0) 이진(0/1), 행 우선 */
+} sam3_instance;
+
+/* dir = 모델 폴더(model.safetensors · vocab.json · merges.txt). opts 는 NULL 가능 */
+sam3_ctx* sam3_open(const char* dir, const sam3_opts* opts, char* err, size_t errlen);
+void sam3_close(sam3_ctx*);
+const char* sam3_error(sam3_ctx*);
+
+/* 키프레임: 전체 검출(+ 추적기 짝 · 씨앗). rgb = 호스트 RGB u8 HWC */
+int sam3_segment(sam3_ctx*, const uint8_t* rgb, int w, int h, int n_prompts, const char* const* prompts, float thr, sam3_instance** out,
+                 int* n_out);
+/* 키프레임 사이: 추적만(보이는 물체만 돌려줌) */
+int sam3_track(sam3_ctx*, const uint8_t* rgb, int w, int h, sam3_instance** out, int* n_out);
+/* 장치 RGB(HWC u8) 판: 복사 없이 */
+int sam3_segment_dev(sam3_ctx*, const uint8_t* rgb_dev, int w, int h, int n_prompts, const char* const* prompts, float thr, int track,
+                     sam3_instance** out, int* n_out);
+void sam3_free(sam3_instance*, int n);
+int sam3_reset_tracks(sam3_ctx*);
+/* 마지막 호출 시간(ms): [비전, 글, 검출, 추적, 씨앗, 전체] */
+int sam3_timing(sam3_ctx*, float* ms6);
+/* 이 ctx 가 잡은 GPU 메모리(바이트) */
+size_t sam3_gpu_bytes(sam3_ctx*);
+
+#ifdef __cplusplus
+}
+#endif
