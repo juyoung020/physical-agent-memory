@@ -321,7 +321,57 @@ pub fn run(p: &Paths) {
         };
         whatif_md += &format!("| {name} | {} | {} | {} |\n", rate("A no memory"), rate("B PAM"), rate("B PAM (answer only)"));
     }
-    md += &format!("\n{cause_md}\n{whatif_md}");
+    // 전/후 비교(BENCH_COMPARE="이름=평가.json,이름=평가.json", 지우개 0–21): 같은 굴림으로 B · 답만 · B + 지금 사진 기억 대조
+    let mut cmp_md = String::new();
+    if let Ok(spec) = std::env::var("BENCH_COMPARE") {
+        cmp_md += "| Memory / code | eps | B PAM | B PAM (answer only) | B PAM + current frame checked against memory |\n|---|---|---|---|---|\n";
+        for item in spec.split(',') {
+            let (name, f) = item.split_once('=').unwrap();
+            let ev = eval_before(&crate::home(f));
+            let mut b2 = HashMap::new();
+            for (e, v) in &ev {
+                b2.insert(("B".to_string(), *e), v.clone());
+                b2.insert(("C".to_string(), *e), v.clone());
+            }
+            let n = ev.len();
+            let run_ = EraserRun { key_b: "B", key_c: "C", eps: Some(0..n), family: None, extra_starts: 4 };
+            let mut cells = vec![];
+            for gate in [false, true] {
+                let cx2 = EraserCtx { recs: &demo, w1: &w1, tm: &tm, recall, errs: errs.clone(), r_verify, q_ms, before: b2.clone(), rank_fix: false, gate_now: gate, fuse: false };
+                let ts: Vec<Trial> = (0..10).flat_map(|d| eraser_trials(&cx2, d, &run_)).filter(|t| t.family.starts_with("2 out of view")).collect();
+                for c in ["B PAM", "B PAM (answer only)"] {
+                    let v: Vec<&Trial> = ts.iter().filter(|t| t.cond == c).collect();
+                    cells.push(format!("{:.0} % ({:.1} s)", v.iter().filter(|t| t.ok).count() as f64 / v.len().max(1) as f64 * 100.0, median(v.iter().map(|t| t.time_s).collect())));
+                }
+            }
+            cmp_md += &format!("| {name} | 0–{} | {} | {} | {} |\n", n - 1, cells[0], cells[1], cells[2]);
+        }
+    }
+    // 질의 1 위가 2 cm 밖인 에피소드(집게 닫기 직전 pre 스냅)의 원인: 1 일차(A.json) · 다음 날(B.json)
+    let mut day_md = String::from("| Day | Episodes | Top-1 within 2 cm | Right object, 2–3 cm off | Other object ranked first | Not observed at the new place (moved, ≤ 1 observation) | Other |\n|---|---|---|---|---|---|---|\n");
+    for (day, f) in [("1 (session 1)", "A.json"), ("2 (restart, +1 day)", "B.json")] {
+        let Ok(b) = std::fs::read(p.eval.join(f)) else { continue };
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        let eps = v["per_episode"].as_array().cloned().unwrap_or_default();
+        let (mut ok, mut loc, mut rank, mut unseen, mut other) = (0, 0, 0, 0, 0);
+        for e in &eps {
+            let pre = &e["pre"];
+            let en = pre["en_cm"].as_f64().unwrap_or(99.0);
+            if en <= 2.0 {
+                ok += 1;
+            } else if e["obs_n"].as_u64().unwrap_or(0) <= 1 {
+                unseen += 1;
+            } else if pre["en_id"] != pre["nearest_id"] && pre["nearest_cm"].as_f64().unwrap_or(99.0) <= 2.0 {
+                rank += 1;
+            } else if en <= 3.0 {
+                loc += 1;
+            } else {
+                other += 1;
+            }
+        }
+        day_md += &format!("| {day} | {} | {ok} | {loc} | {rank} | {unseen} | {other} |\n", eps.len());
+    }
+    md += &format!("\n{cause_md}\n{whatif_md}\n{cmp_md}\n{day_md}");
     let meta = json!({
         "failure_causes": cause_json,
         "time_model": tm, "eraser_detector_recall": recall, "eraser_in_view_frames": n_in_view, "verify_radius_m": r_verify,

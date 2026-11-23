@@ -7,13 +7,14 @@
 
 ## 요약
 
-지우개가 **시야 밖**에서 시작하는 실제 집기 에피소드 27 개(잰 정답)에서 PAM 은 중앙값 **4.0 초 · 카메라 보기 3 장**에 찾고,
-기억 없이는 **13.6 초 · 8 장**이 든다: **3.4 배 빠르고 보기 2.7 배 적으며** 더 자주 맞다(71 % 대 57 %). 시야 밖 시작 자세 176 개를 더하면(에피소드 44 × 쓸기 자세 4) 66 % 대 41 %(4.1 초 대 13.5 초)로 95 % 구간이 겹치지 않는다. **재시작(다음 날)** 뒤 첫
-4 과제에서 기억이 이어지는 PAM 은 1.4 초에 92 %, 재시작 때 기억을 지운 PAM 은 5.2 초에 75 %. 집게가 닫히기 직전 기억에서 낸
-**잡기 계획**은 허용 범위(중심 ≤ 1.5 cm, 닫는 축 ≤ 15°, 폭 27 ± 5 mm) 안이 55 %, 지금 사진 한 장으로는 25 %.
-**LLM 에이전트**(Claude Haiku 5.5 · Sonnet 5.5)는 PAM 도구로 과제당 사진 1.4–1.7 장(기억 없이 3.2–3.5 장)으로 답하고, 1.2–2.2 배
-빠르며, 성공 한 번당 비용이 3–4 배 낮다(호출당 비용은 같음). 정답 3 cm 안 57–71 % 대 0–17 %. 물체가 이미 보일 때, 사용자 낱말이
-기억 속 이름과 다를 때, 처음 보는 물체일 때는 PAM 이 돕지 않고, 틀린 기억 후보를 확인하느라 그냥 둘러보기보다 느려지기도 한다.
+지금 코드(HEAD `pam` 으로 기록을 다시 넣은 재생)에서 잰 값. 지우개 집기 기록 44 에피소드의 **시야 밖 시작 203 개**(기록 시작 27 +
+쓸기 시작 자세 176, 잰 정답)에서 PAM 은 **74 %(95 % 구간 67–80), 중앙값 3.7 초 · 카메라 보기 3 장**에 찾고, 기억 없이 같은 인식으로는
+**41 %(34–49), 13.5 초 · 8 장**이다: **+33 점, 3.7 배 빠르고 보기 2.7 배 적다**. 기록 시작 27 개만: 81 %(62–91) 대 57 %(39–74).
+집게가 닫히기 직전 기억에서 낸 **잡기 계획**은 허용 범위(중심 ≤ 1.5 cm, 닫는 축 ≤ 15°, 폭 27 ± 5 mm) 안이 52 %, 지금 사진 한 장으로는 25 %.
+`memory/src/query.rs` 의 **질의 순위 수정**으로 같은 에피소드에서 기억만으로 답하기가 10 % → 64 %, PAM 전체 방침이 55 % → 78 %.
+**LLM 에이전트**(Claude Haiku 5.5 · Sonnet 5.5, 이전 1 일차 기억)는 PAM 도구로 과제당 사진 1.4–1.7 장(기억 없이 3.2–3.5 장)으로 답하고
+1.2–2.2 배 빠르며 성공당 비용이 3–4 배 낮다. 이 책상에서 물체가 이미 보일 때, 낱말이 기억 속 이름이 아닐 때, 새 물체일 때는 PAM 이
+돕지 않고, 이 재생들에서는 재시작을 넘는 지속도 차이를 만들지 않았다(아래).
 
 ![지우개: 성공](../docs/results/bench_eraser_success.png)
 ![지우개: 시간](../docs/results/bench_eraser_time.png)
@@ -71,8 +72,7 @@
 
 ## 결과
 
-이번 실행의 출처: 인식 캐시는 이 벤치가 만든 것, PAM 기억과 에피소드 스냅샷은 문서화된 검증 재생(`data/validate`: 지우개
-에피소드 · 재시작 · 지속 없음)과 SAM 3 1 일차 재생(`data/sam3_A`: 쓸기 · 속성). 
+이번 실행의 출처: 이 벤치의 인식 캐시와 HEAD `pam` 으로 돌린 재생(`bench/memories.sh`: 1 일차 · 재시작 +1 일 · 지속 없음 · W1 · W2 · 재시작 지점 11 · 22). 
 
 <!-- RESULTS -->
 **지우개, 실제 에피소드 44 개, 잰 정답** (에피소드마다 10 번 굴림, `tasks` = 에피소드 수 또는 에피소드 × 시작 자세, 구간은 시작 자세를 독립으로 봄)
@@ -80,66 +80,67 @@
 | Task family | Condition | tasks | Success (95 % CI) | Median time (s) | Median views | Median joint travel (rad) | Median camera path (m) |
 |---|---|---|---|---|---|---|---|
 | 1 visible now | A no memory | 17 | 64 % (40–82) | 16.01 | 8 | 11.49 | 0.83 |
-| 1 visible now | B PAM | 17 | 83 % (60–94) | 1.97 | 2 | 1.41 | 0.06 |
-| 1 visible now | C PAM, no persistence | 17 | 81 % (57–93) | 1.97 | 2 | 1.41 | 0.06 |
-| 1 visible now | B PAM (answer only) | 17 | 65 % (41–83) | 0.01 | 0 | 0.00 | 0.00 |
+| 1 visible now | B PAM | 17 | 85 % (62–95) | 2.24 | 2 | 1.62 | 0.03 |
+| 1 visible now | C PAM, no persistence | 17 | 88 % (65–96) | 1.97 | 2 | 1.33 | 0.06 |
+| 1 visible now | B PAM (answer only) | 17 | 65 % (41–83) | 0.00 | 0 | 0.00 | 0.00 |
 | 2 out of view | A no memory | 27 | 57 % (39–74) | 13.57 | 8 | 8.43 | 0.77 |
-| 2 out of view | B PAM | 27 | 71 % (53–85) | 3.95 | 3 | 3.15 | 0.18 |
-| 2 out of view | C PAM, no persistence | 27 | 67 % (48–82) | 4.51 | 4 | 3.47 | 0.20 |
-| 2 out of view | B PAM (answer only) | 27 | 33 % (19–52) | 0.01 | 0 | 0.00 | 0.00 |
+| 2 out of view | B PAM | 27 | 81 % (62–91) | 3.56 | 3 | 2.95 | 0.18 |
+| 2 out of view | C PAM, no persistence | 27 | 81 % (62–91) | 3.56 | 3 | 2.95 | 0.18 |
+| 2 out of view | B PAM (answer only) | 27 | 67 % (48–81) | 0.00 | 0 | 0.00 | 0.00 |
 | 2 out of view (sweep start poses) | A no memory | 176 | 41 % (34–49) | 13.53 | 8 | 9.53 | 0.76 |
-| 2 out of view (sweep start poses) | B PAM | 176 | 66 % (59–73) | 4.11 | 3 | 3.12 | 0.16 |
-| 2 out of view (sweep start poses) | C PAM, no persistence | 176 | 61 % (54–68) | 4.50 | 4 | 3.38 | 0.18 |
-| 2 out of view (sweep start poses) | B PAM (answer only) | 176 | 45 % (38–53) | 0.01 | 0 | 0.00 | 0.00 |
+| 2 out of view (sweep start poses) | B PAM | 176 | 74 % (67–80) | 3.69 | 3 | 2.66 | 0.13 |
+| 2 out of view (sweep start poses) | C PAM, no persistence | 176 | 74 % (67–80) | 3.70 | 3 | 2.65 | 0.13 |
+| 2 out of view (sweep start poses) | B PAM (answer only) | 176 | 66 % (59–73) | 0.00 | 0 | 0.00 | 0.00 |
 | 4 moved since last seen | A no memory | 11 | 56 % (29–80) | 3.11 | 3 | 1.69 | 0.15 |
-| 4 moved since last seen | B PAM | 11 | 65 % (36–85) | 2.68 | 2 | 1.69 | 0.02 |
-| 4 moved since last seen | C PAM, no persistence | 11 | 59 % (32–82) | 2.88 | 2 | 1.97 | 0.06 |
-| 4 moved since last seen | B PAM (answer only) | 11 | 9 % (2–38) | 0.01 | 0 | 0.00 | 0.00 |
-| 5 after restart (next day) | A no memory | 4 | 75 % (30–95) | 2.40 | 2 | 2.18 | 0.15 |
-| 5 after restart (next day) | B PAM | 4 | 92 % (44–99) | 1.44 | 2 | 1.20 | 0.04 |
-| 5 after restart (next day) | C PAM, no persistence | 4 | 75 % (30–95) | 5.15 | 4 | 3.89 | 0.24 |
-| 5 after restart (next day) | B PAM (answer only) | 4 | 50 % (15–85) | 0.01 | 0 | 0.00 | 0.00 |
+| 4 moved since last seen | B PAM | 11 | 71 % (42–89) | 2.68 | 2 | 1.11 | 0.02 |
+| 4 moved since last seen | C PAM, no persistence | 11 | 71 % (42–89) | 2.68 | 2 | 1.11 | 0.02 |
+| 4 moved since last seen | B PAM (answer only) | 11 | 9 % (2–38) | 0.00 | 0 | 0.00 | 0.00 |
+| 5 after restart (next day) | A no memory | 8 | 55 % (25–82) | 6.41 | 4 | 5.17 | 0.38 |
+| 5 after restart (next day) | B PAM | 8 | 76 % (42–93) | 2.68 | 2 | 2.04 | 0.05 |
+| 5 after restart (next day) | C PAM, no persistence | 8 | 76 % (42–93) | 2.68 | 2 | 2.04 | 0.05 |
+| 5 after restart (next day) | B PAM (answer only) | 8 | 38 % (14–69) | 0.00 | 0 | 0.00 | 0.00 |
 | 7 find → grasp plan | A no memory | 44 | 25 % (15–39) | 0.19 | 1 | 0.00 | 0.00 |
-| 7 find → grasp plan | B PAM | 44 | 55 % (40–68) | 0.01 | 0 | 0.00 | 0.00 |
+| 7 find → grasp plan | B PAM | 44 | 52 % (38–66) | 0.00 | 0 | 0.00 | 0.00 |
 
 **책상 전체, 실제 쓸기 2 번, 검출 합의 정답** (모든 자세에서 실제 사진 · 실제 검출)
 
 | Task family | Condition | tasks | Success (95 % CI) | Median time (s) | Median views | Median joint travel (rad) | Median camera path (m) |
 |---|---|---|---|---|---|---|---|
-| 1 visible now | A no memory | 51 | 80 % (68–89) | 0.19 | 1 | 0.00 | 0.00 |
-| 1 visible now | B PAM | 51 | 80 % (68–89) | 0.19 | 1 | 0.00 | 0.00 |
-| 1 visible now | B PAM (answer only) | 51 | 53 % (40–66) | 0.02 | 0 | 0.00 | 0.00 |
-| 2 out of view | A no memory | 51 | 63 % (49–75) | 5.08 | 3 | 3.69 | 0.24 |
-| 2 out of view | B PAM | 51 | 75 % (61–84) | 6.77 | 4 | 5.53 | 0.43 |
-| 2 out of view | B PAM (answer only) | 51 | 53 % (40–66) | 0.02 | 0 | 0.00 | 0.00 |
-| 3 occluded (emulated) | A no memory | 36 | 0 % (0–10) | 10.73 | 6 | 7.44 | 0.52 |
-| 3 occluded (emulated) | B PAM | 36 | 8 % (3–22) | 11.17 | 6 | 7.99 | 0.51 |
-| 3 occluded (emulated) | B PAM (answer only) | 36 | 33 % (20–50) | 0.02 | 0 | 0.00 | 0.00 |
+| 1 visible now | A no memory | 108 | 76 % (67–83) | 0.19 | 1 | 0.00 | 0.00 |
+| 1 visible now | B PAM | 108 | 69 % (59–77) | 0.19 | 1 | 0.00 | 0.00 |
+| 1 visible now | B PAM (answer only) | 108 | 67 % (57–75) | 0.00 | 0 | 0.00 | 0.00 |
+| 2 out of view | A no memory | 108 | 69 % (59–77) | 4.69 | 3 | 3.53 | 0.23 |
+| 2 out of view | B PAM | 108 | 67 % (57–75) | 5.13 | 3 | 4.03 | 0.20 |
+| 2 out of view | B PAM (answer only) | 108 | 67 % (57–75) | 0.00 | 0 | 0.00 | 0.00 |
+| 3 occluded (emulated) | A no memory | 72 | 0 % (0–5) | 12.81 | 7 | 8.64 | 0.63 |
+| 3 occluded (emulated) | B PAM | 72 | 14 % (8–24) | 7.00 | 4 | 6.33 | 0.38 |
+| 3 occluded (emulated) | B PAM (answer only) | 72 | 50 % (39–61) | 0.00 | 0 | 0.00 | 0.00 |
 | 4 moved since last seen | A no memory | 48 | 38 % (25–52) | 4.47 | 3 | 3.60 | 0.20 |
-| 4 moved since last seen | B PAM | 48 | 56 % (42–69) | 2.72 | 2 | 2.05 | 0.12 |
+| 4 moved since last seen | B PAM | 48 | 56 % (42–69) | 2.84 | 2 | 2.39 | 0.12 |
 | 4 moved since last seen | C PAM, no persistence | 48 | 38 % (25–52) | 4.49 | 3 | 3.60 | 0.20 |
 | 4 moved since last seen | B PAM (answer only) | 48 | 12 % (6–25) | 0.02 | 0 | 0.00 | 0.00 |
 | 4b new since last session | A no memory | 18 | 89 % (67–97) | 12.25 | 7 | 9.41 | 0.63 |
-| 4b new since last session | B PAM | 18 | 89 % (67–97) | 17.62 | 8 | 13.19 | 0.66 |
+| 4b new since last session | B PAM | 18 | 89 % (67–97) | 21.27 | 10 | 17.19 | 1.07 |
 | 4b new since last session | C PAM, no persistence | 18 | 89 % (67–97) | 12.28 | 7 | 9.41 | 0.63 |
-| 4b new since last session | B PAM (answer only) | 18 | 100 % (82–100) | 0.02 | 0 | 0.00 | 0.00 |
+| 4b new since last session | B PAM (answer only) | 18 | 100 % (82–100) | 0.11 | 0 | 0.00 | 0.00 |
 | 5 after restart (next day) | A no memory | 48 | 65 % (50–77) | 2.67 | 2 | 2.08 | 0.14 |
-| 5 after restart (next day) | B PAM | 48 | 81 % (68–90) | 2.52 | 2 | 1.80 | 0.09 |
+| 5 after restart (next day) | B PAM | 48 | 81 % (68–90) | 2.53 | 2 | 1.80 | 0.09 |
 | 5 after restart (next day) | C PAM, no persistence | 48 | 65 % (50–77) | 2.70 | 2 | 2.08 | 0.14 |
 | 5 after restart (next day) | B PAM (answer only) | 48 | 25 % (15–39) | 0.02 | 0 | 0.00 | 0.00 |
 | session (10 queries in a row) | A no memory | 6 | 80 % (41–96) | 2.19 | 2 | 1.67 | 0.12 |
-| session (10 queries in a row) | B PAM | 6 | 72 % (34–93) | 2.52 | 1 | 1.78 | 0.10 |
+| session (10 queries in a row) | B PAM | 6 | 78 % (39–95) | 2.94 | 1 | 2.14 | 0.13 |
 | session (10 queries in a row) | C PAM, no persistence | 6 | 70 % (33–92) | 2.56 | 1 | 2.11 | 0.15 |
 <!-- /RESULTS -->
 
-### 속성 질의 (W1, 3 cm 안 집합 맞춤)
+### 속성 질의 (W2, 3 cm 안 집합 맞춤)
 
+<!-- ATTR -->
 | Query | Truth objects | A: precision / recall / F1 | A: views, time | B: precision / recall / F1 | B: views, time |
 |---|---|---|---|---|---|
-| 흰 물체 전부 (all white objects) | 4 | 0.20 / 0.25 / 0.22 | 11, 22.4 s | 0.20 / 0.50 / 0.29 | 0, < 0.01 s |
-| 45 mm 넘는 것 (longer than 45 mm) | 14 | 0.67 / 0.50 / 0.57 | 11, 22.4 s | 0.80 / 0.57 / 0.67 | 0, < 0.01 s |
-| 집을 수 있는 것: 짧은 변 < 40 mm (graspable, short side < 40 mm) | 12 | 0.31 / 0.33 / 0.32 | 11, 22.4 s | 0.45 / 0.67 / 0.54 | 0, < 0.01 s |
-
+| 흰 물체 전부 (all white objects) | 6 | 0.29 / 1.00 / 0.45 | 11, 24.0 s | 0.42 / 0.67 / 0.51 | 0, < 0.01 s |
+| 45 mm 넘는 것 (longer than 45 mm) | 8 | 0.56 / 0.75 / 0.64 | 11, 24.0 s | 0.62 / 0.75 / 0.68 | 0, < 0.01 s |
+| 집을 수 있는 것: 짧은 변 < 40 mm (graspable, short side < 40 mm) | 16 | 0.38 / 0.81 / 0.52 | 11, 24.0 s | 0.59 / 0.75 / 0.66 | 0, < 0.01 s |
+<!-- /ATTR -->
 
 ### LLM 에이전트 (Claude, 원시 HTTP 도구 고리)
 
@@ -178,23 +179,23 @@ Total API spend for these rows: $0.643
 
 ### PAM 이 돕지 않는 곳
 
-- **물체가 이미 보일 때:** A 와 B 가 같다(사진 한 장, 0.19 초). 기억이 더하는 것이 없다.
-- **책상, 시야 밖: PAM 이 더 자주 맞지만(75 % 대 63 %) 더 느리다(중앙값 6.8 초 대 5.1 초).** 사용자 낱말 상당수가 이 기억 속
-  이름이 아니다(`box` 는 *container* 로 기억, `tape` 는 이름이 붙은 적 없음). 그래서 B 는 틀린 후보를 확인하느라 보기를 쓰고 A 와
-  같은 둘러보기로 돌아간다.
-- **새 물체**(앞 세션에서 못 본 것): 같은 이유로 B 가 A 보다 느리다(17.6 초 대 12.3 초).
-- **기억만으로 답하기는 믿을 수 없다:** 보지 않고 기억 1 위만 쓰면 지우개 시야 밖 33 %, 옮긴 뒤 9 %. 몇 에피소드에서 순위가 마지막으로
-  본 지우개보다 *자주 있던 곳*이나 닮은 물체(흰 주사위)를 앞세운다. PAM 의 이득은 *기억 + 확인 보기 한 장*에서 나온다.
-- **가려짐(흉내):** 숨겼을 때 기억 1 위는 보기 없이 33 % 맞다. B 전체 방침은 먼저 책상을 둘러보다 같은 이름 닮은 검출에서 멈춰(8 %)
-  "가려졌을 수 있음" 답까지 가는 일이 드물다. A 는 답하지 못한다(0 %).
-- **질의 10 개 잇달아:** 앞 세션 기억과 세션 안 사진을 함께 써도 이 책상에서는 B(72 %)가 A(80 %)보다 낫지 않다. 앞 질의 뒤의 팔
-  자세에서 대부분이 이미 보였다.
-- **LLM:** 과제당 비용은 두 조건이 같다(384 × 288 사진은 약 150 토큰으로 싸고, PAM 의 JSON 답은 그렇지 않음). 절약은 호출당이 아니라
-  *성공당*이다. 칸마다 과제 15 개라 신뢰도는 낮다.
-- **정답:** 책상 결과는 검출 합의에 기댄다. SAM 3 는 쓸기 사진 대부분에서 실제 지우개를 "white block", 다른 흰 물체를 "white eraser"
-  로 불러 두 조건 모두 지우개 이름에서 한계가 있다.
-- **흉내:** 지우개 둘러보기는 기하 보임 × 잰 재현율로, 보기 사이 검출이 독립이라고 가정한다. 가려짐 과제군은 물체를 덮는 대신 검출을 뺀다.
-- **아직 재지 않음:** 물리 트윈 사전 확인(`physics/` 계획기에 물체별 API 가 아직 없음). 잡기 가능성은 잰 지우개로 대신 채점했다.
+- **물체가 이미 보일 때:** A 와 B 가 같게 시작한다(사진 한 장, 0.19 초). 기억이 더하는 것이 없고, 책상에서는 B 가 기억 후보를 따라가느라
+  조금 낮다(69 % 대 76 %).
+- **책상, 시야 밖:** 같은 세션 기억으로 B 가 A 보다 낫지 않고(67 % 대 69 %) 느리다(중앙값 5.1 초 대 4.7 초). 기억만으로 답해도 보기 없이
+  같은 67 %.
+- **새 물체**(앞 세션에서 못 본 것): B 가 A 보다 느리다(21.3 초 대 12.3 초). 틀린 후보를 확인한 뒤 같은 둘러보기를 한다.
+- **재시작 · 다음 날:** 이 재생들에서 C(재시작 때 기억 지움)가 B 와 같다. 재시작 지점 22 에서는 지속 없는 재생도 첫 과제 전에 두 번째
+  쓸기를 이미 봤고, 재시작 지점 11 에서는 다시 읽은 어제 기억이 19.6 cm 떨어진 물체를 1 위로 내 B 도 C 와 같은 둘러보기로 갔다.
+  1 일차 → 다음 날 질의 정확도는 20/22 → 16/22(아래 표: 맞는 물체 2–3 cm 3, 닮은 물체 1 위 1, 지우개가 팔이 거의 못 본 자리로 15 cm 옮겨짐 2).
+- **기억만으로 답하기**는 지우개 시야 밖 66 %(실패는 대부분 "마지막으로 본 뒤 옮겨짐"), 옮긴 뒤 12 %. PAM 의 이득은 기억 + 확인 보기 한 장에서 나온다.
+- **가려짐(흉내):** 기억만으로 50 %, B 전체 방침은 14 %: 둘러보다 같은 이름 닮은 물체에서 멈춰 "가려졌을 수 있음" 답까지 가지 못한다.
+  A 는 답하지 못한다(0 %).
+- **질의 10 개 잇달아:** B 78 % 대 A 80 %. 앞 질의가 남긴 자세에서 대부분 보인다.
+- **LLM:** 과제당 비용은 두 조건이 같다(384 × 288 사진은 약 150 토큰, PAM 의 JSON 답은 그보다 김). 절약은 *성공당*. 칸마다 15 과제라
+  신뢰도는 낮고, 이전 1 일차 기억을 썼다.
+- **정답:** 책상 결과는 검출 합의에 기댄다. SAM 3 는 쓸기 사진 대부분에서 실제 지우개를 "white block", 다른 흰 물체를 "white eraser" 로 부른다.
+- **흉내:** 지우개 둘러보기는 기하 보임 × 잰 재현율(보기 사이 검출 독립 가정), 가려짐은 물체를 덮는 대신 검출을 뺀다.
+- **아직 재지 않음:** 이 벤치 안의 물리 트윈 사전 확인. 잡기 가능성은 잰 지우개로 채점했다.
 
 ### 실패 원인(B PAM)
 
@@ -205,22 +206,23 @@ Total API spend for these rows: $0.643
 <!-- CAUSES -->
 | Group | Condition | Failures | Cause | Share |
 |---|---|---|---|---|
-| eraser (real GT) | B PAM | 740 | look-alike accepted (current frame) | 41 % |
-| eraser (real GT) | B PAM | 740 | location error > 2 cm (pose / footprint) | 26 % |
-| eraser (real GT) | B PAM | 740 | memory stale (eraser moved since last seen) | 14 % |
-| eraser (real GT) | B PAM | 740 | ranking wrong (memory had it, top-1 is another object) | 12 % |
-| eraser (real GT) | B PAM | 740 | detection missed at the remembered place | 8 % |
-| eraser (real GT) | B PAM (answer only) | 1320 | memory stale (eraser moved since last seen) | 61 % |
-| eraser (real GT) | B PAM (answer only) | 1320 | location error > 2 cm (pose / footprint) | 23 % |
-| eraser (real GT) | B PAM (answer only) | 1320 | ranking wrong (memory had it, top-1 is another object) | 16 % |
-| desk (consensus GT) | B PAM | 88 | look-alike accepted (same-label detection elsewhere) | 49 % |
-| desk (consensus GT) | B PAM | 88 | name mismatch (no memory object for the word) | 32 % |
-| desk (consensus GT) | B PAM | 88 | location error > 2 cm (pose / footprint) | 10 % |
-| desk (consensus GT) | B PAM | 88 | occluded | 9 % |
-| desk (consensus GT) | B PAM (answer only) | 150 | location error > 2 cm (pose / footprint) | 52 % |
-| desk (consensus GT) | B PAM (answer only) | 150 | name mismatch (no memory object for the word) | 40 % |
-| desk (consensus GT) | B PAM (answer only) | 150 | occluded, memory top-1 is another object | 4 % |
-| desk (consensus GT) | B PAM (answer only) | 150 | ranking wrong / name points to another object | 4 % |
+| eraser (real GT) | B PAM | 591 | look-alike accepted (current frame) | 52 % |
+| eraser (real GT) | B PAM | 591 | location error > 2 cm (pose / footprint) | 28 % |
+| eraser (real GT) | B PAM | 591 | detection missed at the remembered place | 13 % |
+| eraser (real GT) | B PAM | 591 | memory stale (eraser moved since last seen) | 3 % |
+| eraser (real GT) | B PAM | 591 | ranking wrong (memory had it, top-1 is another object) | 3 % |
+| eraser (real GT) | B PAM (answer only) | 900 | memory stale (eraser moved since last seen) | 82 % |
+| eraser (real GT) | B PAM (answer only) | 900 | location error > 2 cm (pose / footprint) | 12 % |
+| eraser (real GT) | B PAM (answer only) | 900 | ranking wrong (memory had it, top-1 is another object) | 6 % |
+| desk (consensus GT) | B PAM | 164 | look-alike accepted (same-label detection elsewhere) | 67 % |
+| desk (consensus GT) | B PAM | 164 | location error > 2 cm (pose / footprint) | 11 % |
+| desk (consensus GT) | B PAM | 164 | name mismatch (no memory object for the word) | 10 % |
+| desk (consensus GT) | B PAM | 164 | detection missed at the remembered place | 7 % |
+| desk (consensus GT) | B PAM | 164 | occluded | 5 % |
+| desk (consensus GT) | B PAM (answer only) | 186 | ranking wrong / name points to another object | 35 % |
+| desk (consensus GT) | B PAM (answer only) | 186 | location error > 2 cm (pose / footprint) | 29 % |
+| desk (consensus GT) | B PAM (answer only) | 186 | name mismatch (no memory object for the word) | 23 % |
+| desk (consensus GT) | B PAM (answer only) | 186 | occluded, memory top-1 is another object | 13 % |
 <!-- /CAUSES -->
 
 ### 반사실(지우개 시야 밖, 기록 시작 + 쓸기 시작)
@@ -230,22 +232,41 @@ Total API spend for these rows: $0.643
 <!-- WHATIF -->
 | What if | A no memory | B PAM | B PAM (answer only) |
 |---|---|---|---|
-| as measured | 43 % (13.6 s) | 67 % (4.1 s) | 44 % (0.0 s) |
-| current-frame detection checked against memory | 43 % (13.6 s) | 75 % (4.5 s) | 44 % (0.0 s) |
-| confirmed view fused into memory (answer = fused position) | 43 % (13.6 s) | 64 % (4.1 s) | 44 % (0.0 s) |
-| query ranking fixed | 43 % (13.6 s) | 73 % (3.7 s) | 53 % (0.0 s) |
-| detector recall 0.42 → 0.80 | 68 % (9.0 s) | 75 % (3.5 s) | 44 % (0.0 s) |
-| all four | 68 % (9.0 s) | 82 % (3.4 s) | 53 % (0.0 s) |
+| as measured | 43 % (13.6 s) | 75 % (3.6 s) | 66 % (0.0 s) |
+| current-frame detection checked against memory | 43 % (13.6 s) | 85 % (3.9 s) | 66 % (0.0 s) |
+| confirmed view fused into memory (answer = fused position) | 43 % (13.6 s) | 72 % (3.6 s) | 66 % (0.0 s) |
+| query ranking fixed | 43 % (13.6 s) | 76 % (3.6 s) | 68 % (0.0 s) |
+| detector recall 0.42 → 0.80 | 68 % (9.0 s) | 78 % (3.2 s) | 66 % (0.0 s) |
+| all four | 68 % (9.0 s) | 86 % (3.3 s) | 68 % (0.0 s) |
 <!-- /WHATIF -->
+
+### 질의 수정 전 · 후(지우개 0–21, 시야 밖, 같은 굴림)
+
+<!-- CMP -->
+| Memory / code | eps | B PAM | B PAM (answer only) | B PAM + current frame checked against memory |
+|---|---|---|---|---|
+| session-1 SAM 3 memory, query code before the ranking fix (replay 02:52) | 0–21 | 55 % (14.6 s) | 10 % (0.0 s) | 62 % (18.3 s) |
+| same data, replay 03:46 (code of that time) | 0–21 | 78 % (3.8 s) | 59 % (0.0 s) | 87 % (4.0 s) |
+| same data, HEAD replay | 0–21 | 78 % (3.7 s) | 64 % (0.0 s) | 87 % (3.9 s) |
+<!-- /CMP -->
+
+### 다음 날 질의가 덜 맞는 까닭(집게가 닫히기 직전 1 위)
+
+<!-- DAY -->
+| Day | Episodes | Top-1 within 2 cm | Right object, 2–3 cm off | Other object ranked first | Not observed at the new place (moved, ≤ 1 observation) | Other |
+|---|---|---|---|---|---|---|
+| 1 (session 1) | 22 | 20 | 2 | 0 | 0 | 0 |
+| 2 (restart, +1 day) | 22 | 16 | 3 | 1 | 2 | 0 |
+<!-- /DAY -->
 
 ### 모듈별 수정(잰 효과 순)
 
 | # | 수정 | 모듈 | 없애는 실패 | 잰 · 예상 효과 |
 |---|---|---|---|---|
-| 1 | 지금 사진 검출을 받기 전에 기억과 맞춰 봄: 확신 높은 기억 1 위에서 5 cm 넘게 떨어진 같은 이름 검출은 닮은 물체로 보고 기억 자리부터 확인 | 스킬 · 에이전트 방침(`integration/skills/memory.md`, `agent/`) | 닮은 물체 받아들임(지우개 실패 원인 1 위) | <!--G-->B 67 → 75 %<!--/G--> |
-| 2 | 질의 순위: 굳은 같은 이름 물체의 `last_seen` 자리를 다른 물체의 `habitual` 자리보다 앞에, 자주 있던 곳은 그 물체 자신이 `moved` · `occluded` 일 때만 · 오래될수록 줄임, 이름 표의 크기 사전(지우개 ≈ 70 × 25 mm, 주사위 22 × 15 mm), 재식별 합치기의 크기 문턱을 엄격히 | `memory/src/query.rs`, `memory/src/lib.rs` | 순위 틀림(1 일차 기억에서 기억에 지우개가 있던 13 번 중 11 번) | <!--R-->B 67 → 73 %, answer only 44 → 53 %<!--/R--> |
-| 3 | 찾는 물체의 SAM 3 재현율: 질의 낱말을 동적 프롬프트로, 확인 자세에 멈추자마자 키 사진, 기억 자리 둘레 2 배 잘라 분할, 프롬프트별 문턱 | `vision/src/sam3.rs`, `pam/src/segq.rs`, `pam/src/pipe.rs` | 기억 자리에서 검출 놓침 · 둘러보기 놓침(A 도 좋아짐) | <!--C-->B 67 → 75 %, A 43 → 68 %<!--/C--> |
-| 4 | 이름: 마스크를 낸 SAM 3 프롬프트를 강한 이름 투표로, 가까운 말 별칭(`box|상자,박스,container,통`), 질의가 프롬프트 이름에도 맞춤, 일치 문턱을 넘는 후보가 없으면 그렇다고 하고 낱말을 프롬프트로 더해(`/api/prompts?add=`) 둘러봄, 찾으면 `/api/label` 로 사용자 낱말을 붙임 | `vocab/desk.txt`, `pam/src/pipe.rs`(이름 투표), `memory/src/query.rs` | 이름 불일치(책상 실패 원인 상위) | 낱말의 기억 물체가 없는 책상 실패: <!--N-->32 % of B, 40 % of answer-only<!--/N--> |
+| 1 | 지금 사진 검출을 받기 전에 기억과 맞춰 봄: 확신 높은 기억 1 위에서 5 cm 넘게 떨어진 같은 이름 검출은 닮은 물체로 보고 기억 자리부터 확인 | 스킬 · 에이전트 방침(`integration/skills/memory.md`, `agent/`) | 닮은 물체 받아들임(지우개 실패 원인 1 위) | <!--G-->B 75 → 85 %<!--/G--> |
+| 2 | 질의 순위: 굳은 같은 이름 물체의 `last_seen` 자리를 다른 물체의 `habitual` 자리보다 앞에, 자주 있던 곳은 그 물체 자신이 `moved` · `occluded` 일 때만 · 오래될수록 줄임, 이름 표의 크기 사전(지우개 ≈ 70 × 25 mm, 주사위 22 × 15 mm), 재식별 합치기의 크기 문턱을 엄격히 | `memory/src/query.rs`, `memory/src/lib.rs` | 순위 틀림(1 일차 기억에서 기억에 지우개가 있던 13 번 중 11 번) | <!--R-->이 저장소의 수정 전 → 후: 답만 10 → 64 %, B 55 → 78 %(아래 표), 순위를 완전히 맞추면 1–2 점 더<!--/R--> |
+| 3 | 찾는 물체의 SAM 3 재현율: 질의 낱말을 동적 프롬프트로, 확인 자세에 멈추자마자 키 사진, 기억 자리 둘레 2 배 잘라 분할, 프롬프트별 문턱 | `vision/src/sam3.rs`, `pam/src/segq.rs`, `pam/src/pipe.rs` | 기억 자리에서 검출 놓침 · 둘러보기 놓침(A 도 좋아짐) | <!--C-->B 75 → 78 %, A 43 → 68 %<!--/C--> |
+| 4 | 이름: 마스크를 낸 SAM 3 프롬프트를 강한 이름 투표로, 가까운 말 별칭(`box|상자,박스,container,통`), 질의가 프롬프트 이름에도 맞춤, 일치 문턱을 넘는 후보가 없으면 그렇다고 하고 낱말을 프롬프트로 더해(`/api/prompts?add=`) 둘러봄, 찾으면 `/api/label` 로 사용자 낱말을 붙임 | `vocab/desk.txt`, `pam/src/pipe.rs`(이름 투표), `memory/src/query.rs` | 이름 불일치 | 낱말의 기억 물체가 없는 책상 실패: <!--N-->B 의 10 %, 답만의 23 %<!--/N--> |
 | 5 | 자리: 발자국에 물체 높이 반영(지우개 12 mm, 지금 평면 6 mm), 확인되면 ChArUco 보정(`PAM_CALIB`)을 기본으로, 확인 보기 + 기억 광선으로 중심 삼각 측량 | `kin/`, `memory/src/geom.rs`, `slam/` | 2 cm 넘는 자리 오차(자세 · 발자국) | 검증: 정지 지우개 퍼짐 2.0 cm 중 자세 기인 치우침 1.1 cm, 치우침을 없애면 대부분 2 cm 안 |
 
 확인 보기를 기억 자리에 합쳐 답하는 것(한 장 검출 대신)은 이 데이터에서 도움이 없었다(반사실 "confirmed view fused into memory").
