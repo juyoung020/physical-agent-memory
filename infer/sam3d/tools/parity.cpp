@@ -110,11 +110,20 @@ int main(int argc, char** argv) {
         for (int c = 0; c < 3; c++) p3[c] = ps[0] * (rv[3 * i] * Rq[0][c] + rv[3 * i + 1] * Rq[1][c] + rv[3 * i + 2] * Rq[2][c]) + pt[c];
         rvc[3 * i] = float(-p3[0]), rvc[3 * i + 1] = float(-p3[1]), rvc[3 * i + 2] = float(p3[2]);
       }
-      auto Bo = sample(rv, RF, 100000), Bc = sample(rvc, RF, 100000);
-      const int cfgs[][2] = {{1, 4}, {2, 4}, {2, 8}, {4, 12}, {8, 25}};
+      auto Bc = sample(rvc, RF, 100000);
+      {
+        s3d::Mesh om;
+        for (size_t i = 0; i < rvc.size() / 3; i++) om.v.push_back({rvc[3 * i], rvc[3 * i + 1], rvc[3 * i + 2]});
+        for (size_t i = 0; i < RF.size() / 3; i++) om.f.push_back({RF[3 * i], RF[3 * i + 1], RF[3 * i + 2]});
+        auto ex = s3d::pca_extents(om);
+        printf("[품질] 공식(SS 25 CFG 7 · SLAT 25 CFG 1): 크기 %.1f × %.1f × %.1f mm\n", ex[0] * 1e3, ex[1] * 1e3, ex[2] * 1e3);
+      }
+      // {SS 단계, SLAT 단계, CFG 공식 방식(SS 7 · SLAT 1, shortcut 끔)}
+      const int cfgs[][3] = {{2, 4, 0}, {2, 8, 0}, {4, 12, 0}, {8, 25, 0}, {25, 25, 1}};
       for (auto& cf : cfgs) {
         s3dnn::PipeOpts po;
         po.ss_steps = cf[0], po.slat_steps = cf[1];
+        if (cf[2]) po.ss_cfg = 7.f, po.slat_cfg = 1.f;
         s3dnn::Pipeline pl(argv[1], po);
         auto r = pl.run(rb.data(), mb.data(), dep.data(), K.data(), 640, 480);
         r = pl.run(rb.data(), mb.data(), dep.data(), K.data(), 640, 480);
@@ -122,11 +131,16 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < r.v.size() / 3; i++)
           for (int a = 0; a < 3; a++)
             vc[3 * i + a] = r.R[a * 3] * r.s * r.v[3 * i] + r.R[a * 3 + 1] * r.s * r.v[3 * i + 1] + r.R[a * 3 + 2] * r.s * r.v[3 * i + 2] + r.t[a];
-        auto Ao = sample(r.v, r.f, 100000), Ac = sample(vc, r.f, 100000);
+        auto Ac = sample(vc, r.f, 100000);
         float tot = 0;
         for (float m : r.ms) tot += m;
-        printf("[품질] SS %d · SLAT %d: Chamfer 물체 틀 %.4f(긴 변 1), 카메라 틀 %.2f mm, 크기 %.4f(공식 %.4f), 시간 %.0f ms\n", cf[0], cf[1],
-               chamfer(Ao, Bo, 0.01), chamfer(Ac, Bc, 0.002) * 1e3, r.s, ps[0], tot);
+        // 카메라 틀 주축 크기(mm)
+        s3d::Mesh mm;
+        for (size_t i = 0; i < vc.size() / 3; i++) mm.v.push_back({vc[3 * i], vc[3 * i + 1], vc[3 * i + 2]});
+        for (size_t i = 0; i < r.f.size() / 3; i++) mm.f.push_back({r.f[3 * i], r.f[3 * i + 1], r.f[3 * i + 2]});
+        auto ex = s3d::pca_extents(mm);
+        printf("[품질] SS %d · SLAT %d%s: 공식 25 단계 메쉬와 Chamfer %.2f mm, 크기 %.1f × %.1f × %.1f mm, 시간 %.0f ms\n", cf[0], cf[1],
+               cf[2] ? " (CFG 공식 방식)" : "", chamfer(Ac, Bc, 0.002) * 1e3, ex[0] * 1e3, ex[1] * 1e3, ex[2] * 1e3, tot);
       }
     }
     if (stages.find('f') != std::string::npos) {  // FlexiCubes 만(CPU): 참고 특징 → 메쉬

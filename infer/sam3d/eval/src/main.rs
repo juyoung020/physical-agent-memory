@@ -482,8 +482,11 @@ fn evaluate(v: &[V3], f: &[[u32; 3]], vis: Option<&[bool]>, gt_mm: V3) -> Metric
     let b2m = bs.iter().map(|p| g.nearest(*p)).sum::<f64>() / bs.len() as f64;
     let chamfer = 0.5 * (m2b + b2m) * 1e3;
     // IoU: 1 mm 칸, 메쉬 안쪽 = z 방향 광선 교차 짝수
-    let vb: Vec<V3> = v.iter().map(|p| to_box(*p)).collect();
-    let iou = voxel_iou(&vb, f, d, 0.001);
+    // IoU: 생성 메쉬에 떠 있는 안쪽 조각이 있으면 홀짝 세기가 틀리므로 닫기(res 128)로 다시 짠 메쉬로
+    let mut mm = Mesh { verts: v.iter().map(|p| p.map(|x| x as f32)).collect(), faces: f.to_vec(), labels: vec![] };
+    let wt = mm.watertight(128).unwrap();
+    let vb: Vec<V3> = verts(&wt).iter().map(|p| to_box(*p)).collect();
+    let iou = voxel_iou(&vb, &wt.faces, d, 0.001);
     // 보이는 / 추정 꼭짓점 → 상자 표면 평균 거리(mm)
     let (mut sv, mut nv, mut si, mut ni) = (0.0, 0, 0.0, 0);
     if let Some(vis) = vis {
