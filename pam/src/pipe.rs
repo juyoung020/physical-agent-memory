@@ -33,6 +33,8 @@ pub struct Perception {
 /// `near` 는 그 둘레 24 px 띠까지 넓힌 것(쥔 물체 거르기)
 pub struct Excl {
     pub sm: kin::SelfMask,
+    /// 집게 밖 팔(손목 · 팔뚝 · 위팔 · 어깨 · 받침): 자세마다 그림(카메라가 뒤를 보면 팔 자신이 보임)
+    pub arm: Option<kin::SelfMask>,
     near: std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<Vec<u8>>>>,
 }
 pub struct ExclNow {
@@ -54,7 +56,20 @@ impl ExclNow {
 impl Excl {
     pub fn new(robot: &kin::Robot, meshdir: &std::path::Path) -> Excl {
         let sm = kin::SelfMask::new(robot, meshdir, &["gripper", "moving_jaw_so101_v1"], 4).unwrap_or_else(|e| panic!("self mask: {e}"));
-        Excl { sm, near: Default::default() }
+        let arm = kin::SelfMask::new(robot, meshdir, &["base", "shoulder", "upper_arm", "lower_arm", "wrist"], 4).ok();
+        Excl { sm, arm, near: Default::default() }
+    }
+    /// 집게 + 지금 자세의 팔 전체 마스크(분할 · 지도에서 로봇 자신을 뺌)
+    pub fn now_q(&self, robot: &kin::Robot, q: &[f64; 6], intr: &kin::Intr) -> ExclNow {
+        let mut e = self.now(robot, q[5], intr);
+        if let Some(arm) = &self.arm {
+            let a = arm.render(robot, q, intr);
+            if a.iter().any(|x| *x == 1) {
+                let m: Vec<u8> = e.m.iter().zip(&a).map(|(x, y)| x | y).collect();
+                e.m = std::sync::Arc::new(m);
+            }
+        }
+        e
     }
     pub fn now(&self, robot: &kin::Robot, grip_q: f64, intr: &kin::Intr) -> ExclNow {
         let m = self.sm.mask(robot, grip_q, intr);
@@ -171,7 +186,7 @@ impl Perception {
         tm.seg_ms = t1.elapsed().as_secs_f64() * 1e3;
         let t2 = Instant::now();
         // 거르기: 화면 30 % 넘는 마스크(책상 면), 집게 자리와 많이 겹침, 발자국 크기
-        let ex = excl.now(&mem.robot, q[5], &intr);
+        let ex = excl.now_q(&mem.robot, &q, &intr);
         let holding = state[5] < 0.45;
         // 단안 깊이: 물체 마스크 · 집게 밖 책상 화소로 맞춤
         let mono_src = match self.mono.as_mut() {

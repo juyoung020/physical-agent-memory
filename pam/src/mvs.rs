@@ -190,3 +190,30 @@ pub fn sweep_each(r: &Key, nb: &[&Key], step: usize, skip: &dyn Fn(usize, usize)
         }
     }
 }
+
+/// 기선을 고른 이웃: 카메라 거리 bmin–bmax, 보는 방향 차 30° 안, 책상 평면 겹침 50 % 이상 중 기선이 큰 순 셋
+/// (기선이 클수록 높이 1 mm 당 시차가 커서 낮은 물체 높이가 잘 나옴)
+pub fn pick_wide<'a>(r: &Key, ring: &'a [Key], bmin: f64, bmax: f64) -> Vec<&'a Key> {
+    let fr = kin::col(&r.cam.r, 2);
+    let grid: Vec<V3> = (0..25)
+        .filter_map(|k| {
+            let (u, v) = ((k % 5) as f64 * 0.2 + 0.1, (k / 5) as f64 * 0.2 + 0.1);
+            let ry = r.intr.ray(&r.cam, u * r.w as f64, v * r.h as f64);
+            (ry[2] < -0.05).then(|| kin::add(r.cam.p, kin::scale(ry, (kin::DESK_Z - r.cam.p[2]) / ry[2])))
+        })
+        .collect();
+    let mut c: Vec<(&Key, f64)> = ring
+        .iter()
+        .filter_map(|k| {
+            let b = kin::norm(kin::sub(k.cam.p, r.cam.p));
+            let ang = kin::dot(fr, kin::col(&k.cam.r, 2)).clamp(-1.0, 1.0).acos();
+            if !(bmin..bmax).contains(&b) || ang > 30f64.to_radians() || grid.is_empty() {
+                return None;
+            }
+            let inside = grid.iter().filter(|p| k.intr.project(&k.cam, **p).is_some_and(|(u, v, _)| u > 4.0 && v > 4.0 && u < k.w as f64 - 4.0 && v < k.h as f64 - 4.0)).count() as f64 / grid.len() as f64;
+            (inside >= 0.5).then_some((k, b))
+        })
+        .collect();
+    c.sort_by(|a, b| b.1.total_cmp(&a.1));
+    c.into_iter().take(3).map(|x| x.0).collect()
+}

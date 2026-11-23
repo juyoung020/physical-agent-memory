@@ -277,6 +277,13 @@ pub fn main(args: &[String]) {
             let recs: Vec<_> = args[2..].iter().map(|p| crate::home(p)).collect();
             println!("{}", rebuild(&robot, &recs, &out));
         }
+        Some("eraser") => {
+            // mapeval eraser <depth|stereo> <기선 최소 m> <에피소드…>
+            let st = args[1] == "stereo";
+            let bmin: f64 = args[2].parse().unwrap();
+            let eps: Vec<_> = args[3..].iter().map(|p| crate::home(p)).collect();
+            println!("{}", eraser(&robot, &eps, st, bmin));
+        }
         _ => panic!("mapeval mapstat <ply…> | stereo <기록…> | overlay <기록> <번호> <ply> <out.png>"),
     }
 }
@@ -405,7 +412,7 @@ fn kf_depth(robot: &kin::Robot, da3: &crate::depth::Da3File, excl: &pipe::Excl, 
     let (rgb, w, h) = pipe::decode(&std::fs::read(jpg).ok()?).ok()?;
     let cam = robot.camera(q);
     let intr = robot.intrinsics(w, h);
-    let ex = excl.now(robot, q[5], &intr);
+    let ex = excl.now_q(robot, q, &intr);
     let (raw, ow, oh) = da3.get(jpg)?;
     let desk = |u: usize, v: usize| !ex.contains(u as f64, v as f64);
     let al = crate::depth::align(&raw, ow, oh, crate::depth::Kind::Depth, &cam, &intr, &desk, None, Some(1.0))?;
@@ -610,4 +617,73 @@ pub fn rebuild(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) -> s
     s.sort_by(|a, b| a.total_cmp(b));
     let q = |f: f64| if s.is_empty() { f64::NAN } else { s[((s.len() - 1) as f64 * f) as usize] };
     serde_json::json!({"frames": n, "map_ms_p50": q(0.5), "map_ms_p95": q(0.95), "conflict_rate": conflict as f64 / (agree + conflict).max(1) as f64, "zstat": zstat(&pts), "last": m.last})
+}
+
+/// 지우개 높이 · 크기(에피소드마다 집기 전 장면만으로 지도 → 정답 자리 지우개 72 × 27 × 12 mm): 깊이만 / 깊이 + FK 기선 스테레오.
+/// 높이 = 지우개 자리(가장자리 5 mm 안쪽) 점 높이 p80, 크기 = 정답 자리 ±6 cm 창에서 책상 위 5 mm 넘는 점의 긴 · 짧은 축 p2–p98 폭
+pub fn eraser(robot: &kin::Robot, eps: &[std::path::PathBuf], stereo: bool, bmin: f64) -> serde_json::Value {
+    let only_stereo = std::env::var("PAM_STEREO_ONLY").is_ok();
+    let f = std::env::var("PAM_DA3FILE").unwrap_or_else(|_| "~/skillarm/vla/data/osd_real/teach/da3.dl".into());
+    let da3 = crate::depth::Da3File::open(&crate::home(&f)).unwrap();
+    let excl = pipe::Excl::new(robot, &crate::home("~/skillarm/models/so101/assets"));
+    let lag: f64 = std::env::var("PAM_LAG").ok().and_then(|s| s.parse().ok()).unwrap_or(kin::CAM_LAG_S);
+    let (mut hs, mut ls, mut ws, mut st_pts) = (vec![], vec![], vec![], 0usize);
+    for e in eps {
+        let items = source::load(e, lag).unwrap_or_else(|x| panic!("{x}"));
+        let Some((_, ctr, short, _)) = items.iter().find_map(|i| i.gt) else { continue };
+        let mut m = crate::pointmap::HeightMap::default();
+        let mut keys: Vec<mvs::Key> = vec![];
+        for it in &items {
+            if it.gt.is_none_or(|g| g.3 > 1) || it.speed > 0.6 {
+                continue;
+            }
+            let q = kin::rec_to_rad(&it.state);
+            let Some((rgb, w, h, cam, intr, z, ex)) = kf_depth(robot, &da3, &excl, &it.jpg, &q) else { continue };
+            let skip = |u: usize, v: usize| ex.contains(u as f64, v as f64);
+            if !only_stereo {
+                m.integrate(&crate::pointmap::MapFrame { rgb: &rgb, w, h, cam, intr, z: Some(&z), conf: None, skip: &skip, obj: None });
+            }
+            if stereo && keys.last().is_none_or(|k| kin::norm(kin::sub(k.cam.p, cam.p)) > 0.01) {
+                let key = mvs::Key::new(&rgb, w, h, cam, intr);
+                let nb = mvs::pick_wide(&key, &keys, bmin, 0.15);
+                let pts = mvs::sweep(&key, &nb, 1, &skip);
+                st_pts += pts.len();
+                m.add_points(&pts);
+                keys.push(key);
+            }
+        }
+        let tmp = std::env::temp_dir().join(format!("pam_eraser_{}.ply", std::process::id()));
+        let _ = std::fs::write(&tmp, m.ply());
+        let pts = read_ply(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        let long = [-short[1], short[0]];
+        let loc = |p: &[f32; 3]| {
+            let d = [p[0] as f64 - ctr[0], p[1] as f64 - ctr[1]];
+            (d[0] * long[0] + d[1] * long[1], d[0] * short[0] + d[1] * short[1], p[2] as f64 - kin::DESK_Z)
+        };
+        let mut inner: Vec<f64> = pts.iter().map(|(p, _)| loc(p)).filter(|(a, b, _)| a.abs() < 0.031 && b.abs() < 0.0085).map(|x| x.2 * 1000.0).collect();
+        inner.sort_by(|a, b| a.total_cmp(b));
+        if inner.len() >= 20 {
+            hs.push(inner[inner.len() * 8 / 10]);
+        }
+        let mut al: Vec<f64> = vec![];
+        let mut bl: Vec<f64> = vec![];
+        for (p, _) in &pts {
+            let (a, b, hz) = loc(p);
+            if a.abs() < 0.06 && b.abs() < 0.06 && hz > 0.005 {
+                al.push(a);
+                bl.push(b);
+            }
+        }
+        if al.len() >= 50 {
+            al.sort_by(|x, y| x.total_cmp(y));
+            bl.sort_by(|x, y| x.total_cmp(y));
+            let span = |v: &Vec<f64>| (v[v.len() * 98 / 100] - v[v.len() * 2 / 100]) * 1000.0;
+            ls.push(span(&al));
+            ws.push(span(&bl));
+        }
+    }
+    serde_json::json!({"episodes": eps.len(), "stereo": stereo, "baseline_min_m": bmin, "stereo_points": st_pts,
+        "height_mm_p50": med(&mut hs.clone()), "height_err_mm_p50": med(&mut hs.iter().map(|h| (h - 12.0).abs()).collect::<Vec<_>>()), "n_height": hs.len(),
+        "length_mm_p50": med(&mut ls.clone()), "width_mm_p50": med(&mut ws.clone()), "n_size": ls.len()})
 }

@@ -698,8 +698,14 @@ impl SelfMask {
             return m.clone();
         }
         let q = [0.0, 0.0, 0.0, 0.0, 0.0, key.0 as f64 * 0.02];
-        let w = robot.bodies_world(&q);
-        let cam = robot.camera(&q);
+        let m = std::sync::Arc::new(self.render(robot, &q, intr));
+        self.cache.lock().unwrap().insert(key, m.clone());
+        m
+    }
+    /// 관절값 q 그대로 그린 마스크(기억 안 함): 집게 몸체 밖의 팔 부분(손목 · 팔뚝 · 받침)처럼 자세마다 다른 것
+    pub fn render(&self, robot: &Robot, q: &[f64; 6], intr: &Intr) -> Vec<u8> {
+        let w = robot.bodies_world(q);
+        let cam = robot.camera(q);
         let (mw, mh) = (intr.w / self.scale, intr.h / self.scale);
         let mut m = vec![0u8; mw * mh];
         let s = self.scale as f64;
@@ -759,8 +765,6 @@ impl SelfMask {
                 }
             }
         }
-        let m = std::sync::Arc::new(m);
-        self.cache.lock().unwrap().insert(key, m.clone());
         m
     }
 }
