@@ -96,7 +96,7 @@ impl SlamRun {
         let (tx, rx) = std::sync::mpsc::channel::<slam::Frame>();
         let src = Box::new(slam::io::ChannelSource::new(rx));
         let ini = crate::home("~/pam/slam/rtabmap_pi.ini");
-        let mut argv: Vec<String> = ["slam", "--realsense", "--no-boost", "--config", &ini.to_string_lossy(), "--queue", "8", "--Vis/MinDepth", "0.08", "--Vis/MaxDepth", "1.2", "--Rtabmap/DetectionRate", "5"]
+        let mut argv: Vec<String> = ["slam", "--realsense", "--config", &ini.to_string_lossy(), "--queue", "8", "--Vis/MinDepth", "0.08", "--Vis/MaxDepth", "1.2", "--Rtabmap/DetectionRate", "5"]
             .iter()
             .map(|s| s.to_string())
             .collect();

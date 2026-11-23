@@ -806,6 +806,24 @@ impl OdometryKlt {
             if dt_ * 1000.0 > gm || da > gd {
                 transform = r;
                 pose = self.pose.mul(&r);
+            } else if fk_tscale() {
+                // PAM_SLAM_FKSCALE=1: 3D 점이 단안 깊이(장면마다 배율 수 %)라 PnP 이동 크기가 배율만큼 틀어짐 —
+                // 회전 · 이동 방향은 광류에서, 이동 크기는 FK 상대 움직임에서
+                let (tv, tf) = ([transform.0[3], transform.0[7], transform.0[11]], [r.0[3], r.0[7], r.0[11]]);
+                let nv = (tv[0] * tv[0] + tv[1] * tv[1] + tv[2] * tv[2]).sqrt();
+                let nf = (tf[0] * tf[0] + tf[1] * tf[1] + tf[2] * tf[2]).sqrt();
+                let mut t2 = transform;
+                if nv > 1e-4 {
+                    for (k, i) in [3usize, 7, 11].into_iter().enumerate() {
+                        t2.0[i] = tv[k] * nf / nv;
+                    }
+                } else {
+                    for i in [3usize, 7, 11] {
+                        t2.0[i] = r.0[i];
+                    }
+                }
+                transform = t2;
+                pose = self.pose.mul(&t2);
             }
         }
         if dt > 0.0 {
@@ -890,4 +908,10 @@ mod tests {
         let r = track_one(&a, &c, [120.0, 100.0], [163.0, 121.0]).unwrap();
         assert!((r[0] - 165.0).abs() < 0.3 && (r[1] - 120.0).abs() < 0.3, "{r:?}");
     }
+}
+
+/// PAM: 위치 추적 이동 크기를 FK 상대 움직임에서(PAM_SLAM_FKSCALE=1, 기본 꺼짐)
+fn fk_tscale() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PAM_SLAM_FKSCALE").is_ok_and(|s| s == "1"))
 }
