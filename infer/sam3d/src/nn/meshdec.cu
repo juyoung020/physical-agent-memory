@@ -150,28 +150,25 @@ void MeshDec::release() {
 
 void MeshDec::ensure(int n, Stream& s) {
   if (n <= cap_) return;
-  cap_ = n;
-  const int64_t N = n, N1 = N * 8, N2 = N * 64;
-  x_ = Tensor::empty(Shape{N, C}, DType::F16, s);
-  h_ = Tensor::empty(Shape{N, C}, DType::F16, s);
-  qkv_ = Tensor::empty(Shape{N, 3 * C}, DType::F16, s);
-  att_ = Tensor::empty(Shape{N, C}, DType::F16, s);
-  mlp_ = Tensor::empty(Shape{N, 4 * C}, DType::F16, s);
-  in16_ = Tensor::empty(Shape{N, 8}, DType::F16, s);
-  pos_ = Tensor::empty(Shape{N, C}, DType::F32, s);
-  gstat_ = Tensor::empty(Shape{128}, DType::F32, s);  // double 32×2
-  perm_ = Tensor::empty(Shape{2 * N}, DType::I32, s);
-  win_off_ = Tensor::empty(Shape{2 * N * 4 * 2}, DType::I32, s);
-  big_a_ = Tensor::empty(Shape{std::max(N1 * 192, N2 * 96)}, DType::F16, s);
-  big_b_ = Tensor::empty(Shape{std::max(N1 * 192, N2 * 96)}, DType::F16, s);
-  big_c_ = Tensor::empty(Shape{std::max(N1 * 192, N2 * 96)}, DType::F16, s);
-  nbr_ = Tensor::empty(Shape{2 * N2 * 27}, DType::I32, s);
-  coords_dev_ = Tensor::empty(Shape{N2 * 3}, DType::I32, s);
-  out_ = Tensor::empty(Shape{N2, OUT}, DType::F32, s);
+  const int64_t N = n, N1 = N * 8, N2 = N * 64, BIG = std::max(N1 * 192, N2 * 96);
+  // 모두 잡은 뒤에만 바꿈(중간에 실패하면 예외, 기존 버퍼 · cap_ 그대로)
+  struct A { Tensor* dst; Shape sh; DType dt; };
+  const A list[] = {{&x_, Shape{N, C}, DType::F16},        {&h_, Shape{N, C}, DType::F16},         {&qkv_, Shape{N, 3 * C}, DType::F16},
+                    {&att_, Shape{N, C}, DType::F16},      {&mlp_, Shape{N, 4 * C}, DType::F16},   {&in16_, Shape{N, 8}, DType::F16},
+                    {&pos_, Shape{N, C}, DType::F32},      {&gstat_, Shape{128}, DType::F32},      {&perm_, Shape{2 * N}, DType::I32},
+                    {&win_off_, Shape{2 * N * 8}, DType::I32}, {&big_a_, Shape{BIG}, DType::F16},  {&big_b_, Shape{BIG}, DType::F16},
+                    {&big_c_, Shape{BIG}, DType::F16},     {&nbr_, Shape{2 * N2 * 27}, DType::I32}, {&coords_dev_, Shape{N2 * 3}, DType::I32},
+                    {&out_, Shape{N2, OUT}, DType::F32}};
+  const int K = int(sizeof(list) / sizeof(list[0]));
+  std::vector<Tensor> t(K + 1);
+  for (int i = 0; i < K; i++) t[i] = Tensor::empty(list[i].sh, list[i].dt, s);
   if (!vol_.data()) {
-    vol_ = Tensor::empty(Shape{int64_t(256) * 256 * 256}, DType::I32, s);
-    PAM_CUDA(cudaMemsetAsync(vol_.data(), 0xff, vol_.bytes(), s.get()));
+    t[K] = Tensor::empty(Shape{int64_t(256) * 256 * 256}, DType::I32, s);
+    PAM_CUDA(cudaMemsetAsync(t[K].data(), 0xff, t[K].bytes(), s.get()));
+    vol_ = std::move(t[K]);
   }
+  for (int i = 0; i < K; i++) *list[i].dst = std::move(t[i]);
+  cap_ = n;
 }
 
 void MeshDec::group_norm_silu(const __half* x, int N, int Cc, const float* g, const float* b, __half* y, cudaStream_t st) {
@@ -183,7 +180,7 @@ void MeshDec::group_norm_silu(const __half* x, int N, int Cc, const float* g, co
 
 void MeshDec::forward(const std::vector<int>& co, const float* feats, cudaStream_t st) {
   const int N = int(co.size() / 3);
-  ensure(N, *ens_);
+  PAM_CHECK(N > 0 && N <= cap_, "메쉬 복호 칸 %d > 예약 %d", N, cap_);
   // 입력 + 자리 묻기(축마다 sin 128 · cos 128)
   {
     std::vector<float> pe(size_t(N) * C);

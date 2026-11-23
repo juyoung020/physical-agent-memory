@@ -1,11 +1,10 @@
 // FlexiCubes 메쉬 뽑기(추론 경로, 희소): 256³ 칸 특징 101(sdf 8 · 변형 24 · 가중치 21 · 색 48) → 꼭짓점 · 면
-// 공식 SparseFeatures2Mesh + FlexiCubes(조밀 257³)와 같은 결과를 표면 근처 칸만으로 만듦
+// 공식 SparseFeatures2Mesh + FlexiCubes(조밀 257³)와 같은 결과를, 활성 칸을 둘러싼 상자 안 조밀 배열로 만듦
 #include "flexicubes.hpp"
 
 #include <algorithm>
-#include <cstdint>
 #include <cmath>
-#include <unordered_map>
+#include <cstdint>
 
 #include "flexicubes_tables.hpp"
 
@@ -20,122 +19,92 @@ inline float sigm(float x) { return 1.f / (1.f + std::exp(-x)); }
 void flexicubes_mesh(const std::vector<int>& coords, const float* feats, int res, std::vector<float>& V, std::vector<int>& Fc) {
   V.clear(), Fc.clear();
   const int n = int(coords.size() / 3);
-  const int64_t rv = res + 1;
-  auto vid = [&](int x, int y, int z) { return (int64_t(x) * rv + y) * rv + z; };
-  auto cid = [&](int x, int y, int z) { return (int64_t(x) * res + y) * res + z; };
-  // 1) 칸 → 꼭짓점 평균(sdf + 편향, 변형)
-  struct VA { double s = 0, d[3] = {0, 0, 0}; int c = 0; };
-  std::unordered_map<int64_t, VA> va;
-  va.reserve(size_t(n) * 3);
-  std::unordered_map<int64_t, int> active;  // 칸 → 행
-  active.reserve(size_t(n) * 2);
+  if (n == 0) return;
+  // 상자: 활성 칸 ± 1(이웃 칸 · 꼭짓점 포함)
+  int lo[3] = {res, res, res}, hi[3] = {0, 0, 0};
+  for (int i = 0; i < n; i++)
+    for (int a = 0; a < 3; a++) lo[a] = std::min(lo[a], coords[3 * i + a]), hi[a] = std::max(hi[a], coords[3 * i + a]);
+  for (int a = 0; a < 3; a++) lo[a] = std::max(lo[a] - 1, 0), hi[a] = std::min(hi[a] + 2, res);  // 꼭짓점 hi 까지
+  const int dx = hi[0] - lo[0] + 1, dy = hi[1] - lo[1] + 1, dz = hi[2] - lo[2] + 1;  // 꼭짓점 격자 크기
+  (void)dx;
+  const size_t NV = size_t(dx) * dy * dz;
+  auto lv = [&](int x, int y, int z) { return (size_t(x - lo[0]) * dy + (y - lo[1])) * dz + (z - lo[2]); };
+  // 1) 꼭짓점 평균(sdf + 편향, 변형)
+  std::vector<float> ss(NV, 0.f), dd(NV * 3, 0.f);
+  std::vector<uint8_t> cnt(NV, 0);
+  std::vector<int> act(NV, -1);  // 칸(같은 좌표 원점) → 행
   const float bias = -1.f / res;
   for (int i = 0; i < n; i++) {
     const int* c = &coords[3 * i];
-    active[cid(c[0], c[1], c[2])] = i;
+    act[lv(c[0], c[1], c[2])] = i;
     const float* f = feats + int64_t(i) * 101;
     for (int j = 0; j < 8; j++) {
-      VA& a = va[vid(c[0] + CORNER[j][0], c[1] + CORNER[j][1], c[2] + CORNER[j][2])];
-      a.s += f[j] + bias;
-      for (int k = 0; k < 3; k++) a.d[k] += f[8 + j * 3 + k];
-      a.c++;
+      const size_t k = lv(c[0] + CORNER[j][0], c[1] + CORNER[j][1], c[2] + CORNER[j][2]);
+      ss[k] += f[j] + bias;
+      for (int t = 0; t < 3; t++) dd[3 * k + t] += f[8 + j * 3 + t];
+      cnt[k]++;
     }
   }
-  struct Vert { float s; float x[3]; };
-  std::unordered_map<int64_t, Vert> vert;
-  vert.reserve(va.size());
-  for (auto& [k, a] : va) {
-    Vert v;
-    v.s = float(a.s / a.c);
-    const int x = int(k / (rv * rv)), y = int((k / rv) % rv), z = int(k % rv);
-    const int g[3] = {x, y, z};
-    for (int t = 0; t < 3; t++) v.x[t] = float(g[t]) / res - 0.5f + (1.f - 1e-8f) / (res * 2) * std::tanh(float(a.d[t] / a.c));
-    vert[k] = v;
-  }
-  auto getv = [&](int64_t k) -> Vert {
-    auto it = vert.find(k);
-    if (it != vert.end()) return it->second;
-    Vert v;
-    v.s = 1.f;
-    const int x = int(k / (rv * rv)), y = int((k / rv) % rv), z = int(k % rv);
-    v.x[0] = float(x) / res - 0.5f, v.x[1] = float(y) / res - 0.5f, v.x[2] = float(z) / res - 0.5f;
-    return v;
-  };
-  // 2) 표면 칸 후보: 음수 꼭짓점을 공유하는 칸
-  std::vector<int64_t> cand;
-  for (auto& [k, v] : vert) {
-    if (!(v.s < 0)) continue;
-    const int x = int(k / (rv * rv)), y = int((k / rv) % rv), z = int(k % rv);
-    for (int j = 0; j < 8; j++) {
-      const int cx = x - CORNER[j][0], cy = y - CORNER[j][1], cz = z - CORNER[j][2];
-      if (cx < 0 || cy < 0 || cz < 0 || cx >= res || cy >= res || cz >= res) continue;
-      cand.push_back(cid(cx, cy, cz));
-    }
-  }
-  std::sort(cand.begin(), cand.end());
-  cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
-  struct Cube { int64_t id; int x, y, z; int occ; int64_t v[8]; float s[8]; float beta[12], alpha[8], gamma; int cas; };
+  std::vector<float> S(NV, 1.f), X(NV * 3);
+  for (int x = lo[0]; x <= hi[0]; x++)
+    for (int y = lo[1]; y <= hi[1]; y++)
+      for (int z = lo[2]; z <= hi[2]; z++) {
+        const size_t k = lv(x, y, z);
+        const int g[3] = {x, y, z};
+        if (cnt[k]) {
+          S[k] = ss[k] / cnt[k];
+          for (int t = 0; t < 3; t++) X[3 * k + t] = float(g[t]) / res - 0.5f + (1.f - 1e-8f) / (res * 2) * std::tanh(dd[3 * k + t] / cnt[k]);
+        } else {
+          for (int t = 0; t < 3; t++) X[3 * k + t] = float(g[t]) / res - 0.5f;
+        }
+      }
+  // 2) 표면 칸(상자 안 모든 칸, 꼭짓점 부호가 섞임) — 칸 번호 순(x 가 가장 느림)
+  struct Cube { int x, y, z, occ, cas; size_t v[8]; float beta[12], alpha[8], gamma; };
   std::vector<Cube> sc;
-  for (int64_t c : cand) {
-    Cube q;
-    q.id = c;
-    q.x = int(c / (int64_t(res) * res)), q.y = int((c / res) % res), q.z = int(c % res);
-    int sum = 0;
-    q.occ = 0;
-    for (int j = 0; j < 8; j++) {
-      q.v[j] = vid(q.x + CORNER[j][0], q.y + CORNER[j][1], q.z + CORNER[j][2]);
-      q.s[j] = getv(q.v[j]).s;
-      if (q.s[j] < 0) q.occ |= 1 << j, sum++;
-    }
-    if (sum == 0 || sum == 8) continue;
-    auto it = active.find(c);
-    const float* w = it != active.end() ? feats + int64_t(it->second) * 101 + 32 : nullptr;
-    for (int e = 0; e < 12; e++) q.beta[e] = std::tanh(w ? w[e] : 0.f) * 0.99f + 1.f;
-    for (int j = 0; j < 8; j++) q.alpha[j] = std::tanh(w ? w[12 + j] : 0.f) * 0.99f + 1.f;
-    q.gamma = sigm(w ? w[20] : 0.f) * 0.99f + (1.f - 0.99f) / 2;
-    q.cas = q.occ;
-    sc.push_back(q);
-  }
+  std::vector<int> cidx(NV, -1);  // 칸 원점 → 표면 칸 번호
+  for (int x = lo[0]; x < hi[0]; x++)
+    for (int y = lo[1]; y < hi[1]; y++)
+      for (int z = lo[2]; z < hi[2]; z++) {
+        Cube q;
+        q.x = x, q.y = y, q.z = z;
+        int sum = 0;
+        q.occ = 0;
+        for (int j = 0; j < 8; j++) {
+          q.v[j] = lv(x + CORNER[j][0], y + CORNER[j][1], z + CORNER[j][2]);
+          if (S[q.v[j]] < 0) q.occ |= 1 << j, sum++;
+        }
+        if (sum == 0 || sum == 8) continue;
+        const int row = act[lv(x, y, z)];
+        const float* w = row >= 0 ? feats + int64_t(row) * 101 + 32 : nullptr;
+        for (int e = 0; e < 12; e++) q.beta[e] = std::tanh(w ? w[e] : 0.f) * 0.99f + 1.f;
+        for (int j = 0; j < 8; j++) q.alpha[j] = std::tanh(w ? w[12 + j] : 0.f) * 0.99f + 1.f;
+        q.gamma = sigm(w ? w[20] : 0.f) * 0.99f + (1.f - 0.99f) / 2;
+        q.cas = q.occ;
+        cidx[lv(x, y, z)] = int(sc.size());
+        sc.push_back(q);
+      }
   if (sc.empty()) return;
   // 3) 모호한 경우 고침(check_table): 이웃 칸도 문제 경우면 바꿈
-  std::unordered_map<int64_t, int> sidx;
-  sidx.reserve(sc.size() * 2);
-  for (size_t i = 0; i < sc.size(); i++) sidx[sc[i].id] = int(i);
   std::vector<int> newcase(sc.size());
   for (size_t i = 0; i < sc.size(); i++) {
     const short* pc = &fc::check_table[sc[i].occ * 5];
     newcase[i] = sc[i].occ;
     if (pc[0] != 1) continue;
     const int ax = sc[i].x + pc[1], ay = sc[i].y + pc[2], az = sc[i].z + pc[3];
-    if (ax < 0 || ay < 0 || az < 0 || ax >= res || ay >= res || az >= res) continue;
-    auto it = sidx.find(cid(ax, ay, az));
-    if (it == sidx.end()) continue;
-    if (fc::check_table[sc[it->second].occ * 5] == 1) newcase[i] = pc[4];
+    if (ax < lo[0] || ay < lo[1] || az < lo[2] || ax >= hi[0] || ay >= hi[1] || az >= hi[2]) continue;
+    const int j = cidx[lv(ax, ay, az)];
+    if (j >= 0 && fc::check_table[sc[j].occ * 5] == 1) newcase[i] = pc[4];
   }
   for (size_t i = 0; i < sc.size(); i++) sc[i].cas = newcase[i];
-  // 4) 표면 모서리: (a,b) 순서 그대로(같은 모서리는 어느 칸에서나 같은 방향)
-  struct Edge { int64_t a, b; int count; int surf; };
-  std::unordered_map<uint64_t, int> emap;
-  std::vector<Edge> edges;
-  emap.reserve(sc.size() * 8);
-  std::vector<int> cube_edge(sc.size() * 12);
-  for (size_t i = 0; i < sc.size(); i++)
-    for (int e = 0; e < 12; e++) {
-      const int64_t a = sc[i].v[EDGE[2 * e]], b = sc[i].v[EDGE[2 * e + 1]];
-      const uint64_t key = uint64_t(std::min(a, b)) * uint64_t(rv * rv * rv) + uint64_t(std::max(a, b));
-      auto it = emap.find(key);
-      int idx;
-      if (it == emap.end()) {
-        idx = int(edges.size());
-        emap[key] = idx;
-        const bool sa = sc[i].s[EDGE[2 * e]] < 0, sb = sc[i].s[EDGE[2 * e + 1]] < 0;
-        edges.push_back({a, b, 0, sa != sb});
-      } else {
-        idx = it->second;
-      }
-      edges[idx].count++;
-      cube_edge[i * 12 + e] = idx;
-    }
+  // 4) 모서리 번호 = (작은 꼭짓점, 축)
+  auto edge_id = [&](size_t a, size_t b) {
+    const size_t m = std::min(a, b), d = std::max(a, b) - m;
+    const int axis = d == size_t(dy) * dz ? 0 : d == size_t(dz) ? 1 : 2;
+    return m * 3 + axis;
+  };
+  std::vector<uint8_t> ecount(NV * 3, 0);
+  for (auto& q : sc)
+    for (int e = 0; e < 12; e++) ecount[edge_id(q.v[EDGE[2 * e]], q.v[EDGE[2 * e + 1]])]++;
   // 5) 쌍대 꼭짓점: 경우마다 모서리 묶음의 가중 교차점 평균
   std::vector<int> vd_of(sc.size() * 12, -1);
   std::vector<float> vd_gamma;
@@ -149,10 +118,10 @@ void flexicubes_mesh(const std::vector<int>& coords, const float* feats, int res
         const int e = fc::dmc_table[(q.cas * 4 + k) * 7 + m];
         if (e < 0) continue;
         const int ca = EDGE[2 * e], cb = EDGE[2 * e + 1];
-        const Vert A = getv(q.v[ca]), B = getv(q.v[cb]);
-        const double w0 = double(A.s) * q.alpha[ca], w1 = double(B.s) * q.alpha[cb];
+        const size_t A = q.v[ca], B = q.v[cb];
+        const double w0 = double(S[A]) * q.alpha[ca], w1 = double(S[B]) * q.alpha[cb];
         const double den = w1 - w0;
-        for (int t = 0; t < 3; t++) acc[t] += (double(A.x[t]) * w1 - double(B.x[t]) * w0) / den * q.beta[e];
+        for (int t = 0; t < 3; t++) acc[t] += (double(X[3 * A + t]) * w1 - double(X[3 * B + t]) * w0) / den * q.beta[e];
         bs += q.beta[e];
         vd_of[i * 12 + e] = vi;
       }
@@ -160,20 +129,26 @@ void flexicubes_mesh(const std::vector<int>& coords, const float* feats, int res
       vd_gamma.push_back(q.gamma);
     }
   }
-  // 6) 네 칸이 공유하는 표면 모서리마다 사각형 → 삼각형 둘(γ 로 대각선 고름)
-  std::vector<std::vector<int>> around(edges.size());
+  // 6) 네 칸이 공유하는 표면 모서리마다 사각형(칸 번호 순) → 삼각형 둘(γ 로 대각선)
+  std::vector<int> quad(NV * 3 * 4, -1);
+  std::vector<uint8_t> qn(NV * 3, 0);
+  std::vector<size_t> qa(NV * 3, 0);  // 모서리 첫 꼭짓점(표의 방향)
   for (size_t i = 0; i < sc.size(); i++)
     for (int e = 0; e < 12; e++) {
-      const int idx = cube_edge[i * 12 + e];
-      if (edges[idx].surf && edges[idx].count == 4) around[idx].push_back(vd_of[i * 12 + e]);
+      const size_t a = sc[i].v[EDGE[2 * e]], b = sc[i].v[EDGE[2 * e + 1]];
+      if ((S[a] < 0) == (S[b] < 0)) continue;
+      const size_t id = edge_id(a, b);
+      if (ecount[id] != 4) continue;
+      if (qn[id] < 4) quad[id * 4 + qn[id]] = vd_of[i * 12 + e];
+      qn[id]++;
+      qa[id] = a;
     }
-  for (size_t k = 0; k < edges.size(); k++) {
-    if (!edges[k].surf || edges[k].count != 4) continue;
-    const auto& q4 = around[k];
-    if (q4.size() != 4 || q4[0] < 0 || q4[1] < 0 || q4[2] < 0 || q4[3] < 0) continue;
-    const float sa = getv(edges[k].a).s;
+  for (size_t id = 0; id < NV * 3; id++) {
+    if (qn[id] != 4) continue;
+    const int* q4 = &quad[id * 4];
+    if (q4[0] < 0 || q4[1] < 0 || q4[2] < 0 || q4[3] < 0) continue;
     int q[4];
-    if (sa > 0) q[0] = q4[0], q[1] = q4[1], q[2] = q4[3], q[3] = q4[2];
+    if (S[qa[id]] > 0) q[0] = q4[0], q[1] = q4[1], q[2] = q4[3], q[3] = q4[2];
     else q[0] = q4[2], q[1] = q4[3], q[2] = q4[1], q[3] = q4[0];
     const float g02 = vd_gamma[q[0]] * vd_gamma[q[2]], g13 = vd_gamma[q[1]] * vd_gamma[q[3]];
     if (g02 > g13) Fc.insert(Fc.end(), {q[0], q[1], q[2], q[0], q[2], q[3]});

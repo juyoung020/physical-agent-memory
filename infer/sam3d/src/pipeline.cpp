@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 #include <random>
 
 #include "flexicubes.hpp"
@@ -211,13 +213,28 @@ void decode_pose(const float* pose, const float scale[3], const float shift[3], 
 
 Pipeline::Pipeline(const std::string& weights, const PipeOpts& o) : o_(o), st_(pam::SafeTensors::open(weights)) {
   W w{&st_, &s_, ""};
+  auto mb = [&](const char* what) {
+    if (getenv("SAM3D_MEMLOG")) fprintf(stderr, "[sam3d] %-10s %6.0f MB\n", what, pam::memory_in_use() / 1048576.0);
+  };
   cond_ = std::make_unique<Cond>(w.sub("dino."), w.sub("ss.cond."), w.sub("ss.pm."), w.sub("slat.cond."), o_.resident, s_);
+  mb("cond");
   ssf_ = std::make_unique<SSFlow>(w.sub("ss.flow."), 2, Cond::SS_N, o_.resident, s_);
+  mb("ssflow");
   ssd_ = std::make_unique<SSDec>(w.sub("ss.dec."), s_);
-  slf_ = std::make_unique<SlatFlow>(w.sub("slat.flow."), 16, Cond::SLAT_N, o_.resident, s_);
-  md_ = std::make_unique<MeshDec>(w.sub("mesh."), 16, s_);
-  slf_->release();
-  md_->release();
+  mb("ssdec");
+  // 실행 중 할당이 없도록 칸 최대 수(max_voxels)로 모든 버퍼를 지금 잡음
+  slf_ = std::make_unique<SlatFlow>(w.sub("slat.flow."), o_.max_voxels, Cond::SLAT_N, o_.resident, s_);
+  mb("slatflow");
+  md_ = std::make_unique<MeshDec>(w.sub("mesh."), o_.max_voxels, s_);
+  mb("meshdec");
+  geom_.reserve(o_.max_voxels, s_);
+  sx_ = Tensor::empty(Shape{o_.max_voxels, 8}, DType::F32, s_);
+  sv_ = Tensor::empty(Shape{o_.max_voxels, 8}, DType::F32, s_);
+  sv2_ = Tensor::empty(Shape{o_.max_voxels, 8}, DType::F32, s_);
+  if (o_.cache_kv) {  // SS · SLAT 가 번갈아 쓰는 KV 캐시 하나
+    kv_ = Tensor::empty(Shape{int64_t(std::max(ssf_->kv_bytes(), slf_->kv_bytes()) / 2)}, DType::F16, s_);
+  }
+  mb("kv");
   img_ = Tensor::empty(Shape{4, 3, S, S}, DType::F16, s_);
   pm_ = Tensor::empty(Shape{2, 3, S, S}, DType::F32, s_);
   ssc_ = Tensor::empty(Shape{Cond::SS_N, 1024}, DType::F16, s_);
@@ -270,7 +287,7 @@ Result Pipeline::run(const uint8_t* rgb, const uint8_t* mask, const float* depth
     for (auto& v : xs) v = N01(rng);
     xs_.upload(xs.data(), s_), xp_.upload(xp.data(), s_);
   }
-  if (o_.cache_kv) ssf_->cache_kv(true, s_);
+  ssf_->set_kv_cache(o_.cache_kv ? H(kv_) : nullptr);
   const int steps = o_.ss_steps;
   for (int i = 0; i < steps; i++) {
     auto tr = [&](int k) {
@@ -289,7 +306,7 @@ Result Pipeline::run(const uint8_t* rgb, const uint8_t* mask, const float* depth
     axpby_f32(F(vs_), float(t1 - t0), F(xs_), 1.f, 4096 * 8, st);
     axpby_f32(F(vp_), float(t1 - t0), F(xp_), 1.f, 13, st);
   }
-  ssf_->cache_kv(false, s_);  // SS 캐시 풀고 SLAT 캐시 잡음(메모리 한 번에 하나)
+  ssf_->set_kv_cache(nullptr);
   lap(1);
   ssd_->forward(F(xs_), F(logit_), st);
   std::vector<float> lg(64 * 64 * 64), pose(13);
@@ -315,17 +332,14 @@ Result Pipeline::run(const uint8_t* rgb, const uint8_t* mask, const float* depth
   lap(2);
   decode_pose(pose.data(), p.scale, p.shift, r);
   // SLAT
-  SlatGeom g;
+  SlatGeom& g = geom_;
   g.build(co, s_);
-  sx_ = Tensor::empty(Shape{N, 8}, DType::F32, s_);
-  sv_ = Tensor::empty(Shape{N, 8}, DType::F32, s_);
-  sv2_ = Tensor::empty(Shape{N, 8}, DType::F32, s_);
   {
     std::vector<float> x(size_t(N) * 8);
     for (auto& v : x) v = N01(rng);
     sx_.upload(x.data(), s_);
   }
-  if (o_.cache_kv) slf_->cache_kv(true, s_);
+  slf_->set_kv_cache(o_.cache_kv ? H(kv_) : nullptr);
   for (int i = 0; i < o_.slat_steps; i++) {
     const float t0 = float(i) / o_.slat_steps, t1 = float(i + 1) / o_.slat_steps;
     slf_->forward(g, F(sx_), t0 * 1000, false, H(slc_), F(sv_), st);
@@ -335,21 +349,19 @@ Result Pipeline::run(const uint8_t* rgb, const uint8_t* mask, const float* depth
     }
     axpby_f32(F(sv_), t1 - t0, F(sx_), 1.f, int64_t(N) * 8, st);
   }
-  slf_->cache_kv(false, s_);
-  slf_->release();
+  slf_->set_kv_cache(nullptr);
   {
     std::vector<float> x(size_t(N) * 8);
-    sx_.download(x.data(), s_);
+    PAM_CUDA(cudaMemcpyAsync(x.data(), sx_.data(), x.size() * 4, cudaMemcpyDeviceToHost, st));
     s_.sync();
     for (size_t i = 0; i < x.size(); i++) x[i] = x[i] * SLAT_STD[i % 8] + SLAT_MEAN[i % 8];
-    sx_.upload(x.data(), s_);
+    PAM_CUDA(cudaMemcpyAsync(sx_.data(), x.data(), x.size() * 4, cudaMemcpyHostToDevice, st));
   }
   lap(3);
   md_->forward(co, F(sx_), st);
   const int n2 = md_->n256();
   std::vector<float> feats(size_t(n2) * 101);
   PAM_CUDA(cudaMemcpyAsync(feats.data(), md_->out(), feats.size() * 4, cudaMemcpyDeviceToHost, st));
-  md_->release();
   lap(4);
   s3d::flexicubes_mesh(md_->coords256(), feats.data(), 256, r.v, r.f);
   lap(5);

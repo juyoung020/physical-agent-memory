@@ -247,9 +247,9 @@ void SSFlow::forward(const float* shape_in, const float* pose_in, int B, const b
           k_vproj<<<dim3(C / 8, NP), 256, 0, st>>>(F(csum_), s2.ckv.wp + int64_t(C) * C, F(s2.ckv.b) + C, H(att_) + rr * C, C, Hh, D, C);
         } else {
           const __half* kv = H(kv_);
-          if (kvc_.data()) {
-            kv = H(kvc_) + int64_t(l) * ncond_ * 2 * C;
-            if (!kv_valid_) s2.ckv(cond, C, H(kvc_) + int64_t(l) * ncond_ * 2 * C, 2 * C, ncond_, st);
+          if (kvc_) {
+            kv = kvc_ + int64_t(l) * ncond_ * 2 * C;
+            if (!kv_valid_) s2.ckv(cond, C, kvc_ + int64_t(l) * ncond_ * 2 * C, 2 * C, ncond_, st);
           } else {
             s2.ckv(cond, C, H(kv_), 2 * C, ncond_, st);
           }
@@ -281,12 +281,11 @@ void SSFlow::forward(const float* shape_in, const float* pose_in, int B, const b
     for (int j = 0; j < 4; j++) out_pose_[j](H(h_) + (r0 + j) * C, C, F(tmpf_) + (b * 4 + j) * 8, 8, 1, st, ops::Act::None, nullptr, true);
   }
   k_unpack_pose<<<nblk(B * 13), 256, 0, st>>>(F(tmpf_), B, pose_out);
-  if (kvc_.data()) kv_valid_ = true;
+  if (kvc_) kv_valid_ = true;
 }
 
-void SSFlow::cache_kv(bool on, Stream& s) {
-  if (on && !kvc_.data()) kvc_ = Tensor::empty(Shape{int64_t(L) * ncond_ * 2 * C}, DType::F16, s);
-  if (!on) kvc_ = Tensor();
+void SSFlow::set_kv_cache(__half* buf) {
+  kvc_ = buf;
   kv_valid_ = false;
   cond_seen_ = nullptr;
 }

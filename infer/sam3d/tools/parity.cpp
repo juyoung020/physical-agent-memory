@@ -93,6 +93,55 @@ int main(int argc, char** argv) {
     Stream s;
     W w{&st, &s, ""};
     const float MEAN[3] = {0.485f, 0.456f, 0.406f}, STD[3] = {0.229f, 0.224f, 0.225f};
+    if (stages.find('q') != std::string::npos) {  // 단계 수 · CFG 별 품질: 공식(이 참고) 메쉬와 Chamfer(물체 틀 · 카메라 틀 mm)
+      auto rgb = rf("in.rgb"), mk = rf("in.mask"), dep = rf("in.depth"), K = rf("in.K");
+      std::vector<uint8_t> rb(rgb.begin(), rgb.end()), mb(mk.begin(), mk.end());
+      auto rv = rf("mesh.v"), rfc = rf("mesh.f");
+      std::vector<int> RF(rfc.begin(), rfc.end());
+      auto q = rf("pose.rotation"), pt = rf("pose.translation"), ps = rf("pose.scale");
+      // 공식 카메라 틀(OpenCV) 꼭짓점
+      const double qw = q[0], x = q[1], y = q[2], z = q[3];
+      const double Rq[3][3] = {{1 - 2 * (y * y + z * z), 2 * (x * y - z * qw), 2 * (x * z + y * qw)},
+                               {2 * (x * y + z * qw), 1 - 2 * (x * x + z * z), 2 * (y * z - x * qw)},
+                               {2 * (x * z - y * qw), 2 * (y * z + x * qw), 1 - 2 * (x * x + y * y)}};
+      std::vector<float> rvc(rv.size());
+      for (size_t i = 0; i < rv.size() / 3; i++) {
+        double p3[3];
+        for (int c = 0; c < 3; c++) p3[c] = ps[0] * (rv[3 * i] * Rq[0][c] + rv[3 * i + 1] * Rq[1][c] + rv[3 * i + 2] * Rq[2][c]) + pt[c];
+        rvc[3 * i] = float(-p3[0]), rvc[3 * i + 1] = float(-p3[1]), rvc[3 * i + 2] = float(p3[2]);
+      }
+      auto Bo = sample(rv, RF, 100000), Bc = sample(rvc, RF, 100000);
+      const int cfgs[][2] = {{1, 4}, {2, 4}, {2, 8}, {4, 12}, {8, 25}};
+      for (auto& cf : cfgs) {
+        s3dnn::PipeOpts po;
+        po.ss_steps = cf[0], po.slat_steps = cf[1];
+        s3dnn::Pipeline pl(argv[1], po);
+        auto r = pl.run(rb.data(), mb.data(), dep.data(), K.data(), 640, 480);
+        r = pl.run(rb.data(), mb.data(), dep.data(), K.data(), 640, 480);
+        std::vector<float> vc(r.v.size());
+        for (size_t i = 0; i < r.v.size() / 3; i++)
+          for (int a = 0; a < 3; a++)
+            vc[3 * i + a] = r.R[a * 3] * r.s * r.v[3 * i] + r.R[a * 3 + 1] * r.s * r.v[3 * i + 1] + r.R[a * 3 + 2] * r.s * r.v[3 * i + 2] + r.t[a];
+        auto Ao = sample(r.v, r.f, 100000), Ac = sample(vc, r.f, 100000);
+        float tot = 0;
+        for (float m : r.ms) tot += m;
+        printf("[품질] SS %d · SLAT %d: Chamfer 물체 틀 %.4f(긴 변 1), 카메라 틀 %.2f mm, 크기 %.4f(공식 %.4f), 시간 %.0f ms\n", cf[0], cf[1],
+               chamfer(Ao, Bo, 0.01), chamfer(Ac, Bc, 0.002) * 1e3, r.s, ps[0], tot);
+      }
+    }
+    if (stages.find('f') != std::string::npos) {  // FlexiCubes 만(CPU): 참고 특징 → 메쉬
+      auto dc = rf("dec.coords"), df = rf("dec.feats"), rv = rf("mesh.v"), rfc = rf("mesh.f");
+      std::vector<int> co;
+      for (size_t k = 0; k < dc.size(); k += 4) co.push_back(int(dc[k + 1])), co.push_back(int(dc[k + 2])), co.push_back(int(dc[k + 3]));
+      std::vector<float> V;
+      std::vector<int> Fm;
+      auto t0 = std::chrono::steady_clock::now();
+      s3d::flexicubes_mesh(co, df.data(), 256, V, Fm);
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      std::vector<int> RF(rfc.begin(), rfc.end());
+      auto A = sample(V, Fm, 100000), B = sample(rv, RF, 100000);
+      printf("[FlexiCubes] %zu/%zu (공식 %zu/%zu), %.1f ms, Chamfer %.6f\n", V.size() / 3, Fm.size() / 3, rv.size() / 3, RF.size() / 3, ms, chamfer(A, B, 0.01));
+    }
     if (stages.find('p') != std::string::npos) {
       printf("[전처리 · 자세]\n");
       auto rgb = rf("in.rgb"), mk = rf("in.mask"), dep = rf("in.depth"), K = rf("in.K");

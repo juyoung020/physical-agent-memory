@@ -9,6 +9,9 @@ class MeshDec {
  public:
   static constexpr int C = 768, L = 12, Hh = 12, D = 64, OUT = 101;
   MeshDec(const W& w, int max_n64, Stream& s);
+  // 칸 n 개 버퍼 미리 잡기(실패하면 예외, 기존 그대로). forward 는 할당하지 않음
+  void ensure(int n, Stream& s);
+  void release();
   // coords64 [N,3] 호스트(x,y,z), feats [N,8] 장치 F32(정규화 풀린 SLAT) → out [N·64, 101] F32 장치, coords256 [N·64, 3] 호스트
   void forward(const std::vector<int>& coords64, const float* feats, cudaStream_t s);
   const float* out() const { return F(out_); }
@@ -25,10 +28,7 @@ class MeshDec {
     Linear skip;
     int cin = 0, cout = 0;
   };
-  void ensure(int n, Stream& s);   // 칸 n 개 버퍼(모자라면 다시 잡음)
- public:
-  void release();                    // 칸 버퍼 풀기(다음 호출에서 다시 잡음)
- private:
+
   int cap_ = 0;
   Stream* ens_ = nullptr;
   void group_norm_silu(const __half* x, int N, int Cc, const float* g, const float* b, __half* y, cudaStream_t s);

@@ -20,6 +20,8 @@ struct Sam3d : pam::Model {
     s3dnn::PipeOpts po;
     if (const char* e = getenv("SAM3D_STEPS")) sscanf(e, "%d,%d", &po.ss_steps, &po.slat_steps);
     if (const char* e = getenv("SAM3D_RESIDENT")) po.resident = atoi(e) != 0;
+    if (const char* e = getenv("SAM3D_MAX_VOXELS")) po.max_voxels = atoi(e);
+    if (const char* e = getenv("SAM3D_KV_CACHE")) po.cache_kv = atoi(e) != 0;
     if (o.mem_limit_mb) pam::set_memory_limit(o.mem_limit_mb << 20);
     p = std::make_unique<s3dnn::Pipeline>(dir + "/sam3d.safetensors", po);
   }

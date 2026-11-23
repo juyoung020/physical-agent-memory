@@ -19,7 +19,7 @@ struct PipeOpts {
   float slat_cfg = 0.f;
   bool resident = false;     // 가중치를 장치에 두기(아니면 블록마다 흘려 보냄)
   bool cache_kv = true;      // 교차 주의 KV 를 단계 사이 캐시(SS 740 MB, SLAT 540 MB, 단계마다 하나씩)
-  int max_voxels = 42000;
+  int max_voxels = 10000;    // 64³ 겉 칸 최대(이 수로 버퍼를 미리 잡음, 넘으면 그 물체는 오류)
   uint64_t seed = 42;
 };
 
@@ -62,7 +62,8 @@ class Pipeline {
   std::unique_ptr<SSDec> ssd_;
   std::unique_ptr<SlatFlow> slf_;
   std::unique_ptr<MeshDec> md_;
-  Tensor img_, pm_, ssc_, slc_, xs_, xp_, vs_, vp_, vs2_, vp2_, logit_, sx_, sv_, sv2_, sfe_;
+  SlatGeom geom_;
+  Tensor kv_, img_, pm_, ssc_, slc_, xs_, xp_, vs_, vp_, vs2_, vp2_, logit_, sx_, sv_, sv2_, sfe_;
 };
 
 }  // namespace s3dnn

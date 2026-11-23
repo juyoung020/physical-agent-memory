@@ -113,9 +113,9 @@ pam_s3d_gen* pam_s3d_open(const char* weights, const pam_s3d_gen_opts* o, char* 
       if (o->seed) po.seed = o->seed;
     }
     pam::set_memory_limit(mem << 20);
-    auto g = new pam_s3d_gen;
-    g->p = std::make_unique<s3dnn::Pipeline>(weights, po);
-    return g;
+    auto g = std::make_unique<pam_s3d_gen>();
+    g->p = std::make_unique<s3dnn::Pipeline>(weights, po);  // 실패하면 예외 → 잡은 것 모두 풀림
+    return g.release();
   } catch (const std::exception& e) {
     if (err && errlen) snprintf(err, errlen, "%s", e.what());
     return nullptr;

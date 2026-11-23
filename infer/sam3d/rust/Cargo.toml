@@ -7,5 +7,10 @@ description = "pam-sam3d C ABI(include/pam/sam3d.h) 얇은 바인딩: 닫힌 물
 [lib]
 name = "pam_sam3d"
 
+[features]
+default = ["link"]
+# link: pam-infer-sys 가 libpam_sam3d.a 를 링크(PAM 작업 공간). 끄면 부르는 쪽이 링크(평가 도구 eval/)
+link = ["dep:pam-infer-sys"]
+
 [dependencies]
-pam-infer-sys = { path = "../../rust" }
+pam-infer-sys = { path = "../../rust", optional = true }

@@ -12,7 +12,9 @@ struct SlatGeom {
   Tensor parent;                    // [N] → 32³ 칸 번호
   Tensor cnt;                       // [M] F32 자식 수
   Tensor pos32;                     // [M, 1024] F32 자리 묻기
-  void build(const std::vector<int>& coords64, Stream& s);   // x,y,z 순(행 우선), 64 해상도
+  int cap = 0;
+  void reserve(int n, Stream& s);                            // 칸 n 개 버퍼(실패하면 예외)
+  void build(const std::vector<int>& coords64, Stream& s);   // x,y,z 순(행 우선), 64 해상도. 예약 안에서 올리기만
 };
 
 class SlatFlow {
@@ -20,8 +22,10 @@ class SlatFlow {
   static constexpr int C = 1024, IO = 128, L = 24, Hh = 16, D = 64;
   SlatFlow(const W& w, int max_n, int n_cond, bool resident, Stream& s);
   size_t device_bytes() const { return pack_.device_bytes(); }
-  // 교차 주의 KV 캐시(24×5496×2048 F16 ≈ 540 MB)
-  void cache_kv(bool on, Stream& s);
+  // 교차 주의 KV 캐시 버퍼(바깥 소유, kv_bytes() 이상, NULL = 끔)
+  void set_kv_cache(__half* buf);
+  size_t kv_bytes() const { return size_t(L) * ncond_ * 2 * C * 2; }
+  void ensure(int n);   // 칸 n 개 버퍼 미리 잡기(실패하면 예외, 기존 그대로)
   void release();   // 칸 버퍼 풀기
   // x [N,8] F32 → v [N,8] F32. uncond 이면 조건 0
   void forward(const SlatGeom& g, const float* x, float t, bool uncond, const __half* cond, float* v, cudaStream_t s);
@@ -39,8 +43,7 @@ class SlatFlow {
     Linear ada, qkv, out, cq, ckv, cout, fc1, fc2;
     Tensor n2g, n2b, qg, kg, uncond_cross;
   };
-  void ensure(int n);
-  Tensor kvc_;
+  __half* kvc_ = nullptr;
   const __half* cond_seen_ = nullptr;
   bool kv_valid_ = false;
   int cap_ = 0;

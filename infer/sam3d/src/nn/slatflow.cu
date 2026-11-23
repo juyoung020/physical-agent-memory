@@ -34,6 +34,21 @@ __global__ void k_add_gather(__half* y, int ldy, const __half* src, int lds, con
 }
 }  // namespace
 
+void SlatGeom::reserve(int n, Stream& s) {
+  Tensor t[8];
+  t[0] = Tensor::empty(Shape{n, 3}, DType::I32, s);
+  t[1] = Tensor::empty(Shape{n, 3}, DType::I32, s);
+  t[2] = Tensor::empty(Shape{n, 27}, DType::I32, s);
+  t[3] = Tensor::empty(Shape{n, 27}, DType::I32, s);
+  t[4] = Tensor::empty(Shape{n, 27}, DType::I32, s);
+  t[5] = Tensor::empty(Shape{n}, DType::I32, s);
+  t[6] = Tensor::empty(Shape{n}, DType::F32, s);
+  t[7] = Tensor::empty(Shape{n, 1024}, DType::F32, s);
+  c64 = std::move(t[0]), c32 = std::move(t[1]), nbr64 = std::move(t[2]), nbr32 = std::move(t[3]), nbr64p = std::move(t[4]);
+  parent = std::move(t[5]), cnt = std::move(t[6]), pos32 = std::move(t[7]);
+  cap = n;
+}
+
 void SlatGeom::build(const std::vector<int>& co, Stream& s) {
   N = int(co.size() / 3);
   std::vector<int> vol(64 * 64 * 64, -1);
@@ -73,9 +88,10 @@ void SlatGeom::build(const std::vector<int>& co, Stream& s) {
         pe[size_t(j) * 1024 + a * 340 + k] = float(std::sin(v));
         pe[size_t(j) * 1024 + a * 340 + 170 + k] = float(std::cos(v));
       }
+  if (cap == 0) reserve(N, s);  // 시험 도구 편의: 처음 한 번
+  PAM_CHECK(N <= cap, "slat 칸 %d > 예약 %d", N, cap);
   auto up = [&](Tensor& t, const void* p, Shape sh, DType dt) {
-    t = Tensor::empty(sh, dt, s);
-    t.upload(p, s);
+    PAM_CUDA(cudaMemcpyAsync(t.data(), p, size_t(sh.numel()) * pam::dtype_size(dt), cudaMemcpyHostToDevice, s.get()));
   };
   up(c64, co.data(), Shape{N, 3}, DType::I32);
   up(c32, cc32.data(), Shape{M, 3}, DType::I32);
@@ -147,28 +163,21 @@ void SlatFlow::release() {
 
 void SlatFlow::ensure(int N) {
   if (N <= cap_) return;
-  cap_ = N;
   Stream& s = *ens_;
-  in16_ = Tensor::empty(Shape{N, 8}, DType::F16, s);
-  x64_ = Tensor::empty(Shape{N, IO}, DType::F16, s);
-  a64_ = Tensor::empty(Shape{N, IO}, DType::F16, s);
-  b64_ = Tensor::empty(Shape{N, IO}, DType::F16, s);
-  skip0_ = Tensor::empty(Shape{N, IO}, DType::F16, s);
-  cat64_ = Tensor::empty(Shape{N, 2 * IO}, DType::F16, s);
-  pool_ = Tensor::empty(Shape{N, IO}, DType::F32, s);
-  x32_ = Tensor::empty(Shape{N, C}, DType::F16, s);
-  h32_ = Tensor::empty(Shape{N, C}, DType::F16, s);
-  cat32_ = Tensor::empty(Shape{N, 2 * C}, DType::F16, s);
-  up_ = Tensor::empty(Shape{N, 2 * C}, DType::F16, s);
-  qkv_ = Tensor::empty(Shape{N, 3 * C}, DType::F16, s);
-  att_ = Tensor::empty(Shape{N, C}, DType::F16, s);
-  q_ = Tensor::empty(Shape{N, C}, DType::F16, s);
-  mlp_ = Tensor::empty(Shape{N, 4 * C}, DType::F16, s);
+  // 모두 잡은 뒤에만 바꿈(중간에 실패하면 예외, 기존 버퍼 · cap_ 그대로)
+  Tensor t[15];
+  const Shape sh[15] = {Shape{N, 8},      Shape{N, IO},     Shape{N, IO},     Shape{N, IO},     Shape{N, IO},
+                        Shape{N, 2 * IO}, Shape{N, IO},     Shape{N, C},      Shape{N, C},      Shape{N, 2 * C},
+                        Shape{N, 2 * C},  Shape{N, 3 * C},  Shape{N, C},      Shape{N, C},      Shape{N, 4 * C}};
+  for (int i = 0; i < 15; i++) t[i] = Tensor::empty(sh[i], i == 6 ? DType::F32 : DType::F16, s);
+  Tensor* dst[15] = {&in16_, &x64_, &a64_, &b64_, &skip0_, &cat64_, &pool_, &x32_, &h32_, &cat32_, &up_, &qkv_, &att_, &q_, &mlp_};
+  for (int i = 0; i < 15; i++) *dst[i] = std::move(t[i]);
+  cap_ = N;
 }
 
 void SlatFlow::forward(const SlatGeom& g, const float* x, float t, bool uncond, const __half* cond, float* v, cudaStream_t st) {
   const int N = g.N, M = g.M;
-  ensure(N);
+  PAM_CHECK(N <= cap_, "slat 칸 %d > 예약 %d", N, cap_);
   {
     auto e = tsin(t);
     std::vector<uint16_t> h(256);
@@ -246,9 +255,9 @@ void SlatFlow::forward(const SlatGeom& g, const float* x, float t, bool uncond, 
       modln(h, C, H(q_), C, M, C, F(k.n2g), F(k.n2b), nullptr, 0, 0, 0, 1, 1e-6f, st);
       k.cq(H(q_), C, H(att_), C, M, st);
       const __half* kv = H(kv_);
-      if (kvc_.data()) {
-        kv = H(kvc_) + int64_t(l) * ncond_ * 2 * C;
-        if (!kv_valid_) k.ckv(cond, C, H(kvc_) + int64_t(l) * ncond_ * 2 * C, 2 * C, ncond_, st);
+      if (kvc_) {
+        kv = kvc_ + int64_t(l) * ncond_ * 2 * C;
+        if (!kv_valid_) k.ckv(cond, C, kvc_ + int64_t(l) * ncond_ * 2 * C, 2 * C, ncond_, st);
       } else {
         k.ckv(cond, C, H(kv_), 2 * C, ncond_, st);
       }
@@ -262,7 +271,7 @@ void SlatFlow::forward(const SlatGeom& g, const float* x, float t, bool uncond, 
     pack_.done(l, st);
   }
   dbg_dump("blocks", h, int64_t(M) * C, st);
-  if (used_cond && kvc_.data()) kv_valid_ = true;
+  if (used_cond && kvc_) kv_valid_ = true;
   // 출력 잔차 0: x = 되살림(cat(h, skip1)) [N, 2048] → (2048 → 128). 32³ 에서 LN · silu 하고 부모 이웃 표로 모음
   copy_rows(h, C, H(cat32_), 2 * C, M, C, st);
   {
@@ -298,9 +307,8 @@ void SlatFlow::forward(const SlatGeom& g, const float* x, float t, bool uncond, 
   out_(H(a64_), IO, v, 8, N, st, ops::Act::None, nullptr, true);
 }
 
-void SlatFlow::cache_kv(bool on, Stream& s) {
-  if (on && !kvc_.data()) kvc_ = Tensor::empty(Shape{int64_t(L) * ncond_ * 2 * C}, DType::F16, s);
-  if (!on) kvc_ = Tensor();
+void SlatFlow::set_kv_cache(__half* buf) {
+  kvc_ = buf;
   kv_valid_ = false;
   cond_seen_ = nullptr;
 }

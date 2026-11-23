@@ -5,6 +5,7 @@
 use std::ffi::{CStr, c_char, c_int};
 
 // libpam_sam3d.a 를 링크하는 쪽(pam-infer-sys)을 끌어옴
+#[cfg(feature = "link")]
 pub use pam_infer as _link;
 
 /// 꼭짓점 표지
@@ -63,7 +64,29 @@ pub struct ContactReport {
     pub s: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GenOpts {
+    /// 희소 구조 shortcut 단계(0 = 4)
+    pub ss_steps: c_int,
+    /// 구조 잠재 단계(0 = 12)
+    pub slat_steps: c_int,
+    pub ss_cfg: f32,
+    pub slat_cfg: f32,
+    /// 1 = 가중치 장치 상주
+    pub resident: c_int,
+    pub mem_limit_mb: usize,
+    pub seed: u64,
+}
+#[repr(C)]
+struct RawGen {
+    _p: [u8; 0],
+}
+
 unsafe extern "C" {
+    fn pam_s3d_open(w: *const c_char, o: *const GenOpts, err: *mut c_char, errlen: usize) -> *mut RawGen;
+    fn pam_s3d_close(g: *mut RawGen);
+    fn pam_s3d_generate(g: *mut RawGen, rgb: *const u8, mask: *const u8, depth: *const f32, k: *const f32, w: c_int, h: c_int, out: *mut Raw, t: *mut f32, scale: *mut f32, ms: *mut f32) -> c_int;
     fn pam_s3d_last_error() -> *const c_char;
     fn pam_s3d_free_mesh(m: *mut Raw);
     fn pam_s3d_free_meshes(m: *mut Raw, n: c_int);
@@ -246,4 +269,45 @@ pub fn depth_points(depth: &[f32], mask: Option<&[u8]>, w: i32, h: i32, k: &[f32
     let v = unsafe { std::slice::from_raw_parts(p as *const [f32; 3], n as usize).to_vec() };
     unsafe { free(p as *mut _) };
     Ok(v)
+}
+
+/// SAM 3D Objects 생성기(직접 CUDA)
+pub struct Generator(*mut RawGen);
+unsafe impl Send for Generator {}
+
+/// 생성 결과: 물체 틀 메쉬 + OpenCV 카메라 ← 물체 자세(x_cam = R·(scale·x) + t) + 단계 시간(ms)
+pub struct Generated {
+    pub mesh: Mesh,
+    pub t_cam_obj: [f32; 16],
+    pub scale: f32,
+    pub ms: [f32; 6],
+}
+
+impl Generator {
+    /// weights = models/sam3d/sam3d.safetensors
+    pub fn open(weights: &str, o: &GenOpts) -> Result<Self, String> {
+        let w = std::ffi::CString::new(weights).unwrap();
+        let mut err = vec![0 as c_char; 512];
+        let g = unsafe { pam_s3d_open(w.as_ptr(), o, err.as_mut_ptr(), err.len()) };
+        if g.is_null() {
+            return Err(unsafe { CStr::from_ptr(err.as_ptr()).to_string_lossy().into_owned() });
+        }
+        Ok(Generator(g))
+    }
+    /// rgb h*w*3, mask h*w(0/1), depth h*w 미터(0 = 무효), K 행 우선
+    pub fn generate(&mut self, rgb: &[u8], mask: &[u8], depth: &[f32], k: &[f32; 9], w: i32, h: i32) -> Result<Generated, String> {
+        let n = (w * h) as usize;
+        assert!(rgb.len() == n * 3 && mask.len() == n && depth.len() == n);
+        let mut o = Mesh::empty_raw();
+        let mut t = [0f32; 16];
+        let mut s = 0f32;
+        let mut ms = [0f32; 6];
+        ok(unsafe { pam_s3d_generate(self.0, rgb.as_ptr(), mask.as_ptr(), depth.as_ptr(), k.as_ptr(), w, h, &mut o, t.as_mut_ptr(), &mut s, ms.as_mut_ptr()) })?;
+        Ok(Generated { mesh: unsafe { Mesh::take(&mut o) }, t_cam_obj: t, scale: s, ms })
+    }
+}
+impl Drop for Generator {
+    fn drop(&mut self) {
+        unsafe { pam_s3d_close(self.0) };
+    }
 }
