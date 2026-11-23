@@ -1111,6 +1111,13 @@ fn server_handler(
                             .and_then(|tf| live.as_ref().and_then(|l| l.state_at(tf - lag)))
                             .map(|t| robot.camera(&kin::ticks_to_rad(&t)))
                             .unwrap_or(cam);
+                        // 카메라 시점: 지금 보이는 사진을 찍은 때(사진 시각 − 지연)의 카메라(사진 겹치기와 맞게)
+                        let cam_photo = live
+                            .as_ref()
+                            .and_then(|l| l.frame.lock().unwrap().as_ref().map(|f| f.0))
+                            .and_then(|tf| live.as_ref().and_then(|l| l.state_at(tf - lag)))
+                            .map(|t| robot.camera(&kin::ticks_to_rad(&t)))
+                            .unwrap_or(cam);
                         // 실시간: 관절 고리에서 지난 0.4 s 의 집게 끝, 재생: 처리한 장면 이력
                         let hist: Vec<(f64, kin::V3, f64)> = match &live {
                             Some(l) => {

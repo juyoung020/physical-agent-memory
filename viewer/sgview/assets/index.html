@@ -106,7 +106,7 @@
 <div id="keys"><b>drag</b>orbit · <b>/</b>search · <b>F</b>fit · <b>T</b>top · <b>R</b>demo · <b>G</b>settings · <b>H</b>hide UI</div>
 <button id="b_level" title="Level: the camera is held level right now — turn the map so this pose is horizontal" aria-label="Set level"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="8" width="20" height="8" rx="2"/><circle cx="12" cy="12" r="2"/><path d="M7 10v4"/><path d="M17 10v4"/></svg></button>
 <button id="b_reset" title="Reset: re-acquire the camera pose and rebuild the map from empty" aria-label="Reset map"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg></button>
-<div id="tools"><button id="b_find" title="Search">⌕</button><button id="b_follow" title="Follow the gripper">Follow</button><button id="b_fit" title="Fit (F)">Fit</button><button id="b_top" title="Top view (T)">Top</button><button id="b_demo" title="Slow auto-rotate (R)">Demo</button><button id="b_q" title="Rendering quality">High</button><button id="b_panel" title="Settings (G)">Settings</button></div>
+<div id="tools"><button id="b_find" title="Search">⌕</button><button id="b_follow" title="Follow the gripper">Follow</button><button id="b_fit" title="Fit (F)">Fit</button><button id="b_top" title="Top view (T)">Top</button><button id="b_cam" title="Real wrist camera view (photo overlay: Settings)">Camera</button><button id="b_demo" title="Slow auto-rotate (R)">Demo</button><button id="b_q" title="Rendering quality">High</button><button id="b_panel" title="Settings (G)">Settings</button></div>
 <div id="panel">
   <div id="status">waiting for view.json …</div>
   <div id="hud" class="mono"></div>
@@ -132,6 +132,7 @@
     <div class="num" title="0 = flat colour, 1 = lit by the surface normal">3D map normal shading <input type="number" id="n_sshade" value="0.8" min="0" max="1" step="0.1"></div>
     <label class="row" title="surface map (TSDF + Surface Nets mesh)"><input type="checkbox" id="c_surf" checked> Surface map</label>
     <label class="row" title="SLAM camera trajectory and graph nodes"><input type="checkbox" id="c_slam" checked> SLAM trajectory</label>
+    <div class="num" title="real wrist photo over the camera view (0 = off)">Camera photo overlay % <input type="number" id="n_camop" value="50" min="0" max="100" step="10"></div>
     <label class="row"><input type="checkbox" id="c_ruler" checked> Desk edge · ruler (1 cm · 10 cm)</label>
     <div class="num">Point size × voxel <input type="number" id="n_psize" value="1.1" min="0.2" max="5" step="0.1"></div>
     <label class="row"><input type="checkbox" id="c_boxes" checked> Object boxes</label>
@@ -1126,6 +1127,49 @@ function drawSlam() {
     gSlam.add(new THREE.Line(g, new THREE.LineBasicMaterial({ color:0x2f81f7, transparent:true, opacity:0.85 })));
   }
   for (const p of s.node_pos || []) { const m = new THREE.Mesh(slamNodeGeo, slamNodeMat); m.position.set(p[0], p[1], p[2]); m.userData.shared = true; gSlam.add(m); }
+  invalidate();
+}
+// PAM 카메라 시점: 손목 카메라 절두체(실제 자세 · 화각)를 늘 그리고, '카메라' 버튼이면 뷰 시점을 그 카메라와 똑같이 맞춤.
+// 그 모드에서 실제 손목 사진(/api/frame.jpg, 7 장/초)을 반투명으로 겹쳐(투명도 칸) 지도와 실제가 맞는지 본다.
+const camView = { on:false, last:null, img:null, timer:0, frust:new THREE.Group() };
+scene.add(camView.frust);
+function camBasis(cv) {   // OpenCV 축 열(R) → three.js 카메라 축(x 오른쪽, y 위, z 뒤)
+  const R = cv.R, x = new THREE.Vector3(R[0][0], R[1][0], R[2][0]), y = new THREE.Vector3(-R[0][1], -R[1][1], -R[2][1]), z = new THREE.Vector3(-R[0][2], -R[1][2], -R[2][2]);
+  return new THREE.Matrix4().makeBasis(x, y, z);
+}
+function drawFrustum(cv) {
+  disposeGroup(camView.frust);
+  if (!cv) return;
+  const d = 0.06, ty = Math.tan(cv.fovy * Math.PI / 360) * d, tx = ty * (cv.aspect || 4 / 3);
+  const B = camBasis(cv), o = new THREE.Vector3(...cv.pos);
+  const c = [[-tx, ty], [tx, ty], [tx, -ty], [-tx, -ty]].map(([a, b]) => new THREE.Vector3(a, b, -d).applyMatrix4(B).add(o));
+  const v = []; for (const p of c) v.push(o.x, o.y, o.z, p.x, p.y, p.z);
+  for (let i = 0; i < 4; i++) { const a = c[i], b = c[(i + 1) % 4]; v.push(a.x, a.y, a.z, b.x, b.y, b.z); }
+  const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute(v, 3));
+  camView.frust.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color:0x4ade80 })));
+  invalidate();
+}
+function applyCamView(cv) {
+  camView.last = cv; drawFrustum(cv);
+  if (!camView.on || !cv) return;
+  camera.position.set(...cv.pos); camera.quaternion.setFromRotationMatrix(camBasis(cv));
+  camera.fov = cv.fovy; camera.updateProjectionMatrix();
+  controls.target.copy(new THREE.Vector3(0, 0, -0.3).applyQuaternion(camera.quaternion).add(camera.position));
+  invalidate();
+}
+function setCamView(on) {
+  camView.on = on; controls.enabled = !on; $("b_cam").classList.toggle("on", on);
+  if (!camView.img) {
+    const im = document.createElement("img"); im.id = "camimg";
+    im.style.cssText = "position:absolute;left:50%;top:0;height:100%;transform:translateX(-50%);pointer-events:none;opacity:0;z-index:1";
+    host.appendChild(im); camView.img = im;
+  }
+  camView.img.style.display = on ? "" : "none";
+  clearInterval(camView.timer);
+  if (on) {
+    camView.timer = setInterval(() => { const op = opt("n_camop") / 100; camView.img.style.opacity = op; if (op > 0) camView.img.src = "/api/frame.jpg?t=" + Date.now(); }, 140);
+    applyCamView(camView.last);
+  } else { camera.fov = 32; camera.updateProjectionMatrix(); }
   invalidate();
 }
 function drawObjects() {  invalidate();
@@ -2548,6 +2592,7 @@ startLive().then(live => { if (!live) { $("boot").classList.add("gone"); if (QS.
   function homeView() { const k = camera.aspect < 1 ? 1.9 : 1; controls.target.set(0.2, 0, 0); camera.position.set(0.2 - 0.58 * k, 0, 0.42 * k); controls.update(); invalidate(); }
   // 그리퍼 따라가기
   let follow = false, tcp = null;
+  document.getElementById("b_cam").onclick = () => setCamView(!camView.on);
   document.getElementById("b_follow").onclick = e => { follow = !follow; e.target.classList.toggle("on", follow); };
   // 누르기: 물체 → 상세 + 집기 요청, 책상 → 여기로 옮기기(요청은 /api/intent 에 기록만)
   const tap = document.getElementById("tap"), ray = new THREE.Raycaster(); let down = null, pickId = null;
@@ -2599,6 +2644,7 @@ startLive().then(live => { if (!live) { $("boot").classList.add("gone"); if (QS.
   }
   async function arm() { try { const j = await (await fetch("/api/arm" + (QS.get("ticks") ? "?ticks=" + QS.get("ticks") : ""))).json();
     if (!(j.links && placeLinks(j.links)) && j.joints && window.setJoints) window.setJoints(j.joints);
+    if (j.cam_view) applyCamView(j.cam_view);
     if (j.tcp) { tcp = j.tcp; pushTrail(j.tcp); if (follow) { controls.target.lerp(new THREE.Vector3(...tcp), 0.3); controls.update(); invalidate(); } }
     if (j.status) bar.textContent = `팔: ${j.status} · 집게 ${Math.round((j.grip || 0) * 100)}%` + (j.skill ? ` · 스킬: ${j.skill}` : ""); } catch (e) {} }
   setInterval(arm, 66);

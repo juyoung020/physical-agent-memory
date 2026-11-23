@@ -126,3 +126,14 @@ pub fn write(m: &Memory, dir: &Path, t: f64, cam: Option<&kin::Pose>, tcp: Optio
     }
     write_atomic(&dir.join("view.json"), &serde_json::to_vec(&v)?)
 }
+
+/// 뷰어 '카메라 시점': 손목 카메라 자세(위치, 회전 열 = OpenCV 축 x 오른쪽 · y 아래 · z 앞)와 세로 화각 · 주점(640 × 480 기준 비율)
+pub fn cam_view(cam: &kin::Pose, robot: &kin::Robot) -> serde_json::Value {
+    let i = robot.intrinsics(640, 480);
+    let fovy = 2.0 * (240.0 / i.fy).atan().to_degrees();
+    let mut j = cam_json(cam);
+    j["fovy"] = json!((fovy * 100.0).round() / 100.0);
+    j["aspect"] = json!(640.0 / 480.0);
+    j["cxy"] = json!([i.cx / 640.0, i.cy / 480.0]);
+    j
+}
