@@ -1,4 +1,4 @@
-# pam-infer core — 고정 API (v1, 2026-11-24)
+# pam-infer core — 고정 API (v1.1, 2026-11-24)
 
 PAM 의 신경망 추론 바탕. 모델(PE-Core · DINOv3 · SAM 3 · DA3 여러 시점)은 safetensors 를 직접 읽어 TensorRT 네트워크 정의 API(FP16)
 또는 직접 짠 CUDA 커널로 돈다. 언어는 C++17 · CUDA 12.8(sm_120), TensorRT 10.16. 파이썬 없음.
@@ -10,7 +10,7 @@ infer/
     include/pam/*.hpp   C++ API
     include/pam/pam_infer.h   C ABI(Rust 가 부르는 유일한 경계)
   pe/ dino/             PE-Core · DINOv3 (core 담당)
-  sam3/ da3mv/          SAM 3 · DA3 여러 시점(각 담당 에이전트, core 만 씀)
+  sam3/ da3mv/ sam3d/   SAM 3 · DA3 여러 시점 · SAM 3D Objects(각 담당 에이전트, core 만 씀)
   rust/                 pam-infer-sys: C ABI 바인딩 + 안전한 감싸개
 ```
 
@@ -139,10 +139,19 @@ void pam_free_masks(pam_instance*, int n);
 int pam_depth_mv(pam_model*, int n, const uint8_t* const* rgb, int w, int h, const float* K, const float* T_wc,
                  float* out_depth, float* out_conf);
 ```
+```c
+// 닫힌 물체 메쉬(SAM 3D Objects, kind "sam3d"): 사진 + 그 물체 마스크(사진 크기, 1 = 물체) + K → 메쉬와 카메라 틀 자세(크기는 모델 단위,
+// 미터 맞춤은 PAM 이 보이는 점으로). vert_conf[nv]: 0..1(보이는 면 높음, 추정한 뒷면 낮음). 호출자가 pam_free_mesh
+typedef struct { int nv, nf; float* verts; int* faces; float* vert_conf; float* vert_rgb; float T_cam_obj[16]; float scale; } pam_mesh;
+int pam_object_mesh(pam_model*, const uint8_t* rgb, int w, int h, const uint8_t* mask, const float* K, pam_mesh* out);
+void pam_free_mesh(pam_mesh*);
+```
+
 돌려주는 int: 0 = 성공, 음수 = 실패(`pam_last_error`). 모든 함수는 모델마다 하나의 CUDA 스트림을 쓰고, 다른 모델과 동시에 불러도 된다(모델 하나를 여러 스레드가 동시에 부르지는 않음).
 
 ## 8. 규칙
 
+- v1.1(2026-11-24): `pam_object_mesh` · `pam_free_mesh` · `Model::object_mesh` 추가(sam3d).
 - 각 모델 폴더는 `register_model("kind", factory)` 로 C ABI 에 붙는다(`pam/registry.hpp`: `struct Model { virtual ~Model(); virtual int dim(); virtual int embed_images(...); … }` — 쓰지 않는 기능은 -2).
 - core API 를 바꿀 일이 생기면 이 문서를 먼저 고치고(버전 올림), 같은 커밋에 헤더를 바꾼다. 다른 에이전트 폴더는 고치지 않는다.
 - 가중치는 `~/pam/models/<kind>/`(git 밖), HF 토큰은 `~/.cache/huggingface/token` 을 쓰되 값은 어디에도 남기지 않는다.

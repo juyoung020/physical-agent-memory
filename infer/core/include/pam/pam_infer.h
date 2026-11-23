@@ -31,6 +31,17 @@ int pam_segment(pam_model*, const uint8_t* rgb, int w, int h, int n_prompts, con
 void pam_free_masks(pam_instance*, int n);
 int pam_depth_mv(pam_model*, int n, const uint8_t* const* rgb, int w, int h, const float* K, const float* T_wc, float* out_depth,
                  float* out_conf);
+typedef struct {
+  int nv, nf;
+  float* verts;     /* [nv*3] 물체 틀 */
+  int* faces;       /* [nf*3] */
+  float* vert_conf; /* [nv] 0..1, NULL 가능 */
+  float* vert_rgb;  /* [nv*3] 0..1, NULL 가능 */
+  float T_cam_obj[16];
+  float scale;
+} pam_mesh;
+int pam_object_mesh(pam_model*, const uint8_t* rgb, int w, int h, const uint8_t* mask, const float* K, pam_mesh* out);
+void pam_free_mesh(pam_mesh*);
 #ifdef __cplusplus
 }
 #endif
