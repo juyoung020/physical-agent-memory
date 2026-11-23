@@ -260,6 +260,8 @@ fn servo_path(bus: &mut dyn Bus, a: &[f64; 6], b: &[f64; 6], n: usize, stop_on_c
             }
         }
     }
+    // 서보 흐름 끝: 0.6 s 조용히 두면 서버가 서보 모드를 닫고 마지막 목표를 잡음(이어 보내는 move 가 서보와 겹쳐 거부되지 않게)
+    std::thread::sleep(Duration::from_millis(600));
     Ok(false)
 }
 
@@ -280,6 +282,8 @@ fn close_grip(bus: &mut dyn Bus, now: &[f64; 6]) -> Result<f64, String> {
             break;
         }
     }
+    // 서보 모드 끝내기: 0.6 s 조용히(마지막 집게 목표 = 끝까지 닫기를 계속 잡아 쥔 힘 유지 — stop 은 목표를 지금 자리로 바꿔 힘이 빠짐)
+    std::thread::sleep(Duration::from_millis(600));
     Ok(last)
 }
 
