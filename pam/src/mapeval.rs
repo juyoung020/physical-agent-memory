@@ -348,6 +348,11 @@ pub fn main(args: &[String]) {
             let sh = shots(&robot, &recs, kin::CAM_LAG_S, 1);
             println!("{}", stereounit(&sh));
         }
+        Some("trials") => {
+            // mapeval trials <trials.jsonl…>: 실팔 잡기 기록의 자리 오차(두 턱 가운데 기준)
+            let files: Vec<_> = args[1..].iter().map(|p| crate::home(p)).collect();
+            println!("{}", trials(&files, &robot));
+        }
         Some("tcp") => {
             // mapeval tcp <관절 5 개 rad, 쉼표>: PAM 운동학의 집게 TCP 위치(mm) · 카메라 위치 · 광축
             let q5: Vec<f64> = args[1].split(',').map(|x| x.parse().unwrap()).collect();
@@ -1506,4 +1511,40 @@ fn pct_ms(v: &mut [f64], f: f64) -> f64 {
     }
     v.sort_by(|a, b| a.total_cmp(b));
     (v[((v.len() - 1) as f64 * f) as usize] * 10.0).round() / 10.0
+}
+
+/// mapeval trials <trials.jsonl…>: 실팔 잡기 기록에서 기억 · 다시 본 자리와 실제로 잡힌 자리(두 턱 가운데 jaw_mid_xy, 성공한 잡기)의 차(mm).
+/// 닫는 방향(close_dir) 성분 · 그 직각 성분 · 크기, 그리고 q_look 이 있으면 그때 카메라 높이 · 광축 기울기
+pub fn trials(files: &[std::path::PathBuf], robot: &kin::Robot) -> serde_json::Value {
+    let mut rows = vec![];
+    let (mut look_e, mut mem_e, mut along, mut across) = (vec![], vec![], vec![], vec![]);
+    for f in files {
+        let Ok(txt) = std::fs::read_to_string(f) else { continue };
+        for l in txt.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else { continue };
+            let xy = |k: &str| -> Option<[f64; 2]> { Some([v[k][0].as_f64()?, v[k][1].as_f64()?]) };
+            let (Some(jm), Some(look)) = (xy("jaw_mid_xy"), xy("look_xy")) else { continue };
+            if v["success"].as_bool() != Some(true) {
+                continue;
+            }
+            let mem = xy("mem_xy").unwrap_or(look);
+            let cd = xy("close_dir").unwrap_or([1.0, 0.0]);
+            let d = [(look[0] - jm[0]) * 1000.0, (look[1] - jm[1]) * 1000.0];
+            let a = d[0] * cd[0] + d[1] * cd[1];
+            let c = -d[0] * cd[1] + d[1] * cd[0];
+            look_e.push(d[0].hypot(d[1]));
+            mem_e.push(((mem[0] - jm[0]) * 1000.0).hypot((mem[1] - jm[1]) * 1000.0));
+            along.push(a);
+            across.push(c);
+            let cam = v["q_look"].as_array().map(|q| {
+                let q: Vec<f64> = q.iter().filter_map(|x| x.as_f64()).collect();
+                let c = robot.camera(&[q[0], q[1], q[2], q[3], q[4], 0.0]);
+                (((c.p[2] - kin::DESK_Z) * 1000.0).round(), c.r[2][2].clamp(-1.0, 1.0).acos().to_degrees().round())
+            });
+            rows.push(serde_json::json!({"tag": v["tag"], "look_err_mm": (d[0].hypot(d[1]) * 10.0).round() / 10.0, "dx_mm": d[0].round(), "dy_mm": d[1].round(),
+                "along_close_mm": a.round(), "across_mm": c.round(), "cam_h_mm": cam.map(|c| c.0), "cam_tilt_deg": cam.map(|c| c.1)}));
+        }
+    }
+    let mut m = |v: &mut Vec<f64>| med(v);
+    serde_json::json!({"n": rows.len(), "look_err_mm_p50": m(&mut look_e), "mem_err_mm_p50": m(&mut mem_e), "along_mm_p50": m(&mut along), "across_mm_p50": m(&mut across), "rows": rows})
 }
