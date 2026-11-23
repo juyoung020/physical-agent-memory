@@ -137,6 +137,11 @@ pub struct HeightMap {
     /// 32 mm 덩어리 → 칸(시야 안 덩어리만 확인하려고)
     blk: HashMap<Key, Vec<Key>>,
     sharp_ref: f32,
+    /// 누적 측정(scene/stats.json): 여러 시점 지지 · 반대 표본 수, 장면마다 지도 시간(최근 300)
+    acc_agree: u64,
+    acc_conflict: u64,
+    ms_hist: std::collections::VecDeque<f64>,
+    stats_written: Option<std::time::Instant>,
     /// 표면 지도(TSDF + Surface Nets), 면은 1 초에 한 번
     pub tsdf: crate::tsdf::Tsdf,
     mesh_written: Option<std::time::Instant>,
@@ -446,6 +451,12 @@ impl HeightMap {
         if n > 0 {
             self.changed = true;
         }
+        self.acc_agree += st.agree as u64;
+        self.acc_conflict += st.conflict as u64;
+        self.ms_hist.push_back(t0.elapsed().as_secs_f64() * 1e3);
+        while self.ms_hist.len() > 300 {
+            self.ms_hist.pop_front();
+        }
         self.last = st;
         n
     }
@@ -558,6 +569,18 @@ impl HeightMap {
         Ok(n)
     }
     fn flush_points(&mut self, dir: &std::path::Path) -> std::io::Result<usize> {
+        if self.stats_written.is_none_or(|t| t.elapsed().as_secs_f64() >= 2.0) {
+            let mut v: Vec<f64> = self.ms_hist.iter().copied().collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            let q = |f: f64| if v.is_empty() { 0.0 } else { v[((v.len() - 1) as f64 * f) as usize] };
+            let j = serde_json::json!({"agree": self.acc_agree, "conflict": self.acc_conflict,
+                "conflict_rate": self.acc_conflict as f64 / (self.acc_agree + self.acc_conflict).max(1) as f64,
+                "map_ms_p50": q(0.5), "map_ms_p95": q(0.95), "cells": self.cells.len(), "frames": self.frame, "last": self.last});
+            let p = dir.join("scene/stats.json");
+            let _ = std::fs::create_dir_all(dir.join("scene"));
+            let _ = std::fs::write(&p, serde_json::to_vec(&j).unwrap());
+            self.stats_written = Some(std::time::Instant::now());
+        }
         let lim = (self.cells.len() * 15 / 100).max(40000);
         let fresh = self.run == 0 || self.removed > lim;
         if fresh {
@@ -577,7 +600,7 @@ impl HeightMap {
             if let Ok(rd) = std::fs::read_dir(dir.join("scene")) {
                 for e in rd.flatten() {
                     let n = e.file_name().to_string_lossy().into_owned();
-                    if n != "desk" && n != self.run.to_string() {
+                    if n != "desk" && n != "stats.json" && n != self.run.to_string() {
                         let p = e.path();
                         let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
                     }
