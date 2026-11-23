@@ -129,13 +129,26 @@ SlatFlow::SlatFlow(const W& w, int max_n, int n_cond, bool resident, Stream& s) 
     k.uncond_cross.upload(u.data(), s);
   }
   pack_.finish(resident, s);
-  const int N = maxn_;
   temb_ = Tensor::empty(Shape{256}, DType::F16, s);
   tf_ = Tensor::empty(Shape{C}, DType::F16, s);
   ta_ = Tensor::empty(Shape{2, C}, DType::F32, s);
   tsilu_ = Tensor::empty(Shape{C}, DType::F16, s);
   mod_ = Tensor::empty(Shape{L, 6 * C}, DType::F32, s);
   emb_ = Tensor::empty(Shape{4, 2 * C}, DType::F32, s);
+  kv_ = Tensor::empty(Shape{ncond_, 2 * C}, DType::F16, s);
+  ens_ = &s;
+  ensure(max_n);
+}
+
+void SlatFlow::release() {
+  for (Tensor* t : {&in16_, &x64_, &a64_, &b64_, &skip0_, &cat64_, &pool_, &x32_, &h32_, &cat32_, &up_, &qkv_, &att_, &q_, &mlp_}) *t = Tensor();
+  cap_ = 0;
+}
+
+void SlatFlow::ensure(int N) {
+  if (N <= cap_) return;
+  cap_ = N;
+  Stream& s = *ens_;
   in16_ = Tensor::empty(Shape{N, 8}, DType::F16, s);
   x64_ = Tensor::empty(Shape{N, IO}, DType::F16, s);
   a64_ = Tensor::empty(Shape{N, IO}, DType::F16, s);
@@ -151,12 +164,11 @@ SlatFlow::SlatFlow(const W& w, int max_n, int n_cond, bool resident, Stream& s) 
   att_ = Tensor::empty(Shape{N, C}, DType::F16, s);
   q_ = Tensor::empty(Shape{N, C}, DType::F16, s);
   mlp_ = Tensor::empty(Shape{N, 4 * C}, DType::F16, s);
-  kv_ = Tensor::empty(Shape{ncond_, 2 * C}, DType::F16, s);
 }
 
 void SlatFlow::forward(const SlatGeom& g, const float* x, float t, bool uncond, const __half* cond, float* v, cudaStream_t st) {
   const int N = g.N, M = g.M;
-  PAM_CHECK(N <= maxn_, "slat 칸 %d > %d", N, maxn_);
+  ensure(N);
   {
     auto e = tsin(t);
     std::vector<uint16_t> h(256);
@@ -212,6 +224,8 @@ void SlatFlow::forward(const SlatGeom& g, const float* x, float t, bool uncond, 
     add_table(h, C, F(g.pos32), M, C, M, st);
   }
   const float sc = 1.f / 8.f;
+  if (cond != cond_seen_) cond_seen_ = cond, kv_valid_ = false;
+  bool used_cond = false;
   pack_.begin(st);
   for (int l = 0; l < L; l++) {
     Block& k = bl_[l];
@@ -223,16 +237,23 @@ void SlatFlow::forward(const SlatGeom& g, const float* x, float t, bool uncond, 
     head_rms(H(qkv_), 3 * C, M, Hh, D, F(k.qg), st);
     head_rms(H(qkv_) + C, 3 * C, M, Hh, D, F(k.kg), st);
     ops::Strides sq{0, D, 3 * C}, so{0, D, C};
-    ops::attention_strided(H(qkv_), sq, H(qkv_) + C, sq, H(qkv_) + 2 * C, sq, H(att_), so, 1, Hh, M, M, D, sc, nullptr, st);
+    attn(H(qkv_), sq, H(qkv_) + C, sq, H(qkv_) + 2 * C, sq, H(att_), so, 1, Hh, M, M, D, sc, nullptr, st);
     k.out(H(att_), C, h, C, M, st, ops::Act::None, h, false, m + 2 * C);
     if (uncond) {
       add_row(h, C, F(k.uncond_cross), M, C, st);
     } else {
+      used_cond = true;
       modln(h, C, H(q_), C, M, C, F(k.n2g), F(k.n2b), nullptr, 0, 0, 0, 1, 1e-6f, st);
       k.cq(H(q_), C, H(att_), C, M, st);
-      k.ckv(cond, C, H(kv_), 2 * C, ncond_, st);
+      const __half* kv = H(kv_);
+      if (kvc_.data()) {
+        kv = H(kvc_) + int64_t(l) * ncond_ * 2 * C;
+        if (!kv_valid_) k.ckv(cond, C, H(kvc_) + int64_t(l) * ncond_ * 2 * C, 2 * C, ncond_, st);
+      } else {
+        k.ckv(cond, C, H(kv_), 2 * C, ncond_, st);
+      }
       ops::Strides sq2{0, D, C}, sk{0, D, 2 * C};
-      ops::attention_strided(H(att_), sq2, H(kv_), sk, H(kv_) + C, sk, H(q_), sq2, 1, Hh, M, ncond_, D, sc, nullptr, st);
+      attn(H(att_), sq2, kv, sk, kv + C, sk, H(q_), sq2, 1, Hh, M, ncond_, D, sc, nullptr, st);
       k.cout(H(q_), C, h, C, M, st, ops::Act::None, h);
     }
     modln(h, C, H(q_), C, M, C, nullptr, nullptr, m, 0, 3 * C, 4 * C, INT_MAX, 1e-6f, st);
@@ -241,6 +262,7 @@ void SlatFlow::forward(const SlatGeom& g, const float* x, float t, bool uncond, 
     pack_.done(l, st);
   }
   dbg_dump("blocks", h, int64_t(M) * C, st);
+  if (used_cond && kvc_.data()) kv_valid_ = true;
   // 출력 잔차 0: x = 되살림(cat(h, skip1)) [N, 2048] → (2048 → 128). 32³ 에서 LN · silu 하고 부모 이웃 표로 모음
   copy_rows(h, C, H(cat32_), 2 * C, M, C, st);
   {
@@ -274,6 +296,13 @@ void SlatFlow::forward(const SlatGeom& g, const float* x, float t, bool uncond, 
   // 출력: LN(아핀 없음, 1e-5) → 8
   modln(H(x64_), IO, H(a64_), IO, N, IO, nullptr, nullptr, nullptr, 0, 0, 0, 1, 1e-5f, st);
   out_(H(a64_), IO, v, 8, N, st, ops::Act::None, nullptr, true);
+}
+
+void SlatFlow::cache_kv(bool on, Stream& s) {
+  if (on && !kvc_.data()) kvc_ = Tensor::empty(Shape{int64_t(L) * ncond_ * 2 * C}, DType::F16, s);
+  if (!on) kvc_ = Tensor();
+  kv_valid_ = false;
+  cond_seen_ = nullptr;
 }
 
 }  // namespace s3dnn

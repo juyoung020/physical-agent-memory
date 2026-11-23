@@ -85,7 +85,7 @@ void Dinov2::forward(const __half* img, int B, __half* out_norm, __half* out_pre
     modln(H(x_), C_, H(h_), C_, rows, C_, F(b.n1g), F(b.n1b), nullptr, 0, 0, 0, 1, 1e-6f, st);
     b.qkv(H(h_), C_, H(qkv_), 3 * C_, rows, st);
     ops::Strides sq{int64_t(N_) * 3 * C_, D, 3 * C_}, so{int64_t(N_) * C_, D, C_};
-    ops::attention_strided(H(qkv_), sq, H(qkv_) + C_, sq, H(qkv_) + 2 * C_, sq, H(att_), so, B, Hh, N_, N_, D, sc, nullptr, st);
+    attn(H(qkv_), sq, H(qkv_) + C_, sq, H(qkv_) + 2 * C_, sq, H(att_), so, B, Hh, N_, N_, D, sc, nullptr, st);
     b.proj(H(att_), C_, H(x_), C_, rows, st, ops::Act::None, H(x_), false, F(b.ls1));
     modln(H(x_), C_, H(h_), C_, rows, C_, F(b.n2g), F(b.n2b), nullptr, 0, 0, 0, 1, 1e-6f, st);
     b.fc1(H(h_), C_, H(mlp_), 4 * C_, rows, st, ops::Act::Gelu);

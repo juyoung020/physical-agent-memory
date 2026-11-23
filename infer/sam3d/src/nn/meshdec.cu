@@ -110,7 +110,7 @@ __global__ void k_add_parent(__half* y, const __half* s, int Cc, int64_t total) 
 }
 }  // namespace
 
-MeshDec::MeshDec(const W& w, int max_n64, Stream& s) : maxn_(max_n64) {
+MeshDec::MeshDec(const W& w, int max_n64, Stream& s) : ens_(&s), maxn_(max_n64) {
   in_.load(w, "input_layer"), outl_.load(w, "out_layer");
   bl_.resize(L);
   for (int l = 0; l < L; l++) {
@@ -140,7 +140,18 @@ MeshDec::MeshDec(const W& w, int max_n64, Stream& s) : maxn_(max_n64) {
     }
     up.cin = up.c1.cin, up.cout = up.c1.cout;
   }
-  const int64_t N = maxn_, N1 = N * 8, N2 = N * 64;
+  ensure(max_n64, s);
+}
+
+void MeshDec::release() {
+  for (Tensor* t : {&x_, &h_, &qkv_, &att_, &mlp_, &in16_, &pos_, &perm_, &win_off_, &big_a_, &big_b_, &big_c_, &nbr_, &coords_dev_, &out_}) *t = Tensor();
+  cap_ = 0;
+}
+
+void MeshDec::ensure(int n, Stream& s) {
+  if (n <= cap_) return;
+  cap_ = n;
+  const int64_t N = n, N1 = N * 8, N2 = N * 64;
   x_ = Tensor::empty(Shape{N, C}, DType::F16, s);
   h_ = Tensor::empty(Shape{N, C}, DType::F16, s);
   qkv_ = Tensor::empty(Shape{N, 3 * C}, DType::F16, s);
@@ -155,10 +166,12 @@ MeshDec::MeshDec(const W& w, int max_n64, Stream& s) : maxn_(max_n64) {
   big_b_ = Tensor::empty(Shape{std::max(N1 * 192, N2 * 96)}, DType::F16, s);
   big_c_ = Tensor::empty(Shape{std::max(N1 * 192, N2 * 96)}, DType::F16, s);
   nbr_ = Tensor::empty(Shape{2 * N2 * 27}, DType::I32, s);
-  vol_ = Tensor::empty(Shape{int64_t(256) * 256 * 256}, DType::I32, s);
   coords_dev_ = Tensor::empty(Shape{N2 * 3}, DType::I32, s);
   out_ = Tensor::empty(Shape{N2, OUT}, DType::F32, s);
-  PAM_CUDA(cudaMemsetAsync(vol_.data(), 0xff, vol_.bytes(), s.get()));
+  if (!vol_.data()) {
+    vol_ = Tensor::empty(Shape{int64_t(256) * 256 * 256}, DType::I32, s);
+    PAM_CUDA(cudaMemsetAsync(vol_.data(), 0xff, vol_.bytes(), s.get()));
+  }
 }
 
 void MeshDec::group_norm_silu(const __half* x, int N, int Cc, const float* g, const float* b, __half* y, cudaStream_t st) {
@@ -170,7 +183,7 @@ void MeshDec::group_norm_silu(const __half* x, int N, int Cc, const float* g, co
 
 void MeshDec::forward(const std::vector<int>& co, const float* feats, cudaStream_t st) {
   const int N = int(co.size() / 3);
-  PAM_CHECK(N <= maxn_, "메쉬 복호 칸 %d > %d", N, maxn_);
+  ensure(N, *ens_);
   // 입력 + 자리 묻기(축마다 sin 128 · cos 128)
   {
     std::vector<float> pe(size_t(N) * C);

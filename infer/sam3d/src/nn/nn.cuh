@@ -10,6 +10,7 @@
 #include "pam/ops.hpp"
 #include "pam/safetensors.hpp"
 #include "pam/tensor.hpp"
+#include "attn.cuh"
 
 namespace s3dnn {
 
@@ -79,6 +80,15 @@ struct Linear {
 
 // 디버그: 환경 변수 S3D_DUMPDIR 가 있으면 장치 F16 버퍼를 <dir>/<name>.bin 으로(동기)
 void dbg_dump(const char* name, const void* p, int64_t n_half, cudaStream_t s);
+
+// 주의: 머리 64 · 바이어스 없음은 FA2(attn.cu), 그 밖은 core
+inline void attn(const __half* q, ops::Strides sq, const __half* k, ops::Strides sk, const __half* v, ops::Strides sv, __half* o, ops::Strides so,
+                 int B, int Hh, int Nq, int Nk, int D, float scale, const float* bias, cudaStream_t s) {
+  if (D == 64 && !bias)
+    flash_attn64(q, {sq.b, sq.h, sq.n}, k, {sk.b, sk.h, sk.n}, v, {sv.b, sv.h, sv.n}, o, {so.b, so.h, so.n}, B, Hh, Nq, Nk, scale, s);
+  else
+    ops::attention_strided(q, sq, k, sk, v, sv, o, so, B, Hh, Nq, Nk, D, scale, bias, s);
+}
 
 // ---------- 커널(k.cu) ----------
 // y = LN(x)·g + b (g·b 없으면 아핀 없음), 그 뒤 y = y·(1 + scale[bt]) + shift[bt] (mod 가 있으면; bt = row / rows_per_b)

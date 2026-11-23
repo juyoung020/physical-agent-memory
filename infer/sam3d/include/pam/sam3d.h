@@ -78,6 +78,25 @@ typedef struct {
 } pam_s3d_contact_report;
 int pam_s3d_refine_contact(pam_s3d_mesh* m, int n, const pam_s3d_contact* c, pam_s3d_contact_report* rep);
 
+/* ---------- 생성(SAM 3D Objects, 직접 CUDA) ---------- */
+typedef struct pam_s3d_gen pam_s3d_gen;
+typedef struct {
+  int ss_steps;        /* 희소 구조 shortcut 단계(0 = 기본 4) */
+  int slat_steps;      /* 구조 잠재 단계(0 = 기본 12) */
+  float ss_cfg;        /* 0 = CFG 없음 */
+  float slat_cfg;
+  int resident;        /* 1 = 가중치 장치 상주(약 4.2 GB), 0 = 핀 메모리에서 블록마다 흘려 보냄 */
+  size_t mem_limit_mb; /* 장치 메모리 풀 상한(0 = 3000) */
+  unsigned long long seed;
+} pam_s3d_gen_opts;
+/* weights = models/sam3d/sam3d.safetensors. opts NULL 이면 기본 */
+pam_s3d_gen* pam_s3d_open(const char* weights, const pam_s3d_gen_opts* opts, char* err, size_t errlen);
+void pam_s3d_close(pam_s3d_gen*);
+/* 사진(RGB u8 h*w*3) + 물체 마스크(h*w, 0/1) + 깊이(미터 h*w, 0 = 무효) + K[9] → 닫힌 메쉬(물체 틀, 긴 변 약 1)
+ * T_cam_obj[16](OpenCV 카메라 ← 물체, 강체) · scale: x_cam = R·(scale·x) + t. ms[6]: 조건 · SS · SS 복호 · SLAT · 메쉬 복호 · FlexiCubes(ms, NULL 가능) */
+int pam_s3d_generate(pam_s3d_gen*, const uint8_t* rgb, const uint8_t* mask, const float* depth, const float* K, int w, int h,
+                     pam_s3d_mesh* out, float* T_cam_obj, float* scale, float* ms);
+
 /* 쓸모: 부피(m³), 닫힘 검사(모든 모서리가 두 면에 공유되면 1), 축 정렬 · 주축 크기 */
 double pam_s3d_volume(const pam_s3d_mesh* m);
 int pam_s3d_is_watertight(const pam_s3d_mesh* m);

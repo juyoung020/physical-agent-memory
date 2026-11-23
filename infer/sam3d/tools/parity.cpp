@@ -12,6 +12,7 @@
 #include "../src/nn/ssdec.cuh"
 #include "../src/nn/ssflow.cuh"
 #include "pam/parity.hpp"
+#include "../src/pipeline.hpp"
 #include "../src/flexicubes.hpp"
 #include "../src/nn/meshdec.cuh"
 #include "../src/geom.hpp"
@@ -92,6 +93,67 @@ int main(int argc, char** argv) {
     Stream s;
     W w{&st, &s, ""};
     const float MEAN[3] = {0.485f, 0.456f, 0.406f}, STD[3] = {0.229f, 0.224f, 0.225f};
+    if (stages.find('p') != std::string::npos) {
+      printf("[전처리 · 자세]\n");
+      auto rgb = rf("in.rgb"), mk = rf("in.mask"), dep = rf("in.depth"), K = rf("in.K");
+      const int h = 480, wd = 640;
+      std::vector<uint8_t> rb(rgb.begin(), rgb.end()), mb(mk.begin(), mk.end());
+      std::vector<float> pts(size_t(wd) * h * 3);
+      for (int y = 0; y < h; y++)
+        for (int x = 0; x < wd; x++) {
+          const size_t i = size_t(y) * wd + x;
+          const float d = dep[i];
+          if (!(d > 0)) { pts[3 * i] = pts[3 * i + 1] = pts[3 * i + 2] = NAN; continue; }
+          pts[3 * i] = -(x - K[2]) / K[0] * d, pts[3 * i + 1] = -(y - K[5]) / K[4] * d, pts[3 * i + 2] = d;
+        }
+      auto pr = preprocess(rb.data(), mb.data(), pts.data(), wd, h);
+      printf("  scale %.5f shift %.5f %.5f %.5f | ref", pr.scale[0], pr.shift[0], pr.shift[1], pr.shift[2]);
+      auto rsc = rf("ss_in.pointmap_scale"), rsh = rf("ss_in.pointmap_shift");
+      printf(" %.5f shift %.5f %.5f %.5f\n", rsc[0], rsh[0], rsh[1], rsh[2]);
+      const char* nm[4] = {"ss_in.image", "ss_in.rgb_image", "ss_in.mask", "ss_in.rgb_image_mask"};
+      const int P = 518 * 518;
+      for (int k = 0; k < 4; k++) {
+        auto v = rf(nm[k]);
+        const int ch = int(v.size() / P);
+        std::vector<float> g, rr;
+        for (int c = 0; c < 3; c++)
+          for (int i = 0; i < P; i++) g.push_back(pam::f16_to_f32(pr.img4[(size_t(k) * 3 + c) * P + i])), rr.push_back((v[size_t(ch == 1 ? 0 : c) * P + i] - MEAN[c]) / STD[c]);
+        report(nm[k], g, rr);
+      }
+      for (int k = 0; k < 2; k++) {
+        auto v = rf(k ? "ss_in.rgb_pointmap" : "ss_in.pointmap");
+        std::vector<float> g(pr.pm2.begin() + size_t(k) * 3 * P, pr.pm2.begin() + size_t(k + 1) * 3 * P), rr(v);
+        int nanm = 0;
+        for (size_t i = 0; i < g.size(); i++) {
+          if (std::isnan(g[i]) != std::isnan(rr[i])) nanm++;
+          if (std::isnan(g[i]) || std::isnan(rr[i])) g[i] = rr[i] = 0;
+        }
+        report(k ? "ss_in.rgb_pointmap" : "ss_in.pointmap", g, rr);
+        printf("    NaN 위치 다름 %d\n", nanm);
+      }
+      // 자세: 참고 SS 출력 + 참고 정규화 → 참고 메쉬를 카메라로
+      std::vector<float> pose(13);
+      const char* pn[4] = {"6drotation_normalized", "translation", "scale", "translation_scale"};
+      const int off[4] = {0, 6, 9, 12};
+      for (int j = 0; j < 4; j++) {
+        auto v = rf(std::string("ss.out.") + pn[j]);
+        for (size_t q = 0; q < v.size(); q++) pose[off[j] + q] = v[q];
+      }
+      s3dnn::Result res;
+      float sc3[3] = {rsc[0], rsc[1], rsc[2]}, sh3[3] = {rsh[0], rsh[1], rsh[2]};
+      decode_pose(pose.data(), sc3, sh3, res);
+      auto q = rf("pose.rotation"), pt = rf("pose.translation"), ps = rf("pose.scale");
+      const double qw = q[0], x = q[1], y = q[2], z = q[3];  // PyTorch3D (w,x,y,z)
+      const double Rq[3][3] = {{1 - 2 * (y * y + z * z), 2 * (x * y - z * qw), 2 * (x * z + y * qw)},
+                               {2 * (x * y + z * qw), 1 - 2 * (x * x + z * z), 2 * (y * z - x * qw)},
+                               {2 * (x * z - y * qw), 2 * (y * z + x * qw), 1 - 2 * (x * x + y * y)}};
+      const double Fl[3] = {-1, -1, 1};
+      double err = 0;
+      for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) err = std::max(err, std::fabs(res.R[i * 3 + j] - Fl[i] * Rq[j][i]));
+      printf("  회전 최대 차 %.2e, 이동 %.5f %.5f %.5f (참고 %.5f %.5f %.5f), 크기 %.5f (참고 %.5f)\n", err, res.t[0], res.t[1], res.t[2], -pt[0], -pt[1], pt[2], res.s, ps[0]);
+
+    }
     if (stages.find('c') != std::string::npos) {
       printf("[조건]\n");
       // 사진 4 장: image(잘림), rgb_image(전체), mask, rgb_image_mask

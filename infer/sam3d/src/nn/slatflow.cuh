@@ -20,6 +20,9 @@ class SlatFlow {
   static constexpr int C = 1024, IO = 128, L = 24, Hh = 16, D = 64;
   SlatFlow(const W& w, int max_n, int n_cond, bool resident, Stream& s);
   size_t device_bytes() const { return pack_.device_bytes(); }
+  // 교차 주의 KV 캐시(24×5496×2048 F16 ≈ 540 MB)
+  void cache_kv(bool on, Stream& s);
+  void release();   // 칸 버퍼 풀기
   // x [N,8] F32 → v [N,8] F32. uncond 이면 조건 0
   void forward(const SlatGeom& g, const float* x, float t, bool uncond, const __half* cond, float* v, cudaStream_t s);
 
@@ -36,6 +39,12 @@ class SlatFlow {
     Linear ada, qkv, out, cq, ckv, cout, fc1, fc2;
     Tensor n2g, n2b, qg, kg, uncond_cross;
   };
+  void ensure(int n);
+  Tensor kvc_;
+  const __half* cond_seen_ = nullptr;
+  bool kv_valid_ = false;
+  int cap_ = 0;
+  Stream* ens_ = nullptr;
   int maxn_, ncond_;
   Linear t1_, t2_, in_, out_;
   Res inb_[2], outb_[2];

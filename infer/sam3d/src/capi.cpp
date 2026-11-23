@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -9,6 +10,8 @@
 
 #include "geom.hpp"
 #include "pam/sam3d.h"
+#include "pipeline.hpp"
+#include "pam/tensor.hpp"
 
 using namespace s3d;
 
@@ -92,7 +95,54 @@ static void sim_to(const Sim3& s, float* T, float* scale) {
 }
 static Camera cam_from(const float* K, int w, int h) { return {K[0], K[4], K[2], K[5], w, h}; }
 
+struct pam_s3d_gen {
+  std::unique_ptr<s3dnn::Pipeline> p;
+};
+
 extern "C" {
+
+pam_s3d_gen* pam_s3d_open(const char* weights, const pam_s3d_gen_opts* o, char* err, size_t errlen) {
+  try {
+    s3dnn::PipeOpts po;
+    size_t mem = 3000;
+    if (o) {
+      if (o->ss_steps > 0) po.ss_steps = o->ss_steps;
+      if (o->slat_steps > 0) po.slat_steps = o->slat_steps;
+      po.ss_cfg = o->ss_cfg, po.slat_cfg = o->slat_cfg, po.resident = o->resident != 0;
+      if (o->mem_limit_mb) mem = o->mem_limit_mb;
+      if (o->seed) po.seed = o->seed;
+    }
+    pam::set_memory_limit(mem << 20);
+    auto g = new pam_s3d_gen;
+    g->p = std::make_unique<s3dnn::Pipeline>(weights, po);
+    return g;
+  } catch (const std::exception& e) {
+    if (err && errlen) snprintf(err, errlen, "%s", e.what());
+    return nullptr;
+  }
+}
+void pam_s3d_close(pam_s3d_gen* g) { delete g; }
+
+int pam_s3d_generate(pam_s3d_gen* g, const uint8_t* rgb, const uint8_t* mask, const float* depth, const float* K, int w, int h, pam_s3d_mesh* out,
+                     float* T, float* scale, float* ms) {
+  return guard([&] {
+    auto r = g->p->run(rgb, mask, depth, K, w, h);
+    Mesh m;
+    m.v.resize(r.v.size() / 3);
+    for (size_t i = 0; i < m.v.size(); i++) m.v[i] = {r.v[3 * i], r.v[3 * i + 1], r.v[3 * i + 2]};
+    m.f.resize(r.f.size() / 3);
+    for (size_t i = 0; i < m.f.size(); i++) m.f[i] = {r.f[3 * i], r.f[3 * i + 1], r.f[3 * i + 2]};
+    to_c(m, out);
+    for (int i = 0; i < 3; i++) {
+      for (int j = 0; j < 3; j++) T[i * 4 + j] = r.R[i * 3 + j];
+      T[i * 4 + 3] = r.t[i];
+    }
+    T[12] = T[13] = T[14] = 0, T[15] = 1;
+    *scale = r.s;
+    if (ms) memcpy(ms, r.ms, sizeof(r.ms));
+    return 0;
+  });
+}
 
 const char* pam_s3d_last_error(void) { return g_err.c_str(); }
 

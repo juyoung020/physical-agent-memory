@@ -25,6 +25,12 @@ class MeshDec {
     Linear skip;
     int cin = 0, cout = 0;
   };
+  void ensure(int n, Stream& s);   // 칸 n 개 버퍼(모자라면 다시 잡음)
+ public:
+  void release();                    // 칸 버퍼 풀기(다음 호출에서 다시 잡음)
+ private:
+  int cap_ = 0;
+  Stream* ens_ = nullptr;
   void group_norm_silu(const __half* x, int N, int Cc, const float* g, const float* b, __half* y, cudaStream_t s);
   int maxn_;
   Linear in_, outl_;

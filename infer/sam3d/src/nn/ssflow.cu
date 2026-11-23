@@ -22,6 +22,63 @@ __global__ void k_unpack_pose(const float* in, int B, float* pose) {  // [B,4,8]
   const int j = c < 6 ? 0 : c < 9 ? 1 : c < 12 ? 2 : 3, off[4] = {0, 6, 9, 12};
   pose[i] = in[(b * 4 + j) * 8 + c - off[j]];
 }
+// 자세 흐름 교차 주의 접기: q'[t·H + h, c] = Σ_d q[t, h·D + d] · Wk[h·D + d, c]
+__global__ void k_qproj(const __half* q, int ldq, const __half* wk, __half* qp, int T, int Hh, int D, int C) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x, th = blockIdx.y;
+  if (c >= C) return;
+  const int t = th / Hh, h = th % Hh;
+  float a = 0.f;
+  for (int d = 0; d < D; d++) a += __half2float(q[int64_t(t) * ldq + h * D + d]) * __half2float(wk[int64_t(h * D + d) * C + c]);
+  qp[int64_t(th) * C + c] = __float2half(a);
+}
+// 행 softmax(배율 sc): F32 [R, N] → F16
+__global__ void k_softmax(const float* x, int N, float sc, __half* y) {
+  __shared__ float sh[32];
+  const int r = blockIdx.x;
+  const float* xr = x + int64_t(r) * N;
+  float m = -1e30f;
+  for (int i = threadIdx.x; i < N; i += blockDim.x) m = fmaxf(m, xr[i] * sc);
+  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+  if (threadIdx.x % 32 == 0) sh[threadIdx.x / 32] = m;
+  __syncthreads();
+  m = -1e30f;
+  for (int i = 0; i < blockDim.x / 32; i++) m = fmaxf(m, sh[i]);
+  __syncthreads();
+  float s = 0.f;
+  for (int i = threadIdx.x; i < N; i += blockDim.x) s += __expf(xr[i] * sc - m);
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  if (threadIdx.x % 32 == 0) sh[threadIdx.x / 32] = s;
+  __syncthreads();
+  s = 0.f;
+  for (int i = 0; i < blockDim.x / 32; i++) s += sh[i];
+  const float inv = 1.f / s;
+  for (int i = threadIdx.x; i < N; i += blockDim.x) y[int64_t(r) * N + i] = __float2half(__expf(xr[i] * sc - m) * inv);
+}
+// out[t, h·D + d] = Σ_c Wv[h·D + d, c] · cs[t·H + h, c] + bv[h·D + d]
+__global__ void k_vproj(const float* cs, const __half* wv, const float* bv, __half* out, int ldo, int Hh, int D, int C) {
+  const int t = blockIdx.y, o = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, l = threadIdx.x % 32;
+  if (o >= C) return;
+  const int h = o / D;
+  const float* c = cs + int64_t(t * Hh + h) * C;
+  const __half* w = wv + int64_t(o) * C;
+  float a = 0.f;
+  for (int i = l; i < C; i += 32) a += __half2float(w[i]) * c[i];
+  for (int k = 16; k; k >>= 1) a += __shfl_xor_sync(0xffffffffu, a, k);
+  if (l == 0) out[int64_t(t) * ldo + o] = __float2half(a + bv[o]);
+}
+__global__ void k_transpose(const __half* x, int R, int Cc, __half* y) {  // y[c, r] = x[r, c]
+  __shared__ __half tl[32][33];
+  const int bx = blockIdx.x * 32, by = blockIdx.y * 32;
+  for (int i = threadIdx.y; i < 32; i += blockDim.y) {
+    const int r = by + i, c = bx + threadIdx.x;
+    if (r < R && c < Cc) tl[i][threadIdx.x] = x[int64_t(r) * Cc + c];
+  }
+  __syncthreads();
+  for (int i = threadIdx.y; i < 32; i += blockDim.y) {
+    const int c = bx + i, r = by + threadIdx.x;
+    if (r < R && c < Cc) y[int64_t(c) * R + r] = tl[threadIdx.x][i];
+  }
+}
 std::vector<float> tsin(float t) {  // TimestepEmbedder: [cos, sin], 주파수 exp(-ln(1e4)·k/128)
   std::vector<float> e(256);
   for (int k = 0; k < 128; k++) {
@@ -84,6 +141,11 @@ SSFlow::SSFlow(const W& w, int max_batch, int n_cond, bool resident, Stream& s) 
   q_ = Tensor::empty(Shape{R, C}, DType::F16, s);
   mlp_ = Tensor::empty(Shape{R, 4 * C}, DType::F16, s);
   kv_ = Tensor::empty(Shape{ncond_, 2 * C}, DType::F16, s);
+  condT_ = Tensor::empty(Shape{C, ncond_}, DType::F16, s);
+  qp_ = Tensor::empty(Shape{NP * Hh, C}, DType::F16, s);
+  sco_ = Tensor::empty(Shape{NP * Hh, ncond_}, DType::F32, s);
+  prob_ = Tensor::empty(Shape{NP * Hh, ncond_}, DType::F16, s);
+  csum_ = Tensor::empty(Shape{NP * Hh, C}, DType::F32, s);
   mod_ = Tensor::empty(Shape{L, 6 * C}, DType::F32, s);
   temb_ = Tensor::empty(Shape{2, 256}, DType::F16, s);
   tf_ = Tensor::empty(Shape{2, C}, DType::F16, s);
@@ -124,6 +186,12 @@ void SSFlow::forward(const float* shape_in, const float* pose_in, int B, const b
 
   const int R = B * NT;
   const float sc = 1.f / 8.f;
+  if (cond != cond_seen_) {  // 새 조건: 전치 · KV 캐시 다시
+    dim3 tb(32, 8), tg((C + 31) / 32, (ncond_ + 31) / 32);
+    k_transpose<<<tg, tb, 0, st>>>(cond, ncond_, C, H(condT_));
+    cond_seen_ = cond;
+    kv_valid_ = false;
+  }
   pack_.begin(st);
   for (int l = 0; l < L; l++) {
     Block& k = bl_[l];
@@ -147,10 +215,10 @@ void SSFlow::forward(const float* shape_in, const float* pose_in, int B, const b
       ops::Strides sq{int64_t(NT) * 3 * C, D, 3 * C}, so{int64_t(NT) * C, D, C};
       const __half* Q = H(qkv_);
       // 모양: 모양 키만
-      ops::attention_strided(Q + NP * 3 * C, sq, Q + NP * 3 * C + C, sq, Q + NP * 3 * C + 2 * C, sq, H(att_) + NP * C, so, B, Hh, NS, NS, D, sc,
+      attn(Q + NP * 3 * C, sq, Q + NP * 3 * C + C, sq, Q + NP * 3 * C + 2 * C, sq, H(att_) + NP * C, so, B, Hh, NS, NS, D, sc,
                              nullptr, st);
       // 자세: [자세, 모양] 키
-      ops::attention_strided(Q, sq, Q + C, sq, Q + 2 * C, sq, H(att_), so, B, Hh, NP, NT, D, sc, nullptr, st);
+      attn(Q, sq, Q + C, sq, Q + 2 * C, sq, H(att_), so, B, Hh, NP, NT, D, sc, nullptr, st);
     }
     for (int b = 0; b < B; b++) {
       const int64_t r0 = int64_t(b) * NT;
@@ -170,9 +238,24 @@ void SSFlow::forward(const float* shape_in, const float* pose_in, int B, const b
         }
         modln(H(x_) + rr * C, C, H(h_) + rr * C, C, n, C, F(s2.n2g), F(s2.n2b), nullptr, 0, 0, 0, 1, 1e-6f, st);
         s2.cq(H(h_) + rr * C, C, H(q_) + rr * C, C, n, st);
-        s2.ckv(cond, C, H(kv_), 2 * C, ncond_, st);
-        ops::Strides sq{0, D, C}, sk{0, D, 2 * C};
-        ops::attention_strided(H(q_) + rr * C, sq, H(kv_), sk, H(kv_) + C, sk, H(att_) + rr * C, sq, 1, Hh, n, ncond_, D, sc, nullptr, st);
+        if (j == 0) {
+          // 자세 토큰 4: K · V 투영 없이 접어서(점수 = (Wkᵀq)·cond, 출력 = Wv·(Σ p cond) + bv)
+          k_qproj<<<dim3((C + 255) / 256, NP * Hh), 256, 0, st>>>(H(q_) + rr * C, C, s2.ckv.wp, H(qp_), NP, Hh, D, C);
+          ops::gemm(H(qp_), C, cond, nullptr, F(sco_), ncond_, true, nullptr, NP * Hh, ncond_, C, ops::Act::None, st);
+          k_softmax<<<NP * Hh, 256, 0, st>>>(F(sco_), ncond_, sc, H(prob_));
+          ops::gemm(H(prob_), ncond_, H(condT_), nullptr, F(csum_), C, true, nullptr, NP * Hh, C, ncond_, ops::Act::None, st);
+          k_vproj<<<dim3(C / 8, NP), 256, 0, st>>>(F(csum_), s2.ckv.wp + int64_t(C) * C, F(s2.ckv.b) + C, H(att_) + rr * C, C, Hh, D, C);
+        } else {
+          const __half* kv = H(kv_);
+          if (kvc_.data()) {
+            kv = H(kvc_) + int64_t(l) * ncond_ * 2 * C;
+            if (!kv_valid_) s2.ckv(cond, C, H(kvc_) + int64_t(l) * ncond_ * 2 * C, 2 * C, ncond_, st);
+          } else {
+            s2.ckv(cond, C, H(kv_), 2 * C, ncond_, st);
+          }
+          ops::Strides sq{0, D, C}, sk{0, D, 2 * C};
+          attn(H(q_) + rr * C, sq, kv, sk, kv + C, sk, H(att_) + rr * C, sq, 1, Hh, n, ncond_, D, sc, nullptr, st);
+        }
         s2.cout(H(att_) + rr * C, C, H(x_) + rr * C, C, n, st, ops::Act::None, H(x_) + rr * C);
       }
     }
@@ -198,6 +281,14 @@ void SSFlow::forward(const float* shape_in, const float* pose_in, int B, const b
     for (int j = 0; j < 4; j++) out_pose_[j](H(h_) + (r0 + j) * C, C, F(tmpf_) + (b * 4 + j) * 8, 8, 1, st, ops::Act::None, nullptr, true);
   }
   k_unpack_pose<<<nblk(B * 13), 256, 0, st>>>(F(tmpf_), B, pose_out);
+  if (kvc_.data()) kv_valid_ = true;
+}
+
+void SSFlow::cache_kv(bool on, Stream& s) {
+  if (on && !kvc_.data()) kvc_ = Tensor::empty(Shape{int64_t(L) * ncond_ * 2 * C}, DType::F16, s);
+  if (!on) kvc_ = Tensor();
+  kv_valid_ = false;
+  cond_seen_ = nullptr;
 }
 
 }  // namespace s3dnn
