@@ -40,6 +40,33 @@ class Da3mvModel : public pam::Model {
     }
   }
 
+  // 스트리밍(pam_depth_step): 현재 사진 + 내부 키프레임 링 k-1 장(Engine::step)
+  int depth_step(const uint8_t* rgb, int w, int h, const float* K, const float* T, int k, float* od, float* oc,
+                 pam_depth_step_info* info) override {
+    try {
+      Engine& e = engine(w, h, k);
+      return finish_step(e, e.step(rgb, nullptr, 0, K, T, k), od, oc, info);
+    } catch (const std::exception& ex) {
+      pam::log(pam::Level::Error, "da3mv: %s", ex.what());
+      return -1;
+    }
+  }
+  int depth_step_frame(pam::Frame& f, const float* K, const float* T, int k, float* od, float* oc,
+                       pam_depth_step_info* info) override {
+    try {
+      Engine& e = engine(f.w, f.h, k);
+      f.wait_on(e.stream());
+      return finish_step(e, e.step(nullptr, static_cast<const uint8_t*>(f.rgb.data()), size_t(f.w) * 3, K, T, k), od, oc, info);
+    } catch (const std::exception& ex) {
+      pam::log(pam::Level::Error, "da3mv: %s", ex.what());
+      return -1;
+    }
+  }
+  int depth_reset() override {
+    if (e_) e_->stream_reset();
+    return 0;
+  }
+
   int depth_frames(int n, pam::Frame* const* f, const float* K, const float* T, float* od, float* oc) override {
     try {
       Engine& e = engine(f[0]->w, f[0]->h, n);
@@ -60,8 +87,8 @@ class Da3mvModel : public pam::Model {
   Engine& engine(int w, int h, int n) {
     if (!e_ || w != w_ || h != h_ || n > maxn_) {
       e_.reset();
-      maxn_ = std::max(n, 4);
-      e_ = std::make_unique<Engine>(dir_, w, h, maxn_, maxn_, true, 504, al_);
+      maxn_ = std::max(n, 8);  // 시점 수가 늘어 엔진을 다시 만들면 키프레임 링이 비므로 넉넉히
+      e_ = std::make_unique<Engine>(dir_, w, h, maxn_, std::max(maxn_, 16), true, 504, al_);
       w_ = w, h_ = h;
     }
     return *e_;
@@ -77,6 +104,21 @@ class Da3mvModel : public pam::Model {
     last_prof.launches = r.launches;
     last_prof.gpu_ms = r.gpu_ms;
     last_prof.wall_ms = r.wall_ms;
+    last_prof.d2h = (od ? px * 4 : 0) + (oc ? px * 4 : 0);
+    return 0;
+  }
+  int finish_step(Engine& e, const d3::StepInfo& r, float* od, float* oc, pam_depth_step_info* info) {
+    const size_t px = size_t(w_) * h_;
+    if (od) D3_CUDA(cudaMemcpyAsync(od, e.depth(), px * 4, cudaMemcpyDeviceToHost, e.stream()));
+    if (oc) D3_CUDA(cudaMemcpyAsync(oc, e.conf(), px * 4, cudaMemcpyDeviceToHost, e.stream()));
+    D3_CUDA(cudaStreamSynchronize(e.stream()));
+    if (info) {
+      info->scale = float(r.run.scale), info->gpu_ms = r.run.gpu_ms, info->wall_ms = r.run.wall_ms;
+      info->views = r.views, info->keyframe = r.keyframe, info->ring = r.ring;
+    }
+    last_prof.launches = r.run.launches;
+    last_prof.gpu_ms = r.run.gpu_ms;
+    last_prof.wall_ms = r.run.wall_ms;
     last_prof.d2h = (od ? px * 4 : 0) + (oc ? px * 4 : 0);
     return 0;
   }

@@ -40,6 +40,14 @@ int main(int argc, char** argv) {
     std::printf("run %d: ret %d, depth[0] %.3f, gpu %.1f ms, core pool in use %.0f MB\n", it, r, depth[0], p.gpu_ms,
                 pam::memory_in_use() / 1048576.0);
   }
+  // 스트리밍: 같은 사진 · 조금씩 다른 자세로 몇 걸음
+  for (int it = 0; it < 6; ++it) {
+    float Ts[16] = {1, 0, 0, 0.03f * it, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    pam_depth_step_info si{};
+    const int r = pam_depth_step(m, ptr[0], w, h, Km.data(), Ts, K, depth.data(), nullptr, &si);
+    std::printf("step %d: ret %d views %d keyframe %d ring %d scale %.4f gpu %.1f ms, pool %.0f MB\n", it, r, si.views, si.keyframe,
+                si.ring, si.scale, si.gpu_ms, pam::memory_in_use() / 1048576.0);
+  }
   pam_close(m);
   std::printf("after close: core pool in use %.0f MB\n", pam::memory_in_use() / 1048576.0);
   return 0;
