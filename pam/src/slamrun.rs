@@ -77,6 +77,9 @@ pub struct SlamRun {
     pub held_why: [u64; 4],
     pub n_dropped: u64,
     since_reset: u64,
+    /// 쉬는 자세라 SLAM 을 멈춘 상태 · 멈춘 횟수
+    paused: bool,
+    pub n_pause: u64,
 }
 
 fn pose12(p: &[f64; 12]) -> Pose {
@@ -131,12 +134,33 @@ impl SlamRun {
             held_why: [0; 4],
             n_dropped: 0,
             since_reset: 0,
+            paused: false,
+            n_pause: 0,
         })
     }
 
     /// 장면 하나 넣기(RGB + 미터 깊이 + FK 자세). 시각 t 가 장면 열쇠
     pub fn push(&mut self, p: Pending) {
         let (w, h) = (p.w, p.h);
+        // 쉬는 자세 · 가까운 면만 볼 때(카메라가 책상 위 4 cm 안, 또는 깊이 중앙값 8 cm 안): SLAM 에 넣지 않고 멈춤.
+        // 다시 움직이면 SLAM 세계를 그때 FK 에 다시 맞춤(쉬는 동안 엉뚱한 자리로 이어 붙은 것이 다음 훑기에 남지 않게)
+        let mut zs: Vec<f32> = p.z.iter().step_by(97).copied().filter(|z| *z > 0.0).collect();
+        zs.sort_by(|a, b| a.total_cmp(b));
+        let (rest_h, rest_z) = rest_thresholds();
+        let near = zs.is_empty() || (zs[zs.len() / 2] as f64) < rest_z;
+        if p.fk.p[2] - kin::DESK_Z < rest_h || near {
+            if !self.paused {
+                self.paused = true;
+                self.n_pause += 1;
+            }
+            self.pose_ok = false;
+            return;
+        }
+        if self.paused {
+            self.paused = false;
+            self.align = None;
+            self.since_reset = 0;
+        }
         let mut gray = vec![0u8; w * h];
         let mut dmm = vec![0u16; w * h];
         for i in 0..w * h {
@@ -232,6 +256,13 @@ impl SlamRun {
             let world = align * twc;
             let (d_mm, d_deg) = crate::fkslam::diff(&fk, &world);
             self.diffs.push_back((d_mm, d_deg));
+            // 진단: 장면마다 SLAM↔FK 차(PAM_SLAM_TRACE=<파일>)
+            if let Ok(tp) = std::env::var("PAM_SLAM_TRACE") {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(tp) {
+                    let _ = writeln!(f, "{:.3} {:.2} {:.3} {} {}", p.t, d_mm, d_deg, of.flags, p.depth_ok as u8);
+                }
+            }
             while self.diffs.len() > 300 {
                 self.diffs.pop_front();
             }
@@ -329,7 +360,7 @@ impl SlamRun {
         l.sort_by(|x, y| x.total_cmp(y));
         let q = |v: &Vec<f64>, f: f64| if v.is_empty() { f64::NAN } else { v[((v.len() - 1) as f64 * f) as usize] };
         serde_json::json!({"in": self.n_in, "out": self.n_out, "lost": self.n_lost, "corrected": self.n_corrected, "loops": self.n_loop, "loops_rejected": self.n_loop_rejected, "proximity": self.n_prox, "new_map": self.n_new_map,
-            "graph_blocks": self.n_graph, "nodes": self.nodes.len(), "pose_ok": self.pose_ok, "frames_ok": self.n_ok, "frames_held": self.n_held, "held_now": self.held.len(), "released": self.n_released, "dropped": self.n_dropped, "fk_vs_slam_mm_p50": m(&a), "fk_vs_slam_deg_p50": m(&b), "frame_to_pose_ms_p50": q(&l, 0.5), "frame_to_pose_ms_p95": q(&l, 0.95), "held_why": {"tracking": self.held_why[0], "provisional": self.held_why[1], "depth": self.held_why[2], "pose": self.held_why[3]}})
+            "graph_blocks": self.n_graph, "nodes": self.nodes.len(), "pose_ok": self.pose_ok, "frames_ok": self.n_ok, "frames_held": self.n_held, "held_now": self.held.len(), "released": self.n_released, "dropped": self.n_dropped, "fk_vs_slam_mm_p50": m(&a), "fk_vs_slam_deg_p50": m(&b), "frame_to_pose_ms_p50": q(&l, 0.5), "frame_to_pose_ms_p95": q(&l, 0.95), "paused": self.paused, "pauses": self.n_pause, "held_why": {"tracking": self.held_why[0], "provisional": self.held_why[1], "depth": self.held_why[2], "pose": self.held_why[3]}})
     }
 }
 
@@ -361,4 +392,11 @@ fn gate() -> (f64, f64) {
     let m = std::env::var("PAM_GATE_MM").ok().and_then(|s| s.parse().ok()).unwrap_or(6.0);
     let d = std::env::var("PAM_GATE_DEG").ok().and_then(|s| s.parse().ok()).unwrap_or(1.0);
     (m, d)
+}
+
+/// 쉬는 자세 문턱: 카메라 책상 위 높이(PAM_REST_H, 기본 0.04 m) · 깊이 중앙값(PAM_REST_Z, 기본 0.08 m)
+fn rest_thresholds() -> (f64, f64) {
+    let h = std::env::var("PAM_REST_H").ok().and_then(|s| s.parse().ok()).unwrap_or(0.04);
+    let z = std::env::var("PAM_REST_Z").ok().and_then(|s| s.parse().ok()).unwrap_or(0.08);
+    (h, z)
 }

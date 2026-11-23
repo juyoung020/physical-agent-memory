@@ -153,6 +153,8 @@ pub struct HeightMap {
     mesh_written: Option<std::time::Instant>,
     /// 지난 장면의 측정: 표본 · 버린 이유별 수 · 확인/지움 · 노출 이득 · 시간(ms)
     pub last: MapStat,
+    /// 책상 근처 4 mm 기둥의 최근 높이 표본(최대 16, PAM_DESK_COLUMN=1 일 때): 여러 장 중앙값이 책상이면 이 기둥 표본을 책상에 붙임
+    cols: HashMap<(i32, i32), Vec<f32>>,
 }
 
 #[derive(Default, Clone, Debug, serde::Serialize)]
@@ -237,13 +239,25 @@ impl HeightMap {
                 let mut p = kin::add(f.cam.p, kin::mv(&f.cam.r, kin::scale(f.intr.cam_dir(uf, vf), z)));
                 let hz = p[2] - kin::DESK_Z;
                 let is_obj = f.obj.is_some_and(|o| o(u, v));
-                let band = if f.obj.is_some() { 0.012 } else { 0.005 };
+                // 책상으로 붙일 높이 띠: 물체 가면이 있으면 12 mm, 없으면 5 mm — 둘 다 단안 깊이 잡음(거리 비례, PAM_DESK_BAND_REL × z)보다 작지 않게
+                let band = (if f.obj.is_some() { 0.012f64 } else { 0.005 }).max(desk_band_rel() * z as f64);
                 let mut desk = false;
                 if hz < -0.006 && !(is_obj && hz > -0.012) {
                     st.drop_below += 1;
                     continue;
                 }
-                if (hz < band && !is_obj) || hz < 0.0 {
+                // 시간 중앙값: 같은 기둥의 여러 장 높이 중앙값이 책상 띠 안이면, 한 장 잡음으로 뜬 표본(≤ 30 mm)도 책상
+                let col_desk = desk_column() && !is_obj && hz < 0.03 && {
+                    let c = self.cols.entry(((p[0] / 0.004).floor() as i32, (p[1] / 0.004).floor() as i32)).or_default();
+                    if c.len() >= 16 {
+                        c.remove(0);
+                    }
+                    c.push(hz as f32);
+                    let mut s = c.clone();
+                    s.sort_by(|a, b| a.total_cmp(b));
+                    s.len() >= 3 && (s[s.len() / 2] as f64) < 0.005
+                };
+                if (hz < band && !is_obj) || hz < 0.0 || col_desk {
                     if let Some((pp, _)) = pl {
                         p = pp;
                         desk = true;
@@ -914,4 +928,16 @@ impl Oct {
         n.grew = true;
         self.where_.insert(k, nk);
     }
+}
+
+/// 책상 띠의 거리 비례 몫(PAM_DESK_BAND_REL, 기본 0 = 고정 띠만)
+fn desk_band_rel() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PAM_DESK_BAND_REL").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0))
+}
+
+/// 책상 기둥 시간 중앙값(PAM_DESK_COLUMN=1, 기본 꺼짐)
+fn desk_column() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PAM_DESK_COLUMN").is_ok_and(|s| s == "1"))
 }

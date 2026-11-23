@@ -348,6 +348,12 @@ pub fn main(args: &[String]) {
             let sh = shots(&robot, &recs, kin::CAM_LAG_S, 1);
             println!("{}", stereounit(&sh));
         }
+        Some("foot") => {
+            let pts = read_ply(&crate::home(&args[1]));
+            let (x, y): (f64, f64) = (args[2].parse().unwrap(), args[3].parse().unwrap());
+            let r = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0.05);
+            println!("{}", foot(&pts, x, y, r));
+        }
         Some("livebuild") => {
             // mapeval livebuild <출력> <녹화> [간격]
             let every = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(2);
@@ -1346,7 +1352,12 @@ pub fn livebuild(robot: &kin::Robot, rec: &Path, out: &Path, every: usize) -> se
         }
     };
     let items = source::load(rec, kin::CAM_LAG_S).unwrap_or_else(|e| panic!("{e}"));
+    // 재생 구간 끝(유닉스 초, PAM_LB_T1): 훑기 뒤 팔을 내려놓은 구간 같은 것을 뺌
+    let t_end: f64 = std::env::var("PAM_LB_T1").ok().and_then(|s| s.parse().ok()).unwrap_or(f64::INFINITY);
     for (i, it) in items.iter().enumerate().step_by(every.max(1)) {
+        if it.t > t_end {
+            break;
+        }
         let q = kin::rec_to_rad(&it.state);
         let Ok(b) = std::fs::read(&it.jpg) else { continue };
         let Ok((rgb, w, h)) = pipe::decode(&b) else { continue };
@@ -1402,4 +1413,36 @@ pub fn livebuild(robot: &kin::Robot, rec: &Path, out: &Path, every: usize) -> se
         o.remove("node_pos");
     }
     serde_json::json!({"frames": n, "depth_ok": n_ok_depth, "slam": s, "conflict_rate": conflict as f64 / (agree + conflict).max(1) as f64, "map": zstat(&pts)})
+}
+
+/// mapeval foot <ply> <x> <y> [반지름 m]: (x, y) 둘레 책상 위 3–40 mm 점의 발자국(주축 길이 · 폭, p2–p98) — 알려진 물체 크기 축척 확인
+pub fn foot(pts: &[([f32; 3], [u8; 3])], x: f64, y: f64, r: f64) -> serde_json::Value {
+    let sel: Vec<[f64; 2]> = pts
+        .iter()
+        .filter(|(p, _)| {
+            let h = p[2] as f64 - kin::DESK_Z;
+            (0.003..0.04).contains(&h) && (p[0] as f64 - x).hypot(p[1] as f64 - y) < r
+        })
+        .map(|(p, _)| [p[0] as f64, p[1] as f64])
+        .collect();
+    if sel.len() < 20 {
+        return serde_json::json!({"points": sel.len()});
+    }
+    let n = sel.len() as f64;
+    let (mx, my) = (sel.iter().map(|p| p[0]).sum::<f64>() / n, sel.iter().map(|p| p[1]).sum::<f64>() / n);
+    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+    for p in &sel {
+        let (dx, dy) = (p[0] - mx, p[1] - my);
+        sxx += dx * dx;
+        syy += dy * dy;
+        sxy += dx * dy;
+    }
+    let th = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+    let (c, s) = (th.cos(), th.sin());
+    let mut a: Vec<f64> = sel.iter().map(|p| (p[0] - mx) * c + (p[1] - my) * s).collect();
+    let mut b: Vec<f64> = sel.iter().map(|p| -(p[0] - mx) * s + (p[1] - my) * c).collect();
+    a.sort_by(|x, y| x.total_cmp(y));
+    b.sort_by(|x, y| x.total_cmp(y));
+    let span = |v: &Vec<f64>| (v[v.len() * 98 / 100] - v[v.len() * 2 / 100]) * 1000.0;
+    serde_json::json!({"points": sel.len(), "center_mm": [(mx * 1000.0).round(), (my * 1000.0).round()], "long_mm": span(&a).round(), "short_mm": span(&b).round()})
 }
