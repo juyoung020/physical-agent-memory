@@ -56,3 +56,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Removed
 - **Breaking:** ObjectSAM segmentation, the SigLIP2 viewer text encoder, Depth Anything V2 depth and the ONNX Runtime dependency; `--seg`, `--conf` and `pam depthcmp` are gone and `--ep` / `--threads` are ignored.
 
+### Fixed
+- After a restart, an object that was held at shutdown keeps its last place as a query candidate, and habitual places fade relative to the object's own last sighting, so a reloaded memory ranks the same as before.
+- Queries say when a name is not in memory (`name_known: false`) instead of offering look-alikes first.
+- The viewer hides the arm and the camera frustum until it has the arm pose, reconnects by itself, and no longer draws the mobile-robot placeholder.

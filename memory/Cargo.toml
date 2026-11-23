@@ -11,3 +11,5 @@ name = "memory"
 kin = { package = "pam-kin", path = "../kin" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]

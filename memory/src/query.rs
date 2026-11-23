@@ -174,14 +174,15 @@ pub fn query(m: &Memory, q: &str, t: f64, enc: Encode, vocab: &[(String, Arc<Vec
         let use_habits = matches!(o.state, State::Moved | State::Occluded);
         for h in o.habits().into_iter().filter(|_| use_habits) {
             let same_place = ((h.x - o.pos[0]).powi(2) + (h.y - o.pos[1]).powi(2)).sqrt() < 0.04 && o.state != State::Moved;
-            let w = (-(t - h.last).max(0.0) / 86400.0).exp();
+            // 그 물체가 마지막으로 보인 때 기준으로 감쇠(꺼졌다 켜진 시간 · 다음 날 재생이 모든 물체에 같이 걸려 순위를 뒤집지 않게)
+            let w = (-(o.last_seen - h.last).max(0.0) / 86400.0).exp();
             if !same_place && h.share >= 0.05 {
                 places.push((rest * h.share * w, "habitual", [h.x, h.y], o.yaw));
             }
         }
-        if places.is_empty() {
-            // 옮겨졌고 다른 곳 기록도 없음: 마지막 자리를 낮은 확률로
-            places.push((0.05, "last_seen_moved", [o.pos[0], o.pos[1]], o.yaw));
+        if o.state == State::Moved {
+            // 옮겨짐(꺼질 때 쥐고 있던 것 포함): 마지막 자리도 후보로(확신도 절반) — 자주 있던 곳만 남아 다른 물체에 밀리지 않게
+            places.push(((0.5 * c).max(0.05), "last_seen_moved", [o.pos[0], o.pos[1]], o.yaw));
         }
         for (pp, why, xy, yaw) in places {
             let at = [xy[0], xy[1], o.pos[2]];
@@ -191,7 +192,7 @@ pub fn query(m: &Memory, q: &str, t: f64, enc: Encode, vocab: &[(String, Arc<Vec
                 let vp = m.view_pose(o, at);
                 cands.push((
                     ms as f64 * pp,
-                    json!({"id": o.id, "name": o.display_name(), "x": r3(xy[0]), "y": r3(xy[1]), "z": r3(o.pos[2]), "yaw": r3(yaw),
+                    json!({"id": o.id, "name": o.display_name(), "name_match": pn >= 0.5, "x": r3(xy[0]), "y": r3(xy[1]), "z": r3(o.pos[2]), "yaw": r3(yaw),
                         "size": [r3(o.size[0]), r3(o.size[1]), r3(o.size[2])],
                         "grip": {"width": g["width_m"], "closing_yaw": g["closing_yaw"]},
                         "conf": r3(c), "reason": why, "age_s": (t - o.last_seen).round(), "score": r3(ms as f64 * pp),
@@ -218,8 +219,14 @@ pub fn query(m: &Memory, q: &str, t: f64, enc: Encode, vocab: &[(String, Arc<Vec
     cands.retain(|c| c.0 >= 0.01);
     cands.sort_by(|a, b| b.0.total_cmp(&a.0));
     cands.truncate(k);
+    // 이름이 기억에 없음(이름으로 맞은 후보가 없고 생김새로만): 확인 보기에 시간을 쓰지 말고 바로 둘러보기
+    let name_known = cands.iter().any(|c| c.1["name_match"].as_bool().unwrap_or(false) || c.1["p_name"].as_f64().is_some_and(|p| p >= 0.5));
     let none = cands.is_empty();
     let mut r = json!({"q": q, "t": t, "frame": crate::store::FRAME_NOTE, "candidates": cands.into_iter().map(|c| c.1).collect::<Vec<_>>()});
+    r["name_known"] = json!(name_known);
+    if !none && !name_known {
+        r["hint"] = json!("name not in memory: candidates match by look only; survey the desk first");
+    }
     if none {
         // 기억에 없음: 이 낱말을 검출 프롬프트에 더했으니(서버) 둘러보고, 찾으면 /api/label 로 이름을 붙일 수 있음
         r["none"] = json!(true);

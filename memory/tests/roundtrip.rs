@@ -1,0 +1,68 @@
+//! 저장 → 다시 읽기 왕복: 물체 필드(마지막 본 시각 · 관측 수 · 상태 · 자리)와 질의 순위가 그대로인지.
+//! 실제 기억 폴더(PAM_TEST_MEM, 기본 ~/pam/data/e2e/15/mem)가 없으면 건너뜀(data/ 는 git 밖).
+use std::path::PathBuf;
+
+fn home(p: &str) -> PathBuf {
+    PathBuf::from(p.replacen('~', &std::env::var("HOME").unwrap_or_default(), 1))
+}
+
+fn mem() -> Option<memory::Memory> {
+    let dir = std::env::var("PAM_TEST_MEM").map(PathBuf::from).unwrap_or_else(|_| home("~/pam/data/e2e/15/mem"));
+    let robot = kin::load(&home("~/skillarm/models/so101/so101_task_robot.xml")).ok()?;
+    let mut m = memory::Memory::new(robot, memory::Params::default());
+    let n = memory::store::load(&mut m, &dir).ok().filter(|n| *n > 0)?;
+    eprintln!("roundtrip: {} 물체 ({})", n, dir.display());
+    Some(m)
+}
+
+fn top(m: &memory::Memory, q: &str, t: f64) -> Vec<(u64, String)> {
+    let enc = |_: &str| None;
+    let r = memory::query::query(m, q, t, &enc, &[], 3, 0.0, true);
+    r["candidates"].as_array().unwrap().iter().map(|c| (c["id"].as_u64().unwrap(), c["reason"].as_str().unwrap_or("").to_string())).collect()
+}
+
+#[test]
+fn save_load_keeps_fields_and_ranking() {
+    let Some(mut m) = mem() else { return };
+    let t = m.objects.iter().map(|o| o.last_seen).fold(0.0, f64::max) + 60.0;
+    let before: Vec<(u32, f64, u32, String, [f64; 3])> = m.objects.iter().map(|o| (o.id, o.last_seen, o.n_obs, format!("{:?}", o.state), o.pos)).collect();
+    let q0 = top(&m, "eraser", t);
+    let tmp = std::env::temp_dir().join(format!("pam_roundtrip_{}", std::process::id()));
+    m.dirty = true;
+    memory::store::save(&mut m, &tmp, t).unwrap();
+    let mut m2 = memory::Memory::new(m.robot.clone(), memory::Params::default());
+    memory::store::load(&mut m2, &tmp).unwrap();
+    for (id, ls, n, st, pos) in &before {
+        let o = m2.objects.iter().find(|o| o.id == *id).expect("object kept");
+        assert_eq!(o.last_seen, *ls, "O{id} last_seen");
+        assert_eq!(o.n_obs, *n, "O{id} n_obs");
+        assert_eq!(o.pos, *pos, "O{id} pos");
+        // 쥔 물체만 읽을 때 옮겨짐으로 바뀜
+        if st != "Held" {
+            assert_eq!(format!("{:?}", o.state), *st, "O{id} state");
+        }
+    }
+    // 같은 시각 · 다음 날(+1 일) 모두 1 위가 그대로
+    assert_eq!(top(&m2, "eraser", t).first().map(|c| c.0), q0.first().map(|c| c.0), "rank after reload");
+    assert_eq!(top(&m2, "eraser", t + 86400.0).first().map(|c| c.0), q0.first().map(|c| c.0), "rank next day");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn held_at_shutdown_keeps_last_place() {
+    let Some(mut m) = mem() else { return };
+    let t = m.objects.iter().map(|o| o.last_seen).fold(0.0, f64::max) + 60.0;
+    let Some(o) = m.objects.iter_mut().find(|o| o.confirmed && o.name == "eraser") else { return };
+    o.state = memory::State::Held;
+    let (id, pos) = (o.id, o.pos);
+    let tmp = std::env::temp_dir().join(format!("pam_roundtrip_held_{}", std::process::id()));
+    m.dirty = true;
+    memory::store::save(&mut m, &tmp, t).unwrap();
+    let mut m2 = memory::Memory::new(m.robot.clone(), memory::Params::default());
+    memory::store::load(&mut m2, &tmp).unwrap();
+    let enc = |_: &str| None;
+    let r = memory::query::query(&m2, "eraser", t + 86400.0, &enc, &[], 5, 0.0, true);
+    let has = r["candidates"].as_array().unwrap().iter().any(|c| c["id"].as_u64() == Some(id as u64) && (c["x"].as_f64().unwrap() - pos[0]).abs() < 1e-3);
+    assert!(has, "held eraser O{id} keeps its last place as a candidate after restart");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
