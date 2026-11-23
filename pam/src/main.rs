@@ -771,7 +771,10 @@ fn server_handler(
                 let _ = enc(&q);
                 let g = app.lock().unwrap();
                 let t = now().unwrap_or(g.last.as_ref().map(|l| l.t).unwrap_or(g.cache_t));
-                let mut r = memory::query::query(&g.mem, &q, t, &enc, &qv, k, 0.2, full);
+                // 한국어 등 별칭은 영어 이름으로(글자 일치 · 글 벡터 모두)
+                let qt = text.as_ref().map(|tx| tx.translate(&q)).unwrap_or_else(|| q.clone());
+                let mut r = memory::query::query(&g.mem, &qt, t, &enc, &qv, k, 0.2, full);
+                r["q"] = json!(q);
                 r["ms"] = json!((t_q.elapsed().as_secs_f64() * 1e4).round() / 10.0);
                 srv::Response::json(&r)
             }
@@ -784,7 +787,8 @@ fn server_handler(
                 let _ = enc(&q);
                 let g = app.lock().unwrap();
                 let mut res = vec![];
-                for (id, sc, pn, pl) in memory::query::match_objects(&g.mem, &q, &enc, &qv).into_iter().filter(|x| x.1 >= min).take(k) {
+                let qt = text.as_ref().map(|tx| tx.translate(&q)).unwrap_or_else(|| q.clone());
+                for (id, sc, pn, pl) in memory::query::match_objects(&g.mem, &qt, &enc, &qv).into_iter().filter(|x| x.1 >= min).take(k) {
                     if let Some(o) = g.mem.objects.iter().find(|o| o.id == id) {
                         let st = match o.state { memory::State::Seen => "seen", memory::State::Occluded => "occluded", memory::State::Moved => "gone", memory::State::Held => "held" };
                         res.push(json!({"id": id, "name": o.display_name(), "state": st, "pos": o.pos, "score": r3(sc as f64), "by": if pn >= pl { "name" } else { "look" }, "p_name": r3(pn as f64), "p_look": r3(pl as f64)}));
