@@ -28,7 +28,7 @@ The session state is a struct — goal, recent objects, plan awaiting confirmati
 |---|---|
 | `find_objects(query, graspable, max_grip_width_mm, state, near_object_id, within_cm, min_conf, limit)` | text match, filters, distances, `total` / `graspable_total` / `count_by_name`, uncertain second-vote matches listed apart |
 | `object_detail(id)` | position, size, grip width, name candidates, confidence, usual places |
-| `plan_grasp(id)` | object width vs the 45 mm opening, top-down IK at grasp and pre-grasp, gripper-frame grasp when live → verdict + plan id |
+| `plan_grasp(id)` | object width vs the 45 mm opening, top-down IK at grasp and pre-grasp, gripper-frame grasp when live, look-alike check (a same-name detection > 5 cm from memory is accepted only with matching size and DINOv3 re-id ≥ 0.6) → verdict + plan id |
 | `plan_move(id, relation, ref_object_id, x_cm, y_cm)` | relation → spot (reference footprint edge + object half-width + 15 mm clearance, slid if blocked), footprint clearance to every object, IK at pick and place → verdict + steps + plan id |
 | `write_text(text, size_mm, paper_id, pen_id)` | off by default (`[write] enabled`); pencil/paper from memory, text fit, then the writing skill planner (`skillarm-write-server`, `PAM_WRITE_SKILL`, default `http://127.0.0.1:7757/plan_write`) |
 | `execute_plan(plan_id)` | records the plan as `awaiting_confirmation` in `intents.jsonl` |
@@ -66,6 +66,8 @@ let host = Host {
 };
 let agent = Arc::new(Agent::new(&home("~/pam/agent"), &home("~/pam/vocab"), Arc::new(host))?);
 let extra = http::extra(agent, Some(existing_extra));   // chat endpoints first, then the existing ones
+// optional: same-name detections in the current frame, for the look-alike check in plan_grasp
+agent::world::set_live_hook(Box::new(move |name| /* [{"pos_m":[x,y],"size_m":[l,w],"dino_cos":c,"mem_id":id}] */ vec![]));
 ```
 
 `Agent::turn(&mut Session, text, mode, emit)` runs one command synchronously and returns a `TurnReport`
@@ -88,11 +90,12 @@ for questions, and the referenced objects outlined in the 3D view (the viewer's 
 ## Command line
 
 ```bash
-cargo build --release                      # in agent/ while it is outside the workspace
+cargo build --release -p pam-agent
 pam-agent ask --mem ~/pam/memory_store/desk "지우개 어디 있어?"
 pam-agent chat --mem ~/pam/memory_store/desk --mode cascade
 pam-agent serve --mem <memory dir> --bind 100.127.251.5 --port 8096   # viewer + chat panel on a copy of a memory
 pam-agent eval --modes local,cascade,haiku,sonnet --judge claude-sonnet-5-5
+pam-agent embed-cache                      # GPU once (~2 GB): PE-Core text vectors for names → data/agent_eval/text_emb.bin
 ```
 
 The API key is read from `ANTHROPIC_API_KEY` or `~/pam/.env`.
@@ -103,7 +106,7 @@ The API key is read from `ANTHROPIC_API_KEY` or `~/pam/.env`.
 refusal, and an LLM-as-judge criterion where an exact check does not fit. Categories: lookup, count/filter, grasp, move,
 ambiguous/pronoun, refuse, multistep, write. Memory snapshots live in `~/pam/data/agent_eval/` (`mem_desk`, `mem_demo` copied from
 `memory_store/desk` and `data/demo_mem`; `mem_staged` = `mem_desk` plus two human labels (O129 ruler, O23 pencil) and the eraser O35
-marked seen; `mem_bare` = `mem_staged` without paper or pens). The runner fixes the clock to each snapshot's save time and reports
+marked seen; `mem_bare` = `mem_staged` without paper or pens). The runner needs no GPU (text-embedding cache filled once by `pam-agent embed-cache` on the GPU, else name matching); it fixes the clock to each snapshot's save time and reports
 accuracy, local share, p50/p90 latency, cost per command and cache hit rate per mode and category.
 
 Method and results: [docs/agent.md](../docs/agent.md).

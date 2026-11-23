@@ -28,7 +28,7 @@ PAM 의 LLM 에이전트 층. 사람이 휴대폰 뷰어에 명령을 쓰면 —
 |---|---|
 | `find_objects(query, graspable, max_grip_width_mm, state, near_object_id, within_cm, min_conf, limit)` | 글 일치 · 거르기 · 거리, `total` / `graspable_total` / `count_by_name`, 이름 투표 2 위로만 걸린 후보는 따로 |
 | `object_detail(id)` | 자리 · 크기 · 집게 폭 · 이름 후보 · 확신도 · 자주 있던 곳 |
-| `plan_grasp(id)` | 물체 폭 대 최대 개도 45 mm, 집기 · 집기 전 자리의 위에서 IK, 실시간이면 집게 기준 잡기 → 판정 + 계획 번호 |
+| `plan_grasp(id)` | 물체 폭 대 최대 개도 45 mm, 집기 · 집기 전 자리의 위에서 IK, 실시간이면 집게 기준 잡기, 닮은 물체 가리기(기억 자리에서 5 cm 넘게 떨어진 같은 이름 검출은 크기가 맞고 DINOv3 재식별 ≥ 0.6 일 때만 같은 물체) → 판정 + 계획 번호 |
 | `plan_move(id, relation, ref_object_id, x_cm, y_cm)` | 관계 → 자리(기준 발자국 가장자리 + 물체 반폭 + 틈 15 mm, 막히면 밀기), 모든 물체와 발자국 틈, 집기 · 놓기 IK → 판정 + 단계 + 계획 번호 |
 | `write_text(text, size_mm, paper_id, pen_id)` | 기본 꺼짐(`[write] enabled`). 기억에서 연필 · 종이, 글이 종이에 맞는지, 그다음 쓰기 스킬 계획 API(`skillarm-write-server`, `PAM_WRITE_SKILL`, 기본 `http://127.0.0.1:7757/plan_write`) |
 | `execute_plan(plan_id)` | 계획을 `intents.jsonl` 에 `awaiting_confirmation` 으로 기록 |
@@ -66,6 +66,8 @@ let host = Host {
 };
 let agent = Arc::new(Agent::new(&home("~/pam/agent"), &home("~/pam/vocab"), Arc::new(host))?);
 let extra = http::extra(agent, Some(existing_extra));   // 채팅 끝점 먼저, 나머지는 원래 것
+// 선택: 지금 사진의 같은 이름 검출(plan_grasp 의 닮은 물체 가리기)
+agent::world::set_live_hook(Box::new(move |name| /* [{"pos_m":[x,y],"size_m":[l,w],"dino_cos":c,"mem_id":id}] */ vec![]));
 ```
 
 `Agent::turn(&mut Session, text, mode, emit)` 은 명령 하나를 끝까지 처리하고 `TurnReport`(경로 · 답 · 도구 호출 · 지연 · 토큰 · 값)를
@@ -87,11 +89,12 @@ let extra = http::extra(agent, Some(existing_extra));   // 채팅 끝점 먼저,
 ## 명령줄
 
 ```bash
-cargo build --release                      # 워크스페이스에 넣기 전에는 agent/ 에서
+cargo build --release -p pam-agent
 pam-agent ask --mem ~/pam/memory_store/desk "지우개 어디 있어?"
 pam-agent chat --mem ~/pam/memory_store/desk --mode cascade
 pam-agent serve --mem <기억 폴더> --bind 100.127.251.5 --port 8096   # 기억 사본으로 뷰어 + 채팅 패널
 pam-agent eval --modes local,cascade,haiku,sonnet --judge claude-sonnet-5-5
+pam-agent embed-cache                      # GPU 한 번(약 2 GB): 이름들의 PE-Core 글 벡터 → data/agent_eval/text_emb.bin
 ```
 
 API 키는 `ANTHROPIC_API_KEY` 또는 `~/pam/.env` 에서 읽는다.
@@ -101,7 +104,7 @@ API 키는 `ANTHROPIC_API_KEY` 또는 `~/pam/.env` 에서 읽는다.
 `eval/cases.toml`: 한국어 · 영어 명령과 기대 결과(물체 번호, 수, 계획 종류, 가능 여부, 되물음 · 거절), 정확 검사가 맞지 않는 곳은
 LLM 판정 기준. 종류: 조회 · 세기/거르기 · 집기 · 옮기기 · 모호/대명사 · 거절 · 다단계 · 쓰기. 기억 스냅샷은 `~/pam/data/agent_eval/`
 (`mem_desk` · `mem_demo` 는 `memory_store/desk` · `data/demo_mem` 사본, `mem_staged` = `mem_desk` + 사람이 붙인 이름 2 개(O129 ruler,
-O23 pencil) + 지우개 O35 를 보임으로, `mem_bare` = `mem_staged` 에서 종이 · 펜 없앰). 실행기는 시각을 스냅샷 저장 시각으로 고정하고
+O23 pencil) + 지우개 O35 를 보임으로, `mem_bare` = `mem_staged` 에서 종이 · 펜 없앰). 실행기는 GPU 없이 돈다(`pam-agent embed-cache` 가 GPU 로 한 번 채운 글 벡터 캐시, 없으면 이름 글자 일치). 시각은 스냅샷 저장 시각으로 고정하고
 모드 · 종류별 정확도, 로컬 비율, p50/p90 지연, 명령당 값, 캐시 적중률을 낸다.
 
 방법과 결과: [docs/agent.md](../docs/agent.md).
