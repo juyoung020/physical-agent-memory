@@ -1,4 +1,4 @@
-# 작업 규칙 (PAM)
+# 작업 규칙 (Physical Agent Memory, PAM)
 
 ## 무엇
 - skillarm(SO-101 팔, `~/skillarm`)의 장기 물체 기억 모듈. 원본은 `~/ondevice-scene-memory`(읽기 전용 참고).
@@ -21,7 +21,7 @@
 ## 문서 쓰는 법
 - 문서는 지금 상태만 적는다. 없어진 것 · 바뀌기 전 내용은 고칠 때 지운다(기록은 git 과 CHANGELOG 에 있다).
 - 하는 것만 적는다. "하지 않는다", "~는 안 쓴다" 같은 문장은 쓰지 않는다.
-- 문서는 한국어.
+- 공개 문서(README · docs 개요 · CHANGELOG)는 영어가 기본이고, README 는 한국어판 README.ko.md 를 함께 둔다. 작업 규칙(이 파일) · 코드 주석은 한국어.
 
 ## CHANGELOG.md — Keep a Changelog 1.1.0 + Semantic Versioning 2.0.0
 - 머리말: `# Changelog` + "이 프로젝트의 주요 변경 사항을 모두 이 파일에 기록한다." + [Keep a Changelog 1.1.0](https://keepachangelog.com/ko/1.1.0/)·[Semantic Versioning 2.0.0](https://semver.org/lang/ko/) 을 따른다는 문장.
@@ -33,4 +33,4 @@
 ## 커밋
 - 작업 단위(목표 하나가 끝까지 된 상태)마다 한 번: 코드 + 문서 + CHANGELOG 항목을 함께.
 - 커밋 메시지: 첫 줄 = 해낸 것(한국어), 본문 = 핵심 변경 · 수치. 작성자 `juyoung020 <151780134+juyoung020@users.noreply.github.com>`, 작성자 줄만(공동 작성자 줄 없음).
-- 저장소는 로컬 git. GitHub 저장소 만들기 · 푸시는 사용자에게 먼저 묻는다.
+- 원격은 비공개 GitHub `juyoung020/physical-agent-memory`(origin). 작업 단위마다 커밋한 뒤 `git pull --rebase` 하고 `git push`. 토큰 · 가중치 · data/ · models/ 는 올리지 않는다. 다른 에이전트 폴더의 변경은 커밋하지 않는다.

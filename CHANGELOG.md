@@ -1,22 +1,23 @@
 # Changelog
 
-이 프로젝트의 주요 변경 사항을 모두 이 파일에 기록한다.
-형식은 [Keep a Changelog 1.1.0](https://keepachangelog.com/ko/1.1.0/) 을, 버전은 [Semantic Versioning 2.0.0](https://semver.org/lang/ko/) 을 따른다.
+All notable changes to this project are recorded in this file.
+The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
 ### Added
-- SO-101 손목 카메라와 관절값만으로 책상 물체를 오래 기억한다(FK 카메라 자세, 책상 평면 3D, 0.23 s 카메라 지연 보정).
-- 물체를 다음 날 다른 자리에서도 같은 번호로 알아본다(사진 벡터 · 색 · 크기, 함께 보인 적 없는 닮은 물체 합치기).
-- 안 보임 증거 · 가림 · 쥠 · 놓음 · 확신도 감쇠 · 자주 있던 곳을 기억한다.
-- 집게 메쉬로 그린 자기 마스크로 집게와 쥔 물체를 책상 물체에서 뺀다.
-- 물체 외곽선에서 위에서 잡는 후보(닫는 각 · 폭 · 점수)를 낸다.
-- 글 질의 API(`/api/query` · `/api/brief` · `/api/object`)와 LLM 용 `desk.md`, 기계용 `objects.json`(schema pam/objects v1), `history.jsonl` 을 낸다.
-- 원본 sgview 뷰어로 책상 점 지도 · 물체 점 · SO-101 팔(FK 자세) · 팔 상태 줄 · 그리퍼 경로를 보이고, 물체 · 책상을 눌러 집기/옮기기 요청을 남긴다.
-- 실시간 읽기 전용 입력(7755 상태 · 7756 사진)과 기록 재생(`--realtime` 시연), 재생 검증 표(`tools/validate.sh`)가 생겼다.
-- 단안 깊이(Depth Anything V2 · Metric3D · 미리 계산한 DA3)를 책상에 맞춰 쓰는 깊이 공급자와 비교 명령(`pam depthcmp`)이 생겼다.
-- 여러 자세 스테레오(FK 자세 + 높이 평면 훑기)로 실제 높이를 얻고, 2 mm surfel 3D 점 지도(잔상 지우기 · 튀는 점 거르기)를 저장 · 이어 쓴다.
-- 물체 점에서 두 턱 접촉점 · 접근 · 폭 · 점수로 잡는 부분을 내고 뷰어에 유령 집게로 보인다.
-- 뷰어 팔은 서버 FK 의 몸체별 자세를 그대로 그리고, 손목 카메라 고정대가 붙었다.
-- 점 지도를 바뀐 칸만 조각으로 내보내 사진 도착 → 지도 반영이 100 ms 안이 되었다.
-- 관절 오프셋 · 카메라 외부 파라미터 보정을 넣을 자리(`PAM_CALIB`)가 생겼다.
+- Long-term desk object memory for the SO-101 from the wrist camera and joint states (FK camera pose, 0.23 s camera-lag compensation).
+- Re-identification across days and places (appearance, colour, size; never-co-visible look-alikes merge as one moved object).
+- Negative evidence, occlusion, held/released, confidence decay and habitual places.
+- Gripper self-mask rendered from the MJCF meshes, including the C270 wrist mount.
+- Grasp candidates from the object's own points: two jaw contacts, approach, width, score.
+- Query API (`/api/query`, `/api/brief`, `/api/object`, `/api/intent`, `/api/twin/scene`), `desk.md` for LLMs, `objects.json` (schema pam/objects v1), `history.jsonl`.
+- 3D desk map of 2 mm surfels from calibrated monocular depth and multi-view plane-sweep stereo, with ghost clearing and chunked streaming to the viewer.
+- Viewer on the original sgview page: SO-101 posed by server FK, point map, labels, gripper path, arm status line, tap-to-request pick/place.
+- Read-only live input, recorded replay with `--realtime` demos, and the replay validation suite (`tools/validate.sh`).
+- pam-infer: an in-house C++/CUDA inference library (tensor-core GEMM, flash attention, fused kernels, CUDA graphs, device-resident frames).
+- PE-Core L14-336 image/text embeddings (pam-infer) for naming and text search.
+- DINOv3 ViT-B/16 features (pam-infer) for re-identification.
+
+### Changed
+- **Breaking:** embeddings are PE-Core (1024-d) instead of SigLIP2 (768-d); stored memories need a rebuild.
