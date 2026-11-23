@@ -348,6 +348,11 @@ pub fn main(args: &[String]) {
             let sh = shots(&robot, &recs, kin::CAM_LAG_S, 1);
             println!("{}", stereounit(&sh));
         }
+        Some("livebuild") => {
+            // mapeval livebuild <출력> <녹화> [간격]
+            let every = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(2);
+            println!("{}", livebuild(&robot, &crate::home(&args[2]), &crate::home(&args[1]), every));
+        }
         Some("stdump") => {
             let recs: Vec<_> = args[2..].iter().map(|p| crate::home(p)).collect();
             stdump(&robot, &recs, &crate::home(&args[1]));
@@ -1315,4 +1320,86 @@ pub fn stdump(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) {
         drain(sr, &mut write);
     }
     eprintln!("stdump: {n} 장면 ({mode})");
+}
+
+/// mapeval livebuild <출력> <녹화> [간격]: 실시간 경로(DA3 여러 시점 → 책상 맞춤 · 배율 믿음 → SLAM 자세 게이트 → 지도)를
+/// 녹화로 다시 돌려 문턱(PAM_SCALE_TOL · PAM_FIT_* · PAM_GATE_*)을 고른다. DA3 출력(미터 깊이 · 엔진 배율 · 시점 수)은
+/// `<녹화>/da3mv_k4/` 에 장면마다 저장해 두고 다음부터는 GPU 없이 읽는다. 맞춤 기록은 `<출력>.depth.jsonl`.
+pub fn livebuild(robot: &kin::Robot, rec: &Path, out: &Path, every: usize) -> serde_json::Value {
+    unsafe { std::env::set_var("PAM_DEPTH_LOG", out.with_extension("depth.jsonl")) };
+    let _ = std::fs::remove_file(out.with_extension("depth.jsonl"));
+    let cache = rec.join("da3mv_k4");
+    let _ = std::fs::create_dir_all(&cache);
+    let mut mv: Option<crate::depth::Da3MvLive> = None;
+    let excl = pipe::Excl::new(robot, &crate::home("~/skillarm/models/so101/assets"));
+    let mut sr = crate::slamrun::SlamRun::start().unwrap_or_else(|e| panic!("{e}"));
+    let mut map = crate::pointmap::HeightMap::default();
+    let (mut agree, mut conflict, mut n, mut n_ok_depth) = (0usize, 0usize, 0usize, 0usize);
+    let mut integrate = |sr: &mut crate::slamrun::SlamRun, map: &mut crate::pointmap::HeightMap, agree: &mut usize, conflict: &mut usize| {
+        for pl in sr.poll() {
+            let p = &pl.p;
+            let ex = excl.now_q(robot, &p.q, &p.intr);
+            let skip = |u: usize, v: usize| ex.contains(u as f64, v as f64);
+            map.integrate(&crate::pointmap::MapFrame { rgb: &p.rgb, w: p.w, h: p.h, cam: pl.cam, intr: p.intr, z: Some(&p.z), conf: None, skip: &skip, obj: None });
+            *agree += map.last.agree;
+            *conflict += map.last.conflict;
+        }
+    };
+    let items = source::load(rec, kin::CAM_LAG_S).unwrap_or_else(|e| panic!("{e}"));
+    for (i, it) in items.iter().enumerate().step_by(every.max(1)) {
+        let q = kin::rec_to_rad(&it.state);
+        let Ok(b) = std::fs::read(&it.jpg) else { continue };
+        let Ok((rgb, w, h)) = pipe::decode(&b) else { continue };
+        let cam = robot.camera(&q);
+        let intr = robot.intrinsics(w, h);
+        // DA3 출력: 저장해 둔 것(머리 = 배율 f32 · 시점 수 i32, 뒤 = 깊이 f32) 또는 지금 돌림
+        let cf = cache.join(format!("{i:06}.bin"));
+        let (z, scale, views) = match std::fs::read(&cf) {
+            Ok(bb) if bb.len() == 8 + w * h * 4 => {
+                let s = f32::from_le_bytes(bb[0..4].try_into().unwrap());
+                let v = i32::from_le_bytes(bb[4..8].try_into().unwrap());
+                (bb[8..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>(), s, v)
+            }
+            _ => {
+                let m = mv.get_or_insert_with(|| crate::depth::Da3MvLive::open(&crate::home("~/pam/models/da3/DA3-LARGE"), 4, 0).unwrap_or_else(|e| panic!("da3mv: {e}")));
+                let Ok((z, _, _)) = m.run(&rgb, w, h, &cam, &intr) else { continue };
+                let (s, v) = (m.last_scale, m.last_views as i32);
+                let mut bb = Vec::with_capacity(8 + z.len() * 4);
+                bb.extend_from_slice(&s.to_le_bytes());
+                bb.extend_from_slice(&v.to_le_bytes());
+                for x in &z {
+                    bb.extend_from_slice(&x.to_le_bytes());
+                }
+                let _ = std::fs::write(&cf, bb);
+                (z, s, v)
+            }
+        };
+        let ex = excl.now_q(robot, &q, &intr);
+        let desk = |u: usize, v: usize| !ex.contains(u as f64, v as f64);
+        let zz = crate::depth::align_metric_track(&z, w, h, &cam, &intr, &desk, it.t, scale, views);
+        let ok = crate::depth::last_fit_ok();
+        n += 1;
+        n_ok_depth += ok as usize;
+        sr.push(crate::slamrun::Pending { t: it.t, rgb, w, h, z: zz, conf: vec![], intr, q, fk: cam, depth_ok: ok });
+        let t0 = std::time::Instant::now();
+        while sr.n_out + 1 < sr.n_in && t0.elapsed().as_secs_f64() < 2.0 {
+            integrate(&mut sr, &mut map, &mut agree, &mut conflict);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        integrate(&mut sr, &mut map, &mut agree, &mut conflict);
+    }
+    let t0 = std::time::Instant::now();
+    while sr.n_out < sr.n_in && t0.elapsed().as_secs_f64() < 5.0 {
+        integrate(&mut sr, &mut map, &mut agree, &mut conflict);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = std::fs::create_dir_all(out);
+    let _ = std::fs::write(out.join("scene_points.ply"), map.ply());
+    let pts = read_ply(&out.join("scene_points.ply"));
+    let mut s = sr.json();
+    if let Some(o) = s.as_object_mut() {
+        o.remove("traj");
+        o.remove("node_pos");
+    }
+    serde_json::json!({"frames": n, "depth_ok": n_ok_depth, "slam": s, "conflict_rate": conflict as f64 / (agree + conflict).max(1) as f64, "map": zstat(&pts)})
 }

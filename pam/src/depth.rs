@@ -459,9 +459,10 @@ pub fn align_metric_track(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: 
     // 맞춤 수락: 책상 잔차(상대) PAM_FIT_RES(기본 0.05) 안, 기울기 a 가 PAM_FIT_AMIN..PAM_FIT_AMAX(기본 0.6..1.3) 안
     let envf = |k: &str, d: f64| std::env::var(k).ok().and_then(|x| x.parse::<f64>().ok()).unwrap_or(d);
     let (res_max, a_min, a_max) = (envf("PAM_FIT_RES", 0.05), envf("PAM_FIT_AMIN", 0.6), envf("PAM_FIT_AMAX", 1.3));
-    let a = align(z, w, h, Kind::Depth, cam, intr, desk, None, None).filter(|a| a.fit_absrel < res_max && (a_min..=a_max).contains(&a.ab.0));
-    // 책상이 안 보이는 장면에 쓸 최근 맞춤 중앙값은 맞춤이 5 개 넘게 모였을 때만 믿음
-    let fits_ready = FITS.lock().unwrap().len() >= 5;
+    let raw = align(z, w, h, Kind::Depth, cam, intr, desk, None, None);
+    // 버린 맞춤도 기록(원인 분리): 날 a · b · 잔차
+    let raw_fit = raw.as_ref().map(|a| (a.ab.0, a.ab.1, a.fit_absrel));
+    let a = raw.filter(|a| a.fit_absrel < res_max && (a_min..=a_max).contains(&a.ab.0));
     let (out, ab, rel, fit) = match a {
         Some(a) => {
             let mut f = FITS.lock().unwrap();
@@ -492,7 +493,7 @@ pub fn align_metric_track(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: 
         v.sort_by(|x, y| x.total_cmp(y));
         let tol: f32 = std::env::var("PAM_SCALE_TOL").ok().and_then(|x| x.parse().ok()).unwrap_or(0.10);
         // 시점 1 장(키프레임 링이 비었을 때)의 엔진 배율은 자리값이라 세지 않음
-        let ok = fits_ready && views >= 2 && v.len() >= 10 && scale > 0.0 && (scale / v[v.len() / 2] - 1.0).abs() < tol;
+        let ok = views >= 2 && v.len() >= 10 && scale > 0.0 && (scale / v[v.len() / 2] - 1.0).abs() < tol;
         if scale > 0.0 && views >= 2 {
             s.push_back(scale);
             while s.len() > 30 {
@@ -505,11 +506,11 @@ pub fn align_metric_track(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: 
     let fkv = FK_LOG.lock().unwrap().remove(&t.to_bits()).map(|x| (if x.0.is_finite() { serde_json::json!(x.0) } else { serde_json::Value::Null }, x.1)).unwrap_or((serde_json::Value::Null, 0));
     let mut lg = LOG.lock().unwrap();
     if lg.is_none() {
-        *lg = std::fs::OpenOptions::new().create(true).append(true).open(crate::home("~/pam/data/depth_scale.jsonl")).ok();
+        *lg = std::fs::OpenOptions::new().create(true).append(true).open(crate::home(&std::env::var("PAM_DEPTH_LOG").unwrap_or_else(|_| "~/pam/data/depth_scale.jsonl".into()))).ok();
     }
     if let Some(f) = lg.as_mut() {
         use std::io::Write;
-        let _ = writeln!(f, "{}", serde_json::json!({"t": t, "scale": scale, "views": views, "a": ab.0, "b": ab.1, "desk_absrel": rel, "fit": fit, "consistent": consistent, "cam_z": cam.p[2], "fk_scale": fkv.0, "n_stereo": fkv.1}));
+        let _ = writeln!(f, "{}", serde_json::json!({"t": t, "scale": scale, "views": views, "a": ab.0, "b": ab.1, "desk_absrel": rel, "fit": fit, "consistent": consistent, "cam_z": cam.p[2], "fk_scale": fkv.0, "n_stereo": fkv.1, "raw_fit": raw_fit.map(|r| [r.0, r.1, r.2])}));
     }
     out
 }
@@ -643,4 +644,9 @@ static FK_LOG: std::sync::Mutex<std::collections::BTreeMap<u64, (f64, usize)>> =
 
 fn smooth_tol() -> f64 {
     std::env::var("PAM_STEREO_SMOOTH").ok().and_then(|s| s.parse().ok()).unwrap_or(0.02)
+}
+
+/// 마지막 장면의 깊이 믿음(책상 맞춤 또는 배율 일치) — 오프라인 재생용
+pub fn last_fit_ok() -> bool {
+    LAST_FIT_OK.load(std::sync::atomic::Ordering::Relaxed)
 }
