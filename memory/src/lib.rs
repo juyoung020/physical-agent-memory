@@ -314,6 +314,17 @@ pub struct Frame<'a> {
     pub excluded: &'a dyn Fn(f64, f64) -> bool,
 }
 
+impl Memory {
+    /// 읽기 전용 사본(물체 · 시각 · 로봇): 잠금 밖에서 오래 읽을 때(에이전트 등) — 원본 잠금을 잡은 채 다른 잠금을 기다리지 않게
+    pub fn snapshot(&self) -> Memory {
+        let mut m = Memory::new(self.robot.clone(), self.p.clone());
+        m.objects = self.objects.clone();
+        m.next_id = self.next_id;
+        m.now = self.now;
+        m
+    }
+}
+
 impl Frame<'_> {
     /// 이 장면으로 자리 · 증거를 고치지 않음(팔이 빠름 또는 자세가 불확실)
     pub fn hold(&self) -> bool {

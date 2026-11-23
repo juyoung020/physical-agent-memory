@@ -303,7 +303,15 @@ fn twin_plan(app: &Arc<Mutex<App>>, id: u32, to: &[f64]) -> Value {
     let Some(tw) = twin::TWIN.get() else { return json!({"error": "planner not started"}) };
     let (tx, rx) = std::sync::mpsc::channel();
     {
-        let g = app.lock().unwrap();
+        // 기억 잠금은 기다리지 않음(1 s 까지 다시 해 봄): 부르는 쪽(에이전트)이 이미 기억을 빌린 채 부르면 같은 스레드에서 영원히 막히므로
+        let t0 = Instant::now();
+        let g = loop {
+            match app.try_lock() {
+                Ok(g) => break g,
+                Err(_) if t0.elapsed() < Duration::from_secs(1) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => return json!({"error": "memory busy (planner not run); call twin_plan outside the memory lock", "candidates": []}),
+            }
+        };
         let objs: Vec<&memory::Object> = g.mem.objects.iter().filter(|o| o.confirmed && !matches!(o.state, memory::State::Moved | memory::State::Held)).collect();
         let Some(target) = objs.iter().position(|o| o.id == id) else { return json!({"error": "no such confirmed object on the desk"}) };
         let o = objs[target];
@@ -312,7 +320,8 @@ fn twin_plan(app: &Arc<Mutex<App>>, id: u32, to: &[f64]) -> Value {
         let q = g.last.as_ref().map(|l| kin::rec_to_rad(&l.state));
         tw.request(twin::Req { objects, target, cands: o.grasps3.iter().take(3).cloned().collect(), place, q, reply: tx });
     }
-    rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| json!({"error": "planner timeout"}))
+    // 2 s 안에 답이 없으면 오류(계획기가 멈췄으면 다음 요청 때 새 계획기로 바뀜)
+    rx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| json!({"error": "planner timeout (2 s)", "candidates": []}))
 }
 
 /// 에이전트 세계(agent::world::Host): 기억 · 글 인코더 · 이름 표 · 집게 기준 잡기 · 로봇 모델을 PAM 의 것으로
@@ -320,15 +329,20 @@ fn agent_for(app: &Arc<Mutex<App>>, text: Option<Arc<vision::text::TextEnc>>, qv
     let (a1, a2) = (app.clone(), app.clone());
     let robot = app.lock().unwrap().mem.robot.clone();
     let host = agent::world::Host {
+        // 기억은 사본으로 빌려 줌: 에이전트 안에서 다시 기억을 빌리거나(겹친 with_mem) 다른 훅 · 모델을 기다리는 동안 실시간 고리 · 질의가
+        // 기억 잠금에 막히던 것(교착)을 없앰. 사본은 물체 수십 개라 1 ms 안
         mem: Box::new(move |f: &mut dyn FnMut(&Memory, f64)| {
-            let g = a1.lock().unwrap();
-            let t = g.last.as_ref().map(|l| l.t).unwrap_or_else(source::now);
-            f(&g.mem, t)
+            let (snap, t) = {
+                let g = a1.lock().unwrap();
+                (g.mem.snapshot(), g.last.as_ref().map(|l| l.t).unwrap_or_else(source::now))
+            };
+            f(&snap, t)
         }),
         text,
         qv: qv.to_vec(),
+        // 에이전트가 기억을 빌린 채(with_mem 안에서) 부르는 일이 있어 잠금을 기다리지 않음(같은 스레드면 영원히 막힘) — 못 잡으면 없음으로
         grasp: Box::new(move |id: u32| {
-            let g = a2.lock().unwrap();
+            let g = a2.try_lock().ok()?;
             g.grasp.iter().find(|r| r.id == id).map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
         }),
         dir: dir.to_path_buf(),

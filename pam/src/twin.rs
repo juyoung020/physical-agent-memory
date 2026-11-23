@@ -64,8 +64,19 @@ pub struct Req {
     pub reply: Sender<Value>,
 }
 
-pub struct Twin {
+/// 계획기 일꾼 하나(전용 스레드). 계획 하나가 멈추면(계획기 안 교착) 그 일꾼은 버리고 새 계획기로 갈아 끼움
+struct Worker {
     tx: Sender<Req>,
+    /// 지금 계획 중이면 시작 시각(ms, 0 = 놂)
+    busy_since: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+pub struct Twin {
+    lib: String,
+    xml: String,
+    w: std::sync::Mutex<Worker>,
+}
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 fn sym<T: Copy>(h: *mut c_void, n: &str) -> Result<T, String> {
@@ -104,7 +115,13 @@ fn up(p: [f64; 3]) -> [f64; 3] {
 
 impl Twin {
     pub fn start(lib: String, xml: String) -> Twin {
+        let w = Self::spawn(&lib, &xml);
+        Twin { lib, xml, w: std::sync::Mutex::new(w) }
+    }
+    fn spawn(lib: &str, xml: &str) -> Worker {
         let (tx, rx) = channel::<Req>();
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (b2, lib, xml) = (busy.clone(), lib.to_string(), xml.to_string());
         std::thread::Builder::new()
             .name("twin-plan".into())
             .spawn(move || {
@@ -113,18 +130,28 @@ impl Twin {
                     eprintln!("twin: {e}");
                 }
                 while let Ok(r) = rx.recv() {
+                    b2.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
                     let out = match &l {
                         Err(e) => json!({"error": e}),
                         Ok(l) => plan(l, &r),
                     };
+                    b2.store(0, std::sync::atomic::Ordering::SeqCst);
                     let _ = r.reply.send(out);
                 }
             })
             .unwrap();
-        Twin { tx }
+        Worker { tx, busy_since: busy }
     }
+    /// 계획 하나를 맡김. 앞 계획이 3 s 넘게 끝나지 않았으면(계획기 안에서 멈춤) 그 일꾼은 버리고 새 계획기를 열어 맡김 —
+    /// 멈춘 계획 하나가 뒤 요청(채팅 세션 포함)을 모두 막지 않게
     pub fn request(&self, r: Req) -> bool {
-        self.tx.send(r).is_ok()
+        let mut w = self.w.lock().unwrap();
+        let b = w.busy_since.load(std::sync::atomic::Ordering::SeqCst);
+        if b != 0 && now_ms().saturating_sub(b) > 3000 {
+            eprintln!("twin: 계획기가 {} ms 째 답이 없음 — 새 계획기로 바꿈(멈춘 스레드는 버림)", now_ms() - b);
+            *w = Self::spawn(&self.lib, &self.xml);
+        }
+        w.tx.send(r).is_ok()
     }
 }
 
