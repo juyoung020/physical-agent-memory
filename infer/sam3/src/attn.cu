@@ -1,25 +1,28 @@
 // flash 식 주의(FA2 방식, mma.sync m16n8k16): 블록 = 4 워프 × 16 질의 행, 키 타일 Bc 씩 온라인 softmax.
 // 임의 간격(qkv 한 덩어리 직접 읽기), 가산 bias(임의 간격, 0 간격으로 넓힘), 인과 가림, Nk 아무 길이. D ∈ {16, 32, 64, 256}
+#include <cstdlib>
+
 #include "gemm.cuh"
 #include "kern.hpp"
 
 namespace sam3 {
 
-template <int D, int DV, int BC>
-__global__ void __launch_bounds__(128) k_flash(AttnP p) {
+template <int D, int DV, int BC, int NW = 4>
+__global__ void __launch_bounds__(NW * 32) k_flash(AttnP p) {
+  constexpr int BR = 16 * NW, NT = NW * 32;
   constexpr int LD = D + 8, LV = DV + 8;  // ldmatrix 은행 충돌 피하기
   extern __shared__ __align__(16) unsigned char sm[];
   __half* Qs = reinterpret_cast<__half*>(sm);
-  __half* Ks = Qs + 64 * LD;
+  __half* Ks = Qs + BR * LD;
   __half* Vs = Ks + BC * LD;  // [BC][LV]
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, t = lane & 3;
   const int qt = blockIdx.x, h = blockIdx.y, b = blockIdx.z;
   const __half* Q = p.q + b * p.qb + h * p.qh;
   const __half* K = p.k + b * p.kb + h * p.kh;
   const __half* V = p.v + b * p.vb + h * p.vh;
-  const int q0 = qt * 64;
+  const int q0 = qt * BR;
   constexpr int CH = D / 8;  // 행당 16바이트 조각 수
-  for (int c = tid; c < 64 * CH; c += 128) {
+  for (int c = tid; c < BR * CH; c += NT) {
     const int r = c / CH, d = (c % CH) * 8, qi = q0 + r;
     cp16(Qs + r * LD + d, Q + int64_t(qi) * p.qn + d, qi < p.Nq, p.q);
   }
@@ -33,16 +36,16 @@ __global__ void __launch_bounds__(128) k_flash(AttnP p) {
   const __half* bias0 = p.bias ? p.bias + b * p.bb + h * p.bh + int64_t(min(qr0, p.Nq - 1)) * p.bq : nullptr;
   const __half* bias1 = p.bias ? p.bias + b * p.bb + h * p.bh + int64_t(min(qr1, p.Nq - 1)) * p.bq : nullptr;
   const int nkt = (p.Nk + BC - 1) / BC;
-  const int kt_end = p.causal ? min(nkt, (q0 + 64 + BC - 1) / BC) : nkt;
+  const int kt_end = p.causal ? min(nkt, (q0 + BR + BC - 1) / BC) : nkt;
 
   for (int kt = 0; kt < kt_end; ++kt) {
     const int k0 = kt * BC;
-    for (int c = tid; c < BC * CH; c += 128) {
+    for (int c = tid; c < BC * CH; c += NT) {
       const int r = c / CH, d = (c % CH) * 8, ki = k0 + r;
       cp16(Ks + r * LD + d, K + int64_t(ki) * p.kn + d, ki < p.Nk, p.k);
     }
     constexpr int CV = DV / 8;
-    for (int c = tid; c < BC * CV; c += 128) {
+    for (int c = tid; c < BC * CV; c += NT) {
       const int r = c / CV, d = (c % CV) * 8, ki = k0 + r;
       cp16(Vs + r * LV + d, V + int64_t(ki) * p.vn + d, ki < p.Nk, p.v);
     }
@@ -302,16 +305,17 @@ static void launch_q(const AttnP& p, int B, int H, cudaStream_t s) {
   k_flash_q<D, DV, BC><<<grid, 128, smem, s>>>(p);
 }
 
-template <int D, int DV, int BC>
+template <int D, int DV, int BC, int NW = 4>
 static void launch(const AttnP& p, int B, int H, cudaStream_t s) {
-  constexpr int smem = ((64 + BC) * (D + 8) + BC * (DV + 8)) * 2;
+  constexpr int BR = 16 * NW;
+  constexpr int smem = ((BR + BC) * (D + 8) + BC * (DV + 8)) * 2;
   static bool once = [] {
-    cudaFuncSetAttribute(k_flash<D, DV, BC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    cudaFuncSetAttribute(k_flash<D, DV, BC, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     return true;
   }();
   (void)once;
-  dim3 grid((p.Nq + 63) / 64, H, B);
-  k_flash<D, DV, BC><<<grid, 128, smem, s>>>(p);
+  dim3 grid((p.Nq + BR - 1) / BR, H, B);
+  k_flash<D, DV, BC, NW><<<grid, NW * 32, smem, s>>>(p);
 }
 
 AttnP attn_tok(const __half* q, int64_t ldq, int64_t zq, const __half* k, int64_t ldk, int64_t zk, const __half* v, int64_t ldv, int64_t zv,

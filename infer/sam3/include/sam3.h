@@ -15,6 +15,9 @@ typedef struct {
   int tracker;     /* 1 = 검출 결과로 추적기 씨앗(기본), 0 = 검출만 */
   int max_tracks;  /* 동시에 추적하는 물체 수 상한(기본 16) */
   int mem_frames;  /* 추적 메모리 프레임 수(기본 7 = 모델 그대로, 3 이면 추적 단계가 약 2배 빠름) */
+  int img;         /* 입력 크기: 0 · 1008 = 공식(기본). 672 = 빠른 검출 전용(추적기 꺼짐, 공식과 차이 큼 — BENCH.md) */
+  int f16_accum;   /* 1 = GEMM F16 누산(백본 ≈ 20% 빠름, 공식과 차이 커짐 — BENCH.md). 기본 0 */
+  size_t work_mb;  /* 신경망 작업 판 MB(0 = 자동, 기본 설정 600) */
 } sam3_opts;
 
 typedef struct {

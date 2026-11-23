@@ -187,6 +187,8 @@ int main(int argc, char** argv) {
     uint8_t* drgb = nullptr;
     Sam3::Options so;
     so.max_objs = 6;
+    so.f16_accum = getenv("SAM3_F16ACC") != nullptr;
+    if (getenv("SAM3_IMG")) so.img = atoi(getenv("SAM3_IMG"));
     so.tracker = false;
     {
       Sam3 m(mdir, so);
@@ -250,7 +252,7 @@ int main(int argc, char** argv) {
              cnt ? sum / cnt : 0, worst, maxds);
     }
     // ---- 3) 추적기: 같은 씨앗 6 개로 8 프레임 전파 ----
-    {
+    if (so.img == 1008) {
       so.tracker = true;
       so.max_ptrs = 9;  // 기준 실행은 9 프레임 비디오(포인터 창 = min(9, 16))
       Sam3 m(mdir, so);

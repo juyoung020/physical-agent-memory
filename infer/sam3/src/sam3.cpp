@@ -15,10 +15,13 @@ static double now_ms() {
 }
 
 Sam3::Sam3(const std::string& dir, const Options& o) : o_(o) {
+  g_acc16 = o.f16_accum;
+  if (o_.img != 1008) o_.tracker = false;  // 작은 입력은 검출 전용
   NetOpts no;
   no.max_prompts = o.max_prompts;
   no.max_objs = o.max_objs;
   no.work_mb = o.work_mb;
+  no.img = o.img;
   net_ = std::make_unique<Net>(dir, no, st_);
   tok_ = std::make_unique<Tokenizer>(dir);
   const int OB = o.max_objs, NP = o.max_prompts;
@@ -67,7 +70,7 @@ Sam3::Sam3(const std::string& dir, const Options& o) : o_(o) {
 void Sam3::warmup() {
   const int w = 640, h = 480;
   S3_CUDA(cudaMemsetAsync(rgb_, 127, size_t(w) * h * 3, st_.get()));
-  run_vision(rgb_, w, h, true, true);
+  run_vision(rgb_, w, h, true, net_->grid() == 72);
   ensure_text({"object"});
   const TextE& te = text_["object"];
   S3_CUDA(cudaMemcpyAsync(tbuf_, te.feat, size_t(kT) * 256 * 2, cudaMemcpyDeviceToDevice, st_.get()));
@@ -78,6 +81,10 @@ void Sam3::warmup() {
   S3_CUDA(cudaMemcpyAsync(tvalid_, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice, st_.get()));
   net_->detect(1, tbuf_, tbias_, tvalid_);
   net_->detect_masks(0, tbuf_, tbias_);
+  if (net_->grid() != 72) {
+    S3_CUDA(cudaStreamSynchronize(st_.get()));
+    return;
+  }
   std::vector<std::vector<float>> m(1, std::vector<float>(82944, 0.f));
   for (int y = 100; y < 180; ++y)
     for (int x = 100; x < 180; ++x) m[0][y * 288 + x] = 1.f;
@@ -128,14 +135,14 @@ void Sam3::ensure_text(const std::vector<const char*>& prompts) {
   }
 }
 
-void Sam3::finish_instances(int W, int H, std::vector<Instance>& out, const float* lr, int n) {
+void Sam3::finish_instances(int W, int H, std::vector<Instance>& out, const float* lr, int n, int side) {
   const size_t first = out.size() - n;
   const size_t px = size_t(W) * H;
   const int per = int(std::max<size_t>(1, (size_t(16) * 1280 * 720) / px));
   std::vector<uint8_t> host;
   for (int i = 0; i < n; i += per) {
     const int b = std::min(per, n - i);
-    mask_out(st_.get(), lr + size_t(i) * 82944, b, 288, 288, mout_, H, W);
+    mask_out(st_.get(), lr + size_t(i) * side * side, b, side, side, mout_, H, W);
     host.resize(b * px);
     S3_CUDA(cudaMemcpyAsync(host.data(), mout_, b * px, cudaMemcpyDeviceToHost, st_.get()));
     pam::prof().d2h(b * px);
@@ -201,12 +208,12 @@ void Sam3::detect(const std::vector<const char*>& prompts, float thr, int W, int
       S3_CUDA(cudaMemcpyAsync(idx_, sel.data(), sel.size() * 4, cudaMemcpyHostToDevice, st_.get()));
       pam::ops::gather_rows(d.membed, idx_, rows_, int(sel.size()), 256, st_.get());
       count_launch();
-      net_->mask_logits(rows_, int(sel.size()), d.inst, lr_ + size_t(nout) * 82944);
+      net_->mask_logits(rows_, int(sel.size()), d.inst, lr_ + size_t(nout) * net_->mask_side() * net_->mask_side());
       nout += int(sel.size());
     }
   }
   tm_.detect_ms = float(now_ms() - t1);
-  finish_instances(W, H, out, lr_, nout);
+  finish_instances(W, H, out, lr_, nout, net_->mask_side());
   if (o_.tracker && nout) {
     lrh.resize(size_t(nout) * 82944);
     to_mask_u8(st_.get(), lr_, mout_, int64_t(nout) * 82944);
@@ -440,6 +447,7 @@ void Sam3::segment_rgb(const uint8_t* rgb, int w, int h, const std::vector<const
   tm_ = Timing{};
   tm_.vision_ms = float(now_ms() - t0);
   if (track) {
+    S3_CHECK(net_->grid() == 72, "tracking needs the 1008 input");
     const double t1 = now_ms();
     if (!tracks_.empty()) propagate(w, h, &out, nullptr, nullptr);
     // 보이지 않는 물체는 결과에서 뺌(추적은 이어감)

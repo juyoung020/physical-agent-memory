@@ -3,6 +3,8 @@
 
 namespace sam3 {
 
+bool g_acc16 = false;
+
 void gemm(cudaStream_t s, int M, int N, int K, int batch, const Gemm& g) {
   S3_CHECK(K % 8 == 0 && g.lda % 8 == 0 && g.ldb % 8 == 0, "gemm: K/lda/ldb must be multiples of 8 (K=%d)", K);
   count_launch();

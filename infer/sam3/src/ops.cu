@@ -152,51 +152,53 @@ void rope(cudaStream_t s, __half* x, int64_t ld, int rows, int H, int D, const f
 }
 
 // ---------------- GroupNorm(NHWC) + ReLU ----------------
-// 블록 하나 = (배치, 무리) 하나: 합 → 평균/분산 → 쓰기
-__global__ void k_gn(const __half* x, __half* y, const float* g, const float* b, int HW, int C, int G, float eps) {
-  const int bg = blockIdx.x, bb = bg / G, gi = bg % G, cg = C / G;
-  const __half* xb = x + int64_t(bb) * HW * C + gi * cg;
-  __shared__ float red[2][32];
-  float s = 0.f, ss = 0.f;
-  const int64_t n = int64_t(HW) * cg;
-  for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
-    const int64_t p = i / cg;
-    const int c = int(i - p * cg);
-    const float v = __half2float(xb[p * C + c]);
-    s += v;
-    ss += v * v;
-  }
+// 1) 많은 블록이 (배치, 무리) 별 합 · 제곱합을 원자적으로 더함(f64) 2) 원소마다 정규화
+__global__ void k_gn_stats(const __half* x, double* acc, int HW, int C, int G, int64_t per_b) {
+  const int b = blockIdx.y, cg = C / G;
+  const __half* xb = x + int64_t(b) * per_b;
+  float s[8] = {0, 0, 0, 0, 0, 0, 0, 0}, ss[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  // 스레드는 (화소, 8 채널 묶음) 을 맡음: C 가 8 의 배수이고 G ≤ 8 · cg 가 8 의 배수
+  const int64_t nvec = int64_t(HW) * (C / 8);
+  for (int64_t v = blockIdx.x * int64_t(blockDim.x) + threadIdx.x; v < nvec; v += int64_t(gridDim.x) * blockDim.x) {
+    const int c8 = int(v % (C / 8)) * 8;
+    const int g = c8 / cg;
+    const uint4 raw = *reinterpret_cast<const uint4*>(xb + v * 8);
+    const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
 #pragma unroll
-  for (int o = 16; o; o >>= 1) {
-    s += __shfl_xor_sync(0xffffffff, s, o);
-    ss += __shfl_xor_sync(0xffffffff, ss, o);
-  }
-  const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
-  if (l == 0) red[0][w] = s, red[1][w] = ss;
-  __syncthreads();
-  if (w == 0) {
-    s = l < (blockDim.x >> 5) ? red[0][l] : 0.f;
-    ss = l < (blockDim.x >> 5) ? red[1][l] : 0.f;
-#pragma unroll
-    for (int o = 16; o; o >>= 1) {
-      s += __shfl_xor_sync(0xffffffff, s, o);
-      ss += __shfl_xor_sync(0xffffffff, ss, o);
+    for (int k = 0; k < 4; ++k) {
+      const float2 f = __half22float2(h2[k]);
+      s[g] += f.x + f.y;
+      ss[g] += f.x * f.x + f.y * f.y;
     }
-    if (l == 0) red[0][0] = s, red[1][0] = ss;
   }
-  __syncthreads();
-  const float mean = red[0][0] / n, var = fmaxf(red[1][0] / n - mean * mean, 0.f), inv = rsqrtf(var + eps);
-  __half* yb = y + int64_t(bb) * HW * C + gi * cg;
-  for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
-    const int64_t p = i / cg;
-    const int c = int(i - p * cg);
-    const float v = (__half2float(xb[p * C + c]) - mean) * inv * g[gi * cg + c] + b[gi * cg + c];
-    yb[p * C + c] = __float2half_rn(fmaxf(v, 0.f));
+  for (int g = 0; g < G; ++g) {
+    float a = s[g], q = ss[g];
+#pragma unroll
+    for (int o2 = 16; o2; o2 >>= 1) a += __shfl_xor_sync(0xffffffff, a, o2), q += __shfl_xor_sync(0xffffffff, q, o2);
+    if ((threadIdx.x & 31) == 0) {
+      atomicAdd(&acc[(b * G + g) * 2], double(a));
+      atomicAdd(&acc[(b * G + g) * 2 + 1], double(q));
+    }
   }
 }
-void groupnorm_relu(cudaStream_t s, const __half* x, __half* y, const float* g, const float* b, int B, int HW, int C, int G, float eps) {
-  count_launch();
-  k_gn<<<B * G, 1024, 0, s>>>(x, y, g, b, HW, C, G, eps);
+__global__ void k_gn_apply(const __half* x, __half* y, const double* acc, const float* g, const float* bb, int HW, int C, int G, float eps,
+                           int64_t n) {
+  const int64_t i = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;
+  if (i >= n) return;
+  const int c = int(i % C), b = int(i / (int64_t(HW) * C)), gi = c / (C / G);
+  const double cnt = double(HW) * (C / G);
+  const double mean = acc[(b * G + gi) * 2] / cnt, var = fmax(acc[(b * G + gi) * 2 + 1] / cnt - mean * mean, 0.0);
+  const float v = float((__half2float(x[i]) - mean) * rsqrt(var + eps)) * g[c] + bb[c];
+  y[i] = __float2half_rn(fmaxf(v, 0.f));
+}
+void groupnorm_relu(cudaStream_t s, const __half* x, __half* y, const float* g, const float* b, int B, int HW, int C, int G, float eps,
+                    double* acc) {
+  S3_CHECK(G <= 8 && C % 8 == 0 && (C / G) % 8 == 0, "groupnorm: C=%d G=%d", C, G);
+  count_launch(3);
+  S3_CUDA(cudaMemsetAsync(acc, 0, sizeof(double) * 2 * B * G, s));
+  k_gn_stats<<<dim3(256, B), 256, 0, s>>>(x, acc, HW, C, G, int64_t(HW) * C);
+  const int64_t n = int64_t(B) * HW * C;
+  k_gn_apply<<<nblk(n), 256, 0, s>>>(x, y, acc, g, b, HW, C, G, eps, n);
 }
 
 __global__ void k_up2_add(const __half* in, const __half* skip, __half* out, int H, int W, int C, int64_t n, int64_t sper) {
@@ -217,17 +219,17 @@ void up2_add(cudaStream_t s, const __half* in, const __half* skip, __half* out, 
   k_up2_add<<<nblk(n), 256, 0, s>>>(in, skip, out, H, W, C, n, int64_t(4) * H * W * C);
 }
 // 창 순서([wy][wx][ly][lx], 창 24) f32 → 래스터 NHWC f16 (72x72)
-__global__ void k_win2ras(const float* x, __half* y, int C, int64_t n) {
+__global__ void k_win2ras(const float* x, __half* y, int C, int G, int64_t n) {
   const int64_t i = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;
   if (i >= n) return;
-  const int c = int(i % C), p = int(i / C), py = p / 72, px = p % 72;
-  const int t = (((py / 24) * 3 + px / 24) * 24 + py % 24) * 24 + px % 24;
+  const int c = int(i % C), p = int(i / C), py = p / G, px = p % G;
+  const int t = (((py / 24) * (G / 24) + px / 24) * 24 + py % 24) * 24 + px % 24;
   y[i] = __float2half_rn(x[int64_t(t) * C + c]);
 }
-void win_to_raster(cudaStream_t s, const float* x, __half* y, int C) {
+void win_to_raster(cudaStream_t s, const float* x, __half* y, int C, int G) {
   count_launch();
-  const int64_t n = int64_t(5184) * C;
-  k_win2ras<<<nblk(n), 256, 0, s>>>(x, y, C, n);
+  const int64_t n = int64_t(G) * G * C;
+  k_win2ras<<<nblk(n), 256, 0, s>>>(x, y, C, G, n);
 }
 // x[i] += y[i]·sc[i % C]
 __global__ void k_axpy_cols(__half* x, const __half* y, const float* sc, int C, int64_t n) {
@@ -318,12 +320,12 @@ __global__ void k_resize_h_u8(const uint8_t* in, int w, int h, uint8_t* out, int
   }
   out[i] = uint8_t(min(max(acc >> prec, 0), 255));
 }
-__global__ void k_resize_v_patch(const uint8_t* in, int h, __half* out, const int* ymin, const short* wt, int prec, float* dbg) {
+__global__ void k_resize_v_patch(const uint8_t* in, int h, __half* out, const int* ymin, const short* wt, int prec, float* dbg, int IMG) {
   const int64_t i = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;  // (y, x) 화소
-  if (i >= 1008 * 1008) return;
-  const int y = int(i / 1008), x = int(i % 1008);
+  if (i >= int64_t(IMG) * IMG) return;
+  const int y = int(i / IMG), x = int(i % IMG), NW = IMG / 336;
   const int py = y / 14, px = x / 14, ky = y % 14, kx = x % 14;
-  const int t = (((py / 24) * 3 + px / 24) * 24 + py % 24) * 24 + px % 24;  // 창 순서 행
+  const int t = (((py / 24) * NW + px / 24) * 24 + py % 24) * 24 + px % 24;  // 창 순서 행
   __half* o = out + int64_t(t) * (14 * 14 * 8) + (ky * 14 + kx) * 8;
   const int y0 = ymin[y];
 #pragma unroll
@@ -332,21 +334,21 @@ __global__ void k_resize_v_patch(const uint8_t* in, int h, __half* out, const in
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int yy = y0 + j;
-      if (yy < h) acc += int(in[(int64_t(yy) * 1008 + x) * 3 + c]) * wt[y * 4 + j];
+      if (yy < h) acc += int(in[(int64_t(yy) * IMG + x) * 3 + c]) * wt[y * 4 + j];
     }
     const float u = float(min(max(acc >> prec, 0), 255));
     const float v = (u * 0.00392156862745098f - 0.5f) / 0.5f;
     o[c] = __float2half_rn(v);
-    if (dbg) dbg[int64_t(c) * 1008 * 1008 + i] = v;
+    if (dbg) dbg[int64_t(c) * IMG * IMG + i] = v;
   }
 #pragma unroll
   for (int c = 3; c < 8; ++c) o[c] = __float2half_rn(0.f);
 }
 void patch_rows(cudaStream_t s, const uint8_t* rgb, int w, int h, const ResizeTab& tx, const ResizeTab& ty, uint8_t* tmp, __half* out,
-                float* dbg) {
+                float* dbg, int IMG) {
   count_launch(2);
-  k_resize_h_u8<<<nblk(int64_t(h) * 1008 * 3), 256, 0, s>>>(rgb, w, h, tmp, 1008, tx.start, tx.w, tx.prec);
-  k_resize_v_patch<<<nblk(1008 * 1008), 256, 0, s>>>(tmp, h, out, ty.start, ty.w, ty.prec, dbg);
+  k_resize_h_u8<<<nblk(int64_t(h) * IMG * 3), 256, 0, s>>>(rgb, w, h, tmp, IMG, tx.start, tx.w, tx.prec);
+  k_resize_v_patch<<<nblk(int64_t(IMG) * IMG), 256, 0, s>>>(tmp, h, out, ty.start, ty.w, ty.prec, dbg, IMG);
 }
 
 // 이미 정규화된 사진(f32 CHW 1008²) → 조각 행(일치 확인용)
@@ -503,50 +505,54 @@ void box_sine(cudaStream_t s, const float* box, __half* out, int BQ) {
   k_box_sine<<<nblk(int64_t(BQ) * 512), 256, 0, s>>>(box, out, BQ);
 }
 
-// tmp[b][q][j][h]: 좌표 j(72) 의 2값(가장자리 두 개까지의 로그 거리) → MLP → 8 머리
-__global__ void k_rpb_mlp(const float* box, int BQ, int axis, const float* w1, const float* b1, const float* w2, const float* b2, float* tmp) {
-  const int idx = blockIdx.x;  // bq*72 + j
-  if (idx >= BQ * 72) return;
-  const int bq = idx / 72, j = idx % 72;
-  const float* bx = box + bq * 4;
-  const float cx = bx[0], cy = bx[1], w = bx[2], h = bx[3];
-  const float lo = axis == 0 ? cx - 0.5f * w : cy - 0.5f * h, hi = axis == 0 ? cx + 0.5f * w : cy + 0.5f * h;
-  const float c = j / 72.f;
-  float d[2] = {(c - lo) * 8.f, (c - hi) * 8.f};
-#pragma unroll
-  for (int e = 0; e < 2; ++e) d[e] = copysignf(log2f(fabsf(d[e]) + 1.f) / 3.f, d[e]) * (d[e] != 0.f ? 1.f : 0.f);
-  __shared__ float hid[256];
-  const int t = threadIdx.x;
-  hid[t] = fmaxf(w1[t * 2] * d[0] + w1[t * 2 + 1] * d[1] + b1[t], 0.f);
-  __syncthreads();
-  if (t < 8) {
-    float acc = b2[t];
-    for (int k = 0; k < 256; ++k) acc += w2[t * 256 + k] * hid[k];
-    tmp[int64_t(idx) * 8 + t] = acc;
+// tmp[bq][j][h]: 좌표 j(72) 의 2값(상자 가장자리까지 로그 거리) → MLP(2→256 relu→8). 스레드 하나 = (bq, j, 머리 h), 가중치는 공유 메모리
+__global__ void k_rpb_mlp(const float* box, int BQ, int axis, const float* w1, const float* b1, const float* w2, const float* b2, float* tmp, int G) {
+  __shared__ float sw1[512], sb1[256], sw2[2048], sb2[8];
+  for (int i = threadIdx.x; i < 2048; i += blockDim.x) {
+    sw2[i] = w2[i];
+    if (i < 512) sw1[i] = w1[i];
+    if (i < 256) sb1[i] = b1[i];
+    if (i < 8) sb2[i] = b2[i];
   }
+  __syncthreads();
+  const int64_t i = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;
+  if (i >= int64_t(BQ) * G * 8) return;
+  const int hh = int(i % 8), j = int((i / 8) % G), bq = int(i / (8 * G));
+  const float* bx = box + bq * 4;
+  const float lo = axis == 0 ? bx[0] - 0.5f * bx[2] : bx[1] - 0.5f * bx[3], hi = axis == 0 ? bx[0] + 0.5f * bx[2] : bx[1] + 0.5f * bx[3];
+  const float c = j / float(G);
+  float d0 = (c - lo) * 8.f, d1 = (c - hi) * 8.f;
+  d0 = copysignf(log2f(fabsf(d0) + 1.f) / 3.f, d0);
+  d1 = copysignf(log2f(fabsf(d1) + 1.f) / 3.f, d1);
+  float acc = sb2[hh];
+  const float* w2r = sw2 + hh * 256;
+#pragma unroll 8
+  for (int k = 0; k < 256; ++k) acc += w2r[k] * fmaxf(sw1[2 * k] * d0 + sw1[2 * k + 1] * d1 + sb1[k], 0.f);
+  tmp[i] = acc;
 }
-__global__ void k_rpb_sum(const float* tx, const float* ty, __half* bias, int Q, int64_t n) {
+__global__ void k_rpb_sum(const float* tx, const float* ty, __half* bias, int Q, int G, int64_t n) {
   const int64_t i = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;  // [b][h][1+Q][5184]
   if (i >= n) return;
-  const int pix = int(i % 5184);
-  int64_t r = i / 5184;
+  const int pix = int(i % (G * G));
+  int64_t r = i / (G * G);
   const int q1 = int(r % (Q + 1));
   r /= (Q + 1);
   const int h = int(r % 8), b = int(r / 8);
   float v = 0.f;
   if (q1 > 0) {
     const int64_t bq = int64_t(b) * Q + q1 - 1;
-    v = ty[(bq * 72 + pix / 72) * 8 + h] + tx[(bq * 72 + pix % 72) * 8 + h];
+    v = ty[(bq * G + pix / G) * 8 + h] + tx[(bq * G + pix % G) * 8 + h];
   }
   bias[i] = __float2half_rn(v);
 }
 void box_rpb(cudaStream_t s, const float* box, int B, int Q, const float* wx1, const float* bx1, const float* wx2, const float* bx2,
-             const float* wy1, const float* by1, const float* wy2, const float* by2, float* tmpx, float* tmpy, __half* bias) {
+             const float* wy1, const float* by1, const float* wy2, const float* by2, float* tmpx, float* tmpy, __half* bias, int G) {
   count_launch(3);
-  k_rpb_mlp<<<B * Q * 72, 256, 0, s>>>(box, B * Q, 0, wx1, bx1, wx2, bx2, tmpx);
-  k_rpb_mlp<<<B * Q * 72, 256, 0, s>>>(box, B * Q, 1, wy1, by1, wy2, by2, tmpy);
-  const int64_t n = int64_t(B) * 8 * (Q + 1) * 5184;
-  k_rpb_sum<<<nblk(n), 256, 0, s>>>(tmpx, tmpy, bias, Q, n);
+  const int64_t nt = int64_t(B) * Q * G * 8;
+  k_rpb_mlp<<<nblk(nt), 256, 0, s>>>(box, B * Q, 0, wx1, bx1, wx2, bx2, tmpx, G);
+  k_rpb_mlp<<<nblk(nt), 256, 0, s>>>(box, B * Q, 1, wy1, by1, wy2, by2, tmpy, G);
+  const int64_t n = int64_t(B) * 8 * (Q + 1) * G * G;
+  k_rpb_sum<<<nblk(n), 256, 0, s>>>(tmpx, tmpy, bias, Q, G, n);
 }
 __global__ void k_box_refine(float* box, const float* delta, int n) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;

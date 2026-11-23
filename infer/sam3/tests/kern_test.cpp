@@ -58,7 +58,7 @@ int main() {
   }
   // 주의: B=2,H=3,N=100/77,D=64 + bias, 인과
   for (int D : {16, 32, 64, 256}) {
-    const int B = 2, H = 2, Nq = 100, Nk = 77;
+    const int B = 2, H = 2, Nq = D <= 64 ? 2100 : 100, Nk = 77;
     auto q = rnd(size_t(B) * Nq * H * D, g), k = rnd(size_t(B) * Nk * H * D, g), v = rnd(size_t(B) * Nk * H * D, g);
     auto bias = rnd(size_t(B) * H * Nq * Nk, g);
     __half* o;
@@ -140,14 +140,18 @@ int main() {
       cudaMalloc(&A, size_t(M) * K * 2), cudaMalloc(&B, size_t(N) * K * 2), cudaMalloc(&C, size_t(M) * N * 2);
       cudaMemset(A, 0, size_t(M) * K * 2), cudaMemset(B, 0, size_t(N) * K * 2);
       Gemm gm{A, K, 0, B, K, 0, C, N, 0};
-      for (int i = 0; i < 3; ++i) gemm(s, M, N, K, 1, gm);
-      cudaEventRecord(e0);
-      for (int i = 0; i < 20; ++i) gemm(s, M, N, K, 1, gm);
-      cudaEventRecord(e1);
-      cudaEventSynchronize(e1);
-      float ms;
-      cudaEventElapsedTime(&ms, e0, e1);
-      printf("gemm %dx%dx%d: %.3f ms  %.1f TFLOPS\n", M, N, K, ms / 20, 2.0 * M * N * K / (ms / 20) / 1e9);
+      for (int acc16 = 0; acc16 < 2; ++acc16) {
+        g_acc16 = acc16;
+        for (int i = 0; i < 3; ++i) gemm(s, M, N, K, 1, gm);
+        cudaEventRecord(e0);
+        for (int i = 0; i < 20; ++i) gemm(s, M, N, K, 1, gm);
+        cudaEventRecord(e1);
+        cudaEventSynchronize(e1);
+        float ms;
+        cudaEventElapsedTime(&ms, e0, e1);
+        printf("gemm %dx%dx%d acc%s: %.3f ms  %.1f TFLOPS\n", M, N, K, acc16 ? "16" : "32", ms / 20, 2.0 * M * N * K / (ms / 20) / 1e9);
+      }
+      g_acc16 = false;
       cudaFree(A), cudaFree(B), cudaFree(C);
     }
     for (auto t : std::vector<std::tuple<int, int, int, int>>{{9, 16, 576, 64}, {1, 16, 5184, 64}, {1, 8, 5184, 32}, {1, 1, 5184, 256}}) {

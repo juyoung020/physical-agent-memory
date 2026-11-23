@@ -41,6 +41,8 @@ class Sam3 {
     float assoc_iou = 0.5f;  // 키프레임 검출 ↔ 추적 짝(288 마스크 IoU)
     int keep_alive = 1;      // 짝 없는 키프레임을 몇 번까지 버팀
     size_t work_mb = 0;      // 신경망 작업 판(0 = 자동)
+    int img = 1008;          // 입력 크기(1008 = 공식; 672 = 빠른 검출 전용 선택, 추적기 꺼짐 — BENCH.md 표)
+    bool f16_accum = false;  // GEMM F16 누산(빠름, 공식과 차이 커짐 — BENCH.md 표)
   };
   Sam3(const std::string& dir, const Options& o);
   ~Sam3();
@@ -88,7 +90,7 @@ class Sam3 {
   void warmup();
   int alloc_slot();
   void free_slot(int s);
-  void finish_instances(int W, int H, std::vector<Instance>& out, const float* lr_dev, int n);
+  void finish_instances(int W, int H, std::vector<Instance>& out, const float* lr_dev, int n, int side = 288);
 
   Options o_;
   pam::Stream st_;

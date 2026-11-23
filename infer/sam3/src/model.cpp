@@ -127,12 +127,15 @@ const __half* Net::hdeconv(const std::string& n) {
 
 // ---------------- 만들기 ----------------
 Net::Net(const std::string& dir, const NetOpts& o, pam::Stream& s) : o_(o), s_(s.get()) {
+  S3_CHECK(o.img % 336 == 0 && o.img >= 336 && o.img <= 1008, "image size %d: 336, 672 or 1008", o.img);
+  IMG_ = o.img, G_ = o.img / 14, N_ = G_ * G_, S1_ = 2 * G_, S0_ = 4 * G_;
   st_ = std::make_unique<pam::SafeTensors>(pam::SafeTensors::open(dir + "/model.safetensors"));
   wts_.init(size_t(64) << 20, s, true);
   // --- 상수 ---
   {
-    auto p = sine_pos(72, 72, 128);
+    auto p = sine_pos(G_, G_, 128);
     pos_ = up16(p);
+    p = sine_pos(72, 72, 128);
     for (auto& v : p) v *= 0.1f;
     pos01_ = up16(p);
     maskmem_pos = const_cast<__half*>(up16(sine_pos(72, 72, 32)));
@@ -174,7 +177,7 @@ Net::Net(const std::string& dir, const NetOpts& o, pam::Stream& s) : o_(o), s_(s
   }
   {
     // ViT RoPE: 짝 p<16 → 열, p≥16 → 행. 창(24x24, 척도 1) · 전역(72x72 를 창 순서로, 척도 1/3)
-    std::vector<float> cw(576 * 32), sw(576 * 32), cg(size_t(kTok) * 32), sg(size_t(kTok) * 32);
+    std::vector<float> cw(576 * 32), sw(576 * 32), cg(size_t(N_) * 32), sg(size_t(N_) * 32);
     auto fill = [](float* c, float* s, double col, double row) {
       for (int p = 0; p < 32; ++p) {
         const double inv = std::pow(10000.0, -2.0 * (p % 16) / 32.0);
@@ -184,9 +187,10 @@ Net::Net(const std::string& dir, const NetOpts& o, pam::Stream& s) : o_(o), s_(s
       }
     };
     for (int t = 0; t < 576; ++t) fill(&cw[t * 32], &sw[t * 32], t % 24, t / 24);
-    for (int t = 0; t < kTok; ++t) {
-      const int wi = t / 576, l = t % 576, row = (wi / 3) * 24 + l / 24, col = (wi % 3) * 24 + l % 24;
-      fill(&cg[size_t(t) * 32], &sg[size_t(t) * 32], col / 3.0, row / 3.0);
+    const int nw = G_ / 24;
+    for (int t = 0; t < N_; ++t) {
+      const int wi = t / 576, l = t % 576, row = (wi / nw) * 24 + l / 24, col = (wi % nw) * 24 + l % 24;
+      fill(&cg[size_t(t) * 32], &sg[size_t(t) * 32], col * 24.0 / G_, row * 24.0 / G_);
     }
     vcos_w_ = up32(cw), vsin_w_ = up32(sw), vcos_g_ = up32(cg), vsin_g_ = up32(sg);
     // 메모리 주의 RoPE(머리 차원 256, 래스터 72x72): 짝 p<64 → 열, p≥64 → 행
@@ -214,9 +218,9 @@ Net::Net(const std::string& dir, const NetOpts& o, pam::Stream& s) : o_(o), s_(s
 
   // --- 오래 사는 버퍼 ---
   work_.init((o.work_mb ? o.work_mb : size_t(std::max(300 + 60 * o.max_prompts, 120 + 80 * o.max_objs))) << 20, s);
-  det0 = work_.get<__half>(size_t(288 * 288) * 256);
-  det1 = work_.get<__half>(size_t(144 * 144) * 256);
-  det2 = work_.get<__half>(size_t(kTok) * 256);
+  det0 = work_.get<__half>(size_t(S0_) * S0_ * 256);
+  det1 = work_.get<__half>(size_t(S1_) * S1_ * 256);
+  det2 = work_.get<__half>(size_t(N_) * 256);
   trk_s0 = work_.get<__half>(size_t(288 * 288) * 32);
   trk_s1 = work_.get<__half>(size_t(144 * 144) * 64);
   trk2 = work_.get<__half>(size_t(kTok) * 256);
@@ -225,8 +229,8 @@ Net::Net(const std::string& dir, const NetOpts& o, pam::Stream& s) : o_(o), s_(s
   dpres_ = work_.get<float>(NP);
   dbox_ = work_.get<float>(NP * 800);
   dmembed_ = work_.get<__half>(size_t(NP) * 200 * 256);
-  dinst_ = work_.get<__half>(size_t(82944) * 256);
-  denc_ = work_.get<float>(size_t(NP) * kTok * 256);
+  dinst_ = work_.get<__half>(size_t(S0_) * S0_ * 256);
+  denc_ = work_.get<float>(size_t(NP) * N_ * 256);
   dec_masks_ = work_.get<float>(size_t(OB) * 4 * 82944);
   dec_iou_ = work_.get<float>(OB * 4);
   dec_obj_ = work_.get<float>(OB);
@@ -238,19 +242,19 @@ Net::~Net() = default;
 // ---------------- 비전 ----------------
 void Net::neck(const std::string& p, const __half* x, __half* l0, __half* l1, __half* l2) {
   const size_t mk = work_.mark();
-  __half* t1 = work_.get<__half>(size_t(144 * 144) * 512);
-  __half* t2 = work_.get<__half>(size_t(288 * 288) * 256);
-  __half* t3 = work_.get<__half>(size_t(288 * 288) * 256);
+  __half* t1 = work_.get<__half>(size_t(S1_) * S1_ * 512);
+  __half* t2 = work_.get<__half>(size_t(S0_) * S0_ * 256);
+  __half* t3 = work_.get<__half>(size_t(S0_) * S0_ * 256);
   const std::string F = p + "fpn_layers.";
-  deconv2(s_, x, 1, 72, 72, 1024, hdeconv(F + "0.scale_layers.0.weight"), f(F + "0.scale_layers.0.bias"), 512, t1, nullptr, ACT_GELU);
-  deconv2(s_, t1, 1, 144, 144, 512, hdeconv(F + "0.scale_layers.2.weight"), f(F + "0.scale_layers.2.bias"), 256, t2);
-  conv(s_, t2, 1, 288, 288, 256, hconv(F + "0.proj1.weight"), f(F + "0.proj1.bias"), 256, 1, 1, 0, t3);
-  conv(s_, t3, 1, 288, 288, 256, hconv(F + "0.proj2.weight"), f(F + "0.proj2.bias"), 256, 3, 1, 1, l0);
-  deconv2(s_, x, 1, 72, 72, 1024, hdeconv(F + "1.scale_layers.0.weight"), f(F + "1.scale_layers.0.bias"), 512, t1);
-  conv(s_, t1, 1, 144, 144, 512, hconv(F + "1.proj1.weight"), f(F + "1.proj1.bias"), 256, 1, 1, 0, t3);
-  conv(s_, t3, 1, 144, 144, 256, hconv(F + "1.proj2.weight"), f(F + "1.proj2.bias"), 256, 3, 1, 1, l1);
-  conv(s_, x, 1, 72, 72, 1024, hconv(F + "2.proj1.weight"), f(F + "2.proj1.bias"), 256, 1, 1, 0, t3);
-  conv(s_, t3, 1, 72, 72, 256, hconv(F + "2.proj2.weight"), f(F + "2.proj2.bias"), 256, 3, 1, 1, l2);
+  deconv2(s_, x, 1, G_, G_, 1024, hdeconv(F + "0.scale_layers.0.weight"), f(F + "0.scale_layers.0.bias"), 512, t1, nullptr, ACT_GELU);
+  deconv2(s_, t1, 1, S1_, S1_, 512, hdeconv(F + "0.scale_layers.2.weight"), f(F + "0.scale_layers.2.bias"), 256, t2);
+  conv(s_, t2, 1, S0_, S0_, 256, hconv(F + "0.proj1.weight"), f(F + "0.proj1.bias"), 256, 1, 1, 0, t3);
+  conv(s_, t3, 1, S0_, S0_, 256, hconv(F + "0.proj2.weight"), f(F + "0.proj2.bias"), 256, 3, 1, 1, l0);
+  deconv2(s_, x, 1, G_, G_, 1024, hdeconv(F + "1.scale_layers.0.weight"), f(F + "1.scale_layers.0.bias"), 512, t1);
+  conv(s_, t1, 1, S1_, S1_, 512, hconv(F + "1.proj1.weight"), f(F + "1.proj1.bias"), 256, 1, 1, 0, t3);
+  conv(s_, t3, 1, S1_, S1_, 256, hconv(F + "1.proj2.weight"), f(F + "1.proj2.bias"), 256, 3, 1, 1, l1);
+  conv(s_, x, 1, G_, G_, 1024, hconv(F + "2.proj1.weight"), f(F + "2.proj1.bias"), 256, 1, 1, 0, t3);
+  conv(s_, t3, 1, G_, G_, 256, hconv(F + "2.proj2.weight"), f(F + "2.proj2.bias"), 256, 3, 1, 1, l2);
   work_.reset(mk);
 }
 
@@ -260,7 +264,7 @@ void Net::prepare_resize(int w, int h_) {
     std::vector<int> st;
     std::vector<short> wt;
     ResizeTab t;
-    t.prec = resize_tab_host(in, kImg, st, wt);
+    t.prec = resize_tab_host(in, IMG_, st, wt);
     int* ds = wts_.get<int>(st.size());
     short* dw = wts_.get<short>(wt.size());
     S3_CUDA(cudaMemcpyAsync(ds, st.data(), st.size() * 4, cudaMemcpyHostToDevice, s_));
@@ -274,7 +278,7 @@ void Net::prepare_resize(int w, int h_) {
 
 void Net::vision(const uint8_t* rgb, int w, int h_, float* pix_dbg, float* vit_dbg, bool det, bool trk) {
   const size_t mk = work_.mark();
-  const int N = kTok, C = 1024;
+  const int N = N_, C = 1024;
   __half* P = work_.get<__half>(size_t(N) * 1568);
   __half* t16 = work_.get<__half>(size_t(N) * C);
   float* x = work_.get<float>(size_t(N) * C);
@@ -286,8 +290,8 @@ void Net::vision(const uint8_t* rgb, int w, int h_, float* pix_dbg, float* vit_d
   } else {
     prepare_resize(w, h_);
     auto it = rtab_.find({w, h_});
-    uint8_t* tmp = work_.get<uint8_t>(size_t(h_) * kImg * 3);
-    patch_rows(s_, rgb, w, h_, it->second.first, it->second.second, tmp, P, pix_dbg);
+    uint8_t* tmp = work_.get<uint8_t>(size_t(h_) * IMG_ * 3);
+    patch_rows(s_, rgb, w, h_, it->second.first, it->second.second, tmp, P, pix_dbg, IMG_);
   }
   linear(s_, P, N, 1568, hconv(V + "embeddings.patch_embeddings.projection.weight", 8), nullptr, C, t16);
   to_f32(s_, t16, x, int64_t(N) * C, h(V + "embeddings.position_embeddings"), 576 * C);
@@ -311,10 +315,10 @@ void Net::vision(const uint8_t* rgb, int w, int h_, float* pix_dbg, float* vit_d
     linear_res(s_, m, N, 4736, h(L + "mlp.fc2.weight"), f(L + "mlp.fc2.bias"), C, x);
     if (vit_hook) vit_hook(i, x);
   }
-  win_to_raster(s_, x, t16, C);
+  win_to_raster(s_, x, t16, C, G_);
   if (vit_dbg) to_f32(s_, t16, vit_dbg, int64_t(N) * C);
   if (det) neck("detector_model.vision_encoder.neck.", t16, det0, det1, det2);
-  if (trk) {
+  if (trk && G_ == 72) {
     __half* a0 = work_.get<__half>(size_t(288 * 288) * 256);
     __half* a1 = work_.get<__half>(size_t(144 * 144) * 256);
     neck("tracker_neck.", t16, a0, a1, trk2);
@@ -396,7 +400,7 @@ void Net::mlp3(const std::string& p, const __half* x, int64_t lda, int64_t za, i
 DetOut Net::detect(int n, const __half* text, const __half* tbias, const float* tvalid) {
   S3_CHECK(n >= 1 && n <= o_.max_prompts, "detect: n=%d (max %d)", n, o_.max_prompts);
   const size_t mk = work_.mark();
-  const int N = kTok, C = 256, R = n * N, T = 201;
+  const int N = N_, C = 256, R = n * N, T = 201;
   const float sc = 1.f / std::sqrt(32.f);
   float* x = work_.get<float>(size_t(R) * C);
   __half* h16 = work_.get<__half>(size_t(R) * C);
@@ -410,17 +414,23 @@ DetOut Net::detect(int n, const __half* text, const __half* tbias, const float* 
     p.bias = tbias, p.bb = kT, p.bh = 0, p.bq = 0, p.bk = 1;
   };
   // --- 인코더 ---
-  repeat_rows(s_, det2, int64_t(N) * C * 2, h16, n);
-  to_f32(s_, h16, x, int64_t(R) * C);
+  auto enc_self = [&](const std::string& L, int b) {
+    layernorm(s_, x, h16, f(L + "layer_norm1.weight"), f(L + "layer_norm1.bias"), b * N, C, 1e-5f, pos_, N, hp);
+    linear(s_, hp, b * N, C, hcat({L + "self_attn.q_proj.weight", L + "self_attn.k_proj.weight"}),
+           fcat({L + "self_attn.q_proj.bias", L + "self_attn.k_proj.bias"}), 2 * C, qk);
+    linear(s_, h16, b * N, C, h(L + "self_attn.v_proj.weight"), f(L + "self_attn.v_proj.bias"), C, v16);
+    AttnP p = attn_tok(qk, 2 * C, int64_t(N) * 2 * C, qk + C, 2 * C, int64_t(N) * 2 * C, v16, C, int64_t(N) * C, ao, C, int64_t(N) * C, 32, N, N, sc);
+    attention(p, b, 8, 32, s_);
+    linear_res(s_, ao, b * N, C, h(L + "self_attn.o_proj.weight"), f(L + "self_attn.o_proj.bias"), C, x);
+  };
+  // 0 층 자기 주의는 모든 프롬프트가 같은 입력(사진) → 한 번 돌리고 n 번 복제
+  to_f32(s_, det2, x, int64_t(N) * C);
+  enc_self(DE + "0.", 1);
+  repeat_rows(s_, x, int64_t(N) * C * 4, x + size_t(N) * C, n - 1);
   for (int l = 0; l < 6; ++l) {
     const std::string L = DE + std::to_string(l) + ".";
-    layernorm(s_, x, h16, f(L + "layer_norm1.weight"), f(L + "layer_norm1.bias"), R, C, 1e-5f, pos_, N, hp);
-    linear(s_, hp, R, C, hcat({L + "self_attn.q_proj.weight", L + "self_attn.k_proj.weight"}),
-           fcat({L + "self_attn.q_proj.bias", L + "self_attn.k_proj.bias"}), 2 * C, qk);
-    linear(s_, h16, R, C, h(L + "self_attn.v_proj.weight"), f(L + "self_attn.v_proj.bias"), C, v16);
-    AttnP p = attn_tok(qk, 2 * C, int64_t(N) * 2 * C, qk + C, 2 * C, int64_t(N) * 2 * C, v16, C, int64_t(N) * C, ao, C, int64_t(N) * C, 32, N, N, sc);
-    attention(p, n, 8, 32, s_);
-    linear_res(s_, ao, R, C, h(L + "self_attn.o_proj.weight"), f(L + "self_attn.o_proj.bias"), C, x);
+    if (l > 0) enc_self(L, n);
+    AttnP p;
     layernorm(s_, x, h16, f(L + "layer_norm2.weight"), f(L + "layer_norm2.bias"), R, C, 1e-5f);
     linear(s_, h16, R, C, h(L + "cross_attn.q_proj.weight"), f(L + "cross_attn.q_proj.bias"), C, hp);
     linear(s_, text, n * kT, C, hcat({L + "cross_attn.k_proj.weight", L + "cross_attn.v_proj.weight"}),
@@ -448,8 +458,8 @@ DetOut Net::detect(int n, const __half* text, const __half* tbias, const float* 
   __half* qse = work_.get<__half>(size_t(n) * kQ * 512);
   __half* rp = work_.get<__half>(size_t(n) * kQ * C);
   __half* rpb = work_.get<__half>(size_t(n) * 8 * T * N);
-  float* tx = work_.get<float>(size_t(n) * kQ * 72 * 8);
-  float* ty = work_.get<float>(size_t(n) * kQ * 72 * 8);
+  float* tx = work_.get<float>(size_t(n) * kQ * G_ * 8);
+  float* ty = work_.get<float>(size_t(n) * kQ * G_ * 8);
   float* delta = work_.get<float>(size_t(n) * kQ * 4);
   float* box = dbox_;
   for (int b = 0; b < n; ++b) {
@@ -469,7 +479,7 @@ DetOut Net::detect(int n, const __half* text, const __half* tbias, const float* 
     }
     box_rpb(s_, box, n, kQ, f(DD + "box_rpb_embed_x.layer1.weight"), f(DD + "box_rpb_embed_x.layer1.bias"), f(DD + "box_rpb_embed_x.layer2.weight"),
             f(DD + "box_rpb_embed_x.layer2.bias"), f(DD + "box_rpb_embed_y.layer1.weight"), f(DD + "box_rpb_embed_y.layer1.bias"),
-            f(DD + "box_rpb_embed_y.layer2.weight"), f(DD + "box_rpb_embed_y.layer2.bias"), tx, ty, rpb);
+            f(DD + "box_rpb_embed_y.layer2.weight"), f(DD + "box_rpb_embed_y.layer2.bias"), tx, ty, rpb, G_);
     // 자기 주의
     add_f16(s_, d16, qpos, dq, int64_t(RT) * C);
     linear(s_, dq, RT, C, hcat({L + "self_attn.q_proj.weight", L + "self_attn.k_proj.weight"}),
@@ -548,7 +558,7 @@ DetOut Net::detect(int n, const __half* text, const __half* tbias, const float* 
 // 마스크 단계(검출이 있는 프롬프트만): 인코더 출력 + 프롬프트 교차 주의 → 픽셀 디코더 → inst [288*288,256]
 void Net::detect_masks(int p, const __half* text, const __half* tbias) {
   const size_t mk = work_.mark();
-  const int N = kTok, C = 256;
+  const int N = N_, C = 256;
   const float sc = 1.f / std::sqrt(32.f);
   text += size_t(p) * kT * C;
   tbias += size_t(p) * kT;
@@ -557,6 +567,7 @@ void Net::detect_masks(int p, const __half* text, const __half* tbias) {
   __half* hp = work_.get<__half>(size_t(N) * C);
   __half* ao = work_.get<__half>(size_t(N) * C);
   __half* kv = work_.get<__half>(size_t(kT) * 2 * C);
+  double* gnacc = work_.get<double>(16);
   S3_CUDA(cudaMemcpyAsync(x, denc_ + size_t(p) * N * C, size_t(N) * C * 4, cudaMemcpyDeviceToDevice, s_));
   layernorm(s_, x, h16, f(MD + "prompt_cross_attn_norm.weight"), f(MD + "prompt_cross_attn_norm.bias"), N, C, 1e-5f);
   linear(s_, h16, N, C, h(MD + "prompt_cross_attn.q_proj.weight"), f(MD + "prompt_cross_attn.q_proj.bias"), C, hp);
@@ -568,24 +579,24 @@ void Net::detect_masks(int p, const __half* text, const __half* tbias) {
   linear_res(s_, ao, N, C, h(MD + "prompt_cross_attn.o_proj.weight"), f(MD + "prompt_cross_attn.o_proj.bias"), C, x);
   __half* enc = h16;
   to_f16(s_, x, enc, int64_t(N) * C);
-  __half* p144 = work_.get<__half>(size_t(144) * 144 * C);
-  __half* c144 = work_.get<__half>(size_t(144) * 144 * C);
-  up2_add(s_, enc, det1, p144, 1, 72, 72, C);
-  conv(s_, p144, 1, 144, 144, C, hconv(MD + "pixel_decoder.conv_layers.0.weight"), f(MD + "pixel_decoder.conv_layers.0.bias"), C, 3, 1, 1, c144);
-  groupnorm_relu(s_, c144, p144, f(MD + "pixel_decoder.norms.0.weight"), f(MD + "pixel_decoder.norms.0.bias"), 1, 144 * 144, C, 8, 1e-5f);
-  __half* p288 = work_.get<__half>(size_t(82944) * C);
-  __half* c288 = work_.get<__half>(size_t(82944) * C);
-  up2_add(s_, p144, det0, p288, 1, 144, 144, C);
-  conv(s_, p288, 1, 288, 288, C, hconv(MD + "pixel_decoder.conv_layers.1.weight"), f(MD + "pixel_decoder.conv_layers.1.bias"), C, 3, 1, 1, c288);
-  groupnorm_relu(s_, c288, p288, f(MD + "pixel_decoder.norms.1.weight"), f(MD + "pixel_decoder.norms.1.bias"), 1, 82944, C, 8, 1e-5f);
-  conv(s_, p288, 1, 288, 288, C, hconv(MD + "instance_projection.weight"), f(MD + "instance_projection.bias"), C, 1, 1, 0, dinst_);
+  __half* p144 = work_.get<__half>(size_t(S1_) * S1_ * C);
+  __half* c144 = work_.get<__half>(size_t(S1_) * S1_ * C);
+  up2_add(s_, enc, det1, p144, 1, G_, G_, C);
+  conv(s_, p144, 1, S1_, S1_, C, hconv(MD + "pixel_decoder.conv_layers.0.weight"), f(MD + "pixel_decoder.conv_layers.0.bias"), C, 3, 1, 1, c144);
+  groupnorm_relu(s_, c144, p144, f(MD + "pixel_decoder.norms.0.weight"), f(MD + "pixel_decoder.norms.0.bias"), 1, S1_ * S1_, C, 8, 1e-5f, gnacc);
+  __half* p288 = work_.get<__half>(size_t(S0_) * S0_ * C);
+  __half* c288 = work_.get<__half>(size_t(S0_) * S0_ * C);
+  up2_add(s_, p144, det0, p288, 1, S1_, S1_, C);
+  conv(s_, p288, 1, S0_, S0_, C, hconv(MD + "pixel_decoder.conv_layers.1.weight"), f(MD + "pixel_decoder.conv_layers.1.bias"), C, 3, 1, 1, c288);
+  groupnorm_relu(s_, c288, p288, f(MD + "pixel_decoder.norms.1.weight"), f(MD + "pixel_decoder.norms.1.bias"), 1, S0_ * S0_, C, 8, 1e-5f, gnacc);
+  conv(s_, p288, 1, S0_, S0_, C, hconv(MD + "instance_projection.weight"), f(MD + "instance_projection.bias"), C, 1, 1, 0, dinst_);
   work_.reset(mk);
 }
 
 void Net::mask_logits(const __half* rows, int k, const __half* inst_p, float* out) {
-  Gemm g{rows, 256, 0, inst_p, 256, 0, out, 82944, 0};
+  Gemm g{rows, 256, 0, inst_p, 256, 0, out, S0_ * S0_, 0};
   g.c_f32 = true;
-  gemm(s_, k, 82944, 256, 1, g);
+  gemm(s_, k, S0_ * S0_, 256, 1, g);
 }
 
 // ---------------- 추적기 ----------------

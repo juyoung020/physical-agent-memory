@@ -27,6 +27,8 @@ int main(int argc, char** argv) {
     fr->stream.sync();
     Sam3::Options o;
     o.max_objs = 6;
+    o.f16_accum = getenv("SAM3_F16ACC") != nullptr;
+    if (getenv("SAM3_IMG")) o.img = atoi(getenv("SAM3_IMG"));
     if (argc > 4) o.num_maskmem = atoi(argv[4]);
     printf("tracker memory frames: %d\n", o.num_maskmem);
     Sam3 m(argv[1], o);
@@ -69,6 +71,7 @@ int main(int argc, char** argv) {
       m.reset_tracks();
       run(nm, np, false);
     }
+    if (o.img != 1008) return 0;
     m.reset_tracks();
     std::vector<const char*> pr(kVocab, kVocab + 9);
     m.segment(*fr, pr, 0.3f, false, out);

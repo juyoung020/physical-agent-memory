@@ -27,6 +27,9 @@ static Sam3::Options opts_of(const sam3_opts* o) {
     so.tracker = o->tracker != 0;
     if (o->max_tracks > 0) so.max_tracks = o->max_tracks;
     if (o->mem_frames > 1 && o->mem_frames <= 7) so.num_maskmem = o->mem_frames;
+    if (o->img) so.img = o->img;
+    so.f16_accum = o->f16_accum != 0;
+    so.work_mb = o->work_mb;
   }
   return so;
 }

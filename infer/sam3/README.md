@@ -33,7 +33,8 @@ C ABI `include/sam3.h`; Rust crate `rust/` (`pam-sam3`, links through `pam-infer
 registered as `pam_open("sam3")` (`pam_segment`, `pam_segment_frame` with `track` = 0 keyframe / 1 tracking step).
 
 ```text
-sam3_open(dir, opts)                 models/sam3 folder; opts: max_prompts (4), max_objs (6), tracker (1), max_tracks (16), mem_frames (7)
+sam3_open(dir, opts)                 models/sam3 folder; opts: max_prompts (4), max_objs (6), tracker (1), max_tracks (16), mem_frames (7),
+                                     img (1008; 672 = fast detection-only), f16_accum (0), work_mb (0 = auto)
 sam3_segment(rgb, w, h, prompts, thr)   keyframe: detection (+ track matching / seeding) → instances
 sam3_track(rgb, w, h)                   tracking step → visible tracked instances
 sam3_segment_dev(rgb_dev, …, track)     same on a device RGB buffer (no host copy)

@@ -66,6 +66,19 @@ __device__ __forceinline__ void EStd<__half>::put(int z, int m, int n, float v) 
   if (res) v += res[z * zr + int64_t(m) * ldr + n];
   c[z * zc + int64_t(m) * ldc + n] = __float2half_rn(v);
 }
+// half 출력: 두 열을 한 번에(half2) 씀
+template <>
+__device__ __forceinline__ void EStd<__half>::operator()(int z, int m, int n, float v0, float v1, bool two) const {
+  if (!two || (ldc & 1) || res) {
+    put(z, m, n, v0);
+    if (two) put(z, m, n + 1, v1);
+    return;
+  }
+  v0 = v0 * alpha + (bias ? bias[n] : 0.f);
+  v1 = v1 * alpha + (bias ? bias[n + 1] : 0.f);
+  v0 = act_apply(v0, act), v1 = act_apply(v1, act);
+  *reinterpret_cast<__half2*>(c + z * zc + int64_t(m) * ldc + n) = __floats2half2_rn(v0, v1);
+}
 // 2x2 보폭 2 역합성곱: m = y*W + x, n = (dy*2+dx)*Co + co → out[(2y+dy)*2W + 2x+dx][co] (NHWC half)
 // + bias[co] (+ skip NHWC half) → 활성
 struct EDeconv {
@@ -121,7 +134,14 @@ __device__ __forceinline__ void mma16816(float* c, const unsigned* a, unsigned b
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-template <class AL, class EP>
+__device__ __forceinline__ void mma16816h(unsigned* c, const unsigned* a, unsigned b0, unsigned b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+               : "+r"(c[0]), "+r"(c[1])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// ACC16: F16 누산(빠르지만 공식과 차이가 커짐, 선택 옵션)
+template <class AL, class EP, bool ACC16 = false>
 __global__ void __launch_bounds__(256) k_gemm(int M, int N, int K, AL A, const __half* B, int64_t ldb, int64_t zb, EP ep) {
   extern __shared__ __align__(16) unsigned char smem_raw[];
   __half* As = reinterpret_cast<__half*>(smem_raw);
@@ -147,12 +167,15 @@ __global__ void __launch_bounds__(256) k_gemm(int M, int N, int K, AL A, const _
   };
 
   float acc[4][4][4];
+  unsigned acch[4][4][2];
 #pragma unroll
   for (int i = 0; i < 4; ++i)
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
+    for (int j = 0; j < 4; ++j) {
 #pragma unroll
       for (int q = 0; q < 4; ++q) acc[i][j][q] = 0.f;
+      acch[i][j][0] = acch[i][j][1] = 0u;
+    }
 
 #pragma unroll
   for (int s = 0; s < GST - 1; ++s) {
@@ -182,10 +205,25 @@ __global__ void __launch_bounds__(256) k_gemm(int M, int N, int K, AL A, const _
 #pragma unroll
       for (int mt = 0; mt < 4; ++mt)
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) mma16816(acc[mt][nt], a[mt], b[nt][0], b[nt][1]);
+        for (int nt = 0; nt < 4; ++nt) {
+          if constexpr (ACC16)
+            mma16816h(acch[mt][nt], a[mt], b[nt][0], b[nt][1]);
+          else
+            mma16816(acc[mt][nt], a[mt], b[nt][0], b[nt][1]);
+        }
     }
   }
   cp_wait<0>();
+  if constexpr (ACC16) {
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt)
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        const float2 lo = __half22float2(*reinterpret_cast<__half2*>(&acch[mt][nt][0]));
+        const float2 hi = __half22float2(*reinterpret_cast<__half2*>(&acch[mt][nt][1]));
+        acc[mt][nt][0] = lo.x, acc[mt][nt][1] = lo.y, acc[mt][nt][2] = hi.x, acc[mt][nt][3] = hi.y;
+      }
+  }
   const int g = lane >> 2, t = lane & 3;
 #pragma unroll
   for (int mt = 0; mt < 4; ++mt)
@@ -200,15 +238,20 @@ __global__ void __launch_bounds__(256) k_gemm(int M, int N, int K, AL A, const _
     }
 }
 
+extern bool g_acc16;  // F16 누산 옵션(Sam3::Options::f16_accum)
 template <class AL, class EP>
 void gemm_launch(cudaStream_t s, int M, int N, int K, int batch, const AL& a, const __half* B, int64_t ldb, int64_t zb, const EP& ep) {
   static bool once = [] {
-    cudaFuncSetAttribute(k_gemm<AL, EP>, cudaFuncAttributeMaxDynamicSharedMemorySize, GSMEM);
+    cudaFuncSetAttribute(k_gemm<AL, EP, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, GSMEM);
+    cudaFuncSetAttribute(k_gemm<AL, EP, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, GSMEM);
     return true;
   }();
   (void)once;
   dim3 grid((N + GBN - 1) / GBN, (M + GBM - 1) / GBM, batch);
-  k_gemm<AL, EP><<<grid, 256, GSMEM, s>>>(M, N, K, a, B, ldb, zb, ep);
+  if (g_acc16 && K >= 64)
+    k_gemm<AL, EP, true><<<grid, 256, GSMEM, s>>>(M, N, K, a, B, ldb, zb, ep);
+  else
+    k_gemm<AL, EP, false><<<grid, 256, GSMEM, s>>>(M, N, K, a, B, ldb, zb, ep);
 }
 
 }  // namespace sam3

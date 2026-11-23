@@ -11,7 +11,8 @@ namespace sam3 {
 
 enum Act { ACT_NONE = 0, ACT_RELU = 1, ACT_GELU = 2 };
 
-void count_launch(int n = 1);  // pam::prof() 에 커널 수를 셈
+void count_launch(int n = 1);
+extern bool g_acc16;  // GEMM F16 누산(옵션)  // pam::prof() 에 커널 수를 셈
 
 // ---- GEMM: C[z][m][n] = α Σ_k A[z][m][k]·B[z][n][k] + bias[n] → act → (+ res f32) ----
 struct Gemm {
@@ -73,11 +74,12 @@ void rope(cudaStream_t s, __half* x, int64_t ld, int rows, int H, int D, const f
 // 메모리 키 RoPE(머리 하나): 배치마다 Nk 행 중 앞 rot 행만, 표 행 = (r % Nk) % per
 void rope_keys(cudaStream_t s, __half* x, int64_t ld, int rows, int D, const float* cos, const float* sin, int per, int Nk, int rot);
 // GroupNorm(NHWC) + ReLU: x [B, HW, C], G 무리
-void groupnorm_relu(cudaStream_t s, const __half* x, __half* y, const float* g, const float* b, int B, int HW, int C, int G, float eps);
+void groupnorm_relu(cudaStream_t s, const __half* x, __half* y, const float* g, const float* b, int B, int HW, int C, int G, float eps,
+                    double* acc);  // acc: 장치 작업 [B*G*2] f64
 // out[y][x] = in[y/2][x/2] + skip[y][x]  (NHWC, 2배 최근접)
 void up2_add(cudaStream_t s, const __half* in, const __half* skip, __half* out, int B, int H, int W, int C);
 // 창 순서 f32 [5184, C] → 래스터 NHWC f16
-void win_to_raster(cudaStream_t s, const float* x, __half* y, int C);
+void win_to_raster(cudaStream_t s, const float* x, __half* y, int C, int G = 72);
 // x[i] += y[i]·sc[i % C]
 void axpy_cols(cudaStream_t s, __half* x, const __half* y, const float* sc, int C, int64_t n);
 // 깊이별 7x7 합성곱(NHWC, 채움 3) w [C][49] f32
@@ -102,7 +104,7 @@ struct ResizeTab {  // 축 하나의 uint8 크기 바꿈 표(장치): start[out]
 // torchvision 과 같은 정수 가중치 표(호스트) → start[n_out], w[n_out*4], 돌려주는 값 = prec
 int resize_tab_host(int in, int out, std::vector<int>& start, std::vector<short>& w);
 void patch_rows(cudaStream_t s, const uint8_t* rgb, int w, int h, const ResizeTab& tx, const ResizeTab& ty, uint8_t* tmp, __half* out,
-                float* pix_dbg);
+                float* pix_dbg, int IMG = 1008);
 void patch_rows_pix(cudaStream_t s, const float* pix, __half* out);
 // 단일 채널 f32 맵 쌍선형(align_corners=False) [B,hi,wi] → [B,ho,wo]
 void resize_bilinear(cudaStream_t s, const float* in, int B, int hi, int wi, float* out, int ho, int wo);
@@ -120,9 +122,9 @@ void binarize(cudaStream_t s, const float* x, float* y, int64_t n);
 // ---- 검출기 전용 ----
 // 상자(cx,cy,w,h) [B,Q,4] f32 → 사인 위치 [B,Q,512] f16 (y,x,w,h 순)
 void box_sine(cudaStream_t s, const float* box, __half* out, int BQ);
-// 상자 상대 위치 bias: x/y 각각 MLP(2→256 relu→8) 후 합 → bias [B, 8, 1+Q, 72*72] (0 행 = 존재 토큰)
+// 상자 상대 위치 bias: x/y 각각 MLP(2→256 relu→8) 후 합 → bias [B, 8, 1+Q, G*G] (0 행 = 존재 토큰)
 void box_rpb(cudaStream_t s, const float* box, int B, int Q, const float* wx1, const float* bx1, const float* wx2, const float* bx2,
-             const float* wy1, const float* by1, const float* wy2, const float* by2, float* tmpx, float* tmpy, __half* bias);
+             const float* wy1, const float* by1, const float* wy2, const float* by2, float* tmpx, float* tmpy, __half* bias, int G = 72);
 // 상자 다듬기: box = sigmoid(delta + inverse_sigmoid(box))
 void box_refine(cudaStream_t s, float* box, const float* delta, int n);
 // 마스크 평균 풀: out[b][c] = Σ_t x[b][t][c]·valid[b][t] / max(Σ valid, 1)

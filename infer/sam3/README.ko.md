@@ -29,7 +29,8 @@ C ABI `include/sam3.h`, Rust 크레이트 `rust/`(`pam-sam3`, `pam-infer-sys` �
 `pam_open("sam3")` 로도 붙는다(`pam_segment` · `pam_segment_frame`, `track` = 0 키프레임 / 1 추적 단계).
 
 ```text
-sam3_open(dir, opts)                    models/sam3 폴더; opts: max_prompts(4), max_objs(6), tracker(1), max_tracks(16), mem_frames(7)
+sam3_open(dir, opts)                    models/sam3 폴더; opts: max_prompts(4), max_objs(6), tracker(1), max_tracks(16), mem_frames(7),
+                                        img(1008; 672 = 빠른 검출 전용), f16_accum(0), work_mb(0 = 자동)
 sam3_segment(rgb, w, h, prompts, thr)   키프레임: 검출(+ 추적 짝 · 씨앗) → 인스턴스
 sam3_track(rgb, w, h)                   추적 단계 → 보이는 추적 인스턴스
 sam3_segment_dev(rgb_dev, …, track)     장치 RGB 버퍼에서 바로(호스트 복사 없음)

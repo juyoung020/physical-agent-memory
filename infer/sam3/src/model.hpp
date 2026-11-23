@@ -18,6 +18,7 @@ namespace sam3 {
 constexpr int kImg = 1008, kTok = 5184, kQ = 200, kT = 32;
 
 struct NetOpts {
+  int img = 1008;        // 입력 크기(1008 = 공식; 672 · 336 = 빠른 검출 전용 선택, 추적기 없음)
   int max_prompts = 4;   // 검출기 한 번에 도는 프롬프트 수
   int max_objs = 8;      // 추적기 한 번에 도는 물체 수
   int max_mem_frames = 10;
@@ -46,6 +47,8 @@ class Net {
   Net(const std::string& dir, const NetOpts& o, pam::Stream& s);
   ~Net();
   const NetOpts& opts() const { return o_; }
+  int grid() const { return G_; }
+  int mask_side() const { return S0_; }  // 검출 마스크 로짓 한 변(4·격자)
 
   // 사진(장치 RGB u8 HWC) → 특징(det0/1/2, trk_s0/s1/trk2) 장치 버퍼에. pix_dbg: 정규화 사진 f32 [3,1008,1008](선택)
   // det / trk: 어느 목을 돌릴지(추적만 하는 프레임은 검출 목이 필요 없음)
@@ -106,6 +109,7 @@ class Net {
   void tattn(const std::string& p, const __half* q, int Nq, const __half* k, const __half* v, int Nk, int B, float* res, bool add_res);
 
   NetOpts o_;
+  int IMG_ = 1008, G_ = 72, N_ = 5184, S1_ = 144, S0_ = 288;  // 입력 · 격자 · 토큰 · 목 크기
   cudaStream_t s_;
   std::unique_ptr<pam::SafeTensors> st_;
   Arena wts_, work_;

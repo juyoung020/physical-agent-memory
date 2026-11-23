@@ -21,10 +21,16 @@ pub struct Opts {
     pub max_tracks: c_int,
     /// 추적 메모리 프레임 수(0 = 기본 7, 3 이면 추적이 약 2배 빠름)
     pub mem_frames: c_int,
+    /// 입력 크기(0 · 1008 = 공식, 672 = 빠른 검출 전용 · 추적기 꺼짐)
+    pub img: c_int,
+    /// 1 = GEMM F16 누산(빠름, 공식과 차이 커짐)
+    pub f16_accum: c_int,
+    /// 신경망 작업 판 MB(0 = 자동)
+    pub work_mb: usize,
 }
 impl Default for Opts {
     fn default() -> Self {
-        Opts { max_prompts: 4, max_objs: 6, tracker: 1, max_tracks: 16, mem_frames: 7 }
+        Opts { max_prompts: 4, max_objs: 6, tracker: 1, max_tracks: 16, mem_frames: 7, img: 1008, f16_accum: 0, work_mb: 0 }
     }
 }
 #[repr(C)]
