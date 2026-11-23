@@ -4,14 +4,26 @@
 
 use std::collections::HashMap;
 
-pub const CELL: f64 = 0.004;
+pub const CELL: f64 = 0.002;
 
-/// 3D 칸 점 지도: 칸(4 mm 정육면체)마다 가장 새 점 · 색. 관측 광선이 지나간 칸(맞은 점 1 cm 앞까지)은 비움 —
-/// 옮겨진 물체의 옛 점이 지워지고(잔상 없음), 같은 칸은 새 관측으로 바뀐다.
+/// 3D 표면 점 지도(surfel): 2 mm 칸은 저장 단위일 뿐이고, 칸마다 들어온 점들의 평균 위치(칸 중심으로 양자화하지 않음) · 평균 색 ·
+/// 관측 수를 둔다. 관측 광선이 지나간 칸(맞은 점 1 cm 앞까지)은 비움 — 옮겨진 물체의 옛 점이 지워진다.
+/// 내보낼 때는 서로 다른 장면 2 번 이상 들어온 칸 + 방금 들어온 칸(한 장면의 깊이 오류로 떠 있는 점은 30 장 뒤 빠짐).
 #[derive(Default)]
 pub struct HeightMap {
-    cells: HashMap<(i32, i32, i32), ([f32; 3], [u8; 3])>,
+    cells: HashMap<(i32, i32, i32), Surfel>,
+    frame: u32,
     pub changed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Surfel {
+    sum: [f64; 3],
+    col: [f64; 3],
+    n: f64,
+    /// 들어온 장면 수, 마지막 장면 번호
+    frames: u32,
+    last: u32,
 }
 
 /// 쓸 화소인가: 가장자리 8 px · 자기 마스크(집게) 밖
@@ -21,14 +33,15 @@ fn key(p: kin::V3) -> (i32, i32, i32) {
     ((p[0] / CELL).floor() as i32, (p[1] / CELL).floor() as i32, (p[2] / CELL).floor() as i32)
 }
 fn in_box(p: kin::V3) -> bool {
-    (-0.15..0.6).contains(&p[0]) && (-0.45..0.45).contains(&p[1]) && (kin::DESK_Z - 0.01..kin::DESK_Z + 0.25).contains(&p[2])
+    (-0.15..0.6).contains(&p[0]) && (-0.45..0.45).contains(&p[1]) && (kin::DESK_Z - 0.01..kin::DESK_Z + 0.30).contains(&p[2])
 }
 
 impl HeightMap {
-    /// 장면 하나를 쌓는다: 3 px 마다 점, 9 px 마다 광선 비우기. 쌓은 점 수
+    /// 장면 하나를 쌓는다: 2 px 마다 점(칸에 평균으로), 9 px 마다 광선 비우기. 쌓은 점 수
     pub fn integrate(&mut self, rgb: &[u8], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, depth: &dyn kin::DepthSource, skip: Skip) -> usize {
+        self.frame += 1;
+        let fr = self.frame;
         let mut n = 0;
-        // 비우기: 카메라 → 맞은 점 1 cm 앞까지, 책상 상자 안 칸만
         for v in (8..h - 8).step_by(9) {
             for u in (8..w - 8).step_by(9) {
                 if skip(u, v) {
@@ -51,8 +64,8 @@ impl HeightMap {
                 }
             }
         }
-        for v in (8..h - 8).step_by(3) {
-            for u in (8..w - 8).step_by(3) {
+        for v in (8..h - 8).step_by(2) {
+            for u in (8..w - 8).step_by(2) {
                 if skip(u, v) {
                     continue;
                 }
@@ -60,8 +73,35 @@ impl HeightMap {
                 if !in_box(p) {
                     continue;
                 }
+                // 튀는 점(깊이 경계에 걸친 화소): 오른쪽 · 아래 이웃과 거리 차가 카메라 거리의 3 % 넘으면 버림
+                let r = kin::norm(kin::sub(p, cam.p));
+                let near = |du: usize, dv: usize| {
+                    depth.point(cam, intr, (u + du) as f64 + 0.5, (v + dv) as f64 + 0.5, 0.0).map(|q| (kin::norm(kin::sub(q, cam.p)) - r).abs() < 0.03 * r + 0.001)
+                };
+                if near(2, 0) == Some(false) || near(0, 2) == Some(false) {
+                    continue;
+                }
                 let o = (v * w + u) * 3;
-                self.cells.insert(key(p), ([p[0] as f32, p[1] as f32, p[2] as f32], [rgb[o], rgb[o + 1], rgb[o + 2]]));
+                let c = [rgb[o] as f64, rgb[o + 1] as f64, rgb[o + 2] as f64];
+                let e = self.cells.entry(key(p)).or_insert(Surfel { sum: [0.0; 3], col: [0.0; 3], n: 0.0, frames: 0, last: 0 });
+                // 최근 관측 쪽으로 무게(오래된 평균이 새 관측을 막지 않게): 30 점 넘으면 이동 평균
+                if e.n >= 30.0 {
+                    let k = 29.0 / 30.0;
+                    for i in 0..3 {
+                        e.sum[i] *= k;
+                        e.col[i] *= k;
+                    }
+                    e.n *= k;
+                }
+                for i in 0..3 {
+                    e.sum[i] += p[i];
+                    e.col[i] += c[i];
+                }
+                e.n += 1.0;
+                if e.last != fr {
+                    e.frames += 1;
+                    e.last = fr;
+                }
                 n += 1;
             }
         }
@@ -70,16 +110,106 @@ impl HeightMap {
         }
         n
     }
+    /// 내보낼 칸: 두 장면 넘게 들어왔거나, 방금(30 장 안) 들어온 것(첫 관측도 바로 보이고, 한 번만 튄 점은 곧 빠짐)
+    fn shown(&self, s: &Surfel) -> bool {
+        s.frames >= 2 || self.frame.saturating_sub(s.last) <= 30
+    }
+    /// 여러 자세 스테레오 점(실제 기하): 무게 3, 두 장면 이상 본 것으로 침
+    pub fn add_points(&mut self, pts: &[(kin::V3, [u8; 3])]) {
+        let fr = self.frame;
+        for (p, c) in pts {
+            if !in_box(*p) {
+                continue;
+            }
+            let e = self.cells.entry(key(*p)).or_insert(Surfel { sum: [0.0; 3], col: [0.0; 3], n: 0.0, frames: 0, last: 0 });
+            for i in 0..3 {
+                e.sum[i] += 3.0 * p[i];
+                e.col[i] += 3.0 * c[i] as f64;
+            }
+            e.n += 3.0;
+            e.frames = e.frames.max(2);
+            e.last = fr;
+            self.changed = true;
+        }
+    }
+    /// 저장해 둔 점 지도(scene_points.ply)를 읽어 이어 감: 점마다 surfel 하나(무게 2, 두 장면 본 것으로)
+    pub fn load_ply(&mut self, p: &std::path::Path) -> usize {
+        let Ok(b) = std::fs::read(p) else { return 0 };
+        let Some(i) = b.windows(11).position(|w| w == b"end_header\n").map(|i| i + 11) else { return 0 };
+        let mut n = 0;
+        for c in b[i..].chunks_exact(15) {
+            let f = |k: usize| f32::from_le_bytes([c[k], c[k + 1], c[k + 2], c[k + 3]]) as f64;
+            let q = [f(0), f(4), f(8)];
+            let e = self.cells.entry(key(q)).or_insert(Surfel { sum: [0.0; 3], col: [0.0; 3], n: 0.0, frames: 0, last: 0 });
+            for k in 0..3 {
+                e.sum[k] += 2.0 * q[k];
+                e.col[k] += 2.0 * c[12 + k] as f64;
+            }
+            e.n += 2.0;
+            e.frames = e.frames.max(2);
+            n += 1;
+        }
+        n
+    }
     pub fn len(&self) -> usize {
-        self.cells.len()
+        self.cells.values().filter(|s| self.shown(s)).count()
     }
     pub fn ply(&self) -> Vec<u8> {
-        let pts: Vec<([f32; 3], [u8; 3])> = self.cells.values().copied().collect();
+        let pts: Vec<([f32; 3], [u8; 3])> = self
+            .cells
+            .values()
+            .filter(|s| self.shown(s))
+            .map(|s| {
+                let k = 1.0 / s.n;
+                ([(s.sum[0] * k) as f32, (s.sum[1] * k) as f32, (s.sum[2] * k) as f32], [(s.col[0] * k) as u8, (s.col[1] * k) as u8, (s.col[2] * k) as u8])
+            })
+            .collect();
         common::img::ply(&pts)
     }
 }
 
-/// 물체 마스크 화소의 점(2 px 마다, 최대 4000)
+/// 물체 원시 점: 최근 관측 4 번의 마스크 점을 1.5 mm 칸 평균으로 합침(오래된 관측까지 쌓으면 자세 흔들림만큼 번짐). 옮겨지면 비움
+#[derive(Default, Clone)]
+pub struct ObjPoints {
+    frames: std::collections::VecDeque<Vec<([f32; 3], [u8; 3])>>,
+    cells: HashMap<(i32, i32, i32), ([f64; 3], [f64; 3], f64)>,
+}
+impl ObjPoints {
+    pub fn add(&mut self, pts: &[([f32; 3], [u8; 3])]) {
+        const C: f64 = 0.0015;
+        self.frames.push_back(pts.to_vec());
+        while self.frames.len() > 4 {
+            self.frames.pop_front();
+        }
+        self.cells.clear();
+        for f in &self.frames {
+            for (p, c) in f {
+                let k = ((p[0] as f64 / C).floor() as i32, (p[1] as f64 / C).floor() as i32, (p[2] as f64 / C).floor() as i32);
+                let e = self.cells.entry(k).or_insert(([0.0; 3], [0.0; 3], 0.0));
+                for i in 0..3 {
+                    e.0[i] += p[i] as f64;
+                    e.1[i] += c[i] as f64;
+                }
+                e.2 += 1.0;
+            }
+        }
+    }
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        self.cells.clear();
+    }
+    pub fn points(&self) -> Vec<([f32; 3], [u8; 3])> {
+        self.cells
+            .values()
+            .map(|(s, c, n)| ([(s[0] / n) as f32, (s[1] / n) as f32, (s[2] / n) as f32], [(c[0] / n) as u8, (c[1] / n) as u8, (c[2] / n) as u8]))
+            .collect()
+    }
+    pub fn xyz(&self) -> Vec<[f64; 3]> {
+        self.cells.values().map(|(s, _, n)| [s[0] / n, s[1] / n, s[2] / n]).collect()
+    }
+}
+
+/// 물체 마스크 화소의 점(최대 4000, 마스크 가장자리 3 px 는 뺌: 경계 깊이가 섞임)
 pub fn mask_points(
     rgb: &[u8], w: usize, d: &vision::seg::Det, cam: &kin::Pose, intr: &kin::Intr, depth: &dyn kin::DepthSource, h: f64,
 ) -> Vec<([f32; 3], [u8; 3])> {
@@ -87,7 +217,7 @@ pub fn mask_points(
     let step = (((d.w() * d.h()) as f64 / 4000.0).sqrt().ceil() as usize).max(2);
     for y in (d.y0..d.y1).step_by(step) {
         for x in (d.x0..d.x1).step_by(step) {
-            if !d.at(x, y) {
+            if !(d.at(x, y) && d.at(x.saturating_sub(3), y) && d.at(x + 3, y) && d.at(x, y.saturating_sub(3)) && d.at(x, y + 3)) {
                 continue;
             }
             if let Some(p) = depth.point(cam, intr, x as f64 + 0.5, y as f64 + 0.5, h) {

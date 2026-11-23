@@ -232,3 +232,96 @@ pub fn grasp_candidates(hull: &[[f64; 2]], maxw: f64) -> Vec<([f64; 2], f64, f64
     }
     pick
 }
+
+/// 점에서 구한 평행 집게 잡기(위에서 접근): 두 턱 접촉점 · 닫는 방향 · 폭 · 집는 높이 · 점수
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Grasp3 {
+    /// 두 턱이 닿는 점(책상 좌표, m)과 그 자리 바깥 법선(닫는 방향의 반대)
+    pub contacts: [[f64; 3]; 2],
+    pub normals: [[f64; 3]; 2],
+    pub center: [f64; 3],
+    /// 집게가 다가오는 방향(단위, 위에서 = [0,0,−1])
+    pub approach: [f64; 3],
+    pub closing_yaw: f64,
+    /// 물체 폭(접촉점 사이), 추천 집게 개도(폭 + 1.5 cm)
+    pub width: f64,
+    pub open: f64,
+    pub score: f64,
+}
+
+/// 물체 점(여러 관측 누적)에서 잡기 후보: 닫는 방향을 5° 씩 돌려, 집게 패드 폭(±8 mm) 띠 안 점들의 닫는 방향 양 끝을 접촉점으로.
+/// 점수 = 폭이 좁을수록 + 접촉 면이 평평할수록(띠를 셋으로 나눈 끝점의 흩어짐이 작을수록) + 턱 방향 길이가 충분할수록. 20° 넘게 다른 것 3 개까지
+pub fn grasps_from_points(pts: &[[f64; 3]], maxw: f64) -> Vec<Grasp3> {
+    let desk = kin::DESK_Z;
+    let p: Vec<[f64; 3]> = pts.iter().copied().filter(|q| q[2] > desk + 0.002).collect();
+    if p.len() < 30 {
+        return vec![];
+    }
+    let mut zs: Vec<f64> = p.iter().map(|q| q[2]).collect();
+    zs.sort_by(|a, b| a.total_cmp(b));
+    let top = zs[(zs.len() as f64 * 0.95) as usize];
+    let h = (top - desk).max(0.004);
+    let zg = desk + (0.5 * h).clamp(0.003, (h - 0.002).max(0.003));
+    let n = p.len() as f64;
+    let c = [p.iter().map(|q| q[0]).sum::<f64>() / n, p.iter().map(|q| q[1]).sum::<f64>() / n];
+    let mut out: Vec<Grasp3> = vec![];
+    for k in 0..36 {
+        let a = (k as f64 * 5.0).to_radians();
+        let (d, e) = ([a.cos(), a.sin()], [-a.sin(), a.cos()]);
+        let sd = |q: &[f64; 3]| (q[0] - c[0]) * d[0] + (q[1] - c[1]) * d[1];
+        let se = |q: &[f64; 3]| (q[0] - c[0]) * e[0] + (q[1] - c[1]) * e[1];
+        let band: Vec<&[f64; 3]> = p.iter().filter(|q| se(q).abs() < 0.008).collect();
+        if band.len() < 10 {
+            continue;
+        }
+        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+        for q in &band {
+            let s = sd(q);
+            lo = lo.min(s);
+            hi = hi.max(s);
+        }
+        let w = hi - lo;
+        if w > maxw || w < 0.004 {
+            continue;
+        }
+        // 접촉 면 평평함: 띠를 턱 방향으로 셋(각 ±2.7 mm)으로 나눠 끝점 흩어짐
+        let mut ends = vec![];
+        for off in [-0.0053, 0.0, 0.0053] {
+            let sub: Vec<f64> = band.iter().filter(|q| (se(q) - off).abs() < 0.0027).map(|q| sd(q)).collect();
+            if sub.len() >= 3 {
+                ends.push((sub.iter().cloned().fold(f64::MAX, f64::min), sub.iter().cloned().fold(f64::MIN, f64::max)));
+            }
+        }
+        let flat = if ends.len() >= 2 {
+            let (a1, b1): (Vec<f64>, Vec<f64>) = ends.iter().cloned().unzip();
+            let sp = |v: &[f64]| v.iter().cloned().fold(f64::MIN, f64::max) - v.iter().cloned().fold(f64::MAX, f64::min);
+            sp(&a1).max(sp(&b1))
+        } else {
+            0.01
+        };
+        let len_e = p.iter().map(|q| se(q)).fold(f64::MIN, f64::max) - p.iter().map(|q| se(q)).fold(f64::MAX, f64::min);
+        let score = 0.6 * (1.0 - w / maxw) + 0.4 * (-flat / 0.003).exp() + 0.3 * (len_e / 0.02).min(1.0);
+        let at = |s: f64| [c[0] + d[0] * s, c[1] + d[1] * s, zg];
+        out.push(Grasp3 {
+            contacts: [at(lo), at(hi)],
+            normals: [[-d[0], -d[1], 0.0], [d[0], d[1], 0.0]],
+            center: at((lo + hi) / 2.0),
+            approach: [0.0, 0.0, -1.0],
+            closing_yaw: crate::wrap_yaw(a),
+            width: w,
+            open: (w + 0.015).min(maxw + 0.015),
+            score,
+        });
+    }
+    out.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut pick: Vec<Grasp3> = vec![];
+    for g in out {
+        if pick.iter().all(|q| crate::wrap_yaw(q.closing_yaw - g.closing_yaw).abs() > 20f64.to_radians()) {
+            pick.push(g);
+        }
+        if pick.len() == 3 {
+            break;
+        }
+    }
+    pick
+}

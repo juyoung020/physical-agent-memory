@@ -43,8 +43,19 @@ pub fn grasps(o: &Object) -> Vec<Value> {
         .collect()
 }
 
-/// 잡기 정보(1 위 후보): 모양에서 구한 후보가 있으면 그것, 없으면 상자 근사(짧은 축, 짧은 변 + 1.5 cm)
+/// 점에서 구한 잡기 후보 → JSON("잡는 부분": 두 접촉점 · 법선 · 접근 벡터 · 폭 · 개도 · 점수)
+pub fn grasp3_json(g: &crate::geom::Grasp3) -> Value {
+    let v3 = |p: &[f64; 3]| [r4(p[0]), r4(p[1]), r4(p[2])];
+    json!({"center": v3(&g.center), "contacts": [v3(&g.contacts[0]), v3(&g.contacts[1])], "normals": [v3(&g.normals[0]), v3(&g.normals[1])],
+        "approach": v3(&g.approach), "closing_yaw": r4(g.closing_yaw), "closing_axis": [r4(g.closing_yaw.cos()), r4(g.closing_yaw.sin())],
+        "object_width_m": r4(g.width), "width_m": r4(g.open), "score": (g.score * 100.0).round() / 100.0, "approach_kind": "top_down", "source": "points"})
+}
+
+/// 잡기 정보(1 위 후보): 물체 점에서 구한 것 > 외곽선에서 구한 것 > 상자 근사(짧은 축, 짧은 변 + 1.5 cm)
 pub fn grasp(o: &Object) -> Value {
+    if let Some(g) = o.grasps3.first() {
+        return grasp3_json(g);
+    }
     if let Some(g) = grasps(o).into_iter().next() {
         let mut g = g;
         g["object_width_m"] = g["width_m"].clone();
@@ -72,7 +83,7 @@ pub fn object_json(m: &Memory, o: &Object, t: f64) -> Value {
     v["display_name"] = json!(o.display_name());
     v["confidence"] = json!(((o.conf_now(t, &m.p) * 1000.0).round() / 1000.0) as f64);
     v["grasp"] = grasp(o);
-    v["grasp_candidates"] = json!(grasps(o));
+    v["grasp_candidates"] = if o.grasps3.is_empty() { json!(grasps(o)) } else { json!(o.grasps3.iter().map(grasp3_json).collect::<Vec<_>>()) };
     v["outline"] = json!(o.shape.iter().map(|p| [r4(p[0]), r4(p[1])]).collect::<Vec<_>>());
     v["habits"] = json!(habits.iter().take(5).map(|h| json!({"x": r4(h.x), "y": r4(h.y), "share": (h.share * 100.0).round() / 100.0, "visits": h.visits, "last": h.last})).collect::<Vec<_>>());
     v["view_pose"] = json!(m.view_pose(o, o.pos));
@@ -141,7 +152,7 @@ pub fn line(m: &Memory, o: &Object, t: f64) -> String {
         .map(|h| format!("{:.0},{:.0} {:.0}%", h.x * 100.0, h.y * 100.0, h.share * 100.0))
         .unwrap_or_default();
     format!(
-        "| O{} | {} | {:.1},{:.1},{:.1} | {:.0} | {:.0}×{:.0}×{:.0} | {:.0}@{:.0} | {} | {:.2} | {} | {} |",
+        "| O{} | {} | {:.1},{:.1},{:.1} | {:.0} | {:.0}×{:.0}×{:.0} | {:.0}@{:.0}{} | {} | {:.2} | {} | {} |",
         o.id,
         o.display_name(),
         o.pos[0] * 100.0,
@@ -153,6 +164,14 @@ pub fn line(m: &Memory, o: &Object, t: f64) -> String {
         o.size[2] * 1000.0,
         g["width_m"].as_f64().unwrap_or(0.0) * 1000.0,
         g["closing_yaw"].as_f64().unwrap_or(0.0).to_degrees(),
+        match g["contacts"].as_array() {
+            Some(c) if c.len() == 2 => format!(
+                " 접촉 ({:.1},{:.1})·({:.1},{:.1}) z{:.1}",
+                c[0][0].as_f64().unwrap_or(0.0) * 100.0, c[0][1].as_f64().unwrap_or(0.0) * 100.0,
+                c[1][0].as_f64().unwrap_or(0.0) * 100.0, c[1][1].as_f64().unwrap_or(0.0) * 100.0, c[0][2].as_f64().unwrap_or(0.0) * 100.0
+            ),
+            _ => String::new(),
+        },
         state_ko(o.state),
         o.conf_now(t, &m.p),
         &fmt_time(o.last_seen)[5..16],
@@ -168,7 +187,7 @@ pub fn desk_md(m: &Memory, t: f64) -> String {
     s += "로봇 베이스 기준(x 앞, y 왼쪽, z 위), 책상 z=-1.5 cm. yaw = 긴 축이 +x 에서 돈 각. 잡기 = 외곽선에서 구한 1 위(위에서, 닫는 각은 +x 기준). 확신도는 반감기 3 일. 상세: objects.json · /api/object/<id>
 
 ";
-    s += "| id | 이름 | x,y,z cm | yaw° | 크기 mm | 잡기 개도mm@닫는각° | 상태 | 확신도 | 마지막 | 자주 있던 곳 |
+    s += "| id | 이름 | x,y,z cm | yaw° | 크기 mm | 잡기: 개도mm@닫는각° 접촉점 cm(위에서) | 상태 | 확신도 | 마지막 | 자주 있던 곳 |
 |---|---|---|---|---|---|---|---|---|---|
 ";
     let mut objs: Vec<&Object> = m.objects.iter().filter(|o| o.confirmed).collect();

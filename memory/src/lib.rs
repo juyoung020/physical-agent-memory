@@ -129,6 +129,9 @@ pub struct Object {
     /// 위에서 본 외곽선(가장 화면 가운데에서 본 온전한 관측, 꼭짓점 16 개 이하, 책상 좌표)
     #[serde(default)]
     pub shape: Vec<[f64; 2]>,
+    /// 물체 원시 점(여러 관측)에서 구한 잡기 후보(접촉점 · 접근 · 폭 · 점수), 1 위가 앞
+    #[serde(default)]
+    pub grasps3: Vec<geom::Grasp3>,
     #[serde(default)]
     pub shape_q: f64,
     /// 서로 다른 카메라 자리(2 cm 넘게 떨어진)에서 본 횟수와 마지막 카메라 자리: 굳히기는 여러 자세에서 보여야
@@ -414,7 +417,7 @@ impl Memory {
                 confirmed: false,
                 pos: ob.ctr,
                 yaw: ob.yaw,
-                size: [ob.len, ob.wid, 0.02],
+                size: [ob.len, ob.wid, 0.015],
                 first_seen: t,
                 last_seen: t,
                 last_pose: t,
@@ -427,6 +430,7 @@ impl Memory {
                 best_view: None,
                 rays: vec![],
                 shape: ob.hull.clone(),
+                grasps3: vec![],
                 shape_q: ob.off_center,
                 views: 1,
                 last_cam: f.cam.p,
@@ -620,12 +624,7 @@ impl Memory {
         if o.rays.len() > 24 {
             o.rays.remove(0);
         }
-        if let Some(z) = geom::triangulate_z(&o.rays) {
-            let hz = z - kin::DESK_Z;
-            if (0.0..0.05).contains(&hz) {
-                o.size[2] = 0.8 * o.size[2] + 0.2 * (2.0 * hz).clamp(0.005, 0.10);
-            }
-        }
+        // 높이는 물체 점(단안 깊이)에서 pam 이 채움. 광선 삼각측량은 자세 · 마스크 흔들림에 약해 쓰지 않음
         // 자리 · 자세: 일부만 보인 관측은 처음 자리 외엔 쓰지 않음
         let gain = if moved { 1.0 } else if o.n_obs < 5 { 0.5 } else { 0.25 };
         // 시간 맞춤 진단: 같은 방문 안에서 관측 중심이 흩어진 정도(정지 물체면 자세 오차)

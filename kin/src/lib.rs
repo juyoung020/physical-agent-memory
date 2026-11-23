@@ -73,6 +73,24 @@ pub fn quat_mat(q: [f64; 4]) -> M3 {
         [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
     ]
 }
+/// 회전 → 사원수(w, x, y, z)
+pub fn mat_quat(m: &M3) -> [f64; 4] {
+    let tr = m[0][0] + m[1][1] + m[2][2];
+    if tr > 0.0 {
+        let s = (tr + 1.0).sqrt() * 2.0;
+        [0.25 * s, (m[2][1] - m[1][2]) / s, (m[0][2] - m[2][0]) / s, (m[1][0] - m[0][1]) / s]
+    } else if m[0][0] > m[1][1] && m[0][0] > m[2][2] {
+        let s = (1.0 + m[0][0] - m[1][1] - m[2][2]).sqrt() * 2.0;
+        [(m[2][1] - m[1][2]) / s, 0.25 * s, (m[0][1] + m[1][0]) / s, (m[0][2] + m[2][0]) / s]
+    } else if m[1][1] > m[2][2] {
+        let s = (1.0 + m[1][1] - m[0][0] - m[2][2]).sqrt() * 2.0;
+        [(m[0][2] - m[2][0]) / s, (m[0][1] + m[1][0]) / s, 0.25 * s, (m[1][2] + m[2][1]) / s]
+    } else {
+        let s = (1.0 + m[2][2] - m[0][0] - m[1][1]).sqrt() * 2.0;
+        [(m[1][0] - m[0][1]) / s, (m[0][2] + m[2][0]) / s, (m[1][2] + m[2][1]) / s, 0.25 * s]
+    }
+}
+
 /// 축(단위) 둘레 각 a 회전(로드리게스)
 pub fn axis_angle(k: V3, a: f64) -> M3 {
     let k = unit(k);
@@ -286,6 +304,10 @@ impl Robot {
     }
     pub fn body_names(&self) -> Vec<String> {
         self.bodies.iter().map(|b| b.name.clone()).collect()
+    }
+    /// 몸체마다 세계 자세(위치, 사원수 w x y z) — 뷰어가 메쉬를 이 변환 그대로 그림(MuJoCo xpos · xquat 와 같은 값)
+    pub fn body_poses(&self, q: &[f64; 6]) -> Vec<(String, V3, [f64; 4])> {
+        self.bodies_world(q).iter().zip(&self.bodies).map(|(p, b)| (b.name.clone(), p.p, mat_quat(&p.r))).collect()
     }
     /// 몸체 원점들의 세계 위치(뷰어에 팔 그리기: 받침 → 어깨 → … → 집게)
     pub fn body_points(&self, q: &[f64; 6]) -> Vec<(String, V3)> {

@@ -15,9 +15,16 @@ pub struct Perception {
     pub depth_ms: f64,
     /// 책상 점 지도(높이 지도)와 물체별 최근 마스크 점
     pub pmap: crate::pointmap::HeightMap,
-    pub obj_pts: std::collections::HashMap<u32, Vec<([f32; 3], [u8; 3])>>,
+    /// 물체별 원시 점(여러 관측, 1.5 mm 칸 평균)과 모으기 시작한 자리(2 cm 넘게 옮겨지면 비움)
+    pub obj_pts: std::collections::HashMap<u32, (crate::pointmap::ObjPoints, [f64; 2])>,
     pub obj_dirty: std::collections::HashSet<u32>,
     pub pmap_ms: f64,
+    /// 여러 자세 스테레오: 최근 키 사진(카메라가 1.5 cm 넘게 옮길 때마다, 최대 24 장)
+    pub keys: std::collections::VecDeque<crate::mvs::Key>,
+    pub mvs_ms: f64,
+    pub mvs_pts: usize,
+    /// 지금 사진 파일(재생: 미리 계산한 깊이 파일을 찾을 때)
+    pub cur_path: Option<std::path::PathBuf>,
     /// 마스크를 놓는 면의 책상 위 높이(m): 작은 물체 윗면 절반 정도
     pub plane_h: f64,
 }
@@ -170,9 +177,16 @@ impl Perception {
         let mono_src = match self.mono.as_mut() {
             Some(mo) => {
                 let td = Instant::now();
-                let (raw, ow, oh) = mo.run(&rgb, w, h)?;
+                let got = match (&mo.file, &self.cur_path) {
+                    (Some(f), Some(p)) => f.get(p),
+                    (Some(_), None) => None,
+                    (None, _) => Some(mo.run(&rgb, w, h)?),
+                };
                 let desk = |u: usize, v: usize| !ex.contains(u as f64, v as f64) && !dets.iter().any(|d| d.at(u, v));
-                let a = crate::depth::align(&raw, ow, oh, mo.kind, &cam, &intr, &desk, None, mo.gamma);
+                // 깊이가 없는 사진(파일에 없음)은 책상 평면으로
+                let a = got.and_then(|(raw, ow, oh)| crate::depth::align(&raw, ow, oh, mo.kind, &cam, &intr, &desk, None, mo.gamma));
+                // 맞춤 잔차가 큰 장면(책상 상대 오차 중앙값 6 % 넘음)은 깊이를 버림(떠 있는 점 방지)
+                let a = a.filter(|x| x.fit_absrel < 0.06);
                 self.depth_ms = td.elapsed().as_secs_f64() * 1e3;
                 Some(crate::depth::MonoSource { a })
             }
@@ -210,7 +224,8 @@ impl Perception {
                 }
             }
             if keep {
-                if let Some(fp) = memory::geom::footprint(&d.mask, [d.x0, d.y0, d.x1, d.y1], &cam, &intr, depth, self.plane_h) {
+                // 발자국(자리 · 크기 · 외곽선)은 책상 평면 + 높이로(단안 깊이는 물체 점 · 높이에만): 단안 깊이 xy 는 물체를 줄여 보임
+                if let Some(fp) = memory::geom::footprint(&d.mask, [d.x0, d.y0, d.x1, d.y1], &cam, &intr, self.depth.as_ref(), self.plane_h) {
                     if fp.len >= 0.012 && fp.len <= 0.30 && fp.wid >= 0.004 {
                         let partial = d.x0 <= 3 || d.y0 <= 3 || d.x1 + 3 >= w || d.y1 + 3 >= h;
                         kept.push((k, fp, partial));
@@ -302,15 +317,47 @@ impl Perception {
             let tp = Instant::now();
             let skip = |u: usize, v: usize| ex.contains(u as f64, v as f64);
             self.pmap.integrate(&rgb, w, h, &cam, &intr, depth, &skip);
+            // 여러 자세 스테레오: 새 키 사진이면 이웃 둘과 높이 평면 훑기 → 실제 높이 점
+            if self.keys.back().is_none_or(|k| kin::norm(kin::sub(k.cam.p, cam.p)) > 0.015) {
+                let tm = Instant::now();
+                let key = crate::mvs::Key::new(&rgb, w, h, cam, intr);
+                let nb = crate::mvs::pick_neighbors(&key, self.keys.make_contiguous());
+                let pts = crate::mvs::sweep(&key, &nb, 2, &skip);
+                self.mvs_pts = pts.len();
+                self.pmap.add_points(&pts);
+                self.keys.push_back(key);
+                while self.keys.len() > 24 {
+                    self.keys.pop_front();
+                }
+                self.mvs_ms = tm.elapsed().as_secs_f64() * 1e3;
+            }
             for (j, id) in report.matched.iter().enumerate() {
                 let (Some(id), Some((k, _, partial))) = (id, kept.get(j)) else { continue };
                 if *partial {
                     continue;
                 }
                 let pts = crate::pointmap::mask_points(&rgb, w, &dets[*k], &cam, &intr, depth, self.plane_h);
-                if pts.len() > 20 {
-                    self.obj_pts.insert(*id, pts);
+                let Some(o) = mem.objects.iter_mut().find(|o| o.id == *id) else { continue };
+                if pts.len() > 20 && o.state != memory::State::Held {
+                    let e = self.obj_pts.entry(*id).or_insert_with(|| (Default::default(), [o.pos[0], o.pos[1]]));
+                    if ((e.1[0] - o.pos[0]).powi(2) + (e.1[1] - o.pos[1]).powi(2)).sqrt() > 0.02 {
+                        e.0.clear();
+                        e.1 = [o.pos[0], o.pos[1]];
+                    }
+                    e.0.add(&pts);
                     self.obj_dirty.insert(*id);
+                    // 모은 점에서: 잡기 후보(접촉점 · 폭 · 점수), 단안 깊이면 높이(윗면 95 % 높이)
+                    let xyz = e.0.xyz();
+                    o.grasps3 = memory::geom::grasps_from_points(&xyz, memory::store::MAX_OPEN - 0.015);
+                    if self.mono.is_some() && xyz.len() >= 30 {
+                        let mut zs: Vec<f64> = xyz.iter().map(|q| q[2]).collect();
+                        zs.sort_by(|a, b| a.total_cmp(b));
+                        let hz = zs[(zs.len() as f64 * 0.95) as usize] - kin::DESK_Z;
+                        if (0.002..0.15).contains(&hz) {
+                            o.size[2] = hz;
+                            o.pos[2] = kin::DESK_Z + hz / 2.0;
+                        }
+                    }
                 }
             }
             self.pmap_ms = tp.elapsed().as_secs_f64() * 1e3;

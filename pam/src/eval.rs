@@ -21,6 +21,8 @@ pub struct Snap {
     pub axis_deg: f64,
     /// 모양에서 구한 1 위 잡기의 물체 폭(mm, 정답 27)
     pub grasp_width_mm: f64,
+    /// 두 접촉점과 정답 접촉점(중심 ± 짧은 축 × 13.5 mm)의 평균 거리(mm, xy)
+    pub contact_mm: f64,
     pub en_id: Option<u32>,
     pub en_cm: f64,
     pub en_reason: String,
@@ -67,6 +69,22 @@ fn snap(m: &Memory, gt: [f64; 2], short: [f64; 2], t: f64, enc: memory::query::E
         s.nearest_id = Some(o.id);
         s.nearest_cm = d2([o.pos[0], o.pos[1]], gt) * 100.0;
         s.nearest_name = o.name.clone();
+        let g = memory::store::grasp(o);
+        let gc = [g["center"][0].as_f64().unwrap_or(0.0), g["center"][1].as_f64().unwrap_or(0.0)];
+        s.grasp_cm = d2(gc, gt) * 100.0;
+        let ax = [g["closing_axis"][0].as_f64().unwrap_or(0.0), g["closing_axis"][1].as_f64().unwrap_or(1.0)];
+        s.axis_deg = (ax[0] * short[0] + ax[1] * short[1]).abs().min(1.0).acos().to_degrees();
+        s.grasp_width_mm = g["object_width_m"].as_f64().unwrap_or(f64::NAN) * 1000.0;
+        s.contact_mm = match g["contacts"].as_array() {
+            Some(c) if c.len() == 2 => {
+                let p = |k: usize| [c[k][0].as_f64().unwrap_or(0.0), c[k][1].as_f64().unwrap_or(0.0)];
+                let (g1, g2) = ([gt[0] + short[0] * 0.0135, gt[1] + short[1] * 0.0135], [gt[0] - short[0] * 0.0135, gt[1] - short[1] * 0.0135]);
+                let a = (d2(p(0), g1) + d2(p(1), g2)) / 2.0;
+                let b = (d2(p(0), g2) + d2(p(1), g1)) / 2.0;
+                a.min(b) * 1000.0
+            }
+            _ => f64::NAN,
+        };
     }
     let q = |text: &str| -> Option<(u32, f64, String, Value)> {
         let r = memory::query::query(m, text, t, enc, qv, 3, 0.0, true);
@@ -77,14 +95,7 @@ fn snap(m: &Memory, gt: [f64; 2], short: [f64; 2], t: f64, enc: memory::query::E
         s.en_id = Some(id);
         s.en_cm = cm;
         s.en_reason = why;
-        // 집기 목표: 질의 답의 grasp(objects.json 과 같은 계산)만으로
-        let g = &c["grasp"];
-        let gc = [g["center"][0].as_f64().unwrap_or(0.0), g["center"][1].as_f64().unwrap_or(0.0)];
-        s.grasp_cm = d2(gc, gt) * 100.0;
-        let ax = [g["closing_axis"][0].as_f64().unwrap_or(0.0), g["closing_axis"][1].as_f64().unwrap_or(1.0)];
-        let dot = (ax[0] * short[0] + ax[1] * short[1]).abs().min(1.0);
-        s.axis_deg = dot.acos().to_degrees();
-        s.grasp_width_mm = g["object_width_m"].as_f64().unwrap_or(f64::NAN) * 1000.0;
+        let _ = &c;
     }
     if let Some((id, cm, _, _)) = q("지우개") {
         s.ko_id = Some(id);
@@ -229,7 +240,7 @@ impl Eval {
             "query_ms_median": med(self.query_ms.clone()),
             "episodes": self.eps.len(),
             "location_err_cm": {"query_en_median": med(en.clone()), "query_en_within_2cm": within(&en, 2.0), "query_ko_median": med(ko.clone()), "query_ko_within_2cm": within(&ko, 2.0), "nearest_median": med(near.clone()), "nearest_within_2cm": within(&near, 2.0)},
-            "grasp_from_metadata": {"object_width_mm_median": med(pre.iter().map(|s| s.grasp_width_mm).filter(|x| x.is_finite()).collect()), "width_within_5mm_of_27": pre.iter().filter(|s| (s.grasp_width_mm - 27.0).abs() <= 5.0).count(), "center_err_cm_median": med(grasp.clone()), "center_within_1_5cm": within(&grasp, 1.5), "axis_err_deg_median": med(axis.clone()), "axis_within_15deg": within(&axis, 15.0)},
+            "grasp_from_metadata": {"contact_err_mm_median": med(pre.iter().filter(|s| s.nearest_cm < 2.0).map(|s| s.contact_mm).filter(|x| x.is_finite()).collect()), "object_width_mm_median": med(pre.iter().map(|s| s.grasp_width_mm).filter(|x| x.is_finite()).collect()), "width_within_5mm_of_27": pre.iter().filter(|s| (s.grasp_width_mm - 27.0).abs() <= 5.0).count(), "center_err_cm_median": med(grasp.clone()), "center_within_1_5cm": within(&grasp, 1.5), "axis_err_deg_median": med(axis.clone()), "axis_within_15deg": within(&axis, 15.0)},
             "reid": {"merges_resolved": self.alias.len(), "episodes_with_eraser_object": ids.len(), "distinct_ids": cnt.len(), "modal_id_share": if ids.is_empty() { 0.0 } else { modal as f64 / ids.len() as f64 }, "query_top_distinct_ids": cnt2.len()},
             "moved_update": {"moved_episodes": moved.0, "query_updated_within_2cm": moved.1, "nearest_updated_within_2cm": moved.2, "stale_err_cm_median": med(stale)},
             "pose_stationary": {"spread_cm_median": med(spreads), "bias_cm_median": med(biases)},
@@ -406,7 +417,10 @@ pub fn depthcmp(per: &mut Perception, root: &std::path::Path, robot: &kin::Robot
             c_err[0].push(d2([fp.ctr[0], fp.ctr[1]], gt) * 100.0);
             for (k, mo) in monos.iter_mut().enumerate() {
                 let t0 = std::time::Instant::now();
-                let (raw, ow, oh) = mo.run(&rgb, w, h).unwrap();
+                let (raw, ow, oh) = match &mo.file {
+                    Some(f) => match f.get(&p) { Some(x) => x, None => continue },
+                    None => mo.run(&rgb, w, h).unwrap(),
+                };
                 let mut ho = vec![];
                 let Some(al) = align(&raw, ow, oh, mo.kind, &cam, &intr, &desk, Some(&mut ho), mo.gamma) else { continue };
                 ms[k + 1].push(t0.elapsed().as_secs_f64() * 1e3);

@@ -195,6 +195,8 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
+// PAM: 책상 크기에서는 이름표를 물체 바로 위(1 cm)에
+const LBL_UP = () => (view && view.robot === "so101") ? 0.01 : 0.08;
 const STATE_COL = { seen:0x2ea043, moved:0xf58c14, held:0x286ee6, gone:0x8c8c8c, occluded:0x8a63d2 };
 const EDGE_COL = { place:0x5a5a5a, door:0xe67814, agent:0x286ee6, inter:0x969696, near:0x9aa3ad, on:0xe0a020 };
 
@@ -1003,7 +1005,7 @@ function drawObjects() {  invalidate();
   disposeGroup(gObjs);
   gObjs.visible = true;
   if (view && view.scene_points && opt("c_scene")) {   // whole-scene 3D map points (walls, desks, floor)
-    const sp = view.scene_points, mat = () => pointMat({ size:(sp.voxel || 0.02) * opt("n_ssize"), vertexColors:true, square:true, opacity:opt("n_sop") });
+    const sp = view.scene_points, mat = () => pointMat({ size:(sp.voxel || 0.02) * opt("n_ssize"), vertexColors:true, square:view.robot !== "so101", opacity:opt("n_sop") });   // PAM: 둥근 점(표면 점)
     if (sp.octree) {   // octree map: the level-of-detail pass (octUpdate) picks and fetches nodes every frame (node list: binary stream, else octree.json)
       if (!DELTA) loadOctree(sp.octree);
     } else if (sp.chunks != null) {   // chunked map: only chunks not yet fetched are downloaded and appended to gScene (not rebuilt here)
@@ -1262,12 +1264,12 @@ function updateLabels() {
     };
     for (const id of new Set([selected, hoverId])) {   // hovered / selected object: one pill with the state dot
       const o = id != null && objs.get(id); if (!o) continue;
-      put("h" + o.id, `${o.name} · ${o.state}`, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + 0.08], "obj hot");
+      put("h" + o.id, `${o.name} · ${o.state}`, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + LBL_UP()], "obj hot");
       const e = labelEls.get("h" + o.id); if (e) e.style.setProperty("--c", "#" + new THREE.Color(STATE_COL[o.state] ?? 0xc83cc8).getHexString());
     }
     for (const h of find.hits) {   // search matches: name and score
       const o = objs.get(h.id); if (!o || o.id === selected || o.id === hoverId) continue;
-      put("f" + o.id, `${o.name} · ${Math.round(h.score * 100)}%`, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + 0.08], "obj find");
+      put("f" + o.id, `${o.name} · ${Math.round(h.score * 100)}%`, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + LBL_UP()], "obj find");
       const e = labelEls.get("f" + o.id); if (e) e.style.setProperty("--c", "#4ade80");
     }
     if (opt("g_on") && opt("g_rooms")) for (const r of view.rooms || []) put("r" + r.id, (r.name || ("room " + r.id)) + (r.objects ? ` · ${r.objects.length} objects` : ""), [r.centroid[0], r.centroid[1], zOf("room") + 0.6], "room");
@@ -1281,7 +1283,7 @@ function updateLabels() {
     let olist = view.objects.filter(o => objVisible(o) && !o.structural && o.id !== selected && o.id !== hoverId && !find.ids.has(o.id) && (nMax <= 0 || o.state !== "gone"));
     if (nMax > 0) olist = olist.sort((a, b) => b.extent[0] * b.extent[1] * b.extent[2] - a.extent[0] * a.extent[1] * a.extent[2]).filter((o, i, l) => l.findIndex(q => q.name === o.name) === i).slice(0, nMax);   // one label per name, the largest
     if (opt("c_olabels")) for (const o of olist) {
-      put("o" + o.id, nMax > 0 ? o.name : `${o.name}#${o.id}`, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + 0.1], "obj", true);
+      put("o" + o.id, nMax > 0 ? o.name : `${o.name}#${o.id}`, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + LBL_UP() * 1.2], "obj", true);
       const e = labelEls.get("o" + o.id); if (e) e.style.setProperty("--c", "#" + new THREE.Color(STATE_COL[o.state] ?? 0xc83cc8).getHexString());
     }
   }
@@ -2314,7 +2316,29 @@ startLive().then(live => { if (!live) { $("boot").classList.add("gone"); if (QS.
   lights[0].intensity = 0.55; lights[1].intensity = 0.5;   // 팔 모델(회색 재질)이 하얗게 날아가지 않게
   const desk = new THREE.Mesh(new THREE.PlaneGeometry(0.62, 0.70), new THREE.MeshBasicMaterial({ color:0x1c2230, transparent:true, opacity:0.9 }));
   desk.position.set(0.18, 0, -0.0155); grp.add(desk);
-  const dg = new THREE.GridHelper(0.6, 12, 0x2c3446, 0x252c3b); dg.rotation.x = Math.PI / 2; dg.position.set(0.18, 0, -0.0150); grp.add(dg);
+  // 책상 눈금: 1 cm(옅게) · 10 cm(진하게) — 크기 확인용 자
+  const dg1 = new THREE.GridHelper(0.6, 60, 0x232a38, 0x232a38); dg1.rotation.x = Math.PI / 2; dg1.position.set(0.2, 0, -0.0151); grp.add(dg1);
+  const dg = new THREE.GridHelper(0.6, 6, 0x3a4458, 0x3a4458); dg.rotation.x = Math.PI / 2; dg.position.set(0.2, 0, -0.0150); grp.add(dg);
+  // 선택한 물체의 잡기 후보: 두 턱 패드(유령 집게, 1 위 진하게) + 접근 화살표
+  const gGrasp = new THREE.Group(); grp.add(gGrasp);
+  async function showGrasps(id) {
+    gGrasp.clear(); invalidate(); if (id == null) return;
+    try {
+      const o = await (await fetch("/api/object/" + id)).json();
+      (o.grasp_candidates || []).slice(0, 3).forEach((g, i) => {
+        if (!g.contacts) return;
+        const col = i === 0 ? 0xffd34d : 0x8fa3c8, op = i === 0 ? 0.9 : 0.35;
+        for (const c of g.contacts) {
+          const pad = new THREE.Mesh(new THREE.BoxGeometry(0.004, 0.018, 0.02), new THREE.MeshBasicMaterial({ color:col, transparent:true, opacity:op }));
+          pad.position.set(c[0] + (c === g.contacts[0] ? -0.002 : 0.002) * Math.cos(g.closing_yaw), c[1] + (c === g.contacts[0] ? -0.002 : 0.002) * Math.sin(g.closing_yaw), c[2] + 0.004);
+          pad.rotation.z = g.closing_yaw; gGrasp.add(pad);
+        }
+        const a = new THREE.Vector3(...g.approach), top = new THREE.Vector3(...g.center).addScaledVector(a, -0.06);
+        gGrasp.add(new THREE.ArrowHelper(a, top, 0.05, col, 0.012, 0.007));
+      });
+      invalidate();
+    } catch (e) {}
+  }
   const COL = { seen:0xf2f4f8, occluded:0xb9c2d6, gone:0x6b7385, held:0x6aa8ff };
   const unit = new THREE.BoxGeometry(1, 1, 1), edges = new THREE.EdgesGeometry(unit);
   const boxes = new Map();
@@ -2346,7 +2370,7 @@ startLive().then(live => { if (!live) { $("boot").classList.add("gone"); if (QS.
       b.state = o.state;
       b.sel = (o.id === pickId);
     }
-    if (!viewSet) { viewSet = true; setTimeout(homeView, 300); }
+    if (!viewSet) { viewSet = true; if (!QS.get("cam")) setTimeout(homeView, 300); else setTimeout(camFromQuery, 300); }
     for (const [id, b] of boxes) if (!seen.has(id)) { grp.remove(b.g); boxes.delete(id); }
   }
   function step() {
@@ -2390,8 +2414,8 @@ startLive().then(live => { if (!live) { $("boot").classList.add("gone"); if (QS.
     let html = "";
     if (hit) {
       const id = [...boxes.entries()].find(([, b]) => b.m === hit.object)[0], o = view.objects.find(x => x.id === id); pickId = id;
-      for (const [k, b] of boxes) b.sel = k === id; invalidate();
-      html = `<b>O${o.id} ${o.name}</b><br>위치 ${(o.pos[0] * 100).toFixed(1)}, ${(o.pos[1] * 100).toFixed(1)} cm · ${Math.round((o.yaw || 0) * 57.3)}°<br>크기 ${(o.size || o.extent).slice(0, 2).map(v => Math.round(v * 1000)).join("×")} mm · 확신도 ${(o.score ?? 0).toFixed(2)} · ${o.state}` +
+      for (const [k, b] of boxes) b.sel = k === id; invalidate(); showGrasps(id);
+      html = `<b>O${o.id} ${o.name}</b> <span style="opacity:.7">(노랑 = 잡기 1 위: 두 턱 · 접근)</span><br>위치 ${(o.pos[0] * 100).toFixed(1)}, ${(o.pos[1] * 100).toFixed(1)} cm · ${Math.round((o.yaw || 0) * 57.3)}°<br>크기 ${(o.size || o.extent).slice(0, 2).map(v => Math.round(v * 1000)).join("×")} mm · 확신도 ${(o.score ?? 0).toFixed(2)} · ${o.state}` +
         `<br><button id="t_pick">집기 요청</button><button id="t_x">닫기</button>`;
     } else {
       const p = new THREE.Vector3(); if (!ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 0, 1), 0.015), p)) return;
@@ -2411,7 +2435,24 @@ startLive().then(live => { if (!live) { $("boot").classList.add("gone"); if (QS.
     trailPts.push(p); if (trailPts.length > 90) trailPts.shift(); trailGeo.setAttribute("position", new THREE.Float32BufferAttribute(trailPts.flat(), 3)); trailGeo.computeBoundingSphere(); invalidate(); }
   let lastStamp = null;
   setInterval(() => { if (view && view.stamp !== lastStamp) { lastStamp = view.stamp; sync(); } }, 100);
-  async function arm() { try { const j = await (await fetch("/api/arm")).json(); if (j.joints && window.setJoints) window.setJoints(j.joints);
+  // 팔: 서버 FK(MuJoCo 와 일치 검증)가 낸 몸체별 세계 자세를 그대로 — 링크마다 로봇 그룹에 바로 붙이고 위치 · 사원수를 넣음
+  let flat = false;
+  function placeLinks(links) {
+    if (!robotModel || !robotGrp) return false;
+    if (!flat) {
+      // 링크를 하나씩 로봇 그룹 바로 밑으로(이미 옮긴 링크 밑에 있는 링크도 로봇 그룹 전체에서 찾음)
+      if (!robotModel.root.parent) robotGrp.add(robotModel.root);
+      for (const l of links) { const g = robotGrp.getObjectByName(l.name); if (g && g.parent !== robotGrp) robotGrp.attach(g); }
+      flat = true;
+    }
+    for (const l of links) {
+      const g = robotGrp.getObjectByName(l.name); if (!g || g.parent !== robotGrp) continue;
+      g.position.set(...l.p); g.quaternion.set(l.q[1], l.q[2], l.q[3], l.q[0]);
+    }
+    invalidate(); return true;
+  }
+  async function arm() { try { const j = await (await fetch("/api/arm" + (QS.get("ticks") ? "?ticks=" + QS.get("ticks") : ""))).json();
+    if (!(j.links && placeLinks(j.links)) && j.joints && window.setJoints) window.setJoints(j.joints);
     if (j.tcp) { tcp = j.tcp; pushTrail(j.tcp); if (follow) { controls.target.lerp(new THREE.Vector3(...tcp), 0.3); controls.update(); invalidate(); } }
     if (j.status) bar.textContent = `팔: ${j.status} · 집게 ${Math.round((j.grip || 0) * 100)}%` + (j.skill ? ` · 스킬: ${j.skill}` : ""); } catch (e) {} }
   setInterval(arm, 66);

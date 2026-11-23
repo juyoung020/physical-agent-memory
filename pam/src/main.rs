@@ -9,6 +9,7 @@
 
 mod depth;
 mod eval;
+mod mvs;
 mod pipe;
 mod pointmap;
 mod source;
@@ -85,7 +86,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Args {
         depth: "plane".into(),
         realtime: false,
         repeat: 1,
-        depth_gamma: Some(1.0),
+        depth_gamma: None,
     };
     while let Some(k) = it.next() {
         let mut v = || it.next().unwrap_or_else(|| panic!("{k}: 값이 없음"));
@@ -141,6 +142,7 @@ pub struct App {
     /// 점 지도 PLY 판: (점 지도 판, 점 수), 물체별 (판, 점 수)
     pub pts: viewer::Pts,
     pub pts_written: Option<Instant>,
+    pub scene_written: Option<Instant>,
 }
 
 pub struct Last {
@@ -203,6 +205,12 @@ fn load_models(a: &Args) -> (pipe::Perception, Option<Arc<vision::text::TextEnc>
     let qv: Vec<(String, Arc<Vec<f32>>)> = vocab.names.iter().cloned().zip(vocab.vecs.iter().cloned()).collect();
     let mono = match a.depth.as_str() {
         "plane" => None,
+        "da3file" => {
+            // 재생 검증용: 미리 계산한 DA3 Metric-L(손목 사진 7,196 장), FK 평면 × 비^0.27
+            let mut mo = depth::Mono::new(&home("~/skillarm/vla/data/osd_real/teach/da3.dl"), depth::Kind::Depth, 1).unwrap_or_else(|e| panic!("{e}"));
+            mo.gamma = a.depth_gamma;
+            Some(mo)
+        }
         m => {
             let mut mo = depth::Mono::new(&a.models.join(format!("depth/{m}.onnx")), if m.starts_with("metric3d") { depth::Kind::Depth } else { depth::Kind::Disparity }, a.threads)
                 .unwrap_or_else(|e| panic!("{e}"));
@@ -212,7 +220,7 @@ fn load_models(a: &Args) -> (pipe::Perception, Option<Arc<vision::text::TextEnc>
     };
     let per = pipe::Perception {
         seg, emb, vocab, depth: Box::new(kin::DeskPlane { desk_z: kin::DESK_Z }), mono, depth_ms: 0.0, plane_h: 0.006,
-        pmap: Default::default(), obj_pts: Default::default(), obj_dirty: Default::default(), pmap_ms: 0.0,
+        pmap: Default::default(), obj_pts: Default::default(), obj_dirty: Default::default(), pmap_ms: 0.0, cur_path: None, keys: Default::default(), mvs_ms: 0.0, mvs_pts: 0,
     };
     (per, text, qv)
 }
@@ -287,10 +295,14 @@ fn main() {
             let a = parse(rest[1..].iter().cloned());
             let (mut per, _, _) = load_models(&a);
             let mut models = vec![];
-            for (p, k) in [("da2-small", depth::Kind::Disparity), ("da2-base", depth::Kind::Disparity), ("metric3d-vit-small", depth::Kind::Depth)] {
-                for g in [None, Some(0.27), Some(1.0)] {
+            for (p, k) in [("da2-small", depth::Kind::Disparity), ("da2-base", depth::Kind::Disparity)] {
+                for g in [Some(1.0)] {
                     models.push((format!("~/pam/models/depth/{p}.onnx"), k, g));
                 }
+            }
+            // 미리 계산한 DA3 Metric-L(다른 에이전트가 손목 사진 7,196 장에 돌린 것)
+            for g in [None, Some(0.27), Some(0.5)] {
+                models.push(("~/skillarm/vla/data/osd_real/teach/da3.dl".to_string(), depth::Kind::Depth, g));
             }
             eval::depthcmp(&mut per, &dir, &load_robot(), &models, a.lag);
         }
@@ -330,10 +342,12 @@ fn run(a: Args) {
     let (mut per, text, qv) = load_models(&a);
     let mut mem = Memory::new(robot, Params::default());
     std::fs::create_dir_all(&a.mem).unwrap();
+    let np = per.pmap.load_ply(&a.mem.join("scene_points.ply"));
+    per.pmap.changed = np > 0;
     let n = memory::store::load(&mut mem, &a.mem).unwrap_or_else(|e| panic!("{e}"));
     eprintln!("memory {}: 물체 {n} 개를 읽음, 다음 번호 {}", a.mem.display(), mem.next_id);
     let have: HashSet<u32> = mem.objects.iter().map(|o| o.id).filter(|id| a.mem.join(format!("crops/O{id}.jpg")).exists()).collect();
-    let app = Arc::new(Mutex::new(App { mem, dir: a.mem.clone(), objects_cache: Value::Null, cache_t: 0.0, last: None, stats: Stats::default(), crops: vec![], arm_hist: Default::default(), skill: None, view_sig: 0, pts: Default::default(), pts_written: None }));
+    let app = Arc::new(Mutex::new(App { mem, dir: a.mem.clone(), objects_cache: Value::Null, cache_t: 0.0, last: None, stats: Stats::default(), crops: vec![], arm_hist: Default::default(), skill: None, view_sig: 0, pts: Default::default(), pts_written: None, scene_written: None }));
     {
         let mut g = app.lock().unwrap();
         let t = source::now();
@@ -404,6 +418,7 @@ fn run(a: Args) {
                 e.before_frame(it, &g.mem, t, &enc_fn, &qv);
             }
             let moving = it.speed > a.speed_gate;
+            per.cur_path = Some(it.jpg.clone());
             let mut g = app.lock().unwrap();
             let app_ref = &mut *g;
             let out = per.process_gated(&mut app_ref.mem, &jpg, &it.state, t, &excl, &mut have_crop, &mut app_ref.crops, moving);
@@ -533,9 +548,9 @@ fn run(a: Args) {
     }
 }
 
-/// 점 지도 · 물체 점 PLY 를 바뀐 것만, 1 초에 한 번까지(원자적 교체)
+/// 점 지도 · 물체 점 PLY 를 바뀐 것만, 0.3 초에 한 번까지(원자적 교체)
 fn write_points(per: &mut pipe::Perception, app: &mut App) {
-    if app.pts_written.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+    if app.pts_written.is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
         return;
     }
     let dir = app.dir.clone();
@@ -544,13 +559,17 @@ fn write_points(per: &mut pipe::Perception, app: &mut App) {
         let tmp = p.with_extension("ply.tmp");
         std::fs::write(&tmp, b).and_then(|_| std::fs::rename(&tmp, p))
     };
-    if per.pmap.changed && w(&dir.join("scene_points.ply"), &per.pmap.ply()).is_ok() {
+    // 장면 점은 크므로 1 초에 한 번, 물체 점은 0.3 초에 한 번
+    let scene_due = app.scene_written.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+    if scene_due && per.pmap.changed && w(&dir.join("scene_points.ply"), &per.pmap.ply()).is_ok() {
+        app.scene_written = Some(Instant::now());
         per.pmap.changed = false;
         app.pts.scene = (app.pts.scene.0 + 1, per.pmap.len());
     }
     for id in per.obj_dirty.drain() {
-        if let Some(p) = per.obj_pts.get(&id) {
-            if w(&dir.join(format!("objects/O{id}_points.ply")), &common::img::ply(p)).is_ok() {
+        if let Some((op, _)) = per.obj_pts.get(&id) {
+            let p = op.points();
+            if w(&dir.join(format!("objects/O{id}_points.ply")), &common::img::ply(&p)).is_ok() {
                 let e = app.pts.objs.entry(id).or_insert((0, 0));
                 *e = (e.0 + 1, p.len());
             }
@@ -593,9 +612,9 @@ fn arm_status(hist: &[(f64, kin::V3, f64)], held: bool) -> (&'static str, f64, f
         "쥠"
     } else if dg < -0.3 {
         "집는 중"
-    } else if v < 0.01 {
+    } else if v < 0.015 {
         "정지"
-    } else if vz < -0.02 {
+    } else if vz < -0.03 {
         "내려가는 중"
     } else if vz > 0.02 {
         "올라가는 중"
@@ -749,7 +768,9 @@ fn server_handler(
             "/api/arm" => {
                 // 지금 팔 자세(FK 몸체 원점들) — 뷰어가 책상 지도에 팔을 그림
                 let g = app.lock().unwrap();
-                let st = live.as_ref().and_then(|l| l.state_at(source::now())).map(|t| {
+                // ?ticks=t0,…,t5: 그 자세로(확인용: MuJoCo 렌더와 나란히 비교)
+                let forced: Option<Vec<f64>> = req.arg("ticks").map(|t| t.split(',').filter_map(|x| x.parse().ok()).collect()).filter(|v: &Vec<f64>| v.len() == 6);
+                let st = forced.or_else(|| live.as_ref().and_then(|l| l.state_at(source::now()))).map(|t| {
                     let q = kin::ticks_to_rad(&t);
                     [q[0], q[1], q[2], q[3], q[4], kin::grip_norm_from_ticks(t[5])]
                 }).or(g.last.as_ref().map(|l| l.state));
@@ -776,7 +797,8 @@ fn server_handler(
                         };
                         let (status, speed, _) = arm_status(&hist, held);
                         let skill = g.skill.as_ref().filter(|s| source::now() - s.1 < 600.0).map(|s| s.0.clone());
-                        srv::Response::json(&json!({"status": status, "tcp_speed": r3(speed), "skill": skill, "joints": {"shoulder_pan": q[0], "shoulder_lift": q[1], "elbow_flex": q[2], "wrist_flex": q[3], "wrist_roll": q[4], "gripper": q[5]}, "bodies": pts, "tcp": [r3(tcp.p[0]), r3(tcp.p[1]), r3(tcp.p[2])], "cam": [r3(cam.p[0]), r3(cam.p[1]), r3(cam.p[2])], "grip": s[5]}))
+                        let links: Vec<Value> = g.mem.robot.body_poses(&q).into_iter().map(|(n, p, r)| json!({"name": n, "p": p, "q": r})).collect();
+                        srv::Response::json(&json!({"links": links, "status": status, "tcp_speed": r3(speed), "skill": skill, "joints": {"shoulder_pan": q[0], "shoulder_lift": q[1], "elbow_flex": q[2], "wrist_flex": q[3], "wrist_roll": q[4], "gripper": q[5]}, "bodies": pts, "tcp": [r3(tcp.p[0]), r3(tcp.p[1]), r3(tcp.p[2])], "cam": [r3(cam.p[0]), r3(cam.p[1]), r3(cam.p[2])], "grip": s[5]}))
                     }
                     None => srv::Response::json(&json!({"bodies": []})),
                 }

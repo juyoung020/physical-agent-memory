@@ -12,8 +12,64 @@ pub enum Kind {
     Depth,
 }
 
+/// 미리 계산한 DA3 Metric-L 깊이(`da3.dl`, ObjectSAM depth/tools/da3_label: "DA3L0001", u32 개수, 사진마다
+/// u32 이름 길이 · 이름 · u16 h · u16 w · fp16 깊이[h·w] · u8 하늘[h·w], 지도는 사진 전체를 늘려 덮음). 재생 검증용
+pub struct Da3File {
+    file: std::sync::Mutex<std::fs::File>,
+    index: std::collections::HashMap<String, (u64, usize, usize)>,
+}
+impl Da3File {
+    pub fn open(p: &Path) -> Result<Da3File, String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let mut head = [0u8; 12];
+        f.read_exact(&mut head).map_err(|e| e.to_string())?;
+        if &head[..8] != b"DA3L0001" {
+            return Err(format!("{}: not DA3L0001", p.display()));
+        }
+        let n = u32::from_le_bytes([head[8], head[9], head[10], head[11]]) as usize;
+        let mut index = std::collections::HashMap::new();
+        let mut pos = 12u64;
+        for _ in 0..n {
+            let mut b4 = [0u8; 4];
+            f.read_exact(&mut b4).map_err(|e| e.to_string())?;
+            let nl = u32::from_le_bytes(b4) as usize;
+            let mut name = vec![0u8; nl];
+            f.read_exact(&mut name).map_err(|e| e.to_string())?;
+            let mut hw = [0u8; 4];
+            f.read_exact(&mut hw).map_err(|e| e.to_string())?;
+            let (h, w) = (u16::from_le_bytes([hw[0], hw[1]]) as usize, u16::from_le_bytes([hw[2], hw[3]]) as usize);
+            pos += 4 + nl as u64 + 4;
+            index.insert(String::from_utf8_lossy(&name).into_owned(), (pos, h, w));
+            pos += (h * w * 3) as u64;
+            f.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
+        }
+        Ok(Da3File { file: std::sync::Mutex::new(f), index })
+    }
+    /// 그 사진의 깊이 지도(f32, w × h)
+    pub fn get(&self, path: &Path) -> Option<(Vec<f32>, usize, usize)> {
+        use std::io::{Read, Seek, SeekFrom};
+        let &(off, h, w) = self.index.get(path.to_str()?)?;
+        if h == 0 || w == 0 {
+            return None;
+        }
+        let mut b = vec![0u8; h * w * 2];
+        let mut f = self.file.lock().unwrap();
+        f.seek(SeekFrom::Start(off)).ok()?;
+        f.read_exact(&mut b).ok()?;
+        Some((b.chunks_exact(2).map(|c| f16(u16::from_le_bytes([c[0], c[1]]))).collect(), w, h))
+    }
+}
+fn f16(h: u16) -> f32 {
+    let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as u32, (h & 0x3ff) as u32);
+    let v = if e == 0 { (m as f32) * 2f32.powi(-24) } else if e == 31 { f32::INFINITY } else { f32::from_bits(((e + 112) << 23) | (m << 13)) };
+    if s == 1 { -v } else { v }
+}
+
 pub struct Mono {
-    sess: ort::session::Session,
+    /// 미리 계산한 깊이 파일(있으면 모델 대신)
+    pub file: Option<Da3File>,
+    sess: Option<ort::session::Session>,
     pub kind: Kind,
     pub name: String,
     /// 비 보정 지수: Some(γ) 면 깊이 = FK 책상 평면 깊이 × (모델 깊이 / 모델 자체 책상 평면 깊이)^γ (책상 화소는 FK 그대로)
@@ -25,8 +81,12 @@ pub struct Mono {
 
 impl Mono {
     pub fn new(path: &Path, kind: Kind, threads: usize) -> Result<Mono, String> {
+        if path.extension().is_some_and(|e| e == "dl") {
+            return Ok(Mono { file: Some(Da3File::open(path)?), sess: None, kind: Kind::Depth, gamma: Some(0.27), name: "da3-metric-large(file)".into(), mw: 0, mh: 0, buf: vec![] });
+        }
         Ok(Mono {
-            sess: vision::session(path, threads)?,
+            file: None,
+            sess: Some(vision::session(path, threads)?),
             kind,
             gamma: None,
             name: path.file_stem().unwrap().to_string_lossy().into_owned(),
@@ -54,7 +114,7 @@ impl Mono {
             }
         }
         let t = ort::value::TensorRef::from_array_view(([1usize, 3, mh, mw], &self.buf[..])).map_err(|e| e.to_string())?;
-        let out = self.sess.run(ort::inputs![t]).map_err(|e| e.to_string())?;
+        let out = self.sess.as_mut().ok_or("no session")?.run(ort::inputs![t]).map_err(|e| e.to_string())?;
         let (s, v) = out["predicted_depth"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
         let (oh, ow) = (s[s.len() - 2] as usize, s[s.len() - 1] as usize);
         Ok((v.to_vec(), ow, oh))
@@ -62,13 +122,13 @@ impl Mono {
 }
 
 /// 책상에 맞춘 깊이 지도(화면 w×h, 광축 거리 m)와 맞춤 정보
-#[allow(dead_code)]
 pub struct Aligned {
     pub z: Vec<f32>,
     pub w: usize,
     pub h: usize,
     /// 맞춤에 쓴 책상 화소의 상대 오차 중앙값(신뢰도)
     pub fit_absrel: f64,
+    #[allow(dead_code)]
     pub n_fit: usize,
 }
 
