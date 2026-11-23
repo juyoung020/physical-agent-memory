@@ -42,6 +42,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Live input from skillarm shared memory (`/dev/shm/skillarm_state`, `skillarm_frames`) when it is running, sockets otherwise.
 - Query synonyms (`vocab/synonyms.txt`) and typical sizes per name (`vocab/sizes.txt`); a query with no candidate says so and adds the word to the detector prompts.
 - `--no-seg` (map only) and per-prompt SAM 3 thresholds (`name @0.5`); a keyframe as soon as the arm stops.
+- Real arm execution of confirmed plans (`pam/src/arm.rs`, off unless `--arm-exec` and `[execute] enabled`), with a dry run at `/api/arm/dry`, contact stop, grasp check, servo thermal guard and the hottest servo temperature in the viewer.
 - CUDA watchdog: a broken device context ends the server with code 75 and `tools/serve.sh` starts it again.
 - pam-infer core v2.3–v2.5: depth input and face labels for `pam_object_mesh`, streaming depth `pam_depth_step` / `pam_depth_config`, FA2 attention and cp.async GEMM in core ops.
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).

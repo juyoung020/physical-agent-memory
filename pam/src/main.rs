@@ -7,6 +7,7 @@
 //! pam lagscan <데모 묶음 폴더>                 카메라 지연(0–0.4 s)별 정지 지우개 위치 퍼짐
 //! ```
 
+mod arm;
 mod depth;
 mod e2e;
 mod embedq;
@@ -74,6 +75,7 @@ struct Args {
     depth_gamma: Option<f64>,
     seg_hz: f64,
     no_seg: bool,
+    arm_exec: bool,
     sam3_thr: f32,
 }
 
@@ -101,6 +103,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Args {
         depth_gamma: None,
         seg_hz: 4.0,
         no_seg: false,
+        arm_exec: false,
         sam3_thr: 0.4,
     };
     while let Some(k) = it.next() {
@@ -121,6 +124,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Args {
             "--seg-hz" => a.seg_hz = v().parse().unwrap(),
             // 분할 끄기(지도만): --no-seg 또는 --seg none. --seg sam3 은 기본
             "--no-seg" => a.no_seg = true,
+            // 실물 팔 실행을 열 수 있게(agent/config.toml [execute] enabled = true 도 있어야, arm.rs)
+            "--arm-exec" => a.arm_exec = true,
             "--seg" => a.no_seg = matches!(v().as_str(), "none" | "off"),
             "--sam3-thr" => a.sam3_thr = v().parse().unwrap(),
             "--lag" => a.lag = v().parse().unwrap(),
@@ -594,6 +599,26 @@ fn run(a: Args, sh: Arc<Shared>) {
     if let Some(s) = &a.serve {
         // 원본 sgview 서버: 기억 폴더의 view.json(pam 이 원본 형식으로 씀)을 3D 로 보이고 글 검색, + 더한 끝점(질의 · 손목 카메라 · 팔)
         let (bind, port) = s.rsplit_once(':').expect("--serve 주소:포트");
+        // 실물 팔 실행(arm.rs): --arm-exec 이고 실시간 입력일 때만 감시자를 띄움(agent [execute] enabled 는 실행 때마다 확인)
+        if a.arm_exec && a.live {
+            arm::set_arm_exec(true);
+            let (l2, ap2, ap3) = (live.clone(), app.clone(), app.clone());
+            arm::start_watcher(
+                a.mem.join("intents.jsonl"),
+                if a.servo == "tcp" || a.servo.is_empty() { "127.0.0.1:7755".into() } else { a.servo.clone() },
+                Box::new(move || {
+                    if let Some(t) = l2.as_ref().and_then(|l| l.state_at(source::now())) {
+                        let mut o = [0.0; 6];
+                        o.copy_from_slice(&t[..6]);
+                        return o;
+                    }
+                    let s = ap2.lock().unwrap().last.as_ref().map(|l| l.state).unwrap_or([0.0, -1.79, 1.67, 1.14, 0.0, 0.0]);
+                    arm::rad_to_ticks(&kin::rec_to_rad(&s))
+                }),
+                Box::new(move |i: u32, to: Option<[f64; 2]>| twin_plan(&ap3, i, &to.map(|p| p.to_vec()).unwrap_or_default())),
+            );
+            eprintln!("arm: 실행 감시 켬(agent [execute] enabled = {})", arm::enabled());
+        }
         let pam_extra = srv::extra(server_handler(app.clone(), live.clone(), text.clone(), qv.clone(), a.lag, sh.sam3.clone()));
         // LLM 에이전트(agent 크레이트): 채팅 끝점(/api/chat …)을 먼저, 나머지는 PAM 끝점으로. 기억은 짧게 빌려 줌
         // 에이전트 '닮은 물체 가리기': 지금(가장 새 키 사진) 보이는 같은 이름 검출(자리 · 크기 · 이어 붙은 기억 번호). 실시간 입력의 것만 건다
@@ -1001,6 +1026,18 @@ fn server_handler(
 ) -> srv::Handler {
     let sam3_list = sam3.clone();
     let state_cache: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let intents_path = app.lock().unwrap().dir.join("intents.jsonl");
+    // 실행 연습 · 실행의 시작 관절값: 실시간 관절 고리(없으면 마지막 장면)
+    let (live2, app2) = (live.clone(), app.clone());
+    let arm_ticks_now = move || -> [f64; 6] {
+        if let Some(t) = live2.as_ref().and_then(|l| l.state_at(source::now())) {
+            let mut o = [0.0; 6];
+            o.copy_from_slice(&t[..6]);
+            return o;
+        }
+        let s = app2.try_lock().ok().and_then(|g| g.last.as_ref().map(|l| l.state)).unwrap_or([0.0, -1.79, 1.67, 1.14, 0.0, 0.0]);
+        arm::rad_to_ticks(&kin::rec_to_rad(&s))
+    };
     // 팔 그림용: 로봇 모델(바뀌지 않음)과 잠금이 비었을 때 읽어 둔 쥠 · 재생 자세 · 이력 · 스킬
     let robot = Arc::new(app.lock().unwrap().mem.robot.clone());
     #[allow(clippy::type_complexity)]
@@ -1230,7 +1267,10 @@ fn server_handler(
                         };
                         let (status, speed, _) = arm_status(&hist, held);
                         let links: Vec<Value> = robot.body_poses(&q).into_iter().map(|(n, p, r)| json!({"name": n, "p": p, "q": r})).collect();
-                        srv::Response::json(&json!({"links": links, "status": status, "tcp_speed": r3(speed), "skill": skill, "joints": {"shoulder_pan": q[0], "shoulder_lift": q[1], "elbow_flex": q[2], "wrist_flex": q[3], "wrist_roll": q[4], "gripper": q[5]}, "bodies": pts, "tcp": [r3(tcp.p[0]), r3(tcp.p[1]), r3(tcp.p[2])], "cam": [r3(cam.p[0]), r3(cam.p[1]), r3(cam.p[2])], "cam_view": viewer::cam_view(&cam_photo, &robot), "grip": s[5]}))
+                        // 서보 최고 온도(°C, 공유 메모리 입력일 때) · 실물 실행 상태(과열 포함)
+                        let temp = live.as_ref().map(|l| *l.temp.lock().unwrap()).map(|t| t.iter().cloned().fold(0.0, f64::max));
+                        let exec = arm::last();
+                        srv::Response::json(&json!({"temp_max": temp, "exec": if exec.is_null() { Value::Null } else { json!({"ok": exec["ok"], "running": exec["running"], "thermal": exec["thermal"], "message": exec["message"], "stage": exec["stage"]}) }, "links": links, "status": status, "tcp_speed": r3(speed), "skill": skill, "joints": {"shoulder_pan": q[0], "shoulder_lift": q[1], "elbow_flex": q[2], "wrist_flex": q[3], "wrist_roll": q[4], "gripper": q[5]}, "bodies": pts, "tcp": [r3(tcp.p[0]), r3(tcp.p[1]), r3(tcp.p[2])], "cam": [r3(cam.p[0]), r3(cam.p[1]), r3(cam.p[2])], "cam_view": viewer::cam_view(&cam_photo, &robot), "grip": s[5]}))
                     }
                     None => srv::Response::json(&json!({"bodies": []})),
                 }
@@ -1273,6 +1313,28 @@ fn server_handler(
                     "robot": {"mjcf": home(MJCF).to_string_lossy(), "attach_mm": [{"body": "gripper", "stl": home("~/skillarm/models/so101/accessories/c270_wrist_mount.stl").to_string_lossy()}],
                         "qpos": q.map(|s| kin::rec_to_rad(&s))},
                     "scene_points_ply": "scene_points.ply", "objects": objs}))
+            }
+            "/api/arm/dry" => {
+                // 실행 연습(팔에 아무것도 보내지 않음): ?plan_id=<뷰어 Confirm 계획> 또는 ?id=<물체>&to=x,y. 같은 순서 · 같은 계획으로 낼 명령 목록
+                let (id, place) = match req.arg("plan_id").and_then(|p| arm::find_intent_any(&intents_path, p)) {
+                    Some(e) => (e["id"].as_u64().unwrap_or(0) as u32, e["x"].as_f64().zip(e["y"].as_f64()).map(|(x, y)| [x, y])),
+                    None => (
+                        req.arg("id").and_then(|x| x.trim_start_matches('O').parse().ok()).unwrap_or(0),
+                        req.arg("to").and_then(|t| {
+                            let v: Vec<f64> = t.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                            (v.len() >= 2).then(|| [v[0], v[1]])
+                        }),
+                    ),
+                };
+                let ticks = arm_ticks_now();
+                let ap = app.clone();
+                let plan = move |i: u32, to: Option<[f64; 2]>| twin_plan(&ap, i, &to.map(|p| p.to_vec()).unwrap_or_default());
+                let grip_stop: f64 = req.arg("grip_stop").and_then(|x| x.parse().ok()).unwrap_or(1500.0);
+                srv::Response::json(&arm::dry_run(&arm::Ctx { plan: &plan, ticks_now: ticks }, id, place, grip_stop))
+            }
+            "/api/arm/exec" => {
+                // 실물 실행 상태(마지막 실행 결과). 실행은 뷰어 Confirm(intents.jsonl requested)으로만 시작
+                srv::Response::json(&json!({"enabled": arm::enabled(), "last": arm::last()}))
             }
             "/api/twin/plan" => {
                 // 물리 계획(pam-physics pp_plan 을 그대로): ?id=<물체>&to=x,y[,z](놓을 자리, 없으면 제자리). 장면 = 굳은 물체 상자

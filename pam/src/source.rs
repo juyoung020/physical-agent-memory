@@ -172,6 +172,8 @@ pub struct Live {
     pub state_ok: std::sync::atomic::AtomicBool,
     /// 공유 메모리 사진의 pos_at_frame(카메라 서버가 사진 시각에 맞춘 관절 틱, 있을 때만)
     pub frame_pos: Mutex<Option<[f64; 6]>>,
+    /// 서보 온도(°C, 공유 메모리일 때 가장 새 값)
+    pub temp: Mutex<[f64; 6]>,
 }
 impl Live {
     /// 시각 t 의 관절 틱(앞뒤 두 값 사이 선형)
@@ -326,6 +328,15 @@ mod shm {
             super::mono_ns() - self.i64(40) < 500_000_000
         }
     }
+    /// 상태 n 번의 서보 온도(°C, 페이로드 temp u8[6] @+60)
+    pub fn temp(m: &Map, n: u64) -> [f64; 6] {
+        let s = 64 + (n % STATE_SLOTS) as usize * 128;
+        let mut t = [0.0; 6];
+        for (k, x) in t.iter_mut().enumerate() {
+            *x = unsafe { std::ptr::read_volatile(m.p.add(s + 60 + k)) } as f64;
+        }
+        t
+    }
     /// 상태 n 번(시각 ns, 관절 틱 6) — 칸이 그새 바뀌면 None
     pub fn state(m: &Map, n: u64) -> Option<(i64, [f64; 6])> {
         let s = 64 + (n % STATE_SLOTS) as usize * 128;
@@ -414,6 +425,9 @@ pub fn start_live_shm() -> Option<Arc<Live>> {
                     n += 1;
                 }
                 last = c;
+                if c > 0 {
+                    *l.temp.lock().unwrap() = shm::temp(&st, c);
+                }
                 l.state_ok.store(st.alive(), std::sync::atomic::Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(5));
             }

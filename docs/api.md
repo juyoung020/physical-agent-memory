@@ -71,3 +71,13 @@ Frame = MJCF site `gripperframe`: +x approach (out of the fingertips), z jaw clo
 `live` = measured in the latest keyframe of the wrist camera (camera → gripper is the fixed MJCF + mount transform), `memory` = world memory moved by the current FK (half confidence).
 The same data per frame in shared memory `/dev/shm/pam_grasp` (seqlock slots + futex, layout in `include/pam_grasp.h`), written with `--live`.
 
+## Arm execution (`pam/src/arm.rs`)
+
+Real arm commands come only from `pam/src/arm.rs` and only when all three hold: the server runs with `--arm-exec`, `agent/config.toml` has `[execute] enabled = true`, and the viewer's Confirm wrote the plan to `intents.jsonl` with status `requested` (within 2 minutes). Off by default.
+
+Order: physics plan (must pass the collision check) → unfold from rest one joint at a time (elbow, shoulder, wrist, roll, pan) to the `above` waypoint → stop 1 s and plan again from the refreshed memory (stop if the object moved more than 3 cm) → lower with 30 Hz servo, stop on load or tracking lag (contact) → command the gripper fully closed and read where it stopped (about 1340 ticks = empty) → lift, carry, lower → open to ≥ 0.70 → retreat → back to the start pose joint by joint → torque off. Any failure stops in place, goes back to the start pose and turns torque off; a servo thermal guard event (60 °C) stops execution and leaves parking to the servo server.
+
+- `GET /api/arm/dry?plan_id=<P>` or `?id=<object>&to=x,y` → the same sequence as a command list, nothing sent to the arm.
+- `GET /api/arm/exec` → `{enabled, last}` (last run: ok, stage, thermal, message, command log).
+- `/api/arm` adds `temp_max` (hottest servo, °C) and `exec` (running, ok, thermal, message).
+

@@ -2651,7 +2651,8 @@ startLive().then(live => { if (!live) { $("boot").classList.add("gone"); if (QS.
     camView.frust.visible = true;
     if (j.cam_view) applyCamView(j.cam_view);
     if (j.tcp) { tcp = j.tcp; pushTrail(j.tcp); if (follow) { controls.target.lerp(new THREE.Vector3(...tcp), 0.3); controls.update(); invalidate(); } }
-    if (j.status) bar.textContent = `팔: ${j.status} · 집게 ${Math.round((j.grip || 0) * 100)}%` + (j.skill ? ` · 스킬: ${j.skill}` : "");
+    if (j.status) bar.textContent = `팔: ${j.status} · 집게 ${Math.round((j.grip || 0) * 100)}%` + (j.temp_max ? ` · ${Math.round(j.temp_max)}°C` : "") + (j.skill ? ` · 스킬: ${j.skill}` : "")
+      + (j.exec && j.exec.running ? " · 실행 중" : j.exec && j.exec.thermal ? " · 과열로 쉬는 자세" : j.exec && j.exec.ok === false ? ` · 실행 실패(${j.exec.stage || ""})` : "");
   }
   setInterval(arm, 66);
   setInterval(() => {
