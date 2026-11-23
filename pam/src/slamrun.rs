@@ -73,6 +73,8 @@ pub struct SlamRun {
     pub n_released: u64,
     /// 사진 시각 → 확신 자세가 나온 때까지(ms, 최근 300 장)
     pub lat_ms: VecDeque<f64>,
+    /// 보류 이유별 수: 추적 직후 · 임시 위치 · 깊이 배율 · SLAM↔FK
+    pub held_why: [u64; 4],
     pub n_dropped: u64,
     since_reset: u64,
 }
@@ -126,6 +128,7 @@ impl SlamRun {
             n_held: 0,
             n_released: 0,
             lat_ms: VecDeque::new(),
+            held_why: [0; 4],
             n_dropped: 0,
             since_reset: 0,
         })
@@ -189,7 +192,8 @@ impl SlamRun {
                     }
                     self.nodes.insert(n.id, n.t);
                 }
-                if moved > 0.005 {
+                // 노드가 조금이라도 움직였으면(루프 · 근접 · 사전 최적화) 보류 장면을 다시 봄
+                if moved > 0.0005 {
                     self.rebuild = true;
                 }
                 continue;
@@ -252,8 +256,21 @@ impl SlamRun {
                 out.push(Placed { p, cam, d_mm, d_deg });
             } else {
                 self.n_held += 1;
-                let rel = self.nodes.get(&of.anchor).map(|n| pose12(n).inverse() * twc).unwrap_or(Pose::identity());
-                self.held.push_back(Held { p, anchor: of.anchor, rel, twc });
+                // 보류 이유(하나만, 앞에서부터): 추적 직후 · 임시 위치 · 깊이 배율 · SLAM↔FK
+                let why = if self.since_reset <= 5 {
+                    0
+                } else if of.flags & slam::stream::PROVISIONAL != 0 {
+                    1
+                } else if !p.depth_ok {
+                    2
+                } else {
+                    3
+                };
+                self.held_why[why] += 1;
+                // 기준 노드: 스트림이 준 것(맡긴 장면) 없으면 가장 최근 노드 — 그래프가 고쳐지면 이 노드를 따라 자세를 다시 계산
+                let anchor = if of.anchor != 0 && self.nodes.contains_key(&of.anchor) { of.anchor } else { self.nodes.keys().copied().max().unwrap_or(0) };
+                let rel = self.nodes.get(&anchor).map(|n| pose12(n).inverse() * twc).unwrap_or(Pose::identity());
+                self.held.push_back(Held { p, anchor, rel, twc });
                 if self.held.len() > 200 {
                     // 넘치면 가장 겹치는 장면(다른 보류 장면과 카메라 자리 · 방향이 가장 가까운 것)을 뺌 — 공간 · 시점 다양성 유지
                     let pos: Vec<(kin::V3, kin::V3)> = self.held.iter().map(|h| (h.p.fk.p, kin::col(&h.p.fk.r, 2))).collect();
@@ -312,7 +329,7 @@ impl SlamRun {
         l.sort_by(|x, y| x.total_cmp(y));
         let q = |v: &Vec<f64>, f: f64| if v.is_empty() { f64::NAN } else { v[((v.len() - 1) as f64 * f) as usize] };
         serde_json::json!({"in": self.n_in, "out": self.n_out, "lost": self.n_lost, "corrected": self.n_corrected, "loops": self.n_loop, "loops_rejected": self.n_loop_rejected, "proximity": self.n_prox, "new_map": self.n_new_map,
-            "graph_blocks": self.n_graph, "nodes": self.nodes.len(), "pose_ok": self.pose_ok, "frames_ok": self.n_ok, "frames_held": self.n_held, "held_now": self.held.len(), "released": self.n_released, "dropped": self.n_dropped, "fk_vs_slam_mm_p50": m(&a), "fk_vs_slam_deg_p50": m(&b), "frame_to_pose_ms_p50": q(&l, 0.5), "frame_to_pose_ms_p95": q(&l, 0.95)})
+            "graph_blocks": self.n_graph, "nodes": self.nodes.len(), "pose_ok": self.pose_ok, "frames_ok": self.n_ok, "frames_held": self.n_held, "held_now": self.held.len(), "released": self.n_released, "dropped": self.n_dropped, "fk_vs_slam_mm_p50": m(&a), "fk_vs_slam_deg_p50": m(&b), "frame_to_pose_ms_p50": q(&l, 0.5), "frame_to_pose_ms_p95": q(&l, 0.95), "held_why": {"tracking": self.held_why[0], "provisional": self.held_why[1], "depth": self.held_why[2], "pose": self.held_why[3]}})
     }
 }
 

@@ -456,7 +456,12 @@ pub fn align_metric_track(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: 
     static SCALES: std::sync::Mutex<std::collections::VecDeque<f32>> = std::sync::Mutex::new(std::collections::VecDeque::new());
     static LOG: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
     // 마지막 맞춤 성공 여부(depth_ok 가 읽음)
-    let a = align(z, w, h, Kind::Depth, cam, intr, desk, None, None).filter(|a| a.fit_absrel < 0.06);
+    // 맞춤 수락: 책상 잔차(상대) PAM_FIT_RES(기본 0.05) 안, 기울기 a 가 PAM_FIT_AMIN..PAM_FIT_AMAX(기본 0.6..1.3) 안
+    let envf = |k: &str, d: f64| std::env::var(k).ok().and_then(|x| x.parse::<f64>().ok()).unwrap_or(d);
+    let (res_max, a_min, a_max) = (envf("PAM_FIT_RES", 0.05), envf("PAM_FIT_AMIN", 0.6), envf("PAM_FIT_AMAX", 1.3));
+    let a = align(z, w, h, Kind::Depth, cam, intr, desk, None, None).filter(|a| a.fit_absrel < res_max && (a_min..=a_max).contains(&a.ab.0));
+    // 책상이 안 보이는 장면에 쓸 최근 맞춤 중앙값은 맞춤이 5 개 넘게 모였을 때만 믿음
+    let fits_ready = FITS.lock().unwrap().len() >= 5;
     let (out, ab, rel, fit) = match a {
         Some(a) => {
             let mut f = FITS.lock().unwrap();
@@ -486,8 +491,9 @@ pub fn align_metric_track(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: 
         let mut v: Vec<f32> = s.iter().copied().collect();
         v.sort_by(|x, y| x.total_cmp(y));
         let tol: f32 = std::env::var("PAM_SCALE_TOL").ok().and_then(|x| x.parse().ok()).unwrap_or(0.10);
-        let ok = v.len() >= 10 && scale > 0.0 && (scale / v[v.len() / 2] - 1.0).abs() < tol;
-        if scale > 0.0 {
+        // 시점 1 장(키프레임 링이 비었을 때)의 엔진 배율은 자리값이라 세지 않음
+        let ok = fits_ready && views >= 2 && v.len() >= 10 && scale > 0.0 && (scale / v[v.len() / 2] - 1.0).abs() < tol;
+        if scale > 0.0 && views >= 2 {
             s.push_back(scale);
             while s.len() > 30 {
                 s.pop_front();
