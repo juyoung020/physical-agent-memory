@@ -24,6 +24,8 @@ pub struct Trial {
     pub joint_rad: f64,
     pub cam_m: f64,
     pub note: String,
+    /// 실패 원인(실패한 B · C 과제만): 검출 놓침 · 이름 불일치 · 순위 틀림 · 기억 낡음 · 위치 오차 · 닮은 물체 · 가림 · 기억 없음
+    pub cause: String,
 }
 
 /// 탐색 진행 상태(이동 · 보기 수 누적)
@@ -62,6 +64,7 @@ impl<'a> Walk<'a> {
             joint_rad: self.joint,
             cam_m: self.cam_m,
             note: note.into(),
+            cause: String::new(),
         }
     }
 }
@@ -112,6 +115,12 @@ pub struct EraserCtx<'a> {
     pub q_ms: f64,
     /// 에피소드 → (조건 → eval before 스냅)
     pub before: HashMap<(String, usize), Value>,
+    /// 반사실: 순위를 고쳤다면(기억에 지우개가 3 cm 안에 있으면 그것이 1 위)
+    pub rank_fix: bool,
+    /// 반사실: 지금 사진 검출을 기억과 맞춰 봄(기억 1 위에서 5 cm 넘게 떨어진 같은 이름 검출은 받지 않고 기억부터 확인)
+    pub gate_now: bool,
+    /// 반사실: 확인한 뒤 한 장 검출 대신 그 관측을 합친 기억 자리로 답함(eval 의 pre 스냅 오차)
+    pub fuse: bool,
 }
 
 /// 데모 사진에서 잰 한 장 인식: 지우개가 보기 안(2 cm 안쪽)일 때 2 cm 안 검출 비율, 그때 오차 벡터
@@ -144,7 +153,17 @@ fn eraser_found(r: &Rec, gt: [f64; 2], errs: &[[f64; 2]], recall: f64, rng: &mut
     r.dets.iter().filter(|d| d.label == "white eraser" && d.score >= SCORE_THR && d2(d.ctr, gt) > 0.05).max_by(|a, b| a.score.total_cmp(&b.score)).map(|d| d.ctr)
 }
 
-pub fn eraser_trials(cx: &EraserCtx, draw: u64) -> Vec<Trial> {
+/// 재시작 실험 하나: 기억 키(B · C)와 고를 에피소드, 가족 이름을 강제
+pub struct EraserRun<'a> {
+    pub key_b: &'a str,
+    pub key_c: &'a str,
+    pub eps: Option<std::ops::Range<usize>>,
+    pub family: Option<&'a str>,
+    /// 에피소드마다 더할 시작 자세 수(쓸기 사진 중 지우개가 안 보이는 것)
+    pub extra_starts: usize,
+}
+
+pub fn eraser_trials(cx: &EraserCtx, draw: u64, run: &EraserRun) -> Vec<Trial> {
     let mut out = vec![];
     let mut eps: Vec<usize> = cx.recs.iter().filter_map(|r| r.ep).collect();
     eps.sort();
@@ -154,45 +173,91 @@ pub fn eraser_trials(cx: &EraserCtx, draw: u64) -> Vec<Trial> {
         let first = cx.recs.iter().filter(|r| r.ep == Some(e)).min_by_key(|r| r.idx).unwrap();
         let gt = first.gt.unwrap();
         let moved = prev_gt.is_some_and(|p| d2(p, gt) > 0.03);
+        let prev_gt_of = prev_gt;
         prev_gt = Some(gt);
+        if run.eps.as_ref().is_some_and(|r| !r.contains(&e)) {
+            continue;
+        }
         let in_view = first.looking && first.view.as_ref().is_some_and(|v| inside(v, gt, 0.0));
         let mut fams = vec![if in_view { "1 visible now" } else { "2 out of view" }.to_string()];
         if moved {
             fams.push("4 moved since last seen".into());
         }
-        // 재시작(다음 날) 뒤 처음 4 과제: B 는 어제 기억을 읽고, C 는 빈 기억에서 다시 쌓는 중
-        if (22..26).contains(&e) {
-            fams.push("5 after restart (next day)".into());
+        if let Some(f) = run.family {
+            fams = vec![f.to_string()];
         }
-        let task = format!("ep{e:02} eraser");
-        // 한 번 굴림(지우개 검출 확률 · 한 장 오차 표본)을 조건끼리 같게: 시드를 에피소드로
-        let seed = 1000 + e as u64 + 100_000 * draw;
-        let now = detect(first, "white eraser", &[]);
+        // 시작: 기록된 첫 사진(실제 검출) + 쓸기 사진 중 지우개가 보기 밖인 자세(검출은 흉내: 닮은 물체에만 속을 수 있음)
+        let mut starts: Vec<(&Rec, Option<[f64; 2]>, Vec<String>, String)> = vec![(first, detect(first, "white eraser", &[]), fams, format!("ep{e:02} eraser"))];
+        let mut rs = Rng(77 + e as u64);
+        let outside: Vec<&Rec> = cx.w1.recs.iter().filter(|r| !inside(r.view.as_ref().unwrap(), gt, 0.0)).collect();
+        for k in 0..run.extra_starts {
+            let r = rs.pick(&outside);
+            let mut rr = Rng(9 + e as u64 * 31 + k as u64 + 100_000 * draw);
+            let now = eraser_found(r, gt, &cx.errs, cx.recall, &mut rr);
+            starts.push((r, now, vec!["2 out of view (sweep start poses)".into()], format!("ep{e:02} eraser start{k}")));
+        }
+        for (si, (first, now, fams, task)) in starts.into_iter().enumerate() {
+        // 한 번 굴림(지우개 검출 확률 · 한 장 오차 표본)을 조건끼리 같게: 시드를 에피소드 · 시작으로
+        let seed = 1000 + e as u64 + 100_000 * draw + 1_000_000 * si as u64;
         for cond in ["A no memory", "B PAM", "C PAM, no persistence", "B PAM (answer only)"] {
             let mut r2 = Rng(seed);
             let mut w = Walk::new(cx.tm, first);
             let mut note = String::new();
+            let mut cause = String::new();
+            let moved_cm = prev_gt_of.map(|p| d2(p, gt) * 100.0).unwrap_or(0.0);
+            // 기억 1 위 거리(순위를 고친 반사실이면 기억 속 가장 가까운 물체)
+            let top1 = |b: &Value| -> Option<f64> {
+                if !b["en_id"].is_u64() {
+                    return None;
+                }
+                let en = b["en_cm"].as_f64()?;
+                let near = b["nearest_cm"].as_f64().unwrap_or(99.0);
+                Some(if cx.rank_fix && near <= 3.0 { near.min(en) } else { en })
+            };
+            let classify = |b: Option<&Value>, cm: f64| -> String {
+                let near = b.and_then(|b| b["nearest_cm"].as_f64()).unwrap_or(99.0);
+                if near <= 2.0 && cm > 2.0 && b.is_some_and(|b| b["en_id"] != b["nearest_id"]) {
+                    "ranking wrong (memory had it, top-1 is another object)".into()
+                } else if moved_cm > 2.0 && cm > 2.0 {
+                    "memory stale (eraser moved since last seen)".into()
+                } else {
+                    "location error > 2 cm (pose / footprint)".into()
+                }
+            };
             let ans = if cond.ends_with("(answer only)") {
                 // 기억 1 위를 그대로(보기 0: 지금 사진도 보지 않음)
                 w.views = 0;
                 w.time = cx.q_ms / 1e3;
-                let b = cx.before.get(&("B".to_string(), e));
-                match b.and_then(|b| b["en_cm"].as_f64()) {
-                    // 방향은 모름: 거리만 맞추면 되므로 정답에서 en_cm 떨어진 점으로 둠
-                    Some(cm) if b.unwrap()["en_id"].is_u64() => Some([gt[0] + cm / 100.0, gt[1]]),
-                    _ => None,
+                let b = cx.before.get(&(run.key_b.to_string(), e));
+                match b.and_then(top1) {
+                    // 방향은 모름: 거리만 맞추면 되므로 정답에서 그만큼 떨어진 점으로 둠
+                    Some(cm) => {
+                        cause = classify(b, cm);
+                        Some([gt[0] + cm / 100.0, gt[1]])
+                    }
+                    None => {
+                        cause = "memory empty".into();
+                        None
+                    }
                 }
-            } else if let Some(p) = now {
+            } else if let Some(p) = now.filter(|p| {
+                // 기억과 맞춰 보기: 기억 1 위가 있고 그 근처(5 cm)가 아니면 이 검출은 닮은 물체로 봄
+                !(cx.gate_now && !cond.starts_with('A') && {
+                    let key = if cond.starts_with('B') { run.key_b } else { run.key_c };
+                    cx.before.get(&(key.to_string(), e)).and_then(top1).is_some_and(|cm| d2(*p, gt) * 100.0 > cm + 5.0)
+                })
+            }) {
                 note = "seen in current frame".into();
+                cause = if d2(p, gt) > 0.05 { "look-alike accepted (current frame)".into() } else { "location error > 2 cm (pose / footprint)".into() };
                 Some(p)
             } else if cond.starts_with('A') {
                 let mut r3 = Rng(seed ^ 7);
                 survey(&mut w, cx.w1, &[], &mut |r| eraser_found(r, gt, &cx.errs, cx.recall, &mut r3))
             } else {
-                let key = if cond.starts_with('B') { "B" } else { "C" };
+                let key = if cond.starts_with('B') { run.key_b } else { run.key_c };
                 w.time += cx.q_ms / 1e3;
                 let b = cx.before.get(&(key.to_string(), e));
-                let cand = b.and_then(|b| if b["en_id"].is_u64() { b["en_cm"].as_f64() } else { None });
+                let cand = b.and_then(top1);
                 let mut r3 = Rng(seed ^ 7);
                 let mut f = |r: &Rec| eraser_found(r, gt, &cx.errs, cx.recall, &mut r3);
                 match cand {
@@ -217,23 +282,34 @@ pub fn eraser_trials(cx: &EraserCtx, draw: u64) -> Vec<Trial> {
                             seen = r2.next() < cx.recall;
                         }
                         if seen {
+                            cause = "location error > 2 cm (pose / footprint)".into();
                             note = format!("memory top-1 {cm:.1} cm off, confirmed at the remembered place");
                             let ev = r2.pick(&cx.errs);
-                            Some([gt[0] + ev[0], gt[1] + ev[1]])
+                            match cx.before.get(&("pre".to_string(), e)).and_then(|p| p["nearest_cm"].as_f64()).filter(|_| cx.fuse) {
+                                Some(pc) => Some([gt[0] + pc / 100.0, gt[1]]),
+                                None => Some([gt[0] + ev[0], gt[1] + ev[1]]),
+                            }
                         } else {
                             note = format!("memory top-1 {cm:.1} cm off, not confirmed → survey");
+                            cause = if cm / 100.0 <= cx.r_verify { "detection missed at the remembered place".into() } else { classify(b, cm) };
                             survey(&mut w, cx.w1, &[vi], &mut f).or(Some([gt[0] + cm / 100.0, gt[1]]))
                         }
                     }
                     None => {
                         note = "memory empty → survey".into();
+                        cause = "memory empty".into();
                         survey(&mut w, cx.w1, &[], &mut f)
                     }
                 }
             };
             for fam in &fams {
-                out.push(w.trial(fam, cond, &task, ans, &[gt], &note));
+                let mut t = w.trial(fam, cond, &task, ans, &[gt], &note);
+                if !t.ok && !cond.starts_with('A') {
+                    t.cause = cause.clone();
+                }
+                out.push(t);
             }
+        }
         }
     }
     out
@@ -304,10 +380,20 @@ pub fn sweep_trials(cx: &SweepCtx, rng: &mut Rng, n_start: usize, want_visible: 
                     w.views = 0;
                     w.time = qms;
                     let ans = qr.and_then(|x| x.cands.first()).map(|c| c.pos);
-                    out.push(w.trial(&fam, &cond, &task, ans, &gts, ""));
+                    let mut t = w.trial(&fam, &cond, &task, ans, &gts, "");
+                    if !t.ok {
+                        t.cause = match ans {
+                            None => "name mismatch (no memory object for the word)".into(),
+                            Some(_) if t.err_cm <= 5.0 => "location error > 2 cm (pose / footprint)".into(),
+                            Some(_) if cx.hide => "occluded, memory top-1 is another object".into(),
+                            Some(_) => "ranking wrong / name points to another object".into(),
+                        };
+                    }
+                    out.push(t);
                     continue;
                 }
                 let mut note = String::new();
+                let mut cause = String::new();
                 let ans = if let Some(p) = detect(start, &o.label, &hidden) {
                     note = "seen in current frame".into();
                     Some(p)
@@ -326,7 +412,17 @@ pub fn sweep_trials(cx: &SweepCtx, rng: &mut Rng, n_start: usize, want_visible: 
                             break;
                         }
                     }
+                    let cands: Vec<[f64; 2]> = qr.map(|x| x.cands.iter().take(3).map(|c| c.pos).collect()).unwrap_or_default();
                     if got.is_none() {
+                        cause = if cands.is_empty() {
+                            "name mismatch (no memory object for the word)".into()
+                        } else if cx.hide {
+                            "occluded".into()
+                        } else if cands.iter().any(|c| gts.iter().any(|g| d2(*c, *g) <= 0.03)) {
+                            "detection missed at the remembered place".into()
+                        } else {
+                            "ranking wrong / name points to another object".into()
+                        };
                         got = survey(&mut w, world, &visited, &mut |r| detect(r, &o.label, &hidden));
                         if got.is_some() {
                             note = "memory candidates wrong → survey".into();
@@ -337,7 +433,17 @@ pub fn sweep_trials(cx: &SweepCtx, rng: &mut Rng, n_start: usize, want_visible: 
                     }
                     got
                 };
-                out.push(w.trial(&fam, &cond, &task, ans, &gts, &note));
+                let mut t = w.trial(&fam, &cond, &task, ans, &gts, &note);
+                if !t.ok {
+                    t.cause = if !cause.is_empty() {
+                        cause
+                    } else if t.err_cm <= 5.0 {
+                        "location error > 2 cm (pose / footprint)".into()
+                    } else {
+                        "look-alike accepted (same-label detection elsewhere)".into()
+                    };
+                }
+                out.push(t);
             }
         }
     }
@@ -470,7 +576,7 @@ pub fn attribute_trials(world: &World, gt: &[GtObj], tm: &TimeModel, mem: &[([f6
         // B: 기억 표(보기 0)
         let pred_b: Vec<[f64; 2]> = mem.iter().filter(|m| mem_f(m.1, m.2, m.3)).map(|m| m.0).collect();
         let (pb, rb, fb) = set_f1(&pred_b, &truth, 0.03);
-        let tb = Trial { family: "6 attribute / filter".into(), cond: "B PAM".into(), task: name.into(), ok: fb >= 0.8, err_cm: f64::NAN, time_s: 0.005, views: 0, joint_rad: 0.0, cam_m: 0.0, note: String::new() };
+        let tb = Trial { family: "6 attribute / filter".into(), cond: "B PAM".into(), task: name.into(), ok: fb >= 0.8, err_cm: f64::NAN, time_s: 0.005, views: 0, joint_rad: 0.0, cam_m: 0.0, note: String::new(), cause: String::new() };
         out.push(tb);
         detail.push(json!({"query": name, "truth_n": truth.len(), "A": {"n": pred_a.len(), "precision": pa, "recall": ra, "f1": fa, "views": w.views, "time_s": w.time},
             "B": {"n": pred_b.len(), "precision": pb, "recall": rb, "f1": fb}}));

@@ -8,7 +8,7 @@
 ## 요약
 
 지우개가 **시야 밖**에서 시작하는 실제 집기 에피소드 27 개(잰 정답)에서 PAM 은 중앙값 **4.0 초 · 카메라 보기 3 장**에 찾고,
-기억 없이는 **13.6 초 · 8 장**이 든다: **3.4 배 빠르고 보기 2.7 배 적으며** 더 자주 맞다(71 % 대 57 %). **재시작(다음 날)** 뒤 첫
+기억 없이는 **13.6 초 · 8 장**이 든다: **3.4 배 빠르고 보기 2.7 배 적으며** 더 자주 맞다(71 % 대 57 %). 시야 밖 시작 자세 176 개를 더하면(에피소드 44 × 쓸기 자세 4) 66 % 대 41 %(4.1 초 대 13.5 초)로 95 % 구간이 겹치지 않는다. **재시작(다음 날)** 뒤 첫
 4 과제에서 기억이 이어지는 PAM 은 1.4 초에 92 %, 재시작 때 기억을 지운 PAM 은 5.2 초에 75 %. 집게가 닫히기 직전 기억에서 낸
 **잡기 계획**은 허용 범위(중심 ≤ 1.5 cm, 닫는 축 ≤ 15°, 폭 27 ± 5 mm) 안이 55 %, 지금 사진 한 장으로는 25 %.
 **LLM 에이전트**(Claude Haiku 5.5 · Sonnet 5.5)는 PAM 도구로 과제당 사진 1.4–1.7 장(기억 없이 3.2–3.5 장)으로 답하고, 1.2–2.2 배
@@ -74,7 +74,8 @@
 이번 실행의 출처: 인식 캐시는 이 벤치가 만든 것, PAM 기억과 에피소드 스냅샷은 문서화된 검증 재생(`data/validate`: 지우개
 에피소드 · 재시작 · 지속 없음)과 SAM 3 1 일차 재생(`data/sam3_A`: 쓸기 · 속성). 
 
-**지우개, 실제 에피소드 44 개, 잰 정답** (에피소드마다 10 번 굴림, `tasks` = 에피소드 수)
+<!-- RESULTS -->
+**지우개, 실제 에피소드 44 개, 잰 정답** (에피소드마다 10 번 굴림, `tasks` = 에피소드 수 또는 에피소드 × 시작 자세, 구간은 시작 자세를 독립으로 봄)
 
 | Task family | Condition | tasks | Success (95 % CI) | Median time (s) | Median views | Median joint travel (rad) | Median camera path (m) |
 |---|---|---|---|---|---|---|---|
@@ -86,6 +87,10 @@
 | 2 out of view | B PAM | 27 | 71 % (53–85) | 3.95 | 3 | 3.15 | 0.18 |
 | 2 out of view | C PAM, no persistence | 27 | 67 % (48–82) | 4.51 | 4 | 3.47 | 0.20 |
 | 2 out of view | B PAM (answer only) | 27 | 33 % (19–52) | 0.01 | 0 | 0.00 | 0.00 |
+| 2 out of view (sweep start poses) | A no memory | 176 | 41 % (34–49) | 13.53 | 8 | 9.53 | 0.76 |
+| 2 out of view (sweep start poses) | B PAM | 176 | 66 % (59–73) | 4.11 | 3 | 3.12 | 0.16 |
+| 2 out of view (sweep start poses) | C PAM, no persistence | 176 | 61 % (54–68) | 4.50 | 4 | 3.38 | 0.18 |
+| 2 out of view (sweep start poses) | B PAM (answer only) | 176 | 45 % (38–53) | 0.01 | 0 | 0.00 | 0.00 |
 | 4 moved since last seen | A no memory | 11 | 56 % (29–80) | 3.11 | 3 | 1.69 | 0.15 |
 | 4 moved since last seen | B PAM | 11 | 65 % (36–85) | 2.68 | 2 | 1.69 | 0.02 |
 | 4 moved since last seen | C PAM, no persistence | 11 | 59 % (32–82) | 2.88 | 2 | 1.97 | 0.06 |
@@ -125,7 +130,7 @@
 | session (10 queries in a row) | A no memory | 6 | 80 % (41–96) | 2.19 | 2 | 1.67 | 0.12 |
 | session (10 queries in a row) | B PAM | 6 | 72 % (34–93) | 2.52 | 1 | 1.78 | 0.10 |
 | session (10 queries in a row) | C PAM, no persistence | 6 | 70 % (33–92) | 2.56 | 1 | 2.11 | 0.15 |
-
+<!-- /RESULTS -->
 
 ### 속성 질의 (W1, 3 cm 안 집합 맞춤)
 
@@ -191,6 +196,60 @@ Total API spend for these rows: $0.643
 - **흉내:** 지우개 둘러보기는 기하 보임 × 잰 재현율로, 보기 사이 검출이 독립이라고 가정한다. 가려짐 과제군은 물체를 덮는 대신 검출을 뺀다.
 - **아직 재지 않음:** 물리 트윈 사전 확인(`physics/` 계획기에 물체별 API 가 아직 없음). 잡기 가능성은 잰 지우개로 대신 채점했다.
 
+### 실패 원인(B PAM)
+
+실패한 B 과제마다 경로에서 주원인 하나를 붙인다: 지금 사진 검출이 닮은 물체였음 · 기억 자리 확인 보기에서 검출을 놓침 · 기억에 맞는
+물체가 있는데 질의가 다른 물체를 1 위로 냄 · 기억이 낡음(마지막으로 본 뒤 옮겨짐) · 그 낱말의 기억 물체가 없음(이름 불일치) · 맞는
+물체지만 2 cm 넘게 벗어남(자세 · 발자국) · 가려짐.
+
+<!-- CAUSES -->
+| Group | Condition | Failures | Cause | Share |
+|---|---|---|---|---|
+| eraser (real GT) | B PAM | 740 | look-alike accepted (current frame) | 41 % |
+| eraser (real GT) | B PAM | 740 | location error > 2 cm (pose / footprint) | 26 % |
+| eraser (real GT) | B PAM | 740 | memory stale (eraser moved since last seen) | 14 % |
+| eraser (real GT) | B PAM | 740 | ranking wrong (memory had it, top-1 is another object) | 12 % |
+| eraser (real GT) | B PAM | 740 | detection missed at the remembered place | 8 % |
+| eraser (real GT) | B PAM (answer only) | 1320 | memory stale (eraser moved since last seen) | 61 % |
+| eraser (real GT) | B PAM (answer only) | 1320 | location error > 2 cm (pose / footprint) | 23 % |
+| eraser (real GT) | B PAM (answer only) | 1320 | ranking wrong (memory had it, top-1 is another object) | 16 % |
+| desk (consensus GT) | B PAM | 88 | look-alike accepted (same-label detection elsewhere) | 49 % |
+| desk (consensus GT) | B PAM | 88 | name mismatch (no memory object for the word) | 32 % |
+| desk (consensus GT) | B PAM | 88 | location error > 2 cm (pose / footprint) | 10 % |
+| desk (consensus GT) | B PAM | 88 | occluded | 9 % |
+| desk (consensus GT) | B PAM (answer only) | 150 | location error > 2 cm (pose / footprint) | 52 % |
+| desk (consensus GT) | B PAM (answer only) | 150 | name mismatch (no memory object for the word) | 40 % |
+| desk (consensus GT) | B PAM (answer only) | 150 | occluded, memory top-1 is another object | 4 % |
+| desk (consensus GT) | B PAM (answer only) | 150 | ranking wrong / name points to another object | 4 % |
+<!-- /CAUSES -->
+
+### 반사실(지우개 시야 밖, 기록 시작 + 쓸기 시작)
+
+줄마다 같은 시뮬(같은 에피소드 · 같은 굴림)에서 하나만 바꿨다.
+
+<!-- WHATIF -->
+| What if | A no memory | B PAM | B PAM (answer only) |
+|---|---|---|---|
+| as measured | 43 % (13.6 s) | 67 % (4.1 s) | 44 % (0.0 s) |
+| current-frame detection checked against memory | 43 % (13.6 s) | 75 % (4.5 s) | 44 % (0.0 s) |
+| confirmed view fused into memory (answer = fused position) | 43 % (13.6 s) | 64 % (4.1 s) | 44 % (0.0 s) |
+| query ranking fixed | 43 % (13.6 s) | 73 % (3.7 s) | 53 % (0.0 s) |
+| detector recall 0.42 → 0.80 | 68 % (9.0 s) | 75 % (3.5 s) | 44 % (0.0 s) |
+| all four | 68 % (9.0 s) | 82 % (3.4 s) | 53 % (0.0 s) |
+<!-- /WHATIF -->
+
+### 모듈별 수정(잰 효과 순)
+
+| # | 수정 | 모듈 | 없애는 실패 | 잰 · 예상 효과 |
+|---|---|---|---|---|
+| 1 | 지금 사진 검출을 받기 전에 기억과 맞춰 봄: 확신 높은 기억 1 위에서 5 cm 넘게 떨어진 같은 이름 검출은 닮은 물체로 보고 기억 자리부터 확인 | 스킬 · 에이전트 방침(`integration/skills/memory.md`, `agent/`) | 닮은 물체 받아들임(지우개 실패 원인 1 위) | <!--G-->B 67 → 75 %<!--/G--> |
+| 2 | 질의 순위: 굳은 같은 이름 물체의 `last_seen` 자리를 다른 물체의 `habitual` 자리보다 앞에, 자주 있던 곳은 그 물체 자신이 `moved` · `occluded` 일 때만 · 오래될수록 줄임, 이름 표의 크기 사전(지우개 ≈ 70 × 25 mm, 주사위 22 × 15 mm), 재식별 합치기의 크기 문턱을 엄격히 | `memory/src/query.rs`, `memory/src/lib.rs` | 순위 틀림(1 일차 기억에서 기억에 지우개가 있던 13 번 중 11 번) | <!--R-->B 67 → 73 %, answer only 44 → 53 %<!--/R--> |
+| 3 | 찾는 물체의 SAM 3 재현율: 질의 낱말을 동적 프롬프트로, 확인 자세에 멈추자마자 키 사진, 기억 자리 둘레 2 배 잘라 분할, 프롬프트별 문턱 | `vision/src/sam3.rs`, `pam/src/segq.rs`, `pam/src/pipe.rs` | 기억 자리에서 검출 놓침 · 둘러보기 놓침(A 도 좋아짐) | <!--C-->B 67 → 75 %, A 43 → 68 %<!--/C--> |
+| 4 | 이름: 마스크를 낸 SAM 3 프롬프트를 강한 이름 투표로, 가까운 말 별칭(`box|상자,박스,container,통`), 질의가 프롬프트 이름에도 맞춤, 일치 문턱을 넘는 후보가 없으면 그렇다고 하고 낱말을 프롬프트로 더해(`/api/prompts?add=`) 둘러봄, 찾으면 `/api/label` 로 사용자 낱말을 붙임 | `vocab/desk.txt`, `pam/src/pipe.rs`(이름 투표), `memory/src/query.rs` | 이름 불일치(책상 실패 원인 상위) | 낱말의 기억 물체가 없는 책상 실패: <!--N-->32 % of B, 40 % of answer-only<!--/N--> |
+| 5 | 자리: 발자국에 물체 높이 반영(지우개 12 mm, 지금 평면 6 mm), 확인되면 ChArUco 보정(`PAM_CALIB`)을 기본으로, 확인 보기 + 기억 광선으로 중심 삼각 측량 | `kin/`, `memory/src/geom.rs`, `slam/` | 2 cm 넘는 자리 오차(자세 · 발자국) | 검증: 정지 지우개 퍼짐 2.0 cm 중 자세 기인 치우침 1.1 cm, 치우침을 없애면 대부분 2 cm 안 |
+
+확인 보기를 기억 자리에 합쳐 답하는 것(한 장 검출 대신)은 이 데이터에서 도움이 없었다(반사실 "confirmed view fused into memory").
+
 ![책상: 성공](../docs/results/bench_desk_success.png)
 ![책상: 시간](../docs/results/bench_desk_time.png)
 ![LLM 비용](../docs/results/bench_llm_cost.png)
@@ -201,26 +260,33 @@ Total API spend for these rows: $0.643
 재사용 기억으로 돌릴 때는 `BENCH_EVAL_DIR` · `BENCH_QUERIES` · `BENCH_MEM_W1` · `BENCH_MEM_W2` · `BENCH_MEM_A` · `BENCH_ATTR_MEM` ·
 `BENCH_ATTR_WORLD` 를 둔다(`data/bench/reuse.env`).
 
-## 실물 팔 규약(16 회, 사용자 승인 뒤에만)
+## 자동 리셋이 들어간 실물 팔 규약(사용자 승인 뒤에만)
 
-PAM 은 읽기만 한다(7755 상태 · 7756 사진). 팔은 이 코드가 아니라 운영자의 skillarm 도구로 움직인다.
+PAM 은 읽기만 한다(7755 상태 · 7756 사진). 팔은 이 코드가 아니라 운영자의 검증된 스크립트 집기 · 놓기로 움직인다
+(`skillarm/vla/runs/real/scripted_eraser_1123d` 방법: 책상 평면 위치 → 9 cm · 4.5 cm 에서 다시 보기 → 움직이는 집게 쪽 약 2 cm 오프셋으로
+짧은 변 IK → 닫기 → 10 cm 들기).
 
-1. **준비.** 검은 매트, 로봇 베이스 기준 표시 자리 네 곳(cm): S1 (19, 2) · S2 (24, −12) · S3 (30, 8) · S4 (15, −10).
-   물체: 지우개(72 × 27 × 12 mm), 테이프 롤, 펜, 흰 주사위 둘(닮은 물체), 돋보기(가리개).
-2. **PAM.** `target/release/pam run --live --ep cuda --mem ~/pam/memory_store/bench_real --serve 127.0.0.1:8094`(따로 둔 기억 폴더,
-   함께 쓰는 GPU 는 먼저 `nvidia-smi`). B 시행마다 먼저 `data/bench/survey_poses.json`(서보 틱)의 둘러보기 자세로 책상을 한 번 쓸어 장면을 보게 한다.
-3. **시행**(조건 2 × 장면 4 × 반복 2, A/B 순서를 번갈아):
+**장면.** 검은 매트, 지우개(72 × 27 × 12 mm), 닮은 물체(흰 주사위 둘 · 흰 블록), 테이프 · 펜, 가림 시행용 돋보기. 놓는 영역은 로봇
+베이스 기준 x 0.15–0.30 m, y −0.12–0.10 m, 다른 물체에서 6 cm 넘게, 집게를 세운 IK 작업 공간 안.
 
-   | 장면 | 놓기 | 시작 자세 |
-   |---|---|---|
-   | 시야 밖 | 지우개 S3 | `look_away`(옆으로 돌림) |
-   | 가려짐 | 쓸기 뒤 지우개 S2 를 돋보기로 덮음 | home |
-   | 옮겨짐 | 쓸기 뒤 카메라가 다른 데를 볼 때 지우개 S1 → S4 | home |
-   | 다음 날 | PAM 을 멈추고 같은 `--mem` 으로 다시 켬, 지우개는 S1 그대로 | home |
+**한 시행(약 60 초).**
 
-   - A: 둘러보기 자세를 가까운 순으로 돌며 그 자세의 이번 사진 검출만 읽는다(`curl -s http://127.0.0.1:8094/api/overlay`).
-     첫 지우개 검출에서 멈추고 그 사진의 발자국으로 집는다.
-   - B: `curl -s 'http://127.0.0.1:8094/api/query?q=지우개&k=3'` → 돌려받은 `view` 틱으로 이동 → `/api/overlay` 로 확인 →
-     `/api/grasp?id=<id>`(`source: live`) 또는 `grasp.center` · `grasp.closing_axis` 로 집기.
-4. **기록**(시행마다): 성공(지우개 5 cm 들어 올림), 다른 물체 집기, 명령에서 집게 닫힘까지 시간, 보기 수, 서보 기록의 관절 이동량,
-   질의 지연. `data/bench/real_trials.csv`(`trial,cond,scenario,ok,wrong_object,time_s,views,joint_rad,notes`).
+| 단계 | 무엇 | 시간 |
+|---|---|---|
+| 1 리셋 | 지우개는 이미 집게에 있음(앞 시행에서, 또는 B 방침으로 다시 집음). 2 cm 격자에서 뽑은 무작위 자리 위로 가서 1.5 cm 까지 내리고 열고 8 cm 물러남. 명령한 놓기 자세가 정답(놓기 오차는 한 번 잼: 10 번, 자) | 12 초 |
+| 2 장면 | 시야 밖: 그 자리를 안 보는 시작 자세(`look_away` 좌 · 우), 가림: 운영자가 돋보기로 덮음(손, 기록), 옮겨짐: 추가 없음(PAM 이 다른 곳에서 봤던 지우개를 놓았으므로), 다음 날: 5 번째 시행마다 같은 `--mem` 으로 PAM 재시작 | 3 초 |
+| 3 명령 | "지우개 집어 줘" → 조건 A 또는 B(4 개씩 ABBA) | – |
+| 4 찾기 | A: 둘러보기 자세(`data/bench/survey_poses.json`)를 가까운 순으로, 이번 사진 검출만 읽음(`GET /api/overlay`). B: `GET /api/query?q=지우개&k=3` → 후보 1 의 `view` 틱 → `/api/overlay` 로 확인(최대 3 장) → 다음 후보 → 둘러보기 | 2–25 초 |
+| 5 집기 | B 는 `GET /api/grasp?id=<id>`, A 는 그 사진 발자국으로 검증된 스크립트 집기 | 10 초 |
+| 6 판정 | 10 cm 들고 2 초 유지. 성공 = 집게가 완전히 닫힌 값보다 60 틱 넘게 덜 닫혀 멈추고 부하 300 넘음(d 실행: 1527 틱, 부하 450) **그리고** 든 뒤 손목 사진에서 두 집게 사이에 물체(PAM 이 `held` 로 표시, `GET /api/object/<id>` 상태). 다른 물체 = 쥔 물체 번호가 지우개가 아님 | 3 초 |
+| 7 다음 | 성공: 쥔 지우개로 바로 다음 시행 1 단계. 실패: B(기억 + 확인)로 다시 집기, 60 초 제한, 넘으면 운영자 호출 | – |
+
+조건마다 20 회(시야 밖 8 · 옮겨짐 4 · 가림 4 · 다음 날 4), 모두 40 회 ≈ 45 분.
+
+**안전.** 기존 가드 유지: 명령마다 최대 0.10 rad, 움직이기 전 경로 시뮬, 계획된 책상 관통 2 mm 넘거나 링크 사이 5 mm 안이면 정지, 집게
+전류 제한, 작업 상자 x 0.08–0.40 m · |y| ≤ 0.20 m · 집게 끝 z ≥ 책상 + 5 mm, 운영자는 비상 정지 앞 · 팔 닿는 범위 밖, 3 번 잇달아
+실패하면 멈춤, 10 회마다 홈 자세 관절값으로 어깨 처짐 확인(재연결 30 번에 0.22 rad 처진 적 있음).
+
+**기록**(시행마다 `data/bench/real_trials.csv`):
+`trial,cond,scenario,place_x,place_y,start_pose,ok,wrong_object,found_s,grasp_s,total_s,views,joint_rad,query_ms,answer_x,answer_y,cause`
+(`cause` 는 실패 원인 표와 같은 분류). PAM 기록(`/api/state` 1 초마다)과 손목 영상을 함께 둔다.

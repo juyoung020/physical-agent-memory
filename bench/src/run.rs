@@ -104,10 +104,34 @@ pub fn run(p: &Paths) {
     for (e, v) in &ec {
         before.insert(("C".to_string(), *e), v.clone());
     }
-    let ecx = EraserCtx { recs: &demo, w1: &w1, tm: &tm, recall, errs: errs.clone(), r_verify, q_ms, before };
+    for f in ["A.json", "B.json"] {
+        let v: Value = serde_json::from_slice(&std::fs::read(p.eval.join(f)).unwrap()).unwrap();
+        for e in v["per_episode"].as_array().unwrap() {
+            before.insert(("pre".to_string(), e["ep"].as_u64().unwrap() as usize), e["pre"].clone());
+        }
+    }
+    for pt in [11usize, 33] {
+        for (k, f) in [("B", format!("B{pt}.json")), ("C", format!("C{pt}.json"))] {
+            if p.eval.join(&f).exists() {
+                for (e, v) in eval_before(&p.eval.join(&f)) {
+                    before.insert((format!("{k}@{pt}"), e), v);
+                }
+            }
+        }
+    }
+    let ecx = EraserCtx { recs: &demo, w1: &w1, tm: &tm, recall, errs: errs.clone(), r_verify, q_ms, before, rank_fix: false, gate_now: false, fuse: false };
     let mut rng = Rng(42);
     // 흉내 부분(둘러보기 · 확인 보기에서의 검출 여부)의 우연을 줄이려고 에피소드마다 10 번 굴림
-    let mut e1: Vec<Trial> = (0..10).flat_map(|d| eraser_trials(&ecx, d)).collect();
+    let main = EraserRun { key_b: "B", key_c: "C", eps: None, family: None, extra_starts: 4 };
+    let mut e1: Vec<Trial> = (0..10).flat_map(|d| eraser_trials(&ecx, d, &main)).collect();
+    // 재시작(다음 날) 뒤 처음 4 과제: B 는 어제 기억을 읽고, C 는 빈 기억에서. 재시작 지점 22(+ 있으면 11 · 33)
+    for (pt, kb, kc) in [(22usize, "B", "C"), (11, "B@11", "C@11"), (33, "B@33", "C@33")] {
+        if !ecx.before.contains_key(&(kb.to_string(), pt)) || !ecx.before.contains_key(&(kc.to_string(), pt)) {
+            continue;
+        }
+        let r = EraserRun { key_b: kb, key_c: kc, eps: Some(pt..pt + 4), family: Some("5 after restart (next day)"), extra_starts: 0 };
+        e1.extend((0..10).flat_map(|d| eraser_trials(&ecx, d, &r)));
+    }
     for t in e1.iter_mut() {
         t.family = format!("eraser: {}", t.family);
     }
@@ -132,8 +156,19 @@ pub fn run(p: &Paths) {
         let right = pre["en_id"].is_u64() && pre["en_id"] == pre["nearest_id"] && pre["nearest_cm"].as_f64().unwrap_or(99.0) <= 3.0;
         let (gc, ax, wd) = (pre["grasp_cm"].as_f64().unwrap_or(99.0), pre["axis_deg"].as_f64().unwrap_or(99.0), pre["grasp_width_mm"].as_f64().unwrap_or(0.0));
         let ok_b = right && gc <= 1.5 && ax <= 15.0 && (wd - 27.0).abs() <= 5.0;
+        let cause_b = if ok_b {
+            String::new()
+        } else if !right {
+            "ranking wrong (query picks another object)".to_string()
+        } else if gc > 1.5 {
+            "grasp centre > 1.5 cm (pose / shape)".to_string()
+        } else if ax > 15.0 {
+            "closing axis > 15° (shape)".to_string()
+        } else {
+            "width off by > 5 mm (shape)".to_string()
+        };
         trials.push(Trial { family: "eraser: 7 find → grasp plan".into(), cond: "B PAM".into(), task: format!("ep{e:02} grasp"), ok: ok_b, err_cm: gc, time_s: q_ms / 1e3, views: 0, joint_rad: 0.0, cam_m: 0.0,
-            note: format!("query picks eraser {right}, centre {gc:.1} cm, axis {ax:.0}°, width {wd:.0} mm") });
+            note: format!("query picks eraser {right}, centre {gc:.1} cm, axis {ax:.0}°, width {wd:.0} mm"), cause: cause_b });
         // A: 단계 0·1 의 마지막 사진(닫기 직전)에서 가장 점수 높은 지우개 검출
         let last = demo.iter().filter(|r| r.ep == Some(*e) && r.phase >= 0 && r.phase <= 1).max_by_key(|r| r.idx);
         let det = last.and_then(|r| r.dets.iter().filter(|d| d.label == "white eraser" && d.score >= SCORE_THR).max_by(|a, b| a.score.total_cmp(&b.score)).cloned());
@@ -147,7 +182,7 @@ pub fn run(p: &Paths) {
             }
             None => (false, "no eraser detection in the last frame".into(), f64::INFINITY),
         };
-        trials.push(Trial { family: "eraser: 7 find → grasp plan".into(), cond: "A no memory".into(), task: format!("ep{e:02} grasp"), ok: ok_a, err_cm: ec, time_s: tm.percept_s, views: 1, joint_rad: 0.0, cam_m: 0.0, note });
+        trials.push(Trial { family: "eraser: 7 find → grasp plan".into(), cond: "A no memory".into(), task: format!("ep{e:02} grasp"), ok: ok_a, err_cm: ec, time_s: tm.percept_s, views: 1, joint_rad: 0.0, cam_m: 0.0, note, cause: String::new() });
     }
 
     // E2 쓸기 세계: 같은 세션 기억(mW1 · mW2)
@@ -249,7 +284,46 @@ pub fn run(p: &Paths) {
             }
         }
     }
+    // 실패 원인(B PAM, 답만 포함): 지우개 · 책상 따로, 몫
+    let mut cause_md = String::from("| Group | Condition | Failures | Cause | Share |\n|---|---|---|---|---|\n");
+    let mut cause_json = vec![];
+    for (grp, pick) in [("eraser (real GT)", true), ("desk (consensus GT)", false)] {
+        for cond in ["B PAM", "B PAM (answer only)"] {
+            let fails: Vec<&Trial> = trials.iter().filter(|t| t.cond == cond && !t.ok && t.family.starts_with("eraser: ") == pick && !t.family.contains("attribute") && !t.family.contains("grasp") && !t.family.starts_with("session")).collect();
+            let mut c: BTreeMap<String, usize> = BTreeMap::new();
+            for t in &fails {
+                *c.entry(if t.cause.is_empty() { "other".into() } else { t.cause.clone() }).or_default() += 1;
+            }
+            let mut v: Vec<(String, usize)> = c.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            for (k, n) in &v {
+                cause_md += &format!("| {grp} | {cond} | {} | {k} | {:.0} % |\n", fails.len(), *n as f64 / fails.len().max(1) as f64 * 100.0);
+                cause_json.push(json!({"group": grp, "cond": cond, "failures": fails.len(), "cause": k, "n": n}));
+            }
+        }
+    }
+    // 반사실(지우개 시야 밖): 검출 재현율 0.42 → 0.8, 질의 순위 고침, 둘 다
+    let mut whatif_md = String::from("| What if | A no memory | B PAM | B PAM (answer only) |\n|---|---|---|---|\n");
+    for (name, rc, fix, gate, fuse) in [
+        ("as measured", recall, false, false, false),
+        ("current-frame detection checked against memory", recall, false, true, false),
+        ("confirmed view fused into memory (answer = fused position)", recall, false, false, true),
+        ("query ranking fixed", recall, true, false, false),
+        ("detector recall 0.42 → 0.80", 0.80, false, false, false),
+        ("all four", 0.80, true, true, true),
+    ] {
+        let cx2 = EraserCtx { recs: &demo, w1: &w1, tm: &tm, recall: rc, errs: errs.clone(), r_verify, q_ms, before: ecx.before.clone(), rank_fix: fix, gate_now: gate, fuse };
+        let ts: Vec<Trial> = (0..10).flat_map(|d| eraser_trials(&cx2, d, &main)).filter(|t| t.family.starts_with("2 out of view")).collect();
+        let rate = |c: &str| {
+            let v: Vec<&Trial> = ts.iter().filter(|t| t.cond == c).collect();
+            let ok = v.iter().filter(|t| t.ok).count();
+            format!("{:.0} % ({:.1} s)", ok as f64 / v.len().max(1) as f64 * 100.0, median(v.iter().map(|t| t.time_s).collect()))
+        };
+        whatif_md += &format!("| {name} | {} | {} | {} |\n", rate("A no memory"), rate("B PAM"), rate("B PAM (answer only)"));
+    }
+    md += &format!("\n{cause_md}\n{whatif_md}");
     let meta = json!({
+        "failure_causes": cause_json,
         "time_model": tm, "eraser_detector_recall": recall, "eraser_in_view_frames": n_in_view, "verify_radius_m": r_verify,
         "query_ms_median": q_ms,
         "worlds": [{"name": w1.name, "views": w1.recs.len(), "survey": w1.survey.len(), "cells_cm2": w1.cover_cells, "gt_objects": gt1},
@@ -257,8 +331,13 @@ pub fn run(p: &Paths) {
         "attribute_detail": at_detail,
     });
     let res = json!({"meta": meta, "summary": a.iter().map(|(k, v)| json!({"family": k.0, "cond": k.1, "stats": v})).collect::<Vec<_>>(), "trials": trials});
+    // BENCH_TAG=<이름>: 전/후 비교용으로 results_<이름>.{json,md} 도 남김(굴림 · 시드는 고정이라 같은 과제끼리 견줌)
     std::fs::write(p.data.join("results.json"), serde_json::to_vec_pretty(&res).unwrap()).unwrap();
     std::fs::write(p.data.join("results.md"), &md).unwrap();
+    if let Ok(tag) = std::env::var("BENCH_TAG") {
+        std::fs::write(p.data.join(format!("results_{tag}.json")), serde_json::to_vec_pretty(&res).unwrap()).unwrap();
+        std::fs::write(p.data.join(format!("results_{tag}.md")), &md).unwrap();
+    }
     println!("{md}");
     println!("{}", serde_json::to_string_pretty(&res["meta"]["attribute_detail"]).unwrap());
 

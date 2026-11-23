@@ -23,4 +23,17 @@ run C $P run --ep cuda --replay $D/real_demo/eraser_1123 --replay $D/real_depth/
 run W1 $P run --ep cuda --replay $D/real_depth/sweep_1123 --mem $O/mW1
 [ -e $O/W2.done ] || rm -rf $O/mW2
 run W2 $P run --ep cuda --replay $D/real_depth/sweep_1123b --mem $O/mW2
+# 재시작 지점 더(11 · 33): 앞부분 기억 → (+1 일 이어 감 | 빈 기억) 으로 첫 4 에피소드
+[ -e $O/P11.done ] || rm -rf $O/mP11
+run P11 $P run --ep cuda --replay $D/real_depth/sweep_1123 --replay $D/real_demo/eraser_1123 --eps 0-10 --mem $O/mP11 --eval $O/P11.json
+[ -e $O/B11.done ] || { rm -rf $O/mB11; cp -r $O/mP11 $O/mB11; }
+run B11 $P run --ep cuda --replay $D/real_demo/eraser_1123 --eps 11-14 --time-offset 86400 --mem $O/mB11 --eval $O/B11.json
+[ -e $O/C11.done ] || rm -rf $O/mC11
+run C11 $P run --ep cuda --replay $D/real_demo/eraser_1123 --eps 11-14 --time-offset 86400 --mem $O/mC11 --eval $O/C11.json
+[ -e $O/P33.done ] || { rm -rf $O/mP33; cp -r $O/mA $O/mP33; }
+run P33 $P run --ep cuda --replay $D/real_demo/eraser_1123 --eps 22-32 --mem $O/mP33 --eval $O/P33.json
+[ -e $O/B33.done ] || { rm -rf $O/mB33; cp -r $O/mP33 $O/mB33; }
+run B33 $P run --ep cuda --replay $D/real_demo/eraser_1123 --eps 33-36 --time-offset 86400 --mem $O/mB33 --eval $O/B33.json
+[ -e $O/C33.done ] || rm -rf $O/mC33
+run C33 $P run --ep cuda --replay $D/real_demo/eraser_1123 --eps 33-36 --time-offset 86400 --mem $O/mC33 --eval $O/C33.json
 echo ALLDONE

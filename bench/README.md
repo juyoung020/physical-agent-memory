@@ -10,7 +10,7 @@ arm time model, so the only difference between conditions is the memory. Everyth
 
 On 27 recorded pick episodes that start with the eraser **out of view** (measured ground truth), PAM finds it in a
 median **4.0 s with 3 camera views**, compared with **13.6 s and 8 views** without memory: **3.4× faster, 2.7× fewer
-views**, and more often right (71 % vs 57 %). In the first four tasks after a **restart (next day)**, PAM with persistent
+views**, and more often right (71 % vs 57 %). Over 176 further out-of-view start poses (44 episodes × 4 sweep poses) the gap is 66 % vs 41 % (4.1 s vs 13.5 s), with non-overlapping 95 % intervals. In the first four tasks after a **restart (next day)**, PAM with persistent
 memory succeeds 92 % in 1.4 s; the same PAM whose memory is wiped at restart succeeds 75 % in 5.2 s.
 **Grasp plans** taken from memory just before the gripper closes are within tolerance (centre ≤ 1.5 cm, closing axis ≤ 15°,
 width 27 ± 5 mm) in 55 % of episodes, against 25 % from the single current frame. With an **LLM agent** (Claude Haiku 5.5 and Sonnet 5.5),
@@ -80,7 +80,8 @@ Sources of this run: perception cache from this benchmark; PAM memory and episod
 validation replays (`data/validate`, eraser episodes; restart and no-persistence runs) and the SAM 3 session-1 replay
 (`data/sam3_A`, sweeps and attributes). 
 
-**Eraser, 44 real episodes, measured ground truth** (each episode drawn 10×; `tasks` = episodes)
+<!-- RESULTS -->
+**Eraser, 44 real episodes, measured ground truth** (each episode drawn 10×; `tasks` = episodes, or episodes × start poses; the interval treats start poses as independent)
 
 | Task family | Condition | tasks | Success (95 % CI) | Median time (s) | Median views | Median joint travel (rad) | Median camera path (m) |
 |---|---|---|---|---|---|---|---|
@@ -92,6 +93,10 @@ validation replays (`data/validate`, eraser episodes; restart and no-persistence
 | 2 out of view | B PAM | 27 | 71 % (53–85) | 3.95 | 3 | 3.15 | 0.18 |
 | 2 out of view | C PAM, no persistence | 27 | 67 % (48–82) | 4.51 | 4 | 3.47 | 0.20 |
 | 2 out of view | B PAM (answer only) | 27 | 33 % (19–52) | 0.01 | 0 | 0.00 | 0.00 |
+| 2 out of view (sweep start poses) | A no memory | 176 | 41 % (34–49) | 13.53 | 8 | 9.53 | 0.76 |
+| 2 out of view (sweep start poses) | B PAM | 176 | 66 % (59–73) | 4.11 | 3 | 3.12 | 0.16 |
+| 2 out of view (sweep start poses) | C PAM, no persistence | 176 | 61 % (54–68) | 4.50 | 4 | 3.38 | 0.18 |
+| 2 out of view (sweep start poses) | B PAM (answer only) | 176 | 45 % (38–53) | 0.01 | 0 | 0.00 | 0.00 |
 | 4 moved since last seen | A no memory | 11 | 56 % (29–80) | 3.11 | 3 | 1.69 | 0.15 |
 | 4 moved since last seen | B PAM | 11 | 65 % (36–85) | 2.68 | 2 | 1.69 | 0.02 |
 | 4 moved since last seen | C PAM, no persistence | 11 | 59 % (32–82) | 2.88 | 2 | 1.97 | 0.06 |
@@ -131,7 +136,7 @@ validation replays (`data/validate`, eraser episodes; restart and no-persistence
 | session (10 queries in a row) | A no memory | 6 | 80 % (41–96) | 2.19 | 2 | 1.67 | 0.12 |
 | session (10 queries in a row) | B PAM | 6 | 72 % (34–93) | 2.52 | 1 | 1.78 | 0.10 |
 | session (10 queries in a row) | C PAM, no persistence | 6 | 70 % (33–92) | 2.56 | 1 | 2.11 | 0.15 |
-
+<!-- /RESULTS -->
 
 ### Attribute queries (W1, set match within 3 cm)
 
@@ -202,6 +207,62 @@ Success uses the same detector-consensus ground truth as the desk table; PAM's r
 - **Not measured yet:** the physics twin precheck (the planner in `physics/` has no per-object API yet); grasp
   feasibility is scored against the measured eraser instead.
 
+### Failure causes (B PAM)
+
+Every failed B task gets one primary cause from its path: the current-frame detection was a look-alike; the verify
+views missed the object at the remembered place; the query ranked another object first although memory held the
+right one; memory was stale (the object moved since last seen); the word has no memory object (name mismatch); the
+answer is the right object but > 2 cm off (pose / footprint); occluded.
+
+<!-- CAUSES -->
+| Group | Condition | Failures | Cause | Share |
+|---|---|---|---|---|
+| eraser (real GT) | B PAM | 740 | look-alike accepted (current frame) | 41 % |
+| eraser (real GT) | B PAM | 740 | location error > 2 cm (pose / footprint) | 26 % |
+| eraser (real GT) | B PAM | 740 | memory stale (eraser moved since last seen) | 14 % |
+| eraser (real GT) | B PAM | 740 | ranking wrong (memory had it, top-1 is another object) | 12 % |
+| eraser (real GT) | B PAM | 740 | detection missed at the remembered place | 8 % |
+| eraser (real GT) | B PAM (answer only) | 1320 | memory stale (eraser moved since last seen) | 61 % |
+| eraser (real GT) | B PAM (answer only) | 1320 | location error > 2 cm (pose / footprint) | 23 % |
+| eraser (real GT) | B PAM (answer only) | 1320 | ranking wrong (memory had it, top-1 is another object) | 16 % |
+| desk (consensus GT) | B PAM | 88 | look-alike accepted (same-label detection elsewhere) | 49 % |
+| desk (consensus GT) | B PAM | 88 | name mismatch (no memory object for the word) | 32 % |
+| desk (consensus GT) | B PAM | 88 | location error > 2 cm (pose / footprint) | 10 % |
+| desk (consensus GT) | B PAM | 88 | occluded | 9 % |
+| desk (consensus GT) | B PAM (answer only) | 150 | location error > 2 cm (pose / footprint) | 52 % |
+| desk (consensus GT) | B PAM (answer only) | 150 | name mismatch (no memory object for the word) | 40 % |
+| desk (consensus GT) | B PAM (answer only) | 150 | occluded, memory top-1 is another object | 4 % |
+| desk (consensus GT) | B PAM (answer only) | 150 | ranking wrong / name points to another object | 4 % |
+<!-- /CAUSES -->
+
+### What if (eraser, out of view, recorded + sweep starts)
+
+Each row changes one thing in the same simulation (same episodes, same draws).
+
+<!-- WHATIF -->
+| What if | A no memory | B PAM | B PAM (answer only) |
+|---|---|---|---|
+| as measured | 43 % (13.6 s) | 67 % (4.1 s) | 44 % (0.0 s) |
+| current-frame detection checked against memory | 43 % (13.6 s) | 75 % (4.5 s) | 44 % (0.0 s) |
+| confirmed view fused into memory (answer = fused position) | 43 % (13.6 s) | 64 % (4.1 s) | 44 % (0.0 s) |
+| query ranking fixed | 43 % (13.6 s) | 73 % (3.7 s) | 53 % (0.0 s) |
+| detector recall 0.42 → 0.80 | 68 % (9.0 s) | 75 % (3.5 s) | 44 % (0.0 s) |
+| all four | 68 % (9.0 s) | 82 % (3.4 s) | 53 % (0.0 s) |
+<!-- /WHATIF -->
+
+### Fixes by module (ordered by measured effect)
+
+| # | Fix | Module | Failure it removes | Measured / expected effect |
+|---|---|---|---|---|
+| 1 | Check a current-frame detection against memory before accepting it: a same-label detection more than 5 cm from a confident memory top-1 is treated as a look-alike and the remembered place is verified first | skill / agent policy (`integration/skills/memory.md`, `agent/`) | look-alike accepted (largest eraser cause) | <!--G-->B 67 → 75 %<!--/G--> |
+| 2 | Query ranking: a confirmed same-name object's `last_seen` place outranks another object's `habitual` place; habitual places only for the object itself when `moved` / `occluded`, decayed with age; size prior from the vocabulary (eraser ≈ 70 × 25 mm, dice 22 × 15 mm); strict size gate on re-identification merges | `memory/src/query.rs`, `memory/src/lib.rs` | ranking wrong (in session-1 memory 11 of 13 misses where memory held the eraser) | <!--R-->B 67 → 73 %, answer only 44 → 53 %<!--/R--> |
+| 3 | SAM 3 recall on the queried object: add the query word as a dynamic prompt, run a keyframe as soon as the arm stops at a verify pose, and segment a 2× crop around the remembered place; per-prompt thresholds | `vision/src/sam3.rs`, `pam/src/segq.rs`, `pam/src/pipe.rs` | detection missed at the remembered place; survey misses (also helps A) | <!--C-->B 67 → 75 %, A 43 → 68 %<!--/C--> |
+| 4 | Names: use the SAM 3 prompt that produced a mask as a strong name vote, add near-synonym aliases (`box|상자,박스,container,통`), let the query match prompt labels; when no candidate reaches the match threshold, say so, add the word as a prompt (`/api/prompts?add=`) and survey; label the found object with the user's word (`/api/label`) | `vocab/desk.txt`, `pam/src/pipe.rs` (name votes), `memory/src/query.rs` | name mismatch (largest desk cause together with look-alikes) | desk failures with no memory object for the word: <!--N-->32 % of B, 40 % of answer-only<!--/N--> |
+| 5 | Location: answer with the object's height in the footprint (eraser 12 mm, plane now 6 mm), apply the ChArUco calibration (`PAM_CALIB`) by default after it is confirmed, triangulate the centre from the verify view plus memory rays | `kin/`, `memory/src/geom.rs`, `slam/` | location error > 2 cm (pose / footprint) | validation: stationary-eraser spread 2.0 cm with 1.1 cm pose-induced bias; removing the bias brings most of these inside 2 cm |
+
+Fusing the confirming view into the memory position (instead of answering the single-frame detection) does not help
+on this data (row "confirmed view fused into memory").
+
 ![Desk: success](../docs/results/bench_desk_success.png)
 ![Desk: time](../docs/results/bench_desk_time.png)
 
@@ -238,29 +299,37 @@ $P run --ep cuda --replay $D/real_depth/sweep_1123b --mem data/bench/mW2
 To rerun on reused memories, set `BENCH_EVAL_DIR`, `BENCH_QUERIES`, `BENCH_MEM_W1`, `BENCH_MEM_W2`, `BENCH_MEM_A`,
 `BENCH_ATTR_MEM`, `BENCH_ATTR_WORLD` (see `data/bench/reuse.env`).
 
-## Real-arm protocol (16 trials, run only after the user approves)
+## Real-arm protocol with automatic reset (run only after the user approves)
 
-PAM stays read-only (7755 state, 7756 frames). The arm is moved by the operator's skillarm tools, not by this code.
+PAM stays read-only (7755 state, 7756 frames). The arm is moved by the operator's validated scripted pick and place
+(the method of `skillarm/vla/runs/real/scripted_eraser_1123d`: desk-plane localisation, re-look at 9 cm and 4.5 cm,
+IK on the short side with the moving-jaw offset of about 2 cm, close, lift 10 cm), not by this code.
 
-1. **Setup.** Black mat, four marked spots in the robot base frame (cm): S1 (19, 2), S2 (24, −12), S3 (30, 8), S4 (15, −10).
-   Objects: eraser (72 × 27 × 12 mm), tape roll, pen, two white dice (look-alikes), magnifier (occluder).
-2. **PAM.** `target/release/pam run --live --ep cuda --mem ~/pam/memory_store/bench_real --serve 127.0.0.1:8094`
-   (a separate memory folder; on a shared GPU check `nvidia-smi` first). Before each B trial, sweep the desk once
-   with the survey poses in `data/bench/survey_poses.json` (servo ticks) so PAM has seen the scene.
-3. **Trials** (2 conditions × 4 scenarios × 2 repeats; alternate A/B order):
+**Scene.** Black mat; eraser (72 × 27 × 12 mm); look-alikes: two white dice and a white block; tape, pen; magnifier
+for occlusion trials. Placement area: x 0.15–0.30 m, y −0.12–0.10 m in the robot base frame, every placement at
+least 6 cm from other objects and inside the IK workspace with the gripper vertical.
 
-   | Scenario | Placement | Start pose |
-   |---|---|---|
-   | out of view | eraser at S3 | `look_away` (pan to the side) |
-   | occluded | eraser at S2 under the magnifier after the sweep | home |
-   | moved | after the sweep move the eraser S1 → S4 while the camera looks away | home |
-   | next day | stop PAM, restart with the same `--mem`, eraser untouched at S1 | home |
+**One trial (about 60 s).**
 
-   - A: visit the survey poses nearest-first; at each pose read this frame's detections only
-     (`curl -s http://127.0.0.1:8094/api/overlay`, detection boxes of the current frame); stop at the first eraser
-     detection and grasp it from that frame's footprint.
-   - B: `curl -s 'http://127.0.0.1:8094/api/query?q=지우개&k=3'` → move to the returned `view` ticks → confirm in
-     `/api/overlay` → grasp from `/api/grasp?id=<id>` (`source: live`) or `grasp.center` / `grasp.closing_axis`.
-4. **Record** per trial: success (eraser lifted 5 cm), wrong-object grasps, time from command to gripper close,
-   number of views, joint travel from the servo log, query latency. Log to `data/bench/real_trials.csv`
-   (`trial,cond,scenario,ok,wrong_object,time_s,views,joint_rad,notes`).
+| Step | What | Time |
+|---|---|---|
+| 1 reset | the eraser is already in the gripper (from the previous trial, or re-acquired with the B policy); move above a random placement spot drawn from a 2 cm grid, lower to 1.5 cm, open, retreat 8 cm. The commanded place pose is the ground truth (place error measured once: 10 placements with a ruler) | 12 s |
+| 2 scenario | out of view: move to a start pose that does not see the spot (`look_away` left/right); occluded: operator covers the eraser with the magnifier (manual, logged); moved: no extra step (the eraser was placed while PAM saw it elsewhere); next day: restart PAM with the same `--mem` before every 5th trial | 3 s |
+| 3 command | "지우개 집어 줘" → condition A or B (ABBA blocks of 4) | – |
+| 4 find | A: survey poses (`data/bench/survey_poses.json`) nearest-first, reading only this frame's detections (`GET /api/overlay`); B: `GET /api/query?q=지우개&k=3` → `view` ticks of candidate 1 → confirm in `/api/overlay` (up to 3 frames) → next candidate → survey | 2–25 s |
+| 5 grasp | pick with the validated scripted grasp from `GET /api/grasp?id=<id>` (B) or the frame's footprint (A) | 10 s |
+| 6 judge | lift 10 cm, hold 2 s. Success = gripper stops ≥ 60 ticks short of fully closed with load ≥ 300 (the d-run stopped at 1527 ticks, load 450) **and** the post-lift wrist frame shows the object between the jaws (PAM marks the object `held`; `GET /api/object/<id>` state). Wrong object = the held object's id is not the eraser's | 3 s |
+| 7 next | success: the held eraser goes to step 1 of the next trial; failure: re-acquire with B (memory + confirm), 60 s limit, else stop for the operator | – |
+
+20 trials per condition and scenario mix (out of view 8, moved 4, occluded 4, next day 4) ≈ 40 trials ≈ 45 minutes.
+
+**Safety.** The existing guard stays on: at most 0.10 rad per command, path simulated before every move, stop if the
+planned desk penetration exceeds 2 mm or links come within 5 mm; gripper current limit; workspace box
+x 0.08–0.40 m, |y| ≤ 0.20 m, z ≥ desk + 5 mm for the fingertips; operator at the emergency stop and out of the arm's
+reach; pause after 3 consecutive failures; check the shoulder sag (0.22 rad over 30 reconnects was seen) every 10 trials
+by reading joint state at home.
+
+**Log** per trial to `data/bench/real_trials.csv`:
+`trial,cond,scenario,place_x,place_y,start_pose,ok,wrong_object,found_s,grasp_s,total_s,views,joint_rad,query_ms,answer_x,answer_y,cause`
+(`cause` uses the same classes as the failure table). The PAM log (`/api/state` every second) and the wrist video
+are kept with it.
