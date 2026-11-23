@@ -486,6 +486,13 @@ pub fn align_metric_track(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: 
             }
         }
     };
+    // 저차 보정장(PAM_FIT_LOWFREQ=1 평면 · 2 이차): 선형 맞춤 뒤 남는 장면 전체 기울기 · 휨을 책상 화소(짝수 칸)로 맞춤.
+    // 맞추기 전 · 뒤 책상 상대 오차 중앙값을 홀수 칸(맞춤에 안 쓴 칸)에서 재서 기록
+    let mut out = out;
+    let lf = lowfreq_order();
+    let res_before = desk_res(&out, w, h, cam, intr, desk);
+    let lf_ok = lf > 0 && lowfreq_fit(&mut out, w, h, cam, intr, desk, lf).is_some();
+    let res_after = if lf_ok { desk_res(&out, w, h, cam, intr, desk) } else { res_before };
     // 엔진 배율 일관성(최근 30 장 중앙값 ±10 %, PAM_SCALE_TOL)
     let consistent = {
         let mut s = SCALES.lock().unwrap();
@@ -502,7 +509,11 @@ pub fn align_metric_track(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: 
         }
         ok
     };
-    LAST_FIT_OK.store(fit || consistent, std::sync::atomic::Ordering::Relaxed);
+    // 깊이 믿음: 책상 선형 맞춤, 또는 저차 보정 뒤 맞춤에 안 쓴 책상 칸 오차 < 3 %(PAM_FIT_LOWFREQ), 또는 배율 일치 — 배율 일치는
+    // 책상이 안 보일 때만(책상이 보이는데 맞춤이 안 되면 그 장면 깊이가 책상과 어긋난다는 증거라 믿지 않음; PAM_DESK_VETO=1 일 때)
+    let fit_lf = lf_ok && res_after < 0.03;
+    let veto = desk_veto() && raw_fit.is_some();
+    LAST_FIT_OK.store(fit || fit_lf || (consistent && !veto), std::sync::atomic::Ordering::Relaxed);
     let fkv = FK_LOG.lock().unwrap().remove(&t.to_bits()).map(|x| (if x.0.is_finite() { serde_json::json!(x.0) } else { serde_json::Value::Null }, x.1)).unwrap_or((serde_json::Value::Null, 0));
     let mut lg = LOG.lock().unwrap();
     if lg.is_none() {
@@ -510,7 +521,7 @@ pub fn align_metric_track(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: 
     }
     if let Some(f) = lg.as_mut() {
         use std::io::Write;
-        let _ = writeln!(f, "{}", serde_json::json!({"t": t, "scale": scale, "views": views, "a": ab.0, "b": ab.1, "desk_absrel": rel, "fit": fit, "consistent": consistent, "cam_z": cam.p[2], "fk_scale": fkv.0, "n_stereo": fkv.1, "raw_fit": raw_fit.map(|r| [r.0, r.1, r.2])}));
+        let _ = writeln!(f, "{}", serde_json::json!({"t": t, "scale": scale, "views": views, "a": ab.0, "b": ab.1, "desk_absrel": rel, "fit": fit, "consistent": consistent, "cam_z": cam.p[2], "fk_scale": fkv.0, "n_stereo": fkv.1, "raw_fit": raw_fit.map(|r| [r.0, r.1, r.2]), "desk_res_holdout": [res_before, res_after], "lowfreq": lf_ok, "fit_lf": fit_lf, "veto": veto}));
     }
     out
 }
@@ -649,4 +660,143 @@ fn smooth_tol() -> f64 {
 /// 마지막 장면의 깊이 믿음(책상 맞춤 또는 배율 일치) — 오프라인 재생용
 pub fn last_fit_ok() -> bool {
     LAST_FIT_OK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 저차 보정장 차수(PAM_FIT_LOWFREQ: 0 끔(기본) · 1 평면 · 2 이차)
+fn lowfreq_order() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PAM_FIT_LOWFREQ").ok().and_then(|s| s.parse().ok()).unwrap_or(0))
+}
+
+/// 장면 깊이의 저차 왜곡 보정: d' = (a + c·x + e·y [+ f·x² + g·y² + k·x·y])·d + b 를 책상 화소의 평면 깊이에 강건 최소제곱으로 맞춰
+/// 화면 전체에 적용(x, y = 정규 화소 좌표). 책상 표본이 화면 한쪽에만 몰리면(넓이 부족) 기울기 항을 믿을 수 없어 맞추지 않음.
+/// 돌려줌: (맞춘 뒤 책상 상대 잔차 중앙값, 표본 수)
+pub fn lowfreq_fit(z: &mut [f32], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, desk: &dyn Fn(usize, usize) -> bool, order: usize) -> Option<(f64, usize)> {
+    let np = if order >= 2 { 7 } else { 4 };
+    let feat = |x: f64, y: f64, d: f64| -> Vec<f64> {
+        let mut f = vec![d, x * d, y * d, 1.0];
+        if np == 7 {
+            f.extend([x * x * d, y * y * d, x * y * d]);
+        }
+        f
+    };
+    let mut pts: Vec<(Vec<f64>, f64)> = vec![];
+    let (mut umin, mut umax, mut vmin, mut vmax) = (w, 0, h, 0);
+    for v in (4..h).step_by(8) {
+        for u in (4..w).step_by(8) {
+            if (u / 8 + v / 8) % 2 != 0 || !desk(u, v) {
+                continue;
+            }
+            let d = z[v * w + u] as f64;
+            let pz = plane_z(cam, intr, u as f64 + 0.5, v as f64 + 0.5);
+            if !(0.08..0.8).contains(&pz) || !(0.05..2.0).contains(&d) {
+                continue;
+            }
+            let dc = intr.cam_dir(u as f64 + 0.5, v as f64 + 0.5);
+            pts.push((feat(dc[0], -dc[1], d), pz));
+            (umin, umax, vmin, vmax) = (umin.min(u), umax.max(u), vmin.min(v), vmax.max(v));
+        }
+    }
+    if pts.len() < 100 || (umax - umin) < w / 3 || (vmax - vmin) < h / 4 {
+        return None;
+    }
+    // 강건: 두 번 풀고, 두 번째는 첫 잔차 상위 25 % 를 뺌
+    let solve = |use_: &dyn Fn(usize) -> bool| -> Option<Vec<f64>> {
+        let mut a = vec![vec![0f64; np]; np];
+        let mut b = vec![0f64; np];
+        for (i, (f, t)) in pts.iter().enumerate() {
+            if !use_(i) {
+                continue;
+            }
+            for r in 0..np {
+                for c in 0..np {
+                    a[r][c] += f[r] * f[c];
+                }
+                b[r] += f[r] * t;
+            }
+        }
+        for r in 0..np {
+            a[r][r] += 1e-9;
+        }
+        solve_n(a, b)
+    };
+    let pred = |p: &[f64], f: &[f64]| -> f64 { p.iter().zip(f).map(|(a, b)| a * b).sum() };
+    let p0 = solve(&|_| true)?;
+    let mut r: Vec<f64> = pts.iter().map(|(f, t)| (pred(&p0, f) - t).abs()).collect();
+    let mut rs = r.clone();
+    rs.sort_by(|a, b| a.total_cmp(b));
+    let cut = rs[(rs.len() as f64 * 0.75) as usize];
+    let p = solve(&|i| r[i] <= cut)?;
+    // 보정이 터무니없으면(배율 0.3 배 아래 · 3 배 위) 버림 — 받아들일지는 부르는 쪽이 맞춤에 안 쓴 칸의 오차로 정함
+    if !(0.3..3.0).contains(&p[0]) {
+        return None;
+    }
+    r = pts.iter().map(|(f, t)| (pred(&p, f) - t).abs() / t).collect();
+    r.sort_by(|a, b| a.total_cmp(b));
+    for v in 0..h {
+        for u in 0..w {
+            let d = z[v * w + u] as f64;
+            if d <= 0.0 {
+                continue;
+            }
+            let dc = intr.cam_dir(u as f64 + 0.5, v as f64 + 0.5);
+            let nd = pred(&p, &feat(dc[0], -dc[1], d));
+            z[v * w + u] = if nd > 0.0 { nd as f32 } else { 0.0 };
+        }
+    }
+    Some((r[r.len() / 2], pts.len()))
+}
+
+/// n×n 가우스 소거(부분 피벗)
+fn solve_n(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    let n = b.len();
+    for c in 0..n {
+        let piv = (c..n).max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs()))?;
+        if a[piv][c].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(c, piv);
+        b.swap(c, piv);
+        for r in c + 1..n {
+            let f = a[r][c] / a[c][c];
+            for k in c..n {
+                a[r][k] -= f * a[c][k];
+            }
+            b[r] -= f * b[c];
+        }
+    }
+    let mut x = vec![0f64; n];
+    for r in (0..n).rev() {
+        let s: f64 = (r + 1..n).map(|k| a[r][k] * x[k]).sum();
+        x[r] = (b[r] - s) / a[r][r];
+    }
+    Some(x)
+}
+
+/// 책상 화소(홀수 칸 = 맞춤에 안 쓴 칸)의 깊이 상대 오차 중앙값(평면 깊이 기준). 표본 50 미만이면 NaN
+fn desk_res(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, desk: &dyn Fn(usize, usize) -> bool) -> f64 {
+    let mut r = vec![];
+    for v in (4..h).step_by(8) {
+        for u in (4..w).step_by(8) {
+            if (u / 8 + v / 8) % 2 != 1 || !desk(u, v) {
+                continue;
+            }
+            let pz = plane_z(cam, intr, u as f64 + 0.5, v as f64 + 0.5);
+            let d = z[v * w + u] as f64;
+            if (0.08..0.8).contains(&pz) && d > 0.0 {
+                r.push((d - pz).abs() / pz);
+            }
+        }
+    }
+    if r.len() < 50 {
+        return f64::NAN;
+    }
+    r.sort_by(|a, b| a.total_cmp(b));
+    r[r.len() / 2]
+}
+
+/// 책상이 보이는데 맞춤이 안 된 장면은 배율 일치로도 믿지 않음(PAM_DESK_VETO=1, 기본 꺼짐)
+fn desk_veto() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PAM_DESK_VETO").is_ok_and(|s| s == "1"))
 }
