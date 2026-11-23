@@ -1,0 +1,15 @@
+# 조건 B 질의(쓸기 과제 이름 = SAM 3 프롬프트, "white eraser" → "eraser") + 한국어
+eraser
+white block
+tape
+magnifier
+pen
+plastic bag
+stapler
+box
+phone
+지우개
+테이프
+펜
+상자
+돋보기
