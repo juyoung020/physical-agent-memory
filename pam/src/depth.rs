@@ -344,20 +344,19 @@ fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
     }
     Some(x)
 }
-
-/// 실시간 여러 시점 깊이(DA3 any-view, pam-infer `da3mv`): 지금 사진 + 최근 키 사진(카메라 2 cm · 5° 넘게 움직일 때, 최대 12 장) 중
-/// 지금과 기선 ≥ 5 cm · 서로 ≥ 5 cm · 25 cm 안 · 광축 40° 안을 먼 순으로 K−1 장, FK 자세 · 내부 파라미터를 함께 넣어 미터 깊이.
-/// 지금 사진의 깊이만 돌려줌(책상 선형 맞춤은 align 이 함)
+/// 실시간 여러 시점 깊이(DA3 any-view 스트리밍, pam-infer `Model::depth_step`): 엔진이 키프레임 링(인코딩 캐시)과 시점 고르기를 맡고,
+/// 장면마다 지금 사진만 새로 인코딩해 K 장(지금 + 링 K−1)으로 지금 사진의 미터 깊이 · 신뢰도를 낸다. 책상 선형 맞춤은 align 이 함
 pub struct Da3MvLive {
     m: pam_infer::Model,
-    ring: std::collections::VecDeque<(Vec<u8>, kin::Pose)>,
     pub k: usize,
     pub last_ms: f64,
+    /// 마지막 장면의 신뢰도(w×h, 0..1 로 줄인 것)
+    pub conf: Vec<f32>,
 }
 impl Da3MvLive {
     pub fn open(dir: &Path, k: usize, mem_mb: usize) -> Result<Da3MvLive, String> {
         let m = pam_infer::Model::open("da3mv", &dir.to_string_lossy(), mem_mb, &crate::home("~/pam/models/.cache").to_string_lossy())?;
-        Ok(Da3MvLive { m, ring: Default::default(), k: k.clamp(1, 8), last_ms: 0.0 })
+        Ok(Da3MvLive { m, k: k.clamp(1, 8), last_ms: 0.0, conf: vec![] })
     }
     fn k9(i: &kin::Intr) -> [f32; 9] {
         [i.f as f32, 0.0, i.cx as f32, 0.0, i.fy as f32, i.cy as f32, 0.0, 0.0, 1.0]
@@ -374,44 +373,9 @@ impl Da3MvLive {
     }
     pub fn run(&mut self, rgb: &[u8], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr) -> Result<(Vec<f32>, usize, usize), String> {
         let t0 = std::time::Instant::now();
-        let fwd = |c: &kin::Pose| kin::col(&c.r, 2);
-        let mut pick: Vec<usize> = vec![];
-        let mut cand: Vec<(usize, f64)> = self
-            .ring
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (_, c))| {
-                let b = kin::norm(kin::sub(c.p, cam.p));
-                let ang = kin::dot(fwd(c), fwd(cam)).clamp(-1.0, 1.0).acos();
-                ((0.05..0.25).contains(&b) && ang < 40f64.to_radians()).then_some((i, b))
-            })
-            .collect();
-        cand.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (i, _) in cand {
-            if pick.len() + 1 >= self.k {
-                break;
-            }
-            if pick.iter().all(|&j| kin::norm(kin::sub(self.ring[j].1.p, self.ring[i].1.p)) >= 0.05) {
-                pick.push(i);
-            }
-        }
-        let mut ims: Vec<&[u8]> = vec![rgb];
-        let mut ks = vec![Self::k9(intr)];
-        let mut ts = vec![Self::t_wc(cam)];
-        for &i in &pick {
-            ims.push(&self.ring[i].0);
-            ks.push(Self::k9(intr));
-            ts.push(Self::t_wc(&self.ring[i].1));
-        }
-        let mut d = self.m.depth_mv(&ims, w, h, &ks, &ts)?;
-        let z = d.swap_remove(0);
-        // 키 사진 더하기
-        if self.ring.back().is_none_or(|(_, c)| kin::norm(kin::sub(c.p, cam.p)) > 0.02 || kin::dot(fwd(c), fwd(cam)).clamp(-1.0, 1.0).acos() > 5f64.to_radians()) {
-            self.ring.push_back((rgb.to_vec(), *cam));
-            while self.ring.len() > 12 {
-                self.ring.pop_front();
-            }
-        }
+        let (z, c, _info) = self.m.depth_step(rgb, w, h, &Self::k9(intr), &Self::t_wc(cam), self.k)?;
+        // 신뢰도(exp + 1 ≥ 1) → 0..1
+        self.conf = c.iter().map(|x| ((x - 1.0) / 4.0).clamp(0.05, 1.0)).collect();
         self.last_ms = t0.elapsed().as_secs_f64() * 1e3;
         Ok((z, w, h))
     }
@@ -432,6 +396,8 @@ pub struct DepthDone {
     pub job: DepthJob,
     /// 미터 깊이(광축 거리, w×h)
     pub z: Vec<f32>,
+    /// 신뢰도 0..1(w×h)
+    pub conf: Vec<f32>,
     pub ms: f64,
 }
 pub struct Da3MvWorker {
@@ -463,7 +429,8 @@ impl Da3MvWorker {
                 while let Ok(job) = jrx.recv() {
                     let t0 = std::time::Instant::now();
                     if let Ok((z, _, _)) = mv.run(&job.rgb, job.w, job.h, &job.cam, &job.intr) {
-                        let _ = dtx.send(DepthDone { job, z, ms: t0.elapsed().as_secs_f64() * 1e3 });
+                        let conf = std::mem::take(&mut mv.conf);
+                        let _ = dtx.send(DepthDone { job, z, conf, ms: t0.elapsed().as_secs_f64() * 1e3 });
                     }
                     b2.store(false, std::sync::atomic::Ordering::SeqCst);
                 }
