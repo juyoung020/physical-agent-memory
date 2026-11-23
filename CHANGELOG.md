@@ -30,12 +30,19 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Gripper-relative grasps: `/api/grasp` and the shared-memory stream `/dev/shm/pam_grasp` (`include/pam_grasp.h`), measured in the wrist camera when the object is visible, from memory otherwise.
 - SAM 3 prompt names vote for object names; Korean queries in the validation go through the same alias translation as the API.
 - `pam e2e`: one end-to-end check (model calls, replay, API, metrics, viewer capture) printed as a table.
-- Physics grasp planner C ABI (libpamplan.so).
+- Physics grasp planner C ABI (libpamplan.so), served as `/api/twin/plan`.
+- LLM agent chat in the server and the viewer (`/api/chat`, agent crate in the workspace).
+- Live input from skillarm shared memory (`/dev/shm/skillarm_state`, `skillarm_frames`) when it is running, sockets otherwise.
+- Query synonyms (`vocab/synonyms.txt`) and typical sizes per name (`vocab/sizes.txt`); a query with no candidate says so and adds the word to the detector prompts.
+- `--no-seg` (map only) and per-prompt SAM 3 thresholds (`name @0.5`); a keyframe as soon as the arm stops.
+- CUDA watchdog: a broken device context ends the server with code 75 and `tools/serve.sh` starts it again.
 - pam-infer core v2.3–v2.5: depth input and face labels for `pam_object_mesh`, streaming depth `pam_depth_step` / `pam_depth_config`, FA2 attention and cp.async GEMM in core ops.
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
 - Exact name matches in queries no longer tie: vote share and photo match break ties between objects with the same name.
+- Query ranking: the last seen place of a same-name object comes before habitual places, which count only for moved or occluded objects and fade by the day; objects far from the name's typical size rank lower.
+- `/api/state` and `/api/arm` answer without waiting for the frame loop.
 - The desk map is written as the original ondevice octree (1 mm cells, pixel colours from the nearest views) and drawn with the original Potree-style LOD, splat blending and EDL.
 - 3D desk map: range, edge and below-desk filtering, desk points snapped to the FK plane, multi-view keep/clear, exposure-matched colours and normals.
 - Viewer draws the desk map as lit, normal-oriented surfel discs with a desk edge and a 1 / 10 cm ruler; object labels show only confident objects and stay off on phones until tapped.

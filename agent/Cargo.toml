@@ -1,0 +1,22 @@
+[package]
+name = "pam-agent"
+version = "0.1.0"
+edition = "2024"
+description = "PAM LLM 에이전트: 자연어 명령 → 로컬 우선 라우터 · Claude 도구 호출(찾기 · 집기 · 옮기기 · 쓰기 계획) · 세션 상태 · 평가."
+
+[lib]
+name = "agent"
+
+[[bin]]
+name = "pam-agent"
+path = "src/bin/pam-agent.rs"
+
+[dependencies]
+kin = { package = "pam-kin", path = "../kin" }
+memory = { package = "pam-memory", path = "../memory" }
+vision = { package = "pam-vision", path = "../vision" }
+sgview = { package = "pam-sgview", path = "../viewer/sgview" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }

@@ -1,0 +1,31 @@
+# 도구 설명(모델이 읽음). 스키마는 agent/src/tools.rs. 바뀌면 다음 명령부터 반영.
+
+find_objects = """
+Search the object memory by text (name in Korean or English, or a short description like "white eraser"); "" or "*" means all objects.
+Optional server-side filters (null = off): graspable (true = only objects the gripper can hold, max opening 45 mm), max_grip_width_mm, state ("present" default = not gone; "seen", "occluded", "moved", "held", "any"),
+near_object_id or near_name (reference by id, or by name resolved on the server — saves a round) + within_cm (only objects within that distance of the reference, sorted nearest first, with dist_cm), min_conf (0-1), limit (default 8).
+Returns total (count after filters — use it for "how many"), graspable_total, count_by_name, uncertain_not_counted (objects whose second name vote matches; not in total), and the top objects with id, name, x_cm, y_cm, size_mm, grip_width_mm, graspable, conf, match."""
+
+object_detail = "Full record of one object by id: name candidates, state, position (cm), yaw, size (mm), grip width, confidence, seconds since last seen, usual places."
+
+plan_grasp = """
+Check a top-down pick of one object: gripper width (max opening 45 mm) and inverse kinematics at grasp and pre-grasp.
+Returns feasible, verdict (ok | too_wide | unreachable | unknown_location), reasons, object_width_mm, open_mm, closing_deg, a plan_id,
+and identity when a same-name object is visible more than 5 cm from the remembered place (same_object_moved, action — tell the user)."""
+
+plan_move = """
+Plan moving object `id` (same yaw) to a place resolved on the server: relation next_to | left_of | right_of | in_front_of | behind (needs ref_object_id),
+or at_point (needs x_cm, y_cm). Left/right/front/behind are as seen from the robot base (front = toward the robot).
+The server picks a spot with clearance from all object footprints and checks the grasp and IK at pick and place.
+Returns feasible, verdict, reasons, from_cm, to_cm, resolved_side, min_clearance_mm, steps and a plan_id."""
+
+write_text = """
+Plan writing short text on paper with a pencil: the server finds pencil/pen and paper in memory (or uses pen_id / paper_id), checks the text fits the paper,
+the pencil grasp and reach, and asks the writing skill planner. Fixed sequence: find -> pick pencil -> over paper -> write -> put pencil down.
+size_mm = letter height (null = default 25). Returns feasible, need (missing "pen"/"paper"), reasons, fit, steps and a plan_id."""
+
+execute_plan = "Record a feasible plan (plan_id from plan_grasp / plan_move / write_text) as awaiting the user's confirmation. The arm moves only after the user presses Confirm in the viewer."
+
+scene_summary = "Overview of the desk memory: total_present, by_state, by_name counts, graspable_present and up to max_objects objects (id, name, x_cm, y_cm, graspable)."
+
+ask_user = "Ask the user one short clarifying question (shown in the chat with option buttons). Use only when the choice changes what the robot would do. Ends your turn; the reply comes back as this tool's result."

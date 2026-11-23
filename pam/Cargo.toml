@@ -7,6 +7,7 @@ description = "skillarm 물체 장기 기억 실행 파일: 입력(기록 재생
 [dependencies]
 pam-infer-sys = { path = "../infer/rust" }
 pam-sam3d = { path = "../infer/sam3d/rust" }
+agent = { package = "pam-agent", path = "../agent" }
 slam = { path = "../slam" }
 nalgebra = "0.33"
 rayon = "1"

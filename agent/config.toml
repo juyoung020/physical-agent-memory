@@ -1,0 +1,74 @@
+# pam-agent 설정. 파일이 바뀌면 다음 명령부터 다시 읽음(다시 빌드하지 않음).
+
+# 답 경로: "local"(라우터만) · "haiku" · "sonnet" · "opus" · "cascade"(라우터 → first → 실패 신호면 then)
+mode = "cascade"
+# 한 명령 안의 최대 모델 왕복
+max_rounds = 6
+max_tokens = 4096
+stream = true
+# 대화 기록이 이 수의 메시지를 넘으면 세션 상태 줄만 남기고 새로 시작
+max_history = 24
+
+[models.haiku]
+id = "claude-haiku-5-5"
+effort = "low"
+[models.sonnet]
+id = "claude-sonnet-5-5"
+effort = "medium"
+[models.opus]
+id = "claude-opus-5-5"
+effort = "medium"
+
+[cascade]
+first = "haiku"
+then = "sonnet"
+
+[router]
+enabled = true
+# 이름 일치 점수가 이 값 이상이면 "그 물체"로 셈
+match_min = 0.5
+# 1 위와 2 위 점수 차가 이보다 작으면 모호(되묻기)
+ambiguous_gap = 0.15
+
+[robot]
+max_open_mm = 45.0
+grip_margin_mm = 3.0
+clearance_mm = 15.0
+# 위에서 집기 IK 허용 오차
+ik_pos_tol_mm = 8.0
+ik_tilt_tol_deg = 35.0
+pregrasp_mm = 60.0
+# 닮은 물체 가리기: 같은 이름 후보가 기억 자리에서 5 cm 넘게 떨어지면 크기 비 · DINOv3 재식별로 판정, 아니면 기억 자리부터 확인
+look_alike_cm = 5.0
+size_ratio_max = 1.35
+reid_min_cos = 0.6
+
+[write]
+# 쓰기 도구(write_text): 보류 중이라 꺼 둠(도구 목록 · 라우터 · 평가에서 빠짐)
+enabled = false
+min_size_mm = 10.0
+max_size_mm = 60.0
+default_size_mm = 25.0
+max_chars = 12
+paper_margin_mm = 10.0
+
+[execute]
+# 거짓: execute_plan 은 의도(intents.jsonl)만 기록하고 사용자 확인을 기다림. 이 코드에는 팔을 움직이는 길이 없음
+enabled = false
+
+# $/MTok: 입력 · 출력 · 캐시 읽기 · 캐시 쓰기(5 분)
+[price.claude-haiku-5-5]
+input = 0.10
+output = 0.50
+cache_read = 0.01
+cache_write = 0.125
+[price.claude-sonnet-5-5]
+input = 2.0
+output = 10.0
+cache_read = 0.10
+cache_write = 2.5
+[price.claude-opus-5-5]
+input = 4.0
+output = 20.0
+cache_read = 0.20
+cache_write = 5.0

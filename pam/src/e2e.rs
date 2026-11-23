@@ -129,7 +129,7 @@ pub fn main(args: &[String]) {
         ("brief", "/api/brief?budget=300".into()),
         ("twin scene", "/api/twin/scene".into()),
         ("prompts", "/api/prompts".into()),
-        ("agent", format!("/api/agent/chat?q={}", url_enc("지우개 어디 있어?"))),
+        ("agent", format!("/api/chat?sid=e2e&msg={}", url_enc("지우개 어디 있어?"))),
     ] {
         let (code, ms, body) = get(&path);
         let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);

@@ -9,10 +9,14 @@ use vision::seg::Det;
 /// 마스크 만드는 곳: SAM 3(키 사진만, 장면 고리 밖 일꾼)
 pub enum Segmenter {
     Sam3(crate::segq::Worker),
+    /// 분할 없음(`--no-seg`: 지도만, GPU 를 아낄 때)
+    Off,
 }
 
 pub struct Perception {
     pub seg: Segmenter,
+    /// 지난 장면에 팔이 움직이고 있었는지(멈춘 순간 키 사진)
+    pub was_moving: bool,
     /// SAM 3 키 사진 간격(초, 2–5 Hz). 일꾼이 바쁘면 다음 장면으로 미룸
     pub key_every: f64,
     /// 재생 검증: 키 사진 결과를 기다림(벽시계와 무관하게 같은 결과)
@@ -246,6 +250,7 @@ impl Perception {
                 q.submit(crate::segq::Key { jpg: std::sync::Arc::new(jpg.to_vec()), state: [0.0; 6], t: 0.0, moving: false, path: None });
                 Ok(q.wait().map(|r| r.dets.into_iter().map(|d| d.0).collect()).unwrap_or_default())
             }
+            Segmenter::Off => Ok(vec![]),
         }
     }
 
@@ -259,17 +264,22 @@ impl Perception {
         let cam = mem.robot.camera(&q);
         let looking = -cam.r[2][2] <= -0.34 && cam.p[2] - kin::DESK_Z >= 0.06;
         let mut submitted = false;
-        let Segmenter::Sam3(w) = &mut self.seg;
-        if looking && t - w.last_submit >= self.key_every && (self.seg_sync || !w.busy()) {
+        let Segmenter::Sam3(w) = &mut self.seg else {
+            return self.process_one(mem, jpg, state, t, excl, have_crop, crops, moving, Some(vec![]), true, false);
+        };
+        // 팔이 막 멈췄으면(확인 자세) 간격 · 일꾼 상태와 상관없이 바로 키 사진(기다리는 것은 덮어씀)
+        let stopped = self.was_moving && !moving;
+        self.was_moving = moving;
+        if looking && (stopped || (t - w.last_submit >= self.key_every && (self.seg_sync || !w.busy()))) {
             w.submit(crate::segq::Key { jpg: std::sync::Arc::new(jpg.to_vec()), state: *state, t, moving, path: self.cur_path.clone() });
             submitted = true;
         }
         let res = match &mut self.seg {
             Segmenter::Sam3(w) if self.seg_sync && submitted => w.wait().into_iter().collect::<Vec<_>>(),
             Segmenter::Sam3(w) => w.drain(),
+            Segmenter::Off => vec![],
         };
-        let Segmenter::Sam3(sw) = &self.seg;
-        let seg_ms = sw.last_ms;
+        let seg_ms = if let Segmenter::Sam3(sw) = &self.seg { sw.last_ms } else { 0.0 };
         // 나온 키 사진 결과(가장 새 것)로 물체 단계: 그 사진 · 자세 · 시각 기준. 지금 장면은 지도만
         let Some(r) = res.into_iter().last() else {
             let mut o = self.process_one(mem, jpg, state, t, excl, have_crop, crops, moving, Some(vec![]), true, false)?;
@@ -343,7 +353,7 @@ impl Perception {
         let t1 = Instant::now();
         let dets: Vec<Det> = match (dets_in, &mut self.seg) {
             (Some(d), _) => d,
-            (None, Segmenter::Sam3(_)) => vec![],
+            (None, _) => vec![],
         };
         tm.seg_ms = t1.elapsed().as_secs_f64() * 1e3;
         let t2 = Instant::now();
@@ -519,13 +529,13 @@ impl Perception {
         let before: Vec<(u32, Option<[f64; 5]>)> = mem.objects.iter().map(|o| (o.id, o.best_view.map(|b| b.0))).collect();
         // SAM 3 사이 장면: 검출이 없다는 뜻이 아니므로 기억에 넣지 않음(없음 증거 없음)
         let report = if objects { mem.observe(&frame, &mut recheck) } else { Default::default() };
-        // SAM 3 프롬프트 이름 투표(사진 벡터 투표와 같은 표, 키 사진마다 0.05: 키 사진은 초당 몇 장, 사진 벡터는 물체마다 3 초에 한 번)
+        // SAM 3 프롬프트 이름 투표(사진 벡터 투표와 같은 표, 키 사진마다 0.2): 글로 찾은 검출이라 강한 증거(모양 말은 위에서 뺌)
         if objects {
             for (j, id) in report.matched.iter().enumerate() {
                 let (Some(id), Some((k, _, _))) = (id, kept.get(j)) else { continue };
                 let Some(Some(n)) = self.det_labels.get(*k) else { continue };
                 if let Some(o) = mem.objects.iter_mut().find(|o| o.id == *id) {
-                    *o.name_votes.entry(n.clone()).or_insert(0.0) += 0.05;
+                    *o.name_votes.entry(n.clone()).or_insert(0.0) += 0.2;
                     let tot: f32 = o.name_votes.values().sum();
                     if let Some((bn, bv)) = o.name_votes.iter().max_by(|a, b| a.1.total_cmp(b.1)) {
                         o.name = bn.clone();

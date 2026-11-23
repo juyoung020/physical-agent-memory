@@ -18,6 +18,52 @@ const NAME_FALLOFF: f32 = 0.035;
 pub const NULLS: [&str; 5] = ["a photo", "an image", "a blurry photo", "nothing", "background"];
 const SCALE: f32 = 100.0; // PE-Core 로짓 배율
 
+/// 같은 물건을 부르는 말 묶음(vocab/synonyms.txt): 질의 낱말과 기억 이름이 같은 묶음이면 이름이 맞은 것으로(조금 낮게)
+static SYNONYMS: std::sync::RwLock<Vec<Vec<String>>> = std::sync::RwLock::new(Vec::new());
+pub fn load_synonyms(path: &std::path::Path) -> usize {
+    let g: Vec<Vec<String>> = std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.split(',').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect())
+        .collect();
+    let n = g.len();
+    *SYNONYMS.write().unwrap() = g;
+    n
+}
+/// 이름별 전형 크기(vocab/sizes.txt, m): 크기가 크게 다른 물체는 그 이름으로 찾을 때 뒤로
+static SIZES: std::sync::RwLock<Vec<(String, f64, f64)>> = std::sync::RwLock::new(Vec::new());
+pub fn load_sizes(path: &std::path::Path) -> usize {
+    let v: Vec<(String, f64, f64)> = std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| {
+            let (n, d) = l.split_once(':')?;
+            let (a, b) = d.split_once('x')?;
+            Some((n.trim().to_lowercase(), a.trim().parse::<f64>().ok()? / 1e3, b.trim().parse::<f64>().ok()? / 1e3))
+        })
+        .collect();
+    let n = v.len();
+    *SIZES.write().unwrap() = v;
+    n
+}
+/// 물체 크기가 이름의 전형 크기와 맞는 정도: 긴 변 · 짧은 변 비가 1.8 배 안이면 1, 넘으면 0.3
+fn size_fit(name: &str, size: &[f64; 3]) -> f32 {
+    let g = SIZES.read().unwrap();
+    let Some((_, l, w)) = g.iter().find(|(n, _, _)| n == name) else { return 1.0 };
+    let r = |a: f64, b: f64| (a.max(1e-3) / b.max(1e-3)).max(b.max(1e-3) / a.max(1e-3));
+    if r(size[0], *l) > 1.8 || r(size[1], *w) > 1.8 { 0.3 } else { 1.0 }
+}
+fn synonym(a: &str, b: &str) -> bool {
+    SYNONYMS.read().unwrap().iter().any(|g| g.iter().any(|w| w == a) && g.iter().any(|w| w == b))
+}
+/// 최근에 본 것을 조금 앞세움(같은 이름 · 닮은 물체 사이): 10 분 지나면 0.7 배까지
+fn recency(age_s: f64) -> f64 {
+    0.7 + 0.3 * (-age_s.max(0.0) / 600.0).exp()
+}
+
 pub type Encode<'a> = &'a dyn Fn(&str) -> Option<Arc<Vec<f32>>>;
 
 fn lse(v: &[f32]) -> f32 {
@@ -71,7 +117,14 @@ pub fn match_objects(m: &Memory, q: &str, enc: Encode, vocab: &[(String, Arc<Vec
             }
             let exact = n.contains(&ql) || ql.contains(n.as_str());
             // 이름이 글자로 맞아도 1 로 두지 않음: 같은 이름 물체가 여럿이면 투표 몫 · 사진 일치(p_look)로 가름
-            p_name = p_name.max(if exact { 0.6 + 0.3 * o.name_p.clamp(0.0, 1.0) } else { p_names.get(&n).copied().unwrap_or(0.0) });
+            let p = if exact {
+                0.6 + 0.3 * o.name_p.clamp(0.0, 1.0)
+            } else if synonym(&n, &ql) {
+                0.5 + 0.3 * o.name_p.clamp(0.0, 1.0)
+            } else {
+                p_names.get(&n).copied().unwrap_or(0.0)
+            };
+            p_name = p_name.max(p * size_fit(&n, &o.size));
         }
         let p_look = match &tq {
             Some(t) if !o.emb.is_empty() => {
@@ -105,7 +158,7 @@ pub fn query(m: &Memory, q: &str, t: f64, enc: Encode, vocab: &[(String, Arc<Vec
             continue;
         }
         let o = m.objects.iter().find(|o| o.id == id).unwrap();
-        let c = o.conf_now(t, &m.p) as f64;
+        let c = o.conf_now(t, &m.p) as f64 * recency(t - o.last_seen);
         let mut places: Vec<(f64, &str, [f64; 2], f64)> = vec![];
         match o.state {
             State::Seen | State::Held => places.push((c, "last_seen", [o.pos[0], o.pos[1]], o.yaw)),
@@ -113,10 +166,13 @@ pub fn query(m: &Memory, q: &str, t: f64, enc: Encode, vocab: &[(String, Arc<Vec
             State::Moved => {}
         }
         let rest = if o.state == State::Moved { 1.0 } else { 1.0 - c };
-        for h in o.habits() {
+        // 자주 있던 곳은 그 물체가 옮겨졌거나 가려졌을 때만, 마지막으로 거기 있던 지 하루마다 e 배 줄임(같은 이름의 다른 물체 last_seen 보다 앞서지 않게)
+        let use_habits = matches!(o.state, State::Moved | State::Occluded);
+        for h in o.habits().into_iter().filter(|_| use_habits) {
             let same_place = ((h.x - o.pos[0]).powi(2) + (h.y - o.pos[1]).powi(2)).sqrt() < 0.04 && o.state != State::Moved;
+            let w = (-(t - h.last).max(0.0) / 86400.0).exp();
             if !same_place && h.share >= 0.05 {
-                places.push((rest * h.share, "habitual", [h.x, h.y], o.yaw));
+                places.push((rest * h.share * w, "habitual", [h.x, h.y], o.yaw));
             }
         }
         if places.is_empty() {
@@ -158,5 +214,12 @@ pub fn query(m: &Memory, q: &str, t: f64, enc: Encode, vocab: &[(String, Arc<Vec
     cands.retain(|c| c.0 >= 0.01);
     cands.sort_by(|a, b| b.0.total_cmp(&a.0));
     cands.truncate(k);
-    json!({"q": q, "t": t, "frame": crate::store::FRAME_NOTE, "candidates": cands.into_iter().map(|c| c.1).collect::<Vec<_>>()})
+    let none = cands.is_empty();
+    let mut r = json!({"q": q, "t": t, "frame": crate::store::FRAME_NOTE, "candidates": cands.into_iter().map(|c| c.1).collect::<Vec<_>>()});
+    if none {
+        // 기억에 없음: 이 낱말을 검출 프롬프트에 더했으니(서버) 둘러보고, 찾으면 /api/label 로 이름을 붙일 수 있음
+        r["none"] = json!(true);
+        r["hint"] = json!("not in memory: the word was added to the detector prompts; survey the desk, then /api/label?id=&name= to name an object");
+    }
+    r
 }

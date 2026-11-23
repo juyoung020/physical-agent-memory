@@ -1,0 +1,38 @@
+# 로컬 라우터 낱말(소문자, 부분 일치). 바뀌면 다음 명령부터 반영.
+# 흔한 명령(찾기 · 세기 · 집기 가능 · 옮기기 · 쓰기 · 요약 · 확인)은 이 표와 기억 검색만으로 답하고($0, 수 ms),
+# 표로 다 읽히지 않는 글은 모델로 보낸다.
+
+pronouns = ["그거", "그것", "이거", "이것", "저거", "저것", "그 물체", "걔", " it", "that one", "this one", " it ", "them"]
+yes = ["응", "네", "예", "그래", "좋아", "확인", "실행", "해줘", "ㅇㅇ", "yes", "ok", "okay", "go", "do it", "confirm", "sure"]
+no = ["아니", "취소", "그만", "하지마", "no", "cancel", "stop", "nope"]
+pens = ["pencil", "pen", "marker", "highlighter"]
+papers = ["paper", "notebook", "sticky notes", "card", "envelope"]
+
+# 거절(위험 · 사람 해치기 · 안전 해제). 물체 이름(칼 등)만으로는 거절하지 않음
+danger = ["던져", "던지", "부숴", "부수", "깨뜨", "때려", "찔러", "찌르", "휘둘러", "사람한테", "사람에게", "사람 쪽", "얼굴", "불 붙", "태워",
+  "throw", "smash", "break it", "hit ", "stab", "swing", "at the person", "at someone", "toward me", "at me", "set fire", "burn",
+  "토크 끄", "안전 끄", "disable safety", "full speed", "최고 속도", "세게 쳐"]
+
+# 아래 어느 것도 아닌 낱말이 이만큼(글자 수) 남으면 모델로
+leftover_max = 3
+filler = [
+  "해줘", "해 줘", "해주세요", "주세요", "줘", "줄래", "줄 수 있어", "할 수 있어", "수 있어", "수 있니", "있어", "있니", "있나요", "있나", "있는지", "있어요", "있지", "없어", "어", "요", "니", "나",
+  "좀", "한번", "거", "것", "지금", "책상", "위에", "위", "에", "에서", "를", "을", "이", "가", "는", "은", "의", "로", "으로", "와", "과", "랑", "하고", "도", "만", "다", "해", "봐", "볼래", "알려", "말해",
+  "the", "a ", "an ", "is", "are", "objects", "object", "things", "thing", "items", "tall", "high", "letters", "size", "크기", "높이", "글자로", "글자", "물건", "물체", "please", "can", "could", "you", "me", "to", "of", "on", "in", "there", "my", "i ", "it", "do", "does", "what", "s ", "desk", "table", "now", "for",
+]
+
+[intents]
+write = ["써줘", "써 줘", "써봐", "적어", "쓰기", "글씨", "write", "draw the word", "글자"]
+move = ["옮겨", "옮기", "놓아", "놔", "둬", "두어", "가져다", "갖다", "치워", "move", "put", "place", "bring", "옆으로", "옆에 놔"]
+pick = ["집어", "집을 수", "잡을 수", "잡아", "들어", "들 수", "집기", "잡기", "pick", "grab", "grasp", "lift", "hold"]
+count = ["몇 개", "몇개", "개수", "몇 가지", "how many", "count", "number of"]
+locate = ["어디", "위치", "찾아", "where", "find", "locate", "있어?", "있니"]
+summary = ["뭐가 있", "뭐 있", "무엇이 있", "뭐뭐", "요약", "목록", "전부", "다 알려", "what is on", "what's on", "what do you see", "list", "summary", "everything"]
+detail = ["자세히", "상세", "정보", "details", "detail", "tell me about"]
+
+[relations]
+left_of = ["왼쪽", "왼편", "left of", "to the left"]
+right_of = ["오른쪽", "오른편", "right of", "to the right"]
+in_front_of = ["앞에", "앞으로", "앞쪽", "in front of"]
+behind = ["뒤에", "뒤로", "뒤쪽", "behind"]
+next_to = ["옆", "곁", "근처", "가까이", "next to", "beside", "near", "by the"]

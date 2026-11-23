@@ -73,6 +73,7 @@ struct Args {
     repeat: usize,
     depth_gamma: Option<f64>,
     seg_hz: f64,
+    no_seg: bool,
     sam3_thr: f32,
 }
 
@@ -99,6 +100,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Args {
         repeat: 1,
         depth_gamma: None,
         seg_hz: 4.0,
+        no_seg: false,
         sam3_thr: 0.4,
     };
     while let Some(k) = it.next() {
@@ -117,6 +119,9 @@ fn parse(mut it: impl Iterator<Item = String>) -> Args {
             "--models" => a.models = home(&v()),
             "--vocab" => a.vocab = home(&v()),
             "--seg-hz" => a.seg_hz = v().parse().unwrap(),
+            // 분할 끄기(지도만): --no-seg 또는 --seg none. --seg sam3 은 기본
+            "--no-seg" => a.no_seg = true,
+            "--seg" => a.no_seg = matches!(v().as_str(), "none" | "off"),
             "--sam3-thr" => a.sam3_thr = v().parse().unwrap(),
             "--lag" => a.lag = v().parse().unwrap(),
             "--eval" => a.eval = Some(home(&v())),
@@ -214,7 +219,7 @@ impl Stats {
 
 /// 프로세스에 한 벌만 올리는 모델(서버 여럿이 함께): SAM 3 · PE-Core(사진 · 글) · DINOv3 · 이름 표
 pub struct Shared {
-    sam3: Arc<Mutex<vision::sam3::Sam3>>,
+    sam3: Option<Arc<Mutex<vision::sam3::Sam3>>>,
     /// 물체 메쉬(SAM 3D Objects), 가중치 · 등록이 없으면 None
     sam3d: Option<Arc<Mutex<pam_infer::Model>>>,
     emb: Arc<Mutex<vision::embed::Embed>>,
@@ -227,12 +232,14 @@ pub struct Shared {
 fn load_shared(a: &Args) -> Arc<Shared> {
     // 마스크: SAM 3(글 프롬프트, 키 사진 비동기)
     let pf = std::env::var("PAM_SAM3_PROMPTS").map(PathBuf::from).unwrap_or_else(|_| a.vocab.with_file_name("sam3_prompts.txt"));
-    let sam3 = Arc::new(Mutex::new(vision::sam3::Sam3::new(&a.models.join("sam3"), &pf, a.sam3_thr).unwrap_or_else(|e| panic!("sam3: {e}"))));
+    let sam3 = (!a.no_seg).then(|| Arc::new(Mutex::new(vision::sam3::Sam3::new(&a.models.join("sam3"), &pf, a.sam3_thr).unwrap_or_else(|e| panic!("sam3: {e}")))));
     // 사진 · 글 벡터: PE-Core L14-336(pam-infer 직접 CUDA, 모델 하나를 함께 씀)
     let pe_dir = a.models.join("pe-core-l14-336");
     let emb = vision::embed::Embed::new(&pe_dir).unwrap_or_else(|e| panic!("pe-core: {e}"));
     let text = vision::text::TextEnc::load(&pe_dir, 4).ok().map(|t| {
         t.load_aliases(&[a.vocab.with_extension("txt"), a.vocab.with_file_name("ko_en.txt")]);
+        memory::query::load_synonyms(&a.vocab.with_file_name("synonyms.txt"));
+        memory::query::load_sizes(&a.vocab.with_file_name("sizes.txt"));
         Arc::new(t)
     });
     if !a.vocab.exists() {
@@ -257,7 +264,10 @@ fn load_shared(a: &Args) -> Arc<Shared> {
 
 /// 서버(입력 하나)마다: 일꾼 · 지도 · 깊이는 따로, 모델은 Shared 것을
 fn perception(a: &Args, sh: &Shared) -> pipe::Perception {
-    let seg = pipe::Segmenter::Sam3(segq::Worker::start(sh.sam3.clone()));
+    let seg = match (&sh.sam3, a.no_seg) {
+        (Some(m), false) => pipe::Segmenter::Sam3(segq::Worker::start(m.clone())),
+        _ => pipe::Segmenter::Off,
+    };
     let mono = match a.depth.as_str() {
         "plane" => None,
         "da3mv" => {
@@ -277,7 +287,7 @@ fn perception(a: &Args, sh: &Shared) -> pipe::Perception {
     };
     let eq = embedq::Worker::start(sh.emb.clone(), sh.dino.clone(), sh.vocab.clone());
     pipe::Perception {
-        seg, key_every: 1.0 / a.seg_hz.max(0.1), seg_sync: !a.live && !a.realtime, eq, depth: Box::new(kin::DeskPlane { desk_z: kin::DESK_Z }), mono, depth_ms: 0.0, plane_h: 0.006,
+        seg, was_moving: false, key_every: 1.0 / a.seg_hz.max(0.1), seg_sync: !a.live && !a.realtime, eq, depth: Box::new(kin::DeskPlane { desk_z: kin::DESK_Z }), mono, depth_ms: 0.0, plane_h: 0.006,
         pmap: Default::default(), obj_pts: Default::default(), obj_dirty: Default::default(), pmap_ms: 0.0, cur_path: None, live: Default::default(), names: sh.vocab.names.iter().cloned().collect(), det_labels: vec![], mq: sh.sam3d.clone().map(meshq::Worker::start), meshes: Default::default(), mesh_dirty: Default::default(), keys: Default::default(), mvs_ms: 0.0, mvs_pts: 0,
     }
 }
@@ -285,6 +295,28 @@ fn perception(a: &Args, sh: &Shared) -> pipe::Perception {
 fn load_models(a: &Args) -> (pipe::Perception, Option<Arc<vision::text::TextEnc>>, Vec<(String, Arc<Vec<f32>>)>) {
     let sh = load_shared(a);
     (perception(a, &sh), sh.text.clone(), sh.qv.clone())
+}
+
+/// 에이전트 세계(agent::world::Host): 기억 · 글 인코더 · 이름 표 · 집게 기준 잡기 · 로봇 모델을 PAM 의 것으로
+fn agent_for(app: &Arc<Mutex<App>>, text: Option<Arc<vision::text::TextEnc>>, qv: &[(String, Arc<Vec<f32>>)], dir: &Path) -> Option<Arc<agent::Agent>> {
+    let (a1, a2) = (app.clone(), app.clone());
+    let robot = app.lock().unwrap().mem.robot.clone();
+    let host = agent::world::Host {
+        mem: Box::new(move |f: &mut dyn FnMut(&Memory, f64)| {
+            let g = a1.lock().unwrap();
+            let t = g.last.as_ref().map(|l| l.t).unwrap_or_else(source::now);
+            f(&g.mem, t)
+        }),
+        text,
+        qv: qv.to_vec(),
+        grasp: Box::new(move |id: u32| {
+            let g = a2.lock().unwrap();
+            g.grasp.iter().find(|r| r.id == id).map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+        }),
+        dir: dir.to_path_buf(),
+        robot,
+    };
+    agent::Agent::new(&home("~/pam/agent"), &home("~/pam/vocab"), Arc::new(host)).map_err(|e| eprintln!("agent: {e} (채팅 없이)")).ok().map(Arc::new)
 }
 
 fn save(app: &mut App, t: f64) {
@@ -366,6 +398,8 @@ fn main() {
             memory::store::load(&mut mem, &a.mem).unwrap();
             let text = vision::text::TextEnc::load(&a.models.join("pe-core-l14-336"), 4).unwrap();
             text.load_aliases(&[a.vocab.with_extension("txt"), a.vocab.with_file_name("ko_en.txt")]);
+            memory::query::load_synonyms(&a.vocab.with_file_name("synonyms.txt"));
+        memory::query::load_sizes(&a.vocab.with_file_name("sizes.txt"));
             let vocab = vision::text::Vocab::read(&a.vocab).unwrap();
             let qv: Vec<(String, Arc<Vec<f32>>)> = vocab.names.iter().cloned().zip(vocab.vecs.iter().cloned()).collect();
             let enc = |s: &str| text.encode(s).ok();
@@ -406,6 +440,19 @@ fn main() {
                 srv::Response::json(&json!({"links": links, "status": "view", "joints": {}}))
             }));
             sgview::serve_with(sgview::Config { dir: Some(dir.to_string_lossy().into_owned()), port: port.parse().unwrap(), bind: bind.to_string() }, Some(extra));
+        }
+        "shmcheck" => {
+            // 확인용: skillarm 공유 메모리에서 관절 · 사진이 들어오는지(1 초)
+            match source::start_live_shm() {
+                None => println!("skillarm 공유 메모리 없음 또는 멈춤"),
+                Some(l) => {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let n = l.states.lock().unwrap().len();
+                    let s = l.state_at(source::now() - 0.05);
+                    let f = l.frame.lock().unwrap().clone();
+                    println!("states {n} (1 s), state now {s:?}, frame {:?} bytes, age {:.0} ms, fps {:.1}", f.as_ref().map(|x| x.1.len()), f.as_ref().map(|x| (source::now() - x.0) * 1e3).unwrap_or(-1.0), *l.frame_fps.lock().unwrap());
+                }
+            }
         }
         "e2e" => {
             let rest: Vec<String> = it.collect();
@@ -470,11 +517,30 @@ fn run(a: Args, sh: Arc<Shared>) {
         let t = source::now();
         save(&mut g, t);
     }
-    let live = if a.live { Some(source::start_live(a.servo.clone(), a.camera.clone())) } else { None };
+    // 실시간 입력: skillarm 공유 메모리(/dev/shm/skillarm_state · skillarm_frames)가 살아 있으면 그것, 아니면 7755 · 7756 소켓(읽기만)
+    let live = if a.live {
+        match (a.servo.as_str(), source::start_live_shm()) {
+            ("tcp", _) | (_, None) => {
+                eprintln!("live: 소켓 {} · {}", a.servo, a.camera);
+                Some(source::start_live(if a.servo == "tcp" { "127.0.0.1:7755".into() } else { a.servo.clone() }, a.camera.clone()))
+            }
+            (_, Some(l)) => {
+                eprintln!("live: skillarm 공유 메모리");
+                Some(l)
+            }
+        }
+    } else {
+        None
+    };
     if let Some(s) = &a.serve {
         // 원본 sgview 서버: 기억 폴더의 view.json(pam 이 원본 형식으로 씀)을 3D 로 보이고 글 검색, + 더한 끝점(질의 · 손목 카메라 · 팔)
         let (bind, port) = s.rsplit_once(':').expect("--serve 주소:포트");
-        let extra = srv::extra(server_handler(app.clone(), live.clone(), text.clone(), qv.clone(), a.lag, Some(sh.sam3.clone())));
+        let pam_extra = srv::extra(server_handler(app.clone(), live.clone(), text.clone(), qv.clone(), a.lag, sh.sam3.clone()));
+        // LLM 에이전트(agent 크레이트): 채팅 끝점(/api/chat …)을 먼저, 나머지는 PAM 끝점으로. 기억은 짧게 빌려 줌
+        let extra = match agent_for(&app, text.clone(), &qv, &a.mem) {
+            Some(ag) => agent::http::extra(ag, Some(pam_extra)),
+            None => pam_extra,
+        };
         let c = sgview::Config {
             dir: Some(a.mem.to_string_lossy().into_owned()),
             port: port.parse().unwrap(),
@@ -1038,6 +1104,13 @@ fn server_handler(
                         let pts: Vec<Value> = robot.body_points(&q).into_iter().map(|(n, p)| json!({"name": n, "p": [r3(p[0]), r3(p[1]), r3(p[2])]})).collect();
                         let cam = robot.camera(&q);
                         let tcp = robot.tcp(&q);
+                        // 카메라 시점: 지금 보이는 사진을 찍은 때(사진 시각 − 지연)의 카메라(사진 겹치기와 맞게)
+                        let cam_photo = live
+                            .as_ref()
+                            .and_then(|l| l.frame.lock().unwrap().as_ref().map(|f| f.0))
+                            .and_then(|tf| live.as_ref().and_then(|l| l.state_at(tf - lag)))
+                            .map(|t| robot.camera(&kin::ticks_to_rad(&t)))
+                            .unwrap_or(cam);
                         // 실시간: 관절 고리에서 지난 0.4 s 의 집게 끝, 재생: 처리한 장면 이력
                         let hist: Vec<(f64, kin::V3, f64)> = match &live {
                             Some(l) => {
@@ -1054,7 +1127,7 @@ fn server_handler(
                         };
                         let (status, speed, _) = arm_status(&hist, held);
                         let links: Vec<Value> = robot.body_poses(&q).into_iter().map(|(n, p, r)| json!({"name": n, "p": p, "q": r})).collect();
-                        srv::Response::json(&json!({"links": links, "status": status, "tcp_speed": r3(speed), "skill": skill, "joints": {"shoulder_pan": q[0], "shoulder_lift": q[1], "elbow_flex": q[2], "wrist_flex": q[3], "wrist_roll": q[4], "gripper": q[5]}, "bodies": pts, "tcp": [r3(tcp.p[0]), r3(tcp.p[1]), r3(tcp.p[2])], "cam": [r3(cam.p[0]), r3(cam.p[1]), r3(cam.p[2])], "grip": s[5]}))
+                        srv::Response::json(&json!({"links": links, "status": status, "tcp_speed": r3(speed), "skill": skill, "joints": {"shoulder_pan": q[0], "shoulder_lift": q[1], "elbow_flex": q[2], "wrist_flex": q[3], "wrist_roll": q[4], "gripper": q[5]}, "bodies": pts, "tcp": [r3(tcp.p[0]), r3(tcp.p[1]), r3(tcp.p[2])], "cam": [r3(cam.p[0]), r3(cam.p[1]), r3(cam.p[2])], "cam_view": viewer::cam_view(&cam_photo, &robot), "grip": s[5]}))
                     }
                     None => srv::Response::json(&json!({"bodies": []})),
                 }

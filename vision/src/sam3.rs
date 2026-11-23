@@ -9,20 +9,32 @@ pub struct Sam3 {
     base: Vec<String>,
     extra: Vec<String>,
     pub thr: f32,
+    /// 프롬프트별 문턱(파일에서 `이름 @0.5`), 없으면 thr
+    pthr: std::collections::HashMap<String, f32>,
 }
 pub const MAX_EXTRA: usize = 4;
 impl Sam3 {
     pub fn new(dir: &Path, prompts_file: &Path, thr: f32) -> Result<Sam3, String> {
         let mb: usize = std::env::var("PAM_GPU_MEM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(crate::GPU_MEM_MB);
         let m = pam_infer::Model::open("sam3", dir.to_str().unwrap(), mb, "")?;
+        let mut pthr = std::collections::HashMap::new();
         let prompts: Vec<String> = std::fs::read_to_string(prompts_file)
             .map_err(|e| format!("{}: {e}", prompts_file.display()))?
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(String::from)
+            .map(|l| match l.split_once('@') {
+                Some((n, t)) => {
+                    let n = n.trim().to_string();
+                    if let Ok(t) = t.trim().parse::<f32>() {
+                        pthr.insert(n.clone(), t);
+                    }
+                    n
+                }
+                None => l.to_string(),
+            })
             .collect();
-        Ok(Sam3 { m, base: prompts.clone(), prompts, extra: vec![], thr })
+        Ok(Sam3 { m, base: prompts.clone(), prompts, extra: vec![], thr, pthr })
     }
     /// 동적 프롬프트 더하기(이미 있으면 맨 앞으로). 바뀌었으면 true
     pub fn add_prompt(&mut self, name: &str) -> bool {
@@ -39,7 +51,9 @@ impl Sam3 {
     /// RGB(호스트, 디코드 경로는 부르는 쪽이 고정) → 인스턴스(프롬프트 번호 포함)
     pub fn run(&mut self, rgb: &[u8], w: usize, h: usize) -> Result<Vec<(Det, usize)>, String> {
         let p: Vec<&str> = self.prompts.iter().map(|s| s.as_str()).collect();
-        let v = self.m.segment(rgb, w, h, &p, self.thr, false)?;
+        let lo = self.pthr.values().copied().fold(self.thr, f32::min);
+        let v = self.m.segment(rgb, w, h, &p, lo, false)?;
+        let v: Vec<_> = v.into_iter().filter(|i| i.score >= self.pthr.get(&self.prompts[i.prompt]).copied().unwrap_or(self.thr)).collect();
         let mut d: Vec<(Det, usize)> = v
             .into_iter()
             .filter(|i| i.bbox[2] > i.bbox[0] + 2 && i.bbox[3] > i.bbox[1] + 2 && !i.mask.is_empty())

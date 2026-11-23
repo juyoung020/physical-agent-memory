@@ -259,3 +259,183 @@ pub fn start_live(servo: String, camera: String) -> Arc<Live> {
         .unwrap();
     live
 }
+
+// ---- skillarm 공유 메모리 입력(`skillarm/servo/shm.hpp`, 읽기 전용 mmap): 관절 고리 /dev/shm/skillarm_state, 사진 /dev/shm/skillarm_frames ----
+// 배치(C++ 와 같음): 머리 64 B(magic u32 @0, count u64 @24, futex u32 @32, heartbeat i64 @40), 상태 칸 128 B(seq u64, t_ns i64, n u64,
+// pos i16[6] @+24), 사진 메타 칸 128 B(seq @0, t_ns @8, t_pub @24, bytes u32 @40, w u16 @44, h u16 @46, format u8 @48), 사진 자료 @4096 + i·1 MiB.
+
+mod shm {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    pub const STATE_MAGIC: u32 = 0x3153_4B53;
+    pub const FRAME_MAGIC: u32 = 0x3146_4B53;
+    pub const STATE_SLOTS: u64 = 4096;
+    pub const FRAME_SLOTS: u64 = 8;
+    pub const FRAME_DATA: usize = 4096;
+    pub const FRAME_SLOT_BYTES: usize = 1 << 20;
+
+    pub struct Map {
+        pub p: *const u8,
+        pub len: usize,
+    }
+    unsafe impl Send for Map {}
+    unsafe impl Sync for Map {}
+    impl Map {
+        pub fn open(name: &str, magic: u32) -> Option<Map> {
+            let c = std::ffi::CString::new(name).ok()?;
+            unsafe {
+                let fd = libc::shm_open(c.as_ptr(), libc::O_RDONLY, 0);
+                if fd < 0 {
+                    return None;
+                }
+                let mut st: libc::stat = std::mem::zeroed();
+                libc::fstat(fd, &mut st);
+                let len = st.st_size as usize;
+                let p = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, fd, 0);
+                libc::close(fd);
+                if p == libc::MAP_FAILED || len < 64 {
+                    return None;
+                }
+                let m = Map { p: p as *const u8, len };
+                (m.u32(0) == magic).then_some(m)
+            }
+        }
+        pub fn u32(&self, o: usize) -> u32 {
+            unsafe { std::ptr::read_volatile(self.p.add(o) as *const u32) }
+        }
+        pub fn u16(&self, o: usize) -> u16 {
+            unsafe { std::ptr::read_volatile(self.p.add(o) as *const u16) }
+        }
+        pub fn i16(&self, o: usize) -> i16 {
+            unsafe { std::ptr::read_volatile(self.p.add(o) as *const i16) }
+        }
+        pub fn i64(&self, o: usize) -> i64 {
+            unsafe { std::ptr::read_volatile(self.p.add(o) as *const i64) }
+        }
+        pub fn atomic(&self, o: usize) -> u64 {
+            unsafe { (*(self.p.add(o) as *const AtomicU64)).load(Ordering::Acquire) }
+        }
+        pub fn count(&self) -> u64 {
+            self.atomic(24)
+        }
+        /// 쓰는 쪽이 살아 있는지(마지막 발행 0.5 s 안)
+        pub fn alive(&self) -> bool {
+            super::mono_ns() - self.i64(40) < 500_000_000
+        }
+    }
+    /// 상태 n 번(시각 ns, 관절 틱 6) — 칸이 그새 바뀌면 None
+    pub fn state(m: &Map, n: u64) -> Option<(i64, [f64; 6])> {
+        let s = 64 + (n % STATE_SLOTS) as usize * 128;
+        let s0 = m.atomic(s);
+        if s0 != 2 * n {
+            return None;
+        }
+        let t = m.i64(s + 8);
+        let mut q = [0.0; 6];
+        for (k, x) in q.iter_mut().enumerate() {
+            *x = m.i16(s + 24 + 2 * k) as f64;
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        (m.atomic(s) == s0).then_some((t, q))
+    }
+    /// 사진 n 번: (발행 시각 ns, jpg) — MJPEG 만, 칸이 그새 바뀌면 None
+    pub fn frame(m: &Map, n: u64) -> Option<(i64, Vec<u8>)> {
+        for slot in 0..FRAME_SLOTS as usize {
+            let s = 64 + slot * 128;
+            let s0 = m.atomic(s);
+            if s0 != 2 * n {
+                continue;
+            }
+            let (t_pub, bytes, fmt) = (m.i64(s + 24), m.u32(s + 40) as usize, unsafe { std::ptr::read_volatile(m.p.add(s + 48)) });
+            if fmt != 0 || bytes == 0 || bytes > FRAME_SLOT_BYTES {
+                return None;
+            }
+            let o = FRAME_DATA + slot * FRAME_SLOT_BYTES;
+            let b = unsafe { std::slice::from_raw_parts(m.p.add(o), bytes) }.to_vec();
+            std::sync::atomic::fence(Ordering::Acquire);
+            return (m.atomic(s) == s0).then_some((t_pub, b));
+        }
+        None
+    }
+    #[allow(dead_code)]
+    pub fn wh(m: &Map, slot: usize) -> (u16, u16) {
+        (m.u16(64 + slot * 128 + 44), m.u16(64 + slot * 128 + 46))
+    }
+}
+
+fn mono_ns() -> i64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec * 1_000_000_000 + ts.tv_nsec
+}
+/// 단조 시계 ns → 유닉스 초(지금 두 시계 차이로)
+fn mono_to_unix(t_ns: i64) -> f64 {
+    now() - (mono_ns() - t_ns) as f64 * 1e-9
+}
+
+/// skillarm 공유 메모리가 살아 있으면 그것으로(관절 고리 전부 · 새 사진마다, 소켓 없음), 아니면 None
+pub fn start_live_shm() -> Option<Arc<Live>> {
+    let st = shm::Map::open("/skillarm_state", shm::STATE_MAGIC)?;
+    let fr = shm::Map::open("/skillarm_frames", shm::FRAME_MAGIC)?;
+    if !st.alive() || !fr.alive() {
+        return None;
+    }
+    let live = Arc::new(Live::default());
+    let l = live.clone();
+    std::thread::Builder::new()
+        .name("live-state-shm".into())
+        .spawn(move || {
+            let mut last = st.count();
+            loop {
+                let c = st.count();
+                // 관절 고리(~500 Hz)를 100 Hz 로 솎아 1.5 s 를 둠(지연 보정 · 팔 이력에 충분)
+                let mut n = last + 1;
+                while n <= c {
+                    if let Some((t, q)) = shm::state(&st, n) {
+                        if q.iter().all(|&x| x >= 0.0) {
+                            let tu = mono_to_unix(t);
+                            let mut d = l.states.lock().unwrap();
+                            if d.back().is_none_or(|b| tu - b.0 >= 0.01) {
+                                d.push_back((tu, q.to_vec()));
+                                while d.len() > 150 {
+                                    d.pop_front();
+                                }
+                            }
+                        }
+                    }
+                    n += 1;
+                }
+                last = c;
+                l.state_ok.store(st.alive(), std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+        .unwrap();
+    let l = live.clone();
+    std::thread::Builder::new()
+        .name("live-camera-shm".into())
+        .spawn(move || {
+            let mut last = 0u64;
+            let mut win = std::collections::VecDeque::new();
+            loop {
+                let c = fr.count();
+                if c != last {
+                    if let Some((t_pub, b)) = shm::frame(&fr, c) {
+                        // 사진 시각 = 발행 시각(소켓 경로의 도착 시각과 같은 뜻: 카메라 지연 0.23 s 보정을 그대로)
+                        let t = mono_to_unix(t_pub);
+                        *l.frame.lock().unwrap() = Some((t, Arc::new(b), c));
+                        win.push_back(t);
+                        while win.len() > 30 {
+                            win.pop_front();
+                        }
+                        if win.len() > 1 {
+                            *l.frame_fps.lock().unwrap() = (win.len() - 1) as f64 / (win.back().unwrap() - win.front().unwrap()).max(1e-3);
+                        }
+                    }
+                    last = c;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+        .unwrap();
+    Some(live)
+}
