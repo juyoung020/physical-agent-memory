@@ -39,6 +39,8 @@ struct PlanRes {
     /// 실제로 쓴 접근 방향(자동 앞 기울임이면 기울인 것 — 실행은 이 방향으로)
     approach_used: [f64; 3],
     tilt_deg: f64,
+    /// 롤아웃 끝 대상 물체 자세 x, y, z, yaw(통과 못 한 후보는 NaN)
+    object_end: [f64; 4],
 }
 
 type Create = unsafe extern "C" fn(*const c_char, c_int, *mut c_char, c_int) -> *mut c_void;
@@ -189,6 +191,7 @@ fn plan(l: &Lib, r: &Req) -> Value {
                 "waypoints": o.waypoint.iter().map(|w| w[..nq].to_vec()).collect::<Vec<_>>(),
                 "min_clearance": o.min_clearance, "track_error": o.track_error, "time_us": o.time_us, "grasp_raise": o.grasp_raise,
                 "ik_pos_err": o.ik_pos_err, "ik_ori_err": o.ik_ori_err, "reach_m": o.reach, "approach_used": o.approach_used, "tilt_deg": o.tilt_deg,
+                "object_end": if o.object_end.iter().all(|x| x.is_finite()) { json!(o.object_end) } else { Value::Null },
                 "grasp": {"center": g.center, "approach": g.approach, "contacts": g.contacts, "open": g.open}})
         })
         .collect();
