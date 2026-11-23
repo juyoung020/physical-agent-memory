@@ -82,7 +82,7 @@ pub struct Mono {
 impl Mono {
     pub fn new(path: &Path, kind: Kind, threads: usize) -> Result<Mono, String> {
         if path.extension().is_some_and(|e| e == "dl") {
-            return Ok(Mono { file: Some(Da3File::open(path)?), sess: None, kind: Kind::Depth, gamma: Some(0.27), name: "da3-metric-large(file)".into(), mw: 0, mh: 0, buf: vec![] });
+            return Ok(Mono { file: Some(Da3File::open(path)?), sess: None, kind: Kind::Depth, gamma: Some(1.0), name: "da3-metric-large(file)".into(), mw: 0, mh: 0, buf: vec![] });
         }
         Ok(Mono {
             file: None,
@@ -225,7 +225,8 @@ pub fn align(
                 if !(0.03..2.0).contains(&zz) {
                     continue;
                 }
-                let (xn, yn) = ((uu as f64 + 0.5 - intr.cx) / intr.f, (vv as f64 + 0.5 - intr.cy) / intr.f);
+                let dc = intr.cam_dir(uu as f64 + 0.5, vv as f64 + 0.5);
+                let (xn, yn) = (dc[0], -dc[1]);
                 let r = [1.0, xn * zz, yn * zz];
                 for i in 0..3 {
                     for j in 0..3 {
@@ -239,7 +240,8 @@ pub fn align(
         for vv in 0..h {
             for uu in 0..w {
                 let pz = plane_z(cam, intr, uu as f64 + 0.5, vv as f64 + 0.5);
-                let (xn, yn) = ((uu as f64 + 0.5 - intr.cx) / intr.f, (vv as f64 + 0.5 - intr.cy) / intr.f);
+                let dc = intr.cam_dir(uu as f64 + 0.5, vv as f64 + 0.5);
+                let (xn, yn) = (dc[0], -dc[1]);
                 let den = 1.0 - p[1] * xn - p[2] * yn;
                 let zp = if den > 1e-3 { p[0] / den } else { 0.0 };
                 let zm = z[vv * w + uu] as f64;
@@ -257,7 +259,7 @@ impl Aligned {
         if !(0.03..1.5).contains(&zz) {
             return None;
         }
-        let pc = [(u - intr.cx) / intr.f * zz, -(v - intr.cy) / intr.f * zz, -zz];
+        let pc = kin::scale(intr.cam_dir(u, v), zz);
         Some(kin::add(cam.p, kin::mv(&cam.r, pc)))
     }
 }

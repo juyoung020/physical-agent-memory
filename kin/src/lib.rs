@@ -182,6 +182,19 @@ pub struct Robot {
     /// ChArUco 보정이 확정되면 `apply_calib` 으로 넣는다
     pub joint_offset: [f64; 6],
     pub cam_delta: Option<(V3, M3)>,
+    /// 보정한 내부 파라미터(있으면 fovy 대신)
+    pub cam_k: Option<CamK>,
+}
+
+/// 보정한 손목 카메라 내부 파라미터(OpenCV 화소 규칙: 첫 화소 중심 = 0, 너비 `w` 기준) + 왜곡 k1 k2 p1 p2 k3
+#[derive(Clone, Copy, Debug)]
+pub struct CamK {
+    pub fx: f64,
+    pub fy: f64,
+    pub cx: f64,
+    pub cy: f64,
+    pub w: usize,
+    pub dist: [f64; 5],
 }
 
 fn nums<const N: usize>(s: &str) -> [f64; N] {
@@ -262,7 +275,7 @@ pub fn load(path: &Path) -> Result<Robot, String> {
         }
     }
     walk(wb, None, &mut bodies, &mut cam, &mut tcp, &mut limits);
-    Ok(Robot { bodies, cam: cam.ok_or("no wrist camera")?, tcp: tcp.ok_or("no gripperframe site")?, limits, joint_offset: [0.0; 6], cam_delta: None })
+    Ok(Robot { bodies, cam: cam.ok_or("no wrist camera")?, tcp: tcp.ok_or("no gripperframe site")?, limits, joint_offset: [0.0; 6], cam_delta: None, cam_k: None })
 }
 
 /// 세계 틀 자세(위치, 회전)
@@ -274,25 +287,52 @@ pub struct Pose {
 
 impl Robot {
     /// 모든 몸체의 세계 자세
-    /// 보정 파일(JSON: {"joint_offset_rad": [6], "cam_pos": [3], "cam_xyaxes": [6]} 중 있는 것)을 읽어 넣음
+    /// 보정 파일을 읽어 넣음. 두 형식:
+    /// - ChArUco 풀이(`calib_1124/solution.json`): "K" 3×3(640×480, OpenCV 화소), "dist" [k1 k2 p1 p2 (k3)], "joint_offsets_rad" [5],
+    ///   "cam_rotvec_delta" [3] · "cam_pos_delta_m" [3](집게 몸체 틀: R = exp(δ)·R_cam, p = p_cam + δp)
+    /// - 직접 값: "joint_offset_rad" [6], "cam_pos" [3], "cam_xyaxes" [6]
     pub fn apply_calib(&mut self, path: &Path) -> Result<(), String> {
         let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let nums_of = |key: &str| -> Option<Vec<f64>> {
-            let i = t.find(&format!("\"{key}\""))?;
-            let a = t[i..].find('[')? + i + 1;
-            let b = t[a..].find(']')? + a;
-            Some(t[a..b].split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        let j: serde_json::Value = serde_json::from_str(&t).map_err(|e| format!("{}: {e}", path.display()))?;
+        let arr = |key: &str| -> Option<Vec<f64>> {
+            let v = j.get(key)?;
+            let mut out = vec![];
+            fn flat(v: &serde_json::Value, out: &mut Vec<f64>) {
+                match v {
+                    serde_json::Value::Array(a) => a.iter().for_each(|x| flat(x, out)),
+                    serde_json::Value::Number(n) => out.push(n.as_f64().unwrap_or(0.0)),
+                    _ => {}
+                }
+            }
+            flat(v, &mut out);
+            Some(out)
         };
-        if let Some(v) = nums_of("joint_offset_rad").filter(|v| v.len() >= 5) {
-            for (i, x) in v.iter().take(6).enumerate() {
-                self.joint_offset[i] = *x;
+        for key in ["joint_offset_rad", "joint_offsets_rad"] {
+            if let Some(v) = arr(key).filter(|v| v.len() >= 5) {
+                for (i, x) in v.iter().take(6).enumerate() {
+                    self.joint_offset[i] = *x;
+                }
             }
         }
-        if let (Some(p), Some(a)) = (nums_of("cam_pos"), nums_of("cam_xyaxes")) {
+        if let (Some(p), Some(a)) = (arr("cam_pos"), arr("cam_xyaxes")) {
             if p.len() == 3 && a.len() == 6 {
                 self.cam.pos = [p[0], p[1], p[2]];
                 self.cam.rot = xyaxes_mat([a[0], a[1], a[2], a[3], a[4], a[5]]);
             }
+        }
+        if let (Some(r), Some(p)) = (arr("cam_rotvec_delta"), arr("cam_pos_delta_m")) {
+            if r.len() == 3 && p.len() == 3 {
+                let ang = norm([r[0], r[1], r[2]]);
+                let rd = if ang > 1e-12 { axis_angle(scale([r[0], r[1], r[2]], 1.0 / ang), ang) } else { axis_angle([0.0, 0.0, 1.0], 0.0) };
+                self.cam.rot = mm(&rd, &self.cam.rot);
+                self.cam.pos = add(self.cam.pos, [p[0], p[1], p[2]]);
+                self.cam_delta = Some(([p[0], p[1], p[2]], rd));
+            }
+        }
+        if let Some(k) = arr("K").filter(|k| k.len() == 9) {
+            let d = arr("dist").unwrap_or_default();
+            let g = |i: usize| d.get(i).copied().unwrap_or(0.0);
+            self.cam_k = Some(CamK { fx: k[0], fy: k[4], cx: k[2], cy: k[5], w: 640, dist: [g(0), g(1), g(2), g(3), g(4)] });
         }
         Ok(())
     }
@@ -347,7 +387,10 @@ impl Robot {
         self.bodies_world(q).iter().zip(&self.bodies).map(|(p, b)| (b.name.clone(), p.p)).collect()
     }
     pub fn intrinsics(&self, w: usize, h: usize) -> Intr {
-        Intr::new(w, h, self.cam.fovy_deg)
+        match &self.cam_k {
+            Some(k) => Intr::from_k(k, w, h),
+            None => Intr::new(w, h, self.cam.fovy_deg),
+        }
     }
 
     /// 확인용 보기 자세: 물체 o 를 카메라 광축 가운데에 두고, 물체 위 h 높이 · 베이스 쪽으로 back 만큼 물러선 카메라 위치.
@@ -456,13 +499,71 @@ fn solve6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> [f64; 6] {
 pub struct Intr {
     pub w: usize,
     pub h: usize,
+    /// 가로 초점 거리(화소)
     pub f: f64,
     pub cx: f64,
     pub cy: f64,
+    /// 세로 초점 거리(화소)
+    pub fy: f64,
+    /// 왜곡 k1 k2 p1 p2 k3(OpenCV, 0 이면 바늘구멍)
+    pub dist: [f64; 5],
 }
 impl Intr {
     pub fn new(w: usize, h: usize, fovy_deg: f64) -> Intr {
-        Intr { w, h, f: (h as f64 / 2.0) / (fovy_deg.to_radians() / 2.0).tan(), cx: w as f64 / 2.0, cy: h as f64 / 2.0 }
+        let f = (h as f64 / 2.0) / (fovy_deg.to_radians() / 2.0).tan();
+        Intr { w, h, f, cx: w as f64 / 2.0, cy: h as f64 / 2.0, fy: f, dist: [0.0; 5] }
+    }
+    /// 보정한 내부 파라미터를 사진 크기 w×h 에 맞춤(화소 중심 규칙: 이 모듈은 화소 (u, v) 의 중심이 u + 0.5)
+    pub fn from_k(k: &CamK, w: usize, h: usize) -> Intr {
+        let s = w as f64 / k.w as f64;
+        Intr { w, h, f: k.fx * s, fy: k.fy * s, cx: (k.cx + 0.5) * s, cy: (k.cy + 0.5) * s, dist: k.dist }
+    }
+    /// 크기만 바꾼 것(왜곡 같음)
+    pub fn scaled(&self, s: f64) -> Intr {
+        Intr { w: (self.w as f64 * s) as usize, h: (self.h as f64 * s) as usize, f: self.f * s, fy: self.fy * s, cx: self.cx * s, cy: self.cy * s, dist: self.dist }
+    }
+    fn distorted(&self) -> bool {
+        self.dist.iter().any(|d| *d != 0.0)
+    }
+    /// 바늘구멍 정규 좌표(x 오른쪽, y 아래) → 왜곡된 정규 좌표. 사진 대각 반지름의 1.5 배 밖(다항식이 꺾이는 곳)은
+    /// 그 반지름에서의 값을 비례로 늘림(화면 밖 점 · 카메라 바로 앞 집게 꼭짓점도 단조롭게)
+    fn distort(&self, x: f64, y: f64) -> (f64, f64) {
+        let rmax2 = 2.25 * ((self.w as f64 / 2.0 / self.f).powi(2) + (self.h as f64 / 2.0 / self.fy).powi(2));
+        let r2 = x * x + y * y;
+        if r2 > rmax2 {
+            let s = (rmax2 / r2).sqrt();
+            let (a, b) = self.distort_raw(x * s, y * s);
+            return (a / s, b / s);
+        }
+        self.distort_raw(x, y)
+    }
+    fn distort_raw(&self, x: f64, y: f64) -> (f64, f64) {
+        let [k1, k2, p1, p2, k3] = self.dist;
+        let r2 = x * x + y * y;
+        let rad = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3));
+        (x * rad + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x), y * rad + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y)
+    }
+    /// 카메라 틀 점(x 오른쪽, y 위, −z 앞) → 화소(앞 거리 0.02 m 안쪽은 None)
+    pub fn project_cam(&self, pc: V3) -> Option<(f64, f64)> {
+        if pc[2] >= -0.003 {
+            return None;
+        }
+        let (x, y) = (pc[0] / -pc[2], -pc[1] / -pc[2]);
+        let (x, y) = if self.distorted() { self.distort(x, y) } else { (x, y) };
+        Some((self.cx + self.f * x, self.cy + self.fy * y))
+    }
+    /// 화소 → 카메라 틀 광선(z = −1 로 맞춘 방향: [x, y, −1], x 오른쪽 · y 위). 왜곡은 되풀이로 풂
+    pub fn cam_dir(&self, u: f64, v: f64) -> V3 {
+        let (xd, yd) = ((u - self.cx) / self.f, (v - self.cy) / self.fy);
+        let (mut x, mut y) = (xd, yd);
+        if self.distorted() {
+            for _ in 0..8 {
+                let (dx, dy) = self.distort(x, y);
+                x -= dx - xd;
+                y -= dy - yd;
+            }
+        }
+        [x, -y, -1.0]
     }
     /// 세계 점 → 화소(카메라 앞이 아니면 None), 카메라까지 앞 거리(m)
     pub fn project(&self, cam: &Pose, pw: V3) -> Option<(f64, f64, f64)> {
@@ -470,11 +571,12 @@ impl Intr {
         if pc[2] >= -0.02 {
             return None;
         }
-        Some((self.cx + self.f * pc[0] / -pc[2], self.cy - self.f * pc[1] / -pc[2], -pc[2]))
+        let (u, v) = self.project_cam(pc)?;
+        Some((u, v, -pc[2]))
     }
     /// 화소 → 세계 광선 방향(단위)
     pub fn ray(&self, cam: &Pose, u: f64, v: f64) -> V3 {
-        unit(mv(&cam.r, [(u - self.cx) / self.f, -(v - self.cy) / self.f, -1.0]))
+        unit(mv(&cam.r, self.cam_dir(u, v)))
     }
 }
 
@@ -609,11 +711,11 @@ impl SelfMask {
                 for k in 0..3 {
                     let pw = add(bp.p, mv(&bp.r, t[k]));
                     let pc = mtv(&cam.r, sub(pw, cam.p));
-                    if pc[2] > -0.003 {
+                    let Some((pu, pv)) = intr.project_cam(pc) else {
                         ok = false;
                         break;
-                    }
-                    p2[k] = [(intr.cx + intr.f * pc[0] / -pc[2]) / s, (intr.cy - intr.f * pc[1] / -pc[2]) / s];
+                    };
+                    p2[k] = [pu / s, pv / s];
                 }
                 if !ok {
                     continue;
@@ -773,5 +875,21 @@ impl Robot {
         );
         std::fs::write(out.join("robot.json"), json).map_err(|e| e.to_string())?;
         Ok(written.len())
+    }
+}
+
+#[cfg(test)]
+mod dist_tests {
+    use super::*;
+    #[test]
+    fn distorted_round_trip() {
+        let k = CamK { fx: 746.2, fy: 747.9, cx: 313.4, cy: 297.8, w: 640, dist: [0.1457, -0.1972, 0.0263, -0.0128, 0.0] };
+        let i = Intr::from_k(&k, 512, 384);
+        let cam = Pose { p: [0.0; 3], r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
+        for (u, v) in [(5.0, 5.0), (256.0, 192.0), (500.0, 380.0), (100.0, 300.0)] {
+            let d = i.ray(&cam, u, v);
+            let (u2, v2, _) = i.project(&cam, scale(d, 0.3)).unwrap();
+            assert!((u - u2).abs() < 1e-3 && (v - v2).abs() < 1e-3, "{u} {v} -> {u2} {v2}");
+        }
     }
 }

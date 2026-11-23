@@ -11,6 +11,7 @@ mod depth;
 mod eval;
 mod mvs;
 mod pipe;
+mod mapeval;
 mod pointmap;
 mod source;
 mod srv;
@@ -298,6 +299,17 @@ fn main() {
             let n = vision::text::Vocab::encode_file(&text, &list, &out).unwrap();
             println!("{n} names → {}", out.display());
         }
+        "view" => {
+            // 모델 없이 기억 폴더만 뷰어로(지도 확인 · 캡처용): pam view <기억 폴더> <주소:포트>
+            let dir = home(&it.next().expect("기억 폴더"));
+            let s = it.next().expect("주소:포트");
+            let (bind, port) = s.rsplit_once(':').expect("주소:포트");
+            sgview::serve(sgview::Config { dir: Some(dir.to_string_lossy().into_owned()), port: port.parse().unwrap(), bind: bind.to_string(), search_model: None, vocab: None, encode_vocab: None });
+        }
+        "mapeval" => {
+            let rest: Vec<String> = it.collect();
+            mapeval::main(&rest);
+        }
         "lagscan" => {
             let rest: Vec<String> = it.collect();
             let dir = home(&rest[0]);
@@ -311,14 +323,17 @@ fn main() {
             let a = parse(rest[1..].iter().cloned());
             let (mut per, _, _) = load_models(&a);
             let mut models = vec![];
-            for (p, k) in [("da2-small", depth::Kind::Disparity), ("da2-base", depth::Kind::Disparity)] {
+            for (p, k) in [("da2-base", depth::Kind::Disparity)] {
                 for g in [Some(1.0)] {
                     models.push((format!("~/pam/models/depth/{p}.onnx"), k, g));
                 }
             }
             // 미리 계산한 DA3 Metric-L(다른 에이전트가 손목 사진 7,196 장에 돌린 것)
-            for g in [None, Some(0.27), Some(0.5)] {
+            for g in [None, Some(0.27), Some(1.0)] {
                 models.push(("~/skillarm/vla/data/osd_real/teach/da3.dl".to_string(), depth::Kind::Depth, g));
+            }
+            if std::env::var("DEPTHCMP_PLANE_ONLY").is_ok() {
+                models.clear();
             }
             eval::depthcmp(&mut per, &dir, &load_robot(), &models, a.lag);
         }

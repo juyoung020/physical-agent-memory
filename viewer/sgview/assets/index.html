@@ -20,6 +20,7 @@
   .lbl.hot { font-size:12.5px; padding:4px 12px; background:rgba(16,19,27,.86); border-color:rgba(106,168,255,.55); z-index:2; }
   .lbl.layer { background:rgba(16,19,27,.55); border:1px solid rgba(255,255,255,.18); color:#c9cfdc; font-size:12px; font-weight:600; letter-spacing:.06em; border-radius:6px; transform:translate(-100%,-50%); }
   .lbl.traj { background:rgba(47,129,247,.85); }
+  .lbl.tick { background:rgba(16,19,27,.55); color:#ffc857; font-size:10px; padding:0 5px; transform:translate(-50%,-50%); }
   #panel { position:absolute; top:64px; right:14px; bottom:14px; width:320px; box-sizing:border-box; overflow-y:auto; background:var(--panel); border:1px solid var(--line);
     border-radius:14px; padding:10px 14px 18px; backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); box-shadow:0 10px 40px rgba(0,0,0,.45);
     transition:opacity .2s, transform .2s; z-index:6; scrollbar-width:thin; scrollbar-color:#3a4152 transparent; }
@@ -126,7 +127,10 @@
     <div class="num" title="octree point map: splat diameter as a multiple of the local point spacing">3D map point size <input type="number" id="n_octk" value="1.3" min="0.5" max="4" step="0.1"></div>
     <div id="octinfo" class="mono"></div>
     <div class="num">3D map opacity <input type="number" id="n_sop" value="1" min="0.05" max="1" step="0.05"></div>
-    <div class="num" title="splat size / voxel: above 1.4 neighbouring points overlap into a surface">3D map splat × voxel <input type="number" id="n_ssize" value="1.35" min="0.3" max="4" step="0.1"></div>
+    <div class="num" title="splat size / voxel: above 1.4 neighbouring points overlap into a surface">3D map splat × voxel <input type="number" id="n_ssize" value="1.7" min="0.3" max="4" step="0.1"></div>
+    <div class="num" title="colour gamma of the 3D map (above 1 darkens mid tones: less washed out)">3D map colour gamma <input type="number" id="n_sgamma" value="1.25" min="0.5" max="2.5" step="0.05"></div>
+    <div class="num" title="0 = flat colour, 1 = lit by the surface normal">3D map normal shading <input type="number" id="n_sshade" value="0.8" min="0" max="1" step="0.1"></div>
+    <label class="row"><input type="checkbox" id="c_ruler" checked> Desk edge · ruler (1 cm · 10 cm)</label>
     <div class="num">Point size × voxel <input type="number" id="n_psize" value="1.1" min="0.2" max="5" step="0.1"></div>
     <label class="row"><input type="checkbox" id="c_boxes" checked> Object boxes</label>
     <label class="row"><input type="checkbox" id="c_struct" checked> Structural objects</label>
@@ -387,7 +391,33 @@ function pointMat({ size, color = 0xffffff, vertexColors = false, rim = 0, opaci
       }`,
     transparent:true, depthWrite:opacity >= 1 });
 }
-function updatePointScale() { pointUniforms.scale.value = (lodOn ? rtSize().y : renderer.domElement.height) / (2 * Math.tan(camera.fov * Math.PI / 360)); }
+function updatePointScale() { pointUniforms.scale.value = (lodOn ? rtSize().y : renderer.domElement.height) / (2 * Math.tan(camera.fov * Math.PI / 360)); surfUni.res.value.copy(rtSize()); }
+// PAM 책상 지도: 법선 방향 surfel 원판(지름 = 칸 × splat 배율). 조각마다 시선 광선과 원판 평면의 교점을 구해 원판 밖은 버리고
+// 깊이를 교점으로 써서(이웃 원판이 매끈하게 이어짐) 표면으로 보이게 함. 빛 = 위 · 카메라 쪽 고정 방향 램버트 + 감마, 그 위에 EDL.
+const surfUni = { res:{ value:new THREE.Vector2(1, 1) } };
+function surfelMat({ size, opacity = 1 }) {
+  return new THREE.ShaderMaterial({
+    uniforms:{ uR:{ value:size * 0.5 }, uScale:pointUniforms.scale, uRes:surfUni.res, uOpacity:{ value:opacity }, uGamma:{ value:opt("n_sgamma") }, uShade:{ value:opt("n_sshade") } },
+    vertexShader:`attribute vec3 color; uniform float uR; uniform float uScale; varying vec3 vC; varying vec3 vCtr; varying vec3 vN; varying vec2 vP; varying vec2 vZ; varying float vHasN;
+      void main(){ vC = color; vec4 mv = modelViewMatrix * vec4(position, 1.0); vCtr = mv.xyz;
+        float l = length(normal); vHasN = l > 0.5 ? 1.0 : 0.0; vN = l > 0.5 ? normalize(normalMatrix * normal) : vec3(0.0, 0.0, 1.0);
+        vP = vec2(projectionMatrix[0][0], projectionMatrix[1][1]); vZ = vec2(projectionMatrix[2][2], projectionMatrix[3][2]);
+        gl_PointSize = clamp(2.2 * uR * uScale / -mv.z, 1.5, 64.0); gl_Position = projectionMatrix * mv; }`,
+    fragmentShader:`uniform float uR; uniform vec2 uRes; uniform float uOpacity; uniform float uGamma; uniform float uShade; varying vec3 vC; varying vec3 vCtr; varying vec3 vN; varying vec2 vP; varying vec2 vZ; varying float vHasN;
+      void main(){
+        vec2 ndc = gl_FragCoord.xy / uRes * 2.0 - 1.0;
+        vec3 d = vec3(ndc.x / vP.x, ndc.y / vP.y, -1.0);
+        vec3 n = vN; float dn = dot(d, n);
+        if (abs(dn) < 0.15 * length(d)) { n = vec3(0.0, 0.0, 1.0); dn = dot(d, n); }   // 거의 옆으로 본 원판: 화면 원판으로
+        float t = dot(vCtr, n) / dn; vec3 p = d * t;
+        if (length(p - vCtr) > uR) discard;
+        gl_FragDepthEXT = 0.5 * ((vZ.x * p.z + vZ.y) / -p.z) + 0.5;
+        vec3 L = normalize(vec3(0.25, 0.45, 0.85));
+        float lam = vHasN > 0.5 ? abs(dot(vN, L)) : 1.0;
+        vec3 c = pow(vC, vec3(uGamma)) * mix(1.0, 0.55 + 0.6 * lam, uShade);
+        gl_FragColor = vec4(c, uOpacity);
+      }`, extensions:{ fragDepth:true }, transparent:opacity < 1, depthWrite:true });
+}
 
 function opt(id) { const e = $(id); return e.type === "checkbox" ? e.checked : (e.tagName === "SELECT" ? e.value : parseFloat(e.value)); }
 
@@ -605,16 +635,16 @@ function mergeSceneChunks() {
   if (gs.length - sceneChunks.merged < K) return;
   const part = gs.slice(sceneChunks.merged, sceneChunks.merged + K);
   let n = 0; for (const g of part) n += g.attributes.position.count;
-  const pos = new Float32Array(n * 3), col = new Uint8Array(n * 3); let o = 0;
-  for (const g of part) { pos.set(g.attributes.position.array, o * 3); col.set(g.attributes.color.array, o * 3); o += g.attributes.position.count; }
+  const pos = new Float32Array(n * 3), col = new Uint8Array(n * 3), hasN = part.every(g => g.attributes.normal), nrm = hasN ? new Float32Array(n * 3) : null; let o = 0;
+  for (const g of part) { pos.set(g.attributes.position.array, o * 3); col.set(g.attributes.color.array, o * 3); if (nrm) nrm.set(g.attributes.normal.array, o * 3); o += g.attributes.position.count; }
   const m = new THREE.BufferGeometry();
-  m.setAttribute("position", new THREE.BufferAttribute(pos, 3)); m.setAttribute("color", new THREE.BufferAttribute(col, 3, true));
+  m.setAttribute("position", new THREE.BufferAttribute(pos, 3)); m.setAttribute("color", new THREE.BufferAttribute(col, 3, true)); if (nrm) m.setAttribute("normal", new THREE.BufferAttribute(nrm, 3));
   for (const c of [...gScene.children]) if (part.includes(c.geometry)) gScene.remove(c);
   for (const g of part) g.dispose();
   gs.splice(sceneChunks.merged, K, m); sceneChunks.merged++;
   addSceneChunk(m);
 }
-function sceneMat() { const sp = view.scene_points; return pointMat({ size:(sp.voxel || 0.02) * opt("n_ssize"), vertexColors:true, square:view.robot !== "so101", opacity:opt("n_sop") }); }   // PAM: 둥근 점
+function sceneMat() { const sp = view.scene_points; if (view.robot === "so101") return surfelMat({ size:(sp.voxel || 0.02) * opt("n_ssize"), opacity:opt("n_sop") }); return pointMat({ size:(sp.voxel || 0.02) * opt("n_ssize"), vertexColors:true, square:view.robot !== "so101", opacity:opt("n_sop") }); }   // PAM: 둥근 점
 function addSceneChunk(g) { if (!opt("c_scene")) return; if (!gScene.userData.mat) gScene.userData.mat = sceneMat(); const p = new THREE.Points(g, gScene.userData.mat); p.userData.shared = true; gScene.add(p); }
 // display options changed: rebuild the chunk points with the new material (geometry is reused)
 function rebuildScene() { for (const c of [...gScene.children]) gScene.remove(c); if (gScene.userData.mat) gScene.userData.mat.dispose(); gScene.userData.mat = null; if (view && view.scene_points) for (const g of sceneChunks.geoms) addSceneChunk(g); invalidate(); }
@@ -1001,7 +1031,33 @@ function octUpdate() {
   const el = $("octinfo"); if (el) { let segs = 0; for (const b of R.blocks.values()) segs += b.segs.length; el.textContent = `points ${(drawn / 1e6).toFixed(2)} M drawn (${nDrawn} nodes, ${segs} pools) · budget ${(octBudget() / 1e6).toFixed(1)} M · map ${R.nodes.size} nodes`; }
 }
 
+// PAM: 책상 테두리(작업 상자 x −0.15…0.6 m, y −0.45…0.45 m, 책상 z = −0.015)와 자(로봇 받침 앞 x 축 · 옆 y 축, 1 cm · 5 cm · 10 cm 눈금).
+// 지도와 로봇이 같은 m 단위인지 눈으로 바로 잴 수 있게
+const gRuler = new THREE.Group(); scene.add(gRuler);
+const RULER = { z:-0.0145, x:[0.0, 0.6], yAt:-0.33, y:[-0.3, 0.3], xAt:-0.06 };
+function drawRuler() {
+  disposeGroup(gRuler);
+  if (!view || view.robot !== "so101" || !opt("c_ruler")) return;
+  const z = RULER.z, v = [];
+  const seg = (a, b) => v.push(...a, ...b);
+  seg([-0.15, -0.45, z], [0.6, -0.45, z]); seg([0.6, -0.45, z], [0.6, 0.45, z]); seg([0.6, 0.45, z], [-0.15, 0.45, z]); seg([-0.15, 0.45, z], [-0.15, -0.45, z]);
+  const tick = i => (i % 10 === 0 ? 0.018 : i % 5 === 0 ? 0.010 : 0.005);
+  seg([RULER.x[0], RULER.yAt, z], [RULER.x[1], RULER.yAt, z]);
+  for (let i = 0; i <= Math.round((RULER.x[1] - RULER.x[0]) * 100); i++) { const x = RULER.x[0] + i / 100; seg([x, RULER.yAt, z], [x, RULER.yAt - tick(i), z]); }
+  seg([RULER.xAt, RULER.y[0], z], [RULER.xAt, RULER.y[1], z]);
+  for (let i = 0; i <= Math.round((RULER.y[1] - RULER.y[0]) * 100); i++) { const y = RULER.y[0] + i / 100; seg([RULER.xAt, y, z], [RULER.xAt - tick(i), y, z]); }
+  const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute(v, 3));
+  gRuler.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color:0xffc857, transparent:true, opacity:0.85 })));
+  invalidate();
+}
+// 자 숫자(10 cm 마다): updateLabels 가 부름
+function rulerLabels(put) {
+  if (!view || view.robot !== "so101" || !opt("c_ruler")) return;
+  for (let i = 10; i <= 60; i += 10) put("rx" + i, i + " cm", [i / 100, RULER.yAt - 0.022, RULER.z], "tick");
+  for (let i = -30; i <= 30; i += 10) put("ry" + i, i + " cm", [RULER.xAt - 0.03, i / 100, RULER.z], "tick");
+}
 function drawObjects() {  invalidate();
+  drawRuler();
   disposeGroup(gObjs);
   gObjs.visible = true;
   if (view && view.scene_points && opt("c_scene")) {   // whole-scene 3D map points (walls, desks, floor)
@@ -1279,8 +1335,13 @@ function updateLabels() {
       if (b) putLayer("L0", "3D 지도", [[b.min.x, b.min.y, 0], [b.min.x, b.max.y, 0], [b.max.x, b.min.y, 0], [b.max.x, b.max.y, 0]]);
       if (opt("g_on")) for (const [kind, text] of [["object", "물체"], ["room", "방"]]) putLayer("L" + kind, text, graphNodes.filter(n => n.kind === kind).map(n => [n.x, n.y, n.z]));
     }
+    rulerLabels(put);
     const nMax = opt("n_olmax");
     let olist = view.objects.filter(o => objVisible(o) && !o.structural && o.id !== selected && o.id !== hoverId && !find.ids.has(o.id) && (nMax <= 0 || o.state !== "gone"));
+    if (view.robot === "so101") {   // PAM: 확실한 물체만(3 번 넘게 봄 · 이름이 확실), 카메라에서 1.5 m 안, 확신 높은 것부터(겹치면 낮은 쪽이 빠짐)
+      const rank = o => (o.score || 0.5) * (o.name_p || 0.5) * Math.min(o.n_obs || 1, 10);
+      olist = olist.filter(o => (o.n_obs || 0) >= 3 && !String(o.name || "").startsWith("?") && camera.position.distanceTo(_v.set(o.pos[0], o.pos[1], o.pos[2])) < 1.5).sort((a, b) => rank(b) - rank(a));
+    }
     if (nMax > 0) olist = olist.sort((a, b) => b.extent[0] * b.extent[1] * b.extent[2] - a.extent[0] * a.extent[1] * a.extent[2]).filter((o, i, l) => l.findIndex(q => q.name === o.name) === i).slice(0, nMax);   // one label per name, the largest
     if (opt("c_olabels")) for (const o of olist) {
       put("o" + o.id, nMax > 0 ? o.name : `${o.name}#${o.id}`, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + LBL_UP() * 1.2], "obj", true);
@@ -2248,7 +2309,7 @@ async function startLive() {
 // controls
 applyQuality();
 $("c_points").addEventListener("change", () => { pointsAuto = false; });
-for (const id of ["c_points", "c_scene", "n_sop", "n_ssize", "s_pcolor", "n_psize", "c_boxes", "c_struct", "c_gone", "c_ceil"]) $(id).onchange = () => { rebuildScene(); drawObjects(); drawGraph(); };
+for (const id of ["c_points", "c_scene", "n_sop", "n_ssize", "n_sgamma", "n_sshade", "c_ruler", "s_pcolor", "n_psize", "c_boxes", "c_struct", "c_gone", "c_ceil"]) $(id).onchange = () => { rebuildScene(); drawObjects(); drawGraph(); };
 for (const id of ["g_on", "g_objs", "g_thumbs", "g_agents", "g_rooms", "g_intra", "g_inter", "n_objz", "n_h", "n_thumb"]) $(id).onchange = drawGraph;
 $("c_walls").onchange = () => { gWalls.visible = $("c_walls").checked; invalidate(); };
 $("c_map").onchange = () => { gMap.visible = $("c_map").checked; invalidate(); };
@@ -2347,7 +2408,7 @@ startLive().then(live => { if (!live) { $("boot").classList.add("gone"); if (QS.
     if (!view || view.robot !== "so101") return;
     if (!started) { started = true;
       for (const k of ["c_boxes"]) { const e = document.getElementById(k); if (e && e.checked) { e.checked = false; e.dispatchEvent(new Event("change")); } }
-      for (const k of ["c_olabels", "c_points", "c_scene"]) { const e = document.getElementById(k); if (e && !e.checked) { e.checked = true; e.dispatchEvent(new Event("change")); } }
+      for (const k of host.clientWidth < 600 ? ["c_points", "c_scene"] : ["c_olabels", "c_points", "c_scene"]) { const e = document.getElementById(k); if (e && !e.checked) { e.checked = true; e.dispatchEvent(new Event("change")); } }   // 폰: 이름표는 누를 때만
       const pc = document.getElementById("s_pcolor"); if (pc) { pc.value = "true colour"; pc.dispatchEvent(new Event("change")); } }
     const seen = new Set();
     for (const o of view.objects) {

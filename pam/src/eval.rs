@@ -380,12 +380,25 @@ pub fn depthcmp(per: &mut Perception, root: &std::path::Path, robot: &kin::Robot
     let mut ms = vec![vec![]; n];
     // 에피소드(정지 지우개)마다 여러 관측의 높이 중앙값 → 오차
     let mut h_ep = vec![vec![]; n];
+    // 지우개 평면 발자국(높이 12 mm 윗면) 긴 변 · 짧은 변 mm(실물 72 × 27 기준 배율 확인)
+    let (mut e_len, mut e_wid) = (vec![], vec![]);
+    // 평면 발자국 중심 ↔ 쥔 순간 집게 끝(cm), 메타 정답 ↔ 쥔 순간 집게 끝(cm)
+    let (mut c_tcp, mut tcp_off) = (vec![], vec![]);
     for e in &eps {
         let mut h_this: Vec<Vec<f64>> = vec![vec![]; n];
         let m: Value = serde_json::from_slice(&std::fs::read(e.join("meta.json")).unwrap()).unwrap();
         let st = m["state"].as_array().unwrap();
         let ph: Vec<i64> = m["phase"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect();
         let gt = [m["eraser_ctr"][0].as_f64().unwrap(), m["eraser_ctr"][1].as_f64().unwrap()];
+        // 집게 기준 정답: 집게가 지우개를 쥔 순간(집게 값이 처음 0.12 아래)의 집게 끝 xy(같은 로봇 모델 · 보정으로 — 카메라가 본 자리와 손이 간 자리의 일치)
+        let tcp_gt = st.iter().position(|s| s[5].as_f64().unwrap_or(1.0) < 0.12).map(|i| {
+            let s6: Vec<f64> = st[i].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+            let p = robot.tcp(&kin::rec_to_rad(&s6)).p;
+            [p[0], p[1]]
+        });
+        if let Some(t) = tcp_gt {
+            tcp_off.push(d2(t, gt) * 100.0);
+        }
         let lagk = (lag * 30.0).round() as usize;
         for step in (0..st.len()).step_by(6) {
             let p = e.join(format!("rgb_{step:04}.jpg"));
@@ -413,8 +426,17 @@ pub fn depthcmp(per: &mut Perception, root: &std::path::Path, robot: &kin::Robot
             let inner = |x: usize, y: usize| er.at(x, y) && er.at(x.saturating_sub(4), y) && er.at(x + 4, y) && er.at(x, y.saturating_sub(4)) && er.at(x, y + 4);
             let desk = |u: usize, v: usize| !exn.contains(u as f64, v as f64) && !dets.iter().any(|d| d.at(u, v));
             // 0 = 책상 평면(높이 6 mm 가정)
+            if let Some(f2) = memory::geom::footprint(&er.mask, [er.x0, er.y0, er.x1, er.y1], &cam, &intr, &dp, 0.012) {
+                if !(er.x0 <= 3 || er.y0 <= 3 || er.x1 + 3 >= w || er.y1 + 3 >= h) {
+                    e_len.push(f2.len * 1000.0);
+                    e_wid.push(f2.wid * 1000.0);
+                }
+            }
             h_err[0].push((0.006f64 - 0.012).abs() * 1000.0);
             c_err[0].push(d2([fp.ctr[0], fp.ctr[1]], gt) * 100.0);
+            if let Some(t) = tcp_gt {
+                c_tcp.push(d2([fp.ctr[0], fp.ctr[1]], t) * 100.0);
+            }
             for (k, mo) in monos.iter_mut().enumerate() {
                 let t0 = std::time::Instant::now();
                 let (raw, ow, oh) = match &mo.file {
@@ -468,6 +490,8 @@ pub fn depthcmp(per: &mut Perception, root: &std::path::Path, robot: &kin::Robot
         s.sort_by(|a, b| a.total_cmp(b));
         if s.is_empty() { f64::NAN } else { s[s.len() / 2] }
     };
+    println!("지우개 중심(평면 발자국) ↔ 쥔 순간 집게 끝: {:.2} cm ({} 장) · 메타 정답 ↔ 집게 끝 {:.2} cm", med(&c_tcp), c_tcp.len(), med(&tcp_off));
+    println!("지우개 발자국(12 mm 면) 중앙값: 긴 변 {:.1} mm · 짧은 변 {:.1} mm ({} 장, 실물 72 × 27)", med(&e_len), med(&e_wid), e_len.len());
     println!("| 방법 | 책상 AbsRel(0.10–0.35 m) | 지우개 높이 오차 mm(장면마다) | 지우개 높이 오차 mm(에피소드 중앙값) | 지우개 중심 오차 cm | 깊이 지연 ms | 장면 |");
     println!("|---|---|---|---|---|---|---|");
     println!("| 책상 평면(높이 6 mm 가정) | 0(정의) | {:.1} | {:.1} | {:.2} | 0 | {} |", med(&h_err[0]), med(&h_err[0]), med(&c_err[0]), h_err[0].len());
