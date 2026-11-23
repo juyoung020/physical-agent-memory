@@ -15,6 +15,7 @@ struct Model {
   virtual int dim() { return -2; }
   virtual int embed_images(int, const uint8_t* const*, const int*, const int*, float*, int) { return -2; }
   virtual int embed_texts(int, const char* const*, float*, int) { return -2; }
+  virtual int embed_token_ids(int, const int32_t*, int, float*, int) { return -2; }
   virtual int segment(const uint8_t*, int, int, int, const char* const*, float, int, pam_instance**, int*) { return -2; }
   virtual int depth_mv(int, const uint8_t* const*, int, int, const float*, const float*, float*, float*) { return -2; }
   // 메쉬 배열(verts · faces · vert_conf · vert_rgb)은 malloc 으로(pam_free_mesh 가 free)

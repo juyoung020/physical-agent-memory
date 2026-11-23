@@ -58,6 +58,7 @@ unsafe extern "C" {
     fn pam_dim(m: *mut RawModel) -> c_int;
     fn pam_embed_images(m: *mut RawModel, n: c_int, rgb: *const *const u8, w: *const c_int, h: *const c_int, out: *mut f32, dim: c_int) -> c_int;
     fn pam_embed_texts(m: *mut RawModel, n: c_int, texts: *const *const c_char, out: *mut f32, dim: c_int) -> c_int;
+    fn pam_embed_token_ids(m: *mut RawModel, n: c_int, ids: *const i32, ctx: c_int, out: *mut f32, dim: c_int) -> c_int;
     fn pam_segment(
         m: *mut RawModel, rgb: *const u8, w: c_int, h: c_int, np: c_int, prompts: *const *const c_char, thr: f32, track: c_int,
         out: *mut *mut RawInstance, n_out: *mut c_int,
@@ -121,6 +122,14 @@ impl Model {
         let ptrs: Vec<*const c_char> = cs.iter().map(|c| c.as_ptr()).collect();
         let mut out = vec![0f32; texts.len() * d];
         self.ok(unsafe { pam_embed_texts(self.m, texts.len() as c_int, ptrs.as_ptr(), out.as_mut_ptr(), d as c_int) })?;
+        Ok(out.chunks(d.max(1)).map(|c| c.to_vec()).collect())
+    }
+    /// 토큰 id 묶음(n × ctx) → 길이 1 벡터들
+    pub fn embed_token_ids(&mut self, ids: &[i32], ctx: usize) -> Result<Vec<Vec<f32>>, String> {
+        let d = self.dim();
+        let n = ids.len() / ctx;
+        let mut out = vec![0f32; n * d];
+        self.ok(unsafe { pam_embed_token_ids(self.m, n as c_int, ids.as_ptr(), ctx as c_int, out.as_mut_ptr(), d as c_int) })?;
         Ok(out.chunks(d.max(1)).map(|c| c.to_vec()).collect())
     }
     pub fn segment(&mut self, rgb: &[u8], w: usize, h: usize, prompts: &[&str], thr: f32, track: bool) -> Result<Vec<Instance>, String> {

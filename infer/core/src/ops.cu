@@ -23,7 +23,8 @@ __device__ __forceinline__ float act_f(float v, int a) {
 
 // 블록 = C 의 64×64 칸, 워프 4 개(2×2), 워프마다 32×32 = 16×16 조각 2×2
 __global__ void __launch_bounds__(128) k_gemm(const __half* __restrict__ A, int lda, const __half* __restrict__ W, const float* __restrict__ bias,
-                                              void* C, int ldc, int out_f32, const __half* __restrict__ res, int M, int N, int K, int act) {
+                                              void* C, int ldc, int out_f32, const __half* __restrict__ res, int M, int N, int K, int act,
+                                              const float* __restrict__ colscale) {
   __shared__ __align__(32) __half As[BM][BK + PAD];
   __shared__ __align__(32) __half Ws[BN][BK + PAD];
   __shared__ __align__(32) float Cs[BM][BN + 4];
@@ -62,6 +63,7 @@ __global__ void __launch_bounds__(128) k_gemm(const __half* __restrict__ A, int 
     if (gr >= M || gc >= N) continue;
     float v = Cs[r][c] + (bias ? bias[gc] : 0.f);
     v = act_f(v, act);
+    if (colscale) v *= colscale[gc];
     if (res) v += __half2float(res[int64_t(gr) * ldc + gc]);
     if (out_f32) static_cast<float*>(C)[int64_t(gr) * ldc + gc] = v;
     else static_cast<__half*>(C)[int64_t(gr) * ldc + gc] = __float2half(v);
@@ -225,7 +227,14 @@ void gemm(const __half* A, int lda, const __half* W, const float* bias, void* C,
           Act a, cudaStream_t s) {
   PAM_CHECK(K % 8 == 0, "gemm: K=%d must be a multiple of 8", K);
   dim3 g((N + BN - 1) / BN, (M + BM - 1) / BM);
-  k_gemm<<<g, 128, 0, s>>>(A, lda, W, bias, C, ldc, out_f32, res, M, N, K, int(a));
+  k_gemm<<<g, 128, 0, s>>>(A, lda, W, bias, C, ldc, out_f32, res, M, N, K, int(a), nullptr);
+  prof().launch();
+}
+void gemm_ls(const __half* A, int lda, const __half* W, const float* bias, const float* colscale, void* C, int ldc, bool out_f32, const __half* res,
+             int M, int N, int K, Act a, cudaStream_t s) {
+  PAM_CHECK(K % 8 == 0, "gemm: K=%d must be a multiple of 8", K);
+  dim3 g((N + BN - 1) / BN, (M + BM - 1) / BM);
+  k_gemm<<<g, 128, 0, s>>>(A, lda, W, bias, C, ldc, out_f32, res, M, N, K, int(a), colscale);
   prof().launch();
 }
 void attention_strided(const __half* q, Strides sq, const __half* k, Strides sk, const __half* v, Strides sv, __half* o, Strides so, int B, int H,

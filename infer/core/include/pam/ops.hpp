@@ -15,6 +15,10 @@ enum class Act { None, Gelu, GeluTanh, Silu, Relu };
 void gemm(const __half* A, int lda, const __half* W, const float* bias, void* C, int ldc, bool out_f32, const __half* res, int M, int N, int K,
           Act act, cudaStream_t s);
 
+// 위와 같고 잔차 전에 열마다 곱함(LayerScale): C = colscale ⊙ act(A·Wᵀ + bias) (+ res)
+void gemm_ls(const __half* A, int lda, const __half* W, const float* bias, const float* colscale, void* C, int ldc, bool out_f32, const __half* res,
+             int M, int N, int K, Act act, cudaStream_t s);
+
 // 주의(flash 식, 온라인 softmax): q [B,H,Nq,D] · k,v [B,H,Nk,D] (F16, 행 간격 D) → o [B,H,Nq,D]. D ≤ 128, 8 의 배수
 // 간격이 다른 배치(예: qkv 가 [B,N,3,H,D] 로 한 덩어리)는 stride 판(아래)을 씀
 void attention(const __half* q, const __half* k, const __half* v, __half* o, int B, int H, int Nq, int Nk, int D, float scale, cudaStream_t s);

@@ -526,11 +526,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pam-infer-sys"
+version = "0.1.0"
+
+[[package]]
 name = "pam-kin"
 version = "0.1.0"
 dependencies = [
  "roxmltree",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -561,6 +566,7 @@ dependencies = [
  "image",
  "ort",
  "pam-common",
+ "pam-infer-sys",
  "tokenizers",
 ]
 

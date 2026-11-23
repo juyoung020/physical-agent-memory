@@ -1,15 +1,15 @@
-//! 인식: ObjectSAM(이름 없는 물체 분할) · SigLIP2 사진 벡터 · SigLIP2 글 벡터. ONNX Runtime 환경은 프로세스에 하나이고,
-//! 실행기는 `--ep cpu|cuda` 로 고른다(CUDA 는 `cuda` 기능으로 빌드했을 때).
+//! 인식: PE-Core 사진 · 글 벡터(pam-infer, 직접 CUDA) · ObjectSAM 분할(SAM 3 가 올 때까지 ONNX Runtime, `--ep cpu|cuda`).
 
 pub mod embed;
+pub mod pe;
 pub mod seg;
 pub mod text;
 
 use std::sync::OnceLock;
 
-pub const DIM: usize = 768;
-/// SigLIP2 base patch32-256: 로짓 = SCALE · 코사인 (체크포인트 logit_scale = e^4.717)
-pub const SCALE: f32 = 111.83;
+pub const DIM: usize = 1024;
+/// PE-Core: 로짓 = SCALE · 코사인 (CLIP 계열 logit_scale 상한 e^4.605 = 100)
+pub const SCALE: f32 = 100.0;
 
 static EP: OnceLock<String> = OnceLock::new();
 

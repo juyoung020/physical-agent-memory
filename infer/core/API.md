@@ -1,4 +1,4 @@
-# pam-infer core — 고정 API (v2.0, 2026-11-24)
+# pam-infer core — 고정 API (v2.2, 2026-11-24)
 
 PAM 의 신경망 추론 바탕. 모델(PE-Core · DINOv3 · SAM 3 · DA3 여러 시점 · SAM 3D)은 safetensors 를 직접 읽어 **직접 짠 CUDA 커널**로만 돈다
 (텐서 코어 GEMM, flash 식 주의, 퓨즈드 LN · RoPE · 활성). 언어는 C++17 · CUDA 12.8(sm_120). 파이썬 · TensorRT · cuBLAS 없음.
@@ -81,6 +81,7 @@ F32 · F16 · BF16 · I64 를 읽는다. `.pt`(pickle)는 읽지 않는다 — s
 | 함수 | 하는 일 |
 |---|---|
 | `gemm(A, lda, W, bias, C, ldc, out_f32, res, M, N, K, act, s)` | C = act(A·Wᵀ + bias) (+ res). 텐서 코어(WMMA 16×16×16), 64×64 타일. K 는 8 의 배수. `Act::{None, Gelu, GeluTanh, Silu, Relu}` 를 에필로그로 퓨즈 |
+| `gemm_ls(…, colscale, …)` | 위 + LayerScale(열마다 곱, 잔차 전) |
 | `attention(q, k, v, o, B, H, Nq, Nk, D, scale, s)` · `attention_strided(… Strides …, bias_hnn)` | flash 식(온라인 softmax, 중간 점수 행렬 없음), D ∈ {32, 64, 80, 128}. 간격판은 qkv 한 덩어리 · 머리 나누기 없이 바로 읽음, 가산 bias [H, Nq, Nk] 선택 |
 | `layernorm(x, res, res_out, g, b, y, rows, dim, eps, rms, s)` | 잔차 더하기 + LN(또는 RMSNorm) 퓨즈 |
 | `rope(x, ld, rows, H, D, cos, sin, interleaved, row_offset, s)` | 제자리, cos/sin [N, D/2] F32(호스트에서 `rope_table_1d/2d` 로 만들어 올림) |
@@ -134,6 +135,8 @@ const char* pam_last_error(pam_model*);
 int pam_embed_images(pam_model*, int n, const uint8_t* const* rgb, const int* w, const int* h, float* out, int dim);
 // 글 벡터(PE): out[n * dim]
 int pam_embed_texts(pam_model*, int n, const char* const* texts, float* out, int dim);
+// 토큰 id 로(토큰화는 부르는 쪽): ids[n * ctx]
+int pam_embed_token_ids(pam_model*, int n, const int32_t* ids, int ctx, float* out, int dim);
 int pam_dim(pam_model*);                         // 벡터 차원
 // 분할(SAM 3): 글 프롬프트 여럿 → 인스턴스 목록. 마스크는 원래 크기 이진, 호출자가 pam_free_masks
 typedef struct { int prompt; float score; int x0, y0, x1, y1; int track_id; uint8_t* mask; } pam_instance;   // mask: (x1-x0)*(y1-y0)
@@ -158,6 +161,8 @@ void pam_free_mesh(pam_mesh*);
 ## 8. 규칙
 
 - v1.1(2026-11-24): `pam_object_mesh` · `pam_free_mesh` · `Model::object_mesh` 추가(sam3d).
+- v2.2(2026-11-24): `ops::gemm_ls`(LayerScale 퓨즈) 추가.
+- v2.1(2026-11-24): `pam_embed_token_ids` 추가(PE-Core 글: 토큰화는 Rust tokenizers).
 - v2.0(2026-11-24): **TensorRT 제거**(§4 `Net` · `Engine` · plan 캐시 → `pam::ops` 직접 커널 + `pam::Graph`). cuBLAS 링크 제거.
 - 각 모델 폴더는 `register_model("kind", factory)` 로 C ABI 에 붙는다(`pam/registry.hpp`: `struct Model { virtual ~Model(); virtual int dim(); virtual int embed_images(...); … }` — 쓰지 않는 기능은 -2).
 - core API 를 바꿀 일이 생기면 이 문서를 먼저 고치고(버전 올림), 같은 커밋에 헤더를 바꾼다. 다른 에이전트 폴더는 고치지 않는다.

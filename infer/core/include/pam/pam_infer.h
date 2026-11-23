@@ -36,6 +36,8 @@ const char* pam_last_error(pam_model*);
 int pam_dim(pam_model*);
 int pam_embed_images(pam_model*, int n, const uint8_t* const* rgb, const int* w, const int* h, float* out, int dim);
 int pam_embed_texts(pam_model*, int n, const char* const* texts, float* out, int dim);
+/* 토큰 id 로 글 벡터(토큰화는 부르는 쪽, 예 Rust tokenizers): ids[n*ctx] */
+int pam_embed_token_ids(pam_model*, int n, const int32_t* ids, int ctx, float* out, int dim);
 int pam_segment(pam_model*, const uint8_t* rgb, int w, int h, int n_prompts, const char* const* prompts, float thr, int track,
                 pam_instance** out, int* n_out);
 void pam_free_masks(pam_instance*, int n);

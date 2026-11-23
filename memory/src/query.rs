@@ -16,7 +16,7 @@ const NAME_GAP_LO: f32 = 0.06;
 const NAME_GAP_HI: f32 = 0.10;
 const NAME_FALLOFF: f32 = 0.035;
 pub const NULLS: [&str; 5] = ["a photo", "an image", "a blurry photo", "nothing", "background"];
-const SCALE: f32 = 111.83;
+const SCALE: f32 = 100.0; // PE-Core 로짓 배율
 
 pub type Encode<'a> = &'a dyn Fn(&str) -> Option<Arc<Vec<f32>>>;
 

@@ -280,6 +280,20 @@ int PeCore::embed_boxes(Frame& f, int n, const int* bx, int, float* out, int dim
   return 0;
 }
 
+int PeCore::embed_token_ids(int n, const int32_t* ids, int ctx, float* out, int dim) {
+  PAM_CHECK(ctx == cfg_.ctx && dim == cfg_.embed, "ctx %d / dim %d", ctx, dim);
+  for (int b0 = 0; b0 < n; b0 += maxb_) {
+    const int B = std::min(maxb_, n - b0);
+    Tensor v = Tensor::view(tids_.data(), Shape{B, ctx}, DType::I32);
+    v.upload(ids + size_t(b0) * ctx, s_);
+    encode_tokens(static_cast<const int*>(tids_.data()), B, F(emb_), s_);
+    Tensor e = Tensor::view(emb_.data(), Shape{B, cfg_.embed}, DType::F32);
+    e.download(out + size_t(b0) * dim, s_);
+    s_.sync();
+  }
+  return 0;
+}
+
 static bool reg = register_model("pe-core", [](const std::string& dir, const pam_opts&) { return std::make_unique<PeCore>(dir); });
 
 }  // namespace pam::pe

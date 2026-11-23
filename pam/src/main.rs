@@ -201,8 +201,10 @@ impl Stats {
 fn load_models(a: &Args) -> (pipe::Perception, Option<Arc<vision::text::TextEnc>>, Vec<(String, Arc<Vec<f32>>)>) {
     vision::set_ep(&a.ep);
     let seg = vision::seg::Seg::new(&a.models.join("ObjectSAM-v21L.onnx"), a.threads, a.conf).unwrap_or_else(|e| panic!("{e}"));
-    let emb = vision::embed::Embed::new(&a.models.join("siglip2-base-patch32-256/vision_model.onnx"), a.threads).unwrap_or_else(|e| panic!("{e}"));
-    let text = vision::text::TextEnc::load(&a.models.join("siglip2-base-patch32-256"), 4).ok().map(Arc::new);
+    // 사진 · 글 벡터: PE-Core L14-336(pam-infer 직접 CUDA, 모델 하나를 함께 씀)
+    let pe_dir = a.models.join("pe-core-l14-336");
+    let emb = vision::embed::Embed::new(&pe_dir).unwrap_or_else(|e| panic!("pe-core: {e}"));
+    let text = vision::text::TextEnc::load(&pe_dir, 4).ok().map(Arc::new);
     if !a.vocab.exists() {
         let list = a.vocab.with_extension("txt");
         let enc = text.as_ref().expect("이름 표를 만들려면 글 인코더가 필요");
@@ -276,7 +278,7 @@ fn main() {
             let robot = load_robot();
             let mut mem = Memory::new(robot, Params::default());
             memory::store::load(&mut mem, &a.mem).unwrap();
-            let text = vision::text::TextEnc::load(&a.models.join("siglip2-base-patch32-256"), 4).unwrap();
+            let text = vision::text::TextEnc::load(&a.models.join("pe-core-l14-336"), 4).unwrap();
             let vocab = vision::text::Vocab::read(&a.vocab).unwrap();
             let qv: Vec<(String, Arc<Vec<f32>>)> = vocab.names.iter().cloned().zip(vocab.vecs.iter().cloned()).collect();
             let enc = |s: &str| text.encode(s).ok();
@@ -370,8 +372,9 @@ fn run(a: Args) {
             dir: Some(a.mem.to_string_lossy().into_owned()),
             port: port.parse().unwrap(),
             bind: bind.to_string(),
-            search_model: Some(a.models.join("siglip2-base-patch32-256").to_string_lossy().into_owned()),
-            vocab: Some(a.vocab.to_string_lossy().into_owned()),
+            // 글 검색(/api/search)은 아래 더한 끝점이 PE-Core 로 답함(sgview 자체 인코더는 쓰지 않음)
+            search_model: None,
+            vocab: None,
             encode_vocab: None,
         };
         std::thread::Builder::new().name("sgview".into()).spawn(move || sgview::serve(c)).unwrap();
@@ -765,6 +768,23 @@ fn server_handler(
                 let mut r = memory::query::query(&g.mem, &q, t, &enc, &qv, k, 0.2, full);
                 r["ms"] = json!((t_q.elapsed().as_secs_f64() * 1e4).round() / 10.0);
                 srv::Response::json(&r)
+            }
+            "/api/search" => {
+                // 원본 뷰어 검색창: PE-Core 글 벡터로 기억 물체 순위(sgview search.rs 와 같은 답 꼴)
+                let q = req.arg("q").unwrap_or("").to_string();
+                let k: usize = req.arg("k").and_then(|x| x.parse().ok()).unwrap_or(20);
+                let min: f32 = req.arg("min").and_then(|x| x.parse().ok()).unwrap_or(0.2);
+                let enc = |s: &str| text.as_ref().and_then(|tx| tx.encode(s).ok());
+                let _ = enc(&q);
+                let g = app.lock().unwrap();
+                let mut res = vec![];
+                for (id, sc, pn, pl) in memory::query::match_objects(&g.mem, &q, &enc, &qv).into_iter().filter(|x| x.1 >= min).take(k) {
+                    if let Some(o) = g.mem.objects.iter().find(|o| o.id == id) {
+                        let st = match o.state { memory::State::Seen => "seen", memory::State::Occluded => "occluded", memory::State::Moved => "gone", memory::State::Held => "held" };
+                        res.push(json!({"id": id, "name": o.display_name(), "state": st, "pos": o.pos, "score": r3(sc as f64), "by": if pn >= pl { "name" } else { "look" }, "p_name": r3(pn as f64), "p_look": r3(pl as f64)}));
+                    }
+                }
+                srv::Response::json(&json!({"q": q, "semantic": text.is_some(), "names": [], "results": res}))
             }
             "/api/brief" => {
                 let budget: usize = req.arg("budget").and_then(|x| x.parse().ok()).unwrap_or(400);

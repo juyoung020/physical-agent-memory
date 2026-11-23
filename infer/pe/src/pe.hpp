@@ -23,6 +23,7 @@ class PeCore : public Model {
   void encode_tokens(const int* ids, int B, float* out, Stream& s);
   int embed_images(int n, const uint8_t* const* rgb, const int* w, const int* h, float* out, int dim) override;
   int embed_boxes(Frame& f, int n, const int* boxes, int use_masks, float* out, int dim) override;
+  int embed_token_ids(int n, const int32_t* ids, int ctx, float* out, int dim) override;
   // 중간값 확인용: 마지막 encode_images 의 토큰(최종 LN 뒤) [B, 577, 1024]
   const Tensor& last_tokens() const { return xn_; }
   Stream& stream() { return s_; }

@@ -18,7 +18,8 @@ pub mod store;
 use kin::V3;
 use serde::{Deserialize, Serialize};
 
-pub const DIM: usize = 768;
+/// 사진 · 글 벡터 차원(PE-Core L14-336)
+pub const DIM: usize = 1024;
 
 /// 조절 값(시작할 때 한 번)
 #[derive(Clone, Debug)]

@@ -148,6 +148,9 @@ int pam_embed_images(pam_model* m, int n, const uint8_t* const* rgb, const int* 
 int pam_embed_texts(pam_model* m, int n, const char* const* t, float* out, int dim) {
   return guard(m, [&] { return m->m->embed_texts(n, t, out, dim); });
 }
+int pam_embed_token_ids(pam_model* m, int n, const int32_t* ids, int ctx, float* out, int dim) {
+  return guard(m, [&] { return m->m->embed_token_ids(n, ids, ctx, out, dim); });
+}
 int pam_segment(pam_model* m, const uint8_t* rgb, int w, int h, int np, const char* const* p, float thr, int track, pam_instance** out,
                 int* n_out) {
   return guard(m, [&] { return m->m->segment(rgb, w, h, np, p, thr, track, out, n_out); });

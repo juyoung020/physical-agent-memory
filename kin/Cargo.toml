@@ -10,3 +10,4 @@ name = "kin"
 [dependencies]
 roxmltree = "0.20"
 serde = { workspace = true }
+serde_json = { workspace = true }

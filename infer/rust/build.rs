@@ -5,17 +5,30 @@ use std::process::Command;
 
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("..");
-    let build = root.join("build");
+    // PAM 이 쓰는(연결을 마친) 모델만: PAM_MODELS 로 바꿀 수 있음. 빌드 폴더는 따로(build_rust)
+    let models = std::env::var("PAM_MODELS").unwrap_or_else(|_| "pe".into());
+    println!("cargo:rerun-if-env-changed=PAM_MODELS");
+    let build = root.join("build_rust");
     let cuda = std::env::var("PAM_CUDA").unwrap_or_else(|_| "/usr/local/cuda-12.8".into());
     let ok = Command::new("cmake")
         .args(["-S", root.to_str().unwrap(), "-B", build.to_str().unwrap(), "-DCMAKE_BUILD_TYPE=Release"])
+        .arg(format!("-DPAM_MODELS={models}"))
         .arg(format!("-DCMAKE_CUDA_COMPILER={cuda}/bin/nvcc"))
         .arg(format!("-DCUDAToolkit_ROOT={cuda}"))
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
     assert!(ok, "cmake configure failed");
-    let ok = Command::new("cmake").args(["--build", build.to_str().unwrap(), "-j", "16"]).status().map(|s| s.success()).unwrap_or(false);
+    let ok = Command::new("cmake").args(["--build", build.to_str().unwrap(), "-j", "16", "--target", "pam_infer_core"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(ok, "cmake build core failed");
+    for m in models.split(';').filter(|m| !m.is_empty()) {
+        let ok = Command::new("cmake").args(["--build", build.to_str().unwrap(), "-j", "16", "--target", &format!("pam_{m}")]).status().map(|s| s.success()).unwrap_or(false);
+        assert!(ok, "cmake build {m} failed");
+    }
+    let ok = true || Command::new("true").status().map(|s| s.success()).unwrap_or(false);
     assert!(ok, "cmake build failed");
     // 모델 라이브러리: build/<모델>/libpam_<모델>.a
     let mut whole = vec![];

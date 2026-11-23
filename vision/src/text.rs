@@ -1,44 +1,21 @@
-//! SigLIP2 글 인코더(`text_model_fp16.onnx` + `tokenizer.json`, 64 토큰)와 이름 표(글 벡터 파일 `.voc`).
-//! 원본 sgview `search.rs` 의 ONNX 경로와 같은 계산.
+//! PE-Core 글 인코더(pam-infer 직접 CUDA, CLIP BPE 32 토큰)와 이름 표(글 벡터 파일 `.voc`, 형식은 원본과 같고 차원 1024).
 
 use crate::{DIM, normalize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const TOKENS: usize = 64;
-
 pub struct TextEnc {
-    sess: Mutex<ort::session::Session>,
+    m: Arc<Mutex<pam_infer::Model>>,
     tok: tokenizers::Tokenizer,
     cache: Mutex<HashMap<String, Arc<Vec<f32>>>>,
 }
 
 impl TextEnc {
-    /// `dir` 에 `tokenizer.json` 과 `text_model_fp16.onnx`(또는 `text_model.onnx`)
-    pub fn load(dir: &Path, threads: usize) -> Result<TextEnc, String> {
-        let model = ["text_model_fp16.onnx", "text_model.onnx"]
-            .iter()
-            .map(|n| dir.join(n))
-            .find(|p| p.exists())
-            .ok_or_else(|| format!("no text_model*.onnx in {}", dir.display()))?;
-        // 글 인코더는 질의 때만 돌아 CPU 로 둔다(GPU 메모리를 쓰지 않음)
-        let me = |e: &dyn std::fmt::Display| format!("{}: {e}", model.display());
-        let sess = ort::session::Session::builder(crate::env())
-            .map_err(|e| me(&e))?
-            .with_intra_threads(threads)
-            .map_err(|e| me(&e))?
-            .commit_from_file(&model)
-            .map_err(|e| me(&e))?;
-        let mut tok = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}"))?;
-        tok.with_truncation(Some(tokenizers::TruncationParams { max_length: TOKENS, ..Default::default() })).map_err(|e| e.to_string())?;
-        tok.with_padding(Some(tokenizers::PaddingParams {
-            strategy: tokenizers::PaddingStrategy::Fixed(TOKENS),
-            pad_id: 0,
-            pad_token: "<pad>".into(),
-            ..Default::default()
-        }));
-        Ok(TextEnc { sess: Mutex::new(sess), tok, cache: Mutex::new(HashMap::new()) })
+    /// `dir` = PE-Core 폴더(tokenizer.json · open_clip_model.safetensors)
+    pub fn load(dir: &Path, _threads: usize) -> Result<TextEnc, String> {
+        let tok = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}"))?;
+        Ok(TextEnc { m: crate::pe::model(dir)?, tok, cache: Mutex::new(HashMap::new()) })
     }
 
     /// 글 → 길이 1 벡터(소문자로, 결과는 기억해 둠)
@@ -47,15 +24,8 @@ impl TextEnc {
         if let Some(v) = self.cache.lock().unwrap().get(&key) {
             return Ok(v.clone());
         }
-        let enc = self.tok.encode(key.as_str(), true).map_err(|e| e.to_string())?;
-        let ids: Vec<i64> = enc.get_ids().iter().map(|&i| i as i64).collect();
-        let inp = ort::value::TensorRef::from_array_view(([1usize, ids.len()], &ids[..])).map_err(|e| e.to_string())?;
-        let mut v = {
-            let mut s = self.sess.lock().unwrap();
-            let out = s.run(ort::inputs![inp]).map_err(|e| e.to_string())?;
-            let (_, v) = out["pooler_output"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
-            v.to_vec()
-        };
+        let ids = crate::pe::tokenize(&self.tok, &key)?;
+        let mut v = self.m.lock().unwrap().embed_token_ids(&ids, crate::pe::CTX)?.pop().ok_or("no output")?;
         normalize(&mut v);
         let v = Arc::new(v);
         let mut c = self.cache.lock().unwrap();
@@ -64,6 +34,9 @@ impl TextEnc {
         }
         c.insert(key, v.clone());
         Ok(v)
+    }
+    pub fn tokenize(&self, text: &str) -> Result<Vec<i32>, String> {
+        crate::pe::tokenize(&self.tok, &text.trim().to_lowercase())
     }
 }
 
