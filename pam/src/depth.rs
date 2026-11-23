@@ -355,7 +355,9 @@ pub struct Da3MvLive {
 }
 impl Da3MvLive {
     pub fn open(dir: &Path, k: usize, mem_mb: usize) -> Result<Da3MvLive, String> {
-        let mut m = pam_infer::Model::open("da3mv", &dir.to_string_lossy(), mem_mb, &crate::home("~/pam/models/.cache").to_string_lossy())?;
+        // 메모리 상한은 프로세스 공용 풀(다른 모델과 같은 값을 써야 줄이지 않음)
+        let _ = mem_mb;
+        let mut m = pam_infer::Model::open("da3mv", &dir.to_string_lossy(), vision::GPU_MEM_MB, "")?;
         // 시점 고르기 최소 기선(PAM_DA3MV_BASE m, 기본 엔진값 0.01) · 새 키프레임 2 cm · 8°
         if let Some(b) = std::env::var("PAM_DA3MV_BASE").ok().and_then(|s| s.parse::<f32>().ok()) {
             m.depth_config(&pam_infer::DepthStreamOpts { kf_min_dist: 0.02, kf_min_angle_deg: 8.0, min_baseline: b, max_dist: 0.25, max_angle_deg: 40.0 })?;
