@@ -185,6 +185,61 @@ struct Samp {
 }
 
 impl HeightMap {
+    /// 물체 윗면 높이(책상 위 m): 발자국 외곽선(위에서 본 볼록 다각형) 안, 여러 시점에서 확인된 칸(shown) 가운데
+    /// 책상 위 3 mm 넘는 칸 높이의 80 % 값. 칸이 `min_cells` 보다 적으면 None.
+    /// 단안 한 장의 물체 점보다 여러 장 · 여러 시점이 맞춘 지도가 높이를 덜 틀림(지우개 실물 12 mm 를 한 장 점은 6 mm 로)
+    pub fn top_height(&self, hull: &[[f64; 2]], min_cells: usize) -> Option<f64> {
+        if hull.len() < 3 {
+            return None;
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for p in hull {
+            (x0, y0, x1, y1) = (x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1]));
+        }
+        let inside = |x: f64, y: f64| {
+            // 볼록 다각형: 모든 변에 대해 같은 쪽
+            let mut sign = 0.0f64;
+            for i in 0..hull.len() {
+                let (a, b) = (hull[i], hull[(i + 1) % hull.len()]);
+                let c = (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+                if c != 0.0 {
+                    if sign == 0.0 {
+                        sign = c.signum();
+                    } else if c.signum() != sign {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        let (k0, k1) = (key([x0, y0, kin::DESK_Z]), key([x1, y1, kin::DESK_Z + 0.25]));
+        let (b0, b1) = (blk_of(k0), blk_of(k1));
+        let mut hs: Vec<f64> = vec![];
+        for bx in b0.0..=b1.0 {
+            for by in b0.1..=b1.1 {
+                for bz in b0.2..=b1.2 {
+                    let Some(ks) = self.blk.get(&(bx, by, bz)) else { continue };
+                    for k in ks {
+                        let Some(s) = self.cells.get(k) else { continue };
+                        if !s.shown() || s.desk {
+                            continue;
+                        }
+                        let p = s.pos();
+                        let hz = p[2] - kin::DESK_Z;
+                        if hz > 0.003 && hz < 0.25 && inside(p[0], p[1]) {
+                            hs.push(hz);
+                        }
+                    }
+                }
+            }
+        }
+        if hs.len() < min_cells {
+            return None;
+        }
+        hs.sort_by(|a, b| a.total_cmp(b));
+        Some(hs[hs.len() * 8 / 10])
+    }
+
     /// 장면 하나를 녹인다. 녹인 표본 수
     pub fn integrate(&mut self, f: &MapFrame) -> usize {
         let t0 = std::time::Instant::now();

@@ -800,6 +800,7 @@ pub fn eraser(robot: &kin::Robot, eps: &[std::path::PathBuf], stereo: bool, bmin
     let lag: f64 = std::env::var("PAM_LAG").ok().and_then(|s| s.parse().ok()).unwrap_or(kin::CAM_LAG_S);
     let (mut hs, mut ls, mut ws, mut st_pts) = (vec![], vec![], vec![], 0usize);
     let mut cerr: Vec<(f64, f64, f64, f64, f64)> = vec![];
+    let mut tops: Vec<f64> = vec![];
     let ctr_r: f64 = std::env::var("PAM_CTR_R").ok().and_then(|s| s.parse().ok()).unwrap_or(0.05);
     for e in eps {
         let items = source::load(e, lag).unwrap_or_else(|x| panic!("{x}"));
@@ -823,6 +824,15 @@ pub fn eraser(robot: &kin::Robot, eps: &[std::path::PathBuf], stereo: bool, bmin
                 st_pts += pts.len();
                 m.add_points(&pts);
                 keys.push(key);
+            }
+        }
+        // 지도 윗면 높이(HeightMap::top_height, 정답 상자 72 × 27 mm 외곽선)
+        {
+            let lg = [-short[1], short[0]];
+            let corner = |a: f64, b: f64| [ctr[0] + a * lg[0] + b * short[0], ctr[1] + a * lg[1] + b * short[1]];
+            let hull = [corner(-0.036, -0.0135), corner(0.036, -0.0135), corner(0.036, 0.0135), corner(-0.036, 0.0135)];
+            if let Some(t) = m.top_height(&hull, 20) {
+                tops.push(t * 1000.0);
             }
         }
         let tmp = std::env::temp_dir().join(format!("pam_eraser_{}.ply", std::process::id()));
@@ -873,12 +883,15 @@ pub fn eraser(robot: &kin::Robot, eps: &[std::path::PathBuf], stereo: bool, bmin
             ws.push(span(&bl));
         }
     }
+    let mut ts = tops.clone();
+    ts.sort_by(|a, b| a.total_cmp(b));
+    let (t10, t90) = (ts.get(ts.len() / 10).copied(), ts.get(ts.len() * 9 / 10).copied());
     serde_json::json!({"episodes": eps.len(), "stereo": stereo, "baseline_min_m": bmin, "stereo_points": st_pts,
         "height_mm_p50": med(&mut hs.clone()), "height_err_mm_p50": med(&mut hs.iter().map(|h| (h - 12.0).abs()).collect::<Vec<_>>()), "n_height": hs.len(),
         "length_mm_p50": med(&mut ls.clone()), "width_mm_p50": med(&mut ws.clone()), "n_size": ls.len(),
         "ctr_err_mm_p50": med(&mut cerr.iter().map(|c| c.0).collect::<Vec<_>>()), "ctr_err_long_mm_p50": med(&mut cerr.iter().map(|c| c.1).collect::<Vec<_>>()),
         "ctr_err_short_mm_p50": med(&mut cerr.iter().map(|c| c.2).collect::<Vec<_>>()), "ctr_err_x_mm_p50": med(&mut cerr.iter().map(|c| c.3).collect::<Vec<_>>()),
-        "ctr_err_y_mm_p50": med(&mut cerr.iter().map(|c| c.4).collect::<Vec<_>>()), "n_ctr": cerr.len()})
+        "ctr_err_y_mm_p50": med(&mut cerr.iter().map(|c| c.4).collect::<Vec<_>>()), "n_ctr": cerr.len(), "top_height_mm_p50": med(&mut tops.clone()), "top_height_mm_p10": t10, "top_height_mm_p90": t90, "n_top": tops.len()})
 }
 
 /// 위에서 본 지도 영상(점마다 가장 높은 점 색): x 오른쪽 → 열, y 위 → 행(위가 +y). 돌려줌: (영상, 열 수, 행 수)
