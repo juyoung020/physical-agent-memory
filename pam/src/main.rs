@@ -343,6 +343,9 @@ fn main() {
             if std::env::var("DEPTHCMP_PLANE_ONLY").is_ok() {
                 models.clear();
             }
+            if std::env::var("DEPTHCMP_DA2_ONLY").is_ok() {
+                models.truncate(1);
+            }
             eval::depthcmp(&mut per, &dir, &load_robot(), &models, a.lag);
         }
         "robot-assets" => {

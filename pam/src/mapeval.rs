@@ -159,6 +159,7 @@ pub fn stereo(robot: &kin::Robot, shots: &[Shot]) -> serde_json::Value {
         "frames": shots.len(),
         "stereo_points": n_pts,
         "points_per_frame": n_pts as f64 / shots.len().max(1) as f64,
+        "hist_5mm_from_-40": hist.chunks(5).map(|c| c.iter().sum::<usize>()).collect::<Vec<_>>(),
         "desk_peak_mm_rel_model": pk,
         "desk_median_mm_rel_model": dm,
         "desk_mad_mm": desk_mad,
@@ -376,10 +377,16 @@ pub fn selfcal(r0: &kin::Robot, shots: &[Shot], out: &Path) -> serde_json::Value
     let start = best;
     eprintln!("selfcal start: mean NCC {best:.4} ({n0} px)");
     let mut step = [0.01, 0.01, 0.01, 0.002, 0.002, 0.002, 0.01, 0.01, 0.01, 0.01];
+    // PAM_SELFCAL_JOINTS_ONLY: 카메라 외부 파라미터는 그대로(집게 윤곽이 사진과 맞는 MJCF 값), 관절 오프셋 4 개만
+    if std::env::var("PAM_SELFCAL_JOINTS_ONLY").is_ok() {
+        for s in step.iter_mut().take(6) {
+            *s = 0.0;
+        }
+    }
     let mut n = n0;
     for round in 0..8 {
         let mut improved = false;
-        for k in 0..10 {
+        for k in (0..10).filter(|&k| step[k] > 0.0) {
             for sgn in [1.0, -1.0] {
                 let mut q = p;
                 q[k] += sgn * step[k];

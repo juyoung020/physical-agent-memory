@@ -101,7 +101,8 @@ impl Mono {
             gamma: None,
             name: path.file_stem().unwrap().to_string_lossy().into_owned(),
             mw: 518,
-            mh: 392,
+            // PAM_DEPTH_SQUARE=1: 정사각으로 늘려 넣기(웹캠 시절 ondevice 768² 와 같은 생각)
+            mh: if std::env::var("PAM_DEPTH_SQUARE").is_ok() { 518 } else { 392 },
             buf: vec![],
         })
     }
