@@ -32,7 +32,7 @@ int main(int argc, char** argv) {
     const float f = (h / 2.f) / std::tan(33.75f / 2 * 3.14159265f / 180);
     const float k[9] = {f, 0, w / 2.f, 0, f, h / 2.f, 0, 0, 1};
     std::copy(k, k + 9, &Km[i * 9]);
-    const float a = 0.2f * i;
+    const float a = 0.05f * i;
     const float t[16] = {std::cos(a), 0, std::sin(a), 0.03f * i, 0, 1, 0, 0.01f * i, -std::sin(a), 0, std::cos(a), 0, 0, 0, 0, 1};
     std::copy(t, t + 16, &T[i * 16]);
   }

@@ -92,7 +92,8 @@ Build alone: `cmake -S infer/da3mv -B infer/da3mv/build -DCMAKE_CUDA_COMPILER=/u
 | 2 | 53 / 41 ms | 155 / 146 ms |
 | 4 | 123 / 83 ms | 315 / 296 ms |
 | 8 | 243 / 169 ms | 655 / 488 ms |
-| stream, K = 4 (current + 3 cached keyframes) | 54 / 53 ms (idle GPU); 55–90 ms p50 on a demo episode with the PAM servers running | — |
+| stream, K = 4 (current + 3 cached keyframes) | 53 ms best (batch 83); 55–90 ms p50 on a demo episode with the PAM servers running | — |
+| stream, K = 8 (current + 7 cached keyframes) | 129 ms best (batch 170) | — |
 
 Device memory (weights + buffers): LARGE 1.42 GB at K = 4 (758 MB weights), 1.66 GB at K = 8; GIANT 3.31 / 3.69 GB. Per batch the host issues 3 + K calls (pose upload, K ring-slot copies, one graph launch of 704 nodes for LARGE K = 8, output resize) and copies 36 B × K up and down; depth stays on the device. Kernel throughput (`da3mv_kbench`, best of 20): GEMM 57–74 TFLOPS, 3×3 conv 26–62 TFLOPS, flash attention 75 TFLOPS (7,784 tokens) / 66 TFLOPS (8 × 973 tokens). Details: [BENCH.md](BENCH.md).
 
