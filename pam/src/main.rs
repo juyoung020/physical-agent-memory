@@ -297,6 +297,24 @@ fn load_models(a: &Args) -> (pipe::Perception, Option<Arc<vision::text::TextEnc>
     (perception(a, &sh), sh.text.clone(), sh.qv.clone())
 }
 
+/// 물리 계획 한 번(/api/twin/plan · 에이전트 twin hook 이 함께 씀): 장면 = 책상 위 굳은 물체 상자, 후보 = 기억 grasps3 상위 3,
+/// to = 놓을 자리(x, y[, z], 없으면 제자리)
+fn twin_plan(app: &Arc<Mutex<App>>, id: u32, to: &[f64]) -> Value {
+    let Some(tw) = twin::TWIN.get() else { return json!({"error": "planner not started"}) };
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let g = app.lock().unwrap();
+        let objs: Vec<&memory::Object> = g.mem.objects.iter().filter(|o| o.confirmed && !matches!(o.state, memory::State::Moved | memory::State::Held)).collect();
+        let Some(target) = objs.iter().position(|o| o.id == id) else { return json!({"error": "no such confirmed object on the desk"}) };
+        let o = objs[target];
+        let place = [to.first().copied().unwrap_or(o.pos[0]), to.get(1).copied().unwrap_or(o.pos[1]), to.get(2).copied().unwrap_or(o.pos[2])];
+        let objects = objs.iter().map(|o| (format!("O{}", o.id), [o.size[0] / 2.0, o.size[1] / 2.0, o.size[2].max(0.004) / 2.0], o.pos, o.yaw)).collect();
+        let q = g.last.as_ref().map(|l| kin::rec_to_rad(&l.state));
+        tw.request(twin::Req { objects, target, cands: o.grasps3.iter().take(3).cloned().collect(), place, q, reply: tx });
+    }
+    rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| json!({"error": "planner timeout"}))
+}
+
 /// 에이전트 세계(agent::world::Host): 기억 · 글 인코더 · 이름 표 · 집게 기준 잡기 · 로봇 모델을 PAM 의 것으로
 fn agent_for(app: &Arc<Mutex<App>>, text: Option<Arc<vision::text::TextEnc>>, qv: &[(String, Arc<Vec<f32>>)], dir: &Path) -> Option<Arc<agent::Agent>> {
     let (a1, a2) = (app.clone(), app.clone());
@@ -556,6 +574,11 @@ fn run(a: Args, sh: Arc<Shared>) {
                     })
                     .collect()
             }));
+        }
+        // 에이전트 집기 · 옮기기 계획: /api/twin/plan 과 같은 계산 · 같은 JSON(실시간 입력의 기억으로)
+        if a.live {
+            let at = app.clone();
+            agent::world::set_twin_hook(Box::new(move |id: u32, to: Option<[f64; 2]>| twin_plan(&at, id, &to.map(|p| p.to_vec()).unwrap_or_default())));
         }
         let extra = match agent_for(&app, text.clone(), &qv, &a.mem) {
             Some(ag) => agent::http::extra(ag, Some(pam_extra)),
@@ -1194,23 +1217,8 @@ fn server_handler(
             "/api/twin/plan" => {
                 // 물리 계획(pam-physics pp_plan 을 그대로): ?id=<물체>&to=x,y[,z](놓을 자리, 없으면 제자리). 장면 = 굳은 물체 상자
                 let id: u32 = req.arg("id").and_then(|x| x.trim_start_matches('O').parse().ok()).unwrap_or(0);
-                let Some(tw) = twin::TWIN.get() else { return srv::Response::json(&json!({"error": "planner not started"})) };
-                let (tx, rx) = std::sync::mpsc::channel();
-                {
-                    let g = app.lock().unwrap();
-                    let objs: Vec<&memory::Object> = g.mem.objects.iter().filter(|o| o.confirmed && !matches!(o.state, memory::State::Moved | memory::State::Held)).collect();
-                    let Some(target) = objs.iter().position(|o| o.id == id) else { return srv::Response::json(&json!({"error": "no such confirmed object on the desk"})) };
-                    let o = objs[target];
-                    let to: Vec<f64> = req.arg("to").map(|t| t.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
-                    let place = [to.first().copied().unwrap_or(o.pos[0]), to.get(1).copied().unwrap_or(o.pos[1]), to.get(2).copied().unwrap_or(o.pos[2])];
-                    let objects = objs.iter().map(|o| (format!("O{}", o.id), [o.size[0] / 2.0, o.size[1] / 2.0, o.size[2].max(0.004) / 2.0], o.pos, o.yaw)).collect();
-                    let q = g.last.as_ref().map(|l| kin::rec_to_rad(&l.state));
-                    tw.request(twin::Req { objects, target, cands: o.grasps3.iter().take(3).cloned().collect(), place, q, reply: tx });
-                }
-                match rx.recv_timeout(Duration::from_secs(5)) {
-                    Ok(v) => srv::Response::json(&v),
-                    Err(_) => srv::Response::json(&json!({"error": "planner timeout"})),
-                }
+                let to: Vec<f64> = req.arg("to").map(|t| t.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
+                srv::Response::json(&twin_plan(&app, id, &to))
             }
             p if p.starts_with("/api/twin/") => {
                 // 자리만: /api/twin/plan(끌어 놓기 → 집기 · IK · 물리 미리보기), /api/twin/step — pam-physics 가 붙으면 채움

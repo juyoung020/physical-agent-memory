@@ -1159,6 +1159,8 @@ function applyCamView(cv) {
 }
 function setCamView(on) {
   camView.on = on; controls.enabled = !on; $("b_cam").classList.toggle("on", on);
+  // 카메라 시점에서는 팔(집게 · 고정대)을 숨김: 렌즈 바로 앞 메쉬가 화면을 가림
+  if (typeof gRobot !== "undefined") gRobot.visible = on ? false : opt("c_robot");
   if (!camView.img) {
     const im = document.createElement("img"); im.id = "camimg";
     im.style.cssText = "position:absolute;left:50%;top:0;height:100%;transform:translateX(-50%);pointer-events:none;opacity:0;z-index:1";
@@ -1465,7 +1467,8 @@ function updateLabels() {
     }
     if (nMax > 0) olist = olist.sort((a, b) => b.extent[0] * b.extent[1] * b.extent[2] - a.extent[0] * a.extent[1] * a.extent[2]).filter((o, i, l) => l.findIndex(q => q.name === o.name) === i).slice(0, nMax);   // one label per name, the largest
     if (opt("c_olabels")) for (const o of olist) {
-      put("o" + o.id, nMax > 0 ? o.name : `${o.name}#${o.id}`, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + LBL_UP() * 1.2], "obj", true);
+      const unr = o.plan && o.plan.unreachable ? ` · 닿지 않음 ${o.plan.reach_mm} mm` : "";   // PAM: 물리 계획 결과
+      put("o" + o.id, (nMax > 0 ? o.name : `${o.name}#${o.id}`) + unr, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + LBL_UP() * 1.2], "obj", true);
       const e = labelEls.get("o" + o.id); if (e) e.style.setProperty("--c", "#" + new THREE.Color(STATE_COL[o.state] ?? 0xc83cc8).getHexString());
     }
   }
@@ -2607,7 +2610,7 @@ startLive().then(live => { if (!live) { $("boot").classList.add("gone"); if (QS.
     if (hit) {
       const id = [...boxes.entries()].find(([, b]) => b.m === hit.object)[0], o = view.objects.find(x => x.id === id); pickId = id;
       for (const [k, b] of boxes) b.sel = k === id; invalidate(); showGrasps(id);
-      html = `<b>O${o.id} ${o.name}</b> <span style="opacity:.7">(노랑 = 잡기 1 위: 두 턱 · 접근)</span><br>위치 ${(o.pos[0] * 100).toFixed(1)}, ${(o.pos[1] * 100).toFixed(1)} cm · ${Math.round((o.yaw || 0) * 57.3)}°<br>크기 ${(o.size || o.extent).slice(0, 2).map(v => Math.round(v * 1000)).join("×")} mm · 확신도 ${(o.score ?? 0).toFixed(2)} · ${o.state}` +
+      html = `<b>O${o.id} ${o.name}</b> <span style="opacity:.7">(노랑 = 잡기 1 위: 두 턱 · 접근)</span><br>${o.plan ? (o.plan.ok ? "계획 통과<br>" : o.plan.unreachable ? `<b>팔이 닿지 않음</b>(거리 ${o.plan.reach_mm} mm)<br>` : "계획 실패<br>") : ""}위치 ${(o.pos[0] * 100).toFixed(1)}, ${(o.pos[1] * 100).toFixed(1)} cm · ${Math.round((o.yaw || 0) * 57.3)}°<br>크기 ${(o.size || o.extent).slice(0, 2).map(v => Math.round(v * 1000)).join("×")} mm · 확신도 ${(o.score ?? 0).toFixed(2)} · ${o.state}` +
         `<br><button id="t_pick">집기 요청</button><button id="t_x">닫기</button>`;
     } else {
       const p = new THREE.Vector3(); if (!ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 0, 1), 0.015), p)) return;

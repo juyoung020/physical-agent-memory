@@ -107,6 +107,10 @@ pub fn write(m: &Memory, dir: &Path, t: f64, cam: Option<&kin::Pose>, tcp: Optio
             e["mesh"] = json!({"measured": format!("objects/O{}_mesh_m.ply", o.id), "estimated": format!("objects/O{}_mesh_e.ply", o.id),
                 "file": mi.file, "stamp": st, "T": m4, "measured_frac": mi.measured_frac, "faces": mi.n_faces});
         }
+        // 물리 계획 결과(마지막으로 계획한 물체만): 닿지 않음이면 뷰어가 표시
+        if let Some((ok, unreach, mm)) = crate::twin::REACH.lock().unwrap().get(&o.id).copied() {
+            e["plan"] = json!({"ok": ok, "unreachable": unreach, "reach_mm": mm.round()});
+        }
         if dir.join(format!("crops/O{}.jpg", o.id)).exists() {
             e["rgbd"] = json!({"rgb": format!("crops/O{}.jpg", o.id), "v": (o.last_pose * 10.0).round()});
         }

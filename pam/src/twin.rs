@@ -32,11 +32,19 @@ struct PlanRes {
     time_us: [f64; 3],
     /// 가장 낮은 턱이 책상에 닿지 않게 접근 반대로 올린 거리(m, 얇은 물체)
     grasp_raise: f64,
+    ik_pos_err: f64,
+    ik_ori_err: f64,
+    /// 기준점까지 수평 거리(m)
+    reach: f64,
+    /// 실제로 쓴 접근 방향(자동 앞 기울임이면 기울인 것 — 실행은 이 방향으로)
+    approach_used: [f64; 3],
+    tilt_deg: f64,
 }
 
 type Create = unsafe extern "C" fn(*const c_char, c_int, *mut c_char, c_int) -> *mut c_void;
 type Clear = unsafe extern "C" fn(*mut c_void);
 type AddBox = unsafe extern "C" fn(*mut c_void, *const c_char, *const f64, *const f64, *const f64) -> c_int;
+type SetDesk = unsafe extern "C" fn(*mut c_void, f64);
 type Plan = unsafe extern "C" fn(*mut c_void, *const Cand, c_int, *const f64, *const f64, *mut PlanRes) -> c_int;
 
 struct Lib {
@@ -74,21 +82,24 @@ fn open(lib: &str, xml: &str) -> Result<Lib, String> {
         return Err(format!("{lib}: {e}"));
     }
     let create: Create = sym(h, "pp_planner_create")?;
+    let set_desk: SetDesk = sym(h, "pp_planner_set_desk_z")?;
     let mut err = [0 as c_char; 512];
     let x = CString::new(xml).unwrap();
     let p = unsafe { create(x.as_ptr(), 3, err.as_mut_ptr(), err.len() as c_int) };
     if p.is_null() {
         return Err(unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned());
     }
+    // 책상 높이는 계획기에 알려 주고 좌표는 로봇 기준 그대로(자동 앞 기울임은 계획기 기본으로 켜짐)
+    unsafe { set_desk(p, kin::DESK_Z) };
     Ok(Lib { clear: sym(h, "pp_scene_clear")?, add_box: sym(h, "pp_scene_add_box")?, plan: sym(h, "pp_plan")?, p })
 }
 
 fn quat_yaw(yaw: f64) -> [f64; 4] {
     [(yaw / 2.0).cos(), 0.0, 0.0, (yaw / 2.0).sin()]
 }
-/// PAM(책상 z = −0.015) → 계획기(책상 z = 0)
+/// 좌표는 로봇 기준 그대로(책상 높이는 pp_planner_set_desk_z 로)
 fn up(p: [f64; 3]) -> [f64; 3] {
-    [p[0], p[1], p[2] - kin::DESK_Z]
+    p
 }
 
 impl Twin {
@@ -140,7 +151,7 @@ fn plan(l: &Lib, r: &Req) -> Value {
     let mut out: Vec<PlanRes> = (0..cands.len()).map(|_| unsafe { std::mem::zeroed() }).collect();
     let place = up(r.place);
     let best = unsafe { (l.plan)(l.p, cands.as_ptr(), cands.len() as c_int, place.as_ptr(), r.q.as_ref().map_or(std::ptr::null(), |q| q.as_ptr()), out.as_mut_ptr()) };
-    let names = ["ok", "ik_fail", "collision", "tracking", "bad_input"];
+    let names = ["ok", "ik_fail", "collision", "tracking", "bad_input", "unreachable"];
     let res: Vec<Value> = out
         .iter()
         .zip(&r.cands)
@@ -150,12 +161,29 @@ fn plan(l: &Lib, r: &Req) -> Value {
                 "reason": unsafe { CStr::from_ptr(o.reason.as_ptr()) }.to_string_lossy(),
                 "waypoints": o.waypoint.iter().map(|w| w[..nq].to_vec()).collect::<Vec<_>>(),
                 "min_clearance": o.min_clearance, "track_error": o.track_error, "time_us": o.time_us, "grasp_raise": o.grasp_raise,
+                "ik_pos_err": o.ik_pos_err, "ik_ori_err": o.ik_ori_err, "reach_m": o.reach, "approach_used": o.approach_used, "tilt_deg": o.tilt_deg,
                 "grasp": {"center": g.center, "approach": g.approach, "contacts": g.contacts, "open": g.open}})
         })
         .collect();
-    json!({"best": best, "candidates": res, "frame": "robot base, PAM desk z = -0.015 (planner desk z = 0, converted)",
+    // 요약: 모든 후보가 닿지 않으면 '닿지 않음(거리 X mm)'(뷰어 · 에이전트가 그대로 씀)
+    let unreachable = out.iter().all(|o| o.status == 5);
+    let reach_mm = out.iter().map(|o| o.reach).fold(0.0, f64::max) * 1e3;
+    let summary = if best >= 0 {
+        format!("ok (tilt {:.0}°)", out[best as usize].tilt_deg)
+    } else if unreachable {
+        format!("닿지 않음(거리 {reach_mm:.0} mm)")
+    } else {
+        names.get(out[0].status as usize).copied().unwrap_or("?").to_string()
+    };
+    if let Some(id) = r.objects.get(r.target).map(|o| o.0.trim_start_matches('O').parse::<u32>().unwrap_or(0)) {
+        REACH.lock().unwrap().insert(id, (best >= 0, unreachable, reach_mm));
+    }
+    json!({"best": best, "summary": summary, "unreachable": unreachable, "reach_mm": reach_mm.round(), "candidates": res, "frame": "robot base (desk z = -0.015, set in the planner)",
         "waypoint_names": ["start", "above", "lower", "close", "lift", "carry", "place", "retreat"]})
 }
 
 /// 프로세스에 하나(계획기는 한 스레드): `pam run` 이 처음에 띄움
 pub static TWIN: std::sync::OnceLock<Twin> = std::sync::OnceLock::new();
+
+/// 물체마다 마지막 계획 결과(통과, 닿지 않음, 거리 mm): 뷰어가 표시
+pub static REACH: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u32, (bool, bool, f64)>>> = std::sync::LazyLock::new(Default::default);
