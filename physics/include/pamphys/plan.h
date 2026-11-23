@@ -72,6 +72,9 @@ typedef struct {
   double reach;                           /* 기준점까지 수평 거리 (로봇 원점에서, m) */
   double approach_used[3];                /* 실제로 쓴 접근 방향 (기울인 후보면 기울인 것) */
   double tilt_deg;                        /* 위에서 수직으로부터 앞쪽으로 기울인 각 (자동 기울임, 도) */
+  double object_end[4];                   /* 끝났을 때 대상 물체 자세 x, y, z(로봇 기준, 책상 높이 설정과 같은 좌표), yaw(rad).
+                                             통과 후보만, 아니면 NaN. 접촉(C2) 전까지는 기구학 추정: 닫기 자세에서 쥔 채로
+                                             놓기 자세까지 그리퍼와 함께 옮긴 자세 */
 } pp_plan_result;
 
 /* 후보 n 개를 계획. place: 대상 물체를 놓을 자리(물체 중심의 이동 목표, 전역), q_start: 시작 관절값(nq, NULL 이면 기본 자세).

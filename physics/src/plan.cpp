@@ -505,6 +505,7 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
   const GModel& g = c.g();
   int nq = g.nq;
   memset(&r, 0, sizeof r);
+  for (double& v : r.object_end) v = std::nan("");
   r.nq = nq;
   if (cd.object < 0 || cd.object >= (int)objs.size() || nq > PP_MAXQ) {
     r.status = PP_BAD_INPUT;
@@ -530,18 +531,24 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
   r.reach = std::hypot(tp.x, tp.y);
   for (int k = 0; k < 7; k++) {
     wp[k + 1] = wp[k];
-    wp[k + 1][5] = goals[k].grip;  // 기준점(턱 끝 가운데)이 그리퍼 각에 따라 움직이므로 먼저 둔다
+    // 기준점(턱 끝 가운데)은 그리퍼 각에 따라 움직인다: 모든 경유점을 벌린 각에서 풀어, 닫기 · 놓기에서 팔이 그대로 있게
+    wp[k + 1][5] = open;
     IkRes res;
     bool ok = ik(c, wp[k + 1].data(), goals[k].p, app, wid, cd.tcp, &res);
     // 내리기 · 닫기 · 놓기: 가장 낮은 팔 지점이 책상 위 1 mm 아래면 접근 반대로 들어 올려 다시 (얇은 물체)
     if (ok && (k == 1 || k == 2 || k == 5)) {
       for (int pass = 0; pass < 3; pass++) {
-        c.kin(wp[k + 1].data());
-        c.kin_arm();
+        // 벌린 각과 닫은 각 둘 다 (닫는 턱이 원호로 내려간다)
         double low = 1e9;
-        for (int ga : c.arm->arm_geoms) {
-          Posed A{&c.arm->shapes[ga], {c.w.geom_xpos[3 * ga], c.w.geom_xpos[3 * ga + 1], c.w.geom_xpos[3 * ga + 2]}, c.w.geom_xmat + 9 * ga};
-          low = std::min(low, support(A, V3{0, 0, -1}, &c.hint[ga]).z - c.arm->desk_z);
+        std::vector<double> qg = wp[k + 1];
+        for (double gq : {open, closed}) {
+          qg[5] = gq;
+          c.kin(qg.data());
+          c.kin_arm();
+          for (int ga : c.arm->arm_geoms) {
+            Posed A{&c.arm->shapes[ga], {c.w.geom_xpos[3 * ga], c.w.geom_xpos[3 * ga + 1], c.w.geom_xpos[3 * ga + 2]}, c.w.geom_xmat + 9 * ga};
+            low = std::min(low, support(A, V3{0, 0, -1}, &c.hint[ga]).z - c.arm->desk_z);
+          }
         }
         if (low >= 0.001) break;
         double up = (0.001 - low) / std::max(-app.z, 0.3);
@@ -551,6 +558,7 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
         r.grasp_raise += up;
       }
     }
+    wp[k + 1][5] = goals[k].grip;
     if (!ok) {
       // 위치만 풀어 본다: 그래도 안 되면 닿지 않는 것, 되면 그 방향으로만 안 되는 것
       std::vector<double> qp = wp[k + 1];
@@ -620,6 +628,25 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
     for (int i = 0; i < 5; i++) r.track_error = std::max(r.track_error, std::fabs(c.w.qpos[i] - wp[k + 1][i]));
   }
   if (r.status == PP_OK && r.track_error > 0.05) r.status = PP_TRACKING;
+  if (r.status == PP_OK) {
+    // 물체 끝 자세 (기구학 추정): T_end = T_grip(놓기) T_grip(닫기)^-1 T_obj
+    int gb = c.arm->m->site_bodyid[c.arm->site];
+    double pc[3], Rc[9], pe[3], Re[9];
+    c.kin(wp[3].data());
+    for (int i = 0; i < 3; i++) pc[i] = c.w.xpos[3 * gb + i];
+    for (int i = 0; i < 9; i++) Rc[i] = c.w.xmat[9 * gb + i];
+    c.kin(wp[6].data());
+    for (int i = 0; i < 3; i++) pe[i] = c.w.xpos[3 * gb + i];
+    for (int i = 0; i < 9; i++) Re[i] = c.w.xmat[9 * gb + i];
+    double d[3] = {ob.pos.x - pc[0], ob.pos.y - pc[1], ob.pos.z - pc[2]}, l[3], M[9], Ro[9];
+    for (int i = 0; i < 3; i++) l[i] = Rc[i] * d[0] + Rc[3 + i] * d[1] + Rc[6 + i] * d[2];  // Rc' d
+    for (int i = 0; i < 3; i++) r.object_end[i] = pe[i] + Re[3 * i] * l[0] + Re[3 * i + 1] * l[1] + Re[3 * i + 2] * l[2];
+    for (int i = 0; i < 3; i++)
+      for (int j = 0; j < 3; j++) M[3 * i + j] = Re[3 * i] * Rc[3 * j] + Re[3 * i + 1] * Rc[3 * j + 1] + Re[3 * i + 2] * Rc[3 * j + 2];
+    for (int i = 0; i < 3; i++)
+      for (int j = 0; j < 3; j++) Ro[3 * i + j] = M[3 * i] * ob.R[j] + M[3 * i + 1] * ob.R[3 + j] + M[3 * i + 2] * ob.R[6 + j];
+    r.object_end[3] = std::atan2(Ro[3], Ro[0]);
+  }
   auto t3 = clk::now();
   r.time_us[0] = ms(t0, t1) * 1e3;
   r.time_us[1] = ms(t1, t2) * 1e3;
