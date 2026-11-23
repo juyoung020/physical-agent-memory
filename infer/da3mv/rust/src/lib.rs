@@ -49,7 +49,37 @@ pub struct Info {
     pub launches: c_int,
 }
 
+/// 키프레임 고르기 설정(`select_views`)
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SelectOpts {
+    /// 고른 것끼리 최소 기선(m)
+    pub min_baseline: f32,
+    /// 대상과 최대 거리(m)
+    pub max_dist: f32,
+    /// 광축 최대 각(도)
+    pub max_angle_deg: f32,
+    /// 최대 관절 속도(rad/s, 0 이하 = 제한 없음)
+    pub max_speed: f32,
+}
+impl Default for SelectOpts {
+    fn default() -> Self {
+        SelectOpts { min_baseline: 0.05, max_dist: 0.25, max_angle_deg: 40.0, max_speed: 0.0 }
+    }
+}
+
+/// 후보 자세들(T_wc)에서 대상 target 을 첫째로 넣고 최대 k 장을 고른다(카메라 중심 최원점 표집). 후보 번호를 돌려줌.
+pub fn select_views(t_wc: &[[f32; 16]], speed: Option<&[f32]>, target: usize, k: usize, o: &SelectOpts) -> Vec<usize> {
+    let mut out = vec![0 as c_int; k.max(1)];
+    let sp = speed.map(|s| s.as_ptr()).unwrap_or(std::ptr::null());
+    let m = unsafe { da3mv_select_views(t_wc.len() as c_int, t_wc.as_ptr() as *const f32, sp, target as c_int, k as c_int, o, out.as_mut_ptr()) };
+    out.truncate(m.max(0) as usize);
+    out.into_iter().map(|x| x as usize).collect()
+}
+
 unsafe extern "C" {
+    fn da3mv_select_views(n: c_int, t: *const f32, speed: *const f32, target: c_int, k: c_int, o: *const SelectOpts, out: *mut c_int) -> c_int;
+    fn da3mv_weight_bytes(m: *mut Raw) -> usize;
     fn da3mv_open(dir: *const c_char, w: c_int, h: c_int, o: *const Opts, err: *mut c_char, n: usize) -> *mut Raw;
     fn da3mv_close(m: *mut Raw);
     fn da3mv_last_error(m: *mut Raw) -> *const c_char;
@@ -89,6 +119,10 @@ impl Da3mv {
     /// 장치 메모리(가중치 + 작업 버퍼) 바이트
     pub fn device_bytes(&self) -> usize {
         unsafe { da3mv_device_bytes(self.raw) }
+    }
+    /// 그중 상주 가중치 바이트
+    pub fn weight_bytes(&self) -> usize {
+        unsafe { da3mv_weight_bytes(self.raw) }
     }
     /// 호스트 RGB u8 [h][w][3] → 링버퍼 칸 slot
     pub fn put(&mut self, slot: usize, rgb: &[u8]) -> Result<(), String> {

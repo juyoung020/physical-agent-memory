@@ -18,7 +18,8 @@ std::string read_file(const std::string& p) {
 }
 }  // namespace
 
-Net::~Net() { mem_.free_all(); }
+Net::~Net() { release(); }
+void Net::release() { mem_.free_all(); }
 
 half* Net::upW(const std::vector<float>& v) {
   std::vector<half> h(v.size());
@@ -106,7 +107,9 @@ std::vector<float> Net::interp_pos(const std::vector<float>& src, int ph, int pw
   return out;
 }
 
-void Net::init(const std::string& dir, int H, int W, int max_views, cudaStream_t st) {
+void Net::init(const std::string& dir, int H, int W, int max_views, cudaStream_t st, const Allocator& al) {
+  mem_.al = al;
+  mem_.st = st;
   D3_CHECK(H % 14 == 0 && W % 14 == 0, "size %dx%d not multiple of 14", H, W);
   st_ = st;
   H_ = H, W_ = W, ph_ = H / 14, pw_ = W / 14, np_ = ph_ * pw_, T_ = np_ + 1, maxB_ = max_views;
@@ -206,6 +209,7 @@ void Net::init(const std::string& dir, int H, int W, int max_views, cudaStream_t
   st_w_.reset();
   w_ = nullptr;
 
+  wbytes_ = mem_.bytes;
   // ---- 작업 버퍼
   const int64_t R = int64_t(maxB_) * T_;
   const int mlpw = cfg_.swiglu ? 2 * cfg_.hid : cfg_.hid;

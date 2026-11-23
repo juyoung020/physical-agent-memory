@@ -116,6 +116,39 @@ PoseNorm normalize_poses(int n, const float* K, const float* Twc, int w, int h, 
   return out;
 }
 
+int select_views(int n, const float* T, const float* speed, int target, int k, const SelectOpts& o, int* out) {
+  D3_CHECK(target >= 0 && target < n && k >= 1, "select_views: target %d / %d, k %d", target, n, k);
+  auto c = [&](int i, int a) { return double(T[i * 16 + a * 4 + 3]); };
+  auto dist = [&](int i, int j) {
+    double s = 0;
+    for (int a = 0; a < 3; ++a) s += (c(i, a) - c(j, a)) * (c(i, a) - c(j, a));
+    return std::sqrt(s);
+  };
+  const double cmin = std::cos(double(o.max_angle_deg) * M_PI / 180.0);
+  std::vector<int> cand;
+  for (int i = 0; i < n; ++i) {
+    if (i == target || (speed && speed[i] > o.max_speed) || dist(i, target) > o.max_dist) continue;
+    double cs = 0;  // 광축(OpenCV z = 회전 행렬 셋째 열) 사이 cos
+    for (int a = 0; a < 3; ++a) cs += double(T[i * 16 + a * 4 + 2]) * T[target * 16 + a * 4 + 2];
+    if (cs >= cmin) cand.push_back(i);
+  }
+  int m = 0;
+  out[m++] = target;
+  while (m < k && !cand.empty()) {
+    int bi = -1;
+    double bd = -1;
+    for (size_t j = 0; j < cand.size(); ++j) {
+      double d = 1e30;
+      for (int q = 0; q < m; ++q) d = std::min(d, dist(cand[j], out[q]));
+      if (d > bd) bd = d, bi = int(j);
+    }
+    if (bd < o.min_baseline) break;
+    out[m++] = cand[bi];
+    cand.erase(cand.begin() + bi);
+  }
+  return m;
+}
+
 double umeyama_scale(int n, const double* x, const double* y) {
   if (n < 2) return -1;
   double mx[3] = {0, 0, 0}, my[3] = {0, 0, 0};
@@ -149,9 +182,12 @@ double umeyama_scale(int n, const double* x, const double* y) {
   return tr / sx;
 }
 
-Engine::Engine(const std::string& dir, int in_w, int in_h, int max_views, int slots, bool graphs, int proc_res)
+Engine::Engine(const std::string& dir, int in_w, int in_h, int max_views, int slots, bool graphs, int proc_res,
+               const Allocator& al)
     : in_w_(in_w), in_h_(in_h), slots_(slots), maxB_(max_views), graphs_(graphs) {
   D3_CUDA(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
+  mem_.al = al;
+  mem_.st = st_;
   // 공식 upper_bound_resize(긴 변 proc_res, 기본 504) + 각 변을 가까운 14 의 배수로
   const double s = double(proc_res) / std::max(in_w, in_h);
   int w = std::max(1, int(std::lround(in_w * s))), h = std::max(1, int(std::lround(in_h * s)));
@@ -159,7 +195,7 @@ Engine::Engine(const std::string& dir, int in_w, int in_h, int max_views, int sl
     const int d = x / 14 * 14, u = d + 14;
     return std::abs(u - x) <= std::abs(x - d) ? u : d;
   };
-  net_.init(dir, near14(h), near14(w), max_views, st_);
+  net_.init(dir, near14(h), near14(w), max_views, st_, al);
   const int H = net_.H(), W = net_.W();
   ring_ = mem_.get<half>(size_t(slots) * H * W * 3);
   stage_ = mem_.get<uint8_t>(size_t(in_w) * in_h * 3);
@@ -178,6 +214,7 @@ Engine::~Engine() {
   if (pinned_) cudaFreeHost(pinned_);
   if (pin_pose_) cudaFreeHost(pin_pose_);
   mem_.free_all();
+  net_.release();
   cudaEventDestroy(e0_);
   cudaEventDestroy(e1_);
   if (st_) cudaStreamDestroy(st_);
@@ -248,7 +285,7 @@ RunInfo Engine::run(int n, const int* slots, const float* K, const float* Twc, b
     for (int k = 0; k < 3; ++k) est[i * 3 + k] = info.pose_enc[i * 9 + k];
     ref[i * 3 + 0] = Twc[i * 16 + 3], ref[i * 3 + 1] = Twc[i * 16 + 7], ref[i * 3 + 2] = Twc[i * 16 + 11];
   }
-  info.scale_umeyama = n >= 3 ? umeyama_scale(n, est.data(), ref.data()) : -1;
+  info.scale_umeyama = n >= 2 ? umeyama_scale(n, est.data(), ref.data()) : -1;
   info.scale = (scale_mode == kUmeyama && info.scale_umeyama > 0) ? info.scale_umeyama : info.scale_median;
   resize_out(net_.depth_, n, H, W, out_depth_, in_h_, in_w_, float(info.scale), st_);
   resize_out(net_.conf_, n, H, W, out_conf_, in_h_, in_w_, 1.f, st_);

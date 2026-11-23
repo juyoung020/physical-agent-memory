@@ -53,6 +53,23 @@ da3mv* da3mv_open(const char* dir, int w, int h, const da3mv_opts* o, char* err,
 void da3mv_close(da3mv* m) { delete m; }
 const char* da3mv_last_error(da3mv* m) { return m ? m->err.c_str() : "null"; }
 size_t da3mv_device_bytes(da3mv* m) { return m ? m->e->device_bytes() : 0; }
+size_t da3mv_weight_bytes(da3mv* m) { return m ? m->e->weight_bytes() : 0; }
+
+int da3mv_select_views(int n, const float* T, const float* speed, int target, int k, const da3mv_select_opts* o, int* out) {
+  if (!T || !out || n <= 0 || target < 0 || target >= n || k <= 0) return -1;
+  d3::SelectOpts s;
+  if (o) {
+    if (o->min_baseline >= 0) s.min_baseline = o->min_baseline;
+    if (o->max_dist > 0) s.max_dist = o->max_dist;
+    if (o->max_angle_deg > 0) s.max_angle_deg = o->max_angle_deg;
+    s.max_speed = o->max_speed > 0 ? o->max_speed : 1e9f;
+  }
+  try {
+    return d3::select_views(n, T, speed, target, k, s, out);
+  } catch (const std::exception&) {
+    return -1;
+  }
+}
 
 int da3mv_put(da3mv* m, int slot, const uint8_t* rgb) {
   return guard(m, [&] { m->e->put(slot, rgb); });

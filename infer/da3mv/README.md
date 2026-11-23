@@ -8,7 +8,7 @@ Runs Depth Anything 3 any-view models (`DA3-LARGE`, `DA3-GIANT`) on K = 2–8 wr
 2. **Poses** (OpenCV camera → world, metres) are normalised exactly like the official `api.py`: relative to the first view, translations divided by the median camera distance (≥ 0.1); the camera encoder turns (t, quaternion, fov) into one camera token per view.
 3. **Backbone**: DINOv2 with alternating per-view / all-view attention from block `alt_start`, QK-norm and 2D RoPE; the camera token replaces the CLS slot. Output layers are the concatenation [last per-view block, normed all-view block].
 4. **DualDPT depth branch** per view (depth = exp, confidence = exp + 1) and **camera decoder** (t, q, fov per view).
-5. **Metric scale**: Umeyama Sim(3) from the predicted camera centres to the input (FK) centres; depth × scale. (The official `api.py` divides by this scale; the official benchmark code and our desk check confirm multiplication — see Results.) Depth is resized back to the input size on the device.
+5. **Metric scale**: Umeyama Sim(3) from the predicted camera centres to the input (FK) centres (two or more views); depth × scale. (The official `api.py` divides by this scale; the official benchmark code and our desk check confirm multiplication — see Results.) Depth is resized back to the input size on the device.
 
 ## API
 
@@ -21,7 +21,14 @@ da3mv_run(n, slots, K, T_wc, ...)    depth / confidence [n][h][w] stay on the de
                                      optional host copies; info = scale, GPU ms, host launches
 da3mv_points(n)                      world points [n][h][w][3] (device, optional host copy)
 da3mv_infer(...)                     put + run in one call
+da3mv_select_views(n, T_wc, speed, target, k, opts)
+                                     keyframe choice (host, no model): target first, then farthest camera centres with
+                                     pairwise baseline ≥ min_baseline (default 5 cm), ≤ max_dist from the target,
+                                     optical axes ≤ max_angle_deg, joint speed ≤ max_speed
+da3mv_device_bytes / da3mv_weight_bytes   memory in use / resident weights
 ```
+
+Memory: all device memory is taken once at open (no allocation per batch) with `cudaMallocAsync`; inside pam-infer the allocator is the core process pool (`Tensor::empty`, counted against `set_memory_limit`). Weights are resident in fp16 (matrices) and fp32 (biases, norms): LARGE 758 MB; with K = 4 the whole engine is 1.42 GB.
 
 Conventions: `K` row-major 3×3 in input pixels, pixel centre = index + 0.5 (PAM `kin::Intr`); `T_wc` row-major 4×4, OpenCV camera (x right, y down, z forward) → world, metres; depth is the optical-axis distance.
 
@@ -35,6 +42,7 @@ Build alone: `cmake -S infer/da3mv -B infer/da3mv/build -DCMAKE_CUDA_COMPILER=/u
 | `da3mv_bench <model> [K]` | latency of one K-view batch (CUDA graph), memory |
 | `da3mv_kbench` | kernel throughput (GEMM, conv, attention) |
 | `rust/examples/mvdump` | picks K keyframes per evaluation frame of the demo recordings (FK poses, 0.23 s camera lag), writes the depth as a PAM `Da3File` (`DA3L0001`) |
+| `da3mv_core_test <model> [K]` | `pam_open("da3mv")` + `pam_depth_mv` through pam-infer core, core pool usage |
 | `rust/examples/mveval` · `mvpeek` · `mvpose` | desk / eraser metrics from a depth file · height map of one frame · views + poses as JSON |
 
 ## Results (RTX 5070 Ti, shared with the running PAM live + replay servers)
@@ -68,6 +76,7 @@ Build alone: `cmake -S infer/da3mv -B infer/da3mv/build -DCMAKE_CUDA_COMPILER=/u
 - Metric scale without any desk fit is unbiased (median desk ratio 1.005 over 786 frames) but varies ±10–20 % per batch (p10 0.88, p90 1.20): the keyframe baselines are only a few cm. With the FK desk fit, MV depth has the lowest desk error of all methods (0.027).
 - The 12 mm eraser stays flattened (median top 3–4 mm above the desk after the fit) with every setting tried (sharper views, higher resolution, Giant, no pose conditioning); height and size are not better than DA-V2 with the FK-plane ratio.
 - The official `api.py` applies the Umeyama scale as `depth /= scale`; that gives 4–5 m desks here. Multiplying (as the official benchmark code does) gives the unbiased desk ratio above.
+- Keyframes with ≥ 5 cm pairwise baseline (`da3mv_select_views`, within 20 cm / 35°) are rare in the demo recordings (median 3 views per frame instead of 8); with the desk fit they give the same desk error (0.031) and eraser height error (10.6 mm). Larger baselines need dedicated viewing motions.
 - GIANT is not more accurate on this data and is 1.5–3× slower; LARGE is the default.
 
 **Speed** (one batch, CUDA graph; 640 × 480 input, 504 × 378 network; GPU shared with PAM live + replay, so p50 / best of 30; the best runs match the sum of isolated kernel times):
@@ -78,7 +87,7 @@ Build alone: `cmake -S infer/da3mv -B infer/da3mv/build -DCMAKE_CUDA_COMPILER=/u
 | 4 | 123 / 83 ms | 315 / 296 ms |
 | 8 | 243 / 169 ms | 655 / 488 ms |
 
-Device memory (weights + buffers, K ≤ 8): LARGE 1.66 GB, GIANT 3.69 GB. Per batch the host issues 3 + K calls (pose upload, K ring-slot copies, one graph launch of 704 nodes for LARGE K = 8, output resize) and copies 36 B × K up and down; depth stays on the device. Kernel throughput (`da3mv_kbench`, best of 20): GEMM 57–74 TFLOPS, 3×3 conv 26–62 TFLOPS, flash attention 75 TFLOPS (7,784 tokens) / 66 TFLOPS (8 × 973 tokens). Details: [BENCH.md](BENCH.md).
+Device memory (weights + buffers): LARGE 1.42 GB at K = 4 (758 MB weights), 1.66 GB at K = 8; GIANT 3.31 / 3.69 GB. Per batch the host issues 3 + K calls (pose upload, K ring-slot copies, one graph launch of 704 nodes for LARGE K = 8, output resize) and copies 36 B × K up and down; depth stays on the device. Kernel throughput (`da3mv_kbench`, best of 20): GEMM 57–74 TFLOPS, 3×3 conv 26–62 TFLOPS, flash attention 75 TFLOPS (7,784 tokens) / 66 TFLOPS (8 × 973 tokens). Details: [BENCH.md](BENCH.md).
 
 ## License
 

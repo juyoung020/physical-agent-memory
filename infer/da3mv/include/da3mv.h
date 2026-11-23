@@ -30,7 +30,8 @@ typedef struct {
 da3mv* da3mv_open(const char* dir, int w, int h, const da3mv_opts* opts, char* err, size_t errlen);
 void da3mv_close(da3mv*);
 const char* da3mv_last_error(da3mv*);
-size_t da3mv_device_bytes(da3mv*);
+size_t da3mv_device_bytes(da3mv*);   /* 가중치 + 작업 버퍼(프로세스 기본 풀 cudaMallocAsync) */
+size_t da3mv_weight_bytes(da3mv*);   /* 그중 상주 가중치(행렬 fp16, bias · LN fp32) */
 
 /* 키프레임 넣기: 호스트 RGB u8 [h][w][3] 또는 장치 RGB u8(pitch 바이트) → 링버퍼 칸 slot(전처리 결과만 장치에 남음) */
 int da3mv_put(da3mv*, int slot, const uint8_t* rgb);
@@ -45,6 +46,19 @@ const float* da3mv_depth_dev(da3mv*);
 const float* da3mv_conf_dev(da3mv*);
 /* 마지막 run 의 세계 점 지도 [n][h][w][3](장치). out 이 NULL 이 아니면 호스트로도 */
 const float* da3mv_points(da3mv*, int n, float* out);
+
+/* 키프레임 고르기(호스트 계산, 모델 없이): 후보 n 개 T_wc[n][16] 와 관절 속도 speed[n](rad/s, NULL 가능)에서 대상 target 을
+ * 첫째로 넣고 최대 k 장을 카메라 중심 최원점 표집으로 고른다. 고른 것끼리 기선 ≥ min_baseline, 대상과 거리 ≤ max_dist,
+ * 광축 각 ≤ max_angle_deg, 속도 ≤ max_speed. out_idx[k] 에 후보 번호, 돌려주는 값 = 고른 수(음수 = 인자 오류).
+ * 물체 높이 보강처럼 시차가 필요하면 min_baseline 을 키운다(기본 0.05 m). */
+typedef struct {
+  float min_baseline;   /* m, 기본 0.05 */
+  float max_dist;       /* m, 기본 0.25 */
+  float max_angle_deg;  /* 기본 40 */
+  float max_speed;      /* rad/s, 0 이하 = 제한 없음 */
+} da3mv_select_opts;
+int da3mv_select_views(int n, const float* T_wc, const float* speed, int target, int k, const da3mv_select_opts* opts,
+                       int* out_idx);
 
 /* 한 번에: 호스트 사진 n 장을 칸 0..n-1 에 넣고 run */
 int da3mv_infer(da3mv*, int n, const uint8_t* const* rgb, const float* K, const float* T_wc, float* out_depth,

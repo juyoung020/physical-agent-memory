@@ -24,6 +24,8 @@ if(TARGET pam_infer_core)
   add_library(pam_da3mv STATIC src/register.cpp $<TARGET_OBJECTS:da3mv_engine>)
   target_include_directories(pam_da3mv PRIVATE include src)
   target_link_libraries(pam_da3mv PUBLIC pam_infer_core CUDA::cudart)
+  add_executable(da3mv_core_test tools/da3mv_core_test.cpp)
+  target_link_libraries(da3mv_core_test PRIVATE -Wl,--whole-archive pam_da3mv -Wl,--no-whole-archive pam_infer_core)
 endif()
 
 foreach(t da3mv_parity da3mv_bench da3mv_run da3mv_kbench)

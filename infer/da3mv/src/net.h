@@ -27,8 +27,9 @@ struct Config {
 class Net {
  public:
   ~Net();
+  void release();  // 장치 메모리 반납(스트림이 살아 있을 때)
   // dir: config.json + model.safetensors. H, W: 처리 크기(14 의 배수). max_views: 한 번에 넣을 최대 장 수.
-  void init(const std::string& dir, int H, int W, int max_views, cudaStream_t st);
+  void init(const std::string& dir, int H, int W, int max_views, cudaStream_t st, const Allocator& al = default_allocator());
   // 장치 입력: img_ fp16 [B][H][W][3](preprocess 결과), pose_in_ [B][9](cam=true 일 때)
   // 장치 출력: depth_, conf_ [B][H][W], pose_out_ [B][9](원시 t · q · fov 로짓 전, bias 미포함: decode_pose 참고)
   void forward(int B, bool cam);
@@ -39,6 +40,7 @@ class Net {
   int H() const { return H_; }
   int W() const { return W_; }
   size_t bytes() const { return mem_.bytes; }
+  size_t weight_bytes() const { return wbytes_; }  // 상주 가중치(fp16 행렬 + fp32 bias · LN)
   half* img_ = nullptr;
   float* pose_in_ = nullptr;
   float *depth_ = nullptr, *conf_ = nullptr, *pose_out_ = nullptr;
@@ -83,6 +85,7 @@ class Net {
   std::unique_ptr<SafeTensors> st_w_;
   SafeTensors* w_ = nullptr;
   Arena mem_;
+  size_t wbytes_ = 0;
   int H_ = 0, W_ = 0, ph_ = 0, pw_ = 0, np_ = 0, T_ = 0, maxB_ = 0;
 
   // 등뼈

@@ -46,8 +46,8 @@ int main(int argc, char** argv) {
   std::sort(wall.begin(), wall.end());
   size_t f1;
   cudaMemGetInfo(&f1, &tot);
-  std::printf("%s K=%d %dx%d -> %dx%d: gpu %.1f ms (p50) %.1f ms (min) wall %.1f ms, host launches %d (graph nodes %d), engine %.0f MB, process GPU +%.0f MB\n",
+  std::printf("%s K=%d %dx%d -> %dx%d: gpu %.1f ms (p50) %.1f ms (min) wall %.1f ms, host launches %d (graph nodes %d), engine %.0f MB (weights %.0f MB), process GPU +%.0f MB\n",
               eng.net().cfg().name.c_str(), K, w, h, eng.net().W(), eng.net().H(), gpu[gpu.size() / 2], gpu[0], wall[wall.size() / 2],
-              r.launches, eng.graph_nodes(), eng.device_bytes() / 1048576.0, double(int64_t(f0) - int64_t(f1)) / 1048576.0);
+              r.launches, eng.graph_nodes(), eng.device_bytes() / 1048576.0, eng.weight_bytes() / 1048576.0, double(int64_t(f0) - int64_t(f1)) / 1048576.0);
   return 0;
 }

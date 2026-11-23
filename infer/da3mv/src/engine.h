@@ -18,6 +18,12 @@ PoseNorm normalize_poses(int n, const float* K, const float* Twc, int w, int h, 
 // 4x4 행 우선
 void quat_to_mat(const double q[4], double R[9]);
 void mat_to_quat(const double R[9], double q[4]);
+// 키프레임 고르기: 후보 n 개(T_wc), 대상 target 을 넣고 최대 k 장. 카메라 중심 최원점 표집으로, 고른 것끼리 기선 ≥ min_baseline,
+// 대상과 거리 ≤ max_dist, 시선 각 ≤ max_angle_deg, speed(없으면 nullptr) ≤ max_speed. 돌려주는 값 = 고른 수(첫째 = target)
+struct SelectOpts {
+  float min_baseline = 0.05f, max_dist = 0.25f, max_angle_deg = 40.f, max_speed = 1e9f;
+};
+int select_views(int n, const float* Twc, const float* speed, int target, int k, const SelectOpts& o, int* out);
 // 예측 카메라 중심(est) → 입력 카메라 중심(ref) Sim(3) 의 크기(Umeyama). 실패하면 -1
 double umeyama_scale(int n, const double* est, const double* ref);
 
@@ -34,7 +40,9 @@ class Engine {
   enum ScaleMode { kUmeyama = 0, kMedian = 1 };
   // in_w × in_h: 입력 사진 크기(모두 같음). slots: 링버퍼 칸 수. max_views: 한 번에 넣을 최대 장 수
   // proc_res: 처리 긴 변(공식 기본 504; 640 이면 640×480 → 644×490)
-  Engine(const std::string& dir, int in_w, int in_h, int max_views, int slots, bool graphs = true, int proc_res = 504);
+  // al: 장치 메모리 할당기(기본 = 기본 풀 cudaMallocAsync)
+  Engine(const std::string& dir, int in_w, int in_h, int max_views, int slots, bool graphs = true, int proc_res = 504,
+         const Allocator& al = default_allocator());
   ~Engine();
   // 사진(호스트 u8 RGB in_h × in_w × 3) → 칸 slot 에 전처리해 둠
   void put(int slot, const uint8_t* rgb_host);
@@ -50,6 +58,7 @@ class Engine {
   cudaStream_t stream() const { return st_; }
   ScaleMode scale_mode = kUmeyama;
   size_t device_bytes() const;
+  size_t weight_bytes() const { return net_.weight_bytes(); }
   int graph_nodes() const { return graph_nodes_; }  // 마지막으로 잡은 그래프의 노드(커널 · 복사) 수
 
  private:

@@ -1,6 +1,8 @@
 // pam-infer core 에 "da3mv" 로 등록: pam_depth_mv(호스트 사진) · pam_depth_frames(장치 프레임, 복사 없음).
 // 모델 폴더(dir) = DA3-LARGE 또는 DA3-GIANT. 엔진은 처음 부를 때 사진 크기로 만든다.
+#include <map>
 #include <memory>
+#include <mutex>
 
 #include "engine.h"
 #include "pam/frame.hpp"
@@ -10,7 +12,22 @@ namespace {
 
 class Da3mvModel : public pam::Model {
  public:
-  explicit Da3mvModel(const std::string& dir) : dir_(dir) {}
+  explicit Da3mvModel(const std::string& dir) : dir_(dir) {
+    // 작업 버퍼 · 가중치를 core 프로세스 풀(Tensor::empty: cudaMallocAsync + 메모리 상한 셈)에서
+    al_.alloc = [this](size_t n, cudaStream_t) -> void* {
+      pam::Tensor t = pam::Tensor::empty(pam::Shape{int64_t(n)}, pam::DType::U8, ps_);
+      ps_.sync();
+      void* p = t.data();
+      std::lock_guard<std::mutex> l(mu_);
+      held_.emplace(p, std::move(t));
+      return p;
+    };
+    al_.free = [this](void* p, cudaStream_t) {
+      std::lock_guard<std::mutex> l(mu_);
+      held_.erase(p);
+    };
+  }
+  ~Da3mvModel() override { e_.reset(); }
 
   int depth_mv(int n, const uint8_t* const* rgb, int w, int h, const float* K, const float* T, float* od, float* oc) override {
     try {
@@ -43,8 +60,8 @@ class Da3mvModel : public pam::Model {
   Engine& engine(int w, int h, int n) {
     if (!e_ || w != w_ || h != h_ || n > maxn_) {
       e_.reset();
-      maxn_ = std::max(n, 8);
-      e_ = std::make_unique<Engine>(dir_, w, h, maxn_, maxn_);
+      maxn_ = std::max(n, 4);
+      e_ = std::make_unique<Engine>(dir_, w, h, maxn_, maxn_, true, 504, al_);
       w_ = w, h_ = h;
     }
     return *e_;
@@ -64,6 +81,10 @@ class Da3mvModel : public pam::Model {
     return 0;
   }
   std::string dir_;
+  pam::Stream ps_;
+  std::mutex mu_;
+  std::map<void*, pam::Tensor> held_;
+  d3::Allocator al_;
   std::unique_ptr<Engine> e_;
   int w_ = 0, h_ = 0, maxn_ = 0;
 };

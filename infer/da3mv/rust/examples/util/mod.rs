@@ -80,37 +80,18 @@ pub fn speed(ep: &Ep, s: usize) -> f64 {
     (0..5).map(|k| (q1[k] - q0[k]).abs()).fold(0.0, f64::max) * 10.0
 }
 
-/// 대상 장면 + 앞선 장면에서 고른 키프레임(카메라 중심 최원점 표집, 시선 각 < max_deg, 거리 < max_m)
-pub fn max_speed() -> f64 {
-    std::env::var("DA3MV_MAX_SPEED").ok().and_then(|x| x.parse().ok()).unwrap_or(1e9)
-}
-
+/// 대상 장면 + (causal 이면 앞선) 장면에서 키프레임을 고른다(`da3mv::select_views`).
+/// 환경 변수: DA3MV_MIN_BASELINE(m, 기본 0.01) · DA3MV_MAX_SPEED(rad/s) · 거리 0.20 m · 광축 35°
 pub fn pick_views(r: &kin::Robot, ep: &Ep, target: usize, k: usize, lag: f64, causal: bool) -> Vec<usize> {
-    let ct = cam_at(r, ep, target, lag);
-    let zt = kin::col(&ct.r, 2);
-    let mut cand = vec![];
+    let env = |n: &str, d: f32| std::env::var(n).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
+    let mut steps = vec![target];
     for s in 0..ep.state.len() {
-        if s == target || ep.phase[s] > 1 || (causal && s > target) || !rgb_path(ep, s).exists() || speed(ep, s) > max_speed() {
-            continue;
-        }
-        let c = cam_at(r, ep, s, lag);
-        let ang = kin::dot(zt, kin::col(&c.r, 2)).clamp(-1.0, 1.0).acos().to_degrees();
-        if ang < 35.0 && kin::norm(kin::sub(c.p, ct.p)) < 0.20 {
-            cand.push((s, c.p));
+        if s != target && ep.phase[s] <= 1 && !(causal && s > target) && rgb_path(ep, s).exists() {
+            steps.push(s);
         }
     }
-    let mut chosen = vec![(target, ct.p)];
-    while chosen.len() < k && !cand.is_empty() {
-        let (bi, bd) = cand
-            .iter()
-            .enumerate()
-            .map(|(i, (_, p))| (i, chosen.iter().map(|(_, q)| kin::norm(kin::sub(*p, *q))).fold(f64::MAX, f64::min)))
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .unwrap();
-        if bd < 0.01 {
-            break;
-        }
-        chosen.push(cand.remove(bi));
-    }
-    chosen.into_iter().map(|(s, _)| s).collect()
+    let t: Vec<[f32; 16]> = steps.iter().map(|&s| twc(&cam_at(r, ep, s, lag))).collect();
+    let sp: Vec<f32> = steps.iter().map(|&s| speed(ep, s) as f32).collect();
+    let o = da3mv::SelectOpts { min_baseline: env("DA3MV_MIN_BASELINE", 0.01), max_dist: 0.20, max_angle_deg: 35.0, max_speed: env("DA3MV_MAX_SPEED", 0.0) };
+    da3mv::select_views(&t, Some(&sp), 0, k, &o).into_iter().map(|i| steps[i]).collect()
 }
