@@ -830,6 +830,10 @@ fn server_handler(
 ) -> srv::Handler {
     let sam3_list = sam3.clone();
     let state_cache: Arc<Mutex<Vec<u8>>> = Arc::default();
+    // 팔 그림용: 로봇 모델(바뀌지 않음)과 잠금이 비었을 때 읽어 둔 쥠 · 재생 자세 · 이력 · 스킬
+    let robot = Arc::new(app.lock().unwrap().mem.robot.clone());
+    #[allow(clippy::type_complexity)]
+    let arm_cache: Arc<Mutex<(bool, Option<[f64; 6]>, Vec<(f64, kin::V3, f64)>, Option<String>)>> = Arc::default();
     // SAM 3 동적 프롬프트: 질의된 이름(영어로 바꾼 것, 세 낱말 이하)을 더함. 모델이 도는 중일 수 있어 따로 스레드에서
     let add_prompt = move |name: &str| {
         if let (Some(m), true) = (sam3.clone(), (1..=3).contains(&name.split_whitespace().count())) {
@@ -1012,21 +1016,26 @@ fn server_handler(
                 srv::Response::json(&json!({"prompts": p, "busy": p.is_none() && sam3_list.is_some()}))
             }
             "/api/arm" => {
-                // 지금 팔 자세(FK 몸체 원점들) — 뷰어가 책상 지도에 팔을 그림
-                let g = app.lock().unwrap();
+                // 지금 팔 자세(FK 몸체 원점들) — 뷰어가 책상 지도에 팔을 그림. 실시간 관절은 관절 고리에서 바로(기억 잠금을 기다리지 않음),
+                // 쥠 · 스킬 · 재생 자세는 잠금이 비었을 때 읽어 둔 것
+                if let Ok(g) = app.try_lock() {
+                    let held = g.mem.objects.iter().any(|o| o.state == memory::State::Held);
+                    let skill = g.skill.as_ref().filter(|s| source::now() - s.1 < 600.0).map(|s| s.0.clone());
+                    *arm_cache.lock().unwrap() = (held, g.last.as_ref().map(|l| l.state), g.arm_hist.iter().copied().collect(), skill);
+                }
+                let (held, last_state, arm_hist, skill) = arm_cache.lock().unwrap().clone();
                 // ?ticks=t0,…,t5: 그 자세로(확인용: MuJoCo 렌더와 나란히 비교)
                 let forced: Option<Vec<f64>> = req.arg("ticks").map(|t| t.split(',').filter_map(|x| x.parse().ok()).collect()).filter(|v: &Vec<f64>| v.len() == 6);
                 let st = forced.or_else(|| live.as_ref().and_then(|l| l.state_at(source::now()))).map(|t| {
                     let q = kin::ticks_to_rad(&t);
                     [q[0], q[1], q[2], q[3], q[4], kin::grip_norm_from_ticks(t[5])]
-                }).or(g.last.as_ref().map(|l| l.state));
+                }).or(last_state);
                 match st {
                     Some(s) => {
                         let q = kin::rec_to_rad(&s);
-                        let pts: Vec<Value> = g.mem.robot.body_points(&q).into_iter().map(|(n, p)| json!({"name": n, "p": [r3(p[0]), r3(p[1]), r3(p[2])]})).collect();
-                        let cam = g.mem.robot.camera(&q);
-                        let tcp = g.mem.robot.tcp(&q);
-                        let held = g.mem.objects.iter().any(|o| o.state == memory::State::Held);
+                        let pts: Vec<Value> = robot.body_points(&q).into_iter().map(|(n, p)| json!({"name": n, "p": [r3(p[0]), r3(p[1]), r3(p[2])]})).collect();
+                        let cam = robot.camera(&q);
+                        let tcp = robot.tcp(&q);
                         // 실시간: 관절 고리에서 지난 0.4 s 의 집게 끝, 재생: 처리한 장면 이력
                         let hist: Vec<(f64, kin::V3, f64)> = match &live {
                             Some(l) => {
@@ -1035,15 +1044,14 @@ fn server_handler(
                                     let tt = now - 0.4 + 0.1 * k as f64;
                                     l.state_at(tt).map(|t| {
                                         let qq = kin::ticks_to_rad(&t);
-                                        (tt, g.mem.robot.tcp(&qq).p, kin::grip_norm_from_ticks(t[5]))
+                                        (tt, robot.tcp(&qq).p, kin::grip_norm_from_ticks(t[5]))
                                     })
                                 }).collect()
                             }
-                            None => g.arm_hist.iter().copied().collect(),
+                            None => arm_hist,
                         };
                         let (status, speed, _) = arm_status(&hist, held);
-                        let skill = g.skill.as_ref().filter(|s| source::now() - s.1 < 600.0).map(|s| s.0.clone());
-                        let links: Vec<Value> = g.mem.robot.body_poses(&q).into_iter().map(|(n, p, r)| json!({"name": n, "p": p, "q": r})).collect();
+                        let links: Vec<Value> = robot.body_poses(&q).into_iter().map(|(n, p, r)| json!({"name": n, "p": p, "q": r})).collect();
                         srv::Response::json(&json!({"links": links, "status": status, "tcp_speed": r3(speed), "skill": skill, "joints": {"shoulder_pan": q[0], "shoulder_lift": q[1], "elbow_flex": q[2], "wrist_flex": q[3], "wrist_roll": q[4], "gripper": q[5]}, "bodies": pts, "tcp": [r3(tcp.p[0]), r3(tcp.p[1]), r3(tcp.p[2])], "cam": [r3(cam.p[0]), r3(cam.p[1]), r3(cam.p[2])], "grip": s[5]}))
                     }
                     None => srv::Response::json(&json!({"bodies": []})),
