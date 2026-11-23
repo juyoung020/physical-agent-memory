@@ -20,6 +20,7 @@ mod fkslam;
 mod mapeval;
 mod pointmap;
 mod tsdf;
+mod twin;
 mod source;
 mod srv;
 mod viewer;
@@ -321,6 +322,22 @@ fn main() {
     let cmd = it.next().unwrap_or_else(|| "run".into());
     match cmd.as_str() {
         "run" => {
+            // 감시자: 장치 문맥이 망가지면(sticky CUDA 오류) 종료 코드 75 로 끝냄 → tools/serve.sh 가 다시 띄움
+            std::thread::Builder::new()
+                .name("cuda-watch".into())
+                .spawn(|| loop {
+                    std::thread::sleep(Duration::from_secs(2));
+                    if !pam_infer::device_ok() {
+                        eprintln!("CUDA 문맥이 망가짐(sticky 오류): 끝내고 다시 띄움");
+                        std::process::exit(75);
+                    }
+                })
+                .unwrap();
+            // 물리 잡기 계획기(pam-physics libpamplan.so): 프로세스에 하나
+            let _ = twin::TWIN.set(twin::Twin::start(
+                std::env::var("PAM_PLAN_LIB").unwrap_or_else(|_| home("~/pam/target/physics/libpamplan.so").to_string_lossy().into_owned()),
+                home("~/skillarm/models/so101/real_desk.xml").to_string_lossy().into_owned(),
+            ));
             // 한 프로세스가 여러 입력 · 서버를(모델 한 벌): pam run <입력 A 인자> --and <입력 B 인자> ...
             let all: Vec<String> = it.collect();
             let specs: Vec<Args> = all.split(|x| x == "--and").map(|p| parse(p.iter().cloned())).collect();
@@ -812,6 +829,7 @@ fn server_handler(
     sam3: Option<Arc<Mutex<vision::sam3::Sam3>>>,
 ) -> srv::Handler {
     let sam3_list = sam3.clone();
+    let state_cache: Arc<Mutex<Vec<u8>>> = Arc::default();
     // SAM 3 동적 프롬프트: 질의된 이름(영어로 바꾼 것, 세 낱말 이하)을 더함. 모델이 도는 중일 수 있어 따로 스레드에서
     let add_prompt = move |name: &str| {
         if let (Some(m), true) = (sam3.clone(), (1..=3).contains(&name.split_whitespace().count())) {
@@ -827,7 +845,18 @@ fn server_handler(
         let now = || live.as_ref().map(|_| source::now());
         match req.path.as_str() {
             "/api/state" => {
-                let g = app.lock().unwrap();
+                // 처리 고리가 기억을 쥐고 있으면(느린 장면) 기다리지 않고 마지막 답을 다시 줌(200 ms 까지 기다려 봄)
+                let t0 = Instant::now();
+                let g = loop {
+                    if let Ok(g) = app.try_lock() {
+                        break g;
+                    }
+                    if t0.elapsed() > Duration::from_millis(200) {
+                        let c = state_cache.lock().unwrap().clone();
+                        return if c.is_empty() { srv::Response::json(&json!({"busy": true})) } else { srv::Response::bytes("application/json; charset=utf-8", c) };
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
                 let t = now().unwrap_or(g.last.as_ref().map(|l| l.t).unwrap_or(g.cache_t));
                 // 카메라 시야가 책상에 닿는 네 모서리
                 let cam = g.last.as_ref().map(|l| {
@@ -852,9 +881,13 @@ fn server_handler(
                 }
                 let ev = std::fs::read_to_string(g.dir.join("history.jsonl")).unwrap_or_default();
                 let tail: Vec<Value> = ev.lines().rev().take(30).filter_map(|l| serde_json::from_str(l).ok()).collect();
-                srv::Response::json(&json!({"t": t, "memory": objs, "camera": cam, "events": tail, "stats": g.stats.json(),
+                let body = json!({"t": t, "memory": objs, "camera": cam, "events": tail, "stats": g.stats.json(),
                     "live": live.is_some(), "state_ok": live.as_ref().map(|l| l.state_ok.load(std::sync::atomic::Ordering::Relaxed)),
-                    "camera_fps": live.as_ref().map(|l| r3(*l.frame_fps.lock().unwrap()))}))
+                    "camera_fps": live.as_ref().map(|l| r3(*l.frame_fps.lock().unwrap()))})
+                .to_string()
+                .into_bytes();
+                *state_cache.lock().unwrap() = body.clone();
+                srv::Response::bytes("application/json; charset=utf-8", body)
             }
             "/api/frame.jpg" => {
                 if let Some(l) = &live {
@@ -1054,6 +1087,27 @@ fn server_handler(
                     "robot": {"mjcf": home(MJCF).to_string_lossy(), "attach_mm": [{"body": "gripper", "stl": home("~/skillarm/models/so101/accessories/c270_wrist_mount.stl").to_string_lossy()}],
                         "qpos": q.map(|s| kin::rec_to_rad(&s))},
                     "scene_points_ply": "scene_points.ply", "objects": objs}))
+            }
+            "/api/twin/plan" => {
+                // 물리 계획(pam-physics pp_plan 을 그대로): ?id=<물체>&to=x,y[,z](놓을 자리, 없으면 제자리). 장면 = 굳은 물체 상자
+                let id: u32 = req.arg("id").and_then(|x| x.trim_start_matches('O').parse().ok()).unwrap_or(0);
+                let Some(tw) = twin::TWIN.get() else { return srv::Response::json(&json!({"error": "planner not started"})) };
+                let (tx, rx) = std::sync::mpsc::channel();
+                {
+                    let g = app.lock().unwrap();
+                    let objs: Vec<&memory::Object> = g.mem.objects.iter().filter(|o| o.confirmed && !matches!(o.state, memory::State::Moved | memory::State::Held)).collect();
+                    let Some(target) = objs.iter().position(|o| o.id == id) else { return srv::Response::json(&json!({"error": "no such confirmed object on the desk"})) };
+                    let o = objs[target];
+                    let to: Vec<f64> = req.arg("to").map(|t| t.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
+                    let place = [to.first().copied().unwrap_or(o.pos[0]), to.get(1).copied().unwrap_or(o.pos[1]), to.get(2).copied().unwrap_or(o.pos[2])];
+                    let objects = objs.iter().map(|o| (format!("O{}", o.id), [o.size[0] / 2.0, o.size[1] / 2.0, o.size[2].max(0.004) / 2.0], o.pos, o.yaw)).collect();
+                    let q = g.last.as_ref().map(|l| kin::rec_to_rad(&l.state));
+                    tw.request(twin::Req { objects, target, cands: o.grasps3.iter().take(3).cloned().collect(), place, q, reply: tx });
+                }
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(v) => srv::Response::json(&v),
+                    Err(_) => srv::Response::json(&json!({"error": "planner timeout"})),
+                }
             }
             p if p.starts_with("/api/twin/") => {
                 // 자리만: /api/twin/plan(끌어 놓기 → 집기 · IK · 물리 미리보기), /api/twin/step — pam-physics 가 붙으면 채움

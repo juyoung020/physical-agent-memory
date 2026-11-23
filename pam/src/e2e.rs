@@ -94,7 +94,8 @@ pub fn main(args: &[String]) {
     let mem = out.join("mem");
     let ev = out.join("eval.json");
     let log = std::fs::File::create(out.join("run.log")).unwrap();
-    let exe = std::env::current_exe().unwrap();
+    // 빌드가 실행 중에 바이너리를 바꿔 놓으면 current_exe 는 '(deleted)' 라 경로를 다시 씀
+    let exe = std::env::current_exe().ok().filter(|p| p.exists()).unwrap_or_else(|| std::fs::canonicalize(std::env::args().next().unwrap()).unwrap_or_else(|_| crate::home("~/pam/target/release/pam")));
     let t = Instant::now();
     let mut child = std::process::Command::new(exe)
         .args(["run", "--ep", "cuda", "--replay", &crate::home("~/skillarm/vla/data/real_demo/eraser_1123").to_string_lossy(), "--eps", &eps])
@@ -127,7 +128,6 @@ pub fn main(args: &[String]) {
         ("grasp", "/api/grasp".into()),
         ("brief", "/api/brief?budget=300".into()),
         ("twin scene", "/api/twin/scene".into()),
-        ("twin plan", "/api/twin/plan".into()),
         ("prompts", "/api/prompts".into()),
         ("agent", format!("/api/agent/chat?q={}", url_enc("지우개 어디 있어?"))),
     ] {
@@ -141,6 +141,15 @@ pub fn main(args: &[String]) {
     }
     let (code, ms, _) = get(&format!("/api/object/{top}"));
     row("API object", format!("O{top}: {code}, {ms:.1} ms"), if code == 200 { "ok" } else { "FAIL" });
+    // 물리 계획(pam-physics pp_plan): 지우개를 5 cm 옆으로
+    // 대상: 책상 위 물체 중 질의 1 위(쥔 물체는 계획 대상이 아님 → 장면의 첫 물체)
+    let (_, _, sc) = get("/api/twin/scene");
+    let sc: Value = serde_json::from_slice(&sc).unwrap_or(Value::Null);
+    let pid = sc["objects"].as_array().and_then(|a| a.iter().find(|o| o["id"].as_u64() == Some(top) && o["state"] != "held").or_else(|| a.iter().find(|o| o["state"] != "held"))).and_then(|o| o["id"].as_u64()).unwrap_or(top);
+    let (code, ms, body) = get(&format!("/api/twin/plan?id={pid}"));
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let st: Vec<String> = v["candidates"].as_array().map(|a| a.iter().map(|c| format!("{}({:.0} us)", c["status"].as_str().unwrap_or("?"), c["time_us"].as_array().map(|t| t.iter().filter_map(|x| x.as_f64()).sum::<f64>()).unwrap_or(0.0))).collect()).unwrap_or_default();
+    row("API twin plan", format!("{code}, {ms:.1} ms, best {}, {:?} {}", v["best"], st, v["error"].as_str().unwrap_or("")), if code == 200 && v["error"].is_null() { "ok" } else { "FAIL" });
 
     // 4) 지표(평가 파일)
     let lc = &r["location_err_cm"];

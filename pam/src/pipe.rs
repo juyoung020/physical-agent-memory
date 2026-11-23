@@ -268,7 +268,8 @@ impl Perception {
             .map(|d| {
                 let p = r.prompts.get(d.1).map(|s| s.as_str()).unwrap_or("");
                 let w: Vec<&str> = p.split_whitespace().collect();
-                (0..w.len()).map(|i| w[i..].join(" ")).find(|n| self.names.contains(n))
+                // 모양 말(block · box …)은 이름이 아니라 찾기용이라 투표하지 않음
+                (0..w.len()).map(|i| w[i..].join(" ")).find(|n| self.names.contains(n) && !["block", "box", "object", "item", "thing"].contains(&n.as_str()))
             })
             .collect();
         let dets: Vec<Det> = r.dets.into_iter().map(|d| d.0).collect();
@@ -502,13 +503,13 @@ impl Perception {
         let before: Vec<(u32, Option<[f64; 5]>)> = mem.objects.iter().map(|o| (o.id, o.best_view.map(|b| b.0))).collect();
         // SAM 3 사이 장면: 검출이 없다는 뜻이 아니므로 기억에 넣지 않음(없음 증거 없음)
         let report = if objects { mem.observe(&frame, &mut recheck) } else { Default::default() };
-        // SAM 3 프롬프트 이름 투표(사진 벡터 투표와 같은 표, 키 사진마다 0.3)
+        // SAM 3 프롬프트 이름 투표(사진 벡터 투표와 같은 표, 키 사진마다 0.05: 키 사진은 초당 몇 장, 사진 벡터는 물체마다 3 초에 한 번)
         if objects {
             for (j, id) in report.matched.iter().enumerate() {
                 let (Some(id), Some((k, _, _))) = (id, kept.get(j)) else { continue };
                 let Some(Some(n)) = self.det_labels.get(*k) else { continue };
                 if let Some(o) = mem.objects.iter_mut().find(|o| o.id == *id) {
-                    *o.name_votes.entry(n.clone()).or_insert(0.0) += 0.3;
+                    *o.name_votes.entry(n.clone()).or_insert(0.0) += 0.05;
                     let tot: f32 = o.name_votes.values().sum();
                     if let Some((bn, bv)) = o.name_votes.iter().max_by(|a, b| a.1.total_cmp(b.1)) {
                         o.name = bn.clone();

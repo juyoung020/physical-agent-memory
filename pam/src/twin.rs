@@ -1,0 +1,157 @@
+//! 물리 잡기 계획(pam-physics `libpamplan.so`, `physics/include/pamphys/plan.h`)을 감싸기만: 기억 물체 → 장면 상자, 기억의 잡기 후보 → pp_candidate,
+//! pp_plan 결과(후보별 판정 · 이유 · 관절 경유점 8 개 · 최소 간격)를 JSON 으로. 좌표는 계획기가 책상 z = 0, PAM 은 z = −0.015 라 z 만 옮김.
+//! 계획기 하나는 한 스레드에서만 부른다(전용 스레드 + 요청 통로). 라이브러리는 실행 때 dlopen(없으면 /api/twin/plan 이 이유를 답함).
+
+use serde_json::{Value, json};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::mpsc::{Sender, channel};
+
+const NWP: usize = 8;
+const MAXQ: usize = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Cand {
+    object: c_int,
+    pos: [f64; 3],
+    approach: [f64; 3],
+    width_dir: [f64; 3],
+    width: f64,
+}
+#[repr(C)]
+struct PlanRes {
+    status: c_int,
+    detail: c_int,
+    reason: [c_char; 128],
+    nq: c_int,
+    waypoint: [[f64; MAXQ]; NWP],
+    min_clearance: f64,
+    track_error: f64,
+    time_us: [f64; 3],
+}
+
+type Create = unsafe extern "C" fn(*const c_char, c_int, *mut c_char, c_int) -> *mut c_void;
+type Clear = unsafe extern "C" fn(*mut c_void);
+type AddBox = unsafe extern "C" fn(*mut c_void, *const c_char, *const f64, *const f64, *const f64) -> c_int;
+type Plan = unsafe extern "C" fn(*mut c_void, *const Cand, c_int, *const f64, *const f64, *mut PlanRes) -> c_int;
+
+struct Lib {
+    clear: Clear,
+    add_box: AddBox,
+    plan: Plan,
+    p: *mut c_void,
+}
+
+/// 계획 요청: 장면 물체(이름, 반치수, 중심, yaw — PAM 좌표), 대상 번호, 후보들, 놓을 자리, 시작 관절값
+pub struct Req {
+    pub objects: Vec<(String, [f64; 3], [f64; 3], f64)>,
+    pub target: usize,
+    pub cands: Vec<memory::geom::Grasp3>,
+    pub place: [f64; 3],
+    pub q: Option<[f64; 6]>,
+    pub reply: Sender<Value>,
+}
+
+pub struct Twin {
+    tx: Sender<Req>,
+}
+
+fn sym<T: Copy>(h: *mut c_void, n: &str) -> Result<T, String> {
+    let c = CString::new(n).unwrap();
+    let f = unsafe { libc::dlsym(h, c.as_ptr()) };
+    if f.is_null() { Err(format!("libpamplan: no {n}")) } else { Ok(unsafe { std::mem::transmute_copy(&f) }) }
+}
+
+fn open(lib: &str, xml: &str) -> Result<Lib, String> {
+    let c = CString::new(lib).unwrap();
+    let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if h.is_null() {
+        let e = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy().into_owned();
+        return Err(format!("{lib}: {e}"));
+    }
+    let create: Create = sym(h, "pp_planner_create")?;
+    let mut err = [0 as c_char; 512];
+    let x = CString::new(xml).unwrap();
+    let p = unsafe { create(x.as_ptr(), 3, err.as_mut_ptr(), err.len() as c_int) };
+    if p.is_null() {
+        return Err(unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned());
+    }
+    Ok(Lib { clear: sym(h, "pp_scene_clear")?, add_box: sym(h, "pp_scene_add_box")?, plan: sym(h, "pp_plan")?, p })
+}
+
+fn quat_yaw(yaw: f64) -> [f64; 4] {
+    [(yaw / 2.0).cos(), 0.0, 0.0, (yaw / 2.0).sin()]
+}
+/// PAM(책상 z = −0.015) → 계획기(책상 z = 0)
+fn up(p: [f64; 3]) -> [f64; 3] {
+    [p[0], p[1], p[2] - kin::DESK_Z]
+}
+
+impl Twin {
+    pub fn start(lib: String, xml: String) -> Twin {
+        let (tx, rx) = channel::<Req>();
+        std::thread::Builder::new()
+            .name("twin-plan".into())
+            .spawn(move || {
+                let l = open(&lib, &xml);
+                if let Err(e) = &l {
+                    eprintln!("twin: {e}");
+                }
+                while let Ok(r) = rx.recv() {
+                    let out = match &l {
+                        Err(e) => json!({"error": e}),
+                        Ok(l) => plan(l, &r),
+                    };
+                    let _ = r.reply.send(out);
+                }
+            })
+            .unwrap();
+        Twin { tx }
+    }
+    pub fn request(&self, r: Req) -> bool {
+        self.tx.send(r).is_ok()
+    }
+}
+
+fn plan(l: &Lib, r: &Req) -> Value {
+    unsafe { (l.clear)(l.p) };
+    let mut idx = vec![];
+    for (name, half, ctr, yaw) in &r.objects {
+        let n = CString::new(name.as_str()).unwrap_or_default();
+        let (pos, q) = (up(*ctr), quat_yaw(*yaw));
+        idx.push(unsafe { (l.add_box)(l.p, n.as_ptr(), half.as_ptr(), pos.as_ptr(), q.as_ptr()) });
+    }
+    let Some(&obj) = idx.get(r.target) else { return json!({"error": "target not in scene"}) };
+    let cands: Vec<Cand> = r
+        .cands
+        .iter()
+        .map(|g| {
+            let d = kin::unit(kin::sub(g.contacts[1], g.contacts[0]));
+            Cand { object: obj, pos: up(g.center), approach: g.approach, width_dir: d, width: g.open }
+        })
+        .collect();
+    if cands.is_empty() {
+        return json!({"error": "no grasp candidates for this object"});
+    }
+    let mut out: Vec<PlanRes> = (0..cands.len()).map(|_| unsafe { std::mem::zeroed() }).collect();
+    let place = up(r.place);
+    let best = unsafe { (l.plan)(l.p, cands.as_ptr(), cands.len() as c_int, place.as_ptr(), r.q.as_ref().map_or(std::ptr::null(), |q| q.as_ptr()), out.as_mut_ptr()) };
+    let names = ["ok", "ik_fail", "collision", "tracking", "bad_input"];
+    let res: Vec<Value> = out
+        .iter()
+        .zip(&r.cands)
+        .map(|(o, g)| {
+            let nq = (o.nq.max(0) as usize).min(MAXQ);
+            json!({"status": names.get(o.status as usize).copied().unwrap_or("?"), "detail": o.detail,
+                "reason": unsafe { CStr::from_ptr(o.reason.as_ptr()) }.to_string_lossy(),
+                "waypoints": o.waypoint.iter().map(|w| w[..nq].to_vec()).collect::<Vec<_>>(),
+                "min_clearance": o.min_clearance, "track_error": o.track_error, "time_us": o.time_us,
+                "grasp": {"center": g.center, "approach": g.approach, "contacts": g.contacts, "open": g.open}})
+        })
+        .collect();
+    json!({"best": best, "candidates": res, "frame": "robot base, PAM desk z = -0.015 (planner desk z = 0, converted)",
+        "waypoint_names": ["start", "above", "lower", "close", "lift", "carry", "place", "retreat"]})
+}
+
+/// 프로세스에 하나(계획기는 한 스레드): `pam run` 이 처음에 띄움
+pub static TWIN: std::sync::OnceLock<Twin> = std::sync::OnceLock::new();
