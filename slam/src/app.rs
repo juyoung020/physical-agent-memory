@@ -197,6 +197,7 @@ mod engine {
     /// 지도 단계 결과(동기면 매번, 지도 스레드면 끝난 단계마다 갱신)
     #[derive(Clone, Default)]
     pub struct MapSt {
+        prox_id: i32,
         loop_id: i32,
         corr: ((f32, f32), u32),
         lp: BTreeMap<i32, Tf>,
@@ -208,6 +209,7 @@ mod engine {
     fn snap_of(s: &Slam) -> MapSt {
         MapSt {
             loop_id: s.loop_closure_id(),
+            prox_id: s.info.proximity_id,
             corr: (s.info.max_correction, s.info.rejected_by_correction),
             lp: s.local_optimized_tf().clone(),
             last_id: s.last_location_id(),
@@ -287,9 +289,11 @@ mod engine {
                         let mc = sts.iter().fold((0f32, 0f32), |m, x| (m.0.max(x.corr.0 .0), m.1.max(x.corr.0 .1)));
                         *st = last.clone();
                         st.loop_id = lp_loop;
+                        st.prox_id = sts.iter().rev().find(|x| x.prox_id > 0).map(|x| x.prox_id).unwrap_or(0);
                         st.corr = (mc, rej);
                     } else {
                         st.loop_id = 0;
+                        st.prox_id = 0;
                         st.corr = ((0.0, 0.0), 0);
                     }
                     (ids, kfs)
@@ -736,6 +740,10 @@ mod engine {
 
         pub fn loop_closure_id(&self) -> i32 {
             self.slam.st().loop_id
+        }
+        /// 이 단계에서 공간 근접 루프(가까운 옛 노드와 정합)가 이어진 노드 id(0 = 없음)
+        pub fn proximity_id(&self) -> i32 {
+            self.slam.st().prox_id
         }
         pub fn local_optimized(&self) -> &BTreeMap<i32, Tf> {
             &self.slam.st().lp
@@ -1340,6 +1348,8 @@ fn run_in(a: Args, to_mem: Option<std::sync::mpsc::Sender<stream::Receiver>>, po
         let mut slam_ms = -1.0;
         let mut lp = BTreeMap::new();
         let mut loop_ = false;
+        let mut loop_rej = false;
+        let mut prox = false;
         if process {
             eng.trusted = anchored;
             // 이어지지 않은 새 지도: 노드를 넣을 때마다 믿는 지도 노드 전체에서 이어 줄 후보를 찾아 루프 후보로 넘김
@@ -1358,6 +1368,8 @@ fn run_in(a: Args, to_mem: Option<std::sync::mpsc::Sender<stream::Receiver>>, po
             }
             let (mc, rj) = eng.correction_info();
             n_loop_rejected += rj as i64;
+            loop_rej = rj > 0;
+            prox = eng.proximity_id() > 0;
             if loop_ || rj > 0 {
                 max_corr.0 = max_corr.0.max(mc.0);
                 max_corr.1 = max_corr.1.max(mc.1);
@@ -1471,7 +1483,7 @@ fn run_in(a: Args, to_mem: Option<std::sync::mpsc::Sender<stream::Receiver>>, po
         // 맡길 장면: 새 지도에서 위치를 구했고 그 지도의 노드를 이미 보냈을 때
         let held = hold && pose.is_some() && !info.lost && !new_map && held_nodes.contains_key(&held_last);
         let mut of = OutFrame {
-            flags: if lost { stream::LOST } else { 0 } | if new_map { stream::NEW_MAP } else { 0 } | if corrected { stream::MAP_CORRECTED } else { 0 } | if held { stream::HELD } else { 0 },
+            flags: if lost { stream::LOST } else { 0 } | if new_map { stream::NEW_MAP } else { 0 } | if corrected { stream::MAP_CORRECTED } else { 0 } | if held { stream::HELD } else { 0 } | if loop_ { stream::LOOP } else { 0 } | if loop_rej { stream::LOOP_REJECTED } else { 0 } | if prox { stream::PROXIMITY } else { 0 },
             map_id,
             seq: n as u64,
             t: fr.t,

@@ -53,6 +53,10 @@ pub struct SlamRun {
     pub n_out: u64,
     pub n_lost: u64,
     pub n_corrected: u64,
+    /// 받아들인 루프 클로저 · 검증에서 버린 루프 후보
+    pub n_loop: u64,
+    pub n_loop_rejected: u64,
+    pub n_prox: u64,
     pub n_new_map: u64,
     pub n_graph: u64,
     /// 다시 쌓기가 필요함(루프 클로저 · 보정)
@@ -85,10 +89,14 @@ impl SlamRun {
         let (tx, rx) = std::sync::mpsc::channel::<slam::Frame>();
         let src = Box::new(slam::io::ChannelSource::new(rx));
         let ini = crate::home("~/pam/slam/rtabmap_pi.ini");
-        let argv: Vec<String> = ["slam", "--realsense", "--no-boost", "--config", &ini.to_string_lossy(), "--queue", "8", "--Vis/MinDepth", "0.08", "--Vis/MaxDepth", "1.2", "--Rtabmap/DetectionRate", "5"]
+        let mut argv: Vec<String> = ["slam", "--realsense", "--no-boost", "--config", &ini.to_string_lossy(), "--queue", "8", "--Vis/MinDepth", "0.08", "--Vis/MaxDepth", "1.2", "--Rtabmap/DetectionRate", "5"]
             .iter()
             .map(|s| s.to_string())
             .collect();
+        // 실험용 덧붙임 인자(PAM_SLAM_ARGS="--Mem/STMSize 3 ...")
+        if let Ok(x) = std::env::var("PAM_SLAM_ARGS") {
+            argv.extend(x.split_whitespace().map(|s| s.to_string()));
+        }
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).thread_name(|i| format!("slam{i}")).build().map_err(|e| e.to_string())?;
         let (srx, th) = slam::app::spawn_source(&argv, src, pool)?;
         Ok(SlamRun {
@@ -102,6 +110,9 @@ impl SlamRun {
             n_out: 0,
             n_lost: 0,
             n_corrected: 0,
+            n_loop: 0,
+            n_loop_rejected: 0,
+            n_prox: 0,
             n_new_map: 0,
             n_graph: 0,
             rebuild: false,
@@ -188,6 +199,15 @@ impl SlamRun {
             }
             if of.flags & slam::stream::MAP_CORRECTED != 0 {
                 self.n_corrected += 1;
+            }
+            if of.flags & slam::stream::LOOP != 0 {
+                self.n_loop += 1;
+            }
+            if of.flags & slam::stream::LOOP_REJECTED != 0 {
+                self.n_loop_rejected += 1;
+            }
+            if of.flags & slam::stream::PROXIMITY != 0 {
+                self.n_prox += 1;
             }
             // 넣은 장면 찾기(시각)
             let Some(k) = self.pending.iter().position(|p| (p.t - of.t).abs() < 1e-6) else { continue };
@@ -277,7 +297,7 @@ impl SlamRun {
         a.sort_by(|x, y| x.total_cmp(y));
         b.sort_by(|x, y| x.total_cmp(y));
         let m = |v: &Vec<f64>| if v.is_empty() { f64::NAN } else { v[v.len() / 2] };
-        serde_json::json!({"in": self.n_in, "out": self.n_out, "lost": self.n_lost, "corrected": self.n_corrected, "new_map": self.n_new_map,
+        serde_json::json!({"in": self.n_in, "out": self.n_out, "lost": self.n_lost, "corrected": self.n_corrected, "loops": self.n_loop, "loops_rejected": self.n_loop_rejected, "proximity": self.n_prox, "new_map": self.n_new_map,
             "graph_blocks": self.n_graph, "nodes": self.nodes.len(), "pose_ok": self.pose_ok, "frames_ok": self.n_ok, "frames_held": self.n_held, "held_now": self.held.len(), "released": self.n_released, "dropped": self.n_dropped, "fk_vs_slam_mm_p50": m(&a), "fk_vs_slam_deg_p50": m(&b)})
     }
 }
