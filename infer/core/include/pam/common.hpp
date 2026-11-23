@@ -51,4 +51,26 @@ inline const char* dtype_name(DType t) {
 enum class Level { Info, Warn, Error };
 void log(Level, const char* fmt, ...);
 
+// 프레임 측정(API.md §0-4): 직접 커널은 launch() 를 부르고, Tensor upload/download 는 h2d/d2h 를 자동으로 셈
+struct ProfResult {
+  int launches;
+  long long h2d, d2h;
+  float gpu_ms, wall_ms;
+};
+class Prof {
+ public:
+  void launch(int n = 1);
+  void h2d(size_t b);
+  void d2h(size_t b);
+  void begin(cudaStream_t s);
+  ProfResult end(cudaStream_t s);  // 스트림을 기다림
+
+ private:
+  int launches_ = 0;
+  long long h2d_ = 0, d2h_ = 0;
+  cudaEvent_t e0_ = nullptr, e1_ = nullptr;
+  double t0_ = 0;
+};
+Prof& prof();  // 스레드마다 하나
+
 }  // namespace pam

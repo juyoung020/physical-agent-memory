@@ -20,6 +20,16 @@ typedef struct {
   uint8_t* mask;
 } pam_instance;
 
+typedef struct pam_frame pam_frame;
+pam_frame* pam_frame_jpeg(const uint8_t* jpg, size_t n, char* err, size_t errlen);
+int pam_frame_size(pam_frame*, int* w, int* h);
+void pam_frame_free(pam_frame*);
+typedef struct {
+  int launches;
+  long long h2d, d2h;
+  float gpu_ms, wall_ms;
+} pam_prof;
+
 pam_model* pam_open(const char* kind, const char* dir, const pam_opts* opts, char* err, size_t errlen);
 void pam_close(pam_model*);
 const char* pam_last_error(pam_model*);
@@ -31,6 +41,11 @@ int pam_segment(pam_model*, const uint8_t* rgb, int w, int h, int n_prompts, con
 void pam_free_masks(pam_instance*, int n);
 int pam_depth_mv(pam_model*, int n, const uint8_t* const* rgb, int w, int h, const float* K, const float* T_wc, float* out_depth,
                  float* out_conf);
+int pam_segment_frame(pam_model*, pam_frame*, int n_prompts, const char* const* prompts, float thr, int track, pam_instance** out,
+                      int* n_out);
+int pam_embed_boxes(pam_model*, pam_frame*, int n, const int* boxes_xyxy, int use_masks, float* out, int dim);
+int pam_depth_frames(pam_model*, int n, pam_frame* const* frames, const float* K, const float* T_wc, float* out_depth, float* out_conf);
+int pam_last_prof(pam_model*, pam_prof* out);
 typedef struct {
   int nv, nf;
   float* verts;     /* [nv*3] 물체 틀 */

@@ -1,4 +1,4 @@
-# pam-infer core — 고정 API (v1.1, 2026-11-24)
+# pam-infer core — 고정 API (v1.2, 2026-11-24)
 
 PAM 의 신경망 추론 바탕. 모델(PE-Core · DINOv3 · SAM 3 · DA3 여러 시점)은 safetensors 를 직접 읽어 TensorRT 네트워크 정의 API(FP16)
 또는 직접 짠 CUDA 커널로 돈다. 언어는 C++17 · CUDA 12.8(sm_120), TensorRT 10.16. 파이썬 없음.
@@ -17,6 +17,16 @@ infer/
 빌드: `cmake -S infer -B infer/build -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc -DCMAKE_BUILD_TYPE=Release && cmake --build infer/build -j`.
 산출물은 `infer/build/` 하나. Rust 는 `pam-infer-sys/build.rs` 가 이 빌드를 부르고 정적 라이브러리를 링크한다.
 
+## 0. 성능 규칙(모든 모델 · 파이프라인)
+
+1. **직접 구현이 기본**: 핵심 연산은 손으로 짠 퓨즈드 CUDA 커널(전처리+정규화, QKV+RoPE, flash 식 주의, MLP+GELU, LayerNorm+잔차).
+   TensorRT(§4)는 같은 블록을 직접 커널과 벤치해 더 빠를 때만 쓰고, 그 비교표를 모델 폴더 `BENCH.md` 에 남긴다.
+2. **복사 없음**: 프레임은 JPEG 바이트를 핀드 메모리로 한 번 올려 nvJPEG 로 푼 장치 버퍼(`pam_frame`, §7)를 모든 모델이 그대로 읽는다.
+   모델 사이 결과(마스크 · 특징 · 깊이)도 장치에 머문다. 호스트로는 작은 결과(상자 · 점수 · 자세 · 지도 변경분)만 한 번 내린다.
+3. **호출 최소**: 프레임당 일을 CUDA 그래프로 잡는다(`pam::Graph`), 커널 수는 퓨전으로 줄이고, 동기화는 프레임 끝 한 번,
+   모델마다 스트림 + 이벤트로 겹친다. 메모리는 시작할 때 풀로 잡고(`pam::reserve`) 프레임 중 cudaMalloc 은 없다(풀 안 cudaMallocAsync 만).
+4. **측정**: `pam::Prof`(§1) 로 프레임당 커널 launch 수 · H2D/D2H 바이트 · GPU 시간(이벤트) · 벽시계를 내고, 바꿀 때마다 전 · 후를 표로.
+
 ## 1. 공통 (`pam/common.hpp`)
 
 | 이름 | 뜻 |
@@ -25,6 +35,7 @@ infer/
 | `PAM_CUDA(call)` | CUDA 호출 검사 |
 | `enum class DType { F32, F16, BF16, I64, I32, U8 }`, `dtype_size(DType)` | |
 | `pam::log(level, fmt, ...)` | stderr 한 줄(`[pam-infer] …`) |
+| `pam::Prof` | 프레임 측정: `prof().launch(n)`(직접 커널이 부를 때 셈), `h2d(bytes)` · `d2h(bytes)`(Tensor upload/download 가 자동으로 셈), `begin(stream)` · `end(stream) -> {launches, h2d, d2h, gpu_ms, wall_ms}` |
 
 ## 2. 텐서 (`pam/tensor.hpp`)
 
@@ -41,6 +52,9 @@ class Tensor {                      // GPU 버퍼(소유) 또는 빌린 보기
 class Stream {                      // cudaStream_t 감싸개(비차단 스트림). 모델마다 하나씩 써서 겹쳐 돎
  public: Stream(); cudaStream_t get(); void sync(); };
 void set_memory_limit(size_t bytes);  // 프로세스 메모리 풀 상한(cudaMemPoolAttrReleaseThreshold + 할당 거절). 기본 4 GB
+void reserve(size_t bytes, Stream&);  // 시작할 때 풀을 미리 채움(이후 cudaMallocAsync 는 OS 할당 없이 풀에서)
+class Graph {                         // 프레임 일을 CUDA 그래프로: 처음엔 잡고, 이후엔 같은 모양이면 띄우기만
+ public: template <class F> void run(const std::string& key, Stream&, F&& work); };
 ```
 
 ## 3. safetensors (`pam/safetensors.hpp`)
@@ -116,6 +130,20 @@ plan 캐시 열쇠 = 가중치 파일 크기 · 수정 시각 + 네트워크 서
 `compare(name, Tensor, ref, atol, rtol) -> {max_abs, cos}` 로 층별 값을 견준다. 기준 파일 · 만든 스크립트는 저장소에 두지 않는다.
 
 ## 7. C ABI (`pam/pam_infer.h`) — Rust 경계
+
+```c
+// 프레임(장치에 머무는 사진): JPEG 을 핀드 메모리로 한 번 올려 nvJPEG 로 풂. 모든 모델의 *_frame 함수가 같은 버퍼를 읽음
+typedef struct pam_frame pam_frame;
+pam_frame* pam_frame_jpeg(const uint8_t* jpg, size_t n, char* err, size_t errlen);   // 디코드 끝날 때까지 기다리지 않음(이벤트로 이어짐)
+int pam_frame_size(pam_frame*, int* w, int* h);
+void pam_frame_free(pam_frame*);
+int pam_segment_frame(pam_model*, pam_frame*, int n_prompts, const char* const* prompts, float thr, int track, pam_instance** out, int* n_out);
+// 상자 여럿(+ 선택 마스크, 프레임 크기 장치 u8 인스턴스 번호 지도 = pam_segment_frame 이 남긴 것)을 잘라 벡터로
+int pam_embed_boxes(pam_model*, pam_frame*, int n, const int* boxes_xyxy, int use_masks, float* out, int dim);
+int pam_depth_frames(pam_model*, int n, pam_frame* const* frames, const float* K, const float* T_wc, float* out_depth, float* out_conf);
+typedef struct { int launches; long long h2d, d2h; float gpu_ms, wall_ms; } pam_prof;
+int pam_last_prof(pam_model*, pam_prof* out);    // 마지막 호출의 측정
+```
 
 ```c
 typedef struct pam_model pam_model;

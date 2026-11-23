@@ -68,5 +68,43 @@ class Tensor {
 // 프로세스 GPU 메모리 풀 상한(바이트). 기본 4 GB. 넘으면 Tensor::empty 가 Error
 void set_memory_limit(size_t bytes);
 size_t memory_in_use();
+// 시작할 때 풀을 미리 채움(이후 cudaMallocAsync 는 OS 할당 없이 풀에서). 풀은 해제 문턱을 무한으로 둬 돌려주지 않음
+void reserve(size_t bytes, Stream&);
+
+// 프레임 일을 CUDA 그래프로: key 가 같으면 처음 잡은 그래프를 띄우기만(모양 · 주소가 같아야 함)
+class Graph {
+ public:
+  ~Graph();
+  template <class F>
+  void run(const std::string& key, Stream& s, F&& work) {
+    if (exec_ && key == key_) {
+      PAM_CUDA(cudaGraphLaunch(exec_, s.get()));
+      return;
+    }
+    if (key != seen_) {  // 처음 보는 모양: 한 번 그냥 돌려 데움(TensorRT · cuBLAS 초기화는 잡지 않음)
+      seen_ = key;
+      work();
+      return;
+    }
+    capture(s, work);
+    key_ = key;
+    PAM_CUDA(cudaGraphLaunch(exec_, s.get()));
+  }
+
+ private:
+  template <class F>
+  void capture(Stream& s, F& work) {
+    reset();
+    cudaGraph_t g;
+    PAM_CUDA(cudaStreamBeginCapture(s.get(), cudaStreamCaptureModeThreadLocal));
+    work();
+    PAM_CUDA(cudaStreamEndCapture(s.get(), &g));
+    PAM_CUDA(cudaGraphInstantiate(&exec_, g, 0));
+    cudaGraphDestroy(g);
+  }
+  void reset();
+  cudaGraphExec_t exec_ = nullptr;
+  std::string key_, seen_;
+};
 
 }  // namespace pam

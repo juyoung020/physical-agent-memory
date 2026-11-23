@@ -2,12 +2,28 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <vector>
 
 #include "pam/registry.hpp"
 
 struct pam_model {
   std::unique_ptr<pam::Model> m;
   std::string err;
+  bool warned = false;
+};
+struct pam_frame {
+  std::unique_ptr<pam::Frame> f;
+  std::vector<uint8_t> host;  // 호스트로 내린 사본(장치 경로가 없는 모델에만, 한 번)
+  const uint8_t* host_rgb() {
+    if (host.empty()) {
+      host.resize(size_t(f->w) * f->h * 3);
+      pam::Stream s;
+      f->wait_on(s.get());
+      f->rgb.download(host.data(), s);
+      s.sync();
+    }
+    return host.data();
+  }
 };
 
 namespace pam {
@@ -51,6 +67,77 @@ pam_model* pam_open(const char* kind, const char* dir, const pam_opts* o, char* 
   }
 }
 void pam_close(pam_model* m) { delete m; }
+pam_frame* pam_frame_jpeg(const uint8_t* jpg, size_t n, char* err, size_t errlen) {
+  try {
+    auto* f = new pam_frame;
+    f->f = pam::frame_from_jpeg(jpg, n);
+    return f;
+  } catch (const std::exception& e) {
+    if (err && errlen) {
+      strncpy(err, e.what(), errlen - 1);
+      err[errlen - 1] = 0;
+    }
+    return nullptr;
+  }
+}
+int pam_frame_size(pam_frame* f, int* w, int* h) {
+  if (!f) return -1;
+  *w = f->f->w;
+  *h = f->f->h;
+  return 0;
+}
+void pam_frame_free(pam_frame* f) { delete f; }
+static void warn_once(pam_model* m, const char* what) {
+  if (!m->warned) pam::log(pam::Level::Warn, "%s: no device-frame path in this model, copying the frame to the host", what);
+  m->warned = true;
+}
+int pam_segment_frame(pam_model* m, pam_frame* f, int np, const char* const* p, float thr, int track, pam_instance** out, int* n_out) {
+  return guard(m, [&] {
+    int r = m->m->segment_frame(*f->f, np, p, thr, track, out, n_out);
+    if (r != -3) return r;
+    warn_once(m, "segment");
+    return m->m->segment(f->host_rgb(), f->f->w, f->f->h, np, p, thr, track, out, n_out);
+  });
+}
+int pam_embed_boxes(pam_model* m, pam_frame* f, int n, const int* b, int use_masks, float* out, int dim) {
+  return guard(m, [&] {
+    int r = m->m->embed_boxes(*f->f, n, b, use_masks, out, dim);
+    if (r != -3) return r;
+    warn_once(m, "embed_boxes");
+    // 대신: 상자마다 호스트에서 잘라 embed_images
+    const uint8_t* rgb = f->host_rgb();
+    std::vector<std::vector<uint8_t>> crops(n);
+    std::vector<const uint8_t*> ptr(n);
+    std::vector<int> ws(n), hs(n);
+    for (int i = 0; i < n; ++i) {
+      const int x0 = b[4 * i], y0 = b[4 * i + 1], x1 = b[4 * i + 2], y1 = b[4 * i + 3];
+      ws[i] = x1 - x0;
+      hs[i] = y1 - y0;
+      crops[i].resize(size_t(ws[i]) * hs[i] * 3);
+      for (int y = y0; y < y1; ++y) memcpy(&crops[i][size_t(y - y0) * ws[i] * 3], rgb + (size_t(y) * f->f->w + x0) * 3, size_t(ws[i]) * 3);
+      ptr[i] = crops[i].data();
+    }
+    return m->m->embed_images(n, ptr.data(), ws.data(), hs.data(), out, dim);
+  });
+}
+int pam_depth_frames(pam_model* m, int n, pam_frame* const* fs, const float* K, const float* T, float* d, float* c) {
+  return guard(m, [&] {
+    std::vector<pam::Frame*> v(n);
+    for (int i = 0; i < n; ++i) v[i] = fs[i]->f.get();
+    int r = m->m->depth_frames(n, v.data(), K, T, d, c);
+    if (r != -3) return r;
+    warn_once(m, "depth");
+    std::vector<const uint8_t*> p(n);
+    for (int i = 0; i < n; ++i) p[i] = fs[i]->host_rgb();
+    return m->m->depth_mv(n, p.data(), fs[0]->f->w, fs[0]->f->h, K, T, d, c);
+  });
+}
+int pam_last_prof(pam_model* m, pam_prof* o) {
+  if (!m || !o) return -1;
+  auto& r = m->m->last_prof;
+  *o = pam_prof{r.launches, r.h2d, r.d2h, r.gpu_ms, r.wall_ms};
+  return 0;
+}
 const char* pam_last_error(pam_model* m) { return m ? m->err.c_str() : "null model"; }
 int pam_dim(pam_model* m) {
   return guard(m, [&] { return m->m->dim(); });

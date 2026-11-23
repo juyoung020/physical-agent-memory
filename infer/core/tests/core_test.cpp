@@ -5,6 +5,7 @@
 #include <fstream>
 #include <random>
 
+#include "pam/frame.hpp"
 #include "pam/kernels.cuh"
 #include "pam/parity.hpp"
 #include "pam/trt.hpp"
@@ -147,6 +148,23 @@ int main() {
     Diff d = compare(got, ref);
     printf("kernels: rope+attention_ref max|d| %.2e cos %.7f\n", d.max_abs, d.cos);
     PAM_CHECK(d.max_abs < 1e-3, "kernel mismatch");
+  }
+  // 프레임: JPEG(있으면) → 장치 RGB, 측정
+  {
+    const char* jp = "/home/juyoung/skillarm/vla/data/real_demo/eraser_1123/ep_000003/rgb_0080.jpg";
+    std::ifstream f(jp, std::ios::binary);
+    if (f) {
+      std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), {});
+      Stream s;
+      prof().begin(s.get());
+      auto fr = frame_from_jpeg(b.data(), b.size());
+      fr->wait_on(s.get());
+      std::vector<uint8_t> px(3);
+      Tensor one = Tensor::view(static_cast<uint8_t*>(fr->rgb.data()) + (size_t(240) * fr->w + 320) * 3, Shape{3}, DType::U8);
+      one.download(px.data(), s);
+      auto r = prof().end(s.get());
+      printf("frame: %dx%d jpeg %zu B, center rgb %d %d %d, h2d %lld d2h %lld, gpu %.2f ms wall %.2f ms\n", fr->w, fr->h, b.size(), px[0], px[1], px[2], r.h2d, r.d2h, r.gpu_ms, r.wall_ms);
+    }
   }
   printf("core_test: all ok, GPU memory in use %zu bytes\n", memory_in_use());
   return 0;
