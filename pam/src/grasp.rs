@@ -34,6 +34,9 @@ pub struct Rel {
     pub closing_axis: [f64; 3],
     pub width: f64,
     pub open: f64,
+    /// 집게 기준점(gripperframe, 고정 턱 끝)을 둘 자리(지금 집게 틀): 두 접촉점 가운데에서 닫는 축(z) 으로 폭의 절반만큼 고정 턱 쪽.
+    /// 집게 기준점은 고정 턱이라 물체 가운데가 아니라 이 자리로 가야 두 턱 가운데에 물체가 옴(검증: 차이 z 18 mm ≈ 폭/2)
+    pub tcp_target: [f64; 3],
     pub source: &'static str,
     pub age_ms: f64,
     pub conf: f64,
@@ -86,7 +89,11 @@ fn rel_of(id: u32, name: &str, g_now: &Pose, obj_w: &Pose, g: Option<&memory::ge
         }
         None => ([[0.0; 3]; 2], [0.0; 3], [0.0; 3], 0.0, 0.0),
     };
-    Rel { id, name: name.to_string(), frame: "gripper", t_go: tm, contacts, approach, closing_axis: closing, width, open, source, age_ms: age_ms.round(), conf: r3(conf) }
+    // 기준점 자리: 접촉점 가운데 − 닫는 축 · 폭/2 (닫는 축은 고정 턱 → 움직이는 턱 방향으로 맞춤: 집게 틀 +z 와 같은 쪽)
+    let mid = [(contacts[0][0] + contacts[1][0]) / 2.0, (contacts[0][1] + contacts[1][1]) / 2.0, (contacts[0][2] + contacts[1][2]) / 2.0];
+    let ax = if closing[2] < 0.0 { [-closing[0], -closing[1], -closing[2]] } else { closing };
+    let tcp_target = [r3(mid[0] - ax[0] * width / 2.0), r3(mid[1] - ax[1] * width / 2.0), r3(mid[2] - ax[2] * width / 2.0)];
+    Rel { id, name: name.to_string(), frame: "gripper", t_go: tm, contacts, approach, closing_axis: closing, width, open, tcp_target, source, age_ms: age_ms.round(), conf: r3(conf) }
 }
 
 /// 장면마다: 기억의 굳은 물체 모두를 지금 집게 틀로. 최근(1 s 안) live 측정이 있으면 그것, 아니면 기억
@@ -299,7 +306,7 @@ impl GraspEval {
             }
             let g = mem.robot.tcp(&kin::rec_to_rad(&x.q));
             let a = mul(&inv(&g), &g_grasp);
-            let mid = [(r.contacts[0][0] + r.contacts[1][0]) / 2.0, (r.contacts[0][1] + r.contacts[1][1]) / 2.0, (r.contacts[0][2] + r.contacts[1][2]) / 2.0];
+            let mid = r.tcp_target;
             // 위치: 위에서 본 오차(접근 축 x 를 뺀 y · z 면) — 집는 높이는 사람 데모마다 달라 따로 보지 않음
             let d = kin::sub(mid, a.p);
             let e = self.dsum.entry(r.source).or_insert(([0.0; 3], 0));

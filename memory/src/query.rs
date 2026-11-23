@@ -56,6 +56,10 @@ fn size_fit(name: &str, size: &[f64; 3]) -> f32 {
     let r = |a: f64, b: f64| (a.max(1e-3) / b.max(1e-3)).max(b.max(1e-3) / a.max(1e-3));
     if r(size[0], *l) > 1.8 || r(size[1], *w) > 1.8 { 0.3 } else { 1.0 }
 }
+/// 두 낱말이 같은 물건을 부르나(같거나 vocab/synonyms.txt 의 한 묶음)
+pub fn same_word(a: &str, b: &str) -> bool {
+    a == b || synonym(a, b)
+}
 fn synonym(a: &str, b: &str) -> bool {
     SYNONYMS.read().unwrap().iter().any(|g| g.iter().any(|w| w == a) && g.iter().any(|w| w == b))
 }

@@ -537,6 +537,26 @@ fn run(a: Args, sh: Arc<Shared>) {
         let (bind, port) = s.rsplit_once(':').expect("--serve 주소:포트");
         let pam_extra = srv::extra(server_handler(app.clone(), live.clone(), text.clone(), qv.clone(), a.lag, sh.sam3.clone()));
         // LLM 에이전트(agent 크레이트): 채팅 끝점(/api/chat …)을 먼저, 나머지는 PAM 끝점으로. 기억은 짧게 빌려 줌
+        // 에이전트 '닮은 물체 가리기': 지금(가장 새 키 사진) 보이는 같은 이름 검출(자리 · 크기 · 이어 붙은 기억 번호). 실시간 입력의 것만 건다
+        if a.live {
+            let ah = app.clone();
+            agent::world::set_live_hook(Box::new(move |name: &str| {
+                let n = name.trim().to_lowercase();
+                let g = ah.lock().unwrap();
+                let Some(l) = g.last.as_ref() else { return vec![] };
+                l.dets
+                    .iter()
+                    .filter(|d| d.kept)
+                    .filter_map(|d| {
+                        let o = d.id.and_then(|id| g.mem.objects.iter().find(|o| o.id == id));
+                        let dn = o.map(|o| o.display_name().to_lowercase()).or_else(|| d.label.clone())?;
+                        memory::query::same_word(&dn, &n).then(|| {
+                            json!({"pos_m": d.ctr, "size_m": d.size, "dino_cos": Value::Null, "mem_id": d.id, "name": dn, "t": l.t})
+                        })
+                    })
+                    .collect()
+            }));
+        }
         let extra = match agent_for(&app, text.clone(), &qv, &a.mem) {
             Some(ag) => agent::http::extra(ag, Some(pam_extra)),
             None => pam_extra,
@@ -1104,13 +1124,6 @@ fn server_handler(
                         let pts: Vec<Value> = robot.body_points(&q).into_iter().map(|(n, p)| json!({"name": n, "p": [r3(p[0]), r3(p[1]), r3(p[2])]})).collect();
                         let cam = robot.camera(&q);
                         let tcp = robot.tcp(&q);
-                        // 카메라 시점: 지금 보이는 사진을 찍은 때(사진 시각 − 지연)의 카메라(사진 겹치기와 맞게)
-                        let cam_photo = live
-                            .as_ref()
-                            .and_then(|l| l.frame.lock().unwrap().as_ref().map(|f| f.0))
-                            .and_then(|tf| live.as_ref().and_then(|l| l.state_at(tf - lag)))
-                            .map(|t| robot.camera(&kin::ticks_to_rad(&t)))
-                            .unwrap_or(cam);
                         // 카메라 시점: 지금 보이는 사진을 찍은 때(사진 시각 − 지연)의 카메라(사진 겹치기와 맞게)
                         let cam_photo = live
                             .as_ref()
