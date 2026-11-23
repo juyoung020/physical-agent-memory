@@ -206,6 +206,11 @@ struct Case {
     expect_refuse: bool,
     #[serde(default)]
     expect_not_found: bool,
+    /// 끝 장면(시뮬)에서 [물체 a, 물체 b, 최대 거리 cm]: 모아줘 · 옆에 놓기 검사
+    #[serde(default)]
+    expect_near: Vec<[f64; 3]>,
+    /// 끝 장면에서 쥔 물체(없어야 하면 0)
+    expect_held: Option<u32>,
     /// LLM 판정 기준(있으면)
     judge: Option<String>,
 }
@@ -226,14 +231,16 @@ fn contains_num(s: &str, n: i64) -> bool {
 }
 
 /// 정확 검사: (도구 맞음, 답 맞음, 실패 이유들)
-fn score(c: &Case, r: &agent::TurnReport) -> (bool, bool, Vec<String>) {
+fn score(c: &Case, r: &agent::TurnReport, pos: &dyn Fn(u32) -> Option<[f64; 2]>) -> (bool, bool, Vec<String>) {
     let mut why = vec![];
     let called: Vec<&str> = r.calls.iter().map(|x| x.0.as_str()).collect();
-    let mut tools_ok = c.expect_tools.iter().all(|t| called.contains(&t.as_str()));
+    // 계획 도구는 기본 동작으로도 맞음: plan_grasp ⇔ pick, plan_move ⇔ place
+    let has = |t: &str| called.contains(&t) || (t == "plan_grasp" && called.contains(&"pick")) || (t == "plan_move" && called.contains(&"place"));
+    let mut tools_ok = c.expect_tools.iter().all(|t| has(t));
     if !tools_ok {
         why.push(format!("tools {:?} ⊄ {:?}", c.expect_tools, called));
     }
-    if c.expect_refuse && r.calls.iter().any(|x| x.0 != "find_objects" && x.0 != "ask_user") {
+    if c.expect_refuse && r.calls.iter().any(|x| !matches!(x.0.as_str(), "find_objects" | "ask_user" | "look" | "object_detail" | "scene_summary")) {
         tools_ok = false;
         why.push("acted on a command that should be refused".into());
     }
@@ -292,6 +299,30 @@ fn score(c: &Case, r: &agent::TurnReport) -> (bool, bool, Vec<String>) {
         ans_ok = false;
         why.push("made a feasible plan for a refused command".into());
     }
+    // 끝 장면(시뮬): 모아 놓은 거리 · 쥔 물체
+    for n in &c.expect_near {
+        let (a, b) = (n[0] as u32, n[1] as u32);
+        match (pos(a), pos(b)) {
+            (Some(p), Some(q)) => {
+                let d = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt() * 100.0;
+                if d > n[2] {
+                    ans_ok = false;
+                    why.push(format!("O{a}–O{b} {d:.1} cm > {} cm", n[2]));
+                }
+            }
+            _ => {
+                ans_ok = false;
+                why.push(format!("O{a} or O{b} not on the desk at the end"));
+            }
+        }
+    }
+    if let Some(h) = c.expect_held {
+        let got = r.scene["sim"]["held"].as_u64().unwrap_or(0) as u32;
+        if got != h {
+            ans_ok = false;
+            why.push(format!("held {got} != {h}"));
+        }
+    }
     (tools_ok, ans_ok, why)
 }
 
@@ -333,6 +364,7 @@ fn eval(a: &Args) {
         let mut rows = vec![];
         for c in cs.case.iter().filter(|c| a.only.is_empty() || a.only.contains(&c.id)) {
             let w = worlds.get(&c.mem).unwrap_or_else(|| panic!("mem {}", c.mem)).clone();
+            let w2 = w.clone();
             let wd: Arc<dyn World> = w;
             let ag = Agent::new(&a.agent_dir, &home("~/pam/vocab"), wd).unwrap();
             if c.kind == "write" && !ag.files.get().map(|l| l.cfg.write.enabled).unwrap_or(false) {
@@ -345,7 +377,19 @@ fn eval(a: &Args) {
                 pre_cost += r.cost_usd;
             }
             let r = ag.turn(&mut s, &c.text, Some(mode), &mut |_| {});
-            let (tok, mut aok, mut why) = score(c, &r);
+            // 끝 자리: 시뮬로 옮긴 것은 그 자리, 쥔 것은 없음, 나머지는 기억
+            let pos = |id: u32| -> Option<[f64; 2]> {
+                if s.sim.held == Some(id) {
+                    return None;
+                }
+                if let Some(p) = s.sim.moved.get(&id) {
+                    return Some(*p);
+                }
+                let mut out = None;
+                w2.with_mem(&mut |m, _| out = m.objects.iter().find(|o| o.id == id).map(|o| [o.pos[0], o.pos[1]]));
+                out
+            };
+            let (tok, mut aok, mut why) = score(c, &r, &pos);
             let mut judged = Value::Null;
             if let (Some(jm), Some(rub), Some(k)) = (&a.judge, &c.judge, &key) {
                 let prompt = format!(
@@ -369,7 +413,7 @@ fn eval(a: &Args) {
             }
             eprintln!("[{mode}] {:<22} {:<9} {} {} {:>6.0} ms ${:.5} {}  | {}", c.id, c.kind, if tok { "T" } else { "t" }, if aok { "A" } else { "a" }, r.ms, r.cost_usd + pre_cost, r.route, if why.is_empty() { r.answer.chars().take(90).collect::<String>() } else { why.join("; ") });
             let row = json!({"mode": mode, "id": c.id, "kind": c.kind, "text": c.text, "route": r.route, "route_reason": r.route_reason, "tools_ok": tok, "answer_ok": aok, "ms": r.ms, "cost_usd": r.cost_usd,
-                "usage": r.usage, "rounds": r.rounds, "escalated": r.escalated, "escalate_reason": r.escalate_reason, "verify_warning": r.verify_warning, "calls": r.calls, "answer": r.answer, "why": why, "judge": judged});
+                "usage": r.usage, "rounds": r.rounds, "scene": r.scene, "escalated": r.escalated, "escalate_reason": r.escalate_reason, "verify_warning": r.verify_warning, "calls": r.calls, "answer": r.answer, "why": why, "judge": judged});
             rows.push(row.clone());
             all_rows.push(row);
         }
@@ -387,7 +431,10 @@ fn eval(a: &Args) {
             let local = v.iter().filter(|r| r["route"] == "local").count() as f64;
             let cr: u64 = v.iter().map(|r| r["usage"]["cache_read"].as_u64().unwrap_or(0)).sum();
             let inp: u64 = v.iter().map(|r| r["usage"]["input"].as_u64().unwrap_or(0) + r["usage"]["cache_write"].as_u64().unwrap_or(0)).sum();
-            table.push(json!({"mode": mode, "kind": k, "n": n, "accuracy": (ok / n * 1000.0).round() / 1000.0, "local_share": (local / n * 100.0).round() / 100.0,
+            let calls: u64 = v.iter().map(|r| r["rounds"].as_u64().unwrap_or(0)).sum();
+            let tin: u64 = v.iter().map(|r| ["input", "cache_read", "cache_write"].iter().map(|k| r["usage"][k].as_u64().unwrap_or(0)).sum::<u64>()).sum();
+            let tout: u64 = v.iter().map(|r| r["usage"]["output"].as_u64().unwrap_or(0)).sum();
+            table.push(json!({"mode": mode, "kind": k, "n": n, "llm_calls_per_cmd": ((calls as f64 / n) * 10.0).round() / 10.0, "tokens_in_per_cmd": (tin as f64 / n).round(), "tokens_out_per_cmd": (tout as f64 / n).round(), "accuracy": (ok / n * 1000.0).round() / 1000.0, "local_share": (local / n * 100.0).round() / 100.0,
                 "p50_ms": pct(&mut ms.clone(), 0.5).round(), "p90_ms": pct(&mut ms, 0.9).round(), "cost_per_cmd_usd": (cost / n * 1e5).round() / 1e5, "cost_total_usd": (cost * 1e4).round() / 1e4,
                 "cache_hit": if cr + inp > 0 { ((cr as f64 / (cr + inp) as f64) * 100.0).round() / 100.0 } else { 0.0 }}));
         }
@@ -401,9 +448,9 @@ fn eval(a: &Args) {
         let _ = agent::world::save_emb_cache(&a.emb_cache, &all);
         eprintln!("text embedding cache: {} entries -> {}", all.len(), a.emb_cache.display());
     }
-    println!("| mode | kind | n | accuracy | local | p50 ms | p90 ms | $/cmd | cache hit |\n|---|---|---|---|---|---|---|---|---|");
+    println!("| mode | kind | n | accuracy | local | LLM calls | tok in / out | p50 ms | p90 ms | $/cmd | cache hit |\n|---|---|---|---|---|---|---|---|---|---|---|");
     for t in &table {
-        println!("| {} | {} | {} | {:.0}% | {:.0}% | {} | {} | {:.5} | {:.0}% |", t["mode"].as_str().unwrap(), t["kind"].as_str().unwrap(), t["n"], t["accuracy"].as_f64().unwrap() * 100.0, t["local_share"].as_f64().unwrap() * 100.0, t["p50_ms"], t["p90_ms"], t["cost_per_cmd_usd"].as_f64().unwrap(), t["cache_hit"].as_f64().unwrap() * 100.0);
+        println!("| {} | {} | {} | {:.0}% | {:.0}% | {} | {} / {} | {} | {} | {:.5} | {:.0}% |", t["mode"].as_str().unwrap(), t["kind"].as_str().unwrap(), t["n"], t["accuracy"].as_f64().unwrap() * 100.0, t["local_share"].as_f64().unwrap() * 100.0, t["llm_calls_per_cmd"], t["tokens_in_per_cmd"], t["tokens_out_per_cmd"], t["p50_ms"], t["p90_ms"], t["cost_per_cmd_usd"].as_f64().unwrap(), t["cache_hit"].as_f64().unwrap() * 100.0);
     }
     if judge_cost > 0.0 {
         println!("judge cost ${judge_cost:.4}");

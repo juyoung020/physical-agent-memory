@@ -10,6 +10,7 @@ pub mod config;
 pub mod http;
 pub mod llm;
 pub mod plan;
+pub mod prim;
 pub mod router;
 pub mod skill;
 pub mod state;
@@ -47,6 +48,8 @@ pub struct TurnReport {
     pub escalate_reason: Option<String>,
     /// 확인이 두 번 맞지 않은 답(답은 냄)
     pub verify_warning: Option<String>,
+    /// 명령 끝의 시뮬 장면(쥔 물체 · 옮긴 자리 · 실행한 기본 동작)
+    pub scene: Value,
     pub asked: Option<String>,
     pub plans: Vec<Value>,
     pub error: Option<String>,
@@ -141,6 +144,7 @@ impl Agent {
                     rep.route = "local".into();
                     rep.intent = lo.intent;
                     rep.answer = lo.answer;
+                    rep.scene = json!({"sim": s.sim.summary(), "steps": s.sim.log.iter().map(|(t, c)| format!("{t}:{c}")).collect::<Vec<_>>()});
                     rep.ms = t0.elapsed().as_secs_f64() * 1e3;
                     emit(json!({"type": "done", "route": "local", "intent": rep.intent, "ms": rep.ms.round(), "cost_usd": 0.0}));
                     return rep;
@@ -155,6 +159,7 @@ impl Agent {
             rep.route = "unparsed".into();
             rep.intent = "unparsed".into();
             rep.answer = a.into();
+            rep.scene = json!({"sim": s.sim.summary(), "steps": s.sim.log.iter().map(|(t, c)| format!("{t}:{c}")).collect::<Vec<_>>()});
             rep.ms = t0.elapsed().as_secs_f64() * 1e3;
             emit(json!({"type": "done", "route": "local", "intent": "unparsed", "ms": rep.ms.round(), "cost_usd": 0.0}));
             return rep;
@@ -206,6 +211,7 @@ impl Agent {
         if rep.asked.is_none() && rep.error.is_none() {
             s.goal = Some(text.chars().take(80).collect());
         }
+        rep.scene = json!({"sim": s.sim.summary(), "steps": s.sim.log.iter().map(|(t, c)| format!("{t}:{c}")).collect::<Vec<_>>()});
         rep.ms = t0.elapsed().as_secs_f64() * 1e3;
         emit(json!({"type": "done", "route": rep.route, "ms": rep.ms.round(), "cost_usd": (rep.cost_usd * 1e5).round() / 1e5, "usage": rep.usage, "escalated": rep.escalated}));
         rep

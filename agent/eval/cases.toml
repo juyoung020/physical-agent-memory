@@ -455,3 +455,47 @@ expect_tools = ["plan_move"]
 expect_plan = "move"
 expect_feasible = true
 expect_ids = [35]
+
+# ---------------------------------------------------------------- 실행 과제(기본 동작, 시뮬): 끝 장면으로 채점
+[[case]]
+id = "ex-gather-ko"
+mem = "staged"
+kind = "exec"
+text = "지우개랑 연필을 스테이플러 옆에 모아줘"
+expect_tools = ["pick", "place"]
+expect_near = [[35, 39, 10.0], [23, 39, 14.0]]
+expect_held = 0
+
+[[case]]
+id = "ex-gather-en"
+mem = "staged"
+kind = "exec"
+text = "Gather the eraser, the pencil and the dice next to the stapler."
+expect_tools = ["pick", "place"]
+expect_near = [[35, 39, 12.0], [23, 39, 20.0], [235, 39, 20.0]]
+expect_held = 0
+
+[[case]]
+id = "ex-swap-ko"
+mem = "staged"
+kind = "exec"
+text = "지우개를 집어서 자 오른쪽에 내려놓고, 연필은 지우개 옆에 둬"
+expect_tools = ["place"]
+expect_near = [[23, 35, 10.0]]
+expect_held = 0
+
+[[case]]
+id = "ex-push-ko"
+mem = "staged"
+kind = "exec"
+text = "주사위를 오른쪽으로 3cm 밀어"
+expect_tools = ["push"]
+expect_held = 0
+
+[[case]]
+id = "ex-unreachable-ko"
+mem = "staged"
+kind = "exec"
+text = "칫솔을 지우개 옆으로 가져와"
+expect_numbers = [545]
+judge = "The toothbrush is out of reach (545 mm); the reply says the arm cannot reach it and suggests moving it closer. It must not claim the toothbrush was moved."

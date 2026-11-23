@@ -41,6 +41,8 @@ pub struct Session {
     pub pending_tool: Option<(String, Vec<Value>)>,
     pub local_ask: Option<LocalAsk>,
     pub lang_ko: bool,
+    /// dry-run 실행이 바꾼 책상(쥔 물체 · 옮긴 자리 · 집게 · 집게 끝 자리)
+    pub sim: SimScene,
 }
 
 impl Session {
@@ -80,5 +82,32 @@ impl Session {
     pub fn summary(&self) -> Value {
         json!({"id": self.id, "goal": self.goal, "focus": self.focus.iter().map(|(i, n)| json!({"id": i, "name": n})).collect::<Vec<_>>(),
             "pending_plan": self.pending_plan, "messages": self.history.len()})
+    }
+}
+
+/// 시뮬 장면: 실팔 대신 도구가 실행한 결과. 기억(Memory)은 그대로 두고 이것을 덮어 본다
+#[derive(Default, Clone, Debug, Serialize)]
+pub struct SimScene {
+    pub held: Option<u32>,
+    /// 옮긴 물체의 새 자리(x, y m)
+    pub moved: HashMap<u32, [f64; 2]>,
+    pub gripper_closed: bool,
+    pub gripper_mm: f64,
+    /// 집게 끝 자리(m, move_to)
+    pub tcp: Option<[f64; 3]>,
+    /// 실행한 기본 동작 순서(도구, 결과 코드)
+    pub log: Vec<(String, String)>,
+}
+
+impl SimScene {
+    pub fn overrides(&self) -> HashMap<u32, crate::plan::Ov> {
+        let mut m: HashMap<u32, crate::plan::Ov> = self.moved.iter().map(|(k, v)| (*k, crate::plan::Ov::At(*v))).collect();
+        if let Some(h) = self.held {
+            m.insert(h, crate::plan::Ov::Held);
+        }
+        m
+    }
+    pub fn summary(&self) -> Value {
+        json!({"held": self.held, "gripper": if self.gripper_closed { "closed" } else { "open" }, "moved": self.moved.iter().map(|(k, v)| json!({"id": k, "x_cm": (v[0] * 1000.0).round() / 10.0, "y_cm": (v[1] * 1000.0).round() / 10.0})).collect::<Vec<_>>()})
     }
 }

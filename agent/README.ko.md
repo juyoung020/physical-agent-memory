@@ -26,14 +26,21 @@ PAM 의 LLM 에이전트 층. 사람이 휴대폰 뷰어에 명령을 쓰면 —
 
 | 도구 | 서버 쪽 계산 |
 |---|---|
-| `find_objects(query, graspable, max_grip_width_mm, state, near_object_id, within_cm, min_conf, limit)` | 글 일치 · 거르기 · 거리, `total` / `graspable_total` / `count_by_name`, 이름 투표 2 위로만 걸린 후보는 따로 |
+| `find_objects(query, graspable?, max_grip_width_mm?, state?, near_object_id?, near_name?, within_cm?, min_conf?, limit?)` | 글 일치 · 거르기 · 거리, `total` / `graspable_total` / `count_by_name`, `name_known`, 이름 투표 2 위로만 걸린 후보는 따로 |
 | `object_detail(id)` | 자리 · 크기 · 집게 폭 · 이름 후보 · 확신도 · 자주 있던 곳 |
-| `plan_grasp(id)` | 물체 폭 대 최대 개도 45 mm, 집기 · 집기 전 자리의 위에서 IK, 그다음 물리 계획기(요약 · 쓴 접근 방향, 닿지 않으면 거리와 얼마나 가까이), 실시간이면 집게 기준 잡기, 닮은 물체 가리기(기억 자리에서 5 cm 넘게 떨어진 같은 이름 검출은 크기가 맞고 DINOv3 재식별 ≥ 0.6 일 때만 같은 물체) → 판정 + 계획 번호 |
-| `plan_move(id, relation, ref_object_id, x_cm, y_cm)` | 관계 → 자리(기준 발자국 가장자리 + 물체 반폭 + 틈 15 mm, 막히면 밀기), 모든 물체와 발자국 틈, 집기 · 놓기 IK, 그다음 물리 계획기(집기 → 옮기기 → 놓기) → 판정 + 계획기 요약 + 단계 + 계획 번호 |
-| `write_text(text, size_mm, paper_id, pen_id)` | 기본 꺼짐(`[write] enabled`). 기억에서 연필 · 종이, 글이 종이에 맞는지, 그다음 쓰기 스킬 계획 API(`skillarm-write-server`, `PAM_WRITE_SKILL`, 기본 `http://127.0.0.1:7757/plan_write`) |
-| `execute_plan(plan_id)` | 계획을 `intents.jsonl` 에 `awaiting_confirmation` 으로 기록 |
+| `look(id? \| x_cm, y_cm, r_cm?)` | 그 영역의 지금 물체(시뮬 반영)와 확인 보기 자세 |
+| `pick(id, check_only)` | 폭 대 개도 45 mm, 위에서 IK, 물리 계획기(`twin_check`, 3 초 제한), 닮은 물체 가리기, `risk_real`(집게 기준 오차 11 mm 대 턱 여유) → 실행(시뮬)하면 쥠 |
+| `place(relation, ref_object_id?, x_cm?, y_cm?, id?, check_only)` | 관계(기준 발자국 가장자리 + 반폭 + 15 mm) 또는 점(막히면 6 cm 안 가장 가까운 빈 자리), 모든 발자국과 틈, IK, 물리 계획기(롤아웃 끝 자세가 오면 그것) → 놓음(시뮬), 사후 검증 놓인 자리 대 목표 ≤ 15 mm |
+| `push(id, direction \| angle_deg, dist_mm)` | 길 위 틈, 시작 · 끝 IK, 끝 자리 불확실 → 밀어 옮김(시뮬) |
+| `move_to(x_cm, y_cm, z_cm? \| named=home)` · `gripper(open \| close, width_mm?)` | IK · 집게 상태(쥔 채 열면 떨어뜨림) |
+| `write_text(text, size_mm, paper_id, pen_id)` | 기본 꺼짐(`[write] enabled`). 기억에서 연필 · 종이, 글이 종이에 맞는지, 그다음 쓰기 스킬 계획 API(`PAM_WRITE_SKILL`) |
 | `scene_summary(max_objects)` | 상태별 · 이름별 수, 집을 수 있는 수, 위쪽 물체 |
 | `ask_user(question, options)` | 차례를 끝냄. 답은 이 도구의 결과로 돌아옴 |
+
+기본 동작은 숫자와 결과 코드를 돌려준다: `ok` · `hand_full` · `hand_empty` · `too_wide` · `unreachable`(`reach_mm` · `move_closer_cm`) ·
+`collision` · `blocked_by` · `no_place` · `placed_off` · `dropped` · `needs_confirmation`, 또는 시간 초과 오류. 실행은 시뮬이다: 세션의 시뮬 장면
+(쥔 물체 · 옮긴 물체)이 바뀌고 뒤 도구가 그것을 본다. `[execute] enabled = true` 면 단계마다 `needs_confirmation` 카드에서 멈추고,
+사용자 확인을 기다린다. 로컬 라우터의 옮기기 · 집기 미리보기도 같은 검사를 쓴다.
 
 결과는 짧은 JSON, 단위는 이름에(`x_cm`, `grip_width_mm`). 좌표는 로봇 베이스(x 앞, y 왼쪽).
 왼쪽 · 오른쪽 · 앞 · 뒤는 로봇 받침에서 본 쪽(앞 = 로봇 쪽).

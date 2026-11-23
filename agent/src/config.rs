@@ -54,6 +54,8 @@ pub struct RobotCfg {
     pub look_alike_cm: f64,
     /// 닿지 않을 때 "이만큼 가까이" 안내의 기준 거리(로봇 받침에서 수평 mm)
     pub reach_hint_mm: f64,
+    /// 집게 기준 상대좌표 오차(실물 측정, mm): 위험 숫자에
+    pub grip_rel_err_mm: f64,
     /// 같은 물체로 볼 크기 비 상한(긴 변 · 짧은 변 각각, 1/x ~ x)
     pub size_ratio_max: f64,
     /// 같은 물체로 볼 DINOv3 코사인 하한

@@ -18,23 +18,32 @@ fn nul(t: &str) -> Value {
 pub fn defs(l: &Loaded) -> Vec<Value> {
     let d = |n: &str| l.tool_desc.get(n).cloned().unwrap_or_default();
     let obj = |props: Value, req: &[&str]| json!({"type": "object", "properties": props, "required": req, "additionalProperties": false});
-    let states = json!({"anyOf": [{"type": "string", "enum": ["present", "seen", "occluded", "moved", "held", "any"]}, {"type": "null"}]});
     let rels = json!({"type": "string", "enum": ["next_to", "left_of", "right_of", "in_front_of", "behind", "at_point"]});
     let mut v = vec![
-        json!({"name": "find_objects", "description": d("find_objects"), "strict": true, "input_schema": obj(json!({
+        // 선택 인자가 많은 도구는 엄격 모드 대신 생략 가능한 인자(엄격 스키마의 합 타입 개수 한도 때문)
+        json!({"name": "find_objects", "description": d("find_objects"), "input_schema": obj(json!({
             "query": {"type": "string"},
-            "graspable": nul("boolean"), "max_grip_width_mm": nul("number"), "state": states, "near_object_id": nul("integer"), "near_name": nul("string"), "within_cm": nul("number"),
-            "min_conf": nul("number"), "limit": nul("integer")}),
-            &["query", "graspable", "max_grip_width_mm", "state", "near_object_id", "near_name", "within_cm", "min_conf", "limit"])}),
+            "graspable": {"type": "boolean"}, "max_grip_width_mm": {"type": "number"}, "state": {"type": "string", "enum": ["present", "seen", "occluded", "moved", "held", "any"]},
+            "near_object_id": {"type": "integer"}, "near_name": {"type": "string"}, "within_cm": {"type": "number"},
+            "min_conf": {"type": "number"}, "limit": {"type": "integer"}}), &["query"])}),
         json!({"name": "object_detail", "description": d("object_detail"), "strict": true, "input_schema": obj(json!({"id": {"type": "integer"}}), &["id"])}),
-        json!({"name": "plan_grasp", "description": d("plan_grasp"), "strict": true, "input_schema": obj(json!({"id": {"type": "integer"}}), &["id"])}),
-        json!({"name": "plan_move", "description": d("plan_move"), "strict": true, "input_schema": obj(json!({
-            "id": {"type": "integer"}, "relation": rels, "ref_object_id": nul("integer"), "x_cm": nul("number"), "y_cm": nul("number")}),
-            &["id", "relation", "ref_object_id", "x_cm", "y_cm"])}),
         json!({"name": "write_text", "description": d("write_text"), "strict": true, "input_schema": obj(json!({
             "text": {"type": "string"}, "size_mm": nul("number"), "paper_id": nul("integer"), "pen_id": nul("integer")}),
             &["text", "size_mm", "paper_id", "pen_id"])}),
-        json!({"name": "execute_plan", "description": d("execute_plan"), "strict": true, "input_schema": obj(json!({"plan_id": {"type": "string"}}), &["plan_id"])}),
+        json!({"name": "look", "description": d("look"), "input_schema": obj(json!({
+            "id": {"type": "integer"}, "x_cm": {"type": "number"}, "y_cm": {"type": "number"}, "r_cm": {"type": "number"}}), &[])}),
+        json!({"name": "pick", "description": d("pick"), "strict": true, "input_schema": obj(json!({"id": {"type": "integer"}, "check_only": {"type": "boolean"}}), &["id", "check_only"])}),
+        json!({"name": "place", "description": d("place"), "strict": true, "input_schema": obj(json!({
+            "relation": rels, "ref_object_id": nul("integer"), "x_cm": nul("number"), "y_cm": nul("number"), "id": nul("integer"), "check_only": {"type": "boolean"}}),
+            &["relation", "ref_object_id", "x_cm", "y_cm", "id", "check_only"])}),
+        json!({"name": "push", "description": d("push"), "strict": true, "input_schema": obj(json!({
+            "id": {"type": "integer"}, "direction": {"anyOf": [{"type": "string", "enum": ["left", "right", "toward_robot", "away"]}, {"type": "null"}]},
+            "angle_deg": nul("number"), "dist_mm": {"type": "number"}}), &["id", "direction", "angle_deg", "dist_mm"])}),
+        json!({"name": "move_to", "description": d("move_to"), "input_schema": obj(json!({
+            "x_cm": {"type": "number"}, "y_cm": {"type": "number"}, "z_cm": {"type": "number"}, "named": {"type": "string", "enum": ["home"]}}),
+            &[])}),
+        json!({"name": "gripper", "description": d("gripper"), "strict": true, "input_schema": obj(json!({
+            "action": {"type": "string", "enum": ["open", "close"]}, "width_mm": nul("number")}), &["action", "width_mm"])}),
         json!({"name": "scene_summary", "description": d("scene_summary"), "strict": true, "input_schema": obj(json!({"max_objects": nul("integer")}), &["max_objects"])}),
         json!({"name": "ask_user", "description": d("ask_user"), "strict": true, "input_schema": obj(json!({
             "question": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}}), &["question", "options"])}),
@@ -56,10 +65,10 @@ pub struct Effects {
 fn r1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
 }
-fn cm(x: f64) -> f64 {
+pub(crate) fn cm(x: f64) -> f64 {
     r1(x * 100.0)
 }
-fn mm(x: f64) -> f64 {
+pub(crate) fn mm(x: f64) -> f64 {
     (x * 1000.0).round()
 }
 
@@ -78,27 +87,32 @@ pub fn grip_width(o: &Object) -> f64 {
     g["object_width_m"].as_f64().unwrap_or(o.size[1])
 }
 
-fn graspable(o: &Object, l: &Loaded) -> bool {
+pub(crate) fn graspable(o: &Object, l: &Loaded) -> bool {
     mm(grip_width(o)) + l.cfg.robot.grip_margin_mm <= l.cfg.robot.max_open_mm
 }
 
-fn brief(m: &Memory, o: &Object, t: f64, l: &Loaded) -> Value {
-    json!({"id": o.id, "name": o.display_name(), "state": state_str(o.state), "x_cm": cm(o.pos[0]), "y_cm": cm(o.pos[1]),
+pub(crate) fn brief(m: &Memory, o: &Object, t: f64, l: &Loaded) -> Value {
+    // 시뮬 장면 반영: 쥔 물체는 state "held", 옮긴 물체는 새 자리
+    let (st, p) = match plan::pos_now(o) {
+        None => ("held", [o.pos[0], o.pos[1]]),
+        Some(p) => (state_str(o.state), p),
+    };
+    json!({"id": o.id, "name": o.display_name(), "state": st, "x_cm": cm(p[0]), "y_cm": cm(p[1]),
         "size_mm": [mm(o.size[0]), mm(o.size[1]), mm(o.size[2])], "grip_width_mm": mm(grip_width(o)), "graspable": graspable(o, l),
         "conf": (o.conf_now(t, &m.p) as f64 * 100.0).round() / 100.0})
 }
 
-fn find<'a>(m: &'a Memory, id: u32) -> Result<&'a Object, String> {
+pub(crate) fn find<'a>(m: &'a Memory, id: u32) -> Result<&'a Object, String> {
     m.objects.iter().find(|o| o.id == id && o.confirmed).ok_or_else(|| format!("no object with id {id} in memory (use find_objects)"))
 }
 
-fn arg_f(v: &Value, k: &str) -> Option<f64> {
+pub(crate) fn arg_f(v: &Value, k: &str) -> Option<f64> {
     v.get(k).and_then(|x| x.as_f64())
 }
-fn arg_u(v: &Value, k: &str) -> Option<u32> {
+pub(crate) fn arg_u(v: &Value, k: &str) -> Option<u32> {
     v.get(k).and_then(|x| x.as_u64()).map(|x| x as u32)
 }
-fn arg_s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+pub(crate) fn arg_s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(|x| x.as_str())
 }
 
@@ -151,10 +165,18 @@ fn state_ok(o: &Object, want: Option<&str>) -> bool {
 }
 
 fn dist_xy(a: &Object, b: &Object) -> f64 {
-    ((a.pos[0] - b.pos[0]).powi(2) + (a.pos[1] - b.pos[1]).powi(2)).sqrt()
+    let pa = plan::pos_now(a).unwrap_or([a.pos[0], a.pos[1]]);
+    let pb = plan::pos_now(b).unwrap_or([b.pos[0], b.pos[1]]);
+    ((pa[0] - pb[0]).powi(2) + (pa[1] - pb[1]).powi(2)).sqrt()
 }
 
 pub fn exec(name: &str, input: &Value, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Effects) -> Result<Value, String> {
+    // 시뮬 장면(dry-run 으로 쥔 · 옮긴 물체)을 덮어 본 채로 실행
+    let ov = s.sim.overrides();
+    plan::with_overrides(ov, || exec0(name, input, s, w, l, fx))
+}
+
+fn exec0(name: &str, input: &Value, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Effects) -> Result<Value, String> {
     match name {
         "find_objects" => find_objects(input, s, w, l, fx),
         "object_detail" => object_detail(input, s, w, fx),
@@ -163,6 +185,12 @@ pub fn exec(name: &str, input: &Value, s: &mut Session, w: &dyn World, l: &Loade
         "write_text" if l.cfg.write.enabled => write_text(input, s, w, l, fx),
         "execute_plan" => execute_plan(arg_s(input, "plan_id").unwrap_or(""), s, w, l),
         "scene_summary" => scene_summary(input, w, l),
+        "look" => crate::prim::look(input, s, w, l, fx),
+        "pick" => crate::prim::pick(input, s, w, l, fx),
+        "place" => crate::prim::place(input, s, w, l, fx),
+        "push" => crate::prim::push(input, s, w, l, fx),
+        "move_to" => crate::prim::move_to(input, s, w, l),
+        "gripper" => crate::prim::gripper(input, s, l),
         "ask_user" => Ok(json!({"shown": true})),
         _ => Err(format!("unknown tool {name}")),
     }
@@ -303,11 +331,16 @@ fn object_detail(a: &Value, s: &mut Session, w: &dyn World, fx: &mut Effects) ->
 }
 
 /// 위에서 집기 검사(폭 · 닿음). 계획 카드로도 씀
-fn grasp_check(m: &Memory, o: &Object, w: &dyn World, l: &Loaded) -> Value {
+pub(crate) fn grasp_check(m: &Memory, o: &Object, w: &dyn World, l: &Loaded) -> Value {
     let rc = &l.cfg.robot;
     let g = memory::store::grasp(o);
     let width = mm(grip_width(o));
-    let center = g["center"].as_array().map(|c| [c[0].as_f64().unwrap_or(o.pos[0]), c[1].as_f64().unwrap_or(o.pos[1]), c[2].as_f64().unwrap_or(o.pos[2])]).unwrap_or(o.pos);
+    let mut center = g["center"].as_array().map(|c| [c[0].as_f64().unwrap_or(o.pos[0]), c[1].as_f64().unwrap_or(o.pos[1]), c[2].as_f64().unwrap_or(o.pos[2])]).unwrap_or(o.pos);
+    // 시뮬로 옮긴 물체: 잡기 중심도 같이 옮김
+    if let Some(plan::Ov::At(p)) = plan::ov_of(o.id) {
+        center[0] += p[0] - o.pos[0];
+        center[1] += p[1] - o.pos[1];
+    }
     let cy = g["closing_yaw"].as_f64().unwrap_or(o.yaw + std::f64::consts::FRAC_PI_2);
     let tol = rc.ik_pos_tol_mm / 1000.0;
     let at = plan::reach_top_down(w.robot(), center, cy, tol, rc.ik_tilt_tol_deg);
@@ -348,7 +381,7 @@ fn grasp_check(m: &Memory, o: &Object, w: &dyn World, l: &Loaded) -> Value {
 
 /// 물리 계획기 답을 잡기 판정에 합침: 닿음 · 충돌 판정은 계획기 것, 폭 · 위치 모름은 우리 것.
 /// 계획기 요약("ok (tilt 30°)" · "닿지 않음(거리 X mm)")을 그대로 `summary` 로
-fn apply_twin(g: &mut Value, tw: &Value) {
+pub(crate) fn apply_twin(g: &mut Value, tw: &Value) {
     let best = tw["best"].as_i64().unwrap_or(-1);
     let cand = (best >= 0).then(|| tw["candidates"][best as usize].clone()).unwrap_or_else(|| tw["candidates"][0].clone());
     g["twin"] = json!({"summary": tw["summary"], "unreachable": tw["unreachable"], "reach_mm": tw["reach_mm"], "best": best,
@@ -401,7 +434,7 @@ pub fn identity_check(o: &Object, l: &Loaded) -> Value {
         "action": if any_same { "the object itself moved: re-localize it at the live position before grasping" } else { "a look-alike is visible elsewhere: look at the remembered place first (view pose), grasp only what is confirmed there" }})
 }
 
-fn plan_grasp(id: u32, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Effects) -> Result<Value, String> {
+pub(crate) fn plan_grasp(id: u32, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Effects) -> Result<Value, String> {
     let mut out = Err(String::new());
     w.with_mem(&mut |m, _| {
         out = find(m, id).map(|o| (o.display_name(), grasp_check(m, o, w, l)));
@@ -431,7 +464,7 @@ fn plan_grasp(id: u32, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Effe
     Ok(g)
 }
 
-fn plan_move(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Effects) -> Result<Value, String> {
+pub(crate) fn plan_move(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Effects) -> Result<Value, String> {
     let id = arg_u(a, "id").ok_or("id required")?;
     let rel = arg_s(a, "relation").unwrap_or("next_to").to_string();
     let rid = arg_u(a, "ref_object_id");

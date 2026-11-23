@@ -26,14 +26,21 @@ The session state is a struct — goal, recent objects, plan awaiting confirmati
 
 | Tool | Server-side computation |
 |---|---|
-| `find_objects(query, graspable, max_grip_width_mm, state, near_object_id, within_cm, min_conf, limit)` | text match, filters, distances, `total` / `graspable_total` / `count_by_name`, uncertain second-vote matches listed apart |
+| `find_objects(query, graspable?, max_grip_width_mm?, state?, near_object_id?, near_name?, within_cm?, min_conf?, limit?)` | text match, filters, distances, `total` / `graspable_total` / `count_by_name`, `name_known`, uncertain second-vote matches listed apart |
 | `object_detail(id)` | position, size, grip width, name candidates, confidence, usual places |
-| `plan_grasp(id)` | object width vs the 45 mm opening, top-down IK at grasp and pre-grasp, then the physics planner (its summary and approach used; unreachable → distance and how far closer), gripper-frame grasp when live, look-alike check (a same-name detection > 5 cm from memory is accepted only with matching size and DINOv3 re-id ≥ 0.6) → verdict + plan id |
-| `plan_move(id, relation, ref_object_id, x_cm, y_cm)` | relation → spot (reference footprint edge + object half-width + 15 mm clearance, slid if blocked), footprint clearance to every object, IK at pick and place, then the physics planner (pick → carry → place) → verdict + planner summary + steps + plan id |
-| `write_text(text, size_mm, paper_id, pen_id)` | off by default (`[write] enabled`); pencil/paper from memory, text fit, then the writing skill planner (`skillarm-write-server`, `PAM_WRITE_SKILL`, default `http://127.0.0.1:7757/plan_write`) |
-| `execute_plan(plan_id)` | records the plan as `awaiting_confirmation` in `intents.jsonl` |
+| `look(id? \| x_cm, y_cm, r_cm?)` | objects in that area now (with simulated changes) and a view pose |
+| `pick(id, check_only)` | width vs the 45 mm opening, top-down IK, physics planner (`twin_check`, 3 s limit), look-alike check, `risk_real` (11 mm gripper-relative error vs jaw clearance) → executes (sim) and holds the object |
+| `place(relation, ref_object_id?, x_cm?, y_cm?, id?, check_only)` | spot from a relation (reference footprint edge + half-width + 15 mm) or a point (blocked → nearest free spot within 6 cm), clearance to every footprint, IK, physics planner (rollout end pose when given) → places (sim), post-check placed vs target ≤ 15 mm |
+| `push(id, direction \| angle_deg, dist_mm)` | clearance along the path, IK at start and end, end uncertainty → slides the object (sim) |
+| `move_to(x_cm, y_cm, z_cm? \| named=home)` · `gripper(open \| close, width_mm?)` | IK · gripper state (opening while holding drops the object) |
+| `write_text(text, size_mm, paper_id, pen_id)` | off by default (`[write] enabled`); pencil/paper from memory, text fit, then the writing skill planner (`PAM_WRITE_SKILL`) |
 | `scene_summary(max_objects)` | totals by state and name, graspable count, top objects |
 | `ask_user(question, options)` | ends the turn; the reply returns as this tool's result |
+
+Every primitive returns numbers and a code: `ok`, `hand_full`, `hand_empty`, `too_wide`, `unreachable` (with `reach_mm`, `move_closer_cm`),
+`collision`, `blocked_by`, `no_place`, `placed_off`, `dropped`, `needs_confirmation`, or a timeout error. Execution is simulated: the session's
+sim scene (held object, moved objects) changes and later tools see it. With `[execute] enabled = true` a step stops at `needs_confirmation`
+with a card for the user's Confirm. The local router's move and pick previews use the same checks.
 
 Results are compact JSON with units in the names (`x_cm`, `grip_width_mm`). Coordinates: robot base, x forward, y left.
 Left/right/front/behind are as seen from the robot base (front = toward the robot).

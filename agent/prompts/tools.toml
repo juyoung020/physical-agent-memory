@@ -8,24 +8,40 @@ Returns total (count after filters — use it for "how many"), graspable_total, 
 
 object_detail = "Full record of one object by id: name candidates, state, position (cm), yaw, size (mm), grip width, confidence, seconds since last seen, usual places."
 
-plan_grasp = """
-Check a top-down pick of one object: gripper width (max opening 45 mm) and inverse kinematics at grasp and pre-grasp.
-Returns feasible, verdict (ok | too_wide | unreachable | unknown_location), reasons, object_width_mm, open_mm, closing_deg, a plan_id,
-and identity when a same-name object is visible more than 5 cm from the remembered place (same_object_moved, action — tell the user)."""
 
-plan_move = """
-Plan moving object `id` (same yaw) to a place resolved on the server: relation next_to | left_of | right_of | in_front_of | behind (needs ref_object_id),
-or at_point (needs x_cm, y_cm). Left/right/front/behind are as seen from the robot base (front = toward the robot).
-The server picks a spot with clearance from all object footprints and checks the grasp and IK at pick and place.
-Returns feasible, verdict, reasons, from_cm, to_cm, resolved_side, min_clearance_mm, steps and a plan_id."""
 
 write_text = """
 Plan writing short text on paper with a pencil: the server finds pencil/pen and paper in memory (or uses pen_id / paper_id), checks the text fits the paper,
 the pencil grasp and reach, and asks the writing skill planner. Fixed sequence: find -> pick pencil -> over paper -> write -> put pencil down.
 size_mm = letter height (null = default 25). Returns feasible, need (missing "pen"/"paper"), reasons, fit, steps and a plan_id."""
 
-execute_plan = "Record a feasible plan (plan_id from plan_grasp / plan_move / write_text) as awaiting the user's confirmation. The arm moves only after the user presses Confirm in the viewer."
 
 scene_summary = "Overview of the desk memory: total_present, by_state, by_name counts, graspable_present and up to max_objects objects (id, name, x_cm, y_cm, graspable)."
 
 ask_user = "Ask the user one short clarifying question (shown in the chat with option buttons). Use only when the choice changes what the robot would do. Ends your turn; the reply comes back as this tool's result."
+
+# 기본 동작(dry-run 시뮬 실행: 결과의 scene 이 바뀐 책상 — 다음 도구가 그것을 봄)
+look = """
+Look at an object (id) or an area (x_cm, y_cm, r_cm default 8): objects there now (with simulated changes), dist_cm, and a view pose.
+Use it to check the result of a step or what blocks a spot."""
+
+pick = """
+Pick an object with a top-down grasp. Pre-checks: gripper width (max 45 mm), IK, physics planner (twin_check = its summary, 3 s limit).
+check_only = true only checks (makes a plan card). Otherwise it executes (simulated unless the real arm is enabled): the object is then held.
+Returns code (ok | hand_full | too_wide | unreachable | unknown_location | collision | needs_confirmation), object_width_mm, reach_mm, move_closer_cm,
+risk_real (grip_rel_err_mm vs jaw_clearance_per_side_mm; high = likely to miss on the real arm), post (grasped)."""
+
+place = """
+Place the held object: at a desk point (relation at_point + x_cm, y_cm; a blocked point moves to the nearest free spot within 6 cm)
+or relative to another object (relation next_to | left_of | right_of | in_front_of | behind + ref_object_id; left = +y, front = toward the robot).
+Keeps 15 mm clearance from every footprint, checks IK and the physics planner. check_only = true with id checks a move without picking.
+Returns code (ok | hand_empty | no_place | unreachable | collision | placed_off | needs_confirmation), to_cm, min_clearance_mm, post (placed_cm, err_mm)."""
+
+push = """
+Push an object with the closed gripper: direction left | right | toward_robot | away (or angle_deg), dist_mm (5-150).
+Checks clearance along the path and IK at start and end. Use it to clear a blocked spot or slide something too wide to pick.
+Returns code (ok | hand_full | blocked_by + blocker id | unreachable), to_cm, path_min_clearance_mm, risk_real (end uncertainty)."""
+
+move_to = "Move the gripper tip to x_cm, y_cm, z_cm above the desk (default 8 cm), or named = home. Returns code (ok | unreachable), reach_mm."
+
+gripper = "Open or close the gripper (width_mm optional). Opening while holding drops the object under the gripper (code dropped)."

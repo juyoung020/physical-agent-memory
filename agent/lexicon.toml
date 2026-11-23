@@ -24,7 +24,7 @@ filler = [
 
 [intents]
 write = ["써줘", "써 줘", "써봐", "적어", "쓰기", "글씨", "write", "draw the word", "글자"]
-move = ["옮겨", "옮기", "놓아", "놔", "둬", "두어", "가져다", "갖다", "치워", "밀어", "move", "put", "place", "bring", "nudge", "옆으로", "옆에 놔"]
+move = ["옮겨", "옮기", "놓아", "놔", "둬", "두어", "가져다", "갖다", "치워", "move", "put", "place", "bring", "nudge", "옆으로", "옆에 놔"]
 pick = ["집어", "집을 수", "잡을 수", "잡아", "들어", "들 수", "집기", "잡기", "pick", "grab", "grasp", "lift", "hold"]
 count = ["몇 개", "몇개", "개수", "몇 가지", "how many", "count", "number of"]
 locate = ["어디", "위치", "찾아", "where", "find", "locate", "있어?", "있니"]

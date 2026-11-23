@@ -242,7 +242,8 @@ pub fn clearance(m: &Memory, o: &Object, c: P2) -> (f64, Option<u32>) {
     let moved = shift(&fp, [c[0] - fc[0], c[1] - fc[1]]);
     let mut best = (f64::MAX, None);
     for b in m.objects.iter().filter(|b| b.confirmed && b.id != o.id && b.state != State::Moved) {
-        let d = poly_dist(&moved, &footprint(b));
+        let Some(fb) = footprint_now(b) else { continue };
+        let d = poly_dist(&moved, &fb);
         if d < best.0 {
             best = (d, Some(b.id));
         }
@@ -255,7 +256,7 @@ pub fn clearance(m: &Memory, o: &Object, c: P2) -> (f64, Option<u32>) {
 pub fn place_near(m: &Memory, o: &Object, r: &Object, dirs: &[P2], clear_m: f64, reach_ok: &dyn Fn(P2) -> bool) -> (Option<Spot>, Vec<Spot>) {
     let fo = footprint(o);
     let co = centroid(&fo);
-    let fr = footprint(r);
+    let fr = footprint_now(r).unwrap_or_else(|| footprint(r));
     let cr = centroid(&fr);
     let mut tried = vec![];
     for &d in dirs {
@@ -278,4 +279,50 @@ pub fn place_near(m: &Memory, o: &Object, r: &Object, dirs: &[P2], clear_m: f64,
         }
     }
     (None, tried)
+}
+
+// ------------------------------------------------------------------ 시뮬 장면(dry-run 실행이 바꾼 자리)
+/// 물체 하나의 시뮬 상태: 그대로 · 집게에 쥠(책상에 없음) · 새 자리(x, y, m)
+#[derive(Clone, Copy, Debug)]
+pub enum Ov {
+    Held,
+    At(P2),
+}
+
+thread_local! {
+    static OV: std::cell::RefCell<std::collections::HashMap<u32, Ov>> = Default::default();
+}
+
+/// 도구 하나를 실행하는 동안 시뮬 장면을 덮어씀(발자국 · 틈 · 자리 계산이 모두 이것을 봄)
+pub fn with_overrides<R>(ov: std::collections::HashMap<u32, Ov>, f: impl FnOnce() -> R) -> R {
+    OV.with(|c| *c.borrow_mut() = ov);
+    let r = f();
+    OV.with(|c| c.borrow_mut().clear());
+    r
+}
+
+pub fn ov_of(id: u32) -> Option<Ov> {
+    OV.with(|c| c.borrow().get(&id).copied())
+}
+
+/// 지금(시뮬 반영) 자리: 쥔 물체는 None
+pub fn pos_now(o: &Object) -> Option<P2> {
+    match ov_of(o.id) {
+        Some(Ov::Held) => None,
+        Some(Ov::At(p)) => Some(p),
+        None => Some([o.pos[0], o.pos[1]]),
+    }
+}
+
+/// 지금 발자국(시뮬 반영): 쥔 물체는 None
+pub fn footprint_now(o: &Object) -> Option<Vec<P2>> {
+    let f = footprint(o);
+    match ov_of(o.id) {
+        Some(Ov::Held) => None,
+        Some(Ov::At(p)) => {
+            let c = [o.pos[0], o.pos[1]];
+            Some(shift(&f, [p[0] - c[0], p[1] - c[1]]))
+        }
+        None => Some(f),
+    }
 }

@@ -42,6 +42,8 @@ pregrasp_mm = 60.0
 look_alike_cm = 5.0
 # 닿지 않음 답에서 "로봇 쪽으로 N cm 가까이" 를 셀 기준(받침에서 수평 거리)
 reach_hint_mm = 320.0
+# 실물 집게 기준 상대좌표 오차(측정 11 mm): 결과의 risk_real 에
+grip_rel_err_mm = 11.0
 size_ratio_max = 1.35
 reid_min_cos = 0.6
 
