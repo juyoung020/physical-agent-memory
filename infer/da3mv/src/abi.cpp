@@ -92,6 +92,40 @@ int da3mv_run(da3mv* m, int n, const int* slots, const float* K, const float* T,
   });
 }
 
+int da3mv_stream_config(da3mv* m, const da3mv_stream_opts* o) {
+  return guard(m, [&] {
+    d3::StreamOpts s;
+    if (o) {
+      if (o->kf_min_dist > 0) s.kf_min_dist = o->kf_min_dist;
+      if (o->kf_min_angle_deg > 0) s.kf_min_angle_deg = o->kf_min_angle_deg;
+      if (o->sel.min_baseline >= 0) s.sel.min_baseline = o->sel.min_baseline;
+      if (o->sel.max_dist > 0) s.sel.max_dist = o->sel.max_dist;
+      if (o->sel.max_angle_deg > 0) s.sel.max_angle_deg = o->sel.max_angle_deg;
+    }
+    m->e->stream_opts = s;
+  });
+}
+int da3mv_stream_reset(da3mv* m) {
+  return guard(m, [&] { m->e->stream_reset(); });
+}
+int da3mv_step(da3mv* m, const uint8_t* rgb, const uint8_t* rgb_dev, size_t pitch, const float* K, const float* T, int k,
+               float* od, float* oc, da3mv_step_info* info) {
+  return guard(m, [&] {
+    D3_CHECK(rgb || rgb_dev, "da3mv_step: no image");
+    const auto r = m->e->step(rgb, rgb_dev, pitch ? pitch : size_t(m->w) * 3, K, T, k);
+    const size_t px = size_t(m->w) * m->h;
+    if (od) D3_CUDA(cudaMemcpyAsync(od, m->e->depth(), px * 4, cudaMemcpyDeviceToHost, m->e->stream()));
+    if (oc) D3_CUDA(cudaMemcpyAsync(oc, m->e->conf(), px * 4, cudaMemcpyDeviceToHost, m->e->stream()));
+    if (od || oc) D3_CUDA(cudaStreamSynchronize(m->e->stream()));
+    if (info) {
+      info->run.scale = float(r.run.scale), info->run.scale_umeyama = float(r.run.scale_umeyama);
+      info->run.scale_median = float(r.run.scale_median), info->run.gpu_ms = r.run.gpu_ms, info->run.wall_ms = r.run.wall_ms;
+      info->run.launches = r.run.launches;
+      info->views = r.views, info->keyframe = r.keyframe, info->ring = r.ring;
+    }
+  });
+}
+
 const float* da3mv_depth_dev(da3mv* m) { return m ? m->e->depth() : nullptr; }
 const float* da3mv_conf_dev(da3mv* m) { return m ? m->e->conf() : nullptr; }
 

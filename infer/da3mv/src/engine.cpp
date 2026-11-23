@@ -210,7 +210,9 @@ Engine::Engine(const std::string& dir, int in_w, int in_h, int max_views, int sl
 }
 
 Engine::~Engine() {
-  for (auto& g : graphs_by_) cudaGraphExecDestroy(g.second);
+  for (auto& g : graphs_by_)
+    if (g.second) cudaGraphExecDestroy(g.second);
+  if (g_enc_) cudaGraphExecDestroy(g_enc_);
   if (pinned_) cudaFreeHost(pinned_);
   if (pin_pose_) cudaFreeHost(pin_pose_);
   mem_.free_all();
@@ -258,35 +260,15 @@ RunInfo Engine::run(int n, const int* slots, const float* K, const float* Twc, b
   }
   int launches = 2 + n;
   if (graphs_) {
-    auto key = std::make_pair(n, cam);
+    auto key = std::make_tuple(n, cam, n);
     auto it = graphs_by_.find(key);
-    if (it == graphs_by_.end()) {
-      cudaGraph_t g;
-      D3_CUDA(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
-      net_.forward(n, cam);
-      D3_CUDA(cudaStreamEndCapture(st_, &g));
-      size_t nodes = 0;
-      D3_CUDA(cudaGraphGetNodes(g, nullptr, &nodes));
-      graph_nodes_ = int(nodes);
-      cudaGraphExec_t ge;
-      D3_CUDA(cudaGraphInstantiate(&ge, g, 0));
-      cudaGraphDestroy(g);
-      it = graphs_by_.emplace(key, ge).first;
-    }
-    D3_CUDA(cudaGraphLaunch(it->second, st_));
+    if (it == graphs_by_.end()) it = graphs_by_.emplace(key, nullptr).first;
+    launch(it->second, [&] { net_.forward(n, cam); });
     launches += 1;
   } else {
     net_.forward(n, cam);
   }
-  // 신경망 카메라 → 크기 맞춤(작은 D2H 하나)
-  net_.decode_pose(n, info.pose_enc);
-  std::vector<double> est(size_t(n) * 3), ref(size_t(n) * 3);
-  for (int i = 0; i < n; ++i) {
-    for (int k = 0; k < 3; ++k) est[i * 3 + k] = info.pose_enc[i * 9 + k];
-    ref[i * 3 + 0] = Twc[i * 16 + 3], ref[i * 3 + 1] = Twc[i * 16 + 7], ref[i * 3 + 2] = Twc[i * 16 + 11];
-  }
-  info.scale_umeyama = n >= 2 ? umeyama_scale(n, est.data(), ref.data()) : -1;
-  info.scale = (scale_mode == kUmeyama && info.scale_umeyama > 0) ? info.scale_umeyama : info.scale_median;
+  finish_scale(n, Twc, info);
   resize_out(net_.depth_, n, H, W, out_depth_, in_h_, in_w_, float(info.scale), st_);
   resize_out(net_.conf_, n, H, W, out_conf_, in_h_, in_w_, 1.f, st_);
   launches += 3;
@@ -298,6 +280,148 @@ RunInfo Engine::run(int n, const int* slots, const float* K, const float* Twc, b
   lastK_.assign(K, K + n * 9);
   lastT_.assign(Twc, Twc + n * 16);
   return info;
+}
+
+void Engine::launch(cudaGraphExec_t& ge, const std::function<void()>& work) {
+  if (!ge) {
+    cudaGraph_t g;
+    D3_CUDA(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
+    work();
+    D3_CUDA(cudaStreamEndCapture(st_, &g));
+    size_t nodes = 0;
+    D3_CUDA(cudaGraphGetNodes(g, nullptr, &nodes));
+    graph_nodes_ = int(nodes);
+    D3_CUDA(cudaGraphInstantiate(&ge, g, 0));
+    cudaGraphDestroy(g);
+  }
+  D3_CUDA(cudaGraphLaunch(ge, st_));
+}
+
+// 신경망 카메라 → 크기(작은 D2H 하나). 시점 2 장 이상 Umeyama, 아니면 마지막 크기(없으면 입력 중앙 거리)
+void Engine::finish_scale(int n, const float* Twc, RunInfo& info) {
+  net_.decode_pose(n, info.pose_enc);
+  std::vector<double> est(size_t(n) * 3), ref(size_t(n) * 3);
+  for (int i = 0; i < n; ++i) {
+    for (int k = 0; k < 3; ++k) est[i * 3 + k] = info.pose_enc[i * 9 + k];
+    ref[i * 3 + 0] = Twc[i * 16 + 3], ref[i * 3 + 1] = Twc[i * 16 + 7], ref[i * 3 + 2] = Twc[i * 16 + 11];
+  }
+  info.scale_umeyama = n >= 2 ? umeyama_scale(n, est.data(), ref.data()) : -1;
+  if (scale_mode == kUmeyama && info.scale_umeyama > 0) info.scale = last_scale_ = info.scale_umeyama;
+  else if (scale_mode == kUmeyama && last_scale_ > 0) info.scale = last_scale_;
+  else info.scale = info.scale_median;
+}
+
+void Engine::stream_reset() {
+  kage_.assign(slots_, -1);
+  last_scale_ = -1;
+}
+
+StepInfo Engine::step(const uint8_t* rgb_host, const uint8_t* rgb_dev, size_t pitch, const float* Kc, const float* Tc, int k) {
+  StepInfo si;
+  const auto t0 = std::chrono::steady_clock::now();
+  const int H = net_.H(), W = net_.W(), T = net_.tokens(), C = net_.cfg().C;
+  k = std::max(1, std::min(k, std::min(maxB_, 16)));
+  if (!kc_) {
+    kc_ = mem_.get<float>(size_t(slots_) * T * C);
+    xcur_ = mem_.get<float>(size_t(T) * C);
+    kK_.resize(slots_), kT_.resize(slots_);
+    stream_reset();
+  }
+  D3_CUDA(cudaEventRecord(e0_, st_));
+  // 1) 현재 사진 → stage_
+  const size_t n8 = size_t(in_w_) * in_h_ * 3;
+  if (rgb_host) {
+    D3_CUDA(cudaStreamSynchronize(st_));
+    std::memcpy(pinned_, rgb_host, n8);
+    D3_CUDA(cudaMemcpyAsync(stage_, pinned_, n8, cudaMemcpyHostToDevice, st_));
+  } else {
+    D3_CUDA(cudaMemcpy2DAsync(stage_, size_t(in_w_) * 3, rgb_dev, pitch, size_t(in_w_) * 3, in_h_, cudaMemcpyDeviceToDevice, st_));
+  }
+  int launches = 1;
+  // 2) 현재 사진만 인코딩(전처리 + 시점별 블록) → x_ 첫 장, xcur_ 에 사본
+  auto enc = [&] {
+    preprocess(stage_, in_w_, in_h_, net_.img_, W, H, st_);
+    net_.forward_pre(1);
+    D3_CUDA(cudaMemcpyAsync(xcur_, net_.x_, size_t(T) * C * 4, cudaMemcpyDeviceToDevice, st_));
+  };
+  if (graphs_) launch(g_enc_, enc);
+  else enc();
+  ++launches;
+  // 3) 링에서 키프레임 고르기(현재 = 후보 0)
+  std::vector<int> cand_slot{-1};
+  std::vector<float> Tall(Tc, Tc + 16);
+  for (int s = 0; s < slots_; ++s)
+    if (kage_[s] >= 0) {
+      cand_slot.push_back(s);
+      Tall.insert(Tall.end(), kT_[s].begin(), kT_[s].end());
+    }
+  si.ring = int(cand_slot.size()) - 1;
+  std::vector<int> pick(k);
+  const int n = select_views(int(cand_slot.size()), Tall.data(), nullptr, 0, k, stream_opts.sel, pick.data());
+  std::vector<float> Kn(size_t(n) * 9), Tn(size_t(n) * 16);
+  std::copy(Kc, Kc + 9, Kn.begin());
+  std::copy(Tc, Tc + 16, Tn.begin());
+  for (int i = 1; i < n; ++i) {
+    const int s = cand_slot[pick[i]];
+    si.used[i - 1] = s;
+    std::copy(kK_[s].begin(), kK_[s].end(), Kn.begin() + i * 9);
+    std::copy(kT_[s].begin(), kT_[s].end(), Tn.begin() + i * 16);
+    D3_CUDA(cudaMemcpyAsync(net_.x_ + size_t(i) * T * C, kc_ + size_t(s) * T * C, size_t(T) * C * 4, cudaMemcpyDeviceToDevice, st_));
+    ++launches;
+  }
+  si.views = n;
+  // 4) 교차 시점 단계 + 현재 사진의 머리
+  PoseNorm pn = normalize_poses(n, Kn.data(), Tn.data(), in_w_, in_h_, W, H);
+  si.run.scale_median = pn.median;
+  std::memcpy(pin_pose_, pn.enc.data(), pn.enc.size() * 4);
+  D3_CUDA(cudaMemcpyAsync(net_.pose_in_, pin_pose_, pn.enc.size() * 4, cudaMemcpyHostToDevice, st_));
+  ++launches;
+  if (graphs_) {
+    auto key = std::make_tuple(n, true, 1);
+    auto it = graphs_by_.find(key);
+    if (it == graphs_by_.end()) it = graphs_by_.emplace(key, nullptr).first;
+    launch(it->second, [&] { net_.forward_from(n, true, 1); });
+  } else {
+    net_.forward_from(n, true, 1);
+  }
+  ++launches;
+  finish_scale(n, Tn.data(), si.run);
+  resize_out(net_.depth_, 1, H, W, out_depth_, in_h_, in_w_, float(si.run.scale), st_);
+  resize_out(net_.conf_, 1, H, W, out_conf_, in_h_, in_w_, 1.f, st_);
+  launches += 2;
+  // 5) 새 키프레임인가: 링의 모든 키프레임과 거리 ≥ kf_min_dist 이거나 광축 각 ≥ kf_min_angle
+  bool novel = true;
+  const double cmin = std::cos(double(stream_opts.kf_min_angle_deg) * M_PI / 180.0);
+  for (int s = 0; s < slots_ && novel; ++s) {
+    if (kage_[s] < 0) continue;
+    double d = 0, cs = 0;
+    for (int a = 0; a < 3; ++a) {
+      const double dd = double(Tc[a * 4 + 3]) - kT_[s][a * 4 + 3];
+      d += dd * dd;
+      cs += double(Tc[a * 4 + 2]) * kT_[s][a * 4 + 2];
+    }
+    if (std::sqrt(d) < stream_opts.kf_min_dist && cs > cmin) novel = false;
+  }
+  if (novel) {
+    int s = 0;
+    for (int i = 1; i < slots_; ++i)
+      if (kage_[i] < kage_[s]) s = i;  // 빈 칸(-1) 먼저, 아니면 가장 오래된 칸
+    D3_CUDA(cudaMemcpyAsync(kc_ + size_t(s) * T * C, xcur_, size_t(T) * C * 4, cudaMemcpyDeviceToDevice, st_));
+    ++launches;
+    std::copy(Kc, Kc + 9, kK_[s].begin());
+    std::copy(Tc, Tc + 16, kT_[s].begin());
+    kage_[s] = tick_;
+    si.keyframe = s;
+  }
+  ++tick_;
+  D3_CUDA(cudaEventRecord(e1_, st_));
+  D3_CUDA(cudaEventSynchronize(e1_));
+  D3_CUDA(cudaEventElapsedTime(&si.run.gpu_ms, e0_, e1_));
+  si.run.wall_ms = float(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  si.run.launches = launches;
+  lastK_.assign(Kc, Kc + 9);
+  lastT_.assign(Tc, Tc + 16);
+  return si;
 }
 
 float* Engine::points(int n) {

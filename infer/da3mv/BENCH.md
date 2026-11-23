@@ -26,3 +26,4 @@ RTX 5070 Ti (sm_120), CUDA 12.8. Kernel numbers are the best of 20 runs (`da3mv_
 | Narrow-N tile (BN = 32 / 64) for output_conv2 / tiny heads | 0.89 ms (16 TFLOPS) | 0.37 ms (38 TFLOPS) |
 | DualDPT UV position embedding: per-element sin/cos kernel → precomputed fp16 table added in the GEMM / resize epilogue | 5 kernels / view | 0 kernels |
 | Whole network → one CUDA graph per K; keyframes preprocessed once into a device ring buffer | 704 kernel / copy launches per batch (LARGE, K = 8) | 3 + K host calls per batch (one graph launch) |
+| Streaming: cache per-view tokens of keyframes (blocks before `alt_start`), encode only the current frame, DPT head only for the current frame | K = 4 batch 84 ms (idle GPU, best) | K = 4 step 53–54 ms (idle GPU), bit-identical depth |

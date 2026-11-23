@@ -60,6 +60,29 @@ typedef struct {
 int da3mv_select_views(int n, const float* T_wc, const float* speed, int target, int k, const da3mv_select_opts* opts,
                        int* out_idx);
 
+/* ---- 스트리밍(실시간 지도): 매 프레임 = 현재 사진 + 내부 키프레임 링(칸 수 = opts.slots)에서 고른 K-1 장.
+ * 키프레임은 시점별 앞 블록(교차 시점 전) 출력을 캐시해 다시 인코딩하지 않고, 현재 사진만 인코딩한다.
+ * 현재 사진이 링의 모든 키프레임과 kf_min_dist 이상 떨어졌거나 광축 각이 kf_min_angle_deg 이상이면 새 키프레임(가장 오래된 칸 교체).
+ * 미터 크기 = 신경망 카메라 ↔ 입력 자세 Umeyama(시점 2 장 이상), 1 장이면 마지막 크기. */
+typedef struct {
+  float kf_min_dist;       /* m, 기본 0.02 */
+  float kf_min_angle_deg;  /* 기본 8 */
+  da3mv_select_opts sel;   /* 키프레임 고르기(기본 min_baseline 0.01, max_dist 0.25, 40°) */
+} da3mv_stream_opts;
+typedef struct {
+  da3mv_info run;
+  int views;     /* 쓴 시점 수(현재 포함) */
+  int keyframe;  /* 새 키프레임으로 넣은 칸, -1 = 아님 */
+  int ring;      /* 링의 키프레임 수(이번 것 넣기 전) */
+} da3mv_step_info;
+int da3mv_stream_config(da3mv*, const da3mv_stream_opts* opts);  /* NULL = 기본 */
+int da3mv_stream_reset(da3mv*);
+/* 현재 사진: 호스트 rgb[h][w][3] 또는(rgb == NULL) 장치 rgb_dev(pitch 바이트). K[9], T_wc[16] 은 이 사진의 것.
+ * k = 최대 시점 수(현재 포함, ≤ max_views). 결과(현재 사진 한 장)는 장치 da3mv_depth_dev / da3mv_conf_dev [h][w],
+ * da3mv_points(m, 1, ...) 로 세계 점. out_depth · out_conf 가 NULL 이 아니면 호스트로도. */
+int da3mv_step(da3mv*, const uint8_t* rgb, const uint8_t* rgb_dev, size_t pitch, const float* K, const float* T_wc, int k,
+               float* out_depth, float* out_conf, da3mv_step_info* info);
+
 /* 한 번에: 호스트 사진 n 장을 칸 0..n-1 에 넣고 run */
 int da3mv_infer(da3mv*, int n, const uint8_t* const* rgb, const float* K, const float* T_wc, float* out_depth,
                 float* out_conf, da3mv_info* info);

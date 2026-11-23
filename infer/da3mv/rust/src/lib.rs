@@ -77,7 +77,40 @@ pub fn select_views(t_wc: &[[f32; 16]], speed: Option<&[f32]>, target: usize, k:
     out.into_iter().map(|x| x as usize).collect()
 }
 
+/// 스트리밍 설정(`Da3mv::stream_config`)
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct StreamOpts {
+    /// 새 키프레임 최소 거리(m)
+    pub kf_min_dist: f32,
+    /// 새 키프레임 최소 광축 각(도)
+    pub kf_min_angle_deg: f32,
+    /// 키프레임 고르기
+    pub sel: SelectOpts,
+}
+impl Default for StreamOpts {
+    fn default() -> Self {
+        StreamOpts { kf_min_dist: 0.02, kf_min_angle_deg: 8.0, sel: SelectOpts { min_baseline: 0.01, ..Default::default() } }
+    }
+}
+
+/// 스트리밍 한 걸음 정보
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StepInfo {
+    pub run: Info,
+    /// 쓴 시점 수(현재 포함)
+    pub views: c_int,
+    /// 새 키프레임으로 넣은 칸(-1 = 아님)
+    pub keyframe: c_int,
+    /// 링의 키프레임 수(이번 것 넣기 전)
+    pub ring: c_int,
+}
+
 unsafe extern "C" {
+    fn da3mv_stream_config(m: *mut Raw, o: *const StreamOpts) -> c_int;
+    fn da3mv_stream_reset(m: *mut Raw) -> c_int;
+    fn da3mv_step(m: *mut Raw, rgb: *const u8, rgb_dev: *const u8, pitch: usize, k: *const f32, t: *const f32, kmax: c_int, od: *mut f32, oc: *mut f32, info: *mut StepInfo) -> c_int;
     fn da3mv_select_views(n: c_int, t: *const f32, speed: *const f32, target: c_int, k: c_int, o: *const SelectOpts, out: *mut c_int) -> c_int;
     fn da3mv_weight_bytes(m: *mut Raw) -> usize;
     fn da3mv_open(dir: *const c_char, w: c_int, h: c_int, o: *const Opts, err: *mut c_char, n: usize) -> *mut Raw;
@@ -154,6 +187,40 @@ impl Da3mv {
             return Err(self.err());
         }
         self.last_n = n;
+        Ok(info)
+    }
+    /// 스트리밍 설정(키프레임 링 · 고르기)
+    pub fn stream_config(&mut self, o: &StreamOpts) -> Result<(), String> {
+        if unsafe { da3mv_stream_config(self.raw, o) } != 0 { Err(self.err()) } else { Ok(()) }
+    }
+    /// 키프레임 링 비우기
+    pub fn stream_reset(&mut self) -> Result<(), String> {
+        if unsafe { da3mv_stream_reset(self.raw) } != 0 { Err(self.err()) } else { Ok(()) }
+    }
+    /// 스트리밍 한 걸음(호스트 사진): 현재 사진 + 링 키프레임 k-1 장 → 현재 사진 깊이(장치 `depth_dev`, 호스트는 `depth_host(1)`)
+    pub fn step(&mut self, rgb: &[u8], k_intr: &[f32; 9], t_wc: &[f32; 16], k: usize) -> Result<StepInfo, String> {
+        if rgb.len() != self.w * self.h * 3 {
+            return Err(format!("rgb {} bytes, want {}", rgb.len(), self.w * self.h * 3));
+        }
+        let mut info = StepInfo::default();
+        let r = unsafe { da3mv_step(self.raw, rgb.as_ptr(), std::ptr::null(), 0, k_intr.as_ptr(), t_wc.as_ptr(), k as c_int, std::ptr::null_mut(), std::ptr::null_mut(), &mut info) };
+        if r != 0 {
+            return Err(self.err());
+        }
+        self.last_n = 1;
+        Ok(info)
+    }
+    /// 스트리밍 한 걸음(장치 사진, 행 간격 pitch 바이트)
+    ///
+    /// # Safety
+    /// `rgb_dev` 는 입력 크기의 유효한 장치 포인터여야 한다.
+    pub unsafe fn step_device(&mut self, rgb_dev: *const u8, pitch: usize, k_intr: &[f32; 9], t_wc: &[f32; 16], k: usize) -> Result<StepInfo, String> {
+        let mut info = StepInfo::default();
+        let r = unsafe { da3mv_step(self.raw, std::ptr::null(), rgb_dev, pitch, k_intr.as_ptr(), t_wc.as_ptr(), k as c_int, std::ptr::null_mut(), std::ptr::null_mut(), &mut info) };
+        if r != 0 {
+            return Err(self.err());
+        }
+        self.last_n = 1;
         Ok(info)
     }
     /// 마지막 run 의 깊이 [n][h][w](장치 포인터)

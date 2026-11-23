@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "engine.h"
@@ -34,6 +35,23 @@ int main(int argc, char** argv) {
     const float a = 0.2f * i;
     const float t[16] = {std::cos(a), 0, std::sin(a), 0.03f * i, 0, 1, 0, 0.01f * i, -std::sin(a), 0, std::cos(a), 0, 0, 0, 0, 1};
     std::copy(t, t + 16, &T[i * 16]);
+  }
+  if (argc > 6 && std::string(argv[6]) == "stream") {
+    // 스트리밍: 링에 키프레임 K-1 장을 넣은 뒤, 새 키프레임이 아닌 사진으로 반복(매번 K 시점)
+    for (int i = 1; i < K; ++i) eng.step(img.data(), nullptr, 0, &Km[i * 9], &T[i * 16], K);
+    float Tq[16];
+    std::copy(&T[0], &T[16], Tq);
+    std::vector<float> g;
+    StepInfo si;
+    for (int i = 0; i < iters + 1; ++i) {
+      Tq[3] = (i & 1) * 0.005f;  // 키프레임과 5 mm 안: 새 키프레임 아님
+      si = eng.step(img.data(), nullptr, 0, &Km[0], Tq, K);
+      if (i) g.push_back(si.run.gpu_ms);
+    }
+    std::sort(g.begin(), g.end());
+    std::printf("%s stream K=%d (views %d): gpu %.1f ms (p50) %.1f ms (min), host calls %d, engine %.0f MB\n",
+                eng.net().cfg().name.c_str(), K, si.views, g[g.size() / 2], g[0], si.run.launches, eng.device_bytes() / 1048576.0);
+    return 0;
   }
   eng.run(K, slots.data(), Km.data(), T.data());  // 그래프 잡기
   std::vector<float> gpu, wall;

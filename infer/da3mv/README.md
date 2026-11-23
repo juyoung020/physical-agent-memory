@@ -26,7 +26,12 @@ da3mv_select_views(n, T_wc, speed, target, k, opts)
                                      pairwise baseline ≥ min_baseline (default 5 cm), ≤ max_dist from the target,
                                      optical axes ≤ max_angle_deg, joint speed ≤ max_speed
 da3mv_device_bytes / da3mv_weight_bytes   memory in use / resident weights
+da3mv_step(rgb | rgb_dev, K, T_wc, k)      streaming: current frame + k-1 keyframes from an internal ring (below);
+                                     depth / confidence of the current frame stay on the device
+da3mv_stream_config / da3mv_stream_reset   keyframe policy (kf_min_dist 2 cm, kf_min_angle 8°, selection opts) / empty ring
 ```
+
+**Streaming** (`da3mv_step`, for the live map): every frame is the current image plus up to k − 1 keyframes picked from a ring of `slots` keyframes (`da3mv_select_views` rules, current frame first). The per-view blocks before the first cross-view block do not depend on other views or on poses, so each keyframe's tokens after block `alt_start − 1` are cached once (4 MB per keyframe for LARGE) and only the current image is encoded; the cross-view blocks, the camera decoder of all views and the DPT head of the current view run per frame. The current frame becomes a keyframe (oldest slot replaced) when it is ≥ 2 cm or ≥ 8° from every keyframe in the ring. Metric scale is the same Umeyama fit to the FK poses (one view: last scale). The cached path gives bit-identical depth to the batch path with the same views (`rust/examples/mvstream`).
 
 Memory: all device memory is taken once at open (no allocation per batch) with `cudaMallocAsync`; inside pam-infer the allocator is the core process pool (`Tensor::empty`, counted against `set_memory_limit`). Weights are resident in fp16 (matrices) and fp32 (biases, norms): LARGE 758 MB; with K = 4 the whole engine is 1.42 GB.
 
@@ -39,10 +44,11 @@ Build alone: `cmake -S infer/da3mv -B infer/da3mv/build -DCMAKE_CUDA_COMPILER=/u
 | Tool | Does |
 |---|---|
 | `da3mv_parity <model> <ref dir> <views.json>` | layer-by-layer comparison with an official PyTorch fp32 dump (made once outside the repo) |
-| `da3mv_bench <model> [K]` | latency of one K-view batch (CUDA graph), memory |
+| `da3mv_bench <model> [K] [iters] [w] [h] [stream]` | latency of one K-view batch or one streaming step (CUDA graphs), memory |
 | `da3mv_kbench` | kernel throughput (GEMM, conv, attention) |
 | `rust/examples/mvdump` | picks K keyframes per evaluation frame of the demo recordings (FK poses, 0.23 s camera lag), writes the depth as a PAM `Da3File` (`DA3L0001`) |
 | `da3mv_core_test <model> [K]` | `pam_open("da3mv")` + `pam_depth_mv` through pam-infer core, core pool usage |
+| `rust/examples/mvstream <model> <episode> [K]` | streams a demo episode through `da3mv_step`: per-frame GPU time, keyframes, stream vs batch depth |
 | `rust/examples/mveval` · `mvpeek` · `mvpose` | desk / eraser metrics from a depth file · height map of one frame · views + poses as JSON |
 
 ## Results (RTX 5070 Ti, shared with the running PAM live + replay servers)
@@ -86,6 +92,7 @@ Build alone: `cmake -S infer/da3mv -B infer/da3mv/build -DCMAKE_CUDA_COMPILER=/u
 | 2 | 53 / 41 ms | 155 / 146 ms |
 | 4 | 123 / 83 ms | 315 / 296 ms |
 | 8 | 243 / 169 ms | 655 / 488 ms |
+| stream, K = 4 (current + 3 cached keyframes) | 54 / 53 ms (idle GPU); 55–90 ms p50 on a demo episode with the PAM servers running | — |
 
 Device memory (weights + buffers): LARGE 1.42 GB at K = 4 (758 MB weights), 1.66 GB at K = 8; GIANT 3.31 / 3.69 GB. Per batch the host issues 3 + K calls (pose upload, K ring-slot copies, one graph launch of 704 nodes for LARGE K = 8, output resize) and copies 36 B × K up and down; depth stays on the device. Kernel throughput (`da3mv_kbench`, best of 20): GEMM 57–74 TFLOPS, 3×3 conv 26–62 TFLOPS, flash attention 75 TFLOPS (7,784 tokens) / 66 TFLOPS (8 × 973 tokens). Details: [BENCH.md](BENCH.md).
 

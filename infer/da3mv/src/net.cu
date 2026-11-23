@@ -123,6 +123,7 @@ void Net::init(const std::string& dir, int H, int W, int max_views, cudaStream_t
     D3_CHECK(cj.find("\"vitl\"") != std::string::npos, "%s: only vitl / vitg any-view models", dir.c_str());
     cfg_.name = "vitl";
   }
+  D3_CHECK(cfg_.alt_start > 0 && cfg_.out_layers[0] > cfg_.alt_start, "out layers must follow alt_start");
   D3_CHECK(cj.find("\"cam_enc\"") != std::string::npos, "%s: model has no camera encoder", dir.c_str());
   st_w_ = std::make_unique<SafeTensors>(dir + "/model.safetensors");
   w_ = st_w_.get();
@@ -366,13 +367,20 @@ void Net::head(int v) {
   head_out(t1_, oc3_b_[0], oc3_b_[1], depth_ + int64_t(v) * H * W, conf_ + int64_t(v) * H * W, int64_t(H) * W, st_);
 }
 
-void Net::forward(int B, bool cam) {
+void Net::forward_pre(int B) {
   D3_CHECK(B >= 1 && B <= maxB_, "views %d (max %d)", B, maxB_);
-  const int C = cfg_.C, T = T_;
-  const int64_t R = int64_t(B) * T;
+  const int C = cfg_.C;
   patchify(img_, B, H_, W_, patches_, st_);
   gemm(patches_, kPK, pe_w_, kPK, int64_t(B) * np_, C, kPK, ef(tmpf_, C), st_);
   tokens_init(tmpf_, pe_b_, cls_, pos_, x_, B, np_, C, st_);
+  for (int i = 0; i < cfg_.alt_start; ++i)
+    block(x_, B, T_, C, cfg_.heads, blk_[i], kLocal, cfg_.rope_start >= 0 && i >= cfg_.rope_start, 1e-6f, pw_);
+}
+
+void Net::forward_from(int B, bool cam, int nhead) {
+  D3_CHECK(B >= 1 && B <= maxB_, "views %d (max %d)", B, maxB_);
+  const int C = cfg_.C, T = T_;
+  const int64_t R = int64_t(B) * T;
   if (cam) {
     cam_enc(B);
   } else {
@@ -385,30 +393,37 @@ void Net::forward(int B, bool cam) {
       if (cfg_.out_layers[s] == i) return s;
     return -1;
   };
-  for (int i = 0; i < cfg_.depth; ++i) {
+  for (int i = cfg_.alt_start; i < cfg_.depth; ++i) {
     if (i == cfg_.alt_start) set_token0(x_, cam_tok_, B, T, C, st_);
-    const bool global = cfg_.alt_start >= 0 && i >= cfg_.alt_start && i % 2 == 1;
+    const bool global = i % 2 == 1;
     const bool rope = cfg_.rope_start >= 0 && i >= cfg_.rope_start;
     block(x_, B, T, C, cfg_.heads, blk_[i], global ? kGlobal : kLocal, rope, 1e-6f, pw_);
     if (!global && (is_out(i) >= 0 || is_out(i + 1) >= 0))
       D3_CUDA(cudaMemcpyAsync(lbuf_, x_, size_t(R) * C * 4, cudaMemcpyDeviceToDevice, st_));
     const int s = is_out(i);
     if (s >= 0) {
-      layer_norm<float>(x_, C, C, nullptr, 0, 0, xn_, C, R, norm_g_, norm_b_, 1e-5f, st_);
-      layer_norm<half>(lbuf_, C, C, xn_, C, C, F_[s], 2 * C, R, hn_g_, hn_b_, 1e-5f, st_);
+      // 머리는 앞 nhead 장만: 그 행만 정규화
+      const int64_t Rh = int64_t(nhead) * T;
+      layer_norm<float>(x_, C, C, nullptr, 0, 0, xn_, C, Rh, norm_g_, norm_b_, 1e-5f, st_);
+      layer_norm<half>(lbuf_, C, C, xn_, C, C, F_[s], 2 * C, Rh, hn_g_, hn_b_, 1e-5f, st_);
       if (s == 3) {
         f2h(lbuf_, T * C, cd_in_, 2 * C, B, C, st_);
         f2h(x_, T * C, cd_in_ + C, 2 * C, B, C, st_);
       }
     }
   }
-  for (int v = 0; v < B; ++v) head(v);
+  for (int v = 0; v < nhead; ++v) head(v);
   // 카메라 복호기(bias 는 decode_pose 에서)
   gemm(cd_in_, 2 * C, cd_w0_, 2 * C, B, 2 * C, 2 * C, eh(cd_h_, 2 * C, cd_b0_, kRelu), st_);
   gemm(cd_h_, 2 * C, cd_w2_, 2 * C, B, 2 * C, 2 * C, eh(cd_in_, 2 * C, cd_b2_, kRelu), st_);
   gemm(cd_in_, 2 * C, cd_t_, 2 * C, B, 3, 2 * C, ef(pose_out_, 9), st_);
   gemm(cd_in_, 2 * C, cd_q_, 2 * C, B, 4, 2 * C, ef(pose_out_ + 3, 9), st_);
   gemm(cd_in_, 2 * C, cd_f_, 2 * C, B, 2, 2 * C, ef(pose_out_ + 7, 9), st_);
+}
+
+void Net::forward(int B, bool cam) {
+  forward_pre(B);
+  forward_from(B, cam, B);
 }
 
 void Net::decode_pose(int B, std::vector<float>& enc) {

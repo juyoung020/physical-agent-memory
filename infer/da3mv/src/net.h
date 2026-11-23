@@ -33,6 +33,11 @@ class Net {
   // 장치 입력: img_ fp16 [B][H][W][3](preprocess 결과), pose_in_ [B][9](cam=true 일 때)
   // 장치 출력: depth_, conf_ [B][H][W], pose_out_ [B][9](원시 t · q · fov 로짓 전, bias 미포함: decode_pose 참고)
   void forward(int B, bool cam);
+  // 둘로 나눈 실행: forward_pre = 조각 묻기 + 시점별 블록 [0, alt_start)(카메라 · 다른 시점과 무관, 키프레임마다 한 번이면 됨) →
+  // x_ [B][T][C]. forward_from = 카메라 토큰 + 블록 [alt_start, depth) + 앞 nhead 장의 머리 + 카메라 복호기(전 시점)
+  void forward_pre(int B);
+  void forward_from(int B, bool cam, int nhead);
+  int tokens() const { return T_; }
   // pose_out_ 를 받아 bias · relu 를 붙인 pose_enc [B][9] (t xyz, q xyzw, fov_h, fov_w)
   void decode_pose(int B, std::vector<float>& enc);
 

@@ -25,7 +25,11 @@ da3mv_select_views(n, T_wc, speed, target, k, opts)
                                      키프레임 고르기(호스트, 모델 없이): 대상 먼저, 그다음 카메라 중심 최원점 표집. 고른 것끼리
                                      기선 ≥ min_baseline(기본 5 cm), 대상과 거리 ≤ max_dist, 광축 각 ≤ max_angle_deg, 관절 속도 ≤ max_speed
 da3mv_device_bytes / da3mv_weight_bytes   쓰는 메모리 / 상주 가중치
+da3mv_step(rgb | rgb_dev, K, T_wc, k)      스트리밍: 현재 사진 + 내부 링 키프레임 k-1 장(아래). 현재 사진의 깊이 · 신뢰도는 장치에 남음
+da3mv_stream_config / da3mv_stream_reset   키프레임 정책(kf_min_dist 2 cm, kf_min_angle 8°, 고르기 설정) / 링 비우기
 ```
+
+**스트리밍**(`da3mv_step`, 실시간 지도용): 매 프레임 = 현재 사진 + `slots` 칸 키프레임 링에서 고른 최대 k − 1 장(`da3mv_select_views` 규칙, 현재 사진이 첫째). 첫 교차 시점 블록 전의 시점별 블록은 다른 시점 · 자세와 무관해서, 키프레임마다 블록 `alt_start − 1` 뒤 토큰을 한 번 캐시하고(LARGE 키프레임당 4 MB) 현재 사진만 인코딩한다. 교차 시점 블록, 전 시점 카메라 복호기, 현재 사진의 DPT 머리는 매 프레임 돈다. 현재 사진이 링의 모든 키프레임과 2 cm 이상 또는 8° 이상 다르면 새 키프레임(가장 오래된 칸 교체). 미터 크기는 같은 FK 자세 Umeyama(한 장이면 마지막 크기). 캐시 경로 깊이는 같은 시점의 묶음 경로와 비트까지 같다(`rust/examples/mvstream`).
 
 메모리: 장치 메모리는 열 때 한 번 `cudaMallocAsync` 로 잡고(묶음마다 할당 없음), pam-infer 안에서는 core 프로세스 풀(`Tensor::empty`, `set_memory_limit` 상한에 셈)에서 받는다. 가중치는 fp16(행렬) · fp32(bias, 정규화)로 상주: LARGE 758 MB, K = 4 에서 엔진 전체 1.42 GB.
 
@@ -38,10 +42,11 @@ da3mv_device_bytes / da3mv_weight_bytes   쓰는 메모리 / 상주 가중치
 | 도구 | 하는 일 |
 |---|---|
 | `da3mv_parity <모델> <기준 폴더> <views.json>` | 공식 PyTorch fp32 덤프(저장소 밖에서 한 번 만듦)와 층별 비교 |
-| `da3mv_bench <모델> [K]` | K 시점 한 묶음 지연(CUDA 그래프) · 메모리 |
+| `da3mv_bench <모델> [K] [반복] [w] [h] [stream]` | K 시점 한 묶음 또는 스트리밍 한 걸음 지연(CUDA 그래프) · 메모리 |
 | `da3mv_kbench` | 커널 처리량(GEMM, conv, 주의) |
 | `rust/examples/mvdump` | 데모 녹화의 평가 장면마다 키프레임 K 장을 골라(FK 자세, 카메라 지연 0.23 s) 깊이를 PAM `Da3File`(`DA3L0001`)로 씀 |
 | `da3mv_core_test <모델> [K]` | pam-infer core 로 `pam_open("da3mv")` + `pam_depth_mv`, core 풀 사용량 |
+| `rust/examples/mvstream <모델> <에피소드> [K]` | 데모 에피소드를 `da3mv_step` 으로 흘림: 프레임당 GPU 시간, 키프레임, 스트리밍 ↔ 묶음 깊이 |
 | `rust/examples/mveval` · `mvpeek` · `mvpose` | 깊이 파일의 책상 · 지우개 지표(정답 상자 투영) · 한 장면 높이 지도 · 시점 + 자세 JSON |
 
 ## 결과(RTX 5070 Ti, PAM 실시간 · 재생 서버와 함께 씀)
@@ -85,6 +90,7 @@ da3mv_device_bytes / da3mv_weight_bytes   쓰는 메모리 / 상주 가중치
 | 2 | 53 / 41 ms | 155 / 146 ms |
 | 4 | 123 / 83 ms | 315 / 296 ms |
 | 8 | 243 / 169 ms | 655 / 488 ms |
+| 스트리밍 K = 4(현재 + 캐시 키프레임 3) | 54 / 53 ms(빈 GPU), PAM 서버가 돌 때 데모 에피소드 p50 55–90 ms | — |
 
 장치 메모리(가중치 + 버퍼): LARGE K = 4 1.42 GB(가중치 758 MB), K = 8 1.66 GB, GIANT 3.31 / 3.69 GB. 묶음마다 호스트 호출은 3 + K 번(자세 올림, 링버퍼 칸 복사 K, 그래프 띄우기 하나(LARGE K = 8 은 노드 704), 출력 크기 되돌림), 오가는 복사는 36 B × K 씩, 깊이는 장치에 남는다. 커널 처리량(`da3mv_kbench`, 20 번 중 최소): GEMM 57–74 TFLOPS, 3×3 conv 26–62 TFLOPS, flash 주의 75 TFLOPS(7,784 토큰) / 66 TFLOPS(8 × 973 토큰). 자세히: [BENCH.md](BENCH.md).
 
