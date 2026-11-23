@@ -1737,6 +1737,7 @@ $("b_q").onclick = () => { quality = quality === "high" ? "low" : "high"; applyQ
 if (QS.get("ui") === "0") document.body.classList.add("ui-off");
 // 크기 확인용: ?dbg=robotbox 면 5 초 뒤 로봇 그룹 · 지도의 세계 경계 상자(m)를 제목에
 if (QS.get("dbg") === "robotbox") setTimeout(() => { const b = new THREE.Box3(); if (robotGrp) for (const n of ["base", "shoulder", "upper_arm", "lower_arm", "wrist", "gripper", "moving_jaw_so101_v1"]) { const g = robotGrp.getObjectByName(n); if (g) g.traverse(o => { if (o.isMesh) b.expandByObject(o); }); } const r = v => [v.x, v.y, v.z].map(x => Math.round(x * 1000)); document.title = "ROBOTBOX " + JSON.stringify({ min:r(b.min), max:r(b.max), size:r(b.getSize(new THREE.Vector3())), fov:camera.fov }); }, 6000);
+if (QS.get("camview") === "1") setTimeout(() => setCamView(true), 1500);   // 캡처용: 카메라 시점으로 열기
 if (QS.get("surf") === "0") $("c_surf").checked = false;   // 캡처용: 표면 지도 끄기
 if (QS.get("pts") === "0") setTimeout(() => { $("c_scene").checked = false; $("c_scene").dispatchEvent(new Event("change")); }, 1500);   // 캡처용: 점 지도 끄기
 if (QS.get("panel") === "1") togglePanel(true);

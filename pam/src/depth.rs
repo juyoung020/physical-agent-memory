@@ -315,6 +315,9 @@ pub struct Da3MvLive {
     pub last_ms: f64,
     /// 마지막 장면의 신뢰도(w×h, 0..1 로 줄인 것)
     pub conf: Vec<f32>,
+    /// 마지막 장면의 미터 배율(Umeyama) · 쓴 시점 수
+    pub last_scale: f32,
+    pub last_views: i32,
 }
 impl Da3MvLive {
     pub fn open(dir: &Path, k: usize, mem_mb: usize) -> Result<Da3MvLive, String> {
@@ -325,7 +328,7 @@ impl Da3MvLive {
         if let Some(b) = std::env::var("PAM_DA3MV_BASE").ok().and_then(|s| s.parse::<f32>().ok()) {
             m.depth_config(&pam_infer::DepthStreamOpts { kf_min_dist: 0.02, kf_min_angle_deg: 8.0, min_baseline: b, max_dist: 0.25, max_angle_deg: 40.0 })?;
         }
-        Ok(Da3MvLive { m, k: k.clamp(1, 8), last_ms: 0.0, conf: vec![] })
+        Ok(Da3MvLive { m, k: k.clamp(1, 8), last_ms: 0.0, conf: vec![], last_scale: 0.0, last_views: 0 })
     }
     fn k9(i: &kin::Intr) -> [f32; 9] {
         [i.f as f32, 0.0, i.cx as f32, 0.0, i.fy as f32, i.cy as f32, 0.0, 0.0, 1.0]
@@ -342,7 +345,9 @@ impl Da3MvLive {
     }
     pub fn run(&mut self, rgb: &[u8], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr) -> Result<(Vec<f32>, usize, usize), String> {
         let t0 = std::time::Instant::now();
-        let (z, c, _info) = self.m.depth_step(rgb, w, h, &Self::k9(intr), &Self::t_wc(cam), self.k)?;
+        let (z, c, info) = self.m.depth_step(rgb, w, h, &Self::k9(intr), &Self::t_wc(cam), self.k)?;
+        self.last_scale = info.scale;
+        self.last_views = info.views;
         // 신뢰도(exp + 1 ≥ 1) → 0..1
         self.conf = c.iter().map(|x| ((x - 1.0) / 4.0).clamp(0.05, 1.0)).collect();
         self.last_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -367,6 +372,9 @@ pub struct DepthDone {
     pub z: Vec<f32>,
     /// 신뢰도 0..1(w×h)
     pub conf: Vec<f32>,
+    /// 엔진 미터 배율 · 시점 수
+    pub scale: f32,
+    pub views: i32,
     pub ms: f64,
 }
 pub struct Da3MvWorker {
@@ -399,7 +407,7 @@ impl Da3MvWorker {
                     let t0 = std::time::Instant::now();
                     if let Ok((z, _, _)) = mv.run(&job.rgb, job.w, job.h, &job.cam, &job.intr) {
                         let conf = std::mem::take(&mut mv.conf);
-                        let _ = dtx.send(DepthDone { job, z, conf, ms: t0.elapsed().as_secs_f64() * 1e3 });
+                        let _ = dtx.send(DepthDone { job, z, conf, scale: mv.last_scale, views: mv.last_views, ms: t0.elapsed().as_secs_f64() * 1e3 });
                     }
                     b2.store(false, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -426,4 +434,31 @@ pub fn align_metric(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: &kin::
         Some(a) if a.fit_absrel < 0.06 => a.z,
         _ => z.to_vec(),
     }
+}
+
+/// 실시간 미터 깊이의 책상 맞춤(장면마다): 책상이 보이면 선형 맞춤 a · b 를 기억해 쓰고, 안 보이면 마지막 a · b(없으면 미터 그대로).
+/// 장면마다 (시각, 엔진 배율, 시점 수, a, b, 책상 오차, 맞춤 여부)를 `data/depth_scale.jsonl` 에 남김(원인 분리용)
+pub fn align_metric_track(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, desk: &dyn Fn(usize, usize) -> bool, t: f64, scale: f32, views: i32) -> Vec<f32> {
+    static LAST: std::sync::Mutex<Option<(f64, f64)>> = std::sync::Mutex::new(None);
+    static LOG: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+    let a = align(z, w, h, Kind::Depth, cam, intr, desk, None, None).filter(|a| a.fit_absrel < 0.06);
+    let (out, ab, rel, fit) = match a {
+        Some(a) => {
+            *LAST.lock().unwrap() = Some(a.ab);
+            (a.z, a.ab, a.fit_absrel, true)
+        }
+        None => match *LAST.lock().unwrap() {
+            Some(ab) => (apply_fit(z, w, h, Kind::Depth, w, h, ab).z, ab, f64::NAN, false),
+            None => (z.to_vec(), (1.0, 0.0), f64::NAN, false),
+        },
+    };
+    let mut lg = LOG.lock().unwrap();
+    if lg.is_none() {
+        *lg = std::fs::OpenOptions::new().create(true).append(true).open(crate::home("~/pam/data/depth_scale.jsonl")).ok();
+    }
+    if let Some(f) = lg.as_mut() {
+        use std::io::Write;
+        let _ = writeln!(f, "{}", serde_json::json!({"t": t, "scale": scale, "views": views, "a": ab.0, "b": ab.1, "desk_absrel": rel, "fit": fit, "cam_z": cam.p[2]}));
+    }
+    out
 }

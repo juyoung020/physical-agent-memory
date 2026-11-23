@@ -145,6 +145,9 @@ pub struct DetView {
     pub kept: bool,
     /// 책상 발자국 중심(남긴 것만)
     pub ctr: Option<[f64; 2]>,
+    /// 발자국 긴 변 · 짧은 변(m, 남긴 것만)과 SAM 3 프롬프트 이름(이름 표에 있는 것)
+    pub size: Option<[f64; 2]>,
+    pub label: Option<String>,
 }
 
 pub struct Out {
@@ -191,7 +194,7 @@ impl Perception {
             let j = &d.job;
             let ex = excl.now_q(robot, &j.q, &j.intr);
             let desk = |u: usize, v: usize| !ex.contains(u as f64, v as f64);
-            let z = crate::depth::align_metric(&d.z, j.w, j.h, &j.cam, &j.intr, &desk);
+            let z = crate::depth::align_metric_track(&d.z, j.w, j.h, &j.cam, &j.intr, &desk, j.t, d.scale, d.views);
             let skip = |u: usize, v: usize| ex.contains(u as f64, v as f64);
             let conf = (d.conf.len() == z.len()).then_some(&d.conf[..]);
             match mono.as_ref().and_then(|m| m.slam.as_ref()) {
@@ -704,6 +707,8 @@ impl Perception {
                     id: j.and_then(|j| report.matched[j]),
                     kept: j.is_some(),
                     ctr: j.map(|j| [kept[j].1.ctr[0], kept[j].1.ctr[1]]),
+                    size: j.map(|j| [kept[j].1.len, kept[j].1.wid]),
+                    label: self.det_labels.get(k).cloned().flatten(),
                 }
             })
             .collect();

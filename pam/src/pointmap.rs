@@ -347,7 +347,9 @@ impl HeightMap {
             } else if d < zo - tau {
                 sf.conflict = sf.conflict.saturating_add(1);
                 st.conflict += 1;
-                if sf.conflict >= 3 && sf.conflict > sf.support {
+                // 책상 칸(FK 평면)은 훨씬 더 엄격히(먼 · 배율 틀린 장면 몇 개가 책상을 지우지 않게)
+                let need = if sf.desk { 3 * sf.support as u32 + 6 } else { sf.support as u32 };
+                if sf.conflict >= 3 && sf.conflict as u32 > need {
                     kill.push(*k);
                 }
             }
