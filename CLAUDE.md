@@ -5,7 +5,9 @@
 - 입력은 손목 C270 RGB 한 장 + 관절값. 카메라 자세 = FK(관절값) × 보정된 손목 카메라(`so101_task_robot.xml`), 책상 z = −0.015.
 
 ## 언어
-- 코드는 Rust(원본과 같음) 또는 C++/CUDA. 파이썬은 한 번 쓰는 확인(`tools/py/`)에만.
+- 코드는 Rust · C++ · CUDA 만. 파이프라인 · 도구 · 모델 내보내기 모두 이 언어로 쓰고, 저장소에 파이썬 파일을 두지 않는다.
+- 모델은 safetensors 를 C++/CUDA(또는 Rust)에서 직접 읽어 TensorRT 네트워크 정의 API 나 직접 짠 CUDA 커널로 돌린다(선례: `~/ObjectSAM/depth` 의 DA3, `~/ObjectSAM` CropFormer teacher).
+- 수치 일치 확인에 참고 실행이 꼭 필요하면 저장소 밖에서 한 번 쓰고 지운다.
 
 ## 팔 · 카메라 · GPU
 - 7755(서보) · 7756(카메라)에는 읽기만: `{"cmd":"state"}` 와 `frame`. 코드에 움직임 · 서보 · 토크 명령을 만들 길이 없게 둔다(`source::StateReader`).

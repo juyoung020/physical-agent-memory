@@ -61,4 +61,4 @@ pam — 한 프로세스
 | `pam/` | 실행 파일: 입력(`source`), 장면 처리(`pipe`), 점 지도(`pointmap`), 단안 깊이(`depth`), 뷰어 파일(`viewer`), 끝점(`srv`), 검증(`eval`) |
 | `viewer/sgview/`, `common/` | 원본에서 가져온 뷰어 · 공통 조각 |
 | `integration/` | skillarm 연결(C++ 클라이언트 헤더, api 패치 제안, 스킬 md) |
-| `tools/` | `validate.sh`, 한 번 쓰는 확인(`py/fk_check.py`) |
+| `tools/` | `validate.sh`. FK 확인은 `kin` 예제 `fk`(MuJoCo 와 2,995 자세에서 1e-15 일치, 2026-11-24) |
