@@ -1334,9 +1334,14 @@ pub fn stdump(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) {
 pub fn livebuild(robot: &kin::Robot, rec: &Path, out: &Path, every: usize) -> serde_json::Value {
     unsafe { std::env::set_var("PAM_DEPTH_LOG", out.with_extension("depth.jsonl")) };
     let _ = std::fs::remove_file(out.with_extension("depth.jsonl"));
-    let cache = rec.join("da3mv_k4");
+    // 시점 수 K(PAM_LB_K, 기본 4) · 신뢰도 가중(PAM_LB_CONF=1)
+    let lb_k: usize = std::env::var("PAM_LB_K").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+    let lb_conf = std::env::var("PAM_LB_CONF").is_ok_and(|s| s == "1");
+    let res_tag = std::env::var("PAM_DA3MV_RES").map(|r| format!("_r{r}")).unwrap_or_default();
+    let cache = rec.join(format!("da3mv_k{lb_k}{res_tag}"));
     let _ = std::fs::create_dir_all(&cache);
     let mut mv: Option<crate::depth::Da3MvLive> = None;
+    let mut da3_ms: Vec<f64> = vec![];
     let excl = pipe::Excl::new(robot, &crate::home("~/skillarm/models/so101/assets"));
     let mut sr = crate::slamrun::SlamRun::start().unwrap_or_else(|e| panic!("{e}"));
     let mut map = crate::pointmap::HeightMap::default();
@@ -1346,7 +1351,7 @@ pub fn livebuild(robot: &kin::Robot, rec: &Path, out: &Path, every: usize) -> se
             let p = &pl.p;
             let ex = excl.now_q(robot, &p.q, &p.intr);
             let skip = |u: usize, v: usize| ex.contains(u as f64, v as f64);
-            map.integrate(&crate::pointmap::MapFrame { rgb: &p.rgb, w: p.w, h: p.h, cam: pl.cam, intr: p.intr, z: Some(&p.z), conf: None, skip: &skip, obj: None });
+            map.integrate(&crate::pointmap::MapFrame { rgb: &p.rgb, w: p.w, h: p.h, cam: pl.cam, intr: p.intr, z: Some(&p.z), conf: if p.conf.len() == p.w * p.h { Some(&p.conf) } else { None }, skip: &skip, obj: None });
             *agree += map.last.agree;
             *conflict += map.last.conflict;
         }
@@ -1365,33 +1370,44 @@ pub fn livebuild(robot: &kin::Robot, rec: &Path, out: &Path, every: usize) -> se
         let intr = robot.intrinsics(w, h);
         // DA3 출력: 저장해 둔 것(머리 = 배율 f32 · 시점 수 i32, 뒤 = 깊이 f32) 또는 지금 돌림
         let cf = cache.join(format!("{i:06}.bin"));
-        let (z, scale, views) = match std::fs::read(&cf) {
-            Ok(bb) if bb.len() == 8 + w * h * 4 => {
+        // 저장 형식: 배율 f32 · 시점 수 i32 · 깊이 f32 × n(· 신뢰도 u8 × n, 0..255 = 0..1 — 새 저장분만)
+        let n_px = w * h;
+        let (z, conf, scale, views) = match std::fs::read(&cf) {
+            Ok(bb) if bb.len() == 8 + n_px * 4 || bb.len() == 8 + n_px * 5 => {
                 let s = f32::from_le_bytes(bb[0..4].try_into().unwrap());
                 let v = i32::from_le_bytes(bb[4..8].try_into().unwrap());
-                (bb[8..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>(), s, v)
+                let z: Vec<f32> = bb[8..8 + n_px * 4].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+                let conf: Vec<f32> = if bb.len() == 8 + n_px * 5 { bb[8 + n_px * 4..].iter().map(|x| *x as f32 / 255.0).collect() } else { vec![] };
+                (z, conf, s, v)
             }
             _ => {
-                let m = mv.get_or_insert_with(|| crate::depth::Da3MvLive::open(&crate::home("~/pam/models/da3/DA3-LARGE"), 4, 0).unwrap_or_else(|e| panic!("da3mv: {e}")));
+                let m = mv.get_or_insert_with(|| crate::depth::Da3MvLive::open(&crate::home("~/pam/models/da3/DA3-LARGE"), lb_k, 0).unwrap_or_else(|e| panic!("da3mv: {e}")));
                 let Ok((z, _, _)) = m.run(&rgb, w, h, &cam, &intr) else { continue };
                 let (s, v) = (m.last_scale, m.last_views as i32);
-                let mut bb = Vec::with_capacity(8 + z.len() * 4);
+                let conf = m.conf.clone();
+                da3_ms.push(m.last_ms);
+                let mut bb = Vec::with_capacity(8 + n_px * 5);
                 bb.extend_from_slice(&s.to_le_bytes());
                 bb.extend_from_slice(&v.to_le_bytes());
                 for x in &z {
                     bb.extend_from_slice(&x.to_le_bytes());
                 }
+                if conf.len() == n_px {
+                    bb.extend(conf.iter().map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8));
+                }
                 let _ = std::fs::write(&cf, bb);
-                (z, s, v)
+                (z, conf, s, v)
             }
         };
+        // 신뢰도 가중(PAM_LB_CONF=1): 실시간처럼 DA3 신뢰도를 지도 무게로
+        let conf = if lb_conf { conf } else { vec![] };
         let ex = excl.now_q(robot, &q, &intr);
         let desk = |u: usize, v: usize| !ex.contains(u as f64, v as f64);
         let zz = crate::depth::align_metric_track(&z, w, h, &cam, &intr, &desk, it.t, scale, views);
         let ok = crate::depth::last_fit_ok();
         n += 1;
         n_ok_depth += ok as usize;
-        sr.push(crate::slamrun::Pending { t: it.t, rgb, w, h, z: zz, conf: vec![], intr, q, fk: cam, depth_ok: ok });
+        sr.push(crate::slamrun::Pending { t: it.t, rgb, w, h, z: zz, conf, intr, q, fk: cam, depth_ok: ok });
         let t0 = std::time::Instant::now();
         while sr.n_out + 1 < sr.n_in && t0.elapsed().as_secs_f64() < 2.0 {
             integrate(&mut sr, &mut map, &mut agree, &mut conflict);
@@ -1412,7 +1428,7 @@ pub fn livebuild(robot: &kin::Robot, rec: &Path, out: &Path, every: usize) -> se
         o.remove("traj");
         o.remove("node_pos");
     }
-    serde_json::json!({"frames": n, "depth_ok": n_ok_depth, "slam": s, "conflict_rate": conflict as f64 / (agree + conflict).max(1) as f64, "map": zstat(&pts)})
+    serde_json::json!({"frames": n, "depth_ok": n_ok_depth, "slam": s, "conflict_rate": conflict as f64 / (agree + conflict).max(1) as f64, "map": zstat(&pts), "da3_ms_p50": pct_ms(&mut da3_ms, 0.5), "da3_ms_p95": pct_ms(&mut da3_ms, 0.95), "da3_runs": da3_ms.len()})
 }
 
 /// mapeval foot <ply> <x> <y> [반지름 m]: (x, y) 둘레 책상 위 3–40 mm 점의 발자국(주축 길이 · 폭, p2–p98) — 알려진 물체 크기 축척 확인
@@ -1445,4 +1461,12 @@ pub fn foot(pts: &[([f32; 3], [u8; 3])], x: f64, y: f64, r: f64) -> serde_json::
     b.sort_by(|x, y| x.total_cmp(y));
     let span = |v: &Vec<f64>| (v[v.len() * 98 / 100] - v[v.len() * 2 / 100]) * 1000.0;
     serde_json::json!({"points": sel.len(), "center_mm": [(mx * 1000.0).round(), (my * 1000.0).round()], "long_mm": span(&a).round(), "short_mm": span(&b).round()})
+}
+
+fn pct_ms(v: &mut [f64], f: f64) -> f64 {
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    (v[((v.len() - 1) as f64 * f) as usize] * 10.0).round() / 10.0
 }
