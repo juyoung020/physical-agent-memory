@@ -368,11 +368,38 @@ fn save(app: &mut App, t: f64) {
     }
 }
 
+/// 실행 설정 파일(PAM_ENV_FILE, 기본 ~/pam/data/serve.env): `KEY=값` 줄을 시작 때 환경으로(값이 비면 지움).
+/// 감시자(tools/serve.sh)를 다시 띄우지 않고 서버만 재시작해 설정을 바꿀 수 있게(감시자가 가진 우선순위 권한을 잃지 않음)
+fn load_env_file() {
+    let p = std::env::var("PAM_ENV_FILE").map(PathBuf::from).unwrap_or_else(|_| home("~/pam/data/serve.env"));
+    let Ok(t) = std::fs::read_to_string(&p) else { return };
+    for l in t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        if let Some((k, v)) = l.split_once('=') {
+            let (k, v) = (k.trim(), v.trim());
+            // SAFETY: 시작 때 스레드를 띄우기 전에만 부름
+            unsafe {
+                if v.is_empty() {
+                    std::env::remove_var(k)
+                } else {
+                    std::env::set_var(k, v)
+                }
+            }
+        }
+    }
+    eprintln!("env file {}", p.display());
+}
+
 fn main() {
     let mut it = std::env::args().skip(1);
     let cmd = it.next().unwrap_or_else(|| "run".into());
     match cmd.as_str() {
         "run" => {
+            load_env_file();
+            // 뷰어 페이지를 저장소 파일에서(고치면 서버 재시작 없이 반영)
+            if std::env::var_os("SGVIEW_ASSETS").is_none() {
+                // SAFETY: 스레드를 띄우기 전
+                unsafe { std::env::set_var("SGVIEW_ASSETS", home("~/pam/viewer/sgview/assets")) };
+            }
             // 감시자: 장치 문맥이 망가지면(sticky CUDA 오류) 종료 코드 75 로 끝냄 → tools/serve.sh 가 다시 띄움
             std::thread::Builder::new()
                 .name("cuda-watch".into())
@@ -757,9 +784,14 @@ fn run(a: Args, sh: Arc<Shared>) {
         }
         // 사진에 보이는 팔 = 사진 도착 시각 − 지연의 관절값(보간)
         let ts = tf - a.lag;
-        let Some(ticks) = live.state_at(ts) else {
+        let Some(lagged) = live.state_at(ts) else {
             std::thread::sleep(Duration::from_millis(20));
             continue;
+        };
+        // PAM_POS_AT_FRAME=1: 카메라 서버가 사진 시각에 맞춘 관절 틱(pos_at_frame, 공유 메모리일 때)을 우선(지연 추정 0.23 s 대신)
+        let ticks = match *live.frame_pos.lock().unwrap() {
+            Some(p) if std::env::var("PAM_POS_AT_FRAME").is_ok_and(|s| s == "1") => p.to_vec(),
+            _ => lagged,
         };
         let ticks_prev = live.state_at(ts - 0.1).unwrap_or(ticks.clone());
         let q = kin::ticks_to_rad(&ticks);

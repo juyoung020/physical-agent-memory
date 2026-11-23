@@ -2379,16 +2379,8 @@ function buildRobot() {
   if (robotModel && robotModel.root.parent) robotModel.root.parent.remove(robotModel.root);   // keep the loaded model alive across rebuilds
   disposeGroup(gRobot);
   if (isHandheld()) { robotGrp = buildHandheld(); gRobot.add(robotGrp); gRobot.visible = opt("c_robot"); return; }
-  const body = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.22, 0.1), new THREE.MeshBasicMaterial({ color:0x2a2a30 }));
-  body.position.set(0, 0, 0.07);
-  const nose = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.16, 16), new THREE.MeshBasicMaterial({ color:0xe03030 }));
-  nose.rotation.z = -Math.PI / 2; nose.position.set(0.24, 0, 0.07);
-  const fov = new THREE.Shape(); fov.moveTo(0, 0); const a0 = -Math.PI / 6, a1 = Math.PI / 6;
-  for (let i = 0; i <= 12; i++) { const a = a0 + (a1 - a0) * i / 12; fov.lineTo(1.6 * Math.cos(a), 1.6 * Math.sin(a)); }
-  const wedge = new THREE.Mesh(new THREE.ShapeGeometry(fov), new THREE.MeshBasicMaterial({ color:0xe03030, transparent:true, opacity:0.14, side:THREE.DoubleSide, depthWrite:false }));
-  wedge.position.z = 0.04;
-  body.userData.fallback = nose.userData.fallback = true;   // replaced by the URDF model once it is loaded
-  robotGrp = new THREE.Group(); robotGrp.add(body, nose, wedge); gRobot.add(robotGrp);
+  // PAM: 이동 로봇 대체물(몸통 상자 · 빨간 코 · 앞 시야 부채꼴)은 그리지 않음 — 팔 모델(robot.json GLB)만, 서버 FK 자세를 받기 전엔 숨김
+  robotGrp = new THREE.Group(); robotGrp.visible = false; gRobot.add(robotGrp);
   attachRobotModel();
   gRobot.visible = opt("c_robot");
 }
@@ -2646,12 +2638,29 @@ startLive().then(live => { if (!live) { $("boot").classList.add("gone"); if (QS.
     }
     invalidate(); return true;
   }
-  async function arm() { try { const j = await (await fetch("/api/arm" + (QS.get("ticks") ? "?ticks=" + QS.get("ticks") : ""))).json();
-    if (!(j.links && placeLinks(j.links)) && j.joints && window.setJoints) window.setJoints(j.joints);
+  // PAM: /api/arm 을 66 ms 마다. 실패해도 계속 다시 부르므로 서버가 다시 뜨면 저절로 이어짐. 2 s 넘게 못 받으면 팔 · 절두체를 숨기고 '연결 끊김'
+  // (받기 전 기본 자세 · 원점 절두체를 그리지 않음). 링크 놓기가 실패해도 상태 줄은 갱신
+  let armOk = 0, armSeen = false;
+  async function arm() {
+    let j;
+    try { const r = await fetch("/api/arm" + (QS.get("ticks") ? "?ticks=" + QS.get("ticks") : ""), { cache:"no-store" }); if (!r.ok) return; j = await r.json(); } catch (e) { return; }
+    if (!j || !j.links) return;
+    armOk = performance.now(); armSeen = true;
+    try { if (!placeLinks(j.links) && j.joints && window.setJoints) window.setJoints(j.joints); } catch (e) { console.warn("arm links", e); }
+    if (robotGrp && !robotGrp.visible) { robotGrp.visible = true; invalidate(); }
+    camView.frust.visible = true;
     if (j.cam_view) applyCamView(j.cam_view);
     if (j.tcp) { tcp = j.tcp; pushTrail(j.tcp); if (follow) { controls.target.lerp(new THREE.Vector3(...tcp), 0.3); controls.update(); invalidate(); } }
-    if (j.status) bar.textContent = `팔: ${j.status} · 집게 ${Math.round((j.grip || 0) * 100)}%` + (j.skill ? ` · 스킬: ${j.skill}` : ""); } catch (e) {} }
+    if (j.status) bar.textContent = `팔: ${j.status} · 집게 ${Math.round((j.grip || 0) * 100)}%` + (j.skill ? ` · 스킬: ${j.skill}` : "");
+  }
   setInterval(arm, 66);
+  setInterval(() => {
+    const stale = !armSeen || performance.now() - armOk > 2000;
+    if (!stale) return;
+    if (robotGrp && robotGrp.visible) { robotGrp.visible = false; invalidate(); }
+    if (camView.frust.visible) { camView.frust.visible = false; invalidate(); }
+    bar.textContent = armSeen ? "팔: 연결 끊김(다시 잇는 중)" : "팔: 연결 중…";
+  }, 500);
 })();
 </script>
 <script src="/agent/chat.js"></script>   <!-- PAM: LLM agent chat panel (agent crate; 404 when the agent is off) -->

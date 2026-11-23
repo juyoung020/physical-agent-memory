@@ -646,7 +646,13 @@ fn handle_one(s: &mut TcpStream, st: &Arc<State>, line: &str) {
         }
     }
     match path {
-        "/" | "/index.html" => respond_static(&mut s, "text/html; charset=utf-8", INDEX_HTML.as_bytes()),
+        "/" | "/index.html" => {
+            // PAM: SGVIEW_ASSETS 폴더의 index.html 이 있으면 그것(서버 재시작 없이 뷰어 고침이 반영), 없으면 빌드에 넣은 것
+            match std::env::var("SGVIEW_ASSETS").ok().and_then(|d| fs::read(Path::new(&d).join("index.html")).ok()) {
+                Some(b) => respond(&mut s, 200, "text/html; charset=utf-8", "Cache-Control: no-cache\r\n", &b),
+                None => respond_static(&mut s, "text/html; charset=utf-8", INDEX_HTML.as_bytes()),
+            }
+        }
         "/three.min.js" => respond_static(&mut s, "application/javascript", THREE_JS),
         "/GLTFLoader.js" => respond_static(&mut s, "application/javascript", GLTF_JS),
         _ if path.starts_with("/robot/") => match ROBOT_FILES.iter().find(|(n, _)| *n == &path["/robot/".len()..]) {
