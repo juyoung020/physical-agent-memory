@@ -241,16 +241,33 @@ static TWIN: std::sync::OnceLock<TwinFn> = std::sync::OnceLock::new();
 pub fn set_twin_hook(f: TwinFn) {
     let _ = TWIN.set(f);
 }
-pub fn twin_plan(id: u32, to: Option<[f64; 2]>) -> Option<Value> {
-    if let Some(f) = TWIN.get() {
-        return Some(f(id, to)).filter(|v| v["error"].is_null());
+/// 계획기 시간 제한: 넘으면 오류(도구가 그대로 답함)
+pub const TWIN_TIMEOUT_S: f64 = 3.0;
+
+/// Ok(Some) = 계획기 답, Ok(None) = 계획기 없음 · 계획기가 오류로 답함(에이전트 IK 판정만), Err = 시간 초과 · 연결 실패
+pub fn twin_plan(id: u32, to: Option<[f64; 2]>) -> Result<Option<Value>, String> {
+    let limit = std::time::Duration::from_secs_f64(TWIN_TIMEOUT_S);
+    if TWIN.get().is_some() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(TWIN.get().map(|f| f(id, to)));
+        });
+        return match rx.recv_timeout(limit) {
+            Ok(Some(v)) => Ok(v["error"].is_null().then_some(v)),
+            Ok(None) => Ok(None),
+            Err(_) => Err(format!("physics planner timed out ({TWIN_TIMEOUT_S:.0} s); try again in a moment")),
+        };
     }
-    let base = std::env::var("PAM_TWIN_URL").ok()?;
+    let Ok(base) = std::env::var("PAM_TWIN_URL") else { return Ok(None) };
     let mut url = format!("{}/api/twin/plan?id={id}", base.trim_end_matches('/'));
     if let Some(p) = to {
         url += &format!("&to={:.4},{:.4}", p[0], p[1]);
     }
-    let a: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(std::time::Duration::from_secs(6))).build().into();
-    let v: Value = a.get(&url).call().ok()?.into_body().read_to_string().ok().and_then(|s| serde_json::from_str(&s).ok())?;
-    v["error"].is_null().then_some(v)
+    let a: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(limit)).build().into();
+    let body = a.get(&url).call().and_then(|r| r.into_body().read_to_string()).map_err(|e| match e {
+        ureq::Error::Timeout(_) => format!("physics planner timed out ({TWIN_TIMEOUT_S:.0} s); try again in a moment"),
+        e => format!("physics planner: {e}"),
+    })?;
+    let v: Value = serde_json::from_str(&body).map_err(|e| format!("physics planner json: {e}"))?;
+    Ok(v["error"].is_null().then_some(v))
 }

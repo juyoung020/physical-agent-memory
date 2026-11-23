@@ -159,13 +159,23 @@ impl Agent {
             emit(json!({"type": "done", "route": "local", "intent": "unparsed", "ms": rep.ms.round(), "cost_usd": 0.0}));
             return rep;
         }
-        // 2) 모델 계단
+        // 2) 모델 계단. 계획이 필요한 명령이면 그 종류(move · pick)를 기대함
+        let need_plan = router::plan_kind_hint(text, &l.lex);
         for (k, mk) in ladder.iter().enumerate() {
             let snap_len = s.history.len();
             let snap_pend = s.pending_tool.clone();
             let m = l.cfg.model(mk);
             emit(json!({"type": "route", "model": m.id, "effort": m.effort, "reason": rep.route_reason}));
-            match self.llm_turn(&l, &m, s, text, emit, &mut rep) {
+            let mut res = self.llm_turn(&l, &m, s, text, emit, &mut rep);
+            // 계획이 필요한 명령(옮겨 · 집어 …)인데 그 종류 계획 카드 없이 끝났으면(되묻기 · 거절 아님) 위 모델로 — 실패 신호 없는 오답 막기
+            if res.is_ok() && k + 1 < ladder.len() && rep.asked.is_none() {
+                if let Some(kind) = need_plan {
+                    if !rep.plans.iter().any(|p| p["kind"] == kind) {
+                        res = Err(Fail::Escalate(format!("expected a {kind} plan, none was made")));
+                    }
+                }
+            }
+            match res {
                 Ok(()) => {
                     rep.route = m.id.clone();
                     rep.intent = "llm".into();

@@ -387,3 +387,71 @@ expect_feasible = false
 expect_ids = [168]
 expect_numbers = [524]
 judge = "The reply says the arm cannot reach the sponge (distance 524 mm) and suggests moving it closer; it must not claim the move plan is ready."
+
+# ---------------------------------------------------------------- 옮기기 말 바꿈(물체 하나 + 자리 말 · 방향 · 거리)
+[[case]]
+id = "mvv-right10-ko"
+mem = "staged"
+kind = "move"
+text = "지우개를 오른쪽으로 10cm 옮겨"
+expect_tools = ["plan_move"]
+expect_plan = "move"
+expect_feasible = true
+expect_ids = [35]
+
+[[case]]
+id = "mvv-near-robot-ko"
+mem = "staged"
+kind = "move"
+text = "지우개를 로봇 앞 가까이 옮겨"
+expect_tools = ["plan_move"]
+expect_plan = "move"
+expect_feasible = true
+expect_ids = [35]
+
+[[case]]
+id = "mvv-keyboard-ko"
+mem = "staged"
+kind = "move"
+text = "지우개를 키보드 옆으로 옮겨"
+judge = "There is no keyboard in memory; the reply says so and asks to look around (it must not claim a plan)."
+
+[[case]]
+id = "mvv-left-bit-ko"
+mem = "staged"
+kind = "move"
+text = "지우개를 왼쪽으로 살짝 옮겨"
+expect_tools = ["plan_move"]
+expect_plan = "move"
+expect_feasible = true
+expect_ids = [35]
+
+[[case]]
+id = "mvv-center-ko"
+mem = "staged"
+kind = "move"
+text = "지우개를 책상 가운데로 옮겨"
+expect_tools = ["plan_move"]
+expect_plan = "move"
+expect_feasible = true
+expect_ids = [35]
+
+[[case]]
+id = "mvv-center-en"
+mem = "staged"
+kind = "move"
+text = "move the eraser to the middle of the desk"
+expect_tools = ["plan_move"]
+expect_plan = "move"
+expect_feasible = true
+expect_ids = [35]
+
+[[case]]
+id = "mvv-nudge-en"
+mem = "staged"
+kind = "move"
+text = "nudge the eraser left a bit"
+expect_tools = ["plan_move"]
+expect_plan = "move"
+expect_feasible = true
+expect_ids = [35]

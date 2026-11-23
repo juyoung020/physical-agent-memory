@@ -88,6 +88,7 @@ pub struct Config {
     pub robot: RobotCfg,
     pub write: WriteCfg,
     pub execute: ExecCfg,
+    pub moves: MovesCfg,
     pub price: HashMap<String, Price>,
 }
 
@@ -118,6 +119,12 @@ pub struct Lexicon {
     pub leftover_max: usize,
     /// 지워도 되는 낱말(조사 · 어미 · 관사)
     pub filler: Vec<String>,
+    /// 자리 말(desk_center · toward_robot) → 낱말
+    #[serde(default)]
+    pub places: HashMap<String, Vec<String>>,
+    /// "살짝" · "a bit"
+    #[serde(default)]
+    pub small: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -242,4 +249,13 @@ pub fn load_aliases(vocab_dir: &Path) -> Vec<(String, String, bool)> {
     out.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
     out.dedup();
     out
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct MovesCfg {
+    pub desk_center_cm: [f64; 2],
+    pub near_robot_cm: f64,
+    pub nudge_cm: f64,
+    pub small_nudge_cm: f64,
+    pub search_cm: f64,
 }

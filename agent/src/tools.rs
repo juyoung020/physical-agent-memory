@@ -111,17 +111,18 @@ fn prep_query(w: &dyn World, q: &str) -> String {
 
 /// 질의와 맞는 물체(점수 큰 순). 빈 질의 · "*" = 모든 물체(점수 1)
 /// 셋째 값: 확실한 일치(이름 · 사진)면 참, 이름 투표 2 위로만 걸린 후보면 거짓(개수에 넣지 않음)
-pub fn match_ids(m: &Memory, w: &dyn World, qt: &str, min: f64) -> Vec<(u32, f64, bool)> {
+/// 넷째 값: 이름으로 맞음(p_name ≥ 0.5, /api/query 의 name_match)
+pub fn match_ids(m: &Memory, w: &dyn World, qt: &str, min: f64) -> Vec<(u32, f64, bool, bool)> {
     let qt = qt.trim();
     if qt.is_empty() || qt == "*" || qt == "all" || qt == "object" || qt == "objects" || qt == "anything" {
-        return m.objects.iter().filter(|o| o.confirmed).map(|o| (o.id, 1.0, true)).collect();
+        return m.objects.iter().filter(|o| o.confirmed).map(|o| (o.id, 1.0, true, true)).collect();
     }
     let enc = |s: &str| w.encode(s);
-    let mut v: Vec<(u32, f64, bool)> = memory::query::match_objects(m, qt, &enc, w.vocab()).into_iter().map(|(id, s, _, _)| (id, s as f64, true)).filter(|x| x.1 >= min).collect();
+    let mut v: Vec<(u32, f64, bool, bool)> = memory::query::match_objects(m, qt, &enc, w.vocab()).into_iter().map(|(id, s, pn, _)| (id, s as f64, true, pn >= 0.5)).filter(|x| x.1 >= min).collect();
     // 글 인코더가 없으면(시험) 이름 글자 일치만
     if !w.has_text() {
         let ql = qt.to_lowercase();
-        v = m.objects.iter().filter(|o| o.confirmed && (o.display_name().to_lowercase().contains(&ql) || o.name.to_lowercase() == ql)).map(|o| (o.id, if o.name.to_lowercase() == ql { 0.9 } else { 0.6 }, true)).collect();
+        v = m.objects.iter().filter(|o| o.confirmed && (o.display_name().to_lowercase().contains(&ql) || o.name.to_lowercase() == ql)).map(|o| (o.id, if o.name.to_lowercase() == ql { 0.9 } else { 0.6 }, true, true)).collect();
     }
     // 이름 투표 2 위가 질의와 같은 물체("?knife/eraser")도 낮은 점수로 후보에(이미 더 높으면 그대로)
     let ql = qt.to_lowercase();
@@ -133,7 +134,7 @@ pub fn match_ids(m: &Memory, w: &dyn World, qt: &str, min: f64) -> Vec<(u32, f64
             let _ = n;
             let sc = 0.5 + 0.2 * (**s / tot.max(1e-6)) as f64;
             if !v.iter().any(|x| x.0 == o.id) {
-                v.push((o.id, sc, false));
+                v.push((o.id, sc, false, false));
             }
         }
     }
@@ -195,8 +196,12 @@ fn find_objects(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut 
         let within = arg_f(a, "within_cm").map(|x| x / 100.0);
         let mut moved_out = 0;
         let mut hits: Vec<(&Object, f64)> = vec![];
+        let mut named: std::collections::HashSet<u32> = Default::default();
         let mut maybe: Vec<Value> = vec![];
-        for (id, sc, sure) in match_ids(m, w, &qt, l.cfg.router.match_min) {
+        for (id, sc, sure, by_name) in match_ids(m, w, &qt, l.cfg.router.match_min) {
+            if sure && by_name {
+                named.insert(id);
+            }
             let Some(o) = m.objects.iter().find(|o| o.id == id) else { continue };
             if !state_ok(o, arg_s(a, "state")) {
                 if o.state == State::Moved {
@@ -237,6 +242,7 @@ fn find_objects(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut 
             .map(|(o, sc)| {
                 let mut b = brief(m, o, t, l);
                 b["match"] = json!((sc * 100.0).round() / 100.0);
+                b["name_match"] = json!(named.contains(&o.id));
                 if let Some(n) = near {
                     b["dist_cm"] = json!(cm(dist_xy(n, o)));
                 }
@@ -252,6 +258,13 @@ fn find_objects(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut 
         let gt = hits.iter().filter(|(o, _)| graspable(o, l)).count();
         let un = hits.iter().filter(|(o, _)| o.display_name().starts_with('?')).count();
         let mut r = json!({"query_en": qt, "total": hits.len(), "graspable_total": gt, "uncertain_names": un, "returned": objs.len(), "count_by_name": by_name, "objects": objs});
+        // 이름이 기억에 있나(/api/query 의 name_known): 없으면 사진 닮음으로만 걸린 것 — 먼저 둘러보기
+        let all_q = qt.trim().is_empty() || qt.trim() == "*";
+        let name_known = all_q || !named.is_empty();
+        r["name_known"] = json!(name_known);
+        if !name_known {
+            r["hint"] = json!("name not in memory: candidates (if any) match by appearance only; look around the desk first instead of going to a view pose");
+        }
         if let Some(n) = near {
             r["near"] = json!({"id": n.id, "name": n.display_name(), "x_cm": cm(n.pos[0]), "y_cm": cm(n.pos[1])});
         }
@@ -396,7 +409,7 @@ fn plan_grasp(id: u32, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Effe
     let (name, mut g) = out?;
     // 물리 계획기(기억 잠금 밖에서: 계획기 쪽도 기억을 빌림)
     if g["verdict"] != json!("unknown_location") {
-        if let Some(tw) = crate::world::twin_plan(id, None) {
+        if let Some(tw) = crate::world::twin_plan(id, None)? {
             apply_twin(&mut g, &tw);
         }
     }
@@ -440,7 +453,23 @@ fn plan_move(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Eff
                 let (cl, bl) = plan::clearance(m, o, c);
                 let sp = plan::Spot { c, dir: None, min_clear_m: cl, blocker: bl };
                 let ok = cl >= clear && reach_ok(c);
-                (if ok { Some(sp.clone()) } else { None }, vec![sp], Value::Null)
+                // 막혔거나 닿지 않으면 둘레(1 cm 걸음, search_cm 까지)에서 가장 가까운 빈 자리
+                let mut found = ok.then(|| sp.clone());
+                if found.is_none() {
+                    let lim = (l.cfg.moves.search_cm.max(0.0)).round() as i32;
+                    'ring: for r in 1..=lim {
+                        for k in 0..(8 * r) {
+                            let th = k as f64 / (8 * r) as f64 * std::f64::consts::TAU;
+                            let q = [c[0] + 0.01 * r as f64 * th.cos(), c[1] + 0.01 * r as f64 * th.sin()];
+                            let (cl2, bl2) = plan::clearance(m, o, q);
+                            if cl2 >= clear && reach_ok(q) {
+                                found = Some(plan::Spot { c: q, dir: None, min_clear_m: cl2, blocker: bl2 });
+                                break 'ring;
+                            }
+                        }
+                    }
+                }
+                (found, vec![sp], json!({"requested_cm": [x, y]}))
             } else {
                 let rid = rid.ok_or("relation needs ref_object_id (find it with find_objects first)")?;
                 if rid == id {
@@ -498,7 +527,7 @@ fn plan_move(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Eff
     let gv = v["grasp"]["verdict"].as_str().unwrap_or("").to_string();
     if gv != "too_wide" && gv != "unknown_location" {
         let to = v["to_cm"].as_array().and_then(|a| Some([a.first()?.as_f64()? / 100.0, a.get(1)?.as_f64()? / 100.0]));
-        if let Some(tw) = crate::world::twin_plan(id, to) {
+        if let Some(tw) = crate::world::twin_plan(id, to)? {
             let mut g = json!({"verdict": "ok", "reasons": [], "feasible": true});
             apply_twin(&mut g, &tw);
             v["twin"] = g["twin"].clone();

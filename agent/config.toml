@@ -74,3 +74,12 @@ input = 4.0
 output = 20.0
 cache_read = 0.20
 cache_write = 5.0
+
+[moves]
+# 물체 하나 + 자리 말: "책상 가운데" 점(cm), "로봇 쪽 가까이" 의 목표 거리(받침에서 cm), 방향만 말했을 때 거리(cm, "살짝"이면 small)
+desk_center_cm = [25.0, 0.0]
+near_robot_cm = 17.0
+nudge_cm = 5.0
+small_nudge_cm = 3.0
+# 그 점이 막혔으면 둘레로 이만큼(cm)까지 비킨 자리를 찾음
+search_cm = 6.0

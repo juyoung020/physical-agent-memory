@@ -193,6 +193,10 @@ impl Ctx<'_> {
     /// 이름 → 물체 하나(점수 차가 크면) · 여럿(모호) · 없음
     fn resolve(&mut self, en: &str) -> Result<Res, String> {
         let r = self.find(en, 6)?;
+        // 이름이 기억에 없으면(사진 닮음으로만 걸림) 없는 것으로: 먼저 둘러보기
+        if r["name_known"] == json!(false) {
+            return Ok(Res::None);
+        }
         let objs = r["objects"].as_array().cloned().unwrap_or_default();
         let gap = self.l.cfg.router.ambiguous_gap;
         Ok(match objs.len() {
@@ -293,7 +297,7 @@ pub fn route(text: &str, s: &mut Session, w: &dyn World, l: &Loaded, aliases: &[
     if let Some((_, surf)) = &size {
         rest = rest.replace(surf.as_str(), " ");
     }
-    let mut words: Vec<&String> = lx.intents.values().flatten().chain(lx.relations.values().flatten()).chain(lx.pronouns.iter()).chain(lx.filler.iter()).chain(lx.yes.iter()).collect();
+    let mut words: Vec<&String> = lx.intents.values().flatten().chain(lx.relations.values().flatten()).chain(lx.pronouns.iter()).chain(lx.filler.iter()).chain(lx.yes.iter()).chain(lx.places.values().flatten()).chain(lx.small.iter()).collect();
     words.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
     for wd in words {
         rest = rest.replace(wd.as_str(), " ");
@@ -331,7 +335,7 @@ pub fn route(text: &str, s: &mut Session, w: &dyn World, l: &Loaded, aliases: &[
             let r = c.run("write_text", json!({"text": text_w, "size_mm": size.as_ref().map(|x| x.0), "paper_id": null, "pen_id": null}));
             let a = match &r {
                 Ok(v) => write_answer(v, ko),
-                Err(e) => e.clone(),
+                Err(e) => err_text(e, ko),
             };
             let need = r.as_ref().ok().and_then(|v| v["need"].as_array().cloned()).unwrap_or_default();
             if !need.is_empty() {
@@ -340,6 +344,20 @@ pub fn route(text: &str, s: &mut Session, w: &dyn World, l: &Loaded, aliases: &[
             done(c, "write", a)
         }
         "move" => {
+            // 물체 하나 + 자리 말(책상 가운데 · 로봇 쪽) 또는 방향(+ 거리, "살짝"): 서버가 점을 정해 at_point 로 계획
+            let place = ["desk_center", "toward_robot"].into_iter().find(|p| lx.places.get(*p).is_some_and(|ws| ws.iter().any(|k| t.contains(k.as_str()))));
+            let single = ms.len() == 1 || (ms.is_empty() && pron.is_some());
+            let dir_rel = rel.filter(|r| *r != "next_to");
+            if single && (place.is_some() || dir_rel.is_some()) {
+                let rest = json!({"place": place, "relation": if place.is_some() { None } else { dir_rel }, "dist_mm": size.as_ref().map(|s| s.0), "small": has_any(&t, &lx.small).is_some()});
+                return match one(&mut c, ms.first()) {
+                    Ok(Res::One(id, _)) => continue_with(c, "move_point", id, &rest, ko),
+                    Ok(Res::None) if ms.is_empty() => Outcome::Llm("move: pronoun without a recent object".into()),
+                    Ok(Res::None) => not_found(c, "move", &ms[0].surface, ko),
+                    Ok(Res::Many(v)) => clarify(c, "move_point", &ms[0].surface, v, rest, ko),
+                    Err(e) => done(c, "move", e),
+                };
+            }
             let Some(rel) = rel else { return Outcome::Llm("move without relation".into()) };
             // 옮길 것: 을/를 붙은 것 > 첫 번째, 기준: 나머지
             let (a_m, b_m) = match ms.len() {
@@ -419,6 +437,9 @@ pub fn route(text: &str, s: &mut Session, w: &dyn World, l: &Loaded, aliases: &[
             let maybe = r["uncertain_not_counted"].as_array().cloned().unwrap_or_default();
             let maybe_s = maybe.iter().map(|o| format!("O{} {}", o["id"], o["name"].as_str().unwrap_or(""))).collect::<Vec<_>>().join(", ");
             let moved = r["moved_not_counted"].as_u64().unwrap_or(0);
+            if r["name_known"] == json!(false) {
+                return not_found(c, intent, &m0.surface, ko);
+            }
             if total == 0 && maybe.is_empty() {
                 if moved > 0 {
                     let a = if ko { format!("{} 마지막 자리에서 없어진 것으로 기억해요(어디로 옮겨졌는지 모름).", jo(&m0.surface, "은", "는")) } else { format!("\"{}\" was seen gone from its last place; where it went is unknown.", m0.surface) };
@@ -475,7 +496,7 @@ pub fn route(text: &str, s: &mut Session, w: &dyn World, l: &Loaded, aliases: &[
 }
 
 fn not_found(c: Ctx, intent: &str, what: &str, ko: bool) -> Outcome {
-    let a = if ko { format!("기억에 {} 없어요.", jo(what, "이", "가")) + &format!(" 카메라로 책상을 한 번 둘러보게 하거나 다른 이름으로 말해 주세요.") } else { format!("There is no \"{what}\" in memory. Let the camera look over the desk, or use another name.") };
+    let a = if ko { format!("기억에 {} 없어요. 먼저 카메라로 책상을 둘러보게 해 주세요(또는 다른 이름으로).", jo(what, "이", "가")) } else { format!("There is no \"{what}\" in memory. Let the camera look around the desk first (or use another name).") };
     done(c, intent, a)
 }
 
@@ -494,7 +515,7 @@ fn continue_with(mut c: Ctx, intent: &str, id: u32, rest: &Value, ko: bool) -> O
             let r = c.run("plan_grasp", json!({"id": id}));
             let a = match &r {
                 Ok(v) => grasp_answer(v, ko),
-                Err(e) => e.clone(),
+                Err(e) => err_text(e, ko),
             };
             done(c, "pick", a)
         }
@@ -509,7 +530,7 @@ fn continue_with(mut c: Ctx, intent: &str, id: u32, rest: &Value, ko: bool) -> O
                         format!("O{} {}: {} · size {}×{}×{} mm · grip width {} mm · conf {}{}", v["id"], v["name"].as_str().unwrap_or(""), where_str(v, false), v["size_mm"][0], v["size_mm"][1], v["size_mm"][2], v["grip_width_mm"], v["conf"], if st != "seen" { format!(" ({st})") } else { String::new() })
                     }
                 }
-                Err(e) => e.clone(),
+                Err(e) => err_text(e, ko),
             };
             done(c, "detail", a)
         }
@@ -519,7 +540,33 @@ fn continue_with(mut c: Ctx, intent: &str, id: u32, rest: &Value, ko: bool) -> O
             let r = c.run("plan_move", json!({"id": mid, "relation": rest["relation"].as_str().unwrap_or("next_to"), "ref_object_id": rid, "x_cm": null, "y_cm": null}));
             let a = match &r {
                 Ok(v) => move_answer(v, ko),
-                Err(e) => e.clone(),
+                Err(e) => err_text(e, ko),
+            };
+            done(c, "move", a)
+        }
+        "move_point" => {
+            // 자리 말 → 점(로봇 베이스 cm). 계산은 여기서, 판정(막힘 · 닿음)은 plan_move 가
+            let mv = &c.l.cfg.moves;
+            let mut pos = None;
+            c.w.with_mem(&mut |m, _| pos = m.objects.iter().find(|o| o.id == id).map(|o| [o.pos[0], o.pos[1]]));
+            let Some(p) = pos else { return not_found(c, "move", &format!("O{id}"), ko) };
+            let target = match rest["place"].as_str() {
+                Some("desk_center") => [mv.desk_center_cm[0] / 100.0, mv.desk_center_cm[1] / 100.0],
+                Some("toward_robot") => {
+                    let r = (p[0] * p[0] + p[1] * p[1]).sqrt().max(1e-6);
+                    let rt = (mv.near_robot_cm / 100.0).min(r - 0.03).max(0.10);
+                    [p[0] / r * rt, p[1] / r * rt]
+                }
+                _ => {
+                    let d = crate::plan::rel_dir(rest["relation"].as_str().unwrap_or("")).unwrap_or([0.0, 0.0]);
+                    let k = rest["dist_mm"].as_f64().map(|x| x / 1000.0).unwrap_or(if rest["small"] == json!(true) { mv.small_nudge_cm } else { mv.nudge_cm } / 100.0);
+                    [p[0] + d[0] * k, p[1] + d[1] * k]
+                }
+            };
+            let r = c.run("plan_move", json!({"id": id, "relation": "at_point", "ref_object_id": null, "x_cm": (target[0] * 1000.0).round() / 10.0, "y_cm": (target[1] * 1000.0).round() / 10.0}));
+            let a = match &r {
+                Ok(v) => move_answer(v, ko),
+                Err(e) => err_text(e, ko),
             };
             done(c, "move", a)
         }
@@ -588,6 +635,27 @@ pub fn move_answer(v: &Value, ko: bool) -> String {
     let id = &v["object"]["id"];
     let side = v["resolved_side"].as_str().unwrap_or("");
     let rn = v["ref"]["name"].as_str().map(|n| format!("O{} {n}", v["ref"]["id"])).unwrap_or_default();
+    // 점으로 옮기기(자리 말 · 방향 · 거리): 요청 점과 실제 정한 점(막혀서 비킨 경우)
+    if v["relation"] == "at_point" {
+        let req = &v["ref"]["requested_cm"];
+        let moved = v["to_cm"].is_array() && (v["to_cm"][0] != req[0] || v["to_cm"][1] != req[1]);
+        let tw = v["twin"]["summary"].as_str();
+        return if v["feasible"].as_bool() == Some(true) {
+            if ko {
+                format!("계획 {}: O{id} {name} → ({}, {}) cm{}. 이동 {} cm, 가장 가까운 물체와 틈 {} mm{}. 확인 버튼을 누르면 의도가 기록돼요.", v["plan_id"].as_str().unwrap_or(""), v["to_cm"][0], v["to_cm"][1],
+                    if moved { format!("(요청한 ({}, {}) cm 는 막혀서 가장 가까운 빈 자리)", req[0], req[1]) } else { String::new() }, v["move_distance_cm"], v["min_clearance_mm"], tw.map(|s| format!(", 물리 계획 {s}")).unwrap_or_default())
+            } else {
+                format!("Plan {}: move O{id} {name} to ({}, {}) cm{}. Travel {} cm, clearance {} mm{}. Press Confirm to record the intent.", v["plan_id"].as_str().unwrap_or(""), v["to_cm"][0], v["to_cm"][1],
+                    if moved { format!(" (the requested ({}, {}) cm is blocked; nearest free spot)", req[0], req[1]) } else { String::new() }, v["move_distance_cm"], v["min_clearance_mm"], tw.map(|s| format!(", physics plan {s}")).unwrap_or_default())
+            }
+        } else if v["verdict"] == "unreachable" || v["verdict"] == "grasp_unreachable" {
+            unreachable_answer(v, &format!("O{id} {name}"), ko)
+        } else if ko {
+            format!("O{id} {name} → ({}, {}) cm: 옮길 수 없어요({}) — {}", req[0], req[1], v["verdict"].as_str().unwrap_or(""), reasons(v))
+        } else {
+            format!("Can't move O{id} {name} to ({}, {}) cm ({}): {}", req[0], req[1], v["verdict"].as_str().unwrap_or(""), reasons(v))
+        };
+    }
     if v["feasible"].as_bool() == Some(true) {
         if ko {
             format!("계획 {}: O{id} {name} → {rn} {} ({}, {}) cm. 이동 {} cm, 가장 가까운 물체와 틈 {} mm{}. 확인 버튼을 누르면 의도가 기록돼요.", v["plan_id"].as_str().unwrap_or(""), side_ko(side), v["to_cm"][0], v["to_cm"][1], v["move_distance_cm"], v["min_clearance_mm"], v["twin"]["summary"].as_str().map(|s| format!(", 물리 계획 {s}")).unwrap_or_default())
@@ -628,5 +696,32 @@ pub fn write_answer(v: &Value, ko: bool) -> String {
         format!("\"{txt}\" 쓰기는 지금 안 돼요: {}", reasons(v))
     } else {
         format!("Can't write \"{txt}\" now: {}", reasons(v))
+    }
+}
+
+/// 도구 오류 → 사용자 말(계획기 시간 초과는 한국어로)
+fn err_text(e: &str, ko: bool) -> String {
+    if ko && e.contains("timed out") {
+        "물리 계획기가 3 초 안에 답하지 않았어요. 잠시 뒤 다시 말해 주세요.".into()
+    } else if ko {
+        format!("처리하지 못했어요: {e}")
+    } else {
+        format!("Sorry: {e}")
+    }
+}
+
+/// 계획이 필요한 명령인가(낱말 표): 옮기기 → "move", 집기 → "pick". 물음(어디 · 몇 개 · 요약)이 섞이면 None
+pub fn plan_kind_hint(text: &str, lx: &Lexicon) -> Option<&'static str> {
+    let t = format!(" {} ", text.trim().to_lowercase());
+    let has = |k: &str| lx.intents.get(k).is_some_and(|ws| ws.iter().any(|w| t.contains(w.as_str())));
+    if has("count") || has("summary") {
+        return None;
+    }
+    if has("move") {
+        Some("move")
+    } else if has("pick") {
+        Some("pick")
+    } else {
+        None
     }
 }

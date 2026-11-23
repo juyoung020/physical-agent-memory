@@ -4,6 +4,7 @@
 
 pronouns = ["그거", "그것", "이거", "이것", "저거", "저것", "그 물체", "걔", " it", "that one", "this one", " it ", "them"]
 yes = ["응", "네", "예", "그래", "좋아", "확인", "실행", "해줘", "ㅇㅇ", "yes", "ok", "okay", "go", "do it", "confirm", "sure"]
+small = ["살짝", "조금", "약간", "a bit", "a little", "slightly", "nudge"]
 no = ["아니", "취소", "그만", "하지마", "no", "cancel", "stop", "nope"]
 pens = ["pencil", "pen", "marker", "highlighter"]
 papers = ["paper", "notebook", "sticky notes", "card", "envelope"]
@@ -23,7 +24,7 @@ filler = [
 
 [intents]
 write = ["써줘", "써 줘", "써봐", "적어", "쓰기", "글씨", "write", "draw the word", "글자"]
-move = ["옮겨", "옮기", "놓아", "놔", "둬", "두어", "가져다", "갖다", "치워", "move", "put", "place", "bring", "옆으로", "옆에 놔"]
+move = ["옮겨", "옮기", "놓아", "놔", "둬", "두어", "가져다", "갖다", "치워", "밀어", "move", "put", "place", "bring", "nudge", "옆으로", "옆에 놔"]
 pick = ["집어", "집을 수", "잡을 수", "잡아", "들어", "들 수", "집기", "잡기", "pick", "grab", "grasp", "lift", "hold"]
 count = ["몇 개", "몇개", "개수", "몇 가지", "how many", "count", "number of"]
 locate = ["어디", "위치", "찾아", "where", "find", "locate", "있어?", "있니"]
@@ -31,8 +32,13 @@ summary = ["뭐가 있", "뭐 있", "무엇이 있", "뭐뭐", "요약", "목록
 detail = ["자세히", "상세", "정보", "details", "detail", "tell me about"]
 
 [relations]
-left_of = ["왼쪽", "왼편", "left of", "to the left"]
-right_of = ["오른쪽", "오른편", "right of", "to the right"]
+left_of = ["왼쪽", "왼편", "left of", "to the left", " left "]
+right_of = ["오른쪽", "오른편", "right of", "to the right", " right "]
 in_front_of = ["앞에", "앞으로", "앞쪽", "in front of"]
 behind = ["뒤에", "뒤로", "뒤쪽", "behind"]
 next_to = ["옆", "곁", "근처", "가까이", "next to", "beside", "near", "by the"]
+
+# 물체 하나를 자리 말로 옮기기(기준 물체 없이)
+[places]
+desk_center = ["책상 가운데", "책상 중앙", "가운데로", "가운데에", "중앙으로", "middle of the desk", "center of the desk", "centre of the desk", "to the middle", "to the center"]
+toward_robot = ["로봇 앞", "로봇 쪽", "로봇한테", "로봇에 가까이", "가까이 가져", "closer to the robot", "toward the robot", "towards the robot", "near the robot", "close to the robot"]
