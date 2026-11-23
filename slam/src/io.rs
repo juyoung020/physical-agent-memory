@@ -371,3 +371,28 @@ mod tests {
         common::info!("같은 장면 {n} 개, 읽기 평균 {:.2} ms", ms / n as f64);
     }
 }
+
+/// PAM: 부른 쪽이 장면을 채널로 넣는 입력(손목 C270 + DA3 미터 깊이). 채널이 닫히면 끝
+pub struct ChannelSource {
+    rx: std::sync::mpsc::Receiver<Frame>,
+    last_ms: f64,
+}
+impl ChannelSource {
+    pub fn new(rx: std::sync::mpsc::Receiver<Frame>) -> ChannelSource {
+        ChannelSource { rx, last_ms: 0.0 }
+    }
+}
+impl FrameSource for ChannelSource {
+    fn next(&mut self) -> Result<Option<Frame>, String> {
+        let t0 = std::time::Instant::now();
+        let f = self.rx.recv().ok();
+        self.last_ms = t0.elapsed().as_secs_f64() * 1e3;
+        Ok(f)
+    }
+    fn last_read_ms(&self) -> f64 {
+        self.last_ms
+    }
+    fn describe(&self) -> String {
+        "PAM 채널(C270 + DA3 미터 깊이)".into()
+    }
+}

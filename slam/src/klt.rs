@@ -699,7 +699,11 @@ impl OdometryKlt {
         let dt = f.t - self.prev_t;
         // 1) 등속 예측 시작점
         // 0.2 초 넘게 비면(녹화 빈틈·놓친 뒤) 등속 예측은 틀리기 쉬워 쓰지 않음(움직임 없음에서 시작)
-        let pred = if !self.velocity.is_null() && dt > 0.0 && dt < 0.2 {
+        // PAM: 팔 FK 사전이 있으면 그 상대 움직임이 시작점(등속 예측보다 먼저)
+        let fk_rel = crate::prior::rel(self.prev_t, f.t);
+        let pred = if let Some(r) = fk_rel {
+            Some(self.pose.mul(&r))
+        } else if !self.velocity.is_null() && dt > 0.0 && dt < 0.2 {
             let v = self.velocity.xyz_rpy();
             let m = |x: f32| (x as f64 * dt) as f32;
             Some(self.pose.mul(&Tf::from_xyz_rpy(m(v[0]), m(v[1]), m(v[2]), m(v[3]), m(v[4]), m(v[5]))))
@@ -772,12 +776,38 @@ impl OdometryKlt {
                     return self.result(transform, Self::eye(1e-3), 0, n_tracks, true);
                 }
             }
+            // PAM: 놓치는 대신 FK 상대 움직임으로 이어 감(점은 이 장면에서 다시)
+            if let Some(r) = fk_rel {
+                self.pose = self.pose.mul(&r);
+                self.tracks.clear();
+                self.top_up(f);
+                if !f.depth_mm.is_empty() {
+                    sub_depth(&f.depth_mm, w, h, &mut self.prev_sub);
+                }
+                self.prev = Some(cur);
+                self.spare = Some(prev);
+                self.prev_t = f.t;
+                return self.result(r, Self::eye(1e-2), 0, n_tracks, true);
+            }
             // 놓침: 마지막 성공 장면 그대로 둠(다음 장면이 거기서 다시)
             self.prev = Some(prev);
             self.spare = Some(cur);
             return self.result(Tf::NULL, Self::eye(9999.0), 0, n_tracks, false);
         };
-        let transform = self.pose.inverse().mul(&pose);
+        let mut transform = self.pose.inverse().mul(&pose);
+        let mut pose = pose;
+        // PAM: 광류 결과가 FK 상대 움직임과 크게 다르면(PAM_SLAM_GATE_MM · DEG, 기본 5 mm · 0.8°) FK 쪽을 씀(잘못 맞은 광류가 표류를 만들지 않게)
+        if let Some(r) = fk_rel {
+            let d = r.inverse().mul(&transform).xyz_rpy();
+            let dt_ = ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) as f64).sqrt();
+            let da = ((d[3] * d[3] + d[4] * d[4] + d[5] * d[5]) as f64).sqrt().to_degrees();
+            let gm: f64 = std::env::var("PAM_SLAM_GATE_MM").ok().and_then(|s| s.parse().ok()).unwrap_or(5.0);
+            let gd: f64 = std::env::var("PAM_SLAM_GATE_DEG").ok().and_then(|s| s.parse().ok()).unwrap_or(0.8);
+            if dt_ * 1000.0 > gm || da > gd {
+                transform = r;
+                pose = self.pose.mul(&r);
+            }
+        }
         if dt > 0.0 {
             let v = transform.xyz_rpy();
             let d = |x: f32| (x as f64 / dt) as f32;

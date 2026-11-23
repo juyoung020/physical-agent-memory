@@ -1001,7 +1001,7 @@ pub fn spawn(a: Args, pool: rayon::ThreadPool) -> Result<(stream::Receiver, std:
         .spawn(move || {
             let pool = std::sync::Arc::new(pool);
             let p2 = pool.clone();
-            match pool.install(|| run_in(a, Some(tx), Some(p2))) {
+            match pool.install(|| run_in(a, Some(tx), Some(p2), None)) {
                 Ok(c) => c,
                 Err(e) => {
                     common::info!("slam 오류: {e}");
@@ -1019,12 +1019,12 @@ pub fn spawn(a: Args, pool: rayon::ThreadPool) -> Result<(stream::Receiver, std:
 /// 명령줄 그대로 실행(`ondevice slam …`): 스트림을 파일·표준출력으로 쓴다
 pub fn run(argv: &[String]) -> Result<i32, String> {
     match parse(argv) {
-        Ok(a) => run_in(a, None, None),
+        Ok(a) => run_in(a, None, None, None),
         Err(c) => Ok(c),
     }
 }
 
-fn run_in(a: Args, to_mem: Option<std::sync::mpsc::Sender<stream::Receiver>>, pool: Option<std::sync::Arc<rayon::ThreadPool>>) -> Result<i32, String> {
+fn run_in(a: Args, to_mem: Option<std::sync::mpsc::Sender<stream::Receiver>>, pool: Option<std::sync::Arc<rayon::ThreadPool>>, src_in: Option<Box<dyn FrameSource>>) -> Result<i32, String> {
     let in_proc = to_mem.is_some();
     // 실시간이면 위치 추적 스레드를 분할·memmap·뷰어보다 먼저(--no-boost 로 끔)
     if (a.realsense || a.rate > 0.0) && !a.no_boost {
@@ -1038,7 +1038,9 @@ fn run_in(a: Args, to_mem: Option<std::sync::mpsc::Sender<stream::Receiver>>, po
 
     #[allow(unused_assignments)]
     let mut skipped = None;
-    let src: Box<dyn FrameSource> = if !a.tum.is_empty() {
+    let src: Box<dyn FrameSource> = if let Some(s) = src_in {
+        s
+    } else if !a.tum.is_empty() {
         let ts = TumSource::with_stride(&a.tum, a.rate, a.stride)?;
         skipped = Some(ts.skipped_counter());
         Box::new(ts)
@@ -1597,5 +1599,30 @@ fn open_camera(a: &Args) -> Result<Box<dyn FrameSource>, String> {
     {
         let _ = (&a.serial, a.exposure_ms, a.gain, a.ae_cap_ms, a.w, a.h, a.color, a.fps, &a.camera_profile);
         Err("D435 입력은 리눅스 빌드(rsdriver 기능)에만 있음".into())
+    }
+}
+
+/// PAM: 장면을 부른 쪽이 직접 넣는 입력(`io::ChannelSource`)으로 위치 루프를 스레드로 돌림. argv 는 `ondevice --slam "…"` 의 인자와 같고
+/// 입력 고르기(`--realsense`)만 형식상 주고 실제 입력은 `src`. 돌려줌: 장면 스트림 받는 쪽, 스레드
+pub fn spawn_source(argv: &[String], src: Box<dyn FrameSource>, pool: rayon::ThreadPool) -> Result<(stream::Receiver, std::thread::JoinHandle<i32>), String> {
+    let a = parse(argv).map_err(|c| format!("slam 인자 오류({c})"))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let th = std::thread::Builder::new()
+        .name("slam".into())
+        .spawn(move || {
+            let pool = std::sync::Arc::new(pool);
+            let p2 = pool.clone();
+            match pool.install(|| run_in(a, Some(tx), Some(p2), Some(src))) {
+                Ok(c) => c,
+                Err(e) => {
+                    common::info!("slam 오류: {e}");
+                    1
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    match rx.recv() {
+        Ok(r) => Ok((r, th)),
+        Err(_) => Err(format!("slam 이 시작하지 못함(끝 코드 {:?})", th.join())),
     }
 }

@@ -27,6 +27,8 @@ pub struct Pts {
     pub octree: Option<serde_json::Value>,
     /// 표면 지도(view.json scene_points.surface)
     pub surface: Option<serde_json::Value>,
+    /// SLAM 궤적 · 그래프 노드(view.json `slam`)
+    pub slam: Option<serde_json::Value>,
     pub objs: std::collections::HashMap<u32, (u64, usize)>,
     /// 물체 메쉬 파일 판(바뀔 때마다 +1)
     pub meshes: std::collections::HashMap<u32, u64>,
@@ -118,6 +120,9 @@ pub fn write(m: &Memory, dir: &Path, t: f64, cam: Option<&kin::Pose>, tcp: Optio
     if pts.scene.0 > 0 {
         // 옥트리 지도(원본 ondevice 형식): 뷰어는 화면 크기 순으로 노드를 받아 Potree 식 LOD 로 그림
         v["scene_points"] = json!({"voxel": crate::pointmap::CELL, "n": pts.scene.2, "octree": pts.octree.clone(), "surface": pts.surface.clone()});
+        if let Some(s) = &pts.slam {
+            v["slam"] = s.clone();
+        }
     }
     write_atomic(&dir.join("view.json"), &serde_json::to_vec(&v)?)
 }

@@ -190,15 +190,31 @@ impl Perception {
             let z = crate::depth::align_metric(&d.z, j.w, j.h, &j.cam, &j.intr, &desk);
             let skip = |u: usize, v: usize| ex.contains(u as f64, v as f64);
             let conf = (d.conf.len() == z.len()).then_some(&d.conf[..]);
-            pmap.integrate(&crate::pointmap::MapFrame { rgb: &j.rgb, w: j.w, h: j.h, cam: j.cam, intr: j.intr, z: Some(&z), conf, skip: &skip, obj: None });
+            match mono.as_ref().and_then(|m| m.slam.as_ref()) {
+                // SLAM: 깊이 결과를 위치 루프에 넣고, 나온 장면은 SLAM 자세로(아래)
+                Some(s) => s.lock().unwrap().push(crate::slamrun::Pending { t: j.t, rgb: j.rgb.clone(), w: j.w, h: j.h, z, conf: d.conf.clone(), intr: j.intr, q: j.q, fk: j.cam }),
+                None => {
+                    pmap.integrate(&crate::pointmap::MapFrame { rgb: &j.rgb, w: j.w, h: j.h, cam: j.cam, intr: j.intr, z: Some(&z), conf, skip: &skip, obj: None });
+                }
+            }
             *ms = (d.ms, tp.elapsed().as_secs_f64() * 1e3);
+        }
+        if let Some(s) = mono.as_ref().and_then(|m| m.slam.as_ref()) {
+            let placed = s.lock().unwrap().poll();
+            for pl in placed {
+                let p = &pl.p;
+                let ex = excl.now_q(robot, &p.q, &p.intr);
+                let skip = |u: usize, v: usize| ex.contains(u as f64, v as f64);
+                let conf = (p.conf.len() == p.z.len()).then_some(&p.conf[..]);
+                pmap.integrate(&crate::pointmap::MapFrame { rgb: &p.rgb, w: p.w, h: p.h, cam: pl.cam, intr: p.intr, z: Some(&p.z), conf, skip: &skip, obj: None });
+            }
         }
         true
     }
     /// 지도만 쌓기(물체 처리 없이): 책상이 안 보이는 장면. 깊이 = 여러 시점 깊이(미터) 또는 단안 깊이 + 마지막 책상 맞춤 a · b
-    fn map_only(&mut self, robot: &kin::Robot, rgb: &[u8], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, q: &[f64; 6], excl: &Excl) {
+    fn map_only(&mut self, robot: &kin::Robot, rgb: &[u8], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, q: &[f64; 6], t: f64, excl: &Excl) {
         let mut ms = (self.depth_ms, self.pmap_ms);
-        if Self::depth_async(&mut self.pmap, &self.mono, &mut ms, robot, rgb, w, h, cam, intr, q, 0.0, excl) {
+        if Self::depth_async(&mut self.pmap, &self.mono, &mut ms, robot, rgb, w, h, cam, intr, q, t, excl) {
             (self.depth_ms, self.pmap_ms) = ms;
             return;
         }
@@ -318,7 +334,7 @@ impl Perception {
         }
         // 책상을 안 봐도(앞 · 옆: 모니터 · 선반 · 세로 구조) 지도는 쌓음: 깊이는 마지막 책상 맞춤 a · b(여러 시점 깊이는 미터 그대로)
         if out.skipped == Some("not looking at the desk") && !moving {
-            self.map_only(&mem.robot, &rgb, w, h, &cam, &intr, &q, excl);
+            self.map_only(&mem.robot, &rgb, w, h, &cam, &intr, &q, t, excl);
         }
         if out.skipped.is_some() {
             out.timing.total_ms = t0.elapsed().as_secs_f64() * 1e3;

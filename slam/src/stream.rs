@@ -238,6 +238,17 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    /// PAM: 기다리지 않고 꺼냄(없으면 None)
+    pub fn try_recv(&self) -> Option<OutFrame> {
+        let (m, cv) = &*self.sh;
+        let mut s = m.lock().unwrap();
+        let f = s.q.pop_front()?;
+        if !f.is_graph() {
+            s.written += 1;
+        }
+        cv.notify_all();
+        Some(f)
+    }
     /// 다음 항목(장면이면 컬러는 보낸 그대로: color_is_rgb 를 보고 받는 쪽이 RGB 로 맞춘다). 보내는 쪽이 끝냈고 다 꺼냈으면 None
     pub fn recv(&self) -> Option<OutFrame> {
         let (m, cv) = &*self.sh;

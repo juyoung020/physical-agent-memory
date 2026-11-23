@@ -87,7 +87,12 @@ pub struct GtsamOptimizer(pub crate::graph::OptimizerParams);
 impl PoseGraphOptimizer for GtsamOptimizer {
     fn optimize(&mut self, root: i32, poses: &BTreeMap<i32, Tf>, links: &LinkMap) -> OptOut {
         let p: BTreeMap<i32, [f32; 12]> = poses.iter().map(|(k, v)| (*k, v.0)).collect();
-        let l: Vec<crate::graph::Link> = links.iter().map(|(_, l)| crate::graph::Link { from: l.from, to: l.to, kind: l.ty as i32, transform: l.t.0, inf: l.inf }).collect();
+        let mut l: Vec<crate::graph::Link> = links.iter().map(|(_, l)| crate::graph::Link { from: l.from, to: l.to, kind: l.ty as i32, transform: l.t.0, inf: l.inf }).collect();
+        // PAM: 팔 FK 사전 링크(뿌리 → 노드): 시각 오도메트리 표류를 FK 에 묶음, 루프 클로저 · 시각 링크는 그 위의 보정
+        let ids: Vec<i32> = poses.keys().copied().collect();
+        for (a, b, t, inf) in crate::prior::graph_links(root, &ids) {
+            l.push(crate::graph::Link { from: a, to: b, kind: crate::graph::link_type::USER_CLOSURE, transform: t.0, inf });
+        }
         match crate::graph::optimize(root, &p, &l, &self.0) {
             Ok(o) => OptOut { poses: o.poses.into_iter().map(|(k, v)| (k, Tf(v))).collect(), error: o.final_error, iterations: o.iterations },
             Err(e) => panic!("그래프 최적화 설정 밖: {e}"),
@@ -543,7 +548,8 @@ impl Slam {
             }
         }
         let s_weight = self.mem.sig(sid).map(|s| s.weight).unwrap_or(-9);
-        if s_weight != -1 && (self.loop_hyp.0 > 0 || last_prox > 0) {
+        // PAM: FK 사전이 있으면 노드마다 최적화(사전 링크가 표류를 묶음)
+        if s_weight != -1 && (self.loop_hyp.0 > 0 || last_prox > 0 || crate::prior::active()) {
             let mut poses = self.optimized.clone();
             let (ok, cons, iters) = self.optimize_current_map(sid, &mut poses);
             let mut update = true;

@@ -131,6 +131,7 @@
     <div class="num" title="colour gamma of the 3D map (above 1 darkens mid tones: less washed out)">3D map colour gamma <input type="number" id="n_sgamma" value="1.25" min="0.5" max="2.5" step="0.05"></div>
     <div class="num" title="0 = flat colour, 1 = lit by the surface normal">3D map normal shading <input type="number" id="n_sshade" value="0.8" min="0" max="1" step="0.1"></div>
     <label class="row" title="surface map (TSDF + Surface Nets mesh)"><input type="checkbox" id="c_surf" checked> Surface map</label>
+    <label class="row" title="SLAM camera trajectory and graph nodes"><input type="checkbox" id="c_slam" checked> SLAM trajectory</label>
     <label class="row"><input type="checkbox" id="c_ruler" checked> Desk edge · ruler (1 cm · 10 cm)</label>
     <div class="num">Point size × voxel <input type="number" id="n_psize" value="1.1" min="0.2" max="5" step="0.1"></div>
     <label class="row"><input type="checkbox" id="c_boxes" checked> Object boxes</label>
@@ -1114,7 +1115,21 @@ async function loadSurface(s) {
   await Promise.all([one(), one(), one(), one()]);
   surf.busy = false; pendingLoads--; loadDone();
 }
+// PAM SLAM: 카메라 궤적(파란 선, SLAM 자세) · 그래프 노드(작은 공) — 위치 루프가 도는 것이 보이게
+const gSlam = new THREE.Group(); scene.add(gSlam);
+const slamNodeGeo = new THREE.SphereGeometry(0.004, 8, 6), slamNodeMat = new THREE.MeshBasicMaterial({ color:0x6aa8ff });
+function drawSlam() {
+  disposeGroup(gSlam);
+  const s = view && view.slam; if (!s || !opt("c_slam")) return;
+  if (s.traj && s.traj.length > 1) {
+    const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute(s.traj.flat(), 3));
+    gSlam.add(new THREE.Line(g, new THREE.LineBasicMaterial({ color:0x2f81f7, transparent:true, opacity:0.85 })));
+  }
+  for (const p of s.node_pos || []) { const m = new THREE.Mesh(slamNodeGeo, slamNodeMat); m.position.set(p[0], p[1], p[2]); m.userData.shared = true; gSlam.add(m); }
+  invalidate();
+}
 function drawObjects() {  invalidate();
+  drawSlam();
   drawRuler();
   if (view && view.scene_points && view.scene_points.surface) loadSurface(view.scene_points.surface);
   gSurf.visible = opt("c_surf");
@@ -1737,6 +1752,7 @@ function applyView(v) {
   // geometry-relevant signature only: n_obs / last_seen / score change every keyframe and must not rebuild anything
   let sObj = ""; for (const o of view.objects) sObj += o.id + "|" + o.state + "|" + o.pos[0] + "," + o.pos[1] + "," + o.pos[2] + "|" + o.extent[0] + "," + o.extent[1] + "," + o.extent[2] + "|" + (o.points ? o.points.stamp : "") + "|" + (o.rgbd ? 1 : 0) + "|" + (o.room ?? "") + ";";
   if (view.scene_points) sObj += "scene|" + (view.scene_points.octree ? "o" + view.scene_points.octree.run + ":" + view.scene_points.octree.ver : (view.scene_points.chunks ?? view.scene_points.stamp)) + "|" + view.scene_points.run + "|" + (view.scene_points.surface ? view.scene_points.surface.regions.map(r => r[3] * 1000 + (r[4] || 0)).reduce((a, b) => a + b, 0) : "");
+  if (view.slam) sObj += "slam|" + view.slam.out + "|" + (view.slam.nodes || 0);
   // graph: edges compared as text; the trajectory (grows every keyframe in a live run) only by its length, redrawn at most once a second
   const sGraph = JSON.stringify(view.graph.edges || []), sRooms = JSON.stringify(view.rooms), sGrid = JSON.stringify(view.grid);
   const nTraj = (view.graph.nodes || []).length, nowT = performance.now();
@@ -2380,6 +2396,7 @@ for (const id of ["g_on", "g_objs", "g_thumbs", "g_agents", "g_rooms", "g_intra"
 $("c_walls").onchange = () => { gWalls.visible = $("c_walls").checked; invalidate(); };
 $("c_map").onchange = () => { gMap.visible = $("c_map").checked; invalidate(); };
 $("c_robot").onchange = () => { gRobot.visible = $("c_robot").checked; robotEdges(); invalidate(); };
+$("c_slam").onchange = () => drawSlam();
 $("c_surf").onchange = () => { gSurf.visible = opt("c_surf"); invalidate(); };
 $("c_labels").onchange = invalidate; $("c_olabels").onchange = invalidate; $("c_llabels").onchange = invalidate; $("n_olmax").onchange = invalidate;
 $("n_rscale").onchange = () => { if (robotModel) robotModel.root.scale.setScalar(opt("n_rscale")); invalidate(); };
@@ -2587,5 +2604,6 @@ startLive().then(live => { if (!live) { $("boot").classList.add("gone"); if (QS.
   setInterval(arm, 66);
 })();
 </script>
+<script src="/agent/chat.js"></script>   <!-- PAM: LLM agent chat panel (agent crate; 404 when the agent is off) -->
 </body>
 </html>

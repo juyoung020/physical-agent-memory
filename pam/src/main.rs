@@ -17,6 +17,7 @@ mod meshq;
 mod pipe;
 mod segq;
 mod fkslam;
+mod slamrun;
 mod mapeval;
 mod pointmap;
 mod tsdf;
@@ -707,6 +708,7 @@ fn write_points(per: &mut pipe::Perception, app: &mut App) {
             app.pts.scene = (per.pmap.run, per.pmap.chunks, per.pmap.len());
             app.pts.octree = Some(per.pmap.octree_json());
             app.pts.surface = Some(per.pmap.tsdf.json());
+            app.pts.slam = per.mono.as_ref().and_then(|m| m.slam.as_ref()).map(|s| s.lock().unwrap().view_json());
             app.stats.map_ms = t0.elapsed().as_secs_f64() * 1e3;
             if let Some(l) = &app.last {
                 // 사진 도착 → 지도 조각 파일까지(서버 쪽 지연)

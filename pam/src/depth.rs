@@ -74,6 +74,8 @@ pub struct Mono {
     pub last_fit: Option<(f64, f64)>,
     /// 실시간 여러 시점 깊이 일꾼(있으면 지도는 이 결과로만, 장면 고리는 기다리지 않음)
     pub worker: Option<Da3MvWorker>,
+    /// SLAM(원본 ondevice 위치 루프 + FK 사전): 있으면 깊이 결과를 SLAM 에 넣고 SLAM 자세로 지도에(PAM_SLAM=0 이면 끔)
+    pub slam: Option<std::sync::Mutex<crate::slamrun::SlamRun>>,
     /// 미리 계산한 깊이 파일(있으면 모델 대신)
     pub file: Option<Da3File>,
     pub kind: Kind,
@@ -86,16 +88,17 @@ impl Mono {
     /// 실시간 여러 시점 깊이(DA3 any-view, K 장): 책상 선형 맞춤(gamma None)
     pub fn da3mv(dir: &Path, k: usize) -> Result<Mono, String> {
         let mv = Da3MvLive::open(dir, k, 2048)?;
-        Ok(Mono { mv: Some(mv), pose: None, last_fit: None, worker: None, file: None, kind: Kind::Depth, gamma: None, name: format!("da3mv K={k}") })
+        Ok(Mono { mv: Some(mv), pose: None, last_fit: None, worker: None, slam: None, file: None, kind: Kind::Depth, gamma: None, name: format!("da3mv K={k}") })
     }
     /// 실시간 여러 시점 깊이(비동기 일꾼, K 장)
     pub fn da3mv_async(dir: &Path, k: usize) -> Result<Mono, String> {
         let w = Da3MvWorker::start(dir, k)?;
-        Ok(Mono { mv: None, pose: None, last_fit: None, worker: Some(w), file: None, kind: Kind::Depth, gamma: None, name: format!("da3mv K={k} (async)") })
+        let slam = if std::env::var("PAM_SLAM").is_ok_and(|v| v == "0") { None } else { Some(std::sync::Mutex::new(crate::slamrun::SlamRun::start()?)) };
+        Ok(Mono { mv: None, pose: None, last_fit: None, worker: Some(w), slam, file: None, kind: Kind::Depth, gamma: None, name: format!("da3mv K={k} (async)") })
     }
     /// 미리 계산한 DA3 깊이 파일(`.dl`, 재생 검증용)
     pub fn file(path: &Path) -> Result<Mono, String> {
-        Ok(Mono { mv: None, pose: None, last_fit: None, worker: None, file: Some(Da3File::open(path)?), kind: Kind::Depth, gamma: Some(1.0), name: "da3-metric-large(file)".into() })
+        Ok(Mono { mv: None, pose: None, last_fit: None, worker: None, slam: None, file: Some(Da3File::open(path)?), kind: Kind::Depth, gamma: Some(1.0), name: "da3-metric-large(file)".into() })
     }
     /// RGB w×h → 모델 출력(격자, 값 그대로)과 그 크기: 실시간 DA3(동기)만
     pub fn run(&mut self, rgb: &[u8], w: usize, h: usize) -> Result<(Vec<f32>, usize, usize), String> {

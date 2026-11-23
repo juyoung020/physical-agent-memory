@@ -1,0 +1,225 @@
+//! SLAM 으로 지도 자세 정하기: 원본 ondevice 의 위치 루프(`slam` 크레이트 — 광류/특징 위치 추적 → 키프레임 → 루프 클로저 →
+//! 그래프 최적화 → 장면 스트림)를 그대로 돌리고, 입력만 손목 C270 RGB + DA3 미터 깊이로 바꾼다(`io::ChannelSource`).
+//! 장면 스트림의 자세(OpenCV 카메라 → SLAM 세계)를 첫 장면의 FK 자세로 로봇 받침 좌표에 맞춰 지도에 넣는다.
+//! 그래프 블록(노드가 움직임)은 노드 자세를 갱신하고, 루프 클로저 · 지도 보정이 크면 다시 쌓기가 필요하다고 알린다.
+
+use crate::fkslam::{Pose, from_optical, optical};
+use std::collections::{HashMap, VecDeque};
+
+/// 넣은 장면(스트림 결과가 돌아오면 지도에 넣을 재료)
+pub struct Pending {
+    pub t: f64,
+    pub rgb: Vec<u8>,
+    pub w: usize,
+    pub h: usize,
+    pub z: Vec<f32>,
+    pub conf: Vec<f32>,
+    pub intr: kin::Intr,
+    pub q: [f64; 6],
+    /// FK 카메라 자세(로봇 받침 좌표, MuJoCo 틀)
+    pub fk: kin::Pose,
+}
+
+/// 스트림에서 나온 지도에 넣을 장면: SLAM 자세(로봇 받침 좌표)
+pub struct Placed {
+    pub p: Pending,
+    pub cam: kin::Pose,
+    /// FK 와의 차(mm, °)
+    pub d_mm: f64,
+    pub d_deg: f64,
+}
+
+pub struct SlamRun {
+    tx: Option<std::sync::mpsc::Sender<slam::Frame>>,
+    rx: slam::stream::Receiver,
+    _th: std::thread::JoinHandle<i32>,
+    pending: VecDeque<Pending>,
+    /// 로봇 받침 ← SLAM 세계(첫 장면의 FK 로)
+    align: Option<Pose>,
+    /// 그래프 노드(OpenCV 카메라 → SLAM 세계)
+    pub nodes: HashMap<u32, [f64; 12]>,
+    /// 지금까지: 보낸 장면 · 받은 장면 · 놓침 · 지도 보정 · 새 지도 · 그래프 블록
+    pub n_in: u64,
+    pub n_out: u64,
+    pub n_lost: u64,
+    pub n_corrected: u64,
+    pub n_new_map: u64,
+    pub n_graph: u64,
+    /// 다시 쌓기가 필요함(루프 클로저 · 보정)
+    pub rebuild: bool,
+    /// 최근 FK ↔ SLAM 차(mm)
+    pub diffs: VecDeque<(f64, f64)>,
+    /// 카메라 궤적(로봇 받침 좌표, SLAM 자세)
+    pub traj: VecDeque<[f64; 3]>,
+}
+
+fn pose12(p: &[f64; 12]) -> Pose {
+    let m = nalgebra::Matrix3::new(p[0], p[1], p[2], p[4], p[5], p[6], p[8], p[9], p[10]);
+    Pose::from_parts(
+        nalgebra::Translation3::new(p[3], p[7], p[11]),
+        nalgebra::UnitQuaternion::from_rotation_matrix(&nalgebra::Rotation3::from_matrix_unchecked(m)),
+    )
+}
+
+impl SlamRun {
+    /// 설정: 원본 보드 설정(`slam/rtabmap_pi.ini`, 광류 위치 추적)에 손목 카메라 근거리 깊이 범위만 더함
+    pub fn start() -> Result<SlamRun, String> {
+        let (tx, rx) = std::sync::mpsc::channel::<slam::Frame>();
+        let src = Box::new(slam::io::ChannelSource::new(rx));
+        let ini = crate::home("~/pam/slam/rtabmap_pi.ini");
+        let argv: Vec<String> = ["slam", "--realsense", "--no-boost", "--config", &ini.to_string_lossy(), "--queue", "8", "--Vis/MinDepth", "0.08", "--Vis/MaxDepth", "1.2", "--Rtabmap/DetectionRate", "5"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).thread_name(|i| format!("slam{i}")).build().map_err(|e| e.to_string())?;
+        let (srx, th) = slam::app::spawn_source(&argv, src, pool)?;
+        Ok(SlamRun {
+            tx: Some(tx),
+            rx: srx,
+            _th: th,
+            pending: VecDeque::new(),
+            align: None,
+            nodes: HashMap::new(),
+            n_in: 0,
+            n_out: 0,
+            n_lost: 0,
+            n_corrected: 0,
+            n_new_map: 0,
+            n_graph: 0,
+            rebuild: false,
+            diffs: VecDeque::new(),
+            traj: VecDeque::new(),
+        })
+    }
+
+    /// 장면 하나 넣기(RGB + 미터 깊이 + FK 자세). 시각 t 가 장면 열쇠
+    pub fn push(&mut self, p: Pending) {
+        let (w, h) = (p.w, p.h);
+        let mut gray = vec![0u8; w * h];
+        let mut dmm = vec![0u16; w * h];
+        for i in 0..w * h {
+            let (r, g, b) = (p.rgb[i * 3] as u32, p.rgb[i * 3 + 1] as u32, p.rgb[i * 3 + 2] as u32);
+            gray[i] = ((b * 3735 + g * 19235 + r * 9798 + (1 << 14)) >> 15) as u8;
+            let z = p.z[i];
+            if z > 0.05 && z < 60.0 {
+                dmm[i] = (z * 1000.0).round() as u16;
+            }
+        }
+        let cam = slam::Camera { fx: p.intr.f, fy: p.intr.fy, cx: p.intr.cx - 0.5, cy: p.intr.cy - 0.5, width: w as u32, height: h as u32, local: slam::io::optical_rotation() };
+        let f = slam::Frame {
+            id: self.n_in as i64,
+            t: p.t,
+            gray,
+            color: p.rgb.clone(),
+            color_is_rgb: true,
+            depth_mm: std::sync::Arc::new(dmm),
+            depth_raw: std::sync::Arc::new(vec![]),
+            depth_per_m: 1000.0,
+            cam,
+        };
+        // 팔 FK 자세 사전(몸체 축): 위치 추적의 예측 시작점 · 놓쳤을 때 이어 가기
+        let body = optical(&p.fk) * slam::io::optical_rotation().inverse();
+        slam::prior::set(p.t, slam::register::Tf::from_pose(&body));
+        if let Some(tx) = &self.tx {
+            if tx.send(f).is_ok() {
+                self.n_in += 1;
+                self.pending.push_back(p);
+                while self.pending.len() > 64 {
+                    self.pending.pop_front();
+                }
+            }
+        }
+    }
+
+    /// 나온 장면들: SLAM 자세(로봇 받침 좌표)를 붙여 돌려줌. 그래프 블록은 노드 갱신(보정이 크면 rebuild 표시)
+    pub fn poll(&mut self) -> Vec<Placed> {
+        let mut out = vec![];
+        while let Some(of) = self.rx.try_recv() {
+            if of.reset {
+                self.nodes.clear();
+                self.align = None;
+                self.rebuild = true;
+                continue;
+            }
+            if of.is_graph() {
+                self.n_graph += 1;
+                let mut moved = 0f64;
+                for n in &of.graph {
+                    if let Some(old) = self.nodes.get(&n.id) {
+                        moved = moved.max(((old[3] - n.t[3]).powi(2) + (old[7] - n.t[7]).powi(2) + (old[11] - n.t[11]).powi(2)).sqrt());
+                    }
+                    self.nodes.insert(n.id, n.t);
+                }
+                if moved > 0.005 {
+                    self.rebuild = true;
+                }
+                continue;
+            }
+            self.n_out += 1;
+            if of.flags & slam::stream::NEW_MAP != 0 {
+                self.n_new_map += 1;
+                self.align = None;
+            }
+            if of.flags & slam::stream::MAP_CORRECTED != 0 {
+                self.n_corrected += 1;
+            }
+            // 넣은 장면 찾기(시각)
+            let Some(k) = self.pending.iter().position(|p| (p.t - of.t).abs() < 1e-6) else { continue };
+            let p = self.pending.remove(k).unwrap();
+            if of.flags & slam::stream::LOST != 0 {
+                self.n_lost += 1;
+                continue;
+            }
+            let twc = pose12(&of.pose);
+            let fk = optical(&p.fk);
+            let align = *self.align.get_or_insert_with(|| fk * twc.inverse());
+            let world = align * twc;
+            let (d_mm, d_deg) = crate::fkslam::diff(&fk, &world);
+            self.diffs.push_back((d_mm, d_deg));
+            while self.diffs.len() > 300 {
+                self.diffs.pop_front();
+            }
+            let cam = from_optical(&world);
+            self.traj.push_back(cam.p);
+            while self.traj.len() > 2000 {
+                self.traj.pop_front();
+            }
+            out.push(Placed { p, cam, d_mm, d_deg });
+        }
+        out
+    }
+
+    /// 측정(JSON)
+    pub fn json(&self) -> serde_json::Value {
+        let mut a: Vec<f64> = self.diffs.iter().map(|d| d.0).collect();
+        let mut b: Vec<f64> = self.diffs.iter().map(|d| d.1).collect();
+        a.sort_by(|x, y| x.total_cmp(y));
+        b.sort_by(|x, y| x.total_cmp(y));
+        let m = |v: &Vec<f64>| if v.is_empty() { f64::NAN } else { v[v.len() / 2] };
+        serde_json::json!({"in": self.n_in, "out": self.n_out, "lost": self.n_lost, "corrected": self.n_corrected, "new_map": self.n_new_map,
+            "graph_blocks": self.n_graph, "nodes": self.nodes.len(), "fk_vs_slam_mm_p50": m(&a), "fk_vs_slam_deg_p50": m(&b)})
+    }
+}
+
+impl SlamRun {
+    /// 뷰어용(view.json `slam`): 카메라 궤적(로봇 받침 좌표, 최대 600 점) · 그래프 노드 · 측정
+    pub fn view_json(&self) -> serde_json::Value {
+        let step = (self.traj.len() / 600).max(1);
+        let traj: Vec<[f64; 3]> = self.traj.iter().step_by(step).map(|p| p.map(|x| (x * 1000.0).round() / 1000.0)).collect();
+        let nodes: Vec<[f64; 3]> = match &self.align {
+            Some(a) => self
+                .nodes
+                .values()
+                .map(|t| {
+                    let p = a * pose12(t);
+                    [p.translation.x, p.translation.y, p.translation.z].map(|x| (x * 1000.0).round() / 1000.0)
+                })
+                .collect(),
+            None => vec![],
+        };
+        let mut j = self.json();
+        j["traj"] = serde_json::json!(traj);
+        j["node_pos"] = serde_json::json!(nodes);
+        j
+    }
+}

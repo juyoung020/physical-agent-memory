@@ -324,6 +324,25 @@ pub fn main(args: &[String]) {
             let sh = shots(&robot, &recs, kin::CAM_LAG_S, every);
             println!("{}", gripcal(&robot, &sh, &out, with_k));
         }
+        Some("campose") => {
+            // mapeval campose <ticks 6 개>: 카메라 위치 · 앞 방향 · 책상 판정
+            let t: Vec<f64> = args[1].split(',').map(|x| x.parse().unwrap()).collect();
+            let q = kin::ticks_to_rad(&t);
+            let c = robot.camera(&q);
+            let fwd = kin::scale(kin::col(&c.r, 2), -1.0);
+            println!("cam p {:?} fwd {:?} fwd_z(<-0.34 이면 책상 봄) {:.3}", c.p.map(|x| (x * 1000.0).round()), fwd.map(|x| (x * 1000.0).round() / 1000.0), -c.r[2][2]);
+        }
+        Some("slambuild") => {
+            // mapeval slambuild <out> <기록…>
+            let out = crate::home(&args[1]);
+            let recs: Vec<_> = args[2..].iter().map(|p| crate::home(p)).collect();
+            println!("{}", slambuild(&robot, &recs, &out));
+        }
+        Some("tall") => {
+            // mapeval tall <ply> <높이 문턱 m>
+            let pts = read_ply(&crate::home(&args[1]));
+            println!("{}", tall(&pts, args[2].parse().unwrap()));
+        }
         Some("gripcost") => {
             // mapeval gripcost <간격> <기록…>: 지금 보정(PAM_CALIB)의 집게 윤곽 에지 거리 px
             let every: usize = args[1].parse().unwrap();
@@ -1002,4 +1021,107 @@ pub fn gripcal(r0: &kin::Robot, shots: &[Shot], out: &Path, with_k: bool) -> ser
     let j = selfcal(&r1, &sh1, &tmp);
     let _ = std::fs::rename(&tmp, out);
     serde_json::json!({"chamfer_px_before": c0, "chamfer_px_after": best, "cam_params": p, "joints": j["selfcal"], "out": out})
+}
+
+/// SLAM 자세로 지도 쌓기(원본 ondevice 위치 루프, 입력 C270 + DA3 파일 깊이): 같은 장면을 FK 자세 지도와 함께 쌓아
+/// 여러 시점 반대 비율 · FK↔SLAM 차 · SLAM 측정을 비교. `<out>_fk` · `<out>_slam` 폴더(pam view 로 봄)
+pub fn slambuild(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) -> serde_json::Value {
+    let mut mv = std::env::var("PAM_REBUILD_DA3MV").ok().and_then(|s| s.parse::<usize>().ok()).map(|k| crate::depth::Da3MvLive::open(&crate::home("~/pam/models/da3/DA3-LARGE"), k, 0).unwrap_or_else(|e| panic!("da3mv: {e}")));
+    let f = std::env::var("PAM_DA3FILE").unwrap_or_else(|_| "~/skillarm/vla/data/osd_real/teach/da3.dl".into());
+    let da3 = crate::depth::Da3File::open(&crate::home(&f)).unwrap();
+    let excl = pipe::Excl::new(robot, &crate::home("~/skillarm/models/so101/assets"));
+    let lag: f64 = std::env::var("PAM_LAG").ok().and_then(|s| s.parse().ok()).unwrap_or(kin::CAM_LAG_S);
+    let mut sr = crate::slamrun::SlamRun::start().unwrap_or_else(|e| panic!("{e}"));
+    let (dfk, dsl) = (out.with_extension("fk"), out.with_extension("slam"));
+    let _ = std::fs::create_dir_all(&dfk);
+    let _ = std::fs::create_dir_all(&dsl);
+    let (mut mfk, mut msl) = (crate::pointmap::HeightMap::default(), crate::pointmap::HeightMap::default());
+    let (mut a_fk, mut c_fk, mut a_sl, mut c_sl) = (0usize, 0usize, 0usize, 0usize);
+    let mut t_seq = 0f64;
+    let mut integrate_slam = |sr: &mut crate::slamrun::SlamRun, msl: &mut crate::pointmap::HeightMap, a: &mut usize, c: &mut usize| {
+        for pl in sr.poll() {
+            let p = &pl.p;
+            let ex = excl.now_q(robot, &p.q, &p.intr);
+            let skip = |u: usize, v: usize| ex.contains(u as f64, v as f64);
+            msl.integrate(&crate::pointmap::MapFrame { rgb: &p.rgb, w: p.w, h: p.h, cam: pl.cam, intr: p.intr, z: Some(&p.z), conf: None, skip: &skip, obj: None });
+            *a += msl.last.agree;
+            *c += msl.last.conflict;
+        }
+    };
+    for r in recs {
+        for it in source::load(r, lag).unwrap_or_else(|e| panic!("{e}")) {
+            let q = kin::rec_to_rad(&it.state);
+            let cam = robot.camera(&q);
+            if cam.p[2] - kin::DESK_Z < 0.06 {
+                continue;
+            }
+            let got = match mv.as_mut() {
+                None => kf_depth(robot, &da3, &excl, &it.jpg, &q),
+                Some(mv) => (|| {
+                    let (rgb, w, h) = pipe::decode(&std::fs::read(&it.jpg).ok()?).ok()?;
+                    let cam = robot.camera(&q);
+                    let intr = robot.intrinsics(w, h);
+                    let ex = excl.now_q(robot, &q, &intr);
+                    let (raw, _, _) = mv.run(&rgb, w, h, &cam, &intr).ok()?;
+                    let desk = |u: usize, v: usize| !ex.contains(u as f64, v as f64);
+                    let z = crate::depth::align_metric(&raw, w, h, &cam, &intr, &desk);
+                    Some((rgb, w, h, cam, intr, z, ex))
+                })(),
+            };
+            let Some((rgb, w, h, cam, intr, z, ex)) = got else { continue };
+            let skip = |u: usize, v: usize| ex.contains(u as f64, v as f64);
+            mfk.integrate(&crate::pointmap::MapFrame { rgb: &rgb, w, h, cam, intr, z: Some(&z), conf: None, skip: &skip, obj: None });
+            a_fk += mfk.last.agree;
+            c_fk += mfk.last.conflict;
+            // SLAM: 같은 장면, 시각은 단조 증가(15 장/초 간격)
+            t_seq += 1.0 / 15.0;
+            sr.push(crate::slamrun::Pending { t: t_seq, rgb, w, h, z, conf: vec![], intr, q, fk: cam });
+            // 위치 루프가 따라오게(밀려 버리지 않게)
+            let t0 = std::time::Instant::now();
+            while sr.n_out + 1 < sr.n_in && t0.elapsed().as_secs_f64() < 2.0 {
+                integrate_slam(&mut sr, &mut msl, &mut a_sl, &mut c_sl);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            integrate_slam(&mut sr, &mut msl, &mut a_sl, &mut c_sl);
+        }
+    }
+    let t0 = std::time::Instant::now();
+    while sr.n_out < sr.n_in && t0.elapsed().as_secs_f64() < 5.0 {
+        integrate_slam(&mut sr, &mut msl, &mut a_sl, &mut c_sl);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    for (m, d) in [(&mut mfk, &dfk), (&mut msl, &dsl)] {
+        let _ = m.flush(d);
+        let _ = m.flush_mesh(d);
+        let v = serde_json::json!({"stamp": 0, "pose": [0.0, 0.0, 0.0], "grid": null, "objects": [], "rooms": [], "doors": [], "graph": {"edges": [], "nodes": []}, "robot": "so101",
+            "scene_points": {"voxel": crate::pointmap::CELL, "n": m.len(), "octree": m.octree_json(), "surface": m.tsdf.json()}});
+        let _ = std::fs::write(d.join("view.json"), serde_json::to_vec(&v).unwrap());
+        let _ = std::fs::write(d.join("scene_points.ply"), m.ply());
+    }
+    serde_json::json!({"slam": sr.json(), "conflict_rate_fk": c_fk as f64 / (a_fk + c_fk).max(1) as f64, "conflict_rate_slam": c_sl as f64 / (a_sl + c_sl).max(1) as f64})
+}
+
+/// 높이 문턱 위 점들의 범위(세로 구조 크기 재기): x · y · z 백분위 2–98(mm), 주성분 방향 폭
+pub fn tall(pts: &[([f32; 3], [u8; 3])], hmin: f64) -> serde_json::Value {
+    let sel: Vec<[f64; 3]> = pts.iter().filter(|(p, _)| p[2] as f64 - kin::DESK_Z > hmin).map(|(p, _)| [p[0] as f64, p[1] as f64, p[2] as f64]).collect();
+    let q = |k: usize, f: f64| {
+        let mut v: Vec<f64> = sel.iter().map(|p| p[k]).collect();
+        v.sort_by(|a, b| a.total_cmp(b));
+        if v.is_empty() { f64::NAN } else { (v[((v.len() - 1) as f64 * f) as usize] * 1000.0).round() }
+    };
+    // 수평 주축(가장 넓게 퍼진 방향) 폭
+    let n = sel.len().max(1) as f64;
+    let (mx, my) = (sel.iter().map(|p| p[0]).sum::<f64>() / n, sel.iter().map(|p| p[1]).sum::<f64>() / n);
+    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+    for p in &sel {
+        sxx += (p[0] - mx).powi(2);
+        syy += (p[1] - my).powi(2);
+        sxy += (p[0] - mx) * (p[1] - my);
+    }
+    let ang = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+    let mut along: Vec<f64> = sel.iter().map(|p| (p[0] - mx) * ang.cos() + (p[1] - my) * ang.sin()).collect();
+    along.sort_by(|a, b| a.total_cmp(b));
+    let span = if along.is_empty() { f64::NAN } else { ((along[along.len() * 98 / 100] - along[along.len() * 2 / 100]) * 1000.0).round() };
+    serde_json::json!({"points": sel.len(), "x_mm": [q(0, 0.02), q(0, 0.98)], "y_mm": [q(1, 0.02), q(1, 0.98)], "z_mm_above_desk": [q(2, 0.02) - kin::DESK_Z * 1000.0, q(2, 0.98) - kin::DESK_Z * 1000.0],
+        "horizontal_span_mm": span, "axis_deg": ang.to_degrees().round(), "center_mm": [(mx * 1000.0).round(), (my * 1000.0).round()]})
 }
