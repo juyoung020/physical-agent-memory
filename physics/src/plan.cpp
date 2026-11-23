@@ -242,6 +242,8 @@ struct Pool {
 
 // ------------------------------------------------------------------ 팔 모델 + 작업 공간 (스레드마다 하나)
 struct Arm {
+  double desk_z = 0;  // 책상 평면 높이 (로봇 원점 기준)
+  double pan_xy[2] = {0, 0};  // 어깨 회전축(shoulder_pan)의 xy: 앞쪽 기울임 방향의 기준
   mjModel* m = nullptr;
   std::unique_ptr<pp::HostModel> hm;
   std::vector<Shape> shapes;  // geom 별 (팔 충돌 geom 만 채움)
@@ -346,35 +348,42 @@ static V3 tcp_point(Ctx& c, int tcp, double* jp, double* tmp) {
 }
 
 // 감쇠 최소제곱 IK: 기준점 위치 + 접근 축 + 벌림 축 (팔 관절 앞 5개, 그리퍼 관절 q[5] 는 그대로). 남은 오차를 *res 에
-// IK 오차 (위치 m, 방향은 0.1 m/rad 가중) 와 Jacobian
-static double ik_err(Ctx& c, const double* q, V3 pos, V3 app, V3 wid, int tcp, double* e, double J[6][5], double* pres) {
+// IK 남은 오차: 위치(m)와 방향(rad)
+struct IkRes { double pos = 1e9, ori = 1e9; };
+
+// IK 오차 벡터 (위치 m, 방향 0.1 m/rad 가중; posonly 면 방향 0) 와 Jacobian. 수렴하면 -1, 아니면 제곱합
+static double ik_err(Ctx& c, const double* q, V3 pos, V3 app, V3 wid, int tcp, bool posonly, double* e, double J[6][5],
+                     IkRes* out) {
   const GModel& g = c.g();
   int nv = g.nv;
+  double wo = posonly ? 0.0 : 0.1;
   c.kin(q);
   compos(g, c.w);
   V3 sp = tcp_point(c, tcp, nullptr, nullptr);
   V3 ep = pos - sp;
   V3 er = crs(c.axis(c.ax_app, c.sg_app), app) + crs(c.axis(c.ax_wid, c.sg_wid), wid) * 0.5;
-  e[0] = ep.x; e[1] = ep.y; e[2] = ep.z; e[3] = er.x * 0.1; e[4] = er.y * 0.1; e[5] = er.z * 0.1;
-  if (pres) *pres = nrm(ep);
+  e[0] = ep.x; e[1] = ep.y; e[2] = ep.z; e[3] = er.x * wo; e[4] = er.y * wo; e[5] = er.z * wo;
+  out->pos = nrm(ep);
+  out->ori = std::asin(std::min(1.0, nrm(er)));
   if (J) {
     double jp[3 * 16], jr[3 * 16], tmp[3 * 16];
     tcp_point(c, tcp, jp, tmp);
     jac(g, c.w, nullptr, jr, c.site_pos(), c.arm->m->site_bodyid[c.arm->site]);
     for (int j = 0; j < 5; j++)
-      for (int r = 0; r < 3; r++) { J[r][j] = jp[r * nv + j]; J[3 + r][j] = jr[r * nv + j] * 0.1; }
+      for (int r = 0; r < 3; r++) { J[r][j] = jp[r * nv + j]; J[3 + r][j] = jr[r * nv + j] * wo; }
   }
-  if (nrm(ep) < 1e-3 && nrm(er) < 2e-2) return -1;  // 수렴: 위치 1 mm, 방향 0.02 rad
+  // 수렴: 위치 1 mm, 방향 5 도 (gripper 몸체가 팔 평면에서 약 2.8 도 기울어 있어 수직 접근 + 임의 벌림 축은 정확히 안 된다)
+  if (out->pos < 1e-3 && (posonly || out->ori < 0.087)) return -1;
   double s = 0;
   for (int k = 0; k < 6; k++) s += e[k] * e[k];
   return s;
 }
 
 // Levenberg-Marquardt 한 번 (관절 한계 안으로 자름). 수렴하면 true
-static bool ik_lm(Ctx& c, double* q, V3 pos, V3 app, V3 wid, int tcp, double* res, int iters) {
+static bool ik_lm(Ctx& c, double* q, V3 pos, V3 app, V3 wid, int tcp, bool posonly, IkRes* res, int iters) {
   const mjModel* m = c.arm->m;
   double e[6], J[6][5], lam = 1e-3;
-  double cur = ik_err(c, q, pos, app, wid, tcp, e, J, res);
+  double cur = ik_err(c, q, pos, app, wid, tcp, posonly, e, J, res);
   for (int it = 0; it < iters && cur >= 0; it++) {
     double A[5][6];
     for (int a = 0; a < 5; a++) {
@@ -401,8 +410,9 @@ static bool ik_lm(Ctx& c, double* q, V3 pos, V3 app, V3 wid, int tcp, double* re
     double qn[PP_MAXQ];
     for (int j = 0; j < c.g().nq; j++) qn[j] = q[j];
     for (int j = 0; j < 5; j++) qn[j] = std::clamp(q[j] + dq[j], m->jnt_range[2 * j], m->jnt_range[2 * j + 1]);
-    double en[6], Jn[6][5], rn;
-    double nw = ik_err(c, qn, pos, app, wid, tcp, en, Jn, &rn);
+    double en[6], Jn[6][5];
+    IkRes rn;
+    double nw = ik_err(c, qn, pos, app, wid, tcp, posonly, en, Jn, &rn);
     if (nw < 0 || nw < cur) {
       for (int j = 0; j < 5; j++) q[j] = qn[j];
       for (int r = 0; r < 6; r++) e[r] = en[r];
@@ -418,26 +428,44 @@ static bool ik_lm(Ctx& c, double* q, V3 pos, V3 app, V3 wid, int tcp, double* re
   return cur < 0;
 }
 
-// IK: 앞 경유점에서 시작, 안 되면 여러 시작 자세(물체 쪽으로 돌린 팔 굽힘 몇 가지)에서 다시
-static bool ik(Ctx& c, double* q, V3 pos, V3 app, V3 wid, int tcp, double* res = nullptr, int iters = 80) {
-  double r0 = 0;
+// IK: 앞 경유점에서 시작, 안 되면 여러 시작 자세(물체 쪽으로 돌린 팔 굽힘 몇 가지)에서 다시.
+// posonly: 위치만 (닿는 거리 판정용)
+static bool ik(Ctx& c, double* q, V3 pos, V3 app, V3 wid, int tcp, IkRes* res = nullptr, int iters = 80,
+               bool posonly = false) {
+  IkRes r0;
   if (!res) res = &r0;
   int nq = c.g().nq;
   std::vector<double> q0(q, q + nq), best(q, q + nq);
-  double bres = 1e9;
-  if (ik_lm(c, q, pos, app, wid, tcp, res, iters)) return true;
-  bres = *res;
+  if (ik_lm(c, q, pos, app, wid, tcp, posonly, res, iters)) return true;
+  IkRes bres = *res;
   best.assign(q, q + nq);
-  const double seeds[][4] = {{-0.5, 0.8, 0.9, 0}, {0.0, 0.3, 1.2, 0}, {-1.0, 1.3, 0.5, 0}, {0.3, -0.3, 1.5, 0}};
+  const double seeds[][3] = {{-0.5, 0.8, 0.9}, {0.0, 0.3, 1.2}, {-1.0, 1.3, 0.5}, {0.3, -0.3, 1.5}, {0.6, -0.8, 1.2}};
   double pan = std::atan2(pos.y, pos.x);
   for (auto& s : seeds) {
     std::vector<double> qs = q0;
     qs[0] = pan; qs[1] = s[0]; qs[2] = s[1]; qs[3] = s[2]; qs[4] = 0;
-    if (ik_lm(c, qs.data(), pos, app, wid, tcp, res, iters)) {
+    if (ik_lm(c, qs.data(), pos, app, wid, tcp, posonly, res, iters)) {
       std::copy(qs.begin(), qs.end(), q);
       return true;
     }
-    if (*res < bres) { bres = *res; best = qs; }
+    if (res->pos + 0.1 * res->ori < bres.pos + 0.1 * bres.ori) { bres = *res; best = qs; }
+  }
+  if (const char* ns = getenv("PP_IK_SEEDS")) {  // 실험: 무작위 시작 자세
+    static unsigned seed = 1;
+    const mjModel* m = c.arm->m;
+    for (int t = 0; t < atoi(ns); t++) {
+      std::vector<double> qs = q0;
+      for (int j = 0; j < 5; j++) {
+        seed = seed * 1664525u + 1013904223u;
+        double u = (seed >> 8) / 16777216.0;
+        qs[j] = m->jnt_range[2 * j] + u * (m->jnt_range[2 * j + 1] - m->jnt_range[2 * j]);
+      }
+      if (ik_lm(c, qs.data(), pos, app, wid, tcp, posonly, res, iters)) {
+        std::copy(qs.begin(), qs.end(), q);
+        return true;
+      }
+      if (res->pos + 0.1 * res->ori < bres.pos + 0.1 * bres.ori) { bres = *res; best = qs; }
+    }
   }
   std::copy(best.begin(), best.end(), q);
   *res = bres;
@@ -452,9 +480,9 @@ static double clearance(Ctx& c, const std::vector<Object>& objs, int skip, int* 
   for (int ga : arm.arm_geoms) {
     const Shape& sa = arm.shapes[ga];
     Posed A{&sa, {X[3 * ga], X[3 * ga + 1], X[3 * ga + 2]}, R + 9 * ga};
-    if (A.pos.z - sa.rbound < best) {
+    if (A.pos.z - sa.rbound - arm.desk_z < best) {
       V3 s = support(A, V3{0, 0, -1}, &c.hint[ga]);
-      if (s.z < best) { best = s.z; *who = -1; if (arm_who) *arm_who = ga; }
+      if (s.z - arm.desk_z < best) { best = s.z - arm.desk_z; *who = -1; if (arm_who) *arm_who = ga; }
     }
     for (int o = 0; o < (int)objs.size(); o++) {
       if (o == skip) continue;
@@ -498,11 +526,12 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
   Goal goals[7] = {{tp - app * 0.06, open}, {tp, open}, {tp, closed}, {tp + V3{0, 0, 0.06}, closed},
                    {pp + V3{0, 0, 0.06}, closed}, {pp, open}, {pp - app * 0.06, open}};
   r.status = PP_OK;
-  double ikres = 0;
+  for (int i = 0; i < 3; i++) r.approach_used[i] = (&app.x)[i];
+  r.reach = std::hypot(tp.x, tp.y);
   for (int k = 0; k < 7; k++) {
     wp[k + 1] = wp[k];
-    wp[k + 1][5] = goals[k].grip;  // 기준점(패드 가운데)이 그리퍼 각에 따라 움직이므로 먼저 둔다
-    double res = 0;
+    wp[k + 1][5] = goals[k].grip;  // 기준점(턱 끝 가운데)이 그리퍼 각에 따라 움직이므로 먼저 둔다
+    IkRes res;
     bool ok = ik(c, wp[k + 1].data(), goals[k].p, app, wid, cd.tcp, &res);
     // 내리기 · 닫기 · 놓기: 가장 낮은 팔 지점이 책상 위 1 mm 아래면 접근 반대로 들어 올려 다시 (얇은 물체)
     if (ok && (k == 1 || k == 2 || k == 5)) {
@@ -512,7 +541,7 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
         double low = 1e9;
         for (int ga : c.arm->arm_geoms) {
           Posed A{&c.arm->shapes[ga], {c.w.geom_xpos[3 * ga], c.w.geom_xpos[3 * ga + 1], c.w.geom_xpos[3 * ga + 2]}, c.w.geom_xmat + 9 * ga};
-          low = std::min(low, support(A, V3{0, 0, -1}, &c.hint[ga]).z);
+          low = std::min(low, support(A, V3{0, 0, -1}, &c.hint[ga]).z - c.arm->desk_z);
         }
         if (low >= 0.001) break;
         double up = (0.001 - low) / std::max(-app.z, 0.3);
@@ -522,11 +551,32 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
         r.grasp_raise += up;
       }
     }
-    if (!ok && r.status == PP_OK) { r.status = PP_IK_FAIL; r.detail = k + 1; ikres = res; }
+    if (!ok) {
+      // 위치만 풀어 본다: 그래도 안 되면 닿지 않는 것, 되면 그 방향으로만 안 되는 것
+      std::vector<double> qp = wp[k + 1];
+      IkRes rp;
+      bool reach = ik(c, qp.data(), goals[k].p, app, wid, cd.tcp, &rp, 80, true);
+      r.status = reach ? PP_IK_FAIL : PP_UNREACHABLE;
+      r.detail = k + 1;
+      r.ik_pos_err = res.pos;
+      r.ik_ori_err = res.ori;
+      for (int j = k + 1; j < PP_NWAYPOINT; j++) wp[j] = wp[k + 1];
+      break;
+    }
   }
   for (int k = 0; k < PP_NWAYPOINT; k++)
     for (int i = 0; i < nq; i++) r.waypoint[k][i] = wp[k][i];
   auto t1 = clk::now();
+  if (r.status != PP_OK) {
+    r.time_us[0] = ms(t0, t1) * 1e3;
+    if (r.status == PP_UNREACHABLE)
+      snprintf(r.reason, sizeof r.reason, "닿지 않음: 경유점 %d (수평 거리 %.0f mm, 위치 오차 %.1f mm)", r.detail, r.reach * 1e3,
+               r.ik_pos_err * 1e3);
+    else
+      snprintf(r.reason, sizeof r.reason, "IK 실패: 경유점 %d (위치 %.1f mm, 방향 %.1f 도 남음)", r.detail, r.ik_pos_err * 1e3,
+               r.ik_ori_err * 57.2958);
+    return;
+  }
   // ② 스윕: 구간마다 29 점, 보수적 전진 (간격 > 다음 점들까지의 최대 이동량이면 건너뜀)
   r.min_clearance = 1e9;
   int who_min = -1;
@@ -576,7 +626,6 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
   r.time_us[2] = ms(t2, t3) * 1e3;
   switch (r.status) {
     case PP_OK: snprintf(r.reason, sizeof r.reason, "통과 (최소 간격 %.1f mm)", r.min_clearance * 1e3); break;
-    case PP_IK_FAIL: snprintf(r.reason, sizeof r.reason, "IK 실패: 경유점 %d (위치 오차 %.1f mm)", r.detail, ikres * 1e3); break;
     case PP_COLLISION:
       snprintf(r.reason, sizeof r.reason, "충돌: %s (%.1f mm)", r.detail < 0 ? "책상" : objs[r.detail].name.c_str(),
                r.min_clearance * 1e3);
@@ -585,10 +634,48 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
   }
 }
 
+// 판정 순위 (작을수록 성공에 가깝다)
+static int rank(int s) {
+  switch (s) {
+    case PP_OK: return 0;
+    case PP_COLLISION: case PP_TRACKING: return 1;
+    case PP_IK_FAIL: return 2;
+    case PP_UNREACHABLE: return 3;
+  }
+  return 4;
+}
+
+// 수직에 가까운 접근이 실패하면 앞쪽(로봇 → 물체 방향)으로 기울인 접근을 차례로
+static void plan_tilted(Ctx& c, const std::vector<Object>& objs, const pp_candidate& cd, const double place[3],
+                        const double* q_start, const std::vector<double>& tilts, pp_plan_result& r) {
+  plan_one(c, objs, cd, place, q_start, r);
+  r.tilt_deg = 0;
+  V3 app = unit({cd.approach[0], cd.approach[1], cd.approach[2]});
+  if (r.status == PP_OK || r.status == PP_BAD_INPUT || app.z > -0.9) return;
+  V3 radial = unit({cd.pos[0] - c.arm->pan_xy[0], cd.pos[1] - c.arm->pan_xy[1], 0});
+  double t0[3] = {r.time_us[0], r.time_us[1], r.time_us[2]};
+  pp_plan_result best = r, tr;
+  for (double deg : tilts) {
+    double a = deg * M_PI / 180;
+    pp_candidate c2 = cd;
+    V3 na = V3{0, 0, -1} * std::cos(a) + radial * std::sin(a);
+    c2.approach[0] = na.x; c2.approach[1] = na.y; c2.approach[2] = na.z;
+    plan_one(c, objs, c2, place, q_start, tr);
+    tr.tilt_deg = deg;
+    if (getenv("PP_DEBUG")) fprintf(stderr, "  기울임 %.0f: %s\n", deg, tr.reason);
+    for (int k = 0; k < 3; k++) t0[k] += tr.time_us[k];
+    if (rank(tr.status) < rank(best.status)) best = tr;
+    if (tr.status == PP_OK) break;
+  }
+  r = best;
+  for (int k = 0; k < 3; k++) r.time_us[k] = t0[k];  // 시도한 기울임 모두의 시간
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------ C ABI
 struct pp_planner {
+  std::vector<double> tilts{15, 30, 45, 60};  // 자동 기울임 각 (도)
   Arm arm;
   std::vector<Ctx> ctx;
   std::unique_ptr<Pool> pool;
@@ -652,6 +739,8 @@ extern "C" pp_planner* pp_planner_create(const char* robot_xml, int nthread, cha
   p->ctx.reserve(nt);
   for (int k = 0; k < nt; k++) p->ctx.emplace_back(&p->arm);
   for (auto& c : p->ctx) find_axes(c);
+  a.pan_xy[0] = p->ctx[0].w.xanchor[0];
+  a.pan_xy[1] = p->ctx[0].w.xanchor[1];
   p->pool = std::make_unique<Pool>(nt);
   return p;
 }
@@ -716,7 +805,7 @@ extern "C" int pp_plan(pp_planner* p, const pp_candidate* cand, int n, const dou
   for (int base = 0; base < n; base += nt) {
     int cnt = std::min(nt, n - base);
     p->pool->run([&](int k) {
-      if (k < cnt) plan_one(p->ctx[k], p->objs, cand[base + k], place, q_start, out[base + k]);
+      if (k < cnt) plan_tilted(p->ctx[k], p->objs, cand[base + k], place, q_start, p->tilts, out[base + k]);
     });
   }
   int best = -1;
@@ -724,3 +813,9 @@ extern "C" int pp_plan(pp_planner* p, const pp_candidate* cand, int n, const dou
     if (out[i].status == PP_OK && (best < 0 || out[i].min_clearance > out[best].min_clearance)) best = i;
   return best;
 }
+
+extern "C" void pp_planner_set_tilts(pp_planner* p, const double* deg, int n) {
+  p->tilts.assign(deg, deg + std::max(n, 0));
+}
+
+extern "C" void pp_planner_set_desk_z(pp_planner* p, double z) { p->arm.desk_z = z; }

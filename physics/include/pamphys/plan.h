@@ -1,6 +1,6 @@
 /* pam-physics 계획 C ABI: 장면(정적 볼록 물체) + 잡기 후보 → 관절 경로 · 판정 · 이유.
  * 순서: pp_planner_create → pp_scene_clear / pp_scene_add_* (물체가 바뀔 때) → pp_plan (몇 번이든) → pp_planner_destroy.
- * 단위: m, rad. 좌표: 로봇 기준(base = 원점, 책상 z = 0, real_desk.xml 과 같음). 스레드: 플래너 하나는 한 스레드에서.
+ * 단위: m, rad. 좌표: 로봇 기준(base = 원점). 책상 높이는 pp_planner_set_desk_z (기본 0). 스레드: 플래너 하나는 한 스레드에서.
  * 후보들은 플래너 안의 상주 스레드가 나눠 계산한다. */
 #ifndef PAMPHYS_PLAN_H
 #define PAMPHYS_PLAN_H
@@ -48,10 +48,11 @@ typedef struct {
 /* 판정 이유 */
 enum {
   PP_OK = 0,
-  PP_IK_FAIL = 1,        /* 어떤 경유점에서 IK 가 수렴하지 않음 (detail = 경유점 번호) */
+  PP_IK_FAIL = 1,        /* 위치는 닿지만 그 접근 방향 · 벌림 축으로는 IK 가 안 됨 (detail = 경유점 번호) */
   PP_COLLISION = 2,      /* 경로가 책상이나 다른 물체에 닿음 (detail = 물체 번호, -1 = 책상) */
   PP_TRACKING = 3,       /* 롤아웃에서 관절이 목표를 못 따라감 */
-  PP_BAD_INPUT = 4
+  PP_BAD_INPUT = 4,
+  PP_UNREACHABLE = 5     /* 경유점의 기준점 위치에 팔이 닿지 않음 (방향을 빼고 위치만 풀어도 안 됨; detail = 경유점 번호) */
 };
 
 #define PP_NWAYPOINT 8 /* 시작 + 위 · 내리기 · 닫기 · 들기 · 옮기기 · 놓기 · 빼기 */
@@ -67,10 +68,21 @@ typedef struct {
   double track_error;                     /* 롤아웃 추종 오차 최대 (rad) */
   double time_us[3];                      /* IK, 스윕, 롤아웃 시간 */
   double grasp_raise;                     /* 가장 낮은 턱이 책상에 닿지 않도록 접근 반대로 올린 거리 (m) */
+  double ik_pos_err, ik_ori_err;          /* 실패한 경유점의 IK 남은 오차 (m, rad) */
+  double reach;                           /* 기준점까지 수평 거리 (로봇 원점에서, m) */
+  double approach_used[3];                /* 실제로 쓴 접근 방향 (기울인 후보면 기울인 것) */
+  double tilt_deg;                        /* 위에서 수직으로부터 앞쪽으로 기울인 각 (자동 기울임, 도) */
 } pp_plan_result;
 
 /* 후보 n 개를 계획. place: 대상 물체를 놓을 자리(물체 중심의 이동 목표, 전역), q_start: 시작 관절값(nq, NULL 이면 기본 자세).
  * out[i] 를 채운다. 반환: 가장 좋은 통과 후보 번호(간격이 가장 큰 것), 없으면 -1 */
+/* 접근이 거의 수직(위에서)인 후보가 실패하면 앞쪽(로봇에서 물체 쪽)으로 기울인 접근을 차례로 시도한다.
+ * * deg: 기울임 각 목록 (도, 기본 {15, 30, 45, 60}), n = 0 이면 끈다. 각 출력은 처음 통과한 기울임의 결과 */
+void pp_planner_set_tilts(pp_planner* p, const double* deg, int n);
+
+/* 책상 평면 높이 (로봇 원점 기준, 기본 0). PAM 처럼 책상이 z = -0.015 면 그 값을 주고 물체 · 후보 좌표는 옮기지 않는다 */
+void pp_planner_set_desk_z(pp_planner* p, double z);
+
 int pp_plan(pp_planner* p, const pp_candidate* cand, int n, const double place[3], const double* q_start,
             pp_plan_result* out);
 
