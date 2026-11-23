@@ -284,6 +284,36 @@ pub fn main(args: &[String]) {
             let eps: Vec<_> = args[3..].iter().map(|p| crate::home(p)).collect();
             println!("{}", eraser(&robot, &eps, st, bmin));
         }
+        Some("ortho") => {
+            // mapeval ortho <ply> <out.png> [해상도 mm]
+            let pts = read_ply(&crate::home(&args[1]));
+            let res = args.get(3).and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.0) / 1000.0;
+            let (img, w, h) = ortho(&pts, -0.15, -0.45, 0.6, 0.45, res);
+            let _ = std::fs::write(crate::home(&args[2]), common::img::png_rgb(w as u32, h as u32, &img));
+        }
+        Some("pitch") => {
+            // mapeval pitch <ply> <cx> <cy> <반폭 m>
+            let pts = read_ply(&crate::home(&args[1]));
+            let f = |i: usize| args[i].parse::<f64>().unwrap();
+            println!("{:?}", pitch(&pts, f(2), f(3), f(4)));
+        }
+        Some("planeproj") => {
+            // mapeval planeproj <기록> <번호> <높이 mm> <out.png> [cx cy 반폭]: 평면 투영 영상, 상자를 주면 주기(자판 19.05 mm)
+            let rec = crate::home(&args[1]);
+            let idx: usize = args[2].parse().unwrap();
+            let h: f64 = args[3].parse::<f64>().unwrap() / 1000.0;
+            let it = source::load(&rec, kin::CAM_LAG_S).unwrap().remove(idx);
+            let (rgb, w, hh0) = pipe::decode(&std::fs::read(&it.jpg).unwrap()).unwrap();
+            let q = kin::rec_to_rad(&it.state);
+            let s = &Shot { intr: robot.intrinsics(w, hh0), rgb, w, h: hh0, cam: robot.camera(&q), grip_q: q[5], q };
+            let (pts, _, _) = plane_proj(s, h, 0.0005);
+            let (img, w, hh) = ortho(&pts, -0.15, -0.45, 0.6, 0.45, 0.0005);
+            let _ = std::fs::write(crate::home(&args[4]), common::img::png_rgb(w as u32, hh as u32, &img));
+            if args.len() >= 8 {
+                let f = |i: usize| args[i].parse::<f64>().unwrap();
+                println!("{:?}", pitch(&pts, f(5), f(6), f(7)));
+            }
+        }
         _ => panic!("mapeval mapstat <ply…> | stereo <기록…> | overlay <기록> <번호> <ply> <out.png>"),
     }
 }
@@ -575,6 +605,9 @@ pub fn slamdiag(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) -> 
 /// 모델 없이 지도만 다시 쌓기(GPU 안 씀): 기록 → FK 자세 + 미리 계산한 깊이 파일(`PAM_DA3FILE`) → 점 지도 · 표면 지도 →
 /// `<out>`(view.json · scene/ · mesh/, `pam view` 로 봄). 카메라 지연 `PAM_LAG`(기본 0.23 s), 팔 빠름(> 0.6 rad/s) 장면은 건너뜀
 pub fn rebuild(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) -> serde_json::Value {
+    // PAM_REBUILD_DA3MV=K 면 파일 대신 실시간 여러 시점 깊이(DA3-LARGE, GPU)
+    let mut mv = std::env::var("PAM_REBUILD_DA3MV").ok().and_then(|s| s.parse::<usize>().ok()).map(|k| crate::depth::Da3MvLive::open(&crate::home("~/pam/models/da3/DA3-LARGE"), k, 2048).unwrap_or_else(|e| panic!("da3mv: {e}")));
+    let mut mv_ms = vec![];
     let f = std::env::var("PAM_DA3FILE").unwrap_or_else(|_| "~/skillarm/vla/data/osd_real/teach/da3.dl".into());
     let da3 = crate::depth::Da3File::open(&crate::home(&f)).unwrap();
     let excl = pipe::Excl::new(robot, &crate::home("~/skillarm/models/so101/assets"));
@@ -593,7 +626,21 @@ pub fn rebuild(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) -> s
             if -cam.r[2][2] > -0.34 || cam.p[2] - kin::DESK_Z < 0.06 {
                 continue;
             }
-            let Some((rgb, w, h, cam, intr, z, ex)) = kf_depth(robot, &da3, &excl, &it.jpg, &q) else { continue };
+            let got = match mv.as_mut() {
+                None => kf_depth(robot, &da3, &excl, &it.jpg, &q),
+                Some(mv) => (|| {
+                    let (rgb, w, h) = pipe::decode(&std::fs::read(&it.jpg).ok()?).ok()?;
+                    let cam = robot.camera(&q);
+                    let intr = robot.intrinsics(w, h);
+                    let ex = excl.now_q(robot, &q, &intr);
+                    let (raw, ow, oh) = mv.run(&rgb, w, h, &cam, &intr).ok()?;
+                    mv_ms.push(mv.last_ms);
+                    let desk = |u: usize, v: usize| !ex.contains(u as f64, v as f64);
+                    let al = crate::depth::align(&raw, ow, oh, crate::depth::Kind::Depth, &cam, &intr, &desk, None, None)?;
+                    Some((rgb, w, h, cam, intr, al.z, ex))
+                })(),
+            };
+            let Some((rgb, w, h, cam, intr, z, ex)) = got else { continue };
             let t0 = std::time::Instant::now();
             let skip = |u: usize, v: usize| ex.contains(u as f64, v as f64);
             m.integrate(&crate::pointmap::MapFrame { rgb: &rgb, w, h, cam, intr, z: Some(&z), conf: None, skip: &skip, obj: None });
@@ -616,7 +663,8 @@ pub fn rebuild(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) -> s
     let mut s = ms.clone();
     s.sort_by(|a, b| a.total_cmp(b));
     let q = |f: f64| if s.is_empty() { f64::NAN } else { s[((s.len() - 1) as f64 * f) as usize] };
-    serde_json::json!({"frames": n, "map_ms_p50": q(0.5), "map_ms_p95": q(0.95), "conflict_rate": conflict as f64 / (agree + conflict).max(1) as f64, "zstat": zstat(&pts), "last": m.last})
+    let mut mvs_ = mv_ms.clone();
+    serde_json::json!({"frames": n, "da3mv_ms_p50": med(&mut mvs_), "map_ms_p50": q(0.5), "map_ms_p95": q(0.95), "conflict_rate": conflict as f64 / (agree + conflict).max(1) as f64, "zstat": zstat(&pts), "last": m.last})
 }
 
 /// 지우개 높이 · 크기(에피소드마다 집기 전 장면만으로 지도 → 정답 자리 지우개 72 × 27 × 12 mm): 깊이만 / 깊이 + FK 기선 스테레오.
@@ -686,4 +734,89 @@ pub fn eraser(robot: &kin::Robot, eps: &[std::path::PathBuf], stereo: bool, bmin
     serde_json::json!({"episodes": eps.len(), "stereo": stereo, "baseline_min_m": bmin, "stereo_points": st_pts,
         "height_mm_p50": med(&mut hs.clone()), "height_err_mm_p50": med(&mut hs.iter().map(|h| (h - 12.0).abs()).collect::<Vec<_>>()), "n_height": hs.len(),
         "length_mm_p50": med(&mut ls.clone()), "width_mm_p50": med(&mut ws.clone()), "n_size": ls.len()})
+}
+
+/// 위에서 본 지도 영상(점마다 가장 높은 점 색): x 오른쪽 → 열, y 위 → 행(위가 +y). 돌려줌: (영상, 열 수, 행 수)
+fn ortho(pts: &[([f32; 3], [u8; 3])], x0: f64, y0: f64, x1: f64, y1: f64, res: f64) -> (Vec<u8>, usize, usize) {
+    let (w, h) = (((x1 - x0) / res) as usize, ((y1 - y0) / res) as usize);
+    let mut img = vec![0u8; w * h * 3];
+    let mut zb = vec![f32::MIN; w * h];
+    for (p, c) in pts {
+        let (u, v) = (((p[0] as f64 - x0) / res) as i64, ((y1 - p[1] as f64) / res) as i64);
+        if u < 0 || v < 0 || u >= w as i64 || v >= h as i64 {
+            continue;
+        }
+        let o = v as usize * w + u as usize;
+        if p[2] > zb[o] {
+            zb[o] = p[2];
+            img[o * 3..o * 3 + 3].copy_from_slice(c);
+        }
+    }
+    (img, w, h)
+}
+
+/// 주기 재기(축척 확인): 상자 안 위에서 본 밝기 영상의 자기상관에서 8 mm 넘게 떨어진 봉우리들(mm, 방향°, 상관)
+fn pitch(pts: &[([f32; 3], [u8; 3])], cx: f64, cy: f64, half: f64) -> Vec<(f64, f64, f64)> {
+    let res = 0.0005;
+    let (img, w, h) = ortho(pts, cx - half, cy - half, cx + half, cy + half, res);
+    let lum: Vec<f32> = (0..w * h).map(|i| if img[i * 3..i * 3 + 3].iter().all(|x| *x == 0) { f32::NAN } else { img[i * 3] as f32 * 0.3 + img[i * 3 + 1] as f32 * 0.59 + img[i * 3 + 2] as f32 * 0.11 }).collect();
+    let valid: Vec<f32> = lum.iter().copied().filter(|x| x.is_finite()).collect();
+    let mean = valid.iter().sum::<f32>() / valid.len().max(1) as f32;
+    let r = (0.030 / res) as i64;
+    let mut ac = vec![];
+    for dy in -r..=r {
+        for dx in 0..=r {
+            let (mut s, mut n) = (0f64, 0f64);
+            for y in 0..h as i64 {
+                let y2 = y + dy;
+                if y2 < 0 || y2 >= h as i64 {
+                    continue;
+                }
+                for x in (0..w as i64 - dx).step_by(2) {
+                    let (a, b) = (lum[(y * w as i64 + x) as usize], lum[(y2 * w as i64 + x + dx) as usize]);
+                    if a.is_finite() && b.is_finite() {
+                        s += ((a - mean) * (b - mean)) as f64;
+                        n += 1.0;
+                    }
+                }
+            }
+            ac.push((dx, dy, if n > 100.0 { s / n } else { f64::NAN }));
+        }
+    }
+    let a0 = ac.iter().find(|a| a.0 == 0 && a.1 == 0).map(|a| a.2).unwrap_or(1.0);
+    let get = |dx: i64, dy: i64| ac.iter().find(|a| a.0 == dx && a.1 == dy).map(|a| a.2).unwrap_or(f64::NAN);
+    let mut peaks: Vec<(f64, f64, f64)> = ac
+        .iter()
+        .filter(|(dx, dy, v)| {
+            let d = ((dx * dx + dy * dy) as f64).sqrt() * res;
+            d > 0.008 && v.is_finite() && [(-1, 0), (1, 0), (0, -1), (0, 1), (1, 1), (-1, -1), (1, -1), (-1, 1)].iter().all(|(ox, oy)| { let q = get(dx + ox, dy + oy); !q.is_finite() || q <= *v })
+        })
+        .map(|(dx, dy, v)| (((dx * dx + dy * dy) as f64).sqrt() * res * 1000.0, (*dy as f64).atan2(*dx as f64).to_degrees(), v / a0))
+        .collect();
+    peaks.sort_by(|a, b| b.2.total_cmp(&a.2));
+    peaks.truncate(6);
+    peaks
+}
+
+/// 사진 한 장을 책상 위 높이 h 평면으로 투영한 위에서 본 영상(res m/px)과 그 범위 (x0, y0) — 자세 · 내부 파라미터만의 축척 확인용
+fn plane_proj(s: &Shot, h: f64, res: f64) -> (Vec<([f32; 3], [u8; 3])>, f64, f64) {
+    let mut pts = vec![];
+    let z = kin::DESK_Z + h;
+    let (mut x0, mut y0) = (f64::MAX, f64::MAX);
+    for v in (0..s.h).step_by(1) {
+        for u in (0..s.w).step_by(1) {
+            let d = s.intr.ray(&s.cam, u as f64 + 0.5, v as f64 + 0.5);
+            if d[2] > -0.05 {
+                continue;
+            }
+            let t = (z - s.cam.p[2]) / d[2];
+            let p = kin::add(s.cam.p, kin::scale(d, t));
+            x0 = x0.min(p[0]);
+            y0 = y0.min(p[1]);
+            let o = (v * s.w + u) * 3;
+            pts.push(([p[0] as f32, p[1] as f32, z as f32], [s.rgb[o], s.rgb[o + 1], s.rgb[o + 2]]));
+        }
+    }
+    let _ = res;
+    (pts, x0, y0)
 }

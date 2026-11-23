@@ -67,6 +67,9 @@ fn f16(h: u16) -> f32 {
 }
 
 pub struct Mono {
+    /// 실시간 여러 시점 깊이(있으면 모델 · 파일 대신). 쓰기 전 `pose` 에 지금 자세를 넣음
+    pub mv: Option<Da3MvLive>,
+    pub pose: Option<(kin::Pose, kin::Intr)>,
     /// 미리 계산한 깊이 파일(있으면 모델 대신)
     pub file: Option<Da3File>,
     sess: Option<ort::session::Session>,
@@ -80,11 +83,18 @@ pub struct Mono {
 }
 
 impl Mono {
+    /// 실시간 여러 시점 깊이(DA3 any-view, K 장): 책상 선형 맞춤(gamma None)
+    pub fn da3mv(dir: &Path, k: usize) -> Result<Mono, String> {
+        let mv = Da3MvLive::open(dir, k, 2048)?;
+        Ok(Mono { mv: Some(mv), pose: None, file: None, sess: None, kind: Kind::Depth, gamma: None, name: format!("da3mv K={k}"), mw: 0, mh: 0, buf: vec![] })
+    }
     pub fn new(path: &Path, kind: Kind, threads: usize) -> Result<Mono, String> {
         if path.extension().is_some_and(|e| e == "dl") {
-            return Ok(Mono { file: Some(Da3File::open(path)?), sess: None, kind: Kind::Depth, gamma: Some(1.0), name: "da3-metric-large(file)".into(), mw: 0, mh: 0, buf: vec![] });
+            return Ok(Mono { mv: None, pose: None, file: Some(Da3File::open(path)?), sess: None, kind: Kind::Depth, gamma: Some(1.0), name: "da3-metric-large(file)".into(), mw: 0, mh: 0, buf: vec![] });
         }
         Ok(Mono {
+            mv: None,
+            pose: None,
             file: None,
             sess: Some(vision::session(path, threads)?),
             kind,
@@ -97,6 +107,9 @@ impl Mono {
     }
     /// RGB w×h → 모델 출력(mw' × mh' 격자, 값 그대로)과 그 크기
     pub fn run(&mut self, rgb: &[u8], w: usize, h: usize) -> Result<(Vec<f32>, usize, usize), String> {
+        if let (Some(mv), Some((cam, intr))) = (self.mv.as_mut(), self.pose) {
+            return mv.run(rgb, w, h, &cam, &intr);
+        }
         let (mw, mh) = (self.mw, self.mh);
         self.buf.resize(3 * mw * mh, 0.0);
         let (mean, std) = ([0.485f32, 0.456, 0.406], [0.229f32, 0.224, 0.225]);
@@ -301,4 +314,76 @@ fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
         x[k] = det(&m) / d;
     }
     Some(x)
+}
+
+/// 실시간 여러 시점 깊이(DA3 any-view, pam-infer `da3mv`): 지금 사진 + 최근 키 사진(카메라 2 cm · 5° 넘게 움직일 때, 최대 12 장) 중
+/// 지금과 기선 ≥ 5 cm · 서로 ≥ 5 cm · 25 cm 안 · 광축 40° 안을 먼 순으로 K−1 장, FK 자세 · 내부 파라미터를 함께 넣어 미터 깊이.
+/// 지금 사진의 깊이만 돌려줌(책상 선형 맞춤은 align 이 함)
+pub struct Da3MvLive {
+    m: pam_infer::Model,
+    ring: std::collections::VecDeque<(Vec<u8>, kin::Pose)>,
+    pub k: usize,
+    pub last_ms: f64,
+}
+impl Da3MvLive {
+    pub fn open(dir: &Path, k: usize, mem_mb: usize) -> Result<Da3MvLive, String> {
+        let m = pam_infer::Model::open("da3mv", &dir.to_string_lossy(), mem_mb, &crate::home("~/pam/models/.cache").to_string_lossy())?;
+        Ok(Da3MvLive { m, ring: Default::default(), k: k.clamp(1, 8), last_ms: 0.0 })
+    }
+    fn k9(i: &kin::Intr) -> [f32; 9] {
+        [i.f as f32, 0.0, i.cx as f32, 0.0, i.fy as f32, i.cy as f32, 0.0, 0.0, 1.0]
+    }
+    /// OpenCV 카메라(x 오른쪽, y 아래, z 앞) → 세계, 행 우선 4×4
+    fn t_wc(c: &kin::Pose) -> [f32; 16] {
+        let r = c.r;
+        [
+            r[0][0] as f32, -r[0][1] as f32, -r[0][2] as f32, c.p[0] as f32,
+            r[1][0] as f32, -r[1][1] as f32, -r[1][2] as f32, c.p[1] as f32,
+            r[2][0] as f32, -r[2][1] as f32, -r[2][2] as f32, c.p[2] as f32,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+    }
+    pub fn run(&mut self, rgb: &[u8], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr) -> Result<(Vec<f32>, usize, usize), String> {
+        let t0 = std::time::Instant::now();
+        let fwd = |c: &kin::Pose| kin::col(&c.r, 2);
+        let mut pick: Vec<usize> = vec![];
+        let mut cand: Vec<(usize, f64)> = self
+            .ring
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, c))| {
+                let b = kin::norm(kin::sub(c.p, cam.p));
+                let ang = kin::dot(fwd(c), fwd(cam)).clamp(-1.0, 1.0).acos();
+                ((0.05..0.25).contains(&b) && ang < 40f64.to_radians()).then_some((i, b))
+            })
+            .collect();
+        cand.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (i, _) in cand {
+            if pick.len() + 1 >= self.k {
+                break;
+            }
+            if pick.iter().all(|&j| kin::norm(kin::sub(self.ring[j].1.p, self.ring[i].1.p)) >= 0.05) {
+                pick.push(i);
+            }
+        }
+        let mut ims: Vec<&[u8]> = vec![rgb];
+        let mut ks = vec![Self::k9(intr)];
+        let mut ts = vec![Self::t_wc(cam)];
+        for &i in &pick {
+            ims.push(&self.ring[i].0);
+            ks.push(Self::k9(intr));
+            ts.push(Self::t_wc(&self.ring[i].1));
+        }
+        let mut d = self.m.depth_mv(&ims, w, h, &ks, &ts)?;
+        let z = d.swap_remove(0);
+        // 키 사진 더하기
+        if self.ring.back().is_none_or(|(_, c)| kin::norm(kin::sub(c.p, cam.p)) > 0.02 || kin::dot(fwd(c), fwd(cam)).clamp(-1.0, 1.0).acos() > 5f64.to_radians()) {
+            self.ring.push_back((rgb.to_vec(), *cam));
+            while self.ring.len() > 12 {
+                self.ring.pop_front();
+            }
+        }
+        self.last_ms = t0.elapsed().as_secs_f64() * 1e3;
+        Ok((z, w, h))
+    }
 }

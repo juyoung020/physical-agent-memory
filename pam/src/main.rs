@@ -221,6 +221,11 @@ fn load_models(a: &Args) -> (pipe::Perception, Option<Arc<vision::text::TextEnc>
     let qv: Vec<(String, Arc<Vec<f32>>)> = vocab.names.iter().cloned().zip(vocab.vecs.iter().cloned()).collect();
     let mono = match a.depth.as_str() {
         "plane" => None,
+        "da3mv" => {
+            // 실시간 여러 시점 깊이(DA3-LARGE any-view, pam-infer), K = PAM_DA3MV_K(기본 2)
+            let k = std::env::var("PAM_DA3MV_K").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+            Some(depth::Mono::da3mv(&a.models.join("da3/DA3-LARGE"), k).unwrap_or_else(|e| panic!("da3mv: {e}")))
+        }
         "da3file" => {
             // 재생 검증용: 미리 계산한 DA3 Metric-L(손목 사진 7,196 장), FK 평면 × 비^0.27
             let f = std::env::var("PAM_DA3FILE").unwrap_or_else(|_| "~/skillarm/vla/data/osd_real/teach/da3.dl".into());

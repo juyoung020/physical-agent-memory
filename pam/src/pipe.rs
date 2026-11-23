@@ -195,7 +195,10 @@ impl Perception {
                 let got = match (&mo.file, &self.cur_path) {
                     (Some(f), Some(p)) => f.get(p),
                     (Some(_), None) => None,
-                    (None, _) => Some(mo.run(&rgb, w, h)?),
+                    (None, _) => {
+                        mo.pose = Some((cam, intr));
+                        Some(mo.run(&rgb, w, h)?)
+                    }
                 };
                 let desk = |u: usize, v: usize| !ex.contains(u as f64, v as f64) && !dets.iter().any(|d| d.at(u, v));
                 // 깊이가 없는 사진(파일에 없음)은 책상 평면으로

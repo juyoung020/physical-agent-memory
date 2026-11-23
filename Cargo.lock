@@ -563,9 +563,11 @@ name = "pam"
 version = "0.1.0"
 dependencies = [
  "image",
+ "libc",
  "nalgebra",
  "ort",
  "pam-common",
+ "pam-infer-sys",
  "pam-kin",
  "pam-memory",
  "pam-sgview",

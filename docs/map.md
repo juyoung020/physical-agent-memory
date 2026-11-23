@@ -108,3 +108,25 @@
 | 여러 시점 반대 비율 | 14.7 % |
 
 그림(같은 시점): `results/map7_points_only.png` · `results/map7_tsdf_only.png` · `results/map7_tsdf_points.png`.
+
+## 실시간 여러 시점 깊이(`--depth da3mv`)
+
+`depth::Da3MvLive`: pam-infer `da3mv`(DA3-LARGE any-view)를 장면마다 지금 사진 + 최근 키 사진(2 cm · 5° 넘게 움직일 때, 최대 12 장) 중
+기선 ≥ 5 cm · 서로 ≥ 5 cm · 25 cm 안 · 광축 40° 안을 먼 순으로 K−1 장(`PAM_DA3MV_K`, 기본 2), FK 자세(OpenCV 카메라 → 세계)와
+내부 파라미터를 함께 넣어 지금 사진의 미터 깊이를 얻고, 책상 화소 선형 맞춤(γ 없음)을 거친다. 빌드에 `PAM_MODELS="pe;dino;sam3;da3mv"`.
+
+| 데모 8 개(902 장, `PAM_REBUILD_DA3MV=2 pam mapeval rebuild`) | 값 |
+|---|---|
+| da3mv K=2 한 장 | p50 64 ms(GPU 공유 중) |
+| 여러 시점 반대 비율 | 25.7 %(미리 계산한 K=8 파일 13.0 %) |
+
+K=2 실시간은 미리 계산한 K=8 보다 책상이 덜 맞아(책상 ±5 mm 21 %) 지금 기본은 DA-V2(실시간) · K=8 파일(재생)이다.
+
+## 지우개 높이(`pam mapeval eraser`, 20 개, 집기 전 장면만)
+
+| 깊이 | 지도 속 지우개 높이 p50(실물 12 mm) | 오차 p50 |
+|---|---|---|
+| DA3 한 장 | 12.5 mm | 5.0 mm |
+| da3mv K=8 파일 | 11.6 mm | 2.8 mm |
+| FK 기선 스테레오만(기선 ≥ 2 cm, 8 개만 점이 닿음) | 14.0 mm | 4.0 mm |
+| DA3 + 스테레오 | 12.5 mm | 5.0 mm |

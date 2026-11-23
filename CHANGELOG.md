@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `--depth da3mv`: live multi-view metric depth (DA3-LARGE any-view with FK poses of recent keyframes).
+- The whole arm (base to wrist) is masked out of segmentation and the map in its current pose, not only the gripper.
 - Surface map: TSDF fusion with Surface Nets meshes per 64 mm region (ported from the webcam-depth ondevice), coloured from the sharp point map and drawn under the points.
 - `pam mapeval rebuild` rebuilds the map from a recording and a depth file without models (no GPU).
 - `slam` crate (RTAB-Map path ported to Rust, copied from ondevice) and `pam mapeval slamdiag`: keyframe visual registration vs FK and an FK-prior pose graph.

@@ -118,6 +118,11 @@ pub struct MapFrame<'a> {
     pub obj: Option<&'a dyn Fn(usize, usize) -> bool>,
 }
 
+/// 확인용 덩어리 한 변(칸 수)
+const BLK: i32 = 32;
+fn blk_of(k: Key) -> Key {
+    (k.0.div_euclid(BLK), k.1.div_euclid(BLK), k.2.div_euclid(BLK))
+}
 fn key(p: kin::V3) -> Key {
     ((p[0] / CELL).floor() as i32, (p[1] / CELL).floor() as i32, (p[2] / CELL).floor() as i32)
 }
@@ -136,6 +141,8 @@ pub struct HeightMap {
     pub run: u64,
     pub chunks: u32,
     oct: Oct,
+    /// 32 mm 덩어리 → 칸(시야 안 덩어리만 확인하려고)
+    blk: HashMap<Key, Vec<Key>>,
     /// 표면 지도(TSDF + Surface Nets), 면은 1 초에 한 번
     pub tsdf: crate::tsdf::Tsdf,
     mesh_written: Option<std::time::Instant>,
@@ -272,7 +279,25 @@ impl HeightMap {
         // 2. 여러 시점 확인(녹이기 전): 기존 surfel 을 지금 깊이에 투영
         let t1 = std::time::Instant::now();
         let mut kill = vec![];
+        // 시야 안 덩어리(32 mm)만: 덩어리 가운데를 투영해 화면(+ 덩어리 반지름) 밖이면 건너뜀
+        let bs = CELL * BLK as f64;
+        let vis: Vec<Key> = self
+            .blk
+            .keys()
+            .filter(|b| {
+                let c = [(b.0 as f64 + 0.5) * bs, (b.1 as f64 + 0.5) * bs, (b.2 as f64 + 0.5) * bs];
+                f.intr.project(&f.cam, c).is_some_and(|(u, v, d)| {
+                    let m = 0.03 * f.intr.f / d;
+                    u > -m && v > -m && u < w as f64 + m && v < h as f64 + m
+                })
+            })
+            .copied()
+            .collect();
+        let vis: HashSet<Key> = vis.into_iter().collect();
         for (k, sf) in self.cells.iter_mut() {
+            if !vis.contains(&blk_of(*k)) {
+                continue;
+            }
             let p = sf.pos();
             let Some((u, v, d)) = f.intr.project(&f.cam, p) else { continue };
             if u < 4.0 || v < 4.0 || u >= (w - 4) as f64 || v >= (h - 4) as f64 {
@@ -309,6 +334,13 @@ impl HeightMap {
         }
         for k in &kill {
             self.cells.remove(k);
+            let b = blk_of(*k);
+            if let Some(v) = self.blk.get_mut(&b) {
+                v.retain(|x| x != k);
+                if v.is_empty() {
+                    self.blk.remove(&b);
+                }
+            }
             self.dirty.remove(k);
             if let Some(nk) = self.oct.where_.get(k) {
                 if let Some(n) = self.oct.nodes.get_mut(nk) {
@@ -384,6 +416,9 @@ impl HeightMap {
                 // 색은 화소 그대로(원본처럼), 노출 이득은 측정만
                 let col = raw;
                 let k = key(a.p);
+                if !self.cells.contains_key(&k) {
+                    self.blk.entry(blk_of(k)).or_default().push(k);
+                }
                 let e = self.cells.entry(k).or_insert_with(|| Surfel::new(f.cam.p, fr));
                 e.add(a.p, nrm, col, wt, sat, a.z, f.cam.p, fr, a.desk);
                 self.dirty.insert(k);
@@ -634,6 +669,9 @@ impl HeightMap {
             }
             let k = key(*p);
             self.dirty.insert(k);
+            if !self.cells.contains_key(&k) {
+                self.blk.entry(blk_of(k)).or_default().push(k);
+            }
             let e = self.cells.entry(k).or_insert_with(|| Surfel::new(*p, fr));
             let n = if e.w > 0.0 { [e.n[0] as f64, e.n[1] as f64, e.n[2] as f64] } else { [0.0, 0.0, 1.0] };
             let nl = kin::norm(n).max(1e-9);
@@ -659,6 +697,9 @@ impl HeightMap {
             let f = |k: usize| f32::from_le_bytes([c[k], c[k + 1], c[k + 2], c[k + 3]]) as f64;
             let q = [f(0), f(4), f(8)];
             let nr = if with_n { [f(12), f(16), f(20)] } else { [0.0, 0.0, 1.0] };
+            if !self.cells.contains_key(&key(q)) {
+                self.blk.entry(blk_of(key(q))).or_default().push(key(q));
+            }
             let e = self.cells.entry(key(q)).or_insert_with(|| Surfel::new(q, 0));
             e.add(q, nr, [c[co] as f32, c[co + 1] as f32, c[co + 2] as f32], 2.0, false, 1.0, q, 0, (q[2] - kin::DESK_Z).abs() < 1e-4);
             e.support = e.support.max(2);
