@@ -248,6 +248,8 @@ pub struct GraspEval {
     frames: Vec<EvFrame>,
     /// (출처, 에피소드, 집기 전 초, 위치 오차 mm, 닫는 축 오차 °)
     rows: Vec<(&'static str, usize, f64, f64, f64)>,
+    /// 출처별 위치 차이 벡터 합(집게 틀, 예측 − 실제)과 개수: 일정한 기준점 차이 확인용
+    dsum: std::collections::HashMap<&'static str, ([f64; 3], usize)>,
 }
 
 impl GraspEval {
@@ -300,6 +302,9 @@ impl GraspEval {
             let mid = [(r.contacts[0][0] + r.contacts[1][0]) / 2.0, (r.contacts[0][1] + r.contacts[1][1]) / 2.0, (r.contacts[0][2] + r.contacts[1][2]) / 2.0];
             // 위치: 위에서 본 오차(접근 축 x 를 뺀 y · z 면) — 집는 높이는 사람 데모마다 달라 따로 보지 않음
             let d = kin::sub(mid, a.p);
+            let e = self.dsum.entry(r.source).or_insert(([0.0; 3], 0));
+            e.0 = kin::add(e.0, d);
+            e.1 += 1;
             let pos_mm = (d[1] * d[1] + d[2] * d[2]).sqrt() * 1e3;
             let act_close = [a.r[0][2], a.r[1][2], a.r[2][2]];
             let c = kin::dot(kin::unit(r.closing_axis), act_close).abs().min(1.0);
@@ -317,9 +322,10 @@ impl GraspEval {
             p.sort_by(|x, y| x.total_cmp(y));
             a.sort_by(|x, y| x.total_cmp(y));
             let q = |v: &[f64], f: f64| if v.is_empty() { f64::NAN } else { (v[((v.len() - 1) as f64 * f) as usize] * 10.0).round() / 10.0 };
+            let mean = self.dsum.get(src).map(|(v, n)| v.map(|x| (x / *n as f64 * 1e4).round() / 10.0)).unwrap_or([f64::NAN; 3]);
             out.insert(
                 src.into(),
-                serde_json::json!({"frames": p.len(), "episodes": eps.len(), "pos_mm_p50": q(&p, 0.5), "pos_mm_p90": q(&p, 0.9), "axis_deg_p50": q(&a, 0.5), "axis_deg_p90": q(&a, 0.9)}),
+                serde_json::json!({"mean_offset_mm_xyz": mean, "frames": p.len(), "episodes": eps.len(), "pos_mm_p50": q(&p, 0.5), "pos_mm_p90": q(&p, 0.9), "axis_deg_p50": q(&a, 0.5), "axis_deg_p90": q(&a, 0.9)}),
             );
         }
         serde_json::Value::Object(out)

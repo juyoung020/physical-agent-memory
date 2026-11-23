@@ -53,6 +53,12 @@ curl -s 'http://100.127.251.5:8092/api/query?q=eraser&k=3'
 Models live in `models/` (not in git): `pe-core-l14-336/` (timm/PE-Core-L-14-336), `dinov3-vitb16/`
 (timm/vit_base_patch16_dinov3.lvd1689m), `sam3/` (facebook/sam3). See [docs/api.md](docs/api.md).
 
+## Benchmark
+
+With memory vs without, on recordings of the real arm ([bench/README.md](bench/README.md)): an eraser that starts out of view is found
+3.4× faster with 2.7× fewer camera views (median 4.0 s, 3 views vs 13.6 s, 8 views), and an LLM agent with the PAM tools needs
+1.4–1.7 images per task instead of 3.2–3.5 at 3–4× lower cost per successful answer.
+
 ## Results (offline replay of 44 recorded pick episodes, the arm never moved)
 
 | Metric | Value |

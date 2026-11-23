@@ -44,6 +44,11 @@ curl -s 'http://100.127.251.5:8092/api/query?q=%EC%A7%80%EC%9A%B0%EA%B0%9C&k=3'
 
 모델은 `models/`(git 밖): `pe-core-l14-336/`(timm/PE-Core-L-14-336), `dinov3-vitb16/`(timm/vit_base_patch16_dinov3.lvd1689m), `sam3/`(facebook/sam3). [docs/api.md](docs/api.md).
 
+## 벤치
+
+실제 팔 기록으로 기억 있음 대 없음([bench/README.ko.md](bench/README.ko.md)): 시야 밖에서 시작한 지우개를 3.4 배 빨리, 카메라 보기 2.7 배
+적게 찾음(중앙값 4.0 s · 3 장 대 13.6 s · 8 장). PAM 도구를 쓰는 LLM 에이전트는 과제당 사진 1.4–1.7 장(없이 3.2–3.5 장), 성공당 비용 3–4 배 낮음.
+
 ## 결과(녹화한 집기 44 회 재생, 팔은 움직이지 않음)
 
 | 항목 | 값 |
