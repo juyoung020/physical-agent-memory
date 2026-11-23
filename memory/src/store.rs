@@ -16,6 +16,8 @@ use std::path::Path;
 
 pub const SCHEMA: &str = "pam/objects";
 pub const VERSION: u32 = 1;
+/// 사진 벡터를 만든 모델(다르면 다시 읽을 때 벡터를 버리고 새로 계산)
+pub const EMB_MODEL: &str = "pe-core-l14-336+dinov3-vitb16";
 pub const FRAME_NOTE: &str = "robot_base = MJCF world of ~/skillarm/models/so101/so101_task_robot.xml: x forward, y left, z up; metres, radians; desk plane z = -0.015";
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -109,6 +111,7 @@ pub fn objects_json(m: &Memory, t: f64) -> Value {
             "view_pose": "arm pose to look at the object: joints_rad (5), ticks (5 joints + gripper open), source seen_from | ik"
         },
         "updated": t,
+        "emb_model": EMB_MODEL,
         "next_id": m.next_id,
         "objects": m.objects.iter().filter(|o| o.confirmed).map(|o| object_json(m, o, t)).collect::<Vec<_>>(),
     })
@@ -280,13 +283,17 @@ pub fn load(m: &mut Memory, dir: &Path) -> Result<usize, String> {
         if o.state == crate::State::Held {
             o.state = crate::State::Moved;
         }
-        if let Ok(b) = std::fs::read(dir.join(format!("emb/O{}.bin", o.id))) {
+        let same_model = v["emb_model"].as_str() == Some(EMB_MODEL);
+        if !same_model {
+            // 다른 모델의 벡터: 버림(물체는 그대로, 벡터는 다음에 볼 때 비동기로)
+        } else if let Ok(b) = std::fs::read(dir.join(format!("emb/O{}.bin", o.id))) {
             let f: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
             let mut it = f.chunks(crate::DIM).map(|c| c.to_vec());
             o.emb = it.next().unwrap_or_default();
             o.exemplars = it.collect();
         }
-        if let Ok(b) = std::fs::read(dir.join(format!("emb/O{}_dino.bin", o.id))) {
+        if !same_model {
+        } else if let Ok(b) = std::fs::read(dir.join(format!("emb/O{}_dino.bin", o.id))) {
             o.dino = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         }
         m.objects.push(o);
