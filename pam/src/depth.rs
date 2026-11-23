@@ -412,6 +412,7 @@ impl Da3MvWorker {
                     if let Ok((mut z, _, _)) = mv.run(&job.rgb, job.w, job.h, &job.cam, &job.intr) {
                         let conf = std::mem::take(&mut mv.conf);
                         let (fk_scale, n_stereo) = fk_scale_fix(&mut keys, &job.rgb, job.w, job.h, &job.cam, &job.intr, &mut z);
+                        FK_LOG.lock().unwrap().insert(job.t.to_bits(), (fk_scale, n_stereo));
                         let _ = dtx.send(DepthDone { job, z, conf, scale: mv.last_scale, views: mv.last_views, fk_scale, n_stereo, ms: t0.elapsed().as_secs_f64() * 1e3 });
                     }
                     b2.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -459,13 +460,14 @@ pub fn align_metric_track(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: 
         },
     };
     LAST_FIT_OK.store(fit, std::sync::atomic::Ordering::Relaxed);
+    let fkv = FK_LOG.lock().unwrap().remove(&t.to_bits()).map(|x| (if x.0.is_finite() { serde_json::json!(x.0) } else { serde_json::Value::Null }, x.1)).unwrap_or((serde_json::Value::Null, 0));
     let mut lg = LOG.lock().unwrap();
     if lg.is_none() {
         *lg = std::fs::OpenOptions::new().create(true).append(true).open(crate::home("~/pam/data/depth_scale.jsonl")).ok();
     }
     if let Some(f) = lg.as_mut() {
         use std::io::Write;
-        let _ = writeln!(f, "{}", serde_json::json!({"t": t, "scale": scale, "views": views, "a": ab.0, "b": ab.1, "desk_absrel": rel, "fit": fit, "cam_z": cam.p[2]}));
+        let _ = writeln!(f, "{}", serde_json::json!({"t": t, "scale": scale, "views": views, "a": ab.0, "b": ab.1, "desk_absrel": rel, "fit": fit, "cam_z": cam.p[2], "fk_scale": fkv.0, "n_stereo": fkv.1}));
     }
     out
 }
@@ -510,3 +512,6 @@ static LAST_FIT_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 pub fn depth_ok(d: &DepthDone) -> bool {
     d.fk_scale.is_finite() || LAST_FIT_OK.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+/// 장면 시각 → (FK 기선 배율, 스테레오 점 수): 일꾼이 쓰고 align_metric_track 이 기록에 붙임
+static FK_LOG: std::sync::Mutex<std::collections::BTreeMap<u64, (f64, usize)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
