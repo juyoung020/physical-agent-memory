@@ -1,4 +1,4 @@
-# pam-infer core — 고정 API (v2.4, 2026-11-24)
+# pam-infer core — 고정 API (v2.5, 2026-11-24)
 
 PAM 의 신경망 추론 바탕. 모델(PE-Core · DINOv3 · SAM 3 · DA3 여러 시점 · SAM 3D)은 safetensors 를 직접 읽어 **직접 짠 CUDA 커널**로만 돈다
 (텐서 코어 GEMM, flash 식 주의, 퓨즈드 LN · RoPE · 활성). 언어는 C++17 · CUDA 12.8(sm_120). 파이썬 · TensorRT · cuBLAS 없음.
@@ -155,6 +155,9 @@ int pam_depth_step(pam_model*, const uint8_t* rgb, int w, int h, const float* K,
 int pam_depth_step_frame(pam_model*, pam_frame*, const float* K, const float* T_wc, int k, float* out_depth, float* out_conf,
                          pam_depth_step_info* info);   // 장치 프레임판, 모델에 없으면 호스트판으로(경고 한 번)
 int pam_depth_reset(pam_model*);
+// v2.5: 새 키프레임 기준 · 시점 고르기 설정(0 이하 = 모델 기본)
+typedef struct { float kf_min_dist, kf_min_angle_deg, min_baseline, max_dist, max_angle_deg; } pam_depth_stream_opts;
+int pam_depth_config(pam_model*, const pam_depth_stream_opts* opts);
 ```
 ```c
 // 닫힌 물체 메쉬(SAM 3D Objects, kind "sam3d"): 사진 + 그 물체 마스크(사진 크기, 1 = 물체) + 깊이(사진 크기, 미터, OpenCV z,
@@ -170,6 +173,7 @@ void pam_free_mesh(pam_mesh*);
 
 ## 8. 규칙
 
+- v2.5(2026-11-24): `pam_depth_config`(스트리밍 깊이의 새 키프레임 기준 · 시점 고르기) 와 `Model::depth_config` 추가.
 - v2.4(2026-11-24): `pam_depth_step` · `pam_depth_step_frame` · `pam_depth_reset`(스트리밍 깊이) 와 `Model::depth_step` · `depth_step_frame` · `depth_reset` 추가.
 - v2.3(2026-11-24): `pam_object_mesh` 에 깊이(`depth`, 미터) 인자, `pam_mesh.face_label`(관측/추정 면) 추가. `Model::object_mesh` 도 같게.
 - v1.1(2026-11-24): `pam_object_mesh` · `pam_free_mesh` · `Model::object_mesh` 추가(sam3d).

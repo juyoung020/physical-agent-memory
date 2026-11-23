@@ -35,10 +35,14 @@ target/release/pam run --live --ep cuda --mem ~/pam/memory_store/desk --serve 10
 target/release/pam run --ep cuda --replay ~/skillarm/vla/data/real_depth/sweep_1123 \
     --replay ~/skillarm/vla/data/real_demo/eraser_1123 --mem data/m --eval data/eval.json
 
+# 실시간 8092 와 재생 데모 8093 을 한 프로세스로(GPU 에 모델 한 벌)
+target/release/pam run --live --ep cuda --mem ~/pam/memory_store/desk --serve 100.127.251.5:8092 \
+    --and --ep cuda --realtime --repeat 50 --replay <기록> --mem data/demo_mem --serve 100.127.251.5:8093
+
 curl -s 'http://100.127.251.5:8092/api/query?q=%EC%A7%80%EC%9A%B0%EA%B0%9C&k=3'
 ```
 
-모델은 `models/`(git 밖): `pe-core-l14-336/`(timm/PE-Core-L-14-336), `dinov3-vitb16/`(timm/vit_base_patch16_dinov3.lvd1689m), 그리고 SAM 3 를 붙일 때까지 쓰는 분할 모델. [docs/api.md](docs/api.md).
+모델은 `models/`(git 밖): `pe-core-l14-336/`(timm/PE-Core-L-14-336), `dinov3-vitb16/`(timm/vit_base_patch16_dinov3.lvd1689m), `sam3/`(facebook/sam3). [docs/api.md](docs/api.md).
 
 ## 결과(녹화한 집기 44 회 재생, 팔은 움직이지 않음)
 

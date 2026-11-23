@@ -140,6 +140,7 @@ const MAP_HIST: usize = 8;
 
 struct State {
     dir: PathBuf,
+    extra: Option<Extra>, // PAM: 이 서버의 더한 끝점(한 프로세스에 서버 여럿)
     walls: Mutex<Option<Arc<WallMap>>>,
     view: Mutex<Option<Arc<live::View>>>, // view.json read from the folder, by version (a separate viewer)
     maps: Mutex<MapHist>,
@@ -646,7 +647,7 @@ fn handle_one(s: &mut TcpStream, st: &Arc<State>, line: &str) {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let q = parse_query(query);
     // PAM: 부르는 쪽이 더한 끝점(질의 · 손목 카메라 · 팔 자세)을 먼저
-    if let Some(f) = EXTRA.get() {
+    if let Some(f) = st.extra.as_ref() {
         if let Some((code, ctype, body)) = f(path, &q) {
             return respond(&mut s, code, ctype, "", &body);
         }
@@ -981,6 +982,11 @@ pub fn run(args: Vec<String>) {
 
 /// 서버 실행(막힘): 읽어 둔 설정으로. `ondevice --serve` 는 이것을 스레드로 부른다
 pub fn serve(c: Config) {
+    serve_with(c, EXTRA.get().cloned())
+}
+
+/// PAM: 서버마다 다른 더한 끝점으로(한 프로세스가 8092 · 8093 을 함께)
+pub fn serve_with(c: Config, extra: Option<Extra>) {
     let Config { dir, port, bind, search_model, vocab, encode_vocab } = c;
     #[cfg(not(feature = "search"))]
     let _ = &vocab;
@@ -1007,7 +1013,7 @@ pub fn serve(c: Config) {
             std::process::exit(2);
         }
     };
-    let st = Arc::new(State { dir, walls: Mutex::new(None), view: Mutex::new(None), maps: Mutex::new(MapHist { vers: Vec::new() }), streams: Mutex::new(Vec::new()),
+    let st = Arc::new(State { dir, extra, walls: Mutex::new(None), view: Mutex::new(None), maps: Mutex::new(MapHist { vers: Vec::new() }), streams: Mutex::new(Vec::new()),
         parts: Mutex::new(None), octidx: Mutex::new(None),
         #[cfg(feature = "search")]
         text_src: search_model.clone().map(|m| (m, vocab.clone())),

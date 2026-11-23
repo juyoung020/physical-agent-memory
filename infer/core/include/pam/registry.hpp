@@ -28,6 +28,7 @@ struct Model {
   virtual int depth_step(const uint8_t*, int, int, const float*, const float*, int, float*, float*, pam_depth_step_info*) { return -2; }
   virtual int depth_step_frame(Frame&, const float*, const float*, int, float*, float*, pam_depth_step_info*) { return -3; }
   virtual int depth_reset() { return -2; }
+  virtual int depth_config(const pam_depth_stream_opts*) { return -2; }   // v2.5
   ProfResult last_prof{};
 };
 using Factory = std::function<std::unique_ptr<Model>(const std::string& dir, const pam_opts& o)>;

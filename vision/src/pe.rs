@@ -13,7 +13,7 @@ pub fn model(dir: &Path) -> Result<Arc<Mutex<pam_infer::Model>>, String> {
     if let Some(m) = MODEL.get() {
         return Ok(m.clone());
     }
-    let mb: usize = std::env::var("PAM_GPU_MEM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(3072);
+    let mb: usize = std::env::var("PAM_GPU_MEM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(crate::GPU_MEM_MB);
     let m = pam_infer::Model::open("pe-core", dir.to_str().unwrap(), mb, "")?;
     let a = Arc::new(Mutex::new(m));
     let _ = MODEL.set(a.clone());

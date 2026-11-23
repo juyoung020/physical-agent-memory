@@ -57,6 +57,9 @@ pub struct Eval {
     pre_done: bool,
 }
 
+/// 질의를 API 와 같게: 한국어 등 별칭을 영어 이름으로 바꾼 뒤(`/api/query` 와 같은 길)
+pub static TR: std::sync::OnceLock<Arc<vision::text::TextEnc>> = std::sync::OnceLock::new();
+
 fn d2(a: [f64; 2], b: [f64; 2]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
@@ -87,7 +90,8 @@ fn snap(m: &Memory, gt: [f64; 2], short: [f64; 2], t: f64, enc: memory::query::E
         };
     }
     let q = |text: &str| -> Option<(u32, f64, String, Value)> {
-        let r = memory::query::query(m, text, t, enc, qv, 3, 0.0, true);
+        let text = TR.get().map(|tx| tx.translate(text)).unwrap_or_else(|| text.to_string());
+        let r = memory::query::query(m, &text, t, enc, qv, 3, 0.0, true);
         let c = r["candidates"].get(0)?.clone();
         Some((c["id"].as_u64()? as u32, d2([c["x"].as_f64()?, c["y"].as_f64()?], gt) * 100.0, c["reason"].as_str()?.to_string(), c))
     };
@@ -274,8 +278,9 @@ pub fn lagscan(per: &mut Perception, root: &std::path::Path, robot: &kin::Robot)
             if ph[step] > 1 || !p.exists() {
                 continue;
             }
-            let (rgb, w, h) = crate::pipe::decode(&std::fs::read(&p).unwrap()).unwrap();
-            let masks = per.seg.run(&rgb, w, h).unwrap().into_iter().filter(|d| d.area < w * h * 3 / 10).collect();
+            let jpg = std::fs::read(&p).unwrap();
+            let (rgb, w, h) = crate::pipe::decode(&jpg).unwrap();
+            let masks = per.seg_now(&jpg, &rgb, w, h).unwrap().into_iter().filter(|d| d.area < w * h * 3 / 10).collect();
             fr.push(F { step, masks });
         }
         eprintln!("lagscan: {} frames {}", e.display(), fr.len());
@@ -411,9 +416,10 @@ pub fn depthcmp(per: &mut Perception, root: &std::path::Path, robot: &kin::Robot
             if cam.p[2] - kin::DESK_Z < 0.06 || -cam.r[2][2] > -0.34 {
                 continue;
             }
-            let (rgb, w, h) = crate::pipe::decode(&std::fs::read(&p).unwrap()).unwrap();
+            let jpg = std::fs::read(&p).unwrap();
+            let (rgb, w, h) = crate::pipe::decode(&jpg).unwrap();
             let intr = robot.intrinsics(w, h);
-            let dets = per.seg.run(&rgb, w, h).unwrap();
+            let dets = per.seg_now(&jpg, &rgb, w, h).unwrap();
             let exn = ex.now(robot, q[5], &intr);
             let dp = kin::DeskPlane { desk_z: kin::DESK_Z };
             // 지우개 마스크: 평면 발자국이 정답 4 cm 안 · 길이 4–11 cm

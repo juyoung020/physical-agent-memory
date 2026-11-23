@@ -59,3 +59,15 @@ objects.json 물체 항목의 주요 필드: `id` · `name`(이름 표 최다 �
 ### 메타데이터만으로 집기
 
 `demo_collect.py` 의 `plan_off(ctr, short, z, q0)` 에 그대로 넣는다: `ctr = grasp.center[:2]`, `short = grasp.closing_axis`, `z` = 집기 높이. 검증 표의 "집기 목표" 줄이 이 계산의 오차다([validation.md](validation.md)).
+
+## `/api/prompts` — SAM 3 프롬프트
+
+`GET /api/prompts` → `{"prompts": [..], "busy": bool}`(모델이 돌고 있으면 `prompts` 는 null, `busy` true). `?add=<이름>` 은 프롬프트를 더함(한국어 별칭은 영어로 바꿈, 세 낱말 이하, 고정 8 개 + 최근 4 개). `/api/query` 로 들어온 이름도 자동으로 더해짐. 프롬프트는 프로세스의 모든 서버가 함께 씀.
+
+## `/api/grasp` — gripper-relative grasps
+
+`GET /api/grasp?id=<id>` → `{frame:"gripper", T_gripper_object (3×4 row-major), contacts[2], approach, closing_axis, width, open, source:"live"|"memory", age_ms, conf, t}`; without `id` → `{t, frame, objects:[…]}` for every confirmed object.
+Frame = MJCF site `gripperframe`: +x approach (out of the fingertips), z jaw closing axis, y jaw hinge axis, metres.
+`live` = measured in the latest keyframe of the wrist camera (camera → gripper is the fixed MJCF + mount transform), `memory` = world memory moved by the current FK (half confidence).
+The same data per frame in shared memory `/dev/shm/pam_grasp` (seqlock slots + futex, layout in `include/pam_grasp.h`), written with `--live`.
+

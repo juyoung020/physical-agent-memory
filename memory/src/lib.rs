@@ -135,6 +135,9 @@ pub struct Object {
     pub grasps3: Vec<geom::Grasp3>,
     #[serde(default)]
     pub shape_q: f64,
+    /// 닫힌 메쉬(SAM 3D Objects): 파일 · 물체 자세(pos, yaw) 틀에서 메쉬 틀로의 변환 · 측정 면 비율. 물체가 옮겨지면 함께 따라감
+    #[serde(default)]
+    pub mesh: Option<MeshInfo>,
     /// 서로 다른 카메라 자리(2 cm 넘게 떨어진)에서 본 횟수와 마지막 카메라 자리: 굳히기는 여러 자세에서 보여야
     #[serde(default)]
     pub views: u32,
@@ -151,6 +154,21 @@ pub struct Object {
     /// DINOv3 개체 특징(CLS 768, 길이 1, 이동 평균) — 같은 종류 안에서 개체 구분용. 파일 `emb/O<id>_dino.bin`
     #[serde(skip)]
     pub dino: Vec<f32>,
+}
+
+/// 물체 메쉬 정보(파일 `objects/O<id>_mesh.ply`: 메쉬 틀 미터, 면마다 measured 표지)
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MeshInfo {
+    pub file: String,
+    /// 물체 자세 틀(pos, yaw 로 놓은 틀) ← 메쉬 틀, 3×4 행 우선
+    pub t_obj_mesh: [[f64; 4]; 3],
+    pub n_faces: usize,
+    /// 관측으로 확인된 면 비율(나머지는 생성 모델이 추정한 면)
+    pub measured_frac: f64,
+    /// 주축 크기(m, 내림차순)
+    pub extent: [f64; 3],
+    pub made: f64,
+    pub model: String,
 }
 
 impl Object {
@@ -454,6 +472,7 @@ impl Memory {
                 shape: ob.hull.clone(),
                 grasps3: vec![],
                 shape_q: ob.off_center,
+                mesh: None,
                 views: 1,
                 last_cam: f.cam.p,
                 spread: 0.0,

@@ -43,11 +43,15 @@ target/release/pam run --live --ep cuda --mem ~/pam/memory_store/desk --serve 10
 target/release/pam run --ep cuda --replay ~/skillarm/vla/data/real_depth/sweep_1123 \
     --replay ~/skillarm/vla/data/real_demo/eraser_1123 --mem data/m --eval data/eval.json
 
+# live 8092 and a replay demo on 8093 in one process (one set of models on the GPU)
+target/release/pam run --live --ep cuda --mem ~/pam/memory_store/desk --serve 100.127.251.5:8092 \
+    --and --ep cuda --realtime --repeat 50 --replay <recording> --mem data/demo_mem --serve 100.127.251.5:8093
+
 curl -s 'http://100.127.251.5:8092/api/query?q=eraser&k=3'
 ```
 
 Models live in `models/` (not in git): `pe-core-l14-336/` (timm/PE-Core-L-14-336), `dinov3-vitb16/`
-(timm/vit_base_patch16_dinov3.lvd1689m), and the segmenter until SAM 3 is wired in. See [docs/api.md](docs/api.md).
+(timm/vit_base_patch16_dinov3.lvd1689m), `sam3/` (facebook/sam3). See [docs/api.md](docs/api.md).
 
 ## Results (offline replay of 44 recorded pick episodes, the arm never moved)
 

@@ -7,7 +7,7 @@ pub struct Dino {
 }
 impl Dino {
     pub fn new(dir: &Path) -> Result<Dino, String> {
-        let mb: usize = std::env::var("PAM_GPU_MEM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(3072);
+        let mb: usize = std::env::var("PAM_GPU_MEM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(crate::GPU_MEM_MB);
         Ok(Dino { m: pam_infer::Model::open("dinov3", dir.to_str().unwrap(), mb, "")? })
     }
     pub fn run_images(&mut self, ims: &[(Vec<u8>, usize, usize)]) -> Result<Vec<Vec<f32>>, String> {

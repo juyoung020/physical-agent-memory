@@ -6,6 +6,7 @@ description = "skillarm 물체 장기 기억 실행 파일: 입력(기록 재생
 
 [dependencies]
 pam-infer-sys = { path = "../infer/rust" }
+pam-sam3d = { path = "../infer/sam3d/rust" }
 slam = { path = "../slam" }
 nalgebra = "0.33"
 kin = { package = "pam-kin", path = "../kin" }
@@ -17,6 +18,7 @@ sgview = { package = "pam-sgview", path = "../viewer/sgview" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 image = { workspace = true }
+libc = "0.2"
 
 [features]
 default = ["cuda"]

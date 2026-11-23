@@ -628,6 +628,34 @@ async function ensurePoints(o) {
   return entry;
 }
 
+// PAM: object meshes (SAM 3D) — measured faces opaque, model-estimated faces translucent; mesh frame → world by o.mesh.T (row-major 4×4)
+async function ensureMesh(o) {
+  const src = o.mesh, key = "m" + o.id;
+  const c = plyCache.get(key);
+  if (c && (c.stamp === src.stamp || c.loading === src.stamp)) return c;
+  const entry = { stamp:src.stamp, loading:src.stamp, gm:c ? c.gm : null, ge:c ? c.ge : null };
+  plyCache.set(key, entry); pendingLoads++;
+  try {
+    const [gm, ge] = await Promise.all([loadPly("/file/" + src.measured + "?v=" + src.stamp, true), loadPly("/file/" + src.estimated + "?v=" + src.stamp, true)]);
+    if (entry.gm) entry.gm.dispose(); if (entry.ge) entry.ge.dispose();
+    entry.gm = gm; entry.ge = ge; delete entry.loading; queueObjects();
+  } catch (e) { entry.loading = null; }
+  pendingLoads--; loadDone();
+  return entry;
+}
+function meshMat(col, measured) {   // a new material each draw: disposeGroup disposes materials
+  return new THREE.MeshLambertMaterial(measured ? { color:col } : { color:col, transparent:true, opacity:0.35, depthWrite:false, side:THREE.DoubleSide });
+}
+function addMesh(o, ent, sel) {
+  const T = o.mesh.T, m4 = new THREE.Matrix4().set(...T);
+  const col = sel ? 0xffe14a : 0xd8d8d8;
+  for (const [g, measured] of [[ent.gm, true], [ent.ge, false]]) {
+    if (!g || !g.index || !g.index.count) continue;
+    const m = new THREE.Mesh(g, meshMat(col, measured)); m.matrixAutoUpdate = false; m.matrix.copy(m4); m.userData.shared = true;
+    m.renderOrder = measured ? 0 : 1; gObjs.add(m);
+  }
+}
+
 // 3D map chunks (scene/c<i>.ply): fetched once each, in order; a new run id clears them
 const sceneChunks = { run:null, geoms:[], next:0, busy:false, merged:0 };
 // every 32 chunks become one geometry (one draw call instead of 32): a live run writes a chunk per second, ~600 in 10 minutes
@@ -1112,7 +1140,9 @@ function drawObjects() {  invalidate();
     if (o.points) ensurePoints(o);
     const ent = plyCache.get("p" + o.id);
     const sel = selected === o.id;
-    if (o.points && ent && ent.geom && (opt("c_points") || sel)) {   // points off: only the selected object, highlighted
+    let meshed = false;
+    if (o.mesh) { ensureMesh(o); const me = plyCache.get("m" + o.id); if (me && me.gm) { addMesh(o, me, sel); meshed = true; } }   // PAM: mesh replaces the blurry points
+    if (!meshed && o.points && ent && ent.geom && (opt("c_points") || sel)) {   // points off: only the selected object, highlighted
       const true_ = opt("s_pcolor") === "true colour";
       if (opt("c_points")) {
         const m = pointMat({ size:(o.points.voxel || 0.02) * opt("n_psize") * (sel ? 1.25 : 1), vertexColors:true_, color:st, square:false });

@@ -570,6 +570,7 @@ dependencies = [
  "pam-infer-sys",
  "pam-kin",
  "pam-memory",
+ "pam-sam3d",
  "pam-sgview",
  "pam-vision",
  "serde",
@@ -606,6 +607,13 @@ dependencies = [
  "pam-kin",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "pam-sam3d"
+version = "0.1.0"
+dependencies = [
+ "pam-infer-sys",
 ]
 
 [[package]]

@@ -147,6 +147,9 @@ int pam_depth_step_frame(pam_model* m, pam_frame* f, const float* K, const float
 int pam_depth_reset(pam_model* m) {
   return guard(m, [&] { return m->m->depth_reset(); });
 }
+int pam_depth_config(pam_model* m, const pam_depth_stream_opts* o) {
+  return guard(m, [&] { return m->m->depth_config(o); });
+}
 int pam_last_prof(pam_model* m, pam_prof* o) {
   if (!m || !o) return -1;
   auto& r = m->m->last_prof;

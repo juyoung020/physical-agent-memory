@@ -29,7 +29,11 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn start(mut emb: vision::embed::Embed, mut dino: Option<vision::dino::Dino>, vocab: vision::text::Vocab) -> Worker {
+    /// 모델은 프로세스에 한 벌(서버 여럿이 함께 잠가 씀), 일꾼 · 대기열은 서버마다
+    pub fn start(
+        emb: std::sync::Arc<std::sync::Mutex<vision::embed::Embed>>, dino: Option<std::sync::Arc<std::sync::Mutex<vision::dino::Dino>>>,
+        vocab: std::sync::Arc<vision::text::Vocab>,
+    ) -> Worker {
         let (tx, rx_req) = sync_channel::<Req>(16);
         let (tx_res, rx) = sync_channel::<Res>(64);
         std::thread::Builder::new()
@@ -46,8 +50,8 @@ impl Worker {
                     }
                     let t0 = std::time::Instant::now();
                     let ims: Vec<(Vec<u8>, usize, usize)> = batch.iter().map(|r| r.im.clone()).collect();
-                    let pe = emb.run_images(&ims).unwrap_or_default();
-                    let dn = dino.as_mut().map(|d| d.run_images(&ims).unwrap_or_default()).unwrap_or_default();
+                    let pe = emb.lock().unwrap().run_images(&ims).unwrap_or_default();
+                    let dn = dino.as_ref().map(|d| d.lock().unwrap().run_images(&ims).unwrap_or_default()).unwrap_or_default();
                     let ms = t0.elapsed().as_secs_f64() * 1e3;
                     for (k, r) in batch.iter().enumerate() {
                         let p = pe.get(k).cloned().unwrap_or_default();

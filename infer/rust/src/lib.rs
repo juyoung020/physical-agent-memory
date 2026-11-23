@@ -64,9 +64,21 @@ pub struct DepthStepInfo {
     pub ring: c_int,
 }
 
+/// 스트리밍 깊이 설정(pam_depth_stream_opts, 0 이하 = 모델 기본)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DepthStreamOpts {
+    pub kf_min_dist: f32,
+    pub kf_min_angle_deg: f32,
+    pub min_baseline: f32,
+    pub max_dist: f32,
+    pub max_angle_deg: f32,
+}
+
 unsafe extern "C" {
     fn pam_depth_step(m: *mut RawModel, rgb: *const u8, w: c_int, h: c_int, k: *const f32, t_wc: *const f32, kv: c_int, d: *mut f32, c: *mut f32, info: *mut DepthStepInfo) -> c_int;
     fn pam_depth_reset(m: *mut RawModel) -> c_int;
+    fn pam_depth_config(m: *mut RawModel, o: *const DepthStreamOpts) -> c_int;
     fn pam_object_mesh(m: *mut RawModel, rgb: *const u8, w: c_int, h: c_int, mask: *const u8, depth: *const f32, k: *const f32, out: *mut RawMesh) -> c_int;
     fn pam_free_mesh(x: *mut RawMesh);
     fn pam_open(kind: *const c_char, dir: *const c_char, opts: *const Opts, err: *mut c_char, errlen: usize) -> *mut RawModel;
@@ -215,6 +227,9 @@ impl Model {
         let (mut d, mut c, mut info) = (vec![0f32; w * h], vec![0f32; w * h], DepthStepInfo::default());
         self.ok(unsafe { pam_depth_step(self.m, rgb.as_ptr(), w as c_int, h as c_int, k.as_ptr(), t_wc.as_ptr(), views as c_int, d.as_mut_ptr(), c.as_mut_ptr(), &mut info) })?;
         Ok((d, c, info))
+    }
+    pub fn depth_config(&mut self, o: &DepthStreamOpts) -> Result<(), String> {
+        self.ok(unsafe { pam_depth_config(self.m, o) })
     }
     pub fn depth_reset(&mut self) -> Result<(), String> {
         self.ok(unsafe { pam_depth_reset(self.m) })

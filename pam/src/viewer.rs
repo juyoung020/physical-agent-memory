@@ -28,10 +28,12 @@ pub struct Pts {
     /// 표면 지도(view.json scene_points.surface)
     pub surface: Option<serde_json::Value>,
     pub objs: std::collections::HashMap<u32, (u64, usize)>,
+    /// 물체 메쉬 파일 판(바뀔 때마다 +1)
+    pub meshes: std::collections::HashMap<u32, u64>,
 }
 impl Pts {
     pub fn sig(&self) -> u64 {
-        ((self.scene.0 << 8) ^ self.scene.1 as u64).wrapping_mul(0x9E37_79B9) ^ self.objs.values().map(|v| v.0).sum::<u64>().wrapping_mul(0x85EB_CA6B)
+        ((self.scene.0 << 8) ^ self.scene.1 as u64).wrapping_mul(0x9E37_79B9) ^ self.objs.values().map(|v| v.0).sum::<u64>().wrapping_mul(0x85EB_CA6B) ^ self.meshes.values().sum::<u64>().wrapping_mul(0xC2B2_AE35)
     }
 }
 
@@ -86,6 +88,22 @@ pub fn write(m: &Memory, dir: &Path, t: f64, cam: Option<&kin::Pose>, tcp: Optio
             "name_p": (o.name_p as f64 * 100.0).round() / 100.0, "emb": emb, "yaw": o.yaw, "size": o.size});
         if let Some((st, n)) = pts.objs.get(&o.id) {
             e["points"] = json!({"path": format!("objects/O{}_points.ply", o.id), "stamp": st, "voxel": 0.004, "n": n});
+        }
+        // 메쉬(SAM 3D): 관측 면 · 추정 면 파일(메쉬 틀)과 세계 ← 메쉬 4×4(행 우선). 쥔 물체는 집게를 따라
+        if let (Some(mi), Some(st)) = (&o.mesh, pts.meshes.get(&o.id).copied().or_else(|| dir.join(format!("objects/O{}_mesh_m.ply", o.id)).exists().then_some(0))) {
+            let (sy, cy) = o.yaw.sin_cos();
+            let r = [[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]];
+            let t = &mi.t_obj_mesh;
+            let mut m4 = [0.0f64; 16];
+            for i in 0..3 {
+                for j in 0..3 {
+                    m4[i * 4 + j] = (0..3).map(|k| r[i][k] * t[k][j]).sum();
+                }
+                m4[i * 4 + 3] = pos[i] + (0..3).map(|k| r[i][k] * t[k][3]).sum::<f64>();
+            }
+            m4[15] = 1.0;
+            e["mesh"] = json!({"measured": format!("objects/O{}_mesh_m.ply", o.id), "estimated": format!("objects/O{}_mesh_e.ply", o.id),
+                "file": mi.file, "stamp": st, "T": m4, "measured_frac": mi.measured_frac, "faces": mi.n_faces});
         }
         if dir.join(format!("crops/O{}.jpg", o.id)).exists() {
             e["rgbd"] = json!({"rgb": format!("crops/O{}.jpg", o.id), "v": (o.last_pose * 10.0).round()});

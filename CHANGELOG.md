@@ -6,11 +6,6 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
-- Frames that do not look at the desk (monitor, shelves) still build the map; the map keeps tall structures up to 0.6 m above the desk and 1.2 m from the camera.
-- `--depth da3mv` runs in a worker thread (K = 4) so the frame loop never waits for depth.
-- `pam robotbox` and the viewer `?dbg=robotbox` check the drawn robot size against the MJCF meshes.
-- `--depth da3mv`: live multi-view metric depth (DA3-LARGE any-view with FK poses of recent keyframes).
-- The whole arm (base to wrist) is masked out of segmentation and the map in its current pose, not only the gripper.
 - Surface map: TSDF fusion with Surface Nets meshes per 64 mm region (ported from the webcam-depth ondevice), coloured from the sharp point map and drawn under the points.
 - `pam mapeval rebuild` rebuilds the map from a recording and a depth file without models (no GPU).
 - `slam` crate (RTAB-Map path ported to Rust, copied from ondevice) and `pam mapeval slamdiag`: keyframe visual registration vs FK and an FK-prior pose graph.
@@ -29,8 +24,17 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - pam-infer: an in-house C++/CUDA inference library (tensor-core GEMM, flash attention, fused kernels, CUDA graphs, device-resident frames).
 - PE-Core L14-336 image/text embeddings (pam-infer) for naming and text search.
 - DINOv3 ViT-B/16 features (pam-infer) for re-identification.
+- SAM 3 segmentation (pam-infer `sam3`) on keyframes (≤ 4 Hz) in an async worker; the object stage runs on each keyframe with its own pose and time, frames in between update only the map. Eight fixed text prompts (`vocab/sam3_prompts.txt`) plus up to four from queries (`/api/prompts`); duplicate masks across prompts are merged by mask IoU. `--seg objectsam` keeps the old path for comparison until it is removed.
+- Object meshes from SAM 3D Objects for every confirmed object (async, ≤ 2000 faces): stored in memory with measured/estimated faces, drawn in the viewer (measured opaque, estimated translucent), grasp candidates from the mesh surface.
+- Gripper-relative grasps: `/api/grasp` and the shared-memory stream `/dev/shm/pam_grasp` (`include/pam_grasp.h`), measured in the wrist camera when the object is visible, from memory otherwise.
+- SAM 3 prompt names vote for object names; Korean queries in the validation go through the same alias translation as the API.
+- `pam e2e`: one end-to-end check (model calls, replay, API, metrics, viewer capture) printed as a table.
+- Physics grasp planner C ABI (libpamplan.so).
+- pam-infer core v2.3–v2.5: depth input and face labels for `pam_object_mesh`, streaming depth `pam_depth_step` / `pam_depth_config`, FA2 attention and cp.async GEMM in core ops.
+- One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- Exact name matches in queries no longer tie: vote share and photo match break ties between objects with the same name.
 - The desk map is written as the original ondevice octree (1 mm cells, pixel colours from the nearest views) and drawn with the original Potree-style LOD, splat blending and EDL.
 - 3D desk map: range, edge and below-desk filtering, desk points snapped to the FK plane, multi-view keep/clear, exposure-matched colours and normals.
 - Viewer draws the desk map as lit, normal-oriented surfel discs with a desk edge and a 1 / 10 cm ruler; object labels show only confident objects and stay off on phones until tapped.

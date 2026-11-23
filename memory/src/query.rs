@@ -70,7 +70,8 @@ pub fn match_objects(m: &Memory, q: &str, enc: Encode, vocab: &[(String, Arc<Vec
                 continue;
             }
             let exact = n.contains(&ql) || ql.contains(n.as_str());
-            p_name = p_name.max(if exact { 1.0 } else { p_names.get(&n).copied().unwrap_or(0.0) });
+            // 이름이 글자로 맞아도 1 로 두지 않음: 같은 이름 물체가 여럿이면 투표 몫 · 사진 일치(p_look)로 가름
+            p_name = p_name.max(if exact { 0.6 + 0.3 * o.name_p.clamp(0.0, 1.0) } else { p_names.get(&n).copied().unwrap_or(0.0) });
         }
         let p_look = match &tq {
             Some(t) if !o.emb.is_empty() => {

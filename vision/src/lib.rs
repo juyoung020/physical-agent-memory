@@ -3,6 +3,7 @@
 pub mod dino;
 pub mod embed;
 pub mod pe;
+pub mod sam3;
 pub mod seg;
 pub mod text;
 
@@ -59,3 +60,7 @@ pub fn normalize(v: &mut [f32]) {
         v.iter_mut().for_each(|x| *x /= n);
     }
 }
+
+/// pam-infer 프로세스 메모리 풀 상한 기본값(MB): 모델 한 벌(SAM 3 ≤ 2.6 GB · PE 1.6 · DINO 0.3 · DA3mv ≤ 2.5 + 여유) 예산 8 GB.
+/// `PAM_GPU_MEM_MB` 로 바꿈
+pub const GPU_MEM_MB: usize = 8192;
