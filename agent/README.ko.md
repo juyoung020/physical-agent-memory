@@ -28,8 +28,8 @@ PAM 의 LLM 에이전트 층. 사람이 휴대폰 뷰어에 명령을 쓰면 —
 |---|---|
 | `find_objects(query, graspable, max_grip_width_mm, state, near_object_id, within_cm, min_conf, limit)` | 글 일치 · 거르기 · 거리, `total` / `graspable_total` / `count_by_name`, 이름 투표 2 위로만 걸린 후보는 따로 |
 | `object_detail(id)` | 자리 · 크기 · 집게 폭 · 이름 후보 · 확신도 · 자주 있던 곳 |
-| `plan_grasp(id)` | 물체 폭 대 최대 개도 45 mm, 집기 · 집기 전 자리의 위에서 IK, 실시간이면 집게 기준 잡기, 닮은 물체 가리기(기억 자리에서 5 cm 넘게 떨어진 같은 이름 검출은 크기가 맞고 DINOv3 재식별 ≥ 0.6 일 때만 같은 물체) → 판정 + 계획 번호 |
-| `plan_move(id, relation, ref_object_id, x_cm, y_cm)` | 관계 → 자리(기준 발자국 가장자리 + 물체 반폭 + 틈 15 mm, 막히면 밀기), 모든 물체와 발자국 틈, 집기 · 놓기 IK → 판정 + 단계 + 계획 번호 |
+| `plan_grasp(id)` | 물체 폭 대 최대 개도 45 mm, 집기 · 집기 전 자리의 위에서 IK, 그다음 물리 계획기(요약 · 쓴 접근 방향, 닿지 않으면 거리와 얼마나 가까이), 실시간이면 집게 기준 잡기, 닮은 물체 가리기(기억 자리에서 5 cm 넘게 떨어진 같은 이름 검출은 크기가 맞고 DINOv3 재식별 ≥ 0.6 일 때만 같은 물체) → 판정 + 계획 번호 |
+| `plan_move(id, relation, ref_object_id, x_cm, y_cm)` | 관계 → 자리(기준 발자국 가장자리 + 물체 반폭 + 틈 15 mm, 막히면 밀기), 모든 물체와 발자국 틈, 집기 · 놓기 IK, 그다음 물리 계획기(집기 → 옮기기 → 놓기) → 판정 + 계획기 요약 + 단계 + 계획 번호 |
 | `write_text(text, size_mm, paper_id, pen_id)` | 기본 꺼짐(`[write] enabled`). 기억에서 연필 · 종이, 글이 종이에 맞는지, 그다음 쓰기 스킬 계획 API(`skillarm-write-server`, `PAM_WRITE_SKILL`, 기본 `http://127.0.0.1:7757/plan_write`) |
 | `execute_plan(plan_id)` | 계획을 `intents.jsonl` 에 `awaiting_confirmation` 으로 기록 |
 | `scene_summary(max_objects)` | 상태별 · 이름별 수, 집을 수 있는 수, 위쪽 물체 |
@@ -68,6 +68,8 @@ let agent = Arc::new(Agent::new(&home("~/pam/agent"), &home("~/pam/vocab"), Arc:
 let extra = http::extra(agent, Some(existing_extra));   // 채팅 끝점 먼저, 나머지는 원래 것
 // 선택: 지금 사진의 같은 이름 검출(plan_grasp 의 닮은 물체 가리기)
 agent::world::set_live_hook(Box::new(move |name| /* [{"pos_m":[x,y],"size_m":[l,w],"dino_cos":c,"mem_id":id}] */ vec![]));
+// 물리 계획기, /api/twin/plan 과 같은 계산(또는 PAM_TWIN_URL): (물체 번호, 놓을 자리 x,y m | None) → {"best","summary","unreachable","reach_mm","candidates":[{"approach_used","tilt_deg",…}]}
+agent::world::set_twin_hook(Box::new(move |id, to| /* pam-physics 로 계획 */ serde_json::json!({"error": "not linked"})));
 ```
 
 `Agent::turn(&mut Session, text, mode, emit)` 은 명령 하나를 끝까지 처리하고 `TurnReport`(경로 · 답 · 도구 호출 · 지연 · 토큰 · 값)를

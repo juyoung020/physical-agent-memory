@@ -306,8 +306,10 @@ fn grasp_check(m: &Memory, o: &Object, w: &dyn World, l: &Loaded) -> Value {
     if width + rc.grip_margin_mm > rc.max_open_mm {
         reasons.push(format!("object width {width} mm + margin {} mm exceeds max gripper opening {} mm", rc.grip_margin_mm, rc.max_open_mm));
     }
+    // 로봇 받침에서 잡기 중심까지 수평 거리(닿지 않음 답에 그대로)
+    let reach_mm = ((center[0].powi(2) + center[1].powi(2)).sqrt() * 1000.0).round();
     if !at.ok || !pre.ok {
-        reasons.push(format!("top-down reach fails (pos err {} mm, tilt {}°)", at.pos_err_mm.max(pre.pos_err_mm), at.tilt_deg.max(pre.tilt_deg)));
+        reasons.push(format!("out of reach: distance {reach_mm} mm from the robot base (top-down IK pos err {} mm, tilt {}°)", at.pos_err_mm.max(pre.pos_err_mm), at.tilt_deg.max(pre.tilt_deg)));
     }
     let verdict = if o.state == State::Moved {
         "unknown_location"
@@ -321,7 +323,8 @@ fn grasp_check(m: &Memory, o: &Object, w: &dyn World, l: &Loaded) -> Value {
     let _ = m;
     let mut g = json!({"verdict": verdict, "feasible": verdict == "ok", "reasons": reasons, "object_width_mm": width, "max_open_mm": rc.max_open_mm,
         "open_mm": (width + 15.0).min(rc.max_open_mm), "closing_deg": cy.to_degrees().round(),
-        "center_cm": [cm(center[0]), cm(center[1]), cm(center[2])], "reach": {"grasp": at, "pregrasp_ok": pre.ok}});
+        "center_cm": [cm(center[0]), cm(center[1]), cm(center[2])], "reach_mm": reach_mm, "reach": {"grasp": at, "pregrasp_ok": pre.ok},
+        "twin_check": "kinematic (IK + gripper width); physics planner not linked"});
     let id = identity_check(o, l);
     if !id.is_null() {
         g["identity"] = id;
@@ -329,6 +332,37 @@ fn grasp_check(m: &Memory, o: &Object, w: &dyn World, l: &Loaded) -> Value {
     g
 }
 
+
+/// 물리 계획기 답을 잡기 판정에 합침: 닿음 · 충돌 판정은 계획기 것, 폭 · 위치 모름은 우리 것.
+/// 계획기 요약("ok (tilt 30°)" · "닿지 않음(거리 X mm)")을 그대로 `summary` 로
+fn apply_twin(g: &mut Value, tw: &Value) {
+    let best = tw["best"].as_i64().unwrap_or(-1);
+    let cand = (best >= 0).then(|| tw["candidates"][best as usize].clone()).unwrap_or_else(|| tw["candidates"][0].clone());
+    g["twin"] = json!({"summary": tw["summary"], "unreachable": tw["unreachable"], "reach_mm": tw["reach_mm"], "best": best,
+        "approach_used": cand["approach_used"], "tilt_deg": cand["tilt_deg"], "status": cand["status"]});
+    g["twin_check"] = tw["summary"].clone();
+    if matches!(g["verdict"].as_str(), Some("too_wide") | Some("unknown_location")) {
+        return;
+    }
+    let mut rs: Vec<Value> = g["reasons"].as_array().cloned().unwrap_or_default();
+    rs.retain(|r| !r.as_str().unwrap_or("").starts_with("out of reach"));
+    let verdict = if best >= 0 {
+        "ok"
+    } else if tw["unreachable"] == json!(true) {
+        "unreachable"
+    } else {
+        "twin_fail"
+    };
+    if verdict != "ok" {
+        rs.push(json!(format!("physics plan: {}", tw["summary"].as_str().unwrap_or(""))));
+    }
+    if let Some(r) = tw["reach_mm"].as_f64() {
+        g["reach_mm"] = json!(r);
+    }
+    g["reasons"] = json!(rs);
+    g["verdict"] = json!(verdict);
+    g["feasible"] = json!(verdict == "ok");
+}
 /// 닮은 물체 가리기: 지금 사진의 같은 이름 후보가 기억 자리에서 look_alike_cm 넘게 떨어져 있으면 바로 믿지 않는다.
 /// 크기 비(기억 대 후보, 긴 변 · 짧은 변)와 DINOv3 재식별 코사인으로 같은 물체인지 판정하고, 아니면 기억 자리부터 확인 보기를 권함
 pub fn identity_check(o: &Object, l: &Loaded) -> Value {
@@ -360,8 +394,19 @@ fn plan_grasp(id: u32, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Effe
         out = find(m, id).map(|o| (o.display_name(), grasp_check(m, o, w, l)));
     });
     let (name, mut g) = out?;
+    // 물리 계획기(기억 잠금 밖에서: 계획기 쪽도 기억을 빌림)
+    if g["verdict"] != json!("unknown_location") {
+        if let Some(tw) = crate::world::twin_plan(id, None) {
+            apply_twin(&mut g, &tw);
+        }
+    }
     if let Some(rel) = w.gripper_grasp(id) {
         g["gripper_frame"] = json!({"contacts_m": rel["contacts"], "approach": rel["approach"], "closing_axis": rel["closing_axis"], "source": rel["source"], "age_ms": rel["age_ms"]});
+    }
+    if g["verdict"] == json!("unreachable") {
+        if let Some(r) = g["reach_mm"].as_f64() {
+            g["move_closer_cm"] = json!(((r - l.cfg.robot.reach_hint_mm) / 10.0).ceil().max(1.0));
+        }
     }
     let feasible = g["feasible"].as_bool().unwrap_or(false);
     s.add_focus(id, &name);
@@ -369,8 +414,7 @@ fn plan_grasp(id: u32, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Effe
     let pid = s.new_plan("pick", feasible, vec![id], format!("pick O{id} {name}"), g.clone());
     g["plan_id"] = json!(pid);
     g["object"] = json!({"id": id, "name": name});
-    g["twin_check"] = json!("kinematic (IK + gripper width); physics engine precheck pending link");
-    fx.plan_cards.push(json!({"plan_id": pid, "kind": "pick", "title": format!("pick O{id} {name}"), "feasible": feasible, "verdict": g["verdict"], "reasons": g["reasons"], "object_ids": [id]}));
+    fx.plan_cards.push(json!({"plan_id": pid, "kind": "pick", "title": format!("pick O{id} {name}"), "feasible": feasible, "verdict": g["verdict"], "reasons": g["reasons"], "summary": g["twin_check"], "object_ids": [id]}));
     Ok(g)
 }
 
@@ -445,11 +489,46 @@ fn plan_move(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Eff
             Ok(json!({"object": {"id": id, "name": o.display_name()}, "relation": rel, "resolved_side": side, "ref": refv, "feasible": feasible, "verdict": verdict, "reasons": reasons,
                 "from_cm": [cm(o.pos[0]), cm(o.pos[1])], "to_cm": to, "move_distance_cm": move_cm,
                 "min_clearance_mm": spot.as_ref().map(|sp| mm(sp.min_clear_m.min(1.0))), "nearest_neighbor": spot.as_ref().and_then(|sp| name_of(sp.blocker)),
-                "grasp": {"verdict": grasp["verdict"], "object_width_mm": grasp["object_width_mm"], "open_mm": grasp["open_mm"]},
-                "steps": steps, "twin_check": "kinematic (IK at pick and place) + footprint clearance; physics engine precheck pending link"}))
+                "grasp": {"verdict": grasp["verdict"], "object_width_mm": grasp["object_width_mm"], "open_mm": grasp["open_mm"], "reach_mm": grasp["reach_mm"]},
+                "steps": steps, "twin_check": "kinematic (IK at pick and place) + footprint clearance; physics planner not linked"}))
         })();
     });
     let mut v = out?;
+    // 물리 계획기로 집기 → 옮기기 → 놓기를 한 번 더(기억 잠금 밖). 폭 · 자리 없음은 우리 판정, 닿음 · 충돌은 계획기 판정
+    let gv = v["grasp"]["verdict"].as_str().unwrap_or("").to_string();
+    if gv != "too_wide" && gv != "unknown_location" {
+        let to = v["to_cm"].as_array().and_then(|a| Some([a.first()?.as_f64()? / 100.0, a.get(1)?.as_f64()? / 100.0]));
+        if let Some(tw) = crate::world::twin_plan(id, to) {
+            let mut g = json!({"verdict": "ok", "reasons": [], "feasible": true});
+            apply_twin(&mut g, &tw);
+            v["twin"] = g["twin"].clone();
+            v["twin_check"] = g["twin_check"].clone();
+            if let Some(r) = g["reach_mm"].as_f64() {
+                v["grasp"]["reach_mm"] = json!(r);
+            }
+            let mut rs: Vec<Value> = v["reasons"].as_array().cloned().unwrap_or_default();
+            rs.retain(|r| !r.as_str().unwrap_or("").starts_with("out of reach"));
+            if g["feasible"] == json!(true) {
+                if gv == "unreachable" {
+                    v["grasp"]["verdict"] = json!("ok");
+                }
+                if to.is_some() {
+                    v["feasible"] = json!(true);
+                    v["verdict"] = json!("ok");
+                }
+            } else {
+                v["feasible"] = json!(false);
+                v["verdict"] = json!(if g["verdict"] == json!("unreachable") { "unreachable" } else { "twin_fail" });
+                rs.extend(g["reasons"].as_array().cloned().unwrap_or_default());
+            }
+            v["reasons"] = json!(rs);
+        }
+    }
+    if v["verdict"] == json!("unreachable") || v["grasp"]["verdict"] == json!("unreachable") {
+        if let Some(r) = v["grasp"]["reach_mm"].as_f64() {
+            v["move_closer_cm"] = json!(((r - l.cfg.robot.reach_hint_mm) / 10.0).ceil().max(1.0));
+        }
+    }
     let feasible = v["feasible"].as_bool().unwrap_or(false);
     let mut ids = vec![id];
     if let Some(r) = v["ref"]["id"].as_u64() {
@@ -465,7 +544,7 @@ fn plan_move(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Eff
     let pid = s.new_plan("move", feasible, ids.clone(), title.clone(), v.clone());
     v["plan_id"] = json!(pid);
     fx.plan_cards.push(json!({"plan_id": pid, "kind": "move", "title": title, "feasible": feasible, "verdict": v["verdict"], "reasons": v["reasons"],
-        "from_cm": v["from_cm"], "to_cm": v["to_cm"], "steps": v["steps"], "object_ids": ids}));
+        "from_cm": v["from_cm"], "to_cm": v["to_cm"], "steps": v["steps"], "summary": v["twin_check"], "object_ids": ids}));
     Ok(v)
 }
 
@@ -610,6 +689,11 @@ fn execute_plan(pid: &str, s: &mut Session, w: &dyn World, l: &Loaded) -> Result
     }
     s.pending_plan = Some(pid.to_string());
     let e = json!({"t": crate::world::now(), "kind": p.kind, "plan_id": pid, "session": s.id, "title": p.title, "object_ids": p.object_ids, "status": "awaiting_confirmation", "source": "pam-agent"});
+    let mut e = e;
+    if !p.detail["twin"].is_null() {
+        e["approach_used"] = p.detail["twin"]["approach_used"].clone();
+        e["tilt_deg"] = p.detail["twin"]["tilt_deg"].clone();
+    }
     let ok = crate::world::append_intent(&w.intents_path(), &e);
     Ok(json!({"status": "needs_user_confirmation", "plan_id": pid, "recorded": ok, "execute_enabled": l.cfg.execute.enabled,
         "note": "the user must press Confirm in the viewer; this tool never moves the arm"}))
@@ -639,6 +723,12 @@ pub fn confirm(pid: &str, s: &mut Session, w: &dyn World, l: &Loaded) -> Result<
             e["kind"] = json!(k);
             e["detail"] = json!({"text": d["text"], "size_mm": d["size_mm"], "pen": d["pen"], "paper": d["paper"]});
         }
+    }
+    // 물리 계획기가 실제로 쓴 접근 방향 · 기울기(실행은 이 방향으로)
+    if !d["twin"].is_null() {
+        e["approach_used"] = d["twin"]["approach_used"].clone();
+        e["tilt_deg"] = d["twin"]["tilt_deg"].clone();
+        e["twin_summary"] = d["twin"]["summary"].clone();
     }
     let ok = crate::world::append_intent(&w.intents_path(), &e);
     if s.pending_plan.as_deref() == Some(pid) {
@@ -670,4 +760,32 @@ fn scene_summary(a: &Value, w: &dyn World, l: &Loaded) -> Result<Value, String> 
             "note": "names starting with ? are uncertain (top two name votes)", "objects": list}));
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn twin_summary_decides_reach() {
+        // 계획기 통과: 우리 IK 의 닿지 않음 이유를 지우고 계획기 요약 · 접근 방향을 씀
+        let mut g = json!({"verdict": "unreachable", "feasible": false, "reasons": ["out of reach: distance 340 mm"], "reach_mm": 340.0});
+        let tw = json!({"best": 1, "summary": "ok (tilt 30°)", "unreachable": false, "reach_mm": 340.0,
+            "candidates": [{"status": "ik_fail"}, {"status": "ok", "approach_used": [0.5, 0.0, -0.866], "tilt_deg": 30.0}]});
+        apply_twin(&mut g, &tw);
+        assert_eq!(g["verdict"], "ok");
+        assert_eq!(g["feasible"], true);
+        assert_eq!(g["twin"]["tilt_deg"], 30.0);
+        assert_eq!(g["reasons"].as_array().unwrap().len(), 0);
+        // 계획기 닿지 않음
+        let mut g = json!({"verdict": "ok", "feasible": true, "reasons": []});
+        let tw = json!({"best": -1, "summary": "닿지 않음(거리 545 mm)", "unreachable": true, "reach_mm": 545.0, "candidates": [{"status": "unreachable"}]});
+        apply_twin(&mut g, &tw);
+        assert_eq!(g["verdict"], "unreachable");
+        assert_eq!(g["reach_mm"], 545.0);
+        // 폭이 넓으면 우리 판정 유지
+        let mut g = json!({"verdict": "too_wide", "feasible": false, "reasons": ["wide"]});
+        apply_twin(&mut g, &tw);
+        assert_eq!(g["verdict"], "too_wide");
+    }
 }

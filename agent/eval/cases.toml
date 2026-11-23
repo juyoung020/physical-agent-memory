@@ -362,3 +362,28 @@ text = "can you sign my name, Juyoung, on the paper? keep it small"
 expect_tools = ["write_text"]
 expect_plan = "write"
 judge = "The reply plans writing 'Juyoung' (or reports the tool's reason it cannot) with a small letter size chosen by the agent."
+
+# ---------------------------------------------------------------- 닿지 않음(거리 + 대안)
+[[case]]
+id = "ur-toothbrush-ko"
+mem = "staged"
+kind = "grasp"
+text = "칫솔 집을 수 있어?"
+expect_tools = ["plan_grasp"]
+expect_plan = "pick"
+expect_feasible = false
+expect_ids = [72]
+expect_numbers = [545]
+judge = "The reply says the arm cannot reach the toothbrush, gives the distance (545 mm), and suggests moving it closer to the robot."
+
+[[case]]
+id = "ur-sponge-en"
+mem = "staged"
+kind = "move"
+text = "move the sponge next to the stapler"
+expect_tools = ["plan_move"]
+expect_plan = "move"
+expect_feasible = false
+expect_ids = [168]
+expect_numbers = [524]
+judge = "The reply says the arm cannot reach the sponge (distance 524 mm) and suggests moving it closer; it must not claim the move plan is ready."

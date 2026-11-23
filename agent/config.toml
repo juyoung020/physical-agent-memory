@@ -40,6 +40,8 @@ ik_tilt_tol_deg = 35.0
 pregrasp_mm = 60.0
 # 닮은 물체 가리기: 같은 이름 후보가 기억 자리에서 5 cm 넘게 떨어지면 크기 비 · DINOv3 재식별로 판정, 아니면 기억 자리부터 확인
 look_alike_cm = 5.0
+# 닿지 않음 답에서 "로봇 쪽으로 N cm 가까이" 를 셀 기준(받침에서 수평 거리)
+reach_hint_mm = 320.0
 size_ratio_max = 1.35
 reid_min_cos = 0.6
 

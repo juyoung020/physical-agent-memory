@@ -34,6 +34,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Physics grasp planner C ABI (libpamplan.so), served as `/api/twin/plan`.
 - LLM agent chat in the server and the viewer (`/api/chat`, agent crate in the workspace).
 - Agent: local-first router (common commands without a model), haiku → sonnet cascade, answer count check, look-alike check in grasp plans, and a per-model eval (`docs/agent.md`).
+- Agent grasp and move plans use the physics planner verdict ("ok (tilt 30°)", "닿지 않음(거리 X mm)") and suggest how far closer to move an unreachable object; confirmed intents carry the approach used.
 - Memory skill rule: a same-name detection more than 5 cm from the remembered place is a look-alike unless size and DINOv3 re-identification agree.
 - Live input from skillarm shared memory (`/dev/shm/skillarm_state`, `skillarm_frames`) when it is running, sockets otherwise.
 - Query synonyms (`vocab/synonyms.txt`) and typical sizes per name (`vocab/sizes.txt`); a query with no candidate says so and adds the word to the detector prompts.

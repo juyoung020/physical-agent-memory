@@ -52,6 +52,8 @@ pub struct RobotCfg {
     pub pregrasp_mm: f64,
     /// 닮은 물체: 같은 이름 후보가 기억 자리에서 이만큼(cm) 넘게 떨어지면 확인부터
     pub look_alike_cm: f64,
+    /// 닿지 않을 때 "이만큼 가까이" 안내의 기준 거리(로봇 받침에서 수평 mm)
+    pub reach_hint_mm: f64,
     /// 같은 물체로 볼 크기 비 상한(긴 변 · 짧은 변 각각, 1/x ~ x)
     pub size_ratio_max: f64,
     /// 같은 물체로 볼 DINOv3 코사인 하한

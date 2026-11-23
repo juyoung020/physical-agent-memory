@@ -554,16 +554,32 @@ pub fn grasp_answer(v: &Value, ko: bool) -> String {
 
 fn grasp_answer0(v: &Value, ko: bool) -> String {
     let (id, name) = (&v["object"]["id"], v["object"]["name"].as_str().unwrap_or(""));
+    // 물리 계획기 요약이 있으면 그대로("ok (tilt 30°)")
+    let how = v["twin"]["summary"].as_str().map(|s| format!(", 물리 계획 {s}")).unwrap_or_default();
+    let how_en = v["twin"]["summary"].as_str().map(|s| format!(", physics plan {s}")).unwrap_or_default();
     if v["feasible"].as_bool() == Some(true) {
         if ko {
-            format!("O{id} {name}: 집을 수 있어요 — 물체 폭 {} mm (최대 개도 {} mm), 위에서 접근, 닫는 각 {}°. 계획 {}: 확인 버튼을 누르면 집기 의도가 기록돼요.", v["object_width_mm"], v["max_open_mm"], v["closing_deg"], v["plan_id"].as_str().unwrap_or(""))
+            format!("O{id} {name}: 집을 수 있어요 — 물체 폭 {} mm (최대 개도 {} mm), 닫는 각 {}°{how}. 계획 {}: 확인 버튼을 누르면 집기 의도가 기록돼요.", v["object_width_mm"], v["max_open_mm"], v["closing_deg"], v["plan_id"].as_str().unwrap_or(""))
         } else {
-            format!("O{id} {name} is graspable: width {} mm (max opening {} mm), top-down, closing {}°. Plan {} — press Confirm to record the pick intent.", v["object_width_mm"], v["max_open_mm"], v["closing_deg"], v["plan_id"].as_str().unwrap_or(""))
+            format!("O{id} {name} is graspable: width {} mm (max opening {} mm), closing {}°{how_en}. Plan {} — press Confirm to record the pick intent.", v["object_width_mm"], v["max_open_mm"], v["closing_deg"], v["plan_id"].as_str().unwrap_or(""))
         }
+    } else if v["verdict"] == "unreachable" {
+        unreachable_answer(v, &format!("O{id} {name}"), ko)
     } else if ko {
         format!("O{id} {name}: 지금은 집을 수 없어요({}) — {}", v["verdict"].as_str().unwrap_or(""), reasons(v))
     } else {
         format!("O{id} {name} can't be picked now ({}): {}", v["verdict"].as_str().unwrap_or(""), reasons(v))
+    }
+}
+
+/// 팔이 닿지 않음: 거리와 대안(로봇 쪽으로 N cm 가까이 옮겨 달라)
+fn unreachable_answer(v: &Value, what: &str, ko: bool) -> String {
+    let d = v["twin"]["reach_mm"].as_f64().or(v["reach_mm"].as_f64()).or(v["grasp"]["reach_mm"].as_f64()).unwrap_or(0.0);
+    let n = v["move_closer_cm"].as_f64().unwrap_or(0.0);
+    if ko {
+        format!("{what}: 팔이 닿지 않아요(거리 {d:.0} mm). 로봇 쪽으로 약 {n:.0} cm 가까이 옮겨 주시면 다시 확인할게요.")
+    } else {
+        format!("{what}: the arm can't reach it (distance {d:.0} mm). Move it about {n:.0} cm closer to the robot and I'll check again.")
     }
 }
 
@@ -574,10 +590,12 @@ pub fn move_answer(v: &Value, ko: bool) -> String {
     let rn = v["ref"]["name"].as_str().map(|n| format!("O{} {n}", v["ref"]["id"])).unwrap_or_default();
     if v["feasible"].as_bool() == Some(true) {
         if ko {
-            format!("계획 {}: O{id} {name} → {rn} {} ({}, {}) cm. 이동 {} cm, 가장 가까운 물체와 틈 {} mm. 확인 버튼을 누르면 의도가 기록돼요.", v["plan_id"].as_str().unwrap_or(""), side_ko(side), v["to_cm"][0], v["to_cm"][1], v["move_distance_cm"], v["min_clearance_mm"])
+            format!("계획 {}: O{id} {name} → {rn} {} ({}, {}) cm. 이동 {} cm, 가장 가까운 물체와 틈 {} mm{}. 확인 버튼을 누르면 의도가 기록돼요.", v["plan_id"].as_str().unwrap_or(""), side_ko(side), v["to_cm"][0], v["to_cm"][1], v["move_distance_cm"], v["min_clearance_mm"], v["twin"]["summary"].as_str().map(|s| format!(", 물리 계획 {s}")).unwrap_or_default())
         } else {
-            format!("Plan {}: move O{id} {name} to {} {rn}, at ({}, {}) cm. Travel {} cm, clearance {} mm. Press Confirm to record the intent.", v["plan_id"].as_str().unwrap_or(""), side.replace('_', " "), v["to_cm"][0], v["to_cm"][1], v["move_distance_cm"], v["min_clearance_mm"])
+            format!("Plan {}: move O{id} {name} to {} {rn}, at ({}, {}) cm. Travel {} cm, clearance {} mm{}. Press Confirm to record the intent.", v["plan_id"].as_str().unwrap_or(""), side.replace('_', " "), v["to_cm"][0], v["to_cm"][1], v["move_distance_cm"], v["min_clearance_mm"], v["twin"]["summary"].as_str().map(|s| format!(", physics plan {s}")).unwrap_or_default())
         }
+    } else if v["verdict"] == "unreachable" || v["verdict"] == "grasp_unreachable" {
+        unreachable_answer(v, &format!("O{id} {name}"), ko)
     } else if ko {
         format!("O{id} {name} → {rn} {}: 옮길 수 없어요({}) — {}", side_ko(v["relation"].as_str().unwrap_or("")), v["verdict"].as_str().unwrap_or(""), reasons(v))
     } else {

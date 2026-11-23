@@ -232,3 +232,25 @@ pub fn set_live_hook(f: LiveFn) {
 pub fn live_candidates(name: &str) -> Vec<Value> {
     LIVE.get().map(|f| f(name)).unwrap_or_default()
 }
+
+/// 물리 계획기(/api/twin/plan 과 같은 계산): (물체 번호, 놓을 자리 x · y m | None = 제자리) → 답 JSON
+/// {"best", "summary", "unreachable", "reach_mm", "candidates": [{"status", "approach_used", "tilt_deg", …}]} 또는 {"error"}.
+/// PAM 프로세스가 `set_twin_hook` 으로 걸고, 없으면 `PAM_TWIN_URL`(예 http://127.0.0.1:8092)의 /api/twin/plan 을 부름
+pub type TwinFn = Box<dyn Fn(u32, Option<[f64; 2]>) -> Value + Send + Sync>;
+static TWIN: std::sync::OnceLock<TwinFn> = std::sync::OnceLock::new();
+pub fn set_twin_hook(f: TwinFn) {
+    let _ = TWIN.set(f);
+}
+pub fn twin_plan(id: u32, to: Option<[f64; 2]>) -> Option<Value> {
+    if let Some(f) = TWIN.get() {
+        return Some(f(id, to)).filter(|v| v["error"].is_null());
+    }
+    let base = std::env::var("PAM_TWIN_URL").ok()?;
+    let mut url = format!("{}/api/twin/plan?id={id}", base.trim_end_matches('/'));
+    if let Some(p) = to {
+        url += &format!("&to={:.4},{:.4}", p[0], p[1]);
+    }
+    let a: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(std::time::Duration::from_secs(6))).build().into();
+    let v: Value = a.get(&url).call().ok()?.into_body().read_to_string().ok().and_then(|s| serde_json::from_str(&s).ok())?;
+    v["error"].is_null().then_some(v)
+}

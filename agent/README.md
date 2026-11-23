@@ -28,8 +28,8 @@ The session state is a struct — goal, recent objects, plan awaiting confirmati
 |---|---|
 | `find_objects(query, graspable, max_grip_width_mm, state, near_object_id, within_cm, min_conf, limit)` | text match, filters, distances, `total` / `graspable_total` / `count_by_name`, uncertain second-vote matches listed apart |
 | `object_detail(id)` | position, size, grip width, name candidates, confidence, usual places |
-| `plan_grasp(id)` | object width vs the 45 mm opening, top-down IK at grasp and pre-grasp, gripper-frame grasp when live, look-alike check (a same-name detection > 5 cm from memory is accepted only with matching size and DINOv3 re-id ≥ 0.6) → verdict + plan id |
-| `plan_move(id, relation, ref_object_id, x_cm, y_cm)` | relation → spot (reference footprint edge + object half-width + 15 mm clearance, slid if blocked), footprint clearance to every object, IK at pick and place → verdict + steps + plan id |
+| `plan_grasp(id)` | object width vs the 45 mm opening, top-down IK at grasp and pre-grasp, then the physics planner (its summary and approach used; unreachable → distance and how far closer), gripper-frame grasp when live, look-alike check (a same-name detection > 5 cm from memory is accepted only with matching size and DINOv3 re-id ≥ 0.6) → verdict + plan id |
+| `plan_move(id, relation, ref_object_id, x_cm, y_cm)` | relation → spot (reference footprint edge + object half-width + 15 mm clearance, slid if blocked), footprint clearance to every object, IK at pick and place, then the physics planner (pick → carry → place) → verdict + planner summary + steps + plan id |
 | `write_text(text, size_mm, paper_id, pen_id)` | off by default (`[write] enabled`); pencil/paper from memory, text fit, then the writing skill planner (`skillarm-write-server`, `PAM_WRITE_SKILL`, default `http://127.0.0.1:7757/plan_write`) |
 | `execute_plan(plan_id)` | records the plan as `awaiting_confirmation` in `intents.jsonl` |
 | `scene_summary(max_objects)` | totals by state and name, graspable count, top objects |
@@ -68,6 +68,8 @@ let agent = Arc::new(Agent::new(&home("~/pam/agent"), &home("~/pam/vocab"), Arc:
 let extra = http::extra(agent, Some(existing_extra));   // chat endpoints first, then the existing ones
 // optional: same-name detections in the current frame, for the look-alike check in plan_grasp
 agent::world::set_live_hook(Box::new(move |name| /* [{"pos_m":[x,y],"size_m":[l,w],"dino_cos":c,"mem_id":id}] */ vec![]));
+// physics planner, same as /api/twin/plan (or set PAM_TWIN_URL): (object id, place x,y m | None) → {"best","summary","unreachable","reach_mm","candidates":[{"approach_used","tilt_deg",…}]}
+agent::world::set_twin_hook(Box::new(move |id, to| /* plan with pam-physics */ serde_json::json!({"error": "not linked"})));
 ```
 
 `Agent::turn(&mut Session, text, mode, emit)` runs one command synchronously and returns a `TurnReport`
