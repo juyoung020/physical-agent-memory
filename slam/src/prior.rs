@@ -39,8 +39,8 @@ pub fn graph_links(root: i32, ids: &[i32]) -> Vec<(i32, i32, Tf, [f64; 36])> {
     let nm = NODE.lock().unwrap();
     let pm = PRIOR.lock().unwrap();
     let Some(r) = nm.get(&root).and_then(|k| pm.get(k)) else { return vec![] };
-    let st: f64 = std::env::var("PAM_SLAM_PRIOR_MM").ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(3.0) / 1000.0;
-    let sr: f64 = std::env::var("PAM_SLAM_PRIOR_DEG").ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.5).to_radians();
+    let st: f64 = std::env::var("PAM_SLAM_PRIOR_MM").ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(5.0) / 1000.0;
+    let sr: f64 = std::env::var("PAM_SLAM_PRIOR_DEG").ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.0).to_radians();
     let mut inf = [0f64; 36];
     for k in 0..3 {
         inf[k * 7] = 1.0 / (st * st);

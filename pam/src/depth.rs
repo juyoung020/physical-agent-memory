@@ -451,21 +451,51 @@ pub fn align_metric(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: &kin::
 /// 실시간 미터 깊이의 책상 맞춤(장면마다): 책상이 보이면 선형 맞춤 a · b 를 기억해 쓰고, 안 보이면 마지막 a · b(없으면 미터 그대로).
 /// 장면마다 (시각, 엔진 배율, 시점 수, a, b, 책상 오차, 맞춤 여부)를 `data/depth_scale.jsonl` 에 남김(원인 분리용)
 pub fn align_metric_track(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, desk: &dyn Fn(usize, usize) -> bool, t: f64, scale: f32, views: i32) -> Vec<f32> {
-    static LAST: std::sync::Mutex<Option<(f64, f64)>> = std::sync::Mutex::new(None);
+    // 최근 책상 맞춤 a · b(최대 30)와 최근 엔진 배율(30): 책상이 안 보이는 장면은 맞춤 중앙값, 엔진 배율이 중앙값 ±10 % 안이면 믿음
+    static FITS: std::sync::Mutex<std::collections::VecDeque<(f64, f64)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+    static SCALES: std::sync::Mutex<std::collections::VecDeque<f32>> = std::sync::Mutex::new(std::collections::VecDeque::new());
     static LOG: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
     // 마지막 맞춤 성공 여부(depth_ok 가 읽음)
     let a = align(z, w, h, Kind::Depth, cam, intr, desk, None, None).filter(|a| a.fit_absrel < 0.06);
     let (out, ab, rel, fit) = match a {
         Some(a) => {
-            *LAST.lock().unwrap() = Some(a.ab);
+            let mut f = FITS.lock().unwrap();
+            f.push_back(a.ab);
+            while f.len() > 30 {
+                f.pop_front();
+            }
             (a.z, a.ab, a.fit_absrel, true)
         }
-        None => match *LAST.lock().unwrap() {
-            Some(ab) => (apply_fit(z, w, h, Kind::Depth, w, h, ab).z, ab, f64::NAN, false),
-            None => (z.to_vec(), (1.0, 0.0), f64::NAN, false),
-        },
+        None => {
+            let f = FITS.lock().unwrap();
+            if f.is_empty() {
+                (z.to_vec(), (1.0, 0.0), f64::NAN, false)
+            } else {
+                let mut va: Vec<f64> = f.iter().map(|x| x.0).collect();
+                let mut vb: Vec<f64> = f.iter().map(|x| x.1).collect();
+                va.sort_by(|x, y| x.total_cmp(y));
+                vb.sort_by(|x, y| x.total_cmp(y));
+                let ab = (va[va.len() / 2], vb[vb.len() / 2]);
+                (apply_fit(z, w, h, Kind::Depth, w, h, ab).z, ab, f64::NAN, false)
+            }
+        }
     };
-    LAST_FIT_OK.store(fit, std::sync::atomic::Ordering::Relaxed);
+    // 엔진 배율 일관성(최근 30 장 중앙값 ±10 %, PAM_SCALE_TOL)
+    let consistent = {
+        let mut s = SCALES.lock().unwrap();
+        let mut v: Vec<f32> = s.iter().copied().collect();
+        v.sort_by(|x, y| x.total_cmp(y));
+        let tol: f32 = std::env::var("PAM_SCALE_TOL").ok().and_then(|x| x.parse().ok()).unwrap_or(0.10);
+        let ok = v.len() >= 10 && scale > 0.0 && (scale / v[v.len() / 2] - 1.0).abs() < tol;
+        if scale > 0.0 {
+            s.push_back(scale);
+            while s.len() > 30 {
+                s.pop_front();
+            }
+        }
+        ok
+    };
+    LAST_FIT_OK.store(fit || consistent, std::sync::atomic::Ordering::Relaxed);
     let fkv = FK_LOG.lock().unwrap().remove(&t.to_bits()).map(|x| (if x.0.is_finite() { serde_json::json!(x.0) } else { serde_json::Value::Null }, x.1)).unwrap_or((serde_json::Value::Null, 0));
     let mut lg = LOG.lock().unwrap();
     if lg.is_none() {
@@ -473,7 +503,7 @@ pub fn align_metric_track(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: 
     }
     if let Some(f) = lg.as_mut() {
         use std::io::Write;
-        let _ = writeln!(f, "{}", serde_json::json!({"t": t, "scale": scale, "views": views, "a": ab.0, "b": ab.1, "desk_absrel": rel, "fit": fit, "cam_z": cam.p[2], "fk_scale": fkv.0, "n_stereo": fkv.1}));
+        let _ = writeln!(f, "{}", serde_json::json!({"t": t, "scale": scale, "views": views, "a": ab.0, "b": ab.1, "desk_absrel": rel, "fit": fit, "consistent": consistent, "cam_z": cam.p[2], "fk_scale": fkv.0, "n_stereo": fkv.1}));
     }
     out
 }

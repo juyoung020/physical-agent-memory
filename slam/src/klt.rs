@@ -796,13 +796,13 @@ impl OdometryKlt {
         };
         let mut transform = self.pose.inverse().mul(&pose);
         let mut pose = pose;
-        // PAM: 광류 결과가 FK 상대 움직임과 크게 다르면(PAM_SLAM_GATE_MM · DEG, 기본 5 mm · 0.8°) FK 쪽을 씀(잘못 맞은 광류가 표류를 만들지 않게)
+        // PAM: 광류 결과가 FK 상대 움직임과 크게 다르면(PAM_SLAM_GATE_MM · DEG, 기본 10 mm · 1.5°) FK 쪽을 씀(잘못 맞은 광류가 표류를 만들지 않게)
         if let Some(r) = fk_rel {
             let d = r.inverse().mul(&transform).xyz_rpy();
             let dt_ = ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) as f64).sqrt();
             let da = ((d[3] * d[3] + d[4] * d[4] + d[5] * d[5]) as f64).sqrt().to_degrees();
-            let gm: f64 = std::env::var("PAM_SLAM_GATE_MM").ok().and_then(|s| s.parse().ok()).unwrap_or(5.0);
-            let gd: f64 = std::env::var("PAM_SLAM_GATE_DEG").ok().and_then(|s| s.parse().ok()).unwrap_or(0.8);
+            let gm: f64 = std::env::var("PAM_SLAM_GATE_MM").ok().and_then(|s| s.parse().ok()).unwrap_or(10.0);
+            let gd: f64 = std::env::var("PAM_SLAM_GATE_DEG").ok().and_then(|s| s.parse().ok()).unwrap_or(1.5);
             if dt_ * 1000.0 > gm || da > gd {
                 transform = r;
                 pose = self.pose.mul(&r);

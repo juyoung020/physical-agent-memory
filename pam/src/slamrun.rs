@@ -214,7 +214,7 @@ impl SlamRun {
                 self.traj.pop_front();
             }
             // 자세 확신 게이트: 놓침 · 새 지도 뒤 5 장 넘게 이어 추적, SLAM↔FK ≤ 3 mm · 0.5°, 깊이 배율 믿음, 임시 위치 아님
-            let ok = self.since_reset > 5 && d_mm <= 3.0 && d_deg <= 0.5 && p.depth_ok && of.flags & slam::stream::PROVISIONAL == 0;
+            let ok = self.since_reset > 5 && d_mm <= gate().0 && d_deg <= gate().1 && p.depth_ok && of.flags & slam::stream::PROVISIONAL == 0;
             self.pose_ok = ok;
             if ok {
                 self.n_ok += 1;
@@ -223,8 +223,23 @@ impl SlamRun {
                 self.n_held += 1;
                 let rel = self.nodes.get(&of.anchor).map(|n| pose12(n).inverse() * twc).unwrap_or(Pose::identity());
                 self.held.push_back(Held { p, anchor: of.anchor, rel, twc });
-                while self.held.len() > 200 {
-                    self.held.pop_front();
+                if self.held.len() > 200 {
+                    // 넘치면 가장 겹치는 장면(다른 보류 장면과 카메라 자리 · 방향이 가장 가까운 것)을 뺌 — 공간 · 시점 다양성 유지
+                    let pos: Vec<(kin::V3, kin::V3)> = self.held.iter().map(|h| (h.p.fk.p, kin::col(&h.p.fk.r, 2))).collect();
+                    let mut worst = (0usize, f64::MAX);
+                    for i in 0..pos.len() {
+                        let mut nn = f64::MAX;
+                        for j in 0..pos.len() {
+                            if i != j {
+                                let d = kin::norm(kin::sub(pos[i].0, pos[j].0)) + 0.05 * kin::norm(kin::sub(pos[i].1, pos[j].1));
+                                nn = nn.min(d);
+                            }
+                        }
+                        if nn < worst.1 {
+                            worst = (i, nn);
+                        }
+                    }
+                    self.held.remove(worst.0);
                     self.n_dropped += 1;
                 }
             }
@@ -241,7 +256,7 @@ impl SlamRun {
                     let fk = optical(&hd.p.fk);
                     let world = align * twc;
                     let (d_mm, d_deg) = crate::fkslam::diff(&fk, &world);
-                    if d_mm <= 3.0 && d_deg <= 0.5 && hd.p.depth_ok {
+                    if d_mm <= gate().0 && d_deg <= gate().1 && hd.p.depth_ok {
                         self.n_released += 1;
                         out.push(Placed { cam: from_optical(&world), p: hd.p, d_mm, d_deg });
                     } else {
@@ -288,4 +303,11 @@ impl SlamRun {
         j["node_pos"] = serde_json::json!(nodes);
         j
     }
+}
+
+/// 자세 확신 문턱: SLAM 과 FK 가 이만큼 안에서 맞아야 확실(PAM_GATE_MM · PAM_GATE_DEG, 기본 6 mm · 1°)
+fn gate() -> (f64, f64) {
+    let m = std::env::var("PAM_GATE_MM").ok().and_then(|s| s.parse().ok()).unwrap_or(6.0);
+    let d = std::env::var("PAM_GATE_DEG").ok().and_then(|s| s.parse().ok()).unwrap_or(1.0);
+    (m, d)
 }
