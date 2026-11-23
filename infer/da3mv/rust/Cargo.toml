@@ -1,0 +1,17 @@
+[package]
+name = "pam-da3mv"
+version = "0.1.0"
+edition = "2024"
+description = "DA3 여러 시점 · 자세 조건 미터 깊이(C++/CUDA, da3mv.h) 얇은 Rust 바인딩. build.rs 가 CMake 로 엔진을 빌드해 정적 링크."
+links = "da3mv"
+
+[lib]
+name = "da3mv"
+
+[dev-dependencies]
+pam-kin = { path = "../../../kin" }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+
+# PAM 작업 공간과 따로 빌드(산출물은 ~/pam/target, .cargo/config.toml)
+[workspace]

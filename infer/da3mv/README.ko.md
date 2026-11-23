@@ -1,0 +1,85 @@
+# pam-da3mv — 여러 시점 · 자세 조건 미터 깊이(Depth Anything 3)
+
+Depth Anything 3 any-view 모델(`DA3-LARGE`, `DA3-GIANT`)에 손목 키프레임 K = 2–8 장과 팔 FK 로 아는 카메라 자세 · 내부 파라미터를 함께 넣어, 시점끼리 맞는 미터 깊이 · 신뢰도 · 세계 점 지도를 낸다. 순수 C++17 / CUDA 12.8(sm_120): safetensors 를 직접 읽고, 모든 연산이 직접 짠 커널(에필로그 퓨즈 텐서코어 GEMM · 암묵 GEMM 3×3 conv, FA2 식 flash 주의, QK-norm + 2D RoPE 퓨즈, LayerNorm, SwiGLU, DPT 머리 연산)이며, 신경망 전체가 K 마다 CUDA 그래프 하나다. 실행 의존성은 CUDA 런타임뿐. 영어: [README.md](README.md).
+
+## 흐름
+
+1. **키프레임**은 장치 링버퍼에 한 번 들어간다(`da3mv_put` 호스트 RGB, `da3mv_put_device` 장치 프레임): OpenCV 와 같은 INTER_AREA 로 504 × 378(640 × 480 입력) + ImageNet 정규화, fp16. 같은 키프레임을 다시 올리지 않는다.
+2. **자세**(OpenCV 카메라 → 세계, m)는 공식 `api.py` 와 똑같이 정규화: 첫 시점 기준, 카메라 중심 거리 중앙값(≥ 0.1)으로 나눔. 카메라 부호기가 (t, 사원수, 시야각)을 시점마다 카메라 토큰 하나로 바꾼다.
+3. **등뼈**: `alt_start` 블록부터 시점별 / 전체 시점 주의를 번갈아 하는 DINOv2(QK-norm, 2D RoPE), 카메라 토큰이 CLS 자리에 들어간다. 출력 층 = [마지막 시점별 블록, 정규화한 전체 시점 블록] 이어 붙임.
+4. 시점마다 **DualDPT 깊이 가지**(깊이 = exp, 신뢰도 = exp + 1)와 **카메라 복호기**(t, q, 시야각).
+5. **미터 크기**: 신경망이 낸 카메라 중심 → 입력(FK) 카메라 중심 Umeyama Sim(3) 크기를 깊이에 곱한다(공식 `api.py` 는 나누지만 공식 벤치 코드와 책상 확인은 곱하기 — 결과 참고). 깊이는 장치에서 입력 크기로 되돌린다.
+
+## API
+
+C ABI `include/da3mv.h`, Rust 크레이트 `rust/`(`pam-da3mv`, `build.rs` 가 CMake 로 엔진을 빌드해 정적 링크). pam-infer 안에서는 `libpam_da3mv.a` 로 `pam_open("da3mv")`(`pam_depth_mv`, 장치 프레임을 복사 없이 읽는 `pam_depth_frames`)에도 등록된다.
+
+```text
+da3mv_open(dir, w, h, opts)          DA3-LARGE / DA3-GIANT 폴더, 입력 크기. opts: max_views, slots, scale_mode, proc_res, no_pose
+da3mv_put / da3mv_put_device         키프레임 → 링버퍼 칸(한 번 전처리, GPU 에 남음)
+da3mv_run(n, slots, K, T_wc, ...)    깊이 · 신뢰도 [n][h][w] 는 장치에 남음(da3mv_depth_dev, da3mv_conf_dev). 호스트 복사는 선택.
+                                     info = 크기, GPU ms, 호스트 호출 수
+da3mv_points(n)                      세계 점 [n][h][w][3](장치, 호스트 복사 선택)
+da3mv_infer(...)                     put + run 한 번에
+```
+
+약속: `K` 행 우선 3×3(입력 화소, 화소 중심 = 칸 번호 + 0.5, PAM `kin::Intr` 과 같음), `T_wc` 행 우선 4×4(OpenCV 카메라: x 오른쪽 · y 아래 · z 앞 → 세계, m), 깊이 = 광축 거리.
+
+따로 빌드: `cmake -S infer/da3mv -B infer/da3mv/build -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc && cmake --build infer/da3mv/build -j`. 가중치: `~/pam/models/da3/DA3-LARGE`, `~/pam/models/da3/DA3-GIANT`(Hugging Face `depth-anything/DA3-LARGE` · `DA3-GIANT` 의 `config.json` + `model.safetensors`).
+
+## 도구
+
+| 도구 | 하는 일 |
+|---|---|
+| `da3mv_parity <모델> <기준 폴더> <views.json>` | 공식 PyTorch fp32 덤프(저장소 밖에서 한 번 만듦)와 층별 비교 |
+| `da3mv_bench <모델> [K]` | K 시점 한 묶음 지연(CUDA 그래프) · 메모리 |
+| `da3mv_kbench` | 커널 처리량(GEMM, conv, 주의) |
+| `rust/examples/mvdump` | 데모 녹화의 평가 장면마다 키프레임 K 장을 골라(FK 자세, 카메라 지연 0.23 s) 깊이를 PAM `Da3File`(`DA3L0001`)로 씀 |
+| `rust/examples/mveval` · `mvpeek` · `mvpose` | 깊이 파일의 책상 · 지우개 지표(정답 상자 투영) · 한 장면 높이 지도 · 시점 + 자세 JSON |
+
+## 결과(RTX 5070 Ti, PAM 실시간 · 재생 서버와 함께 씀)
+
+**수치 일치**(공식 PyTorch fp32, 자세 조건, `eraser_1123/ep_000005` 실물 손목 키프레임 5 장 + FK 자세) — 우리 fp16 엔진:
+
+| | DA3-LARGE | DA3-GIANT |
+|---|---|---|
+| 깊이 상대 L2 · 화소 p99 | 2.2e-4 · 1.3e-3 | 1.8e-4 · 6.0e-4 |
+| 신뢰도 상대 L2 | 1.6e-3 | 2.0e-3 |
+| 카메라 복호 최대 차 | 1.9e-4 | 4.7e-4 |
+| 출력 특징(4 층) cos | ≥ 0.99999 | ≥ 0.99998 |
+| 자세 정규화(C++ ↔ `api.py`) | 3e-7 | 3e-7 |
+| Umeyama 크기 | 0.21923 ↔ 0.21918 | 0.20126 ↔ 0.20125 |
+
+**정확도**: PAM `depthcmp` 장면(데모 455 장, 지우개 72 × 27 × 12 mm, 책상 z = −0.015, 지우개 마스크는 분할기, 책상 AbsRel 은 맞춤에 안 쓴 0.10–0.35 m 책상 화소). MV = 같은 에피소드에서 고른 키프레임 8 장(카메라 중심 최원점 표집, 20 cm · 35° 안), FK 자세 + 지연 0.23 s, 504 × 378.
+
+| 방법 | 책상 AbsRel | 윗면 높이 오차 mm(장면 · 에피소드 중앙) | 크기 mm(중앙) |
+|---|---|---|---|
+| DA-V2 base + 책상 선형 맞춤(PAM 기존) | 0.033 | 11.3 · 9.0 | 54 × 23 × 13 |
+| DA-V2 base, FK 평면 × 비 | 0.033 | 8.7 · 5.3 | 58 × 24 × 15 |
+| DA3 Metric-L 한 장(`da3.dl`) 그대로 | 0.943 | 178 · 183 | — |
+| DA3 Metric-L 한 장 + 책상 맞춤 | 0.046 | 23.7 · 20.5 | 30 × 23 × 13 |
+| **MV DA3-LARGE 미터(Umeyama 크기, 맞춤 없음)** | 0.090 | 13.6 · 16.6 | 55 × 24 × 15 |
+| **MV DA3-LARGE + 책상 선형 맞춤** | **0.027** | 9.8 · 8.6 | 54 × 23 × 12 |
+| MV DA3-LARGE, 흔들림 적은 키프레임만(< 0.3 rad/s) + 맞춤 | 0.029 | 10.6 · 9.3 | 50 × 23 × 12 |
+| MV DA3-LARGE 644 × 490 + 맞춤 | 0.029 | 10.0 · 9.6 | 53 × 24 × 12 |
+| MV DA3-LARGE 자세 조건 없이 + 맞춤 | 0.029 | 9.2 · 8.3 | 53 × 23 × 12 |
+| MV DA3-GIANT, 흔들림 적은 키프레임 + 맞춤 | 0.035 | 11.9 · 9.9 | 55 × 23 × 14 |
+
+- 책상 맞춤 없는 미터 크기는 치우침이 없지만(786 장 책상 깊이 비 중앙 1.005) 묶음마다 ±10–20 % 흔들린다(p10 0.88, p90 1.20): 키프레임 기선이 몇 cm 뿐. FK 책상 맞춤을 하면 MV 깊이의 책상 오차가 모든 방법 중 가장 작다(0.027).
+- 12 mm 지우개는 해 본 모든 설정(흔들림 적은 시점, 높은 해상도, Giant, 자세 조건 없음)에서 납작하게 나온다(맞춤 뒤 윗면 중앙 책상 위 3–4 mm). 높이 · 크기는 DA-V2 FK 평면 × 비보다 낫지 않다.
+- 공식 `api.py` 는 Umeyama 크기를 `depth /= scale` 로 적용해 여기서 책상이 4–5 m 로 나온다. 공식 벤치 코드처럼 곱하면 위의 치우침 없는 책상 비가 된다.
+- GIANT 는 이 자료에서 더 정확하지 않고 1.5–3 배 느리다. 기본은 LARGE.
+
+**속도**(한 묶음, CUDA 그래프. 입력 640 × 480, 신경망 504 × 378. GPU 를 PAM 실시간 · 재생과 함께 써서 p50 / 30 번 중 최소. 최소값은 단독 커널 시간 합과 맞음):
+
+| K | DA3-LARGE | DA3-GIANT |
+|---|---|---|
+| 2 | 53 / 41 ms | 155 / 146 ms |
+| 4 | 123 / 83 ms | 315 / 296 ms |
+| 8 | 243 / 169 ms | 655 / 488 ms |
+
+장치 메모리(가중치 + 버퍼, K ≤ 8): LARGE 1.66 GB, GIANT 3.69 GB. 묶음마다 호스트 호출은 3 + K 번(자세 올림, 링버퍼 칸 복사 K, 그래프 띄우기 하나(LARGE K = 8 은 노드 704), 출력 크기 되돌림), 오가는 복사는 36 B × K 씩, 깊이는 장치에 남는다. 커널 처리량(`da3mv_kbench`, 20 번 중 최소): GEMM 57–74 TFLOPS, 3×3 conv 26–62 TFLOPS, flash 주의 75 TFLOPS(7,784 토큰) / 66 TFLOPS(8 × 973 토큰). 자세히: [BENCH.md](BENCH.md).
+
+## 라이선스
+
+이 폴더의 코드는 PAM 저장소 라이선스(`LICENSE.md`)를 따른다. Depth Anything 3 구조(ByteDance, 코드 Apache-2.0)를 C++/CUDA 로 따로 구현한 것이다. `DA3-LARGE` · `DA3-GIANT` 가중치는 **CC BY-NC 4.0**(비상업 용도만)이며 `~/pam/models/da3/` 에 받아 두고 커밋하지 않는다.
