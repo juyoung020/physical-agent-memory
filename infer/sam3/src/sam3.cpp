@@ -95,6 +95,7 @@ void Sam3::warmup() {
   track_step(rgb_, w, h, lg, ob);
   reset_tracks();
   frame_ = 0;
+  next_id_ = 1;
   S3_CUDA(cudaStreamSynchronize(st_.get()));
 }
 Sam3::~Sam3() = default;
