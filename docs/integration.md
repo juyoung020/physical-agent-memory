@@ -30,4 +30,3 @@ Status: **connected** = wired into `pam run` and on by default · **optional** =
 - `vision/src/sam3.rs` `same()`: merges duplicate masks across prompts (could live in `infer/sam3`).
 - `memory::geom::grasps_from_points`: antipodal grasps from points (the physics planner scores grasps too).
 - `pam/src/depth.rs` monocular alignment and `pam/src/mvs.rs` plane sweep (map owner; DA3 replaces both).
-- `vision/src/seg.rs` ObjectSAM ONNX (`--seg objectsam`, kept only for comparison; to be removed).

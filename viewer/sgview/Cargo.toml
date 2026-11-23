@@ -11,16 +11,4 @@ name = "sgview"
 [dependencies]
 serde_json = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-ort = { workspace = true, optional = true }
-tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"], optional = true }
 common = { package = "pam-common", path = "../../common" }
-rayon = { version = "1", optional = true }
-
-[features]
-default = ["search-onnx"]
-# 글 검색: SigLIP2 글 인코더(Rust, text_model_fp16.onnx 의 가중치) + 토크나이저(Rust)
-search = ["dep:tokenizers", "dep:rayon"]
-# PC: 글 인코더를 ONNX Runtime 으로(Rust 인코더보다 빠름)
-search-onnx = ["search", "dep:ort", "common/onnx"]
-# 보드 빌드(ONNX Runtime 없이 Rust 글 인코더)
-dxrt = ["search"]

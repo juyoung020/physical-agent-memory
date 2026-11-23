@@ -2,19 +2,12 @@
 name = "pam-vision"
 version = "0.1.0"
 edition = "2024"
-description = "인식: PE-Core 사진 · 글 벡터(pam-infer 직접 CUDA), ObjectSAM 분할(SAM 3 가 올 때까지, ONNX Runtime)."
+description = "인식(pam-infer 직접 CUDA): SAM 3 분할, PE-Core 사진 · 글 벡터, DINOv3 개체 특징."
 
 [lib]
 name = "vision"
 
 [dependencies]
-ort = { workspace = true }
-common = { package = "pam-common", path = "../common", features = ["onnx"] }
 pam-infer-sys = { path = "../infer/rust" }
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 image = { workspace = true }
-
-[features]
-default = []
-# NVIDIA GPU(ONNX Runtime CUDA 실행기). 실행 때 --ep cuda 로 고름
-cuda = ["ort/cuda"]

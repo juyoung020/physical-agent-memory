@@ -4,11 +4,10 @@
 use memory::{Frame, Memory, Obs};
 use std::time::Instant;
 use vision::embed::crop_box;
-use vision::seg::{Det, Seg};
+use vision::seg::Det;
 
-/// 마스크 만드는 곳: SAM 3(키 사진만, 장면 고리 밖 일꾼) 또는 ObjectSAM(장면마다, 옮기는 동안만 남김)
+/// 마스크 만드는 곳: SAM 3(키 사진만, 장면 고리 밖 일꾼)
 pub enum Segmenter {
-    Onnx(Seg),
     Sam3(crate::segq::Worker),
 }
 
@@ -225,9 +224,8 @@ impl Perception {
     }
     /// state = 관절 5 개(rad) + 집게(0..1)
     /// 마스크를 바로 냄(검증 도구용, SAM 3 는 일꾼에게 맡기고 기다림)
-    pub fn seg_now(&mut self, jpg: &[u8], rgb: &[u8], w: usize, h: usize) -> Result<Vec<Det>, String> {
+    pub fn seg_now(&mut self, jpg: &[u8]) -> Result<Vec<Det>, String> {
         match &mut self.seg {
-            Segmenter::Onnx(s) => s.run(rgb, w, h),
             Segmenter::Sam3(q) => {
                 q.submit(crate::segq::Key { jpg: std::sync::Arc::new(jpg.to_vec()), state: [0.0; 6], t: 0.0, moving: false, path: None });
                 Ok(q.wait().map(|r| r.dets.into_iter().map(|d| d.0).collect()).unwrap_or_default())
@@ -239,30 +237,23 @@ impl Perception {
         &mut self, mem: &mut Memory, jpg: &[u8], state: &[f64; 6], t: f64, excl: &Excl, have_crop: &mut std::collections::HashSet<u32>,
         crops: &mut Vec<(u32, Vec<u8>)>, moving: bool,
     ) -> Result<Out, String> {
-        if matches!(self.seg, Segmenter::Onnx(_)) {
-            return self.process_one(mem, jpg, state, t, excl, have_crop, crops, moving, None, true, true);
-        }
         let t0 = Instant::now();
         // 키 사진: 책상을 보는 자세이고 간격이 찼고 일꾼이 놀면 넘김(바쁘면 다음 장면에서)
         let q = kin::rec_to_rad(state);
         let cam = mem.robot.camera(&q);
         let looking = -cam.r[2][2] <= -0.34 && cam.p[2] - kin::DESK_Z >= 0.06;
         let mut submitted = false;
-        if let Segmenter::Sam3(w) = &mut self.seg {
-            if looking && t - w.last_submit >= self.key_every && (self.seg_sync || !w.busy()) {
-                w.submit(crate::segq::Key { jpg: std::sync::Arc::new(jpg.to_vec()), state: *state, t, moving, path: self.cur_path.clone() });
-                submitted = true;
-            }
+        let Segmenter::Sam3(w) = &mut self.seg;
+        if looking && t - w.last_submit >= self.key_every && (self.seg_sync || !w.busy()) {
+            w.submit(crate::segq::Key { jpg: std::sync::Arc::new(jpg.to_vec()), state: *state, t, moving, path: self.cur_path.clone() });
+            submitted = true;
         }
         let res = match &mut self.seg {
             Segmenter::Sam3(w) if self.seg_sync && submitted => w.wait().into_iter().collect::<Vec<_>>(),
             Segmenter::Sam3(w) => w.drain(),
-            _ => vec![],
         };
-        let seg_ms = match &self.seg {
-            Segmenter::Sam3(w) => w.last_ms,
-            _ => 0.0,
-        };
+        let Segmenter::Sam3(sw) = &self.seg;
+        let seg_ms = sw.last_ms;
         // 나온 키 사진 결과(가장 새 것)로 물체 단계: 그 사진 · 자세 · 시각 기준. 지금 장면은 지도만
         let Some(r) = res.into_iter().last() else {
             let mut o = self.process_one(mem, jpg, state, t, excl, have_crop, crops, moving, Some(vec![]), true, false)?;
@@ -335,7 +326,6 @@ impl Perception {
         let t1 = Instant::now();
         let dets: Vec<Det> = match (dets_in, &mut self.seg) {
             (Some(d), _) => d,
-            (None, Segmenter::Onnx(s)) => s.run(&rgb, w, h)?,
             (None, Segmenter::Sam3(_)) => vec![],
         };
         tm.seg_ms = t1.elapsed().as_secs_f64() * 1e3;

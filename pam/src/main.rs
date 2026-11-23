@@ -56,11 +56,8 @@ struct Args {
     camera: String,
     mem: PathBuf,
     serve: Option<String>,
-    ep: String,
-    threads: usize,
     models: PathBuf,
     vocab: PathBuf,
-    conf: f32,
     lag: f64,
     eval: Option<PathBuf>,
     eps: Option<(usize, usize)>,
@@ -73,7 +70,6 @@ struct Args {
     realtime: bool,
     repeat: usize,
     depth_gamma: Option<f64>,
-    seg: String,
     seg_hz: f64,
     sam3_thr: f32,
 }
@@ -86,11 +82,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Args {
         camera: "127.0.0.1:7756".into(),
         mem: home("~/pam/memory_store/desk"),
         serve: None,
-        ep: "cpu".into(),
-        threads: 8,
         models: home("~/pam/models"),
         vocab: home("~/pam/vocab/desk.voc"),
-        conf: 0.35,
         lag: kin::CAM_LAG_S,
         eval: None,
         eps: None,
@@ -103,7 +96,6 @@ fn parse(mut it: impl Iterator<Item = String>) -> Args {
         realtime: false,
         repeat: 1,
         depth_gamma: None,
-        seg: "sam3".into(),
         seg_hz: 4.0,
         sam3_thr: 0.4,
     };
@@ -116,12 +108,12 @@ fn parse(mut it: impl Iterator<Item = String>) -> Args {
             "--camera" => a.camera = v(),
             "--mem" => a.mem = home(&v()),
             "--serve" => a.serve = Some(v()),
-            "--ep" => a.ep = v(),
-            "--threads" => a.threads = v().parse().unwrap(),
+            // 예전 ONNX Runtime 인자(모두 직접 CUDA 라 쓰지 않음): 스크립트가 넘겨도 받아 넘김
+            "--ep" | "--threads" => {
+                let _ = v();
+            }
             "--models" => a.models = home(&v()),
             "--vocab" => a.vocab = home(&v()),
-            "--conf" => a.conf = v().parse().unwrap(),
-            "--seg" => a.seg = v(),
             "--seg-hz" => a.seg_hz = v().parse().unwrap(),
             "--sam3-thr" => a.sam3_thr = v().parse().unwrap(),
             "--lag" => a.lag = v().parse().unwrap(),
@@ -220,7 +212,7 @@ impl Stats {
 
 /// 프로세스에 한 벌만 올리는 모델(서버 여럿이 함께): SAM 3 · PE-Core(사진 · 글) · DINOv3 · 이름 표
 pub struct Shared {
-    sam3: Option<Arc<Mutex<vision::sam3::Sam3>>>,
+    sam3: Arc<Mutex<vision::sam3::Sam3>>,
     /// 물체 메쉬(SAM 3D Objects), 가중치 · 등록이 없으면 None
     sam3d: Option<Arc<Mutex<pam_infer::Model>>>,
     emb: Arc<Mutex<vision::embed::Embed>>,
@@ -231,12 +223,9 @@ pub struct Shared {
 }
 
 fn load_shared(a: &Args) -> Arc<Shared> {
-    vision::set_ep(&a.ep);
-    // 마스크: SAM 3(글 프롬프트, 키 사진 비동기). --seg objectsam 은 옮기는 동안 비교용(서버마다 따로)
-    let sam3 = (a.seg != "objectsam").then(|| {
-        let pf = std::env::var("PAM_SAM3_PROMPTS").map(PathBuf::from).unwrap_or_else(|_| a.vocab.with_file_name("sam3_prompts.txt"));
-        Arc::new(Mutex::new(vision::sam3::Sam3::new(&a.models.join("sam3"), &pf, a.sam3_thr).unwrap_or_else(|e| panic!("sam3: {e}"))))
-    });
+    // 마스크: SAM 3(글 프롬프트, 키 사진 비동기)
+    let pf = std::env::var("PAM_SAM3_PROMPTS").map(PathBuf::from).unwrap_or_else(|_| a.vocab.with_file_name("sam3_prompts.txt"));
+    let sam3 = Arc::new(Mutex::new(vision::sam3::Sam3::new(&a.models.join("sam3"), &pf, a.sam3_thr).unwrap_or_else(|e| panic!("sam3: {e}"))));
     // 사진 · 글 벡터: PE-Core L14-336(pam-infer 직접 CUDA, 모델 하나를 함께 씀)
     let pe_dir = a.models.join("pe-core-l14-336");
     let emb = vision::embed::Embed::new(&pe_dir).unwrap_or_else(|e| panic!("pe-core: {e}"));
@@ -266,10 +255,7 @@ fn load_shared(a: &Args) -> Arc<Shared> {
 
 /// 서버(입력 하나)마다: 일꾼 · 지도 · 깊이는 따로, 모델은 Shared 것을
 fn perception(a: &Args, sh: &Shared) -> pipe::Perception {
-    let seg = match &sh.sam3 {
-        Some(m) => pipe::Segmenter::Sam3(segq::Worker::start(m.clone())),
-        None => pipe::Segmenter::Onnx(vision::seg::Seg::new(&a.models.join("ObjectSAM-v21L.onnx"), a.threads, a.conf).unwrap_or_else(|e| panic!("{e}"))),
-    };
+    let seg = pipe::Segmenter::Sam3(segq::Worker::start(sh.sam3.clone()));
     let mono = match a.depth.as_str() {
         "plane" => None,
         "da3mv" => {
@@ -281,16 +267,11 @@ fn perception(a: &Args, sh: &Shared) -> pipe::Perception {
         "da3file" => {
             // 재생 검증용: 미리 계산한 DA3 Metric-L(손목 사진 7,196 장), FK 평면 × 비^0.27
             let f = std::env::var("PAM_DA3FILE").unwrap_or_else(|_| "~/skillarm/vla/data/osd_real/teach/da3.dl".into());
-            let mut mo = depth::Mono::new(&home(&f), depth::Kind::Depth, 1).unwrap_or_else(|e| panic!("{e}"));
+            let mut mo = depth::Mono::file(&home(&f)).unwrap_or_else(|e| panic!("{e}"));
             mo.gamma = a.depth_gamma;
             Some(mo)
         }
-        m => {
-            let mut mo = depth::Mono::new(&a.models.join(format!("depth/{m}.onnx")), if m.starts_with("metric3d") { depth::Kind::Depth } else { depth::Kind::Disparity }, a.threads)
-                .unwrap_or_else(|e| panic!("{e}"));
-            mo.gamma = a.depth_gamma;
-            Some(mo)
-        }
+        m => panic!("--depth {m}: plane | da3mv | da3file"),
     };
     let eq = embedq::Worker::start(sh.emb.clone(), sh.dino.clone(), sh.vocab.clone());
     pipe::Perception {
@@ -406,7 +387,7 @@ fn main() {
                 let links: Vec<Value> = robot.body_poses(&q).into_iter().map(|(n, p, r)| json!({"name": n, "p": p, "q": r})).collect();
                 srv::Response::json(&json!({"links": links, "status": "view", "joints": {}}))
             }));
-            sgview::serve_with(sgview::Config { dir: Some(dir.to_string_lossy().into_owned()), port: port.parse().unwrap(), bind: bind.to_string(), search_model: None, vocab: None, encode_vocab: None }, Some(extra));
+            sgview::serve_with(sgview::Config { dir: Some(dir.to_string_lossy().into_owned()), port: port.parse().unwrap(), bind: bind.to_string() }, Some(extra));
         }
         "e2e" => {
             let rest: Vec<String> = it.collect();
@@ -422,38 +403,6 @@ fn main() {
             let a = parse(rest[1..].iter().cloned());
             let (mut per, _, _) = load_models(&a);
             eval::lagscan(&mut per, &dir, &load_robot());
-        }
-        "depthcmp" => {
-            let rest: Vec<String> = it.collect();
-            let dir = home(&rest[0]);
-            let a = parse(rest[1..].iter().cloned());
-            let (mut per, _, _) = load_models(&a);
-            let mut models = vec![];
-            for (p, k) in [("da2-base", depth::Kind::Disparity)] {
-                for g in [Some(1.0)] {
-                    models.push((format!("~/pam/models/depth/{p}.onnx"), k, g));
-                }
-            }
-            // 미리 계산한 DA3 Metric-L(다른 에이전트가 손목 사진 7,196 장에 돌린 것)
-            for g in [None, Some(0.27), Some(1.0)] {
-                models.push(("~/skillarm/vla/data/osd_real/teach/da3.dl".to_string(), depth::Kind::Depth, g));
-            }
-            if std::env::var("DEPTHCMP_PLANE_ONLY").is_ok() {
-                models.clear();
-            }
-            if std::env::var("DEPTHCMP_DA2_ONLY").is_ok() {
-                models.truncate(1);
-            }
-            eval::depthcmp(&mut per, &dir, &load_robot(), &models, a.lag);
-        }
-        "robotbox" => {
-            // 확인용: pam robotbox <ticks 6 개, 쉼표> → MJCF 메쉬 경계 상자 mm(뷰어 Box3 와 견줌)
-            let t: Vec<f64> = it.next().expect("ticks").split(',').map(|x| x.parse().unwrap()).collect();
-            let robot = load_robot();
-            let q = kin::ticks_to_rad(&t);
-            let (lo, hi) = robot.mesh_bbox(&home("~/skillarm/models/so101/assets"), &q).unwrap();
-            let mm = |v: kin::V3| v.map(|x| (x * 1000.0).round());
-            println!("min {:?} max {:?} size {:?}", mm(lo), mm(hi), mm(kin::sub(hi, lo)));
         }
         "robot-assets" => {
             // sgview 로봇 모델(robot.json + GLB)을 MJCF 에서: pam robot-assets viewer/sgview/assets/robot
@@ -507,15 +456,11 @@ fn run(a: Args, sh: Arc<Shared>) {
     if let Some(s) = &a.serve {
         // 원본 sgview 서버: 기억 폴더의 view.json(pam 이 원본 형식으로 씀)을 3D 로 보이고 글 검색, + 더한 끝점(질의 · 손목 카메라 · 팔)
         let (bind, port) = s.rsplit_once(':').expect("--serve 주소:포트");
-        let extra = srv::extra(server_handler(app.clone(), live.clone(), text.clone(), qv.clone(), a.lag, sh.sam3.clone()));
+        let extra = srv::extra(server_handler(app.clone(), live.clone(), text.clone(), qv.clone(), a.lag, Some(sh.sam3.clone())));
         let c = sgview::Config {
             dir: Some(a.mem.to_string_lossy().into_owned()),
             port: port.parse().unwrap(),
             bind: bind.to_string(),
-            // 글 검색(/api/search)은 아래 더한 끝점이 PE-Core 로 답함(sgview 자체 인코더는 쓰지 않음)
-            search_model: None,
-            vocab: None,
-            encode_vocab: None,
         };
         std::thread::Builder::new().name("sgview".into()).spawn(move || sgview::serve_with(c, Some(extra))).unwrap();
     }

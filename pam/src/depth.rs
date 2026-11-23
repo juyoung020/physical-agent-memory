@@ -76,73 +76,33 @@ pub struct Mono {
     pub worker: Option<Da3MvWorker>,
     /// 미리 계산한 깊이 파일(있으면 모델 대신)
     pub file: Option<Da3File>,
-    sess: Option<ort::session::Session>,
     pub kind: Kind,
     pub name: String,
     /// 비 보정 지수: Some(γ) 면 깊이 = FK 책상 평면 깊이 × (모델 깊이 / 모델 자체 책상 평면 깊이)^γ (책상 화소는 FK 그대로)
     pub gamma: Option<f64>,
-    mw: usize,
-    mh: usize,
-    buf: Vec<f32>,
 }
 
 impl Mono {
     /// 실시간 여러 시점 깊이(DA3 any-view, K 장): 책상 선형 맞춤(gamma None)
     pub fn da3mv(dir: &Path, k: usize) -> Result<Mono, String> {
         let mv = Da3MvLive::open(dir, k, 2048)?;
-        Ok(Mono { mv: Some(mv), pose: None, last_fit: None, worker: None, file: None, sess: None, kind: Kind::Depth, gamma: None, name: format!("da3mv K={k}"), mw: 0, mh: 0, buf: vec![] })
+        Ok(Mono { mv: Some(mv), pose: None, last_fit: None, worker: None, file: None, kind: Kind::Depth, gamma: None, name: format!("da3mv K={k}") })
     }
     /// 실시간 여러 시점 깊이(비동기 일꾼, K 장)
     pub fn da3mv_async(dir: &Path, k: usize) -> Result<Mono, String> {
         let w = Da3MvWorker::start(dir, k)?;
-        Ok(Mono { mv: None, pose: None, last_fit: None, worker: Some(w), file: None, sess: None, kind: Kind::Depth, gamma: None, name: format!("da3mv K={k} (async)"), mw: 0, mh: 0, buf: vec![] })
+        Ok(Mono { mv: None, pose: None, last_fit: None, worker: Some(w), file: None, kind: Kind::Depth, gamma: None, name: format!("da3mv K={k} (async)") })
     }
-    pub fn new(path: &Path, kind: Kind, threads: usize) -> Result<Mono, String> {
-        if path.extension().is_some_and(|e| e == "dl") {
-            return Ok(Mono { mv: None, pose: None, last_fit: None, worker: None, file: Some(Da3File::open(path)?), sess: None, kind: Kind::Depth, gamma: Some(1.0), name: "da3-metric-large(file)".into(), mw: 0, mh: 0, buf: vec![] });
-        }
-        Ok(Mono {
-            mv: None,
-            pose: None,
-            last_fit: None,
-            worker: None,
-            file: None,
-            sess: Some(vision::session(path, threads)?),
-            kind,
-            gamma: None,
-            name: path.file_stem().unwrap().to_string_lossy().into_owned(),
-            mw: 518,
-            // PAM_DEPTH_SQUARE=1: 정사각으로 늘려 넣기(웹캠 시절 ondevice 768² 와 같은 생각)
-            mh: if std::env::var("PAM_DEPTH_SQUARE").is_ok() { 518 } else { 392 },
-            buf: vec![],
-        })
+    /// 미리 계산한 DA3 깊이 파일(`.dl`, 재생 검증용)
+    pub fn file(path: &Path) -> Result<Mono, String> {
+        Ok(Mono { mv: None, pose: None, last_fit: None, worker: None, file: Some(Da3File::open(path)?), kind: Kind::Depth, gamma: Some(1.0), name: "da3-metric-large(file)".into() })
     }
-    /// RGB w×h → 모델 출력(mw' × mh' 격자, 값 그대로)과 그 크기
+    /// RGB w×h → 모델 출력(격자, 값 그대로)과 그 크기: 실시간 DA3(동기)만
     pub fn run(&mut self, rgb: &[u8], w: usize, h: usize) -> Result<(Vec<f32>, usize, usize), String> {
-        if let (Some(mv), Some((cam, intr))) = (self.mv.as_mut(), self.pose) {
-            return mv.run(rgb, w, h, &cam, &intr);
+        match (self.mv.as_mut(), self.pose) {
+            (Some(mv), Some((cam, intr))) => mv.run(rgb, w, h, &cam, &intr),
+            _ => Err("depth: no live DA3 model".into()),
         }
-        let (mw, mh) = (self.mw, self.mh);
-        self.buf.resize(3 * mw * mh, 0.0);
-        let (mean, std) = ([0.485f32, 0.456, 0.406], [0.229f32, 0.224, 0.225]);
-        for y in 0..mh {
-            let sy = ((y as f32 + 0.5) * h as f32 / mh as f32) as usize;
-            for x in 0..mw {
-                let sx = ((x as f32 + 0.5) * w as f32 / mw as f32) as usize;
-                for c in 0..3 {
-                    let v = rgb[(sy.min(h - 1) * w + sx.min(w - 1)) * 3 + c] as f32;
-                    self.buf[c * mw * mh + y * mw + x] = match self.kind {
-                        Kind::Disparity => (v / 255.0 - mean[c]) / std[c],
-                        Kind::Depth => v, // Metric3D ONNX 는 0..255 를 받아 안에서 정규화
-                    };
-                }
-            }
-        }
-        let t = ort::value::TensorRef::from_array_view(([1usize, 3, mh, mw], &self.buf[..])).map_err(|e| e.to_string())?;
-        let out = self.sess.as_mut().ok_or("no session")?.run(ort::inputs![t]).map_err(|e| e.to_string())?;
-        let (s, v) = out["predicted_depth"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
-        let (oh, ow) = (s[s.len() - 2] as usize, s[s.len() - 1] as usize);
-        Ok((v.to_vec(), ow, oh))
     }
 }
 

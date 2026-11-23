@@ -6,13 +6,13 @@
 
 ## 언어
 - 코드는 Rust · C++ · CUDA 만. 파이프라인 · 도구 · 모델 내보내기 모두 이 언어로 쓰고, 저장소에 파이썬 파일을 두지 않는다.
-- 모델은 safetensors 를 C++/CUDA(또는 Rust)에서 직접 읽어 TensorRT 네트워크 정의 API 나 직접 짠 CUDA 커널로 돌린다(선례: `~/ObjectSAM/depth` 의 DA3, `~/ObjectSAM` CropFormer teacher).
+- 모델은 safetensors 를 C++/CUDA(또는 Rust)에서 직접 읽어 직접 짠 CUDA 커널로 돌린다(TensorRT · cuBLAS · ONNX Runtime 없이)(pam-infer: `infer/core` + 모델 폴더).
 - 수치 일치 확인에 참고 실행이 꼭 필요하면 저장소 밖에서 한 번 쓰고 지운다.
 
 ## 팔 · 카메라 · GPU
 - 7755(서보) · 7756(카메라)에는 읽기만: `{"cmd":"state"}` 와 `frame`. 코드에 움직임 · 서보 · 토크 명령을 만들 길이 없게 둔다(`source::StateReader`).
 - 실물 팔을 움직이는 검증은 사용자 확인을 받은 뒤에.
-- GPU 는 다른 학습과 함께 쓴다. 돌리기 전에 `nvidia-smi` 를 보고, 추론은 작게(배치 8, 세션 메모리 한도 `SKMEM_GPU_MEM_MB`). 프로세스는 자기 것만 PID 로 끈다.
+- GPU 는 다른 학습과 함께 쓴다. 돌리기 전에 `nvidia-smi` 를 보고, 추론은 작게(배치 8, 프로세스 메모리 풀 상한 `PAM_GPU_MEM_MB`). 프로세스는 자기 것만 PID 로 끈다.
 - 8090 포트는 카메라 뷰어 몫이다. 이 프로젝트 뷰어는 8092(테일스케일 `100.127.251.5`).
 
 ## 디스크

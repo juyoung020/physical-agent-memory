@@ -11,7 +11,6 @@ slam = { path = "../slam" }
 nalgebra = "0.33"
 kin = { package = "pam-kin", path = "../kin" }
 vision = { package = "pam-vision", path = "../vision" }
-ort = { workspace = true }
 memory = { package = "pam-memory", path = "../memory" }
 common = { package = "pam-common", path = "../common" }
 sgview = { package = "pam-sgview", path = "../viewer/sgview" }
@@ -19,7 +18,3 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 image = { workspace = true }
 libc = "0.2"
-
-[features]
-default = ["cuda"]
-cuda = ["vision/cuda"]

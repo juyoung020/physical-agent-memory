@@ -37,15 +37,15 @@ Input is one Logitech C270 on the wrist plus joint states; everything runs on on
 cargo build --release                       # target/release/pam (builds infer/ via CMake, CUDA 12.8, sm_120)
 
 # live, read-only (7755 joint state · 7756 frames) + viewer and query API
-target/release/pam run --live --ep cuda --mem ~/pam/memory_store/desk --serve 100.127.251.5:8092
+target/release/pam run --live --depth da3mv --mem ~/pam/memory_store/desk --serve 100.127.251.5:8092
 
 # replay recordings in time order (validation, or --realtime for a demo)
-target/release/pam run --ep cuda --replay ~/skillarm/vla/data/real_depth/sweep_1123 \
+target/release/pam run --replay ~/skillarm/vla/data/real_depth/sweep_1123 \
     --replay ~/skillarm/vla/data/real_demo/eraser_1123 --mem data/m --eval data/eval.json
 
 # live 8092 and a replay demo on 8093 in one process (one set of models on the GPU)
-target/release/pam run --live --ep cuda --mem ~/pam/memory_store/desk --serve 100.127.251.5:8092 \
-    --and --ep cuda --realtime --repeat 50 --replay <recording> --mem data/demo_mem --serve 100.127.251.5:8093
+target/release/pam run --live --depth da3mv --mem ~/pam/memory_store/desk --serve 100.127.251.5:8092 \
+    --and --depth da3file --realtime --repeat 50 --replay <recording> --mem data/demo_mem --serve 100.127.251.5:8093
 
 curl -s 'http://100.127.251.5:8092/api/query?q=eraser&k=3'
 ```

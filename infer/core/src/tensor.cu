@@ -16,6 +16,7 @@ static std::atomic<size_t> g_used{0};
 static std::atomic<size_t> g_limit{size_t(4) << 30};
 
 void set_memory_limit(size_t b) { g_limit = b; }
+size_t memory_limit() { return g_limit; }
 size_t memory_in_use() { return g_used; }
 
 std::string Shape::str() const {

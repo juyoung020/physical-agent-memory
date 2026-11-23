@@ -67,6 +67,7 @@ class Tensor {
 
 // 프로세스 GPU 메모리 풀 상한(바이트). 기본 4 GB. 넘으면 Tensor::empty 가 Error
 void set_memory_limit(size_t bytes);
+size_t memory_limit();  // 지금 상한(바이트)
 size_t memory_in_use();
 // 시작할 때 풀을 미리 채움(이후 cudaMallocAsync 는 OS 할당 없이 풀에서). 풀은 해제 문턱을 무한으로 둬 돌려주지 않음
 void reserve(size_t bytes, Stream&);

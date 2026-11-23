@@ -24,7 +24,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - pam-infer: an in-house C++/CUDA inference library (tensor-core GEMM, flash attention, fused kernels, CUDA graphs, device-resident frames).
 - PE-Core L14-336 image/text embeddings (pam-infer) for naming and text search.
 - DINOv3 ViT-B/16 features (pam-infer) for re-identification.
-- SAM 3 segmentation (pam-infer `sam3`) on keyframes (≤ 4 Hz) in an async worker; the object stage runs on each keyframe with its own pose and time, frames in between update only the map. Eight fixed text prompts (`vocab/sam3_prompts.txt`) plus up to four from queries (`/api/prompts`); duplicate masks across prompts are merged by mask IoU. `--seg objectsam` keeps the old path for comparison until it is removed.
+- SAM 3 segmentation (pam-infer `sam3`) on keyframes (≤ 4 Hz) in an async worker; the object stage runs on each keyframe with its own pose and time, frames in between update only the map. Eight fixed text prompts (`vocab/sam3_prompts.txt`) plus up to four from queries (`/api/prompts`); duplicate masks across prompts are merged by mask IoU.
 - Object meshes from SAM 3D Objects for every confirmed object (async, ≤ 2000 faces): stored in memory with measured/estimated faces, drawn in the viewer (measured opaque, estimated translucent), grasp candidates from the mesh surface.
 - Gripper-relative grasps: `/api/grasp` and the shared-memory stream `/dev/shm/pam_grasp` (`include/pam_grasp.h`), measured in the wrist camera when the object is visible, from memory otherwise.
 - SAM 3 prompt names vote for object names; Korean queries in the validation go through the same alias translation as the API.
@@ -40,3 +40,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Viewer draws the desk map as lit, normal-oriented surfel discs with a desk edge and a 1 / 10 cm ruler; object labels show only confident objects and stay off on phones until tapped.
 - DA3 file depth keeps object heights (FK plane × ratio, γ = 1).
 - **Breaking:** embeddings are PE-Core (1024-d) instead of SigLIP2 (768-d); stored memories need a rebuild.
+
+### Removed
+- **Breaking:** ObjectSAM segmentation, the SigLIP2 viewer text encoder, Depth Anything V2 depth and the ONNX Runtime dependency; `--seg`, `--conf` and `pam depthcmp` are gone and `--ep` / `--threads` are ignored.
+

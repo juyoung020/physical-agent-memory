@@ -6,10 +6,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=${OUT:-data/validate}
-EP=${EP:-cuda}
 D=~/skillarm/vla/data
 B=target/release/pam
 rm -rf "$OUT"; mkdir -p "$OUT"
-$B run --ep $EP --replay $D/real_depth/sweep_1123 --replay $D/real_demo/eraser_1123 --eps 0-21 --mem $OUT/mAB --eval $OUT/A.json 2> $OUT/A.log
-$B run --ep $EP --replay $D/real_demo/eraser_1123 --replay $D/real_depth/sweep_1123b --eps 22-43 --time-offset 86400 --mem $OUT/mAB --eval $OUT/B.json 2> $OUT/B.log
-$B run --ep $EP --replay $D/real_depth/sweep_1123 --replay $D/real_demo/eraser_1123 --replay $D/real_depth/sweep_1123b --mem $OUT/mC --eval $OUT/C.json 2> $OUT/C.log
+$B run --replay $D/real_depth/sweep_1123 --replay $D/real_demo/eraser_1123 --eps 0-21 --mem $OUT/mAB --eval $OUT/A.json 2> $OUT/A.log
+$B run --replay $D/real_demo/eraser_1123 --replay $D/real_depth/sweep_1123b --eps 22-43 --time-offset 86400 --mem $OUT/mAB --eval $OUT/B.json 2> $OUT/B.log
+$B run --replay $D/real_depth/sweep_1123 --replay $D/real_demo/eraser_1123 --replay $D/real_depth/sweep_1123b --mem $OUT/mC --eval $OUT/C.json 2> $OUT/C.log

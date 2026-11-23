@@ -27,8 +27,6 @@ mod delta;
 pub mod live;
 pub mod memfs;
 mod search;
-#[cfg(feature = "search")]
-mod textnet;
 mod walls;
 
 use std::collections::HashMap;
@@ -147,11 +145,6 @@ struct State {
     streams: Mutex<Vec<StreamClient>>,    // open /stream pages (one thread pushes to all of them)
     parts: Mutex<Option<Arc<delta::Parts>>>, // the current view split into objects + head (once per version, shared by every /bstream page)
     octidx: Mutex<Option<Arc<delta::OctIdx>>>, // octree node list of the current view (read once per version)
-    // --search-model (dir, --vocab): the encoder and tokenizer are loaded on the first search, so a viewer nobody searches holds neither
-    #[cfg(feature = "search")]
-    text_src: Option<(String, Option<String>)>,
-    #[cfg(feature = "search")]
-    text_enc: std::sync::OnceLock<Option<search::TextEnc>>,
 }
 
 /// An open /stream page and the versions it was last sent
@@ -680,11 +673,7 @@ fn handle_one(s: &mut TcpStream, st: &Arc<State>, line: &str) {
         "/api/search" => {
             let Some(v) = load_view(&st) else { return respond(&mut s, 200, "application/json", "", b"{\"waiting\":true}") };
             let Some(view) = v.doc() else { return respond(&mut s, 500, "text/plain", "", b"view.json") };
-            #[cfg(feature = "search")]
-            let te = st.text_enc.get_or_init(|| st.text_src.as_ref().and_then(|(m, vocab)| search::load_encoder(m, vocab.as_deref())));
-            #[cfg(feature = "search")]
-            let enc = |t: &str| te.as_ref().and_then(|e| e.encode(t).map_err(|e| eprintln!("search: {e}")).ok());
-            #[cfg(not(feature = "search"))]
+            // 이름 글자 맞추기만(글 벡터 검색은 PAM 이 더한 끝점에서 PE-Core 로 답함)
             let enc = |_: &str| None;
             let k = q.get("k").and_then(|v| v.parse().ok()).unwrap_or(20);
             let min = q.get("min").and_then(|v| v.parse().ok()).unwrap_or(0.2);
@@ -948,13 +937,10 @@ pub struct Config {
     pub dir: Option<String>,
     pub port: u16,
     pub bind: String,
-    pub search_model: Option<String>,
-    pub vocab: Option<String>,
-    pub encode_vocab: Option<(String, String)>,
 }
 
 impl Config {
-    /// 뷰어 인자(프로그램 이름 뺀 것): `<기억 폴더> [--port 8080] [--bind 0.0.0.0] [--search-model <dir>] [--vocab <파일>]`
+    /// 뷰어 인자(프로그램 이름 뺀 것): `<기억 폴더> [--port 8080] [--bind 0.0.0.0] `
     pub fn parse(args: Vec<String>) -> Config {
         let mut c = Config { port: 8080, bind: "0.0.0.0".into(), ..Default::default() };
         let mut it = args.into_iter();
@@ -962,9 +948,6 @@ impl Config {
             match a.as_str() {
                 "--port" => c.port = it.next().and_then(|v| v.parse().ok()).unwrap_or(c.port),
                 "--bind" => c.bind = it.next().unwrap_or(c.bind),
-                "--search-model" => c.search_model = it.next(),
-                "--vocab" => c.vocab = it.next(),
-                "--encode-vocab" => c.encode_vocab = it.next().zip(it.next()),
                 _ => c.dir = Some(a),
             }
         }
@@ -987,46 +970,20 @@ pub fn serve(c: Config) {
 
 /// PAM: 서버마다 다른 더한 끝점으로(한 프로세스가 8092 · 8093 을 함께)
 pub fn serve_with(c: Config, extra: Option<Extra>) {
-    let Config { dir, port, bind, search_model, vocab, encode_vocab } = c;
-    #[cfg(not(feature = "search"))]
-    let _ = &vocab;
-    // word vectors for a name list, made once (on a PC): sgview --search-model <dir> --encode-vocab <names.txt> <out>
-    if let Some((list, out)) = &encode_vocab {
-        #[cfg(feature = "search")]
-        match search_model.as_deref().ok_or("--encode-vocab needs --search-model <dir>".to_string()).and_then(|m| search::encode_vocab(Path::new(m), Path::new(list), Path::new(out))) {
-            Ok(n) => return eprintln!("{n} names → {out}"),
-            Err(e) => {
-                eprintln!("encode-vocab: {e}");
-                std::process::exit(1);
-            }
-        }
-        #[cfg(not(feature = "search"))]
-        {
-            eprintln!("encode-vocab {list} {out}: built without the search feature");
-            std::process::exit(1);
-        }
-    }
+    let Config { dir, port, bind } = c;
     let dir = match dir {
         Some(d) => PathBuf::from(d),
         None => {
-            eprintln!("usage: sgview <memory_dir> [--port 8080] [--bind 0.0.0.0] [--search-model <dir>] [--vocab <word vectors>]");
+            eprintln!("usage: sgview <memory_dir> [--port 8080] [--bind 0.0.0.0]");
             std::process::exit(2);
         }
     };
     let st = Arc::new(State { dir, extra, walls: Mutex::new(None), view: Mutex::new(None), maps: Mutex::new(MapHist { vers: Vec::new() }), streams: Mutex::new(Vec::new()),
-        parts: Mutex::new(None), octidx: Mutex::new(None),
-        #[cfg(feature = "search")]
-        text_src: search_model.clone().map(|m| (m, vocab.clone())),
-        #[cfg(feature = "search")]
-        text_enc: std::sync::OnceLock::new() });
+        parts: Mutex::new(None), octidx: Mutex::new(None) });
     let l = TcpListener::bind((bind.as_str(), port)).unwrap_or_else(|e| {
         eprintln!("cannot listen on {}:{}: {}", bind, port, e);
         std::process::exit(1);
     });
-    #[cfg(not(feature = "search"))]
-    if search_model.is_some() {
-        eprintln!("search: built without the search feature — searching by name only");
-    }
     eprintln!("sgview: http://localhost:{}  (memory dir {})", port, st.dir.display());
     {
         let st2 = st.clone();

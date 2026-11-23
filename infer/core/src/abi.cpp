@@ -1,4 +1,5 @@
 // C ABI: kind → 등록된 모델. 예외는 경계에서 잡아 문자열로
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -53,7 +54,8 @@ pam_model* pam_open(const char* kind, const char* dir, const pam_opts* o, char* 
   try {
     auto it = pam::reg().find(kind);
     PAM_CHECK(it != pam::reg().end(), "unknown model kind %s (not linked?)", kind);
-    if (op.mem_limit_mb) pam::set_memory_limit(op.mem_limit_mb << 20);
+    // 프로세스 풀 상한은 줄이지 않음: 모델 여럿이 한 프로세스에 있을 때 뒤에 연 모델의 작은 값이 앞 모델들을 막지 않게(가장 큰 값)
+    if (op.mem_limit_mb) pam::set_memory_limit(std::max(pam::memory_limit(), size_t(op.mem_limit_mb) << 20));
     PAM_CUDA(cudaSetDevice(op.device));
     auto* m = new pam_model;
     m->m = it->second(dir, op);

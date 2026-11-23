@@ -173,7 +173,7 @@ void pam_free_mesh(pam_mesh*);
 
 ## 8. 규칙
 
-- v2.5(2026-11-24): `pam_depth_config`(스트리밍 깊이의 새 키프레임 기준 · 시점 고르기) 와 `Model::depth_config` 추가.
+- v2.5(2026-11-24): 프로세스 풀 상한은 `pam_open` 마다 가장 큰 값으로(줄이지 않음), `memory_limit()`. `pam_depth_config`(스트리밍 깊이의 새 키프레임 기준 · 시점 고르기) 와 `Model::depth_config` 추가.
 - v2.4(2026-11-24): `pam_depth_step` · `pam_depth_step_frame` · `pam_depth_reset`(스트리밍 깊이) 와 `Model::depth_step` · `depth_step_frame` · `depth_reset` 추가.
 - v2.3(2026-11-24): `pam_object_mesh` 에 깊이(`depth`, 미터) 인자, `pam_mesh.face_label`(관측/추정 면) 추가. `Model::object_mesh` 도 같게.
 - v1.1(2026-11-24): `pam_object_mesh` · `pam_free_mesh` · `Model::object_mesh` 추가(sam3d).
