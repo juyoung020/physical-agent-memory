@@ -116,11 +116,17 @@ const BLK: i32 = 32;
 fn blk_of(k: Key) -> Key {
     (k.0.div_euclid(BLK), k.1.div_euclid(BLK), k.2.div_euclid(BLK))
 }
+fn key_lod(p: kin::V3, z: f64) -> Key {
+    let r: i32 = if z < 0.35 { 1 } else if z < 0.6 { 2 } else if z < 1.0 { 4 } else { 8 };
+    let k = key(p);
+    (k.0.div_euclid(r) * r, k.1.div_euclid(r) * r, k.2.div_euclid(r) * r)
+}
 fn key(p: kin::V3) -> Key {
     ((p[0] / CELL).floor() as i32, (p[1] / CELL).floor() as i32, (p[2] / CELL).floor() as i32)
 }
+/// 지도 범위: 고정 상자 없음(지도가 관측만큼 자람). 책상 아래 6 mm 넘는 점만 물리적으로 불가능해 뺌
 fn in_box(p: kin::V3) -> bool {
-    (-0.4..1.2).contains(&p[0]) && (-0.9..0.9).contains(&p[1]) && (kin::DESK_Z - 0.006..kin::DESK_Z + 0.6).contains(&p[2])
+    p[2] >= kin::DESK_Z - 0.006 && p.iter().all(|x| x.is_finite())
 }
 
 #[derive(Default)]
@@ -209,6 +215,17 @@ impl HeightMap {
                     Some(zz) => zz[v * w + u] as f64,
                     None => pl.map(|x| x.1).unwrap_or(0.0),
                 };
+                // 거리: 깊이 신뢰도가 있으면 그것으로(낮으면 버림, 고정 상한은 3 m 까지), 없으면 RANGE
+                let cf = f.conf.map(|c| c[v * w + u]);
+                let far = if cf.is_some() { 3.0 } else { RANGE.1 };
+                if cf.is_some_and(|c| c < 0.15 + 0.25 * (z as f32 - 0.5).max(0.0)) {
+                    st.drop_range += 1;
+                    continue;
+                }
+                if !(RANGE.0..far).contains(&z) {
+                    st.drop_range += 1;
+                    continue;
+                }
                 if !(RANGE.0..RANGE.1).contains(&z) {
                     st.drop_range += 1;
                     continue;
@@ -435,7 +452,9 @@ impl HeightMap {
                 let sat = raw.iter().any(|x| *x >= 250.0);
                 // 색은 화소 그대로(원본처럼), 노출 이득은 측정만
                 let col = raw;
-                let k = key(a.p);
+                // 칸 크기는 거리 비례(원본 ondevice 의 LOD 저장처럼): 0.35 m 안 1 mm, 0.6 m 안 2 mm, 1 m 안 4 mm, 그 너머 8 mm —
+                // 먼 단안 깊이 잡음이 고운 칸을 끝없이 만들지 않게. 키는 고운 칸 단위로 굵은 격자에 맞춤
+                let k = key_lod(a.p, a.z as f64);
                 if !self.cells.contains_key(&k) {
                     self.blk.entry(blk_of(k)).or_default().push(k);
                 }
