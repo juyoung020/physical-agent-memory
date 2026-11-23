@@ -355,7 +355,11 @@ pub struct Da3MvLive {
 }
 impl Da3MvLive {
     pub fn open(dir: &Path, k: usize, mem_mb: usize) -> Result<Da3MvLive, String> {
-        let m = pam_infer::Model::open("da3mv", &dir.to_string_lossy(), mem_mb, &crate::home("~/pam/models/.cache").to_string_lossy())?;
+        let mut m = pam_infer::Model::open("da3mv", &dir.to_string_lossy(), mem_mb, &crate::home("~/pam/models/.cache").to_string_lossy())?;
+        // 시점 고르기 최소 기선(PAM_DA3MV_BASE m, 기본 엔진값 0.01) · 새 키프레임 2 cm · 8°
+        if let Some(b) = std::env::var("PAM_DA3MV_BASE").ok().and_then(|s| s.parse::<f32>().ok()) {
+            m.depth_config(&pam_infer::DepthStreamOpts { kf_min_dist: 0.02, kf_min_angle_deg: 8.0, min_baseline: b, max_dist: 0.25, max_angle_deg: 40.0 })?;
+        }
         Ok(Da3MvLive { m, k: k.clamp(1, 8), last_ms: 0.0, conf: vec![] })
     }
     fn k9(i: &kin::Intr) -> [f32; 9] {
