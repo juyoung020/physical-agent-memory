@@ -348,6 +348,16 @@ pub fn main(args: &[String]) {
             let sh = shots(&robot, &recs, kin::CAM_LAG_S, 1);
             println!("{}", stereounit(&sh));
         }
+        Some("px2desk") => {
+            // mapeval px2desk <관절 5 rad, 쉼표> <u> <v> <높이 mm>: 화소 광선 ∩ 책상 위 높이 평면(mm)
+            let q5: Vec<f64> = args[1].split(',').map(|x| x.parse().unwrap()).collect();
+            let q = [q5[0], q5[1], q5[2], q5[3], q5[4], 0.0];
+            let (u, v, hmm): (f64, f64, f64) = (args[2].parse().unwrap(), args[3].parse().unwrap(), args[4].parse().unwrap());
+            let cam = robot.camera(&q);
+            let intr = robot.intrinsics(640, 480);
+            let p = kin::DepthSource::point(&kin::DeskPlane { desk_z: kin::DESK_Z }, &cam, &intr, u, v, hmm / 1000.0);
+            println!("{:?}", p.map(|p| p.map(|x| (x * 10000.0).round() / 10.0)));
+        }
         Some("trials") => {
             // mapeval trials <trials.jsonl…>: 실팔 잡기 기록의 자리 오차(두 턱 가운데 기준)
             let files: Vec<_> = args[1..].iter().map(|p| crate::home(p)).collect();
