@@ -173,6 +173,17 @@ fn main() {
                 println!("clearance {:.1} mm to {:?}, reach {:?}", cl * 1000.0, bl, r);
             });
         }
+        // 진단: 도구 하나를 JSON 입력으로 바로(로컬, 모델 없이)
+        "tool" => {
+            let w = open_world(&a, &a.mem);
+            let ag = Agent::new(&a.agent_dir, &home("~/pam/vocab"), w).unwrap_or_else(|e| panic!("{e}"));
+            let l = ag.files.get().unwrap();
+            let mut s = Session::new("tool");
+            let mut fx = agent::tools::Effects::default();
+            let input: Value = serde_json::from_str(&a.text[1]).unwrap();
+            let r = agent::tools::exec(&a.text[0], &input, &mut s, ag.world.as_ref(), &l, &mut fx);
+            println!("{}", serde_json::to_string_pretty(&r.unwrap_or_else(|e| json!({"error": e}))).unwrap());
+        }
         "eval" => eval(&a),
         // 진단: 위에서 집기 IK 가 닿는 곳(책상 높이 격자)
         "reach" => {
@@ -233,6 +244,8 @@ struct Case {
     /// [물체, ux, uy]: 처음 자리에서 (ux, uy) 쪽으로 5 mm 넘게 옮겨져야 함
     #[serde(default)]
     expect_dir: Vec<[f64; 3]>,
+    /// [ux, uy]: 옮긴 주 물체(첫 옮기기 · 집기 카드의 물체)가 처음 자리에서 그 쪽으로 5 mm 넘게(물체 번호를 모를 때)
+    expect_dir_main: Option<[f64; 2]>,
     /// LLM 판정 기준(있으면)
     judge: Option<String>,
 }
@@ -331,6 +344,21 @@ fn score(c: &Case, r: &agent::TurnReport, pos: &dyn Fn(u32) -> Option<[f64; 2]>,
             _ => {
                 ans_ok = false;
                 why.push(format!("O{id} not moved"));
+            }
+        }
+    }
+    if let Some(u) = c.expect_dir_main {
+        // 주 물체 = 마지막으로 옮긴(놓은) 물체: 막는 물체를 먼저 치운 경우에도 명령의 물체가 마지막
+        let main = r.plans.iter().rev().find(|p| p["kind"] == "move").or_else(|| r.plans.iter().rev().find(|p| p["kind"] == "pick")).and_then(|p| p["object_ids"][0].as_u64()).map(|x| x as u32);
+        match main.and_then(|id| Some((id, pos(id)?, pos0(id)?))) {
+            Some((_, p, q)) if (p[0] - q[0]) * u[0] + (p[1] - q[1]) * u[1] >= 0.005 => {}
+            Some((id, p, q)) => {
+                ans_ok = false;
+                why.push(format!("main O{id} moved ({:.1}, {:.1}) cm, not toward ({}, {})", (p[0] - q[0]) * 100.0, (p[1] - q[1]) * 100.0, u[0], u[1]));
+            }
+            None => {
+                ans_ok = false;
+                why.push("no moved main object".into());
             }
         }
     }

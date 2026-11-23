@@ -487,12 +487,18 @@ pub(crate) fn plan_move(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, f
                 let d = crate::prim::dir_of(a).ok_or("shift needs direction")?;
                 let p0 = plan::pos_now(o).unwrap_or([o.pos[0], o.pos[1]]);
                 let (smin, spref, smax) = match arg_f(a, "dist_mm") {
-                    Some(x) => (if x <= 30.0 { 0.005 } else { x / 1000.0 * 0.6 }, x / 1000.0, x / 1000.0 + l.cfg.moves.search_cm / 100.0),
+                    Some(x) => (if x <= 30.0 { (x / 2000.0).max(0.005) } else { x / 1000.0 * 0.6 }, x / 1000.0, x / 1000.0 + l.cfg.moves.search_cm / 100.0),
                     None => (0.01, 0.03, 0.05),
                 };
                 let sp = plan::shift_spot(m, o, p0, d, smin, spref, smax, clear, &reach_ok);
                 let req = [p0[0] + d[0] * spref, p0[1] + d[1] * spref];
-                (sp, vec![], json!({"requested_cm": [cm(req[0]), cm(req[1])], "direction": [d[0], d[1]]}))
+                let mut info = json!({"requested_cm": [cm(req[0]), cm(req[1])], "direction": [d[0], d[1]]});
+                if sp.is_none() {
+                    let (cl, bl) = plan::clearance(m, o, req);
+                    info["blocked_by"] = json!(bl);
+                    info["clearance_mm"] = json!(mm(cl.min(1.0)));
+                }
+                (sp, vec![], info)
             } else if rel == "at_point" {
                 let (Some(x), Some(y)) = (arg_f(a, "x_cm"), arg_f(a, "y_cm")) else { return Err("at_point needs x_cm and y_cm".into()) };
                 let c = [x / 100.0, y / 100.0];

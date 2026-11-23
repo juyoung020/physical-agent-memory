@@ -10,6 +10,7 @@ staged = "~/pam/data/agent_eval/mem_staged"
 bare = "~/pam/data/agent_eval/mem_bare"
 desk = "~/pam/data/agent_eval/mem_desk"
 demo = "~/pam/data/agent_eval/mem_demo"
+live = "~/pam/data/agent_eval/mem_live"
 
 # ---------------------------------------------------------------- 조회
 [[case]]
@@ -399,6 +400,7 @@ expect_tools = ["plan_move"]
 expect_plan = "move"
 expect_feasible = true
 expect_ids = [35]
+expect_dir_main = [0.0, -1.0]
 
 [[case]]
 id = "mvv-near-robot-ko"
@@ -409,6 +411,7 @@ expect_tools = ["plan_move"]
 expect_plan = "move"
 expect_feasible = true
 expect_ids = [35]
+expect_dir_main = [-1.0, 0.0]
 
 [[case]]
 id = "mvv-keyboard-ko"
@@ -426,6 +429,7 @@ expect_tools = ["plan_move"]
 expect_plan = "move"
 expect_feasible = true
 expect_ids = [35]
+expect_dir_main = [0.0, 1.0]
 
 [[case]]
 id = "mvv-center-ko"
@@ -456,6 +460,7 @@ expect_tools = ["plan_move"]
 expect_plan = "move"
 expect_feasible = true
 expect_ids = [35]
+expect_dir_main = [0.0, 1.0]
 
 # ---------------------------------------------------------------- 실행 과제(기본 동작, 시뮬): 끝 장면으로 채점
 [[case]]
@@ -582,3 +587,28 @@ kind = "vague"
 text = "put the pencil somewhere out of the way"
 expect_no_ask = true
 expect_moved = [23]
+
+# ---------------------------------------------------------------- 실시간 책상 스냅샷(붐빔): 방향을 지키는가(막는 물체 치우기)
+[[case]]
+id = "lv-up-bit-ko"
+mem = "live"
+kind = "vague"
+text = "지우개를 살짝 위쪽으로 옮겨줘"
+expect_no_ask = true
+expect_dir_main = [1.0, 0.0]
+
+[[case]]
+id = "lv-left-bit-ko"
+mem = "live"
+kind = "vague"
+text = "지우개를 왼쪽으로 조금 옮겨"
+expect_no_ask = true
+expect_dir_main = [0.0, 1.0]
+
+[[case]]
+id = "lv-down-en"
+mem = "live"
+kind = "vague"
+text = "move the eraser down a bit"
+expect_no_ask = true
+expect_dir_main = [-1.0, 0.0]

@@ -208,7 +208,15 @@ impl Ctx<'_> {
                 if s0 - s1 >= gap {
                     Res::One(objs[0]["id"].as_u64().unwrap() as u32, objs[0]["name"].as_str().unwrap_or("").into())
                 } else {
-                    Res::Many(objs.iter().filter(|o| s0 - o["match"].as_f64().unwrap_or(0.0) < gap).map(|o| (o["id"].as_u64().unwrap() as u32, o["name"].as_str().unwrap_or("").to_string(), o["match"].as_f64().unwrap_or(0.0))).collect())
+                    // 여럿: 알아서 고를 순서 — 이름이 확실한 것(? 없음) > 팔이 닿는 거리(받침에서 32 cm 안) > 일치 점수 > 로봇에 가까움
+                    let mut v: Vec<(&Value, f64)> = objs.iter().filter(|o| s0 - o["match"].as_f64().unwrap_or(0.0) < gap).map(|o| (o, o["match"].as_f64().unwrap_or(0.0))).collect();
+                    let key = |o: &Value| {
+                        let unsure = o["name"].as_str().unwrap_or("").starts_with('?');
+                        let r = (o["x_cm"].as_f64().unwrap_or(0.0).powi(2) + o["y_cm"].as_f64().unwrap_or(0.0).powi(2)).sqrt();
+                        (unsure, r > 32.0, -(o["match"].as_f64().unwrap_or(0.0) * 100.0).round() as i64, (r * 10.0) as i64)
+                    };
+                    v.sort_by_key(|x| key(x.0));
+                    Res::Many(v.into_iter().map(|(o, sc)| (o["id"].as_u64().unwrap() as u32, o["name"].as_str().unwrap_or("").to_string(), sc)).collect())
                 }
             }
         })
@@ -590,7 +598,8 @@ fn continue_with(mut c: Ctx, intent: &str, id: u32, rest: &Value, ko: bool) -> O
             let r = c.run("plan_move", input);
             // 자리가 막혔으면(빈 자리 없음) 모델이 방해 물체를 밀거나 옮기는 계획을 세우게 넘김
             if r.as_ref().is_ok_and(|v| v["verdict"] == "no_place") {
-                return Outcome::Llm("blocked: no free spot in that direction".into());
+                let v = r.as_ref().unwrap();
+                return Outcome::Llm(format!("blocked: shifting O{} {} toward ({}, {}) found no free spot; blocked_by O{} at the requested point ({}, {}) cm", id, v["object"]["name"].as_str().unwrap_or(""), v["ref"]["direction"][0], v["ref"]["direction"][1], v["ref"]["blocked_by"], v["ref"]["requested_cm"][0], v["ref"]["requested_cm"][1]));
             }
             let a = match &r {
                 Ok(v) => move_answer(v, ko),

@@ -148,7 +148,7 @@ fn place_spot(m: &Memory, o: &Object, a: &Value, w: &dyn World, l: &Loaded) -> R
         let p0 = plan::pos_now(o).unwrap_or([o.pos[0], o.pos[1]]);
         let (smin, spref, smax) = match arg_f(a, "dist_mm") {
             // 작은 거리(≤ 3 cm, "살짝")는 5 mm 부터 허용, 큰 거리는 60 % 부터
-            Some(x) => (if x <= 30.0 { 0.005 } else { x / 1000.0 * 0.6 }, x / 1000.0, x / 1000.0 + l.cfg.moves.search_cm / 100.0),
+            Some(x) => (if x <= 30.0 { (x / 2000.0).max(0.005) } else { x / 1000.0 * 0.6 }, x / 1000.0, x / 1000.0 + l.cfg.moves.search_cm / 100.0),
             None => (0.01, 0.03, 0.05),
         };
         let sp = plan::shift_spot(m, o, p0, d, smin, spref, smax, clear, &reach_ok);

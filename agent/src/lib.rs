@@ -237,6 +237,10 @@ impl Agent {
             }
         } else {
             content.push(json!({"type": "text", "text": utext}));
+            // 로컬 검사가 막힘을 찾았으면 그 숫자를 함께(모델이 방향을 지킨 채 막는 물체를 치우게)
+            if rep.route_reason.starts_with("blocked") {
+                content.push(json!({"type": "text", "text": format!("[automatic local check, not from the user] {}. Keep the requested direction: clear the blocker first (push it further the same way or sideways), then move the object. Never place it against the requested direction.", rep.route_reason)}));
+            }
         }
         s.history.push(json!({"role": "user", "content": content}));
         let mut facts = verify::Facts::default();

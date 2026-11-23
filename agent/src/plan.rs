@@ -346,6 +346,10 @@ pub fn shift_spot(m: &Memory, o: &Object, p0: P2, d: P2, s_min: f64, s_pref: f64
     let mut s = s_min.max(0.005);
     while s <= s_max + 1e-9 {
         for t in [0.0, 0.01, -0.01, 0.02, -0.02, 0.03, -0.03, 0.04, -0.04, 0.05, -0.05] {
+            // 옆으로 비킨 만큼 앞으로도: 움직임이 요청 방향에서 45° 안
+            if f64::abs(t) > s + 1e-9 {
+                continue;
+            }
             let q = [p0[0] + d[0] * s + lat[0] * t, p0[1] + d[1] * s + lat[1] * t];
             cands.push(((s - s_pref).abs() + 0.7 * f64::abs(t), q));
         }
