@@ -315,6 +315,24 @@ pub fn main(args: &[String]) {
                 println!("{:?}", pitch(&pts, f(5), f(6), f(7)));
             }
         }
+        Some("gripcal") => {
+            // mapeval gripcal <out.json> <간격> <k|nok> <기록…>: 집게 윤곽 + 스테레오 보정
+            let out = crate::home(&args[1]);
+            let every: usize = args[2].parse().unwrap();
+            let with_k = args[3] == "k";
+            let recs: Vec<_> = args[4..].iter().map(|p| crate::home(p)).collect();
+            let sh = shots(&robot, &recs, kin::CAM_LAG_S, every);
+            println!("{}", gripcal(&robot, &sh, &out, with_k));
+        }
+        Some("gripcost") => {
+            // mapeval gripcost <간격> <기록…>: 지금 보정(PAM_CALIB)의 집게 윤곽 에지 거리 px
+            let every: usize = args[1].parse().unwrap();
+            let recs: Vec<_> = args[2..].iter().map(|p| crate::home(p)).collect();
+            let sh = shots(&robot, &recs, kin::CAM_LAG_S, every);
+            let sm = kin::SelfMask::new(&robot, &crate::home("~/skillarm/models/so101/assets"), &["gripper", "moving_jaw_so101_v1"], 2).unwrap();
+            let d: Vec<Vec<f32>> = sh.iter().map(|s| edge_dist(&s.rgb, s.w, s.h)).collect();
+            println!("{}", serde_json::json!({"frames": sh.len(), "grip_chamfer_px": grip_chamfer(&robot, &sm, &sh, &d)}));
+        }
         _ => panic!("mapeval mapstat <ply…> | stereo <기록…> | overlay <기록> <번호> <ply> <out.png>"),
     }
 }
@@ -615,6 +633,7 @@ pub fn rebuild(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) -> s
     // PAM_REBUILD_DA3MV=K 면 파일 대신 실시간 여러 시점 깊이(DA3-LARGE, GPU)
     let mut mv = std::env::var("PAM_REBUILD_DA3MV").ok().and_then(|s| s.parse::<usize>().ok()).map(|k| crate::depth::Da3MvLive::open(&crate::home("~/pam/models/da3/DA3-LARGE"), k, 2048).unwrap_or_else(|e| panic!("da3mv: {e}")));
     let mut mv_ms = vec![];
+    let mut last_ab: Option<(f64, f64)> = None;
     let f = std::env::var("PAM_DA3FILE").unwrap_or_else(|_| "~/skillarm/vla/data/osd_real/teach/da3.dl".into());
     let da3 = crate::depth::Da3File::open(&crate::home(&f)).unwrap();
     let excl = pipe::Excl::new(robot, &crate::home("~/skillarm/models/so101/assets"));
@@ -634,7 +653,25 @@ pub fn rebuild(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) -> s
                 continue;
             }
             let got = match mv.as_mut() {
-                None => kf_depth(robot, &da3, &excl, &it.jpg, &q),
+                None => kf_depth(robot, &da3, &excl, &it.jpg, &q).inspect(|g| {
+                    // 책상이 보이는 장면: 선형 맞춤 a · b 를 기억(책상 안 보이는 장면에 씀)
+                    if let Some((raw, ow, oh)) = da3.get(&it.jpg) {
+                        let desk = |u: usize, v: usize| !g.6.contains(u as f64, v as f64);
+                        if let Some(a) = crate::depth::align(&raw, ow, oh, crate::depth::Kind::Depth, &g.3, &g.4, &desk, None, None) {
+                            last_ab = Some(a.ab);
+                        }
+                    }
+                }).or_else(|| {
+                    // 책상이 안 보이는 장면(앞 · 옆): 마지막 a · b
+                    let ab = last_ab?;
+                    let (rgb, w, h) = pipe::decode(&std::fs::read(&it.jpg).ok()?).ok()?;
+                    let cam = robot.camera(&q);
+                    let intr = robot.intrinsics(w, h);
+                    let ex = excl.now_q(robot, &q, &intr);
+                    let (raw, ow, oh) = da3.get(&it.jpg)?;
+                    let z = crate::depth::apply_fit(&raw, ow, oh, crate::depth::Kind::Depth, w, h, ab).z;
+                    Some((rgb, w, h, cam, intr, z, ex))
+                }),
                 Some(mv) => (|| {
                     let (rgb, w, h) = pipe::decode(&std::fs::read(&it.jpg).ok()?).ok()?;
                     let cam = robot.camera(&q);
@@ -826,4 +863,143 @@ fn plane_proj(s: &Shot, h: f64, res: f64) -> (Vec<([f32; 3], [u8; 3])>, f64, f64
     }
     let _ = res;
     (pts, x0, y0)
+}
+
+/// 사진 에지 거리 지도: 회색 소벨 크기가 문턱(상위 8 %) 넘는 화소 = 에지, 두 번 훑는 3-4 거리 변환(화소 단위, 최대 30)
+fn edge_dist(rgb: &[u8], w: usize, h: usize) -> Vec<f32> {
+    let g: Vec<f32> = (0..w * h).map(|i| (rgb[i * 3] as f32 + rgb[i * 3 + 1] as f32 + rgb[i * 3 + 2] as f32) / 3.0).collect();
+    let mut mag = vec![0f32; w * h];
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let p = |dx: i64, dy: i64| g[((y as i64 + dy) as usize) * w + (x as i64 + dx) as usize];
+            let gx = p(1, -1) + 2.0 * p(1, 0) + p(1, 1) - p(-1, -1) - 2.0 * p(-1, 0) - p(-1, 1);
+            let gy = p(-1, 1) + 2.0 * p(0, 1) + p(1, 1) - p(-1, -1) - 2.0 * p(0, -1) - p(1, -1);
+            mag[y * w + x] = (gx * gx + gy * gy).sqrt();
+        }
+    }
+    let mut s = mag.clone();
+    s.sort_by(|a, b| a.total_cmp(b));
+    let thr = s[(s.len() as f64 * 0.92) as usize].max(30.0);
+    let mut d: Vec<f32> = mag.iter().map(|m| if *m >= thr { 0.0 } else { 30.0 }).collect();
+    for y in 0..h {
+        for x in 0..w {
+            let o = y * w + x;
+            let mut v = d[o];
+            if x > 0 { v = v.min(d[o - 1] + 1.0); }
+            if y > 0 { v = v.min(d[o - w] + 1.0); }
+            if x > 0 && y > 0 { v = v.min(d[o - w - 1] + 1.4); }
+            if x + 1 < w && y > 0 { v = v.min(d[o - w + 1] + 1.4); }
+            d[o] = v;
+        }
+    }
+    for y in (0..h).rev() {
+        for x in (0..w).rev() {
+            let o = y * w + x;
+            let mut v = d[o];
+            if x + 1 < w { v = v.min(d[o + 1] + 1.0); }
+            if y + 1 < h { v = v.min(d[o + w] + 1.0); }
+            if x + 1 < w && y + 1 < h { v = v.min(d[o + w + 1] + 1.4); }
+            if x > 0 && y + 1 < h { v = v.min(d[o + w - 1] + 1.4); }
+            d[o] = v;
+        }
+    }
+    d
+}
+
+/// 집게 윤곽 에지 거리(px): 지금 로봇(카메라 · 내부 파라미터)으로 집게 메쉬를 그려 윤곽 화소(사진 가장자리 4 px 안은 뺌)에서
+/// 사진 에지까지 거리의 평균(사진마다 평균 → 전체 중앙값)
+fn grip_chamfer(robot: &kin::Robot, sm: &kin::SelfMask, shots: &[Shot], dists: &[Vec<f32>]) -> f64 {
+    let mut per = vec![];
+    for (s, d) in shots.iter().zip(dists) {
+        let intr = robot.intrinsics(s.w, s.h);
+        let q = [0.0, 0.0, 0.0, 0.0, 0.0, s.q[5]];
+        let m = sm.render(robot, &q, &intr);
+        let sc = sm.scale;
+        let (mw, mh) = (s.w / sc, s.h / sc);
+        let at = |x: usize, y: usize| m[y * mw + x] == 1;
+        let (mut sum, mut n) = (0f64, 0f64);
+        for y in 1..mh - 1 {
+            for x in 1..mw - 1 {
+                if at(x, y) && (!at(x - 1, y) || !at(x + 1, y) || !at(x, y - 1) || !at(x, y + 1)) {
+                    let (u, v) = (x * sc + sc / 2, y * sc + sc / 2);
+                    if u < 4 || v < 4 || u + 4 >= s.w || v + 4 >= s.h {
+                        continue;
+                    }
+                    sum += d[v * s.w + u] as f64;
+                    n += 1.0;
+                }
+            }
+        }
+        if n > 20.0 {
+            per.push(sum / n);
+        }
+    }
+    med(&mut per)
+}
+
+/// 사진 대조 보정: (1) 카메라 외부 파라미터 6(+ 선택 초점 · 주점)을 집게 윤곽 에지 거리 최소로(집게는 카메라에 붙어 있어 관절과 무관),
+/// (2) 그 카메라로 관절 오프셋 4 를 여러 시점 스트레오 NCC 최대로. 결과 JSON(apply_calib 형식) + 전후 수치
+pub fn gripcal(r0: &kin::Robot, shots: &[Shot], out: &Path, with_k: bool) -> serde_json::Value {
+    let sm = kin::SelfMask::new(r0, &crate::home("~/skillarm/models/so101/assets"), &["gripper", "moving_jaw_so101_v1"], 2).unwrap();
+    let sub: Vec<&Shot> = shots.iter().step_by((shots.len() / 40).max(1)).collect();
+    let subs: Vec<Shot> = sub.iter().map(|s| Shot { rgb: s.rgb.clone(), w: s.w, h: s.h, cam: s.cam, intr: s.intr, grip_q: s.grip_q, q: s.q }).collect();
+    let dists: Vec<Vec<f32>> = subs.iter().map(|s| edge_dist(&s.rgb, s.w, s.h)).collect();
+    // 매개변수: 회전 3 · 위치 3 · (초점 배율 · 주점 x · y)
+    let n = if with_k { 9 } else { 6 };
+    let make = |p: &[f64]| -> kin::Robot {
+        let mut q10 = [0f64; 10];
+        q10[..6].copy_from_slice(&p[..6]);
+        let mut r = apply_params(r0, &q10);
+        if with_k {
+            let mut k = r.cam_k.unwrap_or(kin::CamK { fx: 0.0, fy: 0.0, cx: 319.5, cy: 239.5, w: 640, dist: [0.0; 5] });
+            if k.fx == 0.0 {
+                let i = r0.intrinsics(640, 480);
+                k.fx = i.f;
+                k.fy = i.fy;
+                k.cx = i.cx - 0.5;
+                k.cy = i.cy - 0.5;
+            }
+            k.fx *= 1.0 + p[6];
+            k.fy *= 1.0 + p[6];
+            k.cx += p[7];
+            k.cy += p[8];
+            r.cam_k = Some(k);
+        }
+        r
+    };
+    let cost = |p: &[f64]| grip_chamfer(&make(p), &sm, &subs, &dists);
+    let mut p = vec![0f64; n];
+    let c0 = cost(&p);
+    let mut best = c0;
+    let mut step: Vec<f64> = [0.01, 0.01, 0.01, 0.002, 0.002, 0.002, 0.01, 2.0, 2.0][..n].to_vec();
+    for round in 0..10 {
+        let mut imp = false;
+        for k in 0..n {
+            for sg in [1.0, -1.0] {
+                let mut q = p.clone();
+                q[k] += sg * step[k];
+                let c = cost(&q);
+                if c < best - 1e-3 {
+                    best = c;
+                    p = q;
+                    imp = true;
+                    break;
+                }
+            }
+        }
+        eprintln!("gripcal A round {round}: chamfer {best:.2} px p {:?}", p.iter().map(|x| (x * 1e4).round() / 1e4).collect::<Vec<_>>());
+        if !imp {
+            for s in step.iter_mut() {
+                *s *= 0.5;
+            }
+        }
+    }
+    // (2) 관절 오프셋: 카메라는 위 결과로 고정
+    let r1 = make(&p);
+    let tmp = out.with_extension("joints.json");
+    unsafe { std::env::set_var("PAM_SELFCAL_JOINTS_ONLY", "1") };
+    let sh1: Vec<Shot> = shots.iter().map(|s| Shot { rgb: s.rgb.clone(), w: s.w, h: s.h, cam: r1.camera(&s.q), intr: r1.intrinsics(s.w, s.h), grip_q: s.grip_q, q: s.q }).collect();
+    let j = selfcal(&r1, &sh1, &tmp);
+    let _ = std::fs::rename(&tmp, out);
+    serde_json::json!({"chamfer_px_before": c0, "chamfer_px_after": best, "cam_params": p, "joints": j["selfcal"], "out": out})
 }
