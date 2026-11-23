@@ -66,3 +66,22 @@ fn held_at_shutdown_keeps_last_place() {
     assert!(has, "held eraser O{id} keeps its last place as a candidate after restart");
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn moved_then_seen_again_answers_new_place() {
+    // 실팔: 옮긴 뒤 바로 위에서 다시 본 물체가 '옮겨짐' 상태로 남아도 질의 1 위는 방금 본 새 자리(자주 있던 옛 자리 아님)
+    let Some(mut m) = mem() else { return };
+    let t = m.objects.iter().map(|o| o.last_seen).fold(0.0, f64::max) + 60.0;
+    let Some(o) = m.objects.iter_mut().find(|o| o.confirmed && o.name == "eraser") else { return };
+    let id = o.id;
+    let old = o.pos;
+    o.pos = [old[0] - 0.07, old[1] - 0.06, old[2]];
+    o.state = memory::State::Moved;
+    o.last_seen = t - 5.0;
+    let enc = |_: &str| None;
+    let r = memory::query::query(&m, "eraser", t, &enc, &[], 3, 0.0, true);
+    let c = &r["candidates"][0];
+    assert_eq!(c["id"].as_u64(), Some(id as u64));
+    assert!((c["x"].as_f64().unwrap() - (old[0] - 0.07)).abs() < 1e-3 && (c["y"].as_f64().unwrap() - (old[1] - 0.06)).abs() < 1e-3, "top = new place, got {c}");
+    assert_eq!(c["reason"], "last_seen");
+}

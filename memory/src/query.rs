@@ -164,25 +164,31 @@ pub fn query(m: &Memory, q: &str, t: f64, enc: Encode, vocab: &[(String, Arc<Vec
         let o = m.objects.iter().find(|o| o.id == id).unwrap();
         let c = o.conf_now(t, &m.p) as f64 * recency(t - o.last_seen);
         let mut places: Vec<(f64, &str, [f64; 2], f64)> = vec![];
-        match o.state {
-            State::Seen | State::Held => places.push((c, "last_seen", [o.pos[0], o.pos[1]], o.yaw)),
-            State::Occluded => places.push((c, "possibly_occluded", [o.pos[0], o.pos[1]], o.yaw)),
-            State::Moved => {}
-        }
-        let rest = if o.state == State::Moved { 1.0 } else { 1.0 - c };
-        // 자주 있던 곳은 그 물체가 옮겨졌거나 가려졌을 때만, 마지막으로 거기 있던 지 하루마다 e 배 줄임(같은 이름의 다른 물체 last_seen 보다 앞서지 않게)
-        let use_habits = matches!(o.state, State::Moved | State::Occluded);
-        for h in o.habits().into_iter().filter(|_| use_habits) {
-            let same_place = ((h.x - o.pos[0]).powi(2) + (h.y - o.pos[1]).powi(2)).sqrt() < 0.04 && o.state != State::Moved;
-            // 그 물체가 마지막으로 보인 때 기준으로 감쇠(꺼졌다 켜진 시간 · 다음 날 재생이 모든 물체에 같이 걸려 순위를 뒤집지 않게)
-            let w = (-(o.last_seen - h.last).max(0.0) / 86400.0).exp();
-            if !same_place && h.share >= 0.05 {
-                places.push((rest * h.share * w, "habitual", [h.x, h.y], o.yaw));
+        // 방금(2 분 안) 본 물체는 그 자리가 지금 자리: 상태(옮겨짐 등)와 상관없이 마지막 본 자리 하나만, 자주 있던 곳은 내지 않음
+        // (실팔: 옮긴 뒤 바로 위에서 다시 봤는데 '옮겨짐' 상태라 옛 자주 있던 곳이 1 위로 나와 빈손이 반복됨)
+        let recent = t - o.last_seen < 120.0;
+        if recent {
+            places.push((c.max(0.5), "last_seen", [o.pos[0], o.pos[1]], o.yaw));
+        } else {
+            match o.state {
+                State::Seen | State::Held => places.push((c, "last_seen", [o.pos[0], o.pos[1]], o.yaw)),
+                State::Occluded => places.push((c, "possibly_occluded", [o.pos[0], o.pos[1]], o.yaw)),
+                State::Moved => {}
             }
-        }
-        if o.state == State::Moved {
-            // 옮겨짐(꺼질 때 쥐고 있던 것 포함): 마지막 자리도 후보로(확신도 절반) — 자주 있던 곳만 남아 다른 물체에 밀리지 않게
-            places.push(((0.5 * c).max(0.05), "last_seen_moved", [o.pos[0], o.pos[1]], o.yaw));
+            let rest = if o.state == State::Moved { 1.0 } else { 1.0 - c };
+            // 자주 있던 곳은 그 물체가 옮겨졌거나 가려졌을 때만, 그 물체의 마지막 관측 기준으로 하루마다 감쇠
+            let use_habits = matches!(o.state, State::Moved | State::Occluded);
+            for h in o.habits().into_iter().filter(|_| use_habits) {
+                let same_place = ((h.x - o.pos[0]).powi(2) + (h.y - o.pos[1]).powi(2)).sqrt() < 0.04 && o.state != State::Moved;
+                let w = (-(o.last_seen - h.last).max(0.0) / 86400.0).exp();
+                if !same_place && h.share >= 0.05 {
+                    places.push((rest * h.share * w, "habitual", [h.x, h.y], o.yaw));
+                }
+            }
+            if o.state == State::Moved {
+                // 옮겨짐(꺼질 때 쥐고 있던 것 포함): 마지막 자리도 후보로(확신도 절반)
+                places.push(((0.5 * c).max(0.05), "last_seen_moved", [o.pos[0], o.pos[1]], o.yaw));
+            }
         }
         for (pp, why, xy, yaw) in places {
             let at = [xy[0], xy[1], o.pos[2]];
