@@ -178,6 +178,10 @@ pub struct Robot {
     pub tcp: SiteDef,
     /// 팔 관절 5 개 범위(rad)
     pub limits: [(f64, f64); 5],
+    /// 보정(기본 없음): 관절 오프셋(rad, 관절값에 더함)과 손목 카메라 외부 파라미터 덧곱(집게 몸체 틀에서 위치 · 회전).
+    /// ChArUco 보정이 확정되면 `apply_calib` 으로 넣는다
+    pub joint_offset: [f64; 6],
+    pub cam_delta: Option<(V3, M3)>,
 }
 
 fn nums<const N: usize>(s: &str) -> [f64; N] {
@@ -258,7 +262,7 @@ pub fn load(path: &Path) -> Result<Robot, String> {
         }
     }
     walk(wb, None, &mut bodies, &mut cam, &mut tcp, &mut limits);
-    Ok(Robot { bodies, cam: cam.ok_or("no wrist camera")?, tcp: tcp.ok_or("no gripperframe site")?, limits })
+    Ok(Robot { bodies, cam: cam.ok_or("no wrist camera")?, tcp: tcp.ok_or("no gripperframe site")?, limits, joint_offset: [0.0; 6], cam_delta: None })
 }
 
 /// 세계 틀 자세(위치, 회전)
@@ -270,7 +274,36 @@ pub struct Pose {
 
 impl Robot {
     /// 모든 몸체의 세계 자세
+    /// 보정 파일(JSON: {"joint_offset_rad": [6], "cam_pos": [3], "cam_xyaxes": [6]} 중 있는 것)을 읽어 넣음
+    pub fn apply_calib(&mut self, path: &Path) -> Result<(), String> {
+        let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let nums_of = |key: &str| -> Option<Vec<f64>> {
+            let i = t.find(&format!("\"{key}\""))?;
+            let a = t[i..].find('[')? + i + 1;
+            let b = t[a..].find(']')? + a;
+            Some(t[a..b].split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        };
+        if let Some(v) = nums_of("joint_offset_rad").filter(|v| v.len() >= 5) {
+            for (i, x) in v.iter().take(6).enumerate() {
+                self.joint_offset[i] = *x;
+            }
+        }
+        if let (Some(p), Some(a)) = (nums_of("cam_pos"), nums_of("cam_xyaxes")) {
+            if p.len() == 3 && a.len() == 6 {
+                self.cam.pos = [p[0], p[1], p[2]];
+                self.cam.rot = xyaxes_mat([a[0], a[1], a[2], a[3], a[4], a[5]]);
+            }
+        }
+        Ok(())
+    }
     fn bodies_world(&self, q: &[f64; 6]) -> Vec<Pose> {
+        let q = &{
+            let mut x = *q;
+            for i in 0..6 {
+                x[i] += self.joint_offset[i];
+            }
+            x
+        };
         let mut out: Vec<Pose> = Vec::with_capacity(self.bodies.len());
         for b in &self.bodies {
             let (pp, pr) = match b.parent {

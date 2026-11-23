@@ -13,7 +13,7 @@ for f in sorted(glob.glob(H + "/skillarm/vla/data/real_demo/eraser_1123/ep_*/met
 for s in ["sweep_1123", "sweep_1123b"]:
     Q += [e["state"] for e in json.load(open(H + f"/skillarm/vla/data/real_depth/{s}/index.json"))]
 Qr = [list(q[:5]) + [-0.17453 + 1.91986 * q[5]] for q in Q]
-out = subprocess.run([H + "/skillarm-memory/target/release/examples/fk", XML], input="\n".join(" ".join(map(str, q)) for q in Qr), capture_output=True, text=True).stdout.split("\n")
+out = subprocess.run([H + "/pam/target/release/examples/fk", XML], input="\n".join(" ".join(map(str, q)) for q in Qr), capture_output=True, text=True).stdout.split("\n")
 ep = er = et = 0
 for q, line in zip(Qr, out):
     v = np.array(list(map(float, line.split())))

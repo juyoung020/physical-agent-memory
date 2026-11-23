@@ -29,6 +29,11 @@ const MJCF: &str = "~/skillarm/models/so101/so101_task_robot.xml";
 pub fn load_robot() -> kin::Robot {
     let mut r = kin::load(&home(MJCF)).unwrap_or_else(|e| panic!("{e}"));
     r.attach_mesh_mm("gripper", "../accessories/c270_wrist_mount").unwrap_or_else(|e| panic!("{e}"));
+    // 보정(ChArUco 확정 뒤): 환경 변수 PAM_CALIB=<json> 이면 관절 오프셋 · 카메라 외부 파라미터를 넣음(기본은 넣지 않음)
+    if let Ok(p) = std::env::var("PAM_CALIB") {
+        r.apply_calib(Path::new(&p)).unwrap_or_else(|e| panic!("PAM_CALIB: {e}"));
+        eprintln!("calib: {p} 적용");
+    }
     r
 }
 
@@ -166,6 +171,8 @@ pub struct Stats {
     pub proc_times: std::collections::VecDeque<f64>,
     pub saves: u64,
     pub save_ms: f64,
+    pub map_ms: f64,
+    pub map_latency_ms: std::collections::VecDeque<f64>,
 }
 fn pct(v: &std::collections::VecDeque<f64>, p: f64) -> f64 {
     if v.is_empty() {
@@ -186,7 +193,8 @@ impl Stats {
         json!({"frames": self.frames, "dropped": self.dropped, "proc_fps": r1(rate),
             "proc_ms_p50": r1(pct(&self.total_ms, 0.5)), "proc_ms_p95": r1(pct(&self.total_ms, 0.95)),
             "latency_ms_p50": r1(pct(&self.latency_ms, 0.5)), "latency_ms_p95": r1(pct(&self.latency_ms, 0.95)),
-            "saves": self.saves, "save_ms": r1(self.save_ms)})
+            "saves": self.saves, "save_ms": r1(self.save_ms),
+            "map_chunk_ms": r1(self.map_ms), "frame_to_map_ms_p50": r1(pct(&self.map_latency_ms, 0.5)), "frame_to_map_ms_p95": r1(pct(&self.map_latency_ms, 0.95))})
     }
 }
 
@@ -548,9 +556,10 @@ fn run(a: Args) {
     }
 }
 
-/// 점 지도 · 물체 점 PLY 를 바뀐 것만, 0.3 초에 한 번까지(원자적 교체)
+/// 점 지도 조각 · 물체 점 PLY 를 바뀐 것만, 0.2 초에 한 번까지(원자적 교체). 뷰어는 조각을 덧붙여 받음.
+/// 다시 켤 때 읽을 전체 점 지도(scene_points.ply)는 10 초에 한 번
 fn write_points(per: &mut pipe::Perception, app: &mut App) {
-    if app.pts_written.is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
+    if app.pts_written.is_some_and(|t| t.elapsed() < Duration::from_millis(200)) {
         return;
     }
     let dir = app.dir.clone();
@@ -559,12 +568,26 @@ fn write_points(per: &mut pipe::Perception, app: &mut App) {
         let tmp = p.with_extension("ply.tmp");
         std::fs::write(&tmp, b).and_then(|_| std::fs::rename(&tmp, p))
     };
-    // 장면 점은 크므로 1 초에 한 번, 물체 점은 0.3 초에 한 번
-    let scene_due = app.scene_written.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
-    if scene_due && per.pmap.changed && w(&dir.join("scene_points.ply"), &per.pmap.ply()).is_ok() {
-        app.scene_written = Some(Instant::now());
-        per.pmap.changed = false;
-        app.pts.scene = (app.pts.scene.0 + 1, per.pmap.len());
+    let t0 = Instant::now();
+    match per.pmap.flush(&dir) {
+        Ok(n) if n > 0 => {
+            app.pts.scene = (per.pmap.run, per.pmap.chunks, per.pmap.len());
+            app.stats.map_ms = t0.elapsed().as_secs_f64() * 1e3;
+            if let Some(l) = &app.last {
+                // 사진 도착 → 지도 조각 파일까지(서버 쪽 지연)
+                app.stats.map_latency_ms.push_back((source::now() - l.t).max(0.0) * 1e3);
+                while app.stats.map_latency_ms.len() > 300 {
+                    app.stats.map_latency_ms.pop_front();
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("scene chunk: {e}"),
+    }
+    if app.scene_written.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+        if w(&dir.join("scene_points.ply"), &per.pmap.ply()).is_ok() {
+            app.scene_written = Some(Instant::now());
+        }
     }
     for id in per.obj_dirty.drain() {
         if let Some((op, _)) = per.obj_pts.get(&id) {

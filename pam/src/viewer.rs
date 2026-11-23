@@ -21,12 +21,13 @@ pub fn cam_json(cam: &kin::Pose) -> serde_json::Value {
 /// 점 지도 PLY 판
 #[derive(Default)]
 pub struct Pts {
-    pub scene: (u64, usize),
+    /// 점 지도: (판, 조각 수, 점 수)
+    pub scene: (u32, u32, usize),
     pub objs: std::collections::HashMap<u32, (u64, usize)>,
 }
 impl Pts {
     pub fn sig(&self) -> u64 {
-        self.scene.0.wrapping_mul(0x9E37_79B9) ^ self.objs.values().map(|v| v.0).sum::<u64>().wrapping_mul(0x85EB_CA6B)
+        ((self.scene.0 as u64) << 32 | self.scene.1 as u64).wrapping_mul(0x9E37_79B9) ^ self.objs.values().map(|v| v.0).sum::<u64>().wrapping_mul(0x85EB_CA6B)
     }
 }
 
@@ -93,7 +94,8 @@ pub fn write(m: &Memory, dir: &Path, t: f64, cam: Option<&kin::Pose>, tcp: Optio
         v["cam"] = cam_json(c);
     }
     if pts.scene.0 > 0 {
-        v["scene_points"] = json!({"path": "scene_points.ply", "stamp": pts.scene.0, "voxel": crate::pointmap::CELL, "n": pts.scene.1});
+        // 조각 지도: 뷰어는 scene/r<판>_<i>.ply 를 차례로 덧붙여 받고, 판이 바뀌면 처음부터
+        v["scene_points"] = json!({"chunks": pts.scene.1, "prefix": format!("scene/r{}_", pts.scene.0), "run": pts.scene.0, "voxel": crate::pointmap::CELL, "n": pts.scene.2});
     }
     write_atomic(&dir.join("view.json"), &serde_json::to_vec(&v)?)
 }

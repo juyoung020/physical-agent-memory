@@ -14,6 +14,11 @@ pub struct HeightMap {
     cells: HashMap<(i32, i32, i32), Surfel>,
     frame: u32,
     pub changed: bool,
+    /// 바뀐 칸(다음 조각에 실을 것), 이번 판 시작 뒤 지운 칸 수, 판 번호 · 조각 수(뷰어는 조각을 덧붙여 받음)
+    dirty: std::collections::HashSet<(i32, i32, i32)>,
+    removed: usize,
+    pub run: u32,
+    pub chunks: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -59,6 +64,7 @@ impl HeightMap {
                     let q = kin::add(cam.p, kin::scale(dir, t));
                     if in_box(q) && self.cells.remove(&key(q)).is_some() {
                         self.changed = true;
+                        self.removed += 1;
                     }
                     t += CELL;
                 }
@@ -83,6 +89,7 @@ impl HeightMap {
                 }
                 let o = (v * w + u) * 3;
                 let c = [rgb[o] as f64, rgb[o + 1] as f64, rgb[o + 2] as f64];
+                self.dirty.insert(key(p));
                 let e = self.cells.entry(key(p)).or_insert(Surfel { sum: [0.0; 3], col: [0.0; 3], n: 0.0, frames: 0, last: 0 });
                 // 최근 관측 쪽으로 무게(오래된 평균이 새 관측을 막지 않게): 30 점 넘으면 이동 평균
                 if e.n >= 30.0 {
@@ -110,9 +117,62 @@ impl HeightMap {
         }
         n
     }
-    /// 내보낼 칸: 두 장면 넘게 들어왔거나, 방금(30 장 안) 들어온 것(첫 관측도 바로 보이고, 한 번만 튄 점은 곧 빠짐)
+    /// 내보낼 칸: 세 장면 넘게 들어왔거나 방금(30 장 안) 들어온 것, 그리고 6 이웃 중 둘 이상이 차 있음(공중에 홀로 뜬 점 · 작은 덩어리를 거름)
+    fn shown_at(&self, k: &(i32, i32, i32), s: &Surfel) -> bool {
+        if !(s.frames >= 3 || self.frame.saturating_sub(s.last) <= 30) {
+            return false;
+        }
+        let nb = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+            .iter()
+            .filter(|d| self.cells.contains_key(&(k.0 + d.0, k.1 + d.1, k.2 + d.2)))
+            .count();
+        nb >= 2
+    }
     fn shown(&self, s: &Surfel) -> bool {
-        s.frames >= 2 || self.frame.saturating_sub(s.last) <= 30
+        s.frames >= 3 || self.frame.saturating_sub(s.last) <= 30
+    }
+    fn pt(s: &Surfel) -> ([f32; 3], [u8; 3]) {
+        let k = 1.0 / s.n;
+        ([(s.sum[0] * k) as f32, (s.sum[1] * k) as f32, (s.sum[2] * k) as f32], [(s.col[0] * k) as u8, (s.col[1] * k) as u8, (s.col[2] * k) as u8])
+    }
+    /// 뷰어 조각 쓰기(바뀐 칸만, 원자적): 처음 · 지운 칸이 40,000 넘음 · 조각 200 개면 새 판(전체 한 조각, 옛 판 파일 지움),
+    /// 아니면 바뀐 칸을 다음 조각으로. 돌려줌: 쓴 점 수
+    pub fn flush(&mut self, dir: &std::path::Path) -> std::io::Result<usize> {
+        let sd = dir.join("scene");
+        std::fs::create_dir_all(&sd)?;
+        let write = |p: std::path::PathBuf, pts: &[([f32; 3], [u8; 3])]| -> std::io::Result<()> {
+            let tmp = p.with_extension("ply.tmp");
+            std::fs::write(&tmp, common::img::ply(pts))?;
+            std::fs::rename(&tmp, &p)
+        };
+        if self.run == 0 || self.removed > 40000 || self.chunks >= 200 {
+            let old = self.run;
+            self.run += 1;
+            let pts: Vec<_> = self.cells.iter().filter(|(k, s)| self.shown_at(k, s)).map(|(_, s)| Self::pt(s)).collect();
+            write(sd.join(format!("r{}_0.ply", self.run)), &pts)?;
+            if old > 0 {
+                for c in 0..200 {
+                    let _ = std::fs::remove_file(sd.join(format!("r{old}_{c}.ply")));
+                }
+            }
+            self.chunks = 1;
+            self.removed = 0;
+            self.dirty.clear();
+            self.changed = false;
+            return Ok(pts.len());
+        }
+        if self.dirty.is_empty() {
+            return Ok(0);
+        }
+        let pts: Vec<_> = self.dirty.iter().filter_map(|k| self.cells.get(k).filter(|s| self.shown_at(k, s)).map(Self::pt)).collect();
+        self.dirty.clear();
+        self.changed = false;
+        if pts.is_empty() {
+            return Ok(0);
+        }
+        write(sd.join(format!("r{}_{}.ply", self.run, self.chunks)), &pts)?;
+        self.chunks += 1;
+        Ok(pts.len())
     }
     /// 여러 자세 스테레오 점(실제 기하): 무게 3, 두 장면 이상 본 것으로 침
     pub fn add_points(&mut self, pts: &[(kin::V3, [u8; 3])]) {
@@ -121,13 +181,14 @@ impl HeightMap {
             if !in_box(*p) {
                 continue;
             }
+            self.dirty.insert(key(*p));
             let e = self.cells.entry(key(*p)).or_insert(Surfel { sum: [0.0; 3], col: [0.0; 3], n: 0.0, frames: 0, last: 0 });
             for i in 0..3 {
                 e.sum[i] += 3.0 * p[i];
                 e.col[i] += 3.0 * c[i] as f64;
             }
             e.n += 3.0;
-            e.frames = e.frames.max(2);
+            e.frames = e.frames.max(3);
             e.last = fr;
             self.changed = true;
         }
@@ -146,7 +207,7 @@ impl HeightMap {
                 e.col[k] += 2.0 * c[12 + k] as f64;
             }
             e.n += 2.0;
-            e.frames = e.frames.max(2);
+            e.frames = e.frames.max(3);
             n += 1;
         }
         n
@@ -155,15 +216,7 @@ impl HeightMap {
         self.cells.values().filter(|s| self.shown(s)).count()
     }
     pub fn ply(&self) -> Vec<u8> {
-        let pts: Vec<([f32; 3], [u8; 3])> = self
-            .cells
-            .values()
-            .filter(|s| self.shown(s))
-            .map(|s| {
-                let k = 1.0 / s.n;
-                ([(s.sum[0] * k) as f32, (s.sum[1] * k) as f32, (s.sum[2] * k) as f32], [(s.col[0] * k) as u8, (s.col[1] * k) as u8, (s.col[2] * k) as u8])
-            })
-            .collect();
+        let pts: Vec<([f32; 3], [u8; 3])> = self.cells.iter().filter(|(k, s)| self.shown_at(k, s)).map(|(_, s)| Self::pt(s)).collect();
         common::img::ply(&pts)
     }
 }

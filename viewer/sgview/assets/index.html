@@ -614,7 +614,7 @@ function mergeSceneChunks() {
   gs.splice(sceneChunks.merged, K, m); sceneChunks.merged++;
   addSceneChunk(m);
 }
-function sceneMat() { const sp = view.scene_points; return pointMat({ size:(sp.voxel || 0.02) * opt("n_ssize"), vertexColors:true, square:true, opacity:opt("n_sop") }); }
+function sceneMat() { const sp = view.scene_points; return pointMat({ size:(sp.voxel || 0.02) * opt("n_ssize"), vertexColors:true, square:view.robot !== "so101", opacity:opt("n_sop") }); }   // PAM: 둥근 점
 function addSceneChunk(g) { if (!opt("c_scene")) return; if (!gScene.userData.mat) gScene.userData.mat = sceneMat(); const p = new THREE.Points(g, gScene.userData.mat); p.userData.shared = true; gScene.add(p); }
 // display options changed: rebuild the chunk points with the new material (geometry is reused)
 function rebuildScene() { for (const c of [...gScene.children]) gScene.remove(c); if (gScene.userData.mat) gScene.userData.mat.dispose(); gScene.userData.mat = null; if (view && view.scene_points) for (const g of sceneChunks.geoms) addSceneChunk(g); invalidate(); }

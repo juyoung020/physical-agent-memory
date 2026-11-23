@@ -543,10 +543,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pam-physics"
-version = "0.1.0"
-
-[[package]]
 name = "pam-sgview"
 version = "0.9.0"
 dependencies = [

@@ -713,7 +713,7 @@ impl Memory {
                     let d = ((oa.pos[0] - ob.pos[0]).powi(2) + (oa.pos[1] - ob.pos[1]).powi(2)).sqrt();
                     let size_ok = (oa.size[0] - ob.size[0]).abs() < 0.35 * oa.size[0].max(ob.size[0]) + 0.01
                         && (oa.size[1] - ob.size[1]).abs() < 0.35 * oa.size[1].max(ob.size[1]) + 0.01;
-                    let same_place = d < 0.5 * oa.size[1].max(ob.size[1]) + 0.01 && cos(&oa.emb, &ob.emb) >= 0.8 && size_ok;
+                    let same_place = d < 0.5 * oa.size[1].max(ob.size[1]) + 0.015 && cos(&oa.emb, &ob.emb) >= 0.74 && size_ok;
                     // 한 번도 함께 보인 적 없음(A 를 마지막으로 본 뒤에 B 가 처음 보임) + 생김새 · 색 · 크기 같음 → A 가 B 자리로 옮겨진 것
                     let col = hist_sim(&oa.color, &ob.color);
                     let moved_here = oa.confirmed && ob.confirmed && ob.first_seen > oa.last_seen && cos(&oa.emb, &ob.emb) >= self.p.reid_cos && col >= 0.5 && size_ok;
