@@ -1,50 +1,67 @@
 # pam-physics
 
-MuJoCo 4.0.1 의 일부(SO-101 팔 + 책상 + 자유 물체)를 손으로 짠 C++/CUDA 로 옮긴 배치 물리 엔진.
+A batch physics engine for the SO-101 digital twin: a hand-written C++/CUDA port of the parts of MuJoCo 4.0.1 that the arm, the desk and convex objects need, plus a grasp planner with a C ABI.
 
-- 모델: 호스트에서 MuJoCo C(`mj_loadXML`, skillarm 과 같은 `~/skillarm/third_party/mujoco`)로 컴파일한 `mjModel` 배열을 그대로 쓴다 (`src/host.cpp`).
-- 엔진: `src/engine*.h` 하나의 코드를 정밀도만 바꿔 두 번 쓴다. CPU 기준 구현(`CpuWorld`, FP64, MuJoCo 와 비트 단위로 같음)과 GPU 배치(`Batch`, FP32, 커널 한 번에 N 단계).
-- GPU 는 FP32 라 MuJoCo(FP64) 와 허용 오차로 비교한다.
-- 지원: 운동학 · CRB · RNE · 관절 감쇠/스프링 · 위치 구동기(kp/kv/ctrlrange/forcerange) · dof 마찰 손실 · 관절 한계 · 섬 · Newton(조밀 Jacobian, 피라미드/타원 원뿔) · Euler · implicitfast.
-- 충돌(C2): 아직 없음 (`src/engine_collision.h`).
+- Model: compiled on the host by MuJoCo C (`mj_loadXML`, the same `~/skillarm/third_party/mujoco` as skillarm); the engine reads the `mjModel` arrays as they are (`src/host.cpp`).
+- Engine: one source (`src/engine*.h`) built at two precisions — the CPU reference (`CpuWorld`, FP64, bit-identical to MuJoCo) and the GPU batch (`Batch`, FP32, N steps in one kernel launch).
+- Supported: kinematics, CRB, RNE, joint damping/springs, position actuators (kp/kv/ctrlrange/forcerange), dof friction loss, joint limits, islands, Newton (dense Jacobian, pyramidal/elliptic cones), Euler and implicitfast.
+- Collision and contact (stage C2): in progress (`src/engine_collision.h`).
 
-## 빌드
+## Build
 
 ```
 cmake -B ../target/physics -S . -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
 cmake --build ../target/physics -j
 ```
 
-부동소수 순서를 MuJoCo 와 같게 둔다: FMA 합치기 금지(`-fmad=false`), MuJoCo 의 AVX 덧셈 순서, GPU 의 sin/cos 는 glibc 2.35 `__sin_fma/__cos_fma` 를 옮긴 `src/gsincos.h`(표 `src/sincostab.h`, LGPL-2.1).
+Floating-point order follows MuJoCo: no FMA contraction (`-fmad=false`), MuJoCo's AVX summation order, and on the GPU a port of glibc 2.35 `__sin_fma/__cos_fma` (`src/gsincos.h`, table `src/sincostab.h`, LGPL-2.1).
 
-## 검증
+## Grasp planner (C ABI)
+
+Header `include/pamphys/plan.h`, shared library `../target/physics/libpamplan.so` (CPU only, links `libmujoco.so`).
+
+```c
+pp_planner* p = pp_planner_create("/home/juyoung/skillarm/models/so101/real_desk.xml", 3, err, sizeof err);
+pp_scene_clear(p);
+int obj = pp_scene_add_convex(p, "mug", verts, piece_nvert, npiece, pos, quat);  // convex pieces, object frame
+pp_scene_add_box(p, "eraser", half, pos, quat);
+pp_candidate cand[3] = {{obj, {x, y, z}, {0, 0, -1}, {0, 1, 0}, 0.04}, ...};      // object, tip position, approach, width axis, width
+pp_plan_result out[3];
+int best = pp_plan(p, cand, 3, place_xyz, q_start /* or NULL */, out);
+pp_planner_destroy(p);
+```
+
+- Input: static objects as convex pieces (points in the object frame) or boxes, with pose; grasp candidates (gripper-tip position, approach direction, jaw axis, opening width); the place position of the object center; the start joint values.
+- Output per candidate: `status` (`PP_OK`, `PP_IK_FAIL`, `PP_COLLISION`, `PP_TRACKING`, `PP_BAD_INPUT`), `detail` (waypoint or object index, -1 = desk), `reason` (text), `waypoint[8][nq]` (start, above, down, close, lift, transport, place, retreat; linear between waypoints), `min_clearance`, `track_error`, `time_us[3]`. `pp_plan` returns the passing candidate with the largest clearance, or -1.
+- Pipeline per candidate (candidates run in parallel on resident threads): ① damped least-squares IK for the 7 waypoints; ② sweep over 200 interpolated poses with bounding-sphere lower bounds, conservative advancement and GJK distance on hull vertices (the target object is ignored from "down" to "place"); ③ dynamics only for the contact phases (close 0.2 s, lift 0.2 s, place 0.3 s, dt 4 ms, implicitfast); ④ verdict.
+- ③ runs the arm without contact until C2 lands; collisions come from ②.
+- Coordinates: robot base frame, desk plane z = 0 (as in `real_desk.xml`). Units m, rad. One planner per calling thread.
+
+`../target/physics/pp_plan_bench 1 10 30` (machine shared with other jobs, load ~45 on 32 cores):
+
+| objects | ① IK | ② sweep | ③ rollout | total p50 | total p99 |
+|---|---|---|---|---|---|
+| 1 | 240 µs | 107 µs | 558 µs | 2.0 ms | 7.1 ms |
+| 10 | 243 µs | 290 µs | 585 µs | 3.2 ms | 9.2 ms |
+| 30 | 247 µs | 1059 µs | 619 µs | 5.3 ms | 12.3 ms |
+
+## Verification
 
 ```
 ../target/physics/pp_check <xml> tests/scen/c1_air.txt [drift.csv] [nworld]
-../target/physics/pp_sincos_test        # gsincos 가 이 기계의 glibc 와 같은지
+../target/physics/pp_sincos_test
 ../target/physics/pp_bench <xml> [nstep] [nworld...]
 ```
 
-`pp_check` 는 같은 시나리오를 MuJoCo C(`mj_step`), 엔진 CPU, 엔진 GPU 로 돌려 mjData 이름 그대로 모든 배열을 비교한다.
+`pp_check` runs one scenario with MuJoCo C (`mj_step`), the CPU engine and the GPU engine and compares every array by its mjData name.
 
-| 시나리오 | 모델 | 단계 | CPU FP64 | GPU FP32 (qpos 최대 오차) |
+| scenario | model | steps | CPU FP64 | GPU FP32 (max qpos error) |
 |---|---|---|---|---|
-| 공중 팔 + 목표 관절값 (마찰 손실 6행) | real_desk.xml (implicitfast) | 2000 | 비트 단위 같음 | 2.9e-7 rad, 몸체 위치 4e-8 m |
-| 같은 시나리오 | scene.xml (Euler) | 2000 | 같음 | 5.3e-7 rad, 8e-8 m |
-| 관절 한계 밖에서 시작 (한계 3행) | real_desk.xml | 100 | 같음 | 2.3e-7 rad |
+| arm in the air tracking joint targets (6 friction-loss rows) | real_desk.xml (implicitfast) | 2000 | bit-identical | 2.9e-7 rad, body position 4e-8 m |
+| same | scene.xml (Euler) | 2000 | bit-identical | 5.3e-7 rad, 8e-8 m |
+| start beyond joint limits (3 limit rows) | real_desk.xml | 100 | bit-identical | 2.3e-7 rad |
 
+## Layout
 
-## 디렉터리
-
-- `include/pamphys/` 공개 헤더, `src/` 엔진 · 호스트 · 커널, `tools/` 검증 · 측정, `refdump/` MuJoCo C 덤프(시험 전용), `tests/scen/` 시나리오.
-- `archive/rust/` 처음 만든 Rust 판(모델 컴파일러 · Newton 이 MuJoCo 와 비트 단위로 같음, 옮길 때 참고).
-
-## 계획 벤치 (CPU FP64)
-
-`../target/physics/pp_plan_bench 0 10 30` — 물체 자세 + 잡기 후보 3개를 상주 스레드 3개로 나눠 ① IK(경유점 7) ② 충돌 스윕(200점, 경계 구 · 보수적 전진 + GJK 거리) ③ 접촉 구간만 롤아웃(닫기 0.2 s · 들기 0.2 s · 놓기 0.3 s, dt 4 ms) ④ 판정. ③ 은 접촉 없는 동역학 + ② 의 충돌 검사로 대신한다.
-
-| 물체 | ① IK | ② 스윕 | ③ 롤아웃 175 단계 | MuJoCo C 같은 롤아웃 (접촉 끔 / 켬) | 합계 p50 | 합계 p99 |
-|---|---|---|---|---|---|---|
-| 0 | 405 µs | 172 µs | 688 µs | 723 / 1300 µs | 1.27 ms | 1.34 ms |
-| 10 | 526 µs | 299 µs | 807 µs | 849 / 1618 µs | 1.62 ms | 1.70 ms |
-| 30 | 400 µs | 537 µs | 1029 µs | 1038 / 1994 µs | 1.62 ms | 2.80 ms |
+- `include/pamphys/` public headers, `src/` engine, host, kernels and planner, `tools/` verification and benchmarks, `refdump/` MuJoCo C dump (test only), `tests/scen/` scenarios.
+- `archive/rust/` the first Rust port (model compiler and Newton bit-identical to MuJoCo), kept as a porting reference.
