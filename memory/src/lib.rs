@@ -302,6 +302,8 @@ pub struct Frame<'a> {
     /// 집게 0 닫힘 .. 1 열림
     pub grip: f64,
     pub tcp: V3,
+    /// 집게 닫는 축(세계 단위 벡터, gripperframe z: 고정 턱 → 움직이는 턱). 쥠은 두 턱 사이 띠 안 물체에만
+    pub jaw_axis: V3,
     /// 팔이 빨리 움직이는 중(흐림 · 시간 맞춤 오차가 큼): 자리 · 자세는 고치지 않고, 새 물체 · 안 보임 증거도 만들지 않음
     pub moving: bool,
     /// 카메라 자세가 확실한지(지도 쪽 게이트: SLAM 추적 성공 · SLAM↔FK 차 ≤ 3 mm · 0.5° · 관절 느림 · DA3 배율 일관).
@@ -371,11 +373,12 @@ pub struct Memory {
     pub now: f64,
     ev_last: std::collections::HashMap<(u32, &'static str), f64>,
     last_grip: f64,
+    prev_grip: f64,
 }
 
 impl Memory {
     pub fn new(robot: kin::Robot, p: Params) -> Memory {
-        Memory { p, objects: vec![], next_id: 1, events: vec![], dirty: false, robot, now: 0.0, ev_last: Default::default(), last_grip: 0.0 }
+        Memory { p, objects: vec![], next_id: 1, events: vec![], dirty: false, robot, now: 0.0, ev_last: Default::default(), last_grip: 0.0, prev_grip: 0.0 }
     }
 
     fn ev(&mut self, t: f64, i: usize, ev: &'static str, note: Option<String>) {
@@ -600,15 +603,26 @@ impl Memory {
                 self.ev(t, i, "moved", Some("그 자리를 봤는데 없음".into()));
             }
         }
-        // 4) 쥠: 집게가 닫혔고 집게 끝이 책상 가까이(6 cm 안)일 때 집게 끝 3 cm 안 가장 가까운 굳은 물체 하나
+        // 4) 쥠: 집게가 닫혔고 집게 끝이 책상 가까이(6 cm 안)일 때, 두 턱 사이 띠(고정 턱 끝에서 닫는 축으로 벌림 폭까지,
+        //    옆으로 물체 짧은 변 절반 + 1 cm) 안에 중심이 있는 굳은 물체 중 띠 가운데에 가장 가까운 것 — 집게 끝 근처 아무 물체가 아니라
         let closing = self.last_grip >= 0.45 && f.grip < 0.45; // 열려 있던 집게가 지금 닫힘(쉬는 자세의 닫힌 집게는 쥠이 아님)
+        self.prev_grip = self.last_grip;
         self.last_grip = f.grip;
         if f.grip < 0.45 {
             if closing && !self.objects.iter().any(|o| o.state == State::Held) && f.tcp[2] - kin::DESK_Z < 0.06 {
+                // 닫기 직전 벌림(지난 장면의 집게 값)만큼의 띠: 위에서 본 2D
+                let open = (0.012 + 0.078 * self.prev_grip.clamp(0.0, 1.0)).max(0.02);
+                let ax = { let n = (f.jaw_axis[0].powi(2) + f.jaw_axis[1].powi(2)).sqrt().max(1e-6); [f.jaw_axis[0] / n, f.jaw_axis[1] / n] };
                 let best = (0..self.objects.len())
                     .filter(|&i| self.objects[i].confirmed && self.objects[i].state != State::Moved)
-                    .map(|i| (i, ((self.objects[i].pos[0] - f.tcp[0]).powi(2) + (self.objects[i].pos[1] - f.tcp[1]).powi(2)).sqrt()))
-                    .filter(|x| x.1 < 0.03)
+                    .filter_map(|i| {
+                        let o = &self.objects[i];
+                        let d = [o.pos[0] - f.tcp[0], o.pos[1] - f.tcp[1]];
+                        let along = d[0] * ax[0] + d[1] * ax[1];
+                        let side = (d[0] * ax[1] - d[1] * ax[0]).abs();
+                        let ok = along > -0.01 && along < open + 0.01 && side < o.size[1] / 2.0 + 0.01;
+                        ok.then_some((i, (along - open / 2.0).abs() + side))
+                    })
                     .min_by(|a, b| a.1.total_cmp(&b.1));
                 if let Some((i, _)) = best {
                     self.objects[i].state = State::Held;

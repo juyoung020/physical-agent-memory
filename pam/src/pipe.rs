@@ -345,7 +345,10 @@ impl Perception {
         tm.decode_ms = t0.elapsed().as_secs_f64() * 1e3;
         let q = kin::rec_to_rad(state);
         let cam = mem.robot.camera(&q);
-        let tcp = mem.robot.tcp(&q).p;
+        let tcp_pose = mem.robot.tcp(&q);
+        let tcp = tcp_pose.p;
+        // 닫는 축 = gripperframe z(고정 턱 → 움직이는 턱), 쥠 판정 띠
+        let jaw_axis = [tcp_pose.r[0][2], tcp_pose.r[1][2], tcp_pose.r[2][2]];
         let intr = mem.robot.intrinsics(w, h);
         let joints = [q[0], q[1], q[2], q[3], q[4]];
         let mut out = Out { report: Default::default(), dets: vec![], timing: tm.clone(), cam, intr, skipped: None, objects, key_lag_ms: 0.0 };
@@ -530,7 +533,7 @@ impl Perception {
         };
         let excluded = |u: f64, v: f64| ex.contains(u, v);
         let _ = held_dets;
-        let frame = Frame { t, cam, intr, joints, grip: state[5], tcp, moving, pose_ok: self.pose_ok, obs, covered: &covered_any, excluded: &excluded };
+        let frame = Frame { t, cam, intr, joints, grip: state[5], tcp, jaw_axis, moving, pose_ok: self.pose_ok, obs, covered: &covered_any, excluded: &excluded };
         let rgb_ref = &rgb;
         let mut recheck = |bb: &[usize; 4]| -> Option<Vec<f32>> {
             let (x0, y0, x1, y1) = (bb[0].min(w), bb[1].min(h), bb[2].min(w), bb[3].min(h));

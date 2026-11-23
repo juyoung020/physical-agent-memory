@@ -317,7 +317,8 @@ fn twin_plan(app: &Arc<Mutex<App>>, id: u32, to: &[f64]) -> Value {
                 Err(_) => return json!({"error": "memory busy (planner not run); call twin_plan outside the memory lock", "candidates": []}),
             }
         };
-        let objs: Vec<&memory::Object> = g.mem.objects.iter().filter(|o| o.confirmed && !matches!(o.state, memory::State::Moved | memory::State::Held)).collect();
+        // 장면: 책상 위 굳은 물체 + 두 번 넘게 본 잠정 물체(놓는 자리 충돌 검사에 작은 이웃도 들어가게)
+        let objs: Vec<&memory::Object> = g.mem.objects.iter().filter(|o| (o.confirmed || o.n_obs >= 2) && !matches!(o.state, memory::State::Moved | memory::State::Held)).collect();
         let Some(target) = objs.iter().position(|o| o.id == id) else { return json!({"error": "no such confirmed object on the desk"}) };
         let o = objs[target];
         let place = [to.first().copied().unwrap_or(o.pos[0]), to.get(1).copied().unwrap_or(o.pos[1]), to.get(2).copied().unwrap_or(o.pos[2])];
@@ -518,6 +519,11 @@ fn main() {
                 }
             }
         }
+        "trials" => {
+            // 실팔 시도 실패 분류표 다시 만들기: data/real_trials/*/trial.json → docs/results/real_failures.md
+            let n = arm::update_failures(&home("~/pam/data/real_trials"), &home("~/pam/docs/results/real_failures.md")).unwrap_or(0);
+            println!("{n} trials → docs/results/real_failures.md");
+        }
         "e2e" => {
             let rest: Vec<String> = it.collect();
             e2e::main(&rest);
@@ -616,6 +622,33 @@ fn run(a: Args, sh: Arc<Shared>) {
                     arm::rad_to_ticks(&kin::rec_to_rad(&s))
                 }),
                 Box::new(move |i: u32, to: Option<[f64; 2]>| twin_plan(&ap3, i, &to.map(|p| p.to_vec()).unwrap_or_default())),
+                {
+                    let l3 = live.clone();
+                    Box::new(move || l3.as_ref().and_then(|l| l.frame.lock().unwrap().as_ref().map(|f| f.1.to_vec())))
+                },
+                {
+                    let rb = app.lock().unwrap().mem.robot.clone();
+                    Box::new(move |t: &[f64; 6]| -> Value {
+                        let q = kin::ticks_to_rad(t);
+                        let tp = rb.tcp(&q);
+                        let ax = [tp.r[0][2], tp.r[1][2], tp.r[2][2]];
+                        let open = 0.012 + 0.078 * kin::grip_norm_from_ticks(t[5]);
+                        json!({"tcp": tp.p, "jaw_axis": ax, "jaw_mid": [tp.p[0] + ax[0] * open / 2.0, tp.p[1] + ax[1] * open / 2.0, tp.p[2] + ax[2] * open / 2.0]})
+                    })
+                },
+                {
+                    let ap4 = app.clone();
+                    Box::new(move |i: u32| {
+                        // 기억 속 자리(잠금이 바쁘면 50 ms 까지 다시)
+                        for _ in 0..10 {
+                            if let Ok(g) = ap4.try_lock() {
+                                return g.mem.objects.iter().find(|o| o.id == i).map(|o| o.pos);
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        None
+                    })
+                },
             );
             eprintln!("arm: 실행 감시 켬(agent [execute] enabled = {})", arm::enabled());
         }
@@ -1330,7 +1363,18 @@ fn server_handler(
                 let ap = app.clone();
                 let plan = move |i: u32, to: Option<[f64; 2]>| twin_plan(&ap, i, &to.map(|p| p.to_vec()).unwrap_or_default());
                 let grip_stop: f64 = req.arg("grip_stop").and_then(|x| x.parse().ok()).unwrap_or(1500.0);
-                srv::Response::json(&arm::dry_run(&arm::Ctx { plan: &plan, ticks_now: ticks }, id, place, grip_stop))
+                let nophoto = || None;
+                let rb = app.lock().unwrap().mem.robot.clone();
+                let fk = move |t: &[f64; 6]| -> Value {
+                    let q = kin::ticks_to_rad(t);
+                    let tp = rb.tcp(&q);
+                    let ax = [tp.r[0][2], tp.r[1][2], tp.r[2][2]];
+                    let open = 0.012 + 0.078 * kin::grip_norm_from_ticks(t[5]);
+                    json!({"tcp": tp.p, "jaw_axis": ax, "jaw_mid": [tp.p[0] + ax[0] * open / 2.0, tp.p[1] + ax[1] * open / 2.0, tp.p[2] + ax[2] * open / 2.0]})
+                };
+                let ap2 = app.clone();
+                let pos = move |i: u32| ap2.try_lock().ok().and_then(|g| g.mem.objects.iter().find(|o| o.id == i).map(|o| o.pos));
+                srv::Response::json(&arm::dry_run(&arm::Ctx { plan: &plan, ticks_now: ticks, photo: &nophoto, pos: &pos, meta: Value::Null, fk: &fk }, id, place, grip_stop))
             }
             "/api/arm/exec" => {
                 // 실물 실행 상태(마지막 실행 결과). 실행은 뷰어 Confirm(intents.jsonl requested)으로만 시작

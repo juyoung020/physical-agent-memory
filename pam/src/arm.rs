@@ -14,6 +14,9 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// 실팔 기록의 '고친 것' 이름(벤치 전 · 후 비교가 이 값으로 묶음). 실행 동작을 바꾸는 커밋마다 갱신
+pub const FIX: &str = "relook1.5+retry · held-jaw-band · place-contact+open-check · scene-tentative";
+
 /// 관절 rad(계획기 경유점) → 서보 틱. 집게는 rad [−0.17453, 1.74533] → 틱 [1333, 2768]
 pub fn rad_to_ticks(q: &[f64]) -> [f64; 6] {
     let k = 4096.0 / (2.0 * std::f64::consts::PI);
@@ -103,6 +106,7 @@ impl Bus for Real {
             }
             o
         };
+        trial_joint(&a("pos"), &a("load"), &a("temp"));
         if v["thermal"].as_bool() == Some(true) {
             return Err(format!("thermal guard: {}", v["temp"]));
         }
@@ -153,6 +157,50 @@ impl Bus for Dry {
 pub struct Ctx<'a> {
     pub plan: &'a dyn Fn(u32, Option<[f64; 2]>) -> Value,
     pub ticks_now: [f64; 6],
+    /// 기록용: 지금 손목 사진(JPEG), 기억 속 물체 자리, 명령 · 에이전트 답 · 계획 번호
+    pub photo: &'a dyn Fn() -> Option<Vec<u8>>,
+    pub pos: &'a dyn Fn(u32) -> Option<[f64; 3]>,
+    pub meta: Value,
+    /// 관절 틱 → FK: {"tcp": [x, y, z](gripperframe), "jaw_axis": [..](닫는 축), "jaw_mid": [..](두 턱 가운데, 그때 벌림으로)}
+    pub fk: &'a dyn Fn(&[f64; 6]) -> Value,
+}
+
+// ---- 실팔 시도 기록(data/real_trials/<시각>/): trial.json · joints.jsonl · 핵심 순간 사진, 그리고 실패 분류표 docs/results/real_failures.md ----
+
+struct Trial {
+    dir: std::path::PathBuf,
+    t0: f64,
+    events: Vec<Value>,
+    joints: Vec<Value>,
+    load_max: f64,
+    temp_max: f64,
+}
+static TRIAL: std::sync::Mutex<Option<Trial>> = std::sync::Mutex::new(None);
+
+fn trial_joint(pos: &[f64; 6], load: &[f64; 6], temp: &[f64; 6]) {
+    if let Some(t) = TRIAL.lock().unwrap().as_mut() {
+        t.load_max = load.iter().fold(t.load_max, |a, b| a.max(b.abs()));
+        t.temp_max = temp.iter().fold(t.temp_max, |a, b| a.max(*b));
+        t.joints.push(json!({"t": crate::source::now() - t.t0, "pos": pos, "load": load, "temp": temp}));
+    }
+}
+/// 단계 기록(+ 그 순간 손목 사진 `<이름>.jpg`)
+fn mark(ctx: &Ctx, name: &str, extra: Value) {
+    let mut g = TRIAL.lock().unwrap();
+    let Some(t) = g.as_mut() else { return };
+    let mut e = json!({"t": crate::source::now() - t.t0, "stage": name});
+    if let Value::Object(m) = extra {
+        for (k, v) in m {
+            e[k] = v;
+        }
+    }
+    if let Some(j) = (ctx.photo)() {
+        let f = format!("{name}.jpg");
+        if std::fs::write(t.dir.join(&f), j).is_ok() {
+            e["photo"] = json!(f);
+        }
+    }
+    t.events.push(e);
 }
 
 /// 펴기 순서(관절 번호 0..): 팔꿈치(2) → 어깨(1) → 손목(3) → 롤(4) → 팬(0)
@@ -242,6 +290,8 @@ fn run(bus: &mut dyn Bus, ctx: &Ctx, id: u32, place: Option<[f64; 2]>) -> Value 
     let r: Result<Value, String> = (|| {
         // 1) 계획(충돌 검사 통과 필수)
         let (wp, cand) = best(&(ctx.plan)(id, place))?;
+        // (a) 잡기 계획에 쓴 기억 위치(xy · 높이)와 계획 잡기 중심
+        mark(ctx, "plan", json!({"memory_pos": (ctx.pos)(id), "grasp_center": cand["grasp"]["center"], "tilt_deg": cand["tilt_deg"]}));
         stage = "unfold";
         bus.send(json!({"cmd": "torque", "on": true}))?;
         // 2) 쉬는 자세에서 '위' 경유점까지 관절 하나씩(팔꿈치 → 어깨 → 손목 → 롤 → 팬), 집게는 벌린 채
@@ -249,42 +299,91 @@ fn run(bus: &mut dyn Bus, ctx: &Ctx, id: u32, place: Option<[f64; 2]>) -> Value 
         for &j in &UNFOLD {
             bus.move_wait(&[(j, wp[1][j])], SPEED)?;
         }
-        // 3) 1 s 멈춰 PAM 이 다시 봄 → 갱신된 기억으로 계획 다시(3 cm 넘게 달라지면 멈춤)
-        stage = "reobserve";
-        std::thread::sleep(Duration::from_millis(1000));
-        let (wp2, cand2) = best(&(ctx.plan)(id, place))?;
-        let c0 = &cand["grasp"]["center"];
-        let c1 = &cand2["grasp"]["center"];
-        let d = ((c0[0].as_f64().unwrap_or(0.0) - c1[0].as_f64().unwrap_or(0.0)).powi(2) + (c0[1].as_f64().unwrap_or(0.0) - c1[1].as_f64().unwrap_or(0.0)).powi(2)).sqrt();
-        if d > 0.03 {
-            return Err(format!("object moved {:.0} mm since planning", d * 1e3));
+        // 3–5) 대상 위에서 1.5 s 멈춰 PAM 이 다시 봄 → 갱신된 기억으로 계획 다시(3 cm 넘게 달라지면 멈춤) → 내리기 → 닫기.
+        // 빈손이면 벌리고 위로 올라가 다시 보고 한 번 더(실팔 시험: 재시도마다 다시 읽은 기억이 맞아짐)
+        let mut wp = wp;
+        let mut grip = None;
+        let mut contact = false;
+        let mut cand2 = cand.clone();
+        for attempt in 0..2 {
+            stage = "reobserve";
+            let before = (ctx.pos)(id);
+            std::thread::sleep(Duration::from_millis(1500));
+            let after = (ctx.pos)(id);
+            mark(ctx, &format!("reobserve{}", attempt + 1), json!({"pam_before": before, "pam_after": after}));
+            let (w2, c2) = best(&(ctx.plan)(id, place))?;
+            let c0 = &cand["grasp"]["center"];
+            let c1 = &c2["grasp"]["center"];
+            let d = ((c0[0].as_f64().unwrap_or(0.0) - c1[0].as_f64().unwrap_or(0.0)).powi(2) + (c0[1].as_f64().unwrap_or(0.0) - c1[1].as_f64().unwrap_or(0.0)).powi(2)).sqrt();
+            if d > 0.03 {
+                return Err(format!("object moved {:.0} mm since planning", d * 1e3));
+            }
+            wp = w2;
+            cand2 = c2;
+            bus.move_wait(&all(&wp[1], &[0, 1, 2, 3, 4]), SPEED * 0.6)?;
+            // 내리기: 30 Hz 서보, 부하 · 추종 오차로 접촉 정지
+            stage = "lower";
+            let (p, _, _) = bus.state()?;
+            contact = servo_path(bus, &p, &wp[2], 60, true)?;
+            let (pc, _, _) = bus.state()?;
+            // (d) 접촉 높이(그 자세의 FK)
+            mark(ctx, &format!("contact{}", attempt + 1), json!({"contact": contact, "ticks": pc, "fk": (ctx.fk)(&pc), "planned_lower": wp[2]}));
+            // 닫기: 끝까지 닫으라 하고 멈춘 틱으로 잡힘 판단(빈손 ≈ 1344–1359, 지우개 ≈ 1471)
+            stage = "grip";
+            let (p, _, _) = bus.state()?;
+            let g = close_grip(bus, &p)?;
+            // (c) 집게를 닫은 순간 관절값 → FK TCP xy · 집게 축, (d) 닫힌 틱, (e) 잡힘
+            let (pc2, _, _) = bus.state()?;
+            mark(ctx, &format!("close{}", attempt + 1), json!({"grip_ticks": g, "grasped": g >= GRIP_EMPTY, "ticks_at_close": p, "fk_at_close": (ctx.fk)(&p), "ticks_closed": pc2}));
+            if g >= GRIP_EMPTY {
+                grip = Some((g, attempt + 1));
+                break;
+            }
+            eprintln!("arm: 빈손({g:.0} 틱, 접촉 {contact}), 시도 {}", attempt + 1);
+            // 벌리고 위로(다음 시도 전에 다시 봄)
+            bus.move_wait(&[(5, wp[1][5])], SPEED)?;
+            bus.move_wait(&all(&wp[1], &[0, 1, 2, 3, 4]), SPEED * 0.6)?;
         }
-        let wp = wp2;
-        bus.move_wait(&all(&wp[1], &[0, 1, 2, 3, 4]), SPEED * 0.6)?;
-        // 4) 내리기: 30 Hz 서보, 부하 · 추종 오차로 접촉 정지
-        stage = "lower";
-        let (p, _, _) = bus.state()?;
-        let contact = servo_path(bus, &p, &wp[2], 60, true)?;
-        // 5) 닫기: 끝까지 닫으라 하고 멈춘 틱으로 잡힘 판단
-        stage = "grip";
-        let (p, _, _) = bus.state()?;
-        let g = close_grip(bus, &p)?;
-        if g < GRIP_EMPTY {
-            return Err(format!("empty grasp (gripper closed to {g:.0} ticks, contact {contact})"));
-        }
+        let Some((g, attempts)) = grip else { return Err("empty grasp twice (gripper closed fully)".into()) };
         // 6) 들기 · 옮기기 · 내리기(집게는 닫은 채)
         stage = "carry";
-        for k in [4usize, 5, 6] {
+        for k in [4usize, 5] {
             let mut t = wp[k];
             t[5] = g.min(t[5]);
             bus.move_wait(&all(&t, &[0, 1, 2, 3, 4]), SPEED * 0.6)?;
+            if k == 4 {
+                // 들어 올린 뒤에도 쥐고 있나(집게가 더 닫혔으면 미끄러짐)
+                let (pl, _, _) = bus.state()?;
+                mark(ctx, "lift", json!({"grip_ticks": pl[5]}));
+                if pl[5] < GRIP_EMPTY {
+                    return Err(format!("slipped after lift (gripper {:.0} ticks)", pl[5]));
+                }
+            }
         }
+        // 내려놓기: 30 Hz 서보로 놓는 경유점까지, 책상 · 물체에 닿으면(부하 · 추종 오차) 그 자리에서 멈춤
+        stage = "place";
+        let (p, _, _) = bus.state()?;
+        let mut t6 = wp[6];
+        t6[5] = p[5];
+        let touched = servo_path(bus, &p, &t6, 45, true)?;
+        let (pp, _, _) = bus.state()?;
+        mark(ctx, "placed_contact", json!({"touched": touched, "ticks": pp}));
         // 7) 놓기: 충분히 벌림, 빼기
         stage = "release";
-        let open = 1333.0 + 1435.0 * OPEN_NORM;
-        bus.move_wait(&[(5, open)], SPEED)?;
+        // 벌림: 계획 벌림(물체 폭 + 여유)과 0.70 중 큰 쪽, 실제로 벌어졌는지 틱 확인(지난 수동 시험: 9 틱만 벌어짐)
+        let plan_open = wp[1][5].max(1333.0 + 1435.0 * OPEN_NORM);
+        bus.move_wait(&[(5, plan_open)], SPEED)?;
+        let (po, _, _) = bus.state()?;
+        mark(ctx, "release", json!({"grip_ticks": po[5], "target": plan_open}));
+        if po[5] < plan_open - 80.0 {
+            return Err(format!("gripper did not open (at {:.0}, target {:.0} ticks)", po[5], plan_open));
+        }
         bus.move_wait(&all(&wp[7], &[0, 1, 2, 3, 4]), SPEED)?;
-        Ok(json!({"grip_ticks": g, "contact": contact, "object_end": cand2["object_end"], "tilt_deg": cand2["tilt_deg"]}))
+        std::thread::sleep(Duration::from_millis(1500));
+        let fin = (ctx.pos)(id);
+        let err_mm = fin.zip(place).map(|(f, p)| ((f[0] - p[0]).hypot(f[1] - p[1]) * 1e3));
+        mark(ctx, "placed", json!({"pam_after_place": fin, "target": place, "target_error_mm": err_mm}));
+        Ok(json!({"target_error_mm": err_mm, "pam_after_place": fin,"grip_ticks": g, "attempts": attempts, "contact": contact, "object_end": cand2["object_end"], "tilt_deg": cand2["tilt_deg"]}))
     })();
     // 8) 늘: 정지(실패 때) → 쉬는 자세(손목 → 어깨 → 팔꿈치 거꾸로) → 토크 끔
     let ok = r.is_ok();
@@ -324,10 +423,103 @@ pub fn execute(ctx: &Ctx, id: u32, place: Option<[f64; 2]>, servo_addr: &str) ->
     if !enabled() {
         return json!({"ok": false, "error": "arm execution is off (needs --arm-exec and [execute] enabled = true)"});
     }
-    match Real::open(servo_addr) {
+    let root = crate::home("~/pam/data/real_trials");
+    let dir = root.join(format!("{}", crate::source::now() as u64));
+    let _ = std::fs::create_dir_all(&dir);
+    *TRIAL.lock().unwrap() = Some(Trial { dir: dir.clone(), t0: crate::source::now(), events: vec![], joints: vec![], load_max: 0.0, temp_max: 0.0 });
+    mark(ctx, "start", json!({"ticks": ctx.ticks_now, "pam": (ctx.pos)(id)}));
+    let r = match Real::open(servo_addr) {
         Ok(mut b) => run(&mut b, ctx, id, place),
-        Err(e) => json!({"ok": false, "error": e}),
+        Err(e) => json!({"ok": false, "stage": "connect", "error": e}),
+    };
+    let t = TRIAL.lock().unwrap().take();
+    if let Some(t) = t {
+        let joints: String = t.joints.iter().map(|j| format!("{j}\n")).collect();
+        let _ = std::fs::write(t.dir.join("joints.jsonl"), joints);
+        // 지도 담당 보정용 요약: (a) 계획 기억 위치 (b) 다시 본 위치 (c) 닫은 순간 FK (d) 닫힌 틱 · 접촉 높이 (e) 잡힘
+        let ev = |name: &str| t.events.iter().rev().find(|e| e["stage"].as_str().is_some_and(|s| s.starts_with(name))).cloned().unwrap_or(Value::Null);
+        let (pl, ro, cl, ct) = (ev("plan"), ev("reobserve"), ev("close"), ev("contact"));
+        let summary = json!({"plan_memory_pos": pl["memory_pos"], "relook_pos": ro["pam_after"], "close_tcp": cl["fk_at_close"]["tcp"], "close_jaw_axis": cl["fk_at_close"]["jaw_axis"],
+            "close_jaw_mid": cl["fk_at_close"]["jaw_mid"], "grip_ticks": cl["grip_ticks"], "contact_z": ct["fk"]["tcp"][2], "grasped": cl["grasped"]});
+        let mut tj = json!({"source": "arm.rs", "fix": FIX, "summary": summary, "t": t.t0, "object_id": id, "place": place, "meta": ctx.meta, "ok": r["ok"], "stage": r["stage"],
+            "error": r["error"], "result": r["result"], "events": t.events, "load_max": t.load_max, "temp_max": t.temp_max, "commands": r["log"]});
+        tj["cause"] = json!(classify(&tj));
+        let _ = std::fs::write(t.dir.join("trial.json"), serde_json::to_vec_pretty(&tj).unwrap_or_default());
+        let _ = update_failures(&root, &crate::home("~/pam/docs/results/real_failures.md"));
     }
+    r
+}
+
+/// 실패 원인 분류(시도 하나): trial.json 의 cause 가 있으면 그것(사람이 적은 수동 기록)
+pub fn classify(t: &Value) -> String {
+    if let Some(c) = t["cause_manual"].as_str() {
+        return c.to_string();
+    }
+    if t["ok"] == true {
+        return "성공".into();
+    }
+    let e = t["error"].as_str().unwrap_or("").to_lowercase();
+    let st = t["stage"].as_str().unwrap_or("");
+    if e.contains("thermal") || e.contains("refus") || e.contains("aborted") {
+        "온도 · 서버 거부".into()
+    } else if e.contains("empty grasp") {
+        "빈손(기억 위치 오차)".into()
+    } else if e.contains("slipped") {
+        "미끄러짐".into()
+    } else if e.contains("object moved") {
+        "기억 위치 오차".into()
+    } else if e.contains("collision") || e.contains("blocked") {
+        "막힘 · 충돌".into()
+    } else if st == "plan" || e.contains("planner") || e.contains("no collision-free") {
+        "계획 실패".into()
+    } else if st == "connect" {
+        "서버 연결".into()
+    } else {
+        "기타".into()
+    }
+}
+
+/// docs/results/real_failures.md: 원인별 건수 · 비율 · 대표 사례, 시도별 한 줄 표(data/real_trials/*/trial.json 전부에서)
+pub fn update_failures(root: &Path, out: &Path) -> std::io::Result<usize> {
+    let mut rows: Vec<(String, Value)> = vec![];
+    for d in std::fs::read_dir(root)?.flatten() {
+        if let Ok(b) = std::fs::read(d.path().join("trial.json")) {
+            if let Ok(mut v) = serde_json::from_slice::<Value>(&b) {
+                v["cause"] = json!(classify(&v));
+                rows.push((d.file_name().to_string_lossy().into_owned(), v));
+            }
+        }
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let n = rows.len();
+    let mut by: std::collections::BTreeMap<String, Vec<&str>> = Default::default();
+    for (k, v) in &rows {
+        by.entry(v["cause"].as_str().unwrap_or("기타").to_string()).or_default().push(k);
+    }
+    let mut md = String::from("# Real-arm trials
+
+Every real-arm run (`pam/src/arm.rs`, and manual runs recorded by hand) leaves `data/real_trials/<time>/trial.json` with stage timings, PAM positions before and after the re-look, contact, gripper ticks, servo load and temperature, and wrist photos at the key moments. This table is rebuilt after each run.
+
+## By cause
+
+| cause | trials | share | examples |
+|---|---|---|---|
+");
+    let mut causes: Vec<_> = by.iter().collect();
+    causes.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    for (c, ks) in causes {
+        md.push_str(&format!("| {c} | {} | {:.0} % | {} |\n", ks.len(), 100.0 * ks.len() as f64 / n.max(1) as f64, ks.iter().take(3).map(|k| format!("`{k}`")).collect::<Vec<_>>().join(" ")));
+    }
+    md.push_str("\n## Trials\n\n| trial | source | command | cause | stage | gripper ticks | target error mm | attempts | note |\n|---|---|---|---|---|---|---|---|---|\n");
+    for (k, v) in &rows {
+        let grip = v["result"]["grip_ticks"].as_f64().or_else(|| v["grip_ticks"].as_f64()).map(|g| format!("{g:.0}")).unwrap_or_default();
+        let err = v["result"]["target_error_mm"].as_f64().or_else(|| v["target_error_mm"].as_f64()).map(|g| format!("{g:.1}")).unwrap_or_default();
+        let att = v["result"]["attempts"].as_u64().or_else(|| v["attempts"].as_u64()).map(|a| a.to_string()).unwrap_or_default();
+        let note = v["note"].as_str().or_else(|| v["error"].as_str()).unwrap_or("").replace('|', "/");
+        md.push_str(&format!("| `{k}` | {} | {} | {} | {} | {grip} | {err} | {att} | {} |\n", v["source"].as_str().unwrap_or(""), v["meta"]["command"].as_str().unwrap_or("").replace('|', "/"), v["cause"].as_str().unwrap_or(""), v["stage"].as_str().unwrap_or(""), note.chars().take(120).collect::<String>()));
+    }
+    std::fs::write(out, md)?;
+    Ok(n)
 }
 
 static ARM_EXEC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -379,6 +571,7 @@ pub fn last() -> Value {
 /// 같은 계획 번호는 한 번만. `ticks_now` · `plan` 은 서버 쪽 함수
 pub fn start_watcher(
     intents: std::path::PathBuf, servo_addr: String, ticks_now: Box<dyn Fn() -> [f64; 6] + Send>, plan: Box<dyn Fn(u32, Option<[f64; 2]>) -> Value + Send>,
+    photo: Box<dyn Fn() -> Option<Vec<u8>> + Send>, fk: Box<dyn Fn(&[f64; 6]) -> Value + Send>, pos: Box<dyn Fn(u32) -> Option<[f64; 3]> + Send>,
 ) {
     std::thread::Builder::new()
         .name("arm-exec".into())
@@ -409,7 +602,7 @@ pub fn start_watcher(
                 let place = if e["kind"] == "place" { e["x"].as_f64().zip(e["y"].as_f64()).map(|(x, y)| [x, y]) } else { None };
                 eprintln!("arm: 실행 {pid} O{id} {place:?}");
                 *LAST.lock().unwrap() = Some(json!({"plan_id": pid, "running": true, "t": now}));
-                let ctx = Ctx { plan: &*plan, ticks_now: ticks_now() };
+                let ctx = Ctx { plan: &*plan, ticks_now: ticks_now(), photo: &*photo, pos: &*pos, meta: json!({"intent": e, "command": e["title"]}), fk: &*fk };
                 let mut r = execute(&ctx, id, place, &servo_addr);
                 r["plan_id"] = json!(pid);
                 r["t"] = json!(crate::source::now());
