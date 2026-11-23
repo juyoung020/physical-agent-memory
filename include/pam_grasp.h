@@ -15,7 +15,7 @@
 
 #define PAM_GRASP_NAME "/pam_grasp"
 #define PAM_GRASP_MAGIC 0x31474150u /* "PAG1" */
-#define PAM_GRASP_VERSION 1u
+#define PAM_GRASP_VERSION 2u
 #define PAM_GRASP_SLOTS 16
 #define PAM_GRASP_MAX_OBJ 32
 
@@ -41,7 +41,8 @@ typedef struct {
   float closing[3];      /* @100 unit, contact 0 -> contact 1 */
   float width;           /* @112 object width between the contacts (m) */
   float open;            /* @116 suggested jaw opening (m) */
-  char name[40];         /* @120 NUL-terminated */
+  char name[28];         /* @120 NUL-terminated */
+  float tcp_target[3];   /* @148 where to put the gripperframe (fixed-jaw tip): contact midpoint - closing * width/2 (v2) */
 } pam_grasp_obj;         /* 160 bytes */
 
 typedef struct {

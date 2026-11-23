@@ -117,7 +117,7 @@ pub fn relative(mem: &memory::Memory, live: &HashMap<u32, Live>, q_now: &[f64; 6
 // ---- 공유 메모리 /dev/shm/pam_grasp (include/pam_grasp.h 와 같은 배치) ----
 
 pub const MAGIC: u32 = 0x3147_4150; // "PAG1"
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const SLOTS: usize = 16;
 pub const MAX_OBJ: usize = 32;
 pub const OBJ_BYTES: usize = 160;
@@ -199,7 +199,7 @@ impl Shm {
                 let o = s.add(SLOT_HEAD + j * OBJ_BYTES);
                 std::ptr::write_bytes(o, 0, OBJ_BYTES);
                 // 물체: id u32 @0, source u8 @4(1 live, 2 memory), conf f32 @8, age_ms f32 @12, T f32[12] @16,
-                // contacts f32[6] @64, approach f32[3] @88, closing f32[3] @100, width f32 @112, open f32 @116, name char[40] @120
+                // contacts f32[6] @64, approach f32[3] @88, closing f32[3] @100, width f32 @112, open f32 @116, name char[28] @120, tcp_target f32[3] @148
                 *(o as *mut u32) = r.id;
                 *o.add(4) = if r.source == "live" { 1 } else { 2 };
                 *(o.add(8) as *mut f32) = r.conf as f32;
@@ -223,7 +223,10 @@ impl Shm {
                 *(o.add(112) as *mut f32) = r.width as f32;
                 *(o.add(116) as *mut f32) = r.open as f32;
                 let nb = r.name.as_bytes();
-                std::ptr::copy_nonoverlapping(nb.as_ptr(), o.add(120), nb.len().min(39));
+                std::ptr::copy_nonoverlapping(nb.as_ptr(), o.add(120), nb.len().min(27));
+                for b in 0..3 {
+                    *(o.add(148 + 4 * b) as *mut f32) = r.tcp_target[b] as f32;
+                }
             }
             std::sync::atomic::fence(SeqCst);
             seq.store(2 * n, SeqCst);

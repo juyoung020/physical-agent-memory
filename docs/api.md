@@ -66,7 +66,7 @@ objects.json 물체 항목의 주요 필드: `id` · `name`(이름 표 최다 �
 
 ## `/api/grasp` — gripper-relative grasps
 
-`GET /api/grasp?id=<id>` → `{frame:"gripper", T_gripper_object (3×4 row-major), contacts[2], approach, closing_axis, width, open, source:"live"|"memory", age_ms, conf, t}`; without `id` → `{t, frame, objects:[…]}` for every confirmed object.
+`GET /api/grasp?id=<id>` → `{frame:"gripper", T_gripper_object (3×4 row-major), contacts[2], approach, closing_axis, width, open, tcp_target, source:"live"|"memory", age_ms, conf, t}`; `tcp_target` is where the `gripperframe` (fixed-jaw tip) has to go so the object sits between the jaws (contact midpoint − closing axis × width/2); without `id` → `{t, frame, objects:[…]}` for every confirmed object.
 Frame = MJCF site `gripperframe`: +x approach (out of the fingertips), z jaw closing axis, y jaw hinge axis, metres.
 `live` = measured in the latest keyframe of the wrist camera (camera → gripper is the fixed MJCF + mount transform), `memory` = world memory moved by the current FK (half confidence).
 The same data per frame in shared memory `/dev/shm/pam_grasp` (seqlock slots + futex, layout in `include/pam_grasp.h`), written with `--live`.
