@@ -348,6 +348,10 @@ pub fn main(args: &[String]) {
             let sh = shots(&robot, &recs, kin::CAM_LAG_S, 1);
             println!("{}", stereounit(&sh));
         }
+        Some("stdump") => {
+            let recs: Vec<_> = args[2..].iter().map(|p| crate::home(p)).collect();
+            stdump(&robot, &recs, &crate::home(&args[1]));
+        }
         Some("stfit") => {
             let recs: Vec<_> = args[1..].iter().map(|p| crate::home(p)).collect();
             stfit(&robot, &recs);
@@ -1235,4 +1239,80 @@ pub fn stfit(robot: &kin::Robot, recs: &[std::path::PathBuf]) {
         }
     }
     println!("{}", serde_json::json!({"frames": n, "fit_ok": ok, "a_p50": med(&mut a_s)}));
+}
+
+/// mapeval stdump <출력> <기록…>: CUDA 스테레오(infer/mapstereo, mst_run) 확인용 장면 덤프.
+/// frames.txt 한 줄 = 번호 w h fx fy cx cy k1 k2 p1 p2 k3 T_wc(16, OpenCV: x 오른쪽 · y 아래 · z 앞, 화소 중심 정수),
+/// rgb_<번호>.raw(u8 RGB), z_<번호>.f32(책상 맞춤한 DA3 깊이, 미터).
+/// 자세(PAM_STDUMP_POSE): fk(기본) · slam(SLAM 자세) · hybrid(회전 = SLAM, 위치 = FK)
+pub fn stdump(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) {
+    use std::io::Write;
+    let f = std::env::var("PAM_DA3FILE").unwrap_or_else(|_| "~/skillarm/vla/data/osd_real/teach/da3.dl".into());
+    let da3 = crate::depth::Da3File::open(&crate::home(&f)).unwrap();
+    let excl = pipe::Excl::new(robot, &crate::home("~/skillarm/models/so101/assets"));
+    let mode = std::env::var("PAM_STDUMP_POSE").unwrap_or_else(|_| "fk".into());
+    std::fs::create_dir_all(out).unwrap();
+    let mut ft = std::fs::File::create(out.join("frames.txt")).unwrap();
+    let mut n = 0;
+    let mut write = |rgb: &[u8], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, z: &[f32]| {
+        // kin 카메라(x 오른쪽 · y 위 · −z 앞) → OpenCV: y · z 열 뒤집기
+        let m = cam.r;
+        let rc = [[m[0][0], -m[0][1], -m[0][2]], [m[1][0], -m[1][1], -m[1][2]], [m[2][0], -m[2][1], -m[2][2]]];
+        let d = intr.dist;
+        let mut s = format!("{n} {w} {h} {} {} {} {} {} {} {} {} {}", intr.f, intr.fy, intr.cx - 0.5, intr.cy - 0.5, d[0], d[1], d[2], d[3], d[4]);
+        for i in 0..3 {
+            s += &format!(" {} {} {} {}", rc[i][0], rc[i][1], rc[i][2], cam.p[i]);
+        }
+        s += " 0 0 0 1";
+        writeln!(ft, "{s}").unwrap();
+        std::fs::write(out.join(format!("rgb_{n:04}.raw")), rgb).unwrap();
+        let zb: Vec<u8> = z.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(out.join(format!("z_{n:04}.f32")), zb).unwrap();
+        n += 1;
+    };
+    let mut sr = if mode == "fk" {
+        None
+    } else {
+        // 모든 장면을 내보내게 게이트를 엶
+        unsafe {
+            std::env::set_var("PAM_GATE_MM", "1e9");
+            std::env::set_var("PAM_GATE_DEG", "1e9");
+        }
+        Some(crate::slamrun::SlamRun::start().unwrap_or_else(|e| panic!("{e}")))
+    };
+    let mut drain = |sr: &mut crate::slamrun::SlamRun, write: &mut dyn FnMut(&[u8], usize, usize, &kin::Pose, &kin::Intr, &[f32])| {
+        for pl in sr.poll() {
+            let cam = if mode == "hybrid" { kin::Pose { p: pl.p.fk.p, r: pl.cam.r } } else { pl.cam };
+            write(&pl.p.rgb, pl.p.w, pl.p.h, &cam, &pl.p.intr, &pl.p.z);
+        }
+    };
+    let mut t_seq = 0f64;
+    for r in recs {
+        for it in source::load(r, kin::CAM_LAG_S).unwrap() {
+            let q = kin::rec_to_rad(&it.state);
+            let Some((rgb, w, h, cam, intr, z, _ex)) = kf_depth(robot, &da3, &excl, &it.jpg, &q) else { continue };
+            match sr.as_mut() {
+                None => write(&rgb, w, h, &cam, &intr, &z),
+                Some(sr) => {
+                    t_seq += 1.0 / 15.0;
+                    sr.push(crate::slamrun::Pending { t: t_seq, rgb, w, h, z, conf: vec![], intr, q, fk: cam, depth_ok: true });
+                    let t0 = std::time::Instant::now();
+                    while sr.n_out + 1 < sr.n_in && t0.elapsed().as_secs_f64() < 2.0 {
+                        drain(sr, &mut write);
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    drain(sr, &mut write);
+                }
+            }
+        }
+    }
+    if let Some(sr) = sr.as_mut() {
+        let t0 = std::time::Instant::now();
+        while sr.n_out < sr.n_in && t0.elapsed().as_secs_f64() < 5.0 {
+            drain(sr, &mut write);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drain(sr, &mut write);
+    }
+    eprintln!("stdump: {n} 장면 ({mode})");
 }

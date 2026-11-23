@@ -71,6 +71,8 @@ pub struct SlamRun {
     pub n_ok: u64,
     pub n_held: u64,
     pub n_released: u64,
+    /// 사진 시각 → 확신 자세가 나온 때까지(ms, 최근 300 장)
+    pub lat_ms: VecDeque<f64>,
     pub n_dropped: u64,
     since_reset: u64,
 }
@@ -123,6 +125,7 @@ impl SlamRun {
             n_ok: 0,
             n_held: 0,
             n_released: 0,
+            lat_ms: VecDeque::new(),
             n_dropped: 0,
             since_reset: 0,
         })
@@ -238,6 +241,14 @@ impl SlamRun {
             self.pose_ok = ok;
             if ok {
                 self.n_ok += 1;
+                // 사진 시각 → 지도에 넣을 자세가 나온 때(깊이 일꾼 + SLAM 큐 + 위치 루프)
+                let lat = (crate::source::now() - p.t) * 1e3;
+                if (0.0..10_000.0).contains(&lat) {
+                    self.lat_ms.push_back(lat);
+                    while self.lat_ms.len() > 300 {
+                        self.lat_ms.pop_front();
+                    }
+                }
                 out.push(Placed { p, cam, d_mm, d_deg });
             } else {
                 self.n_held += 1;
@@ -297,8 +308,11 @@ impl SlamRun {
         a.sort_by(|x, y| x.total_cmp(y));
         b.sort_by(|x, y| x.total_cmp(y));
         let m = |v: &Vec<f64>| if v.is_empty() { f64::NAN } else { v[v.len() / 2] };
+        let mut l: Vec<f64> = self.lat_ms.iter().copied().collect();
+        l.sort_by(|x, y| x.total_cmp(y));
+        let q = |v: &Vec<f64>, f: f64| if v.is_empty() { f64::NAN } else { v[((v.len() - 1) as f64 * f) as usize] };
         serde_json::json!({"in": self.n_in, "out": self.n_out, "lost": self.n_lost, "corrected": self.n_corrected, "loops": self.n_loop, "loops_rejected": self.n_loop_rejected, "proximity": self.n_prox, "new_map": self.n_new_map,
-            "graph_blocks": self.n_graph, "nodes": self.nodes.len(), "pose_ok": self.pose_ok, "frames_ok": self.n_ok, "frames_held": self.n_held, "held_now": self.held.len(), "released": self.n_released, "dropped": self.n_dropped, "fk_vs_slam_mm_p50": m(&a), "fk_vs_slam_deg_p50": m(&b)})
+            "graph_blocks": self.n_graph, "nodes": self.nodes.len(), "pose_ok": self.pose_ok, "frames_ok": self.n_ok, "frames_held": self.n_held, "held_now": self.held.len(), "released": self.n_released, "dropped": self.n_dropped, "fk_vs_slam_mm_p50": m(&a), "fk_vs_slam_deg_p50": m(&b), "frame_to_pose_ms_p50": q(&l, 0.5), "frame_to_pose_ms_p95": q(&l, 0.95)})
     }
 }
 
