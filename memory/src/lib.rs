@@ -304,11 +304,21 @@ pub struct Frame<'a> {
     pub tcp: V3,
     /// 팔이 빨리 움직이는 중(흐림 · 시간 맞춤 오차가 큼): 자리 · 자세는 고치지 않고, 새 물체 · 안 보임 증거도 만들지 않음
     pub moving: bool,
+    /// 카메라 자세가 확실한지(지도 쪽 게이트: SLAM 추적 성공 · SLAM↔FK 차 ≤ 3 mm · 0.5° · 관절 느림 · DA3 배율 일관).
+    /// 거짓이면 `moving` 과 같이: 짝짓기 · 마지막 본 시각만, 자리 · 자세 · 새 물체 · 안 보임 증거 · 재식별 합치기는 하지 않음
+    pub pose_ok: bool,
     pub obs: Vec<Obs>,
     /// 화면의 다른 물체 마스크(가림 판정): 화소 (u, v) 가 어떤 관측 마스크 안인지
     pub covered: &'a dyn Fn(f64, f64) -> Option<usize>,
     /// 화면에서 쓰지 않는 곳(집게가 보이는 곳)
     pub excluded: &'a dyn Fn(f64, f64) -> bool,
+}
+
+impl Frame<'_> {
+    /// 이 장면으로 자리 · 증거를 고치지 않음(팔이 빠름 또는 자세가 불확실)
+    pub fn hold(&self) -> bool {
+        self.moving || !self.pose_ok
+    }
 }
 
 /// 기억 사건(history.jsonl 한 줄)
@@ -423,7 +433,7 @@ impl Memory {
         pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut used_o = vec![false; self.objects.len()];
         for &(_, j, i, moved) in &pairs {
-            if rep.matched[j].is_some() || used_o[i] || (moved && f.moving) {
+            if rep.matched[j].is_some() || used_o[i] || (moved && f.hold()) {
                 continue;
             }
             // 옮겨짐 짝은 옛 자리 근처에 다른 관측이 같은 물체로 짝지어질 수 있으면 미룬다 — 큰 점수 순이라 이미 처리됨
@@ -433,7 +443,7 @@ impl Memory {
         }
         // 2) 짝 없는 관측 → 새 물체(잠정)
         for (j, ob) in f.obs.iter().enumerate() {
-            if rep.matched[j].is_some() || ob.partial || f.moving {
+            if rep.matched[j].is_some() || ob.partial || f.hold() {
                 continue;
             }
             // 이미 있는 물체 발자국(돌린 직사각형 + 1 cm) 안이면 같은 물체의 다른 모습 · 조각으로 보고 새로 만들지 않음
@@ -493,7 +503,7 @@ impl Memory {
         let cam_h = f.cam.p[2] - kin::DESK_Z;
         let mut rechecks = 0;
         for i in 0..self.objects.len() {
-            if used_o[i] || !self.objects[i].confirmed || cam_h < 0.06 || f.moving {
+            if used_o[i] || !self.objects[i].confirmed || cam_h < 0.06 || f.hold() {
                 continue;
             }
             let o = &self.objects[i];
@@ -681,11 +691,11 @@ impl Memory {
         // 자리 · 자세: 일부만 보인 관측은 처음 자리 외엔 쓰지 않음
         let gain = if moved { 1.0 } else if o.n_obs < 5 { 0.5 } else { 0.25 };
         // 시간 맞춤 진단: 같은 방문 안에서 관측 중심이 흩어진 정도(정지 물체면 자세 오차)
-        if !ob.partial && !f.moving && !moved {
+        if !ob.partial && !f.hold() && !moved {
             let d = ((o.pos[0] - ob.ctr[0]).powi(2) + (o.pos[1] - ob.ctr[1]).powi(2)).sqrt();
             o.spread = 0.95 * o.spread + 0.05 * d * d;
         }
-        if (!ob.partial || moved) && !f.moving {
+        if (!ob.partial || moved) && !f.hold() {
             let jump = ((o.pos[0] - ob.ctr[0]).powi(2) + (o.pos[1] - ob.ctr[1]).powi(2)).sqrt();
             o.pos[0] += gain * (ob.ctr[0] - o.pos[0]);
             o.pos[1] += gain * (ob.ctr[1] - o.pos[1]);
@@ -719,7 +729,7 @@ impl Memory {
             v.t1 = t;
         }
         // 외곽선: 화면 가운데에서 본 온전한 관측(옮겨졌으면 새로)
-        if !ob.partial && !f.moving && ob.hull.len() >= 3 && (moved || ob.off_center <= o.shape_q + 0.05 || t - o.last_pose < 1e-9 && o.shape.is_empty()) {
+        if !ob.partial && !f.hold() && ob.hull.len() >= 3 && (moved || ob.off_center <= o.shape_q + 0.05 || t - o.last_pose < 1e-9 && o.shape.is_empty()) {
             o.shape = ob.hull.clone();
             o.shape_q = ob.off_center;
         }

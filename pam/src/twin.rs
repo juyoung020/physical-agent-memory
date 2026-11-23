@@ -17,6 +17,8 @@ struct Cand {
     approach: [f64; 3],
     width_dir: [f64; 3],
     width: f64,
+    /// 0 = pos 가 두 패드 접촉점 가운데(기본), 1 = gripperframe
+    tcp: c_int,
 }
 #[repr(C)]
 struct PlanRes {
@@ -28,6 +30,8 @@ struct PlanRes {
     min_clearance: f64,
     track_error: f64,
     time_us: [f64; 3],
+    /// 가장 낮은 턱이 책상에 닿지 않게 접근 반대로 올린 거리(m, 얇은 물체)
+    grasp_raise: f64,
 }
 
 type Create = unsafe extern "C" fn(*const c_char, c_int, *mut c_char, c_int) -> *mut c_void;
@@ -127,7 +131,7 @@ fn plan(l: &Lib, r: &Req) -> Value {
         .iter()
         .map(|g| {
             let d = kin::unit(kin::sub(g.contacts[1], g.contacts[0]));
-            Cand { object: obj, pos: up(g.center), approach: g.approach, width_dir: d, width: g.open }
+            Cand { object: obj, pos: up(g.center), approach: g.approach, width_dir: d, width: g.open, tcp: 0 }
         })
         .collect();
     if cands.is_empty() {
@@ -145,7 +149,7 @@ fn plan(l: &Lib, r: &Req) -> Value {
             json!({"status": names.get(o.status as usize).copied().unwrap_or("?"), "detail": o.detail,
                 "reason": unsafe { CStr::from_ptr(o.reason.as_ptr()) }.to_string_lossy(),
                 "waypoints": o.waypoint.iter().map(|w| w[..nq].to_vec()).collect::<Vec<_>>(),
-                "min_clearance": o.min_clearance, "track_error": o.track_error, "time_us": o.time_us,
+                "min_clearance": o.min_clearance, "track_error": o.track_error, "time_us": o.time_us, "grasp_raise": o.grasp_raise,
                 "grasp": {"center": g.center, "approach": g.approach, "contacts": g.contacts, "open": g.open}})
         })
         .collect();

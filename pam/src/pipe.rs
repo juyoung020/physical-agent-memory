@@ -15,6 +15,9 @@ pub enum Segmenter {
 
 pub struct Perception {
     pub seg: Segmenter,
+    /// 카메라 자세가 확실한지(지도 쪽 게이트가 장면마다 넣음, 기본 참): 거짓이면 기억은 자리 · 증거를 고치지 않고,
+    /// 집게 상대좌표는 이 장면을 live 로 쓰지 않음(기억으로 낮춤)
+    pub pose_ok: bool,
     /// 지난 장면에 팔이 움직이고 있었는지(멈춘 순간 키 사진)
     pub was_moving: bool,
     /// SAM 3 키 사진 간격(초, 2–5 Hz). 일꾼이 바쁘면 다음 장면으로 미룸
@@ -185,7 +188,7 @@ pub fn encode_jpg(rgb: &[u8], w: usize, h: usize, r: [usize; 4]) -> Option<Vec<u
 
 impl Perception {
     /// 비동기 여러 시점 깊이(있으면 참): 지금 장면을 일꾼에 맡기고(비어 있을 때), 끝난 결과를 책상에 맞춰 지도에 넣음
-    fn depth_async(pmap: &mut crate::pointmap::HeightMap, mono: &Option<crate::depth::Mono>, ms: &mut (f64, f64), robot: &kin::Robot, rgb: &[u8], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, q: &[f64; 6], t: f64, excl: &Excl) -> bool {
+    fn depth_async(pmap: &mut crate::pointmap::HeightMap, mono: &Option<crate::depth::Mono>, ms: &mut (f64, f64), pose_ok: &mut bool, robot: &kin::Robot, rgb: &[u8], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, q: &[f64; 6], t: f64, excl: &Excl) -> bool {
         let Some(wk) = mono.as_ref().and_then(|m| m.worker.as_ref()) else { return false };
         wk.submit(crate::depth::DepthJob { rgb: rgb.to_vec(), w, h, cam: *cam, intr: *intr, q: *q, t });
         let done = wk.drain();
@@ -199,15 +202,23 @@ impl Perception {
             let conf = (d.conf.len() == z.len()).then_some(&d.conf[..]);
             match mono.as_ref().and_then(|m| m.slam.as_ref()) {
                 // SLAM: 깊이 결과를 위치 루프에 넣고, 나온 장면은 SLAM 자세로(아래)
-                Some(s) => s.lock().unwrap().push(crate::slamrun::Pending { t: j.t, rgb: j.rgb.clone(), w: j.w, h: j.h, z, conf: d.conf.clone(), intr: j.intr, q: j.q, fk: j.cam }),
+                Some(s) => s.lock().unwrap().push(crate::slamrun::Pending { t: j.t, rgb: j.rgb.clone(), w: j.w, h: j.h, z, conf: d.conf.clone(), intr: j.intr, q: j.q, fk: j.cam, depth_ok: crate::depth::depth_ok(&d) }),
                 None => {
                     pmap.integrate(&crate::pointmap::MapFrame { rgb: &j.rgb, w: j.w, h: j.h, cam: j.cam, intr: j.intr, z: Some(&z), conf, skip: &skip, obj: None });
                 }
             }
+            // 스테레오 기준 점(FK 기선 삼각측량, 맞춤 안쪽)은 높은 무게로 지도에
+            if !d.stereo_pts.is_empty() {
+                pmap.add_points(&d.stereo_pts);
+            }
             *ms = (d.ms, tp.elapsed().as_secs_f64() * 1e3);
         }
         if let Some(s) = mono.as_ref().and_then(|m| m.slam.as_ref()) {
-            let placed = s.lock().unwrap().poll();
+            let mut g = s.lock().unwrap();
+            let placed = g.poll();
+            // 자세 확신(지도 쪽 게이트): 기억 갱신 · live 잡기도 이것을 따름
+            *pose_ok = g.pose_ok;
+            drop(g);
             for pl in placed {
                 let p = &pl.p;
                 let ex = excl.now_q(robot, &p.q, &p.intr);
@@ -221,7 +232,7 @@ impl Perception {
     /// 지도만 쌓기(물체 처리 없이): 책상이 안 보이는 장면. 깊이 = 여러 시점 깊이(미터) 또는 단안 깊이 + 마지막 책상 맞춤 a · b
     fn map_only(&mut self, robot: &kin::Robot, rgb: &[u8], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, q: &[f64; 6], t: f64, excl: &Excl) {
         let mut ms = (self.depth_ms, self.pmap_ms);
-        if Self::depth_async(&mut self.pmap, &self.mono, &mut ms, robot, rgb, w, h, cam, intr, q, t, excl) {
+        if Self::depth_async(&mut self.pmap, &self.mono, &mut ms, &mut self.pose_ok, robot, rgb, w, h, cam, intr, q, t, excl) {
             (self.depth_ms, self.pmap_ms) = ms;
             return;
         }
@@ -519,7 +530,7 @@ impl Perception {
         };
         let excluded = |u: f64, v: f64| ex.contains(u, v);
         let _ = held_dets;
-        let frame = Frame { t, cam, intr, joints, grip: state[5], tcp, moving, obs, covered: &covered_any, excluded: &excluded };
+        let frame = Frame { t, cam, intr, joints, grip: state[5], tcp, moving, pose_ok: self.pose_ok, obs, covered: &covered_any, excluded: &excluded };
         let rgb_ref = &rgb;
         let mut recheck = |bb: &[usize; 4]| -> Option<Vec<f32>> {
             let (x0, y0, x1, y1) = (bb[0].min(w), bb[1].min(h), bb[2].min(w), bb[3].min(h));
@@ -556,7 +567,7 @@ impl Perception {
             let zmap = mono_src.as_ref().and_then(|m| m.a.as_ref()).map(|a| &a.z[..]);
             let mf = crate::pointmap::MapFrame { rgb: &rgb, w, h, cam, intr, z: zmap, conf: None, skip: &skip, obj: Some(&obj) };
             let mut ms = (self.depth_ms, self.pmap_ms);
-            let asy = map && Self::depth_async(&mut self.pmap, &self.mono, &mut ms, &mem.robot, &rgb, w, h, &cam, &intr, &q, t, excl);
+            let asy = map && Self::depth_async(&mut self.pmap, &self.mono, &mut ms, &mut self.pose_ok, &mem.robot, &rgb, w, h, &cam, &intr, &q, t, excl);
             if asy {
                 (self.depth_ms, self.pmap_ms) = ms;
             } else if map {
@@ -584,7 +595,7 @@ impl Perception {
                 let pts = crate::pointmap::mask_points(&rgb, w, &dets[*k], &cam, &intr, depth, self.plane_h);
                 let Some(o) = mem.objects.iter_mut().find(|o| o.id == *id) else { continue };
                 // 집게 기준 잡기(live): 이번 사진의 점만으로, 같은 q 의 집게 자세와 함께(카메라 → 집게 고정 변환만 남음)
-                if pts.len() > 20 {
+                if pts.len() > 20 && self.pose_ok {
                     let xyz: Vec<[f64; 3]> = pts.iter().map(|(p, _)| [p[0] as f64, p[1] as f64, p[2] as f64]).collect();
                     if let Some(g) = memory::geom::grasps_from_points(&xyz, memory::store::MAX_OPEN - 0.015).into_iter().next() {
                         let yaw = kept[j].1.yaw;

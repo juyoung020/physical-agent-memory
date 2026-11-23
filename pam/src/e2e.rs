@@ -46,6 +46,17 @@ pub fn main(args: &[String]) {
             _ => {}
         }
     }
+    // GPU 규칙: 빈 메모리 6 GB 미만이면 시작하지 않음(실시간 서버 우선, 재생 최고 약 5 GB)
+    let free_mb = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().lines().next().and_then(|l| l.trim().parse::<u64>().ok()))
+        .unwrap_or(0);
+    if free_mb < 6000 && std::env::var_os("PAM_E2E_FORCE").is_none() {
+        eprintln!("e2e: GPU 빈 메모리 {free_mb} MB < 6000 MB — 나중에(PAM_E2E_FORCE=1 이면 그냥)");
+        std::process::exit(2);
+    }
     std::fs::create_dir_all(&out).unwrap();
     let mut rows: Vec<(String, String, String)> = vec![];
     let mut row = |a: &str, b: String, c: &str| {
@@ -114,6 +125,20 @@ pub fn main(args: &[String]) {
     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let st: Vec<String> = v["candidates"].as_array().map(|a| a.iter().map(|c| format!("{}({:.0} us)", c["status"].as_str().unwrap_or("?"), c["time_us"].as_array().map(|t| t.iter().filter_map(|x| x.as_f64()).sum::<f64>()).unwrap_or(0.0))).collect()).unwrap_or_default();
     row("API twin plan", format!("{code}, {ms:.1} ms, best {}, {:?} {}", v["best"], st, v["error"].as_str().unwrap_or("")), if code == 200 && v["error"].is_null() { "ok" } else { "FAIL" });
+    // 계획 성공 지표: 책상 위 굳은 물체마다 계획해서 통과(best ≥ 0) 몫
+    let ids: Vec<u64> = sc["objects"].as_array().map(|a| a.iter().filter(|o| o["state"] != "held").filter_map(|o| o["id"].as_u64()).collect()).unwrap_or_default();
+    let (mut okn, mut tried) = (0, 0);
+    for id in &ids {
+        let (_, _, b) = get(&format!("/api/twin/plan?id={id}"));
+        let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+        if v["candidates"].is_array() {
+            tried += 1;
+            if v["best"].as_i64().is_some_and(|x| x >= 0) {
+                okn += 1;
+            }
+        }
+    }
+    row("twin plan success", format!("{okn}/{tried} desk objects have a passing plan"), "");
 
     // 4) 지표(평가 파일)
     let lc = &r["location_err_cm"];
