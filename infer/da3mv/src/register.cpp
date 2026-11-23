@@ -1,5 +1,6 @@
 // pam-infer core 에 "da3mv" 로 등록: pam_depth_mv(호스트 사진) · pam_depth_frames(장치 프레임, 복사 없음).
 // 모델 폴더(dir) = DA3-LARGE 또는 DA3-GIANT. 엔진은 처음 부를 때 사진 크기로 만든다.
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -98,11 +99,22 @@ class Da3mvModel : public pam::Model {
 
  private:
   using Engine = d3::Engine;
+  // 처리 긴 변(PAM_DA3MV_RES, 기본 504 = 공식값). 14 의 배수가 아니거나 범위(224..1008) 밖이면 경고하고 504
+  static int proc_res() {
+    const char* s = std::getenv("PAM_DA3MV_RES");
+    if (!s) return 504;
+    const int r = std::atoi(s);
+    if (r < 224 || r > 1008 || r % 14 != 0) {
+      pam::log(pam::Level::Warn, "PAM_DA3MV_RES=%s 무시(14 의 배수 224..1008 만), 504 로", s);
+      return 504;
+    }
+    return r;
+  }
   Engine& engine(int w, int h, int n) {
     if (!e_ || w != w_ || h != h_ || n > maxn_) {
       e_.reset();
       maxn_ = std::max(n, 8);  // 시점 수가 늘어 엔진을 다시 만들면 키프레임 링이 비므로 넉넉히
-      e_ = std::make_unique<Engine>(dir_, w, h, maxn_, std::max(maxn_, 16), true, 504, al_);
+      e_ = std::make_unique<Engine>(dir_, w, h, maxn_, std::max(maxn_, 16), true, proc_res(), al_);
       e_->stream_opts = sopts_;
       w_ = w, h_ = h;
     }
