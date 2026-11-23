@@ -1,5 +1,7 @@
 // pam-infer core: CUDA 커널(엔진 밖 전 · 후처리, 기준 구현). API.md §5. 모두 비동기(stream)
 #pragma once
+#include <vector>
+
 #include "pam/tensor.hpp"
 
 namespace pam {
@@ -26,6 +28,9 @@ void attention_ref(const float* q, const float* k, const float* v, float* out, i
 // x [B,H,N,D] 에 RoPE(cos/sin [N, D/2]) — interleaved: (x0,x1),(x2,x3)… 쌍, 아니면 앞 절반 · 뒤 절반 쌍
 void rope_apply(float* x, const float* cos, const float* sin, int B, int H, int N, int D, bool interleaved, cudaStream_t s);
 // 마스크 로짓(lw×lh, f32) → ow×oh 이진(로짓 > thr), 쌍선형
+// RoPE 표(호스트): [2, n, dim/2] = cos 다음 sin. 2D 는 앞 절반 쌍 = 행, 뒤 절반 = 열
+std::vector<float> rope_table_1d(int n, int dim, float theta);
+std::vector<float> rope_table_2d(int h, int w, int dim, float theta);
 void mask_upsample_threshold(const float* logits, int lw, int lh, int ow, int oh, float thr, uint8_t* out, cudaStream_t s);
 
 }  // namespace pam

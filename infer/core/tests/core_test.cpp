@@ -8,7 +8,8 @@
 #include "pam/frame.hpp"
 #include "pam/kernels.cuh"
 #include "pam/parity.hpp"
-#include "pam/trt.hpp"
+#include "pam/ops.hpp"
+#include "pam/safetensors.hpp"
 
 using namespace pam;
 
@@ -105,29 +106,55 @@ int main() {
       }
     }
 
-  for (bool fp16 : {false, true}) {
-    Net net(st, fp16);
-    auto x = net.input("x", DType::F32, Shape{1, N, C});
-    auto t = net.layernorm(net.linear(x, "l"), "n");
-    t = net.transpose(net.reshape(t, Shape{1, N, H, D}), {0, 2, 1, 3});
-    std::vector<float> cs(rt.begin(), rt.begin() + N * D / 2), sn(rt.begin() + N * D / 2, rt.end());
-    t = net.rope(t, net.constant(cs, Shape{N, D / 2}), net.constant(sn, Shape{N, D / 2}), false);
-    t = net.attention(t, t, t, sc);
-    net.output(t, "y");
-    Engine e = net.build(std::string("/tmp/pam_core_test") + (fp16 ? "_h" : "_f"));
+  // 직접 연산(F16): linear(gemm) → LN → 머리 나눔 → RoPE → flash 주의 — CPU 기준과 비교, 그리고 CUDA 그래프로 다시
+  {
     Stream s;
-    Tensor xi = Tensor::empty(Shape{1, N, C}, DType::F32, s);
-    xi.upload(X.data(), s);
-    e.set_input("x", xi);
-    for (int k = 0; k < 3; ++k) e.run(s);  // 2 번째부터 CUDA 그래프
-    Tensor& out = e.output("y");
-    std::vector<float> got(out.shape().numel());
-    Tensor f = out.to(DType::F32, s);
-    f.download(got.data(), s);
+    ops::Weights w{&st, &s};
+    Tensor Wd = w.h("l.weight"), bd = w.f("l.bias"), gd = w.f("n.weight"), bnd = w.f("n.bias");
+    std::vector<__half> xh(N * C);
+    for (int i = 0; i < N * C; ++i) xh[i] = __float2half(X[i]);
+    Tensor xd = Tensor::empty(Shape{N, C}, DType::F16, s), yd = Tensor::empty(Shape{N, C}, DType::F16, s), zd = Tensor::empty(Shape{N, C}, DType::F16, s);
+    Tensor q4 = Tensor::empty(Shape{1, H, N, D}, DType::F16, s), od = Tensor::empty(Shape{1, H, N, D}, DType::F16, s);
+    Tensor cs = Tensor::empty(Shape{2, N, D / 2}, DType::F32, s);
+    cs.upload(rt.data(), s);
+    xd.upload(xh.data(), s);
+    auto h = [](const Tensor& t) { return static_cast<__half*>(t.data()); };
+    auto f = [](const Tensor& t) { return static_cast<float*>(t.data()); };
+    auto run = [&] {
+      ops::gemm(h(xd), C, h(Wd), f(bd), yd.data(), C, false, nullptr, N, C, C, ops::Act::None, s.get());
+      ops::layernorm(h(yd), nullptr, nullptr, f(gd), f(bnd), h(zd), N, C, 1e-6f, false, s.get());
+      // [N, H·D] 을 그대로 두고 간격판 주의(머리 h 의 원소 (n,d) = n·C + h·D + d), RoPE 도 제자리
+      ops::rope(h(zd), C, N, H, D, f(cs), f(cs) + N * D / 2, false, 0, s.get());
+      ops::Strides st{int64_t(N) * C, D, C}, so{int64_t(H) * N * D, int64_t(N) * D, D};
+      ops::attention_strided(h(zd), st, h(zd), st, h(zd), st, h(od), so, 1, H, N, N, D, sc, nullptr, s.get());
+    };
+    Graph gr;
+    prof().begin(s.get());
+    for (int k = 0; k < 3; ++k) gr.run("t", s, run);
+    auto pr = prof().end(s.get());
+    std::vector<__half> oh(H * N * D);
+    od.download(oh.data(), s);
     s.sync();
+    std::vector<float> got(H * N * D);
+    for (size_t i = 0; i < got.size(); ++i) got[i] = __half2float(oh[i]);
     Diff d = compare(got, ref);
-    printf("trt %s: linear+layernorm+rope+attention max|d| %.2e cos %.7f\n", fp16 ? "fp16" : "fp32", d.max_abs, d.cos);
-    PAM_CHECK(d.cos > (fp16 ? 0.999 : 0.99999), "trt mismatch");
+    printf("ops f16: gemm+layernorm+rope+flash attention max|d| %.2e cos %.7f (3 runs, %d launches counted, gpu %.3f ms)\n", d.max_abs, d.cos, pr.launches, pr.gpu_ms);
+    PAM_CHECK(d.cos > 0.9999, "ops mismatch");
+    // 큰 GEMM 속도(PE-L MLP 크기: 577×1024 · 4096×1024)
+    const int M2 = 577, K2 = 1024, N2 = 4096;
+    Tensor a2 = Tensor::empty(Shape{M2, K2}, DType::F16, s), w2 = Tensor::empty(Shape{N2, K2}, DType::F16, s), c2 = Tensor::empty(Shape{M2, N2}, DType::F16, s);
+    cudaMemsetAsync(a2.data(), 0, a2.bytes(), s.get());
+    cudaMemsetAsync(w2.data(), 0, w2.bytes(), s.get());
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    cudaEventRecord(e0, s.get());
+    for (int k = 0; k < 20; ++k) ops::gemm(h(a2), K2, h(w2), nullptr, c2.data(), N2, false, nullptr, M2, N2, K2, ops::Act::Gelu, s.get());
+    cudaEventRecord(e1, s.get());
+    cudaEventSynchronize(e1);
+    float ms;
+    cudaEventElapsedTime(&ms, e0, e1);
+    printf("gemm 577x4096x1024 +gelu: %.3f ms, %.1f TFLOPS\n", ms / 20, 2.0 * M2 * N2 * K2 / (ms / 20 * 1e-3) / 1e12);
   }
   // 커널: 기준 주의 · RoPE
   {

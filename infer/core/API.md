@@ -1,7 +1,8 @@
-# pam-infer core — 고정 API (v1.2, 2026-11-24)
+# pam-infer core — 고정 API (v2.0, 2026-11-24)
 
-PAM 의 신경망 추론 바탕. 모델(PE-Core · DINOv3 · SAM 3 · DA3 여러 시점)은 safetensors 를 직접 읽어 TensorRT 네트워크 정의 API(FP16)
-또는 직접 짠 CUDA 커널로 돈다. 언어는 C++17 · CUDA 12.8(sm_120), TensorRT 10.16. 파이썬 없음.
+PAM 의 신경망 추론 바탕. 모델(PE-Core · DINOv3 · SAM 3 · DA3 여러 시점 · SAM 3D)은 safetensors 를 직접 읽어 **직접 짠 CUDA 커널**로만 돈다
+(텐서 코어 GEMM, flash 식 주의, 퓨즈드 LN · RoPE · 활성). 언어는 C++17 · CUDA 12.8(sm_120). 파이썬 · TensorRT · cuBLAS 없음.
+의존성: CUDA 런타임(+ 드라이버), nvJPEG(프레임 디코드 — 직접 구현으로 바꿀 때까지 유일한 툴킷 라이브러리).
 
 ```text
 infer/
@@ -14,13 +15,13 @@ infer/
   rust/                 pam-infer-sys: C ABI 바인딩 + 안전한 감싸개
 ```
 
-빌드: `cmake -S infer -B infer/build -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc -DCMAKE_BUILD_TYPE=Release && cmake --build infer/build -j`.
+빌드: `cmake -S infer -B infer/build -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc -DCUDAToolkit_ROOT=/usr/local/cuda-12.8 -DCMAKE_BUILD_TYPE=Release && cmake --build infer/build -j`.
 산출물은 `infer/build/` 하나. Rust 는 `pam-infer-sys/build.rs` 가 이 빌드를 부르고 정적 라이브러리를 링크한다.
 
 ## 0. 성능 규칙(모든 모델 · 파이프라인)
 
-1. **직접 구현이 기본**: 핵심 연산은 손으로 짠 퓨즈드 CUDA 커널(전처리+정규화, QKV+RoPE, flash 식 주의, MLP+GELU, LayerNorm+잔차).
-   TensorRT(§4)는 같은 블록을 직접 커널과 벤치해 더 빠를 때만 쓰고, 그 비교표를 모델 폴더 `BENCH.md` 에 남긴다.
+1. **직접 구현만**: 모든 연산은 손으로 짠 CUDA 커널(§4 `pam::ops`, 모델 폴더의 퓨즈드 커널). TensorRT · cuBLAS · cuDNN 을 쓰지 않는다.
+   모델별 속도 · 정확도는 모델 폴더 `BENCH.md` 에(커널별 시간, CPU 기준 대비 오차).
 2. **복사 없음**: 프레임은 JPEG 바이트를 핀드 메모리로 한 번 올려 nvJPEG 로 푼 장치 버퍼(`pam_frame`, §7)를 모든 모델이 그대로 읽는다.
    모델 사이 결과(마스크 · 특징 · 깊이)도 장치에 머문다. 호스트로는 작은 결과(상자 · 점수 · 자세 · 지도 변경분)만 한 번 내린다.
 3. **호출 최소**: 프레임당 일을 CUDA 그래프로 잡는다(`pam::Graph`), 커널 수는 퓨전으로 줄이고, 동기화는 프레임 끝 한 번,
@@ -73,44 +74,21 @@ class SafeTensors {                 // 파일 mmap(여러 조각 파일은 model
 ```
 F32 · F16 · BF16 · I64 를 읽는다. `.pt`(pickle)는 읽지 않는다 — safetensors 가 없는 체크포인트는 HF 에 있는 safetensors 를 받는다.
 
-## 4. TensorRT 빌더 (`pam/trt.hpp`)
+## 4. 직접 연산 (`pam/ops.hpp`, namespace `pam::ops`)
 
-```cpp
-class Net {                         // INetworkDefinition(명시적 배치, strongly typed 아님) 감싸개. 가중치는 SafeTensors 에서 상수로
- public:
-  Net(const SafeTensors& w, bool fp16 = true);
-  using T = nvinfer1::ITensor*;
-  T input(const char* name, DType, Shape dims);          // -1 = 동적 축(아래 profile 로 범위)
-  void output(T, const char* name);
-  T weight(const std::string& name);                     // 상수 텐서(F32 로 읽어 fp16 빌드면 F16 상수)
-  // 기본 층(이름은 safetensors 접두사, 예 "blocks.3.attn")
-  T linear(T x, const std::string& prefix, bool bias = true);            // x[..., in] · W[out, in]ᵀ + b
-  T layernorm(T x, const std::string& prefix, float eps = 1e-6f);       // weight/bias
-  T rmsnorm(T x, const std::string& prefix, float eps = 1e-6f);
-  T conv2d(T x, const std::string& prefix, int stride, int pad, int groups = 1);
-  T gelu(T x, bool tanh_approx = false); T silu(T); T relu(T); T sigmoid(T);
-  T add(T, T); T mul(T, T); T scale(T, float); T matmul(T a, T b, bool ta = false, bool tb = false);
-  T softmax(T x, int axis);
-  T reshape(T, Shape); T transpose(T, std::vector<int> perm); T slice(T, int axis, int64_t start, int64_t len);
-  T concat(std::vector<T>, int axis); T mean(T x, int axis, bool keep);
-  // 주의(attention): q,k,v [B, H, N, D]. TensorRT 10 의 IAttention(지원되면, 융합 커널) 또는 matmul-softmax-matmul. mask 는 가산 [B,1|H,Nq,Nk]
-  T attention(T q, T k, T v, float scale, T mask = nullptr);
-  // RoPE: x [B, H, N, D]; cos/sin 표는 호출자가 만든 상수 [N, D/2](1D 또는 2D 축별, rope_table_* 로)
-  T rope(T x, T cos, T sin, bool interleaved);
-  T constant(const std::vector<float>& v, Shape s);
-  void profile(const char* input, Shape min, Shape opt, Shape max);    // 동적 축 범위
-  class Engine build(const std::string& cache_path, size_t workspace_mb = 1024);   // cache_path 에 plan 이 있고 가중치 · 빌더 버전이 같으면 읽기만
-};
-class Engine {
- public:
-  void set_input(const char* name, const Tensor&);       // 동적이면 모양도 이 텐서에서
-  Tensor& output(const char* name);                      // run 뒤 유효(엔진이 소유, 다음 run 이 덮음)
-  void run(Stream&);                                     // enqueueV3. 같은 모양 반복이면 CUDA 그래프로 잡아 다시 부름
-};
-std::vector<float> rope_table_1d(int n, int dim, float theta);           // [n, dim/2] cos, sin 을 이어 붙임
-std::vector<float> rope_table_2d(int h, int w, int dim, float theta);    // 축별(행 · 열 절반씩), DINOv3 · SAM 3 용
-```
-plan 캐시 열쇠 = 가중치 파일 크기 · 수정 시각 + 네트워크 서명(층 목록 해시) + TensorRT 버전. 캐시 폴더 기본 `~/pam/models/.trt/`.
+자료는 F16(연산 · 누적 F32), 바이어스 · 감마는 F32. 모두 장치 포인터 · 비동기, **할당 없음**(출력 버퍼는 호출자가 시작할 때 잡음) — 그래서 그대로 `pam::Graph` 로 잡힌다.
+
+| 함수 | 하는 일 |
+|---|---|
+| `gemm(A, lda, W, bias, C, ldc, out_f32, res, M, N, K, act, s)` | C = act(A·Wᵀ + bias) (+ res). 텐서 코어(WMMA 16×16×16), 64×64 타일. K 는 8 의 배수. `Act::{None, Gelu, GeluTanh, Silu, Relu}` 를 에필로그로 퓨즈 |
+| `attention(q, k, v, o, B, H, Nq, Nk, D, scale, s)` · `attention_strided(… Strides …, bias_hnn)` | flash 식(온라인 softmax, 중간 점수 행렬 없음), D ∈ {32, 64, 80, 128}. 간격판은 qkv 한 덩어리 · 머리 나누기 없이 바로 읽음, 가산 bias [H, Nq, Nk] 선택 |
+| `layernorm(x, res, res_out, g, b, y, rows, dim, eps, rms, s)` | 잔차 더하기 + LN(또는 RMSNorm) 퓨즈 |
+| `rope(x, ld, rows, H, D, cos, sin, interleaved, row_offset, s)` | 제자리, cos/sin [N, D/2] F32(호스트에서 `rope_table_1d/2d` 로 만들어 올림) |
+| `patchify` · `add` · `scale_add` · `act` · `l2norm` · `to_f32` · `to_f16` · `gather_rows` · `copy2d` | 조각 묻기(뒤에 gemm), 원소 연산, 행 모으기 |
+| `Weights{&st, &stream}.h(name)` · `.f(name)` | safetensors → 장치 F16 · F32(시작할 때 한 번) |
+
+`rope_table_1d(n, dim, theta)` · `rope_table_2d(h, w, dim, theta)` 는 `pam/kernels.cuh` 에(호스트 함수, [2, N, D/2] = cos 다음 sin).
+모델의 퓨즈드 커널(예: QKV + RoPE + 머리 나누기 한 번에)은 모델 폴더에 두고, 여러 모델이 쓰게 되면 ops 로 올린다(API.md 고침).
 
 ## 5. CUDA 커널 (`pam/kernels.cuh`, 스트림 인자 필수)
 
@@ -180,6 +158,7 @@ void pam_free_mesh(pam_mesh*);
 ## 8. 규칙
 
 - v1.1(2026-11-24): `pam_object_mesh` · `pam_free_mesh` · `Model::object_mesh` 추가(sam3d).
+- v2.0(2026-11-24): **TensorRT 제거**(§4 `Net` · `Engine` · plan 캐시 → `pam::ops` 직접 커널 + `pam::Graph`). cuBLAS 링크 제거.
 - 각 모델 폴더는 `register_model("kind", factory)` 로 C ABI 에 붙는다(`pam/registry.hpp`: `struct Model { virtual ~Model(); virtual int dim(); virtual int embed_images(...); … }` — 쓰지 않는 기능은 -2).
 - core API 를 바꿀 일이 생기면 이 문서를 먼저 고치고(버전 올림), 같은 커밋에 헤더를 바꾼다. 다른 에이전트 폴더는 고치지 않는다.
 - 가중치는 `~/pam/models/<kind>/`(git 밖), HF 토큰은 `~/.cache/huggingface/token` 을 쓰되 값은 어디에도 남기지 않는다.

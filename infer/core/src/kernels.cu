@@ -331,3 +331,33 @@ void mask_upsample_threshold(const float* lg, int lw, int lh, int ow, int oh, fl
 }
 
 }  // namespace pam
+
+#include <cmath>
+namespace pam {
+std::vector<float> rope_table_1d(int n, int dim, float theta) {
+  const int h = dim / 2;
+  std::vector<float> o(size_t(2) * n * h);
+  for (int p = 0; p < n; ++p)
+    for (int i = 0; i < h; ++i) {
+      const double f = p / std::pow(double(theta), 2.0 * i / dim);
+      o[size_t(p) * h + i] = float(std::cos(f));
+      o[size_t(n) * h + size_t(p) * h + i] = float(std::sin(f));
+    }
+  return o;
+}
+std::vector<float> rope_table_2d(int hh, int ww, int dim, float theta) {
+  const int h = dim / 2, q = h / 2, n = hh * ww;
+  std::vector<float> o(size_t(2) * n * h);
+  for (int y = 0; y < hh; ++y)
+    for (int x = 0; x < ww; ++x) {
+      const int p = y * ww + x;
+      for (int i = 0; i < h; ++i) {
+        const int pos = i < q ? y : x, k = i < q ? i : i - q;
+        const double f = pos / std::pow(double(theta), 2.0 * k / (dim / 2));
+        o[size_t(p) * h + i] = float(std::cos(f));
+        o[size_t(n) * h + size_t(p) * h + i] = float(std::sin(f));
+      }
+    }
+  return o;
+}
+}  // namespace pam

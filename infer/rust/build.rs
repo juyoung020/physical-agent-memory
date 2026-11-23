@@ -33,7 +33,7 @@ fn main() {
     println!("cargo:rustc-link-lib=static=pam_infer_core");
     println!("cargo:rustc-link-search=native={cuda}/lib64");
     println!("cargo:rustc-link-search=native=/usr/lib/x86_64-linux-gnu");
-    for l in ["nvinfer", "cudart", "cublas", "nvjpeg", "stdc++"] {
+    for l in ["cudart", "nvjpeg", "stdc++"] {
         println!("cargo:rustc-link-lib=dylib={l}");
     }
     println!("cargo:rerun-if-changed=../core");
