@@ -343,6 +343,15 @@ pub fn main(args: &[String]) {
             let pts = read_ply(&crate::home(&args[1]));
             println!("{}", tall(&pts, args[2].parse().unwrap()));
         }
+        Some("stereounit") => {
+            let recs: Vec<_> = args[1..].iter().map(|p| crate::home(p)).collect();
+            let sh = shots(&robot, &recs, kin::CAM_LAG_S, 1);
+            println!("{}", stereounit(&sh));
+        }
+        Some("stfit") => {
+            let recs: Vec<_> = args[1..].iter().map(|p| crate::home(p)).collect();
+            stfit(&robot, &recs);
+        }
         Some("gripcost") => {
             // mapeval gripcost <간격> <기록…>: 지금 보정(PAM_CALIB)의 집게 윤곽 에지 거리 px
             let every: usize = args[1].parse().unwrap();
@@ -1137,4 +1146,93 @@ pub fn tall(pts: &[([f32; 3], [u8; 3])], hmin: f64) -> serde_json::Value {
     let span = if along.is_empty() { f64::NAN } else { ((along[along.len() * 98 / 100] - along[along.len() * 2 / 100]) * 1000.0).round() };
     serde_json::json!({"points": sel.len(), "x_mm": [q(0, 0.02), q(0, 0.98)], "y_mm": [q(1, 0.02), q(1, 0.98)], "z_mm_above_desk": [q(2, 0.02) - kin::DESK_Z * 1000.0, q(2, 0.98) - kin::DESK_Z * 1000.0],
         "horizontal_span_mm": span, "axis_deg": ang.to_degrees().round(), "center_mm": [(mx * 1000.0).round(), (my * 1000.0).round()]})
+}
+
+/// 스테레오 깊이 단위 검증(정지 쓸기 기록): 장면마다 기선 2–12 cm 이웃과 정면 평행 깊이 훑기 → 스테레오 깊이 / 책상 평면 깊이(FK)
+/// 비의 분포. 책상이 대부분인 장면이면 봉우리가 1.0 이어야 함(물체 위 점은 1 보다 작음)
+pub fn stereounit(shots: &[Shot]) -> serde_json::Value {
+    let keys: Vec<mvs::Key> = shots.iter().map(|s| mvs::Key::new(&s.rgb, s.w, s.h, s.cam, s.intr)).collect();
+    let mut rat = vec![];
+    let mut per = vec![];
+    let mut rat_h = vec![];
+    for (i, s) in shots.iter().enumerate() {
+        let nb = mvs::pick_wide(&keys[i], &keys, 0.02, 0.12);
+        if nb.is_empty() {
+            continue;
+        }
+        let mut r1 = vec![];
+        mvs::sweep_depth(&keys[i], &nb, 4, &mut |u, v, d| {
+            let pz = crate::depth::plane_z(&s.cam, &s.intr, u as f64 + 0.5, v as f64 + 0.5);
+            if pz > 0.05 {
+                r1.push(d / pz);
+            }
+        });
+        if r1.len() >= 20 {
+            let mut c = r1.clone();
+            per.push(med(&mut c));
+        }
+        // 같은 이웃으로 높이 평면 훑기(책상과 나란한 평면) 비교
+        let skip = |_: usize, _: usize| false;
+        mvs::sweep_each(&keys[i], &nb, 4, &skip, &mut |u, v, best, margin, hh, ray| {
+            if best >= 0.85 && margin >= 0.1 {
+                let tt = (kin::DESK_Z + hh - s.cam.p[2]) / ray[2];
+                let p = kin::add(s.cam.p, kin::scale(ray, tt));
+                let dz = -kin::mtv(&s.cam.r, kin::sub(p, s.cam.p))[2];
+                let pz = crate::depth::plane_z(&s.cam, &s.intr, 2.0 * u as f64 + 1.0, 2.0 * v as f64 + 1.0);
+                if pz > 0.05 {
+                    rat_h.push(dz / pz);
+                }
+            }
+        });
+        rat.extend(r1);
+    }
+    let mut hist = vec![0usize; 30];
+    for r in &rat {
+        let b = ((r - 0.5) / 0.05).floor();
+        if (0.0..30.0).contains(&b) {
+            hist[b as usize] += 1;
+        }
+    }
+    let peak = (0..30).max_by_key(|&i| hist[i]).unwrap_or(0) as f64 * 0.05 + 0.525;
+    let mut hh = vec![0usize; 30];
+    for r in &rat_h {
+        let b = ((r - 0.5) / 0.05).floor();
+        if (0.0..30.0).contains(&b) {
+            hh[b as usize] += 1;
+        }
+    }
+    serde_json::json!({"height_sweep_points": rat_h.len(), "height_sweep_ratio_median": med(&mut rat_h.clone()), "height_sweep_hist": hh, "points": rat.len(), "frames_with_points": per.len(), "ratio_median": med(&mut rat.clone()), "ratio_peak": peak, "per_frame_median_p50": med(&mut per.clone()), "hist_0.5_to_2.0_step_0.05": hist})
+}
+
+/// stereo_fit 진단(기록 + DA3 파일 깊이): 장면마다 이웃 수 · 스테레오 점 · 매끈한 점 · 맞춤 결과
+pub fn stfit(robot: &kin::Robot, recs: &[std::path::PathBuf]) {
+    let f = std::env::var("PAM_DA3FILE").unwrap_or_else(|_| "~/skillarm/vla/data/osd_real/teach/da3.dl".into());
+    let da3 = crate::depth::Da3File::open(&crate::home(&f)).unwrap();
+    let excl = pipe::Excl::new(robot, &crate::home("~/skillarm/models/so101/assets"));
+    let mut keys: std::collections::VecDeque<mvs::Key> = Default::default();
+    let (mut ok, mut n) = (0, 0);
+    let mut a_s = vec![];
+    for r in recs {
+        for it in source::load(r, kin::CAM_LAG_S).unwrap() {
+            let q = kin::rec_to_rad(&it.state);
+            let Some((rgb, w, h, cam, intr, mut z, _ex)) = kf_depth(robot, &da3, &excl, &it.jpg, &q) else { continue };
+            let (nbn, nst) = {
+                let key = mvs::Key::new(&rgb, w, h, cam, intr);
+                let nb = mvs::pick_wide(&key, keys.make_contiguous(), 0.03, 0.12);
+                let mut nst = 0;
+                mvs::sweep_depth(&key, &nb, 4, &mut |_, _, _| nst += 1);
+                (nb.len(), nst)
+            };
+            let sf = crate::depth::stereo_fit(&mut keys, &rgb, w, h, &cam, &intr, &mut z);
+            n += 1;
+            if sf.a.is_finite() {
+                ok += 1;
+                a_s.push(sf.a);
+            }
+            if n % 20 == 0 {
+                eprintln!("frame {n}: nb {} stereo {nst} inl {} a {:.3} b {:.4} res {:.4}", nbn, sf.inliers, sf.a, sf.b, sf.rel_res);
+            }
+        }
+    }
+    println!("{}", serde_json::json!({"frames": n, "fit_ok": ok, "a_p50": med(&mut a_s)}));
 }

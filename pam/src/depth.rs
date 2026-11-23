@@ -505,12 +505,15 @@ pub fn stereo_fit(keys: &mut std::collections::VecDeque<crate::mvs::Key>, rgb: &
         if zz <= 0.05 || u < 5 || v < 5 || u + 5 >= w || v + 5 >= h {
             return;
         }
-        let smooth = [(4i64, 0i64), (-4, 0), (0, 4), (0, -4)].iter().all(|(dx, dy)| (zat((u as i64 + dx) as usize, (v as i64 + dy) as usize) - zz).abs() < 0.02 * zz);
+        let smooth = [(4i64, 0i64), (-4, 0), (0, 4), (0, -4)].iter().all(|(dx, dy)| (zat((u as i64 + dx) as usize, (v as i64 + dy) as usize) - zz).abs() < smooth_tol() * zz);
         if smooth {
             pairs.push((zz, d, u, v));
         }
     });
     let mut out = StereoFit { a: f64::NAN, b: 0.0, inliers: 0, rel_res: f64::NAN, points: vec![] };
+    if std::env::var("PAM_STEREO_DEBUG").is_ok() {
+        eprintln!("stereo_fit: nb {} smooth pairs {}", nb.len(), pairs.len());
+    }
     if pairs.len() >= 30 {
         let inl = |a: f64, b: f64, p: &(f64, f64, usize, usize)| (a * p.0 + b - p.1).abs() < 0.015 * p.1 + 0.002;
         let mut seed = 0x9E37_79B9u64;
@@ -541,6 +544,11 @@ pub fn stereo_fit(keys: &mut std::collections::VecDeque<crate::mvs::Key>, rgb: &
             }
         }
         let ins: Vec<&(f64, f64, usize, usize)> = pairs.iter().filter(|x| inl(ba, bb, x)).collect();
+        if std::env::var("PAM_STEREO_DEBUG").is_ok() {
+            let mut rr: Vec<f64> = pairs.iter().map(|p| p.1 / p.0).collect();
+            rr.sort_by(|a, b| a.total_cmp(b));
+            eprintln!("ransac: pairs {} best {} a {:.3} b {:.4} ratio p10 {:.2} p50 {:.2} p90 {:.2}", pairs.len(), ins.len(), ba, bb, rr[rr.len() / 10], rr[rr.len() / 2], rr[rr.len() * 9 / 10]);
+        }
         if ins.len() >= 30 && ins.len() * 2 >= pairs.len() {
             // 안쪽 점 최소제곱
             let n = ins.len() as f64;
@@ -596,3 +604,7 @@ pub fn depth_ok(d: &DepthDone) -> bool {
 
 /// 장면 시각 → (FK 기선 배율, 스테레오 점 수): 일꾼이 쓰고 align_metric_track 이 기록에 붙임
 static FK_LOG: std::sync::Mutex<std::collections::BTreeMap<u64, (f64, usize)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn smooth_tol() -> f64 {
+    std::env::var("PAM_STEREO_SMOOTH").ok().and_then(|s| s.parse().ok()).unwrap_or(0.02)
+}

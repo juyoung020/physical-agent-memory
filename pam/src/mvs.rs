@@ -289,9 +289,16 @@ pub fn sweep_depth(r: &Key, nb: &[&Key], step: usize, f: &mut dyn FnMut(usize, u
                     second = s;
                 }
             }
-            if best >= 0.85 && best - second >= 0.1 && bd.is_finite() {
+            if best >= ncc_min() && best - second >= margin_min() && bd.is_finite() {
                 f(2 * u + 1, 2 * v + 1, bd);
             }
         }
     }
+}
+
+fn ncc_min() -> f32 {
+    std::env::var("PAM_STEREO_NCC").ok().and_then(|s| s.parse().ok()).unwrap_or(0.85)
+}
+fn margin_min() -> f32 {
+    std::env::var("PAM_STEREO_MARGIN").ok().and_then(|s| s.parse().ok()).unwrap_or(0.1)
 }
