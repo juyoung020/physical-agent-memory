@@ -62,6 +62,20 @@ class Da3mvModel : public pam::Model {
       return -1;
     }
   }
+  // 스트리밍 설정(0 이하 = 기본). 엔진이 아직 없으면 만들 때 넣는다
+  int depth_config(const pam_depth_stream_opts* o) override {
+    d3::StreamOpts s;
+    if (o) {
+      if (o->kf_min_dist > 0) s.kf_min_dist = o->kf_min_dist;
+      if (o->kf_min_angle_deg > 0) s.kf_min_angle_deg = o->kf_min_angle_deg;
+      if (o->min_baseline > 0) s.sel.min_baseline = o->min_baseline;
+      if (o->max_dist > 0) s.sel.max_dist = o->max_dist;
+      if (o->max_angle_deg > 0) s.sel.max_angle_deg = o->max_angle_deg;
+    }
+    sopts_ = s;
+    if (e_) e_->stream_opts = s;
+    return 0;
+  }
   int depth_reset() override {
     if (e_) e_->stream_reset();
     return 0;
@@ -89,6 +103,7 @@ class Da3mvModel : public pam::Model {
       e_.reset();
       maxn_ = std::max(n, 8);  // 시점 수가 늘어 엔진을 다시 만들면 키프레임 링이 비므로 넉넉히
       e_ = std::make_unique<Engine>(dir_, w, h, maxn_, std::max(maxn_, 16), true, 504, al_);
+      e_->stream_opts = sopts_;
       w_ = w, h_ = h;
     }
     return *e_;
@@ -127,6 +142,7 @@ class Da3mvModel : public pam::Model {
   std::mutex mu_;
   std::map<void*, pam::Tensor> held_;
   d3::Allocator al_;
+  d3::StreamOpts sopts_;
   std::unique_ptr<Engine> e_;
   int w_ = 0, h_ = 0, maxn_ = 0;
 };

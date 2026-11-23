@@ -40,6 +40,8 @@ int main(int argc, char** argv) {
     std::printf("run %d: ret %d, depth[0] %.3f, gpu %.1f ms, core pool in use %.0f MB\n", it, r, depth[0], p.gpu_ms,
                 pam::memory_in_use() / 1048576.0);
   }
+  pam_depth_stream_opts so{0.05f, 0, 0.05f, 0, 0};  // 키프레임 · 고르기 5 cm
+  std::printf("config ret %d\n", pam_depth_config(m, &so));
   // 스트리밍: 같은 사진 · 조금씩 다른 자세로 몇 걸음
   for (int it = 0; it < 6; ++it) {
     float Ts[16] = {1, 0, 0, 0.03f * it, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
