@@ -8,6 +8,7 @@ mod llm;
 mod percept;
 mod plot;
 mod query;
+mod real;
 mod run;
 mod sim;
 
@@ -61,6 +62,7 @@ fn main() {
         }
         #[cfg(feature = "gpu")]
         "llm" => llm_cmd(&args[1..]),
+        "real" => real::run(&home("~/pam/data/real_trials"), &home(args.get(1).map(|s| s.as_str()).unwrap_or("~/pam/docs/results/real_failure_review.md"))),
         "llm-report" => llm::report(&home("~/pam/data/bench"), &home("~/pam/docs/results")),
         "run" => {
             let data = home(args.get(1).map(|s| s.as_str()).unwrap_or("~/pam/data/bench"));
