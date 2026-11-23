@@ -378,6 +378,8 @@ pub struct DepthDone {
     /// FK 기선 스테레오로 곱한 배율(NaN = 못 구함) · 스테레오 점 수
     pub fk_scale: f64,
     pub n_stereo: usize,
+    /// 맞춤 안쪽 스테레오 점(세계, 색): 지도에 높은 무게로
+    pub stereo_pts: Vec<(kin::V3, [u8; 3])>,
     pub ms: f64,
 }
 pub struct Da3MvWorker {
@@ -411,9 +413,13 @@ impl Da3MvWorker {
                     let t0 = std::time::Instant::now();
                     if let Ok((mut z, _, _)) = mv.run(&job.rgb, job.w, job.h, &job.cam, &job.intr) {
                         let conf = std::mem::take(&mut mv.conf);
-                        let (fk_scale, n_stereo) = fk_scale_fix(&mut keys, &job.rgb, job.w, job.h, &job.cam, &job.intr, &mut z);
+                        let sf = stereo_fit(&mut keys, &job.rgb, job.w, job.h, &job.cam, &job.intr, &mut z);
+                        // 잔차가 작을 때만 믿음(2 % 안)
+                        let fk_scale = if sf.rel_res < 0.02 { sf.a } else { f64::NAN };
+                        let n_stereo = sf.inliers;
+                        let stereo_pts = if fk_scale.is_finite() { sf.points } else { vec![] };
                         FK_LOG.lock().unwrap().insert(job.t.to_bits(), (fk_scale, n_stereo));
-                        let _ = dtx.send(DepthDone { job, z, conf, scale: mv.last_scale, views: mv.last_views, fk_scale, n_stereo, ms: t0.elapsed().as_secs_f64() * 1e3 });
+                        let _ = dtx.send(DepthDone { job, z, conf, scale: mv.last_scale, views: mv.last_views, fk_scale, n_stereo, stereo_pts, ms: t0.elapsed().as_secs_f64() * 1e3 });
                     }
                     b2.store(false, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -472,38 +478,113 @@ pub fn align_metric_track(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: 
     out
 }
 
-/// FK 기선 삼각측량으로 미터 배율 고정: 최근 키 사진(기선 2–12 cm)과 정면 평행 깊이 훑기 → 무늬 있는 화소의 스테레오 깊이 / 깊이 지도
-/// 중앙값(40 점 넘고 퍼짐 15 % 안, 0.5–2)을 z 에 곱함. 키 사진 고리도 갱신. 돌려줌: (곱한 배율 또는 NaN, 스테레오 점 수)
+/// 스테레오 기준 깊이 맞춤('스테레오가 기준, DA3 는 채우기'): 최근 키 사진(기선 3–12 cm)과 정면 평행 깊이 훑기로 얻은 믿을 만한 점 중
+/// DA3 깊이가 매끈한 곳(이웃 ±4 px 깊이 차 2 % 안, 물체 가장자리 번짐 제외)에서 스테레오 깊이 = a · DA3 + b 를 RANSAC(150 번, 안쪽 = 잔차
+/// 1.5 % + 2 mm)으로 맞추고 안쪽 점으로 다시 최소제곱. 안쪽 30 점 넘고 비율 50 % 넘고 a 0.4–2.5 면 z 를 고침.
+/// 키 사진 고리도 갱신. 돌려줌: (a, 안쪽 점 수, 잔차 중앙값 상대, 안쪽 스테레오 점(세계, 색))
 pub fn fk_scale_fix(keys: &mut std::collections::VecDeque<crate::mvs::Key>, rgb: &[u8], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, z: &mut [f32]) -> (f64, usize) {
+    let r = stereo_fit(keys, rgb, w, h, cam, intr, z);
+    (r.a, r.inliers)
+}
+
+pub struct StereoFit {
+    pub a: f64,
+    pub b: f64,
+    pub inliers: usize,
+    pub rel_res: f64,
+    pub points: Vec<(kin::V3, [u8; 3])>,
+}
+
+pub fn stereo_fit(keys: &mut std::collections::VecDeque<crate::mvs::Key>, rgb: &[u8], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, z: &mut [f32]) -> StereoFit {
     let key = crate::mvs::Key::new(rgb, w, h, *cam, *intr);
-    let nb = crate::mvs::pick_wide(&key, keys.make_contiguous(), 0.02, 0.12);
-    let mut rat = vec![];
+    let nb = crate::mvs::pick_wide(&key, keys.make_contiguous(), 0.03, 0.12);
+    let zat = |u: usize, v: usize| z[v.min(h - 1) * w + u.min(w - 1)] as f64;
+    let mut pairs: Vec<(f64, f64, usize, usize)> = vec![];
     crate::mvs::sweep_depth(&key, &nb, 4, &mut |u, v, d| {
-        let zz = z[v.min(h - 1) * w + u.min(w - 1)] as f64;
-        if zz > 0.05 {
-            rat.push(d / zz);
+        let zz = zat(u, v);
+        if zz <= 0.05 || u < 5 || v < 5 || u + 5 >= w || v + 5 >= h {
+            return;
+        }
+        let smooth = [(4i64, 0i64), (-4, 0), (0, 4), (0, -4)].iter().all(|(dx, dy)| (zat((u as i64 + dx) as usize, (v as i64 + dy) as usize) - zz).abs() < 0.02 * zz);
+        if smooth {
+            pairs.push((zz, d, u, v));
         }
     });
-    let mut s = f64::NAN;
-    if rat.len() >= 40 {
-        rat.sort_by(|a, b| a.total_cmp(b));
-        let m = rat[rat.len() / 2];
-        let mut d: Vec<f64> = rat.iter().map(|x| (x - m).abs()).collect();
-        d.sort_by(|a, b| a.total_cmp(b));
-        if d[d.len() / 2] < 0.15 * m && (0.5..2.0).contains(&m) {
-            s = m;
-            for x in z.iter_mut() {
-                *x *= m as f32;
+    let mut out = StereoFit { a: f64::NAN, b: 0.0, inliers: 0, rel_res: f64::NAN, points: vec![] };
+    if pairs.len() >= 30 {
+        let inl = |a: f64, b: f64, p: &(f64, f64, usize, usize)| (a * p.0 + b - p.1).abs() < 0.015 * p.1 + 0.002;
+        let mut seed = 0x9E37_79B9u64;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut best, mut ba, mut bb) = (0usize, 1.0, 0.0);
+        for _ in 0..150 {
+            let (i, j) = (rnd(pairs.len()), rnd(pairs.len()));
+            let (p, q) = (pairs[i], pairs[j]);
+            if (p.0 - q.0).abs() < 0.01 {
+                // 깊이가 비슷한 두 점: 원점 지나는 비율로
+                let a = p.1 / p.0;
+                let c = pairs.iter().filter(|x| inl(a, 0.0, x)).count();
+                if c > best {
+                    (best, ba, bb) = (c, a, 0.0);
+                }
+                continue;
+            }
+            let a = (p.1 - q.1) / (p.0 - q.0);
+            let b = p.1 - a * p.0;
+            let c = pairs.iter().filter(|x| inl(a, b, x)).count();
+            if c > best {
+                (best, ba, bb) = (c, a, b);
+            }
+        }
+        let ins: Vec<&(f64, f64, usize, usize)> = pairs.iter().filter(|x| inl(ba, bb, x)).collect();
+        if ins.len() >= 30 && ins.len() * 2 >= pairs.len() {
+            // 안쪽 점 최소제곱
+            let n = ins.len() as f64;
+            let (sx, sy) = (ins.iter().map(|p| p.0).sum::<f64>(), ins.iter().map(|p| p.1).sum::<f64>());
+            let (sxx, sxy) = (ins.iter().map(|p| p.0 * p.0).sum::<f64>(), ins.iter().map(|p| p.0 * p.1).sum::<f64>());
+            let den = n * sxx - sx * sx;
+            let (a, b) = if den.abs() > 1e-9 { let a = (n * sxy - sx * sy) / den; (a, (sy - a * sx) / n) } else { (ba, bb) };
+            if (0.4..2.5).contains(&a) {
+                let mut res: Vec<f64> = ins.iter().map(|p| ((a * p.0 + b - p.1) / p.1).abs()).collect();
+                res.sort_by(|x, y| x.total_cmp(y));
+                if res[res.len() / 2] >= 0.02 {
+                    out.rel_res = res[res.len() / 2];
+                    out.inliers = ins.len();
+                    return finish(keys, key, cam, out);
+                }
+                for x in z.iter_mut() {
+                    if *x > 0.0 {
+                        *x = (a * *x as f64 + b) as f32;
+                    }
+                }
+                let points = ins
+                    .iter()
+                    .map(|p| {
+                        let d = intr.cam_dir(p.2 as f64 + 0.5, p.3 as f64 + 0.5);
+                        let wp = kin::add(cam.p, kin::mv(&cam.r, kin::scale(d, p.1)));
+                        let o = (p.3 * w + p.2) * 3;
+                        (wp, [rgb[o], rgb[o + 1], rgb[o + 2]])
+                    })
+                    .collect();
+                out = StereoFit { a, b, inliers: ins.len(), rel_res: res[res.len() / 2], points };
             }
         }
     }
+    finish(keys, key, cam, out)
+}
+
+fn finish(keys: &mut std::collections::VecDeque<crate::mvs::Key>, key: crate::mvs::Key, cam: &kin::Pose, out: StereoFit) -> StereoFit {
     if keys.back().is_none_or(|k| kin::norm(kin::sub(k.cam.p, cam.p)) > 0.015) {
         keys.push_back(key);
         while keys.len() > 24 {
             keys.pop_front();
         }
     }
-    (s, rat.len())
+    out
 }
 
 static LAST_FIT_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
