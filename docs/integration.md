@@ -16,17 +16,16 @@ Status: **connected** = wired into `pam run` and on by default · **optional** =
 | Self mask (`kin::SelfMask`, map owner) | `Excl::now_q` | MuJoCo FK 1e-15 | connected: whole arm + C270 mount | on | — | — |
 | Gripper-relative grasp (`pam/src/grasp.rs`) | `/api/grasp`, `/dev/shm/pam_grasp` (`include/pam_grasp.h`) | — | connected | on (shm with `--live`) | — | 1.5 s before grasp: live axis 2.5° p50, position 20–23 mm p50 — a constant offset, likely `gripperframe` (fingertip) vs jaw pad centre; the reference point is being fixed |
 | Physics planner (`physics/`) | `libpamplan.so` `pp_planner_create` · `pp_scene_add_convex` · `pp_plan` (`physics/include/pamphys/plan.h`; desk z = 0 there, −0.015 here) | — | connected: `/api/twin/plan?id=&to=` → `pp_plan` (dlopen, one planner thread, desk boxes, top-3 memory grasps) | on | — | e2e: answers in 1 ms; top-down grasps of thin objects come back `collision` with the desk (clearance −8 to −11 mm) or `ik_fail` beyond ~0.3 m — grasp reference point to settle with physics |
-| LLM agent (`agent/`) | `agent::Agent::new` · `post` · `poll` · `confirm`, `agent::http::extra` | — | not yet: crate is outside the workspace | — | — | — |
+| LLM agent (`agent/`) | `agent::Agent::new` with `agent::world::Host`, `agent::http::extra` in front of the PAM handler — `pam/src/main.rs` `agent_for` | — | connected (workspace member) | on | chat panel (`/agent/chat.js`) | `/api/chat` 200 |
 | Write skill (skillarm) | `skillarm-write-server` :7757 / `libskillarm_write.so` `sa_write_plan` · `sa_write_execute`, via the agent's `write_text` tool | — | on hold (user) | — | — | — |
 | Benchmark (`bench/`) | own workspace (`pam-bench`), reads PAM memories and the SAM 3 cache | — | separate binary, not a workspace member (keeps the PAM build to one engine copy) | — | — | out of view: 3.4× faster, 2.7× fewer views (`bench/README.md`) |
 | Health | core v2.6 `pam_device_ok`, OOM = error for that call only; `tools/serve.sh` restarts the server on exit | — | connected | on | — | — |
-| skillarm rt input | `/dev/shm/skillarm_state` · `/dev/shm/skillarm_frames` (`skillarm/servo/shm.hpp`) | — | not yet: `pam/src/source.rs` reads 7755 / 7756 over TCP | — | — | — |
+| VLA (skillarm `run_real_unified`) | defined, not wired: before a VLA episode the runner calls `/api/query?q=<object>&k=1` → `view` (joint ticks of a pose that sees the object) as the start pose, and `/api/grasp?id=` (or `/dev/shm/pam_grasp`) → `T_gripper_object` as the target-object token; the VLA stays the only thing that moves the arm | — | not yet (owner: skillarm) | — | — | — |
+| skillarm rt input | `/dev/shm/skillarm_state` · `/dev/shm/skillarm_frames` (`skillarm/servo/shm.hpp`) — `source::start_live_shm` | — | connected: read-only mmap, seqlock, joints thinned to 100 Hz | on when the regions are alive (else 7755 / 7756) | — | 88 joint samples/s, 15 fps, frame age 60 ms |
 
 ## Order
 
-1. Query ranking and aliases: the benchmark's answer-only accuracy is 33 % (habitual places and look-alikes rank first), and user words miss memory names (box → container, tape not registered).
-2. Agent chat (`agent::http::extra` chained in front of the PAM handler, agent crate into the workspace).
-3. skillarm shared-memory input (`/dev/shm/skillarm_state` · `skillarm_frames`, zero copy, `pos_at_frame`).
+1. Query ranking and aliases (done in 4e17feb; to confirm with `pam-bench run`): answer-only accuracy was 33 %, user words missed memory names. Still open: high-resolution crops around remembered places for confirming views.
 4. Grasp reference point (jaw pad centre) for `/api/grasp` and `/api/twin/plan`.
 5. Map on the ondevice SLAM pipeline (map owner), then the 1 cm vs 5 cm DA3 baseline comparison.
 6. VLA connection point (start pose and target object token from memory) — definition only.

@@ -54,42 +54,6 @@ pub fn main(args: &[String]) {
     };
     println!("| step | result | ok |\n|---|---|---|");
 
-    // 1) 모델 연결 확인: 각 모듈 API 를 한 번씩
-    let models = crate::home("~/pam/models");
-    let jpg = std::fs::read(crate::home(FRAME)).expect("e2e 사진");
-    let (rgb, w, h) = crate::pipe::decode(&jpg).unwrap();
-    let t = Instant::now();
-    match vision::sam3::Sam3::new(&models.join("sam3"), &crate::home("~/pam/vocab/sam3_prompts.txt"), 0.4).and_then(|mut s| s.run(&rgb, w, h)) {
-        Ok(d) => row("SAM 3 segment", format!("{} instances, {:.0} ms (with load)", d.len(), t.elapsed().as_secs_f64() * 1e3), if d.is_empty() { "FAIL" } else { "ok" }),
-        Err(e) => row("SAM 3 segment", e, "FAIL"),
-    }
-    let t = Instant::now();
-    let pe = vision::text::TextEnc::load(&models.join("pe-core-l14-336"), 1).and_then(|tx| tx.encode("eraser").map(|v| v.len()));
-    row("PE-Core text", format!("{:?}, {:.0} ms", pe, t.elapsed().as_secs_f64() * 1e3), if pe.as_ref().is_ok_and(|n| *n == memory::DIM) { "ok" } else { "FAIL" });
-    let t = Instant::now();
-    let dn = vision::dino::Dino::new(&models.join("dinov3-vitb16")).and_then(|mut d| d.run_images(&[(rgb.clone(), w, h)]));
-    row("DINOv3 image", format!("{:?} dims, {:.0} ms", dn.as_ref().map(|v| v[0].len()), t.elapsed().as_secs_f64() * 1e3), if dn.is_ok() { "ok" } else { "FAIL" });
-    let t = Instant::now();
-    let robot = crate::load_robot();
-    let intr = robot.intrinsics(w, h);
-    let kk = [intr.f as f32, 0.0, intr.cx as f32, 0.0, intr.fy as f32, intr.cy as f32, 0.0, 0.0, 1.0];
-    let eye: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
-    match pam_infer::Model::open("da3mv", models.join("da3/DA3-LARGE").to_str().unwrap(), vision::GPU_MEM_MB, "").and_then(|mut m| m.depth_step(&rgb, w, h, &kk, &eye, 4)) {
-        Ok((d, _, i)) => {
-            let mut z: Vec<f32> = d.iter().copied().filter(|x| *x > 0.0).collect();
-            z.sort_by(|a, b| a.total_cmp(b));
-            row("DA3 depth_step", format!("median {:.3} m, {:.0} ms gpu, {:.0} ms with load", z.get(z.len() / 2).unwrap_or(&0.0), i.gpu_ms, t.elapsed().as_secs_f64() * 1e3), "ok")
-        }
-        Err(e) => row("DA3 depth_step", e, "not connected"),
-    }
-    let t = Instant::now();
-    let mask: Vec<u8> = (0..w * h).map(|i| u8::from((i % w).abs_diff(w / 2) < 40 && (i / w).abs_diff(h / 2) < 40)).collect();
-    let depth = vec![0.25f32; w * h];
-    match pam_infer::Model::open("sam3d", models.join("sam3d").to_str().unwrap(), vision::GPU_MEM_MB, "").and_then(|mut m| m.object_mesh(&rgb, w, h, &mask, Some(&depth), &kk)) {
-        Ok(m) => row("SAM 3D object_mesh", format!("{} faces, measured {}, {:.0} ms with load", m.faces.len(), m.face_label.iter().filter(|&&x| x != 0).count(), t.elapsed().as_secs_f64() * 1e3), "ok"),
-        Err(e) => row("SAM 3D object_mesh", e, "FAIL"),
-    }
-
     // 2) 녹화 재생(동기 키 사진) + 서버
     let mem = out.join("mem");
     let ev = out.join("eval.json");
@@ -180,6 +144,42 @@ pub fn main(args: &[String]) {
     row("viewer capture", png.display().to_string(), if ok && png.exists() { "ok" } else { "FAIL" });
     let _ = child.kill();
     let _ = child.wait();
+
+    // 6) 모델 연결 확인: 각 모듈 API 를 한 번씩(재생 프로세스가 끝난 뒤: 이 프로세스의 GPU 풀이 재생과 겹치지 않게)
+    let models = crate::home("~/pam/models");
+    let jpg = std::fs::read(crate::home(FRAME)).expect("e2e 사진");
+    let (rgb, w, h) = crate::pipe::decode(&jpg).unwrap();
+    let t = Instant::now();
+    match vision::sam3::Sam3::new(&models.join("sam3"), &crate::home("~/pam/vocab/sam3_prompts.txt"), 0.4).and_then(|mut s| s.run(&rgb, w, h)) {
+        Ok(d) => row("SAM 3 segment", format!("{} instances, {:.0} ms (with load)", d.len(), t.elapsed().as_secs_f64() * 1e3), if d.is_empty() { "FAIL" } else { "ok" }),
+        Err(e) => row("SAM 3 segment", e, "FAIL"),
+    }
+    let t = Instant::now();
+    let pe = vision::text::TextEnc::load(&models.join("pe-core-l14-336"), 1).and_then(|tx| tx.encode("eraser").map(|v| v.len()));
+    row("PE-Core text", format!("{:?}, {:.0} ms", pe, t.elapsed().as_secs_f64() * 1e3), if pe.as_ref().is_ok_and(|n| *n == memory::DIM) { "ok" } else { "FAIL" });
+    let t = Instant::now();
+    let dn = vision::dino::Dino::new(&models.join("dinov3-vitb16")).and_then(|mut d| d.run_images(&[(rgb.clone(), w, h)]));
+    row("DINOv3 image", format!("{:?} dims, {:.0} ms", dn.as_ref().map(|v| v[0].len()), t.elapsed().as_secs_f64() * 1e3), if dn.is_ok() { "ok" } else { "FAIL" });
+    let t = Instant::now();
+    let robot = crate::load_robot();
+    let intr = robot.intrinsics(w, h);
+    let kk = [intr.f as f32, 0.0, intr.cx as f32, 0.0, intr.fy as f32, intr.cy as f32, 0.0, 0.0, 1.0];
+    let eye: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    match pam_infer::Model::open("da3mv", models.join("da3/DA3-LARGE").to_str().unwrap(), vision::GPU_MEM_MB, "").and_then(|mut m| m.depth_step(&rgb, w, h, &kk, &eye, 4)) {
+        Ok((d, _, i)) => {
+            let mut z: Vec<f32> = d.iter().copied().filter(|x| *x > 0.0).collect();
+            z.sort_by(|a, b| a.total_cmp(b));
+            row("DA3 depth_step", format!("median {:.3} m, {:.0} ms gpu, {:.0} ms with load", z.get(z.len() / 2).unwrap_or(&0.0), i.gpu_ms, t.elapsed().as_secs_f64() * 1e3), "ok")
+        }
+        Err(e) => row("DA3 depth_step", e, "not connected"),
+    }
+    let t = Instant::now();
+    let mask: Vec<u8> = (0..w * h).map(|i| u8::from((i % w).abs_diff(w / 2) < 40 && (i / w).abs_diff(h / 2) < 40)).collect();
+    let depth = vec![0.25f32; w * h];
+    match pam_infer::Model::open("sam3d", models.join("sam3d").to_str().unwrap(), vision::GPU_MEM_MB, "").and_then(|mut m| m.object_mesh(&rgb, w, h, &mask, Some(&depth), &kk)) {
+        Ok(m) => row("SAM 3D object_mesh", format!("{} faces, measured {}, {:.0} ms with load", m.faces.len(), m.face_label.iter().filter(|&&x| x != 0).count(), t.elapsed().as_secs_f64() * 1e3), "ok"),
+        Err(e) => row("SAM 3D object_mesh", e, "FAIL"),
+    }
 
     let mut md = String::from("| step | result | ok |\n|---|---|---|\n");
     for (a, b, c) in &rows {
