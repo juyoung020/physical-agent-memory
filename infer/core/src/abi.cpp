@@ -132,6 +132,21 @@ int pam_depth_frames(pam_model* m, int n, pam_frame* const* fs, const float* K, 
     return m->m->depth_mv(n, p.data(), fs[0]->f->w, fs[0]->f->h, K, T, d, c);
   });
 }
+int pam_depth_step(pam_model* m, const uint8_t* rgb, int w, int h, const float* K, const float* T, int k, float* d, float* c,
+                   pam_depth_step_info* info) {
+  return guard(m, [&] { return m->m->depth_step(rgb, w, h, K, T, k, d, c, info); });
+}
+int pam_depth_step_frame(pam_model* m, pam_frame* f, const float* K, const float* T, int k, float* d, float* c, pam_depth_step_info* info) {
+  return guard(m, [&] {
+    int r = m->m->depth_step_frame(*f->f, K, T, k, d, c, info);
+    if (r != -3) return r;
+    warn_once(m, "depth_step");
+    return m->m->depth_step(f->host_rgb(), f->f->w, f->f->h, K, T, k, d, c, info);
+  });
+}
+int pam_depth_reset(pam_model* m) {
+  return guard(m, [&] { return m->m->depth_reset(); });
+}
 int pam_last_prof(pam_model* m, pam_prof* o) {
   if (!m || !o) return -1;
   auto& r = m->m->last_prof;

@@ -1,4 +1,4 @@
-# pam-infer core — 고정 API (v2.3, 2026-11-24)
+# pam-infer core — 고정 API (v2.4, 2026-11-24)
 
 PAM 의 신경망 추론 바탕. 모델(PE-Core · DINOv3 · SAM 3 · DA3 여러 시점 · SAM 3D)은 safetensors 를 직접 읽어 **직접 짠 CUDA 커널**로만 돈다
 (텐서 코어 GEMM, flash 식 주의, 퓨즈드 LN · RoPE · 활성). 언어는 C++17 · CUDA 12.8(sm_120). 파이썬 · TensorRT · cuBLAS 없음.
@@ -147,6 +147,14 @@ void pam_free_masks(pam_instance*, int n);
 // out_depth[n][h*w](미터, 사진 크기), out_conf 는 NULL 가능
 int pam_depth_mv(pam_model*, int n, const uint8_t* const* rgb, int w, int h, const float* K, const float* T_wc,
                  float* out_depth, float* out_conf);
+// 스트리밍 깊이(v2.4, DA3 여러 시점): 매 프레임 = 현재 사진 + 모델 안 키프레임 링에서 고른 k-1 장(고르기 · 인코딩 캐시 · 미터 크기는 모델 안).
+// K · T_wc 는 현재 사진의 것. out_depth · out_conf 는 NULL 가능(결과는 장치에 남음)
+typedef struct { float scale, gpu_ms, wall_ms; int views, keyframe, ring; } pam_depth_step_info;
+int pam_depth_step(pam_model*, const uint8_t* rgb, int w, int h, const float* K, const float* T_wc, int k, float* out_depth, float* out_conf,
+                   pam_depth_step_info* info);
+int pam_depth_step_frame(pam_model*, pam_frame*, const float* K, const float* T_wc, int k, float* out_depth, float* out_conf,
+                         pam_depth_step_info* info);   // 장치 프레임판, 모델에 없으면 호스트판으로(경고 한 번)
+int pam_depth_reset(pam_model*);
 ```
 ```c
 // 닫힌 물체 메쉬(SAM 3D Objects, kind "sam3d"): 사진 + 그 물체 마스크(사진 크기, 1 = 물체) + 깊이(사진 크기, 미터, OpenCV z,
@@ -162,6 +170,7 @@ void pam_free_mesh(pam_mesh*);
 
 ## 8. 규칙
 
+- v2.4(2026-11-24): `pam_depth_step` · `pam_depth_step_frame` · `pam_depth_reset`(스트리밍 깊이) 와 `Model::depth_step` · `depth_step_frame` · `depth_reset` 추가.
 - v2.3(2026-11-24): `pam_object_mesh` 에 깊이(`depth`, 미터) 인자, `pam_mesh.face_label`(관측/추정 면) 추가. `Model::object_mesh` 도 같게.
 - v1.1(2026-11-24): `pam_object_mesh` · `pam_free_mesh` · `Model::object_mesh` 추가(sam3d).
 - v2.2(2026-11-24): `ops::gemm_ls`(LayerScale 퓨즈) 추가.

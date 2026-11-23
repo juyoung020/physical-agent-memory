@@ -24,6 +24,10 @@ struct Model {
   virtual int segment_frame(Frame&, int, const char* const*, float, int, pam_instance**, int*) { return -3; }
   virtual int embed_boxes(Frame&, int, const int*, int, float*, int) { return -3; }
   virtual int depth_frames(int, Frame* const*, const float*, const float*, float*, float*) { return -3; }
+  // v2.4 스트리밍 깊이(pam_depth_step): 호스트판 -2 = 지원 안 함, 장치 프레임판 -3 = 호스트판으로 대신
+  virtual int depth_step(const uint8_t*, int, int, const float*, const float*, int, float*, float*, pam_depth_step_info*) { return -2; }
+  virtual int depth_step_frame(Frame&, const float*, const float*, int, float*, float*, pam_depth_step_info*) { return -3; }
+  virtual int depth_reset() { return -2; }
   ProfResult last_prof{};
 };
 using Factory = std::function<std::unique_ptr<Model>(const std::string& dir, const pam_opts& o)>;

@@ -47,6 +47,15 @@ int pam_segment_frame(pam_model*, pam_frame*, int n_prompts, const char* const* 
                       int* n_out);
 int pam_embed_boxes(pam_model*, pam_frame*, int n, const int* boxes_xyxy, int use_masks, float* out, int dim);
 int pam_depth_frames(pam_model*, int n, pam_frame* const* frames, const float* K, const float* T_wc, float* out_depth, float* out_conf);
+/* v2.4 스트리밍 깊이(DA3 여러 시점, kind "da3mv"): 매 프레임 = 현재 사진 + 모델 안 키프레임 링에서 고른 k-1 장.
+ * 키프레임 고르기 · 인코딩 캐시 · 미터 크기는 모델 안. K[9], T_wc[16](OpenCV 카메라 → 세계, 행 우선)은 현재 사진의 것.
+ * out_depth[h*w](미터) · out_conf 는 NULL 가능(결과는 장치에 남음). info 는 NULL 가능 */
+typedef struct { float scale, gpu_ms, wall_ms; int views, keyframe, ring; } pam_depth_step_info;
+int pam_depth_step(pam_model*, const uint8_t* rgb, int w, int h, const float* K, const float* T_wc, int k, float* out_depth, float* out_conf,
+                   pam_depth_step_info* info);
+int pam_depth_step_frame(pam_model*, pam_frame*, const float* K, const float* T_wc, int k, float* out_depth, float* out_conf,
+                         pam_depth_step_info* info);
+int pam_depth_reset(pam_model*);   /* 키프레임 링 비우기 */
 int pam_last_prof(pam_model*, pam_prof* out);
 typedef struct {
   int nv, nf;

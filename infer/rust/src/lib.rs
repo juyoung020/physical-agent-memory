@@ -52,7 +52,21 @@ pub struct Mesh {
     pub face_label: Vec<u8>,
 }
 
+/// 스트리밍 깊이 한 걸음의 정보(pam_depth_step_info)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DepthStepInfo {
+    pub scale: f32,
+    pub gpu_ms: f32,
+    pub wall_ms: f32,
+    pub views: c_int,
+    pub keyframe: c_int,
+    pub ring: c_int,
+}
+
 unsafe extern "C" {
+    fn pam_depth_step(m: *mut RawModel, rgb: *const u8, w: c_int, h: c_int, k: *const f32, t_wc: *const f32, kv: c_int, d: *mut f32, c: *mut f32, info: *mut DepthStepInfo) -> c_int;
+    fn pam_depth_reset(m: *mut RawModel) -> c_int;
     fn pam_object_mesh(m: *mut RawModel, rgb: *const u8, w: c_int, h: c_int, mask: *const u8, depth: *const f32, k: *const f32, out: *mut RawMesh) -> c_int;
     fn pam_free_mesh(x: *mut RawMesh);
     fn pam_open(kind: *const c_char, dir: *const c_char, opts: *const Opts, err: *mut c_char, errlen: usize) -> *mut RawModel;
@@ -193,6 +207,17 @@ impl Model {
         };
         unsafe { pam_free_mesh(&mut r) };
         Ok(mesh)
+    }
+}
+impl Model {
+    /// 스트리밍 깊이(da3mv): 현재 사진 + 모델 안 키프레임 링 → 현재 사진 깊이(미터, w*h) · 확신도
+    pub fn depth_step(&mut self, rgb: &[u8], w: usize, h: usize, k: &[f32; 9], t_wc: &[f32; 16], views: usize) -> Result<(Vec<f32>, Vec<f32>, DepthStepInfo), String> {
+        let (mut d, mut c, mut info) = (vec![0f32; w * h], vec![0f32; w * h], DepthStepInfo::default());
+        self.ok(unsafe { pam_depth_step(self.m, rgb.as_ptr(), w as c_int, h as c_int, k.as_ptr(), t_wc.as_ptr(), views as c_int, d.as_mut_ptr(), c.as_mut_ptr(), &mut info) })?;
+        Ok((d, c, info))
+    }
+    pub fn depth_reset(&mut self) -> Result<(), String> {
+        self.ok(unsafe { pam_depth_reset(self.m) })
     }
 }
 impl Drop for Model {
