@@ -142,6 +142,27 @@ fn place_spot(m: &Memory, o: &Object, a: &Value, w: &dyn World, l: &Loaded) -> R
     let tol = rc.ik_pos_tol_mm / 1000.0;
     let reach_ok = |c: P2| plan::reach_top_down(w.robot(), [c[0], c[1], gz], cy, tol, rc.ik_tilt_tol_deg).ok;
     let rel = arg_s(a, "relation").unwrap_or("at_point");
+    if rel == "shift" {
+        // 방향으로 옮기기: 지금 자리에서 그 방향으로만(뒤로 가는 자리 없음). dist_mm 없으면 1–5 cm(가까운 3 cm 쪽부터)
+        let d = dir_of(a).ok_or("shift needs direction (left|right|toward_robot|away) or angle_deg")?;
+        let p0 = plan::pos_now(o).unwrap_or([o.pos[0], o.pos[1]]);
+        let (smin, spref, smax) = match arg_f(a, "dist_mm") {
+            // 작은 거리(≤ 3 cm, "살짝")는 5 mm 부터 허용, 큰 거리는 60 % 부터
+            Some(x) => (if x <= 30.0 { 0.005 } else { x / 1000.0 * 0.6 }, x / 1000.0, x / 1000.0 + l.cfg.moves.search_cm / 100.0),
+            None => (0.01, 0.03, 0.05),
+        };
+        let sp = plan::shift_spot(m, o, p0, d, smin, spref, smax, clear, &reach_ok);
+        let req = [p0[0] + d[0] * spref, p0[1] + d[1] * spref];
+        let mut info = json!({"from_cm": [cm(p0[0]), cm(p0[1])], "direction": [d[0], d[1]], "requested_mm": (spref * 1000.0).round(), "requested_cm": [cm(req[0]), cm(req[1])]});
+        if sp.is_none() {
+            // 그 방향이 막힘: 무엇이 막는지(밀거나 옮겨 치우면 됨)
+            let (cl, bl) = plan::clearance(m, o, req);
+            info["blocked_by"] = json!(bl);
+            info["clearance_mm"] = json!(mm(cl.min(1.0)));
+            info["hint"] = json!("push or move blocked_by out of the way in the same direction, then place again");
+        }
+        return Ok((sp, info));
+    }
     if rel == "at_point" {
         let (Some(x), Some(y)) = (arg_f(a, "x_cm"), arg_f(a, "y_cm")) else { return Err("place needs x_cm, y_cm or a relation with ref_object_id".into()) };
         let c = [x / 100.0, y / 100.0];
@@ -154,6 +175,9 @@ fn place_spot(m: &Memory, o: &Object, a: &Value, w: &dyn World, l: &Loaded) -> R
             for k in 0..(8 * r) {
                 let th = k as f64 / (8 * r) as f64 * std::f64::consts::TAU;
                 let q = [c[0] + 0.01 * r as f64 * th.cos(), c[1] + 0.01 * r as f64 * th.sin()];
+                if !crate::tools::forward_ok(o, c, q) {
+                    continue;
+                }
                 let (cl2, bl2) = plan::clearance(m, o, q);
                 if cl2 >= clear && reach_ok(q) {
                     return Ok((Some(plan::Spot { c: q, dir: None, min_clear_m: cl2, blocker: bl2 }), json!({"requested_cm": [x, y], "adjusted": true})));
@@ -187,7 +211,7 @@ pub fn place(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Eff
     });
     let (name, spot, info, opos) = out?;
     let Some(sp) = spot else {
-        let code = if info["reachable"] == json!(false) { "unreachable" } else { "no_place" };
+        let code = if info["reachable"] == json!(false) { "unreachable" } else if info["blocked_by"].is_u64() { "blocked_by" } else { "no_place" };
         return Ok(sim_result(s, "place", code, json!({"object": {"id": h, "name": name}, "detail": info})));
     };
     let mut v = json!({"object": {"id": h, "name": name}, "to_cm": [cm(sp.c[0]), cm(sp.c[1])], "min_clearance_mm": mm(sp.min_clear_m.min(1.0)), "detail": info});
@@ -238,7 +262,7 @@ pub fn place(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Eff
     Ok(sim_result(s, "place", code, v))
 }
 
-fn dir_of(a: &Value) -> Option<P2> {
+pub(crate) fn dir_of(a: &Value) -> Option<P2> {
     if let Some(deg) = arg_f(a, "angle_deg") {
         let r = deg.to_radians();
         return Some([r.cos(), r.sin()]);
@@ -246,8 +270,8 @@ fn dir_of(a: &Value) -> Option<P2> {
     match arg_s(a, "direction")? {
         "left" => Some([0.0, 1.0]),
         "right" => Some([0.0, -1.0]),
-        "toward_robot" | "back" => Some([-1.0, 0.0]),
-        "away" | "forward" => Some([1.0, 0.0]),
+        "toward_robot" | "back" | "down" => Some([-1.0, 0.0]),
+        "away" | "forward" | "up" => Some([1.0, 0.0]),
         _ => None,
     }
 }

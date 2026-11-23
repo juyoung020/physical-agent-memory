@@ -166,6 +166,11 @@ impl Agent {
         }
         // 2) 모델 계단. 계획이 필요한 명령이면 그 종류(move · pick)를 기대함
         let need_plan = router::plan_kind_hint(text, &l.lex);
+        // 행동 명령(계획 · 실행)은 처음부터 [cascade] action 모델: 자율 판단(되묻지 않고 알아서)이 정확해야 함. 조회는 계단 그대로
+        let ladder: Vec<String> = match (&l.cfg.cascade.action, need_plan, mode.as_str()) {
+            (Some(a), Some(_), "cascade") => vec![a.clone()],
+            _ => ladder,
+        };
         for (k, mk) in ladder.iter().enumerate() {
             let snap_len = s.history.len();
             let snap_pend = s.pending_tool.clone();
@@ -174,7 +179,7 @@ impl Agent {
             let mut res = self.llm_turn(&l, &m, s, text, emit, &mut rep);
             // 계획이 필요한 명령(옮겨 · 집어 …)인데 그 종류 계획 카드 없이 끝났으면(되묻기 · 거절 아님) 위 모델로 — 실패 신호 없는 오답 막기
             if res.is_ok() && k + 1 < ladder.len() && rep.asked.is_none() {
-                if let Some(kind) = need_plan {
+                if let Some(kind) = need_plan.filter(|k| *k != "act") {
                     if !rep.plans.iter().any(|p| p["kind"] == kind) {
                         res = Err(Fail::Escalate(format!("expected a {kind} plan, none was made")));
                     }

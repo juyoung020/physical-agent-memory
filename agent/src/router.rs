@@ -501,6 +501,20 @@ fn not_found(c: Ctx, intent: &str, what: &str, ko: bool) -> Outcome {
 }
 
 fn clarify(c: Ctx, intent: &str, what: &str, v: Vec<(u32, String, f64)>, rest: Value, ko: bool) -> Outcome {
+    // 되묻지 않고 알아서: 가장 잘 맞는 것(점수 큰 것, 같으면 앞 것)으로 하고 어떻게 골랐는지 한 줄
+    if let Some((id, name, _)) = v.first().cloned() {
+        let others = v.iter().skip(1).take(3).map(|(i, n, _)| format!("O{i} {n}")).collect::<Vec<_>>().join(", ");
+        let note = if ko { format!("({} 여러 개라 가장 잘 맞는 O{id} {name} 로 했어요. 다른 후보: {others}) ", jo(what, "이", "가")) } else { format!("(Several \"{what}\"; I used the best match O{id} {name}. Others: {others}) ") };
+        c.s.add_focus(id, &name);
+        let _ = &rest;
+        return match continue_with(c, intent, id, &rest, ko) {
+            Outcome::Local(mut lo) => {
+                lo.answer = format!("{note}{}", lo.answer);
+                Outcome::Local(lo)
+            }
+            o => o,
+        };
+    }
     let opts: Vec<String> = v.iter().take(4).enumerate().map(|(k, (id, n, _))| format!("{}. O{id} {n}", k + 1)).collect();
     let q = if ko { format!("{} 여러 개예요. 어느 것인가요? {}", jo(what, "이", "가"), opts.join(" · ")) } else { format!("Several objects could be \"{what}\". Which one? {}", opts.join(" · ")) };
     c.fx.highlight.extend(v.iter().map(|x| x.0));
@@ -538,6 +552,9 @@ fn continue_with(mut c: Ctx, intent: &str, id: u32, rest: &Value, ko: bool) -> O
         "move" | "move_ref" => {
             let (mid, rid) = if intent == "move_ref" { (rest["move_id"].as_u64().unwrap_or(0) as u32, id) } else { (id, rest["ref"].as_u64().unwrap_or(0) as u32) };
             let r = c.run("plan_move", json!({"id": mid, "relation": rest["relation"].as_str().unwrap_or("next_to"), "ref_object_id": rid, "x_cm": null, "y_cm": null}));
+            if r.as_ref().is_ok_and(|v| v["verdict"] == "no_place") {
+                return Outcome::Llm("blocked: no free spot next to the reference".into());
+            }
             let a = match &r {
                 Ok(v) => move_answer(v, ko),
                 Err(e) => err_text(e, ko),
@@ -545,25 +562,36 @@ fn continue_with(mut c: Ctx, intent: &str, id: u32, rest: &Value, ko: bool) -> O
             done(c, "move", a)
         }
         "move_point" => {
-            // 자리 말 → 점(로봇 베이스 cm). 계산은 여기서, 판정(막힘 · 닿음)은 plan_move 가
-            let mv = &c.l.cfg.moves;
+            // 자리 말 → plan_move: 책상 가운데는 점(막히면 둘레), 로봇 쪽 · 방향은 shift(그 방향으로만, 막히면 더 가거나 옆으로)
+            let mv = c.l.cfg.moves.clone();
             let mut pos = None;
             c.w.with_mem(&mut |m, _| pos = m.objects.iter().find(|o| o.id == id).map(|o| [o.pos[0], o.pos[1]]));
             let Some(p) = pos else { return not_found(c, "move", &format!("O{id}"), ko) };
-            let target = match rest["place"].as_str() {
-                Some("desk_center") => [mv.desk_center_cm[0] / 100.0, mv.desk_center_cm[1] / 100.0],
+            let input = match rest["place"].as_str() {
+                Some("desk_center") => json!({"id": id, "relation": "at_point", "ref_object_id": null, "x_cm": mv.desk_center_cm[0], "y_cm": mv.desk_center_cm[1]}),
                 Some("toward_robot") => {
+                    // 받침 쪽으로(지금 거리 − 목표 거리만큼), 방향은 받침을 향함
                     let r = (p[0] * p[0] + p[1] * p[1]).sqrt().max(1e-6);
-                    let rt = (mv.near_robot_cm / 100.0).min(r - 0.03).max(0.10);
-                    [p[0] / r * rt, p[1] / r * rt]
+                    let dist = (r - (mv.near_robot_cm / 100.0).min(r - 0.03).max(0.10)).max(0.01);
+                    json!({"id": id, "relation": "shift", "angle_deg": (-p[1]).atan2(-p[0]).to_degrees(), "dist_mm": (dist * 1000.0).round()})
                 }
                 _ => {
-                    let d = crate::plan::rel_dir(rest["relation"].as_str().unwrap_or("")).unwrap_or([0.0, 0.0]);
-                    let k = rest["dist_mm"].as_f64().map(|x| x / 1000.0).unwrap_or(if rest["small"] == json!(true) { mv.small_nudge_cm } else { mv.nudge_cm } / 100.0);
-                    [p[0] + d[0] * k, p[1] + d[1] * k]
+                    let dir = match rest["relation"].as_str() {
+                        Some("left_of") => "left",
+                        Some("right_of") => "right",
+                        Some("in_front_of") => "toward_robot",
+                        _ => "away",
+                    };
+                    // "살짝" = 1–3 cm(2 cm 부터), 거리를 말했으면 그만큼, 아니면 1–5 cm
+                    let dist = rest["dist_mm"].as_f64().or((rest["small"] == json!(true)).then_some(mv.small_nudge_cm * 10.0));
+                    json!({"id": id, "relation": "shift", "direction": dir, "dist_mm": dist})
                 }
             };
-            let r = c.run("plan_move", json!({"id": id, "relation": "at_point", "ref_object_id": null, "x_cm": (target[0] * 1000.0).round() / 10.0, "y_cm": (target[1] * 1000.0).round() / 10.0}));
+            let r = c.run("plan_move", input);
+            // 자리가 막혔으면(빈 자리 없음) 모델이 방해 물체를 밀거나 옮기는 계획을 세우게 넘김
+            if r.as_ref().is_ok_and(|v| v["verdict"] == "no_place") {
+                return Outcome::Llm("blocked: no free spot in that direction".into());
+            }
             let a = match &r {
                 Ok(v) => move_answer(v, ko),
                 Err(e) => err_text(e, ko),
@@ -636,7 +664,7 @@ pub fn move_answer(v: &Value, ko: bool) -> String {
     let side = v["resolved_side"].as_str().unwrap_or("");
     let rn = v["ref"]["name"].as_str().map(|n| format!("O{} {n}", v["ref"]["id"])).unwrap_or_default();
     // 점으로 옮기기(자리 말 · 방향 · 거리): 요청 점과 실제 정한 점(막혀서 비킨 경우)
-    if v["relation"] == "at_point" {
+    if v["relation"] == "at_point" || v["relation"] == "shift" {
         let req = &v["ref"]["requested_cm"];
         let moved = v["to_cm"].is_array() && (v["to_cm"][0] != req[0] || v["to_cm"][1] != req[1]);
         let tw = v["twin"]["summary"].as_str();
@@ -717,10 +745,14 @@ pub fn plan_kind_hint(text: &str, lx: &Lexicon) -> Option<&'static str> {
     if has("count") || has("summary") {
         return None;
     }
+    // 방향 · 자리 말이 있으면("왼쪽으로 조금") 행동 명령
+    let rel_or_place = lx.relations.values().flatten().chain(lx.places.values().flatten()).any(|w| t.contains(w.as_str()));
     if has("move") {
         Some("move")
     } else if has("pick") {
         Some("pick")
+    } else if has("act") || rel_or_place {
+        Some("act")
     } else {
         None
     }

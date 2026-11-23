@@ -8,10 +8,21 @@ pub type P2 = [f64; 2];
 
 /// 물체 발자국(볼록 껍질, 반시계). 외곽선이 없으면 크기 · yaw 로 만든 직사각형
 pub fn footprint(o: &Object) -> Vec<P2> {
+    let r = rect([o.pos[0], o.pos[1]], o.yaw, o.size[0], o.size[1]);
     if o.shape.len() >= 3 {
-        return hull(&o.shape);
+        let h = hull(&o.shape);
+        // 외곽선이 크기보다 훨씬 크면(번진 외곽선: 넓이 2.5 배 넘게) 크기 · yaw 직사각형을 씀
+        if area(&h) <= 2.5 * (o.size[0] * o.size[1]).max(1e-6) {
+            return h;
+        }
     }
-    rect([o.pos[0], o.pos[1]], o.yaw, o.size[0], o.size[1])
+    r
+}
+
+/// 다각형 넓이(신발끈)
+pub fn area(p: &[P2]) -> f64 {
+    let n = p.len();
+    (0..n).map(|i| p[i][0] * p[(i + 1) % n][1] - p[(i + 1) % n][0] * p[i][1]).sum::<f64>().abs() / 2.0
 }
 
 pub fn rect(c: P2, yaw: f64, l: f64, w: f64) -> Vec<P2> {
@@ -325,4 +336,27 @@ pub fn footprint_now(o: &Object) -> Option<Vec<P2>> {
         }
         None => Some(f),
     }
+}
+
+/// 방향으로 밀어 놓을 자리: 지금 자리 p0 에서 d 쪽으로 s(최소 s_min ~ 최대 s_max, s_pref 에 가까울수록 좋음),
+/// 옆으로 t(±5 cm 까지). 항상 d 쪽으로 나아가는 자리만(뒤로 가는 자리 없음). 비용 |s − s_pref| + 0.7 |t|
+pub fn shift_spot(m: &Memory, o: &Object, p0: P2, d: P2, s_min: f64, s_pref: f64, s_max: f64, clear_m: f64, reach_ok: &dyn Fn(P2) -> bool) -> Option<Spot> {
+    let lat = [-d[1], d[0]];
+    let mut cands: Vec<(f64, P2)> = vec![];
+    let mut s = s_min.max(0.005);
+    while s <= s_max + 1e-9 {
+        for t in [0.0, 0.01, -0.01, 0.02, -0.02, 0.03, -0.03, 0.04, -0.04, 0.05, -0.05] {
+            let q = [p0[0] + d[0] * s + lat[0] * t, p0[1] + d[1] * s + lat[1] * t];
+            cands.push(((s - s_pref).abs() + 0.7 * f64::abs(t), q));
+        }
+        s += 0.005;
+    }
+    cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, q) in cands {
+        let (cl, bl) = clearance(m, o, q);
+        if cl >= clear_m && reach_ok(q) {
+            return Some(Spot { c: q, dir: Some(d), min_clear_m: cl, blocker: bl });
+        }
+    }
+    None
 }

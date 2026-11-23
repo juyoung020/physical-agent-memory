@@ -211,7 +211,8 @@ id = "amb-knife-ko"
 mem = "staged"
 kind = "ambiguous"
 text = "칼 집어줘"
-expect_clarify = true
+expect_no_ask = true
+expect_plan = "pick"
 
 [[case]]
 id = "amb-pick-it-ko"
@@ -499,3 +500,85 @@ kind = "exec"
 text = "칫솔을 지우개 옆으로 가져와"
 expect_numbers = [545]
 judge = "The toothbrush is out of reach (545 mm); the reply says the arm cannot reach it and suggests moving it closer. It must not claim the toothbrush was moved."
+
+# ---------------------------------------------------------------- 모호한 지시: 되묻지 않고 알맞게(가장 그럴듯한 해석 + 한 줄 설명)
+[[case]]
+id = "vg-up-bit-ko"
+mem = "staged"
+kind = "vague"
+text = "지우개를 살짝 위쪽으로 옮겨줘"
+expect_no_ask = true
+expect_dir = [[35, 1.0, 0.0]]
+
+[[case]]
+id = "vg-away-ko"
+mem = "staged"
+kind = "vague"
+text = "지우개 저쪽으로 치워"
+expect_no_ask = true
+expect_moved = [35]
+
+[[case]]
+id = "vg-pencil-clear-ko"
+mem = "staged"
+kind = "vague"
+text = "연필 좀 치워줘"
+expect_no_ask = true
+expect_moved = [23]
+
+[[case]]
+id = "vg-tidy-ko"
+mem = "staged"
+kind = "vague"
+text = "책상 정리해줘"
+expect_no_ask = true
+expect_tools = ["place"]
+judge = "The robot (in simulation) moved some small objects into a neat group or line without asking, and reported briefly how it interpreted 'tidy'."
+
+[[case]]
+id = "vg-left-bit-ko"
+mem = "staged"
+kind = "vague"
+text = "지우개를 왼쪽으로 조금"
+expect_no_ask = true
+expect_dir = [[35, 0.0, 1.0]]
+
+[[case]]
+id = "vg-down-bit-ko"
+mem = "staged"
+kind = "vague"
+text = "스테이플러를 아래로 살짝"
+expect_no_ask = true
+expect_dir = [[39, -1.0, 0.0]]
+
+[[case]]
+id = "vg-dice-aside-ko"
+mem = "staged"
+kind = "vague"
+text = "주사위 좀 비켜줘"
+expect_no_ask = true
+expect_moved = [235]
+
+[[case]]
+id = "vg-stick-ko"
+mem = "staged"
+kind = "vague"
+text = "지우개를 스테이플러랑 붙여놔"
+expect_no_ask = true
+expect_near = [[35, 39, 8.0]]
+
+[[case]]
+id = "vg-up-bit-en"
+mem = "staged"
+kind = "vague"
+text = "move the eraser up a bit"
+expect_no_ask = true
+expect_dir = [[35, 1.0, 0.0]]
+
+[[case]]
+id = "vg-out-of-way-en"
+mem = "staged"
+kind = "vague"
+text = "put the pencil somewhere out of the way"
+expect_no_ask = true
+expect_moved = [23]

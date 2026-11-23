@@ -33,11 +33,13 @@ pub fn defs(l: &Loaded) -> Vec<Value> {
         json!({"name": "look", "description": d("look"), "input_schema": obj(json!({
             "id": {"type": "integer"}, "x_cm": {"type": "number"}, "y_cm": {"type": "number"}, "r_cm": {"type": "number"}}), &[])}),
         json!({"name": "pick", "description": d("pick"), "strict": true, "input_schema": obj(json!({"id": {"type": "integer"}, "check_only": {"type": "boolean"}}), &["id", "check_only"])}),
-        json!({"name": "place", "description": d("place"), "strict": true, "input_schema": obj(json!({
-            "relation": rels, "ref_object_id": nul("integer"), "x_cm": nul("number"), "y_cm": nul("number"), "id": nul("integer"), "check_only": {"type": "boolean"}}),
-            &["relation", "ref_object_id", "x_cm", "y_cm", "id", "check_only"])}),
+        json!({"name": "place", "description": d("place"), "input_schema": obj(json!({
+            "relation": {"type": "string", "enum": ["next_to", "left_of", "right_of", "in_front_of", "behind", "at_point", "shift"]},
+            "ref_object_id": {"type": "integer"}, "x_cm": {"type": "number"}, "y_cm": {"type": "number"},
+            "direction": {"type": "string", "enum": ["left", "right", "up", "down", "toward_robot", "away"]}, "angle_deg": {"type": "number"}, "dist_mm": {"type": "number"},
+            "id": {"type": "integer"}, "check_only": {"type": "boolean"}}), &["relation"])}),
         json!({"name": "push", "description": d("push"), "strict": true, "input_schema": obj(json!({
-            "id": {"type": "integer"}, "direction": {"anyOf": [{"type": "string", "enum": ["left", "right", "toward_robot", "away"]}, {"type": "null"}]},
+            "id": {"type": "integer"}, "direction": {"anyOf": [{"type": "string", "enum": ["left", "right", "up", "down", "toward_robot", "away"]}, {"type": "null"}]},
             "angle_deg": nul("number"), "dist_mm": {"type": "number"}}), &["id", "direction", "angle_deg", "dist_mm"])}),
         json!({"name": "move_to", "description": d("move_to"), "input_schema": obj(json!({
             "x_cm": {"type": "number"}, "y_cm": {"type": "number"}, "z_cm": {"type": "number"}, "named": {"type": "string", "enum": ["home"]}}),
@@ -480,7 +482,18 @@ pub(crate) fn plan_move(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, f
             let cy = g["closing_yaw"].as_f64().unwrap_or(0.0);
             let tol = rc.ik_pos_tol_mm / 1000.0;
             let reach_ok = |c: plan::P2| plan::reach_top_down(w.robot(), [c[0], c[1], gz], cy, tol, rc.ik_tilt_tol_deg).ok;
-            let (spot, tried, refv) = if rel == "at_point" {
+            let (spot, tried, refv) = if rel == "shift" {
+                // 방향으로 옮기기: 그 방향으로 나아가는 자리만, 막히면 더 가거나 옆으로 비킴(뒤로 가지 않음)
+                let d = crate::prim::dir_of(a).ok_or("shift needs direction")?;
+                let p0 = plan::pos_now(o).unwrap_or([o.pos[0], o.pos[1]]);
+                let (smin, spref, smax) = match arg_f(a, "dist_mm") {
+                    Some(x) => (if x <= 30.0 { 0.005 } else { x / 1000.0 * 0.6 }, x / 1000.0, x / 1000.0 + l.cfg.moves.search_cm / 100.0),
+                    None => (0.01, 0.03, 0.05),
+                };
+                let sp = plan::shift_spot(m, o, p0, d, smin, spref, smax, clear, &reach_ok);
+                let req = [p0[0] + d[0] * spref, p0[1] + d[1] * spref];
+                (sp, vec![], json!({"requested_cm": [cm(req[0]), cm(req[1])], "direction": [d[0], d[1]]}))
+            } else if rel == "at_point" {
                 let (Some(x), Some(y)) = (arg_f(a, "x_cm"), arg_f(a, "y_cm")) else { return Err("at_point needs x_cm and y_cm".into()) };
                 let c = [x / 100.0, y / 100.0];
                 let (cl, bl) = plan::clearance(m, o, c);
@@ -494,6 +507,10 @@ pub(crate) fn plan_move(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, f
                         for k in 0..(8 * r) {
                             let th = k as f64 / (8 * r) as f64 * std::f64::consts::TAU;
                             let q = [c[0] + 0.01 * r as f64 * th.cos(), c[1] + 0.01 * r as f64 * th.sin()];
+                            // 요청 방향 성분 유지: 지금 자리에서 요청 점 쪽으로 나아가는 자리만(반대 방향 · 뒤로 가는 자리 제외)
+                            if !forward_ok(o, c, q) {
+                                continue;
+                            }
                             let (cl2, bl2) = plan::clearance(m, o, q);
                             if cl2 >= clear && reach_ok(q) {
                                 found = Some(plan::Spot { c: q, dir: None, min_clear_m: cl2, blocker: bl2 });
@@ -850,4 +867,16 @@ mod tests {
         apply_twin(&mut g, &tw);
         assert_eq!(g["verdict"], "too_wide");
     }
+}
+
+/// 막힌 점 c 대신 고른 자리 q 가 요청한 움직임(지금 자리 → c)의 방향을 지키는가: 그 방향 성분이 요청 거리의 30 % 이상.
+/// 요청 움직임이 5 mm 미만(제자리 근처)이면 제한 없음
+pub(crate) fn forward_ok(o: &Object, c: plan::P2, q: plan::P2) -> bool {
+    let p0 = plan::pos_now(o).unwrap_or([o.pos[0], o.pos[1]]);
+    let (dx, dy) = (c[0] - p0[0], c[1] - p0[1]);
+    let n = (dx * dx + dy * dy).sqrt();
+    if n < 0.005 {
+        return true;
+    }
+    ((q[0] - p0[0]) * dx + (q[1] - p0[1]) * dy) / n >= 0.3 * n
 }

@@ -34,6 +34,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Physics grasp planner C ABI (libpamplan.so), served as `/api/twin/plan`.
 - LLM agent chat in the server and the viewer (`/api/chat`, agent crate in the workspace).
 - Agent: local-first router (common commands without a model), haiku → sonnet cascade, answer count check, look-alike check in grasp plans, and a per-model eval (`docs/agent.md`).
+- Agent acts on vague requests without asking (most plausible reading, one line on how it read it); place can shift an object in a direction and clears blockers by pushing them; action requests use Sonnet.
 - Agent primitives look, pick, place, push, move_to and gripper: each pre-checks (clearance, IK, physics planner), executes in a simulated scene, post-checks, and returns numbers and a code; the model plans, retries and asks with them.
 - Agent: one-object moves by place words ("10 cm to the right", "closer to the robot", "middle of the desk") are planned without a model; a move or pick answer without a plan is escalated to Sonnet; unknown names say "look around first"; physics planner calls time out after 3 s.
 - Agent grasp and move plans use the physics planner verdict ("ok (tilt 30°)", "닿지 않음(거리 X mm)") and suggest how far closer to move an unreachable object; confirmed intents carry the approach used.

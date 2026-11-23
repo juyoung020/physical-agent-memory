@@ -30,7 +30,7 @@ PAM 의 LLM 에이전트 층. 사람이 휴대폰 뷰어에 명령을 쓰면 —
 | `object_detail(id)` | 자리 · 크기 · 집게 폭 · 이름 후보 · 확신도 · 자주 있던 곳 |
 | `look(id? \| x_cm, y_cm, r_cm?)` | 그 영역의 지금 물체(시뮬 반영)와 확인 보기 자세 |
 | `pick(id, check_only)` | 폭 대 개도 45 mm, 위에서 IK, 물리 계획기(`twin_check`, 3 초 제한), 닮은 물체 가리기, `risk_real`(집게 기준 오차 11 mm 대 턱 여유) → 실행(시뮬)하면 쥠 |
-| `place(relation, ref_object_id?, x_cm?, y_cm?, id?, check_only)` | 관계(기준 발자국 가장자리 + 반폭 + 15 mm) 또는 점(막히면 6 cm 안 가장 가까운 빈 자리), 모든 발자국과 틈, IK, 물리 계획기(롤아웃 끝 자세가 오면 그것) → 놓음(시뮬), 사후 검증 놓인 자리 대 목표 ≤ 15 mm |
+| `place(relation, ref_object_id?, x_cm?, y_cm?, direction?, dist_mm?, id?, check_only)` | 관계(기준 발자국 가장자리 + 반폭 + 15 mm), 방향 옮기기 shift(방향 유지: 더 가거나 옆으로 5 cm 까지, 뒤로는 없음, 막히면 `blocked_by`) 또는 점(막히면 요청 방향을 지키는 6 cm 안 가장 가까운 빈 자리), 모든 발자국과 틈, IK, 물리 계획기(롤아웃 끝 자세가 오면 그것) → 놓음(시뮬), 사후 검증 놓인 자리 대 목표 ≤ 15 mm |
 | `push(id, direction \| angle_deg, dist_mm)` | 길 위 틈, 시작 · 끝 IK, 끝 자리 불확실 → 밀어 옮김(시뮬) |
 | `move_to(x_cm, y_cm, z_cm? \| named=home)` · `gripper(open \| close, width_mm?)` | IK · 집게 상태(쥔 채 열면 떨어뜨림) |
 | `write_text(text, size_mm, paper_id, pen_id)` | 기본 꺼짐(`[write] enabled`). 기억에서 연필 · 종이, 글이 종이에 맞는지, 그다음 쓰기 스킬 계획 API(`PAM_WRITE_SKILL`) |

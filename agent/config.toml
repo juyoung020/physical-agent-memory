@@ -3,7 +3,7 @@
 # 답 경로: "local"(라우터만) · "haiku" · "sonnet" · "opus" · "cascade"(라우터 → first → 실패 신호면 then)
 mode = "cascade"
 # 한 명령 안의 최대 모델 왕복
-max_rounds = 6
+max_rounds = 16
 max_tokens = 4096
 stream = true
 # 대화 기록이 이 수의 메시지를 넘으면 세션 상태 줄만 남기고 새로 시작
@@ -22,6 +22,8 @@ effort = "medium"
 [cascade]
 first = "haiku"
 then = "sonnet"
+# 계획 · 실행이 필요한 명령(옮겨 · 집어 · 밀어 · 정리 …)은 처음부터 이 모델(자율 판단이 정확해야 함)
+action = "sonnet"
 
 [router]
 enabled = true
@@ -82,6 +84,6 @@ cache_write = 5.0
 desk_center_cm = [25.0, 0.0]
 near_robot_cm = 17.0
 nudge_cm = 5.0
-small_nudge_cm = 3.0
+small_nudge_cm = 2.0
 # 그 점이 막혔으면 둘레로 이만큼(cm)까지 비킨 자리를 찾음
 search_cm = 6.0

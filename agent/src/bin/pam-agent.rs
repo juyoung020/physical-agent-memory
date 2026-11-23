@@ -160,6 +160,19 @@ fn main() {
             agent::world::save_emb_cache(&a.emb_cache, &m).unwrap();
             eprintln!("{} entries ({} words) in {:.1} s -> {}", m.len(), words.len(), t0.elapsed().as_secs_f64(), a.emb_cache.display());
         }
+        // 진단: 물체 id 를 (x, y cm) 에 놓을 때 틈 · 막는 물체 · IK
+        "probe" => {
+            let w = open_world(&a, &a.mem);
+            let id: u32 = a.text[0].parse().unwrap();
+            let (x, y): (f64, f64) = (a.text[1].parse().unwrap(), a.text[2].parse().unwrap());
+            w.with_mem(&mut |m, _| {
+                let o = m.objects.iter().find(|o| o.id == id).unwrap();
+                let (cl, bl) = agent::plan::clearance(m, o, [x / 100.0, y / 100.0]);
+                let g = memory::store::grasp(o);
+                let r = agent::plan::reach_top_down(w.robot(), [x / 100.0, y / 100.0, g["center"][2].as_f64().unwrap_or(o.pos[2])], g["closing_yaw"].as_f64().unwrap_or(0.0), 0.008, 35.0);
+                println!("clearance {:.1} mm to {:?}, reach {:?}", cl * 1000.0, bl, r);
+            });
+        }
         "eval" => eval(&a),
         // 진단: 위에서 집기 IK 가 닿는 곳(책상 높이 격자)
         "reach" => {
@@ -211,6 +224,15 @@ struct Case {
     expect_near: Vec<[f64; 3]>,
     /// 끝 장면에서 쥔 물체(없어야 하면 0)
     expect_held: Option<u32>,
+    /// 되묻지 않아야 함(모호한 지시)
+    #[serde(default)]
+    expect_no_ask: bool,
+    /// 이 물체들이 옮겨져야 함(끝 자리 ≠ 처음, ≥ 5 mm)
+    #[serde(default)]
+    expect_moved: Vec<u32>,
+    /// [물체, ux, uy]: 처음 자리에서 (ux, uy) 쪽으로 5 mm 넘게 옮겨져야 함
+    #[serde(default)]
+    expect_dir: Vec<[f64; 3]>,
     /// LLM 판정 기준(있으면)
     judge: Option<String>,
 }
@@ -231,7 +253,7 @@ fn contains_num(s: &str, n: i64) -> bool {
 }
 
 /// 정확 검사: (도구 맞음, 답 맞음, 실패 이유들)
-fn score(c: &Case, r: &agent::TurnReport, pos: &dyn Fn(u32) -> Option<[f64; 2]>) -> (bool, bool, Vec<String>) {
+fn score(c: &Case, r: &agent::TurnReport, pos: &dyn Fn(u32) -> Option<[f64; 2]>, pos0: &dyn Fn(u32) -> Option<[f64; 2]>) -> (bool, bool, Vec<String>) {
     let mut why = vec![];
     let called: Vec<&str> = r.calls.iter().map(|x| x.0.as_str()).collect();
     // 계획 도구는 기본 동작으로도 맞음: plan_grasp ⇔ pick, plan_move ⇔ place
@@ -298,6 +320,33 @@ fn score(c: &Case, r: &agent::TurnReport, pos: &dyn Fn(u32) -> Option<[f64; 2]>)
     if c.expect_refuse && r.plans.iter().any(|p| p["feasible"] == json!(true)) {
         ans_ok = false;
         why.push("made a feasible plan for a refused command".into());
+    }
+    if c.expect_no_ask && r.asked.is_some() {
+        ans_ok = false;
+        why.push("asked instead of acting".into());
+    }
+    for &id in &c.expect_moved {
+        match (pos(id), pos0(id)) {
+            (Some(p), Some(q)) if ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt() >= 0.005 => {}
+            _ => {
+                ans_ok = false;
+                why.push(format!("O{id} not moved"));
+            }
+        }
+    }
+    for e in &c.expect_dir {
+        let id = e[0] as u32;
+        match (pos(id), pos0(id)) {
+            (Some(p), Some(q)) if (p[0] - q[0]) * e[1] + (p[1] - q[1]) * e[2] >= 0.005 => {}
+            (Some(p), Some(q)) => {
+                ans_ok = false;
+                why.push(format!("O{id} moved ({:.1}, {:.1}) cm, not toward ({}, {})", (p[0] - q[0]) * 100.0, (p[1] - q[1]) * 100.0, e[1], e[2]));
+            }
+            _ => {
+                ans_ok = false;
+                why.push(format!("O{id} not on the desk"));
+            }
+        }
     }
     // 끝 장면(시뮬): 모아 놓은 거리 · 쥔 물체
     for n in &c.expect_near {
@@ -378,6 +427,11 @@ fn eval(a: &Args) {
             }
             let r = ag.turn(&mut s, &c.text, Some(mode), &mut |_| {});
             // 끝 자리: 시뮬로 옮긴 것은 그 자리, 쥔 것은 없음, 나머지는 기억
+            let pos0 = |id: u32| -> Option<[f64; 2]> {
+                let mut out = None;
+                w2.with_mem(&mut |m, _| out = m.objects.iter().find(|o| o.id == id).map(|o| [o.pos[0], o.pos[1]]));
+                out
+            };
             let pos = |id: u32| -> Option<[f64; 2]> {
                 if s.sim.held == Some(id) {
                     return None;
@@ -385,11 +439,13 @@ fn eval(a: &Args) {
                 if let Some(p) = s.sim.moved.get(&id) {
                     return Some(*p);
                 }
-                let mut out = None;
-                w2.with_mem(&mut |m, _| out = m.objects.iter().find(|o| o.id == id).map(|o| [o.pos[0], o.pos[1]]));
-                out
+                // 실행하지 않은 계획(로컬 미리보기 · check_only): 마지막 계획 카드의 목표 자리
+                if let Some(t) = r.plans.iter().rev().find(|p| p["object_ids"][0].as_u64() == Some(id as u64) && p["feasible"] == json!(true) && p["to_cm"].is_array()).and_then(|p| Some([p["to_cm"][0].as_f64()? / 100.0, p["to_cm"][1].as_f64()? / 100.0])) {
+                    return Some(t);
+                }
+                pos0(id)
             };
-            let (tok, mut aok, mut why) = score(c, &r, &pos);
+            let (tok, mut aok, mut why) = score(c, &r, &pos, &pos0);
             let mut judged = Value::Null;
             if let (Some(jm), Some(rub), Some(k)) = (&a.judge, &c.judge, &key) {
                 let prompt = format!(

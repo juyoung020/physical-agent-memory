@@ -29,13 +29,14 @@ pick = ["집어", "집을 수", "잡을 수", "잡아", "들어", "들 수", "�
 count = ["몇 개", "몇개", "개수", "몇 가지", "how many", "count", "number of"]
 locate = ["어디", "위치", "찾아", "where", "find", "locate", "있어?", "있니"]
 summary = ["뭐가 있", "뭐 있", "무엇이 있", "뭐뭐", "요약", "목록", "전부", "다 알려", "what is on", "what's on", "what do you see", "list", "summary", "everything"]
+act = ["밀어", "치워", "정리", "모아", "비켜", "붙여", "갖다 놔", "push", "tidy", "gather", "clear", "clean up", "arrange", "out of the way", "put away"]
 detail = ["자세히", "상세", "정보", "details", "detail", "tell me about"]
 
 [relations]
 left_of = ["왼쪽", "왼편", "left of", "to the left", " left "]
 right_of = ["오른쪽", "오른편", "right of", "to the right", " right "]
-in_front_of = ["앞에", "앞으로", "앞쪽", "in front of"]
-behind = ["뒤에", "뒤로", "뒤쪽", "behind"]
+in_front_of = ["앞에", "앞으로", "앞쪽", "in front of", "아래쪽", "아래로", " down "]
+behind = ["뒤에", "뒤로", "뒤쪽", "behind", "위쪽", "위로", "윗쪽", " up "]
 next_to = ["옆", "곁", "근처", "가까이", "next to", "beside", "near", "by the"]
 
 # 물체 하나를 자리 말로 옮기기(기준 물체 없이)

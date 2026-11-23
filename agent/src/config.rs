@@ -33,6 +33,9 @@ pub struct Price {
 pub struct Cascade {
     pub first: String,
     pub then: String,
+    /// 행동 명령의 모델(없으면 계단 그대로)
+    #[serde(default)]
+    pub action: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

@@ -31,17 +31,22 @@ check_only = true only checks (makes a plan card). Otherwise it executes (simula
 Returns code (ok | hand_full | too_wide | unreachable | unknown_location | collision | needs_confirmation), object_width_mm, reach_mm, move_closer_cm,
 risk_real (grip_rel_err_mm vs jaw_clearance_per_side_mm; high = likely to miss on the real arm), post (grasped)."""
 
-place = """
-Place the held object: at a desk point (relation at_point + x_cm, y_cm; a blocked point moves to the nearest free spot within 6 cm)
-or relative to another object (relation next_to | left_of | right_of | in_front_of | behind + ref_object_id; left = +y, front = toward the robot).
-Keeps 15 mm clearance from every footprint, checks IK and the physics planner. check_only = true with id checks a move without picking.
-Returns code (ok | hand_empty | no_place | unreachable | collision | placed_off | needs_confirmation), to_cm, min_clearance_mm, post (placed_cm, err_mm)."""
 
 push = """
-Push an object with the closed gripper: direction left | right | toward_robot | away (or angle_deg), dist_mm (5-150).
+Push an object with the closed gripper: direction left | right | up | down | toward_robot | away (or angle_deg), dist_mm (5-150).
 Checks clearance along the path and IK at start and end. Use it to clear a blocked spot or slide something too wide to pick.
 Returns code (ok | hand_full | blocked_by + blocker id | unreachable), to_cm, path_min_clearance_mm, risk_real (end uncertainty)."""
 
 move_to = "Move the gripper tip to x_cm, y_cm, z_cm above the desk (default 8 cm), or named = home. Returns code (ok | unreachable), reach_mm."
 
 gripper = "Open or close the gripper (width_mm optional). Opening while holding drops the object under the gripper (code dropped)."
+
+place = """
+Place the held object. relation:
+- shift + direction (left | right | up | down | toward_robot | away, or angle_deg) + dist_mm (null = 1-5 cm): move it from where it is in that direction;
+  the server keeps the direction (never backwards) and slides further or sideways (≤ 5 cm) to the nearest free spot. "살짝 / a bit" = dist_mm 20.
+- at_point + x_cm, y_cm: a desk point (blocked → nearest free spot within 6 cm).
+- next_to | left_of | right_of | in_front_of | behind + ref_object_id: beside another object.
+Directions as the viewer sees the desk: up = away from the robot (+x), down = toward the robot, left = +y, right = −y.
+Keeps 15 mm clearance from every footprint, checks IK and the physics planner. check_only = true with id checks a move without picking.
+Returns code (ok | hand_empty | no_place | unreachable | collision | placed_off | needs_confirmation), to_cm, min_clearance_mm, detail.requested_cm, post (placed_cm, err_mm)."""
