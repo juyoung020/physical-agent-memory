@@ -515,7 +515,20 @@ impl HeightMap {
         if slow {
             self.oct.last_full = Some(now);
         }
-        let todo: Vec<(u32, Key)> = self.oct.nodes.iter().filter(|(_, n)| n.grew || (slow && n.changed)).map(|(k, _)| *k).collect();
+        // 한 번에 쓰는 점 수 상한(새 판은 전부): 점이 는 노드 먼저, 그다음 색 · 위치만 바뀐 노드(남은 것은 다음 번에)
+        let mut cand: Vec<(bool, usize, (u32, Key))> = self.oct.nodes.iter().filter(|(_, n)| n.grew || (slow && n.changed)).map(|(k, n)| (!n.grew, n.keys.len(), *k)).collect();
+        cand.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        let budget = if fresh { usize::MAX } else { 60_000 };
+        let mut sum = 0;
+        let todo: Vec<(u32, Key)> = cand
+            .into_iter()
+            .take_while(|c| {
+                let ok = sum < budget;
+                sum += c.1;
+                ok
+            })
+            .map(|c| c.2)
+            .collect();
         for nk in &todo {
             let b = self.node_bytes(nk);
             let n = self.oct.nodes.get_mut(nk).unwrap();
