@@ -37,7 +37,7 @@ PP_HD void local2global(const W& d, real* xpos, real* xquat, real* xmat, const r
   }
 }
 
-PP_HD void kinematics(const GModel& m, W& d) {
+PP_HD void kinematics_bodies(const GModel& m, W& d) {
   d.xpos[0] = d.xpos[1] = d.xpos[2] = 0;
   d.xquat[0] = 1; d.xquat[1] = d.xquat[2] = d.xquat[3] = 0;
   d.xipos[0] = d.xipos[1] = d.xipos[2] = 0;
@@ -87,6 +87,20 @@ PP_HD void kinematics(const GModel& m, W& d) {
     copy3(d.xpos + 3 * i, xpos);
     quat2mat(d.xmat + 9 * i, xquat);
   }
+}
+
+// geom 하나 / site 하나의 전역 자세 (몸체 운동학 뒤)
+PP_HD void kinematics_geom(const GModel& m, W& d, int g) {
+  local2global(d, d.geom_xpos + 3 * g, nullptr, d.geom_xmat + 9 * g, m.geom_pos + 3 * g, m.geom_quat + 4 * g,
+               m.geom_bodyid[g], m.geom_sameframe[g]);
+}
+PP_HD void kinematics_site(const GModel& m, W& d, int s) {
+  local2global(d, d.site_xpos + 3 * s, nullptr, d.site_xmat + 9 * s, m.site_pos + 3 * s, m.site_quat + 4 * s,
+               m.site_bodyid[s], m.site_sameframe[s]);
+}
+
+PP_HD void kinematics(const GModel& m, W& d) {
+  kinematics_bodies(m, d);
   for (int i = 1; i < m.nbody; i++)
     local2global(d, d.xipos + 3 * i, d.xiquat + 4 * i, d.ximat + 9 * i, m.body_ipos + 3 * i, m.body_iquat + 4 * i,
                  i, m.body_sameframe[i]);
