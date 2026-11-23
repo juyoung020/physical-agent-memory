@@ -734,6 +734,17 @@ fn run(a: Args, sh: Arc<Shared>) {
     // 실시간: 가장 새 사진만 처리(밀리면 건너뜀)
     let live = live.expect("--replay 또는 --live");
     let mut last_seq = 0u64;
+    // 실시간 입력 녹화(PAM_RECORD_DIR=<폴더>): <폴더>/<시각>/ 에 실행 기록 형식으로
+    let rec = std::env::var("PAM_RECORD_DIR").ok().and_then(|d| match source::Recorder::start(&home(&d)) {
+        Ok(r) => {
+            eprintln!("record → {}", r.dir.display());
+            Some(r)
+        }
+        Err(e) => {
+            eprintln!("record {d}: {e}");
+            None
+        }
+    });
     loop {
         let f = live.frame.lock().unwrap().clone();
         let Some((tf, jpg, seq)) = f else {
@@ -758,6 +769,9 @@ fn run(a: Args, sh: Arc<Shared>) {
         let dropped = if last_seq > 0 { seq - last_seq - 1 } else { 0 };
         last_seq = seq;
         let moving = speed > a.speed_gate;
+        if let Some(r) = &rec {
+            r.push(seq, tf, jpg.clone(), state, speed, ticks.clone(), *live.frame_pos.lock().unwrap());
+        }
         let mut g = app.lock().unwrap();
         let app_ref = &mut *g;
         app_ref.stats.dropped += dropped;

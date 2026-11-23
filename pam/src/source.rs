@@ -54,7 +54,9 @@ pub fn load(spec: &Path, lag_s: f64) -> Result<Vec<Item>, String> {
             let f = e["frame"].as_u64().unwrap_or(0);
             let jpg = spec.join(format!("f_{f:05}.jpg"));
             if jpg.exists() {
-                out.push(Item { t: mtime(&jpg), jpg, state: st6(&e["state"]), src: name(spec), speed: 0.0, gt: None });
+                // 실시간 녹화(PAM_RECORD_DIR)는 사진 시각 t · 지연 보정한 관절값 state · 관절 속도 speed 를 같이 둠
+                let t = e["t"].as_f64().unwrap_or_else(|| mtime(&jpg));
+                out.push(Item { t, jpg, state: st6(&e["state"]), src: name(spec), speed: e["speed"].as_f64().unwrap_or(0.0), gt: None });
             }
         }
     } else {
@@ -168,6 +170,8 @@ pub struct Live {
     pub frame: Mutex<Option<(f64, Arc<Vec<u8>>, u64)>>,
     pub frame_fps: Mutex<f64>,
     pub state_ok: std::sync::atomic::AtomicBool,
+    /// 공유 메모리 사진의 pos_at_frame(카메라 서버가 사진 시각에 맞춘 관절 틱, 있을 때만)
+    pub frame_pos: Mutex<Option<[f64; 6]>>,
 }
 impl Live {
     /// 시각 t 의 관절 틱(앞뒤 두 값 사이 선형)
@@ -337,8 +341,8 @@ mod shm {
         std::sync::atomic::fence(Ordering::Acquire);
         (m.atomic(s) == s0).then_some((t, q))
     }
-    /// 사진 n 번: (발행 시각 ns, jpg) — MJPEG 만, 칸이 그새 바뀌면 None
-    pub fn frame(m: &Map, n: u64) -> Option<(i64, Vec<u8>)> {
+    /// 사진 n 번: (발행 시각 ns, jpg, pos_at_frame 틱) — MJPEG 만, 칸이 그새 바뀌면 None
+    pub fn frame(m: &Map, n: u64) -> Option<(i64, Vec<u8>, Option<[f64; 6]>)> {
         for slot in 0..FRAME_SLOTS as usize {
             let s = 64 + slot * 128;
             let s0 = m.atomic(s);
@@ -351,8 +355,13 @@ mod shm {
             }
             let o = FRAME_DATA + slot * FRAME_SLOT_BYTES;
             let b = unsafe { std::slice::from_raw_parts(m.p.add(o), bytes) }.to_vec();
+            let ok = unsafe { std::ptr::read_volatile(m.p.add(s + 49)) } != 0;
+            let mut pos = [0.0; 6];
+            for (k, x) in pos.iter_mut().enumerate() {
+                *x = unsafe { std::ptr::read_volatile(m.p.add(s + 52 + 4 * k) as *const f32) } as f64;
+            }
             std::sync::atomic::fence(Ordering::Acquire);
-            return (m.atomic(s) == s0).then_some((t_pub, b));
+            return (m.atomic(s) == s0).then_some((t_pub, b, ok.then_some(pos)));
         }
         None
     }
@@ -419,7 +428,8 @@ pub fn start_live_shm() -> Option<Arc<Live>> {
             loop {
                 let c = fr.count();
                 if c != last {
-                    if let Some((t_pub, b)) = shm::frame(&fr, c) {
+                    if let Some((t_pub, b, pos)) = shm::frame(&fr, c) {
+                        *l.frame_pos.lock().unwrap() = pos;
                         // 사진 시각 = 발행 시각(소켓 경로의 도착 시각과 같은 뜻: 카메라 지연 0.23 s 보정을 그대로)
                         let t = mono_to_unix(t_pub);
                         *l.frame.lock().unwrap() = Some((t, Arc::new(b), c));
@@ -438,4 +448,35 @@ pub fn start_live_shm() -> Option<Arc<Live>> {
         })
         .unwrap();
     Some(live)
+}
+
+/// 실시간 입력 녹화(`PAM_RECORD_DIR`): 실행 기록 형식(steps.jsonl + f_<번호>.jpg)으로 — `pam run --replay <폴더>` 로 같은 장면을 다시 넣을 수 있음.
+/// 한 줄 = {"frame", "t"(사진 도착 유닉스 초), "state"(지연 보정한 관절 rad · 집게 0..1, 실시간이 쓴 값 그대로), "speed", "ticks"(그 관절 틱),
+/// "pos_at_frame"(카메라 서버가 사진 시각에 맞춘 틱, 공유 메모리일 때)}. 쓰기는 따로 스레드(장면 고리를 막지 않음, 밀리면 버림)
+pub struct Recorder {
+    tx: std::sync::mpsc::SyncSender<(u64, f64, Arc<Vec<u8>>, [f64; 6], f64, Vec<f64>, Option<[f64; 6]>)>,
+    pub dir: PathBuf,
+}
+impl Recorder {
+    pub fn start(root: &Path) -> std::io::Result<Recorder> {
+        let dir = root.join(format!("{}", now() as u64));
+        std::fs::create_dir_all(&dir)?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, f64, Arc<Vec<u8>>, [f64; 6], f64, Vec<f64>, Option<[f64; 6]>)>(64);
+        let d = dir.clone();
+        std::thread::Builder::new()
+            .name("record".into())
+            .spawn(move || {
+                use std::io::Write;
+                let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(d.join("steps.jsonl")) else { return };
+                while let Ok((n, t, jpg, state, speed, ticks, pos)) = rx.recv() {
+                    if std::fs::write(d.join(format!("f_{n:05}.jpg")), &jpg[..]).is_ok() {
+                        let _ = writeln!(f, "{}", serde_json::json!({"frame": n, "t": t, "state": state, "speed": speed, "ticks": ticks, "pos_at_frame": pos}));
+                    }
+                }
+            })?;
+        Ok(Recorder { tx, dir })
+    }
+    pub fn push(&self, n: u64, t: f64, jpg: Arc<Vec<u8>>, state: [f64; 6], speed: f64, ticks: Vec<f64>, pos: Option<[f64; 6]>) {
+        let _ = self.tx.try_send((n, t, jpg, state, speed, ticks, pos));
+    }
 }
