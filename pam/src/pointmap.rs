@@ -136,6 +136,9 @@ pub struct HeightMap {
     pub run: u64,
     pub chunks: u32,
     oct: Oct,
+    /// 표면 지도(TSDF + Surface Nets), 면은 1 초에 한 번
+    pub tsdf: crate::tsdf::Tsdf,
+    mesh_written: Option<std::time::Instant>,
     /// 지난 장면의 측정: 표본 · 버린 이유별 수 · 확인/지움 · 노출 이득 · 시간(ms)
     pub last: MapStat,
 }
@@ -155,6 +158,7 @@ pub struct MapStat {
     pub ms_prep: f64,
     pub ms_verify: f64,
     pub ms_fuse: f64,
+    pub ms_tsdf: f64,
 }
 
 /// 표본 하나(2 px 칸)
@@ -259,6 +263,11 @@ impl HeightMap {
                 }
             }
         }
+        // 표면 지도(TSDF): 걸러진 표본 깊이(책상 맞춤 반영)
+        let tt = std::time::Instant::now();
+        let zg: Vec<f32> = s.iter().map(|a| if a.ok { -kin::mtv(&f.cam.r, kin::sub(a.p, f.cam.p))[2] as f32 } else { 0.0 }).collect();
+        self.tsdf.integrate(&crate::tsdf::Grid { z: &zg, gw, gh, s: STEP }, f.rgb, w, &f.cam, &f.intr);
+        st.ms_tsdf = tt.elapsed().as_secs_f64() * 1e3;
         st.ms_prep = t0.elapsed().as_secs_f64() * 1e3;
         // 2. 여러 시점 확인(녹이기 전): 기존 surfel 을 지금 깊이에 투영
         let t1 = std::time::Instant::now();
@@ -467,6 +476,40 @@ impl HeightMap {
     /// 처음 · 지운 칸이 보이는 수의 15 %(또는 40,000) 넘으면 새 판(전부 다시), 아니면 새로 보이게 된 칸을 놓고 바뀐 노드만 다시 씀
     /// (점이 는 노드는 바로, 색 · 위치만 바뀐 노드는 2 초에 한 번). 돌려줌: 쓴 노드 수
     pub fn flush(&mut self, dir: &std::path::Path) -> std::io::Result<usize> {
+        if self.mesh_written.is_none_or(|t| t.elapsed().as_secs_f64() >= 1.0) {
+            self.flush_mesh(dir)?;
+        }
+        self.flush_points(dir)
+    }
+    /// 표면 지도의 바뀐 구역 면 쓰기(꼭짓점 색 = 점 지도의 가장 가까운 칸 색). 돌려줌: 쓴 구역 수
+    pub fn flush_mesh(&mut self, dir: &std::path::Path) -> std::io::Result<usize> {
+        if !self.tsdf.has_dirty() {
+            return Ok(0);
+        }
+            let cells = &self.cells;
+            let col = |p: [f32; 3]| -> Option<[u8; 3]> {
+                let k = key([p[0] as f64, p[1] as f64, p[2] as f64]);
+                let mut best: Option<(f32, [u8; 3])> = None;
+                for dz in -1..=1 {
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            if let Some(s) = cells.get(&(k.0 + dx, k.1 + dy, k.2 + dz)) {
+                                let (q, _, c) = Self::pt(s);
+                                let d = (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2);
+                                if best.is_none_or(|b| d < b.0) {
+                                    best = Some((d, c));
+                                }
+                            }
+                        }
+                    }
+                }
+                best.map(|b| b.1)
+            };
+        let n = self.tsdf.write_dirty(dir, &col)?;
+        self.mesh_written = Some(std::time::Instant::now());
+        Ok(n)
+    }
+    fn flush_points(&mut self, dir: &std::path::Path) -> std::io::Result<usize> {
         let lim = (self.cells.len() * 15 / 100).max(40000);
         let fresh = self.run == 0 || self.removed > lim;
         if fresh {

@@ -14,6 +14,7 @@ mod pipe;
 mod fkslam;
 mod mapeval;
 mod pointmap;
+mod tsdf;
 mod source;
 mod srv;
 mod viewer;
@@ -599,6 +600,7 @@ fn write_points(per: &mut pipe::Perception, app: &mut App) {
         Ok(n) if n > 0 => {
             app.pts.scene = (per.pmap.run, per.pmap.chunks, per.pmap.len());
             app.pts.octree = Some(per.pmap.octree_json());
+            app.pts.surface = Some(per.pmap.tsdf.json());
             app.stats.map_ms = t0.elapsed().as_secs_f64() * 1e3;
             if let Some(l) = &app.last {
                 // 사진 도착 → 지도 조각 파일까지(서버 쪽 지연)

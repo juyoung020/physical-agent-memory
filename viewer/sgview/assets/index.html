@@ -130,6 +130,7 @@
     <div class="num" title="splat size / voxel: above 1.4 neighbouring points overlap into a surface">3D map splat × voxel <input type="number" id="n_ssize" value="1.7" min="0.3" max="4" step="0.1"></div>
     <div class="num" title="colour gamma of the 3D map (above 1 darkens mid tones: less washed out)">3D map colour gamma <input type="number" id="n_sgamma" value="1.25" min="0.5" max="2.5" step="0.05"></div>
     <div class="num" title="0 = flat colour, 1 = lit by the surface normal">3D map normal shading <input type="number" id="n_sshade" value="0.8" min="0" max="1" step="0.1"></div>
+    <label class="row" title="surface map (TSDF + Surface Nets mesh)"><input type="checkbox" id="c_surf" checked> Surface map</label>
     <label class="row"><input type="checkbox" id="c_ruler" checked> Desk edge · ruler (1 cm · 10 cm)</label>
     <div class="num">Point size × voxel <input type="number" id="n_psize" value="1.1" min="0.2" max="5" step="0.1"></div>
     <label class="row"><input type="checkbox" id="c_boxes" checked> Object boxes</label>
@@ -1034,7 +1035,7 @@ function octUpdate() {
 // PAM: 책상 테두리(작업 상자 x −0.15…0.6 m, y −0.45…0.45 m, 책상 z = −0.015)와 자(로봇 받침 앞 x 축 · 옆 y 축, 1 cm · 5 cm · 10 cm 눈금).
 // 지도와 로봇이 같은 m 단위인지 눈으로 바로 잴 수 있게
 const gRuler = new THREE.Group(); scene.add(gRuler);
-const RULER = { z:-0.0145, x:[0.0, 0.6], yAt:-0.33, y:[-0.3, 0.3], xAt:-0.06 };
+const RULER = { z:-0.0140, x:[0.0, 0.6], yAt:-0.33, y:[-0.3, 0.3], xAt:-0.06 };
 function drawRuler() {
   disposeGroup(gRuler);
   if (!view || view.robot !== "so101" || !opt("c_ruler")) return;
@@ -1056,8 +1057,39 @@ function rulerLabels(put) {
   for (let i = 10; i <= 60; i += 10) put("rx" + i, i + " cm", [i / 100, RULER.yAt - 0.022, RULER.z], "tick");
   for (let i = -30; i <= 30; i += 10) put("ry" + i, i + " cm", [RULER.xAt - 0.03, i / 100, RULER.z], "tick");
 }
+// PAM 표면 지도(TSDF + Surface Nets, 웹캠 시절 ondevice 와 같은 경로): 구역 [x, y, z, 판] 중 판이 바뀐 구역만 다시 받는다
+const gSurf = new THREE.Group(); scene.add(gSurf);
+const surf = { run:null, have:new Map(), busy:false };
+const surfMeshMat = new THREE.MeshLambertMaterial({ vertexColors:true, side:THREE.DoubleSide });
+async function loadSurface(s) {
+  if (surf.run !== s.run) { disposeGroup(gSurf); surf.have.clear(); surf.run = s.run; }
+  if (surf.busy) return;
+  const todo = s.regions.filter(([x, y, z, ver]) => { const c = surf.have.get(x + "_" + y + "_" + z); return !c || c.ver !== ver; });
+  if (!todo.length) return;
+  surf.busy = true; pendingLoads++;
+  const run = s.run; let k = 0;
+  const one = async () => {
+    while (k < todo.length && surf.run === run) {
+      const [x, y, z, ver] = todo[k++], key = x + "_" + y + "_" + z;
+      try {
+        const g = await loadPly("/file/mesh/r_" + key + ".ply?v=" + ver, true);
+        if (surf.run !== run) { g.dispose(); return; }
+        const cur = surf.have.get(key);
+        if (cur && cur.ver >= ver) { g.dispose(); continue; }
+        if (cur) { gSurf.remove(cur.mesh); cur.mesh.geometry.dispose(); }
+        const mesh = new THREE.Mesh(g, surfMeshMat); mesh.userData.shared = true;
+        gSurf.add(mesh); surf.have.set(key, { ver, mesh });
+        invalidate();
+      } catch (e) {}
+    }
+  };
+  await Promise.all([one(), one(), one(), one()]);
+  surf.busy = false; pendingLoads--; loadDone();
+}
 function drawObjects() {  invalidate();
   drawRuler();
+  if (view && view.scene_points && view.scene_points.surface) loadSurface(view.scene_points.surface);
+  gSurf.visible = opt("c_surf");
   disposeGroup(gObjs);
   gObjs.visible = true;
   if (view && view.scene_points && opt("c_scene")) {   // whole-scene 3D map points (walls, desks, floor)
@@ -1614,6 +1646,8 @@ $("b_reset").onclick = () => { const b = $("b_reset"); b.disabled = true; fetch(
 $("b_panel").onclick = () => togglePanel();
 $("b_q").onclick = () => { quality = quality === "high" ? "low" : "high"; applyQuality(); };
 if (QS.get("ui") === "0") document.body.classList.add("ui-off");
+if (QS.get("surf") === "0") $("c_surf").checked = false;   // 캡처용: 표면 지도 끄기
+if (QS.get("pts") === "0") setTimeout(() => { $("c_scene").checked = false; $("c_scene").dispatchEvent(new Event("change")); }, 1500);   // 캡처용: 점 지도 끄기
 if (QS.get("panel") === "1") togglePanel(true);
 if (QS.get("demo") === "1") setTimeout(() => setDemo(true), 0);
 // ?cam=ex,ey,ez,tx,ty,tz: start camera (eye, target), for tests and demos
@@ -2314,6 +2348,7 @@ for (const id of ["g_on", "g_objs", "g_thumbs", "g_agents", "g_rooms", "g_intra"
 $("c_walls").onchange = () => { gWalls.visible = $("c_walls").checked; invalidate(); };
 $("c_map").onchange = () => { gMap.visible = $("c_map").checked; invalidate(); };
 $("c_robot").onchange = () => { gRobot.visible = $("c_robot").checked; robotEdges(); invalidate(); };
+$("c_surf").onchange = () => { gSurf.visible = opt("c_surf"); invalidate(); };
 $("c_labels").onchange = invalidate; $("c_olabels").onchange = invalidate; $("c_llabels").onchange = invalidate; $("n_olmax").onchange = invalidate;
 $("n_rscale").onchange = () => { if (robotModel) robotModel.root.scale.setScalar(opt("n_rscale")); invalidate(); };
 
@@ -2376,10 +2411,10 @@ startLive().then(live => { if (!live) { $("boot").classList.add("gone"); if (QS.
   const grp = new THREE.Group(); scene.add(grp);
   lights[0].intensity = 0.55; lights[1].intensity = 0.5;   // 팔 모델(회색 재질)이 하얗게 날아가지 않게
   const desk = new THREE.Mesh(new THREE.PlaneGeometry(0.62, 0.70), new THREE.MeshBasicMaterial({ color:0x1c2230, transparent:true, opacity:0.9 }));
-  desk.position.set(0.18, 0, -0.0155); grp.add(desk);
+  desk.position.set(0.18, 0, -0.0185); grp.add(desk);   // 지도 책상(−0.015)보다 조금 아래: 겹쳐 깜빡이지 않게
   // 책상 눈금: 1 cm(옅게) · 10 cm(진하게) — 크기 확인용 자
-  const dg1 = new THREE.GridHelper(0.6, 60, 0x232a38, 0x232a38); dg1.rotation.x = Math.PI / 2; dg1.position.set(0.2, 0, -0.0151); grp.add(dg1);
-  const dg = new THREE.GridHelper(0.6, 6, 0x3a4458, 0x3a4458); dg.rotation.x = Math.PI / 2; dg.position.set(0.2, 0, -0.0150); grp.add(dg);
+  const dg1 = new THREE.GridHelper(0.6, 60, 0x232a38, 0x232a38); dg1.rotation.x = Math.PI / 2; dg1.position.set(0.2, 0, -0.0181); grp.add(dg1);
+  const dg = new THREE.GridHelper(0.6, 6, 0x3a4458, 0x3a4458); dg.rotation.x = Math.PI / 2; dg.position.set(0.2, 0, -0.0180); grp.add(dg);
   // 선택한 물체의 잡기 후보: 두 턱 패드(유령 집게, 1 위 진하게) + 접근 화살표
   const gGrasp = new THREE.Group(); grp.add(gGrasp);
   async function showGrasps(id) {

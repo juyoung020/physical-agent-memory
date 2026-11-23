@@ -272,6 +272,11 @@ pub fn main(args: &[String]) {
             let recs: Vec<_> = args[2..].iter().map(|p| crate::home(p)).collect();
             println!("{}", slamdiag(&robot, &recs, &out));
         }
+        Some("rebuild") => {
+            let out = crate::home(&args[1]);
+            let recs: Vec<_> = args[2..].iter().map(|p| crate::home(p)).collect();
+            println!("{}", rebuild(&robot, &recs, &out));
+        }
         _ => panic!("mapeval mapstat <ply…> | stereo <기록…> | overlay <기록> <번호> <ply> <out.png>"),
     }
 }
@@ -558,4 +563,51 @@ pub fn slamdiag(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) -> 
     });
     let _ = std::fs::write(out, serde_json::to_vec_pretty(&j).unwrap());
     j
+}
+
+/// 모델 없이 지도만 다시 쌓기(GPU 안 씀): 기록 → FK 자세 + 미리 계산한 깊이 파일(`PAM_DA3FILE`) → 점 지도 · 표면 지도 →
+/// `<out>`(view.json · scene/ · mesh/, `pam view` 로 봄). 카메라 지연 `PAM_LAG`(기본 0.23 s), 팔 빠름(> 0.6 rad/s) 장면은 건너뜀
+pub fn rebuild(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) -> serde_json::Value {
+    let f = std::env::var("PAM_DA3FILE").unwrap_or_else(|_| "~/skillarm/vla/data/osd_real/teach/da3.dl".into());
+    let da3 = crate::depth::Da3File::open(&crate::home(&f)).unwrap();
+    let excl = pipe::Excl::new(robot, &crate::home("~/skillarm/models/so101/assets"));
+    let lag: f64 = std::env::var("PAM_LAG").ok().and_then(|s| s.parse().ok()).unwrap_or(kin::CAM_LAG_S);
+    let _ = std::fs::create_dir_all(out);
+    let mut m = crate::pointmap::HeightMap::default();
+    let (mut n, mut ms) = (0usize, vec![]);
+    let (mut agree, mut conflict) = (0usize, 0usize);
+    for r in recs {
+        for it in source::load(r, lag).unwrap_or_else(|e| panic!("{e}")) {
+            if it.speed > 0.6 {
+                continue;
+            }
+            let q = kin::rec_to_rad(&it.state);
+            let cam = robot.camera(&q);
+            if -cam.r[2][2] > -0.34 || cam.p[2] - kin::DESK_Z < 0.06 {
+                continue;
+            }
+            let Some((rgb, w, h, cam, intr, z, ex)) = kf_depth(robot, &da3, &excl, &it.jpg, &q) else { continue };
+            let t0 = std::time::Instant::now();
+            let skip = |u: usize, v: usize| ex.contains(u as f64, v as f64);
+            m.integrate(&crate::pointmap::MapFrame { rgb: &rgb, w, h, cam, intr, z: Some(&z), conf: None, skip: &skip, obj: None });
+            ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            agree += m.last.agree;
+            conflict += m.last.conflict;
+            n += 1;
+            if n % 10 == 0 {
+                let _ = m.flush(out);
+            }
+        }
+    }
+    let _ = m.flush(out);
+    let _ = m.flush_mesh(out);
+    let v = serde_json::json!({"stamp": 0, "pose": [0.0, 0.0, 0.0], "grid": null, "objects": [], "rooms": [], "doors": [], "graph": {"edges": [], "nodes": []}, "robot": "so101",
+        "scene_points": {"voxel": crate::pointmap::CELL, "n": m.len(), "octree": m.octree_json(), "surface": m.tsdf.json()}});
+    let _ = std::fs::write(out.join("view.json"), serde_json::to_vec(&v).unwrap());
+    let _ = std::fs::write(out.join("scene_points.ply"), m.ply());
+    let pts = read_ply(&out.join("scene_points.ply"));
+    let mut s = ms.clone();
+    s.sort_by(|a, b| a.total_cmp(b));
+    let q = |f: f64| if s.is_empty() { f64::NAN } else { s[((s.len() - 1) as f64 * f) as usize] };
+    serde_json::json!({"frames": n, "map_ms_p50": q(0.5), "map_ms_p95": q(0.95), "conflict_rate": conflict as f64 / (agree + conflict).max(1) as f64, "zstat": zstat(&pts), "last": m.last})
 }

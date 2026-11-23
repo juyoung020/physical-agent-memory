@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- Surface map: TSDF fusion with Surface Nets meshes per 64 mm region (ported from the webcam-depth ondevice), coloured from the sharp point map and drawn under the points.
+- `pam mapeval rebuild` rebuilds the map from a recording and a depth file without models (no GPU).
 - `slam` crate (RTAB-Map path ported to Rust, copied from ondevice) and `pam mapeval slamdiag`: keyframe visual registration vs FK and an FK-prior pose graph.
 - `PAM_DA3FILE` selects the precomputed DA3 depth file for replays (multi-view da3mv output).
 - `pam mapeval` (map height statistics, multi-view stereo check, stereo self-calibration, photo vs map overlay) and `pam view` (viewer without models).
