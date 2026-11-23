@@ -213,6 +213,10 @@ impl HeightMap {
                     st.drop_range += 1;
                     continue;
                 }
+                // 먼 점(0.45 m 넘게)은 표본 넷 중 하나만(화소 발자국이 칸보다 커서 촘촘히 넣어도 잡음 칸만 늚)
+                if z > 0.45 && (gx % 2 != 0 || gy % 2 != 0) {
+                    continue;
+                }
                 let mut p = kin::add(f.cam.p, kin::mv(&f.cam.r, kin::scale(f.intr.cam_dir(uf, vf), z)));
                 let hz = p[2] - kin::DESK_Z;
                 let is_obj = f.obj.is_some_and(|o| o(u, v));
@@ -456,6 +460,26 @@ impl HeightMap {
         self.ms_hist.push_back(t0.elapsed().as_secs_f64() * 1e3);
         while self.ms_hist.len() > 300 {
             self.ms_hist.pop_front();
+        }
+        // 쓰레기 치우기(50 장마다): 한 장면에서만 보이고 30 장 넘게 다시 안 보인 칸은 지움(먼 깊이 잡음이 칸을 끝없이 늘리지 않게)
+        if fr % 50 == 0 {
+            let old: Vec<Key> = self.cells.iter().filter(|(_, s)| s.frames < 2 && fr.saturating_sub(s.last) > 30).map(|(k, _)| *k).collect();
+            for k in &old {
+                self.cells.remove(k);
+                if let Some(nk) = self.oct.where_.get(k) {
+                    if let Some(n) = self.oct.nodes.get_mut(nk) {
+                        n.changed = true;
+                    }
+                }
+            }
+            self.removed += old.len();
+            if !old.is_empty() {
+                // 덩어리 색인 다시(칸 목록은 덩어리 존재만 씀)
+                self.blk.clear();
+                for k in self.cells.keys() {
+                    self.blk.entry(blk_of(*k)).or_default().push(*k);
+                }
+            }
         }
         self.last = st;
         n
