@@ -1,0 +1,35 @@
+cmake_minimum_required(VERSION 3.22)
+project(pamphys LANGUAGES CXX CUDA)
+
+# 빌드 결과는 작업 공간 target/ 아래 (pam 규칙): cmake -B ../target/physics -S .
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CUDA_STANDARD 17)
+set(CMAKE_CUDA_ARCHITECTURES 120)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+set(MUJOCO_DIR "$ENV{HOME}/skillarm/third_party/mujoco" CACHE PATH "MuJoCo 4.0.1 (skillarm 과 같은 라이브러리)")
+
+# 부동소수 순서를 MuJoCo 와 같게: FMA 합치기 금지, 빠른 수학 금지
+set(CMAKE_CXX_FLAGS_RELEASE "-O2")
+set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -fmad=false --expt-relaxed-constexpr -Xcompiler=-fno-fast-math")
+set(CMAKE_CUDA_FLAGS_RELEASE "-O3")
+
+add_library(pamphys STATIC src/host.cpp src/batch.cu)
+target_include_directories(pamphys PUBLIC include ${MUJOCO_DIR}/include PRIVATE src)
+target_link_libraries(pamphys PUBLIC ${MUJOCO_DIR}/lib/libmujoco.so)
+set_target_properties(pamphys PROPERTIES CUDA_SEPARABLE_COMPILATION OFF POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_BUILD_RPATH "${MUJOCO_DIR}/lib")
+
+add_executable(pp_check tools/check.cpp)
+target_link_libraries(pp_check pamphys)
+
+# 시험 전용 기준 덤프 (MuJoCo C)
+add_executable(refdump refdump/refdump.cc)
+target_include_directories(refdump PRIVATE ${MUJOCO_DIR}/include)
+target_link_libraries(refdump ${MUJOCO_DIR}/lib/libmujoco.so)
+
+add_executable(pp_sincos_test tools/sincos_test.cpp)
+add_executable(pp_bench tools/bench.cpp)
+target_link_libraries(pp_bench pamphys)

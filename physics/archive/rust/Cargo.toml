@@ -1,0 +1,16 @@
+[package]
+name = "pam-physics"
+version = "0.1.0"
+edition = "2024"
+description = "MuJoCo 4.0.1 의 일부(SO-101 + 책상 + 볼록 물체)를 순수 Rust 로 옮긴 물리 엔진"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+# wasm32 에서 브라우저/node 용 C ABI 함수(wasm_* )를 내보낸다
+wasm-api = []
+
+[dependencies]

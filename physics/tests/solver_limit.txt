@@ -1,0 +1,16 @@
+# 관절 한계 밖에서 시작 + 한계 쪽 ctrl
+qpos 0 1.95
+qpos 2 -1.72
+qpos 5 1.80
+ctrl 0 1.91
+ctrl 2 -1.69
+ctrl 5 1.74
+qvel 1 3.0
+forward
+dump
+step 1
+dump
+step 9
+dump
+step 90
+dump

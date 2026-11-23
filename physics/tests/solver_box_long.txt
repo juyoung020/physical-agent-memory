@@ -1,0 +1,42 @@
+ctrl 1 -0.3
+ctrl 0 0.8
+step 100
+dump
+step 100
+dump
+step 100
+dump
+step 100
+dump
+step 100
+dump
+step 100
+dump
+step 100
+dump
+step 100
+dump
+step 100
+dump
+step 100
+dump
+step 100
+dump
+step 100
+dump
+step 100
+dump
+step 100
+dump
+step 100
+dump
+step 100
+dump
+step 100
+dump
+step 100
+dump
+step 100
+dump
+step 100
+dump

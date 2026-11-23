@@ -1,0 +1,13 @@
+ctrl 1 -0.3
+forward
+dump
+step 1
+dump
+step 9
+dump
+step 40
+dump
+step 50
+dump
+step 200
+dump

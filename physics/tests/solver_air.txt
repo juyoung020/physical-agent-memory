@@ -1,0 +1,19 @@
+# 팔이 공중에서 ctrl 목표로 움직임 (frictionloss 구속만)
+qpos 1 -0.5
+qpos 2 0.8
+ctrl 0 0.6
+ctrl 1 0.3
+ctrl 2 -0.4
+ctrl 3 0.9
+ctrl 4 -1.0
+ctrl 5 1.2
+forward
+dump
+step 1
+dump
+step 9
+dump
+step 90
+dump
+step 400
+dump

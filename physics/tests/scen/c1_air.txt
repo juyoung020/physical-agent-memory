@@ -1,0 +1,23 @@
+# C1: 팔이 공중에서 목표 관절값을 따라간다 (접촉 없음, 마찰 손실 구속 6행). real_desk.xml, implicitfast
+qpos 0 0.3
+qpos 1 -0.5
+qpos 2 0.6
+qpos 3 0.4
+qpos 4 -0.2
+qpos 5 0.5
+ctrl 0 -0.4
+ctrl 1 -0.9
+ctrl 2 1.0
+ctrl 3 0.9
+ctrl 4 0.8
+ctrl 5 0.1
+forward
+dump
+dumpevery 1
+step 1
+dump
+step 99
+dump
+dumpevery 10
+step 1900
+dump
