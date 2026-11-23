@@ -15,7 +15,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// 실팔 기록의 '고친 것' 이름(벤치 전 · 후 비교가 이 값으로 묶음). 실행 동작을 바꾸는 커밋마다 갱신
-pub const FIX: &str = "relook1.5+retry · held-jaw-band · place-contact+open-check · scene-tentative";
+pub const FIX: &str = "relook1.5+retry · held-jaw-band · place-contact+open-check · scene-tentative · relook-age-stop";
 
 /// 관절 rad(계획기 경유점) → 서보 틱. 집게는 rad [−0.17453, 1.74533] → 틱 [1333, 2768]
 pub fn rad_to_ticks(q: &[f64]) -> [f64; 6] {
@@ -160,6 +160,8 @@ pub struct Ctx<'a> {
     /// 기록용: 지금 손목 사진(JPEG), 기억 속 물체 자리, 명령 · 에이전트 답 · 계획 번호
     pub photo: &'a dyn Fn() -> Option<Vec<u8>>,
     pub pos: &'a dyn Fn(u32) -> Option<[f64; 3]>,
+    /// 그 물체를 마지막으로 본 지 몇 초(기억). 다시 보기 뒤 3 s 넘으면 '지금 못 봄' → 기억 좌표로 내려가지 않음
+    pub age: &'a dyn Fn(u32) -> Option<f64>,
     pub meta: Value,
     /// 관절 틱 → FK: {"tcp": [x, y, z](gripperframe), "jaw_axis": [..](닫는 축), "jaw_mid": [..](두 턱 가운데, 그때 벌림으로)}
     pub fk: &'a dyn Fn(&[f64; 6]) -> Value,
@@ -314,7 +316,12 @@ fn run(bus: &mut dyn Bus, ctx: &Ctx, id: u32, place: Option<[f64; 2]>) -> Value 
             let before = (ctx.pos)(id);
             std::thread::sleep(Duration::from_millis(1500));
             let after = (ctx.pos)(id);
-            mark(ctx, &format!("reobserve{}", attempt + 1), json!({"pam_before": before, "pam_after": after}));
+            let age = (ctx.age)(id);
+            mark(ctx, &format!("reobserve{}", attempt + 1), json!({"pam_before": before, "pam_after": after, "age_s": age}));
+            // 바로 위에서 1.5 s 봤는데도 기억이 갱신되지 않았으면(마지막 관측 3 s 넘음) 옛 기억 좌표로 내려가지 않고 멈춤
+            if age.is_none_or(|a| a > 3.0) {
+                return Err(format!("not seen on re-look (last seen {:.0} s ago): object not confirmed at the planned place", age.unwrap_or(f64::INFINITY)));
+            }
             let (w2, c2) = best(&(ctx.plan)(id, place))?;
             let c0 = &cand["grasp"]["center"];
             let c1 = &c2["grasp"]["center"];
@@ -470,6 +477,8 @@ pub fn classify(t: &Value) -> String {
         "빈손(기억 위치 오차)".into()
     } else if e.contains("slipped") {
         "미끄러짐".into()
+    } else if e.contains("not seen on re-look") {
+        "다시 보기 실패(인식 · 기억 갱신 안 됨)".into()
     } else if e.contains("object moved") {
         "기억 위치 오차".into()
     } else if e.contains("collision") || e.contains("blocked") {
@@ -576,6 +585,7 @@ pub fn last() -> Value {
 pub fn start_watcher(
     intents: std::path::PathBuf, servo_addr: String, ticks_now: Box<dyn Fn() -> [f64; 6] + Send>, plan: Box<dyn Fn(u32, Option<[f64; 2]>) -> Value + Send>,
     photo: Box<dyn Fn() -> Option<Vec<u8>> + Send>, fk: Box<dyn Fn(&[f64; 6]) -> Value + Send>, pos: Box<dyn Fn(u32) -> Option<[f64; 3]> + Send>,
+    age: Box<dyn Fn(u32) -> Option<f64> + Send>,
 ) {
     std::thread::Builder::new()
         .name("arm-exec".into())
@@ -606,7 +616,7 @@ pub fn start_watcher(
                 let place = if e["kind"] == "place" { e["x"].as_f64().zip(e["y"].as_f64()).map(|(x, y)| [x, y]) } else { None };
                 eprintln!("arm: 실행 {pid} O{id} {place:?}");
                 *LAST.lock().unwrap() = Some(json!({"plan_id": pid, "running": true, "t": now}));
-                let ctx = Ctx { plan: &*plan, ticks_now: ticks_now(), photo: &*photo, pos: &*pos, meta: json!({"intent": e, "command": e["title"]}), fk: &*fk };
+                let ctx = Ctx { plan: &*plan, ticks_now: ticks_now(), photo: &*photo, pos: &*pos, age: &*age, meta: json!({"intent": e, "command": e["title"]}), fk: &*fk };
                 let mut r = execute(&ctx, id, place, &servo_addr);
                 r["plan_id"] = json!(pid);
                 r["t"] = json!(crate::source::now());

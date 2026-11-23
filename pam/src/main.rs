@@ -519,6 +519,20 @@ fn main() {
                 }
             }
         }
+        "segtest" => {
+            // 확인용: 사진 여러 장에 SAM 3(지금 프롬프트 · 문턱)을 돌려 검출 목록: pam segtest <사진...> [--thr 0.4]
+            let files: Vec<String> = it.collect();
+            let thr: f32 = std::env::var("PAM_SEGTEST_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(0.4);
+            let mut s = vision::sam3::Sam3::new(&home("~/pam/models/sam3"), &home("~/pam/vocab/sam3_prompts.txt"), thr).unwrap_or_else(|e| panic!("{e}"));
+            for f in files {
+                let Ok(j) = std::fs::read(&f) else { continue };
+                let Ok((rgb, w, h)) = pipe::decode(&j) else { continue };
+                let mean: f64 = rgb.iter().map(|&x| x as f64).sum::<f64>() / rgb.len() as f64;
+                let d = s.run(&rgb, w, h).unwrap_or_default();
+                let names: Vec<String> = d.iter().map(|(x, p)| format!("{}:{:.2}@({},{})", s.prompts[*p], x.score, (x.x0 + x.x1) / 2, (x.y0 + x.y1) / 2)).collect();
+                println!("{} mean {:.0}: {:?}", Path::new(&f).file_name().unwrap().to_string_lossy(), mean, names);
+            }
+        }
         "trials" => {
             // 실팔 시도 실패 분류표 다시 만들기: data/real_trials/*/trial.json → docs/results/real_failures.md
             let n = arm::update_failures(&home("~/pam/data/real_trials"), &home("~/pam/docs/results/real_failures.md")).unwrap_or(0);
@@ -643,6 +657,18 @@ fn run(a: Args, sh: Arc<Shared>) {
                         for _ in 0..10 {
                             if let Ok(g) = ap4.try_lock() {
                                 return g.mem.objects.iter().find(|o| o.id == i).map(|o| o.pos);
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        None
+                    })
+                },
+                {
+                    let ap5 = app.clone();
+                    Box::new(move |i: u32| {
+                        for _ in 0..10 {
+                            if let Ok(g) = ap5.try_lock() {
+                                return g.mem.objects.iter().find(|o| o.id == i).map(|o| source::now() - o.last_seen);
                             }
                             std::thread::sleep(Duration::from_millis(5));
                         }
@@ -1374,7 +1400,7 @@ fn server_handler(
                 };
                 let ap2 = app.clone();
                 let pos = move |i: u32| ap2.try_lock().ok().and_then(|g| g.mem.objects.iter().find(|o| o.id == i).map(|o| o.pos));
-                srv::Response::json(&arm::dry_run(&arm::Ctx { plan: &plan, ticks_now: ticks, photo: &nophoto, pos: &pos, meta: Value::Null, fk: &fk }, id, place, grip_stop))
+                srv::Response::json(&arm::dry_run(&arm::Ctx { plan: &plan, ticks_now: ticks, photo: &nophoto, pos: &pos, age: &|_| Some(0.0), meta: Value::Null, fk: &fk }, id, place, grip_stop))
             }
             "/api/arm/exec" => {
                 // 실물 실행 상태(마지막 실행 결과). 실행은 뷰어 Confirm(intents.jsonl requested)으로만 시작
