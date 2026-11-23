@@ -1,0 +1,103 @@
+monitor: a computer monitor; a black computer screen; a flat screen display on a desk; a turned-off monitor
+laptop computer
+keyboard: a computer keyboard
+mouse: a computer mouse
+desk
+table
+chair: an office chair; a wooden chair
+stool
+shelf
+bookshelf
+cabinet
+drawer
+book
+notebook
+paper
+cardboard
+box
+bag
+backpack
+plastic bag
+cable
+charger
+phone: a desk telephone; an office phone with buttons
+headphones
+speaker
+light
+desk lamp
+fan
+air conditioner
+heater
+radiator
+printer
+router
+camera
+tripod
+clock
+wall clock
+cup: a coffee mug
+bottle
+can
+bowl
+plate
+glass
+kettle
+refrigerator
+microwave oven
+oven
+sink
+faucet
+trash can
+basket
+bucket
+pen
+pencil
+marker
+scissors
+tape
+stapler
+calculator
+remote control
+toy
+teddy bear
+pillow
+cushion
+blanket
+towel
+paper towel
+curtain
+window blind
+window
+door
+wall
+floor
+ceiling
+whiteboard
+bulletin board
+poster
+picture
+mirror
+plant
+sofa
+bed
+cart
+ladder
+toolbox
+screwdriver
+pliers
+hammer
+drill
+soldering iron
+circuit board
+robot
+fire extinguisher
+umbrella
+jacket
+coat
+shoe
+hat
+glove
+envelope
+folder
+ruler
+battery

@@ -1,0 +1,722 @@
+//! SO-101 순기구학(FK). MJCF(`so101_task_robot.xml`)의 몸체 사슬(pos · quat · 경첩 축)과 손목 카메라(pos · xyaxes · fovy)를
+//! 읽어 관절값 → 카메라 자세를 MuJoCo 와 같은 규칙으로 구한다. 팔 받침은 고정이라 이것이 SLAM 위치를 대신한다.
+//!
+//! 좌표계: 로봇 베이스(MJCF world) — x 앞, y 왼쪽, z 위, 단위 m. 책상 평면 z = `DESK_Z`.
+//! 카메라 틀(MuJoCo): x 오른쪽, y 위, −z 앞. 화소: u 오른쪽, v 아래, 중심 (W/2, H/2), f = (H/2)/tan(fovy/2).
+
+use std::path::Path;
+
+pub type V3 = [f64; 3];
+/// 3×3 회전(행 우선). 열 = 자식 틀의 축을 부모 틀로 나타낸 것
+pub type M3 = [[f64; 3]; 3];
+
+/// 실제 책상 평면 높이(모델 틀, m). `~/skillarm/vla/data/real_depth/*/plane.json` 과 같음
+pub const DESK_Z: f64 = -0.015;
+/// 손목 카메라는 관절 상태보다 약 0.23 s 늦다(카메라 사진 시각 − 0.23 s 의 관절값으로 자세를 구함)
+pub const CAM_LAG_S: f64 = 0.23;
+
+pub const JOINTS: [&str; 6] = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"];
+
+// ------------------------------------------------------------------ 작은 선형대수
+pub fn add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+pub fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+pub fn scale(a: V3, s: f64) -> V3 {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+pub fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+pub fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+pub fn norm(a: V3) -> f64 {
+    dot(a, a).sqrt()
+}
+pub fn unit(a: V3) -> V3 {
+    let n = norm(a);
+    if n > 0.0 { scale(a, 1.0 / n) } else { a }
+}
+pub fn mv(m: &M3, v: V3) -> V3 {
+    [dot(m[0], v), dot(m[1], v), dot(m[2], v)]
+}
+/// mᵀ v
+pub fn mtv(m: &M3, v: V3) -> V3 {
+    [
+        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
+        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
+        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2],
+    ]
+}
+pub fn mm(a: &M3, b: &M3) -> M3 {
+    let mut r = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            r[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+        }
+    }
+    r
+}
+pub fn col(m: &M3, j: usize) -> V3 {
+    [m[0][j], m[1][j], m[2][j]]
+}
+/// 사원수(w, x, y, z) → 회전. MuJoCo 처럼 길이를 1 로 맞춘 뒤
+pub fn quat_mat(q: [f64; 4]) -> M3 {
+    let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    let (w, x, y, z) = (q[0] / n, q[1] / n, q[2] / n, q[3] / n);
+    [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
+        [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
+        [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
+    ]
+}
+/// 축(단위) 둘레 각 a 회전(로드리게스)
+pub fn axis_angle(k: V3, a: f64) -> M3 {
+    let k = unit(k);
+    let (s, c) = a.sin_cos();
+    let t = 1.0 - c;
+    [
+        [c + k[0] * k[0] * t, k[0] * k[1] * t - k[2] * s, k[0] * k[2] * t + k[1] * s],
+        [k[1] * k[0] * t + k[2] * s, c + k[1] * k[1] * t, k[1] * k[2] * t - k[0] * s],
+        [k[2] * k[0] * t - k[1] * s, k[2] * k[1] * t + k[0] * s, c + k[2] * k[2] * t],
+    ]
+}
+/// MuJoCo xyaxes → 회전(열 x, y, z = x × y, y 는 x 에 직교화)
+pub fn xyaxes_mat(a: [f64; 6]) -> M3 {
+    let x = unit([a[0], a[1], a[2]]);
+    let y0 = [a[3], a[4], a[5]];
+    let y = unit(sub(y0, scale(x, dot(x, y0))));
+    let z = cross(x, y);
+    [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]]
+}
+
+// ------------------------------------------------------------------ 관절값 변환
+/// 서보 틱 → 관절각(rad). 팔 관절 5 개: (t − 2047)·2π/4096, 집게: [1333, 2768] → [−0.17453, 1.74533] rad(선형)
+pub fn ticks_to_rad(t: &[f64]) -> [f64; 6] {
+    let k = 2.0 * std::f64::consts::PI / 4096.0;
+    let mut q = [0.0; 6];
+    for i in 0..5 {
+        q[i] = (t[i] - 2047.0) * k;
+    }
+    q[5] = -0.17453 + 1.91986 * grip_norm_from_ticks(t[5]);
+    q
+}
+pub fn rad_to_ticks(q: &[f64; 5]) -> [i32; 5] {
+    let k = 4096.0 / (2.0 * std::f64::consts::PI);
+    let mut t = [0; 5];
+    for i in 0..5 {
+        t[i] = (q[i] * k + 2047.0).round() as i32;
+    }
+    t
+}
+/// 집게 틱 → 0(닫힘)..1(열림)
+pub fn grip_norm_from_ticks(t: f64) -> f64 {
+    ((t - 1333.0) / 1435.0).clamp(0.0, 1.0)
+}
+/// 기록 형식(관절 5 개 rad + 집게 0..1) → 관절각 6 개
+pub fn rec_to_rad(s: &[f64]) -> [f64; 6] {
+    let mut q = [0.0; 6];
+    q[..5].copy_from_slice(&s[..5]);
+    q[5] = -0.17453 + 1.91986 * s.get(5).copied().unwrap_or(0.66);
+    q
+}
+
+// ------------------------------------------------------------------ MJCF
+#[derive(Clone, Debug)]
+struct Body {
+    name: String,
+    parent: Option<usize>,
+    pos: V3,
+    rot: M3,
+    /// (관절 번호 JOINTS 안, 축, 관절 위치)
+    joint: Option<(usize, V3, V3)>,
+    /// 보이는 메쉬 geom(메쉬 이름, 위치, 회전)
+    meshes: Vec<(String, V3, M3)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CamDef {
+    pub body: usize,
+    pub pos: V3,
+    pub rot: M3,
+    pub fovy_deg: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SiteDef {
+    pub body: usize,
+    pub pos: V3,
+    pub rot: M3,
+}
+
+/// 몸체 사슬 + 손목 카메라 + 집게 기준점(gripperframe)
+#[derive(Clone, Debug)]
+pub struct Robot {
+    bodies: Vec<Body>,
+    pub cam: CamDef,
+    pub tcp: SiteDef,
+    /// 팔 관절 5 개 범위(rad)
+    pub limits: [(f64, f64); 5],
+}
+
+fn nums<const N: usize>(s: &str) -> [f64; N] {
+    let v: Vec<f64> = s.split_whitespace().map(|x| x.parse().unwrap()).collect();
+    let mut a = [0.0; N];
+    a.copy_from_slice(&v[..N]);
+    a
+}
+
+/// 경로의 MJCF 를 읽는다. `<include>` 는 따라가지 않는다(로봇 파일 `so101_task_robot.xml` 을 직접 준다).
+pub fn load(path: &Path) -> Result<Robot, String> {
+    let txt = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let doc = roxmltree::Document::parse(&txt).map_err(|e| e.to_string())?;
+    let wb = doc.descendants().find(|n| n.has_tag_name("worldbody")).ok_or("no worldbody")?;
+    let mut bodies: Vec<Body> = Vec::new();
+    let (mut cam, mut tcp) = (None, None);
+    let mut limits = [(-3.14, 3.14); 5];
+    fn walk(
+        n: roxmltree::Node, parent: Option<usize>, bodies: &mut Vec<Body>, cam: &mut Option<CamDef>, tcp: &mut Option<SiteDef>,
+        limits: &mut [(f64, f64); 5],
+    ) {
+        for c in n.children().filter(|c| c.is_element()) {
+            if c.has_tag_name("body") {
+                let pos = c.attribute("pos").map(nums::<3>).unwrap_or([0.0; 3]);
+                let rot = c.attribute("quat").map(|q| quat_mat(nums::<4>(q))).unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+                let mut joint = None;
+                for j in c.children().filter(|j| j.has_tag_name("joint")) {
+                    let name = j.attribute("name").unwrap_or("");
+                    if let Some(k) = JOINTS.iter().position(|&n| n == name) {
+                        let axis = j.attribute("axis").map(nums::<3>).unwrap_or([0.0, 0.0, 1.0]);
+                        let jp = j.attribute("pos").map(nums::<3>).unwrap_or([0.0; 3]);
+                        joint = Some((k, axis, jp));
+                        if k < 5 {
+                            if let Some(r) = j.attribute("range") {
+                                let r = nums::<2>(r);
+                                limits[k] = (r[0], r[1]);
+                            }
+                        }
+                    }
+                }
+                let meshes = c
+                    .children()
+                    .filter(|g| g.has_tag_name("geom") && g.attribute("type") == Some("mesh") && g.attribute("class") == Some("visual"))
+                    .map(|g| {
+                        (
+                            g.attribute("mesh").unwrap_or("").to_string(),
+                            g.attribute("pos").map(nums::<3>).unwrap_or([0.0; 3]),
+                            g.attribute("quat").map(|q| quat_mat(nums::<4>(q))).unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+                        )
+                    })
+                    .collect();
+                bodies.push(Body { name: c.attribute("name").unwrap_or("").to_string(), parent, pos, rot, joint, meshes });
+                let me = bodies.len() - 1;
+                for x in c.children().filter(|x| x.is_element()) {
+                    if x.has_tag_name("camera") && x.attribute("name") == Some("wrist") {
+                        let rot = if let Some(a) = x.attribute("xyaxes") {
+                            xyaxes_mat(nums::<6>(a))
+                        } else {
+                            x.attribute("quat").map(|q| quat_mat(nums::<4>(q))).unwrap()
+                        };
+                        *cam = Some(CamDef {
+                            body: me,
+                            pos: x.attribute("pos").map(nums::<3>).unwrap_or([0.0; 3]),
+                            rot,
+                            fovy_deg: x.attribute("fovy").map(|f| f.parse().unwrap()).unwrap_or(45.0),
+                        });
+                    }
+                    if x.has_tag_name("site") && x.attribute("name") == Some("gripperframe") {
+                        *tcp = Some(SiteDef {
+                            body: me,
+                            pos: x.attribute("pos").map(nums::<3>).unwrap_or([0.0; 3]),
+                            rot: x.attribute("quat").map(|q| quat_mat(nums::<4>(q))).unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+                        });
+                    }
+                }
+                walk(c, Some(me), bodies, cam, tcp, limits);
+            }
+        }
+    }
+    walk(wb, None, &mut bodies, &mut cam, &mut tcp, &mut limits);
+    Ok(Robot { bodies, cam: cam.ok_or("no wrist camera")?, tcp: tcp.ok_or("no gripperframe site")?, limits })
+}
+
+/// 세계 틀 자세(위치, 회전)
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct Pose {
+    pub p: V3,
+    pub r: M3,
+}
+
+impl Robot {
+    /// 모든 몸체의 세계 자세
+    fn bodies_world(&self, q: &[f64; 6]) -> Vec<Pose> {
+        let mut out: Vec<Pose> = Vec::with_capacity(self.bodies.len());
+        for b in &self.bodies {
+            let (pp, pr) = match b.parent {
+                Some(i) => (out[i].p, out[i].r),
+                None => ([0.0; 3], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+            };
+            let mut p = add(pp, mv(&pr, b.pos));
+            let mut r = mm(&pr, &b.rot);
+            if let Some((k, axis, jp)) = b.joint {
+                // 관절 위치 jp 를 지나는 축 둘레 회전: 몸체 원점이 jp − R·jp 만큼 옮겨짐
+                let rj = axis_angle(axis, q[k]);
+                let shift = sub(jp, mv(&rj, jp));
+                p = add(p, mv(&r, shift));
+                r = mm(&r, &rj);
+            }
+            out.push(Pose { p, r });
+        }
+        out
+    }
+    /// 관절각 6 개(rad) → 손목 카메라 세계 자세(MuJoCo cam_xpos · cam_xmat 와 같은 값)
+    pub fn camera(&self, q: &[f64; 6]) -> Pose {
+        let w = self.bodies_world(q);
+        let b = w[self.cam.body];
+        Pose { p: add(b.p, mv(&b.r, self.cam.pos)), r: mm(&b.r, &self.cam.rot) }
+    }
+    /// 집게 기준점(gripperframe) 세계 자세
+    pub fn tcp(&self, q: &[f64; 6]) -> Pose {
+        let w = self.bodies_world(q);
+        let b = w[self.tcp.body];
+        Pose { p: add(b.p, mv(&b.r, self.tcp.pos)), r: mm(&b.r, &self.tcp.rot) }
+    }
+    pub fn body_names(&self) -> Vec<String> {
+        self.bodies.iter().map(|b| b.name.clone()).collect()
+    }
+    /// 몸체 원점들의 세계 위치(뷰어에 팔 그리기: 받침 → 어깨 → … → 집게)
+    pub fn body_points(&self, q: &[f64; 6]) -> Vec<(String, V3)> {
+        self.bodies_world(q).iter().zip(&self.bodies).map(|(p, b)| (b.name.clone(), p.p)).collect()
+    }
+    pub fn intrinsics(&self, w: usize, h: usize) -> Intr {
+        Intr::new(w, h, self.cam.fovy_deg)
+    }
+
+    /// 확인용 보기 자세: 물체 o 를 카메라 광축 가운데에 두고, 물체 위 h 높이 · 베이스 쪽으로 back 만큼 물러선 카메라 위치.
+    /// 여러 (h, back) 조합을 감쇠 최소제곱(수치 자코비안)으로 풀어 오차가 가장 작은 것. 관절 5 개(rad), 오차(m, rad)
+    pub fn view_ik(&self, o: V3, seed: &[f64; 5]) -> Option<ViewSol> {
+        let mut best: Option<ViewSol> = None;
+        let horiz = unit([-o[0], -o[1], 0.0]);
+        for &(h, back) in &[(0.20, 0.08), (0.18, 0.06), (0.22, 0.10), (0.16, 0.05), (0.24, 0.12), (0.20, 0.0)] {
+            let target = add(add(o, [0.0, 0.0, h]), scale(horiz, back));
+            let fwd_want = unit(sub(o, target));
+            let mut q = *seed;
+            let f = |q: &[f64; 5]| -> [f64; 6] {
+                let c = self.camera(&[q[0], q[1], q[2], q[3], q[4], 0.0]);
+                let ep = sub(target, c.p);
+                let fwd = scale(col(&c.r, 2), -1.0);
+                let er = cross(fwd, fwd_want);
+                [ep[0], ep[1], ep[2], 0.1 * er[0], 0.1 * er[1], 0.1 * er[2]]
+            };
+            for _ in 0..200 {
+                let e = f(&q);
+                let mut jac = [[0.0; 5]; 6];
+                for j in 0..5 {
+                    let mut q2 = q;
+                    q2[j] += 1e-5;
+                    let e2 = f(&q2);
+                    for i in 0..6 {
+                        jac[i][j] = -(e2[i] - e[i]) / 1e-5;
+                    }
+                }
+                // dq = Jᵀ (J Jᵀ + λI)⁻¹ e
+                let mut a = [[0.0; 6]; 6];
+                for i in 0..6 {
+                    for k in 0..6 {
+                        a[i][k] = (0..5).map(|j| jac[i][j] * jac[k][j]).sum::<f64>() + if i == k { 1e-5 } else { 0.0 };
+                    }
+                }
+                let y = solve6(a, e);
+                let mut small = true;
+                for j in 0..5 {
+                    let d: f64 = (0..6).map(|i| jac[i][j] * y[i]).sum();
+                    q[j] = (q[j] + d.clamp(-0.2, 0.2)).clamp(self.limits[j].0, self.limits[j].1);
+                    if d.abs() > 1e-7 {
+                        small = false;
+                    }
+                }
+                if small {
+                    break;
+                }
+            }
+            let c = self.camera(&[q[0], q[1], q[2], q[3], q[4], 0.0]);
+            let pe = norm(sub(target, c.p));
+            let fwd = scale(col(&c.r, 2), -1.0);
+            let ae = dot(fwd, fwd_want).clamp(-1.0, 1.0).acos();
+            // 카메라가 책상 위 5 cm 이상
+            if c.p[2] < DESK_Z + 0.05 {
+                continue;
+            }
+            let cost = pe + 0.05 * ae;
+            if best.as_ref().is_none_or(|b| cost < b.pos_err_m + 0.05 * b.ang_err_rad) {
+                best = Some(ViewSol { joints: q, cam_pos: c.p, pos_err_m: pe, ang_err_rad: ae });
+            }
+            if pe < 0.002 && ae < 0.02 {
+                break;
+            }
+        }
+        best
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ViewSol {
+    pub joints: [f64; 5],
+    pub cam_pos: V3,
+    pub pos_err_m: f64,
+    pub ang_err_rad: f64,
+}
+
+fn solve6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> [f64; 6] {
+    for i in 0..6 {
+        let p = (i..6).max_by(|&x, &y| a[x][i].abs().total_cmp(&a[y][i].abs())).unwrap();
+        a.swap(i, p);
+        b.swap(i, p);
+        let d = a[i][i];
+        if d.abs() < 1e-15 {
+            continue;
+        }
+        for r in 0..6 {
+            if r != i {
+                let f = a[r][i] / d;
+                for c in i..6 {
+                    a[r][c] -= f * a[i][c];
+                }
+                b[r] -= f * b[i];
+            }
+        }
+    }
+    let mut x = [0.0; 6];
+    for i in 0..6 {
+        x[i] = if a[i][i].abs() < 1e-15 { 0.0 } else { b[i] / a[i][i] };
+    }
+    x
+}
+
+// ------------------------------------------------------------------ 카메라 내부 + 투영
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct Intr {
+    pub w: usize,
+    pub h: usize,
+    pub f: f64,
+    pub cx: f64,
+    pub cy: f64,
+}
+impl Intr {
+    pub fn new(w: usize, h: usize, fovy_deg: f64) -> Intr {
+        Intr { w, h, f: (h as f64 / 2.0) / (fovy_deg.to_radians() / 2.0).tan(), cx: w as f64 / 2.0, cy: h as f64 / 2.0 }
+    }
+    /// 세계 점 → 화소(카메라 앞이 아니면 None), 카메라까지 앞 거리(m)
+    pub fn project(&self, cam: &Pose, pw: V3) -> Option<(f64, f64, f64)> {
+        let pc = mtv(&cam.r, sub(pw, cam.p));
+        if pc[2] >= -0.02 {
+            return None;
+        }
+        Some((self.cx + self.f * pc[0] / -pc[2], self.cy - self.f * pc[1] / -pc[2], -pc[2]))
+    }
+    /// 화소 → 세계 광선 방향(단위)
+    pub fn ray(&self, cam: &Pose, u: f64, v: f64) -> V3 {
+        unit(mv(&cam.r, [(u - self.cx) / self.f, -(v - self.cy) / self.f, -1.0]))
+    }
+}
+
+/// 깊이 공급자: 화소 광선이 장면과 만나는 세계 점. 지금은 책상 평면(+ 물체 높이), 나중에 학습한 깊이망으로 갈아 끼운다.
+pub trait DepthSource: Send + Sync {
+    /// 화소 (u, v) 의 세계 점. `h` = 그 화소가 놓인 면의 책상 위 높이 추정(m, 모르면 0)
+    fn point(&self, cam: &Pose, intr: &Intr, u: f64, v: f64, h: f64) -> Option<V3>;
+    fn name(&self) -> &'static str;
+}
+
+/// 책상 평면 z = DESK_Z + h 와 광선의 교점
+pub struct DeskPlane {
+    pub desk_z: f64,
+}
+impl DepthSource for DeskPlane {
+    fn point(&self, cam: &Pose, intr: &Intr, u: f64, v: f64, h: f64) -> Option<V3> {
+        let d = intr.ray(cam, u, v);
+        if d[2] > -0.05 {
+            return None; // 수평에 가깝거나 위를 봄
+        }
+        let t = (self.desk_z + h - cam.p[2]) / d[2];
+        if !(0.02..=1.5).contains(&t) {
+            return None;
+        }
+        Some(add(cam.p, scale(d, t)))
+    }
+    fn name(&self) -> &'static str {
+        "desk-plane"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn project_backproject_round_trip() {
+        let r = load(Path::new(concat!(env!("HOME"), "/skillarm/models/so101/so101_task_robot.xml"))).unwrap();
+        let q = [0.1, -0.2, 0.3, 1.2, -0.4, 0.5];
+        let cam = r.camera(&q);
+        let intr = r.intrinsics(640, 480);
+        let dp = DeskPlane { desk_z: DESK_Z };
+        let p = dp.point(&cam, &intr, 300.0, 200.0, 0.0).unwrap();
+        let (u, v, _) = intr.project(&cam, p).unwrap();
+        assert!((u - 300.0).abs() < 1e-6 && (v - 200.0).abs() < 1e-6);
+        assert!((p[2] - DESK_Z).abs() < 1e-9);
+    }
+}
+
+
+// ------------------------------------------------------------------ 자기 마스크(손목 카메라에 보이는 집게)
+/// 손목 카메라에 보이는 집게 몸체(고정 턱 포함)와 움직이는 턱의 메쉬를 지금 집게 열림으로 카메라에 그려 만든 마스크.
+/// 카메라가 집게 몸체에 붙어 있어 마스크는 집게 열림에만 달려 있다(열림 0.02 칸마다 기억해 둠).
+pub struct SelfMask {
+    /// (몸체 번호, 몸체 틀 삼각형들)
+    parts: Vec<(usize, Vec<[V3; 3]>)>,
+    cache: std::sync::Mutex<std::collections::HashMap<(i32, usize, usize), std::sync::Arc<Vec<u8>>>>,
+    /// 마스크 축소 배율(화소 SCALE 개 = 마스크 칸 하나)
+    pub scale: usize,
+}
+
+fn read_stl(p: &Path) -> Result<Vec<[V3; 3]>, String> {
+    let b = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    if b.len() < 84 {
+        return Err(format!("{}: short stl", p.display()));
+    }
+    let n = u32::from_le_bytes([b[80], b[81], b[82], b[83]]) as usize;
+    if b.len() < 84 + n * 50 {
+        return Err(format!("{}: ascii stl unsupported", p.display()));
+    }
+    let f = |o: usize| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as f64;
+    Ok((0..n)
+        .map(|i| {
+            let o = 84 + i * 50 + 12;
+            [[f(o), f(o + 4), f(o + 8)], [f(o + 12), f(o + 16), f(o + 20)], [f(o + 24), f(o + 28), f(o + 32)]]
+        })
+        .collect())
+}
+
+/// 메쉬 읽기: 이름이 `mm:` 로 시작하면 mm 단위 STL(× 0.001), 아니면 MJCF meshdir 의 `<이름>.stl`(m)
+fn load_mesh(meshdir: &Path, name: &str) -> Result<Vec<[V3; 3]>, String> {
+    match name.strip_prefix("mm:") {
+        Some(rel) => Ok(read_stl(&meshdir.join(format!("{rel}.stl")))?.into_iter().map(|t| t.map(|v| scale(v, 0.001))).collect()),
+        None => read_stl(&meshdir.join(format!("{name}.stl"))),
+    }
+}
+
+impl Robot {
+    /// mm 단위 STL 을 몸체에 변환 없이 붙임(손목 카메라 고정대: skillarm So101Model::attach_mesh_mm 과 같은 규칙).
+    /// `rel` 은 meshdir 기준 경로(확장자 뺌). 원본 MJCF 는 고치지 않음
+    pub fn attach_mesh_mm(&mut self, body: &str, rel: &str) -> Result<(), String> {
+        let b = self.bodies.iter_mut().find(|b| b.name == body).ok_or_else(|| format!("no body {body}"))?;
+        b.meshes.push((format!("mm:{rel}"), [0.0; 3], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]));
+        Ok(())
+    }
+}
+
+impl SelfMask {
+    /// `meshdir` = MJCF 의 assets 폴더, `bodies` = 그릴 몸체 이름들
+    pub fn new(robot: &Robot, meshdir: &Path, bodies: &[&str], scale: usize) -> Result<SelfMask, String> {
+        let mut parts = vec![];
+        for (bi, b) in robot.bodies.iter().enumerate() {
+            if !bodies.contains(&b.name.as_str()) {
+                continue;
+            }
+            let mut tris = vec![];
+            for (mesh, pos, rot) in &b.meshes {
+                for t in load_mesh(meshdir, mesh)? {
+                    tris.push(t.map(|v| add(*pos, mv(rot, v))));
+                }
+            }
+            parts.push((bi, tris));
+        }
+        Ok(SelfMask { parts, cache: Default::default(), scale })
+    }
+    /// 집게 각(rad)에서의 마스크((w/scale)×(h/scale), 1 = 집게). 화면 밖 · 카메라 뒤 삼각형은 건너뜀, 1 칸 넓힘
+    pub fn mask(&self, robot: &Robot, grip_q: f64, intr: &Intr) -> std::sync::Arc<Vec<u8>> {
+        let key = ((grip_q / 0.02).round() as i32, intr.w, intr.h);
+        if let Some(m) = self.cache.lock().unwrap().get(&key) {
+            return m.clone();
+        }
+        let q = [0.0, 0.0, 0.0, 0.0, 0.0, key.0 as f64 * 0.02];
+        let w = robot.bodies_world(&q);
+        let cam = robot.camera(&q);
+        let (mw, mh) = (intr.w / self.scale, intr.h / self.scale);
+        let mut m = vec![0u8; mw * mh];
+        let s = self.scale as f64;
+        for (bi, tris) in &self.parts {
+            let bp = w[*bi];
+            for t in tris {
+                let mut p2 = [[0.0f64; 2]; 3];
+                let mut ok = true;
+                for k in 0..3 {
+                    let pw = add(bp.p, mv(&bp.r, t[k]));
+                    let pc = mtv(&cam.r, sub(pw, cam.p));
+                    if pc[2] > -0.003 {
+                        ok = false;
+                        break;
+                    }
+                    p2[k] = [(intr.cx + intr.f * pc[0] / -pc[2]) / s, (intr.cy - intr.f * pc[1] / -pc[2]) / s];
+                }
+                if !ok {
+                    continue;
+                }
+                let x0 = p2.iter().map(|p| p[0]).fold(f64::MAX, f64::min).floor().max(0.0) as i64;
+                let x1 = p2.iter().map(|p| p[0]).fold(f64::MIN, f64::max).ceil().min(mw as f64 - 1.0) as i64;
+                let y0 = p2.iter().map(|p| p[1]).fold(f64::MAX, f64::min).floor().max(0.0) as i64;
+                let y1 = p2.iter().map(|p| p[1]).fold(f64::MIN, f64::max).ceil().min(mh as f64 - 1.0) as i64;
+                if x1 < x0 || y1 < y0 {
+                    continue;
+                }
+                let e = |a: [f64; 2], b: [f64; 2], p: [f64; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+                let area = e(p2[0], p2[1], p2[2]);
+                if area.abs() < 1e-9 {
+                    continue;
+                }
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        let p = [x as f64 + 0.5, y as f64 + 0.5];
+                        let (a, b, c) = (e(p2[1], p2[2], p), e(p2[2], p2[0], p), e(p2[0], p2[1], p));
+                        if (a >= 0.0 && b >= 0.0 && c >= 0.0) || (a <= 0.0 && b <= 0.0 && c <= 0.0) {
+                            m[y as usize * mw + x as usize] = 1;
+                        }
+                    }
+                }
+            }
+        }
+        // 1 칸 넓힘(보정 · 메쉬 오차 여유)
+        let src = m.clone();
+        for y in 0..mh {
+            for x in 0..mw {
+                if src[y * mw + x] == 1 {
+                    for dy in -1i64..=1 {
+                        for dx in -1i64..=1 {
+                            let (xx, yy) = (x as i64 + dx, y as i64 + dy);
+                            if xx >= 0 && yy >= 0 && (xx as usize) < mw && (yy as usize) < mh {
+                                m[yy as usize * mw + xx as usize] = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let m = std::sync::Arc::new(m);
+        self.cache.lock().unwrap().insert(key, m.clone());
+        m
+    }
+}
+
+// ------------------------------------------------------------------ 뷰어용 로봇 모델(sgview robot.json + GLB)
+fn rpy(r: &M3) -> [f64; 3] {
+    // URDF rpy: R = Rz(yaw) Ry(pitch) Rx(roll)
+    let p = (-r[2][0]).clamp(-1.0, 1.0).asin();
+    [r[2][1].atan2(r[2][2]), p, r[1][0].atan2(r[0][0])]
+}
+
+/// 삼각형들 → GLB(위치 + 면 법선, 재질 색 하나). `grid` m 칸으로 꼭짓점을 모아 작은 삼각형을 줄인다
+fn glb(tris: &[[V3; 3]], grid: f64, color: [f32; 3]) -> Vec<u8> {
+    let q = |v: V3| [(v[0] / grid).round() as i64, (v[1] / grid).round() as i64, (v[2] / grid).round() as i64];
+    let mut seen = std::collections::HashSet::new();
+    let (mut pos, mut nrm) = (Vec::<f32>::new(), Vec::<f32>::new());
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for t in tris {
+        let k = [q(t[0]), q(t[1]), q(t[2])];
+        if k[0] == k[1] || k[1] == k[2] || k[0] == k[2] {
+            continue;
+        }
+        let mut ks = k;
+        ks.sort();
+        if !seen.insert(ks) {
+            continue;
+        }
+        let v: Vec<V3> = k.iter().map(|a| [a[0] as f64 * grid, a[1] as f64 * grid, a[2] as f64 * grid]).collect();
+        let n = unit(cross(sub(v[1], v[0]), sub(v[2], v[0])));
+        for p in &v {
+            for c in 0..3 {
+                let x = p[c] as f32;
+                pos.push(x);
+                nrm.push(n[c] as f32);
+                lo[c] = lo[c].min(x);
+                hi[c] = hi[c].max(x);
+            }
+        }
+    }
+    let n = pos.len() / 3;
+    let mut bin: Vec<u8> = pos.iter().chain(nrm.iter()).flat_map(|x| x.to_le_bytes()).collect();
+    let json = format!(
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}},"material":0}}]}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},1],"metallicFactor":0.1,"roughnessFactor":0.7}}}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{}}},{{"buffer":0,"byteOffset":{},"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":{n},"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}},{{"bufferView":1,"componentType":5126,"count":{n},"type":"VEC3"}}]}}"#,
+        color[0], color[1], color[2], bin.len(), n * 12, n * 12, n * 12, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]
+    );
+    let mut jb = json.into_bytes();
+    while jb.len() % 4 != 0 {
+        jb.push(b' ');
+    }
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let total = 12 + 8 + jb.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend(b"glTF");
+    out.extend(2u32.to_le_bytes());
+    out.extend((total as u32).to_le_bytes());
+    out.extend((jb.len() as u32).to_le_bytes());
+    out.extend(b"JSON");
+    out.extend(jb);
+    out.extend((bin.len() as u32).to_le_bytes());
+    out.extend(b"BIN\0");
+    out.extend(bin);
+    out
+}
+
+impl Robot {
+    /// sgview 뷰어가 읽는 로봇 모델(robot.json: 링크 · 관절 트리, 메쉬마다 GLB)을 out 폴더에 쓴다. 관절 이름은 MJCF 그대로
+    pub fn export_viewer_assets(&self, meshdir: &Path, out: &Path) -> Result<usize, String> {
+        std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+        let mut links = vec![];
+        let mut joints = vec![];
+        let mut written = std::collections::HashSet::new();
+        let r3 = |x: f64| (x * 1e6).round() / 1e6;
+        for b in &self.bodies {
+            let mut vis = vec![];
+            for (mesh, pos, rot) in &b.meshes {
+                let base = mesh.rsplit('/').next().unwrap_or(mesh).trim_start_matches("mm:");
+                let f = format!("{base}.glb");
+                if written.insert(f.clone()) {
+                    let tris = load_mesh(meshdir, mesh)?;
+                    let color = if mesh.starts_with("sts3215") { [0.12, 0.12, 0.14] } else if mesh.starts_with("mm:") { [0.2, 0.22, 0.26] } else { [0.55, 0.57, 0.6] };
+                    std::fs::write(out.join(&f), glb(&tris, 0.0015, color)).map_err(|e| e.to_string())?;
+                }
+                let e = rpy(rot);
+                vis.push(format!(r#"{{"mesh":"{f}","xyz":[{},{},{}],"rpy":[{},{},{}]}}"#, r3(pos[0]), r3(pos[1]), r3(pos[2]), r3(e[0]), r3(e[1]), r3(e[2])));
+            }
+            links.push(format!(r#"{{"name":"{}","visuals":[{}]}}"#, b.name, vis.join(",")));
+            if let Some(p) = b.parent {
+                let e = rpy(&b.rot);
+                let (name, ty, axis, lim) = match b.joint {
+                    Some((k, ax, _)) => {
+                        let l = if k < 5 { self.limits[k] } else { (-0.17453, 1.74533) };
+                        (JOINTS[k].to_string(), "revolute", ax, format!("[{},{}]", l.0, l.1))
+                    }
+                    None => (format!("{}_fixed", b.name), "fixed", [0.0, 0.0, 1.0], "null".into()),
+                };
+                joints.push(format!(
+                    r#"{{"name":"{name}","type":"{ty}","parent":"{}","child":"{}","xyz":[{},{},{}],"rpy":[{},{},{}],"axis":[{},{},{}],"limit":{lim}}}"#,
+                    self.bodies[p].name, b.name, r3(b.pos[0]), r3(b.pos[1]), r3(b.pos[2]), r3(e[0]), r3(e[1]), r3(e[2]), axis[0], axis[1], axis[2]
+                ));
+            }
+        }
+        let order: Vec<String> = JOINTS.iter().map(|j| format!("\"{j}\"")).collect();
+        let json = format!(
+            r#"{{"root":"{}","links":[{}],"joints":[{}],"movable":[{}],"joint_order":[{}],"home":{{}}}}"#,
+            self.bodies[0].name,
+            links.join(","),
+            joints.join(","),
+            order.join(","),
+            order.join(",")
+        );
+        std::fs::write(out.join("robot.json"), json).map_err(|e| e.to_string())?;
+        Ok(written.len())
+    }
+}

@@ -1,0 +1,2421 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>skillarm 책상 기억</title>
+<style>
+  :root { --bg0:#0b0e14; --bg1:#1b2130; --panel:rgba(20,24,33,.78); --ink:#e8ebf2; --mute:#8d95a8; --line:rgba(255,255,255,.08); --acc:#6aa8ff; }
+  html, body { margin:0; height:100%; color:var(--ink); font:13px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif; overflow:hidden;
+    background:radial-gradient(ellipse 120% 90% at 50% 38%, var(--bg1) 0%, #121722 55%, var(--bg0) 100%); }
+  #view { position:absolute; inset:0; }
+  canvas { display:block; }
+  #boot { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none; color:var(--mute); font-size:14px; letter-spacing:.08em; z-index:3; transition:opacity .4s; }
+  #boot.gone { opacity:0; }
+  #labels { position:absolute; inset:0; pointer-events:none; overflow:hidden; }
+  .lbl { position:absolute; transform:translate(-50%,-100%); background:rgba(16,19,27,.72); color:#eef1f7; padding:2px 9px; border-radius:999px; font-size:11px; white-space:nowrap;
+    border:1px solid rgba(255,255,255,.10); backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px); box-shadow:0 2px 10px rgba(0,0,0,.35); }
+  .lbl.room { font-size:13px; font-weight:600; padding:3px 12px; }
+  .lbl.obj::before { content:""; display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--c, #2ea043); margin-right:6px; vertical-align:1px; }
+  .lbl.hot { font-size:12.5px; padding:4px 12px; background:rgba(16,19,27,.86); border-color:rgba(106,168,255,.55); z-index:2; }
+  .lbl.layer { background:rgba(16,19,27,.55); border:1px solid rgba(255,255,255,.18); color:#c9cfdc; font-size:12px; font-weight:600; letter-spacing:.06em; border-radius:6px; transform:translate(-100%,-50%); }
+  .lbl.traj { background:rgba(47,129,247,.85); }
+  #panel { position:absolute; top:64px; right:14px; bottom:14px; width:320px; box-sizing:border-box; overflow-y:auto; background:var(--panel); border:1px solid var(--line);
+    border-radius:14px; padding:10px 14px 18px; backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); box-shadow:0 10px 40px rgba(0,0,0,.45);
+    transition:opacity .2s, transform .2s; z-index:6; scrollbar-width:thin; scrollbar-color:#3a4152 transparent; }
+  body:not(.panel-open) #panel { opacity:0; transform:translateX(16px); pointer-events:none; }
+  #status { font-weight:600; margin-bottom:6px; color:var(--mute); font-size:12px; }
+  details { border-top:1px solid var(--line); padding:7px 0; }
+  summary { cursor:pointer; font-weight:600; font-size:12px; letter-spacing:.04em; text-transform:uppercase; color:#c9cfdc; }
+  label.row { display:flex; align-items:center; gap:7px; padding:2px 0; }
+  .num { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:2px 0; }
+  input[type=checkbox], input[type=range] { accent-color:var(--acc); }
+  input[type=number], select { width:64px; background:#11151e; color:var(--ink); border:1px solid #2c3242; border-radius:6px; padding:2px 4px; }
+  select { width:auto; max-width:190px; }
+  table { border-collapse:collapse; width:100%; font-size:12px; }
+  td { padding:1px 4px; vertical-align:top; border-bottom:1px solid var(--line); }
+  td:first-child { color:var(--mute); white-space:nowrap; }
+  .crop { margin-top:6px; } .crop img { max-width:100%; image-rendering:pixelated; border:1px solid var(--line); }
+  button { cursor:pointer; padding:4px 10px; background:#1a1f2b; color:var(--ink); border:1px solid #2c3242; border-radius:8px; font:inherit; }
+  button:hover { border-color:var(--acc); }
+  .mono { font-family:ui-monospace, Consolas, monospace; font-size:11px; word-break:break-all; color:var(--mute); }
+  .legend { color:var(--mute); font-size:12px; }
+  #tip { position:absolute; pointer-events:none; background:rgba(16,19,27,.9); color:#fff; padding:4px 10px; border-radius:999px; font-size:12px; display:none; z-index:5; border:1px solid rgba(255,255,255,.12); }
+  #tools { position:absolute; right:14px; top:14px; display:flex; gap:4px; z-index:7; padding:4px; background:var(--panel); border:1px solid var(--line); border-radius:12px;
+    backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); box-shadow:0 6px 24px rgba(0,0,0,.35); }
+  #tools button { background:transparent; border:1px solid transparent; border-radius:8px; color:#cfd5e2; padding:5px 11px; }
+  #tools button:hover { background:rgba(255,255,255,.06); }
+  #tools button.on { background:rgba(106,168,255,.16); color:#fff; border-color:rgba(106,168,255,.4); }
+  #title { position:absolute; left:18px; top:16px; z-index:4; pointer-events:none; }
+  #title .t1 { font-size:17px; font-weight:650; letter-spacing:.01em; color:#f3f5fa; }
+  #title .t2 { font-size:12px; color:var(--mute); margin-top:2px; }
+  #keys { position:absolute; left:18px; bottom:14px; z-index:4; color:#6b7387; font-size:11px; pointer-events:none; letter-spacing:.02em; }
+  #keys b { color:#9aa3b5; font-weight:600; border:1px solid #333a4a; border-radius:4px; padding:0 4px; margin-right:3px; }
+  #b_reset { position:absolute; right:14px; bottom:14px; z-index:7; width:42px; height:42px; display:flex; align-items:center; justify-content:center; padding:0;
+    background:var(--panel); border:1px solid var(--line); border-radius:50%; color:#cfd5e2; cursor:pointer; }
+  body.panel-open #b_reset { right:348px; }
+  #b_reset:hover { background:rgba(255,120,120,.16); color:#fff; border-color:rgba(255,120,120,.45); }
+  #b_reset:disabled { opacity:.45; cursor:default; }
+  #b_reset:disabled svg { animation:rspin 1s linear infinite; }
+  #b_level { position:absolute; right:64px; bottom:14px; z-index:7; width:42px; height:42px; display:flex; align-items:center; justify-content:center; padding:0;
+    background:var(--panel); border:1px solid var(--line); border-radius:50%; color:#cfd5e2; cursor:pointer; }
+  body.panel-open #b_level { right:398px; }
+  #b_level:hover { background:rgba(120,200,255,.16); color:#fff; border-color:rgba(120,200,255,.45); }
+  #b_level:disabled { opacity:.45; cursor:default; }
+  @keyframes rspin { to { transform:rotate(360deg); } }
+  #find { position:absolute; left:18px; top:64px; width:330px; z-index:8; }   /* left column: the middle of the map stays free for the match the camera flies to */
+  #f_q { width:100%; box-sizing:border-box; padding:8px 30px 8px 14px; background:var(--panel); color:var(--ink); border:1px solid var(--line); border-radius:12px; font:inherit; font-size:13px;
+    outline:none; backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); box-shadow:0 6px 24px rgba(0,0,0,.35); }
+  #f_q:focus { border-color:rgba(106,168,255,.6); }
+  #f_x { position:absolute; right:6px; top:5px; padding:2px 7px; background:transparent; border:none; color:var(--mute); display:none; }
+  #f_out { margin-top:6px; max-height:calc(100vh - 170px); overflow-y:auto; background:var(--panel); border:1px solid var(--line); border-radius:12px; display:none;
+    backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); box-shadow:0 10px 40px rgba(0,0,0,.45); scrollbar-width:thin; scrollbar-color:#3a4152 transparent; }
+  #f_note { padding:6px 12px; color:var(--mute); font-size:11.5px; }
+  .hit { display:flex; align-items:center; gap:10px; padding:6px 12px; cursor:pointer; border-top:1px solid var(--line); }
+  .hit:hover, .hit.on { background:rgba(106,168,255,.12); }
+  .hit img { width:40px; height:40px; object-fit:cover; border-radius:6px; background:#11151e; flex:none; }
+  .hit .nm { flex:1; min-width:0; } .hit .nm b { font-weight:600; } .hit .nm span { color:var(--mute); font-size:11px; }
+  .hit .bar { height:3px; border-radius:2px; background:#232a3a; margin-top:4px; overflow:hidden; } .hit .bar i { display:block; height:100%; background:#4ade80; }
+  .hit .pc { font-variant-numeric:tabular-nums; font-weight:600; width:38px; text-align:right; }
+  .hit .by { font-size:10.5px; padding:1px 7px; border-radius:999px; border:1px solid var(--line); color:#c9cfdc; }
+  .lbl.find { border-color:rgba(74,222,128,.6); }
+  body.ui-off #b_reset, body.ui-off #b_level, body.ui-off #tools, body.ui-off #panel, body.ui-off #title, body.ui-off #keys, body.ui-off #find { display:none; }
+  canvas.crop { max-width:100%; image-rendering:pixelated; border:1px solid var(--line); display:block; }
+  .stats { color:var(--mute); font-size:11px; }
+  /* PAM: 상단 한 줄 팔 상태, 폰에서는 검색창을 접고 버튼으로 */
+  #armbar { position:absolute; left:50%; transform:translateX(-50%); top:10px; z-index:5; background:var(--panel); border:1px solid var(--line); border-radius:999px; padding:4px 14px; font-size:12px; white-space:nowrap; backdrop-filter:blur(6px); }
+  #b_find { display:none; }
+  #tap { position:absolute; z-index:6; display:none; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:8px 10px; font-size:12px; max-width:260px; backdrop-filter:blur(6px); }
+  #tap button { margin:6px 6px 0 0; }
+  #tools button.on { outline:1px solid var(--acc); }
+  @media (max-width:700px) { #view { height:100dvh; } #tools { left:8px; right:8px; flex-wrap:wrap; justify-content:flex-end; } #b_fit, #b_top, #b_demo, #b_q { display:none; } #armbar { top:auto; bottom:14px; } #find { display:none; } body.find-open #find { display:block; } #b_find { display:inline-block; } #title { display:none; } }
+  @media (max-width:700px) { #panel { left:8px; right:8px; width:auto; top:auto; height:45%; } body.panel-open #b_reset { right:14px; bottom:calc(45% + 24px); } body.panel-open #b_level { right:64px; bottom:calc(45% + 24px); } #keys { display:none; } #find { left:8px; right:8px; top:56px; width:auto; } #f_out { max-height:30vh; } }
+</style>
+</head>
+<body>
+<div id="view"></div>
+<div id="boot">connecting …</div>
+<div id="labels"></div>
+<div id="tip"></div>
+<div id="title"><div class="t1">Scene Memory</div><div class="t2" id="subtitle">3D map · on-device</div></div>
+<div id="find"><input id="f_q" type="text" autocomplete="off" spellcheck="false" placeholder="Search objects in any words · 의자, something to drink …  ( / )"><button id="f_x" title="Clear (Esc)">✕</button>
+  <div id="f_out"><div id="f_note"></div><div id="f_list"></div></div></div>
+<div id="armbar">팔: -</div>
+<div id="tap"></div>
+<div id="keys"><b>drag</b>orbit · <b>/</b>search · <b>F</b>fit · <b>T</b>top · <b>R</b>demo · <b>G</b>settings · <b>H</b>hide UI</div>
+<button id="b_level" title="Level: the camera is held level right now — turn the map so this pose is horizontal" aria-label="Set level"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="8" width="20" height="8" rx="2"/><circle cx="12" cy="12" r="2"/><path d="M7 10v4"/><path d="M17 10v4"/></svg></button>
+<button id="b_reset" title="Reset: re-acquire the camera pose and rebuild the map from empty" aria-label="Reset map"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg></button>
+<div id="tools"><button id="b_find" title="Search">⌕</button><button id="b_follow" title="Follow the gripper">Follow</button><button id="b_fit" title="Fit (F)">Fit</button><button id="b_top" title="Top view (T)">Top</button><button id="b_demo" title="Slow auto-rotate (R)">Demo</button><button id="b_q" title="Rendering quality">High</button><button id="b_panel" title="Settings (G)">Settings</button></div>
+<div id="panel">
+  <div id="status">waiting for view.json …</div>
+  <div id="hud" class="mono"></div>
+
+  <details open><summary>Display</summary>
+    <label class="row" title="High quality: overlapping point splats are blended into one smooth surface instead of the nearest disc winning (one extra pass of the point map)"><input type="checkbox" id="c_blend" checked> Blend point splats (High)</label>
+    <label class="row" title="eye-dome lighting: shades edges and depth steps so the point map reads as 3D surfaces"><input type="checkbox" id="c_edl" checked> Depth shading (EDL)</label>
+    <div class="num">EDL strength <input type="number" id="n_edl" value="0.4" min="0" max="3" step="0.05"></div>
+    <div class="num" title="depth steps smaller than this (log2 view depth, 0.025 ≈ 1.7 %: Kinect depth noise between neighbouring splats) are not shaded: the small depth jitter between overlapping splats of one surface stays unshaded, real edges and creases still darken">EDL tolerance <input type="number" id="n_edltol" value="0.025" min="0" max="0.1" step="0.002"></div>
+    <label class="row"><input type="checkbox" id="c_labels" checked> Labels</label>
+    <label class="row"><input type="checkbox" id="c_olabels"> Object name labels</label>
+    <div class="num" title="label only the N largest objects still in place, one per name (0 = every object with its id); labels that would overlap another are left out">Max object name labels <input type="number" id="n_olmax" value="0" min="0" max="200" step="1"></div>
+    <label class="row" title="short names beside each layer (3D map, objects, rooms)"><input type="checkbox" id="c_llabels"> Layer names</label>
+    <label class="row"><input type="checkbox" id="c_points" checked> Segment points</label>
+    <label class="row">Point colour
+      <select id="s_pcolor"><option>true colour</option><option>state colour</option></select></label>
+    <label class="row"><input type="checkbox" id="c_scene" checked> 3D map points</label>
+    <div class="num" title="octree point map: splat diameter as a multiple of the local point spacing">3D map point size <input type="number" id="n_octk" value="1.3" min="0.5" max="4" step="0.1"></div>
+    <div id="octinfo" class="mono"></div>
+    <div class="num">3D map opacity <input type="number" id="n_sop" value="1" min="0.05" max="1" step="0.05"></div>
+    <div class="num" title="splat size / voxel: above 1.4 neighbouring points overlap into a surface">3D map splat × voxel <input type="number" id="n_ssize" value="1.35" min="0.3" max="4" step="0.1"></div>
+    <div class="num">Point size × voxel <input type="number" id="n_psize" value="1.1" min="0.2" max="5" step="0.1"></div>
+    <label class="row"><input type="checkbox" id="c_boxes" checked> Object boxes</label>
+    <label class="row"><input type="checkbox" id="c_struct" checked> Structural objects</label>
+    <label class="row"><input type="checkbox" id="c_gone" checked> Gone objects</label>
+    <label class="row"><input type="checkbox" id="c_ceil"> Show ceiling</label>
+    <label class="row"><input type="checkbox" id="c_walls"> Walls as 2D lines</label>
+    <label class="row"><input type="checkbox" id="c_map"> Occupancy map</label>
+    <label class="row"><input type="checkbox" id="c_robot" checked> Robot</label>
+    <div class="num" title="1.0 = real size (the map is in metres)">Robot size × (1 = real) <input type="number" id="n_rscale" value="1" min="0.5" max="6" step="0.1"></div>
+  </details>
+
+  <details id="jdetails" style="display:none"><summary>Robot joints</summary>
+    <div id="jpanel"></div>
+    <label class="row"><input type="checkbox" id="j_stream" checked> Use the joint stream when it has an order</label>
+    <label class="row"><input type="checkbox" id="c_follow"> Follow the robot (close-up)</label>
+    <label class="row" title="viewer camera flies behind the handheld camera and looks where it looks"><input type="checkbox" id="c_chase"> Follow the handheld camera (behind)</label>
+    <label class="row"><input type="checkbox" id="c_eetrace" checked> Gripper path</label>
+    <button id="j_home">Home pose</button> <button id="j_clear">Clear path</button>
+    <div class="legend">Wheels roll with the base motion. Sliders pose the arm; a robot that publishes joints overrides them.</div>
+  </details>
+
+  <details><summary>Scene graph (objects · rooms)</summary>
+    <label class="row"><input type="checkbox" id="g_on"> Show graph layers</label>
+    <label class="row"><input type="checkbox" id="g_objs" checked> Objects layer</label>
+    <label class="row"><input type="checkbox" id="g_thumbs" checked> Object thumbnails</label>
+    <label class="row"><input type="checkbox" id="g_agents"> Agent trajectory</label>
+    <label class="row"><input type="checkbox" id="g_rooms" checked> Rooms</label>
+    <label class="row"><input type="checkbox" id="g_intra" checked> Intra-layer edges</label>
+    <label class="row"><input type="checkbox" id="g_inter" checked> Inter-layer edges</label>
+    <div class="num">Objects layer z [m] <input type="number" id="n_objz" value="4" min="0" max="10" step="0.1"></div>
+    <div class="num">Layer spacing [m] <input type="number" id="n_h" value="2" min="0.3" max="5" step="0.1"></div>
+    <div class="num">Thumbnail size [m] <input type="number" id="n_thumb" value="0.35" min="0.05" max="2" step="0.05"></div>
+    <div class="legend">Objects (z 4 m): <span style="color:#2ea043">■</span> seen · <span style="color:#f58c14">■</span> moved · <span style="color:#286ee6">■</span> held · <span style="color:#8c8c8c">■</span> gone · blue line on the floor = robot trajectory.<br>
+      Rooms (above): one colour each. Grey lines: room → object.<br>
+      Places (free-space skeleton) are computed in the backend for planning and are not shown.</div>
+  </details>
+
+  <details><summary>Wall state (2D walls → numbers)</summary>
+    <div id="wstate" class="legend">waiting for the map …</div>
+    <button id="wsave">Save wall state (.json)</button>
+  </details>
+
+  <details open><summary>Object</summary>
+    <div class="num">Select <select id="s_obj"><option value="">(none)</option></select></div>
+    <div id="info" class="legend">Click a node or pick one above.</div>
+  </details>
+</div>
+
+<script>
+// ?perf=<ms>: load measurement for tests (requests, bytes, main-thread long tasks, when the last map data arrived), shown as the page title
+(() => { const ms = +new URLSearchParams(location.search).get("perf"); if (!ms) return;
+  performance.setResourceTimingBufferSize(20000); const lt = []; try { new PerformanceObserver(l => lt.push(...l.getEntries())).observe({ type:"longtask", buffered:true }); } catch (e) {}
+  setTimeout(async () => {
+    // [start, end, bytes] of every request: the page's and the loader worker's (which fetches the map files)
+    const page = performance.getEntriesByType("resource").filter(r => !/\/stream$/.test(r.name)).map(r => [r.startTime, r.responseEnd, r.transferSize || 0, /\/file\/|\/api\/files/.test(r.name) && !r.name.includes("pose.json")]);
+    const wk = window.__workerPerf ? (await window.__workerPerf()).map(r => [...r, true]) : [];
+    const rs = page.concat(wk), cut = ms - 8000, idle = rs.filter(r => r[0] > cut);
+    const lastData = Math.max(0, ...rs.filter(r => r[3] && r[0] < cut).map(r => r[1])), lastLt = Math.max(0, ...lt.filter(t => t.startTime < cut).map(t => t.startTime + t.duration));
+    const o = { requests:rs.length - idle.length, kb:Math.round(rs.reduce((a, r) => a + r[2], 0) / 1024), longtasks:lt.length, longMs:Math.round(lt.reduce((a, t) => a + t.duration, 0)), longMax:Math.round(Math.max(0, ...lt.map(t => t.duration))), lastData:Math.round(lastData), full:Math.round(Math.max(lastData, lastLt)), idle8s:idle.length };
+    document.title = "PERF " + JSON.stringify(o);
+  }, ms); })();
+</script>
+<script src="/three.min.js"></script>
+<script src="/OrbitControls.js"></script>
+<script src="/GLTFLoader.js"></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const STATE_COL = { seen:0x2ea043, moved:0xf58c14, held:0x286ee6, gone:0x8c8c8c, occluded:0x8a63d2 };
+const EDGE_COL = { place:0x5a5a5a, door:0xe67814, agent:0x286ee6, inter:0x969696, near:0x9aa3ad, on:0xe0a020 };
+
+// ---------------- three.js ----------------
+const host = $("view");
+const QS = new URLSearchParams(location.search);
+// Quality: "high" = device pixel ratio up to 2 and a 3 M point budget for the octree point map; "low" = pixel ratio 1 and 0.8 M points.
+// Every GPU starts at high (?quality=low or the button picks low; the choice is remembered). EDL depth shading stays on in both (one light full-screen pass).
+// The GPU is read from a throwaway context first: weak GPUs get a canvas without multisampling (the scene is drawn into the EDL target,
+// which has none, so canvas MSAA only cost a resolve per frame there, and with EDL off it doubled the point fill cost).
+const GPU_NAME = (() => { try { const gl = document.createElement("canvas").getContext("webgl"), x = gl.getExtension("WEBGL_debug_renderer_info"), n = String(gl.getParameter(x ? x.UNMASKED_RENDERER_WEBGL : gl.RENDERER)); const l = gl.getExtension("WEBGL_lose_context"); if (l) l.loseContext(); return n; } catch (e) { return ""; } })();
+const WEAK_GPU = /V3D|VideoCore|Broadcom|Mali|Adreno|PowerVR|llvmpipe|SwiftShader|softpipe/i.test(GPU_NAME);
+const renderer = new THREE.WebGLRenderer({ antialias:!WEAK_GPU, alpha:true });   // transparent clear: the page gradient is the background
+renderer.setClearColor(0x000000, 0);
+host.appendChild(renderer.domElement);
+let quality = QS.get("quality") || "high";   // normal quality by default on every screen; ?quality=low only when asked (a saved choice never forces Low)
+function applyQuality() {
+  renderer.setPixelRatio(quality === "high" ? Math.min(devicePixelRatio, 2) : 1);
+  const b = $("b_q"); if (b) { b.textContent = quality === "high" ? "High" : "Low"; b.title = "Rendering quality (GPU: " + (GPU_NAME || "unknown") + ")"; }
+  try { octQuality(octMat); } catch (e) {}   // point map not set up yet
+  if (typeof resize === "function") { resize(); invalidate(); }
+}
+renderer.setPixelRatio(quality === "high" ? Math.min(devicePixelRatio, 2) : 1);
+const scene = new THREE.Scene();
+const isDark = true;   // the viewer is dark-themed (gradient page background)
+THREE.Object3D.DefaultUp.set(0, 0, 1);
+const camera = new THREE.PerspectiveCamera(42, 1, 0.05, 500);
+camera.up.set(0, 0, 1);
+camera.position.set(-9, -9, 9);
+const controls = new THREE.OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 0, 4);
+controls.enableDamping = true; controls.dampingFactor = 0.09; controls.autoRotateSpeed = 0.6;
+controls.update();
+scene.add(new THREE.AmbientLight(0xffffff, 0.5));
+const sun = new THREE.DirectionalLight(0xffffff, 0.45); sun.position.set(0.4, -0.6, 1); scene.add(sun);   // lit materials (robot model); point/line materials are unlit
+
+const gMap = new THREE.Group(), gObjs = new THREE.Group(), gGraph = new THREE.Group(), gWalls = new THREE.Group(), gRobot = new THREE.Group();
+scene.add(gMap, gObjs, gGraph, gWalls, gRobot);
+const gScene = new THREE.Group(); scene.add(gScene);   // 3D map chunks: kept across object redraws, new chunks are appended
+
+// ---------------- EDL (eye-dome lighting) ----------------
+// Screen-space shading from the depth buffer, as in Potree (edl.fs, from CloudCompare qEDL): each pixel looks at 8 neighbours on a
+// circle of `radius` pixels and sums how much farther it is than they are in log2 view depth (minus a small tolerance, see n_edltol); colour × exp(−sum/8 · 300 · strength).
+// Object outlines, steps and creases darken, so a point map reads as solid surfaces. A background pixel next to geometry gets a soft
+// dark halo (Potree adds 100 per covered neighbour there).
+const edl = { rt:null, acc:null, w:0, h:0, scene:new THREE.Scene(), cam:new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1) };
+edl.mat = new THREE.ShaderMaterial({
+  uniforms:{ tColor:{ value:null }, tDepth:{ value:null }, tAcc:{ value:null }, uBlend:{ value:0 }, uPx:{ value:new THREE.Vector2() }, uNear:{ value:0.05 }, uFar:{ value:500 }, uStr:{ value:0.4 }, uRad:{ value:1.4 }, uTol:{ value:0.025 }, uN:{ value:8 } },
+  vertexShader:`varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+  fragmentShader:`uniform sampler2D tColor; uniform sampler2D tDepth; uniform sampler2D tAcc; uniform float uBlend; uniform vec2 uPx; uniform float uNear; uniform float uFar; uniform float uStr; uniform float uRad; uniform float uTol; uniform int uN; varying vec2 vUv;
+    float ld(float d){ if (d >= 1.0) return 0.0; float z = d * 2.0 - 1.0; return log2((2.0 * uNear * uFar) / (uFar + uNear - z * (uFar - uNear))); }
+    void main(){
+      vec4 c = texture2D(tColor, vUv); float l0 = ld(texture2D(tDepth, vUv).r), s = 0.0;
+      if (uBlend > 0.5) { vec4 a = texture2D(tAcc, vUv); if (a.a > 0.001) c.rgb = a.rgb / a.a; }   // blended point splats (see octMaterial)
+      float st = 8.0 / float(uN);
+      for (int i = 0; i < 8; i++) {
+        if (i >= uN) break;
+        float a = float(i) * 0.7853982 * st;
+        float ln = ld(texture2D(tDepth, vUv + vec2(cos(a), sin(a)) * uPx * uRad).r);
+        if (ln != 0.0) s += (l0 == 0.0) ? 100.0 : max(0.0, l0 - ln - uTol);
+      }
+      s *= st;
+      float shade = exp(-s / 8.0 * 300.0 * uStr);
+      if (l0 == 0.0) { gl_FragColor = vec4(c.rgb * shade, max(c.a, (1.0 - shade) * 0.6)); return; }
+      gl_FragColor = vec4(c.rgb * shade, c.a);
+    }`,
+  depthTest:false, depthWrite:false });
+edl.scene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), edl.mat));
+// High quality: point splats are blended instead of the nearest one winning (Potree's high-quality splats). Pass 1 draws the scene with
+// depth; pass 2 draws only the point map into a half-float target, adding colour × weight and weight (weight falls off from the splat
+// centre) for every splat fragment within a small depth band behind the nearest surface; the final pass divides. Kinect depth noise
+// then reads as one smooth surface instead of overlapping discs. Needs float colour targets; Low skips it (one pass, Pi 5).
+const canBlend = () => !!(renderer.capabilities.isWebGL2 ? renderer.extensions.get("EXT_color_buffer_float") : renderer.extensions.get("EXT_color_buffer_half_float"));
+const blendOn = () => quality === "high" && opt("c_blend") && gOct.visible && oct.drawn > 0 && canBlend();
+const _bm = { blending:THREE.CustomBlending, blendSrc:THREE.OneFactor, blendDst:THREE.OneFactor, blendEquation:THREE.AddEquation };
+// Interaction LOD (Low, or ?lod=1): while the camera moves the scene is drawn into a target at LOD_SCALE of the canvas size and the EDL
+// pass scales it up (4 neighbours). The point scale follows that target, so the octree also refines one level coarser (about a quarter of
+// the points). ~0.2 s after the camera stops one full-quality frame is drawn.
+const LOD_SCALE = +(QS.get("lodscale") || 0.5);
+const lodWanted = () => QS.has("lod") ? QS.get("lod") === "1" : quality === "low";
+let lodOn = false, lastMoveT = -1e9; const _lastCam = new THREE.Matrix4();
+const lo = { rt:null, w:0, h:0 };
+function rtSize() { const s = renderer.getDrawingBufferSize(new THREE.Vector2()); if (lodOn) s.set(Math.max(1, Math.round(s.x * LOD_SCALE)), Math.max(1, Math.round(s.y * LOD_SCALE))); return s; }
+function renderFrame() {
+  octUni.near.value = camera.near; octUni.far.value = camera.far;
+  const blend = blendOn() && !lodOn;
+  if (!opt("c_edl") && !blend && !lodOn) { renderer.render(scene, camera); return; }
+  const s = rtSize();
+  let rt;
+  if (lodOn) {
+    if (!lo.rt || lo.w !== s.x || lo.h !== s.y) {
+      if (lo.rt) { lo.rt.depthTexture.dispose(); lo.rt.dispose(); }
+      lo.rt = new THREE.WebGLRenderTarget(s.x, s.y); lo.rt.depthTexture = new THREE.DepthTexture(s.x, s.y); lo.w = s.x; lo.h = s.y;
+    }
+    rt = lo.rt;
+  } else {
+    if (!edl.rt || edl.w !== s.x || edl.h !== s.y) {
+      if (edl.rt) { edl.rt.depthTexture.dispose(); edl.rt.dispose(); }
+      if (edl.acc) { edl.acc.dispose(); edl.acc = null; }
+      edl.rt = new THREE.WebGLRenderTarget(s.x, s.y); edl.rt.depthTexture = new THREE.DepthTexture(s.x, s.y);
+      edl.w = s.x; edl.h = s.y;
+    }
+    rt = edl.rt;
+  }
+  renderer.setRenderTarget(rt); renderer.render(scene, camera);
+  if (blend) {
+    if (!edl.acc) edl.acc = new THREE.WebGLRenderTarget(s.x, s.y, { type:THREE.HalfFloatType, depthBuffer:false, minFilter:THREE.NearestFilter, magFilter:THREE.NearestFilter });
+    const ou = octUni; ou.depth.value = edl.rt.depthTexture; ou.res.value.set(s.x, s.y); ou.near.value = camera.near; ou.far.value = camera.far; ou.pass.value = 1;
+    const m = octMat;
+    Object.assign(m, _bm); m.depthTest = false; m.depthWrite = false; m.transparent = true;
+    const cc = renderer.getClearColor(new THREE.Color()), ca = renderer.getClearAlpha();
+    renderer.setRenderTarget(edl.acc); renderer.setClearColor(0x000000, 0); renderer.clear(true, false, false);
+    const keep = scene.fog; scene.fog = null; renderer.render(gOct, camera); scene.fog = keep;
+    renderer.setClearColor(cc, ca);
+    m.blending = THREE.NormalBlending; m.depthTest = true; m.depthWrite = true; m.transparent = false;
+    ou.pass.value = 0; ou.depth.value = null;   // unbind: pass 0 renders into edl.rt, sampling its depth there is a feedback loop (GL drops the draw)
+  }
+  if (lodOn) {   // EDL at the reduced size too, then one bilinear blit to the canvas (premultiplied colour, transparent background kept)
+    if (!lo.out || lo.out.width !== s.x || lo.out.height !== s.y) { if (lo.out) lo.out.dispose(); lo.out = new THREE.WebGLRenderTarget(s.x, s.y, { depthBuffer:false }); }
+    renderer.setRenderTarget(lo.out); renderer.setClearColor(0x000000, 0); renderer.clear(true, false, false);
+  } else renderer.setRenderTarget(null);
+  const u = edl.mat.uniforms;
+  u.tColor.value = rt.texture; u.tDepth.value = rt.depthTexture; u.uN.value = lodOn ? 4 : 8; u.tAcc.value = blend ? edl.acc.texture : null; u.uBlend.value = blend ? 1 : 0; u.uPx.value.set(1 / s.x, 1 / s.y);
+  u.uNear.value = camera.near; u.uFar.value = camera.far; u.uStr.value = opt("c_edl") ? opt("n_edl") : 0; u.uTol.value = opt("n_edltol");
+  renderer.render(edl.scene, edl.cam);
+  if (lodOn) { renderer.setRenderTarget(null); lo.blit.uniforms.t.value = lo.out.texture; renderer.render(lo.scene, edl.cam); }
+}
+lo.blit = new THREE.ShaderMaterial({ uniforms:{ t:{ value:null } }, vertexShader:`varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+  fragmentShader:`uniform sampler2D t; varying vec2 vUv; void main(){ gl_FragColor = texture2D(t, vUv); }`, depthTest:false, depthWrite:false,
+  blending:THREE.CustomBlending, blendSrc:THREE.OneFactor, blendDst:THREE.OneMinusSrcAlphaFactor });
+lo.scene = new THREE.Scene(); lo.scene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), lo.blit));
+let needsRender = true;
+function invalidate() { needsRender = true; }
+function resize() {
+  const w = host.clientWidth, h = host.clientHeight;
+  renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix();
+}
+addEventListener("resize", () => { resize(); invalidate(); }); resize();
+controls.addEventListener("change", invalidate);
+
+// Points that share a cached geometry are marked userData.shared: the group must not dispose that geometry.
+function disposeGroup(g) {
+  for (const c of [...g.children]) {
+    g.remove(c);
+    c.traverse(o => {
+      if (o.material) { if (o.material.map && !o.userData.keepMap) o.material.map.dispose(); o.material.dispose(); }
+      if (o.geometry && !o.userData.shared) o.geometry.dispose();
+    });
+  }
+}
+
+// Async file loads (thumbnails, point clouds) can finish dozens of times within a frame at start-up: rebuild once per frame, not once per file.
+let qGraph = false, qObjects = false;
+function queueGraph() { if (!qGraph) { qGraph = true; requestAnimationFrame(() => { qGraph = false; drawGraph(); }); } }
+function queueObjects() { if (!qObjects) { qObjects = true; requestAnimationFrame(() => { qObjects = false; drawObjects(); }); } }
+
+// ---------------- data ----------------
+let view = null, viewVer = "", mapVer = "";
+const prev = {};
+const objs = new Map();             // id -> object (from view.json)
+let selected = null;
+const find = { q:"", hits:[], ids:new Set(), key:"", timer:0, seq:0, last:0 };   // search box state: query, matches (see "search" below)
+const plyCache = new Map();         // id -> {stamp, geom, n}
+const thumbCache = new Map();       // url -> THREE.Texture
+const texLoader = new THREE.TextureLoader();
+
+// Round, softly edged flat points whose size is in world units (perspective-correct).
+const pointUniforms = { scale:{ value:600 } };
+function pointMat({ size, color = 0xffffff, vertexColors = false, rim = 0, opacity = 1, square = false }) {
+  // Flat discs (no lighting): the colour is exactly the node/state colour, so the map stays the emphasised element.
+  // Coverage is analytic and symmetric around the true radius (the point quad is padded by 1.5 px), so the outline is smooth
+  // at any size instead of being cut at the quad edge.
+  return new THREE.ShaderMaterial({
+    uniforms:{ uSize:{ value:size }, uColor:{ value:new THREE.Color(color) }, uRim:{ value:rim }, uOpacity:{ value:opacity }, uScale:pointUniforms.scale },
+    vertexShader:`attribute vec3 color; uniform float uSize; uniform float uScale; varying vec3 vC; varying float vPx; varying float vPad;
+      void main(){ vC = color; vec4 mv = modelViewMatrix * vec4(position,1.0);
+        vPx = max(${square ? "2.0" : "3.0"}, uSize * uScale / -mv.z); vPad = vPx + ${square ? "0.0" : "3.0"}; gl_PointSize = vPad; gl_Position = projectionMatrix * mv; }`,
+    fragmentShader:`uniform vec3 uColor; uniform float uRim; uniform float uOpacity; varying vec3 vC; varying float vPx; varying float vPad;
+      void main(){
+        vec2 q = (gl_PointCoord * 2.0 - 1.0) * (vPad / vPx);     // 1.0 = the true radius
+        float r2 = dot(q, q), r = sqrt(r2);
+        float aa = 1.0 / vPx;                                     // ~half a pixel in radius units
+        float cov = ${square ? "1.0" : "1.0 - smoothstep(1.0 - aa, 1.0 + aa, r)"};   // square: one voxel = one filled cell
+        if (cov <= 0.0) discard;
+        vec3 base = ${vertexColors ? "vC" : "uColor"};
+        vec3 c = base;
+        gl_FragColor = vec4(c, uOpacity * cov);
+      }`,
+    transparent:true, depthWrite:opacity >= 1 });
+}
+function updatePointScale() { pointUniforms.scale.value = (lodOn ? rtSize().y : renderer.domElement.height) / (2 * Math.tan(camera.fov * Math.PI / 360)); }
+
+function opt(id) { const e = $(id); return e.type === "checkbox" ? e.checked : (e.tagName === "SELECT" ? e.value : parseFloat(e.value)); }
+
+function objVisible(o) {
+  if (!opt("c_struct") && o.structural) return false;
+  if (!opt("c_gone") && o.state === "gone") return false;
+  if (!opt("c_ceil") && /ceiling/i.test(o.name || "")) return false;
+  return true;
+}
+
+// ---------------- map ----------------
+let mapState = null;   // {w, h, rgba, tex, mesh, ver, key}
+function paintRows(px, y0, y1) {   // px = PGM rows y0..y1; texture row 0 = min y
+  const { w, h, rgba } = mapState;
+  for (let r = y0; r <= y1; r++) {
+    const src = (r - y0) * w, dst = (h - 1 - r) * w * 4;
+    for (let x = 0; x < w; x++) {
+      const v = px[src + x], o = dst + x * 4;
+      rgba[o] = rgba[o+1] = rgba[o+2] = v;
+      rgba[o+3] = v === 205 ? 0 : 255;   // 205 = unknown: fully transparent, only what SLAM has seen is drawn
+    }
+  }
+}
+async function loadMap() {
+  // only the rows that changed since the version we hold; a full map when the size/origin changed or we are too far behind
+  const r = await fetch("/api/map" + (mapState ? "?since=" + encodeURIComponent(mapState.ver) : ""));
+  if (!r.ok) return;
+  const w = +r.headers.get("X-W"), h = +r.headers.get("X-H"), y0 = +r.headers.get("X-Y0"), y1 = +r.headers.get("X-Y1"), full = r.headers.get("X-Full") === "1";
+  const ver = r.headers.get("X-Ver"), px = new Uint8Array(await r.arrayBuffer());
+  const g = view.grid, key = [w, h, g.origin[0], g.origin[1], g.resolution].join("|");
+  if (!mapState || mapState.key !== key || full) {
+    if (mapState) { mapState.tex.dispose(); mapState.mesh.geometry.dispose(); mapState.mesh.material.dispose(); gMap.remove(mapState.mesh); }
+    const rgba = new Uint8Array(w * h * 4);
+    const tex = new THREE.DataTexture(rgba, w, h, THREE.RGBAFormat);
+    tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.NearestFilter;
+    const res = g.resolution;
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w * res, h * res), new THREE.MeshBasicMaterial({ map:tex, side:THREE.DoubleSide, alphaTest:0.5 }));
+    mesh.position.set(g.origin[0] + w * res / 2, g.origin[1] + h * res / 2, 0);
+    gMap.add(mesh);
+    mapState = { w, h, rgba, tex, mesh, ver, key, res, ox:g.origin[0], oy:g.origin[1] };
+    paintRows(px, 0, h - 1);
+  } else if (y0 <= y1) {
+    paintRows(px, y0, y1);
+  }
+  mapState.ver = ver; mapState.tex.needsUpdate = true;
+  queueAligned();
+  gMap.visible = opt("c_map"); invalidate();
+}
+
+// Slam maps are in the start-pose frame, so walls can run at any angle; drawn cell by cell a tilted wall is a staircase that reads as
+// dotted, doubled lines. When the server reports the wall direction θ (|θ| > 1°, with the wall segments) the occupancy is drawn
+// resampled into a θ-rotated grid instead, with the wall extractor's rule (a cell is occupied when any of the 4 map cells around it is).
+// Display only: the map data, the segments and the robot are untouched. Axis-aligned maps (gt pose) keep the plain texture.
+let alignTheta = 0, alignState = null, alignQueued = false;
+function setWallTheta(th) {
+  if (typeof th !== "number") return;
+  const on = Math.abs(th) > Math.PI / 180;
+  if (!on && alignTheta === 0) return;
+  if (on && alignTheta !== 0 && Math.abs(th - alignTheta) < 0.25 * Math.PI / 180) return;   // ignore jitter of the estimate
+  alignTheta = on ? th : 0; queueAligned();
+}
+function queueAligned() { if (!alignQueued) { alignQueued = true; setTimeout(() => { alignQueued = false; drawAligned(); }, 100); } }
+function dropAligned() { if (alignState) { alignState.tex.dispose(); alignState.mesh.geometry.dispose(); alignState.mesh.material.dispose(); gMap.remove(alignState.mesh); alignState = null; } }
+function drawAligned() {
+  if (!mapState) { dropAligned(); return; }
+  if (alignTheta === 0) { dropAligned(); mapState.mesh.visible = true; invalidate(); return; }
+  const { w, h, rgba, res, ox, oy } = mapState, th = alignTheta, c = Math.cos(th), s = Math.sin(th);
+  let u0 = Infinity, v0 = Infinity, u1 = -Infinity, v1 = -Infinity;
+  for (const [x, y] of [[ox, oy], [ox + w * res, oy], [ox, oy + h * res], [ox + w * res, oy + h * res]]) {
+    const u = c * x + s * y, v = -s * x + c * y;
+    u0 = Math.min(u0, u); u1 = Math.max(u1, u); v0 = Math.min(v0, v); v1 = Math.max(v1, v);
+  }
+  const W = Math.ceil((u1 - u0) / res) + 1, H = Math.ceil((v1 - v0) / res) + 1;
+  if (!alignState || alignState.W !== W || alignState.H !== H) {
+    dropAligned();
+    const out = new Uint8Array(W * H * 4), tex = new THREE.DataTexture(out, W, H, THREE.RGBAFormat);
+    tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.NearestFilter;
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(W * res, H * res), new THREE.MeshBasicMaterial({ map:tex, side:THREE.DoubleSide, alphaTest:0.5 }));
+    gMap.add(mesh);
+    alignState = { W, H, out, tex, mesh };
+  }
+  const { out, tex, mesh } = alignState;
+  const occ = (x, y) => x >= 0 && y >= 0 && x < w && y < h && rgba[(y * w + x) * 4] <= 90;
+  for (let j = 0; j < H; j++) {
+    const v = v0 + (j + 0.5) * res;
+    for (let i = 0; i < W; i++) {
+      const u = u0 + (i + 0.5) * res, o = (j * W + i) * 4;
+      const fx = (c * u - s * v - ox) / res - 0.5, fy = (s * u + c * v - oy) / res - 0.5, x0 = Math.floor(fx), y0 = Math.floor(fy);
+      if (occ(x0, y0) || occ(x0 + 1, y0) || occ(x0, y0 + 1) || occ(x0 + 1, y0 + 1)) { out[o] = out[o+1] = out[o+2] = 0; out[o+3] = 255; continue; }
+      const xn = Math.round(fx), yn = Math.round(fy);
+      if (xn < 0 || yn < 0 || xn >= w || yn >= h) { out[o+3] = 0; continue; }
+      const q = (yn * w + xn) * 4;
+      out[o] = rgba[q]; out[o+1] = rgba[q+1]; out[o+2] = rgba[q+2]; out[o+3] = rgba[q+3];
+    }
+  }
+  const cu = u0 + W * res / 2, cv = v0 + H * res / 2;
+  mesh.position.set(c * cu - s * cv, s * cu + c * cv, 0); mesh.rotation.z = th;
+  tex.needsUpdate = true; mapState.mesh.visible = false; invalidate();
+}
+
+// ---------------- object point clouds ----------------
+// ---------------- file loading off the main thread ----------------
+// One Web Worker (inline, no extra file) fetches and parses: PLY → typed arrays (+ vertex normals for PLYs with faces),
+// /api/files batches → per-file parts. Arrays are transferred,
+// so the page only wraps them in BufferGeometry objects and never blocks on parsing.
+const WORKER_SRC = `
+performance.setResourceTimingBufferSize(20000);
+const SIZE = { float:4, float32:4, double:8, uchar:1, uint8:1, char:1, int8:1, ushort:2, uint16:2, short:2, int16:2, int:4, int32:4, uint:4, uint32:4 };
+function parsePly(buf, normals) {
+  const u8 = new Uint8Array(buf); let end = 0;
+  for (let i = 9; i < Math.min(u8.length, 4096); i++) if (u8[i] === 10 && u8[i-1] === 114 && u8[i-2] === 101 && u8[i-3] === 100 && u8[i-4] === 97 && u8[i-5] === 101 && u8[i-6] === 104 && u8[i-7] === 95) { end = i + 1; break; }
+  const head = new TextDecoder().decode(u8.subarray(0, end)).split(String.fromCharCode(10));
+  let n = 0, nf = 0, cur = ""; const props = [];
+  for (const l of head) { const t = l.trim().split(/ +/); if (t[0] === "element") { cur = t[1]; if (cur === "vertex") n = +t[2]; else if (cur === "face") nf = +t[2]; } else if (t[0] === "property" && cur === "vertex") props.push({ type:t[1], name:t[2] }); }
+  let stride = 0; const off = {};
+  for (const p of props) { off[p.name] = { o:stride, t:p.type }; stride += SIZE[p.type] || 4; }
+  const dv = new DataView(buf, end);
+  const pos = new Float32Array(n * 3), col = new Uint8Array(n * 3).fill(200);
+  let nrm = off.nx ? new Float32Array(n * 3) : null; const uv = off.s ? new Float32Array(n * 2) : null;
+  const rd = (b, p) => { const t = p.t; return t === "float" || t === "float32" ? dv.getFloat32(b + p.o, true) : t === "double" ? dv.getFloat64(b + p.o, true) : dv.getUint8(b + p.o); };
+  for (let i = 0; i < n; i++) {
+    const b = i * stride;
+    pos[3*i] = rd(b, off.x); pos[3*i+1] = rd(b, off.y); pos[3*i+2] = rd(b, off.z);
+    if (off.red) { col[3*i] = rd(b, off.red); col[3*i+1] = rd(b, off.green); col[3*i+2] = rd(b, off.blue); }
+    if (nrm) { nrm[3*i] = rd(b, off.nx); nrm[3*i+1] = rd(b, off.ny); nrm[3*i+2] = rd(b, off.nz); }
+    if (uv) { uv[2*i] = rd(b, off.s); uv[2*i+1] = rd(b, off.t); }
+  }
+  let idx = null;
+  if (nf) {   // triangle faces (list uchar int)
+    idx = new Uint32Array(nf * 3); let b = n * stride;
+    for (let i = 0; i < nf; i++) { const k = dv.getUint8(b); b += 1; for (let j = 0; j < 3 && j < k; j++) idx[3*i+j] = dv.getInt32(b + 4*j, true); b += 4 * k; }
+    if (normals && !nrm) {   // area-weighted vertex normals (same as three.js computeVertexNormals)
+      nrm = new Float32Array(n * 3);
+      for (let f = 0; f < idx.length; f += 3) {
+        const a = 3 * idx[f], b2 = 3 * idx[f+1], c = 3 * idx[f+2];
+        const ex = pos[b2] - pos[a], ey = pos[b2+1] - pos[a+1], ez = pos[b2+2] - pos[a+2], fx = pos[c] - pos[a], fy = pos[c+1] - pos[a+1], fz = pos[c+2] - pos[a+2];
+        const nx = ey * fz - ez * fy, ny = ez * fx - ex * fz, nz = ex * fy - ey * fx;
+        for (const v of [a, b2, c]) { nrm[v] += nx; nrm[v+1] += ny; nrm[v+2] += nz; }
+      }
+      for (let v = 0; v < nrm.length; v += 3) { const l = Math.hypot(nrm[v], nrm[v+1], nrm[v+2]) || 1; nrm[v] /= l; nrm[v+1] /= l; nrm[v+2] /= l; }
+    }
+  }
+  if (normals && !nrm) nrm = new Float32Array(n * 3);   // no faces: nothing to shade, the block merge still expects normals
+  return { pos, col, nrm, uv, idx };
+}
+const bufs = g => [g.pos, g.col, g.nrm, g.uv, g.idx].filter(Boolean).map(a => a.buffer);
+async function get(url) { const r = await fetch(url); if (!r.ok) throw new Error("http " + r.status); return r.arrayBuffer(); }
+onmessage = async e => {
+  const { id, kind, url, normals } = e.data;
+  if (kind === "perf") { postMessage({ id, rs:performance.getEntriesByType("resource").map(r => [r.startTime + performance.timeOrigin, r.responseEnd + performance.timeOrigin, r.transferSize || 0]) }); return; }
+  try {
+    if (kind === "ply") { const g = parsePly(await get(url), normals); postMessage({ id, g }, bufs(g)); return; }
+    // batch: u32 name length, name, u32 data length (0xffffffff = missing), data
+    const buf = await get(url), dv = new DataView(buf), dec = new TextDecoder(), parts = {}, tr = [];
+    for (let o = 0; o + 8 <= buf.byteLength;) {
+      const nl = dv.getUint32(o, true), name = dec.decode(new Uint8Array(buf, o + 4, nl)); o += 4 + nl;
+      const dl = dv.getUint32(o, true); o += 4;
+      if (dl === 0xffffffff) { parts[name] = null; continue; }
+      const b = buf.slice(o, o + dl); o += dl;
+      if (name.endsWith(".ply")) { const g = parsePly(b, normals); parts[name] = g; tr.push(...bufs(g)); }
+      else { parts[name] = b; tr.push(b); }
+    }
+    postMessage({ id, parts }, tr);
+  } catch (err) { postMessage({ id, err:String(err) }); }
+};`;
+const loader = { w:new Worker(URL.createObjectURL(new Blob([WORKER_SRC], { type:"text/javascript" }))), next:1, wait:new Map() };
+loader.w.onmessage = e => { const p = loader.wait.get(e.data.id); loader.wait.delete(e.data.id); if (!p) return; e.data.err ? p.fail(new Error(e.data.err)) : p.ok(e.data); };
+function work(msg) { return new Promise((ok, fail) => { const id = loader.next++; loader.wait.set(id, { ok, fail }); loader.w.postMessage({ ...msg, id, url:msg.url && new URL(msg.url, location.href).href }); }); }
+// parsed PLY arrays → geometry
+function geomFrom(a) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(a.pos, 3));
+  g.setAttribute("color", new THREE.BufferAttribute(a.col, 3, true));
+  if (a.nrm) g.setAttribute("normal", new THREE.BufferAttribute(a.nrm, 3));
+  if (a.uv) g.setAttribute("uv", new THREE.BufferAttribute(a.uv, 2));
+  if (a.idx) g.setIndex(new THREE.BufferAttribute(a.idx, 1));
+  g.computeBoundingSphere();
+  return g;
+}
+async function loadPly(url, normals = false) { return geomFrom((await work({ kind:"ply", url, normals })).g); }
+// many files below the memory folder in one request (/api/files); value per path: parsed PLY arrays, ImageBitmap, ArrayBuffer or null
+async function loadBatch(paths, normals = false) { return (await work({ kind:"batch", url:"/api/files?p=" + paths.map(encodeURIComponent).join(","), normals })).parts; }
+// ?perf: the worker's requests in page time ([start, end, bytes]), for the load measurement
+window.__workerPerf = async () => (await work({ kind:"perf" })).rs.map(([a, b, n]) => [a - performance.timeOrigin, b - performance.timeOrigin, n]);
+function bitmapTexture(bm) {
+  const t = new THREE.Texture(bm); t.flipY = false;   // flipped while decoding
+  t.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy()); t.needsUpdate = true;
+  t.addEventListener("dispose", () => bm.close && bm.close());
+  return t;
+}
+
+async function ensurePoints(o) {
+  const src = o.points, key = "p" + o.id;
+  if (!src || !src.path) return null;
+  const c = plyCache.get(key);
+  if (c && c.stamp === src.stamp && !(c.failedAt && performance.now() - c.failedAt > 1500)) return c;
+  if (c && c.loading === src.stamp) return c;
+  const entry = { stamp:src.stamp, loading:src.stamp, geom:c ? c.geom : null, failedAt:0 };
+  plyCache.set(key, entry); pendingLoads++;
+  try {
+    const g = await loadPly("/file/" + src.path + "?v=" + src.stamp);
+    if (entry.geom) entry.geom.dispose();
+    entry.geom = g; delete entry.loading;
+    queueObjects();
+  } catch (e) { entry.loading = null; entry.failedAt = performance.now(); }
+  pendingLoads--; loadDone();
+  return entry;
+}
+
+// 3D map chunks (scene/c<i>.ply): fetched once each, in order; a new run id clears them
+const sceneChunks = { run:null, geoms:[], next:0, busy:false, merged:0 };
+// every 32 chunks become one geometry (one draw call instead of 32): a live run writes a chunk per second, ~600 in 10 minutes
+function mergeSceneChunks() {
+  const K = 32, gs = sceneChunks.geoms;
+  if (gs.length - sceneChunks.merged < K) return;
+  const part = gs.slice(sceneChunks.merged, sceneChunks.merged + K);
+  let n = 0; for (const g of part) n += g.attributes.position.count;
+  const pos = new Float32Array(n * 3), col = new Uint8Array(n * 3); let o = 0;
+  for (const g of part) { pos.set(g.attributes.position.array, o * 3); col.set(g.attributes.color.array, o * 3); o += g.attributes.position.count; }
+  const m = new THREE.BufferGeometry();
+  m.setAttribute("position", new THREE.BufferAttribute(pos, 3)); m.setAttribute("color", new THREE.BufferAttribute(col, 3, true));
+  for (const c of [...gScene.children]) if (part.includes(c.geometry)) gScene.remove(c);
+  for (const g of part) g.dispose();
+  gs.splice(sceneChunks.merged, K, m); sceneChunks.merged++;
+  addSceneChunk(m);
+}
+function sceneMat() { const sp = view.scene_points; return pointMat({ size:(sp.voxel || 0.02) * opt("n_ssize"), vertexColors:true, square:true, opacity:opt("n_sop") }); }
+function addSceneChunk(g) { if (!opt("c_scene")) return; if (!gScene.userData.mat) gScene.userData.mat = sceneMat(); const p = new THREE.Points(g, gScene.userData.mat); p.userData.shared = true; gScene.add(p); }
+// display options changed: rebuild the chunk points with the new material (geometry is reused)
+function rebuildScene() { for (const c of [...gScene.children]) gScene.remove(c); if (gScene.userData.mat) gScene.userData.mat.dispose(); gScene.userData.mat = null; if (view && view.scene_points) for (const g of sceneChunks.geoms) addSceneChunk(g); invalidate(); }
+async function loadSceneChunks(sp) {
+  if (sceneChunks.run !== sp.run) { disposeGroup(gScene); for (const g of sceneChunks.geoms) g.dispose(); Object.assign(sceneChunks, { run:sp.run, geoms:[], next:0, merged:0 }); }
+  if (sceneChunks.busy || sceneChunks.next >= sp.chunks) return;
+  sceneChunks.busy = true; pendingLoads++;
+  const run = sp.run;
+  try {
+    while (sceneChunks.run === run && sceneChunks.next < view.scene_points.chunks) {
+      let g; try { g = await loadPly("/file/" + sp.prefix + sceneChunks.next + ".ply"); } catch (e) { break; }
+      if (sceneChunks.run !== run) { g.dispose(); break; }
+      sceneChunks.geoms.push(g); sceneChunks.next++;
+      addSceneChunk(g); mergeSceneChunks(); invalidate();
+    }
+  } catch (e) {}
+  sceneChunks.busy = false; pendingLoads--; loadDone();
+}
+
+// ---------------- 3D map point octree (Potree-style level of detail) ----------------
+// memmap writes the point map as an octree (scene/<run>/octree.json + one n<L>_<x>_<y>_<z>.bin per node). Level L keeps one point per
+// cell of spacing voxel·2^(depth−L); a node is G such cells wide and its eight children (level L+1) halve both. Each point lives in
+// exactly one node (the coarsest one whose cell was still free), so coarse nodes give the whole room sparsely and finer nodes add detail.
+// Every frame the visible nodes are chosen by screen size (largest first) until the point budget is reached; only those are fetched and
+// drawn. Node file: N × uint16 xyz (fraction of the node cube) then N × RGB, copied into the GPU pools as they are (no parsing).
+//
+// GPU pools: the map is split into spatial blocks (cubes ≥ 2.5 m); each block owns a few large preallocated BufferGeometry segments
+// (SEG_PTS points: uint16 xyz, RGB, uint16 node slot). A node is copied into a range of a segment and uploaded with updateRange
+// (bufferSubData of that range only, never the whole buffer); one draw call per segment instead of one per node. Per-node data
+// (origin, level, drawn / visible-node index) lives in a float node table texture (one texel per slot): the vertex shader places the
+// point from it and drops points of nodes that are not drawn this frame. A block is drawn only when one of its nodes was chosen (the
+// node choice already culls by the view frustum) and its draw range covers only the chosen nodes' ranges.
+// Rebuild (loop closure, leveling): the new run loads into its own pools while the old run keeps being drawn; when the new run's chosen
+// nodes are on the GPU the two swap in one frame and the old pools are freed one segment per frame (no freeze).
+const gOct = new THREE.Group(); scene.add(gOct);
+const OCT_BUDGET = +(QS.get("budget") || 0), OCT_REFINE = +(QS.get("refine") || 0);
+let octFitted = false;   // first octree framing done
+const NT_W = 4096, NT_H = 4, NT_N = NT_W * NT_H, SEG_PTS = 1 << 17, BLOCK_M = 2.5;
+const oct = { cur:null, next:null, old:[], loading:0, drawn:0, nDrawn:0, box:null, want:null, meta:null };
+function octBudget() { return OCT_BUDGET || (quality === "high" ? 3000000 : 800000); }
+// A new run (rebuild, or the replay started over) reuses the dropped run's pools: its segments and node table are recycled one per
+// frame (slots cleared, buffers kept on the GPU), so a run change allocates and frees almost nothing (no GC spike, no buffer storm)
+oct.spareSegs = []; oct.spareTabs = [];
+function octNewRun(run, meta) {
+  let table, tex;
+  const sp = oct.spareTabs.pop();
+  if (sp) { ({ table, tex } = sp); table.fill(0); tex.needsUpdate = true; }
+  else { table = new Float32Array(NT_N * 4); tex = new THREE.DataTexture(table, NT_W, NT_H, THREE.RGBAFormat, THREE.FloatType); tex.magFilter = tex.minFilter = THREE.NearestFilter; tex.generateMipmaps = false; tex.needsUpdate = true; }
+  let lb = 0; for (let l = meta.depth; l >= 0; l--) if (meta.vox * meta.g * 2 ** (meta.depth - l) >= BLOCK_M) { lb = l; break; }
+  const grp = new THREE.Group(); gOct.add(grp);
+  return { run, meta, lb, nodes:new Map(), roots:[], blocks:new Map(), table, tex, grp, free:[], nextSlot:1, tlo:NT_N, thi:-1, loadedPts:0, box:null, tick:0, want:[], sel:null, t0:performance.now() };
+}
+// slot 0 is the dead slot: its table texel stays 0 (not drawn), so freed or spare pool ranges point at it
+function octSlot(R) { return R.free.length ? R.free.pop() : R.nextSlot < NT_N ? R.nextSlot++ : -1; }
+function octTable(R, s, x, y, z, w) { const o = 4 * s, T = R.table; T[o] = x; T[o + 1] = y; T[o + 2] = z; T[o + 3] = w; if (s < R.tlo) R.tlo = s; if (s > R.thi) R.thi = s; }
+function octBlock(R, nd) {
+  const k = nd.l < R.lb ? "c" : (() => { const f = 2 ** (nd.l - R.lb); return Math.floor(nd.x / f) + "/" + Math.floor(nd.y / f) + "/" + Math.floor(nd.z / f); })();
+  let b = R.blocks.get(k); if (!b) { b = { segs:[] }; R.blocks.set(k, b); }
+  return b;
+}
+function octSeg(R, cap) {
+  if (cap <= SEG_PTS && oct.spareSegs.length) { const s = oct.spareSegs.pop(); R.grp.add(s.p); return s; }
+  const n = Math.max(SEG_PTS, cap), g = new THREE.BufferGeometry();
+  const pos = new THREE.BufferAttribute(new Uint16Array(n * 3), 3, true), col = new THREE.BufferAttribute(new Uint8Array(n * 3), 3, true), sl = new THREE.BufferAttribute(new Uint16Array(n), 1, false);
+  for (const a of [pos, col, sl]) a.setUsage(THREE.DynamicDrawUsage);
+  g.setAttribute("position", pos); g.setAttribute("color", col); g.setAttribute("slot", sl);
+  g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e4); g.setDrawRange(0, 0);
+  // drawn with an empty range until octUpdate picks its nodes: three still uploads its buffers (a run loading in the background is on
+  // the GPU before it is swapped in)
+  const p = new THREE.Points(g, octMat); p.frustumCulled = false; p.matrixAutoUpdate = false;
+  R.grp.add(p);
+  const s = { g, p, n, top:0, free:[], lo:Infinity, hi:-1, nodes:new Set(), zero:false };
+  p.userData.seg = s;
+  return s;
+}
+function octAlloc(R, nd, N) {
+  const b = octBlock(R, nd), cap = N > SEG_PTS / 2 ? N : Math.ceil(N * 1.25) + 32;   // room to grow in place (points are only added)
+  for (const s of b.segs) {
+    const i = s.free.findIndex(f => f[1] >= cap);
+    if (i >= 0) { const f = s.free[i], off = f[0]; if (f[1] === cap) s.free.splice(i, 1); else { f[0] += cap; f[1] -= cap; } return { s, off, cap }; }
+    if (s.top + cap <= s.n) { const off = s.top; s.top += cap; return { s, off, cap }; }
+  }
+  const s = octSeg(R, cap); b.segs.push(s); s.top = cap; return { s, off:0, cap };
+}
+function octRelease(R, nd) {
+  if (!nd.seg) return;
+  const s = nd.seg; s.g.attributes.slot.array.fill(0, nd.off, nd.off + nd.cap); octDirty(s, nd.off, nd.off + nd.cap);
+  s.free.push([nd.off, nd.cap]); s.nodes.delete(nd);
+  octTable(R, nd.slot, 0, 0, 0, 0); R.free.push(nd.slot);
+  R.loadedPts -= nd.loadedN; nd.seg = null; nd.slot = -1; nd.loadedN = 0; nd.loadedVer = -1; nd.tw = 0;
+}
+function octDirty(s, a, b) { if (a < s.lo) s.lo = a; if (b > s.hi) s.hi = b; }
+// node bytes → its pool range (in place when it still fits), slot attribute, table texel (not drawn until octUpdate picks it)
+function octPut(R, nd, buf, N, ver) {
+  if (!nd.seg || nd.cap < N) {
+    octRelease(R, nd);
+    const slot = octSlot(R); if (slot < 0) return;
+    const a = octAlloc(R, nd, N);
+    nd.seg = a.s; nd.off = a.off; nd.cap = a.cap; nd.slot = slot; a.s.nodes.add(nd);
+    a.s.g.attributes.slot.array.fill(0, nd.off + N, nd.off + nd.cap);
+  }
+  const s = nd.seg, at = s.g.attributes;
+  at.position.array.set(new Uint16Array(buf, 0, N * 3), nd.off * 3);
+  at.color.array.set(new Uint8Array(buf, N * 6, N * 3), nd.off * 3);
+  at.slot.array.fill(nd.slot, nd.off, nd.off + N);
+  octDirty(s, nd.off, nd.off + nd.cap);
+  octTable(R, nd.slot, nd.x * nd.size, nd.y * nd.size, nd.z * nd.size, 0); nd.tw = 0;
+  R.loadedPts += N - nd.loadedN; nd.loadedN = N; nd.loadedVer = ver;
+}
+// raw sub-uploads (three uploads a whole texture on needsUpdate): only the changed rectangle
+function texSub(tex, x, y, w, h, type, data) {
+  const p = renderer.properties.get(tex);
+  if (!p.__webglTexture || tex.version !== p.__version) return false;   // not on the GPU yet or a full upload is pending
+  const gl = renderer.getContext();
+  renderer.state.bindTexture(gl.TEXTURE_2D, p.__webglTexture);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, gl.RGBA, type, data);
+  return true;
+}
+// once per frame before drawing: each segment's changed range (one bufferSubData per attribute), the changed table rows
+// GPU upload budget per frame (bytes of buffer sub-uploads): a big burst (a rebuilt map, a recycled pool's slots) goes up over several
+// frames instead of stalling one frame in the driver (frame gaps of 200+ ms with no script long task)
+const FLUSH_BYTES = WEAK_GPU ? 768 * 1024 : 8 * 1024 * 1024;
+function octFlush(R) {
+  let budget = FLUSH_BYTES;
+  for (const b of R.blocks.values()) for (const s of b.segs) {
+    if ((s.hi < 0 && !s.zero) || !s.p.visible) continue;
+    const cost = (s.hi >= 0 ? (s.hi - s.lo) * 11 : 0) + (s.zero ? s.n * 2 : 0);
+    if (cost > budget && budget < FLUSH_BYTES) continue;   // next frame (one oversize range still goes alone)
+    budget -= cost;   // a hidden segment keeps its changed range until it is drawn (three keeps one range per upload)
+    const at = s.g.attributes, n = s.hi - s.lo;
+    if (s.hi >= 0) {
+      at.position.updateRange.offset = s.lo * 3; at.position.updateRange.count = n * 3; at.position.needsUpdate = true;
+      at.color.updateRange.offset = s.lo * 3; at.color.updateRange.count = n * 3; at.color.needsUpdate = true;
+    }
+    // a recycled segment: its whole slot attribute (cleared to the dead slot) goes up once
+    if (s.zero) { at.slot.updateRange.offset = 0; at.slot.updateRange.count = s.n; s.zero = false; } else { at.slot.updateRange.offset = s.lo; at.slot.updateRange.count = n; }
+    at.slot.needsUpdate = true;
+    s.lo = Infinity; s.hi = -1;
+  }
+  if (R.thi < 0) return;
+  const gl = renderer.getContext();
+  for (let row = Math.floor(R.tlo / NT_W); row <= Math.floor(R.thi / NT_W); row++) {
+    const a = row === Math.floor(R.tlo / NT_W) ? R.tlo % NT_W : 0, b = row === Math.floor(R.thi / NT_W) ? R.thi % NT_W : NT_W - 1;
+    if (!texSub(R.tex, a, row, b - a + 1, 1, gl.FLOAT, R.table.subarray(4 * (row * NT_W + a), 4 * (row * NT_W + b + 1)))) { R.tex.needsUpdate = true; break; }
+  }
+  R.tlo = NT_N; R.thi = -1;
+}
+function octFreeRun(R) { if (R) { R.grp.visible = false; oct.old.push(R); } }
+// a dropped run: its segments are freed one per frame (a big map is hundreds of MB of buffers: freeing them at once stalls the GPU)
+function octFreeStep() {
+  const R = oct.old[0]; if (!R) return;
+  R.grp.visible = false;
+  const c = R.grp.children[0];
+  if (c) {
+    R.grp.remove(c);
+    const s = c.userData.seg;
+    if (s && s.n === SEG_PTS && oct.spareSegs.length < 96) {   // kept for the next run: slots to the dead slot, nothing freed
+      s.g.attributes.slot.array.fill(0); Object.assign(s, { top:0, free:[], lo:Infinity, hi:-1, zero:true }); s.nodes.clear(); s.g.setDrawRange(0, 0);
+      oct.spareSegs.push(s);
+    } else c.geometry.dispose();
+    return;
+  }
+  gOct.remove(R.grp); R.nodes.clear(); R.blocks.clear();
+  if (oct.spareTabs.length < 2) oct.spareTabs.push({ table:R.table, tex:R.tex }); else R.tex.dispose();
+  oct.old.shift();
+}
+// node list of a run (all of it, or only the nodes that changed: binary stream): nodes are added or grow, never removed within a run
+function octIndex(run, meta, list, n) {
+  let R = oct.cur && oct.cur.run === run ? oct.cur : oct.next && oct.next.run === run ? oct.next : null;
+  if (!R) {
+    R = octNewRun(run, meta); if (oct.cur) metEvent("new map run " + run);
+    if (!oct.cur) { oct.cur = R; R.grp.visible = true; } else { octFreeRun(oct.next); oct.next = R; }
+  }
+  const m = R.meta; let added = false;
+  for (let i = 0; i < n; i++) {
+    const l = list[6 * i], x = list[6 * i + 1], y = list[6 * i + 2], z = list[6 * i + 3], key = l + "/" + x + "/" + y + "/" + z;
+    let nd = R.nodes.get(key);
+    if (!nd) {
+      const size = m.vox * m.g * 2 ** (m.depth - l);
+      nd = { key, l, x, y, z, size, spacing:m.vox * 2 ** (m.depth - l), kids:[], seg:null, off:0, cap:0, slot:-1, tw:0, loadedN:0, loadedVer:-1, loading:false, used:0,
+             box:new THREE.Box3(new THREE.Vector3(x * size, y * size, z * size), new THREE.Vector3((x + 1) * size, (y + 1) * size, (z + 1) * size)) };
+      nd.center = nd.box.getCenter(new THREE.Vector3()); nd.radius = size * 0.866;
+      R.nodes.set(key, nd); added = true;
+      if (l >= m.depth - 1) { if (!R.box) R.box = nd.box.clone(); else R.box.union(nd.box); }
+    }
+    nd.n = list[6 * i + 4]; nd.ver = list[6 * i + 5];
+  }
+  if (added) {
+    R.roots = [];
+    for (const nd of R.nodes.values()) nd.kids = [];
+    for (const nd of R.nodes.values()) {
+      const p = R.nodes.get((nd.l - 1) + "/" + Math.floor(nd.x / 2) + "/" + Math.floor(nd.y / 2) + "/" + Math.floor(nd.z / 2));
+      if (p) p.kids.push(nd); else R.roots.push(nd);
+    }
+  }
+  if (R === oct.cur) octFrame();
+  invalidate();
+}
+function octFrame() {
+  const R = oct.cur; oct.box = R ? R.box : null; oct.meta = R ? R.meta : null;
+  // floor pad and grid go under the point map: framed before the octree list came (occupancy grid box, z 0 … 2), they sat
+  // above the map's floor and the half-transparent dark pad dimmed everything below it (a white desk drew grey)
+  if (oct.box) { if (!userMoved && !QS.get("cam") && !octFitted) fitView(QS.get("top") === "1"); else { const b = contentBox(); if (b) stageFor(b); } octFitted = true; }
+}
+// file mode without the binary stream: the whole node list from octree.json
+async function loadOctree(o) {
+  const R = [oct.cur, oct.next].find(r => r && r.run === o.run);
+  if (oct.busyList || (R && oct.listVer === o.ver)) return;
+  oct.busyList = true; pendingLoads++;
+  try {
+    const r = await fetch("/file/" + o.path + "?v=" + o.ver);
+    if (r.ok) {
+      const j = await r.json();
+      if (j.run === o.run) {
+        const a = new Int32Array(j.nodes.length * 6); j.nodes.forEach((nd, i) => a.set(nd, 6 * i));
+        octIndex(o.run, { vox:j.voxel, g:j.g, depth:j.depth, dir:o.dir }, a, j.nodes.length); oct.listVer = o.ver;
+      }
+    }
+  } catch (e) {}
+  oct.busyList = false; pendingLoads--; loadDone();
+}
+// Visible-node texture (Potree's adaptive point size): one texel per drawn node in breadth-first order, R = mask of drawn children
+// (bit = octant x + 2y + 4z), G·256 + B = index offset to its first drawn child (children follow in octant order). The vertex shader
+// walks down from its own node to the deepest drawn node at the point and takes that level's spacing, so a coarse point inside a
+// refined area is drawn as small as the fine points around it and the surface closes without blobs.
+const VIS_W = 4096;
+const octVis = { data:new Uint8Array(VIS_W * 4), tex:null };
+octVis.tex = new THREE.DataTexture(octVis.data, VIS_W, 1, THREE.RGBAFormat, THREE.UnsignedByteType);
+octVis.tex.magFilter = octVis.tex.minFilter = THREE.NearestFilter; octVis.tex.generateMipmaps = false;
+const octUni = { sizeK:{ value:1.3 }, minPx:{ value:1.5 }, maxPx:{ value:14 }, vis:{ value:octVis.tex }, nodes:{ value:null }, vox:{ value:0.02 }, g:{ value:32 }, depthL:{ value:5 },
+                 pass:{ value:0 }, depth:{ value:null }, res:{ value:new THREE.Vector2(1, 1) }, near:{ value:0.05 }, far:{ value:500 }, band:{ value:1.5 } };
+function octMaterial() {
+  // round splats sized by the local point spacing: neighbouring points overlap into a closed surface and EDL shades its edges;
+  // colours are drawn as stored (sRGB photo colours straight to the sRGB canvas). Pass 1 (blended splats, see renderFrame): colour ×
+  // weight (1 − r², Potree) for splats within a depth band behind the nearest surface (band × splat radius, at least 0.6 % of the depth).
+  // The point's node comes from the slot attribute: node table texel = (origin xyz, (visible index + 1)·16 + level), 0 = not drawn.
+  return octQuality(new THREE.ShaderMaterial({
+    uniforms:{ uNodes:octUni.nodes, uVox:octUni.vox, uG:octUni.g, uDepthL:octUni.depthL, uVis:octUni.vis, uScale:pointUniforms.scale, uK:octUni.sizeK, uMin:octUni.minPx, uMax:octUni.maxPx,
+               uPass:octUni.pass, uDepth:octUni.depth, uRes:octUni.res, uNear:octUni.near, uFar:octUni.far, uBand:octUni.band },
+    vertexShader:`attribute vec3 color; attribute float slot; uniform sampler2D uNodes; uniform float uVox; uniform float uG; uniform float uDepthL; uniform sampler2D uVis; uniform float uScale; uniform float uK; uniform float uMin; uniform float uMax; varying vec3 vC; varying float vR; varying float vZ;
+      float bitAt(float m, float b){ return mod(floor(m / exp2(b)), 2.0); }
+      void main(){
+        vec4 nd = texture2D(uNodes, vec2((mod(slot, ${NT_W}.0) + 0.5) / ${NT_W}.0, (floor(slot / ${NT_W}.0) + 0.5) / ${NT_H}.0));
+        float vi = floor(nd.w / 16.0) - 1.0;
+        if (vi < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vR = 0.0; vZ = 0.0; return; }
+        float lv = nd.w - 16.0 * floor(nd.w / 16.0), sp = uVox * exp2(uDepthL - lv);
+        vC = color; vec4 mv = modelViewMatrix * vec4(nd.xyz + position * sp * uG, 1.0);
+        vec3 p = position; float idx = vi, d = 0.0;
+        for (int i = 0; i < 8; i++) {
+          vec4 t = texture2D(uVis, vec2((idx + 0.5) / ${VIS_W}.0, 0.5));
+          float m = floor(t.r * 255.0 + 0.5);
+          vec3 o = step(0.5, p); float oc = o.x + 2.0 * o.y + 4.0 * o.z;
+          if (bitAt(m, oc) < 0.5) break;
+          float before = 0.0;
+          for (int j = 0; j < 8; j++) { if (float(j) >= oc) break; before += bitAt(m, float(j)); }
+          idx += floor(t.g * 255.0 + 0.5) * 256.0 + floor(t.b * 255.0 + 0.5) + before;
+          p = p * 2.0 - o; d += 1.0;
+        }
+        float px = sp / exp2(d) * uK * uScale / -mv.z;
+        gl_PointSize = clamp(px, uMin, uMax); vR = 0.5 * gl_PointSize * -mv.z / uScale; vZ = -mv.z; gl_Position = projectionMatrix * mv; }`,
+    fragmentShader:`uniform float uPass; uniform sampler2D uDepth; uniform vec2 uRes; uniform float uNear; uniform float uFar; uniform float uBand; varying vec3 vC; varying float vR; varying float vZ;
+      void main(){ vec2 q = gl_PointCoord * 2.0 - 1.0; float r2 = dot(q, q); if (r2 > 1.0) discard;
+        if (uPass < 0.5) {
+          gl_FragColor = vec4(vC, 1.0);
+#ifdef PARA
+          // paraboloid splat: depth grows towards the rim, so overlapping splats of one noisy surface meet in smooth curves instead of
+          // flat steps, and EDL shades the surface, not every disc
+          float zv = vZ + 0.5 * vR * r2, a = (uFar + uNear) / (uFar - uNear), b = 2.0 * uFar * uNear / (uFar - uNear);
+          gl_FragDepthEXT = 0.5 * (a - b / zv) + 0.5;
+#endif
+          return; }
+        float z = texture2D(uDepth, gl_FragCoord.xy / uRes).r * 2.0 - 1.0, front = 2.0 * uNear * uFar / (uFar + uNear - z * (uFar - uNear));
+        if (vZ > front + max(uBand * vR, 0.006 * front)) discard;
+        float w = 1.0 - r2; gl_FragColor = vec4(vC * w, w); }`, extensions:{ fragDepth:true } }));
+}
+// one material for every pool segment (one program and state set)
+const octMat = octMaterial();
+// High: paraboloid splat depth (gl_FragDepth turns off early depth rejection, so Low keeps flat discs for the Pi 5 GPU)
+function octQuality(m) { const on = quality === "high"; if (!!m.defines.PARA !== on) { if (on) m.defines.PARA = 1; else delete m.defines.PARA; m.needsUpdate = true; } return m; }
+// nodes come in batches (one /api/files request for up to 12 nodes or 300 k points, two batches in flight), largest on screen first
+const octFile = (R, nd) => R.meta.dir + "/n" + nd.l + "_" + nd.x + "_" + nd.y + "_" + nd.z + ".bin";
+async function octLoad(R, nds) {
+  oct.loading++;
+  const vers = nds.map(nd => nd.ver);
+  for (const nd of nds) nd.loading = true;
+  try {
+    const got = await loadBatch(nds.map(nd => octFile(R, nd)));
+    nds.forEach((nd, i) => {
+      const buf = got[octFile(R, nd)], N = buf ? Math.floor(buf.byteLength / 9) : 0;
+      if (N <= 0 || (R !== oct.cur && R !== oct.next)) return;
+      queueUpload(buf.byteLength, () => { if ((R === oct.cur || R === oct.next) && vers[i] === nd.ver) { octPut(R, nd, buf, N, vers[i]); invalidate(); } });
+    });
+  } catch (e) {}
+  for (const nd of nds) nd.loading = false;
+  oct.loading--; invalidate();
+  octPump();
+}
+function octPump() {
+  // a run being swapped in loads first; the drawn run keeps refining after it
+  for (const R of [oct.next, oct.cur]) {
+    if (!R) continue;
+    while (oct.loading < 2 && upQ.length < 24 && R.want.length) {
+      const b = []; let pts = 0;
+      while (R.want.length && b.length < 12 && pts < 300000) { const nd = R.want.shift(); if (!nd.loading && (!nd.seg || nd.loadedVer !== nd.ver)) { b.push(nd); pts += nd.n; } }
+      if (!b.length) break;
+      octLoad(R, b);
+    }
+  }
+}
+const _frus = new THREE.Frustum(), _pm = new THREE.Matrix4();
+const oc = n => (n.x & 1) | ((n.y & 1) << 1) | ((n.z & 1) << 2);   // octant of a node inside its parent
+// choose a run's nodes: largest on screen first, until the point budget; nodes beyond the middle of the fog band (drawn faded) refine
+// one step coarser (1.5× the on-screen spacing), nearer ones exactly as before; the missing ones are fetched; the least recently used
+// are freed when the loaded points exceed twice the budget
+function octSelect(R) {
+  const proj = pointUniforms.scale.value, cam = camera.position, budget = octBudget(), minPx = R.meta.g * (OCT_REFINE || (quality === "high" ? 1.0 : 2.2));   // refine while a node's point spacing on screen (2·radius / G) is above ~2 px (low: ~4 px)
+  const farD = scene.fog ? (scene.fog.near + scene.fog.far) / 2 : Infinity;
+  const pr = nd => { const d = nd.center.distanceTo(cam); return d < nd.radius ? 1e9 : nd.radius * proj / d; };
+  const heap = [];   // binary max-heap on priority
+  const push = nd => { if (!_frus.intersectsBox(nd.box)) return; const e = [pr(nd), nd]; heap.push(e); let i = heap.length - 1; while (i > 0) { const p = (i - 1) >> 1; if (heap[p][0] >= e[0]) break; heap[i] = heap[p]; i = p; } heap[i] = e; };
+  const pop = () => { const top = heap[0], last = heap.pop(); if (heap.length) { let i = 0; for (;;) { let c = 2 * i + 1; if (c >= heap.length) break; if (c + 1 < heap.length && heap[c + 1][0] > heap[c][0]) c++; if (heap[c][0] <= last[0]) break; heap[i] = heap[c]; i = c; } heap[i] = last; } return top; };
+  for (const r of R.roots) push(r);
+  const sel = new Set(), want = []; let pts = 0;
+  const tick = ++R.tick;
+  while (heap.length) {
+    const [p, nd] = pop();
+    if (nd.l > 0 && p < (nd.center.distanceTo(cam) - nd.radius > farD ? 1.5 * minPx : minPx)) continue;
+    if (pts + nd.n > budget) break;
+    sel.add(nd); pts += nd.n; nd.used = tick;
+    if (!nd.seg || nd.loadedVer !== nd.ver) want.push(nd);
+    for (const k of nd.kids) push(k);
+  }
+  R.want = want; R.sel = sel; R.selPts = pts;
+  if (R.loadedPts > 2 * budget) {
+    const old = [...R.nodes.values()].filter(n => n.seg && !sel.has(n)).sort((a, b) => a.used - b.used);
+    for (const n of old) { if (R.loadedPts <= 1.5 * budget) break; octRelease(R, n); }
+  }
+}
+function octUpdate() {
+  octFreeStep();
+  const R0 = oct.cur;
+  if (!R0 || !opt("c_scene")) { gOct.visible = false; oct.drawn = 0; return; }
+  gOct.visible = true;
+  camera.updateMatrixWorld(); _pm.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse); _frus.setFromProjectionMatrix(_pm);
+  // a rebuilt map loading in the background: swap when its chosen nodes are all on the GPU (or after 6 s), then free the old pools
+  const N = oct.next;
+  if (N) {
+    octSelect(N); octFlush(N);
+    let ready = !N.want.length; if (ready) for (const nd of N.sel) if (!nd.seg || nd.loadedVer !== nd.ver) { ready = false; break; }
+    if ((ready && N.sel.size) || performance.now() - N.t0 > 6000) { octFreeRun(oct.cur); oct.cur = N; oct.next = null; N.grp.visible = true; octFrame(); }
+  }
+  const R = oct.cur;
+  octSelect(R);
+  oct.want = R.want; octPump();
+  // drawn nodes in breadth-first order → visible-node texture (see octMaterial)
+  const sel = R.sel, isOn = nd => sel.has(nd) && nd.seg;
+  const order = [], q = R.roots.filter(isOn);
+  for (let h = 0; h < q.length && q.length < VIS_W; h++) { const nd = q[h]; nd._i = h; order.push(nd); }
+  // breadth-first: children of each node in octant order, appended after everything queued so far
+  let visChanged = false;
+  for (let h = 0; h < order.length && order.length < VIS_W; h++) {
+    const nd = order[h], kids = nd.kids.filter(isOn).sort((a, b) => oc(a) - oc(b));
+    let mask = 0; const first = order.length;
+    for (const k of kids) { if (order.length >= VIS_W) break; mask |= 1 << oc(k); k._i = order.length; order.push(k); }
+    const off = first - h, D = octVis.data, o = 4 * h, hi = (off >> 8) & 255, lo = off & 255;
+    if (D[o] !== mask || D[o + 1] !== hi || D[o + 2] !== lo) { D[o] = mask; D[o + 1] = hi; D[o + 2] = lo; D[o + 3] = 255; visChanged = true; }
+  }
+  if (visChanged) octVis.tex.needsUpdate = true;   // uploaded only when the drawn node set changed (an orbit over a loaded map uploads nothing)
+  const drawSet = new Set(order);
+  let drawn = 0, nDrawn = 0;
+  for (const b of R.blocks.values()) for (const s of b.segs) {
+    let lo = Infinity, hi = -1;
+    for (const nd of s.nodes) {
+      const on = drawSet.has(nd), w = on ? (nd._i + 1) * 16 + nd.l : 0;
+      if (w !== nd.tw) { nd.tw = w; octTable(R, nd.slot, nd.x * nd.size, nd.y * nd.size, nd.z * nd.size, w); }
+      if (on) { drawn += nd.loadedN; nDrawn++; if (nd.off < lo) lo = nd.off; if (nd.off + nd.cap > hi) hi = nd.off + nd.cap; }
+    }
+    s.p.visible = hi > lo; if (hi > lo) s.g.setDrawRange(lo, hi - lo);
+  }
+  octFlush(R);
+  const m = R.meta; octUni.nodes.value = R.tex; octUni.vox.value = m.vox; octUni.g.value = m.g; octUni.depthL.value = m.depth;
+  oct.drawn = drawn; oct.nDrawn = nDrawn;
+  const el = $("octinfo"); if (el) { let segs = 0; for (const b of R.blocks.values()) segs += b.segs.length; el.textContent = `points ${(drawn / 1e6).toFixed(2)} M drawn (${nDrawn} nodes, ${segs} pools) · budget ${(octBudget() / 1e6).toFixed(1)} M · map ${R.nodes.size} nodes`; }
+}
+
+function drawObjects() {  invalidate();
+  disposeGroup(gObjs);
+  gObjs.visible = true;
+  if (view && view.scene_points && opt("c_scene")) {   // whole-scene 3D map points (walls, desks, floor)
+    const sp = view.scene_points, mat = () => pointMat({ size:(sp.voxel || 0.02) * opt("n_ssize"), vertexColors:true, square:true, opacity:opt("n_sop") });
+    if (sp.octree) {   // octree map: the level-of-detail pass (octUpdate) picks and fetches nodes every frame (node list: binary stream, else octree.json)
+      if (!DELTA) loadOctree(sp.octree);
+    } else if (sp.chunks != null) {   // chunked map: only chunks not yet fetched are downloaded and appended to gScene (not rebuilt here)
+      loadSceneChunks(sp);
+    } else {
+      const so = { id:"scene", points:sp };
+      ensurePoints(so); const se = plyCache.get("pscene");
+      if (se && se.geom) { const p = new THREE.Points(se.geom, mat()); p.userData.shared = true; gObjs.add(p); }
+    }
+  }
+  const bx = opt("c_boxes") ? [] : null;   // every visible object's box: one merged line set (one draw call), rebuilt only when objects change
+  for (const o of objs.values()) {
+    if (!objVisible(o)) continue;
+    const st = STATE_COL[o.state] ?? 0xc83cc8;
+    if (bx) bx.push(o);
+    if (o.points) ensurePoints(o);
+    const ent = plyCache.get("p" + o.id);
+    const sel = selected === o.id;
+    if (o.points && ent && ent.geom && (opt("c_points") || sel)) {   // points off: only the selected object, highlighted
+      const true_ = opt("s_pcolor") === "true colour";
+      if (opt("c_points")) {
+        const m = pointMat({ size:(o.points.voxel || 0.02) * opt("n_psize") * (sel ? 1.25 : 1), vertexColors:true_, color:st, square:false });
+        const pts = new THREE.Points(ent.geom, m); pts.userData.shared = true;   // geometry belongs to plyCache
+        gObjs.add(pts);
+      }
+      if (sel) { const y = new THREE.Points(ent.geom, pointMat({ size:(o.points.voxel || 0.02) * opt("n_psize") * 1.5, color:0xffe14a, opacity:0.5, square:true })); y.userData.shared = true; gObjs.add(y); }
+    }
+  }
+  if (bx && bx.length) gObjs.add(boxLines(bx));
+}
+// all object boxes as one LineSegments: 12 edges per box, colour = object state
+const BOX_E = [0,1, 1,3, 3,2, 2,0, 4,5, 5,7, 7,6, 6,4, 0,4, 1,5, 2,6, 3,7];
+function boxLines(list) {
+  const pos = new Float32Array(list.length * 72), col = new Float32Array(list.length * 72), c = new THREE.Color();
+  let k = 0;
+  for (const o of list) {
+    c.setHex(STATE_COL[o.state] ?? 0xc83cc8);
+    const h = o.extent.map(v => Math.min(v, 3) / 2);
+    for (const i of BOX_E) {
+      pos[k] = o.pos[0] + (i & 1 ? h[0] : -h[0]); pos[k + 1] = o.pos[1] + (i & 2 ? h[1] : -h[1]); pos[k + 2] = o.pos[2] + (i & 4 ? h[2] : -h[2]);
+      col[k] = c.r; col[k + 1] = c.g; col[k + 2] = c.b; k += 3;
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3)); g.setAttribute("color", new THREE.BufferAttribute(col, 3));
+  return new THREE.LineSegments(g, new THREE.LineBasicMaterial({ vertexColors:true }));
+}
+// ---------------- graph layers ----------------
+const labelEls = new Map();
+function zOf(kind) {   // two layers: objects and rooms one spacing above; the robot trajectory lies on the floor
+  return kind === "room" ? opt("n_objz") + opt("n_h") : kind === "agent" ? 0.06 : opt("n_objz");
+}
+let graphNodes = [];   // for picking/labels/hover: {id, kind, x, y, z, oid?}
+let trajInfo = null;   // {len, last:[x,y,z]}
+// trajectory label: the robot of the run — view.json "robot" if the memory carries it, else the server's guess from the run's
+// robot_footprint.json (/api/robot), else a neutral "robot"
+const ROBOT_NAMES = { limo_omx:"LIMO", limo:"LIMO" };
+let robotKind = null;
+function robotLabel() { const k = (view && view.robot) || robotKind; return k ? (ROBOT_NAMES[k] || k) : "robot"; }
+async function loadRobotKind() { try { robotKind = (await (await fetch("/api/robot")).json()).robot || null; } catch (e) { robotKind = null; } }
+
+// thumbnail with a state-coloured frame, cached per (url, state)
+const thumbTex = new Map(), lastThumb = new Map();   // lastThumb: newest ready thumbnail per image path
+function thumbFor(o) {
+  const url = "/file/" + o.rgbd.rgb + "?v=" + (o.rgbd.v ?? o.last_seen), key = url + "|" + o.state;   // rgbd.v: changes only when the photo changes
+  const base = "/file/" + o.rgbd.rgb + "?";
+  let e = thumbTex.get(key);
+  if (e) return e.ready ? e : (lastThumb.get(base) || null);    // new version still loading: keep the previous picture on screen
+  e = { ready:false }; thumbTex.set(key, e); pendingLoads++;
+  const img = new Image();
+  img.onload = () => {
+    const f = 5, c = document.createElement("canvas"); c.width = img.width + 2 * f; c.height = img.height + 2 * f;
+    const g = c.getContext("2d"); g.fillStyle = "#" + new THREE.Color(STATE_COL[o.state] ?? 0xc83cc8).getHexString(); g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(img, f, f);
+    e.tex = new THREE.CanvasTexture(c); e.w = c.width; e.h = c.height; e.ready = true;
+    const prevE = lastThumb.get(base); lastThumb.set(base, e);
+    if (prevE && prevE !== e) { for (const [k, v] of thumbTex) if (v === prevE) thumbTex.delete(k); setTimeout(() => prevE.tex && prevE.tex.dispose(), 500); }   // free the old one after the new one is shown
+    queueGraph(); pendingLoads--; loadDone();
+  };
+  img.onerror = () => { pendingLoads--; setTimeout(() => thumbTex.delete(key), 1500); };   // the file may not be written yet: try again later
+  img.src = url;
+  return lastThumb.get(base) || null;   // while the new one loads, keep showing the previous picture (returning null here made the thumbnail vanish for a frame)
+}
+
+function drawGraph() {
+  invalidate();
+  disposeGroup(gGraph);
+  graphNodes = []; trajInfo = null;
+  if (!view || !opt("g_on")) return;
+  const nodes = new Map();
+  for (const n of (view.graph && view.graph.nodes) || []) nodes.set(n.id, { ...n, pos:n.pos });
+  for (const o of view.objects) nodes.set("O" + o.id, { id:"O" + o.id, kind:"object", pos:o.pos, state:o.state, o });
+  for (const r of view.rooms || []) nodes.set("R" + r.id, { id:"R" + r.id, kind:"room", pos:r.centroid, name:r.name, color:r.color });
+  const shown = k => ({ object:opt("g_objs"), agent:opt("g_agents"), room:opt("g_rooms") })[k] || false;   // places are backend-only
+  const xyz = n => [n.pos[0], n.pos[1], zOf(n.kind)];
+
+  for (const [kind, size, rim] of [["object", 0.26, 1], ["agent", 0.045, 1], ["room", 0.70, 1]]) {
+    let ns = [...nodes.values()].filter(n => n.kind === kind && shown(kind) && (kind !== "object" || objVisible(n.o)));
+    if (kind === "agent") {   // dense poses piled up into a thick tube: keep one small dot every 0.4 m along the line
+      ns.sort((a, b) => a.t - b.t); let last = null;
+      ns = ns.filter(n => { if (last && Math.hypot(n.pos[0] - last[0], n.pos[1] - last[1]) < 0.4) return false; last = n.pos; return true; });
+    }
+    if (!ns.length) continue;
+    const p = new Float32Array(ns.length * 3), c = new Float32Array(ns.length * 3);
+    ns.forEach((n, i) => {
+      const q = xyz(n); p.set(q, 3 * i);
+      const col = kind === "room" ? new THREE.Color(n.color[0]/255, n.color[1]/255, n.color[2]/255)
+        : kind === "object" ? new THREE.Color(STATE_COL[n.state] ?? 0xc83cc8) : new THREE.Color(0x286ee6);
+      c.set([col.r, col.g, col.b], 3 * i);
+      graphNodes.push({ id:n.id, kind, x:q[0], y:q[1], z:q[2], oid:n.o ? n.o.id : null, name:n.name });
+    });
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.BufferAttribute(p, 3)); g.setAttribute("color", new THREE.BufferAttribute(c, 3));
+    gGraph.add(new THREE.Points(g, pointMat({ size, vertexColors:true, rim })));
+  }
+
+  // edges
+  const groups = {};
+  for (const [a, b, rel] of (view.graph && view.graph.edges) || []) {
+    const na = nodes.get(a), nb = nodes.get(b);
+    if (!na || !nb || !shown(na.kind) || !shown(nb.kind)) continue;
+    if (rel === "in") continue;
+    if (na.kind === "object" && !objVisible(na.o) || nb.kind === "object" && !objVisible(nb.o)) continue;
+    const same = na.kind === nb.kind || (na.kind === "object" && nb.kind === "agent") || (na.kind === "agent" && nb.kind === "object");
+    let key;
+    if (same) { if (!opt("g_intra")) continue; key = rel in EDGE_COL ? rel : "place"; }
+    else { if (!opt("g_inter")) continue; key = "inter"; }
+    (groups[key] ||= []).push(...xyz(na), ...xyz(nb));
+  }
+  for (const [key, arr] of Object.entries(groups)) {
+    if (key === "agent") continue;   // drawn as the trajectory below
+    const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(arr), 3));
+    gGraph.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color:EDGE_COL[key], transparent:key === "inter", opacity:key === "inter" ? 0.4 : 0.9 })));
+  }
+
+  // robot trajectory: time-ordered polyline, older = paler; mirrored on the floor; start ring; path length
+  const ag = ((view.graph && view.graph.nodes) || []).filter(n => n.kind === "agent").sort((a, b) => a.t - b.t);
+  if (ag.length > 1) {
+    let len = 0; for (let i = 1; i < ag.length; i++) len += Math.hypot(ag[i].pos[0] - ag[i-1].pos[0], ag[i].pos[1] - ag[i-1].pos[1]);
+    const mk = z => { const p = [], c = []; ag.forEach((n, i) => { p.push(n.pos[0], n.pos[1], z); const t = i / (ag.length - 1), k = 0.35 + 0.65 * t; c.push(0.16 * k + (1 - k), 0.43 * k + (1 - k), 0.9 * k + (1 - k)); });
+      const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(p), 3)); g.setAttribute("color", new THREE.BufferAttribute(new Float32Array(c), 3)); return g; };
+    if (opt("g_agents")) gGraph.add(new THREE.Line(mk(0.06), new THREE.LineBasicMaterial({ vertexColors:true })));
+    const s0 = ag[0].pos;
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.1, 0.16, 24), new THREE.MeshBasicMaterial({ color:0x2ea043, side:THREE.DoubleSide })); ring.position.set(s0[0], s0[1], 0.07); gGraph.add(ring);
+    const last = ag[ag.length - 1].pos; trajInfo = { len, last:[last[0], last[1], 0.1] };
+  }
+
+  // thumbnails (sprites facing the camera) with a state-coloured frame
+  if (opt("g_objs") && opt("g_thumbs")) {
+    const size = opt("n_thumb");
+    for (const o of view.objects) {
+      if (!o.rgbd || !objVisible(o)) continue;
+      const t = thumbFor(o); if (!t) continue;
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map:t.tex }));
+      sp.userData.keepMap = true; sp.userData.oid = o.id;
+      const [rw, rh] = t.w >= t.h ? [size, size * t.h / t.w] : [size * t.w / t.h, size];
+      sp.scale.set(rw, rh, 1);
+      sp.position.set(o.pos[0], o.pos[1], zOf("object") + 0.12 + rh / 2);
+      gGraph.add(sp);
+    }
+  }
+}
+
+// ---------------- robot, walls ----------------
+// File mode: the robot group is built once (buildRobot) and only moved here. It used to be torn down and rebuilt on every
+// pose change, which also briefly put the box/cone stand-in back instead of the LIMO + OMX URDF model.
+function drawRobot() {
+  invalidate();
+  if (!view || !view.pose) return;   // keep the robot where it was; never drop the model for a view without a pose
+  if (isHandheld() && view.cam) {   // handheld: built once, then moved and tilted toward the newest pose at display rate (stepHandheld)
+    if (!robotGrp || !robotGrp.userData.hh) buildRobot();
+    setHandheldTarget(view.cam); applyHandheld(); return;
+  }
+  if (!robotGrp) buildRobot();
+  const [x, y, yaw] = view.cam ? view.cam.pos : view.pose;
+  robotGrp.position.set(x, y, 0); robotGrp.rotation.z = view.cam && isHandheld() ? 0 : yaw;
+}
+
+let wallKey = "", lastWalls = null, wallSegKey = "", wallTextT = 0;
+async function updateWalls() {
+  if (!view || !view.pose) return;
+  const [x, y, yaw] = view.pose;
+  const key = [mapVer, x.toFixed(3), y.toFixed(3), yaw.toFixed(3)].join("|");
+  if (key === wallKey) return; wallKey = key;
+  const r = await fetch(`/api/walls?x=${x}&y=${y}&yaw=${yaw}`);
+  if (!r.ok) return;
+  showWalls(await r.json());
+}
+function showWalls(w) {
+  if (w.segments === null) w.segments = lastWalls ? lastWalls.segments : [];   // unchanged since the last event
+  else setWallTheta(w.theta);
+  lastWalls = w;
+  const [x, y, yaw] = w.pose;
+  const segKey = w.segments.length + "|" + (w.segments.length ? w.segments[0].join(",") + "|" + w.segments[w.segments.length - 1].join(",") : "");
+  if (segKey !== wallSegKey) {
+  wallSegKey = segKey;
+  disposeGroup(gWalls);
+  const p = []; for (const s of w.segments) p.push(s[0], s[1], 0.05, s[2], s[3], 0.05);
+  const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(p), 3));
+  gWalls.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color:0x00c8ff })));
+  }
+  gWalls.visible = opt("c_walls"); invalidate();
+  const rays = w.state.slice(0, 16).map(v => (v * w.max_range).toFixed(2)).join(" ");
+  const now = performance.now();
+  if (now - wallTextT > 250) {   // text is for reading: 4 Hz is plenty, and it is updated in place so a selection survives
+    wallTextT = now;
+    if (!$("w_head")) $("wstate").innerHTML = `<span id="w_head"></span><br><span class="mono">rays [m], ahead → counter-clockwise:<br><span id="w_rays"></span></span>`;
+    $("w_head").textContent = `pose (${x.toFixed(2)}, ${y.toFixed(2)}, ${yaw.toFixed(2)}) · ${w.segments.length} wall segments · vector length ${w.state.length}`;
+    $("w_rays").textContent = rays;
+  }
+}
+$("wsave").onclick = () => {
+  if (!lastWalls) return;
+  const blob = new Blob([JSON.stringify(lastWalls, null, 1)], { type:"application/json" });
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "wall_state.json"; a.click();
+};
+
+// ---------------- labels ----------------
+function ensureLabel(key, text, cls) {
+  let e = labelEls.get(key);
+  if (!e) { e = document.createElement("div"); e.className = "lbl" + (cls ? " " + cls : ""); $("labels").appendChild(e); labelEls.set(key, e); }
+  if (e.textContent !== text) { e.textContent = text; e._sz = null; }
+  return e;
+}
+function labelSize(e) { if (!e._sz) e._sz = [e.offsetWidth, e.offsetHeight]; return e._sz; }
+const _v = new THREE.Vector3();
+function updateLabels() {
+  const want = new Set();
+  if (view && opt("c_labels")) {
+    const w = host.clientWidth, h = host.clientHeight;
+    const boxes = [];   // screen rectangles of the labels placed so far (object name labels skip a spot already taken)
+    const put = (key, text, pos, cls, avoid) => {
+      _v.set(...pos).project(camera);
+      if (_v.z > 1 || Math.abs(_v.x) > 1.1 || Math.abs(_v.y) > 1.1) return;
+      const e = ensureLabel(key, text, cls);
+      const x = (_v.x + 1) / 2 * w, y = (1 - _v.y) / 2 * h; e.style.left = x + "px";
+      const hit = r => boxes.some(b => r.left < b.right + 2 && r.right > b.left - 2 && r.top < b.bottom + 1 && r.bottom > b.top - 1);
+      // label boxes from the cached size (measured once per text): no layout read per label per frame (that forced a layout each time)
+      const [lw, lh] = labelSize(e);
+      let r;
+      for (const dy of avoid ? [0, -1, 1] : [0]) {   // spot taken: try one label height above, then below
+        const ty = y + dy * lh; r = { left:x - lw / 2, right:x + lw / 2, top:ty - lh, bottom:ty };
+        if (!avoid || !hit(r)) { e.style.top = ty + "px"; break; } r = null;
+      }
+      if (!r) return;
+      boxes.push(r); want.add(key);
+    };
+    const putLayer = (key, text, pts) => {   // left of the layer's leftmost point on screen
+      let best = null;
+      for (const p of pts) { _v.set(...p).project(camera); if (_v.z > 1) continue; if (!best || _v.x < best[0]) best = [_v.x, _v.y]; }
+      if (!best || Math.abs(best[1]) > 1) return;
+      const e = ensureLabel(key, text, "layer"); want.add(key);
+      const [lw, lh] = labelSize(e), L = Math.max((best[0] + 1) / 2 * w - 14, lw + 8), T = (1 - best[1]) / 2 * h;
+      e.style.left = L + "px"; e.style.top = T + "px";
+      boxes.push({ left:L - lw, right:L, top:T - lh / 2, bottom:T + lh / 2 });
+    };
+    for (const id of new Set([selected, hoverId])) {   // hovered / selected object: one pill with the state dot
+      const o = id != null && objs.get(id); if (!o) continue;
+      put("h" + o.id, `${o.name} · ${o.state}`, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + 0.08], "obj hot");
+      const e = labelEls.get("h" + o.id); if (e) e.style.setProperty("--c", "#" + new THREE.Color(STATE_COL[o.state] ?? 0xc83cc8).getHexString());
+    }
+    for (const h of find.hits) {   // search matches: name and score
+      const o = objs.get(h.id); if (!o || o.id === selected || o.id === hoverId) continue;
+      put("f" + o.id, `${o.name} · ${Math.round(h.score * 100)}%`, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + 0.08], "obj find");
+      const e = labelEls.get("f" + o.id); if (e) e.style.setProperty("--c", "#4ade80");
+    }
+    if (opt("g_on") && opt("g_rooms")) for (const r of view.rooms || []) put("r" + r.id, (r.name || ("room " + r.id)) + (r.objects ? ` · ${r.objects.length} objects` : ""), [r.centroid[0], r.centroid[1], zOf("room") + 0.6], "room");
+    if (opt("g_on") && trajInfo && opt("g_agents")) put("traj", `${robotLabel()} ${trajInfo.len.toFixed(1)} m`, trajInfo.last, "traj");
+    if (opt("c_llabels")) {
+      const b = contentBox();
+      if (b) putLayer("L0", "3D 지도", [[b.min.x, b.min.y, 0], [b.min.x, b.max.y, 0], [b.max.x, b.min.y, 0], [b.max.x, b.max.y, 0]]);
+      if (opt("g_on")) for (const [kind, text] of [["object", "물체"], ["room", "방"]]) putLayer("L" + kind, text, graphNodes.filter(n => n.kind === kind).map(n => [n.x, n.y, n.z]));
+    }
+    const nMax = opt("n_olmax");
+    let olist = view.objects.filter(o => objVisible(o) && !o.structural && o.id !== selected && o.id !== hoverId && !find.ids.has(o.id) && (nMax <= 0 || o.state !== "gone"));
+    if (nMax > 0) olist = olist.sort((a, b) => b.extent[0] * b.extent[1] * b.extent[2] - a.extent[0] * a.extent[1] * a.extent[2]).filter((o, i, l) => l.findIndex(q => q.name === o.name) === i).slice(0, nMax);   // one label per name, the largest
+    if (opt("c_olabels")) for (const o of olist) {
+      put("o" + o.id, nMax > 0 ? o.name : `${o.name}#${o.id}`, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + 0.1], "obj", true);
+      const e = labelEls.get("o" + o.id); if (e) e.style.setProperty("--c", "#" + new THREE.Color(STATE_COL[o.state] ?? 0xc83cc8).getHexString());
+    }
+  }
+  for (const [k, e] of labelEls) if (!want.has(k)) { e.remove(); labelEls.delete(k); }
+}
+
+// ---------------- selection / panel ----------------
+function select(id) {
+  selected = id; $("s_obj").value = id == null ? "" : String(id);
+  for (const row of $("f_list").children) row.classList.toggle("on", +row.dataset.id === id);
+  drawObjects(); renderInfo(); drawHighlight();
+}
+let infoTimer = 0;
+function renderInfoSoon() { if (!infoTimer) infoTimer = setTimeout(() => { infoTimer = 0; renderInfo(); }, 250); }   // n_obs / last_seen tick: refresh the panel at 2 Hz, not per update
+let infoFor = null;   // {id, rgbd paths} the panel structure was built for
+function infoRows(o) {
+  const f = a => "(" + a.map(v => v.toFixed(3)).join(", ") + ")";
+  const room = (view.rooms || []).find(r => (r.objects || []).includes(o.id));
+  const rows = [["state", `<b>${o.state}</b>${o.structural ? " (structural)" : ""}`], ["pos", f(o.pos)], ["first_pos", f(o.first_pos)], ["n_obs", o.n_obs],
+    ["score", o.score.toFixed(3)], ["last seen", `${o.last_seen.toFixed(2)} s (now ${view.stamp.toFixed(2)})`], ["extent", f(o.extent)], ["room", room ? room.name : "-"]];
+  if (o.seg_name && o.seg_name !== o.name) rows.push(["seg name", `${o.seg_name} (look ${Math.round((o.name_p || 0) * 100)}%)`]);
+  if (o.points) rows.push(["points", (o.points.n != null ? `${o.points.n} pts, ` : "") + `voxel ${o.points.voxel} m`]);
+  return rows;
+}
+function renderInfo() {
+  const el = $("info");
+  const o = selected != null ? objs.get(selected) : null;
+  if (!o) { infoFor = null; el.className = "legend"; el.textContent = "Click a node or pick one above."; return; }
+  const rows = infoRows(o);
+  const sig = o.id + "|" + (o.rgbd ? o.rgbd.rgb + o.rgbd.depth : "") + "|" + rows.length;
+  if (infoFor !== sig) {
+    // the structure changes only when another object is selected: rebuild once, then fill the crops
+    infoFor = sig; el.className = "";
+    let h = `<b>${o.name}</b> #${o.id}<table id="info_t"></table>`;
+    if (o.rgbd) {
+      h += `<div class="crop">RGB crop${o.rgbd.mask ? " + segment" : ""}<br><canvas class="crop" id="cv_rgb"></canvas></div>`;
+      h += `<div class="crop">Depth crop (near bright)<br><canvas class="crop" id="cv_depth"></canvas><div class="stats" id="d_stats"></div></div>`;
+    }
+    el.innerHTML = h;
+    cropKey = "";
+  }
+  // values: update cells in place (no flicker, text selection survives)
+  const t = $("info_t");
+  if (t) {
+    if (t.rows.length !== rows.length) t.innerHTML = rows.map(r => `<tr><td>${r[0]}</td><td></td></tr>`).join("");
+    rows.forEach((r, i) => { const c = t.rows[i].cells[1]; if (c.innerHTML !== String(r[1])) c.innerHTML = r[1]; });
+  }
+  if (o.rgbd) renderCrops(o);
+}
+// RGB crop with the segment shown (outside dimmed, yellow outline) and the depth crop as grey (near bright), stats from the mask.
+function loadImg(url) { return new Promise(res => { const i = new Image(); i.onload = () => res(i); i.onerror = () => res(null); i.src = url; }); }
+function fitCanvas(cv, w, h) {
+  const k = Math.max(1, Math.min(8, Math.floor(300 / Math.max(w, h))));
+  if (cv.width !== w * k || cv.height !== h * k) { cv.width = w * k; cv.height = h * k; }   // resizing clears a canvas: only when the size really changed
+  return k;
+}
+let cropKey = "", cropBusy = false;
+async function renderCrops(o) {
+  const v = "?v=" + (o.rgbd.v ?? o.last_seen), key = o.id + v;
+  if (key === cropKey || cropBusy) return;   // same version already drawn (or being loaded)
+  cropBusy = true;
+  try { await renderCropsNow(o, v); cropKey = key; } finally { cropBusy = false; }
+}
+async function renderCropsNow(o, v) {
+  const [rgb, mask] = await Promise.all([loadImg("/file/" + o.rgbd.rgb + v), o.rgbd.mask ? loadImg("/file/" + o.rgbd.mask + v) : null]);
+  if (selected !== o.id) return;
+  let m = null, mw = 0, mh = 0;
+  const readMask = (w, h) => {   // mask resampled to w×h, true inside
+    const c = document.createElement("canvas"); c.width = w; c.height = h; const g = c.getContext("2d"); g.imageSmoothingEnabled = false; g.drawImage(mask, 0, 0, w, h);
+    const d = g.getImageData(0, 0, w, h).data, out = new Uint8Array(w * h); for (let i = 0; i < w * h; i++) out[i] = d[4 * i] >= 128 ? 1 : 0; return out;
+  };
+  const cv = $("cv_rgb");
+  if (rgb && cv) {
+    const w = rgb.width, h = rgb.height, k = fitCanvas(cv, w, h), g = cv.getContext("2d"); g.imageSmoothingEnabled = false;
+    g.drawImage(rgb, 0, 0, cv.width, cv.height);
+    if (mask) {
+      m = readMask(cv.width, cv.height); mw = cv.width; mh = cv.height;
+      const im = g.getImageData(0, 0, mw, mh), d = im.data;
+      for (let y = 0; y < mh; y++) for (let x = 0; x < mw; x++) {
+        const i = y * mw + x, inside = m[i];
+        if (!inside) { d[4*i] = d[4*i] * 0.45 + 30; d[4*i+1] = d[4*i+1] * 0.45 + 30; d[4*i+2] = d[4*i+2] * 0.45 + 30; continue; }
+        const edge = x === 0 || y === 0 || x === mw - 1 || y === mh - 1 || !m[i - 1] || !m[i + 1] || !m[i - mw] || !m[i + mw];
+        if (edge) { d[4*i] = 255; d[4*i+1] = 210; d[4*i+2] = 0; }
+      }
+      g.putImageData(im, 0, 0);
+    }
+  }
+  const dc = $("cv_depth");
+  if (dc) {
+    try {
+      const r = await fetch("/api/depth?path=" + encodeURIComponent(o.rgbd.depth) + "&" + v.slice(1));
+      if (!r.ok || selected !== o.id) return;
+      const w = +r.headers.get("X-W"), h = +r.headers.get("X-H"), u = new Uint16Array(await r.arrayBuffer());
+      const k = fitCanvas(dc, w, h), small = document.createElement("canvas"); small.width = w; small.height = h;
+      const mk = mask ? (() => { const c = document.createElement("canvas"); c.width = w; c.height = h; const g = c.getContext("2d"); g.imageSmoothingEnabled = false; g.drawImage(mask, 0, 0, w, h); const d = g.getImageData(0, 0, w, h).data, out = new Uint8Array(w * h); for (let i = 0; i < w * h; i++) out[i] = d[4*i] >= 128 ? 1 : 0; return out; })() : null;
+      let sel = []; for (let i = 0; i < u.length; i++) if (u[i] > 0 && (!mk || mk[i])) sel.push(u[i] * 1e-3);
+      if (!sel.length) for (let i = 0; i < u.length; i++) if (u[i] > 0) sel.push(u[i] * 1e-3);
+      const sg = small.getContext("2d"), im = sg.createImageData(w, h);
+      if (sel.length) {
+        sel.sort((a, b) => a - b);
+        const q = p => sel[Math.min(sel.length - 1, Math.floor(p * (sel.length - 1)))];
+        let lo = q(0.02), hi = q(0.98); if (hi - lo < 1e-3) { lo -= 0.05; hi += 0.05; }
+        for (let i = 0; i < u.length; i++) {
+          const dm = u[i] * 1e-3; let g = 0;
+          if (u[i] > 0) { const t = Math.max(0, Math.min(1, (dm - lo) / (hi - lo))); g = 255 - 200 * t; if (mk && !mk[i]) g *= 0.35; }
+          im.data[4*i] = im.data[4*i+1] = im.data[4*i+2] = g; im.data[4*i+3] = 255;
+        }
+        $("d_stats").textContent = `in mask: min ${sel[0].toFixed(2)} · median ${q(0.5).toFixed(2)} · max ${sel[sel.length - 1].toFixed(2)} m`;
+      }
+      sg.putImageData(im, 0, 0);
+      const g2 = dc.getContext("2d"); g2.imageSmoothingEnabled = false; g2.drawImage(small, 0, 0, dc.width, dc.height);
+    } catch (e) {}
+  }
+}
+function fillSelect() {
+  // rebuilt only when the list text changes (positions move every view; a new option list re-lays out the panel)
+  const s = $("s_obj"), cur = s.value;
+  const html = '<option value="">(none)</option>' + [...objs.values()].sort((a, b) => a.id - b.id).map(o => `<option value="${o.id}">${o.name}#${o.id}</option>`).join("");
+  if (html === s._html) return;
+  s._html = html; s.innerHTML = html;
+  s.value = cur;
+}
+$("s_obj").onchange = e => select(e.target.value === "" ? null : +e.target.value);
+
+// picking: graph node within px pixels, else the nearest object box along the ray (structural objects such as walls only via nodes)
+function pickAt(mx, my, px) {
+  const rc = renderer.domElement.getBoundingClientRect();
+  let best = null, bd = px;
+  for (const n of graphNodes) {
+    if (n.oid == null) continue;
+    _v.set(n.x, n.y, n.z).project(camera); if (_v.z > 1) continue;
+    const d = Math.hypot((_v.x + 1) / 2 * rc.width - mx, (1 - _v.y) / 2 * rc.height - my);
+    if (d < bd) { bd = d; best = n.oid; }
+  }
+  if (best != null) return best;
+  const ray = new THREE.Raycaster(); ray.setFromCamera(new THREE.Vector2(mx / rc.width * 2 - 1, -(my / rc.height) * 2 + 1), camera);
+  let bt = Infinity;
+  for (const o of objs.values()) {
+    if (!objVisible(o) || o.structural) continue;
+    const pad = 0.03, hb = o.extent.map(v => v / 2 + pad);
+    const box = new THREE.Box3(new THREE.Vector3(o.pos[0] - hb[0], o.pos[1] - hb[1], o.pos[2] - hb[2]), new THREE.Vector3(o.pos[0] + hb[0], o.pos[1] + hb[1], o.pos[2] + hb[2]));
+    const hit = ray.ray.intersectBox(box, new THREE.Vector3());
+    if (hit) { const t = hit.distanceTo(ray.ray.origin) + Math.max(...o.extent) * 0.5; if (t < bt) { bt = t; best = o.id; } }   // smaller objects win when nested
+  }
+  return best;
+}
+// hover / selection highlight: soft rounded box outline in the accent colour (one line object, rebuilt only when the target changes)
+let hoverId = null;
+const gHi = new THREE.Group(); scene.add(gHi);
+let hiKey = "";
+function drawHighlight() {
+  const key = hoverId + "|" + selected + "|" + find.key; if (key === hiKey) return; hiKey = key;
+  disposeGroup(gHi);
+  const marks = find.hits.filter(h => h.id !== selected && h.id !== hoverId).map(h => [h.id, 0x4ade80, 0.35 + 0.6 * h.score]);   // search matches: green, stronger with the score
+  for (const [id, col, op] of [...marks, [selected, 0xffd166, 0.95], [hoverId !== selected ? hoverId : null, 0x6aa8ff, 0.85]]) {
+    const o = id != null && objs.get(id); if (!o) continue;
+    const b = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(...o.extent.map(v => Math.max(v, 0.05) + 0.04))), new THREE.LineBasicMaterial({ color:col, transparent:true, opacity:op, depthTest:false, fog:false }));
+    b.position.set(...o.pos); b.renderOrder = 10; gHi.add(b);
+  }
+  invalidate();
+}
+// ---------------- search ----------------
+// The box asks /api/search (text → class names and object pictures, see sgview search.rs); matches get a green outline and a label on the map.
+function flyTo(o) {   // keep the compass direction, look down from at least 40°, stay far enough to see what stands around the object
+  const dir = camera.position.clone().sub(controls.target).normalize(), d = Math.max(2.5, Math.max(...o.extent) * 5);
+  if (dir.z < 0.64) { const h = Math.hypot(dir.x, dir.y) || 1; dir.set(dir.x / h * 0.77, dir.y / h * 0.77, 0.64); }
+  const target = new THREE.Vector3(...o.pos);
+  autoFit = false; camGoal = { pos:target.clone().addScaledVector(dir, d), target }; invalidate();
+}
+function findShow(r) {
+  find.hits = r.results.filter(h => objs.has(h.id)); find.ids = new Set(find.hits.map(h => h.id));
+  find.key = find.hits.map(h => h.id + ":" + h.score).join(",");
+  const esc = t => String(t).replace(/[&<>"]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c]));
+  const read = (r.names || []).map(n => esc(n.name)).join(", ");
+  $("f_note").innerHTML = !r.semantic ? "No text model loaded: matching the letters of the stored names only."
+    : find.hits.length ? `${find.hits.length} match${find.hits.length > 1 ? "es" : ""}${read ? " · read as <b>" + read + "</b>" : " · matched by look"}`
+    : `Nothing in the memory matches${read ? " (read as <b>" + read + "</b>)" : ""}.`;
+  $("f_list").innerHTML = find.hits.map(h => { const o = objs.get(h.id), img = o.rgbd && o.rgbd.rgb ? `<img src="/file/${o.rgbd.rgb}?v=${o.rgbd.v ?? o.last_seen}" alt="">` : "<img alt=''>";
+    return `<div class="hit${h.id === selected ? " on" : ""}" data-id="${h.id}">${img}<div class="nm"><b>${esc(o.name)}</b> <span>#${h.id} · ${esc(o.state)}</span><div class="bar"><i style="width:${Math.round(h.score * 100)}%"></i></div></div>` +
+      `<span class="by" title="name: the query means this class name (${h.p_name}) · look: the query describes this object's picture (${h.p_look})">${h.by}</span><span class="pc">${Math.round(h.score * 100)}%</span></div>`; }).join("");
+  $("f_out").style.display = "block";
+  drawHighlight(); invalidate();
+}
+function findClear(keepText) {
+  find.q = ""; find.hits = []; find.ids = new Set(); find.key = ""; find.seq++;
+  if (!keepText) $("f_q").value = "";
+  $("f_out").style.display = "none"; $("f_x").style.display = $("f_q").value ? "block" : "none";
+  drawHighlight(); invalidate();
+}
+async function findRun() {
+  const q = $("f_q").value.trim(); $("f_x").style.display = $("f_q").value ? "block" : "none";
+  if (!q) { findClear(true); return null; }
+  const seq = ++find.seq; find.q = q; find.last = performance.now();
+  try {
+    const r = await (await fetch("/api/search?q=" + encodeURIComponent(q))).json();
+    if (seq !== find.seq) return null;   // a newer query is on its way
+    findShow(r); return r;
+  } catch (e) { if (seq === find.seq) { $("f_note").textContent = "search failed: " + e.message; $("f_list").innerHTML = ""; $("f_out").style.display = "block"; } return null; }
+}
+$("f_q").addEventListener("input", () => { clearTimeout(find.timer); find.timer = setTimeout(findRun, 180); });
+$("f_q").addEventListener("keydown", async e => {
+  if (e.key === "Escape") { findClear(); $("f_q").blur(); }
+  if (e.key === "Enter") { clearTimeout(find.timer); await findRun(); const h = find.hits[0]; if (h) { select(h.id); flyTo(objs.get(h.id)); } }   // Enter: go to the best match
+});
+$("f_x").onclick = () => { findClear(); $("f_q").focus(); };
+$("f_list").addEventListener("click", e => { const row = e.target.closest(".hit"); if (!row) return; const o = objs.get(+row.dataset.id); if (o) { select(o.id); flyTo(o); } });
+function findRefresh() { if (find.q && performance.now() - find.last > 2000) findRun(); }   // the memory changed: ask again, at most every 2 s
+let down = null;
+renderer.domElement.addEventListener("pointerdown", e => { down = [e.clientX, e.clientY]; });
+renderer.domElement.addEventListener("pointerup", e => {
+  if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) { down = null; return; }
+  down = null;
+  const rc = renderer.domElement.getBoundingClientRect();
+  const best = pickAt(e.clientX - rc.left, e.clientY - rc.top, 12);
+  select(best);   // empty space clears the selection
+});
+// hover: pill label at the object + outline, pointer cursor
+let hoverT = 0;
+renderer.domElement.addEventListener("pointermove", e => {
+  if (e.buttons) { if (hoverId != null) { hoverId = null; drawHighlight(); } return; }
+  const now = performance.now(); if (now - hoverT < 40) return; hoverT = now;
+  const rc = renderer.domElement.getBoundingClientRect();
+  const best = pickAt(e.clientX - rc.left, e.clientY - rc.top, 10);
+  renderer.domElement.style.cursor = best == null ? "" : "pointer";
+  if (best !== hoverId) { hoverId = best; drawHighlight(); }
+});
+renderer.domElement.addEventListener("pointerleave", () => { if (hoverId != null) { hoverId = null; drawHighlight(); } });
+
+// toolbar: top view / fit
+// Content box: the point map when there is one, else the occupancy grid.
+function contentBox() {
+  const b = new THREE.Box3();
+  if (oct.box && opt("c_scene")) b.union(oct.box);
+  // the occupancy grid covers the whole map at once (the point map arrives node by node after a rebuild): fit to both
+  if (view && view.grid) {
+    const g = view.grid; b.union(new THREE.Box3(new THREE.Vector3(g.origin[0], g.origin[1], 0), new THREE.Vector3(g.origin[0] + g.width * g.resolution, g.origin[1] + g.height * g.resolution, 2)));
+  }
+  // PAM: 팔 책상(지도 없음) — 팔이 닿는 책상 범위에 맞춤
+  if (b.isEmpty() && view && view.robot === "so101") b.set(new THREE.Vector3(-0.12, -0.32, -0.015), new THREE.Vector3(0.48, 0.32, 0.25));
+  return b.isEmpty() ? null : b;
+}
+// floor pad, fog and grid follow the content size
+function stageFor(b) {
+  const c = b.getCenter(new THREE.Vector3()), s = b.getSize(new THREE.Vector3()), R = Math.max(s.x, s.y, 2);
+  floorPad.visible = true; floorPad.position.set(c.x, c.y, Math.min(b.min.z, 0) - 0.03); grid.position.z = Math.min(b.min.z, 0) - 0.05; floorPad.scale.set(s.x * 1.7 + 1, s.y * 1.7 + 1, 1);
+
+}
+// 3/4 view from above (azimuth from the -x/-y corner, ~38° down), distance chosen so the box fills the view
+function fitView(top, instant = true) {
+  const b = contentBox(); if (!b) return;
+  stageFor(b);
+  const c = b.getCenter(new THREE.Vector3()), s = b.getSize(new THREE.Vector3());
+  const r = 0.5 * (top ? Math.hypot(s.x, s.y) : Math.hypot(s.x, s.y, s.z * 0.6)), fov = camera.fov * Math.PI / 180, fit = r / Math.sin(Math.min(fov, fov * camera.aspect) / 2) * 0.66;
+  const tgt = new THREE.Vector3(c.x, c.y, top ? b.min.z : b.min.z + s.z * 0.3);
+  const az = -2.25, el = top ? 1.5697 : 0.66;
+  const pos = new THREE.Vector3(tgt.x + fit * Math.cos(el) * Math.cos(az), tgt.y + fit * Math.cos(el) * Math.sin(az), tgt.z + fit * Math.sin(el));
+  if (instant) { controls.target.copy(tgt); camera.position.copy(pos); controls.update(); camGoal = null; } else camGoal = { pos, target:tgt };
+  if (!top) camFromQuery();
+  invalidate();
+}
+let userMoved = false;
+function setDemo(on) { controls.autoRotate = on; $("b_demo").classList.toggle("on", on); invalidate(); }
+function togglePanel(on) { document.body.classList.toggle("panel-open", on); $("b_panel").classList.toggle("on", document.body.classList.contains("panel-open")); }
+$("b_demo").onclick = () => setDemo(!controls.autoRotate);
+$("b_level").onclick = () => { const b = $("b_level"); b.disabled = true; fetch("/api/level").finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
+$("b_reset").onclick = () => { const b = $("b_reset"); b.disabled = true; fetch("/api/reset").finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
+$("b_panel").onclick = () => togglePanel();
+$("b_q").onclick = () => { quality = quality === "high" ? "low" : "high"; applyQuality(); };
+if (QS.get("ui") === "0") document.body.classList.add("ui-off");
+if (QS.get("panel") === "1") togglePanel(true);
+if (QS.get("demo") === "1") setTimeout(() => setDemo(true), 0);
+// ?cam=ex,ey,ez,tx,ty,tz: start camera (eye, target), for tests and demos
+function camFromQuery() {
+  const q = new URLSearchParams(location.search).get("cam"); if (!q) return false;
+  const v = q.split(",").map(Number); if (v.length !== 6 || v.some(isNaN)) return false;
+  camera.position.set(v[0], v[1], v[2]); controls.target.set(v[3], v[4], v[5]); controls.update(); invalidate(); return true;
+}
+$("b_top").onclick = () => { autoFit = false; fitView(true, false); }; $("b_fit").onclick = () => { autoFit = true; if (LIVE && liveGrid && !oct.box) fitViewTo(liveGrid); else fitView(false, false); };
+addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === "t") fitView(true, false); if (k === "f") fitView(false, false);
+  if (k === "r") setDemo(!controls.autoRotate);
+  if (k === "g") togglePanel();
+  if (k === "h") document.body.classList.toggle("ui-off");
+  if (k === "escape") select(null);
+  if (k === "/") { e.preventDefault(); $("f_q").focus(); $("f_q").select(); }
+});
+
+// floor: fine grid that fades into the fog + a soft dark pad under the map (contact shadow), both well below the map's contrast
+const grid = new THREE.GridHelper(80, 160, 0x323b52, 0x232a3a); grid.rotation.x = Math.PI / 2; grid.position.z = -0.02;
+grid.material.transparent = true; grid.material.opacity = 0.45; grid.material.depthWrite = false; scene.add(grid);
+scene.fog = new THREE.Fog(0x141924, 10, 45);   // built-in materials (grid, lines, robot)
+const floorPad = (() => {
+  const c = document.createElement("canvas"); c.width = c.height = 256; const g = c.getContext("2d");
+  const r = g.createRadialGradient(128, 128, 10, 128, 128, 128); r.addColorStop(0, "rgba(0,0,0,0.55)"); r.addColorStop(0.55, "rgba(0,0,0,0.32)"); r.addColorStop(1, "rgba(0,0,0,0)");
+  g.fillStyle = r; g.fillRect(0, 0, 256, 256);
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map:new THREE.CanvasTexture(c), transparent:true, depthWrite:false, fog:false }));
+  m.position.z = -0.015; m.visible = false; m.renderOrder = -1; scene.add(m); return m;
+})();
+// the map has no fixed size, so the grid follows the view (snapped to 1 m: lines do not swim) instead of sitting on a fixed square
+function snapGrid() { const x = Math.round(controls.target.x), y = Math.round(controls.target.y); if (x !== grid.position.x || y !== grid.position.y) { grid.position.x = x; grid.position.y = y; } }
+controls.addEventListener("change", snapGrid);
+
+// ---------------- polling ----------------
+function status() {
+  if (!view || !view.graph) return;
+  const c = k => (view.graph.nodes || []).filter(n => n.kind === k).length;
+  const rn = (view.rooms || []).map(r => r.name).filter(Boolean);
+  $("subtitle").textContent = `${rn.length ? rn.join(" · ") + " · " : ""}${view.objects.filter(o => !o.structural && o.state !== "gone").length} objects remembered`;
+  $("status").textContent = `stamp ${view.stamp.toFixed(1)} s · objects ${view.objects.length} · rooms ${(view.rooms || []).length} · trajectory ${c("agent")} poses`;
+}
+// Redraw only the parts of a new summary (view.json content) that changed: string compare is far cheaper than rebuilding geometry.
+let viewSeen = false;
+let pointsAuto = true;   // the user has not touched 'Segment points' yet
+function applyView(v) {
+  const first = !view;
+  view = v;
+  // with a point map the objects are already in it (shape and colour): their own point clouds only speckle it, so start them off.
+  // Clicking an object still highlights its points.
+  if (pointsAuto && view.scene_points && view.scene_points.octree && $("c_points").checked) { pointsAuto = false; $("c_points").checked = false; }
+  objs.clear(); for (const o of view.objects) objs.set(o.id, o);
+  if (selected != null && !objs.has(selected)) selected = null;
+  // geometry-relevant signature only: n_obs / last_seen / score change every keyframe and must not rebuild anything
+  let sObj = ""; for (const o of view.objects) sObj += o.id + "|" + o.state + "|" + o.pos[0] + "," + o.pos[1] + "," + o.pos[2] + "|" + o.extent[0] + "," + o.extent[1] + "," + o.extent[2] + "|" + (o.points ? o.points.stamp : "") + "|" + (o.rgbd ? 1 : 0) + "|" + (o.room ?? "") + ";";
+  if (view.scene_points) sObj += "scene|" + (view.scene_points.octree ? "o" + view.scene_points.octree.run + ":" + view.scene_points.octree.ver : (view.scene_points.chunks ?? view.scene_points.stamp)) + "|" + view.scene_points.run + "|" + (view.scene_points.surface ? view.scene_points.surface.regions.map(r => r[3] * 1000 + (r[4] || 0)).reduce((a, b) => a + b, 0) : "");
+  // graph: edges compared as text; the trajectory (grows every keyframe in a live run) only by its length, redrawn at most once a second
+  const sGraph = JSON.stringify(view.graph.edges || []), sRooms = JSON.stringify(view.rooms), sGrid = JSON.stringify(view.grid);
+  const nTraj = (view.graph.nodes || []).length, nowT = performance.now();
+  const trajDue = nTraj !== prev.nTraj && nowT - (prev.trajT || 0) > 1000;
+  const objChanged = sObj !== prev.obj, graphChanged = objChanged || trajDue || sGraph !== prev.graph || sRooms !== prev.rooms || sGrid !== prev.grid;
+  if (graphChanged) { prev.nTraj = nTraj; prev.trajT = nowT; }
+  if (objChanged) { fillSelect(); drawObjects(); findRefresh(); }
+  if (graphChanged) drawGraph();
+  if (!objChanged && selected != null) renderInfoSoon();
+  if (!LIVE) { const sPose = JSON.stringify(view.pose); if (sPose !== prev.pose) drawRobot(); prev.pose = sPose; }
+  status(); if (objChanged) renderInfo();
+  Object.assign(prev, { obj:sObj, graph:sGraph, rooms:sRooms, grid:sGrid });
+  // the pipeline re-stacked the map (leveling correction, loop closure): new run → refit once if the user has not moved the camera
+  const run = view.scene_points && view.scene_points.run;
+  if (viewSeen && run !== prev.run && !userMoved) setTimeout(() => fitView(QS.get("top") === "1", false), 1500);   // after the new map's first nodes arrive
+  prev.run = run;
+  if (!viewSeen) { viewSeen = true; fitView(QS.get("top") === "1");   // ?top=1: start in the Top view
+    const qs = QS.get("sel"); if (qs && objs.has(+qs)) select(+qs); }   // ?sel=<id>: open with an object selected (demos, screenshots)
+}
+
+// Memory folder (not --ingest): the server watches view.json / pose.json and pushes over /stream (SSE) — `vv` = new view.json
+// version (fetched once), `fpose` = the fast camera pose. An idle viewer sends no requests. If the event stream is down, a slow
+// poll (every 2 s) keeps the page current until it reconnects.
+let viewBusy = false, viewAgain = false;
+let trajLog = null;   // {id, nodes}: trajectory points held here, the server sends only the appended ones
+async function fetchView() {
+  if (viewBusy) { viewAgain = true; return; }
+  viewBusy = true;
+  try {
+    const t0 = performance.now();
+    // trajectory: send what we have (log id + count) so the server sends only the appended points
+    const r = await fetch("/api/view?v=" + encodeURIComponent(viewVer) + (trajLog ? `&tr=${trajLog.id}&tf=${trajLog.nodes.length}` : ""));
+    const txt = await r.text(), j = JSON.parse(txt);
+    met.kb += txt.length / 1024;
+    if (j.view) {
+      const g = j.view.graph || (j.view.graph = {});
+      if (j.traj && j.traj.from > 0 && trajLog && trajLog.id === j.traj.id) { trajLog.nodes.push(...(g.nodes || [])); g.nodes = trajLog.nodes; }
+      trajLog = j.traj ? { id: j.traj.id, nodes: (g.nodes || []).slice() } : null;
+      if (trajLog) g.nodes = trajLog.nodes.slice();
+      const first = !view;
+      viewVer = j.v;
+      if (first || j.map_v !== mapVer) { mapVer = j.map_v; view = j.view; await loadMap(); }
+      const t1 = performance.now(); met.fms += t1 - t0; met.nv++;
+      if (j.view.wall) viewWall = j.view.wall;   // ?metrics=1: 지도 판을 낸 장면 → 화면
+      applyView(j.view);
+      if (latestPose && latestPose.t >= (view.stamp ?? 0)) { view.cam = latestPose.cam; view.pose = latestPose.pose; drawRobot(); }   // keep the newer fast pose
+      updateWalls();
+      met.ams += performance.now() - t1;
+    }
+  } catch (e) {}
+  viewBusy = false;
+  if (viewAgain) { viewAgain = false; fetchView(); }
+}
+
+// fast camera pose (pose.json, a few hundred bytes, written every keyframe): the handheld camera moves without waiting for view.json
+let latestPose = null;
+// ?metrics=1: 2 초마다 그린 프레임 수 · 위치(pose.json wall) → 화면 지연을 서버 로그로(/api/metric)
+let poseWall = 0, viewWall = 0;
+const met = { frames: 0, lat: [], vlat: [], t0: performance.now(), rms: 0, fms: 0, ams: 0, nv: 0, kb: 0, gap: 0, lastRaf: 0, lastChange: -1e9, lt: 0, ltMax: 0 };
+// freezes: longest gap between animation frames while the scene is changing (data applied within the last second), and main-thread
+// long tasks (> 50 ms, count and longest)
+// ?metrics=1: run boundaries (a new trajectory / octree run) with the page's JS heap; the server adds the board's MemAvailable
+function metEvent(what) { if (QS.get("metrics") === "1") fetch(`/api/metric?event=${encodeURIComponent(what)}&jsmb=${performance.memory ? (performance.memory.usedJSHeapSize / 1048576).toFixed(0) : "-"}`).catch(() => {}); }
+try { new PerformanceObserver(l => { for (const e of l.getEntries()) { met.lt++; met.ltMax = Math.max(met.ltMax, e.duration); } }).observe({ entryTypes:["longtask"] }); } catch (e) {}
+if (QS.get("metrics") === "1") setInterval(() => {
+  const dt = (performance.now() - met.t0) / 1000, qq = (a, p) => { a.sort((x, y) => x - y); return a.length ? a[Math.min(a.length - 1, Math.floor(a.length * p))].toFixed(0) : "-"; };
+  fetch(`/api/metric?fps=${(met.frames / dt).toFixed(1)}&lat50=${qq(met.lat, 0.5)}&lat95=${qq(met.lat, 0.95)}&n=${met.lat.length}&vlat50=${qq(met.vlat, 0.5)}&vlat95=${qq(met.vlat, 0.95)}&vn=${met.vlat.length}&rms=${(met.rms / Math.max(met.frames, 1)).toFixed(1)}&fms=${(met.fms / Math.max(met.nv, 1)).toFixed(1)}&ams=${(met.ams / Math.max(met.nv, 1)).toFixed(1)}&nv=${met.nv}&kb=${met.kb.toFixed(0)}&gap=${met.gap.toFixed(0)}&lt=${met.lt}&ltmax=${met.ltMax.toFixed(0)}&jsmb=${performance.memory ? (performance.memory.usedJSHeapSize / 1048576).toFixed(0) : "-"}`).catch(() => {});
+  met.frames = 0; met.lat = []; met.vlat = []; met.rms = met.fms = met.ams = met.nv = met.kb = met.gap = met.lt = met.ltMax = 0; met.t0 = performance.now();
+}, 2000);
+function onFilePose(j) {
+  if (!view || LIVE || !j.cam) return;
+  if (j.wall) poseWall = j.wall;   // ?metrics=1: 손카메라 위치 → 화면 시간(같은 보드 시계)
+  if (!latestPose || j.t > latestPose.t || j.t < latestPose.t - 5) { latestPose = j; hhLost = j.ok === false; view.cam = j.cam; view.pose = j.pose; drawRobot(); invalidate(); }
+}
+function startFileEvents() {
+  let up = false;
+  // ?poll=1: no event stream (headless screenshot tools wait for open connections and would never finish)
+  const es = QS.get("poll") === "1" ? { addEventListener() {} } : new EventSource("/stream");
+  es.onopen = () => { up = true; };
+  es.onerror = () => { up = false; };   // EventSource reconnects by itself; the slow poll covers the gap
+  es.addEventListener("vv", e => { up = true; if (JSON.parse(e.data) !== viewVer) fetchView(); });
+  es.addEventListener("fpose", e => { up = true; try { onFilePose(JSON.parse(e.data)); } catch (err) {} });
+  fetchView();
+  (async function slow() {
+    if (!up && !document.hidden) {
+      fetchView();
+      try { const r = await fetch("/file/pose.json?t=" + Date.now()); if (r.ok) onFilePose(await r.json()); } catch (e) {}
+    }
+    setTimeout(slow, 2000);
+  })();
+}
+
+// ---------------- binary delta stream (/bstream) ----------------
+// The server remembers what this page has and sends only what is new (see viewer/sgview/src/delta.rs): changed view keys, changed
+// or new objects (+ the id order), appended trajectory points, changed 32-cell map tiles, octree nodes that grew, the camera pose.
+// A worker reads the stream, decodes each frame (JSON parse, map tiles → RGBA in texture row order, typed arrays) and transfers the
+// buffers; the main thread only applies them. The connection is retried every second; a new connection starts from nothing (full state).
+const DELTA_SRC = `
+const dec = new TextDecoder();
+onmessage = e => run(e.data.url);
+async function run(url) {
+  for (;;) {
+    try {
+      const r = await fetch(url, { cache:"no-store" });
+      postMessage({ open:true });
+      const rd = r.body.getReader();
+      let buf = new Uint8Array(1 << 16), n = 0;
+      for (;;) {
+        const { value, done } = await rd.read();
+        if (done) break;
+        if (n + value.length > buf.length) { const b = new Uint8Array(Math.max(buf.length * 2, n + value.length)); b.set(buf.subarray(0, n)); buf = b; }
+        buf.set(value, n); n += value.length;
+        let o = 0;
+        while (n - o >= 4) {
+          const len = buf[o] | buf[o + 1] << 8 | buf[o + 2] << 16 | buf[o + 3] << 24;
+          if (n - o - 4 < len) break;
+          if (len > 0) frame(buf.slice(o + 4, o + 4 + len));
+          o += 4 + len;
+        }
+        if (o) { buf.copyWithin(0, o, n); n -= o; }
+      }
+    } catch (e) {}
+    postMessage({ open:false });
+    await new Promise(r => setTimeout(r, 1000));
+  }
+}
+function frame(u8) {
+  const t = performance.timeOrigin + performance.now(), dv = new DataView(u8.buffer), out = { t, bytes:u8.length }, tr = [];
+  const str16 = o => [dec.decode(u8.subarray(o + 2, o + 2 + dv.getUint16(o, true))), o + 2 + dv.getUint16(o, true)];
+  for (let o = 0; o + 5 <= u8.length;) {
+    const tag = u8[o], len = dv.getUint32(o + 1, true), a = o + 5, e = a + len; o = e;
+    if (tag === 1) { const [v, b] = str16(a); out.ver = v; out.wall = dv.getFloat64(b, true); }
+    else if (tag === 2) out.head = JSON.parse(dec.decode(u8.subarray(a, e)));
+    else if (tag === 3) {
+      const no = dv.getUint32(a, true), order = new Uint32Array(no); let p = a + 4;
+      for (let i = 0; i < no; i++, p += 4) order[i] = dv.getUint32(p, true);
+      const ns = dv.getUint32(p, true), set = []; p += 4;
+      for (let i = 0; i < ns; i++) { const l = dv.getUint32(p, true); set.push(JSON.parse(dec.decode(u8.subarray(p + 4, p + 4 + l)))); p += 4 + l; }
+      out.objs = { order, set }; tr.push(order.buffer);
+    } else if (tag === 4) {
+      const id = dv.getFloat64(a, true), from = dv.getUint32(a + 8, true), k = dv.getUint32(a + 12, true);
+      const data = new Float64Array(u8.buffer.slice(a + 16, a + 16 + k * 32));
+      out.traj = { id, from, data }; tr.push(data.buffer);
+    } else if (tag === 5) {
+      let [ver, p] = str16(a); const w = dv.getUint32(p, true), h = dv.getUint32(p + 4, true), full = u8[p + 8] === 1, k = dv.getUint32(p + 9, true), tiles = []; p += 13;
+      for (let i = 0; i < k; i++) {
+        const x0 = dv.getUint32(p, true), y0 = dv.getUint32(p + 4, true), tw = dv.getUint32(p + 8, true), th = dv.getUint32(p + 12, true); p += 16;
+        // PGM rows (row 0 = max y) → texture rows (row 0 = min y); 205 = unknown: transparent
+        const rgba = new Uint8Array(tw * th * 4);
+        for (let r = 0; r < th; r++) {
+          const src = p + (th - 1 - r) * tw, dst = r * tw * 4;
+          for (let x = 0; x < tw; x++) { const v = u8[src + x], q = dst + 4 * x; rgba[q] = rgba[q + 1] = rgba[q + 2] = v; rgba[q + 3] = v === 205 ? 0 : 255; }
+        }
+        p += tw * th;
+        tiles.push({ x:x0, y:h - y0 - th, w:tw, h:th, rgba }); tr.push(rgba.buffer);
+      }
+      out.map = { ver, w, h, full, tiles };
+    } else if (tag === 6) {
+      const run = dv.getFloat64(a, true), reset = u8[a + 8] === 1, k = dv.getUint32(a + 9, true), list = new Int32Array(k * 6); let p = a + 13;
+      for (let i = 0; i < k; i++, p += 21) { list[6 * i] = u8[p]; list[6 * i + 1] = dv.getInt32(p + 1, true); list[6 * i + 2] = dv.getInt32(p + 5, true); list[6 * i + 3] = dv.getInt32(p + 9, true); list[6 * i + 4] = dv.getUint32(p + 13, true); list[6 * i + 5] = dv.getUint32(p + 17, true); }
+      out.oct = { run, reset, list, n:k }; tr.push(list.buffer);
+    } else if (tag === 7) out.pose = JSON.parse(dec.decode(u8.subarray(a, e)));
+  }
+  postMessage(out, tr);
+}`;
+const dlt = { head:null, objs:new Map(), order:[], traj:{ id:-1, nodes:[] }, on:false, mapWait:null, octWait:[] };
+let DELTA = false;
+function startDelta() {
+  DELTA = true;
+  const w = new Worker(URL.createObjectURL(new Blob([DELTA_SRC], { type:"text/javascript" })));
+  w.onmessage = e => { const m = e.data; if ("open" in m) { dlt.on = m.open; return; } try { applyDelta(m); } catch (err) { console.error(err); } };
+  w.postMessage({ url:new URL("/bstream", location.href).href });
+}
+// occupancy map: tiles copied into the page's RGBA (the aligned redraw reads it) and uploaded as sub-rectangles
+function applyMapDelta(d) {
+  const g = view && view.grid; if (!g) return;
+  const key = [d.w, d.h, g.origin[0], g.origin[1], g.resolution].join("|"), res = g.resolution;
+  let whole = false;
+  if (!mapState || mapState.w !== d.w || mapState.h !== d.h || d.full) {
+    if (mapState) { mapState.tex.dispose(); mapState.mesh.geometry.dispose(); mapState.mesh.material.dispose(); gMap.remove(mapState.mesh); }
+    const rgba = new Uint8Array(d.w * d.h * 4), tex = new THREE.DataTexture(rgba, d.w, d.h, THREE.RGBAFormat);
+    tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.NearestFilter;
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(d.w * res, d.h * res), new THREE.MeshBasicMaterial({ map:tex, side:THREE.DoubleSide, alphaTest:0.5 }));
+    gMap.add(mesh);
+    mapState = { w:d.w, h:d.h, rgba, tex, mesh, ver:d.ver, key:"", res, ox:g.origin[0], oy:g.origin[1] };
+    whole = true;
+  }
+  if (mapState.key !== key) {   // the grid moved (same size): place the plane again, pixels follow in the tiles
+    mapState.mesh.position.set(g.origin[0] + d.w * res / 2, g.origin[1] + d.h * res / 2, 0);
+    if (mapState.res !== res) { mapState.mesh.geometry.dispose(); mapState.mesh.geometry = new THREE.PlaneGeometry(d.w * res, d.h * res); }
+    Object.assign(mapState, { key, res, ox:g.origin[0], oy:g.origin[1] });
+  }
+  const { rgba, w } = mapState, gl = renderer.getContext();
+  for (const t of d.tiles) {
+    for (let r = 0; r < t.h; r++) rgba.set(t.rgba.subarray(r * t.w * 4, (r + 1) * t.w * 4), ((t.y + r) * w + t.x) * 4);
+    if (!whole && !texSub(mapState.tex, t.x, t.y, t.w, t.h, gl.UNSIGNED_BYTE, t.rgba)) whole = true;
+  }
+  if (whole) mapState.tex.needsUpdate = true;
+  mapState.ver = d.ver;
+  if (alignTheta !== 0 || alignState) queueAligned();
+  gMap.visible = opt("c_map"); invalidate();
+}
+function applyDelta(m) {
+  if (m.pose) onFilePose(m.pose);   // the camera first: it does not wait for the view / map work below
+  if (!m.ver && !m.head && !m.objs && !m.traj && !m.map && !m.oct) { invalidate(); return; }
+  const t0 = performance.now();
+  met.kb += m.bytes / 1024; met.lastChange = t0;
+  if (m.head) { const h = Object.assign({}, dlt.head || {}, m.head); for (const k of m.head.__del || []) delete h[k]; delete h.__del; dlt.head = h; }
+  if (m.objs) {
+    const keep = new Set(m.objs.order);
+    for (const id of dlt.objs.keys()) if (!keep.has(id)) dlt.objs.delete(id);
+    for (const o of m.objs.set) dlt.objs.set(o.id, o);
+    dlt.order = m.objs.order;
+  }
+  if (m.traj) {
+    const tj = m.traj, a = tj.data;
+    if (tj.from === 0 || tj.id !== dlt.traj.id || tj.from !== dlt.traj.nodes.length) { if (dlt.traj.nodes.length) metEvent("new trajectory"); dlt.traj = { id:tj.id, nodes:[] }; }
+    const nodes = dlt.traj.nodes, base = nodes.length;
+    for (let i = 0; i < a.length / 4; i++) nodes.push({ id:"A" + (base + i), kind:"agent", pos:[a[4 * i + 1], a[4 * i + 2], a[4 * i + 3]], t:a[4 * i] });
+  }
+  const changed = (m.ver || m.head || m.objs || m.traj) && dlt.head;
+  if (changed) {
+    const v = Object.assign({}, dlt.head);
+    v.objects = []; for (const id of dlt.order) { const o = dlt.objs.get(id); if (o) v.objects.push(o); }
+    v.graph = { edges:(dlt.head.graph && dlt.head.graph.edges) || [], nodes:dlt.traj.nodes };
+    view = v;
+  }
+  // map tiles / octree nodes that came before the view keys they need (grid origin, octree meta) wait for them
+  if (m.map) { const w = dlt.mapWait; dlt.mapWait = w && !m.map.full && w.w === m.map.w && w.h === m.map.h ? Object.assign({}, m.map, { full:w.full, tiles:w.tiles.concat(m.map.tiles) }) : m.map; }
+  if (dlt.mapWait && view && view.grid) { const w = dlt.mapWait; dlt.mapWait = null; applyMapDelta(w); }
+  if (changed) {
+    if (m.ver) viewVer = m.ver;
+    if (m.wall) viewWall = m.wall;   // ?metrics=1: 지도 판을 낸 장면 → 화면
+    applyView(view);
+    if (latestPose && latestPose.t >= (view.stamp ?? 0)) { view.cam = latestPose.cam; view.pose = latestPose.pose; drawRobot(); }   // keep the newer fast pose
+    updateWalls();
+    bootDone("first");
+  }
+  if (m.oct) dlt.octWait.push(m.oct);
+  if (dlt.octWait.length) {
+    const o = view && view.scene_points && view.scene_points.octree;
+    dlt.octWait = dlt.octWait.filter(q => {
+      if (!o || o.run !== q.run) return o == null || q.run > o.run;   // an older run is dropped, a newer one waits for its keys
+      octIndex(q.run, { vox:o.voxel, g:o.g, depth:o.depth, dir:o.dir }, q.list, q.n); return false;
+    });
+  }
+  if (m.ver) { met.fms += Math.max(0, performance.timeOrigin + t0 - m.t); met.ams += performance.now() - t0; met.nv++; }
+  invalidate();
+}
+
+// ---------------- live metrics: what each stage costs in this page ----------------
+let jointsCur = null, jointsT = 0;   // robot joint / state vector, order defined by the robot URDF (the model is added later)
+const perf = { n:{ pose:0, map:0, view:0, walls:0, joints:0 }, ms:{ pose:0, map:0, view:0, walls:0, joints:0 }, frames:0, renderMs:0, t0:performance.now() };
+function timed(name, fn) { const t = performance.now(); fn(); perf.ms[name] += performance.now() - t; perf.n[name]++; }
+setInterval(() => {
+  if (!LIVE) return;
+  const dt = (performance.now() - perf.t0) / 1000, f = k => `${k} ${(perf.n[k] / dt).toFixed(0)}/s ${(perf.n[k] ? perf.ms[k] / perf.n[k] : 0).toFixed(2)}ms`;
+  $("hud").textContent = `live · ${f("pose")} · ${f("joints")} · ${f("map")} · ${f("view")} · ${f("walls")} · render ${(perf.frames / dt).toFixed(0)} fps ${(perf.frames ? perf.renderMs / perf.frames : 0).toFixed(1)}ms` + (boot.first !== null ? ` · start: first data ${boot.first.toFixed(0)} ms` + (boot.full !== null ? `, scene complete ${boot.full.toFixed(0)} ms` : "") : "");
+  perf.n = { pose:0, map:0, view:0, walls:0, joints:0 }; perf.ms = { pose:0, map:0, view:0, walls:0, joints:0 }; perf.frames = 0; perf.renderMs = 0; perf.t0 = performance.now();
+}, 2000);
+
+
+// ---------------- robot model (URDF → GLB, see src/robot/tools/build_viewer_assets.py) ----------------
+// robot.json = link/joint tree, GLB = simplified meshes. The model sits at the streamed base pose; joint values come from the `joints`
+// stream through robot.json "joint_order" (empty until a robot publishes its own vector) or window.setJoints({name: rad}).
+let robotModel = null;                 // { root, joints: {name: {motion, axis, type}} }
+const lights = [new THREE.HemisphereLight(0xffffff, 0x8890a8, 0.95), new THREE.DirectionalLight(0xffffff, 0.75)];
+lights[1].position.set(-3, -4, 8); scene.add(...lights);   // only the model's standard materials use them; the map and nodes are unlit
+function eulerRPY(r) { return new THREE.Euler(r[0], r[1], r[2], "ZYX"); }   // URDF rpy = Rz(yaw) Ry(pitch) Rx(roll)
+async function loadRobotModel() {
+  let spec; try { const r = await fetch("/robot/robot.json"); if (!r.ok) return; spec = await r.json(); } catch (e) { return; }
+  if (!spec.links) return;   // build without a robot model
+  const loader = new THREE.GLTFLoader(), gltf = {};
+  const files = [...new Set(spec.links.flatMap(l => l.visuals.map(v => v.mesh)))];
+  await Promise.all(files.map(f => new Promise(res => loader.load("/robot/" + f, g => { gltf[f] = g.scene; res(); }, undefined, () => res()))));
+  const groups = {};
+  for (const l of spec.links) {
+    const g = new THREE.Group(); g.name = l.name; groups[l.name] = g;
+    for (const v of l.visuals) {
+      if (!gltf[v.mesh]) continue;
+      const m = gltf[v.mesh].clone(true);
+      m.traverse(o => { if (o.isMesh) o.material.side = THREE.DoubleSide; });   // the source meshes are open shells with mixed winding
+      m.position.set(...v.xyz); m.rotation.copy(eulerRPY(v.rpy)); g.add(m);
+    }
+  }
+  const joints = {};
+  for (const j of spec.joints) {
+    const jg = new THREE.Group(), motion = new THREE.Group();
+    jg.position.set(...j.xyz); jg.rotation.copy(eulerRPY(j.rpy));
+    jg.add(motion); motion.add(groups[j.child]); groups[j.parent].add(jg);
+    if (j.type !== "fixed") joints[j.name] = { motion, axis:new THREE.Vector3(...j.axis).normalize(), type:j.type };
+  }
+  robotModel = { root:groups[spec.root], eeGroup:groups["omx_end_effector_link"] || null, joints, order:spec.joint_order || [], home:spec.home || {}, limits:Object.fromEntries(spec.joints.filter(j => j.limit).map(j => [j.name, j.limit])) };
+  styleRobot(robotModel.root);
+  setupEE();
+  setJoints(robotModel.home);
+  buildJointPanel();
+  if (robotGrp) attachRobotModel();
+  invalidate();
+}
+// The LIMO shell is white, like the map floor: tint it light blue-grey and draw dark edges so the silhouette reads on a white map.
+// The edges are found once the robot is shown, one mesh per idle slot (all at once they held the main thread ~0.5 s at start-up).
+function styleRobot(root) {
+  root.traverse(o => { if (o.isMesh) { const c = o.material.color; if (c.r > 0.9 && c.g > 0.9 && c.b > 0.9) c.set(0xc3c9d6); } });
+  robotEdges();
+}
+const robotEdge = { todo:null, cache:new Map(), mat:new THREE.LineBasicMaterial({ color:0x15171d }), busy:false };
+function robotEdges() {
+  // only for a model that is drawn (handheld runs never attach it; an edge pass on its big meshes took 0.3–0.7 s per mesh at Pi speed)
+  if (!robotModel || !robotModel.root.parent || !gRobot.visible || robotEdge.busy) return;
+  if (!robotEdge.todo) { robotEdge.todo = []; robotModel.root.traverse(o => { if (o.isMesh) robotEdge.todo.push(o); }); }
+  if (!robotEdge.todo.length) return;
+  robotEdge.busy = true;
+  const idle = window.requestIdleCallback || (f => setTimeout(f, 16));
+  idle(function step() {
+    if (!gRobot.visible || !robotModel.root.parent) { robotEdge.busy = false; return; }   // hidden again: continue when shown
+    const o = robotEdge.todo.shift();
+    if (o) {
+      if (!robotEdge.cache.has(o.geometry)) robotEdge.cache.set(o.geometry, new THREE.EdgesGeometry(o.geometry, 38));
+      o.add(new THREE.LineSegments(robotEdge.cache.get(o.geometry), robotEdge.mat)); invalidate();
+    }
+    if (robotEdge.todo.length) idle(step); else robotEdge.busy = false;
+  });
+}
+const JOINT_SLIDERS = ["omx_joint1", "omx_joint2", "omx_joint3", "omx_joint4", "omx_joint5", "omx_gripper_joint_1", "omx_gripper_joint_2"];
+const jointVal = {};   // current arm values (rad), what the sliders show
+function buildJointPanel() {
+  const panel = $("jpanel"); panel.innerHTML = "";
+  for (const n of JOINT_SLIDERS) {
+    if (!robotModel.joints[n]) continue;
+    const lim = robotModel.limits[n] || [-3.14, 3.14];
+    const row = document.createElement("div"); row.className = "num";
+    row.innerHTML = `<span>${n.replace("omx_", "")}</span><input type="range" id="js_${n}" min="${lim[0]}" max="${lim[1]}" step="0.01" value="${jointVal[n] ?? 0}" style="width:120px"><span id="jv_${n}" class="mono" style="width:44px;text-align:right"></span>`;
+    panel.appendChild(row);
+    $("js_" + n).oninput = e => { jointVal[n] = +e.target.value; setJoints({ [n]: jointVal[n] }); };
+  }
+  if (!isHandheld()) $("jdetails").style.display = "";
+  $("j_home").onclick = () => setJoints(robotModel.home);
+}
+function syncJointPanel() {
+  for (const n of JOINT_SLIDERS) { const e = $("js_" + n); if (e) { e.value = jointVal[n] ?? 0; $("jv_" + n).textContent = (jointVal[n] ?? 0).toFixed(2); } }
+}
+// wheel angles from the base motion: left/right wheel travel = forward distance ∓ yaw × half track, divided by the (scaled) wheel radius
+const wheel = { prev:null, aL:0, aR:0 };
+function rollWheels() {
+  if (!robotModel || !robotModel.joints.front_left_wheel) return;
+  if (robotModel.order.includes("front_left_wheel") && jointsCur && $("j_stream").checked) return;   // the robot publishes its own wheel angles: use those
+  if (!wheel.prev) { wheel.prev = { x:poseCur.x, y:poseCur.y, yaw:poseCur.yaw }; return; }
+  const dx = poseCur.x - wheel.prev.x, dy = poseCur.y - wheel.prev.y;
+  let dyaw = poseCur.yaw - wheel.prev.yaw; dyaw = Math.atan2(Math.sin(dyaw), Math.cos(dyaw));
+  const mid = wheel.prev.yaw + dyaw / 2, fwd = dx * Math.cos(mid) + dy * Math.sin(mid), sc = robotModel.root.scale.x || 1, r = 0.048 * sc, half = 0.065 * sc;
+  wheel.prev = { x:poseCur.x, y:poseCur.y, yaw:poseCur.yaw };
+  if (Math.abs(fwd) + Math.abs(dyaw) < 1e-7) return;
+  wheel.aL += (fwd - dyaw * half) / r; wheel.aR += (fwd + dyaw * half) / r;
+  setJoints({ front_left_wheel:wheel.aL, rear_left_wheel:wheel.aL, front_right_wheel:wheel.aR, rear_right_wheel:wheel.aR });
+}
+// ---- watching a grasp: close-up follow camera and the gripper-tip path (end-effector link of the URDF) ----
+let eeMark = null, eeTrace = null, eeN = 0, eeLast = null;
+const EE_MAX = 6000;
+function setupEE() {
+  const g = robotModel.eeGroup; if (!g) return;
+  eeMark = new THREE.Mesh(new THREE.SphereGeometry(0.012, 12, 8), new THREE.MeshBasicMaterial({ color:0xff7a00 }));
+  g.add(eeMark);
+  const geo = new THREE.BufferGeometry(); geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(EE_MAX * 3), 3)); geo.setDrawRange(0, 0);
+  eeTrace = new THREE.Line(geo, new THREE.LineBasicMaterial({ color:0xff7a00 })); eeTrace.frustumCulled = false; scene.add(eeTrace);
+}
+const _eeV = new THREE.Vector3();
+function updateEE() {
+  if (!eeMark || !robotModel || !robotModel.root.parent) return false;   // not attached to the robot pose yet
+  robotModel.root.updateWorldMatrix(true, true); eeMark.getWorldPosition(_eeV);
+  if (eeLast && eeLast.distanceTo(_eeV) > 0.5) clearEE();   // the robot jumped (new run / pose reset): start a new path
+  if ($("c_eetrace").checked && (!eeLast || eeLast.distanceTo(_eeV) > 0.004) && eeN < EE_MAX) {
+    const a = eeTrace.geometry.attributes.position.array; a[3 * eeN] = _eeV.x; a[3 * eeN + 1] = _eeV.y; a[3 * eeN + 2] = _eeV.z; eeN++;
+    eeTrace.geometry.setDrawRange(0, eeN); eeTrace.geometry.attributes.position.needsUpdate = true; eeLast = _eeV.clone(); return true;
+  }
+  return false;
+}
+function clearEE() { eeN = 0; eeLast = null; if (eeTrace) eeTrace.geometry.setDrawRange(0, 0); invalidate(); }
+// chase view: behind and above the handheld camera, looking where it looks (horizontal heading), eased
+function stepChase(dt) {
+  if (!opt("c_chase") || !view || !view.cam) return false;
+  const R = view.cam.R, p = view.cam.pos, f = new THREE.Vector3(R[0][2], R[1][2], 0);
+  if (f.lengthSq() < 1e-6) return false;
+  f.normalize();
+  const tgt = new THREE.Vector3(p[0] + f.x * 1.2, p[1] + f.y * 1.2, Math.max(p[2] - 0.35, 0.3));
+  const pos = new THREE.Vector3(p[0] - f.x * 1.8, p[1] - f.y * 1.8, p[2] + 1.1);   // high enough that the handheld marker sits low in the frame
+  const k = 1 - Math.exp(-dt / 0.25);
+  controls.target.lerp(tgt, k); camera.position.lerp(pos, k);
+  return controls.target.distanceTo(tgt) > 1e-3 || camera.position.distanceTo(pos) > 1e-3;
+}
+$("c_chase").onchange = () => { autoFit = false; camGoal = null; invalidate(); };
+$("c_blend").onchange = invalidate; $("c_edl").onchange = invalidate; $("n_edl").onchange = invalidate; $("n_edltol").onchange = invalidate;
+// weak GPU (Pi 5 V3D): one direct pass — the splat-blend pass (point map drawn twice + float accumulate) and EDL (full-screen depth pass) cost 30–95 ms a frame there. Points keep their size; ?c_blend=1 / ?c_edl=1 turn them back on
+if (WEAK_GPU) { $("c_blend").checked = false; $("c_edl").checked = false; }
+$("n_octk").onchange = () => { octUni.sizeK.value = opt("n_octk"); invalidate(); };
+let followOff = new THREE.Vector3(-0.8, -0.8, 0.55);function stepFollow(dt) {
+  if (!$("c_follow").checked || !robotGrp) return false;
+  const tgt = new THREE.Vector3(robotGrp.position.x, robotGrp.position.y, 0.2);
+  const k = 1 - Math.exp(-dt / 0.12), before = controls.target.clone();
+  controls.target.lerp(tgt, k);
+  camera.position.add(controls.target.clone().sub(before));   // the camera keeps its offset: the user can still orbit and zoom around the robot
+  return true;
+}
+$("c_follow").onchange = () => {
+  autoFit = false; camGoal = null;
+  if ($("c_follow").checked && robotGrp) { const t = new THREE.Vector3(robotGrp.position.x, robotGrp.position.y, 0.2); camGoal = { pos:t.clone().add(followOff), target:t }; invalidate(); }
+};
+$("j_clear").onclick = clearEE;
+
+function attachRobotModel() {
+  if (!robotModel || !robotGrp || isHandheld()) return;
+  robotGrp.remove(...robotGrp.children.filter(c => c.userData.fallback));   // the box/cone stand-in goes away
+  if (!robotModel.root.parent) robotGrp.add(robotModel.root);
+  robotModel.root.scale.setScalar(opt("n_rscale"));
+  robotEdges();
+}
+function setJoints(vals) {
+  if (!robotModel) return;
+  for (const [n, v] of Object.entries(vals)) { const j = robotModel.joints[n]; if (j) { j.motion.quaternion.setFromAxisAngle(j.axis, v); if (JOINT_SLIDERS.includes(n)) jointVal[n] = v; } }
+  syncJointPanel(); invalidate();
+}
+window.setJoints = setJoints;
+function applyJointStream() {
+  if (!robotModel || !jointsCur || !robotModel.order.length || !$("j_stream").checked) return;
+  const vals = {}; robotModel.order.forEach((n, i) => { if (i < jointsCur.length) vals[n] = jointsCur[i]; });
+  setJoints(vals);
+}
+
+// ---------------- live stream (SSE from the Rust server, fed by C++ sgrt over a socket; no files) ----------------
+let LIVE = false;
+const boot = { t0: performance.now(), first: null, full: null };
+function bootDone(what) { if (boot[what] === null) { boot[what] = performance.now() - boot.t0; if (what === "first") $("boot").classList.add("gone"); } }
+let pendingLoads = 0;   // thumbnails / point clouds still being fetched: when it drops to 0 after the first summary the scene is complete
+function loadDone() { if (view && pendingLoads <= 0) bootDone("full"); }
+const poseCur = { x:0, y:0, yaw:0, init:false }, poseTgt = { x:0, y:0, yaw:0, has:false };
+let robotGrp = null;
+const TRAIL_MAX = 20000;
+let trail = null, trailN = 0, trailLast = null;
+
+function b64bytes(b64) { const bin = atob(b64), a = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i); return a; }
+
+function onMapEvent(d) {
+  const key = [d.w, d.h, d.ox, d.oy, d.res].join("|");
+  if (!mapState || mapState.key !== key) {
+    if (mapState) { mapState.tex.dispose(); mapState.mesh.geometry.dispose(); mapState.mesh.material.dispose(); gMap.remove(mapState.mesh); }
+    const rgba = new Uint8Array(d.w * d.h * 4);
+    for (let i = 0; i < d.w * d.h; i++) { rgba[4*i] = rgba[4*i+1] = rgba[4*i+2] = 205; rgba[4*i+3] = 0; }   // unknown = transparent
+    const tex = new THREE.DataTexture(rgba, d.w, d.h, THREE.RGBAFormat);
+    tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.NearestFilter;
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(d.w * d.res, d.h * d.res), new THREE.MeshBasicMaterial({ map:tex, side:THREE.DoubleSide, alphaTest:0.5 }));
+    mesh.position.set(d.ox + d.w * d.res / 2, d.oy + d.h * d.res / 2, 0);
+    gMap.add(mesh);
+    mapState = { w:d.w, h:d.h, rgba, tex, mesh, ver:"live", key, res:d.res, ox:d.ox, oy:d.oy };
+    liveGrid = { origin:[d.ox, d.oy], resolution:d.res, width:d.w, height:d.h };
+    if (autoFit) fitViewTo(liveGrid, !view && !firstFit);   // first map: place the camera at once; later growth: fly
+    firstFit = true;
+  }
+  const g = b64bytes(d.b64), rw = d.x1 - d.x0 + 1, { rgba, w } = mapState;
+  for (let y = d.y0; y <= d.y1; y++) {
+    for (let x = 0; x < rw; x++) {
+      const v = g[(y - d.y0) * rw + x], o = (y * w + d.x0 + x) * 4;
+      rgba[o] = rgba[o+1] = rgba[o+2] = v; rgba[o+3] = v === 205 ? 0 : 255;   // texture row y = scenemap row y (already bottom-up): no flip
+    }
+  }
+  mapState.tex.needsUpdate = true;
+  if (alignTheta !== 0) queueAligned();
+  gMap.visible = opt("c_map"); invalidate();
+}
+let liveGrid = null, firstFit = false;
+// Live framing: the map grows while the robot explores, so the camera follows it (eased flight) until the user takes over.
+let autoFit = true, camGoal = null;
+function fitViewTo(g, instant) {
+  const W = g.width * g.resolution, H = g.height * g.resolution, cx = g.origin[0] + W / 2, cy = g.origin[1] + H / 2, R = Math.max(W, H, 6);
+  const goal = { pos:new THREE.Vector3(cx - R * 0.55, cy - R * 0.55, R * 0.5 + 3), target:new THREE.Vector3(cx, cy, 3) };
+  if (instant) { controls.target.copy(goal.target); camera.position.copy(goal.pos); controls.update(); camGoal = null; }
+  else camGoal = goal;
+  if (camFromQuery()) camGoal = null;
+  invalidate();
+}
+function stepCamera(dt) {
+  if (!camGoal) return false;
+  const k = 1 - Math.exp(-dt / 0.35);
+  camera.position.lerp(camGoal.pos, k); controls.target.lerp(camGoal.target, k);
+  const done = camera.position.distanceTo(camGoal.pos) + controls.target.distanceTo(camGoal.target) < 0.02;
+  if (done) camGoal = null;
+  return true;
+}
+controls.addEventListener("start", () => { autoFit = false; camGoal = null; userMoved = true; if (controls.autoRotate) setDemo(false); if (opt("c_chase")) $("c_chase").checked = false; });   // the user moved the camera: stop following
+
+function onPoseEvent(d) {
+  poseTgt.x = d.x; poseTgt.y = d.y; poseTgt.yaw = d.yaw; poseTgt.has = true;
+  if (!poseCur.init) { poseCur.x = d.x; poseCur.y = d.y; poseCur.yaw = d.yaw; poseCur.init = true; buildRobot(); }
+  // floor trail: one vertex per ~3 cm of travel, drawn as it happens
+  if (!trail) {
+    const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(TRAIL_MAX * 3), 3)); g.setDrawRange(0, 0);
+    trail = new THREE.Line(g, new THREE.LineBasicMaterial({ color:0x286ee6 })); trail.frustumCulled = false; scene.add(trail);
+  }
+  if (!trailLast || Math.hypot(d.x - trailLast[0], d.y - trailLast[1]) > 0.03) {
+    if (trailN < TRAIL_MAX) {
+      const a = trail.geometry.attributes.position.array; a[3*trailN] = d.x; a[3*trailN+1] = d.y; a[3*trailN+2] = 0.07; trailN++;
+      trail.geometry.setDrawRange(0, trailN); trail.geometry.attributes.position.needsUpdate = true;
+    }
+    trailLast = [d.x, d.y];
+  }
+  trail.visible = opt("g_agents");
+  invalidate();
+}
+
+// Handheld camera (view.json "robot": "handheld"): a phone with a view frustum at hand height, a drop line and a floor ring,
+// instead of the LIMO model.
+const isHandheld = () => /handheld/.test((view && view.robot) || "");
+function buildHandheld() {
+  const vc = view && view.cam, H = vc ? Math.max(vc.pos[2], 0.05) : ((view && view.cam_h) || 1.4), g = new THREE.Group(), ACC = 0x2f81f7;
+  const phone = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.09, 0.17), new THREE.MeshBasicMaterial({ color:0x1c1f26 }));
+
+  const lens = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.006, 20), new THREE.MeshBasicMaterial({ color:ACC }));
+  lens.rotation.z = Math.PI / 2; lens.position.set(0.013, 0.025, 0.06);
+  const L = 0.35, hw = L * Math.tan(Math.PI / 6), hh = hw * 16 / 9 * 0.56;   // portrait frustum, ~60° wide
+  const apex = new THREE.Vector3(0.012, 0, 0), c = [[L, -hw, -hh], [L, hw, -hh], [L, hw, hh], [L, -hw, hh]].map(p => new THREE.Vector3(...p));
+  const fg = new THREE.BufferGeometry(); fg.setFromPoints([apex, c[0], c[1], apex, c[1], c[2], apex, c[2], c[3], apex, c[3], c[0]]);
+  const faces = new THREE.Mesh(fg, new THREE.MeshBasicMaterial({ color:ACC, transparent:true, opacity:0.10, side:THREE.DoubleSide, depthWrite:false }));
+  const eg = new THREE.BufferGeometry(); eg.setFromPoints([apex, c[0], apex, c[1], apex, c[2], apex, c[3], c[0], c[1], c[1], c[2], c[2], c[3], c[3], c[0]]);
+  const edges = new THREE.LineSegments(eg, new THREE.LineBasicMaterial({ color:ACC }));
+  const dg = new THREE.BufferGeometry(); dg.setFromPoints([new THREE.Vector3(0, 0, H - 0.09), new THREE.Vector3(0, 0, 0.01)]);
+  const drop = new THREE.Line(dg, new THREE.LineDashedMaterial({ color:ACC, dashSize:0.06, gapSize:0.05, transparent:true, opacity:0.7 }));
+  drop.computeLineDistances();
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.13, 0.17, 40), new THREE.MeshBasicMaterial({ color:ACC, transparent:true, opacity:0.55, side:THREE.DoubleSide, depthWrite:false }));
+  ring.position.z = 0.012;
+  const dot = new THREE.Mesh(new THREE.CircleGeometry(0.05, 24), new THREE.MeshBasicMaterial({ color:ACC }));
+  dot.position.z = 0.013;
+  const arrow = new THREE.Shape(); arrow.moveTo(0.21, 0); arrow.lineTo(0.17, 0.035); arrow.lineTo(0.17, -0.035); arrow.lineTo(0.21, 0);
+  const head = new THREE.Mesh(new THREE.ShapeGeometry(arrow), new THREE.MeshBasicMaterial({ color:ACC, side:THREE.DoubleSide }));
+  head.position.z = 0.013;
+  const cam = new THREE.Group(); cam.add(phone, lens, faces, edges); cam.position.z = H; cam.scale.setScalar(1.6);   // the phone is tiny at room scale
+  const floorMark = new THREE.Group(); floorMark.add(ring, dot, head);
+  if (vc) {   // real camera pose (view.cam: pos, R = OpenCV camera -> world): the frustum tilts with the camera; the floor arrow keeps the heading
+    const R = vc.R, f = [R[0][2], R[1][2], R[2][2]], l = [-R[0][0], -R[1][0], -R[2][0]], u = [-R[0][1], -R[1][1], -R[2][1]];
+    cam.quaternion.setFromRotationMatrix(new THREE.Matrix4().set(f[0], l[0], u[0], 0, f[1], l[1], u[1], 0, f[2], l[2], u[2], 0, 0, 0, 0, 1));
+    floorMark.rotation.z = Math.atan2(f[1], f[0]);
+  }
+  g.add(cam, drop, floorMark);
+  g.userData.hh = { cam, drop, floorMark, mats: [lens.material, faces.material, edges.material, drop.material, ring.material, dot.material, head.material], lost: null };
+  return g;
+}
+// Handheld pose smoothing: pose.json gives a target 15–30 times a second; the shown pose approaches it (time constant 50 ms)
+// so the camera glides at 60 fps instead of jumping. Only transforms change — no geometry is rebuilt per pose.
+const hhTgt = { p: new THREE.Vector3(), q: new THREE.Quaternion(), yaw: 0, has: false };
+const hhCur = { p: new THREE.Vector3(), q: new THREE.Quaternion(), yaw: 0, init: false };
+let hhLost = false;
+function camQuat(R) {   // OpenCV camera -> world rotation as the phone's orientation (x forward, y left, z up)
+  const f = [R[0][2], R[1][2], R[2][2]], l = [-R[0][0], -R[1][0], -R[2][0]], u = [-R[0][1], -R[1][1], -R[2][1]];
+  return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().set(f[0], l[0], u[0], 0, f[1], l[1], u[1], 0, f[2], l[2], u[2], 0, 0, 0, 0, 1));
+}
+function setHandheldTarget(vc) {
+  hhTgt.p.set(vc.pos[0], vc.pos[1], Math.max(vc.pos[2], 0.05)); hhTgt.q.copy(camQuat(vc.R)); hhTgt.yaw = Math.atan2(vc.R[1][2], vc.R[0][2]); hhTgt.has = true;
+  if (!hhCur.init) { hhCur.p.copy(hhTgt.p); hhCur.q.copy(hhTgt.q); hhCur.yaw = hhTgt.yaw; hhCur.init = true; }
+}
+function applyHandheld() {
+  const P = robotGrp && robotGrp.userData.hh; if (!P || !hhCur.init) return;
+  if (P.lost !== hhLost) { P.lost = hhLost; for (const m of P.mats) m.color.setHex(hhLost ? 0xe5484d : 0x2f81f7); }   // red while tracking is lost (pose is only predicted)
+  robotGrp.position.set(hhCur.p.x, hhCur.p.y, 0); robotGrp.rotation.z = 0;
+  P.cam.position.z = hhCur.p.z; P.cam.quaternion.copy(hhCur.q); P.floorMark.rotation.z = hhCur.yaw;
+  const a = P.drop.geometry.attributes.position; a.setXYZ(0, 0, 0, hhCur.p.z - 0.09); a.needsUpdate = true; P.drop.computeLineDistances();
+}
+function stepHandheld(dt) {
+  if (!hhTgt.has || !robotGrp || !robotGrp.userData.hh) return false;
+  const k = 1 - Math.exp(-dt / 0.05);
+  let d = hhTgt.yaw - hhCur.yaw; d = Math.atan2(Math.sin(d), Math.cos(d));
+  const moving = hhCur.p.distanceTo(hhTgt.p) + Math.abs(d) + (1 - Math.abs(hhCur.q.dot(hhTgt.q))) > 1e-4;
+  if (!moving) return false;
+  hhCur.p.lerp(hhTgt.p, k); hhCur.q.slerp(hhTgt.q, k); hhCur.yaw += d * k;
+  applyHandheld();
+  return true;
+}
+function buildRobot() {
+  if (robotModel && robotModel.root.parent) robotModel.root.parent.remove(robotModel.root);   // keep the loaded model alive across rebuilds
+  disposeGroup(gRobot);
+  if (isHandheld()) { robotGrp = buildHandheld(); gRobot.add(robotGrp); gRobot.visible = opt("c_robot"); return; }
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.22, 0.1), new THREE.MeshBasicMaterial({ color:0x2a2a30 }));
+  body.position.set(0, 0, 0.07);
+  const nose = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.16, 16), new THREE.MeshBasicMaterial({ color:0xe03030 }));
+  nose.rotation.z = -Math.PI / 2; nose.position.set(0.24, 0, 0.07);
+  const fov = new THREE.Shape(); fov.moveTo(0, 0); const a0 = -Math.PI / 6, a1 = Math.PI / 6;
+  for (let i = 0; i <= 12; i++) { const a = a0 + (a1 - a0) * i / 12; fov.lineTo(1.6 * Math.cos(a), 1.6 * Math.sin(a)); }
+  const wedge = new THREE.Mesh(new THREE.ShapeGeometry(fov), new THREE.MeshBasicMaterial({ color:0xe03030, transparent:true, opacity:0.14, side:THREE.DoubleSide, depthWrite:false }));
+  wedge.position.z = 0.04;
+  body.userData.fallback = nose.userData.fallback = true;   // replaced by the URDF model once it is loaded
+  robotGrp = new THREE.Group(); robotGrp.add(body, nose, wedge); gRobot.add(robotGrp);
+  attachRobotModel();
+  gRobot.visible = opt("c_robot");
+}
+
+// Robot pose smoothing at display rate: exponential approach (time constant 60 ms) so 30 Hz pose updates look continuous at 60+ fps.
+let lastFrameT = performance.now(), lastCamT = performance.now();
+function stepRobot(now) {
+  const dt = Math.min(0.1, (now - lastFrameT) / 1000); lastFrameT = now;
+  if (!LIVE || !poseTgt.has || !robotGrp) return false;
+  const k = 1 - Math.exp(-dt / 0.06);
+  let dyaw = poseTgt.yaw - poseCur.yaw; dyaw = Math.atan2(Math.sin(dyaw), Math.cos(dyaw));
+  poseCur.x += (poseTgt.x - poseCur.x) * k; poseCur.y += (poseTgt.y - poseCur.y) * k; poseCur.yaw += dyaw * k;
+  robotGrp.position.set(poseCur.x, poseCur.y, 0); robotGrp.rotation.z = poseCur.yaw;
+  rollWheels();
+  return Math.abs(poseTgt.x - poseCur.x) + Math.abs(poseTgt.y - poseCur.y) + Math.abs(dyaw) > 1e-4;
+}
+
+async function startLive() {
+  let live = false;
+  try { live = (await (await fetch("/api/mode")).json()).live; } catch (e) {}
+  if (!live) return false;
+  LIVE = true;
+  $("boot").textContent = "connecting …";
+  const es = new EventSource("/stream");
+  es.addEventListener("reset", () => {   // a new run: forget the old map, trail and summary
+    loadRobotKind().then(invalidate);   // the new run may be another robot
+    if (mapState) { mapState.tex.dispose(); mapState.mesh.geometry.dispose(); mapState.mesh.material.dispose(); gMap.remove(mapState.mesh); mapState = null; }
+    dropAligned(); alignTheta = 0;
+    trailN = 0; trailLast = null; if (trail) trail.geometry.setDrawRange(0, 0);
+    view = null; objs.clear(); selected = null; hoverId = null; viewSeen = false; drawHighlight(); poseCur.init = false; poseTgt.has = false; hhCur.init = false; hhTgt.has = false; robotGrp = null; liveGrid = null;
+    // Detach the LIMO + OMX URDF model before clearing: disposing gRobot with the model inside freed its meshes, and after a
+    // stream reset (e.g. a looping replay) the robot came back as the box stand-in or not at all.
+    if (robotModel && robotModel.root.parent) robotModel.root.parent.remove(robotModel.root);
+    for (const g of [gObjs, gGraph, gWalls, gRobot]) disposeGroup(g);
+    for (const k of Object.keys(prev)) delete prev[k];
+    autoFit = true; firstFit = false; camGoal = null;
+    lastWalls = null; wallSegKey = ""; $("status").textContent = "waiting for the simulator …"; fillSelect(); renderInfo(); invalidate();
+  });
+  es.onopen = () => { $("boot").textContent = "connected — waiting for the simulator to load the scene …"; };
+  es.addEventListener("map", e => { bootDone("first"); timed("map", () => onMapEvent(JSON.parse(e.data))); });
+  es.addEventListener("pose", e => timed("pose", () => onPoseEvent(JSON.parse(e.data))));
+  es.addEventListener("view", e => timed("view", () => { try { applyView(JSON.parse(e.data)); } catch (err) {} }));
+  es.addEventListener("joints", e => timed("joints", () => { const d = JSON.parse(e.data); jointsCur = d.q; jointsT = d.t; applyJointStream(); }));
+  es.addEventListener("walls", e => timed("walls", () => showWalls(JSON.parse(e.data))));
+  return true;
+}
+
+// controls
+applyQuality();
+$("c_points").addEventListener("change", () => { pointsAuto = false; });
+for (const id of ["c_points", "c_scene", "n_sop", "n_ssize", "s_pcolor", "n_psize", "c_boxes", "c_struct", "c_gone", "c_ceil"]) $(id).onchange = () => { rebuildScene(); drawObjects(); drawGraph(); };
+for (const id of ["g_on", "g_objs", "g_thumbs", "g_agents", "g_rooms", "g_intra", "g_inter", "n_objz", "n_h", "n_thumb"]) $(id).onchange = drawGraph;
+$("c_walls").onchange = () => { gWalls.visible = $("c_walls").checked; invalidate(); };
+$("c_map").onchange = () => { gMap.visible = $("c_map").checked; invalidate(); };
+$("c_robot").onchange = () => { gRobot.visible = $("c_robot").checked; robotEdges(); invalidate(); };
+$("c_labels").onchange = invalidate; $("c_olabels").onchange = invalidate; $("c_llabels").onchange = invalidate; $("n_olmax").onchange = invalidate;
+$("n_rscale").onchange = () => { if (robotModel) robotModel.root.scale.setScalar(opt("n_rscale")); invalidate(); };
+
+// GPU uploads (new point nodes) are queued and spread over frames: at most UP_BYTES and UP_MS per frame, so a
+// burst of live map updates does not stall the orbit.
+const upQ = [], UP_BYTES = WEAK_GPU ? 1.5e6 : 16e6, UP_MS = WEAK_GPU ? 4 : 8;
+let upKick = 0;
+function queueUpload(bytes, fn) { upQ.push({ bytes, fn }); if (!upKick) upKick = setTimeout(kickUploads, 100); }
+// no animation frames (hidden tab, headless virtual-time screenshot): nothing to keep smooth, drain from a timer instead
+function kickUploads() { upKick = 0; if (performance.now() - lastCamT > 90) { if (document.hidden) while (upQ.length) upQ.shift().fn(); else drainUploads(performance.now()); invalidate(); frame(); } if (upQ.length || oct.loading) upKick = setTimeout(kickUploads, 100); }
+function drainUploads(t0) {
+  let b = 0, n = 0;
+  while (upQ.length && b < UP_BYTES && performance.now() - t0 < UP_MS) { const u = upQ.shift(); b += u.bytes; u.fn(); n++; }
+  if (n) invalidate();   // uploaded pieces must be drawn even when the camera is still
+  if (!upQ.length && oct.want && oct.want.length) octPump();
+}
+// render only when something changed (camera moved, data/options changed): an idle viewer costs nothing
+function frame() {
+  controls.update();
+  const nowT = performance.now();
+  if (stepRobot(nowT)) needsRender = true;
+  const dtc = Math.min(0.1, (nowT - lastCamT) / 1000);
+  if (stepCamera(dtc)) needsRender = true;
+  if (stepHandheld(dtc)) needsRender = true;
+  if (stepFollow(dtc)) needsRender = true;
+  if (stepChase(dtc)) needsRender = true;
+  if (updateEE()) needsRender = true;
+  lastCamT = nowT;
+  drainUploads(nowT);
+  camera.updateMatrixWorld();
+  { const a = _lastCam.elements, b = camera.matrixWorld.elements; for (let i = 0; i < 16; i++) if (Math.abs(a[i] - b[i]) > 1e-4) { lastMoveT = nowT; _lastCam.copy(camera.matrixWorld); needsRender = true; break; } }   // damping leaves sub-0.1 mm drift: not a move
+  const lw = lodWanted() && nowT - lastMoveT < 200;
+  if (lw !== lodOn) { lodOn = lw; needsRender = true; }
+  if (!needsRender) return;
+  needsRender = false;
+  const tr = performance.now();
+  { const d = camera.position.distanceTo(controls.target); scene.fog.near = d * 0.6; scene.fog.far = d * 2.2; }   // fog follows the viewing distance: the focus stays clear at any zoom
+  updatePointScale(); octUpdate(); renderFrame(); updateLabels();
+  perf.frames++; perf.renderMs += performance.now() - tr;
+  met.frames++; met.rms += performance.now() - tr;
+  if (poseWall) { met.lat.push(Date.now() - poseWall); poseWall = 0; }
+  if (viewWall) { met.vlat.push(Date.now() - viewWall); viewWall = 0; }
+}
+(function loop() { requestAnimationFrame(loop); const t = performance.now(); if (met.lastRaf && t - met.lastChange < 1000) met.gap = Math.max(met.gap, t - met.lastRaf); met.lastRaf = t; frame(); })();
+// the robot model (GLB meshes, joint panel) is not needed for the first frame: loaded when the page is idle after start-up
+(window.requestIdleCallback || (f => setTimeout(f, 1500)))(() => loadRobotModel(), { timeout:4000 });
+loadRobotKind().then(invalidate);
+// 주소 뒤 ?c_scene=0&n_edl=0.6 처럼 체크 상자·숫자 칸 초기값을 정할 수 있음(시험·시연용)
+for (const [k, v] of new URLSearchParams(location.search)) { const e = document.getElementById(k); if (e && e.type === "checkbox" && e.checked !== (v === "1")) e.click(); else if (e && e.type === "number") { e.value = v; e.dispatchEvent(new Event("change")); } }
+camFromQuery();
+// binary delta stream by default; ?legacy=1 (or ?poll=1: headless screenshot tools) keeps the JSON polling path
+startLive().then(live => { if (!live) { $("boot").classList.add("gone"); if (QS.get("legacy") === "1" || QS.get("poll") === "1" || !window.ReadableStream) startFileEvents(); else startDelta(); } });
+</script>
+<script>
+// PAM: 인식한 책상을 다시 그림(카메라 영상 없이) — 물체는 잰 크기 · 방향대로 늘인 상자, 상태별 색 · 확신도는 투명도,
+// 옮겨지면 새 자리로 미끄러지고 쥔 물체는 집게를 따라감. 팔은 MJCF 모델을 FK 자세로(관절 상태 15 Hz), 위 한 줄에 팔 상태.
+(() => {
+  const bar = document.getElementById("armbar");
+  document.getElementById("b_find").onclick = () => { document.body.classList.toggle("find-open"); const q = document.getElementById("f_q"); if (document.body.classList.contains("find-open")) q.focus(); };
+  const grp = new THREE.Group(); scene.add(grp);
+  lights[0].intensity = 0.55; lights[1].intensity = 0.5;   // 팔 모델(회색 재질)이 하얗게 날아가지 않게
+  const desk = new THREE.Mesh(new THREE.PlaneGeometry(0.62, 0.70), new THREE.MeshBasicMaterial({ color:0x1c2230, transparent:true, opacity:0.9 }));
+  desk.position.set(0.18, 0, -0.0155); grp.add(desk);
+  const dg = new THREE.GridHelper(0.6, 12, 0x2c3446, 0x252c3b); dg.rotation.x = Math.PI / 2; dg.position.set(0.18, 0, -0.0150); grp.add(dg);
+  const COL = { seen:0xf2f4f8, occluded:0xb9c2d6, gone:0x6b7385, held:0x6aa8ff };
+  const unit = new THREE.BoxGeometry(1, 1, 1), edges = new THREE.EdgesGeometry(unit);
+  const boxes = new Map();
+  let started = false;
+  function sync() {
+    if (!view || view.robot !== "so101") return;
+    if (!started) { started = true;
+      for (const k of ["c_boxes"]) { const e = document.getElementById(k); if (e && e.checked) { e.checked = false; e.dispatchEvent(new Event("change")); } }
+      for (const k of ["c_olabels", "c_points", "c_scene"]) { const e = document.getElementById(k); if (e && !e.checked) { e.checked = true; e.dispatchEvent(new Event("change")); } }
+      const pc = document.getElementById("s_pcolor"); if (pc) { pc.value = "true colour"; pc.dispatchEvent(new Event("change")); } }
+    const seen = new Set();
+    for (const o of view.objects) {
+      seen.add(o.id);
+      let b = boxes.get(o.id);
+      if (!b) {
+        const m = new THREE.Mesh(unit, new THREE.MeshBasicMaterial({ visible:false }));   // 누르기 판정만(그림은 점 지도 · 물체 점)
+        const l = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color:0xffffff, transparent:true }));
+        const g = new THREE.Group(); g.add(m, l); grp.add(g);
+        b = { g, m, l, cur:new THREE.Vector3(...o.pos), op:0 }; boxes.set(o.id, b);
+        g.position.copy(b.cur);
+      }
+      const sz = o.size || o.extent;
+      b.g.scale.set(Math.max(sz[0], 0.005), Math.max(sz[1], 0.005), Math.max(sz[2], 0.004));
+      b.g.rotation.z = o.yaw || 0;
+      b.tgt = new THREE.Vector3(...o.pos);
+      const c = COL[o.state] ?? 0xc83cc8, conf = Math.max(0.05, Math.min(1, o.score ?? 1));
+      b.m.material.color.setHex(c); b.l.material.color.setHex(c);
+      b.topa = (o.state === "gone" ? 0.15 : o.state === "occluded" ? 0.3 : 0.25 + 0.6 * conf);
+      b.state = o.state;
+      b.sel = (o.id === pickId);
+    }
+    if (!viewSet) { viewSet = true; setTimeout(homeView, 300); }
+    for (const [id, b] of boxes) if (!seen.has(id)) { grp.remove(b.g); boxes.delete(id); }
+  }
+  function step() {
+    let moving = false;
+    for (const b of boxes.values()) {
+      if (!b.tgt) continue;
+      const k = b.state === "held" ? 0.5 : 0.12;                       // 쥔 물체는 집게를 바로 따라가고, 옮겨진 물체는 미끄러짐
+      if (b.cur.distanceTo(b.tgt) > 1e-4) { b.cur.lerp(b.tgt, k); b.g.position.copy(b.cur); moving = true; }
+      if (Math.abs(b.op - b.topa) > 0.005) { b.op += (b.topa - b.op) * 0.15; moving = true; }
+      b.l.material.opacity = b.sel ? 0.9 : 0; b.l.visible = !!b.sel;
+    }
+    if (moving) invalidate();
+    requestAnimationFrame(step);
+  }
+  requestAnimationFrame(step);
+  // 윗면 사진: 그 물체를 가장 잘 본 사진 조각(crops)을 상자 윗면에
+  const texL = new THREE.TextureLoader(), texCache = new Map();
+  function topPhoto(b, o) {
+    if (!o.rgbd || !o.rgbd.rgb) return;
+    const url = "/file/" + o.rgbd.rgb + "?v=" + o.rgbd.v;
+    if (b.url === url) return; b.url = url;
+    let t = texCache.get(url); if (!t) { t = texL.load(url, () => invalidate()); t.encoding = THREE.sRGBEncoding; texCache.set(url, t); }
+    if (!b.top) { b.top = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ transparent:true })); b.top.position.z = 0.501; b.g.add(b.top); }
+    b.top.material.map = t; b.top.material.needsUpdate = true;
+  }
+  // 기본 시점: 팔 받침 뒤쪽 위에서 책상을 내려다봄
+  let viewSet = false;
+  camera.near = 0.01; camera.updateProjectionMatrix();
+  function homeView() { const k = camera.aspect < 1 ? 1.9 : 1; controls.target.set(0.2, 0, 0); camera.position.set(0.2 - 0.58 * k, 0, 0.42 * k); controls.update(); invalidate(); }
+  // 그리퍼 따라가기
+  let follow = false, tcp = null;
+  document.getElementById("b_follow").onclick = e => { follow = !follow; e.target.classList.toggle("on", follow); };
+  // 누르기: 물체 → 상세 + 집기 요청, 책상 → 여기로 옮기기(요청은 /api/intent 에 기록만)
+  const tap = document.getElementById("tap"), ray = new THREE.Raycaster(); let down = null, pickId = null;
+  renderer.domElement.addEventListener("pointerdown", e => { down = [e.clientX, e.clientY]; });
+  renderer.domElement.addEventListener("pointerup", e => {
+    if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 6) return;
+    const r = renderer.domElement.getBoundingClientRect(), m = new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1);
+    ray.setFromCamera(m, camera);
+    const meshes = [...boxes.values()].map(b => b.m), hit = ray.intersectObjects(meshes, false)[0];
+    let html = "";
+    if (hit) {
+      const id = [...boxes.entries()].find(([, b]) => b.m === hit.object)[0], o = view.objects.find(x => x.id === id); pickId = id;
+      for (const [k, b] of boxes) b.sel = k === id; invalidate();
+      html = `<b>O${o.id} ${o.name}</b><br>위치 ${(o.pos[0] * 100).toFixed(1)}, ${(o.pos[1] * 100).toFixed(1)} cm · ${Math.round((o.yaw || 0) * 57.3)}°<br>크기 ${(o.size || o.extent).slice(0, 2).map(v => Math.round(v * 1000)).join("×")} mm · 확신도 ${(o.score ?? 0).toFixed(2)} · ${o.state}` +
+        `<br><button id="t_pick">집기 요청</button><button id="t_x">닫기</button>`;
+    } else {
+      const p = new THREE.Vector3(); if (!ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 0, 1), 0.015), p)) return;
+      html = `책상 (${(p.x * 100).toFixed(1)}, ${(p.y * 100).toFixed(1)}) cm` + (pickId ? `<br><button id="t_place">O${pickId} 를 여기로 옮기기</button>` : "") + `<button id="t_x">닫기</button>`;
+      tap.dataset.x = p.x; tap.dataset.y = p.y;
+    }
+    tap.innerHTML = html; tap.style.display = "block"; tap.style.left = Math.min(e.clientX, innerWidth - 270) + "px"; tap.style.top = Math.min(e.clientY, innerHeight - 140) + "px";
+    const send = async q => { const j = await (await fetch("/api/intent?" + q)).json(); tap.innerHTML = j.ok ? "요청을 기록함(스킬이 실행)" : "기록 실패"; setTimeout(() => tap.style.display = "none", 1500); };
+    const pb = document.getElementById("t_pick"); if (pb) pb.onclick = () => send(`kind=pick&id=${pickId}`);
+    const lb = document.getElementById("t_place"); if (lb) lb.onclick = () => send(`kind=place&id=${pickId}&x=${(+tap.dataset.x).toFixed(4)}&y=${(+tap.dataset.y).toFixed(4)}`);
+    document.getElementById("t_x").onclick = () => { tap.style.display = "none"; };
+  });
+  // 최근 그리퍼 경로(약 6 초)
+  const trailPts = [], trailGeo = new THREE.BufferGeometry(), trailLine = new THREE.Line(trailGeo, new THREE.LineBasicMaterial({ color:0x4ea1ff, transparent:true, opacity:0.85 }));
+  grp.add(trailLine);
+  function pushTrail(p) { const last = trailPts[trailPts.length - 1]; if (last && Math.hypot(p[0] - last[0], p[1] - last[1], p[2] - last[2]) < 0.002) return;
+    trailPts.push(p); if (trailPts.length > 90) trailPts.shift(); trailGeo.setAttribute("position", new THREE.Float32BufferAttribute(trailPts.flat(), 3)); trailGeo.computeBoundingSphere(); invalidate(); }
+  let lastStamp = null;
+  setInterval(() => { if (view && view.stamp !== lastStamp) { lastStamp = view.stamp; sync(); } }, 100);
+  async function arm() { try { const j = await (await fetch("/api/arm")).json(); if (j.joints && window.setJoints) window.setJoints(j.joints);
+    if (j.tcp) { tcp = j.tcp; pushTrail(j.tcp); if (follow) { controls.target.lerp(new THREE.Vector3(...tcp), 0.3); controls.update(); invalidate(); } }
+    if (j.status) bar.textContent = `팔: ${j.status} · 집게 ${Math.round((j.grip || 0) * 100)}%` + (j.skill ? ` · 스킬: ${j.skill}` : ""); } catch (e) {} }
+  setInterval(arm, 66);
+})();
+</script>
+</body>
+</html>

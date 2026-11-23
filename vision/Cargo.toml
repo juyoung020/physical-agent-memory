@@ -1,0 +1,19 @@
+[package]
+name = "pam-vision"
+version = "0.1.0"
+edition = "2024"
+description = "인식: ObjectSAM 분할(이름 없는 물체 마스크) · SigLIP2 사진 벡터 · SigLIP2 글 벡터, ONNX Runtime(CPU 또는 CUDA)."
+
+[lib]
+name = "vision"
+
+[dependencies]
+ort = { workspace = true }
+common = { package = "pam-common", path = "../common", features = ["onnx"] }
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+image = { workspace = true }
+
+[features]
+default = []
+# NVIDIA GPU(ONNX Runtime CUDA 실행기). 실행 때 --ep cuda 로 고름
+cuda = ["ort/cuda"]

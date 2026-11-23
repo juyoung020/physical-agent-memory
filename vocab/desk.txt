@@ -1,0 +1,87 @@
+# 책상 물체 이름 표(한 줄에 하나, "이름: 설명; 설명"). skmem encode-vocab vocab/desk.txt vocab/desk.voc
+eraser: a white rubber eraser block; a rectangular white eraser
+pencil
+pen
+marker
+highlighter
+ruler
+scissors
+tape: a roll of adhesive tape; a roll of clear tape
+masking tape
+glue stick
+stapler
+paper clip
+binder clip
+sticky notes
+notebook
+paper: a sheet of white paper
+book
+envelope
+card
+magnifier: a magnifying glass on a stand; a helping hands magnifier with clips
+lamp
+screwdriver
+pliers
+tweezers
+wire cutter
+soldering iron
+solder
+multimeter
+battery
+cable: an electric cable; a usb cable
+wire: a thin electric wire
+connector
+circuit board: a printed circuit board; a green electronics board
+breadboard
+servo motor
+motor
+screw
+nut
+bolt
+spring
+zip tie
+cup: a coffee mug
+bottle
+can
+glass
+bowl
+plate
+spoon
+phone: a smartphone
+remote control
+mouse: a computer mouse
+keyboard: a computer keyboard
+laptop computer
+monitor
+headphones
+charger
+power bank
+usb stick
+sd card
+camera
+box: a small cardboard box
+plastic bag: a clear plastic zip bag
+bag
+case
+container: a small plastic container
+toy
+ball
+block: a toy building block
+cube: a small cube
+dice
+coin
+key
+wallet
+watch
+glasses
+tissue
+towel
+sponge
+cloth
+brush
+knife
+toothbrush
+clamp
+hand
+robot gripper: a robot arm gripper jaw
+desk mat: a black desk mat

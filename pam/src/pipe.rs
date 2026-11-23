@@ -1,0 +1,366 @@
+//! 장면 하나 처리: JPEG 풀기 → 자세(FK) → ObjectSAM 마스크 → 거르기 → 책상 발자국 → SigLIP2 사진 벡터 → 물체 기억.
+
+use memory::{Frame, Memory, Obs};
+use std::time::Instant;
+use vision::embed::{Embed, crop_box};
+use vision::seg::{Det, Seg};
+
+pub struct Perception {
+    pub seg: Seg,
+    pub emb: Embed,
+    pub vocab: vision::text::Vocab,
+    pub depth: Box<dyn kin::DepthSource>,
+    /// 단안 깊이(선택, `--depth da2-small` 등): 장면마다 책상에 맞춰 depth 대신 씀
+    pub mono: Option<crate::depth::Mono>,
+    pub depth_ms: f64,
+    /// 책상 점 지도(높이 지도)와 물체별 최근 마스크 점
+    pub pmap: crate::pointmap::HeightMap,
+    pub obj_pts: std::collections::HashMap<u32, Vec<([f32; 3], [u8; 3])>>,
+    pub obj_dirty: std::collections::HashSet<u32>,
+    pub pmap_ms: f64,
+    /// 마스크를 놓는 면의 책상 위 높이(m): 작은 물체 윗면 절반 정도
+    pub plane_h: f64,
+}
+
+/// 자기 마스크: 손목 카메라에 보이는 집게(고정 턱이 달린 집게 몸체 + 움직이는 턱)를 MJCF 메쉬로 지금 집게 열림에 그린 것.
+/// `near` 는 그 둘레 24 px 띠까지 넓힌 것(쥔 물체 거르기)
+pub struct Excl {
+    pub sm: kin::SelfMask,
+    near: std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<Vec<u8>>>>,
+}
+pub struct ExclNow {
+    pub m: std::sync::Arc<Vec<u8>>,
+    pub near: std::sync::Arc<Vec<u8>>,
+    pub mw: usize,
+    pub s: usize,
+}
+impl ExclNow {
+    pub fn contains(&self, u: f64, v: f64) -> bool {
+        let (x, y) = ((u.max(0.0) as usize) / self.s, (v.max(0.0) as usize) / self.s);
+        x < self.mw && self.m.get(y * self.mw + x).copied().unwrap_or(0) == 1
+    }
+    pub fn near(&self, u: usize, v: usize) -> bool {
+        let (x, y) = (u / self.s, v / self.s);
+        x < self.mw && self.near.get(y * self.mw + x).copied().unwrap_or(0) == 1
+    }
+}
+impl Excl {
+    pub fn new(robot: &kin::Robot, meshdir: &std::path::Path) -> Excl {
+        let sm = kin::SelfMask::new(robot, meshdir, &["gripper", "moving_jaw_so101_v1"], 4).unwrap_or_else(|e| panic!("self mask: {e}"));
+        Excl { sm, near: Default::default() }
+    }
+    pub fn now(&self, robot: &kin::Robot, grip_q: f64, intr: &kin::Intr) -> ExclNow {
+        let m = self.sm.mask(robot, grip_q, intr);
+        let (mw, mh) = (intr.w / self.sm.scale, intr.h / self.sm.scale);
+        let key = std::sync::Arc::as_ptr(&m) as usize;
+        let near = self
+            .near
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_insert_with(|| {
+                let r = 6i64;
+                let mut n = vec![0u8; mw * mh];
+                for y in 0..mh as i64 {
+                    for x in 0..mw as i64 {
+                        if m[(y as usize) * mw + x as usize] == 1 {
+                            for dy in -r..=r {
+                                for dx in -r..=r {
+                                    let (xx, yy) = (x + dx, y + dy);
+                                    if xx >= 0 && yy >= 0 && (xx as usize) < mw && (yy as usize) < mh {
+                                        n[yy as usize * mw + xx as usize] = 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                std::sync::Arc::new(n)
+            })
+            .clone();
+        ExclNow { m, near, mw, s: self.sm.scale }
+    }
+}
+
+#[derive(Default, Clone, Debug, serde::Serialize)]
+pub struct Timing {
+    pub decode_ms: f64,
+    pub seg_ms: f64,
+    pub geom_ms: f64,
+    pub embed_ms: f64,
+    pub memory_ms: f64,
+    pub total_ms: f64,
+}
+
+/// 뷰어 겹침용: 이번 장면의 검출(상자, 짝지은 물체)
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DetView {
+    pub bbox: [usize; 4],
+    pub id: Option<u32>,
+    pub kept: bool,
+    /// 책상 발자국 중심(남긴 것만)
+    pub ctr: Option<[f64; 2]>,
+}
+
+pub struct Out {
+    pub report: memory::FrameReport,
+    pub dets: Vec<DetView>,
+    pub timing: Timing,
+    pub cam: kin::Pose,
+    pub intr: kin::Intr,
+    pub skipped: Option<&'static str>,
+}
+
+pub fn decode(jpg: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
+    let im = image::load_from_memory_with_format(jpg, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?.to_rgb8();
+    let (w, h) = (im.width() as usize, im.height() as usize);
+    Ok((im.into_raw(), w, h))
+}
+
+pub fn encode_jpg(rgb: &[u8], w: usize, h: usize, r: [usize; 4]) -> Option<Vec<u8>> {
+    let (cw, ch) = (r[2] - r[0], r[3] - r[1]);
+    if cw < 4 || ch < 4 {
+        return None;
+    }
+    let mut c = Vec::with_capacity(cw * ch * 3);
+    for y in r[1]..r[3] {
+        c.extend_from_slice(&rgb[(y * w + r[0]) * 3..(y * w + r[2]) * 3]);
+    }
+    let _ = h;
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85).encode(&c, cw as u32, ch as u32, image::ExtendedColorType::Rgb8).ok()?;
+    Some(out)
+}
+
+impl Perception {
+    /// state = 관절 5 개(rad) + 집게(0..1)
+    pub fn process_gated(
+        &mut self, mem: &mut Memory, jpg: &[u8], state: &[f64; 6], t: f64, excl: &Excl, have_crop: &mut std::collections::HashSet<u32>,
+        crops: &mut Vec<(u32, Vec<u8>)>, moving: bool,
+    ) -> Result<Out, String> {
+        let t0 = Instant::now();
+        let mut tm = Timing::default();
+        let (rgb, w, h) = decode(jpg)?;
+        tm.decode_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let q = kin::rec_to_rad(state);
+        let cam = mem.robot.camera(&q);
+        let tcp = mem.robot.tcp(&q).p;
+        let intr = mem.robot.intrinsics(w, h);
+        let joints = [q[0], q[1], q[2], q[3], q[4]];
+        let mut out = Out { report: Default::default(), dets: vec![], timing: tm.clone(), cam, intr, skipped: None };
+        // 책상을 보지 않는 자세(광축이 아래로 20° 미만) · 책상에 너무 가까움 → 물체 처리 없음
+        let fwd_z = -cam.r[2][2];
+        if fwd_z > -0.34 {
+            out.skipped = Some("not looking at the desk");
+        } else if cam.p[2] - kin::DESK_Z < 0.06 {
+            out.skipped = Some("camera too close to the desk");
+        }
+        if out.skipped.is_some() {
+            out.timing.total_ms = t0.elapsed().as_secs_f64() * 1e3;
+            return Ok(out);
+        }
+        let t1 = Instant::now();
+        let dets: Vec<Det> = self.seg.run(&rgb, w, h)?;
+        tm.seg_ms = t1.elapsed().as_secs_f64() * 1e3;
+        let t2 = Instant::now();
+        // 거르기: 화면 30 % 넘는 마스크(책상 면), 집게 자리와 많이 겹침, 발자국 크기
+        let ex = excl.now(&mem.robot, q[5], &intr);
+        let holding = state[5] < 0.45;
+        // 단안 깊이: 물체 마스크 · 집게 밖 책상 화소로 맞춤
+        let mono_src = match self.mono.as_mut() {
+            Some(mo) => {
+                let td = Instant::now();
+                let (raw, ow, oh) = mo.run(&rgb, w, h)?;
+                let desk = |u: usize, v: usize| !ex.contains(u as f64, v as f64) && !dets.iter().any(|d| d.at(u, v));
+                let a = crate::depth::align(&raw, ow, oh, mo.kind, &cam, &intr, &desk, None, mo.gamma);
+                self.depth_ms = td.elapsed().as_secs_f64() * 1e3;
+                Some(crate::depth::MonoSource { a })
+            }
+            None => None,
+        };
+        let depth: &dyn kin::DepthSource = match &mono_src {
+            Some(m) => m,
+            None => self.depth.as_ref(),
+        };
+        let mut kept: Vec<(usize, memory::geom::Footprint, bool)> = vec![];
+        let mut held_dets = 0;
+        for (k, d) in dets.iter().enumerate() {
+            let mut keep = d.area < (w * h) * 3 / 10;
+            if keep {
+                // 집게 겹침: 마스크 화소 표본 중 자기 마스크 비율(30 % 넘으면 집게 자체),
+                // 집게가 닫혀 있으면 턱 둘레 띠에 닿은 마스크는 쥔 물체(책상 물체로 넣지 않음)
+                let (mut n, mut ex_n, mut near_n) = (0, 0, 0);
+                for y in (d.y0..d.y1).step_by(4) {
+                    for x in (d.x0..d.x1).step_by(4) {
+                        if d.at(x, y) {
+                            n += 1;
+                            if ex.contains(x as f64, y as f64) {
+                                ex_n += 1;
+                            }
+                            if ex.near(x, y) {
+                                near_n += 1;
+                            }
+                        }
+                    }
+                }
+                keep = n > 0 && ex_n * 10 < n * 3;
+                if keep && holding && near_n * 20 > n {
+                    keep = false;
+                    held_dets += 1;
+                }
+            }
+            if keep {
+                if let Some(fp) = memory::geom::footprint(&d.mask, [d.x0, d.y0, d.x1, d.y1], &cam, &intr, depth, self.plane_h) {
+                    if fp.len >= 0.012 && fp.len <= 0.30 && fp.wid >= 0.004 {
+                        let partial = d.x0 <= 3 || d.y0 <= 3 || d.x1 + 3 >= w || d.y1 + 3 >= h;
+                        kept.push((k, fp, partial));
+                    }
+                }
+            }
+        }
+        tm.geom_ms = t2.elapsed().as_secs_f64() * 1e3;
+        let t3 = Instant::now();
+        let boxes: Vec<[usize; 4]> = kept.iter().map(|(k, _, _)| crop_box([dets[*k].x0, dets[*k].y0, dets[*k].x1, dets[*k].y1], w, h, 0.15)).collect();
+        // 물체 사진: 상자를 넓힌 정사각 영역, 마스크 밖은 회색(배경이 바뀌어도 같은 물체가 같은 벡터를 내게)
+        let ims: Vec<(Vec<u8>, usize, usize)> = kept
+            .iter()
+            .zip(&boxes)
+            .map(|((k, _, _), cb)| {
+                let d = &dets[*k];
+                let (cw, ch) = (cb[2] - cb[0], cb[3] - cb[1]);
+                let mut im = vec![128u8; cw * ch * 3];
+                for y in cb[1]..cb[3] {
+                    for x in cb[0]..cb[2] {
+                        if d.at(x, y) {
+                            let o = ((y - cb[1]) * cw + (x - cb[0])) * 3;
+                            im[o..o + 3].copy_from_slice(&rgb[(y * w + x) * 3..(y * w + x) * 3 + 3]);
+                        }
+                    }
+                }
+                (im, cw, ch)
+            })
+            .collect();
+        let embs = self.emb.run_images(&ims)?;
+        tm.embed_ms = t3.elapsed().as_secs_f64() * 1e3;
+        let t4 = Instant::now();
+        let obs: Vec<Obs> = kept
+            .iter()
+            .zip(embs)
+            .map(|((k, fp, partial), e)| {
+                let d = &dets[*k];
+                Obs {
+                    bbox: [d.x0, d.y0, d.x1, d.y1],
+                    score: d.score,
+                    ctr: fp.ctr,
+                    yaw: fp.yaw,
+                    len: fp.len,
+                    wid: fp.wid,
+                    partial: *partial,
+                    emb: e,
+                    color: memory::geom::color_hist(&rgb, w, &d.mask, [d.x0, d.y0, d.x1, d.y1]),
+                    ray: fp.ray,
+                    off_center: fp.off_center,
+                    hull: fp.hull.clone(),
+                    crop_jpg: None,
+                }
+            })
+            .collect();
+        // 가림 판정: 화소가 어느 관측 마스크 안인지(관측 번호). 짝지은 물체가 아닌 다른 마스크
+        let covered = |u: f64, v: f64| -> Option<usize> {
+            let (x, y) = (u as usize, v as usize);
+            kept.iter().position(|(k, _, _)| dets[*k].at(x, y))
+        };
+        // 걸러진 큰 마스크도 덮개가 될 수 있음(돋보기 받침 같은 큰 물체): 남긴 것에 없으면 전체 검출에서
+        let covered_any = |u: f64, v: f64| -> Option<usize> {
+            covered(u, v).or_else(|| {
+                let (x, y) = (u as usize, v as usize);
+                dets.iter().any(|d| d.at(x, y) && d.area < (w * h) / 2).then_some(usize::MAX)
+            })
+        };
+        let excluded = |u: f64, v: f64| ex.contains(u, v);
+        let _ = held_dets;
+        let frame = Frame { t, cam, intr, joints, grip: state[5], tcp, moving, obs, covered: &covered_any, excluded: &excluded };
+        let emb = &mut self.emb;
+        let rgb_ref = &rgb;
+        let mut recheck = |bb: &[usize; 4]| -> Option<Vec<f32>> {
+            // 투영 상자 밖은 회색(관측 사진과 같은 꼴)
+            let cb = crop_box(*bb, w, h, 0.15);
+            let (cw, ch) = (cb[2] - cb[0], cb[3] - cb[1]);
+            let mut im = vec![128u8; cw * ch * 3];
+            for y in bb[1].max(cb[1])..bb[3].min(cb[3]) {
+                for x in bb[0].max(cb[0])..bb[2].min(cb[2]) {
+                    let o = ((y - cb[1]) * cw + (x - cb[0])) * 3;
+                    im[o..o + 3].copy_from_slice(&rgb_ref[(y * w + x) * 3..(y * w + x) * 3 + 3]);
+                }
+            }
+            emb.run_images(&[(im, cw, ch)]).ok().and_then(|mut v| v.pop())
+        };
+        let before: Vec<(u32, Option<[f64; 5]>)> = mem.objects.iter().map(|o| (o.id, o.best_view.map(|b| b.0))).collect();
+        let report = mem.observe(&frame, &mut recheck);
+        // 점 지도 · 물체 점(팔이 빨리 움직이면 자세 오차가 커서 건너뜀)
+        if !moving {
+            let tp = Instant::now();
+            let skip = |u: usize, v: usize| ex.contains(u as f64, v as f64);
+            self.pmap.integrate(&rgb, w, h, &cam, &intr, depth, &skip);
+            for (j, id) in report.matched.iter().enumerate() {
+                let (Some(id), Some((k, _, partial))) = (id, kept.get(j)) else { continue };
+                if *partial {
+                    continue;
+                }
+                let pts = crate::pointmap::mask_points(&rgb, w, &dets[*k], &cam, &intr, depth, self.plane_h);
+                if pts.len() > 20 {
+                    self.obj_pts.insert(*id, pts);
+                    self.obj_dirty.insert(*id);
+                }
+            }
+            self.pmap_ms = tp.elapsed().as_secs_f64() * 1e3;
+        }
+        // 이름: 관측 사진마다 이름 표에서 가장 닮은 이름의 몫(0.1 이상)을 그 물체 표에 더하고, 최다 득표를 이름으로(깜빡임 없이)
+        for (j, id) in report.matched.iter().enumerate() {
+            let Some(id) = id else { continue };
+            let Some((n, p)) = self.vocab.look_name(&frame.obs[j].emb) else { continue };
+            if let Some(o) = mem.objects.iter_mut().find(|o| o.id == *id) {
+                if p >= 0.1 {
+                    *o.name_votes.entry(n).or_insert(0.0) += p;
+                    let tot: f32 = o.name_votes.values().sum();
+                    if let Some((bn, bv)) = o.name_votes.iter().max_by(|a, b| a.1.total_cmp(b.1)) {
+                        o.name = bn.clone();
+                        o.name_p = bv / tot.max(1e-6);
+                    }
+                }
+            }
+        }
+        // 사진: 잘 본 자세가 이번 장면으로 바뀐 물체(또는 사진이 아직 없는 물체)
+        for (j, id) in report.matched.iter().enumerate() {
+            let Some(id) = id else { continue };
+            let Some(o) = mem.objects.iter().find(|o| o.id == *id) else { continue };
+            let old = before.iter().find(|b| b.0 == *id).and_then(|b| b.1);
+            let fresh = o.best_view.map(|b| b.0) == Some(joints) && old != Some(joints);
+            if fresh || !have_crop.contains(id) {
+                if let Some(b) = encode_jpg(&rgb, w, h, boxes[j]) {
+                    crops.retain(|c| c.0 != *id);
+                    crops.push((*id, b));
+                    have_crop.insert(*id);
+                }
+            }
+        }
+        tm.memory_ms = t4.elapsed().as_secs_f64() * 1e3;
+        out.dets = dets
+            .iter()
+            .enumerate()
+            .map(|(k, d)| {
+                let j = kept.iter().position(|(kk, _, _)| *kk == k);
+                DetView {
+                    bbox: [d.x0, d.y0, d.x1, d.y1],
+                    id: j.and_then(|j| report.matched[j]),
+                    kept: j.is_some(),
+                    ctr: j.map(|j| [kept[j].1.ctr[0], kept[j].1.ctr[1]]),
+                }
+            })
+            .collect();
+        out.report = report;
+        tm.total_ms = t0.elapsed().as_secs_f64() * 1e3;
+        out.timing = tm;
+        Ok(out)
+    }
+}

@@ -1,0 +1,871 @@
+//! pam — skillarm 물체 장기 기억.
+//!
+//! ```text
+//! pam run  [--replay <기록>]... | --live   [--mem <기억 폴더>] [--serve <주소:포트>] [--ep cpu|cuda] [--eval <표.json>] …
+//! pam query --mem <기억 폴더> "<글>"          글 질의 한 번(JSON)
+//! pam encode-vocab <이름 목록.txt> <out.voc>  이름 표 글 벡터 만들기
+//! pam lagscan <데모 묶음 폴더>                 카메라 지연(0–0.4 s)별 정지 지우개 위치 퍼짐
+//! ```
+
+mod depth;
+mod eval;
+mod pipe;
+mod pointmap;
+mod source;
+mod srv;
+mod viewer;
+
+use memory::{Memory, Params};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MJCF: &str = "~/skillarm/models/so101/so101_task_robot.xml";
+
+/// SO-101 모델 + 손목 카메라 고정대(mm STL 을 gripper 몸체에, 원본 MJCF 는 그대로)
+pub fn load_robot() -> kin::Robot {
+    let mut r = kin::load(&home(MJCF)).unwrap_or_else(|e| panic!("{e}"));
+    r.attach_mesh_mm("gripper", "../accessories/c270_wrist_mount").unwrap_or_else(|e| panic!("{e}"));
+    r
+}
+
+pub fn home(p: &str) -> PathBuf {
+    PathBuf::from(p.replacen('~', &std::env::var("HOME").unwrap_or_default(), 1))
+}
+
+struct Args {
+    replay: Vec<PathBuf>,
+    live: bool,
+    servo: String,
+    camera: String,
+    mem: PathBuf,
+    serve: Option<String>,
+    ep: String,
+    threads: usize,
+    models: PathBuf,
+    vocab: PathBuf,
+    conf: f32,
+    lag: f64,
+    eval: Option<PathBuf>,
+    eps: Option<(usize, usize)>,
+    time_offset: f64,
+    hold: bool,
+    speed_gate: f64,
+    every: usize,
+    max_frames: usize,
+    depth: String,
+    realtime: bool,
+    repeat: usize,
+    depth_gamma: Option<f64>,
+}
+
+fn parse(mut it: impl Iterator<Item = String>) -> Args {
+    let mut a = Args {
+        replay: vec![],
+        live: false,
+        servo: "127.0.0.1:7755".into(),
+        camera: "127.0.0.1:7756".into(),
+        mem: home("~/pam/memory_store/desk"),
+        serve: None,
+        ep: "cpu".into(),
+        threads: 8,
+        models: home("~/pam/models"),
+        vocab: home("~/pam/vocab/desk.voc"),
+        conf: 0.35,
+        lag: kin::CAM_LAG_S,
+        eval: None,
+        eps: None,
+        time_offset: 0.0,
+        hold: false,
+        speed_gate: 0.6,
+        every: 1,
+        max_frames: usize::MAX,
+        depth: "plane".into(),
+        realtime: false,
+        repeat: 1,
+        depth_gamma: Some(1.0),
+    };
+    while let Some(k) = it.next() {
+        let mut v = || it.next().unwrap_or_else(|| panic!("{k}: 값이 없음"));
+        match k.as_str() {
+            "--replay" => a.replay.push(home(&v())),
+            "--live" => a.live = true,
+            "--servo" => a.servo = v(),
+            "--camera" => a.camera = v(),
+            "--mem" => a.mem = home(&v()),
+            "--serve" => a.serve = Some(v()),
+            "--ep" => a.ep = v(),
+            "--threads" => a.threads = v().parse().unwrap(),
+            "--models" => a.models = home(&v()),
+            "--vocab" => a.vocab = home(&v()),
+            "--conf" => a.conf = v().parse().unwrap(),
+            "--lag" => a.lag = v().parse().unwrap(),
+            "--eval" => a.eval = Some(home(&v())),
+            "--eps" => {
+                let s = v();
+                let (x, y) = s.split_once('-').expect("--eps A-B");
+                a.eps = Some((x.parse().unwrap(), y.parse().unwrap()));
+            }
+            "--time-offset" => a.time_offset = v().parse().unwrap(),
+            "--hold" => a.hold = true,
+            "--speed-gate" => a.speed_gate = v().parse().unwrap(),
+            "--every" => a.every = v().parse().unwrap(),
+            "--max-frames" => a.max_frames = v().parse().unwrap(),
+            "--depth" => a.depth = v(),
+            "--realtime" => a.realtime = true,
+            "--repeat" => a.repeat = v().parse().unwrap(),
+            "--depth-gamma" => a.depth_gamma = v().parse().ok(),
+            _ => panic!("모르는 인자 {k}"),
+        }
+    }
+    a
+}
+
+/// 뷰어 · 질의 서버와 처리 스레드가 함께 보는 상태
+pub struct App {
+    pub mem: Memory,
+    pub dir: PathBuf,
+    pub objects_cache: Value,
+    pub cache_t: f64,
+    pub last: Option<Last>,
+    pub stats: Stats,
+    pub crops: Vec<(u32, Vec<u8>)>,
+    /// 팔 상태 추정용 최근 (시각, 집게 끝, 집게 열림)
+    pub arm_hist: std::collections::VecDeque<(f64, kin::V3, f64)>,
+    /// skillarm 이 알려 준 지금 스킬(`/api/skill?name=…`)과 시각
+    pub skill: Option<(String, f64)>,
+    /// 뷰어 view.json 을 마지막으로 쓴 내용(시각 뺀 것): 바뀔 때만 다시 씀
+    pub view_sig: u64,
+    /// 점 지도 PLY 판: (점 지도 판, 점 수), 물체별 (판, 점 수)
+    pub pts: viewer::Pts,
+    pub pts_written: Option<Instant>,
+}
+
+pub struct Last {
+    pub t: f64,
+    pub jpg: Arc<Vec<u8>>,
+    pub state: [f64; 6],
+    pub cam: kin::Pose,
+    pub intr: kin::Intr,
+    pub dets: Vec<pipe::DetView>,
+    pub timing: pipe::Timing,
+    pub skipped: Option<&'static str>,
+    pub moving: bool,
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub frames: u64,
+    pub dropped: u64,
+    pub total_ms: std::collections::VecDeque<f64>,
+    pub latency_ms: std::collections::VecDeque<f64>,
+    pub proc_times: std::collections::VecDeque<f64>,
+    pub saves: u64,
+    pub save_ms: f64,
+}
+fn pct(v: &std::collections::VecDeque<f64>, p: f64) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mut s: Vec<f64> = v.iter().copied().collect();
+    s.sort_by(|a, b| a.total_cmp(b));
+    s[((s.len() - 1) as f64 * p).round() as usize]
+}
+impl Stats {
+    pub fn json(&self) -> Value {
+        let rate = if self.proc_times.len() > 1 {
+            (self.proc_times.len() - 1) as f64 / (self.proc_times.back().unwrap() - self.proc_times.front().unwrap()).max(1e-3)
+        } else {
+            0.0
+        };
+        let r1 = |x: f64| (x * 10.0).round() / 10.0;
+        json!({"frames": self.frames, "dropped": self.dropped, "proc_fps": r1(rate),
+            "proc_ms_p50": r1(pct(&self.total_ms, 0.5)), "proc_ms_p95": r1(pct(&self.total_ms, 0.95)),
+            "latency_ms_p50": r1(pct(&self.latency_ms, 0.5)), "latency_ms_p95": r1(pct(&self.latency_ms, 0.95)),
+            "saves": self.saves, "save_ms": r1(self.save_ms)})
+    }
+}
+
+fn load_models(a: &Args) -> (pipe::Perception, Option<Arc<vision::text::TextEnc>>, Vec<(String, Arc<Vec<f32>>)>) {
+    vision::set_ep(&a.ep);
+    let seg = vision::seg::Seg::new(&a.models.join("ObjectSAM-v21L.onnx"), a.threads, a.conf).unwrap_or_else(|e| panic!("{e}"));
+    let emb = vision::embed::Embed::new(&a.models.join("siglip2-base-patch32-256/vision_model.onnx"), a.threads).unwrap_or_else(|e| panic!("{e}"));
+    let text = vision::text::TextEnc::load(&a.models.join("siglip2-base-patch32-256"), 4).ok().map(Arc::new);
+    if !a.vocab.exists() {
+        let list = a.vocab.with_extension("txt");
+        let enc = text.as_ref().expect("이름 표를 만들려면 글 인코더가 필요");
+        let n = vision::text::Vocab::encode_file(enc, &list, &a.vocab).unwrap();
+        eprintln!("vocab: {} 이름 → {}", n, a.vocab.display());
+    }
+    let vocab = vision::text::Vocab::read(&a.vocab).unwrap_or_else(|e| panic!("{e}"));
+    let qv: Vec<(String, Arc<Vec<f32>>)> = vocab.names.iter().cloned().zip(vocab.vecs.iter().cloned()).collect();
+    let mono = match a.depth.as_str() {
+        "plane" => None,
+        m => {
+            let mut mo = depth::Mono::new(&a.models.join(format!("depth/{m}.onnx")), if m.starts_with("metric3d") { depth::Kind::Depth } else { depth::Kind::Disparity }, a.threads)
+                .unwrap_or_else(|e| panic!("{e}"));
+            mo.gamma = a.depth_gamma;
+            Some(mo)
+        }
+    };
+    let per = pipe::Perception {
+        seg, emb, vocab, depth: Box::new(kin::DeskPlane { desk_z: kin::DESK_Z }), mono, depth_ms: 0.0, plane_h: 0.006,
+        pmap: Default::default(), obj_pts: Default::default(), obj_dirty: Default::default(), pmap_ms: 0.0,
+    };
+    (per, text, qv)
+}
+
+fn save(app: &mut App, t: f64) {
+    let t0 = Instant::now();
+    let dir = app.dir.clone();
+    let wrote_mem = app.mem.dirty;
+    match memory::store::save(&mut app.mem, &dir, t) {
+        Ok(n) if n > 0 => {
+            app.stats.saves += 1;
+            app.stats.save_ms = t0.elapsed().as_secs_f64() * 1e3;
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("save {}: {e}", dir.display()),
+    }
+    for (id, b) in app.crops.drain(..) {
+        let _ = std::fs::create_dir_all(dir.join("crops"));
+        let p = dir.join(format!("crops/O{id}.jpg"));
+        let tmp = p.with_extension("jpg.tmp");
+        if std::fs::write(&tmp, &b).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+    if wrote_mem || app.objects_cache.is_null() {
+        app.objects_cache = memory::store::objects_json(&app.mem, t);
+        app.cache_t = t;
+        let cam = app.last.as_ref().map(|l| l.cam);
+        let tcp = app.arm_hist.back().map(|h| h.1);
+        if let Err(e) = viewer::write(&app.mem, &dir, t, cam.as_ref(), tcp, &app.pts) {
+            eprintln!("viewer files: {e}");
+        }
+    }
+}
+
+fn main() {
+    let mut it = std::env::args().skip(1);
+    let cmd = it.next().unwrap_or_else(|| "run".into());
+    match cmd.as_str() {
+        "run" => run(parse(it)),
+        "query" => {
+            let rest: Vec<String> = it.collect();
+            let q = rest.last().cloned().expect("query text");
+            let a = parse(rest[..rest.len() - 1].iter().cloned());
+            let robot = load_robot();
+            let mut mem = Memory::new(robot, Params::default());
+            memory::store::load(&mut mem, &a.mem).unwrap();
+            let text = vision::text::TextEnc::load(&a.models.join("siglip2-base-patch32-256"), 4).unwrap();
+            let vocab = vision::text::Vocab::read(&a.vocab).unwrap();
+            let qv: Vec<(String, Arc<Vec<f32>>)> = vocab.names.iter().cloned().zip(vocab.vecs.iter().cloned()).collect();
+            let enc = |s: &str| text.encode(s).ok();
+            let r = memory::query::query(&mem, &q, source::now(), &enc, &qv, 3, 0.2, false);
+            println!("{}", serde_json::to_string_pretty(&r).unwrap());
+        }
+        "encode-vocab" => {
+            let list = home(&it.next().expect("list"));
+            let out = home(&it.next().expect("out"));
+            let text = vision::text::TextEnc::load(&home("~/pam/models/siglip2-base-patch32-256"), 8).unwrap();
+            let n = vision::text::Vocab::encode_file(&text, &list, &out).unwrap();
+            println!("{n} names → {}", out.display());
+        }
+        "lagscan" => {
+            let rest: Vec<String> = it.collect();
+            let dir = home(&rest[0]);
+            let a = parse(rest[1..].iter().cloned());
+            let (mut per, _, _) = load_models(&a);
+            eval::lagscan(&mut per, &dir, &load_robot());
+        }
+        "depthcmp" => {
+            let rest: Vec<String> = it.collect();
+            let dir = home(&rest[0]);
+            let a = parse(rest[1..].iter().cloned());
+            let (mut per, _, _) = load_models(&a);
+            let mut models = vec![];
+            for (p, k) in [("da2-small", depth::Kind::Disparity), ("da2-base", depth::Kind::Disparity), ("metric3d-vit-small", depth::Kind::Depth)] {
+                for g in [None, Some(0.27), Some(1.0)] {
+                    models.push((format!("~/pam/models/depth/{p}.onnx"), k, g));
+                }
+            }
+            eval::depthcmp(&mut per, &dir, &load_robot(), &models, a.lag);
+        }
+        "robot-assets" => {
+            // sgview 로봇 모델(robot.json + GLB)을 MJCF 에서: pam robot-assets viewer/sgview/assets/robot
+            let out = home(&it.next().expect("out dir"));
+            let robot = load_robot();
+            let n = robot.export_viewer_assets(&home("~/skillarm/models/so101/assets"), &out).unwrap();
+            println!("{n} meshes → {}", out.display());
+        }
+        "selfmask" => {
+            // 확인용: 사진 위에 자기 마스크를 빨갛게 겹쳐 png 로
+            let (jpg, grip, out) = (home(&it.next().unwrap()), it.next().unwrap().parse::<f64>().unwrap(), home(&it.next().unwrap()));
+            let robot = load_robot();
+            let ex = pipe::Excl::new(&robot, &home("~/skillarm/models/so101/assets"));
+            let (mut rgb, w, h) = pipe::decode(&std::fs::read(jpg).unwrap()).unwrap();
+            let intr = robot.intrinsics(w, h);
+            let e = ex.now(&robot, -0.17453 + 1.91986 * grip, &intr);
+            for y in 0..h {
+                for x in 0..w {
+                    let o = (y * w + x) * 3;
+                    if e.contains(x as f64, y as f64) {
+                        rgb[o] = 255;
+                    } else if e.near(x, y) {
+                        rgb[o + 2] = 255;
+                    }
+                }
+            }
+            image::save_buffer(&out, &rgb, w as u32, h as u32, image::ExtendedColorType::Rgb8).unwrap();
+        }
+        _ => panic!("명령: run | query | encode-vocab | lagscan | selfmask"),
+    }
+}
+
+fn run(a: Args) {
+    let robot = load_robot();
+    let (mut per, text, qv) = load_models(&a);
+    let mut mem = Memory::new(robot, Params::default());
+    std::fs::create_dir_all(&a.mem).unwrap();
+    let n = memory::store::load(&mut mem, &a.mem).unwrap_or_else(|e| panic!("{e}"));
+    eprintln!("memory {}: 물체 {n} 개를 읽음, 다음 번호 {}", a.mem.display(), mem.next_id);
+    let have: HashSet<u32> = mem.objects.iter().map(|o| o.id).filter(|id| a.mem.join(format!("crops/O{id}.jpg")).exists()).collect();
+    let app = Arc::new(Mutex::new(App { mem, dir: a.mem.clone(), objects_cache: Value::Null, cache_t: 0.0, last: None, stats: Stats::default(), crops: vec![], arm_hist: Default::default(), skill: None, view_sig: 0, pts: Default::default(), pts_written: None }));
+    {
+        let mut g = app.lock().unwrap();
+        let t = source::now();
+        save(&mut g, t);
+    }
+    let live = if a.live { Some(source::start_live(a.servo.clone(), a.camera.clone())) } else { None };
+    if let Some(s) = &a.serve {
+        // 원본 sgview 서버: 기억 폴더의 view.json(pam 이 원본 형식으로 씀)을 3D 로 보이고 글 검색, + 더한 끝점(질의 · 손목 카메라 · 팔)
+        let (bind, port) = s.rsplit_once(':').expect("--serve 주소:포트");
+        sgview::set_extra(srv::extra(server_handler(app.clone(), live.clone(), text.clone(), qv.clone(), a.lag)));
+        let c = sgview::Config {
+            dir: Some(a.mem.to_string_lossy().into_owned()),
+            port: port.parse().unwrap(),
+            bind: bind.to_string(),
+            search_model: Some(a.models.join("siglip2-base-patch32-256").to_string_lossy().into_owned()),
+            vocab: Some(a.vocab.to_string_lossy().into_owned()),
+            encode_vocab: None,
+        };
+        std::thread::Builder::new().name("sgview".into()).spawn(move || sgview::serve(c)).unwrap();
+    }
+    let excl = {
+        let g = app.lock().unwrap();
+        pipe::Excl::new(&g.mem.robot, &home("~/skillarm/models/so101/assets"))
+    };
+    let mut have_crop = have;
+    let mut ev = a.eval.as_ref().map(|_| eval::Eval::default());
+    let enc_fn = |s: &str| text.as_ref().and_then(|t| t.encode(s).ok());
+    let mut last_save = Instant::now();
+    if !a.replay.is_empty() {
+        let mut items = vec![];
+        for r in &a.replay {
+            items.extend(source::load(r, a.lag).unwrap_or_else(|e| panic!("{e}")));
+        }
+        if let Some((x, y)) = a.eps {
+            items.retain(|i| i.gt.is_none_or(|g| g.0 >= x && g.0 <= y));
+        }
+        items.sort_by(|x, y| x.t.total_cmp(&y.t));
+        // --repeat N(시연): 같은 기록을 N 번 이어 붙임(다음 판은 시각을 그만큼 뒤로)
+        if a.repeat > 1 && !items.is_empty() {
+            let span = items.last().unwrap().t - items[0].t + 5.0;
+            let one = items.clone();
+            for r in 1..a.repeat {
+                items.extend(one.iter().map(|i| source::Item { t: i.t + span * r as f64, ..i.clone() }));
+            }
+        }
+        eprintln!("replay: 장면 {} 개", items.len());
+        let t_wall = Instant::now();
+        let t_first = items.first().map(|i| i.t).unwrap_or(0.0);
+        // --realtime(시연): 기록 시각을 지금으로 옮겨 실시간처럼
+        let a = Args { time_offset: if a.realtime && a.time_offset == 0.0 { source::now() - t_first } else { a.time_offset }, ..a };
+        for (k, it) in items.iter().enumerate().take(a.max_frames) {
+            // --realtime: 기록 시각대로(실시간처럼) 흘려 넣음. 쉬는 틈(에피소드 사이)이 5 초 넘으면 5 초로 줄임
+            if a.realtime {
+                let gap_cut: f64 = items[..=k].windows(2).map(|w| (w[1].t - w[0].t - 5.0).max(0.0)).sum();
+                let due = it.t - t_first - gap_cut;
+                let el = t_wall.elapsed().as_secs_f64();
+                if due > el {
+                    std::thread::sleep(Duration::from_secs_f64(due - el));
+                }
+            }
+            if k % a.every != 0 && it.gt.is_none_or(|g| g.3 > 1) {
+                continue;
+            }
+            let t = it.t + a.time_offset;
+            let jpg = Arc::new(std::fs::read(&it.jpg).unwrap());
+            if let Some(e) = ev.as_mut() {
+                let g = app.lock().unwrap();
+                e.before_frame(it, &g.mem, t, &enc_fn, &qv);
+            }
+            let moving = it.speed > a.speed_gate;
+            let mut g = app.lock().unwrap();
+            let app_ref = &mut *g;
+            let out = per.process_gated(&mut app_ref.mem, &jpg, &it.state, t, &excl, &mut have_crop, &mut app_ref.crops, moving);
+            match out {
+                Ok(o) => {
+                    let tm = o.timing.total_ms;
+                    app_ref.stats.frames += 1;
+                    app_ref.stats.total_ms.push_back(tm);
+                    app_ref.stats.proc_times.push_back(t_wall.elapsed().as_secs_f64());
+                    while app_ref.stats.total_ms.len() > 300 {
+                        app_ref.stats.total_ms.pop_front();
+                        app_ref.stats.proc_times.pop_front();
+                    }
+                    if let Some(e) = ev.as_mut() {
+                        e.after_frame(it, &app_ref.mem, &o, t);
+                    }
+                    app_ref.last = Some(Last { t, jpg, state: it.state, cam: o.cam, intr: o.intr, dets: o.dets, timing: o.timing, skipped: o.skipped, moving });
+                    write_points(&mut per, app_ref);
+                    after_frame(app_ref, t);
+                }
+                Err(e) => eprintln!("{}: {e}", it.jpg.display()),
+            }
+            if app_ref.stats.frames % 15 == 0 {
+                app_ref.mem.merge_pass(t);
+            }
+            if last_save.elapsed() > Duration::from_secs(2) {
+                save(app_ref, t);
+                last_save = Instant::now();
+            }
+            if k % 200 == 0 {
+                eprintln!("[{k}/{}] {} 물체 {} (굳음 {}) {}", items.len(), it.src, app_ref.mem.objects.len(), app_ref.mem.objects.iter().filter(|o| o.confirmed).count(), app_ref.stats.json());
+            }
+        }
+        let mut g = app.lock().unwrap();
+        let t_m = items.last().map(|i| i.t + a.time_offset).unwrap_or(0.0);
+        g.mem.merge_pass(t_m);
+        let t_end = items.last().map(|i| i.t + a.time_offset).unwrap_or(0.0);
+        save(&mut g, t_end);
+        if let (Some(e), Some(p)) = (ev.as_mut(), &a.eval) {
+            e.finish(&g.mem, t_end, &enc_fn, &qv);
+            // 합치기 기록: "O<b> 를 O<a> 로 합침"
+            for l in std::fs::read_to_string(g.dir.join("history.jsonl")).unwrap_or_default().lines() {
+                if let Ok(v) = serde_json::from_str::<Value>(l) {
+                    if let Some(n) = v["note"].as_str() {
+                        if let Some((b, a)) = n.split_once(" 를 ") {
+                            let num = |x: &str| x.trim().trim_start_matches('O').split(' ').next().and_then(|y| y.parse::<u32>().ok());
+                            if let (Some(b), Some(a)) = (num(b), num(a)) {
+                                e.alias.insert(b, a);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut r = e.report();
+            r["stats"] = g.stats.json();
+            std::fs::write(p, serde_json::to_vec_pretty(&r).unwrap()).unwrap();
+            eprintln!("eval → {}", p.display());
+        }
+        eprintln!("done: {}", g.stats.json());
+        drop(g);
+        if a.hold && a.serve.is_some() {
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+        return;
+    }
+    // 실시간: 가장 새 사진만 처리(밀리면 건너뜀)
+    let live = live.expect("--replay 또는 --live");
+    let mut last_seq = 0u64;
+    loop {
+        let f = live.frame.lock().unwrap().clone();
+        let Some((tf, jpg, seq)) = f else {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        if seq == last_seq {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        // 사진에 보이는 팔 = 사진 도착 시각 − 지연의 관절값(보간)
+        let ts = tf - a.lag;
+        let Some(ticks) = live.state_at(ts) else {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        let ticks_prev = live.state_at(ts - 0.1).unwrap_or(ticks.clone());
+        let q = kin::ticks_to_rad(&ticks);
+        let qp = kin::ticks_to_rad(&ticks_prev);
+        let speed = (0..5).map(|k| (q[k] - qp[k]).abs()).fold(0.0, f64::max) / 0.1;
+        let state = [q[0], q[1], q[2], q[3], q[4], kin::grip_norm_from_ticks(ticks[5])];
+        let dropped = if last_seq > 0 { seq - last_seq - 1 } else { 0 };
+        last_seq = seq;
+        let moving = speed > a.speed_gate;
+        let mut g = app.lock().unwrap();
+        let app_ref = &mut *g;
+        app_ref.stats.dropped += dropped;
+        match per.process_gated(&mut app_ref.mem, &jpg, &state, tf, &excl, &mut have_crop, &mut app_ref.crops, moving) {
+            Ok(o) => {
+                app_ref.stats.frames += 1;
+                app_ref.stats.total_ms.push_back(o.timing.total_ms);
+                app_ref.stats.latency_ms.push_back((source::now() - tf) * 1e3);
+                app_ref.stats.proc_times.push_back(source::now());
+                while app_ref.stats.total_ms.len() > 300 {
+                    app_ref.stats.total_ms.pop_front();
+                    app_ref.stats.proc_times.pop_front();
+                }
+                while app_ref.stats.latency_ms.len() > 300 {
+                    app_ref.stats.latency_ms.pop_front();
+                }
+                app_ref.last = Some(Last { t: tf, jpg, state, cam: o.cam, intr: o.intr, dets: o.dets, timing: o.timing, skipped: o.skipped, moving });
+                write_points(&mut per, app_ref);
+                after_frame(app_ref, tf);
+            }
+            Err(e) => eprintln!("frame: {e}"),
+        }
+        if app_ref.stats.frames % 15 == 0 {
+            app_ref.mem.merge_pass(tf);
+        }
+        if last_save.elapsed() > Duration::from_secs(2) {
+            save(app_ref, source::now());
+            last_save = Instant::now();
+            if app_ref.stats.frames % 50 < 3 {
+                eprintln!("live: {}", app_ref.stats.json());
+            }
+        }
+    }
+}
+
+/// 점 지도 · 물체 점 PLY 를 바뀐 것만, 1 초에 한 번까지(원자적 교체)
+fn write_points(per: &mut pipe::Perception, app: &mut App) {
+    if app.pts_written.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+        return;
+    }
+    let dir = app.dir.clone();
+    let _ = std::fs::create_dir_all(dir.join("objects"));
+    let w = |p: &Path, b: &[u8]| {
+        let tmp = p.with_extension("ply.tmp");
+        std::fs::write(&tmp, b).and_then(|_| std::fs::rename(&tmp, p))
+    };
+    if per.pmap.changed && w(&dir.join("scene_points.ply"), &per.pmap.ply()).is_ok() {
+        per.pmap.changed = false;
+        app.pts.scene = (app.pts.scene.0 + 1, per.pmap.len());
+    }
+    for id in per.obj_dirty.drain() {
+        if let Some(p) = per.obj_pts.get(&id) {
+            if w(&dir.join(format!("objects/O{id}_points.ply")), &common::img::ply(p)).is_ok() {
+                let e = app.pts.objs.entry(id).or_insert((0, 0));
+                *e = (e.0 + 1, p.len());
+            }
+        }
+    }
+    app.pts_written = Some(Instant::now());
+}
+
+/// 장면마다: 팔 이력 + 뷰어 view.json(바뀐 것이 있을 때만, 원자적 교체 — sgview 가 보고 바뀐 몫을 밀어 줌)
+fn after_frame(app: &mut App, t: f64) {
+    let Some(l) = &app.last else { return };
+    let q = kin::rec_to_rad(&l.state);
+    let tcp = app.mem.robot.tcp(&q).p;
+    app.arm_hist.push_back((t, tcp, l.state[5]));
+    while app.arm_hist.len() > 60 {
+        app.arm_hist.pop_front();
+    }
+    let cam = l.cam;
+    let sig = viewer::signature(&app.mem, Some(tcp)) ^ app.pts.sig();
+    if sig != app.view_sig {
+        app.view_sig = sig;
+        let dir = app.dir.clone();
+        if let Err(e) = viewer::write(&app.mem, &dir, t, Some(&cam), Some(tcp), &app.pts) {
+            eprintln!("viewer files: {e}");
+        }
+    }
+}
+
+/// 팔이 지금 하는 일(관절 속도 · 집게 · 쥠으로 추정): 정지 · 이동 중 · 내려가는 중 · 올라가는 중 · 집는 중 · 쥠 · 들어 올림
+fn arm_status(hist: &[(f64, kin::V3, f64)], held: bool) -> (&'static str, f64, f64) {
+    let Some(&(t1, p1, g1)) = hist.last() else { return ("모름", 0.0, 0.0) };
+    let (t0, p0, g0) = hist.iter().rev().find(|h| t1 - h.0 >= 0.2).copied().unwrap_or((t1, p1, g1));
+    let dt = (t1 - t0).max(1e-3);
+    let v = kin::norm(kin::sub(p1, p0)) / dt;
+    let vz = (p1[2] - p0[2]) / dt;
+    let dg = (g1 - g0) / dt;
+    let s = if held && vz > 0.02 {
+        "들어 올림(쥠)"
+    } else if held {
+        "쥠"
+    } else if dg < -0.3 {
+        "집는 중"
+    } else if v < 0.01 {
+        "정지"
+    } else if vz < -0.02 {
+        "내려가는 중"
+    } else if vz > 0.02 {
+        "올라가는 중"
+    } else {
+        "이동 중"
+    };
+    (s, v, g1)
+}
+
+fn polygon_area(p: &[[f64; 2]]) -> f64 {
+    let n = p.len();
+    (0..n).map(|i| p[i][0] * p[(i + 1) % n][1] - p[(i + 1) % n][0] * p[i][1]).sum::<f64>().abs() / 2.0
+}
+
+fn r3(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
+}
+
+/// 기억 물체를 지금 카메라 화면에 투영(정규화 좌표 다각형)
+fn overlay(mem: &Memory, cam: &kin::Pose, intr: &kin::Intr, t: f64) -> Vec<Value> {
+    let mut v = vec![];
+    for o in mem.objects.iter().filter(|o| o.confirmed) {
+        let (c, s) = (o.yaw.cos(), o.yaw.sin());
+        let (hl, hw) = (o.size[0] / 2.0, o.size[1] / 2.0);
+        let mut poly = vec![];
+        for p in [[hl, hw], [hl, -hw], [-hl, -hw], [-hl, hw]] {
+            let w = [o.pos[0] + c * p[0] - s * p[1], o.pos[1] + s * p[0] + c * p[1], o.pos[2]];
+            if let Some((u, vv, _)) = intr.project(cam, w) {
+                poly.push(json!([r3(u / intr.w as f64), r3(vv / intr.h as f64)]));
+            }
+        }
+        if poly.len() == 4 {
+            v.push(json!({"id": o.id, "name": o.display_name(), "conf": r3(o.conf_now(t, &mem.p) as f64), "state": o.state, "poly": poly}));
+        }
+    }
+    v
+}
+
+fn server_handler(
+    app: Arc<Mutex<App>>, live: Option<Arc<source::Live>>, text: Option<Arc<vision::text::TextEnc>>, qv: Vec<(String, Arc<Vec<f32>>)>, lag: f64,
+) -> srv::Handler {
+    Arc::new(move |req: &srv::Request| {
+        let now = || live.as_ref().map(|_| source::now());
+        match req.path.as_str() {
+            "/api/state" => {
+                let g = app.lock().unwrap();
+                let t = now().unwrap_or(g.last.as_ref().map(|l| l.t).unwrap_or(g.cache_t));
+                // 카메라 시야가 책상에 닿는 네 모서리
+                let cam = g.last.as_ref().map(|l| {
+                    let dp = kin::DeskPlane { desk_z: kin::DESK_Z };
+                    use kin::DepthSource;
+                    let corners: Vec<Value> = [(0.0, 0.0), (l.intr.w as f64, 0.0), (l.intr.w as f64, l.intr.h as f64), (0.0, l.intr.h as f64)]
+                        .iter()
+                        .map(|&(u, v)| dp.point(&l.cam, &l.intr, u, v, 0.0).map(|p| json!([r3(p[0]), r3(p[1])])).unwrap_or(Value::Null))
+                        .collect();
+                    json!({"t": l.t, "pos": [r3(l.cam.p[0]), r3(l.cam.p[1]), r3(l.cam.p[2])], "desk_corners": corners,
+                        "skipped": l.skipped, "moving": l.moving, "timing": l.timing, "joints": l.state})
+                });
+                let mut objs = g.objects_cache.clone();
+                // 확신도는 지금 시각으로
+                if let Some(arr) = objs["objects"].as_array_mut() {
+                    for o in arr {
+                        if let Some(m) = g.mem.objects.iter().find(|m| Some(m.id as u64) == o["id"].as_u64()) {
+                            o["confidence"] = json!(r3(m.conf_now(t, &g.mem.p) as f64));
+                            o["spread_cm"] = json!(r3(m.spread.sqrt() * 100.0));
+                        }
+                    }
+                }
+                let ev = std::fs::read_to_string(g.dir.join("history.jsonl")).unwrap_or_default();
+                let tail: Vec<Value> = ev.lines().rev().take(30).filter_map(|l| serde_json::from_str(l).ok()).collect();
+                srv::Response::json(&json!({"t": t, "memory": objs, "camera": cam, "events": tail, "stats": g.stats.json(),
+                    "live": live.is_some(), "state_ok": live.as_ref().map(|l| l.state_ok.load(std::sync::atomic::Ordering::Relaxed)),
+                    "camera_fps": live.as_ref().map(|l| r3(*l.frame_fps.lock().unwrap()))}))
+            }
+            "/api/frame.jpg" => {
+                if let Some(l) = &live {
+                    if let Some((_, b, _)) = l.frame.lock().unwrap().clone() {
+                        return srv::Response::bytes("image/jpeg", b.to_vec());
+                    }
+                }
+                let g = app.lock().unwrap();
+                match &g.last {
+                    Some(l) => srv::Response::bytes("image/jpeg", l.jpg.to_vec()),
+                    None => srv::Response::not_found(),
+                }
+            }
+            "/api/overlay" => {
+                // 지금 보여 주는 사진의 팔 자세로 기억 물체 투영
+                let g = app.lock().unwrap();
+                let (cam, intr, t, dets) = if let Some(l) = &live {
+                    let f = l.frame.lock().unwrap().clone();
+                    match f.and_then(|(tf, _, _)| l.state_at(tf - lag).map(|s| (tf, s))) {
+                        Some((tf, ticks)) => {
+                            let q = kin::ticks_to_rad(&ticks);
+                            let same = g.last.as_ref().is_some_and(|x| (x.t - tf).abs() < 1e-6);
+                            let intr = g.last.as_ref().map(|x| x.intr).unwrap_or(kin::Intr::new(640, 480, g.mem.robot.cam.fovy_deg));
+                            (g.mem.robot.camera(&q), intr, tf, if same { g.last.as_ref().map(|x| x.dets.clone()) } else { None })
+                        }
+                        None => return srv::Response::json(&json!({"objects": [], "dets": []})),
+                    }
+                } else {
+                    match &g.last {
+                        Some(l) => (l.cam, l.intr, l.t, Some(l.dets.clone())),
+                        None => return srv::Response::json(&json!({"objects": [], "dets": []})),
+                    }
+                };
+                let dv: Vec<Value> = dets
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|d| d.kept)
+                    .map(|d| json!({"box": [r3(d.bbox[0] as f64 / intr.w as f64), r3(d.bbox[1] as f64 / intr.h as f64), r3(d.bbox[2] as f64 / intr.w as f64), r3(d.bbox[3] as f64 / intr.h as f64)], "id": d.id}))
+                    .collect();
+                srv::Response::json(&json!({"t": t, "objects": overlay(&g.mem, &cam, &intr, t), "dets": dv}))
+            }
+            "/api/query" => {
+                let q = req.arg("q").unwrap_or("").to_string();
+                let k: usize = req.arg("k").and_then(|x| x.parse().ok()).unwrap_or(3);
+                let full = req.arg("full") == Some("1");
+                let t_q = Instant::now();
+                // 글 벡터는 잠금 밖에서(처리 스레드를 막지 않게)
+                let enc = |s: &str| text.as_ref().and_then(|tx| tx.encode(s).ok());
+                let _ = enc(&q);
+                let g = app.lock().unwrap();
+                let t = now().unwrap_or(g.last.as_ref().map(|l| l.t).unwrap_or(g.cache_t));
+                let mut r = memory::query::query(&g.mem, &q, t, &enc, &qv, k, 0.2, full);
+                r["ms"] = json!((t_q.elapsed().as_secs_f64() * 1e4).round() / 10.0);
+                srv::Response::json(&r)
+            }
+            "/api/brief" => {
+                let budget: usize = req.arg("budget").and_then(|x| x.parse().ok()).unwrap_or(400);
+                let g = app.lock().unwrap();
+                let t = now().unwrap_or(g.last.as_ref().map(|l| l.t).unwrap_or(g.cache_t));
+                srv::Response::bytes("text/markdown; charset=utf-8", memory::store::brief(&g.mem, t, budget).into_bytes())
+            }
+            p if p.starts_with("/api/object/") => {
+                let id: u32 = p.trim_start_matches("/api/object/").trim_start_matches('O').parse().unwrap_or(0);
+                let g = app.lock().unwrap();
+                let t = now().unwrap_or(g.last.as_ref().map(|l| l.t).unwrap_or(g.cache_t));
+                match g.mem.objects.iter().find(|o| o.id == id) {
+                    Some(o) => {
+                        let mut v = memory::store::object_json(&g.mem, o, t);
+                        // 덩치 큰 진단 필드는 뺌
+                        for k in ["color", "rays"] {
+                            v.as_object_mut().unwrap().remove(k);
+                        }
+                        srv::Response::json(&v)
+                    }
+                    None => srv::Response::not_found(),
+                }
+            }
+            "/api/arm" => {
+                // 지금 팔 자세(FK 몸체 원점들) — 뷰어가 책상 지도에 팔을 그림
+                let g = app.lock().unwrap();
+                let st = live.as_ref().and_then(|l| l.state_at(source::now())).map(|t| {
+                    let q = kin::ticks_to_rad(&t);
+                    [q[0], q[1], q[2], q[3], q[4], kin::grip_norm_from_ticks(t[5])]
+                }).or(g.last.as_ref().map(|l| l.state));
+                match st {
+                    Some(s) => {
+                        let q = kin::rec_to_rad(&s);
+                        let pts: Vec<Value> = g.mem.robot.body_points(&q).into_iter().map(|(n, p)| json!({"name": n, "p": [r3(p[0]), r3(p[1]), r3(p[2])]})).collect();
+                        let cam = g.mem.robot.camera(&q);
+                        let tcp = g.mem.robot.tcp(&q);
+                        let held = g.mem.objects.iter().any(|o| o.state == memory::State::Held);
+                        // 실시간: 관절 고리에서 지난 0.4 s 의 집게 끝, 재생: 처리한 장면 이력
+                        let hist: Vec<(f64, kin::V3, f64)> = match &live {
+                            Some(l) => {
+                                let now = source::now();
+                                (0..5).filter_map(|k| {
+                                    let tt = now - 0.4 + 0.1 * k as f64;
+                                    l.state_at(tt).map(|t| {
+                                        let qq = kin::ticks_to_rad(&t);
+                                        (tt, g.mem.robot.tcp(&qq).p, kin::grip_norm_from_ticks(t[5]))
+                                    })
+                                }).collect()
+                            }
+                            None => g.arm_hist.iter().copied().collect(),
+                        };
+                        let (status, speed, _) = arm_status(&hist, held);
+                        let skill = g.skill.as_ref().filter(|s| source::now() - s.1 < 600.0).map(|s| s.0.clone());
+                        srv::Response::json(&json!({"status": status, "tcp_speed": r3(speed), "skill": skill, "joints": {"shoulder_pan": q[0], "shoulder_lift": q[1], "elbow_flex": q[2], "wrist_flex": q[3], "wrist_roll": q[4], "gripper": q[5]}, "bodies": pts, "tcp": [r3(tcp.p[0]), r3(tcp.p[1]), r3(tcp.p[2])], "cam": [r3(cam.p[0]), r3(cam.p[1]), r3(cam.p[2])], "grip": s[5]}))
+                    }
+                    None => srv::Response::json(&json!({"bodies": []})),
+                }
+            }
+            "/api/intent" => {
+                // 뷰어에서 누른 요청(집기 · 여기로 옮기기)을 기록만 함(팔 명령은 보내지 않음, skillarm 스킬이 읽어 감).
+                // ?kind=pick&id=35 · ?kind=place&x=0.2&y=0.05[&id=35] → intents.jsonl 에 한 줄. 인자 없이 부르면 최근 20 개
+                let g = app.lock().unwrap();
+                let path = g.dir.join("intents.jsonl");
+                match req.arg("kind") {
+                    Some(kind) if kind == "pick" || kind == "place" => {
+                        let num = |k: &str| req.arg(k).and_then(|v| v.parse::<f64>().ok());
+                        let id = req.arg("id").and_then(|v| v.parse::<u32>().ok());
+                        let o = id.and_then(|i| g.mem.objects.iter().find(|o| o.id == i));
+                        let e = json!({"t": source::now(), "kind": kind, "id": id, "name": o.map(|o| o.display_name()),
+                            "x": num("x"), "y": num("y"), "obj_pos": o.map(|o| [r3(o.pos[0]), r3(o.pos[1]), r3(o.pos[2])]), "status": "requested"});
+                        use std::io::Write;
+                        let ok = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| writeln!(f, "{e}")).is_ok();
+                        srv::Response::json(&json!({"ok": ok, "intent": e}))
+                    }
+                    _ => {
+                        let txt = std::fs::read_to_string(&path).unwrap_or_default();
+                        let v: Vec<Value> = txt.lines().rev().take(20).filter_map(|l| serde_json::from_str(l).ok()).collect();
+                        srv::Response::json(&json!({"intents": v}))
+                    }
+                }
+            }
+            "/api/twin/scene" => {
+                // 디지털 트윈 장면(pam-physics 가 읽음): 책상 평면 + 팔 MJCF(+ 고정대) + 지금 관절값 + 기억 물체(3D 점 · 외곽선 · 높이 · 질량 추정)
+                let g = app.lock().unwrap();
+                let q = g.last.as_ref().map(|l| l.state);
+                let objs: Vec<Value> = g.mem.objects.iter().filter(|o| o.confirmed && o.state != memory::State::Moved).map(|o| {
+                    let area = polygon_area(&o.shape).max(o.size[0] * o.size[1] * 0.5);
+                    json!({"id": o.id, "name": o.display_name(), "state": o.state, "pos": o.pos, "yaw": o.yaw, "size": o.size,
+                        "outline": o.shape, "height": o.size[2], "points_ply": format!("objects/O{}_points.ply", o.id),
+                        "mass_kg": r3((area * o.size[2] * 600.0).max(0.005)), "friction": 1.0})
+                }).collect();
+                srv::Response::json(&json!({"version": 1, "frame": memory::store::FRAME_NOTE,
+                    "desk": {"z": kin::DESK_Z, "normal": [0, 0, 1]},
+                    "robot": {"mjcf": home(MJCF).to_string_lossy(), "attach_mm": [{"body": "gripper", "stl": home("~/skillarm/models/so101/accessories/c270_wrist_mount.stl").to_string_lossy()}],
+                        "qpos": q.map(|s| kin::rec_to_rad(&s))},
+                    "scene_points_ply": "scene_points.ply", "objects": objs}))
+            }
+            p if p.starts_with("/api/twin/") => {
+                // 자리만: /api/twin/plan(끌어 놓기 → 집기 · IK · 물리 미리보기), /api/twin/step — pam-physics 가 붙으면 채움
+                srv::Response { status: 501, ctype: "application/json", body: br#"{"error":"pam-physics not linked yet","see":"docs/twin.md"}"#.to_vec() }
+            }
+            "/api/skill" => {
+                // skillarm 이 지금 실행하는 스킬을 알려 줌(뷰어 상태 줄에 보임): /api/skill?name=pick eraser, 빈 이름이면 지움
+                let mut g = app.lock().unwrap();
+                g.skill = req.arg("name").filter(|n| !n.is_empty()).map(|n| (n.to_string(), source::now()));
+                srv::Response::json(&json!({"ok": true}))
+            }
+            "/api/label" => {
+                let (Some(id), Some(name)) = (req.arg("id").and_then(|x| x.parse().ok()), req.arg("name")) else {
+                    return srv::Response { status: 400, ctype: "text/plain", body: b"id, name".to_vec() };
+                };
+                let mut g = app.lock().unwrap();
+                let t = now().unwrap_or(g.cache_t);
+                let ok = g.mem.set_label(id, name, t);
+                save(&mut g, t);
+                srv::Response::json(&json!({"ok": ok}))
+            }
+            p if p.starts_with("/crops/") || p == "/objects.json" || p == "/desk.md" || p == "/history.jsonl" => {
+                let g = app.lock().unwrap();
+                let rel = p.trim_start_matches('/');
+                if rel.contains("..") {
+                    return srv::Response::not_found();
+                }
+                match std::fs::read(g.dir.join(rel)) {
+                    Ok(b) => srv::Response::bytes(
+                        if p.ends_with(".jpg") {
+                            "image/jpeg"
+                        } else if p.ends_with(".md") {
+                            "text/markdown; charset=utf-8"
+                        } else {
+                            "application/json; charset=utf-8"
+                        },
+                        b,
+                    ),
+                    Err(_) => srv::Response::not_found(),
+                }
+            }
+            _ => srv::Response::not_found(),
+        }
+    })
+}
+
+#[allow(dead_code)]
+fn exists(p: &Path) -> bool {
+    p.exists()
+}

@@ -1,0 +1,12 @@
+[package]
+name = "pam-kin"
+version = "0.1.0"
+edition = "2024"
+description = "SO-101 순기구학: MJCF 의 몸체 사슬을 읽어 관절값 → 손목 카메라 자세, 책상 평면 역투영, 확인 자세 IK."
+
+[lib]
+name = "kin"
+
+[dependencies]
+roxmltree = "0.20"
+serde = { workspace = true }

@@ -1,0 +1,34 @@
+# 작업 규칙 (PAM)
+
+## 무엇
+- skillarm(SO-101 팔, `~/skillarm`)의 장기 물체 기억 모듈. 원본은 `~/ondevice-scene-memory`(읽기 전용 참고).
+- 입력은 손목 C270 RGB 한 장 + 관절값. 카메라 자세 = FK(관절값) × 보정된 손목 카메라(`so101_task_robot.xml`), 책상 z = −0.015.
+
+## 언어
+- 코드는 Rust(원본과 같음) 또는 C++/CUDA. 파이썬은 한 번 쓰는 확인(`tools/py/`)에만.
+
+## 팔 · 카메라 · GPU
+- 7755(서보) · 7756(카메라)에는 읽기만: `{"cmd":"state"}` 와 `frame`. 코드에 움직임 · 서보 · 토크 명령을 만들 길이 없게 둔다(`source::StateReader`).
+- 실물 팔을 움직이는 검증은 사용자 확인을 받은 뒤에.
+- GPU 는 다른 학습과 함께 쓴다. 돌리기 전에 `nvidia-smi` 를 보고, 추론은 작게(배치 8, 세션 메모리 한도 `SKMEM_GPU_MEM_MB`). 프로세스는 자기 것만 PID 로 끈다.
+- 8090 포트는 카메라 뷰어 몫이다. 이 프로젝트 뷰어는 8092(테일스케일 `100.127.251.5`).
+
+## 디스크
+- 빌드 결과는 `target/` 하나. 모델은 `models/`(git 밖), 검증 결과는 `data/`(git 밖). 다른 프로젝트 파일은 지우지 않는다.
+
+## 문서 쓰는 법
+- 문서는 지금 상태만 적는다. 없어진 것 · 바뀌기 전 내용은 고칠 때 지운다(기록은 git 과 CHANGELOG 에 있다).
+- 하는 것만 적는다. "하지 않는다", "~는 안 쓴다" 같은 문장은 쓰지 않는다.
+- 문서는 한국어.
+
+## CHANGELOG.md — Keep a Changelog 1.1.0 + Semantic Versioning 2.0.0
+- 머리말: `# Changelog` + "이 프로젝트의 주요 변경 사항을 모두 이 파일에 기록한다." + [Keep a Changelog 1.1.0](https://keepachangelog.com/ko/1.1.0/)·[Semantic Versioning 2.0.0](https://semver.org/lang/ko/) 을 따른다는 문장.
+- 항목 하나 = 사용자가 체감하는 변화 하나, 짧은 한 줄(마침표). 방법 · 수치는 `docs/` 에.
+- 맨 위 `## [Unreleased]`, 버전은 `## [X.Y.Z] - YYYY-MM-DD`, 최신이 위. 묶음 순서 `Added` · `Changed` · `Deprecated` · `Removed` · `Fixed` · `Security`, 빈 묶음은 생략.
+- 호환이 깨지는 변경(objects.json 형식, 명령 인자 기본값, 모델 교체)은 `**호환 변경:**` 을 붙인다.
+- 1.0.0 전까지 `0.y.z`. MINOR = 기능 단계가 새로 되거나 결과 형식이 바뀜, PATCH = 버그 수정 · 튜닝 · 문서.
+
+## 커밋
+- 작업 단위(목표 하나가 끝까지 된 상태)마다 한 번: 코드 + 문서 + CHANGELOG 항목을 함께.
+- 커밋 메시지: 첫 줄 = 해낸 것(한국어), 본문 = 핵심 변경 · 수치. 작성자 `juyoung020 <151780134+juyoung020@users.noreply.github.com>`, 작성자 줄만(공동 작성자 줄 없음).
+- 저장소는 로컬 git. GitHub 저장소 만들기 · 푸시는 사용자에게 먼저 묻는다.

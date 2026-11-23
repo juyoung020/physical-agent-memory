@@ -1,0 +1,45 @@
+skillarm 에 넣을 최소 변경(아직 적용하지 않음 — skillarm 작업 트리에 다른 사람의 바뀐 파일이 있어 사용자 확인 뒤 적용).
+에이전트 프로그램은 api.hpp 만 include 할 수 있으므로 기억은 Api 도구 하나로 연다.
+
+--- a/include/skillarm/api.hpp
++++ b/include/skillarm/api.hpp
+@@ struct GraspSet
++// 장기 물체 기억(PAM)의 후보 하나. 좌표는 robot_base, m · rad
++struct MemoryCandidate {
++  int id = 0;
++  std::string name;
++  Vec3d position{0, 0, 0};       // 발자국 중심(z = 책상 + 높이/2)
++  double yaw = 0;                // 긴 축
++  Vec3d size{0, 0, 0};           // 긴 변, 짧은 변, 높이
++  double grip_width_m = 0;       // 추천 집게 폭
++  double closing_yaw = 0;        // 집게가 닫히는 방향(짧은 축)
++  double confidence = 0;         // 0..1
++  std::string reason;            // last_seen | possibly_occluded | habitual | last_seen_moved
++  double age_s = 0;              // 마지막으로 본 뒤
++  std::vector<int> view_ticks;   // 확인용 자세(관절 5 + 집게), 비어 있을 수 있음
++  double score = 0;
++};
++struct MemoryRecall { bool ok = false; std::vector<MemoryCandidate> candidates; ApiError error; };
+@@ class Api
++  // --- long-term object memory (PAM, read-only) ---
++  virtual MemoryRecall recall_object(const std::string& query, int max_candidates = 3) = 0;
+
+--- a/src/api/api_impl.cpp (구현 요지)
++MemoryRecall ApiImpl::recall_object(const std::string& query, int k) {
++  const int sp = rec_.span_start("recall_object", "api");
++  MemoryRecall r;
++  try {
++    skillarm_memory::Client c("127.0.0.1", 8092);            // ~/pam/integration/cpp
++    auto j = json::parse(c.get("/api/query?k=" + std::to_string(k) + "&q=" + skillarm_memory::url(query)));
++    for (auto& x : j["candidates"]) r.candidates.push_back({x["id"], x["name"], {x["x"], x["y"], x["z"]}, x["yaw"],
++        {x["size"][0], x["size"][1], x["size"][2]}, x["grip"]["width"], x["grip"]["closing_yaw"], x["conf"],
++        x["reason"], x["age_s"], x["view"].is_null() ? std::vector<int>{} : x["view"].get<std::vector<int>>(), x["score"]});
++    r.ok = !r.candidates.empty();
++    if (!r.ok) r.error = {"NOT_FOUND", "memory has no candidate for '" + query + "'", true};
++  } catch (const std::exception& e) {
++    r.error = {"PROVIDER_UNAVAILABLE", e.what(), true};
++  }
++  rec_.span_end(sp, r.ok);
++  return r;
++}
+시뮬레이션 어댑터는 PROVIDER_UNAVAILABLE 을 돌려준다(실물 책상 기억만 있음).
