@@ -375,6 +375,9 @@ pub struct DepthDone {
     /// 엔진 미터 배율 · 시점 수
     pub scale: f32,
     pub views: i32,
+    /// FK 기선 스테레오로 곱한 배율(NaN = 못 구함) · 스테레오 점 수
+    pub fk_scale: f64,
+    pub n_stereo: usize,
     pub ms: f64,
 }
 pub struct Da3MvWorker {
@@ -403,11 +406,13 @@ impl Da3MvWorker {
                         return;
                     }
                 };
+                let mut keys: std::collections::VecDeque<crate::mvs::Key> = Default::default();
                 while let Ok(job) = jrx.recv() {
                     let t0 = std::time::Instant::now();
-                    if let Ok((z, _, _)) = mv.run(&job.rgb, job.w, job.h, &job.cam, &job.intr) {
+                    if let Ok((mut z, _, _)) = mv.run(&job.rgb, job.w, job.h, &job.cam, &job.intr) {
                         let conf = std::mem::take(&mut mv.conf);
-                        let _ = dtx.send(DepthDone { job, z, conf, scale: mv.last_scale, views: mv.last_views, ms: t0.elapsed().as_secs_f64() * 1e3 });
+                        let (fk_scale, n_stereo) = fk_scale_fix(&mut keys, &job.rgb, job.w, job.h, &job.cam, &job.intr, &mut z);
+                        let _ = dtx.send(DepthDone { job, z, conf, scale: mv.last_scale, views: mv.last_views, fk_scale, n_stereo, ms: t0.elapsed().as_secs_f64() * 1e3 });
                     }
                     b2.store(false, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -441,6 +446,7 @@ pub fn align_metric(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: &kin::
 pub fn align_metric_track(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, desk: &dyn Fn(usize, usize) -> bool, t: f64, scale: f32, views: i32) -> Vec<f32> {
     static LAST: std::sync::Mutex<Option<(f64, f64)>> = std::sync::Mutex::new(None);
     static LOG: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+    // 마지막 맞춤 성공 여부(depth_ok 가 읽음)
     let a = align(z, w, h, Kind::Depth, cam, intr, desk, None, None).filter(|a| a.fit_absrel < 0.06);
     let (out, ab, rel, fit) = match a {
         Some(a) => {
@@ -452,6 +458,7 @@ pub fn align_metric_track(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: 
             None => (z.to_vec(), (1.0, 0.0), f64::NAN, false),
         },
     };
+    LAST_FIT_OK.store(fit, std::sync::atomic::Ordering::Relaxed);
     let mut lg = LOG.lock().unwrap();
     if lg.is_none() {
         *lg = std::fs::OpenOptions::new().create(true).append(true).open(crate::home("~/pam/data/depth_scale.jsonl")).ok();
@@ -461,4 +468,45 @@ pub fn align_metric_track(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: 
         let _ = writeln!(f, "{}", serde_json::json!({"t": t, "scale": scale, "views": views, "a": ab.0, "b": ab.1, "desk_absrel": rel, "fit": fit, "cam_z": cam.p[2]}));
     }
     out
+}
+
+/// FK 기선 삼각측량으로 미터 배율 고정: 최근 키 사진(기선 2–12 cm)과 정면 평행 깊이 훑기 → 무늬 있는 화소의 스테레오 깊이 / 깊이 지도
+/// 중앙값(40 점 넘고 퍼짐 15 % 안, 0.5–2)을 z 에 곱함. 키 사진 고리도 갱신. 돌려줌: (곱한 배율 또는 NaN, 스테레오 점 수)
+pub fn fk_scale_fix(keys: &mut std::collections::VecDeque<crate::mvs::Key>, rgb: &[u8], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, z: &mut [f32]) -> (f64, usize) {
+    let key = crate::mvs::Key::new(rgb, w, h, *cam, *intr);
+    let nb = crate::mvs::pick_wide(&key, keys.make_contiguous(), 0.02, 0.12);
+    let mut rat = vec![];
+    crate::mvs::sweep_depth(&key, &nb, 4, &mut |u, v, d| {
+        let zz = z[v.min(h - 1) * w + u.min(w - 1)] as f64;
+        if zz > 0.05 {
+            rat.push(d / zz);
+        }
+    });
+    let mut s = f64::NAN;
+    if rat.len() >= 40 {
+        rat.sort_by(|a, b| a.total_cmp(b));
+        let m = rat[rat.len() / 2];
+        let mut d: Vec<f64> = rat.iter().map(|x| (x - m).abs()).collect();
+        d.sort_by(|a, b| a.total_cmp(b));
+        if d[d.len() / 2] < 0.15 * m && (0.5..2.0).contains(&m) {
+            s = m;
+            for x in z.iter_mut() {
+                *x *= m as f32;
+            }
+        }
+    }
+    if keys.back().is_none_or(|k| kin::norm(kin::sub(k.cam.p, cam.p)) > 0.015) {
+        keys.push_back(key);
+        while keys.len() > 24 {
+            keys.pop_front();
+        }
+    }
+    (s, rat.len())
+}
+
+static LAST_FIT_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 이 깊이 결과의 배율을 믿을 수 있는가: FK 기선 스테레오 배율을 구했거나, 바로 앞 `align_metric_track` 의 책상 맞춤이 됨
+pub fn depth_ok(d: &DepthDone) -> bool {
+    d.fk_scale.is_finite() || LAST_FIT_OK.load(std::sync::atomic::Ordering::Relaxed)
 }

@@ -18,6 +18,16 @@ pub struct Pending {
     pub q: [f64; 6],
     /// FK 카메라 자세(로봇 받침 좌표, MuJoCo 틀)
     pub fk: kin::Pose,
+    /// 깊이 배율을 믿을 수 있음(FK 기선 배율이나 책상 맞춤이 됨)
+    pub depth_ok: bool,
+}
+
+/// 보류한 장면: 기준 노드와 그 노드 기준 상대 자세(그래프가 고쳐지면 다시 계산해 확신이 생기면 넣음)
+struct Held {
+    p: Pending,
+    anchor: u32,
+    rel: Pose,
+    twc: Pose,
 }
 
 /// 스트림에서 나온 지도에 넣을 장면: SLAM 자세(로봇 받침 좌표)
@@ -51,6 +61,14 @@ pub struct SlamRun {
     pub diffs: VecDeque<(f64, f64)>,
     /// 카메라 궤적(로봇 받침 좌표, SLAM 자세)
     pub traj: VecDeque<[f64; 3]>,
+    held: VecDeque<Held>,
+    /// 마지막 장면 자세 확신(SLAM 추적 · SLAM↔FK ≤ 3 mm · 0.5° · 깊이 배율), 넣은 · 보류 · 나중에 넣은 · 버린 수
+    pub pose_ok: bool,
+    pub n_ok: u64,
+    pub n_held: u64,
+    pub n_released: u64,
+    pub n_dropped: u64,
+    since_reset: u64,
 }
 
 fn pose12(p: &[f64; 12]) -> Pose {
@@ -89,6 +107,13 @@ impl SlamRun {
             rebuild: false,
             diffs: VecDeque::new(),
             traj: VecDeque::new(),
+            held: VecDeque::new(),
+            pose_ok: true,
+            n_ok: 0,
+            n_held: 0,
+            n_released: 0,
+            n_dropped: 0,
+            since_reset: 0,
         })
     }
 
@@ -159,6 +184,7 @@ impl SlamRun {
             if of.flags & slam::stream::NEW_MAP != 0 {
                 self.n_new_map += 1;
                 self.align = None;
+                self.since_reset = 0;
             }
             if of.flags & slam::stream::MAP_CORRECTED != 0 {
                 self.n_corrected += 1;
@@ -168,8 +194,11 @@ impl SlamRun {
             let p = self.pending.remove(k).unwrap();
             if of.flags & slam::stream::LOST != 0 {
                 self.n_lost += 1;
+                self.since_reset = 0;
+                self.pose_ok = false;
                 continue;
             }
+            self.since_reset += 1;
             let twc = pose12(&of.pose);
             let fk = optical(&p.fk);
             let align = *self.align.get_or_insert_with(|| fk * twc.inverse());
@@ -184,7 +213,44 @@ impl SlamRun {
             while self.traj.len() > 2000 {
                 self.traj.pop_front();
             }
-            out.push(Placed { p, cam, d_mm, d_deg });
+            // 자세 확신 게이트: 놓침 · 새 지도 뒤 5 장 넘게 이어 추적, SLAM↔FK ≤ 3 mm · 0.5°, 깊이 배율 믿음, 임시 위치 아님
+            let ok = self.since_reset > 5 && d_mm <= 3.0 && d_deg <= 0.5 && p.depth_ok && of.flags & slam::stream::PROVISIONAL == 0;
+            self.pose_ok = ok;
+            if ok {
+                self.n_ok += 1;
+                out.push(Placed { p, cam, d_mm, d_deg });
+            } else {
+                self.n_held += 1;
+                let rel = self.nodes.get(&of.anchor).map(|n| pose12(n).inverse() * twc).unwrap_or(Pose::identity());
+                self.held.push_back(Held { p, anchor: of.anchor, rel, twc });
+                while self.held.len() > 200 {
+                    self.held.pop_front();
+                    self.n_dropped += 1;
+                }
+            }
+        }
+        // 그래프가 고쳐졌으면 보류한 장면을 고친 노드 자세로 다시 계산해 확신이 생긴 것을 넣음
+        if self.rebuild && !self.held.is_empty() {
+            if let Some(align) = self.align {
+                let mut keep = VecDeque::new();
+                for hd in std::mem::take(&mut self.held) {
+                    let twc = match self.nodes.get(&hd.anchor) {
+                        Some(n) if hd.anchor != 0 => pose12(n) * hd.rel,
+                        _ => hd.twc,
+                    };
+                    let fk = optical(&hd.p.fk);
+                    let world = align * twc;
+                    let (d_mm, d_deg) = crate::fkslam::diff(&fk, &world);
+                    if d_mm <= 3.0 && d_deg <= 0.5 && hd.p.depth_ok {
+                        self.n_released += 1;
+                        out.push(Placed { cam: from_optical(&world), p: hd.p, d_mm, d_deg });
+                    } else {
+                        keep.push_back(hd);
+                    }
+                }
+                self.held = keep;
+            }
+            self.rebuild = false;
         }
         out
     }
@@ -197,7 +263,7 @@ impl SlamRun {
         b.sort_by(|x, y| x.total_cmp(y));
         let m = |v: &Vec<f64>| if v.is_empty() { f64::NAN } else { v[v.len() / 2] };
         serde_json::json!({"in": self.n_in, "out": self.n_out, "lost": self.n_lost, "corrected": self.n_corrected, "new_map": self.n_new_map,
-            "graph_blocks": self.n_graph, "nodes": self.nodes.len(), "fk_vs_slam_mm_p50": m(&a), "fk_vs_slam_deg_p50": m(&b)})
+            "graph_blocks": self.n_graph, "nodes": self.nodes.len(), "pose_ok": self.pose_ok, "frames_ok": self.n_ok, "frames_held": self.n_held, "held_now": self.held.len(), "released": self.n_released, "dropped": self.n_dropped, "fk_vs_slam_mm_p50": m(&a), "fk_vs_slam_deg_p50": m(&b)})
     }
 }
 

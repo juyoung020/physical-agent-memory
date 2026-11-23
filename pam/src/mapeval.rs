@@ -652,6 +652,8 @@ pub fn rebuild(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) -> s
     // PAM_REBUILD_DA3MV=K 면 파일 대신 실시간 여러 시점 깊이(DA3-LARGE, GPU)
     let mut mv = std::env::var("PAM_REBUILD_DA3MV").ok().and_then(|s| s.parse::<usize>().ok()).map(|k| crate::depth::Da3MvLive::open(&crate::home("~/pam/models/da3/DA3-LARGE"), k, 2048).unwrap_or_else(|e| panic!("da3mv: {e}")));
     let mut mv_ms = vec![];
+    let mut fk_keys: std::collections::VecDeque<crate::mvs::Key> = Default::default();
+    let mut fk_log: Vec<(f64, usize)> = vec![];
     let mut last_ab: Option<(f64, f64)> = None;
     let f = std::env::var("PAM_DA3FILE").unwrap_or_else(|_| "~/skillarm/vla/data/osd_real/teach/da3.dl".into());
     let da3 = crate::depth::Da3File::open(&crate::home(&f)).unwrap();
@@ -696,14 +698,23 @@ pub fn rebuild(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) -> s
                     let cam = robot.camera(&q);
                     let intr = robot.intrinsics(w, h);
                     let ex = excl.now_q(robot, &q, &intr);
-                    let (raw, ow, oh) = mv.run(&rgb, w, h, &cam, &intr).ok()?;
+                    let (mut raw, _, _) = mv.run(&rgb, w, h, &cam, &intr).ok()?;
                     mv_ms.push(mv.last_ms);
+                    // 실시간과 같게: (선택) FK 기선 배율 고정 → 책상 맞춤(안 되면 미터 그대로)
+                    if std::env::var("PAM_FKSCALE").is_ok() {
+                        let (s, n) = crate::depth::fk_scale_fix(&mut fk_keys, &rgb, w, h, &cam, &intr, &mut raw);
+                        fk_log.push((s, n));
+                    }
                     let desk = |u: usize, v: usize| !ex.contains(u as f64, v as f64);
-                    let al = crate::depth::align(&raw, ow, oh, crate::depth::Kind::Depth, &cam, &intr, &desk, None, None)?;
-                    Some((rgb, w, h, cam, intr, al.z, ex))
+                    let z = crate::depth::align_metric(&raw, w, h, &cam, &intr, &desk);
+                    Some((rgb, w, h, cam, intr, z, ex))
                 })(),
             };
-            let Some((rgb, w, h, cam, intr, z, ex)) = got else { continue };
+            let Some((rgb, w, h, cam, intr, mut z, ex)) = got else { continue };
+            if mv.is_none() && std::env::var("PAM_FKSCALE").is_ok() {
+                let (s, nn) = crate::depth::fk_scale_fix(&mut fk_keys, &rgb, w, h, &cam, &intr, &mut z);
+                fk_log.push((s, nn));
+            }
             let t0 = std::time::Instant::now();
             let skip = |u: usize, v: usize| ex.contains(u as f64, v as f64);
             m.integrate(&crate::pointmap::MapFrame { rgb: &rgb, w, h, cam, intr, z: Some(&z), conf: None, skip: &skip, obj: None });
@@ -727,7 +738,9 @@ pub fn rebuild(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) -> s
     s.sort_by(|a, b| a.total_cmp(b));
     let q = |f: f64| if s.is_empty() { f64::NAN } else { s[((s.len() - 1) as f64 * f) as usize] };
     let mut mvs_ = mv_ms.clone();
-    serde_json::json!({"frames": n, "da3mv_ms_p50": med(&mut mvs_), "map_ms_p50": q(0.5), "map_ms_p95": q(0.95), "conflict_rate": conflict as f64 / (agree + conflict).max(1) as f64, "zstat": zstat(&pts), "last": m.last})
+    let fk_ok = fk_log.iter().filter(|x| x.0.is_finite()).count();
+    let mut fks: Vec<f64> = fk_log.iter().filter(|x| x.0.is_finite()).map(|x| x.0).collect();
+    serde_json::json!({"frames": n, "fk_scale_ok": fk_ok, "fk_scale_tried": fk_log.len(), "fk_scale_p50": med(&mut fks), "da3mv_ms_p50": med(&mut mvs_), "map_ms_p50": q(0.5), "map_ms_p95": q(0.95), "conflict_rate": conflict as f64 / (agree + conflict).max(1) as f64, "zstat": zstat(&pts), "last": m.last})
 }
 
 /// 지우개 높이 · 크기(에피소드마다 집기 전 장면만으로 지도 → 정답 자리 지우개 72 × 27 × 12 mm): 깊이만 / 깊이 + FK 기선 스테레오.
@@ -1075,7 +1088,7 @@ pub fn slambuild(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) ->
             c_fk += mfk.last.conflict;
             // SLAM: 같은 장면, 시각은 단조 증가(15 장/초 간격)
             t_seq += 1.0 / 15.0;
-            sr.push(crate::slamrun::Pending { t: t_seq, rgb, w, h, z, conf: vec![], intr, q, fk: cam });
+            sr.push(crate::slamrun::Pending { t: t_seq, rgb, w, h, z, conf: vec![], intr, q, fk: cam, depth_ok: true });
             // 위치 루프가 따라오게(밀려 버리지 않게)
             let t0 = std::time::Instant::now();
             while sr.n_out + 1 < sr.n_in && t0.elapsed().as_secs_f64() < 2.0 {

@@ -217,3 +217,81 @@ pub fn pick_wide<'a>(r: &Key, ring: &'a [Key], bmin: f64, bmax: f64) -> Vec<&'a 
     c.sort_by(|a, b| b.1.total_cmp(&a.1));
     c.into_iter().take(3).map(|x| x.0).collect()
 }
+
+/// 정면 평행 깊이 평면 훑기(카메라 광축 거리 0.08–1.2 m, 로그 간격 80 평면): 책상과 나란하지 않은 면(모니터 · 세로 구조)도 됨.
+/// 화소(절반 해상도 `step` 칸마다)마다 믿을 만한(NCC ≥ 0.85, 다른 깊이 최고보다 0.1 넘게) 깊이 → f(u, v, 깊이 m)
+pub fn sweep_depth(r: &Key, nb: &[&Key], step: usize, f: &mut dyn FnMut(usize, usize, f64)) {
+    if nb.is_empty() {
+        return;
+    }
+    const R: i64 = 2;
+    let n = ((2 * R + 1) * (2 * R + 1)) as f32;
+    let ds: Vec<f64> = (0..80).map(|k| 0.08 * (1.2f64 / 0.08).powf(k as f64 / 79.0)).collect();
+    for v in ((R as usize + 2)..r.h - R as usize - 2).step_by(step) {
+        for u in ((R as usize + 2)..r.w - R as usize - 2).step_by(step) {
+            let mut a = [0f32; 25];
+            let mut k = 0;
+            for dy in -R..=R {
+                for dx in -R..=R {
+                    a[k] = r.g[((v as i64 + dy) as usize) * r.w + (u as i64 + dx) as usize];
+                    k += 1;
+                }
+            }
+            let ma = a.iter().sum::<f32>() / n;
+            let sa = (a.iter().map(|x| (x - ma) * (x - ma)).sum::<f32>() / n).sqrt();
+            if sa < 5.0 {
+                continue;
+            }
+            let pt = |du: f64, dv: f64, d: f64| kin::add(r.cam.p, kin::mv(&r.cam.r, kin::scale(r.intr.cam_dir(u as f64 + 0.5 + du, v as f64 + 0.5 + dv), d)));
+            let (mut best, mut second, mut bd, mut bk) = (-2f32, -2f32, f64::NAN, 0usize);
+            for (ki, &d) in ds.iter().enumerate() {
+                let x = pt(0.0, 0.0, d);
+                let (mut tot, mut cnt) = (0f32, 0);
+                for q in nb {
+                    let Some((pu, pv, _)) = q.intr.project(&q.cam, x) else { continue };
+                    let off = |du: f64, dv: f64| q.intr.project(&q.cam, pt(du, dv, d)).map(|(a, b, _)| (a - pu, b - pv));
+                    let (Some(ex), Some(ey)) = (off(1.0, 0.0), off(0.0, 1.0)) else { continue };
+                    let mut b = [0f32; 25];
+                    let mut ok = true;
+                    let mut k = 0;
+                    for dy in -R..=R {
+                        for dx in -R..=R {
+                            match q.sample(pu - 0.5 + ex.0 * dx as f64 + ey.0 * dy as f64, pv - 0.5 + ex.1 * dx as f64 + ey.1 * dy as f64) {
+                                Some(s) => b[k] = s,
+                                None => ok = false,
+                            }
+                            k += 1;
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    let mb = b.iter().sum::<f32>() / n;
+                    let sb = (b.iter().map(|x| (x - mb) * (x - mb)).sum::<f32>() / n).sqrt();
+                    if sb < 1.0 {
+                        continue;
+                    }
+                    tot += a.iter().zip(&b).map(|(x, y)| (x - ma) * (y - mb)).sum::<f32>() / (n * sa * sb);
+                    cnt += 1;
+                }
+                if cnt == 0 {
+                    continue;
+                }
+                let s = tot / cnt as f32;
+                if s > best {
+                    if ki > bk + 2 {
+                        second = best;
+                    }
+                    best = s;
+                    bd = d;
+                    bk = ki;
+                } else if s > second && ki > bk + 2 {
+                    second = s;
+                }
+            }
+            if best >= 0.85 && best - second >= 0.1 && bd.is_finite() {
+                f(2 * u + 1, 2 * v + 1, bd);
+            }
+        }
+    }
+}
