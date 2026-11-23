@@ -31,19 +31,21 @@ int best = pp_plan(p, cand, 3, place_xyz, q_start /* or NULL */, out);
 pp_planner_destroy(p);
 ```
 
-- Input: static objects as convex pieces (points in the object frame) or boxes, with pose; grasp candidates (gripper-tip position, approach direction, jaw axis, opening width); the place position of the object center; the start joint values.
+- Input: static objects as convex pieces (points in the object frame) or boxes, with pose; grasp candidates; the place position of the object center; the start joint values.
+- Candidate convention: `pos` is the reference point `tcp` goes to. `PP_TCP_CONTACT_CENTER` (0, default) = midpoint of the two jaw tips (the approach-side face centers of `fixed_jaw_pad` and `moving_jaw_pad`) at the candidate opening; `PP_TCP_GRIPPERFRAME` (1) = the `gripperframe` site (fixed jaw tip). `approach` is the direction the gripper moves toward the object (top grasp: `(0, 0, -1)`), not the surface normal. `width_dir` is the jaw axis (sign free). Positions are in the robot base frame with the desk at z = 0 (PAM desk z = -0.015 must be shifted by +0.015).
+- If the lowest jaw point at "down", "close" or "place" is below 1 mm above the desk, the target is raised against the approach until it clears (thin objects); the amount is in `grasp_raise`.
 - Output per candidate: `status` (`PP_OK`, `PP_IK_FAIL`, `PP_COLLISION`, `PP_TRACKING`, `PP_BAD_INPUT`), `detail` (waypoint or object index, -1 = desk), `reason` (text), `waypoint[8][nq]` (start, above, down, close, lift, transport, place, retreat; linear between waypoints), `min_clearance`, `track_error`, `time_us[3]`. `pp_plan` returns the passing candidate with the largest clearance, or -1.
 - Pipeline per candidate (candidates run in parallel on resident threads): ① damped least-squares IK for the 7 waypoints; ② sweep over 200 interpolated poses with bounding-sphere lower bounds, conservative advancement and GJK distance on hull vertices (the target object is ignored from "down" to "place"); ③ dynamics only for the contact phases (close 0.2 s, lift 0.2 s, place 0.3 s, dt 4 ms, implicitfast); ④ verdict.
 - ③ runs the arm without contact until C2 lands; collisions come from ②.
 - Coordinates: robot base frame, desk plane z = 0 (as in `real_desk.xml`). Units m, rad. One planner per calling thread.
 
-`../target/physics/pp_plan_bench 1 10 30` (machine shared with other jobs, load ~45 on 32 cores):
+`../target/physics/pp_plan_bench 1 10 30` (machine load ~8 on 32 cores). `pp_plan_repro` plans an eraser at several places under each input convention.
 
 | objects | ① IK | ② sweep | ③ rollout | total p50 | total p99 |
 |---|---|---|---|---|---|
-| 1 | 240 µs | 107 µs | 558 µs | 2.0 ms | 7.1 ms |
-| 10 | 243 µs | 290 µs | 585 µs | 3.2 ms | 9.2 ms |
-| 30 | 247 µs | 1059 µs | 619 µs | 5.3 ms | 12.3 ms |
+| 1 | 531 µs | 76 µs | 377 µs | 0.98 ms | 1.06 ms |
+| 10 | 533 µs | 198 µs | 380 µs | 1.10 ms | 1.68 ms |
+| 30 | 533 µs | 764 µs | 385 µs | 1.68 ms | 2.19 ms |
 
 ## Verification
 

@@ -310,52 +310,141 @@ static void find_axes(Ctx& c) {
 }
 
 // 감쇠 최소제곱 IK: 사이트 위치 + 접근 축 + 벌림 축 (팔 관절 앞 5개)
-static bool ik(Ctx& c, double* q, V3 pos, V3 app, V3 wid, int iters = 60) {
+// 기준점(tcp)의 전역 위치와 위치 Jacobian (3 x nv): 사이트, 또는 두 패드 중심의 가운데
+static V3 tcp_point(Ctx& c, int tcp, double* jp, double* tmp) {
   const GModel& g = c.g();
+  const Arm& a = *c.arm;
   int nv = g.nv;
-  std::vector<double> jp(3 * nv), jr(3 * nv);
-  for (int it = 0; it < iters; it++) {
-    c.kin(q);
-    compos(g, c.w);
-    V3 sp{c.site_pos()[0], c.site_pos()[1], c.site_pos()[2]};
-    V3 ep = pos - sp;
-    V3 er = crs(c.axis(c.ax_app, c.sg_app), app) + crs(c.axis(c.ax_wid, c.sg_wid), wid) * 0.5;
-    if (nrm(ep) < 5e-4 && nrm(er) < 1e-2) return true;
-    jac(g, c.w, jp.data(), jr.data(), c.site_pos(), c.arm->m->site_bodyid[c.arm->site]);
-    double J[6][5], e[6] = {ep.x, ep.y, ep.z, er.x * 0.1, er.y * 0.1, er.z * 0.1};
-    for (int j = 0; j < 5; j++)
-      for (int r = 0; r < 3; r++) { J[r][j] = jp[r * nv + j]; J[3 + r][j] = jr[r * nv + j] * 0.1; }
-    double A[6][7];
-    for (int r = 0; r < 6; r++) {
-      for (int s = 0; s < 6; s++) {
-        double v = 0;
-        for (int j = 0; j < 5; j++) v += J[r][j] * J[s][j];
-        A[r][s] = v + (r == s ? 1e-4 : 0);
-      }
-      A[r][6] = e[r];
-    }
-    for (int k = 0; k < 6; k++)
-      for (int r = k + 1; r < 6; r++) {
-        double f = A[r][k] / A[k][k];
-        for (int s = k; s < 7; s++) A[r][s] -= f * A[k][s];
-      }
-    double y[6];
-    for (int k = 5; k >= 0; k--) {
-      double v = A[k][6];
-      for (int s = k + 1; s < 6; s++) v -= A[k][s] * y[s];
-      y[k] = v / A[k][k];
-    }
-    for (int j = 0; j < 5; j++) {
-      double dq = 0;
-      for (int r = 0; r < 6; r++) dq += J[r][j] * y[r];
-      q[j] = std::clamp(q[j] + dq, c.arm->m->jnt_range[2 * j], c.arm->m->jnt_range[2 * j + 1]);
-    }
+  if (tcp == PP_TCP_GRIPPERFRAME) {
+    if (jp) jac(g, c.w, jp, nullptr, c.site_pos(), a.m->site_bodyid[a.site]);
+    return V3{c.site_pos()[0], c.site_pos()[1], c.site_pos()[2]};
   }
-  return false;
+  // 패드마다 접근 축에 가장 가까운 상자 축 방향으로 반치수만큼 나간 면 중심 (= 턱 끝)
+  V3 ax = c.axis(c.ax_app, c.sg_app);
+  double tips[2][3];
+  int pads[2] = {a.pad1, a.pad2};
+  for (int s = 0; s < 2; s++) {
+    int gp = pads[s];
+    kinematics_geom(g, c.w, gp);
+    const double* R = c.w.geom_xmat + 9 * gp;
+    int bj = 0;
+    double bd = 0;
+    for (int j = 0; j < 3; j++) {
+      double dd = R[j] * ax.x + R[3 + j] * ax.y + R[6 + j] * ax.z;
+      if (std::fabs(dd) > std::fabs(bd)) { bd = dd; bj = j; }
+    }
+    double hlen = a.m->geom_size[3 * gp + bj] * (bd > 0 ? 1 : -1);
+    for (int k = 0; k < 3; k++) tips[s][k] = c.w.geom_xpos[3 * gp + k] + R[3 * k + bj] * hlen;
+  }
+  const double *p1 = tips[0], *p2 = tips[1];
+  if (jp) {
+    jac(g, c.w, jp, nullptr, p1, a.m->geom_bodyid[a.pad1]);
+    jac(g, c.w, tmp, nullptr, p2, a.m->geom_bodyid[a.pad2]);
+    for (int k = 0; k < 3 * nv; k++) jp[k] = 0.5 * (jp[k] + tmp[k]);
+  }
+  return V3{0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1]), 0.5 * (p1[2] + p2[2])};
 }
 
+// 감쇠 최소제곱 IK: 기준점 위치 + 접근 축 + 벌림 축 (팔 관절 앞 5개, 그리퍼 관절 q[5] 는 그대로). 남은 오차를 *res 에
+// IK 오차 (위치 m, 방향은 0.1 m/rad 가중) 와 Jacobian
+static double ik_err(Ctx& c, const double* q, V3 pos, V3 app, V3 wid, int tcp, double* e, double J[6][5], double* pres) {
+  const GModel& g = c.g();
+  int nv = g.nv;
+  c.kin(q);
+  compos(g, c.w);
+  V3 sp = tcp_point(c, tcp, nullptr, nullptr);
+  V3 ep = pos - sp;
+  V3 er = crs(c.axis(c.ax_app, c.sg_app), app) + crs(c.axis(c.ax_wid, c.sg_wid), wid) * 0.5;
+  e[0] = ep.x; e[1] = ep.y; e[2] = ep.z; e[3] = er.x * 0.1; e[4] = er.y * 0.1; e[5] = er.z * 0.1;
+  if (pres) *pres = nrm(ep);
+  if (J) {
+    double jp[3 * 16], jr[3 * 16], tmp[3 * 16];
+    tcp_point(c, tcp, jp, tmp);
+    jac(g, c.w, nullptr, jr, c.site_pos(), c.arm->m->site_bodyid[c.arm->site]);
+    for (int j = 0; j < 5; j++)
+      for (int r = 0; r < 3; r++) { J[r][j] = jp[r * nv + j]; J[3 + r][j] = jr[r * nv + j] * 0.1; }
+  }
+  if (nrm(ep) < 1e-3 && nrm(er) < 2e-2) return -1;  // 수렴: 위치 1 mm, 방향 0.02 rad
+  double s = 0;
+  for (int k = 0; k < 6; k++) s += e[k] * e[k];
+  return s;
+}
+
+// Levenberg-Marquardt 한 번 (관절 한계 안으로 자름). 수렴하면 true
+static bool ik_lm(Ctx& c, double* q, V3 pos, V3 app, V3 wid, int tcp, double* res, int iters) {
+  const mjModel* m = c.arm->m;
+  double e[6], J[6][5], lam = 1e-3;
+  double cur = ik_err(c, q, pos, app, wid, tcp, e, J, res);
+  for (int it = 0; it < iters && cur >= 0; it++) {
+    double A[5][6];
+    for (int a = 0; a < 5; a++) {
+      for (int b = 0; b < 5; b++) {
+        double v = 0;
+        for (int r = 0; r < 6; r++) v += J[r][a] * J[r][b];
+        A[a][b] = v + (a == b ? lam * (v + 1e-6) : 0);
+      }
+      double v = 0;
+      for (int r = 0; r < 6; r++) v += J[r][a] * e[r];
+      A[a][5] = v;
+    }
+    for (int k = 0; k < 5; k++)
+      for (int r = k + 1; r < 5; r++) {
+        double f = A[r][k] / A[k][k];
+        for (int s = k; s < 6; s++) A[r][s] -= f * A[k][s];
+      }
+    double dq[5];
+    for (int k = 4; k >= 0; k--) {
+      double v = A[k][5];
+      for (int s = k + 1; s < 5; s++) v -= A[k][s] * dq[s];
+      dq[k] = v / A[k][k];
+    }
+    double qn[PP_MAXQ];
+    for (int j = 0; j < c.g().nq; j++) qn[j] = q[j];
+    for (int j = 0; j < 5; j++) qn[j] = std::clamp(q[j] + dq[j], m->jnt_range[2 * j], m->jnt_range[2 * j + 1]);
+    double en[6], Jn[6][5], rn;
+    double nw = ik_err(c, qn, pos, app, wid, tcp, en, Jn, &rn);
+    if (nw < 0 || nw < cur) {
+      for (int j = 0; j < 5; j++) q[j] = qn[j];
+      for (int r = 0; r < 6; r++) e[r] = en[r];
+      memcpy(J, Jn, sizeof Jn);
+      *res = rn;
+      cur = nw;
+      lam = std::max(lam * 0.3, 1e-7);
+    } else {
+      lam *= 5;
+      if (lam > 1e6) break;
+    }
+  }
+  return cur < 0;
+}
+
+// IK: 앞 경유점에서 시작, 안 되면 여러 시작 자세(물체 쪽으로 돌린 팔 굽힘 몇 가지)에서 다시
+static bool ik(Ctx& c, double* q, V3 pos, V3 app, V3 wid, int tcp, double* res = nullptr, int iters = 80) {
+  double r0 = 0;
+  if (!res) res = &r0;
+  int nq = c.g().nq;
+  std::vector<double> q0(q, q + nq), best(q, q + nq);
+  double bres = 1e9;
+  if (ik_lm(c, q, pos, app, wid, tcp, res, iters)) return true;
+  bres = *res;
+  best.assign(q, q + nq);
+  const double seeds[][4] = {{-0.5, 0.8, 0.9, 0}, {0.0, 0.3, 1.2, 0}, {-1.0, 1.3, 0.5, 0}, {0.3, -0.3, 1.5, 0}};
+  double pan = std::atan2(pos.y, pos.x);
+  for (auto& s : seeds) {
+    std::vector<double> qs = q0;
+    qs[0] = pan; qs[1] = s[0]; qs[2] = s[1]; qs[3] = s[2]; qs[4] = 0;
+    if (ik_lm(c, qs.data(), pos, app, wid, tcp, res, iters)) {
+      std::copy(qs.begin(), qs.end(), q);
+      return true;
+    }
+    if (*res < bres) { bres = *res; best = qs; }
+  }
+  std::copy(best.begin(), best.end(), q);
+  *res = bres;
+  return false;
+}
 // 한 자세의 최소 간격: 팔 충돌 geom ↔ (책상 z=0, 물체 조각). skip: 이 물체는 뺀다. who: 가장 가까운 것 (-1 책상)
-static double clearance(Ctx& c, const std::vector<Object>& objs, int skip, int* who) {
+static double clearance(Ctx& c, const std::vector<Object>& objs, int skip, int* who, int* arm_who = nullptr) {
   const Arm& arm = *c.arm;
   const double* X = c.w.geom_xpos;
   const double* R = c.w.geom_xmat;
@@ -365,7 +454,7 @@ static double clearance(Ctx& c, const std::vector<Object>& objs, int skip, int* 
     Posed A{&sa, {X[3 * ga], X[3 * ga + 1], X[3 * ga + 2]}, R + 9 * ga};
     if (A.pos.z - sa.rbound < best) {
       V3 s = support(A, V3{0, 0, -1}, &c.hint[ga]);
-      if (s.z < best) { best = s.z; *who = -1; }
+      if (s.z < best) { best = s.z; *who = -1; if (arm_who) *arm_who = ga; }
     }
     for (int o = 0; o < (int)objs.size(); o++) {
       if (o == skip) continue;
@@ -376,7 +465,7 @@ static double clearance(Ctx& c, const std::vector<Object>& objs, int skip, int* 
         Posed B{&ob.pieces[k], ob.pos, ob.R};
         int hb = 0;
         double dd = gjk_dist(A, B, &c.hint[ga], &hb);
-        if (dd < best) { best = dd; *who = o; }
+        if (dd < best) { best = dd; *who = o; if (arm_who) *arm_who = ga; }
       }
     }
   }
@@ -409,11 +498,31 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
   Goal goals[7] = {{tp - app * 0.06, open}, {tp, open}, {tp, closed}, {tp + V3{0, 0, 0.06}, closed},
                    {pp + V3{0, 0, 0.06}, closed}, {pp, open}, {pp - app * 0.06, open}};
   r.status = PP_OK;
+  double ikres = 0;
   for (int k = 0; k < 7; k++) {
     wp[k + 1] = wp[k];
-    bool ok = ik(c, wp[k + 1].data(), goals[k].p, app, wid);
-    wp[k + 1][5] = goals[k].grip;
-    if (!ok && r.status == PP_OK) { r.status = PP_IK_FAIL; r.detail = k + 1; }
+    wp[k + 1][5] = goals[k].grip;  // 기준점(패드 가운데)이 그리퍼 각에 따라 움직이므로 먼저 둔다
+    double res = 0;
+    bool ok = ik(c, wp[k + 1].data(), goals[k].p, app, wid, cd.tcp, &res);
+    // 내리기 · 닫기 · 놓기: 가장 낮은 팔 지점이 책상 위 1 mm 아래면 접근 반대로 들어 올려 다시 (얇은 물체)
+    if (ok && (k == 1 || k == 2 || k == 5)) {
+      for (int pass = 0; pass < 3; pass++) {
+        c.kin(wp[k + 1].data());
+        c.kin_arm();
+        double low = 1e9;
+        for (int ga : c.arm->arm_geoms) {
+          Posed A{&c.arm->shapes[ga], {c.w.geom_xpos[3 * ga], c.w.geom_xpos[3 * ga + 1], c.w.geom_xpos[3 * ga + 2]}, c.w.geom_xmat + 9 * ga};
+          low = std::min(low, support(A, V3{0, 0, -1}, &c.hint[ga]).z);
+        }
+        if (low >= 0.001) break;
+        double up = (0.001 - low) / std::max(-app.z, 0.3);
+        for (int j = k; j < 7 && (j == k || (k == 1 && j == 2)); j++) goals[j].p = goals[j].p - app * up;
+        if (k == 1) goals[3].p = goals[3].p - app * up;
+        ok = ik(c, wp[k + 1].data(), goals[k].p, app, wid, cd.tcp, &res);
+        r.grasp_raise += up;
+      }
+    }
+    if (!ok && r.status == PP_OK) { r.status = PP_IK_FAIL; r.detail = k + 1; ikres = res; }
   }
   for (int k = 0; k < PP_NWAYPOINT; k++)
     for (int i = 0; i < nq; i++) r.waypoint[k][i] = wp[k][i];
@@ -436,9 +545,11 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
       for (int i = 0; i < nq; i++) q[i] = wp[k][i] + (wp[k + 1][i] - wp[k][i]) * t;
       c.kin(q.data());
       c.kin_arm();
-      int who = -2;
-      double cl = clearance(c, objs, skip, &who);
+      int who = -2, aw = -1;
+      double cl = clearance(c, objs, skip, &who, &aw);
       if (cl < r.min_clearance) { r.min_clearance = cl; who_min = who; }
+      if (cl <= 0 && getenv("PP_DEBUG"))
+        fprintf(stderr, "  [구간 %d 점 %d] 팔 geom %d (%s) 이 %s 와 %.1f mm\n", k, s, aw, mj_id2name(c.arm->m, mjOBJ_GEOM, aw) ? mj_id2name(c.arm->m, mjOBJ_GEOM, aw) : "", who < 0 ? "책상" : objs[who].name.c_str(), cl * 1e3);
       budget = cl;
     }
   }
@@ -465,7 +576,7 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
   r.time_us[2] = ms(t2, t3) * 1e3;
   switch (r.status) {
     case PP_OK: snprintf(r.reason, sizeof r.reason, "통과 (최소 간격 %.1f mm)", r.min_clearance * 1e3); break;
-    case PP_IK_FAIL: snprintf(r.reason, sizeof r.reason, "IK 실패: 경유점 %d", r.detail); break;
+    case PP_IK_FAIL: snprintf(r.reason, sizeof r.reason, "IK 실패: 경유점 %d (위치 오차 %.1f mm)", r.detail, ikres * 1e3); break;
     case PP_COLLISION:
       snprintf(r.reason, sizeof r.reason, "충돌: %s (%.1f mm)", r.detail < 0 ? "책상" : objs[r.detail].name.c_str(),
                r.min_clearance * 1e3);

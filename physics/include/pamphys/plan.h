@@ -25,14 +25,24 @@ int pp_scene_add_box(pp_planner* p, const char* name, const double half[3], cons
 /* 물체 자세만 바꾸기 */
 int pp_scene_set_pose(pp_planner* p, int object, const double pos[3], const double quat[4]);
 
-/* 잡기 후보: object 를 pos(집게 끝 중심이 갈 곳, 전역)에서 approach(집게가 다가가는 방향, 전역 단위벡터) 로,
- * 집게 벌림 축 width_dir(approach 에 수직으로 맞춘다), 벌림 폭 width(m) 로 집는다 */
+/* 집게 기준점 (pp_candidate.tcp) */
+enum {
+  PP_TCP_CONTACT_CENTER = 0, /* 두 턱 끝(fixed_jaw_pad · moving_jaw_pad 의 접근 쪽 면 중심)의 가운데, 그 후보의 벌림 폭에서 */
+  PP_TCP_GRIPPERFRAME = 1    /* so101 모델의 gripperframe 사이트 (고정 턱 끝) */
+};
+
+/* 잡기 후보: object 를 집는다.
+ *   pos: 기준점(tcp)이 갈 곳 (전역). 보통 두 접촉점의 가운데.
+ *   approach: 집게가 물체 쪽으로 다가가는 방향 (전역 단위벡터, 위에서 집으면 (0, 0, -1)). 물체 표면의 바깥 법선이 아니다.
+ *   width_dir: 두 턱을 잇는 축 (approach 에 수직으로 맞춘다, 부호 무관), width: 다가갈 때의 벌림 폭 (m).
+ *   tcp: 기준점 (PP_TCP_*). */
 typedef struct {
   int object;
   double pos[3];
   double approach[3];
   double width_dir[3];
   double width;
+  int tcp;
 } pp_candidate;
 
 /* 판정 이유 */
@@ -56,6 +66,7 @@ typedef struct {
   double min_clearance;                   /* 경로 전체의 최소 간격 (m, 대상 물체는 내리기~놓기 동안 빼고) */
   double track_error;                     /* 롤아웃 추종 오차 최대 (rad) */
   double time_us[3];                      /* IK, 스윕, 롤아웃 시간 */
+  double grasp_raise;                     /* 가장 낮은 턱이 책상에 닿지 않도록 접근 반대로 올린 거리 (m) */
 } pp_plan_result;
 
 /* 후보 n 개를 계획. place: 대상 물체를 놓을 자리(물체 중심의 이동 목표, 전역), q_start: 시작 관절값(nq, NULL 이면 기본 자세).

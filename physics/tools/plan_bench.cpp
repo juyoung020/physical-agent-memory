@@ -71,9 +71,9 @@ int main(int argc, char** argv) {
   pp_planner* p = pp_planner_create(xml.c_str(), 3, err, sizeof err);
   if (!p) { fprintf(stderr, "%s\n", err); return 1; }
   pp_candidate cand[3] = {
-      {0, {0.22, 0.0, 0.010}, {0, 0, -1}, {0, 1, 0}, 0.037},
-      {0, {0.22, 0.0, 0.010}, {0, 0, -1}, {1, 0, 0}, 0.082},
-      {0, {0.22, 0.0, 0.010}, {0.5, 0, -0.866}, {0, 1, 0}, 0.037},
+      {0, {0.22, 0.0, 0.006}, {0, 0, -1}, {0, 1, 0}, 0.037, PP_TCP_CONTACT_CENTER},
+      {0, {0.22, 0.0, 0.006}, {0, 0, -1}, {1, 0, 0}, 0.082, PP_TCP_CONTACT_CENTER},
+      {0, {0.22, 0.0, 0.006}, {0.5, 0, -0.866}, {0, 1, 0}, 0.037, PP_TCP_CONTACT_CENTER},
   };
   double place[3] = {0.20, 0.14, 0.006};
   printf("후보 3 개 병렬 (상주 스레드 3), 반복 %d\n\n", reps);
