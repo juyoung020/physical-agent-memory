@@ -36,6 +36,7 @@ pub struct RawMesh {
     pub vert_rgb: *mut f32,
     pub t_cam_obj: [f32; 16],
     pub scale: f32,
+    pub face_label: *mut u8,
 }
 
 /// 닫힌 물체 메쉬(sam3d): 물체 틀 꼭짓점 · 면 · 꼭짓점 신뢰도(보이는 면 높음) · 색, 카메라 틀 자세, 크기
@@ -47,10 +48,12 @@ pub struct Mesh {
     pub rgb: Vec<[f32; 3]>,
     pub t_cam_obj: [f32; 16],
     pub scale: f32,
+    /// 면마다 1 = 관측, 0 = 추정(모르면 빈 것)
+    pub face_label: Vec<u8>,
 }
 
 unsafe extern "C" {
-    fn pam_object_mesh(m: *mut RawModel, rgb: *const u8, w: c_int, h: c_int, mask: *const u8, k: *const f32, out: *mut RawMesh) -> c_int;
+    fn pam_object_mesh(m: *mut RawModel, rgb: *const u8, w: c_int, h: c_int, mask: *const u8, depth: *const f32, k: *const f32, out: *mut RawMesh) -> c_int;
     fn pam_free_mesh(x: *mut RawMesh);
     fn pam_open(kind: *const c_char, dir: *const c_char, opts: *const Opts, err: *mut c_char, errlen: usize) -> *mut RawModel;
     fn pam_close(m: *mut RawModel);
@@ -168,10 +171,14 @@ impl Model {
     }
 }
 impl Model {
-    /// 사진 + 물체 마스크(사진 크기) + K → 닫힌 메쉬(sam3d)
-    pub fn object_mesh(&mut self, rgb: &[u8], w: usize, h: usize, mask: &[u8], k: &[f32; 9]) -> Result<Mesh, String> {
-        let mut r = RawMesh { nv: 0, nf: 0, verts: std::ptr::null_mut(), faces: std::ptr::null_mut(), vert_conf: std::ptr::null_mut(), vert_rgb: std::ptr::null_mut(), t_cam_obj: [0.0; 16], scale: 1.0 };
-        self.ok(unsafe { pam_object_mesh(self.m, rgb.as_ptr(), w as c_int, h as c_int, mask.as_ptr(), k.as_ptr(), &mut r) })?;
+    /// 사진 + 물체 마스크(사진 크기) + 깊이(사진 크기 미터, 없으면 None) + K → 닫힌 메쉬(sam3d)
+    pub fn object_mesh(&mut self, rgb: &[u8], w: usize, h: usize, mask: &[u8], depth: Option<&[f32]>, k: &[f32; 9]) -> Result<Mesh, String> {
+        let mut r = RawMesh {
+            nv: 0, nf: 0, verts: std::ptr::null_mut(), faces: std::ptr::null_mut(), vert_conf: std::ptr::null_mut(), vert_rgb: std::ptr::null_mut(),
+            t_cam_obj: [0.0; 16], scale: 1.0, face_label: std::ptr::null_mut(),
+        };
+        let dp = depth.map(|d| d.as_ptr()).unwrap_or(std::ptr::null());
+        self.ok(unsafe { pam_object_mesh(self.m, rgb.as_ptr(), w as c_int, h as c_int, mask.as_ptr(), dp, k.as_ptr(), &mut r) })?;
         let (nv, nf) = (r.nv.max(0) as usize, r.nf.max(0) as usize);
         let v = unsafe { std::slice::from_raw_parts(r.verts, nv * 3) };
         let f = unsafe { std::slice::from_raw_parts(r.faces, nf * 3) };
@@ -182,6 +189,7 @@ impl Model {
             rgb: if r.vert_rgb.is_null() { vec![] } else { unsafe { std::slice::from_raw_parts(r.vert_rgb, nv * 3) }.chunks(3).map(|c| [c[0], c[1], c[2]]).collect() },
             t_cam_obj: r.t_cam_obj,
             scale: r.scale,
+            face_label: if r.face_label.is_null() { vec![] } else { unsafe { std::slice::from_raw_parts(r.face_label, nf) }.to_vec() },
         };
         unsafe { pam_free_mesh(&mut r) };
         Ok(mesh)

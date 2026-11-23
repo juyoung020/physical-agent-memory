@@ -340,9 +340,16 @@ size_t attn_tc_smem() {
 inline int nb(int64_t n) { return int((n + 255) / 256); }
 }  // namespace
 
+namespace fast {
+bool gemm(const __half*, int, const __half*, const float*, const float*, void*, int, bool, const __half*, int, int, int, Act, cudaStream_t);
+bool attention(const __half*, Strides, const __half*, Strides, const __half*, Strides, __half*, Strides, int, int, int, int, int, float,
+               const float*, cudaStream_t);
+}  // namespace fast
+
 void gemm(const __half* A, int lda, const __half* W, const float* bias, void* C, int ldc, bool out_f32, const __half* res, int M, int N, int K,
           Act a, cudaStream_t s) {
   PAM_CHECK(K % 8 == 0, "gemm: K=%d must be a multiple of 8", K);
+  if (fast::gemm(A, lda, W, bias, nullptr, C, ldc, out_f32, res, M, N, K, a, s)) return prof().launch();
   dim3 g((N + BN - 1) / BN, (M + BM - 1) / BM);
   k_gemm<<<g, 128, 0, s>>>(A, lda, W, bias, C, ldc, out_f32, res, M, N, K, int(a), nullptr);
   prof().launch();
@@ -350,12 +357,14 @@ void gemm(const __half* A, int lda, const __half* W, const float* bias, void* C,
 void gemm_ls(const __half* A, int lda, const __half* W, const float* bias, const float* colscale, void* C, int ldc, bool out_f32, const __half* res,
              int M, int N, int K, Act a, cudaStream_t s) {
   PAM_CHECK(K % 8 == 0, "gemm: K=%d must be a multiple of 8", K);
+  if (fast::gemm(A, lda, W, bias, colscale, C, ldc, out_f32, res, M, N, K, a, s)) return prof().launch();
   dim3 g((N + BN - 1) / BN, (M + BM - 1) / BM);
   k_gemm<<<g, 128, 0, s>>>(A, lda, W, bias, C, ldc, out_f32, res, M, N, K, int(a), colscale);
   prof().launch();
 }
 void attention_strided(const __half* q, Strides sq, const __half* k, Strides sk, const __half* v, Strides sv, __half* o, Strides so, int B, int H,
                        int Nq, int Nk, int D, float scale, const float* bias, cudaStream_t s) {
+  if (getenv("PAM_ATTN_SCALAR") == nullptr && fast::attention(q, sq, k, sk, v, sv, o, so, B, H, Nq, Nk, D, scale, bias, s)) return prof().launch();
   dim3 g((Nq + 63) / 64, B * H);
   // 텐서 코어판: D 64 · 128, 간격이 8 원소 단위(uint4 읽기)일 때
   // D 128 은 공유 메모리가 99 KB(블록 상한)를 넘어 스칼라판으로

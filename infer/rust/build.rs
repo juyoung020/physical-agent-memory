@@ -6,7 +6,7 @@ use std::process::Command;
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("..");
     // PAM 이 쓰는(연결을 마친) 모델만: PAM_MODELS 로 바꿀 수 있음. 빌드 폴더는 따로(build_rust)
-    let models = std::env::var("PAM_MODELS").unwrap_or_else(|_| "pe;dino".into());
+    let models = std::env::var("PAM_MODELS").unwrap_or_else(|_| "pe;dino;sam3;da3mv;sam3d".into());
     println!("cargo:rerun-if-env-changed=PAM_MODELS");
     let build = root.join("build_rust");
     let cuda = std::env::var("PAM_CUDA").unwrap_or_else(|_| "/usr/local/cuda-12.8".into());

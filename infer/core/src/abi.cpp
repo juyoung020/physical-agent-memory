@@ -160,8 +160,8 @@ void pam_free_masks(pam_instance* a, int n) {
   for (int i = 0; i < n; ++i) free(a[i].mask);
   free(a);
 }
-int pam_object_mesh(pam_model* m, const uint8_t* rgb, int w, int h, const uint8_t* mask, const float* K, pam_mesh* out) {
-  return guard(m, [&] { return m->m->object_mesh(rgb, w, h, mask, K, out); });
+int pam_object_mesh(pam_model* m, const uint8_t* rgb, int w, int h, const uint8_t* mask, const float* depth, const float* K, pam_mesh* out) {
+  return guard(m, [&] { return m->m->object_mesh(rgb, w, h, mask, depth, K, out); });
 }
 void pam_free_mesh(pam_mesh* x) {
   if (!x) return;
@@ -169,8 +169,10 @@ void pam_free_mesh(pam_mesh* x) {
   free(x->faces);
   free(x->vert_conf);
   free(x->vert_rgb);
+  free(x->face_label);
   x->verts = x->vert_conf = x->vert_rgb = nullptr;
   x->faces = nullptr;
+  x->face_label = nullptr;
 }
 int pam_depth_mv(pam_model* m, int n, const uint8_t* const* rgb, int w, int h, const float* K, const float* T, float* d, float* c) {
   return guard(m, [&] { return m->m->depth_mv(n, rgb, w, h, K, T, d, c); });

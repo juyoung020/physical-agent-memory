@@ -56,8 +56,10 @@ typedef struct {
   float* vert_rgb;  /* [nv*3] 0..1, NULL 가능 */
   float T_cam_obj[16];
   float scale;
+  uint8_t* face_label; /* [nf] 1 = 관측(측정) 면, 0 = 추정 면, NULL 가능 (v2.3) */
 } pam_mesh;
-int pam_object_mesh(pam_model*, const uint8_t* rgb, int w, int h, const uint8_t* mask, const float* K, pam_mesh* out);
+/* v2.3: depth = 사진 크기 미터 깊이(OpenCV 카메라 z, 0 = 무효, NULL 가능 — 점 지도 조건 · 미터 크기에 씀), K[9] */
+int pam_object_mesh(pam_model*, const uint8_t* rgb, int w, int h, const uint8_t* mask, const float* depth, const float* K, pam_mesh* out);
 void pam_free_mesh(pam_mesh*);
 #ifdef __cplusplus
 }

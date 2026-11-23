@@ -1,4 +1,4 @@
-# pam-infer core — 고정 API (v2.2, 2026-11-24)
+# pam-infer core — 고정 API (v2.3, 2026-11-24)
 
 PAM 의 신경망 추론 바탕. 모델(PE-Core · DINOv3 · SAM 3 · DA3 여러 시점 · SAM 3D)은 safetensors 를 직접 읽어 **직접 짠 CUDA 커널**로만 돈다
 (텐서 코어 GEMM, flash 식 주의, 퓨즈드 LN · RoPE · 활성). 언어는 C++17 · CUDA 12.8(sm_120). 파이썬 · TensorRT · cuBLAS 없음.
@@ -149,10 +149,12 @@ int pam_depth_mv(pam_model*, int n, const uint8_t* const* rgb, int w, int h, con
                  float* out_depth, float* out_conf);
 ```
 ```c
-// 닫힌 물체 메쉬(SAM 3D Objects, kind "sam3d"): 사진 + 그 물체 마스크(사진 크기, 1 = 물체) + K → 메쉬와 카메라 틀 자세(크기는 모델 단위,
-// 미터 맞춤은 PAM 이 보이는 점으로). vert_conf[nv]: 0..1(보이는 면 높음, 추정한 뒷면 낮음). 호출자가 pam_free_mesh
-typedef struct { int nv, nf; float* verts; int* faces; float* vert_conf; float* vert_rgb; float T_cam_obj[16]; float scale; } pam_mesh;
-int pam_object_mesh(pam_model*, const uint8_t* rgb, int w, int h, const uint8_t* mask, const float* K, pam_mesh* out);
+// 닫힌 물체 메쉬(SAM 3D Objects, kind "sam3d"): 사진 + 그 물체 마스크(사진 크기, 1 = 물체) + 깊이(사진 크기, 미터, OpenCV z,
+// 0 = 무효, NULL 가능: 점 지도 조건 · 미터 크기) + K → 메쉬와 카메라 틀 자세(x_cam = R·(scale·v) + t).
+// vert_conf[nv]: 0..1(보이는 면 높음, 추정한 뒷면 낮음). face_label[nf]: 1 = 관측 면, 0 = 추정 면(NULL 가능). 호출자가 pam_free_mesh
+typedef struct { int nv, nf; float* verts; int* faces; float* vert_conf; float* vert_rgb; float T_cam_obj[16]; float scale;
+                 uint8_t* face_label; } pam_mesh;
+int pam_object_mesh(pam_model*, const uint8_t* rgb, int w, int h, const uint8_t* mask, const float* depth, const float* K, pam_mesh* out);
 void pam_free_mesh(pam_mesh*);
 ```
 
@@ -160,6 +162,7 @@ void pam_free_mesh(pam_mesh*);
 
 ## 8. 규칙
 
+- v2.3(2026-11-24): `pam_object_mesh` 에 깊이(`depth`, 미터) 인자, `pam_mesh.face_label`(관측/추정 면) 추가. `Model::object_mesh` 도 같게.
 - v1.1(2026-11-24): `pam_object_mesh` · `pam_free_mesh` · `Model::object_mesh` 추가(sam3d).
 - v2.2(2026-11-24): `ops::gemm_ls`(LayerScale 퓨즈) 추가.
 - v2.1(2026-11-24): `pam_embed_token_ids` 추가(PE-Core 글: 토큰화는 Rust tokenizers).
