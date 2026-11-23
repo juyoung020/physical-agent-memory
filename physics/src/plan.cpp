@@ -559,6 +559,15 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
       }
     }
     wp[k + 1][5] = goals[k].grip;
+    // 쥔 뒤(닫기)에는 실제로 이룬 접근 · 벌림 축을 이후 목표로: 허용 오차(5 도) 안에서 손목이 돌아 물체가 돌지 않게
+    if (ok && k == 2) {
+      std::vector<double> qo = wp[k + 1];
+      qo[5] = open;
+      c.kin(qo.data());
+      app = c.axis(c.ax_app, c.sg_app);
+      V3 aw = c.axis(c.ax_wid, c.sg_wid);
+      wid = dot(aw, wid) >= 0 ? aw : aw * -1;
+    }
     if (!ok) {
       // 위치만 풀어 본다: 그래도 안 되면 닿지 않는 것, 되면 그 방향으로만 안 되는 것
       std::vector<double> qp = wp[k + 1];
