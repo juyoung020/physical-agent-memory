@@ -11,6 +11,7 @@ mod depth;
 mod eval;
 mod mvs;
 mod pipe;
+mod fkslam;
 mod mapeval;
 mod pointmap;
 mod source;
@@ -221,7 +222,8 @@ fn load_models(a: &Args) -> (pipe::Perception, Option<Arc<vision::text::TextEnc>
         "plane" => None,
         "da3file" => {
             // 재생 검증용: 미리 계산한 DA3 Metric-L(손목 사진 7,196 장), FK 평면 × 비^0.27
-            let mut mo = depth::Mono::new(&home("~/skillarm/vla/data/osd_real/teach/da3.dl"), depth::Kind::Depth, 1).unwrap_or_else(|e| panic!("{e}"));
+            let f = std::env::var("PAM_DA3FILE").unwrap_or_else(|_| "~/skillarm/vla/data/osd_real/teach/da3.dl".into());
+            let mut mo = depth::Mono::new(&home(&f), depth::Kind::Depth, 1).unwrap_or_else(|e| panic!("{e}"));
             mo.gamma = a.depth_gamma;
             Some(mo)
         }
@@ -596,6 +598,7 @@ fn write_points(per: &mut pipe::Perception, app: &mut App) {
     match per.pmap.flush(&dir) {
         Ok(n) if n > 0 => {
             app.pts.scene = (per.pmap.run, per.pmap.chunks, per.pmap.len());
+            app.pts.octree = Some(per.pmap.octree_json());
             app.stats.map_ms = t0.elapsed().as_secs_f64() * 1e3;
             if let Some(l) = &app.last {
                 // 사진 도착 → 지도 조각 파일까지(서버 쪽 지연)

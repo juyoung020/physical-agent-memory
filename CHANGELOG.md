@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `slam` crate (RTAB-Map path ported to Rust, copied from ondevice) and `pam mapeval slamdiag`: keyframe visual registration vs FK and an FK-prior pose graph.
+- `PAM_DA3FILE` selects the precomputed DA3 depth file for replays (multi-view da3mv output).
 - `pam mapeval` (map height statistics, multi-view stereo check, stereo self-calibration, photo vs map overlay) and `pam view` (viewer without models).
 - `PAM_CALIB` reads the ChArUco solution (intrinsics with distortion, joint offsets, wrist camera delta); off by default.
 - Long-term desk object memory for the SO-101 from the wrist camera and joint states (FK camera pose, 0.23 s camera-lag compensation).
@@ -22,6 +24,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - DINOv3 ViT-B/16 features (pam-infer) for re-identification.
 
 ### Changed
+- The desk map is written as the original ondevice octree (1 mm cells, pixel colours from the nearest views) and drawn with the original Potree-style LOD, splat blending and EDL.
 - 3D desk map: range, edge and below-desk filtering, desk points snapped to the FK plane, multi-view keep/clear, exposure-matched colours and normals.
 - Viewer draws the desk map as lit, normal-oriented surfel discs with a desk edge and a 1 / 10 cm ruler; object labels show only confident objects and stay off on phones until tapped.
 - DA3 file depth keeps object heights (FK plane × ratio, γ = 1).

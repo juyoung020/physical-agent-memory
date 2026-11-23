@@ -5,6 +5,8 @@ edition = "2024"
 description = "skillarm 물체 장기 기억 실행 파일: 입력(기록 재생 · 실시간 읽기 전용) → 인식 → 물체 기억 → 저장 · 뷰어 · 질의 API."
 
 [dependencies]
+slam = { path = "../slam" }
+nalgebra = "0.33"
 kin = { package = "pam-kin", path = "../kin" }
 vision = { package = "pam-vision", path = "../vision" }
 ort = { workspace = true }

@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-pub const CELL: f64 = 0.002;
+pub const CELL: f64 = 0.001;
 /// 표본 간격(화소)
 const STEP: usize = 2;
 /// 카메라 거리 범위(m)
@@ -29,8 +29,10 @@ struct Surfel {
     /// 무게 곱한 합
     p: [f32; 3],
     n: [f32; 3],
+    /// 색(원본 ondevice 규칙): 가장 가까운 거리의 2 배 안에서 본 관측의 평균, 훨씬 가까운 관측이 오면 그 색에서 다시
     c: [f32; 3],
     cw: f32,
+    best: f32,
     w: f32,
     /// 깊이가 맞은 장면 수 · 비어 보인 장면 수 · 들어온 장면 수
     support: u16,
@@ -44,7 +46,7 @@ struct Surfel {
 }
 impl Surfel {
     fn new(cam: kin::V3, fr: u32) -> Surfel {
-        Surfel { p: [0.0; 3], n: [0.0; 3], c: [0.0; 3], cw: 0.0, w: 0.0, support: 0, conflict: 0, frames: 0, last: fr, cam0: f3(cam), multi: false, desk: false }
+        Surfel { p: [0.0; 3], n: [0.0; 3], c: [0.0; 3], cw: 0.0, best: f32::MAX, w: 0.0, support: 0, conflict: 0, frames: 0, last: fr, cam0: f3(cam), multi: false, desk: false }
     }
     fn pos(&self) -> kin::V3 {
         let k = 1.0 / self.w.max(1e-9);
@@ -53,7 +55,7 @@ impl Surfel {
     fn shown(&self) -> bool {
         self.support >= 2 && self.conflict * 2 <= self.support && (self.multi || self.frames >= 3)
     }
-    fn add(&mut self, p: kin::V3, n: kin::V3, c: [f32; 3], w: f32, cw: f32, cam: kin::V3, fr: u32, desk: bool) {
+    fn add(&mut self, p: kin::V3, n: kin::V3, c: [f32; 3], w: f32, sat: bool, d: f32, cam: kin::V3, fr: u32, desk: bool) {
         if self.w + w > WMAX {
             let k = WMAX / (self.w + w);
             for i in 0..3 {
@@ -62,20 +64,24 @@ impl Surfel {
             }
             self.w *= k;
         }
-        if self.cw + cw > WMAX {
-            let k = WMAX / (self.cw + cw);
-            for i in 0..3 {
-                self.c[i] *= k;
-            }
-            self.cw *= k;
-        }
         for i in 0..3 {
             self.p[i] += w * p[i] as f32;
             self.n[i] += w * n[i] as f32;
-            self.c[i] += cw * c[i];
         }
         self.w += w;
-        self.cw += cw;
+        if !sat || self.cw == 0.0 {
+            if d * 2.0 < self.best || self.cw == 0.0 {
+                self.c = c;
+                self.cw = 1.0;
+                self.best = d;
+            } else if d <= 2.0 * self.best {
+                self.cw = (self.cw + 1.0).min(16.0);
+                for i in 0..3 {
+                    self.c[i] += (c[i] - self.c[i]) / self.cw;
+                }
+                self.best = self.best.min(d);
+            }
+        }
         if self.last != fr || self.frames == 0 {
             self.frames = self.frames.saturating_add(1);
             self.support = self.support.saturating_add(1);
@@ -127,8 +133,9 @@ pub struct HeightMap {
     /// 바뀐 칸(다음 조각에 실을 것), 이번 판 시작 뒤 지운 칸 수, 판 번호 · 조각 수(뷰어는 조각을 덧붙여 받음)
     dirty: HashSet<Key>,
     removed: usize,
-    pub run: u32,
+    pub run: u64,
     pub chunks: u32,
+    oct: Oct,
     /// 지난 장면의 측정: 표본 · 버린 이유별 수 · 확인/지움 · 노출 이득 · 시간(ms)
     pub last: MapStat,
 }
@@ -294,6 +301,11 @@ impl HeightMap {
         for k in &kill {
             self.cells.remove(k);
             self.dirty.remove(k);
+            if let Some(nk) = self.oct.where_.get(k) {
+                if let Some(n) = self.oct.nodes.get_mut(nk) {
+                    n.changed = true;
+                }
+            }
         }
         st.removed = kill.len();
         self.removed += kill.len();
@@ -315,7 +327,7 @@ impl HeightMap {
                     if sf.cw > 2.0 {
                         let o = ((gy * STEP + STEP / 2) * w + gx * STEP + STEP / 2) * 3;
                         let lp = luma([f.rgb[o] as f32, f.rgb[o + 1] as f32, f.rgb[o + 2] as f32]);
-                        let lm = luma([sf.c[0] / sf.cw, sf.c[1] / sf.cw, sf.c[2] / sf.cw]);
+                        let lm = luma(sf.c);
                         if (20.0..235.0).contains(&lp) {
                             ratios.push(lm / lp);
                         }
@@ -360,11 +372,11 @@ impl HeightMap {
                 let o = (v * w + u) * 3;
                 let raw = [f.rgb[o] as f32, f.rgb[o + 1] as f32, f.rgb[o + 2] as f32];
                 let sat = raw.iter().any(|x| *x >= 250.0);
-                let col = [(raw[0] * st.gain).min(255.0), (raw[1] * st.gain).min(255.0), (raw[2] * st.gain).min(255.0)];
-                let cw = wt * if sat { 0.1 } else { 1.0 };
+                // 색은 화소 그대로(원본처럼), 노출 이득은 측정만
+                let col = raw;
                 let k = key(a.p);
                 let e = self.cells.entry(k).or_insert_with(|| Surfel::new(f.cam.p, fr));
-                e.add(a.p, nrm, col, wt, cw, f.cam.p, fr, a.desk);
+                e.add(a.p, nrm, col, wt, sat, a.z, f.cam.p, fr, a.desk);
                 self.dirty.insert(k);
                 n += 1;
                 if a.desk {
@@ -401,19 +413,21 @@ impl HeightMap {
         let k = 1.0 / s.w.max(1e-9);
         let n = [s.n[0] * k, s.n[1] * k, s.n[2] * k];
         let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
-        let kc = 1.0 / s.cw.max(1e-9);
         (
             [s.p[0] * k, s.p[1] * k, s.p[2] * k],
             [n[0] / l, n[1] / l, n[2] / l],
-            [(s.c[0] * kc).clamp(0.0, 255.0) as u8, (s.c[1] * kc).clamp(0.0, 255.0) as u8, (s.c[2] * kc).clamp(0.0, 255.0) as u8],
+            [s.c[0].clamp(0.0, 255.0) as u8, s.c[1].clamp(0.0, 255.0) as u8, s.c[2].clamp(0.0, 255.0) as u8],
         )
     }
-    /// 보이는 surfel 들(작은 외딴 덩어리 뺌: 4 mm 칸 26 연결 덩어리가 40 칸 미만이면 버림)
     fn export_all(&self) -> Vec<([f32; 3], [f32; 3], [u8; 3])> {
+        self.export_keys().iter().map(|k| Self::pt(&self.cells[k])).collect()
+    }
+    /// 보이는 surfel 칸(작은 외딴 덩어리 뺌: 4 mm 칸 26 연결 덩어리의 칸 수가 150 미만이면 버림)
+    fn export_keys(&self) -> Vec<Key> {
         let shown: Vec<(&Key, &Surfel)> = self.cells.iter().filter(|(k, s)| self.shown_at(k, s)).collect();
         let mut coarse: HashMap<Key, usize> = HashMap::new();
         for (k, _) in &shown {
-            *coarse.entry((k.0.div_euclid(2), k.1.div_euclid(2), k.2.div_euclid(2))).or_default() += 1;
+            *coarse.entry((k.0.div_euclid(4), k.1.div_euclid(4), k.2.div_euclid(4))).or_default() += 1;
         }
         let mut comp: HashMap<Key, usize> = HashMap::new();
         let mut size = vec![];
@@ -443,49 +457,117 @@ impl HeightMap {
         }
         shown
             .into_iter()
-            .filter(|(k, _)| size[comp[&(k.0.div_euclid(2), k.1.div_euclid(2), k.2.div_euclid(2))]] >= 40)
-            .map(|(_, s)| Self::pt(s))
+            .filter(|(k, _)| size[comp[&(k.0.div_euclid(4), k.1.div_euclid(4), k.2.div_euclid(4))]] >= 150)
+            .map(|(k, _)| *k)
             .collect()
     }
-    /// 뷰어 조각 쓰기(바뀐 칸만, 원자적): 처음 · 지운 칸이 보이는 수의 15 %(또는 40,000) 넘음 · 조각 200 개면 새 판(전체 한 조각,
-    /// 옛 판 파일 지움), 아니면 바뀐 칸을 다음 조각으로. 돌려줌: 쓴 점 수
+    /// 뷰어 출력(원본 ondevice 옥트리 형식, 원본 뷰어의 Potree 식 LOD · EDL 경로가 그대로 그림):
+    /// `scene/<판>/n<수준>_<x>_<y>_<z>.bin`(점마다 u16×3 노드 안 위치, 뒤에 RGB) + `scene/<판>/octree.json`.
+    /// 점은 자기 칸(수준 L 간격 = CELL·2^(DEPTH−L))이 아직 빈 가장 굵은 수준의 노드 하나에 들어간다.
+    /// 처음 · 지운 칸이 보이는 수의 15 %(또는 40,000) 넘으면 새 판(전부 다시), 아니면 새로 보이게 된 칸을 놓고 바뀐 노드만 다시 씀
+    /// (점이 는 노드는 바로, 색 · 위치만 바뀐 노드는 2 초에 한 번). 돌려줌: 쓴 노드 수
     pub fn flush(&mut self, dir: &std::path::Path) -> std::io::Result<usize> {
-        let sd = dir.join("scene");
-        std::fs::create_dir_all(&sd)?;
-        let write = |p: std::path::PathBuf, pts: &[([f32; 3], [f32; 3], [u8; 3])]| -> std::io::Result<()> {
-            let tmp = p.with_extension("ply.tmp");
-            std::fs::write(&tmp, ply_n(pts))?;
-            std::fs::rename(&tmp, &p)
-        };
         let lim = (self.cells.len() * 15 / 100).max(40000);
-        if self.run == 0 || self.removed > lim || self.chunks >= 200 {
+        let fresh = self.run == 0 || self.removed > lim;
+        if fresh {
             let old = self.run;
-            self.run += 1;
-            let pts = self.export_all();
-            write(sd.join(format!("r{}_0.ply", self.run)), &pts)?;
-            if old > 0 {
-                for c in 0..200 {
-                    let _ = std::fs::remove_file(sd.join(format!("r{old}_{c}.ply")));
-                }
-            }
-            self.chunks = 1;
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            self.run = (t % 100_000_000) * 16 + (old % 16 + 1) % 16;
+            self.oct = Oct::default();
             self.removed = 0;
             self.dirty.clear();
-            self.changed = false;
-            return Ok(pts.len());
+            let keep: HashSet<Key> = self.export_keys().into_iter().collect();
+            let mut ks: Vec<Key> = keep.into_iter().collect();
+            ks.sort();
+            for k in ks {
+                self.oct.place(k);
+            }
+            // 옛 판 폴더 · 조각 파일 지움
+            if let Ok(rd) = std::fs::read_dir(dir.join("scene")) {
+                for e in rd.flatten() {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    if n != "desk" && n != self.run.to_string() {
+                        let p = e.path();
+                        let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+                    }
+                }
+            }
+        } else {
+            for k in std::mem::take(&mut self.dirty) {
+                match self.oct.where_.get(&k).copied() {
+                    Some(nk) => {
+                        self.oct.nodes.get_mut(&nk).unwrap().changed = true;
+                    }
+                    None => {
+                        if self.cells.get(&k).is_some_and(|s| self.shown_at(&k, s)) {
+                            self.oct.place(k);
+                        }
+                    }
+                }
+            }
         }
-        if self.dirty.is_empty() {
-            return Ok(0);
-        }
-        let pts: Vec<_> = self.dirty.iter().filter_map(|k| self.cells.get(k).filter(|s| self.shown_at(k, s)).map(Self::pt)).collect();
-        self.dirty.clear();
         self.changed = false;
-        if pts.is_empty() {
-            return Ok(0);
+        let sub = format!("scene/{}", self.run);
+        let nd = dir.join(&sub);
+        std::fs::create_dir_all(&nd)?;
+        let now = std::time::Instant::now();
+        let slow = fresh || self.oct.last_full.is_none_or(|t| now.duration_since(t).as_secs_f64() > 2.0);
+        if slow {
+            self.oct.last_full = Some(now);
         }
-        write(sd.join(format!("r{}_{}.ply", self.run, self.chunks)), &pts)?;
-        self.chunks += 1;
-        Ok(pts.len())
+        let todo: Vec<(u32, Key)> = self.oct.nodes.iter().filter(|(_, n)| n.grew || (slow && n.changed)).map(|(k, _)| *k).collect();
+        for nk in &todo {
+            let b = self.node_bytes(nk);
+            let n = self.oct.nodes.get_mut(nk).unwrap();
+            n.grew = false;
+            n.changed = false;
+            n.ver += 1;
+            n.written = n.keys.len();
+            let p = nd.join(format!("n{}_{}_{}_{}.bin", nk.0, nk.1.0, nk.1.1, nk.1.2));
+            let tmp = p.with_extension("bin.tmp");
+            std::fs::write(&tmp, b)?;
+            std::fs::rename(&tmp, &p)?;
+        }
+        if !todo.is_empty() || fresh {
+            self.chunks = self.chunks.wrapping_add(1);
+            let idx: Vec<[i64; 6]> = self.oct.nodes.iter().filter(|(_, n)| n.written > 0).map(|(k, n)| [k.0 as i64, k.1.0 as i64, k.1.1 as i64, k.1.2 as i64, n.written as i64, n.ver as i64]).collect();
+            let j = serde_json::json!({"run": self.run, "voxel": CELL, "g": OCT_G, "depth": OCT_DEPTH, "nodes": idx});
+            let p = nd.join("octree.json");
+            let tmp = p.with_extension("json.tmp");
+            std::fs::write(&tmp, serde_json::to_vec(&j).unwrap())?;
+            std::fs::rename(&tmp, &p)?;
+        }
+        Ok(todo.len())
+    }
+    /// 뷰어 view.json 의 scene_points.octree
+    pub fn octree_json(&self) -> serde_json::Value {
+        serde_json::json!({"run": self.run, "ver": self.chunks, "path": format!("scene/{}/octree.json", self.run), "dir": format!("scene/{}", self.run),
+            "voxel": CELL, "g": OCT_G, "depth": OCT_DEPTH, "n": self.oct.where_.len()})
+    }
+    /// 노드 파일 바이트: 점마다 u16×3 위치(노드 원점에서 한 변의 1/65535), 뒤에 RGB 블록(지워진 칸은 뺌)
+    fn node_bytes(&self, nk: &(u32, Key)) -> Vec<u8> {
+        let nd = &self.oct.nodes[nk];
+        let size = CELL * (OCT_G << (OCT_DEPTH - nk.0)) as f64;
+        let o = [nk.1.0 as f64 * size, nk.1.1 as f64 * size, nk.1.2 as f64 * size];
+        let mut b = Vec::with_capacity(nd.keys.len() * 9);
+        let mut cols = Vec::with_capacity(nd.keys.len() * 3);
+        for k in &nd.keys {
+            let (p, c) = match self.cells.get(k) {
+                Some(s) => {
+                    let (p, _, c) = Self::pt(s);
+                    (p, c)
+                }
+                // 지운 칸: 노드 점 수를 지키려고 칸 가운데 · 검정 대신 책상 아래로 숨김(다음 새 판에서 빠짐)
+                None => ([(k.0 as f64 * CELL) as f32, (k.1 as f64 * CELL) as f32, (kin::DESK_Z - 0.5) as f32], [0, 0, 0]),
+            };
+            for i in 0..3 {
+                let q = ((p[i] as f64 - o[i]) / size * 65535.0).round().clamp(0.0, 65535.0) as u16;
+                b.extend_from_slice(&q.to_le_bytes());
+            }
+            cols.extend_from_slice(&c);
+        }
+        b.extend_from_slice(&cols);
+        b
     }
     /// 여러 자세 스테레오 점(실제 기하): 무게 3, 다른 시점에서 확인된 것으로 침
     pub fn add_points(&mut self, pts: &[(kin::V3, [u8; 3])]) {
@@ -499,7 +581,7 @@ impl HeightMap {
             let e = self.cells.entry(k).or_insert_with(|| Surfel::new(*p, fr));
             let n = if e.w > 0.0 { [e.n[0] as f64, e.n[1] as f64, e.n[2] as f64] } else { [0.0, 0.0, 1.0] };
             let nl = kin::norm(n).max(1e-9);
-            e.add(*p, kin::scale(n, 1.0 / nl), [c[0] as f32, c[1] as f32, c[2] as f32], 3.0, 1.0, *p, fr, false);
+            e.add(*p, kin::scale(n, 1.0 / nl), [c[0] as f32, c[1] as f32, c[2] as f32], 3.0, false, 1.0, *p, fr, false);
             e.support = e.support.max(2);
             e.multi = true;
             self.changed = true;
@@ -522,7 +604,7 @@ impl HeightMap {
             let q = [f(0), f(4), f(8)];
             let nr = if with_n { [f(12), f(16), f(20)] } else { [0.0, 0.0, 1.0] };
             let e = self.cells.entry(key(q)).or_insert_with(|| Surfel::new(q, 0));
-            e.add(q, nr, [c[co] as f32, c[co + 1] as f32, c[co + 2] as f32], 2.0, 2.0, q, 0, (q[2] - kin::DESK_Z).abs() < 1e-4);
+            e.add(q, nr, [c[co] as f32, c[co + 1] as f32, c[co + 2] as f32], 2.0, false, 1.0, q, 0, (q[2] - kin::DESK_Z).abs() < 1e-4);
             e.support = e.support.max(2);
             e.frames = e.frames.max(3);
             e.multi = true;
@@ -616,4 +698,42 @@ pub fn mask_points(
         }
     }
     out
+}
+
+/// Potree 식 옥트리(원본 ondevice `maps::SceneMap` 과 같은 규칙): 수준 L 의 점 간격 = CELL·2^(DEPTH−L), 노드 한 변 = 간격 × G
+pub const OCT_DEPTH: u32 = 5;
+pub const OCT_G: i32 = 32;
+
+#[derive(Default)]
+pub struct OctNode {
+    keys: Vec<Key>,
+    ver: u32,
+    written: usize,
+    grew: bool,
+    changed: bool,
+}
+
+#[derive(Default)]
+pub struct Oct {
+    occ: [HashSet<Key>; OCT_DEPTH as usize],
+    nodes: HashMap<(u32, Key), OctNode>,
+    where_: HashMap<Key, (u32, Key)>,
+    last_full: Option<std::time::Instant>,
+}
+impl Oct {
+    fn place(&mut self, k: Key) {
+        let co = |k: Key, r: i32| (k.0.div_euclid(r), k.1.div_euclid(r), k.2.div_euclid(r));
+        let mut lv = OCT_DEPTH;
+        for l in 0..OCT_DEPTH {
+            if self.occ[l as usize].insert(co(k, 1 << (OCT_DEPTH - l))) {
+                lv = l;
+                break;
+            }
+        }
+        let nk = (lv, co(k, OCT_G << (OCT_DEPTH - lv)));
+        let n = self.nodes.entry(nk).or_default();
+        n.keys.push(k);
+        n.grew = true;
+        self.where_.insert(k, nk);
+    }
 }

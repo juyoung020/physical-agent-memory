@@ -22,12 +22,14 @@ pub fn cam_json(cam: &kin::Pose) -> serde_json::Value {
 #[derive(Default)]
 pub struct Pts {
     /// 점 지도: (판, 조각 수, 점 수)
-    pub scene: (u32, u32, usize),
+    pub scene: (u64, u32, usize),
+    /// 옥트리 출력(view.json scene_points.octree)
+    pub octree: Option<serde_json::Value>,
     pub objs: std::collections::HashMap<u32, (u64, usize)>,
 }
 impl Pts {
     pub fn sig(&self) -> u64 {
-        ((self.scene.0 as u64) << 32 | self.scene.1 as u64).wrapping_mul(0x9E37_79B9) ^ self.objs.values().map(|v| v.0).sum::<u64>().wrapping_mul(0x85EB_CA6B)
+        ((self.scene.0 << 8) ^ self.scene.1 as u64).wrapping_mul(0x9E37_79B9) ^ self.objs.values().map(|v| v.0).sum::<u64>().wrapping_mul(0x85EB_CA6B)
     }
 }
 
@@ -94,8 +96,8 @@ pub fn write(m: &Memory, dir: &Path, t: f64, cam: Option<&kin::Pose>, tcp: Optio
         v["cam"] = cam_json(c);
     }
     if pts.scene.0 > 0 {
-        // 조각 지도: 뷰어는 scene/r<판>_<i>.ply 를 차례로 덧붙여 받고, 판이 바뀌면 처음부터
-        v["scene_points"] = json!({"chunks": pts.scene.1, "prefix": format!("scene/r{}_", pts.scene.0), "run": pts.scene.0, "voxel": crate::pointmap::CELL, "n": pts.scene.2});
+        // 옥트리 지도(원본 ondevice 형식): 뷰어는 화면 크기 순으로 노드를 받아 Potree 식 LOD 로 그림
+        v["scene_points"] = json!({"voxel": crate::pointmap::CELL, "n": pts.scene.2, "octree": pts.octree.clone()});
     }
     write_atomic(&dir.join("view.json"), &serde_json::to_vec(&v)?)
 }

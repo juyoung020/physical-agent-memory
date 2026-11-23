@@ -267,6 +267,11 @@ pub fn main(args: &[String]) {
             let sh = shots(&robot, &recs, kin::CAM_LAG_S, every);
             println!("{}", selfcal(&robot, &sh, &out));
         }
+        Some("slamdiag") => {
+            let out = crate::home(&args[1]);
+            let recs: Vec<_> = args[2..].iter().map(|p| crate::home(p)).collect();
+            println!("{}", slamdiag(&robot, &recs, &out));
+        }
         _ => panic!("mapeval mapstat <ply…> | stereo <기록…> | overlay <기록> <번호> <ply> <out.png>"),
     }
 }
@@ -381,6 +386,176 @@ pub fn selfcal(r0: &kin::Robot, shots: &[Shot], out: &Path) -> serde_json::Value
         j["K"] = serde_json::json!([[k.fx, 0.0, k.cx], [0.0, k.fy, k.cy], [0.0, 0.0, 1.0]]);
         j["dist"] = serde_json::json!(k.dist);
     }
+    let _ = std::fs::write(out, serde_json::to_vec_pretty(&j).unwrap());
+    j
+}
+
+/// 키프레임 하나를 다시 읽는 데 필요한 것
+struct KfSrc {
+    jpg: std::path::PathBuf,
+    q: [f64; 6],
+}
+
+fn kf_depth(robot: &kin::Robot, da3: &crate::depth::Da3File, excl: &pipe::Excl, jpg: &Path, q: &[f64; 6]) -> Option<(Vec<u8>, usize, usize, kin::Pose, kin::Intr, Vec<f32>, pipe::ExclNow)> {
+    let (rgb, w, h) = pipe::decode(&std::fs::read(jpg).ok()?).ok()?;
+    let cam = robot.camera(q);
+    let intr = robot.intrinsics(w, h);
+    let ex = excl.now(robot, q[5], &intr);
+    let (raw, ow, oh) = da3.get(jpg)?;
+    let desk = |u: usize, v: usize| !ex.contains(u as f64, v as f64);
+    let al = crate::depth::align(&raw, ow, oh, crate::depth::Kind::Depth, &cam, &intr, &desk, None, Some(1.0))?;
+    if al.fit_absrel >= 0.06 {
+        return None;
+    }
+    Some((rgb, w, h, cam, intr, al.z, ex))
+}
+
+/// 자세 진단 + FK 사전 그래프: 키프레임 사이 시각 정합과 FK 상대 자세의 차(mm, °)를 짝 종류 · 관절 차별로, 그래프 전/후,
+/// 그 자세로 다시 쌓은 지도의 여러 시점 일치(지지/반대)
+pub fn slamdiag(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) -> serde_json::Value {
+    use crate::fkslam as fs;
+    let da3 = crate::depth::Da3File::open(&crate::home("~/skillarm/vla/data/osd_real/teach/da3.dl")).unwrap();
+    let excl = pipe::Excl::new(robot, &crate::home("~/skillarm/models/so101/assets"));
+    let prm = fs::params();
+    let ext = slam::features::Extractor::new(&prm);
+    let reg = slam::register::RegistrationVis::new(&prm);
+    let mut kfs: Vec<fs::Kf> = vec![];
+    let mut srcs: Vec<KfSrc> = vec![];
+    let t0 = std::time::Instant::now();
+    for r in recs {
+        let lag: f64 = std::env::var("PAM_LAG").ok().and_then(|s| s.parse().ok()).unwrap_or(kin::CAM_LAG_S);
+        let items = source::load(r, lag).unwrap_or_else(|e| panic!("{e}"));
+        for it in &items {
+            if it.speed > 0.6 {
+                continue;
+            }
+            let q = kin::rec_to_rad(&it.state);
+            let cam = robot.camera(&q);
+            if -cam.r[2][2] > -0.34 || cam.p[2] - kin::DESK_Z < 0.06 {
+                continue;
+            }
+            let fk = fs::optical(&cam);
+            if let Some(l) = kfs.last() {
+                let (dmm, ddeg) = fs::diff(&l.fk, &fk);
+                if dmm < 20.0 && ddeg < 5.0 {
+                    continue;
+                }
+            }
+            let Some((rgb, w, h, _cam, intr, z, ex)) = kf_depth(robot, &da3, &excl, &it.jpg, &q) else { continue };
+            let feats = fs::features(&ext, &rgb, w, h, &z, &intr, &|u, v| ex.contains(u as f64, v as f64));
+            kfs.push(fs::Kf { id: kfs.len() as i32, fk, feats, cam: fs::camera(&intr), q, t: it.t, src: format!("{}", it.jpg.parent().map(|p| p.display().to_string()).unwrap_or_default()) });
+            srcs.push(KfSrc { jpg: it.jpg.clone(), q });
+        }
+    }
+    let t_feat = t0.elapsed().as_secs_f64();
+    // 짝: 바로 앞 키프레임 + 시간이 3 초 넘게 떨어진 겹치는 키프레임 셋(가까운 순)
+    let t1 = std::time::Instant::now();
+    let mut pairs = vec![];
+    for j in 1..kfs.len() {
+        let mut cand: Vec<(usize, f64)> = (0..j - 1)
+            .filter(|&i| (kfs[j].t - kfs[i].t).abs() > 3.0 && fs::overlaps(&kfs[i], &kfs[j]))
+            .map(|i| (i, (kfs[i].fk.translation.vector - kfs[j].fk.translation.vector).norm()))
+            .collect();
+        cand.sort_by(|a, b| a.1.total_cmp(&b.1));
+        if fs::overlaps(&kfs[j - 1], &kfs[j]) {
+            pairs.push((j - 1, j));
+        }
+        for (i, _) in cand.into_iter().take(3) {
+            pairs.push((i, j));
+        }
+    }
+    let nth = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(16);
+    let links: Vec<Option<fs::VisLink>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..nth)
+            .map(|t| {
+                let (pairs, kfs, reg) = (&pairs, &kfs, &reg);
+                sc.spawn(move || {
+                    (t..pairs.len())
+                        .step_by(nth)
+                        .map(|k| {
+                            let (i, j) = pairs[k];
+                            fs::register(reg, &kfs[i], &kfs[j]).map(|(rel, inl)| {
+                                let fkrel = kfs[i].fk.inverse() * kfs[j].fk;
+                                let (d_mm, d_deg) = fs::diff(&fkrel, &rel);
+                                (k, fs::VisLink { i, j, rel, inliers: inl, d_mm, d_deg })
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut all: Vec<Option<(usize, fs::VisLink)>> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        all.sort_by_key(|x| x.as_ref().map(|y| y.0).unwrap_or(usize::MAX));
+        all.into_iter().map(|x| x.map(|y| y.1)).collect()
+    });
+    let links: Vec<fs::VisLink> = links.into_iter().flatten().collect();
+    let t_reg = t1.elapsed().as_secs_f64();
+    // 표: 짝 종류 · 관절 차 구간별 FK ↔ 시각 차
+    let row = |name: &str, sel: &dyn Fn(&fs::VisLink) -> bool| -> serde_json::Value {
+        let mut dm: Vec<f64> = links.iter().filter(|l| sel(l)).map(|l| l.d_mm).collect();
+        let mut dd: Vec<f64> = links.iter().filter(|l| sel(l)).map(|l| l.d_deg).collect();
+        let n = dm.len();
+        dm.sort_by(|a, b| a.total_cmp(b));
+        dd.sort_by(|a, b| a.total_cmp(b));
+        let q = |v: &Vec<f64>, f: f64| if v.is_empty() { f64::NAN } else { v[((v.len() - 1) as f64 * f) as usize] };
+        serde_json::json!({"group": name, "n": n, "mm_p50": q(&dm, 0.5), "mm_p90": q(&dm, 0.9), "deg_p50": q(&dd, 0.5), "deg_p90": q(&dd, 0.9)})
+    };
+    let same_src = |l: &fs::VisLink| kfs[l.i].src == kfs[l.j].src;
+    let dq = |l: &fs::VisLink, k: usize| (kfs[l.i].q[k] - kfs[l.j].q[k]).abs();
+    let table = vec![
+        row("all", &|_| true),
+        row("consecutive keyframes", &|l| l.j == l.i + 1 && same_src(l)),
+        row("revisit, same recording", &|l| l.j != l.i + 1 && same_src(l)),
+        row("revisit, other recording", &|l| !same_src(l)),
+        row("|Δpan| < 0.05 rad", &|l| dq(l, 0) < 0.05),
+        row("|Δpan| 0.05–0.2", &|l| (0.05..0.2).contains(&dq(l, 0))),
+        row("|Δpan| > 0.2", &|l| dq(l, 0) >= 0.2),
+        row("|Δlift| > 0.2", &|l| dq(l, 1) >= 0.2),
+        row("|Δwrist roll| < 0.1", &|l| dq(l, 4) < 0.1),
+        row("|Δwrist roll| > 0.3", &|l| dq(l, 4) >= 0.3),
+    ];
+    // 그래프: 2 cm · 3° 안의 시각 링크만
+    let good: Vec<fs::VisLink> = links.iter().filter(|l| l.d_mm < 20.0 && l.d_deg < 3.0).map(|l| fs::VisLink { i: l.i, j: l.j, rel: l.rel, inliers: l.inliers, d_mm: l.d_mm, d_deg: l.d_deg }).collect();
+    let t2 = std::time::Instant::now();
+    let opt = fs::optimize(&kfs, &good, (0.01, 1.5), (0.003, 0.5));
+    let t_opt = t2.elapsed().as_secs_f64();
+    let resid = |poses: &[fs::Pose]| -> (f64, f64) {
+        let mut a: Vec<f64> = good.iter().map(|l| fs::diff(&(poses[l.i].inverse() * poses[l.j]), &l.rel).0).collect();
+        let mut b: Vec<f64> = good.iter().map(|l| fs::diff(&(poses[l.i].inverse() * poses[l.j]), &l.rel).1).collect();
+        (med(&mut a), med(&mut b))
+    };
+    let fkp: Vec<fs::Pose> = kfs.iter().map(|k| k.fk).collect();
+    let (b_mm, b_deg) = resid(&fkp);
+    let (a_mm, a_deg) = resid(&opt);
+    let corr_mm: Vec<f64> = kfs.iter().zip(&opt).map(|(k, o)| fs::diff(&k.fk, o).0).collect();
+    let corr_deg: Vec<f64> = kfs.iter().zip(&opt).map(|(k, o)| fs::diff(&k.fk, o).1).collect();
+    // 지도 다시 쌓기: FK 자세 · 최적 자세
+    let mut maps = vec![];
+    for (name, poses) in [("fk", &fkp), ("graph", &opt)] {
+        let mut m = crate::pointmap::HeightMap::default();
+        let (mut agree, mut conflict) = (0usize, 0usize);
+        for (k, s) in srcs.iter().enumerate() {
+            let Some((rgb, w, h, _c, intr, z, ex)) = kf_depth(robot, &da3, &excl, &s.jpg, &s.q) else { continue };
+            let cam = fs::from_optical(&poses[k]);
+            let skip = |u: usize, v: usize| ex.contains(u as f64, v as f64);
+            m.integrate(&crate::pointmap::MapFrame { rgb: &rgb, w, h, cam, intr, z: Some(&z), conf: None, skip: &skip, obj: None });
+            agree += m.last.agree;
+            conflict += m.last.conflict;
+        }
+        let ply = out.with_file_name(format!("{}_{name}.ply", out.file_stem().unwrap().to_string_lossy()));
+        let _ = std::fs::write(&ply, m.ply());
+        let pts = read_ply(&ply);
+        maps.push(serde_json::json!({"poses": name, "agree": agree, "conflict": conflict, "conflict_rate": conflict as f64 / (agree + conflict).max(1) as f64, "ply": ply, "zstat": zstat(&pts)}));
+    }
+    let j = serde_json::json!({
+        "keyframes": kfs.len(), "pairs_tried": pairs.len(), "links_registered": links.len(), "links_used": good.len(),
+        "table_fk_vs_visual": table,
+        "graph": {"residual_before_mm_deg": [b_mm, b_deg], "residual_after_mm_deg": [a_mm, a_deg],
+                  "correction_mm_p50": med(&mut corr_mm.clone()), "correction_mm_max": corr_mm.iter().cloned().fold(0.0, f64::max),
+                  "correction_deg_p50": med(&mut corr_deg.clone()), "correction_deg_max": corr_deg.iter().cloned().fold(0.0, f64::max)},
+        "maps": maps,
+        "time_s": {"features": t_feat, "register": t_reg, "optimize": t_opt},
+    });
     let _ = std::fs::write(out, serde_json::to_vec_pretty(&j).unwrap());
     j
 }

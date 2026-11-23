@@ -1,0 +1,17 @@
+[package]
+name = "slam"
+version = "0.1.0"
+license = "PolyForm-Noncommercial-1.0.0"
+edition = "2024"
+description = "RTAB-Map 0.24.2 경로(F2F 위치 추적 · 루프 클로저 · 그래프 최적화)의 Rust 이식(~/ondevice-scene-memory/slam 복사). PAM 은 특징 · 시각 정합 · 그래프 최적화를 FK 사전과 함께 쓴다."
+
+[dependencies]
+common = { package = "pam-common", path = "../common" }
+nalgebra = "0.33"
+image = { version = "0.25", default-features = false, features = ["png"] }
+rayon = "1"
+
+[features]
+default = []
+# 원본의 D435 입력(rsdriver)은 PAM 에 없음: 기능 이름만 남겨 cfg 가 꺼진 채로 컴파일
+rsdriver = []

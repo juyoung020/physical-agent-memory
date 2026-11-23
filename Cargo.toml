@@ -1,7 +1,7 @@
 [workspace]
 # 한 작업 공간: 실행 파일 pam(app) = 입력(재생·실시간) → 인식(vision) → 물체 기억(memory) → 뷰어·질의 서버(sgview)
 # 빌드 산출물은 한 곳(target/), Cargo.lock 하나
-members = ["common", "kin", "vision", "memory", "viewer/sgview", "pam", "infer/rust"]
+members = ["common", "kin", "slam", "vision", "memory", "viewer/sgview", "pam", "infer/rust"]
 default-members = ["pam"]
 resolver = "3"
 
