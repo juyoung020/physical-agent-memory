@@ -89,6 +89,33 @@ void pp_planner_set_desk_z(pp_planner* p, double z);
 int pp_plan(pp_planner* p, const pp_candidate* cand, int n, const double place[3], const double* q_start,
             pp_plan_result* out);
 
+/* ---------------------------------------------------------------- 점 지도 장애물 */
+/* 높이 격자: z[j*nx + i] = 칸 (x0 + i*cell, y0 + j*cell) 의 위 면 높이 (로봇 기준 z), NaN = 비었음. nx = 0 이면 지운다.
+ * 팔 경로 · 밀기 · 놓을 자리 검사에 장애물로 쓴다 (대상 물체가 찍힌 자리는 그 물체 바닥 원으로 뺀다) */
+int pp_scene_set_heightmap(pp_planner* p, const float* z, int nx, int ny, double x0, double y0, double cell);
+/* 점 목록 (xyz float, 로봇 기준) 으로 높이 격자를 만든다: 칸마다 가장 높은 점. 책상 위 2 mm 이하는 비운다 */
+int pp_scene_set_points(pp_planner* p, const float* xyz, int n, double cell);
+
+/* ---------------------------------------------------------------- 밀기 */
+#define PP_MAXPUSH 192
+typedef struct {
+  int status;                          /* PP_OK, PP_COLLISION (detail = 물체, -1 책상, -2 점 지도), PP_UNREACHABLE, PP_IK_FAIL */
+  int detail;
+  char reason[128];
+  int nq;
+  int npath;                           /* path 의 점 수 */
+  double path[PP_MAXPUSH][PP_MAXQ];    /* 관절 경로: 시작점 위 6 cm → 시작점 → 1 cm 마다 목표까지 → 목표 위 6 cm (그리퍼 닫음) */
+  double min_clearance;                /* 팔과 밀리는 물체의 최소 간격 (m) */
+  double object_end[4];                /* 밀린 뒤 물체 x, y, z, yaw (평행 이동 추정, 통과일 때만, 아니면 NaN) */
+  double time_us;
+} pp_push_result;
+
+/* 닫은 집게 끝(턱 끝 가운데)을 start 에서 goal 까지 수평 직선으로 밀어 object 를 함께 옮긴다. 집게는 아래를 향하고
+ * 벌림 축은 미는 방향에 수직. 팔 · 집게는 책상 · 다른 물체 · 점 지도와, 밀리는 물체는 다른 물체 · 점 지도와 검사한다.
+ * 반환: status */
+int pp_push(pp_planner* p, int object, const double start[3], const double goal[3], const double* q_start,
+            pp_push_result* out);
+
 #ifdef __cplusplus
 }
 #endif

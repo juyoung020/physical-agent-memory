@@ -1,0 +1,53 @@
+// 밀기 · 점 지도 확인: 지우개를 앞으로 밀기 (빈 길 / 물체가 막은 길 / 점 지도만 있는 장애물), 점 지도로 막힌 놓을 자리.
+//   pp_push_test [xml]
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+#include "pamphys/plan.h"
+using clk = std::chrono::steady_clock;
+int main(int argc, char** argv) {
+  const char* xml = argc > 1 ? argv[1] : "/home/juyoung/skillarm/models/so101/real_desk.xml";
+  char err[512];
+  pp_planner* p = pp_planner_create(xml, 3, err, sizeof err);
+  if (!p) { fprintf(stderr, "%s\n", err); return 1; }
+  double q[4] = {1, 0, 0, 0}, half[3] = {0.036, 0.0135, 0.006}, pos[3] = {0.20, 0.0, 0.006};
+  // 점 지도: 지우개 자체 + (0.29, 0.0) 에 지름 3 cm 높이 4 cm 원기둥 (기억 물체엔 없는 장애물)
+  std::vector<float> pts;
+  for (double x = -0.036; x <= 0.036; x += 0.003)
+    for (double y = -0.0135; y <= 0.0135; y += 0.003) { pts.push_back(0.20 + x); pts.push_back(y); pts.push_back(0.012); }
+  for (double a = 0; a < 6.28; a += 0.2)
+    for (double r = 0; r <= 0.015; r += 0.003) { pts.push_back(0.32 + r * cos(a)); pts.push_back(r * sin(a)); pts.push_back(0.04); }
+  for (double a = 0; a < 6.28; a += 0.2)
+    for (double r = 0; r <= 0.015; r += 0.003) { pts.push_back(0.20 + r * cos(a)); pts.push_back(-0.12 + r * sin(a)); pts.push_back(0.04); }
+  auto run = [&](const char* what, double gx, bool map) {
+    pp_scene_clear(p);
+    int o = pp_scene_add_box(p, "eraser", half, pos, q);
+    if (map) pp_scene_set_points(p, pts.data(), (int)pts.size() / 3, 0.005);
+    else pp_scene_set_heightmap(p, nullptr, 0, 0, 0, 0, 0);
+    double s[3] = {0.20 - 0.036 - 0.012, 0.0, 0.008}, g[3] = {gx, 0.0, 0.008};
+    pp_push_result r;
+    auto t = clk::now();
+    pp_push(p, o, s, g, nullptr, &r);
+    double us = std::chrono::duration<double, std::micro>(clk::now() - t).count();
+    printf("밀기 %-32s %s, 경로 %d 점, 물체 끝 (%.3f, %.3f), %.0f µs\n", what, r.reason, r.npath, r.object_end[0], r.object_end[1], us);
+  };
+  run("5 cm, 점 지도 없음", 0.202, false);
+  run("5 cm, 점 지도 (원기둥 0.32)", 0.202, true);
+  run("10 cm, 점 지도 (원기둥 0.32 에 닿음)", 0.282, true);
+  // 놓을 자리가 점 지도 원기둥 위
+  pp_scene_clear(p);
+  int o = pp_scene_add_box(p, "eraser", half, pos, q);
+  pp_scene_set_points(p, pts.data(), (int)pts.size() / 3, 0.005);
+  pp_candidate c = {o, {0.20, 0.0, 0.006}, {0, 0, -1}, {0, 1, 0}, 0.037, PP_TCP_CONTACT_CENTER};
+  double place_free[3] = {0.20, 0.12, 0.006}, place_blk[3] = {0.20, -0.12, 0.006};
+  pp_plan_result r;
+  for (int i = 0; i < 20; i++) pp_plan(p, &c, 1, place_free, nullptr, &r);
+  auto t = clk::now();
+  pp_plan(p, &c, 1, place_free, nullptr, &r);
+  printf("집기 · 빈 자리에 놓기: %s (%.0f µs)\n", r.reason, std::chrono::duration<double, std::micro>(clk::now() - t).count());
+  t = clk::now();
+  pp_plan(p, &c, 1, place_blk, nullptr, &r);
+  printf("집기 · 점 지도 원기둥 위에 놓기: %s (%.0f µs)\n", r.reason, std::chrono::duration<double, std::micro>(clk::now() - t).count());
+  pp_planner_destroy(p);
+}

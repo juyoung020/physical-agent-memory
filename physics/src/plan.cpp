@@ -183,6 +183,37 @@ struct Object {
   }
 };
 
+// 점 지도 높이 격자: 칸마다 위 면의 z (로봇 기준), NaN = 비었음. 8x8 칸 묶음 최댓값으로 빨리 거른다
+struct HeightMap {
+  int nx = 0, ny = 0;
+  double x0 = 0, y0 = 0, cell = 0.005, zmax = -1e9;
+  std::vector<float> h, bmax;  // bmax: 8x8 묶음별 최댓값
+  bool valid() const { return nx > 0; }
+  int bx() const { return (nx + 7) / 8; }
+  void build() {
+    bmax.assign((size_t)bx() * ((ny + 7) / 8), -1e9f);
+    zmax = -1e9;
+    for (int j = 0; j < ny; j++)
+      for (int i = 0; i < nx; i++) {
+        float v = h[(size_t)j * nx + i];
+        if (v != v) continue;
+        float& b = bmax[(size_t)(j / 8) * bx() + i / 8];
+        b = std::max(b, v);
+        zmax = std::max(zmax, (double)v);
+      }
+  }
+  // (x, y) 칸의 높이, 밖이거나 비었으면 NaN
+  float at(double x, double y) const {
+    int i = (int)std::floor((x - x0) / cell), j = (int)std::floor((y - y0) / cell);
+    if (i < 0 || j < 0 || i >= nx || j >= ny) return std::nanf("");
+    if (bmax[(size_t)(j / 8) * bx() + i / 8] < -1e8f) return std::nanf("");
+    return h[(size_t)j * nx + i];
+  }
+};
+
+// 점 지도에서 뺄 원 (대상 물체가 지도에도 찍혀 있으므로)
+struct Mask { double x = 0, y = 0, r = -1; };
+
 // 조각의 점들을 중심 기준 경계 구 반지름과 함께
 static Shape make_piece(const float* v, int n) {
   Shape s;
@@ -242,6 +273,7 @@ struct Pool {
 
 // ------------------------------------------------------------------ 팔 모델 + 작업 공간 (스레드마다 하나)
 struct Arm {
+  std::vector<std::vector<V3>> samples;  // geom 별 점 지도 검사점 (껍질 꼭짓점 + 상자는 면 · 모서리 가운데)
   double desk_z = 0;  // 책상 평면 높이 (로봇 원점 기준)
   double pan_xy[2] = {0, 0};  // 어깨 회전축(shoulder_pan)의 xy: 앞쪽 기울임 방향의 기준
   mjModel* m = nullptr;
@@ -259,6 +291,8 @@ struct Ctx {
   int ax_app = 0, ax_wid = 1;
   double sg_app = 1, sg_wid = 1;
   std::vector<int> hint;  // 지지 함수 언덕 오르기 시작점 (팔 geom 별)
+  const HeightMap* hm = nullptr;  // 점 지도 (없으면 null)
+  Mask mask;                      // 지금 검사에서 점 지도에서 뺄 원
   explicit Ctx(const Arm* a) : arm(a) {
     const GModel& g = a->hm->g();
     cap = Caps{g.nv + 2 * g.njnt + 8, 8};
@@ -472,6 +506,31 @@ static bool ik(Ctx& c, double* q, V3 pos, V3 app, V3 wid, int tcp, IkRes* res = 
   return false;
 }
 // 한 자세의 최소 간격: 팔 충돌 geom ↔ (책상 z=0, 물체 조각). skip: 이 물체는 뺀다. who: 가장 가까운 것 (-1 책상)
+// 팔 geom 하나와 점 지도 사이 간격 (검사점 z - 그 칸 높이 의 최솟값). 하한이 이미 best 보다 크면 best
+static double hm_dist(const Ctx& c, int ga, const Posed& A, double rb, double best) {
+  const HeightMap& hm = *c.hm;
+  if (A.pos.z - rb - hm.zmax >= best) return best;
+  // 경계 구가 덮는 8x8 칸 묶음들의 최댓값으로 한 번 더 거른다
+  {
+    double bs = hm.cell * 8, lmax = -1e9;
+    int bi0 = (int)std::floor((A.pos.x - rb - hm.x0) / bs), bi1 = (int)std::floor((A.pos.x + rb - hm.x0) / bs);
+    int bj0 = (int)std::floor((A.pos.y - rb - hm.y0) / bs), bj1 = (int)std::floor((A.pos.y + rb - hm.y0) / bs);
+    int nbx = hm.bx(), nby = (hm.ny + 7) / 8;
+    for (int bj = std::max(bj0, 0); bj <= std::min(bj1, nby - 1); bj++)
+      for (int bi = std::max(bi0, 0); bi <= std::min(bi1, nbx - 1); bi++) lmax = std::max(lmax, (double)hm.bmax[(size_t)bj * nbx + bi]);
+    if (A.pos.z - rb - lmax >= best) return best;
+  }
+  const double* R = A.R;
+  for (const V3& l : c.arm->samples[ga]) {
+    V3 p = V3{R[0] * l.x + R[1] * l.y + R[2] * l.z, R[3] * l.x + R[4] * l.y + R[5] * l.z, R[6] * l.x + R[7] * l.y + R[8] * l.z} + A.pos;
+    if (p.z - hm.zmax >= best) continue;
+    if (c.mask.r > 0 && std::hypot(p.x - c.mask.x, p.y - c.mask.y) < c.mask.r) continue;
+    float t = hm.at(p.x, p.y);
+    if (t == t && p.z - t < best) best = p.z - t;
+  }
+  return best;
+}
+
 static double clearance(Ctx& c, const std::vector<Object>& objs, int skip, int* who, int* arm_who = nullptr) {
   const Arm& arm = *c.arm;
   const double* X = c.w.geom_xpos;
@@ -496,8 +555,45 @@ static double clearance(Ctx& c, const std::vector<Object>& objs, int skip, int* 
         if (dd < best) { best = dd; *who = o; if (arm_who) *arm_who = ga; }
       }
     }
+    if (c.hm && c.hm->valid()) {
+      double d = hm_dist(c, ga, A, sa.rbound, best);
+      if (d < best) { best = d; *who = -2; if (arm_who) *arm_who = ga; }
+    }
   }
   return best;
+}
+
+// 물체의 바닥 원 (점 지도에서 뺄 범위): 조각 경계 구를 다 덮는 원 + 1 cm
+static Mask obj_mask(const Object& ob) {
+  Mask m{ob.pos.x, ob.pos.y, 0};
+  for (size_t k = 0; k < ob.pieces.size(); k++)
+    m.r = std::max(m.r, std::hypot(ob.center[k].x - ob.pos.x, ob.center[k].y - ob.pos.y) + ob.pieces[k].rbound);
+  m.r += 0.01;
+  return m;
+}
+
+// 물체를 (pos, R) 에 놓았을 때 다른 물체 · 점 지도와 겹치는가. 겹치면 그 물체 번호(-2 = 점 지도), 아니면 -100
+static int place_blocked(const Ctx& c, const std::vector<Object>& objs, int self, const Object& ob, V3 pos, const double* R) {
+  for (size_t k = 0; k < ob.pieces.size(); k++) {
+    Posed A{&ob.pieces[k], pos, R};
+    for (int o = 0; o < (int)objs.size(); o++) {
+      if (o == self) continue;
+      for (size_t j = 0; j < objs[o].pieces.size(); j++) {
+        Posed B{&objs[o].pieces[j], objs[o].pos, objs[o].R};
+        int ha = 0, hb = 0;
+        if (gjk_dist(A, B, &ha, &hb) <= 0) return o;
+      }
+    }
+    if (c.hm && c.hm->valid()) {
+      for (const V3& l : ob.pieces[k].pts) {
+        V3 p = V3{R[0] * l.x + R[1] * l.y + R[2] * l.z, R[3] * l.x + R[4] * l.y + R[5] * l.z, R[6] * l.x + R[7] * l.y + R[8] * l.z} + pos;
+        if (c.mask.r > 0 && std::hypot(p.x - c.mask.x, p.y - c.mask.y) < c.mask.r) continue;
+        float t = c.hm->at(p.x, p.y);
+        if (t == t && t > p.z + 0.003) return -2;
+      }
+    }
+  }
+  return -100;
 }
 
 static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate& cd, const double place[3],
@@ -601,6 +697,7 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
   for (int k = 0; k < 7; k++) {
     int n = 29;
     int skip = (k >= 1 && k <= 5) ? cd.object : -1;  // 내리기 ~ 놓기 동안 대상과 닿아도 된다
+    c.mask = k >= 1 ? obj_mask(ob) : Mask{};  // 내리기부터: 점 지도에 찍힌 대상 자리는 뺀다
     double dstep = 0;
     for (int i = 0; i < 5; i++) dstep += std::fabs(wp[k + 1][i] - wp[k][i]) / n;
     dstep = dstep * 0.5 + std::fabs(wp[k + 1][5] - wp[k][5]) / n * 0.1;
@@ -655,6 +752,15 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
     for (int i = 0; i < 3; i++)
       for (int j = 0; j < 3; j++) Ro[3 * i + j] = M[3 * i] * ob.R[j] + M[3 * i + 1] * ob.R[3 + j] + M[3 * i + 2] * ob.R[6 + j];
     r.object_end[3] = std::atan2(Ro[3], Ro[0]);
+    // 놓을 자리: 놓인 물체가 다른 물체나 점 지도(대상 원래 자리는 빼고)와 겹치면 막힘
+    V3 pend{r.object_end[0], r.object_end[1], r.object_end[2]};
+    c.mask = obj_mask(ob);
+    int blk = place_blocked(c, objs, cd.object, ob, pend, Ro);
+    if (blk != -100) {
+      r.status = PP_COLLISION;
+      r.detail = blk;
+      for (double& v : r.object_end) v = std::nan("");
+    }
   }
   auto t3 = clk::now();
   r.time_us[0] = ms(t0, t1) * 1e3;
@@ -662,10 +768,12 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
   r.time_us[2] = ms(t2, t3) * 1e3;
   switch (r.status) {
     case PP_OK: snprintf(r.reason, sizeof r.reason, "통과 (최소 간격 %.1f mm)", r.min_clearance * 1e3); break;
-    case PP_COLLISION:
-      snprintf(r.reason, sizeof r.reason, "충돌: %s (%.1f mm)", r.detail < 0 ? "책상" : objs[r.detail].name.c_str(),
-               r.min_clearance * 1e3);
+    case PP_COLLISION: {
+      const char* nm = r.detail == -1 ? "책상" : r.detail == -2 ? "점 지도" : objs[r.detail].name.c_str();
+      if (r.min_clearance > 0) snprintf(r.reason, sizeof r.reason, "놓을 자리 막힘: %s", nm);
+      else snprintf(r.reason, sizeof r.reason, "충돌: %s (%.1f mm)", nm, r.min_clearance * 1e3);
       break;
+    }
     case PP_TRACKING: snprintf(r.reason, sizeof r.reason, "추종 오차 %.0f mrad", r.track_error * 1e3); break;
   }
 }
@@ -707,6 +815,93 @@ static void plan_tilted(Ctx& c, const std::vector<Object>& objs, const pp_candid
   for (int k = 0; k < 3; k++) r.time_us[k] = t0[k];  // 시도한 기울임 모두의 시간
 }
 
+// 밀기 한 번 (설명은 plan.h pp_push)
+static void push_one(Ctx& c, const std::vector<Object>& objs, int oi, V3 s, V3 gl, const double* q_start,
+                     pp_push_result& r) {
+  auto t0 = clk::now();
+  const GModel& g = c.g();
+  int nq = g.nq;
+  memset(&r, 0, sizeof r);
+  r.nq = nq;
+  for (double& v : r.object_end) v = std::nan("");
+  if (oi < 0 || oi >= (int)objs.size() || nq > PP_MAXQ) {
+    r.status = PP_BAD_INPUT;
+    snprintf(r.reason, sizeof r.reason, "잘못된 입력");
+    return;
+  }
+  const Object& ob = objs[oi];
+  V3 dir = gl - s;
+  dir.z = 0;
+  double len = nrm(dir);
+  dir = len > 0 ? dir * (1 / len) : V3{1, 0, 0};
+  V3 app{0, 0, -1}, wid = crs(app, dir);
+  const double closed = -0.1;
+  // 경로 점: 위 6 cm → 시작 (1 cm 마다), 시작 → 목표 (1 cm 마다), 목표 → 위 6 cm
+  std::vector<V3> pts;
+  std::vector<double> push_t;  // 밀기 진행 거리 (물체 이동), 내려오기 · 올라가기는 0 · len
+  for (int i = 0; i <= 6; i++) { pts.push_back(s + V3{0, 0, 0.06 - 0.01 * i}); push_t.push_back(0); }
+  int n = std::max(1, (int)std::ceil(len / 0.01));
+  for (int i = 1; i <= n; i++) { pts.push_back(s + dir * (len * i / n)); push_t.push_back(len * i / n); }
+  for (int i = 1; i <= 6; i++) { pts.push_back(gl + V3{0, 0, 0.01 * i}); push_t.push_back(len); }
+  if ((int)pts.size() > PP_MAXPUSH) {
+    r.status = PP_BAD_INPUT;
+    snprintf(r.reason, sizeof r.reason, "경로가 너무 김 (%zu 점 > %d)", pts.size(), PP_MAXPUSH);
+    return;
+  }
+  std::vector<double> q(nq, 0.0);
+  if (q_start) for (int i = 0; i < nq; i++) q[i] = q_start[i];
+  else { q[1] = -0.8; q[2] = 0.8; }
+  r.min_clearance = 1e9;
+  Mask m0 = obj_mask(ob);
+  for (size_t k = 0; k < pts.size(); k++) {
+    q[5] = closed;
+    IkRes res;
+    if (!ik(c, q.data(), pts[k], app, wid, PP_TCP_CONTACT_CENTER, &res)) {
+      std::vector<double> qp = q;
+      IkRes rp;
+      bool reach = ik(c, qp.data(), pts[k], app, wid, PP_TCP_CONTACT_CENTER, &rp, 80, true);
+      r.status = reach ? PP_IK_FAIL : PP_UNREACHABLE;
+      r.detail = (int)k;
+      snprintf(r.reason, sizeof r.reason, "%s: 경로 점 %zu (위치 %.1f mm, 방향 %.1f 도)", reach ? "IK 실패" : "닿지 않음", k,
+               res.pos * 1e3, res.ori * 57.2958);
+      break;
+    }
+    for (int i = 0; i < nq; i++) r.path[k][i] = q[i];
+    r.npath = (int)k + 1;
+    // 팔: 밀리는 물체는 빼고 (닿아서 민다), 점 지도는 물체 원래 자리 빼고
+    c.kin(q.data());
+    c.kin_arm();
+    c.mask = m0;
+    int who = -2;
+    double cl = clearance(c, objs, oi, &who);
+    if (cl < r.min_clearance) r.min_clearance = cl;
+    if (cl <= 0) {
+      r.status = PP_COLLISION;
+      r.detail = who;
+      snprintf(r.reason, sizeof r.reason, "팔 충돌: %s (경로 점 %zu)", who == -1 ? "책상" : who == -2 ? "점 지도" : objs[who].name.c_str(), k);
+      break;
+    }
+    // 밀리는 물체: 평행 이동한 자리에서 다른 물체 · 점 지도와
+    if (push_t[k] > 0) {
+      V3 pos = ob.pos + dir * push_t[k];
+      int b = place_blocked(c, objs, oi, ob, pos, ob.R);
+      if (b != -100) {
+        r.status = PP_COLLISION;
+        r.detail = b;
+        snprintf(r.reason, sizeof r.reason, "밀리는 물체가 %s 에 닿음 (%.0f mm 밀었을 때)", b == -2 ? "점 지도" : objs[b].name.c_str(), push_t[k] * 1e3);
+        break;
+      }
+    }
+  }
+  if (r.status == PP_OK) {
+    V3 e = ob.pos + dir * len;
+    r.object_end[0] = e.x; r.object_end[1] = e.y; r.object_end[2] = e.z;
+    r.object_end[3] = std::atan2(ob.R[3], ob.R[0]);
+    snprintf(r.reason, sizeof r.reason, "통과 (%.0f mm 밀기, 최소 간격 %.1f mm)", len * 1e3, r.min_clearance * 1e3);
+  }
+  r.time_us = ms(t0, clk::now()) * 1e3;
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------ C ABI
@@ -716,6 +911,7 @@ struct pp_planner {
   std::vector<Ctx> ctx;
   std::unique_ptr<Pool> pool;
   std::vector<Object> objs;
+  HeightMap hm;
 };
 
 extern "C" pp_planner* pp_planner_create(const char* robot_xml, int nthread, char* err, int errlen) {
@@ -762,6 +958,17 @@ extern "C" pp_planner* pp_planner_create(const char* robot_xml, int nthread, cha
         for (int q = eadr[k]; eloc[q] >= 0; q++) s.adj[k].push_back(eloc[q]);
     } else continue;
     a.arm_geoms.push_back(g);
+    // 점 지도 검사점: 껍질 꼭짓점, 상자는 면 · 모서리 가운데도
+    std::vector<V3> smp = s.pts;
+    if (m->geom_type[g] == mjGEOM_BOX) {
+      const double* h = m->geom_size + 3 * g;
+      for (int ix = -1; ix <= 1; ix++)
+        for (int iy = -1; iy <= 1; iy++)
+          for (int iz = -1; iz <= 1; iz++)
+            if (ix || iy || iz) smp.push_back({ix * h[0], iy * h[1], iz * h[2]});
+    }
+    a.samples.resize(m->ngeom);
+    a.samples[g] = smp;
   }
   a.site = mj_name2id(m, mjOBJ_SITE, "gripperframe");
   a.pad1 = mj_name2id(m, mjOBJ_GEOM, "fixed_jaw_pad");
@@ -840,6 +1047,7 @@ extern "C" int pp_plan(pp_planner* p, const pp_candidate* cand, int n, const dou
   int nt = (int)p->ctx.size();
   for (int base = 0; base < n; base += nt) {
     int cnt = std::min(nt, n - base);
+    for (auto& c : p->ctx) c.hm = p->hm.valid() ? &p->hm : nullptr;
     p->pool->run([&](int k) {
       if (k < cnt) plan_tilted(p->ctx[k], p->objs, cand[base + k], place, q_start, p->tilts, out[base + k]);
     });
@@ -855,3 +1063,39 @@ extern "C" void pp_planner_set_tilts(pp_planner* p, const double* deg, int n) {
 }
 
 extern "C" void pp_planner_set_desk_z(pp_planner* p, double z) { p->arm.desk_z = z; }
+
+extern "C" int pp_scene_set_heightmap(pp_planner* p, const float* z, int nx, int ny, double x0, double y0, double cell) {
+  HeightMap& h = p->hm;
+  if (nx <= 0 || ny <= 0 || !z || cell <= 0) { h = HeightMap{}; return 0; }
+  h.nx = nx; h.ny = ny; h.x0 = x0; h.y0 = y0; h.cell = cell;
+  h.h.assign(z, z + (size_t)nx * ny);
+  h.build();
+  return 0;
+}
+
+extern "C" int pp_scene_set_points(pp_planner* p, const float* xyz, int n, double cell) {
+  if (n <= 0 || !xyz || cell <= 0) return pp_scene_set_heightmap(p, nullptr, 0, 0, 0, 0, 0);
+  double lo[2] = {1e9, 1e9}, hi[2] = {-1e9, -1e9};
+  for (int i = 0; i < n; i++)
+    for (int k = 0; k < 2; k++) { lo[k] = std::min(lo[k], (double)xyz[3 * i + k]); hi[k] = std::max(hi[k], (double)xyz[3 * i + k]); }
+  int nx = (int)std::ceil((hi[0] - lo[0]) / cell) + 1, ny = (int)std::ceil((hi[1] - lo[1]) / cell) + 1;
+  if ((size_t)nx * ny > 16u * 1024 * 1024) return -1;
+  std::vector<float> z((size_t)nx * ny, std::nanf(""));
+  float floor_z = (float)(p->arm.desk_z + 0.002);
+  for (int i = 0; i < n; i++) {
+    float v = xyz[3 * i + 2];
+    if (v <= floor_z) continue;
+    int ix = (int)((xyz[3 * i] - lo[0]) / cell), iy = (int)((xyz[3 * i + 1] - lo[1]) / cell);
+    float& t = z[(size_t)iy * nx + ix];
+    if (!(t >= v)) t = v;
+  }
+  return pp_scene_set_heightmap(p, z.data(), nx, ny, lo[0], lo[1], cell);
+}
+
+extern "C" int pp_push(pp_planner* p, int object, const double start[3], const double goal[3], const double* q_start,
+                       pp_push_result* out) {
+  Ctx& c = p->ctx[0];
+  c.hm = p->hm.valid() ? &p->hm : nullptr;
+  push_one(c, p->objs, object, V3{start[0], start[1], start[2]}, V3{goal[0], goal[1], goal[2]}, q_start, *out);
+  return out->status;
+}

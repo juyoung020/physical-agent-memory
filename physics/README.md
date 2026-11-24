@@ -42,6 +42,12 @@ pp_planner_destroy(p);
 - ③ runs the arm without contact until C2 lands; collisions come from ②.
 - Coordinates: robot base frame, desk plane z = 0 (as in `real_desk.xml`). Units m, rad. One planner per calling thread.
 
+### Point-map obstacles and pushing
+
+- `pp_scene_set_heightmap(p, z, nx, ny, x0, y0, cell)` (top-surface z per cell, NaN = empty) or `pp_scene_set_points(p, xyz, n, cell)` (highest point per cell; points within 2 mm of the desk are dropped) add the PAM point map as an obstacle to the path sweep, pushing and the place check. The target object is masked from the map by its footprint circle (+1 cm) from "down" on. A plan whose placed object would overlap another object or the map reports `PP_COLLISION` with reason "place blocked" (`detail` -2 = point map).
+- `pp_push(p, object, start, goal, q_start, &out)`: the closed jaw tips (pointing down, jaw axis across the push) go 6 cm above `start`, down to `start`, straight to `goal` every 1 cm, then 6 cm up. The arm is checked against the desk, other objects and the map; the pushed object, translated with the tips, against other objects and the map. `out.path[npath][nq]` holds the joint values of every point; `status` is `PP_OK`, `PP_COLLISION` (`detail` = object, -1 desk, -2 map), `PP_IK_FAIL` or `PP_UNREACHABLE`; `object_end` is the translated pose.
+- `pp_push_test`: 5 cm push 40-52 µs, a push that runs the object into a map-only cylinder is stopped at 70 mm, pick-and-place with the map 0.5 ms, placing onto a map obstacle is rejected.
+
 `../target/physics/pp_plan_bench 1 10 30` (machine load ~8 on 32 cores). `pp_plan_repro` plans an eraser at several places under each input convention.
 
 | objects | ① IK | ② sweep | ③ rollout | total p50 | total p99 |
