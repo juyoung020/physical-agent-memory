@@ -405,8 +405,10 @@ fn survey_poses(robot: &kin::Robot) -> Vec<([f64; 2], [f64; 6])> {
 fn found_since(app: &Arc<Mutex<App>>, id: u32, t: f64) -> Option<Value> {
     let g = (0..20).find_map(|_| app.try_lock().ok().or_else(|| { std::thread::sleep(Duration::from_millis(5)); None }))?;
     let o = g.mem.objects.iter().find(|o| o.id == id)?;
+    // 마지막 키 사진의 기억 게이트(검출 · 남김 · 짝 · 새 물체): 찾기 기록의 자세별 검출 수
+    let gate = g.gate["last_key"].clone();
     if o.state != memory::State::Moved && o.last_seen >= t {
-        return Some(json!({"found": true, "id": id, "name": o.name, "pos": o.pos, "state": format!("{:?}", o.state).to_lowercase(), "last_seen": o.last_seen}));
+        return Some(json!({"found": true, "id": id, "name": o.name, "pos": o.pos, "state": format!("{:?}", o.state).to_lowercase(), "last_seen": o.last_seen, "gate": gate}));
     }
     let cands: Vec<Value> = g
         .mem
@@ -415,7 +417,7 @@ fn found_since(app: &Arc<Mutex<App>>, id: u32, t: f64) -> Option<Value> {
         .filter(|c| c.id != id && c.first_seen >= t - 1.0 && c.name_p >= 0.5 && memory::query::same_word(&c.name, &o.name))
         .map(|c| json!({"id": c.id, "pos": c.pos, "n_obs": c.n_obs}))
         .collect();
-    (!cands.is_empty()).then(|| json!({"found": false, "pending": true, "candidates": cands}))
+    Some(json!({"found": false, "pending": !cands.is_empty(), "candidates": cands, "gate": gate}))
 }
 
 /// 에이전트 세계(agent::world::Host): 기억 · 글 인코더 · 이름 표 · 집게 기준 잡기 · 로봇 모델을 PAM 의 것으로

@@ -415,6 +415,7 @@ fn finish(bus: &mut dyn Bus, rest: &[f64; 6], r: Result<Value, String>, stage: &
     // 과열: 서보 서버가 이미 쉬는 자세로 접고 토크를 끔 — 여기서는 더 움직이지 않음(새 명령은 거부됨)
     let thermal = r.as_ref().err().is_some_and(|e| e.contains("thermal guard"));
     let mut back = vec![];
+    let mut rest_check = Value::Null;
     // 계획 단계에서 멈췄으면 아직 아무것도 움직이지 않음 — 명령을 보내지 않음
     if !thermal && !(stage == "plan" && !ok) {
         if !ok {
@@ -425,14 +426,31 @@ fn finish(bus: &mut dyn Bus, rest: &[f64; 6], r: Result<Value, String>, stage: &
             back.push(bus.move_wait(&[(j, rest[j])], SPEED).err());
         }
         let _ = bus.move_wait(&[(5, rest[5])], SPEED);
-        let _ = bus.send(json!({"cmd": "torque", "on": false}));
+        // 쉬는 자세 확인(관절마다 25 틱 안, 서보 서버 과열 접기와 같은 기준) — 벗어난 관절은 한 번 더, 그래도 벗어나면 토크를 켠 채 둠
+        let off = |p: &[f64; 6]| (0..5).filter(|&j| (p[j] - rest[j]).abs() > 25.0).collect::<Vec<usize>>();
+        let mut miss = bus.state().map(|s| off(&s.0)).unwrap_or_default();
+        for &j in UNFOLD.iter().rev().filter(|j| miss.contains(j)) {
+            let _ = bus.move_wait(&[(j, rest[j])], SPEED * 0.5);
+        }
+        let before = bus.state().ok().map(|s| s.0);
+        miss = before.map(|p| off(&p)).unwrap_or_default();
+        if miss.is_empty() {
+            let _ = bus.send(json!({"cmd": "torque", "on": false}));
+            // 토크 끈 뒤 1 s: 처지는 관절(중력) 기록
+            std::thread::sleep(Duration::from_millis(1000));
+            let after = bus.state().ok().map(|s| s.0);
+            rest_check = json!({"rested": true, "before_off": before, "after_off": after,
+                "drop": before.zip(after).map(|(b, a)| (0..6).map(|j| a[j] - b[j]).collect::<Vec<_>>())});
+        } else {
+            rest_check = json!({"rested": false, "off_joints": miss.iter().map(|j| j + 1).collect::<Vec<_>>(), "ticks": before, "note": "rest not reached: torque left on (holding)"});
+        }
     }
     let back_err: Vec<String> = back.into_iter().flatten().collect();
     let log = std::mem::take(bus.log());
     match r {
-        Ok(v) => json!({"ok": true, "result": v, "rest_errors": back_err, "commands": log.len(), "log": log}),
+        Ok(v) => json!({"ok": true, "result": v, "rest_errors": back_err, "rest_check": rest_check, "running": false, "commands": log.len(), "log": log}),
         Err(e) => json!({"ok": false, "stage": stage, "thermal": thermal, "message": if thermal { "과열로 쉬는 자세(서보 서버가 접고 토크 끔, 55 °C 아래로 식으면 clear)" } else { "실패: 그 자리 정지 → 쉬는 자세 → 토크 끔" },
-            "error": e, "rest_errors": back_err, "commands": log.len(), "log": log}),
+            "error": e, "rest_errors": back_err, "rest_check": rest_check, "running": false, "commands": log.len(), "log": log}),
     }
 }
 
@@ -589,6 +607,8 @@ fn run_survey(bus: &mut dyn Bus, ctx: &Ctx, id: u32) -> Value {
             return Err("survey: no reachable view poses".into());
         }
         let t0 = crate::source::now();
+        let mut views: Vec<Value> = vec![];
+        let mut last_gate = Value::Null;
         mark(ctx, "plan", json!({"survey_poses": poses.len(), "targets": poses.iter().map(|p| p.0).collect::<Vec<_>>(), "memory_pos": (ctx.pos)(id)}));
         stage = "unfold";
         bus.send(json!({"cmd": "torque", "on": true}))?;
@@ -612,9 +632,14 @@ fn run_survey(bus: &mut dyn Bus, ctx: &Ctx, id: u32) -> Value {
             loop {
                 std::thread::sleep(Duration::from_millis(250));
                 let f = (ctx.found_since)(id, arrive);
+                if let Some(g) = f.as_ref() {
+                    last_gate = g["gate"].clone();
+                }
                 if let Some(f) = f.as_ref().filter(|f| f["found"] == true) {
+                    views.push(json!({"view": k, "aim": at, "gate": last_gate, "found": true}));
+                    mark(ctx, "view", views.last().unwrap().clone());
                     mark(ctx, "found", json!({"view": k, "aim": at, "found": f}));
-                    return Ok(json!({"found": true, "view": k, "of": poses.len(), "aim": at, "object": f, "searched_s": crate::source::now() - t0}));
+                    return Ok(json!({"code": "found", "found": true, "view": k, "of": poses.len(), "aim": at, "object": f, "pos": f["pos"], "searched_s": crate::source::now() - t0, "views": views}));
                 }
                 if !extended && f.is_some_and(|f| f["pending"] == true) {
                     extended = true;
@@ -624,9 +649,13 @@ fn run_survey(bus: &mut dyn Bus, ctx: &Ctx, id: u32) -> Value {
                     break;
                 }
             }
+            // 자세별: 마지막 키 사진의 검출 · 남김 · 짝 · 새 물체(/api/state live_gate), 같은 이름 후보
+            views.push(json!({"view": k, "aim": at, "gate": last_gate, "pending": extended}));
+            mark(ctx, "view", views.last().unwrap().clone());
         }
         mark(ctx, "not_found", json!({"views": poses.len()}));
-        Err(format!("not found in {} views", poses.len()))
+        // 못 찾음도 결과(실패가 아님): 쉬는 자세로 돌아가 결과 코드 not_found
+        Ok(json!({"code": "not_found", "found": false, "of": poses.len(), "searched_s": crate::source::now() - t0, "views": views}))
     })();
     finish(bus, &rest, r, stage)
 }
@@ -662,7 +691,12 @@ pub fn execute_task(ctx: &Ctx, id: u32, task: Task, servo_addr: &str) -> Value {
         let (pl, ro, cl, ct) = (ev("plan"), ev("reobserve"), ev("close"), ev("contact"));
         let summary = json!({"plan_memory_pos": pl["memory_pos"], "relook_pos": ro["pam_after"], "close_tcp": cl["fk_at_close"]["tcp"], "close_jaw_axis": cl["fk_at_close"]["jaw_axis"],
             "close_jaw_mid": cl["fk_at_close"]["jaw_mid"], "grip_ticks": cl["grip_ticks"], "contact_z": ct["fk"]["tcp"][2], "grasped": cl["grasped"]});
-        let mut tj = json!({"source": "arm.rs", "fix": FIX, "summary": summary, "t": t.t0, "object_id": id, "place": place, "meta": ctx.meta, "ok": r["ok"], "stage": r["stage"],
+        let mut summary = summary;
+        if matches!(task, Task::Survey) {
+            summary["survey"] = json!({"code": r["result"]["code"], "found_pos": r["result"]["pos"], "views": r["result"]["views"], "searched_s": r["result"]["searched_s"]});
+        }
+        let code = r["result"]["code"].as_str().map(str::to_string).unwrap_or_else(|| if r["ok"] == true { "ok".into() } else { format!("fail_{}", r["stage"].as_str().unwrap_or("?")) });
+        let mut tj = json!({"source": "arm.rs", "fix": FIX, "code": code, "task": format!("{task:?}"), "rest_check": r["rest_check"], "summary": summary, "t": t.t0, "object_id": id, "place": place, "meta": ctx.meta, "ok": r["ok"], "stage": r["stage"],
             "error": r["error"], "result": r["result"], "events": t.events, "load_max": t.load_max, "temp_max": t.temp_max, "commands": r["log"]});
         tj["cause"] = json!(classify(&tj));
         let _ = std::fs::write(t.dir.join("trial.json"), serde_json::to_vec_pretty(&tj).unwrap_or_default());
@@ -752,19 +786,8 @@ pub fn set_arm_exec(on: bool) {
 }
 /// 둘 다: `--arm-exec` 와 agent/config.toml `[execute] enabled = true`
 pub fn enabled() -> bool {
-    ARM_EXEC.load(std::sync::atomic::Ordering::SeqCst) && agent_execute_enabled(&crate::home("~/pam/agent/config.toml"))
-}
-fn agent_execute_enabled(p: &Path) -> bool {
-    let Ok(t) = std::fs::read_to_string(p) else { return false };
-    let mut in_exec = false;
-    for l in t.lines().map(str::trim) {
-        if l.starts_with('[') {
-            in_exec = l == "[execute]";
-        } else if in_exec && l.replace(' ', "") == "enabled=true" {
-            return true;
-        }
-    }
-    false
+    // 열리는 조건: --arm-exec 또는 PAM_ARM_EXEC=1(감시자) + 에이전트 실행 설정(config.toml → config.local.toml → PAM_AGENT_EXECUTE=1) + 뷰어 Confirm
+    ARM_EXEC.load(std::sync::atomic::Ordering::SeqCst) && agent::config::execute_enabled(&crate::home("~/pam/agent"))
 }
 
 /// 뷰어 Confirm 이 남긴 의도(intents.jsonl)에서 계획 번호로 찾음: 2 분 안, status "requested"
