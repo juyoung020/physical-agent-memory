@@ -36,7 +36,7 @@ curl -s 'http://100.127.251.5:8092/api/query?q=%EC%A7%80%EC%9A%B0%EA%B0%9C&k=3'
 |---|---|
 | `GET /api/brief?budget=300` | LLM 용 요약(markdown): desk.md 의 물체 줄을 확신도 순으로 budget 토큰(글자 수 / 2.5)까지 |
 | `GET /api/object/<id>` | 물체 하나 전체(방문 기록 · 자주 있던 곳 · 이름 투표 · 확인 자세) |
-| `GET /api/state` | 뷰어용: objects.json + 카메라 자세 · 시야가 책상에 닿는 네 모서리 · 최근 사건 · 처리 수치 |
+| `GET /api/state` | 뷰어용: objects.json + 카메라 자세 · 시야가 책상에 닿는 네 모서리 · 최근 사건 · 처리 수치 · `live_gate`(지금 장면 frame_synced · moving · 속도, 마지막 키 사진의 mem_pose_ok · 검출 · 남김 · 가장자리 · 짝 · 새 물체) |
 | `GET /api/arm` | 지금 팔 자세(FK 몸체 원점들, 집게 끝, 카메라) |
 | `GET /api/frame.jpg` | 가장 새 손목 카메라 사진(실시간: 7756 에서 받은 것을 그대로) |
 | `GET /api/overlay` | 지금 사진의 팔 자세로 기억 물체 발자국을 화면에 투영한 다각형 + 이번 장면 검출 상자(정규화 좌표) |

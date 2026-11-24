@@ -244,7 +244,7 @@ pub fn cos(a: &[f32], b: &[f32]) -> f32 {
     }
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
-fn hist_sim(a: &[f32], b: &[f32]) -> f32 {
+pub fn hist_sim(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() {
         return 0.0;
     }
@@ -290,6 +290,8 @@ pub struct Obs {
     pub off_center: f64,
     /// 사진(잘라낸 jpg)을 새로 저장할 만큼 좋은지(store 가 씀)
     pub crop_jpg: Option<Vec<u8>>,
+    /// 글로 찾은 검출의 이름(SAM 3 프롬프트가 이름 표에 있을 때, 예: "eraser"). 옮겨진 물체를 이름 · 크기로 다시 찾는 데 씀
+    pub label: Option<String>,
 }
 
 /// 장면 하나
@@ -403,10 +405,24 @@ impl Memory {
             dl < 0.35 * o.size[0].max(ob.len) + 0.01 && dw < 0.35 * o.size[1].max(ob.wid) + 0.01
         };
         let near = self.p.near_m.max(0.4 * o.size[0].min(0.15));
+        let may_move = o.state == State::Moved || self.now - o.last_seen > 30.0;
+        // 이름으로 다시 찾기: 글로 찾은 검출 이름이 옮겨진(또는 30 초 넘게 못 본) 굳은 물체의 이름(확신 ≥ 0.5)과 같고 크기가 맞으면
+        // 그 물체의 새 자리(35 cm 안, 가까울수록 우선). 일부만 보인 관측(화면 가장자리)은 보인 크기가 기억 크기보다 크지 않으면 맞음.
+        // 실시간 관측은 사진 벡터가 비동기라 비어 있고, 가장자리에 걸친 관측은 새 물체도 만들지 않아 이 길이 없으면 옮겨진 물체를 영영 못 찾음
+        let name_hit = may_move && o.confirmed && o.name_p >= 0.5 && ob.label.as_deref().is_some_and(|l| query::same_word(l, &o.name)) && d < 0.35 && {
+            if ob.partial {
+                ob.len <= 1.35 * o.size[0] + 0.01 && ob.wid <= 1.35 * o.size[1] + 0.01
+            } else {
+                size_ok
+            }
+        };
         // 사진 벡터 없는 관측(벡터는 따로 비동기로 계산): 같은 자리 · 색 · 크기로만
         if ob.emb.is_empty() {
             if d < near && col > 0.3 && size_ok {
                 return Some((2.0 + 0.5 * col - (d / near) as f32, false));
+            }
+            if name_hit {
+                return Some((1.0 + 0.5 * col - d as f32, true));
             }
             return None;
         }
@@ -416,7 +432,6 @@ impl Memory {
         }
         // 자리가 다름: 옮겨졌다고 볼 근거(그 자리에서 없음 확인 · 놓음 · 30 초 넘게 못 봄)가 있고
         // 생김새(평균 벡터) · 색 · 크기가 모두 맞아야 같은 물체(옮겨짐). 대표 사진 최대값은 다른 물체와도 잘 맞아 쓰지 않음
-        let may_move = o.state == State::Moved || self.now - o.last_seen > 30.0;
         // 생김새: PE(종류 · 이름 쪽) 평균 코사인 ≥ reid_cos, 그리고 DINOv3(개체 쪽)가 있으면 ≥ 0.55 — 또는 DINOv3 가 아주 닮음(≥ 0.8) 이고 PE ≥ 0.78
         let pe = cos(&o.emb, &ob.emb);
         let dn = o.dino_sim(&ob.dino);
@@ -424,6 +439,9 @@ impl Memory {
         if may_move && looks && col >= 0.5 && size_ok && o.confirmed && !ob.partial {
             let s = look + 0.5 * col - (d as f32).min(0.5);
             return Some((s, true));
+        }
+        if name_hit {
+            return Some((1.0 + 0.5 * col - d as f32, true));
         }
         None
     }
@@ -757,6 +775,10 @@ impl Memory {
         if !ob.partial && !f.hold() && ob.hull.len() >= 3 && (moved || ob.off_center <= o.shape_q + 0.05 || t - o.last_pose < 1e-9 && o.shape.is_empty()) {
             o.shape = ob.hull.clone();
             o.shape_q = ob.off_center;
+        }
+        // 옮겨졌으면 옛 자리에서 잡은 보는 자세는 버림(view_pose 가 새 자리로 IK). 일부만 보인 관측은 새 보는 자세가 되지 않음
+        if moved {
+            o.best_view = None;
         }
         if o.best_view.as_ref().is_none_or(|b| ob.off_center < b.1 || t - o.last_pose > 600.0) && !ob.partial {
             o.best_view = Some((f.joints, ob.off_center));

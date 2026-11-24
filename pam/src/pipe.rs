@@ -6,6 +6,17 @@ use std::time::Instant;
 use vision::embed::crop_box;
 use vision::seg::Det;
 
+/// PAM_TRACE=<파일>: 키 사진마다 검출 → 기억 갱신 추적(jsonl). 검출이 어디서 버려지는지(크기 · 집게 · 가장자리 · 짝 · 발자국) 찾기용
+static TRACE: std::sync::LazyLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::LazyLock::new(|| {
+    std::env::var("PAM_TRACE").ok().filter(|s| !s.is_empty()).and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()).map(std::sync::Mutex::new)
+});
+fn trace(v: serde_json::Value) {
+    if let Some(f) = TRACE.as_ref() {
+        use std::io::Write;
+        let _ = writeln!(f.lock().unwrap(), "{v}");
+    }
+}
+
 /// 마스크 만드는 곳: SAM 3(키 사진만, 장면 고리 밖 일꾼)
 pub enum Segmenter {
     Sam3(crate::segq::Worker),
@@ -52,6 +63,8 @@ pub struct Perception {
     pub live: std::collections::HashMap<u32, crate::grasp::Live>,
     /// 지금 사진 파일(재생: 미리 계산한 깊이 파일을 찾을 때)
     pub cur_path: Option<std::path::PathBuf>,
+    /// 마지막 키 사진의 기억 게이트(/api/state live_gate): 시각 · 팔 움직임 · 사진↔관절 짝 · 기억 자세 확신 · 검출 · 남김 · 새 물체 · 짝
+    pub gate: serde_json::Value,
     /// 마스크를 놓는 면의 책상 위 높이(m): 작은 물체 윗면 절반 정도
     pub plane_h: f64,
 }
@@ -294,6 +307,9 @@ impl Perception {
             w.submit(crate::segq::Key { jpg: std::sync::Arc::new(jpg.to_vec()), state: *state, t, moving, path: self.cur_path.clone() });
             submitted = true;
         }
+        if TRACE.is_some() && (submitted || stopped) {
+            trace(serde_json::json!({"ev": "key", "t": t, "submitted": submitted, "looking": looking, "stopped": stopped, "moving": moving, "frame_synced": self.frame_synced}));
+        }
         let res = match &mut self.seg {
             Segmenter::Sam3(w) if self.seg_sync && submitted => w.wait().into_iter().collect::<Vec<_>>(),
             Segmenter::Sam3(w) => w.drain(),
@@ -416,8 +432,12 @@ impl Perception {
         };
         let mut kept: Vec<(usize, memory::geom::Footprint, bool)> = vec![];
         let mut held_dets = 0;
+        let mut why: Vec<String> = vec![String::new(); dets.len()];
         for (k, d) in dets.iter().enumerate() {
             let mut keep = d.area < (w * h) * 3 / 10;
+            if !keep {
+                why[k] = "area>30%".into();
+            }
             if keep {
                 // 집게 겹침: 마스크 화소 표본 중 자기 마스크 비율(30 % 넘으면 집게 자체),
                 // 집게가 닫혀 있으면 턱 둘레 띠에 닿은 마스크는 쥔 물체(책상 물체로 넣지 않음)
@@ -436,9 +456,13 @@ impl Perception {
                     }
                 }
                 keep = n > 0 && ex_n * 10 < n * 3;
+                if !keep {
+                    why[k] = format!("self-mask {ex_n}/{n}");
+                }
                 if keep && holding && near_n * 20 > n {
                     keep = false;
                     held_dets += 1;
+                    why[k] = format!("held-band {near_n}/{n}");
                 }
             }
             if keep {
@@ -460,8 +484,13 @@ impl Perception {
                 if let Some(fp) = fpr {
                     if fp.len >= 0.012 && fp.len <= 0.30 && fp.wid >= 0.004 {
                         let partial = d.x0 <= 3 || d.y0 <= 3 || d.x1 + 3 >= w || d.y1 + 3 >= h;
+                        why[k] = format!("kept ctr {:.3},{:.3} len {:.3} wid {:.3}{}", fp.ctr[0], fp.ctr[1], fp.len, fp.wid, if partial { " partial" } else { "" });
                         kept.push((k, fp, partial));
+                    } else {
+                        why[k] = format!("size len {:.3} wid {:.3}", fp.len, fp.wid);
                     }
+                } else {
+                    why[k] = "no footprint".into();
                 }
             }
         }
@@ -541,6 +570,7 @@ impl Perception {
                     off_center: fp.off_center,
                     hull: fp.hull.clone(),
                     crop_jpg: None,
+                    label: self.det_labels.get(*k).cloned().flatten(),
                 }
             })
             .collect();
@@ -571,7 +601,41 @@ impl Perception {
         };
         let before: Vec<(u32, Option<[f64; 5]>)> = mem.objects.iter().map(|o| (o.id, o.best_view.map(|b| b.0))).collect();
         // SAM 3 사이 장면: 검출이 없다는 뜻이 아니므로 기억에 넣지 않음(없음 증거 없음)
+        // 추적: 관측마다 가까운 기억 물체(거리 · 상태 · 색 닮음 · 크기)를 짝짓기 전에 적어 둠
+        let pre: Vec<serde_json::Value> = if TRACE.is_some() && objects {
+            frame
+                .obs
+                .iter()
+                .map(|ob| {
+                    let mut near: Vec<(f64, &memory::Object)> =
+                        mem.objects.iter().map(|o| ((o.pos[0] - ob.ctr[0]).hypot(o.pos[1] - ob.ctr[1]), o)).filter(|x| x.0 < 0.08).collect();
+                    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    serde_json::json!(near.iter().take(3).map(|(d, o)| serde_json::json!({"id": o.id, "name": o.name, "state": format!("{:?}", o.state), "d_mm": (d * 1e3).round(),
+                        "col": memory::hist_sim(&o.color, &ob.color), "size": o.size})).collect::<Vec<_>>())
+                })
+                .collect()
+        } else {
+            vec![]
+        };
         let report = if objects { mem.observe(&frame, &mut recheck) } else { Default::default() };
+        if objects {
+            self.gate = serde_json::json!({"key_t": t, "moving": moving, "frame_synced": self.frame_synced, "mem_pose_ok": frame.pose_ok, "dets": dets.len(), "kept": kept.len(),
+                "partial": kept.iter().filter(|x| x.2).count(), "matched": report.matched.iter().flatten().collect::<Vec<_>>(), "new": report.new_ids});
+        }
+        if TRACE.is_some() && objects {
+            let lab = |k: usize| self.det_labels.get(k).cloned().flatten();
+            let ds: Vec<serde_json::Value> = dets
+                .iter()
+                .enumerate()
+                .map(|(k, d)| {
+                    let j = kept.iter().position(|x| x.0 == k);
+                    serde_json::json!({"label": lab(k), "score": d.score, "bbox": [d.x0, d.y0, d.x1, d.y1], "why": why[k],
+                        "matched": j.and_then(|j| report.matched.get(j).copied().flatten()), "near": j.and_then(|j| pre.get(j).cloned())})
+                })
+                .collect();
+            trace(serde_json::json!({"ev": "obj", "t": t, "moving": moving, "frame_synced": self.frame_synced, "pose_ok": frame.pose_ok, "hold": frame.hold(),
+                "new": report.new_ids, "neg": report.negative, "dets": ds}));
+        }
         // SAM 3 프롬프트 이름 투표(사진 벡터 투표와 같은 표, 키 사진마다 0.2): 글로 찾은 검출이라 강한 증거(모양 말은 위에서 뺌)
         if objects {
             for (j, id) in report.matched.iter().enumerate() {

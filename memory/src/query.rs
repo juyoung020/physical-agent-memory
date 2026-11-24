@@ -50,7 +50,7 @@ pub fn load_sizes(path: &std::path::Path) -> usize {
     n
 }
 /// 물체 크기가 이름의 전형 크기와 맞는 정도: 긴 변 · 짧은 변 비가 1.8 배 안이면 1, 넘으면 0.3
-fn size_fit(name: &str, size: &[f64; 3]) -> f32 {
+pub fn size_fit(name: &str, size: &[f64; 3]) -> f32 {
     let g = SIZES.read().unwrap();
     let Some((_, l, w)) = g.iter().find(|(n, _, _)| n == name) else { return 1.0 };
     let r = |a: f64, b: f64| (a.max(1e-3) / b.max(1e-3)).max(b.max(1e-3) / a.max(1e-3));

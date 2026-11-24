@@ -103,3 +103,35 @@ fn moved_and_seen_later_beats_old_habit() {
     assert_eq!(c["id"].as_u64(), Some(id as u64));
     assert!((c["x"].as_f64().unwrap() - (old[0] - 0.07)).abs() < 1e-3, "top = new place, got {c}");
 }
+
+#[test]
+fn moved_found_again_by_name_at_screen_edge() {
+    // 5 차 실팔: 옮겨진 지우개가 보는 자세 화면 위 가장자리에 걸쳐(일부만 보임) 검출되는데 기억이 갱신되지 않던 것.
+    // 이름(SAM 3 프롬프트) · 크기가 맞으면 일부만 보인 관측으로도 옮겨진 물체의 새 자리가 되고, 옛 보는 자세는 버림
+    let Some(mut m) = mem() else { return };
+    let t = m.objects.iter().map(|o| o.last_seen).fold(0.0, f64::max) + 3600.0;
+    let Some(i) = m.objects.iter().position(|o| o.confirmed && o.name == "eraser") else { return };
+    let o = &mut m.objects[i];
+    o.state = memory::State::Moved;
+    o.name_p = 0.99;
+    o.size = [0.066, 0.024, 0.006];
+    let (id, old) = (o.id, o.pos);
+    let new = [old[0] + 0.02, old[1] + 0.06, old[2]];
+    // 다른 물체가 새 자리 근처에 없게(이 시험은 이름 다시 찾기만 봄)
+    m.objects.retain(|o| o.id == id || ((o.pos[0] - new[0]).hypot(o.pos[1] - new[1]) > 0.08));
+    let q = [0.0, -1.5, 1.2, 1.1, 0.0];
+    let cam = m.robot.camera(&[q[0], q[1], q[2], q[3], q[4], 0.0]);
+    let intr = m.robot.intrinsics(640, 480);
+    let ob = memory::Obs {
+        bbox: [20, 0, 215, 280], score: 0.7, ctr: new, yaw: 0.0, len: 0.055, wid: 0.025, hull: vec![], partial: true,
+        emb: vec![], dino: vec![], color: vec![0.0; 64], ray: (new, [0.0, 0.0, -1.0]), off_center: 0.8, crop_jpg: None, label: Some("eraser".into()),
+    };
+    let (cov, ex) = (|_: f64, _: f64| None, |_: f64, _: f64| false);
+    let f = memory::Frame { t, cam, intr, joints: q, grip: 0.0, tcp: [0.2, 0.0, 0.1], jaw_axis: [0.0, 1.0, 0.0], moving: false, pose_ok: true, obs: vec![ob], covered: &cov, excluded: &ex };
+    let rep = m.observe(&f, &mut |_| None);
+    assert_eq!(rep.matched[0], Some(id), "labelled edge detection should re-find the moved eraser");
+    let o = m.objects.iter().find(|o| o.id == id).unwrap();
+    assert_eq!(o.state, memory::State::Seen);
+    assert!((o.pos[0] - new[0]).hypot(o.pos[1] - new[1]) < 1e-6, "pos = new place");
+    assert!(o.best_view.is_none(), "old view pose dropped");
+}

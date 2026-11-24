@@ -171,6 +171,8 @@ pub struct App {
     /// 점 지도 PLY 판: (점 지도 판, 점 수), 물체별 (판, 점 수)
     pub pts: viewer::Pts,
     pub pts_written: Option<Instant>,
+    /// 실시간 기억 게이트(pipe::Perception::gate + 지금 장면의 frame_synced · moving)
+    pub gate: Value,
     pub scene_written: Option<Instant>,
 }
 
@@ -293,7 +295,7 @@ fn perception(a: &Args, sh: &Shared) -> pipe::Perception {
     let eq = embedq::Worker::start(sh.emb.clone(), sh.dino.clone(), sh.vocab.clone());
     pipe::Perception {
         seg, pose_ok: true, frame_synced: true, was_moving: false, key_every: 1.0 / a.seg_hz.max(0.1), seg_sync: !a.live && !a.realtime, eq, depth: Box::new(kin::DeskPlane { desk_z: kin::DESK_Z }), mono, depth_ms: 0.0, plane_h: 0.006,
-        pmap: Default::default(), obj_pts: Default::default(), obj_dirty: Default::default(), pmap_ms: 0.0, cur_path: None, live: Default::default(), names: sh.vocab.names.iter().cloned().collect(), det_labels: vec![], mq: sh.sam3d.clone().map(meshq::Worker::start), meshes: Default::default(), mesh_dirty: Default::default(), keys: Default::default(), mvs_ms: 0.0, mvs_pts: 0,
+        pmap: Default::default(), obj_pts: Default::default(), obj_dirty: Default::default(), pmap_ms: 0.0, cur_path: None, gate: Value::Null, live: Default::default(), names: sh.vocab.names.iter().cloned().collect(), det_labels: vec![], mq: sh.sam3d.clone().map(meshq::Worker::start), meshes: Default::default(), mesh_dirty: Default::default(), keys: Default::default(), mvs_ms: 0.0, mvs_pts: 0,
     }
 }
 
@@ -595,7 +597,7 @@ fn run(a: Args, sh: Arc<Shared>) {
     let n = memory::store::load(&mut mem, &a.mem).unwrap_or_else(|e| panic!("{e}"));
     eprintln!("memory {}: 물체 {n} 개를 읽음, 다음 번호 {}", a.mem.display(), mem.next_id);
     let have: HashSet<u32> = mem.objects.iter().map(|o| o.id).filter(|id| a.mem.join(format!("crops/O{id}.jpg")).exists()).collect();
-    let app = Arc::new(Mutex::new(App { mem, grasp: vec![], grasp_t: 0.0, dir: a.mem.clone(), objects_cache: Value::Null, cache_t: 0.0, last: None, stats: Stats::default(), crops: vec![], arm_hist: Default::default(), skill: None, view_sig: 0, pts: Default::default(), pts_written: None, scene_written: None }));
+    let app = Arc::new(Mutex::new(App { mem, grasp: vec![], grasp_t: 0.0, dir: a.mem.clone(), objects_cache: Value::Null, cache_t: 0.0, last: None, stats: Stats::default(), crops: vec![], arm_hist: Default::default(), skill: None, view_sig: 0, pts: Default::default(), pts_written: None, scene_written: None, gate: Value::Null }));
     {
         let mut g = app.lock().unwrap();
         let t = source::now();
@@ -926,6 +928,7 @@ fn run(a: Args, sh: Arc<Shared>) {
         let app_ref = &mut *g;
         app_ref.stats.dropped += dropped;
         let res = per.process_gated(&mut app_ref.mem, &jpg, &state, tf, &excl, &mut have_crop, &mut app_ref.crops, moving);
+        app_ref.gate = json!({"now": {"t": tf, "frame_synced": per.frame_synced, "moving": moving, "speed": speed, "pos_at_frame_used": std::env::var("PAM_POS_AT_FRAME").is_ok_and(|s| s == "1") && per.frame_synced}, "last_key": per.gate.clone()});
         app_ref.grasp = grasp::relative(&app_ref.mem, &per.live, &state, tf);
         app_ref.grasp_t = tf;
         if let Some(s) = gshm.as_mut() {
@@ -1173,7 +1176,7 @@ fn server_handler(
                 let ev = std::fs::read_to_string(g.dir.join("history.jsonl")).unwrap_or_default();
                 let tail: Vec<Value> = ev.lines().rev().take(30).filter_map(|l| serde_json::from_str(l).ok()).collect();
                 let body = json!({"t": t, "memory": objs, "camera": cam, "events": tail, "stats": g.stats.json(),
-                    "live": live.is_some(), "state_ok": live.as_ref().map(|l| l.state_ok.load(std::sync::atomic::Ordering::Relaxed)),
+                    "live": live.is_some(), "live_gate": g.gate, "state_ok": live.as_ref().map(|l| l.state_ok.load(std::sync::atomic::Ordering::Relaxed)),
                     "camera_fps": live.as_ref().map(|l| r3(*l.frame_fps.lock().unwrap()))})
                 .to_string()
                 .into_bytes();
