@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam mapeval livebuild` replays a live recording through the map path to tune the depth and pose thresholds; `pam mapeval trials` reads real-arm grasp records.
 - `bench/` (`pam-bench`): memory ablation on the recorded arm data (no memory vs PAM vs PAM without persistence, LLM agent cost), protocol and results in `bench/README.md`.
 - `pam-bench run` classifies every PAM failure by cause and reports what-if rows for the proposed fixes; the real-arm protocol resets itself by placing the eraser at random spots.
 - `pam-bench real` reviews the real-arm trial records: cause from the recorded numbers or a photo review, owner and fix per cause, success before and after each fix (`docs/results/real_failure_review.md`).
@@ -50,6 +51,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- Map depth is trusted only when the desk fit agrees (a second-order correction field per frame), so the desk is thinner and multi-view conflicts drop from 16 % to 11 % on the replayed sweep.
+- Object memory updates positions whenever the arm is still (FK pose), independent of the depth trust.
 - Exact name matches in queries no longer tie: vote share and photo match break ties between objects with the same name.
 - Query ranking: the last seen place of a same-name object comes before habitual places, which count only for moved or occluded objects and fade by the day; objects far from the name's typical size rank lower.
 - `/api/state` and `/api/arm` answer without waiting for the frame loop.

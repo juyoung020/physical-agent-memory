@@ -510,7 +510,7 @@ pub fn align_metric_track(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: 
         ok
     };
     // 깊이 믿음: 책상 선형 맞춤, 또는 저차 보정 뒤 맞춤에 안 쓴 책상 칸 오차 < 3 %(PAM_FIT_LOWFREQ), 또는 배율 일치 — 배율 일치는
-    // 책상이 안 보일 때만(책상이 보이는데 맞춤이 안 되면 그 장면 깊이가 책상과 어긋난다는 증거라 믿지 않음; PAM_DESK_VETO=1 일 때)
+    // 책상이 안 보일 때만(책상이 보이는데 맞춤이 안 되면 그 장면 깊이가 책상과 어긋난다는 증거라 믿지 않음; PAM_DESK_VETO, 기본 켜짐)
     let fit_lf = lf_ok && res_after < 0.03;
     let veto = desk_veto() && raw_fit.is_some();
     LAST_FIT_OK.store(fit || fit_lf || (consistent && !veto), std::sync::atomic::Ordering::Relaxed);
@@ -662,10 +662,10 @@ pub fn last_fit_ok() -> bool {
     LAST_FIT_OK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// 저차 보정장 차수(PAM_FIT_LOWFREQ: 0 끔(기본) · 1 평면 · 2 이차)
+/// 저차 보정장 차수(PAM_FIT_LOWFREQ: 0 끔 · 1 평면 · 2 이차(기본))
 fn lowfreq_order() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("PAM_FIT_LOWFREQ").ok().and_then(|s| s.parse().ok()).unwrap_or(0))
+    *V.get_or_init(|| std::env::var("PAM_FIT_LOWFREQ").ok().and_then(|s| s.parse().ok()).unwrap_or(2))
 }
 
 /// 장면 깊이의 저차 왜곡 보정: d' = (a + c·x + e·y [+ f·x² + g·y² + k·x·y])·d + b 를 책상 화소의 평면 깊이에 강건 최소제곱으로 맞춰
@@ -795,8 +795,8 @@ fn desk_res(z: &[f32], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, de
     r[r.len() / 2]
 }
 
-/// 책상이 보이는데 맞춤이 안 된 장면은 배율 일치로도 믿지 않음(PAM_DESK_VETO=1, 기본 꺼짐)
+/// 책상이 보이는데 맞춤이 안 된 장면은 배율 일치로도 믿지 않음(PAM_DESK_VETO, 기본 켜짐, 0 이면 끔)
 fn desk_veto() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("PAM_DESK_VETO").is_ok_and(|s| s == "1"))
+    *V.get_or_init(|| std::env::var("PAM_DESK_VETO").map(|s| s != "0").unwrap_or(true))
 }
