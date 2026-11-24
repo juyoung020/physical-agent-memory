@@ -303,6 +303,7 @@ struct Ctx {
   std::vector<int> hint;  // 지지 함수 언덕 오르기 시작점 (팔 geom 별)
   const HeightMap* hm = nullptr;  // 점 지도 (없으면 null)
   Mask mask;                      // 지금 검사에서 점 지도에서 뺄 원
+  mutable double hm_hit[5] = {0, 0, 0, 0, 0};  // 디버그: 마지막으로 가장 가까웠던 점 지도 칸 x, y, 칸 높이, 검사점 z, 칸 수
   explicit Ctx(const Arm* a) : arm(a) {
     const GModel& g = a->hm->g();
     cap = Caps{g.nv + 2 * g.njnt + 8, 8};
@@ -536,7 +537,10 @@ static double hm_dist(const Ctx& c, int ga, const Posed& A, double rb, double be
     if (p.z - hm.zmax >= best) continue;
     if (c.mask.r > 0 && std::hypot(p.x - c.mask.x, p.y - c.mask.y) < c.mask.r) continue;
     float t = hm.at(p.x, p.y);
-    if (t == t && p.z - t < best) best = p.z - t;
+    if (t == t && p.z - t < best) {
+      best = p.z - t;
+      c.hm_hit[0] = p.x; c.hm_hit[1] = p.y; c.hm_hit[2] = t; c.hm_hit[3] = p.z;
+    }
   }
   return best;
 }
@@ -751,7 +755,17 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
       double cl = clearance(c, objs, skip, &who, &aw);
       if (cl < r.min_clearance) { r.min_clearance = cl; who_min = who; }
       if (cl <= 0 && getenv("PP_DEBUG"))
-        fprintf(stderr, "  [구간 %d 점 %d] 팔 geom %d (%s) 이 %s 와 %.1f mm\n", k, s, aw, mj_id2name(c.arm->m, mjOBJ_GEOM, aw) ? mj_id2name(c.arm->m, mjOBJ_GEOM, aw) : "", who < 0 ? "책상" : objs[who].name.c_str(), cl * 1e3);
+      {
+        const char* gn = mj_id2name(c.arm->m, mjOBJ_GEOM, aw) ? mj_id2name(c.arm->m, mjOBJ_GEOM, aw) : "";
+        const double* gp = c.w.geom_xpos + 3 * (aw < 0 ? 0 : aw);
+        fprintf(stderr, "  [구간 %d 점 %d] 팔 geom %d (%s, 중심 %.3f %.3f %.3f) 이 %s 와 %.1f mm", k, s, aw, gn, gp[0], gp[1], gp[2],
+                who == -1 ? "책상" : who == -2 ? "점 지도" : objs[who].name.c_str(), cl * 1e3);
+        if (who == -2)
+          fprintf(stderr, " — 칸 (%.3f, %.3f) 높이 %.3f, 검사점 z %.3f, 대상 빼는 원 (%.3f, %.3f) r %.3f", c.hm_hit[0], c.hm_hit[1],
+                  c.hm_hit[2], c.hm_hit[3], c.mask.x, c.mask.y, c.mask.r);
+        if (who == -1) fprintf(stderr, " (책상 z %.3f)", c.arm->desk_z);
+        fprintf(stderr, "\n");
+      }
       budget = cl;
     }
   }
