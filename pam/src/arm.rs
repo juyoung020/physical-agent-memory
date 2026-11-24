@@ -803,13 +803,13 @@ pub fn start_watcher(
     std::thread::Builder::new()
         .name("arm-exec".into())
         .spawn(move || {
+            // 의도 하나의 열쇠: 세션 + 계획 번호 + 시각(계획 번호 P1 · P2 … 는 세션마다 다시 시작하므로 번호만으로는 옛 의도와 겹침)
+            let key = |e: &Value| format!("{}/{}/{}", e["session"].as_str().unwrap_or(""), e["plan_id"].as_str().unwrap_or(""), e["t"].as_f64().unwrap_or(0.0));
             let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
             // 시작 때 이미 있던 의도는 실행하지 않음(서버 재시작으로 옛 확인이 다시 돌지 않게)
             if let Ok(t) = std::fs::read_to_string(&intents) {
                 for e in t.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
-                    if let Some(p) = e["plan_id"].as_str() {
-                        done.insert(p.to_string());
-                    }
+                    done.insert(key(&e));
                 }
             }
             loop {
@@ -820,11 +820,11 @@ pub fn start_watcher(
                 let Ok(t) = std::fs::read_to_string(&intents) else { continue };
                 let now = crate::source::now();
                 let next = t.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|e| {
-                    e["status"] == "requested" && now - e["t"].as_f64().unwrap_or(0.0) < 120.0 && e["plan_id"].as_str().is_some_and(|p| !done.contains(p))
+                    e["status"] == "requested" && now - e["t"].as_f64().unwrap_or(0.0) < 120.0 && e["plan_id"].as_str().is_some() && !done.contains(&key(e))
                 });
                 let Some(e) = next else { continue };
                 let pid = e["plan_id"].as_str().unwrap_or("").to_string();
-                done.insert(pid.clone());
+                done.insert(key(&e));
                 let Some((id, task)) = Task::from_intent(&e) else {
                     *LAST.lock().unwrap() = Some(json!({"plan_id": pid, "ok": false, "error": format!("unknown intent kind {}", e["kind"])}));
                     continue;
