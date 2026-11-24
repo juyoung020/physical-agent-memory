@@ -309,13 +309,14 @@ fn load_models(a: &Args) -> (pipe::Perception, Option<Arc<vision::text::TextEnc>
 /// 물리 계획 한 번(/api/twin/plan · 에이전트 twin hook 이 함께 씀): 장면 = 책상 위 굳은 물체 상자, 후보 = 기억 grasps3 상위 3,
 /// to = 놓을 자리(x, y[, z], 없으면 제자리)
 fn twin_plan(app: &Arc<Mutex<App>>, id: u32, to: &[f64]) -> Value {
-    twin_req(app, id, to, None)
+    twin_req(app, id, to, None, None)
 }
 /// 밀기 계획(pp_push): 닫은 집게 끝 start → goal(로봇 기준), 장면은 twin_plan 과 같음
 fn twin_push(app: &Arc<Mutex<App>>, id: u32, start: [f64; 3], goal: [f64; 3]) -> Value {
-    twin_req(app, id, &[], Some((start, goal)))
+    twin_req(app, id, &[], Some((start, goal)), None)
 }
-fn twin_req(app: &Arc<Mutex<App>>, id: u32, to: &[f64], push: Option<([f64; 3], [f64; 3])>) -> Value {
+/// `pts`: 시험용 점 지도(있으면 실제 지도 대신, 점 지도 장애물 켬)
+fn twin_req(app: &Arc<Mutex<App>>, id: u32, to: &[f64], push: Option<([f64; 3], [f64; 3])>, pts: Option<Vec<[f32; 3]>>) -> Value {
     let Some(tw) = twin::TWIN.get() else { return json!({"error": "planner not started"}) };
     let (tx, rx) = std::sync::mpsc::channel();
     {
@@ -335,7 +336,20 @@ fn twin_req(app: &Arc<Mutex<App>>, id: u32, to: &[f64], push: Option<([f64; 3], 
         let place = [to.first().copied().unwrap_or(o.pos[0]), to.get(1).copied().unwrap_or(o.pos[1]), to.get(2).copied().unwrap_or(o.pos[2])];
         let objects = objs.iter().map(|o| (format!("O{}", o.id), [o.size[0] / 2.0, o.size[1] / 2.0, o.size[2].max(0.004) / 2.0], o.pos, o.yaw)).collect();
         let q = g.last.as_ref().map(|l| kin::rec_to_rad(&l.state));
-        tw.request(twin::Req { objects, target, cands: o.grasps3.iter().take(3).cloned().collect(), place, q, points: g.plan_pts.clone(), push, reply: tx });
+        tw.request(twin::Req { objects, target, cands: o.grasps3.iter().take(3).cloned().collect(), place, q, points_on: pts.is_some() || std::env::var("PAM_TWIN_PMAP").is_ok_and(|v| v == "1"),
+            points: {
+                // 지금 팔이 차지한 자리의 점은 장애물이 아님(쉬는 자세 집게 · 받침이 지도에 찍힘 → 시작 자세부터 '점 지도 충돌'):
+                // 지금 집게 기준점 둘레 6 cm(수평), 그 높이 + 3 cm 아래 점은 뺌
+                let raw = pts.map(Arc::new).unwrap_or_else(|| g.plan_pts.clone());
+                match q {
+                    Some(qq) => {
+                        let tcp = g.mem.robot.tcp(&qq).p;
+                        Arc::new(raw.iter().filter(|p| ((p[0] as f64 - tcp[0]).hypot(p[1] as f64 - tcp[1]) > 0.06) || (p[2] as f64) > tcp[2] + 0.03).copied().collect())
+                    }
+                    None => raw,
+                }
+            },
+            push, reply: tx });
     }
     // 2 s 안에 답이 없으면 오류(계획기가 멈췄으면 다음 요청 때 새 계획기로 바뀜)
     rx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| json!({"error": "planner timeout (2 s)", "candidates": []}))
@@ -1489,7 +1503,11 @@ fn server_handler(
                 // 물리 계획(pam-physics pp_plan 을 그대로): ?id=<물체>&to=x,y[,z](놓을 자리, 없으면 제자리). 장면 = 굳은 물체 상자
                 let id: u32 = req.arg("id").and_then(|x| x.trim_start_matches('O').parse().ok()).unwrap_or(0);
                 let to: Vec<f64> = req.arg("to").map(|t| t.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
-                srv::Response::json(&twin_plan(&app, id, &to))
+                // 시험용 점 지도: &pts=x,y,z;x,y,z(로봇 기준 m) — 실제 지도 대신 이 점만(좌표 넘김 확인)
+                let pts: Option<Vec<[f32; 3]>> = req.arg("pts").map(|t| {
+                    t.split(';').filter_map(|p| { let v: Vec<f32> = p.split(',').filter_map(|x| x.trim().parse().ok()).collect(); (v.len() == 3).then(|| [v[0], v[1], v[2]]) }).collect()
+                });
+                srv::Response::json(&twin_req(&app, id, &to, None, pts))
             }
             p if p.starts_with("/api/twin/") => {
                 // 자리만: /api/twin/plan(끌어 놓기 → 집기 · IK · 물리 미리보기), /api/twin/step — pam-physics 가 붙으면 채움

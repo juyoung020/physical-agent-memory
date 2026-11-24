@@ -89,6 +89,8 @@ pub struct Req {
     pub q: Option<[f64; 6]>,
     /// 점 지도(로봇 기준 xyz): 상자로 없는 장애물(책상 위 2 mm 넘는 점, 5 mm 칸 높이 격자로). 비면 점 지도 없이
     pub points: std::sync::Arc<Vec<[f32; 3]>>,
+    /// 점 지도 장애물을 쓸지(PAM_TWIN_PMAP=1 또는 시험용 점을 직접 줌)
+    pub points_on: bool,
     /// 밀기: 닫은 집게 끝(턱 끝 가운데) 시작 · 목표(로봇 기준). 있으면 잡기 계획 대신 pp_push
     pub push: Option<([f64; 3], [f64; 3])>,
     pub reply: Sender<Value>,
@@ -205,7 +207,7 @@ fn plan(l: &Lib, r: &Req) -> Value {
     let Some(&obj) = idx.get(r.target) else { return json!({"error": "target not in scene"}) };
     // 점 지도 장애물(경로 스윕 · 밀기 · 놓을 자리), PAM_TWIN_PMAP=1 일 때만: 지금 실시간 점 지도는 책상 위 수 mm 잡음 점이 많아
     // 모든 후보가 '점 지도 충돌'(−20 ~ −28 mm)로 막힘. 대상 물체가 찍힌 자리는 계획기가 뺌. 빈 목록이면 지난 격자를 지움
-    let pc = std::env::var("PAM_TWIN_PMAP").is_ok_and(|v| v == "1");
+    let pc = r.points_on;
     let n_pts = if pc { r.points.len() } else { 0 };
     // 점은 PAM 쪽에서 정리됨(HeightMap::plan_points: 5 mm 격자 · 책상 잡음 띠 · 외딴 기둥 · 물체 발자국 뺌) → 계획기 거르기는 기본(2 mm, 1 점).
     // 조정은 PAM_TWIN_PMAP_FLOOR(m) · PAM_TWIN_PMAP_MIN(칸 최소 점 수)
