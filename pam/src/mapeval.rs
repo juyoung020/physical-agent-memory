@@ -742,7 +742,12 @@ pub fn rebuild(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) -> s
     let mut fk_log: Vec<(f64, usize)> = vec![];
     let mut last_ab: Option<(f64, f64)> = None;
     let f = std::env::var("PAM_DA3FILE").unwrap_or_else(|_| "~/skillarm/vla/data/osd_real/teach/da3.dl".into());
-    let da3 = crate::depth::Da3File::open(&crate::home(&f)).unwrap();
+    // 실시간 깊이(PAM_REBUILD_DA3MV)면 깊이 파일은 없어도 됨
+    let da3 = match crate::depth::Da3File::open(&crate::home(&f)) {
+        Ok(d) => d,
+        Err(_) if mv.is_some() => crate::depth::Da3File::empty(),
+        Err(e) => panic!("{e}"),
+    };
     let excl = pipe::Excl::new(robot, &crate::home("~/skillarm/models/so101/assets"));
     let lag: f64 = std::env::var("PAM_LAG").ok().and_then(|s| s.parse().ok()).unwrap_or(kin::CAM_LAG_S);
     let _ = std::fs::create_dir_all(out);

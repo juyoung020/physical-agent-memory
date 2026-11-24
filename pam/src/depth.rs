@@ -19,6 +19,10 @@ pub struct Da3File {
     index: std::collections::HashMap<String, (u64, usize, usize)>,
 }
 impl Da3File {
+    /// 빈 파일(실시간 깊이만 쓸 때): 어떤 사진도 없음
+    pub fn empty() -> Da3File {
+        Da3File { file: std::sync::Mutex::new(std::fs::File::open("/dev/null").expect("/dev/null")), index: Default::default() }
+    }
     pub fn open(p: &Path) -> Result<Da3File, String> {
         use std::io::{Read, Seek, SeekFrom};
         let mut f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
