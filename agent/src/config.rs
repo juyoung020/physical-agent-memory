@@ -149,7 +149,7 @@ pub struct Files {
     cur: Mutex<Option<Loaded>>,
 }
 
-const NAMES: [&str; 4] = ["config.toml", "prompts/system.md", "prompts/tools.toml", "lexicon.toml"];
+const NAMES: [&str; 5] = ["config.toml", "prompts/system.md", "prompts/tools.toml", "lexicon.toml", "config.local.toml"];
 
 fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
@@ -188,7 +188,7 @@ impl Files {
     }
     fn load(&self, generation: u64) -> Result<Loaded, String> {
         let rd = |n: &str| std::fs::read_to_string(self.dir.join(n)).map_err(|e| format!("{n}: {e}"));
-        let cfg: Config = toml::from_str(&rd(NAMES[0])?).map_err(|e| format!("config.toml: {e}"))?;
+        let cfg: Config = read_config(&self.dir)?;
         let system = rd(NAMES[1])?;
         let td: HashMap<String, String> = toml::from_str(&rd(NAMES[2])?).map_err(|e| format!("tools.toml: {e}"))?;
         let lex: Lexicon = toml::from_str(&rd(NAMES[3])?).map_err(|e| format!("lexicon.toml: {e}"))?;
@@ -263,4 +263,69 @@ pub struct MovesCfg {
     pub nudge_cm: f64,
     pub small_nudge_cm: f64,
     pub search_cm: f64,
+}
+
+/// 표 깊게 합치기: b 의 값이 a 를 덮음
+fn merge(a: &mut toml::Table, b: toml::Table) {
+    for (k, v) in b {
+        match (a.get_mut(&k), v) {
+            (Some(toml::Value::Table(x)), toml::Value::Table(y)) => merge(x, y),
+            (_, v) => {
+                a.insert(k, v);
+            }
+        }
+    }
+}
+
+/// config.toml(저장소 기본) + config.local.toml(이 기계만, git 밖) + 환경변수 PAM_AGENT_EXECUTE(1 · 0, 실팔 실행 켜기)
+pub fn read_config(dir: &Path) -> Result<Config, String> {
+    let base = std::fs::read_to_string(dir.join("config.toml")).map_err(|e| format!("config.toml: {e}"))?;
+    let mut t: toml::Table = toml::from_str(&base).map_err(|e| format!("config.toml: {e}"))?;
+    if let Ok(local) = std::fs::read_to_string(dir.join("config.local.toml")) {
+        let l: toml::Table = toml::from_str(&local).map_err(|e| format!("config.local.toml: {e}"))?;
+        merge(&mut t, l);
+    }
+    let mut cfg: Config = toml::Value::Table(t).try_into().map_err(|e| format!("config: {e}"))?;
+    match std::env::var("PAM_AGENT_EXECUTE").ok().as_deref() {
+        Some("1") => cfg.execute.enabled = true,
+        Some("0") => cfg.execute.enabled = false,
+        _ => {}
+    }
+    Ok(cfg)
+}
+
+/// 실팔 실행이 켜져 있나(arm.rs 가 실행 때마다 부름): config.toml → config.local.toml → PAM_AGENT_EXECUTE
+pub fn execute_enabled(agent_dir: &Path) -> bool {
+    read_config(agent_dir).map(|c| c.execute.enabled).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn local_and_env_override_execute() {
+        let d = std::env::temp_dir().join(format!("pam_agent_cfg_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let base = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.toml")).unwrap();
+        let base = base.replace("[execute]\n", "[execute]\nenabled = false\n").lines().scan(false, |seen, l| {
+            // 기본 파일의 enabled 줄은 하나만 남김(위에서 넣은 false)
+            if l.trim_start().starts_with("enabled =") && *seen && l.contains("true") {
+                return Some(String::new());
+            }
+            if l.trim_start() == "enabled = false" {
+                *seen = true;
+            }
+            Some(l.to_string())
+        }).collect::<Vec<_>>().join("\n");
+        std::fs::write(d.join("config.toml"), &base).unwrap();
+        assert!(!super::execute_enabled(&d));
+        std::fs::write(d.join("config.local.toml"), "[execute]\nenabled = true\n").unwrap();
+        assert!(super::execute_enabled(&d));
+        unsafe { std::env::set_var("PAM_AGENT_EXECUTE", "0") };
+        assert!(!super::execute_enabled(&d));
+        unsafe { std::env::set_var("PAM_AGENT_EXECUTE", "1") };
+        std::fs::remove_file(d.join("config.local.toml")).unwrap();
+        assert!(super::execute_enabled(&d));
+        unsafe { std::env::remove_var("PAM_AGENT_EXECUTE") };
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
