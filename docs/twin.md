@@ -26,6 +26,7 @@
 |---|---|
 | `GET /api/twin/plan?id=<물체>&x=&y=&yaw=` | 끌어 놓은 목표 → 모양 기반 잡기 후보 → IK 경로(접근 · 집기 · 들기 · 옮기기 · 놓기) → 물리 미리보기. 답: 관절 경로, 물체 궤적, 성공/실패 · 충돌 |
 | `GET /api/twin/push?id=<물체>&start=x,y,z&goal=x,y,z` | 밀기 계획(`pp_push`): 닫은 집게 끝을 start → goal 수평 직선으로. 답: `ok` · `status` · `reason` · `path`(관절 rad: 위 6 cm → 시작 → 1 cm 마다 목표 → 위 6 cm) · `min_clearance` · `object_end` · `pointmap`. 실팔 밀기(arm.rs)가 이 경로를 따름. 점 지도 장애물은 `PAM_TWIN_PMAP=1` |
+| `GET /api/twin/points` | 계획기에 넣는 점 지도 장애물(`HeightMap::plan_points`, 로봇 기준 xyz, 5 mm 격자) · 켜짐 여부(`PAM_TWIN_PMAP=1`) |
 | `GET /api/twin/step?…` | 트윈 한 걸음(뷰어 WASM 과 같은 계산을 서버에서) |
 | `GET /api/twin/execute` | 같은 경로를 실제 팔로(`--allow-real` 일 때만, 기본은 꺼짐) |
 

@@ -1468,6 +1468,11 @@ fn server_handler(
                 // 실물 실행 상태(마지막 실행 결과). 실행은 뷰어 Confirm(intents.jsonl requested)으로만 시작
                 srv::Response::json(&json!({"enabled": arm::enabled(), "last": arm::last()}))
             }
+            "/api/twin/points" => {
+                // 계획기에 넣는 점 지도 장애물(HeightMap::plan_points, 로봇 기준 xyz) — 막는 점 찾기 · 뷰어용
+                let g = app.lock().unwrap();
+                srv::Response::json(&json!({"n": g.plan_pts.len(), "enabled": std::env::var("PAM_TWIN_PMAP").is_ok_and(|v| v == "1"), "points": *g.plan_pts}))
+            }
             "/api/twin/push" => {
                 // 밀기 계획(pam-physics pp_push 그대로): ?id=<물체>&start=x,y,z&goal=x,y,z(닫은 집게 끝, 로봇 기준)
                 let id: u32 = req.arg("id").and_then(|x| x.trim_start_matches('O').parse().ok()).unwrap_or(0);
