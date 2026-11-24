@@ -276,6 +276,16 @@ struct Arm {
   std::vector<std::vector<V3>> samples;  // geom 별 점 지도 검사점 (껍질 꼭짓점 + 상자는 면 · 모서리 가운데)
   double desk_z = 0;  // 책상 평면 높이 (로봇 원점 기준)
   double pan_xy[2] = {0, 0};  // 어깨 회전축(shoulder_pan)의 xy: 앞쪽 기울임 방향의 기준
+  std::vector<std::pair<double, double>> gap;  // (그리퍼 관절값, 두 패드 안쪽 면 사이 틈) 표, 관절값 오름차순
+  // 틈 w 가 되는 그리퍼 관절값 (표를 선형 보간, 범위 밖이면 끝값)
+  double grip_for(double w) const {
+    if (gap.empty()) return 0;
+    for (size_t i = 1; i < gap.size(); i++) {
+      double g0 = gap[i - 1].second, g1 = gap[i].second;
+      if ((w - g0) * (w - g1) <= 0 && g1 != g0) return gap[i - 1].first + (gap[i].first - gap[i - 1].first) * (w - g0) / (g1 - g0);
+    }
+    return w < gap.front().second ? gap.front().first : gap.back().first;
+  }
   mjModel* m = nullptr;
   std::unique_ptr<pp::HostModel> hm;
   std::vector<Shape> shapes;  // geom 별 (팔 충돌 geom 만 채움)
@@ -574,6 +584,16 @@ static Mask obj_mask(const Object& ob) {
 
 // 물체를 (pos, R) 에 놓았을 때 다른 물체 · 점 지도와 겹치는가. 겹치면 그 물체 번호(-2 = 점 지도), 아니면 -100
 static int place_blocked(const Ctx& c, const std::vector<Object>& objs, int self, const Object& ob, V3 pos, const double* R) {
+  // 처음 자리에서 이미 겹쳐 있던 물체(기억 상자끼리 겹침)는 뺀다
+  auto overlap0 = [&](int o) {
+    for (size_t k = 0; k < ob.pieces.size(); k++)
+      for (size_t j = 0; j < objs[o].pieces.size(); j++) {
+        Posed A{&ob.pieces[k], ob.pos, ob.R}, B{&objs[o].pieces[j], objs[o].pos, objs[o].R};
+        int ha = 0, hb = 0;
+        if (gjk_dist(A, B, &ha, &hb) <= 0) return true;
+      }
+    return false;
+  };
   for (size_t k = 0; k < ob.pieces.size(); k++) {
     Posed A{&ob.pieces[k], pos, R};
     for (int o = 0; o < (int)objs.size(); o++) {
@@ -581,16 +601,33 @@ static int place_blocked(const Ctx& c, const std::vector<Object>& objs, int self
       for (size_t j = 0; j < objs[o].pieces.size(); j++) {
         Posed B{&objs[o].pieces[j], objs[o].pos, objs[o].R};
         int ha = 0, hb = 0;
-        if (gjk_dist(A, B, &ha, &hb) <= 0) return o;
+        if (gjk_dist(A, B, &ha, &hb) <= 0 && !overlap0(o)) return o;
       }
     }
     if (c.hm && c.hm->valid()) {
+      // 조각이 덮는 칸들: 칸 중심을 조각 좌표로 옮겨 조각의 지역 상자(xy) 안이면, 그 칸 높이가 조각 바닥 + 3 mm 위면 막힘
+      const HeightMap& hm = *c.hm;
+      double lo[3] = {1e9, 1e9, 1e9}, hi[3] = {-1e9, -1e9, -1e9}, wlo[2] = {1e9, 1e9}, whi[2] = {-1e9, -1e9}, zb = 1e9;
       for (const V3& l : ob.pieces[k].pts) {
+        double lv[3] = {l.x, l.y, l.z};
+        for (int a = 0; a < 3; a++) { lo[a] = std::min(lo[a], lv[a]); hi[a] = std::max(hi[a], lv[a]); }
         V3 p = V3{R[0] * l.x + R[1] * l.y + R[2] * l.z, R[3] * l.x + R[4] * l.y + R[5] * l.z, R[6] * l.x + R[7] * l.y + R[8] * l.z} + pos;
-        if (c.mask.r > 0 && std::hypot(p.x - c.mask.x, p.y - c.mask.y) < c.mask.r) continue;
-        float t = c.hm->at(p.x, p.y);
-        if (t == t && t > p.z + 0.003) return -2;
+        wlo[0] = std::min(wlo[0], p.x); whi[0] = std::max(whi[0], p.x);
+        wlo[1] = std::min(wlo[1], p.y); whi[1] = std::max(whi[1], p.y);
+        zb = std::min(zb, p.z);
       }
+      int i0 = std::max(0, (int)std::floor((wlo[0] - hm.x0) / hm.cell)), i1 = std::min(hm.nx - 1, (int)std::floor((whi[0] - hm.x0) / hm.cell));
+      int j0 = std::max(0, (int)std::floor((wlo[1] - hm.y0) / hm.cell)), j1 = std::min(hm.ny - 1, (int)std::floor((whi[1] - hm.y0) / hm.cell));
+      for (int j = j0; j <= j1; j++)
+        for (int i = i0; i <= i1; i++) {
+          float t = hm.h[(size_t)j * hm.nx + i];
+          if (!(t > zb + 0.003)) continue;
+          double cx = hm.x0 + (i + 0.5) * hm.cell, cy = hm.y0 + (j + 0.5) * hm.cell;
+          if (c.mask.r > 0 && std::hypot(cx - c.mask.x, cy - c.mask.y) < c.mask.r) continue;
+          double dx = cx - pos.x, dy = cy - pos.y, dz = t - pos.z;
+          double lx = R[0] * dx + R[3] * dy + R[6] * dz, ly = R[1] * dx + R[4] * dy + R[7] * dz;
+          if (lx >= lo[0] && lx <= hi[0] && ly >= lo[1] && ly <= hi[1]) return -2;
+        }
     }
   }
   return -100;
@@ -615,7 +652,8 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
   V3 app = unit({cd.approach[0], cd.approach[1], cd.approach[2]});
   V3 wid = unit({cd.width_dir[0], cd.width_dir[1], cd.width_dir[2]});
   wid = unit(wid - app * dot(wid, app));
-  double open = std::clamp(cd.width / 0.06 * 1.2, 0.2, 1.7), closed = -0.1;
+  // 벌림: width (패드 안쪽 틈), 닫음: width - 18 mm 까지 (패드 틈 표에서; PAM 의 open = 접촉 폭 + 약 15 mm)
+  double open = c.arm->grip_for(cd.width), closed = c.arm->grip_for(std::max(cd.width - 0.018, 0.0));
   std::vector<std::vector<double>> wp(PP_NWAYPOINT, std::vector<double>(nq, 0.0));
   if (q_start) for (int i = 0; i < nq; i++) wp[0][i] = q_start[i];
   else { wp[0][1] = -0.8; wp[0][2] = 0.8; }
@@ -756,6 +794,7 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
     V3 pend{r.object_end[0], r.object_end[1], r.object_end[2]};
     c.mask = obj_mask(ob);
     int blk = place_blocked(c, objs, cd.object, ob, pend, Ro);
+    if (getenv("PP_DEBUG")) fprintf(stderr, "  놓을 자리 (%.3f %.3f %.3f) 검사 %d, 점 지도 %d, 그 칸 %.3f\n", pend.x, pend.y, pend.z, blk, c.hm && c.hm->valid(), c.hm ? c.hm->at(pend.x, pend.y) : -1.0f);
     if (blk != -100) {
       r.status = PP_COLLISION;
       r.detail = blk;
@@ -835,7 +874,7 @@ static void push_one(Ctx& c, const std::vector<Object>& objs, int oi, V3 s, V3 g
   double len = nrm(dir);
   dir = len > 0 ? dir * (1 / len) : V3{1, 0, 0};
   V3 app{0, 0, -1}, wid = crs(app, dir);
-  const double closed = -0.1;
+  const double closed = c.arm->grip_for(0.0);
   // 경로 점: 위 6 cm → 시작 (1 cm 마다), 시작 → 목표 (1 cm 마다), 목표 → 위 6 cm
   std::vector<V3> pts;
   std::vector<double> push_t;  // 밀기 진행 거리 (물체 이동), 내려오기 · 올라가기는 0 · len
@@ -984,6 +1023,37 @@ extern "C" pp_planner* pp_planner_create(const char* robot_xml, int nthread, cha
   for (auto& c : p->ctx) find_axes(c);
   a.pan_xy[0] = p->ctx[0].w.xanchor[0];
   a.pan_xy[1] = p->ctx[0].w.xanchor[1];
+  // 그리퍼 관절값별 패드 틈: 두 패드 중심 거리를 벌림 축에 투영하고 패드 반두께를 뺀다
+  {
+    Ctx& c = p->ctx[0];
+    const mjModel* mm = a.m;
+    int jg = mm->nu > 5 ? mm->actuator_trnid[2 * 5] : 5;
+    double lo = mm->jnt_range[2 * jg], hi = mm->jnt_range[2 * jg + 1];
+    std::vector<double> qq(c.g().nq, 0.0);
+    for (double gq = lo; gq <= hi + 1e-9; gq += 0.02) {
+      qq[5] = gq;
+      c.kin(qq.data());
+      kinematics_geom(c.g(), c.w, a.pad1);
+      kinematics_geom(c.g(), c.w, a.pad2);
+      V3 ax = c.axis(c.ax_wid, 1);
+      const double *p1 = c.w.geom_xpos + 3 * a.pad1, *p2 = c.w.geom_xpos + 3 * a.pad2;
+      double d = std::fabs((p2[0] - p1[0]) * ax.x + (p2[1] - p1[1]) * ax.y + (p2[2] - p1[2]) * ax.z);
+      // 패드 반두께: 벌림 축에 가장 가까운 상자 축의 반치수
+      double th = 0;
+      for (int pd : {a.pad1, a.pad2}) {
+        const double* R = c.w.geom_xmat + 9 * pd;
+        int bj = 0;
+        double bd = 0;
+        for (int j = 0; j < 3; j++) {
+          double v = std::fabs(R[j] * ax.x + R[3 + j] * ax.y + R[6 + j] * ax.z);
+          if (v > bd) { bd = v; bj = j; }
+        }
+        th += mm->geom_size[3 * pd + bj];
+      }
+      a.gap.push_back({gq, d - th});
+      if (getenv("PP_DEBUG")) fprintf(stderr, "  그리퍼 %.2f rad: 틈 %.1f mm\n", gq, (d - th) * 1e3);
+    }
+  }
   p->pool = std::make_unique<Pool>(nt);
   return p;
 }

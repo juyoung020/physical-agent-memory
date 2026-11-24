@@ -34,7 +34,8 @@ enum {
 /* 잡기 후보: object 를 집는다.
  *   pos: 기준점(tcp)이 갈 곳 (전역). 보통 두 접촉점의 가운데.
  *   approach: 집게가 물체 쪽으로 다가가는 방향 (전역 단위벡터, 위에서 집으면 (0, 0, -1)). 물체 표면의 바깥 법선이 아니다.
- *   width_dir: 두 턱을 잇는 축 (approach 에 수직으로 맞춘다, 부호 무관), width: 다가갈 때의 벌림 폭 (m).
+ *   width_dir: 두 턱을 잇는 축 (approach 에 수직으로 맞춘다, 부호 무관), width: 다가갈 때 두 패드 안쪽 틈 (m).
+ *     닫기는 틈 width - 18 mm 까지 (물체 접촉 폭보다 3 mm 좁게, PAM 의 open = 접촉 폭 + 약 15 mm 기준).
  *   tcp: 기준점 (PP_TCP_*). */
 typedef struct {
   int object;
