@@ -1205,3 +1205,13 @@ extern "C" int pp_push(pp_planner* p, int object, const double start[3], const d
   }
   return out->status;
 }
+
+extern "C" int pp_abi_version(void) { return PP_ABI_VERSION; }
+extern "C" unsigned long pp_sizeof(int which) {
+  switch (which) {
+    case 0: return sizeof(pp_candidate);
+    case 1: return sizeof(pp_plan_result);
+    case 2: return sizeof(pp_push_result);
+  }
+  return 0;
+}

@@ -10,6 +10,12 @@ extern "C" {
 
 typedef struct pp_planner pp_planner;
 
+/* ABI 확인: 구조체를 바꿀 때마다 PP_ABI_VERSION 을 올린다. 부르는 쪽은 열자마자 pp_abi_version() 과 pp_sizeof() 를
+ * 자기 정의와 비교하고 다르면 쓰지 않는다. pp_sizeof: 0 = pp_candidate, 1 = pp_plan_result, 2 = pp_push_result */
+#define PP_ABI_VERSION 6
+int pp_abi_version(void);
+unsigned long pp_sizeof(int which);
+
 /* 로봇 모델 (real_desk.xml 처럼 팔 + 책상 평면). nthread: 후보 병렬 스레드 수(0 = 3). 실패 시 NULL, err 에 이유 */
 pp_planner* pp_planner_create(const char* robot_xml, int nthread, char* err, int errlen);
 void pp_planner_destroy(pp_planner* p);
