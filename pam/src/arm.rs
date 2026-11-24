@@ -91,7 +91,7 @@ impl Bus for Real {
             match v["ev"].as_str() {
                 Some("move_done") => return Ok(()),
                 Some("move_aborted") => return Err(format!("move aborted: {}", v["reason"])),
-                // 서보 서버 온도 보호(60 °C): 서버가 스스로 쉬는 자세로 접고 토크를 끔
+                // 서보 서버 온도 보호(5 초 중앙값이 65 °C 이상 3 초): 서버가 스스로 쉬는 자세로 접고 토크를 끔
                 Some(e) if e.starts_with("thermal") => return Err(format!("thermal guard: {v}")),
                 _ => {}
             }
@@ -218,6 +218,8 @@ fn mark(ctx: &Ctx, name: &str, extra: Value) {
 /// 펴기 순서(관절 번호 0..): 팔꿈치(2) → 어깨(1) → 손목(3) → 롤(4) → 팬(0)
 const UNFOLD: [usize; 5] = [2, 1, 3, 4, 0];
 const SPEED: f64 = 350.0;
+/// 쉬는 자세 판정 여유(틱, 약 7°): 쉬는 자세의 어깨는 서보 한계(863) 아래로 처져 있어 토크를 켠 채로는 그 값에 못 닿는다
+const REST_TOL: f64 = 80.0;
 /// 접촉: 어깨 · 팔꿈치 · 손목 부하(0.1 %) 문턱, 서보 목표와 위치 차(틱) 문턱
 const LOAD_STOP: f64 = 350.0;
 const LAG_STOP: f64 = 60.0;
@@ -426,8 +428,9 @@ fn finish(bus: &mut dyn Bus, rest: &[f64; 6], r: Result<Value, String>, stage: &
             back.push(bus.move_wait(&[(j, rest[j])], SPEED).err());
         }
         let _ = bus.move_wait(&[(5, rest[5])], SPEED);
-        // 쉬는 자세 확인(관절마다 25 틱 안, 서보 서버 과열 접기와 같은 기준) — 벗어난 관절은 한 번 더, 그래도 벗어나면 토크를 켠 채 둠
-        let off = |p: &[f64; 6]| (0..5).filter(|&j| (p[j] - rest[j]).abs() > 25.0).collect::<Vec<usize>>();
+        // 쉬는 자세 확인(관절마다 REST_TOL 틱 안: 중력 처짐 · 서보 한계 자름을 넉넉히 받음) — 벗어난 관절은 한 번 더.
+        // 쉬는 자세에 오면 모든 서보의 토크를 끈다(쉬는 동안 모터에 부하를 남기지 않음). 그래도 크게 벗어나 있으면(팔이 떠 있음) 떨어지지 않게 잡아 둠
+        let off = |p: &[f64; 6]| (0..5).filter(|&j| (p[j] - rest[j]).abs() > REST_TOL).collect::<Vec<usize>>();
         let mut miss = bus.state().map(|s| off(&s.0)).unwrap_or_default();
         for &j in UNFOLD.iter().rev().filter(|j| miss.contains(j)) {
             let _ = bus.move_wait(&[(j, rest[j])], SPEED * 0.5);
@@ -449,7 +452,7 @@ fn finish(bus: &mut dyn Bus, rest: &[f64; 6], r: Result<Value, String>, stage: &
     let log = std::mem::take(bus.log());
     match r {
         Ok(v) => json!({"ok": true, "result": v, "rest_errors": back_err, "rest_check": rest_check, "running": false, "commands": log.len(), "log": log}),
-        Err(e) => json!({"ok": false, "stage": stage, "thermal": thermal, "message": if thermal { "과열로 쉬는 자세(서보 서버가 접고 토크 끔, 55 °C 아래로 식으면 clear)" } else { "실패: 그 자리 정지 → 쉬는 자세 → 토크 끔" },
+        Err(e) => json!({"ok": false, "stage": stage, "thermal": thermal, "message": if thermal { "과열로 쉬는 자세(서보 서버가 접고 토크 끔, 한계보다 5 °C 아래로 식으면 clear)" } else { "실패: 그 자리 정지 → 쉬는 자세 → 토크 끔" },
             "error": e, "rest_errors": back_err, "rest_check": rest_check, "running": false, "commands": log.len(), "log": log}),
     }
 }
