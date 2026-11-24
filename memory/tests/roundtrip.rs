@@ -104,34 +104,68 @@ fn moved_and_seen_later_beats_old_habit() {
     assert!((c["x"].as_f64().unwrap() - (old[0] - 0.07)).abs() < 1e-3, "top = new place, got {c}");
 }
 
-#[test]
-fn moved_found_again_by_name_at_screen_edge() {
-    // 5 차 실팔: 옮겨진 지우개가 보는 자세 화면 위 가장자리에 걸쳐(일부만 보임) 검출되는데 기억이 갱신되지 않던 것.
-    // 이름(SAM 3 프롬프트) · 크기가 맞으면 일부만 보인 관측으로도 옮겨진 물체의 새 자리가 되고, 옛 보는 자세는 버림
-    let Some(mut m) = mem() else { return };
+/// 옮겨진 지우개 A(생김새 · 개체 특징 있음)와, 화면 가장자리에 걸쳐 'eraser' 로 글 검출된 12 cm 떨어진 흰 물체.
+/// 그 물체의 개체 특징(DINOv3)이 `dino_b` 일 때 기억이 어떻게 되는지 돌려줌(A 번호, A 자리, 새 자리, 합쳐진 뒤 A)
+fn edge_case(dino_b: fn(&[f32]) -> Vec<f32>) -> Option<(u32, [f64; 3], [f64; 3], memory::Object, usize)> {
+    let mut m = mem()?;
     let t = m.objects.iter().map(|o| o.last_seen).fold(0.0, f64::max) + 3600.0;
-    let Some(i) = m.objects.iter().position(|o| o.confirmed && o.name == "eraser") else { return };
+    let i = m.objects.iter().position(|o| o.confirmed && o.name == "eraser")?;
     let o = &mut m.objects[i];
     o.state = memory::State::Moved;
     o.name_p = 0.99;
     o.size = [0.066, 0.024, 0.006];
-    let (id, old) = (o.id, o.pos);
-    let new = [old[0] + 0.02, old[1] + 0.06, old[2]];
-    // 다른 물체가 새 자리 근처에 없게(이 시험은 이름 다시 찾기만 봄)
+    o.last_seen = t - 3600.0;
+    o.emb = vec![1.0, 0.0, 0.0, 0.0];
+    o.exemplars = vec![o.emb.clone()];
+    o.dino = vec![0.0, 1.0, 0.0, 0.0];
+    let (id, old, color, dino_a) = (o.id, o.pos, o.color.clone(), o.dino.clone());
+    let new = [old[0] + 0.02, old[1] + 0.12, old[2]];
     m.objects.retain(|o| o.id == id || ((o.pos[0] - new[0]).hypot(o.pos[1] - new[1]) > 0.08));
     let q = [0.0, -1.5, 1.2, 1.1, 0.0];
     let cam = m.robot.camera(&[q[0], q[1], q[2], q[3], q[4], 0.0]);
     let intr = m.robot.intrinsics(640, 480);
-    let ob = memory::Obs {
-        bbox: [20, 0, 215, 280], score: 0.7, ctr: new, yaw: 0.0, len: 0.055, wid: 0.025, hull: vec![], partial: true,
-        emb: vec![], dino: vec![], color: vec![0.0; 64], ray: (new, [0.0, 0.0, -1.0]), off_center: 0.8, crop_jpg: None, label: Some("eraser".into()),
-    };
     let (cov, ex) = (|_: f64, _: f64| None, |_: f64, _: f64| false);
-    let f = memory::Frame { t, cam, intr, joints: q, grip: 0.0, tcp: [0.2, 0.0, 0.1], jaw_axis: [0.0, 1.0, 0.0], moving: false, pose_ok: true, obs: vec![ob], covered: &cov, excluded: &ex };
-    let rep = m.observe(&f, &mut |_| None);
-    assert_eq!(rep.matched[0], Some(id), "labelled edge detection should re-find the moved eraser");
-    let o = m.objects.iter().find(|o| o.id == id).unwrap();
-    assert_eq!(o.state, memory::State::Seen);
-    assert!((o.pos[0] - new[0]).hypot(o.pos[1] - new[1]) < 1e-6, "pos = new place");
-    assert!(o.best_view.is_none(), "old view pose dropped");
+    let mut nb = None;
+    // 보는 자세에서 멈춘 채 키 사진 4 장: 위 가장자리에 걸쳐 긴 변 일부(55 mm), 짧은 변 온전(25 mm)
+    for k in 0..4 {
+        let ob = memory::Obs {
+            bbox: [20, 0, 215, 280], score: 0.7, ctr: new, yaw: 0.0, len: 0.055, wid: 0.025, hull: vec![], partial: true,
+            emb: vec![], dino: vec![], color: color.clone(), ray: (new, [0.0, 0.0, -1.0]), off_center: 0.8, crop_jpg: None, label: Some("eraser".into()),
+        };
+        let f = memory::Frame { t: t + k as f64 * 0.3, cam, intr, joints: q, grip: 0.0, tcp: [0.2, 0.0, 0.1], jaw_axis: [0.0, 1.0, 0.0], moving: false, pose_ok: true, obs: vec![ob], covered: &cov, excluded: &ex };
+        let a_moved = m.objects.iter().any(|o| o.id == id && o.state == memory::State::Moved);
+        let rep = m.observe(&f, &mut |_| None);
+        if a_moved {
+            assert_ne!(rep.matched[0], Some(id), "name alone must not re-identify (needs appearance)");
+        }
+        nb = rep.matched[0].or(nb);
+        if k == 0 {
+            // 비동기 사진 벡터 · 이름 투표(pipe 가 하는 것)
+            let b = nb.expect("edge candidate created");
+            m.apply_embedding(b, &[1.0, 0.0, 0.0, 0.0], &dino_b(&dino_a));
+            let ob = m.objects.iter_mut().find(|o| o.id == b).unwrap();
+            ob.name = "eraser".into();
+            ob.name_p = 1.0;
+        }
+        m.merge_pass(f.t);
+    }
+    let a = m.objects.iter().find(|o| o.id == id)?.clone();
+    Some((id, old, new, a, m.objects.len()))
+}
+
+#[test]
+fn edge_eraser_moves_only_when_appearance_matches() {
+    // 6 차 실팔 교훈: 이름만으로 옮겨짐 짝을 지으면 다른 흰 물체 자리로 튐. 개체 특징까지 맞아야 새 자리
+    let Some((_, _, new, a, _)) = edge_case(|d| d.to_vec()) else { return };
+    assert!((a.pos[0] - new[0]).hypot(a.pos[1] - new[1]) < 1e-6, "same appearance → new place, got {:?}", a.pos);
+    assert!(a.best_view.is_none(), "old view pose dropped");
+    assert!((a.size[0] - 0.066).abs() < 1e-9, "edge view keeps the remembered size");
+}
+
+#[test]
+fn similar_white_object_does_not_steal_moved_eraser() {
+    // 닮은 흰 물체(같은 이름 · 비슷한 PE · 크기)지만 개체 특징이 다름 → 지우개는 옛 자리 그대로(옮겨짐)
+    let Some((_, old, _, a, _)) = edge_case(|_| vec![1.0, 0.0, 0.0, 0.0]) else { return };
+    assert_eq!(a.state, memory::State::Moved);
+    assert!((a.pos[0] - old[0]).hypot(a.pos[1] - old[1]) < 1e-9, "eraser must stay at its old place, got {:?}", a.pos);
 }

@@ -43,6 +43,23 @@ struct PlanRes {
     object_end: [f64; 4],
 }
 
+const MAXPUSH: usize = 192;
+#[repr(C)]
+struct PushRes {
+    status: c_int,
+    detail: c_int,
+    reason: [c_char; 128],
+    nq: c_int,
+    /// path 의 점 수: 시작점 위 6 cm → 시작점(1 cm 마다) → 목표까지 1 cm 마다 → 목표 위 6 cm
+    npath: c_int,
+    path: [[f64; MAXQ]; MAXPUSH],
+    min_clearance: f64,
+    object_end: [f64; 4],
+    time_us: f64,
+}
+
+type SetPoints = unsafe extern "C" fn(*mut c_void, *const f32, c_int, f64) -> c_int;
+type Push = unsafe extern "C" fn(*mut c_void, c_int, *const f64, *const f64, *const f64, *mut PushRes) -> c_int;
 type Create = unsafe extern "C" fn(*const c_char, c_int, *mut c_char, c_int) -> *mut c_void;
 type Clear = unsafe extern "C" fn(*mut c_void);
 type AddBox = unsafe extern "C" fn(*mut c_void, *const c_char, *const f64, *const f64, *const f64) -> c_int;
@@ -53,6 +70,8 @@ struct Lib {
     clear: Clear,
     add_box: AddBox,
     plan: Plan,
+    set_points: SetPoints,
+    push: Push,
     p: *mut c_void,
 }
 
@@ -63,6 +82,10 @@ pub struct Req {
     pub cands: Vec<memory::geom::Grasp3>,
     pub place: [f64; 3],
     pub q: Option<[f64; 6]>,
+    /// 점 지도(로봇 기준 xyz): 상자로 없는 장애물(책상 위 2 mm 넘는 점, 5 mm 칸 높이 격자로). 비면 점 지도 없이
+    pub points: std::sync::Arc<Vec<[f32; 3]>>,
+    /// 밀기: 닫은 집게 끝(턱 끝 가운데) 시작 · 목표(로봇 기준). 있으면 잡기 계획 대신 pp_push
+    pub push: Option<([f64; 3], [f64; 3])>,
     pub reply: Sender<Value>,
 }
 
@@ -104,7 +127,7 @@ fn open(lib: &str, xml: &str) -> Result<Lib, String> {
     }
     // 책상 높이는 계획기에 알려 주고 좌표는 로봇 기준 그대로(자동 앞 기울임은 계획기 기본으로 켜짐)
     unsafe { set_desk(p, kin::DESK_Z) };
-    Ok(Lib { clear: sym(h, "pp_scene_clear")?, add_box: sym(h, "pp_scene_add_box")?, plan: sym(h, "pp_plan")?, p })
+    Ok(Lib { clear: sym(h, "pp_scene_clear")?, add_box: sym(h, "pp_scene_add_box")?, plan: sym(h, "pp_plan")?, set_points: sym(h, "pp_scene_set_points")?, push: sym(h, "pp_push")?, p })
 }
 
 fn quat_yaw(yaw: f64) -> [f64; 4] {
@@ -166,6 +189,14 @@ fn plan(l: &Lib, r: &Req) -> Value {
         idx.push(unsafe { (l.add_box)(l.p, n.as_ptr(), half.as_ptr(), pos.as_ptr(), q.as_ptr()) });
     }
     let Some(&obj) = idx.get(r.target) else { return json!({"error": "target not in scene"}) };
+    // 점 지도 장애물(경로 스윕 · 밀기 · 놓을 자리), PAM_TWIN_PMAP=1 일 때만: 지금 실시간 점 지도는 책상 위 수 mm 잡음 점이 많아
+    // 모든 후보가 '점 지도 충돌'(−20 ~ −28 mm)로 막힘. 대상 물체가 찍힌 자리는 계획기가 뺌. 빈 목록이면 지난 격자를 지움
+    let pc = std::env::var("PAM_TWIN_PMAP").is_ok_and(|v| v == "1");
+    let n_pts = if pc { r.points.len() } else { 0 };
+    let hm = unsafe { (l.set_points)(l.p, r.points.as_ptr() as *const f32, n_pts as c_int, 0.005) };
+    if let Some((s, g)) = r.push {
+        return push(l, obj, s, g, r, n_pts, hm);
+    }
     let cands: Vec<Cand> = r
         .cands
         .iter()
@@ -208,8 +239,23 @@ fn plan(l: &Lib, r: &Req) -> Value {
     if let Some(id) = r.objects.get(r.target).map(|o| o.0.trim_start_matches('O').parse::<u32>().unwrap_or(0)) {
         REACH.lock().unwrap().insert(id, (best >= 0, unreachable, reach_mm));
     }
-    json!({"best": best, "summary": summary, "unreachable": unreachable, "reach_mm": reach_mm.round(), "candidates": res, "frame": "robot base (desk z = -0.015, set in the planner)",
+    json!({"best": best, "summary": summary, "pointmap": {"points": n_pts, "ok": hm == 0}, "unreachable": unreachable, "reach_mm": reach_mm.round(), "candidates": res, "frame": "robot base (desk z = -0.015, set in the planner)",
         "waypoint_names": ["start", "above", "lower", "close", "lift", "carry", "place", "retreat"]})
+}
+
+/// 밀기 경로(pp_push): 닫은 집게 끝을 수평 직선으로. 관절 경로(rad, 집게 포함) · 판정 · 밀린 뒤 물체 자세
+fn push(l: &Lib, obj: c_int, s: [f64; 3], g: [f64; 3], r: &Req, n_pts: usize, hm: c_int) -> Value {
+    let mut o: Box<PushRes> = Box::new(unsafe { std::mem::zeroed() });
+    let st = unsafe { (l.push)(l.p, obj, s.as_ptr(), g.as_ptr(), r.q.as_ref().map_or(std::ptr::null(), |q| q.as_ptr()), &mut *o) };
+    let names = ["ok", "ik_fail", "collision", "tracking", "bad_input", "unreachable"];
+    let nq = (o.nq.max(0) as usize).min(MAXQ);
+    let np = (o.npath.max(0) as usize).min(MAXPUSH);
+    let status = names.get(st as usize).copied().unwrap_or("?");
+    json!({"ok": st == 0, "status": status, "detail": o.detail, "reason": unsafe { CStr::from_ptr(o.reason.as_ptr()) }.to_string_lossy(),
+        "path": o.path[..np].iter().map(|w| w[..nq].to_vec()).collect::<Vec<_>>(), "min_clearance": o.min_clearance,
+        "object_end": if o.object_end.iter().all(|x| x.is_finite()) { json!(o.object_end) } else { Value::Null }, "time_us": o.time_us,
+        "start": s, "goal": g, "pointmap": {"points": n_pts, "ok": hm == 0},
+        "frame": "robot base; path = above start (6 cm, 1 cm steps) → start → goal (1 cm) → above goal (6 cm), gripper closed"})
 }
 
 /// 프로세스에 하나(계획기는 한 스레드): `pam run` 이 처음에 띄움

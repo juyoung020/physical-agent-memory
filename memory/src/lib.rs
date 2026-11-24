@@ -376,11 +376,33 @@ pub struct Memory {
     ev_last: std::collections::HashMap<(u32, &'static str), f64>,
     last_grip: f64,
     prev_grip: f64,
+    /// 가장자리 관측으로 만든 후보 물체(크기가 보인 만큼만이라 합치기 크기 판정이 다름). 저장하지 않음
+    edge_born: std::collections::HashSet<u32>,
+}
+
+/// 일부만 보인 관측(화면 가장자리)의 보인 크기가 기억 크기와 맞나: 보인 변 하나가 기억 변 하나와 맞고(±25 % + 5 mm),
+/// 다른 변은 남은 기억 변보다 크지 않음(가려진 쪽은 짧게 보임)
+pub fn partial_size_ok(mem: &[f64; 3], len: f64, wid: f64) -> bool {
+    let fit = |a: f64, b: f64| (a - b).abs() <= 0.25 * a.max(b) + 0.005;
+    let le = |a: f64, b: f64| a <= 1.25 * b + 0.005;
+    (fit(len, mem[0]) && le(wid, mem[1])) || (fit(wid, mem[1]) && le(len, mem[0])) || (fit(len, mem[1]) && le(wid, mem[0])) || (fit(wid, mem[0]) && le(len, mem[1]))
 }
 
 impl Memory {
+    /// 옮겨진(또는 30 초 넘게 못 본) 굳은 물체 o 의 이름(확신 ≥ 0.5)이 이 관측의 글 검출 이름과 같고 크기가 맞는가.
+    /// 짝을 정하지는 않음: 새 잠정 물체(후보)를 만들 근거만 — 확정은 사진 벡터(PE · DINOv3)가 온 뒤 merge_pass 에서
+    fn name_candidate(&self, o: &Object, ob: &Obs) -> bool {
+        let may_move = o.state == State::Moved || self.now - o.last_seen > 30.0;
+        let size = if ob.partial {
+            partial_size_ok(&o.size, ob.len, ob.wid)
+        } else {
+            (o.size[0] - ob.len).abs() < 0.35 * o.size[0].max(ob.len) + 0.01 && (o.size[1] - ob.wid).abs() < 0.35 * o.size[1].max(ob.wid) + 0.01
+        };
+        may_move && o.confirmed && o.name_p >= 0.5 && ob.label.as_deref().is_some_and(|l| query::same_word(l, &o.name)) && size
+    }
+
     pub fn new(robot: kin::Robot, p: Params) -> Memory {
-        Memory { p, objects: vec![], next_id: 1, events: vec![], dirty: false, robot, now: 0.0, ev_last: Default::default(), last_grip: 0.0, prev_grip: 0.0 }
+        Memory { p, objects: vec![], next_id: 1, events: vec![], dirty: false, robot, now: 0.0, ev_last: Default::default(), last_grip: 0.0, prev_grip: 0.0, edge_born: Default::default() }
     }
 
     fn ev(&mut self, t: f64, i: usize, ev: &'static str, note: Option<String>) {
@@ -406,23 +428,10 @@ impl Memory {
         };
         let near = self.p.near_m.max(0.4 * o.size[0].min(0.15));
         let may_move = o.state == State::Moved || self.now - o.last_seen > 30.0;
-        // 이름으로 다시 찾기: 글로 찾은 검출 이름이 옮겨진(또는 30 초 넘게 못 본) 굳은 물체의 이름(확신 ≥ 0.5)과 같고 크기가 맞으면
-        // 그 물체의 새 자리(35 cm 안, 가까울수록 우선). 일부만 보인 관측(화면 가장자리)은 보인 크기가 기억 크기보다 크지 않으면 맞음.
-        // 실시간 관측은 사진 벡터가 비동기라 비어 있고, 가장자리에 걸친 관측은 새 물체도 만들지 않아 이 길이 없으면 옮겨진 물체를 영영 못 찾음
-        let name_hit = may_move && o.confirmed && o.name_p >= 0.5 && ob.label.as_deref().is_some_and(|l| query::same_word(l, &o.name)) && d < 0.35 && {
-            if ob.partial {
-                ob.len <= 1.35 * o.size[0] + 0.01 && ob.wid <= 1.35 * o.size[1] + 0.01
-            } else {
-                size_ok
-            }
-        };
         // 사진 벡터 없는 관측(벡터는 따로 비동기로 계산): 같은 자리 · 색 · 크기로만
         if ob.emb.is_empty() {
             if d < near && col > 0.3 && size_ok {
                 return Some((2.0 + 0.5 * col - (d / near) as f32, false));
-            }
-            if name_hit {
-                return Some((1.0 + 0.5 * col - d as f32, true));
             }
             return None;
         }
@@ -439,9 +448,6 @@ impl Memory {
         if may_move && looks && col >= 0.5 && size_ok && o.confirmed && !ob.partial {
             let s = look + 0.5 * col - (d as f32).min(0.5);
             return Some((s, true));
-        }
-        if name_hit {
-            return Some((1.0 + 0.5 * col - d as f32, true));
         }
         None
     }
@@ -475,7 +481,12 @@ impl Memory {
         }
         // 2) 짝 없는 관측 → 새 물체(잠정)
         for (j, ob) in f.obs.iter().enumerate() {
-            if rep.matched[j].is_some() || ob.partial || f.hold() {
+            if rep.matched[j].is_some() || f.hold() {
+                continue;
+            }
+            // 가장자리에 걸친 관측은 보통 새 물체로 만들지 않음(조각). 글 검출 이름 · 크기가 옮겨진 물체와 맞을 때만 후보로 만듦
+            let edge = ob.partial;
+            if edge && !self.objects.iter().any(|o| self.name_candidate(o, ob)) {
                 continue;
             }
             // 이미 있는 물체 발자국(돌린 직사각형 + 1 cm) 안이면 같은 물체의 다른 모습 · 조각으로 보고 새로 만들지 않음
@@ -524,9 +535,12 @@ impl Memory {
             };
             o.visits.push(Visit { t0: t, t1: t, x: ob.ctr[0], y: ob.ctr[1], yaw: ob.yaw, n: 1 });
             o.n_obs = 1;
-            o.best_view = Some((f.joints, ob.off_center));
+            o.best_view = (!edge).then_some((f.joints, ob.off_center));
             o.rays.push(ob.ray);
             self.objects.push(o);
+            if edge {
+                self.edge_born.insert(id);
+            }
             used_o.push(true);
             rep.matched[j] = Some(id);
             rep.new_ids.push(id);
@@ -662,6 +676,10 @@ impl Memory {
         // 5) 잠정 물체 정리: 오래 안 보이면 지움(굳은 물체는 지우지 않음)
         let ttl = self.p.tentative_ttl_s;
         self.objects.retain(|o| o.confirmed || t - o.last_seen < ttl);
+        if !self.edge_born.is_empty() {
+            let live: std::collections::HashSet<u32> = self.objects.iter().map(|o| o.id).collect();
+            self.edge_born.retain(|id| live.contains(id));
+        }
         rep
     }
 
@@ -801,6 +819,29 @@ impl Memory {
         }
     }
 
+    /// 옮겨진 물체 A 가 나중에 처음 보인 B 자리로 갔나(합치기): 맞으면 개체 특징(DINOv3) 닮음(없으면 1)
+    /// - 한 번도 함께 보인 적 없음(A 를 마지막으로 본 뒤 B 가 처음 보임), 생김새 PE ≥ reid_cos, 크기 맞음
+    /// - 이름이 둘 다 확실한데 다르면 다른 물체. 10 cm 넘는 이동은 개체 특징이 꼭 있어야 함(비동기라 오기 전엔 보류)
+    /// - 가장자리 후보(edge_born): 굳지 않아도(보는 자세에서 멈춰 있으면 시점이 하나) 3 번 넘게 보였고 이름이 같고,
+    ///   보인 변이 기억 변과 맞고, 개체 특징 ≥ 0.6. 색은 보지 않음(어두운 방 · 일부만 보인 자르기에서 색 분포가 크게 달라짐)
+    fn moved_here(&self, oa: &Object, ob: &Object) -> Option<f32> {
+        let d = ((oa.pos[0] - ob.pos[0]).powi(2) + (oa.pos[1] - ob.pos[1]).powi(2)).sqrt();
+        let size_ok = (oa.size[0] - ob.size[0]).abs() < 0.35 * oa.size[0].max(ob.size[0]) + 0.01
+            && (oa.size[1] - ob.size[1]).abs() < 0.35 * oa.size[1].max(ob.size[1]) + 0.01;
+        let col = hist_sim(&oa.color, &ob.color);
+        let dn = oa.dino_sim(&ob.dino);
+        let named = |o: &Object| o.name_p >= 0.5 && !o.name.is_empty();
+        let names_ok = !(named(oa) && named(ob)) || query::same_word(&oa.name, &ob.name);
+        let edge = self.edge_born.contains(&ob.id);
+        let ok = if edge {
+            oa.confirmed && ob.n_obs >= 3 && named(oa) && named(ob) && names_ok && partial_size_ok(&oa.size, ob.size[0], ob.size[1]) && dn.is_some_and(|x| x >= 0.6)
+        } else {
+            let dn_ok = if d > 0.10 { dn.is_some_and(|x| x >= 0.55) } else { dn.is_none_or(|x| x >= 0.55) };
+            oa.confirmed && ob.confirmed && dn_ok && col >= 0.5 && size_ok && names_ok
+        };
+        (ok && ob.first_seen > oa.last_seen && cos(&oa.emb, &ob.emb) >= self.p.reid_cos).then(|| dn.unwrap_or(1.0))
+    }
+
     /// 중복 합치기(주기적으로): 같은 물체가 두 번호로 남은 것을 오래된 번호 하나로.
     /// - 같은 자리(짧은 변 절반 + 1 cm 안) · 생김새 코사인 ≥ local_cos + 0.1
     /// - 옮겨짐 물체 A 와 그 뒤 새로 생긴 B: 생김새 ≥ reid_cos · 크기 맞음 → B 가 A 의 새 자리(옛 자리는 A 의 방문 기록에만)
@@ -823,12 +864,14 @@ impl Memory {
                     let d = ((oa.pos[0] - ob.pos[0]).powi(2) + (oa.pos[1] - ob.pos[1]).powi(2)).sqrt();
                     let size_ok = (oa.size[0] - ob.size[0]).abs() < 0.35 * oa.size[0].max(ob.size[0]) + 0.01
                         && (oa.size[1] - ob.size[1]).abs() < 0.35 * oa.size[1].max(ob.size[1]) + 0.01;
-                    let same_place = d < 0.5 * oa.size[1].max(ob.size[1]) + 0.015 && cos(&oa.emb, &ob.emb) >= 0.74 && size_ok;
-                    // 한 번도 함께 보인 적 없음(A 를 마지막으로 본 뒤에 B 가 처음 보임) + 생김새 · 색 · 크기 같음 → A 가 B 자리로 옮겨진 것
-                    let col = hist_sim(&oa.color, &ob.color);
-                    let dn = oa.dino_sim(&ob.dino);
-                    let moved_here = oa.confirmed && ob.confirmed && ob.first_seen > oa.last_seen && cos(&oa.emb, &ob.emb) >= self.p.reid_cos
-                        && dn.is_none_or(|d| d >= 0.55) && col >= 0.5 && size_ok;
+                    let same_place = d < 0.5 * oa.size[1].max(ob.size[1]) + 0.015 && cos(&oa.emb, &ob.emb) >= 0.74 && size_ok && !self.edge_born.contains(&ob.id);
+                    let mut moved_here = self.moved_here(oa, ob).is_some();
+                    // 가장자리 후보는 맞는 옮겨진 물체가 둘 이상이면(개체 특징 차 0.05 안) 정하지 않음(다음 장면 · 다음 벡터까지 보류)
+                    if moved_here && self.edge_born.contains(&ob.id) {
+                        let mine = self.moved_here(oa, ob).unwrap_or(0.0);
+                        let rival = (0..self.objects.len()).filter(|&k| k != a && k != b).filter_map(|k| self.moved_here(&self.objects[k], ob)).fold(f32::MIN, f32::max);
+                        moved_here = mine >= rival + 0.05;
+                    }
                     if same_place || moved_here {
                         pair = Some((a, b, moved_here && !same_place));
                         break 'outer;
@@ -837,18 +880,23 @@ impl Memory {
             }
             let Some((a, b, moved)) = pair else { break };
             let ob = self.objects.remove(b);
+            let edge = self.edge_born.remove(&ob.id);
             let a = if b < a { a - 1 } else { a };
             let oa = &mut self.objects[a];
             if ob.last_seen >= oa.last_seen {
                 oa.pos = ob.pos;
                 oa.yaw = ob.yaw;
-                oa.size = ob.size;
+                // 가장자리 후보의 크기는 보인 만큼이라 기억 크기를 둠
+                if !edge {
+                    oa.size = ob.size;
+                }
                 oa.state = ob.state;
                 oa.last_seen = ob.last_seen;
                 oa.last_pose = ob.last_pose;
                 oa.misses = ob.misses;
                 oa.conf = oa.conf.max(ob.conf);
-                oa.best_view = ob.best_view.or(oa.best_view);
+                // 옮겨진 자리면 옛 자리의 보는 자세는 버림(view_pose 가 새 자리로 IK)
+                oa.best_view = if moved { ob.best_view } else { ob.best_view.or(oa.best_view) };
                 oa.rays = ob.rays.clone();
             }
             oa.n_obs += ob.n_obs;

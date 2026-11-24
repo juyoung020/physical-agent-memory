@@ -171,6 +171,8 @@ pub struct App {
     /// 점 지도 PLY 판: (점 지도 판, 점 수), 물체별 (판, 점 수)
     pub pts: viewer::Pts,
     pub pts_written: Option<Instant>,
+    /// 물리 계획기 점 지도 장애물(점 지도 파일을 쓸 때마다 10 s 간격으로 새로)
+    pub plan_pts: Arc<Vec<[f32; 3]>>,
     /// 실시간 기억 게이트(pipe::Perception::gate + 지금 장면의 frame_synced · moving)
     pub gate: Value,
     pub scene_written: Option<Instant>,
@@ -307,6 +309,13 @@ fn load_models(a: &Args) -> (pipe::Perception, Option<Arc<vision::text::TextEnc>
 /// 물리 계획 한 번(/api/twin/plan · 에이전트 twin hook 이 함께 씀): 장면 = 책상 위 굳은 물체 상자, 후보 = 기억 grasps3 상위 3,
 /// to = 놓을 자리(x, y[, z], 없으면 제자리)
 fn twin_plan(app: &Arc<Mutex<App>>, id: u32, to: &[f64]) -> Value {
+    twin_req(app, id, to, None)
+}
+/// 밀기 계획(pp_push): 닫은 집게 끝 start → goal(로봇 기준), 장면은 twin_plan 과 같음
+fn twin_push(app: &Arc<Mutex<App>>, id: u32, start: [f64; 3], goal: [f64; 3]) -> Value {
+    twin_req(app, id, &[], Some((start, goal)))
+}
+fn twin_req(app: &Arc<Mutex<App>>, id: u32, to: &[f64], push: Option<([f64; 3], [f64; 3])>) -> Value {
     let Some(tw) = twin::TWIN.get() else { return json!({"error": "planner not started"}) };
     let (tx, rx) = std::sync::mpsc::channel();
     {
@@ -326,7 +335,7 @@ fn twin_plan(app: &Arc<Mutex<App>>, id: u32, to: &[f64]) -> Value {
         let place = [to.first().copied().unwrap_or(o.pos[0]), to.get(1).copied().unwrap_or(o.pos[1]), to.get(2).copied().unwrap_or(o.pos[2])];
         let objects = objs.iter().map(|o| (format!("O{}", o.id), [o.size[0] / 2.0, o.size[1] / 2.0, o.size[2].max(0.004) / 2.0], o.pos, o.yaw)).collect();
         let q = g.last.as_ref().map(|l| kin::rec_to_rad(&l.state));
-        tw.request(twin::Req { objects, target, cands: o.grasps3.iter().take(3).cloned().collect(), place, q, reply: tx });
+        tw.request(twin::Req { objects, target, cands: o.grasps3.iter().take(3).cloned().collect(), place, q, points: g.plan_pts.clone(), push, reply: tx });
     }
     // 2 s 안에 답이 없으면 오류(계획기가 멈췄으면 다음 요청 때 새 계획기로 바뀜)
     rx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| json!({"error": "planner timeout (2 s)", "candidates": []}))
@@ -597,7 +606,10 @@ fn run(a: Args, sh: Arc<Shared>) {
     let n = memory::store::load(&mut mem, &a.mem).unwrap_or_else(|e| panic!("{e}"));
     eprintln!("memory {}: 물체 {n} 개를 읽음, 다음 번호 {}", a.mem.display(), mem.next_id);
     let have: HashSet<u32> = mem.objects.iter().map(|o| o.id).filter(|id| a.mem.join(format!("crops/O{id}.jpg")).exists()).collect();
-    let app = Arc::new(Mutex::new(App { mem, grasp: vec![], grasp_t: 0.0, dir: a.mem.clone(), objects_cache: Value::Null, cache_t: 0.0, last: None, stats: Stats::default(), crops: vec![], arm_hist: Default::default(), skill: None, view_sig: 0, pts: Default::default(), pts_written: None, scene_written: None, gate: Value::Null }));
+    let app = Arc::new(Mutex::new(App { mem, grasp: vec![], grasp_t: 0.0, dir: a.mem.clone(), objects_cache: Value::Null, cache_t: 0.0, last: None, stats: Stats::default(), crops: vec![], arm_hist: Default::default(), skill: None, view_sig: 0, pts: Default::default(), pts_written: None, scene_written: None, gate: Value::Null, plan_pts: Default::default() }));
+    if np > 0 {
+        app.lock().unwrap().plan_pts = Arc::new(per.pmap.xyz_f32());
+    }
     {
         let mut g = app.lock().unwrap();
         let t = source::now();
@@ -638,6 +650,10 @@ fn run(a: Args, sh: Arc<Shared>) {
                     arm::rad_to_ticks(&kin::rec_to_rad(&s))
                 }),
                 Box::new(move |i: u32, to: Option<[f64; 2]>| twin_plan(&ap3, i, &to.map(|p| p.to_vec()).unwrap_or_default())),
+                {
+                    let ap = app.clone();
+                    Box::new(move |i: u32, s: [f64; 3], g: [f64; 3]| twin_push(&ap, i, s, g))
+                },
                 {
                     let l3 = live.clone();
                     Box::new(move || l3.as_ref().and_then(|l| l.frame.lock().unwrap().as_ref().map(|f| f.1.to_vec())))
@@ -998,6 +1014,7 @@ fn write_points(per: &mut pipe::Perception, app: &mut App) {
         Err(e) => eprintln!("scene chunk: {e}"),
     }
     if app.scene_written.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+        app.plan_pts = Arc::new(per.pmap.xyz_f32());
         if w(&dir.join("scene_points.ply"), &per.pmap.ply()).is_ok() {
             app.scene_written = Some(Instant::now());
         }
@@ -1436,12 +1453,26 @@ fn server_handler(
                 let pos = move |i: u32| ap2.try_lock().ok().and_then(|g| g.mem.objects.iter().find(|o| o.id == i).map(|o| o.pos));
                 let ap3 = app.clone();
                 let shape = move |i: u32| ap3.try_lock().ok().and_then(|g| g.mem.objects.iter().find(|o| o.id == i).map(|o| (o.size, o.yaw)));
-                let ctx = arm::Ctx { plan: &plan, ticks_now: ticks, photo: &nophoto, pos: &pos, age: &|_| Some(0.0), meta: Value::Null, fk: &fk, ik: &ik, shape: &shape };
+                let ap5 = app.clone();
+                let push = move |i: u32, s: [f64; 3], g: [f64; 3]| twin_push(&ap5, i, s, g);
+                let ctx = arm::Ctx { plan: &plan, push: &push, ticks_now: ticks, photo: &nophoto, pos: &pos, age: &|_| Some(0.0), meta: Value::Null, fk: &fk, ik: &ik, shape: &shape };
                 srv::Response::json(&arm::dry_run(&ctx, id, task, grip_stop))
             }
             "/api/arm/exec" => {
                 // 실물 실행 상태(마지막 실행 결과). 실행은 뷰어 Confirm(intents.jsonl requested)으로만 시작
                 srv::Response::json(&json!({"enabled": arm::enabled(), "last": arm::last()}))
+            }
+            "/api/twin/push" => {
+                // 밀기 계획(pam-physics pp_push 그대로): ?id=<물체>&start=x,y,z&goal=x,y,z(닫은 집게 끝, 로봇 기준)
+                let id: u32 = req.arg("id").and_then(|x| x.trim_start_matches('O').parse().ok()).unwrap_or(0);
+                let p3 = |k: &str| -> Option<[f64; 3]> {
+                    let v: Vec<f64> = req.arg(k)?.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                    (v.len() == 3).then(|| [v[0], v[1], v[2]])
+                };
+                match (p3("start"), p3("goal")) {
+                    (Some(s), Some(g)) => srv::Response::json(&twin_push(&app, id, s, g)),
+                    _ => srv::Response::json(&json!({"error": "start=x,y,z and goal=x,y,z required"})),
+                }
             }
             "/api/twin/plan" => {
                 // 물리 계획(pam-physics pp_plan 을 그대로): ?id=<물체>&to=x,y[,z](놓을 자리, 없으면 제자리). 장면 = 굳은 물체 상자

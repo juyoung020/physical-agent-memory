@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- Push planning through the physics planner (`pp_push`, `/api/twin/push`): the arm's push follows the planner's collision-checked joint path and falls back to tilted IK only when the vertical push is unreachable; point-map obstacles are opt-in (`PAM_TWIN_PMAP=1`).
 - `/api/state` reports `live_gate` (frame sync, arm motion, memory pose gate and the last keyframe's detections, matches and new objects); `PAM_TRACE=<file>` logs every keyframe detection and why memory kept or dropped it.
 - `pam mapeval livebuild` replays a live recording through the map path to tune the depth and pose thresholds; `pam mapeval trials` reads real-arm grasp records.
 - `bench/` (`pam-bench`): memory ablation on the recorded arm data (no memory vs PAM vs PAM without persistence, LLM agent cost), protocol and results in `bench/README.md`.
@@ -67,7 +68,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **Breaking:** ObjectSAM segmentation, the SigLIP2 viewer text encoder, Depth Anything V2 depth and the ONNX Runtime dependency; `--seg`, `--conf` and `pam depthcmp` are gone and `--ep` / `--threads` are ignored.
 
 ### Fixed
-- A moved object seen only at the screen edge (labelled by SAM 3, size matching) is found again at its new place, and its old view pose is dropped; before, the live path ignored it and the arm kept looking at the old spot.
+- A moved object seen only at the screen edge becomes a candidate and is moved to its new place only when name, visible sides and DINOv3 appearance all match (a similar white object no longer takes its place); its old view pose is dropped.
 - After a restart, an object that was held at shutdown keeps its last place as a query candidate, and habitual places fade relative to the object's own last sighting, so a reloaded memory ranks the same as before.
 - Queries say when a name is not in memory (`name_known: false`) instead of offering look-alikes first.
 - The viewer hides the arm and the camera frustum until it has the arm pose, reconnects by itself, and no longer draws the mobile-robot placeholder.

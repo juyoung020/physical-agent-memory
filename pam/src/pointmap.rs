@@ -865,6 +865,10 @@ impl HeightMap {
     pub fn ply(&self) -> Vec<u8> {
         ply_n(&self.export_all())
     }
+    /// 보이는 점의 xyz(로봇 기준): 물리 계획기 점 지도 장애물(twin)
+    pub fn xyz_f32(&self) -> Vec<[f32; 3]> {
+        self.export_all().into_iter().map(|p| p.0).collect()
+    }
 }
 
 /// PLY(x y z nx ny nz red green blue, 이진)

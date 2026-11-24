@@ -156,6 +156,8 @@ impl Bus for Dry {
 /// 실행에 넘기는 것: 계획 함수(id, 놓을 자리 → /api/twin/plan 과 같은 JSON), 지금 관절 틱
 pub struct Ctx<'a> {
     pub plan: &'a dyn Fn(u32, Option<[f64; 2]>) -> Value,
+    /// 밀기 계획(pp_push): 물체, 닫은 집게 끝 시작 · 목표(로봇 기준) → {ok, status, reason, path(rad), object_end, …}
+    pub push: &'a dyn Fn(u32, [f64; 3], [f64; 3]) -> Value,
     pub ticks_now: [f64; 6],
     /// 기록용: 지금 손목 사진(JPEG), 기억 속 물체 자리, 명령 · 에이전트 답 · 계획 번호
     pub photo: &'a dyn Fn() -> Option<Vec<u8>>,
@@ -442,85 +444,105 @@ fn run_push(bus: &mut dyn Bus, ctx: &Ctx, id: u32, from: [f64; 2], to: [f64; 2],
     let rest = ctx.ticks_now;
     let mut stage = "plan";
     let r: Result<Value, String> = (|| {
-        // 계획기 검사: 계획기에 밀기 경로 API 가 아직 없어(physics 요청) 그 물체까지 팔이 닿는지만 봄 — 모든 후보가 '닿지 않음'이면 거절.
-        // 밀기 경로 자체는 아래 IK(1 cm 마다) + 내려가기 · 밀기 중 접촉 정지로 지킴
-        let pl = (ctx.plan)(id, None);
-        if let Some(e) = pl["error"].as_str() {
-            if !e.contains("no grasp candidates") {
-                return Err(format!("planner: {e}"));
-            }
-        } else if pl["unreachable"] == true {
-            return Err(format!("no collision-free plan: {} (unreachable)", pl["summary"]));
-        }
         let (size, yaw) = (ctx.shape)(id).ok_or("object not in memory")?;
         let n = (dir[0].hypot(dir[1])).max(1e-9);
         let d = [dir[0] / n, dir[1] / n];
         // 밀 방향으로 잰 물체 반폭
         let a = d[1].atan2(d[0]) - yaw;
         let half = 0.5 * (size[0] * a.cos().abs() + size[1] * a.sin().abs());
-        let z = kin::DESK_Z + 0.015;
-        let start = [from[0] - d[0] * (half + 0.02), from[1] - d[1] * (half + 0.02), z];
-        let end = [to[0] - d[0] * half, to[1] - d[1] * half, z];
-        // 접근 축: 수직 아래가 안 풀리면 로봇에서 먼 쪽으로 15 · 30 · 45° 기울임(계획기 자동 기울임과 같은 생각)
-        let out = { let r = (start[0].hypot(start[1])).max(1e-6); [start[0] / r, start[1] / r] };
-        let tilts: Vec<[f64; 3]> = [0.0f64, 15.0, 30.0, 45.0].iter().map(|deg| { let t = deg.to_radians(); [out[0] * t.sin(), out[1] * t.sin(), -t.cos()] }).collect();
-        let solve = |p: [f64; 3], seed: [f64; 5]| -> Option<([f64; 5], [f64; 3])> { tilts.iter().find_map(|ax| (ctx.ik)(p, *ax, seed).map(|q| (q, *ax))) };
-        let (_, down) = solve([start[0], start[1], z + 0.08], seed_q(&rest)).ok_or("push: no IK above the start (any tilt ≤ 45°)")?;
-        let seed = seed_q(&rest);
-        let to_ticks = |q: [f64; 5]| -> [f64; 6] { rad_to_ticks(&[q[0], q[1], q[2], q[3], q[4], -0.17453]) };
-        let above = (ctx.ik)([start[0], start[1], z + 0.08], down, seed).ok_or("push: no IK above the start")?;
-        let at = (ctx.ik)(start, down, above).ok_or("push: no IK at the start")?;
-        // 직선 경로(1 cm 간격, 앞 해를 다음 시작으로)
-        let len = ((end[0] - start[0]).powi(2) + (end[1] - start[1]).powi(2)).sqrt();
-        let steps = ((len / 0.01).ceil() as usize).max(1);
-        let mut path = vec![at];
-        for k in 1..=steps {
-            let u = k as f64 / steps as f64;
-            let p = [start[0] + (end[0] - start[0]) * u, start[1] + (end[1] - start[1]) * u, z];
-            path.push((ctx.ik)(p, down, *path.last().unwrap()).ok_or_else(|| format!("push: no IK along the line at {:.0} %", u * 100.0))?);
+        let to_ticks = |q: &[f64]| -> [f64; 6] { rad_to_ticks(&[q[0], q[1], q[2], q[3], q[4], -0.17453]) };
+        // 계획기 밀기(pp_push): 닫은 집게 끝(턱 끝 가운데)을 물체 뒤 1.2 cm 에서 (to − from) 만큼 수평으로.
+        // 높이 = 물체 높이의 0.6 배(4–15 mm). 팔 · 집게 ↔ 책상 · 다른 물체 · 점 지도, 밀리는 물체 ↔ 다른 물체 · 점 지도 충돌 검사
+        let zc = kin::DESK_Z + (0.6 * size[2]).clamp(0.004, 0.015);
+        let s = [from[0] - d[0] * (half + 0.012), from[1] - d[1] * (half + 0.012), zc];
+        let g = [s[0] + to[0] - from[0], s[1] + to[1] - from[1], zc];
+        let pp = (ctx.push)(id, s, g);
+        if let Some(e) = pp["error"].as_str() {
+            return Err(format!("planner: {e}"));
         }
-        let lift = (ctx.ik)([end[0], end[1], z + 0.08], down, *path.last().unwrap())
-            .or_else(|| solve([end[0], end[1], z + 0.08], *path.last().unwrap()).map(|r| r.0))
-            .ok_or("push: no IK above the end")?;
-        mark(ctx, "plan", json!({"memory_pos": (ctx.pos)(id), "push_from": from, "push_to": to, "dir": d, "half_m": half, "start": start, "end": end}));
+        // 위 자세 · 내려가기 · 밀기 · 올라가기(틱)
+        let (above, lower, pushv, lift): ([f64; 6], Vec<[f64; 6]>, Vec<[f64; 6]>, Vec<[f64; 6]>) = if pp["ok"] == true {
+            let path: Vec<[f64; 6]> = pp["path"]
+                .as_array()
+                .map(|a| a.iter().map(|w| to_ticks(&w.as_array().map(|x| x.iter().filter_map(|v| v.as_f64()).collect::<Vec<_>>()).unwrap_or_default())).collect())
+                .unwrap_or_default();
+            // 시작점 위 6 cm(0) → 시작점(6) → 목표(6 + 밀기 걸음) → 목표 위 6 cm(끝)
+            if path.len() < 14 {
+                return Err(format!("planner push path too short ({} points)", path.len()));
+            }
+            let k = path.len() - 6;
+            (path[0], path[1..7].to_vec(), path[7..k].to_vec(), path[k..].to_vec())
+        } else if pp["status"] == "collision" || pp["status"] == "bad_input" {
+            return Err(format!("no collision-free push: {}", pp["reason"]));
+        } else {
+            // 계획기는 집게를 수직 아래로만 봄: 닿지 않음 · IK 실패면 기울인 접근(15 · 30 · 45°, 로봇에서 먼 쪽)으로 집게 기준점 IK.
+            // 이 길은 계획기 충돌 검사가 없어 내려가기 · 밀기 중 접촉 정지로만 지킴
+            let z = kin::DESK_Z + 0.015;
+            let start = [from[0] - d[0] * (half + 0.02), from[1] - d[1] * (half + 0.02), z];
+            let end = [to[0] - d[0] * half, to[1] - d[1] * half, z];
+            let out = { let r = (start[0].hypot(start[1])).max(1e-6); [start[0] / r, start[1] / r] };
+            let tilts: Vec<[f64; 3]> = [0.0f64, 15.0, 30.0, 45.0].iter().map(|deg| { let t = deg.to_radians(); [out[0] * t.sin(), out[1] * t.sin(), -t.cos()] }).collect();
+            let solve = |p: [f64; 3], seed: [f64; 5]| -> Option<([f64; 5], [f64; 3])> { tilts.iter().find_map(|ax| (ctx.ik)(p, *ax, seed).map(|q| (q, *ax))) };
+            let seed = seed_q(&rest);
+            let (above, down) = solve([start[0], start[1], z + 0.08], seed).ok_or_else(|| format!("push: planner {} and no tilted IK above the start", pp["reason"]))?;
+            let at = (ctx.ik)(start, down, above).ok_or("push: no IK at the start")?;
+            let len = ((end[0] - start[0]).powi(2) + (end[1] - start[1]).powi(2)).sqrt();
+            let steps = ((len / 0.01).ceil() as usize).max(1);
+            let mut path = vec![at];
+            for k in 1..=steps {
+                let u = k as f64 / steps as f64;
+                let p = [start[0] + (end[0] - start[0]) * u, start[1] + (end[1] - start[1]) * u, z];
+                path.push((ctx.ik)(p, down, *path.last().unwrap()).ok_or_else(|| format!("push: no IK along the line at {:.0} %", u * 100.0))?);
+            }
+            let lq = (ctx.ik)([end[0], end[1], z + 0.08], down, *path.last().unwrap())
+                .or_else(|| solve([end[0], end[1], z + 0.08], *path.last().unwrap()).map(|r| r.0))
+                .ok_or("push: no IK above the end")?;
+            (to_ticks(&above), vec![to_ticks(&at)], path[1..].iter().map(|q| to_ticks(q)).collect(), vec![to_ticks(&lq)])
+        };
+        let via = if pp["ok"] == true { "planner" } else { "tilted-ik" };
+        mark(ctx, "plan", json!({"memory_pos": (ctx.pos)(id), "push_from": from, "push_to": to, "dir": d, "half_m": half, "start": s, "goal": g, "via": via,
+            "planner": {"status": pp["status"], "reason": pp["reason"], "min_clearance": pp["min_clearance"], "object_end": pp["object_end"], "pointmap": pp["pointmap"]}}));
         stage = "unfold";
         bus.send(json!({"cmd": "torque", "on": true}))?;
         // 집게 닫고(밀 때 손끝 모양 일정) 위 자세까지 관절 하나씩
         bus.move_wait(&[(5, GRIP_CLOSED)], SPEED)?;
-        let ab = to_ticks(above);
         for &j in &UNFOLD {
-            bus.move_wait(&[(j, ab[j])], SPEED)?;
+            bus.move_wait(&[(j, above[j])], SPEED)?;
         }
         // 내려가기: 시작점 전에 닿으면(막힘) 멈춤
         stage = "lower";
-        let (p, _, _) = bus.state()?;
-        let mut st = to_ticks(at);
-        st[5] = p[5];
-        if servo_path(bus, &p, &st, 40, true)? {
-            return Err("blocked while lowering to the push start (collision)".into());
+        for q in &lower {
+            let (p, _, _) = bus.state()?;
+            let mut t = *q;
+            t[5] = p[5];
+            if servo_path(bus, &p, &t, if lower.len() == 1 { 40 } else { 8 }, true)? {
+                return Err("blocked while lowering to the push start (collision)".into());
+            }
         }
         // 밀기: 1 cm 마다 서보, 부하 · 추종 오차가 크면 멈춤
         stage = "push";
         let mut pushed = 0usize;
         let mut stopped = false;
-        for (k, q) in path.iter().enumerate().skip(1) {
+        for (k, q) in pushv.iter().enumerate() {
             let (p, _, _) = bus.state()?;
-            let mut t = to_ticks(*q);
+            let mut t = *q;
             t[5] = p[5];
             if servo_path(bus, &p, &t, 6, true)? {
                 stopped = true;
                 break;
             }
-            pushed = k;
+            pushed = k + 1;
         }
         let (pe, _, _) = bus.state()?;
-        mark(ctx, "pushed", json!({"steps": pushed, "of": steps, "stopped_on_contact": stopped, "fk": (ctx.fk)(&pe)}));
+        mark(ctx, "pushed", json!({"steps": pushed, "of": pushv.len(), "stopped_on_contact": stopped, "fk": (ctx.fk)(&pe)}));
         // 올라가서 다시 보기
         stage = "relook";
-        let (p, _, _) = bus.state()?;
-        let mut lt = to_ticks(lift);
-        lt[5] = p[5];
-        servo_path(bus, &p, &lt, 40, false)?;
+        for q in &lift {
+            let (p, _, _) = bus.state()?;
+            let mut t = *q;
+            t[5] = p[5];
+            servo_path(bus, &p, &t, if lift.len() == 1 { 40 } else { 8 }, false)?;
+        }
         std::thread::sleep(Duration::from_millis(1500));
         let fin = (ctx.pos)(id);
         let age = (ctx.age)(id);
@@ -734,6 +756,7 @@ pub fn last() -> Value {
 /// 같은 계획 번호는 한 번만. `ticks_now` · `plan` 은 서버 쪽 함수
 pub fn start_watcher(
     intents: std::path::PathBuf, servo_addr: String, ticks_now: Box<dyn Fn() -> [f64; 6] + Send>, plan: Box<dyn Fn(u32, Option<[f64; 2]>) -> Value + Send>,
+    push: Box<dyn Fn(u32, [f64; 3], [f64; 3]) -> Value + Send>,
     photo: Box<dyn Fn() -> Option<Vec<u8>> + Send>, fk: Box<dyn Fn(&[f64; 6]) -> Value + Send>, pos: Box<dyn Fn(u32) -> Option<[f64; 3]> + Send>,
     age: Box<dyn Fn(u32) -> Option<f64> + Send>, ik: Box<dyn Fn([f64; 3], [f64; 3], [f64; 5]) -> Option<[f64; 5]> + Send>,
     shape: Box<dyn Fn(u32) -> Option<([f64; 3], f64)> + Send>,
@@ -769,7 +792,7 @@ pub fn start_watcher(
                 };
                 eprintln!("arm: 실행 {pid} O{id} {task:?}");
                 *LAST.lock().unwrap() = Some(json!({"plan_id": pid, "running": true, "t": now}));
-                let ctx = Ctx { plan: &*plan, ticks_now: ticks_now(), photo: &*photo, pos: &*pos, age: &*age, ik: &*ik, shape: &*shape, meta: json!({"intent": e, "command": e["title"]}), fk: &*fk };
+                let ctx = Ctx { plan: &*plan, push: &*push, ticks_now: ticks_now(), photo: &*photo, pos: &*pos, age: &*age, ik: &*ik, shape: &*shape, meta: json!({"intent": e, "command": e["title"]}), fk: &*fk };
                 let mut r = execute_task(&ctx, id, task, &servo_addr);
                 r["plan_id"] = json!(pid);
                 r["t"] = json!(crate::source::now());
