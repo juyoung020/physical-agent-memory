@@ -48,8 +48,23 @@ impl Sam3 {
         self.prompts = self.base.iter().chain(self.extra.iter()).cloned().collect();
         true
     }
-    /// RGB(호스트, 디코드 경로는 부르는 쪽이 고정) → 인스턴스(프롬프트 번호 포함)
+    /// 어두운 사진 밝히기: 밝기 평균이 `dark_mean` 아래면 감마로 평균을 `target_mean` 쯤으로(γ = ln(목표/255) / ln(평균/255)).
+    /// SAM 3 입력에만(마스크 좌표는 같음). 밝기 평균과 쓴 γ 를 돌려줌(γ = 1 이면 그대로)
+    pub fn brighten(rgb: &[u8], dark_mean: f64, target_mean: f64) -> (Option<Vec<u8>>, f64, f64) {
+        let mean = rgb.iter().step_by(7).map(|&x| x as f64).sum::<f64>() / (rgb.len() / 7).max(1) as f64;
+        if mean >= dark_mean || mean < 1.0 {
+            return (None, mean, 1.0);
+        }
+        let g = ((target_mean / 255.0).ln() / (mean / 255.0).ln()).clamp(0.3, 1.0);
+        let lut: Vec<u8> = (0..256).map(|v| (255.0 * (v as f64 / 255.0).powf(g)).round() as u8).collect();
+        (Some(rgb.iter().map(|&v| lut[v as usize]).collect()), mean, g)
+    }
+    /// RGB(호스트, 디코드 경로는 부르는 쪽이 고정) → 인스턴스(프롬프트 번호 포함).
+    /// PAM_SAM3_DARK(밝기 평균 문턱, 기본 0 = 끔) 아래로 어두우면 감마로 밝혀서 넣음 — 어두운 실팔 사진에서 검출 점수 이득이 없어 기본은 끔
     pub fn run(&mut self, rgb: &[u8], w: usize, h: usize) -> Result<Vec<(Det, usize)>, String> {
+        let dark: f64 = std::env::var("PAM_SAM3_DARK").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+        let (lit, _, _) = if dark > 0.0 { Self::brighten(rgb, dark, 110.0) } else { (None, 0.0, 1.0) };
+        let rgb: &[u8] = lit.as_deref().unwrap_or(rgb);
         let p: Vec<&str> = self.prompts.iter().map(|s| s.as_str()).collect();
         let lo = self.pthr.values().copied().fold(self.thr, f32::min);
         let v = self.m.segment(rgb, w, h, &p, lo, false)?;

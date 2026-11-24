@@ -473,9 +473,14 @@ impl Perception {
             mem.apply_embedding(r.id, &r.pe, &r.dino);
             if let (Some((n, p)), Some(o)) = (r.name, mem.objects.iter_mut().find(|o| o.id == r.id)) {
                 if p >= 0.1 {
-                    *o.name_votes.entry(n).or_insert(0.0) += p;
+                    // 이름의 전형 크기(vocab/sizes.txt)와 1.8 배 넘게 다르면 그 이름 투표는 0.3 배(작은 조각이 'eraser' 로 굳지 않게)
+                    let fit = memory::query::size_fit(&n, &o.size);
+                    *o.name_votes.entry(n).or_insert(0.0) += p * fit;
                     let tot: f32 = o.name_votes.values().sum();
-                    if let Some((bn, bv)) = o.name_votes.iter().max_by(|a, b| a.1.total_cmp(b.1)) {
+                    // 이름 = 투표 × 크기 맞음(이미 쌓인 투표도 크기가 안 맞으면 뒤로)
+                    let sz = o.size;
+                    let w = |n: &str, v: f32| v * memory::query::size_fit(n, &sz);
+                    if let Some((bn, bv)) = o.name_votes.iter().map(|(n, v)| (n, w(n, *v))).max_by(|a, b| a.1.total_cmp(&b.1)) {
                         o.name = bn.clone();
                         o.name_p = bv / tot.max(1e-6);
                     }
@@ -573,9 +578,12 @@ impl Perception {
                 let (Some(id), Some((k, _, _))) = (id, kept.get(j)) else { continue };
                 let Some(Some(n)) = self.det_labels.get(*k) else { continue };
                 if let Some(o) = mem.objects.iter_mut().find(|o| o.id == *id) {
-                    *o.name_votes.entry(n.clone()).or_insert(0.0) += 0.2;
+                    *o.name_votes.entry(n.clone()).or_insert(0.0) += 0.2 * memory::query::size_fit(n, &o.size);
                     let tot: f32 = o.name_votes.values().sum();
-                    if let Some((bn, bv)) = o.name_votes.iter().max_by(|a, b| a.1.total_cmp(b.1)) {
+                    // 이름 = 투표 × 크기 맞음(이미 쌓인 투표도 크기가 안 맞으면 뒤로)
+                    let sz = o.size;
+                    let w = |n: &str, v: f32| v * memory::query::size_fit(n, &sz);
+                    if let Some((bn, bv)) = o.name_votes.iter().map(|(n, v)| (n, w(n, *v))).max_by(|a, b| a.1.total_cmp(&b.1)) {
                         o.name = bn.clone();
                         o.name_p = bv / tot.max(1e-6);
                     }
