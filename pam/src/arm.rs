@@ -409,7 +409,8 @@ fn finish(bus: &mut dyn Bus, rest: &[f64; 6], r: Result<Value, String>, stage: &
     // 과열: 서보 서버가 이미 쉬는 자세로 접고 토크를 끔 — 여기서는 더 움직이지 않음(새 명령은 거부됨)
     let thermal = r.as_ref().err().is_some_and(|e| e.contains("thermal guard"));
     let mut back = vec![];
-    if !thermal {
+    // 계획 단계에서 멈췄으면 아직 아무것도 움직이지 않음 — 명령을 보내지 않음
+    if !thermal && !(stage == "plan" && !ok) {
         if !ok {
             let _ = bus.send(json!({"cmd": "stop"}));
             let _ = bus.send(json!({"cmd": "clear"}));
@@ -430,14 +431,27 @@ fn finish(bus: &mut dyn Bus, rest: &[f64; 6], r: Result<Value, String>, stage: &
 }
 
 
+fn seed_q(t: &[f64; 6]) -> [f64; 5] {
+    let q = kin::ticks_to_rad(t);
+    [q[0], q[1], q[2], q[3], q[4]]
+}
+
 /// 밀기(에이전트 push 의도): 집게를 닫고, 물체 뒤(from − dir × (반폭 + 2 cm), 책상 + 15 mm)에 내려가 to − dir × 반폭까지 직선으로 밂.
 /// 접촉 부하가 문턱(1.3 배)을 넘으면 거기서 멈춤. 끝나면 위로 올라가 1.5 s 다시 봐서 끝 자리가 목표 ±15 mm 인지 확인
 fn run_push(bus: &mut dyn Bus, ctx: &Ctx, id: u32, from: [f64; 2], to: [f64; 2], dir: [f64; 2]) -> Value {
     let rest = ctx.ticks_now;
     let mut stage = "plan";
     let r: Result<Value, String> = (|| {
-        // 계획기 충돌 검사(그 물체 잡기 접근이 통과하는지 — 같은 장면 · 같은 팔)
-        let _ = best(&(ctx.plan)(id, None))?;
+        // 계획기 검사: 계획기에 밀기 경로 API 가 아직 없어(physics 요청) 그 물체까지 팔이 닿는지만 봄 — 모든 후보가 '닿지 않음'이면 거절.
+        // 밀기 경로 자체는 아래 IK(1 cm 마다) + 내려가기 · 밀기 중 접촉 정지로 지킴
+        let pl = (ctx.plan)(id, None);
+        if let Some(e) = pl["error"].as_str() {
+            if !e.contains("no grasp candidates") {
+                return Err(format!("planner: {e}"));
+            }
+        } else if pl["unreachable"] == true {
+            return Err(format!("no collision-free plan: {} (unreachable)", pl["summary"]));
+        }
         let (size, yaw) = (ctx.shape)(id).ok_or("object not in memory")?;
         let n = (dir[0].hypot(dir[1])).max(1e-9);
         let d = [dir[0] / n, dir[1] / n];
@@ -447,11 +461,12 @@ fn run_push(bus: &mut dyn Bus, ctx: &Ctx, id: u32, from: [f64; 2], to: [f64; 2],
         let z = kin::DESK_Z + 0.015;
         let start = [from[0] - d[0] * (half + 0.02), from[1] - d[1] * (half + 0.02), z];
         let end = [to[0] - d[0] * half, to[1] - d[1] * half, z];
-        let down = [0.0, 0.0, -1.0];
-        let seed = {
-            let q = kin::ticks_to_rad(&rest);
-            [q[0], q[1], q[2], q[3], q[4]]
-        };
+        // 접근 축: 수직 아래가 안 풀리면 로봇에서 먼 쪽으로 15 · 30 · 45° 기울임(계획기 자동 기울임과 같은 생각)
+        let out = { let r = (start[0].hypot(start[1])).max(1e-6); [start[0] / r, start[1] / r] };
+        let tilts: Vec<[f64; 3]> = [0.0f64, 15.0, 30.0, 45.0].iter().map(|deg| { let t = deg.to_radians(); [out[0] * t.sin(), out[1] * t.sin(), -t.cos()] }).collect();
+        let solve = |p: [f64; 3], seed: [f64; 5]| -> Option<([f64; 5], [f64; 3])> { tilts.iter().find_map(|ax| (ctx.ik)(p, *ax, seed).map(|q| (q, *ax))) };
+        let (_, down) = solve([start[0], start[1], z + 0.08], seed_q(&rest)).ok_or("push: no IK above the start (any tilt ≤ 45°)")?;
+        let seed = seed_q(&rest);
         let to_ticks = |q: [f64; 5]| -> [f64; 6] { rad_to_ticks(&[q[0], q[1], q[2], q[3], q[4], -0.17453]) };
         let above = (ctx.ik)([start[0], start[1], z + 0.08], down, seed).ok_or("push: no IK above the start")?;
         let at = (ctx.ik)(start, down, above).ok_or("push: no IK at the start")?;
@@ -464,7 +479,9 @@ fn run_push(bus: &mut dyn Bus, ctx: &Ctx, id: u32, from: [f64; 2], to: [f64; 2],
             let p = [start[0] + (end[0] - start[0]) * u, start[1] + (end[1] - start[1]) * u, z];
             path.push((ctx.ik)(p, down, *path.last().unwrap()).ok_or_else(|| format!("push: no IK along the line at {:.0} %", u * 100.0))?);
         }
-        let lift = (ctx.ik)([end[0], end[1], z + 0.08], down, *path.last().unwrap()).ok_or("push: no IK above the end")?;
+        let lift = (ctx.ik)([end[0], end[1], z + 0.08], down, *path.last().unwrap())
+            .or_else(|| solve([end[0], end[1], z + 0.08], *path.last().unwrap()).map(|r| r.0))
+            .ok_or("push: no IK above the end")?;
         mark(ctx, "plan", json!({"memory_pos": (ctx.pos)(id), "push_from": from, "push_to": to, "dir": d, "half_m": half, "start": start, "end": end}));
         stage = "unfold";
         bus.send(json!({"cmd": "torque", "on": true}))?;
