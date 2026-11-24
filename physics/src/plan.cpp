@@ -829,6 +829,7 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
       double t = std::min(1.0, (s + 1) / (0.8 * nseg));
       for (int i = 0; i < g.nu; i++) c.w.ctrl[i] = wp[k][i] + (wp[k + 1][i] - wp[k][i]) * t;
       step(g, c.w, c.cap);
+      if (getenv("PP_DEBUG2") && c.w.cnt[C_NCON]) fprintf(stderr, "  roll %d s%d ncon %d g %d %d dist %.4f pos %.3f %.3f %.3f planez %.3f\n", pi, s, c.w.cnt[C_NCON], c.w.contact[0].geom[0], c.w.contact[0].geom[1], c.w.contact[0].dist, c.w.contact[0].pos[0], c.w.contact[0].pos[1], c.w.contact[0].pos[2], c.w.geom_xpos[2]);
     }
     for (int i = 0; i < 5; i++) r.track_error = std::max(r.track_error, std::fabs(c.w.qpos[i] - wp[k + 1][i]));
   }
@@ -1199,7 +1200,16 @@ extern "C" void pp_planner_set_tilts(pp_planner* p, const double* deg, int n) {
   p->tilts.assign(deg, deg + std::max(n, 0));
 }
 
-extern "C" void pp_planner_set_desk_z(pp_planner* p, double z) { p->arm.desk_z = z; }
+extern "C" void pp_planner_set_desk_z(pp_planner* p, double z) {
+  p->arm.desk_z = z;
+  // 롤아웃의 접촉도 같은 책상을 보게: world 몸체의 평면 geom 을 그 높이로 옮긴다
+  mjModel* m = p->arm.m;
+  for (int g = 0; g < m->ngeom; g++)
+    if (m->geom_bodyid[g] == 0 && m->geom_type[g] == mjGEOM_PLANE) {
+      m->geom_pos[3 * g + 2] = z;
+      m->geom_sameframe[g] = mjSAMEFRAME_NONE;
+    }
+}
 
 extern "C" int pp_scene_set_heightmap(pp_planner* p, const float* z, int nx, int ny, double x0, double y0, double cell) {
   HeightMap& h = p->hm;

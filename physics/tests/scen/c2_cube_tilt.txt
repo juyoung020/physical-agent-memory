@@ -1,0 +1,15 @@
+# C2: 기울어진 정육면체가 떨어져 구르다 멈춘다 (모서리 · 변 접촉). task_pick_cube.xml
+qpos 8 0.05
+qpos 9 0.9238795325112867
+qpos 10 0.2209424387323853
+qpos 11 0.3
+qpos 12 0.1
+qvel 6 0.3
+qvel 10 2.0
+forward
+dump
+dumpevery 10
+step 200
+dump
+step 800
+dump

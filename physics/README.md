@@ -5,7 +5,7 @@ A batch physics engine for the SO-101 digital twin: a hand-written C++/CUDA port
 - Model: compiled on the host by MuJoCo C (`mj_loadXML`, the same `~/skillarm/third_party/mujoco` as skillarm); the engine reads the `mjModel` arrays as they are (`src/host.cpp`).
 - Engine: one source (`src/engine*.h`) built at two precisions — the CPU reference (`CpuWorld`, FP64, bit-identical to MuJoCo) and the GPU batch (`Batch`, FP32, N steps in one kernel launch).
 - Supported: kinematics, CRB, RNE, joint damping/springs, position actuators (kp/kv/ctrlrange/forcerange), dof friction loss, joint limits, islands, Newton (dense Jacobian, pyramidal/elliptic cones), Euler and implicitfast.
-- Collision and contact (stage C2): in progress (`src/engine_collision.h`).
+- Collision and contact (stage C2, `src/engine_collision.h`): broad phase (SAP), body and geom filters, contact parameters, and the narrow phase for plane, sphere, capsule, cylinder and box pairs (`src/collide_prim.h`). On the CPU a dropped and a tumbling cube match MuJoCo bit for bit over 1000 steps (`tests/scen/c2_cube_rest.txt`, `c2_cube_tilt.txt`). Convex pairs (meshes, GJK/EPA) are in progress.
 
 ## Build
 
@@ -13,6 +13,8 @@ A batch physics engine for the SO-101 digital twin: a hand-written C++/CUDA port
 cmake -B ../target/physics -S . -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
 cmake --build ../target/physics -j
 ```
+
+The GPU target is `sm_120`; pass `-DCMAKE_CUDA_ARCHITECTURES=89` (or another value) for a different card.
 
 Floating-point order follows MuJoCo: no FMA contraction (`-fmad=false`), MuJoCo's AVX summation order, and on the GPU a port of glibc 2.35 `__sin_fma/__cos_fma` (`src/gsincos.h`, table `src/sincostab.h`, LGPL-2.1).
 

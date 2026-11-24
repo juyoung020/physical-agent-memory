@@ -4,7 +4,8 @@ SO-101 디지털 트윈용 배치 물리 엔진: MuJoCo 4.0.1 중 팔 · 책상 
 
 - 모델: 호스트에서 MuJoCo C(`mj_loadXML`, skillarm 과 같은 `~/skillarm/third_party/mujoco`)로 컴파일한 `mjModel` 배열을 그대로 읽는다.
 - 엔진: 같은 코드(`src/engine*.h`)를 두 정밀도로 쓴다. CPU 기준 구현(`CpuWorld`, FP64, MuJoCo 와 비트 단위로 같음), GPU 배치(`Batch`, FP32, 커널 한 번에 N 단계).
-- 충돌 · 접촉(C2)은 진행 중.
+- 충돌 · 접촉(C2, `src/engine_collision.h`): 넓은 단계(SAP), 몸체 · geom 거르기, 접촉 매개변수, 평면 · 구 · 캡슐 · 원기둥 · 상자 쌍의 좁은 단계(`src/collide_prim.h`). CPU 에서 떨어지는 · 구르는 정육면체가 MuJoCo 와 1000 단계 비트 단위로 같다(`tests/scen/c2_cube_rest.txt` · `c2_cube_tilt.txt`). 볼록 쌍(메시, GJK/EPA)은 진행 중.
+- GPU 대상은 `sm_120` 이고, 다른 카드는 `-DCMAKE_CUDA_ARCHITECTURES=89` 처럼 넘긴다.
 
 ## 잡기 계획기 (C ABI)
 

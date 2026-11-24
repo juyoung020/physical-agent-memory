@@ -1,0 +1,11 @@
+# C2: 정육면체가 책상 위 2 mm 에서 떨어져 멈춘다 (평면-상자 접촉 4 점). task_pick_cube.xml
+qpos 8 0.017
+forward
+dump
+step 1
+dump
+step 49
+dump
+dumpevery 10
+step 450
+dump
