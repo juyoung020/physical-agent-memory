@@ -43,6 +43,8 @@ struct PlanRes {
     object_end: [f64; 4],
 }
 
+/// physics/include/pamphys/plan.h PP_ABI_VERSION 과 같아야 함(구조체를 맞춘 판)
+const ABI: c_int = 6;
 const MAXPUSH: usize = 192;
 #[repr(C)]
 struct PushRes {
@@ -119,6 +121,15 @@ fn open(lib: &str, xml: &str) -> Result<Lib, String> {
     if h.is_null() {
         let e = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy().into_owned();
         return Err(format!("{lib}: {e}"));
+    }
+    // ABI 확인(physics plan.h PP_ABI_VERSION · pp_sizeof): 구조체 크기가 다르면 계획기를 쓰지 않음(어긋난 채 쓰면 메모리가 깨짐)
+    let ver: unsafe extern "C" fn() -> c_int = sym(h, "pp_abi_version").map_err(|_| format!("{lib}: old planner without pp_abi_version (needs ABI {ABI})"))?;
+    let size: unsafe extern "C" fn(c_int) -> std::ffi::c_ulong = sym(h, "pp_sizeof").map_err(|_| format!("{lib}: old planner without pp_sizeof"))?;
+    let v = unsafe { ver() };
+    let want = [std::mem::size_of::<Cand>(), std::mem::size_of::<PlanRes>(), std::mem::size_of::<PushRes>()];
+    let got: Vec<usize> = (0..3).map(|i| unsafe { size(i) } as usize).collect();
+    if v != ABI || got != want {
+        return Err(format!("{lib}: planner ABI mismatch (library v{v} sizes {got:?}, PAM expects v{ABI} sizes {want:?}) — rebuild PAM against physics/include/pamphys/plan.h"));
     }
     let create: Create = sym(h, "pp_planner_create")?;
     let set_desk: SetDesk = sym(h, "pp_planner_set_desk_z")?;
