@@ -384,6 +384,9 @@ fn effects(fx: &tools::Effects, emit: &mut dyn FnMut(Value), rep: &mut TurnRepor
         ids.retain(|i| seen.insert(*i));
         emit(json!({"type": "highlight", "ids": ids}));
     }
+    for pid in &fx.withdraw {
+        emit(json!({"type": "plan_withdraw", "plan_id": pid}));
+    }
     for c in &fx.plan_cards {
         emit(json!({"type": "plan", "card": c}));
         rep.plans.push(c.clone());

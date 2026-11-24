@@ -77,6 +77,8 @@ let extra = http::extra(agent, Some(existing_extra));   // 채팅 끝점 먼저,
 agent::world::set_live_hook(Box::new(move |name| /* [{"pos_m":[x,y],"size_m":[l,w],"dino_cos":c,"mem_id":id}] */ vec![]));
 // 물리 계획기, /api/twin/plan 과 같은 계산(또는 PAM_TWIN_URL): (물체 번호, 놓을 자리 x,y m | None) → {"best","summary","unreachable","reach_mm","candidates":[{"approach_used","tilt_deg",…}]}
 agent::world::set_twin_hook(Box::new(move |id, to| /* pam-physics 로 계획 */ serde_json::json!({"error": "not linked"})));
+// 마지막 실팔 실행(arm.rs last()): look 이 last_real_run.code 로 보임
+agent::world::set_exec_hook(Box::new(|| serde_json::Value::Null));
 ```
 
 `Agent::turn(&mut Session, text, mode, emit)` 은 명령 하나를 끝까지 처리하고 `TurnReport`(경로 · 답 · 도구 호출 · 지연 · 토큰 · 값)를

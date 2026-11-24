@@ -77,6 +77,8 @@ let extra = http::extra(agent, Some(existing_extra));   // chat endpoints first,
 agent::world::set_live_hook(Box::new(move |name| /* [{"pos_m":[x,y],"size_m":[l,w],"dino_cos":c,"mem_id":id}] */ vec![]));
 // physics planner, same as /api/twin/plan (or set PAM_TWIN_URL): (object id, place x,y m | None) → {"best","summary","unreachable","reach_mm","candidates":[{"approach_used","tilt_deg",…}]}
 agent::world::set_twin_hook(Box::new(move |id, to| /* plan with pam-physics */ serde_json::json!({"error": "not linked"})));
+// last real-arm run (arm.rs last()), shown by look as last_real_run.code
+agent::world::set_exec_hook(Box::new(|| serde_json::Value::Null));
 ```
 
 `Agent::turn(&mut Session, text, mode, emit)` runs one command synchronously and returns a `TurnReport`

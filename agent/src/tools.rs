@@ -62,6 +62,8 @@ pub fn defs(l: &Loaded) -> Vec<Value> {
 pub struct Effects {
     pub highlight: Vec<u32>,
     pub plan_cards: Vec<Value>,
+    /// 거둬들인 계획 카드(놓기 카드가 집기 카드를 대신할 때)
+    pub withdraw: Vec<String>,
 }
 
 fn r1(x: f64) -> f64 {
@@ -803,6 +805,18 @@ pub fn confirm(pid: &str, s: &mut Session, w: &dyn World, l: &Loaded) -> Result<
             e["id"] = json!(p.object_ids[0]);
             e["x"] = json!(d["to_cm"][0].as_f64().map(|x| x / 100.0));
             e["y"] = json!(d["to_cm"][1].as_f64().map(|x| x / 100.0));
+        }
+        "push" => {
+            // arm.rs push 의도: 물체 · 시작 · 끝 자리(m) · 방향(단위) · 거리(m). 닫은 집게로 물체 뒤에서 밀기
+            e["kind"] = json!("push");
+            e["id"] = json!(p.object_ids[0]);
+            let f = [d["from_cm"][0].as_f64().unwrap_or(0.0) / 100.0, d["from_cm"][1].as_f64().unwrap_or(0.0) / 100.0];
+            let t = [d["to_cm"][0].as_f64().unwrap_or(0.0) / 100.0, d["to_cm"][1].as_f64().unwrap_or(0.0) / 100.0];
+            let n = ((t[0] - f[0]).powi(2) + (t[1] - f[1]).powi(2)).sqrt().max(1e-6);
+            e["from"] = json!(f);
+            e["to"] = json!(t);
+            e["dir"] = json!([(t[0] - f[0]) / n, (t[1] - f[1]) / n]);
+            e["dist_m"] = json!((n * 1000.0).round() / 1000.0);
         }
         k => {
             e["kind"] = json!(k);

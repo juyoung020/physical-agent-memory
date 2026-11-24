@@ -1,7 +1,7 @@
 //! 에이전트가 보는 세계: 기억(Memory) · 글 벡터 · 지금 시각 · 집게 기준 잡기 · 의도 기록.
 //! PAM 프로세스 안에서는 `Host`(닫힘 함수로 App 을 빌림), 따로 돌릴 때는 `MemWorld`(기억 폴더를 읽음).
 use memory::Memory;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -270,4 +270,45 @@ pub fn twin_plan(id: u32, to: Option<[f64; 2]>) -> Result<Option<Value>, String>
     })?;
     let v: Value = serde_json::from_str(&body).map_err(|e| format!("physics planner json: {e}"))?;
     Ok(v["error"].is_null().then_some(v))
+}
+
+/// 실팔 실행 결과(마지막 하나, arm.rs 의 /api/arm/exec 와 같은 것). PAM 프로세스가 `set_exec_hook` 으로 건다
+pub type ExecFn = Box<dyn Fn() -> Value + Send + Sync>;
+static EXEC: std::sync::OnceLock<ExecFn> = std::sync::OnceLock::new();
+pub fn set_exec_hook(f: ExecFn) {
+    let _ = EXEC.set(f);
+}
+pub fn last_real_run() -> Option<Value> {
+    EXEC.get().map(|f| f()).filter(|v| !v.is_null())
+}
+
+/// 실팔 실패 → 에이전트 결과 코드(복구 정책은 시스템 프롬프트): arm.rs 의 오류 글 · 단계에서
+pub fn real_code(r: &Value) -> &'static str {
+    if r["running"] == json!(true) {
+        return "running";
+    }
+    if r["ok"] == json!(true) {
+        return "ok";
+    }
+    let e = r["error"].as_str().unwrap_or("").to_lowercase();
+    let st = r["stage"].as_str().unwrap_or("");
+    if e.contains("thermal") || e.contains("refus") || e.contains("aborted") {
+        "servo_refused"
+    } else if e.contains("empty grasp") {
+        "grasp_missed"
+    } else if e.contains("slipped") {
+        "slipped"
+    } else if e.contains("not seen on re-look") || e.contains("not seen") {
+        "not_seen"
+    } else if e.contains("object moved") {
+        "memory_offset"
+    } else if e.contains("collision") || e.contains("blocked") {
+        "collision"
+    } else if st == "plan" || e.contains("planner") || e.contains("no collision-free") {
+        "plan_failed"
+    } else if st == "connect" {
+        "arm_offline"
+    } else {
+        "failed"
+    }
 }

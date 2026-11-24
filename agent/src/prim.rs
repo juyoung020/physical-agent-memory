@@ -33,13 +33,14 @@ fn sim_result(s: &mut Session, tool: &str, code: &str, mut v: Value) -> Value {
 }
 
 /// 실팔이 켜져 있으면 확인 카드로 멈춤(팔 명령은 확인 뒤 훅이)
-fn real_gate(s: &mut Session, l: &Loaded, fx: &mut Effects, kind: &str, ids: Vec<u32>, title: String, detail: &Value) -> Option<Value> {
+/// 실팔이 켜져 있으면 확인 카드를 남김(뷰어 Confirm → arm.rs 가 그 의도를 실행). 시뮬 실행은 그대로 계속
+fn real_card(s: &mut Session, l: &Loaded, fx: &mut Effects, kind: &str, ids: Vec<u32>, title: String, detail: &Value) -> Option<Value> {
     if !l.cfg.execute.enabled {
         return None;
     }
     let pid = s.new_plan(kind, true, ids.clone(), title.clone(), detail.clone());
-    fx.plan_cards.push(json!({"plan_id": pid, "kind": kind, "title": title, "feasible": true, "verdict": "ok", "reasons": [], "summary": detail["twin_check"], "object_ids": ids}));
-    Some(json!({"code": "needs_confirmation", "plan_id": pid, "note": "the user must press Confirm; then the arm executes this step"}))
+    fx.plan_cards.push(json!({"plan_id": pid, "kind": kind, "title": title, "feasible": true, "verdict": "ok", "reasons": [], "summary": detail["twin_check"], "to_cm": detail["to_cm"], "object_ids": ids, "real": true}));
+    Some(json!({"plan_id": pid, "status": "needs_confirmation", "note": "the arm runs this step after the user presses Confirm on the card"}))
 }
 
 /// look(id | x_cm, y_cm, r_cm): 그 영역의 물체(시뮬 반영)와 확인 보기 자세. 실팔이면 관찰 요청 훅
@@ -75,7 +76,11 @@ pub fn look(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Effe
                 "observed": false, "note": "dry-run: memory (with simulated changes) as of now; on the real arm this moves the camera and waits for a fresh confident observation"}))
         })();
     });
-    let v = out?;
+    let mut v = out?;
+    // 실팔 마지막 실행 결과(있으면): 결과 코드로 복구 판단
+    if let Some(rr) = crate::world::last_real_run() {
+        v["last_real_run"] = json!({"plan_id": rr["plan_id"], "code": crate::world::real_code(&rr), "stage": rr["stage"], "error": rr["error"], "grip_ticks": rr["result"]["grip_ticks"], "target_error_mm": rr["result"]["target_error_mm"], "attempts": rr["result"]["attempts"]});
+    }
     for o in v["objects"].as_array().into_iter().flatten().take(4) {
         if let Some(id) = o["id"].as_u64() {
             fx.highlight.push(id as u32);
@@ -113,14 +118,15 @@ pub fn pick(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Effe
         let feasible = verdict == "ok";
         let pid = s.new_plan("pick", feasible, vec![id], format!("pick O{id} {name}"), g.clone());
         g["plan_id"] = json!(pid);
-        fx.plan_cards.push(json!({"plan_id": pid, "kind": "pick", "title": format!("pick O{id} {name}"), "feasible": feasible, "verdict": verdict, "reasons": g["reasons"], "summary": g["twin_check"], "object_ids": [id]}));
+        fx.plan_cards.push(json!({"plan_id": pid, "kind": "pick", "title": format!("pick O{id} {name}"), "feasible": feasible, "verdict": verdict, "reasons": g["reasons"], "summary": g["twin_check"], "object_ids": [id], "confirmable": !l.cfg.execute.enabled}));
         let code = if check_only && feasible { "ok" } else { verdict.as_str() };
         let mut r = sim_result(s, "pick", code, g);
         r["executed"] = json!(false);
         return Ok(r);
     }
-    if let Some(gate) = real_gate(s, l, fx, "pick", vec![id], format!("pick O{id} {name}"), &g) {
-        return Ok(gate);
+    // 실팔: 집기만 할 때의 카드(뒤에 놓기를 하면 그 카드가 집기 + 놓기를 함께 함)
+    if let Some(card) = real_card(s, l, fx, "pick", vec![id], format!("pick O{id} {name}"), &g) {
+        g["real_card"] = card;
     }
     // dry-run 실행 + 사후 검증(시뮬): 집게가 물체 폭에서 멈춤 = 잡음
     s.sim.held = Some(id);
@@ -240,13 +246,23 @@ pub fn place(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Eff
     if check_only {
         let pid = s.new_plan("move", true, vec![h], format!("place O{h} {name}"), v.clone());
         v["plan_id"] = json!(pid);
-        fx.plan_cards.push(json!({"plan_id": pid, "kind": "move", "title": format!("place O{h} {name}"), "feasible": true, "verdict": "ok", "from_cm": [cm(opos[0]), cm(opos[1])], "to_cm": v["to_cm"], "summary": v["twin_check"], "object_ids": ids_with_ref(h, &v)}));
+        fx.plan_cards.push(json!({"plan_id": pid, "kind": "move", "title": format!("place O{h} {name}"), "feasible": true, "verdict": "ok", "from_cm": [cm(opos[0]), cm(opos[1])], "to_cm": v["to_cm"], "summary": v["twin_check"], "object_ids": ids_with_ref(h, &v), "confirmable": !l.cfg.execute.enabled}));
         let mut r = sim_result(s, "place", "ok", v);
         r["executed"] = json!(false);
         return Ok(r);
     }
-    if let Some(gate) = real_gate(s, l, fx, "move", vec![h], format!("place O{h} {name}"), &v) {
-        return Ok(gate);
+    // 실팔: 놓기 카드 하나가 집기 + 놓기 전체(arm.rs place 의도)
+    // 같은 물체의 집기 카드는 이 카드가 대신함: 지움(같은 차례에 남긴 것)
+    fx.plan_cards.retain(|c| !(c["real"] == json!(true) && c["kind"] == "pick" && c["object_ids"][0].as_u64() == Some(h as u64)));
+    let old: Vec<String> = s.plans.values().filter(|p| p.kind == "pick" && p.object_ids.first() == Some(&h) && p.feasible && p.title.starts_with("pick O")).map(|p| p.id.clone()).collect();
+    for pid in old {
+        if let Some(p) = s.plans.get_mut(&pid) {
+            p.feasible = false;
+        }
+        fx.withdraw.push(pid);
+    }
+    if let Some(card) = real_card(s, l, fx, "move", ids_with_ref(h, &v), format!("pick + place O{h} {name}"), &v) {
+        v["real_card"] = card;
     }
     // dry-run 실행 + 사후 검증: 놓인 자리(롤아웃 끝 자세가 있으면 그것) 대 목표 ≤ 15 mm
     let end = v["rollout_end_cm"].as_array().and_then(|e| Some([e.first()?.as_f64()? / 100.0, e.get(1)?.as_f64()? / 100.0])).unwrap_or(sp.c);
@@ -332,8 +348,9 @@ pub fn push(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Effe
     if code != "ok" {
         return Ok(sim_result(s, "push", &code, v));
     }
-    if let Some(gate) = real_gate(s, l, fx, "push", vec![id], format!("push O{id}"), &v) {
-        return Ok(gate);
+    // 실팔: 확인 카드(push 의도)를 남기고 시뮬은 계속(다음 단계 계획이 바뀐 장면을 보게)
+    if let Some(card) = real_card(s, l, fx, "push", vec![id], format!("push O{id}"), &v) {
+        v["real_card"] = card;
     }
     if let Some(t) = target {
         s.sim.moved.insert(id, t);

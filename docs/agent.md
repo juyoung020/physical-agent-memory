@@ -142,3 +142,14 @@ LLM 은 같은 도구로 계획 · 실행 · 복구한다: `look` · `pick` · `
 
 - 틀린 하나(실시간 "살짝 위쪽")는 모델이 막는 펜을 치우고 지우개를 +0.5 cm 위로 옮겼는데, 판정이 처음 옮긴 물체(펜)를 주 물체로 본 것이라
   주 물체 = 마지막으로 놓은 물체로 고쳤다.
+
+### 2026-11-24 11:00 — 실팔 연결 · 실팔 실패 코드별 복구(명령 61 개 100 %)
+
+- 실팔 켜짐(`[execute] enabled = true`)이면 기본 동작은 확인 카드(뷰어 Confirm → intents.jsonl `requested` → arm.rs)를 남기고 시뮬은
+  계속한다(뒤 단계 계획이 바뀐 장면을 보게). 놓기 카드 하나가 집기 + 놓기(`kind: place`), 같은 물체의 집기 카드는 거둬들인다
+  (`plan_withdraw`). 밀기는 `kind: push` 의도(`from` · `to` · `dir` · `dist_m`, m). 확인만 하는 카드(check_only)는 Confirm 이 없다.
+- `look` 이 마지막 실팔 실행(`set_exec_hook` = arm.rs `last()`)을 결과 코드로 보인다: ok · grasp_missed · memory_offset · not_seen ·
+  slipped · collision · plan_failed · servo_refused · arm_offline. 실팔 기록(`data/real_trials`, 시도 4 개: 빈손 뒤 다시 보기로 성공 1 ·
+  기억 위치 오차 1 · 서보 온도 거부 2)에 맞춘 복구: 빈손 · 위치 오차 → 다시 보기 뒤 같은 단계 한 번 더, 막힘 · 계획 실패 → 막는 물체
+  밀기 또는 같은 방향의 다른 빈 자리, 서보 거부 → 한 번 더 뒤 알림, 같은 단계 실팔 두 번 실패면 멈추고 코드를 보고.
+- 회귀 평가(실팔 꺼짐, 명령 61 개): 계단 100 %, 명령당 LLM 1.7 번 · $0.0047, 모호한 지시 13 개 100 %, 실행 5 개 100 %.

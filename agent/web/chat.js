@@ -52,11 +52,11 @@
     } catch (e) {}
   }
   function card(c) {
-    const d = add("pc-card" + (c.feasible ? "" : " no"), "");
+    const d = add("pc-card" + (c.feasible ? "" : " no"), ""); if (c.plan_id) d.dataset.plan = c.plan_id;
     const steps = (c.steps || []).map(s => `<li>${esc(s)}</li>`).join("");
     const why = (c.reasons || []).length ? `<div class="why">${(c.reasons || []).map(esc).join("<br>")}</div>` : "";
     const img = c.preview ? `<img src="${String(c.preview).startsWith("data:") || String(c.preview).startsWith("http") ? esc(c.preview) : "data:image/png;base64," + esc(c.preview)}" alt="">` : "";
-    d.innerHTML = `<b>${esc(c.plan_id)} · ${esc(c.title)}</b>${img}${steps ? "<ol>" + steps + "</ol>" : ""}${why}` + (c.feasible ? `<button>Confirm</button>` : `<span class="pc-meta">${esc(c.verdict || "not feasible")}</span>`);
+    d.innerHTML = `<b>${esc(c.plan_id)} · ${esc(c.title)}</b>${img}${steps ? "<ol>" + steps + "</ol>" : ""}${why}` + (c.feasible && c.confirmable !== false && !c.executed_sim ? `<button>Confirm</button>` : c.feasible ? `<span class="pc-meta">${c.executed_sim ? "simulated" : "check"}</span>` : `<span class="pc-meta">${esc(c.verdict || "not feasible")}</span>`);
     const b = d.querySelector("button");
     if (b) b.onclick = async () => { b.disabled = true; b.textContent = "…"; const r = await (await fetch(`/api/chat/confirm?sid=${sid}&plan=${encodeURIComponent(c.plan_id)}`)).json(); b.textContent = r.ok ? "Recorded (" + (r.intent && r.intent.status) + ")" : "Failed: " + (r.error || ""); };
   }
@@ -74,6 +74,7 @@
       case "text_reset": if (cur) cur.remove(); cur = null; break;
       case "highlight": highlight(e.ids || []); break;
       case "plan": card(e.card); cur = null; break;
+      case "plan_withdraw": for (const d of log.querySelectorAll(".pc-card")) if (d.dataset.plan === e.plan_id) { const b = d.querySelector("button"); if (b) b.remove(); d.style.opacity = 0.5; } break;
       case "ask": if (e.options && e.options.length) { const d = add("pc-chips", ""); for (const o of e.options) { const b = document.createElement("button"); b.className = "pc-opt"; b.textContent = o; b.onclick = () => send(o.replace(/^\d+\.\s*/, "").split(" ")[0]); d.appendChild(b); } } break;
       case "done": add("pc-meta", `${esc(e.route)} · ${Math.round(e.ms)} ms · $${(e.cost_usd || 0).toFixed(4)}`); cur = null; chips = null; break;
       case "error": add("pc-a", "error: " + esc(e.error)); break;
