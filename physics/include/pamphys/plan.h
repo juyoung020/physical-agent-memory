@@ -96,6 +96,9 @@ int pp_plan(pp_planner* p, const pp_candidate* cand, int n, const double place[3
 int pp_scene_set_heightmap(pp_planner* p, const float* z, int nx, int ny, double x0, double y0, double cell);
 /* 점 목록 (xyz float, 로봇 기준) 으로 높이 격자를 만든다: 칸마다 가장 높은 점. 책상 위 2 mm 이하는 비운다 */
 int pp_scene_set_points(pp_planner* p, const float* xyz, int n, double cell);
+/* 같은 것, 잡음 거르기: 책상 위 floor (m) 이하 점은 버리고, 점이 min_points 개 미만인 칸은 비운다 (칸 높이 = 그 칸에서
+ * min_points 번째로 높은 점, 튀는 점 몇 개를 무시) */
+int pp_scene_set_points_ex(pp_planner* p, const float* xyz, int n, double cell, double floor, int min_points);
 
 /* ---------------------------------------------------------------- 밀기 */
 #define PP_MAXPUSH 192
@@ -109,10 +112,12 @@ typedef struct {
   double min_clearance;                /* 팔과 밀리는 물체의 최소 간격 (m) */
   double object_end[4];                /* 밀린 뒤 물체 x, y, z, yaw (평행 이동 추정, 통과일 때만, 아니면 NaN) */
   double time_us;
+  double tilt_deg;                     /* 집게를 수직에서 앞쪽(어깨 회전축 → 시작점)으로 기울인 각 (자동 기울임, 도) */
 } pp_push_result;
 
 /* 닫은 집게 끝(턱 끝 가운데)을 start 에서 goal 까지 수평 직선으로 밀어 object 를 함께 옮긴다. 집게는 아래를 향하고
  * 벌림 축은 미는 방향에 수직. 팔 · 집게는 책상 · 다른 물체 · 점 지도와, 밀리는 물체는 다른 물체 · 점 지도와 검사한다.
+ * 수직으로 IK 가 안 되면 pp_planner_set_tilts 의 각(기본 15/30/45/60 도)만큼 앞쪽으로 기울인 집게로 다시 시도한다.
  * 반환: status */
 int pp_push(pp_planner* p, int object, const double start[3], const double goal[3], const double* q_start,
             pp_push_result* out);

@@ -856,7 +856,7 @@ static void plan_tilted(Ctx& c, const std::vector<Object>& objs, const pp_candid
 
 // 밀기 한 번 (설명은 plan.h pp_push)
 static void push_one(Ctx& c, const std::vector<Object>& objs, int oi, V3 s, V3 gl, const double* q_start,
-                     pp_push_result& r) {
+                     pp_push_result& r, double tilt = 0) {
   auto t0 = clk::now();
   const GModel& g = c.g();
   int nq = g.nq;
@@ -873,7 +873,12 @@ static void push_one(Ctx& c, const std::vector<Object>& objs, int oi, V3 s, V3 g
   dir.z = 0;
   double len = nrm(dir);
   dir = len > 0 ? dir * (1 / len) : V3{1, 0, 0};
-  V3 app{0, 0, -1}, wid = crs(app, dir);
+  // 집게: 아래 방향에서 어깨 회전축 → 시작점 쪽으로 tilt 만큼 기울임, 벌림 축은 미는 방향과 접근에 수직
+  V3 radial = unit({s.x - c.arm->pan_xy[0], s.y - c.arm->pan_xy[1], 0});
+  double ta = tilt * M_PI / 180;
+  V3 app = V3{0, 0, -1} * std::cos(ta) + radial * std::sin(ta);
+  V3 wid = unit(crs(app, dir));
+  r.tilt_deg = tilt;
   const double closed = c.arm->grip_for(0.0);
   // 경로 점: 위 6 cm → 시작 (1 cm 마다), 시작 → 목표 (1 cm 마다), 목표 → 위 6 cm
   std::vector<V3> pts;
@@ -1144,21 +1149,37 @@ extern "C" int pp_scene_set_heightmap(pp_planner* p, const float* z, int nx, int
 }
 
 extern "C" int pp_scene_set_points(pp_planner* p, const float* xyz, int n, double cell) {
+  return pp_scene_set_points_ex(p, xyz, n, cell, 0.002, 1);
+}
+
+extern "C" int pp_scene_set_points_ex(pp_planner* p, const float* xyz, int n, double cell, double floor, int min_points) {
   if (n <= 0 || !xyz || cell <= 0) return pp_scene_set_heightmap(p, nullptr, 0, 0, 0, 0, 0);
+  min_points = std::max(min_points, 1);
   double lo[2] = {1e9, 1e9}, hi[2] = {-1e9, -1e9};
   for (int i = 0; i < n; i++)
     for (int k = 0; k < 2; k++) { lo[k] = std::min(lo[k], (double)xyz[3 * i + k]); hi[k] = std::max(hi[k], (double)xyz[3 * i + k]); }
   int nx = (int)std::ceil((hi[0] - lo[0]) / cell) + 1, ny = (int)std::ceil((hi[1] - lo[1]) / cell) + 1;
   if ((size_t)nx * ny > 16u * 1024 * 1024) return -1;
   std::vector<float> z((size_t)nx * ny, std::nanf(""));
-  float floor_z = (float)(p->arm.desk_z + 0.002);
+  float floor_z = (float)(p->arm.desk_z + floor);
+  // 칸마다 가장 높은 점 min_points 개를 지닌다 (min_points 번째 = 칸 높이, 튀는 점 무시)
+  int K = std::min(min_points, 8);
+  std::vector<float> top((size_t)nx * ny * K, -1e30f);
+  std::vector<int> cnt((size_t)nx * ny, 0);
   for (int i = 0; i < n; i++) {
     float v = xyz[3 * i + 2];
-    if (v <= floor_z) continue;
-    int ix = (int)((xyz[3 * i] - lo[0]) / cell), iy = (int)((xyz[3 * i + 1] - lo[1]) / cell);
-    float& t = z[(size_t)iy * nx + ix];
-    if (!(t >= v)) t = v;
+    if (!(v > floor_z)) continue;
+    size_t c = (size_t)(int)((xyz[3 * i + 1] - lo[1]) / cell) * nx + (int)((xyz[3 * i] - lo[0]) / cell);
+    cnt[c]++;
+    float* t = &top[c * K];
+    if (v > t[K - 1]) {  // 내림차순 삽입
+      int j = K - 1;
+      while (j > 0 && t[j - 1] < v) { t[j] = t[j - 1]; j--; }
+      t[j] = v;
+    }
   }
+  for (size_t c = 0; c < z.size(); c++)
+    if (cnt[c] >= min_points) z[c] = top[c * K + K - 1];
   return pp_scene_set_heightmap(p, z.data(), nx, ny, lo[0], lo[1], cell);
 }
 
@@ -1166,6 +1187,21 @@ extern "C" int pp_push(pp_planner* p, int object, const double start[3], const d
                        pp_push_result* out) {
   Ctx& c = p->ctx[0];
   c.hm = p->hm.valid() ? &p->hm : nullptr;
-  push_one(c, p->objs, object, V3{start[0], start[1], start[2]}, V3{goal[0], goal[1], goal[2]}, q_start, *out);
+  V3 s{start[0], start[1], start[2]}, g{goal[0], goal[1], goal[2]};
+  push_one(c, p->objs, object, s, g, q_start, *out);
+  // 수직으로 IK 가 안 되면 앞쪽으로 기울인 집게로 (충돌 등 다른 이유면 그대로)
+  if (out->status == PP_IK_FAIL || out->status == PP_UNREACHABLE) {
+    double tus = out->time_us;
+    pp_push_result best = *out;
+    static thread_local pp_push_result tr;
+    for (double deg : p->tilts) {
+      push_one(c, p->objs, object, s, g, q_start, tr, deg);
+      tus += tr.time_us;
+      if (rank(tr.status) < rank(best.status) || (tr.status == best.status && tr.npath > best.npath)) best = tr;
+      if (tr.status == PP_OK) break;
+    }
+    *out = best;
+    out->time_us = tus;
+  }
   return out->status;
 }

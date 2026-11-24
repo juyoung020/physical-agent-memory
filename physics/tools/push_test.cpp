@@ -35,6 +35,42 @@ int main(int argc, char** argv) {
   run("5 cm, 점 지도 없음", 0.202, false);
   run("5 cm, 점 지도 (원기둥 0.32)", 0.202, true);
   run("10 cm, 점 지도 (원기둥 0.32 에 닿음)", 0.282, true);
+  // 먼 밀기 (수직이면 IK 실패 → 자동 기울임)
+  for (double x : {0.32, 0.371}) {
+    pp_scene_clear(p);
+    double ps[3] = {x, 0.03, 0.006};
+    int o2 = pp_scene_add_box(p, "far", half, ps, q);
+    pp_scene_set_heightmap(p, nullptr, 0, 0, 0, 0, 0);
+    double s[3] = {x - 0.048, 0.03, 0.008}, g[3] = {x - 0.048, 0.06, 0.008};
+    pp_push_result r;
+    auto t = clk::now();
+    pp_push(p, o2, s, g, nullptr, &r);
+    printf("밀기 (%.3f, 0.03) 옆으로 3 cm: %s, 기울임 %.0f 도, %.0f µs\n", x, r.reason, r.tilt_deg,
+           std::chrono::duration<double, std::micro>(clk::now() - t).count());
+  }
+  // 잡음 점 (책상 위 0~5 mm, 칸마다 1~2 개) 이 섞인 점 지도
+  {
+    std::vector<float> noisy = pts;
+    unsigned sd = 7;
+    for (int i = 0; i < 200000; i++) {
+      sd = sd * 1664525u + 1013904223u; float x = 0.1f + 0.3f * (sd >> 8) / 16777216.0f;
+      sd = sd * 1664525u + 1013904223u; float y = -0.2f + 0.4f * (sd >> 8) / 16777216.0f;
+      sd = sd * 1664525u + 1013904223u; float zz = 0.005f * (sd >> 8) / 16777216.0f;
+      if (i % 5000 == 0) zz = 0.03f;  // 드문 튀는 점
+      noisy.push_back(x); noisy.push_back(y); noisy.push_back(zz);
+    }
+    pp_scene_clear(p);
+    int o3 = pp_scene_add_box(p, "eraser", half, pos, q);
+    pp_candidate c3 = {o3, {0.20, 0.0, 0.006}, {0, 0, -1}, {0, 1, 0}, 0.037, PP_TCP_CONTACT_CENTER};
+    double pf[3] = {0.20, 0.12, 0.006};
+    pp_plan_result r;
+    pp_scene_set_points(p, noisy.data(), (int)noisy.size() / 3, 0.005);
+    pp_plan(p, &c3, 1, pf, nullptr, &r);
+    printf("잡음 점 지도, 기본 (2 mm, 1 점): %s\n", r.reason);
+    pp_scene_set_points_ex(p, noisy.data(), (int)noisy.size() / 3, 0.005, 0.008, 3);
+    pp_plan(p, &c3, 1, pf, nullptr, &r);
+    printf("잡음 점 지도, 8 mm · 3 점: %s\n", r.reason);
+  }
   // 놓을 자리가 점 지도 원기둥 위
   pp_scene_clear(p);
   int o = pp_scene_add_box(p, "eraser", half, pos, q);
