@@ -56,9 +56,12 @@ struct PushRes {
     min_clearance: f64,
     object_end: [f64; 4],
     time_us: f64,
+    /// 집게를 수직에서 앞쪽으로 기울인 각(자동 기울임, 도)
+    tilt_deg: f64,
 }
 
-type SetPoints = unsafe extern "C" fn(*mut c_void, *const f32, c_int, f64) -> c_int;
+/// 점 지도(xyz, 칸 크기, 책상 위 floor m 이하 버림, 칸에 점 min_points 개 미만이면 비움)
+type SetPoints = unsafe extern "C" fn(*mut c_void, *const f32, c_int, f64, f64, c_int) -> c_int;
 type Push = unsafe extern "C" fn(*mut c_void, c_int, *const f64, *const f64, *const f64, *mut PushRes) -> c_int;
 type Create = unsafe extern "C" fn(*const c_char, c_int, *mut c_char, c_int) -> *mut c_void;
 type Clear = unsafe extern "C" fn(*mut c_void);
@@ -127,7 +130,7 @@ fn open(lib: &str, xml: &str) -> Result<Lib, String> {
     }
     // 책상 높이는 계획기에 알려 주고 좌표는 로봇 기준 그대로(자동 앞 기울임은 계획기 기본으로 켜짐)
     unsafe { set_desk(p, kin::DESK_Z) };
-    Ok(Lib { clear: sym(h, "pp_scene_clear")?, add_box: sym(h, "pp_scene_add_box")?, plan: sym(h, "pp_plan")?, set_points: sym(h, "pp_scene_set_points")?, push: sym(h, "pp_push")?, p })
+    Ok(Lib { clear: sym(h, "pp_scene_clear")?, add_box: sym(h, "pp_scene_add_box")?, plan: sym(h, "pp_plan")?, set_points: sym(h, "pp_scene_set_points_ex")?, push: sym(h, "pp_push")?, p })
 }
 
 fn quat_yaw(yaw: f64) -> [f64; 4] {
@@ -193,7 +196,11 @@ fn plan(l: &Lib, r: &Req) -> Value {
     // 모든 후보가 '점 지도 충돌'(−20 ~ −28 mm)로 막힘. 대상 물체가 찍힌 자리는 계획기가 뺌. 빈 목록이면 지난 격자를 지움
     let pc = std::env::var("PAM_TWIN_PMAP").is_ok_and(|v| v == "1");
     let n_pts = if pc { r.points.len() } else { 0 };
-    let hm = unsafe { (l.set_points)(l.p, r.points.as_ptr() as *const f32, n_pts as c_int, 0.005) };
+    // 점은 PAM 쪽에서 정리됨(HeightMap::plan_points: 5 mm 격자 · 책상 잡음 띠 · 외딴 기둥 · 물체 발자국 뺌) → 계획기 거르기는 기본(2 mm, 1 점).
+    // 조정은 PAM_TWIN_PMAP_FLOOR(m) · PAM_TWIN_PMAP_MIN(칸 최소 점 수)
+    let floor = std::env::var("PAM_TWIN_PMAP_FLOOR").ok().and_then(|v| v.parse().ok()).unwrap_or(0.002);
+    let minp = std::env::var("PAM_TWIN_PMAP_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let hm = unsafe { (l.set_points)(l.p, r.points.as_ptr() as *const f32, n_pts as c_int, 0.005, floor, minp) };
     if let Some((s, g)) = r.push {
         return push(l, obj, s, g, r, n_pts, hm);
     }
@@ -253,7 +260,7 @@ fn push(l: &Lib, obj: c_int, s: [f64; 3], g: [f64; 3], r: &Req, n_pts: usize, hm
     let status = names.get(st as usize).copied().unwrap_or("?");
     json!({"ok": st == 0, "status": status, "detail": o.detail, "reason": unsafe { CStr::from_ptr(o.reason.as_ptr()) }.to_string_lossy(),
         "path": o.path[..np].iter().map(|w| w[..nq].to_vec()).collect::<Vec<_>>(), "min_clearance": o.min_clearance,
-        "object_end": if o.object_end.iter().all(|x| x.is_finite()) { json!(o.object_end) } else { Value::Null }, "time_us": o.time_us,
+        "object_end": if o.object_end.iter().all(|x| x.is_finite()) { json!(o.object_end) } else { Value::Null }, "time_us": o.time_us, "tilt_deg": o.tilt_deg,
         "start": s, "goal": g, "pointmap": {"points": n_pts, "ok": hm == 0},
         "frame": "robot base; path = above start (6 cm, 1 cm steps) → start → goal (1 cm) → above goal (6 cm), gripper closed"})
 }

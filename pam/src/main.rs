@@ -608,7 +608,11 @@ fn run(a: Args, sh: Arc<Shared>) {
     let have: HashSet<u32> = mem.objects.iter().map(|o| o.id).filter(|id| a.mem.join(format!("crops/O{id}.jpg")).exists()).collect();
     let app = Arc::new(Mutex::new(App { mem, grasp: vec![], grasp_t: 0.0, dir: a.mem.clone(), objects_cache: Value::Null, cache_t: 0.0, last: None, stats: Stats::default(), crops: vec![], arm_hist: Default::default(), skill: None, view_sig: 0, pts: Default::default(), pts_written: None, scene_written: None, gate: Value::Null, plan_pts: Default::default() }));
     if np > 0 {
-        app.lock().unwrap().plan_pts = Arc::new(per.pmap.xyz_f32());
+        {
+        let mut g = app.lock().unwrap();
+        let hulls = obj_hulls(&g.mem);
+        g.plan_pts = Arc::new(per.pmap.plan_points(&hulls));
+    }
     }
     {
         let mut g = app.lock().unwrap();
@@ -1014,7 +1018,9 @@ fn write_points(per: &mut pipe::Perception, app: &mut App) {
         Err(e) => eprintln!("scene chunk: {e}"),
     }
     if app.scene_written.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
-        app.plan_pts = Arc::new(per.pmap.xyz_f32());
+        // 계획기 장애물: 5 mm 높이 격자, 물체 발자국 안은 빼서(물체는 상자로 따로) 두 번 세지 않음
+        let hulls = obj_hulls(&app.mem);
+        app.plan_pts = Arc::new(per.pmap.plan_points(&hulls));
         if w(&dir.join("scene_points.ply"), &per.pmap.ply()).is_ok() {
             app.scene_written = Some(Instant::now());
         }
@@ -1490,6 +1496,17 @@ fn server_handler(
                 g.skill = req.arg("name").filter(|n| !n.is_empty()).map(|n| (n.to_string(), source::now()));
                 srv::Response::json(&json!({"ok": true}))
             }
+            "/api/revert" => {
+                // 잘못된 짝 되돌리기: ?id=<물체>&since=<unix s>[&note=] → 그 뒤 자리 기록을 지우고 옮겨짐(지금 자리 모름)
+                let (Some(id), Some(since)) = (req.arg("id").and_then(|x| x.trim_start_matches('O').parse().ok()), req.arg("since").and_then(|x| x.parse::<f64>().ok())) else {
+                    return srv::Response { status: 400, ctype: "text/plain", body: b"id, since".to_vec() };
+                };
+                let mut g = app.lock().unwrap();
+                let t = now().unwrap_or(g.cache_t);
+                let ok = g.mem.revert_since(id, since, t, req.arg("note").unwrap_or("wrong match"));
+                save(&mut g, t);
+                srv::Response::json(&json!({"ok": ok}))
+            }
             "/api/label" => {
                 let (Some(id), Some(name)) = (req.arg("id").and_then(|x| x.parse().ok()), req.arg("name")) else {
                     return srv::Response { status: 400, ctype: "text/plain", body: b"id, name".to_vec() };
@@ -1528,4 +1545,21 @@ fn server_handler(
 #[allow(dead_code)]
 fn exists(p: &Path) -> bool {
     p.exists()
+}
+
+/// 계획기 점 격자에서 뺄 물체 발자국(위에서 본 볼록 다각형): 기억 외곽선, 없으면 자리 · 크기 · yaw 직사각형. 들고 있는 물체는 뺌
+fn obj_hulls(mem: &Memory) -> Vec<Vec<[f64; 2]>> {
+    mem.objects
+        .iter()
+        .filter(|o| o.state != memory::State::Held)
+        .map(|o| {
+            if o.shape.len() >= 3 {
+                o.shape.clone()
+            } else {
+                let (c, s) = (o.yaw.cos(), o.yaw.sin());
+                let (a, b) = (o.size[0] / 2.0, o.size[1] / 2.0);
+                [(-a, -b), (a, -b), (a, b), (-a, b)].iter().map(|(x, y)| [o.pos[0] + c * x - s * y, o.pos[1] + s * x + c * y]).collect()
+            }
+        })
+        .collect()
 }

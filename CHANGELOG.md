@@ -6,7 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
-- Push planning through the physics planner (`pp_push`, `/api/twin/push`): the arm's push follows the planner's collision-checked joint path and falls back to tilted IK only when the vertical push is unreachable; point-map obstacles are opt-in (`PAM_TWIN_PMAP=1`).
+- `/api/revert?id=&since=` undoes a wrong match: the object's places after that time are dropped and it is marked moved.
+- Push planning through the physics planner (`pp_push`, `/api/twin/push`): the arm's push follows the planner's collision-checked joint path and tilts the gripper forward (15–60°) when a vertical push is unreachable; point-map obstacles (a cleaned 5 mm height grid without object footprints) are opt-in (`PAM_TWIN_PMAP=1`).
 - `/api/state` reports `live_gate` (frame sync, arm motion, memory pose gate and the last keyframe's detections, matches and new objects); `PAM_TRACE=<file>` logs every keyframe detection and why memory kept or dropped it.
 - `pam mapeval livebuild` replays a live recording through the map path to tune the depth and pose thresholds; `pam mapeval trials` reads real-arm grasp records.
 - `bench/` (`pam-bench`): memory ablation on the recorded arm data (no memory vs PAM vs PAM without persistence, LLM agent cost), protocol and results in `bench/README.md`.

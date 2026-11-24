@@ -955,6 +955,30 @@ impl Memory {
         self.dirty = true;
     }
 
+    /// 잘못된 짝으로 생긴 자리 기록을 되돌림: t_cut 이후 방문을 지우고 그 전 마지막 자리 · 시각으로, 상태는 옮겨짐(지금 자리 모름),
+    /// 보는 자세는 버림. 사건 "reverted"(이유 note)
+    pub fn revert_since(&mut self, id: u32, t_cut: f64, t: f64, note: &str) -> bool {
+        let miss = self.p.miss_to_moved;
+        let Some(i) = self.objects.iter().position(|o| o.id == id) else { return false };
+        let o = &mut self.objects[i];
+        o.visits.retain(|v| v.t0 < t_cut);
+        if let Some(v) = o.visits.last_mut() {
+            v.t1 = v.t1.min(t_cut);
+            o.pos[0] = v.x;
+            o.pos[1] = v.y;
+            o.yaw = v.yaw;
+            o.last_seen = o.last_seen.min(v.t1);
+            o.last_pose = o.last_pose.min(v.t1);
+        }
+        o.state = State::Moved;
+        o.misses = miss;
+        o.best_view = None;
+        o.rays.clear();
+        self.dirty = true;
+        self.ev(t, i, "reverted", Some(note.to_string()));
+        true
+    }
+
     /// 사람·에이전트가 이름을 붙임
     pub fn set_label(&mut self, id: u32, label: &str, t: f64) -> bool {
         if let Some(i) = self.objects.iter().position(|o| o.id == id) {

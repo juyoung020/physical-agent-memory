@@ -461,7 +461,7 @@ fn run_push(bus: &mut dyn Bus, ctx: &Ctx, id: u32, from: [f64; 2], to: [f64; 2],
             return Err(format!("planner: {e}"));
         }
         // 위 자세 · 내려가기 · 밀기 · 올라가기(틱)
-        let (above, lower, pushv, lift): ([f64; 6], Vec<[f64; 6]>, Vec<[f64; 6]>, Vec<[f64; 6]>) = if pp["ok"] == true {
+        let (above, lower, pushv, lift) = if pp["ok"] == true {
             let path: Vec<[f64; 6]> = pp["path"]
                 .as_array()
                 .map(|a| a.iter().map(|w| to_ticks(&w.as_array().map(|x| x.iter().filter_map(|v| v.as_f64()).collect::<Vec<_>>()).unwrap_or_default())).collect())
@@ -472,36 +472,12 @@ fn run_push(bus: &mut dyn Bus, ctx: &Ctx, id: u32, from: [f64; 2], to: [f64; 2],
             }
             let k = path.len() - 6;
             (path[0], path[1..7].to_vec(), path[7..k].to_vec(), path[k..].to_vec())
-        } else if pp["status"] == "collision" || pp["status"] == "bad_input" {
-            return Err(format!("no collision-free push: {}", pp["reason"]));
         } else {
-            // 계획기는 집게를 수직 아래로만 봄: 닿지 않음 · IK 실패면 기울인 접근(15 · 30 · 45°, 로봇에서 먼 쪽)으로 집게 기준점 IK.
-            // 이 길은 계획기 충돌 검사가 없어 내려가기 · 밀기 중 접촉 정지로만 지킴
-            let z = kin::DESK_Z + 0.015;
-            let start = [from[0] - d[0] * (half + 0.02), from[1] - d[1] * (half + 0.02), z];
-            let end = [to[0] - d[0] * half, to[1] - d[1] * half, z];
-            let out = { let r = (start[0].hypot(start[1])).max(1e-6); [start[0] / r, start[1] / r] };
-            let tilts: Vec<[f64; 3]> = [0.0f64, 15.0, 30.0, 45.0].iter().map(|deg| { let t = deg.to_radians(); [out[0] * t.sin(), out[1] * t.sin(), -t.cos()] }).collect();
-            let solve = |p: [f64; 3], seed: [f64; 5]| -> Option<([f64; 5], [f64; 3])> { tilts.iter().find_map(|ax| (ctx.ik)(p, *ax, seed).map(|q| (q, *ax))) };
-            let seed = seed_q(&rest);
-            let (above, down) = solve([start[0], start[1], z + 0.08], seed).ok_or_else(|| format!("push: planner {} and no tilted IK above the start", pp["reason"]))?;
-            let at = (ctx.ik)(start, down, above).ok_or("push: no IK at the start")?;
-            let len = ((end[0] - start[0]).powi(2) + (end[1] - start[1]).powi(2)).sqrt();
-            let steps = ((len / 0.01).ceil() as usize).max(1);
-            let mut path = vec![at];
-            for k in 1..=steps {
-                let u = k as f64 / steps as f64;
-                let p = [start[0] + (end[0] - start[0]) * u, start[1] + (end[1] - start[1]) * u, z];
-                path.push((ctx.ik)(p, down, *path.last().unwrap()).ok_or_else(|| format!("push: no IK along the line at {:.0} %", u * 100.0))?);
-            }
-            let lq = (ctx.ik)([end[0], end[1], z + 0.08], down, *path.last().unwrap())
-                .or_else(|| solve([end[0], end[1], z + 0.08], *path.last().unwrap()).map(|r| r.0))
-                .ok_or("push: no IK above the end")?;
-            (to_ticks(&above), vec![to_ticks(&at)], path[1..].iter().map(|q| to_ticks(q)).collect(), vec![to_ticks(&lq)])
+            // 계획기가 수직 · 자동 기울임(15–60°) 모두 해 봄: 충돌 · 닿지 않음 · IK 실패면 그대로 거절
+            return Err(format!("no collision-free push: {} ({})", pp["reason"], pp["status"]));
         };
-        let via = if pp["ok"] == true { "planner" } else { "tilted-ik" };
-        mark(ctx, "plan", json!({"memory_pos": (ctx.pos)(id), "push_from": from, "push_to": to, "dir": d, "half_m": half, "start": s, "goal": g, "via": via,
-            "planner": {"status": pp["status"], "reason": pp["reason"], "min_clearance": pp["min_clearance"], "object_end": pp["object_end"], "pointmap": pp["pointmap"]}}));
+        mark(ctx, "plan", json!({"memory_pos": (ctx.pos)(id), "push_from": from, "push_to": to, "dir": d, "half_m": half, "start": s, "goal": g,
+            "planner": {"status": pp["status"], "tilt_deg": pp["tilt_deg"], "reason": pp["reason"], "min_clearance": pp["min_clearance"], "object_end": pp["object_end"], "pointmap": pp["pointmap"]}}));
         stage = "unfold";
         bus.send(json!({"cmd": "torque", "on": true}))?;
         // 집게 닫고(밀 때 손끝 모양 일정) 위 자세까지 관절 하나씩
