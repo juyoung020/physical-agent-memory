@@ -714,8 +714,8 @@ fn run(a: Args, sh: Arc<Shared>) {
     if let Some(s) = &a.serve {
         // 원본 sgview 서버: 기억 폴더의 view.json(pam 이 원본 형식으로 씀)을 3D 로 보이고 글 검색, + 더한 끝점(질의 · 손목 카메라 · 팔)
         let (bind, port) = s.rsplit_once(':').expect("--serve 주소:포트");
-        // 실물 팔 실행(arm.rs): --arm-exec 이고 실시간 입력일 때만 감시자를 띄움(agent [execute] enabled 는 실행 때마다 확인)
-        if a.arm_exec && a.live {
+        // 실물 팔 실행(arm.rs): --arm-exec(또는 data/serve.env PAM_ARM_EXEC=1)이고 실시간 입력일 때만 감시자를 띄움(agent [execute] enabled 는 실행 때마다 확인)
+        if (a.arm_exec || std::env::var("PAM_ARM_EXEC").is_ok_and(|v| v == "1")) && a.live {
             arm::set_arm_exec(true);
             let (l2, ap2, ap3) = (live.clone(), app.clone(), app.clone());
             arm::start_watcher(
