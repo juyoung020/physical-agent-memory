@@ -165,6 +165,10 @@ pub struct Ctx<'a> {
     pub meta: Value,
     /// 관절 틱 → FK: {"tcp": [x, y, z](gripperframe), "jaw_axis": [..](닫는 축), "jaw_mid": [..](두 턱 가운데, 그때 벌림으로)}
     pub fk: &'a dyn Fn(&[f64; 6]) -> Value,
+    /// 집게 기준점 IK(위치, 접근 축, 시작 관절 rad 5) → 관절 rad 5 — 밀기 경로
+    pub ik: &'a dyn Fn([f64; 3], [f64; 3], [f64; 5]) -> Option<[f64; 5]>,
+    /// 물체 크기(긴 변, 짧은 변, 높이)와 yaw(기억)
+    pub shape: &'a dyn Fn(u32) -> Option<([f64; 3], f64)>,
 }
 
 // ---- 실팔 시도 기록(data/real_trials/<시각>/): trial.json · joints.jsonl · 핵심 순간 사진, 그리고 실패 분류표 docs/results/real_failures.md ----
@@ -396,7 +400,11 @@ fn run(bus: &mut dyn Bus, ctx: &Ctx, id: u32, place: Option<[f64; 2]>) -> Value 
         mark(ctx, "placed", json!({"pam_after_place": fin, "target": place, "target_error_mm": err_mm}));
         Ok(json!({"target_error_mm": err_mm, "pam_after_place": fin,"grip_ticks": g, "attempts": attempts, "contact": contact, "object_end": cand2["object_end"], "tilt_deg": cand2["tilt_deg"]}))
     })();
-    // 8) 늘: 정지(실패 때) → 쉬는 자세(손목 → 어깨 → 팔꿈치 거꾸로) → 토크 끔
+    finish(bus, &rest, r, stage)
+}
+
+/// 끝(성공 · 실패 모두): 실패면 정지 → 시작 자세(관절 하나씩 거꾸로) → 토크 끔. 과열이면 서보 서버가 접으니 더 움직이지 않음
+fn finish(bus: &mut dyn Bus, rest: &[f64; 6], r: Result<Value, String>, stage: &str) -> Value {
     let ok = r.is_ok();
     // 과열: 서보 서버가 이미 쉬는 자세로 접고 토크를 끔 — 여기서는 더 움직이지 않음(새 명령은 거부됨)
     let thermal = r.as_ref().err().is_some_and(|e| e.contains("thermal guard"));
@@ -421,16 +429,141 @@ fn run(bus: &mut dyn Bus, ctx: &Ctx, id: u32, place: Option<[f64; 2]>) -> Value 
     }
 }
 
+
+/// 밀기(에이전트 push 의도): 집게를 닫고, 물체 뒤(from − dir × (반폭 + 2 cm), 책상 + 15 mm)에 내려가 to − dir × 반폭까지 직선으로 밂.
+/// 접촉 부하가 문턱(1.3 배)을 넘으면 거기서 멈춤. 끝나면 위로 올라가 1.5 s 다시 봐서 끝 자리가 목표 ±15 mm 인지 확인
+fn run_push(bus: &mut dyn Bus, ctx: &Ctx, id: u32, from: [f64; 2], to: [f64; 2], dir: [f64; 2]) -> Value {
+    let rest = ctx.ticks_now;
+    let mut stage = "plan";
+    let r: Result<Value, String> = (|| {
+        // 계획기 충돌 검사(그 물체 잡기 접근이 통과하는지 — 같은 장면 · 같은 팔)
+        let _ = best(&(ctx.plan)(id, None))?;
+        let (size, yaw) = (ctx.shape)(id).ok_or("object not in memory")?;
+        let n = (dir[0].hypot(dir[1])).max(1e-9);
+        let d = [dir[0] / n, dir[1] / n];
+        // 밀 방향으로 잰 물체 반폭
+        let a = d[1].atan2(d[0]) - yaw;
+        let half = 0.5 * (size[0] * a.cos().abs() + size[1] * a.sin().abs());
+        let z = kin::DESK_Z + 0.015;
+        let start = [from[0] - d[0] * (half + 0.02), from[1] - d[1] * (half + 0.02), z];
+        let end = [to[0] - d[0] * half, to[1] - d[1] * half, z];
+        let down = [0.0, 0.0, -1.0];
+        let seed = {
+            let q = kin::ticks_to_rad(&rest);
+            [q[0], q[1], q[2], q[3], q[4]]
+        };
+        let to_ticks = |q: [f64; 5]| -> [f64; 6] { rad_to_ticks(&[q[0], q[1], q[2], q[3], q[4], -0.17453]) };
+        let above = (ctx.ik)([start[0], start[1], z + 0.08], down, seed).ok_or("push: no IK above the start")?;
+        let at = (ctx.ik)(start, down, above).ok_or("push: no IK at the start")?;
+        // 직선 경로(1 cm 간격, 앞 해를 다음 시작으로)
+        let len = ((end[0] - start[0]).powi(2) + (end[1] - start[1]).powi(2)).sqrt();
+        let steps = ((len / 0.01).ceil() as usize).max(1);
+        let mut path = vec![at];
+        for k in 1..=steps {
+            let u = k as f64 / steps as f64;
+            let p = [start[0] + (end[0] - start[0]) * u, start[1] + (end[1] - start[1]) * u, z];
+            path.push((ctx.ik)(p, down, *path.last().unwrap()).ok_or_else(|| format!("push: no IK along the line at {:.0} %", u * 100.0))?);
+        }
+        let lift = (ctx.ik)([end[0], end[1], z + 0.08], down, *path.last().unwrap()).ok_or("push: no IK above the end")?;
+        mark(ctx, "plan", json!({"memory_pos": (ctx.pos)(id), "push_from": from, "push_to": to, "dir": d, "half_m": half, "start": start, "end": end}));
+        stage = "unfold";
+        bus.send(json!({"cmd": "torque", "on": true}))?;
+        // 집게 닫고(밀 때 손끝 모양 일정) 위 자세까지 관절 하나씩
+        bus.move_wait(&[(5, GRIP_CLOSED)], SPEED)?;
+        let ab = to_ticks(above);
+        for &j in &UNFOLD {
+            bus.move_wait(&[(j, ab[j])], SPEED)?;
+        }
+        // 내려가기: 시작점 전에 닿으면(막힘) 멈춤
+        stage = "lower";
+        let (p, _, _) = bus.state()?;
+        let mut st = to_ticks(at);
+        st[5] = p[5];
+        if servo_path(bus, &p, &st, 40, true)? {
+            return Err("blocked while lowering to the push start (collision)".into());
+        }
+        // 밀기: 1 cm 마다 서보, 부하 · 추종 오차가 크면 멈춤
+        stage = "push";
+        let mut pushed = 0usize;
+        let mut stopped = false;
+        for (k, q) in path.iter().enumerate().skip(1) {
+            let (p, _, _) = bus.state()?;
+            let mut t = to_ticks(*q);
+            t[5] = p[5];
+            if servo_path(bus, &p, &t, 6, true)? {
+                stopped = true;
+                break;
+            }
+            pushed = k;
+        }
+        let (pe, _, _) = bus.state()?;
+        mark(ctx, "pushed", json!({"steps": pushed, "of": steps, "stopped_on_contact": stopped, "fk": (ctx.fk)(&pe)}));
+        // 올라가서 다시 보기
+        stage = "relook";
+        let (p, _, _) = bus.state()?;
+        let mut lt = to_ticks(lift);
+        lt[5] = p[5];
+        servo_path(bus, &p, &lt, 40, false)?;
+        std::thread::sleep(Duration::from_millis(1500));
+        let fin = (ctx.pos)(id);
+        let age = (ctx.age)(id);
+        let err = fin.map(|f| ((f[0] - to[0]).hypot(f[1] - to[1])) * 1e3);
+        mark(ctx, "placed", json!({"pam_after_place": fin, "target": to, "target_error_mm": err, "age_s": age}));
+        if age.is_none_or(|a| a > 3.0) {
+            return Err(format!("not seen on re-look after push (last seen {:.0} s ago)", age.unwrap_or(f64::INFINITY)));
+        }
+        let e = err.unwrap_or(f64::INFINITY);
+        if e > 15.0 {
+            return Err(format!("object moved {e:.0} mm from the push target (needs ≤ 15 mm){}", if stopped { ", stopped on contact" } else { "" }));
+        }
+        Ok(json!({"target_error_mm": e, "pam_after_place": fin, "stopped_on_contact": stopped, "pushed_steps": pushed}))
+    })();
+    finish(bus, &rest, r, stage)
+}
+
 /// 명령 기록만(실물에 아무것도 보내지 않음): 같은 순서 · 같은 계획으로
-pub fn dry_run(ctx: &Ctx, id: u32, place: Option<[f64; 2]>, grip_stop_ticks: f64) -> Value {
+pub fn dry_run(ctx: &Ctx, id: u32, task: Task, grip_stop_ticks: f64) -> Value {
     let mut b = Dry { pos: ctx.ticks_now, grip_stop: grip_stop_ticks, log: vec![] };
-    let mut v = run(&mut b, ctx, id, place);
+    let mut v = run_task(&mut b, ctx, id, task);
     v["dry_run"] = json!(true);
     v
 }
 
 /// 실물 실행 — 열림 조건을 여기서 다시 확인함
+/// 의도 종류: 집기 · 놓기(place) 또는 밀기(push)
+#[derive(Clone, Copy, Debug)]
+pub enum Task {
+    Pick(Option<[f64; 2]>),
+    Push { from: [f64; 2], to: [f64; 2], dir: [f64; 2] },
+}
+impl Task {
+    pub fn from_intent(e: &Value) -> Option<(u32, Task)> {
+        let id = e["id"].as_u64()? as u32;
+        let p2 = |v: &Value| Some([v[0].as_f64()?, v[1].as_f64()?]);
+        match e["kind"].as_str()? {
+            "pick" => Some((id, Task::Pick(None))),
+            "place" => Some((id, Task::Pick(e["x"].as_f64().zip(e["y"].as_f64()).map(|(x, y)| [x, y])))),
+            "push" => Some((id, Task::Push { from: p2(&e["from"])?, to: p2(&e["to"])?, dir: p2(&e["dir"])? })),
+            _ => None,
+        }
+    }
+}
+fn run_task(bus: &mut dyn Bus, ctx: &Ctx, id: u32, task: Task) -> Value {
+    match task {
+        Task::Pick(place) => run(bus, ctx, id, place),
+        Task::Push { from, to, dir } => run_push(bus, ctx, id, from, to, dir),
+    }
+}
+
 pub fn execute(ctx: &Ctx, id: u32, place: Option<[f64; 2]>, servo_addr: &str) -> Value {
+    execute_task(ctx, id, Task::Pick(place), servo_addr)
+}
+/// 실물 실행(집기 · 놓기 · 밀기) — 열림 조건을 여기서 다시 확인함
+pub fn execute_task(ctx: &Ctx, id: u32, task: Task, servo_addr: &str) -> Value {
+    let place = match task {
+        Task::Pick(p) => p,
+        Task::Push { to, .. } => Some(to),
+    };
     if !enabled() {
         return json!({"ok": false, "error": "arm execution is off (needs --arm-exec and [execute] enabled = true)"});
     }
@@ -440,7 +573,7 @@ pub fn execute(ctx: &Ctx, id: u32, place: Option<[f64; 2]>, servo_addr: &str) ->
     *TRIAL.lock().unwrap() = Some(Trial { dir: dir.clone(), t0: crate::source::now(), events: vec![], joints: vec![], load_max: 0.0, temp_max: 0.0 });
     mark(ctx, "start", json!({"ticks": ctx.ticks_now, "pam": (ctx.pos)(id)}));
     let r = match Real::open(servo_addr) {
-        Ok(mut b) => run(&mut b, ctx, id, place),
+        Ok(mut b) => run_task(&mut b, ctx, id, task),
         Err(e) => json!({"ok": false, "stage": "connect", "error": e}),
     };
     let t = TRIAL.lock().unwrap().take();
@@ -585,7 +718,8 @@ pub fn last() -> Value {
 pub fn start_watcher(
     intents: std::path::PathBuf, servo_addr: String, ticks_now: Box<dyn Fn() -> [f64; 6] + Send>, plan: Box<dyn Fn(u32, Option<[f64; 2]>) -> Value + Send>,
     photo: Box<dyn Fn() -> Option<Vec<u8>> + Send>, fk: Box<dyn Fn(&[f64; 6]) -> Value + Send>, pos: Box<dyn Fn(u32) -> Option<[f64; 3]> + Send>,
-    age: Box<dyn Fn(u32) -> Option<f64> + Send>,
+    age: Box<dyn Fn(u32) -> Option<f64> + Send>, ik: Box<dyn Fn([f64; 3], [f64; 3], [f64; 5]) -> Option<[f64; 5]> + Send>,
+    shape: Box<dyn Fn(u32) -> Option<([f64; 3], f64)> + Send>,
 ) {
     std::thread::Builder::new()
         .name("arm-exec".into())
@@ -612,12 +746,14 @@ pub fn start_watcher(
                 let Some(e) = next else { continue };
                 let pid = e["plan_id"].as_str().unwrap_or("").to_string();
                 done.insert(pid.clone());
-                let id = e["id"].as_u64().unwrap_or(0) as u32;
-                let place = if e["kind"] == "place" { e["x"].as_f64().zip(e["y"].as_f64()).map(|(x, y)| [x, y]) } else { None };
-                eprintln!("arm: 실행 {pid} O{id} {place:?}");
+                let Some((id, task)) = Task::from_intent(&e) else {
+                    *LAST.lock().unwrap() = Some(json!({"plan_id": pid, "ok": false, "error": format!("unknown intent kind {}", e["kind"])}));
+                    continue;
+                };
+                eprintln!("arm: 실행 {pid} O{id} {task:?}");
                 *LAST.lock().unwrap() = Some(json!({"plan_id": pid, "running": true, "t": now}));
-                let ctx = Ctx { plan: &*plan, ticks_now: ticks_now(), photo: &*photo, pos: &*pos, age: &*age, meta: json!({"intent": e, "command": e["title"]}), fk: &*fk };
-                let mut r = execute(&ctx, id, place, &servo_addr);
+                let ctx = Ctx { plan: &*plan, ticks_now: ticks_now(), photo: &*photo, pos: &*pos, age: &*age, ik: &*ik, shape: &*shape, meta: json!({"intent": e, "command": e["title"]}), fk: &*fk };
+                let mut r = execute_task(&ctx, id, task, &servo_addr);
                 r["plan_id"] = json!(pid);
                 r["t"] = json!(crate::source::now());
                 eprintln!("arm: {pid} 끝 ok={} {}", r["ok"], r["error"]);

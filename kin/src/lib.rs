@@ -393,6 +393,53 @@ impl Robot {
         }
     }
 
+    /// 집게 기준점(gripperframe) 자리 IK: tcp 를 target 에, 접근 축(gripperframe x)을 approach 쪽으로(위에서 누르기 · 밀기).
+    /// view_ik 와 같은 감쇠 최소제곱. 관절 5 개(rad)와 위치 오차(m)
+    pub fn tcp_ik(&self, target: V3, approach: V3, seed: &[f64; 5]) -> Option<([f64; 5], f64)> {
+        let want = unit(approach);
+        let mut q = *seed;
+        let f = |q: &[f64; 5]| -> [f64; 6] {
+            let t = self.tcp(&[q[0], q[1], q[2], q[3], q[4], 0.0]);
+            let ep = sub(target, t.p);
+            let ax = col(&t.r, 0);
+            let er = cross(ax, want);
+            [ep[0], ep[1], ep[2], 0.05 * er[0], 0.05 * er[1], 0.05 * er[2]]
+        };
+        for _ in 0..300 {
+            let e = f(&q);
+            let mut jac = [[0.0; 5]; 6];
+            for j in 0..5 {
+                let mut q2 = q;
+                q2[j] += 1e-5;
+                let e2 = f(&q2);
+                for i in 0..6 {
+                    jac[i][j] = -(e2[i] - e[i]) / 1e-5;
+                }
+            }
+            let mut a = [[0.0; 6]; 6];
+            for i in 0..6 {
+                for k in 0..6 {
+                    a[i][k] = (0..5).map(|j| jac[i][j] * jac[k][j]).sum::<f64>() + if i == k { 1e-5 } else { 0.0 };
+                }
+            }
+            let y = solve6(a, e);
+            let mut small = true;
+            for j in 0..5 {
+                let d: f64 = (0..6).map(|i| jac[i][j] * y[i]).sum();
+                q[j] = (q[j] + d.clamp(-0.2, 0.2)).clamp(self.limits[j].0, self.limits[j].1);
+                if d.abs() > 1e-7 {
+                    small = false;
+                }
+            }
+            if small {
+                break;
+            }
+        }
+        let e = f(&q);
+        let pe = (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt();
+        (pe < 0.004).then_some((q, pe))
+    }
+
     /// 확인용 보기 자세: 물체 o 를 카메라 광축 가운데에 두고, 물체 위 h 높이 · 베이스 쪽으로 back 만큼 물러선 카메라 위치.
     /// 여러 (h, back) 조합을 감쇠 최소제곱(수치 자코비안)으로 풀어 오차가 가장 작은 것. 관절 5 개(rad), 오차(m, rad)
     pub fn view_ik(&self, o: V3, seed: &[f64; 5]) -> Option<ViewSol> {

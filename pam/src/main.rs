@@ -675,6 +675,22 @@ fn run(a: Args, sh: Arc<Shared>) {
                         None
                     })
                 },
+                {
+                    let rb = app.lock().unwrap().mem.robot.clone();
+                    Box::new(move |p: [f64; 3], ax: [f64; 3], seed: [f64; 5]| rb.tcp_ik(p, ax, &seed).map(|r| r.0))
+                },
+                {
+                    let ap6 = app.clone();
+                    Box::new(move |i: u32| {
+                        for _ in 0..10 {
+                            if let Ok(g) = ap6.try_lock() {
+                                return g.mem.objects.iter().find(|o| o.id == i).map(|o| (o.size, o.yaw));
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        None
+                    })
+                },
             );
             eprintln!("arm: 실행 감시 켬(agent [execute] enabled = {})", arm::enabled());
         }
@@ -705,6 +721,8 @@ fn run(a: Args, sh: Arc<Shared>) {
             let at = app.clone();
             agent::world::set_twin_hook(Box::new(move |id: u32, to: Option<[f64; 2]>| twin_plan(&at, id, &to.map(|p| p.to_vec()).unwrap_or_default())));
         }
+        // 에이전트가 마지막 실팔 결과(결과 코드)를 봄
+        agent::world::set_exec_hook(Box::new(arm::last));
         let extra = match agent_for(&app, text.clone(), &qv, &a.mem) {
             Some(ag) => agent::http::extra(ag, Some(pam_extra)),
             None => pam_extra,
@@ -1376,16 +1394,25 @@ fn server_handler(
                     "scene_points_ply": "scene_points.ply", "objects": objs}))
             }
             "/api/arm/dry" => {
-                // 실행 연습(팔에 아무것도 보내지 않음): ?plan_id=<뷰어 Confirm 계획> 또는 ?id=<물체>&to=x,y. 같은 순서 · 같은 계획으로 낼 명령 목록
-                let (id, place) = match req.arg("plan_id").and_then(|p| arm::find_intent_any(&intents_path, p)) {
-                    Some(e) => (e["id"].as_u64().unwrap_or(0) as u32, e["x"].as_f64().zip(e["y"].as_f64()).map(|(x, y)| [x, y])),
-                    None => (
-                        req.arg("id").and_then(|x| x.trim_start_matches('O').parse().ok()).unwrap_or(0),
-                        req.arg("to").and_then(|t| {
+                // 실행 연습(팔에 아무것도 보내지 않음): ?plan_id=<뷰어 Confirm 계획> 또는 ?id=<물체>&to=x,y(놓기) 또는 &push_to=x,y(밀기)
+                let task = req.arg("plan_id").and_then(|p| arm::find_intent_any(&intents_path, p)).and_then(|e| arm::Task::from_intent(&e));
+                let (id, task) = match task {
+                    Some(t) => t,
+                    None => {
+                        let id: u32 = req.arg("id").and_then(|x| x.trim_start_matches('O').parse().ok()).unwrap_or(0);
+                        let xy = |k: &str| req.arg(k).and_then(|t| {
                             let v: Vec<f64> = t.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                             (v.len() >= 2).then(|| [v[0], v[1]])
-                        }),
-                    ),
+                        });
+                        match xy("push_to") {
+                            Some(to) => {
+                                let from = app.try_lock().ok().and_then(|g| g.mem.objects.iter().find(|o| o.id == id).map(|o| [o.pos[0], o.pos[1]])).unwrap_or(to);
+                                let d = [to[0] - from[0], to[1] - from[1]];
+                                (id, arm::Task::Push { from, to, dir: d })
+                            }
+                            None => (id, arm::Task::Pick(xy("to"))),
+                        }
+                    }
                 };
                 let ticks = arm_ticks_now();
                 let ap = app.clone();
@@ -1393,6 +1420,7 @@ fn server_handler(
                 let grip_stop: f64 = req.arg("grip_stop").and_then(|x| x.parse().ok()).unwrap_or(1500.0);
                 let nophoto = || None;
                 let rb = app.lock().unwrap().mem.robot.clone();
+                let rb2 = rb.clone();
                 let fk = move |t: &[f64; 6]| -> Value {
                     let q = kin::ticks_to_rad(t);
                     let tp = rb.tcp(&q);
@@ -1400,9 +1428,13 @@ fn server_handler(
                     let open = 0.012 + 0.078 * kin::grip_norm_from_ticks(t[5]);
                     json!({"tcp": tp.p, "jaw_axis": ax, "jaw_mid": [tp.p[0] + ax[0] * open / 2.0, tp.p[1] + ax[1] * open / 2.0, tp.p[2] + ax[2] * open / 2.0]})
                 };
+                let ik = move |p: [f64; 3], ax: [f64; 3], seed: [f64; 5]| rb2.tcp_ik(p, ax, &seed).map(|r| r.0);
                 let ap2 = app.clone();
                 let pos = move |i: u32| ap2.try_lock().ok().and_then(|g| g.mem.objects.iter().find(|o| o.id == i).map(|o| o.pos));
-                srv::Response::json(&arm::dry_run(&arm::Ctx { plan: &plan, ticks_now: ticks, photo: &nophoto, pos: &pos, age: &|_| Some(0.0), meta: Value::Null, fk: &fk }, id, place, grip_stop))
+                let ap3 = app.clone();
+                let shape = move |i: u32| ap3.try_lock().ok().and_then(|g| g.mem.objects.iter().find(|o| o.id == i).map(|o| (o.size, o.yaw)));
+                let ctx = arm::Ctx { plan: &plan, ticks_now: ticks, photo: &nophoto, pos: &pos, age: &|_| Some(0.0), meta: Value::Null, fk: &fk, ik: &ik, shape: &shape };
+                srv::Response::json(&arm::dry_run(&ctx, id, task, grip_stop))
             }
             "/api/arm/exec" => {
                 // 실물 실행 상태(마지막 실행 결과). 실행은 뷰어 Confirm(intents.jsonl requested)으로만 시작
