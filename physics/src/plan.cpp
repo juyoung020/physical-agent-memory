@@ -829,7 +829,6 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
       double t = std::min(1.0, (s + 1) / (0.8 * nseg));
       for (int i = 0; i < g.nu; i++) c.w.ctrl[i] = wp[k][i] + (wp[k + 1][i] - wp[k][i]) * t;
       step(g, c.w, c.cap);
-      if (getenv("PP_DEBUG2") && c.w.cnt[C_NCON]) fprintf(stderr, "  roll %d s%d ncon %d g %d %d dist %.4f pos %.3f %.3f %.3f planez %.3f\n", pi, s, c.w.cnt[C_NCON], c.w.contact[0].geom[0], c.w.contact[0].geom[1], c.w.contact[0].dist, c.w.contact[0].pos[0], c.w.contact[0].pos[1], c.w.contact[0].pos[2], c.w.geom_xpos[2]);
     }
     for (int i = 0; i < 5; i++) r.track_error = std::max(r.track_error, std::fabs(c.w.qpos[i] - wp[k + 1][i]));
   }
