@@ -289,7 +289,9 @@ pub fn main(args: &[String]) {
             // mapeval ortho <ply> <out.png> [해상도 mm]
             let pts = read_ply(&crate::home(&args[1]));
             let res = args.get(3).and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.0) / 1000.0;
-            let (img, w, h) = ortho(&pts, -0.15, -0.45, 0.6, 0.45, res);
+            // 범위(선택): x0 y0 x1 y1
+            let bb: Vec<f64> = args.get(4..8).map(|s| s.iter().map(|x| x.parse().unwrap()).collect()).unwrap_or_else(|| vec![-0.15, -0.45, 0.6, 0.45]);
+            let (img, w, h) = ortho(&pts, bb[0], bb[1], bb[2], bb[3], res);
             let _ = std::fs::write(crate::home(&args[2]), common::img::png_rgb(w as u32, h as u32, &img));
         }
         Some("pitch") => {
