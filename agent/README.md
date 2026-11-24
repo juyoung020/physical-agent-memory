@@ -39,8 +39,10 @@ The session state is a struct — goal, recent objects, plan awaiting confirmati
 
 Every primitive returns numbers and a code: `ok`, `hand_full`, `hand_empty`, `too_wide`, `unreachable` (with `reach_mm`, `move_closer_cm`),
 `collision`, `blocked_by`, `no_place`, `placed_off`, `dropped`, `needs_confirmation`, or a timeout error. Execution is simulated: the session's
-sim scene (held object, moved objects) changes and later tools see it. With `[execute] enabled = true` a step stops at `needs_confirmation`
-with a card for the user's Confirm. The local router's move and pick previews use the same checks.
+sim scene (held object, moved objects) changes and later tools see it. With real-arm execution on, each step also leaves a Confirm card
+(`real_card`; the place card runs pick + place, `look` on a gone object leaves a survey card) and `pam/src/arm.rs` runs it after Confirm.
+Execution is off in the repository (`[execute] enabled = false`); turn it on per machine with `PAM_AGENT_EXECUTE=1` (e.g. `data/serve.env`)
+or `agent/config.local.toml` (git-ignored, merged over `config.toml`). The local router's move and pick previews use the same checks.
 
 Results are compact JSON with units in the names (`x_cm`, `grip_width_mm`). Coordinates: robot base, x forward, y left.
 Left/right/front/behind are as seen from the robot base (front = toward the robot).

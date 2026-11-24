@@ -40,6 +40,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Physics grasp planner C ABI (libpamplan.so), served as `/api/twin/plan`.
 - LLM agent chat in the server and the viewer (`/api/chat`, agent crate in the workspace).
 - Agent: local-first router (common commands without a model), haiku → sonnet cascade, answer count check, look-alike check in grasp plans, and a per-model eval (`docs/agent.md`).
+- Real-arm execution is off in the repository config; turn it on per machine with `PAM_AGENT_EXECUTE=1` or `agent/config.local.toml`.
 - Agent leaves a Confirm card per real-arm step (place covers pick + place, push intents for arm.rs) and recovers from real-arm failure codes (re-look and retry, push blockers, stop after two failures).
 - Agent acts on vague requests without asking (most plausible reading, one line on how it read it); place can shift an object in a direction and clears blockers by pushing them; action requests use Sonnet.
 - Agent primitives look, pick, place, push, move_to and gripper: each pre-checks (clearance, IK, physics planner), executes in a simulated scene, post-checks, and returns numbers and a code; the model plans, retries and asks with them.

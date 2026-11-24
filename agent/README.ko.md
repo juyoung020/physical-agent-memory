@@ -39,8 +39,9 @@ PAM 의 LLM 에이전트 층. 사람이 휴대폰 뷰어에 명령을 쓰면 —
 
 기본 동작은 숫자와 결과 코드를 돌려준다: `ok` · `hand_full` · `hand_empty` · `too_wide` · `unreachable`(`reach_mm` · `move_closer_cm`) ·
 `collision` · `blocked_by` · `no_place` · `placed_off` · `dropped` · `needs_confirmation`, 또는 시간 초과 오류. 실행은 시뮬이다: 세션의 시뮬 장면
-(쥔 물체 · 옮긴 물체)이 바뀌고 뒤 도구가 그것을 본다. `[execute] enabled = true` 면 단계마다 `needs_confirmation` 카드에서 멈추고,
-사용자 확인을 기다린다. 로컬 라우터의 옮기기 · 집기 미리보기도 같은 검사를 쓴다.
+(쥔 물체 · 옮긴 물체)이 바뀌고 뒤 도구가 그것을 본다. 실팔 실행이 켜져 있으면 단계마다 확인 카드(`real_card`)도 남기고(놓기 카드 = 집기 + 놓기,
+없어진 물체의 `look` = 책상 훑기 survey 카드) Confirm 뒤 `pam/src/arm.rs` 가 실행한다. 저장소 기본은 꺼짐(`[execute] enabled = false`), 켜기는
+기계마다 `PAM_AGENT_EXECUTE=1`(예 `data/serve.env`) 또는 `agent/config.local.toml`(git 밖, `config.toml` 위에 합침). 로컬 라우터의 옮기기 · 집기 미리보기도 같은 검사를 쓴다.
 
 결과는 짧은 JSON, 단위는 이름에(`x_cm`, `grip_width_mm`). 좌표는 로봇 베이스(x 앞, y 왼쪽).
 왼쪽 · 오른쪽 · 앞 · 뒤는 로봇 받침에서 본 쪽(앞 = 로봇 쪽).
