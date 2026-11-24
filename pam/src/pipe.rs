@@ -15,9 +15,10 @@ pub enum Segmenter {
 
 pub struct Perception {
     pub seg: Segmenter,
-    /// 카메라 자세가 확실한지(지도 쪽 게이트가 장면마다 넣음, 기본 참): 거짓이면 기억은 자리 · 증거를 고치지 않고,
-    /// 집게 상대좌표는 이 장면을 live 로 쓰지 않음(기억으로 낮춤)
+    /// 3D 점 지도용 자세 확신(지도 쪽 SLAM↔FK 일치 게이트가 장면마다 넣음, 기본 참) — 지도 넣기에만
     pub pose_ok: bool,
+    /// 사진 · 관절 시각 짝이 맞는지(카메라 서버 pos_at_frame 이 있거나 녹화 재생) — 기억용 자세 확신에 씀
+    pub frame_synced: bool,
     /// 지난 장면에 팔이 움직이고 있었는지(멈춘 순간 키 사진)
     pub was_moving: bool,
     /// SAM 3 키 사진 간격(초, 2–5 Hz). 일꾼이 바쁘면 다음 장면으로 미룸
@@ -187,6 +188,11 @@ pub fn encode_jpg(rgb: &[u8], w: usize, h: usize, r: [usize; 4]) -> Option<Vec<u
 }
 
 impl Perception {
+    /// 기억용 자세 확신(사용자 결정 ②): 팔이 멈춰 있고(관절 속도 문턱 아래) 사진 · 관절 시각 짝이 맞으면 FK 자세로 충분.
+    /// SLAM↔FK 일치는 3D 점 지도 넣기에만(물체 발자국은 FK 광선 ∩ 책상이라 SLAM 자세를 쓰지 않음)
+    pub fn mem_pose_ok(&self, moving: bool) -> bool {
+        !moving && self.frame_synced
+    }
     /// 비동기 여러 시점 깊이(있으면 참): 지금 장면을 일꾼에 맡기고(비어 있을 때), 끝난 결과를 책상에 맞춰 지도에 넣음
     fn depth_async(pmap: &mut crate::pointmap::HeightMap, mono: &Option<crate::depth::Mono>, ms: &mut (f64, f64), pose_ok: &mut bool, robot: &kin::Robot, rgb: &[u8], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, q: &[f64; 6], t: f64, excl: &Excl) -> bool {
         let Some(wk) = mono.as_ref().and_then(|m| m.worker.as_ref()) else { return false };
@@ -437,7 +443,21 @@ impl Perception {
             }
             if keep {
                 // 발자국(자리 · 크기 · 외곽선)은 책상 평면 + 높이로(단안 깊이는 물체 점 · 높이에만): 단안 깊이 xy 는 물체를 줄여 보임
-                if let Some(fp) = memory::geom::footprint(&d.mask, [d.x0, d.y0, d.x1, d.y1], &cam, &intr, self.depth.as_ref(), self.plane_h) {
+                // 투영 평면 높이: 같은 자리(4 cm 안)에 높이를 아는 기억 물체가 있으면 그 높이의 0.6 배(윗면 + 앞 옆면 화소의 절충),
+                // 없으면 고정 plane_h. 사선 시점에서 높이를 H 틀리면 중심이 약 H·tanθ 밀림
+                let fp0 = memory::geom::footprint(&d.mask, [d.x0, d.y0, d.x1, d.y1], &cam, &intr, self.depth.as_ref(), self.plane_h);
+                let h_obj = fp0.as_ref().and_then(|f| {
+                    mem.objects
+                        .iter()
+                        .filter(|o| (0.004..0.10).contains(&o.size[2]) && ((o.pos[0] - f.ctr[0]).powi(2) + (o.pos[1] - f.ctr[1]).powi(2)).sqrt() < 0.04)
+                        .min_by(|a, b| ((a.pos[0] - f.ctr[0]).hypot(a.pos[1] - f.ctr[1])).total_cmp(&(b.pos[0] - f.ctr[0]).hypot(b.pos[1] - f.ctr[1])))
+                        .map(|o| 0.6 * o.size[2])
+                });
+                let fpr = match h_obj {
+                    Some(hh) if (hh - self.plane_h).abs() > 0.001 => memory::geom::footprint(&d.mask, [d.x0, d.y0, d.x1, d.y1], &cam, &intr, self.depth.as_ref(), hh).or(fp0),
+                    _ => fp0,
+                };
+                if let Some(fp) = fpr {
                     if fp.len >= 0.012 && fp.len <= 0.30 && fp.wid >= 0.004 {
                         let partial = d.x0 <= 3 || d.y0 <= 3 || d.x1 + 3 >= w || d.y1 + 3 >= h;
                         kept.push((k, fp, partial));
@@ -533,7 +553,8 @@ impl Perception {
         };
         let excluded = |u: f64, v: f64| ex.contains(u, v);
         let _ = held_dets;
-        let frame = Frame { t, cam, intr, joints, grip: state[5], tcp, jaw_axis, moving, pose_ok: self.pose_ok, obs, covered: &covered_any, excluded: &excluded };
+        // 기억용 자세 확신(사용자 결정 2026-11-24): 팔이 멈췄고 사진 · 관절 시각 짝이 맞으면 FK 자세를 믿음. SLAM↔FK 일치(self.pose_ok)는 점 지도 넣기에만
+        let frame = Frame { t, cam, intr, joints, grip: state[5], tcp, jaw_axis, moving, pose_ok: self.mem_pose_ok(moving), obs, covered: &covered_any, excluded: &excluded };
         let rgb_ref = &rgb;
         let mut recheck = |bb: &[usize; 4]| -> Option<Vec<f32>> {
             let (x0, y0, x1, y1) = (bb[0].min(w), bb[1].min(h), bb[2].min(w), bb[3].min(h));
@@ -598,7 +619,7 @@ impl Perception {
                 let pts = crate::pointmap::mask_points(&rgb, w, &dets[*k], &cam, &intr, depth, self.plane_h);
                 let Some(o) = mem.objects.iter_mut().find(|o| o.id == *id) else { continue };
                 // 집게 기준 잡기(live): 이번 사진의 점만으로, 같은 q 의 집게 자세와 함께(카메라 → 집게 고정 변환만 남음)
-                if pts.len() > 20 && self.pose_ok {
+                if pts.len() > 20 && self.mem_pose_ok(moving) {
                     let xyz: Vec<[f64; 3]> = pts.iter().map(|(p, _)| [p[0] as f64, p[1] as f64, p[2] as f64]).collect();
                     if let Some(g) = memory::geom::grasps_from_points(&xyz, memory::store::MAX_OPEN - 0.015).into_iter().next() {
                         let yaw = kept[j].1.yaw;
@@ -618,10 +639,15 @@ impl Perception {
                     if o.mesh.is_none() {
                         o.grasps3 = memory::geom::grasps_from_points(&xyz, memory::store::MAX_OPEN - 0.015);
                     }
-                    if self.mono.is_some() && xyz.len() >= 30 {
-                        let mut zs: Vec<f64> = xyz.iter().map(|q| q[2]).collect();
-                        zs.sort_by(|a, b| a.total_cmp(b));
-                        let hz = zs[(zs.len() as f64 * 0.95) as usize] - kin::DESK_Z;
+                    // 높이: 여러 장 · 여러 시점이 맞춘 점 지도의 발자국 안 윗면(HeightMap::top_height, 데모 지우개 12 mm → p50 12.5 mm),
+                    // 지도 칸이 모자라면 이번 물체 점(단안)의 95 % 값
+                    let top = self.pmap.top_height(&kept[j].1.hull, 20);
+                    if top.is_some() || (self.mono.is_some() && xyz.len() >= 30) {
+                        let hz = top.unwrap_or_else(|| {
+                            let mut zs: Vec<f64> = xyz.iter().map(|q| q[2]).collect();
+                            zs.sort_by(|a, b| a.total_cmp(b));
+                            zs[(zs.len() as f64 * 0.95) as usize] - kin::DESK_Z
+                        });
                         if (0.002..0.15).contains(&hz) {
                             o.size[2] = hz;
                             o.pos[2] = kin::DESK_Z + hz / 2.0;

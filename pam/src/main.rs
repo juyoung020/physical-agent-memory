@@ -292,7 +292,7 @@ fn perception(a: &Args, sh: &Shared) -> pipe::Perception {
     };
     let eq = embedq::Worker::start(sh.emb.clone(), sh.dino.clone(), sh.vocab.clone());
     pipe::Perception {
-        seg, pose_ok: true, was_moving: false, key_every: 1.0 / a.seg_hz.max(0.1), seg_sync: !a.live && !a.realtime, eq, depth: Box::new(kin::DeskPlane { desk_z: kin::DESK_Z }), mono, depth_ms: 0.0, plane_h: 0.006,
+        seg, pose_ok: true, frame_synced: true, was_moving: false, key_every: 1.0 / a.seg_hz.max(0.1), seg_sync: !a.live && !a.realtime, eq, depth: Box::new(kin::DeskPlane { desk_z: kin::DESK_Z }), mono, depth_ms: 0.0, plane_h: 0.006,
         pmap: Default::default(), obj_pts: Default::default(), obj_dirty: Default::default(), pmap_ms: 0.0, cur_path: None, live: Default::default(), names: sh.vocab.names.iter().cloned().collect(), det_labels: vec![], mq: sh.sam3d.clone().map(meshq::Worker::start), meshes: Default::default(), mesh_dirty: Default::default(), keys: Default::default(), mvs_ms: 0.0, mvs_pts: 0,
     }
 }
@@ -899,6 +899,8 @@ fn run(a: Args, sh: Arc<Shared>) {
         let dropped = if last_seq > 0 { seq - last_seq - 1 } else { 0 };
         last_seq = seq;
         let moving = speed > a.speed_gate;
+        // 사진 · 관절 시각 짝: 공유 메모리 pos_at_frame 이 있으면 참, 소켓(도착 시각 − 지연 추정)이면 거짓
+        per.frame_synced = live.frame_pos.lock().unwrap().is_some();
         if let Some(r) = &rec {
             r.push(seq, tf, jpg.clone(), state, speed, ticks.clone(), *live.frame_pos.lock().unwrap());
         }
