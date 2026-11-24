@@ -348,6 +348,13 @@ pub fn main(args: &[String]) {
             let sh = shots(&robot, &recs, kin::CAM_LAG_S, 1);
             println!("{}", stereounit(&sh));
         }
+        Some("planpts") => {
+            // mapeval planpts <scene_points.ply>: 저장된 지도를 읽어 계획기 격자 점 수(서버 재시작 직후와 같은 상태)
+            let mut m = crate::pointmap::HeightMap::default();
+            let n = m.load_ply(&crate::home(&args[1]));
+            let pp = m.plan_points(&[]);
+            println!("{}", serde_json::json!({"loaded": n, "plan_points": pp.len()}));
+        }
         Some("px2desk") => {
             // mapeval px2desk <관절 5 rad, 쉼표> <u> <v> <높이 mm>: 화소 광선 ∩ 책상 위 높이 평면(mm)
             let q5: Vec<f64> = args[1].split(',').map(|x| x.parse().unwrap()).collect();

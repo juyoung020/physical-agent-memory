@@ -831,7 +831,7 @@ impl HeightMap {
             self.changed = true;
         }
     }
-    /// 저장해 둔 점 지도(scene_points.ply)를 읽어 이어 감: 점마다 surfel 하나(무게 2, 확인된 것으로)
+    /// 저장해 둔 점 지도(scene_points.ply)를 읽어 이어 감: 점마다 surfel 하나(무게 2, 확인된 것으로 — 지지 3 · 장면 3)
     pub fn load_ply(&mut self, p: &std::path::Path) -> usize {
         let Ok(b) = std::fs::read(p) else { return 0 };
         let Some(i) = b.windows(11).position(|w| w == b"end_header\n").map(|i| i + 11) else { return 0 };
@@ -852,7 +852,8 @@ impl HeightMap {
             }
             let e = self.cells.entry(key(q)).or_insert_with(|| Surfel::new(q, 0));
             e.add(q, nr, [c[co] as f32, c[co + 1] as f32, c[co + 2] as f32], 2.0, false, 1.0, q, 0, (q[2] - kin::DESK_Z).abs() < 1e-4);
-            e.support = e.support.max(2);
+            // 저장된 점은 내보낼 때 이미 여러 시점 확인을 통과한 칸: 계획기 격자(지지 3 이상)에도 들어가게 3
+            e.support = e.support.max(3);
             e.frames = e.frames.max(3);
             e.multi = true;
             n += 1;
