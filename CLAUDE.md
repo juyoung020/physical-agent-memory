@@ -37,5 +37,6 @@
 ## 커밋
 - 작업 단위(목표 하나가 끝까지 된 상태)마다 한 번: 코드 + 문서 + CHANGELOG 항목을 함께.
 - 커밋 메시지: 첫 줄 = 해낸 것(한국어), 본문 = 핵심 변경 · 수치. 작성자 `juyoung020 <151780134+juyoung020@users.noreply.github.com>`, 작성자 줄만(공동 작성자 줄 없음).
+- 공유 작업 트리에서 `git checkout -- <파일>` · `git stash` · `git reset` 처럼 다른 담당의 미커밋 변경을 지울 수 있는 명령은 쓰지 않는다. diff 를 만들 때는 따로 worktree(`git worktree add`)에서 한다.
 - 공유 파일(`pam/src/pipe.rs` · `pam/src/main.rs` · 워크스페이스 `Cargo.toml`)은 통합 담당만 커밋한다. 다른 담당은 diff 를 통합 담당에게 넘기고, 통합 담당이 병합 · 빌드 · `pam e2e` 확인 뒤 커밋한다.
 - 원격은 비공개 GitHub `juyoung020/physical-agent-memory`(origin). 작업 단위마다 커밋한 뒤 `git pull --rebase` 하고 `git push`. 토큰 · 가중치 · data/ · models/ 는 올리지 않는다. 다른 에이전트 폴더의 변경은 커밋하지 않는다.
