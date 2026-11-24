@@ -355,6 +355,69 @@ fn twin_req(app: &Arc<Mutex<App>>, id: u32, to: &[f64], push: Option<([f64; 3], 
     rx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| json!({"error": "planner timeout (2 s)", "candidates": []}))
 }
 
+/// 찾기(survey) 보기 자세 격자: 손 닿는 책상(로봇에서 0.10–0.42 m, x 0.12–0.42, y ±0.30)을 겨냥 점 격자로 덮음.
+/// 간격 = 가운데(0.26, 0) 보기 자세의 책상 위 시야 크기 × 0.7(겹침 30 %). 보기 자세는 kin::view_ik(카메라 아래 향함, 물체 위 16–24 cm),
+/// 줄마다 방향을 바꿔(지그재그) 움직임을 줄임. 집게는 열어 둠(시야 가림 줄임)
+fn survey_poses(robot: &kin::Robot) -> Vec<([f64; 2], [f64; 6])> {
+    use kin::DepthSource;
+    let intr = robot.intrinsics(640, 480);
+    let dp = kin::DeskPlane { desk_z: kin::DESK_Z };
+    let mut seed = [0.0, -0.1, 0.3, 1.2, 0.0];
+    let foot = |q: &[f64; 5]| -> Option<(f64, f64)> {
+        let cam = robot.camera(&[q[0], q[1], q[2], q[3], q[4], 0.0]);
+        let c: Vec<[f64; 3]> = [(0.0, 0.0), (640.0, 0.0), (640.0, 480.0), (0.0, 480.0)].iter().filter_map(|&(u, v)| dp.point(&cam, &intr, u, v, 0.0)).collect();
+        (c.len() == 4).then(|| {
+            let ext = |k: usize| c.iter().map(|p| p[k]).fold(f64::MIN, f64::max) - c.iter().map(|p| p[k]).fold(f64::MAX, f64::min);
+            (ext(0), ext(1))
+        })
+    };
+    let Some(mid) = robot.view_ik([0.26, 0.0, kin::DESK_Z], &seed) else { return vec![] };
+    let (fx, fy) = foot(&mid.joints).unwrap_or((0.15, 0.20));
+    let (sx, sy) = ((0.7 * fx).clamp(0.04, 0.20), (0.7 * fy).clamp(0.04, 0.20));
+    let mut out = vec![];
+    let mut x = 0.12;
+    let mut row = 0;
+    while x <= 0.42 + 1e-9 {
+        let n = (0.60 / sy).ceil() as i32;
+        let mut ys: Vec<f64> = (0..=n).map(|k| -0.30 + 0.60 * k as f64 / n.max(1) as f64).collect();
+        if row % 2 == 1 {
+            ys.reverse();
+        }
+        for y in ys {
+            let r = (x * x + y * y).sqrt();
+            if !(0.10..=0.42).contains(&r) {
+                continue;
+            }
+            if let Some(s) = robot.view_ik([x, y, kin::DESK_Z], &seed).filter(|s| s.pos_err_m <= 0.02 && s.ang_err_rad <= 0.2) {
+                seed = s.joints;
+                let t = kin::rad_to_ticks(&s.joints);
+                out.push(([x, y], [t[0] as f64, t[1] as f64, t[2] as f64, t[3] as f64, t[4] as f64, 2280.0]));
+            }
+        }
+        x += sx;
+        row += 1;
+    }
+    out
+}
+
+/// 찾기 확인: 물체 id 가 시각 t 뒤에 다시 보였고 옮겨짐이 아님(이름 · 크기 · 개체 특징 확인을 거친 갱신) → found. 아니면 같은 이름의 새 후보가
+/// t 뒤에 생겼으면 pending(사진 벡터 · 개체 특징 확인 대기)
+fn found_since(app: &Arc<Mutex<App>>, id: u32, t: f64) -> Option<Value> {
+    let g = (0..20).find_map(|_| app.try_lock().ok().or_else(|| { std::thread::sleep(Duration::from_millis(5)); None }))?;
+    let o = g.mem.objects.iter().find(|o| o.id == id)?;
+    if o.state != memory::State::Moved && o.last_seen >= t {
+        return Some(json!({"found": true, "id": id, "name": o.name, "pos": o.pos, "state": format!("{:?}", o.state).to_lowercase(), "last_seen": o.last_seen}));
+    }
+    let cands: Vec<Value> = g
+        .mem
+        .objects
+        .iter()
+        .filter(|c| c.id != id && c.first_seen >= t - 1.0 && c.name_p >= 0.5 && memory::query::same_word(&c.name, &o.name))
+        .map(|c| json!({"id": c.id, "pos": c.pos, "n_obs": c.n_obs}))
+        .collect();
+    (!cands.is_empty()).then(|| json!({"found": false, "pending": true, "candidates": cands}))
+}
+
 /// 에이전트 세계(agent::world::Host): 기억 · 글 인코더 · 이름 표 · 집게 기준 잡기 · 로봇 모델을 PAM 의 것으로
 fn agent_for(app: &Arc<Mutex<App>>, text: Option<Arc<vision::text::TextEnc>>, qv: &[(String, Arc<Vec<f32>>)], dir: &Path) -> Option<Arc<agent::Agent>> {
     let (a1, a2) = (app.clone(), app.clone());
@@ -671,6 +734,14 @@ fn run(a: Args, sh: Arc<Shared>) {
                 {
                     let ap = app.clone();
                     Box::new(move |i: u32, s: [f64; 3], g: [f64; 3]| twin_push(&ap, i, s, g))
+                },
+                {
+                    let rb = app.lock().unwrap().mem.robot.clone();
+                    Box::new(move || survey_poses(&rb))
+                },
+                {
+                    let ap = app.clone();
+                    Box::new(move |i: u32, t: f64| found_since(&ap, i, t))
                 },
                 {
                     let l3 = live.clone();
@@ -1450,6 +1521,7 @@ fn server_handler(
                                 let d = [to[0] - from[0], to[1] - from[1]];
                                 (id, arm::Task::Push { from, to, dir: d })
                             }
+                            None if req.arg("survey").is_some() => (id, arm::Task::Survey),
                             None => (id, arm::Task::Pick(xy("to"))),
                         }
                     }
@@ -1475,7 +1547,11 @@ fn server_handler(
                 let shape = move |i: u32| ap3.try_lock().ok().and_then(|g| g.mem.objects.iter().find(|o| o.id == i).map(|o| (o.size, o.yaw)));
                 let ap5 = app.clone();
                 let push = move |i: u32, s: [f64; 3], g: [f64; 3]| twin_push(&ap5, i, s, g);
-                let ctx = arm::Ctx { plan: &plan, push: &push, ticks_now: ticks, photo: &nophoto, pos: &pos, age: &|_| Some(0.0), meta: Value::Null, fk: &fk, ik: &ik, shape: &shape };
+                let rb3 = app.lock().unwrap().mem.robot.clone();
+                let survey = move || survey_poses(&rb3);
+                let ap6 = app.clone();
+                let found = move |i: u32, t: f64| found_since(&ap6, i, t);
+                let ctx = arm::Ctx { plan: &plan, push: &push, survey: &survey, found_since: &found, ticks_now: ticks, photo: &nophoto, pos: &pos, age: &|_| Some(0.0), meta: Value::Null, fk: &fk, ik: &ik, shape: &shape };
                 srv::Response::json(&arm::dry_run(&ctx, id, task, grip_stop))
             }
             "/api/arm/exec" => {

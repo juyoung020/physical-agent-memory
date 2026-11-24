@@ -77,6 +77,19 @@ pub fn look(a: &Value, s: &mut Session, w: &dyn World, l: &Loaded, fx: &mut Effe
         })();
     });
     let mut v = out?;
+    // 실팔 찾기(survey): 이 물체가 옮겨짐 · 2 분 넘게 못 봄이면 손 닿는 책상을 보기 자세 격자로 훑어 찾는 확인 카드(arm.rs Task::Survey)
+    if let Some(id) = arg_u(a, "id") {
+        let mut lost = false;
+        w.with_mem(&mut |m, t| {
+            lost = find(m, id).is_ok_and(|o| o.state == State::Moved || t - o.last_seen > 120.0);
+        });
+        if lost {
+            if let Some(card) = real_card(s, l, fx, "survey", vec![id], format!("survey: find O{id} on the desk"), &v) {
+                v["real_card"] = card;
+                v["survey"] = json!("the arm sweeps view poses over the reachable desk and stops when PAM re-identifies the object (name, size, appearance)");
+            }
+        }
+    }
     // 실팔 마지막 실행 결과(있으면): 결과 코드로 복구 판단
     if let Some(rr) = crate::world::last_real_run() {
         v["last_real_run"] = json!({"plan_id": rr["plan_id"], "code": crate::world::real_code(&rr), "stage": rr["stage"], "error": rr["error"], "grip_ticks": rr["result"]["grip_ticks"], "target_error_mm": rr["result"]["target_error_mm"], "attempts": rr["result"]["attempts"]});

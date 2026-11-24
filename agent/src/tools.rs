@@ -806,6 +806,11 @@ pub fn confirm(pid: &str, s: &mut Session, w: &dyn World, l: &Loaded) -> Result<
             e["x"] = json!(d["to_cm"][0].as_f64().map(|x| x / 100.0));
             e["y"] = json!(d["to_cm"][1].as_f64().map(|x| x / 100.0));
         }
+        "survey" => {
+            // arm.rs 찾기 의도: 물체 번호만(보기 자세 격자는 PAM 이 만듦)
+            e["kind"] = json!("survey");
+            e["id"] = json!(p.object_ids[0]);
+        }
         "push" => {
             // arm.rs push 의도: 물체 · 시작 · 끝 자리(m) · 방향(단위) · 거리(m). 닫은 집게로 물체 뒤에서 밀기
             e["kind"] = json!("push");

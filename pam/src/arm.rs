@@ -171,6 +171,10 @@ pub struct Ctx<'a> {
     pub ik: &'a dyn Fn([f64; 3], [f64; 3], [f64; 5]) -> Option<[f64; 5]>,
     /// 물체 크기(긴 변, 짧은 변, 높이)와 yaw(기억)
     pub shape: &'a dyn Fn(u32) -> Option<([f64; 3], f64)>,
+    /// 찾기(survey): 손 닿는 책상을 덮는 보기 자세 격자(겨냥한 책상 점 xy, 서보 틱), 다니는 순서대로
+    pub survey: &'a dyn Fn() -> Vec<([f64; 2], [f64; 6])>,
+    /// 찾기 확인: 물체가 시각 t 뒤에 기억에서 '확실히' 다시 보였나(옮겨짐이 이름 · 크기 · 개체 특징 확인으로 풀림) → {pos, …}
+    pub found_since: &'a dyn Fn(u32, f64) -> Option<Value>,
 }
 
 // ---- 실팔 시도 기록(data/real_trials/<시각>/): trial.json · joints.jsonl · 핵심 순간 사진, 그리고 실패 분류표 docs/results/real_failures.md ----
@@ -550,6 +554,8 @@ pub fn dry_run(ctx: &Ctx, id: u32, task: Task, grip_stop_ticks: f64) -> Value {
 pub enum Task {
     Pick(Option<[f64; 2]>),
     Push { from: [f64; 2], to: [f64; 2], dir: [f64; 2] },
+    /// 찾기: 옮겨짐 · 못 본 물체를 보기 자세 격자로 찾음(찾으면 멈추고 자리 보고, 집지 않음)
+    Survey,
 }
 impl Task {
     pub fn from_intent(e: &Value) -> Option<(u32, Task)> {
@@ -559,6 +565,7 @@ impl Task {
             "pick" => Some((id, Task::Pick(None))),
             "place" => Some((id, Task::Pick(e["x"].as_f64().zip(e["y"].as_f64()).map(|(x, y)| [x, y])))),
             "push" => Some((id, Task::Push { from: p2(&e["from"])?, to: p2(&e["to"])?, dir: p2(&e["dir"])? })),
+            "survey" | "look" => Some((id, Task::Survey)),
             _ => None,
         }
     }
@@ -567,7 +574,61 @@ fn run_task(bus: &mut dyn Bus, ctx: &Ctx, id: u32, task: Task) -> Value {
     match task {
         Task::Pick(place) => run(bus, ctx, id, place),
         Task::Push { from, to, dir } => run_push(bus, ctx, id, from, to, dir),
+        Task::Survey => run_survey(bus, ctx, id),
     }
+}
+
+/// 찾기: 보기 자세 격자(겹침 30 %, 카메라 아래 향함)를 차례로 돌며 자세마다 1.5 s 멈춰 PAM 이 그 물체를 확실히 다시 보는지 확인.
+/// 찾으면 그 자리에서 멈추고 쉬는 자세로(집지 않음). 자세 사이는 서보 보간 + 접촉 정지
+fn run_survey(bus: &mut dyn Bus, ctx: &Ctx, id: u32) -> Value {
+    let rest = ctx.ticks_now;
+    let mut stage = "plan";
+    let r: Result<Value, String> = (|| {
+        let poses = (ctx.survey)();
+        if poses.is_empty() {
+            return Err("survey: no reachable view poses".into());
+        }
+        let t0 = crate::source::now();
+        mark(ctx, "plan", json!({"survey_poses": poses.len(), "targets": poses.iter().map(|p| p.0).collect::<Vec<_>>(), "memory_pos": (ctx.pos)(id)}));
+        stage = "unfold";
+        bus.send(json!({"cmd": "torque", "on": true}))?;
+        let first = poses[0].1;
+        for &j in &UNFOLD {
+            bus.move_wait(&[(j, first[j])], SPEED)?;
+        }
+        bus.move_wait(&[(5, first[5])], SPEED)?;
+        stage = "survey";
+        for (k, (at, t)) in poses.iter().enumerate() {
+            if k > 0 {
+                let (p, _, _) = bus.state()?;
+                if servo_path(bus, &p, t, 40, true)? {
+                    return Err(format!("survey: contact while moving to view {k}"));
+                }
+            }
+            // 1.5 s 멈춰 보기(0.25 s 마다 확인). 같은 이름의 새 후보가 생겼으면(사진 벡터 · 개체 특징 확인 대기) 1.5 s 더
+            let arrive = crate::source::now();
+            let mut until = Instant::now() + Duration::from_millis(1500);
+            let mut extended = false;
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
+                let f = (ctx.found_since)(id, arrive);
+                if let Some(f) = f.as_ref().filter(|f| f["found"] == true) {
+                    mark(ctx, "found", json!({"view": k, "aim": at, "found": f}));
+                    return Ok(json!({"found": true, "view": k, "of": poses.len(), "aim": at, "object": f, "searched_s": crate::source::now() - t0}));
+                }
+                if !extended && f.is_some_and(|f| f["pending"] == true) {
+                    extended = true;
+                    until += Duration::from_millis(1500);
+                }
+                if Instant::now() >= until {
+                    break;
+                }
+            }
+        }
+        mark(ctx, "not_found", json!({"views": poses.len()}));
+        Err(format!("not found in {} views", poses.len()))
+    })();
+    finish(bus, &rest, r, stage)
 }
 
 pub fn execute(ctx: &Ctx, id: u32, place: Option<[f64; 2]>, servo_addr: &str) -> Value {
@@ -578,6 +639,7 @@ pub fn execute_task(ctx: &Ctx, id: u32, task: Task, servo_addr: &str) -> Value {
     let place = match task {
         Task::Pick(p) => p,
         Task::Push { to, .. } => Some(to),
+        Task::Survey => None,
     };
     if !enabled() {
         return json!({"ok": false, "error": "arm execution is off (needs --arm-exec and [execute] enabled = true)"});
@@ -733,6 +795,7 @@ pub fn last() -> Value {
 pub fn start_watcher(
     intents: std::path::PathBuf, servo_addr: String, ticks_now: Box<dyn Fn() -> [f64; 6] + Send>, plan: Box<dyn Fn(u32, Option<[f64; 2]>) -> Value + Send>,
     push: Box<dyn Fn(u32, [f64; 3], [f64; 3]) -> Value + Send>,
+    survey: Box<dyn Fn() -> Vec<([f64; 2], [f64; 6])> + Send>, found_since: Box<dyn Fn(u32, f64) -> Option<Value> + Send>,
     photo: Box<dyn Fn() -> Option<Vec<u8>> + Send>, fk: Box<dyn Fn(&[f64; 6]) -> Value + Send>, pos: Box<dyn Fn(u32) -> Option<[f64; 3]> + Send>,
     age: Box<dyn Fn(u32) -> Option<f64> + Send>, ik: Box<dyn Fn([f64; 3], [f64; 3], [f64; 5]) -> Option<[f64; 5]> + Send>,
     shape: Box<dyn Fn(u32) -> Option<([f64; 3], f64)> + Send>,
@@ -768,7 +831,7 @@ pub fn start_watcher(
                 };
                 eprintln!("arm: 실행 {pid} O{id} {task:?}");
                 *LAST.lock().unwrap() = Some(json!({"plan_id": pid, "running": true, "t": now}));
-                let ctx = Ctx { plan: &*plan, push: &*push, ticks_now: ticks_now(), photo: &*photo, pos: &*pos, age: &*age, ik: &*ik, shape: &*shape, meta: json!({"intent": e, "command": e["title"]}), fk: &*fk };
+                let ctx = Ctx { plan: &*plan, push: &*push, survey: &*survey, found_since: &*found_since, ticks_now: ticks_now(), photo: &*photo, pos: &*pos, age: &*age, ik: &*ik, shape: &*shape, meta: json!({"intent": e, "command": e["title"]}), fk: &*fk };
                 let mut r = execute_task(&ctx, id, task, &servo_addr);
                 r["plan_id"] = json!(pid);
                 r["t"] = json!(crate::source::now());
