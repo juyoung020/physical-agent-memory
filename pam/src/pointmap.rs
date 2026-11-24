@@ -876,6 +876,8 @@ impl HeightMap {
     /// - 보이는 칸(여러 장 · 여러 시점 지지)이면서 지지 장면 3 이상
     /// - 책상 칸(책상 평면에 붙인 칸)이 아니고, 책상 위 높이가 책상 잡음 띠(PAM_PLAN_DESK_MM, 기본 8 mm)보다 높음
     /// - 물체 발자국(`objects`, 위에서 본 볼록 다각형 + 5 mm) 밖 — 물체는 계획기에 상자로 따로 들어가므로 두 번 세지 않음
+    /// - 국소 받침면(6.5 cm 창 낮은 기둥 윗면 평면) + 띠보다 높은 기둥만(넓고 평평하거나 기운 낮은 층은 바닥으로)
+    /// - 떠 있는 작은 덩어리(가장 낮은 점이 10 cm 위, 70 기둥 미만: 팔 자신 · 허상) 뺌
     /// 기둥은 같은 높이대 이웃 기둥이 2 개 이상일 때만(외딴 잡음 기둥 뺌)
     pub fn plan_points(&self, objects: &[Vec<[f64; 2]>]) -> Vec<[f32; 3]> {
         const G: f64 = 0.005;
@@ -900,35 +902,112 @@ impl HeightMap {
             }
             true
         };
-        let mut cols: HashMap<(i32, i32), f32> = HashMap::new();
+        // 기둥마다 (가장 높은 점, 가장 낮은 점): 책상 위 2 mm 넘는 보이는 칸(책상 칸 · 물체 발자국 안 제외)
+        let mut cols: HashMap<(i32, i32), (f32, f32)> = HashMap::new();
         for (k, s) in &self.cells {
             if s.desk || s.support < 3 || !self.shown_at(k, s) {
                 continue;
             }
             let p = s.pos();
             let hz = p[2] - kin::DESK_Z;
-            if hz < band || hz > 0.6 {
+            if !(0.002..0.6).contains(&hz) {
                 continue;
             }
             if objects.iter().any(|h| in_hull(h, p[0], p[1])) {
                 continue;
             }
             let c = ((p[0] / G).floor() as i32, (p[1] / G).floor() as i32);
-            let e = cols.entry(c).or_insert(f32::MIN);
-            *e = e.max(p[2] as f32);
+            let e = cols.entry(c).or_insert((f32::MIN, f32::MAX));
+            e.0 = e.0.max(hz as f32);
+            e.1 = e.1.min(hz as f32);
         }
-        let mut out = Vec::with_capacity(cols.len());
-        for (&(cx, cy), &z) in &cols {
+        // 받침면(국소 바닥): 6.5 cm 창 안 낮은(4.5 cm 미만) 기둥 윗면에 평면을 맞추고(위로 4 mm 넘게 튀는 기둥은 빼며 세 번),
+        // 그 평면의 이 기둥 자리 높이를 바닥으로 봄 — 넓고 평평하거나 기운 낮은 층(종이 · 매트 · 천 · 깊이가 뜬 책상)은 장애물이 아니고,
+        // 바닥 + 띠보다 높은 기둥만 장애물. 창 안 낮은 기둥이 30 개 미만이면 바닥 = 책상
+        const R: i32 = 6;
+        let floor_at = |c: (i32, i32)| -> f32 {
+            let mut v: Vec<(f64, f64, f64)> = vec![];
+            for dx in -R..=R {
+                for dy in -R..=R {
+                    if let Some(e) = cols.get(&(c.0 + dx, c.1 + dy)) {
+                        if e.0 < 0.045 {
+                            v.push((dx as f64, dy as f64, e.0 as f64));
+                        }
+                    }
+                }
+            }
+            if v.len() < 30 {
+                return 0.0;
+            }
+            let mut p = [v.iter().map(|x| x.2).fold(f64::MAX, f64::min), 0.0, 0.0];
+            for it in 0..4 {
+                let keep: Vec<&(f64, f64, f64)> = if it == 0 { v.iter().collect() } else { v.iter().filter(|x| x.2 - (p[0] + p[1] * x.0 + p[2] * x.1) < 0.004).collect() };
+                if keep.len() < 20 {
+                    break;
+                }
+                let (mut a, mut b) = ([[0f64; 3]; 3], [0f64; 3]);
+                for x in &keep {
+                    let r = [1.0, x.0, x.1];
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            a[i][j] += r[i] * r[j];
+                        }
+                        b[i] += r[i] * x.2;
+                    }
+                }
+                if let Some(s) = crate::depth::solve3(a, b) {
+                    p = s;
+                }
+            }
+            p[0].max(0.0) as f32
+        };
+        // 떠 있는 작은 덩어리(기둥의 가장 낮은 점이 책상 위 10 cm 넘고, 8 연결 덩어리가 70 기둥 미만): 팔 자신 · 허상으로 보고 뺌
+        let floating: HashSet<(i32, i32)> = cols.iter().filter(|(_, e)| e.1 > 0.10).map(|(c, _)| *c).collect();
+        let mut drop: HashSet<(i32, i32)> = HashSet::new();
+        let mut seen: HashSet<(i32, i32)> = HashSet::new();
+        for &c in &floating {
+            if !seen.insert(c) {
+                continue;
+            }
+            let mut comp = vec![c];
+            let mut i = 0;
+            while i < comp.len() {
+                let q = comp[i];
+                i += 1;
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        let r = (q.0 + dx, q.1 + dy);
+                        if floating.contains(&r) && seen.insert(r) {
+                            comp.push(r);
+                        }
+                    }
+                }
+            }
+            if comp.len() < 70 {
+                drop.extend(comp);
+            }
+        }
+        let mut obst: HashMap<(i32, i32), f32> = HashMap::new();
+        for (&c, &(top, _)) in &cols {
+            if drop.contains(&c) {
+                continue;
+            }
+            if top as f64 > floor_at(c) as f64 + band {
+                obst.insert(c, top);
+            }
+        }
+        let mut out = Vec::with_capacity(obst.len());
+        for (&(cx, cy), &z) in &obst {
             let mut nb = 0;
             for dx in -1..=1 {
                 for dy in -1..=1 {
-                    if (dx, dy) != (0, 0) && cols.get(&(cx + dx, cy + dy)).is_some_and(|z2| (z2 - z).abs() < 0.02) {
+                    if (dx, dy) != (0, 0) && obst.get(&(cx + dx, cy + dy)).is_some_and(|z2| (z2 - z).abs() < 0.02) {
                         nb += 1;
                     }
                 }
             }
             if nb >= 2 {
-                out.push([((cx as f64 + 0.5) * G) as f32, ((cy as f64 + 0.5) * G) as f32, z]);
+                out.push([((cx as f64 + 0.5) * G) as f32, ((cy as f64 + 0.5) * G) as f32, (z as f64 + kin::DESK_Z) as f32]);
             }
         }
         out

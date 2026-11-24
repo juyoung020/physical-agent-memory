@@ -348,12 +348,42 @@ pub fn main(args: &[String]) {
             let sh = shots(&robot, &recs, kin::CAM_LAG_S, 1);
             println!("{}", stereounit(&sh));
         }
+        Some("orthoh") => {
+            // mapeval orthoh <ply> <out.png> <x0> <y0> <x1> <y1>: 위에서 본 높이 영상(1 mm, 칸마다 가장 높은 점: 책상 위 0 → 검정, 5 → 파랑, 20 → 초록, 40 mm → 빨강)
+            let pts = read_ply(&crate::home(&args[1]));
+            let v: Vec<f64> = args[3..7].iter().map(|s| s.parse().unwrap()).collect();
+            let (w, h) = (((v[2] - v[0]) / 0.001) as usize, ((v[3] - v[1]) / 0.001) as usize);
+            let mut top = vec![f32::MIN; w * h];
+            for (p, _) in &pts {
+                let (cx, cy) = (((p[0] as f64 - v[0]) / 0.001) as isize, ((v[3] - p[1] as f64) / 0.001) as isize);
+                if cx >= 0 && cy >= 0 && (cx as usize) < w && (cy as usize) < h {
+                    let t = &mut top[cy as usize * w + cx as usize];
+                    *t = t.max(p[2] - kin::DESK_Z as f32);
+                }
+            }
+            let mut img = vec![40u8; w * h * 3];
+            for i in 0..w * h {
+                if top[i] == f32::MIN {
+                    continue;
+                }
+                let mm = (top[i] * 1000.0).clamp(0.0, 40.0);
+                let c = if mm < 5.0 { [0, 0, (mm * 30.0) as u8] } else if mm < 20.0 { [0, ((mm - 5.0) * 17.0) as u8, (255.0 - (mm - 5.0) * 17.0) as u8] } else { [((mm - 20.0) * 12.7) as u8, (255.0 - (mm - 20.0) * 12.7) as u8, 0] };
+                img[i * 3..i * 3 + 3].copy_from_slice(&c);
+            }
+            let _ = std::fs::write(crate::home(&args[2]), common::img::png_rgb(w as u32, h as u32, &img));
+        }
         Some("planpts") => {
             // mapeval planpts <scene_points.ply>: 저장된 지도를 읽어 계획기 격자 점 수(서버 재시작 직후와 같은 상태)
             let mut m = crate::pointmap::HeightMap::default();
             let n = m.load_ply(&crate::home(&args[1]));
             let pp = m.plan_points(&[]);
-            println!("{}", serde_json::json!({"loaded": n, "plan_points": pp.len()}));
+            // 손 닿는 영역(x 0.08–0.28, y −0.14–0.06) 안 격자 점과 높이
+            let mut hin: Vec<f64> = pp.iter().filter(|p| (0.08..0.28).contains(&(p[0] as f64)) && (-0.14..0.06).contains(&(p[1] as f64))).map(|p| (p[2] as f64 - kin::DESK_Z) * 1000.0).collect();
+            hin.sort_by(|a, b| a.total_cmp(b));
+            println!("{}", serde_json::json!({"loaded": n, "plan_points": pp.len(), "reach_area_points": hin.len(), "reach_h_mm_p10_p50_p90": [hin.get(hin.len() / 10), hin.get(hin.len() / 2), hin.get(hin.len() * 9 / 10)]}));
+            if let Some(o) = args.get(2) {
+                let _ = std::fs::write(crate::home(o), crate::pointmap::ply_n(&pp.iter().map(|p| (*p, [0.0, 0.0, 1.0], [255u8, 80, 80])).collect::<Vec<_>>()));
+            }
         }
         Some("px2desk") => {
             // mapeval px2desk <관절 5 rad, 쉼표> <u> <v> <높이 mm>: 화소 광선 ∩ 책상 위 높이 평면(mm)
