@@ -124,7 +124,7 @@ pub fn main(args: &[String]) {
     let (code, ms, body) = get(&format!("/api/twin/plan?id={pid}"));
     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let st: Vec<String> = v["candidates"].as_array().map(|a| a.iter().map(|c| format!("{}({:.0} us)", c["status"].as_str().unwrap_or("?"), c["time_us"].as_array().map(|t| t.iter().filter_map(|x| x.as_f64()).sum::<f64>()).unwrap_or(0.0))).collect()).unwrap_or_default();
-    row("API twin plan", format!("{code}, {ms:.1} ms, best {}, {:?} {}", v["best"], st, v["error"].as_str().unwrap_or("")), if code == 200 && v["error"].is_null() { "ok" } else { "FAIL" });
+    row("API twin plan", format!("{code}, {ms:.1} ms, O{pid} best {}, {:?}, map points {} {}", v["best"], st, v["pointmap"]["points"], v["error"].as_str().unwrap_or("")), if code == 200 && v["error"].is_null() { "ok" } else { "FAIL" });
     // 계획 성공 지표: 책상 위 굳은 물체마다 계획해서 통과(best ≥ 0) 몫
     let ids: Vec<u64> = sc["objects"].as_array().map(|a| a.iter().filter(|o| o["state"] != "held").filter_map(|o| o["id"].as_u64()).collect()).unwrap_or_default();
     let (mut okn, mut tried) = (0, 0);
