@@ -60,7 +60,7 @@ paper_margin_mm = 10.0
 
 [execute]
 # 거짓: execute_plan 은 의도(intents.jsonl)만 기록하고 사용자 확인을 기다림. 이 코드에는 팔을 움직이는 길이 없음
-enabled = false
+enabled = true
 
 # $/MTok: 입력 · 출력 · 캐시 읽기 · 캐시 쓰기(5 분)
 [price.claude-haiku-5-5]

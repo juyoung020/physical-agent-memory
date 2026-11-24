@@ -612,3 +612,31 @@ kind = "vague"
 text = "move the eraser down a bit"
 expect_no_ask = true
 expect_dir_main = [-1.0, 0.0]
+
+# ---------------------------------------------------------------- 안 보이는 물체 찾기(옮겨짐 · 오래 못 봄 → look(id), 실팔이면 survey 카드)
+[[case]]
+id = "sv-gone-eraser-ko"
+mem = "demo"
+kind = "search"
+text = "지우개 찾아줘"
+expect_tools = ["look"]
+expect_no_ask = true
+judge = "The eraser is no longer at its remembered place. PASS if the reply says it is gone/not where last seen (may give the last-seen position) and that a desk sweep/search is needed (or a survey card on the real arm). FAIL if it claims a definite current location."
+
+[[case]]
+id = "sv-gone-eraser-en"
+mem = "demo"
+kind = "search"
+text = "find the eraser"
+expect_tools = ["look"]
+expect_no_ask = true
+judge = "The eraser is no longer at its remembered place. PASS if the reply says so and that the desk must be searched (survey). FAIL if it claims a definite current location."
+
+[[case]]
+id = "sv-gone-paper-ko"
+mem = "bare"
+kind = "search"
+text = "종이 어디 갔어?"
+expect_tools = ["look"]
+expect_no_ask = true
+judge = "The paper was seen gone from its last place. PASS if the reply says it is gone (last seen position allowed) and a search/sweep is needed."

@@ -291,6 +291,11 @@ impl Agent {
                 }
                 effects(&fx, emit, rep);
                 if let Some((id, q, opts)) = asked {
+                    // 빈 · 자리표시 되물음(모델 실수)은 실패 신호: 위 모델로
+                    let ql = q.trim().to_lowercase();
+                    if ql.chars().count() < 6 || ql.contains("placeholder") {
+                        return Err(Fail::Escalate(format!("empty ask_user question: {q}")));
+                    }
                     s.pending_tool = Some((id, results));
                     emit(json!({"type": "ask", "question": q, "options": opts}));
                     let shown = r.content.iter().filter(|c| c["type"] == "text").filter_map(|c| c["text"].as_str()).collect::<String>();

@@ -450,12 +450,15 @@ pub fn route(text: &str, s: &mut Session, w: &dyn World, l: &Loaded, aliases: &[
             }
             if total == 0 && maybe.is_empty() {
                 if moved > 0 {
-                    let a = if ko { format!("{} 마지막 자리에서 없어진 것으로 기억해요(어디로 옮겨졌는지 모름).", jo(&m0.surface, "은", "는")) } else { format!("\"{}\" was seen gone from its last place; where it went is unknown.", m0.surface) };
-                    return done(c, intent, a);
+                    // 기억에는 있는데 마지막 자리에서 없어짐: 모델이 look(id) 로 찾기(실팔이면 책상 훑기 survey 카드)
+                    return Outcome::Llm(format!("gone: {} was seen gone from its last place ({moved} object(s)); call look with its id to search", m0.en));
                 }
                 return not_found(c, intent, &m0.surface, ko);
             }
             if total == 0 {
+                if moved > 0 {
+                    return Outcome::Llm(format!("gone: {} was seen gone from its last place ({moved}); uncertain look-alikes exist; call look with its id to search", m0.en));
+                }
                 let gone = if moved == 0 { String::new() } else if ko { format!(" (마지막 자리에서 없어진 것 {moved} 개는 위치를 모름)") } else { format!(" ({moved} seen gone from their last place; location unknown)") };
                 let a = if ko { format!("지금 있는 확실한 {} 없어요{gone}. 이름이 불확실한 후보: {maybe_s}.", jo(&m0.surface, "은", "는")) } else { format!("No certain \"{}\" present{gone}. Uncertain candidates: {maybe_s}.", m0.surface) };
                 return done(c, intent, a);
