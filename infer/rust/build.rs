@@ -10,8 +10,13 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PAM_MODELS");
     let build = root.join("build_rust");
     let cuda = std::env::var("PAM_CUDA").unwrap_or_else(|_| "/usr/local/cuda-12.8".into());
+    // GPU 아키텍처: 기본 sm_120, 다른 카드는 PAM_CUDA_ARCH=89 처럼
+    println!("cargo:rerun-if-env-changed=PAM_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=PAM_CUDA");
+    let arch = std::env::var("PAM_CUDA_ARCH").unwrap_or_else(|_| "120".into());
     let ok = Command::new("cmake")
         .args(["-S", root.to_str().unwrap(), "-B", build.to_str().unwrap(), "-DCMAKE_BUILD_TYPE=Release"])
+        .arg(format!("-DCMAKE_CUDA_ARCHITECTURES={arch}"))
         .arg(format!("-DPAM_MODELS={models}"))
         .arg(format!("-DCMAKE_CUDA_COMPILER={cuda}/bin/nvcc"))
         .arg(format!("-DCUDAToolkit_ROOT={cuda}"))

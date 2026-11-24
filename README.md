@@ -35,6 +35,7 @@ Input is one Logitech C270 on the wrist plus joint states; everything runs on on
 
 ```bash
 cargo build --release                       # target/release/pam (builds infer/ via CMake, CUDA 12.8, sm_120)
+# another CUDA 12.8 location or GPU: PAM_CUDA=<toolkit dir> PAM_CUDA_ARCH=89 cargo build --release
 
 # live, read-only (7755 joint state · 7756 frames) + viewer and query API
 target/release/pam run --live --depth da3mv --mem ~/pam/memory_store/desk --serve 100.127.251.5:8092

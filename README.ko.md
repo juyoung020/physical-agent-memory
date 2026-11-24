@@ -27,6 +27,7 @@ Rust 와 직접 짠 CUDA 로 돕니다.
 
 ```bash
 cargo build --release                       # target/release/pam (infer/ 를 CMake 로 함께 빌드, CUDA 12.8, sm_120)
+# CUDA 12.8 자리 · GPU 가 다르면: PAM_CUDA=<툴킷 폴더> PAM_CUDA_ARCH=89 cargo build --release
 
 # 실시간 읽기 전용(7755 관절 상태 · 7756 사진) + 뷰어 · 질의 API
 target/release/pam run --live --depth da3mv --mem ~/pam/memory_store/desk --serve 100.127.251.5:8092
