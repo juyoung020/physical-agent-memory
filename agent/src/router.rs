@@ -291,10 +291,35 @@ pub fn route(text: &str, s: &mut Session, w: &dyn World, l: &Loaded, aliases: &[
         v
     };
     let (ms, mods, spans) = mentions(&t, aliases, &dyn_names);
+    // 사용자가 준 물체 번호("O246", "#246"): 이름보다 우선(기억에 있는 것만)
+    let explicit: Vec<(u32, String)> = {
+        let tc: Vec<char> = t.chars().collect();
+        let mut ids = vec![];
+        let mut i = 0;
+        while i < tc.len() {
+            if (tc[i] == 'o' || tc[i] == '#') && (i == 0 || !tc[i - 1].is_alphanumeric()) && tc.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                let mut j = i + 1;
+                while j < tc.len() && tc[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if tc.get(j).is_none_or(|c| !c.is_alphanumeric()) {
+                    if let Ok(n) = tc[i + 1..j].iter().collect::<String>().parse::<u32>() {
+                        ids.push(n);
+                    }
+                }
+                i = j;
+                continue;
+            }
+            i += 1;
+        }
+        let mut out = vec![];
+        w.with_mem(&mut |m, _| out = ids.iter().filter_map(|id| m.objects.iter().find(|o| o.id == *id && o.confirmed).map(|o| (o.id, o.display_name()))).collect());
+        out
+    };
     let q = quoted(text);
     let size = size_mm(&t);
     let pron = has_any(&t, &lx.pronouns);
-    let order = ["write", "move", "pick", "count", "summary", "locate", "detail"];
+    let order = ["write", "move", "pick", "count", "summary", "search", "locate", "detail"];
     let hits: Vec<&str> = order.iter().copied().filter(|i| lx.intents.get(*i).is_some_and(|ws| ws.iter().any(|k| t.contains(k.as_str())))).collect();
     let rel = ["left_of", "right_of", "in_front_of", "behind", "next_to"].iter().copied().find(|r| lx.relations.get(*r).is_some_and(|ws| ws.iter().any(|k| t.contains(k.as_str()))));
     // 남은 글: 아는 낱말을 모두 지움
@@ -309,6 +334,10 @@ pub fn route(text: &str, s: &mut Session, w: &dyn World, l: &Loaded, aliases: &[
     words.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
     for wd in words {
         rest = rest.replace(wd.as_str(), " ");
+    }
+    // 물체 번호(o246 · #246)도 아는 낱말
+    for (id, _) in &explicit {
+        rest = rest.replace(&format!("o{id}"), " ").replace(&format!("#{id}"), " ");
     }
     let left: String = rest.chars().filter(|ch| ch.is_alphanumeric()).collect();
     let n_left = left.chars().count();
@@ -325,6 +354,10 @@ pub fn route(text: &str, s: &mut Session, w: &dyn World, l: &Loaded, aliases: &[
     // 대명사 → 최근 물체
     let focus = c.s.focus.first().cloned();
     let one = |c: &mut Ctx, m: Option<&Mention>| -> Result<Res, String> {
+        // 번호를 말했으면 그 물체(이름 · 대명사보다 먼저)
+        if let Some((id, name)) = explicit.first() {
+            return Ok(Res::One(*id, name.clone()));
+        }
         match m {
             Some(m) => c.resolve(&m.en),
             None => Ok(match (&pron, &focus) {
@@ -416,7 +449,23 @@ pub fn route(text: &str, s: &mut Session, w: &dyn World, l: &Loaded, aliases: &[
                 Err(e) => done(c, intent, e),
             }
         }
+        "search" => {
+            // 둘러보며 찾기: 번호 > 이름(옮겨진 것 포함)
+            if let Some((id, name)) = explicit.first().cloned() {
+                return search_object(c, id, &name, ko);
+            }
+            let Some(m0) = ms.first() else { return Outcome::Llm("search: no object named".into()) };
+            match gone_candidate(&mut c, &m0.en) {
+                Some((id, name)) => search_object(c, id, &name, ko),
+                None => not_found(c, "search", &m0.surface, ko),
+            }
+        }
         "count" | "locate" => {
+            if intent == "locate" {
+                if let Some((id, name)) = explicit.first().cloned() {
+                    return search_object(c, id, &name, ko);
+                }
+            }
             if ms.len() > 1 {
                 return Outcome::Llm("several objects".into());
             }
@@ -451,13 +500,17 @@ pub fn route(text: &str, s: &mut Session, w: &dyn World, l: &Loaded, aliases: &[
             if total == 0 && maybe.is_empty() {
                 if moved > 0 {
                     // 기억에는 있는데 마지막 자리에서 없어짐: 모델이 look(id) 로 찾기(실팔이면 책상 훑기 survey 카드)
-                    return Outcome::Llm(format!("gone: {} was seen gone from its last place ({moved} object(s)); call look with its id to search", m0.en));
+                    if let Some((id, name)) = gone_candidate(&mut c, &m0.en) {
+                        return search_object(c, id, &name, ko);
+                    }
                 }
                 return not_found(c, intent, &m0.surface, ko);
             }
             if total == 0 {
                 if moved > 0 {
-                    return Outcome::Llm(format!("gone: {} was seen gone from its last place ({moved}); uncertain look-alikes exist; call look with its id to search", m0.en));
+                    if let Some((id, name)) = gone_candidate(&mut c, &m0.en) {
+                        return search_object(c, id, &name, ko);
+                    }
                 }
                 let gone = if moved == 0 { String::new() } else if ko { format!(" (마지막 자리에서 없어진 것 {moved} 개는 위치를 모름)") } else { format!(" ({moved} seen gone from their last place; location unknown)") };
                 let a = if ko { format!("지금 있는 확실한 {} 없어요{gone}. 이름이 불확실한 후보: {maybe_s}.", jo(&m0.surface, "은", "는")) } else { format!("No certain \"{}\" present{gone}. Uncertain candidates: {maybe_s}.", m0.surface) };
@@ -469,6 +522,9 @@ pub fn route(text: &str, s: &mut Session, w: &dyn World, l: &Loaded, aliases: &[
                 let a = if ko { format!("{} {total} 개예요: {}{extra}.", jo(&m0.surface, "은", "는"), names.join(", ")) } else { format!("{total} object(s) match \"{}\": {}{extra}.", m0.surface, names.join(", ")) };
                 return done(c, "count", a);
             }
+            // 이름이 확실한 것 먼저(같으면 일치 순)
+            let mut objs = objs;
+            objs.sort_by_key(|o| o["name"].as_str().unwrap_or("").starts_with('?'));
             let lines: Vec<String> = objs.iter().take(3).map(|o| {
                 let st = o["state"].as_str().unwrap_or("");
                 if ko {
@@ -768,4 +824,40 @@ pub fn plan_kind_hint(text: &str, lx: &Lexicon) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// 찾을 물체(이름으로): 옮겨진 것까지 보고, 옮겨짐인 것을 먼저
+fn gone_candidate(c: &mut Ctx, en: &str) -> Option<(u32, String)> {
+    let r = c.run("find_objects", json!({"query": en, "state": "any", "limit": 8})).ok()?;
+    let objs = r["objects"].as_array()?.clone();
+    let o = objs.iter().find(|o| o["state"] == "moved").or(objs.first())?;
+    Some((o["id"].as_u64()? as u32, o["name"].as_str()?.to_string()))
+}
+
+/// 찾기: look(id). 옮겨짐 · 2 분 넘게 못 봄이면 실팔에서 survey 카드(책상 훑기), 시뮬이면 마지막 본 자리와 훑기가 필요함을
+fn search_object(mut c: Ctx, id: u32, name: &str, ko: bool) -> Outcome {
+    let mut gone = None;
+    c.w.with_mem(&mut |m, t| gone = m.objects.iter().find(|o| o.id == id).map(|o| (o.state == memory::State::Moved, t - o.last_seen, [o.pos[0], o.pos[1]])));
+    let Some((moved, age, p)) = gone else { return not_found(c, "search", &format!("O{id}"), ko) };
+    let r = c.run("look", json!({"id": id}));
+    let v = match r {
+        Ok(v) => v,
+        Err(e) => return done(c, "search", err_text(&e, ko)),
+    };
+    let (x, y) = ((p[0] * 1000.0).round() / 10.0, (p[1] * 1000.0).round() / 10.0);
+    let side = |ko: bool| if ko { if y >= 0.0 { format!("왼쪽 {:.1}", y.abs()) } else { format!("오른쪽 {:.1}", y.abs()) } } else if y >= 0.0 { format!("{:.1} cm left", y.abs()) } else { format!("{:.1} cm right", y.abs()) };
+    let lost = moved || age > 120.0;
+    let card = v["real_card"]["plan_id"].as_str().map(String::from);
+    // 옮겨짐 = 그 자리에 없음을 확인, 오래 못 봄 = 그 뒤로 못 봄
+    let where_ko = if moved { format!("마지막으로 로봇 앞 {x:.1} cm, {} cm 에서 봤는데 그 자리에 없는 것을 확인했어요", side(true)) } else { format!("로봇 앞 {x:.1} cm, {} cm 에서 {:.0} 분 전에 본 뒤로 못 봤어요", side(true), age / 60.0) };
+    let where_en = if moved { format!("was last seen at {x:.1} cm forward, {}, and is gone from there", side(false)) } else { format!("has not been seen for {:.0} min (last at {x:.1} cm forward, {})", age / 60.0, side(false)) };
+    let a = match (lost, card, ko) {
+        (false, _, true) => format!("O{id} {name}: 지금 로봇 앞 {x:.1} cm, {} cm 에 있어요({:.0} 초 전에 봄).", side(true), age),
+        (false, _, false) => format!("O{id} {name} is at {x:.1} cm forward, {} (seen {:.0} s ago).", side(false), age),
+        (true, Some(pid), true) => format!("O{id} {name}: {}. 책상을 훑어 찾는 확인 카드({pid})를 띄웠어요 — Confirm 을 누르면 팔이 손 닿는 책상을 둘러보다 찾으면 멈춰요.", where_ko),
+        (true, Some(pid), false) => format!("O{id} {name} {}. I opened a survey card ({pid}): press Confirm and the arm sweeps the reachable desk until PAM sees it again.", where_en),
+        (true, None, true) => format!("O{id} {name}: {}. 찾으려면 책상을 훑어봐야 해요(실팔이 켜지면 훑기 카드를 띄워요).", where_ko),
+        (true, None, false) => format!("O{id} {name} {}. Finding it needs a desk sweep (a survey card appears when the real arm is enabled).", where_en),
+    };
+    done(c, "search", a)
 }

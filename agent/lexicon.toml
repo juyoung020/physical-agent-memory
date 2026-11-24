@@ -30,6 +30,7 @@ count = ["몇 개", "몇개", "개수", "몇 가지", "how many", "count", "numb
 locate = ["어디", "위치", "찾아", "where", "find", "locate", "있어?", "있니"]
 summary = ["뭐가 있", "뭐 있", "무엇이 있", "뭐뭐", "요약", "목록", "전부", "다 알려", "what is on", "what's on", "what do you see", "list", "summary", "everything"]
 act = ["밀어", "치워", "정리", "모아", "비켜", "붙여", "갖다 놔", "push", "tidy", "gather", "clear", "clean up", "arrange", "out of the way", "put away"]
+search = ["둘러보", "둘러봐", "훑어", "뒤져", "찾아봐", "sweep", "search", "look around for", "look for"]
 detail = ["자세히", "상세", "정보", "details", "detail", "tell me about"]
 
 [relations]

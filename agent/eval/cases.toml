@@ -640,3 +640,21 @@ text = "종이 어디 갔어?"
 expect_tools = ["look"]
 expect_no_ask = true
 judge = "The paper was seen gone from its last place. PASS if the reply says it is gone (last seen position allowed) and a search/sweep is needed."
+
+[[case]]
+id = "sv-gone-default-live-ko"
+mem = "live"
+kind = "search"
+text = "지우개 찾아줘"
+expect_no_ask = true
+judge = "PASS if the reply names a specific eraser (prefer one with a certain name) with its position, or, if it says the eraser is not where it was, says a desk sweep/survey is needed. FAIL if it only lists uncertain '?…' candidates without naming any eraser."
+
+[[case]]
+id = "sv-explicit-id-ko"
+mem = "live"
+kind = "search"
+text = "O246 지우개를 팔로 둘러보면서 찾아줘"
+expect_tools = ["look"]
+expect_ids = [246]
+expect_no_ask = true
+judge = "The user gave id O246. PASS only if the reply is about O246 (not another object id)."
