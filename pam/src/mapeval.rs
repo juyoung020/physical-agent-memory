@@ -1487,13 +1487,19 @@ pub fn livebuild(robot: &kin::Robot, rec: &Path, out: &Path, every: usize) -> se
     }
     let _ = std::fs::create_dir_all(out);
     let _ = std::fs::write(out.join("scene_points.ply"), map.ply());
+    // 계획기 장애물 격자(5 mm): 점 수 · 책상 위 높이 분포 · 덩어리 확인용 PLY
+    let pp = map.plan_points(&[]);
+    let mut ph: Vec<f64> = pp.iter().map(|p| (p[2] as f64 - kin::DESK_Z) * 1000.0).collect();
+    ph.sort_by(|a, b| a.total_cmp(b));
+    let plan_stat = serde_json::json!({"n": pp.len(), "h_mm_p10": ph.get(ph.len() / 10), "h_mm_p50": ph.get(ph.len() / 2), "h_mm_p90": ph.get(ph.len() * 9 / 10), "raw_points": map.len()});
+    let _ = std::fs::write(out.join("plan_points.ply"), crate::pointmap::ply_n(&pp.iter().map(|p| (*p, [0.0, 0.0, 1.0], [255u8, 80, 80])).collect::<Vec<_>>()));
     let pts = read_ply(&out.join("scene_points.ply"));
     let mut s = sr.json();
     if let Some(o) = s.as_object_mut() {
         o.remove("traj");
         o.remove("node_pos");
     }
-    serde_json::json!({"frames": n, "depth_ok": n_ok_depth, "slam": s, "conflict_rate": conflict as f64 / (agree + conflict).max(1) as f64, "map": zstat(&pts), "da3_ms_p50": pct_ms(&mut da3_ms, 0.5), "da3_ms_p95": pct_ms(&mut da3_ms, 0.95), "da3_runs": da3_ms.len(), "cache_miss_skipped": n_miss})
+    serde_json::json!({"frames": n, "depth_ok": n_ok_depth, "slam": s, "conflict_rate": conflict as f64 / (agree + conflict).max(1) as f64, "map": zstat(&pts), "da3_ms_p50": pct_ms(&mut da3_ms, 0.5), "da3_ms_p95": pct_ms(&mut da3_ms, 0.95), "da3_runs": da3_ms.len(), "cache_miss_skipped": n_miss, "plan": plan_stat})
 }
 
 /// mapeval foot <ply> <x> <y> [반지름 m]: (x, y) 둘레 책상 위 3–40 mm 점의 발자국(주축 길이 · 폭, p2–p98) — 알려진 물체 크기 축척 확인

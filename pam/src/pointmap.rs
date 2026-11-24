@@ -866,8 +866,71 @@ impl HeightMap {
         ply_n(&self.export_all())
     }
     /// 보이는 점의 xyz(로봇 기준): 물리 계획기 점 지도 장애물(twin)
+    /// 물리 계획기 장애물용 점(5 mm 높이 격자, 기둥마다 가장 높은 점 하나). 물체 발자국 없이 = `plan_points(&[])`
     pub fn xyz_f32(&self) -> Vec<[f32; 3]> {
-        self.export_all().into_iter().map(|p| p.0).collect()
+        self.plan_points(&[])
+    }
+
+    /// 물리 계획기 장애물용 높이 격자(5 mm 기둥마다 윗면 한 점). 넣는 칸:
+    /// - 보이는 칸(여러 장 · 여러 시점 지지)이면서 지지 장면 3 이상
+    /// - 책상 칸(책상 평면에 붙인 칸)이 아니고, 책상 위 높이가 책상 잡음 띠(PAM_PLAN_DESK_MM, 기본 8 mm)보다 높음
+    /// - 물체 발자국(`objects`, 위에서 본 볼록 다각형 + 5 mm) 밖 — 물체는 계획기에 상자로 따로 들어가므로 두 번 세지 않음
+    /// 기둥은 같은 높이대 이웃 기둥이 2 개 이상일 때만(외딴 잡음 기둥 뺌)
+    pub fn plan_points(&self, objects: &[Vec<[f64; 2]>]) -> Vec<[f32; 3]> {
+        const G: f64 = 0.005;
+        let band = std::env::var("PAM_PLAN_DESK_MM").ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(8.0) / 1000.0;
+        let in_hull = |hull: &[[f64; 2]], x: f64, y: f64| -> bool {
+            if hull.len() < 3 {
+                return false;
+            }
+            // 볼록 다각형을 5 mm 넓혀서: 각 변에서 바깥쪽으로 5 mm 까지 안
+            let mut sign = 0.0f64;
+            for i in 0..hull.len() {
+                let (a, b) = (hull[i], hull[(i + 1) % hull.len()]);
+                let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
+                let len = (ex * ex + ey * ey).sqrt().max(1e-9);
+                let c = (ex * (y - a[1]) - ey * (x - a[0])) / len;
+                if sign == 0.0 && c.abs() > 1e-12 {
+                    sign = c.signum();
+                }
+                if c * sign < -0.005 {
+                    return false;
+                }
+            }
+            true
+        };
+        let mut cols: HashMap<(i32, i32), f32> = HashMap::new();
+        for (k, s) in &self.cells {
+            if s.desk || s.support < 3 || !self.shown_at(k, s) {
+                continue;
+            }
+            let p = s.pos();
+            let hz = p[2] - kin::DESK_Z;
+            if hz < band || hz > 0.6 {
+                continue;
+            }
+            if objects.iter().any(|h| in_hull(h, p[0], p[1])) {
+                continue;
+            }
+            let c = ((p[0] / G).floor() as i32, (p[1] / G).floor() as i32);
+            let e = cols.entry(c).or_insert(f32::MIN);
+            *e = e.max(p[2] as f32);
+        }
+        let mut out = Vec::with_capacity(cols.len());
+        for (&(cx, cy), &z) in &cols {
+            let mut nb = 0;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if (dx, dy) != (0, 0) && cols.get(&(cx + dx, cy + dy)).is_some_and(|z2| (z2 - z).abs() < 0.02) {
+                        nb += 1;
+                    }
+                }
+            }
+            if nb >= 2 {
+                out.push([((cx as f64 + 0.5) * G) as f32, ((cy as f64 + 0.5) * G) as f32, z]);
+            }
+        }
+        out
     }
 }
 
