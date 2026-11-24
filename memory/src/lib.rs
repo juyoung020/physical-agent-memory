@@ -429,8 +429,10 @@ impl Memory {
         let near = self.p.near_m.max(0.4 * o.size[0].min(0.15));
         let may_move = o.state == State::Moved || self.now - o.last_seen > 30.0;
         // 사진 벡터 없는 관측(벡터는 따로 비동기로 계산): 같은 자리 · 색 · 크기로만
+        // 옮겨진 물체는 같은 자리라도 바로 짝짓지 않음(그 자리의 닮은 다른 물체 — 7 차 실팔: 흰 종이 → 지우개): 새 잠정 물체로 두고
+        // 사진 벡터가 온 뒤 merge_pass 가 개체 특징 · 이름으로 확인
         if ob.emb.is_empty() {
-            if d < near && col > 0.3 && size_ok {
+            if d < near && col > 0.3 && size_ok && o.state != State::Moved {
                 return Some((2.0 + 0.5 * col - (d / near) as f32, false));
             }
             return None;
@@ -864,7 +866,12 @@ impl Memory {
                     let d = ((oa.pos[0] - ob.pos[0]).powi(2) + (oa.pos[1] - ob.pos[1]).powi(2)).sqrt();
                     let size_ok = (oa.size[0] - ob.size[0]).abs() < 0.35 * oa.size[0].max(ob.size[0]) + 0.01
                         && (oa.size[1] - ob.size[1]).abs() < 0.35 * oa.size[1].max(ob.size[1]) + 0.01;
-                    let same_place = d < 0.5 * oa.size[1].max(ob.size[1]) + 0.015 && cos(&oa.emb, &ob.emb) >= 0.74 && size_ok && !self.edge_born.contains(&ob.id);
+                    // 옮겨진 A 의 옛 자리에 나타난 B: 개체 특징(DINOv3 ≥ 0.6) · 이름까지 맞아야 '돌아옴'
+                    let back_ok = oa.state != State::Moved || {
+                        let named = |o: &Object| o.name_p >= 0.5 && !o.name.is_empty();
+                        oa.dino_sim(&ob.dino).is_some_and(|x| x >= 0.6) && ob.n_obs >= 3 && (!(named(oa) && named(ob)) || query::same_word(&oa.name, &ob.name))
+                    };
+                    let same_place = d < 0.5 * oa.size[1].max(ob.size[1]) + 0.015 && cos(&oa.emb, &ob.emb) >= 0.74 && size_ok && !self.edge_born.contains(&ob.id) && back_ok;
                     let mut moved_here = self.moved_here(oa, ob).is_some();
                     // 가장자리 후보는 맞는 옮겨진 물체가 둘 이상이면(개체 특징 차 0.05 안) 정하지 않음(다음 장면 · 다음 벡터까지 보류)
                     if moved_here && self.edge_born.contains(&ob.id) {

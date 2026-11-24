@@ -169,3 +169,39 @@ fn similar_white_object_does_not_steal_moved_eraser() {
     assert_eq!(a.state, memory::State::Moved);
     assert!((a.pos[0] - old[0]).hypot(a.pos[1] - old[1]) < 1e-9, "eraser must stay at its old place, got {:?}", a.pos);
 }
+
+#[test]
+fn lookalike_at_old_place_does_not_bring_moved_eraser_back() {
+    // 7 차 실팔: 옮겨진 지우개의 옛 자리에 흰 종이 → 같은 자리 · 색 · 크기만으로 '돌아옴'이 되던 것. 개체 특징이 달라야 그대로 옮겨짐
+    let Some(mut m) = mem() else { return };
+    let t = m.objects.iter().map(|o| o.last_seen).fold(0.0, f64::max) + 3600.0;
+    let Some(i) = m.objects.iter().position(|o| o.confirmed && o.name == "eraser") else { return };
+    let o = &mut m.objects[i];
+    o.state = memory::State::Moved;
+    o.name_p = 0.99;
+    o.emb = vec![1.0, 0.0, 0.0, 0.0];
+    o.exemplars = vec![o.emb.clone()];
+    o.dino = vec![0.0, 1.0, 0.0, 0.0];
+    let (id, at, size, color) = (o.id, o.pos, o.size, o.color.clone());
+    m.objects.retain(|o| o.id == id || ((o.pos[0] - at[0]).hypot(o.pos[1] - at[1]) > 0.08));
+    let q = [0.0, -1.5, 1.2, 1.1, 0.0];
+    let cam = m.robot.camera(&[q[0], q[1], q[2], q[3], q[4], 0.0]);
+    let intr = m.robot.intrinsics(640, 480);
+    let (cov, ex) = (|_: f64, _: f64| None, |_: f64, _: f64| false);
+    for k in 0..4 {
+        let ob = memory::Obs {
+            bbox: [200, 150, 400, 300], score: 0.6, ctr: at, yaw: 0.0, len: size[0], wid: size[1], hull: vec![], partial: false,
+            emb: vec![], dino: vec![], color: color.clone(), ray: (at, [0.0, 0.0, -1.0]), off_center: 0.1, crop_jpg: None, label: None,
+        };
+        let f = memory::Frame { t: t + k as f64 * 0.3, cam, intr, joints: q, grip: 0.0, tcp: [0.2, 0.0, 0.1], jaw_axis: [0.0, 1.0, 0.0], moving: false, pose_ok: true, obs: vec![ob], covered: &cov, excluded: &ex };
+        let rep = m.observe(&f, &mut |_| None);
+        assert_ne!(rep.matched[0], Some(id), "same place alone must not bring a moved object back");
+        if k == 0 {
+            let b = rep.matched[0].expect("new tentative object");
+            m.apply_embedding(b, &[1.0, 0.0, 0.0, 0.0], &[1.0, 0.0, 0.0, 0.0]);
+        }
+        m.merge_pass(f.t);
+    }
+    let a = m.objects.iter().find(|o| o.id == id).unwrap();
+    assert_eq!(a.state, memory::State::Moved, "look-alike (different DINOv3) must not revive the eraser");
+}
