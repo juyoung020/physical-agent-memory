@@ -203,6 +203,10 @@ struct HeightMap {
       }
   }
   // (x, y) 칸의 높이, 밖이거나 비었으면 NaN
+  int index(double x, double y) const {
+    int i = (int)std::floor((x - x0) / cell), j = (int)std::floor((y - y0) / cell);
+    return (i < 0 || j < 0 || i >= nx || j >= ny) ? -1 : j * nx + i;
+  }
   float at(double x, double y) const {
     int i = (int)std::floor((x - x0) / cell), j = (int)std::floor((y - y0) / cell);
     if (i < 0 || j < 0 || i >= nx || j >= ny) return std::nanf("");
@@ -304,6 +308,41 @@ struct Ctx {
   const HeightMap* hm = nullptr;  // 점 지도 (없으면 null)
   Mask mask;                      // 지금 검사에서 점 지도에서 뺄 원
   mutable double hm_hit[5] = {0, 0, 0, 0, 0};  // 디버그: 마지막으로 가장 가까웠던 점 지도 칸 x, y, 칸 높이, 검사점 z, 칸 수
+  std::vector<uint8_t> ign;  // 점 지도 칸 무시 표시 (시작 자세에서 이미 팔이 들어가 있던 칸: 쉬는 집게 / 받침이 찍힌 것)
+  std::vector<int> ign_list;
+  void clear_ignored() {
+    for (int i : ign_list) ign[i] = 0;
+    ign_list.clear();
+  }
+  int mark_start_ignored(const double* q) {
+    clear_ignored();
+    kin(q);
+    kin_arm();
+    return mark_ignored_here();
+  }
+  // 지금 기구학 자세에서 팔 검사점 아래(옆 칸 포함)에 있는, 검사점보다 2 cm 아래까지 올라온 칸을 무시 표시.
+  // 돌려주는 값: 검사점이 실제로 칸 높이 아래에 있는 (겹친) 점 수
+  int mark_ignored_here() {
+    if (!hm || !hm->valid()) return 0;
+    if (ign.size() != hm->h.size()) ign.assign(hm->h.size(), 0);
+    int over = 0;
+    for (int ga : arm->arm_geoms) {
+      const double* R = w.geom_xmat + 9 * ga;
+      V3 P{w.geom_xpos[3 * ga], w.geom_xpos[3 * ga + 1], w.geom_xpos[3 * ga + 2]};
+      for (const V3& l : arm->samples[ga]) {
+        V3 p = V3{R[0] * l.x + R[1] * l.y + R[2] * l.z, R[3] * l.x + R[4] * l.y + R[5] * l.z, R[6] * l.x + R[7] * l.y + R[8] * l.z} + P;
+        { float t0 = hm->at(p.x, p.y); if (t0 == t0 && t0 > p.z) over++; }
+        for (int dj = -1; dj <= 1; dj++)
+          for (int di = -1; di <= 1; di++) {
+            int id = hm->index(p.x + di * hm->cell, p.y + dj * hm->cell);
+            if (id < 0 || ign[id]) continue;
+            float t = hm->h[id];
+            if (t == t && t > p.z - 0.02) { ign[id] = 1; ign_list.push_back(id); }
+          }
+      }
+    }
+    return over;
+  }
   explicit Ctx(const Arm* a) : arm(a) {
     const GModel& g = a->hm->g();
     cap = Caps{g.nv + 2 * g.njnt + 8, 8};
@@ -536,6 +575,8 @@ static double hm_dist(const Ctx& c, int ga, const Posed& A, double rb, double be
     V3 p = V3{R[0] * l.x + R[1] * l.y + R[2] * l.z, R[3] * l.x + R[4] * l.y + R[5] * l.z, R[6] * l.x + R[7] * l.y + R[8] * l.z} + A.pos;
     if (p.z - hm.zmax >= best) continue;
     if (c.mask.r > 0 && std::hypot(p.x - c.mask.x, p.y - c.mask.y) < c.mask.r) continue;
+    int id = hm.index(p.x, p.y);
+    if (id >= 0 && !c.ign.empty() && c.ign[id]) continue;
     float t = hm.at(p.x, p.y);
     if (t == t && p.z - t < best) {
       best = p.z - t;
@@ -626,6 +667,7 @@ static int place_blocked(const Ctx& c, const std::vector<Object>& objs, int self
         for (int i = i0; i <= i1; i++) {
           float t = hm.h[(size_t)j * hm.nx + i];
           if (!(t > zb + 0.003)) continue;
+          if (!c.ign.empty() && c.ign[(size_t)j * hm.nx + i]) continue;
           double cx = hm.x0 + (i + 0.5) * hm.cell, cy = hm.y0 + (j + 0.5) * hm.cell;
           if (c.mask.r > 0 && std::hypot(cx - c.mask.x, cy - c.mask.y) < c.mask.r) continue;
           double dx = cx - pos.x, dy = cy - pos.y, dz = t - pos.z;
@@ -732,6 +774,10 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
                r.ik_ori_err * 57.2958);
     return;
   }
+  // 시작 자세에서 이미 팔이 들어가 있던 점 지도 칸 (쉬는 집게 · 받침이 찍힌 것) 은 빼고, 구간 0 에서 팔이 그 덩어리를
+  // 빠져나올 때까지 지나는 칸도 뺀다
+  bool escaping = c.mark_start_ignored(wp[0].data()) > 0;
+  if (getenv("PP_DEBUG")) fprintf(stderr, "  시작 자세에서 겹친 점 지도 칸 %zu 개 무시\n", c.ign_list.size());
   // ② 스윕: 구간마다 29 점, 보수적 전진 (간격 > 다음 점들까지의 최대 이동량이면 건너뜀)
   r.min_clearance = 1e9;
   int who_min = -1;
@@ -751,6 +797,7 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
       for (int i = 0; i < nq; i++) q[i] = wp[k][i] + (wp[k + 1][i] - wp[k][i]) * t;
       c.kin(q.data());
       c.kin_arm();
+      if (escaping) escaping = k == 0 && c.mark_ignored_here() > 0;
       int who = -2, aw = -1;
       double cl = clearance(c, objs, skip, &who, &aw);
       if (cl < r.min_clearance) { r.min_clearance = cl; who_min = who; }
@@ -766,7 +813,7 @@ static void plan_one(Ctx& c, const std::vector<Object>& objs, const pp_candidate
         if (who == -1) fprintf(stderr, " (책상 z %.3f)", c.arm->desk_z);
         fprintf(stderr, "\n");
       }
-      budget = cl;
+      budget = escaping ? 0 : cl;
     }
   }
   if (r.status == PP_OK && r.min_clearance <= 0) { r.status = PP_COLLISION; r.detail = who_min; }
@@ -911,6 +958,7 @@ static void push_one(Ctx& c, const std::vector<Object>& objs, int oi, V3 s, V3 g
   else { q[1] = -0.8; q[2] = 0.8; }
   r.min_clearance = 1e9;
   Mask m0 = obj_mask(ob);
+  c.clear_ignored();  // 밀기 경로는 시작 자세에서 출발하지 않으므로 무시 칸 없음
   for (size_t k = 0; k < pts.size(); k++) {
     q[5] = closed;
     IkRes res;

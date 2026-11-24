@@ -1,4 +1,5 @@
-// 밀기 · 점 지도 확인: 지우개를 앞으로 밀기 (빈 길 / 물체가 막은 길 / 점 지도만 있는 장애물), 점 지도로 막힌 놓을 자리.
+// 밀기 · 점 지도 확인: 지우개를 앞으로 밀기 (빈 길 / 물체가 막은 길 / 점 지도만 있는 장애물), 점 지도로 막힌 놓을 자리,
+// 시작 자세에서 이미 겹친 점 지도 칸.
 //   pp_push_test [xml]
 #include <chrono>
 #include <cmath>
@@ -85,5 +86,20 @@ int main(int argc, char** argv) {
   t = clk::now();
   pp_plan(p, &c, 1, place_blk, nullptr, &r);
   printf("집기 · 점 지도 원기둥 위에 놓기: %s (%.0f µs)\n", r.reason, std::chrono::duration<double, std::micro>(clk::now() - t).count());
+  // 쉬는 자세의 집게 · 받침이 점 지도에 찍힌 채로 쉬는 자세에서 시작 (시작 자세에서 겹친 칸은 빠져나올 때까지 무시)
+  {
+    pp_planner_set_desk_z(p, -0.015);
+    pp_scene_clear(p);
+    double rest[6] = {-0.0092, -1.790, 1.6736, 1.1397, 0.0015, -0.1638}, bp[3] = {0.24, -0.06, -0.009};
+    int ob = pp_scene_add_box(p, "eraser", half, bp, q);
+    std::vector<float> blob;
+    for (double x = 0.12; x < 0.20; x += 0.004)
+      for (double y = -0.04; y < 0.04; y += 0.004)
+        for (double z = -0.01; z < 0.03; z += 0.005) { blob.push_back(x); blob.push_back(y); blob.push_back(z); }
+    pp_scene_set_points(p, blob.data(), (int)blob.size() / 3, 0.005);
+    pp_candidate cr = {ob, {0.24, -0.06, -0.009}, {0, 0, -1}, {0, 1, 0}, 0.03, PP_TCP_CONTACT_CENTER};
+    pp_plan(p, &cr, 1, bp, rest, &r);
+    printf("쉬는 집게가 찍힌 점 지도, 쉬는 자세에서 시작: %s\n", r.reason);
+  }
   pp_planner_destroy(p);
 }
