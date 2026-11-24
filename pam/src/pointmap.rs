@@ -155,6 +155,10 @@ pub struct HeightMap {
     pub last: MapStat,
     /// 책상 근처 4 mm 기둥의 최근 높이 표본(최대 16, PAM_DESK_COLUMN=1 일 때): 여러 장 중앙값이 책상이면 이 기둥 표본을 책상에 붙임
     cols: HashMap<(i32, i32), Vec<f32>>,
+    /// 팔 자기 몸 부피(설정하면): 장면마다 `arm_at(q)` 로 그 관절값 부피 안 표본을 빼고, 지나간 1 cm 칸을 모아 둠(계획기 격자에서 뺌)
+    arm: Option<(kin::Robot, kin::ArmVolume)>,
+    arm_now: Option<kin::ArmPose>,
+    swept: HashSet<(i32, i32, i32)>,
 }
 
 #[derive(Default, Clone, Debug, serde::Serialize)]
@@ -163,6 +167,8 @@ pub struct MapStat {
     pub fused: usize,
     pub desk_snapped: usize,
     pub drop_range: usize,
+    /// 팔 부피 안이라 뺀 표본
+    pub drop_arm: usize,
     pub drop_edge: usize,
     pub drop_below: usize,
     pub agree: usize,
@@ -185,6 +191,32 @@ struct Samp {
 }
 
 impl HeightMap {
+    /// 팔 자기 몸 부피를 켬(받침 몸체는 빼고 만든 부피를 넘김)
+    pub fn set_arm(&mut self, robot: kin::Robot, vol: kin::ArmVolume) {
+        self.arm = Some((robot, vol));
+    }
+    /// 다음에 넣을 장면의 관절값: 그 팔 부피 안 표본을 빼고, 부피가 지나간 1 cm 칸을 모음
+    pub fn arm_at(&mut self, q: &[f64; 6]) {
+        let Some((robot, vol)) = &self.arm else { return };
+        let a = vol.at(robot, q);
+        let (lo, hi) = a.world_aabb();
+        let f = |x: f64| (x / 0.01).floor() as i32;
+        for ix in f(lo[0])..=f(hi[0]) {
+            for iy in f(lo[1])..=f(hi[1]) {
+                for iz in f(lo[2])..=f(hi[2]) {
+                    let c = [(ix as f64 + 0.5) * 0.01, (iy as f64 + 0.5) * 0.01, (iz as f64 + 0.5) * 0.01];
+                    if a.contains(c) {
+                        self.swept.insert((ix, iy, iz));
+                    }
+                }
+            }
+        }
+        self.arm_now = Some(a);
+    }
+    /// 팔이 지나간 1 cm 칸 수
+    pub fn swept_len(&self) -> usize {
+        self.swept.len()
+    }
     /// 물체 윗면 높이(책상 위 m): 발자국 외곽선(위에서 본 볼록 다각형) 안, 여러 시점에서 확인된 칸(shown) 가운데
     /// 책상 위 3 mm 넘는 칸 높이의 80 % 값. 칸이 `min_cells` 보다 적으면 None.
     /// 단안 한 장의 물체 점보다 여러 장 · 여러 시점이 맞춘 지도가 높이를 덜 틀림(지우개 실물 12 mm 를 한 장 점은 6 mm 로)
@@ -320,6 +352,11 @@ impl HeightMap {
                 }
                 if !in_box(p) {
                     st.drop_range += 1;
+                    continue;
+                }
+                // 팔 자기 몸(그 장면 관절값의 팔 부피 + 여유) 안: 자기 가면이 놓친 집게 · 고정대 · 카메라 둘레
+                if !desk && self.arm_now.as_ref().is_some_and(|a| a.contains(p)) {
+                    st.drop_arm += 1;
                     continue;
                 }
                 s[gy * gw + gx] = Samp { ok: true, z: z as f32, p, desk };
@@ -911,6 +948,10 @@ impl HeightMap {
             let p = s.pos();
             let hz = p[2] - kin::DESK_Z;
             if !(0.002..0.6).contains(&hz) {
+                continue;
+            }
+            // 팔이 지나간 칸(1 cm)이면서 책상 위 3 cm 넘는 칸: 팔 자기 몸이 찍혔을 수 있어 계획기 장애물에서 뺌(낮은 칸은 잡으려 내려간 물체 자리라 그대로)
+            if hz > 0.03 && self.swept.contains(&((p[0] / 0.01).floor() as i32, (p[1] / 0.01).floor() as i32, (p[2] / 0.01).floor() as i32)) {
                 continue;
             }
             if objects.iter().any(|h| in_hull(h, p[0], p[1])) {

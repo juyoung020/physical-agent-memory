@@ -1444,12 +1444,20 @@ pub fn livebuild(robot: &kin::Robot, rec: &Path, out: &Path, every: usize) -> se
     let excl = pipe::Excl::new(robot, &crate::home("~/skillarm/models/so101/assets"));
     let mut sr = crate::slamrun::SlamRun::start().unwrap_or_else(|e| panic!("{e}"));
     let mut map = crate::pointmap::HeightMap::default();
+    // 팔 자기 몸 부피(PAM_ARMVOL=0 이면 끔, 여유 1 cm, 받침 몸체 제외)
+    if std::env::var("PAM_ARMVOL").map(|s| s != "0").unwrap_or(true) {
+        match robot.arm_volume(&crate::home("~/skillarm/models/so101/assets"), 0.01, &["base"]) {
+            Ok(v) => map.set_arm(robot.clone(), v),
+            Err(e) => eprintln!("arm_volume: {e}"),
+        }
+    }
     let (mut agree, mut conflict, mut n, mut n_ok_depth) = (0usize, 0usize, 0usize, 0usize);
     let mut integrate = |sr: &mut crate::slamrun::SlamRun, map: &mut crate::pointmap::HeightMap, agree: &mut usize, conflict: &mut usize| {
         for pl in sr.poll() {
             let p = &pl.p;
             let ex = excl.now_q(robot, &p.q, &p.intr);
             let skip = |u: usize, v: usize| ex.contains(u as f64, v as f64);
+            map.arm_at(&p.q);
             map.integrate(&crate::pointmap::MapFrame { rgb: &p.rgb, w: p.w, h: p.h, cam: pl.cam, intr: p.intr, z: Some(&p.z), conf: if p.conf.len() == p.w * p.h { Some(&p.conf) } else { None }, skip: &skip, obj: None });
             *agree += map.last.agree;
             *conflict += map.last.conflict;
@@ -1538,7 +1546,7 @@ pub fn livebuild(robot: &kin::Robot, rec: &Path, out: &Path, every: usize) -> se
         o.remove("traj");
         o.remove("node_pos");
     }
-    serde_json::json!({"frames": n, "depth_ok": n_ok_depth, "slam": s, "conflict_rate": conflict as f64 / (agree + conflict).max(1) as f64, "map": zstat(&pts), "da3_ms_p50": pct_ms(&mut da3_ms, 0.5), "da3_ms_p95": pct_ms(&mut da3_ms, 0.95), "da3_runs": da3_ms.len(), "cache_miss_skipped": n_miss, "plan": plan_stat})
+    serde_json::json!({"frames": n, "depth_ok": n_ok_depth, "slam": s, "conflict_rate": conflict as f64 / (agree + conflict).max(1) as f64, "map": zstat(&pts), "da3_ms_p50": pct_ms(&mut da3_ms, 0.5), "da3_ms_p95": pct_ms(&mut da3_ms, 0.95), "da3_runs": da3_ms.len(), "cache_miss_skipped": n_miss, "plan": plan_stat, "arm_swept_cells": map.swept_len()})
 }
 
 /// mapeval foot <ply> <x> <y> [반지름 m]: (x, y) 둘레 책상 위 3–40 mm 점의 발자국(주축 길이 · 폭, p2–p98) — 알려진 물체 크기 축척 확인

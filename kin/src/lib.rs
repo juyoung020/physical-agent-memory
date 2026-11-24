@@ -966,3 +966,82 @@ impl Robot {
         Ok((lo, hi))
     }
 }
+
+/// 팔 자기 몸 부피: 몸체마다 메쉬 꼭짓점의 몸체 틀 AABB(+ 여유). 점 지도에서 그 장면 관절값의 팔 부피 안 점을 빼는 데 씀
+/// (자기 가면이 놓친 집게 · 고정대 · 카메라 둘레). 카메라는 메쉬가 없어 둘레 3 cm 상자를 더함
+#[derive(Clone, Debug)]
+pub struct ArmVolume {
+    boxes: Vec<(usize, V3, V3)>,
+    margin: f64,
+}
+
+/// 한 관절값에서의 팔 부피(몸체 틀 자세 + AABB)
+pub struct ArmPose {
+    boxes: Vec<(Pose, V3, V3)>,
+    margin: f64,
+}
+
+impl Robot {
+    /// `skip`: 뺄 몸체 이름(예: 받침 "base" — 책상 위 받침 둘레 점까지 지우지 않게)
+    pub fn arm_volume(&self, meshdir: &Path, margin: f64, skip: &[&str]) -> Result<ArmVolume, String> {
+        let mut boxes = vec![];
+        for (bi, b) in self.bodies.iter().enumerate() {
+            if skip.contains(&b.name.as_str()) || b.meshes.is_empty() {
+                continue;
+            }
+            let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+            for (mesh, pos, rot) in &b.meshes {
+                for t in load_mesh(meshdir, mesh)? {
+                    for v in t {
+                        let p = add(*pos, mv(rot, v));
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(p[k]);
+                            hi[k] = hi[k].max(p[k]);
+                        }
+                    }
+                }
+            }
+            if lo[0] <= hi[0] {
+                boxes.push((bi, lo, hi));
+            }
+        }
+        Ok(ArmVolume { boxes, margin })
+    }
+}
+
+impl ArmVolume {
+    pub fn at(&self, robot: &Robot, q: &[f64; 6]) -> ArmPose {
+        let w = robot.bodies_world(q);
+        let mut boxes: Vec<(Pose, V3, V3)> = self.boxes.iter().map(|(bi, lo, hi)| (w[*bi], *lo, *hi)).collect();
+        // 카메라(메쉬 없음): 카메라 자리 둘레 3 cm
+        let c = robot.camera(q);
+        boxes.push((Pose { p: c.p, r: c.r }, [-0.015; 3], [0.015; 3]));
+        ArmPose { boxes, margin: self.margin }
+    }
+}
+
+impl ArmPose {
+    /// 세계 점이 팔 부피(+ 여유) 안인지
+    pub fn contains(&self, p: V3) -> bool {
+        let m = self.margin;
+        self.boxes.iter().any(|(ps, lo, hi)| {
+            let l = mtv(&ps.r, sub(p, ps.p));
+            (0..3).all(|k| l[k] >= lo[k] - m && l[k] <= hi[k] + m)
+        })
+    }
+    /// 부피를 덮는 세계 AABB(빠른 거르기용)
+    pub fn world_aabb(&self) -> (V3, V3) {
+        let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+        for (ps, a, b) in &self.boxes {
+            for i in 0..8 {
+                let c = [if i & 1 == 0 { a[0] } else { b[0] }, if i & 2 == 0 { a[1] } else { b[1] }, if i & 4 == 0 { a[2] } else { b[2] }];
+                let w = add(ps.p, mv(&ps.r, c));
+                for k in 0..3 {
+                    lo[k] = lo[k].min(w[k] - self.margin);
+                    hi[k] = hi[k].max(w[k] + self.margin);
+                }
+            }
+        }
+        (lo, hi)
+    }
+}
