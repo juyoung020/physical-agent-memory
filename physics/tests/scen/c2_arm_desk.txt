@@ -1,0 +1,20 @@
+# C2: 팔이 책상을 누른다 (평면-볼록 메시 · 평면-상자(패드) 접촉). task_pick_cube.xml
+qpos 6 0.35
+qpos 7 0.2
+ctrl 1 0.9
+ctrl 2 0.6
+ctrl 3 1.2
+ctrl 5 0.8
+forward
+dump
+dumpevery 10
+step 300
+dump
+ctrl 1 1.4
+ctrl 2 -0.3
+step 500
+dump
+ctrl 0 0.6
+ctrl 4 1.0
+step 500
+dump

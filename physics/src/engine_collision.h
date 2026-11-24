@@ -7,17 +7,7 @@
 #pragma once
 #include "collide_common.h"
 #include "collide_prim.h"
-#if __has_include("collide_convex.h")
 #include "collide_convex.h"
-#else
-// 볼록 쌍(GJK/EPA · 평면-메시)은 collide_convex.h 가 들어오면 켜진다. 그 전에는 접촉 없음.
-namespace pp {
-namespace PP_NS {
-PP_HD int convex(const GModel&, const W&, PreContact*, int, int, real) { return 0; }
-PP_HD int plane_convex(const GModel&, const W&, PreContact*, int, int, real) { return 0; }
-}  // namespace PP_NS
-}  // namespace pp
-#endif
 
 namespace pp {
 namespace PP_NS {

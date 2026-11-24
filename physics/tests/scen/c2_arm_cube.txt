@@ -1,0 +1,20 @@
+# C2: 팔이 내려와 정육면체를 누르고 민다 (메시-상자 · 상자-상자 · 평면-상자). task_pick_cube.xml
+qpos 6 0.25
+ctrl 1 0.3
+ctrl 2 0.9
+ctrl 3 1.0
+ctrl 5 1.2
+forward
+dump
+dumpevery 10
+step 400
+dump
+ctrl 1 0.75
+step 400
+dump
+ctrl 5 0.0
+step 300
+dump
+ctrl 0 0.5
+step 500
+dump

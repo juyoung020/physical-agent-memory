@@ -1,0 +1,22 @@
+# C2: 캔(원기둥)이 기울어 떨어지고 팔이 민다 (평면-원기둥 · 메시-원기둥 · 상자-원기둥). task_pick_can.xml
+qpos 6 0.25
+qpos 8 0.08
+qpos 9 0.98
+qpos 10 0.15
+qpos 11 0.1
+ctrl 1 0.3
+ctrl 2 0.9
+ctrl 3 1.0
+ctrl 5 1.2
+forward
+dump
+dumpevery 10
+step 400
+dump
+ctrl 1 0.75
+step 400
+dump
+ctrl 0 0.5
+ctrl 5 0.0
+step 600
+dump
