@@ -280,8 +280,8 @@ fn perception(a: &Args, sh: &Shared) -> pipe::Perception {
     let mono = match a.depth.as_str() {
         "plane" => None,
         "da3mv" => {
-            // 실시간 여러 시점 깊이(DA3-LARGE any-view, pam-infer), K = PAM_DA3MV_K(기본 4)
-            let k = std::env::var("PAM_DA3MV_K").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+            // 실시간 여러 시점 깊이(DA3-LARGE any-view, pam-infer), K = PAM_DA3MV_K(기본 8)
+            let k = std::env::var("PAM_DA3MV_K").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
             // 비동기 일꾼(장면 고리는 기다리지 않음), PAM_DA3MV_SYNC 면 장면마다 기다림
             Some(if std::env::var("PAM_DA3MV_SYNC").is_ok() { depth::Mono::da3mv(&a.models.join("da3/DA3-LARGE"), k) } else { depth::Mono::da3mv_async(&a.models.join("da3/DA3-LARGE"), k) }.unwrap_or_else(|e| panic!("da3mv: {e}")))
         }

@@ -57,6 +57,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- Live multi-view depth uses 8 views by default (was 4).
 - Real-arm runs release the torque of every servo once the arm is back in the rest pose, with a wider rest tolerance (80 ticks).
 - Map depth is trusted only when the desk fit agrees (a second-order correction field per frame), so the desk is thinner and multi-view conflicts drop from 16 % to 11 % on the replayed sweep.
 - Object memory updates positions whenever the arm is still (FK pose), independent of the depth trust.
