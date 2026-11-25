@@ -754,8 +754,20 @@ pub fn rebuild(robot: &kin::Robot, recs: &[std::path::PathBuf], out: &Path) -> s
     let mut m = crate::pointmap::HeightMap::default();
     let (mut n, mut ms) = (0usize, vec![]);
     let (mut agree, mut conflict) = (0usize, 0usize);
+    // 빼고 쌓기(PAM_REBUILD_HALF=odd|even): 정지 구간(속도 < 0.01)마다 번호를 매겨 홀수 · 짝수 구간 장면만 넣음(사이 움직이는 장면은 다음 정지 구간 몫).
+    // 지도가 보지 않은 나머지 절반 사진과 `mapeval overlay` 로 견주면 자기 장면이 자기 화면을 덮는 효과 없이 여러 시점 일치를 본다
+    let half = std::env::var("PAM_REBUILD_HALF").ok().map(|v| if v == "odd" { 1usize } else { 0 });
     for r in recs {
+        let (mut stop_id, mut still) = (0usize, false);
         for it in source::load(r, lag).unwrap_or_else(|e| panic!("{e}")) {
+            let s = it.speed < 0.01;
+            if s && !still {
+                stop_id += 1;
+            }
+            still = s;
+            if half.is_some_and(|h| stop_id % 2 != h) {
+                continue;
+            }
             if it.speed > 0.6 {
                 continue;
             }

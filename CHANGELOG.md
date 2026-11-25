@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam mapeval rebuild` can build a map from alternate stops (`PAM_REBUILD_HALF=odd|even`) to compare it with photos it did not see.
 - Physics engine contacts: collision detection for planes, primitives, boxes and convex meshes feeds the contact solver, bit-identical to MuJoCo on the CPU (arm, desk, cube and can scenarios).
 - Survey: when an object is moved or long unseen, the agent's `look` offers a real-arm card that sweeps view poses over the reachable desk (30 % overlap, 1.5 s each) and stops once PAM re-identifies it (`/api/arm/dry?id=&survey=1`).
 - `/api/revert?id=&since=` undoes a wrong match: the object's places after that time are dropped and it is marked moved.
