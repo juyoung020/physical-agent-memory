@@ -10,11 +10,14 @@
 //! ```
 //!
 //! 세계 좌표 = 팔 받침(MJCF 세계: x 앞, y 왼쪽, z 위). 위치 추적 대신 FK 라 지도 보정 · 그래프 블록은 보내지 않는다.
+mod bench;
 mod check;
 mod depth;
 mod eval;
+mod export;
 mod quality;
 mod scan;
+mod stereo;
 mod sim;
 mod source;
 
@@ -38,10 +41,12 @@ struct Args {
 fn usage() -> ! {
     eprintln!(
         "pam-arm check <장면> <기억 폴더> [--floor-z m]
+         pam-arm depth-bench <폴더>... [--depth <공급자>] [--every N] [--note 글]
+         pam-arm sim-export <장면> <폴더>
          pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--exit]
          pam-arm quality <장면> <기억 폴더> [--floor-z m] [--robot <MJCF>] [--depth-eval <json>]
 \n         pam-arm (--replay <기록>... | --live <서보 주소:7755> <카메라 주소:7756> | --sim <장면> [--sim-save <폴더>] [--fps N]) [--robot <MJCF>] [--calib <json>]\n\
-         \x20       [--depth none|gt|da3file:<파일>|metric3d:<onnx>] [--out -|<파일>] [--every N] [--lag 초]"
+         \x20       [--depth none|gt|da3file:<파일>|<모델>:<onnx>[#맞춤][+mvs]] [--out -|<파일>] [--every N] [--lag 초]"
     );
     std::process::exit(2)
 }
@@ -153,6 +158,21 @@ fn main() {
         let _ = std::fs::write(Path::new(mem).join("check.json"), serde_json::to_string_pretty(&j).unwrap());
         return;
     }
+    // pam-arm depth-bench <폴더>... [--depth <공급자>] [--every N] [--note 글]
+    if v.first().map(String::as_str) == Some("depth-bench") {
+        let o = bench::parse(&v).unwrap_or_else(|| usage());
+        let j = bench::run(&o).unwrap_or_else(|e| fail(&e));
+        bench::print(&j);
+        return;
+    }
+    // pam-arm sim-export <장면> <폴더> [--robot <MJCF>]
+    if v.first().map(String::as_str) == Some("sim-export") {
+        let (Some(sc), Some(out)) = (v.get(1), v.get(2)) else { usage() };
+        let robot = v.iter().position(|x| x == "--robot").and_then(|i| v.get(i + 1)).map(PathBuf::from).unwrap_or_else(|| home("~/skillarm/models/so101/so101_task_robot.xml"));
+        let n = export::run(Path::new(sc), Path::new(out), &robot).unwrap_or_else(|e| fail(&e));
+        eprintln!("내보냄: 장면 {n} 장 → {out}");
+        return;
+    }
     // pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--robot <MJCF>] [--exit]
     if v.first().map(String::as_str) == Some("scan") {
         let o = scan::parse(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|| usage());
@@ -185,6 +205,7 @@ fn main() {
         eprintln!("시뮬: 물체 {} 개 · 장면 {} 장", scene.objs.len(), path.len());
         if let Some(d) = &a.sim_save {
             std::fs::create_dir_all(d).unwrap_or_else(|e| fail(&e.to_string()));
+            let _ = std::fs::remove_file(d.join("poses.txt"));
         }
         let mut ev = eval::DepthEval::default();
         for (k, q) in path.iter().enumerate() {
@@ -204,6 +225,15 @@ fn main() {
             }
             let cam = robot.camera(q);
             let intr = robot.intrinsics(640, 480);
+            if let Some(d) = &a.sim_save {
+                // 장면마다 카메라(MuJoCo 틀: x 오른쪽, y 위, z 뒤) 자세 · 내부 값: 깊이 모델 비교 도구가 책상 평면을 FK 로 안다
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(d.join("poses.txt")) {
+                    let r = &cam.r;
+                    let _ = writeln!(f, "{k} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}", intr.f, intr.fy, intr.cx, intr.cy,
+                        cam.p[0], cam.p[1], cam.p[2], r[0][0], r[0][1], r[0][2], r[1][0], r[1][1], r[1][2], r[2][0], r[2][1], r[2][2]);
+                }
+            }
             let gt = shot.depth_mm;
             let d = match &a.depth[..] {
                 "gt" => Some(gt),

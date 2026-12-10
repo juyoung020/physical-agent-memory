@@ -37,7 +37,7 @@ pub fn parse(v: &[String], robot: PathBuf) -> Option<Opt> {
         scene,
         name,
         robot: get("--robot").map(PathBuf::from).unwrap_or(robot),
-        depth: get("--depth").unwrap_or("metric3d:models/metric3d/vit-small.onnx".into()),
+        depth: get("--depth").unwrap_or(crate::depth::DEFAULT.into()),
         ports,
         exit: v.iter().any(|x| x == "--exit"),
     })

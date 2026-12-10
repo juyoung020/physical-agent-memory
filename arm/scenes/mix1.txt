@@ -1,0 +1,11 @@
+assets ../../data/sim/gso
+q -0.0092 -1.790 1.674 1.140 0.0015 -0.164
+path ring
+mesh Room_Essentials_Mug_White_Yellow 0.22 0.10 1.0
+mesh Threshold_Porcelain_Teapot_White 0.34 -0.18 2.2
+mesh Great_Dinos_Triceratops_Toy 0.15 -0.20 0.7
+mesh Razer_Abyssus_Ambidextrous_Gaming_Mouse 0.30 0.20 1.9
+mesh Crayola_Crayons_Washable_24_crayons -0.05 0.25 0.3
+mesh Calphalon_Kitchen_Essentials_12_Cast_Iron_Fry_Pan_Black 0.45 0.05 2.8
+mesh BABY_CAR 0.02 -0.28 1.4
+mesh 3M_Vinyl_Tape_Green_1_x_36_yd 0.26 0.36 0.0
