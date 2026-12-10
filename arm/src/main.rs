@@ -1,0 +1,313 @@
+//! pam-arm: 팔 입력 → 온디바이스 장면 스트림(MMF1, docs/bridge.md "스트림 형식").
+//!
+//! 장면마다 손목 카메라 사진, 그 순간의 관절값으로 구한 카메라 자세(FK, OpenCV 카메라 → 팔 받침 세계), 내부 파라미터, 깊이를 보낸다.
+//! 받는 쪽은 바뀌지 않은 온디바이스 물체 기억 · 뷰어다:
+//!
+//! ```text
+//! pam-arm --replay <기록> --depth da3file:<파일> | ondevice --stream - --max-depth 1.2 --out data/memory/desk --serve "8092 ..."
+//! pam-arm --live 192.168.219.106:7755 192.168.219.106:7756 --depth <공급자> | ondevice --stream - ...
+//! pam-arm --sim arm/scenes/desk.txt --fps 10 | ondevice --stream - --floor-z -0.015 ...   (시뮬: 정답 깊이)
+//! ```
+//!
+//! 세계 좌표 = 팔 받침(MJCF 세계: x 앞, y 왼쪽, z 위). 위치 추적 대신 FK 라 지도 보정 · 그래프 블록은 보내지 않는다.
+mod check;
+mod depth;
+mod eval;
+mod sim;
+mod source;
+
+use slam::stream::{OutFrame, Writer};
+use std::path::{Path, PathBuf};
+
+struct Args {
+    replay: Vec<PathBuf>,
+    live: Option<(String, String)>,
+    sim: Option<PathBuf>,
+    sim_save: Option<PathBuf>,
+    fps: f64,
+    robot: PathBuf,
+    calib: Option<PathBuf>,
+    depth: String,
+    out: String,
+    every: usize,
+    lag: f64,
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "pam-arm check <장면> <기억 폴더> [--floor-z m]
+\n         pam-arm (--replay <기록>... | --live <서보 주소:7755> <카메라 주소:7756> | --sim <장면> [--sim-save <폴더>] [--fps N]) [--robot <MJCF>] [--calib <json>]\n\
+         \x20       [--depth none|gt|da3file:<파일>|metric3d:<onnx>] [--out -|<파일>] [--every N] [--lag 초]"
+    );
+    std::process::exit(2)
+}
+
+fn args() -> Args {
+    let mut a = Args {
+        replay: vec![],
+        live: None,
+        sim: None,
+        sim_save: None,
+        fps: 0.0,
+        robot: home("~/skillarm/models/so101/so101_task_robot.xml"),
+        calib: std::env::var("PAM_CALIB").ok().map(PathBuf::from),
+        depth: "none".into(),
+        out: "-".into(),
+        every: 1,
+        lag: kin::CAM_LAG_S,
+    };
+    let v: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    let next = |i: &mut usize| -> String {
+        *i += 1;
+        v.get(*i).cloned().unwrap_or_else(|| usage())
+    };
+    while i < v.len() {
+        match v[i].as_str() {
+            "--replay" => a.replay.push(next(&mut i).into()),
+            "--live" => {
+                let s = next(&mut i);
+                let c = next(&mut i);
+                a.live = Some((s, c));
+            }
+            "--sim" => a.sim = Some(next(&mut i).into()),
+            "--fps" => a.fps = next(&mut i).parse::<f64>().unwrap_or_else(|_| usage()),
+            "--sim-save" => a.sim_save = Some(next(&mut i).into()),
+            "--robot" => a.robot = next(&mut i).into(),
+            "--calib" => a.calib = Some(next(&mut i).into()),
+            "--depth" => a.depth = next(&mut i),
+            "--out" => a.out = next(&mut i),
+            "--every" => a.every = next(&mut i).parse::<usize>().unwrap_or_else(|_| usage()).max(1),
+            "--lag" => a.lag = next(&mut i).parse::<f64>().unwrap_or_else(|_| usage()),
+            _ => usage(),
+        }
+        i += 1;
+    }
+    if [!a.replay.is_empty(), a.live.is_some(), a.sim.is_some()].iter().filter(|x| **x).count() != 1 {
+        usage();
+    }
+    a
+}
+
+fn home(p: &str) -> PathBuf {
+    match (p.strip_prefix("~/"), std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))) {
+        (Some(rest), Some(h)) => PathBuf::from(h).join(rest),
+        _ => PathBuf::from(p),
+    }
+}
+
+/// MuJoCo 카메라(x 오른쪽, y 위, z 뒤) → OpenCV 카메라(x 오른쪽, y 아래, z 앞): 둘째 · 셋째 열 부호를 바꾼 3×4 행 우선
+fn opencv_pose(c: &kin::Pose) -> [f64; 12] {
+    let r = &c.r;
+    [
+        r[0][0], -r[0][1], -r[0][2], c.p[0], //
+        r[1][0], -r[1][1], -r[1][2], c.p[1], //
+        r[2][0], -r[2][1], -r[2][2], c.p[2],
+    ]
+}
+
+/// 장면 하나를 OutFrame 으로: 사진 풀기 · FK 자세 · 내부 파라미터 · 깊이(mm, u16)
+fn frame(robot: &kin::Robot, dp: &mut depth::Provider, seq: u64, t: f64, jpg: &[u8], name: &str, q: &[f64; 6]) -> Result<OutFrame, String> {
+    let img = image::load_from_memory(jpg).map_err(|e| format!("{name}: {e}"))?.to_rgb8();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let cam = robot.camera(q);
+    let intr = robot.intrinsics(w, h);
+    let rgb = img.into_raw();
+    let d = dp.depth(&rgb, w, h, name, &cam, &intr)?;
+    let mut f = OutFrame {
+        seq,
+        t,
+        pose: opencv_pose(&cam),
+        // kin::Intr 는 화소 중심이 u + 0.5, 스트림(OpenCV)은 u
+        fx: intr.f,
+        fy: intr.fy,
+        cx: intr.cx - 0.5,
+        cy: intr.cy - 0.5,
+        width: w as u32,
+        height: h as u32,
+        color: rgb,
+        color_is_rgb: true,
+        // FK 자세는 중력(받침 z 위)에 맞춰져 있다: 받는 쪽은 수평 합의 없이 그대로 쓴다
+        flags: slam::stream::GRAVITY,
+        ..Default::default()
+    };
+    if let Some(mm) = d {
+        f.depth_per_m = 1000.0;
+        f.depth = mm.into();
+    }
+    Ok(f)
+}
+
+fn main() {
+    // pam-arm check <장면> <기억 폴더> [--floor-z m]
+    let v: Vec<String> = std::env::args().skip(1).collect();
+    if v.first().map(String::as_str) == Some("check") {
+        let (Some(sc), Some(mem)) = (v.get(1), v.get(2)) else { usage() };
+        let fz = v.iter().position(|x| x == "--floor-z").and_then(|i| v.get(i + 1)).and_then(|x| x.parse().ok()).unwrap_or(kin::DESK_Z);
+        let j = check::run(Path::new(sc), Path::new(mem), fz).unwrap_or_else(|e| fail(&e));
+        check::print(&j);
+        let _ = std::fs::write(Path::new(mem).join("check.json"), serde_json::to_string_pretty(&j).unwrap());
+        return;
+    }
+    let a = args();
+    let mut robot = kin::load(&a.robot).unwrap_or_else(|e| fail(&e));
+    if let Some(c) = &a.calib {
+        robot.apply_calib(c).unwrap_or_else(|e| fail(&e));
+    }
+    let mut dp = depth::Provider::open(&a.depth).unwrap_or_else(|e| fail(&e));
+    let w = Writer::new(&a.out, stdout_file(&a.out), 4, a.live.is_none()).unwrap_or_else(|e| fail(&e));
+    let mut seq = 0u64;
+    if let Some(sp) = &a.sim {
+        let scene = sim::load_scene(sp).unwrap_or_else(|e| fail(&e));
+        let mut rd = sim::Renderer::new(&a.robot, 640, 480).unwrap_or_else(|e| fail(&e));
+        let path = sim::sweep(&robot, &scene.q0, 8);
+        eprintln!("시뮬: 물체 {} 개 · 장면 {} 장", scene.objs.len(), path.len());
+        if let Some(d) = &a.sim_save {
+            std::fs::create_dir_all(d).unwrap_or_else(|e| fail(&e.to_string()));
+        }
+        let mut ev = eval::DepthEval::default();
+        for (k, q) in path.iter().enumerate() {
+            // 실시간처럼 보내기(뷰어에서 지도가 쌓이는 과정을 봄)
+            if a.fps > 0.0 && k > 0 {
+                std::thread::sleep(std::time::Duration::from_secs_f64(1.0 / a.fps));
+            }
+            seq += 1;
+            if (seq - 1) % a.every as u64 != 0 {
+                continue;
+            }
+            let shot = rd.render(&robot, &scene, q);
+            if let Some(d) = &a.sim_save {
+                let _ = image::save_buffer(d.join(format!("f_{k:04}.png")), &shot.rgb, 640, 480, image::ExtendedColorType::Rgb8);
+                let dimg: Vec<u8> = shot.depth_mm.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let _ = std::fs::write(d.join(format!("d_{k:04}.u16")), dimg);
+            }
+            let cam = robot.camera(q);
+            let intr = robot.intrinsics(640, 480);
+            let gt = shot.depth_mm;
+            let d = match &a.depth[..] {
+                "gt" => Some(gt),
+                "none" => None,
+                _ => {
+                    // 모델 깊이: 정답과 비교해 쌓고, 뷰어에는 모델 깊이를 보낸다
+                    let p = dp.depth(&shot.rgb, 640, 480, &format!("sim/{k}"), &cam, &intr).unwrap_or_else(|e| fail(&e));
+                    if let Some(p) = &p {
+                        ev.frame(p, &gt, 640, 480, &cam, &intr);
+                        if let Some(dir) = &a.sim_save {
+                            let pb: Vec<u8> = p.iter().flat_map(|v| v.to_le_bytes()).collect();
+                            let _ = std::fs::write(dir.join(format!("p_{k:04}.u16")), pb);
+                        }
+                    }
+                    p
+                }
+            };
+            let mut f = OutFrame {
+                seq,
+                t: k as f64 * 0.1,
+                pose: opencv_pose(&cam),
+                fx: intr.f,
+                fy: intr.fy,
+                cx: intr.cx - 0.5,
+                cy: intr.cy - 0.5,
+                width: 640,
+                height: 480,
+                color: shot.rgb,
+                color_is_rgb: true,
+                flags: slam::stream::GRAVITY,
+                ..Default::default()
+            };
+            if let Some(mm) = d {
+                f.depth_per_m = 1000.0;
+                f.depth = mm.into();
+            }
+            if !w.push(f) {
+                break;
+            }
+        }
+        if ev.frames > 0 {
+            let j = ev.json();
+            eprintln!("깊이 평가(모델 vs 시뮬 정답): {}", serde_json::to_string_pretty(&j).unwrap());
+            if let Some(dir) = &a.sim_save {
+                let _ = std::fs::write(dir.join("depth_eval.json"), serde_json::to_string_pretty(&j).unwrap());
+            }
+        }
+    } else if !a.replay.is_empty() {
+        for r in &a.replay {
+            let items = source::load(r, a.lag).unwrap_or_else(|e| fail(&e));
+            eprintln!("{}: {} 장", r.display(), items.len());
+            for it in items {
+                seq += 1;
+                if (seq - 1) % a.every as u64 != 0 {
+                    continue;
+                }
+                let jpg = match std::fs::read(&it.jpg) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("{}: {e}", it.jpg.display());
+                        continue;
+                    }
+                };
+                let name = it.jpg.to_string_lossy().into_owned();
+                match frame(&robot, &mut dp, seq, it.t, &jpg, &name, &kin::rec_to_rad(&it.state)) {
+                    Ok(f) => {
+                        if !w.push(f) {
+                            break;
+                        }
+                    }
+                    Err(e) => eprintln!("{e}"),
+                }
+            }
+        }
+    } else if let Some((servo, camera)) = &a.live {
+        let live = source::start_live(servo.clone(), camera.clone());
+        let mut last = 0u64;
+        loop {
+            let got = live.frame.lock().unwrap().clone();
+            let Some((t, jpg, n)) = got else {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            };
+            if n == last {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            last = n;
+            seq += 1;
+            if (seq - 1) % a.every as u64 != 0 {
+                continue;
+            }
+            // 사진은 관절 상태보다 lag 만큼 늦다
+            let Some(ticks) = live.state_at(t - a.lag) else { continue };
+            if ticks.len() < 6 {
+                continue;
+            }
+            match frame(&robot, &mut dp, seq, t, &jpg, &format!("live/{n}"), &kin::ticks_to_rad(&ticks)) {
+                Ok(f) => {
+                    if !w.push(f) {
+                        break;
+                    }
+                }
+                Err(e) => eprintln!("{e}"),
+            }
+        }
+    }
+    let mut w = w;
+    w.close();
+    eprintln!("보낸 장면 {} · 버린 장면 {}", w.written(), w.dropped());
+}
+
+/// "-" = 표준출력을 파일로 복제해 넘김(Writer 는 경로면 파일을 만든다)
+fn stdout_file(out: &str) -> Option<std::fs::File> {
+    if out != "-" {
+        return None;
+    }
+    #[cfg(unix)]
+    let h = std::os::fd::AsFd::as_fd(&std::io::stdout()).try_clone_to_owned();
+    #[cfg(windows)]
+    let h = std::os::windows::io::AsHandle::as_handle(&std::io::stdout()).try_clone_to_owned();
+    Some(std::fs::File::from(h.unwrap_or_else(|e| fail(&format!("표준출력: {e}")))))
+}
+
+fn fail(e: &str) -> ! {
+    eprintln!("pam-arm: {e}");
+    std::process::exit(1)
+}

@@ -1,0 +1,17 @@
+[package]
+name = "pam-arm"
+version = "0.1.0"
+edition = "2024"
+description = "팔 입력: 손목 카메라 사진 + 관절값(FK 카메라 자세) + 깊이 → 온디바이스 장면 스트림(MMF1). ondevice --stream 이 받아 물체 기억 · 뷰어를 돌린다."
+
+[[bin]]
+name = "pam-arm"
+path = "src/main.rs"
+
+[dependencies]
+kin = { package = "pam-kin", path = "../kin" }
+slam = { path = "../slam", default-features = false }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde_json = { workspace = true }
+common = { path = "../common", features = ["onnx"] }
+ort = { version = "=2.0.0-rc.15", features = ["directml"] }

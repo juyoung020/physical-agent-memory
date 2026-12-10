@@ -16,12 +16,12 @@ pub const MAP_CORRECTED: u32 = 4;
 pub const HELD: u32 = 8;
 /// 임시 위치: 아직 믿는 지도와 이어지지 않은 새 지도의 장면을, 마지막 위치에서 이어 붙인 표시 좌표로 보냄(이어지면 고친 위치로 다시 쌓임)
 pub const PROVISIONAL: u32 = 16;
-/// 이 장면에서 루프 클로저가 받아들여짐(옛 노드와 시각 정합으로 이어짐)
-pub const LOOP: u32 = 32;
-/// 이 장면에서 루프 후보가 검증에서 버려짐
-pub const LOOP_REJECTED: u32 = 64;
-/// 이 장면에서 공간 근접 루프(지도상 가까운 옛 노드와 시각 정합 링크)가 생김
-pub const PROXIMITY: u32 = 128;
+/// 위치가 불확실함(깊이 ICP · 확인 안 된 이어 붙이기 · 이어지지 않은 새 지도 · 다시 시작한 첫 장면): 뷰어가 카메라를 다른 색으로
+pub const UNCERTAIN: u32 = 32;
+/// 지도 z 가 중력 위(IMU, 카메라만이면 위치 쪽 수평면 수평 맞춤): 받는 쪽은 바닥 합의·첫 장면 똑바름 가정·바닥 기울기 고침 없이 그대로 수평으로 씀
+pub const GRAVITY: u32 = 64;
+/// 위치만: IMU 로 이어 붙인 장면 · 영상이 IMU 회전과 어긋난 장면과 그 뒤 몇 장. 받는 쪽은 카메라 위치만 옮기고 지도(점유 격자 · 점 지도 · 물체 기억 · 보관)에 넣지 않는다
+pub const NO_MAP: u32 = 128;
 /// 그래프 블록 MMG1 머리: 표시 4 + 머리 크기 4 + 노드 수 4 + 예약 4
 pub const GRAPH_HEADER_BYTES: usize = 16;
 pub const IDENTITY: [f64; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
@@ -175,13 +175,6 @@ impl Writer {
         Ok(Writer { sh, cap: queue.max(1), block, th: Some(th) })
     }
 
-    /// 같은 프로세스로 넘기기: 쓰기 스레드·인코딩 없이 받는 쪽(Receiver)이 이 큐에서 장면을 그대로 꺼낸다.
-    /// 큐 길이·기다림/버림·그래프 블록을 버리지 않는 규칙은 파이프와 같다
-    pub fn channel(queue: usize, block: bool) -> (Writer, Receiver) {
-        let sh = Arc::new((Mutex::new(Q { q: VecDeque::new(), done: false, broken: false, written: 0, dropped: 0, write_ms: vec![] }), Condvar::new()));
-        (Writer { sh: sh.clone(), cap: queue.max(1), block, th: None }, Receiver { sh })
-    }
-
     /// 받는 쪽이 닫혔으면 false
     pub fn push(&self, f: OutFrame) -> bool {
         let (m, cv) = &*self.sh;
@@ -235,45 +228,6 @@ impl Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         self.close();
-    }
-}
-
-/// 같은 프로세스의 받는 쪽(Writer::channel): 장면·그래프·리셋 블록을 보낸 차례 그대로 꺼낸다
-pub struct Receiver {
-    sh: Arc<(Mutex<Q>, Condvar)>,
-}
-
-impl Receiver {
-    /// PAM: 기다리지 않고 꺼냄(없으면 None)
-    pub fn try_recv(&self) -> Option<OutFrame> {
-        let (m, cv) = &*self.sh;
-        let mut s = m.lock().unwrap();
-        let f = s.q.pop_front()?;
-        if !f.is_graph() {
-            s.written += 1;
-        }
-        cv.notify_all();
-        Some(f)
-    }
-    /// 다음 항목(장면이면 컬러는 보낸 그대로: color_is_rgb 를 보고 받는 쪽이 RGB 로 맞춘다). 보내는 쪽이 끝냈고 다 꺼냈으면 None
-    pub fn recv(&self) -> Option<OutFrame> {
-        let (m, cv) = &*self.sh;
-        let mut s = cv.wait_while(m.lock().unwrap(), |s| s.q.is_empty() && !s.done).unwrap();
-        let f = s.q.pop_front()?;
-        if !f.is_graph() {
-            s.written += 1;
-        }
-        cv.notify_all();
-        Some(f)
-    }
-}
-
-impl Drop for Receiver {
-    fn drop(&mut self) {
-        // 받는 쪽이 그만둠 = 파이프가 닫힘과 같음: 보내는 쪽 push 가 false
-        let (m, cv) = &*self.sh;
-        m.lock().unwrap().broken = true;
-        cv.notify_all();
     }
 }
 

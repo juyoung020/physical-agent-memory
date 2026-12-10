@@ -368,6 +368,43 @@ struct DescJob {
     max_depth: f32,
 }
 
+/// 광류 한 장의 질(위치 질 표시·통계용)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Quality {
+    pub inliers: usize,
+    pub ratio: f32,
+    pub rms: f32,
+    pub spread: f32,
+}
+
+/// 이번 장면 위치를 어떻게 냈나: 0 광류, 1 깊이 ICP, 2 기술자 되찾기, 3 첫 장면, 4 놓침
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Diag {
+    pub method: u8,
+    pub q: Quality,
+    /// 등속 예측과 낸 위치 사이 거리(m), 예측 없으면 -1
+    pub jump: f32,
+}
+
+/// 영상이 낸 장면 사이 움직임(transform, 몸체)의 회전이 IMU 자이로 회전과 1° + 회전량의 15 % 넘게 다른지(가만히 둔 장면의 차이는 0.03°/장 안). IMU 회전이 없으면 false
+fn imu_disagree(imu_rot: &Option<crate::simd::M34>, transform: &Tf) -> bool {
+    let Some(r) = imu_rot else { return false };
+    let e = crate::imu::so3_log(&crate::simd::m34_mul(&crate::simd::m34_t(r), &crate::imu::m34_of_tf(transform)));
+    let w = crate::imu::so3_log(r);
+    let n = |v: [f32; 4]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().to_degrees();
+    n(e) > 1.0 + 0.15 * n(w)
+}
+
+fn jump_of(pred: &Option<Tf>, pose: &Tf) -> f32 {
+    match pred {
+        Some(p) => {
+            let (a, b) = (p, pose);
+            ((a.x() - b.x()).powi(2) + (a.y() - b.y()).powi(2) + (a.z() - b.z()).powi(2)).sqrt()
+        }
+        None => -1.0,
+    }
+}
+
 pub struct OdometryKlt {
     pose: Tf,
     /// 마지막 성공 장면의 회색조 피라미드·시각
@@ -375,7 +412,8 @@ pub struct OdometryKlt {
     /// 마지막 키프레임 특징과 그때 위치(광류가 끊겼을 때 되찾기)
     kf: Option<(Features, Tf)>,
     kf_t: f64,
-    desc_tx: Option<std::sync::mpsc::Sender<DescJob>>,
+    /// 기술자 일(가장 새 것만 볼 줄)과 기술자 줄(작업 풀): 줄 상태 = (받는 쪽, 결과 보낼 곳)
+    desc_tx: Option<(std::sync::mpsc::Sender<DescJob>, common::rt::SharedLane<(std::sync::mpsc::Receiver<DescJob>, std::sync::mpsc::Sender<(Features, Tf)>)>)>,
     desc_rx: Option<std::sync::mpsc::Receiver<(Features, Tf)>>,
     /// 되찾기용 기술자를 새로 뽑는 최소 간격(초)
     desc_every: f64,
@@ -403,6 +441,11 @@ pub struct OdometryKlt {
     par: bool,
     /// 기술자 맞추기로 되찾은 장면 수
     pub recovered: usize,
+    /// 마지막 장면 진단
+    pub diag: Diag,
+    /// 약한 광류 결과는 받지 않음(OdomKlt/Strict, 기본 켬)
+    strict: bool,
+    min_good: usize,
     /// 깊이 ICP 로 이어 간 장면 수
     pub by_icp: usize,
     /// 다시 시작한 첫 장면이 마지막 성공 장면 깊이와 ICP 로 맞았는지(이어 붙인 자리가 확인됨)
@@ -413,6 +456,30 @@ pub struct OdometryKlt {
     /// 마지막 성공 장면의 깊이 격자(깊이 ICP)
     prev_sub: Vec<u16>,
     cur_sub: Vec<u16>,
+    /// IMU 융합(None = 카메라 전용, 결과가 IMU 없는 판과 비트까지 같음)
+    pub imu: Option<crate::imu::Fusion>,
+    /// 다음 첫 장면을 중력으로 수평 맞춤(처음 · 원점 리셋 뒤)
+    level_pending: bool,
+    /// 지금 지도가 중력으로 수평 맞춰져 있음(지도 z = 위)
+    pub gravity_aligned: bool,
+    /// IMU 회전으로 이어 붙인 장면 수
+    pub by_imu: usize,
+    /// IMU: 가만히 있을 때 기울기(roll · pitch)를 중력 쪽으로 고친 장면 수 · 고친 각 합(°)
+    pub n_grav: usize,
+    pub grav_deg: f64,
+    /// IMU: 다시 시작할 때 기울기를 중력으로 다시 맞춘 수 · 고친 각 합(°)
+    pub n_relevel: usize,
+    pub relevel_deg: f64,
+    /// 이번 장면에서 영상 결과를 IMU 회전과 어긋나 버렸는지 · 그런 장면 수
+    pub imu_rejected: bool,
+    /// IMU: 이번 장면 앞 구간의 자이로 회전 속도(°/s, IMU 회전이 없으면 0)
+    pub imu_rate: f32,
+    /// 영상 결과를 IMU 와 어긋나 연달아 버린 장면 수(IMU_TRUST_MAX 에 닿으면 IMU 쪽을 의심: 치우침 되돌리고 영상을 받음)
+    imu_streak: u32,
+    /// 같은 자리에서 다시 시작(놓친 뒤)할 때 마지막 성공 장면 시각: 첫 장면에서 그 뒤 자이로 회전으로 자세를 이어 감(0 = 없음)
+    restart_t: f64,
+    /// IMU: 다시 시작한 첫 장면 자세를 자이로 회전으로 이어 간 수
+    pub imu_restarts: usize,
 }
 
 impl OdometryKlt {
@@ -443,12 +510,28 @@ impl OdometryKlt {
             redetect: p.get("OdomKlt/RedetectRatio", 0.6f32),
             keep_err: p.get("OdomKlt/KeepError", 3.0f32),
             recovered: 0,
+            diag: Diag::default(),
+            strict: p.get_bool("OdomKlt/Strict", true),
+            min_good: p.get("OdomKlt/MinGood", 30usize),
             by_icp: 0,
             bridge_verified: false,
             bridges_verified: 0,
             depth_only: p.get_bool("OdomKlt/DepthOnly", false),
             prev_sub: Vec::new(),
             cur_sub: Vec::new(),
+            imu: None,
+            level_pending: true,
+            gravity_aligned: false,
+            by_imu: 0,
+            n_grav: 0,
+            grav_deg: 0.0,
+            n_relevel: 0,
+            relevel_deg: 0.0,
+            imu_rejected: false,
+            imu_rate: 0.0,
+            imu_streak: 0,
+            restart_t: 0.0,
+            imu_restarts: 0,
             par: p.get_bool("OdomKlt/Parallel", false), // 기본 한 스레드: 전체 프로그램에선 rayon 풀을 memmap 이 같이 써서 기다림이 길어짐(보드 walk1 밀려 버린 장면 284 → 150)
         }
     }
@@ -461,6 +544,11 @@ impl OdometryKlt {
     pub fn reset_tf(&mut self, pose: Tf) {
         // 같은 자리에서 다시 시작(이어 붙이기)이면 마지막 성공 장면 깊이를 남겨, 첫 장면에서 그 깊이와 ICP 로 실제 움직임을 잡는다
         let same_place = pose == self.pose;
+        // 원점에서 처음부터(리셋)면 다음 첫 장면을 다시 중력으로 수평 맞춤
+        if pose == Tf::IDENTITY {
+            self.level_pending = true;
+            self.gravity_aligned = false;
+        }
         self.pose = pose;
         self.prev = None;
         self.tracks.clear();
@@ -468,6 +556,7 @@ impl OdometryKlt {
         if !same_place {
             self.prev_sub.clear();
         }
+        self.restart_t = if same_place { self.prev_t } else { 0.0 };
         self.velocity = Tf::NULL;
         self.prev_t = 0.0;
     }
@@ -490,7 +579,8 @@ impl OdometryKlt {
             // 기술자는 일꾼 스레드에서(되찾기에만 쓰여 한두 장 늦어도 됨): 여기선 GFTT·3D 점만, 회색조 사본과 깊이(나눠 듦)를 넘김
             let kps = self.ext.detect(f);
             let pts3d = self.ext.keypoints_3d(f, &kps);
-            let _ = self.desc_tx.as_ref().unwrap().send(DescJob {
+            let (dtx, lane) = self.desc_tx.as_ref().unwrap();
+            let _ = dtx.send(DescJob {
                 gray: f.gray.clone(),
                 depth: f.depth_mm.clone(),
                 cam: f.cam.clone(),
@@ -498,6 +588,18 @@ impl OdometryKlt {
                 pose: self.pose,
                 min_depth: self.min_depth,
                 max_depth: self.max_depth,
+            });
+            lane.push(|(rx, rtx)| {
+                // 쌓였으면 가장 최근 것만
+                let Some(mut j) = rx.try_recv().ok() else { return };
+                while let Ok(n) = rx.try_recv() {
+                    j = n;
+                }
+                let (w, h) = (j.cam.width as usize, j.cam.height as usize);
+                let mut kps = j.kps;
+                let desc = crate::features::describe_oriented(&j.gray, w, h, &mut kps, j.cam.oriented);
+                let pts3d = keypoints_3d(&j.depth, &j.cam, &kps, j.min_depth, j.max_depth);
+                let _ = rtx.send((Features { kps, pts3d, desc }, j.pose));
             });
             self.kf_t = f.t;
             Features { kps, pts3d, desc: Vec::new() }
@@ -536,30 +638,15 @@ impl OdometryKlt {
         }
     }
 
-    /// 실시간 입력: 키프레임 기술자를 일꾼 스레드에서 뽑음(재생은 결정적이게 그 자리에서)
+    /// 실시간 입력: 키프레임 기술자를 작업 풀(기술자 줄)에서 뽑음(재생은 결정적이게 그 자리에서). 쌓였으면 가장 최근 것만
     pub fn set_async_desc(&mut self) {
         if self.desc_tx.is_some() {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel::<DescJob>();
         let (rtx, rrx) = std::sync::mpsc::channel::<(Features, Tf)>();
-        std::thread::spawn(move || {
-            common::threads::apply(5, 0); // 위치 추적보다 뒤
-            while let Ok(mut j) = rx.recv() {
-                // 쌓였으면 가장 최근 것만
-                while let Ok(n) = rx.try_recv() {
-                    j = n;
-                }
-                let (w, h) = (j.cam.width as usize, j.cam.height as usize);
-                let mut kps = j.kps;
-                let desc = crate::features::describe(&j.gray, w, h, &mut kps);
-                let pts3d = keypoints_3d(&j.depth, &j.cam, &kps, j.min_depth, j.max_depth);
-                if rtx.send((Features { kps, pts3d, desc }, j.pose)).is_err() {
-                    break;
-                }
-            }
-        });
-        self.desc_tx = Some(tx);
+        let lane = common::rt::SharedLane::new("desc", (rx, rtx), 5, None);
+        self.desc_tx = Some((tx, lane));
         self.desc_rx = Some(rrx);
     }
 
@@ -613,7 +700,7 @@ impl OdometryKlt {
 
     /// 한 번 시도: 시작점들 → 광류 → PnP → 다듬기. (새 위치, 안쪽 번호, 이번 화소)
     /// need: 받아들일 최소 안쪽 점 수(빈틈 뒤엔 더 엄격하게)
-    fn attempt(&self, prev: &Pyr, cur: &Pyr, inits: &[[f32; 2]], k4: &[f64; 4], local: &Tf, need: usize) -> Option<(Tf, Vec<usize>, Vec<[f32; 2]>)> {
+    fn attempt(&self, prev: &Pyr, cur: &Pyr, inits: &[[f32; 2]], k4: &[f64; 4], local: &Tf, need: usize) -> Option<(Tf, Vec<usize>, Vec<[f32; 2]>, Quality)> {
         let ta = std::time::Instant::now();
         let res: Vec<Option<[f32; 2]>> = if self.par {
             self.tracks.par_iter().zip(inits.par_iter()).map(|(t, &i)| track_one(prev, cur, t.uv, i)).collect()
@@ -650,14 +737,67 @@ impl OdometryKlt {
             return None;
         }
         let tcw = refine(&tcw, k4, &op, &ip, &inl, self.reproj as f64);
+        // 질: 재투영 RMS, 안쪽 비율, 안쪽 점이 퍼진 넓이(화면 대비). 약하면 받지 않고 되찾기·놓침으로(어긋난 자리에 붙어 이어 가지 않게)
+        let mut se = 0.0f64;
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for &i in &inl {
+            if let Some(p) = project(&tcw, k4, op[i]) {
+                se += ((p[0] - ip[i][0]).powi(2) + (p[1] - ip[i][1]).powi(2)) as f64;
+            }
+            x0 = x0.min(ip[i][0]);
+            y0 = y0.min(ip[i][1]);
+            x1 = x1.max(ip[i][0]);
+            y1 = y1.max(ip[i][1]);
+        }
+        let rms = (se / inl.len().max(1) as f64).sqrt() as f32;
+        let ratio = inl.len() as f32 / op.len().max(1) as f32;
+        let spread = ((x1 - x0).max(0.0) * (y1 - y0).max(0.0)) / ((2.0 * k4[2]) * (2.0 * k4[3])) as f32;
+        let q = Quality { inliers: inl.len(), ratio, rms, spread };
+        if self.strict && (inl.len() < self.min_good || ratio < 0.3 || spread < 0.08 || rms > 2.0) {
+            return None;
+        }
         let pose = local.mul(&tcw).inverse();
         let uvs: Vec<[f32; 2]> = ip.clone();
         let ids_in: Vec<usize> = inl.iter().map(|&i| ids[i]).collect();
         let uv_in: Vec<[f32; 2]> = inl.iter().map(|&i| uvs[i]).collect();
-        Some((pose, ids_in, uv_in))
+        Some((pose, ids_in, uv_in, q))
+    }
+
+    /// IMU: 지도가 중력으로 맞춰져 있고 장비가 가만히 있으면(IMU 위 방향이 바로 잼) 위치 추적 자세의 기울기(roll · pitch)를
+    /// 중력 쪽으로 장면당 어긋남의 5 % (최대 0.3°)씩 돌린다. 카메라 자리를 축으로 자세 · 따라가는 점 · 되찾기 키프레임을 함께 돌려
+    /// 다음 장면 PnP 가 되돌리지 않게 한다(영상만으로는 기울기가 쌓여 가기만 함). 20° 넘게 어긋나면 IMU 쪽을 믿지 않고 두고, 방위(yaw)는 그대로
+    fn gravity_fix(&mut self) {
+        if !self.gravity_aligned {
+            return;
+        }
+        let Some(u) = self.imu.as_ref().and_then(|u| u.up_static()) else { return };
+        let w = crate::simd::m34_vec(&crate::imu::m34_of_tf(&self.pose), &u);
+        let (cx, cy) = (w[1], -w[0]); // w × ẑ
+        let s = (cx * cx + cy * cy).sqrt();
+        let ang = s.atan2(w[2]);
+        if !(ang > 1e-4 && ang < 0.35) {
+            return;
+        }
+        let a = (ang * 0.05).min(0.3f32.to_radians());
+        let rc = crate::simd::so3_exp([cx / s * a, cy / s * a, 0.0, 0.0]);
+        let c = [self.pose.x(), self.pose.y(), self.pose.z()];
+        let rcc = crate::simd::m34_vec(&rc, &[c[0], c[1], c[2], 0.0]);
+        let ct = crate::imu::tf_of(&rc, [c[0] - rcc[0], c[1] - rcc[1], c[2] - rcc[2]]);
+        self.pose = ct.mul(&self.pose);
+        for t in self.tracks.iter_mut() {
+            t.w = ct.transform_point(t.w);
+        }
+        if let Some(k) = self.kf.as_mut() {
+            k.1 = ct.mul(&k.1);
+        }
+        self.n_grav += 1;
+        self.grav_deg += a.to_degrees() as f64;
     }
 
     pub fn process(&mut self, f: &Frame) -> OdomResult {
+        self.imu_streak = if self.imu_rejected { self.imu_streak + 1 } else { 0 };
+        self.imu_rejected = false;
+        self.imu_rate = 0.0;
         let (w, h) = (f.cam.width as usize, f.cam.height as usize);
         let t0 = std::time::Instant::now();
         if let Some(rx) = &self.desc_rx {
@@ -675,12 +815,52 @@ impl OdometryKlt {
             self.tracks.clear();
             // 이어 붙이기: 마지막 성공 장면 깊이가 남아 있으면 움직임 없음에서 시작하는 ICP 로 그사이 움직임을 바로잡음
             self.bridge_verified = false;
+            // IMU: 원점에서 시작하는 첫 장면이면 지도 z 를 중력 위로(가장 작은 회전, 방향은 그대로)
+            let restart_t = std::mem::take(&mut self.restart_t);
+            // IMU: 놓친 뒤 같은 자리에서 다시 시작하면 마지막 성공 장면 → 이 장면 자이로 회전(몸체)으로 자세를 이어 간다
+            // (방향 · 중력 맞춤이 그대로 이어지고, 깊이 ICP 도 그 회전에서 시작해 그사이 움직임을 잡기 쉬움)
+            let mut imu_rot = None;
+            if let Some(u) = self.imu.as_mut() {
+                u.poll(&local, f.t, if restart_t > 0.0 { restart_t } else { f.t });
+                if restart_t > 0.0 && f.t - restart_t <= crate::imu::RESTART_MAX {
+                    imu_rot = u.rotation(restart_t, f.t);
+                }
+                if std::mem::take(&mut self.level_pending) && self.pose == Tf::IDENTITY {
+                    if let Some(up) = u.up_body() {
+                        self.pose = crate::imu::tf_of(&crate::imu::rot_between(&up, &[0.0, 0.0, 1.0, 0.0]), [0.0; 3]);
+                        self.gravity_aligned = true;
+                        common::info!("IMU: 첫 장면을 중력으로 수평 맞춤({:.1}° 기울어 있었음)", up[2].clamp(-1.0, 1.0).acos().to_degrees());
+                    }
+                }
+            }
+            let rot_b = imu_rot.map(|r| crate::imu::tf_of(&r, [0.0; 3]));
             if !self.prev_sub.is_empty() && !f.depth_mm.is_empty() && sub_depth(&f.depth_mm, w, h, &mut self.cur_sub) > 1000 {
                 // 확인용이라 엄격하게: 점 절반 이상이 짝, 바닥·벽 하나처럼 미끄러지는 장면은 확인 안 된 것으로
-                if let Some(tpo) = icp_q(&self.prev_sub, &self.cur_sub, w / SUB, h / SUB, &k4, &Tf::IDENTITY, 0.5, 1e-2) {
+                let init = rot_b.map(|r| local.inverse().mul(&r).mul(&local)).unwrap_or(Tf::IDENTITY);
+                if let Some(tpo) = icp_q(&self.prev_sub, &self.cur_sub, w / SUB, h / SUB, &k4, &init, 0.5, 1e-2).filter(|tpo| !imu_disagree(&imu_rot, &local.mul(tpo).mul(&local.inverse()))) {
                     self.pose = self.pose.mul(&local.mul(&tpo).mul(&local.inverse()));
                     self.bridge_verified = true;
                     self.bridges_verified += 1;
+                }
+            }
+            if let (false, Some(r)) = (self.bridge_verified, rot_b) {
+                self.pose = self.pose.mul(&r);
+                self.imu_restarts += 1;
+            }
+            // IMU: 놓친 뒤 다시 시작(빈틈이 길어 자이로로 못 이은 경우 포함)이면 기울기(roll · pitch)를 중력으로 다시 맞춤(방향 · 위치는 그대로).
+            // 빈틈 동안 카메라가 돈 만큼 새 지도가 기울어 시작하던 것(녹화 빈틈 4 – 8 초 뒤 지도 기울기 8 → 22°)을 막음
+            if restart_t > 0.0 && self.gravity_aligned && !self.bridge_verified {
+                if let Some(up) = self.imu.as_ref().and_then(|u| u.up_static().or_else(|| u.up_body())) {
+                    let r = crate::imu::m34_of_tf(&self.pose);
+                    let wu = crate::simd::m34_vec(&r, &up);
+                    let fix = crate::imu::rot_between(&wu, &[0.0, 0.0, 1.0, 0.0]);
+                    let tn = [self.pose.0[3], self.pose.0[7], self.pose.0[11]];
+                    let rr = crate::imu::tf_of(&fix, [0.0; 3]).mul(&crate::imu::tf_of(&r, [0.0; 3]));
+                    self.pose = crate::imu::tf_of(&crate::imu::m34_of_tf(&rr), tn);
+                    self.n_relevel += 1;
+                    let d = wu[2].clamp(-1.0, 1.0).acos().to_degrees() as f64;
+                    self.relevel_deg += d;
+                    common::info!("IMU: 다시 시작 — 기울기 {d:.1}° 를 중력으로 다시 맞춤");
                 }
             }
             self.top_up(f);
@@ -694,15 +874,37 @@ impl OdometryKlt {
             }
             self.prev = Some(cur);
             self.prev_t = f.t;
+            self.diag = Diag { method: 3, q: Quality::default(), jump: -1.0 };
             return self.result(Tf::IDENTITY, Self::eye(9999.0), 0, 0, true);
         };
         let dt = f.t - self.prev_t;
         // 1) 등속 예측 시작점
         // 0.2 초 넘게 비면(녹화 빈틈·놓친 뒤) 등속 예측은 틀리기 쉬워 쓰지 않음(움직임 없음에서 시작)
-        // PAM: 팔 FK 사전이 있으면 그 상대 움직임이 시작점(등속 예측보다 먼저)
-        let fk_rel = crate::prior::rel(self.prev_t, f.t);
-        let pred = if let Some(r) = fk_rel {
-            Some(self.pose.mul(&r))
+        // IMU: 마지막 성공 장면 → 이번 장면 몸체 회전(이어 붙이기 한도 안)
+        let imu_rot = match self.imu.as_mut() {
+            Some(u) => {
+                u.poll(&local, f.t, self.prev_t);
+                if dt > 0.0 && dt <= u.bridge_max { u.rotation(self.prev_t, f.t) } else { None }
+            }
+            None => None,
+        };
+        self.imu_rate = match &imu_rot {
+            Some(r) if dt > 0.0 => {
+                let w = crate::imu::so3_log(r);
+                ((w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt().to_degrees() as f64 / dt) as f32
+            }
+            _ => 0.0,
+        };
+        let pred = if let Some(r) = &imu_rot {
+            // 회전은 IMU, 이동은 등속(0.2 초 안일 때만)
+            let tr = if !self.velocity.is_null() && dt < 0.2 {
+                let v = self.velocity.xyz_rpy();
+                let m = |x: f32| (x as f64 * dt) as f32;
+                [m(v[0]), m(v[1]), m(v[2])]
+            } else {
+                [0.0; 3]
+            };
+            Some(self.pose.mul(&crate::imu::tf_of(r, tr)))
         } else if !self.velocity.is_null() && dt > 0.0 && dt < 0.2 {
             let v = self.velocity.xyz_rpy();
             let m = |x: f32| (x as f64 * dt) as f32;
@@ -719,14 +921,38 @@ impl OdometryKlt {
             let inits: Vec<[f32; 2]> = self.tracks.iter().map(|t| project(&tcw, &k4, t.w).unwrap_or(t.uv)).collect();
             out = self.attempt(&prev, &cur, &inits, &k4, &local, need);
         }
-        if out.is_none() && !self.depth_only {
-            out = self.attempt(&prev, &cur, &still, &k4, &local, need);
+        // IMU: 영상 회전이 자이로 회전과 크게 어긋나면 그 영상 결과는 받지 않음(엉뚱한 자리에 붙음). 카메라 전용 모드는 늘 false
+        let base = self.pose;
+        // 0.3 초(10 장) 내내 영상이 IMU 와 어긋나면 IMU 쪽(치우침)이 틀렸다고 봄: 치우침을 시작 값으로 되돌리고 이번 장면은 영상을 그대로 받아 다시 맞춤
+        let check_rot = if self.imu_streak >= 10 {
+            if let Some(u) = self.imu.as_mut() {
+                u.reset_bias();
+                common::info!("IMU: 영상과 0.3 초 내내 어긋나 자이로 치우침을 시작 값으로 되돌리고 영상 자세로 다시 맞춤");
+            }
+            self.imu_streak = 0;
+            None
+        } else {
+            imu_rot
+        };
+        let rejected = std::cell::Cell::new(false);
+        let disagree = |p: &Tf| {
+            let d = imu_disagree(&check_rot, &base.inverse().mul(p));
+            rejected.set(rejected.get() || d);
+            d
+        };
+        if out.as_ref().is_some_and(|o| disagree(&o.0)) {
+            out = None;
         }
+        if out.is_none() && !self.depth_only {
+            out = self.attempt(&prev, &cur, &still, &k4, &local, need).filter(|o| !disagree(&o.0));
+        }
+        self.imu_rejected = rejected.get();
         let t_trk = t0.elapsed().as_secs_f64();
         let n_tracks = self.tracks.len();
-        let Some((pose, ids, uvs)) = out else {
+        let Some((pose, ids, uvs, q)) = out else {
             // 먼저 마지막 키프레임과 기술자 맞추기(밝기만 있으면 더 정확), 안 되면 깊이 ICP
-            if let Some((pose, cov, inl)) = self.recover(f, pred) {
+            self.imu_rejected = rejected.get();
+            if let Some((pose, cov, inl)) = self.recover(f, pred).filter(|r| !disagree(&r.0)) {
                 if !f.depth_mm.is_empty() {
                     sub_depth(&f.depth_mm, w, h, &mut self.prev_sub);
                 }
@@ -741,6 +967,7 @@ impl OdometryKlt {
                 self.spare = Some(prev);
                 self.prev_t = f.t;
                 self.recovered += 1;
+                self.diag = Diag { method: 2, q: Quality { inliers: inl, ..Default::default() }, jump: jump_of(&pred, &pose) };
                 if std::env::var("KLT_PROF").is_ok() {
                     eprintln!("klt recover t {:.3} inliers {inl}", f.t);
                 }
@@ -753,7 +980,7 @@ impl OdometryKlt {
                 let rel = pred.map(|p| self.pose.inverse().mul(&p)).unwrap_or(Tf::IDENTITY);
                 let linv = local.inverse();
                 let init = linv.mul(&rel).mul(&local);
-                if let Some(tpo) = icp(&self.prev_sub, &self.cur_sub, w / SUB, h / SUB, &k4, &init) {
+                if let Some(tpo) = icp(&self.prev_sub, &self.cur_sub, w / SUB, h / SUB, &k4, &init).filter(|tpo| !disagree(&self.pose.mul(&local.mul(tpo).mul(&linv)))) {
                     let transform = local.mul(&tpo).mul(&linv);
                     let pose = self.pose.mul(&transform);
                     if dt > 0.0 {
@@ -770,66 +997,59 @@ impl OdometryKlt {
                     self.spare = Some(prev);
                     self.prev_t = f.t;
                     self.by_icp += 1;
+                    self.diag = Diag { method: 1, q: Quality::default(), jump: jump_of(&pred, &pose) };
                     if std::env::var("KLT_PROF").is_ok() {
                         eprintln!("klt icp t {:.3}", f.t);
                     }
                     return self.result(transform, Self::eye(1e-3), 0, n_tracks, true);
                 }
             }
-            // PAM: 놓치는 대신 FK 상대 움직임으로 이어 감(점은 이 장면에서 다시)
-            if let Some(r) = fk_rel {
-                self.pose = self.pose.mul(&r);
-                self.tracks.clear();
-                self.top_up(f);
-                if !f.depth_mm.is_empty() {
-                    sub_depth(&f.depth_mm, w, h, &mut self.prev_sub);
+            self.imu_rejected = rejected.get();
+            // IMU: 영상이 다 실패한 짧은 구간은 마지막 성공 위치 × IMU 회전으로 이어 붙임(이동 0, 불확실).
+            // 마지막 성공 장면 · 점은 그대로 둬 다음 장면이 IMU 예측으로 거기서 다시 따라감
+            if let Some(r) = &imu_rot {
+                let pose_b = self.pose.mul(&crate::imu::tf_of(r, [0.0; 3]));
+                self.prev = Some(prev);
+                self.spare = Some(cur);
+                self.by_imu += 1;
+                self.diag = Diag { method: 5, q: Quality::default(), jump: -1.0 };
+                let mut cov = Self::eye(0.1);
+                for (i, row) in cov.iter_mut().enumerate().skip(3) {
+                    row[i] = 1e-3;
                 }
-                self.prev = Some(cur);
-                self.spare = Some(prev);
-                self.prev_t = f.t;
-                return self.result(r, Self::eye(1e-2), 0, n_tracks, true);
+                return OdomResult {
+                    pose: Some(pose_b.to_pose()),
+                    tf: pose_b,
+                    lost: false,
+                    covariance: cov,
+                    inliers: 0,
+                    matches: n_tracks,
+                    keyframe_updated: false,
+                    transform: self.pose.inverse().mul(&pose_b),
+                    features: Features::default(),
+                    reg: None,
+                };
             }
             // 놓침: 마지막 성공 장면 그대로 둠(다음 장면이 거기서 다시)
             self.prev = Some(prev);
             self.spare = Some(cur);
+            self.diag = Diag { method: 4, q: Quality::default(), jump: -1.0 };
             return self.result(Tf::NULL, Self::eye(9999.0), 0, n_tracks, false);
         };
-        let mut transform = self.pose.inverse().mul(&pose);
-        let mut pose = pose;
-        // PAM: 광류 결과가 FK 상대 움직임과 크게 다르면(PAM_SLAM_GATE_MM · DEG, 기본 10 mm · 1.5°) FK 쪽을 씀(잘못 맞은 광류가 표류를 만들지 않게)
-        if let Some(r) = fk_rel {
-            let d = r.inverse().mul(&transform).xyz_rpy();
-            let dt_ = ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) as f64).sqrt();
-            let da = ((d[3] * d[3] + d[4] * d[4] + d[5] * d[5]) as f64).sqrt().to_degrees();
-            let gm: f64 = std::env::var("PAM_SLAM_GATE_MM").ok().and_then(|s| s.parse().ok()).unwrap_or(10.0);
-            let gd: f64 = std::env::var("PAM_SLAM_GATE_DEG").ok().and_then(|s| s.parse().ok()).unwrap_or(1.5);
-            if dt_ * 1000.0 > gm || da > gd {
-                transform = r;
-                pose = self.pose.mul(&r);
-            } else if fk_tscale() {
-                // PAM_SLAM_FKSCALE=1: 3D 점이 단안 깊이(장면마다 배율 수 %)라 PnP 이동 크기가 배율만큼 틀어짐 —
-                // 회전 · 이동 방향은 광류에서, 이동 크기는 FK 상대 움직임에서
-                let (tv, tf) = ([transform.0[3], transform.0[7], transform.0[11]], [r.0[3], r.0[7], r.0[11]]);
-                let nv = (tv[0] * tv[0] + tv[1] * tv[1] + tv[2] * tv[2]).sqrt();
-                let nf = (tf[0] * tf[0] + tf[1] * tf[1] + tf[2] * tf[2]).sqrt();
-                let mut t2 = transform;
-                if nv > 1e-4 {
-                    for (k, i) in [3usize, 7, 11].into_iter().enumerate() {
-                        t2.0[i] = tv[k] * nf / nv;
-                    }
-                } else {
-                    for i in [3usize, 7, 11] {
-                        t2.0[i] = r.0[i];
-                    }
-                }
-                transform = t2;
-                pose = self.pose.mul(&t2);
-            }
-        }
+        let transform = self.pose.inverse().mul(&pose);
         if dt > 0.0 {
             let v = transform.xyz_rpy();
             let d = |x: f32| (x as f64 / dt) as f32;
             self.velocity = Tf::from_xyz_rpy(d(v[0]), d(v[1]), d(v[2]), d(v[3]), d(v[4]), d(v[5]));
+        }
+        // IMU: 광류가 잘 된 장면의 영상 회전으로 자이로 치우침을 고침
+        if let (Some(u), Some(r)) = (self.imu.as_mut(), &imu_rot) {
+            if std::env::var("IMU_DBG").is_ok() {
+                let (a, b) = (crate::imu::so3_log(r), crate::imu::so3_log(&crate::imu::m34_of_tf(&transform)));
+                let d = |v: [f32; 4]| v.map(|x| x.to_degrees() / dt as f32);
+                eprintln!("imu {:?} vis {:?} °/s bias {:?}", d(a), d(b), u.bias);
+            }
+            u.correct_bias(r, &crate::imu::m34_of_tf(&transform), dt);
         }
         self.pose = pose;
         let inliers = ids.len();
@@ -880,6 +1100,8 @@ impl OdometryKlt {
         self.spare = Some(prev);
         self.prev = Some(cur);
         self.prev_t = f.t;
+        self.gravity_fix();
+        self.diag = Diag { method: 0, q, jump: jump_of(&pred, &pose) };
         self.result(transform, cov, inliers, n_tracks, kf)
     }
 }
@@ -908,10 +1130,4 @@ mod tests {
         let r = track_one(&a, &c, [120.0, 100.0], [163.0, 121.0]).unwrap();
         assert!((r[0] - 165.0).abs() < 0.3 && (r[1] - 120.0).abs() < 0.3, "{r:?}");
     }
-}
-
-/// PAM: 위치 추적 이동 크기를 FK 상대 움직임에서(PAM_SLAM_FKSCALE=1, 기본 꺼짐)
-fn fk_tscale() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("PAM_SLAM_FKSCALE").is_ok_and(|s| s == "1"))
 }

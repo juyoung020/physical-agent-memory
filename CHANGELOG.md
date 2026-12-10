@@ -6,6 +6,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- Desk simulation without the real arm: `pam-arm --sim` renders the wrist camera over 10 scanned objects with ground-truth depth (`docs/sim.md`).
+- Metric3D v2 depth from the wrist photo (`--depth metric3d:<onnx>`), rescaled per frame to the desk plane known from FK.
+- `--sim` compares model depth with the ground truth per frame; `pam-arm check` scores the memory against the scene objects.
+- Viewer desk mode (`?desk`) sized for the arm's workspace.
 - Joint zero offsets, focal length and desk height of the new arm are solved from the recordings alone (`data/calib/ba.json` via `PAM_CALIB`); held-out photos now line up with the map.
 - `pam mapeval rebuild` can build a map from alternate stops (`PAM_REBUILD_HALF=odd|even`) to compare it with photos it did not see.
 - Physics engine contacts: collision detection for planes, primitives, boxes and convex meshes feeds the contact solver, bit-identical to MuJoCo on the CPU (arm, desk, cube and can scenarios).
@@ -59,6 +63,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- **호환 변경:** memory, perception and viewer are the latest ondevice object memory (`pipeline` · `viewer/sgview` · `slam` · `common`); the arm feeds it through `pam-arm` (photo, FK pose, depth as an MMF1 stream).
 - Live multi-view depth uses 8 views by default (was 4).
 - Real-arm runs release the torque of every servo once the arm is back in the rest pose, with a wider rest tolerance (80 ticks).
 - Map depth is trusted only when the desk fit agrees (a second-order correction field per frame), so the desk is thinner and multi-view conflicts drop from 16 % to 11 % on the replayed sweep.

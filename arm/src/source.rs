@@ -1,0 +1,248 @@
+//! 입력: 기록 재생(사진 · 관절값 · 시각을 시간 순으로) 과 실시간 읽기(7755 상태 · 7756 사진, 읽기만).
+
+use serde_json::Value;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64()
+}
+fn mtime(p: &Path) -> f64 {
+    std::fs::metadata(p).and_then(|m| m.modified()).map(|t| t.duration_since(UNIX_EPOCH).unwrap().as_secs_f64()).unwrap_or(0.0)
+}
+
+/// 장면 하나: 사진 시각 t, 그 사진을 찍을 때의 관절값(5 개 rad + 집게 0..1), 정답(있으면)
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub t: f64,
+    pub jpg: PathBuf,
+    pub state: [f64; 6],
+}
+
+/// 기록 하나 → 장면들. 형식은 폴더 안 파일로 알아본다:
+/// - 데모 에피소드 폴더(ep_*/meta.json, rgb_<step>.jpg, 30 Hz, state[step]) 또는 그 묶음 폴더
+/// - 쓸기(index.json + rgb_<i>.jpg, 자세마다 멈춰 찍음)
+/// - 실행 기록(steps.jsonl + f_<frame>.jpg)
+pub fn load(spec: &Path, lag_s: f64) -> Result<Vec<Item>, String> {
+    let mut out = vec![];
+    if spec.join("meta.json").exists() {
+        out.extend(load_ep(spec, lag_s)?);
+    } else if spec.join("index.json").exists() {
+        let idx: Vec<Value> = serde_json::from_slice(&std::fs::read(spec.join("index.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let t_end = mtime(&spec.join("index.json"));
+        let n = idx.len();
+        for (i, e) in idx.iter().enumerate() {
+            let f = e["frame"].as_u64().unwrap_or(i as u64) as usize;
+            let jpg = spec.join(format!("rgb_{f:05}.jpg"));
+            if !jpg.exists() {
+                continue;
+            }
+            out.push(Item { t: t_end - (n - i) as f64 * 2.0, jpg, state: st6(&e["state"]) });
+        }
+    } else if spec.join("steps.jsonl").exists() {
+        let txt = std::fs::read_to_string(spec.join("steps.jsonl")).map_err(|e| e.to_string())?;
+        for l in txt.lines() {
+            let e: Value = serde_json::from_str(l).map_err(|e| e.to_string())?;
+            let f = e["frame"].as_u64().unwrap_or(0);
+            let jpg = spec.join(format!("f_{f:05}.jpg"));
+            if jpg.exists() {
+                // 실시간 녹화(PAM_RECORD_DIR)는 사진 시각 t · 지연 보정한 관절값 state · 관절 속도 speed 를 같이 둠
+                let t = e["t"].as_f64().unwrap_or_else(|| mtime(&jpg));
+                out.push(Item { t, jpg, state: st6(&e["state"]) });
+            }
+        }
+    } else {
+        let mut eps: Vec<PathBuf> = std::fs::read_dir(spec)
+            .map_err(|e| format!("{}: {e}", spec.display()))?
+            .flatten()
+            .map(|d| d.path())
+            .filter(|p| p.join("meta.json").exists() || p.join("index.json").exists() || p.join("steps.jsonl").exists())
+            .collect();
+        eps.sort();
+        for e in eps {
+            out.extend(load(&e, lag_s)?);
+        }
+    }
+    Ok(out)
+}
+
+fn st6(v: &Value) -> [f64; 6] {
+    let mut s = [0.0, 0.0, 0.0, 0.0, 0.0, 0.66];
+    if let Some(a) = v.as_array() {
+        for (i, x) in a.iter().take(6).enumerate() {
+            s[i] = x.as_f64().unwrap_or(0.0);
+        }
+    }
+    s
+}
+
+fn load_ep(dir: &Path, lag_s: f64) -> Result<Vec<Item>, String> {
+    let m: Value = serde_json::from_slice(&std::fs::read(dir.join("meta.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let fps = m["fps"].as_f64().unwrap_or(30.0);
+    let states = m["state"].as_array().cloned().unwrap_or_default();
+    let steps = states.len();
+    let t0 = mtime(&dir.join("meta.json")) - steps as f64 / fps;
+    let lag = (lag_s * fps).round() as usize;
+    let mut out = vec![];
+    for step in 0..steps {
+        let jpg = dir.join(format!("rgb_{step:04}.jpg"));
+        if !jpg.exists() {
+            continue;
+        }
+        // 사진은 관절 상태보다 lag 만큼 늦다: 사진 step 에 보이는 팔 = state[step − lag]
+        let s = st6(&states[step.saturating_sub(lag)]);
+        out.push(Item { t: t0 + step as f64 / fps, jpg, state: s });
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------ 실시간(읽기만)
+
+/// 서보 서버 7755 읽기 전용 연결. 보낼 수 있는 명령은 `{"cmd":"state"}` 하나뿐(움직임 · 토크 명령을 만들 길이 없음)
+pub struct StateReader {
+    r: BufReader<TcpStream>,
+    w: TcpStream,
+}
+impl StateReader {
+    pub fn connect(addr: &str) -> std::io::Result<StateReader> {
+        let s = TcpStream::connect(addr)?;
+        s.set_read_timeout(Some(Duration::from_secs(2)))?;
+        s.set_nodelay(true)?;
+        Ok(StateReader { r: BufReader::new(s.try_clone()?), w: s })
+    }
+    /// 서보 틱 6 개
+    pub fn state(&mut self) -> std::io::Result<Vec<f64>> {
+        const REQ: &[u8] = b"{\"cmd\":\"state\"}\n";
+        self.w.write_all(REQ)?;
+        loop {
+            let mut l = String::new();
+            if self.r.read_line(&mut l)? == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "servo server closed"));
+            }
+            let v: Value = serde_json::from_str(&l).map_err(|e| std::io::Error::other(e.to_string()))?;
+            if v.get("ev").is_some() {
+                continue; // 사건 알림은 건너뜀
+            }
+            let pos = v["pos"].as_array().ok_or_else(|| std::io::Error::other("no pos"))?;
+            return Ok(pos.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect());
+        }
+    }
+}
+
+/// 카메라 서버 7756: `frame\n` → JSON 머리(`bytes`) + JPEG
+pub fn grab_frame(addr: &str) -> std::io::Result<Vec<u8>> {
+    let mut c = TcpStream::connect(addr)?;
+    c.set_read_timeout(Some(Duration::from_secs(2)))?;
+    c.set_nodelay(true)?;
+    c.write_all(b"frame\n")?;
+    let mut r = BufReader::new(c);
+    let mut head = String::new();
+    r.read_line(&mut head)?;
+    let h: Value = serde_json::from_str(&head).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let n = h["bytes"].as_u64().ok_or_else(|| std::io::Error::other("no bytes"))? as usize;
+    let mut b = vec![0u8; n];
+    r.read_exact(&mut b)?;
+    Ok(b)
+}
+
+/// 실시간 입력 상태: 관절값 고리(시각, 틱) + 가장 새 사진(시각, jpg, 번호)
+#[derive(Default)]
+pub struct Live {
+    pub states: Mutex<std::collections::VecDeque<(f64, Vec<f64>)>>,
+    pub frame: Mutex<Option<(f64, Arc<Vec<u8>>, u64)>>,
+    pub frame_fps: Mutex<f64>,
+    pub state_ok: std::sync::atomic::AtomicBool,
+}
+impl Live {
+    /// 시각 t 의 관절 틱(앞뒤 두 값 사이 선형)
+    pub fn state_at(&self, t: f64) -> Option<Vec<f64>> {
+        let q = self.states.lock().unwrap();
+        let mut prev: Option<&(f64, Vec<f64>)> = None;
+        for s in q.iter() {
+            if s.0 >= t {
+                return Some(match prev {
+                    Some(p) if s.0 > p.0 => {
+                        let a = (t - p.0) / (s.0 - p.0);
+                        p.1.iter().zip(&s.1).map(|(x, y)| x + a * (y - x)).collect()
+                    }
+                    _ => s.1.clone(),
+                });
+            }
+            prev = Some(s);
+        }
+        prev.map(|p| p.1.clone())
+    }
+}
+
+/// 실시간 읽기 스레드 둘(상태 ~30 Hz, 사진 ~15 Hz)을 띄운다
+pub fn start_live(servo: String, camera: String) -> Arc<Live> {
+    let live = Arc::new(Live::default());
+    let l = live.clone();
+    std::thread::Builder::new()
+        .name("live-state".into())
+        .spawn(move || loop {
+            match StateReader::connect(&servo) {
+                Ok(mut r) => loop {
+                    match r.state() {
+                        Ok(p) => {
+                            l.state_ok.store(true, std::sync::atomic::Ordering::Relaxed);
+                            let mut q = l.states.lock().unwrap();
+                            q.push_back((now(), p));
+                            while q.len() > 300 {
+                                q.pop_front();
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("state: {e}");
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(33));
+                },
+                Err(e) => {
+                    l.state_ok.store(false, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("state connect {servo}: {e}");
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
+        })
+        .unwrap();
+    let l = live.clone();
+    std::thread::Builder::new()
+        .name("live-camera".into())
+        .spawn(move || {
+            let mut n = 0u64;
+            let mut win = std::collections::VecDeque::new();
+            loop {
+                let t0 = now();
+                match grab_frame(&camera) {
+                    Ok(b) => {
+                        n += 1;
+                        let t = now();
+                        *l.frame.lock().unwrap() = Some((t, Arc::new(b), n));
+                        win.push_back(t);
+                        while win.len() > 30 {
+                            win.pop_front();
+                        }
+                        if win.len() > 1 {
+                            *l.frame_fps.lock().unwrap() = (win.len() - 1) as f64 / (win.back().unwrap() - win.front().unwrap()).max(1e-3);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("camera {camera}: {e}");
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+                // ~15 Hz 상한(카메라 서버 부담을 작게)
+                let dt = now() - t0;
+                if dt < 0.066 {
+                    std::thread::sleep(Duration::from_secs_f64(0.066 - dt));
+                }
+            }
+        })
+        .unwrap();
+    live
+}

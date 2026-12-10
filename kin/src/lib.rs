@@ -382,6 +382,17 @@ impl Robot {
     pub fn body_poses(&self, q: &[f64; 6]) -> Vec<(String, V3, [f64; 4])> {
         self.bodies_world(q).iter().zip(&self.bodies).map(|(p, b)| (b.name.clone(), p.p, mat_quat(&p.r))).collect()
     }
+    /// 보이는 메쉬 geom 마다 (메쉬 이름, 세계 자세) — 시뮬 렌더러가 팔을 그린다
+    pub fn visual_meshes(&self, q: &[f64; 6]) -> Vec<(String, Pose)> {
+        let w = self.bodies_world(q);
+        let mut out = Vec::new();
+        for (b, p) in self.bodies.iter().zip(&w) {
+            for (m, gp, gr) in &b.meshes {
+                out.push((m.clone(), Pose { p: add(p.p, mv(&p.r, *gp)), r: mm(&p.r, gr) }));
+            }
+        }
+        out
+    }
     /// 몸체 원점들의 세계 위치(뷰어에 팔 그리기: 받침 → 어깨 → … → 집게)
     pub fn body_points(&self, q: &[f64; 6]) -> Vec<(String, V3)> {
         self.bodies_world(q).iter().zip(&self.bodies).map(|(p, b)| (b.name.clone(), p.p)).collect()
