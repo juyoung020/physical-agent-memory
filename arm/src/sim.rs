@@ -10,6 +10,7 @@
 //! assets <폴더>                       물체 폴더들이 있는 곳(장면 파일 기준 상대 경로 또는 절대 경로)
 //! q <관절 6 개 rad>                   시작 자세(훑기 씨앗)
 //! mesh <폴더 이름> x y yaw [배율]      물체: 바닥을 책상에 놓고 xy(m) · z 축 회전(rad)
+//! path grid | ring                     훑기 경로(기본 grid): grid = 앞 책상 격자, ring = 어깨 회전 끝에서 끝까지 한 바퀴
 //! ```
 use kin::{Pose, Robot, V3};
 use std::collections::HashMap;
@@ -44,13 +45,15 @@ impl Texture {
 pub struct Scene {
     pub q0: [f64; 6],
     pub objs: Vec<MeshObj>,
+    /// 훑기 경로: "grid"(앞 책상 격자) · "ring"(어깨 회전 끝에서 끝까지 한 바퀴)
+    pub path: String,
 }
 
 pub fn load_scene(path: &Path) -> Result<Scene, String> {
     let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("."));
     let mut assets = base.to_path_buf();
-    let mut s = Scene { q0: [0.0, -1.79, 1.67, 1.14, 0.0, -0.16], objs: vec![] };
+    let mut s = Scene { q0: [0.0, -1.79, 1.67, 1.14, 0.0, -0.16], objs: vec![], path: "grid".into() };
     for line in t.lines() {
         let w: Vec<&str> = line.split_whitespace().collect();
         let num = |i: usize| -> Result<f64, String> { w.get(i).and_then(|x| x.parse().ok()).ok_or(format!("{}: 숫자 아님: {line}", path.display())) };
@@ -61,6 +64,7 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
                     s.q0[k] = num(1 + k)?;
                 }
             }
+            Some("path") => s.path = w.get(1).ok_or("path 에 이름 없음")?.to_string(),
             Some("mesh") => {
                 let name = w.get(1).ok_or("mesh 에 이름 없음")?;
                 let scale = if w.len() > 5 { num(5)? } else { 1.0 };
@@ -233,7 +237,7 @@ impl Renderer {
 
         // 책상: 큰 사각형 둘
         let z = kin::DESK_Z;
-        let (x0, x1, y0, y1) = (-0.25, 1.1, -0.9, 0.9);
+        let (x0, x1, y0, y1) = (-0.6, 1.1, -1.0, 1.0);
         let d = [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]];
         self.tri(&ctx, [(d[0], z0), (d[1], z0), (d[2], z0)], Mat::Desk);
         self.tri(&ctx, [(d[0], z0), (d[2], z0), (d[3], z0)], Mat::Desk);
@@ -379,6 +383,62 @@ fn wood(x: f64, y: f64) -> [f32; 3] {
     let fine = noise(x * 300.0, y * 25.0);
     let t = (0.75 * g + 0.25 * fine) as f32;
     [0.78 - 0.12 * t, 0.62 - 0.12 * t, 0.45 - 0.10 * t]
+}
+
+/// 장면이 고른 훑기 경로
+pub fn path(robot: &Robot, scene: &Scene) -> Vec<[f64; 6]> {
+    match scene.path.as_str() {
+        "ring" => ring(robot, &scene.q0, 6),
+        _ => sweep(robot, &scene.q0, 8),
+    }
+}
+
+/// 한 바퀴 훑기의 카메라 (책상 점 위 높이, 베이스 쪽 물러섬)(m) 후보: 키 큰 물체(0.2 m 남짓) 위로 지나며 비스듬히 내려다본다
+const RING_VIEW: [(f64, f64); 5] = [(0.32, 0.12), (0.30, 0.10), (0.34, 0.14), (0.28, 0.08), (0.26, 0.06)];
+
+/// 한 바퀴 훑기: 팔 받침 둘레 반지름 0.18 · 0.28 · 0.38 m 원 위 책상 점을 어깨 회전 −105° … +105°(15° 간격)로 차례로 바라본다.
+/// 원마다 방향을 바꿔(지그재그) 이웃 자세끼리 잇는다. IK 가 못 푸는 점은 건너뛴다
+pub fn ring(robot: &Robot, q0: &[f64; 6], steps: usize) -> Vec<[f64; 6]> {
+    let mut targets = vec![];
+    for (r, rad) in [0.18, 0.28, 0.38].iter().enumerate() {
+        let mut angs: Vec<f64> = (0..15).map(|k| (-105.0 + 15.0 * k as f64).to_radians()).collect();
+        if r % 2 == 1 {
+            angs.reverse();
+        }
+        for a in angs {
+            targets.push([rad * a.cos(), rad * a.sin(), kin::DESK_Z]);
+        }
+    }
+    join_views(robot, q0, &targets, steps, &RING_VIEW)
+}
+
+/// 바라볼 책상 점들을 차례로 IK 로 풀고(앞 해를 씨앗으로), 이웃 자세 사이를 steps 칸으로 고르게 잇는다
+fn join_views(robot: &Robot, q0: &[f64; 6], targets: &[V3], steps: usize, hb: &[(f64, f64)]) -> Vec<[f64; 6]> {
+    let mut keys: Vec<[f64; 5]> = Vec::new();
+    let mut seed = [q0[0], q0[1], q0[2], q0[3], q0[4]];
+    for t in targets {
+        // 어깨 회전은 목표 방향으로 먼저 돌려 씨앗을 줌(반대쪽 해로 빠지지 않게)
+        seed[0] = t[1].atan2(t[0]);
+        if let Some(sol) = robot.view_ik_at(*t, &seed, hb) {
+            if sol.pos_err_m < 0.01 {
+                seed = sol.joints;
+                keys.push(sol.joints);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for k in 0..keys.len().saturating_sub(1) {
+        for i in 0..steps {
+            let t = i as f64 / steps as f64;
+            let mut q = [0.0; 6];
+            for j in 0..5 {
+                q[j] = keys[k][j] + t * (keys[k + 1][j] - keys[k][j]);
+            }
+            q[5] = q0[5];
+            out.push(q);
+        }
+    }
+    out
 }
 
 /// 훑기 경로: 책상 위 격자점을 지그재그로 바라보는 IK 자세들 사이를 고르게 잇는다

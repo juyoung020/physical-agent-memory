@@ -10,6 +10,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Metric3D v2 depth from the wrist photo (`--depth metric3d:<onnx>`), rescaled per frame to the desk plane known from FK.
 - `--sim` compares model depth with the ground truth per frame; `pam-arm check` scores the memory against the scene objects.
 - Viewer desk mode (`?desk`) sized for the arm's workspace.
+- `pam-arm scan <scene>`: one command renders the sweep, builds the true-depth and model-depth maps with their viewers, and compares depth, map surface and objects with the scene.
+- Full-turn sweep (`path ring`): the shoulder pans from −105° to +105° on three circles with the camera high enough to pass over large objects; `arm/scenes/ring.txt` adds a toaster, a frying pan, a flower pot, a teapot, a shoe and a backpack.
+- `pam-arm quality` scores the point map against the true scene surface (accuracy, completeness, F-score per object); the viewer shows the scores in a card and can overlay the true surface and colour the map by error.
+- `ondevice --min-depth` sets the nearest depth put into the point map (default 0.2 m); the wrist camera uses 0.1 m so object tops are kept.
 - Joint zero offsets, focal length and desk height of the new arm are solved from the recordings alone (`data/calib/ba.json` via `PAM_CALIB`); held-out photos now line up with the map.
 - `pam mapeval rebuild` can build a map from alternate stops (`PAM_REBUILD_HALF=odd|even`) to compare it with photos it did not see.
 - Physics engine contacts: collision detection for planes, primitives, boxes and convex meshes feeds the contact solver, bit-identical to MuJoCo on the CPU (arm, desk, cube and can scenarios).

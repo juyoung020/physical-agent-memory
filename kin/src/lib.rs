@@ -454,9 +454,14 @@ impl Robot {
     /// 확인용 보기 자세: 물체 o 를 카메라 광축 가운데에 두고, 물체 위 h 높이 · 베이스 쪽으로 back 만큼 물러선 카메라 위치.
     /// 여러 (h, back) 조합을 감쇠 최소제곱(수치 자코비안)으로 풀어 오차가 가장 작은 것. 관절 5 개(rad), 오차(m, rad)
     pub fn view_ik(&self, o: V3, seed: &[f64; 5]) -> Option<ViewSol> {
+        self.view_ik_at(o, seed, &[(0.20, 0.08), (0.18, 0.06), (0.22, 0.10), (0.16, 0.05), (0.24, 0.12), (0.20, 0.0)])
+    }
+
+    /// view_ik 를 주어진 (높이 h, 물러섬 back) 후보로(앞 것부터 시도)
+    pub fn view_ik_at(&self, o: V3, seed: &[f64; 5], hb: &[(f64, f64)]) -> Option<ViewSol> {
         let mut best: Option<ViewSol> = None;
         let horiz = unit([-o[0], -o[1], 0.0]);
-        for &(h, back) in &[(0.20, 0.08), (0.18, 0.06), (0.22, 0.10), (0.16, 0.05), (0.24, 0.12), (0.20, 0.0)] {
+        for &(h, back) in hb {
             let target = add(add(o, [0.0, 0.0, h]), scale(horiz, back));
             let fwd_want = unit(sub(o, target));
             let mut q = *seed;

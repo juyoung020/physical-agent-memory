@@ -57,6 +57,8 @@ struct Args {
     no_drop: bool,      // --no-drop: 스트림이 밀려도 장면을 버리지 않음(재생 결과가 늘 같게)
     scene_vox: f64,
     max_depth: f64,
+    /// --min-depth m: 점 지도에 쓰는 가장 가까운 깊이(기본 0.2 m: 손에 든 카메라 · 깊이 카메라 최소 거리. 손목 카메라는 물체 윗면이 0.1 m 안팎)
+    min_depth: f64,
     /// 바닥(책상) 높이를 받은 세계 z 로 고정(팔 받침 세계처럼 위치 쪽이 이미 아는 경우). 없으면 화면 아래 점으로 잰다
     floor_z: Option<f64>,
     scene_step: usize, // 3D 지도에 쓸 화소 간격
@@ -115,6 +117,7 @@ fn args(v: &common::cli::Argv) -> Args {
         no_drop: v.flag("--no-drop"),
         scene_vox: get("--scene-vox").map_or(0.01, |s| s.parse().unwrap()),
         max_depth: get("--max-depth").map_or(4.0, |s| s.parse().unwrap()),
+        min_depth: get("--min-depth").map_or(0.2, |s| s.parse().unwrap()),
         floor_z: get("--floor-z").map(|s| s.parse().unwrap()),
         scene_step: get("--scene-step").map_or(4, |s| s.parse().unwrap()),
         pts_depth: get("--pts-depth").map_or(4.0, |s| s.parse().unwrap()),
@@ -2225,7 +2228,7 @@ fn pts_grid(a: &Args, k: [f64; 4], depth: &Depth, rgb: &[u8], w: usize, h: usize
             for gx in 0..gw {
                 let u = off[0] + gx * step;
                 let z = win[2 * w + u] as f64;
-                if !(z > 0.2 && z < MAX_DEPTH_M) {
+                if !(z > a.min_depth && z < MAX_DEPTH_M) {
                     continue;
                 }
                 fw[gx] = z as f32;

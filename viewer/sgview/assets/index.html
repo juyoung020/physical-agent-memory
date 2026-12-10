@@ -76,6 +76,13 @@
   #floors .f.on { background:rgba(59,130,246,.9); color:#fff; }
   #show { position:absolute; left:18px; bottom:76px; z-index:6; width:196px; box-sizing:border-box; padding:8px 12px 6px; background:var(--panel); border:1px solid var(--line); border-radius:10px;
     backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); box-shadow:0 6px 24px rgba(0,0,0,.35); }
+  #qual { position:absolute; left:226px; bottom:76px; z-index:6; width:318px; max-height:62vh; overflow-y:auto; box-sizing:border-box; padding:8px 12px 8px; background:var(--panel); border:1px solid var(--line); border-radius:10px;
+    backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); box-shadow:0 6px 24px rgba(0,0,0,.35); font-size:12px; color:#dfe3ec; display:none; }
+  #qual .hd { color:var(--mute); font-size:11.5px; margin:6px 0 2px; } #qual .hd:first-child { margin-top:0; }
+  #qual table { width:100%; border-collapse:collapse; } #qual td { padding:1px 0; } #qual td:last-child { text-align:right; font-variant-numeric:tabular-nums; }
+  #qual label { display:flex; justify-content:space-between; align-items:center; padding:3px 0; cursor:pointer; }
+  #qual .key { display:inline-block; width:9px; height:9px; border-radius:2px; margin:0 3px 0 8px; vertical-align:-1px; }
+  #qual details summary { cursor:pointer; color:var(--mute); font-size:11.5px; margin-top:6px; } #qual .ob td { font-size:11px; }
   #show .hd { color:var(--mute); font-size:11.5px; margin-bottom:4px; }
   #show label { display:flex; justify-content:space-between; align-items:center; padding:4px 0; cursor:pointer; font-size:12.5px; color:#dfe3ec; }
   .sw { width:28px; height:16px; border-radius:999px; background:#2b3242; position:relative; transition:background .15s; flex:none; }
@@ -139,6 +146,7 @@
 <div id="title"><div class="t1">Scene Memory</div><div class="t2" id="subtitle">on-device</div><div class="t2" id="rate"></div></div>
 <div id="floors"><div class="hd">Floor</div><div class="f on">F1</div></div>
 <div id="show"></div>
+<div id="qual"></div>
 <div id="find"><input id="f_q" type="text" autocomplete="off" spellcheck="false" placeholder="Search objects in any words · 의자, something to drink …  ( / )"><button id="f_x" title="Clear (Esc)">✕</button>
   <div id="f_out"><div id="f_note"></div><div id="f_list"></div></div></div>
 <div id="keys"><b>Drag</b><span id="k_drag">pan</span><b>Wheel</b>zoom<b>Click an object</b>see its card<b>/</b>search<b>T</b>plan<b>F</b>3D (again: follow camera)<b>Esc</b>clear<b>H</b>hide UI</div>
@@ -2883,6 +2891,64 @@ async function startLive() {
   es.addEventListener("walls", e => timed("walls", () => showWalls(JSON.parse(e.data))));
   return true;
 }
+
+// ---------------- map quality vs the true scene (pam-arm quality → quality/) ----------------
+// quality.json: depth error (model vs true depth), surface accuracy / completeness / F-score, object check.
+// quality/truth.bin: the true surface (covered by the map: sky blue, missed: orange); quality/map_err.bin: map points coloured by their
+// distance to the true surface (green 0 → yellow 1 cm → red ≥ 2 cm, magenta = more than 5 cm off). Same format as a map chunk, map frame mm.
+const gQual = new THREE.Group(); scene.add(gQual);
+const qual = { j:null, truth:null, err:null };
+async function qualPoints(name) {
+  const r = await fetch("/file/quality/" + name, { cache:"no-store" }); if (!r.ok) return null;
+  const b = await r.arrayBuffer(), n = new DataView(b).getUint32(0, true), g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(new Int16Array(b, 4, 3 * n), 3));
+  g.setAttribute("color", new THREE.BufferAttribute(new Uint8Array(b, 4 + 6 * n, 3 * n), 3, true));
+  g.computeBoundingSphere();
+  const m = new THREE.Points(g, pointMat({ size:0.005, vertexColors:true, square:true })); m.scale.setScalar(0.001); m.visible = false; gQual.add(m);
+  return m;
+}
+function qualRow(k, v) { return `<tr><td>${k}</td><td>${v}</td></tr>`; }
+const qmm = x => x == null ? "–" : x.toFixed(x < 10 ? 1 : 0) + " mm", qpc = x => x == null ? "–" : Math.round(x * 100) + " %";
+function qualDraw() {
+  const j = qual.j, e = $("qual"); if (!j) return;
+  const d = j.depth, a = j.all, c = j.check;
+  let h = '<div class="hd">Depth error · model vs true depth</div><table>';
+  if (d) h += qualRow("median |error| (sent)", qmm(d.all.median_abs_mm)) + qualRow("mean |error| · p90", qmm(d.all.mae_mm) + " · " + qmm(d.all.p90_abs_mm))
+    + qualRow("desk · objects median", qmm(d.desk.median_abs_mm) + " · " + qmm(d.objects.median_abs_mm)) + qualRow("δ < 1.25", qpc(d.all.delta1))
+    + (d.raw ? qualRow("model raw (no desk scale)", qmm(d.raw.median_abs_mm)) : "");
+  else h += qualRow("depth", "true depth (simulation)");
+  h += '</table><div class="hd">Map vs true scene surface</div><table>'
+    + qualRow("map → true (median · p90)", qmm(a.accuracy && a.accuracy.median_mm) + " · " + qmm(a.accuracy && a.accuracy.p90_mm))
+    + qualRow("map points within 2 cm", qpc(a.accuracy && a.accuracy.within_2cm))
+    + qualRow("true surface covered (2 cm)", qpc(a.completeness && a.completeness.within_2cm))
+    + qualRow("F-score 1 cm · 2 cm", qpc(a.f_1cm) + " · " + qpc(a.f_2cm))
+    + qualRow("map points off the desk area", qpc(j.map_points_outside / Math.max(1, j.map_points)))
+    + qualRow("desk · objects covered", qpc(j.desk.completeness && j.desk.completeness.within_2cm) + " · " + qpc(j.objects.reduce((s, o) => s + (o.completeness ? o.completeness.within_2cm * o.completeness.n : 0), 0) / Math.max(1, j.objects.reduce((s, o) => s + (o.completeness ? o.completeness.n : 0), 0))));
+  if (c) h += '</table><div class="hd">Objects vs true objects</div><table>' + qualRow("found", `${c.found} / ${c.truth}` + (c.extra ? ` · ${c.extra} extra` : ""))
+    + qualRow("position error (xy · z)", qmm(c.mean_xy_err_mm) + " · " + qmm(c.mean_abs_z_err_mm));
+  h += '</table><details><summary>per object</summary><table class="ob">';
+  for (const o of j.objects) { const k = c && c.objects.find(r => r.truth === o.name); h += qualRow(o.name.replace(/_/g, " ").slice(0, 26) + (k && k.id != null ? ` → ${k.name}` : " ✗"), `${qmm(o.accuracy && o.accuracy.median_mm)} · ${qpc(o.completeness && o.completeness.within_2cm)}`); }
+  h += '</table></details><div class="hd">Overlay</div>'
+    + '<label data-q="truth">True surface<span><i class="key" style="background:#5ac8ff"></i>covered<i class="key" style="background:#ff8c1e"></i>missed<span class="sw" style="display:inline-block;margin-left:8px;vertical-align:-3px"></span></span></label>'
+    + '<label data-q="err">Map error colours<span><i class="key" style="background:#3cd23c"></i>0<i class="key" style="background:#ffd228"></i>1<i class="key" style="background:#ff2828"></i>2 cm<span class="sw" style="display:inline-block;margin-left:8px;vertical-align:-3px"></span></span></label>';
+  e.innerHTML = h; e.style.display = "block";
+  for (const l of e.querySelectorAll("label")) l.onclick = ev => { ev.preventDefault(); qualToggle(l.dataset.q); };
+  qualSync();
+}
+function qualSync() { for (const l of $("qual").querySelectorAll("label")) { const m = qual[l.dataset.q]; l.querySelector(".sw").classList.toggle("on", !!(m && m.visible)); } }
+function qualToggle(k) {
+  const m = qual[k]; if (!m) return;
+  m.visible = !m.visible;
+  if (k === "err" && $("c_scene").checked === m.visible) { $("c_scene").checked = !m.visible; $("c_scene").dispatchEvent(new Event("change")); syncShow(); }   // error colours replace the photo-coloured map
+  qualSync(); invalidate();
+}
+(async function qualLoad() {
+  try {
+    const r = await fetch("/file/quality/quality.json", { cache:"no-store" });
+    if (r.ok) { qual.j = await r.json(); [qual.truth, qual.err] = await Promise.all([qualPoints("truth.bin"), qualPoints("map_err.bin")]); qualDraw(); return; }
+  } catch (e) {}
+  setTimeout(qualLoad, 15000);
+})();
 
 // controls
 applyQuality();

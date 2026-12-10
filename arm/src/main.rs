@@ -13,6 +13,8 @@
 mod check;
 mod depth;
 mod eval;
+mod quality;
+mod scan;
 mod sim;
 mod source;
 
@@ -36,6 +38,8 @@ struct Args {
 fn usage() -> ! {
     eprintln!(
         "pam-arm check <장면> <기억 폴더> [--floor-z m]
+         pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--exit]
+         pam-arm quality <장면> <기억 폴더> [--floor-z m] [--robot <MJCF>] [--depth-eval <json>]
 \n         pam-arm (--replay <기록>... | --live <서보 주소:7755> <카메라 주소:7756> | --sim <장면> [--sim-save <폴더>] [--fps N]) [--robot <MJCF>] [--calib <json>]\n\
          \x20       [--depth none|gt|da3file:<파일>|metric3d:<onnx>] [--out -|<파일>] [--every N] [--lag 초]"
     );
@@ -149,6 +153,23 @@ fn main() {
         let _ = std::fs::write(Path::new(mem).join("check.json"), serde_json::to_string_pretty(&j).unwrap());
         return;
     }
+    // pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--robot <MJCF>] [--exit]
+    if v.first().map(String::as_str) == Some("scan") {
+        let o = scan::parse(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|| usage());
+        scan::run(&o).unwrap_or_else(|e| fail(&e));
+        return;
+    }
+    // pam-arm quality <장면> <기억 폴더> [--floor-z m] [--robot <MJCF>] [--depth-eval <json>]
+    if v.first().map(String::as_str) == Some("quality") {
+        let (Some(sc), Some(mem)) = (v.get(1), v.get(2)) else { usage() };
+        let opt = |k: &str| v.iter().position(|x| x == k).and_then(|i| v.get(i + 1)).cloned();
+        let fz = opt("--floor-z").and_then(|x| x.parse().ok()).unwrap_or(kin::DESK_Z);
+        let robot = opt("--robot").map(PathBuf::from).unwrap_or_else(|| home("~/skillarm/models/so101/so101_task_robot.xml"));
+        let de = opt("--depth-eval").map(PathBuf::from);
+        let j = quality::run(Path::new(sc), Path::new(mem), fz, &robot, de.as_deref()).unwrap_or_else(|e| fail(&e));
+        quality::print(&j);
+        return;
+    }
     let a = args();
     let mut robot = kin::load(&a.robot).unwrap_or_else(|e| fail(&e));
     if let Some(c) = &a.calib {
@@ -160,7 +181,7 @@ fn main() {
     if let Some(sp) = &a.sim {
         let scene = sim::load_scene(sp).unwrap_or_else(|e| fail(&e));
         let mut rd = sim::Renderer::new(&a.robot, 640, 480).unwrap_or_else(|e| fail(&e));
-        let path = sim::sweep(&robot, &scene.q0, 8);
+        let path = sim::path(&robot, &scene);
         eprintln!("시뮬: 물체 {} 개 · 장면 {} 장", scene.objs.len(), path.len());
         if let Some(d) = &a.sim_save {
             std::fs::create_dir_all(d).unwrap_or_else(|e| fail(&e.to_string()));
