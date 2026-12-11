@@ -43,14 +43,14 @@ The arm meshes and the wrist camera come from `~/skillarm/models/so101/so101_tas
 | Provider | Depth sent |
 |---|---|
 | `gt` | Ground-truth depth from the renderer. Simulation only. |
-| `<model>:<onnx>[#fit][+mvs]` | A monocular depth model through ONNX Runtime (DirectML), fitted to the desk plane, optionally corrected from earlier wrist photos. This is the path the real arm uses. |
+| `<model>:<onnx>[#fit][+mvs]` | A monocular depth model, fitted to the desk plane, optionally corrected from earlier wrist photos. This is the path the real arm uses. MoGe-2 ViT-B runs on PAM's own CUDA kernels with the weights read from the ONNX file ([gpu.md](gpu.md)); the other models run through ONNX Runtime (DirectML). |
 | `none` | No depth. |
 
 The default is `moge:models/depth/moge2_b.onnx#affine+mvs`.
 
 | `<model>` | Network | Input |
 |---|---|---|
-| `moge` | MoGe-2 ViT-S / B / L (`models/depth/moge2_{s,b,l}.onnx`) | full photo, 1800 tokens |
+| `moge` | MoGe-2 ViT-B (`models/depth/moge2_b.onnx`) | full photo, 1800 tokens |
 | `metric3d` | Metric3D v2 ViT-S (`models/metric3d/vit-small.onnx`) | 672 × 504 |
 | `unidepth` | UniDepth v2 ViT-S (`models/depth/unidepth_s.onnx`) | 644 × 364 |
 | `da3m` | Depth Anything 3 Metric | 504 × 504 |
@@ -76,7 +76,7 @@ The wrist camera moves a few centimetres between photos and its poses are exact 
 4. Unmeasured pixels take their depth from measured ones: a bilateral fill weighted by the model depth (cells of 16 px), then per-segment affine fits of measured to model depth (segments grown where the model depth changes by less than 1.5 %), then the median ratio of the cell.
 5. Depth is clamped to 1 % beyond the desk plane, and unmeasured pixels within 2.5 % of the plane are set onto it.
 
-One frame takes about 0.34 s on the desktop GPU: MoGe-2 ViT-B about 0.31 s, the stereo pass about 22 ms.
+One frame takes about 45 ms on the desktop GPU: MoGe-2 ViT-B about 20 ms, the stereo pass about 22 ms.
 
 With a model provider, `--sim` compares every frame against the ground truth. It prints the result and writes `depth_eval.json` into `--sim-save`. Pixels are split by their true height (desk below 5 mm, objects above) and the gripper is left out.
 

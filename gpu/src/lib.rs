@@ -1,8 +1,10 @@
-//! PAM CUDA 커널(cuda/*.cu)의 Rust 쪽. 지금은 다시점 스테레오 보정([`Stereo`]).
+//! PAM CUDA 커널(cuda/*.cu)의 Rust 쪽: MoGe-2 깊이 추론([`Moge`])과 다시점 스테레오 보정([`Stereo`]).
 //!
 //! 지난 사진(회색 반 · 1/4 해상도)은 GPU 링 버퍼 [`HIST`] 칸에 머문다. 한 프레임은 CUDA 그래프 하나(인자 · RGB · 깊이 올리기 → 커널 → 깊이 내리기)를
 //! 재생하고, 올리고 내리는 버퍼는 고정(pinned) 메모리라 호스트 쪽 복사가 한 번뿐이다.
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, CString, c_char};
+
+pub mod onnx;
 
 /// GPU 링 칸 수(지난 사진)
 pub const HIST: usize = 60;
@@ -22,6 +24,14 @@ unsafe extern "C" {
     fn pam_stereo_refine(c: *mut Raw, slot: i32, nb: i32, slots: *const i32, rel: *const f32, r: *const f64, p: *const f64, kh: *const f32, kq: *const f32, kf: *const f32) -> i32;
     fn pam_stereo_error() -> *const c_char;
     fn pam_stereo_destroy(c: *mut Raw);
+    fn pam_moge_create(w: i32, h: i32, tokens: i32) -> *mut Raw;
+    fn pam_moge_weight(m: *mut Raw, name: *const c_char, nd: i32, dims: *const i64, data: *const f32);
+    fn pam_moge_ready(m: *mut Raw) -> i32;
+    fn pam_moge_error(m: *mut Raw) -> *const c_char;
+    fn pam_moge_rgb(m: *mut Raw) -> *mut u8;
+    fn pam_moge_depth(m: *mut Raw) -> *mut f32;
+    fn pam_moge_run(m: *mut Raw) -> i32;
+    fn pam_moge_destroy(m: *mut Raw);
 }
 
 fn err(what: &str) -> String {
@@ -105,5 +115,81 @@ impl Stereo {
 impl Drop for Stereo {
     fn drop(&mut self) {
         unsafe { pam_stereo_destroy(self.raw) }
+    }
+}
+
+/// MoGe-2 깊이(직접 짠 CUDA, gpu/cuda/moge.cu). 사진 크기 · 토큰 수는 만들 때 고정, 한 장 = CUDA 그래프 하나
+pub struct Moge {
+    raw: *mut Raw,
+    w: usize,
+    h: usize,
+}
+
+unsafe impl Send for Moge {}
+
+impl Moge {
+    /// ONNX 파일(MoGe-2 내보내기)의 가중치로 만든다. 법선 · 마스크 머리는 싣지 않는다
+    pub fn open(path: &str, w: usize, h: usize, tokens: usize) -> Result<Moge, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let m = onnx::parse(&bytes)?;
+        // 이름 없는 initializer(MatMul · 위치 임베딩)는 쓰는 노드 이름으로 이름을 붙인다
+        let mut alias: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+        for n in &m.nodes {
+            let nm = n.name.as_str();
+            if n.op == "MatMul" && nm.starts_with("/encoder/blocks.") && n.inputs.len() == 2 && m.inits.contains_key(&n.inputs[1]) {
+                let i: String = nm["/encoder/blocks.".len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
+                let part = ["attn/qkv", "attn/proj", "mlp/fc1", "mlp/fc2"].into_iter().find(|p| nm.contains(&format!("/{p}/")));
+                if let Some(p) = part {
+                    alias.insert(n.inputs[1].as_str(), format!("encoder.backbone.blocks.{i}.{}.weightT", p.replace('/', ".")));
+                }
+            }
+            if nm == "/encoder/Reshape_1" {
+                alias.insert(n.inputs[0].as_str(), "pos_patch".into());
+            }
+            if nm == "/encoder/Expand_1" {
+                alias.insert(n.inputs[0].as_str(), "pos_cls".into());
+            }
+        }
+        let raw = unsafe { pam_moge_create(w as i32, h as i32, tokens as i32) };
+        if raw.is_null() {
+            return Err("MoGe: CUDA 시작 실패".into());
+        }
+        let me = Moge { raw, w, h };
+        for (k, t) in &m.inits {
+            let name = alias.get(k.as_str()).cloned().unwrap_or_else(|| k.clone());
+            if name.starts_with("normal_head") || name.starts_with("mask_head") || name.starts_with("onnx::") {
+                continue;
+            }
+            let v = t.to_f32();
+            let c = CString::new(name).unwrap();
+            unsafe { pam_moge_weight(me.raw, c.as_ptr(), t.dims.len() as i32, t.dims.as_ptr(), v.as_ptr()) };
+        }
+        drop(m);
+        drop(bytes);
+        if unsafe { pam_moge_ready(me.raw) } != 0 {
+            let e = unsafe { CStr::from_ptr(pam_moge_error(me.raw)) };
+            return Err(format!("MoGe: {}", e.to_string_lossy()));
+        }
+        Ok(me)
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.w, self.h)
+    }
+
+    /// RGB(w × h × 3) → 모델 미터 깊이(w × h)
+    pub fn run(&mut self, rgb: &[u8]) -> Result<Vec<f32>, String> {
+        let n = self.w * self.h;
+        unsafe { std::slice::from_raw_parts_mut(pam_moge_rgb(self.raw), n * 3) }.copy_from_slice(&rgb[..n * 3]);
+        if unsafe { pam_moge_run(self.raw) } != 0 {
+            return Err(err("MoGe 실행 실패"));
+        }
+        Ok(unsafe { std::slice::from_raw_parts(pam_moge_depth(self.raw), n) }.to_vec())
+    }
+}
+
+impl Drop for Moge {
+    fn drop(&mut self) {
+        unsafe { pam_moge_destroy(self.raw) }
     }
 }

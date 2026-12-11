@@ -59,7 +59,7 @@ Depth benchmark on held-out photoreal scenes: objects median 8 mm, all p90 24 mm
 |---|---|
 | `arm/` | `pam-arm`: wrist camera + joints → scene stream; depth providers and multi-view stereo; simulated desk, scans, depth benchmark, checks; agent commands |
 | `kin/` | MJCF kinematics, wrist camera model, IK |
-| `gpu/` | own CUDA kernels: multi-view stereo as one CUDA graph per frame (`docs/gpu.md`) |
+| `gpu/` | own CUDA kernels: MoGe-2 depth and multi-view stereo, one CUDA graph per frame each (`docs/gpu.md`) |
 | `pipeline/` | `ondevice`: object memory, point map, scene graph, viewer server |
 | `slam/`, `common/`, `viewer/sgview/` | stream format, shared pieces, viewer pages |
 | `arm/scenes/` | simulated desks (`desk`, `ring`, `mix1`, `mix2`) |

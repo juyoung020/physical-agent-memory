@@ -3,7 +3,8 @@
 //! - `gt`: 시뮬 정답 깊이(`--sim` 에서만)
 //! - `da3file:<파일>`: 미리 계산한 DA3 깊이 파일(`DA3L0001`: u32 개수, 사진마다 u32 이름 길이 · 이름 · u16 h · u16 w ·
 //!   fp16 깊이[h·w] · u8 하늘[h·w]). 사진은 전체 경로로, 없으면 경로 끝 두 조각(에피소드/파일)으로 찾는다
-//! - `<모델>:<onnx>[#맞춤][+mvs]`: ONNX 깊이 모델(ONNX Runtime, 그래픽카드 DirectML) 사진 한 장 → 미터 깊이.
+//! - `<모델>:<onnx>[#맞춤][+mvs]`: 깊이 모델 사진 한 장 → 미터 깊이. MoGe-2 는 직접 짠 CUDA(`gpu::Moge`, 가중치는 ONNX 파일에서),
+//!   나머지는 ONNX Runtime(그래픽카드 DirectML).
 //!   모델 `metric3d` · `moge` · `unidepth` · `da3m` · `dav2`([`Kind`]).
 //!   맞춤(`raw` · `scale` · `affine` · `affine_inv`, 기본 scale): FK 로 아는 책상 평면에 배율(· 이동)을 맞춘다([`plane_scale`]).
 //!   `+mvs`: 지난 사진들과 다시점 스테레오로 고친다(`stereo`, GPU). 기본값은 [`DEFAULT`]
@@ -290,9 +291,11 @@ impl Kind {
     }
 }
 
-/// ONNX 깊이 모델 하나(그래픽카드 DirectML)
+/// 깊이 모델 하나: MoGe-2 는 직접 짠 CUDA(`gpu::Moge`), 나머지는 ONNX Runtime(DirectML)
 pub struct Net {
-    sess: ort::session::Session,
+    sess: Option<ort::session::Session>,
+    moge: Option<gpu::Moge>,
+    path: String,
     kind: Kind,
 }
 
@@ -301,10 +304,16 @@ const STD: [f32; 3] = [0.229, 0.224, 0.225];
 
 impl Net {
     pub fn open(kind: Kind, path: &str) -> Result<Net, String> {
+        if kind == Kind::Moge {
+            if !Path::new(path).exists() {
+                return Err(format!("{path}: 파일 없음"));
+            }
+            return Ok(Net { sess: None, moge: None, path: path.into(), kind });
+        }
         let b = ort::session::Session::builder(common::ort::env()).map_err(|e| e.to_string())?;
         let mut b = b.with_execution_providers([ort::ep::DirectML::default().build()]).map_err(|e| e.to_string())?;
         let sess = b.commit_from_file(path).map_err(|e| format!("{path}: {e}"))?;
-        Ok(Net { sess, kind })
+        Ok(Net { sess: Some(sess), moge: None, path: path.into(), kind })
     }
 
     /// 넣을 크기로 줄인 NCHW. norm: ImageNet 정규화, unit: 0–1(아니면 0–255)
@@ -325,12 +334,20 @@ impl Net {
     pub fn run(&mut self, rgb: &[u8], w: usize, h: usize, intr: &kin::Intr) -> Result<Vec<f32>, String> {
         let fpx = 0.5 * (intr.f + intr.fy);
         let e = |e: ort::Error| e.to_string();
+        if self.kind == Kind::Moge && self.sess.is_none() {
+            if self.moge.as_ref().is_none_or(|m| m.size() != (w, h)) {
+                self.moge = None;
+                self.moge = Some(gpu::Moge::open(&self.path, w, h, MOGE_TOKENS as usize)?);
+            }
+            return self.moge.as_mut().unwrap().run(rgb);
+        }
+        let sess = self.sess.as_mut().unwrap();
         let (m, dw, dh): (Vec<f32>, usize, usize) = match self.kind {
             Kind::Metric3d => {
                 let (iw, ih) = (((w as f64 * M3D_SCALE / 14.0).round() as usize) * 14, ((h as f64 * M3D_SCALE / 14.0).round() as usize) * 14);
                 let x = Self::input(rgb, w, h, iw, ih, false, false)?;
                 let t = ort::value::TensorRef::from_array_view(([1usize, 3, ih, iw], &x[..])).map_err(e)?;
-                let out = self.sess.run(ort::inputs!["pixel_values" => t]).map_err(e)?;
+                let out = sess.run(ort::inputs!["pixel_values" => t]).map_err(e)?;
                 let (sh, d) = out["predicted_depth"].try_extract_tensor::<f32>().map_err(e)?;
                 // 초점 1000 화소 기준 → 넣은 크기의 초점 거리
                 let k = (fpx * iw as f64 / w as f64 / 1000.0) as f32;
@@ -340,7 +357,7 @@ impl Net {
                 let x = Self::input(rgb, w, h, w, h, false, true)?;
                 let t = ort::value::TensorRef::from_array_view(([1usize, 3, h, w], &x[..])).map_err(e)?;
                 let nt = ort::value::Tensor::from_array(((), vec![MOGE_TOKENS])).map_err(e)?;
-                let out = self.sess.run(ort::inputs!["image" => t, "num_tokens" => nt]).map_err(e)?;
+                let out = sess.run(ort::inputs!["image" => t, "num_tokens" => nt]).map_err(e)?;
                 let sname = if out.contains_key("metric_scale") { "metric_scale" } else { "scale" };
                 let s = out[sname].try_extract_tensor::<f32>().map_err(e)?.1[0];
                 let (sh, p) = out["points"].try_extract_tensor::<f32>().map_err(e)?;
@@ -356,7 +373,7 @@ impl Net {
                 };
                 let x = Self::input(rgb, w, h, iw, ih, true, true)?;
                 let t = ort::value::TensorRef::from_array_view(([1usize, 3, ih, iw], &x[..])).map_err(e)?;
-                let out = self.sess.run(ort::inputs!["image" => t]).map_err(e)?;
+                let out = sess.run(ort::inputs!["image" => t]).map_err(e)?;
                 let (sh, d) = out["depth"].try_extract_tensor::<f32>().map_err(e)?;
                 // DA3 Metric: 깊이 = 초점(넣은 크기, 화소) × 출력 / 300
                 let k = if self.kind == Kind::Da3m { (0.5 * (intr.f * iw as f64 / w as f64 + intr.fy * ih as f64 / h as f64) / 300.0) as f32 } else { 1.0 };

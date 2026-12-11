@@ -1,6 +1,8 @@
 # GPU kernels (`gpu/`)
 
-`pam-gpu` holds PAM's own CUDA kernels. `gpu/build.rs` compiles `gpu/cuda/*.cu` with nvcc into a static library and links the static CUDA runtime.
+`pam-gpu` holds PAM's own CUDA kernels: MoGe-2 depth (`gpu/cuda/moge.cu`, `gpu/cuda/gemm.cu`) and multi-view stereo (`gpu/cuda/stereo.cu`). `gpu/build.rs` compiles `gpu/cuda/*.cu` with nvcc into a static library and links the static CUDA runtime.
+
+Per frame on the desktop (RTX 5070 Ti, 640 × 480): MoGe-2 about 20 ms, stereo about 22 ms.
 
 ## Build
 
@@ -11,6 +13,41 @@
 ```sh
 cargo build --release -p pam-arm   # builds pam-gpu as a dependency
 ```
+
+## MoGe-2 depth (`gpu/cuda/moge.cu`)
+
+MoGe-2 ViT-B: a DINOv2 ViT-B/14 encoder, a convolutional neck, the points head and the metric-scale MLP. It is the default depth model (`moge:models/depth/moge2_b.onnx`).
+
+**Weights**
+- `gpu/src/onnx.rs` reads the fp32 initializers straight from the ONNX file with a small protobuf reader. Unnamed MatMul and position-embedding initializers are named after the graph nodes that use them.
+- At start-up the weights are converted to fp16 in the layouts the kernels use: GEMM `[out][in]`, 3 × 3 conv `[out][3][3][in]`, 2 × 2 transposed conv `[(ky·2 + kx)·out + o][in]`.
+- Only the outputs PAM uses are loaded and run: depth (z) and the metric scale. The normal and mask heads are left out, and the last 1 × 1 layer computes the z row only.
+- Work done once per photo size: the bicubic position embedding for the 37 × 49 token grid (1800 tokens at 4 : 3), and the UV input blocks of every neck level, which do not depend on the image.
+
+**Precision.** Activations are fp16 (NHWC). The residual stream, LayerNorm statistics, softmax, the final projection and the output are fp32. This is the same split as MoGe's own fp16 inference.
+
+**Kernels**
+
+| Part | Kernel |
+|---|---|
+| resize to 686 × 518, normalise, 14 × 14 patches | `k_patches` (one pass from the u8 photo) |
+| linear layers, 1 × 1 convs, transposed-conv taps | `gemm`: tensor-core `mma.sync` m16n8k16, fp16 in, fp32 accumulate, 4-stage `cp.async`; epilogue adds bias, GELU / ReLU, LayerScale residual, a skip tensor, and can write a ReLU copy for the next conv |
+| 3 × 3 convs (edge padding) | `conv3x3`: the same GEMM, with an implicit-im2col loader |
+| attention, 12 heads × 1814 tokens | `k_flash` (FlashAttention-2 style, scores stay in registers) |
+| LayerNorm | `k_ln` (one block per token) |
+| upsampling | `k_shuffle` (2 × 2 transposed conv), `k_up2` (bilinear) |
+| resize to the photo, exp, × scale | `k_out` |
+
+**Graph.** A forward pass is about 110 kernels. It runs once eagerly at start-up, then is captured as one CUDA graph. Each frame copies the photo into a pinned buffer, replays the graph and reads the depth from pinned memory.
+
+**Result** (depth benchmark `desk`, every 12th frame, plane fit `#affine`, no stereo)
+
+| | ms per frame (model only) | all AbsRel | objects AbsRel | desk AbsRel |
+|---|---|---|---|---|
+| ONNX Runtime (DirectML, fp32) | about 300 | 0.0637 | 0.1337 | 0.0146 |
+| own CUDA (fp16) | 19.7 | 0.0637 | 0.1338 | 0.0146 |
+
+GPU time by part (Nsight Systems): encoder linear layers 8.1 ms, convolutions 5.4 ms, attention 1.9 ms, everything else under 1.5 ms. Loading the ONNX file and capturing the graph takes 1.2 s once.
 
 ## Multi-view stereo (`gpu/cuda/stereo.cu`)
 
@@ -59,5 +96,11 @@ The two versions agree to the fourth decimal on every metric. They are not bit-i
 | `pam_stereo_observe(c, slot)` | record the photo in ring slot `slot` |
 | `pam_stereo_refine(c, slot, nb, slots, rel, r, p, kh, kq, kf)` | correct the depth with `nb` neighbours, then record the photo in `slot` |
 | `pam_stereo_destroy(c)` | free everything |
+| `pam_moge_create(w, h, tokens)` | fix the photo size and token count |
+| `pam_moge_weight(m, name, nd, dims, data)` | hand over one fp32 weight |
+| `pam_moge_ready(m)` | convert weights, allocate buffers, capture the graph |
+| `pam_moge_rgb(m)`, `pam_moge_depth(m)` | pinned host buffers for RGB and depth |
+| `pam_moge_run(m)` | one photo → model depth (m) |
+| `pam_moge_destroy(m)` | free everything |
 
-The safe wrapper is `gpu::Stereo` (`gpu/src/lib.rs`).
+The safe wrappers are `gpu::Moge` and `gpu::Stereo` (`gpu/src/lib.rs`).
