@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 kin = { package = "pam-kin", path = "../kin" }
+gpu = { package = "pam-gpu", path = "../gpu" }
 slam = { path = "../slam", default-features = false }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 serde_json = { workspace = true }

@@ -1,0 +1,11 @@
+[package]
+name = "pam-gpu"
+version = "0.1.0"
+edition = "2024"
+description = "PAM 의 CUDA 커널(직접 짠 것, cuBLAS · TensorRT 없이): 다시점 스테레오 보정. 사진 기록은 GPU 에 두고 한 프레임을 CUDA 그래프 하나로 돌린다."
+
+[lib]
+name = "gpu"
+
+[build-dependencies]
+cc = "1.2"

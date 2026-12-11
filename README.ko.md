@@ -63,6 +63,7 @@ target/release/pam-arm --live <팔>:7755 <팔>:7756 --depth "moge:models/depth/m
 |---|---|
 | `arm/` | `pam-arm`: 손목 카메라 + 관절 → 장면 스트림. 깊이 공급자 · 다시점 스테레오, 시뮬 책상 · 훑기 · 깊이 평가 · 검사, 에이전트 명령 |
 | `kin/` | MJCF 기구학, 손목 카메라 모델, IK |
+| `gpu/` | 직접 짠 CUDA 커널: 다시점 스테레오를 프레임마다 CUDA 그래프 하나로(`docs/gpu.md`) |
 | `pipeline/` | `ondevice`: 물체 기억, 점 지도, 장면 그래프, 뷰어 서버 |
 | `slam/`, `common/`, `viewer/sgview/` | 스트림 형식, 공용 조각, 뷰어 페이지 |
 | `arm/scenes/` | 시뮬 책상(`desk`, `ring`, `mix1`, `mix2`) |

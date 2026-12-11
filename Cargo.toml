@@ -1,7 +1,7 @@
 [workspace]
 # 한 작업 공간: 온디바이스(3d-object-memory-raspberry-pi) 물체 기억 · 뷰어(pipeline · sgview · slam · common)를 그대로 쓰고,
 # 팔 입력(손목 카메라 + 관절값 FK + 깊이 모델)과 에이전트(agent)를 더한다. 빌드 산출물은 target/ 하나, Cargo.lock 하나
-members = ["common", "slam", "pipeline", "viewer/sgview", "kin", "arm"]
+members = ["common", "slam", "pipeline", "viewer/sgview", "kin", "gpu", "arm"]
 default-members = ["pipeline"]
 resolver = "3"
 

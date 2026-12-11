@@ -68,7 +68,7 @@ The desk plane z = −0.015 is known from FK, so each pixel's ray gives the dist
 
 ### Multi-view correction (`+mvs`)
 
-The wrist camera moves a few centimetres between photos and its poses are exact (FK), so nearby objects can be measured by stereo against earlier photos (`arm/src/stereo.rs`):
+The wrist camera moves a few centimetres between photos and its poses are exact (FK), so nearby objects can be measured by stereo against earlier photos (`arm/src/stereo.rs` picks the neighbours, `gpu/cuda/stereo.cu` does the rest on the GPU, see [gpu.md](gpu.md)):
 
 1. Keep the last 60 photos (gray, half size) with their poses. For each new photo pick up to 4 earlier ones with a baseline of 1.5–7 cm, a view direction within 25° and at least 1.2 cm between them.
 2. Plane sweep at half size: for each pixel, 61 inverse-depth steps from 0.45 to 1.3 × the fitted model depth, scored by 5 × 5 normalised cross-correlation, averaged over the neighbours after dropping the worst one. A depth counts as measured when the texture is strong enough, the best score is at least 0.85, it is not at the end of the range, and no second peak comes within 0.05. Depth more than 1 % beyond the desk plane is rejected; when the plane itself scores within 0.03 of the best, the plane wins.
@@ -76,7 +76,7 @@ The wrist camera moves a few centimetres between photos and its poses are exact 
 4. Unmeasured pixels take their depth from measured ones: a bilateral fill weighted by the model depth (cells of 16 px), then per-segment affine fits of measured to model depth (segments grown where the model depth changes by less than 1.5 %), then the median ratio of the cell.
 5. Depth is clamped to 1 % beyond the desk plane, and unmeasured pixels within 2.5 % of the plane are set onto it.
 
-One frame takes about 0.6 s on the desktop GPU (MoGe-2 ViT-B plus the stereo pass on the CPU).
+One frame takes about 0.34 s on the desktop GPU: MoGe-2 ViT-B about 0.31 s, the stereo pass about 22 ms.
 
 With a model provider, `--sim` compares every frame against the ground truth. It prints the result and writes `depth_eval.json` into `--sim-save`. Pixels are split by their true height (desk below 5 mm, objects above) and the gripper is left out.
 

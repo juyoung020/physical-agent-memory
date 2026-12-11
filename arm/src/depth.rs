@@ -6,7 +6,7 @@
 //! - `<모델>:<onnx>[#맞춤][+mvs]`: ONNX 깊이 모델(ONNX Runtime, 그래픽카드 DirectML) 사진 한 장 → 미터 깊이.
 //!   모델 `metric3d` · `moge` · `unidepth` · `da3m` · `dav2`([`Kind`]).
 //!   맞춤(`raw` · `scale` · `affine` · `affine_inv`, 기본 scale): FK 로 아는 책상 평면에 배율(· 이동)을 맞춘다([`plane_scale`]).
-//!   `+mvs`: 지난 사진들과 다시점 스테레오로 고친다(`stereo`). 기본값은 [`DEFAULT`]
+//!   `+mvs`: 지난 사진들과 다시점 스테레오로 고친다(`stereo`, GPU). 기본값은 [`DEFAULT`]
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -67,7 +67,7 @@ impl Provider {
             Provider::Net(m, al, st) => {
                 let mut d = align(m.run(rgb, w, h, intr)?, w, h, cam, intr, *al);
                 if let Some(st) = st {
-                    st.refine(&mut d, rgb, w, h, cam, intr);
+                    st.refine(&mut d, rgb, w, h, cam, intr)?;
                 }
                 Ok(Some(to_u16(&d)))
             }
@@ -77,7 +77,9 @@ impl Provider {
     /// 깊이를 묻지 않는 사진도 다시점 보정의 이웃으로 기록한다
     pub fn observe(&mut self, rgb: &[u8], w: usize, h: usize, cam: &kin::Pose) {
         if let Provider::Net(_, _, Some(st)) = self {
-            st.observe(rgb, w, h, cam);
+            if let Err(e) = st.observe(rgb, w, h, cam) {
+                eprintln!("{e}");
+            }
         }
     }
 }

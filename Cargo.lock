@@ -1138,9 +1138,17 @@ dependencies = [
  "common",
  "image",
  "ort",
+ "pam-gpu",
  "pam-kin",
  "serde_json",
  "slam",
+]
+
+[[package]]
+name = "pam-gpu"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
