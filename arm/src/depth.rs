@@ -6,8 +6,8 @@
 //! - `<모델>:<onnx>[#맞춤][+mvs]`: 깊이 모델 사진 한 장 → 미터 깊이. MoGe-2 는 직접 짠 CUDA(`gpu::Moge`, 가중치는 ONNX 파일에서),
 //!   나머지는 ONNX Runtime(그래픽카드 DirectML).
 //!   모델 `metric3d` · `moge` · `unidepth` · `da3m` · `dav2`([`Kind`]).
-//!   맞춤(`raw` · `scale` · `affine` · `affine_inv`, 기본 scale): FK 로 아는 책상 평면에 배율(· 이동)을 맞춘다([`plane_scale`]).
-//!   `+mvs`: 지난 사진들과 다시점 스테레오로 고친다(`stereo`, GPU). 기본값은 [`DEFAULT`]
+//!   맞춤(`raw` · `scale` · `affine` · `affine_inv`, 기본 scale): FK 로 아는 책상 평면에 배율(· 이동)을 맞춘다(GPU, `gpu::Depth`).
+//!   `+mvs`: 지난 사진들과 다시점 스테레오로 고친다(`stereo`). 모델 뒤 맞춤 · 보정은 한 장마다 GPU 안에서 이어 돈다. 기본값은 [`DEFAULT`]
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -19,21 +19,10 @@ pub enum Provider {
     None,
     File(Da3File),
     /// 모델 · 평면 맞춤 · 다시점 보정(`+mvs`)
-    Net(Net, Align, Option<crate::stereo::Stereo>),
+    Net(Net, Align, Option<crate::stereo::Hist>),
 }
 
-/// 모델 깊이를 FK 로 아는 책상 평면에 맞추는 법(`<모델>:<onnx>#<맞춤>`, 기본 scale)
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Align {
-    /// 맞추지 않음(모델 미터 그대로)
-    Raw,
-    /// 배율 하나([`plane_scale`])
-    Scale,
-    /// 배율 + 이동(깊이 공간, 평면 화소로 반복 최소제곱)
-    Affine,
-    /// 배율 + 이동(역깊이 공간)
-    AffineInv,
-}
+pub use gpu::Align;
 
 impl Provider {
     pub fn open(spec: &str) -> Result<Provider, String> {
@@ -55,7 +44,7 @@ impl Provider {
             // gt: 시뮬 정답 깊이(시뮬 입력에서만, 깊이는 main 이 렌더러에서 받음)
             _ if spec == "none" || spec == "gt" => Ok(Provider::None),
             Some(("da3file", p)) => Ok(Provider::File(Da3File::open(Path::new(p))?)),
-            Some((k, p)) => Ok(Provider::Net(Net::open(Kind::parse(k)?, p)?, align, mvs.then(crate::stereo::Stereo::new))),
+            Some((k, p)) => Ok(Provider::Net(Net::open(Kind::parse(k)?, p)?, align, mvs.then(crate::stereo::Hist::new))),
             _ => Err(format!("깊이 공급자 모름: {spec} (none | da3file:<파일> | metric3d|moge|unidepth|da3m|dav2:<onnx>[#맞춤])")),
         }
     }
@@ -65,129 +54,18 @@ impl Provider {
         match self {
             Provider::None => Ok(None),
             Provider::File(f) => Ok(f.get(name).map(|(d, dw, dh)| to_mm(&d, dw, dh, w, h))),
-            Provider::Net(m, al, st) => {
-                let mut d = align(m.run(rgb, w, h, intr)?, w, h, cam, intr, *al);
-                if let Some(st) = st {
-                    st.refine(&mut d, rgb, w, h, cam, intr)?;
-                }
-                Ok(Some(to_u16(&d)))
-            }
+            Provider::Net(m, al, hist) => Ok(Some(m.depth(rgb, w, h, cam, intr, *al, hist.as_mut())?)),
         }
     }
 
     /// 깊이를 묻지 않는 사진도 다시점 보정의 이웃으로 기록한다
     pub fn observe(&mut self, rgb: &[u8], w: usize, h: usize, cam: &kin::Pose) {
-        if let Provider::Net(_, _, Some(st)) = self {
-            if let Err(e) = st.observe(rgb, w, h, cam) {
+        if let Provider::Net(m, _, Some(hist)) = self {
+            if let Err(e) = m.observe(rgb, w, h, cam, hist) {
                 eprintln!("{e}");
             }
         }
     }
-}
-
-fn to_u16(d: &[f32]) -> Vec<u16> {
-    d.iter().map(|&z| if z.is_finite() && z > 0.0 { (z * 1000.0).round().min(65535.0) as u16 } else { 0 }).collect()
-}
-
-/// 모델 미터 깊이(사진 크기) → 책상 평면에 맞춘 미터 깊이
-fn align(mut d: Vec<f32>, w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, al: Align) -> Vec<f32> {
-    if al == Align::Raw {
-        return d;
-    }
-    let pd = plane_depth(w, h, cam, intr);
-    let Some(s) = plane_scale(&d, &pd) else { return d };
-    match al {
-        Align::Scale | Align::Raw => d.iter_mut().for_each(|z| *z *= s as f32),
-        Align::Affine | Align::AffineInv => {
-            let inv = al == Align::AffineInv;
-            // 평면 화소(맞춘 깊이가 평면과 tol 안)로 y = a x + b 를 다시 푼다. 역깊이면 x, y 가 1/깊이
-            let (mut a, mut b) = if inv { (1.0 / s, 0.0) } else { (s, 0.0) };
-            for tol in [0.08, 0.04, 0.02, 0.02] {
-                let (mut sx, mut sy, mut sxx, mut sxy, mut n) = (0.0, 0.0, 0.0, 0.0, 0.0);
-                for i in (0..w * h).step_by(3) {
-                    let (z, p) = (d[i] as f64, pd[i]);
-                    if !(z > 0.0 && p > 0.0) {
-                        continue;
-                    }
-                    let fit = if inv { 1.0 / (a / z + b) } else { a * z + b };
-                    if (fit - p).abs() < tol * p {
-                        let (x, y) = if inv { (1.0 / z, 1.0 / p) } else { (z, p) };
-                        (sx, sy, sxx, sxy, n) = (sx + x, sy + y, sxx + x * x, sxy + x * y, n + 1.0);
-                    }
-                }
-                if n < 300.0 {
-                    break;
-                }
-                let den = n * sxx - sx * sx;
-                if den.abs() < 1e-12 {
-                    break;
-                }
-                a = (n * sxy - sx * sy) / den;
-                b = (sy - a * sx) / n;
-            }
-            for z in d.iter_mut() {
-                let x = *z as f64;
-                *z = if x <= 0.0 { 0.0 } else if inv { (1.0 / (a / x + b).max(1e-3)) as f32 } else { (a * x + b) as f32 };
-            }
-        }
-    }
-    d
-}
-
-/// 화소마다 광선이 책상 평면(z = DESK_Z)에 닿는 광축 거리(m, 안 닿거나 0.12 m 안이면 0)
-fn plane_depth(w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr) -> Vec<f64> {
-    let mut out = vec![0.0; w * h];
-    for v in 0..h {
-        for u in 0..w {
-            let ray = [(u as f64 + 0.5 - intr.cx) / intr.f, -(v as f64 + 0.5 - intr.cy) / intr.fy, -1.0];
-            let dz = cam.r[2][0] * ray[0] + cam.r[2][1] * ray[1] + cam.r[2][2] * ray[2];
-            if dz > -1e-3 {
-                continue;
-            }
-            let t = (kin::DESK_Z - cam.p[2]) / dz;
-            if t > 0.12 {
-                out[v * w + u] = t;
-            }
-        }
-    }
-    out
-}
-
-/// 책상 평면 배율. 화소마다 r = 평면 깊이 / 모델 깊이. 책상 화소는 r = 참 배율, 책상 위 물체 화소는 늘 그보다 크다
-/// (책상 아래엔 아무것도 없다). 그래서 r 이 촘촘히 모인 구간(±3 %) 가운데 가장 작은 것을 책상으로 보고,
-/// 그 구간 ±5 % 안 화소의 중앙값으로 두 번 다듬는다. 책상과 평행한 물체 윗면(상자 위 등)에 걸리지 않는다
-fn plane_scale(d: &[f32], pd: &[f64]) -> Option<f64> {
-    let mut r: Vec<f64> = (0..d.len()).step_by(4).filter(|&i| d[i] > 0.0 && pd[i] > 0.0).map(|i| pd[i] / d[i] as f64).collect();
-    if r.len() < 500 {
-        return None;
-    }
-    r.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    // 촘촘함 기준: 화소 수의 8 % 또는 300 개
-    let need = (r.len() as f64 * 0.08).max(300.0) as usize;
-    let mut s = None;
-    let mut hi = 0;
-    for lo in 0..r.len() {
-        while hi < r.len() && r[hi] <= r[lo] * 1.06 {
-            hi += 1;
-        }
-        if hi - lo >= need {
-            s = Some(r[(lo + hi) / 2]);
-            break;
-        }
-    }
-    let mut s = s?;
-    let med = |v: &mut Vec<f64>| -> f64 {
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        v[v.len() / 2]
-    };
-    for _ in 0..2 {
-        let mut inl: Vec<f64> = r.iter().copied().filter(|x| (x / s - 1.0).abs() < 0.05).collect();
-        if inl.len() < 300 {
-            return None;
-        }
-        s = med(&mut inl);
-    }
-    Some(s)
 }
 
 /// 미터 깊이(dw × dh) → 사진 크기 mm(가장 가까운 칸, 지도는 사진 전체를 늘려 덮음)
@@ -294,7 +172,8 @@ impl Kind {
 /// 깊이 모델 하나: MoGe-2 는 직접 짠 CUDA(`gpu::Moge`), 나머지는 ONNX Runtime(DirectML)
 pub struct Net {
     sess: Option<ort::session::Session>,
-    moge: Option<gpu::Moge>,
+    /// 맞춤 · 보정(· MoGe) GPU 체인, 사진 크기마다
+    gpu: Option<gpu::Depth>,
     path: String,
     kind: Kind,
 }
@@ -308,12 +187,12 @@ impl Net {
             if !Path::new(path).exists() {
                 return Err(format!("{path}: 파일 없음"));
             }
-            return Ok(Net { sess: None, moge: None, path: path.into(), kind });
+            return Ok(Net { sess: None, gpu: None, path: path.into(), kind });
         }
         let b = ort::session::Session::builder(common::ort::env()).map_err(|e| e.to_string())?;
         let mut b = b.with_execution_providers([ort::ep::DirectML::default().build()]).map_err(|e| e.to_string())?;
         let sess = b.commit_from_file(path).map_err(|e| format!("{path}: {e}"))?;
-        Ok(Net { sess: Some(sess), moge: None, path: path.into(), kind })
+        Ok(Net { sess: Some(sess), gpu: None, path: path.into(), kind })
     }
 
     /// 넣을 크기로 줄인 NCHW. norm: ImageNet 정규화, unit: 0–1(아니면 0–255)
@@ -330,17 +209,41 @@ impl Net {
         Ok(x)
     }
 
-    /// 사진 크기 미터 깊이(0 = 모름)
-    pub fn run(&mut self, rgb: &[u8], w: usize, h: usize, intr: &kin::Intr) -> Result<Vec<f32>, String> {
+    /// GPU 체인(사진 크기가 바뀌면 새로, 그때 다시점 기록도 비운다)
+    fn dev(&mut self, w: usize, h: usize, hist: Option<&mut crate::stereo::Hist>) -> Result<&mut gpu::Depth, String> {
+        if self.gpu.as_ref().is_none_or(|g| g.size() != (w, h)) {
+            self.gpu = None;
+            let moge = if self.sess.is_none() { Some(gpu::Moge::open(&self.path, w, h, MOGE_TOKENS as usize)?) } else { None };
+            self.gpu = Some(gpu::Depth::new(w, h, moge, hist.is_some())?);
+            if let Some(hs) = hist {
+                hs.clear();
+            }
+        }
+        Ok(self.gpu.as_mut().unwrap())
+    }
+
+    /// 사진 한 장 → 책상 평면에 맞추고(· 다시점으로 고친) 깊이 mm
+    #[allow(clippy::too_many_arguments)]
+    pub fn depth(&mut self, rgb: &[u8], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr, al: Align, mut hist: Option<&mut crate::stereo::Hist>) -> Result<Vec<u16>, String> {
+        let model = if self.sess.is_some() { Some(self.model(rgb, w, h, intr)?) } else { None };
+        self.dev(w, h, hist.as_deref_mut())?;
+        let mvs = hist.map(|hs| hs.refine(cam, intr));
+        let mv = mvs.as_ref().map(|(slot, nb, k)| gpu::Mvs { slot: *slot, nb, kh: k[0], kq: k[1], kf: k[2] });
+        let g = self.gpu.as_mut().unwrap();
+        g.run(rgb, model.as_deref(), al, &flat(&cam.r), &cam.p, &[intr.f, intr.fy, intr.cx, intr.cy], kin::DESK_Z, mv.as_ref())
+    }
+
+    /// 깊이 없이 다시점 이웃으로만 기록
+    pub fn observe(&mut self, rgb: &[u8], w: usize, h: usize, cam: &kin::Pose, hist: &mut crate::stereo::Hist) -> Result<(), String> {
+        self.dev(w, h, Some(&mut *hist))?;
+        let s = hist.observe(cam);
+        self.gpu.as_mut().unwrap().observe(rgb, s)
+    }
+
+    /// ONNX Runtime 모델의 사진 크기 미터 깊이(0 = 모름)
+    fn model(&mut self, rgb: &[u8], w: usize, h: usize, intr: &kin::Intr) -> Result<Vec<f32>, String> {
         let fpx = 0.5 * (intr.f + intr.fy);
         let e = |e: ort::Error| e.to_string();
-        if self.kind == Kind::Moge && self.sess.is_none() {
-            if self.moge.as_ref().is_none_or(|m| m.size() != (w, h)) {
-                self.moge = None;
-                self.moge = Some(gpu::Moge::open(&self.path, w, h, MOGE_TOKENS as usize)?);
-            }
-            return self.moge.as_mut().unwrap().run(rgb);
-        }
         let sess = self.sess.as_mut().unwrap();
         let (m, dw, dh): (Vec<f32>, usize, usize) = match self.kind {
             Kind::Metric3d => {
@@ -389,6 +292,10 @@ const MOGE_TOKENS: i64 = 1800;
 
 /// 640 × 480 사진 → 672 × 504(14 의 배수, 1.05 배)
 const M3D_SCALE: f64 = 1.05;
+
+fn flat(r: &[[f64; 3]; 3]) -> [f64; 9] {
+    [r[0][0], r[0][1], r[0][2], r[1][0], r[1][1], r[1][2], r[2][0], r[2][1], r[2][2]]
+}
 
 /// 미터 깊이(dw × dh) → 사진 크기 미터(쌍선형, 0 이 섞인 칸은 가장 가까운 값)
 fn resize_bilinear(d: &[f32], dw: usize, dh: usize, w: usize, h: usize) -> Vec<f32> {

@@ -46,9 +46,8 @@ pub struct Obj {
 }
 
 impl Obj {
-    /// 세계 점이 (MARGIN 만큼 키운) 상자 안인가
-    fn inside(&self, p: &V3, m: f64) -> bool {
-        let (s, c) = self.yaw.sin_cos();
+    /// 세계 점이 (MARGIN 만큼 키운) 상자 안인가. (s, c) = yaw 의 sin · cos
+    fn inside_sc(&self, p: &V3, m: f64, s: f64, c: f64) -> bool {
         let (dx, dy) = (p[0] - self.c[0], p[1] - self.c[1]);
         let (u, v) = (c * dx + s * dy, -s * dx + c * dy);
         u.abs() < self.len / 2.0 + m && v.abs() < self.wid / 2.0 + m && p[2] < self.top + m && p[2] > kin::DESK_Z - m
@@ -191,17 +190,17 @@ impl Gripper<'_> {
         let c = self.close_axis(q);
         let h = kin::cross(a, c);
         let (mut sm, mut sf) = (vec![], vec![]);
-        for (name, p) in self.rd.arm_points(self.robot, q, 1, Some(&[JAW_MOVING, JAW_FIXED])) {
+        self.rd.arm_points(self.robot, q, 1, Some(&[JAW_MOVING, JAW_FIXED]), |name, p| {
             let d = kin::sub(p, t.p);
             if !(-0.03..0.01).contains(&kin::dot(d, a)) || kin::dot(d, h).abs() > 0.02 {
-                continue;
+                return;
             }
-            match name.as_str() {
+            match name {
                 JAW_MOVING => sm.push(kin::dot(d, c)),
                 JAW_FIXED => sf.push(kin::dot(d, c)),
                 _ => {}
             }
-        }
+        });
         if sm.is_empty() || sf.is_empty() {
             return (0.0, 0.0);
         }
@@ -439,50 +438,74 @@ pub fn plan_pick(o: &PickOpt) -> Result<Value, String> {
 /// 관절 경로를 구간마다 STEPS 걸음으로 보간하며 팔 메쉬 점이 책상 · 다른 물체(기억 상자 MARGIN 여유, 장면 진짜 상자)에 닿는지.
 /// 집는 물체는 open→grasp 부터 턱만 들어가도 된다. (닿은 점 수, 구간 · 메쉬 · 닿은 것별 요약, 걸음 수)
 fn check_path(robot: &Robot, rd: &Renderer, wps: &[(&str, [f64; 6])], objs: &[Obj], target: u64, scene: Option<&sim::Scene>, truth_t: Option<usize>) -> (usize, Vec<Value>, usize) {
+    let open_k = wps.iter().position(|w| w.0 == "open").unwrap_or(usize::MAX);
+    // 걸음(구간 k, 걸음 s, 관절) 목록: 걸음마다 따로 검사하고, 닿은 점은 걸음 순서대로 합친다
+    let jobs: Vec<(usize, usize, [f64; 6])> = (1..wps.len())
+        .flat_map(|k| {
+            let (a, b) = (wps[k - 1].1, wps[k].1);
+            (1..=STEPS).map(move |s| {
+                let f = s as f64 / STEPS as f64;
+                (k, s, std::array::from_fn(|j| a[j] + f * (b[j] - a[j])))
+            })
+        })
+        .collect();
+    let trig: Vec<(f64, f64)> = objs.iter().map(|o| o.yaw.sin_cos()).collect();
+    // 한 걸음에서 닿은 점: (메쉬, 닿은 것, 점)
+    let one = |&(k, _, qs): &(usize, usize, [f64; 6])| -> Vec<(String, String, V3)> {
+        let near_target = k > open_k;
+        let mut out = vec![];
+        rd.arm_points(robot, &qs, 3, None, |mesh, p| {
+            let jaw = mesh == JAW_MOVING || mesh == JAW_FIXED;
+            let mut with = None;
+            if p[2] < kin::DESK_Z + 0.002 && !mesh.starts_with("base") {
+                with = Some("desk".to_string());
+            }
+            for (x, &(sn, cs)) in objs.iter().zip(&trig) {
+                let me = x.id == target;
+                if me && jaw && near_target {
+                    continue;
+                }
+                if x.inside_sc(&p, if me { 0.0 } else { MARGIN }, sn, cs) {
+                    with = Some(format!("memory:O{}:{}", x.id, x.name));
+                }
+            }
+            if let Some(sc) = scene {
+                for (i, m) in sc.objs.iter().enumerate() {
+                    if Some(i) == truth_t && jaw && near_target {
+                        continue;
+                    }
+                    if (0..3).all(|a| (p[a] - m.center[a]).abs() < 0.5 * m.extent[a]) {
+                        with = Some(format!("scene:{}", m.name));
+                    }
+                }
+            }
+            if let Some(w) = with {
+                out.push((mesh.to_string(), w, p));
+            }
+        });
+        out
+    };
+    let nt = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len().max(1));
+    let mut per: Vec<Vec<(String, String, V3)>> = vec![vec![]; jobs.len()];
+    let (jr, one) = (&jobs, &one);
+    std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..nt).map(|t| sc.spawn(move || (t..jr.len()).step_by(nt).map(|j| (j, one(&jr[j]))).collect::<Vec<_>>())).collect();
+        for h in hs {
+            for (j, v) in h.join().unwrap() {
+                per[j] = v;
+            }
+        }
+    });
     // (구간, 메쉬, 닿은 것) → (점 수, 첫 걸음, 첫 점)
     let mut hits: std::collections::BTreeMap<(usize, String, String), (usize, usize, V3)> = Default::default();
     let mut n_hits = 0usize;
-    let mut steps = 0;
-    let open_k = wps.iter().position(|w| w.0 == "open").unwrap_or(usize::MAX);
-    for k in 1..wps.len() {
-        let (a, b) = (wps[k - 1].1, wps[k].1);
-        let near_target = k > open_k;
-        for s in 1..=STEPS {
-            let f = s as f64 / STEPS as f64;
-            let qs: [f64; 6] = std::array::from_fn(|j| a[j] + f * (b[j] - a[j]));
-            steps += 1;
-            for (mesh, p) in rd.arm_points(robot, &qs, 3, None) {
-                let jaw = mesh == JAW_MOVING || mesh == JAW_FIXED;
-                let mut with = None;
-                if p[2] < kin::DESK_Z + 0.002 && !mesh.starts_with("base") {
-                    with = Some("desk".to_string());
-                }
-                for x in objs {
-                    let me = x.id == target;
-                    if me && jaw && near_target {
-                        continue;
-                    }
-                    if x.inside(&p, if me { 0.0 } else { MARGIN }) {
-                        with = Some(format!("memory:O{}:{}", x.id, x.name));
-                    }
-                }
-                if let Some(sc) = scene {
-                    for (i, m) in sc.objs.iter().enumerate() {
-                        if Some(i) == truth_t && jaw && near_target {
-                            continue;
-                        }
-                        if (0..3).all(|a| (p[a] - m.center[a]).abs() < 0.5 * m.extent[a]) {
-                            with = Some(format!("scene:{}", m.name));
-                        }
-                    }
-                }
-                if let Some(w) = with {
-                    n_hits += 1;
-                    hits.entry((k, mesh, w)).or_insert((0, s, p)).0 += 1;
-                }
-            }
+    for ((k, s, _), v) in jobs.iter().zip(per) {
+        for (mesh, w, p) in v {
+            n_hits += 1;
+            hits.entry((*k, mesh, w)).or_insert((0, *s, p)).0 += 1;
         }
     }
+    let steps = jobs.len();
     let list = hits
         .iter()
         .map(|((k, mesh, w), (n, s, p))| json!({"segment": format!("{}->{}", wps[k - 1].0, wps[*k].0), "mesh": mesh, "with": w, "points": n, "first_step": s, "first_at_mm": mm3(*p)}))

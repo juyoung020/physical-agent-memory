@@ -216,6 +216,6 @@ Results (`pam-arm scan`, default depth):
 | `ring.txt` · true depth | – | 2 mm | 96 % | 98 % | 0 % | 7 / 10 |
 | `ring.txt` · model depth | 2 mm | 3 mm | 94 % | 90 % | 0 % | 5 / 10 |
 
-The model-depth maps hold about 206,000 points on `desk.txt` and 360,000 on `ring.txt`. One scan takes about 2.5 minutes: rendering and model depth about 0.5 s per frame, then the two maps at the recorded speed and the measurements.
+The model-depth maps hold about 206,000 points on `desk.txt` and 360,000 on `ring.txt`. Rendering and model depth take about 60 ms per frame (160 frames of `desk.txt` in 10 s, including writing the files). The two maps are then built at the recorded speed, followed by the measurements.
 
 The bowl in `ring.txt` at (0.44, −0.62) is outside the arm's reach and never in view.

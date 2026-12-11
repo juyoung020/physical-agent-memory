@@ -1,4 +1,4 @@
-//! 다시점 보정: 팔 자세(FK)를 아는 지난 사진들과 평면 쓸기 스테레오로 모델 깊이를 고친다. 계산은 GPU(`gpu::Stereo`, gpu/cuda/stereo.cu).
+//! 다시점 보정: 팔 자세(FK)를 아는 지난 사진들과 평면 쓸기 스테레오로 모델 깊이를 고친다. 계산은 GPU(`gpu::Depth`, gpu/cuda/stereo.cu).
 //!
 //! 1. 지난 사진 가운데 기준선 1.5–7 cm · 시선 차 25° 안인 것을 최대 [`gpu::NB`] 장 고른다(여기, CPU: 자세만 본다).
 //! 2. 반 해상도 화소마다 모델 깊이 × [0.45, 1.3] 를 역깊이 61 칸으로 쓸며 5 × 5 NCC(이웃 평균, 가장 나쁜 이웃 하나 뺌)로
@@ -19,24 +19,20 @@ struct Shot {
     cam: kin::Pose,
 }
 
-pub struct Stereo {
-    gpu: Option<gpu::Stereo>,
+/// 지난 사진 기록(GPU 링 칸 ↔ 카메라 자세)과 이웃 고르기
+pub struct Hist {
     hist: VecDeque<Shot>,
     next: usize,
 }
 
-impl Stereo {
-    pub fn new() -> Stereo {
-        Stereo { gpu: None, hist: VecDeque::new(), next: 0 }
+impl Hist {
+    pub fn new() -> Hist {
+        Hist { hist: VecDeque::new(), next: 0 }
     }
 
-    fn dev(&mut self, w: usize, h: usize) -> Result<&mut gpu::Stereo, String> {
-        if self.gpu.as_ref().is_none_or(|g| g.size() != (w, h)) {
-            self.gpu = None;
-            self.hist.clear();
-            self.gpu = Some(gpu::Stereo::new(w, h)?);
-        }
-        Ok(self.gpu.as_mut().unwrap())
+    pub fn clear(&mut self) {
+        self.hist.clear();
+        self.next = 0;
     }
 
     /// 다음 링 칸(가장 오래된 기록을 덮는다)
@@ -49,36 +45,23 @@ impl Stereo {
         s
     }
 
-    /// 사진 하나를 기록(깊이 없이도, 다음 사진의 이웃이 된다)
-    pub fn observe(&mut self, rgb: &[u8], w: usize, h: usize, cam: &kin::Pose) -> Result<(), String> {
-        self.dev(w, h)?;
+    /// 사진 하나를 기록할 칸(깊이 없이 기록할 때)
+    pub fn observe(&mut self, cam: &kin::Pose) -> usize {
         let s = self.slot();
-        self.gpu.as_mut().unwrap().observe(rgb, s)?;
         self.hist.push_back(Shot { slot: s, cam: cam.clone() });
-        Ok(())
+        s
     }
 
-    /// 지금 사진(rgb, cam)과 모델 깊이 d(m, w × h)를 받아 고친 깊이로 바꾼다. 그 뒤 이 사진을 기록한다
-    pub fn refine(&mut self, d: &mut [f32], rgb: &[u8], w: usize, h: usize, cam: &kin::Pose, intr: &kin::Intr) -> Result<(), String> {
-        self.dev(w, h)?;
+    /// 지금 사진의 이웃 · 기록 칸을 고르고 기록한다. 고른 결과로 GPU 가 깊이를 고친 뒤 이 사진을 그 칸에 기록한다
+    pub fn refine(&mut self, cam: &kin::Pose, intr: &kin::Intr) -> (usize, Vec<gpu::Neighbor>, [[f32; 4]; 3]) {
         let nb: Vec<gpu::Neighbor> = pick(&self.hist, cam).into_iter().map(|s| gpu::Neighbor { slot: s.slot, rel: rel(cam, &s.cam) }).collect();
-        let s = self.slot();
-        let g = self.gpu.as_mut().unwrap();
-        if nb.is_empty() {
-            g.observe(rgb, s)?;
-        } else {
-            let fr = gpu::Frame {
-                r: [cam.r[0][0], cam.r[0][1], cam.r[0][2], cam.r[1][0], cam.r[1][1], cam.r[1][2], cam.r[2][0], cam.r[2][1], cam.r[2][2]],
-                p: cam.p,
-                kh: [(intr.f * 0.5) as f32, (intr.fy * 0.5) as f32, (intr.cx * 0.5 - 0.25) as f32, (intr.cy * 0.5 - 0.25) as f32],
-                kq: [(intr.f * 0.25) as f32, (intr.fy * 0.25) as f32, (intr.cx * 0.25 - 0.375) as f32, (intr.cy * 0.25 - 0.375) as f32],
-                kf: [intr.f as f32, intr.fy as f32, intr.cx as f32 - 0.5, intr.cy as f32 - 0.5],
-                nb: &nb,
-            };
-            g.refine(d, rgb, s, &fr)?;
-        }
-        self.hist.push_back(Shot { slot: s, cam: cam.clone() });
-        Ok(())
+        let s = self.observe(cam);
+        let k = [
+            [(intr.f * 0.5) as f32, (intr.fy * 0.5) as f32, (intr.cx * 0.5 - 0.25) as f32, (intr.cy * 0.5 - 0.25) as f32],
+            [(intr.f * 0.25) as f32, (intr.fy * 0.25) as f32, (intr.cx * 0.25 - 0.375) as f32, (intr.cy * 0.25 - 0.375) as f32],
+            [intr.f as f32, intr.fy as f32, intr.cx as f32 - 0.5, intr.cy as f32 - 0.5],
+        ];
+        (s, nb, k)
     }
 }
 

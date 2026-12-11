@@ -1,8 +1,8 @@
 # GPU kernels (`gpu/`)
 
-`pam-gpu` holds PAM's own CUDA kernels: MoGe-2 depth (`gpu/cuda/moge.cu`, `gpu/cuda/gemm.cu`) and multi-view stereo (`gpu/cuda/stereo.cu`). `gpu/build.rs` compiles `gpu/cuda/*.cu` with nvcc into a static library and links the static CUDA runtime.
+`pam-gpu` holds PAM's own CUDA kernels: MoGe-2 depth (`gpu/cuda/moge.cu`, `gpu/cuda/gemm.cu`), desk-plane fit and the per-frame depth chain (`gpu/cuda/chain.cu`), multi-view stereo (`gpu/cuda/stereo.cu`) and the sim renderer (`gpu/cuda/raster.cu`). `gpu/build.rs` compiles `gpu/cuda/*.cu` with nvcc into a static library and links the static CUDA runtime.
 
-Per frame on the desktop (RTX 5070 Ti, 640 × 480): MoGe-2 about 20 ms, stereo about 22 ms.
+Per frame on the desktop (RTX 5070 Ti, 640 × 480): depth (MoGe-2 + desk-plane fit + stereo) about 19 ms, sim render about 4.4 ms.
 
 ## Build
 
@@ -38,7 +38,7 @@ MoGe-2 ViT-B: a DINOv2 ViT-B/14 encoder, a convolutional neck, the points head a
 | upsampling | `k_shuffle` (2 × 2 transposed conv), `k_up2` (bilinear) |
 | resize to the photo, exp, × scale | `k_out` |
 
-**Graph.** A forward pass is about 110 kernels. It runs once eagerly at start-up, then is captured as one CUDA graph. Each frame copies the photo into a pinned buffer, replays the graph and reads the depth from pinned memory.
+**Graph.** A forward pass is about 110 kernels. It runs once eagerly at start-up, then becomes part of the depth-chain graph below.
 
 **Result** (depth benchmark `desk`, every 12th frame, plane fit `#affine`, no stereo)
 
@@ -49,6 +49,41 @@ MoGe-2 ViT-B: a DINOv2 ViT-B/14 encoder, a convolutional neck, the points head a
 
 GPU time by part (Nsight Systems): encoder linear layers 8.1 ms, convolutions 5.4 ms, attention 1.9 ms, everything else under 1.5 ms. Loading the ONNX file and capturing the graph takes 1.2 s once.
 
+## Depth chain (`gpu/cuda/chain.cu`)
+
+One photo becomes one depth map inside a single CUDA graph:
+
+1. photo → MoGe-2 depth, or the depth of an ONNX Runtime model copied in;
+2. desk-plane fit (`#raw`, `#scale`, `#affine`, `#affine_inv`);
+3. multi-view stereo, when `+mvs` is on;
+4. depth in mm (u16).
+
+Depth stays in device memory between the steps, and the CPU waits once per photo. The graph is captured the first time each case is used: no stereo, record only, correct and record, photo only.
+
+**Copies by kernel.** The photo, the parameter blocks and the result live in pinned host memory that the GPU addresses directly. A small copy kernel moves them, and `k_u16` writes the result straight to host memory. The graph never switches to the copy engine. With another process on the same GPU, every switch let the other process take a time slice: about 2 ms each.
+
+**Desk-plane fit on the GPU** (same formulas as the earlier CPU version)
+
+| Step | Kernel |
+|---|---|
+| plane depth / model depth on every 4th pixel | `k_ratio` |
+| sort | cub radix sort (f64) |
+| first dense window (8 % of samples within × 1.06) | `k_win` (binary search per start) |
+| scale: median of ±5 % inliers, twice | `k_scale` (one thread, contiguous ranges of the sorted ratios) |
+| affine: 4 rounds of least squares on plane pixels | `k_aff_acc` (fixed-order tree sums), `k_aff_solve` |
+| apply | `k_apply` |
+
+The scale is bit-identical to the CPU version. The affine sums are added in a different, fixed order.
+
+**Result** (depth benchmark `desk` + `ring`, every 6th frame, default `moge:…#affine+mvs`)
+
+| | ms per photo | all AbsRel | objects AbsRel | desk AbsRel |
+|---|---|---|---|---|
+| separate graphs, plane fit on the CPU | 26.9 | 0.04488 | 0.09164 | 0.00783 |
+| one graph | 18.8 | 0.04489 | 0.09167 | 0.00782 |
+
+Measured while another training process kept the GPU at 100 %. The GPU work itself is about 18.8 ms, so the chain now waits on nothing else.
+
 ## Multi-view stereo (`gpu/cuda/stereo.cu`)
 
 This is the `+mvs` depth correction described in [sim.md](sim.md#multi-view-correction-mvs). The Rust side (`arm/src/stereo.rs`) keeps the camera poses and picks the neighbours. Everything per pixel runs on the GPU.
@@ -57,10 +92,10 @@ This is the `+mvs` depth correction described in [sim.md](sim.md#multi-view-corr
 - A ring of 60 earlier photos, stored as half-size and quarter-size gray images, plus one work slot. Each new photo is uploaded once as RGB. Its gray images are made on the GPU and later copied into its ring slot, so earlier photos are never sent again.
 - All scratch buffers are allocated once, in `pam_stereo_create`.
 
-**One frame = one CUDA graph**
-- Two graphs are captured when the context is created: `observe` (record a photo) and `refine` (correct a depth map). Each call replays one of them.
-- Per-frame values are written into one pinned parameter block before the replay: neighbour slots, relative poses, camera pose and intrinsics. The kernels read them from device memory, so the graph never changes.
-- The RGB input, model depth and corrected depth live in pinned host buffers. The graph's first nodes upload them and its last node downloads the result.
+**Part of the depth-chain graph**
+- Two pieces: `observe` (record a photo) and `refine` (correct a depth map, then record the photo).
+- Per-frame values are written into one pinned parameter block before the replay: neighbour slots, relative poses, camera pose and intrinsics, and the ring slot to record into. The first kernel copies the block to the device, so the graph never changes.
+- The RGB input and the depth map are device buffers filled by the chain. The corrected depth is written back into the same buffer.
 
 **Kernels in the refine graph**
 
@@ -80,12 +115,12 @@ This is the `+mvs` depth correction described in [sim.md](sim.md#multi-view-corr
 
 **Result vs the earlier CPU version** (depth benchmark, `desk` + `ring`, every 6th frame, 80 frames)
 
-| | ms per frame (MoGe-2 + stereo) | stereo alone | objects AbsRel desk / ring | pass |
-|---|---|---|---|---|
-| CPU (16 threads) | 640 | about 325 | 0.0828 / 0.1016 | yes |
-| GPU | 336 | about 22 | 0.0829 / 0.1016 | yes |
+| | stereo ms per frame | objects AbsRel desk / ring | pass |
+|---|---|---|---|
+| CPU (16 threads) | about 325 | 0.0828 / 0.1016 | yes |
+| GPU | about 2.2 (GPU time inside the chain) | 0.0829 / 0.1016 | yes |
 
-The two versions agree to the fourth decimal on every metric. They are not bit-identical in two places: segments are joined by union-find instead of a flood fill, and the f64 segment sums are added atomically, so in a different order. MoGe-2 alone takes about 314 ms per frame, so the depth model is now almost all of the frame time.
+The two versions agree to the fourth decimal on every metric. They are not bit-identical in two places: segments are joined by union-find instead of a flood fill, and the f64 segment sums are added atomically, so in a different order.
 
 ## Sim renderer (`gpu/cuda/raster.cu`)
 
@@ -109,26 +144,25 @@ Visibility is one 64-bit `atomicMin` per pixel on (depth bits, triangle id), so 
 | | ms per frame (640 × 480) |
 |---|---|
 | CPU rasteriser | 58 (desk) · 68 (ring) |
-| GPU | 5.3 (desk) · 6.1 (ring) |
+| GPU | 4.4 (desk) |
 
 ## C ABI
 
 | Function | Purpose |
 |---|---|
-| `pam_stereo_create(w, h)` | allocate buffers, capture both graphs |
-| `pam_stereo_rgb(c)`, `pam_stereo_depth(c)` | pinned host buffers for RGB (w × h × 3) and depth (m, w × h) |
-| `pam_stereo_observe(c, slot)` | record the photo in ring slot `slot` |
-| `pam_stereo_refine(c, slot, nb, slots, rel, r, p, kh, kq, kf)` | correct the depth with `nb` neighbours, then record the photo in `slot` |
-| `pam_stereo_destroy(c)` | free everything |
+| `pam_depth_create(w, h, moge, stereo)` | depth chain; `moge` and `stereo` may be null |
+| `pam_depth_rgb(c)`, `pam_depth_model(c)`, `pam_depth_out(c)` | pinned buffers: photo, model depth (m, when there is no MoGe), result (mm) |
+| `pam_depth_run(c, mode, r, p, k, desk_z, slot, nb, slots, rel, kh, kq, kf)` | one photo → depth; with stereo, record the photo in `slot` and correct with `nb` neighbours |
+| `pam_depth_observe(c, slot)` | record a photo in the stereo ring without depth |
+| `pam_depth_destroy(c)` | free the chain |
+| `pam_stereo_create(w, h)`, `pam_stereo_destroy(c)` | stereo ring and scratch buffers |
 | `pam_moge_create(w, h, tokens)` | fix the photo size and token count |
 | `pam_moge_weight(m, name, nd, dims, data)` | hand over one fp32 weight |
-| `pam_moge_ready(m)` | convert weights, allocate buffers, capture the graph |
-| `pam_moge_rgb(m)`, `pam_moge_depth(m)` | pinned host buffers for RGB and depth |
-| `pam_moge_run(m)` | one photo → model depth (m) |
+| `pam_moge_ready(m)` | convert weights, allocate buffers, run once |
 | `pam_moge_destroy(m)` | free everything |
 | `pam_raster_create(w, h, tris, n, tex, tex_bytes, tex_info, ntex)` | upload the scene triangles and textures, capture the graph |
 | `pam_raster_render(r, cam_r, cam_p, k, ns, poses, cols)` | one frame with `ns` arm link poses |
 | `pam_raster_rgb(r)`, `pam_raster_depth(r)` | pinned host buffers for RGB8 and depth (mm) |
 | `pam_raster_destroy(r)` | free everything |
 
-The safe wrappers are `gpu::Moge`, `gpu::Stereo` and `gpu::Raster` (`gpu/src/lib.rs`).
+The safe wrappers are `gpu::Depth` (with `gpu::Moge`) and `gpu::Raster` (`gpu/src/lib.rs`).

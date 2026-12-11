@@ -3,7 +3,7 @@
 // - 활성값 fp16 NHWC, 잔차 흐름 · LayerNorm 통계 · softmax · 출력은 fp32(원본 추론의 fp16 autocast 와 같은 정밀도 배치).
 // - 쓰는 출력은 깊이(z)와 배율뿐: 법선 · 마스크 머리는 싣지 않고, 점 머리 마지막 1×1 도 z 한 줄만 계산한다.
 // - 위치 임베딩(쌍삼차 보간)과 UV 입력 블록(사진 크기마다 상수)은 시작할 때 한 번 계산해 둔다.
-// - 한 장 = CUDA 그래프 하나(RGB 올리기 → 커널 → 깊이 내리기). 사진 크기 · 토큰 수는 만들 때 고정.
+// - 한 장(장치 RGB → 커널 → 장치 깊이)은 chain.cu 가 잡는 깊이 한 장 그래프의 일부다. 사진 크기 · 토큰 수는 만들 때 고정.
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -345,7 +345,6 @@ struct Stage {
 struct PamMoge {
     int w, h, th, tw, T, P[5], Hs[5], Ws[5];
     cudaStream_t st;
-    cudaGraphExec_t graph = nullptr;
     std::map<std::string, HostT> host;
     std::vector<void*> allocs;
     // 가중치
@@ -369,8 +368,6 @@ struct PamMoge {
     float* sh4b;
     // 작업 버퍼
     uint8_t* rgb;
-    uint8_t* h_rgb;
-    float* h_d;
     float* d;
     half *patches, *ln, *qkv, *Q, *K, *V, *att, *hid, *feats, *enc, *clsn, *s1, *s2;
     float *x, *zraw, *sc;
@@ -545,8 +542,6 @@ struct PamMoge {
     void buffers() {
         rgb = dev<uint8_t>(size_t(w) * h * 3);
         d = dev<float>(size_t(w) * h);
-        cudaHostAlloc(&h_rgb, size_t(w) * h * 3, cudaHostAllocDefault);
-        cudaHostAlloc(&h_d, size_t(w) * h * 4, cudaHostAllocDefault);
         patches = dev<half>(size_t(P[0]) * PK);
         x = dev<float>(size_t(T) * C0);
         ln = dev<half>(size_t(T) * C0);
@@ -600,7 +595,6 @@ struct PamMoge {
     }
 
     void forward() {
-        cudaMemcpyAsync(rgb, h_rgb, size_t(w) * h * 3, cudaMemcpyHostToDevice, st);
         // 인코더
         k_patches<<<nb(int64_t(P[0]) * PK), kT, 0, st>>>(rgb, w, h, tw, th, patches);
         {
@@ -677,7 +671,6 @@ struct PamMoge {
             gemm(hout[4], CH[4], out_w, CH[4], P[4], 1, CH[4], e, st);
         }
         k_out<<<nb(int64_t(w) * h), kT, 0, st>>>(zraw, Hs[4], Ws[4], sc, d, h, w);
-        cudaMemcpyAsync(h_d, d, size_t(w) * h * 4, cudaMemcpyDeviceToHost, st);
     }
 };
 
@@ -708,21 +701,15 @@ void pam_moge_weight(PamMoge* m, const char* name, int nd, const int64_t* dims, 
     m->host[name] = std::move(t);
 }
 
-// 가중치를 GPU 로 옮기고 한 번 돌려 본 뒤 CUDA 그래프를 잡는다. 0 = 성공
+// 가중치를 GPU 로 옮기고 한 번 돌려 본다. 0 = 성공
 int pam_moge_ready(PamMoge* m) {
     try {
         m->load();
         m->buffers();
         cudaFuncSetAttribute(k_flash, cudaFuncAttributeMaxDynamicSharedMemorySize, (FQ + 4 * FKV) * FLD * int(sizeof(half)));
-        std::memset(m->h_rgb, 128, size_t(m->w) * m->h * 3);
+        cudaMemsetAsync(m->rgb, 128, size_t(m->w) * m->h * 3, m->st);
         m->forward();
         if (cudaStreamSynchronize(m->st) != cudaSuccess) throw std::string(cudaGetErrorString(cudaGetLastError()));
-        cudaGraph_t g;
-        cudaStreamBeginCapture(m->st, cudaStreamCaptureModeThreadLocal);
-        m->forward();
-        cudaStreamEndCapture(m->st, &g);
-        if (cudaGraphInstantiate(&m->graph, g, 0) != cudaSuccess) throw std::string("그래프 만들기 실패");
-        cudaGraphDestroy(g);
     } catch (const std::string& e) {
         static std::string keep;
         keep = e;
@@ -733,22 +720,22 @@ int pam_moge_ready(PamMoge* m) {
 }
 
 const char* pam_moge_error(PamMoge* m) { return m->err; }
-uint8_t* pam_moge_rgb(PamMoge* m) { return m->h_rgb; }
-float* pam_moge_depth(PamMoge* m) { return m->h_d; }
+// 장치 버퍼: 입력 RGB(w × h × 3), 출력 깊이(m, 모델 미터 = exp(z) · 배율, w × h)
+uint8_t* pam_moge_dev_rgb(PamMoge* m) { return m->rgb; }
+float* pam_moge_dev_depth(PamMoge* m) { return m->d; }
 
-// 고정 버퍼의 RGB → 깊이(m, 모델 미터 = exp(z) · 배율, w × h)
-int pam_moge_run(PamMoge* m) {
-    if (cudaGraphLaunch(m->graph, m->st) != cudaSuccess) return -1;
-    return cudaStreamSynchronize(m->st) == cudaSuccess ? 0 : -1;
+// 장치 RGB → 장치 깊이를 스트림 st 에 올린다(그래프 잡기 안에서 부른다, chain.cu)
+void pam_moge_enqueue(PamMoge* m, cudaStream_t st) {
+    const cudaStream_t own = m->st;
+    m->st = st;
+    m->forward();
+    m->st = own;
 }
 
 void pam_moge_destroy(PamMoge* m) {
     if (!m) return;
     cudaStreamSynchronize(m->st);
-    if (m->graph) cudaGraphExecDestroy(m->graph);
     for (void* p : m->allocs) cudaFree(p);
-    if (m->h_rgb) cudaFreeHost(m->h_rgb);
-    if (m->h_d) cudaFreeHost(m->h_d);
     cudaStreamDestroy(m->st);
     delete m;
 }

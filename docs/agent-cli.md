@@ -56,6 +56,8 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <
    - with a scene, the true objects' boxes.
 
    From `open` on, only the two jaws may enter the target object.
+
+   Steps are checked in parallel, one thread per step, and merged in step order. A plan takes about 0.4 s and `objects` about 0.2 s. Scene textures are read only when a picture is drawn (`--shots`).
 6. **Choice.** The first tilt and approach distance with no contact wins. Otherwise the plan with the fewest contact points is returned with status `collision`.
 
 | Field | Meaning |

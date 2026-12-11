@@ -29,7 +29,9 @@ pub struct MeshObj {
     pub off: V3,
     /// 삼각형마다 꼭짓점 3 개(세계, m)와 UV
     tris: Vec<([V3; 3], [[f32; 2]; 3])>,
-    tex: Texture,
+    /// 텍스처 PNG: 그릴 때 처음 한 번 읽는다(계획 · 검사는 모양만 쓴다)
+    tex_path: PathBuf,
+    tex: std::sync::OnceLock<Result<Texture, String>>,
 }
 
 struct Texture {
@@ -51,6 +53,7 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
     let base = path.parent().unwrap_or(Path::new("."));
     let mut assets = base.to_path_buf();
     let mut s = Scene { q0: [0.0, -1.79, 1.67, 1.14, 0.0, -0.16], objs: vec![], path: "grid".into() };
+    let mut todo = vec![];
     for line in t.lines() {
         let w: Vec<&str> = line.split_whitespace().collect();
         let num = |i: usize| -> Result<f64, String> { w.get(i).and_then(|x| x.parse().ok()).ok_or(format!("{}: 숫자 아님: {line}", path.display())) };
@@ -63,12 +66,20 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
             }
             Some("path") => s.path = w.get(1).ok_or("path 에 이름 없음")?.to_string(),
             Some("mesh") => {
-                let name = w.get(1).ok_or("mesh 에 이름 없음")?;
+                let name = w.get(1).ok_or("mesh 에 이름 없음")?.to_string();
                 let scale = if w.len() > 5 { num(5)? } else { 1.0 };
-                s.objs.push(load_mesh(&assets.join(name), name, num(2)?, num(3)?, num(4)?, scale)?);
+                todo.push((assets.join(&name), name, num(2)?, num(3)?, num(4)?, scale));
             }
             _ => {}
         }
+    }
+    // 물체 OBJ 는 따로따로 읽는다(스레드 하나씩)
+    let got: Vec<Result<MeshObj, String>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = todo.iter().map(|(d, n, x, y, yaw, k)| sc.spawn(move || load_mesh(d, n, *x, *y, *yaw, *k))).collect();
+        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("물체 읽기 실패".into()))).collect()
+    });
+    for o in got {
+        s.objs.push(o?);
     }
     Ok(s)
 }
@@ -120,12 +131,6 @@ fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64) -> Re
             }
         }
     }
-    let img = image::open(&texp).map_err(|e| format!("{}: {e}", texp.display()))?.to_rgb8();
-    let tex = Texture {
-        w: img.width() as usize,
-        h: img.height() as usize,
-        rgb: img.into_raw(),
-    };
     // 놓기: 배율 → z 회전 → 바닥(가장 낮은 점)을 책상에, 가로 중심을 (x, y) 에
     let (c, s) = (yaw.cos(), yaw.sin());
     let rot = |p: V3| -> V3 { [scale * (c * p[0] - s * p[1]), scale * (s * p[0] + c * p[1]), scale * p[2]] };
@@ -149,7 +154,7 @@ fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64) -> Re
     }
     let center = [x, y, kin::DESK_Z + 0.5 * (hi[2] - lo[2])];
     let extent = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-    Ok(MeshObj { name: name.to_string(), center, extent, dir: dir.to_path_buf(), scale, yaw, off, tris, tex })
+    Ok(MeshObj { name: name.to_string(), center, extent, dir: dir.to_path_buf(), scale, yaw, off, tris, tex_path: texp, tex: std::sync::OnceLock::new() })
 }
 
 /// 이진 STL → 삼각형(꼭짓점 3 개씩, m)
@@ -223,7 +228,17 @@ impl Renderer {
             tris.extend(m.iter().map(|tr| t(tr.map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]), [[0.0; 2]; 3], s)));
             names.push(name.clone());
         }
-        let tex: Vec<gpu::Texture> = scene.objs.iter().map(|o| gpu::Texture { w: o.tex.w, h: o.tex.h, rgb: &o.tex.rgb }).collect();
+        // 텍스처는 물체마다 스레드 하나로 처음 한 번 읽는다
+        std::thread::scope(|sc| {
+            for o in &scene.objs {
+                sc.spawn(|| o.texture());
+            }
+        });
+        let mut tex = vec![];
+        for o in &scene.objs {
+            let t = o.texture()?;
+            tex.push(gpu::Texture { w: t.w, h: t.h, rgb: &t.rgb });
+        }
         let r = gpu::Raster::new(self.w, self.h, &tris, &tex)?;
         self.gpu = Some((scene as *const Scene as usize, names, r));
         Ok(())
@@ -361,6 +376,16 @@ pub fn sweep(robot: &Robot, scene: &Scene, steps: usize) -> Vec<[f64; 6]> {
 const GRID_VIEW: [(f64, f64); 10] = [(0.20, 0.08), (0.18, 0.06), (0.22, 0.10), (0.16, 0.05), (0.24, 0.12), (0.20, 0.0), (0.28, 0.10), (0.32, 0.12), (0.38, 0.14), (0.44, 0.16)];
 
 impl MeshObj {
+    fn texture(&self) -> Result<&Texture, String> {
+        self.tex
+            .get_or_init(|| {
+                let img = image::open(&self.tex_path).map_err(|e| format!("{}: {e}", self.tex_path.display()))?.to_rgb8();
+                Ok(Texture { w: img.width() as usize, h: img.height() as usize, rgb: img.into_raw() })
+            })
+            .as_ref()
+            .map_err(|e| e.clone())
+    }
+
     /// 꼭짓점(세계, m)
     pub fn vertices(&self) -> impl Iterator<Item = V3> + '_ {
         self.tris.iter().flat_map(|(v, _)| v.iter().copied())
@@ -368,9 +393,8 @@ impl MeshObj {
 }
 
 impl Renderer {
-    /// 팔 메쉬 꼭짓점(세계, m): (메쉬 이름, 점). 삼각형 stride 개마다 하나, only 면 그 메쉬만 — 충돌 · 집게 벌림 검사용
-    pub fn arm_points(&self, robot: &Robot, q: &[f64; 6], stride: usize, only: Option<&[&str]>) -> Vec<(String, V3)> {
-        let mut out = vec![];
+    /// 팔 메쉬 꼭짓점(세계, m)마다 f(메쉬 이름, 점). 삼각형 stride 개마다 하나, only 면 그 메쉬만 — 충돌 · 집게 벌림 검사용
+    pub fn arm_points(&self, robot: &Robot, q: &[f64; 6], stride: usize, only: Option<&[&str]>, mut f: impl FnMut(&str, V3)) {
         for (name, pose) in robot.visual_meshes(q) {
             if only.is_some_and(|o| !o.contains(&name.as_str())) {
                 continue;
@@ -378,10 +402,9 @@ impl Renderer {
             let Some(tris) = self.meshes.get(&name) else { continue };
             for t in tris.iter().step_by(stride.max(1)) {
                 for v in t {
-                    out.push((name.clone(), kin::add(pose.p, kin::mv(&pose.r, [v[0] as f64, v[1] as f64, v[2] as f64]))));
+                    f(&name, kin::add(pose.p, kin::mv(&pose.r, [v[0] as f64, v[1] as f64, v[2] as f64])));
                 }
             }
         }
-        out
     }
 }

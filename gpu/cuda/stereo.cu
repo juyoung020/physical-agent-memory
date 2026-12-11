@@ -1,7 +1,7 @@
 // 다시점 스테레오 보정(GPU). arm/src/stereo.rs 에 있던 CPU 판과 같은 식 · 같은 순서(FMA 묶기 끔, docs/gpu.md).
 //
 // - 지난 사진(반 · 1/4 해상도 회색)은 GPU 링 버퍼 HIST 칸에 둔다: 사진마다 올리는 건 RGB 한 장뿐.
-// - 한 프레임 = CUDA 그래프 하나(처음 부를 때 잡아 두고 매번 재생): 인자 · RGB · 모델 깊이 올리기 → 커널 → 고친 깊이 내리기.
+// - 한 프레임(인자 올리기 → 커널 → 링 기록)은 chain.cu 가 잡는 깊이 한 장 그래프의 일부다. 입력 RGB · 깊이와 결과는 장치 버퍼에 있다.
 //   바뀌는 값(현재 칸, 이웃 칸 · 상대 자세, 카메라)은 고정(pinned) 인자 블록 하나로 넘긴다.
 // - 면 나누기는 union-find(잠금 없는 CAS), 칸 중앙값은 공유 메모리 비토닉 정렬, 전체 · 면 중앙값은 cub 기수 정렬.
 #include <cuda_runtime.h>
@@ -27,7 +27,7 @@ constexpr double DESK_Z = -0.015;
 constexpr int TPB = 256;
 
 struct Params {
-    int cur, nb;
+    int cur, nb, keep;  // keep = 이 사진을 기록할 링 칸
     int slot[NB];
     float rel[NB][12];  // 이웃 카메라 좌표 = A x + b (A 행 우선 9, b 3)
     double r[9], p[3];  // 현재 카메라(세계 ← 카메라, MuJoCo 틀) 행 우선
@@ -530,17 +530,24 @@ __global__ void k_final(const Params* P, float* d, int w, int h, int hw, int hh,
     d[i] = di;
 }
 
+// 작업 칸(HIST) → 링 keep 칸(반 · 1/4 해상도)
+__global__ void k_keep(const Params* P, float* ring, int nh, float* ringq, int nq) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < nh) ring[(size_t)P->keep * nh + i] = ring[(size_t)HIST * nh + i];
+    if (i < nq) ringq[(size_t)P->keep * nq + i] = ringq[(size_t)HIST * nq + i];
+}
+
 inline unsigned nblk(int n) { return (unsigned)((n + TPB - 1) / TPB); }
 
 }  // namespace
 
+extern "C" void* pam_host_alloc(size_t bytes);
+extern "C" void pam_copy(void* dst, const void* src, size_t bytes, cudaStream_t st);
+
 struct PamStereo {
     int w, h, hw, hh, qw, qh, gw, gh, nh;
     cudaStream_t st;
-    cudaGraphExec_t g_refine = nullptr, g_observe = nullptr;
     Params* hp;
-    uint8_t* h_rgb;
-    float* h_d;
     Params* dp;
     uint8_t* rgb;
     float* d;
@@ -563,14 +570,54 @@ struct PamStereo {
 };
 
 static void enqueue_observe(PamStereo* c) {
-    cudaMemcpyAsync(c->dp, c->hp, sizeof(Params), cudaMemcpyHostToDevice, c->st);
-    cudaMemcpyAsync(c->rgb, c->h_rgb, (size_t)c->w * c->h * 3, cudaMemcpyHostToDevice, c->st);
+    pam_copy(c->dp, c->hp, sizeof(Params), c->st);
     // 현재 칸 위치는 인자 블록에 있으니 링 전체 포인터 + 칸 번호를 커널이 읽게 하면 그래프가 칸마다 같다
     // → 회색은 작업 칸(HIST 번째)에 쓰고, 끝에 링 칸으로 옮긴다
     float* gw = c->ring + (size_t)HIST * c->nh;
     float* gq = c->ringq + (size_t)HIST * c->qw * c->qh;
     k_gray_half<<<nblk(c->nh), TPB, 0, c->st>>>(c->rgb, c->w, c->hw, c->hh, gw);
     k_half<<<nblk(c->qw * c->qh), TPB, 0, c->st>>>(gw, c->hw, c->qw, c->qh, gq);
+}
+
+static void enqueue_keep(PamStereo* c) {
+    const int nq = c->qw * c->qh;
+    k_keep<<<nblk(c->nh > nq ? c->nh : nq), TPB, 0, c->st>>>(c->dp, c->ring, c->nh, c->ringq, nq);
+}
+
+// 보정 한 프레임(인자 · 회색 → 스테레오 → 고친 깊이 c->d → 링 기록)
+static void enqueue_refine(PamStereo* c) {
+    const int w = c->w, h = c->h, nh = c->nh, nq = c->qw * c->qh, nc = c->gw * c->gh;
+    enqueue_observe(c);
+    // 현재 사진(작업 칸)을 링의 cur 칸으로 보는 대신, 커널은 cur = HIST(작업 칸)를 쓴다: Params.cur 는 호스트가 HIST 로 둔다
+    k_prep<<<nblk(nh), TPB, 0, c->st>>>(c->dp, c->d, w, c->hw, c->hh, c->z0h, c->pm);
+    k_prep_q<<<nblk(nq), TPB, 0, c->st>>>(c->dp, c->z0h, c->hw, c->qw, c->qh, c->z0q, c->pq);
+    k_search<<<nblk(nh), TPB, 0, c->st>>>(c->dp, c->ring, 0, c->z0h, c->pm, c->hw, c->hh, 2.0f, 0.85f, 0.05f, c->rz, c->rok);
+    k_search<<<nblk(nq), TPB, 0, c->st>>>(c->dp, c->ringq, 1, c->z0q, c->pq, c->qw, c->qh, 0.5f, 0.85f, 0.05f, c->rqz, c->rqok);
+    cudaMemsetAsync(c->n_ok, 0, 4, c->st);
+    k_merge<<<nblk(nh), TPB, 0, c->st>>>(c->z0h, c->z0q, c->rqz, c->rqok, c->hw, c->hh, c->qw, c->qh, c->rz, c->rok, c->keys, c->n_ok);
+    cub::DeviceRadixSort::SortKeys(c->tmp, c->tmp_n, c->keys, c->keys_s, nh, 0, 32, c->st);
+    k_cells<<<nc, 256, 0, c->st>>>(c->z0h, c->rz, c->rok, c->hw, c->hh, c->gw, c->sc, c->samp_z, c->samp_r, c->samp_n);
+    k_fill_cells<<<1, 1024, 0, c->st>>>(c->sc, c->gw, c->gh, c->keys_s, c->n_ok);
+    // 면 나누기 · 면 맞춤
+    k_uf_init<<<nblk(nh), TPB, 0, c->st>>>(c->z0h, nh, c->parent);
+    k_uf_hook<<<nblk(nh), TPB, 0, c->st>>>(c->z0h, c->hw, c->hh, c->parent);
+    k_uf_flat<<<nblk(nh), TPB, 0, c->st>>>(nh, c->parent);
+    cudaMemsetAsync(c->seg_n, 0, nh * 4, c->st);
+    cudaMemsetAsync(c->seg_lo, 0x7f, nh * 4, c->st);
+    cudaMemsetAsync(c->seg_hi, 0, nh * 4, c->st);
+    k_seg_keys<<<nblk(nh), TPB, 0, c->st>>>(c->parent, c->z0h, c->rz, c->rok, nh, c->skey, c->seg_n, c->seg_lo, c->seg_hi);
+    cub::DeviceRadixSort::SortKeys(c->tmp, c->tmp_n, c->skey, c->skey_s, nh, 0, 64, c->st);
+    k_seg_start<<<nblk(nh), TPB, 0, c->st>>>(c->skey_s, nh, c->seg_start);
+    k_seg_init<<<nblk(nh), TPB, 0, c->st>>>(c->skey_s, c->seg_n, c->seg_start, nh, c->seg_a, c->seg_b, c->seg_state);
+    for (int it = 0; it < 3; it++) {
+        cudaMemsetAsync(c->seg_acc, 0, (size_t)nh * 5 * 8, c->st);
+        k_seg_acc<<<nblk(nh), TPB, 0, c->st>>>(c->parent, c->z0h, c->rz, c->rok, nh, c->seg_a, c->seg_b, c->seg_state, c->seg_acc);
+        k_seg_solve<<<nblk(nh), TPB, 0, c->st>>>(nh, c->seg_lo, c->seg_hi, c->seg_acc, c->seg_a, c->seg_b, c->seg_state, it == 2);
+    }
+    k_rh<<<nblk(nh), TPB, 0, c->st>>>(c->z0h, c->hw, c->hh, c->gw, c->gh, c->samp_z, c->samp_r, c->samp_n, c->rh);
+    k_final<<<nblk(w * h), TPB, 0, c->st>>>(c->dp, c->d, w, h, c->hw, c->hh, c->gw, c->gh, c->rz, c->rok, c->rh, c->parent, c->seg_a, c->seg_b,
+                                           c->seg_state, c->sc, c->n_ok);
+    enqueue_keep(c);
 }
 
 extern "C" {
@@ -591,9 +638,8 @@ PamStereo* pam_stereo_create(int w, int h) {
         delete c;
         return nullptr;
     }
-    cudaHostAlloc(&c->hp, sizeof(Params), cudaHostAllocDefault);
-    cudaHostAlloc(&c->h_rgb, (size_t)w * h * 3, cudaHostAllocDefault);
-    cudaHostAlloc(&c->h_d, (size_t)w * h * 4, cudaHostAllocDefault);
+    c->hp = (Params*)pam_host_alloc(sizeof(Params));
+    if (!c->hp) return nullptr;
     memset(c->hp, 0, sizeof(Params));
     cudaMalloc(&c->dp, sizeof(Params));
     cudaMalloc(&c->rgb, (size_t)w * h * 3);
@@ -636,76 +682,20 @@ PamStereo* pam_stereo_create(int w, int h) {
     cudaMemsetAsync(c->ring, 0, (size_t)(HIST + 1) * nh * 4, c->st);
     cudaMemsetAsync(c->ringq, 0, (size_t)(HIST + 1) * nq * 4, c->st);
     if (cudaStreamSynchronize(c->st) != cudaSuccess) return nullptr;
-    // 그래프 1: 기록만(회색 → 작업 칸)
-    cudaGraph_t g;
-    cudaStreamBeginCapture(c->st, cudaStreamCaptureModeThreadLocal);
-    enqueue_observe(c);
-    cudaStreamEndCapture(c->st, &g);
-    cudaGraphInstantiate(&c->g_observe, g, 0);
-    cudaGraphDestroy(g);
-    // 그래프 2: 보정 한 프레임
-    cudaStreamBeginCapture(c->st, cudaStreamCaptureModeThreadLocal);
-    enqueue_observe(c);
-    cudaMemcpyAsync(c->d, c->h_d, (size_t)w * h * 4, cudaMemcpyHostToDevice, c->st);
-    // 현재 사진(작업 칸)을 링의 cur 칸으로 보는 대신, 커널은 cur = HIST(작업 칸)를 쓴다: Params.cur 는 호스트가 HIST 로 둔다
-    k_prep<<<nblk(nh), TPB, 0, c->st>>>(c->dp, c->d, w, c->hw, c->hh, c->z0h, c->pm);
-    k_prep_q<<<nblk(nq), TPB, 0, c->st>>>(c->dp, c->z0h, c->hw, c->qw, c->qh, c->z0q, c->pq);
-    k_search<<<nblk(nh), TPB, 0, c->st>>>(c->dp, c->ring, 0, c->z0h, c->pm, c->hw, c->hh, 2.0f, 0.85f, 0.05f, c->rz, c->rok);
-    k_search<<<nblk(nq), TPB, 0, c->st>>>(c->dp, c->ringq, 1, c->z0q, c->pq, c->qw, c->qh, 0.5f, 0.85f, 0.05f, c->rqz, c->rqok);
-    cudaMemsetAsync(c->n_ok, 0, 4, c->st);
-    k_merge<<<nblk(nh), TPB, 0, c->st>>>(c->z0h, c->z0q, c->rqz, c->rqok, c->hw, c->hh, c->qw, c->qh, c->rz, c->rok, c->keys, c->n_ok);
-    cub::DeviceRadixSort::SortKeys(c->tmp, c->tmp_n, c->keys, c->keys_s, nh, 0, 32, c->st);
-    k_cells<<<nc, 256, 0, c->st>>>(c->z0h, c->rz, c->rok, c->hw, c->hh, c->gw, c->sc, c->samp_z, c->samp_r, c->samp_n);
-    k_fill_cells<<<1, 1024, 0, c->st>>>(c->sc, c->gw, c->gh, c->keys_s, c->n_ok);
-    // 면 나누기 · 면 맞춤
-    k_uf_init<<<nblk(nh), TPB, 0, c->st>>>(c->z0h, nh, c->parent);
-    k_uf_hook<<<nblk(nh), TPB, 0, c->st>>>(c->z0h, c->hw, c->hh, c->parent);
-    k_uf_flat<<<nblk(nh), TPB, 0, c->st>>>(nh, c->parent);
-    cudaMemsetAsync(c->seg_n, 0, nh * 4, c->st);
-    cudaMemsetAsync(c->seg_lo, 0x7f, nh * 4, c->st);
-    cudaMemsetAsync(c->seg_hi, 0, nh * 4, c->st);
-    k_seg_keys<<<nblk(nh), TPB, 0, c->st>>>(c->parent, c->z0h, c->rz, c->rok, nh, c->skey, c->seg_n, c->seg_lo, c->seg_hi);
-    cub::DeviceRadixSort::SortKeys(c->tmp, c->tmp_n, c->skey, c->skey_s, nh, 0, 64, c->st);
-    k_seg_start<<<nblk(nh), TPB, 0, c->st>>>(c->skey_s, nh, c->seg_start);
-    k_seg_init<<<nblk(nh), TPB, 0, c->st>>>(c->skey_s, c->seg_n, c->seg_start, nh, c->seg_a, c->seg_b, c->seg_state);
-    for (int it = 0; it < 3; it++) {
-        cudaMemsetAsync(c->seg_acc, 0, (size_t)nh * 5 * 8, c->st);
-        k_seg_acc<<<nblk(nh), TPB, 0, c->st>>>(c->parent, c->z0h, c->rz, c->rok, nh, c->seg_a, c->seg_b, c->seg_state, c->seg_acc);
-        k_seg_solve<<<nblk(nh), TPB, 0, c->st>>>(nh, c->seg_lo, c->seg_hi, c->seg_acc, c->seg_a, c->seg_b, c->seg_state, it == 2);
-    }
-    k_rh<<<nblk(nh), TPB, 0, c->st>>>(c->z0h, c->hw, c->hh, c->gw, c->gh, c->samp_z, c->samp_r, c->samp_n, c->rh);
-    k_final<<<nblk(w * h), TPB, 0, c->st>>>(c->dp, c->d, w, h, c->hw, c->hh, c->gw, c->gh, c->rz, c->rok, c->rh, c->parent, c->seg_a, c->seg_b,
-                                           c->seg_state, c->sc, c->n_ok);
-    cudaMemcpyAsync(c->h_d, c->d, (size_t)w * h * 4, cudaMemcpyDeviceToHost, c->st);
-    cudaStreamEndCapture(c->st, &g);
-    if (cudaGraphInstantiate(&c->g_refine, g, 0) != cudaSuccess) return nullptr;
-    cudaGraphDestroy(g);
     return c;
 }
 
-// 고정 호스트 버퍼: 호출 전 여기에 RGB(w × h × 3) · 모델 깊이(m, w × h)를 쓰고, refine 뒤 깊이를 읽는다
-uint8_t* pam_stereo_rgb(PamStereo* c) { return c->h_rgb; }
-float* pam_stereo_depth(PamStereo* c) { return c->h_d; }
+// 장치 버퍼: 호출 전 여기에 RGB(w × h × 3) · 모델 깊이(m, w × h)를 두고, refine 뒤 같은 깊이 버퍼에 고친 깊이가 있다
+uint8_t* pam_stereo_dev_rgb(PamStereo* c) { return c->rgb; }
+float* pam_stereo_dev_depth(PamStereo* c) { return c->d; }
 
-// 작업 칸 → 링 slot 칸(기록)
-static int keep(PamStereo* c, int slot) {
-    cudaMemcpyAsync(c->ring + (size_t)slot * c->nh, c->ring + (size_t)HIST * c->nh, (size_t)c->nh * 4, cudaMemcpyDeviceToDevice, c->st);
-    cudaMemcpyAsync(c->ringq + (size_t)slot * c->qw * c->qh, c->ringq + (size_t)HIST * c->qw * c->qh, (size_t)c->qw * c->qh * 4, cudaMemcpyDeviceToDevice,
-                    c->st);
-    return cudaStreamSynchronize(c->st) == cudaSuccess ? 0 : -1;
-}
-
-// 사진 하나를 링 slot 칸에 기록(깊이 없이)
-int pam_stereo_observe(PamStereo* c, int slot) {
-    if (cudaGraphLaunch(c->g_observe, c->st) != cudaSuccess) return -1;
-    return keep(c, slot);
-}
-
-// 보정: nb 개 이웃(링 칸 · 상대 자세 A|b 12 개씩), 카메라 r(9) p(3) f64, 내부 값 kh · kq · kf(4 개씩). 그 뒤 사진을 slot 칸에 기록
-int pam_stereo_refine(PamStereo* c, int slot, int nb, const int* slots, const float* rel, const double* r, const double* p, const float* kh,
-                      const float* kq, const float* kf) {
+// 다음 enqueue 의 인자: 기록할 링 칸 slot, nb 개 이웃(링 칸 · 상대 자세 A|b 12 개씩), 카메라 r(9) p(3) f64, 내부 값 kh · kq · kf(4 개씩).
+// 고정 호스트 블록에 쓰고, 그래프의 첫 노드가 올린다
+void pam_stereo_set(PamStereo* c, int slot, int nb, const int* slots, const float* rel, const double* r, const double* p, const float* kh,
+                    const float* kq, const float* kf) {
     Params* P = c->hp;
     P->cur = HIST;
+    P->keep = slot;
     P->nb = nb > NB ? NB : nb;
     for (int k = 0; k < P->nb; k++) {
         P->slot[k] = slots[k];
@@ -716,8 +706,19 @@ int pam_stereo_refine(PamStereo* c, int slot, int nb, const int* slots, const fl
     memcpy(P->kh, kh, 16);
     memcpy(P->kq, kq, 16);
     memcpy(P->kf, kf, 16);
-    if (cudaGraphLaunch(c->g_refine, c->st) != cudaSuccess) return -1;
-    return keep(c, slot);
+}
+
+// 스트림 st 에 올린다(그래프 잡기 안에서 부른다, chain.cu): refine = 1 이면 보정 + 기록, 0 이면 기록만
+void pam_stereo_enqueue(PamStereo* c, cudaStream_t st, int refine) {
+    const cudaStream_t own = c->st;
+    c->st = st;
+    if (refine) {
+        enqueue_refine(c);
+    } else {
+        enqueue_observe(c);
+        enqueue_keep(c);
+    }
+    c->st = own;
 }
 
 const char* pam_stereo_error() { return cudaGetErrorString(cudaGetLastError()); }
@@ -725,11 +726,7 @@ const char* pam_stereo_error() { return cudaGetErrorString(cudaGetLastError()); 
 void pam_stereo_destroy(PamStereo* c) {
     if (!c) return;
     cudaStreamSynchronize(c->st);
-    cudaGraphExecDestroy(c->g_refine);
-    cudaGraphExecDestroy(c->g_observe);
     cudaFreeHost(c->hp);
-    cudaFreeHost(c->h_rgb);
-    cudaFreeHost(c->h_d);
     void* ds[] = {c->dp, c->rgb, c->d, c->ring, c->ringq, c->z0h, c->pm, c->z0q, c->pq, c->rz, c->rqz, c->rok, c->rqok, c->keys, c->keys_s, c->n_ok,
                   c->sc, c->samp_z, c->samp_r, c->samp_n, c->parent, c->skey, c->skey_s, c->seg_n, c->seg_start, c->seg_lo, c->seg_hi, c->seg_state,
                   c->seg_a, c->seg_b, c->seg_acc, c->rh, c->tmp};

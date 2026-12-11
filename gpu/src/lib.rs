@@ -1,7 +1,7 @@
-//! PAM CUDA 커널(cuda/*.cu)의 Rust 쪽: MoGe-2 깊이 추론([`Moge`])과 다시점 스테레오 보정([`Stereo`]).
+//! PAM CUDA 커널(cuda/*.cu)의 Rust 쪽: 깊이 한 장([`Depth`] = MoGe-2 [`Moge`] → 책상 평면 맞춤 → 다시점 스테레오)과 시뮬 렌더러([`Raster`]).
 //!
-//! 지난 사진(회색 반 · 1/4 해상도)은 GPU 링 버퍼 [`HIST`] 칸에 머문다. 한 프레임은 CUDA 그래프 하나(인자 · RGB · 깊이 올리기 → 커널 → 깊이 내리기)를
-//! 재생하고, 올리고 내리는 버퍼는 고정(pinned) 메모리라 호스트 쪽 복사가 한 번뿐이다.
+//! 지난 사진(회색 반 · 1/4 해상도)은 GPU 링 버퍼 [`HIST`] 칸에 머문다. 단계마다 CUDA 그래프 하나를 한 스트림에 차례로 올리고 한 장에 한 번만 기다린다.
+//! 올리고 내리는 버퍼는 고정(pinned) 메모리라 호스트 쪽 복사가 한 번뿐이다.
 use std::ffi::{CStr, CString, c_char};
 
 pub mod onnx;
@@ -18,25 +18,29 @@ struct Raw {
 
 unsafe extern "C" {
     fn pam_stereo_create(w: i32, h: i32) -> *mut Raw;
-    fn pam_stereo_rgb(c: *mut Raw) -> *mut u8;
-    fn pam_stereo_depth(c: *mut Raw) -> *mut f32;
-    fn pam_stereo_observe(c: *mut Raw, slot: i32) -> i32;
-    fn pam_stereo_refine(c: *mut Raw, slot: i32, nb: i32, slots: *const i32, rel: *const f32, r: *const f64, p: *const f64, kh: *const f32, kq: *const f32, kf: *const f32) -> i32;
     fn pam_stereo_error() -> *const c_char;
     fn pam_stereo_destroy(c: *mut Raw);
     fn pam_moge_create(w: i32, h: i32, tokens: i32) -> *mut Raw;
     fn pam_moge_weight(m: *mut Raw, name: *const c_char, nd: i32, dims: *const i64, data: *const f32);
     fn pam_moge_ready(m: *mut Raw) -> i32;
     fn pam_moge_error(m: *mut Raw) -> *const c_char;
-    fn pam_moge_rgb(m: *mut Raw) -> *mut u8;
-    fn pam_moge_depth(m: *mut Raw) -> *mut f32;
-    fn pam_moge_run(m: *mut Raw) -> i32;
     fn pam_moge_destroy(m: *mut Raw);
+    fn pam_depth_create(w: i32, h: i32, m: *mut Raw, s: *mut Raw) -> *mut Raw;
+    fn pam_depth_rgb(c: *mut Raw) -> *mut u8;
+    fn pam_depth_model(c: *mut Raw) -> *mut f32;
+    fn pam_depth_out(c: *mut Raw) -> *mut u16;
+    fn pam_depth_run(
+        c: *mut Raw, mode: i32, r: *const f64, p: *const f64, k: *const f64, desk_z: f64, slot: i32, nb: i32, slots: *const i32, rel: *const f32, kh: *const f32,
+        kq: *const f32, kf: *const f32,
+    ) -> i32;
+    fn pam_depth_observe(c: *mut Raw, slot: i32) -> i32;
+    fn pam_depth_error() -> *const c_char;
+    fn pam_depth_destroy(c: *mut Raw);
 }
 
 fn err(what: &str) -> String {
     let e = unsafe { CStr::from_ptr(pam_stereo_error()) };
-    format!("CUDA 스테레오 {what}: {}", e.to_string_lossy())
+    format!("CUDA {what}: {}", e.to_string_lossy())
 }
 
 /// 이웃 하나: 링 칸 번호 + 상대 자세(이웃 카메라 좌표 = A x + b, A 행 우선 9 개 · b 3 개)
@@ -45,33 +49,64 @@ pub struct Neighbor {
     pub rel: [f32; 12],
 }
 
-/// 현재 카메라 · 내부 값
-pub struct Frame<'a> {
-    /// 세계 ← 카메라 회전(행 우선) · 위치
-    pub r: [f64; 9],
-    pub p: [f64; 3],
-    /// (f, fy, cx, cy): 반 · 1/4 · 원 해상도
+/// 다시점 보정 한 장: 이 사진을 기록할 링 칸, 이웃들, 내부 값 (f, fy, cx, cy) 반 · 1/4 · 원 해상도
+pub struct Mvs<'a> {
+    pub slot: usize,
+    pub nb: &'a [Neighbor],
     pub kh: [f32; 4],
     pub kq: [f32; 4],
     pub kf: [f32; 4],
-    pub nb: &'a [Neighbor],
 }
 
-pub struct Stereo {
+/// 책상 평면 맞춤 방식
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Align {
+    /// 모델 깊이 그대로
+    Raw = 0,
+    /// 배율 하나: 평면 깊이 / 모델 깊이 가 촘촘히 모인 가장 작은 구간의 중앙값
+    Scale = 1,
+    /// 배율 + 이동(깊이 공간, 평면 화소로 반복 최소제곱)
+    Affine = 2,
+    /// 배율 + 이동(역깊이 공간)
+    AffineInv = 3,
+}
+
+/// 깊이 한 장을 GPU 안에서 끝까지(gpu/cuda/chain.cu): (MoGe-2 | 올린 모델 깊이) → 책상 평면 맞춤 → (다시점 스테레오) → mm.
+/// 단계 사이 깊이는 장치에 머물고, 한 장에 한 번만 기다린다
+pub struct Depth {
     raw: *mut Raw,
     w: usize,
     h: usize,
+    moge: Option<Moge>,
+    stereo: *mut Raw,
 }
 
-unsafe impl Send for Stereo {}
+unsafe impl Send for Depth {}
 
-impl Stereo {
-    pub fn new(w: usize, h: usize) -> Result<Stereo, String> {
-        let raw = unsafe { pam_stereo_create(w as i32, h as i32) };
-        if raw.is_null() {
-            return Err(err("시작 실패"));
+impl Depth {
+    /// moge 가 없으면 모델 깊이를 [`Depth::run`] 에 넘긴다. mvs = 다시점 보정(지난 사진 링 [`HIST`] 칸)
+    pub fn new(w: usize, h: usize, moge: Option<Moge>, mvs: bool) -> Result<Depth, String> {
+        if moge.as_ref().is_some_and(|m| m.size() != (w, h)) {
+            return Err("MoGe 크기가 다름".into());
         }
-        Ok(Stereo { raw, w, h })
+        let stereo = if mvs { unsafe { pam_stereo_create(w as i32, h as i32) } } else { std::ptr::null_mut() };
+        if mvs && stereo.is_null() {
+            return Err(err("스테레오 시작 실패"));
+        }
+        let mr = moge.as_ref().map_or(std::ptr::null_mut(), |m| m.raw);
+        let raw = unsafe { pam_depth_create(w as i32, h as i32, mr, stereo) };
+        if raw.is_null() {
+            if !stereo.is_null() {
+                unsafe { pam_stereo_destroy(stereo) };
+            }
+            return Err(Self::fail("시작 실패"));
+        }
+        Ok(Depth { raw, w, h, moge, stereo })
+    }
+
+    fn fail(what: &str) -> String {
+        let e = unsafe { CStr::from_ptr(pam_depth_error()) };
+        format!("CUDA 깊이 {what}: {}", e.to_string_lossy())
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -79,42 +114,52 @@ impl Stereo {
     }
 
     fn put_rgb(&mut self, rgb: &[u8]) {
-        let dst = unsafe { std::slice::from_raw_parts_mut(pam_stereo_rgb(self.raw), self.w * self.h * 3) };
-        dst.copy_from_slice(&rgb[..self.w * self.h * 3]);
+        let n = self.w * self.h * 3;
+        unsafe { std::slice::from_raw_parts_mut(pam_depth_rgb(self.raw), n) }.copy_from_slice(&rgb[..n]);
     }
 
-    /// 사진을 링 slot 칸에 기록(깊이 없이)
-    pub fn observe(&mut self, rgb: &[u8], slot: usize) -> Result<(), String> {
-        self.put_rgb(rgb);
-        if unsafe { pam_stereo_observe(self.raw, slot as i32) } != 0 {
-            return Err(err("기록 실패"));
-        }
-        Ok(())
-    }
-
-    /// 깊이 d(m, w × h)를 이웃들과 스테레오로 고치고, 사진을 링 slot 칸에 기록
-    pub fn refine(&mut self, d: &mut [f32], rgb: &[u8], slot: usize, fr: &Frame) -> Result<(), String> {
+    /// 사진 한 장 → 깊이(mm, 0 = 없음). model = MoGe 가 없을 때 모델 미터 깊이(w × h).
+    /// cam = 세계 ← 카메라 회전(행 우선) · 위치, k = (f, fy, cx, cy). mvs 는 다시점 보정이 켜졌을 때만
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(&mut self, rgb: &[u8], model: Option<&[f32]>, align: Align, cam_r: &[f64; 9], cam_p: &[f64; 3], k: &[f64; 4], desk_z: f64, mvs: Option<&Mvs>) -> Result<Vec<u16>, String> {
         let n = self.w * self.h;
         self.put_rgb(rgb);
-        let hd = unsafe { std::slice::from_raw_parts_mut(pam_stereo_depth(self.raw), n) };
-        hd.copy_from_slice(&d[..n]);
-        let nb = fr.nb.len().min(NB);
-        let slots: Vec<i32> = fr.nb[..nb].iter().map(|x| x.slot as i32).collect();
-        let rel: Vec<f32> = fr.nb[..nb].iter().flat_map(|x| x.rel).collect();
+        if self.moge.is_none() {
+            let m = model.ok_or("모델 깊이가 없음")?;
+            unsafe { std::slice::from_raw_parts_mut(pam_depth_model(self.raw), n) }.copy_from_slice(&m[..n]);
+        }
+        let (slot, nb) = mvs.map_or((0, 0), |v| (v.slot, v.nb.len().min(NB)));
+        let slots: Vec<i32> = mvs.map_or(vec![], |v| v.nb[..nb].iter().map(|x| x.slot as i32).collect());
+        let rel: Vec<f32> = mvs.map_or(vec![], |v| v.nb[..nb].iter().flat_map(|x| x.rel).collect());
+        let z4 = [0f32; 4];
+        let (kh, kq, kf) = mvs.map_or((z4, z4, z4), |v| (v.kh, v.kq, v.kf));
         let rc = unsafe {
-            pam_stereo_refine(self.raw, slot as i32, nb as i32, slots.as_ptr(), rel.as_ptr(), fr.r.as_ptr(), fr.p.as_ptr(), fr.kh.as_ptr(), fr.kq.as_ptr(), fr.kf.as_ptr())
+            pam_depth_run(self.raw, align as i32, cam_r.as_ptr(), cam_p.as_ptr(), k.as_ptr(), desk_z, slot as i32, nb as i32, slots.as_ptr(), rel.as_ptr(), kh.as_ptr(), kq.as_ptr(), kf.as_ptr())
         };
         if rc != 0 {
-            return Err(err("보정 실패"));
+            return Err(Self::fail("실행 실패"));
         }
-        d[..n].copy_from_slice(hd);
+        Ok(unsafe { std::slice::from_raw_parts(pam_depth_out(self.raw), n) }.to_vec())
+    }
+
+    /// 깊이 없이 사진만 다시점 링 slot 칸에 기록(다음 사진의 이웃이 된다)
+    pub fn observe(&mut self, rgb: &[u8], slot: usize) -> Result<(), String> {
+        self.put_rgb(rgb);
+        if unsafe { pam_depth_observe(self.raw, slot as i32) } != 0 {
+            return Err(Self::fail("기록 실패"));
+        }
         Ok(())
     }
 }
 
-impl Drop for Stereo {
+impl Drop for Depth {
     fn drop(&mut self) {
-        unsafe { pam_stereo_destroy(self.raw) }
+        unsafe {
+            pam_depth_destroy(self.raw);
+            if !self.stereo.is_null() {
+                pam_stereo_destroy(self.stereo);
+            }
+        }
     }
 }
 
@@ -176,16 +221,6 @@ impl Moge {
     pub fn size(&self) -> (usize, usize) {
         (self.w, self.h)
     }
-
-    /// RGB(w × h × 3) → 모델 미터 깊이(w × h)
-    pub fn run(&mut self, rgb: &[u8]) -> Result<Vec<f32>, String> {
-        let n = self.w * self.h;
-        unsafe { std::slice::from_raw_parts_mut(pam_moge_rgb(self.raw), n * 3) }.copy_from_slice(&rgb[..n * 3]);
-        if unsafe { pam_moge_run(self.raw) } != 0 {
-            return Err(err("MoGe 실행 실패"));
-        }
-        Ok(unsafe { std::slice::from_raw_parts(pam_moge_depth(self.raw), n) }.to_vec())
-    }
 }
 
 impl Drop for Moge {
@@ -228,6 +263,8 @@ pub struct Raster {
 }
 
 unsafe impl Send for Raster {}
+// 장치 상태를 바꾸는 메서드는 모두 &mut self 라 & 로 나눠 가져도 안전하다
+unsafe impl Sync for Raster {}
 
 impl Raster {
     pub fn new(w: usize, h: usize, tris: &[Tri], tex: &[Texture]) -> Result<Raster, String> {
