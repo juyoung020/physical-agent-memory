@@ -104,7 +104,7 @@ agent::world::set_exec_hook(Box::new(|| serde_json::Value::Null));
 cargo build --release -p pam-agent
 pam-agent ask --mem ~/pam/memory_store/desk "지우개 어디 있어?"
 pam-agent chat --mem ~/pam/memory_store/desk --mode cascade
-pam-agent serve --mem <기억 폴더> --bind 100.127.251.5 --port 8096   # 기억 사본으로 뷰어 + 채팅 패널
+pam-agent serve --mem <기억 폴더> --bind <tailscale-ip> --port 8096   # 기억 사본으로 뷰어 + 채팅 패널
 pam-agent eval --modes local,cascade,haiku,sonnet --judge claude-sonnet-5-5
 pam-agent embed-cache                      # GPU 한 번(약 2 GB): 이름들의 PE-Core 글 벡터 → data/agent_eval/text_emb.bin
 ```

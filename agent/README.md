@@ -106,7 +106,7 @@ for questions, and the referenced objects outlined in the 3D view (the viewer's 
 cargo build --release -p pam-agent
 pam-agent ask --mem ~/pam/memory_store/desk "지우개 어디 있어?"
 pam-agent chat --mem ~/pam/memory_store/desk --mode cascade
-pam-agent serve --mem <memory dir> --bind 100.127.251.5 --port 8096   # viewer + chat panel on a copy of a memory
+pam-agent serve --mem <memory dir> --bind <tailscale-ip> --port 8096   # viewer + chat panel on a copy of a memory
 pam-agent eval --modes local,cascade,haiku,sonnet --judge claude-sonnet-5-5
 pam-agent embed-cache                      # GPU once (~2 GB): PE-Core text vectors for names → data/agent_eval/text_emb.bin
 ```
