@@ -7,10 +7,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "rsdriver")]
-pub mod rsdriver;
-#[cfg(feature = "rsdriver")]
-pub use self::rsdriver::RsDriverSource;
 
 /// 장면 입력의 공통 모양
 pub trait FrameSource: Send {
@@ -19,6 +15,18 @@ pub trait FrameSource: Send {
     /// 장면 읽기에 쓴 시간(ms, 마지막 next 의 카메라 대기·파일 읽기·정렬)
     fn last_read_ms(&self) -> f64;
     fn describe(&self) -> String;
+    /// 장치 파일 기술자(카메라): 처리 루프 epoll 에 건다. 비었으면 파일 입력(풀에서 미리 풂)
+    fn fds(&self) -> Vec<i32> {
+        vec![]
+    }
+    /// 기다리지 않는 다음 장면(카메라): Ok(None) = 아직(장치 알림을 기다림). 기본은 next 그대로
+    fn try_next(&mut self) -> Result<Option<Option<Frame>>, String> {
+        self.next().map(Some)
+    }
+    /// 찍은 속도 재생(--rate R > 0): 잠들지 않게 하고 (배속, 재생 시계)를 돌려줌 — 부르는 쪽(처리 루프)이 장면을 제때까지 둠
+    fn caller_paces(&mut self) -> Option<(f64, Arc<std::sync::OnceLock<(f64, Instant)>>)> {
+        None
+    }
 }
 
 /// 카메라 광학 축(x 오른쪽, y 아래, z 앞) → 몸체 축(x 앞, y 왼쪽, z 위). RTAB-Map CameraModel::opticalRotation
@@ -86,7 +94,54 @@ pub struct TumSource {
     depth_per_m: f32,
     read_ms: f64,
     start: Option<(f64, Instant)>,
+    /// 재생 시계(첫 장면 시각, 그때 벽시계): IMU 재생 스레드가 같은 시계로 표본을 넣음
+    clock: Arc<std::sync::OnceLock<(f64, Instant)>>,
+    /// 찍은 속도 재생을 부르는 쪽이 맞춤(밀린 장면 버리기만 여기서, 잠들지 않음)
+    no_sleep: bool,
     id: i64,
+    /// 끊김 시험: 이 구간(장면 시각)의 장면은 내지 않음
+    pub drop: Vec<(f64, f64)>,
+    pub n_drop: Arc<AtomicUsize>,
+    /// 흐림 시험: 노출(초) 동안 각속도만큼 번진 영상(각속도 = 장면 시각 → 카메라 광학 축 rad/s)
+    pub blur: Option<(f64, Box<dyn Fn(f64) -> Option<[f32; 4]> + Send>)>,
+    pub n_blur: Arc<AtomicUsize>,
+    /// 위치 추적 영상(rsd_rec --ir --raw 녹화): (시각, 왼쪽 적외선, 정렬 전 깊이) · 그 카메라
+    ir: Vec<(f64, String, String)>,
+    ir_cam: Option<Camera>,
+}
+
+/// 흐림 시험: 화면 중심 점이 노출 동안 움직이는 선(각속도 ω(광학 축) × 초점 거리 × 노출) 위 화소를 고르게 평균(RGB)
+pub fn motion_blur(rgb: &[u8], w: usize, h: usize, fx: f64, fy: f64, w_cam: [f32; 4], exp: f64) -> Option<Vec<u8>> {
+    // 광학 축 회전: y 축 회전 → 화면 가로, x 축 회전 → 세로
+    let (vx, vy) = (-(w_cam[1] as f64) * fx * exp, (w_cam[0] as f64) * fy * exp);
+    let len = (vx * vx + vy * vy).sqrt();
+    if len < 1.0 {
+        return None;
+    }
+    let n = len.ceil() as usize + 1;
+    let taps: Vec<(isize, isize)> = (0..n).map(|k| {
+        let s = k as f64 / (n - 1) as f64 - 0.5;
+        ((s * vx).round() as isize, (s * vy).round() as isize)
+    }).collect();
+    let mut out = vec![0u8; rgb.len()];
+    let (wi, hi) = (w as isize, h as isize);
+    out.chunks_exact_mut(w * 3).enumerate().for_each(|(y, row)| {
+        for x in 0..w {
+            let mut acc = [0u32; 3];
+            for &(dx, dy) in &taps {
+                let xx = (x as isize + dx).clamp(0, wi - 1) as usize;
+                let yy = (y as isize + dy).clamp(0, hi - 1) as usize;
+                let p = &rgb[(yy * w + xx) * 3..];
+                acc[0] += p[0] as u32;
+                acc[1] += p[1] as u32;
+                acc[2] += p[2] as u32;
+            }
+            for c in 0..3 {
+                row[x * 3 + c] = ((acc[c] + n as u32 / 2) / n as u32) as u8;
+            }
+        }
+    });
+    Some(out)
 }
 
 impl TumSource {
@@ -113,7 +168,16 @@ impl TumSource {
         }
         // rsd_rec 녹화 폴더: calib.json 의 컬러 보정·깊이 배율
         let mut depth_per_m = 5000.0f32;
+        let (mut ir, mut ir_cam) = (Vec::new(), None);
         if let Ok(j) = std::fs::read_to_string(format!("{dir}/calib.json")) {
+            // 적외선 왼쪽(mav0/cam0, ir_times.txt 의 ns 이름) · 정렬 전 깊이(depth_raw.txt) 가 함께 녹화돼 있으면 위치 추적은 그것으로
+            if let (Ok(ns), Ok(raw)) = (std::fs::read_to_string(format!("{dir}/ir_times.txt")), read_list(&format!("{dir}/depth_raw.txt"))) {
+                let ns: Vec<&str> = ns.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                if let (true, Some(c)) = (ns.len() == raw.len() && !raw.is_empty(), ir_calib(&j)) {
+                    ir = ns.iter().zip(raw).map(|(n, (t, p))| (t, format!("mav0/cam0/data/{n}.png"), p)).collect();
+                    ir_cam = Some(c);
+                }
+            }
             let num = |key: &str, from: usize| -> Option<f64> {
                 let i = j[from..].find(&format!("\"{key}\":"))? + from + key.len() + 3;
                 j[i..].trim_start().split(|c: char| c == ',' || c == '}' || c.is_whitespace()).next()?.parse().ok()
@@ -127,7 +191,15 @@ impl TumSource {
                 }
             }
         }
-        Ok(TumSource { dir: dir.to_string(), rate, rgb, depth, i: 0, skipped: Arc::new(AtomicUsize::new(0)), k, depth_per_m, read_ms: 0.0, start: None, id: 0 })
+        Ok(TumSource { dir: dir.to_string(), rate, rgb, depth, i: 0, skipped: Arc::new(AtomicUsize::new(0)), k, depth_per_m, read_ms: 0.0, start: None, clock: Default::default(), no_sleep: false, id: 0, drop: Vec::new(), n_drop: Default::default(), blur: None, n_blur: Default::default(), ir, ir_cam })
+    }
+    /// 재생 시계(첫 장면을 낼 때 정해짐)
+    pub fn clock(&self) -> Arc<std::sync::OnceLock<(f64, Instant)>> {
+        self.clock.clone()
+    }
+    /// 첫 장면 시각
+    pub fn t_first(&self) -> f64 {
+        self.rgb[0].0
     }
     pub fn len(&self) -> usize {
         self.rgb.len()
@@ -139,21 +211,74 @@ impl TumSource {
 
     /// 시각 t 에 가장 가까운 깊이(memmap tum.rs kinect_depth 와 같은 짝)
     fn pair(&self, t: f64) -> usize {
-        let d = &self.depth;
-        let mut j = d.partition_point(|x| x.0 < t);
-        if j >= d.len() {
-            j = d.len() - 1;
-        } else if j > 0 && (d[j].0 - t).abs() >= (t - d[j - 1].0).abs() {
-            j -= 1;
+        nearest(&self.depth, t, |x| x.0)
+    }
+
+    /// 시각 t 의 위치 추적 영상(적외선 녹화가 아니면 None)
+    fn track(&self, t: f64) -> Result<Option<crate::Track>, String> {
+        let Some(cam) = &self.ir_cam else { return Ok(None) };
+        let (_, ip, dp) = &self.ir[nearest(&self.ir, t, |x| x.0)];
+        let (gp, dp2) = (format!("{}/{ip}", self.dir), format!("{}/{dp}", self.dir));
+        let (gi, di) = rayon::join(|| read_png(&gp), || read_png(&dp2));
+        match (gi?, di?) {
+            (image::DynamicImage::ImageLuma8(g), image::DynamicImage::ImageLuma16(d)) if g.width() == cam.width && d.width() == cam.width => {
+                Ok(Some(crate::Track { gray: g.into_raw(), depth_mm: depth_to_mm(&d.into_raw(), self.depth_per_m), cam: cam.clone() }))
+            }
+            _ => Err(format!("적외선 장면 읽기 실패: {ip}")),
         }
-        j
     }
 }
 
+/// 시각 순 목록에서 t 에 가장 가까운 칸
+fn nearest<T>(d: &[T], t: f64, at: impl Fn(&T) -> f64) -> usize {
+    let mut j = d.partition_point(|x| at(x) < t);
+    if j >= d.len() {
+        j = d.len() - 1;
+    } else if j > 0 && (at(&d[j]) - t).abs() >= (t - at(&d[j - 1])).abs() {
+        j -= 1;
+    }
+    j
+}
+
+/// calib.json 의 깊이(= 왼쪽 적외선) 내부값과 depth_to_color 로 위치 추적 카메라
+fn ir_calib(j: &str) -> Option<Camera> {
+    let arr = |key: &str| -> Option<Vec<f64>> {
+        let i = j.find(&format!("\"{key}\""))?;
+        let a = j[i..].find('[')? + i + 1;
+        let b = j[a..].find(']')? + a;
+        j[a..b].split(',').map(|v| v.trim().parse().ok()).collect()
+    };
+    let num = |key: &str, from: usize| -> Option<f64> {
+        let i = j[from..].find(&format!("\"{key}\":"))? + from + key.len() + 3;
+        j[i..].trim_start().split(|c: char| c == ',' || c == '}' || c.is_whitespace()).next()?.parse().ok()
+    };
+    let d0 = j.find("\"depth_intrinsics\"")?;
+    let (r, t) = (arr("rotation_col_major")?, arr("translation_m")?);
+    if r.len() != 9 || t.len() != 3 {
+        return None;
+    }
+    Some(Camera {
+        fx: num("fx", d0)?,
+        fy: num("fy", d0)?,
+        cx: num("ppx", d0)?,
+        cy: num("ppy", d0)?,
+        width: num("width", d0)? as u32,
+        height: num("height", d0)? as u32,
+        local: crate::ir_local(&r.try_into().ok()?, &t.try_into().ok()?),
+        oriented: false,
+    })
+}
+
 impl FrameSource for TumSource {
+    fn caller_paces(&mut self) -> Option<(f64, Arc<std::sync::OnceLock<(f64, Instant)>>)> {
+        (self.rate > 0.0).then(|| {
+            self.no_sleep = true;
+            (self.rate, self.clock.clone())
+        })
+    }
     fn describe(&self) -> String {
         let r = if self.rate > 0.0 { format!("{:.6}배", self.rate) } else { "최대".into() };
-        format!("TUM {} ({} 장, 속도 {r})", self.dir, self.rgb.len())
+        format!("TUM {} ({} 장, 속도 {r}{})", self.dir, self.rgb.len(), if self.ir_cam.is_some() { ", 위치 추적 = 왼쪽 적외선 + 정렬 전 깊이" } else { "" })
     }
     fn last_read_ms(&self) -> f64 {
         self.read_ms
@@ -162,9 +287,16 @@ impl FrameSource for TumSource {
         while self.i < self.rgb.len() {
             let (t, rel) = self.rgb[self.i].clone();
             self.i += 1;
+            if self.drop.iter().any(|&(a, b)| t >= a && t < b) {
+                self.n_drop.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             if self.rate > 0.0 {
                 match self.start {
-                    None => self.start = Some((t, Instant::now())),
+                    None => {
+                        self.start = Some((t, Instant::now()));
+                        let _ = self.clock.set((t, Instant::now()));
+                    }
                     Some((t0, w0)) => {
                         let ahead = (t - t0) / self.rate - w0.elapsed().as_secs_f64();
                         if ahead < -0.1 {
@@ -172,7 +304,7 @@ impl FrameSource for TumSource {
                             self.skipped.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
-                        if ahead > 0.0 {
+                        if ahead > 0.0 && !self.no_sleep {
                             std::thread::sleep(Duration::from_secs_f64(ahead));
                         }
                     }
@@ -181,19 +313,21 @@ impl FrameSource for TumSource {
             let c0 = Instant::now();
             let j = self.pair(t);
             let (cp, dp) = (format!("{}/{}", self.dir, rel), format!("{}/{}", self.dir, self.depth[j].1));
-            // 컬러와 깊이 PNG 를 나란히 푼다
-            let (ci, di) = std::thread::scope(|s| {
-                let h = s.spawn(|| read_png(&dp));
-                let c = read_png(&cp);
-                (c, h.join().unwrap())
-            });
+            // 컬러와 깊이 PNG 를 나란히 푼다(작업 풀)
+            let (ci, di) = rayon::join(|| read_png(&cp), || read_png(&dp));
             let (ci, di) = (ci?, di?);
             let (w, h) = (ci.width(), ci.height());
             // 푼 RGB 그대로 둔다(스트림·memmap 이 RGB 를 씀). 회색조는 채널 차례만 맞춰 imread(BGR) + cvtColor 와 같은 값
-            let color = match ci {
+            let mut color = match ci {
                 image::DynamicImage::ImageRgb8(b) => b.into_raw(),
                 o => o.to_rgb8().into_raw(),
             };
+            if let Some((exp, gyro)) = &self.blur {
+                if let Some(b) = gyro(t).and_then(|wc| motion_blur(&color, w as usize, h as usize, self.k[0], self.k[1], wc, *exp)) {
+                    color = b;
+                    self.n_blur.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             let depth_raw = match di {
                 image::DynamicImage::ImageLuma16(b) if b.width() == w && b.height() == h => b.into_raw(),
                 _ => return Err(format!("장면 읽기 실패: {rel}")),
@@ -212,7 +346,8 @@ impl FrameSource for TumSource {
                 depth_mm,
                 depth_raw,
                 depth_per_m: self.depth_per_m,
-                cam: Camera { fx: k[0], fy: k[1], cx: k[2], cy: k[3], width: w, height: h, local: optical_rotation() },
+                cam: Camera { fx: k[0], fy: k[1], cx: k[2], cy: k[3], width: w, height: h, local: optical_rotation(), oriented: false },
+                track: self.track(t)?,
             };
             self.read_ms = c0.elapsed().as_secs_f64() * 1e3;
             return Ok(Some(f));
@@ -369,30 +504,5 @@ mod tests {
         }
         assert_eq!(off, r.len());
         common::info!("같은 장면 {n} 개, 읽기 평균 {:.2} ms", ms / n as f64);
-    }
-}
-
-/// PAM: 부른 쪽이 장면을 채널로 넣는 입력(손목 C270 + DA3 미터 깊이). 채널이 닫히면 끝
-pub struct ChannelSource {
-    rx: std::sync::mpsc::Receiver<Frame>,
-    last_ms: f64,
-}
-impl ChannelSource {
-    pub fn new(rx: std::sync::mpsc::Receiver<Frame>) -> ChannelSource {
-        ChannelSource { rx, last_ms: 0.0 }
-    }
-}
-impl FrameSource for ChannelSource {
-    fn next(&mut self) -> Result<Option<Frame>, String> {
-        let t0 = std::time::Instant::now();
-        let f = self.rx.recv().ok();
-        self.last_ms = t0.elapsed().as_secs_f64() * 1e3;
-        Ok(f)
-    }
-    fn last_read_ms(&self) -> f64 {
-        self.last_ms
-    }
-    fn describe(&self) -> String {
-        "PAM 채널(C270 + DA3 미터 깊이)".into()
     }
 }

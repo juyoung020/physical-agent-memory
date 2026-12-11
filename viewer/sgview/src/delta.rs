@@ -9,6 +9,11 @@
 //!   5 MAP   u16 n + 판 글자, u32 w, h, u8 full, u32 k + k × (u32 x0, y0, tw, th + tw·th 바이트)(PGM 줄 차례, 바뀐 32 칸 조각만)
 //!   6 OCT   f64 run, u8 reset, u32 n + n × (u8 l, i32 x, y, z, u32 점 수, u32 판)(점이 늘어난 노드만; reset 이면 전부)
 //!   7 POSE  pose.json 바이트
+//!   8 SUB   f64 run, u8 reset, u32 n × (u32 id, u32 점 판, u32 점 수, f32 × 12 자세(r 행 차례 + p)), u32 m × u32 없어진 id
+//!           (청크 점 지도: 자세가 바뀌었거나 점이 는 청크만 — 루프 클로저는 자세만 오고 점은 그대로)
+//!   9 PTS   u32 k × (u32 id, u32 점 판, u32 길이 + 청크 점 파일 바이트(u32 n + n × i16 xyz + n × u8 rgb)): 칸 8 로 알린 청크 중
+//!           이 페이지가 아직 그 판의 점을 못 받은 것, 한 번도 못 받은 청크 먼저(새 청크부터) · 받은 청크의 새 판은 그 뒤. 한 덩어리에 PTS_BUDGET 바이트까지, 페이지 쪽 보낼 바이트가 쌓여 있으면
+//!           줄여서(느린 링크에서 밀린 바이트가 끝없이 늘지 않게) — 남은 것은 다음 덩어리로. 점은 페이지마다 파일 요청 없이 이 연결로만 간다
 //! 빈 덩어리(길이 0)는 살아 있음 알림.
 use crate::live::View;
 use serde_json::Value;
@@ -25,6 +30,16 @@ pub struct Parts {
     objs: Vec<(u32, u64, Vec<u8>)>,
     wall: f64,
     oct: Option<(u64, String, i64)>, // (run, octree.json 경로, 판)
+    sub: Option<(u64, String, Vec<SubChunk>)>, // 청크 점 지도(판, 점 파일 폴더, 청크 목록): 머리에서는 뺀다
+}
+
+/// 청크 하나: id, 점 판, 점 수, 자세(r 행 차례 9 + p 3)
+#[derive(Clone, PartialEq)]
+pub struct SubChunk {
+    id: u32,
+    ver: u32,
+    n: u32,
+    pose: [f32; 12],
 }
 
 /// 옥트리 노드 목록(octree.json 판마다 한 번 읽음)
@@ -44,8 +59,17 @@ pub struct Client {
     map_v: String,
     oct_run: Option<u64>,
     oct: HashMap<(i64, i64, i64, i64), i64>,
+    sub_run: Option<u64>,
+    sub: HashMap<u32, SubChunk>,
+    /// 청크마다 보낸 점 판
+    sub_pts: HashMap<u32, u32>,
+    /// 아직 못 보낸 청크 점이 있음(보낼 바이트가 줄면 다시 짬)
+    pub pts_pending: bool,
     pose_v: String,
 }
+
+/// 한 덩어리에 담는 청크 점 바이트 상한(Tailscale 중계 약 1 MB/s 에서 0.25 초 몫)
+pub const PTS_BUDGET: usize = 256 << 10;
 
 fn fnv(b: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -72,6 +96,7 @@ pub fn parts(cache: &Mutex<Option<Arc<Parts>>>, v: &View) -> Option<Arc<Parts>> 
     let mut head = Vec::new();
     let mut order = Vec::new();
     let mut objs = Vec::new();
+    let mut sub = None;
     for (k, x) in m {
         match k.as_str() {
             "objects" => {
@@ -83,6 +108,26 @@ pub fn parts(cache: &Mutex<Option<Arc<Parts>>>, v: &View) -> Option<Arc<Parts>> 
                 }
             }
             "wall" => {}
+            "scene_points" if x["submap"]["list"].is_array() => {
+                // 청크 목록은 칸 8 로 바뀐 것만(자세가 바뀐 청크 · 점이 는 청크), 머리에는 나머지만
+                let s = &x["submap"];
+                let list = s["list"].as_array().unwrap().iter().filter_map(|e| {
+                    let a = e.as_array()?;
+                    let g = |i: usize| a.get(i).and_then(|v| v.as_f64());
+                    let mut pose = [0f32; 12];
+                    for (i, q) in pose.iter_mut().enumerate() {
+                        *q = g(3 + i)? as f32;
+                    }
+                    Some(SubChunk { id: g(0)? as u32, ver: g(1)? as u32, n: g(2)? as u32, pose })
+                }).collect();
+                sub = Some((s["run"].as_u64().unwrap_or(0), s["dir"].as_str().unwrap_or("").to_string(), list));
+                let mut y = x.clone();
+                if let Some(o) = y["submap"].as_object_mut() {
+                    o.remove("list");
+                }
+                let b = serde_json::to_vec(&y).unwrap_or_default();
+                head.push((k.clone(), fnv(&b), b));
+            }
             _ => {
                 let b = if k == "graph" { serde_json::to_vec(&serde_json::json!({"edges": x["edges"]})) } else { serde_json::to_vec(x) }.unwrap_or_default();
                 head.push((k.clone(), fnv(&b), b));
@@ -92,7 +137,7 @@ pub fn parts(cache: &Mutex<Option<Arc<Parts>>>, v: &View) -> Option<Arc<Parts>> 
     let wall = doc["wall"].as_f64().unwrap_or(0.0);
     let o = &doc["scene_points"]["octree"];
     let oct = o["path"].as_str().map(|p| (o["run"].as_u64().unwrap_or(0), p.to_string(), o["ver"].as_i64().unwrap_or(0)));
-    let p = Arc::new(Parts { ver: v.ver.clone(), head, order, objs, wall, oct });
+    let p = Arc::new(Parts { ver: v.ver.clone(), head, order, objs, wall, oct, sub });
     *cache.lock().unwrap() = Some(p.clone());
     Some(p)
 }
@@ -158,6 +203,10 @@ pub struct Now<'a> {
     pub map_hist: &'a [(String, Arc<crate::Pgm>)],
     pub oct: Option<Arc<OctIdx>>,
     pub pose: Option<(String, Arc<Vec<u8>>)>,
+    /// 기억 폴더(청크 점 파일을 읽을 곳)
+    pub root: &'a std::path::Path,
+    /// 이번 덩어리에 담을 청크 점 바이트(0 = 담지 않음)
+    pub pts_budget: usize,
 }
 
 /// 위치만 담은 덩어리(바뀌었을 때): 판 · 지도 · 노드를 짜기 전에 먼저 보낸다(무거운 판이 위치를 늦추지 않게)
@@ -245,6 +294,40 @@ pub fn frame(c: &mut Client, now: &Now) -> Option<Vec<u8>> {
                 w.close(at);
                 c.traj = (id, n);
             }
+            if let Some((run, _, list)) = &p.sub {
+                let reset = c.sub_run != Some(*run);
+                if reset {
+                    c.sub.clear();
+                    c.sub_pts.clear();
+                }
+                let ch: Vec<&SubChunk> = list.iter().filter(|s| c.sub.get(&s.id) != Some(s)).collect();
+                let gone: Vec<u32> = c.sub.keys().filter(|id| !list.iter().any(|s| s.id == **id)).copied().collect();
+                if reset || !ch.is_empty() || !gone.is_empty() {
+                    let at = w.open(8);
+                    w.f64(*run as f64);
+                    w.u8(reset as u8);
+                    w.u32(ch.len() as u32);
+                    for s in &ch {
+                        w.u32(s.id);
+                        w.u32(s.ver);
+                        w.u32(s.n);
+                        for q in s.pose {
+                            w.0.extend_from_slice(&q.to_le_bytes());
+                        }
+                    }
+                    w.u32(gone.len() as u32);
+                    for id in &gone {
+                        w.u32(*id);
+                        c.sub.remove(id);
+                        c.sub_pts.remove(id);
+                    }
+                    w.close(at);
+                    for s in ch {
+                        c.sub.insert(s.id, s.clone());
+                    }
+                    c.sub_run = Some(*run);
+                }
+            }
         }
     }
     if let Some((ver, cur)) = &now.map {
@@ -297,6 +380,48 @@ pub fn frame(c: &mut Client, now: &Now) -> Option<Vec<u8>> {
             c.oct_run = Some(o.run);
         }
     }
+    // 청크 점: 이 페이지가 아는(칸 8) 청크 중 그 판의 점을 아직 못 받은 것(점이 다 지워져 0 개가 된 청크도, 앞 판을 받은 페이지에는 빈 판을 보냄).
+    // 한 번도 못 받은 청크 먼저(새 청크부터), 받은 청크의 새 판은 그 뒤:
+    // 쌓는 중인 마지막 청크는 장면마다 판이 바뀌어 새 청크부터만 고르면 늘 그 청크가 예산을 다 써 다른 청크가 밀렸다
+    c.pts_pending = false;
+    if let Some((_, p)) = &now.view {
+        if let Some((_, dir, list)) = &p.sub {
+            let mut want: Vec<&SubChunk> = list.iter().filter(|s| (s.n > 0 || c.sub_pts.contains_key(&s.id)) && c.sub.contains_key(&s.id) && c.sub_pts.get(&s.id) != Some(&s.ver)).collect();
+            want.sort_unstable_by_key(|s| (c.sub_pts.contains_key(&s.id), std::cmp::Reverse(s.id)));
+            if !want.is_empty() {
+                let mut sent = 0usize;
+                let mut at = None;
+                let mut k = 0u32;
+                for s in want {
+                    if sent >= now.pts_budget {
+                        c.pts_pending = true;
+                        break;
+                    }
+                    let Some(b) = crate::read_file(&now.root.join(dir).join(format!("c{}.bin", s.id))) else { continue };
+                    let n = b.get(..4).map_or(0, |h| u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize);
+                    if b.len() != 4 + 9 * n {
+                        continue; // 쓰는 중(다음 판에서)
+                    }
+                    if at.is_none() {
+                        let a = w.open(9);
+                        w.u32(0);
+                        at = Some(a);
+                    }
+                    w.u32(s.id);
+                    w.u32(s.ver);
+                    w.u32(b.len() as u32);
+                    w.0.extend_from_slice(&b);
+                    c.sub_pts.insert(s.id, s.ver);
+                    sent += b.len();
+                    k += 1;
+                }
+                if let Some(a) = at {
+                    w.0[a..a + 4].copy_from_slice(&k.to_le_bytes());
+                    w.close(a);
+                }
+            }
+        }
+    }
     if let Some((v, b)) = &now.pose {
         if *v != c.pose_v {
             let at = w.open(7);
@@ -326,14 +451,87 @@ mod tests {
         let mut c = Client::default();
         let v1 = mk(1, 0);
         let p1 = parts(&cache, &v1).unwrap();
-        let f1 = frame(&mut c, &Now { view: Some((v1.clone(), p1)), map: None, map_hist: &[], oct: None, pose: None }).unwrap();
+        let f1 = frame(&mut c, &Now { view: Some((v1.clone(), p1)), map: None, map_hist: &[], oct: None, pose: None, root: std::path::Path::new("."), pts_budget: 0 }).unwrap();
         let v2 = mk(2, 5);
         let p2 = parts(&cache, &v2).unwrap();
-        let f2 = frame(&mut c, &Now { view: Some((v2.clone(), p2.clone())), map: None, map_hist: &[], oct: None, pose: None }).unwrap();
+        let f2 = frame(&mut c, &Now { view: Some((v2.clone(), p2.clone())), map: None, map_hist: &[], oct: None, pose: None, root: std::path::Path::new("."), pts_budget: 0 }).unwrap();
         assert!(f2.len() < f1.len());
         // 물체 칸: 바뀐 것 하나만
         let s = String::from_utf8_lossy(&f2);
         assert!(s.contains("\"a\":5") && !s.contains("\"a\":0"));
-        assert!(frame(&mut c, &Now { view: Some((v2, p2)), map: None, map_hist: &[], oct: None, pose: None }).is_none());
+        assert!(frame(&mut c, &Now { view: Some((v2, p2)), map: None, map_hist: &[], oct: None, pose: None, root: std::path::Path::new("."), pts_budget: 0 }).is_none());
+    }
+
+    #[test]
+    fn submap_sends_changed_chunks_only() {
+        let e = |id: u32, px: f64| serde_json::json!([id, 1, 10, 1, 0, 0, 0, 1, 0, 0, 0, 1, px, 0, 0]);
+        let mk = |ver: u64, px: f64| {
+            let head = serde_json::json!({"stamp": 1.0, "objects": [], "graph": {"edges": []},
+                "scene_points": {"run": 1, "submap": {"run": 9, "dir": "chunks/9", "list": [e(0, 0.0), e(1, px)]}}});
+            Arc::new(View::live(ver, head, crate::live::TrajLog::new(), 0))
+        };
+        let cache = Mutex::new(None);
+        let mut c = Client::default();
+        let v1 = mk(1, 0.0);
+        let p1 = parts(&cache, &v1).unwrap();
+        frame(&mut c, &Now { view: Some((v1, p1)), map: None, map_hist: &[], oct: None, pose: None, root: std::path::Path::new("."), pts_budget: 0 }).unwrap();
+        assert_eq!(c.sub.len(), 2);
+        // 청크 1 만 자세가 바뀜: 칸 8 에 하나, 머리(scene_points)는 그대로라 칸 2 없음
+        let v2 = mk(2, 0.5);
+        let p2 = parts(&cache, &v2).unwrap();
+        let f = frame(&mut c, &Now { view: Some((v2, p2)), map: None, map_hist: &[], oct: None, pose: None, root: std::path::Path::new("."), pts_budget: 0 }).unwrap();
+        let mut o = 4;
+        let mut tags = vec![];
+        while o + 5 <= f.len() {
+            let len = u32::from_le_bytes(f[o + 1..o + 5].try_into().unwrap()) as usize;
+            tags.push(f[o]);
+            if f[o] == 8 {
+                assert_eq!(u32::from_le_bytes(f[o + 14..o + 18].try_into().unwrap()), 1);
+            }
+            o += 5 + len;
+        }
+        assert!(tags.contains(&8) && !tags.contains(&2), "{tags:?}");
+    }
+
+    #[test]
+    fn emptied_chunk_sent_to_page_that_had_points() {
+        // 점 1 개 청크를 받은 페이지에, 점이 다 지워져(빈 곳으로 보임) 0 개가 된 새 판도 칸 9 로 감
+        let root = std::env::temp_dir().join(format!("sgview_empty_{}", std::process::id()));
+        std::fs::create_dir_all(root.join("chunks/9")).unwrap();
+        let file = root.join("chunks/9/c0.bin");
+        let e = |ver: u32, n: u32| serde_json::json!([0, ver, n, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+        let mk = |ver: u64, cv: u32, n: u32| {
+            let head = serde_json::json!({"stamp": 1.0, "objects": [], "graph": {"edges": []},
+                "scene_points": {"run": 1, "submap": {"run": 9, "dir": "chunks/9", "list": [e(cv, n)]}}});
+            Arc::new(View::live(ver, head, crate::live::TrajLog::new(), 0))
+        };
+        let pts9 = |f: &[u8]| {
+            let mut o = 4;
+            let mut got = vec![];
+            while o + 5 <= f.len() {
+                let len = u32::from_le_bytes(f[o + 1..o + 5].try_into().unwrap()) as usize;
+                if f[o] == 9 {
+                    let n = u32::from_le_bytes(f[o + 21..o + 25].try_into().unwrap());
+                    got.push(n);
+                }
+                o += 5 + len;
+            }
+            got
+        };
+        let cache = Mutex::new(None);
+        let mut c = Client::default();
+        let mut one = 1u32.to_le_bytes().to_vec();
+        one.extend_from_slice(&[0; 9]);
+        std::fs::write(&file, &one).unwrap();
+        let v1 = mk(1, 1, 1);
+        let p1 = parts(&cache, &v1).unwrap();
+        let f1 = frame(&mut c, &Now { view: Some((v1, p1)), map: None, map_hist: &[], oct: None, pose: None, root: &root, pts_budget: 1 << 20 }).unwrap();
+        assert_eq!(pts9(&f1), vec![1]);
+        std::fs::write(&file, 0u32.to_le_bytes()).unwrap();
+        let v2 = mk(2, 2, 0);
+        let p2 = parts(&cache, &v2).unwrap();
+        let f2 = frame(&mut c, &Now { view: Some((v2, p2)), map: None, map_hist: &[], oct: None, pose: None, root: &root, pts_budget: 1 << 20 }).unwrap();
+        assert_eq!(pts9(&f2), vec![0]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

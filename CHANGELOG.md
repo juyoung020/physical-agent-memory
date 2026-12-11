@@ -6,6 +6,19 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm objects` and `pam-arm plan pick`: JSON object lists and collision-checked pick plans from a scan memory or a sim scene, with wrist-camera shots per waypoint, for agents such as Claude Code.
+- Claude Code project skill `pam-sim` for the sim-first loop.
+- Desk simulation without the real arm: `pam-arm --sim` renders the wrist camera over 10 scanned objects with ground-truth depth (`docs/sim.md`).
+- Metric3D v2 depth from the wrist photo (`--depth metric3d:<onnx>`), rescaled per frame to the desk plane known from FK.
+- `pam-arm depth-bench` scores model depth against the true depth on photoreal sweep renders and keeps a leaderboard; `pam-arm sim-export` writes a sweep for the Blender renderer.
+- More depth models through ONNX Runtime (MoGe-2, UniDepth, Depth Anything 3 Metric, Depth Anything V2 Metric) and desk-plane fits with scale and shift (`<model>:<onnx>#affine`).
+- Multi-view depth correction (`+mvs`): plane-sweep stereo against earlier wrist photos with known FK poses fixes the model depth of nearby objects.
+- `--sim` compares model depth with the ground truth per frame; `pam-arm check` scores the memory against the scene objects.
+- Viewer desk mode (`?desk`) sized for the arm's workspace.
+- `pam-arm scan <scene>`: one command renders the sweep, builds the true-depth and model-depth maps with their viewers, and compares depth, map surface and objects with the scene.
+- Full-turn sweep (`path ring`): the shoulder pans from −105° to +105° on three circles with the camera high enough to pass over large objects; `arm/scenes/ring.txt` adds a toaster, a frying pan, a flower pot, a teapot, a shoe and a backpack.
+- `pam-arm quality` scores the point map against the true scene surface (accuracy, completeness, F-score per object); the viewer shows the scores in a card and can overlay the true surface and colour the map by error.
+- `ondevice --min-depth` sets the nearest depth put into the point map (default 0.2 m); the wrist camera uses 0.1 m so object tops are kept.
 - Joint zero offsets, focal length and desk height of the new arm are solved from the recordings alone (`data/calib/ba.json` via `PAM_CALIB`); held-out photos now line up with the map.
 - `pam mapeval rebuild` can build a map from alternate stops (`PAM_REBUILD_HALF=odd|even`) to compare it with photos it did not see.
 - Physics engine contacts: collision detection for planes, primitives, boxes and convex meshes feeds the contact solver, bit-identical to MuJoCo on the CPU (arm, desk, cube and can scenarios).
@@ -59,6 +72,11 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- Multi-view depth correction runs on the GPU as one CUDA graph per frame with earlier photos kept on the device: about 22 ms instead of 325 ms per frame, same results.
+- `pam-arm scan` builds its point maps at 2 mm (`--vox`), about six times the points of the 4 mm maps.
+- **호환 변경:** the default depth is MoGe-2 ViT-B with desk-plane scale and shift plus multi-view correction (`moge:models/depth/moge2_b.onnx#affine+mvs`); it passes the depth benchmark on all four scenes.
+- Sweeps keep the camera at least 6 cm from every object and looking down at the desk, trying higher views where a low one would hit an object; the ring sweep now covers the whole turn.
+- **호환 변경:** memory, perception and viewer are the latest ondevice object memory (`pipeline` · `viewer/sgview` · `slam` · `common`); the arm feeds it through `pam-arm` (photo, FK pose, depth as an MMF1 stream).
 - Live multi-view depth uses 8 views by default (was 4).
 - Real-arm runs release the torque of every servo once the arm is back in the rest pose, with a wider rest tolerance (80 ticks).
 - Map depth is trusted only when the desk fit agrees (a second-order correction field per frame), so the desk is thinner and multi-view conflicts drop from 16 % to 11 % on the replayed sweep.
@@ -77,6 +95,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **Breaking:** ObjectSAM segmentation, the SigLIP2 viewer text encoder, Depth Anything V2 depth and the ONNX Runtime dependency; `--seg`, `--conf` and `pam depthcmp` are gone and `--ep` / `--threads` are ignored.
 
 ### Fixed
+- Desk-plane depth scaling no longer locks onto the top of a box when little desk is in view.
 - A moved object is no longer brought back by a look-alike at its old place (same spot, colour and size); it returns only when DINOv3 appearance and name also match.
 - A moved object seen only at the screen edge becomes a candidate and is moved to its new place only when name, visible sides and DINOv3 appearance all match (a similar white object no longer takes its place); its old view pose is dropped.
 - After a restart, an object that was held at shutdown keeps its last place as a query candidate, and habitual places fade relative to the object's own last sighting, so a reloaded memory ranks the same as before.

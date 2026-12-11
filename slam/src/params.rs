@@ -9,6 +9,11 @@ impl Params {
     /// ini 파일의 `이름=값` 줄(`;`·`#` 주석, `[절]` 줄은 건너뜀)
     pub fn read_ini(path: &str) -> Result<Params, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        Ok(Params::parse_ini(&text))
+    }
+
+    /// ini 글(`read_ini` 와 같은 규칙)
+    pub fn parse_ini(text: &str) -> Params {
         let mut p = Params::default();
         for line in text.lines() {
             let l = line.trim();
@@ -19,7 +24,7 @@ impl Params {
                 p.0.insert(k.trim().to_string(), v.trim().to_string());
             }
         }
-        Ok(p)
+        p
     }
 
     pub fn set(&mut self, k: &str, v: &str) {

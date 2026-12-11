@@ -1,0 +1,13 @@
+assets ../../data/sim/gso
+q -0.0092 -1.790 1.674 1.140 0.0015 -0.164
+path ring
+mesh Black_Decker_Stainless_Steel_Toaster_4_Slice 0.50 0.00 0.0
+mesh Calphalon_Kitchen_Essentials_12_Cast_Iron_Fry_Pan_Black 0.32 0.32 0.5
+mesh Cole_Hardware_Flower_Pot_1025 0.30 -0.33 0.0
+mesh Jansport_School_Backpack_Blue_Streak 0.10 0.62 1.6
+mesh Threshold_Porcelain_Teapot_White -0.04 0.36 0.3
+mesh Mens_Authentic_Original_Boat_Shoe_in_Navy_Leather_NHHQddDLQys -0.04 -0.34 0.0
+mesh Squirt_Strain_Fruit_Basket 0.24 0.09 0.0
+mesh Vans_Cereal_Honey_Nut_Crunch_11_oz_box 0.27 -0.13 0.0
+mesh Cole_Hardware_Mug_Classic_Blue 0.12 0.22 2.4
+mesh Threshold_Bead_Cereal_Bowl_White 0.44 -0.62 0.0

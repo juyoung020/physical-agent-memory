@@ -1,0 +1,221 @@
+# Simulation
+
+Desk scene for testing the memory without the real arm. `pam-arm --sim` renders the wrist camera along a sweep and sends the same scene stream (MMF1) as the real arm, so `ondevice` (object memory and viewer) runs unchanged.
+
+## Scene
+
+`arm/scenes/desk.txt`:
+
+```text
+assets <dir>                   folder with the object folders (relative to the scene file)
+q <6 joints, rad>              start pose (sweep seed)
+mesh <folder> x y yaw [scale]  object: bottom on the desk, centred at x y (m), turned about z (rad)
+path grid | ring               sweep (default grid)
+```
+
+| Scene | Objects | Sweep |
+|---|---|---|
+| `arm/scenes/desk.txt` | 10 small objects (mugs, bowl, cereal box, toys, mouse, tape, pencil case, crayons) in front of the arm | `grid` |
+| `arm/scenes/ring.txt` | 10 objects around the arm, including large ones: a 4-slice toaster (29 × 32 × 19 cm), a 32 cm cast-iron pan, a 25 cm flower pot, a teapot, a shoe and a backpack | `ring` |
+
+The objects are Google Scanned Objects (CC BY 4.0) in `data/sim/gso/<name>/` (`meshes/model.obj` and `materials/textures/texture.png`).
+Download one with:
+
+```
+curl -L -o <name>.zip https://fuel.gazebosim.org/1.0/GoogleResearch/models/<name>.zip
+```
+
+The arm meshes and the wrist camera come from `~/skillarm/models/so101/so101_task_robot.xml` and its `assets/` STL files.
+
+## Rendering
+
+- CPU rasteriser with a z-buffer and perspective-correct textures, 640 × 480.
+- Camera pose and intrinsics come from `kin`: FK of the joint values and the MJCF wrist camera (fovy 39.7°).
+- The desk is a wood-grain plane at z = −0.015 m.
+- The gripper jaws are drawn from the arm meshes, so they show in the lower part of each photo.
+- Every sweep pose keeps the camera looking down at the desk (optical axis at least 17° below horizontal), outside every object's box and more than 6 cm from every object's surface, so the real arm could take the same path. For each desk point `view_ik_at` tries a list of (height, step back) camera placements in order, the low ones first, and takes the first clear one. Poses between two views that come too close to an object are dropped.
+- `grid` sweep: the camera looks at a 4 × 8 grid of desk points (x 0.22–0.52 m, y −0.35–0.35 m) in a zigzag, mostly 0.16–0.24 m above the desk. 8 steps join each pair, 160 frames on `desk.txt`.
+- `ring` sweep: the shoulder pan turns from −105° to +105° (15° apart) on three circles around the base (radius 0.18, 0.28 and 0.38 m), circle by circle in a zigzag. The camera stands 0.26–0.46 m above the desk point and up to 0.24 m back towards the base. 6 steps join each pair, 144 frames on `ring.txt`.
+- Ground-truth depth is the optical-axis distance in mm.
+
+## Depth providers (`--depth`)
+
+| Provider | Depth sent |
+|---|---|
+| `gt` | Ground-truth depth from the renderer. Simulation only. |
+| `<model>:<onnx>[#fit][+mvs]` | A monocular depth model through ONNX Runtime (DirectML), fitted to the desk plane, optionally corrected from earlier wrist photos. This is the path the real arm uses. |
+| `none` | No depth. |
+
+The default is `moge:models/depth/moge2_b.onnx#affine+mvs`.
+
+| `<model>` | Network | Input |
+|---|---|---|
+| `moge` | MoGe-2 ViT-S / B / L (`models/depth/moge2_{s,b,l}.onnx`) | full photo, 1800 tokens |
+| `metric3d` | Metric3D v2 ViT-S (`models/metric3d/vit-small.onnx`) | 672 × 504 |
+| `unidepth` | UniDepth v2 ViT-S (`models/depth/unidepth_s.onnx`) | 644 × 364 |
+| `da3m` | Depth Anything 3 Metric | 504 × 504 |
+| `dav2` | Depth Anything V2 Metric Hypersim ViT-S (`models/depth/dav2_hypersim_s.onnx`) | 518 × 518 |
+
+MoGe depth is used at every pixel, including pixels its validity mask marks invalid (it marks plain desk surfaces invalid); the desk-plane fit and the multi-view correction take care of them.
+
+### Desk-plane fit (`#fit`)
+
+The desk plane z = −0.015 is known from FK, so each pixel's ray gives the distance to the plane.
+
+- `#scale`: one factor per frame. The ratio plane / model is taken at every pixel. Nothing lies below the desk, so object pixels always have larger ratios than desk pixels: the factor is the lowest dense mode of the ratios (a ±3 % window holding at least 8 % of the pixels), refined twice with the median of the pixels within 5 %. This keeps the fit on the desk when a box top fills much of the view.
+- `#affine` (default): starts from the factor, then fits depth = a · model + b by least squares on the pixels within 8, 4, 2 and 2 % of the plane.
+- `#affine_inv`: the same fit in inverse depth. `#raw`: no fit.
+
+### Multi-view correction (`+mvs`)
+
+The wrist camera moves a few centimetres between photos and its poses are exact (FK), so nearby objects can be measured by stereo against earlier photos (`arm/src/stereo.rs` picks the neighbours, `gpu/cuda/stereo.cu` does the rest on the GPU, see [gpu.md](gpu.md)):
+
+1. Keep the last 60 photos (gray, half size) with their poses. For each new photo pick up to 4 earlier ones with a baseline of 1.5–7 cm, a view direction within 25° and at least 1.2 cm between them.
+2. Plane sweep at half size: for each pixel, 61 inverse-depth steps from 0.45 to 1.3 × the fitted model depth, scored by 5 × 5 normalised cross-correlation, averaged over the neighbours after dropping the worst one. A depth counts as measured when the texture is strong enough, the best score is at least 0.85, it is not at the end of the range, and no second peak comes within 0.05. Depth more than 1 % beyond the desk plane is rejected; when the plane itself scores within 0.03 of the best, the plane wins.
+3. A second pass at quarter size measures pixels the first pass left out, kept when it agrees with the model within 3 %.
+4. Unmeasured pixels take their depth from measured ones: a bilateral fill weighted by the model depth (cells of 16 px), then per-segment affine fits of measured to model depth (segments grown where the model depth changes by less than 1.5 %), then the median ratio of the cell.
+5. Depth is clamped to 1 % beyond the desk plane, and unmeasured pixels within 2.5 % of the plane are set onto it.
+
+One frame takes about 0.34 s on the desktop GPU: MoGe-2 ViT-B about 0.31 s, the stereo pass about 22 ms.
+
+With a model provider, `--sim` compares every frame against the ground truth. It prints the result and writes `depth_eval.json` into `--sim-save`. Pixels are split by their true height (desk below 5 mm, objects above) and the gripper is left out.
+
+## Depth benchmark
+
+```
+pam-arm sim-export arm/scenes/desk.txt data/depthbench/desk
+blender -b --factory-startup -P data/sim/blender/render.py -- data/depthbench/desk <hdri folder>
+pam-arm depth-bench data/depthbench/desk data/depthbench/ring [--depth <provider>] [--every N] [--note text]
+```
+
+1. `sim-export` writes the scene's sweep for a photoreal renderer: `scene.json` (intrinsics, desk, object meshes and placements, arm meshes and poses per frame), `poses.txt` (camera per frame) and `d_<k>.u16` (true depth, optical-axis mm, from the same geometry).
+2. The Blender script (kept with the data in `data/sim/blender/`) renders `f_<k>.png` with Cycles: a textured desk, HDRI lighting, the AgX view transform and an exposure picked per frame from a quick preview, so the photos look like a camera's and match the true depth pixel for pixel.
+3. `depth-bench` runs a depth provider over every frame in sweep order (frames skipped with `--every` still feed the multi-view history), compares with the true depth at 0.12–1.2 m, splits desk and object pixels by true height, prints per scene and overall, and appends one line to `data/depthbench/leaderboard.jsonl`.
+
+Pass, aimed at nearby objects:
+
+- object pixels: median error ≤ 10 mm
+- all pixels: median ≤ 8 mm and 90th percentile ≤ 30 mm
+- coverage ≥ 95 %
+
+Scenes: `desk`, `ring`, and `mix1` / `mix2` (`arm/scenes/mix*.txt`, other objects and layouts, kept out of tuning).
+
+Single-frame models on `desk` (every 6th frame):
+
+| Provider | Objects median | All median | All p90 |
+|---|---|---|---|
+| Metric3D ViT-S `#scale` | 34 mm | 14 mm | 77 mm |
+| Metric3D ViT-S `#affine` | 34 mm | 10 mm | 74 mm |
+| UniDepth ViT-S `#affine` | 32 mm | 9 mm | 65 mm |
+| Depth Anything V2 ViT-S `#affine` | 32 mm | 12 mm | 64 mm |
+| MoGe-2 ViT-S `#affine` | 33 mm | 6 mm | 65 mm |
+| MoGe-2 ViT-B `#affine` | 27 mm | 9 mm | 60 mm |
+| MoGe-2 ViT-L `#affine` | 25 mm | 5 mm | 62 mm |
+
+The default (`moge2_b#affine+mvs`):
+
+| Run | Frames | Objects median | All median | All p90 | Coverage | Pass |
+|---|---|---|---|---|---|---|
+| `mix1` + `mix2` (held out, every 6th) | 46 | 8 mm | 0 mm | 24 mm | 100 % | yes |
+| all four scenes, every 2nd | 289 | 9 mm | 1 mm | 30 mm | 99.9 % | yes |
+
+Objects median per scene in the four-scene run: `desk` 6 mm, `mix1` 8 mm, `mix2` 9 mm, `ring` 12 mm.
+
+## One-command scan
+
+```
+ONDEVICE_MODELS=C:/ondevice/models pam-arm scan arm/scenes/ring.txt [--name ring] [--depth <provider>] [--ports 8092,8093] [--vox 0.002] [--exit]
+```
+
+1. Renders the scene's sweep. Each frame goes into two streams, `data/sim/<name>/gt.mmf` (true depth) and `model.mmf` (model depth). Model depth is compared with the true depth per frame (`depth_eval.json`), and every 10th photo is saved as `f_*.jpg`.
+2. Starts two `ondevice` processes with the options below and a 2 mm point-map cell (`--vox`, metres): the model-depth map on the first port (default 8092) and the true-depth map on the second (8093), building `data/memory/<name>_model` and `<name>_gt`.
+3. When both have read their stream, runs `check` and `quality` on each memory and prints a side-by-side table.
+4. Keeps both viewers running until Ctrl-C. With `--exit` both end after the measurement.
+
+The default depth is the provider default above. The tool expects `ondevice` next to `pam-arm` (`target/release`).
+
+## Two maps
+
+Map the same sweep twice: with model depth (the viewer, 8092) and with ground-truth depth (reference, 8093).
+
+```
+pam-arm --sim arm/scenes/desk.txt --sim-save data/sim/model --out data/sim/model.mmf
+pam-arm --sim arm/scenes/desk.txt --depth gt --out data/sim/gt.mmf
+ONDEVICE_MODELS=C:/ondevice/models ondevice --stream data/sim/model.mmf --stream-rate 1 --every 1 --scene-vox 0.004 --no-drop \
+    --max-depth 1.2 --min-depth 0.1 --floor-z -0.015 --out data/memory/sim_model --serve 8092
+ONDEVICE_MODELS=C:/ondevice/models ondevice --stream data/sim/gt.mmf  --stream-rate 1 --every 1 --scene-vox 0.004 --no-drop \
+    --max-depth 1.2 --min-depth 0.1 --floor-z -0.015 --out data/memory/sim_gt --serve 8093
+```
+
+| Option | Purpose |
+|---|---|
+| `--stream-rate 1` | Plays the file at its recorded speed (10 frames/s), so the map and the scene graph build up on screen. |
+| `--floor-z -0.015` | Fixes the floor at the desk. The stream marks every frame `GRAVITY` (FK poses are level), so the memory takes the poses as they are. |
+| `--every 1` | Uses every frame. The default of 5 is for a 30 fps camera. |
+| `--scene-vox 0.004` | Point-map voxel size of 4 mm. |
+| `--min-depth 0.1` | Puts depth from 0.1 m on into the point map. The default 0.2 m suits a hand-held camera; the wrist camera sees object tops at about 0.1 m. |
+
+For a live feed, pipe instead: `pam-arm --sim … --fps 4 | ondevice --stream - …`.
+
+Pages: `http://<pc>:8092/?desk&view=3d` and `:8093`. `?desk` scales the viewer to the desk: graph layers 0.3 m and 0.12 m apart, a finer grid, the fit and focus distances, a smaller camera glyph, and the 3D view without camera follow.
+
+Models in `ondevice`:
+
+- **ObjectSAM** (`ObjectSAM-416_640.onnx`): segmentation on every frame.
+- **SigLIP2** (`siglip2-base-patch32-256`): the vision model for object vectors and names (`vocab/indoor.voc`), and the text model for `/api/search` (`"semantic": true`).
+
+## Checking the memory
+
+```
+pam-arm check arm/scenes/desk.txt data/memory/sim_model [--floor-z -0.015]
+```
+
+Each scene object is paired with the closest memory object within 8 cm across the desk (each memory object used once). The command prints the name given, the horizontal and height error and the sizes, plus memory objects left without a match. It writes `check.json` into the memory folder.
+
+Results:
+
+| Scene · map | Found | Extra | Mean horizontal error | Mean height error |
+|---|---|---|---|---|
+| `desk.txt` · true depth (8093) | 7 / 10 | 0 | 30 mm | 24 mm |
+| `desk.txt` · model depth (8092) | 5 / 10 | 0 | 27 mm | 33 mm |
+| `ring.txt` · true depth | 7 / 10 | 3 | 40 mm | 24 mm |
+| `ring.txt` · model depth | 5 / 10 | 4 | 40 mm | 22 mm |
+
+Missed:
+
+- `desk.txt`, both maps: the cereal box, the triceratops and the tape. The model-depth map also misses the white-and-yellow mug and the pencil case.
+- `ring.txt`, both maps: the toaster, the backpack and the bowl. The model-depth map also misses the pan and the teapot.
+
+## Map quality against the true scene
+
+```
+pam-arm quality arm/scenes/desk.txt data/memory/sim_model [--floor-z -0.015] [--depth-eval data/sim/model/depth_eval.json]
+```
+
+- **True surface:** the same sweep's true depth turned back into world points, one per 4 mm cell, so it holds only what the camera saw. Desk points (below 3 mm) and object points (inside an object's box plus 10 mm) are kept; the arm is left out.
+- **Map points:** the point-map chunks (`scene_points.submap`) and the per-object points (`objects/O*_points.ply`), moved back by the floor offset.
+- **Accuracy:** distance from each map point to the nearest true point.
+- **Completeness:** share of true points with a map point within 1 or 2 cm.
+- **F-score:** harmonic mean of the two shares at 1 and 2 cm.
+- Map points more than 5 cm outside the true surface's box are counted as off the desk area.
+
+Output in `<memory>/quality/`:
+
+- `quality.json`: the numbers, overall, for the desk and per object, plus `depth_eval.json` and `check.json` when present.
+- `truth.bin`: the true surface. Sky blue where the map covers it within 2 cm, orange where the map misses it.
+- `map_err.bin`: the map points coloured by their distance to the true surface. Green at 0, yellow at 1 cm, red at 2 cm or more, magenta beyond 5 cm or off the desk area.
+
+The viewer reads `quality/` and shows a card at the lower left with depth error, map vs true surface and objects vs true objects, a per-object list, and two switches: **True surface** and **Map error colours**. Map error colours replaces the photo-coloured map.
+
+Results (`pam-arm scan`, default depth):
+
+| Scene · map | Depth error (median) | Map → true (median) | True surface covered (2 cm) | F-score 2 cm | Off the desk area | Objects found |
+|---|---|---|---|---|---|---|
+| `desk.txt` · true depth | – | 2 mm | 99 % | 99 % | 0 % | 7 / 10 |
+| `desk.txt` · model depth | 1 mm | 2 mm | 98 % | 97 % | 0 % | 5 / 10 |
+| `ring.txt` · true depth | – | 2 mm | 96 % | 98 % | 0 % | 7 / 10 |
+| `ring.txt` · model depth | 2 mm | 3 mm | 94 % | 90 % | 0 % | 5 / 10 |
+
+The model-depth maps hold about 206,000 points on `desk.txt` and 360,000 on `ring.txt`. One scan takes about 2.5 minutes: rendering and model depth about 0.5 s per frame, then the two maps at the recorded speed and the measurements.
+
+The bowl in `ring.txt` at (0.44, −0.62) is outside the arm's reach and never in view.

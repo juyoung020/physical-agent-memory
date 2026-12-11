@@ -1,9 +1,0 @@
-[package]
-name = "pam-infer-sys"
-version = "0.1.0"
-edition = "2024"
-description = "pam-infer(C++/CUDA/TensorRT) C ABI 바인딩 + 안전한 감싸개. build.rs 가 infer/ 를 CMake 로 빌드해 정적 링크."
-links = "pam_infer"
-
-[lib]
-name = "pam_infer"

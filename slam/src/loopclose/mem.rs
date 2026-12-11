@@ -656,7 +656,6 @@ impl Memory {
     fn create_signature(&mut self, f: &NodeFeatures, stamp: f64, pose: Tf, image_size: (u32, u32)) -> i32 {
         self.id_count += 1;
         let id = self.id_count;
-        crate::prior::node(id, stamp);
         let mut kps = f.kps.clone();
         let mut p3 = f.pts3d.clone();
         let mut desc = f.desc.clone();

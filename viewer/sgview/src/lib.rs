@@ -26,13 +26,17 @@
 mod delta;
 pub mod live;
 pub mod memfs;
+pub mod objtable;
 mod search;
+#[cfg(feature = "search")]
+mod textnet;
 mod walls;
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::time::Instant;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -138,18 +142,25 @@ const MAP_HIST: usize = 8;
 
 struct State {
     dir: PathBuf,
-    extra: Option<Extra>, // PAM: 이 서버의 더한 끝점(한 프로세스에 서버 여럿)
     walls: Mutex<Option<Arc<WallMap>>>,
     view: Mutex<Option<Arc<live::View>>>, // view.json read from the folder, by version (a separate viewer)
     maps: Mutex<MapHist>,
     streams: Mutex<Vec<StreamClient>>,    // open /stream pages (one thread pushes to all of them)
     parts: Mutex<Option<Arc<delta::Parts>>>, // the current view split into objects + head (once per version, shared by every /bstream page)
     octidx: Mutex<Option<Arc<delta::OctIdx>>>, // octree node list of the current view (read once per version)
+    /// 검색을 기다리다 닫힌 연결(페이지가 다음 글자로 앞 요청을 취소): 검색 스레드가 건너뜀
+    gone: Mutex<std::collections::HashSet<u64>>,
+    // --search-model (dir, --vocab): the encoder and tokenizer are loaded on the first search, so a viewer nobody searches holds neither
+    #[cfg(feature = "search")]
+    text_src: Option<(String, Option<String>)>,
+    #[cfg(feature = "search")]
+    text_enc: std::sync::OnceLock<Option<search::TextEnc>>,
 }
 
 /// An open /stream page and the versions it was last sent
 struct StreamClient {
-    s: TcpStream,
+    id: u64, // its connection
+
     vv: String,
     pv: String,
     bin: Option<delta::Client>, // /bstream: what this page has (sent only what is new for it)
@@ -434,12 +445,49 @@ fn content_type(p: &str) -> &'static str {
     }
 }
 
+/// /api/search reply. fast: no encoder run (and no model load) — the query's vector only if known or encoded before
+fn search_reply(s: &mut Vec<u8>, st: &Arc<State>, q: &HashMap<String, String>, fast: bool) {
+    let Some(v) = load_view(st) else { return respond(s, 200, "application/json", "", b"{\"waiting\":true}") };
+    let Some(view) = v.doc() else { return respond(s, 500, "text/plain", "", b"view.json") };
+    let text = q.get("q").map_or("", |v| v.as_str());
+    let missed = std::cell::Cell::new(false);
+    #[cfg(feature = "search")]
+    let te = if fast { st.text_enc.get().and_then(|e| e.as_ref()) } else { st.text_enc.get_or_init(|| st.text_src.as_ref().and_then(|(m, vocab)| search::load_encoder(m, vocab.as_deref()))).as_ref() };
+    #[cfg(feature = "search")]
+    let enc = |t: &str| {
+        let e = te?;
+        if fast {
+            let v = e.lookup(t);
+            missed.set(missed.get() || v.is_none());
+            v
+        } else {
+            e.encode(t).map_err(|e| eprintln!("search: {e}")).ok()
+        }
+    };
+    #[cfg(feature = "search")]
+    if fast && te.is_none() && st.text_src.is_some() {
+        missed.set(true); // encoder still loading
+    }
+    #[cfg(not(feature = "search"))]
+    let enc = |_: &str| None;
+    let k = q.get("k").and_then(|v| v.parse().ok()).unwrap_or(20);
+    let min = q.get("min").and_then(|v| v.parse().ok()); // 없으면 질의 글자로 정한 문턱(search::default_min)
+    let mut body = search::search(&st.dir, view, text, &enc, k, min);
+    if fast {
+        body["pending"] = serde_json::Value::Bool(missed.get() && !text.trim().is_empty());
+    }
+    respond(s, 200, "application/json", "", body.to_string().as_bytes())
+}
+
 /// What the current request on this connection asked for (one connection = one thread, so a thread-local is per request).
 #[derive(Default, Clone)]
 struct ReqCtx {
     gzip: bool,                  // Accept-Encoding has gzip
     keep: bool,                  // keep the connection open after the reply (HTTP/1.1 default)
     if_none_match: Option<String>,
+    /// the reply is not written now: /stream · /bstream (Some(binary)) take over the connection, /api/search runs on the work pool
+    stream: Option<bool>,
+    search: Option<HashMap<String, String>>,
 }
 thread_local! { static REQ: std::cell::RefCell<ReqCtx> = std::cell::RefCell::new(ReqCtx::default()); }
 
@@ -470,7 +518,7 @@ fn gzip_cached(body: &[u8]) -> Arc<Vec<u8>> {
     z
 }
 
-fn respond(s: &mut TcpStream, code: u16, ctype: &str, extra: &str, body: &[u8]) {
+fn respond(s: &mut Vec<u8>, code: u16, ctype: &str, extra: &str, body: &[u8]) {
     let reason = match code {
         200 => "OK",
         204 => "No Content",
@@ -504,7 +552,7 @@ fn respond(s: &mut TcpStream, code: u16, ctype: &str, extra: &str, body: &[u8]) 
 }
 
 /// 200 with an ETag, or 304 when the browser already has this version
-fn respond_tagged<B: AsRef<[u8]>>(s: &mut TcpStream, ctype: &str, etag: &str, body: impl FnOnce() -> Option<B>) {
+fn respond_tagged<B: AsRef<[u8]>>(s: &mut Vec<u8>, ctype: &str, etag: &str, body: impl FnOnce() -> Option<B>) {
     let tag = format!("\"{}\"", etag);
     if REQ.with(|r| r.borrow().if_none_match.as_deref() == Some(tag.as_str())) {
         return respond(s, 304, ctype, &format!("ETag: {}\r\n", tag), b"");
@@ -516,7 +564,7 @@ fn respond_tagged<B: AsRef<[u8]>>(s: &mut TcpStream, ctype: &str, etag: &str, bo
 }
 
 /// Built-in page files: tag = content hash (computed once per asset)
-fn respond_static(s: &mut TcpStream, ctype: &str, body: &'static [u8]) {
+fn respond_static(s: &mut Vec<u8>, ctype: &str, body: &'static [u8]) {
     static TAGS: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
     let id = body.as_ptr() as usize;
     let tag = {
@@ -589,48 +637,7 @@ fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
     Some(p)
 }
 
-/// One connection: HTTP/1.1 keep-alive, so the page's requests (view on change, batched point files, object files) at
-/// load reuse one socket and one thread instead of a TCP handshake + thread spawn per request. Idle connections close after 5 s (a pool thread serves one connection at a time).
-fn handle(s: TcpStream, st: Arc<State>) {
-    let mut s = s;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut rd = BufReader::new(s.try_clone().unwrap());
-    loop {
-        let mut line = String::new();
-        if rd.read_line(&mut line).unwrap_or(0) == 0 {
-            return;
-        }
-        let mut ctx = ReqCtx { keep: line.trim_end().ends_with("HTTP/1.1"), ..Default::default() };
-        loop {
-            let mut h = String::new();
-            if rd.read_line(&mut h).unwrap_or(0) <= 2 {
-                break;
-            }
-            let Some((k, v)) = h.split_once(':') else { continue };
-            let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
-            match k.as_str() {
-                "accept-encoding" => ctx.gzip = v.split(',').any(|e| e.trim().split(';').next() == Some("gzip")),
-                "if-none-match" => ctx.if_none_match = Some(v.to_string()),
-                "connection" => {
-                    let v = v.to_ascii_lowercase();
-                    if v.contains("close") {
-                        ctx.keep = false;
-                    } else if v.contains("keep-alive") {
-                        ctx.keep = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        REQ.with(|r| *r.borrow_mut() = ctx);
-        handle_one(&mut s, &st, &line);
-        if !REQ.with(|r| r.borrow().keep) {
-            return;
-        }
-    }
-}
-
-fn handle_one(s: &mut TcpStream, st: &Arc<State>, line: &str) {
+fn handle_one(s: &mut Vec<u8>, st: &Arc<State>, line: &str) {
     let mut s = s;
     let mut parts = line.split_whitespace();
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
@@ -639,20 +646,8 @@ fn handle_one(s: &mut TcpStream, st: &Arc<State>, line: &str) {
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let q = parse_query(query);
-    // PAM: 부르는 쪽이 더한 끝점(질의 · 손목 카메라 · 팔 자세)을 먼저
-    if let Some(f) = st.extra.as_ref() {
-        if let Some((code, ctype, body)) = f(path, &q) {
-            return respond(&mut s, code, ctype, "", &body);
-        }
-    }
     match path {
-        "/" | "/index.html" => {
-            // PAM: SGVIEW_ASSETS 폴더의 index.html 이 있으면 그것(서버 재시작 없이 뷰어 고침이 반영), 없으면 빌드에 넣은 것
-            match std::env::var("SGVIEW_ASSETS").ok().and_then(|d| fs::read(Path::new(&d).join("index.html")).ok()) {
-                Some(b) => respond(&mut s, 200, "text/html; charset=utf-8", "Cache-Control: no-cache\r\n", &b),
-                None => respond_static(&mut s, "text/html; charset=utf-8", INDEX_HTML.as_bytes()),
-            }
-        }
+        "/" | "/index.html" => respond_static(&mut s, "text/html; charset=utf-8", INDEX_HTML.as_bytes()),
         "/three.min.js" => respond_static(&mut s, "application/javascript", THREE_JS),
         "/GLTFLoader.js" => respond_static(&mut s, "application/javascript", GLTF_JS),
         _ if path.starts_with("/robot/") => match ROBOT_FILES.iter().find(|(n, _)| *n == &path["/robot/".len()..]) {
@@ -676,16 +671,11 @@ fn handle_one(s: &mut TcpStream, st: &Arc<State>, line: &str) {
                 respond(&mut s, 200, "application/json", "", b"{\"ok\":false,\"why\":\"the folder is on disk already\"}")
             }
         }
-        "/api/search" => {
-            let Some(v) = load_view(&st) else { return respond(&mut s, 200, "application/json", "", b"{\"waiting\":true}") };
-            let Some(view) = v.doc() else { return respond(&mut s, 500, "text/plain", "", b"view.json") };
-            // 이름 글자 맞추기만(글 벡터 검색은 PAM 이 더한 끝점에서 PE-Core 로 답함)
-            let enc = |_: &str| None;
-            let k = q.get("k").and_then(|v| v.parse().ok()).unwrap_or(20);
-            let min = q.get("min").and_then(|v| v.parse().ok()).unwrap_or(0.2);
-            let body = search::search(&st.dir, view, q.get("q").map_or("", |v| v.as_str()), &enc, k, min).to_string();
-            respond(&mut s, 200, "application/json", "", body.as_bytes())
-        }
+        // fast=1: answered here at once with what needs no encoder run (letters, known words, queries encoded before) — "pending" says the
+        // full answer (the query encoded, search thread) is worth asking for; the page shows this one while it types
+        "/api/search" if q.get("fast").is_some_and(|v| v == "1") => search_reply(&mut s, &st, &q, true),
+        "/api/search" => REQ.with(|r| r.borrow_mut().search = Some(q)),
+        "/api/search-now" => search_reply(&mut s, &st, &q, false),
         // ?metrics=1 page: frames drawn and pose → screen latency every 2 s, logged here (measuring on the board screen)
         "/api/metric" => {
             let g = |k: &str| q.get(k).map_or("-", |v| v.as_str());
@@ -695,7 +685,7 @@ fn handle_one(s: &mut TcpStream, st: &Arc<State>, line: &str) {
                 eprintln!("viewer event: {e}, js heap {} MB, MemAvailable {avail} MB", g("jsmb"));
                 return respond(&mut s, 204, "text/plain", "", b"");
             }
-            eprintln!("viewer: {} fps (render {} ms), pose→screen p50 {} p95 {} ms (n {}), map→screen p50 {} p95 {} ms (n {}), view {} × fetch {} ms + apply {} ms, {} KB, max frame gap {} ms, long tasks {} (max {} ms), js heap {} MB, MemAvailable {} MB", g("fps"), g("rms"), g("lat50"), g("lat95"), g("n"), g("vlat50"), g("vlat95"), g("vn"), g("nv"), g("fms"), g("ams"), g("kb"), g("gap"), g("lt"), g("ltmax"), g("jsmb"), avail);
+            eprintln!("viewer: {} fps (render {} ms), pose updates {}/s, pose→screen p50 {} p95 {} ms (n {}), camera→screen p50 {} p95 {} ms, map→screen p50 {} p95 {} ms (n {}), view {} × fetch {} ms + apply {} ms, {} KB, max frame gap {} ms, long tasks {} (max {} ms), points drawn {} k / loaded {} k, js heap {} MB, MemAvailable {} MB", g("fps"), g("rms"), g("np"), g("lat50"), g("lat95"), g("n"), g("clat50"), g("clat95"), g("vlat50"), g("vlat95"), g("vn"), g("nv"), g("fms"), g("ams"), g("kb"), g("gap"), g("lt"), g("ltmax"), g("pts"), g("mapk"), g("jsmb"), avail);
             respond(&mut s, 204, "text/plain", "", b"")
         }
         "/api/mode" =>respond(&mut s, 200, "application/json", "", b"{\"live\":false}"),
@@ -706,18 +696,8 @@ fn handle_one(s: &mut TcpStream, st: &Arc<State>, line: &str) {
             };
             respond(&mut s, 200, "application/json", "", body.as_bytes())
         }
-        "/bstream" => {
-            REQ.with(|r| r.borrow_mut().keep = false);
-            if let Ok(c) = s.try_clone() {
-                open_bstream(c, st);
-            }
-        }
-        "/stream" => {
-            REQ.with(|r| r.borrow_mut().keep = false); // the event stream owns this connection until the page goes away
-            if let Ok(c) = s.try_clone() {
-                open_stream(c, st);
-            }
-        }
+        "/bstream" => REQ.with(|r| r.borrow_mut().stream = Some(true)),
+        "/stream" => REQ.with(|r| r.borrow_mut().stream = Some(false)), // the event stream owns this connection until the page goes away
         "/api/view" => {
             let Some(v) = load_view(&st) else { return respond(&mut s, 200, "application/json", "", b"{\"waiting\":true}") }; // none yet or mid-write: next poll
             if q.get("v").is_some_and(|x| *x == v.ver) {
@@ -801,14 +781,16 @@ fn handle_one(s: &mut TcpStream, st: &Arc<State>, line: &str) {
 // ---------------------------------------------------------------------------------------------------------------------
 // /stream: server-sent events pushed on change. One thread serves every open page: it sleeps until a file or the view
 // changes (memfs::bump: the pipeline in this process publishes, or a 50 ms folder check for a separate viewer), then
-// sends each page what is new for it. An idle page gets a keepalive comment every 10 s.
+// sends each page what is new for it. An idle page gets a keepalive every KEEPALIVE (a binary page drops and reconnects a connection
+// that stays silent for 8 s, so a stalled link recovers by itself).
 // ---------------------------------------------------------------------------------------------------------------------
+const KEEPALIVE: Duration = Duration::from_secs(3);
 fn sse(event: &str, data: &str) -> String {
     format!("event: {}\ndata: {}\n\n", event, data)
 }
 
 /// Button press: shared flag in one program, else a request file in the memory dir
-fn signal(s: &mut TcpStream, dir: &Path, req: &str, flag: fn()) {
+fn signal(s: &mut Vec<u8>, dir: &Path, req: &str, flag: fn()) {
     if common::control::wired() {
         flag();
         return respond(s, 200, "application/json", "", b"{\"ok\":true}");
@@ -819,29 +801,6 @@ fn signal(s: &mut TcpStream, dir: &Path, req: &str, flag: fn()) {
     }
 }
 
-fn open_stream(mut s: TcpStream, st: &Arc<State>) {
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n";
-    if s.write_all(head.as_bytes()).is_err() {
-        return;
-    }
-    let _ = s.set_nodelay(true);
-    let _ = s.set_write_timeout(Some(Duration::from_secs(5))); // a stuck page is dropped instead of holding the others
-    st.streams.lock().unwrap().push(StreamClient { s, vv: String::new(), pv: String::new(), bin: None });
-    memfs::bump(); // the pusher sends the new page what it has now
-}
-
-/// Binary delta stream: no length, the body runs until the page goes away (read by the page's worker with fetch)
-fn open_bstream(mut s: TcpStream, st: &Arc<State>) {
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n";
-    if s.write_all(head.as_bytes()).is_err() {
-        return;
-    }
-    let _ = s.set_nodelay(true);
-    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-    st.streams.lock().unwrap().push(StreamClient { s, vv: String::new(), pv: String::new(), bin: Some(delta::Client::default()) });
-    memfs::bump();
-}
-
 /// The current view version (the handed-over view, else view.json's)
 fn view_ver(st: &State) -> Option<String> {
     match live::current() {
@@ -850,59 +809,546 @@ fn view_ver(st: &State) -> Option<String> {
     }
 }
 
-fn stream_pusher(st: Arc<State>) {
-    let pp = st.dir.join("pose.json");
-    let mut seen = 0u64;
-    let mut quiet = std::time::Instant::now();
+/// 뷰어 서버 설정(명령줄을 `Config::parse` 로 한 번 읽은 것)
+#[derive(Clone, Debug, Default)]
+pub struct Config {
+    pub dir: Option<String>,
+    pub port: u16,
+    pub bind: String,
+    pub search_model: Option<String>,
+    pub vocab: Option<String>,
+    pub encode_vocab: Option<(String, String)>,
+}
+
+impl Config {
+    /// 뷰어 인자(프로그램 이름 뺀 것): `<기억 폴더> [--port 8080] [--bind 0.0.0.0] [--search-model <dir>] [--vocab <파일>]`
+    pub fn parse(args: Vec<String>) -> Config {
+        let mut c = Config { port: 8080, bind: "0.0.0.0".into(), ..Default::default() };
+        let mut it = args.into_iter();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--port" => c.port = it.next().and_then(|v| v.parse().ok()).unwrap_or(c.port),
+                "--bind" => c.bind = it.next().unwrap_or(c.bind),
+                "--search-model" => c.search_model = it.next(),
+                "--vocab" => c.vocab = it.next(),
+                "--encode-vocab" => c.encode_vocab = it.next().zip(it.next()),
+                _ => c.dir = Some(a),
+            }
+        }
+        c
+    }
+}
+
+/// 서버 실행(막힘): 뷰어 명령줄 인자(프로그램 이름 뺀 것, `ondevice view …`)
+pub fn run(args: Vec<String>) {
+    serve(Config::parse(args))
+}
+
+/// 따로 띄운 뷰어(`ondevice view`): 서버 하나를 작은 루프로(스레드 없음). 폴더는 50 ms 마다 본다
+pub fn serve(c: Config) {
+    let mut poll = common::rt::Poll::new();
+    let w = poll.waker(0);
+    let Some(mut sv) = Server::new(c, w) else { return };
+    sv.register(&mut poll);
+    let mut toks = vec![];
     loop {
-        // in one program every change bumps; a separate viewer also looks at the folder every 50 ms
-        let wait = if memfs::enabled() { Duration::from_secs(10) } else { Duration::from_millis(50) };
-        seen = memfs::wait_change(seen, wait);
+        poll.wait(&mut toks, Some(sv.timeout().unwrap_or(Duration::from_millis(50)).min(Duration::from_millis(50))));
+        for &t in &toks {
+            sv.event(t, &mut poll);
+        }
+        sv.tick(&mut poll);
+    }
+}
+
+/// 이 토큰부터는 뷰어 서버 몫(듣는 소켓, 그 위로 연결마다 하나)
+pub const TOKEN_BASE: u64 = 1 << 32;
+
+/// 연결 하나: 읽던 요청 바이트, 보낼 바이트(보낸 자리까지 버림), 마지막으로 무엇을 한 때
+struct Conn {
+    s: TcpStream,
+    inb: Vec<u8>,
+    out: Vec<u8>,
+    off: usize,
+    last: Instant,
+    keep: bool,
+    /// 이벤트 스트림(/stream · /bstream)이 쥔 연결
+    stream: bool,
+    /// 검색 답을 기다림(작업 풀)
+    busy: bool,
+    /// 쓸 자리를 기다리는 중(epoll 관심에 쓰기)
+    want_out: bool,
+}
+
+/// 뷰어 서버: 처리 루프의 epoll 에 듣는 소켓과 연결을 걸어 논블로킹으로 읽고 쓴다(스레드 없음).
+/// 요청 하나는 그 자리에서 답을 짓고(파일 바이트는 memfs 의 것), 글 검색(인코더)만 작업 풀에서 돌려 끝나면 루프를 깨운다.
+/// 이벤트 스트림(/stream · /bstream)은 memfs 가 바뀔 때(같은 프로세스: 걸 때 루프를 깨움, 따로 띄운 뷰어: 50 ms 마다 폴더) 페이지마다 새 것만 보낸다
+pub struct Server {
+    st: Arc<State>,
+    l: TcpListener,
+    conns: HashMap<u64, Conn>,
+    next: u64,
+    seen: u64,
+    last_other: u64,
+    quiet: Instant,
+    search: (std::sync::mpsc::Sender<(u64, Vec<u8>)>, std::sync::mpsc::Receiver<(u64, Vec<u8>)>),
+    /// 검색 요청 → 검색 전용 스레드
+    jobs: std::sync::mpsc::Sender<SearchJob>,
+}
+
+/// 검색 하나: 연결, 요청 문맥(gzip · keep), 질의
+struct SearchJob {
+    id: u64,
+    ctx: ReqCtx,
+    q: HashMap<String, String>,
+}
+
+/// 검색 전용 스레드: 글 인코더(rayon)는 이 스레드가 가진 작은 풀(4 일꾼)에서만 돌고, 검색은 한 번에 하나씩.
+/// 쌓인 요청은 한꺼번에 꺼내 닫힌 연결(취소된 앞 글자)은 버리고, 같은 질의는 한 번만 계산해 모두에 답한다(치는 동안 줄이 늘지 않게).
+/// 전역 풀(위치 추적 · 물체 기억 · 다시 쌓기)과 나누지 않아 그쪽 긴 일에 막히지 않고, 그쪽도 검색에 막히지 않는다.
+/// 시작할 때 인코더를 미리 올려 첫 검색이 모델 읽기를 기다리지 않게 한다
+fn search_thread(st: Arc<State>, out: std::sync::mpsc::Sender<(u64, Vec<u8>)>, w: Arc<common::rt::Waker>) -> std::sync::mpsc::Sender<SearchJob> {
+    let (tx, rx) = std::sync::mpsc::channel::<SearchJob>();
+    let _ = std::thread::Builder::new().name("search".into()).spawn(move || {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).thread_name(|i| format!("search-{i}")).build().expect("search pool");
+        #[cfg(feature = "search")]
+        pool.install(|| {
+            if let Some(e) = st.text_enc.get_or_init(|| st.text_src.as_ref().and_then(|(m, vocab)| search::load_encoder(m, vocab.as_deref()))) {
+                let _ = e.encode("warm up");
+            }
+        });
+        while let Ok(first) = rx.recv() {
+            let mut batch = vec![first];
+            batch.extend(rx.try_iter());
+            {
+                let mut gone = st.gone.lock().unwrap();
+                batch.retain(|j| !gone.remove(&j.id));
+                if gone.len() > 4096 {
+                    gone.clear();
+                }
+            }
+            // 같은 질의(그리고 같은 gzip · keep)끼리 한 번: 줄 글자 순서는 열쇠 순서로 맞춤
+            let key = |j: &SearchJob| {
+                let mut kv: Vec<_> = j.q.iter().collect();
+                kv.sort();
+                (format!("{kv:?}"), j.ctx.gzip, j.ctx.keep)
+            };
+            let mut done: Vec<((String, bool, bool), Vec<u8>)> = vec![];
+            for j in batch {
+                let kk = key(&j);
+                let body = match done.iter().find(|(k, _)| *k == kk) {
+                    Some((_, b)) => b.clone(),
+                    None => {
+                        let b = pool.install(|| {
+                            REQ.with(|r| *r.borrow_mut() = ReqCtx { gzip: j.ctx.gzip, keep: j.ctx.keep, ..Default::default() });
+                            let mut out = Vec::new();
+                            let line = format!("GET /api/search-now?{} HTTP/1.1", j.q.iter().map(|(k, v)| format!("{k}={}", enc_uri(v))).collect::<Vec<_>>().join("&"));
+                            handle_one(&mut out, &st, &line);
+                            out
+                        });
+                        done.push((kk, b.clone()));
+                        b
+                    }
+                };
+                let _ = out.send((j.id, body));
+                w.wake();
+            }
+        }
+    });
+    tx
+}
+
+impl Server {
+    /// 설정을 읽고 듣는 소켓을 연다. waker: 검색이 끝나거나 memfs 가 바뀌면 루프를 깨움. `--encode-vocab` 이면 그 일만 하고 None
+    pub fn new(c: Config, waker: Arc<common::rt::Waker>) -> Option<Server> {
+        let Config { dir, port, bind, search_model, vocab, encode_vocab } = c;
+        #[cfg(not(feature = "search"))]
+        let _ = &vocab;
+        // word vectors for a name list, made once (on a PC): sgview --search-model <dir> --encode-vocab <names.txt> <out>
+        if let Some((list, out)) = &encode_vocab {
+            #[cfg(feature = "search")]
+            match search_model.as_deref().ok_or("--encode-vocab needs --search-model <dir>".to_string()).and_then(|m| search::encode_vocab(Path::new(m), Path::new(list), Path::new(out))) {
+                Ok(n) => {
+                    eprintln!("{n} names → {out}");
+                    return None;
+                }
+                Err(e) => {
+                    eprintln!("encode-vocab: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(feature = "search"))]
+            {
+                eprintln!("encode-vocab {list} {out}: built without the search feature");
+                std::process::exit(1);
+            }
+        }
+        let dir = match dir {
+            Some(d) => PathBuf::from(d),
+            None => {
+                eprintln!("usage: sgview <memory_dir> [--port 8080] [--bind 0.0.0.0] [--search-model <dir>] [--vocab <word vectors>]");
+                std::process::exit(2);
+            }
+        };
+        let st = Arc::new(State { dir, walls: Mutex::new(None), view: Mutex::new(None), maps: Mutex::new(MapHist { vers: Vec::new() }), streams: Mutex::new(Vec::new()), gone: Mutex::new(Default::default()),
+            parts: Mutex::new(None), octidx: Mutex::new(None),
+            #[cfg(feature = "search")]
+            text_src: search_model.clone().map(|m| (m, vocab.clone())),
+            #[cfg(feature = "search")]
+            text_enc: std::sync::OnceLock::new() });
+        let l = TcpListener::bind((bind.as_str(), port)).unwrap_or_else(|e| {
+            eprintln!("cannot listen on {}:{}: {}", bind, port, e);
+            std::process::exit(1);
+        });
+        let _ = l.set_nonblocking(true);
+        #[cfg(not(feature = "search"))]
+        if search_model.is_some() {
+            eprintln!("search: built without the search feature — searching by name only");
+        }
+        eprintln!("sgview: http://localhost:{}  (memory dir {})", port, st.dir.display());
+        let w2 = waker.clone();
+        memfs::on_change(move || w2.wake());
+        let search: (std::sync::mpsc::Sender<(u64, Vec<u8>)>, std::sync::mpsc::Receiver<(u64, Vec<u8>)>) = std::sync::mpsc::channel();
+        let jobs = search_thread(st.clone(), search.0.clone(), waker);
+        Some(Server { st, l, conns: HashMap::new(), next: 0, seen: u64::MAX, last_other: u64::MAX, quiet: Instant::now(), search, jobs })
+    }
+
+    /// 듣는 소켓을 루프 epoll 에 건다
+    pub fn register(&self, poll: &mut common::rt::Poll) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            poll.add_fd(self.l.as_raw_fd(), TOKEN_BASE, false);
+        }
+        let _ = poll;
+    }
+
+    /// 다음에 봐야 할 때(쉬는 연결 닫기 5 초, 스트림 살아 있음 표시 10 초)
+    pub fn timeout(&self) -> Option<Duration> {
+        // epoll 이 없는 곳(윈도우 PC): 소켓을 이벤트로 못 받으니 20 ms 마다 깨어 tick 이 직접 본다
+        #[cfg(not(target_os = "linux"))]
+        return Some(Duration::from_millis(20));
+        #[allow(unreachable_code)]
+        if self.conns.is_empty() {
+            return None;
+        }
+        let idle = self.conns.values().filter(|c| !c.stream && !c.busy).map(|c| Duration::from_secs(5).saturating_sub(c.last.elapsed())).min();
+        let keep = self.conns.values().any(|c| c.stream).then(|| KEEPALIVE.saturating_sub(self.quiet.elapsed()));
+        match (idle, keep) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// 루프가 받은 토큰 하나(이 서버 몫이 아니면 무시)
+    pub fn event(&mut self, tok: u64, poll: &mut common::rt::Poll) {
+        if tok < TOKEN_BASE {
+            return;
+        }
+        if tok == TOKEN_BASE {
+            self.accept(poll);
+            return;
+        }
+        let id = tok - TOKEN_BASE - 1;
+        self.read(id, poll);
+        self.flush(id, poll);
+    }
+
+    fn accept(&mut self, poll: &mut common::rt::Poll) {
+        while let Ok((c, _)) = self.l.accept() {
+            let _ = c.set_nonblocking(true);
+            let _ = c.set_nodelay(true);
+            let id = self.next;
+            self.next += 1;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                poll.add_fd(c.as_raw_fd(), TOKEN_BASE + 1 + id, false);
+            }
+            self.conns.insert(id, Conn { s: c, inb: Vec::new(), out: Vec::new(), off: 0, last: Instant::now(), keep: true, stream: false, busy: false, want_out: false });
+        }
+        let _ = poll;
+    }
+
+    fn close(&mut self, id: u64, poll: &mut common::rt::Poll) {
+        if let Some(c) = self.conns.remove(&id) {
+            if c.busy {
+                self.st.gone.lock().unwrap().insert(id);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                poll.del_fd(c.s.as_raw_fd());
+            }
+            let _ = c;
+        }
+        let _ = poll;
+        self.st.streams.lock().unwrap().retain(|s| s.id != id);
+    }
+
+    /// 읽을 수 있는 만큼 읽고, 다 온 요청은 차례대로 답한다
+    fn read(&mut self, id: u64, poll: &mut common::rt::Poll) {
+        let Some(c) = self.conns.get_mut(&id) else { return };
+        let mut buf = [0u8; 4096];
+        let mut eof = false;
+        loop {
+            match c.s.read(&mut buf) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => c.inb.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    eof = true;
+                    break;
+                }
+            }
+        }
+        c.last = Instant::now();
+        if c.stream {
+            // 페이지가 스트림에 보내는 것은 없음: 닫혔는지만
+            c.inb.clear();
+            if eof {
+                self.close(id, poll);
+            }
+            return;
+        }
+        while !c.busy && c.keep {
+            let Some(end) = c.inb.windows(4).position(|w| w == b"\r\n\r\n") else { break };
+            let req: Vec<u8> = c.inb.drain(..end + 4).collect();
+            let text = String::from_utf8_lossy(&req);
+            let mut lines = text.split("\r\n");
+            let line = lines.next().unwrap_or("").to_string();
+            let mut ctx = ReqCtx { keep: line.trim_end().ends_with("HTTP/1.1"), ..Default::default() };
+            for h in lines {
+                let Some((k, v)) = h.split_once(':') else { continue };
+                let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+                match k.as_str() {
+                    "accept-encoding" => ctx.gzip = v.split(',').any(|e| e.trim().split(';').next() == Some("gzip")),
+                    "if-none-match" => ctx.if_none_match = Some(v.to_string()),
+                    "connection" => {
+                        let v = v.to_ascii_lowercase();
+                        if v.contains("close") {
+                            ctx.keep = false;
+                        } else if v.contains("keep-alive") {
+                            ctx.keep = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            REQ.with(|r| *r.borrow_mut() = ctx);
+            let mut out = Vec::new();
+            handle_one(&mut out, &self.st, &line);
+            let ctx = REQ.with(|r| r.borrow().clone());
+            c.keep = ctx.keep;
+            if let Some(bin) = ctx.stream {
+                let head = if bin {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n"
+                };
+                c.out.extend_from_slice(head.as_bytes());
+                c.stream = true;
+                c.keep = true;
+                self.st.streams.lock().unwrap().push(StreamClient { id, vv: String::new(), pv: String::new(), bin: bin.then(delta::Client::default) });
+                self.seen = u64::MAX; // 새 페이지에 지금 있는 것을 보냄
+                break;
+            }
+            if let Some(q) = ctx.search {
+                // 글 인코더(보드 약 75 ms)는 검색 전용 스레드에서(search_thread): 끝나면 답을 걸고 루프를 깨움
+                c.busy = true;
+                let _ = self.jobs.send(SearchJob { id, ctx: ReqCtx { gzip: ctx.gzip, keep: ctx.keep, ..Default::default() }, q });
+                break;
+            }
+            c.out.extend_from_slice(&out);
+        }
+        if eof && c.busy {
+            // 검색을 기다리던 페이지가 끊음(다음 글자로 앞 요청 취소): 검색 스레드가 건너뛰게 표시하고 닫음
+            self.close(id, poll);
+            return;
+        }
+        if eof && !c.busy {
+            c.keep = false;
+            if c.out.len() <= c.off {
+                self.close(id, poll);
+            }
+        }
+    }
+
+    /// 보낼 바이트를 쓸 수 있는 만큼(남으면 쓸 자리를 기다림, 다 썼고 닫을 연결이면 닫음)
+    fn flush(&mut self, id: u64, poll: &mut common::rt::Poll) {
+        let Some(c) = self.conns.get_mut(&id) else { return };
+        while c.off < c.out.len() {
+            match c.s.write(&c.out[c.off..]) {
+                Ok(0) => break,
+                Ok(n) => c.off += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.close(id, poll);
+                    return;
+                }
+            }
+        }
+        if c.off >= c.out.len() {
+            c.out.clear();
+            c.off = 0;
+        } else if c.off > (1 << 20) {
+            c.out.drain(..c.off);
+            c.off = 0;
+        }
+        let pending = !c.out.is_empty();
+        if pending != c.want_out {
+            c.want_out = pending;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                poll.mod_fd(c.s.as_raw_fd(), TOKEN_BASE + 1 + id, pending);
+            }
+        }
+        if !pending && !c.keep && !c.busy {
+            self.close(id, poll);
+        }
+    }
+
+    /// 루프가 깰 때마다: 끝난 검색 답, 바뀐 것을 스트림 페이지에, 쉬는 연결 닫기
+    pub fn tick(&mut self, poll: &mut common::rt::Poll) {
+        // epoll 이 없는 곳: 새 연결 · 모든 연결의 읽기 · 쓰기를 여기서 직접
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.accept(poll);
+            let ids: Vec<u64> = self.conns.keys().copied().collect();
+            for id in ids {
+                self.read(id, poll);
+                self.flush(id, poll);
+            }
+        }
+        while let Ok((id, out)) = self.search.1.try_recv() {
+            if let Some(c) = self.conns.get_mut(&id) {
+                c.out.extend_from_slice(&out);
+                c.busy = false;
+                c.last = Instant::now();
+                // 검색을 기다리는 동안 온 다음 요청
+                self.read(id, poll);
+                self.flush(id, poll);
+            }
+        }
+        let now = memfs::change();
+        let keepalive = self.quiet.elapsed() > KEEPALIVE;
+        let folder = !memfs::enabled(); // 따로 띄운 뷰어: 폴더를 볼 때마다
+        if now != self.seen || keepalive || folder {
+            self.seen = now;
+            self.push_streams(keepalive, false);
+        }
+        let idle: Vec<u64> = self.conns.iter().filter(|(_, c)| !c.stream && !c.busy && c.last.elapsed() > Duration::from_secs(5)).map(|(k, _)| *k).collect();
+        for id in idle {
+            self.close(id, poll);
+        }
+        // 스트림이 막힌 페이지(보낼 바이트 32 MB 넘게 쌓임)는 끊음: 다른 페이지를 붙잡지 않게
+        let stuck: Vec<u64> = self.conns.iter().filter(|(_, c)| c.out.len() - c.off > (32 << 20)).map(|(k, _)| *k).collect();
+        for id in stuck {
+            self.close(id, poll);
+        }
+        let ids: Vec<u64> = self.conns.iter().filter(|(_, c)| c.out.len() > c.off).map(|(k, _)| *k).collect();
+        for id in ids {
+            self.flush(id, poll);
+        }
+        // 청크 점이 남은 페이지: 보낼 바이트가 반 넘게 빠졌으면 다음 몫을 짬(지도가 그대로여도)
+        let more = self.st.streams.lock().unwrap().iter().any(|s| {
+            s.bin.as_ref().is_some_and(|b| b.pts_pending) && self.conns.get(&s.id).is_some_and(|c| c.out.len() - c.off < delta::PTS_BUDGET / 2)
+        });
+        if more {
+            self.push_streams(false, true);
+            let ids: Vec<u64> = self.conns.iter().filter(|(_, c)| c.out.len() > c.off).map(|(k, _)| *k).collect();
+            for id in ids {
+                self.flush(id, poll);
+            }
+        }
+    }
+
+    /// 열린 스트림 페이지마다 새 것만: pose.json 만 바뀌었으면 위치만, 아니면 view 판 · 지도 · 점 목록까지
+    fn push_streams(&mut self, keepalive: bool, more_pts: bool) {
+        let st = self.st.clone();
+        let pp = st.dir.join("pose.json");
         let mut cl = st.streams.lock().unwrap();
         if cl.is_empty() {
-            continue;
+            return;
         }
+        // 페이지마다 아직 못 보낸 바이트: 청크 점은 그만큼 줄여 담음(느린 링크에서 쌓이지 않게)
+        let backlog: HashMap<u64, usize> = self.conns.iter().map(|(k, c)| (*k, c.out.len() - c.off)).collect();
+        let conns = &mut self.conns;
+        let mut send = |id: u64, b: &[u8]| {
+            if let Some(c) = conns.get_mut(&id) {
+                c.out.extend_from_slice(b);
+            }
+        };
+        // pose.json 만 바뀜(장면 사이 위치 200 Hz): 위치만 보내고 view · 지도 · 점 목록은 보지 않음
+        let oth = memfs::other();
+        if memfs::enabled() && oth == self.last_other && !keepalive && !more_pts {
+            if let Some((v, b)) = memfs::get(&pp) {
+                let b = b.trim_ascii();
+                if b.starts_with(b"{") && b.ends_with(b"}") {
+                    let pose = Some((v.clone(), Arc::new(b.to_vec())));
+                    let e = std::str::from_utf8(b).ok().map(|t| sse("fpose", &t.replace('\n', " ")));
+                    for c in cl.iter_mut() {
+                        match c.bin.as_mut() {
+                            Some(bc) => {
+                                if let Some(f) = delta::pose_frame(bc, &pose) {
+                                    send(c.id, &f);
+                                }
+                            }
+                            None => {
+                                if let Some(e) = &e {
+                                    if c.pv != v {
+                                        c.pv = v.clone();
+                                        send(c.id, e.as_bytes());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.quiet = Instant::now();
+                }
+            }
+            return;
+        }
+        self.last_other = oth;
         let vv = view_ver(&st);
-        let pose = file_ver(&pp).and_then(|v| {
+        let pose_t = file_ver(&pp).and_then(|v| {
             let t = read_file(&pp)?;
-            let t = std::str::from_utf8(t.trim_ascii()).ok()?;
-            // a half-written file is skipped; the next look sees it again
-            (t.starts_with('{') && t.ends_with('}')).then(|| (v, sse("fpose", &t.replace('\n', " "))))
+            let b = t.trim_ascii();
+            (b.starts_with(b"{") && b.ends_with(b"}")).then(|| (v, Arc::new(b.to_vec())))
         });
-        let keep = quiet.elapsed() > Duration::from_secs(10);
+        let pose_sse = pose_t.as_ref().and_then(|(v, b)| std::str::from_utf8(b).ok().map(|t| (v.clone(), sse("fpose", &t.replace('\n', " ")))));
         let mut any = false;
-        // binary pages: the camera pose goes out first on its own (the view split / map / octree list below can take
-        // tens of ms when a new view arrives), then the view split once, the map and octree list read once, then a frame per page with only what it lacks
-        if cl.iter().any(|c| c.bin.is_some()) {
-            let pose = file_ver(&pp).and_then(|v| {
-                let t = read_file(&pp)?;
-                let b = t.trim_ascii();
-                (b.starts_with(b"{") && b.ends_with(b"}")).then(|| (v, Arc::new(b.to_vec())))
-            });
-            cl.retain_mut(|c| match c.bin.as_mut().and_then(|b| delta::pose_frame(b, &pose)) {
-                Some(f) => c.s.write_all(&f).is_ok(),
-                None => true,
-            });
+        // binary pages: the camera pose goes out first on its own, then the view split once, the map and octree list read once, then a frame per page with only what it lacks
+        let has_bin = cl.iter().any(|c| c.bin.is_some());
+        if has_bin {
+            for c in cl.iter_mut() {
+                if let Some(f) = c.bin.as_mut().and_then(|b| delta::pose_frame(b, &pose_t)) {
+                    send(c.id, &f);
+                }
+            }
         }
-        let now = cl.iter().any(|c| c.bin.is_some()).then(|| {
+        let now = has_bin.then(|| {
             let view = load_view(&st).and_then(|v| delta::parts(&st.parts, &v).map(|p| (v, p)));
             let map = current_map(&st);
             let oct = view.as_ref().and_then(|(_, p)| p.oct_ref()).and_then(|(run, path, ver)| delta::oct_idx(&st.octidx, &st.dir, run, &path, ver));
-            let pose = file_ver(&pp).and_then(|v| {
-                let t = read_file(&pp)?;
-                let b = t.trim_ascii();
-                (b.starts_with(b"{") && b.ends_with(b"}")).then(|| (v, Arc::new(b.to_vec())))
-            });
-            (view, map, oct, pose)
+            (view, map, oct, pose_t.clone())
         });
         let hist = now.as_ref().map(|_| st.maps.lock().unwrap().vers.clone()).unwrap_or_default();
-        cl.retain_mut(|c| {
+        for c in cl.iter_mut() {
             if let Some(b) = c.bin.as_mut() {
                 let (view, map, oct, pose) = now.as_ref().unwrap();
-                let n = delta::Now { view: view.clone(), map: map.clone(), map_hist: &hist, oct: oct.clone(), pose: pose.clone() };
-                let f = delta::frame(b, &n).or_else(|| keep.then(|| vec![0u8; 4]));
-                any |= f.is_some();
-                return f.is_none_or(|f| c.s.write_all(&f).is_ok());
+                let budget = delta::PTS_BUDGET.saturating_sub(backlog.get(&c.id).copied().unwrap_or(0));
+                let n = delta::Now { view: view.clone(), map: map.clone(), map_hist: &hist, oct: oct.clone(), pose: pose.clone(), root: &st.dir, pts_budget: budget };
+                if let Some(f) = delta::frame(b, &n).or_else(|| keepalive.then(|| vec![0u8; 4])) {
+                    any = true;
+                    send(c.id, &f);
+                }
+                continue;
             }
             let mut out = String::new();
             if let Some(v) = &vv {
@@ -911,108 +1357,42 @@ fn stream_pusher(st: Arc<State>) {
                     c.vv = v.clone();
                 }
             }
-            if let Some((v, e)) = &pose {
+            if let Some((v, e)) = &pose_sse {
                 if *v != c.pv {
                     out.push_str(e);
                     c.pv = v.clone();
                 }
             }
-            if out.is_empty() && keep {
+            if out.is_empty() && keepalive {
                 out.push_str(": keepalive\n\n");
             }
             any |= !out.is_empty();
-            out.is_empty() || c.s.write_all(out.as_bytes()).is_ok()
-        });
+            if !out.is_empty() {
+                send(c.id, out.as_bytes());
+            }
+        }
         if any {
-            quiet = std::time::Instant::now();
+            self.quiet = Instant::now();
         }
     }
+
+    /// 열린 연결 수(계측)
+    pub fn conns(&self) -> usize {
+        self.conns.len()
+    }
 }
 
-/// PAM: 더한 끝점 처리 함수(경로, 질의 인자) → (상태, 형식, 본문). 없으면 원래 끝점으로
-pub type Extra = Arc<dyn Fn(&str, &HashMap<String, String>) -> Option<(u16, &'static str, Vec<u8>)> + Send + Sync>;
-static EXTRA: std::sync::OnceLock<Extra> = std::sync::OnceLock::new();
-/// 더한 끝점을 건다(서버를 띄우기 전에 한 번)
-pub fn set_extra(f: Extra) {
-    let _ = EXTRA.set(f);
-}
-
-/// 뷰어 서버 설정(명령줄을 `Config::parse` 로 한 번 읽은 것)
-#[derive(Clone, Debug, Default)]
-pub struct Config {
-    pub dir: Option<String>,
-    pub port: u16,
-    pub bind: String,
-}
-
-impl Config {
-    /// 뷰어 인자(프로그램 이름 뺀 것): `<기억 폴더> [--port 8080] [--bind 0.0.0.0] `
-    pub fn parse(args: Vec<String>) -> Config {
-        let mut c = Config { port: 8080, bind: "0.0.0.0".into(), ..Default::default() };
-        let mut it = args.into_iter();
-        while let Some(a) = it.next() {
-            match a.as_str() {
-                "--port" => c.port = it.next().and_then(|v| v.parse().ok()).unwrap_or(c.port),
-                "--bind" => c.bind = it.next().unwrap_or(c.bind),
-                _ => c.dir = Some(a),
-            }
+/// 검색어를 다시 요청 줄로(풀에서 같은 처리기를 부를 때)
+fn enc_uri(v: &str) -> String {
+    let mut o = String::new();
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            o.push(b as char);
+        } else {
+            o.push_str(&format!("%{b:02X}"));
         }
-        c
     }
-}
-
-/// HTTP connection threads (the page opens up to 6 sockets per host)
-const HTTP_THREADS: usize = 8;
-
-/// 서버 실행(막힘): 뷰어 명령줄 인자(프로그램 이름 뺀 것, `ondevice view …`)
-pub fn run(args: Vec<String>) {
-    serve(Config::parse(args))
-}
-
-/// 서버 실행(막힘): 읽어 둔 설정으로. `ondevice --serve` 는 이것을 스레드로 부른다
-pub fn serve(c: Config) {
-    serve_with(c, EXTRA.get().cloned())
-}
-
-/// PAM: 서버마다 다른 더한 끝점으로(한 프로세스가 8092 · 8093 을 함께)
-pub fn serve_with(c: Config, extra: Option<Extra>) {
-    let Config { dir, port, bind } = c;
-    let dir = match dir {
-        Some(d) => PathBuf::from(d),
-        None => {
-            eprintln!("usage: sgview <memory_dir> [--port 8080] [--bind 0.0.0.0]");
-            std::process::exit(2);
-        }
-    };
-    let st = Arc::new(State { dir, extra, walls: Mutex::new(None), view: Mutex::new(None), maps: Mutex::new(MapHist { vers: Vec::new() }), streams: Mutex::new(Vec::new()),
-        parts: Mutex::new(None), octidx: Mutex::new(None) });
-    let l = TcpListener::bind((bind.as_str(), port)).unwrap_or_else(|e| {
-        eprintln!("cannot listen on {}:{}: {}", bind, port, e);
-        std::process::exit(1);
-    });
-    eprintln!("sgview: http://localhost:{}  (memory dir {})", port, st.dir.display());
-    {
-        let st2 = st.clone();
-        std::thread::Builder::new().name("sgview-stream".into()).spawn(move || stream_pusher(st2)).unwrap();
-    }
-    // a small fixed pool of connection threads: the page keeps a few keep-alive sockets (idle ones close after 5 s);
-    // /stream sockets go to the one pusher thread
-    let (tx, rx) = std::sync::mpsc::channel::<TcpStream>();
-    let rx = Arc::new(Mutex::new(rx));
-    for i in 0..HTTP_THREADS {
-        let (st, rx) = (st.clone(), rx.clone());
-        std::thread::Builder::new().name(format!("sgview-http{i}")).spawn(move || loop {
-            let c = rx.lock().unwrap().recv();
-            match c {
-                Ok(c) => handle(c, st.clone()),
-                Err(_) => return,
-            }
-        }).unwrap();
-    }
-    for c in l.incoming().flatten() {
-        let _ = c.set_nodelay(true);
-        let _ = tx.send(c);
-    }
+    o
 }
 
 #[cfg(test)]

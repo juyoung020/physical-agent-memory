@@ -87,12 +87,7 @@ pub struct GtsamOptimizer(pub crate::graph::OptimizerParams);
 impl PoseGraphOptimizer for GtsamOptimizer {
     fn optimize(&mut self, root: i32, poses: &BTreeMap<i32, Tf>, links: &LinkMap) -> OptOut {
         let p: BTreeMap<i32, [f32; 12]> = poses.iter().map(|(k, v)| (*k, v.0)).collect();
-        let mut l: Vec<crate::graph::Link> = links.iter().map(|(_, l)| crate::graph::Link { from: l.from, to: l.to, kind: l.ty as i32, transform: l.t.0, inf: l.inf }).collect();
-        // PAM: 팔 FK 사전 링크(뿌리 → 노드): 시각 오도메트리 표류를 FK 에 묶음, 루프 클로저 · 시각 링크는 그 위의 보정
-        let ids: Vec<i32> = poses.keys().copied().collect();
-        for (a, b, t, inf) in crate::prior::graph_links(root, &ids) {
-            l.push(crate::graph::Link { from: a, to: b, kind: crate::graph::link_type::USER_CLOSURE, transform: t.0, inf });
-        }
+        let l: Vec<crate::graph::Link> = links.iter().map(|(_, l)| crate::graph::Link { from: l.from, to: l.to, kind: l.ty as i32, transform: l.t.0, inf: l.inf }).collect();
         match crate::graph::optimize(root, &p, &l, &self.0) {
             Ok(o) => OptOut { poses: o.poses.into_iter().map(|(k, v)| (k, Tf(v))).collect(), error: o.final_error, iterations: o.iterations },
             Err(e) => panic!("그래프 최적화 설정 밖: {e}"),
@@ -130,6 +125,9 @@ pub struct NodeInput {
     pub image_size: (u32, u32),
     /// 이 id 부터의 노드는 이어 붙인(임시) 구간: 루프 보정 크기 검사에서 빼서 루프가 그 구간을 제자리로 옮길 수 있게(0 = 없음)
     pub prov_from: i32,
+    /// 신경망 루프: (질의 노드, 예전 노드, 질의 → 예전 몸체 변환, 이동 · 회전 표준편차 m · rad).
+    /// 이번 단계에 다른 루프 후보가 없을 때 그대로 루프 링크로
+    pub lc_link: Option<(i32, i32, Tf, [f64; 2])>,
 }
 
 /// 한 번의 결과 요약(검증·통계용)
@@ -144,7 +142,11 @@ pub struct StepInfo {
     pub rejected: bool,
     /// 루프 클로저 최적화가 옮긴 기존 노드 최대(m, rad)와, 그 크기 때문에 버렸는지
     pub max_correction: (f32, f32),
+    /// 같은 최적화에서 옮겨진 노드 최대(m, 다른 지도 노드 포함: 새 지도를 옛 지도에 이을 때 옮겨지는 쪽)
+    pub max_moved_all: f32,
     pub rejected_by_correction: u32,
+    /// 이번 단계에 들어가 최적화를 통과한 신경망 루프 링크 수(0 · 1)
+    pub lc_links: u32,
 }
 
 /// 설정(우리 ini 와 Parameters.h 기본값)
@@ -424,6 +426,23 @@ impl Slam {
         self.forced_hyp = 0;
         self.info.highest = self.highest;
         let mut added: Vec<(i32, i32)> = Vec::new();
+        let mut geo = false;
+        // 신경망 루프: 낱말 루프 후보가 없을 때, 검증된 상대 위치를 그대로 루프 링크로
+        if let (0, Some((from, to, t, sd))) = (self.loop_hyp.0, inp.lc_link) {
+            if from != to && self.mem.sig(from).is_some() && self.mem.sig(to).is_some() {
+                let mut inf = [0.0; 36];
+                for i in 0..3 {
+                    inf[i * 7] = 1.0 / (sd[0] * sd[0]);
+                    inf[(i + 3) * 7] = 1.0 / (sd[1] * sd[1]);
+                }
+                if self.mem.add_link(Link::new(from, to, LinkType::GlobalClosure, t, inf)) {
+                    added.push((from, to));
+                    self.loop_hyp = (to, 1.0);
+                    geo = true;
+                    self.info.lc_links += 1;
+                }
+            }
+        }
         let mut last_prox = 0;
         let mut suppressed = 0;
         if self.p.local_radius > 0.0 && s.weight >= 0 && self.opt.iterations() != 0 && (!small || !loc_prev) {
@@ -529,7 +548,7 @@ impl Slam {
                 }
             }
         }
-        if self.loop_hyp.0 > 0 {
+        if self.loop_hyp.0 > 0 && !geo {
             if suppressed == 0 {
                 let r = self.compute_transform(self.loop_hyp.0, sid, Tf::NULL);
                 rejected = r.t.is_null();
@@ -548,8 +567,7 @@ impl Slam {
             }
         }
         let s_weight = self.mem.sig(sid).map(|s| s.weight).unwrap_or(-9);
-        // PAM: FK 사전이 있으면 노드마다 최적화(사전 링크가 표류를 묶음)
-        if s_weight != -1 && (self.loop_hyp.0 > 0 || last_prox > 0 || crate::prior::active()) {
+        if s_weight != -1 && (self.loop_hyp.0 > 0 || last_prox > 0) {
             let mut poses = self.optimized.clone();
             let (ok, cons, iters) = self.optimize_current_map(sid, &mut poses);
             let mut update = true;
@@ -563,7 +581,12 @@ impl Slam {
                     let (mut ml, mut ma) = (0f32, 0f32);
                     // 루프 상대 노드가 속한 지도의 노드만 본다: 다른 지도와 이어 붙일 때(새 지도 → 옛 지도) 새 지도 쪽이 크게 옮겨지는 건 정상
                     let tgt_map = added.first().and_then(|(_, b)| self.mem.sig(*b)).map(|s| s.map_id);
+                    let mut mall = 0f32;
                     for (id, np) in poses.iter() {
+                        if let Some(op) = self.optimized.get(id) {
+                            let v = op.inverse().mul(np).xyz_rpy();
+                            mall = mall.max((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
+                        }
                         if tgt_map.is_some() && self.mem.sig(*id).map(|s| s.map_id) != tgt_map {
                             continue;
                         }
@@ -578,12 +601,14 @@ impl Slam {
                     }
                     reject = (self.p.max_correction_lin > 0.0 && ml > self.p.max_correction_lin) || (self.p.max_correction_ang > 0.0 && ma > self.p.max_correction_ang);
                     self.info.max_correction = (ml, ma);
+                    self.info.max_moved_all = mall;
                     if reject {
                         self.info.rejected_by_correction += 1;
                     }
                 }
             }
             if reject {
+                self.info.lc_links = 0;
                 for (a, b) in &added {
                     self.mem.remove_link(*a, *b);
                 }
@@ -993,6 +1018,6 @@ mod refdump;
 
 impl Default for NodeInput {
     fn default() -> Self {
-        NodeInput { features: NodeFeatures::default(), stamp: 0.0, pose: Tf::NULL, cov: [0.0; 36], velocity: Vec::new(), image_size: (0, 0), prov_from: 0 }
+        NodeInput { features: NodeFeatures::default(), stamp: 0.0, pose: Tf::NULL, cov: [0.0; 36], velocity: Vec::new(), image_size: (0, 0), prov_from: 0, lc_link: None }
     }
 }

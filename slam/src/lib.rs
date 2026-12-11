@@ -8,16 +8,25 @@ pub mod graph;
 pub mod io;
 pub mod loopclose;
 pub mod odom;
-pub mod prior;
 pub mod klt;
 pub mod params;
 pub mod register;
 pub mod stream;
 pub mod app;
+pub mod backend;
+#[cfg(feature = "rtabmap")]
+pub mod rtab;
 pub mod bufpool;
 pub mod simd;
+pub mod imu;
+// 루프 · 재위치 신경망 경로(MegaLoc 후보 · XFeat 검증 · 중력 고정 검증, docs/loop_closure_npu.md), 앱 연결은 lcnet
+pub mod lcnet;
+pub mod place;
+pub mod xfeat;
+pub mod lcverify;
+pub mod nnrun;
 
-use nalgebra::{Isometry3, Point3};
+use nalgebra::{Isometry3, Matrix3, Point3, Rotation3, Translation3, UnitQuaternion};
 
 /// 강체 변환(회전 + 이동, 미터). RTAB-Map Transform 과 같은 뜻: 몸체 축(x 앞, y 왼쪽, z 위)
 pub type Pose = Isometry3<f64>;
@@ -32,6 +41,8 @@ pub struct Camera {
     pub width: u32,
     pub height: u32,
     pub local: Pose,
+    /// BRIEF 를 점마다 방향(밝기 무게중심)으로 돌려 뽑음(IMU 모드: 굴려도 같은 설명자, `features::describe_oriented`). false = 원본 그대로
+    pub oriented: bool,
 }
 
 /// 한 장면: 회색조(특징점용), 컬러(스트림용, BGR 또는 RGB), 깊이(mm, 컬러 격자에 맞춤)
@@ -50,6 +61,25 @@ pub struct Frame {
     pub depth_raw: DepthBuf,
     pub depth_per_m: f32,
     pub cam: Camera,
+    /// 위치 추적 영상(있으면 원본 RTAB-Map 이 컬러 대신 이것으로 위치를 잡음)
+    pub track: Option<Track>,
+}
+
+/// 위치 추적 영상: D435 왼쪽 적외선(글로벌 셔터) + 그 격자의 정렬 전 깊이(같은 노출에서 계산).
+/// cam.local = 컬러 몸체 → 적외선 광학 축이라 나오는 위치는 컬러 카메라 위치 그대로.
+/// 컬러(롤링 셔터, 깊이와 찍는 순간이 다름)보다 빠르게 돌린 녹화에서 위치가 덜 튐(docs/pose_issues.md "적외선 위치 추적")
+#[derive(Clone)]
+pub struct Track {
+    pub gray: Vec<u8>,
+    pub depth_mm: Vec<u16>,
+    pub cam: Camera,
+}
+
+/// 컬러 몸체 → 적외선(깊이) 광학 축: 컬러 광학 축 회전 · depth_to_color(깊이 점 → 컬러 점, 회전은 열 우선)
+pub fn ir_local(rot_col_major: &[f64; 9], t: &[f64; 3]) -> Pose {
+    let r = Matrix3::new(rot_col_major[0], rot_col_major[3], rot_col_major[6], rot_col_major[1], rot_col_major[4], rot_col_major[7], rot_col_major[2], rot_col_major[5], rot_col_major[8]);
+    let cd = Pose::from_parts(Translation3::new(t[0], t[1], t[2]), UnitQuaternion::from_rotation_matrix(&Rotation3::from_matrix_unchecked(r)));
+    io::optical_rotation() * cd
 }
 
 /// 카메라 입력이면 버려지는 장면의 버퍼를 드라이버에 돌려줌(읽기 스레드가 덮어쓴 장면, 보내지 않은 장면, 기준 장면 등 어디서 버려지든)
