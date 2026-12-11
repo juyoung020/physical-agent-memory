@@ -3,7 +3,7 @@
 //! - 팔: kin 의 FK 로 MJCF 보이는 메쉬(STL)를 놓는다(집게 턱이 사진 아래에 보인다).
 //! - 책상: z = `kin::DESK_Z` 평면, 나뭇결 무늬.
 //! - 물체: 질감 있는 스캔 메쉬(OBJ + 텍스처 PNG, Google Scanned Objects 폴더 형식 `<이름>/meshes/model.obj`).
-//! - 그리기: CPU 삼각형 래스터화 + z-버퍼(원근 보정 텍스처). 깊이는 OpenCV 카메라 z(앞 거리) mm.
+//! - 그리기: GPU 래스터화(`gpu::Raster`, 가시성 버퍼 + 원근 보정 텍스처). 깊이는 OpenCV 카메라 z(앞 거리) mm.
 //!
 //! 장면 파일 줄:
 //! ```text
@@ -35,17 +35,9 @@ pub struct MeshObj {
 struct Texture {
     w: usize,
     h: usize,
-    rgb: Vec<f32>,
+    rgb: Vec<u8>,
 }
 
-impl Texture {
-    fn at(&self, u: f32, v: f32) -> [f32; 3] {
-        let x = ((u - u.floor()) * self.w as f32) as usize % self.w;
-        let y = (((1.0 - (v - v.floor())) * self.h as f32) as usize).min(self.h - 1);
-        let o = (y * self.w + x) * 3;
-        [self.rgb[o], self.rgb[o + 1], self.rgb[o + 2]]
-    }
-}
 
 pub struct Scene {
     pub q0: [f64; 6],
@@ -132,7 +124,7 @@ fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64) -> Re
     let tex = Texture {
         w: img.width() as usize,
         h: img.height() as usize,
-        rgb: img.into_raw().iter().map(|&b| b as f32 / 255.0).collect(),
+        rgb: img.into_raw(),
     };
     // 놓기: 배율 → z 회전 → 바닥(가장 낮은 점)을 책상에, 가로 중심을 (x, y) 에
     let (c, s) = (yaw.cos(), yaw.sin());
@@ -179,13 +171,6 @@ fn load_stl(path: &Path) -> Result<Vec<[[f32; 3]; 3]>, String> {
         .collect())
 }
 
-#[derive(Clone, Copy)]
-enum Mat<'a> {
-    Flat([f32; 3]),
-    Desk,
-    Tex(&'a Texture),
-}
-
 /// 책상 사각형 [x0, x1, y0, y1](m), 높이 kin::DESK_Z
 pub const DESK_RECT: [f64; 4] = [-0.6, 1.1, -1.0, 1.0];
 
@@ -193,8 +178,8 @@ pub struct Renderer {
     meshes: HashMap<String, Vec<[[f32; 3]; 3]>>,
     pub w: usize,
     pub h: usize,
-    zbuf: Vec<f32>,
-    rgb: Vec<f32>,
+    /// GPU 렌더러: (장면 열쇠, 팔 메쉬 이름 순서, 렌더러)
+    gpu: Option<(usize, Vec<String>, gpu::Raster)>,
 }
 
 /// 그림 한 장: RGB8 과 깊이(mm, 0 = 없음)
@@ -203,19 +188,6 @@ pub struct Shot {
     pub depth_mm: Vec<u16>,
 }
 
-const NEAR: f64 = 0.01;
-const LIGHT: V3 = [0.29, 0.19, 0.94];
-
-/// 꼭짓점 하나: 세계 위치 + UV
-type Vtx = (V3, [f32; 2]);
-
-struct Ctx {
-    cam: Pose,
-    f: f64,
-    fy: f64,
-    cx: f64,
-    cy: f64,
-}
 
 impl Renderer {
     /// 로봇 MJCF 옆 `assets/` 의 STL 을 모두 읽는다
@@ -229,165 +201,59 @@ impl Renderer {
                 meshes.insert(name, load_stl(&p)?);
             }
         }
-        Ok(Renderer { meshes, w, h, zbuf: vec![0.0; w * h], rgb: vec![0.0; w * h * 3] })
+        Ok(Renderer { meshes, w, h, gpu: None })
+    }
+
+    /// 장면 삼각형(책상 · 물체 · 팔)을 그리는 순서대로 GPU 에 올린다
+    fn upload(&mut self, scene: &Scene, arm: &[(String, Pose)]) -> Result<(), String> {
+        let z = kin::DESK_Z;
+        let [x0, x1, y0, y1] = DESK_RECT;
+        let d = [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]];
+        let mut tris = vec![];
+        let t = |v: [V3; 3], uv: [[f32; 2]; 3], mat: i32| gpu::Tri { v, uv, mat, pad: 0 };
+        tris.push(t([d[0], d[1], d[2]], [[0.0; 2]; 3], 0));
+        tris.push(t([d[0], d[2], d[3]], [[0.0; 2]; 3], 0));
+        for (i, o) in scene.objs.iter().enumerate() {
+            tris.extend(o.tris.iter().map(|(v, uv)| t(*v, *uv, 1 + i as i32)));
+        }
+        let mut names = vec![];
+        for (name, _) in arm {
+            let Some(m) = self.meshes.get(name) else { continue };
+            let s = -1 - names.len() as i32;
+            tris.extend(m.iter().map(|tr| t(tr.map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]), [[0.0; 2]; 3], s)));
+            names.push(name.clone());
+        }
+        let tex: Vec<gpu::Texture> = scene.objs.iter().map(|o| gpu::Texture { w: o.tex.w, h: o.tex.h, rgb: &o.tex.rgb }).collect();
+        let r = gpu::Raster::new(self.w, self.h, &tris, &tex)?;
+        self.gpu = Some((scene as *const Scene as usize, names, r));
+        Ok(())
     }
 
     pub fn render(&mut self, robot: &Robot, scene: &Scene, q: &[f64; 6]) -> Shot {
         let cam = robot.camera(q);
         let intr = robot.intrinsics(self.w, self.h);
-        self.zbuf.fill(f32::INFINITY);
-        // 배경(책상 밖): 어두운 회색 바닥
-        for px in self.rgb.chunks_mut(3) {
-            px.copy_from_slice(&[0.25, 0.25, 0.27]);
+        let arm = robot.visual_meshes(q);
+        let key = scene as *const Scene as usize;
+        let arm_names: Vec<&String> = arm.iter().map(|(n, _)| n).filter(|n| self.meshes.contains_key(*n)).collect();
+        if self.gpu.as_ref().is_none_or(|(k, names, _)| *k != key || names.iter().ne(arm_names.iter().copied())) {
+            self.gpu = None;
+            self.upload(scene, &arm).expect("GPU 렌더러");
         }
-        let ctx = Ctx { cam, f: intr.f, fy: intr.fy, cx: intr.cx, cy: intr.cy };
-        let z0 = [0.0f32; 2];
-
-        // 책상: 큰 사각형 둘
-        let z = kin::DESK_Z;
-        let [x0, x1, y0, y1] = DESK_RECT;
-        let d = [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]];
-        self.tri(&ctx, [(d[0], z0), (d[1], z0), (d[2], z0)], Mat::Desk);
-        self.tri(&ctx, [(d[0], z0), (d[2], z0), (d[3], z0)], Mat::Desk);
-
-        // 물체 메쉬
-        for o in &scene.objs {
-            for (v, uv) in &o.tris {
-                self.tri(&ctx, [(v[0], uv[0]), (v[1], uv[1]), (v[2], uv[2])], Mat::Tex(&o.tex));
+        let (_, names, r) = self.gpu.as_mut().unwrap();
+        let mut poses = vec![];
+        let mut cols = vec![];
+        for (name, p) in &arm {
+            if !names.contains(name) {
+                continue;
             }
+            poses.push([p.r[0][0], p.r[0][1], p.r[0][2], p.r[1][0], p.r[1][1], p.r[1][2], p.r[2][0], p.r[2][1], p.r[2][2], p.p[0], p.p[1], p.p[2]]);
+            cols.push(if name.starts_with("sts3215") { [0.1, 0.1, 0.1] } else { [1.0, 0.82, 0.12] });
         }
-
-        // 팔 메쉬 전부(Blender 로 그린 사진과 같은 기하)
-        for (name, pose) in robot.visual_meshes(q) {
-            let Some(tris) = self.meshes.get(&name) else { continue };
-            let col = if name.starts_with("sts3215") { [0.1, 0.1, 0.1] } else { [1.0, 0.82, 0.12] };
-            let tris = tris.clone();
-            for t in &tris {
-                let wv = |v: [f32; 3]| -> Vtx { (kin::add(pose.p, kin::mv(&pose.r, [v[0] as f64, v[1] as f64, v[2] as f64])), z0) };
-                self.tri(&ctx, [wv(t[0]), wv(t[1]), wv(t[2])], Mat::Flat(col));
-            }
-        }
-
-        let rgb = self.rgb.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect();
-        let depth_mm = self.zbuf.iter().map(|&z| if z.is_finite() { (z * 1000.0).round().clamp(0.0, 65535.0) as u16 } else { 0 }).collect();
+        let cr = [cam.r[0][0], cam.r[0][1], cam.r[0][2], cam.r[1][0], cam.r[1][1], cam.r[1][2], cam.r[2][0], cam.r[2][1], cam.r[2][2]];
+        let (rgb, depth_mm) = r.render(&cr, &cam.p, &[intr.f, intr.fy, intr.cx, intr.cy], &poses, &cols).expect("GPU 렌더");
         Shot { rgb, depth_mm }
     }
 
-    /// 세계 삼각형 하나: 카메라 틀로 옮기고 가까운 면에서 자른 뒤 그린다
-    fn tri(&mut self, c: &Ctx, w: [Vtx; 3], m: Mat) {
-        let n = kin::unit(kin::cross(kin::sub(w[1].0, w[0].0), kin::sub(w[2].0, w[0].0)));
-        let lam = kin::dot(n, kin::unit(LIGHT)).abs();
-        // 카메라 틀(MuJoCo: x 오른쪽, y 위, −z 앞) → 앞 거리 zf = −z
-        let cv: Vec<(V3, Vtx)> = w.iter().map(|v| (kin::mtv(&c.cam.r, kin::sub(v.0, c.cam.p)), *v)).collect();
-        let zf = |v: &V3| -v[2];
-        if cv.iter().all(|(v, _)| zf(v) < NEAR) {
-            return;
-        }
-        // 가까운 면(zf = NEAR) 자르기
-        let mut poly: Vec<(V3, Vtx)> = Vec::with_capacity(4);
-        for i in 0..3 {
-            let (a, b) = (cv[i], cv[(i + 1) % 3]);
-            let (ia, ib) = (zf(&a.0) >= NEAR, zf(&b.0) >= NEAR);
-            if ia {
-                poly.push(a);
-            }
-            if ia != ib {
-                let t = (NEAR - zf(&a.0)) / (zf(&b.0) - zf(&a.0));
-                let lerp = |x: V3, y: V3| [x[0] + t * (y[0] - x[0]), x[1] + t * (y[1] - x[1]), x[2] + t * (y[2] - x[2])];
-                let tf = t as f32;
-                let uv = [a.1.1[0] + tf * (b.1.1[0] - a.1.1[0]), a.1.1[1] + tf * (b.1.1[1] - a.1.1[1])];
-                poly.push((lerp(a.0, b.0), (lerp(a.1.0, b.1.0), uv)));
-            }
-        }
-        for k in 1..poly.len().saturating_sub(1) {
-            self.raster(c, [poly[0], poly[k], poly[k + 1]], m, lam);
-        }
-    }
-
-    fn raster(&mut self, c: &Ctx, v: [(V3, Vtx); 3], m: Mat, lam: f64) {
-        // 화소 좌표: kin::Intr 규칙(화소 (u, v) 중심 = u + 0.5)
-        let mut s = [[0.0f64; 3]; 3]; // sx, sy, 1/zf
-        for i in 0..3 {
-            let p = v[i].0;
-            let z = -p[2];
-            s[i] = [c.cx + c.f * p[0] / z, c.cy - c.fy * p[1] / z, 1.0 / z];
-        }
-        let area = (s[1][0] - s[0][0]) * (s[2][1] - s[0][1]) - (s[2][0] - s[0][0]) * (s[1][1] - s[0][1]);
-        if area.abs() < 1e-12 {
-            return;
-        }
-        let minx = s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min).floor().max(0.0) as i64;
-        let maxx = s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max).ceil().min(self.w as f64) as i64;
-        let miny = s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min).floor().max(0.0) as i64;
-        let maxy = s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max).ceil().min(self.h as f64) as i64;
-        if minx >= maxx || miny >= maxy {
-            return;
-        }
-        let shade = (0.45 + 0.55 * lam) as f32;
-        for y in miny..maxy {
-            let py = y as f64 + 0.5;
-            for x in minx..maxx {
-                let px = x as f64 + 0.5;
-                let e = |a: usize, b: usize| (s[b][0] - s[a][0]) * (py - s[a][1]) - (s[b][1] - s[a][1]) * (px - s[a][0]);
-                let (w0, w1, w2) = (e(1, 2) / area, e(2, 0) / area, e(0, 1) / area);
-                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                    continue;
-                }
-                let iz = w0 * s[0][2] + w1 * s[1][2] + w2 * s[2][2];
-                let z = (1.0 / iz) as f32;
-                let idx = y as usize * self.w + x as usize;
-                if z >= self.zbuf[idx] {
-                    continue;
-                }
-                self.zbuf[idx] = z;
-                // 원근 보정 가중치
-                let k = [w0 * s[0][2] / iz, w1 * s[1][2] / iz, w2 * s[2][2] / iz];
-                let base = match m {
-                    Mat::Flat(rgb) => rgb,
-                    Mat::Desk => {
-                        let wx = k[0] * v[0].1.0[0] + k[1] * v[1].1.0[0] + k[2] * v[2].1.0[0];
-                        let wy = k[0] * v[0].1.0[1] + k[1] * v[1].1.0[1] + k[2] * v[2].1.0[1];
-                        wood(wx, wy)
-                    }
-                    Mat::Tex(t) => {
-                        let kf = k.map(|x| x as f32);
-                        let u = kf[0] * v[0].1.1[0] + kf[1] * v[1].1.1[0] + kf[2] * v[2].1.1[0];
-                        let vv = kf[0] * v[0].1.1[1] + kf[1] * v[1].1.1[1] + kf[2] * v[2].1.1[1];
-                        t.at(u, vv)
-                    }
-                };
-                // 텍스처 스캔은 빛이 이미 구워져 있어 음영을 약하게
-                let sh = if matches!(m, Mat::Tex(_)) { 0.75 + 0.25 * shade } else { shade };
-                let o = idx * 3;
-                for ch in 0..3 {
-                    self.rgb[o + ch] = base[ch] * sh;
-                }
-            }
-        }
-    }
-}
-
-fn hash(i: i64, j: i64) -> f64 {
-    let mut h = (i.wrapping_mul(374761393) ^ j.wrapping_mul(668265263)) as u64;
-    h = (h ^ (h >> 13)).wrapping_mul(1274126177);
-    ((h ^ (h >> 16)) & 0xffff) as f64 / 65535.0
-}
-
-fn noise(x: f64, y: f64) -> f64 {
-    let (i, j) = (x.floor() as i64, y.floor() as i64);
-    let (fx, fy) = (x - x.floor(), y - y.floor());
-    let (ux, uy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
-    let a = hash(i, j) + ux * (hash(i + 1, j) - hash(i, j));
-    let b = hash(i, j + 1) + ux * (hash(i + 1, j + 1) - hash(i, j + 1));
-    a + uy * (b - a)
-}
-
-/// 밝은 나무 책상: 결은 y 방향, 잡무늬
-fn wood(x: f64, y: f64) -> [f32; 3] {
-    let g = (x * 90.0 + 6.0 * noise(x * 8.0, y * 3.0) + 2.0 * noise(x * 40.0, y * 2.0)).sin() * 0.5 + 0.5;
-    let fine = noise(x * 300.0, y * 25.0);
-    let t = (0.75 * g + 0.25 * fine) as f32;
-    [0.78 - 0.12 * t, 0.62 - 0.12 * t, 0.45 - 0.10 * t]
 }
 
 /// 장면이 고른 훑기 경로

@@ -29,7 +29,7 @@ The arm meshes and the wrist camera come from `~/skillarm/models/so101/so101_tas
 
 ## Rendering
 
-- CPU rasteriser with a z-buffer and perspective-correct textures, 640 × 480.
+- GPU rasteriser with perspective-correct textures, 640 × 480, about 5 ms per frame ([gpu.md](gpu.md#sim-renderer-gpucudarastercu)).
 - Camera pose and intrinsics come from `kin`: FK of the joint values and the MJCF wrist camera (fovy 39.7°).
 - The desk is a wood-grain plane at z = −0.015 m.
 - The gripper jaws are drawn from the arm meshes, so they show in the lower part of each photo.

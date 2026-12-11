@@ -193,3 +193,73 @@ impl Drop for Moge {
         unsafe { pam_moge_destroy(self.raw) }
     }
 }
+
+unsafe extern "C" {
+    fn pam_raster_create(w: i32, h: i32, tris: *const Tri, n: i32, tex: *const u8, tex_bytes: i64, tex_info: *const i64, ntex: i32) -> *mut Raw;
+    fn pam_raster_render(r: *mut Raw, cam_r: *const f64, cam_p: *const f64, k: *const f64, ns: i32, poses: *const f64, cols: *const f32) -> i32;
+    fn pam_raster_rgb(r: *mut Raw) -> *mut u8;
+    fn pam_raster_depth(r: *mut Raw) -> *mut u16;
+    fn pam_raster_tri_size() -> i32;
+    fn pam_raster_destroy(r: *mut Raw);
+}
+
+/// 렌더러 삼각형: 꼭짓점(세계, 팔은 메쉬 틀) · UV · 재질(0 = 책상, 1 + t = 텍스처 t, -1 - s = 팔 자세 칸 s)
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Tri {
+    pub v: [[f64; 3]; 3],
+    pub uv: [[f32; 2]; 3],
+    pub mat: i32,
+    pub pad: i32,
+}
+
+/// 텍스처 하나: RGB8
+pub struct Texture<'a> {
+    pub w: usize,
+    pub h: usize,
+    pub rgb: &'a [u8],
+}
+
+/// 시뮬 손목 카메라 렌더러(GPU, gpu/cuda/raster.cu): 삼각형 · 텍스처는 한 번 올리고, 프레임마다 카메라 · 팔 자세만 바꾼다
+pub struct Raster {
+    raw: *mut Raw,
+    w: usize,
+    h: usize,
+}
+
+unsafe impl Send for Raster {}
+
+impl Raster {
+    pub fn new(w: usize, h: usize, tris: &[Tri], tex: &[Texture]) -> Result<Raster, String> {
+        assert_eq!(unsafe { pam_raster_tri_size() } as usize, std::mem::size_of::<Tri>());
+        let mut data = vec![];
+        let mut info = vec![];
+        for t in tex {
+            info.extend([data.len() as i64, t.w as i64, t.h as i64]);
+            data.extend_from_slice(&t.rgb[..t.w * t.h * 3]);
+        }
+        let raw = unsafe { pam_raster_create(w as i32, h as i32, tris.as_ptr(), tris.len() as i32, data.as_ptr(), data.len() as i64, info.as_ptr(), tex.len() as i32) };
+        if raw.is_null() {
+            return Err(err("렌더러 시작 실패"));
+        }
+        Ok(Raster { raw, w, h })
+    }
+
+    /// 카메라(세계 ← 카메라 회전 행 우선 · 위치), 내부 값 (f, fy, cx, cy), 팔 자세(R 9 · p 3) · 색 → (RGB8, 깊이 mm)
+    pub fn render(&mut self, cam_r: &[f64; 9], cam_p: &[f64; 3], k: &[f64; 4], poses: &[[f64; 12]], cols: &[[f32; 3]]) -> Result<(Vec<u8>, Vec<u16>), String> {
+        let rc = unsafe { pam_raster_render(self.raw, cam_r.as_ptr(), cam_p.as_ptr(), k.as_ptr(), poses.len() as i32, poses.as_ptr() as *const f64, cols.as_ptr() as *const f32) };
+        if rc != 0 {
+            return Err(err("렌더 실패"));
+        }
+        let n = self.w * self.h;
+        let rgb = unsafe { std::slice::from_raw_parts(pam_raster_rgb(self.raw), n * 3) }.to_vec();
+        let d = unsafe { std::slice::from_raw_parts(pam_raster_depth(self.raw), n) }.to_vec();
+        Ok((rgb, d))
+    }
+}
+
+impl Drop for Raster {
+    fn drop(&mut self) {
+        unsafe { pam_raster_destroy(self.raw) }
+    }
+}

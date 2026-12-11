@@ -87,6 +87,30 @@ This is the `+mvs` depth correction described in [sim.md](sim.md#multi-view-corr
 
 The two versions agree to the fourth decimal on every metric. They are not bit-identical in two places: segments are joined by union-find instead of a flood fill, and the f64 segment sums are added atomically, so in a different order. MoGe-2 alone takes about 314 ms per frame, so the depth model is now almost all of the frame time.
 
+## Sim renderer (`gpu/cuda/raster.cu`)
+
+`pam-arm --sim` and `pam-arm scan` draw the wrist camera with this renderer (`arm/src/sim.rs`). The output is bit-identical to the earlier CPU rasteriser (RGB and depth checked on every 8th frame of `desk` and `ring`).
+
+**Data on the device**
+- All triangles (desk, objects, arm meshes) and the object textures are uploaded once per scene. Each triangle carries its material: desk, object texture, or arm slot.
+- Per frame only the camera, the intrinsics and the arm link poses and colours are written into a pinned parameter block. One CUDA graph replays the whole frame and downloads RGB and depth.
+
+**Kernels**
+
+| Step | Kernel | Threads |
+|---|---|---|
+| place, light, clip at the near plane, cull off-screen | `k_setup` | one per triangle |
+| small triangles (bounding box ≤ 64 px) | `k_setup`, inline | same thread |
+| big triangles, split into 32 × 32 tiles | `k_big` | one block per tile |
+| colour from the visible triangle (desk wood, texture, arm) | `k_resolve` | one per pixel |
+
+Visibility is one 64-bit `atomicMin` per pixel on (depth bits, triangle id), so the nearest triangle wins and ties go to the earlier one, as in the CPU version. Edge functions and depth use f64 for the same reason.
+
+| | ms per frame (640 × 480) |
+|---|---|
+| CPU rasteriser | 58 (desk) · 68 (ring) |
+| GPU | 5.3 (desk) · 6.1 (ring) |
+
 ## C ABI
 
 | Function | Purpose |
@@ -102,5 +126,9 @@ The two versions agree to the fourth decimal on every metric. They are not bit-i
 | `pam_moge_rgb(m)`, `pam_moge_depth(m)` | pinned host buffers for RGB and depth |
 | `pam_moge_run(m)` | one photo → model depth (m) |
 | `pam_moge_destroy(m)` | free everything |
+| `pam_raster_create(w, h, tris, n, tex, tex_bytes, tex_info, ntex)` | upload the scene triangles and textures, capture the graph |
+| `pam_raster_render(r, cam_r, cam_p, k, ns, poses, cols)` | one frame with `ns` arm link poses |
+| `pam_raster_rgb(r)`, `pam_raster_depth(r)` | pinned host buffers for RGB8 and depth (mm) |
+| `pam_raster_destroy(r)` | free everything |
 
-The safe wrappers are `gpu::Moge` and `gpu::Stereo` (`gpu/src/lib.rs`).
+The safe wrappers are `gpu::Moge`, `gpu::Stereo` and `gpu::Raster` (`gpu/src/lib.rs`).

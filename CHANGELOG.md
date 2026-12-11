@@ -72,6 +72,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- The sim renderer runs on the GPU: about 5 ms instead of 60 ms per frame, same pictures.
 - MoGe-2 depth runs on PAM's own CUDA kernels with the weights read from the ONNX file: about 20 ms instead of 300 ms per frame, same accuracy.
 - Multi-view depth correction runs on the GPU as one CUDA graph per frame with earlier photos kept on the device: about 22 ms instead of 325 ms per frame, same results.
 - `pam-arm scan` builds its point maps at 2 mm (`--vox`), about six times the points of the 4 mm maps.
