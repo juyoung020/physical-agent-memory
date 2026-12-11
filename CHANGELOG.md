@@ -70,6 +70,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- `pam-arm scan` builds its point maps at 2 mm (`--vox`), about six times the points of the 4 mm maps.
 - **호환 변경:** the default depth is MoGe-2 ViT-B with desk-plane scale and shift plus multi-view correction (`moge:models/depth/moge2_b.onnx#affine+mvs`); it passes the depth benchmark on all four scenes.
 - Sweeps keep the camera at least 6 cm from every object and looking down at the desk, trying higher views where a low one would hit an object; the ring sweep now covers the whole turn.
 - **호환 변경:** memory, perception and viewer are the latest ondevice object memory (`pipeline` · `viewer/sgview` · `slam` · `common`); the arm feeds it through `pam-arm` (photo, FK pose, depth as an MMF1 stream).

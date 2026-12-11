@@ -19,6 +19,8 @@ pub struct Opt {
     /// [정답 지도 포트, 모델 지도 포트]
     pub ports: [u16; 2],
     pub exit: bool,
+    /// 점 지도 칸(m)
+    pub vox: f64,
 }
 
 pub fn parse(v: &[String], robot: PathBuf) -> Option<Opt> {
@@ -40,6 +42,7 @@ pub fn parse(v: &[String], robot: PathBuf) -> Option<Opt> {
         depth: get("--depth").unwrap_or(crate::depth::DEFAULT.into()),
         ports,
         exit: v.iter().any(|x| x == "--exit"),
+        vox: get("--vox").and_then(|s| s.parse().ok()).unwrap_or(VOX),
     })
 }
 
@@ -104,12 +107,15 @@ fn ondevice_exe() -> PathBuf {
     me.with_file_name(if cfg!(windows) { "ondevice.exe" } else { "ondevice" })
 }
 
+/// 점 지도 칸 기본값(m)
+pub const VOX: f64 = 0.002;
+
 /// 2. 기억 쌓기(뷰어 포함)
 fn spawn(o: &Opt, stream: &Path, mem: &Path, port: u16, log: &Path) -> Result<Child, String> {
     let _ = std::fs::remove_dir_all(mem);
     let f = std::fs::File::create(log).map_err(|e| e.to_string())?;
     let mut c = Command::new(ondevice_exe());
-    c.args(["--stream", &stream.to_string_lossy(), "--stream-rate", "1", "--every", "1", "--scene-vox", "0.004", "--no-drop", "--max-depth", "1.2", "--min-depth", "0.1"])
+    c.args(["--stream", &stream.to_string_lossy(), "--stream-rate", "1", "--every", "1", "--scene-vox", &o.vox.to_string(), "--no-drop", "--max-depth", "1.2", "--min-depth", "0.1"])
         .args(["--floor-z", &kin::DESK_Z.to_string(), "--out", &mem.to_string_lossy(), "--serve", &port.to_string()]);
     if o.exit {
         c.arg("--serve-exit");

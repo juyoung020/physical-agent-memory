@@ -124,11 +124,11 @@ Objects median per scene in the four-scene run: `desk` 6 mm, `mix1` 8 mm, `mix2`
 ## One-command scan
 
 ```
-ONDEVICE_MODELS=C:/ondevice/models pam-arm scan arm/scenes/ring.txt [--name ring] [--depth <provider>] [--ports 8092,8093] [--exit]
+ONDEVICE_MODELS=C:/ondevice/models pam-arm scan arm/scenes/ring.txt [--name ring] [--depth <provider>] [--ports 8092,8093] [--vox 0.002] [--exit]
 ```
 
 1. Renders the scene's sweep. Each frame goes into two streams, `data/sim/<name>/gt.mmf` (true depth) and `model.mmf` (model depth). Model depth is compared with the true depth per frame (`depth_eval.json`), and every 10th photo is saved as `f_*.jpg`.
-2. Starts two `ondevice` processes with the options below: the model-depth map on the first port (default 8092) and the true-depth map on the second (8093), building `data/memory/<name>_model` and `<name>_gt`.
+2. Starts two `ondevice` processes with the options below and a 2 mm point-map cell (`--vox`, metres): the model-depth map on the first port (default 8092) and the true-depth map on the second (8093), building `data/memory/<name>_model` and `<name>_gt`.
 3. When both have read their stream, runs `check` and `quality` on each memory and prints a side-by-side table.
 4. Keeps both viewers running until Ctrl-C. With `--exit` both end after the measurement.
 
@@ -211,9 +211,11 @@ Results (`pam-arm scan`, default depth):
 
 | Scene · map | Depth error (median) | Map → true (median) | True surface covered (2 cm) | F-score 2 cm | Off the desk area | Objects found |
 |---|---|---|---|---|---|---|
-| `desk.txt` · true depth | – | 2 mm | 98 % | 99 % | 0 % | 7 / 10 |
-| `desk.txt` · model depth | 1 mm | 3 mm | 98 % | 96 % | 0 % | 5 / 10 |
+| `desk.txt` · true depth | – | 2 mm | 99 % | 99 % | 0 % | 7 / 10 |
+| `desk.txt` · model depth | 1 mm | 2 mm | 98 % | 97 % | 0 % | 5 / 10 |
 | `ring.txt` · true depth | – | 2 mm | 96 % | 98 % | 0 % | 7 / 10 |
-| `ring.txt` · model depth | 2 mm | 4 mm | 94 % | 87 % | 0 % | 5 / 10 |
+| `ring.txt` · model depth | 2 mm | 3 mm | 94 % | 90 % | 0 % | 5 / 10 |
+
+The model-depth maps hold about 206,000 points on `desk.txt` and 360,000 on `ring.txt`. One scan takes about 2.5 minutes: rendering and model depth about 0.5 s per frame, then the two maps at the recorded speed and the measurements.
 
 The bowl in `ring.txt` at (0.44, −0.62) is outside the arm's reach and never in view.

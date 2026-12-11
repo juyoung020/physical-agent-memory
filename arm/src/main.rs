@@ -43,7 +43,7 @@ fn usage() -> ! {
         "pam-arm check <장면> <기억 폴더> [--floor-z m]
          pam-arm depth-bench <폴더>... [--depth <공급자>] [--every N] [--note 글]
          pam-arm sim-export <장면> <폴더>
-         pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--exit]
+         pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--exit]
          pam-arm quality <장면> <기억 폴더> [--floor-z m] [--robot <MJCF>] [--depth-eval <json>]
 \n         pam-arm (--replay <기록>... | --live <서보 주소:7755> <카메라 주소:7756> | --sim <장면> [--sim-save <폴더>] [--fps N]) [--robot <MJCF>] [--calib <json>]\n\
          \x20       [--depth none|gt|da3file:<파일>|<모델>:<onnx>[#맞춤][+mvs]] [--out -|<파일>] [--every N] [--lag 초]"
@@ -173,7 +173,7 @@ fn main() {
         eprintln!("내보냄: 장면 {n} 장 → {out}");
         return;
     }
-    // pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--robot <MJCF>] [--exit]
+    // pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--robot <MJCF>] [--exit]
     if v.first().map(String::as_str) == Some("scan") {
         let o = scan::parse(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|| usage());
         scan::run(&o).unwrap_or_else(|e| fail(&e));
