@@ -1,0 +1,75 @@
+# Agent commands
+
+JSON commands for an agent such as Claude Code: what is on the desk, and whether the arm can pick an object without touching anything. They run on the PC and never move the arm. The project skill `.claude/skills/pam-sim/SKILL.md` gives Claude Code the same loop in short.
+
+Coordinates are the arm base frame in mm: x forward, y left, z up. The desk top is at z = −15.
+
+## Objects
+
+```
+pam-arm objects <memory dir | scene.txt> [--floor-z m] [--robot <MJCF>]
+```
+
+- **Memory folder** (`data/memory/<name>_model`, written by `ondevice`): the objects in `view.json` that are not gone. Their shape comes from the object points (`objects/O<id>_points.ply`), moved back by the floor offset (`--floor-z`, default −0.015).
+- **Scene file** (`arm/scenes/*.txt`): the scene's true objects, measured from their mesh vertices. Ids follow the order in the file.
+
+Shape from points above the desk (more than 4 mm up):
+
+- the long axis is the principal axis of the points across the desk;
+- length and width are the 3–97 % spread along the two axes;
+- the top is the 95th percentile of the heights.
+
+| Field | Meaning |
+|---|---|
+| `center_mm` | footprint centre (x, y) |
+| `size_mm` | `long`, `short`, `height` above the desk |
+| `long_axis_deg` | direction of the long axis from x |
+| `dist_from_base_mm` | horizontal distance from the base |
+| `graspable_width` | `short` + 12 mm fits the gripper's widest opening |
+| `name`, `state`, `last_seen_s`, `n_obs` | from the memory |
+
+`gripper_max_open_mm` is measured from the jaw meshes (93.5 mm). Take the gripper point (MJCF `gripperframe`) and keep the jaw vertices within 3 cm behind it to 1 cm ahead along the approach axis and 2 cm to each side. The opening is the gap between the two jaws along the closing axis (hinge axis × approach axis).
+
+## Pick plan
+
+```
+pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <dir>] [--floor-z m] [--robot <MJCF>]
+```
+
+1. **Grasp height.** 25 mm below the object's top, or half its height when it is lower, and at least 8 mm above the desk.
+2. **Approach.** Straight down first. If the IK has no solution, the gripper tip is tilted outwards, away from the base, by 15, 30, 45 and 60°.
+3. **Grasp pose.** For each tilt:
+   1. IK puts the gripper point on the grasp spot with the gripper's x axis along the approach.
+   2. The wrist roll is chosen so the closing axis lies along the object's short axis.
+   3. The gripper opens to the smallest angle that gives the width plus 12 mm.
+   4. The target is shifted so that the middle of the jaw gap falls on the object's centre, and the IK runs again (three rounds).
+4. **Waypoints.**
+   - `start`: the scene's start pose.
+   - `rise`: 8 cm straight up.
+   - `pre`: 10, 7 or 5 cm back along the approach.
+   - `open`, `grasp`.
+   - `close`: the angle where the opening is the width minus 3 mm.
+   - `lift`: 12 cm straight up.
+5. **Collision check.** Joint angles are interpolated in 15 steps per segment. At every step, every third triangle of the arm meshes is tested against:
+   - the desk;
+   - the other objects' boxes from the source, grown by 1 cm;
+   - with a scene, the true objects' boxes.
+
+   From `open` on, only the two jaws may enter the target object.
+6. **Choice.** The first tilt and approach distance with no contact wins. Otherwise the plan with the fewest contact points is returned with status `collision`.
+
+| Field | Meaning |
+|---|---|
+| `status` | `ok`, `collision`, `unreachable`, `too_wide` or `not_found` |
+| `grasp` | `tilt_deg`, `approach`, `pre_back_mm`, `tcp_mm`, `close_axis`, `open_mm`, `gripper_open_rad`, `gripper_close_rad`, `ik_err_mm` |
+| `waypoints` | name, six joint angles in rad (the last is the gripper) and the gripper point in mm |
+| `collisions` | per segment, arm mesh and object touched: number of points, first step and first point |
+| `tried` | every tilt and approach distance with its IK failure or contact count |
+| `checked` | steps, objects checked and the true object matched to the target |
+| `shots` | with `--shots`: one wrist-camera PNG per waypoint |
+
+On `arm/scenes/desk.txt`, from the true objects:
+
+- The triceratops at 27 cm is `ok`, tilted 30°.
+- The toy car at 45 cm is reachable only at 60°, and that path sweeps through the bowl and the blue mug: `collision`.
+- The crayon box at 50 cm is `unreachable`.

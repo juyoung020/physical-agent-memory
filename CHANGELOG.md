@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm objects` and `pam-arm plan pick`: JSON object lists and collision-checked pick plans from a scan memory or a sim scene, with wrist-camera shots per waypoint, for agents such as Claude Code.
+- Claude Code project skill `pam-sim` for the sim-first loop.
 - Desk simulation without the real arm: `pam-arm --sim` renders the wrist camera over 10 scanned objects with ground-truth depth (`docs/sim.md`).
 - Metric3D v2 depth from the wrist photo (`--depth metric3d:<onnx>`), rescaled per frame to the desk plane known from FK.
 - `pam-arm depth-bench` scores model depth against the true depth on photoreal sweep renders and keeps a leaderboard; `pam-arm sim-export` writes a sweep for the Blender renderer.

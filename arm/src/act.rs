@@ -1,0 +1,491 @@
+//! 에이전트(Claude Code 등)가 쓰는 JSON 명령. stdout 에 JSON 하나, 좌표는 팔 받침 세계(x 앞, y 왼쪽, z 위) mm.
+//!
+//! - `pam-arm objects <기억 | 장면>`: 장면 파일(.txt)이면 시뮬 진짜 물체. 기억 속 물체마다 이름 · 상태 · 마지막 본 때 · 바닥 자리 · 크기 · 윗면 높이 · 집는 폭 · 받침에서 거리 · 집을 수 있나.
+//! - `pam-arm plan pick <기억 | 장면> <id> [--scene <장면>] [--shots <폴더>]`: 위에서(안 닿으면 바깥으로 15 … 60° 기울여) 집기 계획. 접근 → 내리기 → 닫기 → 들기 관절 경로를 IK 로 풀고,
+//!   걸음마다 팔 메쉬가 책상 · 다른 물체(기억 상자, `--scene` 이면 시뮬 진짜 물체 상자도)에 닿는지 본다. 팔은 움직이지 않는다.
+//!
+//! 물체 모양은 기억의 물체 점(`objects/O<id>_points.ply`)에서 잰다: 바닥 위 점의 가로 주축(PCA) · 3–97 % 폭 · 95 % 높이.
+//! 집게 벌림은 팔 메쉬에서 잰다: 집게 기준점 둘레 두 턱 꼭짓점의 닫는 축 방향 틈.
+use crate::sim::{self, Renderer};
+use kin::{V3, Robot};
+use serde_json::{Value, json};
+use std::path::Path;
+
+/// 집게 턱 메쉬(고정 턱은 손목 끝 부품)
+const JAW_MOVING: &str = "moving_jaw_so101_v1";
+const JAW_FIXED: &str = "wrist_roll_follower_so101_v1";
+/// 집게 관절 범위(rad, MJCF)
+const GRIP_RANGE: (f64, f64) = (-0.1745, 1.7453);
+/// 물체 옆 여유: 벌림 ≥ 폭 + 이것
+const GRIP_CLEAR: f64 = 0.012;
+/// 다른 물체 상자를 이만큼 키워 본다(m)
+const MARGIN: f64 = 0.01;
+/// 들기 높이(집는 자리 위, m)
+/// 집는 자리에서 접근 축을 거슬러 물러선 접근 자세 후보(m)
+const PRE_BACK: [f64; 3] = [0.10, 0.07, 0.05];
+/// 시작 자세에서 먼저 똑바로 올라서는 높이(m)
+const RISE: f64 = 0.08;
+const LIFT_UP: f64 = 0.12;
+/// 구간마다 관절 보간 걸음
+const STEPS: usize = 15;
+
+/// 기억 물체 하나(세계 m)
+pub struct Obj {
+    pub id: u64,
+    pub name: String,
+    pub state: String,
+    pub last_seen: f64,
+    pub n_obs: u64,
+    /// 바닥 자리 가운데(x, y), 주축 방향(rad), 주축 · 부축 폭, 윗면 z
+    pub c: [f64; 2],
+    pub yaw: f64,
+    pub len: f64,
+    pub wid: f64,
+    pub top: f64,
+    pub n_pts: usize,
+}
+
+impl Obj {
+    /// 세계 점이 (MARGIN 만큼 키운) 상자 안인가
+    fn inside(&self, p: &V3, m: f64) -> bool {
+        let (s, c) = self.yaw.sin_cos();
+        let (dx, dy) = (p[0] - self.c[0], p[1] - self.c[1]);
+        let (u, v) = (c * dx + s * dy, -s * dx + c * dy);
+        u.abs() < self.len / 2.0 + m && v.abs() < self.wid / 2.0 + m && p[2] < self.top + m && p[2] > kin::DESK_Z - m
+    }
+    /// 부축(집게가 닫히는 방향) 단위 벡터
+    fn minor(&self) -> V3 {
+        [-self.yaw.sin(), self.yaw.cos(), 0.0]
+    }
+}
+
+fn ply_points(b: &[u8]) -> Vec<V3> {
+    let Some(h) = b.windows(11).position(|w| w == b"end_header\n").map(|i| i + 11) else { return vec![] };
+    let n = String::from_utf8_lossy(&b[..h]).lines().find_map(|l| l.strip_prefix("element vertex ").and_then(|x| x.trim().parse::<usize>().ok())).unwrap_or(0);
+    (0..n)
+        .map(|i| h + 15 * i)
+        .take_while(|o| o + 15 <= b.len())
+        .map(|o| std::array::from_fn(|k| f32::from_le_bytes(b[o + 4 * k..o + 4 * k + 4].try_into().unwrap()) as f64))
+        .collect()
+}
+
+fn pct(v: &mut [f64], f: f64) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[((v.len() - 1) as f64 * f).round() as usize]
+}
+
+/// 기억 폴더의 물체들(사라진 것 빼고). floor_z = ondevice `--floor-z`
+pub fn load(mem: &Path, floor_z: f64) -> Result<Vec<Obj>, String> {
+    let vp = mem.join("view.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&vp).map_err(|e| format!("{}: {e}", vp.display()))?).map_err(|e| e.to_string())?;
+    let mut out = vec![];
+    for o in v["objects"].as_array().ok_or("view.json 에 objects 없음")? {
+        let state = o["state"].as_str().unwrap_or("").to_string();
+        if state == "gone" {
+            continue;
+        }
+        let f3 = |k: &str| -> Option<[f64; 3]> { let x = o[k].as_array()?; Some([x[0].as_f64()?, x[1].as_f64()?, x[2].as_f64()?]) };
+        let (Some(id), Some(pos), Some(ext)) = (o["id"].as_u64(), f3("pos"), f3("extent")) else { continue };
+        let pts: Vec<V3> = o["points"]["path"]
+            .as_str()
+            .and_then(|r| std::fs::read(mem.join(r)).ok())
+            .map(|b| ply_points(&b).into_iter().map(|p| [p[0], p[1], p[2] + floor_z]).filter(|p| p[2] > kin::DESK_Z + 0.004).collect())
+            .unwrap_or_default();
+        let base = Obj {
+            id,
+            name: o["name"].as_str().unwrap_or("").to_string(),
+            state,
+            last_seen: o["last_seen"].as_f64().unwrap_or(0.0),
+            n_obs: o["n_obs"].as_u64().unwrap_or(0),
+            c: [pos[0], pos[1]],
+            yaw: 0.0,
+            len: ext[0].max(ext[1]),
+            wid: ext[0].min(ext[1]),
+            top: kin::DESK_Z + ext[2],
+            n_pts: pts.len(),
+        };
+        out.push(shape(base, &pts));
+    }
+    Ok(out)
+}
+
+/// 시뮬 장면의 진짜 물체(메쉬 꼭짓점으로 모양을 잰다). id = 장면 파일의 물체 순서
+pub fn load_scene(scene: &sim::Scene) -> Vec<Obj> {
+    scene
+        .objs
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let pts: Vec<V3> = m.vertices().filter(|p| p[2] > kin::DESK_Z + 0.004).collect();
+            let base = Obj {
+                id: i as u64,
+                name: m.name.clone(),
+                state: "truth".into(),
+                last_seen: 0.0,
+                n_obs: 0,
+                c: [m.center[0], m.center[1]],
+                yaw: 0.0,
+                len: m.extent[0].max(m.extent[1]),
+                wid: m.extent[0].min(m.extent[1]),
+                top: m.center[2] + m.extent[2] / 2.0,
+                n_pts: pts.len(),
+            };
+            shape(base, &pts)
+        })
+        .collect()
+}
+
+/// 점으로 바닥 자리 · 주축 · 폭 · 윗면을 잰다(점이 30 개 미만이면 그대로)
+fn shape(base: Obj, pts: &[V3]) -> Obj {
+    if pts.len() < 30 {
+        return base;
+    }
+    {
+        // 가로 주축(PCA)
+        let n = pts.len() as f64;
+        let (mx, my) = (pts.iter().map(|p| p[0]).sum::<f64>() / n, pts.iter().map(|p| p[1]).sum::<f64>() / n);
+        let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+        for p in pts {
+            let (dx, dy) = (p[0] - mx, p[1] - my);
+            (sxx, syy, sxy) = (sxx + dx * dx, syy + dy * dy, sxy + dx * dy);
+        }
+        let yaw = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+        let (s, c) = yaw.sin_cos();
+        let mut us: Vec<f64> = pts.iter().map(|p| c * p[0] + s * p[1]).collect();
+        let mut vs: Vec<f64> = pts.iter().map(|p| -s * p[0] + c * p[1]).collect();
+        let mut zs: Vec<f64> = pts.iter().map(|p| p[2]).collect();
+        let (u0, u1, v0, v1) = (pct(&mut us, 0.03), pct(&mut us, 0.97), pct(&mut vs, 0.03), pct(&mut vs, 0.97));
+        let (uc, vc) = ((u0 + u1) / 2.0, (v0 + v1) / 2.0);
+        Obj { c: [c * uc - s * vc, s * uc + c * vc], yaw, len: u1 - u0, wid: v1 - v0, top: pct(&mut zs, 0.95), ..base }
+    }
+}
+
+/// 물체 출처: 기억 폴더 또는 시뮬 장면 파일(.txt, 진짜 물체)
+pub fn source(src: &Path, floor_z: f64) -> Result<(Vec<Obj>, Option<sim::Scene>), String> {
+    if src.is_file() && src.extension().is_some_and(|e| e == "txt") {
+        let sc = sim::load_scene(src)?;
+        Ok((load_scene(&sc), Some(sc)))
+    } else {
+        Ok((load(src, floor_z)?, None))
+    }
+}
+
+/// 집게: 팔 메쉬에서 잰 벌림
+struct Gripper<'a> {
+    rd: &'a Renderer,
+    robot: &'a Robot,
+}
+
+impl Gripper<'_> {
+    /// 닫는 축(세계 단위 벡터): 움직이는 턱 경첩 축 × 접근 축
+    fn close_axis(&self, q: &[f64; 6]) -> V3 {
+        let a = kin::col(&self.robot.tcp(q).r, 0);
+        let jaw = self.robot.body_poses(q).into_iter().find(|b| b.0 == JAW_MOVING).map(|b| kin::quat_mat(b.2)).unwrap();
+        kin::unit(kin::cross(kin::col(&jaw, 2), a))
+    }
+
+    /// 집게 기준점 둘레(접근 축 −3 … +1 cm, 경첩 축 ±2 cm) 두 턱 사이 틈(m)과 틈 가운데의 닫는 축 위치(기준점에서 m)
+    fn gap(&self, q: &[f64; 6]) -> (f64, f64) {
+        let t = self.robot.tcp(q);
+        let a = kin::col(&t.r, 0);
+        let c = self.close_axis(q);
+        let h = kin::cross(a, c);
+        let (mut sm, mut sf) = (vec![], vec![]);
+        for (name, p) in self.rd.arm_points(self.robot, q, 1, Some(&[JAW_MOVING, JAW_FIXED])) {
+            let d = kin::sub(p, t.p);
+            if !(-0.03..0.01).contains(&kin::dot(d, a)) || kin::dot(d, h).abs() > 0.02 {
+                continue;
+            }
+            match name.as_str() {
+                JAW_MOVING => sm.push(kin::dot(d, c)),
+                JAW_FIXED => sf.push(kin::dot(d, c)),
+                _ => {}
+            }
+        }
+        if sm.is_empty() || sf.is_empty() {
+            return (0.0, 0.0);
+        }
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        let mn = |v: &[f64]| v.iter().cloned().fold(f64::INFINITY, f64::min);
+        let mx = |v: &[f64]| v.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        if mean(&sm) > mean(&sf) {
+            (mn(&sm) - mx(&sf), (mn(&sm) + mx(&sf)) / 2.0)
+        } else {
+            (mn(&sf) - mx(&sm), (mn(&sf) + mx(&sm)) / 2.0)
+        }
+    }
+
+    /// 벌림이 want 이상인 가장 작은 집게 각(없으면 None)과 가장 큰 벌림
+    fn open_for(&self, q5: &[f64; 5], want: f64) -> (Option<f64>, f64) {
+        let mut best = 0.0f64;
+        let mut g = GRIP_RANGE.0;
+        while g <= GRIP_RANGE.1 {
+            let (w, _) = self.gap(&[q5[0], q5[1], q5[2], q5[3], q5[4], g]);
+            best = best.max(w);
+            if w >= want {
+                return (Some(g), best);
+            }
+            g += 0.02;
+        }
+        (None, best)
+    }
+}
+
+fn r1(x: f64) -> f64 {
+    (x * 10.0).round() / 10.0
+}
+fn mm3(p: V3) -> [f64; 3] {
+    p.map(|x| r1(x * 1000.0))
+}
+
+/// 집게 최대 벌림(m): 팔 자세와 무관해 쉬는 자세에서 잰다
+fn max_open(g: &Gripper) -> f64 {
+    g.open_for(&[0.0, -1.0, 1.0, 1.0, 0.0], f64::INFINITY).1
+}
+
+pub fn objects(mem: &Path, floor_z: f64, robot_xml: &Path) -> Result<Value, String> {
+    let robot = kin::load(robot_xml)?;
+    let rd = Renderer::new(robot_xml, 4, 4)?;
+    let g = Gripper { rd: &rd, robot: &robot };
+    let open = max_open(&g);
+    let (objs, _) = source(mem, floor_z)?;
+    let list: Vec<Value> = objs
+        .iter()
+        .map(|o| {
+            json!({
+                "id": o.id, "name": o.name, "state": o.state, "last_seen_s": o.last_seen, "n_obs": o.n_obs,
+                "center_mm": [r1(o.c[0] * 1000.0), r1(o.c[1] * 1000.0)],
+                "size_mm": {"long": r1(o.len * 1000.0), "short": r1(o.wid * 1000.0), "height": r1((o.top - kin::DESK_Z) * 1000.0)},
+                "long_axis_deg": r1(o.yaw.to_degrees()),
+                "dist_from_base_mm": r1(o.c[0].hypot(o.c[1]) * 1000.0),
+                "graspable_width": o.wid + GRIP_CLEAR <= open,
+                "shape_points": o.n_pts,
+            })
+        })
+        .collect();
+    Ok(json!({"frame": "arm base: x forward, y left, z up (mm); desk top z = -15", "gripper_max_open_mm": r1(open * 1000.0), "objects": list}))
+}
+
+/// 접근 기울기 후보(도, 0 = 바로 위에서)
+const TILTS: [f64; 5] = [0.0, 15.0, 30.0, 45.0, 60.0];
+
+/// 집는 자세: IK → 손목 돌림(닫는 축을 물체 부축에) → 턱 틈 가운데를 물체 가운데로 옮겨 다시 IK.
+/// (관절, 집게 기준점 목표, IK 오차 m, 벌린 집게 각)
+fn grasp_ik(robot: &Robot, g: &Gripper, t: &Obj, a: V3, gz: f64, seed: &[f64; 5]) -> Option<([f64; 5], V3, f64, f64)> {
+    let mut tgt = [t.c[0], t.c[1], gz];
+    let mut q = *seed;
+    let mut grip_open = GRIP_RANGE.1;
+    for _ in 0..3 {
+        q = robot.tcp_ik(tgt, a, &q)?.0;
+        let minor = t.minor();
+        let (mut best, mut bq) = (-1.0, q[4]);
+        let (lo, hi) = robot.limits[4];
+        let mut r = lo;
+        while r <= hi {
+            let s = kin::dot(g.close_axis(&[q[0], q[1], q[2], q[3], r, 0.0]), minor).abs();
+            if s > best {
+                (best, bq) = (s, r);
+            }
+            r += 0.03;
+        }
+        q[4] = bq;
+        grip_open = g.open_for(&q, t.wid + GRIP_CLEAR).0.unwrap_or(GRIP_RANGE.1);
+        let qq = [q[0], q[1], q[2], q[3], q[4], grip_open];
+        let (_, mid) = g.gap(&qq);
+        let c = g.close_axis(&qq);
+        // 틈 가운데(기준점 + c·mid)가 물체 가운데에 오도록 기준점 목표를 옮긴다
+        tgt = [t.c[0] - c[0] * mid, t.c[1] - c[1] * mid, gz];
+    }
+    let (qg, err) = robot.tcp_ik(tgt, a, &q)?;
+    Some((qg, tgt, err, grip_open))
+}
+
+pub struct PickOpt<'a> {
+    pub mem: &'a Path,
+    pub id: u64,
+    pub floor_z: f64,
+    pub robot: &'a Path,
+    pub scene: Option<&'a Path>,
+    /// 고른 경로의 웨이포인트마다 손목 카메라 사진(시뮬 장면 필요)
+    pub shots: Option<&'a Path>,
+}
+
+/// 위에서 집기 계획(JSON). status: ok · not_found · too_wide · unreachable · collision
+pub fn plan_pick(o: &PickOpt) -> Result<Value, String> {
+    let robot = kin::load(o.robot)?;
+    let rd = Renderer::new(o.robot, 4, 4)?;
+    let g = Gripper { rd: &rd, robot: &robot };
+    let (objs, src_scene) = source(o.mem, o.floor_z)?;
+    let Some(t) = objs.iter().find(|x| x.id == o.id) else {
+        return Ok(json!({"status": "not_found", "id": o.id, "ids": objs.iter().map(|x| x.id).collect::<Vec<_>>()}));
+    };
+    // 출처가 장면이면 그 장면이 곧 진짜(--scene 없이도 진짜 물체 검사)
+    let scene = match o.scene {
+        Some(p) => Some(sim::load_scene(p)?),
+        None => src_scene,
+    };
+    let open = max_open(&g);
+    let obj = json!({"id": t.id, "name": t.name, "center_mm": [r1(t.c[0] * 1000.0), r1(t.c[1] * 1000.0)],
+        "width_mm": r1(t.wid * 1000.0), "height_mm": r1((t.top - kin::DESK_Z) * 1000.0)});
+    if t.wid + GRIP_CLEAR > open {
+        return Ok(json!({"status": "too_wide", "object": obj, "gripper_max_open_mm": r1(open * 1000.0), "need_mm": r1((t.wid + GRIP_CLEAR) * 1000.0)}));
+    }
+    // 집는 높이: 윗면에서 2.5 cm(낮은 물체는 높이 절반) 아래, 책상 8 mm 위까지
+    let h = t.top - kin::DESK_Z;
+    let gz = (t.top - (0.025f64).min(h / 2.0)).max(kin::DESK_Z + 0.008);
+    let pan = t.c[1].atan2(t.c[0]);
+    let q0 = scene.as_ref().map(|s| s.q0).unwrap_or([0.0, -1.79, 1.674, 1.14, 0.0, -0.164]);
+    let home = [pan, q0[1], q0[2], q0[3], q0[4]];
+    let full = |j: &[f64; 5], gr: f64| [j[0], j[1], j[2], j[3], j[4], gr];
+    let start = full(&[q0[0], q0[1], q0[2], q0[3], q0[4]], q0[5]);
+    // 시작 자세에서 먼저 똑바로 RISE 올라선다(책상 가까이 쉬는 자세에서 옆으로 쓸지 않게)
+    let st = robot.tcp(&start);
+    let rise = robot.tcp_ik(kin::add(st.p, [0.0, 0.0, RISE]), kin::col(&st.r, 0), &[q0[0], q0[1], q0[2], q0[3], q0[4]]).map(|x| full(&x.0, q0[5]));
+    // 진짜 물체(시뮬 장면) 가운데 집는 물체
+    let truth_t = scene.as_ref().and_then(|s| {
+        s.objs.iter().enumerate().map(|(i, m)| (i, (m.center[0] - t.c[0]).hypot(m.center[1] - t.c[1]))).filter(|x| x.1 < 0.08).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).map(|x| x.0)
+    });
+    // 기울기(바로 위부터) × 접근 거리 후보마다 경로를 풀고 충돌을 본다. 충돌 없는 첫 경로, 없으면 닿는 점이 가장 적은 경로
+    let mut best: Option<Value> = None;
+    let mut best_hits = usize::MAX;
+    let mut tried = vec![];
+    for tilt_deg in TILTS {
+        let tl = tilt_deg.to_radians();
+        let a: V3 = [tl.sin() * pan.cos(), tl.sin() * pan.sin(), -tl.cos()];
+        let Some((qg, tgt, err, grip_open)) = grasp_ik(&robot, &g, t, a, gz, &home) else {
+            tried.push(json!({"tilt_deg": tilt_deg, "fail": "grasp_ik"}));
+            continue;
+        };
+        // 닫힌 각: 벌림이 폭 − 3 mm(살짝 쥠)가 되는 각, 못 찾으면 가장 닫힌 각
+        let mut grip_close = GRIP_RANGE.0;
+        let mut ang = grip_open;
+        while ang >= GRIP_RANGE.0 {
+            if g.gap(&full(&qg, ang)).0 <= t.wid - 0.003 {
+                grip_close = ang;
+                break;
+            }
+            ang -= 0.02;
+        }
+        let Some(ql) = robot.tcp_ik([tgt[0], tgt[1], tgt[2] + LIFT_UP], a, &qg).map(|x| x.0) else {
+            tried.push(json!({"tilt_deg": tilt_deg, "fail": "lift_ik"}));
+            continue;
+        };
+        for pre in PRE_BACK {
+            // 접근: 접근 축을 거슬러 pre 만큼 물러선 곳
+            let Some(qp) = robot.tcp_ik(kin::sub(tgt, kin::scale(a, pre)), a, &qg).map(|x| x.0) else {
+                tried.push(json!({"tilt_deg": tilt_deg, "pre_mm": pre * 1000.0, "fail": "pre_ik"}));
+                continue;
+            };
+            let mut wps = vec![("start", start)];
+            if let Some(r) = rise {
+                wps.push(("rise", r));
+            }
+            wps.extend([
+                ("pre", full(&qp, q0[5])),
+                ("open", full(&qp, grip_open)),
+                ("grasp", full(&qg, grip_open)),
+                ("close", full(&qg, grip_close)),
+                ("lift", full(&ql, grip_close)),
+            ]);
+            let (n_hits, hits, steps) = check_path(&robot, &rd, &wps, &objs, t.id, scene.as_ref(), truth_t);
+            tried.push(json!({"tilt_deg": tilt_deg, "pre_mm": pre * 1000.0, "collision_points": n_hits}));
+            if n_hits >= best_hits {
+                continue;
+            }
+            best_hits = n_hits;
+            let gq = full(&qg, grip_open);
+            let (gap_open, _) = g.gap(&gq);
+            let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
+            best = Some(json!({
+                "status": if n_hits == 0 { "ok" } else { "collision" },
+                "object": obj,
+                "grasp": {
+                    "tilt_deg": tilt_deg, "approach": a.map(r3), "pre_back_mm": pre * 1000.0,
+                    "tcp_mm": mm3(tgt), "ik_err_mm": r1(err * 1000.0),
+                    "close_axis": g.close_axis(&gq).map(r3),
+                    "open_mm": r1(gap_open * 1000.0), "gripper_open_rad": r3(grip_open), "gripper_close_rad": r3(grip_close),
+                },
+                "waypoints": wps.iter().map(|(n, q)| json!({"name": n, "q_rad": q.map(|x| (x * 1e4).round() / 1e4), "tcp_mm": mm3(robot.tcp(q).p)})).collect::<Vec<_>>(),
+                "checked": {"steps": steps, "memory_objects": objs.len(), "scene_objects": scene.as_ref().map(|s| s.objs.len()), "scene_target": truth_t.map(|i| scene.as_ref().unwrap().objs[i].name.clone())},
+                "collision_points": n_hits,
+                "collisions": hits,
+            }));
+            if n_hits == 0 {
+                break;
+            }
+        }
+        if best_hits == 0 {
+            break;
+        }
+    }
+    let mut out = best.unwrap_or_else(|| json!({"status": "unreachable", "object": obj, "reach_mm": r1(t.c[0].hypot(t.c[1]) * 1000.0)}));
+    out["tried"] = json!(tried);
+    if let (Some(dir), Some(sc), Some(wps)) = (o.shots, scene.as_ref(), out["waypoints"].as_array()) {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let mut rd = Renderer::new(o.robot, 640, 480)?;
+        let mut files = vec![];
+        for (k, w) in wps.iter().enumerate() {
+            let q: Vec<f64> = w["q_rad"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+            let shot = rd.render(&robot, sc, &[q[0], q[1], q[2], q[3], q[4], q[5]]);
+            let f = dir.join(format!("{k}_{}.png", w["name"].as_str().unwrap_or("")));
+            image::save_buffer(&f, &shot.rgb, 640, 480, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())?;
+            files.push(f.to_string_lossy().into_owned());
+        }
+        out["shots"] = json!(files);
+    }
+    Ok(out)
+}
+
+/// 관절 경로를 구간마다 STEPS 걸음으로 보간하며 팔 메쉬 점이 책상 · 다른 물체(기억 상자 MARGIN 여유, 장면 진짜 상자)에 닿는지.
+/// 집는 물체는 open→grasp 부터 턱만 들어가도 된다. (닿은 점 수, 구간 · 메쉬 · 닿은 것별 요약, 걸음 수)
+fn check_path(robot: &Robot, rd: &Renderer, wps: &[(&str, [f64; 6])], objs: &[Obj], target: u64, scene: Option<&sim::Scene>, truth_t: Option<usize>) -> (usize, Vec<Value>, usize) {
+    // (구간, 메쉬, 닿은 것) → (점 수, 첫 걸음, 첫 점)
+    let mut hits: std::collections::BTreeMap<(usize, String, String), (usize, usize, V3)> = Default::default();
+    let mut n_hits = 0usize;
+    let mut steps = 0;
+    let open_k = wps.iter().position(|w| w.0 == "open").unwrap_or(usize::MAX);
+    for k in 1..wps.len() {
+        let (a, b) = (wps[k - 1].1, wps[k].1);
+        let near_target = k > open_k;
+        for s in 1..=STEPS {
+            let f = s as f64 / STEPS as f64;
+            let qs: [f64; 6] = std::array::from_fn(|j| a[j] + f * (b[j] - a[j]));
+            steps += 1;
+            for (mesh, p) in rd.arm_points(robot, &qs, 3, None) {
+                let jaw = mesh == JAW_MOVING || mesh == JAW_FIXED;
+                let mut with = None;
+                if p[2] < kin::DESK_Z + 0.002 && !mesh.starts_with("base") {
+                    with = Some("desk".to_string());
+                }
+                for x in objs {
+                    let me = x.id == target;
+                    if me && jaw && near_target {
+                        continue;
+                    }
+                    if x.inside(&p, if me { 0.0 } else { MARGIN }) {
+                        with = Some(format!("memory:O{}:{}", x.id, x.name));
+                    }
+                }
+                if let Some(sc) = scene {
+                    for (i, m) in sc.objs.iter().enumerate() {
+                        if Some(i) == truth_t && jaw && near_target {
+                            continue;
+                        }
+                        if (0..3).all(|a| (p[a] - m.center[a]).abs() < 0.5 * m.extent[a]) {
+                            with = Some(format!("scene:{}", m.name));
+                        }
+                    }
+                }
+                if let Some(w) = with {
+                    n_hits += 1;
+                    hits.entry((k, mesh, w)).or_insert((0, s, p)).0 += 1;
+                }
+            }
+        }
+    }
+    let list = hits
+        .iter()
+        .map(|((k, mesh, w), (n, s, p))| json!({"segment": format!("{}->{}", wps[k - 1].0, wps[*k].0), "mesh": mesh, "with": w, "points": n, "first_step": s, "first_at_mm": mm3(*p)}))
+        .collect();
+    (n_hits, list, steps)
+}

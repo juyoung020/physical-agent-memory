@@ -10,6 +10,7 @@
 //! ```
 //!
 //! 세계 좌표 = 팔 받침(MJCF 세계: x 앞, y 왼쪽, z 위). 위치 추적 대신 FK 라 지도 보정 · 그래프 블록은 보내지 않는다.
+mod act;
 mod bench;
 mod check;
 mod depth;
@@ -40,7 +41,9 @@ struct Args {
 
 fn usage() -> ! {
     eprintln!(
-        "pam-arm check <장면> <기억 폴더> [--floor-z m]
+        "pam-arm objects <기억 폴더 | 장면> [--floor-z m]
+         pam-arm plan pick <기억 폴더 | 장면> <id> [--scene <장면>] [--shots <폴더>] [--floor-z m]
+         pam-arm check <장면> <기억 폴더> [--floor-z m]
          pam-arm depth-bench <폴더>... [--depth <공급자>] [--every N] [--note 글]
          pam-arm sim-export <장면> <폴더>
          pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--exit]
@@ -188,6 +191,23 @@ fn main() {
         let de = opt("--depth-eval").map(PathBuf::from);
         let j = quality::run(Path::new(sc), Path::new(mem), fz, &robot, de.as_deref()).unwrap_or_else(|e| fail(&e));
         quality::print(&j);
+        return;
+    }
+    // pam-arm objects <기억 폴더 | 장면> … · pam-arm plan pick <기억 폴더 | 장면> <id> [--scene <장면>] [--shots <폴더>] [--floor-z m] [--robot <MJCF>]
+    if matches!(v.first().map(String::as_str), Some("objects" | "plan")) {
+        let opt = |k: &str| v.iter().position(|x| x == k).and_then(|i| v.get(i + 1)).cloned();
+        let fz = opt("--floor-z").and_then(|x| x.parse().ok()).unwrap_or(kin::DESK_Z);
+        let robot = opt("--robot").map(PathBuf::from).unwrap_or_else(|| home("~/skillarm/models/so101/so101_task_robot.xml"));
+        let j = if v[0] == "objects" {
+            let Some(mem) = v.get(1) else { usage() };
+            act::objects(Path::new(mem), fz, &robot)
+        } else {
+            let (Some("pick"), Some(mem), Some(id)) = (v.get(1).map(String::as_str), v.get(2), v.get(3).and_then(|x| x.trim_start_matches('O').parse().ok())) else { usage() };
+            let sc = opt("--scene").map(PathBuf::from);
+            let shots = opt("--shots").map(PathBuf::from);
+            act::plan_pick(&act::PickOpt { mem: Path::new(mem), id, floor_z: fz, robot: &robot, scene: sc.as_deref(), shots: shots.as_deref() })
+        };
+        println!("{}", serde_json::to_string_pretty(&j.unwrap_or_else(|e| fail(&e))).unwrap());
         return;
     }
     let a = args();

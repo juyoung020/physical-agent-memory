@@ -493,3 +493,29 @@ pub fn sweep(robot: &Robot, scene: &Scene, steps: usize) -> Vec<[f64; 6]> {
 
 /// 격자 훑기의 카메라 (높이, 물러섬)(m) 후보, 앞에서부터: 가까이 내려다보고, 물체에 가까우면 더 높이
 const GRID_VIEW: [(f64, f64); 10] = [(0.20, 0.08), (0.18, 0.06), (0.22, 0.10), (0.16, 0.05), (0.24, 0.12), (0.20, 0.0), (0.28, 0.10), (0.32, 0.12), (0.38, 0.14), (0.44, 0.16)];
+
+impl MeshObj {
+    /// 꼭짓점(세계, m)
+    pub fn vertices(&self) -> impl Iterator<Item = V3> + '_ {
+        self.tris.iter().flat_map(|(v, _)| v.iter().copied())
+    }
+}
+
+impl Renderer {
+    /// 팔 메쉬 꼭짓점(세계, m): (메쉬 이름, 점). 삼각형 stride 개마다 하나, only 면 그 메쉬만 — 충돌 · 집게 벌림 검사용
+    pub fn arm_points(&self, robot: &Robot, q: &[f64; 6], stride: usize, only: Option<&[&str]>) -> Vec<(String, V3)> {
+        let mut out = vec![];
+        for (name, pose) in robot.visual_meshes(q) {
+            if only.is_some_and(|o| !o.contains(&name.as_str())) {
+                continue;
+            }
+            let Some(tris) = self.meshes.get(&name) else { continue };
+            for t in tris.iter().step_by(stride.max(1)) {
+                for v in t {
+                    out.push((name.clone(), kin::add(pose.p, kin::mv(&pose.r, [v[0] as f64, v[1] as f64, v[2] as f64]))));
+                }
+            }
+        }
+        out
+    }
+}
