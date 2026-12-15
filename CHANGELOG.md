@@ -79,6 +79,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Depth per photo runs as one CUDA graph (MoGe-2, desk-plane fit and stereo on the GPU): about 19 ms instead of 27 ms, same accuracy.
 - `pam-arm plan pick` takes about 0.1–0.3 s and `pam-arm objects` about 0.1 s, same output (49 scene and memory cases byte-identical, about 3× faster than 0.4 s): the gripper gap transforms each distinct jaw vertex once with one FK per call, the path check skips meshes whose box touches nothing, and scene, memory and meshes load in parallel.
 - The sim renderer runs on the GPU: about 5 ms instead of 60 ms per frame, same pictures.
+- `pam-arm --sim` starts and finishes faster with byte-identical output: textures decode in parallel while CUDA starts, pixels outside a triangle are rejected in f32 and drawn 32 at a time, two frames are queued on the GPU (desk 1.05 → 0.46 s, ring 1.32 → 0.46 s, first frame about 0.2 s).
 - MoGe-2 depth runs on PAM's own CUDA kernels with the weights read from the ONNX file: about 20 ms instead of 300 ms per frame, same accuracy.
 - Multi-view depth correction runs on the GPU as one CUDA graph per frame with earlier photos kept on the device: about 22 ms instead of 325 ms per frame, same results.
 - `pam-arm scan` builds its point maps at 2 mm (`--vox`), about six times the points of the 4 mm maps.
