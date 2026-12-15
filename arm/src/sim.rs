@@ -181,6 +181,8 @@ pub const DESK_RECT: [f64; 4] = [-0.6, 1.1, -1.0, 1.0];
 
 pub struct Renderer {
     meshes: HashMap<String, Vec<[[f32; 3]; 3]>>,
+    /// 메쉬마다 제 틀에서 꼭짓점을 모두 담는 상자(가장 작은, 가장 큰), 충돌 검사의 빠른 거르기용
+    bounds: HashMap<String, [V3; 2]>,
     pub w: usize,
     pub h: usize,
     /// GPU 렌더러: (장면 열쇠, 팔 메쉬 이름 순서, 렌더러)
@@ -198,15 +200,33 @@ impl Renderer {
     /// 로봇 MJCF 옆 `assets/` 의 STL 을 모두 읽는다
     pub fn new(robot_xml: &Path, w: usize, h: usize) -> Result<Renderer, String> {
         let dir = robot_xml.parent().unwrap_or(Path::new(".")).join("assets");
-        let mut meshes = HashMap::new();
+        let mut files = vec![];
         for e in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
             let p = e.map_err(|e| e.to_string())?.path();
             if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("stl")) == Some(true) {
-                let name = p.file_stem().unwrap().to_string_lossy().into_owned();
-                meshes.insert(name, load_stl(&p)?);
+                files.push(p);
             }
         }
-        Ok(Renderer { meshes, w, h, gpu: None })
+        // STL 은 파일마다 스레드 하나로 읽는다
+        let got: Vec<Result<Vec<[[f32; 3]; 3]>, String>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = files.iter().map(|p| sc.spawn(move || load_stl(p))).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("STL 읽기 실패".into()))).collect()
+        });
+        let (mut meshes, mut bounds) = (HashMap::new(), HashMap::new());
+        for (p, m) in files.iter().zip(got) {
+            let m = m?;
+            let name = p.file_stem().unwrap().to_string_lossy().into_owned();
+            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for v in m.iter().flatten() {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(v[k] as f64);
+                    hi[k] = hi[k].max(v[k] as f64);
+                }
+            }
+            bounds.insert(name.clone(), [lo, hi]);
+            meshes.insert(name, m);
+        }
+        Ok(Renderer { meshes, bounds, w, h, gpu: None })
     }
 
     /// 장면 삼각형(책상 · 물체 · 팔)을 그리는 순서대로 GPU 에 올린다
@@ -406,5 +426,17 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    /// 팔 메쉬마다 (메쉬 이름, 세계 자세, 삼각형, 제 틀 상자). arm_points 와 같은 순서 — 충돌 검사가 메쉬째 거른 뒤 점을 직접 돈다
+    pub fn arm_parts<'a>(&'a self, robot: &Robot, q: &[f64; 6]) -> Vec<(&'a str, Pose, &'a [[[f32; 3]; 3]], [V3; 2])> {
+        robot
+            .visual_meshes(q)
+            .into_iter()
+            .filter_map(|(name, pose)| {
+                let (k, tris) = self.meshes.get_key_value(&name)?;
+                Some((k.as_str(), pose, tris.as_slice(), self.bounds[k]))
+            })
+            .collect()
     }
 }
