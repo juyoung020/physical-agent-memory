@@ -1,6 +1,6 @@
 // 시뮬 손목 카메라 렌더러(GPU): 책상 · 질감 메쉬 물체 · 팔 메쉬를 그려 RGB 와 정답 깊이(mm)를 낸다.
 //
-// - 삼각형 · 텍스처는 장면을 올릴 때 한 번 GPU 로. 프레임마다 바뀌는 건 카메라와 팔 메쉬 자세뿐(고정 인자 블록 하나).
+// - 삼각형 · 텍스처는 장면을 올릴 때 한 번 GPU 로(텍스처는 풀리는 대로 칸마다 따로). 프레임마다 바뀌는 건 카메라와 팔 메쉬 자세뿐(고정 인자 블록 하나).
 // - 가시성 버퍼: 화소마다 64 비트 열쇠 (깊이 f32 비트 << 32 | 삼각형 번호)를 atomicMin. 같은 깊이면 먼저 그린 삼각형이 이긴다.
 //   그 뒤 화소마다 이긴 삼각형으로 색을 한 번만 계산한다.
 // - 작은 삼각형은 설정 스레드가 바로 그리고, 큰 삼각형(책상 등)은 블록 하나가 화소를 나눠 그린다.
@@ -28,7 +28,7 @@ struct Tri {
 };
 
 struct Tex {
-    int64_t off;
+    const uint8_t* p;  // 텍스처마다 따로 올린 RGB8
     int w, h;
 };
 
@@ -212,8 +212,7 @@ __device__ double noise(double x, double y) {
 }
 
 // 화소마다 이긴 삼각형으로 색 · 깊이
-__global__ void k_resolve(const Params* __restrict__ PP, const Rec* __restrict__ recs, const unsigned long long* key, const uint8_t* __restrict__ texd,
-                          const Tex* __restrict__ texs, int W, int H, uint8_t* rgb, uint16_t* dmm) {
+__global__ void k_resolve(const Params* __restrict__ PP, const Rec* __restrict__ recs, const unsigned long long* key, const Tex* __restrict__ texs, int W, int H, uint8_t* rgb, uint16_t* dmm) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= W * H) return;
     const unsigned long long k = key[i];
@@ -245,7 +244,7 @@ __global__ void k_resolve(const Params* __restrict__ PP, const Rec* __restrict__
             const Tex& t = texs[r.mat - 1];
             const int x = int((u - floorf(u)) * float(t.w)) % t.w;
             const int y = min(int((1.0f - (v - floorf(v))) * float(t.h)), t.h - 1);
-            const uint8_t* p = texd + t.off + (int64_t(y) * t.w + x) * 3;
+            const uint8_t* p = t.p + (int64_t(y) * t.w + x) * 3;
             for (int ch = 0; ch < 3; ++ch) base[ch] = float(p[ch]) / 255.0f;
         } else {
             const float* cc = PP->col[-1 - r.mat];
@@ -270,8 +269,9 @@ struct PamRaster {
     unsigned long long* key = nullptr;
     int4* big = nullptr;
     int* nbig = nullptr;
-    uint8_t* texd = nullptr;
+    int ntex = 0;
     Tex* texs = nullptr;
+    std::vector<Tex> th;  // 호스트 쪽 텍스처 표(장치 버퍼 주소)
     uint8_t *rgb = nullptr, *h_rgb = nullptr;
     uint16_t *dmm = nullptr, *h_d = nullptr;
 
@@ -282,7 +282,7 @@ struct PamRaster {
         cudaMemsetAsync(nbig, 0, 4, st);
         k_setup<<<(n + 127) / 128, 128, 0, st>>>(dp, tris, n, w, h, recs, key, big, nbig);
         k_big<<<BIG_BLOCKS, 256, 0, st>>>(recs, big, nbig, w, h, key);
-        k_resolve<<<(np + 255) / 256, 256, 0, st>>>(dp, recs, key, texd, texs, w, h, rgb, dmm);
+        k_resolve<<<(np + 255) / 256, 256, 0, st>>>(dp, recs, key, texs, w, h, rgb, dmm);
         cudaMemcpyAsync(h_rgb, rgb, size_t(np) * 3, cudaMemcpyDeviceToHost, st);
         cudaMemcpyAsync(h_d, dmm, size_t(np) * 2, cudaMemcpyDeviceToHost, st);
     }
@@ -290,10 +290,13 @@ struct PamRaster {
 
 extern "C" {
 
-// 삼각형(Tri 배열, 그리는 순서) · 텍스처(이어 붙인 u8 RGB, 텍스처마다 (off, w, h))로 만든다
-PamRaster* pam_raster_create(int w, int h, const void* tris, int n, const uint8_t* tex, int64_t tex_bytes, const int64_t* tex_info, int ntex) {
+// CUDA 문맥을 미리 만든다(다른 스레드에서 불러 장면 읽기와 겹침)
+int pam_cuda_init() { return cudaFree(nullptr) == cudaSuccess ? 0 : -1; }
+
+// 삼각형(Tri 배열, 그리는 순서)과 텍스처 칸 수로 만든다. 텍스처는 pam_raster_tex 로 칸마다 따로 올린다
+PamRaster* pam_raster_create(int w, int h, const void* tris, int n, int ntex) {
     PamRaster* r = new PamRaster();
-    r->w = w, r->h = h, r->n = n;
+    r->w = w, r->h = h, r->n = n, r->ntex = ntex;
     if (cudaStreamCreateWithFlags(&r->st, cudaStreamNonBlocking) != cudaSuccess) {
         delete r;
         return nullptr;
@@ -308,15 +311,12 @@ PamRaster* pam_raster_create(int w, int h, const void* tris, int n, const uint8_
     cudaMalloc(&r->key, size_t(w) * h * 8);
     cudaMalloc(&r->big, sizeof(int4) * size_t(CAP));
     cudaMalloc(&r->nbig, sizeof(int));
-    cudaMalloc(&r->texd, size_t(tex_bytes > 0 ? tex_bytes : 1));
-    std::vector<Tex> ti(ntex > 0 ? ntex : 1);
-    for (int i = 0; i < ntex; ++i) ti[i] = Tex{tex_info[3 * i], int(tex_info[3 * i + 1]), int(tex_info[3 * i + 2])};
-    cudaMalloc(&r->texs, sizeof(Tex) * ti.size());
+    r->th.assign(ntex > 0 ? ntex : 1, Tex{nullptr, 0, 0});
+    cudaMalloc(&r->texs, sizeof(Tex) * r->th.size());
     cudaMalloc(&r->rgb, size_t(w) * h * 3);
     cudaMalloc(&r->dmm, size_t(w) * h * 2);
     cudaMemcpy(r->tris, tris, sizeof(Tri) * size_t(n), cudaMemcpyHostToDevice);
-    if (tex_bytes > 0) cudaMemcpy(r->texd, tex, size_t(tex_bytes), cudaMemcpyHostToDevice);
-    cudaMemcpy(r->texs, ti.data(), sizeof(Tex) * ti.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(r->texs, r->th.data(), sizeof(Tex) * r->th.size(), cudaMemcpyHostToDevice);
     if (cudaGetLastError() != cudaSuccess) return nullptr;
     cudaGraph_t g;
     cudaStreamBeginCapture(r->st, cudaStreamCaptureModeThreadLocal);
@@ -325,6 +325,17 @@ PamRaster* pam_raster_create(int w, int h, const void* tris, int n, const uint8_
     if (cudaGraphInstantiate(&r->graph, g, 0) != cudaSuccess) return nullptr;
     cudaGraphDestroy(g);
     return r;
+}
+
+// 텍스처 칸 i 에 RGB8(w × h) 을 올린다
+int pam_raster_tex(PamRaster* r, int i, int w, int h, const uint8_t* rgb) {
+    if (i < 0 || i >= r->ntex || r->th[i].p) return -2;
+    uint8_t* p = nullptr;
+    if (cudaMalloc(&p, size_t(w) * h * 3) != cudaSuccess) return -1;
+    cudaMemcpy(p, rgb, size_t(w) * h * 3, cudaMemcpyHostToDevice);
+    r->th[i] = Tex{p, w, h};
+    cudaMemcpy(r->texs + i, &r->th[i], sizeof(Tex), cudaMemcpyHostToDevice);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
 // 프레임 인자: 카메라 r(9) p(3), 내부 값 (f, fy, cx, cy), 팔 자세 ns 개(12 씩) · 색(3 씩)
@@ -348,8 +359,9 @@ void pam_raster_destroy(PamRaster* r) {
     if (!r) return;
     cudaStreamSynchronize(r->st);
     if (r->graph) cudaGraphExecDestroy(r->graph);
-    void* ds[] = {r->dp, r->tris, r->recs, r->key, r->big, r->nbig, r->texd, r->texs, r->rgb, r->dmm};
+    void* ds[] = {r->dp, r->tris, r->recs, r->key, r->big, r->nbig, r->texs, r->rgb, r->dmm};
     for (void* p : ds) cudaFree(p);
+    for (const Tex& t : r->th) cudaFree(const_cast<uint8_t*>(t.p));
     cudaFreeHost(r->hp);
     cudaFreeHost(r->h_rgb);
     cudaFreeHost(r->h_d);

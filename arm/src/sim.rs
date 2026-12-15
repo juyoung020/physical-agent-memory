@@ -29,9 +29,9 @@ pub struct MeshObj {
     pub off: V3,
     /// 삼각형마다 꼭짓점 3 개(세계, m)와 UV
     tris: Vec<([V3; 3], [[f32; 2]; 3])>,
-    /// 텍스처 PNG: 그릴 때 처음 한 번 읽는다(계획 · 검사는 모양만 쓴다)
+    /// 텍스처 PNG: 그릴 때 처음 한 번 읽는다(계획 · 검사는 모양만 쓴다). 그릴 쪽은 [`Scene::prefetch_textures`] 로 미리 풀기 시작한다
     tex_path: PathBuf,
-    tex: std::sync::OnceLock<Result<Texture, String>>,
+    tex: std::sync::Arc<std::sync::OnceLock<Result<Texture, String>>>,
 }
 
 struct Texture {
@@ -158,7 +158,7 @@ fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64) -> Re
         .collect();
     let center = [x, y, kin::DESK_Z + 0.5 * (hi[2] - lo[2])];
     let extent = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-    Ok(MeshObj { name: name.to_string(), center, extent, dir: dir.to_path_buf(), scale, yaw, off, tris, tex_path: texp, tex: std::sync::OnceLock::new() })
+    Ok(MeshObj { name: name.to_string(), center, extent, dir: dir.to_path_buf(), scale, yaw, off, tris, tex_path: texp, tex: Default::default() })
 }
 
 /// 이진 STL → 삼각형(꼭짓점 3 개씩, m)
@@ -252,18 +252,13 @@ impl Renderer {
             tris.extend(m.iter().map(|tr| t(tr.map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]), [[0.0; 2]; 3], s)));
             names.push(name.clone());
         }
-        // 텍스처는 물체마다 스레드 하나로 처음 한 번 읽는다
-        std::thread::scope(|sc| {
-            for o in &scene.objs {
-                sc.spawn(|| o.texture());
-            }
-        });
-        let mut tex = vec![];
-        for o in &scene.objs {
+        // 텍스처는 물체마다 스레드 하나로 푼다(이미 시작했으면 그대로). 렌더러를 먼저 만들고, 풀리는 대로 하나씩 올린다
+        scene.prefetch_textures();
+        let mut r = gpu::Raster::new(self.w, self.h, &tris, scene.objs.len())?;
+        for (i, o) in scene.objs.iter().enumerate() {
             let t = o.texture()?;
-            tex.push(gpu::Texture { w: t.w, h: t.h, rgb: &t.rgb });
+            r.texture(i, &gpu::Texture { w: t.w, h: t.h, rgb: &t.rgb })?;
         }
-        let r = gpu::Raster::new(self.w, self.h, &tris, &tex)?;
         self.gpu = Some((scene as *const Scene as usize, names, r));
         Ok(())
     }
@@ -399,15 +394,42 @@ pub fn sweep(robot: &Robot, scene: &Scene, steps: usize) -> Vec<[f64; 6]> {
 /// 격자 훑기의 카메라 (높이, 물러섬)(m) 후보, 앞에서부터: 가까이 내려다보고, 물체에 가까우면 더 높이
 const GRID_VIEW: [(f64, f64); 10] = [(0.20, 0.08), (0.18, 0.06), (0.22, 0.10), (0.16, 0.05), (0.24, 0.12), (0.20, 0.0), (0.28, 0.10), (0.32, 0.12), (0.38, 0.14), (0.44, 0.16)];
 
+impl Scene {
+    /// 텍스처 PNG 를 물체마다 스레드 하나로 풀기 시작한다(기다리지 않음). 이미 풀었거나 푸는 중이면 그 스레드는 바로 끝난다
+    pub fn prefetch_textures(&self) {
+        for o in &self.objs {
+            if o.tex.get().is_some() {
+                continue;
+            }
+            let (lock, p) = (o.tex.clone(), o.tex_path.clone());
+            std::thread::spawn(move || {
+                lock.get_or_init(|| read_texture(&p));
+            });
+        }
+    }
+}
+
+/// PNG → RGB8. 8 비트 RGB 는 png 로 출력 버퍼에 바로 푼다(복사 없음), 다른 형식은 image 로 RGB8 로 바꾼다
+fn read_texture(p: &Path) -> Result<Texture, String> {
+    let b = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let mut d = png::Decoder::new(std::io::Cursor::new(&b[..]));
+    // image 와 같은 변환(팔레트 · tRNS 펼치기)
+    d.set_transformations(png::Transformations::EXPAND);
+    if let Ok(mut r) = d.read_info() {
+        if r.output_color_type() == (png::ColorType::Rgb, png::BitDepth::Eight) {
+            let (w, h) = (r.info().width as usize, r.info().height as usize);
+            let mut rgb = vec![0u8; w * h * 3];
+            r.next_frame(&mut rgb).map_err(|e| format!("{}: {e}", p.display()))?;
+            return Ok(Texture { w, h, rgb });
+        }
+    }
+    let img = image::load_from_memory(&b).map_err(|e| format!("{}: {e}", p.display()))?.into_rgb8();
+    Ok(Texture { w: img.width() as usize, h: img.height() as usize, rgb: img.into_raw() })
+}
+
 impl MeshObj {
     fn texture(&self) -> Result<&Texture, String> {
-        self.tex
-            .get_or_init(|| {
-                let img = image::open(&self.tex_path).map_err(|e| format!("{}: {e}", self.tex_path.display()))?.to_rgb8();
-                Ok(Texture { w: img.width() as usize, h: img.height() as usize, rgb: img.into_raw() })
-            })
-            .as_ref()
-            .map_err(|e| e.clone())
+        self.tex.get_or_init(|| read_texture(&self.tex_path)).as_ref().map_err(|e| e.clone())
     }
 
     /// 꼭짓점(세계, m)
