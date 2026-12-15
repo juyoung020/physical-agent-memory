@@ -1,4 +1,8 @@
 cmake_minimum_required(VERSION 3.22)
+# 기본은 Release (윈도우 CMake 는 비워 두면 Debug 로 잡는다)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "빌드 종류")
+endif()
 project(pamphys LANGUAGES CXX CUDA)
 
 # 빌드 결과는 작업 공간 target/ 아래 (pam 규칙): cmake -B ../target/physics -S .
@@ -6,9 +10,6 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CUDA_STANDARD 17)
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES 120)
-endif()
-if(NOT CMAKE_BUILD_TYPE)
-  set(CMAKE_BUILD_TYPE Release)
 endif()
 
 # MuJoCo 4.0.1 (skillarm 과 같은 라이브러리). 윈도우: 공식 배포 zip 을 푼 폴더
@@ -23,7 +24,7 @@ endif()
 
 # 부동소수 순서를 MuJoCo 와 같게: FMA 합치기 금지, 빠른 수학 금지
 if(MSVC)
-  set(CMAKE_CXX_FLAGS_RELEASE "/O2 /fp:precise")
+  set(CMAKE_CXX_FLAGS_RELEASE "/O2 /Ob2 /DNDEBUG /fp:precise")
   set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -fmad=false --expt-relaxed-constexpr -Xcompiler=/fp:precise -Xcompiler=/utf-8")
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
   add_compile_definitions(_USE_MATH_DEFINES)
