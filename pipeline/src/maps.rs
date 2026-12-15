@@ -1025,8 +1025,9 @@ impl Memory {
         };
         let before = (o.pos, o.extent);
         if !keep.is_empty() {
-            o.pos = [m[0] as f64, m[1] as f64, m[2] as f64];
+            // 자리 = 상자(축마다 5–95 %) 가운데: 상자가 점에 맞게 놓이고, 손잡이 · 한쪽 면에 점이 몰린 물체도 몸 전체 가운데를 가리킴
             o.extent = [0, 1, 2].map(|k| (pct(k, 0.95) - pct(k, 0.05)).max(MIN_EXT));
+            o.pos = [0, 1, 2].map(|k| 0.5 * (pct(k, 0.95) + pct(k, 0.05)));
         }
         let name = o.votes.iter().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|x| x.0.clone()).unwrap_or_default();
         // 위치 · 크기 · 이름은 병합 규칙이 보는 값: 바뀌면 다음 병합에서 이웃과 다시 견줌
@@ -1472,6 +1473,10 @@ fn same_thing(a: &Obj, b: &Obj, inter: usize, sup: f64) -> bool {
     if !compat(&a.name, &b.name) {
         return false;
     }
+    // 칸 규칙(투표 · 나눈 칸 · 뚜껑 · 부스러기): 한 장면 함께 보임과 상관없이 칸 표로 합친다(한 물체를 두 마스크로 나눈 장면이 있어도)
+    if outvoted(a, b) || shared_piece(a, b) || capped(a, b) || crumb(a, b) {
+        return true;
+    }
     // 한 장면에서 두 검출로 따로 보인 두 물체는 다른 물체(voxblox++ 장면당 상호 배제): 나란한 의자 둘이 아래 느슨한 규칙(inside · twin)으로 합쳐지지 않게
     // 예외(이름 없는 분할): 분할 모델이 한 물체를 두 마스크로 나눈 장면이 있으면 같은 물체도 '함께 보임'이 된다.
     // 작은 쪽 굳은 칸의 절반 이상이 큰 쪽 칸과 같고 사진이 아주 닮으면(≥ BOX_COS) 한 물체의 두 조각(나란한 다른 물체는 칸이 겹치지 않는다)
@@ -1567,6 +1572,99 @@ fn same_thing(a: &Obj, b: &Obj, inter: usize, sup: f64) -> bool {
     touch() || piece() || look() || twin() || slid(a, b) || inside()
 }
 
+/// 칸 투표로 먹히는 몫: 작은 쪽(지지 칸 수) 칸의 이만큼 이상에서 큰 쪽 관측 수가 같거나 많으면 작은 쪽은 큰 쪽의 일부
+const VOTE_OWN: f32 = 0.7;
+/// 굵은 칸마다 관측 수(support)를 마스크 표로 본다: 작은 쪽 칸(3 개 이상) 중 큰 쪽도 그만큼 이상 관측한 칸이 VOTE_OWN 이상이고
+/// 큰 쪽 관측 수가 작은 쪽 이상이면 작은 쪽은 큰 쪽을 나눠 본 조각(한 장면에 두 마스크 · 옆 이름으로 잘못 잡힌 부분).
+/// 나란히 놓인 다른 물체는 마스크 번짐이 닿은 칸이 있어도 그 칸 관측 수는 제 물체가 더 많다
+fn outvoted(a: &Obj, b: &Obj) -> bool {
+    let (s, l) = if (a.support.len(), b.n_obs) <= (b.support.len(), a.n_obs) { (a, b) } else { (b, a) };
+    if s.support.len() < 3 || l.n_obs < s.n_obs || s.state == "gone" || l.state == "gone" {
+        return false;
+    }
+    let won = s.support.iter().filter(|&(k, &n)| l.support.get(k).is_some_and(|&m| m >= n)).count();
+    let ok = won as f32 >= VOTE_OWN * s.support.len() as f32;
+    if ok {
+        common::info!("merge(vote): {}#{}({} 회) 칸 {won} / {} 를 {}#{}({} 회)가 더 많이 봄", s.name, s.id, s.n_obs, s.support.len(), l.name, l.id, l.n_obs);
+    }
+    ok
+}
+
+/// 칸을 나눠 가진 작은 조각: 작은 쪽 칸(3 개 이상)의 SHARE_MIN 이상이 큰 쪽(칸 수 세 배 이상) 칸과 같고, 관측이 SHARE_OBS 이하 · 큰 쪽의 절반 이하이며, 합쳐도 큰 쪽 상자가 축마다 CRUMB_GROW 안으로만 늘어남.
+/// 한 장면에 따로 검출됐어도(손잡이 · 뚜껑만 따로 잡힌 마스크) 같은 칸을 지지했으면 한 물체다. 나란한 다른 물체는 칸을 거의 나누지 않는다
+const SHARE_MIN: f32 = 0.4;
+/// 나눈 칸 조각의 관측 수 상한: 오래(이만큼 넘게) 따로 잡힌 물체는 옆에 붙어 놓인 다른 물체(바구니 옆 머그)
+const SHARE_OBS: u32 = 10;
+fn shared_piece(a: &Obj, b: &Obj) -> bool {
+    let (s, l) = if a.support.len() <= b.support.len() { (a, b) } else { (b, a) };
+    if s.support.len() < 3 || 3 * s.support.len() > l.support.len() || s.n_obs > SHARE_OBS || 2 * s.n_obs > l.n_obs || s.state == "gone" || l.state == "gone" {
+        return false;
+    }
+    let sh = s.support.keys().filter(|k| l.support.contains_key(k)).count();
+    let ok = sh >= 3 && sh as f32 >= SHARE_MIN * s.support.len() as f32 && grows(&l.pos, &l.extent, &s.pos, &s.extent) <= CRUMB_GROW;
+    if ok {
+        common::info!("merge(share): {}#{} 칸 {sh} / {} 를 {}#{} 와 나눔", s.name, s.id, s.support.len(), l.name, l.id);
+    }
+    ok
+}
+
+/// 뚜껑 조각: 작은 쪽(칸 CAP_CELLS 개 이하, 관측이 큰 쪽 이하)의 가로 상자가 큰 쪽 가로 상자(± CAP_PAD) 안이고 바로 위(틈 CAP_GAP 안)에 있음.
+/// 키 큰 상자의 윗면만 따로 잡히고 옆면 위쪽이 비어 둘로 남던 것. 합친 상자는 책상 물체 하나(PIECE_MAX) 안
+const CAP_CELLS: usize = 30;
+const CAP_PAD: f64 = 0.02;
+const CAP_GAP: f64 = 0.1;
+fn capped(a: &Obj, b: &Obj) -> bool {
+    let (s, l) = if a.support.len() <= b.support.len() { (a, b) } else { (b, a) };
+    if s.support.len() > CAP_CELLS || s.n_obs > l.n_obs || s.state == "gone" || l.state == "gone" {
+        return false;
+    }
+    let inside = (0..2).all(|k| (s.pos[k] - s.extent[k] / 2.0) >= l.pos[k] - l.extent[k] / 2.0 - CAP_PAD && (s.pos[k] + s.extent[k] / 2.0) <= l.pos[k] + l.extent[k] / 2.0 + CAP_PAD);
+    let gap = (s.pos[2] - s.extent[2] / 2.0) - (l.pos[2] + l.extent[2] / 2.0);
+    let ok = inside && (0.0..=CAP_GAP).contains(&gap) && within(&union_ext(s, l), PIECE_MAX);
+    if ok {
+        common::info!("merge(cap): {}#{} 이 {}#{} 바로 위 {:.0} mm", s.name, s.id, l.name, l.id, gap * 1e3);
+    }
+    ok
+}
+
+/// 부스러기: 칸 CRUMB_CELLS 개 이하 · 관측 CRUMB_OBS 번 이상이면서 큰 쪽의 절반 이하인 작은 쪽이 큰 쪽 칸에 CRUMB_ADJ 칸 이상 닿고(같거나 26 이웃)
+/// 합쳐도 큰 쪽 상자가 축마다 CRUMB_GROW 안으로만 늘어남. 손잡이 · 테두리처럼 몸통 마스크 밖으로 몇 장면만 따로 잡힌 조각.
+/// 처음 보인 옆 물체(관측 한두 번)와 몸통에서 떨어져 놓인 물체(상자를 크게 늘림)는 해당 없음
+const CRUMB_CELLS: usize = 30;
+const CRUMB_OBS: u32 = 3;
+const CRUMB_ADJ: usize = 2;
+const CRUMB_GROW: f64 = 0.06;
+fn crumb(a: &Obj, b: &Obj) -> bool {
+    let (s, l) = if a.support.len() <= b.support.len() { (a, b) } else { (b, a) };
+    if s.support.len() > CRUMB_CELLS || s.n_obs < CRUMB_OBS || 2 * s.n_obs > l.n_obs || s.state == "gone" || l.state == "gone" || grows(&l.pos, &l.extent, &s.pos, &s.extent) > CRUMB_GROW {
+        return false;
+    }
+    let adj = s.support.keys().filter(|&&k| (0..27).any(|d| l.support.contains_key(&nbr(k, [d % 3 - 1, d / 3 % 3 - 1, d / 9 - 1])))).count();
+    let ok = adj >= CRUMB_ADJ;
+    if ok {
+        common::info!("merge(crumb): {}#{}({} 회, 칸 {}) 이 {}#{}({} 회)에 {adj} 칸 닿음", s.name, s.id, s.n_obs, s.support.len(), l.name, l.id, l.n_obs);
+    }
+    ok
+}
+
+/// 굵은 칸 키의 이웃(칸 d 만큼 옮긴 키)
+fn nbr(k: u64, d: [i64; 3]) -> u64 {
+    let f = |s: u32, dv: i64| ((((k >> s) & 0x1F_FFFF) as i64 + dv) as u64) & 0x1F_FFFF;
+    (f(42, d[0]) << 42) | (f(21, d[1]) << 21) | f(0, d[2])
+}
+
+/// 두 물체 상자를 합친 크기(큰 순서)
+fn union_ext(a: &Obj, b: &Obj) -> [f64; 3] {
+    let mut e = [0, 1, 2].map(|k| (a.pos[k] + a.extent[k] / 2.0).max(b.pos[k] + b.extent[k] / 2.0) - (a.pos[k] - a.extent[k] / 2.0).min(b.pos[k] - b.extent[k] / 2.0));
+    e.sort_by(|x, y| y.total_cmp(x));
+    e
+}
+
+/// 큰 순서 크기 e 가 상한 lim(큰 순서) 안
+fn within(e: &[f64; 3], lim: [f64; 3]) -> bool {
+    (0..3).all(|k| e[k] <= lim[k])
+}
+
 /// 이름 없는 맞닿은 조각을 한 물체로 합칠 때 합친 상자 상한(m, 큰 순서): 책상 물체(프라이팬 손잡이까지 · 시리얼 상자 높이)
 pub const PIECE_MAX: [f64; 3] = [0.40, 0.30, 0.30];
 
@@ -1582,6 +1680,11 @@ fn split_mask(a: &Obj, b: &Obj) -> bool {
         common::info!("merge(split): {}#{} + {}#{} 한 장면에 두 마스크로 보인 같은 물체", a.name, a.id, b.name, b.id);
     }
     ok
+}
+
+/// 상자(중심 p, 크기 e)에 다른 상자(q, f)를 합치면 축마다 늘어나는 길이 중 가장 큰 것(m)
+fn grows(p: &V3, e: &V3, q: &V3, f: &V3) -> f64 {
+    (0..3).map(|k| ((q[k] + f[k] / 2.0) - (p[k] + e[k] / 2.0)).max(0.0) + ((p[k] - e[k] / 2.0) - (q[k] - f[k] / 2.0)).max(0.0)).fold(0.0, f64::max)
 }
 
 /// 같은 이름 중복으로 보는 상자 여유(m): 한쪽 중심이 다른 쪽 상자를 축마다 이만큼 넓힌 안에 듦(Clio OverlapIntersection 0.1 m)

@@ -30,6 +30,8 @@ pub struct Opt {
     pub then_part: (f64, f64),
     /// 지나가는 물체(유령 시험): 메쉬 이름, 첫 훑기 경로 중 나타나는 몫(0–1)
     pub pass: Option<(String, (f64, f64))>,
+    /// 지나가는 물체 길(--pass-line): 시작 · 끝 책상 점과 방향(rad). 있으면 카메라와 상관없이 이 직선을 같은 빠르기로 지나감
+    pub pass_line: Option<([f64; 2], [f64; 2], f64)>,
 }
 
 pub fn parse(v: &[String], robot: PathBuf) -> Option<Opt> {
@@ -68,6 +70,16 @@ pub fn parse(v: &[String], robot: PathBuf) -> Option<Opt> {
                 }
                 None => (0.3, 0.5),
             })),
+            None => None,
+        },
+        pass_line: match get("--pass-line") {
+            Some(p) => {
+                let v: Vec<f64> = p.split([',', ':']).map(|x| x.parse().ok()).collect::<Option<_>>()?;
+                if v.len() != 4 {
+                    return None;
+                }
+                Some(([v[0], v[1]], [v[2], v[3]], get("--pass-yaw").map_or(Some(0.0), |s| s.parse().ok())?))
+            }
             None => None,
         },
     })
@@ -109,9 +121,16 @@ fn render(o: &Opt, dir: &Path) -> Result<(usize, serde_json::Value), String> {
     for (i, q) in path.iter().enumerate() {
         match pass_win {
             Some((m, a, b)) if (a..b).contains(&i) => {
-                if (i - a) % PASS_HOLD == 0 {
-                    let at = look_point(&robot.camera(q));
-                    let sc = with_mesh(&o.scene, m, at, dir.join(format!("pass_{i:04}.txt")))?;
+                // 직선 길: 장마다 같은 거리씩 · 바라보는 점: PASS_HOLD 장마다 그 점으로
+                let place = match o.pass_line {
+                    Some((p0, p1, yaw)) => {
+                        let s = (i - a) as f64 / (b - a).saturating_sub(1).max(1) as f64;
+                        Some(([p0[0] + s * (p1[0] - p0[0]), p0[1] + s * (p1[1] - p0[1])], yaw))
+                    }
+                    None => ((i - a) % PASS_HOLD == 0).then(|| (look_point(&robot.camera(q)), 0.0)),
+                };
+                if let Some((at, yaw)) = place {
+                    let sc = with_mesh(&o.scene, m, at, yaw, dir.join(format!("pass_{i:04}.txt")))?;
                     let mo = sc.objs.last().unwrap();
                     movers.push(serde_json::json!({"frame": k, "center": mo.center, "extent": mo.extent}));
                     cur = Some(sc);
@@ -189,8 +208,8 @@ fn look_point(cam: &kin::Pose) -> [f64; 2] {
     [cam.p[0] + t * d[0], cam.p[1] + t * d[1]]
 }
 
-/// 장면 파일에 메쉬 한 줄(x, y)을 더한 장면: 물체 폴더(assets)는 절대 경로로 바꿔 out 에 쓰고 읽는다
-fn with_mesh(scene: &Path, mesh: &str, at: [f64; 2], out: PathBuf) -> Result<sim::Scene, String> {
+/// 장면 파일에 메쉬 한 줄(x, y, 방향 rad)을 더한 장면: 물체 폴더(assets)는 절대 경로로 바꿔 out 에 쓰고 읽는다
+fn with_mesh(scene: &Path, mesh: &str, at: [f64; 2], yaw: f64, out: PathBuf) -> Result<sim::Scene, String> {
     let t = std::fs::read_to_string(scene).map_err(|e| format!("{}: {e}", scene.display()))?;
     let base = std::path::absolute(scene.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
     let mut s = String::new();
@@ -200,7 +219,7 @@ fn with_mesh(scene: &Path, mesh: &str, at: [f64; 2], out: PathBuf) -> Result<sim
             None => s += &format!("{l}\n"),
         }
     }
-    s += &format!("mesh {mesh} {:.4} {:.4} 0.0\n", at[0], at[1]);
+    s += &format!("mesh {mesh} {:.4} {:.4} {yaw:.4}\n", at[0], at[1]);
     std::fs::write(&out, s).map_err(|e| e.to_string())?;
     sim::load_scene(&out)
 }

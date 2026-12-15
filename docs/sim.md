@@ -140,11 +140,12 @@ The gripper is in the wrist camera's view (about 10 % of the image). `pam-arm` r
 
 ```
 pam-arm scan arm/scenes/desk.txt --then arm/scenes/forget/desk_remove.txt [--then-part 0:0.35] --exit
-pam-arm scan arm/scenes/desk.txt --pass <mesh> [--pass-part 0.3:0.5] [--then arm/scenes/desk.txt] --exit
+pam-arm scan arm/scenes/desk.txt --pass <mesh> [--pass-part 0.3:0.5] [--pass-line x0,y0:x1,y1 [--pass-yaw rad]] [--then arm/scenes/desk.txt] --exit
 ```
 
 - `--then <scene B>`: after the first sweep, sweeps scene B into the same streams, so one memory sees the desk before and after a change. `--then-part a:b` sweeps only that share of B's path.
 - `--pass <mesh>`: during the first sweep, `<mesh>` (an asset folder name) is placed at the desk point the camera looks at, moving every few frames, over the `--pass-part` share of the sweep (default 0.3:0.5); after that it is gone.
+- `--pass-line x0,y0:x1,y1`: the passing object instead crosses the desk on a straight line from (x0, y0) to (x1, y1) at constant speed over the same share, every frame, turned `--pass-yaw` rad (default 0), whatever the camera looks at — like a hand or a toy rolling past.
 - `phases.json` in the stream folder records, per sweep, how many frames saw each object's place unoccluded, and the passing object's places (`movers`).
 - With `--then`, `<memory>/forget.json` judges every object of both scenes: kept objects must stay live; removed objects whose old place B saw in at least 3 frames must be `gone`; a moved object must be live at its new place and linked by `moved_from`.
 - With `--pass`, `<memory>/ghosts.json` counts map points above the desk inside the passing object's places (away from real objects) and live memory objects there.

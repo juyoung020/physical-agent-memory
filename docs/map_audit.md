@@ -281,27 +281,42 @@ All four scenes take a few minutes. Run it with the GPU otherwise idle: with the
 
 **Target** (the object fix): desk gt found ≥ 9/10 with height error ≤ 10 mm, mix2 gt found ≥ 5/7, and no row worse than the pass rule.
 
-### Gate after the object-layer and deletion fixes
+### Gate after the object-layer, cell-vote and deletion fixes
 
 Both runs on the same machine with the GPU otherwise idle. The map columns use the true surface without the gripper (`quality.rs` clears the gripper pixels, see `docs/sim.md`), so the "before" map numbers differ slightly from the baseline table above.
 
 | scene | depth | found | extra | xy err mm | height err mm | names ok | map acc. median mm | map completeness 2 cm | map F 2 cm |
 |---|---|---|---|---|---|---|---|---|---|
-| desk | gt | 7/10 → **10/10** | 0 → 2 | 30 → 28 | 24 → 18 | 3/7 → 7/10 | 2.0 → 2.0 | 0.998 → 0.998 | 0.996 → 0.999 |
-| desk | model | 6/10 → **9/10** | 0 → 4 | 36 → 26 | 29 → 20 | 3/6 → 6/9 | 2.4 → 2.3 | 0.993 → 0.994 | 0.975 → 0.982 |
-| ring | gt | 6/10 → 6/10 | 3 → 6 | 35 → 37 | 24 → 37 | 2/6 → 3/6 | 2.0 → 2.0 | 0.962 → 0.967 | 0.977 → 0.983 |
-| ring | model | 5/10 → 5/10 | 6 → 9 | 37 → 22 | 22 → 22 | 1/5 → 1/5 | 2.7 → 2.5 | 0.944 → 0.946 | 0.906 → 0.930 |
-| mix1 | gt | 8/8 → 8/8 | 0 → 0 | 23 → 25 | 9 → 8 | 5/8 → 4/8 | 2.0 → 2.0 | 0.998 → 0.998 | 0.998 → 0.999 |
-| mix1 | model | 8/8 → 7/8 | 4 → 4 | 35 → 20 | 18 → 12 | 5/8 → 5/7 | 2.4 → 2.2 | 0.988 → 0.987 | 0.942 → 0.981 |
-| mix2 | gt | 1/7 → **5/7** | 3 → 3 | 38 → 38 | 141 → 28 | 0/1 → 2/5 | 2.0 → 2.0 | 0.977 → 0.975 | 0.987 → 0.987 |
-| mix2 | model | 3/7 → 6/7 | 2 → 3 | 40 → 48 | 81 → 39 | 1/3 → 2/6 | 2.7 → 2.6 | 0.898 → 0.904 | 0.898 → 0.906 |
+| desk | gt | 7/10 → **9/10** | 0 → 0 | 30 → 19 | 24 → 17 | 3/7 → 7/9 | 2.0 → 2.0 | 0.998 → 0.998 | 0.996 → 0.999 |
+| desk | model | 6/10 → **9/10** | 0 → 0 | 36 → 25 | 29 → 19 | 3/6 → 6/9 | 2.4 → 2.3 | 0.993 → 0.994 | 0.975 → 0.983 |
+| ring | gt | 6/10 → 7/10 | 3 → 3 | 35 → 27 | 24 → 15 | 2/6 → 2/7 | 2.0 → 2.0 | 0.962 → 0.966 | 0.977 → 0.983 |
+| ring | model | 5/10 → 5/10 | 6 → 9 | 36 → 19 | 23 → 25 | 1/5 → 1/5 | 2.7 → 2.5 | 0.944 → 0.946 | 0.906 → 0.931 |
+| mix1 | gt | 8/8 → 8/8 | 0 → 0 | 23 → 19 | 9 → 6 | 5/8 → 4/8 | 2.0 → 2.0 | 0.998 → 0.998 | 0.998 → 0.999 |
+| mix1 | model | 8/8 → 7/8 | 4 → 1 | 41 → 19 | 20 → 14 | 5/8 → 5/7 | 2.4 → 2.2 | 0.988 → 0.987 | 0.942 → 0.981 |
+| mix2 | gt | 1/7 → **4/7** | 3 → 2 | 38 → 37 | 141 → 10 | 0/1 → 2/4 | 2.0 → 2.0 | 0.977 → 0.975 | 0.987 → 0.987 |
+| mix2 | model | 3/7 → 5/7 | 3 → 2 | 40 → 48 | 81 → 25 | 1/3 → 2/5 | 2.6 → 2.6 | 0.904 → 0.901 | 0.901 → 0.905 |
 
-- Map: every row passes; F 2 cm rises on all model-depth rows (ring +0.024, mix1 +0.039).
-- Targets: desk gt 10/10 and mix2 gt 5/7 are met; desk gt height error is 18 mm (target ≤ 10 mm).
-- Rows outside the pass rule:
-  - extra: desk gt +2, desk model +4, ring gt +3, ring model +3, mix2 model +1. Most extras are a second piece of a found object 1–9 cm from it (two disjoint masks of one object in the same frame) or pieces of the pan.
-  - ring gt height error +13 mm. mix1 model misses the pan (found as "plate" 87 mm away, just past the 8 cm match radius). mix2 model xy error +8 mm.
+- Map: every row passes; F 2 cm rises on all model-depth rows.
+- Targets: desk gt 9/10 is met; desk gt height error is 17 mm (target ≤ 10 mm); mix2 gt is 4/7 (target 5/7).
+- Rows outside the pass rule, all with model depth:
+  - ring model extra +3: the frying pan breaks into three or four pieces (body, rim, handle side) that model depth places 5–15 cm apart in height, and a second piece of the flower pot; the same master build gives 3 to 6 extras from run to run.
+  - mix1 model misses the pan: the object at the pan is 85 mm from the pan centre, just past the 8 cm match radius. Most of its points are light-grey surface 8–16 cm above the desk that model depth raises next to the dark pan, so its box leans toward the robot.
+  - mix2 model xy error +8 mm: two more objects are found than on master (5/7 against 3/7), the fruit basket 59 mm and the shoe 46 mm off their centres, which raises the mean.
+- Forget cases (`--then`, both depths): remove, move, cover, partial view, pass + re-sweep, and the ring and mix2 re-sweeps all pass with no fail rows.
 
+### Passing object on a straight line (`--pass-line`, desk, ghost points in the passing places)
+
+| path | master gt | master model | now gt | now model |
+|---|---|---|---|---|
+| `lx` 0.14,0.42 → 0.14,0.02 | 962 | 1,018 | 1,265 | 1,762 |
+| `ly` 0.12,0.43 → 0.46,0.43 | 1,738 | 2,332 | 1,981 | 2,820 |
+| `line` 0.12,0.22 → 0.46,0.22 | 326 | 521 | 340 | 520 |
+| `line2` 0.20,0.20 → 0.42,0.20 | 1,982 | 2,558 | 1,982 | 2,803 |
+
+The map (chunk) points in the passing places are the same on both builds; the difference is object points.
+On `lx` and `ly` one shoe object stays where the shoe was first seen up close; the sweep never looks at that place again, so there is no evidence to delete it, and the master object layer does not see the shoe at all because it drops depth under 0.2 m (problem 1).
+On `line` and `line2` the path runs past the mouse and the white-and-yellow mug, and their objects keep the shoe points that touched them while it slid by (the mouse grows to 16–19 cm).
+A second sweep clears both (`pass` + re-sweep: 1,285 / 2,342 against master 3,600 / 5,685).
 
 ## Reproduce
 
