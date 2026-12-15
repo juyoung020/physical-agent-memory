@@ -20,6 +20,17 @@ SO-101 디지털 트윈용 배치 물리 엔진: MuJoCo 4.0.1 중 팔 · 책상 
 
 물체 30 개: IK 533 µs · 스윕 764 µs · 롤아웃 385 µs, 합계 p50 1.68 ms / p99 2.19 ms.
 
+## 세계 시뮬레이션 (C ABI)
+
+헤더 `include/pamphys/sim.h`: MJCF 장면 하나를 CPU 경로(FP64)로 돌리며 MuJoCo `mj_step` 과 비트 단위로 같다.
+
+- 열기: `pp_world_load(경로)` 또는 `pp_world_load_string(xml, dir)` (`dir` = `include` · `meshdir` 상대 경로의 기준 폴더, so101 모델 폴더). 지원 밖 기능은 `err` 로 알린다.
+- 장면 MJCF: `<include file="so101_task_robot.xml"/>`, `task_pick_*.xml` 의 옵션(`timestep 0.002`, `implicitfast`, `elliptic`, `impratio 10`), z = −0.015 책상 평면, 훑은 물체마다 `freejoint` 몸체 + `mesh` geom (`<mesh vertex="..."/>` 또는 OBJ, MuJoCo 가 볼록 껍질로 만든다).
+- 단계 · 상태: `pp_world_step(ctrl, n)` (반환 = 새 경고 수), `pp_world_set_state` · `pp_world_reset` · `pp_world_qpos/qvel/ctrl` · `pp_world_body_pose` · `pp_world_ncon` · `pp_world_contact`. step 뒤 자세 · 접촉은 마지막 forward 값(MuJoCo 와 같음), 현재 상태가 필요하면 `pp_world_forward`.
+- 접촉 용량 256, 넘치면 `pp_world_step` 반환의 경고로 센다.
+- 검사: `pp_world_check <so101 폴더> [출력 폴더]` — 팔 + 책상 + 손잡이 달린 컵 볼록 메시를 문자열 MJCF 로 만들고 `pp_plan` 의 경유점으로 내려가 쥐고 든다. 10 단계마다 `mj_step` 과 qpos · qvel · 모든 몸체 자세 · 접촉을 비트 비교한다. 출력 폴더를 주면 `pp_check` 용 `mug.xml` / `mug.txt` 를 쓴다. 결과: 2050 단계, 머그 47.9 mm 들림, 205 구간 모두 비트 단위로 같음, `pp_check` CPU 오차 전부 0, GPU FP32 qpos 오차 최대 3.5e-7.
+- Rust 링크: 정적 라이브러리 `pamcpu`(CPU 코드만: 계획 · 세계 C ABI) + MuJoCo 공유 라이브러리. build.rs 에서 `static=pamcpu`, `dylib=mujoco`, 리눅스는 `dylib=stdc++` 와 `-Wl,-rpath,<mujoco>/lib` 를 더한다. 윈도우는 `mujoco.dll` 을 실행 파일 옆에 두고, `pamcpu` 는 Release(/MD) 로 빌드한다. 예시는 README.md.
+
 ## 빌드 · 검증
 
 ```

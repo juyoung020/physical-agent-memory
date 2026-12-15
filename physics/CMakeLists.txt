@@ -34,10 +34,24 @@ else()
 endif()
 set(CMAKE_CUDA_FLAGS_RELEASE "-O3")
 
-add_library(pamphys STATIC src/host.cpp src/batch.cu src/plan.cpp)
+# CPU 코드 (MuJoCo 모델 옮기기 · 계획 C ABI · 세계 C ABI): 정적 · 공유 라이브러리가 같이 쓴다
+add_library(pamcpu_obj OBJECT src/host.cpp src/plan.cpp src/sim.cpp)
+target_include_directories(pamcpu_obj PUBLIC include ${MUJOCO_DIR}/include PRIVATE src)
+set_target_properties(pamcpu_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-# 계획 C ABI 만 (CUDA 없이): PAM 서버가 링크하는 공유 라이브러리 libpamplan.so
-add_library(pamplan SHARED src/host.cpp src/plan.cpp)
+add_library(pamphys STATIC src/batch.cu $<TARGET_OBJECTS:pamcpu_obj>)
+
+# CPU 만 (CUDA 없이) 정적 라이브러리: Rust 등이 링크한다 (MuJoCo 공유 라이브러리는 따로)
+add_library(pamcpu STATIC $<TARGET_OBJECTS:pamcpu_obj>)
+target_include_directories(pamcpu PUBLIC include ${MUJOCO_DIR}/include)
+if(WIN32)
+  target_link_libraries(pamcpu PUBLIC ${MUJOCO_LIB})
+else()
+  target_link_libraries(pamcpu PUBLIC ${MUJOCO_LIB} pthread)
+endif()
+
+# 계획 · 세계 C ABI (CUDA 없이): PAM 서버가 링크하는 공유 라이브러리 libpamplan.so
+add_library(pamplan SHARED $<TARGET_OBJECTS:pamcpu_obj>)
 target_include_directories(pamplan PUBLIC include ${MUJOCO_DIR}/include PRIVATE src)
 if(WIN32)
   target_link_libraries(pamplan PUBLIC ${MUJOCO_LIB})
@@ -70,6 +84,8 @@ add_executable(pp_plan_scene tools/plan_scene.cpp)
 target_link_libraries(pp_plan_scene pamplan)
 add_executable(pp_push_test tools/push_test.cpp)
 target_link_libraries(pp_push_test pamplan)
+add_executable(pp_world_check tools/world_check.cpp)
+target_link_libraries(pp_world_check pamcpu)
 
 # 윈도우: mujoco.dll 을 실행 파일 옆에 둔다
 if(WIN32)

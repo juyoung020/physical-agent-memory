@@ -71,6 +71,55 @@ pp_planner_destroy(p);
 | 10 | 533 µs | 198 µs | 380 µs | 1.10 ms | 1.68 ms |
 | 30 | 533 µs | 764 µs | 385 µs | 1.68 ms | 2.19 ms |
 
+## World simulation (C ABI)
+
+Header `include/pamphys/sim.h`: one MJCF scene stepped on the CPU path (FP64), bit-identical to MuJoCo `mj_step`. Exported by `libpamplan.so` / `pamplan.dll` and the static library `pamcpu`.
+
+```c
+char err[1000];
+pp_world* w = pp_world_load_string(xml, "/path/to/skillarm/models/so101", err, sizeof err);  // or pp_world_load(path, ...)
+int mug = pp_world_id(w, 0 /* body */, "mug");
+pp_world_step(w, ctrl /* nu values, or NULL to keep */, 50);    // returns new warnings (0 = normal)
+pp_world_forward(w);                                             // optional: poses of the current state
+pp_world_body_pose(w, mug, pos, quat);                           // quat = w x y z
+pp_world_destroy(w);
+```
+
+- Load: `pp_world_load(path)` or `pp_world_load_string(xml, dir)`; `dir` is the base folder for relative `include` and `meshdir` (the so101 model folder), other files are read from disk. Unsupported model features are reported in `err`.
+- Scene MJCF: `<include file="so101_task_robot.xml"/>`, the `task_pick_*.xml` options (`timestep 0.002`, `implicitfast`, `elliptic`, `impratio 10`), a desk plane at `z = -0.015`, and each scanned object as a body with a `freejoint` and a `mesh` geom (`<mesh vertex="..."/>` inline or an OBJ file; MuJoCo uses its convex hull). Arm geoms collide with the desk and objects.
+- State: `pp_world_set_state(qpos, qvel, ctrl)` (NULL keeps), `pp_world_reset`, `pp_world_qpos/qvel/ctrl` (copy out, return the count), `pp_world_time`, `pp_world_size` (nq, nv, nu, nbody, ngeom, njnt), `pp_world_joint_qposadr/dofadr` (free joint: 7 qpos = position + quaternion, 6 dof).
+- Contacts of the last forward pass: `pp_world_ncon`, `pp_world_contact(i, geom[2], dist, pos, normal)`. Poses after `pp_world_step` are those of the last forward pass (before the final integration), as in MuJoCo; call `pp_world_forward` for the current state.
+- Capacity: 256 contacts; an overflow counts as a warning in the `pp_world_step` return value.
+- Check: `pp_world_check <so101 dir> [out dir]` builds arm + desk + a mug-like convex mesh (cup with a handle) as an MJCF string, plans a top grasp with `pp_plan`, drives the arm through start → above → down → close → lift with the waypoints as position targets, and compares `qpos`, `qvel`, every body pose and every contact with `mj_step` bit for bit after every 10 steps. With an out dir it also writes `mug.xml` / `mug.txt` for `pp_check` (all arrays, CPU and GPU).
+
+| scene | steps | mug lifted | vs `mj_step` (205 checkpoints) | `pp_check` CPU, all arrays | GPU FP32 max qpos error |
+|---|---|---|---|---|---|
+| arm + desk + mug, grasp and lift | 2050 | 47.9 mm | bit-identical | 0 | 3.5e-7 |
+
+### Linking from Rust
+
+`pamcpu` is a static library with the CPU code only (`host.cpp`, `plan.cpp`, `sim.cpp`: planner and world C ABI, no CUDA); MuJoCo stays a shared library.
+
+```rust
+// build.rs (PAMPHYS_LIB_DIR = .../target/physics, MUJOCO_DIR = the MuJoCo folder of the build)
+fn main() {
+    let lib = std::env::var("PAMPHYS_LIB_DIR").unwrap();
+    let mj = std::env::var("MUJOCO_DIR").unwrap();
+    println!("cargo:rustc-link-search=native={lib}");
+    println!("cargo:rustc-link-lib=static=pamcpu");
+    println!("cargo:rustc-link-search=native={mj}/lib");
+    println!("cargo:rustc-link-lib=dylib=mujoco");
+    if !cfg!(windows) {
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{mj}/lib");
+    }
+}
+```
+
+- Windows: link against `mujoco.lib` and put `mujoco.dll` next to the executable (or on `PATH`). Build `pamcpu` as Release: it uses the `/MD` runtime like Rust; a Debug build (`/MDd`) does not link.
+- Linux: `libmujoco.so` is found through the rpath above; `pthread` comes with std.
+- Declare the functions of `sim.h` / `plan.h` in an `extern "C"` block (opaque `pp_world` / `pp_planner` pointers, `f64` arrays).
+
 ## Verification
 
 ```

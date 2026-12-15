@@ -1,0 +1,55 @@
+/* pam-physics 세계 C ABI: MJCF 장면 하나를 CPU 경로(FP64, MuJoCo mj_step 과 비트 단위로 같음)로 돌린다.
+ * 순서: pp_world_load / pp_world_load_string → (pp_world_set_* · pp_world_step · 읽기) 반복 → pp_world_destroy.
+ * 장면: 팔(so101_task_robot.xml 을 include) + 책상 평면 + 물체마다 freejoint 몸체와 mesh geom (MuJoCo 가 볼록 껍질로 만든다).
+ * 단위: m, rad, s. 쿼터니언은 (w x y z). 스레드: 세계 하나는 한 스레드에서 (세계끼리는 따로 돌려도 된다). */
+#ifndef PAMPHYS_SIM_H
+#define PAMPHYS_SIM_H
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct pp_world pp_world;
+
+#define PP_SIM_ABI_VERSION 1
+int pp_sim_abi_version(void);
+
+/* MJCF 파일에서. 실패 시 NULL, err 에 이유 (지원 밖 기능 포함) */
+pp_world* pp_world_load(const char* xml_path, char* err, int errlen);
+/* MJCF 문자열에서. dir: include · meshdir 같은 상대 경로의 기준 폴더 (so101 모델 폴더 등, NULL = 현재 폴더) */
+pp_world* pp_world_load_string(const char* xml, const char* dir, char* err, int errlen);
+void pp_world_destroy(pp_world* w);
+
+/* 크기: 0 = nq, 1 = nv, 2 = nu, 3 = nbody, 4 = ngeom, 5 = njnt */
+int pp_world_size(const pp_world* w, int which);
+/* 이름 → 번호 (없으면 -1). kind: 0 = body, 1 = joint, 2 = geom, 3 = actuator */
+int pp_world_id(const pp_world* w, int kind, const char* name);
+/* 관절의 qpos · qvel 시작 칸 (freejoint: qpos 7 칸 = 위치 3 + 쿼터니언 4, qvel 6 칸) */
+int pp_world_joint_qposadr(const pp_world* w, int joint);
+int pp_world_joint_dofadr(const pp_world* w, int joint);
+
+/* 모델 초기 상태(qpos0, 속도 0, ctrl 0, 시간 0)로 */
+void pp_world_reset(pp_world* w);
+/* 상태 쓰기 (NULL 이면 그대로). qpos nq 칸, qvel nv 칸, ctrl nu 칸 */
+void pp_world_set_state(pp_world* w, const double* qpos, const double* qvel, const double* ctrl);
+/* ctrl(NULL 이면 그대로)을 넣고 nstep 단계 (mj_step 과 같음). 반환: 그동안 늘어난 경고 수 (0 = 정상) */
+int pp_world_step(pp_world* w, const double* ctrl, int nstep);
+/* 현재 상태로 위치 · 접촉 · 힘을 다시 계산 (mj_forward 와 같음). step 뒤 자세는 적분 전 값이므로 최신 자세가 필요하면 부른다 */
+void pp_world_forward(pp_world* w);
+
+/* 읽기: out 에 복사하고 칸 수를 돌려준다 */
+int pp_world_qpos(const pp_world* w, double* out);
+int pp_world_qvel(const pp_world* w, double* out);
+int pp_world_ctrl(const pp_world* w, double* out);
+double pp_world_time(const pp_world* w);
+/* 몸체 자세 (전역, 마지막 forward 기준). 번호가 틀리면 -1 */
+int pp_world_body_pose(const pp_world* w, int body, double pos[3], double quat[4]);
+
+/* 접촉 (마지막 forward 기준) */
+int pp_world_ncon(const pp_world* w);
+/* i 번 접촉: geom 두 개, 거리(음수 = 파고듦), 위치, 법선(geom[0] → geom[1]). 번호가 틀리면 -1 */
+int pp_world_contact(const pp_world* w, int i, int geom[2], double* dist, double pos[3], double normal[3]);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
