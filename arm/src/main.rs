@@ -211,6 +211,10 @@ fn main() {
         return;
     }
     let a = args();
+    // 시뮬은 CUDA 문맥 만들기를 처음부터 다른 스레드에서(장면 · 메쉬 읽기와 겹침)
+    if a.sim.is_some() {
+        gpu::warm_up();
+    }
     let mut robot = kin::load(&a.robot).unwrap_or_else(|e| fail(&e));
     if let Some(c) = &a.calib {
         robot.apply_calib(c).unwrap_or_else(|e| fail(&e));
@@ -219,15 +223,31 @@ fn main() {
     let w = Writer::new(&a.out, stdout_file(&a.out), 4, a.live.is_none()).unwrap_or_else(|e| fail(&e));
     let mut seq = 0u64;
     if let Some(sp) = &a.sim {
-        let scene = sim::load_scene(sp).unwrap_or_else(|e| fail(&e));
-        let mut rd = sim::Renderer::new(&a.robot, 640, 480).unwrap_or_else(|e| fail(&e));
-        let path = sim::path(&robot, &scene);
+        // 장면(물체 OBJ)과 팔 메쉬(STL)를 함께 읽고, 텍스처는 바로 풀기 시작한다(경로 계산과 겹침)
+        let (scene, rd) = std::thread::scope(|sc| {
+            let h = sc.spawn(|| sim::Renderer::new(&a.robot, 640, 480));
+            (sim::load_scene(sp), h.join().unwrap_or_else(|_| Err("팔 메쉬 읽기 실패".into())))
+        });
+        let scene = scene.unwrap_or_else(|e| fail(&e));
+        scene.prefetch_textures();
+        let mut rd = rd.unwrap_or_else(|e| fail(&e));
+        // 렌더러 준비(삼각형 · 텍스처를 GPU 로)를 다른 스레드에서 경로 계산과 겹친다
+        let path = std::thread::scope(|sc| {
+            sc.spawn(|| rd.prepare(&robot, &scene));
+            sim::path(&robot, &scene)
+        });
         eprintln!("시뮬: 물체 {} 개 · 장면 {} 장", scene.objs.len(), path.len());
         if let Some(d) = &a.sim_save {
             std::fs::create_dir_all(d).unwrap_or_else(|e| fail(&e.to_string()));
             let _ = std::fs::remove_file(d.join("poses.txt"));
         }
         let mut ev = eval::DepthEval::default();
+        // 그릴 장은 every 장마다 하나. 두 장을 미리 GPU 에 올려 두어, 한 장을 받는 동안에도 GPU 가 다음 장을 그린다
+        // (한 장만 올려 두면 받고 · 다시 올리는 지연만큼 GPU 가 논다)
+        let every = a.every;
+        for q in path.iter().step_by(every).take(2) {
+            rd.submit(&robot, &scene, q);
+        }
         for (k, q) in path.iter().enumerate() {
             // 실시간처럼 보내기(뷰어에서 지도가 쌓이는 과정을 봄)
             if a.fps > 0.0 && k > 0 {
@@ -237,7 +257,10 @@ fn main() {
             if (seq - 1) % a.every as u64 != 0 {
                 continue;
             }
-            let shot = rd.render(&robot, &scene, q);
+            let shot = rd.finish();
+            if let Some(qn) = path.get(k + 2 * every) {
+                rd.submit(&robot, &scene, qn);
+            }
             if let Some(d) = &a.sim_save {
                 let _ = image::save_buffer(d.join(format!("f_{k:04}.png")), &shot.rgb, 640, 480, image::ExtendedColorType::Rgb8);
                 let dimg: Vec<u8> = shot.depth_mm.iter().flat_map(|v| v.to_le_bytes()).collect();

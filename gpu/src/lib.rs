@@ -231,10 +231,13 @@ impl Drop for Moge {
 }
 
 unsafe extern "C" {
-    fn pam_raster_create(w: i32, h: i32, tris: *const Tri, n: i32, tex: *const u8, tex_bytes: i64, tex_info: *const i64, ntex: i32) -> *mut Raw;
-    fn pam_raster_render(r: *mut Raw, cam_r: *const f64, cam_p: *const f64, k: *const f64, ns: i32, poses: *const f64, cols: *const f32) -> i32;
-    fn pam_raster_rgb(r: *mut Raw) -> *mut u8;
-    fn pam_raster_depth(r: *mut Raw) -> *mut u16;
+    fn pam_cuda_init() -> i32;
+    fn pam_raster_create(w: i32, h: i32, tris: *const Tri, n: i32, ntex: i32) -> *mut Raw;
+    fn pam_raster_tex(r: *mut Raw, i: i32, w: i32, h: i32, rgb: *const u8) -> i32;
+    fn pam_raster_submit(r: *mut Raw, b: i32, cam_r: *const f64, cam_p: *const f64, k: *const f64, ns: i32, poses: *const f64, cols: *const f32) -> i32;
+    fn pam_raster_wait(r: *mut Raw, b: i32) -> i32;
+    fn pam_raster_rgb(r: *mut Raw, b: i32) -> *mut u8;
+    fn pam_raster_depth(r: *mut Raw, b: i32) -> *mut u16;
     fn pam_raster_tri_size() -> i32;
     fn pam_raster_destroy(r: *mut Raw);
 }
@@ -256,6 +259,13 @@ pub struct Texture<'a> {
     pub rgb: &'a [u8],
 }
 
+/// CUDA 문맥을 다른 스레드에서 미리 만든다(첫 GPU 호출의 문맥 만들기를 다른 준비와 겹친다)
+pub fn warm_up() {
+    std::thread::spawn(|| unsafe {
+        pam_cuda_init();
+    });
+}
+
 /// 시뮬 손목 카메라 렌더러(GPU, gpu/cuda/raster.cu): 삼각형 · 텍스처는 한 번 올리고, 프레임마다 카메라 · 팔 자세만 바꾼다
 pub struct Raster {
     raw: *mut Raw,
@@ -268,30 +278,48 @@ unsafe impl Send for Raster {}
 unsafe impl Sync for Raster {}
 
 impl Raster {
-    pub fn new(w: usize, h: usize, tris: &[Tri], tex: &[Texture]) -> Result<Raster, String> {
+    /// 삼각형과 텍스처 칸 수로 만든다. 텍스처는 [`Raster::texture`] 로 칸마다 올린다(그리기 전에 모두)
+    pub fn new(w: usize, h: usize, tris: &[Tri], ntex: usize) -> Result<Raster, String> {
         assert_eq!(unsafe { pam_raster_tri_size() } as usize, std::mem::size_of::<Tri>());
-        let mut data = vec![];
-        let mut info = vec![];
-        for t in tex {
-            info.extend([data.len() as i64, t.w as i64, t.h as i64]);
-            data.extend_from_slice(&t.rgb[..t.w * t.h * 3]);
-        }
-        let raw = unsafe { pam_raster_create(w as i32, h as i32, tris.as_ptr(), tris.len() as i32, data.as_ptr(), data.len() as i64, info.as_ptr(), tex.len() as i32) };
+        let raw = unsafe { pam_raster_create(w as i32, h as i32, tris.as_ptr(), tris.len() as i32, ntex as i32) };
         if raw.is_null() {
             return Err(err("렌더러 시작 실패"));
         }
         Ok(Raster { raw, w, h })
     }
 
+    /// 텍스처 칸 i 를 올린다
+    pub fn texture(&mut self, i: usize, t: &Texture) -> Result<(), String> {
+        assert!(t.rgb.len() >= t.w * t.h * 3);
+        if unsafe { pam_raster_tex(self.raw, i as i32, t.w as i32, t.h as i32, t.rgb.as_ptr()) } != 0 {
+            return Err(err("텍스처 올리기 실패"));
+        }
+        Ok(())
+    }
+
     /// 카메라(세계 ← 카메라 회전 행 우선 · 위치), 내부 값 (f, fy, cx, cy), 팔 자세(R 9 · p 3) · 색 → (RGB8, 깊이 mm)
     pub fn render(&mut self, cam_r: &[f64; 9], cam_p: &[f64; 3], k: &[f64; 4], poses: &[[f64; 12]], cols: &[[f32; 3]]) -> Result<(Vec<u8>, Vec<u16>), String> {
-        let rc = unsafe { pam_raster_render(self.raw, cam_r.as_ptr(), cam_p.as_ptr(), k.as_ptr(), poses.len() as i32, poses.as_ptr() as *const f64, cols.as_ptr() as *const f32) };
+        self.submit(0, cam_r, cam_p, k, poses, cols)?;
+        self.wait(0)
+    }
+
+    /// 칸 b(0 · 1)로 한 장을 GPU 에 올린다(기다리지 않음). 인자는 render 와 같다
+    pub fn submit(&mut self, b: usize, cam_r: &[f64; 9], cam_p: &[f64; 3], k: &[f64; 4], poses: &[[f64; 12]], cols: &[[f32; 3]]) -> Result<(), String> {
+        let rc = unsafe { pam_raster_submit(self.raw, b as i32, cam_r.as_ptr(), cam_p.as_ptr(), k.as_ptr(), poses.len() as i32, poses.as_ptr() as *const f64, cols.as_ptr() as *const f32) };
         if rc != 0 {
             return Err(err("렌더 실패"));
         }
+        Ok(())
+    }
+
+    /// 칸 b 의 장이 끝나길 기다려 (RGB8, 깊이 mm)
+    pub fn wait(&mut self, b: usize) -> Result<(Vec<u8>, Vec<u16>), String> {
+        if unsafe { pam_raster_wait(self.raw, b as i32) } != 0 {
+            return Err(err("렌더 실패"));
+        }
         let n = self.w * self.h;
-        let rgb = unsafe { std::slice::from_raw_parts(pam_raster_rgb(self.raw), n * 3) }.to_vec();
-        let d = unsafe { std::slice::from_raw_parts(pam_raster_depth(self.raw), n) }.to_vec();
+        let rgb = unsafe { std::slice::from_raw_parts(pam_raster_rgb(self.raw, b as i32), n * 3) }.to_vec();
+        let d = unsafe { std::slice::from_raw_parts(pam_raster_depth(self.raw, b as i32), n) }.to_vec();
         Ok((rgb, d))
     }
 }

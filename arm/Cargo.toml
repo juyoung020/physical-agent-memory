@@ -13,6 +13,8 @@ kin = { package = "pam-kin", path = "../kin" }
 gpu = { package = "pam-gpu", path = "../gpu" }
 slam = { path = "../slam", default-features = false }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+png = "0.18"
+rayon = "1"
 serde_json = { workspace = true }
 common = { path = "../common", features = ["onnx"] }
 

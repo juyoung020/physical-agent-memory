@@ -29,9 +29,9 @@ pub struct MeshObj {
     pub off: V3,
     /// 삼각형마다 꼭짓점 3 개(세계, m)와 UV
     tris: Vec<([V3; 3], [[f32; 2]; 3])>,
-    /// 텍스처 PNG: 그릴 때 처음 한 번 읽는다(계획 · 검사는 모양만 쓴다)
+    /// 텍스처 PNG: 그릴 때 처음 한 번 읽는다(계획 · 검사는 모양만 쓴다). 그릴 쪽은 [`Scene::prefetch_textures`] 로 미리 풀기 시작한다
     tex_path: PathBuf,
-    tex: std::sync::OnceLock<Result<Texture, String>>,
+    tex: std::sync::Arc<std::sync::OnceLock<Result<Texture, String>>>,
 }
 
 struct Texture {
@@ -158,7 +158,7 @@ fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64) -> Re
         .collect();
     let center = [x, y, kin::DESK_Z + 0.5 * (hi[2] - lo[2])];
     let extent = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-    Ok(MeshObj { name: name.to_string(), center, extent, dir: dir.to_path_buf(), scale, yaw, off, tris, tex_path: texp, tex: std::sync::OnceLock::new() })
+    Ok(MeshObj { name: name.to_string(), center, extent, dir: dir.to_path_buf(), scale, yaw, off, tris, tex_path: texp, tex: Default::default() })
 }
 
 /// 이진 STL → 삼각형(꼭짓점 3 개씩, m)
@@ -191,6 +191,9 @@ pub struct Renderer {
     pub h: usize,
     /// GPU 렌더러: (장면 열쇠, 팔 메쉬 이름 순서, 렌더러)
     gpu: Option<(usize, Vec<String>, gpu::Raster)>,
+    /// GPU 에 올려 두고 아직 안 받은 장의 호스트 칸(올린 차례), 다음에 쓸 칸
+    pending: std::collections::VecDeque<usize>,
+    slot: usize,
 }
 
 /// 그림 한 장: RGB8 과 깊이(mm, 0 = 없음)
@@ -230,7 +233,7 @@ impl Renderer {
             bounds.insert(name.clone(), [lo, hi]);
             meshes.insert(name, m);
         }
-        Ok(Renderer { meshes, bounds, w, h, gpu: None })
+        Ok(Renderer { meshes, bounds, w, h, gpu: None, pending: Default::default(), slot: 0 })
     }
 
     /// 장면 삼각형(책상 · 물체 · 팔)을 그리는 순서대로 GPU 에 올린다
@@ -252,32 +255,29 @@ impl Renderer {
             tris.extend(m.iter().map(|tr| t(tr.map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]), [[0.0; 2]; 3], s)));
             names.push(name.clone());
         }
-        // 텍스처는 물체마다 스레드 하나로 처음 한 번 읽는다
-        std::thread::scope(|sc| {
-            for o in &scene.objs {
-                sc.spawn(|| o.texture());
-            }
-        });
-        let mut tex = vec![];
-        for o in &scene.objs {
+        // 텍스처는 물체마다 스레드 하나로 푼다(이미 시작했으면 그대로). 렌더러를 먼저 만들고, 풀리는 대로 하나씩 올린다
+        scene.prefetch_textures();
+        let mut r = gpu::Raster::new(self.w, self.h, &tris, scene.objs.len())?;
+        for (i, o) in scene.objs.iter().enumerate() {
             let t = o.texture()?;
-            tex.push(gpu::Texture { w: t.w, h: t.h, rgb: &t.rgb });
+            r.texture(i, &gpu::Texture { w: t.w, h: t.h, rgb: &t.rgb })?;
         }
-        let r = gpu::Raster::new(self.w, self.h, &tris, &tex)?;
         self.gpu = Some((scene as *const Scene as usize, names, r));
         Ok(())
     }
 
     pub fn render(&mut self, robot: &Robot, scene: &Scene, q: &[f64; 6]) -> Shot {
+        self.submit(robot, scene, q);
+        self.finish()
+    }
+
+    /// 한 장을 GPU 에 올린다(기다리지 않음). [`Renderer::finish`] 가 올린 차례대로 받는다. 한 번에 둘까지 올려 둘 수 있다
+    pub fn submit(&mut self, robot: &Robot, scene: &Scene, q: &[f64; 6]) {
+        assert!(self.pending.len() < 2, "받지 않은 장이 둘");
         let cam = robot.camera(q);
         let intr = robot.intrinsics(self.w, self.h);
         let arm = robot.visual_meshes(q);
-        let key = scene as *const Scene as usize;
-        let arm_names: Vec<&String> = arm.iter().map(|(n, _)| n).filter(|n| self.meshes.contains_key(*n)).collect();
-        if self.gpu.as_ref().is_none_or(|(k, names, _)| *k != key || names.iter().ne(arm_names.iter().copied())) {
-            self.gpu = None;
-            self.upload(scene, &arm).expect("GPU 렌더러");
-        }
+        self.ensure(scene, &arm);
         let (_, names, r) = self.gpu.as_mut().unwrap();
         let mut poses = vec![];
         let mut cols = vec![];
@@ -289,10 +289,35 @@ impl Renderer {
             cols.push(if name.starts_with("sts3215") { [0.1, 0.1, 0.1] } else { [1.0, 0.82, 0.12] });
         }
         let cr = [cam.r[0][0], cam.r[0][1], cam.r[0][2], cam.r[1][0], cam.r[1][1], cam.r[1][2], cam.r[2][0], cam.r[2][1], cam.r[2][2]];
-        let (rgb, depth_mm) = r.render(&cr, &cam.p, &[intr.f, intr.fy, intr.cx, intr.cy], &poses, &cols).expect("GPU 렌더");
-        Shot { rgb, depth_mm }
+        r.submit(self.slot, &cr, &cam.p, &[intr.f, intr.fy, intr.cx, intr.cy], &poses, &cols).expect("GPU 렌더");
+        self.pending.push_back(self.slot);
+        self.slot ^= 1;
     }
 
+    /// GPU 렌더러를 미리 만든다(삼각형 · 텍스처 올리기). 다른 스레드에서 경로 계산과 겹쳐 부른다
+    pub fn prepare(&mut self, robot: &Robot, scene: &Scene) {
+        let arm = robot.visual_meshes(&scene.q0);
+        self.ensure(scene, &arm);
+    }
+
+    /// 장면이나 팔 메쉬 목록이 바뀌었으면 렌더러를 새로 만든다(받지 않은 장은 버린다)
+    fn ensure(&mut self, scene: &Scene, arm: &[(String, Pose)]) {
+        let key = scene as *const Scene as usize;
+        let arm_names: Vec<&String> = arm.iter().map(|(n, _)| n).filter(|n| self.meshes.contains_key(*n)).collect();
+        if self.gpu.as_ref().is_none_or(|(k, names, _)| *k != key || names.iter().ne(arm_names.iter().copied())) {
+            self.pending.clear();
+            self.gpu = None;
+            self.upload(scene, arm).expect("GPU 렌더러");
+        }
+    }
+
+    /// 가장 먼저 올린 장을 기다려 받는다
+    pub fn finish(&mut self) -> Shot {
+        let b = self.pending.pop_front().expect("올린 장이 없음");
+        let (_, _, r) = self.gpu.as_mut().unwrap();
+        let (rgb, depth_mm) = r.wait(b).expect("GPU 렌더");
+        Shot { rgb, depth_mm }
+    }
 }
 
 /// 장면이 고른 훑기 경로
@@ -349,7 +374,8 @@ pub fn ring(robot: &Robot, scene: &Scene, steps: usize) -> Vec<[f64; 6]> {
 
 /// 바라볼 책상 점들을 차례로 IK 로 풀고(앞 해를 씨앗으로, 후보 (높이, 물러섬) 가운데 ok 인 첫 해),
 /// 이웃 자세 사이를 steps 칸으로 고르게 잇는다(사이 자세도 ok 인 것만)
-fn join_views(robot: &Robot, q0: &[f64; 6], targets: &[V3], steps: usize, hb: &[(f64, f64)], ok: &dyn Fn(&[f64; 6]) -> bool) -> Vec<[f64; 6]> {
+fn join_views(robot: &Robot, q0: &[f64; 6], targets: &[V3], steps: usize, hb: &[(f64, f64)], ok: &(dyn Fn(&[f64; 6]) -> bool + Sync)) -> Vec<[f64; 6]> {
+    use rayon::prelude::*;
     let full = |j: &[f64; 5]| [j[0], j[1], j[2], j[3], j[4], q0[5]];
     let mut keys: Vec<[f64; 5]> = Vec::new();
     let mut seed = [q0[0], q0[1], q0[2], q0[3], q0[4]];
@@ -359,7 +385,9 @@ fn join_views(robot: &Robot, q0: &[f64; 6], targets: &[V3], steps: usize, hb: &[
         // 앞 해에서 못 풀면 시작 자세를 씨앗으로 다시
         let mut home = [q0[0], q0[1], q0[2], q0[3], q0[4]];
         home[0] = seed[0];
-        let sol = [seed, home].iter().find_map(|sd| hb.iter().find_map(|c| robot.view_ik_at(*t, sd, std::slice::from_ref(c)).filter(|s| s.pos_err_m < 0.01 && ok(&full(&s.joints)))));
+        // 후보(씨앗 × (높이, 물러섬))를 함께 풀고 차례상 첫 성공을 고른다(하나씩 풀던 것과 같은 해)
+        let cands: Vec<([f64; 5], (f64, f64))> = [seed, home].iter().flat_map(|sd| hb.iter().map(|c| (*sd, *c))).collect();
+        let sol = cands.par_iter().find_map_first(|(sd, c)| robot.view_ik_at(*t, sd, std::slice::from_ref(c)).filter(|s| s.pos_err_m < 0.01 && ok(&full(&s.joints))));
         if let Some(sol) = sol {
             seed = sol.joints;
             keys.push(sol.joints);
@@ -399,15 +427,42 @@ pub fn sweep(robot: &Robot, scene: &Scene, steps: usize) -> Vec<[f64; 6]> {
 /// 격자 훑기의 카메라 (높이, 물러섬)(m) 후보, 앞에서부터: 가까이 내려다보고, 물체에 가까우면 더 높이
 const GRID_VIEW: [(f64, f64); 10] = [(0.20, 0.08), (0.18, 0.06), (0.22, 0.10), (0.16, 0.05), (0.24, 0.12), (0.20, 0.0), (0.28, 0.10), (0.32, 0.12), (0.38, 0.14), (0.44, 0.16)];
 
+impl Scene {
+    /// 텍스처 PNG 를 물체마다 스레드 하나로 풀기 시작한다(기다리지 않음). 이미 풀었거나 푸는 중이면 그 스레드는 바로 끝난다
+    pub fn prefetch_textures(&self) {
+        for o in &self.objs {
+            if o.tex.get().is_some() {
+                continue;
+            }
+            let (lock, p) = (o.tex.clone(), o.tex_path.clone());
+            std::thread::spawn(move || {
+                lock.get_or_init(|| read_texture(&p));
+            });
+        }
+    }
+}
+
+/// PNG → RGB8. 8 비트 RGB 는 png 로 출력 버퍼에 바로 푼다(복사 없음), 다른 형식은 image 로 RGB8 로 바꾼다
+fn read_texture(p: &Path) -> Result<Texture, String> {
+    let b = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let mut d = png::Decoder::new(std::io::Cursor::new(&b[..]));
+    // image 와 같은 변환(팔레트 · tRNS 펼치기)
+    d.set_transformations(png::Transformations::EXPAND);
+    if let Ok(mut r) = d.read_info() {
+        if r.output_color_type() == (png::ColorType::Rgb, png::BitDepth::Eight) {
+            let (w, h) = (r.info().width as usize, r.info().height as usize);
+            let mut rgb = vec![0u8; w * h * 3];
+            r.next_frame(&mut rgb).map_err(|e| format!("{}: {e}", p.display()))?;
+            return Ok(Texture { w, h, rgb });
+        }
+    }
+    let img = image::load_from_memory(&b).map_err(|e| format!("{}: {e}", p.display()))?.into_rgb8();
+    Ok(Texture { w: img.width() as usize, h: img.height() as usize, rgb: img.into_raw() })
+}
+
 impl MeshObj {
     fn texture(&self) -> Result<&Texture, String> {
-        self.tex
-            .get_or_init(|| {
-                let img = image::open(&self.tex_path).map_err(|e| format!("{}: {e}", self.tex_path.display()))?.to_rgb8();
-                Ok(Texture { w: img.width() as usize, h: img.height() as usize, rgb: img.into_raw() })
-            })
-            .as_ref()
-            .map_err(|e| e.clone())
+        self.tex.get_or_init(|| read_texture(&self.tex_path)).as_ref().map_err(|e| e.clone())
     }
 
     /// 꼭짓점(세계, m)
