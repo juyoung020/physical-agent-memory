@@ -222,6 +222,7 @@ __global__ void k_big(const Rec* __restrict__ recs, const int4* big, const int* 
     __shared__ Rec rs[BIG_WARPS];
     __shared__ EdgeF efs[BIG_WARPS][3];
     __shared__ int bxy[BIG_WARPS][2];
+    __shared__ unsigned short cand[BIG_WARPS][TILE * TILE];
     const int lane = threadIdx.x % 32, wi = threadIdx.x / 32;
     Rec& r = rs[wi];
     for (int b = blockIdx.x * BIG_WARPS + wi; b < n; b += gridDim.x * BIG_WARPS) {
@@ -241,9 +242,19 @@ __global__ void k_big(const Rec* __restrict__ recs, const int4* big, const int* 
         }
         __syncwarp();
         const int bx1 = bxy[wi][0], by1 = bxy[wi][1];
-        for (int i = lane; i < TILE * TILE; i += 32) {
-            const int dx = i % TILE, dy = i / TILE, x = it.y + dx, y = it.z + dy;
-            if (x < bx1 && y < by1 && !out_f(efs[wi], dx, dy)) raster_px(r, x, y, it.x, W, key);
+        // f32 로 걸러 남은 화소만 워프 목록에 모은 뒤 32 개씩 f64 로 그린다(f64 단위가 쉬는 칸 없이 돈다)
+        int nc = 0;
+        for (int dy = 0; dy < TILE; ++dy) {
+            const int x = it.y + lane, y = it.z + dy;
+            const bool in = x < bx1 && y < by1 && !out_f(efs[wi], lane, dy);
+            const unsigned m = __ballot_sync(0xffffffffu, in);
+            if (in) cand[wi][nc + __popc(m & ((1u << lane) - 1))] = (unsigned short)(dy * TILE + lane);
+            nc += __popc(m);
+        }
+        __syncwarp();
+        for (int j = lane; j < nc; j += 32) {
+            const int i = cand[wi][j];
+            raster_px(r, it.y + i % TILE, it.z + i / TILE, it.x, W, key);
         }
     }
 }
