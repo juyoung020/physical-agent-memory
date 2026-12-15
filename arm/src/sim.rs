@@ -277,14 +277,7 @@ impl Renderer {
         let cam = robot.camera(q);
         let intr = robot.intrinsics(self.w, self.h);
         let arm = robot.visual_meshes(q);
-        let key = scene as *const Scene as usize;
-        let arm_names: Vec<&String> = arm.iter().map(|(n, _)| n).filter(|n| self.meshes.contains_key(*n)).collect();
-        if self.gpu.as_ref().is_none_or(|(k, names, _)| *k != key || names.iter().ne(arm_names.iter().copied())) {
-            // 장면이 바뀌면 렌더러를 새로 만든다(받지 않은 장은 버린다)
-            self.pending.clear();
-            self.gpu = None;
-            self.upload(scene, &arm).expect("GPU 렌더러");
-        }
+        self.ensure(scene, &arm);
         let (_, names, r) = self.gpu.as_mut().unwrap();
         let mut poses = vec![];
         let mut cols = vec![];
@@ -299,6 +292,23 @@ impl Renderer {
         r.submit(self.slot, &cr, &cam.p, &[intr.f, intr.fy, intr.cx, intr.cy], &poses, &cols).expect("GPU 렌더");
         self.pending.push_back(self.slot);
         self.slot ^= 1;
+    }
+
+    /// GPU 렌더러를 미리 만든다(삼각형 · 텍스처 올리기). 다른 스레드에서 경로 계산과 겹쳐 부른다
+    pub fn prepare(&mut self, robot: &Robot, scene: &Scene) {
+        let arm = robot.visual_meshes(&scene.q0);
+        self.ensure(scene, &arm);
+    }
+
+    /// 장면이나 팔 메쉬 목록이 바뀌었으면 렌더러를 새로 만든다(받지 않은 장은 버린다)
+    fn ensure(&mut self, scene: &Scene, arm: &[(String, Pose)]) {
+        let key = scene as *const Scene as usize;
+        let arm_names: Vec<&String> = arm.iter().map(|(n, _)| n).filter(|n| self.meshes.contains_key(*n)).collect();
+        if self.gpu.as_ref().is_none_or(|(k, names, _)| *k != key || names.iter().ne(arm_names.iter().copied())) {
+            self.pending.clear();
+            self.gpu = None;
+            self.upload(scene, arm).expect("GPU 렌더러");
+        }
     }
 
     /// 가장 먼저 올린 장을 기다려 받는다

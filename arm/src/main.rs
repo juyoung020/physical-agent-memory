@@ -231,7 +231,11 @@ fn main() {
         let scene = scene.unwrap_or_else(|e| fail(&e));
         scene.prefetch_textures();
         let mut rd = rd.unwrap_or_else(|e| fail(&e));
-        let path = sim::path(&robot, &scene);
+        // 렌더러 준비(삼각형 · 텍스처를 GPU 로)를 다른 스레드에서 경로 계산과 겹친다
+        let path = std::thread::scope(|sc| {
+            sc.spawn(|| rd.prepare(&robot, &scene));
+            sim::path(&robot, &scene)
+        });
         eprintln!("시뮬: 물체 {} 개 · 장면 {} 장", scene.objs.len(), path.len());
         if let Some(d) = &a.sim_save {
             std::fs::create_dir_all(d).unwrap_or_else(|e| fail(&e.to_string()));
