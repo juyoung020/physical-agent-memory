@@ -242,9 +242,10 @@ fn main() {
             let _ = std::fs::remove_file(d.join("poses.txt"));
         }
         let mut ev = eval::DepthEval::default();
-        // 그릴 장은 every 장마다 하나. 다음 장을 미리 GPU 에 올려 두고 이 장을 저장 · 보내기와 겹친다
+        // 그릴 장은 every 장마다 하나. 두 장을 미리 GPU 에 올려 두어, 한 장을 받는 동안에도 GPU 가 다음 장을 그린다
+        // (한 장만 올려 두면 받고 · 다시 올리는 지연만큼 GPU 가 논다)
         let every = a.every;
-        if let Some(q) = path.first() {
+        for q in path.iter().step_by(every).take(2) {
             rd.submit(&robot, &scene, q);
         }
         for (k, q) in path.iter().enumerate() {
@@ -257,7 +258,7 @@ fn main() {
                 continue;
             }
             let shot = rd.finish();
-            if let Some(qn) = path.get(k + every) {
+            if let Some(qn) = path.get(k + 2 * every) {
                 rd.submit(&robot, &scene, qn);
             }
             if let Some(d) = &a.sim_save {
