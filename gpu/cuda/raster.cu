@@ -62,11 +62,21 @@ __device__ __forceinline__ void tri_world(const Params& P, const Tri& t, double 
 __device__ void raster_px(const Rec& r, int x, int y, unsigned long long id, int W, unsigned long long* key) {
     const double px = x + 0.5, py = y + 0.5;
     const double(*s)[3] = r.s;
-    const double w0 = ((s[2][0] - s[1][0]) * (py - s[1][1]) - (s[2][1] - s[1][1]) * (px - s[1][0])) / r.area;
-    const double w1 = ((s[0][0] - s[2][0]) * (py - s[2][1]) - (s[0][1] - s[2][1]) * (px - s[2][0])) / r.area;
-    const double w2 = ((s[1][0] - s[0][0]) * (py - s[0][1]) - (s[1][1] - s[0][1]) * (px - s[0][0])) / r.area;
+    const double e0 = (s[2][0] - s[1][0]) * (py - s[1][1]) - (s[2][1] - s[1][1]) * (px - s[1][0]);
+    const double e1 = (s[0][0] - s[2][0]) * (py - s[2][1]) - (s[0][1] - s[2][1]) * (px - s[2][0]);
+    const double e2 = (s[1][0] - s[0][0]) * (py - s[0][1]) - (s[1][1] - s[0][1]) * (px - s[0][0]);
+    // 밖은 넓이와 부호만 비교해 나눗셈 없이 버린다(화면 좌표라 몫이 0 으로 줄어들 일이 없어 아래 판정과 같다)
+    if (r.area > 0.0 && r.area < 1e300) {
+        if (e0 < 0.0 || e1 < 0.0 || e2 < 0.0) return;
+    } else if (r.area < 0.0 && r.area > -1e300) {
+        if (e0 > 0.0 || e1 > 0.0 || e2 > 0.0) return;
+    }
+    const double w0 = e0 / r.area, w1 = e1 / r.area, w2 = e2 / r.area;
     if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0) return;
     const double iz = w0 * s[0][2] + w1 * s[1][2] + w2 * s[2][2];
+    // 이미 확실히 더 가까운 점이 있으면 1/iz 나눗셈 없이 끝(여유 1e-6 이라 float 로 반올림해도 진다)
+    const float zk = __uint_as_float(unsigned(key[y * W + x] >> 32));
+    if (iz > 0.0 && zk > 0.f && zk < 1e30f && iz * double(zk) < 0.999999) return;
     const float z = float(1.0 / iz);
     const unsigned long long k = (static_cast<unsigned long long>(__float_as_uint(z)) << 32) | id;
     atomicMin(&key[y * W + x], k);
