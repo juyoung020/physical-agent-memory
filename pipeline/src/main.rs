@@ -233,7 +233,7 @@ fn is_wall(p: &[(V3, [u8; 3])]) -> bool {
 }
 
 /// 물체가 아닌 조각(이름을 붙여도 틀리는 검출): 바닥·천장 면(넓고 평평한 수평 면이 바닥 근처 또는 2 m 위), 공중의 얇은 수평 면(크기 상관없이),
-/// 선처럼 가는 조각(책상 모서리 · 문틀: 한 축만 길고 나머지 두 축이 3 cm 안), 아주 작은 조각(가장 긴 축 6 cm 안),
+/// 선처럼 가는 조각(책상 모서리 · 문틀: 한 축만 길고 나머지 두 축이 3 cm 안), 아주 작은 조각(가장 긴 축 2 cm 안: 책 위 테이프 · 지우개는 남김),
 /// 화면 가장자리 셋 이상에 잘린 마스크(장면 대부분을 덮는 배경 조각). 그러면 Some(까닭)
 fn fragment(p: &[(V3, [u8; 3])], floor_z: f64, cam_z: f64, border_sides: usize) -> Option<&'static str> {
     if border_sides >= 3 {
@@ -253,7 +253,7 @@ fn fragment(p: &[(V3, [u8; 3])], floor_z: f64, cam_z: f64, border_sides: usize) 
     let (w, v) = eig_sym(&c);
     // 표준편차 × 4 ≈ 고르게 퍼진 점의 폭
     let span = w.map(|x| x.max(0.0).sqrt() * 4.0);
-    if span[2] < 0.06 {
+    if span[2] < 0.02 {
         return Some("tiny");
     }
     if span[1] < 0.03 && span[2] > 0.3 {
@@ -331,13 +331,13 @@ impl Clock {
 /// 한 장면의 '대략 수평'인 가장 큰 면(바닥·책상)을 RANSAC 으로 찾아 그 위쪽 법선을 세계 좌표로(IMU 없이 중력 방향 단서).
 /// 여러 장면의 법선을 모아 다수결로 수평을 정한다(gravity 합의).
 /// floor_only: 카메라보다 0.3 m 넘게 아래인 면만(실시간: 천장 · 책상 위를 바닥으로 잡지 않게)
-fn up_normal(depth: &Depth, w: usize, h: usize, k: [f64; 4], r: &M3, floor_only: bool, max_deg: f64) -> Option<V3> {
+fn up_normal(depth: &Depth, w: usize, h: usize, k: [f64; 4], r: &M3, floor_only: bool, max_deg: f64, near: f64) -> Option<V3> {
     let [fx, fy, cx, cy] = k;
     let mut pts: Vec<V3> = vec![];
     for v in (0..h).step_by(8) {
         for u in (0..w).step_by(8) {
             let z = depth.at(v * w + u) as f64;
-            if z > 0.2 && z < 4.0 {
+            if z > near && z < 4.0 {
                 pts.push([(u as f64 - cx) / fx * z, (v as f64 - cy) / fy * z, z]);
             }
         }
@@ -1056,10 +1056,10 @@ impl Driver {
         }
         // 깊이는 u16 그대로 넘김(미터 값은 쓰는 곳에서 같은 식으로)
         let depth = Depth::Raw { d: std::mem::take(&mut sf.depth), per_m: sf.depth_per_m };
-        // 스트림이 SEG_SKIP_LAG 초 넘게 밀렸을 때만: 직전 분할 키프레임에서 조금만 움직였으면 화면이 거의 같으니 분할을 건너뜀(물체 기억은 그 장면을 안 본 것으로).
+        // --no-drop(재생 · 시험)은 늘 분할(결과가 GPU 부하에 따라 바뀌지 않게). 실시간은 스트림이 SEG_SKIP_LAG 초 넘게 밀렸을 때만: 직전 분할 키프레임에서 조금만 움직였으면 화면이 거의 같으니 분할을 건너뜀(물체 기억은 그 장면을 안 본 것으로).
         // 밀리지 않았으면(NPU 가 따라감) 늘 분할(안 밀려도 건너뛰면 물체 관측만 줄어 물체를 잃음)
         let want_seg = match &self.last_seg {
-            Some(_) if !self.lag_on || late <= SEG_SKIP_LAG => true,
+            Some(_) if !self.lag_on || !self.drop_late || late <= SEG_SKIP_LAG => true,
             Some((lp, lr, ns)) => {
                 let dp = ((sf.p[0] - lp[0]).powi(2) + (sf.p[1] - lp[1]).powi(2) + (sf.p[2] - lp[2]).powi(2)).sqrt();
                 let tr: f64 = (0..3).map(|i| (0..3).map(|j| lr[j][i] * sf.r[j][i]).sum::<f64>()).sum();
@@ -1220,7 +1220,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut grid = Grid::new(0.05);
     // 점 지도는 점 줄이(스트림은 밀리면 건너뛰고, TUM 입력·--no-drop 은 기다려 결과가 늘 같게)
     let mut pw = Some(PtsWorker::new(std::sync::Arc::new(a.clone()), seq.k, a.stream.is_none() || a.no_drop)); // --no-drop: 스트림도 기다림
-    let mut mem = Memory::new(OBJ_VOX, 0.04);
+    let mut mem = Memory::new(OBJ_VOX, OBJ_SUP);
     let mut view = ViewWorker::new(a.out.clone(), viewer_live(a), io.waker()); // 방 · 엣지 · view.json(방 번호를 실행 내내 잇는다)
     let mut traj: Vec<(f64, [f64; 3])> = vec![];
     let mut hist_h: Vec<f64> = vec![];
@@ -1461,7 +1461,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             let c_vo = Instant::now();
             // 수평 합의: 위치가 확인된 장면마다 수평면 법선(세계)을 모으고, 15 장 이상이 10° 안에서 합의하면 세계를 한 번 바로 세운다
             if (!leveled || refine) && a.stream.is_some() {
-                if let Some(n) = up_normal(&depth, w, h, seq.k, &r, refine, if refine && starts_upright(&a) { UPRIGHT_PLANE_MAX_DEG } else { 50.0 }) {
+                if let Some(n) = up_normal(&depth, w, h, seq.k, &r, refine, if refine && starts_upright(&a) { UPRIGHT_PLANE_MAX_DEG } else { 50.0 }, a.min_depth) {
                     grav_obs.push(n);
                 }
                 if grav_obs.len() >= 15 {
@@ -1526,7 +1526,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 // 위치 쪽이 수평으로 맞춘 지도(GRAVITY: IMU 중력 · 수평면)는 위치 쪽이 수평을 지키므로 바닥으로 고치지 않음: 비스듬한 면을 바닥으로 잡으면 고칠수록 더 숙여져
                 // 가만히 있어도 지도가 계단처럼 기울며 겹겹이 쌓였다(위치 쪽 지도 기울기 0.0° 인데 받은 쪽 −30°)
                 if !gravity && nkf % 3 == 0 && !no_map {
-                    if let Some(n) = up_normal(&depth, w, h, seq.k, &r, true, 50.0) {
+                    if let Some(n) = up_normal(&depth, w, h, seq.k, &r, true, 50.0, a.min_depth) {
                         let n = { let l = norm(&n).max(1e-9); n.map(|x| x / l) };
                         if n[2] > 25f64.to_radians().cos() {
                             let half = { let m = add(&n, &[0.0, 0.0, 1.0]); let l = norm(&m).max(1e-9); m.map(|x| x / l) };
@@ -1567,7 +1567,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             // 바닥 높이: 화면 아래쪽 점이 카메라 아래로 얼마나 떨어졌나(95 %) → 카메라 높이, 짧게 평활
             let back = |u: usize, v: usize| -> Option<V3> {
                 let z = depth.at(v * w + u) as f64;
-                (z > 0.2 && z < MAX_DEPTH_M).then(|| [(u as f64 - cx) / fx * z, (v as f64 - cy) / fy * z, z])
+                (z > a.min_depth && z < MAX_DEPTH_M).then(|| [(u as f64 - cx) / fx * z, (v as f64 - cy) / fy * z, z])
             };
             let mut below = vec![];
             let up_c = [r[2][0], r[2][1], r[2][2]]; // 세계 z 를 카메라 좌표로(Rᵀ·ẑ)
@@ -2073,7 +2073,7 @@ fn snapshot(kfs: &kfstore::KfStore, fix: &M3, z0: f64) -> Snap {
 fn rebuild_maps(a: &Args, k: [f64; 4], snap: &Snap, next_id: u32, moved: (f64, f64), cache: Option<std::sync::Arc<RbCache>>) -> Rebuilt {
     let c0 = Instant::now();
     let mut grid = Grid::new(0.05);
-    let mut mem = Memory::new(OBJ_VOX, 0.04);
+    let mut mem = Memory::new(OBJ_VOX, OBJ_SUP);
     mem.next = next_id;
     let (mut traj, mut map_traj) = (vec![], vec![]);
     let mut ckpts: Vec<std::sync::Arc<Ckpt>> = vec![];
@@ -2164,8 +2164,10 @@ fn install(a: &Args, k: [f64; 4], rb: Rebuilt, kfs: &kfstore::KfStore, fix: &M3,
 }
 
 /// 밀릴 때 분할 생략: 스트림이 SEG_SKIP_LAG 초 넘게 밀렸고 직전 분할 키프레임에서 SEG_SKIP_M 미터 · SEG_SKIP_DEG 도 안쪽이면 생략(SEG_SKIP_N 장째는 꼭 분할)
-/// 물체 점 칸(m): 보여 줄 점 · 색만 이 칸으로(병합 판정은 굵은 지지 칸 0.04 m)
+/// 물체 점 칸(m): 보여 줄 점 · 색만 이 칸으로(병합 판정은 굵은 지지 칸 OBJ_SUP)
 const OBJ_VOX: f64 = 0.006;
+/// 물체 지지 칸(m): 같은 물체 찾기 · 병합의 겹침 칸. 책상 물체는 10–15 cm 떨어져 있어 4 cm 칸이면 이웃 물체가 칸을 같이 써 한 물체로 붙었다
+const OBJ_SUP: f64 = 0.02;
 /// 물체 관측 한 번에 쓰는 마스크 화소 상한(넘으면 고르게 솎음)
 const OBJ_PIX: usize = 6000;
 /// 같은 물체 점 파일을 다시 쓰는 최소 간격(장면 시각 초)
@@ -2615,14 +2617,14 @@ fn fresh_outputs(run_id: &mut u64, vox: f64, pw: Option<&PtsWorker>) -> serde_js
 /// 한 장면을 지도(점유 격자)·물체·지나온 길에 넣는다. 실시간 장면과 루프 클로저 뒤 다시 쌓기가 같이 쓴다.
 /// r, pwc: 카메라 → 지도(바닥 높이 맞춘 뒤), floor_z: 이 장면의 바닥 높이. 돌려줌: (지도 끝, 물체 끝) 시각
 #[allow(clippy::too_many_arguments)]
-fn map_frame(_a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, depth: &Depth, rgb: &[u8], w: usize, h: usize, dets: &Option<Vec<seg::Det>>,
+fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, depth: &Depth, rgb: &[u8], w: usize, h: usize, dets: &Option<Vec<seg::Det>>,
              map_ok: bool, grid: &mut Grid, mem: &mut Memory,
              traj: &mut Vec<(f64, [f64; 3])>, map_traj: &mut Vec<(f64, V3, M3)>) -> (Instant, Instant) {
     let (r, pwc) = (*r_, *pwc_);
     let [fx, fy, cx, cy] = k;
     let back = |u: usize, v: usize| -> Option<V3> {
         let z = depth.at(v * w + u) as f64;
-        (z > 0.2 && z < MAX_DEPTH_M).then(|| [(u as f64 - cx) / fx * z, (v as f64 - cy) / fy * z, z])
+        (z > a.min_depth && z < MAX_DEPTH_M).then(|| [(u as f64 - cx) / fx * z, (v as f64 - cy) / fy * z, z])
     };
     let to_w = |pc: &V3| add(&mv(&r, pc), &pwc);
 
@@ -2660,8 +2662,8 @@ fn map_frame(_a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, d
     // 침식 작업 칸은 스레드에 하나(장면·검출마다 다시 씀)
     thread_local! { static EB: std::cell::Cell<ErodeBuf> = std::cell::Cell::new(ErodeBuf { a: vec![], b: vec![], run: vec![] }); }
     let mut eb = EB.with(|c| c.take());
-    // 깊이 > 0.2 m 판정: 원래 값이면 문턱 값 하나와 비교(나눗셈 없이 같은 판정)
-    let raw_th = depth.raw().zip(depth.raw_above(0.2));
+    // 깊이 > --min-depth 판정(점 지도와 같은 문턱: 손목 카메라는 물체 윗면이 0.1 m 안팎): 원래 값이면 문턱 값 하나와 비교(나눗셈 없이 같은 판정)
+    let raw_th = depth.raw().zip(depth.raw_above(a.min_depth));
     for d in dets.iter().flatten().filter(|d| map_ok && seg::indoor(d.cls)) {
         let c_obj = Instant::now();
         let name = seg::det_name(d.cls);
@@ -2685,7 +2687,7 @@ fn map_frame(_a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, d
                 }
                 None => {
                     for xx in 0..bw {
-                        if mr[xx] && depth.at(o0 + xx) as f64 > 0.2 {
+                        if mr[xx] && depth.at(o0 + xx) as f64 > a.min_depth {
                             valid.push((o0 + xx) as u32);
                         }
                     }
@@ -2698,10 +2700,15 @@ fn map_frame(_a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, d
         }
         let step = (cnt / OBJ_PIX).max(1);
         pix.clear();
+        // 책상(바닥)에 번진 마스크 화소는 뺀다: 바닥에서 깊이 오차(5 mm + 거리의 1 %) 안이거나 아래인 점(물체 몸통 깊이 · 크기가 책상으로 끌려가지 않게)
+        let rz = [r[2][0], r[2][1], r[2][2]];
         pix.extend(valid.iter().step_by(step).map(|&o| {
             let o = o as usize;
             (o % w, o / w, depth.at(o) as f64)
-        }));
+        }).filter(|&(u, v, z)| rz[0] * (u as f64 - cx) / fx * z + rz[1] * (v as f64 - cy) / fy * z + rz[2] * z + pwc[2] > floor_z + 0.005 + 0.01 * z));
+        if pix.len() < 50 {
+            continue;
+        }
         zs.clear();
         zs.extend(pix.iter().map(|q| q.2));
         let mid = zs.len() / 2;
@@ -2761,7 +2768,7 @@ fn map_frame(_a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, d
     EB.with(|c| c.set(eb));
     OS.with(|c| c.set((valid, pix, zs, pts)));
     if dets.is_some() && map_ok {
-        mem.check_missing(&seen, k, &r, &pwc, &depth, w, h);
+        mem.check_missing(&seen, k, &r, &pwc, &depth, w, h, floor_z);
     }
     let c4 = Instant::now();
     // 지나온 길: 5 cm 이상 움직였을 때만 점 하나(가만히 있어도 장면마다 쌓이면 view.json 이 커져 원격 뷰어가 느려짐)
@@ -2860,6 +2867,13 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
             "points": {"path": format!("{base}_points.ply"), "stamp": o.stamp, "voxel": mem.vox, "n": o.n_pts}});
         if let Some((_, p)) = &look {
             e["name_p"] = json!((*p as f64 * 100.0).round() / 100.0);
+        }
+        // 옮겨짐: 새 물체는 옛 id · 옛 자리를, 사라진 옛 물체는 새 id 를
+        if let Some((id, p)) = o.moved_from {
+            e["moved_from"] = json!({"id": id, "pos": p});
+        }
+        if let Some(id) = o.moved_to {
+            e["moved_to"] = json!(id);
         }
         if o.crop.is_some() {
             e["rgbd"] = json!({"rgb": format!("{base}_rgb.jpg"), "mask": format!("{base}_mask.png"), "depth": format!("{base}_depth.png"), "v": o.crop_ver});

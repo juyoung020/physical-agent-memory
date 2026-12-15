@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- Objects that are gone are forgotten: when the camera looks again at an empty place, the object is marked `gone`; a moved object is linked to its new place (`moved_from` / `moved_to` in `view.json`), and covered or unseen objects are kept.
+- `pam-arm scan --then <scene>` and `--pass <mesh>`: a second sweep over a changed desk and an object passing through view, with a forget table (`forget.json`) and a ghost count (`ghosts.json`).
 - Viewer live camera layer: every processed frame's colour and depth is streamed to the page and drawn as a surface at the camera pose over the map, so moving things show where they are now (toggle "Live camera").
 - `arm/gate.sh` map and object regression gate over the four sim scenes with true and model depth, and an audit of the point map and object memory with baseline numbers (`docs/map_audit.md`).
 - `pam-arm objects` and `pam-arm plan pick`: JSON object lists and collision-checked pick plans from a scan memory or a sim scene, with wrist-camera shots per waypoint, for agents such as Claude Code.
@@ -74,6 +76,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- The object layer works at desk distance: object pixels from `--min-depth` (0.1 m on the wrist camera) instead of 0.2 m, true heights and sizes, small objects kept, desk pixels left out of object masks, and pieces of one object merged; on the sim gate the desk finds 10/10 objects with true depth (was 7/10) and mix2 5/7 (was 1/7).
+- Map points left by moved or passing things are cleared at desk distance (from 0.1 m, 1.5 cm + 3 % of the depth in front of the measured surface).
+- `--no-drop` replays segment every frame, so results no longer depend on GPU load.
 - `ondevice --serve` publishes the camera pose every frame and the map and objects every keyframe from an empty map, as with `--live`.
 - The in-process viewer server runs on its own thread, so requests and streams no longer stall while the pipeline is busy.
 - ObjectSAM segmentation in `ondevice` on the PC runs on PAM's own CUDA kernels with the graph and weights read from the ONNX file: about 3 ms of GPU time instead of 43–129 ms on the CPU, same objects.
@@ -106,6 +111,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Fixed
 - Live input that arrives slower than its timestamps (model depth) no longer gets every frame dropped as late, so the map and objects keep updating.
+- The gripper seen by the wrist camera no longer enters the point map or the object memory: `pam-arm` clears its pixels from the depth it streams.
 - A scene stream with frames without depth (`pam-arm --sim` without `--depth`) no longer breaks `ondevice --stream`: such frames carry a zero depth block as the format requires.
 - `pam-arm` builds on Linux again: MSVC host flags are passed to nvcc only on Windows, and ONNX Runtime is loaded at run time there (the prebuilt static library needs glibc 2.38).
 - Desk-plane depth scaling no longer locks onto the top of a box when little desk is in view.

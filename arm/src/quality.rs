@@ -60,9 +60,14 @@ fn key(p: &V3) -> [i32; 3] {
 fn truth(scene: &sim::Scene, robot_xml: &Path, robot: &kin::Robot) -> Result<(Vec<V3>, Vec<u16>), String> {
     let mut rd = sim::Renderer::new(robot_xml, 640, 480)?;
     let intr = robot.intrinsics(640, 480);
+    // 집게 화소는 진짜 표면에서 뺀다(스트림 깊이와 같은 규칙: 높은 물체 상자 안을 지나는 집게 턱이 물체 표면으로 세어지지 않게)
+    let grip = crate::grip::Grip::open(robot, robot_xml);
     let mut seen: HashMap<[i32; 3], u16> = HashMap::new();
     for q in sim::path(robot, scene) {
-        let shot = rd.render(robot, scene, &q);
+        let mut shot = rd.render(robot, scene, &q);
+        if let Some(g) = &grip {
+            g.clear(robot, &q, &intr, &mut shot.depth_mm);
+        }
         let cam = robot.camera(&q);
         for v in (0..480).step_by(2) {
             for u in (0..640).step_by(2) {
@@ -94,7 +99,7 @@ fn truth(scene: &sim::Scene, robot_xml: &Path, robot: &kin::Robot) -> Result<(Ve
 }
 
 /// 지도 점(세계 좌표)
-fn map_points(mem: &Path, floor_z: f64) -> Result<Vec<V3>, String> {
+pub fn map_points(mem: &Path, floor_z: f64) -> Result<Vec<V3>, String> {
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(mem.join("view.json")).map_err(|e| format!("view.json: {e}"))?).map_err(|e| e.to_string())?;
     let sm = &v["scene_points"]["submap"];

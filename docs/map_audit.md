@@ -281,6 +281,28 @@ All four scenes take a few minutes. Run it with the GPU otherwise idle: with the
 
 **Target** (the object fix): desk gt found ≥ 9/10 with height error ≤ 10 mm, mix2 gt found ≥ 5/7, and no row worse than the pass rule.
 
+### Gate after the object-layer and deletion fixes
+
+Both runs on the same machine with the GPU otherwise idle. The map columns use the true surface without the gripper (`quality.rs` clears the gripper pixels, see `docs/sim.md`), so the "before" map numbers differ slightly from the baseline table above.
+
+| scene | depth | found | extra | xy err mm | height err mm | names ok | map acc. median mm | map completeness 2 cm | map F 2 cm |
+|---|---|---|---|---|---|---|---|---|---|
+| desk | gt | 7/10 → **10/10** | 0 → 2 | 30 → 28 | 24 → 18 | 3/7 → 7/10 | 2.0 → 2.0 | 0.998 → 0.998 | 0.996 → 0.999 |
+| desk | model | 6/10 → **9/10** | 0 → 4 | 36 → 26 | 29 → 20 | 3/6 → 6/9 | 2.4 → 2.3 | 0.993 → 0.994 | 0.975 → 0.982 |
+| ring | gt | 6/10 → 6/10 | 3 → 6 | 35 → 37 | 24 → 37 | 2/6 → 3/6 | 2.0 → 2.0 | 0.962 → 0.967 | 0.977 → 0.983 |
+| ring | model | 5/10 → 5/10 | 6 → 9 | 37 → 22 | 22 → 22 | 1/5 → 1/5 | 2.7 → 2.5 | 0.944 → 0.946 | 0.906 → 0.930 |
+| mix1 | gt | 8/8 → 8/8 | 0 → 0 | 23 → 25 | 9 → 8 | 5/8 → 4/8 | 2.0 → 2.0 | 0.998 → 0.998 | 0.998 → 0.999 |
+| mix1 | model | 8/8 → 7/8 | 4 → 4 | 35 → 20 | 18 → 12 | 5/8 → 5/7 | 2.4 → 2.2 | 0.988 → 0.987 | 0.942 → 0.981 |
+| mix2 | gt | 1/7 → **5/7** | 3 → 3 | 38 → 38 | 141 → 28 | 0/1 → 2/5 | 2.0 → 2.0 | 0.977 → 0.975 | 0.987 → 0.987 |
+| mix2 | model | 3/7 → 6/7 | 2 → 3 | 40 → 48 | 81 → 39 | 1/3 → 2/6 | 2.7 → 2.6 | 0.898 → 0.904 | 0.898 → 0.906 |
+
+- Map: every row passes; F 2 cm rises on all model-depth rows (ring +0.024, mix1 +0.039).
+- Targets: desk gt 10/10 and mix2 gt 5/7 are met; desk gt height error is 18 mm (target ≤ 10 mm).
+- Rows outside the pass rule:
+  - extra: desk gt +2, desk model +4, ring gt +3, ring model +3, mix2 model +1. Most extras are a second piece of a found object 1–9 cm from it (two disjoint masks of one object in the same frame) or pieces of the pan.
+  - ring gt height error +13 mm. mix1 model misses the pan (found as "plate" 87 mm away, just past the 8 cm match radius). mix2 model xy error +8 mm.
+
+
 ## Reproduce
 
 Run from the repository root. `B` = folder with `pam-arm` and `ondevice`. The analysis scripts in the steps below were throwaway Python kept outside the repository.

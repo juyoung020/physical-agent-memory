@@ -20,13 +20,14 @@ pub const DUP_RATIO: f64 = 1.5;
 pub const DUP_MIN: u16 = 6;
 /// 빈 곳으로 보인 점 지우기(손 · 옮긴 물건이 남긴 점): 닫은 청크 점이 지금 장면에서 거르기 전 잰 깊이(그 칸이 잰 깊이일 때 둘레 3×3 칸 중 가장 가까운 것)보다
 /// CARVE_M + CARVE_Z × 깊이 넘게 카메라 쪽에 떠 있으면 한 번 셈, CARVE_N 번 세면 지움. 면 위(CARVE_HIT 안)로 다시 보이면 셈을 0 으로.
-/// 장면 CARVE_EVERY 장마다 한 번, 카메라에서 CARVE_FAR 안의 점만
-const CARVE_M: f64 = 0.05;
+/// 장면 CARVE_EVERY 장마다 한 번, 카메라에서 CARVE_NEAR–CARVE_FAR 안의 점만. 문턱은 깊이 잡음에 맞춤(0.3 m 에서 2.4 cm, 2 m 에서 7.5 cm):
+/// 손목 카메라로 본 책상 위 물건(높이 3–10 cm)이 지나간 자리의 점도 지운다
+const CARVE_M: f64 = 0.015;
 const CARVE_Z: f64 = 0.03;
-const CARVE_HIT: f64 = 0.03;
+const CARVE_HIT: f64 = 0.015;
 const CARVE_N: u8 = 3;
 const CARVE_EVERY: usize = 3;
-const CARVE_NEAR: f64 = 0.2;
+const CARVE_NEAR: f64 = 0.1;
 const CARVE_FAR: f64 = 3.5;
 /// i16 mm 로 담을 수 있는 거리(기준 자세에서)
 const LIM_MM: f64 = 32000.0;

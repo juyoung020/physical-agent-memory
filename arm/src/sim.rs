@@ -58,7 +58,8 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
         let w: Vec<&str> = line.split_whitespace().collect();
         let num = |i: usize| -> Result<f64, String> { w.get(i).and_then(|x| x.parse().ok()).ok_or(format!("{}: 숫자 아님: {line}", path.display())) };
         match w.first().copied() {
-            Some("assets") => assets = base.join(w.get(1).ok_or("assets 에 폴더 없음")?),
+            // 폴더 이름에 빈칸이 있을 수 있어 줄 나머지 전부
+            Some("assets") => assets = base.join(Some(line.trim_start()["assets".len()..].trim()).filter(|p| !p.is_empty()).ok_or("assets 에 폴더 없음")?),
             Some("q") => {
                 for k in 0..6 {
                     s.q0[k] = num(1 + k)?;

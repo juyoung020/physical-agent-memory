@@ -5,7 +5,10 @@
 //! 2. `ondevice` 둘을 띄워 각 스트림으로 기억을 쌓는다(`data/memory/<이름>_gt` · `_model`, 뷰어 포트 둘).
 //! 3. 다 쌓이면 기억마다 물체 검사(`check.json`)와 표면 품질(`quality/`)을 내고 두 지도를 한 표로 견준다.
 //! 4. 뷰어는 띄운 채로 둔다(`--exit` 면 측정 뒤 끝냄).
-use crate::{check, depth, eval, quality, sim};
+//!
+//! `--then <장면 B> [--then-part a:b]`: 장면 A 를 훑은 뒤 같은 스트림에 바뀐 장면 B 를 이어 훑는다(다시 보기).
+//! B 는 경로의 a–b 몫(0–1)만 훑을 수 있다(일부만 다시 봄). 끝나면 B 로 물체 검사를 하고 지움 · 옮김 판정표(`forget.json`)를 낸다.
+use crate::{check, depth, eval, grip, quality, sim};
 use slam::stream::{OutFrame, Writer};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -21,6 +24,12 @@ pub struct Opt {
     pub exit: bool,
     /// 점 지도 칸(m)
     pub vox: f64,
+    /// 이어 훑을 바뀐 장면(다시 보기)
+    pub then: Option<PathBuf>,
+    /// 이어 훑기 경로 중 쓸 몫(0–1)
+    pub then_part: (f64, f64),
+    /// 지나가는 물체(유령 시험): 메쉬 이름, 첫 훑기 경로 중 나타나는 몫(0–1)
+    pub pass: Option<(String, (f64, f64))>,
 }
 
 pub fn parse(v: &[String], robot: PathBuf) -> Option<Opt> {
@@ -43,28 +52,81 @@ pub fn parse(v: &[String], robot: PathBuf) -> Option<Opt> {
         ports,
         exit: v.iter().any(|x| x == "--exit"),
         vox: get("--vox").and_then(|s| s.parse().ok()).unwrap_or(VOX),
+        then: get("--then").map(PathBuf::from),
+        then_part: match get("--then-part") {
+            Some(p) => {
+                let (a, b) = p.split_once(':')?;
+                (a.parse().ok()?, b.parse().ok()?)
+            }
+            None => (0.0, 1.0),
+        },
+        pass: match get("--pass") {
+            Some(m) => Some((m, match get("--pass-part") {
+                Some(p) => {
+                    let (a, b) = p.split_once(':')?;
+                    (a.parse().ok()?, b.parse().ok()?)
+                }
+                None => (0.3, 0.5),
+            })),
+            None => None,
+        },
     })
 }
 
-/// 1. 그리기 + 두 스트림 + 깊이 평가. 장면 수
-fn render(o: &Opt, dir: &Path) -> Result<usize, String> {
+/// 1. 그리기 + 두 스트림 + 깊이 평가. 장면 수와 훑기 단계마다 물체 자리를 가리지 않고 본 장 수(`--then` 판정용, `phases.json`)
+fn render(o: &Opt, dir: &Path) -> Result<(usize, serde_json::Value), String> {
     let robot = kin::load(&o.robot)?;
-    let scene = sim::load_scene(&o.scene)?;
+    let first = sim::load_scene(&o.scene)?;
+    let then = o.then.as_ref().map(|p| sim::load_scene(p)).transpose()?;
+    // 본 장 수를 셀 자리: 두 장면의 물체 모두(A 의 옛 자리 · B 의 새 자리)
+    let places: Vec<(String, kin::V3, kin::V3)> = first.objs.iter().chain(then.iter().flat_map(|t| t.objs.iter())).map(|m| (m.name.clone(), m.center, m.extent)).collect();
     let mut rd = sim::Renderer::new(&o.robot, 640, 480)?;
     let mut dp = depth::Provider::open(&o.depth)?;
-    let path = sim::path(&robot, &scene);
-    eprintln!("훑기: 물체 {} 개 · 경로 {} · 장면 {} 장", scene.objs.len(), scene.path, path.len());
+    let grip = grip::Grip::open(&robot, &o.robot);
     let p = |f: &str| dir.join(f).to_string_lossy().into_owned();
     let mut wg = Writer::new(&p("gt.mmf"), None, 4, true)?;
     let mut wm = Writer::new(&p("model.mmf"), None, 4, true)?;
     let mut ev = eval::DepthEval::default();
     let intr = robot.intrinsics(640, 480);
     let t0 = Instant::now();
-    for (k, q) in path.iter().enumerate() {
-        let shot = rd.render(&robot, &scene, q);
+    let mut k = 0usize;
+    let mut phases = vec![];
+    let mut grip_px = 0usize;
+    let mut movers = vec![];
+    for (pi, scene) in std::iter::once(&first).chain(then.as_ref()).enumerate() {
+        let mut path = sim::path(&robot, scene);
+        if pi == 1 {
+            let n = path.len() as f64;
+            let (a, b) = ((o.then_part.0.clamp(0.0, 1.0) * n) as usize, (o.then_part.1.clamp(0.0, 1.0) * n) as usize);
+            path = path[a..b.max(a)].to_vec();
+        }
+        eprintln!("훑기 {}: 물체 {} 개 · 경로 {} · 장면 {} 장", pi + 1, scene.objs.len(), scene.path, path.len());
+        let k0 = k;
+        let mut viewed = vec![0u32; places.len()];
+        // 지나가는 물체: 첫 훑기의 정한 몫 동안 PASS_HOLD 장마다 카메라가 바라보는 책상 점으로 옮겨 놓은 장면(지나간 뒤에는 없음)
+        let pass_win = o.pass.as_ref().filter(|_| pi == 0).map(|(m, (a, b))| (m, (a * path.len() as f64) as usize, (b * path.len() as f64) as usize));
+        let mut cur: Option<sim::Scene> = None;
+    for (i, q) in path.iter().enumerate() {
+        match pass_win {
+            Some((m, a, b)) if (a..b).contains(&i) => {
+                if (i - a) % PASS_HOLD == 0 {
+                    let at = look_point(&robot.camera(q));
+                    let sc = with_mesh(&o.scene, m, at, dir.join(format!("pass_{i:04}.txt")))?;
+                    let mo = sc.objs.last().unwrap();
+                    movers.push(serde_json::json!({"frame": k, "center": mo.center, "extent": mo.extent}));
+                    cur = Some(sc);
+                }
+            }
+            _ => cur = None,
+        }
+        let scene = cur.as_ref().unwrap_or(scene);
+        let shot = rd.render(&robot, scene, q);
         let cam = robot.camera(q);
-        let pred = dp.depth(&shot.rgb, 640, 480, &format!("scan/{k}"), &cam, &intr)?.ok_or("깊이 모델이 깊이를 내지 않음(--depth)")?;
+        let mut pred = dp.depth(&shot.rgb, 640, 480, &format!("scan/{k}"), &cam, &intr)?.ok_or("깊이 모델이 깊이를 내지 않음(--depth)")?;
         ev.frame(&pred, &shot.depth_mm, 640, 480, &cam, &intr);
+        for (j, (_, c, e)) in places.iter().enumerate() {
+            viewed[j] += place_viewed(&cam, &intr, &shot.depth_mm, [c[0], c[1], c[2] + 0.5 * e[2]]) as u32;
+        }
         if k % 10 == 0 {
             let _ = image::save_buffer(dir.join(format!("f_{k:04}.jpg")), &shot.rgb, 640, 480, image::ExtendedColorType::Rgb8);
         }
@@ -84,22 +146,83 @@ fn render(o: &Opt, dir: &Path) -> Result<usize, String> {
             depth_per_m: 1000.0,
             ..Default::default()
         };
+        // 집게 화소는 두 스트림 모두 깊이 없음으로(평가 · 본 장 수는 지우기 전 깊이로 위에서 셈)
+        let mut gt = shot.depth_mm;
+        if let Some(g) = &grip {
+            g.clear(&robot, q, &intr, &mut pred);
+            grip_px += g.clear(&robot, q, &intr, &mut gt);
+        }
         let mut fm = base.clone();
         fm.depth = pred.into();
         let mut fg = base;
-        fg.depth = shot.depth_mm.into();
+        fg.depth = gt.into();
         if !wg.push(fg) || !wm.push(fm) {
             return Err("스트림 쓰기 실패".into());
         }
-        if (k + 1) % 40 == 0 {
-            eprintln!("  {}/{} 장 · {:.0} 초", k + 1, path.len(), t0.elapsed().as_secs_f64());
+        k += 1;
+        if (k - k0) % 40 == 0 {
+            eprintln!("  {}/{} 장 · {:.0} 초", k - k0, path.len(), t0.elapsed().as_secs_f64());
         }
+    }
+        let src = if pi == 0 { &o.scene } else { o.then.as_ref().unwrap() };
+        phases.push(serde_json::json!({"scene": src.to_string_lossy(), "frames": [k0, k],
+            "viewed": places.iter().zip(&viewed).map(|((n, c, _), v)| serde_json::json!({"name": n, "at": [c[0], c[1]], "frames": v})).collect::<Vec<_>>()}));
     }
     wg.close();
     wm.close();
+    eprintln!("집게 화소(깊이 지움): 장면마다 평균 {:.1} %", 100.0 * grip_px as f64 / (k.max(1) * 640 * 480) as f64);
     let j = ev.json();
     std::fs::write(dir.join("depth_eval.json"), serde_json::to_string_pretty(&j).unwrap()).map_err(|e| e.to_string())?;
-    Ok(path.len())
+    let ph = serde_json::json!({"phases": phases, "movers": movers});
+    std::fs::write(dir.join("phases.json"), serde_json::to_string_pretty(&ph).unwrap()).map_err(|e| e.to_string())?;
+    Ok((k, ph))
+}
+
+/// 지나가는 물체를 놓아 두는 장 수(그동안 제자리, 그다음 카메라가 바라보는 새 자리로)
+const PASS_HOLD: usize = 4;
+
+/// 카메라 가운데 시선이 책상에 닿는 점(x, y)
+fn look_point(cam: &kin::Pose) -> [f64; 2] {
+    // OpenGL 카메라: 시선 = −(r 의 열 2)
+    let d = [-cam.r[0][2], -cam.r[1][2], -cam.r[2][2]];
+    let t = if d[2] < -1e-3 { (kin::DESK_Z - cam.p[2]) / d[2] } else { 0.3 };
+    [cam.p[0] + t * d[0], cam.p[1] + t * d[1]]
+}
+
+/// 장면 파일에 메쉬 한 줄(x, y)을 더한 장면: 물체 폴더(assets)는 절대 경로로 바꿔 out 에 쓰고 읽는다
+fn with_mesh(scene: &Path, mesh: &str, at: [f64; 2], out: PathBuf) -> Result<sim::Scene, String> {
+    let t = std::fs::read_to_string(scene).map_err(|e| format!("{}: {e}", scene.display()))?;
+    let base = std::path::absolute(scene.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
+    let mut s = String::new();
+    for l in t.lines() {
+        match l.strip_prefix("assets ") {
+            Some(rel) => s += &format!("assets {}\n", base.join(rel.trim()).display()),
+            None => s += &format!("{l}\n"),
+        }
+    }
+    s += &format!("mesh {mesh} {:.4} {:.4} 0.0\n", at[0], at[1]);
+    std::fs::write(&out, s).map_err(|e| e.to_string())?;
+    sim::load_scene(&out)
+}
+
+/// 세계 점 p 가 이 장면에서 가리지 않고 보였나(정답 깊이로): 화면 안쪽 90 % 에 들고, 그 화소 정답 깊이가 p 보다 1.5 cm 넘게 앞서지 않음.
+/// 물체가 빠진 자리면 p(옛 물체 윗면 높이)를 지나 책상이 보이므로 본 것으로 센다
+fn place_viewed(cam: &kin::Pose, intr: &kin::Intr, depth_mm: &[u16], p: kin::V3) -> bool {
+    let d = [p[0] - cam.p[0], p[1] - cam.p[1], p[2] - cam.p[2]];
+    let r = &cam.r;
+    // OpenCV 카메라 축 = (r 의 열 0, −열 1, −열 2)
+    let col = |j: usize| r[0][j] * d[0] + r[1][j] * d[1] + r[2][j] * d[2];
+    let (x, y, z) = (col(0), -col(1), -col(2));
+    if z < 0.05 {
+        return false;
+    }
+    let (u, v) = (intr.f * x / z + intr.cx - 0.5, intr.fy * y / z + intr.cy - 0.5);
+    let (w, h) = (intr.w as f64, intr.h as f64);
+    if !(0.05 * w..0.95 * w).contains(&u) || !(0.05 * h..0.95 * h).contains(&v) {
+        return false;
+    }
+    let dz = depth_mm[v as usize * intr.w + u as usize] as f64 / 1000.0;
+    dz > 0.0 && dz >= z - 0.015
 }
 
 fn ondevice_exe() -> PathBuf {
@@ -143,7 +266,7 @@ fn wait_done(log: &Path, child: &mut Child) -> Result<(), String> {
 pub fn run(o: &Opt) -> Result<(), String> {
     let dir = PathBuf::from("data/sim").join(&o.name);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let n = render(o, &dir)?;
+    let (n, phases) = render(o, &dir)?;
     let mems = [PathBuf::from(format!("data/memory/{}_gt", o.name)), PathBuf::from(format!("data/memory/{}_model", o.name))];
     let streams = [dir.join("gt.mmf"), dir.join("model.mmf")];
     let logs = [dir.join("ondevice_gt.log"), dir.join("ondevice_model.log")];
@@ -157,13 +280,24 @@ pub fn run(o: &Opt) -> Result<(), String> {
     }
     let mut res = vec![];
     for (i, mem) in mems.iter().enumerate() {
-        let c = check::run(&o.scene, mem, kin::DESK_Z)?;
+        let last = o.then.as_deref().unwrap_or(&o.scene);
+        let c = check::run(last, mem, kin::DESK_Z)?;
         std::fs::write(mem.join("check.json"), serde_json::to_string_pretty(&c).unwrap()).map_err(|e| e.to_string())?;
         let de = (i == 1).then(|| dir.join("depth_eval.json"));
-        let q = quality::run(&o.scene, mem, kin::DESK_Z, &o.robot, de.as_deref())?;
+        let q = quality::run(last, mem, kin::DESK_Z, &o.robot, de.as_deref())?;
         println!("\n== {} ({})", if i == 0 { "정답 깊이 지도" } else { "모델 깊이 지도" }, mem.display());
         check::print(&c);
         quality::print(&q);
+        if o.then.is_some() {
+            let f = crate::forget::run(&o.scene, last, mem, &phases)?;
+            std::fs::write(mem.join("forget.json"), serde_json::to_string_pretty(&f).unwrap()).map_err(|e| e.to_string())?;
+            crate::forget::print(&f);
+        }
+        if o.pass.is_some() {
+            let g = crate::forget::ghosts(last, mem, kin::DESK_Z, &phases["movers"])?;
+            std::fs::write(mem.join("ghosts.json"), serde_json::to_string_pretty(&g).unwrap()).map_err(|e| e.to_string())?;
+            crate::forget::print_ghosts(&g);
+        }
         res.push((c, q));
     }
     summary(&res);

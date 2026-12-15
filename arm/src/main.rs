@@ -16,6 +16,8 @@ mod check;
 mod depth;
 mod eval;
 mod export;
+mod forget;
+mod grip;
 mod quality;
 mod scan;
 mod stereo;
@@ -46,7 +48,7 @@ fn usage() -> ! {
          pam-arm check <장면> <기억 폴더> [--floor-z m]
          pam-arm depth-bench <폴더>... [--depth <공급자>] [--every N] [--note 글]
          pam-arm sim-export <장면> <폴더>
-         pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--exit]
+         pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--then <장면 B> [--then-part a:b]] [--pass <메쉬> [--pass-part a:b]] [--exit]
          pam-arm quality <장면> <기억 폴더> [--floor-z m] [--robot <MJCF>] [--depth-eval <json>]
 \n         pam-arm (--replay <기록>... | --live <서보 주소:7755> <카메라 주소:7756> | --sim <장면> [--sim-save <폴더>] [--fps N]) [--robot <MJCF>] [--calib <json>]\n\
          \x20       [--depth none|gt|da3file:<파일>|<모델>:<onnx>[#맞춤][+mvs]] [--out -|<파일>] [--every N] [--lag 초]"
@@ -119,13 +121,16 @@ fn opencv_pose(c: &kin::Pose) -> [f64; 12] {
 }
 
 /// 장면 하나를 OutFrame 으로: 사진 풀기 · FK 자세 · 내부 파라미터 · 깊이(mm, u16)
-fn frame(robot: &kin::Robot, dp: &mut depth::Provider, seq: u64, t: f64, jpg: &[u8], name: &str, q: &[f64; 6]) -> Result<OutFrame, String> {
+fn frame(robot: &kin::Robot, grip: Option<&grip::Grip>, dp: &mut depth::Provider, seq: u64, t: f64, jpg: &[u8], name: &str, q: &[f64; 6]) -> Result<OutFrame, String> {
     let img = image::load_from_memory(jpg).map_err(|e| format!("{name}: {e}"))?.to_rgb8();
     let (w, h) = (img.width() as usize, img.height() as usize);
     let cam = robot.camera(q);
     let intr = robot.intrinsics(w, h);
     let rgb = img.into_raw();
-    let d = dp.depth(&rgb, w, h, name, &cam, &intr)?;
+    let mut d = dp.depth(&rgb, w, h, name, &cam, &intr)?;
+    if let (Some(g), Some(mm)) = (grip, d.as_mut()) {
+        g.clear(robot, q, &intr, mm);
+    }
     let mut f = OutFrame {
         seq,
         t,
@@ -220,6 +225,7 @@ fn main() {
         robot.apply_calib(c).unwrap_or_else(|e| fail(&e));
     }
     let mut dp = depth::Provider::open(&a.depth).unwrap_or_else(|e| fail(&e));
+    let grip = grip::Grip::open(&robot, &a.robot);
     let w = Writer::new(&a.out, stdout_file(&a.out), 4, a.live.is_none()).unwrap_or_else(|e| fail(&e));
     let mut seq = 0u64;
     if let Some(sp) = &a.sim {
@@ -278,7 +284,7 @@ fn main() {
                 }
             }
             let gt = shot.depth_mm;
-            let d = match &a.depth[..] {
+            let mut d = match &a.depth[..] {
                 "gt" => Some(gt),
                 "none" => None,
                 _ => {
@@ -309,6 +315,9 @@ fn main() {
                 flags: slam::stream::GRAVITY,
                 ..Default::default()
             };
+            if let (Some(g), Some(mm)) = (&grip, d.as_mut()) {
+                g.clear(&robot, q, &intr, mm);
+            }
             if let Some(mm) = d {
                 f.depth_per_m = 1000.0;
                 f.depth = mm.into();
@@ -341,7 +350,7 @@ fn main() {
                     }
                 };
                 let name = it.jpg.to_string_lossy().into_owned();
-                match frame(&robot, &mut dp, seq, it.t, &jpg, &name, &kin::rec_to_rad(&it.state)) {
+                match frame(&robot, grip.as_ref(), &mut dp, seq, it.t, &jpg, &name, &kin::rec_to_rad(&it.state)) {
                     Ok(f) => {
                         if !w.push(f) {
                             break;
@@ -374,7 +383,7 @@ fn main() {
             if ticks.len() < 6 {
                 continue;
             }
-            match frame(&robot, &mut dp, seq, t, &jpg, &format!("live/{n}"), &kin::ticks_to_rad(&ticks)) {
+            match frame(&robot, grip.as_ref(), &mut dp, seq, t, &jpg, &format!("live/{n}"), &kin::ticks_to_rad(&ticks)) {
                 Ok(f) => {
                     if !w.push(f) {
                         break;
