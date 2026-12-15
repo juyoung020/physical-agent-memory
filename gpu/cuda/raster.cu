@@ -59,19 +59,18 @@ __device__ __forceinline__ void tri_world(const Params& P, const Tri& t, double 
     }
 }
 
-__device__ void raster_px(const Rec& r, int x, int y, unsigned long long id, int W, unsigned long long* key) {
+__device__ void raster_px(const double (*s)[3], double area, int x, int y, unsigned long long id, int W, unsigned long long* key) {
     const double px = x + 0.5, py = y + 0.5;
-    const double(*s)[3] = r.s;
     const double e0 = (s[2][0] - s[1][0]) * (py - s[1][1]) - (s[2][1] - s[1][1]) * (px - s[1][0]);
     const double e1 = (s[0][0] - s[2][0]) * (py - s[2][1]) - (s[0][1] - s[2][1]) * (px - s[2][0]);
     const double e2 = (s[1][0] - s[0][0]) * (py - s[0][1]) - (s[1][1] - s[0][1]) * (px - s[0][0]);
     // 밖은 넓이와 부호만 비교해 나눗셈 없이 버린다(화면 좌표라 몫이 0 으로 줄어들 일이 없어 아래 판정과 같다)
-    if (r.area > 0.0 && r.area < 1e300) {
+    if (area > 0.0 && area < 1e300) {
         if (e0 < 0.0 || e1 < 0.0 || e2 < 0.0) return;
-    } else if (r.area < 0.0 && r.area > -1e300) {
+    } else if (area < 0.0 && area > -1e300) {
         if (e0 > 0.0 || e1 > 0.0 || e2 > 0.0) return;
     }
-    const double w0 = e0 / r.area, w1 = e1 / r.area, w2 = e2 / r.area;
+    const double w0 = e0 / area, w1 = e1 / area, w2 = e2 / area;
     if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0) return;
     const double iz = w0 * s[0][2] + w1 * s[1][2] + w2 * s[2][2];
     // 이미 확실히 더 가까운 점이 있으면 1/iz 나눗셈 없이 끝(여유 1e-6 이라 float 로 반올림해도 진다). 깊이 열쇠는 줄기만 해서 낡은 값도 안전
@@ -115,12 +114,19 @@ __device__ __forceinline__ void bbox(const Rec& r, int W, int H, int& x0, int& x
     y0 = int(fmax(floor(mny), 0.0)), y1 = int(fmin(ceil(mxy), double(H)));
 }
 
-// 삼각형마다: 카메라 틀 → 가까운 면 자르기 → 화면 설정. 작으면 바로 그리고, 크면 큰 목록에
-__global__ void k_setup(const Params* __restrict__ PP, const Tri* __restrict__ tris, int n, int W, int H, Rec* recs, unsigned long long* key,
-                        int4* big, int* nbig) {
-    const int t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= n) return;
-    const Params& P = *PP;
+// 작은 삼각형 하나(워프가 함께 그릴 칸): 화면 좌표 · 넓이 · f32 거르기 · 경계 상자
+struct Small {
+    double s[3][3];
+    double area;
+    EdgeF ef[3];
+    int id, x0, y0, bw, n;
+};
+
+// 삼각형 t 하나: 카메라 틀 → 가까운 면 자르기 → 화면 설정. 크면 큰 목록에, 작은 첫 조각은 sm 에 담아 true(워프가 함께 그림),
+// 작은 둘째 조각(가까운 면에 잘린 경우만)은 바로 그린다
+__device__ __forceinline__ bool setup_tri(const Params& P, const Tri* __restrict__ tris, int t, int W, int H, Rec* recs, unsigned long long* key,
+                                          int4* big, int* nbig, Small& sm) {
+    bool has = false;
     const Tri& tr = tris[t];
     recs[2 * t].mat = recs[2 * t + 1].mat = -100;
     double w[3][3];
@@ -131,7 +137,7 @@ __global__ void k_setup(const Params* __restrict__ PP, const Tri* __restrict__ t
         const double d[3] = {w[i][0] - P.p[0], w[i][1] - P.p[1], w[i][2] - P.p[2]};
         for (int k = 0; k < 3; ++k) cv[i][k] = P.r[k] * d[0] + P.r[3 + k] * d[1] + P.r[6 + k] * d[2];
     }
-    if (-cv[0][2] < NEAR && -cv[1][2] < NEAR && -cv[2][2] < NEAR) return;
+    if (-cv[0][2] < NEAR && -cv[1][2] < NEAR && -cv[2][2] < NEAR) return false;
     // 화면 밖(세 꼭짓점이 모두 가까운 면 앞이고 한쪽 화면 가장자리 밖)이면 그릴 화소가 없다
     if (-cv[0][2] >= NEAR && -cv[1][2] >= NEAR && -cv[2][2] >= NEAR) {
         bool l = true, rr = true, tp = true, bt = true;
@@ -140,7 +146,7 @@ __global__ void k_setup(const Params* __restrict__ PP, const Tri* __restrict__ t
             const double sx = P.cx + P.f * cv[i][0] / z, sy = P.cy - P.fy * cv[i][1] / z;
             l = l && sx <= 0.0, rr = rr && sx >= W, tp = tp && sy <= 0.0, bt = bt && sy >= H;
         }
-        if (l || rr || tp || bt) return;
+        if (l || rr || tp || bt) return false;
     }
     // 빛: 면 법선 · 빛 방향
     double e1[3], e2[3], nn[3];
@@ -203,15 +209,70 @@ __global__ void k_setup(const Params* __restrict__ PP, const Tri* __restrict__ t
         if ((x1 - x0) * (y1 - y0) <= SMALL) {
             EdgeF ef[3];
             for (int j = 0; j < 3; ++j) edge_f(r, j, x0, y0, ef[j]);
-            for (int y = y0; y < y1; ++y)
-                for (int x = x0; x < x1; ++x)
-                    if (!out_f(ef, x - x0, y - y0)) raster_px(r, x, y, id, W, key);
+            if (!has) {
+                for (int i = 0; i < 3; ++i)
+                    for (int c = 0; c < 3; ++c) sm.s[i][c] = r.s[i][c];
+                sm.area = r.area;
+                for (int j = 0; j < 3; ++j) sm.ef[j] = ef[j];
+                sm.id = id, sm.x0 = x0, sm.y0 = y0, sm.bw = x1 - x0, sm.n = (x1 - x0) * (y1 - y0);
+                has = true;
+            } else {
+                for (int y = y0; y < y1; ++y)
+                    for (int x = x0; x < x1; ++x)
+                        if (!out_f(ef, x - x0, y - y0)) raster_px(r.s, r.area, x, y, id, W, key);
+            }
         } else {
             const int tx = (x1 - x0 + TILE - 1) / TILE, ty = (y1 - y0 + TILE - 1) / TILE;
             const int b = atomicAdd(nbig, tx * ty);
             for (int j = 0; j < tx * ty && b + j < CAP; ++j) big[b + j] = make_int4(id, x0 + (j % tx) * TILE, y0 + (j / tx) * TILE, 0);
         }
     }
+    return has;
+}
+
+constexpr int SETUP_T = 128;
+
+// 삼각형마다 설정하고, 작은 삼각형은 워프가 f32 로 거른 화소를 목록에 모아 32 개씩 f64 로 함께 그린다(f64 단위가 쉬는 칸 없이)
+__global__ void k_setup(const Params* __restrict__ PP, const Tri* __restrict__ tris, int n, int W, int H, Rec* recs, unsigned long long* key,
+                        int4* big, int* nbig) {
+    __shared__ Small sms[SETUP_T];
+    __shared__ int cq[SETUP_T / 32][64];
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    const int lane = threadIdx.x % 32, base = threadIdx.x - lane;
+    const bool has = t < n && setup_tri(*PP, tris, t, W, H, recs, key, big, nbig, sms[threadIdx.x]);
+    unsigned m = __ballot_sync(0xffffffffu, has);
+    __syncwarp();
+    int* q = cq[threadIdx.x / 32];
+    int nc = 0;
+    const auto draw = [&](int e) {
+        const Small& R = sms[base + (e >> 8)];
+        const int p = e & 255;
+        raster_px(R.s, R.area, R.x0 + p % R.bw, R.y0 + p / R.bw, R.id, W, key);
+    };
+    while (m) {
+        const int sl = __ffs(m) - 1;
+        m &= m - 1;
+        const Small& R = sms[base + sl];
+        for (int p0 = 0; p0 < R.n; p0 += 32) {
+            const int p = p0 + lane;
+            const bool in = p < R.n && !out_f(R.ef, p % R.bw, p / R.bw);
+            const unsigned b = __ballot_sync(0xffffffffu, in);
+            if (in) q[nc + __popc(b & ((1u << lane) - 1))] = (sl << 8) | p;
+            nc += __popc(b);
+            if (nc >= 32) {
+                __syncwarp();
+                draw(q[lane]);
+                const int rest = nc - 32;
+                const int v = lane < rest ? q[32 + lane] : 0;
+                __syncwarp();
+                if (lane < rest) q[lane] = v;
+                __syncwarp();
+                nc = rest;
+            }
+        }
+    }
+    __syncwarp();
+    if (lane < nc) draw(q[lane]);
 }
 
 // 큰 삼각형의 타일: 워프 하나가 32 × 32 타일 하나(블록 안 워프들이 서로 다른 타일을 맡아 준비 지연을 서로 가린다).
@@ -254,7 +315,7 @@ __global__ void k_big(const Rec* __restrict__ recs, const int4* big, const int* 
         __syncwarp();
         for (int j = lane; j < nc; j += 32) {
             const int i = cand[wi][j];
-            raster_px(r, it.y + i % TILE, it.z + i / TILE, it.x, W, key);
+            raster_px(r.s, r.area, it.y + i % TILE, it.z + i / TILE, it.x, W, key);
         }
     }
 }
@@ -345,7 +406,7 @@ struct PamRaster {
         cudaMemcpyAsync(dp, hp[b], sizeof(Params), cudaMemcpyHostToDevice, st);
         cudaMemsetAsync(key, 0xff, size_t(np) * 8, st);
         cudaMemsetAsync(nbig, 0, 4, st);
-        k_setup<<<(n + 127) / 128, 128, 0, st>>>(dp, tris, n, w, h, recs, key, big, nbig);
+        k_setup<<<(n + SETUP_T - 1) / SETUP_T, SETUP_T, 0, st>>>(dp, tris, n, w, h, recs, key, big, nbig);
         k_big<<<BIG_BLOCKS, 32 * BIG_WARPS, 0, st>>>(recs, big, nbig, w, h, key);
         k_resolve<<<(np + 255) / 256, 256, 0, st>>>(dp, recs, key, texs, w, h, rgb, dmm);
         cudaMemcpyAsync(h_rgb[b], rgb, size_t(np) * 3, cudaMemcpyDeviceToHost, st);
