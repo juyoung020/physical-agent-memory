@@ -682,6 +682,10 @@ struct Driver {
     ended: bool,
     pace0: Instant,
     pace_t0: f64,
+    /// 마지막으로 받은 장면의 밀림(초): 입력을 따라잡으면 밀림 기준을 여기로 옮김
+    last_late: Option<f64>,
+    /// 방금 받은 장면을 읽기가 ARRIVED_WAIT 넘게 기다려 받음(입력을 따라잡음)
+    arrived: bool,
     rate: f64,
     lag_on: bool,
     drop_late: bool,
@@ -723,6 +727,8 @@ impl Driver {
             ended: false,
             pace0,
             pace_t0,
+            last_late: None,
+            arrived: false,
             rate: a.stream_rate,
             lag_on,
             drop_late: !a.no_drop,
@@ -935,7 +941,7 @@ impl Driver {
             }
             let sf = match self.held.take().or_else(|| self.first.take()) {
                 Some(sf) => sf,
-                None => match self.rd.as_mut().unwrap().try_next() {
+                None => match { let c = Instant::now(); let n = self.rd.as_mut().unwrap().try_next(); self.arrived = c.elapsed() >= ARRIVED_WAIT; n } {
                     stream::Next::Frame(sf) => {
                         self.t_got = Instant::now();
                         self.read_s = self.want.take().map_or(0.0, |c| c.elapsed().as_secs_f64());
@@ -943,6 +949,14 @@ impl Driver {
                     }
                     stream::Next::Wait => {
                         self.want.get_or_insert_with(Instant::now);
+                        // 받은 장면을 다 받음 = 입력을 따라잡음: 실시간 입력(--stream-rate 없음)은 마지막 장면을 '늦지 않음'으로 다시 잼.
+                        // 입력 쪽이 찍은 시각보다 느리게 내보내면(모델 깊이로 장면당 140 ms) 찍은 시각과의 차이가 장면마다 쌓여
+                        // 0.5 초 뒤부터 모든 장면이 늦은 것으로 버려져 지도 · 물체가 멈췄다
+                        if self.rate <= 0.0 {
+                            if let Some(l) = self.last_late.take() {
+                                lag_shift(l);
+                            }
+                        }
                         return got;
                     }
                     stream::Next::End => {
@@ -1016,7 +1030,13 @@ impl Driver {
         self.n_corr += (sf.flags & stream::MAP_CORRECTED != 0) as u32;
         self.graph.append(&mut sf.graph);
         // 밀림: 찍은 시각(배속 R, 기본 1) 기준 DROP_LATE 초 넘게 늦은 장면은 버리고 다음(더 새) 장면으로. 그래프 노드는 위에서 이미 모아 다음 장면에 붙음
-        let late = self.pace0.elapsed().as_secs_f64() - (sf.t - self.pace_t0) / if self.rate > 0.0 { self.rate } else { 1.0 };
+        let mut late = lag_of(self.pace0, self.pace_t0, sf.t, if self.rate > 0.0 { self.rate } else { 1.0 });
+        // 읽기가 이 장면을 기다려 받음(파이프 입력) = 입력을 따라잡음: 실시간 입력은 이 장면을 '늦지 않음'으로 다시 잼
+        if std::mem::take(&mut self.arrived) && self.rate <= 0.0 {
+            lag_shift(late);
+            late = 0.0;
+        }
+        self.last_late = Some(late);
         let n = self.n;
         self.n += 1;
         let skip = self.drop_late && n % every == 0 && n > 0 && late > DROP_LATE && !sf.lost();
@@ -1244,6 +1264,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     // 밀림 기준 배속: --stream-rate 없이 받는 스트림(연결 프로그램에서 바로 오는 실시간 입력)은 찍은 시각 그대로(1 배속). --stream-rate 없는 --no-drop 재생은 밀림을 재지 않고 늘 분할(결과가 늘 같게)
     let lag_rate = if rate > 0.0 { rate } else { 1.0 };
     let lag_on = rate > 0.0 || (a.stream.is_some() && drop_late);
+    LAG_OFF.store(0f64.to_bits(), std::sync::atomic::Ordering::Relaxed);
     let mut est_traj: Vec<(f64, V3, M3)> = vec![]; // 추정 위치(시각, 위치, 자세) → poses_est.txt(TUM 형식)
     // 수평 합의(웹캠·녹화): 처음 장면들의 수평면 법선(세계 좌표)을 모아 다수결로 '위'를 정하면 세계를 한 번 바로 세운다
     let mut grav_obs: Vec<V3> = vec![];
@@ -1299,7 +1320,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             clock.part = [0.0; NPART];
             let view_late = std::mem::take(&mut view_due); // 앞 장면에서 미룬 view.json
             // 밀림: 장면이 나올 시각보다 LAG_DEGRADE 초 넘게 늦으면 가볍게 — 점 격자 일부만, 새 다시 쌓기 미룸, view.json 15 장마다
-            let behind = lag_on && pace0.elapsed().as_secs_f64() - (t - pace_t0) / lag_rate > LAG_DEGRADE;
+            let behind = lag_on && lag_of(pace0, pace_t0, t, lag_rate) > LAG_DEGRADE;
             n_behind += behind as u32;
             let (write_late, scene_late) = (std::mem::take(&mut write_due), std::mem::take(&mut scene_due));
             let mut busy = false; // 이 장면에서 갈아 끼우기 일을 했으면 정기 기록은 다음 장면으로
@@ -1702,7 +1723,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             if clock.t_span.0 == 0.0 { clock.t_span.0 = t; }
             clock.t_span.1 = t;
             if lag_on {
-                let l = (pace0.elapsed().as_secs_f64() - (t - pace_t0) / lag_rate) as f32;
+                let l = lag_of(pace0, pace_t0, t, lag_rate) as f32;
                 clock.lag.push(l);
                 if rb_job.is_some() {
                     lag_rb = (lag_rb.0 + 1, lag_rb.1.max(l));
@@ -2157,6 +2178,21 @@ const SEG_SKIP_LAG: f64 = 0.1;
 const LAG_DEGRADE: f64 = 0.5;
 /// 스트림 장면이 찍은 시각보다 이만큼(초) 늦으면 버림(--no-drop 이 아니면)
 const DROP_LATE: f64 = 0.2;
+
+/// 밀림 기준 옮김(초): 실시간 입력을 따라잡을 때마다 마지막 장면이 0 이 되게 더함(입력이 찍은 시각보다 느리게 와도 밀림이 쌓이지 않음)
+static LAG_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 읽기가 이만큼 넘게 기다려 받은 장면은 막 나온 장면(입력을 따라잡음)
+const ARRIVED_WAIT: std::time::Duration = std::time::Duration::from_millis(5);
+
+fn lag_shift(l: f64) {
+    LAG_OFF.store((f64::from_bits(LAG_OFF.load(std::sync::atomic::Ordering::Relaxed)) + l).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 장면 t 의 밀림(초): 나올 시각(pace0 + (t − pace_t0) / rate)보다 지금 얼마나 늦었나, 따라잡을 때 옮긴 기준을 뺌
+fn lag_of(pace0: Instant, pace_t0: f64, t: f64, rate: f64) -> f64 {
+    pace0.elapsed().as_secs_f64() - (t - pace_t0) / rate - f64::from_bits(LAG_OFF.load(std::sync::atomic::Ordering::Relaxed))
+}
 /// view.json 한 번에 점 파일을 다시 만들 물체 수 상한(다시 쌓은 뒤 물체가 모두 바뀌어도 한 장면에 몰리지 않게, 나머지는 다음 기록에)
 const VIEW_REFRESH: usize = 8;
 /// 점 작업 스레드에 밀린 장면이 이만큼이면 스트림 장면은 점 지도를 건너뜀(본 스레드는 기다리지 않음)
