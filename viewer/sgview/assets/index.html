@@ -162,6 +162,7 @@
   <div id="hud" class="mono"></div>
 
   <details open><summary>Display</summary>
+    <label class="row" title="every processed camera frame (colour + depth, about 320 × 240) drawn as a surface at the camera pose over the map: what moves shows where it is now"><input type="checkbox" id="c_live" checked> Live camera layer</label>
     <label class="row" title="High quality: overlapping point splats are blended into one smooth surface instead of the nearest disc winning (one extra pass of the point map)"><input type="checkbox" id="c_blend" checked> Blend point splats (High)</label>
     <label class="row" title="eye-dome lighting: shades edges and depth steps so the point map reads as 3D surfaces"><input type="checkbox" id="c_edl" checked> Depth shading (EDL)</label>
     <div class="num">EDL strength <input type="number" id="n_edl" value="0.4" min="0" max="3" step="0.05"></div>
@@ -2060,8 +2061,11 @@ $("b_demo").onclick = () => { if (planMode && !controls.autoRotate) fitView(fals
 // a request with no answer in 3 s is dropped (one stuck request stalled the loop for good); the card hides only after 5 failures in a row
 (function camLoop() {
   const box = $("cam"), hd = box.querySelector(".hd");
-  let fails = 0, last = 0;
+  let fails = 0, last = 0, url = null;
+  // live layer frames carry the same JPEG: shown here as they come, the cam.jpg poll waits while they do
+  window.__camLive = jpg => { if (url) URL.revokeObjectURL(url); url = URL.createObjectURL(new Blob([jpg], { type:"image/jpeg" })); $("cam_img").src = url; last = Date.now(); box.classList.add("on"); };
   function next() {
+    if (window.__lcam && Date.now() - window.__lcam.last < 1000) { setTimeout(next, 500); return; }
     const n = new Image();
     let done = false;
     const fin = ok => {
@@ -2259,7 +2263,8 @@ function metEvent(what) { if (QS.get("metrics") === "1") fetch(`/api/metric?even
 try { new PerformanceObserver(l => { for (const e of l.getEntries()) { met.lt++; met.ltMax = Math.max(met.ltMax, e.duration); } }).observe({ entryTypes:["longtask"] }); } catch (e) {}
 if (QS.get("metrics") === "1") setInterval(() => {
   const dt = (performance.now() - met.t0) / 1000, qq = (a, p) => { a.sort((x, y) => x - y); return a.length ? a[Math.min(a.length - 1, Math.floor(a.length * p))].toFixed(0) : "-"; };
-  fetch(`/api/metric?fps=${(met.frames / dt).toFixed(1)}&lat50=${qq(met.lat, 0.5)}&lat95=${qq(met.lat, 0.95)}&n=${met.lat.length}&clat50=${qq(met.clat, 0.5)}&clat95=${qq(met.clat, 0.95)}&vlat50=${qq(met.vlat, 0.5)}&vlat95=${qq(met.vlat, 0.95)}&vn=${met.vlat.length}&rms=${(met.rms / Math.max(met.frames, 1)).toFixed(1)}&fms=${(met.fms / Math.max(met.nv, 1)).toFixed(1)}&ams=${(met.ams / Math.max(met.nv, 1)).toFixed(1)}&nv=${met.nv}&kb=${met.kb.toFixed(0)}&gap=${met.gap.toFixed(0)}&lt=${met.lt}&ltmax=${met.ltMax.toFixed(0)}&np=${(met.np / dt).toFixed(0)}&pts=${(oct.drawn / 1e3).toFixed(0)}&mapk=${oct.cur ? (oct.cur.loadedPts / 1e3).toFixed(0) : 0}&jsmb=${performance.memory ? (performance.memory.usedJSHeapSize / 1048576).toFixed(0) : "-"}`).catch(() => {});
+  fetch(`/api/metric?fps=${(met.frames / dt).toFixed(1)}&lat50=${qq(met.lat, 0.5)}&lat95=${qq(met.lat, 0.95)}&n=${met.lat.length}&clat50=${qq(met.clat, 0.5)}&clat95=${qq(met.clat, 0.95)}&vlat50=${qq(met.vlat, 0.5)}&vlat95=${qq(met.vlat, 0.95)}&vn=${met.vlat.length}&rms=${(met.rms / Math.max(met.frames, 1)).toFixed(1)}&fms=${(met.fms / Math.max(met.nv, 1)).toFixed(1)}&ams=${(met.ams / Math.max(met.nv, 1)).toFixed(1)}&nv=${met.nv}&kb=${met.kb.toFixed(0)}&gap=${met.gap.toFixed(0)}&lt=${met.lt}&ltmax=${met.ltMax.toFixed(0)}&np=${(met.np / dt).toFixed(0)}&pts=${(oct.drawn / 1e3).toFixed(0)}&mapk=${oct.cur ? (oct.cur.loadedPts / 1e3).toFixed(0) : 0}&jsmb=${performance.memory ? (performance.memory.usedJSHeapSize / 1048576).toFixed(0) : "-"}&lfps=${(lcam.st.drawn / dt).toFixed(1)}&llat50=${qq(lcam.st.lat, 0.5)}&llat95=${qq(lcam.st.lat, 0.95)}&lkbs=${(lcam.st.kb.reduce((a, b) => a + b, 0) / dt).toFixed(0)}&lenc=${(lcam.st.enc.reduce((a, b) => a + b, 0) / Math.max(1, lcam.st.enc.length)).toFixed(2)}`).catch(() => {});
+  Object.assign(lcam.st, { drawn:0, got:0, lat:[], clat:[], enc:[], kb:[] });
   met.frames = 0; met.np = 0; met.lat = []; met.clat = []; met.vlat = []; met.rms = met.fms = met.ams = met.nv = met.kb = met.gap = met.lt = met.ltMax = 0; met.t0 = performance.now();
 }, 2000);
 function onFilePose(j) {
@@ -2957,7 +2962,142 @@ for (const id of ["c_points", "c_scene", "n_sop", "n_ssize", "s_pcolor", "n_psiz
 for (const id of ["g_on", "g_objs", "g_thumbs", "g_agents", "g_rooms", "g_intra", "g_inter", "n_objz", "n_h"]) $(id).onchange = drawGraph;
 $("c_mono").onchange = () => invalidate();   // a shader uniform (set every frame): no rebuild
 // Show panel (plan slide 7): switches bound to the same settings as the panel checkboxes
-const SHOW = [["3D map", "c_scene"], ["Objects", "c_cls"], ["Walls", "c_walls"], ["2D map", "c_map"], ["Rooms", "g_rooms"], ["Labels", "c_labels"], ["Scene graph", "g_on"], ["Hide ceilings", "c_ceil", true]];
+// ---------------- live camera layer (/lstream) ----------------
+// Every frame the pipeline receives (before segmentation and mapping) comes as one chunk: colour JPEG + depth (row deltas, zigzag,
+// byte planes, raw deflate) + camera pose and intrinsics, about 320 × 240 (format: viewer/sgview/src/livecam.rs). The server sends a page
+// only the newest chunk once the previous one has left, and the worker decodes only the newest one it holds: a slow page skips frames.
+// The worker decodes the JPEG (createImageBitmap) and the depth (DecompressionStream), marks pixels at depth jumps; the GPU unprojects a
+// grid mesh by that depth in the vertex shader and drops triangles that touch a marked pixel (silhouettes do not smear). The mesh sits at the
+// camera pose over the static map, so what moves shows where it is now and is gone when it leaves.
+const LCAM_SRC = `
+let gen = 0, ctl = null, want = null, busy = false, net = 0, dropped = 0;
+function cat(a, b) { const o = new Uint8Array(a.length + b.length); o.set(a); o.set(b, a.length); return o; }
+async function decode(fr) {
+  const dv = new DataView(fr.buffer, fr.byteOffset, fr.byteLength), f = i => dv.getFloat32(i, true);
+  const m = { t:dv.getFloat64(0, true), wall:dv.getFloat64(8, true), enc:f(16), seq:dv.getUint32(20, true), w:dv.getUint16(24, true), h:dv.getUint16(26, true),
+    K:[f(32), f(36), f(40), f(44)], R:[], P:[f(84), f(88), f(92)], bytes:fr.length + 4, net, dropped };
+  const perM = f(28), jl = dv.getUint32(96, true), dl = dv.getUint32(100, true);
+  for (let i = 0; i < 9; i++) m.R.push(f(48 + 4 * i));
+  m.jpg = fr.slice(104, 104 + jl).buffer;
+  m.bmp = await createImageBitmap(new Blob([m.jpg], { type:"image/jpeg" }));
+  const tr = [m.bmp, m.jpg];
+  if (dl) {
+    const raw = new Uint8Array(await new Response(new Blob([fr.subarray(104 + jl, 104 + jl + dl)]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer());
+    const w = m.w, h = m.h, n = w * h, v = new Uint16Array(n), dep = new Float32Array(n), s = 1 / perM;
+    let first = 0;
+    for (let y = 0; y < h; y++) { let prev = first; for (let x = 0; x < w; x++) { const i = y * w + x, z = raw[i] | (raw[n + i] << 8), q = (prev + ((z >>> 1) ^ -(z & 1))) & 0xffff; if (x === 0) first = q; prev = q; v[i] = q; } }
+    // no depth, or a jump to a neighbour (> 1 cm + 3 % of the depth): negative = cut, the triangles touching it are not drawn
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * w + x, d = v[i] * s, th = (0.01 + 0.03 * d) * perM, c = v[i];
+      let bad = c === 0;
+      if (!bad) { const a = x > 0 ? v[i - 1] : 0, b = x < w - 1 ? v[i + 1] : 0, e = y > 0 ? v[i - w] : 0, g = y < h - 1 ? v[i + w] : 0;
+        bad = (a && Math.abs(a - c) > th) || (b && Math.abs(b - c) > th) || (e && Math.abs(e - c) > th) || (g && Math.abs(g - c) > th); }
+      dep[i] = bad ? -Math.max(d, 1e-3) : d;
+    }
+    m.dep = dep; tr.push(dep.buffer);
+  }
+  postMessage(m, tr);
+}
+async function pump() {
+  busy = true;
+  while (want) { const fr = want; want = null; try { await decode(fr); } catch (e) {} }
+  busy = false;
+}
+async function run(url, my) {
+  while (my === gen) {
+    try {
+      ctl = new AbortController();
+      const r = await fetch(url, { signal:ctl.signal, cache:"no-store" }), rd = r.body.getReader();
+      let buf = new Uint8Array(0), dog = 0;
+      const pet = () => { clearTimeout(dog); dog = setTimeout(() => ctl.abort(), 8000); };   // the server sends a keepalive every 3 s
+      pet();
+      for (;;) {
+        const { value, done } = await rd.read();
+        if (done) break;
+        pet(); net += value.length;
+        buf = buf.length ? cat(buf, value) : value;
+        let o = 0;
+        while (buf.length - o >= 4) {
+          const n = new DataView(buf.buffer, buf.byteOffset + o, 4).getUint32(0, true);
+          if (buf.length - o - 4 < n) break;
+          if (n) { if (want) dropped++; want = buf.slice(o + 4, o + 4 + n); }
+          o += 4 + n;
+        }
+        buf = buf.slice(o);
+        if (want && !busy) pump();
+      }
+      clearTimeout(dog);
+    } catch (e) {}
+    if (my !== gen) return;
+    await new Promise(r => setTimeout(r, 1000));
+  }
+}
+onmessage = e => { gen++; if (ctl) ctl.abort(); if (e.data.url) run(e.data.url, gen); };
+`;
+const lcam = { on:false, worker:null, mesh:null, w:0, h:0, tex:null, next:null, bmp:null, last:0, wallDrawn:0, url:null,
+  st:{ got:0, drawn:0, dropped:0, net0:0, net:0, t0:performance.now(), enc:[], lat:[], clat:[], kb:[] } };
+window.__lcam = lcam;
+function lcamMesh(w, h) {
+  if (lcam.mesh) { scene.remove(lcam.mesh); lcam.mesh.geometry.dispose(); lcam.mesh.material.dispose(); }
+  const n = w * h, pos = new Float32Array(n * 3), idx = new Uint32Array((w - 1) * (h - 1) * 6);
+  for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++) { pos[3 * i] = x; pos[3 * i + 1] = y; }
+  for (let y = 0, k = 0; y < h - 1; y++) for (let x = 0; x < w - 1; x++) { const a = y * w + x; idx.set([a, a + w, a + 1, a + 1, a + w, a + w + 1], k); k += 6; }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  const dep = new THREE.BufferAttribute(new Float32Array(n), 1); dep.setUsage(THREE.DynamicDrawUsage); g.setAttribute("dep", dep);
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  if (!lcam.tex) { lcam.tex = new THREE.Texture(); lcam.tex.flipY = false; lcam.tex.generateMipmaps = false; lcam.tex.minFilter = THREE.LinearFilter; }
+  const mat = new THREE.ShaderMaterial({
+    uniforms:{ map:{ value:lcam.tex }, K:{ value:new THREE.Vector4(1, 1, 0, 0) }, sz:{ value:new THREE.Vector2(w, h) } },
+    vertexShader:`attribute float dep; uniform vec4 K; uniform vec2 sz; varying vec2 vUv; varying float vCut;
+      void main(){ float d = abs(dep); vCut = dep > 0.0 ? 0.0 : 1.0; vUv = (position.xy + 0.5) / sz;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4((position.x - K.z) / K.x * d, (position.y - K.w) / K.y * d, d, 1.0); }`,
+    fragmentShader:`uniform sampler2D map; varying vec2 vUv; varying float vCut;
+      void main(){ if (vCut > 0.0001) discard; gl_FragColor = vec4(texture2D(map, vUv).rgb, 1.0); }`,
+    side:THREE.DoubleSide, polygonOffset:true, polygonOffsetFactor:-1, polygonOffsetUnits:-1 });
+  const m = new THREE.Mesh(g, mat); m.frustumCulled = false; m.matrixAutoUpdate = false; m.visible = false;
+  scene.add(m); lcam.mesh = m; lcam.w = w; lcam.h = h;
+}
+// newest decoded frame → GPU, once per drawn frame (frames that came in between are closed unseen)
+function lcamApply() {
+  const m = lcam.next; if (!m) return false;
+  lcam.next = null;
+  if (!m.dep) { m.bmp.close(); return false; }
+  if (!lcam.mesh || lcam.w !== m.w || lcam.h !== m.h) lcamMesh(m.w, m.h);
+  const me = lcam.mesh, a = me.geometry.attributes.dep;
+  a.array.set(m.dep); a.needsUpdate = true;
+  if (lcam.bmp) lcam.bmp.close();
+  lcam.bmp = m.bmp; lcam.tex.image = m.bmp; lcam.tex.needsUpdate = true;
+  me.material.uniforms.K.value.set(...m.K);
+  const R = m.R, P = m.P;
+  me.matrix.set(R[0], R[1], R[2], P[0], R[3], R[4], R[5], P[1], R[6], R[7], R[8], P[2], 0, 0, 0, 1); me.matrixWorldNeedsUpdate = true;
+  me.visible = opt("c_live");
+  lcam.wallDrawn = m.wall; lcam.camDrawn = m.t > 1e9 ? m.t * 1000 : 0;
+  return true;
+}
+function lcamStart(on) {
+  lcam.on = on;
+  if (!window.DecompressionStream || !window.createImageBitmap) return;
+  if (!lcam.worker) {
+    lcam.worker = new Worker(URL.createObjectURL(new Blob([LCAM_SRC], { type:"text/javascript" })));
+    lcam.worker.onmessage = e => {
+      const m = e.data, s = lcam.st;
+      s.got++; s.net = m.net; s.dropped = m.dropped; s.enc.push(m.enc); s.kb.push(m.bytes / 1024);
+      if (lcam.next) { lcam.next.bmp.close(); s.dropped++; }
+      lcam.next = m; lcam.last = Date.now();
+      if (window.__camLive) window.__camLive(m.jpg);
+      invalidate();
+    };
+  }
+  lcam.worker.postMessage(on ? { url:new URL("/lstream", location.href).href } : {});
+  if (!on && lcam.mesh) lcam.mesh.visible = false;
+  invalidate();
+}
+// a stream that has gone quiet (pipeline ended or stopped): the last frame is hidden after 5 s
+setInterval(() => { if (lcam.mesh && lcam.mesh.visible && Date.now() - lcam.last > 5000) { lcam.mesh.visible = false; invalidate(); } }, 1000);
+$("c_live").addEventListener("change", () => lcamStart(opt("c_live")));
+lcamStart(opt("c_live"));
+const SHOW = [["Live camera", "c_live"], ["3D map", "c_scene"], ["Objects", "c_cls"], ["Walls", "c_walls"], ["2D map", "c_map"], ["Rooms", "g_rooms"], ["Labels", "c_labels"], ["Scene graph", "g_on"], ["Hide ceilings", "c_ceil", true]];
 function syncShow() { for (const l of $("show").querySelectorAll("label")) l.lastChild.classList.toggle("on", $(l.dataset.id).checked !== (l.dataset.inv === "1")); }
 $("show").innerHTML = '<div class="hd">Show</div>' + SHOW.map(([t, id, inv]) => `<label data-id="${id}" data-inv="${inv ? 1 : 0}">${t}<span class="sw"></span></label>`).join("");
 for (const l of $("show").querySelectorAll("label")) l.onclick = e => { e.preventDefault(); const c = $(l.dataset.id); c.checked = !c.checked; c.dispatchEvent(new Event("change")); syncShow(); invalidate(); };
@@ -2993,6 +3133,7 @@ function frame() {
   if (stepFollow(dtc)) needsRender = true;
   if (stepChase(dtc)) needsRender = true;
   if (updateEE()) needsRender = true;
+  if (lcamApply()) needsRender = true;
   lastCamT = nowT;
   drainUploads(nowT);
   camera.updateMatrixWorld();
@@ -3021,6 +3162,7 @@ function frame() {
   if (poseWall) { met.lat.push(Date.now() - poseWall); poseWall = 0; }
   if (poseCam) { met.clat.push(Date.now() - poseCam); poseCam = 0; }
   if (viewWall) { met.vlat.push(Date.now() - viewWall); viewWall = 0; }
+  if (lcam.wallDrawn) { const s = lcam.st; s.drawn++; s.lat.push(Date.now() - lcam.wallDrawn); if (lcam.camDrawn) s.clat.push(Date.now() - lcam.camDrawn); lcam.wallDrawn = 0; }
 }
 (function loop() { requestAnimationFrame(loop); const t = performance.now(); if (met.lastRaf && t - met.lastChange < 1000) met.gap = Math.max(met.gap, t - met.lastRaf); met.lastRaf = t; frame(); })();
 // the robot model (GLB meshes, joint panel) is not needed for the first frame: loaded when the page is idle after start-up

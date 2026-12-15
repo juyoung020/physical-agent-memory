@@ -25,6 +25,7 @@
 //! request) and every other file from [`memfs`]; a separate viewer reads the folder.
 mod delta;
 pub mod live;
+pub mod livecam;
 pub mod memfs;
 pub mod objtable;
 mod search;
@@ -487,6 +488,8 @@ struct ReqCtx {
     if_none_match: Option<String>,
     /// the reply is not written now: /stream · /bstream (Some(binary)) take over the connection, /api/search runs on the work pool
     stream: Option<bool>,
+    /// /lstream: 실시간 층(장면마다 컬러 · 깊이)이 이 연결을 쥠
+    live: bool,
     search: Option<HashMap<String, String>>,
 }
 thread_local! { static REQ: std::cell::RefCell<ReqCtx> = std::cell::RefCell::new(ReqCtx::default()); }
@@ -685,7 +688,7 @@ fn handle_one(s: &mut Vec<u8>, st: &Arc<State>, line: &str) {
                 eprintln!("viewer event: {e}, js heap {} MB, MemAvailable {avail} MB", g("jsmb"));
                 return respond(&mut s, 204, "text/plain", "", b"");
             }
-            eprintln!("viewer: {} fps (render {} ms), pose updates {}/s, pose→screen p50 {} p95 {} ms (n {}), camera→screen p50 {} p95 {} ms, map→screen p50 {} p95 {} ms (n {}), view {} × fetch {} ms + apply {} ms, {} KB, max frame gap {} ms, long tasks {} (max {} ms), points drawn {} k / loaded {} k, js heap {} MB, MemAvailable {} MB", g("fps"), g("rms"), g("np"), g("lat50"), g("lat95"), g("n"), g("clat50"), g("clat95"), g("vlat50"), g("vlat95"), g("vn"), g("nv"), g("fms"), g("ams"), g("kb"), g("gap"), g("lt"), g("ltmax"), g("pts"), g("mapk"), g("jsmb"), avail);
+            eprintln!("viewer: {} fps (render {} ms), pose updates {}/s, pose→screen p50 {} p95 {} ms (n {}), camera→screen p50 {} p95 {} ms, map→screen p50 {} p95 {} ms (n {}), view {} × fetch {} ms + apply {} ms, {} KB, max frame gap {} ms, long tasks {} (max {} ms), points drawn {} k / loaded {} k, js heap {} MB, MemAvailable {} MB, live layer {} fps, frame→screen p50 {} p95 {} ms, {} KB/s, encode {} ms", g("fps"), g("rms"), g("np"), g("lat50"), g("lat95"), g("n"), g("clat50"), g("clat95"), g("vlat50"), g("vlat95"), g("vn"), g("nv"), g("fms"), g("ams"), g("kb"), g("gap"), g("lt"), g("ltmax"), g("pts"), g("mapk"), g("jsmb"), avail, g("lfps"), g("llat50"), g("llat95"), g("lkbs"), g("lenc"));
             respond(&mut s, 204, "text/plain", "", b"")
         }
         "/api/mode" =>respond(&mut s, 200, "application/json", "", b"{\"live\":false}"),
@@ -697,6 +700,7 @@ fn handle_one(s: &mut Vec<u8>, st: &Arc<State>, line: &str) {
             respond(&mut s, 200, "application/json", "", body.as_bytes())
         }
         "/bstream" => REQ.with(|r| r.borrow_mut().stream = Some(true)),
+        "/lstream" => REQ.with(|r| r.borrow_mut().live = true),
         "/stream" => REQ.with(|r| r.borrow_mut().stream = Some(false)), // the event stream owns this connection until the page goes away
         "/api/view" => {
             let Some(v) = load_view(&st) else { return respond(&mut s, 200, "application/json", "", b"{\"waiting\":true}") }; // none yet or mid-write: next poll
@@ -844,7 +848,7 @@ pub fn run(args: Vec<String>) {
     serve(Config::parse(args))
 }
 
-/// 따로 띄운 뷰어(`ondevice view`): 서버 하나를 작은 루프로(스레드 없음). 폴더는 50 ms 마다 본다
+/// 서버 하나를 제 스레드의 작은 루프로: 따로 띄운 뷰어(`ondevice view`, 폴더는 50 ms 마다 봄)와 같은 프로세스 뷰어(`ondevice --serve`, memfs · 실시간 층이 루프를 깨움)
 pub fn serve(c: Config) {
     let mut poll = common::rt::Poll::new();
     let w = poll.waker(0);
@@ -877,9 +881,11 @@ struct Conn {
     busy: bool,
     /// 쓸 자리를 기다리는 중(epoll 관심에 쓰기)
     want_out: bool,
+    /// 실시간 층 연결: (마지막으로 보낸 장면 seq, 마지막으로 보낸 때)
+    live: Option<(u64, Instant)>,
 }
 
-/// 뷰어 서버: 처리 루프의 epoll 에 듣는 소켓과 연결을 걸어 논블로킹으로 읽고 쓴다(스레드 없음).
+/// 뷰어 서버: 제 루프의 epoll 에 듣는 소켓과 연결을 걸어 논블로킹으로 읽고 쓴다.
 /// 요청 하나는 그 자리에서 답을 짓고(파일 바이트는 memfs 의 것), 글 검색(인코더)만 작업 풀에서 돌려 끝나면 루프를 깨운다.
 /// 이벤트 스트림(/stream · /bstream)은 memfs 가 바뀔 때(같은 프로세스: 걸 때 루프를 깨움, 따로 띄운 뷰어: 50 ms 마다 폴더) 페이지마다 새 것만 보낸다
 pub struct Server {
@@ -1008,6 +1014,7 @@ impl Server {
         let w2 = waker.clone();
         memfs::on_change(move || w2.wake());
         let search: (std::sync::mpsc::Sender<(u64, Vec<u8>)>, std::sync::mpsc::Receiver<(u64, Vec<u8>)>) = std::sync::mpsc::channel();
+        livecam::set_waker(waker.clone());
         let jobs = search_thread(st.clone(), search.0.clone(), waker);
         Some(Server { st, l, conns: HashMap::new(), next: 0, seen: u64::MAX, last_other: u64::MAX, quiet: Instant::now(), search, jobs })
     }
@@ -1032,7 +1039,13 @@ impl Server {
             return None;
         }
         let idle = self.conns.values().filter(|c| !c.stream && !c.busy).map(|c| Duration::from_secs(5).saturating_sub(c.last.elapsed())).min();
-        let keep = self.conns.values().any(|c| c.stream).then(|| KEEPALIVE.saturating_sub(self.quiet.elapsed()));
+        let keep = self.conns.values().any(|c| c.stream && c.live.is_none()).then(|| KEEPALIVE.saturating_sub(self.quiet.elapsed()));
+        // 실시간 층: 장면이 오면 waker 로 깨고, 조용한 연결은 KEEPALIVE 마다 살아 있음 신호
+        let lk = self.conns.values().filter_map(|c| c.live).map(|(_, t)| KEEPALIVE.saturating_sub(t.elapsed())).min();
+        let keep = match (keep, lk) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         match (idle, keep) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -1064,13 +1077,16 @@ impl Server {
                 use std::os::fd::AsRawFd;
                 poll.add_fd(c.as_raw_fd(), TOKEN_BASE + 1 + id, false);
             }
-            self.conns.insert(id, Conn { s: c, inb: Vec::new(), out: Vec::new(), off: 0, last: Instant::now(), keep: true, stream: false, busy: false, want_out: false });
+            self.conns.insert(id, Conn { s: c, inb: Vec::new(), out: Vec::new(), off: 0, last: Instant::now(), keep: true, stream: false, busy: false, want_out: false, live: None });
         }
         let _ = poll;
     }
 
     fn close(&mut self, id: u64, poll: &mut common::rt::Poll) {
         if let Some(c) = self.conns.remove(&id) {
+            if c.live.is_some() {
+                livecam::watch(false);
+            }
             if c.busy {
                 self.st.gone.lock().unwrap().insert(id);
             }
@@ -1143,6 +1159,14 @@ impl Server {
             handle_one(&mut out, &self.st, &line);
             let ctx = REQ.with(|r| r.borrow().clone());
             c.keep = ctx.keep;
+            if ctx.live {
+                c.out.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n");
+                c.stream = true;
+                c.keep = true;
+                c.live = Some((0, Instant::now()));
+                livecam::watch(true);
+                break;
+            }
             if let Some(bin) = ctx.stream {
                 let head = if bin {
                     "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n"
@@ -1242,6 +1266,7 @@ impl Server {
             self.seen = now;
             self.push_streams(keepalive, false);
         }
+        self.push_live(poll);
         let idle: Vec<u64> = self.conns.iter().filter(|(_, c)| !c.stream && !c.busy && c.last.elapsed() > Duration::from_secs(5)).map(|(k, _)| *k).collect();
         for id in idle {
             self.close(id, poll);
@@ -1373,6 +1398,33 @@ impl Server {
         }
         if any {
             self.quiet = Instant::now();
+        }
+    }
+
+    /// 실시간 층: 보낼 바이트가 다 빠진 연결에만 가장 새 장면(밀린 장면은 건너뜀), 조용하면 살아 있음 신호(길이 0)
+    fn push_live(&mut self, poll: &mut common::rt::Poll) {
+        let cur = livecam::latest();
+        let mut ids = vec![];
+        for (id, c) in self.conns.iter_mut() {
+            let Some((sent, at)) = c.live else { continue };
+            if c.out.len() > c.off {
+                continue;
+            }
+            match &cur {
+                Some((s, b)) if *s != sent => {
+                    c.out.extend_from_slice(b);
+                    c.live = Some((*s, Instant::now()));
+                }
+                _ if at.elapsed() > KEEPALIVE => {
+                    c.out.extend_from_slice(&[0u8; 4]);
+                    c.live = Some((sent, Instant::now()));
+                }
+                _ => continue,
+            }
+            ids.push(*id);
+        }
+        for id in ids {
+            self.flush(id, poll);
         }
     }
 

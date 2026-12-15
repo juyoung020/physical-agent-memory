@@ -152,6 +152,11 @@ fn starts_upright(a: &Args) -> bool {
     a.stream.is_some() && (a.live > 0.0 || a.slam.as_ref().is_some_and(|s| s.is_own_recording()))
 }
 
+/// 뷰어로 바로 내보내는 실행: 실시간 입력(--live) 또는 같은 프로세스 뷰어(--serve). 위치는 장면마다, 지도 · 물체 판은 키프레임마다(빈 지도부터)
+fn viewer_live(a: &Args) -> bool {
+    a.live > 0.0 || a.serve.is_some()
+}
+
 /// 마스크 침식(정사각 k×k): 가장자리 깊이 번짐 제거
 #[cfg(test)]
 fn erode(m: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
@@ -529,7 +534,6 @@ struct LoopIo {
     /// 장면 사이 위치를 낼 pose.json
     fast_out: Option<PathBuf>,
     /// 뷰어 서버(--serve): 듣는 소켓 · 연결이 이 루프 epoll 에
-    server: Option<sgview::Server>,
     /// 비상 열 보호(선택 일만 줄임)
     thermal: thermal::Thermal,
     npu_tx: common::rt::DoneTx<u64>,
@@ -566,7 +570,7 @@ impl LoopIo {
         let (npu_tx, npu_rx) = common::rt::done(w_npu);
         let wm = w_misc.clone();
         common::control::on_signal(move || wm.wake());
-        LoopIo { poll, w_in, w_misc, w_imu, fast_out: None, server: None, thermal: thermal::Thermal::from_args(argv), npu_tx, npu_rx, seg_async: false, toks: vec![], out: a.out.clone(), save_every: if a.serve.is_some() { a.save_every } else { 0.0 },
+        LoopIo { poll, w_in, w_misc, w_imu, fast_out: None, thermal: thermal::Thermal::from_args(argv), npu_tx, npu_rx, seg_async: false, toks: vec![], out: a.out.clone(), save_every: if a.serve.is_some() { a.save_every } else { 0.0 },
                  last_save: Instant::now(), turns: 0, turn_max: 0.0, turn_sum: 0.0, turn_t0: None, stage: [0.0; 5] }
     }
     fn waker(&self) -> std::sync::Arc<common::rt::Waker> {
@@ -587,36 +591,18 @@ impl LoopIo {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let t = min(min(t, self.server.as_ref().and_then(|s| s.timeout())), self.thermal.timeout());
+        let t = min(t, self.thermal.timeout());
         #[cfg(target_os = "linux")]
         for fd in std::mem::take(&mut *stream::NEW_FDS.lock().unwrap()) {
             self.poll.add_fd(fd, T_IN, false);
         }
         let mut toks = std::mem::take(&mut self.toks);
         self.poll.wait(&mut toks, t);
-        if let Some(sv) = self.server.as_mut() {
-            for &k in &toks {
-                sv.event(k, &mut self.poll);
-            }
-        }
         self.toks = toks;
         self.turn_t0 = Some(Instant::now());
     }
-    /// 잠들지 않는 바퀴(받은 장면이 있어 바로 다음 바퀴로)에서도 뷰어 연결 · 요청은 받는다: 기다리지 않고 한 번 봄
-    fn serve_now(&mut self) {
-        let Some(sv) = self.server.as_mut() else { return };
-        let mut toks = std::mem::take(&mut self.toks);
-        self.poll.wait(&mut toks, Some(std::time::Duration::ZERO));
-        for &k in &toks {
-            sv.event(k, &mut self.poll);
-        }
-        self.toks = toks;
-    }
     /// 뷰어 저장 버튼 · --save-every: 메모리 기억 폴더를 디스크에(기록 줄에서, 루프는 기다리지 않음)
     fn misc(&mut self) {
-        if let Some(sv) = self.server.as_mut() {
-            sv.tick(&mut self.poll);
-        }
         // 비상 열 보호: 1 단 = 신경망 루프(MegaLoc)를 노드 3 개에 하나로, 2 단 = 사진 벡터 묶음 늦춤. 분할 · 위치 추적은 그대로
         if let Some(l) = self.thermal.check() {
             slam::lcnet::throttle(l >= 1);
@@ -740,7 +726,7 @@ impl Driver {
             rate: a.stream_rate,
             lag_on,
             drop_late: !a.no_drop,
-            pose_out: (a.live > 0.0).then(|| a.out.join("pose.json")),
+            pose_out: viewer_live(a).then(|| a.out.join("pose.json")),
             cam_t: Instant::now(),
             n: 0,
             n_corr: 0,
@@ -850,7 +836,6 @@ impl Driver {
                 break;
             }
             if progress {
-                io.serve_now();
                 continue;
             }
             let timeout = self.held.as_ref().map(|sf| std::time::Duration::from_secs_f64(((sf.t - self.pace_t0) / self.rate - self.pace0.elapsed().as_secs_f64()).max(0.0)))
@@ -1007,11 +992,24 @@ impl Driver {
         let every = a.every;
         // 실시간: 받은 장면의 카메라 위치를 분할 · 지도 일을 기다리지 않고 바로 뷰어로(건너뛰는 장면도)
         if let Some(pp) = &self.pose_out {
-            early_pose(pp, &sf);
-            // 뷰어 카메라 카드: 받은 컬러를 CAM_EVERY 초마다 절반 크기 JPEG 로 메모리에 건다
-            if sgview::memfs::enabled() && self.cam_t.elapsed().as_secs_f64() >= CAM_EVERY && sf.rgb.len() >= sf.w * sf.h * 3 {
-                self.cam_t = Instant::now();
-                sgview::memfs::publish_quiet(&pp.with_file_name("cam.jpg"), std::sync::Arc::new(cam_jpg(&sf.rgb, sf.w, sf.h)));
+            let wall = wall_ms();
+            let cam = early_pose(pp, &sf);
+            // 뷰어 카메라 카드: 받은 컬러를 CAM_EVERY 초마다 약 320 폭 JPEG 로 메모리에 건다.
+            // 실시간 층(/lstream 을 보는 페이지가 있을 때): 같은 JPEG + 줄인 깊이 + 위치를 장면마다 바로(분할 · 지도를 기다리지 않음)
+            let card = sgview::memfs::enabled() && self.cam_t.elapsed().as_secs_f64() >= CAM_EVERY;
+            let live = cam.filter(|_| sgview::livecam::watching());
+            if (card || live.is_some()) && sf.rgb.len() >= sf.w * sf.h * 3 {
+                let t0 = Instant::now();
+                let f = (sf.w / LIVE_W).max(1);
+                let jpg = std::sync::Arc::new(cam_jpg(&sf.rgb, sf.w, sf.h, f));
+                if card {
+                    self.cam_t = Instant::now();
+                    sgview::memfs::publish_quiet(&pp.with_file_name("cam.jpg"), jpg.clone());
+                }
+                if let Some((r, p)) = live {
+                    let c = sgview::livecam::Cam { t: sf.t, wall, r, p, k: sf.k, w: sf.w, h: sf.h, depth: &sf.depth, per_m: sf.depth_per_m, jpg: &jpg, f };
+                    sgview::livecam::publish(&c, t0);
+                }
             }
         }
         // 지도 보정이 바뀐 장면(루프 클로저): 이후 장면은 새 보정으로 오고, 지난 장면은 그래프 블록의 노드 위치로 다시 쌓는다
@@ -1203,7 +1201,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     // 점 지도는 점 줄이(스트림은 밀리면 건너뛰고, TUM 입력·--no-drop 은 기다려 결과가 늘 같게)
     let mut pw = Some(PtsWorker::new(std::sync::Arc::new(a.clone()), seq.k, a.stream.is_none() || a.no_drop)); // --no-drop: 스트림도 기다림
     let mut mem = Memory::new(OBJ_VOX, 0.04);
-    let mut view = ViewWorker::new(a.out.clone(), a.live > 0.0, io.waker()); // 방 · 엣지 · view.json(방 번호를 실행 내내 잇는다)
+    let mut view = ViewWorker::new(a.out.clone(), viewer_live(a), io.waker()); // 방 · 엣지 · view.json(방 번호를 실행 내내 잇는다)
     let mut traj: Vec<(f64, [f64; 3])> = vec![];
     let mut hist_h: Vec<f64> = vec![];
     let mut people: (f64, Vec<bool>) = (f64::NEG_INFINITY, vec![]); // 마지막으로 분할을 돌린 장면 시각과 사람 화소(점 지도에서 뺌)
@@ -1256,7 +1254,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     // 스트림: RTAB-Map 지도의 z 는 첫 장면 카메라 몸체의 위(IMU 없음)라 처음 든 각도만큼 기울 수 있다 → 바닥 합의로 한 번 바로 세운다
     let mut leveled = a.stream.is_none();
     // 실시간 스트림: 위치는 받는 스레드가 바로 냄(early_pose)
-    let early_pose_on = a.stream.is_some() && a.live > 0.0;
+    let early_pose_on = a.stream.is_some() && viewer_live(a);
     // 실시간 · 우리 녹화 재생: 첫 장면 카메라가 똑바로 서 있다고 보고(위 = 첫 장면 카메라의 −y) 처음부터 수평으로 보여 주고, 바닥 합의가 나오면 한 번 고쳐 다시 쌓는다
     let (mut upright, mut refine) = (starts_upright(a), false);
     let mut level_rejected = false; // 바닥 합의를 버렸다는 알림을 한 번만
@@ -1374,7 +1372,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 if w == 0 {
                     return;
                 }
-                if a.live > 0.0 && POSE_FIX.lock().unwrap().is_none() {
+                if viewer_live(a) && POSE_FIX.lock().unwrap().is_none() {
                     // 뷰어: 마지막 위치 그대로, 놓침 표시(손카메라 빨간색)
                     out::write_direct(&a.out.join("pose.json"), out::json_bytes(&json!({"t": t, "cam": cam_json, "pose": last_pose, "ok": false, "wall": wall_ms()})));
                 }
@@ -1396,7 +1394,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                         _ => {}
                     }
                 }
-                if a.live > 0.0 && !held_live && POSE_FIX.lock().unwrap().is_none() {
+                if viewer_live(a) && !held_live && POSE_FIX.lock().unwrap().is_none() {
                     out::write_direct(&a.out.join("pose.json"), out::json_bytes(&json!({"t": t, "cam": cam_json, "pose": last_pose, "ok": false, "wall": wall_ms()})));
                 }
                 return;
@@ -1627,13 +1625,13 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             nkf += 1;
             // 실시간: 카메라 위치만 담은 작은 pose.json 은 장면마다(스트림은 받는 스레드가 받자마자 냄, 여기서는 첫 장면과 TUM · 카메라 입력만),
             // 지도·물체·그래프(view.json)는 0.4 초마다
-            if a.live > 0.0 && (!early_pose_on || pose_first) {
+            if viewer_live(a) && (!early_pose_on || pose_first) {
                 out::write_direct(&a.out.join("pose.json"), out::json_bytes(&json!({"t": t, "cam": cam_json, "pose": last_pose, "ok": true, "wall": wall_ms()})));
             }
             // 메모리 기억 폴더(--serve): 받은 장면마다 바로 뷰어에(view 판은 뷰 스레드가 짜고 밀리면 마지막 것만, 점 노드는 점 작업 스레드가 한가할 때마다). 디스크 기록이면 0.4 · 1 초 간격
-            let write_now = write_late || if a.live > 0.0 { last_view.elapsed().as_secs_f64() >= view_gap || nkf == 1 } else { nkf % (if behind { 15 } else { 5 }) == 0 || nkf == 1 };
+            let write_now = write_late || if viewer_live(a) { last_view.elapsed().as_secs_f64() >= view_gap || nkf == 1 } else { nkf % (if behind { 15 } else { 5 }) == 0 || nkf == 1 };
             // 3D 점 지도: 실시간은 1 초마다(전에는 장면 번호가 기록 시점과 우연히 맞을 때만 나가 몇 초씩 비었다), 아니면 장면 수로
-            let scene_now = write_now && (scene_late || if a.live > 0.0 { let e = last_scene.elapsed().as_secs_f64(); (e >= scene_gap && pw.as_ref().is_none_or(|p| p.idle())) || e >= scene_max } else { nkf % 50 == 0 || nkf % a.scene_every == 1 || a.scene_every == 1 });
+            let scene_now = write_now && (scene_late || if viewer_live(a) { let e = last_scene.elapsed().as_secs_f64(); (e >= scene_gap && pw.as_ref().is_none_or(|p| p.idle())) || e >= scene_max } else { nkf % 50 == 0 || nkf % a.scene_every == 1 || a.scene_every == 1 });
             // 갈아 끼우기 일을 한 장면이면 정기 기록을 다음 장면으로
             let write_now = if busy && write_now {
                 (write_due, scene_due) = (true, scene_now);
@@ -1672,7 +1670,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 clock.add(P::Scene, c_sc);
                 let c_v = Instant::now();
                 // 점 노드를 쓴 장면은 view.json 을 다음 장면으로 미룸(한 장면에 몰리지 않게). 병합은 제때(결과가 같게)
-                if scene_done && nkf > 1 && !(out::memory_only() && a.live > 0.0) { // 메모리 기억 폴더는 같은 장면에서(미루면 실시간에선 장면마다 다시 미뤄져 판이 안 나감)
+                if scene_done && nkf > 1 && !(out::memory_only() && viewer_live(a)) { // 메모리 기억 폴더는 같은 장면에서(미루면 실시간에선 장면마다 다시 미뤄져 판이 안 나감)
                     if merge {
                         mem.prune(t);
                         mem.merge_pass();
@@ -1941,16 +1939,24 @@ static POSE_LAST: std::sync::Mutex<Option<(serde_json::Value, [f64; 3])>> = std:
 /// 본 스레드가 쓰던 값과 같은 식: 위치 = 수평 회전 · 받은 위치 − 바닥 높이 원점, 방향 = 수평 회전 · 받은 회전
 /// 뷰어 카메라 카드를 거는 최소 간격(초): 15 Hz 장면을 빠짐없이(장면 간격 66 ms 보다 짧게)
 const CAM_EVERY: f64 = 0.05;
+/// 실시간 층 · 카메라 카드 폭(정수 배로 줄임: 640 → 320)
+const LIVE_W: usize = 320;
 
 /// 컬러(RGB) w×h 를 2×2 평균으로 절반 크기 JPEG(품질 70)로
-fn cam_jpg(rgb: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let (w2, h2) = (w / 2, h / 2);
+fn cam_jpg(rgb: &[u8], w: usize, h: usize, f: usize) -> Vec<u8> {
+    let (w2, h2) = (w / f, h / f);
     let mut px = vec![0u8; w2 * h2 * 3];
+    let n = (f * f) as u32;
     for y in 0..h2 {
         for x in 0..w2 {
             for c in 0..3 {
-                let at = |yy: usize, xx: usize| rgb[(yy * w + xx) * 3 + c] as u16;
-                px[(y * w2 + x) * 3 + c] = ((at(2 * y, 2 * x) + at(2 * y, 2 * x + 1) + at(2 * y + 1, 2 * x) + at(2 * y + 1, 2 * x + 1) + 2) / 4) as u8;
+                let mut s = n / 2;
+                for yy in y * f..y * f + f {
+                    for xx in x * f..x * f + f {
+                        s += rgb[(yy * w + xx) * 3 + c] as u32;
+                    }
+                }
+                px[(y * w2 + x) * 3 + c] = (s / n) as u8;
             }
         }
     }
@@ -1980,23 +1986,24 @@ fn rate_tick() -> (f64, f64) {
     (*rc, *rs)
 }
 
-fn early_pose(pp: &Path, sf: &stream::StreamFrame) {
+fn early_pose(pp: &Path, sf: &stream::StreamFrame) -> Option<(M3, [f64; 3])> {
     let (rc, rs) = rate_tick();
-    let Some((fix, z0v)) = *POSE_FIX.lock().unwrap() else { return };
+    let (fix, z0v) = (*POSE_FIX.lock().unwrap())?;
     let mut last = POSE_LAST.lock().unwrap();
     let ok = !sf.lost() && (!sf.held() || sf.held_live());
     // 맡아 둔 장면(아직 이어지지 않은 새 지도): 위치는 있으니 카메라는 그 임시 위치로 움직여 보이고(held), 마지막 믿는 위치는 그대로 둔다
     let held = !sf.lost() && !ok;
-    let now = (ok || held).then(|| {
+    let rp = (ok || held).then(|| {
         let (r, p) = (mm(&fix, &sf.r), mv(&fix, &sf.p));
-        let pwc = [p[0], p[1], p[2] - z0v];
-        (json!({"pos": pwc, "R": r}), [pwc[0], pwc[1], (r[1][2]).atan2(r[0][2])])
+        (r, [p[0], p[1], p[2] - z0v])
     });
+    let now = rp.map(|(r, pwc)| (json!({"pos": pwc, "R": r}), [pwc[0], pwc[1], (r[1][2]).atan2(r[0][2])]));
     if ok {
         *last = now.clone();
     }
-    let Some((cam, pose)) = now.as_ref().or(last.as_ref()) else { return };
+    let (cam, pose) = now.as_ref().or(last.as_ref())?;
     out::write_direct(pp, out::json_bytes(&json!({"t": sf.t, "cam": cam, "pose": pose, "ok": ok, "held": held, "wall": wall_ms(), "rate": {"cam": rc, "seg": rs}})));
+    rp
 }
 
 /// 장면 사이 위치(IMU 회전, 200 Hz)를 pose.json 으로: early_pose 와 같은 좌표 바꾸기. 같은 프로세스 뷰어가 메모리에서 읽으므로 디스크에는 쓰지 않음
@@ -3174,16 +3181,17 @@ fn main() {
     let ntx = io.npu_tx.clone();
     io.seg_async = seg.set_notify(std::sync::Arc::new(move |tag| ntx.send(tag)));
     out::thread_role(out::Role::Main);
-    // --serve: 뷰어 서버(sgview)를 이 처리 루프에서(듣는 소켓 · 연결이 루프 epoll 에, 스레드 없음). 기억 폴더에 쓰는 파일은 쓴 바이트를 메모리로 넘겨받는다(디스크에서 다시 읽지 않음)
+    // --serve: 뷰어 서버(sgview)는 제 스레드에서(처리 루프가 분할 · 지도 일로 바빠도 요청 · 스트림이 멈추지 않음).
+    // 기억 폴더에 쓰는 파일은 쓴 바이트를 메모리로 넘겨받는다(디스크에서 다시 읽지 않음)
     let serving = a.serve.clone().map(|cfg| {
         // 기억 폴더는 메모리에만(끝에 · --save-every 초마다 · 뷰어 저장 버튼으로 디스크에, 저장은 루프가 기록 줄에 맡김), 뷰어 버튼은 공유 신호로
         sgview::memfs::enable();
         out::set_memory_only();
         common::control::wire();
-        if let Some(sv) = sgview::Server::new(cfg, io.waker()) {
-            sv.register(&mut io.poll);
-            io.server = Some(sv);
-        }
+        let _ = std::thread::Builder::new().name("viewer".into()).spawn(move || {
+            out::thread_role(out::Role::Main);
+            sgview::serve(cfg)
+        });
     });
     // --slam: 위치 프로그램을 같은 처리 루프에서(장면은 줄로 넘어와 --stream 과 같은 경로를 탄다, 스레드 없음).
     // 카메라 장치 fd 는 루프 epoll 에, 녹화 재생은 작업 풀이 한 장 앞서 풂
