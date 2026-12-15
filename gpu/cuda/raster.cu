@@ -5,7 +5,7 @@
 //   그 뒤 화소마다 이긴 삼각형으로 색을 한 번만 계산한다.
 // - 작은 삼각형은 설정 스레드가 바로 그리고, 큰 삼각형(책상 등)은 블록 하나가 화소를 나눠 그린다.
 // - 좌표 · 무게 계산은 f64(CPU 판과 같은 식), 색은 f32.
-// - 한 장 = CUDA 그래프 하나.
+// - 한 장 = CUDA 그래프 하나. 호스트 칸 둘을 번갈아 써 다음 장을 GPU 에 올려 두고 앞 장을 CPU 가 처리한다.
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstring>
@@ -74,12 +74,38 @@ __device__ void raster_px(const Rec& r, int x, int y, unsigned long long id, int
     const double w0 = e0 / r.area, w1 = e1 / r.area, w2 = e2 / r.area;
     if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0) return;
     const double iz = w0 * s[0][2] + w1 * s[1][2] + w2 * s[2][2];
-    // 이미 확실히 더 가까운 점이 있으면 1/iz 나눗셈 없이 끝(여유 1e-6 이라 float 로 반올림해도 진다)
+    // 이미 확실히 더 가까운 점이 있으면 1/iz 나눗셈 없이 끝(여유 1e-6 이라 float 로 반올림해도 진다). 깊이 열쇠는 줄기만 해서 낡은 값도 안전
     const float zk = __uint_as_float(unsigned(key[y * W + x] >> 32));
     if (iz > 0.0 && zk > 0.f && zk < 1e30f && iz * double(zk) < 0.999999) return;
     const float z = float(1.0 / iz);
     const unsigned long long k = (static_cast<unsigned long long>(__float_as_uint(z)) << 32) | id;
     atomicMin(&key[y * W + x], k);
+}
+
+// f32 밖 거르기: 원점 화소 (ox, oy) 에서 f64 로 잰 변 함수를 dx, dy(0…63)만큼 f32 로 옮겨 본다.
+// 허용 오차 tol 은 f32 · f64 반올림 합(수 ε × 크기)보다 훨씬 커서, e < −tol 이면 raster_px 의 f64 e 도 넓이와 반대 부호(밖)
+struct EdgeF {
+    float e, A, B, tol;
+};
+
+__device__ void edge_f(const Rec& r, int j, int ox, int oy, EdgeF& f) {
+    const double sg = (r.area > 0.0 && r.area < 1e300) ? 1.0 : (r.area < 0.0 && r.area > -1e300) ? -1.0 : 0.0;
+    const int a = (j + 1) % 3, b = (j + 2) % 3;
+    const double A = r.s[b][0] - r.s[a][0], B = r.s[b][1] - r.s[a][1];
+    const double u = A * (oy + 0.5 - r.s[a][1]), v = B * (ox + 0.5 - r.s[a][0]);
+    const double tol = 1e-5 * (fabs(u - v) + fabs(u) + fabs(v) + 64.0 * (fabs(A) + fabs(B)));
+    // 넓이가 이상하거나 f32 로 못 담으면 거르지 않는다(tol = 무한)
+    const bool ok = sg != 0.0 && tol < 1e30;
+    f.e = ok ? float(sg * (u - v)) : 0.f;
+    f.A = ok ? float(sg * A) : 0.f;
+    f.B = ok ? float(sg * B) : 0.f;
+    f.tol = ok ? float(tol) : __int_as_float(0x7f800000);
+}
+
+__device__ __forceinline__ bool out_f(const EdgeF* f, int dx, int dy) {
+    for (int j = 0; j < 3; ++j)
+        if (f[j].e + f[j].A * float(dy) - f[j].B * float(dx) < -f[j].tol) return true;
+    return false;
 }
 
 __device__ __forceinline__ void bbox(const Rec& r, int W, int H, int& x0, int& x1, int& y0, int& y1) {
@@ -175,8 +201,11 @@ __global__ void k_setup(const Params* __restrict__ PP, const Tri* __restrict__ t
         const int id = 2 * t + (k - 1);
         recs[id] = r;
         if ((x1 - x0) * (y1 - y0) <= SMALL) {
+            EdgeF ef[3];
+            for (int j = 0; j < 3; ++j) edge_f(r, j, x0, y0, ef[j]);
             for (int y = y0; y < y1; ++y)
-                for (int x = x0; x < x1; ++x) raster_px(r, x, y, id, W, key);
+                for (int x = x0; x < x1; ++x)
+                    if (!out_f(ef, x - x0, y - y0)) raster_px(r, x, y, id, W, key);
         } else {
             const int tx = (x1 - x0 + TILE - 1) / TILE, ty = (y1 - y0 + TILE - 1) / TILE;
             const int b = atomicAdd(nbig, tx * ty);
@@ -185,10 +214,11 @@ __global__ void k_setup(const Params* __restrict__ PP, const Tri* __restrict__ t
     }
 }
 
-// 큰 삼각형의 타일: 블록 하나가 32 × 32 타일 하나, 스레드가 화소를 나눈다
+// 큰 삼각형의 타일: 블록 하나가 32 × 32 타일 하나, 스레드가 화소를 나눈다. 밖은 f32 로 먼저 거른다
 __global__ void k_big(const Rec* __restrict__ recs, const int4* big, const int* nbig, int W, int H, unsigned long long* key) {
     const int n = min(*nbig, CAP);
     __shared__ Rec r;
+    __shared__ EdgeF ef[3];
     __shared__ int bx1, by1;
     for (int b = blockIdx.x; b < n; b += gridDim.x) {
         const int4 it = big[b];
@@ -200,9 +230,11 @@ __global__ void k_big(const Rec* __restrict__ recs, const int4* big, const int* 
             bx1 = x1, by1 = y1;
         }
         __syncthreads();
+        if (threadIdx.x < 3) edge_f(r, threadIdx.x, it.y, it.z, ef[threadIdx.x]);
+        __syncthreads();
         for (int i = threadIdx.x; i < TILE * TILE; i += blockDim.x) {
-            const int x = it.y + i % TILE, y = it.z + i / TILE;
-            if (x < bx1 && y < by1) raster_px(r, x, y, it.x, W, key);
+            const int dx = i % TILE, dy = i / TILE, x = it.y + dx, y = it.z + dy;
+            if (x < bx1 && y < by1 && !out_f(ef, dx, dy)) raster_px(r, x, y, it.x, W, key);
         }
     }
 }
@@ -271,8 +303,11 @@ __global__ void k_resolve(const Params* __restrict__ PP, const Rec* __restrict__
 struct PamRaster {
     int w, h, n;
     cudaStream_t st;
-    cudaGraphExec_t graph = nullptr;
-    Params* hp = nullptr;
+    // 호스트 쪽 칸 둘(인자 · 내려받은 RGB · 깊이)과 칸마다 그래프 · 끝 표시: 다음 장을 올려 두고 앞 장을 읽는다
+    cudaGraphExec_t graph[2] = {};
+    cudaEvent_t ev[2] = {};
+    bool busy[2] = {};
+    Params* hp[2] = {};
     Params* dp = nullptr;
     Tri* tris = nullptr;
     Rec* recs = nullptr;
@@ -282,19 +317,19 @@ struct PamRaster {
     int ntex = 0;
     Tex* texs = nullptr;
     std::vector<Tex> th;  // 호스트 쪽 텍스처 표(장치 버퍼 주소)
-    uint8_t *rgb = nullptr, *h_rgb = nullptr;
-    uint16_t *dmm = nullptr, *h_d = nullptr;
+    uint8_t *rgb = nullptr, *h_rgb[2] = {};
+    uint16_t *dmm = nullptr, *h_d[2] = {};
 
-    void enqueue() {
+    void enqueue(int b) {
         const int np = w * h;
-        cudaMemcpyAsync(dp, hp, sizeof(Params), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(dp, hp[b], sizeof(Params), cudaMemcpyHostToDevice, st);
         cudaMemsetAsync(key, 0xff, size_t(np) * 8, st);
         cudaMemsetAsync(nbig, 0, 4, st);
         k_setup<<<(n + 127) / 128, 128, 0, st>>>(dp, tris, n, w, h, recs, key, big, nbig);
         k_big<<<BIG_BLOCKS, 256, 0, st>>>(recs, big, nbig, w, h, key);
         k_resolve<<<(np + 255) / 256, 256, 0, st>>>(dp, recs, key, texs, w, h, rgb, dmm);
-        cudaMemcpyAsync(h_rgb, rgb, size_t(np) * 3, cudaMemcpyDeviceToHost, st);
-        cudaMemcpyAsync(h_d, dmm, size_t(np) * 2, cudaMemcpyDeviceToHost, st);
+        cudaMemcpyAsync(h_rgb[b], rgb, size_t(np) * 3, cudaMemcpyDeviceToHost, st);
+        cudaMemcpyAsync(h_d[b], dmm, size_t(np) * 2, cudaMemcpyDeviceToHost, st);
     }
 };
 
@@ -311,10 +346,13 @@ PamRaster* pam_raster_create(int w, int h, const void* tris, int n, int ntex) {
         delete r;
         return nullptr;
     }
-    cudaHostAlloc(&r->hp, sizeof(Params), cudaHostAllocDefault);
-    std::memset(r->hp, 0, sizeof(Params));
-    cudaHostAlloc(&r->h_rgb, size_t(w) * h * 3, cudaHostAllocDefault);
-    cudaHostAlloc(&r->h_d, size_t(w) * h * 2, cudaHostAllocDefault);
+    for (int b = 0; b < 2; ++b) {
+        cudaHostAlloc(&r->hp[b], sizeof(Params), cudaHostAllocDefault);
+        std::memset(r->hp[b], 0, sizeof(Params));
+        cudaHostAlloc(&r->h_rgb[b], size_t(w) * h * 3, cudaHostAllocDefault);
+        cudaHostAlloc(&r->h_d[b], size_t(w) * h * 2, cudaHostAllocDefault);
+        cudaEventCreateWithFlags(&r->ev[b], cudaEventDisableTiming);
+    }
     cudaMalloc(&r->dp, sizeof(Params));
     cudaMalloc(&r->tris, sizeof(Tri) * size_t(n));
     cudaMalloc(&r->recs, sizeof(Rec) * size_t(2 * n));
@@ -328,12 +366,14 @@ PamRaster* pam_raster_create(int w, int h, const void* tris, int n, int ntex) {
     cudaMemcpy(r->tris, tris, sizeof(Tri) * size_t(n), cudaMemcpyHostToDevice);
     cudaMemcpy(r->texs, r->th.data(), sizeof(Tex) * r->th.size(), cudaMemcpyHostToDevice);
     if (cudaGetLastError() != cudaSuccess) return nullptr;
-    cudaGraph_t g;
-    cudaStreamBeginCapture(r->st, cudaStreamCaptureModeThreadLocal);
-    r->enqueue();
-    cudaStreamEndCapture(r->st, &g);
-    if (cudaGraphInstantiate(&r->graph, g, 0) != cudaSuccess) return nullptr;
-    cudaGraphDestroy(g);
+    for (int b = 0; b < 2; ++b) {
+        cudaGraph_t g;
+        cudaStreamBeginCapture(r->st, cudaStreamCaptureModeThreadLocal);
+        r->enqueue(b);
+        cudaStreamEndCapture(r->st, &g);
+        if (cudaGraphInstantiate(&r->graph[b], g, 0) != cudaSuccess) return nullptr;
+        cudaGraphDestroy(g);
+    }
     return r;
 }
 
@@ -348,33 +388,47 @@ int pam_raster_tex(PamRaster* r, int i, int w, int h, const uint8_t* rgb) {
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
-// 프레임 인자: 카메라 r(9) p(3), 내부 값 (f, fy, cx, cy), 팔 자세 ns 개(12 씩) · 색(3 씩)
-int pam_raster_render(PamRaster* r, const double* cam_r, const double* cam_p, const double* k, int ns, const double* poses, const float* cols) {
-    Params* P = r->hp;
+// 칸 b 로 한 장을 올린다(기다리지 않음). 프레임 인자: 카메라 r(9) p(3), 내부 값 (f, fy, cx, cy), 팔 자세 ns 개(12 씩) · 색(3 씩)
+int pam_raster_submit(PamRaster* r, int b, const double* cam_r, const double* cam_p, const double* k, int ns, const double* poses, const float* cols) {
+    if (b < 0 || b > 1 || ns > MAXS) return -2;
+    // 그 칸의 앞 장이 아직 돌면 끝나길 기다린 뒤 인자를 덮는다
+    if (r->busy[b] && cudaEventSynchronize(r->ev[b]) != cudaSuccess) return -1;
+    Params* P = r->hp[b];
     std::memcpy(P->r, cam_r, 72);
     std::memcpy(P->p, cam_p, 24);
     P->f = k[0], P->fy = k[1], P->cx = k[2], P->cy = k[3];
-    if (ns > MAXS) return -2;
     std::memcpy(P->pose, poses, size_t(ns) * 96);
     std::memcpy(P->col, cols, size_t(ns) * 12);
-    if (cudaGraphLaunch(r->graph, r->st) != cudaSuccess) return -1;
-    return cudaStreamSynchronize(r->st) == cudaSuccess ? 0 : -1;
+    if (cudaGraphLaunch(r->graph[b], r->st) != cudaSuccess) return -1;
+    if (cudaEventRecord(r->ev[b], r->st) != cudaSuccess) return -1;
+    r->busy[b] = true;
+    return 0;
 }
 
-uint8_t* pam_raster_rgb(PamRaster* r) { return r->h_rgb; }
-uint16_t* pam_raster_depth(PamRaster* r) { return r->h_d; }
+// 칸 b 의 장이 끝나길 기다린다. 그 뒤 pam_raster_rgb / pam_raster_depth(b) 가 그 장
+int pam_raster_wait(PamRaster* r, int b) {
+    if (b < 0 || b > 1) return -2;
+    r->busy[b] = false;
+    return cudaEventSynchronize(r->ev[b]) == cudaSuccess ? 0 : -1;
+}
+
+uint8_t* pam_raster_rgb(PamRaster* r, int b) { return r->h_rgb[b]; }
+uint16_t* pam_raster_depth(PamRaster* r, int b) { return r->h_d[b]; }
 int pam_raster_tri_size() { return int(sizeof(Tri)); }
 
 void pam_raster_destroy(PamRaster* r) {
     if (!r) return;
     cudaStreamSynchronize(r->st);
-    if (r->graph) cudaGraphExecDestroy(r->graph);
+    for (int b = 0; b < 2; ++b) {
+        if (r->graph[b]) cudaGraphExecDestroy(r->graph[b]);
+        if (r->ev[b]) cudaEventDestroy(r->ev[b]);
+        cudaFreeHost(r->hp[b]);
+        cudaFreeHost(r->h_rgb[b]);
+        cudaFreeHost(r->h_d[b]);
+    }
     void* ds[] = {r->dp, r->tris, r->recs, r->key, r->big, r->nbig, r->texs, r->rgb, r->dmm};
     for (void* p : ds) cudaFree(p);
     for (const Tex& t : r->th) cudaFree(const_cast<uint8_t*>(t.p));
-    cudaFreeHost(r->hp);
-    cudaFreeHost(r->h_rgb);
-    cudaFreeHost(r->h_d);
     cudaStreamDestroy(r->st);
     delete r;
 }

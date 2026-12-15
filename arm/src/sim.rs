@@ -191,6 +191,9 @@ pub struct Renderer {
     pub h: usize,
     /// GPU 렌더러: (장면 열쇠, 팔 메쉬 이름 순서, 렌더러)
     gpu: Option<(usize, Vec<String>, gpu::Raster)>,
+    /// GPU 에 올려 두고 아직 안 받은 장의 호스트 칸(올린 차례), 다음에 쓸 칸
+    pending: std::collections::VecDeque<usize>,
+    slot: usize,
 }
 
 /// 그림 한 장: RGB8 과 깊이(mm, 0 = 없음)
@@ -230,7 +233,7 @@ impl Renderer {
             bounds.insert(name.clone(), [lo, hi]);
             meshes.insert(name, m);
         }
-        Ok(Renderer { meshes, bounds, w, h, gpu: None })
+        Ok(Renderer { meshes, bounds, w, h, gpu: None, pending: Default::default(), slot: 0 })
     }
 
     /// 장면 삼각형(책상 · 물체 · 팔)을 그리는 순서대로 GPU 에 올린다
@@ -264,12 +267,21 @@ impl Renderer {
     }
 
     pub fn render(&mut self, robot: &Robot, scene: &Scene, q: &[f64; 6]) -> Shot {
+        self.submit(robot, scene, q);
+        self.finish()
+    }
+
+    /// 한 장을 GPU 에 올린다(기다리지 않음). [`Renderer::finish`] 가 올린 차례대로 받는다. 한 번에 둘까지 올려 둘 수 있다
+    pub fn submit(&mut self, robot: &Robot, scene: &Scene, q: &[f64; 6]) {
+        assert!(self.pending.len() < 2, "받지 않은 장이 둘");
         let cam = robot.camera(q);
         let intr = robot.intrinsics(self.w, self.h);
         let arm = robot.visual_meshes(q);
         let key = scene as *const Scene as usize;
         let arm_names: Vec<&String> = arm.iter().map(|(n, _)| n).filter(|n| self.meshes.contains_key(*n)).collect();
         if self.gpu.as_ref().is_none_or(|(k, names, _)| *k != key || names.iter().ne(arm_names.iter().copied())) {
+            // 장면이 바뀌면 렌더러를 새로 만든다(받지 않은 장은 버린다)
+            self.pending.clear();
             self.gpu = None;
             self.upload(scene, &arm).expect("GPU 렌더러");
         }
@@ -284,10 +296,18 @@ impl Renderer {
             cols.push(if name.starts_with("sts3215") { [0.1, 0.1, 0.1] } else { [1.0, 0.82, 0.12] });
         }
         let cr = [cam.r[0][0], cam.r[0][1], cam.r[0][2], cam.r[1][0], cam.r[1][1], cam.r[1][2], cam.r[2][0], cam.r[2][1], cam.r[2][2]];
-        let (rgb, depth_mm) = r.render(&cr, &cam.p, &[intr.f, intr.fy, intr.cx, intr.cy], &poses, &cols).expect("GPU 렌더");
-        Shot { rgb, depth_mm }
+        r.submit(self.slot, &cr, &cam.p, &[intr.f, intr.fy, intr.cx, intr.cy], &poses, &cols).expect("GPU 렌더");
+        self.pending.push_back(self.slot);
+        self.slot ^= 1;
     }
 
+    /// 가장 먼저 올린 장을 기다려 받는다
+    pub fn finish(&mut self) -> Shot {
+        let b = self.pending.pop_front().expect("올린 장이 없음");
+        let (_, _, r) = self.gpu.as_mut().unwrap();
+        let (rgb, depth_mm) = r.wait(b).expect("GPU 렌더");
+        Shot { rgb, depth_mm }
+    }
 }
 
 /// 장면이 고른 훑기 경로

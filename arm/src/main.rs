@@ -238,6 +238,11 @@ fn main() {
             let _ = std::fs::remove_file(d.join("poses.txt"));
         }
         let mut ev = eval::DepthEval::default();
+        // 그릴 장은 every 장마다 하나. 다음 장을 미리 GPU 에 올려 두고 이 장을 저장 · 보내기와 겹친다
+        let every = a.every;
+        if let Some(q) = path.first() {
+            rd.submit(&robot, &scene, q);
+        }
         for (k, q) in path.iter().enumerate() {
             // 실시간처럼 보내기(뷰어에서 지도가 쌓이는 과정을 봄)
             if a.fps > 0.0 && k > 0 {
@@ -247,7 +252,10 @@ fn main() {
             if (seq - 1) % a.every as u64 != 0 {
                 continue;
             }
-            let shot = rd.render(&robot, &scene, q);
+            let shot = rd.finish();
+            if let Some(qn) = path.get(k + every) {
+                rd.submit(&robot, &scene, qn);
+            }
             if let Some(d) = &a.sim_save {
                 let _ = image::save_buffer(d.join(format!("f_{k:04}.png")), &shot.rgb, 640, 480, image::ExtendedColorType::Rgb8);
                 let dimg: Vec<u8> = shot.depth_mm.iter().flat_map(|v| v.to_le_bytes()).collect();
