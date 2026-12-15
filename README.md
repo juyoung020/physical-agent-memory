@@ -15,7 +15,7 @@ Everything can run against a simulated desk first; the same stream format comes 
 
 - **Pose from kinematics.** The base is fixed, so the camera pose is FK(joint angles) × the calibrated wrist camera (`kin/`, from the skillarm MJCF).
 - **Depth from one photo.** MoGe-2 ViT-B depth fitted to the desk plane known from FK, then corrected by plane-sweep stereo against earlier wrist photos. On photoreal renders: objects median error 8–9 mm, coverage 99.9 %.
-- **Object memory and viewer.** The [ondevice](https://github.com/juyoung020/ondevice-scene-memory) object memory (`pipeline/`): ObjectSAM segmentation, SigLIP2 names and text search, a 2 mm point map, a scene graph. The 3D viewer runs on port 8092.
+- **Object memory and viewer.** The [ondevice](https://github.com/juyoung020/ondevice-scene-memory) object memory (`pipeline/`): ObjectSAM segmentation, SigLIP2 names and text search, a 2 mm point map, a scene graph. The 3D viewer runs on port 8092 and draws the arm at each frame's joint angles.
 - **Simulated desk.** Google Scanned Objects on a desk, wrist-camera sweeps that keep the camera at least 6 cm from every object, and true depth for every frame.
 - **Scores against the truth.** Depth benchmark on photoreal renders, objects found, and map vs true surface (accuracy, completeness, F-score), shown on a card in the viewer.
 - **Agent commands.** `pam-arm objects` and `pam-arm plan pick` give JSON:

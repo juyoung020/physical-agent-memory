@@ -22,6 +22,13 @@ target/release/ondevice view <memory_dir> [--port 8080] [--bind 0.0.0.0] [--sear
 - 점 노드 파일은 `/api/files?p=a,b,…`(파일 여러 개를 한 응답에)로 12 노드씩 묶어 받는다. 풀기는 Web Worker.
 - `?metrics=1`: 2 초마다 그린 프레임 수 · 그리기 ms · 위치→화면 · 지도→화면 지연(p50 · p95) · 받기 · 적용 ms · 장면이 바뀌는 동안 프레임 사이 최대 간격 · 긴 작업(50 ms 넘음) 수와 최대 · JS 힙 · 서버의 MemAvailable 을 서버 로그(`viewer:` 줄)에, 판이 바뀔 때(`viewer event:` 줄) JS 힙 · MemAvailable 을 남긴다.
 
+## 팔(SO-101)
+
+- 모델은 `assets/robot/`(robot.json 링크 · 관절 트리 + 메쉬마다 GLB, 바이너리에 넣음). MJCF(`~/skillarm/models/so101/so101_task_robot.xml`, 손목 C270 고정대 포함)에서 `cargo run -p pam-kin --example viewer_assets` 로 만든다. `"mount": "fixed"` = 받침이 세계에 고정된 팔.
+- 관절값은 장면 스트림(MMF1) 머리 뒤에 붙어 온다: 머리 크기 칸 = 176 + 4 + 4 × 관절 수, 176 바이트 뒤 u32 관절 수 · f32 rad(`kin::JOINTS` 차례, 관절 영점 보정을 더한 값). 관절값이 없는 장면은 머리 176 바이트 그대로.
+- `ondevice` 는 받은 장면마다 pose.json 에 `arm` {q, R, pos}(받침 자세 = 받은 위치의 세계 → 지도 좌표, 관절값)을 싣는다. 페이지는 팔을 그 받침 자세에 놓고 관절을 그 값으로 돌린다: 그린 손목 카메라가 그 장면 카메라 자리에 온다.
+- 켜고 끄기: Show 의 "Robot".
+
 ## 실시간 층: 카메라 장면 그대로(`/lstream`)
 
 - 정적 지도 위에 지금 카메라가 보는 것을 영상처럼 겹친다. 파이프라인(`ondevice --serve`)은 받은 장면마다(분할 · 지도 일을 기다리지 않고) 컬러를 약 320 폭 JPEG(카메라 카드와 같은 바이트)으로, 깊이를 같은 크기로 줄여(칸 가운데 값) 행 차분 · 지그재그 · 바이트 면 · raw deflate 로 짜고, 카메라 자세(OpenCV 카메라 → 세계) · 보정값과 한 덩어리로 `livecam` 칸에 건다. 형식은 `src/livecam.rs` 머리말.
@@ -61,7 +68,7 @@ memmap 이 쓴 점 옥트리(`scene_points.octree`, 형식은 `docs/bridge.md` "
 - 그림: `docs/results/potree_before_*.png`(예전 네모 점) → `potree_after_*.png`, Potree 예제 `potree_reference.png`.
 
 ## 보이는 것 (설정 패널에서 켜는 것 포함)
-- 점유 지도, 로봇(원판 + 화살표), 물체 세그먼트 점구름(true/state colour), 이름표, 천장 숨김(기본), 구조물/gone 켜고 끄기.
+- 점유 지도, 로봇(원판 + 화살표; SO-101 팔은 아래 '팔'), 물체 세그먼트 점구름(true/state colour), 이름표, 천장 숨김(기본), 구조물/gone 켜고 끄기.
 - 씬그래프 층 → 방 → 물체("Show scene graph", 기본 꺼짐): 층 노드(빨강, 지금은 한 층 "F1", 방 층 위 1.2 m)가 방 노드(방마다 한 색, z 3.4 m, 이름표 "R<번호> · <방 이름> · <물체 수>")로, 방 노드가 `contains` 간선대로 지도 속 물체(상자 위 점, 상태 색)로 이어진다. 방이 없는 물체는 층에 회색 선으로. 물체마다 사진 · 번호 · 이름 알약(겹치면 위아래로 비킴)이 일반 이름표 대신 붙는다. 흰 선 = 방 사이 문, `on` · `near` 물체 관계는 "Doors · object relations". 방 이름은 파이프라인(`pipeline/src/rooms.rs`)이 방 안 물체 이름으로 붙인 것. Fit 은 층 노드까지 화면에 넣는다.
 - 물체 카드: 물체를 누르면(그래프 점 12 px 안 → 경계 상자 광선) 오른쪽 위에 사진 · 상태 · 크기 · 층 · 방 · 본 횟수(`n_obs`) · 마지막으로 본 시각과 "Go to object"(그 물체로 날아감). ✕ · Esc · 빈 곳 클릭으로 닫힘. 설정 패널의 Object 칸에는 같은 물체의 모든 값 + RGB · 깊이 조각.
 - 에이전트 궤적(바닥, 그래프와 따로 켜고 끔, "Agent trajectory").

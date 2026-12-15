@@ -5,7 +5,10 @@ use std::io::Write;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
+/// 고정 머리 바이트. 관절값이 있으면 그 뒤에 덧붙임(u32 개수 + f32 rad 마다), 머리 크기 칸이 전체 길이
 pub const HEADER_BYTES: usize = 176;
+/// 덧붙일 수 있는 관절값 수(팔 관절 5 + 집게)
+pub const MAX_JOINTS: usize = 8;
 /// 위치 놓침: 위치 칸은 의미 없음
 pub const LOST: u32 = 1;
 /// 이 장면에서 새 지도를 시작함
@@ -60,6 +63,8 @@ pub struct OutFrame {
     pub graph: Vec<GraphNode>,
     /// 리셋 블록(노드 0 개 MMG1, 예약 칸 1): 받는 쪽이 지도를 비우고 처음부터 다시 쌓는다
     pub reset: bool,
+    /// 이 장면을 찍을 때 팔 관절값(rad, kin::JOINTS 차례, 관절 영점 보정을 더한 값): 뷰어가 팔 모델을 이 자세로. 비면 머리 176 바이트 그대로
+    pub joints: Vec<f32>,
 }
 
 impl Default for OutFrame {
@@ -83,6 +88,7 @@ impl Default for OutFrame {
             anchor: 0,
             graph: vec![],
             reset: false,
+            joints: vec![],
         }
     }
 }
@@ -110,12 +116,14 @@ pub fn encode_graph(nodes: &[GraphNode], reset: bool) -> Vec<u8> {
     b
 }
 
-/// 머리 176 바이트
-pub fn encode_header(f: &OutFrame) -> [u8; HEADER_BYTES] {
-    let mut o = [0u8; HEADER_BYTES];
+/// 머리: 고정 176 바이트 + (관절값이 있으면) u32 개수 + f32 마다
+pub fn encode_header(f: &OutFrame) -> Vec<u8> {
+    let nj = f.joints.len().min(MAX_JOINTS);
+    let len = HEADER_BYTES + if nj > 0 { 4 + 4 * nj } else { 0 };
+    let mut o = vec![0u8; len];
     let mut put = |off: usize, b: &[u8]| o[off..off + b.len()].copy_from_slice(b);
     put(0, b"MMF1");
-    put(4, &(HEADER_BYTES as u32).to_le_bytes());
+    put(4, &(len as u32).to_le_bytes());
     put(8, &f.flags.to_le_bytes());
     put(12, &f.map_id.to_le_bytes());
     put(16, &f.seq.to_le_bytes());
@@ -131,7 +139,22 @@ pub fn encode_header(f: &OutFrame) -> [u8; HEADER_BYTES] {
     put(164, &f.height.to_le_bytes());
     put(168, &f.depth_per_m.to_le_bytes());
     put(172, &f.anchor.to_le_bytes());
+    if nj > 0 {
+        put(176, &(nj as u32).to_le_bytes());
+        for (i, q) in f.joints.iter().take(nj).enumerate() {
+            put(180 + 4 * i, &q.to_le_bytes());
+        }
+    }
     o
+}
+
+/// 머리 뒤 덧붙인 바이트(머리 크기 − 176) → 관절값
+pub fn decode_joints(ext: &[u8]) -> Vec<f32> {
+    if ext.len() < 4 {
+        return vec![];
+    }
+    let n = (u32::from_le_bytes(ext[0..4].try_into().unwrap()) as usize).min(MAX_JOINTS).min((ext.len() - 4) / 4);
+    (0..n).map(|i| f32::from_le_bytes(ext[4 + 4 * i..8 + 4 * i].try_into().unwrap())).collect()
 }
 
 struct Q {
@@ -284,7 +307,7 @@ fn run(sh: Arc<(Mutex<Q>, Condvar)>, mut file: std::fs::File) {
 #[cfg(test)]
 pub(crate) mod parse {
     pub enum Item {
-        Frame { head: [u8; 176], rgb_off: usize, depth_off: usize, w: usize, h: usize },
+        Frame { head: Vec<u8>, rgb_off: usize, depth_off: usize, w: usize, h: usize },
         Graph { nodes: Vec<super::GraphNode>, reset: bool },
     }
     pub fn items(b: &[u8]) -> Vec<Item> {
@@ -293,10 +316,11 @@ pub(crate) mod parse {
         while o < b.len() {
             match &b[o..o + 4] {
                 b"MMF1" => {
-                    assert_eq!(u32_at(o + 4), 176);
+                    let hl = u32_at(o + 4) as usize;
+                    assert!(hl >= 176);
                     let (w, h) = (u32_at(o + 160) as usize, u32_at(o + 164) as usize);
-                    out.push(Item::Frame { head: b[o..o + 176].try_into().unwrap(), rgb_off: o + 176, depth_off: o + 176 + w * h * 3, w, h });
-                    o += 176 + w * h * 5;
+                    out.push(Item::Frame { head: b[o..o + hl].to_vec(), rgb_off: o + hl, depth_off: o + hl + w * h * 3, w, h });
+                    o += hl + w * h * 5;
                 }
                 b"MMG1" => {
                     assert_eq!(u32_at(o + 4), 16);
@@ -342,6 +366,7 @@ mod tests {
         assert!(matches!(&it[1], Item::Graph { nodes, reset: false } if nodes[0].id == 7 && nodes[0].held == 1));
         let Item::Frame { head, rgb_off, depth_off, .. } = &it[2] else { panic!() };
         assert_eq!(head, &encode_header(&f));
+        assert_eq!(head.len(), HEADER_BYTES); // 관절값이 없으면 예전 머리와 같은 바이트
         assert_eq!(&b[*rgb_off..*rgb_off + 6], &[3, 2, 1, 6, 5, 4]); // BGR → RGB
         assert_eq!(&b[*depth_off..], &[10, 0, 20, 0]);
         let _ = std::fs::remove_file(p);
@@ -401,6 +426,7 @@ mod tests {
                         anchor: u32_at(172),
                         graph: vec![],
                         reset: false,
+                        joints: vec![],
                     });
                     nf += 1;
                 }
@@ -498,8 +524,14 @@ impl<R: std::io::Read> Reader<R> {
         let mut h = [0u8; HEADER_BYTES];
         h[0..4].copy_from_slice(FRAME_MAGIC);
         self.r.read_exact(&mut h[4..]).ok()?;
-        assert_eq!(u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize, HEADER_BYTES, "모르는 머리 크기");
+        let hl = u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize;
+        assert!((HEADER_BYTES..=HEADER_BYTES + 4 + 4 * MAX_JOINTS).contains(&hl), "모르는 머리 크기 {hl}");
         let mut f = decode_header(&h);
+        if hl > HEADER_BYTES {
+            let mut ext = vec![0u8; hl - HEADER_BYTES];
+            self.r.read_exact(&mut ext).ok()?;
+            f.joints = decode_joints(&ext);
+        }
         let n = f.width as usize * f.height as usize;
         f.color = vec![0u8; n * 3];
         // 깊이는 리틀 엔디언 u16 이라 받을 자리에 바로 읽는다
@@ -522,18 +554,23 @@ mod reader_tests {
     fn header_and_graph_round_trip() {
         let f = OutFrame { flags: 9, map_id: 2, seq: 77, t: 1.25, pose: std::array::from_fn(|i| i as f64 * 0.5), fx: 1.0, fy: 2.0, cx: 3.0, cy: 4.0,
                            depth_per_m: 5000.0, width: 2, height: 1, anchor: 6, ..Default::default() };
-        let g = decode_header(&encode_header(&f));
+        let g = decode_header(&encode_header(&f)[..HEADER_BYTES].try_into().unwrap());
         assert_eq!((g.flags, g.map_id, g.seq, g.t, g.pose, g.fx, g.cy, g.width, g.height, g.depth_per_m, g.anchor), (9, 2, 77, 1.25, f.pose, 1.0, 4.0, 2, 1, 5000.0, 6));
         let nodes = vec![GraphNode { id: 3, held: 1, t: std::array::from_fn(|i| i as f64) }];
         let mut bytes = encode_graph(&[], false);
         bytes.extend(encode_graph(&nodes, false));
         bytes.extend(encode_header(&f));
         bytes.extend([1u8, 2, 3, 4, 5, 6, 7, 0, 8, 0]);
+        let fj = OutFrame { joints: vec![0.5, -1.25, 0.0, 2.0, 0.1, 0.3], ..f.clone() };
+        bytes.extend(encode_header(&fj));
+        bytes.extend([1u8, 2, 3, 4, 5, 6, 7, 0, 8, 0]);
         bytes.extend(encode_graph(&[], true));
         let mut r = Reader::new(&bytes[..]);
         assert_eq!(r.recv().unwrap().graph, nodes);
         let fr = r.recv().unwrap();
-        assert_eq!((fr.color, (*fr.depth).clone()), (vec![1, 2, 3, 4, 5, 6], vec![7, 8]));
+        assert_eq!((fr.color, (*fr.depth).clone(), fr.joints.len()), (vec![1, 2, 3, 4, 5, 6], vec![7, 8], 0));
+        let fr = r.recv().unwrap();
+        assert_eq!((fr.color, fr.joints), (vec![1, 2, 3, 4, 5, 6], vec![0.5, -1.25, 0.0, 2.0, 0.1, 0.3]));
         assert!(r.recv().unwrap().reset);
         assert!(r.recv().is_none());
     }

@@ -321,7 +321,7 @@ A second sweep clears both (`pass` + re-sweep: 1,285 / 2,342 against master 3,60
 ## Reproduce
 
 Run from the repository root. `B` = folder with `pam-arm` and `ondevice`. The analysis scripts in the steps below were throwaway Python kept outside the repository.
-They parse MMF1 (header 176 bytes, RGB, u16 depth) and the chunk files (`u32 n`, `n × i16 xyz mm`, `n × rgb`, pose from `view.json scene_points.submap.list`).
+They parse MMF1 (header 176 bytes plus the joint angles when present, RGB, u16 depth) and the chunk files (`u32 n`, `n × i16 xyz mm`, `n × rgb`, pose from `view.json scene_points.submap.list`).
 
 1. **Baseline gate:** `ONDEVICE_MODELS=C:/ondevice/models BIN=$B arm/gate.sh`.
 2. **Ingestion:** `$B/pam-arm --sim arm/scenes/desk.txt --depth gt --out - | <reader>`.
