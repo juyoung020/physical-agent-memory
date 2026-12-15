@@ -374,7 +374,8 @@ pub fn ring(robot: &Robot, scene: &Scene, steps: usize) -> Vec<[f64; 6]> {
 
 /// 바라볼 책상 점들을 차례로 IK 로 풀고(앞 해를 씨앗으로, 후보 (높이, 물러섬) 가운데 ok 인 첫 해),
 /// 이웃 자세 사이를 steps 칸으로 고르게 잇는다(사이 자세도 ok 인 것만)
-fn join_views(robot: &Robot, q0: &[f64; 6], targets: &[V3], steps: usize, hb: &[(f64, f64)], ok: &dyn Fn(&[f64; 6]) -> bool) -> Vec<[f64; 6]> {
+fn join_views(robot: &Robot, q0: &[f64; 6], targets: &[V3], steps: usize, hb: &[(f64, f64)], ok: &(dyn Fn(&[f64; 6]) -> bool + Sync)) -> Vec<[f64; 6]> {
+    use rayon::prelude::*;
     let full = |j: &[f64; 5]| [j[0], j[1], j[2], j[3], j[4], q0[5]];
     let mut keys: Vec<[f64; 5]> = Vec::new();
     let mut seed = [q0[0], q0[1], q0[2], q0[3], q0[4]];
@@ -384,7 +385,9 @@ fn join_views(robot: &Robot, q0: &[f64; 6], targets: &[V3], steps: usize, hb: &[
         // 앞 해에서 못 풀면 시작 자세를 씨앗으로 다시
         let mut home = [q0[0], q0[1], q0[2], q0[3], q0[4]];
         home[0] = seed[0];
-        let sol = [seed, home].iter().find_map(|sd| hb.iter().find_map(|c| robot.view_ik_at(*t, sd, std::slice::from_ref(c)).filter(|s| s.pos_err_m < 0.01 && ok(&full(&s.joints)))));
+        // 후보(씨앗 × (높이, 물러섬))를 함께 풀고 차례상 첫 성공을 고른다(하나씩 풀던 것과 같은 해)
+        let cands: Vec<([f64; 5], (f64, f64))> = [seed, home].iter().flat_map(|sd| hb.iter().map(|c| (*sd, *c))).collect();
+        let sol = cands.par_iter().find_map_first(|(sd, c)| robot.view_ik_at(*t, sd, std::slice::from_ref(c)).filter(|s| s.pos_err_m < 0.01 && ok(&full(&s.joints))));
         if let Some(sol) = sol {
             seed = sol.joints;
             keys.push(sol.joints);

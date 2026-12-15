@@ -1152,6 +1152,7 @@ dependencies = [
  "pam-gpu",
  "pam-kin",
  "png",
+ "rayon",
  "serde_json",
  "slam",
 ]
