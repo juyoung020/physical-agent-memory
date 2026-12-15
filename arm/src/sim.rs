@@ -89,33 +89,38 @@ fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64) -> Re
     let objp = dir.join("meshes").join("model.obj");
     let txt = std::fs::read_to_string(&objp).map_err(|e| format!("{}: {e}", objp.display()))?;
     let (mut vs, mut vts) = (Vec::<V3>::new(), Vec::<[f32; 2]>::new());
-    let mut faces: Vec<Vec<(usize, Option<usize>)>> = vec![];
+    // 면은 읽으면서 부채꼴 삼각형 (꼭짓점, UV) 번호 셋으로 편다(면마다 Vec 을 만들지 않게)
+    let mut tri_ix: Vec<[(usize, Option<usize>); 3]> = vec![];
+    let mut corners: Vec<(usize, Option<usize>)> = vec![];
     let mut mtl: Option<PathBuf> = None;
     for l in txt.lines() {
         let mut it = l.split_whitespace();
         match it.next() {
             Some("v") => {
-                let p: Vec<f64> = it.take(3).filter_map(|x| x.parse().ok()).collect();
-                vs.push([p[0], p[1], p[2]]);
+                let mut p = it.take(3).filter_map(|x| x.parse::<f64>().ok());
+                let (a, b, c) = (p.next(), p.next(), p.next());
+                vs.push([a.unwrap(), b.unwrap(), c.unwrap()]);
             }
             Some("vt") => {
-                let p: Vec<f32> = it.take(2).filter_map(|x| x.parse().ok()).collect();
-                vts.push([p[0], *p.get(1).unwrap_or(&0.0)]);
+                let mut p = it.take(2).filter_map(|x| x.parse::<f32>().ok());
+                let (a, b) = (p.next(), p.next());
+                vts.push([a.unwrap(), b.unwrap_or(0.0)]);
             }
             Some("f") => {
                 let idx = |s: &str, n: usize| -> Option<usize> {
                     let i: i64 = s.parse().ok()?;
                     Some(if i < 0 { (n as i64 + i) as usize } else { i as usize - 1 })
                 };
-                let f = it
-                    .map(|c| {
-                        let mut p = c.split('/');
-                        let vi = idx(p.next().unwrap_or(""), vs.len()).unwrap_or(0);
-                        let ti = p.next().and_then(|t| idx(t, vts.len()));
-                        (vi, ti)
-                    })
-                    .collect();
-                faces.push(f);
+                corners.clear();
+                corners.extend(it.map(|c| {
+                    let mut p = c.split('/');
+                    let vi = idx(p.next().unwrap_or(""), vs.len()).unwrap_or(0);
+                    let ti = p.next().and_then(|t| idx(t, vts.len()));
+                    (vi, ti)
+                }));
+                for k in 1..corners.len().saturating_sub(1) {
+                    tri_ix.push([corners[0], corners[k], corners[k + 1]]);
+                }
             }
             Some("mtllib") => mtl = it.next().map(|m| objp.parent().unwrap().join(m)),
             _ => {}
@@ -144,14 +149,13 @@ fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64) -> Re
     }
     let off = [x - 0.5 * (lo[0] + hi[0]), y - 0.5 * (lo[1] + hi[1]), kin::DESK_Z - lo[2]];
     let wv = |i: usize| -> V3 { kin::add(rv[i], off) };
-    let mut tris = vec![];
-    for f in &faces {
-        for k in 1..f.len().saturating_sub(1) {
-            let ix = [f[0], f[k], f[k + 1]];
+    let tris: Vec<([V3; 3], [[f32; 2]; 3])> = tri_ix
+        .iter()
+        .map(|ix| {
             let uv = ix.map(|(_, t)| t.and_then(|t| vts.get(t).copied()).unwrap_or([0.0, 0.0]));
-            tris.push((ix.map(|(v, _)| wv(v)), uv));
-        }
-    }
+            (ix.map(|(v, _)| wv(v)), uv)
+        })
+        .collect();
     let center = [x, y, kin::DESK_Z + 0.5 * (hi[2] - lo[2])];
     let extent = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
     Ok(MeshObj { name: name.to_string(), center, extent, dir: dir.to_path_buf(), scale, yaw, off, tris, tex_path: texp, tex: std::sync::OnceLock::new() })
@@ -181,6 +185,8 @@ pub const DESK_RECT: [f64; 4] = [-0.6, 1.1, -1.0, 1.0];
 
 pub struct Renderer {
     meshes: HashMap<String, Vec<[[f32; 3]; 3]>>,
+    /// 메쉬마다 제 틀에서 꼭짓점을 모두 담는 상자(가장 작은, 가장 큰), 충돌 검사의 빠른 거르기용
+    bounds: HashMap<String, [V3; 2]>,
     pub w: usize,
     pub h: usize,
     /// GPU 렌더러: (장면 열쇠, 팔 메쉬 이름 순서, 렌더러)
@@ -198,15 +204,33 @@ impl Renderer {
     /// 로봇 MJCF 옆 `assets/` 의 STL 을 모두 읽는다
     pub fn new(robot_xml: &Path, w: usize, h: usize) -> Result<Renderer, String> {
         let dir = robot_xml.parent().unwrap_or(Path::new(".")).join("assets");
-        let mut meshes = HashMap::new();
+        let mut files = vec![];
         for e in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
             let p = e.map_err(|e| e.to_string())?.path();
             if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("stl")) == Some(true) {
-                let name = p.file_stem().unwrap().to_string_lossy().into_owned();
-                meshes.insert(name, load_stl(&p)?);
+                files.push(p);
             }
         }
-        Ok(Renderer { meshes, w, h, gpu: None })
+        // STL 은 파일마다 스레드 하나로 읽는다
+        let got: Vec<Result<Vec<[[f32; 3]; 3]>, String>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = files.iter().map(|p| sc.spawn(move || load_stl(p))).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("STL 읽기 실패".into()))).collect()
+        });
+        let (mut meshes, mut bounds) = (HashMap::new(), HashMap::new());
+        for (p, m) in files.iter().zip(got) {
+            let m = m?;
+            let name = p.file_stem().unwrap().to_string_lossy().into_owned();
+            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for v in m.iter().flatten() {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(v[k] as f64);
+                    hi[k] = hi[k].max(v[k] as f64);
+                }
+            }
+            bounds.insert(name.clone(), [lo, hi]);
+            meshes.insert(name, m);
+        }
+        Ok(Renderer { meshes, bounds, w, h, gpu: None })
     }
 
     /// 장면 삼각형(책상 · 물체 · 팔)을 그리는 순서대로 GPU 에 올린다
@@ -411,5 +435,17 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    /// 팔 메쉬마다 (메쉬 이름, 세계 자세, 삼각형, 제 틀 상자). arm_points 와 같은 순서 — 충돌 검사가 메쉬째 거른 뒤 점을 직접 돈다
+    pub fn arm_parts<'a>(&'a self, robot: &Robot, q: &[f64; 6]) -> Vec<(&'a str, Pose, &'a [[[f32; 3]; 3]], [V3; 2])> {
+        robot
+            .visual_meshes(q)
+            .into_iter()
+            .filter_map(|(name, pose)| {
+                let (k, tris) = self.meshes.get_key_value(&name)?;
+                Some((k.as_str(), pose, tris.as_slice(), self.bounds[k]))
+            })
+            .collect()
     }
 }

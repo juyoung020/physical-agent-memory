@@ -68,9 +68,10 @@ fn ply_points(b: &[u8]) -> Vec<V3> {
         .collect()
 }
 
+/// 정렬했을 때 f 자리 값. 통째 정렬 대신 그 자리만 고른다(같은 값)
 fn pct(v: &mut [f64], f: f64) -> f64 {
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    v[((v.len() - 1) as f64 * f).round() as usize]
+    let k = ((v.len() - 1) as f64 * f).round() as usize;
+    *v.select_nth_unstable_by(k, |a, b| a.partial_cmp(b).unwrap()).1
 }
 
 /// 기억 폴더의 물체들(사라진 것 빼고). floor_z = ondevice `--floor-z`
@@ -404,19 +405,31 @@ pub struct PickOpt<'a> {
 
 /// 위에서 집기 계획(JSON). status: ok · not_found · too_wide · unreachable · collision
 pub fn plan_pick(o: &PickOpt) -> Result<Value, String> {
-    let robot = kin::load(o.robot)?;
-    let rd = Renderer::new(o.robot, 4, 4)?;
+    // 읽기를 겹친다: 물체 출처 · --scene 장면 · 팔 메쉬는 스레드로, 그동안 본 스레드는 로봇을 읽고 집게 최대 벌림을 잰다.
+    // 오류는 차례대로 본다(로봇 → 메쉬 → 출처 → not_found → 장면)
+    let (robot, rd, src, scene_arg, open) = std::thread::scope(|sc| {
+        let h_src = sc.spawn(|| source(o.mem, o.floor_z));
+        let h_scene = o.scene.map(|p| sc.spawn(move || sim::load_scene(p)));
+        let h_rd = sc.spawn(|| Renderer::new(o.robot, 4, 4));
+        let robot = kin::load(o.robot);
+        let rd = h_rd.join().unwrap();
+        let open = match (&robot, &rd) {
+            (Ok(robot), Ok(rd)) => max_open(&Gripper::new(rd, robot)),
+            _ => 0.0,
+        };
+        (robot, rd, h_src.join().unwrap(), h_scene.map(|h| h.join().unwrap()), open)
+    });
+    let (robot, rd) = (robot?, rd?);
     let g = Gripper::new(&rd, &robot);
-    let (objs, src_scene) = source(o.mem, o.floor_z)?;
+    let (objs, src_scene) = src?;
     let Some(t) = objs.iter().find(|x| x.id == o.id) else {
         return Ok(json!({"status": "not_found", "id": o.id, "ids": objs.iter().map(|x| x.id).collect::<Vec<_>>()}));
     };
     // 출처가 장면이면 그 장면이 곧 진짜(--scene 없이도 진짜 물체 검사)
-    let scene = match o.scene {
-        Some(p) => Some(sim::load_scene(p)?),
+    let scene = match scene_arg {
+        Some(s) => Some(s?),
         None => src_scene,
     };
-    let open = max_open(&g);
     let obj = json!({"id": t.id, "name": t.name, "center_mm": [r1(t.c[0] * 1000.0), r1(t.c[1] * 1000.0)],
         "width_mm": r1(t.wid * 1000.0), "height_mm": r1((t.top - kin::DESK_Z) * 1000.0)});
     if t.wid + GRIP_CLEAR > open {
@@ -543,43 +556,93 @@ fn check_path(robot: &Robot, rd: &Renderer, wps: &[(&str, [f64; 6])], objs: &[Ob
         })
         .collect();
     let trig: Vec<(f64, f64)> = objs.iter().map(|o| o.yaw.sin_cos()).collect();
-    // 한 걸음에서 닿은 점: (메쉬, 닿은 것, 점)
-    let one = |&(k, _, qs): &(usize, usize, [f64; 6])| -> Vec<(String, String, V3)> {
+    // 빠른 거르기: 장애물마다 세계 축 상자(점이 닿을 수 있는 곳을 다 담게 조금 키움). 메쉬 상자와 겹치지 않으면 그 메쉬 점은 볼 것 없다
+    const SLACK: f64 = 1e-6;
+    let mem_box: Vec<[V3; 2]> = objs
+        .iter()
+        .zip(&trig)
+        .map(|(o, &(s, c))| {
+            let (a, b) = (o.len / 2.0 + MARGIN, o.wid / 2.0 + MARGIN);
+            let (hx, hy) = (c.abs() * a + s.abs() * b + SLACK, s.abs() * a + c.abs() * b + SLACK);
+            [[o.c[0] - hx, o.c[1] - hy, kin::DESK_Z - MARGIN - SLACK], [o.c[0] + hx, o.c[1] + hy, o.top + MARGIN + SLACK]]
+        })
+        .collect();
+    let scene_box: Vec<[V3; 2]> = scene.map_or(vec![], |sc| {
+        sc.objs.iter().map(|m| [std::array::from_fn(|a| m.center[a] - 0.5 * m.extent[a] - SLACK), std::array::from_fn(|a| m.center[a] + 0.5 * m.extent[a] + SLACK)]).collect()
+    });
+    let overlap = |a: &[V3; 2], b: &[V3; 2]| (0..3).all(|k| a[0][k] <= b[1][k] && b[0][k] <= a[1][k]);
+    // 닿은 것 번호: 0 = 책상, 1 + i = 기억 물체 i, 1 + objs.len() + i = 장면 물체 i
+    let n_mem = objs.len() as u32;
+    // 한 걸음에서 닿은 점: (메쉬, 닿은 것 번호, 점)
+    let one = |&(k, _, qs): &(usize, usize, [f64; 6])| -> Vec<(&str, u32, V3)> {
         let near_target = k > open_k;
         let mut out = vec![];
-        rd.arm_points(robot, &qs, 3, None, |mesh, p| {
+        let (mut mc, mut scc) = (vec![], vec![]);
+        for (mesh, pose, tris, [lo, hi]) in rd.arm_parts(robot, &qs) {
+            // 메쉬 세계 상자: 제 틀 상자 가운데를 옮기고, 반너비는 |R| 로
+            let cl: V3 = std::array::from_fn(|j| 0.5 * (lo[j] + hi[j]));
+            let hl: V3 = std::array::from_fn(|j| 0.5 * (hi[j] - lo[j]));
+            let cw = kin::add(pose.p, kin::mv(&pose.r, cl));
+            let hw: V3 = std::array::from_fn(|i| (0..3).map(|j| pose.r[i][j].abs() * hl[j]).sum::<f64>() + SLACK);
+            let wb = [kin::sub(cw, hw), kin::add(cw, hw)];
+            let desk_ok = wb[0][2] < kin::DESK_Z + 0.002 + SLACK && !mesh.starts_with("base");
+            mc.clear();
+            mc.extend((0..objs.len()).filter(|&i| overlap(&wb, &mem_box[i])));
+            scc.clear();
+            scc.extend((0..scene_box.len()).filter(|&i| overlap(&wb, &scene_box[i])));
+            if !desk_ok && mc.is_empty() && scc.is_empty() {
+                continue;
+            }
             let jaw = mesh == JAW_MOVING || mesh == JAW_FIXED;
-            let mut with = None;
-            if p[2] < kin::DESK_Z + 0.002 && !mesh.starts_with("base") {
-                with = Some("desk".to_string());
-            }
-            for (x, &(sn, cs)) in objs.iter().zip(&trig) {
-                let me = x.id == target;
-                if me && jaw && near_target {
-                    continue;
-                }
-                if x.inside_sc(&p, if me { 0.0 } else { MARGIN }, sn, cs) {
-                    with = Some(format!("memory:O{}:{}", x.id, x.name));
-                }
-            }
-            if let Some(sc) = scene {
-                for (i, m) in sc.objs.iter().enumerate() {
-                    if Some(i) == truth_t && jaw && near_target {
-                        continue;
+            for t in tris.iter().step_by(3) {
+                for v in t {
+                    let p = kin::add(pose.p, kin::mv(&pose.r, [v[0] as f64, v[1] as f64, v[2] as f64]));
+                    let mut with = None;
+                    if desk_ok && p[2] < kin::DESK_Z + 0.002 {
+                        with = Some(0);
                     }
-                    if (0..3).all(|a| (p[a] - m.center[a]).abs() < 0.5 * m.extent[a]) {
-                        with = Some(format!("scene:{}", m.name));
+                    for &i in &mc {
+                        let x = &objs[i];
+                        let me = x.id == target;
+                        if me && jaw && near_target {
+                            continue;
+                        }
+                        let (sn, cs) = trig[i];
+                        if x.inside_sc(&p, if me { 0.0 } else { MARGIN }, sn, cs) {
+                            with = Some(1 + i as u32);
+                        }
+                    }
+                    if let Some(sc) = scene {
+                        for &i in &scc {
+                            if Some(i) == truth_t && jaw && near_target {
+                                continue;
+                            }
+                            let m = &sc.objs[i];
+                            if (0..3).all(|a| (p[a] - m.center[a]).abs() < 0.5 * m.extent[a]) {
+                                with = Some(1 + n_mem + i as u32);
+                            }
+                        }
+                    }
+                    if let Some(w) = with {
+                        out.push((mesh, w, p));
                     }
                 }
             }
-            if let Some(w) = with {
-                out.push((mesh.to_string(), w, p));
-            }
-        });
+        }
         out
     };
+    let label = |w: u32| -> String {
+        if w == 0 {
+            "desk".to_string()
+        } else if w <= n_mem {
+            let x = &objs[w as usize - 1];
+            format!("memory:O{}:{}", x.id, x.name)
+        } else {
+            format!("scene:{}", scene.unwrap().objs[(w - 1 - n_mem) as usize].name)
+        }
+    };
     let nt = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len().max(1));
-    let mut per: Vec<Vec<(String, String, V3)>> = vec![vec![]; jobs.len()];
+    let mut per: Vec<Vec<(&str, u32, V3)>> = vec![vec![]; jobs.len()];
     let (jr, one) = (&jobs, &one);
     std::thread::scope(|sc| {
         let hs: Vec<_> = (0..nt).map(|t| sc.spawn(move || (t..jr.len()).step_by(nt).map(|j| (j, one(&jr[j]))).collect::<Vec<_>>())).collect();
@@ -589,19 +652,27 @@ fn check_path(robot: &Robot, rd: &Renderer, wps: &[(&str, [f64; 6])], objs: &[Ob
             }
         }
     });
-    // (구간, 메쉬, 닿은 것) → (점 수, 첫 걸음, 첫 점)
-    let mut hits: std::collections::BTreeMap<(usize, String, String), (usize, usize, V3)> = Default::default();
+    // (구간, 메쉬, 닿은 것 번호) → (점 수, 첫 걸음, 첫 점, 첫 차례). 이름이 같은 번호(같은 이름 물체)는 글자 열쇠에서 합친다
+    let mut by_code: std::collections::HashMap<(usize, &str, u32), (usize, usize, V3, usize)> = Default::default();
     let mut n_hits = 0usize;
     for ((k, s, _), v) in jobs.iter().zip(per) {
         for (mesh, w, p) in v {
+            by_code.entry((*k, mesh, w)).or_insert((0, *s, p, n_hits)).0 += 1;
             n_hits += 1;
-            hits.entry((*k, mesh, w)).or_insert((0, *s, p)).0 += 1;
+        }
+    }
+    let mut hits: std::collections::BTreeMap<(usize, &str, String), (usize, usize, V3, usize)> = Default::default();
+    for ((k, mesh, w), (n, s, p, seq)) in by_code {
+        let e = hits.entry((k, mesh, label(w))).or_insert((0, s, p, seq));
+        e.0 += n;
+        if seq < e.3 {
+            (e.1, e.2, e.3) = (s, p, seq);
         }
     }
     let steps = jobs.len();
     let list = hits
         .iter()
-        .map(|((k, mesh, w), (n, s, p))| json!({"segment": format!("{}->{}", wps[k - 1].0, wps[*k].0), "mesh": mesh, "with": w, "points": n, "first_step": s, "first_at_mm": mm3(*p)}))
+        .map(|((k, mesh, w), (n, s, p, _))| json!({"segment": format!("{}->{}", wps[k - 1].0, wps[*k].0), "mesh": mesh, "with": w, "points": n, "first_step": s, "first_at_mm": mm3(*p)}))
         .collect();
     (n_hits, list, steps)
 }
