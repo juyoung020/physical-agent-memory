@@ -214,27 +214,36 @@ __global__ void k_setup(const Params* __restrict__ PP, const Tri* __restrict__ t
     }
 }
 
-// 큰 삼각형의 타일: 블록 하나가 32 × 32 타일 하나, 스레드가 화소를 나눈다. 밖은 f32 로 먼저 거른다
+// 큰 삼각형의 타일: 워프 하나가 32 × 32 타일 하나(블록 안 워프들이 서로 다른 타일을 맡아 준비 지연을 서로 가린다).
+// 밖은 f32 로 먼저 거른다
+constexpr int BIG_WARPS = 8;
 __global__ void k_big(const Rec* __restrict__ recs, const int4* big, const int* nbig, int W, int H, unsigned long long* key) {
     const int n = min(*nbig, CAP);
-    __shared__ Rec r;
-    __shared__ EdgeF ef[3];
-    __shared__ int bx1, by1;
-    for (int b = blockIdx.x; b < n; b += gridDim.x) {
+    __shared__ Rec rs[BIG_WARPS];
+    __shared__ EdgeF efs[BIG_WARPS][3];
+    __shared__ int bxy[BIG_WARPS][2];
+    const int lane = threadIdx.x % 32, wi = threadIdx.x / 32;
+    Rec& r = rs[wi];
+    for (int b = blockIdx.x * BIG_WARPS + wi; b < n; b += gridDim.x * BIG_WARPS) {
         const int4 it = big[b];
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            r = recs[it.x];
+        __syncwarp();
+        // 삼각형 기록을 워프가 함께 옮긴다
+        const int* src = reinterpret_cast<const int*>(recs + it.x);
+        int* dst = reinterpret_cast<int*>(&r);
+        for (int k = lane; k < int(sizeof(Rec) / 4); k += 32) dst[k] = src[k];
+        __syncwarp();
+        if (lane == 0) {
             int x0, x1, y0, y1;
             bbox(r, W, H, x0, x1, y0, y1);
-            bx1 = x1, by1 = y1;
+            bxy[wi][0] = x1, bxy[wi][1] = y1;
+        } else if (lane < 4) {
+            edge_f(r, lane - 1, it.y, it.z, efs[wi][lane - 1]);
         }
-        __syncthreads();
-        if (threadIdx.x < 3) edge_f(r, threadIdx.x, it.y, it.z, ef[threadIdx.x]);
-        __syncthreads();
-        for (int i = threadIdx.x; i < TILE * TILE; i += blockDim.x) {
+        __syncwarp();
+        const int bx1 = bxy[wi][0], by1 = bxy[wi][1];
+        for (int i = lane; i < TILE * TILE; i += 32) {
             const int dx = i % TILE, dy = i / TILE, x = it.y + dx, y = it.z + dy;
-            if (x < bx1 && y < by1 && !out_f(ef, dx, dy)) raster_px(r, x, y, it.x, W, key);
+            if (x < bx1 && y < by1 && !out_f(efs[wi], dx, dy)) raster_px(r, x, y, it.x, W, key);
         }
     }
 }
@@ -326,7 +335,7 @@ struct PamRaster {
         cudaMemsetAsync(key, 0xff, size_t(np) * 8, st);
         cudaMemsetAsync(nbig, 0, 4, st);
         k_setup<<<(n + 127) / 128, 128, 0, st>>>(dp, tris, n, w, h, recs, key, big, nbig);
-        k_big<<<BIG_BLOCKS, 256, 0, st>>>(recs, big, nbig, w, h, key);
+        k_big<<<BIG_BLOCKS, 32 * BIG_WARPS, 0, st>>>(recs, big, nbig, w, h, key);
         k_resolve<<<(np + 255) / 256, 256, 0, st>>>(dp, recs, key, texs, w, h, rgb, dmm);
         cudaMemcpyAsync(h_rgb[b], rgb, size_t(np) * 3, cudaMemcpyDeviceToHost, st);
         cudaMemcpyAsync(h_d[b], dmm, size_t(np) * 2, cudaMemcpyDeviceToHost, st);
