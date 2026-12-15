@@ -1,7 +1,7 @@
 //! ObjectSAM 분할(클래스 없는 물체 1 클래스, YOLO 형 머리), end-to-end 출력: [1,300,38] = x1 y1 x2 y2 점수 클래스(늘 0) + 계수 32, 원형 [1,32,160,160].
 //! 이름은 분할이 아니라 SigLIP2 사진 벡터(embed.rs)가 붙인다.
 //! 실행기 두 개가 같은 전처리(레터박스 RGB, 회색 114)·후처리(상자 안 화소만 계수·원형 내적)를 쓴다.
-//!   - PC: ONNX Runtime (feature "onnx", 기본 models/ObjectSAM-416_640.onnx, 입력 f32 NCHW /255)
+//!   - PC: ONNX 모델 파일(feature "onnx", 기본 models/ObjectSAM-416_640.onnx)을 직접 짠 CUDA(gpu::seg, 머리 출력 + 원형)로, 모르는 연산이 있는 모델은 ONNX Runtime(입력 f32 NCHW /255)으로
 //!   - Pi5 + DX-M1: DXRT C API (feature "dxrt", 기본 ~/models/objectsam-416_640.dxnn, NPU 만 도는 머리 출력, 입력 u8 NHWC)
 
 
@@ -444,7 +444,7 @@ pub trait Segmenter: Send {
     }
 }
 
-// ------------------------------------------------------------------ PC: ONNX Runtime
+// ------------------------------------------------------------------ PC: 직접 짠 CUDA(gpu::seg) 또는 ONNX Runtime
 /// ONNX Runtime 세션: 프로세스에 하나인 환경(`common::ort`, 뷰어 글 검색과 같은 것)에서 만든다
 #[cfg(feature = "onnx")]
 fn session(path: &str) -> ort::session::Session {
@@ -459,25 +459,69 @@ fn session(path: &str) -> ort::session::Session {
     b.commit_from_file(path).unwrap_or_else(|e| panic!("onnx model {path}: {e}"))
 }
 
-/// ONNX 실행 결과: 검출 [300, 6 + pc] 와 원형 [pc, ph, pw] 를 이어 붙인 버퍼
+/// 실행 스레드 안의 추론: 레터박스한 u8 NHWC 한 장 → raw(버퍼 · 배치)
 #[cfg(feature = "onnx")]
-struct OnnxOut {
-    id: i32,
-    buf: Vec<f32>,
-    det: usize,
-    p: (usize, usize, usize),
+trait Engine: Send {
+    fn run(&mut self, nhwc: &[u8], raw: &mut SegRaw);
+}
+
+/// ONNX Runtime: 입력 f32 NCHW, 출력 end-to-end 검출 [300, 6 + pc] + 원형
+#[cfg(feature = "onnx")]
+struct OrtEngine {
+    sess: ort::session::Session,
+    f: Vec<f32>,
 }
 #[cfg(feature = "onnx")]
-type Pools = std::sync::Arc<std::sync::Mutex<(Vec<Vec<f32>>, Vec<Vec<f32>>)>>;
+impl Engine for OrtEngine {
+    fn run(&mut self, nhwc: &[u8], raw: &mut SegRaw) {
+        nchw_f32(nhwc, SEG_S, &mut self.f);
+        common::prof::copy(common::prof::C::SegNchw, self.f.len() * 4);
+        let t = ort::value::TensorRef::from_array_view(([1usize, 3, SEG_S, SEG_S], &self.f[..])).unwrap();
+        let out = self.sess.run(ort::inputs![t]).expect("onnx run");
+        let (_, det) = out[0].try_extract_tensor::<f32>().unwrap();
+        let (ps, proto) = out[1].try_extract_tensor::<f32>().unwrap();
+        raw.buf.clear();
+        raw.buf.extend_from_slice(det);
+        raw.buf.extend_from_slice(proto);
+        common::prof::copy(common::prof::C::SegOnnxOut, (det.len() + proto.len()) * 4);
+        raw.det = (0, det.len());
+        raw.proto = (det.len(), proto.len());
+        (raw.pc, raw.ph, raw.pw) = (ps[1] as usize, ps[2] as usize, ps[3] as usize);
+        raw.heads = None;
+    }
+}
 
-/// PC: 세션을 맡은 실행 스레드 하나에 올리고(NPU 의 비동기 실행과 같은 길) 결과는 올린 순서대로 받는다.
-/// 입력(f32 NCHW)·출력 버퍼는 돌려쓴다
+/// 직접 짠 CUDA(gpu::seg): 출력은 NPU 머리 출력 모델과 같은 배치(머리 9 개 + 원형), 상위 고르기는 seg_post 가
+#[cfg(all(feature = "onnx", target_arch = "x86_64"))]
+struct CudaEngine(gpu::seg::Seg);
+#[cfg(all(feature = "onnx", target_arch = "x86_64"))]
+impl Engine for CudaEngine {
+    fn run(&mut self, nhwc: &[u8], raw: &mut SegRaw) {
+        let g = &mut self.0;
+        let (heads, nc, proto, p) = (g.heads, g.nc, g.proto, (g.pc, g.ph, g.pw));
+        let out = g.run(nhwc).unwrap_or_else(|e| panic!("{e}"));
+        raw.buf.clear();
+        raw.buf.extend_from_slice(out);
+        common::prof::copy(common::prof::C::SegOnnxOut, out.len() * 4);
+        raw.det = (0, 0);
+        raw.proto = proto;
+        (raw.pc, raw.ph, raw.pw) = p;
+        raw.heads = Some(heads);
+        raw.nc = nc;
+    }
+}
+
+#[cfg(feature = "onnx")]
+type Pools = std::sync::Arc<std::sync::Mutex<(Vec<Vec<u8>>, Vec<SegRaw>)>>;
+
+/// PC 분할 실행기(ONNX 모델 파일): 그래프를 직접 짠 CUDA 로 돌리고(gpu::seg), 모르는 연산이 있는 모델이면 ONNX Runtime 으로.
+/// 추론은 실행 스레드 하나에 올리고(NPU 의 비동기 실행과 같은 길) 결과는 올린 순서대로 받는다. 입력 · 출력 버퍼는 돌려쓴다
 #[cfg(feature = "onnx")]
 pub struct OnnxSeg {
-    tx: Option<std::sync::mpsc::Sender<(i32, u64, Vec<f32>)>>,
+    tx: Option<std::sync::mpsc::Sender<(i32, u64, Vec<u8>)>>,
     notify: std::sync::Arc<std::sync::OnceLock<Notify>>,
-    rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<OnnxOut>>>,
-    /// 입력 f32 버퍼 줄, 출력 버퍼 줄
+    rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<(i32, SegRaw)>>>,
+    /// 입력 u8 버퍼 줄, 출력 줄
     pool: Pools,
     th: Option<std::thread::JoinHandle<()>>,
     next: i32,
@@ -487,9 +531,12 @@ pub struct OnnxSeg {
 impl OnnxSeg {
     pub fn new(env: &ort::environment::Environment, path: &str) -> OnnxSeg {
         let _ = env;
-        let mut sess = session(path);
-        let (tx, rx_in) = std::sync::mpsc::channel::<(i32, u64, Vec<f32>)>();
-        let (tx_out, rx) = std::sync::mpsc::channel::<OnnxOut>();
+        let mut eng: Box<dyn Engine> = match Self::cuda(path) {
+            Some(e) => e,
+            None => Box::new(OrtEngine { sess: session(path), f: vec![] }),
+        };
+        let (tx, rx_in) = std::sync::mpsc::channel::<(i32, u64, Vec<u8>)>();
+        let (tx_out, rx) = std::sync::mpsc::channel::<(i32, SegRaw)>();
         let pool: Pools = Default::default();
         let pool_w = pool.clone();
         let notify: std::sync::Arc<std::sync::OnceLock<Notify>> = Default::default();
@@ -498,19 +545,10 @@ impl OnnxSeg {
             crate::out::thread_role(crate::out::Role::Infer);
             common::prof::track_thread();
             for (id, tag, f) in rx_in {
-                let t = ort::value::TensorRef::from_array_view(([1usize, 3, SEG_S, SEG_S], &f[..])).unwrap();
-                let out = sess.run(ort::inputs![t]).expect("onnx run");
-                let (_, det) = out[0].try_extract_tensor::<f32>().unwrap();
-                let (ps, proto) = out[1].try_extract_tensor::<f32>().unwrap();
-                let mut buf = pool_w.lock().unwrap().1.pop().unwrap_or_default();
-                buf.clear();
-                buf.extend_from_slice(det);
-                buf.extend_from_slice(proto);
-                common::prof::copy(common::prof::C::SegOnnxOut, (det.len() + proto.len()) * 4);
-                let o = OnnxOut { id, buf, det: det.len(), p: (ps[1] as usize, ps[2] as usize, ps[3] as usize) };
-                drop(out);
+                let mut raw = pool_w.lock().unwrap().1.pop().unwrap_or_default();
+                eng.run(&f, &mut raw);
                 pool_w.lock().unwrap().0.push(f);
-                if tx_out.send(o).is_err() {
+                if tx_out.send((id, raw)).is_err() {
                     break;
                 }
                 if let Some(n) = notify_w.get() {
@@ -520,18 +558,28 @@ impl OnnxSeg {
         }).unwrap();
         OnnxSeg { tx: Some(tx), notify, rx: std::sync::Arc::new(std::sync::Mutex::new(rx)), pool, th: Some(th), next: 0, scratch: Default::default() }
     }
+
+    /// 직접 짠 CUDA 실행기(x86_64 PC). 그래프에 모르는 연산이 있거나 GPU 가 없으면 None
+    #[allow(unused_variables)]
+    fn cuda(path: &str) -> Option<Box<dyn Engine>> {
+        #[cfg(target_arch = "x86_64")]
+        match gpu::seg::Seg::open(path, SEG_S) {
+            Ok(g) => {
+                common::info!("seg: {path} 를 직접 짠 CUDA 로(클래스 {} 개)", g.nc);
+                return Some(Box::new(CudaEngine(g)));
+            }
+            Err(e) => common::info!("seg: {e} → ONNX Runtime 으로"),
+        }
+        None
+    }
 }
-/// 올린 순서대로 결과 하나를 받아 raw 에(버퍼를 바꿔 끼움: 복사 없음, 옛 버퍼는 줄로)
+/// 올린 순서대로 결과 하나를 받아 raw 로(바꿔 끼움: 복사 없음, 옛 것은 줄로)
 #[cfg(feature = "onnx")]
-fn onnx_take(rx: &std::sync::Mutex<std::sync::mpsc::Receiver<OnnxOut>>, pool: &Pools, id: i32, raw: &mut SegRaw) {
-    let o = rx.lock().unwrap().recv().expect("분할 실행 스레드");
-    assert_eq!(o.id, id, "분할 결과 순서");
-    let old = std::mem::replace(&mut raw.buf, o.buf);
-    pool.lock().unwrap().1.push(old);
-    raw.det = (0, o.det);
-    raw.proto = (o.det, raw.buf.len() - o.det);
-    (raw.pc, raw.ph, raw.pw) = o.p;
-    raw.heads = None;
+fn onnx_take(rx: &std::sync::Mutex<std::sync::mpsc::Receiver<(i32, SegRaw)>>, pool: &Pools, id: i32, raw: &mut SegRaw) {
+    let (got, mut o) = rx.lock().unwrap().recv().expect("분할 실행 스레드");
+    assert_eq!(got, id, "분할 결과 순서");
+    std::mem::swap(raw, &mut o);
+    pool.lock().unwrap().1.push(o);
 }
 #[cfg(feature = "onnx")]
 impl Segmenter for OnnxSeg {
@@ -545,8 +593,8 @@ impl Segmenter for OnnxSeg {
     /// 실행 스레드가 끝나면 notify(표)
     fn submit(&mut self, inp: &SegIn, _raw: &mut SegRaw, tag: u64) -> Option<i32> {
         let mut f = self.pool.lock().unwrap().0.pop().unwrap_or_default();
-        nchw_f32(&inp.u8, SEG_S, &mut f);
-        common::prof::copy(common::prof::C::SegNchw, f.len() * 4);
+        f.clear();
+        f.extend_from_slice(&inp.u8);
         let id = self.next;
         self.next = self.next.wrapping_add(1);
         self.tx.as_ref().unwrap().send((id, tag, f)).expect("분할 실행 스레드");

@@ -161,7 +161,7 @@ Pages: `http://<pc>:8092/?desk&view=3d` and `:8093`. `?desk` scales the viewer t
 
 Models in `ondevice`:
 
-- **ObjectSAM** (`ObjectSAM-416_640.onnx`): segmentation on every frame.
+- **ObjectSAM** (`ObjectSAM-416_640.onnx`): segmentation on every frame, on PAM's own CUDA kernels (`docs/gpu.md`).
 - **SigLIP2** (`siglip2-base-patch32-256`): the vision model for object vectors and names (`vocab/indoor.voc`), and the text model for `/api/search` (`"semantic": true`).
 
 ## Checking the memory
