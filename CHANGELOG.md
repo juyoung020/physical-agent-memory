@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- Physics world C ABI (`pamphys/sim.h`): step one MJCF scene (arm, desk, scanned objects as free convex meshes) on the CPU, bit-identical to MuJoCo; a static library `pamcpu` for linking from Rust.
+- The physics engine builds on Windows (MSVC + CUDA) with the official MuJoCo 4.0.1 release.
 - `pam-arm objects` and `pam-arm plan pick`: JSON object lists and collision-checked pick plans from a scan memory or a sim scene, with wrist-camera shots per waypoint, for agents such as Claude Code.
 - Claude Code project skill `pam-sim` for the sim-first loop.
 - Desk simulation without the real arm: `pam-arm --sim` renders the wrist camera over 10 scanned objects with ground-truth depth (`docs/sim.md`).
@@ -99,6 +101,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **Breaking:** ObjectSAM segmentation, the SigLIP2 viewer text encoder, Depth Anything V2 depth and the ONNX Runtime dependency; `--seg`, `--conf` and `pam depthcmp` are gone and `--ep` / `--threads` are ignored.
 
 ### Fixed
+- Physics tools (`pp_plan_bench`, `pp_push_test`, `pp_plan_scene`, `pp_plan_repro`) find the model under the home folder on any machine.
 - `pam-arm` builds on Linux again: MSVC host flags are passed to nvcc only on Windows, and ONNX Runtime is loaded at run time there (the prebuilt static library needs glibc 2.38).
 - Desk-plane depth scaling no longer locks onto the top of a box when little desk is in view.
 - A moved object is no longer brought back by a look-alike at its old place (same spot, colour and size); it returns only when DINOv3 appearance and name also match.

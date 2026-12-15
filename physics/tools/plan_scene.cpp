@@ -8,13 +8,15 @@
 #include <string>
 #include <vector>
 #include "pamphys/plan.h"
+#include "default_model.h"
 
 struct Obj { std::string name; double pos[3], half[3], yaw; };
 struct Target { std::string name; std::vector<pp_candidate> cand; };
 
 int main(int argc, char** argv) {
   std::string path = argc > 1 ? argv[1] : "tests/pam_desk/scene.txt";
-  const char* xml = argc > 2 ? argv[2] : "/home/juyoung/skillarm/models/so101/real_desk.xml";
+  std::string dxml = pp_default_xml();
+  const char* xml = argc > 2 ? argv[2] : dxml.c_str();
   const double dz = 0.0;  // 좌표는 그대로, 책상 높이를 계획기에 준다 (pp_planner_set_desk_z)
   std::ifstream f(path);
   std::string line;

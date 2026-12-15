@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include "pamphys/plan.h"
+#include "default_model.h"
 
 using clk = std::chrono::steady_clock;
 
@@ -59,7 +60,7 @@ static void scene(pp_planner* p, int nobj, unsigned seed) {
 int main(int argc, char** argv) {
   std::vector<int> nobjs;
   int reps = 300;
-  std::string xml = "/home/juyoung/skillarm/models/so101/real_desk.xml";
+  std::string xml = pp_default_xml();
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     if (a.rfind("r=", 0) == 0) reps = atoi(argv[i] + 2);
