@@ -326,6 +326,7 @@ fn brief_frame(path: &str, depth: &str, oriented: bool) -> slam::Frame {
         depth_raw: draw,
         depth_per_m: 5000.0,
         cam: slam::Camera { fx: K.fx, fy: K.fy, cx: K.cx, cy: K.cy, width: w as u32, height: h as u32, local: slam::io::optical_rotation(), oriented },
+        track: None,
     }
 }
 
