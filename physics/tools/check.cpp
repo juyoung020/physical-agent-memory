@@ -3,8 +3,10 @@
 // 시나리오 명령(한 줄에 하나): qpos i v | qvel i v | ctrl i v | step n | forward | dump | dumpevery n
 //   dump: 그 시점의 배열을 비교해 찍는다. dumpevery n: 이후 step 중 n 단계마다 qpos/qvel 오차를 csv 에 적는다.
 // GPU 는 nworld 개 세계에 같은 상태를 넣고 0 번 세계를 비교한다 (나머지는 0 번과 비트 단위로 같아야 한다).
+// 환경변수: PP_DUMP=파일 (dump 마다 모든 세계의 배열을 원본 바이트로 저장, 비트 비교용), PP_VARY=1 (세계마다 ctrl 을 조금씩 다르게)
 #include <mujoco/mujoco.h>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -116,8 +118,32 @@ int main(int argc, char** argv) {
   if (csv) fprintf(csv, "step,cpu_qpos_rel,cpu_qvel_rel,gpu_qpos_rel,gpu_qvel_rel\n");
   int every = 0, nstep = 0, ndump = 0;
   double worst_cpu = 0, worst_gpu = 0;
+  // PP_VARY: 세계마다 ctrl 을 조금씩 다르게 (세계별 배치 검사용, 0 번 세계는 그대로)
+  bool vary = getenv("PP_VARY") != nullptr;
+  // PP_DUMP=파일: dump 마다 모든 세계의 모든 배열을 원본 바이트(double)로 덧붙인다
+  FILE* raw = getenv("PP_DUMP") ? fopen(getenv("PP_DUMP"), "wb") : nullptr;
   auto push_gpu = [&]() {
-    for (int w = 0; w < nworld; w++) gpu.set_state(w, cpu.qpos(), cpu.qvel(), cpu.ctrl());
+    for (int w = 0; w < nworld; w++) {
+      std::vector<double> c(cpu.ctrl(), cpu.ctrl() + m->nu);
+      if (vary && w > 0)
+        for (int i = 0; i < m->nu; i++) c[i] += 0.002 * ((w * 7 + i * 3) % 11 - 5);
+      gpu.set_state(w, cpu.qpos(), cpu.qvel(), c.data());
+    }
+  };
+  auto dump_raw = [&]() {
+    if (!raw) return;
+    auto names = pp::d64::field_names();
+    names.push_back("time");
+    for (int w = 0; w < nworld; w++) {
+      auto cn = gpu.counts(w);
+      fwrite(cn.data(), sizeof(int), cn.size(), raw);
+      for (auto& n : names) {
+        auto v = gpu.get(w, n);
+        int k = (int)v.size();
+        fwrite(&k, sizeof k, 1, raw);
+        fwrite(v.data(), sizeof(double), v.size(), raw);
+      }
+    }
   };
   auto drift = [&]() {
     auto mq = mjfield(m, d, "qpos"), mv = mjfield(m, d, "qvel");
@@ -179,8 +205,10 @@ int main(int argc, char** argv) {
       }
       // 세계끼리 같은가
       auto q0 = gpu.get(0, "qpos");
-      for (int w = 1; w < nworld; w++)
-        if (gpu.get(w, "qpos") != q0) printf("  !! 세계 %d 가 0 번과 다름\n", w);
+      if (!vary)
+        for (int w = 1; w < nworld; w++)
+          if (gpu.get(w, "qpos") != q0) printf("  !! 세계 %d 가 0 번과 다름\n", w);
+      dump_raw();
     } else {
       fprintf(stderr, "명령 %s\n", c.c_str());
       return 1;
@@ -188,6 +216,7 @@ int main(int argc, char** argv) {
   }
   printf("최대 상대오차 qpos/qvel: cpu %.3e  gpu %.3e\n", worst_cpu, worst_gpu);
   if (csv) fclose(csv);
+  if (raw) fclose(raw);
   mj_deleteData(d);
   mj_deleteModel(m);
   return 0;
