@@ -15,7 +15,7 @@ Claude Code 같은 에이전트는 JSON 으로 묻고, 물체 목록과 충돌 �
 
 - **기구학으로 자세.** 받침이 고정이라 카메라 자세 = FK(관절값) × 보정된 손목 카메라입니다(`kin/`, skillarm MJCF).
 - **사진 한 장에서 깊이.** MoGe-2 ViT-B 깊이를 FK 로 아는 책상 평면에 맞춘 뒤, 앞 손목 사진들과의 평면 쓸기 스테레오로 고칩니다. 사실 렌더에서 물체 중앙 오차는 8–9 mm, 깊이가 채워진 비율은 99.9 %입니다.
-- **물체 기억과 뷰어.** [ondevice](https://github.com/juyoung020/ondevice-scene-memory) 물체 기억(`pipeline/`)을 씁니다. 구성은 아래와 같고, 3D 뷰어는 8092 포트입니다.
+- **물체 기억과 뷰어.** [ondevice](https://github.com/juyoung020/ondevice-scene-memory) 물체 기억(`pipeline/`)을 씁니다. 구성은 아래와 같고, 3D 뷰어는 8092 포트입니다. 뷰어는 팔도 장면마다 그때 관절값 자세로 그립니다.
   - ObjectSAM 분할
   - SigLIP2 이름 · 글 검색
   - 2 mm 점 지도

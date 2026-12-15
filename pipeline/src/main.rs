@@ -2023,7 +2023,12 @@ fn early_pose(pp: &Path, sf: &stream::StreamFrame) -> Option<(M3, [f64; 3])> {
         *last = now.clone();
     }
     let (cam, pose) = now.as_ref().or(last.as_ref())?;
-    out::write_direct(pp, out::json_bytes(&json!({"t": sf.t, "cam": cam, "pose": pose, "ok": ok, "held": held, "wall": wall_ms(), "rate": {"cam": rc, "seg": rs}})));
+    let mut j = json!({"t": sf.t, "cam": cam, "pose": pose, "ok": ok, "held": held, "wall": wall_ms(), "rate": {"cam": rc, "seg": rs}});
+    // 팔 카메라 입력(관절값이 실려 옴): 팔 받침 자세(받침 틀 = 받은 위치의 세계)와 관절값 — 뷰어가 팔 모델을 이 장면 자세로 그림
+    if !sf.joints.is_empty() {
+        j["arm"] = json!({"q": sf.joints, "R": fix, "pos": [0.0, 0.0, -z0v]});
+    }
+    out::write_direct(pp, out::json_bytes(&j));
     rp
 }
 

@@ -120,6 +120,11 @@ fn opencv_pose(c: &kin::Pose) -> [f64; 12] {
     ]
 }
 
+/// 스트림에 싣는 관절값: 관절 영점 보정을 더한 각(뷰어 팔 모델이 보정 없이 이 값으로 그리면 카메라 FK 와 같은 자세)
+fn stream_joints(robot: &kin::Robot, q: &[f64; 6]) -> Vec<f32> {
+    (0..6).map(|i| (q[i] + robot.joint_offset[i]) as f32).collect()
+}
+
 /// 장면 하나를 OutFrame 으로: 사진 풀기 · FK 자세 · 내부 파라미터 · 깊이(mm, u16)
 fn frame(robot: &kin::Robot, grip: Option<&grip::Grip>, dp: &mut depth::Provider, seq: u64, t: f64, jpg: &[u8], name: &str, q: &[f64; 6]) -> Result<OutFrame, String> {
     let img = image::load_from_memory(jpg).map_err(|e| format!("{name}: {e}"))?.to_rgb8();
@@ -146,6 +151,7 @@ fn frame(robot: &kin::Robot, grip: Option<&grip::Grip>, dp: &mut depth::Provider
         color_is_rgb: true,
         // FK 자세는 중력(받침 z 위)에 맞춰져 있다: 받는 쪽은 수평 합의 없이 그대로 쓴다
         flags: slam::stream::GRAVITY,
+        joints: stream_joints(robot, q),
         ..Default::default()
     };
     if let Some(mm) = d {
@@ -313,6 +319,7 @@ fn main() {
                 color: shot.rgb,
                 color_is_rgb: true,
                 flags: slam::stream::GRAVITY,
+                joints: stream_joints(&robot, q),
                 ..Default::default()
             };
             if let (Some(g), Some(mm)) = (&grip, d.as_mut()) {

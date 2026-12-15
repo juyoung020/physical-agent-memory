@@ -858,7 +858,31 @@ impl SelfMask {
 fn rpy(r: &M3) -> [f64; 3] {
     // URDF rpy: R = Rz(yaw) Ry(pitch) Rx(roll)
     let p = (-r[2][0]).clamp(-1.0, 1.0).asin();
+    if r[2][0].abs() > 1.0 - 1e-9 {
+        // 숙임 ±90°(짐벌 잠김): 돌림 · 방향이 한 축으로 겹침 → 방향 0, R = Ry(p) Rx(r) 에서 돌림(뷰어 팔의 팔꿈치 아래가 어긋났다)
+        return [(-r[1][2]).atan2(r[1][1]), p, 0.0];
+    }
     [r[2][1].atan2(r[2][2]), p, r[1][0].atan2(r[0][0])]
+}
+
+#[cfg(test)]
+mod rpy_tests {
+    use super::*;
+    /// rpy → 행렬이 원래 행렬로 돌아옴(짐벌 잠김 포함: SO-101 upper_arm 의 쿼터니언 0.5 −0.5 −0.5 −0.5)
+    #[test]
+    fn rpy_round_trip() {
+        let back = |e: [f64; 3]| mm(&axis_angle([0.0, 0.0, 1.0], e[2]), &mm(&axis_angle([0.0, 1.0, 0.0], e[1]), &axis_angle([1.0, 0.0, 0.0], e[0])));
+        for q in [[0.5, -0.5, -0.5, -0.5], [0.707107, 0.0, 0.707107, 0.0], [0.9, 0.1, -0.3, 0.2], [0.0172091, -0.0172091, 0.706897, 0.706897]] {
+            let n = q.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let m = quat_mat(q.map(|x| x / n));
+            let b = back(rpy(&m));
+            for i in 0..3 {
+                for j in 0..3 {
+                    assert!((m[i][j] - b[i][j]).abs() < 1e-5, "{q:?}: {m:?} vs {b:?}");
+                }
+            }
+        }
+    }
 }
 
 /// 삼각형들 → GLB(위치 + 면 법선, 재질 색 하나). `grid` m 칸으로 꼭짓점을 모아 작은 삼각형을 줄인다
@@ -917,7 +941,8 @@ fn glb(tris: &[[V3; 3]], grid: f64, color: [f32; 3]) -> Vec<u8> {
 }
 
 impl Robot {
-    /// sgview 뷰어가 읽는 로봇 모델(robot.json: 링크 · 관절 트리, 메쉬마다 GLB)을 out 폴더에 쓴다. 관절 이름은 MJCF 그대로
+    /// sgview 뷰어가 읽는 로봇 모델(robot.json: 링크 · 관절 트리, 메쉬마다 GLB)을 out 폴더에 쓴다. 관절 이름은 MJCF 그대로.
+    /// "mount": "fixed" = 받침이 세계에 고정된 팔(뷰어는 장면마다 받은 받침 자세 · 관절값으로 그림)
     pub fn export_viewer_assets(&self, meshdir: &Path, out: &Path) -> Result<usize, String> {
         std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
         let mut links = vec![];
@@ -955,7 +980,7 @@ impl Robot {
         }
         let order: Vec<String> = JOINTS.iter().map(|j| format!("\"{j}\"")).collect();
         let json = format!(
-            r#"{{"root":"{}","links":[{}],"joints":[{}],"movable":[{}],"joint_order":[{}],"home":{{}}}}"#,
+            r#"{{"root":"{}","mount":"fixed","links":[{}],"joints":[{}],"movable":[{}],"joint_order":[{}],"home":{{}}}}"#,
             self.bodies[0].name,
             links.join(","),
             joints.join(","),

@@ -307,7 +307,9 @@ scene.add(new THREE.AmbientLight(0xffffff, 0.5));
 const sun = new THREE.DirectionalLight(0xffffff, 0.45); sun.position.set(0.4, -0.6, 1); scene.add(sun);   // lit materials (robot model); point/line materials are unlit
 
 const gMap = new THREE.Group(), gObjs = new THREE.Group(), gGraph = new THREE.Group(), gWalls = new THREE.Group(), gRobot = new THREE.Group();
-scene.add(gMap, gObjs, gGraph, gWalls, gRobot);
+// fixed-base arm: its own group under gRobot (the "Robot" toggle), placed at the streamed base pose; hidden until the first arm pose
+const armGrp = new THREE.Group(); armGrp.matrixAutoUpdate = false; armGrp.visible = false;
+scene.add(gMap, gObjs, gGraph, gWalls, gRobot); gRobot.add(armGrp);
 const gScene = new THREE.Group(); scene.add(gScene);   // 3D map chunks: kept across object redraws, new chunks are appended
 
 // ---------------- EDL (eye-dome lighting) ----------------
@@ -2275,7 +2277,7 @@ function onFilePose(j) {
   if (j.wall) poseWall = j.wall;   // ?metrics=1: 손카메라 위치 → 화면 시간(같은 보드 시계)
   if (j.wall && j.t > 1e9) poseCam = (j.ts || j.t) * 1000;   // ?metrics=1: 센서 시각 → 화면(장면 위치는 카메라가 찍은 시각, 장면 사이 위치는 IMU 표본을 읽은 시각, 같은 보드 시계)
   if (j.cam && j.cam.pos && j.cam.pos[2] > camTop) { camTop = j.cam.pos[2]; invalidate(); }
-  if (!latestPose || j.t > latestPose.t || j.t < latestPose.t - 5) { latestPose = j; hhLost = j.ok === false ? (j.held ? "held" : "lost") : ""; view.cam = j.cam; view.pose = j.pose; drawRobot(); invalidate(); }
+  if (!latestPose || j.t > latestPose.t || j.t < latestPose.t - 5) { latestPose = j; hhLost = j.ok === false ? (j.held ? "held" : "lost") : ""; view.cam = j.cam; view.pose = j.pose; if (j.arm) placeArm(j.arm); drawRobot(); invalidate(); }
 }
 function startFileEvents() {
   let up = false;
@@ -2500,9 +2502,10 @@ setInterval(() => {
 }, 2000);
 
 
-// ---------------- robot model (URDF → GLB, see src/robot/tools/build_viewer_assets.py) ----------------
-// robot.json = link/joint tree, GLB = simplified meshes. The model sits at the streamed base pose; joint values come from the `joints`
-// stream through robot.json "joint_order" (empty until a robot publishes its own vector) or window.setJoints({name: rad}).
+// ---------------- robot model (MJCF → GLB: `cargo run -p pam-kin --example viewer_assets`) ----------------
+// robot.json = link/joint tree, GLB = simplified meshes, "mount": "fixed" = an arm whose base stays put. Each camera pose from the
+// pipeline carries `arm` {q, R, pos}: the base pose in the map and the joint values of that frame (robot.json "joint_order"), so the
+// arm is drawn where its wrist camera took the picture. window.setJoints({name: rad}) moves joints by hand.
 let robotModel = null;                 // { root, joints: {name: {motion, axis, type}} }
 const lights = [new THREE.HemisphereLight(0xffffff, 0x8890a8, 0.95), new THREE.DirectionalLight(0xffffff, 0.75)];
 lights[1].position.set(-3, -4, 8); scene.add(...lights);   // only the model's standard materials use them; the map and nodes are unlit
@@ -2530,13 +2533,25 @@ async function loadRobotModel() {
     jg.add(motion); motion.add(groups[j.child]); groups[j.parent].add(jg);
     if (j.type !== "fixed") joints[j.name] = { motion, axis:new THREE.Vector3(...j.axis).normalize(), type:j.type };
   }
-  robotModel = { root:groups[spec.root], eeGroup:groups["omx_end_effector_link"] || null, joints, order:spec.joint_order || [], home:spec.home || {}, limits:Object.fromEntries(spec.joints.filter(j => j.limit).map(j => [j.name, j.limit])) };
+  robotModel = { root:groups[spec.root], eeGroup:groups["omx_end_effector_link"] || null, joints, order:spec.joint_order || [], home:spec.home || {}, mount:spec.mount || "", limits:Object.fromEntries(spec.joints.filter(j => j.limit).map(j => [j.name, j.limit])) };
   styleRobot(robotModel.root);
   setupEE();
   setJoints(robotModel.home);
   buildJointPanel();
-  if (robotGrp) attachRobotModel();
+  if (robotModel.mount === "fixed") { if (armLast) placeArm(armLast); }
+  else if (robotGrp) attachRobotModel();
   invalidate();
+}
+let armLast = null;
+function placeArm(a) {
+  armLast = a;
+  if (!robotModel || robotModel.mount !== "fixed" || !a.q || !a.R) return;
+  if (robotModel.root.parent !== armGrp) { armGrp.add(robotModel.root); robotEdges(); }
+  const R = a.R, p = a.pos || [0, 0, 0];
+  armGrp.matrix.set(R[0][0], R[0][1], R[0][2], p[0], R[1][0], R[1][1], R[1][2], p[1], R[2][0], R[2][1], R[2][2], p[2], 0, 0, 0, 1);
+  armGrp.matrixWorldNeedsUpdate = true; armGrp.visible = true;
+  const vals = {}; robotModel.order.forEach((n, i) => { if (i < a.q.length) vals[n] = a.q[i]; });
+  setJoints(vals);
 }
 // The LIMO shell is white, like the map floor: tint it light blue-grey and draw dark edges so the silhouette reads on a white map.
 // The edges are found once the robot is shown, one mesh per idle slot (all at once they held the main thread ~0.5 s at start-up).
@@ -2666,7 +2681,7 @@ $("c_follow").onchange = () => {
 $("j_clear").onclick = clearEE;
 
 function attachRobotModel() {
-  if (!robotModel || !robotGrp || isHandheld()) return;
+  if (!robotModel || !robotGrp || isHandheld() || robotModel.mount === "fixed") return;
   robotGrp.remove(...robotGrp.children.filter(c => c.userData.fallback));   // the box/cone stand-in goes away
   if (!robotModel.root.parent) robotGrp.add(robotModel.root);
   robotModel.root.scale.setScalar(opt("n_rscale"));
@@ -2837,8 +2852,8 @@ function stepHandheld(dt) {
   return true;
 }
 function buildRobot() {
-  if (robotModel && robotModel.root.parent) robotModel.root.parent.remove(robotModel.root);   // keep the loaded model alive across rebuilds
-  disposeGroup(gRobot);
+  if (robotModel && robotModel.root.parent && robotModel.root.parent !== armGrp) robotModel.root.parent.remove(robotModel.root);   // keep the loaded model alive across rebuilds
+  gRobot.remove(armGrp); disposeGroup(gRobot); gRobot.add(armGrp);
   if (isHandheld()) { robotGrp = buildHandheld(); gRobot.add(robotGrp); gRobot.visible = opt("c_robot"); return; }
   const body = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.22, 0.1), new THREE.MeshBasicMaterial({ color:0x2a2a30 }));
   body.position.set(0, 0, 0.07);
@@ -3097,7 +3112,7 @@ function lcamStart(on) {
 setInterval(() => { if (lcam.mesh && lcam.mesh.visible && Date.now() - lcam.last > 5000) { lcam.mesh.visible = false; invalidate(); } }, 1000);
 $("c_live").addEventListener("change", () => lcamStart(opt("c_live")));
 lcamStart(opt("c_live"));
-const SHOW = [["Live camera", "c_live"], ["3D map", "c_scene"], ["Objects", "c_cls"], ["Walls", "c_walls"], ["2D map", "c_map"], ["Rooms", "g_rooms"], ["Labels", "c_labels"], ["Scene graph", "g_on"], ["Hide ceilings", "c_ceil", true]];
+const SHOW = [["Live camera", "c_live"], ["Robot", "c_robot"], ["3D map", "c_scene"], ["Objects", "c_cls"], ["Walls", "c_walls"], ["2D map", "c_map"], ["Rooms", "g_rooms"], ["Labels", "c_labels"], ["Scene graph", "g_on"], ["Hide ceilings", "c_ceil", true]];
 function syncShow() { for (const l of $("show").querySelectorAll("label")) l.lastChild.classList.toggle("on", $(l.dataset.id).checked !== (l.dataset.inv === "1")); }
 $("show").innerHTML = '<div class="hd">Show</div>' + SHOW.map(([t, id, inv]) => `<label data-id="${id}" data-inv="${inv ? 1 : 0}">${t}<span class="sw"></span></label>`).join("");
 for (const l of $("show").querySelectorAll("label")) l.onclick = e => { e.preventDefault(); const c = $(l.dataset.id); c.checked = !c.checked; c.dispatchEvent(new Event("change")); syncShow(); invalidate(); };

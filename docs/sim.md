@@ -1,6 +1,6 @@
 # Simulation
 
-Desk scene for testing the memory without the real arm. `pam-arm --sim` renders the wrist camera along a sweep and sends the same scene stream (MMF1) as the real arm, so `ondevice` (object memory and viewer) runs unchanged.
+Desk scene for testing the memory without the real arm. `pam-arm --sim` renders the wrist camera along a sweep and sends the same scene stream (MMF1) as the real arm, so `ondevice` (object memory and viewer) runs unchanged. Each frame header carries the frame's joint angles (calibrated zero offsets added), and the viewer draws the arm at them.
 
 ## Scene
 
