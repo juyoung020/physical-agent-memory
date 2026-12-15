@@ -42,11 +42,16 @@ __host__ __device__ __noinline__ inline double pcos_d(double x) {
 #endif
 }
 #else
-__attribute__((noinline)) inline double psin_d(double x) {
+#ifdef _MSC_VER
+#define PP_NOINLINE __declspec(noinline)
+#else
+#define PP_NOINLINE __attribute__((noinline))
+#endif
+PP_NOINLINE inline double psin_d(double x) {
   volatile double v = x;
   return std::sin(v);
 }
-__attribute__((noinline)) inline double pcos_d(double x) {
+PP_NOINLINE inline double pcos_d(double x) {
   volatile double v = x;
   return std::cos(v);
 }
