@@ -89,33 +89,38 @@ fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64) -> Re
     let objp = dir.join("meshes").join("model.obj");
     let txt = std::fs::read_to_string(&objp).map_err(|e| format!("{}: {e}", objp.display()))?;
     let (mut vs, mut vts) = (Vec::<V3>::new(), Vec::<[f32; 2]>::new());
-    let mut faces: Vec<Vec<(usize, Option<usize>)>> = vec![];
+    // 면은 읽으면서 부채꼴 삼각형 (꼭짓점, UV) 번호 셋으로 편다(면마다 Vec 을 만들지 않게)
+    let mut tri_ix: Vec<[(usize, Option<usize>); 3]> = vec![];
+    let mut corners: Vec<(usize, Option<usize>)> = vec![];
     let mut mtl: Option<PathBuf> = None;
     for l in txt.lines() {
         let mut it = l.split_whitespace();
         match it.next() {
             Some("v") => {
-                let p: Vec<f64> = it.take(3).filter_map(|x| x.parse().ok()).collect();
-                vs.push([p[0], p[1], p[2]]);
+                let mut p = it.take(3).filter_map(|x| x.parse::<f64>().ok());
+                let (a, b, c) = (p.next(), p.next(), p.next());
+                vs.push([a.unwrap(), b.unwrap(), c.unwrap()]);
             }
             Some("vt") => {
-                let p: Vec<f32> = it.take(2).filter_map(|x| x.parse().ok()).collect();
-                vts.push([p[0], *p.get(1).unwrap_or(&0.0)]);
+                let mut p = it.take(2).filter_map(|x| x.parse::<f32>().ok());
+                let (a, b) = (p.next(), p.next());
+                vts.push([a.unwrap(), b.unwrap_or(0.0)]);
             }
             Some("f") => {
                 let idx = |s: &str, n: usize| -> Option<usize> {
                     let i: i64 = s.parse().ok()?;
                     Some(if i < 0 { (n as i64 + i) as usize } else { i as usize - 1 })
                 };
-                let f = it
-                    .map(|c| {
-                        let mut p = c.split('/');
-                        let vi = idx(p.next().unwrap_or(""), vs.len()).unwrap_or(0);
-                        let ti = p.next().and_then(|t| idx(t, vts.len()));
-                        (vi, ti)
-                    })
-                    .collect();
-                faces.push(f);
+                corners.clear();
+                corners.extend(it.map(|c| {
+                    let mut p = c.split('/');
+                    let vi = idx(p.next().unwrap_or(""), vs.len()).unwrap_or(0);
+                    let ti = p.next().and_then(|t| idx(t, vts.len()));
+                    (vi, ti)
+                }));
+                for k in 1..corners.len().saturating_sub(1) {
+                    tri_ix.push([corners[0], corners[k], corners[k + 1]]);
+                }
             }
             Some("mtllib") => mtl = it.next().map(|m| objp.parent().unwrap().join(m)),
             _ => {}
@@ -144,14 +149,13 @@ fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64) -> Re
     }
     let off = [x - 0.5 * (lo[0] + hi[0]), y - 0.5 * (lo[1] + hi[1]), kin::DESK_Z - lo[2]];
     let wv = |i: usize| -> V3 { kin::add(rv[i], off) };
-    let mut tris = vec![];
-    for f in &faces {
-        for k in 1..f.len().saturating_sub(1) {
-            let ix = [f[0], f[k], f[k + 1]];
+    let tris: Vec<([V3; 3], [[f32; 2]; 3])> = tri_ix
+        .iter()
+        .map(|ix| {
             let uv = ix.map(|(_, t)| t.and_then(|t| vts.get(t).copied()).unwrap_or([0.0, 0.0]));
-            tris.push((ix.map(|(v, _)| wv(v)), uv));
-        }
-    }
+            (ix.map(|(v, _)| wv(v)), uv)
+        })
+        .collect();
     let center = [x, y, kin::DESK_Z + 0.5 * (hi[2] - lo[2])];
     let extent = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
     Ok(MeshObj { name: name.to_string(), center, extent, dir: dir.to_path_buf(), scale, yaw, off, tris, tex_path: texp, tex: std::sync::OnceLock::new() })

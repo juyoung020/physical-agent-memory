@@ -68,9 +68,10 @@ fn ply_points(b: &[u8]) -> Vec<V3> {
         .collect()
 }
 
+/// 정렬했을 때 f 자리 값. 통째 정렬 대신 그 자리만 고른다(같은 값)
 fn pct(v: &mut [f64], f: f64) -> f64 {
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    v[((v.len() - 1) as f64 * f).round() as usize]
+    let k = ((v.len() - 1) as f64 * f).round() as usize;
+    *v.select_nth_unstable_by(k, |a, b| a.partial_cmp(b).unwrap()).1
 }
 
 /// 기억 폴더의 물체들(사라진 것 빼고). floor_z = ondevice `--floor-z`
