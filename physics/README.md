@@ -14,6 +14,15 @@ cmake -B ../target/physics -S . -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
 cmake --build ../target/physics -j
 ```
 
+Linux: MuJoCo is `~/skillarm/third_party/mujoco` (`libmujoco.so`).
+
+Windows (MSVC 2022 + CUDA, from an "x64 Native Tools" prompt or after `vcvars64.bat`): MuJoCo is the official `mujoco-4.0.1-windows-x86_64.zip` release unpacked to `%USERPROFILE%\mujoco-4.0.1` (or pass `-DMUJOCO_DIR=...`); `mujoco.dll` is copied next to the executables. Host code builds with `/fp:precise`; the CPU path is bit-identical to MuJoCo there too (`pp_check`, all 7 scenarios).
+
+```
+cmake -G Ninja -B ../target/physics -S .
+cmake --build ../target/physics -j
+```
+
 The GPU target is `sm_120`; pass `-DCMAKE_CUDA_ARCHITECTURES=89` (or another value) for a different card.
 
 Floating-point order follows MuJoCo: no FMA contraction (`-fmad=false`), MuJoCo's AVX summation order, and on the GPU a port of glibc 2.35 `__sin_fma/__cos_fma` (`src/gsincos.h`, table `src/sincostab.h`, LGPL-2.1).
