@@ -311,19 +311,31 @@ pub struct PickOpt<'a> {
 
 /// 위에서 집기 계획(JSON). status: ok · not_found · too_wide · unreachable · collision
 pub fn plan_pick(o: &PickOpt) -> Result<Value, String> {
-    let robot = kin::load(o.robot)?;
-    let rd = Renderer::new(o.robot, 4, 4)?;
+    // 읽기를 겹친다: 물체 출처 · --scene 장면 · 팔 메쉬는 스레드로, 그동안 본 스레드는 로봇을 읽고 집게 최대 벌림을 잰다.
+    // 오류는 차례대로 본다(로봇 → 메쉬 → 출처 → not_found → 장면)
+    let (robot, rd, src, scene_arg, open) = std::thread::scope(|sc| {
+        let h_src = sc.spawn(|| source(o.mem, o.floor_z));
+        let h_scene = o.scene.map(|p| sc.spawn(move || sim::load_scene(p)));
+        let h_rd = sc.spawn(|| Renderer::new(o.robot, 4, 4));
+        let robot = kin::load(o.robot);
+        let rd = h_rd.join().unwrap();
+        let open = match (&robot, &rd) {
+            (Ok(robot), Ok(rd)) => max_open(&Gripper { rd, robot }),
+            _ => 0.0,
+        };
+        (robot, rd, h_src.join().unwrap(), h_scene.map(|h| h.join().unwrap()), open)
+    });
+    let (robot, rd) = (robot?, rd?);
     let g = Gripper { rd: &rd, robot: &robot };
-    let (objs, src_scene) = source(o.mem, o.floor_z)?;
+    let (objs, src_scene) = src?;
     let Some(t) = objs.iter().find(|x| x.id == o.id) else {
         return Ok(json!({"status": "not_found", "id": o.id, "ids": objs.iter().map(|x| x.id).collect::<Vec<_>>()}));
     };
     // 출처가 장면이면 그 장면이 곧 진짜(--scene 없이도 진짜 물체 검사)
-    let scene = match o.scene {
-        Some(p) => Some(sim::load_scene(p)?),
+    let scene = match scene_arg {
+        Some(s) => Some(s?),
         None => src_scene,
     };
-    let open = max_open(&g);
     let obj = json!({"id": t.id, "name": t.name, "center_mm": [r1(t.c[0] * 1000.0), r1(t.c[1] * 1000.0)],
         "width_mm": r1(t.wid * 1000.0), "height_mm": r1((t.top - kin::DESK_Z) * 1000.0)});
     if t.wid + GRIP_CLEAR > open {
