@@ -19,6 +19,10 @@ sgview = { path = "../viewer/sgview", default-features = false }
 # --features mimalloc: 할당기를 mimalloc 으로(장면마다 크고 작은 버퍼를 잡고 놓는 비용·조각남 줄임). 값은 같음
 mimalloc = { version = "0.1", default-features = false, optional = true }
 
+# PC(x86_64): 분할 모델을 직접 짠 CUDA 로(gpu::seg)
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+gpu = { package = "pam-gpu", path = "../gpu" }
+
 
 [features]
 default = ["onnx"]

@@ -1,7 +1,10 @@
 //! ONNX 파일에서 fp32 initializer(가중치)만 읽는 작은 protobuf 읽개. 그래프는 이름 붙이기에만 본다.
 //!
-//! 읽는 필드: ModelProto.graph(7) → GraphProto.node(1) · initializer(5) → NodeProto.input(1) · name(3) · op_type(4),
-//! TensorProto.dims(1) · data_type(2) · float_data(4) · name(8) · raw_data(9).
+//! 분할 모델(seg.rs)은 그래프 자체를 연산 목록으로 풀므로 노드 출력 · 속성 · 정수 상수 · 그래프 출력도 읽는다.
+//!
+//! 읽는 필드: ModelProto.graph(7) → GraphProto.node(1) · initializer(5) · output(12) → NodeProto.input(1) · output(2) · name(3) · op_type(4) · attribute(5),
+//! AttributeProto.name(1) · f(2) · i(3) · s(4) · floats(7) · ints(8), ValueInfoProto.name(1),
+//! TensorProto.dims(1) · data_type(2) · float_data(4) · int64_data(7) · name(8) · raw_data(9).
 use std::collections::HashMap;
 
 pub struct Tensor<'a> {
@@ -24,11 +27,33 @@ pub struct Node {
     pub name: String,
     pub op: String,
     pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+    pub attrs: Vec<Attr>,
+}
+
+/// 노드 속성: 정수 · 정수 목록 · 실수 · 글자 중 있는 것
+#[derive(Default)]
+pub struct Attr {
+    pub name: String,
+    pub i: i64,
+    pub ints: Vec<i64>,
+    pub f: f32,
+    pub s: String,
+}
+
+impl Node {
+    pub fn attr(&self, name: &str) -> Option<&Attr> {
+        self.attrs.iter().find(|a| a.name == name)
+    }
 }
 
 pub struct Model<'a> {
     pub nodes: Vec<Node>,
     pub inits: HashMap<String, Tensor<'a>>,
+    /// int64 상수(Reshape 모양 · Split 크기 등)
+    pub ints: HashMap<String, Vec<i64>>,
+    /// 그래프 출력 이름
+    pub outputs: Vec<String>,
 }
 
 struct Rd<'a> {
@@ -82,9 +107,15 @@ fn s(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
-fn tensor(b: &[u8]) -> Result<Option<(String, Tensor<'_>)>, String> {
+/// 읽은 상수: fp32 텐서 또는 int64 값들
+enum Init<'a> {
+    F(String, Tensor<'a>),
+    I(String, Vec<i64>),
+}
+
+fn tensor(b: &[u8]) -> Result<Option<Init<'_>>, String> {
     let mut r = Rd { b, i: 0 };
-    let (mut name, mut dims, mut dt, mut raw, mut floats) = (String::new(), vec![], 0u64, &b[..0], vec![]);
+    let (mut name, mut dims, mut dt, mut raw, mut floats, mut ints) = (String::new(), vec![], 0u64, &b[..0], vec![], vec![]);
     while let Some((f, wt, v, n)) = r.field()? {
         match (f, wt) {
             (1, 0) => dims.push(n as i64),
@@ -97,22 +128,62 @@ fn tensor(b: &[u8]) -> Result<Option<(String, Tensor<'_>)>, String> {
             (2, 0) => dt = n,
             (4, 2) => floats.extend(v.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))),
             (4, 5) => floats.push(f32::from_le_bytes([v[0], v[1], v[2], v[3]])),
+            (7, 0) => ints.push(n as i64),
+            (7, 2) => {
+                let mut p = Rd { b: v, i: 0 };
+                while p.i < v.len() {
+                    ints.push(p.varint()? as i64);
+                }
+            }
             (8, 2) => name = s(v),
             (9, 2) => raw = v,
             _ => {}
         }
     }
-    Ok((dt == 1).then_some((name, Tensor { dims, raw, floats })))
+    Ok(match dt {
+        1 => Some(Init::F(name, Tensor { dims, raw, floats })),
+        7 => {
+            if ints.is_empty() {
+                ints = raw.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect();
+            }
+            Some(Init::I(name, ints))
+        }
+        _ => None,
+    })
+}
+
+fn attr(b: &[u8]) -> Result<Attr, String> {
+    let mut r = Rd { b, i: 0 };
+    let mut a = Attr::default();
+    while let Some((f, wt, v, n)) = r.field()? {
+        match (f, wt) {
+            (1, 2) => a.name = s(v),
+            (2, 5) => a.f = f32::from_le_bytes([v[0], v[1], v[2], v[3]]),
+            (3, 0) => a.i = n as i64,
+            (4, 2) => a.s = s(v),
+            (8, 0) => a.ints.push(n as i64),
+            (8, 2) => {
+                let mut p = Rd { b: v, i: 0 };
+                while p.i < v.len() {
+                    a.ints.push(p.varint()? as i64);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(a)
 }
 
 fn node(b: &[u8]) -> Result<Node, String> {
     let mut r = Rd { b, i: 0 };
-    let mut n = Node { name: String::new(), op: String::new(), inputs: vec![] };
+    let mut n = Node { name: String::new(), op: String::new(), inputs: vec![], outputs: vec![], attrs: vec![] };
     while let Some((f, wt, v, _)) = r.field()? {
         match (f, wt) {
             (1, 2) => n.inputs.push(s(v)),
+            (2, 2) => n.outputs.push(s(v)),
             (3, 2) => n.name = s(v),
             (4, 2) => n.op = s(v),
+            (5, 2) => n.attrs.push(attr(v)?),
             _ => {}
         }
     }
@@ -128,14 +199,26 @@ pub fn parse(b: &[u8]) -> Result<Model<'_>, String> {
         }
     }
     let g = g.ok_or("ONNX: 그래프 없음")?;
-    let mut m = Model { nodes: vec![], inits: HashMap::new() };
+    let mut m = Model { nodes: vec![], inits: HashMap::new(), ints: HashMap::new(), outputs: vec![] };
     let mut r = Rd { b: g, i: 0 };
     while let Some((f, wt, v, _)) = r.field()? {
         match (f, wt) {
             (1, 2) => m.nodes.push(node(v)?),
-            (5, 2) => {
-                if let Some((k, t)) = tensor(v)? {
+            (5, 2) => match tensor(v)? {
+                Some(Init::F(k, t)) => {
                     m.inits.insert(k, t);
+                }
+                Some(Init::I(k, t)) => {
+                    m.ints.insert(k, t);
+                }
+                None => {}
+            },
+            (12, 2) => {
+                let mut p = Rd { b: v, i: 0 };
+                while let Some((f, wt, v, _)) = p.field()? {
+                    if (f, wt) == (1, 2) {
+                        m.outputs.push(s(v));
+                    }
                 }
             }
             _ => {}

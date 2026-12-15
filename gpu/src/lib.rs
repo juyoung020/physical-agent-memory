@@ -5,6 +5,7 @@
 use std::ffi::{CStr, CString, c_char};
 
 pub mod onnx;
+pub mod seg;
 
 /// GPU 링 칸 수(지난 사진)
 pub const HIST: usize = 60;
