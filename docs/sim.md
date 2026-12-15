@@ -46,7 +46,7 @@ The arm meshes and the wrist camera come from `~/skillarm/models/so101/so101_tas
 | `<model>:<onnx>[#fit][+mvs]` | A monocular depth model, fitted to the desk plane, optionally corrected from earlier wrist photos. This is the path the real arm uses. MoGe-2 ViT-B runs on PAM's own CUDA kernels with the weights read from the ONNX file ([gpu.md](gpu.md)); the other models run through ONNX Runtime (DirectML). |
 | `none` | No depth. |
 
-The default is `moge:models/depth/moge2_b.onnx#affine+mvs`.
+`--sim` sends no depth unless `--depth` is given; `pam-arm scan` and the real arm use `moge:models/depth/moge2_b.onnx#affine+mvs`.
 
 | `<model>` | Network | Input |
 |---|---|---|

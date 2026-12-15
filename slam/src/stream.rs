@@ -263,7 +263,11 @@ fn run(sh: Arc<(Mutex<Q>, Condvar)>, mut file: std::fs::File) {
                 p.swap(0, 2);
             }
         }
-        let ok = file.write_all(&encode_header(&f)).is_ok() && file.write_all(&f.color).is_ok() && file.write_all(as_bytes(&f.depth)).is_ok();
+        // 깊이가 없는 장면도 형식대로 깊이 칸(0 = 없음)을 채운다: 읽는 쪽은 늘 w × h 개를 읽음
+        let n = f.width as usize * f.height as usize;
+        let ok = file.write_all(&encode_header(&f)).is_ok()
+            && file.write_all(&f.color).is_ok()
+            && if f.depth.is_empty() { file.write_all(&vec![0u8; n * 2]).is_ok() } else { file.write_all(as_bytes(&f.depth)).is_ok() };
         let ms = c0.elapsed().as_secs_f64() * 1e3;
         let mut s = m.lock().unwrap();
         if !ok {
