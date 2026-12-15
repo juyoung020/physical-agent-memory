@@ -15,4 +15,9 @@ slam = { path = "../slam", default-features = false }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 serde_json = { workspace = true }
 common = { path = "../common", features = ["onnx"] }
+
+# ONNX Runtime: 윈도우는 DirectML 로 정적 링크, 리눅스는 실행 때 libonnxruntime.so 를 읽는다(미리 빌드된 정적 판은 glibc 2.38 이상)
+[target.'cfg(windows)'.dependencies]
 ort = { version = "=2.0.0-rc.15", features = ["directml"] }
+[target.'cfg(not(windows))'.dependencies]
+ort = { version = "=2.0.0-rc.15", features = ["load-dynamic"] }

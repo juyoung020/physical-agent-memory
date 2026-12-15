@@ -190,7 +190,10 @@ impl Net {
             return Ok(Net { sess: None, gpu: None, path: path.into(), kind });
         }
         let b = ort::session::Session::builder(common::ort::env()).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
         let mut b = b.with_execution_providers([ort::ep::DirectML::default().build()]).map_err(|e| e.to_string())?;
+        #[cfg(not(windows))]
+        let mut b = b;
         let sess = b.commit_from_file(path).map_err(|e| format!("{path}: {e}"))?;
         Ok(Net { sess: Some(sess), gpu: None, path: path.into(), kind })
     }

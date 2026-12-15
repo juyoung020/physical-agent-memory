@@ -16,15 +16,18 @@ fn main() {
     for s in &srcs {
         println!("cargo:rerun-if-changed={}", s.display());
     }
-    cc::Build::new()
-        .cuda(true)
+    let mut b = cc::Build::new();
+    // MSVC 호스트 컴파일러 옵션은 윈도우에서만
+    if cfg!(windows) {
+        b.flag("-Xcompiler=/O2,/Zc:preprocessor,/utf-8");
+    }
+    b.cuda(true)
         .cudart("static")
         .flag(format!("-gencode=arch=compute_{arch},code=sm_{arch}"))
         .flag("-O3")
         .flag("--std=c++17")
         // 수치는 CPU 와 같은 식 · 같은 순서: FMA 로 묶지 않는다
         .flag("--fmad=false")
-        .flag("-Xcompiler=/O2,/Zc:preprocessor,/utf-8")
         .files(&srcs)
         .compile("pamgpu");
     let lib = PathBuf::from(&cuda).join(if cfg!(windows) { "lib/x64" } else { "lib64" });
