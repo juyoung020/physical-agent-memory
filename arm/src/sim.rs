@@ -393,6 +393,11 @@ impl MeshObj {
 }
 
 impl Renderer {
+    /// 이름으로 팔 메쉬 삼각형(메쉬 틀, m)
+    pub fn mesh(&self, name: &str) -> Option<&[[[f32; 3]; 3]]> {
+        self.meshes.get(name).map(|v| v.as_slice())
+    }
+
     /// 팔 메쉬 꼭짓점(세계, m)마다 f(메쉬 이름, 점). 삼각형 stride 개마다 하나, only 면 그 메쉬만 — 충돌 · 집게 벌림 검사용
     pub fn arm_points(&self, robot: &Robot, q: &[f64; 6], stride: usize, only: Option<&[&str]>, mut f: impl FnMut(&str, V3)) {
         for (name, pose) in robot.visual_meshes(q) {

@@ -169,22 +169,110 @@ pub fn source(src: &Path, floor_z: f64) -> Result<(Vec<Obj>, Option<sim::Scene>)
     }
 }
 
+/// 집게 턱 메쉬 geom 하나: 같은 꼭짓점을 한 번만(겹친 횟수를 무게로)
+struct JawGeom {
+    body: usize,
+    k: usize,
+    moving: bool,
+    verts: Vec<V3>,
+    mult: Vec<f64>,
+}
+
 /// 집게: 팔 메쉬에서 잰 벌림
 struct Gripper<'a> {
     rd: &'a Renderer,
     robot: &'a Robot,
+    /// 움직이는 턱 몸체 번호(close_axis)
+    jaw_body: usize,
+    /// arm_points 와 같은 순서의 턱 메쉬 geom
+    jaws: Vec<JawGeom>,
 }
 
-impl Gripper<'_> {
-    /// 닫는 축(세계 단위 벡터): 움직이는 턱 경첩 축 × 접근 축
-    fn close_axis(&self, q: &[f64; 6]) -> V3 {
-        let a = kin::col(&self.robot.tcp(q).r, 0);
-        let jaw = self.robot.body_poses(q).into_iter().find(|b| b.0 == JAW_MOVING).map(|b| kin::quat_mat(b.2)).unwrap();
+impl<'a> Gripper<'a> {
+    fn new(rd: &'a Renderer, robot: &'a Robot) -> Gripper<'a> {
+        let jaw_body = robot.body_index(JAW_MOVING).unwrap();
+        let mut jaws = vec![];
+        for (body, k, name) in robot.mesh_geoms() {
+            if name != JAW_MOVING && name != JAW_FIXED {
+                continue;
+            }
+            let Some(tris) = rd.mesh(name) else { continue };
+            // f32 비트가 같은 꼭짓점은 세계 점도 비트까지 같다 → 한 번만 옮기고 겹친 횟수를 센다
+            let mut idx: std::collections::HashMap<[u32; 3], usize> = std::collections::HashMap::new();
+            let (mut verts, mut mult) = (vec![], vec![]);
+            for t in tris {
+                for v in t {
+                    let key = [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()];
+                    let i = *idx.entry(key).or_insert_with(|| {
+                        verts.push([v[0] as f64, v[1] as f64, v[2] as f64]);
+                        mult.push(0.0);
+                        verts.len() - 1
+                    });
+                    mult[i] += 1.0;
+                }
+            }
+            jaws.push(JawGeom { body, k, moving: name == JAW_MOVING, verts, mult });
+        }
+        Gripper { rd, robot, jaw_body, jaws }
+    }
+
+    /// frames 에서 닫는 축(close_axis 와 같은 값)
+    fn close_axis_in(&self, w: &[kin::Pose], a: V3) -> V3 {
+        let jaw = kin::quat_mat(kin::mat_quat(&w[self.jaw_body].r));
         kin::unit(kin::cross(kin::col(&jaw, 2), a))
     }
 
-    /// 집게 기준점 둘레(접근 축 −3 … +1 cm, 경첩 축 ±2 cm) 두 턱 사이 틈(m)과 틈 가운데의 닫는 축 위치(기준점에서 m)
+    /// 닫는 축(세계 단위 벡터): 움직이는 턱 경첩 축 × 접근 축
+    fn close_axis(&self, q: &[f64; 6]) -> V3 {
+        let w = self.robot.frames(q);
+        let a = kin::col(&self.robot.tcp_in(&w).r, 0);
+        self.close_axis_in(&w, a)
+    }
+
+    /// 집게 기준점 둘레(접근 축 −3 … +1 cm, 경첩 축 ±2 cm) 두 턱 사이 틈(m)과 틈 가운데의 닫는 축 위치(기준점에서 m).
+    /// 최솟값 · 최댓값은 순서 · 겹침과 무관하므로 겹치지 않은 꼭짓점만 본다. 어느 턱이 + 쪽인지(평균 비교)는
+    /// 겹친 횟수 무게 평균으로 정하고, 두 평균이 1e-9 m 안으로 붙으면 원래 순서 그대로 다시 잰다(gap_exact)
     fn gap(&self, q: &[f64; 6]) -> (f64, f64) {
+        let w = self.robot.frames(q);
+        let t = self.robot.tcp_in(&w);
+        let a = kin::col(&t.r, 0);
+        let c = self.close_axis_in(&w, a);
+        let h = kin::cross(a, c);
+        // [움직이는 턱, 고정 턱]: (최소, 최대, 무게 합, 무게)
+        let mut acc = [(f64::INFINITY, f64::NEG_INFINITY, 0.0f64, 0.0f64); 2];
+        for j in &self.jaws {
+            let pose = self.robot.mesh_pose(&w, j.body, j.k);
+            let s = &mut acc[if j.moving { 0 } else { 1 }];
+            for (v, m) in j.verts.iter().zip(&j.mult) {
+                let p = kin::add(pose.p, kin::mv(&pose.r, *v));
+                let d = kin::sub(p, t.p);
+                if !(-0.03..0.01).contains(&kin::dot(d, a)) || kin::dot(d, h).abs() > 0.02 {
+                    continue;
+                }
+                let x = kin::dot(d, c);
+                s.0 = s.0.min(x);
+                s.1 = s.1.max(x);
+                s.2 += m * x;
+                s.3 += m;
+            }
+        }
+        let [(mn_m, mx_m, sum_m, n_m), (mn_f, mx_f, sum_f, n_f)] = acc;
+        if n_m == 0.0 || n_f == 0.0 {
+            return (0.0, 0.0);
+        }
+        let diff = sum_m / n_m - sum_f / n_f;
+        if !(diff.abs() > 1e-9) {
+            return self.gap_exact(q);
+        }
+        if diff > 0.0 {
+            (mn_m - mx_f, (mn_m + mx_f) / 2.0)
+        } else {
+            (mn_f - mx_m, (mn_f + mx_m) / 2.0)
+        }
+    }
+
+    /// gap 의 원래 계산(모든 삼각형 꼭짓점을 순서대로) — 두 턱 평균이 거의 같을 때만
+    fn gap_exact(&self, q: &[f64; 6]) -> (f64, f64) {
         let t = self.robot.tcp(q);
         let a = kin::col(&t.r, 0);
         let c = self.close_axis(q);
@@ -214,15 +302,15 @@ impl Gripper<'_> {
         }
     }
 
-    /// 벌림이 want 이상인 가장 작은 집게 각(없으면 None)과 가장 큰 벌림
-    fn open_for(&self, q5: &[f64; 5], want: f64) -> (Option<f64>, f64) {
+    /// 벌림이 want 이상인 가장 작은 집게 각과 그 각의 틈 가운데(gap 의 둘째 값)(없으면 None), 가장 큰 벌림
+    fn open_for(&self, q5: &[f64; 5], want: f64) -> (Option<(f64, f64)>, f64) {
         let mut best = 0.0f64;
         let mut g = GRIP_RANGE.0;
         while g <= GRIP_RANGE.1 {
-            let (w, _) = self.gap(&[q5[0], q5[1], q5[2], q5[3], q5[4], g]);
+            let (w, mid) = self.gap(&[q5[0], q5[1], q5[2], q5[3], q5[4], g]);
             best = best.max(w);
             if w >= want {
-                return (Some(g), best);
+                return (Some((g, mid)), best);
             }
             g += 0.02;
         }
@@ -245,7 +333,7 @@ fn max_open(g: &Gripper) -> f64 {
 pub fn objects(mem: &Path, floor_z: f64, robot_xml: &Path) -> Result<Value, String> {
     let robot = kin::load(robot_xml)?;
     let rd = Renderer::new(robot_xml, 4, 4)?;
-    let g = Gripper { rd: &rd, robot: &robot };
+    let g = Gripper::new(&rd, &robot);
     let open = max_open(&g);
     let (objs, _) = source(mem, floor_z)?;
     let list: Vec<Value> = objs
@@ -288,9 +376,14 @@ fn grasp_ik(robot: &Robot, g: &Gripper, t: &Obj, a: V3, gz: f64, seed: &[f64; 5]
             r += 0.03;
         }
         q[4] = bq;
-        grip_open = g.open_for(&q, t.wid + GRIP_CLEAR).0.unwrap_or(GRIP_RANGE.1);
+        // 찾은 각이면 open_for 가 이미 잰 틈 가운데를 그대로 쓴다
+        let found = g.open_for(&q, t.wid + GRIP_CLEAR).0;
+        grip_open = found.map(|x| x.0).unwrap_or(GRIP_RANGE.1);
         let qq = [q[0], q[1], q[2], q[3], q[4], grip_open];
-        let (_, mid) = g.gap(&qq);
+        let mid = match found {
+            Some((_, m)) => m,
+            None => g.gap(&qq).1,
+        };
         let c = g.close_axis(&qq);
         // 틈 가운데(기준점 + c·mid)가 물체 가운데에 오도록 기준점 목표를 옮긴다
         tgt = [t.c[0] - c[0] * mid, t.c[1] - c[1] * mid, gz];
@@ -313,7 +406,7 @@ pub struct PickOpt<'a> {
 pub fn plan_pick(o: &PickOpt) -> Result<Value, String> {
     let robot = kin::load(o.robot)?;
     let rd = Renderer::new(o.robot, 4, 4)?;
-    let g = Gripper { rd: &rd, robot: &robot };
+    let g = Gripper::new(&rd, &robot);
     let (objs, src_scene) = source(o.mem, o.floor_z)?;
     let Some(t) = objs.iter().find(|x| x.id == o.id) else {
         return Ok(json!({"status": "not_found", "id": o.id, "ids": objs.iter().map(|x| x.id).collect::<Vec<_>>()}));

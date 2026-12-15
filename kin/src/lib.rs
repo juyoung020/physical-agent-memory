@@ -375,6 +375,28 @@ impl Robot {
         let b = w[self.tcp.body];
         Pose { p: add(b.p, mv(&b.r, self.tcp.pos)), r: mm(&b.r, &self.tcp.rot) }
     }
+    /// 모든 몸체의 세계 자세(몸체 순서) — 한 번 푼 FK 를 여러 값에 나눠 쓸 때(tcp_in · mesh_pose)
+    pub fn frames(&self, q: &[f64; 6]) -> Vec<Pose> {
+        self.bodies_world(q)
+    }
+    /// frames 에서 집게 기준점 자세(tcp 와 같은 값)
+    pub fn tcp_in(&self, w: &[Pose]) -> Pose {
+        let b = w[self.tcp.body];
+        Pose { p: add(b.p, mv(&b.r, self.tcp.pos)), r: mm(&b.r, &self.tcp.rot) }
+    }
+    /// 이름이 같은 첫 몸체 번호
+    pub fn body_index(&self, name: &str) -> Option<usize> {
+        self.bodies.iter().position(|b| b.name == name)
+    }
+    /// 보이는 메쉬 geom 마다 (몸체 번호, 몸체 안 순번, 메쉬 이름) — visual_meshes 와 같은 순서
+    pub fn mesh_geoms(&self) -> Vec<(usize, usize, &str)> {
+        self.bodies.iter().enumerate().flat_map(|(i, b)| b.meshes.iter().enumerate().map(move |(k, m)| (i, k, m.0.as_str()))).collect()
+    }
+    /// frames 에서 메쉬 geom 하나의 세계 자세(visual_meshes 와 같은 값)
+    pub fn mesh_pose(&self, w: &[Pose], body: usize, k: usize) -> Pose {
+        let (p, (_, gp, gr)) = (&w[body], &self.bodies[body].meshes[k]);
+        Pose { p: add(p.p, mv(&p.r, *gp)), r: mm(&p.r, gr) }
+    }
     pub fn body_names(&self) -> Vec<String> {
         self.bodies.iter().map(|b| b.name.clone()).collect()
     }
