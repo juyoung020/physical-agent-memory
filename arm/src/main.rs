@@ -18,6 +18,7 @@ mod eval;
 mod export;
 mod forget;
 mod grip;
+mod phys;
 mod quality;
 mod scan;
 mod stereo;
@@ -32,6 +33,8 @@ struct Args {
     live: Option<(String, String)>,
     sim: Option<PathBuf>,
     sim_save: Option<PathBuf>,
+    /// --sim 에서 이 물체(장면 순서 번호)를 물리로 집는 장면을 보낸다
+    pick: Option<u64>,
     fps: f64,
     robot: PathBuf,
     calib: Option<PathBuf>,
@@ -50,7 +53,7 @@ fn usage() -> ! {
          pam-arm sim-export <장면> <폴더>
          pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--then <장면 B> [--then-part a:b]] [--pass <메쉬> [--pass-part a:b] [--pass-line x0,y0:x1,y1 [--pass-yaw rad]]] [--exit]
          pam-arm quality <장면> <기억 폴더> [--floor-z m] [--robot <MJCF>] [--depth-eval <json>]
-\n         pam-arm (--replay <기록>... | --live <서보 주소:7755> <카메라 주소:7756> | --sim <장면> [--sim-save <폴더>] [--fps N]) [--robot <MJCF>] [--calib <json>]\n\
+\n         pam-arm (--replay <기록>... | --live <서보 주소:7755> <카메라 주소:7756> | --sim <장면> [--pick <id>] [--sim-save <폴더>] [--fps N]) [--robot <MJCF>] [--calib <json>]\n\
          \x20       [--depth none|gt|da3file:<파일>|<모델>:<onnx>[#맞춤][+mvs]] [--out -|<파일>] [--every N] [--lag 초]"
     );
     std::process::exit(2)
@@ -62,6 +65,7 @@ fn args() -> Args {
         live: None,
         sim: None,
         sim_save: None,
+        pick: None,
         fps: 0.0,
         robot: home("~/skillarm/models/so101/so101_task_robot.xml"),
         calib: std::env::var("PAM_CALIB").ok().map(PathBuf::from),
@@ -87,6 +91,7 @@ fn args() -> Args {
             "--sim" => a.sim = Some(next(&mut i).into()),
             "--fps" => a.fps = next(&mut i).parse::<f64>().unwrap_or_else(|_| usage()),
             "--sim-save" => a.sim_save = Some(next(&mut i).into()),
+            "--pick" => a.pick = Some(next(&mut i).parse::<u64>().unwrap_or_else(|_| usage())),
             "--robot" => a.robot = next(&mut i).into(),
             "--calib" => a.calib = Some(next(&mut i).into()),
             "--depth" => a.depth = next(&mut i),
@@ -210,7 +215,7 @@ fn main() {
             let (Some("pick"), Some(mem), Some(id)) = (v.get(1).map(String::as_str), v.get(2), v.get(3).and_then(|x| x.trim_start_matches('O').parse().ok())) else { usage() };
             let sc = opt("--scene").map(PathBuf::from);
             let shots = opt("--shots").map(PathBuf::from);
-            act::plan_pick(&act::PickOpt { mem: Path::new(mem), id, floor_z: fz, robot: &robot, scene: sc.as_deref(), shots: shots.as_deref() })
+            act::plan_pick(&act::PickOpt { mem: Path::new(mem), id, floor_z: fz, robot: &robot, scene: sc.as_deref(), shots: shots.as_deref(), record: 0 })
         };
         println!("{}", serde_json::to_string_pretty(&j.unwrap_or_else(|e| fail(&e))).unwrap());
         return;
@@ -237,12 +242,30 @@ fn main() {
         let scene = scene.unwrap_or_else(|e| fail(&e));
         scene.prefetch_textures();
         let mut rd = rd.unwrap_or_else(|e| fail(&e));
-        // 렌더러 준비(삼각형 · 텍스처를 GPU 로)를 다른 스레드에서 경로 계산과 겹친다
-        let path = std::thread::scope(|sc| {
+        // 렌더러 준비(삼각형 · 텍스처를 GPU 로)를 다른 스레드에서 경로 계산 · 물리와 겹친다.
+        // 훑기: 팔 목표를 경로대로 물리로 움직여, 물체가 밀리거나 넘어지면 그 자세로 그린다(아무것도 안 움직이면 장면 그대로).
+        // --pick: 계획한 집기를 물리로 따라가며 0.1 s 마다 한 장(팔은 물리가 실제로 간 관절값)
+        let t_phys = std::time::Instant::now();
+        let frames: Vec<phys::Frame> = std::thread::scope(|sc| {
             sc.spawn(|| rd.prepare(&robot, &scene));
-            sim::path(&robot, &scene)
+            if let Some(id) = a.pick {
+                let o = act::PickOpt { mem: sp, id, floor_z: kin::DESK_Z, robot: &a.robot, scene: None, shots: None, record: phys::STEPS_PER_S / 10 };
+                let (j, f) = act::plan_pick_run(&o).unwrap_or_else(|e| fail(&e));
+                eprintln!("{}", serde_json::to_string_pretty(&j).unwrap());
+                if f.is_empty() {
+                    fail(&format!("물리로 집을 경로가 없음: status {}", j["status"]));
+                }
+                return f;
+            }
+            let hp = sc.spawn(|| phys::Model::new(&a.robot, &scene));
+            let path = sim::path(&robot, &scene);
+            let m = hp.join().unwrap().unwrap_or_else(|e| fail(&e));
+            let mut ps = phys::PhysScene::new(&m, &scene.q0).unwrap_or_else(|e| fail(&e));
+            let objs = ps.sweep(&scene.q0, &path);
+            path.iter().enumerate().map(|(k, q)| phys::Frame { q: *q, objs: objs.as_ref().map(|o| o[k].clone()).unwrap_or_default() }).collect()
         });
-        eprintln!("시뮬: 물체 {} 개 · 장면 {} 장", scene.objs.len(), path.len());
+        let moved = frames.iter().filter(|f| !f.objs.is_empty() && f.objs.iter().any(|o| o.is_some())).count();
+        eprintln!("시뮬: 물체 {} 개 · 장면 {} 장 · 물체가 움직인 장 {} · 경로 · 물리 {:.0} ms", scene.objs.len(), frames.len(), moved, t_phys.elapsed().as_secs_f64() * 1e3);
         if let Some(d) = &a.sim_save {
             std::fs::create_dir_all(d).unwrap_or_else(|e| fail(&e.to_string()));
             let _ = std::fs::remove_file(d.join("poses.txt"));
@@ -251,10 +274,11 @@ fn main() {
         // 그릴 장은 every 장마다 하나. 두 장을 미리 GPU 에 올려 두어, 한 장을 받는 동안에도 GPU 가 다음 장을 그린다
         // (한 장만 올려 두면 받고 · 다시 올리는 지연만큼 GPU 가 논다)
         let every = a.every;
-        for q in path.iter().step_by(every).take(2) {
-            rd.submit(&robot, &scene, q);
+        for f in frames.iter().step_by(every).take(2) {
+            rd.submit_objs(&robot, &scene, &f.q, &f.objs);
         }
-        for (k, q) in path.iter().enumerate() {
+        for (k, fr) in frames.iter().enumerate() {
+            let q = &fr.q;
             // 실시간처럼 보내기(뷰어에서 지도가 쌓이는 과정을 봄)
             if a.fps > 0.0 && k > 0 {
                 std::thread::sleep(std::time::Duration::from_secs_f64(1.0 / a.fps));
@@ -264,8 +288,8 @@ fn main() {
                 continue;
             }
             let shot = rd.finish();
-            if let Some(qn) = path.get(k + 2 * every) {
-                rd.submit(&robot, &scene, qn);
+            if let Some(n) = frames.get(k + 2 * every) {
+                rd.submit_objs(&robot, &scene, &n.q, &n.objs);
             }
             if let Some(d) = &a.sim_save {
                 let _ = image::save_buffer(d.join(format!("f_{k:04}.png")), &shot.rgb, 640, 480, image::ExtendedColorType::Rgb8);

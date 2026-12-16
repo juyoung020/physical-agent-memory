@@ -59,19 +59,34 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <
 
    Steps are checked in parallel, one thread per step, and merged in step order. A plan takes about 0.4 s and `objects` about 0.2 s. Scene textures are read only when a picture is drawn (`--shots`).
 6. **Choice.** The first tilt and approach distance with no contact wins. Otherwise the plan with the fewest contact points is returned with status `collision`.
+7. **Physics.** With a sim scene (a scene file, or `--scene`), every grasp candidate is run in physics ([docs/sim.md](sim.md#physics)) and the result goes into `physics`. A plan whose status would be `ok` becomes `physics_fail` when no candidate holds and lifts the object.
 
 | Field | Meaning |
 |---|---|
-| `status` | `ok`, `collision`, `unreachable`, `too_wide` or `not_found` |
+| `status` | `ok`, `physics_fail`, `collision`, `unreachable`, `too_wide` or `not_found` |
 | `grasp` | `tilt_deg`, `approach`, `pre_back_mm`, `tcp_mm`, `close_axis`, `open_mm`, `gripper_open_rad`, `gripper_close_rad`, `ik_err_mm` |
 | `waypoints` | name, six joint angles in rad (the last is the gripper) and the gripper point in mm |
 | `collisions` | per segment, arm mesh and object touched: number of points, first step and first point |
 | `tried` | every tilt and approach distance with its IK failure or contact count |
 | `checked` | steps, objects checked and the true object matched to the target |
 | `shots` | with `--shots`: one wrist-camera PNG per waypoint |
+| `physics` | with a sim scene: candidates run, the chosen one, its result and its joint trajectory (below) |
+
+| `physics` field | Meaning |
+|---|---|
+| `ok` | at least one candidate held and lifted the object without disturbing the others |
+| `candidates`, `succeeded` | candidates run and how many passed |
+| `chosen` | index into `tried` of the winner (least disturbance, then earliest), or `null` |
+| `tried` | per candidate: `tilt_deg`, `azimuth_deg`, `depth_mm`, `squeeze_mm`, `pre_back_mm`, `ok`, `fail`, `lift_mm`, `disturbed_max_mm` |
+| `result` | the winner's run (or candidate 0's when none passed): `held`, `jaw_pads_touching`, `lifted`, `lift_mm`, `mass_kg`, `disturbed_max_mm`, `disturbed`, `arm_contacts`, `arm_desk_commands`, `duration_s`, `warnings`, `fail` |
+| `waypoints` | the winner's waypoints |
+| `trajectory` | the winner only: `rate_hz` (50), `joints`, `units` (rad) and `q_rad`, one 6-value command per 20 ms from `start` to the end of the hold after `lift` — exactly the position targets physics was driven with, so the real arm can replay it 1:1 |
+| `overlaps_ignored` | object pairs that start interpenetrating in the scene and are set not to collide with each other |
 
 On `arm/scenes/desk.txt`, from the true objects:
 
 - The triceratops at 27 cm is `ok`, tilted 30°.
 - The toy car at 45 cm is reachable only at 60°, and that path sweeps through the bowl and the blue mug: `collision`.
 - The crayon box at 50 cm is `unreachable`.
+
+In physics on `desk.txt`, the triceratops is `physics_fail`: across 61 candidates the jaws land on the frill (about 70 mm wide at the grasp height) and nothing holds it. On `arm/scenes/pick.txt` the same toy, placed closer, and the crayon box are `ok` (15 of 63 and 22 of 35 candidates pass, lifted 94 and 119 mm).

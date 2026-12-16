@@ -274,6 +274,11 @@ impl Renderer {
 
     /// 한 장을 GPU 에 올린다(기다리지 않음). [`Renderer::finish`] 가 올린 차례대로 받는다. 한 번에 둘까지 올려 둘 수 있다
     pub fn submit(&mut self, robot: &Robot, scene: &Scene, q: &[f64; 6]) {
+        self.submit_objs(robot, scene, q, &[]);
+    }
+
+    /// submit 과 같고, 물체 i 는 놓인 자리에서 objs[i] 변환(물리가 옮긴 만큼, [`crate::phys`])만큼 옮겨 그린다. None · 빈 목록 = 그대로
+    pub fn submit_objs(&mut self, robot: &Robot, scene: &Scene, q: &[f64; 6], objs: &[Option<[f64; 12]>]) {
         assert!(self.pending.len() < 2, "받지 않은 장이 둘");
         let cam = robot.camera(q);
         let intr = robot.intrinsics(self.w, self.h);
@@ -290,7 +295,12 @@ impl Renderer {
             cols.push(if name.starts_with("sts3215") { [0.1, 0.1, 0.1] } else { [1.0, 0.82, 0.12] });
         }
         let cr = [cam.r[0][0], cam.r[0][1], cam.r[0][2], cam.r[1][0], cam.r[1][1], cam.r[1][2], cam.r[2][0], cam.r[2][1], cam.r[2][2]];
-        r.submit(self.slot, &cr, &cam.p, &[intr.f, intr.fy, intr.cx, intr.cy], &poses, &cols).expect("GPU 렌더");
+        let k = [intr.f, intr.fy, intr.cx, intr.cy];
+        if objs.iter().any(|o| o.is_some()) {
+            r.submit_objs(self.slot, &cr, &cam.p, &k, &poses, &cols, objs).expect("GPU 렌더");
+        } else {
+            r.submit(self.slot, &cr, &cam.p, &k, &poses, &cols).expect("GPU 렌더");
+        }
         self.pending.push_back(self.slot);
         self.slot ^= 1;
     }

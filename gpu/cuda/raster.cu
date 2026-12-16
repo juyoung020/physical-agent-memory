@@ -14,6 +14,7 @@
 namespace {
 
 constexpr int MAXS = 64;  // 팔 메쉬 자세 칸
+constexpr int MAXO = 64;  // 물체 움직임 칸(물체마다 하나, 텍스처 번호와 같다)
 constexpr double NEAR = 0.01;
 constexpr int SMALL = 64;  // 경계 상자 화소 수가 이 이하면 설정 스레드가 바로 그린다
 constexpr int TILE = 32;   // 큰 삼각형은 32 × 32 타일로 나눠 타일마다 블록 하나
@@ -37,6 +38,8 @@ struct Params {
     double f, fy, cx, cy;
     double pose[MAXS][12];  // 팔 메쉬: R(9) · p(3)
     float col[MAXS][3];
+    double opose[MAXO][12];  // 움직인 물체: 놓인 자리 → 지금 자리 변환 R(9) · p(3)
+    int omov[MAXO];          // 1 = 움직임(변환을 씀), 0 = 놓인 자리 그대로
 };
 
 // 자른 뒤 삼각형 하나(삼각형마다 두 칸)
@@ -49,7 +52,11 @@ struct Rec {
 };
 
 __device__ __forceinline__ void tri_world(const Params& P, const Tri& t, double w[3][3]) {
-    if (t.mat >= 0) {
+    if (t.mat >= 1 && t.mat <= MAXO && P.omov[t.mat - 1]) {
+        const double* q = P.opose[t.mat - 1];
+        for (int i = 0; i < 3; ++i)
+            for (int k = 0; k < 3; ++k) w[i][k] = q[9 + k] + (q[3 * k] * t.v[i][0] + q[3 * k + 1] * t.v[i][1] + q[3 * k + 2] * t.v[i][2]);
+    } else if (t.mat >= 0) {
         for (int i = 0; i < 3; ++i)
             for (int k = 0; k < 3; ++k) w[i][k] = t.v[i][k];
     } else {
@@ -469,9 +476,11 @@ int pam_raster_tex(PamRaster* r, int i, int w, int h, const uint8_t* rgb) {
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
-// 칸 b 로 한 장을 올린다(기다리지 않음). 프레임 인자: 카메라 r(9) p(3), 내부 값 (f, fy, cx, cy), 팔 자세 ns 개(12 씩) · 색(3 씩)
-int pam_raster_submit(PamRaster* r, int b, const double* cam_r, const double* cam_p, const double* k, int ns, const double* poses, const float* cols) {
-    if (b < 0 || b > 1 || ns > MAXS) return -2;
+// 칸 b 로 한 장을 올린다(기다리지 않음). 프레임 인자: 카메라 r(9) p(3), 내부 값 (f, fy, cx, cy), 팔 자세 ns 개(12 씩) · 색(3 씩),
+// 물체 no 개의 움직임(12 씩, omov[i] = 0 이면 놓인 자리 그대로)
+int pam_raster_submit_objs(PamRaster* r, int b, const double* cam_r, const double* cam_p, const double* k, int ns, const double* poses, const float* cols,
+                           int no, const double* opose, const int* omov) {
+    if (b < 0 || b > 1 || ns > MAXS || no < 0 || no > MAXO) return -2;
     // 그 칸의 앞 장이 아직 돌면 끝나길 기다린 뒤 인자를 덮는다
     if (r->busy[b] && cudaEventSynchronize(r->ev[b]) != cudaSuccess) return -1;
     Params* P = r->hp[b];
@@ -480,10 +489,19 @@ int pam_raster_submit(PamRaster* r, int b, const double* cam_r, const double* ca
     P->f = k[0], P->fy = k[1], P->cx = k[2], P->cy = k[3];
     std::memcpy(P->pose, poses, size_t(ns) * 96);
     std::memcpy(P->col, cols, size_t(ns) * 12);
+    std::memset(P->omov, 0, sizeof(P->omov));
+    if (no > 0) {
+        std::memcpy(P->opose, opose, size_t(no) * 96);
+        std::memcpy(P->omov, omov, size_t(no) * 4);
+    }
     if (cudaGraphLaunch(r->graph[b], r->st) != cudaSuccess) return -1;
     if (cudaEventRecord(r->ev[b], r->st) != cudaSuccess) return -1;
     r->busy[b] = true;
     return 0;
+}
+
+int pam_raster_submit(PamRaster* r, int b, const double* cam_r, const double* cam_p, const double* k, int ns, const double* poses, const float* cols) {
+    return pam_raster_submit_objs(r, b, cam_r, cam_p, k, ns, poses, cols, 0, nullptr, nullptr);
 }
 
 // 칸 b 의 장이 끝나길 기다린다. 그 뒤 pam_raster_rgb / pam_raster_depth(b) 가 그 장

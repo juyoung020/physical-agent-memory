@@ -8,6 +8,9 @@ description = "팔 입력: 손목 카메라 사진 + 관절값(FK 카메라 자�
 name = "pam-arm"
 path = "src/main.rs"
 
+[build-dependencies]
+cc = "1.2"
+
 [dependencies]
 kin = { package = "pam-kin", path = "../kin" }
 gpu = { package = "pam-gpu", path = "../gpu" }

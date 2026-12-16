@@ -6,6 +6,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm plan pick` tries every grasp variant in physics within about a second and returns the winner's 50 Hz joint trajectory for replay on the real arm (`physics` field).
+- `pam-arm --sim <scene> --pick <id>`: wrist-camera frames of the arm picking the object in physics.
+- `pam-arm --sim` moves objects the arm pushes during the sweep, using physics.
+- `pp_world_copy` in the physics world C ABI opens another world of a loaded model without re-parsing it.
 - Objects that are gone are forgotten: when the camera looks again at an empty place, the object is marked `gone`; a moved object is linked to its new place (`moved_from` / `moved_to` in `view.json`), and covered or unseen objects are kept.
 - `pam-arm scan --then <scene>` and `--pass <mesh>`: a second sweep over a changed desk and an object passing through view, with a forget table (`forget.json`) and a ghost count (`ghosts.json`).
 - `pam-arm scan --pass-line x0,y0:x1,y1`: the passing object crosses the desk on a straight line at constant speed, independent of where the camera looks.
@@ -77,6 +81,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- **호환 변경:** a `plan pick` that holds in no physics candidate has status `physics_fail` instead of `ok`.
 - The object layer works at desk distance: object pixels from `--min-depth` (0.1 m on the wrist camera) instead of 0.2 m, true heights and sizes, small objects kept, desk pixels left out of object masks, and pieces of one object merged; on the sim gate the desk finds 10/10 objects with true depth (was 7/10) and mix2 5/7 (was 1/7).
 - Objects are joined by the mask votes on their 2 cm cells, even when one frame showed them as two masks: pieces outvoted on shared cells, handle and lid pieces, box tops and small crumbs merge into the object they belong to, and an object position is the middle of its box.
 - Map points left by moved or passing things are cleared at desk distance (from 0.1 m, 1.5 cm + 3 % of the depth in front of the measured surface).

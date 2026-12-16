@@ -26,13 +26,15 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene arm/scenes/<scene>.txt]
 ```
 
 - From a memory, add `--scene` so the path is also checked against the true objects (what the memory missed).
-- `status`: `ok` · `collision` (best path still touches something; see `collisions`) · `unreachable` · `too_wide` · `not_found`.
+- `status`: `ok` · `physics_fail` (no physics candidate held and lifted it) · `collision` (best path still touches something; see `collisions`) · `unreachable` · `too_wide` · `not_found`.
 - `grasp`: tilt from vertical (0° first, then 15–60° outwards), approach vector, gripper open / close angles, opening.
 - `waypoints`: `start → rise → pre → open → grasp → close → lift`, joint angles in rad (6 values, last = gripper) and the gripper point in mm.
 - `tried`: every tilt and approach distance with its failure or collision count.
+- `physics` (with a sim scene): every grasp variant (tilt × azimuth × grasp depth × squeeze × approach distance) run in physics in about 0.4–0.7 s; `chosen`, its `result` (`held`, `lift_mm`, `disturbed_max_mm`, `arm_contacts`) and `trajectory` (50 Hz joint targets incl. gripper, replayable 1:1 on the real arm).
 - `--shots <dir>`: wrist-camera PNG per waypoint; read them to check that the object sits between the jaws.
+- `pam-arm --sim <scene> --pick <id> --fps 0 --sim-save <dir> --out <file>`: wrist-camera frames (every 0.1 s) of the chosen candidate picking the object in physics.
 
-Only an `ok` plan is a candidate for the real arm.
+Only an `ok` plan with `physics.ok` is a candidate for the real arm; `physics.trajectory` is what it would play.
 
 ## 3. Depth quality (when depth or maps look wrong)
 

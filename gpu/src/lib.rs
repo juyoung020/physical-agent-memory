@@ -235,6 +235,7 @@ unsafe extern "C" {
     fn pam_raster_create(w: i32, h: i32, tris: *const Tri, n: i32, ntex: i32) -> *mut Raw;
     fn pam_raster_tex(r: *mut Raw, i: i32, w: i32, h: i32, rgb: *const u8) -> i32;
     fn pam_raster_submit(r: *mut Raw, b: i32, cam_r: *const f64, cam_p: *const f64, k: *const f64, ns: i32, poses: *const f64, cols: *const f32) -> i32;
+    fn pam_raster_submit_objs(r: *mut Raw, b: i32, cam_r: *const f64, cam_p: *const f64, k: *const f64, ns: i32, poses: *const f64, cols: *const f32, no: i32, opose: *const f64, omov: *const i32) -> i32;
     fn pam_raster_wait(r: *mut Raw, b: i32) -> i32;
     fn pam_raster_rgb(r: *mut Raw, b: i32) -> *mut u8;
     fn pam_raster_depth(r: *mut Raw, b: i32) -> *mut u16;
@@ -306,6 +307,20 @@ impl Raster {
     /// 칸 b(0 · 1)로 한 장을 GPU 에 올린다(기다리지 않음). 인자는 render 와 같다
     pub fn submit(&mut self, b: usize, cam_r: &[f64; 9], cam_p: &[f64; 3], k: &[f64; 4], poses: &[[f64; 12]], cols: &[[f32; 3]]) -> Result<(), String> {
         let rc = unsafe { pam_raster_submit(self.raw, b as i32, cam_r.as_ptr(), cam_p.as_ptr(), k.as_ptr(), poses.len() as i32, poses.as_ptr() as *const f64, cols.as_ptr() as *const f32) };
+        if rc != 0 {
+            return Err(err("렌더 실패"));
+        }
+        Ok(())
+    }
+
+    /// submit 과 같고, 물체 i(텍스처 칸 i)를 놓인 자리에서 objs[i] 변환(R 9 · p 3, 세계 → 세계)만큼 옮겨 그린다. None = 그대로
+    pub fn submit_objs(&mut self, b: usize, cam_r: &[f64; 9], cam_p: &[f64; 3], k: &[f64; 4], poses: &[[f64; 12]], cols: &[[f32; 3]], objs: &[Option<[f64; 12]>]) -> Result<(), String> {
+        let op: Vec<[f64; 12]> = objs.iter().map(|o| o.unwrap_or([0.0; 12])).collect();
+        let om: Vec<i32> = objs.iter().map(|o| o.is_some() as i32).collect();
+        let rc = unsafe {
+            pam_raster_submit_objs(self.raw, b as i32, cam_r.as_ptr(), cam_p.as_ptr(), k.as_ptr(), poses.len() as i32, poses.as_ptr() as *const f64, cols.as_ptr() as *const f32,
+                objs.len() as i32, op.as_ptr() as *const f64, om.as_ptr())
+        };
         if rc != 0 {
             return Err(err("렌더 실패"));
         }
