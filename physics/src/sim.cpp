@@ -79,6 +79,14 @@ pp_world* pp_world_load_string(const char* xml, const char* dir, char* err, int 
   return make_world(m, err, errlen);
 }
 
+// 같은 모델의 세계를 하나 더 (XML 을 다시 읽지 않고 모델을 복사). 상태는 모델 초기 상태
+pp_world* pp_world_copy(const pp_world* src, char* err, int errlen) {
+  if (!src) { put_err(err, errlen, "src 가 NULL"); return nullptr; }
+  mjModel* m = mj_copyModel(nullptr, src->m);
+  if (!m) { put_err(err, errlen, "모델 복사 실패"); return nullptr; }
+  return make_world(m, err, errlen);
+}
+
 void pp_world_destroy(pp_world* w) { delete w; }
 
 int pp_world_size(const pp_world* w, int which) {

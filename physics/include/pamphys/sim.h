@@ -17,6 +17,8 @@ int pp_sim_abi_version(void);
 pp_world* pp_world_load(const char* xml_path, char* err, int errlen);
 /* MJCF 문자열에서. dir: include · meshdir 같은 상대 경로의 기준 폴더 (so101 모델 폴더 등, NULL = 현재 폴더) */
 pp_world* pp_world_load_string(const char* xml, const char* dir, char* err, int errlen);
+/* 같은 모델의 세계를 하나 더 (XML 을 다시 읽지 않고 모델 복사, 초기 상태). 여러 세계를 스레드마다 돌릴 때 */
+pp_world* pp_world_copy(const pp_world* src, char* err, int errlen);
 void pp_world_destroy(pp_world* w);
 
 /* 크기: 0 = nq, 1 = nv, 2 = nu, 3 = nbody, 4 = ngeom, 5 = njnt */
