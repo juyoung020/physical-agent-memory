@@ -87,6 +87,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- An arm run opens the viewer in desk view by itself, framed once on the arm workspace (base ± 0.45 m) instead of the whole map.
 - The viewer listens on 127.0.0.1 by default (was 0.0.0.0): every fresh build no longer raises a Windows firewall prompt. Pass `--bind <address>` to serve another interface (for example the Tailscale address).
 - Every `--sim` sweep keeps the whole arm, jaws included, clear of the objects and rises over them when needed, so the physics sweep moves no object.
 - The scene stream header can carry the frame's joint angles; streams without them keep the 176-byte header.
@@ -129,6 +130,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **Breaking:** ObjectSAM segmentation, the SigLIP2 viewer text encoder, Depth Anything V2 depth and the ONNX Runtime dependency; `--seg`, `--conf` and `pam depthcmp` are gone and `--ep` / `--threads` are ignored.
 
 ### Fixed
+- The viewer arm and the held object glide between poses instead of stepping at the pose rate.
+- A released object no longer jumps back to where it was grasped before it settles at its new place in the viewer.
+- Points of objects that left the memory vanish at once in the viewer; they stay only while a map rebuild reloads the objects.
+- Close desk surfaces are no longer cut off in the viewer's desk view (near plane 6 mm instead of 5 cm).
 - `plan pick` turned the shoulder pan the wrong way when seeding the IK, so objects to the side (around 90°) were unreachable.
 - Live input that arrives slower than its timestamps (model depth) no longer gets every frame dropped as late, so the map and objects keep updating.
 - The gripper seen by the wrist camera no longer enters the point map or the object memory: `pam-arm` clears its pixels from the depth it streams.

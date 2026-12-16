@@ -68,7 +68,7 @@ While the gripper holds an object, the memory carries it with the gripper as one
   - Sim: held = both jaw pads touch the target; the pose is the physics pose of the object, tilt and swing included. The id is the scene index.
   - Real arm (`--live`, `--replay`): a grasp is the gripper closing and then stalling more than 0.1 rad above fully closed. The object frame is fixed in the camera at that moment (object pose(t) = camera pose(t) × offset at closing; the frame origin is the TCP with the world axes). The gripper closing 0.08 rad further means a drop, opening 0.15 rad means a release. The cleared box is 8 × 8 × 10 cm around the TCP. The id is `u32::MAX`.
 - **Memory (`ondevice`).** At the first grasp frame the nearest remembered object within 5 cm of the grasped pose takes the grasp. Its state becomes `held`, its points are cut from the point map (above desk + 4 mm), and every frame its cells and support move by the rigid change of the grasp pose. Pixels inside its box are not fused, it is not matched, merged, pruned or marked missing, and its old place is free. On release the state goes back to `seen` at the new pose. `view.json` gives a held object `"state": "held"` and `"carry": {"R", "p"}` (the pose its box and points file were written at); `pose.json` gives `"grasp": {"id", "R", "p"}` every frame. `pam-arm objects` and `plan pick` read the held object at its current pose (`z_range_mm` gives its bottom and top).
-- **Viewer.** The held object's points (in true colour, also with object points off), box, class box and label are drawn moved by `grasp × carry⁻¹`, so they follow the jaws between view writes.
+- **Viewer.** The held object's points (in true colour, also with object points off), box, class box and label are drawn moved by `grasp × carry⁻¹`, so they follow the jaws between view writes; the grasp pose glides between poses like the arm joints. On release the object stays at its last grasp pose until a view without `carry` places it.
 - **`--sim-save`** writes `held.txt` per frame: frame index, held 0/1 and the physics pose of the pick target's object frame (3×4 row-major, arm base frame).
 
 ## Depth providers (`--depth`)
@@ -208,7 +208,7 @@ ONDEVICE_MODELS=C:/ondevice/models ondevice --stream data/sim/gt.mmf  --stream-r
 
 For a live feed, pipe instead: `pam-arm --sim … --fps 4 | ondevice --stream - …`.
 
-Pages: `http://<pc>:8092/?desk&view=3d` and `:8093`. `?desk` scales the viewer to the desk: graph layers 0.3 m and 0.12 m apart, a finer grid, the fit and focus distances, a smaller camera glyph, and the 3D view without camera follow.
+Pages: `http://<pc>:8092/` and `:8093`. An arm run opens in desk view by itself (`?desk` forces it, `?desk=0` turns it off): graph layers 0.3 m and 0.12 m apart, a finer grid, the 3D view framed once on the arm workspace (base ± 0.45 m) without camera follow, focus distances, a 6 mm near plane, and a smaller camera glyph. The arm joints and a held object glide between poses.
 
 Models in `ondevice`:
 

@@ -253,8 +253,11 @@ const EDGE_COL = { place:0x5a5a5a, door:0xe67814, agent:0x286ee6, inter:0x969696
 // ---------------- three.js ----------------
 const host = $("view");
 const QS = new URLSearchParams(location.search);
-// ?desk: 로봇팔 책상 크기(약 1 m)로 그림 — 씬그래프 층 높이 · 표시 크기 · 화면 맞춤 · 격자를 SC 배로
-const DESK = QS.has("desk"), SC = DESK ? 0.12 : 1;
+// 책상 보기: 로봇팔 책상 크기(약 1 m)로 그림 — 씬그래프 층 높이 · 표시 크기 · 화면 맞춤 · 격자를 SC 배로.
+// 팔 실행(서버가 받침 고정 팔 모델이면 ARM_RUN 을 true 로 바꿔 보냄)은 저절로 책상 보기, ?desk 는 늘 켬, ?desk=0 은 끔
+const ARM_RUN = /*ARM_RUN*/false;
+const DESK = QS.has("desk") ? QS.get("desk") !== "0" : ARM_RUN, SC = DESK ? 0.12 : 1;
+const ARM_REACH = 0.45;   // 책상 보기 화면 맞춤: 팔 받침 ± 0.45 m(작업 공간), 지도 전체가 아님
 if (DESK) { const z = document.getElementById("n_objz"), h = document.getElementById("n_h"); z.value = 0.3; h.min = 0.03; h.value = 0.12;
   // 손목 카메라는 팔이 돌 때마다 방향이 크게 바뀐다: 따라가기 대신 책상 전체를 맞춘 3D 보기로 시작
   document.getElementById("c_chase").checked = false; document.getElementById("b_fit").textContent = "3D"; }
@@ -313,12 +316,14 @@ scene.add(gMap, gObjs, gGraph, gWalls, gRobot); gRobot.add(armGrp);
 const gScene = new THREE.Group(); scene.add(gScene);   // 3D map chunks: kept across object redraws, new chunks are appended
 // object held by the gripper: pose.json "grasp" {id, R, p} = its object-frame pose now; view.json object "carry" {R, p} = the pose its box was
 // written at, the loaded points file remembers its own. Its points, box, class box and labels are drawn moved by (now × written⁻¹), every pose
-let grasp = null;   // last pose.json grasp
+let grasp = null;   // last pose.json grasp (released: 놓은 뒤에도 carry 없는 view 가 올 때까지 마지막 자세를 유지)
+// 집은 물체 자세는 자세 사이에도 매끄럽게: graspCur 가 grasp 쪽으로 팔 관절과 같은 시간 상수로 다가감(stepArm)
+const graspCur = { p:new THREE.Vector3(), q:new THREE.Quaternion(), m:new THREE.Matrix4(), id:null }, graspTgt = { p:new THREE.Vector3(), q:new THREE.Quaternion() };
 const gHeldPts = new THREE.Group(), gHeldBox = new THREE.Group(), gHeldCls = new THREE.Group();
 for (const g of [gHeldPts, gHeldBox, gHeldCls]) { g.matrixAutoUpdate = false; scene.add(g); }
 const poseMat = c => new THREE.Matrix4().set(c.R[0][0], c.R[0][1], c.R[0][2], c.p[0], c.R[1][0], c.R[1][1], c.R[1][2], c.p[1], c.R[2][0], c.R[2][1], c.R[2][2], c.p[2], 0, 0, 0, 1);
 const heldObj = o => !!(grasp && o && o.id === grasp.id && o.carry);
-function heldMove(from) { return from ? poseMat(grasp).multiply(poseMat(from).invert()) : new THREE.Matrix4(); }
+function heldMove(from) { return from ? graspCur.m.clone().multiply(poseMat(from).invert()) : new THREE.Matrix4(); }
 function heldPos(o, p) { return heldObj(o) ? new THREE.Vector3(...p).applyMatrix4(heldMove(o.carry)).toArray() : p; }
 function placeHeld() {   // the held object's groups to its pose now
   const o = grasp && objs.get(grasp.id), ent = o && plyCache.get("p" + o.id);
@@ -329,9 +334,23 @@ function placeHeld() {   // the held object's groups to its pose now
 }
 function onGrasp(g) {
   const was = grasp ? grasp.id : null;
+  // 놓음: view 의 그 물체가 아직 carry(들고 있을 때 쓴 자세)를 가지면 마지막 집은 자세를 그대로 둔다 — 지우면 물체가 carry 자리로 되돌아갔다가
+  // 새 view 에서 놓은 자리로 다시 뛴다. carry 없는 view 가 오면 applyView 가 지움
+  if (!g && grasp) { const o = objs.get(grasp.id); if (o && o.carry) { grasp.released = true; return; } }
   grasp = g || null;
+  if (grasp) {
+    const m = poseMat(grasp), p = new THREE.Vector3(), q = new THREE.Quaternion(), s = new THREE.Vector3(); m.decompose(p, q, s);
+    graspTgt.p.copy(p); graspTgt.q.copy(q);
+    if (graspCur.id !== grasp.id) { graspCur.p.copy(p); graspCur.q.copy(q); graspCur.m.copy(m); graspCur.id = grasp.id; }   // 새로 집음: 바로 그 자세에서 시작
+  } else graspCur.id = null;
   if ((grasp ? grasp.id : null) !== was) queueObjects();
   placeHeld();
+}
+// 놓은 뒤 남겨 둔 집은 자세: 그 물체가 carry 없이(놓은 자리로) 온 view 에서 지움
+function releaseHeld() {
+  if (!grasp || !grasp.released) return;
+  const o = objs.get(grasp.id); if (o && o.carry) return;
+  grasp = null; graspCur.id = null; queueObjects(); placeHeld();
 }
 
 // ---------------- EDL (eye-dome lighting) ----------------
@@ -792,7 +811,8 @@ function bitmapTexture(bm) {
 // object points change version with every sighting: one load per object (the newest version is fetched when it ends) and at most
 // PLY_MAX at once, so stale versions no longer fill the browser's few connections to the board and starve the photos and the map
 const PLY_MAX = 3;
-const PLY_KEEP_MS = 10000;   // longest the points of objects that left stay drawn while the new ones load (drawObjects)
+const PLY_KEEP_MS = 10000;   // 다시 쌓기 때 떠난 물체 점을 새 점이 다 올 때까지 남기는 가장 긴 시간(drawObjects)
+let rebuildT = -1e9;   // 마지막 다시 쌓기(scene_points.run 바뀜)를 받은 시각, 끝나면 -1e9
 let plyBusy = 0;
 async function ensurePoints(o) {
   const src = o.points, key = "p" + o.id;
@@ -1148,7 +1168,7 @@ function octFrame() {
   const R = oct.cur; oct.box = R ? R.box : null; oct.meta = R ? R.meta : null;
   // floor pad and grid go under the point map: framed before the octree list came (occupancy grid box, z 0 … 2), they sat
   // above the map's floor and the half-transparent dark pad dimmed everything below it (a white desk drew grey)
-  if (oct.box) { if (!userMoved && !QS.get("cam") && !octFitted) fitView(planMode); else { const b = contentBox(); if (b) stageFor(b); } octFitted = true; }
+  if (oct.box) { if (!userMoved && !QS.get("cam") && !octFitted && !deskFitted) fitView(planMode); else { const b = contentBox(); if (b) stageFor(b); } octFitted = true; }
 }
 // file mode without the binary stream: the whole node list from octree.json
 async function loadOctree(o) {
@@ -1368,7 +1388,7 @@ function drawObjects() {  invalidate();
     if (o.points) ensurePoints(o);
     const ent = plyCache.get("p" + o.id);
     if (o.points && !(ent && (ent.geom || ent.failedAt))) waiting++;
-    if (ent) { ent.st = st; ent.voxel = o.points.voxel; }
+    if (ent) { ent.st = st; ent.state = o.state; ent.voxel = o.points.voxel; }
     const sel = selected === o.id;
     // points off: only the selected object, highlighted, and the held object in true colour (its map points are cut while it rides in the jaws)
     if (o.points && ent && ent.geom && (opt("c_points") || sel || held)) {
@@ -1382,18 +1402,19 @@ function drawObjects() {  invalidate();
     }
   }
   if (bx && bx.length) gObjs.add(boxLines(bx));
-  // a rebuild gives many objects new ids at once and their points load PLY_MAX at a time: the points of the objects that left stay drawn
-  // until the shown objects' points have loaded (at most PLY_KEEP_MS), so the map does not empty for those seconds; then they are freed
-  const now = performance.now(); let kept = false;
+  // 다시 쌓기(scene_points.run 바뀜)는 물체 번호를 한꺼번에 새로 주고 그 점은 PLY_MAX 개씩 받는다: 그 사이 떠난 물체 점만 지금 물체 점을
+  // 다 받을 때까지(길어야 PLY_KEEP_MS) 남겨 지도가 비지 않게 한다. 다시 쌓기 밖에서 떠난 물체 · gone 으로 떠난 물체는 바로 지움
+  const now = performance.now(), rb = now - rebuildT < PLY_KEEP_MS; let kept = false;
   for (const [k, e] of plyCache) {
     if (k === "pscene" || objs.has(+k.slice(1))) { delete e.left; continue; }
     e.left = e.left ?? now;
-    if (waiting && e.geom && now - e.left < PLY_KEEP_MS && opt("c_points")) {
+    if (rb && waiting && e.left >= rebuildT && e.state !== "gone" && e.geom && opt("c_points")) {
       const pts = new THREE.Points(e.geom, pointMat({ size:(e.voxel || 0.02) * opt("n_psize"), vertexColors:opt("s_pcolor") === "true colour", color:e.st ?? 0xc83cc8, square:false, front:true }));
       pts.userData.shared = true; gObjs.add(pts); kept = true;
     } else if (e.loading == null) { if (e.geom) e.geom.dispose(); plyCache.delete(k); }
   }
-  if (kept) setTimeout(queueObjects, PLY_KEEP_MS);
+  if (kept) setTimeout(queueObjects, rebuildT + PLY_KEEP_MS - now + 50);
+  if (!waiting) rebuildT = -1e9;   // 지금 물체 점을 다 받음: 다시 쌓기 끝
   placeHeld();
   drawClasses();
 }
@@ -1607,7 +1628,7 @@ function drawGraph() {
 // File mode: the robot group is built once (buildRobot) and only moved here. It used to be torn down and rebuilt on every
 // pose change, which also briefly put the box/cone stand-in back instead of the LIMO + OMX URDF model.
 function drawRobot() {
-  invalidate();
+  invalidate(); eeDirty = true;
   if (!view || !view.pose) return;   // keep the robot where it was; never drop the model for a view without a pose
   if (isHandheld() && view.cam) {   // handheld: built once, then moved and tilted toward the newest pose at display rate (stepHandheld)
     if (!robotGrp || !robotGrp.userData.hh) buildRobot();
@@ -2021,6 +2042,11 @@ renderer.domElement.addEventListener("pointerleave", () => { if (hoverId != null
 // toolbar: top view / fit
 // Content box: the point map when there is one, else the occupancy grid.
 function contentBox() {
+  // 책상 보기: 팔 받침 둘레 작업 공간(± ARM_REACH, 받침 기준 책상 면 z −0.015 ~ 0.35 m). 지도가 자라거나 다시 쌓여도 같은 틀
+  if (DESK) {
+    const c = armTgt.q ? armTgt.p : armLast && armLast.pos ? new THREE.Vector3(...armLast.pos) : new THREE.Vector3();
+    return new THREE.Box3(new THREE.Vector3(c.x - ARM_REACH, c.y - ARM_REACH, c.z - 0.015), new THREE.Vector3(c.x + ARM_REACH, c.y + ARM_REACH, c.z + 0.35));
+  }
   const b = new THREE.Box3();
   if (oct.box && opt("c_scene")) b.union(oct.box);
   // the occupancy grid covers the whole map at once (the point map arrives node by node after a rebuild): fit to both
@@ -2075,6 +2101,7 @@ function fitPlan(instant = true) {
 }
 // top = true: the plan view; false: the 3D view — 3/4 view from above (azimuth from the -x/-y corner, ~38° down), distance chosen so the box fills the view
 function fitView(top, instant = true) {
+  if (DESK) deskFitted = true;
   if (top !== planMode) { setPlan(top); instant = true; }
   if (top) { const b = contentBox(); if (b) stageFor(b); fitPlan(instant); return; }
   const b = contentBox(); if (!b) return;
@@ -2089,6 +2116,7 @@ function fitView(top, instant = true) {
   invalidate();
 }
 let userMoved = false;
+let deskFitted = false;   // 책상 보기: 작업 공간에 한 번 맞춘 뒤로는 지도가 자라거나 다시 쌓여도 저절로 다시 맞추지 않음(버튼은 맞춤)
 function setDemo(on) { controls.autoRotate = on; $("b_demo").classList.toggle("on", on); invalidate(); }
 function togglePanel(on) { document.body.classList.toggle("panel-open", on); $("b_panel").classList.toggle("on", document.body.classList.contains("panel-open")); }
 $("b_demo").onclick = () => { if (planMode && !controls.autoRotate) fitView(false); setDemo(!controls.autoRotate); };
@@ -2154,7 +2182,7 @@ function setChase(on) { $("c_chase").checked = on; $("c_chase").onchange(); }
 function press3D() {
   if (!planMode && !opt("c_chase") && view && view.cam) { setChase(true); return; }
   if (opt("c_chase")) setChase(false);
-  autoFit = true; if (LIVE && liveGrid && !oct.box) fitViewTo(liveGrid); else fitView(false, false);
+  autoFit = true; if (LIVE && liveGrid && !oct.box && !DESK) fitViewTo(liveGrid); else fitView(false, false);
 }
 $("b_top").onclick = () => { if (opt("c_chase")) setChase(false); autoFit = false; fitView(true, false); }; $("b_fit").onclick = press3D;
 addEventListener("keydown", e => {
@@ -2222,6 +2250,8 @@ function applyView(v) {
   // they are the only RGB in the scene
   if (pointsAuto && !opt("c_mono") && view.scene_points && (view.scene_points.octree || view.scene_points.submap) && $("c_points").checked) { pointsAuto = false; $("c_points").checked = false; }
   objs.clear(); for (const o of view.objects) objs.set(o.id, o);
+  { const run = view.scene_points && view.scene_points.run; if (!first && prev.run !== undefined && run !== prev.run) rebuildT = performance.now(); }   // 다시 쌓기 시작(drawObjects 가 떠난 점을 잠깐 남김)
+  releaseHeld();
   photoView();
   if (selected != null && !objs.has(selected)) selected = null;
   // geometry-relevant signature only: n_obs / last_seen / score change every keyframe and must not rebuild anything
@@ -2247,9 +2277,9 @@ function applyView(v) {
   Object.assign(prev, { obj:sObj, set:sSet, graph:sGraph, rooms:sRooms, grid:sGrid });
   // the pipeline re-stacked the map (leveling correction, loop closure): new run → refit once if the user has not moved the camera
   const run = view.scene_points && view.scene_points.run;
-  if (viewSeen && run !== prev.run && !userMoved) setTimeout(() => fitView(planMode, false), 1500);   // after the new map's first nodes arrive
+  if (viewSeen && run !== prev.run && !userMoved && !DESK) setTimeout(() => fitView(planMode, false), 1500);   // after the new map's first nodes arrive
   prev.run = run;
-  if (!viewSeen) { viewSeen = true; fitView(planMode);   // the plan view unless ?view=3d
+  if (!viewSeen) { viewSeen = true; if (!deskFitted) fitView(planMode);   // the plan view unless ?view=3d
     const qs = QS.get("sel"); if (qs && objs.has(+qs)) select(+qs); }   // ?sel=<id>: open with an object selected (demos, screenshots)
 }
 
@@ -2577,15 +2607,47 @@ async function loadRobotModel() {
   invalidate();
 }
 let armLast = null;
+// 팔은 자세가 올 때(약 10 Hz)만 바뀌지 않고 화면 주기마다 목표(armTgt) 쪽으로 다가간다(stepArm, 손카메라 stepHandheld 와 같은 시간 상수)
+const armTgt = { q:null, p:new THREE.Vector3(), r:new THREE.Quaternion() }, armCur = { q:null, p:new THREE.Vector3(), r:new THREE.Quaternion() };
+let armDt = 0.1, armLastT = 0;   // 자세 사이 초(EMA)
+const poseTau = dt => Math.min(0.1, Math.max(0.025, dt * 0.7));   // 다음 자세가 올 때쯤 따라잡는 시간 상수
 function placeArm(a) {
   armLast = a;
   if (!robotModel || robotModel.mount !== "fixed" || !a.q || !a.R) return;
   if (robotModel.root.parent !== armGrp) { armGrp.add(robotModel.root); robotEdges(); }
   const R = a.R, p = a.pos || [0, 0, 0];
-  armGrp.matrix.set(R[0][0], R[0][1], R[0][2], p[0], R[1][0], R[1][1], R[1][2], p[1], R[2][0], R[2][1], R[2][2], p[2], 0, 0, 0, 1);
-  armGrp.matrixWorldNeedsUpdate = true; armGrp.visible = true;
-  const vals = {}; robotModel.order.forEach((n, i) => { if (i < a.q.length) vals[n] = a.q[i]; });
+  armTgt.p.set(p[0], p[1], p[2]);
+  armTgt.r.setFromRotationMatrix(new THREE.Matrix4().set(R[0][0], R[0][1], R[0][2], 0, R[1][0], R[1][1], R[1][2], 0, R[2][0], R[2][1], R[2][2], 0, 0, 0, 0, 1));
+  armTgt.q = a.q.slice();
+  const now = performance.now() / 1000;
+  if (armLastT) { const g = now - armLastT; if (g > 0.002 && g < 0.5) armDt += (g - armDt) * 0.2; }
+  armLastT = now;
+  if (!armCur.q || armCur.q.length !== armTgt.q.length) { armCur.q = armTgt.q.slice(); armCur.p.copy(armTgt.p); armCur.r.copy(armTgt.r); applyArm(); }   // 처음: 바로 그 자세
+  armGrp.visible = true;
+}
+function applyArm() {
+  armGrp.matrix.compose(armCur.p, armCur.r, new THREE.Vector3(1, 1, 1)); armGrp.matrixWorldNeedsUpdate = true;
+  const vals = {}; robotModel.order.forEach((n, i) => { if (i < armCur.q.length) vals[n] = armCur.q[i]; });
   setJoints(vals);
+}
+// 화면 주기마다: 팔 관절 · 받침 자세 · 집은 물체 자세를 목표 쪽으로. 움직였으면 true
+function stepArm(dt) {
+  const k = 1 - Math.exp(-dt / poseTau(armDt));
+  let moved = false;
+  if (armCur.q && armTgt.q && robotModel && robotModel.root.parent === armGrp) {
+    let d = armCur.p.distanceTo(armTgt.p) + (1 - Math.abs(armCur.r.dot(armTgt.r)));
+    for (let i = 0; i < armCur.q.length; i++) d += Math.abs(armTgt.q[i] - armCur.q[i]);
+    if (d > 1e-5) {
+      for (let i = 0; i < armCur.q.length; i++) armCur.q[i] += (armTgt.q[i] - armCur.q[i]) * k;
+      armCur.p.lerp(armTgt.p, k); armCur.r.slerp(armTgt.r, k);
+      applyArm(); moved = true;
+    }
+  }
+  if (grasp && graspCur.id === grasp.id && graspCur.p.distanceTo(graspTgt.p) + (1 - Math.abs(graspCur.q.dot(graspTgt.q))) > 1e-6) {
+    graspCur.p.lerp(graspTgt.p, k); graspCur.q.slerp(graspTgt.q, k); graspCur.m.compose(graspCur.p, graspCur.q, new THREE.Vector3(1, 1, 1));
+    placeHeld(); moved = true;
+  }
+  return moved;
 }
 // The LIMO shell is white, like the map floor: tint it light blue-grey and draw dark edges so the silhouette reads on a white map.
 // The edges are found once the robot is shown, one mesh per idle slot (all at once they held the main thread ~0.5 s at start-up).
@@ -2626,7 +2688,9 @@ function buildJointPanel() {
   if (!isHandheld()) $("jdetails").style.display = "";
   $("j_home").onclick = () => setJoints(robotModel.home);
 }
+// 관절 칸은 펼쳐 있을 때만 맞춘다(팔이 화면 주기마다 움직이므로): 접혀 있다가 펼치면 그때 한 번
 function syncJointPanel() {
+  const d = $("jdetails"); if (!d || !d.open || d.style.display === "none") return;
   for (const n of JOINT_SLIDERS) { const e = $("js_" + n); if (e) { e.value = jointVal[n] ?? 0; $("jv_" + n).textContent = (jointVal[n] ?? 0).toFixed(2); } }
 }
 // wheel angles from the base motion: left/right wheel travel = forward distance ∓ yaw × half track, divided by the (scaled) wheel radius
@@ -2645,6 +2709,7 @@ function rollWheels() {
 }
 // ---- watching a grasp: close-up follow camera and the gripper-tip path (end-effector link of the URDF) ----
 let eeMark = null, eeTrace = null, eeN = 0, eeLast = null;
+let eeDirty = true;   // 관절이나 로봇 자세가 바뀐 뒤에만 집게 끝을 다시 잼(updateEE)
 const EE_MAX = 6000;
 function setupEE() {
   const g = robotModel.eeGroup; if (!g) return;
@@ -2655,7 +2720,8 @@ function setupEE() {
 }
 const _eeV = new THREE.Vector3();
 function updateEE() {
-  if (!eeMark || !robotModel || !robotModel.root.parent) return false;   // not attached to the robot pose yet
+  if (!eeDirty || !eeMark || !robotModel || !robotModel.root.parent) return false;   // nothing moved, or not attached to the robot pose yet
+  eeDirty = false;
   robotModel.root.updateWorldMatrix(true, true); eeMark.getWorldPosition(_eeV);
   if (eeLast && eeLast.distanceTo(_eeV) > 0.5) clearEE();   // the robot jumped (new run / pose reset): start a new path
   if ($("c_eetrace").checked && (!eeLast || eeLast.distanceTo(_eeV) > 0.004) && eeN < EE_MAX) {
@@ -2724,9 +2790,10 @@ function attachRobotModel() {
 function setJoints(vals) {
   if (!robotModel) return;
   for (const [n, v] of Object.entries(vals)) { const j = robotModel.joints[n]; if (j) { j.motion.quaternion.setFromAxisAngle(j.axis, v); if (JOINT_SLIDERS.includes(n)) jointVal[n] = v; } }
-  syncJointPanel(); invalidate();
+  eeDirty = true; syncJointPanel(); invalidate();
 }
 window.setJoints = setJoints;
+$("jdetails").addEventListener("toggle", syncJointPanel);
 function applyJointStream() {
   if (!robotModel || !jointsCur || !robotModel.order.length || !$("j_stream").checked) return;
   const vals = {}; robotModel.order.forEach((n, i) => { if (i < jointsCur.length) vals[n] = jointsCur[i]; });
@@ -2777,6 +2844,7 @@ let liveGrid = null, firstFit = false;
 // Live framing: the map grows while the robot explores, so the camera follows it (eased flight) until the user takes over.
 let autoFit = true, camGoal = null;
 function fitViewTo(g, instant) {
+  if (DESK) { if (!deskFitted) fitView(planMode, instant); return; }   // 책상 보기: 방 크기 틀 대신 팔 작업 공간
   if (planMode) { fitPlan(instant); if (camFromQuery()) camGoal = null; return; }
   const top = graphFloor ? graphFloor.pos[2] + 0.5 : 0;   // the scene graph's floor node stays in view
   const W = g.width * g.resolution, H = g.height * g.resolution, cx = g.origin[0] + W / 2, cy = g.origin[1] + H / 2, R = Math.max(W, H, 6, top * 1.5);
@@ -2911,7 +2979,7 @@ function stepRobot(now) {
   const k = 1 - Math.exp(-dt / 0.06);
   let dyaw = poseTgt.yaw - poseCur.yaw; dyaw = Math.atan2(Math.sin(dyaw), Math.cos(dyaw));
   poseCur.x += (poseTgt.x - poseCur.x) * k; poseCur.y += (poseTgt.y - poseCur.y) * k; poseCur.yaw += dyaw * k;
-  robotGrp.position.set(poseCur.x, poseCur.y, 0); robotGrp.rotation.z = poseCur.yaw;
+  robotGrp.position.set(poseCur.x, poseCur.y, 0); robotGrp.rotation.z = poseCur.yaw; eeDirty = true;
   rollWheels();
   return Math.abs(poseTgt.x - poseCur.x) + Math.abs(poseTgt.y - poseCur.y) + Math.abs(dyaw) > 1e-4;
 }
@@ -3179,6 +3247,7 @@ function frame() {
   const dtc = Math.min(0.1, (nowT - lastCamT) / 1000);
   if (stepCamera(dtc)) needsRender = true;
   if (stepHandheld(dtc)) needsRender = true;
+  if (stepArm(dtc)) needsRender = true;
   if (stepFollow(dtc)) needsRender = true;
   if (stepChase(dtc)) needsRender = true;
   if (updateEE()) needsRender = true;
@@ -3195,10 +3264,10 @@ function frame() {
   { const d = camera.position.distanceTo(controls.target);
     if (planMode) {   // plan: no fog; near/far hug the scene (the camera is far away: keeps the depth precision EDL needs)
       scene.fog.near = 1e5; scene.fog.far = 2e5;
-      const n = Math.max(0.05, d * 0.3); if (camera.near !== n) { camera.near = n; camera.far = d * 3 + 50; camera.updateProjectionMatrix(); }
+      const n = Math.max(0.05 * SC, d * 0.3); if (camera.near !== n) { camera.near = n; camera.far = d * 3 + 50; camera.updateProjectionMatrix(); }
     } else {
       scene.fog.near = d * 0.6; scene.fog.far = d * 2.2;   // fog follows the viewing distance: the focus stays clear at any zoom
-      if (camera.near !== 0.05) { camera.near = 0.05; camera.far = 500; camera.updateProjectionMatrix(); }
+      if (camera.near !== 0.05 * SC) { camera.near = 0.05 * SC; camera.far = 500; camera.updateProjectionMatrix(); }
     }
   }
   gMap.visible = opt("c_map") || planMode; grid.visible = !planMode; if (planMode) floorPad.visible = false;   // plan: the 2D map is the floor (white, walls black) on the light page
@@ -3219,6 +3288,7 @@ function frame() {
 loadRobotKind().then(invalidate);
 // 주소 뒤 ?c_scene=0&n_edl=0.6 처럼 체크 상자·숫자 칸 초기값을 정할 수 있음(시험·시연용)
 for (const [k, v] of new URLSearchParams(location.search)) { const e = document.getElementById(k); if (e && e.type === "checkbox" && e.checked !== (v === "1")) e.click(); else if (e && e.type === "number") { e.value = v; e.dispatchEvent(new Event("change")); } }
+if (DESK) fitView(planMode);   // 책상 보기: 자료가 오기 전부터 팔 작업 공간 틀(받침은 지도 원점)
 camFromQuery();
 // binary delta stream by default; ?legacy=1 (or ?poll=1: headless screenshot tools) keeps the JSON polling path
 startLive().then(live => { if (!live) { $("boot").classList.add("gone"); if (QS.get("legacy") === "1" || QS.get("poll") === "1" || !window.ReadableStream) startFileEvents(); else startDelta(); } });

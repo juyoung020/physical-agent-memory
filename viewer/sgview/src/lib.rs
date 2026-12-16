@@ -339,6 +339,22 @@ fn robot_kind(st: &State) -> Option<String> {
     None
 }
 
+/// 팔 실행인가: 이 빌드에 실린 로봇 모델이 받침 고정 팔(robot.json `"mount":"fixed"`)이거나 run 의 robot_footprint.json 이 SO-101 팔을 말할 때.
+/// 페이지는 이때 책상 보기(팔 작업 공간 틀)로 시작한다.
+fn arm_run(st: &State) -> bool {
+    let fixed = ROBOT_FILES.iter().any(|(n, b)| *n == "robot.json" && std::str::from_utf8(b).is_ok_and(|t| t.contains("\"mount\":\"fixed\"")));
+    fixed || robot_kind(st).is_some_and(|r| r.contains("so101"))
+}
+
+/// 팔 실행용 페이지: index.html 의 `/*ARM_RUN*/false` 를 true 로 바꾼 것(한 번 만들어 둠, ETag 는 내용마다 따로)
+fn index_html(arm: bool) -> &'static [u8] {
+    static ARM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if !arm {
+        return INDEX_HTML.as_bytes();
+    }
+    ARM.get_or_init(|| INDEX_HTML.replacen("/*ARM_RUN*/false", "true", 1)).as_bytes()
+}
+
 /// The wall map of the current `map.pgm` (cached by mtime+size; segments are recomputed only when the map file changes).
 fn wall_map(st: &State) -> Option<Arc<WallMap>> {
     let pgm_path = st.dir.join("map.pgm");
@@ -650,7 +666,7 @@ fn handle_one(s: &mut Vec<u8>, st: &Arc<State>, line: &str) {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let q = parse_query(query);
     match path {
-        "/" | "/index.html" => respond_static(&mut s, "text/html; charset=utf-8", INDEX_HTML.as_bytes()),
+        "/" | "/index.html" => respond_static(&mut s, "text/html; charset=utf-8", index_html(arm_run(st))),
         "/three.min.js" => respond_static(&mut s, "application/javascript", THREE_JS),
         "/GLTFLoader.js" => respond_static(&mut s, "application/javascript", GLTF_JS),
         _ if path.starts_with("/robot/") => match ROBOT_FILES.iter().find(|(n, _)| *n == &path["/robot/".len()..]) {
@@ -693,10 +709,8 @@ fn handle_one(s: &mut Vec<u8>, st: &Arc<State>, line: &str) {
         }
         "/api/mode" =>respond(&mut s, 200, "application/json", "", b"{\"live\":false}"),
         "/api/robot" => {
-            let body = match robot_kind(&st) {
-                Some(r) => format!("{{\"robot\":{}}}", serde_json::Value::String(r)),
-                None => "{\"robot\":null}".to_string(),
-            };
+            // robot: 지나온 길 이름표용 로봇 이름(모르면 null) · arm: 팔 실행(페이지가 책상 보기로 시작)
+            let body = serde_json::json!({"robot": robot_kind(&st), "arm": arm_run(&st)}).to_string();
             respond(&mut s, 200, "application/json", "", body.as_bytes())
         }
         "/bstream" => REQ.with(|r| r.borrow_mut().stream = Some(true)),

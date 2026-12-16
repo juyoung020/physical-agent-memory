@@ -13,8 +13,7 @@ Code-reading audit of master (47843d9), eight areas. Nothing here was measured; 
 7. **Affine depth fit extrapolated onto objects** (`gpu/cuda/chain.cu:154-183`): desk-only fit, objects 25–34 mm off. → Ridge toward scale-only, clamp `a`, fall back to scale below 15 % depth spread. (H, S)
 8. **Desk window can lock onto a box top; a failed fit passes raw depth silently** (`chain.cu:81-112, 177`). → Keep last good fit, pick the window nearest it, return an aligned flag. (H, S–M)
 9. **TSDF weight cap saturates after one frame** (`pipeline/src/chunks.rs:42, 186`): newest frame gets 55–69 %. → `w = min(1, (0.2/d)²)`. (H, S)
-10. **Viewer arm and held object step at 10 Hz; start 9 m away without `?desk`; departed points stay 10 s** (`viewer/sgview/assets/index.html` `placeArm`, `SC`, `PLY_KEEP_MS`). → Interpolate joints and grasp pose; server tells the page it is an arm run; keep leftovers only during a rebuild. Also near plane reset to 5 cm in desk mode (`:3201`). (H, S)
-11. **Names forced to top-1; vocabulary lacks dinosaur, cereal box, pencil case** (`pipeline/src/embed.rs:168`, `vocab/indoor.txt`). → Add names with descriptions; returning "object" below a confidence floor reverses a user decision (26-11-15) and needs sign-off. (H, S)
+10. **Names forced to top-1; vocabulary lacks dinosaur, cereal box, pencil case** (`pipeline/src/embed.rs:168`, `vocab/indoor.txt`). → Add names with descriptions; returning "object" below a confidence floor reverses a user decision (26-11-15) and needs sign-off. (H, S)
 
 ## Object memory (merge, held)
 
