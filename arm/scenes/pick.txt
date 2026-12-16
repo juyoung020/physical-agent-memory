@@ -1,0 +1,8 @@
+# 물리 집기 시험 책상: 집게(최대 93.5 mm)로 쥘 수 있는 좁은 물체를 팔 가까이. 물체 폴더는 data/sim/gso(git 밖)
+assets ../../data/sim/gso
+q -0.0092 -1.790 1.674 1.140 0.0015 -0.164
+mesh Crayola_Crayons_Washable_24_crayons     0.27  0.05  0.3
+mesh Vans_Cereal_Honey_Nut_Crunch_11_oz_box  0.30 -0.16  1.2
+mesh Great_Dinos_Triceratops_Toy             0.22  0.22  2.0
+mesh Cole_Hardware_Mug_Classic_Blue          0.40  0.02  0.4
+mesh 3M_Vinyl_Tape_Green_1_x_36_yd           0.20 -0.32  0.0

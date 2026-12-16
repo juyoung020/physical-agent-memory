@@ -17,6 +17,7 @@ path grid | ring               sweep (default grid)
 |---|---|---|
 | `arm/scenes/desk.txt` | 10 small objects (mugs, bowl, cereal box, toys, mouse, tape, pencil case, crayons) in front of the arm | `grid` |
 | `arm/scenes/ring.txt` | 10 objects around the arm, including large ones: a 4-slice toaster (29 × 32 × 19 cm), a 32 cm cast-iron pan, a 25 cm flower pot, a teapot, a shoe and a backpack | `ring` |
+| `arm/scenes/pick.txt` | 5 objects placed for picking (crayon box, cereal box, triceratops, blue mug, tape) | `grid` |
 
 The objects are Google Scanned Objects (CC BY 4.0) in `data/sim/gso/<name>/` (`meshes/model.obj` and `materials/textures/texture.png`).
 Download one with:
@@ -33,10 +34,22 @@ The arm meshes and the wrist camera come from `~/skillarm/models/so101/so101_tas
 - Camera pose and intrinsics come from `kin`: FK of the joint values and the MJCF wrist camera (fovy 39.7°).
 - The desk is a wood-grain plane at z = −0.015 m.
 - The gripper jaws are drawn from the arm meshes, so they show in the lower part of each photo.
-- Every sweep pose keeps the camera looking down at the desk (optical axis at least 17° below horizontal), outside every object's box and more than 6 cm from every object's surface, so the real arm could take the same path. For each desk point `view_ik_at` tries a list of (height, step back) camera placements in order, the low ones first, and takes the first clear one. Poses between two views that come too close to an object are dropped.
+- Every sweep pose keeps the camera looking down at the desk (optical axis at least 17° below horizontal), outside every object's box and more than 6 cm from every object's surface, so the real arm could take the same path. For each desk point `view_ik_at` tries a list of (height, step back) camera placements in order, the low ones first, and takes the first clear one. Poses between two views that come too close to an object are dropped. The clearance covers the camera; the jaws touch the triceratops, the blue mug and the bowl on `desk.txt` and the cereal box on `ring.txt`, and physics pushes those objects (see [Physics](#physics)).
 - `grid` sweep: the camera looks at a 4 × 8 grid of desk points (x 0.22–0.52 m, y −0.35–0.35 m) in a zigzag, mostly 0.16–0.24 m above the desk. 8 steps join each pair, 160 frames on `desk.txt`.
 - `ring` sweep: the shoulder pan turns from −105° to +105° (15° apart) on three circles around the base (radius 0.18, 0.28 and 0.38 m), circle by circle in a zigzag. The camera stands 0.26–0.46 m above the desk point and up to 0.24 m back towards the base. 6 steps join each pair, 144 frames on `ring.txt`.
 - Ground-truth depth is the optical-axis distance in mm.
+
+## Physics
+
+`arm/src/phys.rs` runs the scene in pam-physics (the CPU world C ABI, FP64, bit-identical to MuJoCo 4.0.1 `mj_step`; [physics/README.md](../physics/README.md#world-simulation-c-abi)).
+
+- **Scene.** `so101_task_robot.xml` (position actuators) is included with a desk plane at z = −0.015 m. Each object is a free body made of convex pieces: its mesh is cut into horizontal slabs about 12 mm high (at most 10), and each slab is the hull of its vertices plus the cut edges. The mass is half the box volume at 300 kg/m³, clamped to 0.03–1.5 kg, and is spread over the slabs by box volume. Contacts use `condim 6`, friction 1 / 0.01 / 0.002 and `solref 0.005`. Pairs of objects that start more than 1 mm inside each other are set not to collide with each other.
+- **Settling.** The arm is put at the start pose and held there by its actuators, and the objects settle for 1 s. The settled state is stored; every run starts from it (reset + set state), so runs are deterministic.
+- **Commands.** Joint targets move linearly between waypoints and are sent every 20 ms (50 Hz). A segment takes the largest joint change at 1 rad/s (2 rad/s for `rise` and `pre`), at least 0.2 s. The arm holds 0.2 s after `close` and 0.3 s at the end.
+- **Judging a pick.** Held = both jaw pads touch the target and it does not touch the desk. Lifted = it rose at least 60 mm. Disturbed = another object moved more than 5 mm. Failures, in order: `unstable`, `knocked` (the target was pushed more than 15 mm before the grasp; the run stops there), `not_held`, `not_lifted`, `disturbed`, `arm_contact` (an arm part touched another object), `desk_contact` (an arm part other than the jaw pads touched the desk).
+- **Candidates.** `plan pick` runs the collision-checked plan first, then every variant that the IK solves within the joint ranges: tilt 0–60° × azimuth 0, ±30° (tilted only) × grasp depth 25 or 12 mm below the top × squeeze 3 or 8 mm narrower than the width × approach distance 10, 7, 5 cm. The world is copied once per thread and the candidates are split over the threads; 35–63 candidates take 0.4–0.7 s on 32 threads. The winner is the passing candidate with the least disturbance, then the earliest.
+- **`--sim` sweep.** The arm targets follow the sweep, 0.1 s per frame. Objects the arm pushes are drawn at their new pose; when nothing moves more than 1 mm or 1°, frames are drawn from the scene as before.
+- **`--sim <scene> --pick <id>`.** Plans the pick (JSON on stderr), replays the chosen candidate in physics and streams one frame every 0.1 s with the arm at its simulated joint values.
 
 ## Depth providers (`--depth`)
 
