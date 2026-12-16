@@ -1,4 +1,4 @@
-// GPU 배치: 세계 하나 = 블록 하나. step(n) 은 커널 한 번에 n 단계를 끝까지 돈다 (호스트 왕복 없음).
+// GPU 배치: 세계 하나 = 스레드 하나. step(n) 은 커널 한 번에 n 단계를 끝까지 돈다 (호스트 왕복 없음).
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdlib>
@@ -46,24 +46,69 @@ __global__ void k_step(GModel m, char* arena, size_t stride, Caps cap, int nworl
   }
 }
 
-// 세계 하나 = 블록 하나: 상태를 공유 메모리에 올려 두고 n 단계를 돈 뒤 내린다
-__global__ void k_step_smem(GModel m, char* arena, size_t stride, Caps cap, int nworld, int nstep) {
-  extern __shared__ double smem_[];
-  char* sm = (char*)smem_;
-  int w = blockIdx.x;
+// 지역 메모리 세계: 스레드마다 작은 용량(kLocalNefc, kLocalNcon)의 세계를 지역 메모리에 두고 돈다.
+// 지역 메모리는 하드웨어가 스레드끼리 4 바이트씩 엇갈려 놓으므로 워프의 같은 칸 접근이 한 번에 모인다(coalesced).
+// 전역 세계(큰 용량)는 상태 입출력과, 작은 용량이 넘친 단계를 다시 도는 데만 쓴다. 충돌 작업 공간(s_col)은 전역.
+constexpr int kLocalBytes = 32 * 1024;
+constexpr int kLocalNefc = 48, kLocalNcon = 8;
+
+__device__ inline void cpy4(void* dst, const void* src, size_t bytes) {
+  int* d = (int*)dst;
+  const int* s = (const int*)src;
+  for (size_t i = 0; i < bytes / 4; i++) d[i] = s[i];
+}
+// 상태(time ~ qfrc_applied) + 카운터
+__device__ inline size_t state_bytes(const W& w) { return (size_t)((char*)w.xpos - (char*)w.time); }
+// get() 으로 읽는 배열 전부 (실제 개수만큼)
+__device__ void copy_fields(W& g, const W& l, const GModel& m) {
+  int nv = m.nv, ne = l.cnt[C_NEFC], nc = l.cnt[C_NCON];
+  cpy4(g.time, l.time, (size_t)((char*)l.contact - (char*)l.time));
+  cpy4(g.contact, l.contact, sizeof(Contact) * nc);
+  cpy4(g.cnt, l.cnt, 4 * C_SIZE);
+  cpy4(g.efc_type, l.efc_type, 4 * ne); cpy4(g.efc_id, l.efc_id, 4 * ne); cpy4(g.efc_state, l.efc_state, 4 * ne);
+  cpy4(g.efc_J, l.efc_J, 4 * (size_t)ne * nv);
+  real* const gs[] = {g.efc_pos, g.efc_margin, g.efc_frictionloss, g.efc_diagA, g.efc_D, g.efc_R, g.efc_vel, g.efc_aref, g.efc_b, g.efc_force};
+  const real* const ls[] = {l.efc_pos, l.efc_margin, l.efc_frictionloss, l.efc_diagA, l.efc_D, l.efc_R, l.efc_vel, l.efc_aref, l.efc_b, l.efc_force};
+  for (int k = 0; k < 10; k++) cpy4(gs[k], ls[k], 4 * ne);
+  cpy4(g.efc_KBIP, l.efc_KBIP, 16 * ne);
+}
+
+__global__ void k_step_local(GModel m, char* arena, size_t stride, Caps gcap, int nworld, int nstep) {
+  int w = blockIdx.x * blockDim.x + threadIdx.x;
   if (w >= nworld) return;
-  const double* g = (const double*)(arena + (size_t)w * stride);
-  double* s = (double*)sm;
-  for (size_t i = threadIdx.x; i < stride / 8; i += blockDim.x) s[i] = g[i];
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    W d;
-    bind(d, sm, m, cap);
-    for (int k = 0; k < nstep; k++) step(m, d, cap);
+  alignas(16) char buf[kLocalBytes];
+  W g, l;
+  bind(g, arena + (size_t)w * stride, m, gcap);
+  size_t used = bind(l, buf, m, Caps{kLocalNefc, kLocalNcon}, g.s_col);
+  size_t sb = state_bytes(l);
+  char* snap = buf + used;  // 단계 전 상태 (넘치면 전역에서 다시 돌 때 쓴다)
+  cpy4(l.time, g.time, sb);
+  cpy4(l.cnt, g.cnt, 4 * C_SIZE);
+  int last = -1;  // 마지막 단계를 돈 곳: 0 지역, 1 전역
+  for (int s = 0; s < nstep; s++) {
+    cpy4(snap, l.time, sb);
+    cpy4(snap + sb, l.cnt, 4 * C_SIZE);
+    int ov = l.cnt[C_OVERFLOW];
+    step(m, l, Caps{kLocalNefc, kLocalNcon});
+    last = 0;
+    if (l.cnt[C_OVERFLOW] != ov) {
+      cpy4(g.time, snap, sb);
+      cpy4(g.cnt, snap + sb, 4 * C_SIZE);
+      step(m, g, gcap);
+      cpy4(l.time, g.time, sb);
+      cpy4(l.cnt, g.cnt, 4 * C_SIZE);
+      last = 1;
+    }
   }
-  __syncthreads();
-  double* go = (double*)(arena + (size_t)w * stride);
-  for (size_t i = threadIdx.x; i < stride / 8; i += blockDim.x) go[i] = s[i];
+  if (last == 0) copy_fields(g, l, m);
+}
+
+// 지역 메모리 세계에 필요한 바이트 (지역 세계 + 단계 전 상태)
+static size_t local_bytes(const GModel& m) {
+  W t;
+  size_t used = bind(t, nullptr, m, Caps{kLocalNefc, kLocalNcon}, (char*)16);
+  size_t sb = (size_t)((char*)t.xpos - (char*)t.time);
+  return used + sb + 4 * C_SIZE;
 }
 
 // 단계별 시간 (clock64): 세계 0, 스레드 하나
@@ -154,7 +199,7 @@ Batch::Batch(const HostModel& hm, const BatchOptions& opt) : hm_(hm), opt_(opt) 
   Caps cap{nefc_, ncon_};
   W tmp;
   stride_ = (bind(tmp, nullptr, dm_, cap) + 255) / 256 * 256;
-  if (getenv("PP_VERBOSE")) fprintf(stderr, "세계 하나 %zu 바이트 (nefc %d, ncon %d)\n", stride_, nefc_, ncon_);
+  if (getenv("PP_VERBOSE")) fprintf(stderr, "세계 하나 %zu 바이트 (nefc %d, ncon %d), 지역 세계 %zu / %d 바이트\n", stride_, nefc_, ncon_, local_bytes(dm_), kLocalBytes);
   CK(cudaMalloc(&arena_, stride_ * opt.nworld));
   CK(cudaMemset(arena_, 0, stride_ * opt.nworld));
   reset();
@@ -170,11 +215,12 @@ void Batch::reset() {
   CK(cudaGetLastError());
 }
 void Batch::step(int nstep) {
-  if (stride_ <= 99 * 1024) {
-    CK(cudaFuncSetAttribute(k_step_smem, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)stride_));
-    k_step_smem<<<opt_.nworld, 32, stride_>>>(dm_, arena_, stride_, Caps{nefc_, ncon_}, opt_.nworld, nstep);
-  } else
-    k_step<<<(opt_.nworld + opt_.threads - 1) / opt_.threads, opt_.threads>>>(dm_, arena_, stride_, Caps{nefc_, ncon_}, opt_.nworld, nstep, 0);
+  int nb = (opt_.nworld + opt_.threads - 1) / opt_.threads;
+  // 세계가 적으면(워프에 스레드 몇 개) 모을 접근이 없어 복사 비용만 남는다: 16 세계부터 지역 세계
+  if (opt_.nworld >= 16 && local_bytes(dm_) <= (size_t)kLocalBytes)
+    k_step_local<<<nb, opt_.threads>>>(dm_, arena_, stride_, Caps{nefc_, ncon_}, opt_.nworld, nstep);
+  else
+    k_step<<<nb, opt_.threads>>>(dm_, arena_, stride_, Caps{nefc_, ncon_}, opt_.nworld, nstep, 0);
   CK(cudaGetLastError());
 }
 void Batch::forward() {
