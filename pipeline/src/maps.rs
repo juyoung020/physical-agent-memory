@@ -1771,6 +1771,10 @@ const SHAPE_FIND_OVL: f64 = 0.6;
 /// 작은 쪽 점이 큰 쪽 완성 부피에 이 몫 이상 들면 같은 물체(한 물체를 조각으로 나눠 잡음), 한 장면에 따로 보인 짝은 SHAPE_STACK 이상
 const SHAPE_IN: f32 = 0.8;
 const SHAPE_STACK: f32 = 0.9;
+/// 테두리 검출: 관측 수 비(많은 쪽 ≥ 적은 쪽 × HALO_OBS) · 적은 쪽 관측 중 함께 잡힌 몫 · 적은 쪽 모양이 감싼 많은 쪽 점 몫
+const HALO_OBS: u32 = 4;
+const HALO_TOGETHER: f32 = 0.8;
+const HALO_COVER: f32 = 0.7;
 /// 몫을 셀 때 쓰는 점 수 상한(고르게 건너뜀)
 const SHAPE_SAMPLE: usize = 256;
 
@@ -1816,6 +1820,18 @@ fn same_thing(a: &Obj, b: &Obj, inter: usize, sup: f64) -> bool {
         && within(&union_ext(a, b), PIECE_MAX)
     {
         common::info!("merge(shape): {}#{} 점 {:.0} % 가 {}#{} 완성 부피 안", small.name, small.id, c * 100.0, big.name, big.id);
+        return true;
+    }
+    // 테두리 검출: 관측이 훨씬 적은 쪽이 거의 늘 다른 쪽과 한 장면에 함께 잡혔고, 그 모양이 다른 쪽 점을 대부분 감쌈(한 물체를 둘레까지 크게 덮은 마스크)
+    let (few, many) = if a.n_obs <= b.n_obs { (a, b) } else { (b, a) };
+    if few.n_obs >= 3
+        && few.n_obs * HALO_OBS <= many.n_obs
+        && together_n(a, b) as f32 >= HALO_TOGETHER * few.n_obs as f32
+        && let Some(c) = shape_cover(few, many)
+        && c >= HALO_COVER
+        && within(&union_ext(a, b), PIECE_MAX)
+    {
+        common::info!("merge(halo): {}#{}({} 회) 모양이 {}#{}({} 회) 점 {:.0} % 를 감쌈", few.name, few.id, few.n_obs, many.name, many.id, many.n_obs, c * 100.0);
         return true;
     }
     same_thing_cells(a, b, inter, sup)

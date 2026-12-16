@@ -20,6 +20,7 @@ The volume of a shape is its points voxelised at 1 cm, with each column filled f
 
 - **Pieces.** When at least 80 % of the smaller object's points lie inside the larger object's volume and the merged box fits one desk object (0.40 × 0.30 × 0.30 m), they are one object (`merge(shape)`). If the two were detected separately in one frame, 90 % must lie inside (a box split at its label band into an upper and a lower piece).
 - **Attach.** A detection joins an object that has a shape only if more than 30 % of its points fall over that volume's footprint (any height, within one cell), unless its coarse-cell overlap with the object is above 0.6. The footprint test keeps the lower part of a box whose model-depth completion came out short from turning into a separate object.
+- **Halo.** When one object has at most a quarter of the other's observations, was detected in the same frame as the other in at least 80 % of its own observations, and its shape holds at least 70 % of the other's points, it is a mask that covered the other object with a wide margin, and the two join (`merge(halo)`).
 - Otherwise the cell rules (vote, shared piece, cap, crumb) and the photo rules decide. The two-masks rule (`split`) does not join objects detected together in four or more frames whose colour histograms differ (cosine below 0.8).
 
 ## Numbers
