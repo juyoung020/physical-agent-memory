@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- Each remembered object gets a smooth closed surface built from its completed shape and its well-seen points (`objects/O<id>_mesh.ply`, `view.json` `mesh`); the viewer draws it by default with the photo colour where a camera saw it and a soft tint where none did, hides the object's smeared points ("Points under surfaces" brings them back) and moves a held object's surface with the gripper.
+- `pam-arm check` reports how well the measured points, the points plus completion and the mesh cover the true surface (accuracy, completeness, F@5mm) and the mesh's hidden-part distance.
 - `pam-arm view <scene> [--pick <id>]`: maps a sim scene and plays the pick into the viewer on port 8092 with one command.
 - Objects in the memory get a completed shape with the hidden sides and back filled in (AdaPoinTr on hand-written CUDA kernels in `infer/`, laid over the measured points), saved as `objects/O<id>_shape.ply` and `view.json` `shape`, and drawn see-through in the viewer (toggle "Completed shape").
 - `pam-arm check` and `scan` report the hidden-part chamfer distance of each object, measured only and completed, and the completion time.
@@ -90,6 +92,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- `pam-arm objects` and `plan pick` size each object from its mesh when it has one (`shape_from`), so the side the camera never saw counts as part of it.
 - **호환 변경:** `pam-arm --sim` sends model depth (`moge:models/depth/moge2_b.onnx#affine+mvs`) by default instead of none; `--depth gt` sends the true depth.
 - Model files are found without `ONDEVICE_MODELS`: each file is looked up in `$ONDEVICE_MODELS`, the repository's `models/`, then `C:/ondevice/models`.
 - Model depth on objects is closer to the truth: the desk-plane fit keeps its slope near the plain scale instead of stretching a desk-only fit onto objects.

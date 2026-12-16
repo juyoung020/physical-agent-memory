@@ -147,6 +147,8 @@ fn flying(depth: &Depth, w: usize, h: usize, u: usize, v: usize, z: f64) -> bool
         .iter()
         .any(|&(x, y)| x < w && y < h && { let d = depth.at(y * w + x) as f64; d > 0.0 && (d - z).abs() > th })
 }
+/// 메시에 쓰는 완성 점 수(objects/O<id>_shape.ply 와 같은 수)
+const MESH_SHAPE_N: usize = 4096;
 const FLY_PX: usize = 2;
 const FLY_REL: f64 = 0.03;
 const FLY_ABS: f64 = 0.02;
@@ -3132,8 +3134,32 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
             let o = &mem.objs[i];
             if o.shape_stamp != o.shape_saved || (grown && o.carry.is_some()) { mem.shape_now(i) } else { None }
         };
+        // 메시: 모양(채운 완성 또는 관측 점만 둔 모양)이 바뀌었거나 쥔 물체를 옮겨 점을 다시 쓸 때. 짜기는 기록 줄에서
+        let mesh_src = {
+            let o = &mem.objs[i];
+            (o.shape.is_some() && (o.shape_stamp != o.mesh_saved || (grown && o.carry.is_some()))).then(|| (mem.shape_now(i), mem.solid_points(i)))
+        };
         let o = &mut mem.objs[i];
         let base = format!("objects/O{}", o.id);
+        if let Some((sp, obs)) = mesh_src {
+            let id = o.id;
+            out::lazy(&dir.join(format!("{base}_mesh.ply")), Box::new(move || {
+                let t0 = Instant::now();
+                // 완성 점은 MESH_SHAPE_N 개로 솎음(메시 칸보다 촘촘해 더 써도 면이 같고 짜기만 느려짐)
+                let sp = sp.map(|v| if v.len() > MESH_SHAPE_N { infer::nn::subsample(&v, MESH_SHAPE_N, id as u64) } else { v.to_vec() });
+                let m = infer::mesh::build(sp.as_deref(), &obs);
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                match m {
+                    Some(m) => {
+                        common::info!("메시 #{id}: 꼭짓점 {} · 삼각형 {} · {ms:.1} ms{}", m.v.len(), m.t.len(), if sp.is_some() { "" } else { " · 관측 점만" });
+                        infer::mesh::ply(&m)
+                    }
+                    None => infer::mesh::ply(&infer::mesh::Mesh { v: vec![], c: vec![], t: vec![] }),
+                }
+            }));
+            o.mesh_saved = o.shape_stamp;
+            o.mesh_ver += 1;
+        }
         if let Some(sp) = shape_pts {
             // 쥔 물체의 모양은 옮긴 점이라 시점(옛 자리)과 견줄 수 없다: 칸 겹침으로
             let vs: &[maps::ObjView] = if o.carry.is_some() { &[] } else { &o.views };
@@ -3191,6 +3217,10 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         // 완성 모양: 뒷면 · 가려진 면까지 채운 점(관측 점과 겹치는 점은 회색, 채운 점은 하늘색)
         if let Some(s) = o.shape.as_ref().filter(|s| s.filled) {
             e["shape"] = json!({"path": format!("{base}_shape.ply"), "stamp": o.shape_saved, "n": s.pts.len().div_ceil(SHAPE_PLY_STEP), "fit_mm": (s.fit_mm as f64 * 10.0).round() / 10.0, "ms": (s.ms as f64 * 10.0).round() / 10.0});
+        }
+        // 메시: 완성 점 + 믿을 만한 관측 점으로 짠 닫힌 면(관측 색, 못 본 쪽은 옅은 색). 뷰어 기본 그림 · 계획기 물체 모양
+        if o.mesh_ver > 0 {
+            e["mesh"] = json!({"path": format!("{base}_mesh.ply"), "stamp": o.mesh_ver, "filled": o.shape.as_ref().is_some_and(|s| s.filled)});
         }
         if o.crop.is_some() {
             e["rgbd"] = json!({"rgb": format!("{base}_rgb.jpg"), "mask": format!("{base}_mask.png"), "depth": format!("{base}_depth.png"), "v": o.crop_ver});

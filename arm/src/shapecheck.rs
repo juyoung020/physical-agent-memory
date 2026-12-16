@@ -92,5 +92,56 @@ pub fn eval(o: &sim::MeshObj, mem: &Path, vo: &serde_json::Value, floor_z: f64) 
         j["hid_acc_mm"] = serde_json::json!(acc);
         j["shape_ms"] = vo["shape"]["ms"].clone();
     }
+    // 겉면 전체(물체를 무엇으로 그리나): 관측 점 · 관측 점 + 완성 점 · 메시 면 점 → 진짜 표면
+    let gg = Grid::new(&gt, 0.005);
+    let sh = vo["shape"]["path"].as_str().and_then(|p| read_ply(&mem.join(p), floor_z));
+    let mut both = obs.clone();
+    both.extend(sh.iter().flatten().copied());
+    j["surf_obs"] = surf(&obs, &gt, &gg);
+    j["surf_both"] = surf(&both, &gt, &gg);
+    let mesh = match std::env::var("PAM_MESHX").ok() {
+        // 실험: 기억 파일(관측 점 · 완성 점)로 메시를 다시 짬
+        Some(x) => {
+            let op = infer::mesh::Opts::parse(&x);
+            let shape_on = !x.split(',').any(|k| k == "noshape");
+            let ob: Vec<([f32; 3], [u8; 3])> = obs.iter().map(|p| (*p, [128, 128, 128])).collect();
+            let t0 = std::time::Instant::now();
+            let m = infer::mesh::build_with(if shape_on { sh.as_deref() } else { None }, &ob, &op);
+            j["mesh_ms"] = serde_json::json!(t0.elapsed().as_secs_f64() * 1e3);
+            m
+        }
+        // 기억의 메시 파일: z 를 바닥 원점만큼 되돌림
+        None => vo["mesh"]["path"].as_str().and_then(|p| std::fs::read(mem.join(p)).ok()).and_then(|b| infer::mesh::read_ply(&b)).map(|mut m| {
+            for v in &mut m.v {
+                v[2] += floor_z as f32;
+            }
+            m
+        }),
+    };
+    if let Some(m) = mesh.filter(|m| !m.t.is_empty()) {
+        let ms = infer::mesh::sample(&m, GT_N);
+        j["surf_mesh"] = surf(&ms, &gt, &gg);
+        // 가려진 부분 CD(완성 모양과 같은 식): 가려진 진짜 점 → 관측 점 ∪ 메시, 관측에서 먼 메시 점 → 진짜 표면
+        let all: Vec<[f32; 3]> = obs.iter().chain(ms.iter()).copied().collect();
+        let ga = Grid::new(&all, 0.005);
+        let comp = mean(&hid.iter().map(|&i| ga.nearest(&gt[i]).map_or(0.0, |x| x.1)).collect::<Vec<_>>());
+        let newp: Vec<f32> = ms.iter().filter(|p| go.nearest(p).is_some_and(|x| x.1 > NEW_M)).map(|p| gg.nearest(p).map_or(0.0, |x| x.1)).collect();
+        let acc = if newp.is_empty() { comp } else { mean(&newp) };
+        j["hid_mesh_mm"] = serde_json::json!(0.5 * (comp + acc));
+    }
     Some(j)
+}
+
+/// 겉면 맞음: acc = 그린 점 → 진짜 표면 평균(mm), comp = 진짜 표면 → 그린 점 평균(mm), f5 = 5 mm 안 F 점수
+fn surf(rep: &[[f32; 3]], gt: &[[f32; 3]], gg: &Grid) -> serde_json::Value {
+    if rep.is_empty() {
+        return serde_json::Value::Null;
+    }
+    let gr = Grid::new(rep, 0.005);
+    let a: Vec<f32> = rep.iter().map(|p| gg.nearest(p).map_or(0.05, |x| x.1)).collect();
+    let c: Vec<f32> = gt.iter().map(|p| gr.nearest(p).map_or(0.05, |x| x.1)).collect();
+    let mean = |v: &[f32]| v.iter().map(|&x| x as f64).sum::<f64>() / v.len() as f64 * 1000.0;
+    let frac = |v: &[f32]| v.iter().filter(|&&x| x <= 0.005).count() as f64 / v.len() as f64;
+    let (p, r) = (frac(&a), frac(&c));
+    serde_json::json!({"acc": mean(&a), "comp": mean(&c), "f5": if p + r > 0.0 { 2.0 * p * r / (p + r) } else { 0.0 }})
 }

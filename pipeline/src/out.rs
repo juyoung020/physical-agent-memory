@@ -13,7 +13,7 @@ pub fn replace(tmp: &Path, dst: &Path) {
 }
 
 /// 기록할 내용: 바로 쓸 바이트, 또는 기록 줄에서 만들 바이트(PLY 짜기·PNG 압축 등 무거운 것)
-type Job = Box<dyn FnOnce() -> Vec<u8> + Send>;
+pub type Job = Box<dyn FnOnce() -> Vec<u8> + Send>;
 
 /// 비동기 기록: 켜 두면 파일 쓰기(와 PNG 압축)를 기록 줄(작업 풀에서 차례대로 도는 일, 스레드 없음)이 맡는다(보낸 순서대로 → view.json 은 그 앞 파일들 뒤에 바뀜).
 /// 줄에 이어 온 파일(물체 사진 3 장 + 점, 점 지도 노드 수십 개)은 걸기만 하고, 줄이 빌 때 뷰어(/stream)를 한 번만 깨움
@@ -38,6 +38,11 @@ pub fn io_lane() -> Option<&'static common::rt::SharedLane<()>> {
 /// 이미 만든 바이트를 그대로 넘겨 쓴다(복사 없이)
 pub fn write_owned(dst: &Path, bytes: Vec<u8>) {
     write_lazy(dst, Box::new(move || bytes));
+}
+
+/// 무거운 파일(메시 짜기 등)을 기록 줄에서 만들어 쓴다
+pub fn lazy(dst: &Path, job: Job) {
+    write_lazy(dst, job);
 }
 
 /// 바이트를 기록 줄에서 만들어 쓴다(기록 줄이 없으면 바로)

@@ -172,7 +172,9 @@
     <div class="num" title="label at most N objects still in place, by name: the largest of every class first, then the next largest of every class (0 = every object with its id); labels that would overlap another are left out">Max object name labels <input type="number" id="n_olmax" value="12" min="0" max="200" step="1"></div>
     <label class="row" title="short names beside each layer (3D map, objects, rooms)"><input type="checkbox" id="c_llabels"> Layer names</label>
     <label class="row"><input type="checkbox" id="c_points" checked> Segment points</label>
-    <label class="row" title="each object's hidden side and back, filled in by shape completion (AdaPoinTr): grey where a camera saw that surface, sky blue where it is filled in (drawn through the front face)"><input type="checkbox" id="c_shape" checked> Completed shape</label>
+    <label class="row" title="each object as a smooth closed surface built from its completed shape and its well-seen points: photo colour where a camera saw it, a soft tint where no camera did (back, bottom)"><input type="checkbox" id="c_mesh" checked> Object surfaces</label>
+    <label class="row" title="also draw the measured points and completed-shape points of objects that have a surface (hidden by default: model depth smears them)"><input type="checkbox" id="c_rawpts"> Points under surfaces</label>
+    <label class="row" title="completed-shape points (AdaPoinTr) of objects drawn as points (surfaces off, or Points under surfaces on): grey where a camera saw that surface, sky blue where it is filled in (drawn through the front face)"><input type="checkbox" id="c_shape" checked> Completed shape</label>
     <div class="num">Completed shape opacity <input type="number" id="n_shop" value="0.6" min="0.05" max="1" step="0.05"></div>
     <label class="row">Point colour
       <select id="s_pcolor"><option>true colour</option><option>state colour</option></select></label>
@@ -546,14 +548,15 @@ const pointUniforms = { scale:{ value:600 } };
 // The merged objects are the top layer: map points inside a registered object's box (centre ± extent / 2 + 3 cm) are not drawn,
 // so only the object's own RGB points stand there (objBoxes: up to OBJ_BOXES objects with points, most seen first).
 const OBJ_BOXES = 64;
-const monoUni = { on:{ value:1 }, zlo:{ value:0 }, zhi:{ value:2.5 }, ceil:{ value:1e9 }, floor:{ value:-1e9 }, nbox:{ value:0 },
+const monoUni = { on:{ value:1 }, cut:{ value:1 }, zlo:{ value:0 }, zhi:{ value:2.5 }, ceil:{ value:1e9 }, floor:{ value:-1e9 }, nbox:{ value:0 },
                   boxC:{ value:Array.from({ length:OBJ_BOXES }, () => new THREE.Vector4()) }, boxH:{ value:Array.from({ length:OBJ_BOXES }, () => new THREE.Vector4()) } };
-const MONO_GLSL = `uniform float uMono; uniform float uMapCeil; uniform float uMapFloor; uniform float uZlo; uniform float uZhi; uniform float uNBox; uniform vec4 uBoxC[${OBJ_BOXES}]; uniform vec4 uBoxH[${OBJ_BOXES}];
+const MONO_GLSL = `uniform float uMono; uniform float uObjCut; uniform float uMapCeil; uniform float uMapFloor; uniform float uZlo; uniform float uZhi; uniform float uNBox; uniform vec4 uBoxC[${OBJ_BOXES}]; uniform vec4 uBoxH[${OBJ_BOXES}];
   vec3 monoCol(float z){ float t = clamp((z - uZlo) / max(uZhi - uZlo, 0.3), 0.0, 1.0); return mix(vec3(0.12, 0.20, 0.31), vec3(0.58, 0.74, 0.90), t); }
   bool inObj(vec3 p){ for (int i = 0; i < ${OBJ_BOXES}; i++) { if (float(i) >= uNBox) break; if (all(lessThanEqual(abs(p - uBoxC[i].xyz), uBoxH[i].xyz))) return true; } return false; }`;
-const monoUniforms = () => ({ uMono:monoUni.on, uMapCeil:monoUni.ceil, uMapFloor:monoUni.floor, uZlo:monoUni.zlo, uZhi:monoUni.zhi, uNBox:monoUni.nbox, uBoxC:monoUni.boxC, uBoxH:monoUni.boxH });
+const monoUniforms = () => ({ uMono:monoUni.on, uObjCut:monoUni.cut, uMapCeil:monoUni.ceil, uMapFloor:monoUni.floor, uZlo:monoUni.zlo, uZhi:monoUni.zhi, uNBox:monoUni.nbox, uBoxC:monoUni.boxC, uBoxH:monoUni.boxH });
 function objBoxes() {   // registered objects (merged, with points loaded — no hole while they load) still in place, not structure, at most 2.5 m wide
-  const list = view ? view.objects.filter(o => o.points && (plyCache.get("p" + o.id) || {}).geom && o.state !== "gone" && !o.structural && Math.max(...o.extent) <= 2.5).sort((a, b) => (b.n_obs || 0) - (a.n_obs || 0)).slice(0, OBJ_BOXES) : [];
+  const loaded = o => (o.points && (plyCache.get("p" + o.id) || {}).geom) || (o.mesh && opt("c_mesh") && (plyCache.get("m" + o.id) || {}).geom);
+  const list = view ? view.objects.filter(o => loaded(o) && o.state !== "gone" && !o.structural && Math.max(...o.extent) <= 2.5).sort((a, b) => (b.n_obs || 0) - (a.n_obs || 0)).slice(0, OBJ_BOXES) : [];
   list.forEach((o, i) => { monoUni.boxC.value[i].set(o.pos[0], o.pos[1], o.pos[2], 0); monoUni.boxH.value[i].set(o.extent[0] / 2 + 0.03, o.extent[1] / 2 + 0.03, o.extent[2] / 2 + 0.03, 0); });
   monoUni.nbox.value = list.length;
 }
@@ -568,7 +571,7 @@ function pointMat({ size, color = 0xffffff, vertexColors = false, rim = 0, opaci
     vertexShader:`attribute vec3 color; uniform float uSize; uniform float uScale; varying vec3 vC; varying float vPx; varying float vPad; ${mono ? MONO_GLSL : ""}
       void main(){ vC = color;
         ${mono ? `{ vec3 wp = (modelMatrix * vec4(position, 1.0)).xyz;
-          if (wp.z > uMapCeil || wp.z < uMapFloor || (uMono > 0.5 && inObj(wp))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vPx = 1.0; vPad = 1.0; return; }   // height cut (ceiling; plan: PLAN_BAND) · a registered object stands here
+          if (wp.z > uMapCeil || wp.z < uMapFloor || (uObjCut > 0.5 && inObj(wp))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vPx = 1.0; vPad = 1.0; return; }   // height cut (ceiling; plan: PLAN_BAND) · a registered object stands here
           if (uMono > 0.5) vC = monoCol(wp.z); }` : ""}
         vec4 mv = modelViewMatrix * vec4(position,1.0); ${front ? "mv.xyz *= 0.996;" : ""}
         vPx = max(${square ? "2.0" : "3.0"}, uSize * uScale / -mv.z); vPad = vPx + ${square ? "0.0" : "3.0"}; gl_PointSize = vPad; gl_Position = projectionMatrix * mv; }`,
@@ -828,6 +831,7 @@ let rebuildT = -1e9;   // 마지막 다시 쌓기(scene_points.run 바뀜)를 �
 let plyBusy = 0;
 async function ensurePoints(o) { return ensurePly(o, o.points, "p" + o.id); }
 async function ensureShape(o) { return ensurePly(o, o.shape, "s" + o.id); }
+async function ensureMesh(o) { return ensurePly(o, o.mesh, "m" + o.id); }
 async function ensurePly(o, src, key) {
   if (!src || !src.path) return null;
   const c = plyCache.get(key);
@@ -838,7 +842,7 @@ async function ensurePly(o, src, key) {
   const carry = o.carry || null;   // held object: the pose this points file was written at
   plyCache.set(key, entry); pendingLoads++; plyBusy++;
   try {
-    const g = await loadPly("/file/" + src.path + "?v=" + src.stamp);
+    const g = await loadPly("/file/" + src.path + "?v=" + src.stamp, key[0] === "m");   // meshes: vertex normals for shading
     if (entry.geom) entry.geom.dispose();
     entry.geom = g; entry.gcarry = carry; delete entry.loading;
   } catch (e) { entry.loading = null; entry.failedAt = performance.now(); }
@@ -901,7 +905,7 @@ function subSplatMat() {
     uniforms:{ uSize:{ value:0.01 }, uScale:pointUniforms.scale, uMin:octUni.minPx, uMax:octUni.maxPx, uPass:octUni.pass, uDepth:octUni.depth, uRes:octUni.res, uNear:octUni.near, uFar:octUni.far, uBand:octUni.band, ...monoUniforms() },
     vertexShader:`attribute vec3 color; uniform float uSize; uniform float uScale; uniform float uMin; uniform float uMax; varying vec3 vC; varying float vR; varying float vZ; ${MONO_GLSL}
       void main(){ vec3 wp = (modelMatrix * vec4(position, 1.0)).xyz;
-        if (wp.z > uMapCeil || wp.z < uMapFloor || (uMono > 0.5 && inObj(wp))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vR = 0.0; vZ = 0.0; return; }   // height cut · a registered object stands here
+        if (wp.z > uMapCeil || wp.z < uMapFloor || (uObjCut > 0.5 && inObj(wp))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vR = 0.0; vZ = 0.0; return; }   // height cut · a registered object stands here
         vC = uMono > 0.5 ? monoCol(wp.z) : color; vec4 mv = modelViewMatrix * vec4(position, 1.0);
         gl_PointSize = clamp(uSize * uScale / -mv.z, uMin, uMax); vR = 0.5 * gl_PointSize * -mv.z / uScale; vZ = -mv.z; gl_Position = projectionMatrix * mv; }`,
     fragmentShader:SPLAT_FRAG, extensions:{ fragDepth:true } }));
@@ -1242,7 +1246,7 @@ function octMaterial() {
         if (vi < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vR = 0.0; vZ = 0.0; return; }
         float lv = nd.w - 16.0 * floor(nd.w / 16.0), sp = uVox * exp2(uDepthL - lv);
         vec3 wp = nd.xyz + position * sp * uG;
-        if (wp.z > uCeil || wp.z > uMapCeil || wp.z < uMapFloor || (uMono > 0.5 && inObj(wp))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vR = 0.0; vZ = 0.0; return; }   // ceiling cut (no re-upload) · a registered object stands here
+        if (wp.z > uCeil || wp.z > uMapCeil || wp.z < uMapFloor || (uObjCut > 0.5 && inObj(wp))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vR = 0.0; vZ = 0.0; return; }   // ceiling cut (no re-upload) · a registered object stands here
         vC = uMono > 0.5 ? monoCol(wp.z) : color; vec4 mv = modelViewMatrix * vec4(wp, 1.0);
         vec3 p = position; float idx = vi, d = 0.0;
         for (int i = 0; i < 8; i++) {
@@ -1400,13 +1404,23 @@ function drawObjects() {  invalidate();
     if (bx && held) gHeldBox.add(boxLines([o]));
     if (o.points) ensurePoints(o);
     const ent = plyCache.get("p" + o.id);
+    // smooth closed surface (completed shape + well-seen points): drawn instead of the smeared points unless "Points under surfaces"
+    if (o.mesh && opt("c_mesh")) ensureMesh(o);
+    const me = o.mesh && opt("c_mesh") ? plyCache.get("m" + o.id) : null;
+    const meshOn = !!(me && me.geom && me.geom.index && me.geom.index.count > 0), raw = !meshOn || opt("c_rawpts");
+    if (meshOn) {
+      const m = new THREE.Mesh(me.geom, surfMat(o.state === "gone" ? 0.35 : 1)); m.userData.shared = true;
+      // held: gHeldPts moves by now × (points pose)⁻¹; the mesh was written at its own pose
+      if (held && ent && ent.gcarry && me.gcarry) { m.matrixAutoUpdate = false; m.matrix.copy(poseMat(ent.gcarry).multiply(poseMat(me.gcarry).invert())); }
+      gO.add(m);
+    }
     if (o.points && !(ent && (ent.geom || ent.failedAt))) waiting++;
     if (ent) { ent.st = st; ent.state = o.state; ent.voxel = o.points.voxel; }
     const sel = selected === o.id;
     // points off: only the selected object, highlighted, and the held object in true colour (its map points are cut while it rides in the jaws)
     if (o.points && ent && ent.geom && (opt("c_points") || sel || held)) {
       const true_ = opt("s_pcolor") === "true colour" || (held && !opt("c_points"));
-      if (opt("c_points") || held) {
+      if ((opt("c_points") || held) && raw) {
         const m = pointMat({ size:(o.points.voxel || 0.02) * opt("n_psize") * (sel ? 1.25 : 1), vertexColors:true_, color:st, square:false, front:true });
         const pts = new THREE.Points(ent.geom, m); pts.userData.shared = true;   // geometry belongs to plyCache
         gO.add(pts);
@@ -1415,7 +1429,7 @@ function drawObjects() {  invalidate();
     }
     // completed shape: the hidden side and back filled by shape completion, see-through so the measured points stay in front
     // (grey = overlaps the measured points, sky blue = filled in)
-    if (o.shape && opt("c_shape")) {
+    if (o.shape && opt("c_shape") && raw) {
       ensureShape(o);
       const se = plyCache.get("s" + o.id);
       if (se && se.geom) {
@@ -1446,6 +1460,19 @@ function drawObjects() {  invalidate();
   if (!waiting) rebuildT = -1e9;   // 지금 물체 점을 다 받음: 다시 쌓기 끝
   placeHeld();
   drawClasses();
+}
+// object surface: photo vertex colours (sRGB bytes, drawn as is like the points) shaded by a fixed light from above-front plus a camera
+// light, so faces read as a solid without washing out the colour
+function surfMat(opacity = 1) {
+  return new THREE.ShaderMaterial({
+    uniforms:{ uOp:{ value:opacity } }, side:THREE.DoubleSide, transparent:opacity < 1, depthWrite:opacity >= 1,
+    vertexShader:`attribute vec3 color; varying vec3 vC; varying vec3 vN; varying vec3 vV;
+      void main(){ vC = color; vN = normalize(mat3(modelMatrix) * normal); vec4 wp = modelMatrix * vec4(position, 1.0); vV = normalize(cameraPosition - wp.xyz); gl_Position = projectionMatrix * viewMatrix * wp; }`,
+    fragmentShader:`uniform float uOp; varying vec3 vC; varying vec3 vN; varying vec3 vV;
+      void main(){ vec3 n = normalize(vN); if (!gl_FrontFacing) n = -n;
+        float d = 0.5 * max(dot(n, normalize(vec3(0.35, -0.45, 0.82))), 0.0) + 0.25 * max(dot(n, vV), 0.0);
+        gl_FragColor = vec4(vC * (0.48 + d), uOp); }`,
+  });
 }
 // ---------------- objects by class ----------------
 // One colour per class (fixed for the common ones, else from the name). Plan: a footprint rectangle per object; 3D: a box. Both are
@@ -2285,7 +2312,7 @@ function applyView(v) {
   photoView();
   if (selected != null && !objs.has(selected)) selected = null;
   // geometry-relevant signature only: n_obs / last_seen / score change every keyframe and must not rebuild anything
-  let sObj = ""; for (const o of view.objects) sObj += o.id + "|" + o.state + "|" + o.pos[0] + "," + o.pos[1] + "," + o.pos[2] + "|" + o.extent[0] + "," + o.extent[1] + "," + o.extent[2] + "|" + (o.points ? o.points.stamp : "") + "|" + (o.shape ? o.shape.stamp : "") + "|" + (o.rgbd ? 1 : 0) + "|" + (o.room ?? "") + ";";
+  let sObj = ""; for (const o of view.objects) sObj += o.id + "|" + o.state + "|" + o.pos[0] + "," + o.pos[1] + "," + o.pos[2] + "|" + o.extent[0] + "," + o.extent[1] + "," + o.extent[2] + "|" + (o.points ? o.points.stamp : "") + "|" + (o.shape ? o.shape.stamp : "") + "|" + (o.mesh ? o.mesh.stamp : "") + "|" + (o.rgbd ? 1 : 0) + "|" + (o.room ?? "") + ";";
   if (view.scene_points) sObj += "scene|" + (view.scene_points.octree ? "o" + view.scene_points.octree.run + ":" + view.scene_points.octree.ver : (view.scene_points.chunks ?? view.scene_points.stamp)) + "|" + view.scene_points.run + "|" + (view.scene_points.surface ? view.scene_points.surface.regions.map(r => r[3] * 1000 + (r[4] || 0)).reduce((a, b) => a + b, 0) : "");
   // graph: edges compared as text; the trajectory (grows every keyframe in a live run) only by its length, redrawn at most once a second
   const sGraph = JSON.stringify(view.graph.edges || []), sRooms = JSON.stringify(view.rooms), sGrid = JSON.stringify(view.grid);
@@ -3108,7 +3135,7 @@ function qualToggle(k) {
 // controls
 applyQuality();
 $("c_points").addEventListener("change", () => { pointsAuto = false; });
-for (const id of ["c_points", "c_shape", "n_shop", "c_scene", "n_sop", "n_ssize", "s_pcolor", "n_psize", "c_boxes", "c_cls", "c_struct", "c_gone", "c_ceil"]) $(id).onchange = () => { rebuildScene(); drawObjects(); drawGraph(); };
+for (const id of ["c_points", "c_mesh", "c_rawpts", "c_shape", "n_shop", "c_scene", "n_sop", "n_ssize", "s_pcolor", "n_psize", "c_boxes", "c_cls", "c_struct", "c_gone", "c_ceil"]) $(id).onchange = () => { rebuildScene(); drawObjects(); drawGraph(); };
 for (const id of ["g_on", "g_objs", "g_thumbs", "g_agents", "g_rooms", "g_intra", "g_inter", "n_objz", "n_h"]) $(id).onchange = drawGraph;
 $("c_mono").onchange = () => invalidate();   // a shader uniform (set every frame): no rebuild
 // Show panel (plan slide 7): switches bound to the same settings as the panel checkboxes
@@ -3304,7 +3331,7 @@ function frame() {
     }
   }
   gMap.visible = opt("c_map") || planMode; grid.visible = !planMode; if (planMode) floorPad.visible = false;   // plan: the 2D map is the floor (white, walls black) on the light page
-  monoUni.on.value = opt("c_mono") ? 1 : 0; monoUni.zhi.value = camTop > -1e8 ? Math.max(2.0, camTop + 1.2) : 2.5;   // map shade: floor (z 0) → about the ceiling (highest camera + 1.2 m)
+  monoUni.on.value = opt("c_mono") ? 1 : 0; monoUni.cut.value = opt("c_mono") || (opt("c_mesh") && !opt("c_rawpts")) ? 1 : 0;   // map points inside an object give way to its points or its surface monoUni.zhi.value = camTop > -1e8 ? Math.max(2.0, camTop + 1.2) : 2.5;   // map shade: floor (z 0) → about the ceiling (highest camera + 1.2 m)
   monoUni.ceil.value = planMode ? PLAN_BAND[1] : opt("c_ceil") || !(camTop > -1e8) ? 1e9 : camTop + 1.2;   // chunked map: same ceiling cut as the octree
   monoUni.floor.value = planMode ? PLAN_BAND[0] : -1e9;
   updatePointScale(); octUpdate(); subLod(); renderFrame(); flushRetired(); updateLabels();

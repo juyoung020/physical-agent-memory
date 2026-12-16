@@ -433,6 +433,9 @@ pub struct Obj {
     /// 완성 모양 판 번호(바뀔 때마다 +1, 뷰어가 파일을 다시 받음) · 파일로 쓴 판
     pub shape_stamp: u32,
     pub shape_saved: u32,
+    /// 메시 파일을 쓴 모양 판(shape_stamp) · 메시 판 번호(쓸 때마다 +1, 뷰어가 다시 받음)
+    pub mesh_saved: u32,
+    pub mesh_ver: u32,
 }
 
 impl Obj {
@@ -767,7 +770,7 @@ impl Memory {
                     extent: ext, last_seen: stamp, absent: 0.0, absent_cam: None, absent_spread: false, state: "seen", moved_from: None, moved_to: None, carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
                     crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![],
                     mdirty: true, solid: Default::default(), hist: Default::default(), emb: None, gcell: g,
-                    views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0,
+                    views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0,
                 });
                 self.centers.add(g, id);
                 self.at.insert(id, (self.objs.len() - 1) as u32);
@@ -919,6 +922,7 @@ impl Memory {
                 o.mdirty = true;
             }
             (o.shape_stamp, o.shape_saved) = (o.shape_stamp.max(p.shape_stamp + 1), p.shape_saved);
+            o.mesh_ver = o.mesh_ver.max(p.mesh_ver);
             n += 1;
         }
         // 짝이 없어 받은 id 를 그대로 쓴 물체가 다른 물체가 이어받은 id 와 같을 수 있다(중간 상태에서 이어 쌓은 물체는 지난번 번호대):
@@ -1295,6 +1299,15 @@ impl Memory {
     }
 
     /// 보여 줄 점: 여러 관측에서 지지받은 칸만, 중심에서 크게 벗어난 점 제외. pos·extent 도 다시 잰다.
+    /// 물체 i 의 굳은 칸 점(관측 수가 문턱 이상인 칸, 적으면 모든 칸)과 색: 메시 색 · 믿을 만한 관측 점
+    pub fn solid_points(&self, i: usize) -> Vec<([f32; 3], [u8; 3])> {
+        let o = &self.objs[i];
+        let (thr, sup) = (o.solid_thr(), self.sup);
+        let all = || o.cells.values().map(|v| ([v.sum[0] / v.n as f32, v.sum[1] / v.n as f32, v.sum[2] / v.n as f32], v.col));
+        let pts: Vec<_> = all().filter(|(p, _)| o.support.get(&key(&[p[0] as f64, p[1] as f64, p[2] as f64], sup)).copied().unwrap_or(0) >= thr).collect();
+        if pts.len() < 20 { all().collect() } else { pts }
+    }
+
     pub fn refresh(&mut self, i: usize) -> Vec<([f32; 3], [u8; 3])> {
         let o = &mut self.objs[i];
         let thr = o.solid_thr();

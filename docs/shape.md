@@ -10,7 +10,9 @@ Each object in the memory carries a completed shape: its measured points plus th
 4. **Completion** (`infer::complete`). The points are put in a canonical frame: up from gravity (forward kinematics) and the bottom on the desk. Four yaw hypotheses, spaced evenly from the main axis of the points' footprint, go through AdaPoinTr in one batch. Each output is scored on two terms: how well it fits the measured points, and how many completed points land in space a view saw as empty or below the desk. Seen-empty space starts 8 mm plus 5 % of the measured depth in front of a view's depth, which absorbs the 1–2 cm frame-to-frame error of model depth. A one-sided ICP (measured points → completion, nearest 90 %, similarity with scale 0.7–1.4) then lays the winner over the measured points. Nearest points come from a dense CSR grid.
 5. **Gate.** A completion that puts more than 30 % of its points into seen-empty space or below the desk is dropped. The object's shape becomes its measured points alone (`filled: false`), which still gives the merge rules a volume. Mugs with handles and open bowls fall here most often.
 6. **Memory.** The next write round stores the shape before merging. `objects/O<id>_shape.ply` holds 4,096 points: grey where one of the object's stored views saw that surface (within 1 cm + 3 % of the measured depth), sky blue where no view saw it (back, bottom, hidden sides). Model depth smears an object's edges backwards, so its measured points fill much of its volume; the view depth, not the measured points, tells the seen surface from the filled-in one. A held object's shape is coloured by its measured points, since its views belong to the old place. `view.json` gets `shape` with `path`, `stamp`, `n`, `filled`, `fit_mm` and `ms`. A held object's shape moves with the gripper.
-7. **Viewer.** "Completed shape" (on by default) draws the points see-through, opacity 0.6. The sky-blue filled-in points are drawn a second time after the finished frame, through the map and the object's measured front face, so the back of a box shows from the default camera. Gone objects keep only the plain see-through pass.
+7. **Mesh** (`infer::mesh`, on the write thread). Whenever the shape changes, and when a held object's points are rewritten, the object gets a closed surface. Input: the completion subsampled to 4,096 points, plus the object's well-seen measured points (cells with enough observations) that lie within 6 mm of the completion; measured points farther out are model-depth smear. An object whose completion was dropped is meshed from its measured points. The points go into cells of the object's longest side / 50 (2.5–8 mm); the footprint seen from above, holes filled, is laid on the lowest layer to close the bottom. The cells are dilated by two, the outside is flood-filled, and the rest is the solid; it is eroded by two again. The solid is blurred twice (1-2-1 per axis), the 0.6 level is extracted with surface nets and smoothed with four Taubin steps, which do not shrink it. Each vertex takes the distance-weighted colour of the measured points within 8 mm; where there are none (back, bottom), it takes the object's mean colour mixed half with grey. `objects/O<id>_mesh.ply` (binary, vertex xyz + rgb, triangles) and `view.json` `mesh` with `path`, `stamp` and `filled`.
+8. **Viewer.** "Object surfaces" (on by default) draws each object's mesh, lit by a fixed light from above-front plus a camera light. The object's measured points, its completed-shape points and the map points inside its box are hidden; "Points under surfaces" draws them again. A held object's mesh moves with the gripper like its points, and a gone object's mesh is see-through. With surfaces off, "Completed shape" draws the completion points see-through (opacity 0.6), and the sky-blue filled-in points a second time after the finished frame, through the map and the measured front face.
+9. **Planner.** `pam-arm objects` and `plan pick` measure each object (centre, main axis, width, top) from its mesh vertices when it has a mesh, else from its measured points (`shape_from`). The arm path is checked against those boxes.
 
 Replay runs (`det`) wait for pending completions at each write round, so results do not depend on GPU load.
 
@@ -68,6 +70,54 @@ The same scans on master: pick 4 / 5 (true) and 4 / 5 (model), desk 8 / 10 and 1
 The 21-object completion bench (`ada-cases`, true partial clouds from the sim views) gives a hidden-part CD of 14.2 mm measured only and 5.1 mm completed with 8 yaws and ICP.
 
 Kernel check: with TF32 off in the PyTorch reference, the CUDA output matches it to a max abs error of 1e-5–1e-6. On cases where coarse-score ties change the top-512 order, the outputs match once that order is forced (`ada --rank`).
+
+## Where the completion goes
+
+| place | uses |
+|---|---|
+| `view.json` | `shape` (completion points file, fit, time) and `mesh` (surface file) per object |
+| `objects/O<id>_shape.ply` | the completion, 4,096 points, seen grey and filled-in sky blue |
+| `objects/O<id>_mesh.ply` | the closed surface built from completion + well-seen points |
+| merge rules | the shape volume (1 cm columns): `merge(shape)`, attach by footprint, `merge(halo)`, apart |
+| `pam-arm objects`, `plan pick` | object centre, axis, width and top from the mesh; arm path checked against those boxes |
+| point map (`scene_points`) | measured points only; the viewer hides map points inside an object's box while its surface is drawn |
+
+## Surfaces
+
+`pam-arm check` compares what the viewer can draw for each matched object (held objects left out, their true place is the start) with 20,000 samples of the true surface: accuracy (drawn → true, mean mm), completeness (true → drawn, mean mm) and F at 5 mm. For the mesh, area-uniform samples of its triangles. "Hidden" is the hidden-part CD above with the mesh in place of the completion points. Replays, this version:
+
+| scene, depth | measured points | points + completion | mesh | hidden CD, completion → mesh | mesh build (median) |
+|---|---|---|---|---|---|
+| pick, true | 0.8 / 10.1 / 69 % | 2.6 / 4.9 / 77 % | 5.1 / 7.7 / 65 % | 7.8 → 7.4 mm | 6 ms |
+| pick, model | 5.7 / 8.4 / 60 % | 6.6 / 6.5 / 58 % | 8.0 / 9.0 / 47 % | 10.9 → 10.1 mm | 10 ms |
+| desk, true | 1.1 / 10.9 / 65 % | 3.4 / 5.3 / 76 % | 5.8 / 7.9 / 60 % | 8.6 → 7.6 mm | 7 ms |
+| desk, model | 8.1 / 8.8 / 55 % | 9.0 / 6.4 / 55 % | 12.5 / 10.5 / 32 % | 13.1 → 12.7 mm | 11 ms |
+| mix1, true | 1.2 / 14.7 / 62 % | 2.7 / 10.1 / 71 % | 4.8 / 13.5 / 59 % | 13.7 → 10.9 mm | 7 ms |
+| mix1, model | 9.9 / 14.7 / 50 % | 10.3 / 11.1 / 50 % | 14.3 / 14.3 / 35 % | 20.4 → 16.7 mm | 10 ms |
+| mix2, true | 5.5 / 25.9 / 49 % | 8.4 / 14.6 / 54 % | 13.8 / 18.5 / 34 % | 17.1 → 17.9 mm | 12 ms |
+| mix2, model | 12.6 / 18.3 / 43 % | 13.2 / 10.9 / 43 % | 16.2 / 15.3 / 24 % | 17.3 → 16.8 mm | 12 ms |
+
+The mesh fills the hidden side better than the completion points in seven of eight runs. As a whole surface it is less accurate than the points: it closes the mouths of mugs and bowls and wraps the noise of the completion, while the points score on the well-seen front. Found objects, extra objects, position error and completion time are the same as without the mesh.
+
+Variants, rebuilt from the same replays' memory files (`PAM_MESHX=<key=value,…> pam-arm check …`; mean of the four scenes; accuracy / completeness / F5, hidden CD, build time):
+
+| variant | true depth | model depth |
+|---|---|---|
+| completion points (reference) | 4.3 / 8.7 / 70 %, 11.8 mm | 9.8 / 8.7 / 52 %, 15.4 mm |
+| cells, /40, iso 0.5 | 8.1 / 11.7 / 50 %, 10.8 mm, 6 ms | 13.8 / 12.6 / 31 %, 13.7 mm, 7 ms |
+| **cells, /50, iso 0.6 (used)** | 7.3 / 11.8 / 54 %, 10.8 mm, 8 ms | 12.6 / 12.2 / 35 %, 13.6 mm, 11 ms |
+| cells, /50, iso 0.8 | 7.0 / 13.5 / 52 %, 11.2 mm | 11.3 / 12.6 / 37 %, 13.7 mm |
+| cells, one or two extra erosions | 7.0–7.6 / 16.5–22.4 / 28–50 % | 9.1–10.4 / 13.5–15.6 / 33–38 % |
+| signed distance (Hoppe), σ = 1 cell, /40 | 10.3 / 7.2 / 52 %, 10.8 mm, 21 ms | 14.4 / 7.4 / 40 %, 14.4 mm, 30 ms |
+| signed distance, /50, σ 1, blur 2 | 8.7 / 8.8 / 56 %, 11.2 mm, 13 ms | 12.8 / 9.3 / 41 %, 14.3 mm, 20 ms |
+| signed distance, /60, σ 0.6, faces > 1 cell from points cut | 6.7 / 8.1 / 66 %, 10.7 mm, 45 ms | 9.8 / 8.3 / 50 %, 13.3 mm, 80 ms |
+| signed distance, σ 2, radius 4 cells | 9.4 / 8.6 / 54 %, 11.7 mm | 14.2 / 9.7 / 38 %, 15.0 mm |
+| signed distance, box or upright cylinder fitted when it fits within 1–1.5 cells | 7.6–8.1 / 8.2–10.1 / 56–59 % | same as without (rarely fits) |
+| signed distance, measured points only, faces > 1.5 cells from points cut | 5.1 / 10.4 / 63 %, 13.3 mm | 11.2 / 8.8 / 47 %, 15.1 mm |
+| signed distance, all measured points / completion only | within about 1 mm of the 6 mm rule | within about 1 mm |
+| last three completions together (replay, signed distance /60) | pick 7.9, desk 7.6, mix1 11.9 mm | pick 8.8, desk 14.4, mix1 19.7 mm (one completion: 10.1, 12.5, 17.0) |
+
+Signed distance follows the middle of the point noise, so it scores better on the whole surface, but on the screen it shows the completion's centimetre-scale lumps as dents. Cutting faces far from the points scores best and leaves the surface full of holes wherever the 4,096 completion points are sparse. The cell surface is the one the viewer draws: closed, smooth, with the box faces flat and the mug mouth open where the measured points show it, and the best hidden-part distance. Fusing the last three completions made desk and mix1 worse. Only AdaPoinTr (PCN weights) is on this machine; another completion model or fine-tuning on the sim objects was not tried.
 
 ## Pick run: the blue mug
 

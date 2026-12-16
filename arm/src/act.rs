@@ -52,6 +52,8 @@ pub struct Obj {
     pub top: f64,
     pub bottom: f64,
     pub n_pts: usize,
+    /// 모양을 물체 메시에서 잼(아니면 관측 점)
+    pub from_mesh: bool,
 }
 
 impl Obj {
@@ -95,11 +97,17 @@ pub fn load(mem: &Path, floor_z: f64) -> Result<Vec<Obj>, String> {
         }
         let f3 = |k: &str| -> Option<[f64; 3]> { let x = o[k].as_array()?; Some([x[0].as_f64()?, x[1].as_f64()?, x[2].as_f64()?]) };
         let (Some(id), Some(pos), Some(ext)) = (o["id"].as_u64(), f3("pos"), f3("extent")) else { continue };
-        let pts: Vec<V3> = o["points"]["path"]
-            .as_str()
-            .and_then(|r| std::fs::read(mem.join(r)).ok())
-            .map(|b| ply_points(&b).into_iter().map(|p| [p[0], p[1], p[2] + floor_z]).filter(|p| p[2] > kin::DESK_Z + 0.004).collect())
-            .unwrap_or_default();
+        // 모양: 물체 메시(완성 + 믿을 만한 관측으로 짠 닫힌 면)의 꼭짓점, 없으면 관측 점(모델 깊이 번짐 포함)
+        let read = |k: &str| -> Vec<V3> {
+            o[k]["path"]
+                .as_str()
+                .and_then(|r| std::fs::read(mem.join(r)).ok())
+                .map(|b| ply_points(&b).into_iter().map(|p| [p[0], p[1], p[2] + floor_z]).filter(|p| p[2] > kin::DESK_Z + 0.004).collect())
+                .unwrap_or_default()
+        };
+        let mesh = read("mesh");
+        let from_mesh = mesh.len() >= 30;
+        let pts = if from_mesh { mesh } else { read("points") };
         let base = Obj {
             id,
             name: o["name"].as_str().unwrap_or("").to_string(),
@@ -113,6 +121,7 @@ pub fn load(mem: &Path, floor_z: f64) -> Result<Vec<Obj>, String> {
             top: kin::DESK_Z + ext[2],
             bottom: kin::DESK_Z,
             n_pts: pts.len(),
+            from_mesh,
         };
         out.push(shape(base, &pts));
     }
@@ -140,6 +149,7 @@ pub fn load_scene(scene: &sim::Scene) -> Vec<Obj> {
                 top: m.center[2] + m.extent[2] / 2.0,
                 bottom: m.center[2] - m.extent[2] / 2.0,
                 n_pts: pts.len(),
+                from_mesh: false,
             };
             shape(base, &pts)
         })
@@ -375,6 +385,7 @@ pub fn objects(mem: &Path, floor_z: f64, robot_xml: &Path) -> Result<Value, Stri
                 "dist_from_base_mm": r1(o.c[0].hypot(o.c[1]) * 1000.0),
                 "graspable_width": o.wid + GRIP_CLEAR <= open,
                 "shape_points": o.n_pts,
+                "shape_from": if o.from_mesh { "mesh" } else { "points" },
             })
         })
         .collect();

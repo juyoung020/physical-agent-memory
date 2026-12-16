@@ -43,6 +43,11 @@ pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<serde_json::Value, 
     let (mut sxy, mut sz, mut n) = (0.0, 0.0, 0);
     // 가려진 부분 CD(짝지은 물체): 관측 점만 · 완성 모양
     let (mut h_obs, mut h_shape, mut n_shape, mut ms) = (vec![], vec![], 0usize, vec![]);
+    let mut h_mesh = vec![];
+    // 겉면(관측 점 · 관측 + 완성 점 · 메시): [acc, comp, f5] 합과 수
+    let mut sf = [[0f64; 3]; 3];
+    let mut nsf = [0usize; 3];
+    let mut mesh_ms = vec![];
     let mem_dir = if mem.is_dir() { mem.to_path_buf() } else { mem.parent().unwrap_or(Path::new(".")).to_path_buf() };
     for (i, t) in sc.objs.iter().enumerate() {
         let row = match ti[i] {
@@ -67,6 +72,25 @@ pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<serde_json::Value, 
                     if let Some(x) = s["shape_ms"].as_f64() {
                         ms.push(x);
                     }
+                    // 메시 없는 물체는 완성 모양(없으면 관측 점) 값
+                    if let Some(x) = s["hid_mesh_mm"].as_f64().or(s["hid_shape_mm"].as_f64()).or(s["hid_obs_mm"].as_f64()) {
+                        h_mesh.push(x);
+                    }
+                    // 쥔 물체는 진짜 자리(장면 처음)와 견줄 수 없어 겉면 평균에서 뺌
+                    let held = o.4["state"].as_str() == Some("held");
+                    for (k, key) in ["surf_obs", "surf_both", "surf_mesh"].iter().enumerate().filter(|_| !held) {
+                        // 메시가 없는 물체는 관측 점 그대로(평균이 메시 있는 물체만 고르지 않게)
+                        let v = if s[*key].is_object() { &s[*key] } else { &s["surf_obs"] };
+                        if v.is_object() {
+                            for (q, f) in ["acc", "comp", "f5"].iter().enumerate() {
+                                sf[k][q] += v[*f].as_f64().unwrap_or(0.0);
+                            }
+                            nsf[k] += 1;
+                        }
+                    }
+                    if let Some(x) = s["mesh_ms"].as_f64() {
+                        mesh_ms.push(x);
+                    }
                     r["shape"] = s;
                 }
                 r
@@ -77,13 +101,28 @@ pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<serde_json::Value, 
     }
     let mean = |v: &[f64]| if v.is_empty() { serde_json::Value::Null } else { serde_json::json!(v.iter().sum::<f64>() / v.len() as f64) };
     ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    mesh_ms.sort_by(|a: &f64, b| a.partial_cmp(b).unwrap());
+    let surface: serde_json::Map<String, serde_json::Value> = ["obs", "obs_shape", "mesh"]
+        .iter()
+        .enumerate()
+        .map(|(k, n)| {
+            let v = if nsf[k] > 0 {
+                serde_json::json!({"acc_mm": sf[k][0] / nsf[k] as f64, "comp_mm": sf[k][1] / nsf[k] as f64, "f5": sf[k][2] / nsf[k] as f64})
+            } else {
+                serde_json::Value::Null
+            };
+            (n.to_string(), v)
+        })
+        .collect();
     let extra: Vec<serde_json::Value> = objs.iter().zip(&oj).filter(|(_, m)| !**m).map(|(o, _)| serde_json::json!({"id": o.0, "name": o.1, "pos": o.2})).collect();
     Ok(serde_json::json!({
         "found": n, "truth": sc.objs.len(), "extra": extra.len(),
         "mean_xy_err_mm": if n > 0 { sxy / n as f64 * 1000.0 } else { 0.0 },
         "mean_abs_z_err_mm": if n > 0 { sz / n as f64 * 1000.0 } else { 0.0 },
-        "hidden_cd_obs_mm": mean(&h_obs), "hidden_cd_shape_mm": mean(&h_shape), "shaped": n_shape,
+        "hidden_cd_obs_mm": mean(&h_obs), "hidden_cd_shape_mm": mean(&h_shape), "hidden_cd_mesh_mm": mean(&h_mesh), "shaped": n_shape,
         "shape_ms_median": ms.get(ms.len() / 2).copied(), "shape_ms_max": ms.last().copied(),
+        "surface": surface,
+        "mesh_ms_median": mesh_ms.get(mesh_ms.len() / 2).copied(),
         "objects": rows, "extra_objects": extra,
     }))
 }
@@ -95,11 +134,18 @@ pub fn print(j: &serde_json::Value) {
     let f1 = |v: &serde_json::Value| v.as_f64().map_or("-".into(), |x| format!("{x:.1}"));
     println!("가려진 부분 CD: 관측 점만 {} mm · 완성 모양 {} mm(모양 있는 물체 {}) · 완성 시간 중앙 {} ms(최대 {})",
         f1(&j["hidden_cd_obs_mm"]), f1(&j["hidden_cd_shape_mm"]), j["shaped"], f1(&j["shape_ms_median"]), f1(&j["shape_ms_max"]));
+    let s = &j["surface"];
+    let g = |k: &str| format!("{}/{}/{}", f1(&s[k]["acc_mm"]), f1(&s[k]["comp_mm"]), s[k]["f5"].as_f64().map_or("-".into(), |x| format!("{:.0}%", x * 100.0)));
+    println!("겉면(정확 · 빠짐 mm · F@5mm): 관측 점 {} · 관측+완성 점 {} · 메시 {} · 메시 짜기 중앙 {} ms · 가려진 CD 메시 {} mm",
+        g("obs"), g("obs_shape"), g("mesh"), f1(&j["mesh_ms_median"]), f1(&j["hidden_cd_mesh_mm"]));
     for r in j["objects"].as_array().unwrap() {
         match r["id"].as_u64() {
-            Some(id) => println!("  {:42} → #{id:<3} {:12} 가로 {:4.0} mm  높이 {:+5.0} mm  크기 {} / 진짜 {}  가려진 CD {} → {} mm",
-                r["truth"].as_str().unwrap(), r["name"].as_str().unwrap(), r["xy_err_mm"].as_f64().unwrap(), r["z_err_mm"].as_f64().unwrap(),
-                r["extent_mem_mm"], r["extent_truth_mm"], f1(&r["shape"]["hid_obs_mm"]), f1(&r["shape"]["hid_shape_mm"])),
+            Some(id) => {
+                let sp = |k: &str| { let v = &r["shape"][k]; if v.is_object() { format!("{}/{}", f1(&v["acc"]), f1(&v["comp"])) } else { "-".into() } };
+                println!("  {:42} → #{id:<3} {:12} 가로 {:4.0} mm  높이 {:+5.0} mm  크기 {} / 진짜 {}  가려진 CD {} → {} mm  겉면 {} · {} · 메시 {}",
+                    r["truth"].as_str().unwrap(), r["name"].as_str().unwrap(), r["xy_err_mm"].as_f64().unwrap(), r["z_err_mm"].as_f64().unwrap(),
+                    r["extent_mem_mm"], r["extent_truth_mm"], f1(&r["shape"]["hid_obs_mm"]), f1(&r["shape"]["hid_shape_mm"]), sp("surf_obs"), sp("surf_both"), sp("surf_mesh"))
+            }
             None => println!("  {:42} → 못 찾음", r["truth"].as_str().unwrap()),
         }
     }
