@@ -41,7 +41,7 @@ target/release/pam-arm objects data/memory/desk_model
 target/release/pam-arm plan pick arm/scenes/desk.txt 4 --shots data/shots
 
 # real arm, read-only: joint states (7755) and wrist frames (7756) into the memory and viewer
-target/release/pam-arm --live <arm>:7755 <arm>:7756 --depth "moge:models/depth/moge2_b.onnx#affine+mvs" \
+target/release/pam-arm --live <arm>:7755 <arm>:7756 --depth "da3:models/depth/da3_large.safetensors#scale" \
   | target/release/ondevice --stream - --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out data/memory/desk --serve 8092
 ```
 
@@ -54,7 +54,7 @@ Models live in `models/` and `C:/ondevice/models` (not in git); each model file 
 | `desk.txt` | 6 mm | 2 mm | 98 % | 97 % |
 | `ring.txt` | 12 mm | 3 mm | 94 % | 90 % |
 
-Depth benchmark on held-out photoreal scenes: objects median 8 mm, all p90 24 mm, coverage 100 %.
+Depth benchmark on held-out photoreal scenes (default `da3`): objects median 4 mm, p90 16 mm, all p90 12 mm, coverage 97 %.
 
 ## Layout
 

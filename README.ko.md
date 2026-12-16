@@ -45,7 +45,7 @@ target/release/pam-arm objects data/memory/desk_model
 target/release/pam-arm plan pick arm/scenes/desk.txt 4 --shots data/shots
 
 # 실물 팔, 읽기만: 관절값(7755) · 손목 사진(7756) → 기억 · 뷰어
-target/release/pam-arm --live <팔>:7755 <팔>:7756 --depth "moge:models/depth/moge2_b.onnx#affine+mvs" \
+target/release/pam-arm --live <팔>:7755 <팔>:7756 --depth "da3:models/depth/da3_large.safetensors#scale" \
   | target/release/ondevice --stream - --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out data/memory/desk --serve 8092
 ```
 
@@ -58,7 +58,7 @@ target/release/pam-arm --live <팔>:7755 <팔>:7756 --depth "moge:models/depth/m
 | `desk.txt` | 6 mm | 2 mm | 98 % | 97 % |
 | `ring.txt` | 12 mm | 3 mm | 94 % | 90 % |
 
-보류해 둔 사실 렌더 장면의 깊이 평가: 물체 중앙 8 mm, 전체 p90 24 mm, 덮음 100 %.
+보류해 둔 사실 렌더 장면의 깊이 평가(기본 `da3`): 물체 중앙 4 mm · p90 16 mm, 전체 p90 12 mm, 덮음 97 %.
 
 ## 구성
 

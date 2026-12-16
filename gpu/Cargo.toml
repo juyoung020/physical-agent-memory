@@ -9,3 +9,6 @@ name = "gpu"
 
 [build-dependencies]
 cc = "1.2"
+
+[dependencies]
+serde_json = { workspace = true }

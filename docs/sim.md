@@ -76,15 +76,17 @@ While the gripper holds an object, the memory carries it with the gripper as one
 | Provider | Depth sent |
 |---|---|
 | `gt` | Ground-truth depth from the renderer. Simulation only. |
+| `da3:<safetensors>[#fit][+mvf]` | Depth Anything 3 any-view ViT-L over the current wrist photo, up to 7 earlier ones and their FK camera poses, fitted to the desk plane, then cleaned ([below](#depth-anything-3-da3)). PAM's own CUDA kernels ([gpu.md](gpu.md)). |
 | `<model>:<onnx>[#fit][+mvs]` | A monocular depth model, fitted to the desk plane, optionally corrected from earlier wrist photos. This is the path the real arm uses. MoGe-2 ViT-B runs on PAM's own CUDA kernels with the weights read from the ONNX file ([gpu.md](gpu.md)); the other models run through ONNX Runtime (DirectML). |
 | `none` | No depth. |
 
-`--sim`, `pam-arm view`, `pam-arm scan` and the real arm default to `moge:models/depth/moge2_b.onnx#affine+mvs`; `--depth gt` sends the true depth. `--replay` and `--live` send no depth unless `--depth` is given.
+`--sim`, `pam-arm view`, `pam-arm scan` and the real arm default to `da3:models/depth/da3_large.safetensors#scale`; `--depth gt` sends the true depth. `--replay` and `--live` send no depth unless `--depth` is given.
 
 Model files are looked up in `$ONDEVICE_MODELS`, the repository's `models/` (working folder, then the repository above the executable), then `C:/ondevice/models`, file by file: depth models can sit in the repository and the segmentation and image-embedding models in `C:/ondevice/models`.
 
 | `<model>` | Network | Input |
 |---|---|---|
+| `da3` | Depth Anything 3 any-view ViT-L, `DA3-LARGE-1.1` (`models/depth/da3_large.safetensors`) | 504 × 378, up to 8 photos |
 | `moge` | MoGe-2 ViT-B (`models/depth/moge2_b.onnx`) | full photo, 1800 tokens |
 | `metric3d` | Metric3D v2 ViT-S (`models/metric3d/vit-small.onnx`) | 672 × 504 |
 | `unidepth` | UniDepth v2 ViT-S (`models/depth/unidepth_s.onnx`) | 644 × 364 |
@@ -101,6 +103,18 @@ The desk plane z = −0.015 is known from FK, so each pixel's ray gives the dist
 - `#affine` (default): starts from the factor, then fits depth = a · model + b on the pixels within 8, 4, 2 and 2 % of the plane. The desk pixels cover a narrow depth range, so the slope is a ridge fit pulled towards the factor (penalty 0.0025 · n · mean²), kept within 0.8–1.25 × the factor, and the shift follows from the means. When the plane pixels' depth spread (standard deviation / mean) is under 4.3 % (about 15 % from nearest to farthest), the fit stays at the factor alone.
 - A frame with no dense ratio window (no desk in view) gets no depth: every pixel is 0. `depth-bench` counts these frames (`unaligned`).
 - `#affine_inv`: the same fit in inverse depth. `#raw`: no fit.
+
+### Depth Anything 3 (`da3`)
+
+The arm's camera poses are exact (FK), and DA3 takes camera poses as input, so each depth uses several photos at once (`arm/src/da3.rs`):
+
+1. Every wrist photo is recorded on the GPU (a ring of 48 photos), also frames that need no depth.
+2. For the current photo, earlier photos are picked going back in time, each at least 2 cm or 6° from the last one picked, up to 8 photos in all.
+3. DA3 runs on these photos with their poses and returns the current photo's depth. Its scale is arbitrary; `#scale` fits it to the desk plane as above.
+4. Clean-up after the fit: depth more than 1 % beyond the desk plane is clamped to it; depth within 2.5 % of the plane is set onto it; pixels whose 3 × 3 neighbourhood (at 504 × 378) spans a depth ratio above 1.03 are removed (points smeared across an object edge); pixels whose confidence logit is more than 3 below the median of the frame's desk pixels are removed (the void beyond the desk, sky).
+5. `+mvf` (multi-view filter): each pixel is projected into 6 earlier depth maps (every 2nd frame) and kept only when at least 2 of them agree within 2 %; pixels on the desk plane are always kept. The map gets more precise and less complete.
+
+One frame takes about 130 ms on the desktop GPU (DA3 over 8 photos); `depth-bench` measures 238 ms per frame including reading the photos and the evaluation.
 
 ### Multi-view correction (`+mvs`)
 
@@ -148,7 +162,19 @@ Single-frame models on `desk` (every 6th frame):
 | MoGe-2 ViT-B `#affine` | 27 mm | 9 mm | 60 mm |
 | MoGe-2 ViT-L `#affine` | 25 mm | 5 mm | 62 mm |
 
-The default (`moge2_b#affine+mvs`):
+The default (`da3:…#scale`), all four scenes, every frame:
+
+| Provider | Objects median | Objects p90 | All median | All p90 | Coverage | ms / frame | Pass |
+|---|---|---|---|---|---|---|---|
+| `da3:…#scale` (default) | 4 mm | 15 mm | 0 mm | 10 mm | 96.7 % | 238 | yes |
+| `da3:…#scale+mvf` | 3 mm | 10 mm | 0 mm | 6 mm | 73.7 % | 233 | no (coverage) |
+| `da3:…#affine` | 7 mm | 19 mm | 0 mm | 13 mm | 96.8 % | 241 | yes |
+| `da3:…#scale+mvs` | 5 mm | 30 mm | 0 mm | 16 mm | 96.9 % | 255 | yes |
+| `moge:…#affine+mvs` | 7 mm | 49 mm | 1 mm | 27 mm | 100 % | 92 | yes |
+
+Objects median per scene with the default: `desk` 3 mm, `ring` 6 mm, `mix1` 5 mm, `mix2` 4 mm.
+
+MoGe-2 ViT-B `#affine+mvs`:
 
 | Run | Frames | Objects median | Objects p90 | All median | All p90 | Coverage | Pass |
 |---|---|---|---|---|---|---|---|
@@ -272,15 +298,23 @@ Output in `<memory>/quality/`:
 
 The viewer reads `quality/` and shows a card at the lower left with depth error, map vs true surface and objects vs true objects, a per-object list, and two switches: **True surface** and **Map error colours**. Map error colours replaces the photo-coloured map.
 
-Results (`pam-arm scan`, default depth):
+Results (`pam-arm scan`, 2 mm cells):
 
-| Scene · map | Depth error (median) | Map → true (median) | True surface covered (2 cm) | F-score 2 cm | Off the desk area | Objects found |
+| Scene · depth | Objects found | Extra | F-score 2 cm | True surface covered (2 cm) | Off the desk area | Hidden-part CD, completed |
 |---|---|---|---|---|---|---|
-| `desk.txt` · true depth | – | 2 mm | 100 % | 100 % | 0 % | 10 / 10 |
-| `desk.txt` · model depth | 1 mm | 2 mm | 99 % | 98 % | 0 % | 9 / 10 |
-| `ring.txt` · true depth | – | 2 mm | 97 % | 98 % | 0 % | 6 / 10 |
-| `ring.txt` · model depth | 2 mm | 3 mm | 95 % | 93 % | 0 % | 5 / 10 |
+| `pick.txt` · true | 5 / 5 | 0 | 94 % | 88 % | 0 % | 7.7 mm |
+| `pick.txt` · `da3` (default) | 5 / 5 | 2 | 77 % | 65 % | 0 % | 10.2 mm |
+| `pick.txt` · `da3 +mvf` | 4 / 5 | 2 | 76 % | 61 % | 0 % | 13.9 mm |
+| `pick.txt` · `moge +mvs` | 5 / 5 | 0 | 82 % | 78 % | 26 % | 11.0 mm |
+| `desk.txt` · true | 10 / 10 | 0 | 98 % | 96 % | 0 % | 8.5 mm |
+| `desk.txt` · `da3` (default) | 10 / 10 | 2 | 95 % | 94 % | 1 % | 12.1 mm |
+| `desk.txt` · `da3 +mvf` | 10 / 10 | 0 | 93 % | 91 % | 0 % | 11.1 mm |
+| `desk.txt` · `moge +mvs` | 10 / 10 | 2 | 90 % | 93 % | 14 % | 15.2 mm |
+| `mix1.txt` · true | 8 / 8 | 0 | 100 % | 100 % | 0 % | 9.6 mm |
+| `mix1.txt` · `da3` (default) | 8 / 8 | 0 | 99 % | 98 % | 0 % | 15.1 mm |
+| `mix1.txt` · `da3 +mvf` | 8 / 8 | 1 | 97 % | 95 % | 0 % | 16.0 mm |
+| `mix1.txt` · `moge +mvs` | 8 / 8 | 1 | 98 % | 99 % | 0 % | 21.2 mm |
 
-The model-depth maps hold about 196,000 points on `desk.txt` and 327,000 on `ring.txt`. Rendering and model depth take about 60 ms per frame (160 frames of `desk.txt` in 10 s, including writing the files). The two maps are then built at the recorded speed, followed by the measurements.
+`da3 +mvf` here is the multi-view filter without the confidence clean-up. With `da3`, `pick.txt` misses more of the far desk than with MoGe: points there sit 1–3 cm above the desk.
 
 The bowl in `ring.txt` at (0.44, −0.62) is outside the arm's reach and never in view.

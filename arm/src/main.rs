@@ -15,6 +15,7 @@ mod act;
 mod around;
 mod bench;
 mod check;
+mod da3;
 mod depth;
 mod eval;
 mod export;

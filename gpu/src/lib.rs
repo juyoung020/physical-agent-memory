@@ -4,8 +4,10 @@
 //! 올리고 내리는 버퍼는 고정(pinned) 메모리라 호스트 쪽 복사가 한 번뿐이다.
 use std::ffi::{CStr, CString, c_char};
 
+pub mod da3;
 pub mod onnx;
 pub mod seg;
+pub use da3::Da3;
 
 /// GPU 링 칸 수(지난 사진)
 pub const HIST: usize = 60;

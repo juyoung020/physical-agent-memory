@@ -1,8 +1,8 @@
 # GPU kernels (`gpu/`)
 
-`pam-gpu` holds PAM's own CUDA kernels: MoGe-2 depth (`gpu/cuda/moge.cu`, `gpu/cuda/gemm.cu`), desk-plane fit and the per-frame depth chain (`gpu/cuda/chain.cu`), multi-view stereo (`gpu/cuda/stereo.cu`), the sim renderer (`gpu/cuda/raster.cu`) and ObjectSAM segmentation (`gpu/cuda/seg.cu`). `gpu/build.rs` compiles `gpu/cuda/*.cu` with nvcc into a static library and links the static CUDA runtime.
+`pam-gpu` holds PAM's own CUDA kernels: Depth Anything 3 depth (`gpu/cuda/da3.cu`), MoGe-2 depth (`gpu/cuda/moge.cu`, `gpu/cuda/gemm.cu`), desk-plane fit and the per-frame depth chain (`gpu/cuda/chain.cu`), multi-view stereo (`gpu/cuda/stereo.cu`), the sim renderer (`gpu/cuda/raster.cu`) and ObjectSAM segmentation (`gpu/cuda/seg.cu`). `gpu/build.rs` compiles `gpu/cuda/*.cu` with nvcc into a static library and links the static CUDA runtime.
 
-Per frame on the desktop (RTX 5070 Ti, 640 × 480): depth (MoGe-2 + desk-plane fit + stereo) about 19 ms, sim render about 4.4 ms.
+Per frame on the desktop (RTX 5070 Ti, 640 × 480): default depth (DA3 over 8 photos) about 130 ms, MoGe-2 + desk-plane fit + stereo about 19 ms, sim render about 4.4 ms.
 
 ## Build
 
@@ -15,9 +15,29 @@ cargo build --release -p pam-arm   # builds pam-gpu as a dependency
 cargo build --release -p ondevice  # on x86_64 PCs as well (segmentation)
 ```
 
+## Depth Anything 3 depth (`gpu/cuda/da3.cu`)
+
+The default depth model: Depth Anything 3 any-view ViT-L (`DA3-LARGE-1.1`, `models/depth/da3_large.safetensors`). It takes up to 8 photos with their camera poses and returns the depth of the first one. The arm knows every camera pose from FK, so the earlier wrist photos and their poses go in with the current photo.
+
+**Network** (as in the DA3 source)
+- Camera encoder: per photo the pose code (translation 3, quaternion 4, field of view 2) → MLP → 4 transformer blocks across the photos → one camera token per photo.
+- Backbone: DINOv2 ViT-L/14, 24 blocks. From block 8 on, odd blocks attend over the tokens of all photos at once and even blocks within each photo; these blocks use QK LayerNorm and 2D RoPE. At block 8 each photo's class token is replaced by its camera token.
+- Head: the outputs of blocks 11, 15, 19 and 23 (local output and normalised global output, 2048 channels) → DPT → exp → depth. The head runs per photo, so only the first photo's depth is computed. The auxiliary ray head and the camera decoder are not loaded.
+- The pose code follows the DA3 API: poses relative to the first photo, translations divided by the median camera distance (at least 0.1). `gpu::da3::pose_encoding` builds it on the CPU.
+
+**Weights.** `gpu/src/da3.rs` reads the fp32 safetensors file and hands each tensor to `pam_da3_weight`. At start-up the weights are converted to fp16 in the GEMM and conv layouts used for MoGe-2, plus 4 × 4 and 2 × 2 transposed convs as GEMM + pixel shuffle. The bicubic position embedding for the 27 × 36 patch grid and the DPT UV embeddings are computed once.
+
+**Input.** 640 × 480 → 504 × 378 with the same area resampling as OpenCV `INTER_AREA`, rounded to u8, ImageNet normalisation, 14 × 14 patches. Each photo is turned into patch rows once, when it is recorded, and stays in a ring of 48 slots in device memory (`pam_da3_put`).
+
+**Precision.** Activations fp16 (NHWC); residual stream, LayerNorm statistics, softmax and output fp32. Against the fp32 PyTorch model on 8 desk photos: relative depth error median 4e-5, 99th percentile 4e-4.
+
+**Time** (RTX 5070 Ti): 22 ms with 1 photo, 37 ms with 2, 65 ms with 4, 128 ms with 8. About 1.5 GB of device memory (with the CUDA context).
+
+**Kernels.** The same GEMM and 3 × 3 conv as MoGe-2 (`gemm.cuh`), and in `da3.cu`: `k_patches` (resample, normalise, patches), `k_qkv` (split heads, QK LayerNorm, RoPE), `k_flash` (FlashAttention-2 style; local attention runs one batch per photo), `k_catln` (head input: local output, backbone norm of the global output, head LayerNorm), `k_shuffle` (transposed conv taps), `k_up_ac` (bilinear, align corners), `k_out` (resize to the photo, discontinuity flag, confidence).
+
 ## MoGe-2 depth (`gpu/cuda/moge.cu`)
 
-MoGe-2 ViT-B: a DINOv2 ViT-B/14 encoder, a convolutional neck, the points head and the metric-scale MLP. It is the default depth model (`moge:models/depth/moge2_b.onnx`).
+MoGe-2 ViT-B: a DINOv2 ViT-B/14 encoder, a convolutional neck, the points head and the metric-scale MLP (`moge:models/depth/moge2_b.onnx`).
 
 **Weights**
 - `gpu/src/onnx.rs` reads the fp32 initializers straight from the ONNX file with a small protobuf reader. Unnamed MatMul and position-embedding initializers are named after the graph nodes that use them.
@@ -194,6 +214,11 @@ Against ONNX Runtime on the CPU over all 160 frames: the same 741 detections wit
 | `pam_depth_observe(c, slot)` | record a photo in the stereo ring without depth |
 | `pam_depth_destroy(c)` | free the chain |
 | `pam_stereo_create(w, h)`, `pam_stereo_destroy(c)` | stereo ring and scratch buffers |
+| `pam_da3_create(w, h, slots)` | fix the photo size and the number of ring slots |
+| `pam_da3_weight(m, name, nd, dims, data)`, `pam_da3_ready(m)`, `pam_da3_error(m)` | hand over one fp32 weight; convert, allocate and run once; last error |
+| `pam_da3_put(m, slot, rgb)` | record a photo in a ring slot |
+| `pam_da3_run(m, slots, v, pose, th)` | depth of the photo in `slots[0]` from `v` photos and their pose codes; `th` = discontinuity threshold |
+| `pam_da3_out(m)`, `pam_da3_edge(m)`, `pam_da3_conf(m)`, `pam_da3_destroy(m)` | pinned results: model depth, discontinuity flag, confidence logit; free everything |
 | `pam_moge_create(w, h, tokens)` | fix the photo size and token count |
 | `pam_moge_weight(m, name, nd, dims, data)` | hand over one fp32 weight |
 | `pam_moge_ready(m)` | convert weights, allocate buffers, run once |
@@ -207,4 +232,4 @@ Against ONNX Runtime on the CPU over all 160 frames: the same 741 detections wit
 | `pam_seg_in(s)`, `pam_seg_out(s)`, `pam_seg_run(s)` | pinned input (u8) and output (f32); one frame |
 | `pam_seg_error(s)`, `pam_seg_destroy(s)` | last error; free everything |
 
-The safe wrappers are `gpu::Depth` (with `gpu::Moge`) and `gpu::Raster` (`gpu/src/lib.rs`), and `gpu::seg::Seg` (`gpu/src/seg.rs`).
+The safe wrappers are `gpu::Da3` (`gpu/src/da3.rs`), `gpu::Depth` (with `gpu::Moge`) and `gpu::Raster` (`gpu/src/lib.rs`), and `gpu::seg::Seg` (`gpu/src/seg.rs`).
