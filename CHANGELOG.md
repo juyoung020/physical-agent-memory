@@ -139,6 +139,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **Breaking:** ObjectSAM segmentation, the SigLIP2 viewer text encoder, Depth Anything V2 depth and the ONNX Runtime dependency; `--seg`, `--conf` and `pam depthcmp` are gone and `--ep` / `--threads` are ignored.
 
 ### Fixed
+- A mask that spills onto a neighbouring object no longer joins the two: only its largest connected 3D part is kept, so the blue mug stays one object apart from the crayon box next to it.
 - A photo whose model depth cannot be fitted to the desk plane gets no depth instead of the unscaled model depth; `depth-bench` counts such photos.
 - The viewer draws the arm (and a held object) as soon as the page opens, also after the input has ended; before, the pose sent ahead of the first view was dropped and the arm stayed hidden until the next pose.
 - The viewer arm and the held object glide between poses instead of stepping at the pose rate.

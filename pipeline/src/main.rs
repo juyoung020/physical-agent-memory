@@ -259,6 +259,53 @@ fn is_wall(p: &[(V3, [u8; 3])]) -> bool {
     sd[0] * 2.0 < 0.08 && sd[1] * 4.0 > 0.8 && v[2][0].abs() < 0.35
 }
 
+/// 마스크 점 가운데 가장 큰 3D 덩어리만 남긴다(BLOB_CELL 칸, 26 이웃으로 이어진 점). 마스크가 옆 물체까지 번진 검출
+/// (머그 마스크가 3 cm 떨어진 크레용 상자 옆면을 같이 덮음)이 두 물체 점을 한 물체에 붙여 둘을 한 덩어리로 만들던 것을 막는다
+fn largest_blob(p: &mut Vec<(V3, [u8; 3])>) {
+    const BLOB_CELL: f64 = 0.01;
+    if p.len() < 2 {
+        return;
+    }
+    let key = |q: &V3| [0, 1, 2].map(|k| (q[k] / BLOB_CELL).floor() as i32);
+    let mut cells: HashMap<[i32; 3], Vec<u32>> = HashMap::new();
+    for (i, q) in p.iter().enumerate() {
+        cells.entry(key(&q.0)).or_default().push(i as u32);
+    }
+    // 칸 단위 BFS: 칸마다 덩어리 번호
+    let mut comp: HashMap<[i32; 3], u32> = HashMap::with_capacity(cells.len());
+    let mut sizes: Vec<usize> = vec![];
+    let mut stack = vec![];
+    for (&c, _) in cells.iter() {
+        if comp.contains_key(&c) {
+            continue;
+        }
+        let id = sizes.len() as u32;
+        let mut size = 0;
+        comp.insert(c, id);
+        stack.push(c);
+        while let Some(c) = stack.pop() {
+            size += cells[&c].len();
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let d = [c[0] + dx, c[1] + dy, c[2] + dz];
+                        if cells.contains_key(&d) && !comp.contains_key(&d) {
+                            comp.insert(d, id);
+                            stack.push(d);
+                        }
+                    }
+                }
+            }
+        }
+        sizes.push(size);
+    }
+    if sizes.len() < 2 {
+        return;
+    }
+    let best = (0..sizes.len()).max_by_key(|&i| sizes[i]).unwrap() as u32;
+    p.retain(|q| comp[&key(&q.0)] == best);
+}
+
 /// 물체가 아닌 조각(이름을 붙여도 틀리는 검출): 바닥·천장 면(넓고 평평한 수평 면이 바닥 근처 또는 2 m 위), 공중의 얇은 수평 면(크기 상관없이),
 /// 선처럼 가는 조각(책상 모서리 · 문틀: 한 축만 길고 나머지 두 축이 3 cm 안), 아주 작은 조각(가장 긴 축 2 cm 안: 책 위 테이프 · 지우개는 남김),
 /// 화면 가장자리 셋 이상에 잘린 마스크(장면 대부분을 덮는 배경 조각). 그러면 Some(까닭)
@@ -2889,6 +2936,7 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
                 let o = (v * w + u) * 3;
                 (to_w(&[(u as f64 - cx) / fx * z, (v as f64 - cy) / fy * z, z]), [rgb[o], rgb[o + 1], rgb[o + 2]])
             }));
+        largest_blob(&mut pts);
         if pts.len() < 50 || is_wall(&pts) {
             continue;
         }

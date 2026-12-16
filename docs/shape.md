@@ -28,13 +28,13 @@ The volume of a shape is its points voxelised at 1 cm, with each column filled f
 | scene, depth | objects found | extra | xy error | hidden CD, measured only | hidden CD, memory | completion per object (median) |
 |---|---|---|---|---|---|---|
 | pick, true depth (before) | 4 / 5 | 0 | 21 mm | 18.2 mm | 18.2 mm | — |
-| pick, true depth | 5 / 5 | 0 | 9 mm | 18.1 mm | 7.9 mm | 27 ms |
+| pick, true depth | 5 / 5 | 0 | 9 mm | 18.1 mm | 7.8 mm | 26 ms |
 | pick, model depth (before) | 4 / 5 | 0 | 9 mm | 16.3 mm | 16.3 mm | — |
-| pick, model depth | 4 / 5 | 2 | 9 mm | 16.7 mm | 12.6 mm | 37 ms |
+| pick, model depth | 4 / 5 | 2 | 9 mm | 17.0 mm | 12.6 mm | 37 ms |
 | desk, true depth (before) | 8 / 10 | 0 | 19 mm | 16.7 mm | 16.7 mm | — |
-| desk, true depth | 10 / 10 | 0 | 10 mm | 18.5 mm | 8.7 mm | 31 ms |
+| desk, true depth | 10 / 10 | 0 | 10 mm | 18.4 mm | 8.3 mm | 31 ms |
 | desk, model depth (before) | 10 / 10 | 0 | 21 mm | 21.0 mm | 21.0 mm | — |
-| desk, model depth | 10 / 10 | 2 | 12 mm | 16.1 mm | 15.7 mm | 34 ms |
+| desk, model depth | 10 / 10 | 2 | 12 mm | 16.5 mm | 14.5 mm | 40 ms |
 
 "Before" is the same scan on master without completion. "Memory" is the completed shape where an object has one and the measured points otherwise. The measured-only column changes between runs because merging changes which points each object holds. Completion time is per request on an RTX 5070 Ti shared with other jobs (4 hypotheses, ICP, scoring). The batch of 4 alone takes about 23 ms.
 
@@ -42,9 +42,15 @@ The 21-object completion bench (`ada-cases`, true partial clouds from the sim vi
 
 Kernel check: with TF32 off in the PyTorch reference, the CUDA output matches it to a max abs error of 1e-5–1e-6. On cases where coarse-score ties change the top-512 order, the outputs match once that order is forced (`ada --rank`).
 
+## Pick run: the blue mug
+
+`pam-arm --sim arm/scenes/pick.txt --depth gt --pick 0` (grab the crayon box) streamed into `ondevice` gives 46 frames from one pose. Early mug masks also cover the side of the crayon box 3 cm away. On master those detections joined the crayon box object, so the mug body became part of it: one 194 × 107 mm "box" of 572 points (365 of them blue). The gripper then carried the mug body away with the crayon box, and a 96-point strip of the mug was left behind. The completed shape arrives only after that join, so the shape rules cannot undo it.
+
+Each detection now keeps only its largest 3D part (points linked through 1 cm cells). With that change, the same stream gives the crayon box 328 points (63 × 39 × 95 mm), carried alone. The mug becomes one object of 545 points (541 blue, 114 × 109 × 72 mm) that stays on the desk. The cereal box is the third object. The scan numbers above include this change.
+
 ## Limits
 
-- Model depth leaves more noise outside the objects (26 % of map points out of area on pick). Completions lean toward that noise and help less: 16.7 → 12.6 mm on pick and 16.1 → 15.7 mm on desk, against 18.1 → 7.9 mm and 18.5 → 8.7 mm with true depth. The bowl, the mouse and the toy car come out worse than their measured points.
+- Model depth leaves more noise outside the objects (26 % of map points out of area on pick). Completions lean toward that noise and help less: 17.0 → 12.6 mm on pick and 16.5 → 14.5 mm on desk, against 18.1 → 7.8 mm and 18.4 → 8.3 mm with true depth. The bowl, the mouse and the toy car come out worse than their measured points.
 - Model depth: two extra objects per scene where master had none (cause open).
 - Mugs: the handle breaks the yaw choice. Their completions are often dropped by the gate.
 - The Triceratops is still missed on pick with model depth, as on master.
