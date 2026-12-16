@@ -2,7 +2,8 @@
 //
 // - 한 장 = CUDA 그래프 하나(사진 올리기 → 모델 → 맞춤 → 스테레오 → mm 내리기). 단계 사이 깊이는 장치 메모리에 머물고,
 //   GPU 를 다른 프로세스와 나눠 써도 그래프 사이에서 자리를 내주지 않는다. 그래프는 쓰는 경우(스테레오 없음 · 기록만 · 보정)마다 처음에 한 번 잡는다.
-// - 책상 평면 맞춤은 arm/src/depth.rs 에 있던 CPU 판과 같은 식 · 같은 순서(배율은 비트 동일, affine 합은 블록 순서가 정해진 트리 합).
+// - 책상 평면 맞춤의 배율은 arm/src/depth.rs 에 있던 CPU 판과 같은 식 · 같은 순서(비트 동일), affine 은 배율 쪽으로 당긴 능형 회귀(합은 블록 순서가 정해진 트리 합).
+//   맞추지 못한 장은 깊이를 비우고, 맞췄는지는 pam_depth_aligned 로 알린다.
 #include <cuda_runtime.h>
 #include <cub/device/device_radix_sort.cuh>
 #include <cstdint>
@@ -27,6 +28,10 @@ namespace {
 constexpr int TPB = 256;
 constexpr int ABLK = 120;  // affine 합 블록 수(고정: 합 순서가 늘 같다)
 constexpr int NOPE = 0x7f7f7f7f;
+// affine 을 배율 쪽으로 당기는 세기: 기울기 벌점 = AFF_RIDGE · n · x̄²(깊이 폭/평균 ρ 에서 배율과의 차를 ρ² / (ρ² + AFF_RIDGE) 만 남김)
+constexpr double AFF_RIDGE = 0.0025;
+// 평면 화소 깊이 폭(표준편차 / 평균)이 이보다 작으면 배율만(고른 분포로 폭 15 %)
+constexpr double AFF_SPREAD = 0.043;
 
 // 맞춤 방식: depth.rs Align 과 같은 번호
 enum { kRaw = 0, kScale = 1, kAffine = 2, kAffineInv = 3 };
@@ -150,7 +155,8 @@ __global__ void k_aff_acc(const AP* P, const float* d, int w, int n, double tol,
         for (int k = 0; k < 5; ++k) part[blockIdx.x * 5 + k] = sh[k][0];
 }
 
-// affine 풀기: y = a x + b (n < 300 이거나 풀 수 없으면 거기서 멈춘다)
+// affine 풀기: y = a x + b. 기울기는 배율 a0 쪽으로 당긴 능형 회귀(평면 화소 깊이 폭이 좁으면 기울기 · 이동이 함께 흔들려
+// 평면 밖 물체로 늘이면 수 cm 어긋났다)로 a0 의 0.8–1.25 배 안, 폭이 AFF_SPREAD 아래면 배율만. n < 300 이면 거기서 멈춘다
 __global__ void k_aff_solve(const AP* P, const double* part, St* S) {
     if (!S->ok || S->stop || P->mode < kAffine) return;
     double v[5] = {0, 0, 0, 0, 0};
@@ -161,21 +167,30 @@ __global__ void k_aff_solve(const AP* P, const double* part, St* S) {
         S->stop = 1;
         return;
     }
-    const double den = n * sxx - sx * sx;
-    if (fabs(den) < 1e-12) {
-        S->stop = 1;
+    const double a0 = P->mode == kAffineInv ? 1.0 / S->s : S->s;
+    const double xm = sx / n, cxx = sxx - sx * sx / n, cxy = sxy - sx * sy / n;
+    if (!(sqrt(fmax(cxx / n, 0.0)) >= AFF_SPREAD * xm)) {
+        S->a = a0, S->b = 0.0, S->stop = 1;
         return;
     }
-    S->a = (n * sxy - sx * sy) / den;
-    S->b = (sy - S->a * sx) / n;
+    const double lam = AFF_RIDGE * n * xm * xm;
+    const double a = fmin(fmax((cxy + lam * a0) / (cxx + lam), 0.8 * a0), 1.25 * a0);
+    S->a = a;
+    S->b = (sy - a * sx) / n;
 }
+
+// 책상 맞춤이 됐는지(1) 안 됐는지(0)를 호스트에 알린다
+__global__ void k_fin(const AP* P, const St* S, int* out) { *out = P->mode != kRaw && S->ok; }
 
 __global__ void k_apply(const AP* P, const float* d, int n, const St* S, float* out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float z = d[i];
-    if (!S->ok || P->mode == kRaw) {
+    if (P->mode == kRaw) {
         out[i] = z;
+    } else if (!S->ok) {
+        // 책상에 못 맞춘 모델 깊이는 배율이 장마다 0.3–0.8 배로 달라 쓸 수 없다: 깊이 없음
+        out[i] = 0.0f;
     } else if (P->mode == kScale) {
         out[i] = z * (float)S->s;
     } else {
@@ -228,6 +243,7 @@ struct PamDepth {
     float* h_d;
     uint16_t* h_out;
     AP* hp;
+    int* h_al;
     // 장치 버퍼
     AP* dp;
     St* ds;
@@ -251,6 +267,7 @@ void enqueue_align(PamDepth* c) {
         k_aff_acc<<<ABLK, TPB, 0, c->st>>>(c->dp, c->din, c->w, c->n, tol, c->ds, c->part);
         k_aff_solve<<<1, 1, 0, c->st>>>(c->dp, c->part, c->ds);
     }
+    k_fin<<<1, 1, 0, c->st>>>(c->dp, c->ds, c->h_al);
     k_apply<<<nblk(c->n), TPB, 0, c->st>>>(c->dp, c->din, c->n, c->ds, c->dout);
 }
 
@@ -317,13 +334,15 @@ PamDepth* pam_depth_create(int w, int h, PamMoge* m, PamStereo* s) {
     c->h_d = (float*)pam_host_alloc(size_t(c->n) * 4);
     c->h_out = (uint16_t*)pam_host_alloc(size_t(c->n) * 2);
     c->hp = (AP*)pam_host_alloc(sizeof(AP));
-    if (!c->h_rgb || !c->h_d || !c->h_out || !c->hp) {
+    c->h_al = (int*)pam_host_alloc(sizeof(int));
+    if (!c->h_rgb || !c->h_d || !c->h_out || !c->hp || !c->h_al) {
         g_err = "고정 메모리 할당 실패";
         return nullptr;
     }
     memset(c->hp, 0, sizeof(AP));
     cudaMalloc(&c->dp, sizeof(AP));
     cudaMalloc(&c->ds, sizeof(St));
+    *c->h_al = 0;
     cudaMalloc(&c->din, size_t(c->n) * 4);
     cudaMalloc(&c->dout, size_t(c->n) * 4);
     cudaMalloc(&c->key, size_t(c->nr) * 8);
@@ -360,6 +379,9 @@ int pam_depth_observe(PamDepth* c, int slot) {
     return launch(c, 3);
 }
 
+// 마지막 pam_depth_run 이 책상 평면에 맞췄으면 1, 못 맞춰 깊이를 비웠거나 맞춤 없음(raw)이면 0
+int pam_depth_aligned(PamDepth* c) { return *c->h_al; }
+
 const char* pam_depth_error() {
     const cudaError_t e = cudaGetLastError();
     return e != cudaSuccess ? cudaGetErrorString(e) : g_err;
@@ -374,6 +396,7 @@ void pam_depth_destroy(PamDepth* c) {
     cudaFreeHost(c->h_d);
     cudaFreeHost(c->h_out);
     cudaFreeHost(c->hp);
+    cudaFreeHost(c->h_al);
     void* ds[] = {c->dp, c->ds, c->din, c->dout, c->key, c->key_s, c->part, c->tmp};
     for (void* q : ds) cudaFree(q);
     cudaStreamDestroy(c->st);

@@ -87,6 +87,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- Model depth on objects is closer to the truth: the desk-plane fit keeps its slope near the plain scale instead of stretching a desk-only fit onto objects.
 - An arm run opens the viewer in desk view by itself, framed once on the arm workspace (base ± 0.45 m) instead of the whole map.
 - The viewer listens on 127.0.0.1 by default (was 0.0.0.0): every fresh build no longer raises a Windows firewall prompt. Pass `--bind <address>` to serve another interface (for example the Tailscale address).
 - Every `--sim` sweep keeps the whole arm, jaws included, clear of the objects and rises over them when needed, so the physics sweep moves no object.
@@ -130,6 +131,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **Breaking:** ObjectSAM segmentation, the SigLIP2 viewer text encoder, Depth Anything V2 depth and the ONNX Runtime dependency; `--seg`, `--conf` and `pam depthcmp` are gone and `--ep` / `--threads` are ignored.
 
 ### Fixed
+- A photo whose model depth cannot be fitted to the desk plane gets no depth instead of the unscaled model depth; `depth-bench` counts such photos.
 - The viewer draws the arm (and a held object) as soon as the page opens, also after the input has ended; before, the pose sent ahead of the first view was dropped and the arm stayed hidden until the next pose.
 - The viewer arm and the held object glide between poses instead of stepping at the pose rate.
 - A released object no longer jumps back to where it was grasped before it settles at its new place in the viewer.

@@ -96,7 +96,8 @@ MoGe depth is used at every pixel, including pixels its validity mask marks inva
 The desk plane z = −0.015 is known from FK, so each pixel's ray gives the distance to the plane.
 
 - `#scale`: one factor per frame. The ratio plane / model is taken at every pixel. Nothing lies below the desk, so object pixels always have larger ratios than desk pixels: the factor is the lowest dense mode of the ratios (a ±3 % window holding at least 8 % of the pixels), refined twice with the median of the pixels within 5 %. This keeps the fit on the desk when a box top fills much of the view.
-- `#affine` (default): starts from the factor, then fits depth = a · model + b by least squares on the pixels within 8, 4, 2 and 2 % of the plane.
+- `#affine` (default): starts from the factor, then fits depth = a · model + b on the pixels within 8, 4, 2 and 2 % of the plane. The desk pixels cover a narrow depth range, so the slope is a ridge fit pulled towards the factor (penalty 0.0025 · n · mean²), kept within 0.8–1.25 × the factor, and the shift follows from the means. When the plane pixels' depth spread (standard deviation / mean) is under 4.3 % (about 15 % from nearest to farthest), the fit stays at the factor alone.
+- A frame with no dense ratio window (no desk in view) gets no depth: every pixel is 0. `depth-bench` counts these frames (`unaligned`).
 - `#affine_inv`: the same fit in inverse depth. `#raw`: no fit.
 
 ### Multi-view correction (`+mvs`)
@@ -147,12 +148,12 @@ Single-frame models on `desk` (every 6th frame):
 
 The default (`moge2_b#affine+mvs`):
 
-| Run | Frames | Objects median | All median | All p90 | Coverage | Pass |
-|---|---|---|---|---|---|---|
-| `mix1` + `mix2` (held out, every 6th) | 46 | 8 mm | 0 mm | 24 mm | 100 % | yes |
-| all four scenes, every 2nd | 289 | 9 mm | 1 mm | 30 mm | 99.9 % | yes |
+| Run | Frames | Objects median | Objects p90 | All median | All p90 | Coverage | Pass |
+|---|---|---|---|---|---|---|---|
+| `desk` + `ring`, every frame | 304 | 7 mm | 52 mm | 1 mm | 30 mm | 100 % | yes |
+| `mix1` + `mix2` (held out), every frame | 273 | 7 mm | 46 mm | 1 mm | 23 mm | 100 % | yes |
 
-Objects median per scene in the four-scene run: `desk` 6 mm, `mix1` 8 mm, `mix2` 9 mm, `ring` 12 mm.
+Objects median per scene: `desk` 5 mm, `ring` 11 mm, `mix1` 8 mm, `mix2` 7 mm.
 
 ## One-command scan
 

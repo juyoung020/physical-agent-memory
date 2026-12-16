@@ -35,6 +35,7 @@ unsafe extern "C" {
         kq: *const f32, kf: *const f32,
     ) -> i32;
     fn pam_depth_observe(c: *mut Raw, slot: i32) -> i32;
+    fn pam_depth_aligned(c: *mut Raw) -> i32;
     fn pam_depth_error() -> *const c_char;
     fn pam_depth_destroy(c: *mut Raw);
 }
@@ -141,6 +142,11 @@ impl Depth {
             return Err(Self::fail("실행 실패"));
         }
         Ok(unsafe { std::slice::from_raw_parts(pam_depth_out(self.raw), n) }.to_vec())
+    }
+
+    /// 마지막 [`Depth::run`] 이 책상 평면에 맞췄는지. 못 맞춘 장(맞춤 방식이 raw 가 아닐 때)은 깊이가 모두 0
+    pub fn aligned(&self) -> bool {
+        unsafe { pam_depth_aligned(self.raw) != 0 }
     }
 
     /// 깊이 없이 사진만 다시점 링 slot 칸에 기록(다음 사진의 이웃이 된다)

@@ -1,6 +1,7 @@
 # Improvement backlog
 
-Code-reading audit of master (47843d9), eight areas. Nothing here was measured; impact is estimated. Each item: problem → fix (impact, effort).
+Code-reading audit of master (47843d9), eight areas. Impact is estimated unless an item gives a measurement. Each item: problem → fix (impact, effort).
+Depth measurements: `pam-arm depth-bench` (objects median / p90) and `arm/gate.sh` (model depth, all four scenes).
 
 ## First: small changes, large effect
 
@@ -10,9 +11,9 @@ Code-reading audit of master (47843d9), eight areas. Nothing here was measured; 
 4. **Gripper force 3–5× too high** (so101 MJCF gripper `forcerange ±3.35` → about 55 N, saturated at 0.2 mm error); pad friction 1.5, torsional 0.02. → Measure grip force (kitchen scale) and pad μ (tilt test) on the real arm; torsional ≈ 0.003; objects `condim=4`. (H, S + measurement)
 5. **Grasp verdict blind to sag and slip** (`arm/src/phys.rs:603-624`). → Record object tilt and slip relative to the gripper from close to end of hold; fail above 10° / 5 mm; hold 1 s. (H, S)
 6. **Object mass from box volume, yaw-dependent, 30 g floor** (`phys.rs:336`, `sim.rs:147-166`). → Mesh volume (signed tetrahedra) × per-category density. (H, S)
-7. **Affine depth fit extrapolated onto objects** (`gpu/cuda/chain.cu:154-183`): desk-only fit, objects 25–34 mm off. → Ridge toward scale-only, clamp `a`, fall back to scale below 15 % depth spread. (H, S)
-8. **Desk window can lock onto a box top; a failed fit passes raw depth silently** (`chain.cu:81-112, 177`). → Keep last good fit, pick the window nearest it, return an aligned flag. (H, S–M)
-9. **TSDF weight cap saturates after one frame** (`pipeline/src/chunks.rs:42, 186`): newest frame gets 55–69 %. → `w = min(1, (0.2/d)²)`. (H, S)
+7. Done: the affine desk fit is a ridge fit towards the scale, slope within 0.8–1.25 ×, scale alone below 4.3 % depth spread (`chain.cu` `k_aff_solve`). `desk` + `ring` objects 9 / 58 → 7 / 52 mm, held-out `mix1` + `mix2` 9 / 57 → 7 / 46 mm, desk p90 1 → 3 mm; gate found 28 → 31 of 35, extras 15 → 10, height error 23.5 → 21.9 mm, map F 2 cm 0.913 → 0.915. On the gate's own renders (`depth_eval.json`) desk p90 rose 22–25 → 26–34 mm and objects p90 moved −14 to +12 mm per scene. A stronger pull (0.01) gave objects 7 / 50 but gate found 27.
+8. Done in part: a frame with no desk fit gets no depth, flagged by `pam_depth_aligned` and counted by `depth-bench` (0 of 577 bench frames). The model's scale moves 6 % (median) and up to 37 % between frames (0.27–0.84 × on `desk` + `ring`), so the last fit is a poor guide: choosing the dense window nearest it moved objects 9 / 58 → 10 / 59 mm. The window stays the smallest dense one; a box top that wins it remains open. (H, S–M)
+9. **TSDF weight cap saturates after one frame** (`pipeline/src/chunks.rs:42, 186`): newest frame gets 55–69 %. `w = min(1, (0.2/d)²)` measured: gate found 28 / 35 and map F 2 cm 0.913 both before and after, map accuracy mean 8.29 → 8.28 mm. Open until a map metric sees the averaging. (H, S)
 10. **Names forced to top-1; vocabulary lacks dinosaur, cereal box, pencil case** (`pipeline/src/embed.rs:168`, `vocab/indoor.txt`). → Add names with descriptions; returning "object" below a confidence floor reverses a user decision (26-11-15) and needs sign-off. (H, S)
 
 ## Object memory (merge, held)
@@ -49,9 +50,9 @@ Code-reading audit of master (47843d9), eight areas. Nothing here was measured; 
 
 ## Depth and map
 
-- Plane preference and snap flatten low objects (`stereo.cu:216-224, 526-529`). (M–H, S)
+- Plane preference and snap flatten low objects (`stereo.cu:216-224, 526-529`). (M–H, S) Measured: plane preference only within 3 % of the plane moved objects p90 58 → 65 mm; a 3 mm absolute snap moved desk p90 1 → 15 mm, the relative snap without the model-depth clause 1 → 15 mm. The current rule gives the best numbers.
 - Truncation band narrower than model-depth error; stereo confidence discarded (`chunks.rs:39-40`). (H, M)
-- Edge and flying-pixel thresholds are room-scale (`main.rs:145-147, 3260`). → One σ(z, source). (H, S)
+- Edge and flying-pixel thresholds are room-scale (`main.rs:145-147, 3260`). → One σ(z, source). (H, S) Measured with σ = 3 mm + 0.4 % · z² (the `smooth_depth` noise) for both: 5σ gave gate found 28 → 27, 3σ 28 → 26, maps unchanged.
 - Chunk splitting gives layered surfaces under FK poses (`chunks.rs:13-20`). → One chunk with absolute poses. (M, S)
 - Carving inactive at desk distances (`chunks.rs:25-31, 411-453`). (M, M)
 

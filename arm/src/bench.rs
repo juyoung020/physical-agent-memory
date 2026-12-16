@@ -54,6 +54,7 @@ pub fn run(o: &Opt) -> Result<serde_json::Value, String> {
     let mut per = serde_json::Map::new();
     let t0 = std::time::Instant::now();
     let mut n = 0usize;
+    let mut unaligned = 0usize;
     for d in &o.dirs {
         // 장면마다 새 공급자(다시점 기록이 장면을 넘지 않게)
         let mut dp = depth::Provider::open(&o.depth)?;
@@ -77,7 +78,10 @@ pub fn run(o: &Opt) -> Result<serde_json::Value, String> {
             n += 1;
         }
         let name = d.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        per.insert(name, short(&ev.json()));
+        let mut sj = short(&ev.json());
+        sj["unaligned"] = serde_json::json!(dp.unaligned());
+        unaligned += dp.unaligned();
+        per.insert(name, sj);
     }
     if n == 0 {
         return Err("평가할 사진 없음(f_<k>.png)".into());
@@ -88,6 +92,7 @@ pub fn run(o: &Opt) -> Result<serde_json::Value, String> {
     j["depth"] = serde_json::json!(o.depth);
     j["note"] = serde_json::json!(o.note);
     j["frames"] = serde_json::json!(n);
+    j["unaligned"] = serde_json::json!(unaligned);
     j["ms_per_frame"] = serde_json::json!(t0.elapsed().as_secs_f64() * 1000.0 / n as f64);
     j["scenes"] = serde_json::Value::Object(per);
     j["time"] = serde_json::json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
@@ -112,7 +117,7 @@ pub fn print(j: &serde_json::Value) {
     let line = |name: &str, a: &serde_json::Value| {
         println!("  {name:10} 중앙 {:6.1} mm  p90 {:6.1} mm  AbsRel {:.3}  δ<1.05 {:4.0} %", f(&a["median_abs_mm"]), f(&a["p90_abs_mm"]), f(&a["abs_rel"]), f(&a["delta105"]) * 100.0);
     };
-    println!("깊이 평가: {} · 사진 {} 장 · 장당 {:.0} ms · 덮은 몫 {:.1} % · 합격 {}", j["depth"].as_str().unwrap_or(""), j["frames"], f(&j["ms_per_frame"]), f(&j["coverage"]) * 100.0,
+    println!("깊이 평가: {} · 사진 {} 장(책상에 못 맞춤 {}) · 장당 {:.0} ms · 덮은 몫 {:.1} % · 합격 {}", j["depth"].as_str().unwrap_or(""), j["frames"], j["unaligned"], f(&j["ms_per_frame"]), f(&j["coverage"]) * 100.0,
         if j["pass"].as_bool() == Some(true) { "예" } else { "아니오" });
     line("전체", &j["all"]);
     line("책상", &j["desk"]);

@@ -63,7 +63,7 @@ Depth stays in device memory between the steps, and the CPU waits once per photo
 
 **Copies by kernel.** The photo, the parameter blocks and the result live in pinned host memory that the GPU addresses directly. A small copy kernel moves them, and `k_u16` writes the result straight to host memory. The graph never switches to the copy engine. With another process on the same GPU, every switch let the other process take a time slice: about 2 ms each.
 
-**Desk-plane fit on the GPU** (same formulas as the earlier CPU version)
+**Desk-plane fit on the GPU** (the scale uses the same formulas as the earlier CPU version)
 
 | Step | Kernel |
 |---|---|
@@ -71,10 +71,11 @@ Depth stays in device memory between the steps, and the CPU waits once per photo
 | sort | cub radix sort (f64) |
 | first dense window (8 % of samples within × 1.06) | `k_win` (binary search per start) |
 | scale: median of ±5 % inliers, twice | `k_scale` (one thread, contiguous ranges of the sorted ratios) |
-| affine: 4 rounds of least squares on plane pixels | `k_aff_acc` (fixed-order tree sums), `k_aff_solve` |
-| apply | `k_apply` |
+| affine: 4 rounds on plane pixels, slope by ridge fit towards the scale, clamped to 0.8–1.25 × | `k_aff_acc` (fixed-order tree sums), `k_aff_solve` |
+| fit flag to pinned host memory (`pam_depth_aligned`) | `k_fin` |
+| apply (no fit: depth 0) | `k_apply` |
 
-The scale is bit-identical to the CPU version. The affine sums are added in a different, fixed order.
+The scale is bit-identical to the CPU version. The affine sums are added in a fixed order.
 
 **Result** (depth benchmark `desk` + `ring`, every 6th frame, default `moge:…#affine+mvs`)
 

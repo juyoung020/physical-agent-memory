@@ -7,6 +7,7 @@
 //!   나머지는 ONNX Runtime(그래픽카드 DirectML).
 //!   모델 `metric3d` · `moge` · `unidepth` · `da3m` · `dav2`([`Kind`]).
 //!   맞춤(`raw` · `scale` · `affine` · `affine_inv`, 기본 scale): FK 로 아는 책상 평면에 배율(· 이동)을 맞춘다(GPU, `gpu::Depth`).
+//!   책상 평면이 보이지 않아 맞추지 못한 장은 깊이를 모두 0(모름)으로 낸다([`Provider::unaligned`] 가 센다).
 //!   `+mvs`: 지난 사진들과 다시점 스테레오로 고친다(`stereo`). 모델 뒤 맞춤 · 보정은 한 장마다 GPU 안에서 이어 돈다. 기본값은 [`DEFAULT`]
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -55,6 +56,14 @@ impl Provider {
             Provider::None => Ok(None),
             Provider::File(f) => Ok(f.get(name).map(|(d, dw, dh)| to_mm(&d, dw, dh, w, h))),
             Provider::Net(m, al, hist) => Ok(Some(m.depth(rgb, w, h, cam, intr, *al, hist.as_mut())?)),
+        }
+    }
+
+    /// 책상 평면에 못 맞춰 깊이를 비운 장 수(모델 깊이만)
+    pub fn unaligned(&self) -> usize {
+        match self {
+            Provider::Net(m, ..) => m.unaligned,
+            _ => 0,
         }
     }
 
@@ -176,6 +185,8 @@ pub struct Net {
     gpu: Option<gpu::Depth>,
     path: String,
     kind: Kind,
+    /// 책상 평면에 못 맞춰 깊이를 비운 장 수
+    pub unaligned: usize,
 }
 
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
@@ -187,7 +198,7 @@ impl Net {
             if !Path::new(path).exists() {
                 return Err(format!("{path}: 파일 없음"));
             }
-            return Ok(Net { sess: None, gpu: None, path: path.into(), kind });
+            return Ok(Net { sess: None, gpu: None, path: path.into(), kind, unaligned: 0 });
         }
         let b = ort::session::Session::builder(common::ort::env()).map_err(|e| e.to_string())?;
         #[cfg(windows)]
@@ -195,7 +206,7 @@ impl Net {
         #[cfg(not(windows))]
         let mut b = b;
         let sess = b.commit_from_file(path).map_err(|e| format!("{path}: {e}"))?;
-        Ok(Net { sess: Some(sess), gpu: None, path: path.into(), kind })
+        Ok(Net { sess: Some(sess), gpu: None, path: path.into(), kind, unaligned: 0 })
     }
 
     /// 넣을 크기로 줄인 NCHW. norm: ImageNet 정규화, unit: 0–1(아니면 0–255)
@@ -233,7 +244,11 @@ impl Net {
         let mvs = hist.map(|hs| hs.refine(cam, intr));
         let mv = mvs.as_ref().map(|(slot, nb, k)| gpu::Mvs { slot: *slot, nb, kh: k[0], kq: k[1], kf: k[2] });
         let g = self.gpu.as_mut().unwrap();
-        g.run(rgb, model.as_deref(), al, &flat(&cam.r), &cam.p, &[intr.f, intr.fy, intr.cx, intr.cy], kin::DESK_Z, mv.as_ref())
+        let d = g.run(rgb, model.as_deref(), al, &flat(&cam.r), &cam.p, &[intr.f, intr.fy, intr.cx, intr.cy], kin::DESK_Z, mv.as_ref())?;
+        if al != Align::Raw && !g.aligned() {
+            self.unaligned += 1;
+        }
+        Ok(d)
     }
 
     /// 깊이 없이 다시점 이웃으로만 기록
