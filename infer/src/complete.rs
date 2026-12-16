@@ -4,6 +4,8 @@
 //! 가설 몇 개(방향 yaws 개 × 크기 배율 scales)를 한 배치로 돌려, 관측 맞음 + 본 빈 곳 침범으로 고른다:
 //!   점수 = 1000 · fit(관측 점 → 완성 점 평균 거리, m) + 40 · viol(완성 점 중 본 빈 곳 · 책상 아래 비율).
 //! 고른 뒤 관측 점 → 완성 점 한쪽 ICP(닮음 변환, 가까운 90 %)로 관측 점과 겹치게 다듬고, 같은 점수가 나아질 때만 둔다.
+//! 방향 가설은 관측 점 발자국(가로 분포)의 주축부터 고르게 놓는다. 빈 곳 여유는 8 mm + 잰 깊이의 5 %(모델 깊이는 장마다 1–2 cm 어긋남).
+//! 다른 시점이 그 너머를 본 관측 점(깊이 번짐)은 입력에서 뺀다.
 use crate::nn::{Grid, subsample};
 use crate::{ADA_IN, ADA_OUT, Ada, Pinned, Score};
 use std::path::Path;
@@ -42,11 +44,17 @@ pub struct Opts {
     pub margin: f32,
     /// 끝 ICP 다듬기
     pub icp: bool,
+    /// 빈 곳 여유의 깊이 비례 몫(여유 = margin + mrel · 잰 깊이)
+    pub mrel: f32,
+    /// 방향 가설을 관측 점 발자국의 주축에 맞춤
+    pub pca: bool,
+    /// 다른 시점에서 빈 곳으로 보인 관측 점(깊이 번짐) 빼기
+    pub vfree: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { yaws: 8, scales: vec![1.0], margin: 0.008, icp: true }
+        Opts { yaws: 4, scales: vec![1.0], margin: 0.008, icp: true, mrel: 0.05, pca: true, vfree: true }
     }
 }
 
@@ -93,6 +101,21 @@ impl Completer {
     /// 관측 점(세계, 물체 하나) · 그 물체를 본 시점들 · 책상 높이 → 완성 점(세계)
     pub fn complete(&mut self, obs: &[[f32; 3]], views: &[View], desk_z: f32) -> Result<Shape, String> {
         let t0 = std::time::Instant::now();
+        // 다른 시점이 그 너머(책상 · 뒤)를 본 관측 점은 깊이 번짐: 완성 입력에서 뺀다(절반 넘게 빠지면 그대로)
+        let seen_ok;
+        let obs = if self.opts.vfree {
+            let dims = (self.score.dw, self.score.dh);
+            seen_ok = obs.iter().filter(|p| !in_seen_free(p, views, dims, self.opts.margin, self.opts.mrel)).copied().collect::<Vec<_>>();
+            if seen_ok.len() * 2 >= obs.len() && seen_ok.len() >= 16 { &seen_ok[..] } else { obs }
+        } else {
+            obs
+        };
+        let mut shape = self.complete_once(obs, views, desk_z)?;
+        shape.ms = t0.elapsed().as_secs_f64() * 1e3;
+        Ok(shape)
+    }
+
+    fn complete_once(&mut self, obs: &[[f32; 3]], views: &[View], desk_z: f32) -> Result<Shape, String> {
         if obs.len() < 16 {
             return Err("관측 점이 너무 적음".into());
         }
@@ -132,10 +155,24 @@ impl Completer {
             }
             self.score.views(st, 0, nv, &vp, &dep);
         }
-        // 가설
+        // 가설: 방향은 0° 부터, 또는 발자국(가로 점 분포) 주축부터 고르게
+        let th0 = if self.opts.pca {
+            let n = sobs.len().max(1) as f32;
+            let (mx, my) = (sobs.iter().map(|p| p[0]).sum::<f32>() / n, sobs.iter().map(|p| p[1]).sum::<f32>() / n);
+            let (mut sxx, mut syy, mut sxy) = (0f32, 0f32, 0f32);
+            for p in &sobs {
+                let (dx, dy) = (p[0] - mx, p[1] - my);
+                sxx += dx * dx;
+                syy += dy * dy;
+                sxy += dx * dy;
+            }
+            0.5 * (2.0 * sxy).atan2(sxx - syy)
+        } else {
+            0.0
+        };
         let mut hyp: Vec<(f32, f32, [[f32; 3]; 3])> = vec![];
         for yi in 0..self.opts.yaws {
-            let th = yi as f32 * std::f32::consts::TAU / self.opts.yaws as f32;
+            let th = th0 + yi as f32 * std::f32::consts::TAU / self.opts.yaws as f32;
             let (c, s) = (th.cos(), th.sin());
             let rz = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
             for &sf in &self.opts.scales {
@@ -168,7 +205,7 @@ impl Completer {
             self.ada.forward(b, false)?;
             let hobj = vec![0i32; b];
             self.score.run(st, self.ada.output_dev(), b, &xf, &hobj, 1, &obs_flat_padded(&obs_flat, MAX_OBS), &[sobs.len() as i32], &[0, nv as i32], desk_z,
-                           self.opts.margin, &mut self.out);
+                           self.opts.margin, self.opts.mrel, &mut self.out);
             self.ada.sync()?;
             let mut pick = None;
             for j in 0..b {
@@ -188,9 +225,8 @@ impl Completer {
         let (sc, fit, viol, h) = best.ok_or("가설 없음")?;
         let mut shape = Shape { pts: best_pts, score: sc, fit_mm: fit * 1000.0, viol, yaw_deg: hyp[h].0, size_m: hyp[h].1, refined: false, ms: 0.0 };
         if self.opts.icp {
-            icp_onesided(&mut shape, &sobs, &views[..nv], (dw, dh), desk_z, self.opts.margin);
+            icp_onesided(&mut shape, &sobs, &views[..nv], (dw, dh), desk_z, self.opts.margin, self.opts.mrel);
         }
-        shape.ms = t0.elapsed().as_secs_f64() * 1e3;
         Ok(shape)
     }
 }
@@ -202,7 +238,7 @@ fn obs_flat_padded(v: &[f32], n: usize) -> Vec<f32> {
 }
 
 /// CPU 채점(ICP 뒤 견줌용, 장치 채점과 같은 식): fit = 관측 → 점 평균 거리, viol = 빈 곳 · 책상 아래 비율
-pub fn score_cpu(pts: &[[f32; 3]], obs: &[[f32; 3]], views: &[View], dims: (usize, usize), desk_z: f32, margin: f32) -> (f32, f32) {
+pub fn score_cpu(pts: &[[f32; 3]], obs: &[[f32; 3]], views: &[View], dims: (usize, usize), desk_z: f32, margin: f32, mrel: f32) -> (f32, f32) {
     let g = Grid::new(pts, 0.01);
     let fit = obs.iter().map(|p| g.nearest(p).map_or(0.0, |x| x.1)).sum::<f32>() / obs.len().max(1) as f32;
     let (dw, dh) = dims;
@@ -226,11 +262,32 @@ pub fn score_cpu(pts: &[[f32; 3]], obs: &[[f32; 3]], views: &[View], dims: (usiz
                     return false;
                 }
                 let z = v.depth[w as usize * dw + u as usize];
-                z > 0.0 && cz < z - margin
+                z > 0.0 && cz < z - margin - mrel * z
             })
         })
         .count();
     (fit, bad as f32 / pts.len().max(1) as f32)
+}
+
+/// 점 p 가 어느 시점에서 잰 깊이보다 여유 넘게 카메라 쪽(그 시점이 p 너머를 봄 = 빈 곳)인가
+fn in_seen_free(p: &[f32; 3], views: &[View], dims: (usize, usize), margin: f32, mrel: f32) -> bool {
+    let (dw, dh) = dims;
+    views.iter().take(MAX_VIEWS).any(|v| {
+        let d = [p[0] - v.c[0], p[1] - v.c[1], p[2] - v.c[2]];
+        let cz = v.r[2][0] * d[0] + v.r[2][1] * d[1] + v.r[2][2] * d[2];
+        if cz <= 0.01 {
+            return false;
+        }
+        let cx = v.r[0][0] * d[0] + v.r[0][1] * d[1] + v.r[0][2] * d[2];
+        let cy = v.r[1][0] * d[0] + v.r[1][1] * d[1] + v.r[1][2] * d[2];
+        let u = (v.k[0] * cx / cz + v.k[2]).round_ties_even();
+        let w = (v.k[1] * cy / cz + v.k[3]).round_ties_even();
+        if u < 0.0 || w < 0.0 || u >= dw as f32 || w >= dh as f32 {
+            return false;
+        }
+        let z = v.depth[w as usize * dw + u as usize];
+        z > 0.0 && cz < z - margin - mrel * z
+    })
 }
 
 /// 3×3 대칭 행렬의 고유 분해(야코비): (고윳값, 열 = 고유 벡터)
@@ -331,7 +388,7 @@ pub fn similarity(src: &[[f64; 3]], dst: &[[f64; 3]]) -> (f64, [[f64; 3]; 3], [f
 
 /// 한쪽 ICP: 관측 점마다 가장 가까운 완성 점을 짝짓고(가까운 90 %), 그 완성 점을 관측 점으로 옮기는 닮음 변환을 되풀이.
 /// 빠진 부분은 끌지 않는다. 같은 점수(가까운 90 % 평균 · 빈 곳)가 나아질 때만 바꾼다
-fn icp_onesided(shape: &mut Shape, obs: &[[f32; 3]], views: &[View], dims: (usize, usize), desk_z: f32, margin: f32) {
+fn icp_onesided(shape: &mut Shape, obs: &[[f32; 3]], views: &[View], dims: (usize, usize), desk_z: f32, margin: f32, mrel: f32) {
     // 짝짓기는 관측 1,024 개 · 완성 점 2,048 개, 채점은 완성 점 4,096 개로(같은 씨앗이라 옮기기 전후 같은 점)
     let obs = &subsample(obs, 1024, 11)[..];
     let trim = |pts: &[[f32; 3]]| -> f32 {
@@ -343,7 +400,7 @@ fn icp_onesided(shape: &mut Shape, obs: &[[f32; 3]], views: &[View], dims: (usiz
     };
     let score = |pts: &[[f32; 3]]| -> f32 {
         let pts = subsample(pts, 4096, 13);
-        let (_, viol) = score_cpu(&pts, &[], views, dims, desk_z, margin);
+        let (_, viol) = score_cpu(&pts, &[], views, dims, desk_z, margin, mrel);
         1000.0 * trim(&pts) + 40.0 * viol
     };
     let s0 = score(&shape.pts);

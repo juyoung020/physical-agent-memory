@@ -90,7 +90,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Changed
 - Model depth on objects is closer to the truth: the desk-plane fit keeps its slope near the plain scale instead of stretching a desk-only fit onto objects.
-- Merging uses the completed shapes: objects whose points lie outside each other's shape stay apart, pieces inside one shape join, and a detection attaches to an object only if it falls inside its shape.
+- Merging uses the completed shapes: pieces inside one shape join, also when seen together in one frame if 90 % of the piece lies inside, and a detection attaches to an object only if it falls over the shape's footprint.
+- Shape completion aligns its four yaw hypotheses with the object's footprint, allows for model-depth error in the empty-space check and leaves out measured points other views saw through, so far fewer completions are dropped with model depth.
+- Shape completion takes about 28 ms per object (dense nearest-point grid for the ICP).
 - An arm run opens the viewer in desk view by itself, framed once on the arm workspace (base ± 0.45 m) instead of the whole map.
 - **호환 변경:** `plan pick` with a sim scene returns `ok` when a physics candidate holds and lifts the object, with that candidate's grasp and waypoints; a failed box check is kept in `promoted_from`.
 - `plan pick` lifts 9 or 7 cm when 12 cm is out of reach.
@@ -139,7 +141,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **Breaking:** ObjectSAM segmentation, the SigLIP2 viewer text encoder, Depth Anything V2 depth and the ONNX Runtime dependency; `--seg`, `--conf` and `pam depthcmp` are gone and `--ep` / `--threads` are ignored.
 
 ### Fixed
-- A mask that spills onto a neighbouring object no longer joins the two: only its largest connected 3D part is kept, so the blue mug stays one object apart from the crayon box next to it.
+- A mask that spills onto a neighbouring object no longer joins the two: its parts lying on another remembered object are cut, so the blue mug stays one object apart from the crayon box next to it.
+- Objects cut by the edge of the picture are no longer marked gone, so the Triceratops stays in the memory with model depth.
 - A photo whose model depth cannot be fitted to the desk plane gets no depth instead of the unscaled model depth; `depth-bench` counts such photos.
 - The viewer draws the arm (and a held object) as soon as the page opens, also after the input has ended; before, the pose sent ahead of the first view was dropped and the arm stayed hidden until the next pose.
 - The viewer arm and the held object glide between poses instead of stepping at the pose rate.

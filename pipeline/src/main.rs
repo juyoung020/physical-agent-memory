@@ -259,17 +259,21 @@ fn is_wall(p: &[(V3, [u8; 3])]) -> bool {
     sd[0] * 2.0 < 0.08 && sd[1] * 4.0 > 0.8 && v[2][0].abs() < 0.35
 }
 
-/// 마스크 점 가운데 가장 큰 3D 덩어리만 남긴다(BLOB_CELL 칸, 26 이웃으로 이어진 점). 마스크가 옆 물체까지 번진 검출
-/// (머그 마스크가 3 cm 떨어진 크레용 상자 옆면을 같이 덮음)이 두 물체 점을 한 물체에 붙여 둘을 한 덩어리로 만들던 것을 막는다
-fn largest_blob(p: &mut Vec<(V3, [u8; 3])>) {
+/// 옆 물체로 번진 마스크 덜어내기: 마스크 점을 1 cm 칸 26 이웃으로 이은 덩어리로 나누고, 가장 큰 덩어리 말고 다른 덩어리가
+/// 이미 기억한 다른 물체의 칸에 대부분(SPILL_OWN) 들고 그 물체가 가장 큰 덩어리와는 거의(SPILL_BIG) 안 겹치면 뺀다.
+/// (머그 마스크가 3 cm 옆 크레용 상자 옆면을 함께 덮어 두 물체가 한 물체가 되던 것.) 한 물체가 깊이 표본 틈으로 여러 덩어리로
+/// 끊긴 경우(모델 깊이의 큰 물체)는 덩어리들이 같은 물체에 들거나 아직 아무 물체에도 안 들어 그대로 남는다
+fn drop_spill(p: &mut Vec<(V3, [u8; 3])>, mem: &maps::Memory) {
     const BLOB_CELL: f64 = 0.01;
+    const SPILL_OWN: f64 = 0.5;
+    const SPILL_BIG: f64 = 0.2;
     if p.len() < 2 {
         return;
     }
     let key = |q: &V3| [0, 1, 2].map(|k| (q[k] / BLOB_CELL).floor() as i32);
-    let mut cells: HashMap<[i32; 3], Vec<u32>> = HashMap::new();
-    for (i, q) in p.iter().enumerate() {
-        cells.entry(key(&q.0)).or_default().push(i as u32);
+    let mut cells: HashMap<[i32; 3], u32> = HashMap::new();
+    for q in p.iter() {
+        *cells.entry(key(&q.0)).or_default() += 1;
     }
     // 칸 단위 BFS: 칸마다 덩어리 번호
     let mut comp: HashMap<[i32; 3], u32> = HashMap::with_capacity(cells.len());
@@ -284,7 +288,7 @@ fn largest_blob(p: &mut Vec<(V3, [u8; 3])>) {
         comp.insert(c, id);
         stack.push(c);
         while let Some(c) = stack.pop() {
-            size += cells[&c].len();
+            size += cells[&c] as usize;
             for dx in -1..=1 {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
@@ -303,7 +307,21 @@ fn largest_blob(p: &mut Vec<(V3, [u8; 3])>) {
         return;
     }
     let best = (0..sizes.len()).max_by_key(|&i| sizes[i]).unwrap() as u32;
-    p.retain(|q| comp[&key(&q.0)] == best);
+    let part = |id: u32| -> Vec<(V3, [u8; 3])> { p.iter().filter(|q| comp[&key(&q.0)] == id).cloned().collect() };
+    let (own_big, n_big) = mem.owners(&part(best));
+    let mut drop = vec![false; sizes.len()];
+    for id in 0..sizes.len() as u32 {
+        if id == best {
+            continue;
+        }
+        let (own, n) = mem.owners(&part(id));
+        drop[id as usize] = own.iter().any(|(oid, &c)| {
+            c as f64 >= SPILL_OWN * n.max(1) as f64 && (own_big.get(oid).copied().unwrap_or(0) as f64) < SPILL_BIG * n_big.max(1) as f64
+        });
+    }
+    if drop.iter().any(|&d| d) {
+        p.retain(|q| !drop[comp[&key(&q.0)] as usize]);
+    }
 }
 
 /// 물체가 아닌 조각(이름을 붙여도 틀리는 검출): 바닥·천장 면(넓고 평평한 수평 면이 바닥 근처 또는 2 m 위), 공중의 얇은 수평 면(크기 상관없이),
@@ -2936,7 +2954,7 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
                 let o = (v * w + u) * 3;
                 (to_w(&[(u as f64 - cx) / fx * z, (v as f64 - cy) / fy * z, z]), [rgb[o], rgb[o + 1], rgb[o + 2]])
             }));
-        largest_blob(&mut pts);
+        drop_spill(&mut pts, mem);
         if pts.len() < 50 || is_wall(&pts) {
             continue;
         }
@@ -3142,8 +3160,8 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
             e["carry"] = json!({"R": r, "p": p});
         }
         // 완성 모양: 뒷면 · 가려진 면까지 채운 점(관측 점과 겹치는 점은 회색, 채운 점은 하늘색)
-        if let Some(s) = &o.shape {
-            e["shape"] = json!({"path": format!("{base}_shape.ply"), "stamp": o.shape_saved, "n": s.pts.len().div_ceil(SHAPE_PLY_STEP), "filled": s.filled, "fit_mm": (s.fit_mm as f64 * 10.0).round() / 10.0, "ms": (s.ms as f64 * 10.0).round() / 10.0});
+        if let Some(s) = o.shape.as_ref().filter(|s| s.filled) {
+            e["shape"] = json!({"path": format!("{base}_shape.ply"), "stamp": o.shape_saved, "n": s.pts.len().div_ceil(SHAPE_PLY_STEP), "fit_mm": (s.fit_mm as f64 * 10.0).round() / 10.0, "ms": (s.ms as f64 * 10.0).round() / 10.0});
         }
         if o.crop.is_some() {
             e["rgbd"] = json!({"rgb": format!("{base}_rgb.jpg"), "mask": format!("{base}_mask.png"), "depth": format!("{base}_depth.png"), "v": o.crop_ver});

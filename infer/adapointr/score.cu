@@ -1,6 +1,6 @@
 // 완성 가설 채점(AdaPoinTr 공급자): 가설 h = (물체 o, 정준 → 세계 s·M, t). 모델 출력 y[h] 를 세계로 옮겨
 //   fit[h]  = 관측 점마다 가장 가까운 완성 점까지 거리의 평균(m)
-//   viol[h] = 완성 점 중 본 빈 곳(어느 시점의 잰 깊이보다 margin 넘게 카메라 쪽) 또는 책상 아래(margin 넘게)인 비율
+//   viol[h] = 완성 점 중 본 빈 곳(어느 시점의 잰 깊이 d 보다 margin + mrel·d 넘게 카메라 쪽) 또는 책상 아래(margin 넘게)인 비율
 // 점수는 부른 쪽이 1000·fit + 40·viol 로(shape-complete eval 과 같은 식).
 #include <cfloat>
 #include <cstdint>
@@ -56,7 +56,7 @@ __global__ void __launch_bounds__(128) k_fit(const float* __restrict__ yw, const
 
 // 시점 v: [0..9) 세계 → 카메라 회전(행 우선, 카메라 = R (p − c)), [9..12) 카메라 중심 c, [12..16) fx fy cx cy(깊이 칸 기준), 깊이 [dh][dw] m(0 = 없음)
 __global__ void k_viol(const float* __restrict__ yw, const int* __restrict__ hobj, const int* __restrict__ ov, const float* __restrict__ vp,
-                       const float* __restrict__ depth, int dw, int dh, float desk_z, float margin, int H, float* __restrict__ viol,
+                       const float* __restrict__ depth, int dw, int dh, float desk_z, float margin, float mrel, int H, float* __restrict__ viol,
                        uint8_t* __restrict__ bad) {
     const int64_t e = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     float v = 0.f;
@@ -74,7 +74,7 @@ __global__ void k_viol(const float* __restrict__ yw, const int* __restrict__ hob
             const int u = __float2int_rn(p[12] * cx / cz + p[14]), w = __float2int_rn(p[13] * cy / cz + p[15]);
             if (u < 0 || w < 0 || u >= dw || w >= dh) continue;
             const float d = depth[((int64_t)k * dh + w) * dw + u];
-            if (d > 0.f && cz < d - margin) b = true;
+            if (d > 0.f && cz < d - margin - mrel * d) b = true;
         }
         v = b ? 1.f : 0.f;
         if (bad) bad[e] = b;
@@ -117,7 +117,7 @@ void pi_score_views(PiScore* s, void* stream, int at, int n, const float* vp, co
 
 // 채점: y(장치) 의 가설 H 개. 입력은 고정 메모리에서 비동기로 올리고 결과 out_host [H][2](fit, viol)도 비동기로 내림. 부른 쪽이 스트림을 기다림
 void pi_score_run(PiScore* s, void* stream, const float* y, int H, const float* xf, const int* hobj, int O, const float* obs, const int* nobs,
-                  const int* ov, float desk_z, float margin, float* out_host) {
+                  const int* ov, float desk_z, float margin, float mrel, float* out_host) {
     auto st = (cudaStream_t)stream;
     cudaMemcpyAsync(s->xf, xf, sizeof(float) * 12 * H, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(s->hobj, hobj, sizeof(int) * H, cudaMemcpyHostToDevice, st);
@@ -129,7 +129,7 @@ void pi_score_run(PiScore* s, void* stream, const float* y, int H, const float* 
     k_to_world<<<int((n + 255) / 256), 256, 0, st>>>(y, s->xf, s->yw, H);
     dim3 g((s->max_obs + 127) / 128, H);
     k_fit<<<g, 128, 0, st>>>(s->yw, s->obs, s->nobs, s->hobj, s->max_obs, s->out);
-    k_viol<<<int((n + 255) / 256), 256, 0, st>>>(s->yw, s->hobj, s->ov, s->vp, s->depth, s->dw, s->dh, desk_z, margin, H, s->out + H, s->bad);
+    k_viol<<<int((n + 255) / 256), 256, 0, st>>>(s->yw, s->hobj, s->ov, s->vp, s->depth, s->dw, s->dh, desk_z, margin, mrel, H, s->out + H, s->bad);
     cudaMemcpyAsync(out_host, s->out, sizeof(float) * 2 * H, cudaMemcpyDeviceToHost, st);
 }
 

@@ -35,7 +35,7 @@ unsafe extern "C" {
     fn pi_score_views(s: *mut Raw, st: *mut c_void, at: i32, n: i32, vp: *const f32, depth: *const f32);
     fn pi_score_run(
         s: *mut Raw, st: *mut c_void, y: *const f32, h: i32, xf: *const f32, hobj: *const i32, o: i32, obs: *const f32, nobs: *const i32, ov: *const i32,
-        desk_z: f32, margin: f32, out: *mut f32,
+        desk_z: f32, margin: f32, mrel: f32, out: *mut f32,
     );
     fn pi_score_take(s: *mut Raw, st: *mut c_void, h: i32, pts: *mut f32, bad: *mut u8);
     fn pi_score_destroy(s: *mut Raw);
@@ -231,10 +231,10 @@ impl Score {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn run(&mut self, st: *mut c_void, y: *const f32, h: usize, xf: &[f32], hobj: &[i32], o: usize, obs: &[f32], nobs: &[i32], ov: &[i32], desk_z: f32,
-               margin: f32, out: &mut [f32]) {
+               margin: f32, mrel: f32, out: &mut [f32]) {
         assert!(h <= self.max_h && o <= self.max_o && xf.len() >= h * 12 && obs.len() >= o * self.max_obs * 3 && out.len() >= h * 2);
         unsafe {
-            pi_score_run(self.s, st, y, h as i32, xf.as_ptr(), hobj.as_ptr(), o as i32, obs.as_ptr(), nobs.as_ptr(), ov.as_ptr(), desk_z, margin, out.as_mut_ptr())
+            pi_score_run(self.s, st, y, h as i32, xf.as_ptr(), hobj.as_ptr(), o as i32, obs.as_ptr(), nobs.as_ptr(), ov.as_ptr(), desk_z, margin, mrel, out.as_mut_ptr())
         };
     }
     /// 가설 h 의 세계 점([16384][3])과 빈 곳 표시를 내림

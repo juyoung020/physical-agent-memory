@@ -236,6 +236,8 @@ const ABSENT_PTS: usize = 8;
 const CELL_MAX: usize = 2000;
 const CELL_CARVE_N: u8 = 3;
 const ABSENT_MIN_OBS: u32 = 4;
+/// 물체 전체 빈 자리 판정에 쓰는 칸의 화면 가장자리 여유(화면 폭 · 높이 몫)
+const ABSENT_EDGE: f64 = 0.12;
 /// 맨바닥 칸 크기(m)
 const BARE_CELL: f64 = 0.03;
 
@@ -286,6 +288,8 @@ pub const SHAPE_VOX: f64 = 0.01;
 pub struct Shape {
     pub pts: std::sync::Arc<Vec<[f32; 3]>>,
     pub vol: std::sync::Arc<FastSet<u64>>,
+    /// 부피의 가로 발자국(SHAPE_VOX 칸, z = 0)
+    pub foot: std::sync::Arc<FastSet<u64>>,
     /// 관측 점 → 완성 점 평균 거리(mm) · 완성에 걸린 시간(ms)
     pub fit_mm: f32,
     pub ms: f32,
@@ -296,9 +300,10 @@ pub struct Shape {
 impl Shape {
     pub fn new(pts: Vec<[f32; 3]>, fit_mm: f32, ms: f32) -> Shape {
         let vol = shape_volume(&pts);
-        Shape { pts: std::sync::Arc::new(pts), vol: std::sync::Arc::new(vol), fit_mm, ms, filled: true }
+        let foot: FastSet<u64> = pts.iter().map(|p| key(&[p[0] as f64, p[1] as f64, 0.0], SHAPE_VOX)).collect();
+        Shape { pts: std::sync::Arc::new(pts), vol: std::sync::Arc::new(vol), foot: std::sync::Arc::new(foot), fit_mm, ms, filled: true }
     }
-    /// 관측 점만으로 된 모양(완성을 버린 물체)
+    /// 관측 점만으로 된 모양(완성을 버린 물체): 병합 판단용 부피만, 내보내지 않음
     pub fn measured(pts: Vec<[f32; 3]>, ms: f32) -> Shape {
         Shape { filled: false, ..Shape::new(pts, 0.0, ms) }
     }
@@ -314,6 +319,11 @@ impl Shape {
                 [q[0] as f32, q[1] as f32, q[2] as f32]
             })
             .collect()
+    }
+    /// 점 p 가 발자국 위 · 아래(가로로 칸 하나 여유)인가
+    fn holds_xy(&self, p: &V3) -> bool {
+        let c = [0, 1].map(|k| (p[k] / SHAPE_VOX).floor());
+        (-1..=1).any(|dx| (-1..=1).any(|dy| self.foot.contains(&key(&[(c[0] + dx as f64 + 0.5) * SHAPE_VOX, (c[1] + dy as f64 + 0.5) * SHAPE_VOX, 0.0], SHAPE_VOX))))
     }
     /// 점 p 가 부피 안(칸 하나 여유)인가
     fn holds(&self, p: &V3) -> bool {
@@ -640,6 +650,14 @@ impl Memory {
         cnt
     }
 
+    /// 점들의 굵은 칸(sup)과 겹친 물체 → 겹친 칸 수, 그리고 칸 수(사라짐 · 쥔 물체는 빼고)
+    pub fn owners(&self, pts: &[(V3, [u8; 3])]) -> (FastMap<u32, u32>, usize) {
+        let keys: FastSet<u64> = pts.iter().map(|p| key(&p.0, self.sup)).collect();
+        let mut cnt = self.overlaps(&keys);
+        cnt.retain(|id, _| self.at.get(id).is_some_and(|&i| self.objs[i as usize].state != "gone" && self.objs[i as usize].carry.is_none()));
+        (cnt, keys.len())
+    }
+
     /// 물체 i 의 중심이 바뀜: 중심 칸 옮김
     fn moved(&mut self, i: usize) {
         let o = &mut self.objs[i];
@@ -715,7 +733,7 @@ impl Memory {
             if ov >= 0.25 || d < gate || along_ok {
                 // 완성 모양이 있는 물체: 관측 점 대부분이 완성 부피 밖이면(칸이 아주 많이 겹치지 않는 한) 붙이지 않는다
                 // (옆에 놓인 다른 물체 검출이 중심 문턱 · 굵은 칸 겹침으로 이 물체에 붙어 칸을 넓히던 것: 머그가 크레용 상자를 먹음)
-                if ov < SHAPE_FIND_OVL && o.shape.as_ref().is_some_and(|s| shape_frac(s, pts.iter().map(|p| &p.0), pts.len()) < SHAPE_FIND_MIN) {
+                if ov < SHAPE_FIND_OVL && o.shape.as_ref().is_some_and(|s| shape_foot_frac(s, pts.iter().map(|p| &p.0), pts.len()) < SHAPE_FIND_MIN) {
                     continue;
                 }
                 let s = ov + (1.0 - d / 2.0) * 0.1;
@@ -1026,11 +1044,11 @@ impl Memory {
     pub fn shape_now(&self, i: usize) -> Option<std::sync::Arc<Vec<[f32; 3]>>> {
         let o = &self.objs[i];
         if let (Some(g0), Some(pose)) = (&o.carry0, &o.carry) {
-            let s = g0.shape.as_ref()?;
+            let s = g0.shape.as_ref().filter(|s| s.filled)?;
             let (r, t) = carry_delta(&g0.pose, pose);
             return Some(std::sync::Arc::new(s.moved_pts(&r, &t)));
         }
-        o.shape.as_ref().map(|s| s.pts.clone())
+        o.shape.as_ref().filter(|s| s.filled).map(|s| s.pts.clone())
     }
 
     /// 물체 id 가 카메라 c 에서 본 시점을 새로 둘 만한가: 시점이 비었거나, 가진 시점들과 보는 방향이 SHAPE_VIEW_COS 보다 많이 다를 때(쥔 물체 · 사라진 물체는 아님)
@@ -1052,7 +1070,7 @@ impl Memory {
         o.views.push(v);
     }
 
-    /// 완성 모양을 물체에 둔다(완성 작업 스레드가 낸 결과, None = 새 완성이 본 것과 어긋나 앞 모양도 지움): 판 번호를 올리고 병합 검사 대상으로. 그새 쥔 물체는 버림
+    /// 완성 모양을 물체에 둔다(완성 작업 스레드가 낸 결과, None = 모양을 지움): 판 번호를 올리고 병합 검사 대상으로. 그새 쥔 물체는 버림
     pub fn set_shape(&mut self, id: u32, s: Option<Shape>) -> bool {
         let Some(&i) = self.at.get(&id) else { return false };
         let o = &mut self.objs[i as usize];
@@ -1399,7 +1417,9 @@ impl Memory {
                 if dz < pc[2] - (2.0 * tol).max(0.015) {
                     continue; // 가림
                 }
-                let inbox = (0..3).all(|j| (p[j] - o.pos[j]).abs() <= half[j]);
+                // 물체 전체 판정은 화면 가장자리(ABSENT_EDGE)에서 먼 칸만: 가장자리에 걸친 물체는 검출이 안 되기 쉽고,
+                // 모델 깊이는 가장자리에 잘린 물체를 뒤(책상) 깊이로 메워 빈 자리로 보였다(Triceratops 가 사라짐 처리됨)
+                let inbox = (0..3).all(|j| (p[j] - o.pos[j]).abs() <= half[j]) && inside(u, v, ABSENT_EDGE);
                 cls.push((ck, inbox, dz > pc[2] + (0.5 * gap).min(0.15)));
             }
             let unseen = !seen.contains(&o.id);
@@ -1730,23 +1750,32 @@ fn emb_cos(a: &Obj, b: &Obj) -> Option<f32> {
     (ea.len() == eb.len()).then(|| ea.iter().zip(eb).map(|(x, y)| x * y).sum::<f32>())
 }
 
-/// 관측 점이 다른 물체의 완성 부피 안에 이 몫 넘게 들어야 그 물체에 붙인다(굵은 칸 겹침이 SHAPE_FIND_OVL 아래인 관측만)
+/// 관측 점이 다른 물체의 완성 부피 가로 발자국(위 · 아래 포함)에 이 몫 넘게 들어야 그 물체에 붙인다(굵은 칸 겹침이 SHAPE_FIND_OVL 아래인 관측만).
+/// 발자국으로 보는 것은 모델 깊이에서 위 · 아래로 짧게 완성된 상자의 아래 조각 검출이 따로 물체가 되지 않게
 const SHAPE_FIND_MIN: f32 = 0.3;
 const SHAPE_FIND_OVL: f64 = 0.6;
-/// 두 물체 모두 완성 모양이 있고, 서로 상대 점이 이 몫 아래로만 상대 부피에 들면 다른 물체(합치지 않음)
-const SHAPE_APART: f32 = 0.15;
-/// 작은 쪽 점이 큰 쪽 완성 부피에 이 몫 이상 들면 같은 물체(한 물체를 조각으로 나눠 잡음)
+/// 작은 쪽 점이 큰 쪽 완성 부피에 이 몫 이상 들면 같은 물체(한 물체를 조각으로 나눠 잡음), 한 장면에 따로 보인 짝은 SHAPE_STACK 이상
 const SHAPE_IN: f32 = 0.8;
+const SHAPE_STACK: f32 = 0.9;
 /// 몫을 셀 때 쓰는 점 수 상한(고르게 건너뜀)
 const SHAPE_SAMPLE: usize = 256;
 
 /// 점들(n 개) 가운데 완성 부피 안(칸 하나 여유)인 몫: 고르게 SHAPE_SAMPLE 개까지
 fn shape_frac<'a>(s: &Shape, pts: impl Iterator<Item = &'a V3>, n: usize) -> f32 {
+    shape_frac_by(s, pts, n, false)
+}
+
+/// 점(표본) 가운데 완성 부피의 가로 발자국 위 · 아래인 몫
+fn shape_foot_frac<'a>(s: &Shape, pts: impl Iterator<Item = &'a V3>, n: usize) -> f32 {
+    shape_frac_by(s, pts, n, true)
+}
+
+fn shape_frac_by<'a>(s: &Shape, pts: impl Iterator<Item = &'a V3>, n: usize, xy: bool) -> f32 {
     let step = n.div_ceil(SHAPE_SAMPLE).max(1);
     let (mut k, mut hit) = (0usize, 0usize);
     for p in pts.step_by(step) {
         k += 1;
-        hit += s.holds(p) as usize;
+        hit += if xy { s.holds_xy(p) } else { s.holds(p) } as usize;
     }
     if k == 0 { 1.0 } else { hit as f32 / k as f32 }
 }
@@ -1758,35 +1787,24 @@ fn shape_cover(a: &Obj, b: &Obj) -> Option<f32> {
     Some(shape_frac(s, pts.iter(), pts.len()))
 }
 
-/// 두 물체가 같은 것인가: 완성 모양으로 먼저 가르고, 나머지는 칸 · 이름 · 사진 규칙([`same_thing_cells`]).
-/// - 둘 다 완성 모양이 있고 서로의 점이 상대 부피에 SHAPE_APART 아래로만 들면 다른 물체: 칸 규칙(투표 · 나눈 칸 · 뚜껑 · 부스러기 ·
-///   조각)이 맞닿아 놓인 다른 물체를 합치던 것(머그가 크레용 상자를 먹음)을 막는다.
-/// - 작은 쪽 점이 큰 쪽 완성 부피에 SHAPE_IN 이상 들고, 한 장면에 따로 검출된 적 없고, 합친 상자가 책상 물체 하나(PIECE_MAX) 안이면
-///   같은 물체(한 물체를 보는 방향마다 다른 조각으로 잡음)
+/// 두 물체가 같은 것인가: 완성 모양으로 먼저 보고, 나머지는 칸 · 이름 · 사진 규칙([`same_thing_cells`]).
+/// - 작은 쪽 점이 큰 쪽 완성 부피에 SHAPE_IN 이상 들고 합친 상자가 책상 물체 하나(PIECE_MAX) 안이면 같은 물체(한 물체를 보는 방향마다
+///   다른 조각으로 잡음). 한 장면에 따로 검출된 적 있는 짝은 SHAPE_STACK 이상 들 때만(라벨 띠에서 위 · 아래로 나뉜 상자).
 fn same_thing(a: &Obj, b: &Obj, inter: usize, sup: f64) -> bool {
     if a.carry.is_some() || b.carry.is_some() || !compat(&a.name, &b.name) {
         return false;
     }
-    let (ab, ba) = (shape_cover(a, b), shape_cover(b, a));
-    let apart = matches!((ab, ba), (Some(x), Some(y)) if x.max(y) < SHAPE_APART);
-    if !apart {
-        let (big, small, cov) = if a.support.len() >= b.support.len() { (a, b, ab) } else { (b, a, ba) };
-        if let Some(c) = cov
-            && c >= SHAPE_IN
-            && small.support.len() >= 3
-            && !seen_together(a, b)
-            && within(&union_ext(a, b), PIECE_MAX)
-        {
-            common::info!("merge(shape): {}#{} 점 {:.0} % 가 {}#{} 완성 부피 안", small.name, small.id, c * 100.0, big.name, big.id);
-            return true;
-        }
+    let (big, small) = if a.support.len() >= b.support.len() { (a, b) } else { (b, a) };
+    if let Some(c) = shape_cover(big, small)
+        && c >= SHAPE_IN
+        && small.support.len() >= 3
+        && (c >= SHAPE_STACK || !seen_together(a, b))
+        && within(&union_ext(a, b), PIECE_MAX)
+    {
+        common::info!("merge(shape): {}#{} 점 {:.0} % 가 {}#{} 완성 부피 안", small.name, small.id, c * 100.0, big.name, big.id);
+        return true;
     }
-    let same = same_thing_cells(a, b, inter, sup);
-    if apart && same {
-        common::info!("merge 막음(모양 따로): {}#{}({} 회) + {}#{}({} 회) 부피에 든 몫 {:.2} · {:.2}", a.name, a.id, a.n_obs, b.name, b.id, b.n_obs, ab.unwrap_or(0.0), ba.unwrap_or(0.0));
-        return false;
-    }
-    same
+    same_thing_cells(a, b, inter, sup)
 }
 
 /// 두 물체가 같은 것인가(near_enough 를 거친 짝, inter = 함께 지지한 굵은 칸 수).
