@@ -6,7 +6,9 @@ description: Plan and check SO-101 arm actions in simulation before the real arm
 # Sim first, then the real arm
 
 Everything here runs on the PC; nothing moves the real arm. Coordinates are the arm base frame in mm: x forward, y left, z up, desk top z = −15.
-Build once: `cargo build --release -p pam-arm -p ondevice` (binaries in `target/release/`). Set `ONDEVICE_MODELS=C:/ondevice/models` for `scan`.
+Build once: `cargo build --release -p pam-arm -p ondevice` (binaries in `target/release/`). Models are found in `$ONDEVICE_MODELS`, the repo `models/`, then `C:/ondevice/models`.
+
+Watch a scene in the viewer: `pam-arm view arm/scenes/<scene>.txt [--pick <id>]` → `http://127.0.0.1:8092/` (model depth; `--depth gt` for true depth, `--port` for another port).
 
 ## 1. Know the desk
 
@@ -34,7 +36,7 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene arm/scenes/<scene>.txt]
 - `tried`: every tilt and approach distance with its failure or collision count.
 - `physics` (with a sim scene): every grasp variant (tilt × azimuth × grasp depth × approach distance) run in physics in about 0.4–0.7 s; `chosen`, its `result` (`held`, `lift_mm`, `disturbed_max_mm`, `arm_contacts`) and `trajectory` (50 Hz joint targets incl. gripper, replayable 1:1 on the real arm).
 - `--shots <dir>`: wrist-camera PNG per waypoint; read them to check that the object sits between the jaws.
-- `pam-arm --sim <scene> --pick <id> --fps 0 --sim-save <dir> --out <file>`: wrist-camera frames (every 0.1 s) of the chosen candidate picking the object in physics.
+- `pam-arm --sim <scene> --pick <id> --fps 0 --sim-save <dir> --out <file>`: wrist-camera frames (every 0.1 s) of the chosen candidate picking the object in physics (model depth by default, `--depth gt` for true depth).
 
 Only an `ok` plan with `physics.ok` is a candidate for the real arm; `physics.trajectory` is what it would play.
 

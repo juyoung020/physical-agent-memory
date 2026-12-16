@@ -244,7 +244,7 @@ fn place_viewed(cam: &kin::Pose, intr: &kin::Intr, depth_mm: &[u16], p: kin::V3)
     dz > 0.0 && dz >= z - 0.015
 }
 
-fn ondevice_exe() -> PathBuf {
+pub fn ondevice_exe() -> PathBuf {
     let me = std::env::current_exe().unwrap_or_default();
     me.with_file_name(if cfg!(windows) { "ondevice.exe" } else { "ondevice" })
 }

@@ -108,7 +108,7 @@ fn args(v: &common::cli::Argv) -> Args {
             let mut c = sgview::Config::parse([out, "--port".into(), port].into_iter().chain(it).collect());
             // 글 검색: 따로 주지 않으면 모델 폴더의 SigLIP2 글 모델(사진 벡터와 같은 모델)
             if c.search_model.is_none() {
-                let d = common::models::dir().join("siglip2-base-patch32-256");
+                let d = common::models::find("siglip2-base-patch32-256");
                 if d.join("tokenizer.json").exists() {
                     c.search_model = Some(d.to_string_lossy().into_owned());
                 }
@@ -476,29 +476,25 @@ fn up_normal(depth: &Depth, w: usize, h: usize, k: [f64; 4], r: &M3, floor_only:
 }
 
 /// 기본 모델: ObjectSAM 분할(물체만, 이름 없음) + SigLIP2 사진 벡터 + 실내 이름 표(vocab/indoor.voc).
-/// 모델 폴더 = common::models::dir(). `--embed off` · `--vocab off` 로 끔.
+/// 모델 파일 = common::models::find(모델 폴더들 차례). `--embed off` · `--vocab off` 로 끔.
 /// `--seg` 에 YOLO 분할 모델(파일 이름에 yolo, COCO 80 종)을 주면 물체 이름은 검출 클래스로 붙는다.
 mod models {
+    use common::models::find;
     use std::path::PathBuf;
-    fn dir() -> PathBuf {
-        common::models::dir()
-    }
     /// 처음 있는 파일(없으면 첫 후보: 여는 곳에서 경로째 알림)
     fn first(c: Vec<PathBuf>) -> String {
         c.iter().find(|p| p.exists()).unwrap_or(&c[0]).to_string_lossy().into_owned()
     }
     pub fn seg() -> String {
-        let d = dir();
-        if cfg!(feature = "dxrt") { first(vec![d.join("objectsam-416_640.dxnn"), d.join("ObjectSAM-416_640.onnx")]) } else { first(vec![d.join("ObjectSAM-416_640.onnx")]) }
+        if cfg!(feature = "dxrt") { first(vec![find("objectsam-416_640.dxnn"), find("ObjectSAM-416_640.onnx")]) } else { first(vec![find("ObjectSAM-416_640.onnx")]) }
     }
     pub fn embed() -> String {
-        let d = dir();
-        let onnx = d.join("siglip2-base-patch32-256").join("vision_model.onnx");
-        if cfg!(feature = "dxrt") { first(vec![d.join("siglip2-vision_npu.dxnn"), onnx]) } else { first(vec![onnx]) }
+        let onnx = find("siglip2-base-patch32-256/vision_model.onnx");
+        if cfg!(feature = "dxrt") { first(vec![find("siglip2-vision_npu.dxnn"), onnx]) } else { first(vec![onnx]) }
     }
     /// 저장소 vocab/ 의 글 벡터 파일(작업 폴더 · 모델 폴더 · 실행 파일 옆 순)
     fn voc(file: &str) -> String {
-        let mut c = vec![PathBuf::from("vocab").join(file), dir().join(file)];
+        let mut c = vec![PathBuf::from("vocab").join(file), find(file)];
         if let Some(e) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
             c.push(e.join("vocab").join(file));
             c.push(e.join("../../vocab").join(file));
@@ -511,9 +507,9 @@ mod models {
     pub fn structural() -> String {
         voc("structural.voc")
     }
-    /// 모양 완성 가중치: 모델 폴더, 없으면 작업 폴더의 models/
+    /// 모양 완성 가중치(모델 폴더들 차례)
     pub fn complete() -> String {
-        first(vec![dir().join("complete").join("adapointr_pcn.safetensors"), PathBuf::from("models").join("complete").join("adapointr_pcn.safetensors")])
+        first(vec![find("complete/adapointr_pcn.safetensors")])
     }
     /// 인자를 안 주면 기본, "off" 면 끔
     pub fn opt(v: Option<String>, def: fn() -> String) -> Option<String> {

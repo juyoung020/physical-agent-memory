@@ -79,7 +79,9 @@ While the gripper holds an object, the memory carries it with the gripper as one
 | `<model>:<onnx>[#fit][+mvs]` | A monocular depth model, fitted to the desk plane, optionally corrected from earlier wrist photos. This is the path the real arm uses. MoGe-2 ViT-B runs on PAM's own CUDA kernels with the weights read from the ONNX file ([gpu.md](gpu.md)); the other models run through ONNX Runtime (DirectML). |
 | `none` | No depth. |
 
-`--sim` sends no depth unless `--depth` is given; `pam-arm scan` and the real arm use `moge:models/depth/moge2_b.onnx#affine+mvs`.
+`--sim`, `pam-arm view`, `pam-arm scan` and the real arm default to `moge:models/depth/moge2_b.onnx#affine+mvs`; `--depth gt` sends the true depth. `--replay` and `--live` send no depth unless `--depth` is given.
+
+Model files are looked up in `$ONDEVICE_MODELS`, the repository's `models/` (working folder, then the repository above the executable), then `C:/ondevice/models`, file by file: depth models can sit in the repository and the segmentation and image-embedding models in `C:/ondevice/models`.
 
 | `<model>` | Network | Input |
 |---|---|---|
@@ -158,7 +160,7 @@ Objects median per scene: `desk` 5 mm, `ring` 11 mm, `mix1` 8 mm, `mix2` 7 mm.
 ## One-command scan
 
 ```
-ONDEVICE_MODELS=C:/ondevice/models pam-arm scan arm/scenes/ring.txt [--name ring] [--depth <provider>] [--ports 8092,8093] [--vox 0.002] [--exit]
+pam-arm scan arm/scenes/ring.txt [--name ring] [--depth <provider>] [--ports 8092,8093] [--vox 0.002] [--exit]
 ```
 
 1. Renders the scene's sweep. Each frame goes into two streams, `data/sim/<name>/gt.mmf` (true depth) and `model.mmf` (model depth). Model depth is compared with the true depth per frame (`depth_eval.json`), and every 10th photo is saved as `f_*.jpg`.
@@ -186,16 +188,24 @@ pam-arm scan arm/scenes/desk.txt --pass <mesh> [--pass-part 0.3:0.5] [--pass-lin
 
 Scenes for this are in `arm/scenes/forget/` (`desk_remove.txt`: the blue mug and the mouse removed; `desk_move.txt`: the car moved; `desk_cover.txt`: the toaster put over the mouse).
 
+## Viewer in one command
+
+```
+pam-arm view arm/scenes/pick.txt [--pick 0 [--pick-at mm]] [--depth gt] [--port 8092] [--out data/memory/view_pick]
+```
+
+Starts `ondevice` with the arm stream settings below (`--stream-rate 1 --every 1 --scene-vox 0.002 --no-drop --max-depth 1.2 --min-depth 0.1 --floor-z -0.015`) and the viewer on `http://127.0.0.1:8092/`, then feeds it the `--sim` sweep and, with `--pick`, the pick. Depth is model depth unless `--depth` is given. The viewer stays up after the input ends (Ctrl-C ends it); the log is `<memory>.log`.
+
 ## Two maps
 
 Map the same sweep twice: with model depth (the viewer, 8092) and with ground-truth depth (reference, 8093).
 
 ```
-pam-arm --sim arm/scenes/desk.txt --sim-save data/sim/model --out data/sim/model.mmf
+pam-arm --sim arm/scenes/desk.txt --sim-save data/sim/model --out data/sim/model.mmf   # model depth (default)
 pam-arm --sim arm/scenes/desk.txt --depth gt --out data/sim/gt.mmf
-ONDEVICE_MODELS=C:/ondevice/models ondevice --stream data/sim/model.mmf --stream-rate 1 --every 1 --scene-vox 0.004 --no-drop \
+ondevice --stream data/sim/model.mmf --stream-rate 1 --every 1 --scene-vox 0.004 --no-drop \
     --max-depth 1.2 --min-depth 0.1 --floor-z -0.015 --out data/memory/sim_model --serve 8092
-ONDEVICE_MODELS=C:/ondevice/models ondevice --stream data/sim/gt.mmf  --stream-rate 1 --every 1 --scene-vox 0.004 --no-drop \
+ondevice --stream data/sim/gt.mmf  --stream-rate 1 --every 1 --scene-vox 0.004 --no-drop \
     --max-depth 1.2 --min-depth 0.1 --floor-z -0.015 --out data/memory/sim_gt --serve 8093
 ```
 

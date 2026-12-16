@@ -1,0 +1,92 @@
+//! `pam-arm view <장면> [--pick <id>]`: 시뮬 장면을 뷰어에 바로 띄우는 한 명령.
+//!
+//! `ondevice` 를 팔 스트림 값(`--stream - --stream-rate 1 --every 1 --scene-vox 0.002 --no-drop --max-depth 1.2 --min-depth 0.1
+//! --floor-z -0.015 --serve <포트>`)으로 띄우고, 이 실행 파일의 `--sim <장면>`(훑기) · `--sim <장면> --pick <id>`(집기) 스트림을
+//! 차례로 그 표준 입력에 붓는다. 깊이 기본은 모델 깊이(`depth::DEFAULT`), `--depth gt` 면 정답 깊이.
+//! 입력이 끝나도 뷰어는 떠 있다(Ctrl-C 로 끝냄). 로그는 `<기억 폴더>.log`.
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+pub struct Opt {
+    pub scene: PathBuf,
+    pub pick: Option<String>,
+    pub pick_at: Option<String>,
+    pub depth: String,
+    pub port: u16,
+    pub out: PathBuf,
+    pub robot: PathBuf,
+}
+
+pub fn parse(v: &[String], robot: PathBuf) -> Option<Opt> {
+    let scene = PathBuf::from(v.get(1)?);
+    let get = |k: &str| v.iter().position(|x| x == k).and_then(|i| v.get(i + 1)).cloned();
+    let stem = scene.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("sim".into());
+    Some(Opt {
+        pick: get("--pick"),
+        pick_at: get("--pick-at"),
+        depth: get("--depth").unwrap_or(crate::depth::DEFAULT.into()),
+        port: match get("--port") {
+            Some(p) => p.parse().ok()?,
+            None => 8092,
+        },
+        out: get("--out").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("data/memory").join(format!("view_{stem}"))),
+        robot: get("--robot").map(PathBuf::from).unwrap_or(robot),
+        scene,
+    })
+}
+
+pub fn run(o: &Opt) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(&o.out);
+    if let Some(p) = o.out.parent() {
+        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    let log_path = PathBuf::from(format!("{}.log", o.out.to_string_lossy()));
+    let log = std::fs::File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
+    let mut od = Command::new(crate::scan::ondevice_exe());
+    od.args(["--stream", "-", "--stream-rate", "1", "--every", "1", "--scene-vox", &crate::scan::VOX.to_string(), "--no-drop", "--max-depth", "1.2", "--min-depth", "0.1"])
+        .args(["--floor-z", &kin::DESK_Z.to_string(), "--out", &o.out.to_string_lossy(), "--serve", &o.port.to_string()]);
+    let mut od = od
+        .stdin(Stdio::piped())
+        .stdout(log.try_clone().map_err(|e| e.to_string())?)
+        .stderr(log.try_clone().map_err(|e| e.to_string())?)
+        .spawn()
+        .map_err(|e| format!("ondevice 실행 실패({}): {e}", crate::scan::ondevice_exe().display()))?;
+    eprintln!("뷰어: http://127.0.0.1:{}/  (기억 {} · 로그 {} · 깊이 {})", o.port, o.out.display(), log_path.display(), o.depth);
+    let mut sink = od.stdin.take().ok_or("ondevice 표준 입력 없음")?;
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    // 훑기(지도 · 물체), 그다음 --pick 이면 집기
+    let mut runs: Vec<(&str, Vec<String>)> = vec![("훑기", vec![])];
+    if let Some(id) = &o.pick {
+        let mut a = vec!["--pick".to_string(), id.clone()];
+        if let Some(at) = &o.pick_at {
+            a.extend(["--pick-at".to_string(), at.clone()]);
+        }
+        runs.push(("집기", a));
+    }
+    for (what, extra) in runs {
+        eprintln!("{what} 스트림 보내는 중 …");
+        let mut c = Command::new(&me)
+            .arg("--sim")
+            .arg(&o.scene)
+            .args(["--depth", &o.depth, "--out", "-", "--robot"])
+            .arg(&o.robot)
+            .args(&extra)
+            .stdout(Stdio::piped())
+            .stderr(log.try_clone().map_err(|e| e.to_string())?)
+            .spawn()
+            .map_err(|e| format!("pam-arm --sim 실행 실패: {e}"))?;
+        let mut src = c.stdout.take().ok_or("--sim 표준 출력 없음")?;
+        std::io::copy(&mut src, &mut sink).map_err(|e| format!("{what} 스트림 → ondevice: {e} (로그 {})", log_path.display()))?;
+        let st = c.wait().map_err(|e| e.to_string())?;
+        if !st.success() {
+            let _ = od.kill();
+            return Err(format!("{what} 스트림이 실패({st}), 로그 {}", log_path.display()));
+        }
+    }
+    let _ = sink.flush();
+    drop(sink);
+    eprintln!("입력 끝: 뷰어 http://127.0.0.1:{}/ 는 떠 있음(Ctrl-C 로 끝냄)", o.port);
+    let st = od.wait().map_err(|e| e.to_string())?;
+    if st.success() { Ok(()) } else { Err(format!("ondevice 가 끝남({st}), 로그 {}", log_path.display())) }
+}

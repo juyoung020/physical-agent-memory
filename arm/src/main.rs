@@ -6,7 +6,8 @@
 //! ```text
 //! pam-arm --replay <기록> --depth da3file:<파일> | ondevice --stream - --max-depth 1.2 --out data/memory/desk --serve "8092 ..."
 //! pam-arm --live 192.168.219.106:7755 192.168.219.106:7756 --depth <공급자> | ondevice --stream - ...
-//! pam-arm --sim arm/scenes/desk.txt --fps 10 | ondevice --stream - --floor-z -0.015 ...   (시뮬: 정답 깊이)
+//! pam-arm --sim arm/scenes/desk.txt --fps 10 | ondevice --stream - --floor-z -0.015 ...   (시뮬: 모델 깊이, --depth gt 면 정답 깊이)
+//! pam-arm view arm/scenes/pick.txt --pick 0   (시뮬 훑기 + 집기를 ondevice 뷰어 8092 에 바로 띄움)
 //! ```
 //!
 //! 세계 좌표 = 팔 받침(MJCF 세계: x 앞, y 왼쪽, z 위). 위치 추적 대신 FK 라 지도 보정 · 그래프 블록은 보내지 않는다.
@@ -25,6 +26,7 @@ mod quality;
 mod scan;
 mod shapecheck;
 mod stereo;
+mod view;
 mod sim;
 mod source;
 
@@ -58,8 +60,9 @@ fn usage() -> ! {
          pam-arm sim-export <장면> <폴더>
          pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--then <장면 B> [--then-part a:b]] [--pass <메쉬> [--pass-part a:b] [--pass-line x0,y0:x1,y1 [--pass-yaw rad]]] [--exit]
          pam-arm quality <장면> <기억 폴더> [--floor-z m] [--robot <MJCF>] [--depth-eval <json>]
+         pam-arm view <장면> [--pick <id> [--pick-at mm]] [--depth <공급자>] [--port 8092] [--out <기억 폴더>] [--robot <MJCF>]
 \n         pam-arm (--replay <기록>... | --live <서보 주소:7755> <카메라 주소:7756> | --sim <장면> [--pick <id> [--pick-at mm]] [--sim-save <폴더>] [--fps N]) [--robot <MJCF>] [--calib <json>]\n\
-         \x20       [--depth none|gt|da3file:<파일>|<모델>:<onnx>[#맞춤][+mvs]] [--out -|<파일>] [--every N] [--lag 초]"
+         \x20       [--depth none|gt|da3file:<파일>|<모델>:<onnx>[#맞춤][+mvs]] [--out -|<파일>] [--every N] [--lag 초]   (--sim 깊이 기본 = 모델 깊이)"
     );
     std::process::exit(2)
 }
@@ -111,6 +114,10 @@ fn args() -> Args {
     }
     if [!a.replay.is_empty(), a.live.is_some(), a.sim.is_some()].iter().filter(|x| **x).count() != 1 {
         usage();
+    }
+    // 깊이 기본: 시뮬은 모델 깊이(depth::DEFAULT, 정답 깊이는 --depth gt), 기록 · 실물 입력은 없음(none)
+    if a.sim.is_some() && !v.iter().any(|x| x == "--depth") {
+        a.depth = depth::DEFAULT.into();
     }
     a
 }
@@ -203,6 +210,12 @@ fn main() {
         let robot = v.iter().position(|x| x == "--robot").and_then(|i| v.get(i + 1)).map(PathBuf::from).unwrap_or_else(|| home("~/skillarm/models/so101/so101_task_robot.xml"));
         let n = export::run(Path::new(sc), Path::new(out), &robot).unwrap_or_else(|e| fail(&e));
         eprintln!("내보냄: 장면 {n} 장 → {out}");
+        return;
+    }
+    // pam-arm view <장면> [--pick <id> [--pick-at mm]] [--depth <공급자>] [--port 8092] [--out <기억 폴더>]
+    if v.first().map(String::as_str) == Some("view") {
+        let o = view::parse(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|| usage());
+        view::run(&o).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--robot <MJCF>] [--exit]

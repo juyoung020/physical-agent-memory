@@ -194,6 +194,8 @@ const STD: [f32; 3] = [0.229, 0.224, 0.225];
 
 impl Net {
     pub fn open(kind: Kind, path: &str) -> Result<Net, String> {
+        // `models/…` 는 작업 폴더에 없으면 모델 폴더들(common::models)에서 찾음
+        let path = &common::models::resolve(path)[..];
         if kind == Kind::Moge {
             if !Path::new(path).exists() {
                 return Err(format!("{path}: 파일 없음"));

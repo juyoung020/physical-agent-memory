@@ -34,8 +34,11 @@ Claude Code 같은 에이전트는 JSON 으로 묻고, 물체 목록과 충돌 �
 ```bash
 cargo build --release -p pam-arm -p ondevice      # target/release/pam-arm, target/release/ondevice
 
+# 시뮬 책상을 훑어 지도를 쌓고 0 번 물체를 집는 모습을 뷰어(http://127.0.0.1:8092/)로 보기
+target/release/pam-arm view arm/scenes/pick.txt --pick 0
+
 # 시뮬 책상 훑기: 지도 둘(모델 깊이 :8092, 정답 깊이 :8093)과 점수
-ONDEVICE_MODELS=C:/ondevice/models target/release/pam-arm scan arm/scenes/desk.txt --name desk
+target/release/pam-arm scan arm/scenes/desk.txt --name desk
 
 # 책상에 뭐가 있고, 팔이 4 번 물체를 집을 수 있나?
 target/release/pam-arm objects data/memory/desk_model
@@ -46,7 +49,7 @@ target/release/pam-arm --live <팔>:7755 <팔>:7756 --depth "moge:models/depth/m
   | target/release/ondevice --stream - --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out data/memory/desk --serve 8092
 ```
 
-모델은 `models/` 와 `C:/ondevice/models` 에 둡니다(git 밖). 시뮬 자세한 내용: [docs/sim.md](docs/sim.md). 에이전트 명령: [docs/agent-cli.md](docs/agent-cli.md).
+모델은 `models/` 와 `C:/ondevice/models` 에 둡니다(git 밖). 모델 파일마다 `$ONDEVICE_MODELS`, 저장소 `models/`, `C:/ondevice/models` 차례로 찾습니다. 시뮬 자세한 내용: [docs/sim.md](docs/sim.md). 에이전트 명령: [docs/agent-cli.md](docs/agent-cli.md).
 
 ## 결과(시뮬)
 

@@ -30,8 +30,11 @@ Everything can run against a simulated desk first; the same stream format comes 
 ```bash
 cargo build --release -p pam-arm -p ondevice      # target/release/pam-arm, target/release/ondevice
 
+# watch a simulated desk being mapped and object 0 picked, in the viewer at http://127.0.0.1:8092/
+target/release/pam-arm view arm/scenes/pick.txt --pick 0
+
 # scan a simulated desk: two maps (model depth :8092, true depth :8093) and their scores
-ONDEVICE_MODELS=C:/ondevice/models target/release/pam-arm scan arm/scenes/desk.txt --name desk
+target/release/pam-arm scan arm/scenes/desk.txt --name desk
 
 # what is on the desk, and can the arm pick object 4?
 target/release/pam-arm objects data/memory/desk_model
@@ -42,7 +45,7 @@ target/release/pam-arm --live <arm>:7755 <arm>:7756 --depth "moge:models/depth/m
   | target/release/ondevice --stream - --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out data/memory/desk --serve 8092
 ```
 
-Models live in `models/` and `C:/ondevice/models` (not in git). Simulation details: [docs/sim.md](docs/sim.md). Agent commands: [docs/agent-cli.md](docs/agent-cli.md).
+Models live in `models/` and `C:/ondevice/models` (not in git); each model file is looked up in `$ONDEVICE_MODELS`, the repository's `models/`, then `C:/ondevice/models`. Simulation details: [docs/sim.md](docs/sim.md). Agent commands: [docs/agent-cli.md](docs/agent-cli.md).
 
 ## Results (simulation)
 

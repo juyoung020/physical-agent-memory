@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm view <scene> [--pick <id>]`: maps a sim scene and plays the pick into the viewer on port 8092 with one command.
 - Objects in the memory get a completed shape with the hidden sides and back filled in (AdaPoinTr on hand-written CUDA kernels in `infer/`, laid over the measured points), saved as `objects/O<id>_shape.ply` and `view.json` `shape`, and drawn see-through in the viewer (toggle "Completed shape").
 - `pam-arm check` and `scan` report the hidden-part chamfer distance of each object, measured only and completed, and the completion time.
 - A grasped object moves with the gripper in the memory and the viewer: state `held`, its points cut from the map and carried rigidly with the jaws, re-anchored where it is released (`pose.json` `grasp`, `view.json` `carry`, grasp block in the scene stream).
@@ -89,6 +90,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- **호환 변경:** `pam-arm --sim` sends model depth (`moge:models/depth/moge2_b.onnx#affine+mvs`) by default instead of none; `--depth gt` sends the true depth.
+- Model files are found without `ONDEVICE_MODELS`: each file is looked up in `$ONDEVICE_MODELS`, the repository's `models/`, then `C:/ondevice/models`.
 - Model depth on objects is closer to the truth: the desk-plane fit keeps its slope near the plain scale instead of stretching a desk-only fit onto objects.
 - Merging uses the completed shapes: pieces inside one shape join, also when seen together in one frame if 90 % of the piece lies inside, and a detection attaches to an object only if it falls over the shape's footprint.
 - Shape completion aligns its four yaw hypotheses with the object's footprint, allows for model-depth error in the empty-space check and leaves out measured points other views saw through, so far fewer completions are dropped with model depth.

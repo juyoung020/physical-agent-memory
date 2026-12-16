@@ -99,3 +99,11 @@ On `arm/scenes/desk.txt`, from the true objects:
 In physics on `desk.txt`, the triceratops is `physics_fail`: across 47 candidates the jaws land on the frill (about 70 mm wide at the grasp height) and nothing holds it. On `arm/scenes/pick.txt` the same toy, placed closer, and the crayon box are `ok` (11 of 43 and 21 of 38 candidates pass, lifted 95 and 89 mm).
 
 Over 1349 plans for every object of the scan memories in `data/memory` (`*_gt` and `*_model`, each with `--scene` of its scene file): 471 `too_wide`, 195 `unreachable`, 381 `collision`, 173 `physics_fail` and 129 `ok`, 40 of them `promoted_from` `collision`. A plan takes 0.83 s on average (median 0.66 s), the physics part 0.38 s.
+
+## Watch a scene
+
+```
+pam-arm view <scene.txt> [--pick <id> [--pick-at mm]] [--depth gt] [--port 8092] [--out <memory dir>]
+```
+
+Maps the scene with the `--sim` sweep (model depth unless `--depth gt`), then with `--pick` plays the pick, all into one `ondevice` with its viewer on `http://127.0.0.1:8092/`. The memory folder (default `data/memory/view_<scene>`) works with `objects` and `plan pick` above. Details: [sim.md](sim.md#viewer-in-one-command).
