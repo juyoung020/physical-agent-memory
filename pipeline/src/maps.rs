@@ -289,16 +289,22 @@ pub struct Shape {
     /// 관측 점 → 완성 점 평균 거리(mm) · 완성에 걸린 시간(ms)
     pub fit_mm: f32,
     pub ms: f32,
+    /// 완성으로 채운 모양인가(false = 완성이 본 것과 어긋나 관측 점만 둔 모양: 부피는 병합 판단에 그대로 씀)
+    pub filled: bool,
 }
 
 impl Shape {
     pub fn new(pts: Vec<[f32; 3]>, fit_mm: f32, ms: f32) -> Shape {
         let vol = shape_volume(&pts);
-        Shape { pts: std::sync::Arc::new(pts), vol: std::sync::Arc::new(vol), fit_mm, ms }
+        Shape { pts: std::sync::Arc::new(pts), vol: std::sync::Arc::new(vol), fit_mm, ms, filled: true }
+    }
+    /// 관측 점만으로 된 모양(완성을 버린 물체)
+    pub fn measured(pts: Vec<[f32; 3]>, ms: f32) -> Shape {
+        Shape { filled: false, ..Shape::new(pts, 0.0, ms) }
     }
     /// 강체 변환 p → R p + t 를 한 모양(쥔 물체를 옮길 때)
     fn moved(&self, r: &crate::geom::M3, t: &V3) -> Shape {
-        Shape::new(self.moved_pts(r, t), self.fit_mm, self.ms)
+        Shape { filled: self.filled, ..Shape::new(self.moved_pts(r, t), self.fit_mm, self.ms) }
     }
     fn moved_pts(&self, r: &crate::geom::M3, t: &V3) -> Vec<[f32; 3]> {
         self.pts
@@ -1046,14 +1052,14 @@ impl Memory {
         o.views.push(v);
     }
 
-    /// 완성 모양을 물체에 둔다(완성 작업 스레드가 낸 결과): 판 번호를 올리고 병합 검사 대상으로. 그새 쥔 물체는 버림
-    pub fn set_shape(&mut self, id: u32, s: Shape) -> bool {
+    /// 완성 모양을 물체에 둔다(완성 작업 스레드가 낸 결과, None = 새 완성이 본 것과 어긋나 앞 모양도 지움): 판 번호를 올리고 병합 검사 대상으로. 그새 쥔 물체는 버림
+    pub fn set_shape(&mut self, id: u32, s: Option<Shape>) -> bool {
         let Some(&i) = self.at.get(&id) else { return false };
         let o = &mut self.objs[i as usize];
-        if o.carry.is_some() {
+        if o.carry.is_some() || (s.is_none() && o.shape.is_none()) {
             return false;
         }
-        o.shape = Some(s);
+        o.shape = s;
         o.shape_stamp += 1;
         o.mdirty = true;
         true

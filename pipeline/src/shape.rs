@@ -6,7 +6,8 @@
 use crate::maps::{ObjView, Shape};
 use std::path::Path;
 
-/// 완성 점 가운데 시점에서 비어 있다고 본 곳 · 책상 아래에 든 몫이 이보다 크면 버린다(어느 방향 가설도 관측과 안 맞는 모양: 손잡이 달린 머그 등)
+/// 완성 점 가운데 시점에서 비어 있다고 본 곳 · 책상 아래에 든 몫이 이보다 크면 버리고 관측 점만 모양으로 둔다(병합 판단용 부피는 남김, 어느 방향 가설도 관측과 안 맞는 모양:
+/// 손잡이 달린 머그 · 속이 빈 그릇 등. 점이 적을 때 통과한 앞 모양이 더 많이 본 지금과 어긋남)
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 const VIOL_MAX: f32 = 0.3;
 
@@ -35,7 +36,7 @@ mod imp {
     static ST: Mutex<Option<St>> = Mutex::new(None);
     /// 맡긴 뒤 아직 결과가 안 나온 일 수 · 나온 결과
     static PENDING: AtomicUsize = AtomicUsize::new(0);
-    static DONE: Mutex<Vec<(u32, Shape)>> = Mutex::new(Vec::new());
+    static DONE: Mutex<Vec<(u32, Option<Shape>)>> = Mutex::new(Vec::new());
     static DONE_CV: Condvar = Condvar::new();
     /// 완성 수 · 걸린 시간 합 · 가장 긴 시간(ms)
     static STATS: Mutex<(usize, f64, f64)> = Mutex::new((0, 0.0, 0.0));
@@ -104,7 +105,8 @@ mod imp {
                         st.1 += s.ms;
                         st.2 = st.2.max(s.ms);
                     }
-                    common::info!("모양 완성 #{} 버림: 빈 곳 {:.3}(본 빈 곳 · 책상 아래를 채움, 방향 {:.0}° · {:.1} ms) — 앞 모양을 그대로 둠", j.id, s.viol, s.yaw_deg, s.ms);
+                    common::info!("모양 완성 #{} 버림: 빈 곳 {:.3}(본 빈 곳 · 책상 아래를 채움, 방향 {:.0}° · {:.1} ms) — 관측 점만 둠", j.id, s.viol, s.yaw_deg, s.ms);
+                    d.push((j.id, Some(Shape::measured(j.pts.clone(), s.ms as f32))));
                 }
                 Ok(s) => {
                     {
@@ -114,7 +116,7 @@ mod imp {
                         st.2 = st.2.max(s.ms);
                     }
                     common::info!("모양 완성 #{}: 점 {} → 16,384 · {:.1} ms · 방향 {:.0}° · 맞음 {:.1} mm · 빈 곳 {:.3}{}", j.id, j.pts.len(), s.ms, s.yaw_deg, s.fit_mm, s.viol, if s.refined { " · ICP" } else { "" });
-                    d.push((j.id, Shape::new(s.pts, s.fit_mm, s.ms as f32)));
+                    d.push((j.id, Some(Shape::new(s.pts, s.fit_mm, s.ms as f32))));
                 }
                 Err(e) => common::info!("모양 완성 #{} 실패: {e}", j.id),
             }
@@ -137,7 +139,7 @@ mod imp {
     }
 
     /// 나온 결과를 가져감. 재생(det)이면 맡긴 일이 다 끝날 때까지 기다린 뒤
-    pub fn take() -> Vec<(u32, Shape)> {
+    pub fn take() -> Vec<(u32, Option<Shape>)> {
         let det = ST.lock().unwrap().as_ref().is_some_and(|s| s.det);
         if det {
             drain();
@@ -176,7 +178,7 @@ mod imp {
         false
     }
     pub fn submit(_j: Job) {}
-    pub fn take() -> Vec<(u32, Shape)> {
+    pub fn take() -> Vec<(u32, Option<Shape>)> {
         vec![]
     }
     pub fn drain() {}

@@ -60,6 +60,9 @@ pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<serde_json::Value, 
                     if let Some(x) = s["hid_shape_mm"].as_f64() {
                         h_shape.push(x);
                         n_shape += 1;
+                    } else if let Some(x) = s["hid_obs_mm"].as_f64() {
+                        // 모양 없는 물체는 기억이 가진 관측 점 그대로(평균이 모양 있는 물체만 고르지 않게)
+                        h_shape.push(x);
                     }
                     if let Some(x) = s["shape_ms"].as_f64() {
                         ms.push(x);
