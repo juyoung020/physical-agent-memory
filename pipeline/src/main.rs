@@ -3197,6 +3197,9 @@ struct ViewJob {
     wall: f64, // 실시간: 이 판을 낸 장면의 벽시계(ms) — 뷰어(?metrics=1)가 지도 → 화면 지연을 잼. 재생은 0(view.json 에 안 실음)
 }
 
+/// 빈 카메라 자리 상자
+const SPAN0: [f64; 4] = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+
 /// 뷰 줄의 상태: 방 번호 잇기 · 지나온 길 기록
 struct ViewSt {
     dir: PathBuf,
@@ -3206,6 +3209,8 @@ struct ViewSt {
     /// 내보낸 판에 없는 물체 파일 → 처음 빠진 때(PHOTO_GRACE_S 지나도 계속 없으면 지움), 마지막으로 살핀 때
     dead: HashMap<String, Instant>,
     prune_t: Option<Instant>,
+    /// 지나온 카메라 자리의 가로 상자(최소 x · y, 최대 x · y): 방 하나로 볼지
+    span: [f64; 4],
 }
 
 /// 내보낸 판에서 빠진 물체의 파일을 지우기까지 기다리는 시간(초): 앞 판을 그리는 페이지가 받을 틈
@@ -3243,8 +3248,13 @@ fn view_job(st: &mut ViewSt, j: ViewJob) {
         TrajUpd::Reset(v) => {
             st.log = sgview::live::TrajLog::new();
             st.log.extend(v);
+            st.span = SPAN0;
         }
     }
+    for (_, p) in match &j.traj { TrajUpd::Append(v) | TrajUpd::Reset(v) => v.iter() } {
+        st.span = [st.span[0].min(p[0]), st.span[1].min(p[1]), st.span[2].max(p[0]), st.span[3].max(p[1])];
+    }
+    st.tr.one_room = st.span[2] - st.span[0] <= rooms::ONE_ROOM_SPAN && st.span[3] - st.span[1] <= rooms::ONE_ROOM_SPAN;
     let dir = &st.dir;
     let (grid_j, rooms, doors, edges) = match j.gi {
         Some(mut g) => {
@@ -3304,7 +3314,7 @@ struct ViewWorker {
 impl ViewWorker {
     /// waker: 줄이 비면 깨울 루프(맡아 둔 판을 넘기게)
     fn new(dir: PathBuf, live: bool, waker: std::sync::Arc<common::rt::Waker>) -> ViewWorker {
-        let st = ViewSt { dir, tr: rooms::Tracker::default(), log: sgview::live::TrajLog::new(), n: 0, dead: HashMap::new(), prune_t: None };
+        let st = ViewSt { dir, tr: rooms::Tracker::default(), log: sgview::live::TrajLog::new(), n: 0, dead: HashMap::new(), prune_t: None, span: SPAN0 };
         ViewWorker { lane: common::rt::Lane::with_idle("view", st, 0, move || waker.wake()), stash: None, sent: 0, fresh: true, live }
     }
     fn traj_update(&mut self, traj: &[(f64, [f64; 3])]) -> TrajUpd {

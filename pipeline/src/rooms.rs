@@ -771,6 +771,34 @@ pub struct Tracker {
     next_id: u32,
     seen: (Vec<u8>, Vec<bool>), // 지난번에 나눈 지도 그림
     last: f64,                  // 지난번에 나눈 장면 시각
+    /// 카메라가 한 자리 근처에만 있었음(받침 고정 팔 · 제자리 훑기): 보이는 바닥은 모두 한 방
+    pub one_room: bool,
+    seen_one: bool,
+}
+
+/// 카메라 자리의 가로 펼침(m)이 이 안이면 방 하나: 지나가 본 적 없는 이음매로 방을 가르지 않는다
+pub const ONE_ROOM_SPAN: f64 = 1.5;
+
+/// 모든 방을 방 하나로 합침(문 없음). 번호 잇기([`match_ids`]) 앞의 나눔(방 번호 = 1 부터 차례)에 쓴다
+fn merge_all(s: &mut Seg) {
+    if s.rooms.len() < 2 {
+        return;
+    }
+    let keep = 1;
+    let (mut n, mut area, mut c, mut clear) = (0usize, 0.0, [0.0; 2], 0f64);
+    for r in &s.rooms {
+        n += r.n_cells;
+        area += r.area_m2;
+        c[0] += r.centroid[0] * r.n_cells as f64;
+        c[1] += r.centroid[1] * r.n_cells as f64;
+        clear = clear.max(r.max_clear);
+    }
+    for v in s.ids.iter_mut().filter(|v| **v != 0) {
+        *v = keep;
+    }
+    let nf = n.max(1) as f64;
+    s.rooms = vec![Room { id: keep, n_cells: n, area_m2: area, centroid: [c[0] / nf, c[1] / nf], max_clear: clear }];
+    s.doors.clear();
 }
 
 impl Tracker {
@@ -781,7 +809,7 @@ impl Tracker {
         if self.prev.is_some() && stamp >= self.last && stamp - self.last < PERIOD_S {
             return self.prev.as_ref().unwrap();
         }
-        if self.prev.as_ref().is_some_and(|p| (p.w, p.h, p.gx0, p.gy0) == (w, h, g.x0, g.y0)) && self.seen.0 == g.px() && self.seen.1 == g.wall {
+        if self.prev.as_ref().is_some_and(|p| (p.w, p.h, p.gx0, p.gy0) == (w, h, g.x0, g.y0)) && self.seen.0 == g.px() && self.seen.1 == g.wall && self.seen_one == self.one_room {
             return self.prev.as_ref().unwrap();
         }
         self.last = stamp;
@@ -800,6 +828,10 @@ impl Tracker {
             }
         }
         let mut s = segment(&cls, w, h, res, g.x0, g.y0, &self.params);
+        self.seen_one = self.one_room;
+        if self.one_room {
+            merge_all(&mut s);
+        }
         self.next_id = self.next_id.max(1);
         match_ids(&mut s, self.prev.as_ref(), &mut self.next_id, self.params.match_min);
         self.prev.insert(s)
@@ -834,6 +866,20 @@ mod tests {
             }
         }
         c
+    }
+
+    #[test]
+    fn one_room_merges_all() {
+        // 벽 하나에 문 하나: 둘로 나뉘던 지도도 카메라가 한 자리면 방 하나 · 문 없음
+        let c = plan(81, 41, &[(40, 0, 40, 14), (40, 26, 40, 40)]);
+        let s = segment(&c, 81, 41, 0.05, 0, 0, &Params::default());
+        assert_eq!(s.rooms.len(), 2);
+        let mut m = s.clone();
+        merge_all(&mut m);
+        assert_eq!(m.rooms.len(), 1);
+        assert!(m.doors.is_empty());
+        assert_eq!(m.rooms[0].n_cells, s.rooms.iter().map(|r| r.n_cells).sum::<usize>());
+        assert!(m.ids.iter().all(|&v| v == 0 || v == m.rooms[0].id));
     }
 
     #[test]

@@ -149,6 +149,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Two objects lying side by side and detected together in many frames (the blue mug and the pencil case) no longer merge through the two-masks rule when their colours differ.
 - A small piece found again where a gone object was no longer brings that object back.
 - A mask that covered an object with a wide margin no longer stays as a separate object next to it.
+- A desk seen from a fixed arm is one room instead of two split at the gap the arm hides.
+- The viewer header counts gone objects apart ("5 objects 2 gone") and the class legend counts only present ones, so the numbers match the labels.
 - A completed shape is redone when the top of the object's points moves by more than 2 cm, so shapes no longer follow model-depth noise above an object after it is cleared.
 - A photo whose model depth cannot be fitted to the desk plane gets no depth instead of the unscaled model depth; `depth-bench` counts such photos.
 - The viewer draws the arm (and a held object) as soon as the page opens, also after the input has ended; before, the pose sent ahead of the first view was dropped and the arm stayed hidden until the next pose.

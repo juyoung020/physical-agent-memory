@@ -1464,7 +1464,7 @@ function drawClasses() {
     const seg = (a, b) => { line.push(...a, ...b); lcol.push(col.r, col.g, col.b, col.r, col.g, col.b); };
     for (const o of objs.values()) {
       if (!objVisible(o) || o.structural) continue;
-      classCount.set(o.name, (classCount.get(o.name) || 0) + 1);
+      if (o.state !== "gone") classCount.set(o.name, (classCount.get(o.name) || 0) + 1);   // counts match the header (gone objects are grey and listed there apart)
       col.setHex(find.ids.size ? (find.ids.has(o.id) ? 0x22e85a : 0x9ca3af) : o.state === "gone" ? 0x6b7280 : classCol(o.name));   // a search paints its hits bright green, the rest grey
       if (heldObj(o) && !planMode) { hl = o; continue; }
       const f = objFoot(o, th), W = (u, v, z) => [f.c * u - f.s * v, f.s * u + f.c * v, z], q = [[f.u0, f.v0], [f.u1, f.v0], [f.u1, f.v1], [f.u0, f.v1]];
@@ -2244,7 +2244,8 @@ function status() {
   if (!view || !view.graph) return;
   const c = k => (view.graph.nodes || []).filter(n => n.kind === k).length;
   const no = view.objects.filter(o => !o.structural && o.state !== "gone").length, nr = (view.rooms || []).length;
-  const sub = `<b>${no}</b> objects<b>${nr}</b> room${nr === 1 ? "" : "s"}<b>1</b> floor`;
+  const ng = opt("c_gone") ? view.objects.filter(o => !o.structural && o.state === "gone").length : 0;   // gone objects keep a grey label: say how many
+  const sub = `<b>${no}</b> objects${ng ? `<b>${ng}</b> gone` : ""}<b>${nr}</b> room${nr === 1 ? "" : "s"}<b>1</b> floor`;
   if ($("subtitle")._h !== sub) { $("subtitle")._h = sub; $("subtitle").innerHTML = sub; }
   $("status").textContent = `stamp ${view.stamp.toFixed(1)} s · objects ${view.objects.length} · rooms ${(view.rooms || []).length} · trajectory ${c("agent")} poses`;
 }
