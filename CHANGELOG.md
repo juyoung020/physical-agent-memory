@@ -17,6 +17,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm scan --pass-line x0,y0:x1,y1`: the passing object crosses the desk on a straight line at constant speed, independent of where the camera looks.
 - Viewer live camera layer: every processed frame's colour and depth is streamed to the page and drawn as a surface at the camera pose over the map, so moving things show where they are now (toggle "Live camera").
 - `arm/gate.sh` map and object regression gate over the four sim scenes with true and model depth, and an audit of the point map and object memory with baseline numbers (`docs/map_audit.md`).
+- Physics world C ABI (`pamphys/sim.h`): step one MJCF scene (arm, desk, scanned objects as free convex meshes) on the CPU, bit-identical to MuJoCo; a static library `pamcpu` for linking from Rust.
+- The physics engine builds on Windows (MSVC + CUDA) with the official MuJoCo 4.0.1 release.
 - `pam-arm objects` and `pam-arm plan pick`: JSON object lists and collision-checked pick plans from a scan memory or a sim scene, with wrist-camera shots per waypoint, for agents such as Claude Code.
 - Claude Code project skill `pam-sim` for the sim-first loop.
 - Desk simulation without the real arm: `pam-arm --sim` renders the wrist camera over 10 scanned objects with ground-truth depth (`docs/sim.md`).
@@ -93,6 +95,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `ondevice --serve` publishes the camera pose every frame and the map and objects every keyframe from an empty map, as with `--live`.
 - The in-process viewer server runs on its own thread, so requests and streams no longer stall while the pipeline is busy.
 - ObjectSAM segmentation in `ondevice` on the PC runs on PAM's own CUDA kernels with the graph and weights read from the ONNX file: about 3 ms of GPU time instead of 43–129 ms on the CPU, same objects.
+- Physics GPU batch does its float math in single precision throughout (literals such as `0.5` and `1.0 /` no longer promote expressions to double): about 2 % faster, CPU path unchanged.
+- Physics GPU batch runs about 2× faster from 16 worlds up (8192 worlds: 10.3 M steps/s instead of 4.4 M; 2048: 4.7 M instead of 2.2 M), same results bit for bit.
+- Physics GPU batch needs 34 % less memory per world (177 KB instead of 268 KB with the default 64 contacts).
 - Depth per photo runs as one CUDA graph (MoGe-2, desk-plane fit and stereo on the GPU): about 19 ms instead of 27 ms, same accuracy.
 - `pam-arm plan pick` takes about 0.1–0.3 s and `pam-arm objects` about 0.1 s, same output (49 scene and memory cases byte-identical, about 3× faster than 0.4 s): the gripper gap transforms each distinct jaw vertex once with one FK per call, the path check skips meshes whose box touches nothing, and scene, memory and meshes load in parallel.
 - The sim renderer runs on the GPU: about 5 ms instead of 60 ms per frame, same pictures.
@@ -125,6 +130,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Live input that arrives slower than its timestamps (model depth) no longer gets every frame dropped as late, so the map and objects keep updating.
 - The gripper seen by the wrist camera no longer enters the point map or the object memory: `pam-arm` clears its pixels from the depth it streams.
 - A scene stream with frames without depth (`pam-arm --sim` without `--depth`) no longer breaks `ondevice --stream`: such frames carry a zero depth block as the format requires.
+- Physics tools (`pp_plan_bench`, `pp_push_test`, `pp_plan_scene`, `pp_plan_repro`) find the model under the home folder on any machine.
 - `pam-arm` builds on Linux again: MSVC host flags are passed to nvcc only on Windows, and ONNX Runtime is loaded at run time there (the prebuilt static library needs glibc 2.38).
 - Desk-plane depth scaling no longer locks onto the top of a box when little desk is in view.
 - A moved object is no longer brought back by a look-alike at its old place (same spot, colour and size); it returns only when DINOv3 appearance and name also match.

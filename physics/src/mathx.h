@@ -148,8 +148,8 @@ PP_HD void rotvecquat(real* r, const real* v, const real* q) {
 }
 PP_HD void axisangle2quat(real* r, const real* axis, real angle) {
   if (angle == 0) { r[0] = 1; r[1] = 0; r[2] = 0; r[3] = 0; return; }
-  real s = psin(angle * 0.5);
-  r[0] = pcos(angle * 0.5); r[1] = axis[0] * s; r[2] = axis[1] * s; r[3] = axis[2] * s;
+  real s = psin(angle * real(0.5));
+  r[0] = pcos(angle * real(0.5)); r[1] = axis[0] * s; r[2] = axis[1] * s; r[3] = axis[2] * s;
 }
 PP_HD void quat2mat(real* r, const real* q) {
   if (q[0] == 1 && q[1] == 0 && q[2] == 0 && q[3] == 0) {

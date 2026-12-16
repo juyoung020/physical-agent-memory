@@ -109,7 +109,7 @@ PP_HD void free_mhat(const GModel& m, const W& d, int jnt, real h, real* A) {
     }
   }
   for (int r = 0; r < 6; r++)
-    for (int c = 0; c < 6; c++) A[6 * r + c] -= h * (r == c ? d.qDeriv[adr + r] : 0.0);
+    for (int c = 0; c < 6; c++) A[6 * r + c] -= h * (r == c ? d.qDeriv[adr + r] : real(0));
   const real* cr = d.crb + 10 * body;
   real mass = cr[9];
   real Iw[9] = {cr[0], cr[3], cr[4], cr[3], cr[1], cr[5], cr[4], cr[5], cr[2]};
@@ -149,7 +149,7 @@ PP_HD bool factor_lu6(real* A, int* piv) {
     for (int i = k + 1; i < 6; i++) { real v = fabs(A[i * 6 + k]); if (v > mx) { mx = v; mr = i; } }
     if (mx < kMinVal) return false;
     if (mr != k) { piv[k] = mr; for (int j = 0; j < 6; j++) { real t = A[k * 6 + j]; A[k * 6 + j] = A[mr * 6 + j]; A[mr * 6 + j] = t; } }
-    real di = 1.0 / A[k * 6 + k];
+    real di = real(1) / A[k * 6 + k];
     for (int i = k + 1; i < 6; i++) {
       A[i * 6 + k] *= di;
       real aik = A[i * 6 + k];
@@ -208,7 +208,7 @@ PP_HD void step_implicitfast(const GModel& m, W& d) {
     for (int i = 0; i < nv; i++) d.qDeriv[i] -= m.dof_damping[i];
   for (int i = 0; i < nv; i++) {
     int a = m.M_rowadr[i], n = m.M_rownnz[i];
-    for (int k = 0; k < n; k++) d.qH[a + k] = d.M[a + k] + (k == n - 1 ? d.qDeriv[i] : 0.0) * -h;
+    for (int k = 0; k < n; k++) d.qH[a + k] = d.M[a + k] + (k == n - 1 ? d.qDeriv[i] : real(0)) * -h;
   }
   for (int j = 0; j < m.njnt; j++) {
     if (m.jnt_type[j] != JNT_FREE || !is_free_body(m, m.jnt_bodyid[j])) continue;

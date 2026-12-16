@@ -125,7 +125,7 @@ PP_HD void compos(const GModel& m, W& d) {
   for (int i = 0; i < nb; i++) {
     if (m.body_subtreemass[i] < kMinVal) copy3(d.subtree_com + 3 * i, d.xipos + 3 * i);
     else {
-      real s = 1.0 / m.body_subtreemass[i];
+      real s = real(1) / m.body_subtreemass[i];
       for (int k = 0; k < 3; k++) d.subtree_com[3 * i + k] *= s;
     }
   }

@@ -43,3 +43,13 @@ cmake --build ../target/physics -j
 리눅스: MuJoCo 는 `~/skillarm/third_party/mujoco` (`libmujoco.so`).
 윈도우(MSVC 2022 + CUDA, `vcvars64.bat` 뒤): MuJoCo 공식 배포 `mujoco-4.0.1-windows-x86_64.zip` 을 `%USERPROFILE%\mujoco-4.0.1` 에 풀어 둔다(다른 곳이면 `-DMUJOCO_DIR=...`). `mujoco.dll` 은 실행 파일 옆으로 복사된다. 호스트 코드는 `/fp:precise` 로 빌드하고, CPU 경로는 윈도우에서도 MuJoCo 와 비트 단위로 같다(`pp_check` 7 시나리오). 윈도우는 `cmake -G Ninja -B ../target/physics -S .` 로 설정한다.
 
+GPU 배치 속도 (`pp_bench task_pick_cube.xml 1500`, RTX 5070 Ti, 스레드 하나 = 세계 하나):
+
+| 세계 | 단계당 µs | M step/s |
+|---|---|---|
+| 1 | 319 | 0.003 |
+| 64 | 431 | 0.15 |
+| 2048 | 423 | 4.84 |
+| 8192 | 793 | 10.32 |
+
+16 세계부터는 스레드마다 세계를 작은 용량(구속 행 48, 접촉 8)으로 지역 메모리에 두고 돌려 워프의 읽기가 한 번에 모인다. 이 용량을 넘친 단계는 전역 메모리의 큰 세계로 다시 돌아 결과가 같다. 그보다 적으면 전역 메모리에서 바로 돈다.

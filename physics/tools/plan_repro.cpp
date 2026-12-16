@@ -3,8 +3,10 @@
 #include <cstdio>
 #include <string>
 #include "pamphys/plan.h"
+#include "default_model.h"
 int main(int argc, char** argv) {
-  const char* xml = argc > 1 ? argv[1] : "/home/juyoung/skillarm/models/so101/real_desk.xml";
+  std::string dxml = pp_default_xml();
+  const char* xml = argc > 1 ? argv[1] : dxml.c_str();
   char err[512];
   pp_planner* p = pp_planner_create(xml, 3, err, sizeof err);
   if (!p) { fprintf(stderr, "%s\n", err); return 1; }

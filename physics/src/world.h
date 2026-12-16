@@ -68,7 +68,8 @@ enum { C_NCON = 0, C_NE, C_NF, C_NL, C_NEFC, C_NISLAND, C_NITER, C_WARN, C_OVERF
 
 constexpr int kDofVecs = 16;  // s_dof 안의 nv 벡터 수
 constexpr int kEfcVecs = 12;  // s_efc 안의 nefc 벡터 수
-constexpr int kColBytes = 128 * 1024;  // 좁은 단계 작업 공간 (세계마다)
+// 좁은 단계 작업 공간 (세계마다): CcdScratch 크기 (FP32 40 068, FP64 65 536 바이트, collide_gjk.h 의 static_assert 가 지킨다)
+constexpr int kColBytes = sizeof(real) == 4 ? 40 * 1024 : 64 * 1024;
 
 // 넓은 단계 정수 작업 크기: 몸체 쌍 2*(2*nb*nb) + SAP 끝점 2*nb + 활성 nb + 몸체 번호 nb + 몸체 쌍 하나의 geom 쌍 2*kColCand
 // (bind 는 장치 포인터 모델로도 불리므로 크기만 쓴다)
@@ -79,7 +80,8 @@ PP_HD size_t col_isize(const GModel& m) {
 }
 
 // 포인터를 base 에서 차례로 잡는다. 세계 하나의 바이트 수를 돌려준다 (base=null 이면 세기만).
-PP_HD size_t bind(W& w, char* base, const GModel& m, const Caps& c) {
+// col 을 주면 s_col 은 그 자리를 쓰고 세계 안에 잡지 않는다 (GPU 지역 메모리 세계: 충돌 작업 공간만 전역에)
+PP_HD size_t bind(W& w, char* base, const GModel& m, const Caps& c, char* col = nullptr) {
   size_t o = 0;
   auto D = [&](real*& p, size_t n) { p = (real*)(base + o); o += (sizeof(real) * n + 7) / 8 * 8; };
   auto I = [&](int*& p, size_t n) { p = (int*)(base + o); o += 8 * ((4 * n + 7) / 8); };
@@ -109,7 +111,8 @@ PP_HD size_t bind(W& w, char* base, const GModel& m, const Caps& c) {
   D(w.s_ltj, 6 * nv); D(w.s_tmp, 32 * nv); D(w.s_body, 12 * nb);
   I(w.s_Mcol, nC); I(w.s_Mnnz, nv); I(w.s_Madr, nv); I(w.s_iefc, ne); I(w.s_oldstate, ne); I(w.s_dofs, nv);
   I(w.s_efcs, ne); I(w.s_state, ne);
-  { real* p; D(p, (kColBytes + sizeof(real) - 1) / sizeof(real)); w.s_col = (char*)p; }
+  if (col) w.s_col = col;
+  else { real* p; D(p, (kColBytes + sizeof(real) - 1) / sizeof(real)); w.s_col = (char*)p; }
   D(w.s_colr, 8 * nb); I(w.s_coli, col_isize(m));
   return o;
 }
