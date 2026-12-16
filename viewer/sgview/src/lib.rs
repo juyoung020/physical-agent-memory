@@ -4,7 +4,7 @@
 //! Everything the page needs comes from `view.json`, which already carries
 //! objects, rooms, the compact graph, robot pose and grid info. Walls as 2D lines / numbers come from `walls.rs`.
 //!
-//!   sgview <memory_dir> [--port 8080] [--bind 0.0.0.0] [--search-model <dir with text_model*.onnx + tokenizer.json>]
+//!   sgview <memory_dir> [--port 8080] [--bind 127.0.0.1] [--search-model <dir with text_model*.onnx + tokenizer.json>]
 //!
 //! GET /                      the page
 //! GET /api/view?v=<ver>      {"v": ver, "map_v": ver, "view": <view.json>} or {"unchanged": true} (poll; ver = mtime+size)
@@ -825,9 +825,9 @@ pub struct Config {
 }
 
 impl Config {
-    /// 뷰어 인자(프로그램 이름 뺀 것): `<기억 폴더> [--port 8080] [--bind 0.0.0.0] [--search-model <dir>] [--vocab <파일>]`
+    /// 뷰어 인자(프로그램 이름 뺀 것): `<기억 폴더> [--port 8080] [--bind 127.0.0.1] [--search-model <dir>] [--vocab <파일>]`
     pub fn parse(args: Vec<String>) -> Config {
-        let mut c = Config { port: 8080, bind: "0.0.0.0".into(), ..Default::default() };
+        let mut c = Config { port: 8080, bind: "127.0.0.1".into(), ..Default::default() };
         let mut it = args.into_iter();
         while let Some(a) = it.next() {
             match a.as_str() {
@@ -991,7 +991,7 @@ impl Server {
         let dir = match dir {
             Some(d) => PathBuf::from(d),
             None => {
-                eprintln!("usage: sgview <memory_dir> [--port 8080] [--bind 0.0.0.0] [--search-model <dir>] [--vocab <word vectors>]");
+                eprintln!("usage: sgview <memory_dir> [--port 8080] [--bind 127.0.0.1] [--search-model <dir>] [--vocab <word vectors>]");
                 std::process::exit(2);
             }
         };

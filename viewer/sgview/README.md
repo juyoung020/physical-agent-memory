@@ -5,9 +5,9 @@
 ```bash
 cargo build --release                                    # 저장소 맨 위: target/release/ondevice
 # 기억을 만들며 같은 프로세스에서 띄움: 이 프로세스가 쓴 파일은 메모리에서 보냄(memfs), view 는 구조 그대로 넘겨받음(live)
-target/release/ondevice --slam "<위치 인자>" --out <memory_dir> --serve "8080 [--bind 0.0.0.0] [--search-model <폴더>]"
+target/release/ondevice --slam "<위치 인자>" --out <memory_dir> --serve "8080 [--bind 127.0.0.1] [--search-model <폴더>]"
 # 다 만든 폴더만 볼 때(파일에서 읽음)
-target/release/ondevice view <memory_dir> [--port 8080] [--bind 0.0.0.0] [--search-model <폴더>]
+target/release/ondevice view <memory_dir> [--port 8080] [--bind 127.0.0.1] [--search-model <폴더>]
 ```
 
 브라우저에서 http://localhost:8080 .

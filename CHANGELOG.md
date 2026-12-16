@@ -87,6 +87,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- The viewer listens on 127.0.0.1 by default (was 0.0.0.0): every fresh build no longer raises a Windows firewall prompt. Pass `--bind <address>` to serve another interface (for example the Tailscale address).
 - Every `--sim` sweep keeps the whole arm, jaws included, clear of the objects and rises over them when needed, so the physics sweep moves no object.
 - The scene stream header can carry the frame's joint angles; streams without them keep the 176-byte header.
 - A `plan pick` that holds in no physics candidate has status `physics_fail` instead of `ok`.
