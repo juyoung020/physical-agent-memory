@@ -64,7 +64,7 @@ Across all 395 completions of these replays the median is 27.8 ms (90th percenti
 | mix2, true | 6 / 7 | 1 | 37 mm | 36.2 → 17.9 mm | 25 ms |
 | mix2, model | 7 / 7 | 4 | 26 mm | 28.1 → 18.3 mm | 28 ms |
 
-The same scans on master: pick 4 / 5 (true) and 4 / 5 (model), desk 8 / 10 and 10 / 10, no extra objects.
+The same scans on master: pick 4 / 5 (true) and 4 / 5 (model), desk 8 / 10 and 10 / 10, no extra objects; mix1 8 / 8 with 0 and 1 extra (23.7 and 23.3 mm), mix2 6 / 7 with 0 and 3 extra (29.1 and 32.3 mm).
 
 "Memory" is the completed shape where an object has one and the measured points otherwise. The measured-only column changes between runs because merging changes which points each object holds. Completion time is per request on an RTX 5070 Ti shared with other jobs (4 hypotheses, ICP, scoring). The batch of 4 alone takes about 23 ms.
 
@@ -88,5 +88,5 @@ A detection's points are now split into parts linked through 1 cm cells. A part 
 ## Limits
 
 - Model depth still leaves the completion of mix1 worse than its measured points (23.3 → 26.4 mm): a cup and a bowl lean toward the noise.
-- mix2 with model depth keeps four to seven extra objects (toys, buckets, a glove, a floor patch), as many as master.
+- mix2 with model depth keeps four to seven extra objects (toys, buckets, a glove, a floor patch), against three to four on master.
 - In live desk scans with model depth the pencil case can join the blue mug (`merge(split)`): the two objects already share many cells by then. Replays of the same stream keep them apart; it depends on when completions arrive.
