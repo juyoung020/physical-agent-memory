@@ -172,6 +172,8 @@
     <div class="num" title="label at most N objects still in place, by name: the largest of every class first, then the next largest of every class (0 = every object with its id); labels that would overlap another are left out">Max object name labels <input type="number" id="n_olmax" value="12" min="0" max="200" step="1"></div>
     <label class="row" title="short names beside each layer (3D map, objects, rooms)"><input type="checkbox" id="c_llabels"> Layer names</label>
     <label class="row"><input type="checkbox" id="c_points" checked> Segment points</label>
+    <label class="row" title="each object's hidden side and back, filled in by shape completion (AdaPoinTr): grey where it overlaps the measured points, sky blue where it is filled in"><input type="checkbox" id="c_shape" checked> Completed shape</label>
+    <div class="num">Completed shape opacity <input type="number" id="n_shop" value="0.45" min="0.05" max="1" step="0.05"></div>
     <label class="row">Point colour
       <select id="s_pcolor"><option>true colour</option><option>state colour</option></select></label>
     <label class="row"><input type="checkbox" id="c_scene" checked> 3D map points</label>
@@ -814,8 +816,9 @@ const PLY_MAX = 3;
 const PLY_KEEP_MS = 10000;   // 다시 쌓기 때 떠난 물체 점을 새 점이 다 올 때까지 남기는 가장 긴 시간(drawObjects)
 let rebuildT = -1e9;   // 마지막 다시 쌓기(scene_points.run 바뀜)를 받은 시각, 끝나면 -1e9
 let plyBusy = 0;
-async function ensurePoints(o) {
-  const src = o.points, key = "p" + o.id;
+async function ensurePoints(o) { return ensurePly(o, o.points, "p" + o.id); }
+async function ensureShape(o) { return ensurePly(o, o.shape, "s" + o.id); }
+async function ensurePly(o, src, key) {
   if (!src || !src.path) return null;
   const c = plyCache.get(key);
   if (c && c.stamp === src.stamp && !(c.failedAt && performance.now() - c.failedAt > 1500)) return c;
@@ -1400,6 +1403,16 @@ function drawObjects() {  invalidate();
       }
       if (sel) { const y = new THREE.Points(ent.geom, pointMat({ size:(o.points.voxel || 0.02) * opt("n_psize") * 1.5, color:0xffe14a, opacity:0.5, square:true })); y.userData.shared = true; gO.add(y); }
     }
+    // completed shape: the hidden side and back filled by shape completion, see-through so the measured points stay in front
+    // (grey = overlaps the measured points, sky blue = filled in)
+    if (o.shape && opt("c_shape")) {
+      ensureShape(o);
+      const se = plyCache.get("s" + o.id);
+      if (se && se.geom) {
+        const sp = new THREE.Points(se.geom, pointMat({ size:Math.max(0.003, (o.points && o.points.voxel) || 0.004) * opt("n_psize") * 1.3, vertexColors:true, opacity:opt("n_shop"), square:false }));
+        sp.userData.shared = true; gO.add(sp);
+      }
+    }
   }
   if (bx && bx.length) gObjs.add(boxLines(bx));
   // 다시 쌓기(scene_points.run 바뀜)는 물체 번호를 한꺼번에 새로 주고 그 점은 PLY_MAX 개씩 받는다: 그 사이 떠난 물체 점만 지금 물체 점을
@@ -1408,7 +1421,7 @@ function drawObjects() {  invalidate();
   for (const [k, e] of plyCache) {
     if (k === "pscene" || objs.has(+k.slice(1))) { delete e.left; continue; }
     e.left = e.left ?? now;
-    if (rb && waiting && e.left >= rebuildT && e.state !== "gone" && e.geom && opt("c_points")) {
+    if (rb && waiting && k[0] === "p" && e.left >= rebuildT && e.state !== "gone" && e.geom && opt("c_points")) {
       const pts = new THREE.Points(e.geom, pointMat({ size:(e.voxel || 0.02) * opt("n_psize"), vertexColors:opt("s_pcolor") === "true colour", color:e.st ?? 0xc83cc8, square:false, front:true }));
       pts.userData.shared = true; gObjs.add(pts); kept = true;
     } else if (e.loading == null) { if (e.geom) e.geom.dispose(); plyCache.delete(k); }
@@ -2255,7 +2268,7 @@ function applyView(v) {
   photoView();
   if (selected != null && !objs.has(selected)) selected = null;
   // geometry-relevant signature only: n_obs / last_seen / score change every keyframe and must not rebuild anything
-  let sObj = ""; for (const o of view.objects) sObj += o.id + "|" + o.state + "|" + o.pos[0] + "," + o.pos[1] + "," + o.pos[2] + "|" + o.extent[0] + "," + o.extent[1] + "," + o.extent[2] + "|" + (o.points ? o.points.stamp : "") + "|" + (o.rgbd ? 1 : 0) + "|" + (o.room ?? "") + ";";
+  let sObj = ""; for (const o of view.objects) sObj += o.id + "|" + o.state + "|" + o.pos[0] + "," + o.pos[1] + "," + o.pos[2] + "|" + o.extent[0] + "," + o.extent[1] + "," + o.extent[2] + "|" + (o.points ? o.points.stamp : "") + "|" + (o.shape ? o.shape.stamp : "") + "|" + (o.rgbd ? 1 : 0) + "|" + (o.room ?? "") + ";";
   if (view.scene_points) sObj += "scene|" + (view.scene_points.octree ? "o" + view.scene_points.octree.run + ":" + view.scene_points.octree.ver : (view.scene_points.chunks ?? view.scene_points.stamp)) + "|" + view.scene_points.run + "|" + (view.scene_points.surface ? view.scene_points.surface.regions.map(r => r[3] * 1000 + (r[4] || 0)).reduce((a, b) => a + b, 0) : "");
   // graph: edges compared as text; the trajectory (grows every keyframe in a live run) only by its length, redrawn at most once a second
   const sGraph = JSON.stringify(view.graph.edges || []), sRooms = JSON.stringify(view.rooms), sGrid = JSON.stringify(view.grid);
@@ -3078,7 +3091,7 @@ function qualToggle(k) {
 // controls
 applyQuality();
 $("c_points").addEventListener("change", () => { pointsAuto = false; });
-for (const id of ["c_points", "c_scene", "n_sop", "n_ssize", "s_pcolor", "n_psize", "c_boxes", "c_cls", "c_struct", "c_gone", "c_ceil"]) $(id).onchange = () => { rebuildScene(); drawObjects(); drawGraph(); };
+for (const id of ["c_points", "c_shape", "n_shop", "c_scene", "n_sop", "n_ssize", "s_pcolor", "n_psize", "c_boxes", "c_cls", "c_struct", "c_gone", "c_ceil"]) $(id).onchange = () => { rebuildScene(); drawObjects(); drawGraph(); };
 for (const id of ["g_on", "g_objs", "g_thumbs", "g_agents", "g_rooms", "g_intra", "g_inter", "n_objz", "n_h"]) $(id).onchange = drawGraph;
 $("c_mono").onchange = () => invalidate();   // a shader uniform (set every frame): no rebuild
 // Show panel (plan slide 7): switches bound to the same settings as the panel checkboxes

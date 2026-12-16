@@ -23,6 +23,7 @@ mod held;
 mod phys;
 mod quality;
 mod scan;
+mod shapecheck;
 mod stereo;
 mod sim;
 mod source;

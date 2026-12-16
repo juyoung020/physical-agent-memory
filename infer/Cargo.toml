@@ -1,0 +1,14 @@
+[package]
+name = "pam-infer"
+version = "0.1.0"
+edition = "2024"
+description = "PAM 의 모델 추론(직접 짠 CUDA 커널, FP32): core/ 공용 커널 + 모델 폴더(adapointr/). 가중치는 models/ 의 safetensors 를 Rust 가 읽어 넘긴다."
+
+[lib]
+name = "infer"
+
+[dependencies]
+serde_json = { workspace = true }
+
+[build-dependencies]
+cc = "1.2"

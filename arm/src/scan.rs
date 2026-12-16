@@ -348,4 +348,8 @@ fn summary(r: &[(serde_json::Value, serde_json::Value)]) {
     row("영역 밖 점", &|_, q| pc(&serde_json::json!(q["map_points_outside"].as_f64().unwrap_or(0.0) / q["map_points"].as_f64().unwrap_or(1.0).max(1.0))));
     row("물체 찾음", &|c, _| format!("{} / {}", c["found"], c["truth"]));
     row("물체 위치 오차(가로)", &|c, _| mm(&c["mean_xy_err_mm"]));
+    let f1 = |v: &serde_json::Value| v.as_f64().map(|x| format!("{x:.1} mm")).unwrap_or("-".into());
+    row("가려진 부분 CD(관측 점만)", &|c, _| f1(&c["hidden_cd_obs_mm"]));
+    row("가려진 부분 CD(완성 모양)", &|c, _| f1(&c["hidden_cd_shape_mm"]));
+    row("완성 시간(물체당 중앙)", &|c, _| c["shape_ms_median"].as_f64().map(|x| format!("{x:.1} ms")).unwrap_or("-".into()));
 }

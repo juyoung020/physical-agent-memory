@@ -20,6 +20,7 @@ mod out;
 mod rooms;
 mod seg;
 mod segsim;
+mod shape;
 mod stream;
 mod thermal;
 mod tum;
@@ -72,6 +73,8 @@ struct Args {
     structural: Option<String>, // --structural <글 벡터 파일>: 벽 · 바닥 · 천장 판정 표(기본 vocab/structural.voc, 사진 벡터가 있어야)
     kf_store_mb: usize,     // --kf-store-mb: 다시 쌓기용 장면 보관 예산(넘으면 하나 걸러 버림)
     pool: usize,            // --pool N: 작업 풀 일꾼 수(기본 3, 펼치기 · 줄 일이 모두 여기서)
+    complete: Option<String>, // --complete <safetensors>: 물체 모양 완성(AdaPoinTr, 기본 models/complete/adapointr_pcn.safetensors, off 로 끔, 파일이 없으면 끔)
+    complete_yaws: usize,     // --complete-yaws N: 완성 방향 가설 수(기본 4, 1–8, 한 배치)
 }
 
 /// 명령줄을 처음에 한 번 읽는다: 물체 기억 설정 + 묶음 인자(--slam · --serve)는 각 프로그램의 설정으로 바로 읽어 둔다(잘못된 인자는 스레드를 띄우기 전에 멈춤)
@@ -131,6 +134,8 @@ fn args(v: &common::cli::Argv) -> Args {
         rebuild_every: get("--rebuild-every").map_or(5.0, |s| s.parse::<f64>().unwrap().max(0.0)),
         kf_store_mb: get("--kf-store-mb").map_or_else(kf_store_default_mb, |s| s.parse().unwrap()),
         pool: get("--pool").map_or(3, |s| s.parse().unwrap()),
+        complete: models::opt(get("--complete"), models::complete),
+        complete_yaws: get("--complete-yaws").map_or(4, |s| s.parse().unwrap()),
     }
 }
 
@@ -155,6 +160,28 @@ fn starts_upright(a: &Args) -> bool {
 /// 뷰어로 바로 내보내는 실행: 실시간 입력(--live) 또는 같은 프로세스 뷰어(--serve). 위치는 장면마다, 지도 · 물체 판은 키프레임마다(빈 지도부터)
 fn viewer_live(a: &Args) -> bool {
     a.live > 0.0 || a.serve.is_some()
+}
+
+/// 장면 깊이(m) → 완성 모양 시점 깊이(SHAPE_DW × SHAPE_DH): 칸마다 가장 가까운 깊이(빈 곳 판정이 물체 가장자리에서 넉넉하게), 0 = 없음
+fn shrink_depth(depth: &Depth, w: usize, h: usize) -> std::sync::Arc<Vec<f32>> {
+    let mut out = vec![0f32; SHAPE_DW * SHAPE_DH];
+    for v in 0..SHAPE_DH {
+        let (y0, y1) = (v * h / SHAPE_DH, ((v + 1) * h / SHAPE_DH).max(v * h / SHAPE_DH + 1).min(h));
+        for u in 0..SHAPE_DW {
+            let (x0, x1) = (u * w / SHAPE_DW, ((u + 1) * w / SHAPE_DW).max(u * w / SHAPE_DW + 1).min(w));
+            let mut m = f32::INFINITY;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let z = depth.at(y * w + x);
+                    if z > 0.0 && z < m {
+                        m = z;
+                    }
+                }
+            }
+            out[v * SHAPE_DW + u] = if m.is_finite() { m } else { 0.0 };
+        }
+    }
+    std::sync::Arc::new(out)
 }
 
 /// 마스크 침식(정사각 k×k): 가장자리 깊이 번짐 제거
@@ -418,6 +445,10 @@ mod models {
     }
     pub fn structural() -> String {
         voc("structural.voc")
+    }
+    /// 모양 완성 가중치: 모델 폴더, 없으면 작업 폴더의 models/
+    pub fn complete() -> String {
+        first(vec![dir().join("complete").join("adapointr_pcn.safetensors"), PathBuf::from("models").join("complete").join("adapointr_pcn.safetensors")])
     }
     /// 인자를 안 주면 기본, "off" 면 끔
     pub fn opt(v: Option<String>, def: fn() -> String) -> Option<String> {
@@ -1820,11 +1851,19 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
         o.cells_saved = 0; // 마지막 기록은 바뀐 물체를 모두 내보냄
     }
     embed::drain(); // 마지막 병합이 모든 물체의 사진 벡터를 보게
+    shape::drain(); // 맡긴 완성 모양도
     write_view(&a.out, &grid, &mut mem, &mut view, &traj, t_end, last_pose, &cam_json, &scene_json, true, usize::MAX);
     if a.vocab.is_some() {
         // 방금 기록이 맡긴 사진의 벡터가 끝난 뒤 그 이름을 view.json 에 넣음
         embed::drain();
         write_view(&a.out, &grid, &mut mem, &mut view, &traj, t_end, last_pose, &cam_json, &scene_json, true, usize::MAX);
+    }
+    if shape::on() {
+        // 마지막 기록이 맡긴 완성 모양을 넣고 한 번 더(병합도 새 모양으로)
+        shape::drain();
+        write_view(&a.out, &grid, &mut mem, &mut view, &traj, t_end, last_pose, &cam_json, &scene_json, true, usize::MAX);
+        let (n, avg, max) = shape::stats();
+        common::info!("모양 완성 {n} 번: 물체당 평균 {avg:.1} ms · 최대 {max:.1} ms, 모양 있는 물체 {} / {}", mem.objs.iter().filter(|o| o.shape.is_some()).count(), mem.objs.len());
     }
     // 지우기는 마지막 판을 내보낸 뒤: 앞 판을 그리는 페이지가 그 판의 사진을 받을 수 있게
     view.flush();
@@ -2776,6 +2815,8 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
     // 검출마다 쓰는 작업 칸(유효 화소 · 표본 · 깊이 · 세계 점)은 스레드에 하나 두고 다시 씀(장면마다 할당 없음)
     thread_local! { static OS: std::cell::Cell<(Vec<u32>, Vec<(usize, usize, f64)>, Vec<f64>, Vec<(V3, [u8; 3])>)> = const { std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) }; }
     let (mut valid, mut pix, mut zs, mut pts) = OS.with(|c| c.take());
+    // 이 장면의 줄인 깊이(완성 모양 시점용, 처음 필요할 때 한 번)
+    let mut view_depth: Option<std::sync::Arc<Vec<f32>>> = None;
     // 침식 작업 칸은 스레드에 하나(장면·검출마다 다시 씀)
     thread_local! { static EB: std::cell::Cell<ErodeBuf> = std::cell::Cell::new(ErodeBuf { a: vec![], b: vec![], run: vec![] }); }
     let mut eb = EB.with(|c| c.take());
@@ -2880,6 +2921,20 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
         if on_main {
             common::prof::time(common::prof::T::ObjUpdate, c_up);
         }
+        // 완성 모양의 빈 곳 채점용 시점: 이 물체를 아직 안 본 방향에서 본 장면이면 줄인 깊이(장면마다 한 번 만들어 물체끼리 나눔)와 자세를 둔다
+        if shape::on() && mem.wants_view(id, &pwc) {
+            let dep = view_depth.get_or_insert_with(|| shrink_depth(depth, w, h)).clone();
+            let (sx, sy) = (w as f64 / SHAPE_DW as f64, h as f64 / SHAPE_DH as f64);
+            let rt = transpose(&r);
+            mem.add_view(id, ObjView {
+                r: rt.map(|row| row.map(|x| x as f32)),
+                c: pwc.map(|x| x as f32),
+                k: [(fx / sx) as f32, (fy / sy) as f32, ((cx + 0.5) / sx - 0.5) as f32, ((cy + 0.5) / sy - 0.5) as f32],
+                depth: dep,
+                floor_z,
+                dir: [0.0; 3],
+            });
+        }
         seen.insert(id);
     }
     EB.with(|c| c.set(eb));
@@ -2925,10 +2980,32 @@ fn prune_object_files(dir: &Path, mem: &Memory, now: bool) {
 /// 이 높이(m) 넘는 막힘은 가구가 아니라 벽으로 본다(책상 0.75, 의자 등받이·모니터 1.2 안팎) — 방 나누기에 씀
 const WALL_H: f64 = 1.3;
 
+/// 완성 점 파일은 점을 이만큼 건너뛰어(16,384 → 4,096): AdaPoinTr 는 질의마다 이웃 점 32 개를 내므로 건너뛰어도 고르게 남음
+const SHAPE_PLY_STEP: usize = 4;
+
+/// 완성 점 파일의 점 · 색: 관측 점 칸(6 mm, 이웃 칸까지)과 겹치는 점은 회색, 채운 점(가려진 면 · 뒷면)은 하늘색
+fn shape_ply(pts: &[[f32; 3]], cells: &FastMap<u64, OV>) -> Vec<([f32; 3], [u8; 3])> {
+    const C: f64 = 0.006;
+    let cell = |p: [f64; 3]| [0, 1, 2].map(|k| (p[k] / C).floor() as i64);
+    let seen: HashSet<[i64; 3]> = cells.values().map(|v| { let n = v.n.max(1) as f64; cell([v.sum[0] as f64 / n, v.sum[1] as f64 / n, v.sum[2] as f64 / n]) }).collect();
+    pts.iter()
+        .step_by(SHAPE_PLY_STEP)
+        .map(|p| {
+            let c = cell([p[0] as f64, p[1] as f64, p[2] as f64]);
+            let near = (-1..=1).any(|x| (-1..=1).any(|y| (-1..=1).any(|z| seen.contains(&[c[0] + x, c[1] + y, c[2] + z]))));
+            (*p, if near { [150, 150, 150] } else { [64, 200, 255] })
+        })
+        .collect()
+}
+
 fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, traj: &[(f64, [f64; 3])], stamp: f64, pose: [f64; 3],
               cam: &serde_json::Value, scene: &serde_json::Value, merge: bool, refresh: usize) {
     // 재생(결과를 늘 같게): 앞 회차에 맡긴 사진 벡터를 이 회차 앞에서 차례대로 반영(실시간은 끝나는 대로 반영됨)
     embed::sync_round();
+    // 완성 모양: 작업 스레드가 낸 결과를 병합 앞에 넣음(병합 규칙이 새 부피를 봄)
+    for (id, s) in shape::take() {
+        mem.set_shape(id, s);
+    }
     let mut left = refresh;
     if merge {
         mem.prune(stamp);
@@ -2947,8 +3024,27 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         };
         left -= grown as usize;
         let pts = if grown { Some(mem.refresh(i)) } else { None };
+        // 점을 다시 쓴 물체: 점이 충분히 늘었으면 완성을 맡김(관측 점 · 본 시점 · 마지막 시점의 바닥 높이)
+        if let Some(p) = &pts
+            && shape::on()
+            && mem.shape_due(i, p.len())
+        {
+            let o = &mut mem.objs[i];
+            o.shape_asked = o.cells.len();
+            let floor_z = o.views.last().map_or(0.0, |v| v.floor_z);
+            shape::submit(shape::Job { id: o.id, pts: p.iter().map(|q| q.0).collect(), views: o.views.clone(), floor_z });
+        }
+        // 완성 점 파일: 모양이 바뀌었거나 쥔 물체의 점 파일을 다시 쓸 때(뷰어가 점과 같은 carry 자세로 옮겨 그림)
+        let shape_pts = {
+            let o = &mem.objs[i];
+            if o.shape_stamp != o.shape_saved || (grown && o.carry.is_some()) { mem.shape_now(i) } else { None }
+        };
         let o = &mut mem.objs[i];
         let base = format!("objects/O{}", o.id);
+        if let Some(sp) = shape_pts {
+            out::ply(&dir.join(format!("{base}_shape.ply")), shape_ply(&sp, &o.cells));
+            o.shape_saved = o.shape_stamp;
+        }
         if let Some(pts) = pts {
             o.n_pts = pts.len();
             out::ply(&dir.join(format!("{base}_points.ply")), pts);
@@ -2996,6 +3092,10 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         // 쥔 물체: 이 점 파일 · 자리를 쓴 때의 물체 틀 자세(뷰어가 pose.json 의 지금 자세와 견줘 옮겨 그림)
         if let Some((r, p)) = o.carry {
             e["carry"] = json!({"R": r, "p": p});
+        }
+        // 완성 모양: 뒷면 · 가려진 면까지 채운 점(관측 점과 겹치는 점은 회색, 채운 점은 하늘색)
+        if let Some(s) = &o.shape {
+            e["shape"] = json!({"path": format!("{base}_shape.ply"), "stamp": o.shape_saved, "n": s.pts.len().div_ceil(SHAPE_PLY_STEP), "fit_mm": (s.fit_mm as f64 * 10.0).round() / 10.0, "ms": (s.ms as f64 * 10.0).round() / 10.0});
         }
         if o.crop.is_some() {
             e["rgbd"] = json!({"rgb": format!("{base}_rgb.jpg"), "mask": format!("{base}_mask.png"), "depth": format!("{base}_depth.png"), "v": o.crop_ver});
@@ -3336,6 +3436,13 @@ fn main() {
             embed::set_jobs(k);
         }
         embed::start(m, det);
+    }
+    if let Some(m) = &a.complete {
+        if Path::new(m).exists() {
+            shape::start(Path::new(m), a.complete_yaws, det);
+        } else {
+            common::info!("모양 완성 끔: {m} 없음");
+        }
     }
     out::set_slow(a.slow);
     out::thread_role(out::Role::Main);

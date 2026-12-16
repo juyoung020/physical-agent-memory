@@ -1069,6 +1069,7 @@ dependencies = [
  "ndarray",
  "ort",
  "pam-gpu",
+ "pam-infer",
  "rayon",
  "serde_json",
  "sgview",
@@ -1152,6 +1153,7 @@ dependencies = [
  "image",
  "ort",
  "pam-gpu",
+ "pam-infer",
  "pam-kin",
  "png",
  "rayon",
@@ -1164,6 +1166,14 @@ name = "pam-gpu"
 version = "0.1.0"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "pam-infer"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "serde_json",
 ]
 
 [[package]]

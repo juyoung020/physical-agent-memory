@@ -447,6 +447,11 @@ impl MeshObj {
     pub fn vertices(&self) -> impl Iterator<Item = V3> + '_ {
         self.tris.iter().flat_map(|(v, _)| v.iter().copied())
     }
+
+    /// 삼각형(세계, m)
+    pub fn triangles(&self) -> impl Iterator<Item = &[V3; 3]> + '_ {
+        self.tris.iter().map(|(v, _)| v)
+    }
 }
 
 impl Renderer {

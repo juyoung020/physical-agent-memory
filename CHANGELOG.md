@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- Objects in the memory get a completed shape with the hidden sides and back filled in (AdaPoinTr on hand-written CUDA kernels in `infer/`, laid over the measured points), saved as `objects/O<id>_shape.ply` and `view.json` `shape`, and drawn see-through in the viewer (toggle "Completed shape").
+- `pam-arm check` and `scan` report the hidden-part chamfer distance of each object, measured only and completed, and the completion time.
 - A grasped object moves with the gripper in the memory and the viewer: state `held`, its points cut from the map and carried rigidly with the jaws, re-anchored where it is released (`pose.json` `grasp`, `view.json` `carry`, grasp block in the scene stream).
 - `--pick-at` / `plan pick --at`: grab a long object near one end (`arm/scenes/pick_end.txt`).
 - The arm in the middle of the desk: `path around` looks all the way round (the back with the arm folded over the base), `arm/scenes/center.txt` places 12 objects around it, and `plan pick` reaches objects behind the arm (`config: over`), checking the arm against its own base.
@@ -88,6 +90,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Changed
 - Model depth on objects is closer to the truth: the desk-plane fit keeps its slope near the plain scale instead of stretching a desk-only fit onto objects.
+- Merging uses the completed shapes: objects whose points lie outside each other's shape stay apart, pieces inside one shape join, and a detection attaches to an object only if it falls inside its shape.
 - An arm run opens the viewer in desk view by itself, framed once on the arm workspace (base ± 0.45 m) instead of the whole map.
 - **호환 변경:** `plan pick` with a sim scene returns `ok` when a physics candidate holds and lifts the object, with that candidate's grasp and waypoints; a failed box check is kept in `promoted_from`.
 - `plan pick` lifts 9 or 7 cm when 12 cm is out of reach.

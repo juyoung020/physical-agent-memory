@@ -22,6 +22,7 @@ mimalloc = { version = "0.1", default-features = false, optional = true }
 # PC(x86_64): 분할 모델을 직접 짠 CUDA 로(gpu::seg)
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 gpu = { package = "pam-gpu", path = "../gpu" }
+infer = { package = "pam-infer", path = "../infer" }
 
 
 [features]

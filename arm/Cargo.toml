@@ -14,6 +14,7 @@ cc = "1.2"
 [dependencies]
 kin = { package = "pam-kin", path = "../kin" }
 gpu = { package = "pam-gpu", path = "../gpu" }
+infer = { package = "pam-infer", path = "../infer" }
 slam = { path = "../slam", default-features = false }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 png = "0.18"
