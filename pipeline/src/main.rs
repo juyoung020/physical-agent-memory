@@ -3045,20 +3045,49 @@ const WALL_H: f64 = 1.3;
 /// 완성 점 파일은 점을 이만큼 건너뛰어(16,384 → 4,096): AdaPoinTr 는 질의마다 이웃 점 32 개를 내므로 건너뛰어도 고르게 남음
 const SHAPE_PLY_STEP: usize = 4;
 
-/// 완성 점 파일의 점 · 색: 관측 점 칸(6 mm, 이웃 칸까지)과 겹치는 점은 회색, 채운 점(가려진 면 · 뒷면)은 하늘색
-fn shape_ply(pts: &[[f32; 3]], cells: &FastMap<u64, OV>) -> Vec<([f32; 3], [u8; 3])> {
+/// 완성 점 파일의 점 · 색: 어느 시점에서 보인 겉면(views, 없으면 관측 점 칸 6 mm · 이웃 칸과 겹침)은 회색, 채운 점(가려진 면 · 뒷면)은 하늘색
+fn shape_ply(pts: &[[f32; 3]], cells: &FastMap<u64, OV>, views: &[maps::ObjView]) -> Vec<([f32; 3], [u8; 3])> {
     const C: f64 = 0.006;
     let cell = |p: [f64; 3]| [0, 1, 2].map(|k| (p[k] / C).floor() as i64);
-    let seen: HashSet<[i64; 3]> = cells.values().map(|v| { let n = v.n.max(1) as f64; cell([v.sum[0] as f64 / n, v.sum[1] as f64 / n, v.sum[2] as f64 / n]) }).collect();
+    let seen: HashSet<[i64; 3]> = if views.is_empty() {
+        cells.values().map(|v| { let n = v.n.max(1) as f64; cell([v.sum[0] as f64 / n, v.sum[1] as f64 / n, v.sum[2] as f64 / n]) }).collect()
+    } else {
+        HashSet::new()
+    };
     pts.iter()
         .step_by(SHAPE_PLY_STEP)
         .map(|p| {
-            let c = cell([p[0] as f64, p[1] as f64, p[2] as f64]);
-            let near = (-1..=1).any(|x| (-1..=1).any(|y| (-1..=1).any(|z| seen.contains(&[c[0] + x, c[1] + y, c[2] + z]))));
+            let near = if views.is_empty() {
+                let c = cell([p[0] as f64, p[1] as f64, p[2] as f64]);
+                (-1..=1).any(|x| (-1..=1).any(|y| (-1..=1).any(|z| seen.contains(&[c[0] + x, c[1] + y, c[2] + z]))))
+            } else {
+                views.iter().any(|v| seen_surface(p, v))
+            };
             (*p, if near { [150, 150, 150] } else { [64, 200, 255] })
         })
         .collect()
 }
+
+/// 완성 점 p 가 시점 v 에서 보인 겉면인가: 화면 안이고 그 칸의 잰 깊이(칸 안 가장 가까운 값) 뒤로 SHAPE_SEEN_M + 깊이의 SHAPE_SEEN_REL 안.
+/// 모델 깊이는 물체 가장자리를 뒤로 번지게 해 관측 점 칸이 물체 부피를 채우므로, 칸 겹침 대신 시점의 깊이로 '본 겉면'과 '가려진 뒷면'을 가른다
+fn seen_surface(p: &[f32; 3], v: &maps::ObjView) -> bool {
+    let d = [p[0] - v.c[0], p[1] - v.c[1], p[2] - v.c[2]];
+    let cz = v.r[2][0] * d[0] + v.r[2][1] * d[1] + v.r[2][2] * d[2];
+    if cz <= 0.01 {
+        return false;
+    }
+    let u = (v.k[0] * (v.r[0][0] * d[0] + v.r[0][1] * d[1] + v.r[0][2] * d[2]) / cz + v.k[2]).round();
+    let w = (v.k[1] * (v.r[1][0] * d[0] + v.r[1][1] * d[1] + v.r[1][2] * d[2]) / cz + v.k[3]).round();
+    if u < 0.0 || w < 0.0 || u >= maps::SHAPE_DW as f32 || w >= maps::SHAPE_DH as f32 {
+        return false;
+    }
+    let z = v.depth[w as usize * maps::SHAPE_DW + u as usize];
+    z > 0.0 && cz <= z + SHAPE_SEEN_M + SHAPE_SEEN_REL * z
+}
+
+/// 보인 겉면으로 치는 잰 깊이 뒤 여유(m) · 깊이 비율
+const SHAPE_SEEN_M: f32 = 0.01;
+const SHAPE_SEEN_REL: f32 = 0.03;
 
 fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, traj: &[(f64, [f64; 3])], stamp: f64, pose: [f64; 3],
               cam: &serde_json::Value, scene: &serde_json::Value, merge: bool, refresh: usize) {
@@ -3106,7 +3135,9 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         let o = &mut mem.objs[i];
         let base = format!("objects/O{}", o.id);
         if let Some(sp) = shape_pts {
-            out::ply(&dir.join(format!("{base}_shape.ply")), shape_ply(&sp, &o.cells));
+            // 쥔 물체의 모양은 옮긴 점이라 시점(옛 자리)과 견줄 수 없다: 칸 겹침으로
+            let vs: &[maps::ObjView] = if o.carry.is_some() { &[] } else { &o.views };
+            out::ply(&dir.join(format!("{base}_shape.ply")), shape_ply(&sp, &o.cells, vs));
             o.shape_saved = o.shape_stamp;
         }
         if let Some(pts) = pts {

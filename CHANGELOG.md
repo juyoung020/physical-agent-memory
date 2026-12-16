@@ -150,6 +150,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - A small piece found again where a gone object was no longer brings that object back.
 - A mask that covered an object with a wide margin no longer stays as a separate object next to it.
 - A desk seen from a fixed arm is one room instead of two split at the gap the arm hides.
+- The filled-in back of each completed shape shows in the default viewer: sky-blue points are drawn through the map and the object's front face, and "sky blue" now means no stored view saw that surface (with model depth almost every point used to count as measured and stayed grey).
 - The viewer header counts gone objects apart ("5 objects 2 gone") and the class legend counts only present ones, so the numbers match the labels.
 - A completed shape is redone when the top of the object's points moves by more than 2 cm, so shapes no longer follow model-depth noise above an object after it is cleared.
 - A photo whose model depth cannot be fitted to the desk plane gets no depth instead of the unscaled model depth; `depth-bench` counts such photos.
