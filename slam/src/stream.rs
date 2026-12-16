@@ -5,10 +5,22 @@ use std::io::Write;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-/// 고정 머리 바이트. 관절값이 있으면 그 뒤에 덧붙임(u32 개수 + f32 rad 마다), 머리 크기 칸이 전체 길이
+/// 고정 머리 바이트. 관절값이 있으면 그 뒤에 덧붙임(u32 개수 + f32 rad 마다), 쥔 물체가 있으면 그 뒤에 또(GRASP_BYTES). 머리 크기 칸이 전체 길이
 pub const HEADER_BYTES: usize = 176;
 /// 덧붙일 수 있는 관절값 수(팔 관절 5 + 집게)
 pub const MAX_JOINTS: usize = 8;
+/// 쥔 물체 덧붙임: u32 물체 번호 + f32 × 12(물체 → 카메라, 3×4 행 우선, m)
+pub const GRASP_BYTES: usize = 4 + 48;
+/// 물체 번호를 모름(실물 팔: 받는 쪽이 쥔 자리에서 가장 가까운 물체로 정함)
+pub const GRASP_ANY: u32 = u32::MAX;
+
+/// 집게가 쥔 물체: 번호(시뮬 = 장면 물체 차례, 실물 = GRASP_ANY)와 물체 자세(물체 틀 → 이 장면 카메라 OpenCV 틀).
+/// 카메라는 집게 몸체에 고정이라 이 자세가 곧 집게에 대한 쥔 자리. 물체 틀: 원점 = 놓여 있던 물체 중심, 축 = 놓여 있던 때의 세계 축
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grasp {
+    pub id: u32,
+    pub t: [f32; 12],
+}
 /// 위치 놓침: 위치 칸은 의미 없음
 pub const LOST: u32 = 1;
 /// 이 장면에서 새 지도를 시작함
@@ -65,6 +77,8 @@ pub struct OutFrame {
     pub reset: bool,
     /// 이 장면을 찍을 때 팔 관절값(rad, kin::JOINTS 차례, 관절 영점 보정을 더한 값): 뷰어가 팔 모델을 이 자세로. 비면 머리 176 바이트 그대로
     pub joints: Vec<f32>,
+    /// 집게가 쥔 물체(없으면 머리에 덧붙이지 않음)
+    pub grasp: Option<Grasp>,
 }
 
 impl Default for OutFrame {
@@ -89,6 +103,7 @@ impl Default for OutFrame {
             graph: vec![],
             reset: false,
             joints: vec![],
+            grasp: None,
         }
     }
 }
@@ -116,10 +131,11 @@ pub fn encode_graph(nodes: &[GraphNode], reset: bool) -> Vec<u8> {
     b
 }
 
-/// 머리: 고정 176 바이트 + (관절값이 있으면) u32 개수 + f32 마다
+/// 머리: 고정 176 바이트 + (관절값이나 쥔 물체가 있으면) u32 개수 + f32 마다 + (쥔 물체가 있으면) GRASP_BYTES
 pub fn encode_header(f: &OutFrame) -> Vec<u8> {
     let nj = f.joints.len().min(MAX_JOINTS);
-    let len = HEADER_BYTES + if nj > 0 { 4 + 4 * nj } else { 0 };
+    let ext = nj > 0 || f.grasp.is_some();
+    let len = HEADER_BYTES + if ext { 4 + 4 * nj } else { 0 } + if f.grasp.is_some() { GRASP_BYTES } else { 0 };
     let mut o = vec![0u8; len];
     let mut put = |off: usize, b: &[u8]| o[off..off + b.len()].copy_from_slice(b);
     put(0, b"MMF1");
@@ -139,10 +155,17 @@ pub fn encode_header(f: &OutFrame) -> Vec<u8> {
     put(164, &f.height.to_le_bytes());
     put(168, &f.depth_per_m.to_le_bytes());
     put(172, &f.anchor.to_le_bytes());
-    if nj > 0 {
+    if ext {
         put(176, &(nj as u32).to_le_bytes());
         for (i, q) in f.joints.iter().take(nj).enumerate() {
             put(180 + 4 * i, &q.to_le_bytes());
+        }
+    }
+    if let Some(g) = &f.grasp {
+        let off = 180 + 4 * nj;
+        put(off, &g.id.to_le_bytes());
+        for (i, v) in g.t.iter().enumerate() {
+            put(off + 4 + 4 * i, &v.to_le_bytes());
         }
     }
     o
@@ -155,6 +178,14 @@ pub fn decode_joints(ext: &[u8]) -> Vec<f32> {
     }
     let n = (u32::from_le_bytes(ext[0..4].try_into().unwrap()) as usize).min(MAX_JOINTS).min((ext.len() - 4) / 4);
     (0..n).map(|i| f32::from_le_bytes(ext[4 + 4 * i..8 + 4 * i].try_into().unwrap())).collect()
+}
+
+/// 머리 뒤 덧붙인 바이트 → 쥔 물체(관절값 뒤에 GRASP_BYTES 가 있을 때만)
+pub fn decode_grasp(ext: &[u8]) -> Option<Grasp> {
+    let nj = u32::from_le_bytes(ext.get(0..4)?.try_into().unwrap()) as usize;
+    let b = ext.get(4 + 4 * nj..4 + 4 * nj + GRASP_BYTES)?;
+    let f = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    Some(Grasp { id: u32::from_le_bytes(b[0..4].try_into().unwrap()), t: std::array::from_fn(|i| f(4 + 4 * i)) })
 }
 
 struct Q {
@@ -427,6 +458,7 @@ mod tests {
                         graph: vec![],
                         reset: false,
                         joints: vec![],
+                        grasp: None,
                     });
                     nf += 1;
                 }
@@ -525,12 +557,13 @@ impl<R: std::io::Read> Reader<R> {
         h[0..4].copy_from_slice(FRAME_MAGIC);
         self.r.read_exact(&mut h[4..]).ok()?;
         let hl = u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize;
-        assert!((HEADER_BYTES..=HEADER_BYTES + 4 + 4 * MAX_JOINTS).contains(&hl), "모르는 머리 크기 {hl}");
+        assert!((HEADER_BYTES..=HEADER_BYTES + 4 + 4 * MAX_JOINTS + GRASP_BYTES).contains(&hl), "모르는 머리 크기 {hl}");
         let mut f = decode_header(&h);
         if hl > HEADER_BYTES {
             let mut ext = vec![0u8; hl - HEADER_BYTES];
             self.r.read_exact(&mut ext).ok()?;
             f.joints = decode_joints(&ext);
+            f.grasp = decode_grasp(&ext);
         }
         let n = f.width as usize * f.height as usize;
         f.color = vec![0u8; n * 3];
@@ -564,13 +597,24 @@ mod reader_tests {
         let fj = OutFrame { joints: vec![0.5, -1.25, 0.0, 2.0, 0.1, 0.3], ..f.clone() };
         bytes.extend(encode_header(&fj));
         bytes.extend([1u8, 2, 3, 4, 5, 6, 7, 0, 8, 0]);
+        // 쥔 물체: 관절값 뒤, 관절값 없이도
+        let fg = OutFrame { grasp: Some(Grasp { id: 2, t: std::array::from_fn(|i| i as f32 * 0.25 - 1.0) }), ..fj.clone() };
+        bytes.extend(encode_header(&fg));
+        bytes.extend([1u8, 2, 3, 4, 5, 6, 7, 0, 8, 0]);
+        let fg0 = OutFrame { grasp: Some(Grasp { id: GRASP_ANY, t: [0.5; 12] }), ..f.clone() };
+        bytes.extend(encode_header(&fg0));
+        bytes.extend([1u8, 2, 3, 4, 5, 6, 7, 0, 8, 0]);
         bytes.extend(encode_graph(&[], true));
         let mut r = Reader::new(&bytes[..]);
         assert_eq!(r.recv().unwrap().graph, nodes);
         let fr = r.recv().unwrap();
         assert_eq!((fr.color, (*fr.depth).clone(), fr.joints.len()), (vec![1, 2, 3, 4, 5, 6], vec![7, 8], 0));
         let fr = r.recv().unwrap();
-        assert_eq!((fr.color, fr.joints), (vec![1, 2, 3, 4, 5, 6], vec![0.5, -1.25, 0.0, 2.0, 0.1, 0.3]));
+        assert_eq!((fr.color, fr.joints, fr.grasp), (vec![1, 2, 3, 4, 5, 6], vec![0.5, -1.25, 0.0, 2.0, 0.1, 0.3], None));
+        let fr = r.recv().unwrap();
+        assert_eq!((fr.joints, fr.grasp), (fj.joints.clone(), fg.grasp));
+        let fr = r.recv().unwrap();
+        assert_eq!((fr.joints.len(), fr.grasp, fr.color), (0, fg0.grasp, vec![1, 2, 3, 4, 5, 6]));
         assert!(r.recv().unwrap().reset);
         assert!(r.recv().is_none());
     }

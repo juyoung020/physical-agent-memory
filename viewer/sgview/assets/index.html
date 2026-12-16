@@ -311,6 +311,28 @@ const gMap = new THREE.Group(), gObjs = new THREE.Group(), gGraph = new THREE.Gr
 const armGrp = new THREE.Group(); armGrp.matrixAutoUpdate = false; armGrp.visible = false;
 scene.add(gMap, gObjs, gGraph, gWalls, gRobot); gRobot.add(armGrp);
 const gScene = new THREE.Group(); scene.add(gScene);   // 3D map chunks: kept across object redraws, new chunks are appended
+// object held by the gripper: pose.json "grasp" {id, R, p} = its object-frame pose now; view.json object "carry" {R, p} = the pose its box was
+// written at, the loaded points file remembers its own. Its points, box, class box and labels are drawn moved by (now × written⁻¹), every pose
+let grasp = null;   // last pose.json grasp
+const gHeldPts = new THREE.Group(), gHeldBox = new THREE.Group(), gHeldCls = new THREE.Group();
+for (const g of [gHeldPts, gHeldBox, gHeldCls]) { g.matrixAutoUpdate = false; scene.add(g); }
+const poseMat = c => new THREE.Matrix4().set(c.R[0][0], c.R[0][1], c.R[0][2], c.p[0], c.R[1][0], c.R[1][1], c.R[1][2], c.p[1], c.R[2][0], c.R[2][1], c.R[2][2], c.p[2], 0, 0, 0, 1);
+const heldObj = o => !!(grasp && o && o.id === grasp.id && o.carry);
+function heldMove(from) { return from ? poseMat(grasp).multiply(poseMat(from).invert()) : new THREE.Matrix4(); }
+function heldPos(o, p) { return heldObj(o) ? new THREE.Vector3(...p).applyMatrix4(heldMove(o.carry)).toArray() : p; }
+function placeHeld() {   // the held object's groups to its pose now
+  const o = grasp && objs.get(grasp.id), ent = o && plyCache.get("p" + o.id);
+  gHeldPts.matrix.copy(heldObj(o) ? heldMove(ent && ent.gcarry) : new THREE.Matrix4());
+  const mb = heldObj(o) ? heldMove(o.carry) : new THREE.Matrix4();
+  gHeldBox.matrix.copy(mb); gHeldCls.matrix.copy(mb);
+  for (const g of [gHeldPts, gHeldBox, gHeldCls]) g.matrixWorldNeedsUpdate = true;
+}
+function onGrasp(g) {
+  const was = grasp ? grasp.id : null;
+  grasp = g || null;
+  if ((grasp ? grasp.id : null) !== was) queueObjects();
+  placeHeld();
+}
 
 // ---------------- EDL (eye-dome lighting) ----------------
 // Screen-space shading from the depth buffer, as in Potree (edl.fs, from CloudCompare qEDL): each pixel looks at 8 neighbours on a
@@ -779,12 +801,13 @@ async function ensurePoints(o) {
   if (c && c.stamp === src.stamp && !(c.failedAt && performance.now() - c.failedAt > 1500)) return c;
   if (c && c.loading != null) return c;
   if (plyBusy >= PLY_MAX) return c || null;
-  const entry = { stamp:src.stamp, loading:src.stamp, geom:c ? c.geom : null, failedAt:0 };
+  const entry = { stamp:src.stamp, loading:src.stamp, geom:c ? c.geom : null, gcarry:c ? c.gcarry : null, failedAt:0 };
+  const carry = o.carry || null;   // held object: the pose this points file was written at
   plyCache.set(key, entry); pendingLoads++; plyBusy++;
   try {
     const g = await loadPly("/file/" + src.path + "?v=" + src.stamp);
     if (entry.geom) entry.geom.dispose();
-    entry.geom = g; delete entry.loading;
+    entry.geom = g; entry.gcarry = carry; delete entry.loading;
   } catch (e) { entry.loading = null; entry.failedAt = performance.now(); }
   plyBusy--; pendingLoads--;
   queueObjects();   // the next object waiting for a slot (and this one, if a newer version came meanwhile)
@@ -1316,7 +1339,7 @@ function octUpdate() {
 
 function drawObjects() {  invalidate();
   objBoxes();   // map points give way to the registered objects
-  disposeGroup(gObjs);
+  disposeGroup(gObjs); disposeGroup(gHeldPts); disposeGroup(gHeldBox);
   gObjs.visible = true;
   gSub.visible = !!(view && view.scene_points && view.scene_points.submap && opt("c_scene"));
   if (view && view.scene_points && opt("c_scene")) {   // whole-scene 3D map points (walls, desks, floor)
@@ -1339,20 +1362,23 @@ function drawObjects() {  invalidate();
   for (const o of objs.values()) {
     if (!objVisible(o)) continue;
     const st = STATE_COL[o.state] ?? 0xc83cc8;
-    if (bx) bx.push(o);
+    const held = heldObj(o), gO = held ? gHeldPts : gObjs;   // held object: drawn in the groups that follow the gripper
+    if (bx && !held) bx.push(o);
+    if (bx && held) gHeldBox.add(boxLines([o]));
     if (o.points) ensurePoints(o);
     const ent = plyCache.get("p" + o.id);
     if (o.points && !(ent && (ent.geom || ent.failedAt))) waiting++;
     if (ent) { ent.st = st; ent.voxel = o.points.voxel; }
     const sel = selected === o.id;
-    if (o.points && ent && ent.geom && (opt("c_points") || sel)) {   // points off: only the selected object, highlighted
-      const true_ = opt("s_pcolor") === "true colour";
-      if (opt("c_points")) {
+    // points off: only the selected object, highlighted, and the held object in true colour (its map points are cut while it rides in the jaws)
+    if (o.points && ent && ent.geom && (opt("c_points") || sel || held)) {
+      const true_ = opt("s_pcolor") === "true colour" || (held && !opt("c_points"));
+      if (opt("c_points") || held) {
         const m = pointMat({ size:(o.points.voxel || 0.02) * opt("n_psize") * (sel ? 1.25 : 1), vertexColors:true_, color:st, square:false, front:true });
         const pts = new THREE.Points(ent.geom, m); pts.userData.shared = true;   // geometry belongs to plyCache
-        gObjs.add(pts);
+        gO.add(pts);
       }
-      if (sel) { const y = new THREE.Points(ent.geom, pointMat({ size:(o.points.voxel || 0.02) * opt("n_psize") * 1.5, color:0xffe14a, opacity:0.5, square:true })); y.userData.shared = true; gObjs.add(y); }
+      if (sel) { const y = new THREE.Points(ent.geom, pointMat({ size:(o.points.voxel || 0.02) * opt("n_psize") * 1.5, color:0xffe14a, opacity:0.5, square:true })); y.userData.shared = true; gO.add(y); }
     }
   }
   if (bx && bx.length) gObjs.add(boxLines(bx));
@@ -1368,6 +1394,7 @@ function drawObjects() {  invalidate();
     } else if (e.loading == null) { if (e.geom) e.geom.dispose(); plyCache.delete(k); }
   }
   if (kept) setTimeout(queueObjects, PLY_KEEP_MS);
+  placeHeld();
   drawClasses();
 }
 // ---------------- objects by class ----------------
@@ -1395,7 +1422,8 @@ function objFoot(o, th) {   // {c, s, u0, u1, v0, v1, z0, z1}: ranges along (cos
 }
 let classCount = new Map();
 function drawClasses() {
-  disposeGroup(gCls); classCount = new Map();
+  disposeGroup(gCls); disposeGroup(gHeldCls); classCount = new Map();
+  let hl = null;   // the held object's class box: its own lines in gHeldCls
   if (view && opt("c_cls")) {
     if (planTheta == null && mapState) planTheta = mapTheta();
     const th = planTheta ?? 0, fill = [], fcol = [], line = [], lcol = [], col = new THREE.Color();
@@ -1404,6 +1432,7 @@ function drawClasses() {
       if (!objVisible(o) || o.structural) continue;
       classCount.set(o.name, (classCount.get(o.name) || 0) + 1);
       col.setHex(find.ids.size ? (find.ids.has(o.id) ? 0x22e85a : 0x9ca3af) : o.state === "gone" ? 0x6b7280 : classCol(o.name));   // a search paints its hits bright green, the rest grey
+      if (heldObj(o) && !planMode) { hl = o; continue; }
       const f = objFoot(o, th), W = (u, v, z) => [f.c * u - f.s * v, f.s * u + f.c * v, z], q = [[f.u0, f.v0], [f.u1, f.v0], [f.u1, f.v1], [f.u0, f.v1]];
       if (planMode) {
         const P = q.map(([u, v]) => W(u, v, 0.05));
@@ -1417,6 +1446,11 @@ function drawClasses() {
     const geo = (p, c) => { const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(p), 3)); g.setAttribute("color", new THREE.BufferAttribute(new Float32Array(c), 3)); return g; };
     if (fill.length) { const m = new THREE.Mesh(geo(fill, fcol), new THREE.MeshBasicMaterial({ vertexColors:true, transparent:true, opacity:0.3, depthTest:false, depthWrite:false, side:THREE.DoubleSide, fog:false })); m.renderOrder = 5; gCls.add(m); }
     if (line.length) { const l = new THREE.LineSegments(geo(line, lcol), new THREE.LineBasicMaterial({ vertexColors:true, depthTest:!planMode, depthWrite:false, transparent:true, fog:false })); l.renderOrder = 6; gCls.add(l); }
+    if (hl) {   // held object: its box at the pose view.json wrote it at, moved with the gripper by gHeldCls
+      const h = hl.extent.map(v => Math.min(v, 3) / 2), c = new THREE.Color(find.ids.size ? (find.ids.has(hl.id) ? 0x22e85a : 0x9ca3af) : classCol(hl.name)), p = [], cc = [];
+      for (const i of BOX_E) { p.push(hl.pos[0] + (i & 1 ? h[0] : -h[0]), hl.pos[1] + (i & 2 ? h[1] : -h[1]), hl.pos[2] + (i & 4 ? h[2] : -h[2])); cc.push(c.r, c.g, c.b); }
+      const l = new THREE.LineSegments(geo(p, cc), new THREE.LineBasicMaterial({ vertexColors:true, depthWrite:false, transparent:true, fog:false })); l.renderOrder = 6; gHeldCls.add(l);
+    }
   }
   classLegend();
 }
@@ -1676,12 +1710,12 @@ function updateLabels() {
     };
     for (const id of new Set([selected, hoverId])) {   // hovered / selected object: one pill with the state dot
       const o = id != null && objs.get(id); if (!o) continue;
-      put("h" + o.id, `${o.name} · ${o.state}`, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + 0.08], "obj hot");
+      put("h" + o.id, `${o.name} · ${o.state}`, heldPos(o, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + 0.08]), "obj hot");
       const e = labelEls.get("h" + o.id); if (e) e.style.setProperty("--c", "#" + new THREE.Color(STATE_COL[o.state] ?? 0xc83cc8).getHexString());
     }
     for (const h of find.hits) {   // search matches: name and score
       const o = objs.get(h.id); if (!o || o.id === selected || o.id === hoverId) continue;
-      put("f" + o.id, `${o.name} · ${Math.round(h.score * 100)}%`, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + 0.08], "obj find");
+      put("f" + o.id, `${o.name} · ${Math.round(h.score * 100)}%`, heldPos(o, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + 0.08]), "obj find");
       const e = labelEls.get("f" + o.id); if (e) e.style.setProperty("--c", "#4ade80");
     }
     const gObj = opt("g_on") && opt("g_objs");   // scene-graph object pills (photo · #id · name) take the place of the plain name labels
@@ -1715,7 +1749,7 @@ function updateLabels() {
       for (let i = 0, more = true; more && olist.length < nMax; i++) { more = false; for (const l of by.values()) if (i < l.length && olist.length < nMax) { olist.push(l[i]); more = true; } }
     }
     if (opt("c_olabels") && !gObj) for (const o of olist) {
-      put("o" + o.id, nMax > 0 ? o.name : `${o.name}#${o.id}`, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + 0.1], "obj", true);
+      put("o" + o.id, nMax > 0 ? o.name : `${o.name}#${o.id}`, heldPos(o, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + 0.1]), "obj", true);
       const e = labelEls.get("o" + o.id); if (e) e.style.setProperty("--c", "#" + new THREE.Color(o.state === "gone" ? 0x6b7280 : opt("c_cls") ? classCol(o.name) : STATE_COL[o.state] ?? 0xc83cc8).getHexString());
     }
   }
@@ -2277,7 +2311,7 @@ function onFilePose(j) {
   if (j.wall) poseWall = j.wall;   // ?metrics=1: 손카메라 위치 → 화면 시간(같은 보드 시계)
   if (j.wall && j.t > 1e9) poseCam = (j.ts || j.t) * 1000;   // ?metrics=1: 센서 시각 → 화면(장면 위치는 카메라가 찍은 시각, 장면 사이 위치는 IMU 표본을 읽은 시각, 같은 보드 시계)
   if (j.cam && j.cam.pos && j.cam.pos[2] > camTop) { camTop = j.cam.pos[2]; invalidate(); }
-  if (!latestPose || j.t > latestPose.t || j.t < latestPose.t - 5) { latestPose = j; hhLost = j.ok === false ? (j.held ? "held" : "lost") : ""; view.cam = j.cam; view.pose = j.pose; if (j.arm) placeArm(j.arm); drawRobot(); invalidate(); }
+  if (!latestPose || j.t > latestPose.t || j.t < latestPose.t - 5) { latestPose = j; hhLost = j.ok === false ? (j.held ? "held" : "lost") : ""; view.cam = j.cam; view.pose = j.pose; if (j.arm) placeArm(j.arm); onGrasp(j.grasp); drawRobot(); invalidate(); }
 }
 function startFileEvents() {
   let up = false;

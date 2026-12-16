@@ -1,0 +1,185 @@
+//! 쥔 물체: 집게가 물체를 쥐고 있으면 그 물체 번호와 쥔 자리(물체 틀 → 카메라)를 장면 머리에 싣고(`slam::stream::Grasp`),
+//! 그 물체 화소를 보내는 깊이에서 지운다(집게 화소처럼): 들린 물체가 점 지도에 책상에서 집게까지 세로 기둥으로 남지 않게.
+//!
+//! 물체 틀: 원점 = 놓여 있던 물체 중심, 축 = 놓여 있던 때의 세계 축. 받는 쪽(ondevice)은 기억한 물체 점(놓인 자리, 세계)을
+//! 카메라 자세 × 쥔 자리 × (쥔 순간의 그 값)⁻¹ 로 옮겨 그린다.
+//! - 시뮬: 물리가 낸 물체 자세(놓인 자리 → 지금 자리 변환)와 두 턱 패드가 물체에 닿았나(쥠).
+//! - 실물 팔: 물체 자세를 모르니 집게가 닫히다 물체에 막혀 멈춘 순간 쥔 자리를 고정한다(물체 중심 = 그때 집게 끝, 축 = 세계 축).
+//!   그 뒤 물체 자세 = 카메라 FK × 쥔 자리. 집게가 더 닫히면(놓침) · 다시 열리면(놓음) 쥠 끝.
+use kin::{M3, Pose, V3};
+use slam::stream::{GRASP_ANY, Grasp};
+
+/// 지울 상자 여유(m): 물체 상자보다 이만큼 넓게(깊이 모델의 물체 가장자리 번짐 · 물리 접촉 파고듦)
+const CLEAR_MARGIN: f64 = 0.01;
+/// 실물 팔: 물체 크기를 모르니 집게 끝 둘레 이 상자(반 크기, m)를 쥔 물체로 본다
+const REAL_HALF: V3 = [0.04, 0.04, 0.05];
+/// 집게 관절이 다 닫힌 각(rad, MJCF 범위 아래 끝)
+const GRIP_CLOSED: f64 = -0.1745;
+/// 실물 쥠 판정: 닫힌 각보다 이만큼 넘게 벌어진 채 멈추면 물체에 막힌 것
+const REAL_BLOCKED: f64 = 0.10;
+/// 쥐기 전 닫는 움직임: 최근 REAL_WINDOW_S 초 안에 이만큼 넘게 닫혔어야 함
+const REAL_CLOSING: f64 = 0.2;
+const REAL_WINDOW_S: f64 = 1.5;
+/// 멈춤: 장면 사이 각 변화가 이보다 작음
+const REAL_STILL: f64 = 0.01;
+/// 쥔 뒤: 쥔 각보다 이만큼 더 닫히면 놓침, 이만큼 더 열리면 놓음
+const REAL_DROP: f64 = 0.08;
+const REAL_OPEN: f64 = 0.15;
+
+/// kin 카메라 자세(MuJoCo 틀: x 오른쪽, y 위, z 뒤) → OpenCV 틀(x 오른쪽, y 아래, z 앞) 회전
+pub fn cv_rot(c: &Pose) -> M3 {
+    let r = &c.r;
+    [[r[0][0], -r[0][1], -r[0][2]], [r[1][0], -r[1][1], -r[1][2]], [r[2][0], -r[2][1], -r[2][2]]]
+}
+
+/// 세계 자세(r, p)인 물체 틀 → 카메라(OpenCV) 틀: Rcᵀ R, Rcᵀ (p − pc)
+fn in_camera(cam: &Pose, r: &M3, p: V3) -> Grasp {
+    let rc = cv_rot(cam);
+    let rr = kin::mm(&transpose(&rc), r);
+    let t = kin::mtv(&rc, kin::sub(p, cam.p));
+    Grasp { id: 0, t: [rr[0][0], rr[0][1], rr[0][2], t[0], rr[1][0], rr[1][1], rr[1][2], t[1], rr[2][0], rr[2][1], rr[2][2], t[2]].map(|v| v as f32) }
+}
+
+fn transpose(m: &M3) -> M3 {
+    std::array::from_fn(|i| std::array::from_fn(|j| m[j][i]))
+}
+
+/// 시뮬 물체 틀의 세계 자세: 놓인 중심 c 를 물리 변환 d(놓인 자리 → 지금, R 9 + t 3, None = 그대로)로 옮긴 것
+pub fn sim_pose(c: V3, d: Option<&[f64; 12]>) -> (M3, V3) {
+    match d {
+        Some(d) => {
+            let r: M3 = [[d[0], d[1], d[2]], [d[3], d[4], d[5]], [d[6], d[7], d[8]]];
+            (r, kin::add(kin::mv(&r, c), [d[9], d[10], d[11]]))
+        }
+        None => ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], c),
+    }
+}
+
+/// 쥔 물체 하나: 머리에 실을 값과 깊이에서 지울 상자(물체 틀, 반 크기 m)
+pub struct Held {
+    pub grasp: Grasp,
+    pub half: V3,
+}
+
+impl Held {
+    /// 시뮬: 물체 id 의 놓인 중심 c 와 물리 변환 d(놓인 자리 → 지금, R 9 + t 3)
+    pub fn sim(id: usize, cam: &Pose, c: V3, extent: V3, d: Option<&[f64; 12]>) -> Held {
+        let (r, p) = sim_pose(c, d);
+        let mut g = in_camera(cam, &r, p);
+        g.id = id as u32;
+        Held { grasp: g, half: extent.map(|e| e / 2.0) }
+    }
+
+    /// 깊이(mm, OpenCV 카메라 z)에서 쥔 물체 상자(+ CLEAR_MARGIN) 안 화소를 0 으로. 지운 화소 수
+    pub fn clear(&self, intr: &kin::Intr, depth: &mut [u16]) -> usize {
+        let t = self.grasp.t.map(|v| v as f64);
+        // 카메라 점 pc → 물체 틀: Rᵀ (pc − t)
+        let (r, o) = ([[t[0], t[1], t[2]], [t[4], t[5], t[6]], [t[8], t[9], t[10]]], [t[3], t[7], t[11]]);
+        let h = self.half.map(|x| x + CLEAR_MARGIN);
+        // kin::Intr 는 화소 중심이 u + 0.5
+        let (fx, fy, cx, cy) = (intr.f, intr.fy, intr.cx - 0.5, intr.cy - 0.5);
+        let w = intr.w;
+        let mut n = 0;
+        for (i, d) in depth.iter_mut().enumerate() {
+            if *d == 0 {
+                continue;
+            }
+            let z = *d as f64 * 1e-3;
+            let pc = [(((i % w) as f64) - cx) / fx * z, (((i / w) as f64) - cy) / fy * z, z];
+            let q = kin::mtv(&r, kin::sub(pc, o));
+            if (0..3).all(|k| q[k].abs() <= h[k]) {
+                *d = 0;
+                n += 1;
+            }
+        }
+        n
+    }
+}
+
+/// 실물 팔 쥠 판정(집게 관절각만으로). 쥔 동안 쥔 자리(물체 틀 → 집게 몸체 = 카메라)는 고정
+#[derive(Default)]
+pub struct RealTracker {
+    /// 최근 집게 각(시각, rad)
+    hist: std::collections::VecDeque<(f64, f64)>,
+    /// 쥔 자리(물체 → 카메라)와 쥔 때 집게 각
+    held: Option<(Grasp, f64)>,
+}
+
+impl RealTracker {
+    /// 장면 하나: 시각 t, 관절값 q(rad), 그때 카메라 · 집게 끝 자세. 쥐고 있으면 쥔 물체
+    pub fn update(&mut self, t: f64, q: &[f64; 6], cam: &Pose, tcp: &Pose) -> Option<Held> {
+        let g = q[5];
+        let prev = self.hist.back().map(|x| x.1);
+        self.hist.push_back((t, g));
+        while self.hist.front().is_some_and(|x| t - x.0 > REAL_WINDOW_S) {
+            self.hist.pop_front();
+        }
+        match self.held {
+            Some((_, g0)) if g < g0 - REAL_DROP || g > g0 + REAL_OPEN => self.held = None,
+            Some(_) => {}
+            None => {
+                let top = self.hist.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
+                let still = prev.is_some_and(|p| (g - p).abs() < REAL_STILL);
+                if still && top - g > REAL_CLOSING && g > GRIP_CLOSED + REAL_BLOCKED {
+                    // 물체 틀: 원점 = 지금 집게 끝, 축 = 세계 축
+                    let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+                    let mut gr = in_camera(cam, &i3, tcp.p);
+                    gr.id = GRASP_ANY;
+                    self.held = Some((gr, g));
+                }
+            }
+        }
+        self.held.map(|(grasp, _)| Held { grasp, half: REAL_HALF })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cam() -> Pose {
+        // 세계 (0.1, 0, 0.3) 에서 아래(−z)를 보는 카메라: MuJoCo 틀 z 축(뒤) = 세계 +z
+        Pose { r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], p: [0.1, 0.0, 0.3] }
+    }
+
+    #[test]
+    fn sim_grasp_and_clear() {
+        // 놓인 중심 (0.1, 0, 0.02), 들려서 z + 0.05
+        let d = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.05];
+        let h = Held::sim(3, &cam(), [0.1, 0.0, 0.02], [0.04, 0.04, 0.04], Some(&d));
+        assert_eq!(h.grasp.id, 3);
+        // 카메라 앞 0.23 m(OpenCV z)
+        assert!((h.grasp.t[11] - 0.23).abs() < 1e-6 && h.grasp.t[3].abs() < 1e-6);
+        let intr = kin::Intr::new(64, 48, 60.0);
+        // 가운데 화소: 물체 윗면(0.21 m) → 지움, 책상(0.315 m) → 둠
+        let mut dep = vec![210u16; 64 * 48];
+        dep[0] = 315;
+        let mut far = vec![315u16; 64 * 48];
+        assert!(h.clear(&intr, &mut dep) > 0);
+        assert_eq!(dep[24 * 64 + 32], 0);
+        assert_eq!(h.clear(&intr, &mut far), 0);
+    }
+
+    #[test]
+    fn real_tracker_holds_and_releases() {
+        let (c, tcp) = (cam(), Pose { r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], p: [0.1, 0.0, 0.05] });
+        let mut tr = RealTracker::default();
+        let q = |g: f64| [0.0, 0.0, 0.0, 0.0, 0.0, g];
+        // 열림 → 닫힘(물체에 막혀 0.3 rad 에서 멈춤) → 쥠
+        let mut got = vec![];
+        for (k, g) in [1.0, 0.8, 0.5, 0.3, 0.3, 0.3].iter().enumerate() {
+            got.push(tr.update(k as f64 * 0.1, &q(*g), &c, &tcp).is_some());
+        }
+        assert_eq!(got, [false, false, false, false, true, true]);
+        let h = tr.update(0.6, &q(0.3), &c, &tcp).unwrap();
+        assert_eq!(h.grasp.id, GRASP_ANY);
+        assert!((h.grasp.t[11] - 0.25).abs() < 1e-6);
+        // 다시 열면 놓음
+        assert!(tr.update(0.7, &q(0.6), &c, &tcp).is_none());
+        // 빈손으로 끝까지 닫음 → 쥐지 않음
+        let mut tr = RealTracker::default();
+        for (k, g) in [1.0, 0.5, -0.17, -0.17, -0.17].iter().enumerate() {
+            assert!(tr.update(k as f64 * 0.1, &q(*g), &c, &tcp).is_none());
+        }
+    }
+}

@@ -473,6 +473,7 @@ struct Frame {
     graph: Vec<stream::Node>, // 스트림: 이 장면 앞에 온 그래프 블록 노드
     t_in: Option<Instant>,    // 스트림: 루프가 받은 때
     t_ready: Option<Instant>, // 스트림: 분할 단계를 마친 때
+    grasp: Option<slam::stream::Grasp>, // 스트림(팔 입력): 집게가 쥔 물체(물체 틀 → 카메라)
 }
 
 /// 스트림 분할 단계별 걸린 시간 합(초)과 분할 횟수, 분할한 구간의 벽시계 길이(초).
@@ -518,7 +519,7 @@ fn seg_stage_post(mut j: SegJob, conf: f32, s: &mut SegStages) -> (Frame, (seg::
     });
     let mut sf = j.sf;
     let f = Frame { t: sf.t, p: sf.p, r: sf.r, rgb: std::mem::take(&mut sf.rgb), w, h, depth: j.depth, dets, load: j.load, seg: j.t_front + j.t[1] + j.t[2], lost, held, held_live, gravity, no_map, anchor: sf.anchor, graph: j.graph,
-        t_in: Some(j.t_in), t_ready: Some(Instant::now()) };
+        t_in: Some(j.t_in), t_ready: Some(Instant::now()), grasp: sf.grasp };
     (f, j.bufs)
 }
 
@@ -858,7 +859,7 @@ impl Driver {
         }
         if !self.graph.is_empty() {
             let graph = std::mem::take(&mut self.graph);
-            body(Some(Frame { t: 0.0, p: [0.0; 3], r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], rgb: vec![], w: 0, h: 0, depth: Depth::default(), dets: None, load: 0.0, seg: 0.0, lost: true, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph, t_in: None, t_ready: None }));
+            body(Some(Frame { t: 0.0, p: [0.0; 3], r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], rgb: vec![], w: 0, h: 0, depth: Depth::default(), dets: None, load: 0.0, seg: 0.0, lost: true, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph, t_in: None, t_ready: None, grasp: None }));
         }
         let (n, n_corr, n_seg) = (self.n, self.n_corr, self.n_seg);
         common::info!("스트림 끝: 장면 {n} 개 받음, 지도 보정 바뀜 {n_corr} 번, 분할 {n_seg} 번");
@@ -1126,7 +1127,7 @@ impl Driver {
             let c1 = Instant::now();
             let dets = Some(self.seg.run(&rgb, w, h, a.conf));
             let c2 = Instant::now();
-            body(Some(Frame { t, p, r, rgb, w, h, depth: Depth::M(kin), dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None }));
+            body(Some(Frame { t, p, r, rgb, w, h, depth: Depth::M(kin), dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, grasp: None }));
         }
     }
 }
@@ -1308,9 +1309,11 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut rb_job: Option<Pending<Rebuilt>> = None;
     let mut rb_cache: Option<std::sync::Arc<RbCache>> = None; // 지난 다시 쌓기의 중간 상태
     let mut lat: Vec<[f32; 4]> = vec![]; // 장면 지연(ms): 받음→분할 끝, 분할 끝→본 스레드가 받음, 본 스레드 처리, 받음→본 스레드 끝
+    let mut carry: Option<Carry> = None; // 집게가 쥔 물체(팔 입력)
+    *HELD_VIEW.lock().unwrap() = None;
     // 장면 하나를 지도 · 물체 기억에(None = 장면 없이 뒤처리만: 뷰 판 밀어 넣기)
     let mut body = |f: Option<Frame>| {
-            let Some(Frame { t, mut p, mut r, rgb, w, h, depth, dets, load, seg: seg_s, lost, held, held_live, gravity, no_map, anchor, graph, t_in, t_ready }) = f else {
+            let Some(Frame { t, mut p, mut r, rgb, w, h, depth, dets, load, seg: seg_s, lost, held, held_live, gravity, no_map, anchor, graph, t_in, t_ready, grasp }) = f else {
                 view.tick();
                 return;
             };
@@ -1352,6 +1355,18 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 let i1 = Instant::now();
                 rb_cache = Some(rb.cache.clone());
                 install(a, seq.k, rb, &kfs, &stream_fix, z0.unwrap_or(0.0), &mut grid, pw.as_mut(), &mut mem, &mut traj, &mut map_traj);
+                // 다시 쌓은 기억에서는 쥔 물체가 쥐기 전 자리에 있다: 쥔 순간 자세로 다시 쥐고 지금 자세로 옮김
+                if let Some(c) = carry.as_mut() {
+                    match grab_match(&mem, &c.o0.1) {
+                        Some(id) => {
+                            mem.hold(id, c.o0);
+                            mem.carry_to(id, c.now);
+                            c.id = id;
+                            *HELD_VIEW.lock().unwrap() = Some(id);
+                        }
+                        None => carry = None,
+                    }
+                }
                 view.traj_replaced();
                 let i2 = Instant::now();
                 (n_rebuild, last_merge) = (n_rebuild + 1, nkf);
@@ -1620,6 +1635,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             // 기운 채 넣은 장면은 고친 뒤에도 남아 바닥 아래로 비탈을 만든다
             let tilt_wait = !big_tilt.is_empty() && t - big_t < 1.0;
             let map_ok = leveled && !no_map && !looking_up && !tilt_wait;
+            hold_frame(&mut carry, grasp.as_ref(), &r, &pwc, floor_z, &mut mem, pw.as_mut(), &mut *depth, seq.k, w);
             let (c3, c4) = map_frame(a, seq.k, t, &r, &pwc, floor_z, &depth, &rgb, w, h, &dets, map_ok, &mut grid, &mut mem, &mut traj, &mut map_traj);
             clock.part[P::Vo as usize] += (c2 - c_vo).as_secs_f64();
             clock.part[P::Map as usize] += (c3 - c2).as_secs_f64();
@@ -2007,6 +2023,88 @@ fn rate_tick() -> (f64, f64) {
     (*rc, *rs)
 }
 
+/// 뷰어가 옮겨 그릴 쥔 물체(기억 id): 본 스레드가 쥘 때 정하고 놓을 때 비움, 받는 스레드(early_pose)가 장면마다 지금 자세와 함께 냄
+static HELD_VIEW: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
+/// 집게가 쥔 물체: 기억 id, 쥔 순간과 지금의 물체 틀 자세(세계)
+struct Carry {
+    id: u32,
+    o0: (M3, V3),
+    now: (M3, V3),
+}
+
+/// 쥔 자리에서 쥔 물체로 볼 기억 물체까지의 거리 상한(m, 물체 틀 원점 → 물체 상자)
+const GRAB_M: f64 = 0.05;
+/// 쥔 물체 둘레 여유(m): 점 지도에서 떼어 낼 상자 · 넣지 않을 화소
+const HOLD_MARGIN: f64 = 0.01;
+/// 떼어 낼 상자 아래 끝: 바닥(책상) 위 이만큼(책상 면 점은 남김)
+const HOLD_FLOOR_KEEP: f64 = 0.004;
+
+/// 물체 틀 → 세계: 카메라(OpenCV → 세계) × 쥔 자리(물체 틀 → 카메라)
+fn grasp_pose(r: &M3, p: &V3, g: &slam::stream::Grasp) -> (M3, V3) {
+    let t = g.t.map(|v| v as f64);
+    let gr: M3 = [[t[0], t[1], t[2]], [t[4], t[5], t[6]], [t[8], t[9], t[10]]];
+    (mm(r, &gr), add(p, &mv(r, &[t[3], t[7], t[11]])))
+}
+
+/// 쥔 자리 c 에서 가장 가까운 기억 물체(사라지지 않은 것, 상자까지 GRAB_M 안). 시뮬 머리의 물체 번호는 장면 차례라 기억 id 와 달라 자리로 짝짓는다
+fn grab_match(mem: &Memory, c: &V3) -> Option<u32> {
+    mem.objs
+        .iter()
+        .filter(|o| o.state != "gone" && o.n_obs > 2)
+        .map(|o| {
+            let d: f64 = (0..3).map(|k| ((c[k] - o.pos[k]).abs() - o.extent[k] / 2.0).max(0.0).powi(2)).sum::<f64>().sqrt();
+            (d, o.id)
+        })
+        .filter(|x| x.0 <= GRAB_M)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|x| x.1)
+}
+
+/// 쥔 물체 한 장면: 쥐기 시작(기억 물체와 짝짓고 held, 점 지도에서 그 자리 점을 떼어 냄) · 쥔 동안 물체를 집게와 함께 옮김 · 놓음(그 자리에 다시 놓인 물체로).
+/// 쥔 물체 상자 안 화소는 깊이에서 지워 지도 · 물체에 넣지 않는다. r, pwc: 이 장면 카메라 → 세계
+#[allow(clippy::too_many_arguments)]
+fn hold_frame(carry: &mut Option<Carry>, grasp: Option<&slam::stream::Grasp>, r: &M3, pwc: &V3, floor_z: f64, mem: &mut Memory, pw: Option<&mut PtsWorker>, depth: &mut Depth, k: [f64; 4], w: usize) {
+    match (grasp, carry.as_mut()) {
+        (Some(g), None) => {
+            let o0 = grasp_pose(r, pwc, g);
+            let Some(id) = grab_match(mem, &o0.1) else { return };
+            mem.hold(id, o0);
+            let o = &mem.objs[mem.objs.iter().position(|o| o.id == id).unwrap()];
+            let mut lo: V3 = std::array::from_fn(|i| o.pos[i] - o.extent[i] / 2.0 - HOLD_MARGIN);
+            let hi: V3 = std::array::from_fn(|i| o.pos[i] + o.extent[i] / 2.0 + HOLD_MARGIN);
+            lo[2] = lo[2].max(floor_z + HOLD_FLOOR_KEEP);
+            if let Some(pw) = pw {
+                pw.cut(lo, hi);
+            }
+            common::info!("쥠: 물체 O{id} {}(장면 물체 {}) 를 집게와 함께 옮김", o.name, g.id as i64);
+            *carry = Some(Carry { id, o0, now: o0 });
+            *HELD_VIEW.lock().unwrap() = Some(id);
+        }
+        (Some(g), Some(c)) => {
+            c.now = grasp_pose(r, pwc, g);
+            mem.carry_to(c.id, c.now);
+        }
+        (None, Some(c)) => {
+            mem.release(c.id);
+            common::info!("놓음: 물체 O{} 를 지금 자리에 다시 놓음", c.id);
+            *carry = None;
+            *HELD_VIEW.lock().unwrap() = None;
+        }
+        (None, None) => {}
+    }
+    let Some(c) = carry.as_ref() else { return };
+    let Some(o) = mem.objs.iter().find(|o| o.id == c.id) else { return };
+    let (lo, hi): (V3, V3) = (std::array::from_fn(|i| o.pos[i] - o.extent[i] / 2.0 - HOLD_MARGIN), std::array::from_fn(|i| o.pos[i] + o.extent[i] / 2.0 + HOLD_MARGIN));
+    let [fx, fy, cx, cy] = k;
+    depth.clear_where(|i, z| {
+        let z = z as f64;
+        let pc = [((i % w) as f64 - cx) / fx * z, ((i / w) as f64 - cy) / fy * z, z];
+        let q = add(&mv(r, &pc), pwc);
+        (0..3).all(|j| q[j] >= lo[j] && q[j] <= hi[j])
+    });
+}
+
 fn early_pose(pp: &Path, sf: &stream::StreamFrame) -> Option<(M3, [f64; 3])> {
     let (rc, rs) = rate_tick();
     let (fix, z0v) = (*POSE_FIX.lock().unwrap())?;
@@ -2027,6 +2125,13 @@ fn early_pose(pp: &Path, sf: &stream::StreamFrame) -> Option<(M3, [f64; 3])> {
     // 팔 카메라 입력(관절값이 실려 옴): 팔 받침 자세(받침 틀 = 받은 위치의 세계)와 관절값 — 뷰어가 팔 모델을 이 장면 자세로 그림
     if !sf.joints.is_empty() {
         j["arm"] = json!({"q": sf.joints, "R": fix, "pos": [0.0, 0.0, -z0v]});
+    }
+    // 쥔 물체: 기억의 물체 id 와 지금 물체 틀 자세(뷰어는 view.json 의 carry 자세로 쓴 점 · 상자를 지금 자세로 옮겨 그림)
+    if let (Some(g), Some(id)) = (&sf.grasp, *HELD_VIEW.lock().unwrap()) {
+        if let Some((r, p)) = rp {
+            let (orr, op) = grasp_pose(&r, &p, g);
+            j["grasp"] = json!({"id": id, "R": orr, "p": op});
+        }
     }
     out::write_direct(pp, out::json_bytes(&j));
     rp
@@ -2568,6 +2673,13 @@ impl PtsWorker {
             cm.end_batch();
         });
     }
+    /// 세계 상자 안 점을 지도에서 뺌(쥔 물체를 떼어 감)
+    fn cut(&mut self, lo: V3, hi: V3) {
+        self.lane.push(move |s: &mut PtsSt| {
+            let n = s.chunks.cut(&lo, &hi);
+            common::info!("점 지도: 쥔 물체 자리 점 {n} 개를 뗌");
+        });
+    }
     /// 밀린 장면 없음(실시간 점 노드 쓰기를 장면마다 해도 줄이 늘지 않을 때)
     fn idle(&self) -> bool {
         self.lane.pending() <= 1
@@ -2830,7 +2942,8 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         // 쓴 지 OBJ_PLY_GAP 이 지났을 때만 다시 쓴다(고운 칸은 금방 늘어 장면마다 통째로 다시 쓰고 뷰어도 장면마다 다시 받던 것). 그 사이 바뀐 것은 다음 기록 때 함께.
         let grown = {
             let o = &mem.objs[i];
-            o.dirty && (o.cells_saved == 0 || (o.cells.len() * 20 > o.cells_saved * 21 && (stamp - o.saved_t).abs() >= OBJ_PLY_GAP)) && left > 0
+            // 쥔 물체는 옮길 때마다(점이 집게를 따라 움직임)
+            o.dirty && (o.carry.is_some() || (o.cells_saved == 0 || (o.cells.len() * 20 > o.cells_saved * 21 && (stamp - o.saved_t).abs() >= OBJ_PLY_GAP)) && left > 0)
         };
         left -= grown as usize;
         let pts = if grown { Some(mem.refresh(i)) } else { None };
@@ -2879,6 +2992,10 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         }
         if let Some(id) = o.moved_to {
             e["moved_to"] = json!(id);
+        }
+        // 쥔 물체: 이 점 파일 · 자리를 쓴 때의 물체 틀 자세(뷰어가 pose.json 의 지금 자세와 견줘 옮겨 그림)
+        if let Some((r, p)) = o.carry {
+            e["carry"] = json!({"R": r, "p": p});
         }
         if o.crop.is_some() {
             e["rgbd"] = json!({"rgb": format!("{base}_rgb.jpg"), "mask": format!("{base}_mask.png"), "depth": format!("{base}_depth.png"), "v": o.crop_ver});

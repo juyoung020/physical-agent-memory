@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- A grasped object moves with the gripper in the memory and the viewer: state `held`, its points cut from the map and carried rigidly with the jaws, re-anchored where it is released (`pose.json` `grasp`, `view.json` `carry`, grasp block in the scene stream).
+- `--pick-at` / `plan pick --at`: grab a long object near one end (`arm/scenes/pick_end.txt`).
 - The arm in the middle of the desk: `path around` looks all the way round (the back with the arm folded over the base), `arm/scenes/center.txt` places 12 objects around it, and `plan pick` reaches objects behind the arm (`config: over`), checking the arm against its own base.
 - The viewer draws the SO-101 arm again, moving with each frame's joint angles (toggle "Robot").
 - `pam-arm plan pick` tries every grasp variant in physics within about a second and returns the winner's 50 Hz joint trajectory for replay on the real arm (`physics` field).
