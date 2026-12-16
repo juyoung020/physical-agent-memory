@@ -74,6 +74,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- Physics GPU batch does its float math in single precision throughout (literals such as `0.5` and `1.0 /` no longer promote expressions to double): about 2 % faster, CPU path unchanged.
 - Physics GPU batch runs about 2× faster from 16 worlds up (8192 worlds: 10.3 M steps/s instead of 4.4 M; 2048: 4.7 M instead of 2.2 M), same results bit for bit.
 - Physics GPU batch needs 34 % less memory per world (177 KB instead of 268 KB with the default 64 contacts).
 - Depth per photo runs as one CUDA graph (MoGe-2, desk-plane fit and stereo on the GPU): about 19 ms instead of 27 ms, same accuracy.

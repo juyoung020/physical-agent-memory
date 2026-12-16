@@ -209,23 +209,23 @@ PP_HD void constraint_update_impl(int ne, int nf, int nefc, const real* D, const
   if (nefc == 0) { if (cost) *cost = 0; return; }
   for (int i = 0; i < nefc; i++) force[i] = -D[i] * jar[i];
   for (int i = 0; i < nefc;) {
-    if (i < ne) { if (want) s += 0.5 * D[i] * jar[i] * jar[i]; state[i] = ST_QUADRATIC; i++; continue; }
+    if (i < ne) { if (want) s += real(0.5) * D[i] * jar[i] * jar[i]; state[i] = ST_QUADRATIC; i++; continue; }
     if (i < ne + nf) {
       if (jar[i] <= -R[i] * floss[i]) {
-        if (want) s += -0.5 * R[i] * floss[i] * floss[i] - floss[i] * jar[i];
+        if (want) s += real(-0.5) * R[i] * floss[i] * floss[i] - floss[i] * jar[i];
         force[i] = floss[i]; state[i] = ST_LINEARNEG;
       } else if (jar[i] >= R[i] * floss[i]) {
-        if (want) s += -0.5 * R[i] * floss[i] * floss[i] + floss[i] * jar[i];
+        if (want) s += real(-0.5) * R[i] * floss[i] * floss[i] + floss[i] * jar[i];
         force[i] = -floss[i]; state[i] = ST_LINEARPOS;
       } else {
-        if (want) s += 0.5 * D[i] * jar[i] * jar[i];
+        if (want) s += real(0.5) * D[i] * jar[i] * jar[i];
         state[i] = ST_QUADRATIC;
       }
       i++; continue;
     }
     if (typ[i] != CNSTR_CONTACT_ELLIPTIC) {
       if (jar[i] >= 0) { force[i] = 0; state[i] = ST_SATISFIED; }
-      else { if (want) s += 0.5 * D[i] * jar[i] * jar[i]; state[i] = ST_QUADRATIC; }
+      else { if (want) s += real(0.5) * D[i] * jar[i] * jar[i]; state[i] = ST_QUADRATIC; }
       i++; continue;
     }
     int cid = id[i];
@@ -241,11 +241,11 @@ PP_HD void constraint_update_impl(int ne, int nf, int nefc, const real* D, const
       for (int j = 0; j < dim; j++) force[i + j] = 0;
       state[i] = ST_SATISFIED;
     } else if (mu * n + t <= 0 || (t <= 0 && n < 0)) {
-      if (want) for (int j = 0; j < dim; j++) s += 0.5 * D[i + j] * jar[i + j] * jar[i + j];
+      if (want) for (int j = 0; j < dim; j++) s += real(0.5) * D[i + j] * jar[i + j] * jar[i + j];
       state[i] = ST_QUADRATIC;
     } else {
       real dm = D[i] / (mu * mu * (1 + mu * mu)), nmt = n - mu * t;
-      if (want) s += 0.5 * dm * nmt * nmt;
+      if (want) s += real(0.5) * dm * nmt * nmt;
       real uh[5];
       for (int j = 1; j < dim; j++) uh[j - 1] = u[j] / t;
       force[i] = -dm * nmt * mu;
@@ -299,7 +299,7 @@ struct Primal {
     nactive = ncone = 0;
     for (int i = 0; i < nefc; i++) { nactive += state[i] != ST_SATISFIED; ncone += state[i] == ST_CONE; }
     real g = 0;
-    for (int i = 0; i < nv; i++) g += 0.5 * (Ma[i] - qfrc_smooth[i]) * (qacc[i] - qacc_smooth[i]);
+    for (int i = 0; i < nv; i++) g += real(0.5) * (Ma[i] - qfrc_smooth[i]) * (qacc[i] - qacc_smooth[i]);
     quad_gauss[0] = g;
     cost += g;
   }
@@ -370,7 +370,7 @@ struct Primal {
   PP_HD void prepare() {
     const real* v = search;
     quad_gauss[1] = dotn(v, Ma, nv) - dotn(qfrc_smooth, v, nv);
-    quad_gauss[2] = 0.5 * dotn(v, Mv, nv);
+    quad_gauss[2] = real(0.5) * dotn(v, Mv, nv);
     for (int i = 0; i < nefc;) {
       const real *dd = D + i, *jvv = jv + i, *ja = jaref + i;
       real* q = quad + 3 * i;
@@ -397,20 +397,20 @@ struct Primal {
         q[6] = dd[0] / ((mu * mu) * (1 + (mu * mu)));
         step = dim;
       }
-      q[0] *= 0.5;
-      q[2] *= 0.5;
+      q[0] *= real(0.5);
+      q[2] *= real(0.5);
       i += step;
     }
   }
   static PP_HD real fcost(real x, real f, real rf, real d) {
-    if (-rf < x && x < rf) return 0.5 * d * x * x;
-    if (x <= -rf) return f * (-0.5 * rf - x);
-    return f * (-0.5 * rf + x);
+    if (-rf < x && x < rf) return real(0.5) * d * x * x;
+    if (x <= -rf) return f * (real(-0.5) * rf - x);
+    return f * (real(-0.5) * rf + x);
   }
   static PP_HD real fcostdif(real st, real x, real f, real rf, real d) {
     int ss = (-rf < st && st < rf) ? 0 : (st <= -rf ? -1 : 1);
     int sx = (-rf < x && x < rf) ? 0 : (x <= -rf ? -1 : 1);
-    if (ss == 0 && sx == 0) return 0.5 * d * (x - st) * (x + st);
+    if (ss == 0 && sx == 0) return real(0.5) * d * (x - st) * (x + st);
     if (ss == -1 && sx == -1) return f * (st - x);
     if (ss == 1 && sx == 1) return f * (x - st);
     return fcost(x, f, rf, d) - fcost(st, f, rf, d);
@@ -428,13 +428,13 @@ struct Primal {
     if (z0 == 2 && za == 2) return alpha * alpha * q[2] + alpha * q[1];
     if (z0 == 3 && za == 3) {
       real td = tsd / (t + t0), rd = alpha * v0 - mu * td, r0 = u0 - mu * t0;
-      return 0.5 * dm * rd * (2 * r0 + rd);
+      return real(0.5) * dm * rd * (2 * r0 + rd);
     }
-    if (z0 == 3 && za == 2) { real dq = alpha * (alpha * q[2] + q[1]), b0 = mu * u0 + t0; return dq + 0.5 * dm * b0 * b0; }
-    if (z0 == 2 && za == 3) { real dq = alpha * (alpha * q[2] + q[1]), b = mu * n + t; return dq - 0.5 * dm * b * b; }
+    if (z0 == 3 && za == 2) { real dq = alpha * (alpha * q[2] + q[1]), b0 = mu * u0 + t0; return dq + real(0.5) * dm * b0 * b0; }
+    if (z0 == 2 && za == 3) { real dq = alpha * (alpha * q[2] + q[1]), b = mu * n + t; return dq - real(0.5) * dm * b * b; }
     if (z0 == 1 && za == 2) return alpha * alpha * q[2] + alpha * q[1] + q[0];
-    if (z0 == 1 && za == 3) { real r = n - mu * t; return 0.5 * dm * r * r; }
-    if (z0 == 3 && za == 1) { real r0 = u0 - mu * t0; return -0.5 * dm * r0 * r0; }
+    if (z0 == 1 && za == 3) { real r = n - mu * t; return real(0.5) * dm * r * r; }
+    if (z0 == 3 && za == 1) { real r0 = u0 - mu * t0; return real(-0.5) * dm * r0 * r0; }
     if (z0 == 2 && za == 1) return -q[0];
     return 0;
   }
@@ -530,7 +530,7 @@ struct Primal {
     Pnt p1next{p1.alpha - p1.deriv[0] / p1.deriv[1], 0, {0, 0}};
     eval(p1next);
     while (lsiter < lsmax) {
-      Pnt pmid{0.5 * (p1.alpha + p2.alpha), 0, {0, 0}};
+      Pnt pmid{real(0.5) * (p1.alpha + p2.alpha), 0, {0, 0}};
       eval(pmid);
       Pnt cand[3] = {p1next, p2next, pmid};
       real best = 0;
@@ -626,14 +626,14 @@ PP_HD int sol_newton(const GModel& m, W& d, int island, int maxiter) {
     c.scale = 1 / mmax(kMinVal, trace);
     real scale = c.scale;
     c.update_mgrad(false);
-    bool flg_gap = mmax(0.5 * scale * dotn(c.grad, c.Mgrad, nv), 0) < tol;
+    bool flg_gap = mmax(real(0.5) * scale * dotn(c.grad, c.Mgrad, nv), 0) < tol;
     bool flg_grad = scale * normn(c.grad, nv) < tol;
     bool done = flg_gap && flg_grad;
     if (!done) {
       c.make_hessian();
       c.factorize_hessian(false);
       c.update_mgrad(true);
-      done = flg_grad && mmax(0.5 * scale * dotn(c.grad, c.Mgrad, nv), 0) < tol;
+      done = flg_grad && mmax(real(0.5) * scale * dotn(c.grad, c.Mgrad, nv), 0) < tol;
     }
     if (!done) for (int i = 0; i < nv; i++) c.search[i] = c.Mgrad[i] * -1;
     while (!done && iter < maxiter) {
@@ -649,7 +649,7 @@ PP_HD int sol_newton(const GModel& m, W& d, int island, int maxiter) {
       c.update_grad();
       c.update_mgrad(true);
       real improvement = scale * impr, gradient = scale * normn(c.grad, nv);
-      real decrement = mmax(0.5 * scale * dotn(c.grad, c.Mgrad, nv), 0);
+      real decrement = mmax(real(0.5) * scale * dotn(c.grad, c.Mgrad, nv), 0);
       iter++;
       if ((improvement > 0 && improvement < tol) || gradient < tol || decrement < tol) break;
       for (int i = 0; i < nv; i++) c.search[i] = c.Mgrad[i] * -1;
@@ -690,7 +690,7 @@ PP_HD void fwd_constraint(const GModel& m, W& d) {
     real cws = constraint_update_all(m, d, jar);
     for (int i = 0; i < nv; i++) da[i] = d.qacc_warmstart[i] - d.qacc_smooth[i];
     mulsymvecsparse(Mda, d.M, da, nv, m.M_rownnz, m.M_rowadr, m.M_colind);
-    cws += 0.5 * dotn(da, Mda, nv);
+    cws += real(0.5) * dotn(da, Mda, nv);
     real csm = constraint_update_all(m, d, d.efc_b);
     if (cws > csm) for (int i = 0; i < nv; i++) d.qacc[i] = d.qacc_smooth[i];
     if (d.cnt[C_NISLAND] > 0)

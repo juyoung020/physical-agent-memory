@@ -104,8 +104,8 @@ PP_HD void diag_approx(const GModel& m, W& d) {
       real tran = 0, rot = 0;
       for (int s = 0; s < 2; s++) {
         int b = m.geom_bodyid[con.geom[s]];
-        tran += m.body_invweight0[2 * b] * 1.0;
-        rot += m.body_invweight0[2 * b + 1] * 1.0;
+        tran += m.body_invweight0[2 * b] * real(1);
+        rot += m.body_invweight0[2 * b + 1] * real(1);
       }
       if (t == CNSTR_CONTACT_FRICTIONLESS) d.efc_diagA[i] = tran;
       else if (t == CNSTR_CONTACT_ELLIPTIC) {
@@ -151,7 +151,7 @@ PP_HD void getsolparam(const GModel& m, const W& d, int i, real* sr, real* srf, 
 PP_HD real ppower(real a, real b) { return b == 1 ? a : (b == 2 ? a * a : pow(a, b)); }
 
 PP_HD void getimpedance(const real* si, real pos, real margin, real* imp, real* impP) {
-  if (si[0] == si[1] || si[2] <= kMinVal) { *imp = 0.5 * (si[0] + si[1]); *impP = 0; return; }
+  if (si[0] == si[1] || si[2] <= kMinVal) { *imp = real(0.5) * (si[0] + si[1]); *impP = 0; return; }
   real x = (pos - margin) / si[2], sgn = 1;
   if (x < 0) { x = -x; sgn = -1; }
   if (x >= 1 || x <= 0) { *imp = x >= 1 ? si[1] : si[0]; *impP = 0; return; }
@@ -258,7 +258,7 @@ PP_HD void reference_constraint(const GModel& m, W& d) {
   for (int i = 0; i < n; i++) d.efc_vel[i] = dotn(d.efc_J + i * nv, d.qvel, nv);
   for (int i = 0; i < n; i++) {
     const real* k = d.efc_KBIP + 4 * i;
-    d.efc_aref[i] = -k[1] * d.efc_vel[i] - k[0] * k[2] * (d.efc_pos[i] - d.efc_margin[i] + 0.0 * d.efc_vel[i]);
+    d.efc_aref[i] = -k[1] * d.efc_vel[i] - k[0] * k[2] * (d.efc_pos[i] - d.efc_margin[i] + real(0) * d.efc_vel[i]);
   }
 }
 
