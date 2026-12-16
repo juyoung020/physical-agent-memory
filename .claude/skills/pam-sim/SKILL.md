@@ -17,6 +17,8 @@ Build once: `cargo build --release -p pam-arm -p ondevice` (binaries in `target/
 
 Each object: `name`, `center_mm`, `size_mm` (long / short / height), `long_axis_deg`, `dist_from_base_mm`, `graspable_width`. `gripper_max_open_mm` is measured from the jaw meshes.
 
+Scenes: `desk`, `ring`, `mix1`, `mix2` (objects in front of the arm), `pick`, and `center` (arm in the middle, objects all around; its `around` sweep also looks behind the arm).
+
 To get a memory for a scene: `pam-arm scan arm/scenes/<scene>.txt --name <n> --exit` (about 2.5 min; writes `data/memory/<n>_model` and `<n>_gt` and prints depth, map and object scores). Without `--exit` the two viewers stay up on 8092 (model depth) and 8093 (true depth).
 
 ## 2. Plan a pick
@@ -27,7 +29,7 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene arm/scenes/<scene>.txt]
 
 - From a memory, add `--scene` so the path is also checked against the true objects (what the memory missed).
 - `status`: `ok` · `physics_fail` (no physics candidate held and lifted it) · `collision` (best path still touches something; see `collisions`) · `unreachable` · `too_wide` · `not_found`.
-- `grasp`: tilt from vertical (0° first, then 15–60° outwards), approach vector, gripper open / close angles, opening.
+- `grasp`: `config` (`front` = reach out towards the object, `over` = arm folded back over the base for objects behind it, about 0.20–0.30 m from the base), tilt from vertical (0° first, then 15–60° outwards; chosen by the IK for `over`), approach vector, gripper open / close angles, opening.
 - `waypoints`: `start → rise → pre → open → grasp → close → lift`, joint angles in rad (6 values, last = gripper) and the gripper point in mm.
 - `tried`: every tilt and approach distance with its failure or collision count.
 - `physics` (with a sim scene): every grasp variant (tilt × azimuth × grasp depth × squeeze × approach distance) run in physics in about 0.4–0.7 s; `chosen`, its `result` (`held`, `lift_mm`, `disturbed_max_mm`, `arm_contacts`) and `trajectory` (50 Hz joint targets incl. gripper, replayable 1:1 on the real arm).

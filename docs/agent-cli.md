@@ -37,37 +37,43 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <
 ```
 
 1. **Grasp height.** 25 mm below the object's top, or half its height when it is lower, and at least 8 mm above the desk.
-2. **Approach.** Straight down first. If the IK has no solution, the gripper tip is tilted outwards, away from the base, by 15, 30, 45 and 60°.
-3. **Grasp pose.** For each tilt:
+2. **Arm configuration** (`grasp.config`). The shoulder pan turns ±110°, about a vertical axis 39 mm in front of the base origin, and positive pan turns the arm to the right. Two configurations cover every bearing:
+   - `front`: the pan points the arm at the object and the arm reaches forward. Used when the object's bearing from the pan axis is within ±110°.
+   - `over`: the pan points the arm away from the object, and shoulder lift and elbow fold back over the base, so the gripper reaches down behind it. Used when the bearing from the pan axis, turned by 180°, is within ±110°.
+
+   `front` is tried first, then `over`.
+3. **Approach.** For `front`: straight down first. If the IK has no solution, the gripper tip is tilted outwards, away from the base, by 15, 30, 45 and 60°, then by the 5° steps in between up to 75°, and last with the tilt left to the IK. For `over`, the wrist flex sits at its limit and each reachable point has one tilt, so the IK chooses the tilt (pulled weakly towards straight down) from four folded-back seeds.
+4. **Grasp pose.** For each tilt:
    1. IK puts the gripper point on the grasp spot with the gripper's x axis along the approach.
-   2. The wrist roll is chosen so the closing axis lies along the object's short axis.
-   3. The gripper opens to the smallest angle that gives the width plus 12 mm.
+   2. The wrist roll is chosen so the closing axis lies along the object's short axis. If the IK then fails, the roll turned by half a turn is tried.
+   3. The gripper opens to the smallest angle that gives the width plus 12 mm, plus another 20 mm (or as wide as it goes) when the object comes from a memory, whose widths can come out 1–2 cm small.
    4. The target is shifted so that the middle of the jaw gap falls on the object's centre, and the IK runs again (three rounds).
-4. **Waypoints.**
+5. **Waypoints.**
    - `start`: the scene's start pose.
    - `rise`: 8 cm straight up.
    - `pre`: 10, 7 or 5 cm back along the approach.
    - `open`, `grasp`.
    - `close`: the angle where the opening is the width minus 3 mm.
    - `lift`: 12 cm straight up.
-5. **Collision check.** Joint angles are interpolated in 15 steps per segment. At every step, every third triangle of the arm meshes is tested against:
+6. **Collision check.** Joint angles are interpolated in 15 steps per segment. At every step, every third triangle of the arm meshes is tested against:
    - the desk;
+   - the arm's own base (the box around the base body's meshes), for every mesh from the upper arm to the jaws (`self:base`);
    - the other objects' boxes from the source, grown by 1 cm;
    - with a scene, the true objects' boxes.
 
    From `open` on, only the two jaws may enter the target object.
 
    Steps are checked in parallel, one thread per step, and merged in step order. A plan takes about 0.4 s and `objects` about 0.2 s. Scene textures are read only when a picture is drawn (`--shots`).
-6. **Choice.** The first tilt and approach distance with no contact wins. Otherwise the plan with the fewest contact points is returned with status `collision`.
-7. **Physics.** With a sim scene (a scene file, or `--scene`), every grasp candidate is run in physics ([docs/sim.md](sim.md#physics)) and the result goes into `physics`. A plan whose status would be `ok` becomes `physics_fail` when no candidate holds and lifts the object.
+7. **Choice.** The first configuration, tilt and approach distance with no contact wins. Otherwise the plan with the fewest contact points is returned with status `collision`.
+8. **Physics.** With a sim scene (a scene file, or `--scene`), every grasp candidate is run in physics ([docs/sim.md](sim.md#physics)) and the result goes into `physics`. A plan whose status would be `ok` becomes `physics_fail` when no candidate holds and lifts the object. Candidates: the chosen plan first, then for `front` every tilt × azimuth × grasp depth × squeeze × approach distance, and for `over` (tilt from the IK) every grasp depth × squeeze × approach distance.
 
 | Field | Meaning |
 |---|---|
 | `status` | `ok`, `physics_fail`, `collision`, `unreachable`, `too_wide` or `not_found` |
-| `grasp` | `tilt_deg`, `approach`, `pre_back_mm`, `tcp_mm`, `close_axis`, `open_mm`, `gripper_open_rad`, `gripper_close_rad`, `ik_err_mm` |
+| `grasp` | `config` (`front` or `over`), `tilt_deg`, `approach`, `pre_back_mm`, `tcp_mm`, `close_axis`, `open_mm`, `gripper_open_rad`, `gripper_close_rad`, `ik_err_mm` |
 | `waypoints` | name, six joint angles in rad (the last is the gripper) and the gripper point in mm |
 | `collisions` | per segment, arm mesh and object touched: number of points, first step and first point |
-| `tried` | every tilt and approach distance with its IK failure or contact count |
+| `tried` | every configuration, tilt and approach distance with its IK failure or contact count (`tilt_deg` is `null` when the IK chose it) |
 | `checked` | steps, objects checked and the true object matched to the target |
 | `shots` | with `--shots`: one wrist-camera PNG per waypoint |
 | `physics` | with a sim scene: candidates run, the chosen one, its result and its joint trajectory (below) |
@@ -77,7 +83,7 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <
 | `ok` | at least one candidate held and lifted the object without disturbing the others |
 | `candidates`, `succeeded` | candidates run and how many passed |
 | `chosen` | index into `tried` of the winner (least disturbance, then earliest), or `null` |
-| `tried` | per candidate: `tilt_deg`, `azimuth_deg`, `depth_mm`, `squeeze_mm`, `pre_back_mm`, `ok`, `fail`, `lift_mm`, `disturbed_max_mm` |
+| `tried` | per candidate: `config`, `tilt_deg`, `azimuth_deg`, `depth_mm`, `squeeze_mm`, `pre_back_mm`, `ok`, `fail`, `lift_mm`, `disturbed_max_mm` |
 | `result` | the winner's run (or candidate 0's when none passed): `held`, `jaw_pads_touching`, `lifted`, `lift_mm`, `mass_kg`, `disturbed_max_mm`, `disturbed`, `arm_contacts`, `arm_desk_commands`, `duration_s`, `warnings`, `fail` |
 | `waypoints` | the winner's waypoints |
 | `trajectory` | the winner only: `rate_hz` (50), `joints`, `units` (rad) and `q_rad`, one 6-value command per 20 ms from `start` to the end of the hold after `lift` — exactly the position targets physics was driven with, so the real arm can replay it 1:1 |

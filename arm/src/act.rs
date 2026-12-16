@@ -19,6 +19,8 @@ const JAW_FIXED: &str = "wrist_roll_follower_so101_v1";
 const GRIP_RANGE: (f64, f64) = (-0.1745, 1.7453);
 /// 물체 옆 여유: 벌림 ≥ 폭 + 이것
 const GRIP_CLEAR: f64 = 0.012;
+/// 기억에서 집을 때는 폭 + GRIP_CLEAR 에 이만큼(m) 더 벌린다(기억의 폭은 1–2 cm 작게 잡히기도 한다; 최대로 벌려도 모자라면 최대로)
+const OPEN_SLACK: f64 = 0.02;
 /// 다른 물체 상자를 이만큼 키워 본다(m)
 const MARGIN: f64 = 0.01;
 /// 들기 높이(집는 자리 위, m)
@@ -358,17 +360,32 @@ pub fn objects(mem: &Path, floor_z: f64, robot_xml: &Path) -> Result<Value, Stri
 /// 접근 기울기 후보(도, 0 = 바로 위에서)
 const TILTS: [f64; 5] = [0.0, 15.0, 30.0, 45.0, 60.0];
 
+/// 앞으로 뻗기의 기울기 차례(도): TILTS 다음 그 사이 5° 간격(75° 까지).
+/// 받침 위로 넘겨 뻗기는 손목 굽힘이 끝에 닿아 닿는 점마다 기울기가 하나로 정해지므로 기울기를 풀이에 맡긴다(tcp_ik_free)
+fn tilts() -> Vec<f64> {
+    TILTS.iter().copied().chain((1..=15).map(|k| 5.0 * k as f64).filter(|t| !TILTS.contains(t))).collect()
+}
+
+/// 집게 기준점 IK(목표, 접근 축, 씨앗) → (관절, 오차): 팔 자세마다 tcp_ik 또는 tcp_ik_free
+type Ik<'a> = dyn Fn(V3, V3, &[f64; 5]) -> Option<([f64; 5], f64)> + 'a;
+
 /// 집는 자세: IK → 손목 돌림(닫는 축을 물체 부축에) → 턱 틈 가운데를 물체 가운데로 옮겨 다시 IK.
 /// (관절, 집게 기준점 목표, IK 오차 m, 벌린 집게 각)
-fn grasp_ik(robot: &Robot, g: &Gripper, t: &Obj, a: V3, gz: f64, seed: &[f64; 5]) -> Option<([f64; 5], V3, f64, f64)> {
+fn grasp_ik(robot: &Robot, ik: &Ik, g: &Gripper, t: &Obj, slack: f64, a: V3, gz: f64, seed: &[f64; 5]) -> Option<([f64; 5], V3, f64, f64)> {
+    // 손목 돌림은 닫는 축이 물체 부축에 가장 맞는 각을 먼저, 못 풀면 반 바퀴 돌린 각(두 턱이 바뀌어 기준점이 물체 반대쪽으로 옮겨진다:
+    // 팔이 닿는 띠가 좁은 받침 위로 넘겨 뻗기에서 그쪽이 닿기도 한다)
+    [false, true].into_iter().find_map(|flip| grasp_ik_roll(robot, ik, g, t, slack, a, gz, seed, flip))
+}
+
+fn grasp_ik_roll(robot: &Robot, ik: &Ik, g: &Gripper, t: &Obj, slack: f64, a: V3, gz: f64, seed: &[f64; 5], flip: bool) -> Option<([f64; 5], V3, f64, f64)> {
     let mut tgt = [t.c[0], t.c[1], gz];
     let mut q = *seed;
     let mut grip_open = GRIP_RANGE.1;
+    let (lo, hi) = robot.limits[4];
     for _ in 0..3 {
-        q = robot.tcp_ik(tgt, a, &q)?.0;
+        q = ik(tgt, a, &q)?.0;
         let minor = t.minor();
         let (mut best, mut bq) = (-1.0, q[4]);
-        let (lo, hi) = robot.limits[4];
         let mut r = lo;
         while r <= hi {
             let s = kin::dot(g.close_axis(&[q[0], q[1], q[2], q[3], r, 0.0]), minor).abs();
@@ -377,9 +394,13 @@ fn grasp_ik(robot: &Robot, g: &Gripper, t: &Obj, a: V3, gz: f64, seed: &[f64; 5]
             }
             r += 0.03;
         }
+        if flip {
+            let pi = std::f64::consts::PI;
+            bq = if bq + pi <= hi { bq + pi } else if bq - pi >= lo { bq - pi } else { return None };
+        }
         q[4] = bq;
         // 찾은 각이면 open_for 가 이미 잰 틈 가운데를 그대로 쓴다
-        let found = g.open_for(&q, t.wid + GRIP_CLEAR).0;
+        let found = g.open_for(&q, t.wid + GRIP_CLEAR + slack).0;
         grip_open = found.map(|x| x.0).unwrap_or(GRIP_RANGE.1);
         let qq = [q[0], q[1], q[2], q[3], q[4], grip_open];
         let mid = match found {
@@ -390,7 +411,7 @@ fn grasp_ik(robot: &Robot, g: &Gripper, t: &Obj, a: V3, gz: f64, seed: &[f64; 5]
         // 틈 가운데(기준점 + c·mid)가 물체 가운데에 오도록 기준점 목표를 옮긴다
         tgt = [t.c[0] - c[0] * mid, t.c[1] - c[1] * mid, gz];
     }
-    let (qg, err) = robot.tcp_ik(tgt, a, &q)?;
+    let (qg, err) = ik(tgt, a, &q)?;
     Some((qg, tgt, err, grip_open))
 }
 
@@ -411,8 +432,9 @@ pub fn plan_pick(o: &PickOpt) -> Result<Value, String> {
     plan_pick_run(o).map(|x| x.0)
 }
 
-/// 물리 후보 하나: 기울기 · 방위(바깥쪽에서) · 잡는 높이(윗면 아래) · 쥐는 세기(폭에서 덜 벌림) · 접근 거리, 경유점
+/// 물리 후보 하나: 팔 자세 · 기울기 · 방위(바깥쪽에서) · 잡는 높이(윗면 아래) · 쥐는 세기(폭에서 덜 벌림) · 접근 거리, 경유점
 struct Cand {
+    config: &'static str,
     tilt: f64,
     az: f64,
     depth: f64,
@@ -426,27 +448,49 @@ const AZIMUTHS: [f64; 3] = [0.0, 30.0, -30.0];
 const DEPTHS: [f64; 2] = [0.025, 0.012];
 const SQUEEZES: [f64; 2] = [0.003, 0.008];
 
-/// 후보 경로를 모두 만든다(IK 가 풀리고 관절 범위 안인 것만). 충돌은 물리가 본다
-fn candidates(robot: &Robot, g: &Gripper, t: &Obj, pan: f64, home: &[f64; 5], start: [f64; 6], rise: Option<[f64; 6]>, g0: f64) -> Vec<Cand> {
+/// 팔 자세 · 기울기에 맞는 집게 기준점 IK. free(기울기 NaN) = 기울기를 풀이에 맡김(tcp_ik_free).
+/// 넘겨 뻗기는 어깨 들기 · 팔꿈치가 범위 끝 가까이라 앞 해에서 못 풀면 기본 씨앗들(어깨 회전 · 손목 돌림은 그대로)로 다시
+fn ik_for(robot: &Robot, free: bool, over: bool) -> impl Fn(V3, V3, &[f64; 5]) -> Option<([f64; 5], f64)> + '_ {
+    move |p: V3, a: V3, s: &[f64; 5]| match (free, over) {
+        (false, _) => robot.tcp_ik(p, a, s),
+        (true, false) => robot.tcp_ik_free(p, s),
+        (true, true) => robot.tcp_ik_free(p, s).or_else(|| kin::OVER_ARMS.iter().find_map(|o| robot.tcp_ik_free(p, &[s[0], o[0], o[1], o[2], s[4]]))),
+    }
+}
+
+/// 후보 경로를 모두 만든다(IK 가 풀리고 관절 범위 안인 것만). 충돌은 물리가 본다.
+/// 앞으로 뻗기는 기울기 × 방위 × 높이, 받침 위로 넘겨 뻗기는 기울기를 풀이에 맡기고 높이만 바꾼다
+fn candidates(robot: &Robot, g: &Gripper, t: &Obj, slack: f64, bear: f64, configs: &[(&'static str, [f64; 5])], start: [f64; 6], rise: Option<[f64; 6]>, g0: f64) -> Vec<Cand> {
     let full = |j: &[f64; 5], gr: f64| [j[0], j[1], j[2], j[3], j[4], gr];
     let in_range = |q: &[f64; 6]| (0..5).all(|k| q[k] >= robot.limits[k].0 && q[k] <= robot.limits[k].1) && q[5] >= GRIP_RANGE.0 && q[5] <= GRIP_RANGE.1;
     let h = t.top - kin::DESK_Z;
-    // (기울기, 방위, 높이) 조합마다 IK 를 따로 푼다(스레드마다 하나), 결과는 조합 순서대로
-    let combos: Vec<(f64, f64, f64)> = TILTS
+    // (팔 자세, 씨앗, 기울기, 방위, 높이) 조합마다 IK 를 따로 푼다(스레드마다 하나), 결과는 조합 순서대로
+    let combos: Vec<(&'static str, [f64; 5], f64, f64, f64)> = configs
         .iter()
-        .flat_map(|&tilt| AZIMUTHS.iter().copied().filter(move |&az| tilt > 0.0 || az == 0.0).flat_map(move |az| DEPTHS.map(|d| (tilt, az, d))))
+        .flat_map(|&(cfg, home)| {
+            let tl: Vec<f64> = if cfg == "over" { vec![f64::NAN] } else { TILTS.to_vec() };
+            tl.into_iter().flat_map(move |tilt| AZIMUTHS.iter().copied().filter(move |&az| tilt > 0.0 || az == 0.0).flat_map(move |az| DEPTHS.map(|d| (cfg, home, tilt, az, d))))
+        })
         .collect();
     use rayon::prelude::*;
     let per: Vec<Vec<Cand>> = combos
         .par_iter()
-        .map(|&(tilt, az, depth)| {
+        .map(|&(cfg, home, tilt, az, depth)| {
             let mut out = vec![];
-            let (tl, ph) = (tilt.to_radians(), pan + az.to_radians());
+            let free = tilt.is_nan();
+            let ik = ik_for(robot, free, cfg == "over");
+            let (tl, ph) = (tilt.to_radians(), bear + az.to_radians());
             let a: V3 = [tl.sin() * ph.cos(), tl.sin() * ph.sin(), -tl.cos()];
             {
                 let gz = (t.top - depth.min(h / 2.0)).max(kin::DESK_Z + 0.008);
-                let Some((qg, tgt, _, grip_open)) = grasp_ik(robot, g, t, a, gz, home) else { return out };
-                let Some(ql) = robot.tcp_ik([tgt[0], tgt[1], tgt[2] + LIFT_UP], a, &qg).map(|x| x.0) else { return out };
+                let Some((qg, tgt, _, grip_open)) = grasp_ik(robot, &ik, g, t, slack, a, gz, &home) else { return out };
+                let (a, tilt) = if free {
+                    let a = kin::col(&robot.tcp(&full(&qg, 0.0)).r, 0);
+                    (a, r1((-a[2]).clamp(-1.0, 1.0).acos().to_degrees()))
+                } else {
+                    (a, tilt)
+                };
+                let Some(ql) = ik([tgt[0], tgt[1], tgt[2] + LIFT_UP], a, &qg).map(|x| x.0) else { return out };
                 for squeeze in SQUEEZES {
                     let mut close = GRIP_RANGE.0;
                     let mut ang = grip_open;
@@ -458,14 +502,14 @@ fn candidates(robot: &Robot, g: &Gripper, t: &Obj, pan: f64, home: &[f64; 5], st
                         ang -= 0.02;
                     }
                     for pre in PRE_BACK {
-                        let Some(qp) = robot.tcp_ik(kin::sub(tgt, kin::scale(a, pre)), a, &qg).map(|x| x.0) else { continue };
+                        let Some(qp) = ik(kin::sub(tgt, kin::scale(a, pre)), a, &qg).map(|x| x.0) else { continue };
                         let mut wps = vec![("start", start)];
                         if let Some(r) = rise {
                             wps.push(("rise", r));
                         }
                         wps.extend([("pre", full(&qp, g0)), ("open", full(&qp, grip_open)), ("grasp", full(&qg, grip_open)), ("close", full(&qg, close)), ("lift", full(&ql, close))]);
                         if wps.iter().filter(|(n, _)| *n != "start" && *n != "rise").all(|(_, q)| in_range(q)) {
-                            out.push(Cand { tilt, az, depth, squeeze, pre, wps });
+                            out.push(Cand { config: cfg, tilt, az, depth, squeeze, pre, wps });
                         }
                     }
                 }
@@ -495,6 +539,8 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     let (robot, rd) = (robot?, rd?);
     let g = Gripper::new(&rd, &robot);
     let (objs, src_scene) = src?;
+    // 기억의 폭은 작게 잡히기도 해서 더 벌린다(장면 물체는 폭이 정확)
+    let slack = if src_scene.is_some() { 0.0 } else { OPEN_SLACK };
     let Some(t) = objs.iter().find(|x| x.id == o.id) else {
         return Ok((json!({"status": "not_found", "id": o.id, "ids": objs.iter().map(|x| x.id).collect::<Vec<_>>()}), vec![]));
     };
@@ -511,9 +557,10 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     // 집는 높이: 윗면에서 2.5 cm(낮은 물체는 높이 절반) 아래, 책상 8 mm 위까지
     let h = t.top - kin::DESK_Z;
     let gz = (t.top - (0.025f64).min(h / 2.0)).max(kin::DESK_Z + 0.008);
-    let pan = t.c[1].atan2(t.c[0]);
+    // 물체 방향(받침에서, 바깥으로 기울일 쪽)과 팔 자세 씨앗: 앞으로 뻗기, 안 되면 받침 위로 넘겨 뒤로 뻗기(kin::Robot::reach_seeds)
+    let bear = t.c[1].atan2(t.c[0]);
     let q0 = scene.as_ref().map(|s| s.q0).unwrap_or([0.0, -1.79, 1.674, 1.14, 0.0, -0.164]);
-    let home = [pan, q0[1], q0[2], q0[3], q0[4]];
+    let configs = robot.reach_seeds([t.c[0], t.c[1], gz], [q0[1], q0[2], q0[3]]);
     let full = |j: &[f64; 5], gr: f64| [j[0], j[1], j[2], j[3], j[4], gr];
     let start = full(&[q0[0], q0[1], q0[2], q0[3], q0[4]], q0[5]);
     // 시작 자세에서 먼저 똑바로 RISE 올라선다(책상 가까이 쉬는 자세에서 옆으로 쓸지 않게)
@@ -532,69 +579,85 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     let t_phys = std::time::Instant::now();
     let model = std::thread::scope(|sc| {
         let h_model = scene.as_ref().filter(|_| truth_t.is_some()).map(|s| sc.spawn(move || phys::Model::new(o.robot, s)));
-        for tilt_deg in TILTS {
-            let tl = tilt_deg.to_radians();
-            let a: V3 = [tl.sin() * pan.cos(), tl.sin() * pan.sin(), -tl.cos()];
-            let Some((qg, tgt, err, grip_open)) = grasp_ik(&robot, &g, t, a, gz, &home) else {
-                tried.push(json!({"tilt_deg": tilt_deg, "fail": "grasp_ik"}));
-                continue;
-            };
-            // 닫힌 각: 벌림이 폭 − 3 mm(살짝 쥠)가 되는 각, 못 찾으면 가장 닫힌 각
-            let mut grip_close = GRIP_RANGE.0;
-            let mut ang = grip_open;
-            while ang >= GRIP_RANGE.0 {
-                if g.gap(&full(&qg, ang)).0 <= t.wid - 0.003 {
-                    grip_close = ang;
-                    break;
-                }
-                ang -= 0.02;
-            }
-            let Some(ql) = robot.tcp_ik([tgt[0], tgt[1], tgt[2] + LIFT_UP], a, &qg).map(|x| x.0) else {
-                tried.push(json!({"tilt_deg": tilt_deg, "fail": "lift_ik"}));
-                continue;
-            };
-            for pre in PRE_BACK {
-                // 접근: 접근 축을 거슬러 pre 만큼 물러선 곳
-                let Some(qp) = robot.tcp_ik(kin::sub(tgt, kin::scale(a, pre)), a, &qg).map(|x| x.0) else {
-                    tried.push(json!({"tilt_deg": tilt_deg, "pre_mm": pre * 1000.0, "fail": "pre_ik"}));
+        for &(cfg, home) in &configs {
+            // 기울기 NaN = 기울기를 풀이에 맡김(tcp_ik_free): 넘겨 뻗기는 이것만, 앞으로 뻗기는 정한 기울기가 다 안 되면 마지막에
+            let over = cfg == "over";
+            for tilt_deg in if over { vec![f64::NAN] } else { tilts().into_iter().chain([f64::NAN]).collect() } {
+                let free = tilt_deg.is_nan();
+                let ik = ik_for(&robot, free, over);
+                let tl = tilt_deg.to_radians();
+                let a: V3 = [tl.sin() * bear.cos(), tl.sin() * bear.sin(), -tl.cos()];
+                let Some((qg, tgt, err, grip_open)) = grasp_ik(&robot, &ik, &g, t, slack, a, gz, &home) else {
+                    tried.push(json!({"config": cfg, "tilt_deg": tilt_deg, "fail": "grasp_ik"}));
                     continue;
                 };
-                let mut wps = vec![("start", start)];
-                if let Some(r) = rise {
-                    wps.push(("rise", r));
+                // 넘겨 뻗기는 풀린 접근 축 · 기울기를 쓴다
+                let (a, tilt_deg) = if free {
+                    let a = kin::col(&robot.tcp(&full(&qg, 0.0)).r, 0);
+                    (a, r1((-a[2]).clamp(-1.0, 1.0).acos().to_degrees()))
+                } else {
+                    (a, tilt_deg)
+                };
+                // 닫힌 각: 벌림이 폭 − 3 mm(살짝 쥠)가 되는 각, 못 찾으면 가장 닫힌 각
+                let mut grip_close = GRIP_RANGE.0;
+                let mut ang = grip_open;
+                while ang >= GRIP_RANGE.0 {
+                    if g.gap(&full(&qg, ang)).0 <= t.wid - 0.003 {
+                        grip_close = ang;
+                        break;
+                    }
+                    ang -= 0.02;
                 }
-                wps.extend([
-                    ("pre", full(&qp, q0[5])),
-                    ("open", full(&qp, grip_open)),
-                    ("grasp", full(&qg, grip_open)),
-                    ("close", full(&qg, grip_close)),
-                    ("lift", full(&ql, grip_close)),
-                ]);
-                let (n_hits, hits, steps) = check_path(&robot, &rd, &wps, &objs, t.id, scene.as_ref(), truth_t);
-                tried.push(json!({"tilt_deg": tilt_deg, "pre_mm": pre * 1000.0, "collision_points": n_hits}));
-                if n_hits >= best_hits {
+                let Some(ql) = ik([tgt[0], tgt[1], tgt[2] + LIFT_UP], a, &qg).map(|x| x.0) else {
+                    tried.push(json!({"config": cfg, "tilt_deg": tilt_deg, "fail": "lift_ik"}));
                     continue;
+                };
+                for pre in PRE_BACK {
+                    // 접근: 접근 축을 거슬러 pre 만큼 물러선 곳
+                    let Some(qp) = ik(kin::sub(tgt, kin::scale(a, pre)), a, &qg).map(|x| x.0) else {
+                        tried.push(json!({"config": cfg, "tilt_deg": tilt_deg, "pre_mm": pre * 1000.0, "fail": "pre_ik"}));
+                        continue;
+                    };
+                    let mut wps = vec![("start", start)];
+                    if let Some(r) = rise {
+                        wps.push(("rise", r));
+                    }
+                    wps.extend([
+                        ("pre", full(&qp, q0[5])),
+                        ("open", full(&qp, grip_open)),
+                        ("grasp", full(&qg, grip_open)),
+                        ("close", full(&qg, grip_close)),
+                        ("lift", full(&ql, grip_close)),
+                    ]);
+                    let (n_hits, hits, steps) = check_path(&robot, &rd, &wps, &objs, t.id, scene.as_ref(), truth_t);
+                    tried.push(json!({"config": cfg, "tilt_deg": tilt_deg, "pre_mm": pre * 1000.0, "collision_points": n_hits}));
+                    if n_hits >= best_hits {
+                        continue;
+                    }
+                    best_hits = n_hits;
+                    let gq = full(&qg, grip_open);
+                    let (gap_open, _) = g.gap(&gq);
+                    let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
+                    best = Some(json!({
+                        "status": if n_hits == 0 { "ok" } else { "collision" },
+                        "object": obj,
+                        "grasp": {
+                            "config": cfg, "tilt_deg": tilt_deg, "approach": a.map(r3), "pre_back_mm": pre * 1000.0,
+                            "tcp_mm": mm3(tgt), "ik_err_mm": r1(err * 1000.0),
+                            "close_axis": g.close_axis(&gq).map(r3),
+                            "open_mm": r1(gap_open * 1000.0), "gripper_open_rad": r3(grip_open), "gripper_close_rad": r3(grip_close),
+                        },
+                        "waypoints": wps.iter().map(|(n, q)| json!({"name": n, "q_rad": q.map(|x| (x * 1e4).round() / 1e4), "tcp_mm": mm3(robot.tcp(q).p)})).collect::<Vec<_>>(),
+                        "checked": {"steps": steps, "memory_objects": objs.len(), "scene_objects": scene.as_ref().map(|s| s.objs.len()), "scene_target": truth_t.map(|i| scene.as_ref().unwrap().objs[i].name.clone())},
+                        "collision_points": n_hits,
+                        "collisions": hits,
+                    }));
+                    best_wps = Some(wps.clone());
+                    if n_hits == 0 {
+                        break;
+                    }
                 }
-                best_hits = n_hits;
-                let gq = full(&qg, grip_open);
-                let (gap_open, _) = g.gap(&gq);
-                let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
-                best = Some(json!({
-                    "status": if n_hits == 0 { "ok" } else { "collision" },
-                    "object": obj,
-                    "grasp": {
-                        "tilt_deg": tilt_deg, "approach": a.map(r3), "pre_back_mm": pre * 1000.0,
-                        "tcp_mm": mm3(tgt), "ik_err_mm": r1(err * 1000.0),
-                        "close_axis": g.close_axis(&gq).map(r3),
-                        "open_mm": r1(gap_open * 1000.0), "gripper_open_rad": r3(grip_open), "gripper_close_rad": r3(grip_close),
-                    },
-                    "waypoints": wps.iter().map(|(n, q)| json!({"name": n, "q_rad": q.map(|x| (x * 1e4).round() / 1e4), "tcp_mm": mm3(robot.tcp(q).p)})).collect::<Vec<_>>(),
-                    "checked": {"steps": steps, "memory_objects": objs.len(), "scene_objects": scene.as_ref().map(|s| s.objs.len()), "scene_target": truth_t.map(|i| scene.as_ref().unwrap().objs[i].name.clone())},
-                    "collision_points": n_hits,
-                    "collisions": hits,
-                }));
-                best_wps = Some(wps.clone());
-                if n_hits == 0 {
+                if best_hits == 0 {
                     break;
                 }
             }
@@ -612,14 +675,14 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     let mut frames = vec![];
     if let (Some(model), Some(ti)) = (model, truth_t) {
         let t_batch = std::time::Instant::now();
-        let mut cands: Vec<Cand> = best_wps.iter().map(|w| Cand { tilt: out["grasp"]["tilt_deg"].as_f64().unwrap_or(0.0), az: 0.0, depth: 0.025, squeeze: 0.003, pre: out["grasp"]["pre_back_mm"].as_f64().unwrap_or(0.0) / 1000.0, wps: w.clone() }).collect();
-        cands.extend(candidates(&robot, &g, t, pan, &home, start, rise, q0[5]));
+        let mut cands: Vec<Cand> = best_wps.iter().map(|w| Cand { config: if out["grasp"]["config"] == "over" { "over" } else { "front" }, tilt: out["grasp"]["tilt_deg"].as_f64().unwrap_or(0.0), az: 0.0, depth: 0.025, squeeze: 0.003, pre: out["grasp"]["pre_back_mm"].as_f64().unwrap_or(0.0) / 1000.0, wps: w.clone() }).collect();
+        cands.extend(candidates(&robot, &g, t, slack, bear, &configs, start, rise, q0[5]));
         out["physics"] = match model {
             Ok(m) => match phys::batch(&m, &start, &cands.iter().map(|c| c.wps.clone()).collect::<Vec<_>>(), ti) {
                 Ok(runs) => {
                     let best = (0..runs.len()).filter(|&k| runs[k].ok).min_by_key(|&k| ((runs[k].disturb * 1000.0).round() as i64, k));
                     let list: Vec<Value> = cands.iter().zip(&runs).map(|(c, r)| {
-                        json!({"tilt_deg": c.tilt, "azimuth_deg": c.az, "depth_mm": c.depth * 1000.0, "squeeze_mm": c.squeeze * 1000.0, "pre_back_mm": (c.pre * 1000.0).round(),
+                        json!({"config": c.config, "tilt_deg": c.tilt, "azimuth_deg": c.az, "depth_mm": c.depth * 1000.0, "squeeze_mm": c.squeeze * 1000.0, "pre_back_mm": (c.pre * 1000.0).round(),
                                "ok": r.ok, "fail": r.json["fail"], "lift_mm": r.json["lift_mm"], "disturbed_max_mm": r.json["disturbed_max_mm"]})
                     }).collect();
                     let mut j = json!({"ok": best.is_some(), "candidates": cands.len(), "succeeded": runs.iter().filter(|r| r.ok).count(), "target": scene.as_ref().unwrap().objs[ti].name,
@@ -665,7 +728,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
 }
 
 /// 관절 경로를 구간마다 STEPS 걸음으로 보간하며 팔 메쉬 점이 책상 · 다른 물체(기억 상자 MARGIN 여유, 장면 진짜 상자)에 닿는지.
-/// 집는 물체는 open→grasp 부터 턱만 들어가도 된다. (닿은 점 수, 구간 · 메쉬 · 닿은 것별 요약, 걸음 수)
+/// 위팔부터 끝 메쉬는 제 받침 상자에도 닿으면 안 된다. 집는 물체는 open→grasp 부터 턱만 들어가도 된다. (닿은 점 수, 구간 · 메쉬 · 닿은 것별 요약, 걸음 수)
 fn check_path(robot: &Robot, rd: &Renderer, wps: &[(&str, [f64; 6])], objs: &[Obj], target: u64, scene: Option<&sim::Scene>, truth_t: Option<usize>) -> (usize, Vec<Value>, usize) {
     let open_k = wps.iter().position(|w| w.0 == "open").unwrap_or(usize::MAX);
     // 걸음(구간 k, 걸음 s, 관절) 목록: 걸음마다 따로 검사하고, 닿은 점은 걸음 순서대로 합친다
@@ -694,14 +757,32 @@ fn check_path(robot: &Robot, rd: &Renderer, wps: &[(&str, [f64; 6])], objs: &[Ob
         sc.objs.iter().map(|m| [std::array::from_fn(|a| m.center[a] - 0.5 * m.extent[a] - SLACK), std::array::from_fn(|a| m.center[a] + 0.5 * m.extent[a] + SLACK)]).collect()
     });
     let overlap = |a: &[V3; 2], b: &[V3; 2]| (0..3).all(|k| a[0][k] <= b[1][k] && b[0][k] <= a[1][k]);
+    // 제 받침: 받침 몸체 메쉬(움직이지 않음)의 세계 상자. 위팔부터 끝까지의 메쉬 점이 그 안에 들면 닿음(뒤로 넘겨 뻗을 때 받침을 긁지 않게)
+    let geoms = robot.mesh_geoms();
+    let (b_base, b_upper) = (robot.body_index("base").unwrap_or(0), robot.body_index("upper_arm").unwrap_or(usize::MAX));
+    let base_box = rd.arm_parts(robot, &wps[0].1).iter().zip(&geoms).filter(|(_, g)| g.0 == b_base).fold(
+        [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]],
+        |mut b, ((_, pose, _, [lo, hi]), _)| {
+            for c in 0..8 {
+                let v = [if c & 1 == 0 { lo[0] } else { hi[0] }, if c & 2 == 0 { lo[1] } else { hi[1] }, if c & 4 == 0 { lo[2] } else { hi[2] }];
+                let p = kin::add(pose.p, kin::mv(&pose.r, v));
+                for k in 0..3 {
+                    b[0][k] = b[0][k].min(p[k]);
+                    b[1][k] = b[1][k].max(p[k]);
+                }
+            }
+            b
+        },
+    );
     // 닿은 것 번호: 0 = 책상, 1 + i = 기억 물체 i, 1 + objs.len() + i = 장면 물체 i
     let n_mem = objs.len() as u32;
+    const SELF_BASE: u32 = u32::MAX;
     // 한 걸음에서 닿은 점: (메쉬, 닿은 것 번호, 점)
     let one = |&(k, _, qs): &(usize, usize, [f64; 6])| -> Vec<(&str, u32, V3)> {
         let near_target = k > open_k;
         let mut out = vec![];
         let (mut mc, mut scc) = (vec![], vec![]);
-        for (mesh, pose, tris, [lo, hi]) in rd.arm_parts(robot, &qs) {
+        for ((mesh, pose, tris, [lo, hi]), g) in rd.arm_parts(robot, &qs).into_iter().zip(&geoms) {
             // 메쉬 세계 상자: 제 틀 상자 가운데를 옮기고, 반너비는 |R| 로
             let cl: V3 = std::array::from_fn(|j| 0.5 * (lo[j] + hi[j]));
             let hl: V3 = std::array::from_fn(|j| 0.5 * (hi[j] - lo[j]));
@@ -713,7 +794,8 @@ fn check_path(robot: &Robot, rd: &Renderer, wps: &[(&str, [f64; 6])], objs: &[Ob
             mc.extend((0..objs.len()).filter(|&i| overlap(&wb, &mem_box[i])));
             scc.clear();
             scc.extend((0..scene_box.len()).filter(|&i| overlap(&wb, &scene_box[i])));
-            if !desk_ok && mc.is_empty() && scc.is_empty() {
+            let self_ok = g.0 >= b_upper && overlap(&wb, &base_box);
+            if !desk_ok && !self_ok && mc.is_empty() && scc.is_empty() {
                 continue;
             }
             let jaw = mesh == JAW_MOVING || mesh == JAW_FIXED;
@@ -723,6 +805,9 @@ fn check_path(robot: &Robot, rd: &Renderer, wps: &[(&str, [f64; 6])], objs: &[Ob
                     let mut with = None;
                     if desk_ok && p[2] < kin::DESK_Z + 0.002 {
                         with = Some(0);
+                    }
+                    if self_ok && (0..3).all(|k| p[k] > base_box[0][k] && p[k] < base_box[1][k]) {
+                        with = Some(SELF_BASE);
                     }
                     for &i in &mc {
                         let x = &objs[i];
@@ -757,6 +842,8 @@ fn check_path(robot: &Robot, rd: &Renderer, wps: &[(&str, [f64; 6])], objs: &[Ob
     let label = |w: u32| -> String {
         if w == 0 {
             "desk".to_string()
+        } else if w == SELF_BASE {
+            "self:base".to_string()
         } else if w <= n_mem {
             let x = &objs[w as usize - 1];
             format!("memory:O{}:{}", x.id, x.name)

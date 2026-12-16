@@ -10,7 +10,9 @@
 //! assets <폴더>                       물체 폴더들이 있는 곳(장면 파일 기준 상대 경로 또는 절대 경로)
 //! q <관절 6 개 rad>                   시작 자세(훑기 씨앗)
 //! mesh <폴더 이름> x y yaw [배율]      물체: 바닥을 책상에 놓고 xy(m) · z 축 회전(rad)
-//! path grid | ring                     훑기 경로(기본 grid): grid = 앞 책상 격자, ring = 어깨 회전 끝에서 끝까지 한 바퀴
+//! desk x0 x1 y0 y1                    책상 사각형(m, 기본 DESK_RECT: 팔 뒤 0.6 m · 앞 1.1 m)
+//! path grid | ring | around            훑기 경로(기본 grid): grid = 앞 책상 격자, ring = 어깨 회전 끝에서 끝까지 한 바퀴,
+//!                                      around = 받침 둘레 360°(뒤쪽은 팔을 받침 위로 넘겨, `crate::around`)
 //! ```
 use kin::{Pose, Robot, V3};
 use std::collections::HashMap;
@@ -44,15 +46,17 @@ struct Texture {
 pub struct Scene {
     pub q0: [f64; 6],
     pub objs: Vec<MeshObj>,
-    /// 훑기 경로: "grid"(앞 책상 격자) · "ring"(어깨 회전 끝에서 끝까지 한 바퀴)
+    /// 훑기 경로: "grid"(앞 책상 격자) · "ring"(어깨 회전 끝에서 끝까지 한 바퀴) · "around"(받침 둘레 360°)
     pub path: String,
+    /// 책상 사각형 [x0, x1, y0, y1](m)
+    pub desk: [f64; 4],
 }
 
 pub fn load_scene(path: &Path) -> Result<Scene, String> {
     let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("."));
     let mut assets = base.to_path_buf();
-    let mut s = Scene { q0: [0.0, -1.79, 1.67, 1.14, 0.0, -0.16], objs: vec![], path: "grid".into() };
+    let mut s = Scene { q0: [0.0, -1.79, 1.67, 1.14, 0.0, -0.16], objs: vec![], path: "grid".into(), desk: DESK_RECT };
     let mut todo = vec![];
     for line in t.lines() {
         let w: Vec<&str> = line.split_whitespace().collect();
@@ -66,6 +70,7 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
                 }
             }
             Some("path") => s.path = w.get(1).ok_or("path 에 이름 없음")?.to_string(),
+            Some("desk") => s.desk = [num(1)?, num(2)?, num(3)?, num(4)?],
             Some("mesh") => {
                 let name = w.get(1).ok_or("mesh 에 이름 없음")?.to_string();
                 let scale = if w.len() > 5 { num(5)? } else { 1.0 };
@@ -181,7 +186,7 @@ fn load_stl(path: &Path) -> Result<Vec<[[f32; 3]; 3]>, String> {
         .collect())
 }
 
-/// 책상 사각형 [x0, x1, y0, y1](m), 높이 kin::DESK_Z
+/// 기본 책상 사각형 [x0, x1, y0, y1](m), 높이 kin::DESK_Z(장면 `desk` 줄이 바꾼다)
 pub const DESK_RECT: [f64; 4] = [-0.6, 1.1, -1.0, 1.0];
 
 pub struct Renderer {
@@ -240,7 +245,7 @@ impl Renderer {
     /// 장면 삼각형(책상 · 물체 · 팔)을 그리는 순서대로 GPU 에 올린다
     fn upload(&mut self, scene: &Scene, arm: &[(String, Pose)]) -> Result<(), String> {
         let z = kin::DESK_Z;
-        let [x0, x1, y0, y1] = DESK_RECT;
+        let [x0, x1, y0, y1] = scene.desk;
         let d = [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]];
         let mut tris = vec![];
         let t = |v: [V3; 3], uv: [[f32; 2]; 3], mat: i32| gpu::Tri { v, uv, mat, pad: 0 };
@@ -335,13 +340,14 @@ impl Renderer {
 pub fn path(robot: &Robot, scene: &Scene) -> Vec<[f64; 6]> {
     match scene.path.as_str() {
         "ring" => ring(robot, scene, 6),
+        "around" => crate::around::path(robot, scene, 6),
         _ => sweep(robot, scene, 8),
     }
 }
 
 /// 한 바퀴 훑기의 카메라 (책상 점 위 높이, 베이스 쪽 물러섬)(m) 후보, 앞에서부터: 키 큰 물체(0.2 m 남짓) 위로 지나며 비스듬히 내려다본다.
 /// 물체에 가까운 후보는 건너뛰고 다음(더 높은) 후보로
-const RING_VIEW: [(f64, f64); 14] = [
+pub(crate) const RING_VIEW: [(f64, f64); 14] = [
     (0.32, 0.12), (0.30, 0.10), (0.34, 0.14), (0.28, 0.08), (0.26, 0.06), (0.38, 0.14), (0.42, 0.16), (0.46, 0.18),
     (0.36, 0.20), (0.40, 0.22), (0.30, 0.18), (0.44, 0.24), (0.34, 0.02), (0.40, 0.06),
 ];
@@ -350,7 +356,7 @@ const RING_VIEW: [(f64, f64); 14] = [
 const CLEAR: f64 = 0.06;
 
 /// 카메라가 책상을 내려다보고, 모든 물체 상자 밖이고 표면(메쉬 꼭짓점)에서 CLEAR 넘게 떨어졌나(실물 팔이 부딪히지 않고 갈 수 있는 자세)
-fn clear(robot: &Robot, scene: &Scene, q: &[f64; 6]) -> bool {
+pub(crate) fn clear(robot: &Robot, scene: &Scene, q: &[f64; 6]) -> bool {
     let c = robot.camera(q);
     let p = c.p;
     // 책상을 내려다보지 않는 자세(시선이 수평 가까이 · 위)는 뺀다
@@ -368,7 +374,6 @@ fn clear(robot: &Robot, scene: &Scene, q: &[f64; 6]) -> bool {
 /// 한 바퀴 훑기: 팔 받침 둘레 반지름 0.18 · 0.28 · 0.38 m 원 위 책상 점을 어깨 회전 −105° … +105°(15° 간격)로 차례로 바라본다.
 /// 원마다 방향을 바꿔(지그재그) 이웃 자세끼리 잇는다. IK 가 못 푸는 점은 건너뛴다
 pub fn ring(robot: &Robot, scene: &Scene, steps: usize) -> Vec<[f64; 6]> {
-    let q0 = &scene.q0;
     let mut targets = vec![];
     for (r, rad) in [0.18, 0.28, 0.38].iter().enumerate() {
         let mut angs: Vec<f64> = (0..15).map(|k| (-105.0 + 15.0 * k as f64).to_radians()).collect();
@@ -379,46 +384,8 @@ pub fn ring(robot: &Robot, scene: &Scene, steps: usize) -> Vec<[f64; 6]> {
             targets.push([rad * a.cos(), rad * a.sin(), kin::DESK_Z]);
         }
     }
-    let ok = |q: &[f64; 6]| clear(robot, scene, q);
-    join_views(robot, q0, &targets, steps, &RING_VIEW, &ok)
-}
-
-/// 바라볼 책상 점들을 차례로 IK 로 풀고(앞 해를 씨앗으로, 후보 (높이, 물러섬) 가운데 ok 인 첫 해),
-/// 이웃 자세 사이를 steps 칸으로 고르게 잇는다(사이 자세도 ok 인 것만)
-fn join_views(robot: &Robot, q0: &[f64; 6], targets: &[V3], steps: usize, hb: &[(f64, f64)], ok: &(dyn Fn(&[f64; 6]) -> bool + Sync)) -> Vec<[f64; 6]> {
-    use rayon::prelude::*;
-    let full = |j: &[f64; 5]| [j[0], j[1], j[2], j[3], j[4], q0[5]];
-    let mut keys: Vec<[f64; 5]> = Vec::new();
-    let mut seed = [q0[0], q0[1], q0[2], q0[3], q0[4]];
-    for t in targets {
-        // 어깨 회전은 목표 방향으로 먼저 돌려 씨앗을 줌(반대쪽 해로 빠지지 않게)
-        seed[0] = t[1].atan2(t[0]);
-        // 앞 해에서 못 풀면 시작 자세를 씨앗으로 다시
-        let mut home = [q0[0], q0[1], q0[2], q0[3], q0[4]];
-        home[0] = seed[0];
-        // 후보(씨앗 × (높이, 물러섬))를 함께 풀고 차례상 첫 성공을 고른다(하나씩 풀던 것과 같은 해)
-        let cands: Vec<([f64; 5], (f64, f64))> = [seed, home].iter().flat_map(|sd| hb.iter().map(|c| (*sd, *c))).collect();
-        let sol = cands.par_iter().find_map_first(|(sd, c)| robot.view_ik_at(*t, sd, std::slice::from_ref(c)).filter(|s| s.pos_err_m < 0.01 && ok(&full(&s.joints))));
-        if let Some(sol) = sol {
-            seed = sol.joints;
-            keys.push(sol.joints);
-        }
-    }
-    let mut out = Vec::new();
-    for k in 0..keys.len().saturating_sub(1) {
-        for i in 0..steps {
-            let t = i as f64 / steps as f64;
-            let mut q = [0.0; 6];
-            for j in 0..5 {
-                q[j] = keys[k][j] + t * (keys[k + 1][j] - keys[k][j]);
-            }
-            q[5] = q0[5];
-            if ok(&q) {
-                out.push(q);
-            }
-        }
-    }
-    out
+    let targets: Vec<(&'static str, V3)> = targets.into_iter().map(|t| ("front", t)).collect();
+    crate::around::safe_path(robot, scene, &targets, &RING_VIEW, steps)
 }
 
 /// 훑기 경로: 책상 위 격자점을 지그재그로 바라보는 IK 자세들 사이를 고르게 잇는다
@@ -431,8 +398,8 @@ pub fn sweep(robot: &Robot, scene: &Scene, steps: usize) -> Vec<[f64; 6]> {
         }
         targets.extend(ys.into_iter().map(|y| [x, y, kin::DESK_Z]));
     }
-    let ok = |q: &[f64; 6]| clear(robot, scene, q);
-    join_views(robot, &scene.q0, &targets, steps, &GRID_VIEW, &ok)
+    let targets: Vec<(&'static str, V3)> = targets.into_iter().map(|t| ("front", t)).collect();
+    crate::around::safe_path(robot, scene, &targets, &GRID_VIEW, steps)
 }
 
 /// 격자 훑기의 카메라 (높이, 물러섬)(m) 후보, 앞에서부터: 가까이 내려다보고, 물체에 가까우면 더 높이

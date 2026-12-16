@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- The arm in the middle of the desk: `path around` looks all the way round (the back with the arm folded over the base), `arm/scenes/center.txt` places 12 objects around it, and `plan pick` reaches objects behind the arm (`config: over`), checking the arm against its own base.
 - The viewer draws the SO-101 arm again, moving with each frame's joint angles (toggle "Robot").
 - `pam-arm plan pick` tries every grasp variant in physics within about a second and returns the winner's 50 Hz joint trajectory for replay on the real arm (`physics` field).
 - `pam-arm --sim <scene> --pick <id>`: wrist-camera frames of the arm picking the object in physics.
@@ -82,6 +83,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- Every `--sim` sweep keeps the whole arm, jaws included, clear of the objects and rises over them when needed, so the physics sweep moves no object.
 - The scene stream header can carry the frame's joint angles; streams without them keep the 176-byte header.
 - A `plan pick` that holds in no physics candidate has status `physics_fail` instead of `ok`.
 - The object layer works at desk distance: object pixels from `--min-depth` (0.1 m on the wrist camera) instead of 0.2 m, true heights and sizes, small objects kept, desk pixels left out of object masks, and pieces of one object merged; on the sim gate the desk finds 10/10 objects with true depth (was 7/10) and mix2 5/7 (was 1/7).
@@ -119,6 +121,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **Breaking:** ObjectSAM segmentation, the SigLIP2 viewer text encoder, Depth Anything V2 depth and the ONNX Runtime dependency; `--seg`, `--conf` and `pam depthcmp` are gone and `--ep` / `--threads` are ignored.
 
 ### Fixed
+- `plan pick` turned the shoulder pan the wrong way when seeding the IK, so objects to the side (around 90°) were unreachable.
 - Live input that arrives slower than its timestamps (model depth) no longer gets every frame dropped as late, so the map and objects keep updating.
 - The gripper seen by the wrist camera no longer enters the point map or the object memory: `pam-arm` clears its pixels from the depth it streams.
 - A scene stream with frames without depth (`pam-arm --sim` without `--depth`) no longer breaks `ondevice --stream`: such frames carry a zero depth block as the format requires.

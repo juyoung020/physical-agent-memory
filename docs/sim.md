@@ -10,7 +10,8 @@ Desk scene for testing the memory without the real arm. `pam-arm --sim` renders 
 assets <dir>                   folder with the object folders (relative to the scene file)
 q <6 joints, rad>              start pose (sweep seed)
 mesh <folder> x y yaw [scale]  object: bottom on the desk, centred at x y (m), turned about z (rad)
-path grid | ring               sweep (default grid)
+desk x0 x1 y0 y1               desk rectangle (m, default -0.6 1.1 -1.0 1.0)
+path grid | ring | around      sweep (default grid)
 ```
 
 | Scene | Objects | Sweep |
@@ -18,6 +19,7 @@ path grid | ring               sweep (default grid)
 | `arm/scenes/desk.txt` | 10 small objects (mugs, bowl, cereal box, toys, mouse, tape, pencil case, crayons) in front of the arm | `grid` |
 | `arm/scenes/ring.txt` | 10 objects around the arm, including large ones: a 4-slice toaster (29 × 32 × 19 cm), a 32 cm cast-iron pan, a 25 cm flower pot, a teapot, a shoe and a backpack | `ring` |
 | `arm/scenes/pick.txt` | 5 objects placed for picking (crayon box, cereal box, triceratops, blue mug, tape) | `grid` |
+| `arm/scenes/center.txt` | The arm in the middle of a 2.2 × 2.0 m desk, 12 objects all around it, 30° apart, 0.22–0.31 m from the base | `around` |
 
 The objects are Google Scanned Objects (CC BY 4.0) in `data/sim/gso/<name>/` (`meshes/model.obj` and `materials/textures/texture.png`).
 Download one with:
@@ -34,9 +36,16 @@ The arm meshes and the wrist camera come from `~/skillarm/models/so101/so101_tas
 - Camera pose and intrinsics come from `kin`: FK of the joint values and the MJCF wrist camera (fovy 39.7°).
 - The desk is a wood-grain plane at z = −0.015 m.
 - The gripper jaws are drawn from the arm meshes, so they show in the lower part of each photo.
-- Every sweep pose keeps the camera looking down at the desk (optical axis at least 17° below horizontal), outside every object's box and more than 6 cm from every object's surface, so the real arm could take the same path. For each desk point `view_ik_at` tries a list of (height, step back) camera placements in order, the low ones first, and takes the first clear one. Poses between two views that come too close to an object are dropped. The clearance covers the camera; the jaws touch the triceratops, the blue mug and the bowl on `desk.txt` and the cereal box on `ring.txt`, and physics pushes those objects (see [Physics](#physics)).
-- `grid` sweep: the camera looks at a 4 × 8 grid of desk points (x 0.22–0.52 m, y −0.35–0.35 m) in a zigzag, mostly 0.16–0.24 m above the desk. 8 steps join each pair, 160 frames on `desk.txt`.
-- `ring` sweep: the shoulder pan turns from −105° to +105° (15° apart) on three circles around the base (radius 0.18, 0.28 and 0.38 m), circle by circle in a zigzag. The camera stands 0.26–0.46 m above the desk point and up to 0.24 m back towards the base. 6 steps join each pair, 144 frames on `ring.txt`.
+- Every sweep keeps the whole arm clear of the objects, so the real arm could take the same path and nothing is pushed (`arm/src/around.rs`):
+  - Each view pose has the camera looking down at the desk (optical axis at least 17° below horizontal), outside every object's box and more than 6 cm from every object's surface.
+  - The arm's skeleton (upper arm → lower arm → wrist → gripper → jaw tip, the moving jaw and the camera, 7 points per segment) stays 4.5 cm from every object box at a view pose and 3.5 cm on the way between views, and 3 cm above the desk. Every arm point stays outside the base cylinder (radius 9 cm, 10 cm high).
+  - For each desk point `view_ik_at` tries a list of (height, step back) camera placements in order, the low ones first, then higher and further back ones, and takes the first clear one.
+  - Two views are joined in a straight joint-space line when it stays clear (checked every 0.02 rad). Otherwise the arm rises to a high pose above the current pan, turns, and comes down. A desk point with no clear view or no clear path is skipped. The start pose rests near the desk, so the first move only has to keep from getting closer to anything.
+  - Each segment is at least 6 frames (8 for `grid`), and no joint moves more than 0.08 rad between frames.
+  - The physics sweep moves 0 objects on `desk`, `ring`, `mix1`, `mix2` and `center`.
+- `grid` sweep: the camera looks at a 4 × 8 grid of desk points (x 0.22–0.52 m, y −0.35–0.35 m) in a zigzag, mostly 0.16–0.24 m above the desk. 361 frames on `desk.txt` (30 of 32 points).
+- `ring` sweep: the shoulder pan turns from −105° to +105° (15° apart) on three circles around the base (radius 0.18, 0.28 and 0.38 m), circle by circle in a zigzag. The camera stands 0.26–0.46 m above the desk point and up to 0.24 m back towards the base. 322 frames on `ring.txt` (32 of 45 points).
+- `around` sweep: the `ring` circles in front (−105° to +105°), then the back (75° to 285°) with the arm folded back over the base (the `over` configuration of [`plan pick`](agent-cli.md)), outer circle first. 507 frames on `center.txt`: 34 front views and 24 back views of 90 points; the 0.18 m circle and the far sides of the 0.38 m circle are out of reach.
 - Ground-truth depth is the optical-axis distance in mm.
 
 ## Physics

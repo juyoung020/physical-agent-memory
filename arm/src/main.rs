@@ -11,6 +11,7 @@
 //!
 //! 세계 좌표 = 팔 받침(MJCF 세계: x 앞, y 왼쪽, z 위). 위치 추적 대신 FK 라 지도 보정 · 그래프 블록은 보내지 않는다.
 mod act;
+mod around;
 mod bench;
 mod check;
 mod depth;
@@ -271,7 +272,9 @@ fn main() {
             path.iter().enumerate().map(|(k, q)| phys::Frame { q: *q, objs: objs.as_ref().map(|o| o[k].clone()).unwrap_or_default() }).collect()
         });
         let moved = frames.iter().filter(|f| !f.objs.is_empty() && f.objs.iter().any(|o| o.is_some())).count();
-        eprintln!("시뮬: 물체 {} 개 · 장면 {} 장 · 물체가 움직인 장 {} · 경로 · 물리 {:.0} ms", scene.objs.len(), frames.len(), moved, t_phys.elapsed().as_secs_f64() * 1e3);
+        // 훑는 동안 한 번이라도 움직인 물체(이름)
+        let moved_objs: Vec<&str> = (0..scene.objs.len()).filter(|&i| frames.iter().any(|f| f.objs.get(i).is_some_and(|o| o.is_some()))).map(|i| scene.objs[i].name.as_str()).collect();
+        eprintln!("시뮬: 물체 {} 개 · 장면 {} 장 · 물체가 움직인 장 {} · 움직인 물체 {} {:?} · 경로 · 물리 {:.0} ms", scene.objs.len(), frames.len(), moved, moved_objs.len(), moved_objs, t_phys.elapsed().as_secs_f64() * 1e3);
         if let Some(d) = &a.sim_save {
             std::fs::create_dir_all(d).unwrap_or_else(|e| fail(&e.to_string()));
             let _ = std::fs::remove_file(d.join("poses.txt"));

@@ -12,6 +12,9 @@ pub type M3 = [[f64; 3]; 3];
 
 /// 실제 책상 평면 높이(모델 틀, m). `~/skillarm/vla/data/real_depth/*/plane.json` 과 같음
 pub const DESK_Z: f64 = -0.015;
+/// 뒤로 넘겨 뻗는 자세 씨앗(어깨 들기 · 팔꿈치 · 손목 굽힘, rad): 어깨 회전 0 에서 집게 기준점이 책상 위 3 cm,
+/// 받침 뒤 약 0.20 · 0.26 · 0.30 · 0.32 m(바깥으로 약 10 · 30 · 45 · 60° 기울어 아래를 향함)
+pub const OVER_ARMS: [[f64; 3]; 4] = [[-1.37, -1.56, -1.63], [-1.63, -1.24, -1.34], [-1.59, -1.56, -0.75], [-1.68, -1.61, -0.38]];
 /// 손목 카메라는 관절 상태보다 약 0.23 s 늦다(카메라 사진 시각 − 0.23 s 의 관절값으로 자세를 구함)
 pub const CAM_LAG_S: f64 = 0.23;
 
@@ -426,11 +429,36 @@ impl Robot {
         }
     }
 
+    /// 세계 점 p 쪽으로 팔을 돌리는 IK 씨앗(팔 자세 이름, 관절 5 개). 어깨 회전 범위(±110°) 안인 것만, 앞 자세부터.
+    /// - "front": 어깨 회전으로 p 쪽을 보고 팔을 앞으로 뻗는 자세(front_arm = 어깨 들기 · 팔꿈치 · 손목 굽힘 씨앗).
+    /// - "over": 어깨 회전으로 p 반대쪽을 보고 어깨 들기 · 팔꿈치를 뒤로 젖혀 받침 위로 넘겨 뻗는 자세(뒤쪽 물체), 씨앗 OVER_ARMS 마다 하나.
+    /// 어깨 회전 축은 받침 원점이 아니라 shoulder 몸체 자리를 지나고, 회전 부호는 FK 로 잰다(이 MJCF 는 + 회전이 오른쪽)
+    pub fn reach_seeds(&self, p: V3, front_arm: [f64; 3]) -> Vec<(&'static str, [f64; 5])> {
+        let q = [0.0; 6];
+        let s = self.body_index("shoulder").map_or([0.0; 3], |i| self.bodies_world(&q)[i].p);
+        let t0 = self.tcp(&q).p;
+        let t1 = self.tcp(&[0.1, 0.0, 0.0, 0.0, 0.0, 0.0]).p;
+        let base_ang = (t0[1] - s[1]).atan2(t0[0] - s[0]);
+        let sign = if (t1[1] - s[1]).atan2(t1[0] - s[0]) > base_ang { 1.0 } else { -1.0 };
+        let ang = (p[1] - s[1]).atan2(p[0] - s[0]);
+        let wrap = |a: f64| (a + std::f64::consts::PI).rem_euclid(2.0 * std::f64::consts::PI) - std::f64::consts::PI;
+        let (lo, hi) = self.limits[0];
+        let mut out = vec![];
+        let pf = sign * wrap(ang - base_ang);
+        if (lo..=hi).contains(&pf) {
+            out.push(("front", [pf, front_arm[0], front_arm[1], front_arm[2], 0.0]));
+        }
+        let pr = sign * wrap(ang - base_ang - std::f64::consts::PI);
+        if (lo..=hi).contains(&pr) {
+            out.extend(OVER_ARMS.iter().map(|o| ("over", [pr, o[0], o[1], o[2], 0.0])));
+        }
+        out
+    }
+
     /// 집게 기준점(gripperframe) 자리 IK: tcp 를 target 에, 접근 축(gripperframe x)을 approach 쪽으로(위에서 누르기 · 밀기).
     /// view_ik 와 같은 감쇠 최소제곱. 관절 5 개(rad)와 위치 오차(m)
     pub fn tcp_ik(&self, target: V3, approach: V3, seed: &[f64; 5]) -> Option<([f64; 5], f64)> {
         let want = unit(approach);
-        let mut q = *seed;
         let f = |q: &[f64; 5]| -> [f64; 6] {
             let t = self.tcp(&[q[0], q[1], q[2], q[3], q[4], 0.0]);
             let ep = sub(target, t.p);
@@ -438,6 +466,30 @@ impl Robot {
             let er = cross(ax, want);
             [ep[0], ep[1], ep[2], 0.05 * er[0], 0.05 * er[1], 0.05 * er[2]]
         };
+        let q = self.dls(seed, f);
+        let e = f(&q);
+        let pe = (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt();
+        (pe < 0.004).then_some((q, pe))
+    }
+
+    /// 접근 축 방향을 풀이에 맡기는 집게 기준점 IK(가능하면 아래로 곧게: 약한 무게로 끌어당김). 받침 위로 넘겨 뒤로 뻗는 자세는
+    /// 손목 굽힘이 범위 끝이라 닿는 점마다 기울기가 하나로 정해지고, 접근 축은 팔 평면(어깨 회전 축과 점을 지나는 세로 평면) 안에 놓인다.
+    /// 손목 돌림은 씨앗 값에 묶는다(돌림이 기준점을 옮겨 버리지 않게). 접근 축이 아래(z 성분 −0.3 아래)를 향한 해만. 관절 5 개와 위치 오차(m)
+    pub fn tcp_ik_free(&self, target: V3, seed: &[f64; 5]) -> Option<([f64; 5], f64)> {
+        let f = |q: &[f64; 5]| -> [f64; 6] {
+            let t = self.tcp(&[q[0], q[1], q[2], q[3], q[4], 0.0]);
+            let ep = sub(target, t.p);
+            [ep[0], ep[1], ep[2], -0.002 * (col(&t.r, 0)[2] + 1.0), 0.1 * (seed[4] - q[4]), 0.0]
+        };
+        let q = self.dls(seed, f);
+        let t = self.tcp(&[q[0], q[1], q[2], q[3], q[4], 0.0]);
+        let pe = norm(sub(target, t.p));
+        (pe < 0.004 && col(&t.r, 0)[2] < -0.3).then_some((q, pe))
+    }
+
+    /// 감쇠 최소제곱(수치 자코비안, 관절 범위 안, 걸음 0.2 rad 상한)으로 오차 f 를 0 으로
+    fn dls(&self, seed: &[f64; 5], f: impl Fn(&[f64; 5]) -> [f64; 6]) -> [f64; 5] {
+        let mut q = *seed;
         for _ in 0..300 {
             let e = f(&q);
             let mut jac = [[0.0; 5]; 6];
@@ -468,9 +520,7 @@ impl Robot {
                 break;
             }
         }
-        let e = f(&q);
-        let pe = (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt();
-        (pe < 0.004).then_some((q, pe))
+        q
     }
 
     /// 확인용 보기 자세: 물체 o 를 카메라 광축 가운데에 두고, 물체 위 h 높이 · 베이스 쪽으로 back 만큼 물러선 카메라 위치.

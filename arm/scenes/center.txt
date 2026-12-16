@@ -1,0 +1,17 @@
+# 받침 둘레 책상: 팔이 책상 가운데, Google Scanned Objects(CC BY 4.0) 12 개가 사방(방향 0–330°, 30° 간격, 반지름 0.22–0.31 m), 책상은 받침 사방 1 m 넘게. 물체 폴더는 data/sim/gso
+assets ../../data/sim/gso
+q -0.0092 -1.790 1.674 1.140 0.0015 -0.164
+desk -1.1 1.1 -1.0 1.0
+path around
+mesh Crayola_Crayons_Washable_24_crayons       0.260  0.000 -0.5
+mesh Razer_Abyssus_Ambidextrous_Gaming_Mouse   0.268  0.155 -0.3
+mesh Great_Dinos_Triceratops_Toy               0.110  0.191  2.0
+mesh Cole_Hardware_Mug_Classic_Blue            0.000  0.290  0.4
+mesh BABY_CAR                                 -0.120  0.208  2.6
+mesh 3M_Vinyl_Tape_Green_1_x_36_yd            -0.268  0.155  0.0
+mesh Great_Dinos_Triceratops_Toy              -0.220  0.000  0.7
+mesh Threshold_Bead_Cereal_Bowl_White         -0.268 -0.155  0.0
+mesh Vans_Cereal_Honey_Nut_Crunch_11_oz_box   -0.125 -0.217  0.6
+mesh Wishbone_Pencil_Case                     -0.000 -0.290  1.2
+mesh BABY_CAR                                  0.110 -0.191 -0.8
+mesh Room_Essentials_Mug_White_Yellow          0.251 -0.145 -1.2

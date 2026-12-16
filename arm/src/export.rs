@@ -41,7 +41,7 @@ pub fn run(scene_p: &Path, out: &Path, robot_xml: &Path) -> Result<usize, String
     }
     let j = json!({
         "w": w, "h": h, "f": intr.f, "fy": intr.fy, "cx": intr.cx, "cy": intr.cy,
-        "desk": {"z": kin::DESK_Z, "rect": sim::DESK_RECT},
+        "desk": {"z": kin::DESK_Z, "rect": scene.desk},
         "stl_dir": abs(&robot_xml.parent().unwrap_or(Path::new(".")).join("assets")),
         "objects": objs, "frames": frames,
     });
