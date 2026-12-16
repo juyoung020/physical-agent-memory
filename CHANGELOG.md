@@ -74,6 +74,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- Physics GPU batch needs 34 % less memory per world (177 KB instead of 268 KB with the default 64 contacts).
 - Depth per photo runs as one CUDA graph (MoGe-2, desk-plane fit and stereo on the GPU): about 19 ms instead of 27 ms, same accuracy.
 - `pam-arm plan pick` takes about 0.1–0.3 s and `pam-arm objects` about 0.1 s, same output (49 scene and memory cases byte-identical, about 3× faster than 0.4 s): the gripper gap transforms each distinct jaw vertex once with one FK per call, the path check skips meshes whose box touches nothing, and scene, memory and meshes load in parallel.
 - The sim renderer runs on the GPU: about 5 ms instead of 60 ms per frame, same pictures.

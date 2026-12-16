@@ -66,15 +66,11 @@ __global__ void k_step_smem(GModel m, char* arena, size_t stride, Caps cap, int 
   for (size_t i = threadIdx.x; i < stride / 8; i += blockDim.x) go[i] = s[i];
 }
 
-// 단계별 시간 (clock64): 세계 하나, 스레드 하나, 공유 메모리
-__global__ void k_prof(GModel m, char* arena, size_t stride, Caps cap, int nstep, long long* t) {
-  extern __shared__ double smem_[];
-  char* sm = (char*)smem_;
-  for (size_t i = threadIdx.x; i < stride / 8; i += blockDim.x) ((double*)sm)[i] = ((double*)arena)[i];
-  __syncthreads();
+// 단계별 시간 (clock64): 세계 0, 스레드 하나
+__global__ void k_prof(GModel m, char* arena, Caps cap, int nstep, long long* t) {
   if (threadIdx.x) return;
   W d;
-  bind(d, sm, m, cap);
+  bind(d, arena, m, cap);
   for (int s = 0; s < nstep; s++) {
     long long c[16];
     int k = 0;
@@ -98,8 +94,7 @@ void Batch::profile(int nstep) {
   long long* t;
   CK(cudaMalloc(&t, 16 * 8));
   CK(cudaMemset(t, 0, 16 * 8));
-  CK(cudaFuncSetAttribute(k_prof, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)stride_));
-  k_prof<<<1, 32, stride_>>>(dm_, arena_, stride_, Caps{nefc_, ncon_}, nstep, t);
+  k_prof<<<1, 32>>>(dm_, arena_, Caps{nefc_, ncon_}, nstep, t);
   long long h[16];
   CK(cudaMemcpy(h, t, 16 * 8, cudaMemcpyDeviceToHost));
   cudaFree(t);

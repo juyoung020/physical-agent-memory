@@ -68,7 +68,8 @@ enum { C_NCON = 0, C_NE, C_NF, C_NL, C_NEFC, C_NISLAND, C_NITER, C_WARN, C_OVERF
 
 constexpr int kDofVecs = 16;  // s_dof 안의 nv 벡터 수
 constexpr int kEfcVecs = 12;  // s_efc 안의 nefc 벡터 수
-constexpr int kColBytes = 128 * 1024;  // 좁은 단계 작업 공간 (세계마다)
+// 좁은 단계 작업 공간 (세계마다): CcdScratch 크기 (FP32 40 068, FP64 65 536 바이트, collide_gjk.h 의 static_assert 가 지킨다)
+constexpr int kColBytes = sizeof(real) == 4 ? 40 * 1024 : 64 * 1024;
 
 // 넓은 단계 정수 작업 크기: 몸체 쌍 2*(2*nb*nb) + SAP 끝점 2*nb + 활성 nb + 몸체 번호 nb + 몸체 쌍 하나의 geom 쌍 2*kColCand
 // (bind 는 장치 포인터 모델로도 불리므로 크기만 쓴다)
