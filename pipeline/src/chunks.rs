@@ -587,6 +587,52 @@ impl ChunkMap {
         self.occ = occ;
     }
 
+    /// 세계 축 상자(lo–hi) 안의 점을 지도에서 뺀다(집게가 쥔 물체를 떼어 감: 그 물체는 물체 기억이 집게와 함께 옮긴다).
+    /// 닫은 청크는 점을, 쌓는 청크는 TSDF 칸을 안 본 칸으로 되돌린다. 뺀 점 · 칸 수
+    pub fn cut(&mut self, lo: &V3, hi: &V3) -> usize {
+        let inside = |p: &V3| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]);
+        let vox = self.vox;
+        let mut n = 0;
+        for c in &mut self.chunks {
+            let (r, p0) = (c.r, c.p);
+            let world = |q: &[i16; 3]| add(&mv(&r, &[q[0] as f64 * 1e-3, q[1] as f64 * 1e-3, q[2] as f64 * 1e-3]), &p0);
+            if let Some(t) = c.tsdf.as_mut() {
+                for (k, blk) in t.blocks.iter_mut() {
+                    let b = unkey(*k);
+                    for z in 0..BS {
+                        for y in 0..BS {
+                            for x in 0..BS {
+                                let qc = [(b[0] * BS as i64 + x as i64) as f64, (b[1] * BS as i64 + y as i64) as f64, (b[2] * BS as i64 + z as i64) as f64].map(|v| (v + 0.5) * vox);
+                                let v = &mut blk[vi(x, y, z)];
+                                if v.w > 0.0 && inside(&add(&mv(&r, &qc), &p0)) {
+                                    *v = Vox::default();
+                                    n += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if c.all.iter().any(|q| inside(&world(q))) {
+                let keep: Vec<bool> = c.all.iter().map(|q| !inside(&world(q))).collect();
+                n += keep.iter().filter(|k| !**k).count();
+                let mut it = keep.iter();
+                c.all_col.retain(|_| *it.next().unwrap());
+                if c.miss.len() == keep.len() {
+                    let mut it = keep.iter();
+                    c.miss.retain(|_| *it.next().unwrap());
+                }
+                c.all.retain(|q| !inside(&world(q)));
+                retain_pts(&mut c.pts, &mut c.col, |q| !inside(&world(q)));
+                c.ver += 1;
+            }
+        }
+        if n > 0 {
+            self.dedupe();
+        }
+        n
+    }
+
     /// 앞 청크 점과 겹쳐 뺀 표면 점 수(지금 자세 기준)
     pub fn n_dup(&self) -> usize {
         self.chunks.iter().map(|c| c.all.len() - c.pts.len()).sum()
@@ -709,9 +755,6 @@ fn mul(a: &(M3, V3), b: &(M3, V3)) -> (M3, V3) {
     (mm(&a.0, &b.0), add(&mv(&a.0, &b.1), &a.1))
 }
 
-fn transpose(m: &M3) -> M3 {
-    [[m[0][0], m[1][0], m[2][0]], [m[0][1], m[1][1], m[2][1]], [m[0][2], m[1][2], m[2][2]]]
-}
 
 fn rot_angle(a: &M3, b: &M3) -> f64 {
     let t: f64 = (0..3).map(|i| (0..3).map(|j| a[i][j] * b[i][j]).sum::<f64>()).sum();
@@ -752,6 +795,26 @@ mod tests {
         let w = world(&m, 0);
         assert!(w.len() > 1000, "{}", w.len());
         assert!(w.iter().all(|p| (p[2] - 1.503).abs() < 0.005));
+    }
+
+    #[test]
+    fn cut_removes_points_in_box() {
+        // 닫힌 청크 평면에서 x < 0 쪽 상자를 떼면 그 안 점은 0, 밖 점은 그대로
+        let mut m = ChunkMap::new(0.02, 2);
+        let g = grid(|_, _| 1.503);
+        for s in 0..3 {
+            m.add(Some(s), &I, &[0.0; 3], &frame(&g));
+        }
+        m.close_last();
+        let before = world(&m, 0);
+        let (lo, hi) = ([-1.0, -1.0, 1.4], [0.0, 1.0, 1.6]);
+        let inn = |p: &V3| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]);
+        let n_in = before.iter().filter(|p| inn(p)).count();
+        assert!(n_in > 100);
+        assert!(m.cut(&lo, &hi) >= n_in);
+        let after = world(&m, 0);
+        assert_eq!(after.iter().filter(|p| inn(p)).count(), 0);
+        assert_eq!(after.len(), before.len() - n_in);
     }
 
     #[test]

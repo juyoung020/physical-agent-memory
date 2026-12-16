@@ -21,6 +21,10 @@ pub fn mm(a: &M3, b: &M3) -> M3 {
     r
 }
 
+pub fn transpose(m: &M3) -> M3 {
+    std::array::from_fn(|i| std::array::from_fn(|j| m[j][i]))
+}
+
 pub fn add(a: &V3, b: &V3) -> V3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }

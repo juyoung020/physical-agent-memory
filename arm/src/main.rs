@@ -19,6 +19,7 @@ mod eval;
 mod export;
 mod forget;
 mod grip;
+mod held;
 mod phys;
 mod quality;
 mod scan;
@@ -36,6 +37,8 @@ struct Args {
     sim_save: Option<PathBuf>,
     /// --sim 에서 이 물체(장면 순서 번호)를 물리로 집는 장면을 보낸다
     pick: Option<u64>,
+    /// --pick-at: 쥘 자리(물체 가운데에서 긴 축을 따라 mm)
+    pick_at: f64,
     fps: f64,
     robot: PathBuf,
     calib: Option<PathBuf>,
@@ -48,13 +51,13 @@ struct Args {
 fn usage() -> ! {
     eprintln!(
         "pam-arm objects <기억 폴더 | 장면> [--floor-z m]
-         pam-arm plan pick <기억 폴더 | 장면> <id> [--scene <장면>] [--shots <폴더>] [--floor-z m]
+         pam-arm plan pick <기억 폴더 | 장면> <id> [--scene <장면>] [--shots <폴더>] [--at mm] [--floor-z m]
          pam-arm check <장면> <기억 폴더> [--floor-z m]
          pam-arm depth-bench <폴더>... [--depth <공급자>] [--every N] [--note 글]
          pam-arm sim-export <장면> <폴더>
          pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--then <장면 B> [--then-part a:b]] [--pass <메쉬> [--pass-part a:b] [--pass-line x0,y0:x1,y1 [--pass-yaw rad]]] [--exit]
          pam-arm quality <장면> <기억 폴더> [--floor-z m] [--robot <MJCF>] [--depth-eval <json>]
-\n         pam-arm (--replay <기록>... | --live <서보 주소:7755> <카메라 주소:7756> | --sim <장면> [--pick <id>] [--sim-save <폴더>] [--fps N]) [--robot <MJCF>] [--calib <json>]\n\
+\n         pam-arm (--replay <기록>... | --live <서보 주소:7755> <카메라 주소:7756> | --sim <장면> [--pick <id> [--pick-at mm]] [--sim-save <폴더>] [--fps N]) [--robot <MJCF>] [--calib <json>]\n\
          \x20       [--depth none|gt|da3file:<파일>|<모델>:<onnx>[#맞춤][+mvs]] [--out -|<파일>] [--every N] [--lag 초]"
     );
     std::process::exit(2)
@@ -67,6 +70,7 @@ fn args() -> Args {
         sim: None,
         sim_save: None,
         pick: None,
+        pick_at: 0.0,
         fps: 0.0,
         robot: home("~/skillarm/models/so101/so101_task_robot.xml"),
         calib: std::env::var("PAM_CALIB").ok().map(PathBuf::from),
@@ -93,6 +97,7 @@ fn args() -> Args {
             "--fps" => a.fps = next(&mut i).parse::<f64>().unwrap_or_else(|_| usage()),
             "--sim-save" => a.sim_save = Some(next(&mut i).into()),
             "--pick" => a.pick = Some(next(&mut i).parse::<u64>().unwrap_or_else(|_| usage())),
+            "--pick-at" => a.pick_at = next(&mut i).parse::<f64>().unwrap_or_else(|_| usage()),
             "--robot" => a.robot = next(&mut i).into(),
             "--calib" => a.calib = Some(next(&mut i).into()),
             "--depth" => a.depth = next(&mut i),
@@ -131,8 +136,9 @@ fn stream_joints(robot: &kin::Robot, q: &[f64; 6]) -> Vec<f32> {
     (0..6).map(|i| (q[i] + robot.joint_offset[i]) as f32).collect()
 }
 
-/// 장면 하나를 OutFrame 으로: 사진 풀기 · FK 자세 · 내부 파라미터 · 깊이(mm, u16)
-fn frame(robot: &kin::Robot, grip: Option<&grip::Grip>, dp: &mut depth::Provider, seq: u64, t: f64, jpg: &[u8], name: &str, q: &[f64; 6]) -> Result<OutFrame, String> {
+/// 장면 하나를 OutFrame 으로: 사진 풀기 · FK 자세 · 내부 파라미터 · 깊이(mm, u16) · 쥔 물체(집게 각으로 판정, 그 화소는 깊이에서 지움)
+#[allow(clippy::too_many_arguments)]
+fn frame(robot: &kin::Robot, grip: Option<&grip::Grip>, hold: &mut held::RealTracker, dp: &mut depth::Provider, seq: u64, t: f64, jpg: &[u8], name: &str, q: &[f64; 6]) -> Result<OutFrame, String> {
     let img = image::load_from_memory(jpg).map_err(|e| format!("{name}: {e}"))?.to_rgb8();
     let (w, h) = (img.width() as usize, img.height() as usize);
     let cam = robot.camera(q);
@@ -141,6 +147,10 @@ fn frame(robot: &kin::Robot, grip: Option<&grip::Grip>, dp: &mut depth::Provider
     let mut d = dp.depth(&rgb, w, h, name, &cam, &intr)?;
     if let (Some(g), Some(mm)) = (grip, d.as_mut()) {
         g.clear(robot, q, &intr, mm);
+    }
+    let hd = hold.update(t, q, &cam, &robot.tcp(q));
+    if let (Some(hd), Some(mm)) = (&hd, d.as_mut()) {
+        hd.clear(&intr, mm);
     }
     let mut f = OutFrame {
         seq,
@@ -158,6 +168,7 @@ fn frame(robot: &kin::Robot, grip: Option<&grip::Grip>, dp: &mut depth::Provider
         // FK 자세는 중력(받침 z 위)에 맞춰져 있다: 받는 쪽은 수평 합의 없이 그대로 쓴다
         flags: slam::stream::GRAVITY,
         joints: stream_joints(robot, q),
+        grasp: hd.map(|h| h.grasp),
         ..Default::default()
     };
     if let Some(mm) = d {
@@ -210,7 +221,7 @@ fn main() {
         quality::print(&j);
         return;
     }
-    // pam-arm objects <기억 폴더 | 장면> … · pam-arm plan pick <기억 폴더 | 장면> <id> [--scene <장면>] [--shots <폴더>] [--floor-z m] [--robot <MJCF>]
+    // pam-arm objects <기억 폴더 | 장면> … · pam-arm plan pick <기억 폴더 | 장면> <id> [--scene <장면>] [--shots <폴더>] [--at mm] [--floor-z m] [--robot <MJCF>]
     if matches!(v.first().map(String::as_str), Some("objects" | "plan")) {
         let opt = |k: &str| v.iter().position(|x| x == k).and_then(|i| v.get(i + 1)).cloned();
         let fz = opt("--floor-z").and_then(|x| x.parse().ok()).unwrap_or(kin::DESK_Z);
@@ -222,7 +233,7 @@ fn main() {
             let (Some("pick"), Some(mem), Some(id)) = (v.get(1).map(String::as_str), v.get(2), v.get(3).and_then(|x| x.trim_start_matches('O').parse().ok())) else { usage() };
             let sc = opt("--scene").map(PathBuf::from);
             let shots = opt("--shots").map(PathBuf::from);
-            act::plan_pick(&act::PickOpt { mem: Path::new(mem), id, floor_z: fz, robot: &robot, scene: sc.as_deref(), shots: shots.as_deref(), record: 0 })
+            act::plan_pick(&act::PickOpt { mem: Path::new(mem), id, floor_z: fz, robot: &robot, scene: sc.as_deref(), shots: shots.as_deref(), record: 0, at: opt("--at").and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0) / 1000.0 })
         };
         println!("{}", serde_json::to_string_pretty(&j.unwrap_or_else(|e| fail(&e))).unwrap());
         return;
@@ -256,7 +267,7 @@ fn main() {
         let frames: Vec<phys::Frame> = std::thread::scope(|sc| {
             sc.spawn(|| rd.prepare(&robot, &scene));
             if let Some(id) = a.pick {
-                let o = act::PickOpt { mem: sp, id, floor_z: kin::DESK_Z, robot: &a.robot, scene: None, shots: None, record: phys::STEPS_PER_S / 10 };
+                let o = act::PickOpt { mem: sp, id, floor_z: kin::DESK_Z, robot: &a.robot, scene: None, shots: None, record: phys::STEPS_PER_S / 10, at: a.pick_at / 1000.0 };
                 let (j, f) = act::plan_pick_run(&o).unwrap_or_else(|e| fail(&e));
                 eprintln!("{}", serde_json::to_string_pretty(&j).unwrap());
                 if f.is_empty() {
@@ -269,7 +280,7 @@ fn main() {
             let m = hp.join().unwrap().unwrap_or_else(|e| fail(&e));
             let mut ps = phys::PhysScene::new(&m, &scene.q0).unwrap_or_else(|e| fail(&e));
             let objs = ps.sweep(&scene.q0, &path);
-            path.iter().enumerate().map(|(k, q)| phys::Frame { q: *q, objs: objs.as_ref().map(|o| o[k].clone()).unwrap_or_default() }).collect()
+            path.iter().enumerate().map(|(k, q)| phys::Frame { q: *q, objs: objs.as_ref().map(|o| o[k].clone()).unwrap_or_default(), held: false }).collect()
         });
         let moved = frames.iter().filter(|f| !f.objs.is_empty() && f.objs.iter().any(|o| o.is_some())).count();
         // 훑는 동안 한 번이라도 움직인 물체(이름)
@@ -278,6 +289,7 @@ fn main() {
         if let Some(d) = &a.sim_save {
             std::fs::create_dir_all(d).unwrap_or_else(|e| fail(&e.to_string()));
             let _ = std::fs::remove_file(d.join("poses.txt"));
+            let _ = std::fs::remove_file(d.join("held.txt"));
         }
         let mut ev = eval::DepthEval::default();
         // 그릴 장은 every 장마다 하나. 두 장을 미리 GPU 에 올려 두어, 한 장을 받는 동안에도 GPU 가 다음 장을 그린다
@@ -333,6 +345,19 @@ fn main() {
                     p
                 }
             };
+            // 집는 중 두 턱이 물체에 닿아 있으면 쥔 물체(물리 자세): 머리에 싣고 그 화소는 깊이에서 지움
+            let hd = a.pick.filter(|_| fr.held).map(|id| {
+                let (i, o) = (id as usize, &scene.objs[id as usize]);
+                held::Held::sim(i, &cam, o.center, o.extent, fr.objs.get(i).and_then(|x| x.as_ref()))
+            });
+            if let (Some(dir), Some(id)) = (&a.sim_save, a.pick) {
+                // 집는 물체의 물리 자세(세계, 3×4 행 우선: 놓인 중심을 원점으로) 와 쥠: 뷰어가 그린 자리와 견주는 데 쓴다
+                use std::io::Write;
+                let (r, p) = held::sim_pose(scene.objs[id as usize].center, fr.objs.get(id as usize).and_then(|x| x.as_ref()));
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("held.txt")) {
+                    let _ = writeln!(f, "{k} {} {} {} {} {} {} {} {} {} {} {} {} {}", fr.held as u8, r[0][0], r[0][1], r[0][2], p[0], r[1][0], r[1][1], r[1][2], p[1], r[2][0], r[2][1], r[2][2], p[2]);
+                }
+            }
             let mut f = OutFrame {
                 seq,
                 t: k as f64 * 0.1,
@@ -347,10 +372,14 @@ fn main() {
                 color_is_rgb: true,
                 flags: slam::stream::GRAVITY,
                 joints: stream_joints(&robot, q),
+                grasp: hd.as_ref().map(|h| h.grasp),
                 ..Default::default()
             };
             if let (Some(g), Some(mm)) = (&grip, d.as_mut()) {
                 g.clear(&robot, q, &intr, mm);
+            }
+            if let (Some(hd), Some(mm)) = (&hd, d.as_mut()) {
+                hd.clear(&intr, mm);
             }
             if let Some(mm) = d {
                 f.depth_per_m = 1000.0;
@@ -368,6 +397,7 @@ fn main() {
             }
         }
     } else if !a.replay.is_empty() {
+        let mut hold = held::RealTracker::default();
         for r in &a.replay {
             let items = source::load(r, a.lag).unwrap_or_else(|e| fail(&e));
             eprintln!("{}: {} 장", r.display(), items.len());
@@ -384,7 +414,7 @@ fn main() {
                     }
                 };
                 let name = it.jpg.to_string_lossy().into_owned();
-                match frame(&robot, grip.as_ref(), &mut dp, seq, it.t, &jpg, &name, &kin::rec_to_rad(&it.state)) {
+                match frame(&robot, grip.as_ref(), &mut hold, &mut dp, seq, it.t, &jpg, &name, &kin::rec_to_rad(&it.state)) {
                     Ok(f) => {
                         if !w.push(f) {
                             break;
@@ -396,6 +426,7 @@ fn main() {
         }
     } else if let Some((servo, camera)) = &a.live {
         let live = source::start_live(servo.clone(), camera.clone());
+        let mut hold = held::RealTracker::default();
         let mut last = 0u64;
         loop {
             let got = live.frame.lock().unwrap().clone();
@@ -417,7 +448,7 @@ fn main() {
             if ticks.len() < 6 {
                 continue;
             }
-            match frame(&robot, grip.as_ref(), &mut dp, seq, t, &jpg, &format!("live/{n}"), &kin::ticks_to_rad(&ticks)) {
+            match frame(&robot, grip.as_ref(), &mut hold, &mut dp, seq, t, &jpg, &format!("live/{n}"), &kin::ticks_to_rad(&ticks)) {
                 Ok(f) => {
                     if !w.push(f) {
                         break;

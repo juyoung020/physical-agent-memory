@@ -33,18 +33,20 @@ const LIFT_UP: f64 = 0.12;
 const STEPS: usize = 15;
 
 /// 기억 물체 하나(세계 m)
+#[derive(Clone)]
 pub struct Obj {
     pub id: u64,
     pub name: String,
     pub state: String,
     pub last_seen: f64,
     pub n_obs: u64,
-    /// 바닥 자리 가운데(x, y), 주축 방향(rad), 주축 · 부축 폭, 윗면 z
+    /// 바닥 자리 가운데(x, y), 주축 방향(rad), 주축 · 부축 폭, 윗면 · 밑면 z(밑면: 놓인 물체는 책상, 집게가 쥔 물체는 들린 높이)
     pub c: [f64; 2],
     pub yaw: f64,
     pub len: f64,
     pub wid: f64,
     pub top: f64,
+    pub bottom: f64,
     pub n_pts: usize,
 }
 
@@ -105,6 +107,7 @@ pub fn load(mem: &Path, floor_z: f64) -> Result<Vec<Obj>, String> {
             len: ext[0].max(ext[1]),
             wid: ext[0].min(ext[1]),
             top: kin::DESK_Z + ext[2],
+            bottom: kin::DESK_Z,
             n_pts: pts.len(),
         };
         out.push(shape(base, &pts));
@@ -131,6 +134,7 @@ pub fn load_scene(scene: &sim::Scene) -> Vec<Obj> {
                 len: m.extent[0].max(m.extent[1]),
                 wid: m.extent[0].min(m.extent[1]),
                 top: m.center[2] + m.extent[2] / 2.0,
+                bottom: m.center[2] - m.extent[2] / 2.0,
                 n_pts: pts.len(),
             };
             shape(base, &pts)
@@ -159,7 +163,9 @@ fn shape(base: Obj, pts: &[V3]) -> Obj {
         let mut zs: Vec<f64> = pts.iter().map(|p| p[2]).collect();
         let (u0, u1, v0, v1) = (pct(&mut us, 0.03), pct(&mut us, 0.97), pct(&mut vs, 0.03), pct(&mut vs, 0.97));
         let (uc, vc) = ((u0 + u1) / 2.0, (v0 + v1) / 2.0);
-        Obj { c: [c * uc - s * vc, s * uc + c * vc], yaw, len: u1 - u0, wid: v1 - v0, top: pct(&mut zs, 0.95), ..base }
+        // 밑면: 집게가 쥔 물체만 점으로(놓인 물체는 책상)
+        let bottom = if base.state == "held" { pct(&mut zs, 0.05) } else { base.bottom };
+        Obj { c: [c * uc - s * vc, s * uc + c * vc], yaw, len: u1 - u0, wid: v1 - v0, top: pct(&mut zs, 0.95), bottom, ..base }
     }
 }
 
@@ -346,7 +352,8 @@ pub fn objects(mem: &Path, floor_z: f64, robot_xml: &Path) -> Result<Value, Stri
             json!({
                 "id": o.id, "name": o.name, "state": o.state, "last_seen_s": o.last_seen, "n_obs": o.n_obs,
                 "center_mm": [r1(o.c[0] * 1000.0), r1(o.c[1] * 1000.0)],
-                "size_mm": {"long": r1(o.len * 1000.0), "short": r1(o.wid * 1000.0), "height": r1((o.top - kin::DESK_Z) * 1000.0)},
+                "size_mm": {"long": r1(o.len * 1000.0), "short": r1(o.wid * 1000.0), "height": r1((o.top - o.bottom) * 1000.0)},
+                "z_range_mm": [r1(o.bottom * 1000.0), r1(o.top * 1000.0)],
                 "long_axis_deg": r1(o.yaw.to_degrees()),
                 "dist_from_base_mm": r1(o.c[0].hypot(o.c[1]) * 1000.0),
                 "graspable_width": o.wid + GRIP_CLEAR <= open,
@@ -425,6 +432,8 @@ pub struct PickOpt<'a> {
     pub shots: Option<&'a Path>,
     /// 물리 실행에서 이 단계마다 그릴 장을 남긴다(0 = 남기지 않음, `--sim --pick`)
     pub record: usize,
+    /// 쥘 자리: 물체 가운데에서 긴 축을 따라 이만큼(m, 0 = 가운데). 긴 물체를 한쪽 끝에서 쥘 때
+    pub at: f64,
 }
 
 /// 위에서 집기 계획(JSON). status: ok · not_found · too_wide · unreachable · collision · physics_fail
@@ -543,6 +552,15 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     let slack = if src_scene.is_some() { 0.0 } else { OPEN_SLACK };
     let Some(t) = objs.iter().find(|x| x.id == o.id) else {
         return Ok((json!({"status": "not_found", "id": o.id, "ids": objs.iter().map(|x| x.id).collect::<Vec<_>>()}), vec![]));
+    };
+    // 한쪽 끝에서 쥐기: 쥘 자리를 긴 축을 따라 옮긴 물체로 계획한다(닫는 축은 그대로 짧은 축)
+    let shifted;
+    let t = if o.at != 0.0 {
+        let (s, c) = t.yaw.sin_cos();
+        shifted = Obj { c: [t.c[0] + c * o.at, t.c[1] + s * o.at], ..t.clone() };
+        &shifted
+    } else {
+        t
     };
     // 출처가 장면이면 그 장면이 곧 진짜(--scene 없이도 진짜 물체 검사)
     let scene = match scene_arg {

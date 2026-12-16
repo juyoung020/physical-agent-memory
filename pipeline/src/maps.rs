@@ -248,6 +248,16 @@ pub struct Crop {
     pub depth: std::sync::Arc<Vec<u16>>, // 기록 스레드·사진 벡터와 복사 없이 나눠 씀
 }
 
+/// 쥔 순간의 물체 모습(세계): 쥔 동안 칸 · 자리 · 크기는 늘 이것에서 옮겨 만든다
+#[derive(Clone)]
+pub struct Grip0 {
+    pub pose: (crate::geom::M3, V3),
+    pub cells: std::sync::Arc<FastMap<u64, OV>>,
+    pub support: FastMap<u64, u32>,
+    pub pos: V3,
+    pub extent: [f64; 3],
+}
+
 #[derive(Clone)]
 pub struct Obj {
     pub id: u32,
@@ -269,6 +279,11 @@ pub struct Obj {
     /// 옮겨짐 잇기: 사라진 물체 → 그 뒤 새로 생긴 닮은 물체(같은 것이 다른 자리로 감). 새 물체는 옛 id · 옛 자리를, 옛 물체는 새 id 를 든다
     pub moved_from: Option<(u32, V3)>,
     pub moved_to: Option<u32>,
+    /// 집게가 쥐고 있음(상태 held): 물체 틀 → 세계 자세(점 · 자리는 이 자세로 옮겨 둔 것). 놓으면 None
+    pub carry: Option<(crate::geom::M3, V3)>,
+    /// 쥔 순간의 모습(자세 · 칸 · 굵은 칸 · 자리 · 크기): 장마다 이것을 (지금 × 쥔 순간⁻¹) 로 한 번에 옮긴다
+    /// (지난 장 칸을 다시 옮기면 칸 맞춤 반올림이 쌓여 칸이 합쳐지며 줄고 크기는 커지기만 한다)
+    pub carry0: Option<Box<Grip0>>,
     /// 칸(점 칸 키) → 잇달아 빈 곳으로 보인 장면 수(닿으면 지움): CELL_CARVE_N 이면 그 칸을 뺌
     pub free: FastMap<u64, u8>,
     /// 칸 빔을 마지막으로 센 카메라 자리: 1 cm 넘게 움직여야 다시 셈(가만히 선 카메라의 같은 깊이 오차를 여러 번 세지 않게)
@@ -561,7 +576,7 @@ impl Memory {
         for (id, n) in cand {
             let i = self.at[&id] as usize;
             let o = &self.objs[i];
-            if o.state == "gone" || !compat(&o.name, name) {
+            if o.state == "gone" || o.carry.is_some() || !compat(&o.name, name) {
                 continue;
             }
             let d = crate::geom::norm(&crate::geom::sub(&o.pos, c));
@@ -616,7 +631,7 @@ impl Memory {
                 let g = gcell(&c);
                 self.objs.push(Obj {
                     id, name: name.into(), votes: FastMap::default(), score: 0.0, n_obs: 0, first_pos: c, pos: c,
-                    extent: ext, last_seen: stamp, absent: 0.0, absent_cam: None, absent_spread: false, state: "seen", moved_from: None, moved_to: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
+                    extent: ext, last_seen: stamp, absent: 0.0, absent_cam: None, absent_spread: false, state: "seen", moved_from: None, moved_to: None, carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
                     crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![],
                     mdirty: true, solid: Default::default(), hist: Default::default(), emb: None, gcell: g,
                 });
@@ -789,7 +804,7 @@ impl Memory {
         // 몇 번 안 보였고 분할 점수도 낮은 물체(책상 모서리 · 뭉개진 조각: 이름을 붙여도 대개 틀림)도 같은 때 지움
         // 이름이 붙은 물체(사진으로 확실한 이름)는 지우지 않음: 몇 번만 본 진짜 물체(로봇 등)를 기억에서 잃지 않게
         let weak = |o: &Obj| o.n_obs <= 2 || (o.n_obs < WEAK_OBS && o.score < WEAK_SCORE && crate::embed::name(o.id, o.name != "object").is_none());
-        let del: Vec<bool> = self.objs.iter().map(|o| weak(o) && now - o.last_seen > 3.0 && ns.saturating_sub(o.last_seg) >= 8).collect();
+        let del: Vec<bool> = self.objs.iter().map(|o| o.carry.is_none() && weak(o) && now - o.last_seen > 3.0 && ns.saturating_sub(o.last_seg) >= 8).collect();
         if !del.contains(&true) {
             return 0;
         }
@@ -803,6 +818,80 @@ impl Memory {
         self.objs.retain(|_| !*it.next().unwrap());
         self.reseat();
         n0 - self.objs.len()
+    }
+
+    /// 집게가 물체 id 를 쥠: 상태 held, 물체 틀 자세 pose(지금 기억한 점이 이 자세에 있다고 봄). 쥔 동안 관측 · 빈 자리 · 병합 · 지우기에서 빠진다
+    pub fn hold(&mut self, id: u32, pose: (crate::geom::M3, V3)) -> bool {
+        let Some(&i) = self.at.get(&id) else { return false };
+        let o = &mut self.objs[i as usize];
+        o.state = "held";
+        o.carry = Some(pose);
+        o.carry0 = Some(Box::new(Grip0 { pose, cells: o.cells.clone(), support: o.support.clone(), pos: o.pos, extent: o.extent }));
+        (o.absent, o.absent_cam, o.absent_spread, o.free_cam) = (0.0, None, false, None);
+        o.free.clear();
+        o.dirty = true;
+        true
+    }
+
+    /// 쥔 물체를 새 물체 틀 자세로: 칸 · 굵은 칸 · 자리 · 크기를 (새 자세 × 옛 자세⁻¹) 만큼 옮긴다
+    pub fn carry_to(&mut self, id: u32, pose: (crate::geom::M3, V3)) {
+        use crate::geom::*;
+        let Some(&i) = self.at.get(&id) else { return };
+        let i = i as usize;
+        let Some(g0) = self.objs[i].carry0.take() else { return };
+        let (r0, p0) = g0.pose;
+        // d = 지금 × 쥔 순간⁻¹: R = Rn R0ᵀ, t = pn − R p0
+        let r = mm(&pose.0, &transpose(&r0));
+        let t = sub(&pose.1, &mv(&r, &p0));
+        let (vox, sup) = (self.vox, self.sup);
+        let Memory { objs, index, .. } = self;
+        let o = &mut objs[i];
+        for k in o.support.keys() {
+            index.remove(*k, o.id);
+        }
+        let mut cells: FastMap<u64, OV> = FastMap::default();
+        let mut support: FastMap<u64, u32> = FastMap::default();
+        for v in g0.cells.values() {
+            let n = v.n as f64;
+            let m = [v.sum[0] as f64 / n, v.sum[1] as f64 / n, v.sum[2] as f64 / n];
+            let q = add(&mv(&r, &m), &t);
+            let s = g0.support.get(&key(&m, sup)).copied().unwrap_or(0);
+            let e = support.entry(key(&q, sup)).or_insert(0);
+            *e = (*e).max(s);
+            let c = cells.entry(key(&q, vox)).or_insert(OV { sum: [0.0; 3], n: 0, col: v.col, best: v.best });
+            for k in 0..3 {
+                c.sum[k] += (q[k] * n) as f32;
+            }
+            c.n += v.n;
+            if v.best < c.best {
+                (c.best, c.col) = (v.best, v.col);
+            }
+        }
+        for k in support.keys() {
+            index.add(*k, o.id);
+        }
+        (o.cells, o.support) = (std::sync::Arc::new(cells), support);
+        // 크기는 쥔 순간 상자를 돈 만큼 돌려 감싸는 축 상자(점 파일을 쓸 때 점으로 다시 잼)
+        let e = g0.extent;
+        o.extent = [0, 1, 2].map(|a| (0..3).map(|b| r[a][b].abs() * e[b]).sum());
+        o.pos = add(&mv(&r, &g0.pos), &t);
+        o.carry0 = Some(g0);
+        o.carry = Some(pose);
+        o.dirty = true;
+        o.changed();
+        self.moved(i);
+    }
+
+    /// 놓음: 지금 자리에 다시 놓인 보통 물체로(상태 seen, 빈 자리 증거는 새로 셈)
+    pub fn release(&mut self, id: u32) {
+        let Some(&i) = self.at.get(&id) else { return };
+        let o = &mut self.objs[i as usize];
+        o.state = "seen";
+        (o.carry, o.carry0) = (None, None);
+        (o.absent, o.absent_cam, o.absent_spread, o.free_cam) = (0.0, None, false, None);
+        o.free.clear();
+        o.dirty = true;
+        o.changed();
     }
 
     /// 병합(HOV-SG·ConceptGraphs 방식): 따로 생긴 두 물체가 같은 것이면 합친다. 규칙은 [`same_thing`].
@@ -1078,7 +1167,7 @@ impl Memory {
         // 칸마다 판정(칸 키, 상자 안, 빔이면 true · 닿음이면 false)
         let mut cls: Vec<(u64, bool, bool)> = Vec::new();
         for o in objs.iter_mut() {
-            if o.state == "gone" || o.n_obs < ABSENT_MIN_OBS {
+            if o.state == "gone" || o.carry.is_some() || o.n_obs < ABSENT_MIN_OBS {
                 continue;
             }
             // 중심이 카메라 앞 범위 밖이거나 상자 반지름만큼 넓힌 화면 밖이면 볼 것도 없다
@@ -1188,7 +1277,7 @@ impl Memory {
         let mut pairs: Vec<(f32, usize, usize)> = vec![];
         for (i, a) in self.objs.iter().enumerate().filter(|(_, o)| o.state == "gone" && o.moved_to.is_none() && o.n_obs >= ABSENT_MIN_OBS) {
             for (j, b) in self.objs.iter().enumerate() {
-                if b.state == "gone" || b.moved_from.is_some() || b.n_obs < ABSENT_MIN_OBS || b.segs.first().is_none_or(|&s| s <= a.last_seg) || !compat(&a.name, &b.name) {
+                if b.state == "gone" || b.carry.is_some() || b.moved_from.is_some() || b.n_obs < ABSENT_MIN_OBS || b.segs.first().is_none_or(|&s| s <= a.last_seg) || !compat(&a.name, &b.name) {
                     continue;
                 }
                 let sz = |o: &Obj| {
@@ -1464,6 +1553,10 @@ fn emb_cos(a: &Obj, b: &Obj) -> Option<f32> {
 /// 다른 물체: 이름이 호환 표([`compat`]) 밖, 한 장면에서 따로 검출된 적 있음([`seen_together`]), 합친 상자가 전형 크기 × SIZE_CAP 을 넘음([`too_big`]).
 /// 칸 겹침은 큰 쪽의 굳은 칸으로 센다
 fn same_thing(a: &Obj, b: &Obj, inter: usize, sup: f64) -> bool {
+    // 쥔 물체는 놓을 때까지 다른 물체와 합치지 않음(자리가 집게를 따라 바뀌는 중)
+    if a.carry.is_some() || b.carry.is_some() {
+        return false;
+    }
     let (frag_in, frag_ovl) = (0.7f32, 0.2f32); // 조각: 굳은 칸 70 % 가 상대 칸 안, 전체 칸 겹침 20 % 이상
     if too_big((&a.name, &a.pos, &a.extent), (&b.name, &b.pos, &b.extent), 0.0) {
         return false;
@@ -1769,6 +1862,37 @@ mod tests {
     /// 두 벡터의 코사인이 c 가 되게
     fn vecs(a: u32, b: u32, c: f32) -> impl Fn(u32) -> Option<Vec<f32>> {
         move |id| if id == a { Some(vec![1.0, 0.0]) } else if id == b { Some(vec![c, (1.0 - c * c).sqrt()]) } else { None }
+    }
+
+    #[test]
+    fn held_object_moves_rigidly_and_is_released() {
+        // 쥔 물체: 칸 · 자리가 쥔 자세의 바뀜(돌림 포함)만큼 통째로 옮겨지고, 그동안 관측 맞추기에서 빠지며, 놓으면 보통 물체로
+        let mut m = Memory::new(0.012, 0.04);
+        let id = block(&mut m, "box", 0, 5);
+        let i = m.at[&id] as usize;
+        let (p0, e0, n0) = (m.objs[i].pos, m.objs[i].extent, m.objs[i].cells.len());
+        let eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        assert!(m.hold(id, (eye, p0)));
+        assert_eq!(m.objs[i].state, "held");
+        // z 축으로 90° 돌리며 0.2 m 들어 올림
+        let rz = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let up = [p0[0], p0[1], p0[2] + 0.2];
+        for _ in 0..3 {
+            m.carry_to(id, (rz, up));
+        }
+        let o = &m.objs[i];
+        assert!((o.pos[2] - up[2]).abs() < 1e-6 && (o.pos[0] - up[0]).abs() < 1e-6, "{:?}", o.pos);
+        assert!((o.extent[0] - e0[1]).abs() < 1e-6 && (o.extent[1] - e0[0]).abs() < 1e-6, "{:?} {:?}", o.extent, e0);
+        assert!(o.cells.len() + 2 >= n0);
+        assert!(o.cells.values().all(|v| v.sum[2] / v.n as f32 > up[2] as f32 - 0.2));
+        // 쥔 동안 같은 자리 관측은 쥔 물체에 붙지 않는다
+        let n = m.objs.len();
+        block(&mut m, "box", 0, 5);
+        assert_eq!(m.objs.len(), n + 1);
+        m.release(id);
+        let o = &m.objs[m.at[&id] as usize];
+        assert_eq!(o.state, "seen");
+        assert!(o.carry.is_none());
     }
 
     #[test]

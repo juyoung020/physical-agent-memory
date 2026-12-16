@@ -373,11 +373,12 @@ impl Model {
     }
 }
 
-/// 그릴 장 하나: 팔 관절값(물리가 실제로 간 곳)과 물체마다 놓인 자리 → 지금 자리 변환
+/// 그릴 장 하나: 팔 관절값(물리가 실제로 간 곳)과 물체마다 놓인 자리 → 지금 자리 변환, 집게 두 턱이 집는 물체에 닿아 있나(쥠)
 #[derive(Clone)]
 pub struct Frame {
     pub q: [f64; 6],
     pub objs: Vec<Option<[f64; 12]>>,
+    pub held: bool,
 }
 
 /// 물리 실행 결과: 판정 JSON, 그릴 장(rec > 0 일 때), 팔에 보낸 명령 궤적(CMD_HZ 마다 관절 6 개, 마지막 = 집게)
@@ -547,14 +548,19 @@ impl<'m> PhysScene<'m> {
         let mut frames = vec![];
         let mut traj = vec![wps[0].1];
         if rec > 0 {
-            frames.push(Frame { q: self.arm(), objs: self.deltas() });
+            frames.push(Frame { q: self.arm(), objs: self.deltas(), held: false });
         }
         let mut since = 0usize;
         let t0 = self.w.time();
         let mut each = |ps: &mut PhysScene, q: &[f64; 6]| {
             traj.push(*q);
             let mut on_desk = false;
+            // 두 턱 패드가 집는 물체에 닿았나(그릴 장의 쥠 표시)
+            let mut pad_hit = [false; 2];
             for c in ps.w.contacts() {
+                for k in 0..2 {
+                    pad_hit[k] |= (c.geom[0] == ps.pads[k] && ps.geom_obj.get(&c.geom[1]) == Some(&target)) || (c.geom[1] == ps.pads[k] && ps.geom_obj.get(&c.geom[0]) == Some(&target));
+                }
                 let (a, b) = (ps.geom_obj.get(&c.geom[0]).copied(), ps.geom_obj.get(&c.geom[1]).copied());
                 // 팔 geom = 책상도 물체도 아닌 것
                 let arm = |g: usize, o: Option<usize>| o.is_none() && g != ps.desk;
@@ -581,7 +587,7 @@ impl<'m> PhysScene<'m> {
             if rec > 0 && since >= rec {
                 since -= rec;
                 ps.w.forward();
-                frames.push(Frame { q: ps.arm(), objs: ps.deltas() });
+                frames.push(Frame { q: ps.arm(), objs: ps.deltas(), held: pad_hit[0] && pad_hit[1] });
             }
         };
         let z0 = self.rest[target].0[2];

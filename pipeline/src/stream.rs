@@ -35,6 +35,8 @@ pub struct StreamFrame {
     pub graph: Vec<Node>,
     /// 팔 관절값(rad, 받침 틀 FK 차례): 팔 카메라 입력만, 뷰어가 팔 모델을 그림
     pub joints: Vec<f32>,
+    /// 집게가 쥔 물체(팔 카메라 입력만): 물체 틀 → 이 장면 카메라
+    pub grasp: Option<slam::stream::Grasp>,
 }
 
 /// 카메라 입력이면 버려지는 장면(건너뜀·밀림 등)의 버퍼를 드라이버에 돌려줌
@@ -450,6 +452,7 @@ impl StreamReader {
                 anchor: f.anchor,
                 graph: std::mem::take(&mut self.graph),
                 joints: std::mem::take(&mut f.joints),
+                grasp: f.grasp,
             });
         }
     }

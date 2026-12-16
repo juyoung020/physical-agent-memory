@@ -82,6 +82,33 @@ impl Depth {
         }
     }
 
+    /// drop(화소 번호, 미터) 이 참인 화소를 깊이 없음(0)으로. 지운 수(나눠 쓰는 버퍼면 그때 복사)
+    pub fn clear_where(&mut self, drop: impl Fn(usize, f32) -> bool) -> usize {
+        let mut n = 0;
+        match self {
+            Depth::M(v) => {
+                for (i, z) in v.iter_mut().enumerate() {
+                    if *z > 0.0 && drop(i, *z) {
+                        *z = 0.0;
+                        n += 1;
+                    }
+                }
+            }
+            Depth::Raw { d, per_m } => {
+                let s = 1.0 / *per_m;
+                let hit: Vec<usize> = d.iter().enumerate().filter(|&(i, &v)| v != 0 && drop(i, v as f32 * s)).map(|(i, _)| i).collect();
+                if !hit.is_empty() {
+                    let m = std::sync::Arc::make_mut(d);
+                    for &i in &hit {
+                        m[i] = 0;
+                    }
+                }
+                n = hit.len();
+            }
+        }
+        n
+    }
+
     /// 다 쓴 원래 깊이 버퍼(u16)를 꺼냄(카메라 버퍼 돌려주기용)
     pub fn into_raw(self) -> Option<slam::DepthBuf> {
         match self {
