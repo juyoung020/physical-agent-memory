@@ -5,7 +5,7 @@ Each object in the memory carries a completed shape: its measured points plus th
 ## Pipeline
 
 1. **Views.** When the memory updates an object from a frame whose viewing direction differs from the views it already has, it keeps that view: camera pose, intrinsics and the frame depth shrunk to 64 × 48 (nearest depth per cell). Up to 4 views per object (`maps::SHAPE_VIEWS`).
-2. **Request.** When an object's point file is rewritten, it is sent to the completion worker (`pipeline/src/shape.rs`) if it has at least 3 observations and 64 points, is not held, and has grown more than 20 % in cells since the last request.
+2. **Request.** When an object's point file is rewritten, it is sent to the completion worker (`pipeline/src/shape.rs`) if it has at least 3 observations and 64 points, is not held, and has grown more than 20 % in cells or moved its top by more than 2 cm since the last request. The top rule redoes shapes that followed model-depth noise floating above an object once cell clearing has removed that noise.
 3. **Input clean-up.** Measured points that another stored view saw through (its depth lies beyond the point) are depth bleed from model depth and are left out of the input, unless that would remove more than half of the points.
 4. **Completion** (`infer::complete`). The points are put in a canonical frame: up from gravity (forward kinematics) and the bottom on the desk. Four yaw hypotheses, spaced evenly from the main axis of the points' footprint, go through AdaPoinTr in one batch. Each output is scored on two terms: how well it fits the measured points, and how many completed points land in space a view saw as empty or below the desk. Seen-empty space starts 8 mm plus 5 % of the measured depth in front of a view's depth, which absorbs the 1–2 cm frame-to-frame error of model depth. A one-sided ICP (measured points → completion, nearest 90 %, similarity with scale 0.7–1.4) then lays the winner over the measured points. Nearest points come from a dense CSR grid.
 5. **Gate.** A completion that puts more than 30 % of its points into seen-empty space or below the desk is dropped. The object's shape becomes its measured points alone (`filled: false`), which still gives the merge rules a volume. Mugs with handles and open bowls fall here most often.
@@ -20,7 +20,7 @@ The volume of a shape is its points voxelised at 1 cm, with each column filled f
 
 - **Pieces.** When at least 80 % of the smaller object's points lie inside the larger object's volume and the merged box fits one desk object (0.40 × 0.30 × 0.30 m), they are one object (`merge(shape)`). If the two were detected separately in one frame, 90 % must lie inside (a box split at its label band into an upper and a lower piece).
 - **Attach.** A detection joins an object that has a shape only if more than 30 % of its points fall over that volume's footprint (any height, within one cell), unless its coarse-cell overlap with the object is above 0.6. The footprint test keeps the lower part of a box whose model-depth completion came out short from turning into a separate object.
-- Otherwise the cell rules (vote, shared piece, cap, crumb) and the photo rules decide.
+- Otherwise the cell rules (vote, shared piece, cap, crumb) and the photo rules decide. The two-masks rule (`split`) does not join objects detected together in four or more frames whose colour histograms differ (cosine below 0.8).
 
 ## Numbers
 

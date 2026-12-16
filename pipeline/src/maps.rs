@@ -282,6 +282,10 @@ pub const SHAPE_VIEWS: usize = 4;
 const SHAPE_VIEW_COS: f64 = 0.9;
 /// 완성 부피 칸(m): 완성 점이 든 칸과 그 칸들의 세로 사이(밑면 ~ 윗면)를 채운 칸
 pub const SHAPE_VOX: f64 = 0.01;
+/// 사라진 물체를 되살리는 붙는 조각의 칸 몫(사라진 물체 칸 대비)
+const GONE_REVIVE: f32 = 0.3;
+/// 완성을 맡긴 뒤 점 꼭대기가 이만큼(m) 넘게 바뀌면 다시 완성
+const SHAPE_TOP_DZ: f32 = 0.02;
 
 /// 완성 모양(지도 좌표): AdaPoinTr 로 채운 점(관측 점과 겹치게 정합한 것)과 그 부피 칸
 #[derive(Clone)]
@@ -423,8 +427,9 @@ pub struct Obj {
     pub views: Vec<ObjView>,
     /// 완성 모양(뒷면 · 가려진 면까지 채운 점과 부피). 점이 크게 늘면 다시 완성
     pub shape: Option<Shape>,
-    /// 마지막으로 완성을 맡길 때의 칸 수(0 = 아직)
+    /// 마지막으로 완성을 맡길 때의 칸 수(0 = 아직) · 점 꼭대기 높이(m)
     pub shape_asked: usize,
+    pub shape_top: f32,
     /// 완성 모양 판 번호(바뀔 때마다 +1, 뷰어가 파일을 다시 받음) · 파일로 쓴 판
     pub shape_stamp: u32,
     pub shape_saved: u32,
@@ -762,7 +767,7 @@ impl Memory {
                     extent: ext, last_seen: stamp, absent: 0.0, absent_cam: None, absent_spread: false, state: "seen", moved_from: None, moved_to: None, carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
                     crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![],
                     mdirty: true, solid: Default::default(), hist: Default::default(), emb: None, gcell: g,
-                    views: vec![], shape: None, shape_asked: 0, shape_stamp: 0, shape_saved: 0,
+                    views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0,
                 });
                 self.centers.add(g, id);
                 self.at.insert(id, (self.objs.len() - 1) as u32);
@@ -910,6 +915,7 @@ impl Memory {
             if o.shape.is_none() && p.shape.is_some() {
                 o.shape = p.shape.clone();
                 o.shape_asked = p.shape_asked;
+                o.shape_top = p.shape_top;
                 o.mdirty = true;
             }
             (o.shape_stamp, o.shape_saved) = (o.shape_stamp.max(p.shape_stamp + 1), p.shape_saved);
@@ -1083,10 +1089,16 @@ impl Memory {
         true
     }
 
-    /// 완성을 맡길 물체인가(점 파일을 다시 쓴 물체 i, 점 n 개): 세 번 넘게 봤고, 시점이 있고, 쥐지 않았고, 맡긴 뒤 칸이 20 % 넘게 늘었음
-    pub fn shape_due(&self, i: usize, n: usize) -> bool {
+    /// 완성을 맡길 물체인가(점 파일을 다시 쓴 물체 i, 점 n 개 · 꼭대기 top): 세 번 넘게 봤고, 시점이 있고, 쥐지 않았고,
+    /// 맡긴 뒤 칸이 20 % 넘게 늘었거나 꼭대기가 SHAPE_TOP_DZ 넘게 바뀜(위에 뜬 번짐 점이 칸 지우기로 빠지면 그 점을 따라 솟은 모양을 다시)
+    pub fn shape_due(&self, i: usize, n: usize, top: f32) -> bool {
         let o = &self.objs[i];
-        o.n_obs >= 3 && n >= 64 && !o.views.is_empty() && o.carry.is_none() && o.state != "gone" && (o.shape_asked == 0 || o.cells.len() * 5 > o.shape_asked * 6)
+        o.n_obs >= 3
+            && n >= 64
+            && !o.views.is_empty()
+            && o.carry.is_none()
+            && o.state != "gone"
+            && (o.shape_asked == 0 || o.cells.len() * 5 > o.shape_asked * 6 || (top - o.shape_top).abs() > SHAPE_TOP_DZ)
     }
 
     /// 병합(HOV-SG·ConceptGraphs 방식): 따로 생긴 두 물체가 같은 것이면 합친다. 규칙은 [`same_thing`].
@@ -1215,6 +1227,8 @@ impl Memory {
             (&mut r[0], &mut l[drop])
         };
         centers.remove(b.gcell, b.id);
+        // 사라진 물체에 작은 조각(칸 GONE_REVIVE 몫 아래)이 붙으면 되살리지 않는다: 옛 자리에 다시 잡힌 번짐 조각
+        let revive = a.state != "gone" || b.support.len() as f32 >= GONE_REVIVE * a.support.len() as f32;
         let (b_cells, a_cells) = (std::mem::take(&mut b.cells), std::sync::Arc::make_mut(&mut a.cells));
         for (&k, v) in b_cells.iter() {
             let e = a_cells.entry(k).or_insert(OV { sum: [0.0; 3], n: 0, col: v.col, best: f32::MAX });
@@ -1245,7 +1259,7 @@ impl Memory {
         a.segs.sort_unstable();
         a.segs.dedup();
         a.score = a.score.max(b.score);
-        if b.last_seen > a.last_seen {
+        if b.last_seen > a.last_seen && revive {
             a.last_seen = b.last_seen;
             a.last_seg = a.last_seg.max(b.last_seg);
             (a.absent, a.absent_cam, a.absent_spread) = (b.absent, b.absent_cam, b.absent_spread);
@@ -2027,6 +2041,10 @@ fn within(e: &[f64; 3], lim: [f64; 3]) -> bool {
 /// 이름 없는 맞닿은 조각을 한 물체로 합칠 때 합친 상자 상한(m, 큰 순서): 책상 물체(프라이팬 손잡이까지 · 시리얼 상자 높이)
 pub const PIECE_MAX: [f64; 3] = [0.40, 0.30, 0.30];
 
+/// 두 마스크 규칙을 막는 함께 검출 장면 수 · 색 히스토그램 cos 상한
+const SPLIT_TOGETHER: usize = 4;
+const SPLIT_COLOR: f32 = 0.8;
+
 /// 한 물체를 나눈 두 마스크에서 생긴 두 물체: 이름 없는 분할 · 사진 cos ≥ BOX_COS · 작은 쪽 굳은 칸(3 개 이상)의 절반 이상이 큰 쪽 칸
 fn split_mask(a: &Obj, b: &Obj) -> bool {
     if a.name != "object" || b.name != "object" || !emb_cos(a, b).is_some_and(|c| c >= BOX_COS) {
@@ -2035,8 +2053,17 @@ fn split_mask(a: &Obj, b: &Obj) -> bool {
     let (s, l) = if a.support.len() <= b.support.len() { (a, b) } else { (b, a) };
     let sc = s.solid();
     let ok = sc.len() >= 3 && 2 * sc.iter().filter(|k| l.support.contains_key(k)).count() >= sc.len();
+    // 함께 검출된 장면이 여럿이고 색이 다르면 나란히 놓인 두 물체(머그와 필통): 마스크가 한 번 갈린 것이 아님
+    let hc: f32 = a.hist().iter().zip(b.hist()).map(|(x, y)| x * y).sum();
+    let tn = together_n(a, b);
+    if ok && tn >= SPLIT_TOGETHER && hc < SPLIT_COLOR {
+        if tn == SPLIT_TOGETHER || tn.is_power_of_two() {
+            common::info!("merge 막음(늘 함께 · 색 다름): {}#{}({} 회) + {}#{}({} 회) 함께 {tn} 장 · 색 {hc:.2}", a.name, a.id, a.n_obs, b.name, b.id, b.n_obs);
+        }
+        return false;
+    }
     if ok {
-        common::info!("merge(split): {}#{} + {}#{} 한 장면에 두 마스크로 보인 같은 물체", a.name, a.id, b.name, b.id);
+        common::info!("merge(split): {}#{}({} 회) + {}#{}({} 회) 한 장면에 두 마스크로 보인 같은 물체 · 함께 {tn} 장 · 색 {hc:.2}", a.name, a.id, a.n_obs, b.name, b.id, b.n_obs);
     }
     ok
 }
@@ -2055,6 +2082,24 @@ fn center_inside(a: &Obj, b: &Obj) -> bool {
 }
 
 /// 두 물체가 한 장면에서 따로 검출된 적이 있음(두 장면 목록에 같은 번호): 그 장면에서 둘은 서로 다른 검출이었다
+/// 두 물체가 한 장면에 따로 검출된 장면 수
+fn together_n(a: &Obj, b: &Obj) -> usize {
+    let (x, y) = (&a.segs, &b.segs);
+    let (mut i, mut j, mut n) = (0, 0, 0);
+    while i < x.len() && j < y.len() {
+        match x[i].cmp(&y[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                n += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    n
+}
+
 fn seen_together(a: &Obj, b: &Obj) -> bool {
     let (x, y) = (&a.segs, &b.segs);
     let (mut i, mut j) = (0, 0);

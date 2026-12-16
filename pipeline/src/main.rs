@@ -3093,10 +3093,12 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         // 점을 다시 쓴 물체: 점이 충분히 늘었으면 완성을 맡김(관측 점 · 본 시점 · 마지막 시점의 바닥 높이)
         if let Some(p) = &pts
             && shape::on()
-            && mem.shape_due(i, p.len())
+            && let top = p.iter().map(|q| q.0[2]).fold(f32::MIN, f32::max)
+            && mem.shape_due(i, p.len(), top)
         {
             let o = &mut mem.objs[i];
             o.shape_asked = o.cells.len();
+            o.shape_top = top;
             let floor_z = o.views.last().map_or(0.0, |v| v.floor_z);
             shape::submit(shape::Job { id: o.id, pts: p.iter().map(|q| q.0).collect(), views: o.views.clone(), floor_z });
         }
