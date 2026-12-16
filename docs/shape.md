@@ -27,43 +27,39 @@ The volume of a shape is its points voxelised at 1 cm, with each column filled f
 
 `pam-arm scan arm/scenes/<scene>.txt`, sim. The hidden-part CD is computed on matched objects. The hidden part is the true mesh surface (20,000 area-uniform samples) more than 6 mm from every measured point. The measured-only value is the mean distance from those samples to the measured points. The completed value is the mean of two distances: hidden samples to measured ∪ completed points, and completed points more than 5 mm from the measured points to the true surface. `pam-arm check` prints both per object.
 
-Replays of the same recorded streams (`ondevice --stream <scene>/{gt,model}.mmf`, deterministic: the replay waits for each completion). "Before" is master without completion, "first" the first completion version (4 fixed yaws, no input clean-up), "now" this version.
+Replays of the same recorded streams (`ondevice --stream <scene>/{gt,model}.mmf`, deterministic: the replay waits for each completion). "Before" is master without completion, "now" this version.
 
 | scene, depth | found | extra | xy error | hidden CD, measured only → memory | completion (median) | dropped |
 |---|---|---|---|---|---|---|
 | pick, true, before | 4 / 5 | 1 | 21 mm | 18.3 → 18.3 mm | — | — |
-| pick, true, first | 5 / 5 | 1 | 9 mm | 18.2 → 8.0 mm | 25 ms | — |
-| pick, true, now | 5 / 5 | 0 | 9 mm | 18.1 → 7.8 mm | 27 ms | 1 / 26 |
+| pick, true, now | 5 / 5 | 0 | 9 mm | 18.1 → 7.8 mm | 28 ms | 1 / 26 |
 | pick, model, before | 4 / 5 | 0 | 9 mm | 16.3 → 16.3 mm | — | — |
-| pick, model, first | 5 / 5 | 2 | 9 mm | 27.2 → 17.3 mm | 34 ms | — |
-| pick, model, now | 5 / 5 | 1 | 9 mm | 15.9 → 10.0 mm | 32 ms | 4 / 41 |
+| pick, model, now | 5 / 5 | 0 | 9 mm | 15.9 → 10.9 mm | 33 ms | 4 / 42 |
 | desk, true, before | 7 / 10 | 0 | 17 mm | 16.0 → 16.0 mm | — | — |
-| desk, true, first | 10 / 10 | 0 | 10 mm | 18.4 → 8.8 mm | 31 ms | — |
 | desk, true, now | 10 / 10 | 0 | 10 mm | 18.5 → 8.6 mm | 27 ms | 2 / 42 |
 | desk, model, before | 10 / 10 | 1 | 13 mm | 16.2 → 16.2 mm | — | — |
-| desk, model, first | 10 / 10 | 3 | 12 mm | 16.5 → 13.9 mm | 35 ms | — |
-| desk, model, now | 10 / 10 | 1 | 11 mm | 16.1 → 13.1 mm | 31 ms | 8 / 69 |
+| desk, model, now | 10 / 10 | 1 | 11 mm | 16.1 → 13.1 mm | 32 ms | 10 / 74 |
 | mix1, true, before | 8 / 8 | 0 | 18 mm | 23.7 → 23.7 mm | — | — |
-| mix1, true, now | 8 / 8 | 0 | 17 mm | 23.7 → 13.7 mm | 27 ms | 2 / 38 |
+| mix1, true, now | 8 / 8 | 0 | 17 mm | 23.7 → 13.7 mm | 26 ms | 2 / 39 |
 | mix1, model, before | 8 / 8 | 1 | 24 mm | 23.3 → 23.3 mm | — | — |
-| mix1, model, now | 8 / 8 | 1 | 24 mm | 23.3 → 26.4 mm | 30 ms | 4 / 58 |
+| mix1, model, now | 8 / 8 | 1 | 24 mm | 23.3 → 20.4 mm | 30 ms | 4 / 65 |
 | mix2, true, before | 6 / 7 | 0 | 33 mm | 29.1 → 29.1 mm | — | — |
-| mix2, true, now | 6 / 7 | 1 | 37 mm | 36.2 → 17.0 mm | 31 ms | 0 / 43 |
+| mix2, true, now | 6 / 7 | 1 | 37 mm | 36.2 → 17.1 mm | 31 ms | 0 / 44 |
 | mix2, model, before | 5 / 7 | 4 | 26 mm | 19.3 → 19.3 mm | — | — |
-| mix2, model, now | 7 / 7 | 7 | 26 mm | 28.0 → 17.6 mm | 30 ms | 3 / 80 |
+| mix2, model, now | 7 / 7 | 6 | 26 mm | 28.0 → 17.3 mm | 31 ms | 3 / 86 |
 
-Across all 395 completions of these replays the median is 27.8 ms (90th percentile 32 ms). Full scans (`pam-arm scan arm/scenes/<scene>.txt`, live, completions run beside the stream):
+Across all 418 completions of these replays the median is 27.7 ms (90th percentile 32 ms). Full scans (`pam-arm scan arm/scenes/<scene>.txt`, live, completions run beside the stream):
 
 | scene, depth | found | extra | xy error | hidden CD, measured only → memory | completion (median) |
 |---|---|---|---|---|---|
-| pick, true | 5 / 5 | 0 | 9 mm | 18.1 → 8.0 mm | 23 ms |
-| pick, model | 5 / 5 | 1 | 9 mm | 15.9 → 11.1 mm | 31 ms |
-| desk, true | 10 / 10 | 0 | 10 mm | 18.5 → 8.5 mm | 26 ms |
-| desk, model | 9 / 10 | 2 | 15 mm | 14.9 → 15.0 mm | 28 ms |
-| mix1, true | 8 / 8 | 0 | 18 mm | 23.7 → 9.6 mm | 24 ms |
-| mix1, model | 8 / 8 | 1 | 24 mm | 23.3 → 22.4 mm | 28 ms |
-| mix2, true | 6 / 7 | 1 | 37 mm | 36.2 → 17.9 mm | 25 ms |
-| mix2, model | 7 / 7 | 4 | 26 mm | 28.1 → 18.3 mm | 28 ms |
+| pick, true | 5 / 5 | 0 | 9 mm | 18.1 → 7.7 mm | 23 ms |
+| pick, model | 5 / 5 | 0 | 9 mm | 15.9 → 11.2 mm | 29 ms |
+| desk, true | 10 / 10 | 0 | 10 mm | 18.5 → 8.5 mm | 24 ms |
+| desk, model | 10 / 10 | 2 | 13 mm | 16.1 → 14.9 mm | 28 ms |
+| mix1, true | 8 / 8 | 0 | 18 mm | 23.7 → 9.6 mm | 27 ms |
+| mix1, model | 8 / 8 | 1 | 24 mm | 23.3 → 21.0 mm | 30 ms |
+| mix2, true | 6 / 7 | 1 | 37 mm | 36.2 → 18.0 mm | 31 ms |
+| mix2, model | 7 / 7 | 5 | 26 mm | 28.1 → 18.0 mm | 29 ms |
 
 The same scans on master: pick 4 / 5 (true) and 4 / 5 (model), desk 8 / 10 and 10 / 10, no extra objects; mix1 8 / 8 with 0 and 1 extra (23.7 and 23.3 mm), mix2 6 / 7 with 0 and 3 extra (29.1 and 32.3 mm).
 
@@ -82,12 +78,13 @@ A detection's points are now split into parts linked through 1 cm cells. A part 
 ## Model depth
 
 - **Noise outside objects.** Model depth smears object edges into the space behind them. Points that another view saw through are left out of the completion input, and the empty-space check allows for 5 % depth error. On pick with model depth this takes the memory CD from 17.3 to 10.0 mm on the same stream; true-depth results stay within 0.2 mm.
-- **Extra objects.** The first version's extra objects on desk were the lower part of the cereal box: its model-depth completion was too short, and the next detections of the lower part fell outside the shape volume and started a new object. Attaching by footprint fixed that. The remaining extra object on pick is a "cup" of about 5,000 points near the mug that is marked gone and then takes in a new piece through its old shape (`merge(shape)` after `gone`).
+- **Extra objects.** The lower part of the cereal box used to become its own object: its model-depth completion was too short, and the next detections of the lower part fell outside the shape volume. Attaching by footprint fixed that. A mug-sized patch of model-depth bleed behind the mug on pick was marked gone and then brought back by a one-frame piece found in the same place; gone objects now stay gone unless the new piece covers 30 % of their cells.
+- **Side by side.** In live desk scans the pencil case and the blue mug, which touch, were detected together in more than 50 frames, shared cells and were then joined by the two-masks rule. Their colours differ (histogram cosine 0.4–0.5), so that rule now leaves them apart.
+- **Shape above the object.** On mix1 the mouse was completed from points that included model-depth noise up to 6 cm above it. Cell clearing later removed the noise, but the shape was not redone because the object had not grown. A change of the point top by more than 2 cm now asks for a new completion: mix1 with model depth goes from 26.4 to 20.4 mm (measured only 23.3 mm).
 - **Triceratops.** On pick with model depth it was found and then marked gone. It sits at the picture's edge in the last frames, where model depth fills the cut-off object with the depth of the desk behind it, so the free-space beams counted it as empty. The gone test now counts only cells more than 12 % inside the picture edge.
-- **Mugs.** Footprint-aligned yaws cut dropped mug completions from 16 of 55 to 13 of 57 over all replays. Eight yaws gave the same CD within 0.4 mm and the same drop counts at about 42 ms per object, so the batch stays at four.
+- **Mugs.** Footprint-aligned yaws cut dropped mug completions from 16 of 55 to 13 of 58 over all replays. Eight yaws gave the same CD within 0.4 mm and the same drop counts at about 42 ms per object, so the batch stays at four.
 
 ## Limits
 
-- Model depth still leaves the completion of mix1 worse than its measured points (23.3 → 26.4 mm): a cup and a bowl lean toward the noise.
-- mix2 with model depth keeps four to seven extra objects (toys, buckets, a glove, a floor patch), against three to four on master.
-- In live desk scans with model depth the pencil case can join the blue mug (`merge(split)`): the two objects already share many cells by then. Replays of the same stream keep them apart; it depends on when completions arrive.
+- mix2 with model depth keeps five to six extra objects against three to four on master. Two are shared with master (a glove-sized patch and a floor patch far off the desk). The others are halves of the flower pot and the toaster and a piece beside the mug: model depth places the same object from different views several centimetres apart, and these pieces overlap the main object's shape by only 15–65 %. Master finds neither the toaster nor the flower pot on this stream; they end up inside one large "oven" object.
+- The desk scan with model depth keeps two small extra objects (four observations each), one of them a floor patch 17 cm from the nearest object.
