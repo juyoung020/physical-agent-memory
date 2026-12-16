@@ -136,6 +136,17 @@ fn main() {
 | same | scene.xml (Euler) | 2000 | bit-identical | 5.3e-7 rad, 8e-8 m |
 | start beyond joint limits (3 limit rows) | real_desk.xml | 100 | bit-identical | 2.3e-7 rad |
 
+GPU batch speed, `pp_bench task_pick_cube.xml 1500` on an RTX 5070 Ti (one world per thread):
+
+| worlds | µs per step | M steps/s |
+|---|---|---|
+| 1 | 319 | 0.003 |
+| 64 | 431 | 0.15 |
+| 2048 | 423 | 4.84 |
+| 8192 | 793 | 10.32 |
+
+From 16 worlds up each thread keeps its world in local memory at a small capacity (48 constraint rows, 8 contacts), so a warp's loads coalesce. A step that overflows that capacity is redone on the full-size world in global memory, with the same result. With fewer worlds the kernel works on global memory directly.
+
 ## Layout
 
 - `include/pamphys/` public headers, `src/` engine, host, kernels and planner, `tools/` verification and benchmarks, `refdump/` MuJoCo C dump (test only), `tests/scen/` scenarios.

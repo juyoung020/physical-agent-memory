@@ -199,7 +199,7 @@ Batch::Batch(const HostModel& hm, const BatchOptions& opt) : hm_(hm), opt_(opt) 
   Caps cap{nefc_, ncon_};
   W tmp;
   stride_ = (bind(tmp, nullptr, dm_, cap) + 255) / 256 * 256;
-  if (getenv("PP_VERBOSE")) fprintf(stderr, "세계 하나 %zu 바이트 (nefc %d, ncon %d), 지역 세계 %zu / %d 바이트\n", stride_, nefc_, ncon_, local_bytes(dm_), kLocalBytes);
+  if (getenv("PP_VERBOSE")) fprintf(stderr, "세계 하나 %zu 바이트 (nefc %d, ncon %d), 지역 세계 %zu / %d B\n", stride_, nefc_, ncon_, local_bytes(dm_), kLocalBytes);
   CK(cudaMalloc(&arena_, stride_ * opt.nworld));
   CK(cudaMemset(arena_, 0, stride_ * opt.nworld));
   reset();
