@@ -130,6 +130,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **Breaking:** ObjectSAM segmentation, the SigLIP2 viewer text encoder, Depth Anything V2 depth and the ONNX Runtime dependency; `--seg`, `--conf` and `pam depthcmp` are gone and `--ep` / `--threads` are ignored.
 
 ### Fixed
+- The viewer draws the arm (and a held object) as soon as the page opens, also after the input has ended; before, the pose sent ahead of the first view was dropped and the arm stayed hidden until the next pose.
 - The viewer arm and the held object glide between poses instead of stepping at the pose rate.
 - A released object no longer jumps back to where it was grasped before it settles at its new place in the viewer.
 - Points of objects that left the memory vanish at once in the viewer; they stay only while a map rebuild reloads the objects.

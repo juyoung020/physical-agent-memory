@@ -2308,7 +2308,7 @@ async function fetchView() {
       const t1 = performance.now(); met.fms += t1 - t0; met.nv++;
       if (j.view.wall) viewWall = j.view.wall;   // ?metrics=1: 지도 판을 낸 장면 → 화면
       applyView(j.view);
-      if (latestPose && latestPose.t >= (view.stamp ?? 0)) { view.cam = latestPose.cam; view.pose = latestPose.pose; drawRobot(); }   // keep the newer fast pose
+      if (latestPose && latestPose.t >= (view.stamp ?? 0)) { view.cam = latestPose.cam; view.pose = latestPose.pose; onGrasp(latestPose.grasp); drawRobot(); }   // keep the newer fast pose (and its grasp)
       updateWalls();
       met.ams += performance.now() - t1;
     }
@@ -2335,7 +2335,10 @@ if (QS.get("metrics") === "1") setInterval(() => {
 }, 2000);
 function onFilePose(j) {
   met.np++;
-  if (!view || LIVE || !j.cam) return;
+  if (LIVE || !j.cam) return;
+  // 서버는 연결 직후 위치를 view 보다 먼저 보낸다: view 가 없어도 버리지 않고 남겨 두고 팔은 바로 놓는다(view 가 오면 applyView 가 이 위치를 씀).
+  // 버리면 장면이 끝난 실행(위치가 더 안 옴)에서는 팔이 끝내 안 그려졌다
+  if (!view) { if (!latestPose || j.t >= latestPose.t) { latestPose = j; if (j.arm) placeArm(j.arm); } return; }
   // processing rate on the board (camera scenes / s, NPU segmentation runs / s), measured over the last second
   if (j.rate) { const h = `<b>${j.rate.cam.toFixed(1)}</b> FPS · NPU seg <b>${j.rate.seg.toFixed(1)}</b>/s`; if ($("rate")._h !== h) { $("rate")._h = h; $("rate").innerHTML = h; } }
   if (j.wall) poseWall = j.wall;   // ?metrics=1: 손카메라 위치 → 화면 시간(같은 보드 시계)
@@ -2536,7 +2539,7 @@ function applyDelta(m) {
     if (view.cam && view.cam.pos && view.cam.pos[2] > camTop) camTop = view.cam.pos[2];
     if (m.wall) viewWall = m.wall;   // ?metrics=1: 지도 판을 낸 장면 → 화면
     applyView(view);
-    if (latestPose && latestPose.t >= (view.stamp ?? 0)) { view.cam = latestPose.cam; view.pose = latestPose.pose; drawRobot(); }   // keep the newer fast pose
+    if (latestPose && latestPose.t >= (view.stamp ?? 0)) { view.cam = latestPose.cam; view.pose = latestPose.pose; onGrasp(latestPose.grasp); drawRobot(); }   // keep the newer fast pose (and its grasp)
     updateWalls();
     bootDone("first");
   }
