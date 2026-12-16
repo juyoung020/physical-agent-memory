@@ -89,6 +89,11 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Changed
 - Model depth on objects is closer to the truth: the desk-plane fit keeps its slope near the plain scale instead of stretching a desk-only fit onto objects.
 - An arm run opens the viewer in desk view by itself, framed once on the arm workspace (base ± 0.45 m) instead of the whole map.
+- **호환 변경:** `plan pick` with a sim scene returns `ok` when a physics candidate holds and lifts the object, with that candidate's grasp and waypoints; a failed box check is kept in `promoted_from`.
+- `plan pick` lifts 9 or 7 cm when 12 cm is out of reach.
+- `plan pick` keeps the lowest jaw vertex at least 3 mm above the desk, raising the grasp point when needed.
+- **호환 변경:** `plan pick` closes the gripper to 8 mm narrower than the width and runs one squeeze per candidate (`squeeze_mm` removed from `physics.tried`).
+- Physics candidate runs stop at the first unrecoverable contact or disturbance and are spread over threads by work stealing (physics part of a plan 0.51 → 0.38 s).
 - The viewer listens on 127.0.0.1 by default (was 0.0.0.0): every fresh build no longer raises a Windows firewall prompt. Pass `--bind <address>` to serve another interface (for example the Tailscale address).
 - Every `--sim` sweep keeps the whole arm, jaws included, clear of the objects and rises over them when needed, so the physics sweep moves no object.
 - The scene stream header can carry the frame's joint angles; streams without them keep the 176-byte header.

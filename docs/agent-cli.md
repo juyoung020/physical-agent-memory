@@ -36,7 +36,7 @@ Shape from points above the desk (more than 4 mm up):
 pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <dir>] [--floor-z m] [--robot <MJCF>]
 ```
 
-1. **Grasp height.** 25 mm below the object's top, or half its height when it is lower, and at least 8 mm above the desk.
+1. **Grasp height.** 25 mm below the object's top, or half its height when it is lower, and at least 8 mm above the desk. The lowest vertex of the two jaw meshes, open at `grasp` and closed at `close`, stays at least 3 mm above the desk: when it is lower, the grasp point is raised by the shortfall plus 1 mm and the grasp is solved again (up to four rounds, never above the object's top; otherwise the tilt fails with `jaw_floor`).
 2. **Arm configuration** (`grasp.config`). The shoulder pan turns ±110°, about a vertical axis 39 mm in front of the base origin, and positive pan turns the arm to the right. Two configurations cover every bearing:
    - `front`: the pan points the arm at the object and the arm reaches forward. Used when the object's bearing from the pan axis is within ±110°.
    - `over`: the pan points the arm away from the object, and shoulder lift and elbow fold back over the base, so the gripper reaches down behind it. Used when the bearing from the pan axis, turned by 180°, is within ±110°.
@@ -53,8 +53,8 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <
    - `rise`: 8 cm straight up.
    - `pre`: 10, 7 or 5 cm back along the approach.
    - `open`, `grasp`.
-   - `close`: the angle where the opening is the width minus 3 mm.
-   - `lift`: 12 cm straight up.
+   - `close`: the angle where the opening is the width minus 8 mm.
+   - `lift`: 12 cm straight up, or 9 or 7 cm when the IK has no solution higher up.
 6. **Collision check.** Joint angles are interpolated in 15 steps per segment. At every step, every third triangle of the arm meshes is tested against:
    - the desk;
    - the arm's own base (the box around the base body's meshes), for every mesh from the upper arm to the jaws (`self:base`);
@@ -65,11 +65,12 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <
 
    Steps are checked in parallel, one thread per step, and merged in step order. A plan takes about 0.4 s and `objects` about 0.2 s. Scene textures are read only when a picture is drawn (`--shots`).
 7. **Choice.** The first configuration, tilt and approach distance with no contact wins. Otherwise the plan with the fewest contact points is returned with status `collision`.
-8. **Physics.** With a sim scene (a scene file, or `--scene`), every grasp candidate is run in physics ([docs/sim.md](sim.md#physics)) and the result goes into `physics`. A plan whose status would be `ok` becomes `physics_fail` when no candidate holds and lifts the object. Candidates: the chosen plan first, then for `front` every tilt × azimuth × grasp depth × squeeze × approach distance, and for `over` (tilt from the IK) every grasp depth × squeeze × approach distance.
+8. **Physics.** With a sim scene (a scene file, or `--scene`), every grasp candidate is run in physics ([docs/sim.md](sim.md#physics)) and the result goes into `physics`. When a candidate holds and lifts the object, the status is `ok` and `grasp`, `waypoints`, `checked`, `collision_points` and `collisions` describe that candidate; a plan that was `collision` or `unreachable` before physics keeps the old status in `promoted_from`. A plan whose status would be `ok` becomes `physics_fail` when no candidate holds and lifts the object. Candidates: the chosen plan first, then for `front` every tilt × azimuth × grasp depth × approach distance, and for `over` (tilt from the IK) every grasp depth × approach distance.
 
 | Field | Meaning |
 |---|---|
 | `status` | `ok`, `physics_fail`, `collision`, `unreachable`, `too_wide` or `not_found` |
+| `promoted_from` | with a sim scene: `collision` or `unreachable` when the box check failed and a physics candidate succeeded |
 | `grasp` | `config` (`front` or `over`), `tilt_deg`, `approach`, `pre_back_mm`, `tcp_mm`, `close_axis`, `open_mm`, `gripper_open_rad`, `gripper_close_rad`, `ik_err_mm` |
 | `waypoints` | name, six joint angles in rad (the last is the gripper) and the gripper point in mm |
 | `collisions` | per segment, arm mesh and object touched: number of points, first step and first point |
@@ -83,16 +84,18 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <
 | `ok` | at least one candidate held and lifted the object without disturbing the others |
 | `candidates`, `succeeded` | candidates run and how many passed |
 | `chosen` | index into `tried` of the winner (least disturbance, then earliest), or `null` |
-| `tried` | per candidate: `config`, `tilt_deg`, `azimuth_deg`, `depth_mm`, `squeeze_mm`, `pre_back_mm`, `ok`, `fail`, `lift_mm`, `disturbed_max_mm` |
-| `result` | the winner's run (or candidate 0's when none passed): `held`, `jaw_pads_touching`, `lifted`, `lift_mm`, `mass_kg`, `disturbed_max_mm`, `disturbed`, `arm_contacts`, `arm_desk_commands`, `duration_s`, `warnings`, `fail` |
+| `tried` | per candidate: `config`, `tilt_deg`, `azimuth_deg`, `depth_mm`, `pre_back_mm`, `ok`, `fail`, `lift_mm`, `disturbed_max_mm` |
+| `result` | the winner's run (or candidate 0's when none passed): `held`, `jaw_pads_touching`, `lifted`, `lift_mm`, `mass_kg`, `disturbed_max_mm`, `disturbed`, `arm_contacts`, `arm_desk_commands`, `duration_s`, `warnings`, `fail`, `stopped_after` |
 | `waypoints` | the winner's waypoints |
 | `trajectory` | the winner only: `rate_hz` (50), `joints`, `units` (rad) and `q_rad`, one 6-value command per 20 ms from `start` to the end of the hold after `lift` — exactly the position targets physics was driven with, so the real arm can replay it 1:1 |
 | `overlaps_ignored` | object pairs that start interpenetrating in the scene and are set not to collide with each other |
 
 On `arm/scenes/desk.txt`, from the true objects:
 
-- The triceratops at 27 cm is `ok`, tilted 30°.
-- The toy car at 45 cm is reachable only at 60°, and that path sweeps through the bowl and the blue mug: `collision`.
+- The triceratops at 27 cm passes the box check, tilted 15°.
+- The toy car at 45 cm is reachable only at 50°, and that path sweeps through the bowl and the blue mug: `collision`.
 - The crayon box at 50 cm is `unreachable`.
 
-In physics on `desk.txt`, the triceratops is `physics_fail`: across 61 candidates the jaws land on the frill (about 70 mm wide at the grasp height) and nothing holds it. On `arm/scenes/pick.txt` the same toy, placed closer, and the crayon box are `ok` (15 of 63 and 22 of 35 candidates pass, lifted 94 and 119 mm).
+In physics on `desk.txt`, the triceratops is `physics_fail`: across 47 candidates the jaws land on the frill (about 70 mm wide at the grasp height) and nothing holds it. On `arm/scenes/pick.txt` the same toy, placed closer, and the crayon box are `ok` (11 of 43 and 21 of 38 candidates pass, lifted 95 and 89 mm).
+
+Over 1349 plans for every object of the scan memories in `data/memory` (`*_gt` and `*_model`, each with `--scene` of its scene file): 471 `too_wide`, 195 `unreachable`, 381 `collision`, 173 `physics_fail` and 129 `ok`, 40 of them `promoted_from` `collision`. A plan takes 0.83 s on average (median 0.66 s), the physics part 0.38 s.

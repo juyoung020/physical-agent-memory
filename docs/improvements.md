@@ -7,7 +7,6 @@ Depth measurements: `pam-arm depth-bench` (objects median / p90) and `arm/gate.s
 
 1. **RL reward pays for doing nothing** (`deepx-arm-agent/armagent/reward.py:45-77`). Answering "끝" at once scores 0.98 mean reward, the base model 0.18. → Cap reward at 0.1 while goals are unmet; give the goal term on empty goals only when the required gesture/say happened; test that no constant policy beats 0.3. (H, S)
 2. **RL learning rate too low** (`configs/grpo.toml:40`): KL 0.0007, merged LoRA ≈ base. → Sweep 1e-4 / 2e-4; floor group std at 0.1; 2 updates per batch. (H, S)
-3. **Pick status never promoted** (`arm/src/act.rs:688, 721`): a physics-successful candidate leaves status `collision`/`unreachable`. → On `best.is_some()` set `ok` and rewrite grasp and waypoints. (H, S)
 4. **Gripper force 3–5× too high** (so101 MJCF gripper `forcerange ±3.35` → about 55 N, saturated at 0.2 mm error); pad friction 1.5, torsional 0.02. → Measure grip force (kitchen scale) and pad μ (tilt test) on the real arm; torsional ≈ 0.003; objects `condim=4`. (H, S + measurement)
 5. **Grasp verdict blind to sag and slip** (`arm/src/phys.rs:603-624`). → Record object tilt and slip relative to the gripper from close to end of hold; fail above 10° / 5 mm; hold 1 s. (H, S)
 6. **Object mass from box volume, yaw-dependent, 30 g floor** (`phys.rs:336`, `sim.rs:147-166`). → Mesh volume (signed tetrahedra) × per-category density. (H, S)
@@ -31,21 +30,16 @@ Depth measurements: `pam-arm depth-bench` (objects median / p90) and `arm/gate.s
 ## Grasp planning
 
 - `too_wide` from the whole footprint (`act.rs:146-168, 572`). → Grasp features: width in the grasp height band, per-slice width, rim and handle grasps. (H, M–L)
-- First pass searches one azimuth / depth / squeeze; the candidate set runs only with a scene (`act.rs:577-607, 694`). → Run `check_path` over all candidates; add ±60°, ±90°. (H, S–M)
-- Grasp height floor ignores jaw geometry (`act.rs:494, 577`). → Lowest jaw vertex ≥ desk + 3 mm. (M, S–M)
-- Lift IK 12 cm or drop (`act.rs:629`). → Try 0.12 / 0.09 / 0.07 m. (M, S)
+- First pass searches one azimuth / depth; the candidate set runs only with a scene (`act.rs:577-607, 694`). → Run `check_path` over all candidates; add ±60°, ±90°. (H, S–M)
 - Front IK single seed, numeric (`kin/src/lib.rs:449-519`). → Closed-form IK. (M, M)
-- Approach bearing from base origin, not shoulder axis (`act.rs:579`). (M, S)
+- Approach bearing from base origin, not shoulder axis (`act.rs` `plan_pick_run` `bear`). Measured over 1349 plans from `data/memory`: the shoulder-axis bearing flips 43 physics results, 26 lost and 17 gained, because a pick succeeds or fails within a few degrees of azimuth. → Change it together with denser azimuth sampling. (M, S–M)
 - Truth matching fixed 8 cm (`act.rs:588`). (M, S)
 - `pre → grasp` linear in joint space (`act.rs:753`). → IK waypoints every 2 cm. (M, S)
 - No re-look before grasping. (H, L)
 
 ## Physics speed
 
-- `SQUEEZES` doubles candidates with no physical difference (`act.rs:458`). → One squeeze. (M, S)
-- No early exit on fatal events (`phys.rs:555-644`). (M, S)
 - Shared prefix re-simulated per candidate (`phys.rs:675-695`). → Snapshot after `rise`. (M, M)
-- Static chunking (`phys.rs:676`). → `par_iter().map_init`. (M, S)
 - Z-slab decomposition makes mug interiors and handle gaps solid (`phys.rs:235-269`). → Split slabs into xy components. (M, M)
 
 ## Depth and map

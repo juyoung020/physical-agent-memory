@@ -552,6 +552,9 @@ impl<'m> PhysScene<'m> {
         }
         let mut since = 0usize;
         let t0 = self.w.time();
+        // 되돌릴 수 없는 실패(다른 물체에 닿음 · 팔이 책상에 닿음 · 다른 물체를 DISTURB_OK 넘게 흔듦): 그릴 장을 남기지 않을 때는
+        // 그 구간 끝에서 멈춘다(성공 판정은 같고, fail 은 처음 생긴 이 이유)
+        let fatal: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
         let mut each = |ps: &mut PhysScene, q: &[f64; 6]| {
             traj.push(*q);
             let mut on_desk = false;
@@ -570,6 +573,9 @@ impl<'m> PhysScene<'m> {
                     _ => None,
                 };
                 if let Some(i) = hit.filter(|&i| i != target) {
+                    if fatal.get().is_none() {
+                        fatal.set(Some("arm_contact"));
+                    }
                     let e = touch[i].get_or_insert((ps.w.time() - t0, 0, 0.0));
                     e.1 += 1;
                     e.2 = e.2.max(-c.dist);
@@ -580,8 +586,14 @@ impl<'m> PhysScene<'m> {
                 }
             }
             desk_hits += on_desk as usize;
+            if on_desk && fatal.get().is_none() {
+                fatal.set(Some("desk_contact"));
+            }
             for i in (0..n_obj).filter(|&i| i != target) {
                 disturb[i] = disturb[i].max(ps.moved(i));
+                if disturb[i] > DISTURB_OK && fatal.get().is_none() {
+                    fatal.set(Some("disturbed"));
+                }
             }
             since += CHUNK;
             if rec > 0 && since >= rec {
@@ -593,6 +605,7 @@ impl<'m> PhysScene<'m> {
         let z0 = self.rest[target].0[2];
         let w0 = self.warnings;
         let mut knocked = false;
+        let mut stopped = None;
         for s in 1..wps.len() {
             let (a, b) = (wps[s - 1].1, wps[s].1);
             let big = (0..6).map(|j| (b[j] - a[j]).abs()).fold(0.0, f64::max);
@@ -613,6 +626,10 @@ impl<'m> PhysScene<'m> {
                 knocked = true;
                 break;
             }
+            if rec == 0 && s + 1 < wps.len() && fatal.get().is_some() {
+                stopped = Some(wps[s].0);
+                break;
+            }
         }
         self.w.forward();
         let cs = self.w.contacts();
@@ -629,6 +646,8 @@ impl<'m> PhysScene<'m> {
             Some("unstable")
         } else if knocked {
             Some("knocked")
+        } else if let (Some(_), Some(f)) = (stopped, fatal.get()) {
+            Some(f)
         } else if !held {
             Some("not_held")
         } else if !lifted {
@@ -665,37 +684,33 @@ impl<'m> PhysScene<'m> {
             "arm_desk_commands": desk_hits,
             "duration_s": ((self.w.time() - t0) * 1000.0).round() / 1000.0,
             "warnings": self.warnings - w0,
+            "stopped_after": stopped,
         });
         Run { json, ok: fail.is_none(), frames, traj, disturb: dmax }
     }
 }
 
-/// 후보 경로 여러 개를 물리 세계 여러 개에서 나눠 돌린다(스레드마다 세계 하나, 후보마다 restart 로 같은 처음 상태).
+/// 후보 경로 여러 개를 물리 세계 여러 개에서 나눠 돌린다(일 묶음마다 세계 하나, 후보마다 restart 로 같은 처음 상태).
 /// 결과는 후보 순서대로
 pub fn batch(m: &Model, q0: &[f64; 6], cands: &[Vec<(&str, [f64; 6])>], target: usize) -> Result<Vec<Run>, String> {
-    let nw = cands.len().min(rayon::current_num_threads()).max(1);
     // 자리 잡기는 한 번만: 처음 세계가 잰 상태를 나머지 세계가 그대로 쓴다
     if m.settled.get().is_none() {
         PhysScene::new(m, q0)?;
     }
-    let per = cands.len().div_ceil(nw);
-    let groups: Vec<Result<Vec<Run>, String>> = cands
-        .par_chunks(per.max(1))
-        .map(|g| {
-            let mut ps = PhysScene::new(m, q0)?;
-            let mut out = vec![];
-            for (k, c) in g.iter().enumerate() {
-                if k > 0 {
+    // 후보마다 걸리는 시간이 크게 달라(일찍 멈춤) 일을 훔쳐 나눈다. 세계는 rayon 일 묶음마다 하나(map_init),
+    // 후보마다 restart 로 같은 처음 상태(갓 만든 세계는 이미 그 상태)
+    cands
+        .par_iter()
+        .map_init(
+            || (PhysScene::new(m, q0), true),
+            |(ps, fresh), c| {
+                let ps = ps.as_mut().map_err(|e| e.clone())?;
+                if !*fresh {
                     ps.restart(q0);
                 }
-                out.push(ps.execute(c, target, 0));
-            }
-            Ok(out)
-        })
-        .collect();
-    let mut out = vec![];
-    for g in groups {
-        out.extend(g?);
-    }
-    Ok(out)
+                *fresh = false;
+                Ok(ps.execute(c, target, 0))
+            },
+        )
+        .collect()
 }

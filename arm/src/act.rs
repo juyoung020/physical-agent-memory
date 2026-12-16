@@ -23,12 +23,16 @@ const GRIP_CLEAR: f64 = 0.012;
 const OPEN_SLACK: f64 = 0.02;
 /// 다른 물체 상자를 이만큼 키워 본다(m)
 const MARGIN: f64 = 0.01;
-/// 들기 높이(집는 자리 위, m)
 /// 집는 자리에서 접근 축을 거슬러 물러선 접근 자세 후보(m)
 const PRE_BACK: [f64; 3] = [0.10, 0.07, 0.05];
 /// 시작 자세에서 먼저 똑바로 올라서는 높이(m)
 const RISE: f64 = 0.08;
-const LIFT_UP: f64 = 0.12;
+/// 들기 높이 후보(집는 자리 위, m): 앞 것부터 IK 가 풀리는 첫 높이
+const LIFT_UP: [f64; 3] = [0.12, 0.09, 0.07];
+/// 쥐는 세기: 닫힌 각에서 두 턱 벌림 = 폭 − 이것(m). 물리에서 3 mm 로만 되는 집기보다 8 mm 로만 되는 집기가 많다
+const SQUEEZE: f64 = 0.008;
+/// 집는 자세 · 닫힌 자세에서 두 턱 가장 낮은 꼭짓점이 책상 위 이만큼(m) 이상
+const JAW_FLOOR: f64 = 0.003;
 /// 구간마다 관절 보간 걸음
 const STEPS: usize = 15;
 
@@ -312,6 +316,19 @@ impl<'a> Gripper<'a> {
         }
     }
 
+    /// 두 턱 메쉬의 가장 낮은 꼭짓점 z(세계 m)
+    fn lowest(&self, q: &[f64; 6]) -> f64 {
+        let w = self.robot.frames(q);
+        let mut z = f64::INFINITY;
+        for j in &self.jaws {
+            let pose = self.robot.mesh_pose(&w, j.body, j.k);
+            for v in &j.verts {
+                z = z.min(kin::add(pose.p, kin::mv(&pose.r, *v))[2]);
+            }
+        }
+        z
+    }
+
     /// 벌림이 want 이상인 가장 작은 집게 각과 그 각의 틈 가운데(gap 의 둘째 값)(없으면 None), 가장 큰 벌림
     fn open_for(&self, q5: &[f64; 5], want: f64) -> (Option<(f64, f64)>, f64) {
         let mut best = 0.0f64;
@@ -422,6 +439,69 @@ fn grasp_ik_roll(robot: &Robot, ik: &Ik, g: &Gripper, t: &Obj, slack: f64, a: V3
     Some((qg, tgt, err, grip_open))
 }
 
+/// 닫힌 각: grip_open 에서 0.02 rad 씩 닫으며 두 턱 벌림이 폭 − SQUEEZE 이하가 되는 첫 각, 못 찾으면 가장 닫힌 각
+fn close_for(g: &Gripper, qg: &[f64; 5], grip_open: f64, wid: f64) -> f64 {
+    let mut ang = grip_open;
+    while ang >= GRIP_RANGE.0 {
+        if g.gap(&[qg[0], qg[1], qg[2], qg[3], qg[4], ang]).0 <= wid - SQUEEZE {
+            return ang;
+        }
+        ang -= 0.02;
+    }
+    GRIP_RANGE.0
+}
+
+/// 풀린 집는 자세
+struct Grasp {
+    qg: [f64; 5],
+    tgt: V3,
+    err: f64,
+    open: f64,
+    close: f64,
+}
+
+/// grasp_ik + 닫힌 각 + 턱 바닥 조건: 벌린 자세 · 닫힌 자세의 두 턱 가장 낮은 꼭짓점이 책상 + JAW_FLOOR 아래면
+/// 모자란 만큼(+1 mm) 집는 높이를 올려 다시 푼다(4 번까지, 윗면을 넘으면 그만). Err = 실패 이름(grasp_ik · jaw_floor)
+fn grasp_at(robot: &Robot, ik: &Ik, g: &Gripper, t: &Obj, slack: f64, a: V3, gz: f64, seed: &[f64; 5]) -> Result<Grasp, &'static str> {
+    let mut z = gz;
+    for _ in 0..4 {
+        let (qg, tgt, err, open) = grasp_ik(robot, ik, g, t, slack, a, z, seed).ok_or("grasp_ik")?;
+        let close = close_for(g, &qg, open, t.wid);
+        let full = |gr: f64| [qg[0], qg[1], qg[2], qg[3], qg[4], gr];
+        let lack = kin::DESK_Z + JAW_FLOOR - g.lowest(&full(open)).min(g.lowest(&full(close)));
+        if lack <= 0.0 {
+            return Ok(Grasp { qg, tgt, err, open, close });
+        }
+        z += lack + 0.001;
+        if z > t.top {
+            break;
+        }
+    }
+    Err("jaw_floor")
+}
+
+/// 들기 자세: LIFT_UP 높이를 앞 것부터, IK 가 풀리는 첫 높이
+fn lift_ik(ik: &Ik, tgt: V3, a: V3, qg: &[f64; 5]) -> Option<[f64; 5]> {
+    LIFT_UP.iter().find_map(|&h| ik([tgt[0], tgt[1], tgt[2] + h], a, qg).map(|x| x.0))
+}
+
+/// 집기 계획의 grasp 항목
+fn grasp_json(g: &Gripper, cfg: &str, tilt: f64, a: V3, pre: f64, gr: &Grasp) -> Value {
+    let gq = [gr.qg[0], gr.qg[1], gr.qg[2], gr.qg[3], gr.qg[4], gr.open];
+    let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
+    json!({
+        "config": cfg, "tilt_deg": tilt, "approach": a.map(r3), "pre_back_mm": pre * 1000.0,
+        "tcp_mm": mm3(gr.tgt), "ik_err_mm": r1(gr.err * 1000.0),
+        "close_axis": g.close_axis(&gq).map(r3),
+        "open_mm": r1(g.gap(&gq).0 * 1000.0), "gripper_open_rad": r3(gr.open), "gripper_close_rad": r3(gr.close),
+    })
+}
+
+/// 경유점 JSON
+fn wps_json(robot: &Robot, wps: &[(&str, [f64; 6])]) -> Value {
+    json!(wps.iter().map(|(n, q)| json!({"name": n, "q_rad": q.map(|x| (x * 1e4).round() / 1e4), "tcp_mm": mm3(robot.tcp(q).p)})).collect::<Vec<_>>())
+}
+
 pub struct PickOpt<'a> {
     pub mem: &'a Path,
     pub id: u64,
@@ -441,21 +521,20 @@ pub fn plan_pick(o: &PickOpt) -> Result<Value, String> {
     plan_pick_run(o).map(|x| x.0)
 }
 
-/// 물리 후보 하나: 팔 자세 · 기울기 · 방위(바깥쪽에서) · 잡는 높이(윗면 아래) · 쥐는 세기(폭에서 덜 벌림) · 접근 거리, 경유점
+/// 물리 후보 하나: 팔 자세 · 기울기 · 방위(바깥쪽에서) · 잡는 높이(윗면 아래) · 접근 거리, 경유점, 계획의 grasp 항목
 struct Cand {
     config: &'static str,
     tilt: f64,
     az: f64,
     depth: f64,
-    squeeze: f64,
     pre: f64,
     wps: Vec<(&'static str, [f64; 6])>,
+    grasp: Value,
 }
 
-/// 물리 후보 방위(도, 바깥쪽 기준) · 잡는 높이(윗면에서 m) · 쥐는 세기(m)
+/// 물리 후보 방위(도, 바깥쪽 기준) · 잡는 높이(윗면에서 m)
 const AZIMUTHS: [f64; 3] = [0.0, 30.0, -30.0];
 const DEPTHS: [f64; 2] = [0.025, 0.012];
-const SQUEEZES: [f64; 2] = [0.003, 0.008];
 
 /// 팔 자세 · 기울기에 맞는 집게 기준점 IK. free(기울기 NaN) = 기울기를 풀이에 맡김(tcp_ik_free).
 /// 넘겨 뻗기는 어깨 들기 · 팔꿈치가 범위 끝 가까이라 앞 해에서 못 풀면 기본 씨앗들(어깨 회전 · 손목 돌림은 그대로)로 다시
@@ -492,34 +571,24 @@ fn candidates(robot: &Robot, g: &Gripper, t: &Obj, slack: f64, bear: f64, config
             let a: V3 = [tl.sin() * ph.cos(), tl.sin() * ph.sin(), -tl.cos()];
             {
                 let gz = (t.top - depth.min(h / 2.0)).max(kin::DESK_Z + 0.008);
-                let Some((qg, tgt, _, grip_open)) = grasp_ik(robot, &ik, g, t, slack, a, gz, &home) else { return out };
+                let Ok(gr) = grasp_at(robot, &ik, g, t, slack, a, gz, &home) else { return out };
+                let (qg, tgt) = (gr.qg, gr.tgt);
                 let (a, tilt) = if free {
                     let a = kin::col(&robot.tcp(&full(&qg, 0.0)).r, 0);
                     (a, r1((-a[2]).clamp(-1.0, 1.0).acos().to_degrees()))
                 } else {
                     (a, tilt)
                 };
-                let Some(ql) = ik([tgt[0], tgt[1], tgt[2] + LIFT_UP], a, &qg).map(|x| x.0) else { return out };
-                for squeeze in SQUEEZES {
-                    let mut close = GRIP_RANGE.0;
-                    let mut ang = grip_open;
-                    while ang >= GRIP_RANGE.0 {
-                        if g.gap(&full(&qg, ang)).0 <= t.wid - squeeze {
-                            close = ang;
-                            break;
-                        }
-                        ang -= 0.02;
+                let Some(ql) = lift_ik(&ik, tgt, a, &qg) else { return out };
+                for pre in PRE_BACK {
+                    let Some(qp) = ik(kin::sub(tgt, kin::scale(a, pre)), a, &qg).map(|x| x.0) else { continue };
+                    let mut wps = vec![("start", start)];
+                    if let Some(r) = rise {
+                        wps.push(("rise", r));
                     }
-                    for pre in PRE_BACK {
-                        let Some(qp) = ik(kin::sub(tgt, kin::scale(a, pre)), a, &qg).map(|x| x.0) else { continue };
-                        let mut wps = vec![("start", start)];
-                        if let Some(r) = rise {
-                            wps.push(("rise", r));
-                        }
-                        wps.extend([("pre", full(&qp, g0)), ("open", full(&qp, grip_open)), ("grasp", full(&qg, grip_open)), ("close", full(&qg, close)), ("lift", full(&ql, close))]);
-                        if wps.iter().filter(|(n, _)| *n != "start" && *n != "rise").all(|(_, q)| in_range(q)) {
-                            out.push(Cand { config: cfg, tilt, az, depth, squeeze, pre, wps });
-                        }
+                    wps.extend([("pre", full(&qp, g0)), ("open", full(&qp, gr.open)), ("grasp", full(&qg, gr.open)), ("close", full(&qg, gr.close)), ("lift", full(&ql, gr.close))]);
+                    if wps.iter().filter(|(n, _)| *n != "start" && *n != "rise").all(|(_, q)| in_range(q)) {
+                        out.push(Cand { config: cfg, tilt, az, depth, pre, wps, grasp: grasp_json(g, cfg, tilt, a, pre, &gr) });
                     }
                 }
             }
@@ -594,6 +663,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     let mut best_wps: Option<Vec<(&'static str, [f64; 6])>> = None;
     let mut best_hits = usize::MAX;
     let mut tried = vec![];
+    let checked = |steps: usize| json!({"steps": steps, "memory_objects": objs.len(), "scene_objects": scene.as_ref().map(|s| s.objs.len()), "scene_target": truth_t.map(|i| scene.as_ref().unwrap().objs[i].name.clone())});
     let t_phys = std::time::Instant::now();
     let model = std::thread::scope(|sc| {
         let h_model = scene.as_ref().filter(|_| truth_t.is_some()).map(|s| sc.spawn(move || phys::Model::new(o.robot, s)));
@@ -605,10 +675,14 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                 let ik = ik_for(&robot, free, over);
                 let tl = tilt_deg.to_radians();
                 let a: V3 = [tl.sin() * bear.cos(), tl.sin() * bear.sin(), -tl.cos()];
-                let Some((qg, tgt, err, grip_open)) = grasp_ik(&robot, &ik, &g, t, slack, a, gz, &home) else {
-                    tried.push(json!({"config": cfg, "tilt_deg": tilt_deg, "fail": "grasp_ik"}));
-                    continue;
+                let gr = match grasp_at(&robot, &ik, &g, t, slack, a, gz, &home) {
+                    Ok(x) => x,
+                    Err(f) => {
+                        tried.push(json!({"config": cfg, "tilt_deg": tilt_deg, "fail": f}));
+                        continue;
+                    }
                 };
+                let (qg, tgt, grip_open, grip_close) = (gr.qg, gr.tgt, gr.open, gr.close);
                 // 넘겨 뻗기는 풀린 접근 축 · 기울기를 쓴다
                 let (a, tilt_deg) = if free {
                     let a = kin::col(&robot.tcp(&full(&qg, 0.0)).r, 0);
@@ -616,17 +690,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                 } else {
                     (a, tilt_deg)
                 };
-                // 닫힌 각: 벌림이 폭 − 3 mm(살짝 쥠)가 되는 각, 못 찾으면 가장 닫힌 각
-                let mut grip_close = GRIP_RANGE.0;
-                let mut ang = grip_open;
-                while ang >= GRIP_RANGE.0 {
-                    if g.gap(&full(&qg, ang)).0 <= t.wid - 0.003 {
-                        grip_close = ang;
-                        break;
-                    }
-                    ang -= 0.02;
-                }
-                let Some(ql) = ik([tgt[0], tgt[1], tgt[2] + LIFT_UP], a, &qg).map(|x| x.0) else {
+                let Some(ql) = lift_ik(&ik, tgt, a, &qg) else {
                     tried.push(json!({"config": cfg, "tilt_deg": tilt_deg, "fail": "lift_ik"}));
                     continue;
                 };
@@ -653,20 +717,12 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                         continue;
                     }
                     best_hits = n_hits;
-                    let gq = full(&qg, grip_open);
-                    let (gap_open, _) = g.gap(&gq);
-                    let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
                     best = Some(json!({
                         "status": if n_hits == 0 { "ok" } else { "collision" },
                         "object": obj,
-                        "grasp": {
-                            "config": cfg, "tilt_deg": tilt_deg, "approach": a.map(r3), "pre_back_mm": pre * 1000.0,
-                            "tcp_mm": mm3(tgt), "ik_err_mm": r1(err * 1000.0),
-                            "close_axis": g.close_axis(&gq).map(r3),
-                            "open_mm": r1(gap_open * 1000.0), "gripper_open_rad": r3(grip_open), "gripper_close_rad": r3(grip_close),
-                        },
-                        "waypoints": wps.iter().map(|(n, q)| json!({"name": n, "q_rad": q.map(|x| (x * 1e4).round() / 1e4), "tcp_mm": mm3(robot.tcp(q).p)})).collect::<Vec<_>>(),
-                        "checked": {"steps": steps, "memory_objects": objs.len(), "scene_objects": scene.as_ref().map(|s| s.objs.len()), "scene_target": truth_t.map(|i| scene.as_ref().unwrap().objs[i].name.clone())},
+                        "grasp": grasp_json(&g, cfg, tilt_deg, a, pre, &gr),
+                        "waypoints": wps_json(&robot, &wps),
+                        "checked": checked(steps),
                         "collision_points": n_hits,
                         "collisions": hits,
                     }));
@@ -687,20 +743,21 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     });
     let mut out = best.unwrap_or_else(|| json!({"status": "unreachable", "object": obj, "reach_mm": r1(t.c[0].hypot(t.c[1]) * 1000.0)}));
     out["tried"] = json!(tried);
-    // 물리로 후보를 모두 돌려 본다: 기울기 × 방위 × 잡는 높이 × 쥐는 세기 × 접근 거리. 쥐고 들렸고 다른 물체를 흔들지 않은(5 mm 안)
+    // 물리로 후보를 모두 돌려 본다: 기울기 × 방위 × 잡는 높이 × 접근 거리. 쥐고 들렸고 다른 물체를 흔들지 않은(5 mm 안)
     // 후보 가운데 흔들림이 가장 적은 것(같으면 앞 후보, 맨 앞 = 위 충돌 검사가 고른 경로)을 고르고, 그 명령 궤적(50 Hz)을 낸다.
-    // physics.ok = 물리에서 성공한 후보가 있음. 위 계획이 ok 인데 성공 후보가 없으면 status = physics_fail
+    // physics.ok = 물리에서 성공한 후보가 있음. 있으면 status = ok 이고 grasp · waypoints · 충돌 검사를 그 후보로 바꾼다
+    // (위 계획이 collision · unreachable 이었으면 promoted_from 에 남긴다). 위 계획이 ok 인데 성공 후보가 없으면 status = physics_fail
     let mut frames = vec![];
     if let (Some(model), Some(ti)) = (model, truth_t) {
         let t_batch = std::time::Instant::now();
-        let mut cands: Vec<Cand> = best_wps.iter().map(|w| Cand { config: if out["grasp"]["config"] == "over" { "over" } else { "front" }, tilt: out["grasp"]["tilt_deg"].as_f64().unwrap_or(0.0), az: 0.0, depth: 0.025, squeeze: 0.003, pre: out["grasp"]["pre_back_mm"].as_f64().unwrap_or(0.0) / 1000.0, wps: w.clone() }).collect();
+        let mut cands: Vec<Cand> = best_wps.iter().map(|w| Cand { config: if out["grasp"]["config"] == "over" { "over" } else { "front" }, tilt: out["grasp"]["tilt_deg"].as_f64().unwrap_or(0.0), az: 0.0, depth: 0.025, pre: out["grasp"]["pre_back_mm"].as_f64().unwrap_or(0.0) / 1000.0, wps: w.clone(), grasp: out["grasp"].clone() }).collect();
         cands.extend(candidates(&robot, &g, t, slack, bear, &configs, start, rise, q0[5]));
         out["physics"] = match model {
             Ok(m) => match phys::batch(&m, &start, &cands.iter().map(|c| c.wps.clone()).collect::<Vec<_>>(), ti) {
                 Ok(runs) => {
                     let best = (0..runs.len()).filter(|&k| runs[k].ok).min_by_key(|&k| ((runs[k].disturb * 1000.0).round() as i64, k));
                     let list: Vec<Value> = cands.iter().zip(&runs).map(|(c, r)| {
-                        json!({"config": c.config, "tilt_deg": c.tilt, "azimuth_deg": c.az, "depth_mm": c.depth * 1000.0, "squeeze_mm": c.squeeze * 1000.0, "pre_back_mm": (c.pre * 1000.0).round(),
+                        json!({"config": c.config, "tilt_deg": c.tilt, "azimuth_deg": c.az, "depth_mm": c.depth * 1000.0, "pre_back_mm": (c.pre * 1000.0).round(),
                                "ok": r.ok, "fail": r.json["fail"], "lift_mm": r.json["lift_mm"], "disturbed_max_mm": r.json["disturbed_max_mm"]})
                     }).collect();
                     let mut j = json!({"ok": best.is_some(), "candidates": cands.len(), "succeeded": runs.iter().filter(|r| r.ok).count(), "target": scene.as_ref().unwrap().objs[ti].name,
@@ -708,7 +765,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                     let pick = best.unwrap_or(0);
                     if let Some(c) = cands.get(pick) {
                         j["result"] = runs[pick].json.clone();
-                        j["waypoints"] = json!(c.wps.iter().map(|(n, q)| json!({"name": n, "q_rad": q.map(|x| (x * 1e4).round() / 1e4), "tcp_mm": mm3(robot.tcp(q).p)})).collect::<Vec<_>>());
+                        j["waypoints"] = wps_json(&robot, &c.wps);
                         if best.is_some() {
                         j["trajectory"] = json!({"rate_hz": phys::CMD_HZ, "joints": kin::JOINTS, "units": "rad",
                             "q_rad": runs[pick].traj.iter().map(|q| q.map(|x| (x * 1e5).round() / 1e5)).collect::<Vec<_>>()});
@@ -718,7 +775,22 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                             frames = ps.execute(&c.wps, ti, o.record).frames;
                         }
                     }
-                    if out["status"] == "ok" && best.is_none() {
+                    if let Some(k) = best {
+                        let c = &cands[k];
+                        let (n_hits, hits, steps) = check_path(&robot, &rd, &c.wps, &objs, t.id, scene.as_ref(), truth_t);
+                        if out["status"] != "ok" {
+                            out["promoted_from"] = out["status"].clone();
+                        }
+                        if let Some(m) = out.as_object_mut() {
+                            m.remove("reach_mm");
+                        }
+                        out["status"] = json!("ok");
+                        out["grasp"] = c.grasp.clone();
+                        out["waypoints"] = wps_json(&robot, &c.wps);
+                        out["checked"] = checked(steps);
+                        out["collision_points"] = json!(n_hits);
+                        out["collisions"] = json!(hits);
+                    } else if out["status"] == "ok" {
                         out["status"] = json!("physics_fail");
                     }
                     j
