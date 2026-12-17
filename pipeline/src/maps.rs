@@ -389,6 +389,9 @@ pub struct Obj {
     /// 이번 빈 자리 증거를 처음 낸 카메라 자리, 그 뒤 다른 자리(ABSENT_SPREAD 넘게 떨어짐)에서도 냈나
     pub absent_cam: Option<V3>,
     pub absent_spread: bool,
+    /// 화면 안에서 판정한 장면 수(쌓임, 검출돼도 안 지움): 칸 대부분이 빈 곳으로 보임 · 닿음
+    pub vis_free: u32,
+    pub vis_hit: u32,
     pub state: &'static str,
     /// 옮겨짐 잇기: 사라진 물체 → 그 뒤 새로 생긴 닮은 물체(같은 것이 다른 자리로 감). 새 물체는 옛 id · 옛 자리를, 옛 물체는 새 id 를 든다
     pub moved_from: Option<(u32, V3)>,
@@ -742,6 +745,10 @@ impl Memory {
                 let lat = crate::geom::norm(&crate::geom::sub(&diff, &u.map(|x| x * along)));
                 lat < gate && along.abs() < gate.max(0.25 * rn)
             });
+            // 한 장면의 두 검출은 다른 물체: 이 장면에서 이미 다른 검출을 받은 물체는 칸이 크게 겹칠 때만
+            if ov < SHAPE_FIND_OVL && o.segs.last() == Some(&self.n_seg) {
+                continue;
+            }
             if ov >= 0.25 || d < gate || along_ok {
                 // 완성 모양이 있는 물체: 관측 점 대부분이 완성 부피 밖이면(칸이 아주 많이 겹치지 않는 한) 붙이지 않는다
                 // (옆에 놓인 다른 물체 검출이 중심 문턱 · 굵은 칸 겹침으로 이 물체에 붙어 칸을 넓히던 것: 머그가 크레용 상자를 먹음)
@@ -771,7 +778,7 @@ impl Memory {
                 let g = gcell(&c);
                 self.objs.push(Obj {
                     id, name: name.into(), votes: FastMap::default(), score: 0.0, n_obs: 0, first_pos: c, pos: c,
-                    extent: ext, last_seen: stamp, absent: 0.0, absent_cam: None, absent_spread: false, state: "seen", moved_from: None, moved_to: None, carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
+                    extent: ext, last_seen: stamp, absent: 0.0, absent_cam: None, absent_spread: false, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_to: None, carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
                     crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![],
                     mdirty: true, solid: Default::default(), hist: Default::default(), emb: None, gcell: g,
                     views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0,
@@ -960,11 +967,15 @@ impl Memory {
         };
         // 시각이 거꾸로 감(스트림을 이어 붓는 pam-arm view: 훑기 뒤 집기 스트림이 0 초부터)도 지난 것으로
         let old = |o: &Obj| now - o.last_seen > 3.0 || now < o.last_seen - 1.0;
-        let del: Vec<bool> = self.objs.iter().map(|o| o.carry.is_none() && weak(o) && old(o) && ns.saturating_sub(o.last_seg) >= 8).collect();
+        // 헛것([`ghost`]: 카메라가 대개 꿰뚫어 본 조각 · 잠깐 보이고 깎여 사라진 물체)은 언제든 지움
+        let del: Vec<bool> = self.objs.iter().map(|o| o.carry.is_none() && ((weak(o) && old(o) && ns.saturating_sub(o.last_seg) >= 8) || ghost(o))).collect();
         if !del.contains(&true) {
             return 0;
         }
         for (o, _) in self.objs.iter().zip(&del).filter(|(_, d)| **d) {
+            if ghost(o) {
+                common::info!("ghost: {}#{} {} 관측 {} 장면 {} 빈 {} 닿음 {} 자리 {:?}", o.name, o.id, o.state, o.n_obs, o.segs.len(), o.vis_free, o.vis_hit, o.pos.map(|x| (x * 1000.0).round()));
+            }
             for k in o.support.keys() {
                 self.index.remove(*k, o.id);
             }
@@ -1269,6 +1280,7 @@ impl Memory {
             *a.votes.entry(k).or_insert(0.0) += v;
         }
         a.n_obs += b.n_obs;
+        (a.vis_free, a.vis_hit) = (a.vis_free.max(b.vis_free), a.vis_hit.max(b.vis_hit));
         a.segs.extend(std::mem::take(&mut b.segs));
         a.segs.sort_unstable();
         a.segs.dedup();
@@ -1463,6 +1475,13 @@ impl Memory {
             let free = cls.iter().filter(|c| c.1 && c.2).count();
             let n = cls.iter().filter(|c| c.1).count();
             let hit = n - free;
+            if n >= ABSENT_PTS {
+                if free * 10 >= n * 7 {
+                    o.vis_free += 1;
+                } else if hit * 2 >= n {
+                    o.vis_hit += 1;
+                }
+            }
             if !unseen || n < ABSENT_PTS {
                 // 검출된 물체 · 판정 칸이 모자란 장면: 물체 전체 판정 없이 칸 지우기만
             } else if free * 10 >= n * 7 {
@@ -1564,6 +1583,14 @@ impl Memory {
         n
     }
 }
+
+/// 헛것: 화면 안에서 판정한 장면 가운데 칸 대부분이 빈 곳으로 보인 장면이 GHOST_FREE 이상이고 닿은 장면 이상(깊이 번짐 조각),
+/// 또는 사라짐이 된 물체 가운데 잠깐만 보인 것(검출 장면 GONE_BRIEF 아래이거나 닿은 장면보다 빈 장면이 많음)
+fn ghost(o: &Obj) -> bool {
+    (o.vis_free >= GHOST_FREE && o.vis_free >= o.vis_hit) || (o.state == "gone" && (o.segs.len() < GONE_BRIEF || o.vis_free >= o.vis_hit))
+}
+const GHOST_FREE: u32 = 4;
+const GONE_BRIEF: usize = 8;
 
 /// 물체 칸 지우기: 칸을 빼고, 남은 칸이 하나도 없는 굵은 칸 지지(병합 · 짝짓기가 보는 자리)도 뺀다. 바닥 위 칸이 다 없어지면 사라짐
 fn carve_cells(o: &mut Obj, del: &[u64], index: &mut KeyIndex, sup: f64, floor_z: f64) {
@@ -1832,6 +1859,10 @@ fn shape_cover(a: &Obj, b: &Obj) -> Option<f32> {
 
 /// 확인용(PAM_PAIRDBG): 사라지지 않은 물체 가운데 상자가 10 cm 안인 짝마다 병합 판단에 쓰는 값
 pub fn debug_pairs(m: &Memory) {
+    for o in &m.objs {
+        common::info!("objdbg #{} {} {} 관측 {} 장면 {} 첫 {} 끝 {} 빈 {} 닿음 {} 칸 {} 지지 {} 자리 {:?}", o.id, o.name, o.state, o.n_obs, o.segs.len(), o.segs.first().copied().unwrap_or(0), o.last_seg,
+            o.vis_free, o.vis_hit, o.cells.len(), o.support.len(), o.pos.map(|x| (x * 1000.0).round()));
+    }
     let objs: Vec<&Obj> = m.objs.iter().filter(|o| o.state != "gone").collect();
     for (i, a) in objs.iter().enumerate() {
         for b in &objs[i + 1..] {
@@ -1861,9 +1892,16 @@ fn rarely_together(small: &Obj, big: &Obj) -> bool {
 /// (시리얼 상자 앞면 · 옆면)은 상자가 맞닿아 해당 없음. 색은 가르지 않는다(인쇄된 상자는 면마다 색이 다름)
 fn apart_by_gap(a: &Obj, b: &Obj) -> bool {
     let (s, l) = if a.n_obs <= b.n_obs { (a, b) } else { (b, a) };
-    let gap = (0..3).map(|k| ((a.pos[k] - b.pos[k]).abs() - 0.5 * (a.extent[k] + b.extent[k])).max(0.0)).fold(0.0, f64::max);
-    together_n(a, b) >= SPLIT_TOGETHER && !rarely_together(s, l) && gap > SHAPE_APART_GAP
+    together_n(a, b) >= SPLIT_TOGETHER && !rarely_together(s, l) && box_gap(a, b) > SHAPE_APART_GAP
 }
+
+/// 두 상자 사이 틈(m): 축마다 떨어진 거리 가운데 가장 큰 것(겹치면 0)
+fn box_gap(a: &Obj, b: &Obj) -> f64 {
+    (0..3).map(|k| ((a.pos[k] - b.pos[k]).abs() - 0.5 * (a.extent[k] + b.extent[k])).max(0.0)).fold(0.0, f64::max)
+}
+
+/// 같은 생김새 조각을 합치는 상자 틈(m)
+const LOOK_GAP: f64 = 0.005;
 
 /// 함께 자주 보인 두 물체를 완성 부피로 합치지 않는 상자 틈(m)
 const SHAPE_APART_GAP: f64 = 0.015;
@@ -1884,6 +1922,18 @@ fn same_thing(a: &Obj, b: &Obj, inter: usize, sup: f64) -> bool {
         && !apart_by_gap(a, b)
     {
         common::info!("merge(shape): {}#{} 점 {:.0} % 가 {}#{} 완성 부피 안", small.name, small.id, c * 100.0, big.name, big.id);
+        return true;
+    }
+    // 같은 생김새로 맞닿은 조각: 사진 · 색이 아주 닮고 상자가 맞닿았으며(틈 LOOK_GAP 안) 한 장면에 따로 잡힌 적이 작은 쪽 관측의 절반 아래.
+    // 모델 깊이가 같은 물체를 보는 방향마다 몇 cm 앞뒤로 놓아 생긴 조각(화분 앞 빈 자리에 뜬 화분 색 덩어리)
+    if let Some(ec) = emb_cos(a, b)
+        && ec >= BOX_COS
+        && a.hist().iter().zip(b.hist()).map(|(x, y)| x * y).sum::<f32>() >= 0.9
+        && box_gap(a, b) <= LOOK_GAP
+        && (together_n(a, b) as f32) < 0.5 * a.n_obs.min(b.n_obs) as f32
+        && within(&union_ext(a, b), PIECE_MAX)
+    {
+        common::info!("merge(same look): {}#{} + {}#{} 사진 {ec:.2} 틈 {:.0} mm", a.name, a.id, b.name, b.id, box_gap(a, b) * 1000.0);
         return true;
     }
     // 테두리 검출: 관측이 훨씬 적은 쪽이 거의 늘 다른 쪽과 한 장면에 함께 잡혔고, 그 모양이 다른 쪽 점을 대부분 감쌈(한 물체를 둘레까지 크게 덮은 마스크)
@@ -2351,6 +2401,56 @@ mod tests {
     }
 
     #[test]
+    fn same_look_touching_piece_merges() {
+        // 맞닿은 두 조각(따로 잡힌 적 없음): 사진이 아주 닮고(≥ BOX_COS) 색이 같으면 한 물체(모델 깊이가 같은 물체를 앞뒤로 밀어 놓은 조각)
+        let (mut m, a, b) = shifted_pair("object", 0.15, 0.15, false);
+        assert_eq!(m.merge_pass_with(&vecs(a, b, 0.95)), 1);
+        // 사진이 덜 닮으면(종류만 같음) 그대로 둘
+        let (mut m, a, b) = shifted_pair("object", 0.15, 0.15, false);
+        assert_eq!(m.merge_pass_with(&vecs(a, b, 0.85)), 0);
+        // 한 장면에 늘 함께 따로 잡힌 짝(나란한 쌍둥이)은 그대로 둘
+        let (mut m, a, b) = shifted_pair("object", 0.15, 0.15, true);
+        assert_eq!(m.merge_pass_with(&vecs(a, b, 0.95)), 0);
+    }
+
+    #[test]
+    fn same_frame_detections_stay_apart() {
+        // 한 장면의 두 검출은 굵은 칸이 조금 겹쳐도(40 %) 다른 물체: 앞 검출이 만든 물체에 뒤 검출을 붙이지 않는다(테이프 옆 그릇)
+        let mut m = Memory::new(0.012, 0.04);
+        let a = block(&mut m, "object", 0, 5);
+        let b = obs(&mut m, "object", 3, 5);
+        assert_ne!(a, b);
+        // 다음 장면의 같은 관측은 앞 물체에 붙는다
+        assert_eq!(block(&mut m, "object", 0, 5), a);
+    }
+
+    #[test]
+    fn ghost_and_brief_gone_objects_are_forgotten() {
+        let fresh = |n: usize| {
+            let mut m = Memory::new(0.012, 0.04);
+            for _ in 0..n {
+                block(&mut m, "object", 0, 5);
+            }
+            m
+        };
+        // 화면 안에서 빈 곳으로 보인 장면이 닿은 장면 이상(깊이 번짐 조각): 지움
+        let mut m = fresh(12);
+        (m.objs[0].vis_free, m.objs[0].vis_hit) = (5, 4);
+        assert_eq!(m.prune(0.0), 1);
+        // 빈 장면이 적으면 남김
+        let mut m = fresh(12);
+        (m.objs[0].vis_free, m.objs[0].vis_hit) = (3, 1);
+        assert_eq!(m.prune(0.0), 0);
+        // 사라짐이 된 물체: 잠깐(GONE_BRIEF 장면 아래) 본 것은 지우고, 오래 본 것은 사라짐으로 남김(옮겨짐 잇기)
+        let mut m = fresh(5);
+        (m.objs[0].state, m.objs[0].vis_free, m.objs[0].vis_hit) = ("gone", 3, 20);
+        assert_eq!(m.prune(0.0), 1);
+        let mut m = fresh(12);
+        (m.objs[0].state, m.objs[0].vis_free, m.objs[0].vis_hit) = ("gone", 3, 20);
+        assert_eq!(m.prune(0.0), 0);
+    }
+
+    #[test]
     fn twin_merges_overlapping_copy() {
         // 같은 이름 두 모니터: 칸은 안 겹치고 상자만 작은 쪽의 29 % 겹침(상자 0.7 m, 중심 0.5 m — 중심은 상대 상자 + 0.1 m 밖). 사진이 아주 닮으면(≥ TWIN_COS) 합침
         let (mut m, a, b) = shifted_pair("tv", 0.7, 0.5, false);
@@ -2474,7 +2574,7 @@ mod tests {
                 continue;
             }
             let ov = keys.iter().filter(|k| o.support.contains_key(k)).count() as f64 / keys.len().max(1) as f64;
-            if too_big((&o.name, &o.pos, &o.extent), (name, c, ext), FIND_SLACK) {
+            if too_big((&o.name, &o.pos, &o.extent), (name, c, ext), FIND_SLACK) || (ov < SHAPE_FIND_OVL && o.segs.last() == Some(&m.n_seg)) {
                 continue;
             }
             let e = [0, 1, 2].map(|k| o.extent[k].max(ext[k]));

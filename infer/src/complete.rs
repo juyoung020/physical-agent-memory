@@ -6,6 +6,7 @@
 //! 고른 뒤 관측 점 → 완성 점 한쪽 ICP(닮음 변환, 가까운 90 %)로 관측 점과 겹치게 다듬고, 같은 점수가 나아질 때만 둔다.
 //! 방향 가설은 관측 점 발자국(가로 분포)의 주축부터 고르게 놓는다. 빈 곳 여유는 8 mm + 잰 깊이의 5 %(모델 깊이는 장마다 1–2 cm 어긋남).
 //! 다른 시점이 그 너머를 본 관측 점(깊이 번짐)은 입력에서 뺀다.
+//! 고른 완성이 본 빈 곳을 채우면(둥근 물체: 머그 · 그릇 · 화분) 관측 점에 맞춘 세운 회전체([`revolve`])와 같은 점수로 견줘 나은 쪽을 둔다.
 use crate::nn::{Grid, subsample};
 use crate::{ADA_IN, ADA_OUT, Ada, Pinned, Score};
 use std::path::Path;
@@ -32,6 +33,8 @@ pub struct Shape {
     pub size_m: f32,
     /// ICP 로 다듬었나
     pub refined: bool,
+    /// 세운 회전체(둥근 물체)로 채웠나
+    pub rev: bool,
     pub ms: f64,
 }
 
@@ -50,13 +53,18 @@ pub struct Opts {
     pub pca: bool,
     /// 다른 시점에서 빈 곳으로 보인 관측 점(깊이 번짐) 빼기
     pub vfree: bool,
+    /// 둥근 물체에 세운 회전체를 하나 더 만들어 견줌
+    pub rev: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { yaws: 4, scales: vec![1.0], margin: 0.008, icp: true, mrel: 0.05, pca: true, vfree: true }
+        Opts { yaws: 4, scales: vec![1.0], margin: 0.008, icp: true, mrel: 0.05, pca: true, vfree: true, rev: true }
     }
 }
+
+/// 고른 AdaPoinTr 완성이 본 빈 곳을 이 몫보다 많이 채웠을 때만 회전체와 견줌(잘 맞은 완성은 그대로)
+const REV_VIOL: f32 = 0.05;
 
 /// 채점에 쓰는 관측 점 수 상한
 const MAX_OBS: usize = 2048;
@@ -111,6 +119,25 @@ impl Completer {
             obs
         };
         let mut shape = self.complete_once(obs, views, desk_z)?;
+        // 둥근 물체(머그 · 그릇 · 화분 · 깡통): AdaPoinTr(PCN 가중치)는 이런 모양을 배우지 않아 손잡이 · 열린 입에서 방향이 틀어지고
+        // 본 빈 곳을 채운다. 고른 완성이 빈 곳을 REV_VIOL 넘게 채웠으면 세운 회전체(축 = 중력)를 하나 더 만들어 같은 점수로 견줌
+        if self.opts.rev && shape.viol > REV_VIOL {
+            let nv = views.len().min(MAX_VIEWS);
+            if let Some(rp) = revolve(obs, desk_z) {
+                let dims = (self.score.dw, self.score.dh);
+                let sobs = subsample(obs, MAX_OBS, 5);
+                let sc = |pts: &[[f32; 3]]| {
+                    let (fit, viol) = score_cpu(&subsample(pts, 4096, 13), &sobs, &views[..nv], dims, desk_z, self.opts.margin, self.opts.mrel);
+                    (1000.0 * fit + 40.0 * viol, fit, viol)
+                };
+                let (sa, ..) = sc(&shape.pts);
+                let (sr, fr, vr) = sc(&rp);
+                if sr < sa {
+                    shape.pts = rp;
+                    (shape.score, shape.fit_mm, shape.viol, shape.yaw_deg, shape.refined, shape.rev) = (sr, fr * 1000.0, vr, 0.0, false, true);
+                }
+            }
+        }
         shape.ms = t0.elapsed().as_secs_f64() * 1e3;
         Ok(shape)
     }
@@ -223,7 +250,7 @@ impl Completer {
             }
         }
         let (sc, fit, viol, h) = best.ok_or("가설 없음")?;
-        let mut shape = Shape { pts: best_pts, score: sc, fit_mm: fit * 1000.0, viol, yaw_deg: hyp[h].0, size_m: hyp[h].1, refined: false, ms: 0.0 };
+        let mut shape = Shape { pts: best_pts, score: sc, fit_mm: fit * 1000.0, viol, yaw_deg: hyp[h].0, size_m: hyp[h].1, refined: false, rev: false, ms: 0.0 };
         if self.opts.icp {
             icp_onesided(&mut shape, &sobs, &views[..nv], (dw, dh), desk_z, self.opts.margin, self.opts.mrel);
         }
@@ -241,10 +268,16 @@ fn obs_flat_padded(v: &[f32], n: usize) -> Vec<f32> {
 pub fn score_cpu(pts: &[[f32; 3]], obs: &[[f32; 3]], views: &[View], dims: (usize, usize), desk_z: f32, margin: f32, mrel: f32) -> (f32, f32) {
     let g = Grid::new(pts, 0.01);
     let fit = obs.iter().map(|p| g.nearest(p).map_or(0.0, |x| x.1)).sum::<f32>() / obs.len().max(1) as f32;
+    let bad = free_mask(pts, views, dims, desk_z, margin, mrel).iter().filter(|b| **b).count();
+    (fit, bad as f32 / pts.len().max(1) as f32)
+}
+
+/// 점마다 본 빈 곳(어느 시점이 그 너머를 봄) · 책상 아래인가
+fn free_mask(pts: &[[f32; 3]], views: &[View], dims: (usize, usize), desk_z: f32, margin: f32, mrel: f32) -> Vec<bool> {
     let (dw, dh) = dims;
-    let bad = pts
+    pts
         .iter()
-        .filter(|p| {
+        .map(|p| {
             if p[2] < desk_z - margin {
                 return true;
             }
@@ -265,8 +298,7 @@ pub fn score_cpu(pts: &[[f32; 3]], obs: &[[f32; 3]], views: &[View], dims: (usiz
                 z > 0.0 && cz < z - margin - mrel * z
             })
         })
-        .count();
-    (fit, bad as f32 / pts.len().max(1) as f32)
+        .collect()
 }
 
 /// 점 p 가 어느 시점에서 잰 깊이보다 여유 넘게 카메라 쪽(그 시점이 p 너머를 봄 = 빈 곳)인가
@@ -288,6 +320,160 @@ fn in_seen_free(p: &[f32; 3], views: &[View], dims: (usize, usize), margin: f32,
         let z = v.depth[w as usize * dw + u as usize];
         z > 0.0 && cz < z - margin - mrel * z
     })
+}
+
+/// 세운 회전체: 관측 점 발자국에 원을 맞추고(대수 원 맞춤 + 벗어난 점 빼기), 높이 띠마다 반지름을 재어
+/// 축이 중력 방향인 옆면 + 바닥(+ 윗면이 보이면 뚜껑)을 점 ADA_OUT 개로 만든다. 원에 잘 안 맞는 점(둥글지 않은 물체)이면 None
+pub fn revolve(obs: &[[f32; 3]], desk_z: f32) -> Option<Vec<[f32; 3]>> {
+    if obs.len() < 64 {
+        return None;
+    }
+    let pts: Vec<[f64; 3]> = obs.iter().map(|p| p.map(|v| v as f64)).collect();
+    let mut use_: Vec<bool> = vec![true; pts.len()];
+    let (mut cx, mut cy, mut r) = (0.0, 0.0, 0.0);
+    let mut mad = 0.0;
+    for _ in 0..4 {
+        // 대수 원 맞춤(Kasa): x² + y² + D x + E y + F = 0
+        let mut a = [[0f64; 3]; 3];
+        let mut b = [0f64; 3];
+        let mut n = 0;
+        for (p, _) in pts.iter().zip(&use_).filter(|x| *x.1) {
+            let row = [p[0], p[1], 1.0];
+            let rhs = -(p[0] * p[0] + p[1] * p[1]);
+            for i in 0..3 {
+                for j in 0..3 {
+                    a[i][j] += row[i] * row[j];
+                }
+                b[i] += row[i] * rhs;
+            }
+            n += 1;
+        }
+        if n < 32 {
+            return None;
+        }
+        let x = solve3(a, b)?;
+        cx = -x[0] / 2.0;
+        cy = -x[1] / 2.0;
+        let r2 = cx * cx + cy * cy - x[2];
+        if r2 <= 0.0 {
+            return None;
+        }
+        r = r2.sqrt();
+        let mut dev: Vec<f64> = pts.iter().map(|p| (((p[0] - cx).powi(2) + (p[1] - cy).powi(2)).sqrt() - r).abs()).collect();
+        let mut sorted: Vec<f64> = dev.iter().zip(&use_).filter(|x| *x.1).map(|x| *x.0).collect();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        mad = sorted[sorted.len() / 2];
+        let lim = (2.5 * 1.4826 * mad).max(0.003);
+        for (u, d) in use_.iter_mut().zip(dev.iter_mut()) {
+            *u = *d <= lim;
+        }
+    }
+    // 둥근가: 반지름 1.5–15 cm, 원에서 벗어난 정도(중앙값)가 반지름의 12 % 안, 점이 원둘레 1/3 넘게 퍼짐
+    if !(0.015..0.15).contains(&r) || mad > 0.12 * r {
+        return None;
+    }
+    let mut bins = [false; 36];
+    for (p, _) in pts.iter().zip(&use_).filter(|x| *x.1) {
+        let a = (p[1] - cy).atan2(p[0] - cx);
+        bins[(((a + std::f64::consts::PI) / std::f64::consts::TAU * 36.0) as usize).min(35)] = true;
+    }
+    if bins.iter().filter(|b| **b).count() < 12 {
+        return None;
+    }
+    // 높이 띠(5 mm)마다 반지름(원에 맞는 점 거리의 중앙값), 점이 모자란 띠는 이웃에서
+    let z0 = desk_z as f64;
+    let mut zs: Vec<f64> = pts.iter().map(|p| p[2]).collect();
+    zs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let top = zs[(zs.len() * 98 / 100).min(zs.len() - 1)];
+    if top - z0 < 0.01 {
+        return None;
+    }
+    let dz = 0.005;
+    let nb = (((top - z0) / dz).ceil() as usize).max(1);
+    let mut rs: Vec<Vec<f64>> = vec![vec![]; nb];
+    for (p, _) in pts.iter().zip(&use_).filter(|x| *x.1) {
+        let k = (((p[2] - z0) / dz).floor().max(0.0) as usize).min(nb - 1);
+        rs[k].push(((p[0] - cx).powi(2) + (p[1] - cy).powi(2)).sqrt());
+    }
+    let mut prof: Vec<Option<f64>> = rs
+        .iter_mut()
+        .map(|v| {
+            (v.len() >= 4).then(|| {
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                v[v.len() / 2]
+            })
+        })
+        .collect();
+    if prof.iter().all(|x| x.is_none()) {
+        return None;
+    }
+    // 빈 띠: 가장 가까운 잰 띠 값
+    let known: Vec<(usize, f64)> = prof.iter().enumerate().filter_map(|(i, v)| v.map(|x| (i, x))).collect();
+    for (i, v) in prof.iter_mut().enumerate() {
+        if v.is_none() {
+            *v = Some(known.iter().min_by_key(|(k, _)| (*k as i64 - i as i64).abs()).unwrap().1);
+        }
+    }
+    let prof: Vec<f64> = (0..nb).map(|i| {
+        let mut w: Vec<f64> = (i.saturating_sub(1)..(i + 2).min(nb)).map(|j| prof[j].unwrap()).collect();
+        w.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        w[w.len() / 2]
+    }).collect();
+    // 윗면: 꼭대기 1 cm 안에서 반지름 절반 안쪽에 점이 있으면 닫힌 뚜껑
+    let lid = pts.iter().filter(|p| p[2] > top - 0.01 && ((p[0] - cx).powi(2) + (p[1] - cy).powi(2)).sqrt() < 0.5 * r).count() * 20 > pts.len();
+    // 넓이에 맞춰 점 나눔: 옆면 띠마다 2πr dz, 바닥 · 뚜껑 πr²
+    let side: f64 = prof.iter().map(|r| std::f64::consts::TAU * r * dz).sum();
+    let disc = |r: f64| std::f64::consts::PI * r * r;
+    let total = side + disc(prof[0]) + if lid { disc(prof[nb - 1]) } else { 0.0 };
+    let mut out: Vec<[f32; 3]> = Vec::with_capacity(ADA_OUT);
+    let golden = std::f64::consts::PI * (3.0 - 5f64.sqrt());
+    for (i, &rr) in prof.iter().enumerate() {
+        let k = ((ADA_OUT as f64) * std::f64::consts::TAU * rr * dz / total).round() as usize;
+        for j in 0..k {
+            let a = j as f64 * std::f64::consts::TAU / k as f64 + i as f64 * 0.37;
+            let z = z0 + (i as f64 + (j as f64 * 0.618).fract()) * dz;
+            out.push([(cx + rr * a.cos()) as f32, (cy + rr * a.sin()) as f32, z.min(top) as f32]);
+        }
+    }
+    let mut cap = |rr: f64, z: f64, k: usize| {
+        for j in 0..k {
+            let rho = rr * ((j as f64 + 0.5) / k as f64).sqrt();
+            let a = j as f64 * golden;
+            out.push([(cx + rho * a.cos()) as f32, (cy + rho * a.sin()) as f32, z as f32]);
+        }
+    };
+    cap(prof[0], z0, (ADA_OUT as f64 * disc(prof[0]) / total) as usize);
+    if lid {
+        cap(prof[nb - 1], top, (ADA_OUT as f64 * disc(prof[nb - 1]) / total) as usize);
+    }
+    out.truncate(ADA_OUT);
+    while out.len() < ADA_OUT {
+        let p = out[out.len() % out.len().max(1)];
+        out.push(p);
+    }
+    Some(out)
+}
+
+/// 3×3 연립(가우스 소거, 부분 피벗)
+fn solve3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for c in 0..3 {
+        let p = (c..3).max_by(|&i, &j| a[i][c].abs().partial_cmp(&a[j][c].abs()).unwrap())?;
+        if a[p][c].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(c, p);
+        b.swap(c, p);
+        for r in 0..3 {
+            if r != c {
+                let f = a[r][c] / a[c][c];
+                for k in 0..3 {
+                    a[r][k] -= f * a[c][k];
+                }
+                b[r] -= f * b[c];
+            }
+        }
+    }
+    Some([b[0] / a[0][0], b[1] / a[1][1], b[2] / a[2][2]])
 }
 
 /// 3×3 대칭 행렬의 고유 분해(야코비): (고윳값, 열 = 고유 벡터)
@@ -447,5 +633,44 @@ fn icp_onesided(shape: &mut Shape, obs: &[[f32; 3]], views: &[View], dims: (usiz
     if score(&moved) < s0 {
         shape.pts = moved;
         shape.refined = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 반지름 r · 높이 h 원기둥 옆면 가운데 각 a0..a1 만 본 점(책상 z = 0), 중심 (0.3, 0.1)
+    fn arc(r: f32, h: f32, a0: f32, a1: f32) -> Vec<[f32; 3]> {
+        let mut v = vec![];
+        for i in 0..60 {
+            let a = a0 + (a1 - a0) * i as f32 / 59.0;
+            for k in 0..30 {
+                v.push([0.3 + r * a.cos(), 0.1 + r * a.sin(), h * k as f32 / 29.0]);
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn revolve_closes_half_seen_cylinder() {
+        // 앞 절반(180°)만 본 머그 몸통: 뒤까지 같은 반지름으로 닫힘, 바닥은 책상
+        let r = revolve(&arc(0.04, 0.09, -1.6, 1.6), 0.0).expect("둥근 점");
+        assert_eq!(r.len(), ADA_OUT);
+        let back = r.iter().filter(|p| p[0] < 0.3 - 0.03 && p[2] > 0.01).count();
+        assert!(back > 1000, "뒷면 점 {back}");
+        for p in &r {
+            let d = ((p[0] - 0.3).powi(2) + (p[1] - 0.1).powi(2)).sqrt();
+            assert!(d < 0.043 && p[2] >= -1e-6 && p[2] <= 0.0901, "{p:?} 거리 {d}");
+        }
+    }
+
+    #[test]
+    fn revolve_skips_flat_and_narrow_views() {
+        // 상자 한 면(평면): 원에 안 맞음
+        let face: Vec<[f32; 3]> = (0..1800).map(|i| [0.3 + 0.1 * (i % 60) as f32 / 59.0, 0.1, 0.1 * (i / 60) as f32 / 29.0]).collect();
+        assert!(revolve(&face, 0.0).is_none());
+        // 원둘레 1/3 아래만 본 호: 반지름을 믿을 수 없음
+        assert!(revolve(&arc(0.04, 0.09, 0.0, 1.5), 0.0).is_none());
     }
 }

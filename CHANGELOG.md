@@ -101,6 +101,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Changed
 - `plan pick` picks the physics winner that still holds with less grip force and friction first, then the one disturbing least.
+- Round objects (mugs, bowls, pots) get an upright surface of revolution fitted to their measured points when the AdaPoinTr completion fills space a camera saw empty, so a mug keeps a filled shape instead of its measured points only.
 - `da3` depth no longer leaves the far desk floating: the desk grows from the snapped plane into smoothly joined pixels, frames where the desk-plane fit fails get a fallback fit with a per-distance factor, and the confidence cut loosens with distance. `pick.txt` scan: F-score 2 cm 77 → 91 %, true surface covered 65 → 84 %, extra objects 2 → 1; `desk.txt` extra objects 2 → 1, `mix2.txt` F-score 91 → 99 %; the depth benchmark is unchanged (objects 4 / 15 mm).
 - `pam-arm objects` and `plan pick` size each object from its mesh when it has one (`shape_from`), so the side the camera never saw counts as part of it.
 - **호환 변경:** the default depth is `da3:models/depth/da3_large.safetensors#scale` (Depth Anything 3 with FK poses) instead of `moge:models/depth/moge2_b.onnx#affine+mvs`. Depth benchmark over all four scenes: objects median 7 → 4 mm, p90 49 → 15 mm, all p90 27 → 10 mm, coverage 100 → 96.7 %; map points off the desk area in `pick.txt` 26 → 0 %. About 130 ms of GPU time per frame instead of about 19 ms. The weights are not in the repository: put `DA3-LARGE-1.1` `model.safetensors` at `models/depth/da3_large.safetensors`.
@@ -159,6 +160,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- Two masks from one frame no longer feed the same remembered object, and touching pieces with the same photo and colour are joined, so the ghost next to the bowl on mix2 is gone.
+- Pieces the camera mostly sees through (model-depth bleed, mask slivers) and objects seen only briefly before being carved away are forgotten instead of lingering, so the tape next to the bowl is found on the desk scan with model depth.
 - An object split by the segmenter for a few frames is merged back into one, a neighbour standing next to an object is no longer swallowed by its completed shape, and short-lived pieces are dropped, so the pick scene shows its 5 objects instead of 7–8.
 - A mask that spills onto a neighbouring object no longer joins the two: its parts lying on another remembered object are cut, so the blue mug stays one object apart from the crayon box next to it.
 - Objects cut by the edge of the picture are no longer marked gone, so the Triceratops stays in the memory with model depth.

@@ -6,10 +6,10 @@
 use crate::maps::{ObjView, Shape};
 use std::path::Path;
 
-/// 완성 점 가운데 시점에서 비어 있다고 본 곳 · 책상 아래에 든 몫이 이보다 크면 버리고 관측 점만 모양으로 둔다(병합 판단용 부피는 남김, 어느 방향 가설도 관측과 안 맞는 모양:
-/// 손잡이 달린 머그 · 속이 빈 그릇 등. 점이 적을 때 통과한 앞 모양이 더 많이 본 지금과 어긋남)
+/// 완성 점 가운데 시점에서 비어 있다고 본 곳 · 책상 아래에 든 몫이 이보다 크면 버리고 관측 점만 모양으로 둔다(병합 판단용 부피는 남김).
+/// 둥근 물체(머그 · 그릇)는 회전체가 먼저 견줘져 빈 곳을 덜 채우고, 모델 깊이는 장마다 1–2 cm 어긋나 맞는 모양도 빈 곳에 30–50 % 걸친다
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-const VIOL_MAX: f32 = 0.3;
+const VIOL_MAX: f32 = 0.6;
 
 /// 맡기는 일 하나
 pub struct Job {
@@ -115,7 +115,7 @@ mod imp {
                         st.1 += s.ms;
                         st.2 = st.2.max(s.ms);
                     }
-                    common::info!("모양 완성 #{}: 점 {} → 16,384 · {:.1} ms · 방향 {:.0}° · 맞음 {:.1} mm · 빈 곳 {:.3}{}", j.id, j.pts.len(), s.ms, s.yaw_deg, s.fit_mm, s.viol, if s.refined { " · ICP" } else { "" });
+                    common::info!("모양 완성 #{}: 점 {} → 16,384 · {:.1} ms · 방향 {:.0}° · 맞음 {:.1} mm · 빈 곳 {:.3}{}", j.id, j.pts.len(), s.ms, s.yaw_deg, s.fit_mm, s.viol, if s.rev { " · 회전체" } else if s.refined { " · ICP" } else { "" });
                     d.push((j.id, Some(Shape::new(s.pts, s.fit_mm, s.ms as f32))));
                 }
                 Err(e) => common::info!("모양 완성 #{} 실패: {e}", j.id),
