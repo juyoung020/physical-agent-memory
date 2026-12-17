@@ -106,7 +106,7 @@ pub fn eval(o: &sim::MeshObj, mem: &Path, vo: &serde_json::Value, floor_z: f64) 
             let shape_on = !x.split(',').any(|k| k == "noshape");
             let ob: Vec<([f32; 3], [u8; 3])> = obs.iter().map(|p| (*p, [128, 128, 128])).collect();
             let t0 = std::time::Instant::now();
-            let m = infer::mesh::build_with(if shape_on { sh.as_deref() } else { None }, &ob, &op);
+            let m = infer::mesh::build_with(if shape_on { sh.as_deref() } else { None }, &ob, Some(kin::DESK_Z as f32), &op);
             j["mesh_ms"] = serde_json::json!(t0.elapsed().as_secs_f64() * 1e3);
             m
         }
@@ -128,8 +128,39 @@ pub fn eval(o: &sim::MeshObj, mem: &Path, vo: &serde_json::Value, floor_z: f64) 
         let newp: Vec<f32> = ms.iter().filter(|p| go.nearest(p).is_some_and(|x| x.1 > NEW_M)).map(|p| gg.nearest(p).map_or(0.0, |x| x.1)).collect();
         let acc = if newp.is_empty() { comp } else { mean(&newp) };
         j["hid_mesh_mm"] = serde_json::json!(0.5 * (comp + acc));
+        // 크기(긴 변 · 짧은 변 · 높이, mm): 메시 면 점과 진짜 표면 점을 같은 식으로
+        if o.center[2] - o.extent[2] / 2.0 < kin::DESK_Z + 0.01 {
+            j["dims_mesh_mm"] = serde_json::json!(dims(&ms));
+            j["dims_true_mm"] = serde_json::json!(dims(&gt));
+        }
     }
     Some(j)
+}
+
+/// 크기: 가로 주축(PCA)으로 돌려 1–99 % 폭 두 개(긴 · 짧은) + 책상에서 99 % 높이(mm)
+pub fn dims(p: &[[f32; 3]]) -> [f64; 3] {
+    let p: Vec<[f64; 3]> = p.iter().map(|q| q.map(|x| x as f64)).filter(|q| q[2] > kin::DESK_Z + 0.004).collect();
+    if p.len() < 30 {
+        return [0.0; 3];
+    }
+    let n = p.len() as f64;
+    let (mx, my) = (p.iter().map(|q| q[0]).sum::<f64>() / n, p.iter().map(|q| q[1]).sum::<f64>() / n);
+    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+    for q in &p {
+        let (dx, dy) = (q[0] - mx, q[1] - my);
+        (sxx, syy, sxy) = (sxx + dx * dx, syy + dy * dy, sxy + dx * dy);
+    }
+    let yaw = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+    let (s, c) = yaw.sin_cos();
+    let pc = |mut v: Vec<f64>, f: f64| {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[((v.len() - 1) as f64 * f).round() as usize]
+    };
+    let us: Vec<f64> = p.iter().map(|q| c * q[0] + s * q[1]).collect();
+    let vs: Vec<f64> = p.iter().map(|q| -s * q[0] + c * q[1]).collect();
+    let zs: Vec<f64> = p.iter().map(|q| q[2]).collect();
+    let (a, b) = (pc(us.clone(), 0.99) - pc(us, 0.01), pc(vs.clone(), 0.99) - pc(vs, 0.01));
+    [a.max(b) * 1e3, a.min(b) * 1e3, (pc(zs, 0.99) - kin::DESK_Z) * 1e3].map(|x| x.round())
 }
 
 /// 겉면 맞음: acc = 그린 점 → 진짜 표면 평균(mm), comp = 진짜 표면 → 그린 점 평균(mm), f5 = 5 mm 안 F 점수

@@ -3143,17 +3143,19 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         // 메시: 모양(채운 완성 또는 관측 점만 둔 모양)이 바뀌었거나 쥔 물체를 옮겨 점을 다시 쓸 때. 짜기는 기록 줄에서
         let mesh_src = {
             let o = &mem.objs[i];
-            (o.shape.is_some() && (o.shape_stamp != o.mesh_saved || (grown && o.carry.is_some()))).then(|| (mem.shape_now(i), mem.solid_points(i)))
+            // 놓인 물체는 책상 높이(면 밑을 책상에), 쥔 물체는 점 맨 아래
+            let desk = if o.carry.is_some() { None } else { o.views.last().map(|v| v.floor_z as f32) };
+            (o.shape.is_some() && (o.shape_stamp != o.mesh_saved || (grown && o.carry.is_some()))).then(|| (mem.shape_now(i), mem.solid_points(i), desk))
         };
         let o = &mut mem.objs[i];
         let base = format!("objects/O{}", o.id);
-        if let Some((sp, obs)) = mesh_src {
+        if let Some((sp, obs, desk)) = mesh_src {
             let id = o.id;
             out::lazy(&dir.join(format!("{base}_mesh.ply")), Box::new(move || {
                 let t0 = Instant::now();
                 // 완성 점은 MESH_SHAPE_N 개로 솎음(메시 칸보다 촘촘해 더 써도 면이 같고 짜기만 느려짐)
                 let sp = sp.map(|v| if v.len() > MESH_SHAPE_N { infer::nn::subsample(&v, MESH_SHAPE_N, id as u64) } else { v.to_vec() });
-                let m = infer::mesh::build(sp.as_deref(), &obs);
+                let m = infer::mesh::build(sp.as_deref(), &obs, desk);
                 let ms = t0.elapsed().as_secs_f64() * 1e3;
                 match m {
                     Some(m) => {

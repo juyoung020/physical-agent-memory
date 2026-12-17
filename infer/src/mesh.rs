@@ -1,11 +1,16 @@
-//! 물체 메시: 완성 점 + 믿을 만한 관측 점 → 매끈한 닫힌 면(CPU, 물체 하나 수 ms – 수십 ms).
+//! 물체 메시: 완성 점 + 믿을 만한 관측 점 → 닫힌 면(CPU, 물체 하나 수 ms – 수십 ms).
 //!
-//! 1. 완성 점과 그 6 mm 안의 관측 점(밖은 모델 깊이 번짐)을 칸(물체 가장 긴 변 / 50, 2.5–8 mm)에 찍는다. 바닥 발자국(위에서 본 칸, 구멍 메움)은 맨 아래 점 층에 깐다.
-//! 2. 두 칸 부풀려 틈을 막은 껍질의 바깥에서 6 이웃으로 채워 들어가 닿지 않은 칸 = 속(닫힌 부피). 부풀린 만큼 깎는다.
-//! 3. 속 칸을 1-2-1 로 두 번 흐려 0.6 등면을 surface nets 로 뽑고 Taubin 으로 다듬는다(줄지 않게).
-//! 4. 꼭짓점 색 = 가까운 관측 점 색(거리 가중), 관측이 없는 곳(못 본 뒷면 · 밑면)은 물체 평균 색을 회색 쪽으로 옅게.
+//! 1. 칸 채움 속: 완성 점과 그 6 mm 안의 관측 점(밖은 모델 깊이 번짐)을 칸(물체 가장 긴 변 / 50, 2.5–8 mm)에 찍고, 위에서 본 발자국(구멍 메움)을
+//!    밑(책상이 가까우면 책상)부터 맨 아래 점 층까지 깐다. 두 칸 부풀려 바깥에서 채워 들어가 닿지 않은 칸 = 속, 부풀린 만큼 깎는다.
+//! 2. 기본 모양 맞춤: 완성 점 + 가로로 가까운 관측 점에 세운 상자(돌림 · 면 자리)와 회전체(축 · 높이별 반지름)를 맞추고, 윗면 높이와
+//!    위가 열린 속(안쪽 칸 꼭대기가 테두리보다 낮음)을 잰다. 면에서 4 mm 안 점 몫으로 고른다: 상자가 뚜렷이 나으면 상자, 열린 속이 있고
+//!    회전체가 나으면 회전체(밖으로 삐져나온 손잡이 · 주둥이는 칸 채움 면으로 더함). 고른 모양은 쌍대 등고(QEF)로 날카로운 모서리 그대로 뽑는다.
+//! 3. 맞는 모양이 없으면 칸 채움 속에서 열린 속을 파내고(관측 꼭대기가 낮은 안쪽 덩어리), 1-2-1 로 두 번 흐려 0.6 등면을 surface nets 로
+//!    뽑아 Taubin 으로 다듬는다(줄지 않게).
+//! 4. 꺾인 모서리(40° 넘게)의 꼭짓점은 면마다 따로(뷰어의 꼭짓점 법선이 모서리를 뭉개지 않게).
+//! 5. 꼭짓점 색 = 가까운 관측 점 색(거리 가중), 관측이 없는 곳(못 본 뒷면 · 밑면)은 물체 평균 색을 회색 쪽으로 옅게.
 //!
-//! 실험용 다른 길([`Opts`]): 부호 거리(점 법선 평균 면, Hoppe) 등면 · 점에서 먼 면 지우기. 견준 수치는 docs/shape.md.
+//! 실험용 다른 길([`Opts`], 환경 변수 PAM_MESHX): 부호 거리(점 법선 평균 면, Hoppe) 등면 · 점에서 먼 면 지우기 · 모양 강제. 견준 수치는 docs/shape.md.
 use std::collections::HashMap;
 
 pub struct Mesh {
@@ -41,11 +46,37 @@ pub struct Opts {
     pub sigma: f32,
     /// 칸 채움: 흐린 속 값의 등면(0.5 = 칸 경계, 클수록 안쪽)
     pub iso: f32,
+    /// 관측 점을 완성 점에서 가로로 이만큼(m) 안이면 기본 모양 맞춤 · 윗면 높이 · 열린 속 재기에 씀
+    pub near_xy: f32,
+    /// 상자 · 회전체 맞춤과 열린 속 파내기. 처음 상자 크기의 가장자리 백분위, 윗면 높이 백분위
+    pub prim: bool,
+    pub pq: f32,
+    pub ztop: f32,
+    /// 열린 속: 벽에서 cav_m(m) 안쪽 칸의 cav_frac 넘게 윗면보다 cav_d(m, 높이 20 % 와 큰 쪽) 낮으면. 벽 두께 하한 wall(m)
+    pub cav_m: f32,
+    pub cav_d: f32,
+    pub cav_frac: f32,
+    pub wall: f32,
+    /// 열린 속의 테두리가 높아야 할 방향 수(여덟 가운데): 맞춘 모양 · 칸 채움 파내기
+    pub rim_fit: usize,
+    pub rim_carve: usize,
+    /// 실험: 0 = 고름, 1 = 상자만, 2 = 회전체만, 3 = 칸 채움 면만
+    pub kind: u8,
+    /// 상자 면 자리: 면에 붙은 점 좌표의 바깥쪽 백분위
+    pub fq: f32,
+    /// 맞음 잣대: 면에서 tau(m, 칸 크기와 큰 쪽) 안 점 몫. 상자는 box_s 넘고 회전체의 box_k 배 넘으면, 회전체는 rev_s · rev_k
+    pub tau: f32,
+    pub box_s: f32,
+    pub box_k: f32,
+    pub rev_s: f32,
+    pub rev_k: f32,
+    /// 꺾인 모서리 각(도): 이보다 꺾이면 꼭짓점을 나눔. 0 = 안 나눔
+    pub crease: f32,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { div: 50.0, vmin: 0.0025, vmax: 0.008, dilate: 2, obs_near: 0.006, blur: 2, taubin: 4, sdf: false, sdf_r: 2.5, knn: 12, trim: 0.0, ds: 1.0, sigma: 1.0, iso: 0.6 }
+        Opts { div: 50.0, vmin: 0.0025, vmax: 0.008, dilate: 2, obs_near: 0.006, blur: 2, taubin: 4, sdf: false, sdf_r: 2.5, knn: 12, trim: 0.0, ds: 1.0, sigma: 1.0, iso: 0.6, near_xy: 0.008, prim: true, pq: 0.01, ztop: 0.98, cav_m: 0.008, cav_d: 0.015, cav_frac: 0.6, wall: 0.005, rim_fit: 5, rim_carve: 6, kind: 0, fq: 0.7, tau: 0.004, box_s: 0.5, box_k: 1.6, rev_s: 0.4, rev_k: 1.1, crease: 40.0 }
     }
 }
 /// 꼭짓점 색을 가져올 관측 점 반경(m, 칸 크기의 배수와 큰 쪽)
@@ -75,6 +106,24 @@ impl Opts {
                 "ds" => op.ds = f,
                 "sig" => op.sigma = f,
                 "iso" => op.iso = f,
+                "nxy" => op.near_xy = f,
+                "prim" => op.prim = f > 0.5,
+                "pq" => op.pq = f,
+                "ztop" => op.ztop = f,
+                "cavm" => op.cav_m = f,
+                "cavd" => op.cav_d = f,
+                "cavf" => op.cav_frac = f,
+                "wall" => op.wall = f,
+                "rimf" => op.rim_fit = f as usize,
+                "rimc" => op.rim_carve = f as usize,
+                "kind" => op.kind = f as u8,
+                "fq" => op.fq = f,
+                "tau" => op.tau = f,
+                "bs" => op.box_s = f,
+                "bk" => op.box_k = f,
+                "rs" => op.rev_s = f,
+                "rk" => op.rev_k = f,
+                "crease" => op.crease = f,
                 _ => {}
             }
         }
@@ -88,12 +137,22 @@ impl Opts {
 }
 
 /// shape: 완성 점(없으면 관측 점만), obs: 관측 점과 색
-pub fn build(shape: Option<&[[f32; 3]]>, obs: &[([f32; 3], [u8; 3])]) -> Option<Mesh> {
+/// desk: 책상 높이(놓인 물체, 같은 좌표). 쥔 물체는 None
+pub fn build(shape: Option<&[[f32; 3]]>, obs: &[([f32; 3], [u8; 3])], desk: Option<f32>) -> Option<Mesh> {
     static OP: std::sync::OnceLock<Opts> = std::sync::OnceLock::new();
-    build_with(shape, obs, OP.get_or_init(Opts::from_env))
+    build_with(shape, obs, desk, OP.get_or_init(Opts::from_env))
 }
 
-pub fn build_with(shape: Option<&[[f32; 3]]>, obs: &[([f32; 3], [u8; 3])], op: &Opts) -> Option<Mesh> {
+pub fn build_with(shape: Option<&[[f32; 3]]>, obs: &[([f32; 3], [u8; 3])], desk: Option<f32>, op: &Opts) -> Option<Mesh> {
+    // 높이 · 열린 속을 잴 점(점, 관측 점인가): 완성 점 + 완성 점에서 가로로 가까운 관측 점(윗면이 완성보다 높아도 씀)
+    let hp: Vec<([f32; 3], bool)> = match shape {
+        Some(s) if s.len() >= 32 => {
+            let flat = |p: &[f32; 3]| [p[0], p[1], 0.0];
+            let near = Hash::new(s.iter().map(flat), op.near_xy.max(1e-3));
+            s.iter().map(|p| (*p, false)).chain(obs.iter().map(|o| o.0).filter(|p| near.any_within(&flat(p), op.near_xy)).map(|p| (p, true))).collect()
+        }
+        _ => obs.iter().map(|o| (o.0, true)).collect(),
+    };
     let pts: Vec<[f32; 3]> = match shape {
         Some(s) if s.len() >= 32 => {
             let near = Hash::new(s.iter().copied(), op.obs_near.max(1e-3));
@@ -113,6 +172,13 @@ pub fn build_with(shape: Option<&[[f32; 3]]>, obs: &[([f32; 3], [u8; 3])], op: &
             hi[k] = hi[k].max(p[k]);
         }
     }
+    // 밑: 책상이 가까우면 책상(책상 가까운 점은 책상으로 지워져 맨 아래 점이 1 cm 남짓 뜬다)
+    let zb = match desk {
+        Some(d) if lo[2] - d < 0.03 => d.min(lo[2]),
+        _ => lo[2],
+    };
+    let plo = lo[2];
+    lo[2] = zb;
     let ext = (0..3).map(|k| hi[k] - lo[k]).fold(0f32, f32::max);
     let h = (ext / op.div).clamp(op.vmin, op.vmax);
     let o = [0, 1, 2].map(|k| lo[k] - pad as f32 * h);
@@ -126,8 +192,9 @@ pub fn build_with(shape: Option<&[[f32; 3]]>, obs: &[([f32; 3], [u8; 3])], op: &
         let c = [0, 1, 2].map(|k| ((p[k] - o[k]) / h).round() as i32);
         occ[g.at(c)] = true;
     }
-    // 바닥 발자국: 위에서 본 점 칸(구멍 메움)을 맨 아래 점 층에
+    // 바닥 발자국: 위에서 본 점 칸(구멍 메움)을 밑(zb) 층부터 맨 아래 점 층까지
     let z0 = pad;
+    let z1 = pad + ((plo - zb) / h).round() as i32;
     let mut foot = vec![false; (n[0] * n[1]) as usize];
     for x in 0..n[0] {
         for y in 0..n[1] {
@@ -138,7 +205,9 @@ pub fn build_with(shape: Option<&[[f32; 3]]>, obs: &[([f32; 3], [u8; 3])], op: &
     for x in 0..n[0] {
         for y in 0..n[1] {
             if foot[(x * n[1] + y) as usize] {
-                occ[g.at([x, y, z0])] = true;
+                for z in z0..=z1 {
+                    occ[g.at([x, y, z])] = true;
+                }
             }
         }
     }
@@ -146,6 +215,31 @@ pub fn build_with(shape: Option<&[[f32; 3]]>, obs: &[([f32; 3], [u8; 3])], op: &
     let mut solid = inside(&g, &shell);
     for _ in 0..dil {
         solid = erode(&g, &solid);
+    }
+    if op.prim
+        && let Some(fit) = fit_prim(&hp, zb, h, op)
+    {
+        // 회전체 밖으로 크게 삐져나온 속 덩어리(손잡이 · 주둥이)는 칸 채움 면으로 더함
+        let extra = match fit.prim {
+            Prim::Rev { .. } => outgrowth(&g, o, h, &solid, &fit, plo + h, op),
+            Prim::Box { .. } => None,
+        };
+        let (mut v, mut t) = match &extra {
+            Some((f, a, b)) => {
+                let e = |p: [f32; 3]| trilinear(&g, o, h, f, p);
+                fit.mesh(Some((&e, *a, *b)))
+            }
+            None => fit.mesh(None),
+        };
+        if !t.is_empty() {
+            if op.crease > 0.0 {
+                split_creases(&mut v, &mut t, op.crease);
+            }
+            return Some(paint(v, t, obs, h));
+        }
+    }
+    if op.prim {
+        carve(&g, o, h, &mut solid, &hp, zb, op);
     }
     let (f, iso) = if op.sdf {
         // 바닥 발자국 점(법선 아래)을 더해 밑을 닫는다
@@ -190,7 +284,11 @@ pub fn build_with(shape: Option<&[[f32; 3]]>, obs: &[([f32; 3], [u8; 3])], op: &
     } else {
         (v, t)
     };
-    // 색
+    Some(paint(v, t, obs, h))
+}
+
+/// 꼭짓점 색 = 가까운 관측 점 색(거리 가중), 관측이 없는 곳은 물체 평균 색을 회색 쪽으로
+fn paint(v: Vec<[f32; 3]>, t: Vec<[u32; 3]>, obs: &[([f32; 3], [u8; 3])], h: f32) -> Mesh {
     let r = COL_R.max(1.5 * h);
     let oh = Hash::new(obs.iter().map(|x| x.0), r);
     let mean = {
@@ -223,7 +321,7 @@ pub fn build_with(shape: Option<&[[f32; 3]]>, obs: &[([f32; 3], [u8; 3])], op: &
             }
         })
         .collect();
-    Some(Mesh { v, c, t })
+    Mesh { v, c, t }
 }
 
 /// 면 위 점(넓이에 고르게, 정해진 씨앗): 평가용
@@ -303,11 +401,16 @@ pub fn ply(m: &Mesh) -> Vec<u8> {
     b
 }
 
+#[derive(Clone, Copy)]
 struct Grid {
     n: [i32; 3],
 }
 
 impl Grid {
+    fn coord(&self, i: usize) -> [i32; 3] {
+        let i = i as i32;
+        [i / (self.n[1] * self.n[2]), (i / self.n[2]) % self.n[1], i % self.n[2]]
+    }
     fn len(&self) -> usize {
         (self.n[0] * self.n[1] * self.n[2]) as usize
     }
@@ -768,6 +871,739 @@ impl Hash {
     }
 }
 
+// ---------------- 기본 모양 맞춤(상자 · 회전체) + 쌍대 등고 ----------------
+
+/// 3×3 대칭 행렬 고유 분해(야코비): (고유값, 열 = 고유 벡터)
+fn eig3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..12 {
+        for (p, q) in [(0usize, 1usize), (0, 2), (1, 2)] {
+            if a[p][q].abs() < 1e-18 {
+                continue;
+            }
+            let th = 0.5 * (2.0 * a[p][q]).atan2(a[q][q] - a[p][p]);
+            let (s, c) = th.sin_cos();
+            for k in 0..3 {
+                let (akp, akq) = (a[k][p], a[k][q]);
+                a[k][p] = c * akp - s * akq;
+                a[k][q] = s * akp + c * akq;
+            }
+            for k in 0..3 {
+                let (apk, aqk) = (a[p][k], a[q][k]);
+                a[p][k] = c * apk - s * aqk;
+                a[q][k] = s * apk + c * aqk;
+            }
+            for k in 0..3 {
+                let (vkp, vkq) = (v[k][p], v[k][q]);
+                v[k][p] = c * vkp - s * vkq;
+                v[k][q] = s * vkp + c * vkq;
+            }
+        }
+    }
+    ([a[0][0], a[1][1], a[2][2]], v)
+}
+
+/// 맞춘 모양 면 뽑기 격자 칸 수 상한(넘으면 칸을 키움)
+const DC_CELLS: f32 = 300_000.0;
+
+/// 맞춘 기본 모양(세운 것: 밑 zb · 윗면 zt)
+enum Prim {
+    /// 직사각 기둥: 가운데, (cos, sin) 축, 반 폭
+    Box { c: [f32; 2], cs: [f32; 2], half: [f32; 2] },
+    /// 회전체: 축, 높이 칸(zb 부터 h 마다)별 반지름
+    Rev { c: [f32; 2], r: Vec<f32> },
+}
+
+struct Fit {
+    prim: Prim,
+    zb: f32,
+    zt: f32,
+    h: f32,
+    /// 위가 열린 속: (벽 두께, 속 바닥 높이)
+    cav: Option<(f32, f32)>,
+}
+
+impl Fit {
+    /// 쌍대 등고로 면(모양 둘레 두 칸 여유 격자). extra: 더할 덩어리(장, 범위 lo · hi) — 합집합
+    fn mesh(&self, extra: Option<(&(dyn Fn([f32; 3]) -> f32 + Sync), [f32; 3], [f32; 3])>) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+        // 칸: 맞춤 칸, 열린 속이면 벽 두께의 절반 이하(벽이 칸 사이로 빠지지 않게). 칸 수는 DC_CELLS 안
+        let mut h = match self.cav {
+            Some((w, _)) => self.h.min(0.5 * w),
+            None => self.h,
+        };
+        let (c, rr) = match &self.prim {
+            Prim::Box { c, half, .. } => (*c, half[0].hypot(half[1])),
+            Prim::Rev { c, r } => (*c, r.iter().fold(0f32, |a, &b| a.max(b))),
+        };
+        let (mut lo, mut hi) = ([c[0] - rr, c[1] - rr, self.zb.min(self.cav.map_or(self.zb, |x| x.1))], [c[0] + rr, c[1] + rr, self.zt]);
+        if let Some((_, a, b)) = extra {
+            for k in 0..3 {
+                lo[k] = lo[k].min(a[k]);
+                hi[k] = hi[k].max(b[k]);
+            }
+        }
+        let vol = (0..3).map(|k| hi[k] - lo[k] + 5.0 * h).product::<f32>();
+        h = h.max((vol / DC_CELLS).cbrt());
+        let o = lo.map(|x| x - 2.0 * h);
+        let n = [0, 1, 2].map(|k| ((hi[k] - lo[k]) / h).ceil() as i32 + 5);
+        let g = Grid { n };
+        let pos = |q: [i32; 3]| [o[0] + q[0] as f32 * h, o[1] + q[1] as f32 * h, o[2] + q[2] as f32 * h];
+        let field = |p: [f32; 3]| match extra {
+            Some((e, _, _)) => self.field(p).max(e(p)),
+            None => self.field(p),
+        };
+        // 장 값: x 판을 스레드에 나눠
+        let mut f = vec![0f32; g.len()];
+        let slab = (n[1] * n[2]) as usize;
+        let nt = std::thread::available_parallelism().map_or(1, |x| x.get()).min(8);
+        let per = (n[0] as usize).div_ceil(nt);
+        std::thread::scope(|sc| {
+            for (ti, chunk) in f.chunks_mut(per * slab).enumerate() {
+                let field = &field;
+                sc.spawn(move || {
+                    for (j, v) in chunk.iter_mut().enumerate() {
+                        let i = ti * per * slab + j;
+                        *v = field(pos(g.coord(i)));
+                    }
+                });
+            }
+        });
+        dual_contour(&g, &f, pos, field, h)
+    }
+    /// 가로 부호 거리(속 양수, m): 높이 z 에서 바깥 면까지
+    fn dxy(&self, x: f32, y: f32, z: f32) -> f32 {
+        match &self.prim {
+            Prim::Box { c, cs, half } => {
+                let (dx, dy) = (x - c[0], y - c[1]);
+                let (u, v) = (cs[0] * dx + cs[1] * dy, -cs[1] * dx + cs[0] * dy);
+                let q = [u.abs() - half[0], v.abs() - half[1]];
+                -(q[0].max(0.0).hypot(q[1].max(0.0)) + q[0].max(q[1]).min(0.0))
+            }
+            Prim::Rev { c, r } => {
+                let f = ((z - self.zb) / self.h).clamp(0.0, (r.len() - 1) as f32);
+                let i = (f.floor() as usize).min(r.len() - 1);
+                let j = (i + 1).min(r.len() - 1);
+                let rz = r[i] + (f - i as f32) * (r[j] - r[i]);
+                rz - (x - c[0]).hypot(y - c[1])
+            }
+        }
+    }
+    /// 위에서 본 발자국 부호 거리(회전체는 가장 큰 반지름)
+    fn foot(&self, x: f32, y: f32) -> f32 {
+        match &self.prim {
+            Prim::Box { .. } => self.dxy(x, y, self.zb),
+            Prim::Rev { c, r } => r.iter().fold(0f32, |a, &b| a.max(b)) - (x - c[0]).hypot(y - c[1]),
+        }
+    }
+    /// 장(속 양수): 바깥 기둥에서 열린 속을 뺀 것
+    fn field(&self, p: [f32; 3]) -> f32 {
+        let d = self.dxy(p[0], p[1], p[2]);
+        let f = d.min(self.zt - p[2]).min(p[2] - self.zb);
+        match self.cav {
+            Some((w, zf)) => f.min(-(d - w).min(p[2] - zf)),
+            None => f,
+        }
+    }
+}
+
+/// 상자 · 회전체를 높이 점 hp(점, 관측 점인가: 완성 점 + 가로로 가까운 관측 점)에 맞춘다. 면에서 tau 안 점 몫으로 고르고
+/// (상자 box_s · box_k, 회전체는 열린 속이 있을 때 rev_s · rev_k), 윗면 높이 · 열린 속도 hp 로 잰다
+fn fit_prim(hp: &[([f32; 3], bool)], zb: f32, h: f32, op: &Opts) -> Option<Fit> {
+    let pts: Vec<[f32; 3]> = hp.iter().map(|q| q.0).collect();
+    let pts = &pts[..];
+    if pts.len() < 32 {
+        return None;
+    }
+    let pct = |v: &mut Vec<f32>, f: f32| {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[((v.len() - 1) as f32 * f).round() as usize]
+    };
+    let tau = op.tau.max(h);
+    let score = |f: &Fit| pts.iter().filter(|p| f.field(**p).abs() < tau).count() as f32 / pts.len() as f32;
+    let zt0 = pct(&mut pts.iter().map(|p| p[2]).collect(), 0.99);
+    // 상자: 2° 마다 돌려 가장 잘 맞는 것, 둘레 1° 로 다시
+    let boxat = |deg: f32| {
+        let (s, c) = deg.to_radians().sin_cos();
+        let mut us: Vec<f32> = pts.iter().map(|p| c * p[0] + s * p[1]).collect();
+        let mut vs: Vec<f32> = pts.iter().map(|p| -s * p[0] + c * p[1]).collect();
+        let (u0, u1, v0, v1) = (pct(&mut us, op.pq), pct(&mut us, 1.0 - op.pq), pct(&mut vs, op.pq), pct(&mut vs, 1.0 - op.pq));
+        let (uc, vc) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        Fit { prim: Prim::Box { c: [c * uc - s * vc, s * uc + c * vc], cs: [c, s], half: [0.5 * (u1 - u0), 0.5 * (v1 - v0)] }, zb, zt: zt0, h, cav: None }
+    };
+    let mut bb = (0..45).map(|i| (i * 2) as f32).map(|d| (score(&boxat(d)), d)).fold((-1.0, 0.0), |a, b| if b.0 > a.0 { b } else { a });
+    for d in [-1.0, 1.0] {
+        let s = score(&boxat(bb.1 + d));
+        if s > bb.0 {
+            bb = (s, bb.1 + d);
+        }
+    }
+    // 면 자리 다듬기: 점마다 가까운 옆면(넷) · 윗면에 붙이고 면 자리 = 붙은 점 좌표의 바깥쪽 fq 백분위(잡음 띠 가운데에서 조금 바깥, 안쪽에 찍힌 완성 점에 끌려 줄지 않게)
+    let fb = {
+        let (s, c) = bb.1.to_radians().sin_cos();
+        let uv: Vec<[f32; 3]> = pts.iter().map(|p| [c * p[0] + s * p[1], -s * p[0] + c * p[1], p[2]]).collect();
+        let (mut us, mut vs) = (uv.iter().map(|q| q[0]).collect::<Vec<_>>(), uv.iter().map(|q| q[1]).collect::<Vec<_>>());
+        let mut e = [pct(&mut us, op.pq), pct(&mut us, 1.0 - op.pq), pct(&mut vs, op.pq), pct(&mut vs, 1.0 - op.pq), zt0];
+        for _ in 0..4 {
+            let mut side: [Vec<f32>; 5] = Default::default();
+            for q in &uv {
+                let d = [(q[0] - e[0]).abs(), (q[0] - e[1]).abs(), (q[1] - e[2]).abs(), (q[1] - e[3]).abs(), (q[2] - e[4]).abs()];
+                let k = (0..5).min_by(|&a, &b| d[a].partial_cmp(&d[b]).unwrap()).unwrap();
+                side[k].push(if k < 2 { q[0] } else if k < 4 { q[1] } else { q[2] });
+            }
+            for k in 0..5 {
+                if side[k].len() >= 8 {
+                    e[k] = pct(&mut side[k], if k % 2 == 0 && k < 4 { 1.0 - op.fq } else { op.fq });
+                }
+            }
+        }
+        let (uc, vc) = (0.5 * (e[0] + e[1]), 0.5 * (e[2] + e[3]));
+        Fit { prim: Prim::Box { c: [c * uc - s * vc, s * uc + c * vc], cs: [c, s], half: [0.5 * (e[1] - e[0]).max(h), 0.5 * (e[3] - e[2]).max(h)] }, zb, zt: e[4], h, cav: None }
+    };
+    // 회전체: 가로 원(Kasa), 안쪽 점(반지름 하위 30 %)을 빼며 세 번 → 높이 칸별 반지름
+    let mut keep = vec![true; pts.len()];
+    let mut cr = [0f32; 2];
+    let p0 = pts[0];
+    for _ in 0..3 {
+        let (mut m, mut r) = ([[0f64; 3]; 3], [0f64; 3]);
+        for (p, _) in pts.iter().zip(&keep).filter(|x| *x.1) {
+            let (x, y) = ((p[0] - p0[0]) as f64, (p[1] - p0[1]) as f64);
+            let row = [x, y, 1.0];
+            for i in 0..3 {
+                for j in 0..3 {
+                    m[i][j] += row[i] * row[j];
+                }
+                r[i] += row[i] * (x * x + y * y);
+            }
+        }
+        let s = solve3(m, r)?;
+        cr = [(s[0] / 2.0 + p0[0] as f64) as f32, (s[1] / 2.0 + p0[1] as f64) as f32];
+        let rs: Vec<f32> = pts.iter().map(|p| (p[0] - cr[0]).hypot(p[1] - cr[1])).collect();
+        let r30 = pct(&mut rs.clone(), 0.3);
+        keep = rs.iter().map(|&x| x > r30).collect();
+    }
+    let nb = (((zt0 - zb) / h).ceil() as usize + 1).max(2);
+    let mut bins: Vec<Vec<f32>> = vec![vec![]; nb];
+    for p in pts {
+        let i = (((p[2] - zb) / h).floor().max(0.0) as usize).min(nb - 1);
+        bins[i].push((p[0] - cr[0]).hypot(p[1] - cr[1]));
+    }
+    // 칸 반지름 = 바깥 껍질 점(95 % 의 0.6 배 넘는) 반지름의 가운데 값
+    let mut rz: Vec<f32> = bins
+        .iter_mut()
+        .map(|b| {
+            if b.len() < 5 {
+                return f32::NAN;
+            }
+            let r95 = pct(b, 0.95);
+            let mut sh: Vec<f32> = b.iter().copied().filter(|&r| r > 0.6 * r95).collect();
+            pct(&mut sh, 0.5)
+        })
+        .collect();
+    let first = rz.iter().copied().find(|x| !x.is_nan())?;
+    let mut last = first;
+    for x in rz.iter_mut() {
+        if x.is_nan() { *x = last } else { last = *x }
+    }
+    // 가운데 값 5 칸 → 평균 3 칸(모델 깊이 잡음으로 생기는 물결을 폄)
+    let rz: Vec<f32> = (0..nb)
+        .map(|i| {
+            let mut w: Vec<f32> = (i.saturating_sub(2)..(i + 3).min(nb)).map(|j| rz[j]).collect();
+            pct(&mut w, 0.5)
+        })
+        .collect();
+    let rz: Vec<f32> = (0..nb).map(|i| (i.saturating_sub(1)..(i + 2).min(nb)).map(|j| rz[j]).sum::<f32>() / ((i + 2).min(nb) - i.saturating_sub(1)) as f32).collect();
+    let fr = Fit { prim: Prim::Rev { c: cr, r: rz }, zb, zt: zt0, h, cav: None };
+    // 윗면 · 열린 속을 정한 뒤 견줌(열린 그릇은 안쪽 벽 점도 면에 붙음)
+    let tops = col_tops(hp, [0.0, 0.0], h);
+    let finish = |mut f: Fit| -> Fit {
+        // 윗면: 발자국 안 완성 점 · 관측 점 각각의 op.ztop 백분위 가운데 높은 쪽(완성이 짧게 나와도 본 윗면까지)
+        for ob in [false, true] {
+            let mut z: Vec<f32> = hp.iter().filter(|q| q.1 == ob && f.foot(q.0[0], q.0[1]) > -h).map(|q| q.0[2]).collect();
+            if z.len() >= 8 {
+                let zq = pct(&mut z, op.ztop);
+                f.zt = if ob { f.zt.max(zq) } else { zq };
+            }
+        }
+        // 열린 속: 벽에서 cav_m 안쪽 칸의 꼭대기(관측 점이 있으면 관측 점만)가 윗면보다 충분히 낮으면
+        let dmin = op.cav_d.max(0.2 * (f.zt - zb));
+        let (lo, hi) = hp.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |a, q| ([a.0[0].min(q.0[0]), a.0[1].min(q.0[1])], [a.1[0].max(q.0[0]), a.1[1].max(q.0[1])]));
+        let (mut low, mut n, mut zs) = (0usize, 0usize, vec![]);
+        for x in (lo[0] / h).floor() as i32..=(hi[0] / h).ceil() as i32 {
+            for y in (lo[1] / h).floor() as i32..=(hi[1] / h).ceil() as i32 {
+                if f.dxy(x as f32 * h, y as f32 * h, f.zt) < op.cav_m.max(2.0 * h) {
+                    continue;
+                }
+                n += 1;
+                let t = tops.get(&(x, y)).copied().unwrap_or(zb);
+                if t < f.zt - dmin {
+                    low += 1;
+                    zs.push(t);
+                }
+            }
+        }
+        // 테두리(벽 띠)가 둘레 여러 방향(op.rim_fit 이상)에서 높아야 열린 그릇
+        let c = match &f.prim {
+            Prim::Box { c, .. } | Prim::Rev { c, .. } => *c,
+        };
+        let band = (lo[0] / h).floor() as i32..=(hi[0] / h).ceil() as i32;
+        let rim = band.flat_map(|x| ((lo[1] / h).floor() as i32..=(hi[1] / h).ceil() as i32).map(move |y| (x, y))).filter_map(|(x, y)| {
+            let d = f.dxy(x as f32 * h, y as f32 * h, f.zt);
+            (d > -h && d < op.cav_m.max(2.0 * h)).then(|| tops.get(&(x, y)).map(|&t| ([x as f32 * h, y as f32 * h], t))).flatten()
+        });
+        if n >= 6 && low as f32 >= op.cav_frac * n as f32 && rim_round(rim, c, f.zt - 0.5 * dmin) >= op.rim_fit {
+            let zf = pct(&mut zs, 0.5);
+            let zf = if zf < zb + 1.5 * h { zb - 2.0 * h } else { zf };
+            let mut ds: Vec<f32> = hp.iter().filter(|q| q.0[2] > f.zt - 3.0 * h).map(|q| f.dxy(q.0[0], q.0[1], q.0[2])).filter(|&d| d > 0.0).collect();
+            let w = if ds.len() < 8 { op.wall } else { pct(&mut ds, 0.9) };
+            f.cav = Some((w.clamp(op.wall, 0.04), zf));
+        }
+        f
+    };
+    let (fb, fr) = (finish(fb), finish(fr));
+    let (sb, sr) = (score(&fb), score(&fr));
+    let f = match op.kind {
+        1 => fb,
+        2 => fr,
+        3 => return None,
+        _ if sb >= op.box_s && sb >= op.box_k * sr => fb,
+        // 회전체는 열린 속(그릇 · 컵 · 테이프 구멍)이 있을 때만: 닫힌 둥근 물체는 칸 채움 면이 더 닮는다
+        _ if fr.cav.is_some() && sr >= op.rev_s && sr >= op.rev_k * sb => fr,
+        _ => return None,
+    };
+    Some(f)
+}
+
+/// 칸마다 꼭대기 높이: 관측 점이 있는 칸은 관측 점만(완성 점이 입구를 덮어도 본 속 바닥을 믿음). 키 = 칸 (x, y)
+fn col_tops(hp: &[([f32; 3], bool)], o: [f32; 2], h: f32) -> HashMap<(i32, i32), f32> {
+    let mut tops: HashMap<(i32, i32), (f32, bool)> = HashMap::new();
+    for (p, ob) in hp {
+        let k = (((p[0] - o[0]) / h).round() as i32, ((p[1] - o[1]) / h).round() as i32);
+        let e = tops.entry(k).or_insert((f32::MIN, false));
+        if *ob && !e.1 {
+            *e = (p[2], true);
+        } else if *ob == e.1 {
+            e.0 = e.0.max(p[2]);
+        }
+    }
+    tops.into_iter().map(|(k, v)| (k, v.0)).collect()
+}
+
+/// 둘러싼 테두리: 가운데 c 둘레 여덟 방향 가운데 꼭대기가 zr 이상인 칸이 있는 방향 수(앞면만 높은 상자는 서넛,
+/// 잡음 · 손잡이로 테두리 한두 방향이 빠진 그릇은 예닐곱 이상)
+fn rim_round(cells: impl Iterator<Item = ([f32; 2], f32)>, c: [f32; 2], zr: f32) -> usize {
+    let mut sec = [false; 8];
+    for (p, _) in cells.filter(|x| x.1 >= zr) {
+        let a = (p[1] - c[1]).atan2(p[0] - c[0]) + std::f32::consts::PI;
+        sec[((a / std::f32::consts::TAU * 8.0) as usize).min(7)] = true;
+    }
+    sec.iter().filter(|&&s| s).count()
+}
+
+/// 위가 열린 속 파내기(맞춘 모양이 없을 때): 발자국에서 cav_m 안쪽 칸 가운데 꼭대기가 둘레 윗면(꼭대기 90 %)보다
+/// 충분히 낮은 칸을 고르고(닫기 · 열기로 잡음 칸을 정리, 가장 큰 덩어리 하나), 그 덩어리가 안쪽의 cav_frac 넘으면
+/// 덩어리 칸들을 꼭대기 가운데 값 위로 비운다(점 없는 칸이 많으면 끝까지 = 뚫린 구멍)
+fn carve(g: &Grid, o: [f32; 3], h: f32, solid: &mut [bool], hp: &[([f32; 3], bool)], zb: f32, op: &Opts) {
+    let (nx, ny) = (g.n[0], g.n[1]);
+    let at2 = |x: i32, y: i32| (x * ny + y) as usize;
+    let inb = |x: i32, y: i32| x >= 0 && y >= 0 && x < nx && y < ny;
+    let mut foot = vec![false; (nx * ny) as usize];
+    for x in 0..nx {
+        for y in 0..ny {
+            foot[at2(x, y)] = (0..g.n[2]).any(|z| solid[g.at([x, y, z])]);
+        }
+    }
+    let full = fill_holes_2d(&foot, nx, ny);
+    // 원판 r 칸 키우기(true 쪽)
+    let grow = |m: &[bool], r: i32| -> Vec<bool> {
+        (0..nx * ny)
+            .map(|i| {
+                let (x, y) = (i / ny, i % ny);
+                (-r..=r).any(|dx| (-r..=r).any(|dy| dx * dx + dy * dy <= r * r && inb(x + dx, y + dy) && m[at2(x + dx, y + dy)]))
+            })
+            .collect()
+    };
+    let not = |m: &[bool]| m.iter().map(|&a| !a).collect::<Vec<bool>>();
+    let r = (op.cav_m.max(2.0 * h) / h).ceil() as i32;
+    let inner = not(&grow(&not(&full), r));
+    let tops = col_tops(hp, [o[0], o[1]], h);
+    let mut zs: Vec<f32> = (0..nx).flat_map(|x| (0..ny).map(move |y| (x, y))).filter(|&(x, y)| full[at2(x, y)]).filter_map(|k| tops.get(&k).copied()).collect();
+    if zs.len() < 8 {
+        return;
+    }
+    zs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let zr = zs[(zs.len() as f32 * 0.9) as usize];
+    let dmin = op.cav_d.max(0.2 * (zr - zb));
+    let n_in = inner.iter().filter(|&&a| a).count();
+    let low: Vec<bool> = (0..nx * ny).map(|i| inner[i as usize] && tops.get(&(i / ny, i % ny)).is_none_or(|&t| t < zr - dmin)).collect();
+    // 닫기 · 열기(한 칸) → 가장 큰 4 이웃 덩어리
+    let low = not(&grow(&not(&grow(&low, 1)), 1));
+    let low: Vec<bool> = grow(&not(&grow(&not(&low), 1)), 1).iter().zip(&inner).map(|(&a, &b)| a && b).collect();
+    let mut lab = vec![usize::MAX; low.len()];
+    let mut best: Vec<usize> = vec![];
+    for s in 0..low.len() {
+        if !low[s] || lab[s] != usize::MAX {
+            continue;
+        }
+        let mut st = vec![s];
+        let mut comp = vec![];
+        lab[s] = s;
+        while let Some(i) = st.pop() {
+            comp.push(i);
+            let (x, y) = (i as i32 / ny, i as i32 % ny);
+            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                if inb(x + dx, y + dy) {
+                    let j = at2(x + dx, y + dy);
+                    if low[j] && lab[j] == usize::MAX {
+                        lab[j] = s;
+                        st.push(j);
+                    }
+                }
+            }
+        }
+        if comp.len() > best.len() {
+            best = comp;
+        }
+    }
+    if n_in < 6 || (best.len() as f32) < op.cav_frac * n_in as f32 {
+        return;
+    }
+    let c = best.iter().fold([0f32; 2], |a, &i| [a[0] + (i as i32 / ny) as f32, a[1] + (i as i32 % ny) as f32]).map(|x| x / best.len() as f32);
+    let rim = (0..nx * ny).filter(|&i| full[i as usize] && !inner[i as usize]).filter_map(|i| tops.get(&(i / ny, i % ny)).map(|&t| ([(i / ny) as f32, (i % ny) as f32], t)));
+    if rim_round(rim, c, zr - 0.5 * dmin) < op.rim_carve {
+        return;
+    }
+    let mut ts: Vec<f32> = best.iter().filter_map(|&i| tops.get(&(i as i32 / ny, i as i32 % ny)).copied()).collect();
+    let zf = if ts.len() * 2 < best.len() {
+        zb - h
+    } else {
+        ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        ts[ts.len() / 2]
+    };
+    let z0 = (((zf.max(zb) + h) - o[2]) / h).ceil() as i32;
+    let z0 = if zf < zb { 0 } else { z0 };
+    // 덩어리 속 섬(잡음 기둥)도 함께
+    let mut m = vec![false; low.len()];
+    for &i in &best {
+        m[i] = true;
+    }
+    let m = fill_holes_2d(&m, nx, ny);
+    let best: Vec<usize> = (0..m.len()).filter(|&i| m[i] && inner[i]).collect();
+    for i in best {
+        let (x, y) = (i as i32 / ny, i as i32 % ny);
+        for z in z0.max(0)..g.n[2] {
+            solid[g.at([x, y, z])] = false;
+        }
+    }
+}
+
+/// 회전체 밖 덩어리: 속 칸(zmin 위) 가운데 맞춘 모양에서 두 칸 넘게 밖인 칸의 6 이웃 덩어리(속 칸의 3 % · 20 칸 이상)를 속 안으로 세 칸 키우고
+/// 그 칸들만 흐린 속 값 − iso(나머지 −1)로. 돌려줌: (칸 장, 범위 lo, hi)
+fn outgrowth(g: &Grid, o: [f32; 3], h: f32, solid: &[bool], fit: &Fit, zmin: f32, op: &Opts) -> Option<(Vec<f32>, [f32; 3], [f32; 3])> {
+    let pos = |c: [i32; 3]| [o[0] + c[0] as f32 * h, o[1] + c[1] as f32 * h, o[2] + c[2] as f32 * h];
+    // 밑 발자국 판(맨 아래 점 아래)은 빼고
+    let out: Vec<bool> = (0..g.len()).map(|i| solid[i] && pos(g.coord(i))[2] > zmin && fit.field(pos(g.coord(i))) < -2.0 * h).collect();
+    let total = solid.iter().filter(|&&a| a).count();
+    let mut lab = vec![false; g.len()];
+    let mut keep = vec![false; g.len()];
+    let nb = [(0, -1), (0, 1), (1, -1), (1, 1), (2, -1), (2, 1)];
+    for s in 0..g.len() {
+        if !out[s] || lab[s] {
+            continue;
+        }
+        let mut st = vec![s];
+        let mut comp = vec![];
+        lab[s] = true;
+        while let Some(i) = st.pop() {
+            comp.push(i);
+            let c = g.coord(i);
+            for (ax, d) in nb {
+                let mut q = c;
+                q[ax] += d;
+                if g.inb(q) && out[g.at(q)] && !lab[g.at(q)] {
+                    lab[g.at(q)] = true;
+                    st.push(g.at(q));
+                }
+            }
+        }
+        if comp.len() >= 20 && comp.len() * 100 >= 3 * total {
+            for i in comp {
+                keep[i] = true;
+            }
+        }
+    }
+    if !keep.iter().any(|&a| a) {
+        return None;
+    }
+    for _ in 0..3 {
+        let prev = keep.clone();
+        for i in 0..g.len() {
+            if prev[i] || !solid[i] {
+                continue;
+            }
+            let c = g.coord(i);
+            keep[i] = nb.iter().any(|&(ax, d)| {
+                let mut q = c;
+                q[ax] += d;
+                g.inb(q) && prev[g.at(q)]
+            });
+        }
+    }
+    let grown = dilate(g, &keep, 1);
+    let mut f: Vec<f32> = solid.iter().map(|&b| b as u8 as f32).collect();
+    for _ in 0..op.blur {
+        for ax in 0..3 {
+            f = blur(g, &f, ax);
+        }
+    }
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for i in 0..g.len() {
+        if grown[i] {
+            let p = pos(g.coord(i));
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+            f[i] -= op.iso;
+        } else {
+            f[i] = -1.0;
+        }
+    }
+    Some((f, lo, hi))
+}
+
+/// 칸 값 세 방향 선형(칸 밖 = −1)
+fn trilinear(g: &Grid, o: [f32; 3], h: f32, f: &[f32], p: [f32; 3]) -> f32 {
+    let q = [0, 1, 2].map(|k| (p[k] - o[k]) / h);
+    let c = q.map(|x| x.floor() as i32);
+    let t = [0, 1, 2].map(|k| q[k] - c[k] as f32);
+    let mut s = 0.0;
+    for i in 0..8 {
+        let d = [i & 1, (i >> 1) & 1, (i >> 2) & 1];
+        let cc = [c[0] + d[0] as i32, c[1] + d[1] as i32, c[2] + d[2] as i32];
+        let w = (0..3).map(|k| if d[k] == 1 { t[k] } else { 1.0 - t[k] }).product::<f32>();
+        s += w * if g.inb(cc) { f[g.at(cc)] } else { -1.0 };
+    }
+    s
+}
+
+/// 3×3 연립(가우스 소거, 부분 피벗)
+fn solve3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for c in 0..3 {
+        let p = (c..3).max_by(|&i, &j| a[i][c].abs().partial_cmp(&a[j][c].abs()).unwrap())?;
+        if a[p][c].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(c, p);
+        b.swap(c, p);
+        for r in 0..3 {
+            if r != c {
+                let k = a[r][c] / a[c][c];
+                for j in 0..3 {
+                    a[r][j] -= k * a[c][j];
+                }
+                b[r] -= k * b[c];
+            }
+        }
+    }
+    Some([b[0] / a[0][0], b[1] / a[1][1], b[2] / a[2][2]])
+}
+
+/// 쌍대 등고(dual contouring): 칸마다 모서리 교차점 · 법선의 QEF 최소점 하나, 사각형 짜기는 surface nets 와 같다
+fn dual_contour(g: &Grid, f: &[f32], pos: impl Fn([i32; 3]) -> [f32; 3] + Sync, field: impl Fn([f32; 3]) -> f32 + Sync, h: f32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    // 기울기: 가운데 차분(꺾인 곳에서 한쪽 면만 보도록 작은 걸음)
+    let e = 0.02 * h;
+    let grad = |p: [f32; 3]| [0, 1, 2].map(|k| {
+        let (mut a, mut b) = (p, p);
+        a[k] += e;
+        b[k] -= e;
+        (field(a) - field(b)) / (2.0 * e)
+    });
+    let cn = [g.n[0] - 1, g.n[1] - 1, g.n[2] - 1];
+    let cid = |c: [i32; 3]| ((c[0] * cn[1] + c[1]) * cn[2] + c[2]) as usize;
+    let mut vid = vec![u32::MAX; (cn[0] * cn[1] * cn[2]).max(0) as usize];
+    let mut v = vec![];
+    const E: [[usize; 2]; 12] = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
+    // 칸마다 꼭짓점(x 판을 스레드에 나눠 구하고 x 차례로 이어 붙임: 결과가 늘 같다)
+    let vert = |x: i32, y: i32, z: i32| -> Option<[f32; 3]> {
+        let corner = |i: usize| [x + (i & 1) as i32, y + ((i >> 1) & 1) as i32, z + ((i >> 2) & 1) as i32];
+        let val: [f32; 8] = std::array::from_fn(|i| f[g.at(corner(i))]);
+        let np = val.iter().filter(|&&a| a > 0.0).count();
+        if np == 0 || np == 8 {
+            return None;
+        }
+        let (mut a, mut b, mut ms, mut m) = ([[0f64; 3]; 3], [0f64; 3], [0f64; 3], 0f64);
+        for [ia, ib] in E {
+            if (val[ia] > 0.0) == (val[ib] > 0.0) {
+                continue;
+            }
+            // 교차점: 장을 이분법으로
+            let (pa, pb) = (pos(corner(ia)), pos(corner(ib)));
+            let (mut t0, mut t1) = (0f32, 1f32);
+            let ina = val[ia] > 0.0;
+            for _ in 0..8 {
+                let tm = 0.5 * (t0 + t1);
+                let q = [0, 1, 2].map(|k| pa[k] + tm * (pb[k] - pa[k]));
+                if (field(q) > 0.0) == ina {
+                    t0 = tm;
+                } else {
+                    t1 = tm;
+                }
+            }
+            let tm = 0.5 * (t0 + t1);
+            let q = [0, 1, 2].map(|k| pa[k] + tm * (pb[k] - pa[k]));
+            let gr = grad(q).map(|c| -c);
+            let l = (gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2]).sqrt().max(1e-9);
+            let nv = gr.map(|c| (c / l) as f64);
+            let qd = q.map(|c| c as f64);
+            let d = nv[0] * qd[0] + nv[1] * qd[1] + nv[2] * qd[2];
+            for i in 0..3 {
+                for j in 0..3 {
+                    a[i][j] += nv[i] * nv[j];
+                }
+                b[i] += nv[i] * d;
+                ms[i] += qd[i];
+            }
+            m += 1.0;
+        }
+        let c = ms.map(|s| s / m);
+        // x = c + A⁺ (b − A c), 작은 고유값(평면 방향)은 버림
+        let r = [0, 1, 2].map(|i| b[i] - (a[i][0] * c[0] + a[i][1] * c[1] + a[i][2] * c[2]));
+        let (lam, ev) = eig3(a);
+        let lmax = lam.iter().fold(0f64, |x, &y| x.max(y.abs()));
+        let mut xq = c;
+        for k in 0..3 {
+            if lam[k].abs() > 0.1 * lmax.max(1e-12) {
+                let e = [ev[0][k], ev[1][k], ev[2][k]];
+                let s = (e[0] * r[0] + e[1] * r[1] + e[2] * r[2]) / lam[k];
+                for i in 0..3 {
+                    xq[i] += s * e[i];
+                }
+            }
+        }
+        let (lo, hi) = (pos([x, y, z]), pos([x + 1, y + 1, z + 1]));
+        Some([0, 1, 2].map(|k| (xq[k] as f32).clamp(lo[k], hi[k])))
+    };
+    let nt = std::thread::available_parallelism().map_or(1, |x| x.get()).min(8) as i32;
+    let per = (cn[0] + nt - 1) / nt.max(1);
+    let parts: Vec<Vec<(usize, [f32; 3])>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..nt)
+            .map(|ti| {
+                let vert = &vert;
+                sc.spawn(move || {
+                    let mut out = vec![];
+                    for x in ti * per..((ti + 1) * per).min(cn[0]) {
+                        for y in 0..cn[1] {
+                            for z in 0..cn[2] {
+                                if let Some(p) = vert(x, y, z) {
+                                    out.push((cid([x, y, z]), p));
+                                }
+                            }
+                        }
+                    }
+                    out
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (c, p) in parts.into_iter().flatten() {
+        vid[c] = v.len() as u32;
+        v.push(p);
+    }
+    let mut t = vec![];
+    for ax in 0..3 {
+        let (u, w) = ((ax + 1) % 3, (ax + 2) % 3);
+        for x in 0..g.n[0] {
+            for y in 0..g.n[1] {
+                for z in 0..g.n[2] {
+                    let p = [x, y, z];
+                    let mut q = p;
+                    q[ax] += 1;
+                    if q[ax] >= g.n[ax] || p[u] < 1 || p[w] < 1 || p[u] >= cn[u] || p[w] >= cn[w] {
+                        continue;
+                    }
+                    let (a, b) = (f[g.at(p)] > 0.0, f[g.at(q)] > 0.0);
+                    if a == b {
+                        continue;
+                    }
+                    let cell = |du: i32, dw: i32| {
+                        let mut c = p;
+                        c[u] += du;
+                        c[w] += dw;
+                        vid[cid(c)]
+                    };
+                    let (c00, c10, c11, c01) = (cell(-1, -1), cell(0, -1), cell(0, 0), cell(-1, 0));
+                    if [c00, c10, c11, c01].contains(&u32::MAX) {
+                        continue;
+                    }
+                    if a {
+                        t.push([c00, c10, c11]);
+                        t.push([c00, c11, c01]);
+                    } else {
+                        t.push([c00, c11, c10]);
+                        t.push([c00, c01, c11]);
+                    }
+                }
+            }
+        }
+    }
+    (v, t)
+}
+
+/// 꺾인 모서리에서 꼭짓점을 면 무리마다 따로(뷰어의 꼭짓점 법선 평균이 모서리를 뭉개지 않게)
+fn split_creases(v: &mut Vec<[f32; 3]>, t: &mut [[u32; 3]], deg: f32) {
+    let nrm: Vec<[f32; 3]> = t
+        .iter()
+        .map(|f| {
+            let (a, b, c) = (v[f[0] as usize], v[f[1] as usize], v[f[2] as usize]);
+            let (u, w) = ([0, 1, 2].map(|k| b[k] - a[k]), [0, 1, 2].map(|k| c[k] - a[k]));
+            let x = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+            let l = (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt().max(1e-12);
+            x.map(|q| q / l)
+        })
+        .collect();
+    let mut inc: Vec<Vec<(u32, u8)>> = vec![vec![]; v.len()];
+    for (i, f) in t.iter().enumerate() {
+        for k in 0..3 {
+            inc[f[k] as usize].push((i as u32, k as u8));
+        }
+    }
+    let cmax = deg.to_radians().cos();
+    for vi in 0..inc.len() {
+        let fs = &inc[vi];
+        if fs.len() < 2 {
+            continue;
+        }
+        // 무리: 첫 면 법선 평균에서 각 안
+        let mut groups: Vec<([f32; 3], u32)> = vec![];
+        for &(fi, k) in fs {
+            let n = nrm[fi as usize];
+            let gi = groups.iter().position(|(m, _)| {
+                let l = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt().max(1e-12);
+                (m[0] * n[0] + m[1] * n[1] + m[2] * n[2]) / l >= cmax
+            });
+            let id = match gi {
+                Some(g) => {
+                    let m = &mut groups[g].0;
+                    for q in 0..3 {
+                        m[q] += n[q];
+                    }
+                    groups[g].1
+                }
+                None => {
+                    let id = if groups.is_empty() { vi as u32 } else {
+                        v.push(v[vi]);
+                        (v.len() - 1) as u32
+                    };
+                    groups.push((n, id));
+                    id
+                }
+            };
+            t[fi as usize][k as usize] = id;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -794,13 +1630,14 @@ mod tests {
         }
         let obs: Vec<([f32; 3], [u8; 3])> = s.iter().filter(|p| p[0] == 0.0).map(|p| (*p, [200, 30, 30])).collect();
         let t0 = std::time::Instant::now();
-        let m = build(Some(&s), &obs).expect("메시");
+        let m = build(Some(&s), &obs, None).expect("메시");
         let ms = t0.elapsed().as_secs_f64() * 1e3;
-        // 닫힘: 모든 모서리를 삼각형 둘이 나눔
-        let mut e: HashMap<(u32, u32), u32> = HashMap::new();
+        // 닫힘: 모든 모서리를 삼각형 둘이 나눔(꺾인 모서리에서 나눈 꼭짓점은 자리로 묶음)
+        let key = |i: u32| m.v[i as usize].map(|x| (x * 1e5).round() as i64);
+        let mut e: HashMap<([i64; 3], [i64; 3]), u32> = HashMap::new();
         for t in &m.t {
             for k in 0..3 {
-                let (x, y) = (t[k], t[(k + 1) % 3]);
+                let (x, y) = (key(t[k]), key(t[(k + 1) % 3]));
                 *e.entry((x.min(y), x.max(y))).or_default() += 1;
             }
         }
@@ -828,5 +1665,46 @@ mod tests {
         let md = smp.iter().map(d).sum::<f32>() / smp.len() as f32;
         eprintln!("꼭짓점 {} · 삼각형 {} · {ms:.1} ms · 겉면 거리 평균 {:.2} mm", m.v.len(), m.t.len(), md * 1e3);
         assert!(md < 0.002, "겉면 거리 {md}");
+    }
+
+    /// 위가 열린 컵(관측 점만: 바깥 벽 · 안쪽 벽 · 안 바닥 · 테두리) → 입구가 뚫린 회전체, 크기 그대로
+    #[test]
+    fn open_cup_keeps_its_mouth() {
+        let (r, w, hgt, fl) = (0.04f32, 0.005f32, 0.09f32, 0.008f32);
+        let mut obs = vec![];
+        let n = 120;
+        for i in 0..n {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            let (s, c) = a.sin_cos();
+            let mut z = 0.01;
+            while z <= hgt {
+                obs.push(([r * c, r * s, z], [40, 90, 200]));
+                if z > fl {
+                    obs.push(([(r - w) * c, (r - w) * s, z], [40, 90, 200]));
+                }
+                z += 0.004;
+            }
+            let mut q = 0.0;
+            while q < r - w {
+                obs.push(([q * c, q * s, fl], [40, 90, 200]));
+                q += 0.004;
+            }
+            obs.push(([(r - 0.5 * w) * c, (r - 0.5 * w) * s, hgt], [40, 90, 200]));
+        }
+        let m = build(None, &obs, Some(0.0)).expect("메시");
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in &m.v {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        for (k, want) in [2.0 * r, 2.0 * r, hgt].iter().enumerate() {
+            assert!(((hi[k] - lo[k]) - want).abs() < 0.008, "축 {k}: {} vs {want}", hi[k] - lo[k]);
+        }
+        // 입구: 가운데 2 cm 안, 바닥 위 1.5 cm 넘는 높이에 면이 없다
+        let cap = m.v.iter().filter(|p| p[0].hypot(p[1]) < 0.02 && p[2] > fl + 0.015).count();
+        assert_eq!(cap, 0, "입구를 덮은 꼭짓점 {cap}");
+        assert!(lo[2].abs() < 0.003, "밑이 책상에: {}", lo[2]);
     }
 }
