@@ -167,6 +167,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- A thing the memory holds as several objects (a mug body and its handle side) is carried whole when the gripper picks it up, so the put-down mug stays one object with its name, its surface keeps its shape while it rides in the jaws, and its old place is left empty.
 - Two masks from one frame no longer feed the same remembered object, and touching pieces with the same photo and colour are joined, so the ghost next to the bowl on mix2 is gone.
 - Pieces the camera mostly sees through (model-depth bleed, mask slivers) and objects seen only briefly before being carved away are forgotten instead of lingering, so the tape next to the bowl is found on the desk scan with model depth.
 - An object split by the segmenter for a few frames is merged back into one, a neighbour standing next to an object is no longer swallowed by its completed shape, and short-lived pieces are dropped, so the pick scene shows its 5 objects instead of 7–8.

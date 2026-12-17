@@ -1454,11 +1454,11 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 install(a, seq.k, rb, &kfs, &stream_fix, z0.unwrap_or(0.0), &mut grid, pw.as_mut(), &mut mem, &mut traj, &mut map_traj);
                 // 다시 쌓은 기억에서는 쥔 물체가 쥐기 전 자리에 있다: 쥔 순간 자세로 다시 쥐고 지금 자세로 옮김
                 if let Some(c) = carry.as_mut() {
-                    match grab_match(&mem, &c.o0.1) {
-                        Some(id) => {
+                    match grab(&mut mem, &c.o0.1) {
+                        Some((id, parts)) => {
                             mem.hold(id, c.o0);
                             mem.carry_to(id, c.now);
-                            c.id = id;
+                            (c.id, c.parts) = (id, parts);
                             *HELD_VIEW.lock().unwrap() = Some(id);
                         }
                         None => carry = None,
@@ -2139,12 +2139,18 @@ struct Carry {
     id: u32,
     o0: (M3, V3),
     now: (M3, V3),
+    /// 쥔 자리 GRAB_M 안에 있던 다른 물체: 쥔 뒤 그 자리가 빈 것으로 보이면(사라짐) 같은 물건의 나머지라 쥔 물체에 합친다
+    parts: Vec<u32>,
 }
 
 /// 쥔 자리에서 쥔 물체로 볼 기억 물체까지의 거리 상한(m, 물체 틀 원점 → 물체 상자)
 const GRAB_M: f64 = 0.05;
+/// 쥔 자리가 이만큼(m) 안으로 상자 안에 든 물체는 모두 쥔 물건의 조각(한 물건이 둘로 나뉘어 기억된 것)
+const GRAB_IN: f64 = 0.005;
 /// 쥔 물체 둘레 여유(m): 점 지도에서 떼어 낼 상자 · 넣지 않을 화소
 const HOLD_MARGIN: f64 = 0.01;
+/// 떼어 낼 상자를 상자 밖 물체 칸까지 넓히는 한도(m)
+const HOLD_REACH: f64 = 0.03;
 /// 떼어 낼 상자 아래 끝: 바닥(책상) 위 이만큼(책상 면 점은 남김)
 const HOLD_FLOOR_KEEP: f64 = 0.004;
 
@@ -2155,43 +2161,89 @@ fn grasp_pose(r: &M3, p: &V3, g: &slam::stream::Grasp) -> (M3, V3) {
     (mm(r, &gr), add(p, &mv(r, &[t[3], t[7], t[11]])))
 }
 
-/// 쥔 자리 c 에서 가장 가까운 기억 물체(사라지지 않은 것, 상자까지 GRAB_M 안). 시뮬 머리의 물체 번호는 장면 차례라 기억 id 와 달라 자리로 짝짓는다
-fn grab_match(mem: &Memory, c: &V3) -> Option<u32> {
-    mem.objs
+/// 쥔 자리 c 둘레의 기억 물체(사라지지 않은 것, 상자까지 GRAB_M 안)를 쥔다. 시뮬 머리의 물체 번호는 장면 차례라 기억 id 와 달라 자리로 짝짓는다.
+/// 한 물건이 여러 물체(몸통 · 손잡이 조각 등)로 기억돼 있을 수 있다: 쥔 자리가 상자 안(GRAB_IN)에 든 물체는 모두 같은 물건이라
+/// 관측이 가장 많은 것에 합쳐 그것을 쥔다(이름은 합친 투표로). 그런 물체가 없으면 가장 가까운 것.
+/// 나머지 후보는 (쥔 물체 id, 후보)로 돌려주어 쥔 뒤 그 자리가 비면 합친다([`Carry::parts`])
+fn grab(mem: &mut Memory, c: &V3) -> Option<(u32, Vec<u32>)> {
+    let mut near: Vec<(f64, u32, u32)> = mem
+        .objs
         .iter()
-        .filter(|o| o.state != "gone" && o.n_obs > 2)
+        .filter(|o| o.state != "gone" && o.carry.is_none() && o.n_obs > 2)
         .map(|o| {
             let d: f64 = (0..3).map(|k| ((c[k] - o.pos[k]).abs() - o.extent[k] / 2.0).max(0.0).powi(2)).sum::<f64>().sqrt();
-            (d, o.id)
+            (d, o.id, o.n_obs)
         })
         .filter(|x| x.0 <= GRAB_M)
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|x| x.1)
+        .collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.2.cmp(&a.2)));
+    let inside: Vec<(u32, u32)> = near.iter().filter(|x| x.0 <= GRAB_IN).map(|x| (x.1, x.2)).collect();
+    let keep = match inside.iter().max_by_key(|x| x.1) {
+        Some(&(id, _)) => {
+            for &(other, _) in inside.iter().filter(|x| x.0 != id) {
+                if mem.join(id, other) {
+                    common::info!("쥠: 물체 O{other} 도 쥔 자리를 품어 같은 물건으로 O{id} 에 합침");
+                }
+            }
+            id
+        }
+        None => near.first()?.1,
+    };
+    let parts = near.iter().map(|x| x.1).filter(|&id| id != keep && !inside.iter().any(|x| x.0 == id)).collect();
+    Some((keep, parts))
+}
+
+/// 물체 o 의 점을 점 지도에서 뗀다: 상자(축마다 5–95 % 점)를 그 밖 칸 끝(상자에서 HOLD_REACH 안)까지 넓히고 둘레 HOLD_MARGIN,
+/// 책상 면 위 HOLD_FLOOR_KEEP 부터(가장자리 5 % 점인 컵 테두리 · 손잡이 끝도 옛 자리에 남지 않게)
+fn cut_box(pw: Option<&mut PtsWorker>, o: &maps::Obj, floor_z: f64) {
+    let (b0, b1): (V3, V3) = (std::array::from_fn(|i| o.pos[i] - o.extent[i] / 2.0), std::array::from_fn(|i| o.pos[i] + o.extent[i] / 2.0));
+    let (mut lo, mut hi) = (b0, b1);
+    for v in o.cells.values() {
+        let n = v.n as f64;
+        for k in 0..3 {
+            let x = v.sum[k] as f64 / n;
+            lo[k] = lo[k].min(x.max(b0[k] - HOLD_REACH));
+            hi[k] = hi[k].max(x.min(b1[k] + HOLD_REACH));
+        }
+    }
+    let mut lo: V3 = std::array::from_fn(|i| lo[i] - HOLD_MARGIN);
+    let hi: V3 = std::array::from_fn(|i| hi[i] + HOLD_MARGIN);
+    lo[2] = lo[2].max(floor_z + HOLD_FLOOR_KEEP);
+    if let Some(pw) = pw {
+        pw.cut(lo, hi);
+    }
 }
 
 /// 쥔 물체 한 장면: 쥐기 시작(기억 물체와 짝짓고 held, 점 지도에서 그 자리 점을 떼어 냄) · 쥔 동안 물체를 집게와 함께 옮김 · 놓음(그 자리에 다시 놓인 물체로).
 /// 쥔 물체 상자 안 화소는 깊이에서 지워 지도 · 물체에 넣지 않는다. r, pwc: 이 장면 카메라 → 세계
 #[allow(clippy::too_many_arguments)]
-fn hold_frame(carry: &mut Option<Carry>, grasp: Option<&slam::stream::Grasp>, r: &M3, pwc: &V3, floor_z: f64, mem: &mut Memory, pw: Option<&mut PtsWorker>, depth: &mut Depth, k: [f64; 4], w: usize) {
+fn hold_frame(carry: &mut Option<Carry>, grasp: Option<&slam::stream::Grasp>, r: &M3, pwc: &V3, floor_z: f64, mem: &mut Memory, mut pw: Option<&mut PtsWorker>, depth: &mut Depth, k: [f64; 4], w: usize) {
     match (grasp, carry.as_mut()) {
         (Some(g), None) => {
             let o0 = grasp_pose(r, pwc, g);
-            let Some(id) = grab_match(mem, &o0.1) else { return };
+            let Some((id, parts)) = grab(mem, &o0.1) else { return };
             mem.hold(id, o0);
             let o = &mem.objs[mem.objs.iter().position(|o| o.id == id).unwrap()];
-            let mut lo: V3 = std::array::from_fn(|i| o.pos[i] - o.extent[i] / 2.0 - HOLD_MARGIN);
-            let hi: V3 = std::array::from_fn(|i| o.pos[i] + o.extent[i] / 2.0 + HOLD_MARGIN);
-            lo[2] = lo[2].max(floor_z + HOLD_FLOOR_KEEP);
-            if let Some(pw) = pw {
-                pw.cut(lo, hi);
-            }
+            cut_box(pw.as_deref_mut(), o, floor_z);
             common::info!("쥠: 물체 O{id} {}(장면 물체 {}) 를 집게와 함께 옮김", o.name, g.id as i64);
-            *carry = Some(Carry { id, o0, now: o0 });
+            *carry = Some(Carry { id, o0, now: o0, parts });
             *HELD_VIEW.lock().unwrap() = Some(id);
         }
         (Some(g), Some(c)) => {
             c.now = grasp_pose(r, pwc, g);
             mem.carry_to(c.id, c.now);
+            // 쥔 뒤 자리가 빈 후보 = 집게와 함께 들린 같은 물건의 나머지: 옛 자리 점을 떼고 쥔 물체에 합침
+            c.parts.retain(|&p| mem.objs.iter().any(|o| o.id == p));
+            let gone: Vec<u32> = c.parts.iter().copied().filter(|&p| mem.objs.iter().any(|o| o.id == p && o.state == "gone")).collect();
+            for p in gone {
+                if let Some(o) = mem.objs.iter().find(|o| o.id == p) {
+                    cut_box(pw.as_deref_mut(), o, floor_z);
+                }
+                if mem.join_held(c.id, p) {
+                    common::info!("쥠: 물체 O{p} 자리가 비어 쥔 물체 O{} 에 합침", c.id);
+                }
+                c.parts.retain(|&q| q != p);
+            }
         }
         (None, Some(c)) => {
             mem.release(c.id);
@@ -3143,19 +3195,28 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         // 메시: 모양(채운 완성 또는 관측 점만 둔 모양)이 바뀌었거나 쥔 물체를 옮겨 점을 다시 쓸 때. 짜기는 기록 줄에서
         let mesh_src = {
             let o = &mem.objs[i];
-            // 놓인 물체는 책상 높이(면 밑을 책상에), 쥔 물체는 점 맨 아래
-            let desk = if o.carry.is_some() { None } else { o.views.last().map(|v| v.floor_z as f32) };
-            (o.shape.is_some() && (o.shape_stamp != o.mesh_saved || (grown && o.carry.is_some()))).then(|| (mem.shape_now(i), mem.solid_points(i), desk))
+            // 면 밑을 책상 높이에. 쥔 물체는 강체: 쥔 순간(책상 위) 모습으로 짜고 지금 집게 자세로 옮긴다
+            let desk = o.views.last().map(|v| v.floor_z as f32);
+            (o.shape.is_some() && (o.shape_stamp != o.mesh_saved || (grown && o.carry.is_some()))).then(|| match mem.held_mesh_src(i) {
+                Some((sp, obs, r, t)) => (sp, obs, desk, Some((r, t))),
+                None => (mem.shape_now(i), mem.solid_points(i), desk, None),
+            })
         };
         let o = &mut mem.objs[i];
         let base = format!("objects/O{}", o.id);
-        if let Some((sp, obs, desk)) = mesh_src {
+        if let Some((sp, obs, desk, moved)) = mesh_src {
             let id = o.id;
             out::lazy(&dir.join(format!("{base}_mesh.ply")), Box::new(move || {
                 let t0 = Instant::now();
                 // 완성 점은 MESH_SHAPE_N 개로 솎음(메시 칸보다 촘촘해 더 써도 면이 같고 짜기만 느려짐)
                 let sp = sp.map(|v| if v.len() > MESH_SHAPE_N { infer::nn::subsample(&v, MESH_SHAPE_N, id as u64) } else { v.to_vec() });
-                let m = infer::mesh::build(sp.as_deref(), &obs, desk);
+                let mut m = infer::mesh::build(sp.as_deref(), &obs, desk);
+                if let (Some(m), Some((r, t))) = (m.as_mut(), moved) {
+                    for v in m.v.iter_mut() {
+                        let q = add(&mv(&r, &[v[0] as f64, v[1] as f64, v[2] as f64]), &t);
+                        *v = [q[0] as f32, q[1] as f32, q[2] as f32];
+                    }
+                }
                 let ms = t0.elapsed().as_secs_f64() * 1e3;
                 match m {
                     Some(m) => {

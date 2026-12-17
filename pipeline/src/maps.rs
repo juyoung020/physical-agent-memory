@@ -1000,6 +1000,53 @@ impl Memory {
         true
     }
 
+    /// 같은 물건의 조각 drop 을 keep 에 합친다(쥔 자리가 둘 다의 상자 안 등 부르는 쪽이 같은 물건이라 판단): 칸 · 이름 투표 · 관측 · 사진을 합치고
+    /// drop 은 지운다. 자리 · 크기 · 이름은 합친 칸으로 다시 잰다(이름 = 합친 투표 1 위)
+    pub fn join(&mut self, keep: u32, drop: u32) -> bool {
+        let (Some(&i), Some(&j)) = (self.at.get(&keep), self.at.get(&drop)) else { return false };
+        if i == j || self.objs[j as usize].carry.is_some() {
+            return false;
+        }
+        let st = self.objs[i as usize].state;
+        self.absorb(i as usize, j as usize);
+        // 상태는 남는 쪽 그대로(사라진 조각을 합쳐도 남는 물체는 사라지지 않음)
+        self.objs[i as usize].state = st;
+        self.objs.remove(j as usize);
+        self.reseat();
+        let i = self.at[&keep] as usize;
+        self.refresh(i);
+        self.merged += 1;
+        true
+    }
+    /// 쥔 물체 keep 에 같은 물건의 조각 drop(아직 놓인 자리, 세계)을 합친다: 쥔 순간 모습(칸 · 자리)에 합쳐 쥔 순간 모습을 다시 만들고
+    /// 지금 집게 자세로 옮긴다. 쥔 뒤 그 자리가 빈 것으로 보인 조각(집게와 함께 들린 같은 물건의 나머지)에 쓴다
+    pub fn join_held(&mut self, keep: u32, drop: u32) -> bool {
+        let Some(&i) = self.at.get(&keep) else { return false };
+        let i = i as usize;
+        let (Some(g0), Some(now)) = (self.objs[i].carry0.take(), self.objs[i].carry) else { return false };
+        // 쥔 순간 모습으로 되돌림(조각은 그 틀, 곧 세계의 옛 자리에 있다)
+        {
+            let Memory { objs, index, .. } = &mut *self;
+            let o = &mut objs[i];
+            for k in o.support.keys() {
+                index.remove(*k, o.id);
+            }
+            (o.cells, o.support, o.pos, o.extent) = (g0.cells.clone(), g0.support.clone(), g0.pos, g0.extent);
+            for k in o.support.keys() {
+                index.add(*k, o.id);
+            }
+        }
+        self.moved(i);
+        let ok = self.join(keep, drop);
+        let i = self.at[&keep] as usize;
+        let o = &mut self.objs[i];
+        o.state = "held";
+        (o.absent, o.absent_cam, o.absent_spread, o.free_cam) = (0.0, None, false, None);
+        o.free.clear();
+        o.carry0 = Some(Box::new(Grip0 { pose: g0.pose, cells: o.cells.clone(), support: o.support.clone(), pos: o.pos, extent: o.extent, shape: o.shape.clone().or(g0.shape) }));
+        self.carry_to(keep, now);
+        ok
+    }
     /// 쥔 물체를 새 물체 틀 자세로: 칸 · 굵은 칸 · 자리 · 크기를 (새 자세 × 옛 자세⁻¹) 만큼 옮긴다
     pub fn carry_to(&mut self, id: u32, pose: (crate::geom::M3, V3)) {
         use crate::geom::*;
@@ -1082,6 +1129,19 @@ impl Memory {
         o.shape.as_ref().filter(|s| s.filled).map(|s| s.pts.clone())
     }
 
+    /// 쥔 물체의 메시 재료: 쥔 순간의 완성 점(채운 것만) · 쥔 순간의 굳은 칸 점과 색 · 쥔 순간 → 지금 변환(R, t).
+    /// 쥔 물체는 강체라 메시를 쥔 순간 모습(책상 위)으로 짜서 이 변환으로 옮긴다. 쥔 물체가 아니면 None
+    #[allow(clippy::type_complexity)]
+    pub fn held_mesh_src(&self, i: usize) -> Option<(Option<std::sync::Arc<Vec<[f32; 3]>>>, Vec<([f32; 3], [u8; 3])>, crate::geom::M3, V3)> {
+        let o = &self.objs[i];
+        let (g0, pose) = (o.carry0.as_ref()?, o.carry.as_ref()?);
+        let (r, t) = carry_delta(&g0.pose, pose);
+        let (thr, sup) = (o.solid_thr(), self.sup);
+        let all = || g0.cells.values().map(|v| ([v.sum[0] / v.n as f32, v.sum[1] / v.n as f32, v.sum[2] / v.n as f32], v.col));
+        let pts: Vec<_> = all().filter(|(p, _)| g0.support.get(&key(&[p[0] as f64, p[1] as f64, p[2] as f64], sup)).copied().unwrap_or(0) >= thr).collect();
+        let pts = if pts.len() < 20 { all().collect() } else { pts };
+        Some((g0.shape.as_ref().filter(|s| s.filled).map(|s| s.pts.clone()), pts, r, t))
+    }
     /// 물체 id 가 카메라 c 에서 본 시점을 새로 둘 만한가: 시점이 비었거나, 가진 시점들과 보는 방향이 SHAPE_VIEW_COS 보다 많이 다를 때(쥔 물체 · 사라진 물체는 아님)
     pub fn wants_view(&self, id: u32, c: &V3) -> bool {
         let Some(&i) = self.at.get(&id) else { return false };
@@ -2334,6 +2394,42 @@ mod tests {
         let o = &m.objs[m.at[&id] as usize];
         assert_eq!(o.state, "seen");
         assert!(o.carry.is_none());
+    }
+
+    #[test]
+    fn held_object_takes_its_other_piece() {
+        // 한 물건이 두 물체(몸통 cup · 옆 조각 sponge)로 기억됨: 조각을 쥔 물체에 합치면 칸이 쥔 순간 틀에서 합쳐져 함께 옮겨지고, 조각은 지워진다
+        let mut m = Memory::new(0.012, 0.04);
+        let body = block(&mut m, "cup", 0, 3);
+        block(&mut m, "cup", 0, 3);
+        block(&mut m, "cup", 0, 3);
+        let piece = block(&mut m, "sponge", 4, 2);
+        let n_body = m.objs[m.at[&body] as usize].cells.len();
+        let n_piece = m.objs[m.at[&piece] as usize].cells.len();
+        let eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let p0 = m.objs[m.at[&body] as usize].pos;
+        assert!(m.hold(body, (eye, p0)));
+        let up = [p0[0], p0[1], p0[2] + 0.3];
+        m.carry_to(body, (eye, up));
+        // 조각은 아직 옛 자리: 쥔 순간 틀로 합쳐 지금 자세(0.3 m 위)로 옮겨져야 함
+        assert!(m.join_held(body, piece));
+        assert!(!m.at.contains_key(&piece));
+        let o = &m.objs[m.at[&body] as usize];
+        assert_eq!(o.state, "held");
+        assert_eq!(o.name, "cup");
+        assert!(o.cells.len() + 2 >= n_body + n_piece, "{} {} {}", o.cells.len(), n_body, n_piece);
+        assert!(o.cells.values().all(|v| v.sum[2] / v.n as f32 > 0.25), "조각도 들려야 함");
+        m.release(body);
+        let o = &m.objs[m.at[&body] as usize];
+        assert_eq!(o.state, "seen");
+        // 쥐기 전 합치기: 상태 그대로, 이름은 합친 투표 1 위
+        let mut m = Memory::new(0.012, 0.04);
+        let a = block(&mut m, "cup", 0, 3);
+        block(&mut m, "cup", 0, 3);
+        let b = block(&mut m, "sponge", 3, 2);
+        assert!(m.join(a, b));
+        assert_eq!(m.objs.len(), 1);
+        assert_eq!(m.objs[0].name, "cup");
     }
 
     #[test]

@@ -9,7 +9,7 @@ what is where, how big it is, and whether the arm can pick it without touching a
 An agent such as Claude Code asks in JSON and gets object lists and collision-checked pick plans.
 Everything can run against a simulated desk first; the same stream format comes from the real wrist camera.
 
-![Viewer (8092): in simulation the arm picks the cup in front by its handle and puts it down behind its base; the agent wrote the joint values from `pam-arm drive` data alone (no images), and the memory maps the desk from model depth and carries the held cup](docs/results/cup_behind.gif)
+![Viewer (8092): in simulation the arm picks the cup in front by its handle and puts it down behind its base; the agent wrote the joint values from `pam-arm drive` data alone (no images), and the memory maps the desk and carries the held cup, its body and handle side joined into one object, to its new place](docs/results/cup_behind.gif)
 
 ## Features
 
