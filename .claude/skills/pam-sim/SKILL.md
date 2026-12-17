@@ -49,12 +49,14 @@ pam-arm drive arm/scenes/<scene>.txt --run prog.json [--view 8592]     # one pro
 pam-arm drive arm/scenes/<scene>.txt --port 8593 [--view 8592]         # session; then pam-arm drive-send 8593 '<json>'
 ```
 
-- `{"cmd":"info"}` first: joint ranges, home pose, every object (centre, long-axis angle, size, top). Degrees, mm, s.
+- `{"cmd":"info"}` first: joint ranges, home pose, the gripper, every object (centre, true body centre, long-axis angle, size, top, form, narrowest width across the jaws). Degrees, mm, s.
+- Work from data, not images: `{"cmd":"shape","id":i}` (body centre vs bounding box, sections, wall and opening of a cup, rim height, handle and its hole, centre of mass; true mesh next to the sim collision model, which fills cavities and handle holes), `{"cmd":"grasps","id":i}` (ranked pinches across the body, on a rim or a handle that fit the jaws: tip, `close_dir`, approach, gripper angles, joints, pre pose, contact parts, slip risk, clearance; `physics.ok` says whether the sim's collision model allows it), `probe` (surfaces along a ray), `reach` (closing directions and tilt possible at a point). With `--memory <dir>` the same for the memory's object meshes (`mem: "O3"`), which is what the real arm will have.
+- Declare the grasp you aim for: `"goal":{"grasp":"g1"}` — key rows then give `tip_vs_grasp` and the miss hint aims at that grasp; `pads_on` and contact events name the part touched (rim top, outer / inner wall, handle, base, "filled in physics").
 - `{"cmd":"run","goal":{"target":id,"lift_mm":60,"place_mm":[x,y]},"level":5,"keys":[{"label":"pre","t":1.5,"q":[pan,lift,elbow,wflex,wroll,grip]},...]}`: the whole sequence in physics in well under a second. Gripper −10° = closed, up to 100° = open.
 - Read `verdict`, then `failures`/`events` (contacts with what and where, grasp, slip, release, drop), `keys` (per keyframe: reached or what blocked it, tip in the object's frame, jaw gap, pad positions), `target` (final pose, place error), `hint` (joint changes for the tip correction). Change the keys and run again; `variants` / `sweep` try several at once.
 - `fk {q}` and `moveto {xyz_mm, dry:true}` give joint values for a tip position; `state`, `look {cam:"both"}` show the current state and wrist / outside camera PNGs.
-- The jaws close in the plane of the wrist roll: roll the wrist so they close across the object's short side, and keep the fixed jaw pad outside the object (`pads_mm`, `blocked: gripper/fixed_jaw_pad touching ...`).
-- Behind the base: fold over (lift and elbow negative, wflex near −90°); `moveto` finds it from the `over` seed.
+- The jaws close in the plane of the wrist roll. The tip is the fixed pad's inner face: put it just outside the object on one side (the `tip_mm` of a grasp candidate), not at the object centre; the pads open 68 mm at most.
+- Behind the base: fold over (lift and elbow negative, wflex near −90°); there the jaws close tangentially and the tilt follows from the distance (`reach`). `moveto` finds it from the `over` seed. An object carried over the top arrives upright when the place pose's closing axis is the pick's turned 180° about the vertical.
 
 Full reference: `docs/agent-cli.md` (Joint-level drive).
 

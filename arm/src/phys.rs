@@ -247,7 +247,7 @@ fn support(pts: &[V3], dirs: &[V3]) -> Vec<V3> {
 /// 물체 하나의 모양: 몸체 원점(세계, 놓인 상자 가운데)과 높이 켜마다 볼록 껍질 점(몸체 틀).
 /// 켜(두께 12 mm 안팎, 10 켜까지)마다 그 높이 안의 꼭짓점과 삼각형 변이 켜 경계를 지나는 점으로 껍질을 만들어,
 /// 아래가 벌어진 물체(다리 · 손잡이)도 위쪽은 제 굵기로 잡힌다
-fn hull_slabs(o: &MeshObj) -> (V3, Vec<Vec<V3>>) {
+pub(crate) fn hull_slabs(o: &MeshObj) -> (V3, Vec<Vec<V3>>) {
     let vs: Vec<V3> = o.vertices().collect();
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for p in &vs {

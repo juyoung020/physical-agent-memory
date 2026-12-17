@@ -6,6 +6,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm drive` hands over object geometry as data: `shape` (true body centre against the bounding box, sections, wall and opening of a cup, rim height, handle and its hole, centre of mass, the sim collision model next to the true mesh), `grasps` (ranked pinches across the body, on a rim or a handle that fit the jaws, with tip, closing direction, gripper angles, joints, contact parts, slip risk and clearance), `probe` (surfaces along a ray) and `reach` (closing directions and tilt possible at a point); `--memory <dir>` does the same for the memory's object meshes.
+- Drive reports name the part of the object that is touched (rim top, outer or inner wall, handle, base, places the collision model fills), show the closing direction, and measure against a declared `goal.grasp`.
+- `arm/scenes/pick_cup.txt` and `arm/drive/mug_behind.json`: a mug carried by its handle from the front to behind the base.
 - The physics verdict of `plan pick` checks slip and sag of the object in the jaws and shakes the lifted object before passing it (`dropped`, `slipped`, `sagged`; `slip_mm`, `sag_deg`, `tilt_deg`, `held_after_shake`).
 - `plan pick` re-runs passing candidates at 0.5× and 0.3× grip force and friction and reports the margin (`physics.margin`, `physics.sensitivity`).
 - `pam-arm drive`: an agent writes the joint sequence itself (all six joints, keyframes or 50 Hz rows, timing), runs it in physics at once and gets a layered report: per-keyframe tracking, contacts with what and where, grasp, slip, release and drop, object poses before and after, limit violations and joint fixes; variants run in parallel, wrist and outside camera shots, a live session over stdin or TCP (`drive-send`) and the viewer (`--view`).
@@ -100,6 +103,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- `pam-arm drive` measures `place_mm` at the object's body centre, aims the missed-grasp hint at the fixed jaw just outside the object (or at `goal.grasp`) instead of the object centre, keeps joint hints within the joint ranges, and `info` describes the gripper (68 mm pad opening, where the moving pad meets the object, the tip on the fixed pad).
 - `plan pick` picks the physics winner that still holds with less grip force and friction first, then the one disturbing least.
 - Round objects (mugs, bowls, pots) get an upright surface of revolution fitted to their measured points when the AdaPoinTr completion fills space a camera saw empty, so a mug keeps a filled shape instead of its measured points only.
 - `da3` depth is faster with the same result: about 95 ms instead of 128 ms on the GPU for 8 photos, and the CPU clean-up about 15 ms instead of 26 ms.
