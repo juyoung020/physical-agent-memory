@@ -4,9 +4,10 @@
 //! --floor-z -0.015 --serve <포트>`)으로 띄우고, 이 실행 파일의 `--sim <장면>`(훑기) · `--sim <장면> --pick <id>`(집기) 스트림을
 //! 차례로 그 표준 입력에 붓는다. 깊이 기본은 모델 깊이(`depth::DEFAULT`), `--depth gt` 면 정답 깊이.
 //! 입력이 끝나도 뷰어는 떠 있다(Ctrl-C 로 끝냄). 로그는 `<기억 폴더>.log`.
+use std::fs::File;
 use std::io::Write;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
 
 pub struct Opt {
     pub scene: PathBuf,
@@ -36,25 +37,49 @@ pub fn parse(v: &[String], robot: PathBuf) -> Option<Opt> {
     })
 }
 
-pub fn run(o: &Opt) -> Result<(), String> {
-    let _ = std::fs::remove_dir_all(&o.out);
-    if let Some(p) = o.out.parent() {
+/// 뷰어(ondevice)를 팔 스트림 값으로 띄운다: (프로세스, 표준 입력, 로그 파일, 로그 경로). 기억 폴더 out 은 비우고 시작
+pub fn viewer(port: u16, out: &Path) -> Result<(Child, ChildStdin, File, PathBuf), String> {
+    let _ = std::fs::remove_dir_all(out);
+    if let Some(p) = out.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
-    let log_path = PathBuf::from(format!("{}.log", o.out.to_string_lossy()));
-    let log = std::fs::File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
+    let log_path = PathBuf::from(format!("{}.log", out.to_string_lossy()));
+    let log = File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
     let mut od = Command::new(crate::scan::ondevice_exe());
     od.args(["--stream", "-", "--stream-rate", "1", "--every", "1", "--scene-vox", &crate::scan::VOX.to_string(), "--no-drop", "--max-depth", "1.2", "--min-depth", "0.1"])
-        .args(["--floor-z", &kin::DESK_Z.to_string(), "--out", &o.out.to_string_lossy(), "--serve", &o.port.to_string()]);
+        .args(["--floor-z", &kin::DESK_Z.to_string(), "--out", &out.to_string_lossy(), "--serve", &port.to_string()]);
     let mut od = od
         .stdin(Stdio::piped())
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
         .stderr(log.try_clone().map_err(|e| e.to_string())?)
         .spawn()
         .map_err(|e| format!("ondevice 실행 실패({}): {e}", crate::scan::ondevice_exe().display()))?;
-    eprintln!("뷰어: http://127.0.0.1:{}/  (기억 {} · 로그 {} · 깊이 {})", o.port, o.out.display(), log_path.display(), o.depth);
-    let mut sink = od.stdin.take().ok_or("ondevice 표준 입력 없음")?;
+    let sink = od.stdin.take().ok_or("ondevice 표준 입력 없음")?;
+    Ok((od, sink, log, log_path))
+}
+
+/// 이 실행 파일의 `--sim <장면> --depth <깊이> --out -` 스트림(extra = `--pick <id>` 등)을 sink 로 붓는다
+pub fn pour(scene: &Path, depth: &str, robot: &Path, extra: &[String], sink: &mut impl Write, log: &File) -> Result<(), String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut c = Command::new(&me)
+        .arg("--sim")
+        .arg(scene)
+        .args(["--depth", depth, "--out", "-", "--robot"])
+        .arg(robot)
+        .args(extra)
+        .stdout(Stdio::piped())
+        .stderr(log.try_clone().map_err(|e| e.to_string())?)
+        .spawn()
+        .map_err(|e| format!("pam-arm --sim 실행 실패: {e}"))?;
+    let mut src = c.stdout.take().ok_or("--sim 표준 출력 없음")?;
+    std::io::copy(&mut src, sink).map_err(|e| format!("스트림 → ondevice: {e}"))?;
+    let st = c.wait().map_err(|e| e.to_string())?;
+    if st.success() { Ok(()) } else { Err(format!("--sim 스트림이 실패({st})")) }
+}
+
+pub fn run(o: &Opt) -> Result<(), String> {
+    let (mut od, mut sink, log, log_path) = viewer(o.port, &o.out)?;
+    eprintln!("뷰어: http://127.0.0.1:{}/  (기억 {} · 로그 {} · 깊이 {})", o.port, o.out.display(), log_path.display(), o.depth);
     // 훑기(지도 · 물체), 그다음 --pick 이면 집기
     let mut runs: Vec<(&str, Vec<String>)> = vec![("훑기", vec![])];
     if let Some(id) = &o.pick {
@@ -66,22 +91,9 @@ pub fn run(o: &Opt) -> Result<(), String> {
     }
     for (what, extra) in runs {
         eprintln!("{what} 스트림 보내는 중 …");
-        let mut c = Command::new(&me)
-            .arg("--sim")
-            .arg(&o.scene)
-            .args(["--depth", &o.depth, "--out", "-", "--robot"])
-            .arg(&o.robot)
-            .args(&extra)
-            .stdout(Stdio::piped())
-            .stderr(log.try_clone().map_err(|e| e.to_string())?)
-            .spawn()
-            .map_err(|e| format!("pam-arm --sim 실행 실패: {e}"))?;
-        let mut src = c.stdout.take().ok_or("--sim 표준 출력 없음")?;
-        std::io::copy(&mut src, &mut sink).map_err(|e| format!("{what} 스트림 → ondevice: {e} (로그 {})", log_path.display()))?;
-        let st = c.wait().map_err(|e| e.to_string())?;
-        if !st.success() {
+        if let Err(e) = pour(&o.scene, &o.depth, &o.robot, &extra, &mut sink, &log) {
             let _ = od.kill();
-            return Err(format!("{what} 스트림이 실패({st}), 로그 {}", log_path.display()));
+            return Err(format!("{what}: {e}, 로그 {}", log_path.display()));
         }
     }
     let _ = sink.flush();

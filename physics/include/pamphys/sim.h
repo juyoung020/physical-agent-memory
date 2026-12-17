@@ -50,6 +50,15 @@ int pp_world_body_pose(const pp_world* w, int body, double pos[3], double quat[4
 int pp_world_ncon(const pp_world* w);
 /* i 번 접촉: geom 두 개, 거리(음수 = 파고듦), 위치, 법선(geom[0] → geom[1]). 번호가 틀리면 -1 */
 int pp_world_contact(const pp_world* w, int i, int geom[2], double* dist, double pos[3], double normal[3]);
+/* i 번 접촉의 구속 힘 (마지막 forward · step 기준): geom[0] 이 geom[1] 에 주는 힘(세계 틀, N)과 법선 성분(N, 0 이상).
+ * 제외된 접촉 · 힘 행이 없으면 0. 번호가 틀리면 -1 */
+int pp_world_contact_force(const pp_world* w, int i, double force[3], double* normal_force);
+/* 구동기 힘(관절 토크 N·m, forcerange 로 자른 값) nu 칸 */
+int pp_world_actuator_force(const pp_world* w, double* out);
+/* geom 하나의 전역 자세(마지막 forward 기준), 제 틀의 경계 상자(가운데 3 + 반 크기 3, mjModel geom_aabb)와 몸체 번호. 번호가 틀리면 -1 */
+int pp_world_geom(const pp_world* w, int geom, double pos[3], double mat[9], double aabb[6], int* body);
+/* 번호 → 이름 (kind 는 pp_world_id 와 같음). 이름 없으면 빈 문자열. 반환: 이름 길이, 번호가 틀리면 -1 */
+int pp_world_name(const pp_world* w, int kind, int id, char* buf, int len);
 
 #ifdef __cplusplus
 }

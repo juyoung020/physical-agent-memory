@@ -8,6 +8,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Added
 - The physics verdict of `plan pick` checks slip and sag of the object in the jaws and shakes the lifted object before passing it (`dropped`, `slipped`, `sagged`; `slip_mm`, `sag_deg`, `tilt_deg`, `held_after_shake`).
 - `plan pick` re-runs passing candidates at 0.5× and 0.3× grip force and friction and reports the margin (`physics.margin`, `physics.sensitivity`).
+- `pam-arm drive`: an agent writes the joint sequence itself (all six joints, keyframes or 50 Hz rows, timing), runs it in physics at once and gets a layered report: per-keyframe tracking, contacts with what and where, grasp, slip, release and drop, object poses before and after, limit violations and joint fixes; variants run in parallel, wrist and outside camera shots, a live session over stdin or TCP (`drive-send`) and the viewer (`--view`).
 - Object names take the measured size into account (`vocab/sizes.txt`), so a mug is no longer a bucket and a box front no longer a book or envelope; the name list gained general everyday names (mug, cereal box, figurine, …).
 - `pam-arm check` scores names against `arm/scenes/names.txt`.
 - `depth-bench`, `--sim` and `scan` report the object scale wobble between neighbouring frames (median, p95, maximum; `wobble` in the JSON).

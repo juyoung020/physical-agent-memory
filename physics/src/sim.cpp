@@ -164,4 +164,50 @@ int pp_world_contact(const pp_world* w, int i, int geom[2], double* dist, double
   return 0;
 }
 
+// 접촉 틀 힘(mj_contactForce 와 같은 풀이): 타원 원뿔 · 마찰 없음은 힘 행이 곧 틀 성분, 피라미드는 모서리 힘을 틀 성분으로 바꾼다.
+// 세계 틀 = 법선 · 접선 두 축(frame 0..8)에 성분을 곱해 더한 것
+int pp_world_contact_force(const pp_world* w, int i, double force[3], double* normal_force) {
+  if (i < 0 || i >= w->w.cnt[C_NCON]) return -1;
+  const Contact& c = w->w.contact[i];
+  double f[6] = {0, 0, 0, 0, 0, 0};
+  const int a = c.efc_address;
+  if (!c.exclude && a >= 0 && a < w->w.cnt[C_NEFC]) {
+    const double* e = w->w.efc_force + a;
+    if (c.dim == 1 || w->w.efc_type[a] == CNSTR_CONTACT_ELLIPTIC || w->w.efc_type[a] == CNSTR_CONTACT_FRICTIONLESS) {
+      for (int k = 0; k < c.dim; k++) f[k] = e[k];
+    } else {
+      for (int k = 0; k < c.dim - 1; k++) {
+        f[0] += e[2 * k] + e[2 * k + 1];
+        f[k + 1] = (e[2 * k] - e[2 * k + 1]) * c.friction[k];
+      }
+    }
+  }
+  if (force) for (int k = 0; k < 3; k++) force[k] = f[0] * c.frame[k] + f[1] * c.frame[3 + k] + f[2] * c.frame[6 + k];
+  if (normal_force) *normal_force = f[0];
+  return 0;
+}
+
+int pp_world_actuator_force(const pp_world* w, double* out) { return copy_out(out, w->w.actuator_force, w->m->nu); }
+
+int pp_world_geom(const pp_world* w, int geom, double pos[3], double mat[9], double aabb[6], int* body) {
+  const mjModel* m = w->m;
+  if (geom < 0 || geom >= m->ngeom) return -1;
+  if (pos) for (int k = 0; k < 3; k++) pos[k] = w->w.geom_xpos[3 * geom + k];
+  if (mat) for (int k = 0; k < 9; k++) mat[k] = w->w.geom_xmat[9 * geom + k];
+  if (aabb) for (int k = 0; k < 6; k++) aabb[k] = m->geom_aabb[6 * geom + k];
+  if (body) *body = m->geom_bodyid[geom];
+  return 0;
+}
+
+int pp_world_name(const pp_world* w, int kind, int id, char* buf, int len) {
+  static const int types[] = {mjOBJ_BODY, mjOBJ_JOINT, mjOBJ_GEOM, mjOBJ_ACTUATOR};
+  if (kind < 0 || kind > 3 || id < 0) return -1;
+  const int n[] = {w->m->nbody, w->m->njnt, w->m->ngeom, w->m->nu};
+  if (id >= n[kind]) return -1;
+  const char* s = mj_id2name(w->m, types[kind], id);
+  if (!s) s = "";
+  if (buf && len > 0) snprintf(buf, (size_t)len, "%s", s);
+  return (int)strlen(s);
+}
+
 }  // extern "C"

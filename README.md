@@ -24,6 +24,7 @@ Everything can run against a simulated desk first; the same stream format comes 
   - wrist-camera shots per waypoint.
 
   A Claude Code project skill (`.claude/skills/pam-sim`) walks through the loop.
+- **Joint-level drive.** `pam-arm drive` runs a whole joint sequence written by the agent (all six joints, keyframes and timing) in physics at once and reports contacts, grasp, slip, release, object poses, limit violations and joint fixes, with wrist-camera shots and the viewer on request.
 
 ## Quick start
 
@@ -39,6 +40,9 @@ target/release/pam-arm scan arm/scenes/desk.txt --name desk
 # what is on the desk, and can the arm pick object 4?
 target/release/pam-arm objects data/memory/desk_model
 target/release/pam-arm plan pick arm/scenes/desk.txt 4 --shots data/shots
+
+# write the joint motion yourself and run it in physics (docs/agent-cli.md, Joint-level drive)
+target/release/pam-arm drive arm/scenes/pick.txt --run prog.json --view 8592
 
 # real arm, read-only: joint states (7755) and wrist frames (7756) into the memory and viewer
 target/release/pam-arm --live <arm>:7755 <arm>:7756 --depth "da3:models/depth/da3_large.safetensors#scale" \

@@ -28,6 +28,7 @@ Claude Code 같은 에이전트는 JSON 으로 묻고, 물체 목록과 충돌 �
   - 웨이포인트마다 손목 카메라 사진
 
   Claude Code 프로젝트 스킬(`.claude/skills/pam-sim`)이 이 순서를 안내합니다.
+- **관절 수준 구동.** `pam-arm drive` 는 에이전트가 직접 쓴 관절 동작 전체(관절 6 개, 키프레임 · 시간)를 한 번에 물리로 돌리고, 접촉 · 쥠 · 미끄러짐 · 놓음 · 물체 자세 · 한계 넘음 · 관절 고침을 보고합니다. 요청하면 손목 카메라 사진과 뷰어도.
 
 ## 빠른 시작
 
@@ -43,6 +44,9 @@ target/release/pam-arm scan arm/scenes/desk.txt --name desk
 # 책상에 뭐가 있고, 팔이 4 번 물체를 집을 수 있나?
 target/release/pam-arm objects data/memory/desk_model
 target/release/pam-arm plan pick arm/scenes/desk.txt 4 --shots data/shots
+
+# 관절 움직임을 직접 써서 물리로 돌리기(docs/agent-cli.md, Joint-level drive)
+target/release/pam-arm drive arm/scenes/pick.txt --run prog.json --view 8592
 
 # 실물 팔, 읽기만: 관절값(7755) · 손목 사진(7756) → 기억 · 뷰어
 target/release/pam-arm --live <팔>:7755 <팔>:7756 --depth "da3:models/depth/da3_large.safetensors#scale" \

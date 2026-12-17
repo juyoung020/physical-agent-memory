@@ -101,6 +101,11 @@ impl World {
         Ok(World { raw, nq: self.nq, nv: self.nv, nu: self.nu })
     }
 
+    /// C ABI 세계 포인터(이 감싸기에 없는 sim.h 함수를 부를 때, `crate::drive`)
+    pub fn ptr(&self) -> *mut std::ffi::c_void {
+        self.raw.cast()
+    }
+
     pub fn id(&self, kind: Kind, name: &str) -> Option<usize> {
         let n = CString::new(name).ok()?;
         let i = unsafe { pp_world_id(self.raw, kind as c_int, n.as_ptr()) };

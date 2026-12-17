@@ -284,9 +284,13 @@ impl Renderer {
 
     /// submit 과 같고, 물체 i 는 놓인 자리에서 objs[i] 변환(물리가 옮긴 만큼, [`crate::phys`])만큼 옮겨 그린다. None · 빈 목록 = 그대로
     pub fn submit_objs(&mut self, robot: &Robot, scene: &Scene, q: &[f64; 6], objs: &[Option<[f64; 12]>]) {
+        let (cam, intr) = (robot.camera(q), robot.intrinsics(self.w, self.h));
+        self.submit_from(robot, scene, q, objs, &cam, &intr);
+    }
+
+    /// submit_objs 와 같고, 카메라만 손목 대신 cam(MuJoCo 틀: x 오른쪽, y 위, z 뒤) · intr 로(밖에서 보는 고정 카메라, `crate::drive`)
+    pub fn submit_from(&mut self, robot: &Robot, scene: &Scene, q: &[f64; 6], objs: &[Option<[f64; 12]>], cam: &Pose, intr: &kin::Intr) {
         assert!(self.pending.len() < 2, "받지 않은 장이 둘");
-        let cam = robot.camera(q);
-        let intr = robot.intrinsics(self.w, self.h);
         let arm = robot.visual_meshes(q);
         self.ensure(scene, &arm);
         let (_, names, r) = self.gpu.as_mut().unwrap();

@@ -109,3 +109,65 @@ pam-arm view <scene.txt> [--pick <id> [--pick-at mm]] [--depth gt] [--port 8092]
 ```
 
 Maps the scene with the `--sim` sweep (model depth unless `--depth gt`), then with `--pick` plays the pick, all into one `ondevice` with its viewer on `http://127.0.0.1:8092/`. The memory folder (default `data/memory/view_<scene>`) works with `objects` and `plan pick` above. Details: [sim.md](sim.md#viewer-in-one-command).
+
+## Joint-level drive
+
+```
+pam-arm drive <scene.txt> --run <program.json> [--view 8592]      # one program (or a JSON array of commands), report, exit
+pam-arm drive <scene.txt> [--port N] [--view P | --stream <file|->] [--stream-speed x] [--out <dir>]   # session
+pam-arm drive-send <port> '<json>' | @<file> | -                  # send to a --port session, print the answers
+```
+
+A low-level tool for an agent that reasons for itself (Claude): no planner, no preset motions. The agent writes the joint values of all six joints (the gripper is joint 6), their timing and the order of keyframes, the whole sequence runs at once in physics, and the report gives back what happened in numbers. `plan pick` and `objects` are the high-level tools.
+
+- **Physics.** The C++/CUDA engine in `physics/` (`phys::Model`), one CPU thread per run: the arm is the MJCF position servos (forcerange 3.35 N·m), one command per 20 ms (50 Hz, 10 steps of 2 ms), the same as `plan pick`'s `physics.trajectory`. A 17 s program takes 0.25–0.7 s (25–45× real time). Objects that the arm cannot come near during the program are set aside (`parked`) and put back unchanged; one the arm or a moved object comes within 30 mm of is woken and the run starts again.
+- **Units.** Angles in degrees (`{"cmd":"config","units":"rad"}` switches), lengths in mm, times in s. Joints `pan lift elbow wflex wroll grip` (or the MJCF names); `info` gives the ranges (pan ±110°, gripper −10° closed to 100° open), torque limits, the home pose and every object (centre, long-axis angle, length / width / height, top, mass, distance and bearing from the base). The arm reaches behind itself folded back over the base (lift and elbow negative, wflex near −90°).
+
+### Program
+
+```json
+{"cmd": "run", "goal": {"target": 0, "lift_mm": 60, "place_mm": [190, -70]}, "level": 5,
+ "keys": [{"label": "pre",   "t": 1.5, "q": [-10.3, 2.0, -33.4, 95, 90, 60]},
+          {"label": "down",  "t": 3.0, "q": [-10.3, 6.9, -3.3, 77.1, 90, 60]},
+          {"label": "close", "t": 3.8, "q": {"grip": -10}}, ...]}
+```
+
+- `keys`: each with `t` (s from the start) or `dt` (s after the previous key), and `q` (6 values, `null` keeps the previous; or `{joint: value}`) or `dq` (added to the previous key), optional `v` (velocities for `hermite`). `interp`: `minjerk` (default, stops at each key), `spline`, `pchip`, `hermite`, `linear`. `retime: true` stretches time to keep within `vmax` / `amax` (default 172°/s, 1146°/s²).
+- `q50`: instead of keys, the raw 50 Hz command rows, with `labels: [{t, label}]` to split them into segments.
+- `from`: `reset` (default for `run`), `current` or a `mark` name. `commit: true` makes the end state the session state.
+- `goal` (all optional): `target` object id, `lift_mm`, `place_mm` `[x, y]`, `place_yaw_deg`, `place_tol_mm` (20). It sets what counts as a failure.
+- `until: {"contact": "object" | "desk" | "self" | "any" | <id>, "force_n": 0.3}`: stop at the first such contact (`stopped` in the report).
+- `variants: [{"name", "keys": {"<label>": {"q" | "dq" | "dq_key" | "t" | "dt": ...}}}]` or `sweep: {"kf", "joint", "set" | "add": [values]}`: the program with those changes, all run in parallel from the same start, one row each (`detail: i` adds variant i's full report). Nine 16 s variants take 0.6 s.
+
+### Report
+
+| Level | Field | What |
+|---|---|---|
+| 1 | `verdict` | `OK sim=10.40s wall=235ms held@3.42s lift=107mm placed 3.5mm from goal upright` or `FAIL t=… kf=<label>: <first failure>` |
+| 2 | `failures`, `events`, `stopped` | every failure; time line: `contact` (link and object or desk, kind `arm-object` · `arm-desk` · `self` · `object-object`, from–to, peak normal force, depth), `first_contact_target`, `grasp_established` (pad gap), `lifted_off`, `slip`, `set_down`, `release` (position, height), `drop`, `grip_lost_on_desk`, `target_at_rest`, `toppled`, `saturated` (a joint at its torque limit while lagging more than 3°) |
+| 3 | `keys` | per keyframe: commanded and reached joints, error, time to reach or why not (`blocked: <link> touching <thing>`, saturated, still moving), tip position and tilt, clearance to the desk and the nearest object, and with a target: tip in the object's frame (along long / short axis, above top), jaw gap, pad positions, gap minus object width; `speed` if a limit is exceeded |
+| 4 | `target`, `others_moved` | object start, highest lift and when, final position, yaw, tilt, upright, held at the end, grasp and release times, place error (xy and yaw); every other object that moved more than 1 mm |
+| 5 | `hint` | for the first failure with a direction (missed grasp, too low a lift, place error, desk hit): the tip move in mm and joint changes for it — least squares, keeping the tilt, single joints — and the Jacobian in mm per degree |
+| 6 | `trace` | `trace: {"from_s", "to_s", "rate_hz"}`: rows of time, joints, velocities, commands, torques, pad forces and target position |
+
+Failures: a joint commanded beyond its range, an arm link on the desk (over 1 N or 2 mm deep), on a non-target object (0.1 N) or on itself, pushing the target over 15 mm before grasping it, another object moved over 5 mm, the jaws closing on air or with one jaw only (with the miss in the object's frame), a drop, the goal lift or place not met, still holding at the end, the target toppled (over 30°).
+
+### Session commands
+
+One JSON object per line (an array runs in order and stops at the first error unless `continue_on_error`), one JSON answer per line: on stdin, or on `--port` with `drive-send`.
+
+- `info`, `state` (joints, velocities, torques and their fraction of the limit, tip pose, jaw gap and pads, held object, moved objects, every contact with force; `fk: true` adds link poses), `fk {q}` (tip and link poses without moving).
+- `move {q | dq, duration | speed, joint_duration, joint_delay, profile, hold_s}`, `traj` (a program from the current state), `grip {to: "open" | "close" | angle}`, `wait {s}`, `moveto {xyz_mm, approach?, dry?}` (IK on request; `dry` only returns the joints). Each runs in physics from the current state and returns the level-3 report.
+- `look {cam: "wrist" | "over" | "both", eye_mm, at_mm, fov_deg, depth}`: PNGs (RGB | depth) in `--out` with the pixel of every object in view; `replay {at_s | every_s, cam}` re-runs the last program and shoots at those times (`every_s` also writes a contact sheet); `sheet {images}`.
+- `reset`, `undo {n}`, `mark {name}`, `restore {name}`, `export {path, run: "last" | from: <mark>}` (50 Hz rad rows, the real arm's replay format; written only).
+
+### Viewer
+
+`--view <port>` starts `ondevice` with its viewer on `http://127.0.0.1:<port>/`, maps the scene with the `--sim` sweep (true depth, memory `data/memory/drive_<scene>`), then streams the wrist camera, joints and the held object of every committed move and of `replay {"stream": true}` at simulated speed (`--stream-speed`). With `--run` it streams the program and keeps the viewer up. `--stream <file|->` writes the same frames for an `ondevice` started by hand.
+
+### Verified runs
+
+Both programs are in `arm/drive/` (`pam-arm drive arm/scenes/pick.txt --run arm/drive/pick_place.json`, `pam-arm drive arm/scenes/center.txt --run arm/drive/behind.json --view 8592`).
+
+- `pick.txt`, crayon box (object 0) to `[190, -70]`: approach with the wrist rolled 90° so the jaws close across the 30 mm side, 9 keys, 10.4 s: `OK held@3.42s lift=107mm placed 3.5mm from goal upright`, nothing else moved (wall 235 ms). The second try had placed it 27 mm off; the level-5 hint (pan +7.6°, lift −6.1°, elbow +5.1°) put on the place keys fixed it.
+- `center.txt`, the triceratops behind the base (object 6, at −220, 0) to `[170, -20]` in front: rise, swing the pan to +100°, fold over the base with the wrist rolled −58° (jaws across the 42 mm side), grasp, unfold over the top, swing to −100°, put it down in front, 14 keys, 17.4 s: `OK held@7.20s lift=474mm placed 3.8mm from goal upright`, nothing else moved (wall 647 ms). On the way, the reports showed the fixed jaw landing on the toy (`blocked: gripper/fixed_jaw_pad touching o6`), creep slip in a shallow grasp, and a jaw grazing the mug at the place.

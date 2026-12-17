@@ -1,6 +1,6 @@
 ---
 name: pam-sim
-description: Plan and check SO-101 arm actions in simulation before the real arm — list objects from a scan memory or a sim scene, plan a pick with collision checks, look at wrist-camera shots, scan a scene and measure depth and map quality. Use whenever the task is to pick, reach, look at, or map objects on the desk with the arm, to test something "in sim first", or to judge depth or map quality.
+description: Plan and check SO-101 arm actions in simulation before the real arm — list objects from a scan memory or a sim scene, plan a pick with collision checks, write joint-level motion sequences yourself and run them in physics with a detailed report (pam-arm drive), look at wrist-camera shots, scan a scene and measure depth and map quality. Use whenever the task is to pick, reach, look at, or map objects on the desk with the arm, to test something "in sim first", or to judge depth or map quality.
 ---
 
 # Sim first, then the real arm
@@ -40,7 +40,25 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene arm/scenes/<scene>.txt]
 
 Only an `ok` plan with `physics.ok` is a candidate for the real arm; `physics.trajectory` is what it would play.
 
-## 3. Depth quality (when depth or maps look wrong)
+## 3. Drive the joints yourself (low level)
+
+When the high-level plan does not fit (an odd object, a place goal, a motion around the base), write the motion yourself and let physics judge it:
+
+```
+pam-arm drive arm/scenes/<scene>.txt --run prog.json [--view 8592]     # one program or a JSON array of commands
+pam-arm drive arm/scenes/<scene>.txt --port 8593 [--view 8592]         # session; then pam-arm drive-send 8593 '<json>'
+```
+
+- `{"cmd":"info"}` first: joint ranges, home pose, every object (centre, long-axis angle, size, top). Degrees, mm, s.
+- `{"cmd":"run","goal":{"target":id,"lift_mm":60,"place_mm":[x,y]},"level":5,"keys":[{"label":"pre","t":1.5,"q":[pan,lift,elbow,wflex,wroll,grip]},...]}`: the whole sequence in physics in well under a second. Gripper −10° = closed, up to 100° = open.
+- Read `verdict`, then `failures`/`events` (contacts with what and where, grasp, slip, release, drop), `keys` (per keyframe: reached or what blocked it, tip in the object's frame, jaw gap, pad positions), `target` (final pose, place error), `hint` (joint changes for the tip correction). Change the keys and run again; `variants` / `sweep` try several at once.
+- `fk {q}` and `moveto {xyz_mm, dry:true}` give joint values for a tip position; `state`, `look {cam:"both"}` show the current state and wrist / outside camera PNGs.
+- The jaws close in the plane of the wrist roll: roll the wrist so they close across the object's short side, and keep the fixed jaw pad outside the object (`pads_mm`, `blocked: gripper/fixed_jaw_pad touching ...`).
+- Behind the base: fold over (lift and elbow negative, wflex near −90°); `moveto` finds it from the `over` seed.
+
+Full reference: `docs/agent-cli.md` (Joint-level drive).
+
+## 4. Depth quality (when depth or maps look wrong)
 
 - `pam-arm depth-bench data/depthbench/desk data/depthbench/ring [--depth <provider>] [--every N] [--note text]` — model depth vs true depth on photoreal renders; pass = objects median ≤ 10 mm, all median ≤ 8 mm, all p90 ≤ 30 mm, coverage ≥ 95 %. Results append to `data/depthbench/leaderboard.jsonl`.
 - `pam-arm check` / `pam-arm quality <scene> <memory>` — objects found and map vs true surface.

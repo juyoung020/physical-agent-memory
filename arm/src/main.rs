@@ -17,6 +17,7 @@ mod bench;
 mod check;
 mod da3;
 mod depth;
+mod drive;
 mod eval;
 mod export;
 mod forget;
@@ -54,7 +55,8 @@ struct Args {
 
 fn usage() -> ! {
     eprintln!(
-        "pam-arm objects <기억 폴더 | 장면> [--floor-z m]
+        "pam-arm drive <장면> [--port N] [--stream <파일|->] [--run <프로그램>]   (관절 수준 시뮬, pam-arm drive --help)
+         pam-arm objects <기억 폴더 | 장면> [--floor-z m]
          pam-arm plan pick <기억 폴더 | 장면> <id> [--scene <장면>] [--shots <폴더>] [--at mm] [--floor-z m]
          pam-arm check <장면> <기억 폴더> [--floor-z m]
          pam-arm depth-bench <폴더>... [--depth <공급자>] [--every N] [--note 글]
@@ -188,8 +190,21 @@ fn frame(robot: &kin::Robot, grip: Option<&grip::Grip>, hold: &mut held::RealTra
 }
 
 fn main() {
-    // pam-arm check <장면> <기억 폴더> [--floor-z m]
     let v: Vec<String> = std::env::args().skip(1).collect();
+    // pam-arm drive <장면> … · pam-arm drive-send <port> …: 관절 수준 시뮬 세션(drive.rs)
+    if v.first().map(String::as_str) == Some("drive") {
+        let o = drive::parse(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|| {
+            eprintln!("{}", drive::HELP);
+            std::process::exit(2)
+        });
+        drive::run(&o).unwrap_or_else(|e| fail(&e));
+        return;
+    }
+    if v.first().map(String::as_str) == Some("drive-send") {
+        drive::send(&v).unwrap_or_else(|e| fail(&e));
+        return;
+    }
+    // pam-arm check <장면> <기억 폴더> [--floor-z m]
     if v.first().map(String::as_str) == Some("check") {
         let (Some(sc), Some(mem)) = (v.get(1), v.get(2)) else { usage() };
         let fz = v.iter().position(|x| x == "--floor-z").and_then(|i| v.get(i + 1)).and_then(|x| x.parse().ok()).unwrap_or(kin::DESK_Z);
