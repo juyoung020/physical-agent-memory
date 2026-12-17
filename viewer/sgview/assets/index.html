@@ -3360,8 +3360,8 @@ function drawLiquid(j) {
   const n = j.p.length / 3, s = (j.scale || 1) / 1000;
   if (!liquid.mesh || liquid.n !== n) {
     if (liquid.mesh) { scene.remove(liquid.mesh); liquid.mesh.geometry.dispose(); }
-    // 컵 메쉬(닫힌 면)에 가려도 보이게 깊이 검사 없이 맨 위에 그린다
-    liquid.mesh = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(j.r_mm / 1000, 1), new THREE.MeshBasicMaterial({ color:0x1fa8ff, transparent:true, opacity:0.9, depthTest:false }), n);
+    // 컵 메쉬(닫힌 면)에 가려도 보이게 깊이 검사 없이 맨 위에 그린다. 공을 조금 작게 그리고 빛을 받게 해 알갱이가 낱낱이 보인다
+    liquid.mesh = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.85 * j.r_mm / 1000, 2), new THREE.MeshLambertMaterial({ color:0x3aa0ff, emissive:0x08306e, transparent:true, opacity:0.95, depthTest:false, depthWrite:false }), n);
     liquid.mesh.frustumCulled = false; liquid.mesh.renderOrder = 20; liquid.n = n; scene.add(liquid.mesh);
   }
   const m = new THREE.Matrix4();

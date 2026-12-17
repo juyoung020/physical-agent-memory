@@ -189,7 +189,7 @@ One JSON object per line (an array runs in order and stops at the first error un
 
 ### Viewer
 
-`--view <port>` starts `ondevice` with its viewer on `http://127.0.0.1:<port>/`, maps the scene with the `--sim` sweep (model depth, memory `data/memory/drive_<scene>`), then streams the wrist camera, joints and the held object of every committed move and of `replay {"stream": true}` at simulated speed (`--stream-speed`). With water it also writes the particle positions to `liquid.json` in the memory folder at every streamed frame, and the viewer draws them as blue spheres. With `--run` it streams the program and keeps the viewer up. `--stream <file|->` writes the same frames for an `ondevice` started by hand.
+`--view <port>` starts `ondevice` with its viewer on `http://127.0.0.1:<port>/`, maps the scene with the `--sim` sweep (model depth, memory `data/memory/drive_<scene>`), then streams the wrist camera, joints and the held object of every committed move and of `replay {"stream": true}` at simulated speed (`--stream-speed`). With water it writes the particle positions to `liquid.json` in the memory folder before the sweep and at every streamed frame, and the viewer draws them as blue spheres in front of the meshes. With `--run` it streams the program and keeps the viewer up. `--stream <file|->` writes the same frames for an `ondevice` started by hand.
 
 ### Verified runs
 

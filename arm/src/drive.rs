@@ -1892,6 +1892,9 @@ struct View<'m> {
 fn write_liquid(path: &Path, t: f64, r: f64, st: &[f64]) {
     let p: Vec<i64> = st.chunks(6).flat_map(|c| [c[0], c[1], c[2]]).map(|x| (x * 10000.0).round() as i64).collect();
     let j = json!({"t": r2(t), "r_mm": r1(r * 1000.0), "scale": 0.1, "p": p});
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
     let tmp = path.with_extension("json.tmp");
     if std::fs::write(&tmp, j.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, path);
@@ -3326,13 +3329,14 @@ pub fn run(o: &Opt) -> Result<(), String> {
             let mem = PathBuf::from("data/memory").join(format!("drive_{stem}"));
             let (od, mut sink, log, log_path) = crate::view::viewer(port, &mem)?;
             eprintln!("drive: viewer http://127.0.0.1:{port}/ (memory {} · log {}), streaming the scene sweep …", mem.display(), log_path.display());
-            crate::view::pour(&o.scene, crate::depth::DEFAULT, &o.robot, &[], &mut sink, &log)?;
-            viewer = Some(od);
+            // 물은 훑기 전부터: 찬 컵이 처음부터 보이게
             if let Some(l) = &info.liq {
                 let f = mem.join("liquid.json");
                 write_liquid(&f, 0.0, l.r, &info.liq0);
                 liquid_file = Some(f);
             }
+            crate::view::pour(&o.scene, crate::depth::DEFAULT, &o.robot, &[], &mut sink, &log)?;
+            viewer = Some(od);
             Some(Writer::new("ondevice", Some(pipe_file(sink)), 4, true)?)
         }
         (None, Some(s)) => Some(Writer::new(s, crate::stdout_file(s), 4, true)?),
