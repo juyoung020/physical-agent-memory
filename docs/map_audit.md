@@ -255,7 +255,7 @@ Naming improves only through problem 7.
 ## Regression gate
 
 `arm/gate.sh` (bash; no Python). It runs `pam-arm scan` per scene, which renders the sweep and builds the exact-depth and model-depth memories with `ondevice`
-on ports 18492/18493. Then it reads `check.json` and `quality/quality.json` and prints one table.
+on ports 18492/18493. Then it reads `check.json` and `quality/quality.json`, prints one table and checks it against the pass rule below.
 It deletes the two streams of each scene after measuring (0.4–1 GB per scene; set `KEEP=1` to keep them).
 The memories stay as `data/memory/gate_<scene>_{gt,model}` and the table as `data/gate/<time>.tsv`.
 
@@ -266,7 +266,8 @@ ONDEVICE_MODELS=C:/ondevice/models BIN=<build>/release arm/gate.sh desk
 
 All four scenes take a few minutes. Run it with the GPU otherwise idle: with the GPU shared, segmentation skips frames (problem 6) and the object numbers move.
 
-**Pass rule** (compared with the baseline table above, per scene and depth):
+**Pass rule** (compared with the baseline table above, per scene and depth). The baseline numbers are in `arm/gate_baseline.tsv` (`BASE=` picks another file).
+`arm/gate.sh` prints one `REGRESSED` line per row that breaks a rule and one `FAIL` line per scan or depth without results, and then exits 1; with every row passing it exits 0:
 
 | check | requirement |
 |---|---|

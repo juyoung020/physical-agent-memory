@@ -6,12 +6,13 @@
 
 ## 언어
 - 코드는 Rust · C++ · CUDA 만. 파이프라인 · 도구 · 모델 내보내기 모두 이 언어로 쓰고, 저장소에 파이썬 파일을 두지 않는다.
-- 모델은 safetensors 를 C++/CUDA(또는 Rust)에서 직접 읽어 직접 짠 CUDA 커널로 돌린다(TensorRT · cuBLAS · ONNX Runtime 없이)(pam-infer: `infer/core` + 모델 폴더).
+- 모델은 safetensors 를 C++/CUDA(또는 Rust)에서 직접 읽어 직접 짠 CUDA 커널로 돌린다(TensorRT · cuBLAS · ONNX Runtime 없이)(pam-infer: `infer/core` + 모델 폴더 `infer/adapointr`, pam-gpu: `gpu/cuda`).
 - 수치 일치 확인에 참고 실행이 꼭 필요하면 저장소 밖에서 한 번 쓰고 지운다.
 
 ## 팔 · 카메라 · GPU
 - 7755(서보) · 7756(카메라)은 기본적으로 읽기만: `{"cmd":"state"}` 와 `frame`(`source::StateReader`).
-- 팔 움직임 · 서보 · 토크 명령은 `pam/src/arm.rs` 한 곳에서만 낸다(사용자 허락, 2026-11-24). 설정 `[execute] enabled = true` 와 서버 인자 `--arm-exec` 가 둘 다 있고, 뷰어 Confirm 카드의 계획 번호와 일치할 때만 실행한다. 기본은 꺼짐.
+- 7755 연결은 `arm/src/source.rs` 의 읽기 전용 연결 하나다(`{"cmd":"state"}` 만 보냄). `pam-arm plan pick` 은 관절 궤적을 JSON 으로 내기만 한다.
+- 팔 움직임 · 서보 · 토크 명령을 넣을 때는 한 모듈 한 곳에서만 낸다(사용자 허락, 2026-11-24). 설정과 서버 인자가 둘 다 켜져 있고, 뷰어 Confirm 카드의 계획 번호와 일치할 때만 실행한다. 기본은 꺼짐.
 - 실행 전 계획기 충돌 검사를 통과해야 하고, 실패하면 그 자리에서 멈춘 뒤 쉬는 자세로 가서 토크를 끈다.
 - 실물 팔을 움직이는 검증은 사용자 확인을 받은 뒤에.
 - GPU 는 다른 학습과 함께 쓴다. 돌리기 전에 `nvidia-smi` 를 보고, 추론은 작게(배치 8, 프로세스 메모리 풀 상한 `PAM_GPU_MEM_MB`). 프로세스는 자기 것만 PID 로 끈다.
@@ -38,5 +39,5 @@
 - 작업 단위(목표 하나가 끝까지 된 상태)마다 한 번: 코드 + 문서 + CHANGELOG 항목을 함께.
 - 커밋 메시지: 첫 줄 = 해낸 것(한국어), 본문 = 핵심 변경 · 수치. 작성자 `juyoung020 <151780134+juyoung020@users.noreply.github.com>`, 작성자 줄만(공동 작성자 줄 없음).
 - 공유 작업 트리에서 `git checkout -- <파일>` · `git stash` · `git reset` 처럼 다른 담당의 미커밋 변경을 지울 수 있는 명령은 쓰지 않는다. diff 를 만들 때는 따로 worktree(`git worktree add`)에서 한다.
-- 공유 파일(`pam/src/pipe.rs` · `pam/src/main.rs` · 워크스페이스 `Cargo.toml`)은 통합 담당만 커밋한다. 다른 담당은 diff 를 통합 담당에게 넘기고, 통합 담당이 병합 · 빌드 · `pam e2e` 확인 뒤 커밋한다.
+- 공유 파일(`arm/src/main.rs` · `pipeline/src/main.rs` · 워크스페이스 `Cargo.toml`)은 통합 담당만 커밋한다. 다른 담당은 diff 를 통합 담당에게 넘기고, 통합 담당이 병합 · 빌드 · `cargo test` · `arm/gate.sh` 확인 뒤 커밋한다.
 - 원격은 공개 GitHub `juyoung020/physical-agent-memory`(origin, 2026-12-11 공개 전환). 작업 단위마다 커밋한 뒤 `git pull --rebase` 하고 `git push`. 토큰 · 가중치 · data/ · models/ 는 올리지 않는다. 다른 에이전트 폴더의 변경은 커밋하지 않는다.

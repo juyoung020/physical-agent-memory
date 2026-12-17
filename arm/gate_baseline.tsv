@@ -1,0 +1,9 @@
+scene	depth	found	extra	xy_mm	z_mm	names_ok	acc_med_mm	comp_2cm	F_2cm
+desk	gt	7/10	0	30	24	4/7	2.0	0.986	0.991
+desk	model	6/10	0	36	29	3/6	2.4	0.983	0.973
+ring	gt	7/10	3	40	24	2/7	2.0	0.960	0.976
+ring	model	5/10	6	36	23	1/5	2.7	0.939	0.904
+mix1	gt	8/8	0	23	9	6/8	2.0	0.998	0.998
+mix1	model	8/8	5	35	18	7/8	2.4	0.988	0.942
+mix2	gt	1/7	3	38	141	0/1	2.0	0.944	0.971
+mix2	model	3/7	3	40	81	0/3	2.6	0.842	0.870

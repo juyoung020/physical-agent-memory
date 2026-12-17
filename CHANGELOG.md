@@ -155,6 +155,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Removed
 - Viewer: the reset and level buttons at the bottom right.
 - **Breaking:** ObjectSAM segmentation, the SigLIP2 viewer text encoder, Depth Anything V2 depth and the ONNX Runtime dependency; `--seg`, `--conf` and `pam depthcmp` are gone and `--ep` / `--threads` are ignored.
+- The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
 - An object split by the segmenter for a few frames is merged back into one, a neighbour standing next to an object is no longer swallowed by its completed shape, and short-lived pieces are dropped, so the pick scene shows its 5 objects instead of 7–8.
@@ -185,6 +186,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - After a restart, an object that was held at shutdown keeps its last place as a query candidate, and habitual places fade relative to the object's own last sighting, so a reloaded memory ranks the same as before.
 - Queries say when a name is not in memory (`name_known: false`) instead of offering look-alikes first.
 - The viewer hides the arm and the camera frustum until it has the arm pose, reconnects by itself, and no longer draws the mobile-robot placeholder.
+- `arm/gate.sh` checks every scene and depth against `arm/gate_baseline.tsv` with the pass rule of `docs/map_audit.md` and exits 1 on a failed scan or a regression.
+- `pp_check` exits 1 when a CPU array differs from MuJoCo, a GPU world differs from world 0 or the GPU qpos error is above 1e-5.
+- `cargo test -p pam-kin` builds in shells without `HOME` (Windows): the robot model is found at run time from `HOME` or `USERPROFILE`.
+- `CLAUDE.md` and `docs/api.md` name the current files, binaries and viewer endpoints.
 
 ### Security
 - The viewer answers only requests addressed to this machine (loopback, the bind address, its host and Tailscale names) and from its own page: other websites can no longer reset, rebuild or save the map, run searches, or read the memory, and DNS rebinding is refused.

@@ -748,7 +748,10 @@ mod tests {
     use super::*;
     #[test]
     fn project_backproject_round_trip() {
-        let r = load(Path::new(concat!(env!("HOME"), "/skillarm/models/so101/so101_task_robot.xml"))).unwrap();
+        // 홈 폴더는 실행할 때 찾는다(윈도우 셸에는 HOME 이 없을 수 있어 USERPROFILE 로)
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).expect("HOME or USERPROFILE");
+        let xml = Path::new(&home).join("skillarm/models/so101/so101_task_robot.xml");
+        let r = load(&xml).unwrap_or_else(|e| panic!("{}: {e}", xml.display()));
         let q = [0.1, -0.2, 0.3, 1.2, -0.4, 0.5];
         let cam = r.camera(&q);
         let intr = r.intrinsics(640, 480);

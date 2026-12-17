@@ -130,7 +130,7 @@ fn main() {
 ../target/physics/pp_bench <xml> [nstep] [nworld...]
 ```
 
-`pp_check` runs one scenario with MuJoCo C (`mj_step`), the CPU engine and the GPU engine and compares every array by its mjData name.
+`pp_check` runs one scenario with MuJoCo C (`mj_step`), the CPU engine and the GPU engine and compares every array by its mjData name. It prints PASS and exits 0 when every CPU array is bit-identical to MuJoCo, every GPU world matches world 0 and the GPU qpos error is at most 1e-5; otherwise it prints FAIL and exits 1.
 
 | scenario | model | steps | CPU FP64 | GPU FP32 (max qpos error) |
 |---|---|---|---|---|

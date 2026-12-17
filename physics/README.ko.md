@@ -40,6 +40,8 @@ cmake --build ../target/physics -j
 ../target/physics/pp_plan_bench 1 10 30
 ```
 
+`pp_check` 는 CPU 배열이 전부 MuJoCo 와 비트 단위로 같고, GPU 세계가 모두 0 번과 같고, GPU qpos 오차가 1e-5 이하이면 PASS 를 찍고 0 으로, 아니면 FAIL 을 찍고 1 로 끝난다.
+
 리눅스: MuJoCo 는 `~/skillarm/third_party/mujoco` (`libmujoco.so`).
 윈도우(MSVC 2022 + CUDA, `vcvars64.bat` 뒤): MuJoCo 공식 배포 `mujoco-4.0.1-windows-x86_64.zip` 을 `%USERPROFILE%\mujoco-4.0.1` 에 풀어 둔다(다른 곳이면 `-DMUJOCO_DIR=...`). `mujoco.dll` 은 실행 파일 옆으로 복사된다. 호스트 코드는 `/fp:precise` 로 빌드하고, CPU 경로는 윈도우에서도 MuJoCo 와 비트 단위로 같다(`pp_check` 7 시나리오). 윈도우는 `cmake -G Ninja -B ../target/physics -S .` 로 설정한다.
 

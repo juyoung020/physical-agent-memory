@@ -117,7 +117,10 @@ int main(int argc, char** argv) {
   FILE* csv = argc > 3 ? fopen(argv[3], "w") : nullptr;
   if (csv) fprintf(csv, "step,cpu_qpos_rel,cpu_qvel_rel,gpu_qpos_rel,gpu_qvel_rel\n");
   int every = 0, nstep = 0, ndump = 0;
-  double worst_cpu = 0, worst_gpu = 0;
+  double worst_cpu = 0, worst_gpu = 0, worst_gpu_qpos = 0;
+  // 판정: CPU 는 모든 배열이 MuJoCo 와 비트 동일, GPU(FP32)는 qpos 절대 오차 GPU_QPOS_TOL 이하 · 세계끼리 같음. 어긋나면 끝 코드 1
+  const double GPU_QPOS_TOL = 1e-5;
+  int cpu_bad = 0, worlds_bad = 0;
   // PP_VARY: 세계마다 ctrl 을 조금씩 다르게 (세계별 배치 검사용, 0 번 세계는 그대로)
   bool vary = getenv("PP_VARY") != nullptr;
   // PP_DUMP=파일: dump 마다 모든 세계의 모든 배열을 원본 바이트(double)로 덧붙인다
@@ -199,6 +202,8 @@ int main(int argc, char** argv) {
         if (ref.empty() && n == "efc_J") continue;
         Err a = cmp(cpu.get(n), ref, 1e-9), b = cmp(gpu.get(0, n), ref, 1e-9);
         if (n == "qpos" || n == "qvel") { worst_cpu = std::fmax(worst_cpu, a.rel); worst_gpu = std::fmax(worst_gpu, b.rel); }
+        if (n == "qpos") worst_gpu_qpos = std::fmax(worst_gpu_qpos, b.len ? INFINITY : b.abs);
+        if (a.len || a.abs) cpu_bad++;
         if (a.len || b.len || a.abs || b.abs)
           printf("  %-18s cpu %s abs %.2e rel %.2e | gpu %s abs %.2e rel %.2e\n", n.c_str(), a.len ? "길이" : "", a.abs,
                  a.rel, b.len ? "길이" : "", b.abs, b.rel);
@@ -207,17 +212,20 @@ int main(int argc, char** argv) {
       auto q0 = gpu.get(0, "qpos");
       if (!vary)
         for (int w = 1; w < nworld; w++)
-          if (gpu.get(w, "qpos") != q0) printf("  !! 세계 %d 가 0 번과 다름\n", w);
+          if (gpu.get(w, "qpos") != q0) { printf("  !! 세계 %d 가 0 번과 다름\n", w); worlds_bad++; }
       dump_raw();
     } else {
       fprintf(stderr, "명령 %s\n", c.c_str());
       return 1;
     }
   }
-  printf("최대 상대오차 qpos/qvel: cpu %.3e  gpu %.3e\n", worst_cpu, worst_gpu);
+  printf("최대 상대오차 qpos/qvel: cpu %.3e  gpu %.3e, gpu qpos 절대오차 %.3e\n", worst_cpu, worst_gpu, worst_gpu_qpos);
+  bool pass = ndump > 0 && cpu_bad == 0 && worlds_bad == 0 && worst_gpu_qpos <= GPU_QPOS_TOL;
+  printf("%s: dump %d, CPU 어긋난 배열 %d, 다른 세계 %d, GPU qpos %.3e (한도 %.0e)\n", pass ? "PASS" : "FAIL", ndump, cpu_bad, worlds_bad,
+         worst_gpu_qpos, GPU_QPOS_TOL);
   if (csv) fclose(csv);
   if (raw) fclose(raw);
   mj_deleteData(d);
   mj_deleteModel(m);
-  return 0;
+  return pass ? 0 : 1;
 }
