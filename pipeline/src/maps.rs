@@ -203,6 +203,10 @@ pub struct OV {
 /// 약한 물체: 이보다 적게 보였고 분할 점수가 이보다 낮으면 3 초 안 보일 때 지움
 pub const WEAK_OBS: u32 = 6;
 pub const WEAK_SCORE: f32 = 0.6;
+/// 이름 몫이 이 이상이면 확실한 이름(약한 물체여도 지우지 않음)
+pub const NAME_SURE: f32 = 0.5;
+/// 이보다 칸이 적은 물체는 아주 작은 조각(2 mm 칸 40 개 ≈ 1.6 cm²)
+pub const TINY_CELLS: usize = 40;
 pub const LOOK_COS: f32 = 0.88;
 /// 이름 없는 물체끼리 이름 표 대신 쓰는 사진 코사인: 이보다 낮으면 다른 물체(겹침 · 조각 규칙으로 합치지 않음)
 pub const SEM_COS: f32 = 0.75;
@@ -949,8 +953,14 @@ impl Memory {
         let ns = self.n_seg;
         // 몇 번 안 보였고 분할 점수도 낮은 물체(책상 모서리 · 뭉개진 조각: 이름을 붙여도 대개 틀림)도 같은 때 지움
         // 이름이 붙은 물체(사진으로 확실한 이름)는 지우지 않음: 몇 번만 본 진짜 물체(로봇 등)를 기억에서 잃지 않게
-        let weak = |o: &Obj| o.n_obs <= 2 || (o.n_obs < WEAK_OBS && o.score < WEAK_SCORE && crate::embed::name(o.id, o.name != "object").is_none());
-        let del: Vec<bool> = self.objs.iter().map(|o| o.carry.is_none() && weak(o) && now - o.last_seen > 3.0 && ns.saturating_sub(o.last_seg) >= 8).collect();
+        // 이름은 늘 붙으므로(가장 닮은 이름) 확실한 이름(몫 NAME_SURE 이상)만 지키고, 아주 작은 조각(굳은 칸 TINY_CELLS 미만)도 몇 번 안 보였으면 지움
+        let sure = |o: &Obj| crate::embed::name(o.id, &o.extent).is_some_and(|n| n.1 >= NAME_SURE);
+        let weak = |o: &Obj| {
+            o.n_obs <= 2 || (o.n_obs < WEAK_OBS && ((o.score < WEAK_SCORE && (!sure(o) || o.n_obs <= 3)) || o.cells.len() < TINY_CELLS))
+        };
+        // 시각이 거꾸로 감(스트림을 이어 붓는 pam-arm view: 훑기 뒤 집기 스트림이 0 초부터)도 지난 것으로
+        let old = |o: &Obj| now - o.last_seen > 3.0 || now < o.last_seen - 1.0;
+        let del: Vec<bool> = self.objs.iter().map(|o| o.carry.is_none() && weak(o) && old(o) && ns.saturating_sub(o.last_seg) >= 8).collect();
         if !del.contains(&true) {
             return 0;
         }
@@ -1788,6 +1798,8 @@ const SHAPE_STACK: f32 = 0.9;
 const HALO_OBS: u32 = 4;
 const HALO_TOGETHER: f32 = 0.8;
 const HALO_COVER: f32 = 0.7;
+/// 함께 잡힌 장면이 작은 쪽 관측의 이 몫 아래면 드물게 함께(분할이 한 물체를 두 마스크로 나눈 몇 장)
+const TOGETHER_RARE: f32 = 0.1;
 /// 몫을 셀 때 쓰는 점 수 상한(고르게 건너뜀)
 const SHAPE_SAMPLE: usize = 256;
 
@@ -1818,6 +1830,44 @@ fn shape_cover(a: &Obj, b: &Obj) -> Option<f32> {
     Some(shape_frac(s, pts.iter(), pts.len()))
 }
 
+/// 확인용(PAM_PAIRDBG): 사라지지 않은 물체 가운데 상자가 10 cm 안인 짝마다 병합 판단에 쓰는 값
+pub fn debug_pairs(m: &Memory) {
+    let objs: Vec<&Obj> = m.objs.iter().filter(|o| o.state != "gone").collect();
+    for (i, a) in objs.iter().enumerate() {
+        for b in &objs[i + 1..] {
+            let gap = (0..3).map(|k| ((a.pos[k] - b.pos[k]).abs() - 0.5 * (a.extent[k] + b.extent[k])).max(0.0)).fold(0.0, f64::max);
+            if gap > 0.1 {
+                continue;
+            }
+            let f = |x: Option<f32>| x.map_or("-".to_string(), |v| format!("{v:.2}"));
+            common::info!(
+                "pair #{}({} 회 칸 {}) #{}({} 회 칸 {}): 틈 {:.0} mm · 모양 a⊃b {} b⊃a {} · 함께 {} · 사진 {} · 색 {:.2} · 합친 상자 {:?}",
+                a.id, a.n_obs, a.support.len(), b.id, b.n_obs, b.support.len(), gap * 1000.0,
+                f(shape_cover(a, b)), f(shape_cover(b, a)), together_n(a, b), f(emb_cos(a, b)),
+                a.hist().iter().zip(b.hist()).map(|(x, y)| x * y).sum::<f32>(),
+                union_ext(a, b).map(|x| (x * 1000.0).round())
+            );
+        }
+    }
+}
+
+/// 두 물체가 한 장면에 함께 잡힌 적이 드묾: 작은 쪽 관측 수의 TOGETHER_RARE 아래(분할이 한 물체를 가끔 두 마스크로 나눈 것)
+fn rarely_together(small: &Obj, big: &Obj) -> bool {
+    (together_n(small, big) as f32) < TOGETHER_RARE * small.n_obs as f32
+}
+
+/// 늘 함께 보이고(SPLIT_TOGETHER 장 이상, 드물지 않게) 잰 상자 사이가 SHAPE_APART_GAP 넘게 떨어진 두 물체: 나란히 놓인 다른 물체
+/// (머그와 3 cm 옆 크레용 상자). 한 물체의 완성 부피가 이웃까지 덮어도(모델 깊이로 부푼 완성) 합치지 않는다. 한 물체를 면마다 나눈 조각
+/// (시리얼 상자 앞면 · 옆면)은 상자가 맞닿아 해당 없음. 색은 가르지 않는다(인쇄된 상자는 면마다 색이 다름)
+fn apart_by_gap(a: &Obj, b: &Obj) -> bool {
+    let (s, l) = if a.n_obs <= b.n_obs { (a, b) } else { (b, a) };
+    let gap = (0..3).map(|k| ((a.pos[k] - b.pos[k]).abs() - 0.5 * (a.extent[k] + b.extent[k])).max(0.0)).fold(0.0, f64::max);
+    together_n(a, b) >= SPLIT_TOGETHER && !rarely_together(s, l) && gap > SHAPE_APART_GAP
+}
+
+/// 함께 자주 보인 두 물체를 완성 부피로 합치지 않는 상자 틈(m)
+const SHAPE_APART_GAP: f64 = 0.015;
+
 /// 두 물체가 같은 것인가: 완성 모양으로 먼저 보고, 나머지는 칸 · 이름 · 사진 규칙([`same_thing_cells`]).
 /// - 작은 쪽 점이 큰 쪽 완성 부피에 SHAPE_IN 이상 들고 합친 상자가 책상 물체 하나(PIECE_MAX) 안이면 같은 물체(한 물체를 보는 방향마다
 ///   다른 조각으로 잡음). 한 장면에 따로 검출된 적 있는 짝은 SHAPE_STACK 이상 들 때만(라벨 띠에서 위 · 아래로 나뉜 상자).
@@ -1829,8 +1879,9 @@ fn same_thing(a: &Obj, b: &Obj, inter: usize, sup: f64) -> bool {
     if let Some(c) = shape_cover(big, small)
         && c >= SHAPE_IN
         && small.support.len() >= 3
-        && (c >= SHAPE_STACK || !seen_together(a, b))
+        && (c >= SHAPE_STACK || !seen_together(a, b) || rarely_together(small, big))
         && within(&union_ext(a, b), PIECE_MAX)
+        && !apart_by_gap(a, b)
     {
         common::info!("merge(shape): {}#{} 점 {:.0} % 가 {}#{} 완성 부피 안", small.name, small.id, c * 100.0, big.name, big.id);
         return true;
@@ -2151,7 +2202,7 @@ fn slid(a: &Obj, b: &Obj) -> bool {
     if a.state == "gone" || b.state == "gone" || !emb_cos(a, b).is_some_and(|c| c >= BOX_COS) {
         return false;
     }
-    if crate::embed::name(a.id, true).map(|n| n.0) != crate::embed::name(b.id, true).map(|n| n.0) {
+    if crate::embed::name(a.id, &a.extent).map(|n| n.0) != crate::embed::name(b.id, &b.extent).map(|n| n.0) {
         return false;
     }
     let thin = (0..3).min_by(|&i, &j| a.extent[i].max(b.extent[i]).total_cmp(&a.extent[j].max(b.extent[j]))).unwrap();

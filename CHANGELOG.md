@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- Object names take the measured size into account (`vocab/sizes.txt`), so a mug is no longer a bucket and a box front no longer a book or envelope; the name list gained general everyday names (mug, cereal box, figurine, …).
+- `pam-arm check` scores names against `arm/scenes/names.txt`.
 - `depth-bench`, `--sim` and `scan` report the object scale wobble between neighbouring frames (median, p95, maximum; `wobble` in the JSON).
 - Each remembered object gets a smooth closed surface built from its completed shape and its well-seen points (`objects/O<id>_mesh.ply`, `view.json` `mesh`); the viewer draws it by default with the photo colour where a camera saw it and a soft tint where none did, hides the object's smeared points ("Points under surfaces" brings them back) and moves a held object's surface with the gripper.
 - `pam-arm check` reports how well the measured points, the points plus completion and the mesh cover the true surface (accuracy, completeness, F@5mm) and the mesh's hidden-part distance.
@@ -152,6 +154,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **Breaking:** ObjectSAM segmentation, the SigLIP2 viewer text encoder, Depth Anything V2 depth and the ONNX Runtime dependency; `--seg`, `--conf` and `pam depthcmp` are gone and `--ep` / `--threads` are ignored.
 
 ### Fixed
+- An object split by the segmenter for a few frames is merged back into one, a neighbour standing next to an object is no longer swallowed by its completed shape, and short-lived pieces are dropped, so the pick scene shows its 5 objects instead of 7–8.
 - A mask that spills onto a neighbouring object no longer joins the two: its parts lying on another remembered object are cut, so the blue mug stays one object apart from the crayon box next to it.
 - Objects cut by the edge of the picture are no longer marked gone, so the Triceratops stays in the memory with model depth.
 - Two objects lying side by side and detected together in many frames (the blue mug and the pencil case) no longer merge through the two-masks rule when their colours differ.

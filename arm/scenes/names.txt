@@ -1,0 +1,17 @@
+# 이름 평가(pam-arm check): 시뮬 물체(GSO 폴더 이름) → 맞다고 보는 이름들(쉼표). 기억이 붙인 이름이 이 가운데 하나면 맞음(arm/gate.sh accept() 와 같은 뜻)
+Crayola_Crayons_Washable_24_crayons: box, crayon, crayon box, cardboard box, package, pencil
+Vans_Cereal_Honey_Nut_Crunch_11_oz_box: box, cereal box, cardboard box, package, cereal
+Great_Dinos_Triceratops_Toy: toy, dinosaur, figurine, toy dinosaur, animal toy
+Cole_Hardware_Mug_Classic_Blue: cup, mug, coffee mug
+Room_Essentials_Mug_White_Yellow: cup, mug, coffee mug
+Threshold_Bead_Cereal_Bowl_White: bowl
+Razer_Abyssus_Ambidextrous_Gaming_Mouse: mouse, computer mouse
+3M_Vinyl_Tape_Green_1_x_36_yd: tape, tape roll, duct tape
+Wishbone_Pencil_Case: pencil case, bag, pouch, case, wallet
+BABY_CAR: toy, toy car, car, model car
+Threshold_Porcelain_Teapot_White: teapot, kettle, pitcher, jug
+Calphalon_Kitchen_Essentials_12_Cast_Iron_Fry_Pan_Black: pan, frying pan, skillet, wok
+Black_Decker_Stainless_Steel_Toaster_4_Slice: toaster, appliance
+Squirt_Strain_Fruit_Basket: basket, fruit basket, toy
+Mens_Authentic_Original_Boat_Shoe_in_Navy_Leather_NHHQddDLQys: shoe, boat shoe, sneaker, boot
+Cole_Hardware_Flower_Pot_1025: pot, flower pot, planter, vase, plant

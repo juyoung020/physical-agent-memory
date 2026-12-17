@@ -147,6 +147,8 @@ fn flying(depth: &Depth, w: usize, h: usize, u: usize, v: usize, z: f64) -> bool
         .iter()
         .any(|&(x, y)| x < w && y < h && { let d = depth.at(y * w + x) as f64; d > 0.0 && (d - z).abs() > th })
 }
+/// 화면(view.json)에 내는 물체의 최소 관측 수
+const SHOW_OBS: u32 = 5;
 /// 메시에 쓰는 완성 점 수(objects/O<id>_shape.ply 와 같은 수)
 const MESH_SHAPE_N: usize = 4096;
 const FLY_PX: usize = 2;
@@ -525,7 +527,7 @@ mod models {
 
 /// 보이는 이름: 분할이 이름을 붙였으면(COCO 모델) 그 이름 그대로(None), 아니면 사진 벡터로 고른 실내 낱말
 fn shown_name(o: &maps::Obj) -> Option<(String, f32)> {
-    if o.name != "object" { None } else { embed::name(o.id, false) }
+    if o.name != "object" { None } else { embed::name(o.id, &o.extent) }
 }
 
 fn make_seg(path: &str) -> Box<dyn seg::Segmenter + Send> {
@@ -1341,6 +1343,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut names: Vec<String> = vec!["object".into()];
     if let Some(f) = &a.vocab {
         names.extend(embed::load_vocab(f));
+        embed::load_sizes(f);
         names.sort();
         names.dedup();
     }
@@ -1934,6 +1937,9 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
         prune_object_files(&a.out, &mem, true);
     }
     out::flush_writer();
+    if std::env::var("PAM_PAIRDBG").is_ok() {
+        maps::debug_pairs(&mem);
+    }
     if std::env::var("ONDEVICE_NAME_DEBUG").is_ok() {
         for o in mem.objs.iter().filter(|o| o.state != "gone") {
             embed::debug_name(o.id);
@@ -3191,8 +3197,9 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         if embed::structure(o.id) == Some("ceiling") {
             continue;
         }
-        // 두 번 이하로 본 물체는 기억에만 두고 화면에는 세 번째로 볼 때부터(한 번 스친 잘못된 검출이 이름표로 뜨지 않게: demo1205 재생의 tie · mouse 0.39–0.45 점 1 회)
-        if o.n_obs <= 2 {
+        // 몇 번 안 본 물체는 기억에만 두고 화면에는 SHOW_OBS 번째로 볼 때부터(한 번 스친 잘못된 검출 · 마스크가 갈려 잠깐 생긴 조각이 이름표로 뜨지 않게:
+        // DA3 재생 9 개에서 남는 물체 가운데 관측 3–4 번짜리가 넷, 짝지은 진짜 물체는 모두 14 번 넘게 봄). 사라진 물체는 그대로
+        if o.n_obs < SHOW_OBS && o.state != "gone" {
             continue;
         }
         // 이름 없는 분할 모델이 자른 벽 · 바닥 · 천장 면: 구조물 판정 표가 구조물로 본 물체(뷰어가 따로 끄고 켬)

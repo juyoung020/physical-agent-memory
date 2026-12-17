@@ -105,8 +105,84 @@ pub const STRUCT_MIN_P: f32 = 0.003;
 static VOCAB: std::sync::OnceLock<(Vec<String>, Vec<f32>)> = std::sync::OnceLock::new();
 /// 구조물 판정 표(`--structural`, 기본 vocab/structural.voc: floor wall ceiling baseboard object furniture window door)
 static STRUCT_VOCAB: std::sync::OnceLock<(Vec<String>, Vec<f32>)> = std::sync::OnceLock::new();
-/// 물체 번호 → 사진이 가장 닮은 이름과 그 몫
-static NAMES: std::sync::Mutex<Option<std::collections::HashMap<u32, (String, f32)>>> = std::sync::Mutex::new(None);
+/// 물체 번호 → 이름표 전체의 코사인(이름 고르기는 크기와 함께 [`name`] 에서)
+static NAMES: std::sync::Mutex<Option<std::collections::HashMap<u32, std::sync::Arc<Vec<f32>>>>> = std::sync::Mutex::new(None);
+/// 이름마다 흔한 크기(vocab/sizes.txt): 가장 긴 변 [lo, hi] m, 있으면 가장 얇은 변 위 끝 m
+static SIZES: std::sync::OnceLock<Vec<Option<Size>>> = std::sync::OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Size {
+    pub lo: f32,
+    pub hi: f32,
+    pub thin: Option<f32>,
+    /// 높이 / 가로(긴 변) 상한: 그릇 · 접시처럼 낮고 넓은 것
+    pub flat: Option<f32>,
+}
+
+/// 크기가 맞지 않는 이름의 코사인 감점: SIZE_W × ln(벗어난 배율). 물체 사진은 크기를 모른다(머그를 위에서 보면 양동이 · 그릇,
+/// 상자 앞면은 책 · 봉투 · 포스터): 잰 크기로 그런 이름을 밀어낸다. 수치는 docs/objects.md
+pub const SIZE_W: f32 = 0.2;
+/// 모델 깊이는 물체를 작게 잰다(가장자리가 뒤로 번져 잘림, 재생에서 진짜의 약 0.8): 아래 끝은 이만큼 넉넉히
+pub const SIZE_LO_SLACK: f32 = 1.25;
+/// 얇은 변 위 끝 여유(m)
+pub const THIN_PAD: f32 = 0.01;
+
+impl Size {
+    /// 잰 상자 크기(m, x · y · z)에 대한 감점(ln 배율, 맞으면 0)
+    pub fn penalty(&self, ext: &[f64; 3]) -> f32 {
+        let mut d = 0.0;
+        if let Some(f) = self.flat {
+            let r = ext[2] as f32 / (ext[0].max(ext[1]) as f32).max(1e-3);
+            if r > f {
+                d += (r / f).ln();
+            }
+        }
+        let mut e = ext.map(|x| x as f32);
+        e.sort_by(f32::total_cmp);
+        let (t, l) = (e[0].max(1e-3), e[2].max(1e-3));
+        if l < self.lo / SIZE_LO_SLACK {
+            d += (self.lo / SIZE_LO_SLACK / l).ln();
+        }
+        if l > self.hi {
+            d += (l / self.hi).ln();
+        }
+        if let Some(th) = self.thin {
+            if t > th + THIN_PAD {
+                d += (t / (th + THIN_PAD)).ln();
+            }
+        }
+        d
+    }
+}
+
+/// sizes.txt: `<이름> <긴 변 lo> <긴 변 hi> [<얇은 변 lo> <얇은 변 hi>] [h<높이/가로 상한]`(m), # 뒤는 주석. 이름표 차례로(없으면 None)
+pub fn parse_sizes(text: &str, names: &[String]) -> Vec<Option<Size>> {
+    let mut m = std::collections::HashMap::new();
+    for l in text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).filter(|l| !l.is_empty()) {
+        let mut w: Vec<&str> = l.split_whitespace().collect();
+        let flat = w.last().and_then(|x| x.strip_prefix("h<")).and_then(|x| x.parse::<f32>().ok());
+        if flat.is_some() {
+            w.pop();
+        }
+        let mut v = vec![];
+        while let Some(x) = w.last().and_then(|x| x.parse::<f32>().ok()) {
+            v.insert(0, x);
+            w.pop();
+        }
+        if v.len() >= 2 {
+            m.insert(w.join(" "), Size { lo: v[0], hi: v[1], thin: v.get(3).copied(), flat });
+        }
+    }
+    names.iter().map(|n| m.get(n).copied()).collect()
+}
+
+/// 이름표(`--vocab` 파일) 옆 sizes.txt 를 읽어 둔다(없으면 크기 없이 사진만으로)
+pub fn load_sizes(vocab: &str) {
+    let Some((names, _)) = VOCAB.get() else { return };
+    let p = std::path::Path::new(vocab).with_file_name("sizes.txt");
+    let s = std::fs::read_to_string(&p).map(|t| parse_sizes(&t, names)).unwrap_or_default();
+    let _ = SIZES.set(s);
+}
 /// 물체 번호 → 구조물 낱말(벽 · 바닥 · 천장 면이면)
 static STRUCTS: std::sync::Mutex<Option<std::collections::HashMap<u32, &'static str>>> = std::sync::Mutex::new(None);
 
@@ -153,10 +229,25 @@ pub fn structure(id: u32) -> Option<&'static str> {
     common::prof::lock(&STRUCTS, common::prof::W::LockEmbed).as_ref()?.get(&id).copied()
 }
 
-/// 사진 벡터(길이 1)가 가장 닮은 이름과 그 몫: 이름 전체에 대한 softmax(SCALE · 코사인). 1 등과 2 등의 코사인 차가 NAME_MARGIN 보다
-/// 작으면(두 이름 사이에서 갈팡질팡) 몫을 0 으로 돌려 이름을 붙이지 않게 한다
-fn look_name(names: &[String], vecs: &[f32], e: &[f32]) -> Option<(String, f32)> {
-    let l: Vec<f32> = vecs.chunks(DIM).map(|t| SCALE * t.iter().zip(e).map(|(a, b)| a * b).sum::<f32>()).collect();
+/// 이름마다 사진 코사인
+fn cosines(vecs: &[f32], e: &[f32]) -> Vec<f32> {
+    vecs.chunks(DIM).map(|t| t.iter().zip(e).map(|(a, b)| a * b).sum::<f32>()).collect()
+}
+
+/// 가장 닮은 이름과 그 몫: 코사인에서 크기 감점(SIZE_W × ln 배율, sizes 가 있고 ext 가 주어질 때)을 뺀 값으로 고르고, 몫은 이름 전체에 대한
+/// softmax(SCALE · 그 값). 1 등과 2 등의 차가 NAME_MARGIN 보다 작으면(두 이름 사이에서 갈팡질팡) 몫을 0 으로
+fn pick_name(names: &[String], cos: &[f32], sizes: &[Option<Size>], ext: Option<&[f64; 3]>) -> Option<(String, f32)> {
+    let l: Vec<f32> = cos
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let pen = match (ext, sizes.get(i).copied().flatten()) {
+                (Some(e), Some(s)) => SIZE_W * s.penalty(e),
+                _ => 0.0,
+            };
+            SCALE * (c - pen)
+        })
+        .collect();
     let (i, m) = l.iter().cloned().enumerate().max_by(|a, b| a.1.total_cmp(&b.1))?;
     let second = l.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, x)| *x).fold(f32::NEG_INFINITY, f32::max);
     let z: f32 = l.iter().map(|x| (x - m).exp()).sum();
@@ -164,9 +255,17 @@ fn look_name(names: &[String], vecs: &[f32], e: &[f32]) -> Option<(String, f32)>
     Some((names[i].clone(), share))
 }
 
-/// 그 물체의 사진으로 붙인 이름(가장 닮은 이름, 몫). `--vocab` 이 없거나 벡터 계산 전이면 None
-pub fn name(id: u32, _sure: bool) -> Option<(String, f32)> {
-    common::prof::lock(&NAMES, common::prof::W::LockEmbed).as_ref()?.get(&id).cloned() // 기준 없이 가장 닮은 이름을 늘 붙임(사용자 결정 26-11-15)
+/// 사진 벡터(길이 1)가 가장 닮은 이름과 그 몫(크기 없이)
+#[cfg_attr(not(test), allow(dead_code))]
+fn look_name(names: &[String], vecs: &[f32], e: &[f32]) -> Option<(String, f32)> {
+    pick_name(names, &cosines(vecs, e), &[], None)
+}
+
+/// 그 물체의 이름(가장 닮은 이름, 몫): 사진 코사인 − 잰 크기(ext, 세 변 m)에 맞지 않는 이름의 감점. `--vocab` 이 없거나 벡터 계산 전이면 None
+pub fn name(id: u32, ext: &[f64; 3]) -> Option<(String, f32)> {
+    let (names, _) = VOCAB.get()?;
+    let cos = common::prof::lock(&NAMES, common::prof::W::LockEmbed).as_ref()?.get(&id).cloned()?; // 기준 없이 가장 닮은 이름을 늘 붙임(사용자 결정 26-11-15)
+    pick_name(names, &cos, SIZES.get().map_or(&[], |v| v.as_slice()), Some(ext))
 }
 #[cfg_attr(not(any(feature = "onnx", feature = "dxrt")), allow(dead_code))]
 /// 벡터 하나를 그 물체에 더함(weight: 그 사진의 화소 수 — 크게 · 온전히 본 사진일수록 이름에 크게, 반쯤 본 작은 사진은 작게).
@@ -214,10 +313,9 @@ pub fn merge_ids(keep: u32, drop: u32) {
 
 /// 평균 방향이 바뀐 물체: 이름 · 구조물 판정을 다시 고르고, 병합이 가져갈 평균 · 바뀐 기록에 남김
 fn publish(id: u32, mean: &[f32]) {
-    if let Some((names, vecs)) = VOCAB.get() {
-        if let Some(n) = look_name(names, vecs, mean) {
-            common::prof::lock(&NAMES, common::prof::W::LockEmbed).get_or_insert_with(Default::default).insert(id, n);
-        }
+    if let Some((_, vecs)) = VOCAB.get() {
+        let c = std::sync::Arc::new(cosines(vecs, mean));
+        common::prof::lock(&NAMES, common::prof::W::LockEmbed).get_or_insert_with(Default::default).insert(id, c);
     }
     if let Some((names, vecs)) = STRUCT_VOCAB.get() {
         let mut g = common::prof::lock(&STRUCTS, common::prof::W::LockEmbed);
@@ -253,8 +351,7 @@ pub fn debug_name(id: u32) {
     normalize(&mut m);
     let mut l: Vec<(f32, &str)> = vecs.chunks(DIM).zip(names).map(|(t, nm)| (t.iter().zip(&m).map(|(a, b)| a * b).sum::<f32>(), nm.as_str())).collect();
     l.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let cur = NAMES.lock().unwrap().as_ref().and_then(|x| x.get(&id).cloned());
-    println!("namedbg O{id} n{n} cur {:?} top {}", cur, l.iter().take(10).map(|(c, nm)| format!("{nm}:{c:.4}")).collect::<Vec<_>>().join(" "));
+    println!("namedbg O{id} n{n} top {}", l.iter().take(10).map(|(c, nm)| format!("{nm}:{c:.4}")).collect::<Vec<_>>().join(" "));
 }
 static NCOUNT: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> = std::sync::Mutex::new(None);
 
@@ -866,6 +963,24 @@ mod tests {
         // 어느 이름도 닮지 않은 사진: 1 등과 2 등의 차가 NAME_MARGIN 아래라 몫 0(이름 안 붙음)
         e[1] = 0.0;
         assert_eq!(look_name(&names, &vecs, &e).unwrap().1, 0.0);
+    }
+
+    #[test]
+    fn size_pushes_out_names_that_do_not_fit() {
+        let names: Vec<String> = ["bucket", "cup", "bowl", "envelope", "box"].iter().map(|s| s.to_string()).collect();
+        let sizes = parse_sizes("# 주석\nbucket 0.2 0.5\ncup 0.05 0.18\nbowl 0.08 0.35 h<0.6\nenvelope 0.1 0.35 0 0.02\nbox 0.04 1\n", &names);
+        assert_eq!(sizes[3], Some(Size { lo: 0.1, hi: 0.35, thin: Some(0.02), flat: None }));
+        assert_eq!(sizes[2].unwrap().flat, Some(0.6));
+        // 머그(12 × 11 × 9 cm): 사진은 양동이 · 그릇 쪽이어도 크기로 컵
+        let mug = [0.12, 0.11, 0.09];
+        let cos = [0.12, 0.10, 0.115, 0.0, 0.0];
+        assert_eq!(pick_name(&names, &cos, &sizes, Some(&mug)).unwrap().0, "cup");
+        assert_eq!(pick_name(&names, &cos, &sizes, None).unwrap().0, "bucket");
+        // 두께 7 cm 상자 앞면: 봉투가 아니라 상자
+        let cos = [0.0, 0.0, 0.0, 0.095, 0.085];
+        assert_eq!(pick_name(&names, &cos, &sizes, Some(&[0.07, 0.17, 0.2])).unwrap().0, "box");
+        // 맞는 크기면 감점 없음
+        assert_eq!(sizes[1].unwrap().penalty(&[0.1, 0.08, 0.1]), 0.0);
     }
 
     #[test]

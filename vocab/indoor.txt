@@ -101,3 +101,29 @@ envelope
 folder
 ruler
 battery
+mug: a coffee mug with a handle; a ceramic mug
+teapot
+frying pan
+cooking pot
+toaster
+flower pot
+vase
+jar
+pencil case
+cereal box: a cardboard box of breakfast cereal
+toy car: a small plastic toy car
+figurine: a small plastic toy animal; a toy dinosaur
+stuffed animal
+game controller
+water bottle
+spoon
+knife
+cutting board
+sponge
+candle
+tray
+wallet
+glasses
+watch
+keys
+lunch box

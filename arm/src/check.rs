@@ -6,8 +6,21 @@ use std::path::Path;
 
 const MATCH_M: f64 = 0.08;
 
+/// 이름 평가 표(장면 파일 옆 names.txt: `<물체 이름>: 이름, 이름 …`). 없으면 빈 표
+fn name_table(scene: &Path) -> std::collections::HashMap<String, Vec<String>> {
+    let p = scene.parent().unwrap_or(Path::new(".")).join("names.txt");
+    std::fs::read_to_string(p)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_string(), v.split(',').map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty()).collect()))
+        .collect()
+}
+
 pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<serde_json::Value, String> {
     let sc = sim::load_scene(scene)?;
+    let names = name_table(scene);
     let vp = if mem.is_dir() { mem.join("view.json") } else { mem.to_path_buf() };
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&vp).map_err(|e| format!("{}: {e}", vp.display()))?).map_err(|e| e.to_string())?;
     let objs: Vec<(u64, String, [f64; 3], [f64; 3], serde_json::Value)> = v["objects"]
@@ -44,6 +57,8 @@ pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<serde_json::Value, 
     // 가려진 부분 CD(짝지은 물체): 관측 점만 · 완성 모양
     let (mut h_obs, mut h_shape, mut n_shape, mut ms) = (vec![], vec![], 0usize, vec![]);
     let mut h_mesh = vec![];
+    // 이름: 짝지은 물체 가운데 표에 있는 것 · 맞은 것
+    let (mut n_named, mut n_right) = (0usize, 0usize);
     // 겉면(관측 점 · 관측 + 완성 점 · 메시): [acc, comp, f5] 합과 수
     let mut sf = [[0f64; 3]; 3];
     let mut nsf = [0usize; 3];
@@ -56,7 +71,12 @@ pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<serde_json::Value, 
                 let exy = ((t.center[0] - o.2[0]).powi(2) + (t.center[1] - o.2[1]).powi(2)).sqrt();
                 let ez = o.2[2] - t.center[2];
                 (sxy, sz, n) = (sxy + exy, sz + ez.abs(), n + 1);
-                let mut r = serde_json::json!({"truth": t.name, "id": o.0, "name": o.1, "xy_err_mm": exy * 1000.0, "z_err_mm": ez * 1000.0,
+                let right = names.get(&t.name).map(|ok| ok.contains(&o.1.to_lowercase()));
+                if let Some(r) = right {
+                    n_named += 1;
+                    n_right += r as usize;
+                }
+                let mut r = serde_json::json!({"truth": t.name, "id": o.0, "name": o.1, "name_ok": right, "xy_err_mm": exy * 1000.0, "z_err_mm": ez * 1000.0,
                     "extent_truth_mm": t.extent.map(|x| (x * 1000.0).round()), "extent_mem_mm": o.3.map(|x| (x * 1000.0).round())});
                 if let Some(s) = crate::shapecheck::eval(t, &mem_dir, &o.4, floor_z) {
                     if let Some(x) = s["hid_obs_mm"].as_f64() {
@@ -116,7 +136,7 @@ pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<serde_json::Value, 
         .collect();
     let extra: Vec<serde_json::Value> = objs.iter().zip(&oj).filter(|(_, m)| !**m).map(|(o, _)| serde_json::json!({"id": o.0, "name": o.1, "pos": o.2})).collect();
     Ok(serde_json::json!({
-        "found": n, "truth": sc.objs.len(), "extra": extra.len(),
+        "found": n, "truth": sc.objs.len(), "extra": extra.len(), "names_right": n_right, "names_judged": n_named,
         "mean_xy_err_mm": if n > 0 { sxy / n as f64 * 1000.0 } else { 0.0 },
         "mean_abs_z_err_mm": if n > 0 { sz / n as f64 * 1000.0 } else { 0.0 },
         "hidden_cd_obs_mm": mean(&h_obs), "hidden_cd_shape_mm": mean(&h_shape), "hidden_cd_mesh_mm": mean(&h_mesh), "shaped": n_shape,
@@ -129,8 +149,8 @@ pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<serde_json::Value, 
 
 /// 사람이 읽는 표
 pub fn print(j: &serde_json::Value) {
-    println!("찾음 {}/{} · 남는 물체 {} · 가로 오차 평균 {:.0} mm · 높이 오차 평균 {:.0} mm",
-        j["found"], j["truth"], j["extra"], j["mean_xy_err_mm"].as_f64().unwrap_or(0.0), j["mean_abs_z_err_mm"].as_f64().unwrap_or(0.0));
+    println!("찾음 {}/{} · 남는 물체 {} · 가로 오차 평균 {:.0} mm · 높이 오차 평균 {:.0} mm · 이름 맞음 {}/{}",
+        j["found"], j["truth"], j["extra"], j["mean_xy_err_mm"].as_f64().unwrap_or(0.0), j["mean_abs_z_err_mm"].as_f64().unwrap_or(0.0), j["names_right"], j["names_judged"]);
     let f1 = |v: &serde_json::Value| v.as_f64().map_or("-".into(), |x| format!("{x:.1}"));
     println!("가려진 부분 CD: 관측 점만 {} mm · 완성 모양 {} mm(모양 있는 물체 {}) · 완성 시간 중앙 {} ms(최대 {})",
         f1(&j["hidden_cd_obs_mm"]), f1(&j["hidden_cd_shape_mm"]), j["shaped"], f1(&j["shape_ms_median"]), f1(&j["shape_ms_max"]));
@@ -142,7 +162,8 @@ pub fn print(j: &serde_json::Value) {
         match r["id"].as_u64() {
             Some(id) => {
                 let sp = |k: &str| { let v = &r["shape"][k]; if v.is_object() { format!("{}/{}", f1(&v["acc"]), f1(&v["comp"])) } else { "-".into() } };
-                println!("  {:42} → #{id:<3} {:12} 가로 {:4.0} mm  높이 {:+5.0} mm  크기 {} / 진짜 {}  가려진 CD {} → {} mm  겉면 {} · {} · 메시 {}",
+                let ok = match r["name_ok"].as_bool() { Some(true) => "✓", Some(false) => "✗", None => " " };
+                println!("  {:42} → #{id:<3} {ok}{:12} 가로 {:4.0} mm  높이 {:+5.0} mm  크기 {} / 진짜 {}  가려진 CD {} → {} mm  겉면 {} · {} · 메시 {}",
                     r["truth"].as_str().unwrap(), r["name"].as_str().unwrap(), r["xy_err_mm"].as_f64().unwrap(), r["z_err_mm"].as_f64().unwrap(),
                     r["extent_mem_mm"], r["extent_truth_mm"], f1(&r["shape"]["hid_obs_mm"]), f1(&r["shape"]["hid_shape_mm"]), sp("surf_obs"), sp("surf_both"), sp("surf_mesh"))
             }
