@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `depth-bench`, `--sim` and `scan` report the object scale wobble between neighbouring frames (median, p95, maximum; `wobble` in the JSON).
 - Each remembered object gets a smooth closed surface built from its completed shape and its well-seen points (`objects/O<id>_mesh.ply`, `view.json` `mesh`); the viewer draws it by default with the photo colour where a camera saw it and a soft tint where none did, hides the object's smeared points ("Points under surfaces" brings them back) and moves a held object's surface with the gripper.
 - `pam-arm check` reports how well the measured points, the points plus completion and the mesh cover the true surface (accuracy, completeness, F@5mm) and the mesh's hidden-part distance.
 - Depth Anything 3 any-view (ViT-L, `DA3-LARGE-1.1`) on hand-written CUDA kernels (`gpu/cuda/da3.cu`): the depth of each wrist photo comes from it, up to 7 earlier photos and their FK camera poses (`--depth da3:<safetensors>`), then desk-plane clamp and snap and removal of edge-smeared and low-confidence pixels.
@@ -94,6 +95,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- `da3` depth no longer leaves the far desk floating: the desk grows from the snapped plane into smoothly joined pixels, frames where the desk-plane fit fails get a fallback fit with a per-distance factor, and the confidence cut loosens with distance. `pick.txt` scan: F-score 2 cm 77 → 91 %, true surface covered 65 → 84 %, extra objects 2 → 1; `desk.txt` extra objects 2 → 1, `mix2.txt` F-score 91 → 99 %; the depth benchmark is unchanged (objects 4 / 15 mm).
 - `pam-arm objects` and `plan pick` size each object from its mesh when it has one (`shape_from`), so the side the camera never saw counts as part of it.
 - **호환 변경:** the default depth is `da3:models/depth/da3_large.safetensors#scale` (Depth Anything 3 with FK poses) instead of `moge:models/depth/moge2_b.onnx#affine+mvs`. Depth benchmark over all four scenes: objects median 7 → 4 mm, p90 49 → 15 mm, all p90 27 → 10 mm, coverage 100 → 96.7 %; map points off the desk area in `pick.txt` 26 → 0 %. About 130 ms of GPU time per frame instead of about 19 ms. The weights are not in the repository: put `DA3-LARGE-1.1` `model.safetensors` at `models/depth/da3_large.safetensors`.
 - **호환 변경:** `pam-arm --sim` sends model depth (`moge:models/depth/moge2_b.onnx#affine+mvs`) by default instead of none; `--depth gt` sends the true depth.

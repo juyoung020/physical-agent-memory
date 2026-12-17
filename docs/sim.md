@@ -110,11 +110,15 @@ The arm's camera poses are exact (FK), and DA3 takes camera poses as input, so e
 
 1. Every wrist photo is recorded on the GPU (a ring of 48 photos), also frames that need no depth.
 2. For the current photo, earlier photos are picked going back in time, each at least 2 cm or 6° from the last one picked, up to 8 photos in all.
-3. DA3 runs on these photos with their poses and returns the current photo's depth. Its scale is arbitrary; `#scale` fits it to the desk plane as above.
-4. Clean-up after the fit: depth more than 1 % beyond the desk plane is clamped to it; depth within 2.5 % of the plane is set onto it; pixels whose 3 × 3 neighbourhood (at 504 × 378) spans a depth ratio above 1.03 are removed (points smeared across an object edge); pixels whose confidence logit is more than 3 below the median of the frame's desk pixels are removed (the void beyond the desk, sky).
+3. DA3 runs on these photos with their poses and returns the current photo's depth. Its scale is arbitrary; `#scale` fits it to the desk plane as above. When that fit finds no dense ratio window (little desk in view, far away, so DA3's ratios spread), a fallback fit takes the more confident half of the pixels (leaving out the void and sky), the lowest ratio window of ±6 % holding 8 % of them, and then a per-distance correction: in 6 bins of plane depth the lowest dense ratio, joined into a piecewise-linear factor between 1 and 1.15.
+4. Clean-up after the fit:
+   - Depth more than 1 % beyond the desk plane is clamped to it; depth within 2.5 % of the plane is set onto it.
+   - Desk growing: DA3 puts the far desk a few per cent too close, so it floats 1–3 cm above the true desk. From the pixels set onto the plane, the desk grows into 4-neighbours whose depth / plane ratio differs by less than 0.3 % from the pixel it grows from (ratio 0.85–1.15), and those pixels are set onto the plane too. A floating desk joins the snapped desk smoothly; objects are cut off at their edges. Within 0.45 m the desk grows only into pixels within 2 % of a desk ratio measured per 40-pixel tile (the lowest dense ratio of the tile, median of 3 × 3 tiles), so it does not climb the sides of nearby objects.
+   - Pixels whose 3 × 3 neighbourhood (at 504 × 378) spans a depth ratio above 1.03 are removed (points smeared across an object edge).
+   - Pixels whose confidence logit is more than 3 + 8 × (metres beyond the median depth of the desk pixels) below the median logit of the frame's desk pixels are removed (the void beyond the desk, sky). DA3's confidence drops with distance on the far desk too, hence the distance term.
 5. `+mvf` (multi-view filter): each pixel is projected into 6 earlier depth maps (every 2nd frame) and kept only when at least 2 of them agree within 2 %; pixels on the desk plane are always kept. The map gets more precise and less complete.
 
-One frame takes about 130 ms on the desktop GPU (DA3 over 8 photos); `depth-bench` measures 238 ms per frame including reading the photos and the evaluation.
+One frame takes about 130 ms on the desktop GPU (DA3 over 8 photos) and about 20 ms on the CPU for the clean-up; `depth-bench` measures 263 ms per frame including reading the photos and the evaluation.
 
 ### Multi-view correction (`+mvs`)
 
@@ -140,7 +144,7 @@ pam-arm depth-bench data/depthbench/desk data/depthbench/ring [--depth <provider
 
 1. `sim-export` writes the scene's sweep for a photoreal renderer: `scene.json` (intrinsics, desk, object meshes and placements, arm meshes and poses per frame), `poses.txt` (camera per frame) and `d_<k>.u16` (true depth, optical-axis mm, from the same geometry).
 2. The Blender script (kept with the data in `data/sim/blender/`) renders `f_<k>.png` with Cycles: a textured desk, HDRI lighting, the AgX view transform and an exposure picked per frame from a quick preview, so the photos look like a camera's and match the true depth pixel for pixel.
-3. `depth-bench` runs a depth provider over every frame in sweep order (frames skipped with `--every` still feed the multi-view history), compares with the true depth at 0.12–1.2 m, splits desk and object pixels by true height, prints per scene and overall, and appends one line to `data/depthbench/leaderboard.jsonl`.
+3. `depth-bench` runs a depth provider over every frame in sweep order (frames skipped with `--every` still feed the multi-view history), compares with the true depth at 0.12–1.2 m, splits desk and object pixels by true height, prints per scene and overall, and appends one line to `data/depthbench/leaderboard.jsonl`. It also prints the scale wobble between neighbouring frames: per frame the median of model / true depth over object pixels (frames with at least 2000), then |s_k / s_k−1 − 1| within each scene (median, 95th percentile, maximum). `--sim` and `scan` write the same into `depth_eval.json` (`wobble`).
 
 Pass, aimed at nearby objects:
 
@@ -164,13 +168,14 @@ Single-frame models on `desk` (every 6th frame):
 
 The default (`da3:…#scale`), all four scenes, every frame:
 
-| Provider | Objects median | Objects p90 | All median | All p90 | Coverage | ms / frame | Pass |
-|---|---|---|---|---|---|---|---|
-| `da3:…#scale` (default) | 4 mm | 15 mm | 0 mm | 10 mm | 96.7 % | 238 | yes |
-| `da3:…#scale+mvf` | 3 mm | 10 mm | 0 mm | 6 mm | 73.7 % | 233 | no (coverage) |
-| `da3:…#affine` | 7 mm | 19 mm | 0 mm | 13 mm | 96.8 % | 241 | yes |
-| `da3:…#scale+mvs` | 5 mm | 30 mm | 0 mm | 16 mm | 96.9 % | 255 | yes |
-| `moge:…#affine+mvs` | 7 mm | 49 mm | 1 mm | 27 mm | 100 % | 92 | yes |
+| Provider | Objects median | Objects p90 | All median | All p90 | Coverage | Scale wobble median / p95 / max | ms / frame | Pass |
+|---|---|---|---|---|---|---|---|---|
+| `da3:…#scale` (default) | 4 mm | 15 mm | 0 mm | 10 mm | 96.7 % | 0.6 / 3.4 / 20.3 % | 263 | yes |
+| `moge:…#affine+mvs` | 7 mm | 49 mm | 1 mm | 27 mm | 100 % | 0.7 / 11.3 / 57.0 % | 92 | yes |
+
+The desk growing, fallback fit and distance term leave these numbers as they were (no frame of these scenes fails the desk-plane fit). Other `da3` variants: `#scale+mvf` objects 3 / 10 mm at 73.7 % coverage (fails), `#affine` 7 / 19 mm, `#scale+mvs` 5 / 30 mm.
+
+The same benchmark on frames rendered by `pam-arm --sim --sim-save` (`pick.txt` + `desk.txt`, 695 frames, flat-shaded): default objects 8 / 23 mm, all p90 12 mm, wobble 1.0 / 6.1 / 81.8 %; MoGe-2 `#affine+mvs` 5 / 54 mm, all p90 33 mm, wobble 0.6 / 25.1 / 183.1 %.
 
 Objects median per scene with the default: `desk` 3 mm, `ring` 6 mm, `mix1` 5 mm, `mix2` 4 mm.
 
@@ -300,21 +305,21 @@ The viewer reads `quality/` and shows a card at the lower left with depth error,
 
 Results (`pam-arm scan`, 2 mm cells):
 
-| Scene · depth | Objects found | Extra | F-score 2 cm | True surface covered (2 cm) | Off the desk area | Hidden-part CD, completed |
-|---|---|---|---|---|---|---|
-| `pick.txt` · true | 5 / 5 | 0 | 94 % | 88 % | 0 % | 7.7 mm |
-| `pick.txt` · `da3` (default) | 5 / 5 | 2 | 77 % | 65 % | 0 % | 10.2 mm |
-| `pick.txt` · `da3 +mvf` | 4 / 5 | 2 | 76 % | 61 % | 0 % | 13.9 mm |
-| `pick.txt` · `moge +mvs` | 5 / 5 | 0 | 82 % | 78 % | 26 % | 11.0 mm |
-| `desk.txt` · true | 10 / 10 | 0 | 98 % | 96 % | 0 % | 8.5 mm |
-| `desk.txt` · `da3` (default) | 10 / 10 | 2 | 95 % | 94 % | 1 % | 12.1 mm |
-| `desk.txt` · `da3 +mvf` | 10 / 10 | 0 | 93 % | 91 % | 0 % | 11.1 mm |
-| `desk.txt` · `moge +mvs` | 10 / 10 | 2 | 90 % | 93 % | 14 % | 15.2 mm |
-| `mix1.txt` · true | 8 / 8 | 0 | 100 % | 100 % | 0 % | 9.6 mm |
-| `mix1.txt` · `da3` (default) | 8 / 8 | 0 | 99 % | 98 % | 0 % | 15.1 mm |
-| `mix1.txt` · `da3 +mvf` | 8 / 8 | 1 | 97 % | 95 % | 0 % | 16.0 mm |
-| `mix1.txt` · `moge +mvs` | 8 / 8 | 1 | 98 % | 99 % | 0 % | 21.2 mm |
+| Scene · depth | Objects found | Extra | F-score 2 cm | True surface covered (2 cm) | Off the desk area | Hidden-part CD, completed | Scale wobble p95 |
+|---|---|---|---|---|---|---|---|
+| `pick.txt` · true | 5 / 5 | 0 | 94 % | 88 % | 0 % | 7.7 mm | – |
+| `pick.txt` · `da3` (default) | 5 / 5 | 1 | 91 % | 84 % | 0 % | 10.5 mm | 9.7 % |
+| `pick.txt` · `moge +mvs` | 5 / 5 | 0 | 82 % | 78 % | 26 % | 10.8 mm | 35.5 % |
+| `desk.txt` · true | 10 / 10 | 0 | 98 % | 96 % | 0 % | 8.5 mm | – |
+| `desk.txt` · `da3` (default) | 10 / 10 | 1 | 96 % | 96 % | 1 % | 12.6 mm | 5.7 % |
+| `desk.txt` · `moge +mvs` | 10 / 10 | 2 | 90 % | 93 % | 14 % | 15.2 mm | – |
+| `mix1.txt` · true | 8 / 8 | 0 | 100 % | 100 % | 0 % | 9.6 mm | – |
+| `mix1.txt` · `da3` (default) | 8 / 8 | 0 | 99 % | 99 % | 0 % | 14.8 mm | 9.1 % |
+| `mix1.txt` · `moge +mvs` | 8 / 8 | 1 | 98 % | 99 % | 0 % | 21.2 mm | – |
+| `mix2.txt` · true | 7 / 7 | 0 | 100 % | 100 % | 0 % | 18.0 mm | – |
+| `mix2.txt` · `da3` (default) | 7 / 7 | 3 | 99 % | 99 % | 0 % | 19.9 mm | 3.6 % |
+| `mix2.txt` · `moge +mvs` | 7 / 7 | 5 | 94 % | 97 % | 0 % | 18.1 mm | 7.5 % |
 
-`da3 +mvf` here is the multi-view filter without the confidence clean-up. With `da3`, `pick.txt` misses more of the far desk than with MoGe: points there sit 1–3 cm above the desk.
+In `pick.txt` the crayon box stands next to the mug; with small changes in depth the mug's completed shape can take in the box (`merge(shape)` in the log) and the box counts as not found.
 
 The bowl in `ring.txt` at (0.44, −0.62) is outside the arm's reach and never in view.

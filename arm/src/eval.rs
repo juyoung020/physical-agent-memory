@@ -64,6 +64,27 @@ pub struct DepthEval {
     pub aligned: Acc,
     pub ratios: Vec<f64>,
     pub frames: u64,
+    /// 장마다 물체 배율(모델/정답 중앙값, 물체 화소 2000 개 이상일 때)
+    pub obj_scale: Vec<Option<f64>>,
+}
+
+/// 물체 배율을 재는 최소 물체 화소 수
+const WOB_PX: usize = 2000;
+
+/// 장 사이 물체 배율 흔들림 |s_k / s_(k−1) − 1|(이웃 두 장 모두 잰 때만)
+pub fn wobble(s: &[Option<f64>]) -> Vec<f64> {
+    s.windows(2).filter_map(|w| Some((w[1]? / w[0]? - 1.0).abs())).collect()
+}
+
+/// 흔들림 목록 → {중앙 · p95 · 최대(%), 수}
+pub fn wobble_json(w: &[f64]) -> serde_json::Value {
+    if w.is_empty() {
+        return serde_json::json!(null);
+    }
+    let mut a = w.to_vec();
+    a.sort_by(|x, y| x.partial_cmp(y).unwrap());
+    let q = |f: f64| a[((a.len() - 1) as f64 * f) as usize] * 100.0;
+    serde_json::json!({"median_pct": q(0.5), "p95_pct": q(0.95), "max_pct": q(1.0), "pairs": a.len()})
 }
 
 impl DepthEval {
@@ -71,6 +92,7 @@ impl DepthEval {
         self.frames += 1;
         let mut idx = vec![];
         let mut ratio = vec![];
+        let mut objr = vec![];
         for v in 0..h {
             for u in 0..w {
                 let i = v * w + u;
@@ -91,11 +113,18 @@ impl DepthEval {
                     self.desk.add(p, g);
                 } else {
                     self.obj.add(p, g);
+                    objr.push(p / g);
                 }
                 idx.push(i);
                 ratio.push(g / p);
             }
         }
+        self.obj_scale.push(if objr.len() >= WOB_PX {
+            let k = objr.len() / 2;
+            Some(*objr.select_nth_unstable_by(k, |a, b| a.total_cmp(b)).1)
+        } else {
+            None
+        });
         if ratio.is_empty() {
             return;
         }
@@ -120,6 +149,22 @@ impl DepthEval {
             "objects": self.obj.json(),
             "scale_aligned_all": self.aligned.json(),
             "scale_gt_over_pred": {"p10": q(0.1), "median": q(0.5), "p90": q(0.9)},
+            "wobble": wobble_json(&wobble(&self.obj_scale)),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wobble_skips_unmeasured_frames() {
+        let w = wobble(&[Some(1.0), Some(1.1), None, Some(1.0), Some(0.9)]);
+        assert_eq!(w.len(), 2);
+        assert!((w[0] - 0.1).abs() < 1e-9 && (w[1] - 0.1).abs() < 1e-9);
+        let j = wobble_json(&w);
+        assert_eq!(j["pairs"], 2);
+        assert!(wobble_json(&[]).is_null());
     }
 }

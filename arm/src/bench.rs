@@ -55,6 +55,7 @@ pub fn run(o: &Opt) -> Result<serde_json::Value, String> {
     let t0 = std::time::Instant::now();
     let mut n = 0usize;
     let mut unaligned = 0usize;
+    let mut wob = vec![];
     for d in &o.dirs {
         // 장면마다 새 공급자(다시점 기록이 장면을 넘지 않게)
         let mut dp = depth::Provider::open(&o.depth)?;
@@ -78,7 +79,10 @@ pub fn run(o: &Opt) -> Result<serde_json::Value, String> {
             n += 1;
         }
         let name = d.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let w = eval::wobble(&ev.obj_scale);
         let mut sj = short(&ev.json());
+        sj["wobble"] = eval::wobble_json(&w);
+        wob.extend(w);
         sj["unaligned"] = serde_json::json!(dp.unaligned());
         unaligned += dp.unaligned();
         per.insert(name, sj);
@@ -89,6 +93,8 @@ pub fn run(o: &Opt) -> Result<serde_json::Value, String> {
     let tj = total.json();
     let mut j = short(&tj);
     j["pass"] = serde_json::json!(pass(&tj));
+    // 흔들림은 장면 안에서만(장면 경계 쌍 뺌)
+    j["wobble"] = eval::wobble_json(&wob);
     j["depth"] = serde_json::json!(o.depth);
     j["note"] = serde_json::json!(o.note);
     j["frames"] = serde_json::json!(n);
@@ -103,7 +109,7 @@ pub fn run(o: &Opt) -> Result<serde_json::Value, String> {
     Ok(j)
 }
 
-/// 핵심 수만: 덮은 몫, 전체 · 책상 · 물체의 중앙 · p90 · AbsRel · δ<1.05
+/// 핵심 수만: 덮은 몫, 전체 · 책상 · 물체의 중앙 · p90 · AbsRel · δ<1.05 (흔들림은 run 이 붙임)
 fn short(j: &serde_json::Value) -> serde_json::Value {
     let part = |k: &str| {
         let a = &j[k];
@@ -122,9 +128,11 @@ pub fn print(j: &serde_json::Value) {
     line("전체", &j["all"]);
     line("책상", &j["desk"]);
     line("물체", &j["objects"]);
+    let wb = &j["wobble"];
+    println!("  물체 배율 흔들림(이웃 장) 중앙 {:.1} % · p95 {:.1} % · 최대 {:.1} %(쌍 {})", f(&wb["median_pct"]), f(&wb["p95_pct"]), f(&wb["max_pct"]), wb["pairs"]);
     if let Some(m) = j["scenes"].as_object() {
         for (k, v) in m {
-            println!("  [{k}] 전체 중앙 {:.1} mm · 물체 중앙 {:.1} mm · 덮은 몫 {:.0} %", f(&v["all"]["median_abs_mm"]), f(&v["objects"]["median_abs_mm"]), f(&v["coverage"]) * 100.0);
+            println!("  [{k}] 전체 중앙 {:.1} mm · 물체 중앙 {:.1} · p90 {:.1} mm · 덮은 몫 {:.0} % · 흔들림 p95 {:.1} %", f(&v["all"]["median_abs_mm"]), f(&v["objects"]["median_abs_mm"]), f(&v["objects"]["p90_abs_mm"]), f(&v["coverage"]) * 100.0, f(&v["wobble"]["p95_pct"]));
         }
     }
 }

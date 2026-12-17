@@ -277,7 +277,16 @@ impl Net {
         let mv = mvs.as_ref().map(|(slot, nb, k)| gpu::Mvs { slot: *slot, nb, kh: k[0], kq: k[1], kf: k[2] });
         let g = self.gpu.as_mut().unwrap();
         let mut d = g.run(rgb, model.as_deref(), al, &flat(&cam.r), &cam.p, &[intr.f, intr.fy, intr.cx, intr.cy], kin::DESK_Z, mv.as_ref())?;
-        let aligned = al == Align::Raw || g.aligned();
+        let mut aligned = al == Align::Raw || g.aligned();
+        // DA3: 책상 맞춤이 실패한 장은 대신 맞춤([`crate::da3::Da3Net::fallback`])
+        if !aligned && al != Align::Raw {
+            if let (Some(n), Some(m)) = (self.da3.as_ref(), model.as_deref()) {
+                if let Some(fd) = n.fallback(m, cam, intr) {
+                    d = fd;
+                    aligned = true;
+                }
+            }
+        }
         if !aligned {
             self.unaligned += 1;
         }
