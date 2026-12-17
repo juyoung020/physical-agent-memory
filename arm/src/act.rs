@@ -546,6 +546,8 @@ struct Cand {
 /// 물리 후보 방위(도, 바깥쪽 기준) · 잡는 높이(윗면에서 m)
 const AZIMUTHS: [f64; 3] = [0.0, 30.0, -30.0];
 const DEPTHS: [f64; 2] = [0.025, 0.012];
+/// 민감도 확인 배율(집는 힘 한계 · 턱 마찰을 함께, 큰 것부터): 모델의 힘 · 마찰이 실물보다 크게 잡혀 있을 수 있어 더 약해도 버티는 후보를 고른다
+const SENS_SCALES: [f64; 2] = [0.5, 0.3];
 
 /// 팔 자세 · 기울기에 맞는 집게 기준점 IK. free(기울기 NaN) = 기울기를 풀이에 맡김(tcp_ik_free).
 /// 넘겨 뻗기는 어깨 들기 · 팔꿈치가 범위 끝 가까이라 앞 해에서 못 풀면 기본 씨앗들(어깨 회전 · 손목 돌림은 그대로)로 다시
@@ -754,8 +756,9 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     });
     let mut out = best.unwrap_or_else(|| json!({"status": "unreachable", "object": obj, "reach_mm": r1(t.c[0].hypot(t.c[1]) * 1000.0)}));
     out["tried"] = json!(tried);
-    // 물리로 후보를 모두 돌려 본다: 기울기 × 방위 × 잡는 높이 × 접근 거리. 쥐고 들렸고 다른 물체를 흔들지 않은(5 mm 안)
-    // 후보 가운데 흔들림이 가장 적은 것(같으면 앞 후보, 맨 앞 = 위 충돌 검사가 고른 경로)을 고르고, 그 명령 궤적(50 Hz)을 낸다.
+    // 물리로 후보를 모두 돌려 본다: 기울기 × 방위 × 잡는 높이 × 접근 거리. 쥐고 들렸고 흔들기 뒤에도 미끄러지지 않았고 다른 물체를
+    // 흔들지 않은(5 mm 안) 후보 가운데 힘 · 마찰을 줄여도 버티는 것, 다음 흔들림이 가장 적은 것(같으면 앞 후보, 맨 앞 = 위 충돌 검사가
+    // 고른 경로)을 고르고, 그 명령 궤적(50 Hz)을 낸다.
     // physics.ok = 물리에서 성공한 후보가 있음. 있으면 status = ok 이고 grasp · waypoints · 충돌 검사를 그 후보로 바꾼다
     // (위 계획이 collision · unreachable 이었으면 promoted_from 에 남긴다). 위 계획이 ok 인데 성공 후보가 없으면 status = physics_fail
     let mut frames = vec![];
@@ -766,13 +769,46 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
         out["physics"] = match model {
             Ok(m) => match phys::batch(&m, &start, &cands.iter().map(|c| c.wps.clone()).collect::<Vec<_>>(), ti) {
                 Ok(runs) => {
-                    let best = (0..runs.len()).filter(|&k| runs[k].ok).min_by_key(|&k| ((runs[k].disturb * 1000.0).round() as i64, k));
-                    let list: Vec<Value> = cands.iter().zip(&runs).map(|(c, r)| {
+                    // 민감도: 성공한 후보를 집는 힘 · 마찰을 SENS_SCALES 배로 줄인 모델에서 다시 돌린다(배율마다 모델 하나, 함께).
+                    // 여유(margin) = 1 배부터 차례로 성공한 가장 작은 배율. 고르기: 여유가 작은(더 약해도 버티는) 것, 다음 흔들림이 적은 것, 다음 앞 후보
+                    let oks: Vec<usize> = (0..runs.len()).filter(|&k| runs[k].ok).collect();
+                    let sens: Result<Vec<Vec<phys::Run>>, String> = if oks.is_empty() {
+                        Ok(vec![])
+                    } else {
+                        let sub: Vec<_> = oks.iter().map(|&k| cands[k].wps.clone()).collect();
+                        use rayon::prelude::*;
+                        SENS_SCALES.par_iter().map(|&s| phys::batch(&m.scaled(s)?, &start, &sub, ti)).collect()
+                    };
+                    let mut margin: Vec<Option<f64>> = runs.iter().map(|r| r.ok.then_some(1.0)).collect();
+                    if let Ok(sens) = &sens {
+                        for (n, &k) in oks.iter().enumerate() {
+                            for (si, &s) in SENS_SCALES.iter().enumerate() {
+                                if !sens[si][n].ok {
+                                    break;
+                                }
+                                margin[k] = Some(s);
+                            }
+                        }
+                    }
+                    let best = oks.iter().copied().min_by_key(|&k| ((margin[k].unwrap_or(1.0) * 100.0).round() as i64, (runs[k].disturb * 1000.0).round() as i64, k));
+                    let list: Vec<Value> = cands.iter().zip(&runs).zip(&margin).map(|((c, r), mg)| {
                         json!({"config": c.config, "tilt_deg": c.tilt, "azimuth_deg": c.az, "depth_mm": c.depth * 1000.0, "pre_back_mm": (c.pre * 1000.0).round(),
-                               "ok": r.ok, "fail": r.json["fail"], "lift_mm": r.json["lift_mm"], "disturbed_max_mm": r.json["disturbed_max_mm"]})
+                               "ok": r.ok, "fail": r.json["fail"], "lift_mm": r.json["lift_mm"], "slip_mm": r.json["slip_mm"], "sag_deg": r.json["sag_deg"],
+                               "disturbed_max_mm": r.json["disturbed_max_mm"], "margin": mg})
                     }).collect();
                     let mut j = json!({"ok": best.is_some(), "candidates": cands.len(), "succeeded": runs.iter().filter(|r| r.ok).count(), "target": scene.as_ref().unwrap().objs[ti].name,
                         "overlaps_ignored": m.overlaps, "chosen": best, "tried": list});
+                    if let Some(b) = best {
+                        let n = oks.iter().position(|&k| k == b).unwrap();
+                        j["margin"] = json!(margin[b]);
+                        j["sensitivity"] = match &sens {
+                            Ok(sens) => json!(SENS_SCALES.iter().zip(sens).map(|(s, rs)| {
+                                let r = &rs[n].json;
+                                json!({"scale": s, "ok": r["ok"], "fail": r["fail"], "lift_mm": r["lift_mm"], "slip_mm": r["slip_mm"], "sag_deg": r["sag_deg"]})
+                            }).collect::<Vec<_>>()),
+                            Err(e) => json!({"error": e}),
+                        };
+                    }
                     let pick = best.unwrap_or(0);
                     if let Some(c) = cands.get(pick) {
                         j["result"] = runs[pick].json.clone();

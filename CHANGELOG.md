@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- The physics verdict of `plan pick` checks slip and sag of the object in the jaws and shakes the lifted object before passing it (`dropped`, `slipped`, `sagged`; `slip_mm`, `sag_deg`, `tilt_deg`, `held_after_shake`).
+- `plan pick` re-runs passing candidates at 0.5× and 0.3× grip force and friction and reports the margin (`physics.margin`, `physics.sensitivity`).
 - Object names take the measured size into account (`vocab/sizes.txt`), so a mug is no longer a bucket and a box front no longer a book or envelope; the name list gained general everyday names (mug, cereal box, figurine, …).
 - `pam-arm check` scores names against `arm/scenes/names.txt`.
 - `depth-bench`, `--sim` and `scan` report the object scale wobble between neighbouring frames (median, p95, maximum; `wobble` in the JSON).
@@ -97,6 +99,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- `plan pick` picks the physics winner that still holds with less grip force and friction first, then the one disturbing least.
 - `da3` depth no longer leaves the far desk floating: the desk grows from the snapped plane into smoothly joined pixels, frames where the desk-plane fit fails get a fallback fit with a per-distance factor, and the confidence cut loosens with distance. `pick.txt` scan: F-score 2 cm 77 → 91 %, true surface covered 65 → 84 %, extra objects 2 → 1; `desk.txt` extra objects 2 → 1, `mix2.txt` F-score 91 → 99 %; the depth benchmark is unchanged (objects 4 / 15 mm).
 - `pam-arm objects` and `plan pick` size each object from its mesh when it has one (`shape_from`), so the side the camera never saw counts as part of it.
 - **호환 변경:** the default depth is `da3:models/depth/da3_large.safetensors#scale` (Depth Anything 3 with FK poses) instead of `moge:models/depth/moge2_b.onnx#affine+mvs`. Depth benchmark over all four scenes: objects median 7 → 4 mm, p90 49 → 15 mm, all p90 27 → 10 mm, coverage 100 → 96.7 %; map points off the desk area in `pick.txt` 26 → 0 %. About 130 ms of GPU time per frame instead of about 19 ms. The weights are not in the repository: put `DA3-LARGE-1.1` `model.safetensors` at `models/depth/da3_large.safetensors`.

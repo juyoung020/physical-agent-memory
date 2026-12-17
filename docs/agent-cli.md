@@ -65,7 +65,7 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <
 
    Steps are checked in parallel, one thread per step, and merged in step order. A plan takes about 0.4 s and `objects` about 0.2 s. Scene textures are read only when a picture is drawn (`--shots`).
 7. **Choice.** The first configuration, tilt and approach distance with no contact wins. Otherwise the plan with the fewest contact points is returned with status `collision`.
-8. **Physics.** With a sim scene (a scene file, or `--scene`), every grasp candidate is run in physics ([docs/sim.md](sim.md#physics)) and the result goes into `physics`. When a candidate holds and lifts the object, the status is `ok` and `grasp`, `waypoints`, `checked`, `collision_points` and `collisions` describe that candidate; a plan that was `collision` or `unreachable` before physics keeps the old status in `promoted_from`. A plan whose status would be `ok` becomes `physics_fail` when no candidate holds and lifts the object. Candidates: the chosen plan first, then for `front` every tilt × azimuth × grasp depth × approach distance, and for `over` (tilt from the IK) every grasp depth × approach distance.
+8. **Physics.** With a sim scene (a scene file, or `--scene`), every grasp candidate is run in physics ([docs/sim.md](sim.md#physics)) and the result goes into `physics`. When a candidate passes (held, lifted, still held after the shake check, no slip or sag, nothing disturbed), the status is `ok` and `grasp`, `waypoints`, `checked`, `collision_points` and `collisions` describe that candidate; a plan that was `collision` or `unreachable` before physics keeps the old status in `promoted_from`. A plan whose status would be `ok` becomes `physics_fail` when no candidate passes. Candidates: the chosen plan first, then for `front` every tilt × azimuth × grasp depth × approach distance, and for `over` (tilt from the IK) every grasp depth × approach distance.
 
 | Field | Meaning |
 |---|---|
@@ -81,11 +81,13 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <
 
 | `physics` field | Meaning |
 |---|---|
-| `ok` | at least one candidate held and lifted the object without disturbing the others |
+| `ok` | at least one candidate passed: held and lifted the object, still held it after the shake check, did not slip or sag, and did not disturb the others |
 | `candidates`, `succeeded` | candidates run and how many passed |
-| `chosen` | index into `tried` of the winner (least disturbance, then earliest), or `null` |
-| `tried` | per candidate: `config`, `tilt_deg`, `azimuth_deg`, `depth_mm`, `pre_back_mm`, `ok`, `fail`, `lift_mm`, `disturbed_max_mm` |
-| `result` | the winner's run (or candidate 0's when none passed): `held`, `jaw_pads_touching`, `lifted`, `lift_mm`, `mass_kg`, `disturbed_max_mm`, `disturbed`, `arm_contacts`, `arm_desk_commands`, `duration_s`, `warnings`, `fail`, `stopped_after` |
+| `chosen` | index into `tried` of the winner (smallest `margin`, then least disturbance, then earliest), or `null` |
+| `margin` | the winner's margin: the smallest grip force and friction scale (1, 0.5, 0.3) it still passes at |
+| `sensitivity` | the winner at each reduced scale: `scale`, `ok`, `fail`, `lift_mm`, `slip_mm`, `sag_deg` |
+| `tried` | per candidate: `config`, `tilt_deg`, `azimuth_deg`, `depth_mm`, `pre_back_mm`, `ok`, `fail`, `lift_mm`, `slip_mm`, `sag_deg`, `disturbed_max_mm`, `margin` (`null` when it failed) |
+| `result` | the winner's run (or candidate 0's when none passed): `held`, `jaw_pads_touching`, `lifted`, `lift_mm`, `held_after_shake` (`null` when the shake check did not run), `slip_mm`, `sag_deg`, `tilt_deg`, `mass_kg`, `disturbed_max_mm`, `disturbed`, `arm_contacts`, `arm_desk_commands`, `duration_s`, `warnings`, `fail`, `stopped_after` |
 | `waypoints` | the winner's waypoints |
 | `trajectory` | the winner only: `rate_hz` (50), `joints`, `units` (rad) and `q_rad`, one 6-value command per 20 ms from `start` to the end of the hold after `lift` — exactly the position targets physics was driven with, so the real arm can replay it 1:1 |
 | `overlaps_ignored` | object pairs that start interpenetrating in the scene and are set not to collide with each other |
@@ -96,9 +98,9 @@ On `arm/scenes/desk.txt`, from the true objects:
 - The toy car at 45 cm is reachable only at 50°, and that path sweeps through the bowl and the blue mug: `collision`.
 - The crayon box at 50 cm is `unreachable`.
 
-In physics on `desk.txt`, the triceratops is `physics_fail`: across 47 candidates the jaws land on the frill (about 70 mm wide at the grasp height) and nothing holds it. On `arm/scenes/pick.txt` the same toy, placed closer, and the crayon box are `ok` (11 of 43 and 21 of 38 candidates pass, lifted 95 and 89 mm).
+In physics on `desk.txt`, the triceratops is `physics_fail`: across 47 candidates the jaws land on the frill (about 70 mm wide at the grasp height) and nothing holds it. On `arm/scenes/pick.txt` the same toy, placed closer, and the crayon box are `ok` (7 of 43 and 21 of 38 candidates pass, lifted 115 and 89 mm, both still holding at 0.3× grip force and friction).
 
-Over 1349 plans for every object of the scan memories in `data/memory` (`*_gt` and `*_model`, each with `--scene` of its scene file): 471 `too_wide`, 195 `unreachable`, 381 `collision`, 173 `physics_fail` and 129 `ok`, 40 of them `promoted_from` `collision`. A plan takes 0.83 s on average (median 0.66 s), the physics part 0.38 s.
+Over the 146 plans for every object of the scan memories in `data/memory` (`*_gt` and `*_model`, each with `--scene` of its scene file): 62 `too_wide`, 26 `unreachable`, 22 `collision`, 22 `physics_fail` and 14 `ok`, 1 of them `promoted_from` `collision`. Of 2005 physics candidates, 3 end `dropped`, 32 `slipped` and 26 `sagged`. Of the 13 `ok` plans with physics, 8 still pass at 0.3× grip force and friction, 2 at 0.5× and 3 only at 1×. A plan takes 0.57 s on average (median 0.28 s), the physics part 0.41 s.
 
 ## Watch a scene
 

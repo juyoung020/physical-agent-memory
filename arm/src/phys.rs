@@ -4,6 +4,8 @@
 //! - 물체 모양: 높이 켜(12 mm 안팎, 10 켜까지)마다 메쉬를 잘라 방향 102 개로 가장 먼 점을 고르고(껍질 위 점) MuJoCo 가 켜마다 볼록 껍질로 만든다.
 //! - 질량: 상자 부피 × 0.5 × 300 kg/m³, 0.03–1.5 kg. 마찰 1(책상 · 물체), 집게 패드는 로봇 MJCF 그대로(1.5).
 //! - 팔: 로봇 MJCF 의 위치 서보(ctrl = 관절 목표각)로 경유점 사이를 선형 보간해 움직인다.
+//! - 판정: 쥐고 들었나에 더해 쥔 뒤 미끄럼(쥔 자리에서 물체가 옮겨 간 거리) · 처짐(집게 틀에서 물체가 돈 각)과 들고 흔든 뒤에도 쥐고 있나.
+//!   민감도 확인은 집는 힘 한계와 턱 · 물체 마찰을 줄인 모델(Model::scaled)로 같은 후보를 다시 돌린다.
 //! - 그리기: 물체가 자리 잡은 자세에서 1 mm 또는 1° 넘게 움직였을 때만 그 변환을 렌더러에 넘긴다(가만히 있으면 장면 그대로).
 use crate::sim::{MeshObj, Scene};
 use kin::V3;
@@ -194,6 +196,14 @@ const LIFT_OK: f64 = 0.06;
 pub const DISTURB_OK: f64 = 0.005;
 /// 쥐기 전에 집을 물체를 이만큼 넘게 밀면 실패로 끝낸다
 const KNOCK: f64 = 0.015;
+/// 흔들기 확인(명령 궤적 밖, 실물 팔에는 보내지 않음): 든 자세에서 들어 올린 길의 SHAKE_FRAC 만큼(관절 보간, 방금 지나온 길)
+/// SHAKE_STEPS 에 내렸다 올리기를 두 번, 그다음 CHECK_HOLD 그대로
+const SHAKE_FRAC: f64 = 0.4;
+const SHAKE_STEPS: usize = 80;
+const CHECK_HOLD: usize = STEPS_PER_S * 6 / 10;
+/// 미끄럼 판정: 쥔 뒤(닫고 0.2 s) 집게 틀에서 본 물체 가운데가 SLIP_OK 넘게 옮겨 가면 slipped, SAG_OK_DEG 넘게 돌면 sagged
+const SLIP_OK: f64 = 0.010;
+const SAG_OK_DEG: f64 = 15.0;
 
 /// 방향 n 개(피보나치 구) + 축 6 개
 fn directions(n: usize) -> Vec<V3> {
@@ -268,12 +278,38 @@ fn hull_slabs(o: &MeshObj) -> (V3, Vec<Vec<V3>>) {
     (c, slabs.iter().filter(|s| s.len() >= 4).map(|s| support(s, &dirs)).collect())
 }
 
+/// 로봇 MJCF 글에서 name="name" 인 태그 안 attr 의 숫자를 바꾼다(first: 첫 숫자만, 아니면 모두 × k). 반환: 바꾸기 전 첫 숫자
+fn scale_attr(xml: &mut String, name: &str, attr: &str, k: f64, first: bool) -> Result<f64, String> {
+    let at = xml.find(&format!("name=\"{name}\"")).ok_or(format!("로봇 MJCF 에 {name} 없음"))?;
+    let (open, close) = (xml[..at].rfind('<').ok_or("태그")?, at + xml[at..].find('>').ok_or("태그")?);
+    let key = format!(" {attr}=\"");
+    let a = open + xml[open..close].find(&key).ok_or(format!("로봇 MJCF {name} 에 {attr} 없음"))? + key.len();
+    let b = a + xml[a..].find('"').ok_or("속성")?;
+    let vals: Vec<f64> = xml[a..b].split_whitespace().map(|x| x.parse().map_err(|_| format!("{name} {attr} 숫자"))).collect::<Result<_, _>>()?;
+    let out: Vec<String> = vals.iter().enumerate().map(|(i, v)| format!("{}", if first && i > 0 { *v } else { v * k })).collect();
+    xml.replace_range(a..b, &out.join(" "));
+    Ok(vals[0])
+}
+
+/// 집는 힘 · 마찰을 k 배로 줄인 로봇 MJCF 본문(<mujoco> 안쪽)과 물체 마찰:
+/// 집게 구동기 힘 한계 × k, 두 턱 패드 미끄럼 마찰 × k, 물체 마찰 = min(1, 패드 마찰 × k)(접촉 마찰은 두 geom 가운데 큰 쪽이므로)
+fn scaled_robot(robot_xml: &Path, k: f64) -> Result<(String, f64), String> {
+    let mut x = std::fs::read_to_string(robot_xml).map_err(|e| format!("{}: {e}", robot_xml.display()))?;
+    scale_attr(&mut x, "gripper\" joint=\"gripper", "forcerange", k, false)?;
+    let mu = scale_attr(&mut x, "fixed_jaw_pad", "friction", k, true)?;
+    scale_attr(&mut x, "moving_jaw_pad", "friction", k, true)?;
+    // <mujoco ...> 와 </mujoco> 사이만(include 와 같은 내용)
+    let a = x.find("<mujoco").and_then(|i| x[i..].find('>').map(|j| i + j + 1)).ok_or("로봇 MJCF <mujoco>")?;
+    let b = x.rfind("</mujoco>").ok_or("로봇 MJCF </mujoco>")?;
+    Ok((x[a..b].to_string(), ((mu * k).min(1.0) * 1e6).round() / 1e6))
+}
+
 /// 물체마다 (몸체 원점, 켜 껍질 점들, 질량) → MJCF. 켜마다 mesh geom 하나, 질량은 켜 상자 부피 비율로 나눈다.
-/// excl: 서로 닿지 않게 할 물체 쌍(장면에서 처음부터 겹쳐 놓인 것)
-fn scene_xml(robot_file: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], excl: &[(usize, usize)]) -> String {
+/// robot: 로봇 MJCF include 줄 또는 본문. obj_mu: 물체 미끄럼 마찰. excl: 서로 닿지 않게 할 물체 쌍(장면에서 처음부터 겹쳐 놓인 것)
+fn scene_xml(robot: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], excl: &[(usize, usize)], obj_mu: f64) -> String {
     use std::fmt::Write;
     let mut s = String::new();
-    let _ = writeln!(s, "<mujoco model=\"pam_sim\">\n  <include file=\"{robot_file}\"/>");
+    let _ = writeln!(s, "<mujoco model=\"pam_sim\">\n  {robot}");
     s += "  <option timestep=\"0.002\" integrator=\"implicitfast\" cone=\"elliptic\" impratio=\"10\"/>\n  <asset>\n";
     for (i, (_, slabs, _)) in objs.iter().enumerate() {
         for (k, pts) in slabs.iter().enumerate() {
@@ -292,7 +328,7 @@ fn scene_xml(robot_file: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], excl: &[(usize,
         let _ = writeln!(s, "    <body name=\"o{i}\" pos=\"{:.6} {:.6} {:.6}\">\n      <freejoint name=\"o{i}\"/>", c[0], c[1], c[2]);
         let tot: f64 = slabs.iter().map(|p| bvol(p)).sum();
         for (k, pts) in slabs.iter().enumerate() {
-            let _ = writeln!(s, "      <geom name=\"o{i}_{k}\" type=\"mesh\" mesh=\"o{i}_{k}\" mass=\"{:.5}\" condim=\"6\" friction=\"1 0.01 0.002\" solref=\"0.005 1\"/>", m * bvol(pts) / tot);
+            let _ = writeln!(s, "      <geom name=\"o{i}_{k}\" type=\"mesh\" mesh=\"o{i}_{k}\" mass=\"{:.5}\" condim=\"6\" friction=\"{obj_mu} 0.01 0.002\" solref=\"0.005 1\"/>", m * bvol(pts) / tot);
         }
         s += "    </body>\n";
     }
@@ -323,9 +359,31 @@ pub struct Model {
     pub mass: Vec<f64>,
     /// 장면에서 처음부터 1 mm 넘게 겹쳐 놓여 서로 닿지 않게 한 물체 쌍(이름)
     pub overlaps: Vec<(String, String)>,
+    /// 힘 · 마찰을 줄인 모델을 다시 만들 재료: 로봇 MJCF, 물체 껍질, 겹침 쌍(번호)
+    robot_xml: std::path::PathBuf,
+    objs: Vec<(V3, Vec<Vec<V3>>, f64)>,
+    excl: Vec<(usize, usize)>,
 }
 
 impl Model {
+    /// 같은 장면에서 집는 힘(집게 구동기 힘 한계)과 턱 · 물체 마찰을 k 배로 줄인 모델(민감도 확인)
+    pub fn scaled(&self, k: f64) -> Result<Model, String> {
+        let (body, mu) = scaled_robot(&self.robot_xml, k)?;
+        let dir = self.robot_xml.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let w = World::load_str(&scene_xml(&body, &self.objs, &self.excl, mu), &dir)?;
+        Ok(Model {
+            base: Base(w),
+            settled: Default::default(),
+            names: self.names.clone(),
+            nslab: self.nslab.clone(),
+            mass: self.mass.clone(),
+            overlaps: self.overlaps.clone(),
+            robot_xml: self.robot_xml.clone(),
+            objs: self.objs.clone(),
+            excl: self.excl.clone(),
+        })
+    }
+
     /// 팔(robot_xml 을 include) + 책상 + 장면 물체
     pub fn new(robot_xml: &Path, scene: &Scene) -> Result<Model, String> {
         let objs: Vec<(V3, Vec<Vec<V3>>, f64)> = scene
@@ -340,7 +398,8 @@ impl Model {
         let dir = robot_xml.parent().unwrap_or(Path::new(".")).to_path_buf();
         let file = robot_xml.file_name().and_then(|x| x.to_str()).ok_or("로봇 MJCF 이름")?;
         // 장면에서 처음부터 1 mm 넘게 겹쳐 놓인 물체 쌍은 서로 닿지 않게 한다(겹침을 풀며 튕겨 나가지 않게)
-        let mut w = World::load_str(&scene_xml(file, &objs, &[]), &dir)?;
+        let inc = format!("<include file=\"{file}\"/>");
+        let mut w = World::load_str(&scene_xml(&inc, &objs, &[], 1.0), &dir)?;
         w.forward();
         let mut gobj = HashMap::new();
         for (i, o) in objs.iter().enumerate() {
@@ -360,7 +419,7 @@ impl Model {
         excl.sort_unstable();
         excl.dedup();
         if !excl.is_empty() {
-            w = World::load_str(&scene_xml(file, &objs, &excl), &dir)?;
+            w = World::load_str(&scene_xml(&inc, &objs, &excl, 1.0), &dir)?;
         }
         Ok(Model {
             base: Base(w),
@@ -369,6 +428,9 @@ impl Model {
             nslab: objs.iter().map(|o| o.1.len()).collect(),
             mass: objs.iter().map(|o| o.2).collect(),
             overlaps: excl.iter().map(|&(a, b)| (scene.objs[a].name.clone(), scene.objs[b].name.clone())).collect(),
+            robot_xml: robot_xml.to_path_buf(),
+            objs,
+            excl,
         })
     }
 }
@@ -401,6 +463,8 @@ pub struct PhysScene<'m> {
     geom_obj: HashMap<usize, usize>,
     desk: usize,
     pads: [usize; 2],
+    /// 집게 몸체(고정 턱): 미끄럼은 이 틀에서 본 물체 자세로 잰다
+    grip_body: usize,
     /// 자리 잡은 자세(위치 · 회전 행렬)
     rest: Vec<(V3, kin::M3)>,
     warnings: usize,
@@ -429,7 +493,8 @@ impl<'m> PhysScene<'m> {
         }
         let desk = w.id(Kind::Geom, "desk").ok_or("책상 geom")?;
         let pads = [w.id(Kind::Geom, "fixed_jaw_pad").ok_or("fixed_jaw_pad 없음")?, w.id(Kind::Geom, "moving_jaw_pad").ok_or("moving_jaw_pad 없음")?];
-        let mut ps = PhysScene { w, m, arm_q, arm_u, obj_body, geom_obj, desk, pads, rest: vec![], warnings: 0, settled: None };
+        let grip_body = w.id(Kind::Body, "gripper").ok_or("gripper 몸체 없음")?;
+        let mut ps = PhysScene { w, m, arm_q, arm_u, obj_body, geom_obj, desk, pads, grip_body, rest: vec![], warnings: 0, settled: None };
         ps.restart(q0);
         Ok(ps)
     }
@@ -488,6 +553,40 @@ impl<'m> PhysScene<'m> {
     /// 자리 잡은 뒤 물체 i 가 옮겨 간 거리(m)
     fn moved(&self, i: usize) -> f64 {
         kin::norm(kin::sub(self.pose(i).0, self.rest[i].0))
+    }
+
+    /// 집게 틀에서 본 물체 i 의 자세: Rgᵀ(p − pg), Rgᵀ R
+    fn in_grip(&self, i: usize) -> (V3, kin::M3) {
+        let (pg, qg) = self.w.body_pose(self.grip_body);
+        let rg = kin::quat_mat(qg);
+        let (p, r) = self.pose(i);
+        let d = kin::sub(p, pg);
+        let p: V3 = std::array::from_fn(|a| (0..3).map(|k| rg[k][a] * d[k]).sum());
+        (p, std::array::from_fn(|a| std::array::from_fn(|b| (0..3).map(|k| rg[k][a] * r[k][b]).sum())))
+    }
+
+    /// 쥔 자리: 두 턱 패드와 집는 물체가 닿은 점들의 가운데(집게 틀). 닿은 점이 없으면 물체 가운데
+    fn grasp_point(&self, target: usize) -> V3 {
+        let (mut s, mut n) = ([0.0; 3], 0.0);
+        for c in self.w.contacts() {
+            let pad = self.pads.contains(&c.geom[0]) || self.pads.contains(&c.geom[1]);
+            if pad && (self.geom_obj.get(&c.geom[0]) == Some(&target) || self.geom_obj.get(&c.geom[1]) == Some(&target)) {
+                s = kin::add(s, c.pos);
+                n += 1.0;
+            }
+        }
+        let p = if n > 0.0 { kin::scale(s, 1.0 / n) } else { self.pose(target).0 };
+        let (pg, qg) = self.w.body_pose(self.grip_body);
+        let rg = kin::quat_mat(qg);
+        let d = kin::sub(p, pg);
+        std::array::from_fn(|a| (0..3).map(|k| rg[k][a] * d[k]).sum())
+    }
+
+    /// 집는 물체 상태: 두 턱 패드가 닿았나, 책상에 닿았나(마지막 forward 기준)
+    fn grip_state(&self, target: usize) -> ([bool; 2], bool) {
+        let cs = self.w.contacts();
+        let on = |g: usize| cs.iter().any(|c| (c.geom[0] == g && self.geom_obj.get(&c.geom[1]) == Some(&target)) || (c.geom[1] == g && self.geom_obj.get(&c.geom[0]) == Some(&target)));
+        ([on(self.pads[0]), on(self.pads[1])], on(self.desk))
     }
 
     /// 물체마다 자리 잡은 자세 → 지금 자세 변환(세계 → 세계, R 9 · p 3). 1 mm · 1° 안이면 None
@@ -555,8 +654,25 @@ impl<'m> PhysScene<'m> {
         // 되돌릴 수 없는 실패(다른 물체에 닿음 · 팔이 책상에 닿음 · 다른 물체를 DISTURB_OK 넘게 흔듦): 그릴 장을 남기지 않을 때는
         // 그 구간 끝에서 멈춘다(성공 판정은 같고, fail 은 처음 생긴 이 이유)
         let fatal: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
+        // 미끄럼: 쥔 뒤 집게 틀에서 본 물체 자세(rel0: 위치 · 회전, 쥔 자리 g, 그 자리의 물체 틀 좌표 x)에서
+        // 물체의 그 점이 쥔 자리에서 가장 멀리 옮겨 간 거리(slip) · 물체가 가장 크게 돈 각(sag), 놓인 자세에서 위 축이 가장 크게 기운 각(tilt).
+        // checking = 흔들기 확인 중(명령 궤적 · 그릴 장에 넣지 않음)
+        use std::cell::Cell;
+        let rel0: Cell<Option<(kin::M3, V3, V3)>> = Cell::new(None);
+        let (slip, sag, tilt, checking) = (Cell::new(0.0f64), Cell::new(0.0f64), Cell::new(0.0f64), Cell::new(false));
+        let rest_up = kin::col(&self.rest[target].1, 2);
         let mut each = |ps: &mut PhysScene, q: &[f64; 6]| {
-            traj.push(*q);
+            if let Some((r0, g, x)) = rel0.get() {
+                let (p, r) = ps.in_grip(target);
+                slip.set(slip.get().max(kin::norm(kin::sub(kin::add(p, kin::mv(&r, x)), g))));
+                // r0ᵀ r 의 회전각
+                let tr: f64 = (0..3).map(|a| (0..3).map(|k| r0[k][a] * r[k][a]).sum::<f64>()).sum();
+                sag.set(sag.get().max(((tr - 1.0) / 2.0).clamp(-1.0, 1.0).acos()));
+                tilt.set(tilt.get().max(kin::dot(rest_up, kin::col(&ps.pose(target).1, 2)).clamp(-1.0, 1.0).acos()));
+            }
+            if !checking.get() {
+                traj.push(*q);
+            }
             let mut on_desk = false;
             // 두 턱 패드가 집는 물체에 닿았나(그릴 장의 쥠 표시)
             let mut pad_hit = [false; 2];
@@ -596,7 +712,7 @@ impl<'m> PhysScene<'m> {
                 }
             }
             since += CHUNK;
-            if rec > 0 && since >= rec {
+            if rec > 0 && since >= rec && !checking.get() {
                 since -= rec;
                 ps.w.forward();
                 frames.push(Frame { q: ps.arm(), objs: ps.deltas(), held: pad_hit[0] && pad_hit[1] });
@@ -621,6 +737,14 @@ impl<'m> PhysScene<'m> {
             if hold > 0 {
                 self.segment(&b, &b, hold, &mut each);
             }
+            // 쥐고 0.2 s 뒤 집게 틀에서 본 물체 자세가 미끄럼 기준
+            if wps[s].0 == "close" {
+                self.w.forward();
+                let ((p0, r0), g) = (self.in_grip(target), self.grasp_point(target));
+                // 쥔 자리의 물체 틀 좌표 x = r0ᵀ(g − p0)
+                let d = kin::sub(g, p0);
+                rel0.set(Some((r0, g, std::array::from_fn(|a| (0..3).map(|k| r0[k][a] * d[k]).sum()))));
+            }
             // 쥐기 전에 집을 물체를 15 mm 넘게 밀었으면(턱이 얹힘 · 쓰러뜨림) 거기서 멈춘다: 남은 구간은 볼 필요가 없다
             if s + 1 < wps.len() && wps[s].0 != "close" && wps[s].0 != "lift" && self.moved(target) > KNOCK {
                 knocked = true;
@@ -632,13 +756,27 @@ impl<'m> PhysScene<'m> {
             }
         }
         self.w.forward();
-        let cs = self.w.contacts();
-        let on = |g: usize| cs.iter().any(|c| (c.geom[0] == g && self.geom_obj.get(&c.geom[1]) == Some(&target)) || (c.geom[1] == g && self.geom_obj.get(&c.geom[0]) == Some(&target)));
-        let pads = [on(self.pads[0]), on(self.pads[1])];
-        let on_desk = on(self.desk);
+        let (pads, on_desk) = self.grip_state(target);
         let lift = self.pose(target).0[2] - z0;
         let held = pads[0] && pads[1] && !on_desk;
         let lifted = lift >= LIFT_OK;
+        let t_main = self.w.time() - t0;
+        // 흔들기 확인: 들었고 아직 실패가 없을 때만. 든 자세 ↔ 쥔 자리 쪽 SHAKE_FRAC 두 번, 그다음 그대로. 끝에도 쥐고 들려 있어야 한다
+        let close = wps.iter().find(|w| w.0 == "close").map(|w| w.1);
+        let mut after_shake = None;
+        if let (true, true, false, None, None, Some(c), Some(&(_, l))) = (held, lifted, knocked, stopped, fatal.get(), close, wps.last()) {
+            checking.set(true);
+            let dn: [f64; 6] = std::array::from_fn(|j| if j == 5 { l[5] } else { l[j] + SHAKE_FRAC * (c[j] - l[j]) });
+            for _ in 0..2 {
+                self.segment(&l, &dn, SHAKE_STEPS, &mut each);
+                self.segment(&dn, &l, SHAKE_STEPS, &mut each);
+            }
+            self.segment(&l, &l, CHECK_HOLD, &mut each);
+            self.w.forward();
+            let (p, d) = self.grip_state(target);
+            after_shake = Some(p[0] && p[1] && !d && self.pose(target).0[2] - z0 >= LIFT_OK);
+        }
+        let (slip, sag, tilt) = (slip.get(), sag.get().to_degrees(), tilt.get().to_degrees());
         let dmax = disturb.iter().copied().fold(0.0, f64::max);
         let unstable = self.w.qvel().iter().any(|v| !v.is_finite() || v.abs() > 50.0);
         let hit_any = touch.iter().any(|t| t.is_some());
@@ -652,6 +790,12 @@ impl<'m> PhysScene<'m> {
             Some("not_held")
         } else if !lifted {
             Some("not_lifted")
+        } else if after_shake == Some(false) {
+            Some("dropped")
+        } else if slip > SLIP_OK {
+            Some("slipped")
+        } else if sag > SAG_OK_DEG {
+            Some("sagged")
         } else if dmax > DISTURB_OK {
             Some("disturbed")
         } else if hit_any {
@@ -677,12 +821,16 @@ impl<'m> PhysScene<'m> {
             "jaw_pads_touching": pads,
             "lifted": lifted,
             "lift_mm": r1(lift * 1000.0),
+            "held_after_shake": after_shake,
+            "slip_mm": r1(slip * 1000.0),
+            "sag_deg": r1(sag),
+            "tilt_deg": r1(tilt),
             "mass_kg": (self.m.mass[target] * 1000.0).round() / 1000.0,
             "disturbed_max_mm": r1(dmax * 1000.0),
             "disturbed": disturbed,
             "arm_contacts": contacts,
             "arm_desk_commands": desk_hits,
-            "duration_s": ((self.w.time() - t0) * 1000.0).round() / 1000.0,
+            "duration_s": (t_main * 1000.0).round() / 1000.0,
             "warnings": self.warnings - w0,
             "stopped_after": stopped,
         });
