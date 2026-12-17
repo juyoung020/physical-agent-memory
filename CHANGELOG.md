@@ -111,6 +111,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- Object shapes settle during a scan: a new completion replaces the remembered shape only when it fits the new points clearly better, and each object keeps its surface kind (box, revolution, cells) unless the evidence over several updates points to another, so a mug no longer jumps between a cylinder, a lumpy blob and a box.
 - `pam-arm drive --view` maps the scene with model depth, as `pam-arm view` does.
 - Sim objects collide as convex pieces of their mesh, so cup and bowl insides and handle holes stay open (rim pinches work in physics); pieces are computed once per mesh and kept in `data/hull/`.
 - The programs in `arm/drive/` are re-tuned for the new collision shapes.
@@ -178,6 +179,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- A mug set down after being carried keeps the shape it had in the gripper instead of being re-completed from the first few views of its new place.
 - A thing the memory holds as several objects (a mug body and its handle side) is carried whole when the gripper picks it up, so the put-down mug stays one object with its name, its surface keeps its shape while it rides in the jaws, and its old place is left empty.
 - Two masks from one frame no longer feed the same remembered object, and touching pieces with the same photo and colour are joined, so the ghost next to the bowl on mix2 is gone.
 - Pieces the camera mostly sees through (model-depth bleed, mask slivers) and objects seen only briefly before being carved away are forgotten instead of lingering, so the tape next to the bowl is found on the desk scan with model depth.

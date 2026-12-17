@@ -443,6 +443,8 @@ pub struct Obj {
     /// 메시 파일을 쓴 모양 판(shape_stamp) · 메시 판 번호(쓸 때마다 +1, 뷰어가 다시 받음)
     pub mesh_saved: u32,
     pub mesh_ver: u32,
+    /// 메시 이력(앞 판의 면 종류 · 면 위 점): 다음 판이 앞 종류를 이어 가고 앞 판과의 바뀜을 잼. 짜기는 기록 줄에서
+    pub mesh_hist: std::sync::Arc<std::sync::Mutex<infer::mesh::Hist>>,
 }
 
 impl Obj {
@@ -781,7 +783,7 @@ impl Memory {
                     extent: ext, last_seen: stamp, absent: 0.0, absent_cam: None, absent_spread: false, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_to: None, carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
                     crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![],
                     mdirty: true, solid: Default::default(), hist: Default::default(), emb: None, gcell: g,
-                    views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0,
+                    views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(),
                 });
                 self.centers.add(g, id);
                 self.at.insert(id, (self.objs.len() - 1) as u32);
@@ -934,6 +936,7 @@ impl Memory {
             }
             (o.shape_stamp, o.shape_saved) = (o.shape_stamp.max(p.shape_stamp + 1), p.shape_saved);
             o.mesh_ver = o.mesh_ver.max(p.mesh_ver);
+            o.mesh_hist = p.mesh_hist.clone();
             n += 1;
         }
         // 짝이 없어 받은 id 를 그대로 쓴 물체가 다른 물체가 이어받은 id 와 같을 수 있다(중간 상태에서 이어 쌓은 물체는 지난번 번호대):
@@ -1107,6 +1110,8 @@ impl Memory {
             let (r, t) = carry_delta(&g0.pose, pose);
             o.shape = Some(s.moved(&r, &t));
             o.shape_stamp += 1;
+            // 메시 이력: 다음 놓인 판이 앞 판 점(쥔 순간 틀)을 놓은 자리로 옮겨 견줌
+            o.mesh_hist.lock().unwrap().put = Some((r.map(|row| row.map(|x| x as f32)), t.map(|x| x as f32)));
         }
         o.state = "seen";
         (o.carry, o.carry0) = (None, None);

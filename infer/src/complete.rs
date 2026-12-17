@@ -36,6 +36,9 @@ pub struct Shape {
     /// 세운 회전체(둥근 물체)로 채웠나
     pub rev: bool,
     pub ms: f64,
+    /// 앞 모양을 다시 정합해 둔 것인가(complete_keep) · 그때 새 완성의 점수
+    pub kept: bool,
+    pub new_score: f32,
 }
 
 pub struct Opts {
@@ -65,6 +68,9 @@ impl Default for Opts {
 
 /// 고른 AdaPoinTr 완성이 본 빈 곳을 이 몫보다 많이 채웠을 때만 회전체와 견줌(잘 맞은 완성은 그대로)
 const REV_VIOL: f32 = 0.05;
+
+/// 새 완성이 앞 모양(다시 정합한 것)보다 점수가 이 몫 넘게 낮아야 바꿈
+const KEEP_GAIN: f32 = 0.1;
 
 /// 채점에 쓰는 관측 점 수 상한
 const MAX_OBS: usize = 2048;
@@ -108,6 +114,12 @@ impl Completer {
 
     /// 관측 점(세계, 물체 하나) · 그 물체를 본 시점들 · 책상 높이 → 완성 점(세계)
     pub fn complete(&mut self, obs: &[[f32; 3]], views: &[View], desk_z: f32) -> Result<Shape, String> {
+        self.complete_keep(obs, views, desk_z, None)
+    }
+
+    /// complete 에 앞 모양 prev(지금 기억에 둔 채운 모양)를 함께: 앞 모양을 새 관측 점에 다시 정합(ICP)해 새 완성과 같은 점수로 견주고,
+    /// 새 완성이 KEEP_GAIN 몫 넘게 낫지 않으면 다시 정합한 앞 모양을 낸다(`kept`). 모양은 새 증거가 뚜렷이 나을 때만 바뀐다
+    pub fn complete_keep(&mut self, obs: &[[f32; 3]], views: &[View], desk_z: f32, prev: Option<&[[f32; 3]]>) -> Result<Shape, String> {
         let t0 = std::time::Instant::now();
         // 다른 시점이 그 너머(책상 · 뒤)를 본 관측 점은 깊이 번짐: 완성 입력에서 뺀다(절반 넘게 빠지면 그대로)
         let seen_ok;
@@ -136,6 +148,26 @@ impl Completer {
                     shape.pts = rp;
                     (shape.score, shape.fit_mm, shape.viol, shape.yaw_deg, shape.refined, shape.rev) = (sr, fr * 1000.0, vr, 0.0, false, true);
                 }
+            }
+        }
+        if let Some(prev) = prev.filter(|p| p.len() >= 32) {
+            let nv = views.len().min(MAX_VIEWS);
+            let dims = (self.score.dw, self.score.dh);
+            let sobs = subsample(obs, MAX_OBS, 5);
+            let sc = |pts: &[[f32; 3]]| {
+                let (fit, viol) = score_cpu(&subsample(pts, 4096, 13), &sobs, &views[..nv], dims, desk_z, self.opts.margin, self.opts.mrel);
+                (1000.0 * fit + 40.0 * viol, fit, viol)
+            };
+            let mut old = Shape { pts: prev.to_vec(), score: 0.0, fit_mm: 0.0, viol: 0.0, yaw_deg: 0.0, size_m: 0.0, refined: false, rev: shape.rev, ms: 0.0, kept: false, new_score: 0.0 };
+            icp_onesided(&mut old, &sobs, &views[..nv], dims, desk_z, self.opts.margin, self.opts.mrel);
+            let (sn, ..) = sc(&shape.pts);
+            let (so, fo, vo) = sc(&old.pts);
+            shape.new_score = sn;
+            if sn > so * (1.0 - KEEP_GAIN) {
+                (old.score, old.fit_mm, old.viol, old.new_score, old.kept) = (so, fo * 1000.0, vo, sn, true);
+                shape = old;
+            } else {
+                shape.score = sn;
             }
         }
         shape.ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -250,7 +282,7 @@ impl Completer {
             }
         }
         let (sc, fit, viol, h) = best.ok_or("가설 없음")?;
-        let mut shape = Shape { pts: best_pts, score: sc, fit_mm: fit * 1000.0, viol, yaw_deg: hyp[h].0, size_m: hyp[h].1, refined: false, rev: false, ms: 0.0 };
+        let mut shape = Shape { pts: best_pts, score: sc, fit_mm: fit * 1000.0, viol, yaw_deg: hyp[h].0, size_m: hyp[h].1, refined: false, rev: false, ms: 0.0, kept: false, new_score: 0.0 };
         if self.opts.icp {
             icp_onesided(&mut shape, &sobs, &views[..nv], (dw, dh), desk_z, self.opts.margin, self.opts.mrel);
         }

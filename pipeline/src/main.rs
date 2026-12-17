@@ -3185,7 +3185,8 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
             o.shape_asked = o.cells.len();
             o.shape_top = top;
             let floor_z = o.views.last().map_or(0.0, |v| v.floor_z);
-            shape::submit(shape::Job { id: o.id, pts: p.iter().map(|q| q.0).collect(), views: o.views.clone(), floor_z });
+            let prev = o.shape.as_ref().filter(|s| s.filled).map(|s| s.pts.clone());
+            shape::submit(shape::Job { id: o.id, pts: p.iter().map(|q| q.0).collect(), views: o.views.clone(), floor_z, prev });
         }
         // 완성 점 파일: 모양이 바뀌었거나 쥔 물체의 점 파일을 다시 쓸 때(뷰어가 점과 같은 carry 자세로 옮겨 그림)
         let shape_pts = {
@@ -3206,11 +3207,21 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         let base = format!("objects/O{}", o.id);
         if let Some((sp, obs, desk, moved)) = mesh_src {
             let id = o.id;
+            let hist = o.mesh_hist.clone();
             out::lazy(&dir.join(format!("{base}_mesh.ply")), Box::new(move || {
                 let t0 = Instant::now();
                 // 완성 점은 MESH_SHAPE_N 개로 솎음(메시 칸보다 촘촘해 더 써도 면이 같고 짜기만 느려짐)
                 let sp = sp.map(|v| if v.len() > MESH_SHAPE_N { infer::nn::subsample(&v, MESH_SHAPE_N, id as u64) } else { v.to_vec() });
-                let mut m = infer::mesh::build(sp.as_deref(), &obs, desk);
+                // 앞 판의 면 종류를 이어 가며 짬(쥔 물체는 쥔 순간 모습으로 짜서 지금 집게 자세로 옮김)
+                let mut m = {
+                    let mut h = hist.lock().unwrap();
+                    infer::mesh::build_next(sp.as_deref(), &obs, desk, moved.is_some(), &mut h).map(|b| {
+                        let kind = ["", "상자", "회전체", "칸 채움"][b.kind as usize];
+                        let churn = b.churn_mm.map_or(String::new(), |c| format!(" · 앞 판과 {c:.1} mm"));
+                        common::info!("메시 #{id} 판 {}: {kind}{churn} · 종류 바뀜 {}", h.n, h.flips);
+                        b.mesh
+                    })
+                };
                 if let (Some(m), Some((r, t))) = (m.as_mut(), moved) {
                     for v in m.v.iter_mut() {
                         let q = add(&mv(&r, &[v[0] as f64, v[1] as f64, v[2] as f64]), &t);

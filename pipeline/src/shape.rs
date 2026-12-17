@@ -2,6 +2,7 @@
 //!
 //! 물체의 점 파일을 다시 쓸 때(점이 20 % 넘게 늘었을 때) 그 물체의 관측 점 · 본 시점들을 맡기면, 이 스레드가 AdaPoinTr(pam-infer, 직접 짠
 //! CUDA 커널)로 뒷면 · 가려진 면까지 채운 점을 만들어 돌려준다([`infer::complete`]: 방향 가설 채점 + 관측 점과 겹치게 ICP 정합).
+//! 이미 채운 모양이 있으면 그 모양을 새 점에 다시 정합해 같은 점수로 견주고, 새 완성이 뚜렷이 나을 때만 바꾼다([`Job::prev`]).
 //! 결과는 다음 기록 회차 앞에서 기억에 들어간다(`take`). 결과를 늘 같게 하는 재생(`det`)은 앞 회차에 맡긴 것이 다 끝날 때까지 기다린다.
 use crate::maps::{ObjView, Shape};
 use std::path::Path;
@@ -19,6 +20,8 @@ pub struct Job {
     pub views: Vec<ObjView>,
     /// 바닥(책상) 높이(지도 좌표)
     pub floor_z: f64,
+    /// 지금 기억에 둔 채운 모양(있으면): 새 완성이 이보다 뚜렷이 나을 때만 바꿈([`infer::complete::Completer::complete_keep`])
+    pub prev: Option<std::sync::Arc<Vec<[f32; 3]>>>,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -95,7 +98,7 @@ mod imp {
             }
             let j = queue.remove(0);
             let views: Vec<infer::complete::View> = j.views.iter().map(|v| infer::complete::View { r: v.r, c: v.c, k: v.k, depth: v.depth.clone() }).collect();
-            let res = c.complete(&j.pts, &views, j.floor_z as f32);
+            let res = c.complete_keep(&j.pts, &views, j.floor_z as f32, j.prev.as_deref().map(|v| &v[..]));
             let mut d = DONE.lock().unwrap();
             match res {
                 Ok(s) if s.viol > VIOL_MAX => {
@@ -115,8 +118,16 @@ mod imp {
                         st.1 += s.ms;
                         st.2 = st.2.max(s.ms);
                     }
-                    common::info!("모양 완성 #{}: 점 {} → 16,384 · {:.1} ms · 방향 {:.0}° · 맞음 {:.1} mm · 빈 곳 {:.3}{}", j.id, j.pts.len(), s.ms, s.yaw_deg, s.fit_mm, s.viol, if s.rev { " · 회전체" } else if s.refined { " · ICP" } else { "" });
-                    d.push((j.id, Some(Shape::new(s.pts, s.fit_mm, s.ms as f32))));
+                    if s.kept {
+                        // 새 완성이 뚜렷이 낫지 않음: 앞 모양을 새 점에 다시 정합한 것(정합이 그대로면 모양도 그대로)
+                        common::info!("모양 완성 #{}: 앞 모양 둠(점수 {:.1} ≤ 새 {:.1}) · {:.1} ms · 맞음 {:.1} mm · 빈 곳 {:.3}{}", j.id, s.score, s.new_score, s.ms, s.fit_mm, s.viol, if s.refined { " · 다시 정합" } else { "" });
+                        if s.refined {
+                            d.push((j.id, Some(Shape::new(s.pts, s.fit_mm, s.ms as f32))));
+                        }
+                    } else {
+                        common::info!("모양 완성 #{}: 점 {} → 16,384 · {:.1} ms · 방향 {:.0}° · 맞음 {:.1} mm · 빈 곳 {:.3}{}", j.id, j.pts.len(), s.ms, s.yaw_deg, s.fit_mm, s.viol, if s.rev { " · 회전체" } else if s.refined { " · ICP" } else { "" });
+                        d.push((j.id, Some(Shape::new(s.pts, s.fit_mm, s.ms as f32))));
+                    }
                 }
                 Err(e) => common::info!("모양 완성 #{} 실패: {e}", j.id),
             }
