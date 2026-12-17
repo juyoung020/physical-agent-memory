@@ -185,3 +185,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - After a restart, an object that was held at shutdown keeps its last place as a query candidate, and habitual places fade relative to the object's own last sighting, so a reloaded memory ranks the same as before.
 - Queries say when a name is not in memory (`name_known: false`) instead of offering look-alikes first.
 - The viewer hides the arm and the camera frustum until it has the arm pose, reconnects by itself, and no longer draws the mobile-robot placeholder.
+
+### Security
+- The viewer answers only requests addressed to this machine (loopback, the bind address, its host and Tailscale names) and from its own page: other websites can no longer reset, rebuild or save the map, run searches, or read the memory, and DNS rebinding is refused.
+- Viewer buttons that change state are POST requests with an `X-PAM` header; search and metrics need the header too.
+- A search or file request with Korean or other multi-byte text after a `%` no longer crashes the viewer, oversized request heads are refused, and metric values are cleaned before they are logged.

@@ -778,6 +778,8 @@ function parsePly(buf, normals) {
   return { pos, col, nrm, uv, idx };
 }
 const bufs = g => [g.pos, g.col, g.nrm, g.uv, g.idx].filter(Boolean).map(a => a.buffer);
+// The server answers buttons, search and metrics only with this header (another site's page cannot send it)
+const PAM_HDR = { "X-PAM":"1" }, PAM_POST = { method:"POST", headers:PAM_HDR };
 async function get(url) { const r = await fetch(url); if (!r.ok) throw new Error("http " + r.status); return r.arrayBuffer(); }
 onmessage = async e => {
   const { id, kind, url, normals } = e.data;
@@ -2053,7 +2055,7 @@ async function findRun() {
   if (find.ctl) find.ctl.abort();
   if (!q) { findClear(true); return null; }
   const seq = ++find.seq, ctl = new AbortController(); find.ctl = ctl; find.q = q; find.last = performance.now();
-  const ask = async fast => (await fetch("/api/search?q=" + encodeURIComponent(q) + (fast ? "&fast=1" : ""), { signal:ctl.signal })).json();
+  const ask = async fast => (await fetch("/api/search?q=" + encodeURIComponent(q) + (fast ? "&fast=1" : ""), { signal:ctl.signal, headers:PAM_HDR })).json();
   try {
     let r = await ask(true);
     if (seq !== find.seq) return null;   // a newer query is on its way
@@ -2220,8 +2222,8 @@ setInterval(() => {
   b.style.background = held ? "rgba(240,160,32,.95)" : "rgba(229,72,77,.95)";
   b.style.display = "block";
 }, 250);
-$("b_level").onclick = () => { const b = $("b_level"); b.disabled = true; fetch("/api/level").finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
-$("b_reset").onclick = () => { const b = $("b_reset"); b.disabled = true; fetch("/api/reset").finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
+$("b_level").onclick = () => { const b = $("b_level"); b.disabled = true; fetch("/api/level", PAM_POST).finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
+$("b_reset").onclick = () => { const b = $("b_reset"); b.disabled = true; fetch("/api/reset", PAM_POST).finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
 $("b_panel").onclick = () => togglePanel();
 $("b_q").onclick = () => { quality = quality === "high" ? "low" : "high"; applyQuality(); };
 if (QS.get("ui") === "0") document.body.classList.add("ui-off");
@@ -2382,11 +2384,11 @@ const met = { frames: 0, np: 0, lat: [], clat: [], vlat: [], t0: performance.now
 // freezes: longest gap between animation frames while the scene is changing (data applied within the last second), and main-thread
 // long tasks (> 50 ms, count and longest)
 // ?metrics=1: run boundaries (a new trajectory / octree run) with the page's JS heap; the server adds the board's MemAvailable
-function metEvent(what) { if (QS.get("metrics") === "1") fetch(`/api/metric?event=${encodeURIComponent(what)}&jsmb=${performance.memory ? (performance.memory.usedJSHeapSize / 1048576).toFixed(0) : "-"}`).catch(() => {}); }
+function metEvent(what) { if (QS.get("metrics") === "1") fetch(`/api/metric?event=${encodeURIComponent(what)}&jsmb=${performance.memory ? (performance.memory.usedJSHeapSize / 1048576).toFixed(0) : "-"}`, { headers:PAM_HDR }).catch(() => {}); }
 try { new PerformanceObserver(l => { for (const e of l.getEntries()) { met.lt++; met.ltMax = Math.max(met.ltMax, e.duration); } }).observe({ entryTypes:["longtask"] }); } catch (e) {}
 if (QS.get("metrics") === "1") setInterval(() => {
   const dt = (performance.now() - met.t0) / 1000, qq = (a, p) => { a.sort((x, y) => x - y); return a.length ? a[Math.min(a.length - 1, Math.floor(a.length * p))].toFixed(0) : "-"; };
-  fetch(`/api/metric?fps=${(met.frames / dt).toFixed(1)}&lat50=${qq(met.lat, 0.5)}&lat95=${qq(met.lat, 0.95)}&n=${met.lat.length}&clat50=${qq(met.clat, 0.5)}&clat95=${qq(met.clat, 0.95)}&vlat50=${qq(met.vlat, 0.5)}&vlat95=${qq(met.vlat, 0.95)}&vn=${met.vlat.length}&rms=${(met.rms / Math.max(met.frames, 1)).toFixed(1)}&fms=${(met.fms / Math.max(met.nv, 1)).toFixed(1)}&ams=${(met.ams / Math.max(met.nv, 1)).toFixed(1)}&nv=${met.nv}&kb=${met.kb.toFixed(0)}&gap=${met.gap.toFixed(0)}&lt=${met.lt}&ltmax=${met.ltMax.toFixed(0)}&np=${(met.np / dt).toFixed(0)}&pts=${(oct.drawn / 1e3).toFixed(0)}&mapk=${oct.cur ? (oct.cur.loadedPts / 1e3).toFixed(0) : 0}&jsmb=${performance.memory ? (performance.memory.usedJSHeapSize / 1048576).toFixed(0) : "-"}&lfps=${(lcam.st.drawn / dt).toFixed(1)}&llat50=${qq(lcam.st.lat, 0.5)}&llat95=${qq(lcam.st.lat, 0.95)}&lkbs=${(lcam.st.kb.reduce((a, b) => a + b, 0) / dt).toFixed(0)}&lenc=${(lcam.st.enc.reduce((a, b) => a + b, 0) / Math.max(1, lcam.st.enc.length)).toFixed(2)}`).catch(() => {});
+  fetch(`/api/metric?fps=${(met.frames / dt).toFixed(1)}&lat50=${qq(met.lat, 0.5)}&lat95=${qq(met.lat, 0.95)}&n=${met.lat.length}&clat50=${qq(met.clat, 0.5)}&clat95=${qq(met.clat, 0.95)}&vlat50=${qq(met.vlat, 0.5)}&vlat95=${qq(met.vlat, 0.95)}&vn=${met.vlat.length}&rms=${(met.rms / Math.max(met.frames, 1)).toFixed(1)}&fms=${(met.fms / Math.max(met.nv, 1)).toFixed(1)}&ams=${(met.ams / Math.max(met.nv, 1)).toFixed(1)}&nv=${met.nv}&kb=${met.kb.toFixed(0)}&gap=${met.gap.toFixed(0)}&lt=${met.lt}&ltmax=${met.ltMax.toFixed(0)}&np=${(met.np / dt).toFixed(0)}&pts=${(oct.drawn / 1e3).toFixed(0)}&mapk=${oct.cur ? (oct.cur.loadedPts / 1e3).toFixed(0) : 0}&jsmb=${performance.memory ? (performance.memory.usedJSHeapSize / 1048576).toFixed(0) : "-"}&lfps=${(lcam.st.drawn / dt).toFixed(1)}&llat50=${qq(lcam.st.lat, 0.5)}&llat95=${qq(lcam.st.lat, 0.95)}&lkbs=${(lcam.st.kb.reduce((a, b) => a + b, 0) / dt).toFixed(0)}&lenc=${(lcam.st.enc.reduce((a, b) => a + b, 0) / Math.max(1, lcam.st.enc.length)).toFixed(2)}`, { headers:PAM_HDR }).catch(() => {});
   Object.assign(lcam.st, { drawn:0, got:0, lat:[], clat:[], enc:[], kb:[] });
   met.frames = 0; met.np = 0; met.lat = []; met.clat = []; met.vlat = []; met.rms = met.fms = met.ams = met.nv = met.kb = met.gap = met.lt = met.ltMax = 0; met.t0 = performance.now();
 }, 2000);

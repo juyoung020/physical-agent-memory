@@ -9,17 +9,22 @@
 //! GET /                      the page
 //! GET /api/view?v=<ver>      {"v": ver, "map_v": ver, "view": <view.json>} or {"unchanged": true} (poll; ver = mtime+size)
 //! GET /api/map[?since=<ver>] PGM pixels (row 0 = max y); with since only the changed rows (X-Y0/X-Y1/X-Full)
-//! GET /api/level             the camera is level now: turn the map so the current camera pose is horizontal
-//! GET /api/reset             ask the running pipeline to start over
-//! GET /api/save              write the in-memory memory dir to disk now (`ondevice --serve`)
+//! POST /api/level            the camera is level now: turn the map so the current camera pose is horizontal
+//! POST /api/reset            ask the running pipeline to start over
+//! POST /api/save             write the in-memory memory dir to disk now (`ondevice --serve`)
 //!                            (one program: common::control flags; a separate viewer leaves level.req / reset.req in the dir)
 //! GET /api/walls?x=&y=&yaw=  {"segments": [[ax,ay,bx,by]..], "state": [56 floats], "pose": [x,y,yaw]}
 //! GET /api/depth?path=<rel>  16-bit grey PNG → u16 little-endian pixels (X-W / X-H)
 //! GET /file/<relative path>  any file below the memory dir (PNG crops, PLY points)
 //! GET /api/search?q=<text>   objects ranked against the text (see search.rs); optional k (20) and min score (0.2)
+//! GET /api/metric?...        the page's frame and latency numbers, logged (?metrics=1)
 //! GET /api/files?p=a,b,..   many files below the memory dir in one reply (see pack_files)
 //! GET /stream               SSE: vv (view version) / fpose (pose.json), pushed when they change
 //! GET /bstream              binary deltas per page (changed objects, new trajectory points, changed map tiles, new octree nodes, pose; see delta.rs)
+//!
+//! Every request needs a Host that names this machine (loopback, the --bind address, the machine name, its Tailscale
+//! names and addresses); an Origin, when sent, names the same host; a browser's Sec-Fetch-Site is same-origin or none.
+//! The POST buttons, /api/search and /api/metric also need an `X-PAM` header.
 //!
 //! In one program (`ondevice --serve`) the view comes from [`live`] (structure handed over by the pipeline, JSON built on
 //! request) and every other file from [`memfs`]; a separate viewer reads the folder.
@@ -507,6 +512,13 @@ struct ReqCtx {
     /// /lstream: 실시간 층(장면마다 컬러 · 깊이)이 이 연결을 쥠
     live: bool,
     search: Option<HashMap<String, String>>,
+    /// Host · X-Forwarded-Host(테일스케일 serve 가 붙임) · Origin · Sec-Fetch-Site 머리글(gate 가 봄)
+    host: Option<String>,
+    fwd_host: Option<String>,
+    origin: Option<String>,
+    fetch_site: Option<String>,
+    /// `X-PAM` 머리글이 있음: 다른 사이트 페이지는 이 머리글을 붙여 보낼 수 없다(미리 묻기에 답하지 않으므로)
+    pam: bool,
 }
 thread_local! { static REQ: std::cell::RefCell<ReqCtx> = std::cell::RefCell::new(ReqCtx::default()); }
 
@@ -543,7 +555,11 @@ fn respond(s: &mut Vec<u8>, code: u16, ctype: &str, extra: &str, body: &[u8]) {
         204 => "No Content",
         304 => "Not Modified",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         _ => "Error",
     };
     let ctx = REQ.with(|r| r.borrow().clone());
@@ -555,7 +571,7 @@ fn respond(s: &mut Vec<u8>, code: u16, ctype: &str, extra: &str, body: &[u8]) {
     };
     // no-cache (not no-store): the browser may keep a copy but must revalidate; /file/ and the page answer 304 by ETag
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: {}\r\n{}{}\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: {}\r\n{}{}\r\n",
         code,
         reason,
         ctype,
@@ -617,14 +633,16 @@ fn pack_files(root: &Path, rels: &[&str]) -> Vec<u8> {
     out
 }
 
+/// `%XX` · `+` 풀기. 바이트 단위로 보므로 여러 바이트 글자(한글 등)가 섞여도 문자열 경계에서 자르지 않는다
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() + 0 && i + 2 <= b.len() - 1 {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(h << 4 | l);
                 i += 3;
                 continue;
             }
@@ -632,7 +650,137 @@ fn percent_decode(s: &str) -> String {
         out.push(if b[i] == b'+' { b' ' } else { b[i] });
         i += 1;
     }
-    String::from_utf8_lossy(&out).to_string()
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 요청 머리(요청 줄 + 머리글) 상한: 넘으면 431 로 답하고 연결을 닫는다
+const MAX_HEAD: usize = 16 << 10;
+/// 요청 본문 상한(버튼 POST 는 본문이 없다): 넘으면 413
+const MAX_BODY: usize = 4 << 10;
+
+/// 이 서버가 답하는 이름: 루프백 말고 `--bind` 주소 · 이 기계 이름 · 바깥으로 나가는 주소 · 테일스케일 이름과 주소(실행 중에 알아냄, `learn_hosts`)
+static HOSTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Host 머리글 · Origin 의 `이름[:포트]` → 소문자 이름(포트 · 끝 점 · IPv6 괄호 뺌)
+fn host_name(authority: &str) -> String {
+    let a = authority.trim().to_ascii_lowercase();
+    let h = match a.strip_prefix('[') {
+        Some(r) => r.split(']').next().unwrap_or("").to_string(),
+        None => match a.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') && p.bytes().all(|c| c.is_ascii_digit()) => h.to_string(),
+            _ => a,
+        },
+    };
+    h.trim_end_matches('.').to_string()
+}
+
+fn host_known(name: &str, hosts: &[String]) -> bool {
+    matches!(name, "localhost" | "127.0.0.1" | "::1") || hosts.iter().any(|h| h == name)
+}
+
+/// 요청을 받을지: Host 가 이 기계 이름이어야 하고(DNS 다시 묶기 막음), Origin 이 있으면 같은 이름이어야 하며,
+/// 브라우저가 Sec-Fetch-Site 로 다른 사이트에서 온 요청이라 밝히면 거절한다
+fn gate(ctx: &ReqCtx, hosts: &[String]) -> Result<(), &'static str> {
+    let host = host_name(ctx.host.as_deref().ok_or("no Host header")?);
+    if !host_known(&host, hosts) {
+        return Err("unknown Host");
+    }
+    // 테일스케일 serve 가 앞에 있으면 페이지 주소는 X-Forwarded-Host 쪽
+    let fwd = ctx.fwd_host.as_deref().map(host_name).filter(|f| host_known(f, hosts));
+    if let Some(o) = &ctx.origin {
+        let a = o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")).ok_or("foreign Origin")?;
+        let on = host_name(a);
+        if on != host && Some(&on) != fwd.as_ref() {
+            return Err("foreign Origin");
+        }
+    }
+    if let Some(f) = &ctx.fetch_site {
+        if f != "same-origin" && f != "none" {
+            return Err("cross-site request");
+        }
+    }
+    Ok(())
+}
+
+/// 이 기계가 불릴 이름을 모은다: `--bind` 주소, 기계 이름, 바깥으로 나가는 주소는 바로, 테일스케일 이름 · 주소는 뒤 스레드에서(`tailscale status --json`)
+fn learn_hosts(bind: &str) {
+    let add = |v: Vec<String>| {
+        let mut h = HOSTS.lock().unwrap();
+        for x in v {
+            let x = host_name(&x);
+            if !x.is_empty() && !h.contains(&x) {
+                h.push(x);
+            }
+        }
+    };
+    let mut v = vec![];
+    if !matches!(bind, "" | "0.0.0.0" | "::" | "[::]") {
+        v.push(bind.to_string());
+    }
+    v.extend(std::env::var("COMPUTERNAME").ok());
+    v.extend(std::env::var("HOSTNAME").ok());
+    v.extend(fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()));
+    // 바깥으로 나가는 주소(문서용 주소로 connect 만, 패킷은 나가지 않음): --bind 0.0.0.0 일 때 LAN 주소로 여는 페이지
+    if let Ok(u) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if u.connect("192.0.2.1:9").is_ok() {
+            v.extend(u.local_addr().ok().map(|a| a.ip().to_string()));
+        }
+    }
+    add(v);
+    let _ = std::thread::Builder::new().name("hosts".into()).spawn(move || {
+        let run = |exe: &str| std::process::Command::new(exe).args(["status", "--json"]).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success());
+        let Some(o) = run("tailscale").or_else(|| run("C:\\Program Files\\Tailscale\\tailscale.exe")) else { return };
+        let Ok(j) = serde_json::from_slice::<serde_json::Value>(&o.stdout) else { return };
+        let me = &j["Self"];
+        let mut v = vec![];
+        if let Some(d) = me["DNSName"].as_str() {
+            let d = d.trim_end_matches('.');
+            v.push(d.to_string());
+            v.extend(d.split('.').next().map(str::to_string));
+        }
+        v.extend(me["HostName"].as_str().map(str::to_string));
+        v.extend(me["TailscaleIPs"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)));
+        add(v);
+    });
+}
+
+/// 요청 머리(끝 빈 줄 앞까지) → (요청 줄, 문맥, 본문 길이)
+fn parse_head(text: &str) -> (String, ReqCtx, usize) {
+    let mut lines = text.split("\r\n");
+    let line = lines.next().unwrap_or("").to_string();
+    let mut ctx = ReqCtx { keep: line.trim_end().ends_with("HTTP/1.1"), ..Default::default() };
+    let mut body = 0;
+    for h in lines {
+        let Some((k, v)) = h.split_once(':') else { continue };
+        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+        match k.as_str() {
+            "accept-encoding" => ctx.gzip = v.split(',').any(|e| e.trim().split(';').next() == Some("gzip")),
+            "if-none-match" => ctx.if_none_match = Some(v.to_string()),
+            "connection" => {
+                let v = v.to_ascii_lowercase();
+                if v.contains("close") {
+                    ctx.keep = false;
+                } else if v.contains("keep-alive") {
+                    ctx.keep = true;
+                }
+            }
+            "host" => ctx.host = Some(v.to_string()),
+            "x-forwarded-host" => ctx.fwd_host = Some(v.split(',').next().unwrap_or("").trim().to_string()),
+            "origin" => ctx.origin = Some(v.to_string()),
+            "sec-fetch-site" => ctx.fetch_site = Some(v.to_ascii_lowercase()),
+            "x-pam" => ctx.pam = true,
+            // 읽을 수 없는 길이는 상한 넘김으로(413)
+            "content-length" => body = v.parse().unwrap_or(usize::MAX),
+            "transfer-encoding" => body = usize::MAX,
+            _ => {}
+        }
+    }
+    (line, ctx, body)
+}
+
+/// 로그에 남길 질의 값: 숫자 · 영문 · `._-` 만, 32 자까지(줄 바꿈이나 제어 문자로 로그를 꾸밀 수 없게)
+fn log_safe(v: &str) -> String {
+    v.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).take(32).collect()
 }
 
 fn parse_query(q: &str) -> HashMap<String, String> {
@@ -660,10 +808,17 @@ fn handle_one(s: &mut Vec<u8>, st: &Arc<State>, line: &str) {
     let mut s = s;
     let mut parts = line.split_whitespace();
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
-    if method != "GET" {
-        return respond(&mut s, 400, "text/plain", "", b"GET only");
-    }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    // 상태를 바꾸는 버튼(지도 지움 · 다시 쌓기 · 디스크 쓰기)은 POST 만, 인코더를 돌리거나 로그를 쓰는 요청까지는 X-PAM 머리글이 있어야:
+    // 다른 사이트 페이지의 <img> · 폼 · fetch 는 이 머리글을 붙일 수 없다
+    let action = matches!(path, "/api/reset" | "/api/level" | "/api/save");
+    let marked = action || matches!(path, "/api/search" | "/api/search-now" | "/api/metric");
+    if method != if action { "POST" } else { "GET" } {
+        return respond(&mut s, 405, "text/plain", if action { "Allow: POST\r\n" } else { "Allow: GET\r\n" }, b"method not allowed");
+    }
+    if marked && !REQ.with(|r| r.borrow().pam) {
+        return respond(&mut s, 403, "text/plain", "", b"X-PAM header required");
+    }
     let q = parse_query(query);
     match path {
         "/" | "/index.html" => respond_static(&mut s, "text/html; charset=utf-8", index_html(arm_run(st))),
@@ -697,11 +852,11 @@ fn handle_one(s: &mut Vec<u8>, st: &Arc<State>, line: &str) {
         "/api/search-now" => search_reply(&mut s, &st, &q, false),
         // ?metrics=1 page: frames drawn and pose → screen latency every 2 s, logged here (measuring on the board screen)
         "/api/metric" => {
-            let g = |k: &str| q.get(k).map_or("-", |v| v.as_str());
+            let g = |k: &str| q.get(k).map_or("-".to_string(), |v| log_safe(v));
             // MemAvailable of this machine (board): run boundaries are logged with it to tell memory pressure from viewer work
             let avail = fs::read_to_string("/proc/meminfo").ok().and_then(|m| m.lines().find(|l| l.starts_with("MemAvailable:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())).map_or("-".to_string(), |kb| (kb / 1024).to_string());
             if let Some(e) = q.get("event") {
-                eprintln!("viewer event: {e}, js heap {} MB, MemAvailable {avail} MB", g("jsmb"));
+                eprintln!("viewer event: {}, js heap {} MB, MemAvailable {avail} MB", log_safe(e), g("jsmb"));
                 return respond(&mut s, 204, "text/plain", "", b"");
             }
             eprintln!("viewer: {} fps (render {} ms), pose updates {}/s, pose→screen p50 {} p95 {} ms (n {}), camera→screen p50 {} p95 {} ms, map→screen p50 {} p95 {} ms (n {}), view {} × fetch {} ms + apply {} ms, {} KB, max frame gap {} ms, long tasks {} (max {} ms), points drawn {} k / loaded {} k, js heap {} MB, MemAvailable {} MB, live layer {} fps, frame→screen p50 {} p95 {} ms, {} KB/s, encode {} ms", g("fps"), g("rms"), g("np"), g("lat50"), g("lat95"), g("n"), g("clat50"), g("clat95"), g("vlat50"), g("vlat95"), g("vn"), g("nv"), g("fms"), g("ams"), g("kb"), g("gap"), g("lt"), g("ltmax"), g("pts"), g("mapk"), g("jsmb"), avail, g("lfps"), g("llat50"), g("llat95"), g("lkbs"), g("lenc"));
@@ -959,7 +1114,7 @@ fn search_thread(st: Arc<State>, out: std::sync::mpsc::Sender<(u64, Vec<u8>)>, w
                     Some((_, b)) => b.clone(),
                     None => {
                         let b = pool.install(|| {
-                            REQ.with(|r| *r.borrow_mut() = ReqCtx { gzip: j.ctx.gzip, keep: j.ctx.keep, ..Default::default() });
+                            REQ.with(|r| *r.borrow_mut() = ReqCtx { gzip: j.ctx.gzip, keep: j.ctx.keep, pam: true, ..Default::default() });
                             let mut out = Vec::new();
                             let line = format!("GET /api/search-now?{} HTTP/1.1", j.q.iter().map(|(k, v)| format!("{k}={}", enc_uri(v))).collect::<Vec<_>>().join("&"));
                             handle_one(&mut out, &st, &line);
@@ -1015,6 +1170,7 @@ impl Server {
             text_src: search_model.clone().map(|m| (m, vocab.clone())),
             #[cfg(feature = "search")]
             text_enc: std::sync::OnceLock::new() });
+        learn_hosts(&bind);
         let l = TcpListener::bind((bind.as_str(), port)).unwrap_or_else(|e| {
             eprintln!("cannot listen on {}:{}: {}", bind, port, e);
             std::process::exit(1);
@@ -1144,29 +1300,36 @@ impl Server {
             }
             return;
         }
+        // 답하고 연결을 닫음(머리가 너무 큼 · 본문이 너무 큼 · 받지 않는 요청)
+        let refuse = |c: &mut Conn, code: u16, why: &str| {
+            REQ.with(|r| *r.borrow_mut() = ReqCtx::default());
+            respond(&mut c.out, code, "text/plain", "", why.as_bytes());
+            c.inb.clear();
+            c.keep = false;
+        };
         while !c.busy && c.keep {
-            let Some(end) = c.inb.windows(4).position(|w| w == b"\r\n\r\n") else { break };
-            let req: Vec<u8> = c.inb.drain(..end + 4).collect();
-            let text = String::from_utf8_lossy(&req);
-            let mut lines = text.split("\r\n");
-            let line = lines.next().unwrap_or("").to_string();
-            let mut ctx = ReqCtx { keep: line.trim_end().ends_with("HTTP/1.1"), ..Default::default() };
-            for h in lines {
-                let Some((k, v)) = h.split_once(':') else { continue };
-                let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
-                match k.as_str() {
-                    "accept-encoding" => ctx.gzip = v.split(',').any(|e| e.trim().split(';').next() == Some("gzip")),
-                    "if-none-match" => ctx.if_none_match = Some(v.to_string()),
-                    "connection" => {
-                        let v = v.to_ascii_lowercase();
-                        if v.contains("close") {
-                            ctx.keep = false;
-                        } else if v.contains("keep-alive") {
-                            ctx.keep = true;
-                        }
-                    }
-                    _ => {}
+            let Some(end) = c.inb.windows(4).position(|w| w == b"\r\n\r\n") else {
+                if c.inb.len() > MAX_HEAD {
+                    refuse(c, 431, "request head too large");
                 }
+                break;
+            };
+            if end > MAX_HEAD {
+                refuse(c, 431, "request head too large");
+                break;
+            }
+            let (line, ctx, body) = parse_head(&String::from_utf8_lossy(&c.inb[..end]));
+            if body > MAX_BODY {
+                refuse(c, 413, "request body too large");
+                break;
+            }
+            if c.inb.len() < end + 4 + body {
+                break; // 본문이 아직 다 오지 않음
+            }
+            c.inb.drain(..end + 4 + body);
+            if let Err(why) = gate(&ctx, &HOSTS.lock().unwrap()) {
+                refuse(c, 403, why);
+                break;
             }
             REQ.with(|r| *r.borrow_mut() = ctx);
             let mut out = Vec::new();
@@ -1185,7 +1348,7 @@ impl Server {
                 let head = if bin {
                     "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n"
                 } else {
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n"
                 };
                 c.out.extend_from_slice(head.as_bytes());
                 c.stream = true;
@@ -1486,5 +1649,107 @@ mod tests {
         assert_eq!(u(rd(4)), u32::MAX);   // outside the folder: refused like a missing file
         assert_eq!(i, b.len());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn percent_decode_multibyte() {
+        assert_eq!(percent_decode("%ED%95%9C+a"), "한 a");
+        // 여러 바이트 글자가 % 바로 뒤 · 끝에 와도 멈추지 않음
+        assert_eq!(percent_decode("%한"), "%한");
+        assert_eq!(percent_decode("한%"), "한%");
+        assert_eq!(percent_decode("a%2"), "a%2");
+        assert_eq!(percent_decode("%e1%"), "\u{fffd}%");
+        assert_eq!(parse_query("q=%EC%BB%B5&k=3")["q"], "컵");
+    }
+
+    #[test]
+    fn host_names() {
+        assert_eq!(host_name("LocalHost:8092"), "localhost");
+        assert_eq!(host_name("[::1]:8092"), "::1");
+        assert_eq!(host_name("box.example.ts.net."), "box.example.ts.net");
+        assert_eq!(host_name("100.64.0.1"), "100.64.0.1");
+    }
+
+    fn ctx(head: &str) -> ReqCtx {
+        parse_head(&format!("GET / HTTP/1.1\r\n{head}")).1
+    }
+
+    #[test]
+    fn gate_checks_host_origin_and_site() {
+        let hosts = vec!["box.example.ts.net".to_string(), "100.64.0.1".to_string()];
+        assert!(gate(&ctx("Host: 127.0.0.1:8092"), &hosts).is_ok());
+        assert!(gate(&ctx("Host: box.example.ts.net\r\nOrigin: https://box.example.ts.net\r\nSec-Fetch-Site: same-origin"), &hosts).is_ok());
+        // 테일스케일 serve 가 Host 를 루프백으로 바꿔 넘긴 경우: 페이지 주소는 X-Forwarded-Host
+        assert!(gate(&ctx("Host: 127.0.0.1:8092\r\nX-Forwarded-Host: box.example.ts.net\r\nOrigin: https://box.example.ts.net"), &hosts).is_ok());
+        assert!(gate(&ctx("Accept: */*"), &hosts).is_err()); // Host 없음
+        assert!(gate(&ctx("Host: evil.example:8092"), &hosts).is_err()); // DNS 다시 묶기
+        assert!(gate(&ctx("Host: 127.0.0.1:8092\r\nOrigin: https://evil.example"), &hosts).is_err());
+        assert!(gate(&ctx("Host: 127.0.0.1:8092\r\nOrigin: null"), &hosts).is_err());
+        assert!(gate(&ctx("Host: 127.0.0.1:8092\r\nX-Forwarded-Host: evil.example\r\nOrigin: https://evil.example"), &hosts).is_err());
+        assert!(gate(&ctx("Host: 127.0.0.1:8092\r\nSec-Fetch-Site: cross-site"), &hosts).is_err());
+        assert!(gate(&ctx("Host: 127.0.0.1:8092\r\nSec-Fetch-Site: same-site"), &hosts).is_err());
+    }
+
+    #[test]
+    fn head_fields() {
+        let (line, c, body) = parse_head("POST /api/reset HTTP/1.1\r\nHost: x\r\nX-PAM: 1\r\nContent-Length: 0");
+        assert_eq!(line, "POST /api/reset HTTP/1.1");
+        assert!(c.pam && c.keep && body == 0);
+        assert_eq!(parse_head("POST / HTTP/1.1\r\nTransfer-Encoding: chunked").2, usize::MAX);
+        assert_eq!(parse_head("POST / HTTP/1.1\r\nContent-Length: x").2, usize::MAX);
+    }
+
+    #[test]
+    fn log_values_are_plain() {
+        assert_eq!(log_safe("12.5"), "12.5");
+        assert_eq!(log_safe("1\nviewer: fake line\u{1b}[31m"), "1viewerfakeline31m");
+        assert_eq!(log_safe(&"9".repeat(100)).len(), 32);
+    }
+
+    /// 8492 에 진짜 서버를 띄워 소켓으로 묻는다(8092 · 8093 은 실시간 서버 몫)
+    fn ask(req: &[u8]) -> String {
+        use std::sync::Once;
+        static UP: Once = Once::new();
+        UP.call_once(|| {
+            let d = std::env::temp_dir().join(format!("sgview_gate_{}", std::process::id()));
+            fs::create_dir_all(&d).unwrap();
+            let c = Config { dir: Some(d.to_string_lossy().into_owned()), port: 8492, bind: "127.0.0.1".into(), ..Default::default() };
+            std::thread::spawn(move || serve(c));
+            for _ in 0..100 {
+                if TcpStream::connect("127.0.0.1:8492").is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let mut s = TcpStream::connect("127.0.0.1:8492").unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = s.write_all(req);
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[test]
+    fn server_refuses_foreign_and_oversized_requests() {
+        let local = "Host: 127.0.0.1:8492\r\nConnection: close";
+        let page = ask(format!("GET / HTTP/1.1\r\n{local}\r\n\r\n").as_bytes());
+        assert!(page.starts_with("HTTP/1.1 200"), "{page:.80}");
+        assert!(!page.to_ascii_lowercase().contains("access-control-allow-origin"));
+        assert!(ask(b"GET /api/view HTTP/1.1\r\nHost: attacker.example:8492\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 403"));
+        assert!(ask(format!("GET /file/view.json HTTP/1.1\r\n{local}\r\nOrigin: http://attacker.example\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 403"));
+        // 상태를 바꾸는 버튼: GET 은 405, 머리글 없는 POST 는 403, 머리글 있는 POST 만 받음
+        assert!(ask(format!("GET /api/reset HTTP/1.1\r\n{local}\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 405"));
+        assert!(ask(format!("POST /api/reset HTTP/1.1\r\n{local}\r\nContent-Length: 0\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 403"));
+        assert!(ask(format!("POST /api/save HTTP/1.1\r\n{local}\r\nX-PAM: 1\r\nContent-Length: 2\r\n\r\n{{}}").as_bytes()).starts_with("HTTP/1.1 200"));
+        assert!(ask(format!("GET /api/search?q=cup HTTP/1.1\r\n{local}\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 403"));
+        assert!(ask(format!("GET /api/metric?event=%0Afake HTTP/1.1\r\n{local}\r\nX-PAM: 1\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 204"));
+        // 여러 바이트 글자 질의가 서버를 죽이지 않음
+        assert!(ask(format!("GET /api/search?fast=1&q=%한 HTTP/1.1\r\n{local}\r\nX-PAM: 1\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 200"));
+        // 끝없는 머리: 431 로 끊음
+        let big = format!("GET / HTTP/1.1\r\n{local}\r\nX-Pad: {}\r\n\r\n", "a".repeat(MAX_HEAD + 10));
+        assert!(ask(big.as_bytes()).starts_with("HTTP/1.1 431"));
+        assert!(ask(format!("POST /api/level HTTP/1.1\r\n{local}\r\nX-PAM: 1\r\nContent-Length: 999999\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 413"));
+        assert!(page.contains("PAM_POST"));
     }
 }
