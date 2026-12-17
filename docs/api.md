@@ -25,7 +25,7 @@ It listens on 127.0.0.1 by default; Tailscale serve or `--bind` makes it reachab
 
 Every request needs a `Host` that names this machine: loopback, the `--bind` address, the machine name, its outgoing address, or its Tailscale names and addresses (read at start from `tailscale status --json`).
 An `Origin`, when sent, names the same host (or the `X-Forwarded-Host` Tailscale serve adds), and a browser's `Sec-Fetch-Site` is `same-origin` or `none`; other requests get 403.
-The POST endpoints, `/api/search` and `/api/metric` also need an `X-PAM` header. Request heads are capped at 16 KB (431) and bodies at 4 KB (413).
+The POST endpoints, `/api/search` and `/api/metric` also need an `X-PAM` header. Request heads are capped at 16 KB (431), bodies at 4 KB (413) and open connections at 256; `/api/walls` takes finite numbers and clamps the position to the map plus 4 m.
 
 ```bash
 curl -s -H 'X-PAM: 1' 'http://127.0.0.1:8092/api/search?q=%EC%BB%B5'

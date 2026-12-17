@@ -195,3 +195,4 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The viewer answers only requests addressed to this machine (loopback, the bind address, its host and Tailscale names) and from its own page: other websites can no longer reset, rebuild or save the map, run searches, or read the memory, and DNS rebinding is refused.
 - Viewer buttons that change state are POST requests with an `X-PAM` header; search and metrics need the header too.
 - A search or file request with Korean or other multi-byte text after a `%` no longer crashes the viewer, oversized request heads are refused, and metric values are cleaned before they are logged.
+- A wall request with an infinite or far-off position no longer hangs the viewer, open connections are capped at 256, and a large reply that takes longer than 5 s is no longer cut off.

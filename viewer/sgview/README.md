@@ -16,7 +16,7 @@ target/release/ondevice view <memory_dir> [--port 8080] [--bind 127.0.0.1] [--se
 
 - Host 머리글이 이 기계 이름일 때만 답한다: 루프백, `--bind` 주소, 기계 이름, 바깥으로 나가는 주소, 테일스케일 이름 · 주소(시작할 때 `tailscale status --json` 으로 알아냄). Origin 이 오면 같은 이름(또는 테일스케일 serve 가 붙인 X-Forwarded-Host)이어야 하고, 브라우저의 Sec-Fetch-Site 는 same-origin · none 이어야 한다. 그 밖은 403.
 - 버튼(`/api/reset` · `/api/level` · `/api/save`)은 POST + `X-PAM` 머리글, `/api/search` · `/api/metric` 은 GET + `X-PAM` 머리글.
-- 요청 머리는 16 KB, 본문은 4 KB 까지(넘으면 431 · 413 으로 답하고 연결을 닫음). `/api/metric` 값은 영숫자 · `._-` 32 자로 잘라 로그에 쓴다.
+- 요청 머리는 16 KB, 본문은 4 KB 까지(넘으면 431 · 413 으로 답하고 연결을 닫음), 열린 연결은 256 개까지. `/api/walls` 의 x · y · yaw 는 유한한 수만 받고 자리는 지도 가장자리 + 4 m 안으로 자른다. `/api/metric` 값은 영숫자 · `._-` 32 자로 잘라 로그에 쓴다.
 
 ## 받기: 바뀐 몫만 이진으로(`/bstream`)
 

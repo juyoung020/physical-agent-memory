@@ -438,10 +438,17 @@ fn json_f64s(v: &[f64]) -> String {
     s
 }
 
+/// `/api/walls` 의 x · y · yaw: 유한한 수만 받고(없으면 0), 자리는 지도 가장자리 + 최대 거리(4 m) 안으로 자른다.
+/// 광선 칸 걸음이 지도 크기에 묶인다(x=inf 면 광선이 끝나지 않아 서버 루프가 멈추던 것)
+fn wall_pose(q: &HashMap<String, String>, wm: &WallMap) -> Option<[f64; 3]> {
+    let get = |k: &str| q.get(k).map_or(Some(0.0), |v| v.parse::<f64>().ok().filter(|x| x.is_finite()));
+    let (x, y, yaw) = (get("x")?, get("y")?, get("yaw")?);
+    Some([x.clamp(wm.ox - 4.0, wm.ox + wm.w as f64 * wm.res + 4.0), y.clamp(wm.oy - 4.0, wm.oy + wm.h as f64 * wm.res + 4.0), yaw])
+}
+
 fn walls_json(st: &State, q: &HashMap<String, String>) -> Option<String> {
     let wm = wall_map(st)?;
-    let get = |k: &str| q.get(k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-    let pose = [get("x"), get("y"), get("yaw")];
+    let pose = wall_pose(q, &wm)?;
     let out: [f32; WALL_STATE_LEN] = walls::wall_state(&walls::Grid { cells: &wm.cells, w: wm.w, h: wm.h, res: wm.res, ox: wm.ox, oy: wm.oy }, &wm.segs, &pose);
     let segs: Vec<String> = wm.segs.chunks(4).map(|c| json_f64s(c)).collect();
     let state: Vec<String> = out.iter().map(|x| format!("{:.5}", x)).collect();
@@ -519,6 +526,8 @@ struct ReqCtx {
     fetch_site: Option<String>,
     /// `X-PAM` 머리글이 있음: 다른 사이트 페이지는 이 머리글을 붙여 보낼 수 없다(미리 묻기에 답하지 않으므로)
     pam: bool,
+    /// 검색 스레드가 부른 요청(`/api/search-now` 는 이것만 받음: 인코더를 루프 스레드에서 돌리지 않게)
+    internal: bool,
 }
 thread_local! { static REQ: std::cell::RefCell<ReqCtx> = std::cell::RefCell::new(ReqCtx::default()); }
 
@@ -657,6 +666,8 @@ fn percent_decode(s: &str) -> String {
 const MAX_HEAD: usize = 16 << 10;
 /// 요청 본문 상한(버튼 POST 는 본문이 없다): 넘으면 413
 const MAX_BODY: usize = 4 << 10;
+/// 열린 연결 상한
+const MAX_CONNS: usize = 256;
 
 /// 이 서버가 답하는 이름: 루프백 말고 `--bind` 주소 · 이 기계 이름 · 바깥으로 나가는 주소 · 테일스케일 이름과 주소(실행 중에 알아냄, `learn_hosts`)
 static HOSTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -849,7 +860,7 @@ fn handle_one(s: &mut Vec<u8>, st: &Arc<State>, line: &str) {
         // full answer (the query encoded, search thread) is worth asking for; the page shows this one while it types
         "/api/search" if q.get("fast").is_some_and(|v| v == "1") => search_reply(&mut s, &st, &q, true),
         "/api/search" => REQ.with(|r| r.borrow_mut().search = Some(q)),
-        "/api/search-now" => search_reply(&mut s, &st, &q, false),
+        "/api/search-now" if REQ.with(|r| r.borrow().internal) => search_reply(&mut s, &st, &q, false),
         // ?metrics=1 page: frames drawn and pose → screen latency every 2 s, logged here (measuring on the board screen)
         "/api/metric" => {
             let g = |k: &str| q.get(k).map_or("-".to_string(), |v| log_safe(v));
@@ -1114,7 +1125,7 @@ fn search_thread(st: Arc<State>, out: std::sync::mpsc::Sender<(u64, Vec<u8>)>, w
                     Some((_, b)) => b.clone(),
                     None => {
                         let b = pool.install(|| {
-                            REQ.with(|r| *r.borrow_mut() = ReqCtx { gzip: j.ctx.gzip, keep: j.ctx.keep, pam: true, ..Default::default() });
+                            REQ.with(|r| *r.borrow_mut() = ReqCtx { gzip: j.ctx.gzip, keep: j.ctx.keep, pam: true, internal: true, ..Default::default() });
                             let mut out = Vec::new();
                             let line = format!("GET /api/search-now?{} HTTP/1.1", j.q.iter().map(|(k, v)| format!("{k}={}", enc_uri(v))).collect::<Vec<_>>().join("&"));
                             handle_one(&mut out, &st, &line);
@@ -1238,6 +1249,11 @@ impl Server {
 
     fn accept(&mut self, poll: &mut common::rt::Poll) {
         while let Ok((c, _)) = self.l.accept() {
+            // 열린 연결 상한: 넘으면 새 연결은 받자마자 닫는다(fd · 보낼 버퍼가 끝없이 늘지 않게)
+            if self.conns.len() >= MAX_CONNS {
+                drop(c);
+                continue;
+            }
             let _ = c.set_nonblocking(true);
             let _ = c.set_nodelay(true);
             let id = self.next;
@@ -1384,7 +1400,10 @@ impl Server {
         while c.off < c.out.len() {
             match c.s.write(&c.out[c.off..]) {
                 Ok(0) => break,
-                Ok(n) => c.off += n,
+                Ok(n) => {
+                    c.off += n;
+                    c.last = Instant::now(); // 보내는 중인 큰 답은 쉬는 연결이 아님
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => {
@@ -1700,6 +1719,22 @@ mod tests {
     }
 
     #[test]
+    fn wall_pose_is_finite_and_near_the_map() {
+        let wm = WallMap { ver: String::new(), ig_key: String::new(), w: 100, h: 100, res: 0.05, ox: -2.5, oy: -2.5, cells: vec![0; 100 * 100], segs: vec![], theta: 0.0 };
+        let q = |s: &str| parse_query(s);
+        assert!(wall_pose(&q("x=inf&y=1"), &wm).is_none());
+        assert!(wall_pose(&q("x=1&yaw=NaN"), &wm).is_none());
+        let p = wall_pose(&q("x=2e8&y=-1e300"), &wm).unwrap();
+        assert_eq!(p, [6.5, -6.5, 0.0]);
+        // 잘린 자리에서는 광선이 바로 끝난다
+        let t = Instant::now();
+        let g = walls::Grid { cells: &wm.cells, w: wm.w, h: wm.h, res: wm.res, ox: wm.ox, oy: wm.oy };
+        let _ = walls::wall_state(&g, &wm.segs, &p);
+        assert!(t.elapsed() < Duration::from_secs(1));
+        assert_eq!(wall_pose(&q(""), &wm), Some([0.0, 0.0, 0.0]));
+    }
+
+    #[test]
     fn log_values_are_plain() {
         assert_eq!(log_safe("12.5"), "12.5");
         assert_eq!(log_safe("1\nviewer: fake line\u{1b}[31m"), "1viewerfakeline31m");
@@ -1743,6 +1778,7 @@ mod tests {
         assert!(ask(format!("POST /api/reset HTTP/1.1\r\n{local}\r\nContent-Length: 0\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 403"));
         assert!(ask(format!("POST /api/save HTTP/1.1\r\n{local}\r\nX-PAM: 1\r\nContent-Length: 2\r\n\r\n{{}}").as_bytes()).starts_with("HTTP/1.1 200"));
         assert!(ask(format!("GET /api/search?q=cup HTTP/1.1\r\n{local}\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 403"));
+        assert!(ask(format!("GET /api/search-now?q=cup HTTP/1.1\r\n{local}\r\nX-PAM: 1\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 404"));
         assert!(ask(format!("GET /api/metric?event=%0Afake HTTP/1.1\r\n{local}\r\nX-PAM: 1\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 204"));
         // 여러 바이트 글자 질의가 서버를 죽이지 않음
         assert!(ask(format!("GET /api/search?fast=1&q=%한 HTTP/1.1\r\n{local}\r\nX-PAM: 1\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 200"));
