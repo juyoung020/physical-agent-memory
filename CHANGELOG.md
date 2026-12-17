@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- README shows the arm moving the front cup behind its base, driven from `pam-arm drive` data alone (`arm/drive/cup_front_to_back.json`).
 - `pam-arm drive` hands over object geometry as data: `shape` (true body centre against the bounding box, sections, wall and opening of a cup, rim height, handle and its hole, centre of mass, the sim collision model next to the true mesh), `grasps` (ranked pinches across the body, on a rim or a handle that fit the jaws, with tip, closing direction, gripper angles, joints, contact parts, slip risk and clearance), `probe` (surfaces along a ray) and `reach` (closing directions and tilt possible at a point); `--memory <dir>` does the same for the memory's object meshes.
 - Drive reports name the part of the object that is touched (rim top, outer or inner wall, handle, base, places the collision model fills), show the closing direction, and measure against a declared `goal.grasp`.
 - `arm/scenes/pick_cup.txt` and `arm/drive/mug_behind.json`: a mug carried by its handle from the front to behind the base.
