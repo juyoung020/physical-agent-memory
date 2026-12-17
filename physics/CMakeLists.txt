@@ -35,7 +35,7 @@ endif()
 set(CMAKE_CUDA_FLAGS_RELEASE "-O3")
 
 # CPU 코드 (MuJoCo 모델 옮기기 · 계획 C ABI · 세계 C ABI): 정적 · 공유 라이브러리가 같이 쓴다
-add_library(pamcpu_obj OBJECT src/host.cpp src/plan.cpp src/sim.cpp)
+add_library(pamcpu_obj OBJECT src/host.cpp src/plan.cpp src/sim.cpp src/liquid.cpp)
 target_include_directories(pamcpu_obj PUBLIC include ${MUJOCO_DIR}/include PRIVATE src)
 set_target_properties(pamcpu_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
 

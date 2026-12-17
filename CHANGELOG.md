@@ -6,6 +6,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- README opens with one continuous demo: from an empty memory the arm maps the desk, the objects register one by one, then it pours water from one mug into another and sets the mug down.
+- Water in `pam-arm drive`: a scene line `liquid <object> <particles>` fills a cup with small spheres that the physics moves along with the arm; `goal.pour_into` reports how much ended in the target and how much spilled.
+- `arm/scenes/pour.txt` and `arm/drive/pour_water.json`: pour from the filled mug into the other mug and set it down beside it.
+- The viewer draws the water of a `pam-arm drive --view` session.
 - README shows the arm moving the front cup behind its base, driven from `pam-arm drive` data alone (`arm/drive/cup_front_to_back.json`).
 - `pam-arm drive` hands over object geometry as data: `shape` (true body centre against the bounding box, sections, wall and opening of a cup, rim height, handle and its hole, centre of mass, the sim collision model next to the true mesh), `grasps` (ranked pinches across the body, on a rim or a handle that fit the jaws, with tip, closing direction, gripper angles, joints, contact parts, slip risk and clearance), `probe` (surfaces along a ray) and `reach` (closing directions and tilt possible at a point); `--memory <dir>` does the same for the memory's object meshes.
 - Drive reports name the part of the object that is touched (rim top, outer or inner wall, handle, base, places the collision model fills), show the closing direction, and measure against a declared `goal.grasp`.
@@ -104,6 +108,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- `pam-arm drive --view` maps the scene with model depth, as `pam-arm view` does.
 - `pam-arm drive` measures `place_mm` at the object's body centre, aims the missed-grasp hint at the fixed jaw just outside the object (or at `goal.grasp`) instead of the object centre, keeps joint hints within the joint ranges, and `info` describes the gripper (68 mm pad opening, where the moving pad meets the object, the tip on the fixed pad).
 - `plan pick` picks the physics winner that still holds with less grip force and friction first, then the one disturbing least.
 - Round objects (mugs, bowls, pots) get an upright surface of revolution fitted to their measured points when the AdaPoinTr completion fills space a camera saw empty, so a mug keeps a filled shape instead of its measured points only.

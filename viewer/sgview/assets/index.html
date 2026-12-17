@@ -3353,6 +3353,30 @@ for (const [k, v] of new URLSearchParams(location.search)) { const e = document.
 if (DESK) fitView(planMode);   // 책상 보기: 자료가 오기 전부터 팔 작업 공간 틀(받침은 지도 원점)
 camFromQuery();
 // binary delta stream by default; ?legacy=1 (or ?poll=1: headless screenshot tools) keeps the JSON polling path
+// 물 알갱이: pam-arm drive 가 기억 폴더에 쓰는 liquid.json({t, r_mm, scale, p: [x, y, z …] × scale mm, 팔 받침 틀})을 작은 공으로 그린다.
+// 물리는 drive(physics/src/liquid.cpp)가 계산하고 이 쪽은 받은 위치를 그리기만 한다. 파일이 없으면 1 초마다, 있으면 0.12 초마다 다시 읽는다
+const liquid = { mesh:null, t:null, n:0 };
+function drawLiquid(j) {
+  const n = j.p.length / 3, s = (j.scale || 1) / 1000;
+  if (!liquid.mesh || liquid.n !== n) {
+    if (liquid.mesh) { scene.remove(liquid.mesh); liquid.mesh.geometry.dispose(); }
+    // 컵 메쉬(닫힌 면)에 가려도 보이게 깊이 검사 없이 맨 위에 그린다
+    liquid.mesh = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(j.r_mm / 1000, 1), new THREE.MeshBasicMaterial({ color:0x1fa8ff, transparent:true, opacity:0.9, depthTest:false }), n);
+    liquid.mesh.frustumCulled = false; liquid.mesh.renderOrder = 20; liquid.n = n; scene.add(liquid.mesh);
+  }
+  const m = new THREE.Matrix4();
+  for (let i = 0; i < n; i++) { m.makeTranslation(j.p[3 * i] * s, j.p[3 * i + 1] * s, j.p[3 * i + 2] * s); liquid.mesh.setMatrixAt(i, m); }
+  liquid.mesh.instanceMatrix.needsUpdate = true; liquid.t = j.t; invalidate();
+}
+async function pollLiquid() {
+  let wait = 1000;
+  try {
+    const r = await fetch("/file/liquid.json?t=" + Date.now(), { cache:"no-store" });
+    if (r.ok) { const j = await r.json(); wait = 120; if (j.t !== liquid.t || !liquid.mesh) drawLiquid(j); }
+  } catch (e) {}
+  setTimeout(pollLiquid, wait);
+}
+pollLiquid();
 startLive().then(live => { if (!live) { $("boot").classList.add("gone"); if (QS.get("legacy") === "1" || QS.get("poll") === "1" || !window.ReadableStream) startFileEvents(); else startDelta(); } });
 </script>
 </body>

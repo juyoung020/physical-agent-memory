@@ -31,6 +31,14 @@ SO-101 디지털 트윈용 배치 물리 엔진: MuJoCo 4.0.1 중 팔 · 책상 
 - 검사: `pp_world_check <so101 폴더> [출력 폴더]` — 팔 + 책상 + 손잡이 달린 컵 볼록 메시를 문자열 MJCF 로 만들고 `pp_plan` 의 경유점으로 내려가 쥐고 든다. 10 단계마다 `mj_step` 과 qpos · qvel · 모든 몸체 자세 · 접촉을 비트 비교한다. 출력 폴더를 주면 `pp_check` 용 `mug.xml` / `mug.txt` 를 쓴다. 결과: 2050 단계, 머그 47.9 mm 들림, 205 구간 모두 비트 단위로 같음, `pp_check` CPU 오차 전부 0, GPU FP32 qpos 오차 최대 3.5e-7.
 - Rust 링크: 정적 라이브러리 `pamcpu`(CPU 코드만: 계획 · 세계 C ABI) + MuJoCo 공유 라이브러리. build.rs 에서 `static=pamcpu`, `dylib=mujoco`, 리눅스는 `dylib=stdc++` 와 `-Wl,-rpath,<mujoco>/lib` 를 더한다. 윈도우는 `mujoco.dll` 을 실행 파일 옆에 두고, `pamcpu` 는 Release(/MD) 로 빌드한다. 예시는 README.md.
 
+## 물 알갱이 (C ABI)
+
+헤더 `include/pamphys/liquid.h`, 소스 `src/liquid.cpp`(`pamcpu` 에 들어 있음): 작은 공 수백 개를 세계 시뮬레이션 옆에서 위치 기반(PBD)으로 돌린다. 한 단계 = 중력 → 예상 위치 → 겹친 공끼리 밀어내기와 물체 · 책상 밖으로 밀어내기 세 번 → 속도 = 위치 차 / dt, 이웃 속도 평균(점성)을 조금 섞어 부을 때 물줄기가 이어진다.
+
+- `pp_liquid_new(r, desk_z, desk[4], floor_z)`, 물체마다 `pp_liquid_add_body(tris, ntri)`(물체 틀의 진짜 삼각형 메쉬: 컵 속 · 벽 · 입구 그대로), `pp_liquid_step(n, st, tf, dt)`(공마다 위치 · 속도 상태 `st`, 물체마다 자세 `tf` = 회전 행 우선 + 이동), `pp_liquid_destroy`.
+- 물체 충돌: 물체 틀 4 mm 칸 격자에서 가장 가까운 삼각형을 찾고, 지난 단계에 있던 면 쪽으로 반지름만큼 떨어뜨린다. 한 단계에 면을 넘어도 얇은 벽(3–5 mm)을 뚫지 않는다. 책상 사각형 밖이면 `floor_z` 까지 떨어진다.
+- 한 방향: 물체가 물을 밀고, 물은 물체를 밀지 않는다. 모델은 만든 뒤 읽기만 하므로 병렬 실행이 함께 쓰고 상태만 따로 둔다.
+
 ## 빌드 · 검증
 
 ```

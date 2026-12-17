@@ -57,6 +57,7 @@ pam-arm drive arm/scenes/<scene>.txt --port 8593 [--view 8592]         # session
 - `fk {q}` and `moveto {xyz_mm, dry:true}` give joint values for a tip position; `state`, `look {cam:"both"}` show the current state and wrist / outside camera PNGs.
 - The jaws close in the plane of the wrist roll. The tip is the fixed pad's inner face: put it just outside the object on one side (the `tip_mm` of a grasp candidate), not at the object centre; the pads open 68 mm at most.
 - Behind the base: fold over (lift and elbow negative, wflex near −90°); there the jaws close tangentially and the tilt follows from the distance (`reach`). `moveto` finds it from the `over` seed. An object carried over the top arrives upright when the place pose's closing axis is the pick's turned 180° about the vertical.
+- Water: a scene line `liquid <id> <particles>` fills that cup with 5 mm spheres that physics steps with the arm. Pour with `"goal":{"pour_into":<id>}`: the verdict adds `poured N/M into o<id> spilled K` and `liquid` has the counts per vessel. The mouth's lowest rim point is where the water leaves: put it over the target's opening (`shape` gives rim height and mouth radius, `fk` the pose). Example: `arm/scenes/pour.txt` with `arm/drive/pour_water.json`.
 
 Full reference: `docs/agent-cli.md` (Joint-level drive).
 

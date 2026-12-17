@@ -1,0 +1,8 @@
+# pick_cup.txt 사본: 물(알갱이 600 개)이 든 흰 머그(o0, 손잡이가 팔 쪽)와 빈 파란 머그(o1). 흰 머그를 손잡이로 들어 파란 머그에 붓고 내려놓기(arm/drive/pour_water.json)
+assets ../../data/sim/gso
+q -0.0092 -1.790 1.674 1.140 0.0015 -0.164
+mesh Room_Essentials_Mug_White_Yellow   0.325 0.149 3.341
+mesh Cole_Hardware_Mug_Classic_Blue     0.27 -0.08  0.0
+mesh Great_Dinos_Triceratops_Toy        0.20  0.30  2.0
+mesh 3M_Vinyl_Tape_Green_1_x_36_yd      0.18 -0.30  0.0
+liquid 0 600

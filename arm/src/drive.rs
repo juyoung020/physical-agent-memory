@@ -13,6 +13,7 @@
 //! - 입출력: 명령 한 줄(JSON 객체 또는 배열 = 차례로) → 답 한 줄(JSON). 표준 입력 또는 `--port` TCP(127.0.0.1), `pam-arm drive-send` 가 보내고 찍는다.
 //! 단위: 길이 mm, 각 deg(`config units rad`), 시간 s. 좌표 = 팔 받침(x 앞, y 왼쪽, z 위), 책상 윗면 z = −15 mm.
 mod geom;
+mod liquid;
 
 use crate::{act, grip, held, phys, sim};
 use geom::{Geo, Jaw, Pinch, Shape};
@@ -204,6 +205,9 @@ struct Info {
     geo: Vec<ObjGeo>,
     /// 집게 턱 크기 · 벌림 표 · 닫는 축(세션을 열 때 잰다)
     jaw: JawModel,
+    /// 물(장면 `liquid` 줄): 알갱이 모델과 가라앉힌 처음 상태
+    liq: Option<liquid::Liquid>,
+    liq0: Vec<f64>,
 }
 
 /// 장면 물체 하나의 생김새
@@ -342,6 +346,8 @@ impl Info {
             mass: model.mass.clone(),
             geo,
             jaw: JawModel::default(),
+            liq: None,
+            liq0: vec![],
         })
     }
 
@@ -370,6 +376,8 @@ struct Snap {
     qpos: Vec<f64>,
     qvel: Vec<f64>,
     target: [f64; 6],
+    /// 물 알갱이 상태(위치 3 + 속도 3 씩, 물이 없으면 빈 것)
+    liq: Vec<f64>,
 }
 
 /// 접촉 하나: geom 둘, 파고듦(m), 위치, 법선 힘(N)
@@ -388,11 +396,13 @@ struct Rig<'m> {
     info: &'m Info,
     /// 재운 물체: 이번 실행 동안 팔이 닿을 수 없는 거리라 먼 곳(충돌 없음)에 두고 돌리지 않는다. (원래 자세, 원래 qpos 7 칸)
     parked: Vec<Option<(V3, M3, [f64; 7])>>,
+    /// 물 알갱이 상태(Snap.liq 와 같은 꼴)
+    liq: Vec<f64>,
 }
 
 impl<'m> Rig<'m> {
     fn new(model: &'m phys::Model, info: &'m Info, q0: &[f64; 6]) -> Result<Rig<'m>, String> {
-        Ok(Rig { ps: phys::PhysScene::new(model, q0)?, info, parked: vec![None; info.obj_body.len()] })
+        Ok(Rig { ps: phys::PhysScene::new(model, q0)?, info, parked: vec![None; info.obj_body.len()], liq: info.liq0.clone() })
     }
     fn ptr(&self) -> *mut c_void {
         self.ps.w.ptr()
@@ -407,6 +417,7 @@ impl<'m> Rig<'m> {
         self.ps.w.set_state(Some(&s.qpos), Some(&s.qvel), Some(&ctrl));
         self.ps.w.forward();
         self.parked.iter_mut().for_each(|p| *p = None);
+        self.liq.clone_from(&s.liq);
     }
     /// 물체를 재운다(load 바로 뒤에): 자세를 적어 두고 먼 곳(물체마다 다른 자리, 높이 1 km)에 둔다
     fn park(&mut self, ids: &[usize]) {
@@ -443,7 +454,7 @@ impl<'m> Rig<'m> {
                 qvel[v..v + 6].fill(0.0);
             }
         }
-        Snap { qpos, qvel, target }
+        Snap { qpos, qvel, target, liq: self.liq.clone() }
     }
     fn q(&self) -> [f64; 6] {
         let qp = self.ps.w.qpos();
@@ -470,7 +481,36 @@ impl<'m> Rig<'m> {
             for j in 0..6 {
                 sat[j] += (f[j].abs() >= SAT * self.info.frange[j]) as usize;
             }
+            self.liquid_step();
         }
+    }
+    /// 물 한 단계(물리 한 단계와 같은 길이): 물체 자세를 넘긴다
+    fn liquid_step(&mut self) {
+        let Some(l) = &self.info.liq else { return };
+        let tf: Vec<f64> = (0..self.info.obj_body.len())
+            .flat_map(|i| {
+                let (r, t) = self.obj_tf(i);
+                [r[0][0], r[0][1], r[0][2], r[1][0], r[1][1], r[1][2], r[2][0], r[2][1], r[2][2], t[0], t[1], t[2]]
+            })
+            .collect();
+        l.step(&mut self.liq, &tf, DT / SUB as f64);
+    }
+    /// 물 알갱이 세기: 그릇마다 속에 든 수(물체 번호, 수), 책상에 떨어진 수, 책상 밖 바닥으로 떨어진 수, 그 밖(공중 · 다른 물체 위)
+    fn liquid_count(&self) -> (Vec<(usize, usize)>, usize, usize, usize) {
+        let info = self.info;
+        let vessels: Vec<usize> = (0..info.obj_body.len()).filter(|&i| info.geo[i].ms.hollow.is_some()).collect();
+        let mut cnt = vec![0usize; vessels.len()];
+        let (mut desk, mut floor, mut air) = (0, 0, 0);
+        for p in self.liq.chunks(6) {
+            let w = [p[0], p[1], p[2]];
+            match vessels.iter().position(|&i| liquid::inside(&info.geo[i].ms, self.to_obj(i, w))) {
+                Some(k) => cnt[k] += 1,
+                None if w[2] < kin::DESK_Z - 0.05 => floor += 1,
+                None if w[2] < kin::DESK_Z + 0.012 => desk += 1,
+                None => air += 1,
+            }
+        }
+        (vessels.into_iter().zip(cnt).collect(), desk, floor, air)
     }
     fn contacts(&self) -> Vec<Con> {
         self.ps
@@ -695,6 +735,9 @@ fn park_plan(rig: &mut Rig, robot: &Robot, start: &Snap, p: &Prog, goal: &Goal) 
             awake[t] = true;
         }
     }
+    if info.liq.is_some() {
+        (0..n).filter(|&i| info.geo[i].ms.hollow.is_some()).for_each(|i| awake[i] = true);
+    }
     let carry = 0.05 + goal.target.filter(|&t| t < n).map_or(0.05, |t| {
         let s = &info.shape[t];
         (s.len * s.len + s.wid * s.wid + (s.top - s.bottom).powi(2)).sqrt()
@@ -777,6 +820,9 @@ struct Goal {
     tol: f64,
     /// 에이전트가 정한 쥘 자리(`goal.grasp`): 고침 힌트 · 키프레임 표가 물체 가운데가 아니라 이 자리를 기준으로 잰다
     grasp: Option<Decl>,
+    /// 물을 부을 그릇(`goal.pour_into`)과 끝에 그 속에 있어야 할 몫(`pour_min`, 기본 0.8)
+    pour_into: Option<usize>,
+    pour_min: f64,
 }
 
 /// 정한 쥘 자리(세계 m): 이름, 집게 기준점, 닫는 축(고정 → 움직이는 턱), 접근 축
@@ -1020,6 +1066,8 @@ fn goal_of(a: &Value) -> Goal {
             let v3 = |k: &str| serde_json::from_value::<[f64; 3]>(x.get(k)?.clone()).ok();
             Some(Decl { id: "given".into(), tip: v3("tip_mm")?.map(|c| c / 1000.0), u: kin::unit(v3("close_dir")?), approach: v3("approach").map(kin::unit) })
         }),
+        pour_into: g.get("pour_into").and_then(Value::as_u64).map(|x| x as usize),
+        pour_min: num("pour_min").unwrap_or(0.8),
     }
 }
 
@@ -1123,6 +1171,11 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
     let mut target = start.target;
     let mut unstable = false;
     let mut phys_s = 0.0;
+    // 물: 처음 그릇에 든 수, 붓기 시작(처음 그릇에서 나간 알갱이 2 % 넘음) · 부을 그릇에 첫 알갱이 · 흘림 시작 시각
+    let liq_src = info.liq.as_ref().map(|l| l.src);
+    let liq_count0 = if info.liq.is_some() { Some(rig.liquid_count()) } else { None };
+    let in_of = |c: &(Vec<(usize, usize)>, usize, usize, usize), i: Option<usize>| i.and_then(|i| c.0.iter().find(|x| x.0 == i)).map_or(0, |x| x.1);
+    let (mut pour_t, mut in_t, mut spill_t): (Option<f64>, Option<f64>, Option<f64>) = (None, None, None);
     for (k, cmd) in p.cmds.iter().enumerate() {
         let t = (k + 1) as f64 * DT;
         while si + 1 < ns && k > ends[si] {
@@ -1146,6 +1199,24 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
         rig.hold_parked();
         phys_s += ts.elapsed().as_secs_f64();
         done = k + 1;
+        if let (Some(l), Some(c0)) = (&info.liq, &liq_count0) {
+            if k % 5 == 4 {
+                let c = rig.liquid_count();
+                let n0 = in_of(c0, liq_src);
+                if pour_t.is_none() && in_of(&c, liq_src) + l.n / 50 < n0 {
+                    pour_t = Some(t);
+                    events.push((t, si, json!({"ev": "pour_start", "left_source": n0 - in_of(&c, liq_src)})));
+                }
+                if in_t.is_none() && goal.pour_into.is_some() && in_of(&c, goal.pour_into) > in_of(c0, goal.pour_into) {
+                    in_t = Some(t);
+                    events.push((t, si, json!({"ev": "first_in_target", "into": goal.pour_into})));
+                }
+                if spill_t.is_none() && c.1 + c.2 > c0.1 + c0.2 {
+                    spill_t = Some(t);
+                    events.push((t, si, json!({"ev": "spill_start", "on_desk": c.1, "off_desk": c.2})));
+                }
+            }
+        }
         if rig.ps.w.qvel().iter().any(|v| !v.is_finite() || v.abs() > 100.0) {
             unstable = true;
             fails.push(Fail { t, seg: si, why: "physics unstable (velocity blew up)".into(), fix: None });
@@ -1446,6 +1517,25 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
         }
         tj = j;
     }
+    // 물 결과: 그릇마다 든 수, 흘린 수(책상 · 바닥), 부을 그릇 몫
+    let mut liq_j = Value::Null;
+    let mut poured: Option<(usize, usize, usize)> = None;
+    if let (Some(l), Some(c0)) = (&info.liq, &liq_count0) {
+        let c = rig.liquid_count();
+        let v: Vec<Value> = c.0.iter().map(|&(i, k)| json!({"id": i, "name": info.names[i], "start": in_of(c0, Some(i)), "end": k})).collect();
+        let out0 = c0.1 + c0.2 + c0.3;
+        let spilled = (c.1 + c.2 + c.3).saturating_sub(out0);
+        liq_j = json!({"particles": l.n, "radius_mm": r1(l.r * 1000.0), "source": l.src, "vessels": v, "spilled": spilled, "on_desk": c.1, "off_desk": c.2, "elsewhere": c.3,
+            "pour_start_t": pour_t.map(r2), "first_in_target_t": in_t.map(r2), "spill_start_t": spill_t.map(r2)});
+        if let Some(pi) = goal.pour_into {
+            let got = in_of(&c, Some(pi)).saturating_sub(in_of(c0, Some(pi)));
+            liq_j["poured"] = json!({"into": pi, "count": got, "share": r3(got as f64 / l.n as f64), "goal_share": goal.pour_min});
+            poured = Some((pi, got, spilled));
+            if (got as f64) < goal.pour_min * l.n as f64 {
+                fails.push(Fail { t: t_end, seg: last_seg, why: format!("poured {got} of {} particles into o{pi} ({:.0} %, goal {:.0} %), {spilled} spilled", l.n, 100.0 * got as f64 / l.n as f64, goal.pour_min * 100.0), fix: None });
+            }
+        }
+    }
     let others: Vec<Value> = (0..n_obj).filter(|&i| Some(i) != tg && other_max[i] > 0.001).map(|i| json!({"id": i, "name": info.names[i], "max_mm": r1(other_max[i] * 1000.0)})).collect();
     fails.sort_by(|a, b| a.t.total_cmp(&b.t));
     events.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1465,11 +1555,17 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
                     v += " upright";
                 }
             }
+            if let Some((pi, got, sp)) = poured {
+                v += &format!(" poured {got}/{} into o{pi} spilled {sp}", info.liq.as_ref().map_or(0, |l| l.n));
+            }
             v
         }
         Some(f) => format!("FAIL t={:.2}s kf={}: {}  (sim={t_end:.2}s wall={wall_ms:.0}ms)", f.t, lbl(f.seg), f.why),
     };
     let mut rep = json!({"verdict": verdict, "ok": ok, "parked": park, "sim_s": r2(t_end), "wall_ms": r1(wall_ms), "physics_ms": r1(phys_s * 1000.0), "realtime_x": r1(t_end / (wall_ms / 1000.0).max(1e-9))});
+    if !liq_j.is_null() {
+        rep["liquid"] = liq_j;
+    }
     if o.level >= 2 {
         if fails.len() > 1 {
             rep["failures"] = json!(fails.iter().take(6).map(|f| format!("t={:.2}s kf={}: {}", f.t, lbl(f.seg), f.why)).collect::<Vec<_>>());
@@ -1519,6 +1615,11 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
     }
     let row = json!({"verdict": rep["verdict"], "ok": ok, "grasped_at": ever_held.map(r2), "max_lift_mm": r1(max_lift * 1000.0),
         "place_err_mm": rep.get("target").and_then(|t| t.get("place_err_mm")).cloned(), "others_max_mm": r1(other_max.iter().copied().fold(0.0, f64::max) * 1000.0), "wall_ms": r1(wall_ms)});
+    let mut row = row;
+    if let Some((_, got, sp)) = poured {
+        row["poured"] = json!(got);
+        row["spilled"] = json!(sp);
+    }
     Out { report: rep, end: rig.snap(target), done, ok, row, wake }
 }
 
@@ -1764,6 +1865,18 @@ struct View<'m> {
     stream_t0: Option<(Instant, f64)>,
     seq: u64,
     out: PathBuf,
+    /// 뷰어 기억 폴더의 liquid.json(--view 일 때): 생중계 장면마다 물 알갱이 위치를 쓴다, 뷰어가 읽어 그린다
+    liquid_file: Option<PathBuf>,
+}
+
+/// 물 알갱이 위치를 뷰어용 JSON 으로(임시 파일에 쓰고 바꿔 넣어 반쯤 쓴 파일을 읽지 않게): {t, r_mm, p: [x, y, z mm …]}
+fn write_liquid(path: &Path, t: f64, r: f64, st: &[f64]) {
+    let p: Vec<i64> = st.chunks(6).flat_map(|c| [c[0], c[1], c[2]]).map(|x| (x * 10000.0).round() as i64).collect();
+    let j = json!({"t": r2(t), "r_mm": r1(r * 1000.0), "scale": 0.1, "p": p});
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, j.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
 }
 
 /// 보기 선택: 카메라("wrist" · "over"), 밖 카메라 자리, 깊이 붙이기
@@ -1893,6 +2006,9 @@ impl<'m> View<'m> {
             } else if now - due > 0.5 || t < t0 {
                 self.stream_t0 = Some((Instant::now(), t));
             }
+        }
+        if let (Some(lf), Some(l)) = (&self.liquid_file, &rig.info.liq) {
+            write_liquid(lf, t, l.r, &rig.liq);
         }
         if !self.stream.as_ref().unwrap().push(f) {
             eprintln!("drive: 스트림 받는 쪽이 닫힘, 생중계 끔");
@@ -2774,7 +2890,15 @@ impl<'m> Sess<'m> {
                     "body_center_mm": [r1(bc[0] * 1000.0), r1(bc[1] * 1000.0)], "form": kind.join(", "), "narrowest_across_mm": r1(narrow * 1000.0), "fits_across_jaws": narrow + 2.0 * jaw.clear <= jaw.max_open})
             })
             .collect();
+        let liquid = info.liq.as_ref().map(|l| {
+            let (v, desk, floor, _) = self.rig.liquid_count();
+            json!({"particles": l.n, "radius_mm": r1(l.r * 1000.0), "source": l.src,
+                "in_vessels": v.iter().map(|&(i, k)| json!({"id": i, "count": k})).collect::<Vec<_>>(), "on_desk": desk, "off_desk": floor,
+                "model": "spheres pushed apart pairwise, colliding with every object's true mesh (vessel insides included) and the desk; objects are not pushed by the water",
+                "report": "goal.pour_into <id> (and pour_min, share that must end inside, default 0.8) adds poured/spilled to the verdict and fails below it"})
+        });
         json!({
+            "liquid": liquid,
             "joints": SHORT, "joint_names": kin::JOINTS, "units": if self.deg { "deg" } else { "rad" },
             "range": info.range.iter().map(|r| [self.ang(r.0), self.ang(r.1)]).collect::<Vec<_>>(),
             "torque_limit_nm": info.frange, "vmax": self.angs(&self.vmax), "amax": self.angs(&self.amax),
@@ -3138,6 +3262,16 @@ pub fn run(o: &Opt) -> Result<(), String> {
     let tmp = phys::PhysScene::new(&model, &scene.q0)?;
     let mut info = Info::new(&tmp.w, &robot, &o.robot, &scene, &model)?;
     drop(tmp);
+    // 물: 장면 `liquid <물체> <수> [반지름 mm]` 이면 그 그릇을 채우고 가라앉힌 상태가 처음 상태
+    if let Some((src, n, r)) = liquid::spec(&o.scene)? {
+        if src >= scene.objs.len() {
+            return Err(format!("liquid: no object {src}"));
+        }
+        let meshes: Vec<Vec<[V3; 3]>> = scene.objs.iter().map(|m| m.triangles().copied().collect()).collect();
+        let l = liquid::Liquid::new(src, n, r, kin::DESK_Z, scene.desk, &meshes);
+        info.liq0 = l.fill(&info.geo[src].ms, scene.objs.len())?;
+        info.liq = Some(l);
+    }
     let jm = {
         let mut r = Rig::new(&model, &info, &scene.q0)?;
         jaw_model(&mut r, &robot, &scene.q0, &o.robot)
@@ -3151,22 +3285,28 @@ pub fn run(o: &Opt) -> Result<(), String> {
         Some(d) => load_memory(d, o.floor_z, &rest)?,
         None => vec![],
     };
-    // --view: 뷰어를 띄우고 장면 훑기(정답 깊이, 지도 · 물체)를 먼저 부은 뒤 그 입력을 생중계 통로로
+    // --view: 뷰어를 띄우고 장면 훑기(모델 깊이, 지도 · 물체)를 먼저 부은 뒤 그 입력을 생중계 통로로
     let mut viewer = None;
+    let mut liquid_file = None;
     let stream = match (o.view, &o.stream) {
         (Some(port), _) => {
             let stem = o.scene.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let mem = PathBuf::from("data/memory").join(format!("drive_{stem}"));
             let (od, mut sink, log, log_path) = crate::view::viewer(port, &mem)?;
             eprintln!("drive: viewer http://127.0.0.1:{port}/ (memory {} · log {}), streaming the scene sweep …", mem.display(), log_path.display());
-            crate::view::pour(&o.scene, "gt", &o.robot, &[], &mut sink, &log)?;
+            crate::view::pour(&o.scene, crate::depth::DEFAULT, &o.robot, &[], &mut sink, &log)?;
             viewer = Some(od);
+            if let Some(l) = &info.liq {
+                let f = mem.join("liquid.json");
+                write_liquid(&f, 0.0, l.r, &info.liq0);
+                liquid_file = Some(f);
+            }
             Some(Writer::new("ondevice", Some(pipe_file(sink)), 4, true)?)
         }
         (None, Some(s)) => Some(Writer::new(s, crate::stdout_file(s), 4, true)?),
         (None, None) => None,
     };
-    let view = View { robot: robot.clone(), robot_xml: o.robot.clone(), scene: &scene, rd: None, grip_mask: grip::Grip::open(&robot, &o.robot), stream, stream_speed: o.stream_speed, stream_t0: None, seq: 0, out: o.out.clone() };
+    let view = View { robot: robot.clone(), robot_xml: o.robot.clone(), scene: &scene, rd: None, grip_mask: grip::Grip::open(&robot, &o.robot), stream, stream_speed: o.stream_speed, stream_t0: None, seq: 0, out: o.out.clone(), liquid_file };
     let mut s = Sess {
         robot,
         model: &model,

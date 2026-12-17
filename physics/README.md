@@ -122,6 +122,14 @@ fn main() {
 - Linux: `libmujoco.so` is found through the rpath above; `pthread` comes with std.
 - Declare the functions of `sim.h` / `plan.h` in an `extern "C"` block (opaque `pp_world` / `pp_planner` pointers, `f64` arrays).
 
+## Water particles (C ABI)
+
+Header `include/pamphys/liquid.h`, source `src/liquid.cpp` (part of `pamcpu`): a few hundred small spheres stepped with position-based dynamics next to the world simulation. Each step applies gravity, predicts positions, then three passes push overlapping spheres apart and push spheres out of every object and the desk; velocity is the position change over the step, with a light neighbour-velocity average (viscosity) so a pour stays a stream.
+
+- `pp_liquid_new(r, desk_z, desk[4], floor_z)`, `pp_liquid_add_body(tris, ntri)` per object (the object's true triangle mesh in its own frame: a cup keeps its inside, wall and opening), `pp_liquid_step(n, st, tf, dt)` with the state `st` (position and velocity per sphere) and every object's pose `tf` (rotation row-major + translation), `pp_liquid_destroy`.
+- Object contact: the nearest triangle in a 4 mm cell grid of the object frame; the sphere is pushed to radius distance on the side of the face where it was in the previous step, so a thin wall (3–5 mm) holds even when a sphere crosses its surface within one step. Off the desk rectangle spheres fall to `floor_z`.
+- One-way: objects move the water, the water does not push objects. The model is read-only after it is built, so parallel runs share it, each with its own state.
+
 ## Verification
 
 ```
