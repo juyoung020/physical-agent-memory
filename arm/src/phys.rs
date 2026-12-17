@@ -1,7 +1,8 @@
 //! 물리: pam-physics 세계 C ABI(`physics/include/pamphys/sim.h`, CPU FP64, MuJoCo `mj_step` 과 비트 단위로 같음)의 안전한 감싸기,
 //! 시뮬 장면 → 물리 장면(팔 + 책상 + 물체마다 freejoint 볼록 몸체), 집기 실행과 훑기 중 물체 자세.
 //!
-//! - 물체 모양: 높이 켜(12 mm 안팎, 10 켜까지)마다 메쉬를 잘라 방향 102 개로 가장 먼 점을 고르고(껍질 위 점) MuJoCo 가 켜마다 볼록 껍질로 만든다.
+//! - 물체 모양: 메쉬를 볼록 조각(physics/src/decomp.cpp, 오목 허용 4 mm, 64 개까지)으로 나눠 조각마다 mesh geom 하나(MuJoCo 가 볼록 껍질로 만든다).
+//!   컵 속 · 손잡이 구멍은 비어 있다. 조각은 메쉬마다 한 번 계산해 data/hull 에 둔다.
 //! - 질량: 상자 부피 × 0.5 × 300 kg/m³, 0.03–1.5 kg. 마찰 1(책상 · 물체), 집게 패드는 로봇 MJCF 그대로(1.5).
 //! - 팔: 로봇 MJCF 의 위치 서보(ctrl = 관절 목표각)로 경유점 사이를 선형 보간해 움직인다.
 //! - 판정: 쥐고 들었나에 더해 쥔 뒤 미끄럼(쥔 자리에서 물체가 옮겨 간 거리) · 처짐(집게 틀에서 물체가 돈 각)과 들고 흔든 뒤에도 쥐고 있나.
@@ -210,77 +211,145 @@ const CHECK_HOLD: usize = STEPS_PER_S * 6 / 10;
 const SLIP_OK: f64 = 0.010;
 const SAG_OK_DEG: f64 = 15.0;
 
-/// 방향 n 개(피보나치 구) + 축 6 개
-fn directions(n: usize) -> Vec<V3> {
-    let mut d: Vec<V3> = (0..n)
-        .map(|i| {
-            let z = 1.0 - (2.0 * i as f64 + 1.0) / n as f64;
-            let r = (1.0 - z * z).sqrt();
-            let a = i as f64 * std::f64::consts::PI * (3.0 - 5f64.sqrt());
-            [r * a.cos(), r * a.sin(), z]
-        })
-        .collect();
-    d.extend([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]]);
-    d
+/// 볼록 분해(physics/src/decomp.cpp, `pamphys/decomp.h`)
+#[repr(C)]
+struct RawPieces {
+    _p: [u8; 0],
+}
+unsafe extern "C" {
+    fn pp_decomp_version() -> c_int;
+    fn pp_decompose(tris: *const f64, ntri: c_int, voxel: f64, tol: f64, maxpiece: c_int) -> *mut RawPieces;
+    fn pp_pieces_count(p: *const RawPieces) -> c_int;
+    fn pp_pieces_get(p: *const RawPieces, i: c_int, pts: *mut f64, cap: c_int, weight: *mut f64) -> c_int;
+    fn pp_pieces_free(p: *mut RawPieces);
 }
 
-/// 점들 가운데 방향마다 가장 먼 점(모두 볼록 껍질 위 점)
-fn support(pts: &[V3], dirs: &[V3]) -> Vec<V3> {
-    let mut pick: Vec<usize> = dirs
-        .iter()
-        .map(|d| {
-            let mut best = (f64::NEG_INFINITY, 0);
-            for (i, p) in pts.iter().enumerate() {
-                let s = kin::dot(*d, *p);
-                if s > best.0 {
-                    best = (s, i);
-                }
-            }
-            best.1
-        })
-        .collect();
-    pick.sort_unstable();
-    pick.dedup();
-    pick.iter().map(|&i| pts[i]).collect()
-}
+/// 볼록 조각 허용 오목 깊이(m): 조각 껍질이 실물의 빈 곳(속 · 손잡이 구멍)을 이보다 깊이 덮지 않는다
+const PIECE_TOL: f64 = 0.004;
+/// 물체 하나의 조각 수 상한
+const MAX_PIECES: i32 = 64;
+/// 조각 캐시 폴더(git 밖): 메시(놓기 전 원래 틀)와 분해 설정이 같으면 다시 계산하지 않는다
+const PIECE_CACHE: &str = "data/hull";
 
-/// 물체 하나의 모양: 몸체 원점(세계, 놓인 상자 가운데)과 높이 켜마다 볼록 껍질 점(몸체 틀).
-/// 켜(두께 12 mm 안팎, 10 켜까지)마다 그 높이 안의 꼭짓점과 삼각형 변이 켜 경계를 지나는 점으로 껍질을 만들어,
-/// 아래가 벌어진 물체(다리 · 손잡이)도 위쪽은 제 굵기로 잡힌다
-pub(crate) fn hull_slabs(o: &MeshObj) -> (V3, Vec<Vec<V3>>) {
-    let vs: Vec<V3> = o.vertices().collect();
+/// 원래 틀(놓기 전) 메시를 볼록 조각으로: 조각마다 점(원래 틀). 캐시에 있으면 읽는다
+fn pieces_local(tris: &[f64], scale: f64) -> Vec<Vec<V3>> {
+    let ver = unsafe { pp_decomp_version() };
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for p in &vs {
+    for p in tris.chunks_exact(3) {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    let ext = (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max);
+    // 칸: 세계 2 mm 이상, 긴 변 / 128. 허용 깊이는 세계 기준
+    let s = scale.max(1e-9);
+    let voxel = (0.002 / s).max(ext / 128.0);
+    let tol = PIECE_TOL / s;
+    // FNV-1a 64: 메시 + 설정
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut eat = |x: u64| {
+        for b in x.to_le_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+    };
+    eat(ver as u64);
+    eat(voxel.to_bits());
+    eat(tol.to_bits());
+    eat(MAX_PIECES as u64);
+    for x in tris {
+        eat(x.to_bits());
+    }
+    let path = Path::new(PIECE_CACHE).join(format!("{h:016x}.bin"));
+    if let Ok(b) = std::fs::read(&path) {
+        if let Some(v) = read_pieces(&b) {
+            return v;
+        }
+    }
+    let out = decompose(tris, voxel, tol);
+    // 캐시 쓰기: 조각 수(u32), 조각마다 점 수(u32) + 점(f64 × 3)
+    let mut b: Vec<u8> = (out.len() as u32).to_le_bytes().to_vec();
+    for pc in &out {
+        b.extend((pc.len() as u32).to_le_bytes());
+        for p in pc {
+            for x in p {
+                b.extend(x.to_le_bytes());
+            }
+        }
+    }
+    if std::fs::create_dir_all(PIECE_CACHE).is_ok() {
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        if std::fs::write(&tmp, &b).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+    out
+}
+
+/// 삼각형(xyz × 3 씩 펼친 목록)을 볼록 조각으로(캐시 없이): 조각마다 점
+pub(crate) fn decompose(tris: &[f64], voxel: f64, tol: f64) -> Vec<Vec<V3>> {
+    let raw = unsafe { pp_decompose(tris.as_ptr(), (tris.len() / 9) as c_int, voxel, tol, MAX_PIECES) };
+    if raw.is_null() {
+        return vec![];
+    }
+    let n = unsafe { pp_pieces_count(raw) };
+    let mut out = vec![];
+    for i in 0..n {
+        let np = unsafe { pp_pieces_get(raw, i, std::ptr::null_mut(), 0, std::ptr::null_mut()) };
+        if np < 4 {
+            continue;
+        }
+        let mut buf = vec![0.0f64; 3 * np as usize];
+        unsafe { pp_pieces_get(raw, i, buf.as_mut_ptr(), np, std::ptr::null_mut()) };
+        out.push(buf.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect::<Vec<V3>>());
+    }
+    unsafe { pp_pieces_free(raw) };
+    out
+}
+
+fn read_pieces(b: &[u8]) -> Option<Vec<Vec<V3>>> {
+    let u32_at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
+    let f64_at = |o: usize| b.get(o..o + 8).map(|x| f64::from_le_bytes(x.try_into().unwrap()));
+    let n = u32_at(0)?;
+    let mut o = 4;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let np = u32_at(o)?;
+        o += 4;
+        let mut pc = Vec::with_capacity(np);
+        for _ in 0..np {
+            pc.push([f64_at(o)?, f64_at(o + 8)?, f64_at(o + 16)?]);
+            o += 24;
+        }
+        out.push(pc);
+    }
+    (o == b.len()).then_some(out)
+}
+
+/// 물체 하나의 충돌 모양: 몸체 원점(세계, 놓인 상자 가운데)과 볼록 조각마다 점(몸체 틀).
+/// 조각은 원래 틀(놓기 전) 메시에서 한 번 나누고(data/hull 캐시), 놓기 변환(배율 · z 회전 · 자리)으로 옮긴다.
+/// 컵 속 · 그릇 속 · 손잡이 구멍은 비어 있다(조각 껍질이 빈 곳을 PIECE_TOL 넘게 덮지 않는다)
+pub(crate) fn hull_pieces(o: &MeshObj) -> (V3, Vec<Vec<V3>>) {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in o.vertices() {
         for k in 0..3 {
             lo[k] = lo[k].min(p[k]);
             hi[k] = hi[k].max(p[k]);
         }
     }
     let c = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
-    let h = hi[2] - lo[2];
-    let ns = ((h / 0.012).round() as usize).clamp(1, 10);
-    let zb: Vec<f64> = (0..=ns).map(|k| if k == ns { hi[2] } else { lo[2] + h * k as f64 / ns as f64 }).collect();
-    let mut slabs: Vec<Vec<V3>> = vec![vec![]; ns];
-    let slab_of = |z: f64| (((z - lo[2]) / h * ns as f64).floor().max(0.0) as usize).min(ns - 1);
-    for p in &vs {
-        slabs[slab_of(p[2])].push(kin::sub(*p, c));
+    // 세계 → 원래 틀: p = Rz(-yaw)(w - off) / scale
+    let (sn, cs) = o.yaw.sin_cos();
+    let s = o.scale.max(1e-9);
+    let mut local = Vec::with_capacity(9 * 3 * 1024);
+    for p in o.vertices() {
+        let d = kin::sub(p, o.off);
+        // 0.1 µm 로 맞춰 놓은 자리가 달라도 같은 캐시 열쇠가 되게
+        local.extend([(cs * d[0] + sn * d[1]) / s, (-sn * d[0] + cs * d[1]) / s, d[2] / s].map(|x| (x * 1e7).round() / 1e7));
     }
-    // 켜 경계(안쪽)를 지나는 삼각형 변: 지나는 점을 위아래 두 켜에
-    for t in vs.chunks_exact(3) {
-        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-            let (za, zb2) = (a[2].min(b[2]), a[2].max(b[2]));
-            for (k, &z) in zb.iter().enumerate().take(ns).skip(1) {
-                if za < z && z < zb2 {
-                    let f = (z - a[2]) / (b[2] - a[2]);
-                    let p = kin::sub([a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1]), z], c);
-                    slabs[k - 1].push(p);
-                    slabs[k].push(p);
-                }
-            }
-        }
-    }
-    let dirs = directions(96);
-    (c, slabs.iter().filter(|s| s.len() >= 4).map(|s| support(s, &dirs)).collect())
+    let pcs = pieces_local(&local, o.scale);
+    let to_body = |p: &V3| -> V3 { kin::sub([o.off[0] + s * (cs * p[0] - sn * p[1]), o.off[1] + s * (sn * p[0] + cs * p[1]), o.off[2] + s * p[2]], c) };
+    (c, pcs.iter().map(|pc| pc.iter().map(to_body).collect()).collect())
 }
 
 /// 로봇 MJCF 글에서 name="name" 인 태그 안 attr 의 숫자를 바꾼다(first: 첫 숫자만, 아니면 모두 × k). 반환: 바꾸기 전 첫 숫자
@@ -309,15 +378,15 @@ fn scaled_robot(robot_xml: &Path, k: f64) -> Result<(String, f64), String> {
     Ok((x[a..b].to_string(), ((mu * k).min(1.0) * 1e6).round() / 1e6))
 }
 
-/// 물체마다 (몸체 원점, 켜 껍질 점들, 질량) → MJCF. 켜마다 mesh geom 하나, 질량은 켜 상자 부피 비율로 나눈다.
+/// 물체마다 (몸체 원점, 볼록 조각 점들, 질량) → MJCF. 조각마다 mesh geom 하나, 질량은 조각 상자 부피 비율로 나눈다.
 /// robot: 로봇 MJCF include 줄 또는 본문. obj_mu: 물체 미끄럼 마찰. excl: 서로 닿지 않게 할 물체 쌍(장면에서 처음부터 겹쳐 놓인 것)
 fn scene_xml(robot: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], excl: &[(usize, usize)], obj_mu: f64) -> String {
     use std::fmt::Write;
     let mut s = String::new();
     let _ = writeln!(s, "<mujoco model=\"pam_sim\">\n  {robot}");
     s += "  <option timestep=\"0.002\" integrator=\"implicitfast\" cone=\"elliptic\" impratio=\"10\"/>\n  <asset>\n";
-    for (i, (_, slabs, _)) in objs.iter().enumerate() {
-        for (k, pts) in slabs.iter().enumerate() {
+    for (i, (_, pieces, _)) in objs.iter().enumerate() {
+        for (k, pts) in pieces.iter().enumerate() {
             let _ = write!(s, "    <mesh name=\"o{i}_{k}\" vertex=\"");
             for p in pts {
                 let _ = write!(s, "{:.6} {:.6} {:.6} ", p[0], p[1], p[2]);
@@ -329,10 +398,10 @@ fn scene_xml(robot: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], excl: &[(usize, usiz
     let bvol = |pts: &[V3]| -> f64 {
         (0..3).map(|k| pts.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max) - pts.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min)).product::<f64>().max(1e-9)
     };
-    for (i, (c, slabs, m)) in objs.iter().enumerate() {
+    for (i, (c, pieces, m)) in objs.iter().enumerate() {
         let _ = writeln!(s, "    <body name=\"o{i}\" pos=\"{:.6} {:.6} {:.6}\">\n      <freejoint name=\"o{i}\"/>", c[0], c[1], c[2]);
-        let tot: f64 = slabs.iter().map(|p| bvol(p)).sum();
-        for (k, pts) in slabs.iter().enumerate() {
+        let tot: f64 = pieces.iter().map(|p| bvol(p)).sum();
+        for (k, pts) in pieces.iter().enumerate() {
             let _ = writeln!(s, "      <geom name=\"o{i}_{k}\" type=\"mesh\" mesh=\"o{i}_{k}\" mass=\"{:.5}\" condim=\"6\" friction=\"{obj_mu} 0.01 0.002\" solref=\"0.005 1\"/>", m * bvol(pts) / tot);
         }
         s += "    </body>\n";
@@ -360,7 +429,7 @@ pub struct Model {
     /// 자리 잡은 상태 (q0, qpos, qvel, ctrl): 처음 잰 세계가 남기고 나머지 세계는 그대로 쓴다
     settled: std::sync::OnceLock<([f64; 6], Vec<f64>, Vec<f64>, Vec<f64>)>,
     names: Vec<String>,
-    nslab: Vec<usize>,
+    npiece: Vec<usize>,
     pub mass: Vec<f64>,
     /// 장면에서 처음부터 1 mm 넘게 겹쳐 놓여 서로 닿지 않게 한 물체 쌍(이름)
     pub overlaps: Vec<(String, String)>,
@@ -380,7 +449,7 @@ impl Model {
             base: Base(w),
             settled: Default::default(),
             names: self.names.clone(),
-            nslab: self.nslab.clone(),
+            npiece: self.npiece.clone(),
             mass: self.mass.clone(),
             overlaps: self.overlaps.clone(),
             robot_xml: self.robot_xml.clone(),
@@ -395,7 +464,7 @@ impl Model {
             .objs
             .par_iter()
             .map(|o| {
-                let (c, pts) = hull_slabs(o);
+                let (c, pts) = hull_pieces(o);
                 let m = (o.extent[0] * o.extent[1] * o.extent[2] * 0.5 * 300.0).clamp(0.03, 1.5);
                 (c, pts, m)
             })
@@ -430,7 +499,7 @@ impl Model {
             base: Base(w),
             settled: Default::default(),
             names: scene.objs.iter().map(|o| o.name.clone()).collect(),
-            nslab: objs.iter().map(|o| o.1.len()).collect(),
+            npiece: objs.iter().map(|o| o.1.len()).collect(),
             mass: objs.iter().map(|o| o.2).collect(),
             overlaps: excl.iter().map(|&(a, b)| (scene.objs[a].name.clone(), scene.objs[b].name.clone())).collect(),
             robot_xml: robot_xml.to_path_buf(),
@@ -490,7 +559,7 @@ impl<'m> PhysScene<'m> {
         }
         let mut obj_body = vec![];
         let mut geom_obj = HashMap::new();
-        for (i, &ns) in m.nslab.iter().enumerate() {
+        for (i, &ns) in m.npiece.iter().enumerate() {
             obj_body.push(w.id(Kind::Body, &format!("o{i}")).ok_or("물체 몸체")?);
             for k in 0..ns {
                 geom_obj.insert(w.id(Kind::Geom, &format!("o{i}_{k}")).ok_or("물체 geom")?, i);

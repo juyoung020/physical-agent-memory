@@ -201,7 +201,7 @@ struct Info {
     /// 놓인 자리의 바닥 가운데 · 주축 · 길이 · 폭 · 윗면 · 밑면
     shape: Vec<act::Obj>,
     mass: Vec<f64>,
-    /// 물체마다 생김새: 메쉬(진짜 모양)와 물리 충돌 모양(켜 껍질), 물체 틀 = 놓인 자리 세계
+    /// 물체마다 생김새: 메쉬(진짜 모양)와 물리 충돌 모양(볼록 조각), 물체 틀 = 놓인 자리 세계
     geo: Vec<ObjGeo>,
     /// 집게 턱 크기 · 벌림 표 · 닫는 축(세션을 열 때 잰다)
     jaw: JawModel,
@@ -321,8 +321,8 @@ impl Info {
             .par_iter()
             .map(|o| {
                 let mesh = Geo::mesh(o.triangles().copied().collect());
-                let (c, slabs) = phys::hull_slabs(o);
-                let phys = Geo::slabs(c, &slabs);
+                let (c, pieces) = phys::hull_pieces(o);
+                let phys = Geo::pieces(c, &pieces);
                 let (ms, ps) = rayon::join(|| Shape::new(&mesh), || Shape::new(&phys));
                 ObjGeo { mesh, phys, ms, ps }
             })
@@ -2529,7 +2529,7 @@ impl<'m> Sess<'m> {
         let rb = |z: f64| sh.prof.iter().min_by(|a, b| (a.z - z).abs().total_cmp(&(b.z - z).abs())).map(|p| p.r_body).unwrap_or(0.0);
         let mid = 0.5 * (sh.lo[2] + sh.hi[2]);
         let mut j = json!({
-            "target": name, "source": {"shape": src, "physics": ph.as_ref().map(|_| "sim collision model: one convex hull per ~12 mm height slab (cavities, handle holes and concave parts are filled; the jaws touch this surface in the sim)")},
+            "target": name, "source": {"shape": src, "physics": ph.as_ref().map(|_| "sim collision model: convex pieces of the mesh (cavities and handle holes stay open; concave parts are covered at most 4 mm deep; the jaws touch this surface in the sim)")},
             "frame": "world mm (arm base: x forward, y left, z up); directions are world bearings in deg (0 = +x, 90 = +y)",
             "base_z_mm": w(sh.lo)[2], "top_z_mm": w([sh.c[0], sh.c[1], sh.hi[2]])[2], "height_mm": r1((sh.hi[2] - sh.lo[2]) * 1000.0),
             "bbox_center_mm": w(bbc), "body_center_mm": w(bc),

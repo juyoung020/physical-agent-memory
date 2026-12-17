@@ -1,4 +1,4 @@
-//! 물리 엔진(physics/ 의 CPU 코드: host · plan · sim · liquid)을 정적으로 묶고 MuJoCo(공유 라이브러리)를 링크한다.
+//! 물리 엔진(physics/ 의 CPU 코드: host · plan · sim · liquid · decomp)을 정적으로 묶고 MuJoCo(공유 라이브러리)를 링크한다.
 //! MuJoCo 위치: PAM_MUJOCO(없으면 윈도우 %USERPROFILE%\mujoco-4.0.1, 리눅스 ~/skillarm/third_party/mujoco).
 //! 윈도우는 mujoco.dll 을 실행 파일 옆(target/<profile>)에 복사한다.
 use std::path::PathBuf;
@@ -7,7 +7,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PAM_MUJOCO");
     let src = PathBuf::from("../physics/src");
     let inc = PathBuf::from("../physics/include");
-    for f in ["host.cpp", "plan.cpp", "sim.cpp", "liquid.cpp"] {
+    for f in ["host.cpp", "plan.cpp", "sim.cpp", "liquid.cpp", "decomp.cpp"] {
         println!("cargo:rerun-if-changed={}", src.join(f).display());
     }
     println!("cargo:rerun-if-changed=../physics/include");
@@ -18,7 +18,7 @@ fn main() {
         if win { PathBuf::from(&home).join("mujoco-4.0.1") } else { PathBuf::from(&home).join("skillarm/third_party/mujoco") }
     });
     let mut b = cc::Build::new();
-    b.cpp(true).include(&inc).include(mj.join("include")).include(&src).files(["host.cpp", "plan.cpp", "sim.cpp", "liquid.cpp"].map(|f| src.join(f)));
+    b.cpp(true).include(&inc).include(mj.join("include")).include(&src).files(["host.cpp", "plan.cpp", "sim.cpp", "liquid.cpp", "decomp.cpp"].map(|f| src.join(f)));
     if win {
         // CMake Release 와 같은 옵션(/MD 런타임은 cc 기본)
         b.flag("/std:c++17").flag("/utf-8").flag("/fp:precise").flag("/O2").flag("/Ob2").define("_USE_MATH_DEFINES", None).define("NDEBUG", None);

@@ -1,8 +1,8 @@
 //! 물체 생김새를 데이터로(pam-arm drive 의 shape · grasps · probe · 접촉 부위 이름). 좌표는 물체 틀 = 놓인 자리의 세계(m).
 //!
-//! - 모양 출처 둘: 메쉬(시뮬 장면의 진짜 메쉬, 또는 기억의 물체 메쉬 = 실물 팔이 가질 모양)와 물리 충돌 모양(켜마다 볼록 껍질, `phys::hull_slabs`).
-//!   물리 켜 껍질은 속 빈 곳 · 손잡이 구멍을 메운다: 시뮬에서 턱이 실제로 닿는 면은 물리 쪽이다.
-//! - 높이 3 mm 마다 1 mm 격자 단면(메쉬 = 짝홀 채우기, 물리 = 껍질 다각형) → 몸통 가운데(높이마다 원 맞춤), 바깥 · 안쪽 반지름, 벽 두께,
+//! - 모양 출처 둘: 메쉬(시뮬 장면의 진짜 메쉬, 또는 기억의 물체 메쉬 = 실물 팔이 가질 모양)와 물리 충돌 모양(볼록 조각들, `phys::hull_pieces`).
+//!   물리 조각은 속 빈 곳 · 손잡이 구멍을 비워 두고, 오목한 곳을 4 mm 안쪽까지만 덮는다: 시뮬에서 턱이 실제로 닿는 면은 물리 쪽이다.
+//! - 높이 3 mm 마다 1 mm 격자 단면(메쉬 = 짝홀 채우기, 물리 = 조각마다 자른 볼록 다각형의 합) → 몸통 가운데(높이마다 원 맞춤), 바깥 · 안쪽 반지름, 벽 두께,
 //!   테 높이, 손잡이(방위 · 높이 · 튀어나옴 · 구멍), 부피 가운데.
 //! - 쥘 자리(pinch): 위에서 내려오는 두 턱 기준으로, 턱 사이에 들 재료 구간(씨앗 구간에 걸친 재료 덩어리)과 그 양쪽 턱 자리(턱 두께 + 여유)가
 //!   손끝 높이부터 물체 꼭대기까지 비었는지 본다. 닿는 점 · 닿는 면 크기 · 필요한 벌림을 낸다.
@@ -133,16 +133,143 @@ impl Grid {
 
 // ------------------------------------------------------------------ 모양 출처
 
-struct Slab {
+/// 볼록 조각 하나: 점들의 볼록 껍질 면(n · x ≤ h)
+struct Piece {
+    planes: Vec<(V3, f64)>,
     z0: f64,
     z1: f64,
-    /// 반시계 볼록 다각형(xy)
-    poly: Vec<[f64; 2]>,
+}
+
+/// 방향 n 개(피보나치 구) + 축 6 개
+fn directions(n: usize) -> Vec<V3> {
+    let mut d: Vec<V3> = (0..n)
+        .map(|i| {
+            let z = 1.0 - (2.0 * i as f64 + 1.0) / n as f64;
+            let r = (1.0 - z * z).sqrt();
+            let a = i as f64 * std::f64::consts::PI * (3.0 - 5f64.sqrt());
+            [r * a.cos(), r * a.sin(), z]
+        })
+        .collect();
+    d.extend([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]]);
+    d
+}
+
+/// 3 차원 볼록 껍질(점 하나씩 더하기): 바깥 법선 단위 면 평면 (n, h). 점이 한 평면에 몰리면 None
+fn hull3d(p: &[V3]) -> Option<Vec<(V3, f64)>> {
+    let n = p.len();
+    if n < 4 {
+        return None;
+    }
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for q in p {
+        for k in 0..3 {
+            lo[k] = lo[k].min(q[k]);
+            hi[k] = hi[k].max(q[k]);
+        }
+    }
+    let scale = (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max);
+    let eps = 1e-9 * scale.max(1e-6);
+    // 처음 사면체: 가장 먼 두 점 → 그 선에서 가장 먼 점 → 그 면에서 가장 먼 점
+    let i0 = 0;
+    let i1 = (0..n).max_by(|&a, &b| kin::norm(kin::sub(p[a], p[i0])).total_cmp(&kin::norm(kin::sub(p[b], p[i0])))).unwrap();
+    let d01 = kin::sub(p[i1], p[i0]);
+    let i2 = (0..n).max_by(|&a, &b| kin::norm(kin::cross(d01, kin::sub(p[a], p[i0]))).total_cmp(&kin::norm(kin::cross(d01, kin::sub(p[b], p[i0]))))).unwrap();
+    let nn = kin::cross(d01, kin::sub(p[i2], p[i0]));
+    if kin::norm(nn) < eps * scale {
+        return None;
+    }
+    let i3 = (0..n).max_by(|&a, &b| kin::dot(nn, kin::sub(p[a], p[i0])).abs().total_cmp(&kin::dot(nn, kin::sub(p[b], p[i0])).abs())).unwrap();
+    if kin::dot(nn, kin::sub(p[i3], p[i0])).abs() < eps * kin::norm(nn) {
+        return None;
+    }
+    let mut faces: Vec<[usize; 3]> = vec![];
+    let cen = kin::scale(kin::add(kin::add(p[i0], p[i1]), kin::add(p[i2], p[i3])), 0.25);
+    let orient = |f: [usize; 3]| -> [usize; 3] {
+        let m = kin::cross(kin::sub(p[f[1]], p[f[0]]), kin::sub(p[f[2]], p[f[0]]));
+        if kin::dot(m, kin::sub(p[f[0]], cen)) < 0.0 { [f[0], f[2], f[1]] } else { f }
+    };
+    for f in [[i0, i1, i2], [i0, i1, i3], [i0, i2, i3], [i1, i2, i3]] {
+        faces.push(orient(f));
+    }
+    let above = |f: &[usize; 3], q: V3| -> f64 {
+        let m = kin::cross(kin::sub(p[f[1]], p[f[0]]), kin::sub(p[f[2]], p[f[0]]));
+        kin::dot(m, kin::sub(q, p[f[0]])) / kin::norm(m).max(1e-300)
+    };
+    for (k, &q) in p.iter().enumerate() {
+        if [i0, i1, i2, i3].contains(&k) {
+            continue;
+        }
+        let vis: Vec<bool> = faces.iter().map(|f| above(f, q) > eps).collect();
+        if !vis.iter().any(|&v| v) {
+            continue;
+        }
+        let mut edges: Vec<(usize, usize)> = vec![];
+        for (f, _) in faces.iter().zip(&vis).filter(|(_, v)| **v) {
+            for e in [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])] {
+                edges.push(e);
+            }
+        }
+        let horizon: Vec<(usize, usize)> = edges.iter().copied().filter(|&(a, b)| !edges.contains(&(b, a))).collect();
+        faces = faces.into_iter().zip(vis).filter(|(_, v)| !v).map(|(f, _)| f).collect();
+        for (a, b) in horizon {
+            faces.push([a, b, k]);
+        }
+    }
+    Some(
+        faces
+            .iter()
+            .map(|f| {
+                let m = kin::unit(kin::cross(kin::sub(p[f[1]], p[f[0]]), kin::sub(p[f[2]], p[f[0]])));
+                (m, kin::dot(m, p[f[0]]))
+            })
+            .collect(),
+    )
+}
+
+impl Piece {
+    /// 점들의 볼록 껍질. 한 평면에 몰린 점은 방향 dirs 의 지지 평면으로
+    fn new(pts: &[V3], dirs: &[V3]) -> Piece {
+        let planes = hull3d(pts).unwrap_or_else(|| dirs.iter().map(|d| (*d, pts.iter().map(|p| kin::dot(*d, *p)).fold(f64::NEG_INFINITY, f64::max))).collect());
+        let z0 = pts.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+        let z1 = pts.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
+        Piece { planes, z0, z1 }
+    }
+    /// 높이 z 의 단면(반시계 볼록 다각형): 넉넉한 네모를 평면마다 잘라 낸다
+    fn slice(&self, z: f64, lo: V3, hi: V3) -> Vec<[f64; 2]> {
+        let mut poly: Vec<[f64; 2]> = vec![[lo[0] - 0.01, lo[1] - 0.01], [hi[0] + 0.01, lo[1] - 0.01], [hi[0] + 0.01, hi[1] + 0.01], [lo[0] - 0.01, hi[1] + 0.01]];
+        for (n, h) in &self.planes {
+            let (a, b, c) = (n[0], n[1], h - n[2] * z);
+            if a.hypot(b) < 1e-9 {
+                if c < 0.0 {
+                    return vec![];
+                }
+                continue;
+            }
+            let f = |p: &[f64; 2]| a * p[0] + b * p[1] - c;
+            let mut out = Vec::with_capacity(poly.len() + 1);
+            for k in 0..poly.len() {
+                let (p, q) = (poly[k], poly[(k + 1) % poly.len()]);
+                let (fp, fq) = (f(&p), f(&q));
+                if fp <= 0.0 {
+                    out.push(p);
+                }
+                if (fp <= 0.0) != (fq <= 0.0) {
+                    let t = fp / (fp - fq);
+                    out.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]);
+                }
+            }
+            poly = out;
+            if poly.len() < 3 {
+                return vec![];
+            }
+        }
+        poly
+    }
 }
 
 enum Src {
     Mesh(Vec<[V3; 3]>),
-    Slabs(Vec<Slab>),
+    Pieces(Vec<Piece>),
 }
 
 /// 물체 하나의 모양(물체 틀, m)
@@ -150,29 +277,6 @@ pub struct Geo {
     src: Src,
     pub lo: V3,
     pub hi: V3,
-}
-
-/// 2 차원 볼록 껍질(단조 사슬, 반시계)
-fn hull2d(mut p: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
-    p.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
-    p.dedup();
-    if p.len() < 3 {
-        return p;
-    }
-    let cr = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
-    let mut h: Vec<[f64; 2]> = vec![];
-    for pass in 0..2 {
-        let start = h.len();
-        let it: Box<dyn Iterator<Item = &[f64; 2]>> = if pass == 0 { Box::new(p.iter()) } else { Box::new(p.iter().rev()) };
-        for &q in it {
-            while h.len() >= start + 2 && cr(h[h.len() - 2], h[h.len() - 1], q) <= 0.0 {
-                h.pop();
-            }
-            h.push(q);
-        }
-        h.pop();
-    }
-    h
 }
 
 impl Geo {
@@ -188,11 +292,13 @@ impl Geo {
         }
         Geo { src: Src::Mesh(tris), lo, hi }
     }
-    /// 물리 켜 껍질(`phys::hull_slabs` 의 몸체 원점 c 와 켜마다 점, 몸체 틀)
-    pub fn slabs(c: V3, slabs: &[Vec<V3>]) -> Geo {
+    /// 물리 볼록 조각(`phys::hull_pieces` 의 몸체 원점 c 와 조각마다 점, 몸체 틀)
+    pub fn pieces(c: V3, pieces: &[Vec<V3>]) -> Geo {
         let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-        let ss: Vec<Slab> = slabs
+        let dirs = directions(96);
+        let ps: Vec<Piece> = pieces
             .iter()
+            .filter(|p| !p.is_empty())
             .map(|pts| {
                 let w: Vec<V3> = pts.iter().map(|p| kin::add(*p, c)).collect();
                 for p in &w {
@@ -201,16 +307,14 @@ impl Geo {
                         hi[k] = hi[k].max(p[k]);
                     }
                 }
-                let z0 = w.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
-                let z1 = w.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
-                Slab { z0, z1, poly: hull2d(w.iter().map(|p| [p[0], p[1]]).collect()) }
+                Piece::new(&w, &dirs)
             })
             .collect();
-        Geo { src: Src::Slabs(ss), lo, hi }
+        Geo { src: Src::Pieces(ps), lo, hi }
     }
-    /// 켜 껍질(메운) 모양인가
-    pub fn filled(&self) -> bool {
-        matches!(self.src, Src::Slabs(_))
+    /// 물리 충돌 모양(볼록 조각)인가
+    pub fn physics(&self) -> bool {
+        matches!(self.src, Src::Pieces(_))
     }
     /// 높이 z 의 단면
     pub fn grid(&self, z: f64) -> Grid {
@@ -239,11 +343,15 @@ impl Geo {
                     }
                 }
             }
-            Src::Slabs(ss) => {
-                for s in ss.iter().filter(|s| z >= s.z0 - 1e-9 && z <= s.z1 + 1e-9) {
-                    let n = s.poly.len();
-                    let segs1: Vec<[f64; 4]> = (0..n).map(|k| [s.poly[k][0], s.poly[k][1], s.poly[(k + 1) % n][0], s.poly[(k + 1) % n][1]]).collect();
-                    // 켜가 겹치는 경계 높이: 두 껍질의 합집합(따로 채워 OR)
+            Src::Pieces(ps) => {
+                for s in ps.iter().filter(|s| z >= s.z0 - 1e-9 && z <= s.z1 + 1e-9) {
+                    let poly = s.slice(z, self.lo, self.hi);
+                    let n = poly.len();
+                    if n < 3 {
+                        continue;
+                    }
+                    let segs1: Vec<[f64; 4]> = (0..n).map(|k| [poly[k][0], poly[k][1], poly[(k + 1) % n][0], poly[(k + 1) % n][1]]).collect();
+                    // 조각이 겹치는 곳: 조각들의 합집합(따로 채워 OR)
                     let mut g1 = Grid::empty(self.lo, self.hi);
                     g1.fill_segments(&segs1);
                     for (a, b) in g.m.iter_mut().zip(g1.m) {
@@ -288,19 +396,10 @@ impl Geo {
                     }
                 }
             }
-            Src::Slabs(ss) => {
-                // 켜마다 각기둥(볼록 다각형 × [z0, z1]) 자르기(Cyrus–Beck)
-                for s in ss {
-                    let n = s.poly.len();
-                    if n < 3 {
-                        continue;
-                    }
-                    let mut planes: Vec<(V3, f64)> = vec![([0.0, 0.0, -1.0], -s.z0), ([0.0, 0.0, 1.0], s.z1)];
-                    for k in 0..n {
-                        let (a, b) = (s.poly[k], s.poly[(k + 1) % n]);
-                        let nn = kin::unit([b[1] - a[1], a[0] - b[0], 0.0]);
-                        planes.push((nn, nn[0] * a[0] + nn[1] * a[1]));
-                    }
+            Src::Pieces(ps) => {
+                // 조각마다 지지 평면 교집합 자르기(Cyrus–Beck)
+                for s in ps {
+                    let planes = s.planes.iter().copied();
                     let (mut t0, mut t1, mut nin) = (f64::NEG_INFINITY, f64::INFINITY, [0.0; 3]);
                     let mut ok = true;
                     for (nn, c) in planes {
@@ -410,7 +509,8 @@ pub struct Handle {
 pub struct Shape {
     pub lo: V3,
     pub hi: V3,
-    pub filled: bool,
+    /// 물리 충돌 모양(볼록 조각)에서 잰 모양인가
+    pub physics: bool,
     lv: Vec<(f64, Grid)>,
     /// 몸통 가운데(xy), 둥근가와 원 맞춤 잔차(m)
     pub c: [f64; 2],
@@ -568,7 +668,7 @@ impl Shape {
         }
         // 속 빈 그릇: 꼭대기 6 mm 안 높이가 비어 있어야(위가 열림)
         let top_open = prof.iter().rev().take_while(|p| p.z > hi[2] - 0.0065).any(|p| p.r_in.is_some());
-        let hollow = if top_open && !g.filled() {
+        let hollow = if top_open {
             // 꼭대기에서 아래로 이어진 빈 높이들
             let mut floor = hi[2];
             for p in prof.iter().rev() {
@@ -673,7 +773,7 @@ impl Shape {
         } else {
             None
         };
-        Shape { lo, hi, filled: g.filled(), lv, c, round, fit_rms, prof, hollow, handle, com }
+        Shape { lo, hi, physics: g.physics(), lv, c, round, fit_rms, prof, hollow, handle, com }
     }
 
     /// 높이 z 에 가장 가까운 단면
@@ -715,7 +815,7 @@ impl Shape {
     }
 
     /// 물체 틀의 점이 어느 부위인가: rim top · top · base · inner wall · inside bottom · handle · outer wall · side.
-    /// fill = 물리 모양(메운 껍질): 점이 이 모양(메쉬)의 빈 곳이면 "(filled in physics)" 를 붙인다
+    /// fill = 물리 모양(볼록 조각): 점이 이 모양(메쉬)의 빈 곳이면 "(filled in physics)" 를 붙인다
     pub fn part(&self, p: V3, fill: Option<&Shape>) -> String {
         let (dx, dy) = (p[0] - self.c[0], p[1] - self.c[1]);
         let r = dx.hypot(dy);
@@ -743,8 +843,8 @@ impl Shape {
         } else {
             "side".into()
         };
-        // 물리 모양(메운 껍질)에서 난 점이 메쉬 재료에서 3 mm 넘게 떨어져 있으면: 실물은 비어 있는 곳(속 · 손잡이 구멍 · 껍질이 메운 오목한 곳)
-        if fill.is_some() && !self.filled && !self.near_material(p, 0.003) {
+        // 물리 모양(볼록 조각)에서 난 점이 메쉬 재료에서 3 mm 넘게 떨어져 있으면: 실물은 비어 있는 곳(조각 껍질이 덮은 오목한 곳)
+        if fill.is_some() && !self.physics && !self.near_material(p, 0.003) {
             if self.hollow.as_ref().is_some_and(|ho| r < ho.r_in && p[2] > ho.floor_z && p[2] < self.hi[2] - 0.003) {
                 name = "inside the cavity".into();
             }
@@ -1095,17 +1195,20 @@ mod tests {
         let rim = ok.iter().find(|p| p.kind == "rim").unwrap_or_else(|| panic!("rim pinch: {why:?}"));
         assert!((rim.width() - 0.005).abs() < 0.002, "rim width {}", rim.width());
         assert!(ok.iter().any(|p| p.kind == "handle" && (p.width() - 0.012).abs() < 0.002), "handle pinch across its 12 mm side");
-        // 물리 모양(켜 껍질)은 속을 메운다: 같은 테 쥠이 안 된다
-        let slabs: Vec<Vec<V3>> = (0..7).map(|k| cup().iter().flatten().filter(|p| p[2] >= k as f64 * 0.012 - 1e-9 && p[2] <= (k + 1) as f64 * 0.012 + 1e-9).copied().collect()).filter(|v: &Vec<V3>| v.len() > 4).collect();
-        let pg = Geo::slabs([0.0; 3], &slabs);
+        // 물리 모양(볼록 조각)은 속과 손잡이 구멍을 비워 둔다: 같은 테 쥠이 되고, 위에서 내린 반직선은 둘 다 속 바닥에 닿는다
+        let flat: Vec<f64> = cup().iter().flatten().flatten().copied().collect();
+        let pieces = crate::phys::decompose(&flat, 0.002, 0.004);
+        assert!(pieces.len() > 1, "a cup is more than one convex piece");
+        let pg = Geo::pieces([0.0; 3], &pieces);
         let ps = Shape::new(&pg);
-        assert!(ps.hollow.is_none());
-        assert!(ps.pinch("rim", rim.z_tip, rim.m, rim.u, (rim.a, rim.b), &jaw).is_err());
-        assert!(s.part([0.0, 0.0, 0.0795], Some(&ps)).ends_with("(filled in physics; open on the real object)"));
-        // 반직선: 위에서 가운데 가까이 내리면 메쉬는 속 바닥, 물리는 맨 위
+        let ph = ps.hollow.as_ref().expect("physics keeps the opening");
+        assert!((ph.r_in - 0.035).abs() < 0.004, "physics inner {}", ph.r_in);
+        assert!(ps.handle.as_ref().is_some_and(|h| h.hole.is_some()), "physics keeps the handle hole");
+        assert!(ps.pinch("rim", rim.z_tip, rim.m, rim.u, (rim.a, rim.b), &jaw).is_ok());
         let (dm, _) = g.ray([0.01, 0.003, 0.2], [0.0, 0.0, -1.0]).unwrap();
         assert!((0.2 - dm - 0.010).abs() < 1e-6, "mesh hits the inside floor at {}", 0.2 - dm);
         let (dp, n) = pg.ray([0.01, 0.003, 0.2], [0.0, 0.0, -1.0]).unwrap();
-        assert!((0.2 - dp - 0.080).abs() < 1e-6 && n[2] > 0.99, "physics hits the filled top at {}", 0.2 - dp);
+        assert!((0.2 - dp - 0.010).abs() < 0.004 && n[2] > 0.9, "physics hits the inside floor at {}", 0.2 - dp);
+        assert!(s.part([0.01, 0.003, 0.2 - dp], Some(&ps)).starts_with("inside"));
     }
 }

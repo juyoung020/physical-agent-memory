@@ -49,7 +49,6 @@ Planning items rate impact for a real-arm run of the plan; the executor runs out
 ## Physics speed
 
 - Shared prefix re-simulated per candidate (`phys.rs:675-695`). → Snapshot after `rise`. (M, M)
-- Z-slab decomposition makes mug interiors and handle gaps solid (`phys.rs:235-269`). → Split slabs into xy components. (M, M)
 
 ## Depth and map
 

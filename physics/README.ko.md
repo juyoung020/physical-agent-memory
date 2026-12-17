@@ -29,7 +29,18 @@ SO-101 디지털 트윈용 배치 물리 엔진: MuJoCo 4.0.1 중 팔 · 책상 
 - 단계 · 상태: `pp_world_step(ctrl, n)` (반환 = 새 경고 수), `pp_world_set_state` · `pp_world_reset` · `pp_world_qpos/qvel/ctrl` · `pp_world_body_pose` · `pp_world_ncon` · `pp_world_contact`. step 뒤 자세 · 접촉은 마지막 forward 값(MuJoCo 와 같음), 현재 상태가 필요하면 `pp_world_forward`.
 - 접촉 용량 256, 넘치면 `pp_world_step` 반환의 경고로 센다.
 - 검사: `pp_world_check <so101 폴더> [출력 폴더]` — 팔 + 책상 + 손잡이 달린 컵 볼록 메시를 문자열 MJCF 로 만들고 `pp_plan` 의 경유점으로 내려가 쥐고 든다. 10 단계마다 `mj_step` 과 qpos · qvel · 모든 몸체 자세 · 접촉을 비트 비교한다. 출력 폴더를 주면 `pp_check` 용 `mug.xml` / `mug.txt` 를 쓴다. 결과: 2050 단계, 머그 47.9 mm 들림, 205 구간 모두 비트 단위로 같음, `pp_check` CPU 오차 전부 0, GPU FP32 qpos 오차 최대 3.5e-7.
-- Rust 링크: 정적 라이브러리 `pamcpu`(CPU 코드만: 계획 · 세계 C ABI) + MuJoCo 공유 라이브러리. build.rs 에서 `static=pamcpu`, `dylib=mujoco`, 리눅스는 `dylib=stdc++` 와 `-Wl,-rpath,<mujoco>/lib` 를 더한다. 윈도우는 `mujoco.dll` 을 실행 파일 옆에 두고, `pamcpu` 는 Release(/MD) 로 빌드한다. 예시는 README.md.
+- Rust 링크: 정적 라이브러리 `pamcpu`(CPU 코드만: 계획 · 세계 · 볼록 분해 C ABI) + MuJoCo 공유 라이브러리. build.rs 에서 `static=pamcpu`, `dylib=mujoco`, 리눅스는 `dylib=stdc++` 와 `-Wl,-rpath,<mujoco>/lib` 를 더한다. 윈도우는 `mujoco.dll` 을 실행 파일 옆에 두고, `pamcpu` 는 Release(/MD) 로 빌드한다. 예시는 README.md.
+
+## 볼록 분해 (C ABI)
+
+헤더 `include/pamphys/decomp.h` (`src/decomp.cpp`, `pamcpu` 에 들어 있음): 오목한 삼각형 메시(컵 · 그릇 · 손잡이)를 볼록 조각으로 나눈다. 장면은 조각마다 `mesh` geom 하나를 한 몸체에 붙인다 — MuJoCo 가 오목한 물체를 다루는 방식(MuJoCo Menagerie · robosuite 의 머그와 같음). 접촉은 엔진의 볼록 메시 경로 그대로(CPU · GPU 배치).
+
+- 재료: 삼각형이 닿는 칸 = 겉, 두 칸 여백에서 채운 곳 = 바깥, 나머지 = 재료(열린 위 · 손잡이 구멍은 바깥).
+- 오목함: 조각 칸 가운데의 볼록 껍질(방향 66 개)이 덮는 빈 칸 가운데 재료에서 가장 먼 거리(1.5 칸까지는 칸 계단).
+- 나누기: 가장 오목한 조각을 축 평면(축마다 15 자리)으로 두 쪽 오목함 큰 값이 가장 작게 자르고 이어진 덩어리로 나눈다(상한의 4 배까지). 합치기: 맞닿은 두 조각을 합친 오목함이 작은 쌍부터, 허용 안이거나 상한보다 많으면 합친다.
+- 조각 점: 겉 칸으로 자른 삼각형 꼭짓점 + 속 칸 모서리 → 방향 102 개 지지점. 껍질은 MuJoCo 가 만든다.
+- PAM(`arm/src/phys.rs`): 칸 2 mm(또는 긴 변 / 128), 허용 4 mm, 64 조각까지, 놓기 전 메시 틀에서 한 번 계산해 `data/hull/<hash>.bin` 에 둔다. `pick.txt`: 크레용 상자 2 · 시리얼 상자 9 · 트리케라톱스 11 · 테이프 8 · 파란 머그 43 조각, 처음 2.4 s.
+- 검사(같은 장면, 머그 테 쥐고 들기 3700 단계, `pp_check`): CPU 는 `mj_step` 과 모든 배열이 같고, GPU FP32 는 접촉 수가 8 구간 중 7 구간에서 같으며 qpos 오차 구간 최대 1.6e-4(턱을 벌릴 때 접촉이 하나 더 생긴 구간 3.3e-3). 속도(`pp_bench`, GPU 는 다른 작업과 함께 씀): MuJoCo C 40.4 · 엔진 CPU 47.0 µs/단계, GPU 배치 1 · 64 · 2048 세계 2.88 · 9.07 · 9.94 ms/단계(2048 세계면 세계당 4.9 µs).
 
 ## 물 알갱이 (C ABI)
 

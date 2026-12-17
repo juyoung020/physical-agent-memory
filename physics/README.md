@@ -99,8 +99,8 @@ pp_world_destroy(w);
 
 ### Linking from Rust
 
-`pamcpu` is a static library with the CPU code only (`host.cpp`, `plan.cpp`, `sim.cpp`: planner and world C ABI, no CUDA); MuJoCo stays a shared library.
-`pam-arm` links it this way: `arm/build.rs` compiles the three files with the `cc` crate and links MuJoCo from `PAM_MUJOCO` (default `%USERPROFILE%\mujoco-4.0.1` on Windows, `~/skillarm/third_party/mujoco` on Linux); `arm/src/phys.rs` is the safe wrapper ([docs/sim.md](../docs/sim.md#physics)).
+`pamcpu` is a static library with the CPU code only (`host.cpp`, `plan.cpp`, `sim.cpp`, `decomp.cpp`: planner, world and convex decomposition C ABI, no CUDA); MuJoCo stays a shared library.
+`pam-arm` links it this way: `arm/build.rs` compiles the four files with the `cc` crate and links MuJoCo from `PAM_MUJOCO` (default `%USERPROFILE%\mujoco-4.0.1` on Windows, `~/skillarm/third_party/mujoco` on Linux); `arm/src/phys.rs` is the safe wrapper ([docs/sim.md](../docs/sim.md#physics)).
 
 ```rust
 // build.rs (PAMPHYS_LIB_DIR = .../target/physics, MUJOCO_DIR = the MuJoCo folder of the build)
@@ -129,6 +129,34 @@ Header `include/pamphys/liquid.h`, source `src/liquid.cpp` (part of `pamcpu`): a
 - `pp_liquid_new(r, desk_z, desk[4], floor_z)`, `pp_liquid_add_body(tris, ntri)` per object (the object's true triangle mesh in its own frame: a cup keeps its inside, wall and opening), `pp_liquid_step(n, st, tf, dt)` with the state `st` (position and velocity per sphere) and every object's pose `tf` (rotation row-major + translation), `pp_liquid_destroy`.
 - Object contact: the nearest triangle in a 4 mm cell grid of the object frame; the sphere is pushed to radius distance on the side of the face where it was in the previous step, so a thin wall (3–5 mm) holds even when a sphere crosses its surface within one step. Off the desk rectangle spheres fall to `floor_z`.
 - One-way: objects move the water, the water does not push objects. The model is read-only after it is built, so parallel runs share it, each with its own state.
+
+## Convex decomposition (C ABI)
+
+Header `include/pamphys/decomp.h` (`src/decomp.cpp`, part of `pamcpu`): splits a concave triangle mesh (cup, bowl, handle) into convex pieces that a scene puts on one body as several `mesh` geoms, the way MuJoCo models concave objects (as MuJoCo Menagerie and robosuite do for mugs). Contacts then go through the engine's convex-mesh path as they are, on the CPU and in the GPU batch.
+
+```c
+pp_pieces* p = pp_decompose(tris, ntri, 0.002 /* voxel m, 0 = auto */, 0.004 /* allowed concavity m */, 64 /* max pieces */);
+for (int i = 0; i < pp_pieces_count(p); i++) {
+  int n = pp_pieces_get(p, i, pts /* xyz × cap */, cap, &weight /* voxels in the piece */);
+}
+pp_pieces_free(p);
+```
+
+- Solid: voxels touched by a triangle (triangle–box separating axes) are surface; a flood fill from a two-voxel margin marks the outside; the rest is material, so an open top or a handle hole stays outside.
+- Concavity of a piece: the deepest empty voxel (distance to the nearest material voxel) inside the hull of its voxel centres (support planes in 66 directions); up to 1.5 voxels counts as the voxel staircase.
+- Split: the most concave piece is cut by the axis-aligned plane (15 positions per axis) whose larger side concavity is smallest, and each side is split into connected parts, up to 4× the piece limit. Merge: adjacent pieces are joined, least concave pair first, while the joined piece stays within the allowance or there are more pieces than the limit.
+- Points of a piece: the mesh triangles clipped to its surface voxels plus the corners of its inside voxels, reduced to the support points in 102 directions. MuJoCo builds the hull.
+- PAM (`arm/src/phys.rs`): voxel 2 mm (or the long side / 128), allowance 4 mm, at most 64 pieces, in the mesh's own frame before placement; cached in `data/hull/<hash>.bin` (hash of the mesh and the settings). `arm/scenes/pick.txt`: crayon box 2 pieces, cereal box 9, triceratops 11, tape roll 8, blue mug 43; the five take 2.4 s on first use.
+
+Check on that scene (`pp_check`, arm + desk + the five objects, rim grasp of the mug and lift, objects dropped from 2 mm, 3700 steps, GPU state re-seeded at each of 8 checkpoints) and speed (`pp_bench`, 1000 steps, GPU shared with another job):
+
+| | value |
+|---|---|
+| CPU vs `mj_step`, all arrays | 0 differences |
+| GPU FP32 contact count = MuJoCo | 7 of 8 checkpoints (one extra contact while the jaws open) |
+| GPU FP32 max qpos error per segment | 1.6e-4, 3.3e-3 in the segment with the extra contact |
+| MuJoCo C / engine CPU | 40.4 / 47.0 µs per step |
+| GPU batch, 1 / 64 / 2048 worlds | 2.88 / 9.07 / 9.94 ms per step (2048 worlds: 4.9 µs per world-step) |
 
 ## Verification
 
