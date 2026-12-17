@@ -5,6 +5,7 @@
 //!
 //! - 핵심 = `run`: 키프레임(라벨 · 시각 · 관절 6 개, 집게 포함) 또는 50 Hz 배열로 쓴 작업 전체를 한 번에 물리로 돌리고(한 CPU 스레드, 그리기 없음)
 //!   층으로 나눈 보고(1 판정 줄 · 2 사건 시간표 · 3 키프레임 표 · 4 물체 결과 · 5 자코비안 고침 힌트 · 6 촘촘한 기록)를 돌려준다.
+//!   레벨을 안 주면 짧은 보고(fast::compact), 첫 실패에서 멈춘다(`full` 이면 끝까지). 고치기 고리는 도구 안에서(`solve` · `draft`, fast.rs).
 //!   변형 N 개(`variants` · `sweep`)는 스레드마다 나눠 돌려 표 하나로.
 //! - 물리: `phys::Model` 세계. 팔은 MJCF 위치 서보, 명령 하나 = 20 ms(50 Hz, 10 단계 × 2 ms 같은 ctrl) — `plan pick` 의
 //!   `physics.trajectory` 를 돌린 것과 같다. 그래서 프로그램의 50 Hz 명령(`export`)은 실물 팔 재생 형식 그대로다(실물 실행은 사용자 확인 뒤 `pam` 서버만).
@@ -12,6 +13,7 @@
 //! - 보기(look) · 뷰어 생중계(replay)는 이미 계산한 실행을 다시 돌리며 그린다(같은 시작 상태 → 같은 결과).
 //! - 입출력: 명령 한 줄(JSON 객체 또는 배열 = 차례로) → 답 한 줄(JSON). 표준 입력 또는 `--port` TCP(127.0.0.1), `pam-arm drive-send` 가 보내고 찍는다.
 //! 단위: 길이 mm, 각 deg(`config units rad`), 시간 s. 좌표 = 팔 받침(x 앞, y 왼쪽, z 위), 책상 윗면 z = −15 mm.
+mod fast;
 mod geom;
 mod liquid;
 
@@ -47,7 +49,8 @@ For a strong-reasoning agent (Claude), not the small local LLM: deliberately low
 The local LLM's high-level tools are `pam-arm objects` and `pam-arm plan pick`.
 
 Core: {\"cmd\":\"run\", \"keys\":[{\"label\":\"approach\",\"t\":1.5,\"q\":[pan,lift,elbow,wflex,wroll,grip]},...],
-       \"goal\":{\"target\":0,\"lift_mm\":100,\"place_mm\":[x,y],\"place_yaw_deg\":0}}  -> layered report (levels 1-4, \"level\":5|6 for more)
+       \"goal\":{\"target\":0,\"lift_mm\":100,\"place_mm\":[x,y],\"place_yaw_deg\":0}}  -> compact report (verdict, first failure, fix); \"level\":1-6 for the layered one
+Fast loop: {\"cmd\":\"draft\",\"target\":0,\"place_mm\":[x,y]} builds and checks a program from data; {\"cmd\":\"solve\",\"program\":{..},\"free\":[\"lower\",\"down.pan\"]} fixes one in the tool
 Batch: \"variants\":[{\"name\":..,\"keys\":{\"<label>\":{\"q\":{..}}}}] or \"sweep\":{\"kf\":\"grasp\",\"joint\":\"lift\",\"add\":[-4,-2,0,2]}
 Geometry: {\"cmd\":\"shape\",\"id\":3} {\"cmd\":\"grasps\",\"id\":3} {\"cmd\":\"probe\",\"from_mm\":[..],\"dir\":[..]} {\"cmd\":\"reach\",\"xyz_mm\":[..]}  (mem:\"O5\" with --memory)
 Live: move traj grip wait moveto state look fk replay reset undo mark restore export info config sheet quit
@@ -841,6 +844,8 @@ struct RunOpt {
     trace: Option<(f64, f64, usize)>,
     /// 접촉이 생기면 멈춤: 종류("object" · "desk" · "self" · "any" · 물체 번호)와 법선 힘 문턱
     until: Option<(Vec<String>, f64)>,
+    /// 첫 실패 뒤에도 끝까지 돌림(`"full": true`, 세션 상태를 바꾸는 실행). 기본은 첫 실패에서 멈춤
+    full: bool,
 }
 
 fn joint_index(n: &str) -> Option<usize> {
@@ -1086,7 +1091,7 @@ fn runopt_of(a: &Value) -> RunOpt {
         (what, u.get("force_n").and_then(Value::as_f64).unwrap_or(0.3))
     });
     let level = a.get("level").and_then(Value::as_u64).unwrap_or(if tr.is_some() { 6 } else { 4 }) as u8;
-    RunOpt { level, trace: tr, until }
+    RunOpt { level, trace: tr, until, full: a.get("full").and_then(Value::as_bool) == Some(true) }
 }
 
 // ------------------------------------------------------------------ 실행 · 보고
@@ -1176,6 +1181,7 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
     let liq_count0 = if info.liq.is_some() { Some(rig.liquid_count()) } else { None };
     let in_of = |c: &(Vec<(usize, usize)>, usize, usize, usize), i: Option<usize>| i.and_then(|i| c.0.iter().find(|x| x.0 == i)).map_or(0, |x| x.1);
     let (mut pour_t, mut in_t, mut spill_t): (Option<f64>, Option<f64>, Option<f64>) = (None, None, None);
+    let mut early = false;
     for (k, cmd) in p.cmds.iter().enumerate() {
         let t = (k + 1) as f64 * DT;
         while si + 1 < ns && k > ends[si] {
@@ -1460,6 +1466,15 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
             }
             break;
         }
+        // 첫 실패에서 멈춤: 그 뒤를 더 돌려도 첫 실패는 그대로다(물리 시간 아낌)
+        if !o.full && !fails.is_empty() {
+            early = true;
+            stopped = Some(json!({"t": r2(t), "at": "first failure (\"full\": true runs to the end)"}));
+            for j in 0..5 {
+                target[j] = qm[j];
+            }
+            break;
+        }
     }
     let t_end = done as f64 * DT;
     for (key, e) in std::mem::take(&mut active) {
@@ -1485,10 +1500,10 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
         let mut j = json!({"id": ti, "name": info.names[ti], "start_mm": mm3(start_pose[ti].0), "max_lift_mm": r1(max_lift * 1000.0), "max_lift_t": r2(max_lift_t),
             "final_mm": mm3(tp), "body_center_final_mm": mm3(bc), "final_yaw_deg": r1(yaw.to_degrees()), "tilt_deg": r1(tilt), "upright": tilt <= TOPPLE_DEG, "held_at_end": held,
             "grasped_at": ever_held.map(r2), "released_at": released.map(r2)});
-        if ever_held.is_none() && !unstable {
+        if ever_held.is_none() && !unstable && !early {
             fails.push(Fail { t: t_end, seg: last_seg, why: "never grasped the target".into(), fix: None });
         }
-        if let Some(need) = goal.lift {
+        if let Some(need) = goal.lift.filter(|_| !early) {
             if ever_held.is_some() && max_lift < need {
                 let s = p.segs.iter().position(|s| s.t1 >= max_lift_t - 1e-9).unwrap_or(last_seg);
                 fails.push(Fail { t: max_lift_t, seg: s, why: format!("lifted only {:.0} mm (goal {:.0} mm)", max_lift * 1000.0, need * 1000.0), fix: Some([0.0, 0.0, need - max_lift]) });
@@ -1506,13 +1521,14 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
             }
             let tr = released.unwrap_or(t_end);
             let s = p.segs.iter().position(|s| s.t1 >= tr - 1e-9).unwrap_or(last_seg);
-            if held {
+            if early {
+            } else if held {
                 fails.push(Fail { t: t_end, seg: last_seg, why: "still holding the target at the end (no release)".into(), fix: None });
             } else if ever_held.is_some() && d > goal.tol {
                 fails.push(Fail { t: tr, seg: s, why: format!("placed {:.0} mm from the goal (dx {:+.0}, dy {:+.0} mm)", d * 1000.0, e[0] * 1000.0, e[1] * 1000.0), fix: Some([e[0], e[1], 0.0]) });
             }
         }
-        if ever_held.is_some() && !held && tilt > TOPPLE_DEG {
+        if ever_held.is_some() && !held && tilt > TOPPLE_DEG && !early {
             fails.push(Fail { t: released.unwrap_or(t_end), seg: last_seg, why: format!("target toppled (tilt {tilt:.0}°)"), fix: None });
         }
         tj = j;
@@ -1531,7 +1547,7 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
             let got = in_of(&c, Some(pi)).saturating_sub(in_of(c0, Some(pi)));
             liq_j["poured"] = json!({"into": pi, "count": got, "share": r3(got as f64 / l.n as f64), "goal_share": goal.pour_min});
             poured = Some((pi, got, spilled));
-            if (got as f64) < goal.pour_min * l.n as f64 {
+            if (got as f64) < goal.pour_min * l.n as f64 && !early {
                 fails.push(Fail { t: t_end, seg: last_seg, why: format!("poured {got} of {} particles into o{pi} ({:.0} %, goal {:.0} %), {spilled} spilled", l.n, 100.0 * got as f64 / l.n as f64, goal.pour_min * 100.0), fix: None });
             }
         }
@@ -1565,6 +1581,9 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
     let mut rep = json!({"verdict": verdict, "ok": ok, "parked": park, "sim_s": r2(t_end), "wall_ms": r1(wall_ms), "physics_ms": r1(phys_s * 1000.0), "realtime_x": r1(t_end / (wall_ms / 1000.0).max(1e-9))});
     if !liq_j.is_null() {
         rep["liquid"] = liq_j;
+    }
+    if let Some(f) = fails.first() {
+        rep["first_failure"] = json!({"t": r2(f.t), "kf": lbl(f.seg), "why": f.why, "fix_mm": f.fix.map(mm3)});
     }
     if o.level >= 2 {
         if fails.len() > 1 {
@@ -2276,12 +2295,9 @@ impl<'m> Sess<'m> {
         }
     }
 
-    /// 프로그램 하나 돌리기(+ 변형 표). commit 이면 끝 상태를 세션 상태로
-    fn run(&mut self, a: &Value, default_from: &str, commit: bool) -> Result<Value, String> {
-        let deg = self.units_deg(a);
-        let (start, t0) = self.start_of(a, default_from)?;
+    /// 목표 읽기 + goal.grasp = "g<k>"(마지막 grasps 의 후보)
+    fn goal_full(&self, a: &Value) -> Result<Goal, String> {
         let mut goal = goal_of(a);
-        // goal.grasp = "g<k>": 마지막 grasps 의 후보
         if let Some(id) = a.get("goal").and_then(|g| g.get("grasp")).and_then(Value::as_str) {
             let d = self.grasps.iter().find(|d| d.id == id).ok_or(format!("goal.grasp {id}: run {{\"cmd\":\"grasps\"}} first (have {})", self.grasps.len()))?;
             if !d.tip[0].is_finite() {
@@ -2289,7 +2305,21 @@ impl<'m> Sess<'m> {
             }
             goal.grasp = Some(d.clone());
         }
-        let o = runopt_of(a);
+        Ok(goal)
+    }
+
+    /// 프로그램 하나 돌리기(+ 변형 표). commit 이면 끝 상태를 세션 상태로
+    fn run(&mut self, a: &Value, default_from: &str, commit: bool) -> Result<Value, String> {
+        let deg = self.units_deg(a);
+        let (start, t0) = self.start_of(a, default_from)?;
+        let goal = self.goal_full(a)?;
+        let mut o = runopt_of(a);
+        // 세션 상태를 바꾸는 실행은 끝까지, 보고는 레벨을 안 주면 짧은 꼴(fast::compact)
+        o.full |= commit;
+        let compact = a.get("level").is_none() && o.trace.is_none();
+        if compact {
+            o.level = 5;
+        }
         // 변형: variants = [{name, keys: {라벨: {q | dq | t | dt}}}], sweep = {kf, joint, set | add: [값]}
         let mut vars: Vec<(String, Value)> = vec![];
         if let Some(Value::Array(vs)) = a.get("variants") {
@@ -2317,7 +2347,7 @@ impl<'m> Sess<'m> {
             let progs: Vec<(String, Prog)> = vars.iter().map(|(n, v)| compile(v, &start.target, deg, &self.vmax, &self.amax).map(|p| (n.clone(), p))).collect::<Result<_, _>>()?;
             let wall = Instant::now();
             let (model, info, robot, rest, q0) = (self.model, self.info, &self.robot, &self.rest, self.scene.q0);
-            let row_o = RunOpt { level: 4, trace: None, until: o.until.clone() };
+            let row_o = RunOpt { level: 4, trace: None, until: o.until.clone(), full: o.full };
             let outs: Vec<Result<(Value, Value), String>> = progs
                 .par_iter()
                 .map(|(n, p)| {
@@ -2346,7 +2376,7 @@ impl<'m> Sess<'m> {
         let (out, park) = simulate_auto(&mut self.rig, &self.robot, &start, &self.rest, &prog, &goal, &o);
         self.phys_sim += out.done as f64 * DT;
         self.phys_wall += out.report["wall_ms"].as_f64().unwrap_or(0.0) / 1000.0;
-        let mut rep = out.report;
+        let mut rep = if compact { self.compact(&out.report, &prog) } else { out.report };
         let mut prog_done = prog.clone();
         prog_done.cmds.truncate(out.done);
         self.last = Some(Rec { start: start.clone(), start_t: t0, prog: prog_done.clone(), goal: goal.clone(), park });
@@ -3003,6 +3033,8 @@ impl<'m> Sess<'m> {
             "info" => Ok(self.info_json()),
             "state" => Ok(self.state(a)),
             "run" => self.run(a, "reset", a.get("commit").and_then(Value::as_bool) == Some(true)),
+            "solve" => self.solve_cmd(a),
+            "draft" => self.draft_cmd(a),
             "traj" => self.run(a, "current", true),
             "move" => {
                 let deg = self.units_deg(a);
@@ -3119,7 +3151,7 @@ impl<'m> Sess<'m> {
                 }
                 Ok(json!({"units": if self.deg { "deg" } else { "rad" }, "vmax": self.angs(&self.vmax), "amax": self.angs(&self.amax)}))
             }
-            _ => Err(format!("cmd {c:?}: run info shape grasps probe reach state move traj grip wait moveto fk look replay sheet reset undo mark restore export config quit")),
+            _ => Err(format!("cmd {c:?}: run solve draft info shape grasps probe reach state move traj grip wait moveto fk look replay sheet reset undo mark restore export config quit")),
         })();
         let mut j = r.unwrap_or_else(|e| json!({"ok": false, "error": e}));
         if j.get("ok").is_none() {

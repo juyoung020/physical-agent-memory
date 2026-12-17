@@ -12,6 +12,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The viewer draws the water of a `pam-arm drive --view` session.
 - `physics`: convex decomposition C ABI (`pamphys/decomp.h`) that splits a concave mesh into convex pieces.
 - `arm/drive/blue_mug_behind.json`: the blue mug in `pick.txt` carried by its rim from the front to behind the base, written from `pam-arm drive` data alone.
+- `pam-arm drive` closes the fix loop inside the tool: `draft` builds and checks a whole pick-and-place or pour program from data (target, place point, vessel to pour into), `solve` runs an agent's program and applies the fixes itself on the keys it may move, trying variants on every core.
 - README shows the arm moving the front cup behind its base, driven from `pam-arm drive` data alone (`arm/drive/cup_front_to_back.json`).
 - `pam-arm drive` hands over object geometry as data: `shape` (true body centre against the bounding box, sections, wall and opening of a cup, rim height, handle and its hole, centre of mass, the sim collision model next to the true mesh), `grasps` (ranked pinches across the body, on a rim or a handle that fit the jaws, with tip, closing direction, gripper angles, joints, contact parts, slip risk and clearance), `probe` (surfaces along a ray) and `reach` (closing directions and tilt possible at a point); `--memory <dir>` does the same for the memory's object meshes.
 - Drive reports name the part of the object that is touched (rim top, outer or inner wall, handle, base, places the collision model fills), show the closing direction, and measure against a declared `goal.grasp`.
@@ -113,6 +114,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm drive --view` maps the scene with model depth, as `pam-arm view` does.
 - Sim objects collide as convex pieces of their mesh, so cup and bowl insides and handle holes stay open (rim pinches work in physics); pieces are computed once per mesh and kept in `data/hull/`.
 - The programs in `arm/drive/` are re-tuned for the new collision shapes.
+- **호환 변경:** a drive `run` without `level` answers with a compact report (verdict, first failure, the failing key's numbers and a ready fix, under 1 KB) and stops at the first failure; `level` 1–6 and `"full": true` give the full detail.
 - `pam-arm drive` measures `place_mm` at the object's body centre, aims the missed-grasp hint at the fixed jaw just outside the object (or at `goal.grasp`) instead of the object centre, keeps joint hints within the joint ranges, and `info` describes the gripper (68 mm pad opening, where the moving pad meets the object, the tip on the fixed pad).
 - `plan pick` picks the physics winner that still holds with less grip force and friction first, then the one disturbing least.
 - Round objects (mugs, bowls, pots) get an upright surface of revolution fitted to their measured points when the AdaPoinTr completion fills space a camera saw empty, so a mug keeps a filled shape instead of its measured points only.
