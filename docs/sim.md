@@ -119,7 +119,7 @@ The arm's camera poses are exact (FK), and DA3 takes camera poses as input, so e
    - Pixels whose confidence logit is more than 3 + 8 × (metres beyond the median depth of the desk pixels) below the median logit of the frame's desk pixels are removed (the void beyond the desk, sky). DA3's confidence drops with distance on the far desk too, hence the distance term.
 5. `+mvf` (multi-view filter): each pixel is projected into 6 earlier depth maps (every 2nd frame) and kept only when at least 2 of them agree within 2 %; pixels on the desk plane are always kept. The map gets more precise and less complete.
 
-One frame takes about 130 ms on the desktop GPU (DA3 over 8 photos) and about 20 ms on the CPU for the clean-up; `depth-bench` measures 263 ms per frame including reading the photos and the evaluation.
+One frame takes about 95 ms on the desktop GPU (DA3 over 8 photos) and about 10–15 ms on the CPU for the clean-up (desk ratio per depth bin and per tile on threads); `depth-bench` also counts reading the photos and the evaluation.
 
 ### Multi-view correction (`+mvs`)
 

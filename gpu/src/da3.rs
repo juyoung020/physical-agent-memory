@@ -2,6 +2,7 @@
 //!
 //! 지난 사진은 GPU 링 칸에 패치 행으로 머문다([`Da3::put`]). 깊이 한 번은 칸 번호 목록(0 번 = 깊이를 낼 장)과
 //! 장마다 자세 부호(DA3 카메라 인코더 입력: 이동 3 · 사원수 4 · 시야각 2, [`pose_encoding`])만 넘긴다.
+//! 장마다 앞 8 층 출력은 칸에 남아 그 칸이 다시 쓰일 때 계산을 건너뛴다(새 사진이 들어오면 지움).
 use std::ffi::{CStr, CString, c_char};
 
 #[repr(C)]
@@ -130,11 +131,15 @@ impl Da3 {
         if unsafe { pam_da3_run(self.raw, sl.as_ptr(), sl.len() as i32, pf.as_ptr(), th) } != 0 {
             return Err(self.error());
         }
+        Ok(self.out())
+    }
+
+    fn out(&self) -> Out {
         let n = self.w * self.h;
         let d = unsafe { std::slice::from_raw_parts(pam_da3_out(self.raw), n) }.to_vec();
         let edge = unsafe { std::slice::from_raw_parts(pam_da3_edge(self.raw), n) }.to_vec();
         let conf = unsafe { std::slice::from_raw_parts(pam_da3_conf(self.raw), n) }.to_vec();
-        Ok(Out { depth: d, edge, conf })
+        Out { depth: d, edge, conf }
     }
 }
 

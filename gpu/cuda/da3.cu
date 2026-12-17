@@ -9,8 +9,11 @@
 //
 // 활성값 fp16(NHWC), 잔차 흐름 · LayerNorm 통계 · softmax · 출력은 fp32. 처리 크기는 DA3 기본(긴 변 504): 640 × 480 → 504 × 378.
 // 사진 → 패치 행은 장을 기록할 때 한 번(링 칸), 깊이 한 번은 칸 번호 목록 + 자세 부호만 받는다.
+// 앞 8 층은 장마다 따로(지역 주의만, 자세와 무관)라 칸마다 한 번 계산해 두고(early) 다음 깊이부터 다시 쓴다.
+// 마지막 층(전역)은 기준 장 행만 출력한다(다른 장은 키 · 값만 쓰인다). 결과는 모든 장을 매번 다 돌린 것과 비트까지 같다.
 #include <cmath>
 #include <cstring>
+#include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
@@ -92,11 +95,11 @@ __global__ void k_patches(const uint8_t* rgb, int w, const int* iy, const float*
     y[i] = __float2half_rn((v - mean[c]) / stdv[c]);
 }
 
-// 장 v 의 토큰 0 = cls + 위치 0, 나머지(패치 GEMM 결과 + bias)에 위치를 더한다
-__global__ void k_pos(float* x, const float* cls, const float* pos, int V) {
+// 장(토큰 tv 개) V 개: 토큰 0 = cls + 위치 0, 나머지(패치 GEMM 결과 + bias)에 위치를 더한다
+__global__ void k_pos(float* x, const float* cls, const float* pos, int V, int tv) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= int64_t(V) * T * C0) return;
-    const int64_t r = i % (int64_t(T) * C0);
+    if (i >= int64_t(V) * tv * C0) return;
+    const int64_t r = i % (int64_t(tv) * C0);
     x[i] = (r < C0 ? cls[r] : x[i]) + pos[r];
 }
 
@@ -176,7 +179,7 @@ __global__ void k_qkv(const half* qkv, int NT, int rope, const float* qg, const 
 }
 
 // ---- 융합 주의(FA2 식, mma.sync, 머리 차원 64): 블록 = 128 질의 × 머리 하나 × 묶음 하나(blockIdx.z).
-// 묶음 z 는 행 [z·n, (z+1)·n) 끼리만 본다(지역 = 장마다, 전역 = 묶음 하나에 n = 모든 토큰)
+// 묶음 z 는 행 [z·N, (z+1)·N) 끼리만 본다(지역 = 장마다, 전역 = 묶음 하나에 N = 모든 토큰). 질의는 묶음 앞 nq 행만
 constexpr int FQ = 128, FKV = 64, FLD = 72, FW = 8;
 __device__ __forceinline__ uint32_t s_u32(const void* p) { return uint32_t(__cvta_generic_to_shared(p)); }
 __device__ __forceinline__ void cpa16(void* s, const void* g, bool pred) {
@@ -204,7 +207,7 @@ __device__ __forceinline__ uint32_t pack2(float a, float b) {
 }
 
 __global__ void __launch_bounds__(FW * 32) k_flash(const half* __restrict__ Q, const half* __restrict__ K, const half* __restrict__ V,
-                                                   half* __restrict__ O, int NT, int N, float sl2) {
+                                                   half* __restrict__ O, int NT, int N, int nq, float sl2) {
     extern __shared__ __align__(16) unsigned char smraw[];
     half* sQ = reinterpret_cast<half*>(smraw);
     half* sK = sQ + FQ * FLD;
@@ -217,7 +220,7 @@ __global__ void __launch_bounds__(FW * 32) k_flash(const half* __restrict__ Q, c
     const half* Vb = V + (int64_t(h) * NT + base) * 64;
     for (int i = tid; i < FQ * 8; i += FW * 32) {
         const int r = i >> 3, c = (i & 7) * 8;
-        const bool ok = q0 + r < N;
+        const bool ok = q0 + r < nq;
         cpa16(sQ + r * FLD + c, ok ? Qb + int64_t(q0 + r) * 64 + c : Qb, ok);
     }
     auto load_kv = [&](int buf, int k0) {
@@ -310,7 +313,7 @@ __global__ void __launch_bounds__(FW * 32) k_flash(const half* __restrict__ Q, c
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const int qi = q0 + w * 16 + (lane >> 2) + r * 8;
-        if (qi >= N) continue;
+        if (qi >= nq) continue;
         const float inv = 1.f / lrow[r];
         half* op = O + (base + qi) * C0 + h * 64 + (lane & 3) * 2;
 #pragma unroll
@@ -541,6 +544,9 @@ struct PamDa3 {
     // 작업 버퍼
     uint8_t* rgb;
     half* ring;  // [slots][NP][PK]
+    // 장마다 앞 8 층(장마다 따로인 지역 주의만, 자세와 무관) 출력 [slots][T][C0]. 칸에 새 사진이 들어오면 무효
+    float* early;
+    std::vector<char> early_ok;
     float *x, *loc, *cam, *pose;
     half *pose_h, *ln, *qkv, *Q, *K, *V, *att, *hid, *ce_h;
     half* feat;
@@ -702,6 +708,8 @@ struct PamDa3 {
         const size_t NT = size_t(MAXV) * T;
         rgb = dev<uint8_t>(size_t(w) * h * 3);
         ring = dev<half>(size_t(slots) * NP * PK);
+        early = dev<float>(size_t(slots) * T * C0);
+        early_ok.assign(slots, 0);
         x = dev<float>(NT * C0);
         loc = dev<float>(size_t(4) * NP * C0);
         cam = dev<float>(size_t(MAXV) * C0);
@@ -738,25 +746,31 @@ struct PamDa3 {
             throw std::string("고정 메모리 할당 실패");
     }
 
-    // 트랜스포머 블록 하나: x [n][C](fp32 잔차). nseq 묶음마다 seq 토큰끼리 주의
-    void tblock(const Blk& k, int n, int nseq, int seq, int rope) {
+    // 트랜스포머 블록 하나: x [n][C](fp32 잔차), 장마다 T 토큰(카메라 인코더는 장마다 1 토큰, 전역만). glob: 모든 토큰끼리, 아니면 장마다 주의.
+    // last: 장 0 행만 출력(마지막 층: 나머지 장은 키 · 값만 내면 된다)
+    void tblock(const Blk& k, int n, bool glob, int rope, bool last = false) {
         const int fsm = (FQ + 4 * FKV) * FLD * int(sizeof(half));
-        k_ln<<<n, 256, 0, st>>>(x, C0, ln, nullptr, C0, k.n1g, k.n1b, rope >= 0 ? 1e-6f : 1e-5f);
+        const float eps = rope >= 0 ? 1e-6f : 1e-5f, sl2 = 0.125f * 1.4426950408889634f;
+        const int nq = last ? T : n;
+        k_ln<<<n, 256, 0, st>>>(x, C0, ln, nullptr, C0, k.n1g, k.n1b, eps);
         Epi e1;
         e1.bias = k.qkvb, e1.yh = qkv, e1.ldy = 3 * C0;
         gemm(ln, C0, k.qkv, C0, n, 3 * C0, C0, e1, st);
         k_qkv<<<nb(int64_t(n) * HEADS * 3 * 32), kT, 0, st>>>(qkv, n, rope < 0 ? 0 : rope, k.qg, k.qb, k.kg, k.kb, Q, K, V);
-        k_flash<<<dim3(cdiv(seq, FQ), HEADS, nseq), FW * 32, fsm, st>>>(Q, K, V, att, n, seq, 0.125f * 1.4426950408889634f);
+        if (glob)
+            k_flash<<<dim3(cdiv(nq, FQ), HEADS, 1), FW * 32, fsm, st>>>(Q, K, V, att, n, n, nq, sl2);
+        else
+            k_flash<<<dim3(cdiv(T, FQ), HEADS, n / T), FW * 32, fsm, st>>>(Q, K, V, att, n, T, T, sl2);
         Epi e2;
         e2.bias = k.projb, e2.gamma = k.ls1, e2.yf = x, e2.ldy = C0;
-        gemm(att, C0, k.proj, C0, n, C0, C0, e2, st);
-        k_ln<<<n, 256, 0, st>>>(x, C0, ln, nullptr, C0, k.n2g, k.n2b, rope >= 0 ? 1e-6f : 1e-5f);
+        gemm(att, C0, k.proj, C0, nq, C0, C0, e2, st);
+        k_ln<<<nq, 256, 0, st>>>(x, C0, ln, nullptr, C0, k.n2g, k.n2b, eps);
         Epi e3;
         e3.bias = k.fc1b, e3.act = kGelu, e3.yh = hid, e3.ldy = MLP;
-        gemm(ln, C0, k.fc1, C0, n, MLP, C0, e3, st);
+        gemm(ln, C0, k.fc1, C0, nq, MLP, C0, e3, st);
         Epi e4;
         e4.bias = k.fc2b, e4.gamma = k.ls2, e4.yf = x, e4.ldy = C0;
-        gemm(hid, MLP, k.fc2, MLP, n, C0, MLP, e4, st);
+        gemm(hid, MLP, k.fc2, MLP, nq, C0, MLP, e4, st);
     }
 
     // 잔차 합성곱 단위: out = conv2(relu(conv1(relu(in)))) + add. rin = relu(in)
@@ -787,38 +801,36 @@ struct PamDa3 {
         k_up_ac<<<nb(int64_t(Ho) * Wo * FEAT), kT, 0, st>>>(zo, H, W, FEAT, Ho, Wo, nullptr, out);
     }
 
-    // V 장: 칸 sl[0..V)(0 번 = 깊이를 낼 장), 자세 부호 h_pose [V][16]
-    void forward(const int* sl, int V, float th) {
-        const int n = V * T;
-        // 카메라 인코더
+    // 카메라 인코더: 자세 부호 h_pose [V][16] → 장마다 카메라 토큰 cam [V][C0]
+    void camenc(int V) {
         pam_copy_f(pose, h_pose, V * 16);
         k_f2h<<<nb(V * 16), kT, 0, st>>>(pose, pose_h, V * 16);
-        {
-            Epi a;
-            a.bias = ce_fc1b, a.act = kGelu, a.yh = ce_h, a.ldy = 512;
-            gemm(pose_h, 16, ce_fc1, 16, V, 512, 16, a, st);
-            Epi b;
-            b.bias = ce_fc2b, b.yf = cam, b.ldy = C0;
-            gemm(ce_h, 512, ce_fc2, 512, V, C0, 512, b, st);
-            k_ln<<<V, 256, 0, st>>>(cam, C0, nullptr, x, C0, ce_tng, ce_tnb, 1e-5f);
-            for (int i = 0; i < 4; ++i) tblock(ce[i], V, 1, V, -1);
-            k_ln<<<V, 256, 0, st>>>(x, C0, nullptr, cam, C0, ce_trg, ce_trb, 1e-5f);
-        }
-        // 토큰
-        for (int v = 0; v < V; ++v) {
-            Epi e;
-            e.bias = patch_b, e.yf = x + (int64_t(v) * T + 1) * C0, e.ldy = C0;
-            gemm(ring + size_t(sl[v]) * NP * PK, PK, patch_w, PK, NP, C0, PK, e, st);
-        }
-        k_pos<<<nb(int64_t(n) * C0), kT, 0, st>>>(x, cls, pos, V);
+        Epi a;
+        a.bias = ce_fc1b, a.act = kGelu, a.yh = ce_h, a.ldy = 512;
+        gemm(pose_h, 16, ce_fc1, 16, V, 512, 16, a, st);
+        Epi b;
+        b.bias = ce_fc2b, b.yf = cam, b.ldy = C0;
+        gemm(ce_h, 512, ce_fc2, 512, V, C0, 512, b, st);
+        k_ln<<<V, 256, 0, st>>>(cam, C0, nullptr, x, C0, ce_tng, ce_tnb, 1e-5f);
+        for (int i = 0; i < 4; ++i) tblock(ce[i], V, true, -1);
+        k_ln<<<V, 256, 0, st>>>(x, C0, nullptr, cam, C0, ce_trg, ce_trb, 1e-5f);
+    }
+
+    // 장 하나(칸 slot)의 패치 토큰 → x 의 장 자리 v, 위치 더함
+    void tokens(int slot, int v) {
+        Epi e;
+        e.bias = patch_b, e.yf = x + (int64_t(v) * T + 1) * C0, e.ldy = C0;
+        gemm(ring + size_t(slot) * NP * PK, PK, patch_w, PK, NP, C0, PK, e, st);
+        k_pos<<<nb(int64_t(T) * C0), kT, 0, st>>>(x + int64_t(v) * T * C0, cls, pos, 1, T);
+    }
+
+    // 8 층부터: 장 0 의 머리 입력(11 · 15 · 19 · 23 층 출력)을 모으며 n 토큰을 돌린다
+    void late(int n) {
         int s = 0;
-        for (int i = 0; i < DEPTH; ++i) {
-            if (i == ALT) k_camtok<<<nb(V * C0), kT, 0, st>>>(x, cam, V);
-            const bool glob = i >= ALT && (i & 1);
-            const int rope = i >= ALT ? (glob ? 2 : 1) : 0;
-            if (glob) tblock(blk[i], n, 1, n, rope);
-            else tblock(blk[i], n, V, T, rope);
-            if (s < 4 && i == OUTL[s] - 1) pam_copy_f(loc + size_t(s) * NP * C0, x + C0, NP * C0);  // 기준 장 지역 출력
+        for (int i = ALT; i < DEPTH; ++i) {
+            const bool glob = i & 1;
+            tblock(blk[i], n, glob, glob ? 2 : 1, i == DEPTH - 1);
+            if (s < 4 && i == OUTL[s] - 1) pam_copy_f(loc + size_t(s) * NP * C0, x + C0, NP * C0);  // 장 0 지역 출력
             if (s < 4 && i == OUTL[s]) {
                 k_catln<<<NP, 256, 0, st>>>(loc + size_t(s) * NP * C0, x + C0, norm_g, norm_b, hn_g, hn_b, feat);
                 Epi e;
@@ -827,6 +839,31 @@ struct PamDa3 {
                 ++s;
             }
         }
+    }
+
+    // V 장: 칸 sl[0..V)(0 번 = 깊이를 낼 장), 자세 부호 h_pose [V][16]
+    void forward(const int* sl, int V, float th) {
+        camenc(V);
+        const int n = V * T;
+        // 앞 8 층은 장마다 따로라 칸마다 한 번만 계산해 둔다(early). 아직 없는 칸만 앞에 모아 함께 돌린다
+        std::vector<int> fresh;
+        for (int v = 0; v < V; ++v)
+            if (!early_ok[sl[v]] && std::find(fresh.begin(), fresh.end(), sl[v]) == fresh.end()) fresh.push_back(sl[v]);
+        const int nf = int(fresh.size());
+        for (int k = 0; k < nf; ++k) tokens(fresh[k], k);
+        for (int i = 0; i < ALT; ++i) tblock(blk[i], nf * T, false, 0);
+        for (int k = 0; k < nf; ++k) {
+            pam_copy_f(early + size_t(fresh[k]) * T * C0, x + size_t(k) * T * C0, size_t(T) * C0);
+            early_ok[fresh[k]] = 1;
+        }
+        for (int v = 0; v < V; ++v) pam_copy_f(x + size_t(v) * T * C0, early + size_t(sl[v]) * T * C0, size_t(T) * C0);
+        k_camtok<<<nb(V * C0), kT, 0, st>>>(x, cam, V);
+        late(n);
+        head(th);
+    }
+
+    // DPT 머리(장 0) → 사진 크기 깊이 · 불연속 · 믿음(호스트로)
+    void head(float th) {
         // 크기 맞추기
         {
             Epi e;
@@ -914,6 +951,7 @@ int pam_da3_ready(PamDa3* m) {
         const int sl[2] = {0, 1};
         m->forward(sl, 2, 0.f);
         if (cudaStreamSynchronize(m->st) != cudaSuccess) throw std::string(cudaGetErrorString(cudaGetLastError()));
+        m->early_ok.assign(m->slots, 0);
     } catch (const std::string& e) {
         return fail(m, e);
     } catch (const char* e) {
@@ -929,6 +967,7 @@ int pam_da3_put(PamDa3* m, int slot, const uint8_t* rgb) {
     if (slot < 0 || slot >= m->slots) return fail(m, "칸 번호");
     cudaMemcpyAsync(m->rgb, rgb, size_t(m->w) * m->h * 3, cudaMemcpyHostToDevice, m->st);
     k_patches<<<nb(int64_t(NP) * PK), kT, 0, m->st>>>(m->rgb, m->w, m->tiy, m->twy, m->tix, m->twx, m->ring + size_t(slot) * NP * PK);
+    m->early_ok[slot] = 0;
     if (cudaStreamSynchronize(m->st) != cudaSuccess) return fail(m, cudaGetErrorString(cudaGetLastError()));
     return 0;
 }

@@ -2,7 +2,7 @@
 
 `pam-gpu` holds PAM's own CUDA kernels: Depth Anything 3 depth (`gpu/cuda/da3.cu`), MoGe-2 depth (`gpu/cuda/moge.cu`, `gpu/cuda/gemm.cu`), desk-plane fit and the per-frame depth chain (`gpu/cuda/chain.cu`), multi-view stereo (`gpu/cuda/stereo.cu`), the sim renderer (`gpu/cuda/raster.cu`) and ObjectSAM segmentation (`gpu/cuda/seg.cu`). `gpu/build.rs` compiles `gpu/cuda/*.cu` with nvcc into a static library and links the static CUDA runtime.
 
-Per frame on the desktop (RTX 5070 Ti, 640 × 480): default depth (DA3 over 8 photos) about 130 ms, MoGe-2 + desk-plane fit + stereo about 19 ms, sim render about 4.4 ms.
+Per frame on the desktop (RTX 5070 Ti, 640 × 480): default depth (DA3 over 8 photos) about 95 ms, MoGe-2 + desk-plane fit + stereo about 19 ms, sim render about 4.4 ms.
 
 ## Build
 
@@ -29,9 +29,11 @@ The default depth model: Depth Anything 3 any-view ViT-L (`DA3-LARGE-1.1`, `mode
 
 **Input.** 640 × 480 → 504 × 378 with the same area resampling as OpenCV `INTER_AREA`, rounded to u8, ImageNet normalisation, 14 × 14 patches. Each photo is turned into patch rows once, when it is recorded, and stays in a ring of 48 slots in device memory (`pam_da3_put`).
 
+**Reuse.** The first 8 layers see one photo at a time and no pose, so their output is kept per ring slot (fp32, 4 MB per slot) and computed once per photo; a later depth that uses the same photo starts it at layer 8. The last layer is global attention and only the first photo's rows feed the head, so the other photos only produce keys and values there. The depth is bit-identical to running every photo through all 24 layers.
+
 **Precision.** Activations fp16 (NHWC); residual stream, LayerNorm statistics, softmax and output fp32. Against the fp32 PyTorch model on 8 desk photos: relative depth error median 4e-5, 99th percentile 4e-4.
 
-**Time** (RTX 5070 Ti): 22 ms with 1 photo, 37 ms with 2, 65 ms with 4, 128 ms with 8. About 1.5 GB of device memory (with the CUDA context).
+**Time** (RTX 5070 Ti, steady state: the new photo runs all 24 layers, earlier photos start at layer 8): 50 ms with 4 photos, 61 ms with 5, 73 ms with 6, 86 ms with 7, 95 ms with 8 (each extra photo about 11.5 ms; GEMM 63 %, attention 20 %, DPT head 8 %). About 1.7 GB of device memory (with the CUDA context).
 
 **Kernels.** The same GEMM and 3 × 3 conv as MoGe-2 (`gemm.cuh`), and in `da3.cu`: `k_patches` (resample, normalise, patches), `k_qkv` (split heads, QK LayerNorm, RoPE), `k_flash` (FlashAttention-2 style; local attention runs one batch per photo), `k_catln` (head input: local output, backbone norm of the global output, head LayerNorm), `k_shuffle` (transposed conv taps), `k_up_ac` (bilinear, align corners), `k_out` (resize to the photo, discontinuity flag, confidence).
 

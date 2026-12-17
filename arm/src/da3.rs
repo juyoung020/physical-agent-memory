@@ -103,22 +103,57 @@ fn low_mode(r: &[f64], win: f64, frac: f64) -> Option<f64> {
     None
 }
 
-/// 평면 깊이 구간마다 비(평면/깊이)의 가장 낮은 촘촘한 창 → (구간 중앙 깊이, 비, 수)
-fn bin_modes(px: &mut [(f64, f64)], nb: usize, win: f64, frac: f64) -> Vec<(f64, f64, f64)> {
-    px.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut pts = vec![];
+/// 화소 (평면 깊이, 비, 화소 번호): 번호는 같은 평면 깊이끼리 순서를 정한다
+type Px = (f64, f64, u32);
+
+fn px_cmp(a: &Px, b: &Px) -> std::cmp::Ordering {
+    a.0.total_cmp(&b.0).then(a.2.cmp(&b.2))
+}
+
+/// 평면 깊이 순위로 같은 수씩 nb 구간을 나눠, 구간마다 비(평면/깊이)의 가장 낮은 촘촘한 창 → (구간 중앙 깊이, 비, 수).
+/// 구간 경계와 중앙은 순위 고르기(전체 정렬 없이 같은 구간), 구간마다 스레드 하나
+fn bin_modes(px: &mut [Px], nb: usize, win: f64, frac: f64) -> Vec<(f64, f64, f64)> {
+    let n = px.len();
+    let mut bins = vec![];
+    let mut rest = px;
+    let mut lo = 0;
     for b in 0..nb {
-        let s = &px[b * px.len() / nb..(b + 1) * px.len() / nb];
-        if s.len() < 200 {
-            continue;
+        let hi = (b + 1) * n / nb;
+        if hi < n && hi > lo {
+            rest.select_nth_unstable_by(hi - lo, px_cmp);
         }
-        let mut r: Vec<f64> = s.iter().map(|p| p.1).collect();
-        r.sort_by(|a, b| a.total_cmp(b));
-        if let Some(m) = low_mode(&r, win, frac) {
-            pts.push((s[s.len() / 2].0, m, s.len() as f64));
-        }
+        let (s, r) = rest.split_at_mut(hi - lo);
+        bins.push(s);
+        rest = r;
+        lo = hi;
     }
-    pts
+    std::thread::scope(|sc| {
+        let hs: Vec<_> = bins
+            .into_iter()
+            .map(|s| {
+                sc.spawn(move || {
+                    if s.len() < 200 {
+                        return None;
+                    }
+                    let k = s.len() / 2;
+                    let zmid = s.select_nth_unstable_by(k, px_cmp).1.0;
+                    let mut r: Vec<f64> = s.iter().map(|p| p.1).collect();
+                    r.sort_unstable_by(|a, b| a.total_cmp(b));
+                    low_mode(&r, win, frac).map(|m| (zmid, m, s.len() as f64))
+                })
+            })
+            .collect();
+        hs.into_iter().filter_map(|h| h.join().unwrap()).collect()
+    })
+}
+
+/// 비(평면/깊이)가 0.85–1.3 인 화소
+fn desk_px(z: &[f64], pl: &[f64]) -> Vec<Px> {
+    (0..z.len())
+        .filter(|&i| z[i] > 0.0 && pl[i] > 0.0)
+        .map(|i| (pl[i], pl[i] / z[i], i as u32))
+        .filter(|&(_, r, _)| r > 0.85 && r < 1.3)
+        .collect()
 }
 
 /// 구간 점들을 잇는 꺾은선 r(z)(양 끝은 평평), 1–1.15 로 자름(먼 책상을 가깝게 낸 만큼만 늘린다)
@@ -139,7 +174,7 @@ fn curve(pts: &[(f64, f64, f64)], z: f64) -> f64 {
 /// 3×3 칸 중앙값, 칸 중심 사이 양선형. 못 잰 곳은 거리별 꺾은선. 잴 수 없으면 1
 fn desk_ratio(z: &[f64], pl: &[f64], w: usize, h: usize) -> Vec<f64> {
     let mut out = vec![1.0; w * h];
-    let mut px: Vec<(f64, f64)> = (0..z.len()).filter(|&i| z[i] > 0.0 && pl[i] > 0.0).map(|i| (pl[i], pl[i] / z[i])).filter(|&(_, r)| r > 0.85 && r < 1.3).collect();
+    let mut px = desk_px(z, pl);
     if px.len() < 6000 {
         return out;
     }
@@ -148,32 +183,39 @@ fn desk_ratio(z: &[f64], pl: &[f64], w: usize, h: usize) -> Vec<f64> {
         return out;
     }
     let (tw, th) = (w.div_ceil(TILE), h.div_ceil(TILE));
+    // 칸 줄마다 스레드 하나
     let mut tf = vec![f64::NAN; tw * th];
-    for ty in 0..th {
-        for tx in 0..tw {
-            let mut r = vec![];
-            let mut zs = vec![];
-            for v in ty * TILE..((ty + 1) * TILE).min(h) {
-                for u in tx * TILE..((tx + 1) * TILE).min(w) {
-                    let i = v * w + u;
-                    if z[i] > 0.0 && pl[i] > 0.0 {
-                        r.push(pl[i] / z[i]);
-                        zs.push(z[i]);
+    std::thread::scope(|sc| {
+        for (ty, row) in tf.chunks_mut(tw).enumerate() {
+            let pts = &pts;
+            sc.spawn(move || {
+                let (mut r, mut zs) = (vec![], vec![]);
+                for (tx, t) in row.iter_mut().enumerate() {
+                    r.clear();
+                    zs.clear();
+                    for v in ty * TILE..((ty + 1) * TILE).min(h) {
+                        for u in tx * TILE..((tx + 1) * TILE).min(w) {
+                            let i = v * w + u;
+                            if z[i] > 0.0 && pl[i] > 0.0 {
+                                r.push(pl[i] / z[i]);
+                                zs.push(z[i]);
+                            }
+                        }
+                    }
+                    if r.len() < TILE * TILE * 3 / 10 {
+                        continue;
+                    }
+                    r.sort_unstable_by(|a: &f64, b| a.total_cmp(b));
+                    let rr = curve(pts, median(&mut zs).unwrap());
+                    if let Some(m) = low_mode(&r, 0.015, 0.35) {
+                        if (m / rr - 1.0).abs() < 0.06 {
+                            *t = m.clamp(1.0, 1.15);
+                        }
                     }
                 }
-            }
-            if r.len() < TILE * TILE * 3 / 10 {
-                continue;
-            }
-            r.sort_by(|a, b| a.total_cmp(b));
-            let rr = curve(&pts, median(&mut zs).unwrap());
-            if let Some(m) = low_mode(&r, 0.015, 0.35) {
-                if (m / rr - 1.0).abs() < 0.06 {
-                    tf[ty * tw + tx] = m.clamp(1.0, 1.15);
-                }
-            }
+            });
         }
-    }
+    });
     let mut tm = vec![f64::NAN; tw * th];
     for ty in 0..th {
         for tx in 0..tw {
@@ -190,25 +232,33 @@ fn desk_ratio(z: &[f64], pl: &[f64], w: usize, h: usize) -> Vec<f64> {
             }
         }
     }
-    for v in 0..h {
-        for u in 0..w {
-            let i = v * w + u;
-            if z[i] <= 0.0 {
-                continue;
-            }
-            let fx = ((u as f64 + 0.5) / TILE as f64 - 0.5).clamp(0.0, (tw - 1) as f64);
-            let fy = ((v as f64 + 0.5) / TILE as f64 - 0.5).clamp(0.0, (th - 1) as f64);
-            let (x0, y0) = (fx as usize, fy as usize);
-            let (x1, y1) = ((x0 + 1).min(tw - 1), (y0 + 1).min(th - 1));
-            let (ax, ay) = (fx - x0 as f64, fy - y0 as f64);
-            let rc = curve(&pts, z[i]);
-            let g = |x: usize, y: usize| {
-                let t = tm[y * tw + x];
-                if t.is_finite() { t } else { rc }
-            };
-            out[i] = (g(x0, y0) * (1.0 - ax) + g(x1, y0) * ax) * (1.0 - ay) + (g(x0, y1) * (1.0 - ax) + g(x1, y1) * ax) * ay;
+    // 사진 띠(8 줄 묶음 여럿)마다 스레드 하나
+    let band = h.div_ceil(8);
+    std::thread::scope(|sc| {
+        for (k, ob) in out.chunks_mut(band * w).enumerate() {
+            let (pts, tm) = (&pts, &tm);
+            sc.spawn(move || {
+                for (j, o) in ob.iter_mut().enumerate() {
+                    let (v, u) = (k * band + j / w, j % w);
+                    let i = v * w + u;
+                    if z[i] <= 0.0 {
+                        continue;
+                    }
+                    let fx = ((u as f64 + 0.5) / TILE as f64 - 0.5).clamp(0.0, (tw - 1) as f64);
+                    let fy = ((v as f64 + 0.5) / TILE as f64 - 0.5).clamp(0.0, (th - 1) as f64);
+                    let (x0, y0) = (fx as usize, fy as usize);
+                    let (x1, y1) = ((x0 + 1).min(tw - 1), (y0 + 1).min(th - 1));
+                    let (ax, ay) = (fx - x0 as f64, fy - y0 as f64);
+                    let rc = curve(pts, z[i]);
+                    let g = |x: usize, y: usize| {
+                        let t = tm[y * tw + x];
+                        if t.is_finite() { t } else { rc }
+                    };
+                    *o = (g(x0, y0) * (1.0 - ax) + g(x1, y0) * ax) * (1.0 - ay) + (g(x0, y1) * (1.0 - ax) + g(x1, y1) * ax) * ay;
+                }
+            });
         }
-    }
+    });
     out
 }
 
@@ -293,10 +343,10 @@ impl Da3Net {
         if r.len() < 3000 {
             return None;
         }
-        r.sort_by(|a, b| a.total_cmp(b));
+        r.sort_unstable_by(|a, b| a.total_cmp(b));
         let s0 = low_mode(&r, 0.06, 0.08)?;
         let mut z: Vec<f64> = model.iter().map(|&m| if m > 0.0 { m as f64 * s0 } else { 0.0 }).collect();
-        let mut px: Vec<(f64, f64)> = (0..w * h).filter(|&i| z[i] > 0.0 && pl[i] > 0.0).map(|i| (pl[i], pl[i] / z[i])).filter(|&(_, r)| r > 0.85 && r < 1.3).collect();
+        let mut px = desk_px(&z, &pl);
         if px.len() >= 3000 {
             let pts = bin_modes(&mut px, 6, 0.03, 0.15);
             if pts.len() >= 2 {
@@ -423,6 +473,30 @@ mod tests {
         let m = low_mode(&r, 0.02, 0.3).unwrap();
         assert!((m - 1.005).abs() < 0.01, "{m}");
         assert!(low_mode(&r, 0.001, 0.9).is_none());
+    }
+
+    #[test]
+    fn bin_modes_matches_full_sort() {
+        // 정의: 평면 깊이로 안정 정렬한 뒤 같은 수씩 나눈 구간(같은 깊이가 많은 경우 포함)
+        let mut seed = 7u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let px: Vec<Px> = (0..5000).map(|i| ((0.2 + (rnd() * 40.0).floor() * 0.01), 0.9 + rnd() * 0.3, i)).collect();
+        let mut sorted = px.clone();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut want = vec![];
+        for b in 0..6 {
+            let s = &sorted[b * 5000 / 6..(b + 1) * 5000 / 6];
+            let mut r: Vec<f64> = s.iter().map(|p| p.1).collect();
+            r.sort_by(|a, b| a.total_cmp(b));
+            if let Some(m) = low_mode(&r, 0.03, 0.15) {
+                want.push((s[s.len() / 2].0, m, s.len() as f64));
+            }
+        }
+        let mut got = px.clone();
+        assert_eq!(bin_modes(&mut got, 6, 0.03, 0.15), want);
     }
 
     #[test]
