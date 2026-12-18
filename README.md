@@ -11,7 +11,7 @@ Everything can run against a simulated desk first; the same stream format comes 
 
 ## Demo
 
-![Viewer: one continuous simulated run from an empty memory — the wrist-camera sweep builds the desk map, the objects register one by one, then the arm picks the filled mug by its handle, pours the water into the other mug and sets the mug down](docs/results/demo_full.gif)
+![Viewer: one continuous simulated run from an empty memory — the wrist-camera sweep builds the desk map, the objects register one by one, then the arm picks the filled mug by its handle, pours the water into the other mug and sets the mug down](docs/results/demo_pour.gif)
 
 One unbroken run in the viewer (sweep sped up about 5×): the memory starts empty, the wrist camera sweeps the desk and the map grows from model depth, each object appears with its name, completed mesh and scene-graph links; then the arm lifts the white mug by its handle, pours its water — 600 small spheres stepped together with the arm physics — into the blue mug and puts the mug down beside it. An agent wrote the pour from `pam-arm drive` data alone, without images ([`arm/drive/pour_water.json`](arm/drive/pour_water.json): 600 of 600 particles poured, none spilled).
 
