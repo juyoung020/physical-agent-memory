@@ -5,6 +5,21 @@ use std::io::Write;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
+/// 점 지도가 받는 면: 깊이 영상 5×5 창의 가로 · 세로 차(±2 화소)로 낸 법선과 시선(카메라 → 점)의 |cos| 이 이 이상.
+/// 비스듬히 본 면은 깊이가 두껍게 퍼져 뺀다. ondevice 점 지도와 pam-arm quality 진짜 표면이 이 한 규칙을 쓴다
+pub const FACING_MIN_COS: f64 = 0.3;
+
+/// 점 c(카메라 틀) 자리 면이 시선을 마주 보나: b(du, dv) = 가운데에서 화소만큼 옮긴 자리의 3D 점(카메라 틀)
+pub fn facing(c: [f64; 3], b: impl Fn(i32, i32) -> [f64; 3]) -> bool {
+    let (xp, xm, yp, ym) = (b(2, 0), b(-2, 0), b(0, 2), b(0, -2));
+    let du = [xp[0] - xm[0], xp[1] - xm[1], xp[2] - xm[2]];
+    let dv = [yp[0] - ym[0], yp[1] - ym[1], yp[2] - ym[2]];
+    let n = [du[1] * dv[2] - du[2] * dv[1], du[2] * dv[0] - du[0] * dv[2], du[0] * dv[1] - du[1] * dv[0]];
+    let len = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let nn = len(n) * len(c);
+    nn > 0.0 && (n[0] * c[0] + n[1] * c[1] + n[2] * c[2]).abs() / nn >= FACING_MIN_COS
+}
+
 /// 고정 머리 바이트. 관절값이 있으면 그 뒤에 덧붙임(u32 개수 + f32 rad 마다), 쥔 물체가 있으면 그 뒤에 또(GRASP_BYTES). 머리 크기 칸이 전체 길이
 pub const HEADER_BYTES: usize = 176;
 /// 덧붙일 수 있는 관절값 수(팔 관절 5 + 집게)

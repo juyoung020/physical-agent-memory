@@ -112,6 +112,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- The map quality yardstick keeps only surfaces the point map's facing rule accepts, and the gate baseline is re-measured with it (all four scenes, both depths).
 - **호환 변경:** `ondevice --stream` uses every frame of an arm stream without `--every`, so the live map and objects update with every camera frame.
 - **호환 변경:** a `pam-arm --sim … --out -` pipe runs in real time and skips frames whose depth comes too late, so the sim viewer no longer falls behind; `--fps` is gone.
 - The point map streams only the 20 cm pieces that changed, a fraction of the bytes it sent before.

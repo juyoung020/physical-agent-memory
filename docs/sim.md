@@ -295,7 +295,7 @@ All four scenes and both depths are in `arm/gate.sh` (`docs/map_audit.md`).
 pam-arm quality arm/scenes/desk.txt data/memory/sim_model [--floor-z -0.015] [--depth-eval data/sim/model/depth_eval.json]
 ```
 
-- **True surface:** the same sweep's true depth turned back into world points, one per 4 mm cell, so it holds only what the camera saw. Desk points (below 3 mm) and object points (inside an object's box plus 10 mm) are kept; the arm is left out, and so are the gripper pixels (the mask `pam-arm` clears from the streamed depth).
+- **True surface:** the same sweep's true depth turned back into world points, one per 4 mm cell, so it holds only what the camera saw. Desk points (below 3 mm) and object points (inside an object's box plus 10 mm) are kept; the arm is left out, and so are the gripper pixels (the mask `pam-arm` clears from the streamed depth) and surfaces seen too obliquely for the point map (the map's own facing rule, `slam::stream::facing`).
 - **Map points:** the point-map chunks (`scene_points.submap`) and the per-object points (`objects/O*_points.ply`), moved back by the floor offset.
 - **Accuracy:** distance from each map point to the nearest true point.
 - **Completeness:** share of true points with a map point within 1 or 2 cm.

@@ -72,7 +72,16 @@ fn truth(scene: &sim::Scene, robot_xml: &Path, robot: &kin::Robot) -> Result<(Ve
         for v in (0..480).step_by(2) {
             for u in (0..640).step_by(2) {
                 let g = shot.depth_mm[v * 640 + u] as f64 / 1000.0;
-                if g < 0.1 || g > 1.2 {
+                if g < 0.1 || g > 1.2 || u < 2 || v < 2 || u + 2 >= 640 || v + 2 >= 480 {
+                    continue;
+                }
+                // 점 지도와 같은 면 규칙(비스듬히 본 면 빼기): 지도가 받지 않는 면은 진짜 표면에도 넣지 않는다
+                let b = |du: i32, dv: i32| {
+                    let (x, y) = ((u as i32 + du) as usize, (v as i32 + dv) as usize);
+                    let z = shot.depth_mm[y * 640 + x] as f64 / 1000.0;
+                    [(x as f64 - intr.cx) / intr.f * z, (y as f64 - intr.cy) / intr.fy * z, z]
+                };
+                if !slam::stream::facing(b(0, 0), b) {
                     continue;
                 }
                 let ray = [(u as f64 + 0.5 - intr.cx) / intr.f * g, -(v as f64 + 0.5 - intr.cy) / intr.fy * g, -g];

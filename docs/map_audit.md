@@ -15,16 +15,18 @@ observations merge, and how deletion works. Short answer:
 
 ### Regression gate baseline (`arm/gate.sh`, all four scenes, both depths)
 
+Yardstick: map completeness and F against the true surface the sweep saw within 0.1–1.2 m, keeping only surfaces that pass the point map's facing rule (`slam::stream::facing`).
+
 | scene | depth | found | extra | xy err mm | height err mm | names ok | map acc. median mm | map completeness 2 cm | map F 2 cm | map points |
 |---|---|---|---|---|---|---|---|---|---|---|
-| desk | gt | 7/10 | 0 | 30 | 24 | 4/7 | 2.0 | 0.986 | 0.991 | 169,452 |
-| desk | model | 6/10 | 0 | 36 | 29 | 3/6 | 2.4 | 0.983 | 0.973 | 206,103 |
-| ring | gt | 7/10 | 3 | 40 | 24 | 2/7 | 2.0 | 0.960 | 0.976 | 291,737 |
-| ring | model | 5/10 | 6 | 36 | 23 | 1/5 | 2.7 | 0.939 | 0.904 | 360,183 |
-| mix1 | gt | 8/8 | 0 | 23 | 9 | 6/8 | 2.0 | 0.998 | 0.998 | 321,561 |
-| mix1 | model | 8/8 | 5 | 35 | 18 | 7/8 | 2.4 | 0.988 | 0.942 | 386,466 |
-| mix2 | gt | 1/7 | 3 | 38 | 141 | 0/1 | 2.0 | 0.944 | 0.971 | 117,325 |
-| mix2 | model | 3/7 | 3 | 40 | 81 | 0/3 | 2.6 | 0.842 | 0.870 | 179,446 |
+| desk | gt | 9/10 | 0 | 12 | 7 | 9/9 | 2.0 | 0.996 | 0.998 | 787,077 |
+| desk | model | 10/10 | 0 | 12 | 13 | 8/10 | 2.1 | 0.991 | 0.980 | 897,014 |
+| ring | gt | 8/10 | 3 | 22 | 25 | 4/8 | 2.0 | 0.998 | 0.999 | 656,297 |
+| ring | model | 7/10 | 5 | 31 | 16 | 4/7 | 2.2 | 0.917 | 0.904 | 771,941 |
+| mix1 | gt | 8/8 | 0 | 18 | 5 | 7/8 | 2.0 | 0.999 | 1.000 | 470,345 |
+| mix1 | model | 8/8 | 0 | 24 | 16 | 6/8 | 2.1 | 0.995 | 0.992 | 485,932 |
+| mix2 | gt | 7/7 | 1 | 29 | 11 | 4/7 | 2.0 | 0.998 | 0.999 | 716,189 |
+| mix2 | model | 7/7 | 3 | 33 | 15 | 4/7 | 2.2 | 0.994 | 0.990 | 827,204 |
 
 Missed objects:
 
@@ -71,7 +73,7 @@ Notes on the table:
   With exact depth the desk comes out 0.05 mm off on average, with a 0.3 mm spread, and chunks agree to 0.1 mm. The poses do not drift.
 - With model depth the per-pixel error is large (desk p90 37 mm, objects median 6 mm and p90 55 mm, `depth_eval.json`). The TSDF averages this down to a 2.4 mm median.
   What fusion adds is the layering between chunks: each chunk fuses its own TSDF, so the same desk comes out as two surfaces up to 7.7 mm (p90) apart.
-- `quality` builds its true surface from the same 0.1–1.2 m depth window (`arm/src/quality.rs:70`), so it cannot see what the window cuts.
+- `quality` builds its true surface from the same 0.1–1.2 m depth window and the same facing rule as the point map (`arm/src/quality.rs` `truth`), so it cannot see what the window or the rule cuts.
   It also scores the chunk points and the object points together (`quality.rs:116`).
 
 ### Object layer (desk, exact depth)
