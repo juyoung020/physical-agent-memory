@@ -502,6 +502,26 @@ impl<'m> Rig<'m> {
             self.liquid_step();
         }
     }
+    /// 물체 i 를 쥐고 있을 때 집게에 실린 짐: (물체 질량, 무게 가운데) + 그 속 물(알갱이 무게, 가운데). 세계 m
+    fn load_of(&self, i: usize) -> Vec<(f64, V3)> {
+        let info = self.info;
+        let mut out = vec![(info.mass[i], self.to_world(i, info.geo[i].ps.com))];
+        if let Some(l) = &info.liq {
+            let m_p = 1000.0 * (2.0 * l.r).powi(3);
+            let (mut n, mut c) = (0usize, [0.0; 3]);
+            for p in self.liq.chunks(6) {
+                let w = [p[0], p[1], p[2]];
+                if liquid::inside(&info.geo[i].ms, self.to_obj(i, w)) {
+                    n += 1;
+                    c = kin::add(c, w);
+                }
+            }
+            if n > 0 {
+                out.push((m_p * n as f64, kin::scale(c, 1.0 / n as f64)));
+            }
+        }
+        out
+    }
     /// 물의 무게: 그릇마다 속에 든 알갱이 무게(알갱이 하나 = 지름 정육면체만큼의 물)를 그 알갱이들 가운데에 아래로 건다(명령마다)
     fn water_weight(&mut self) {
         let Some(l) = &self.info.liq else { return };
@@ -1462,8 +1482,17 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
             break;
         }
         let qm = rig.q();
-        // 서보 과부하(모든 관절, 집게 포함)
-        let tq = rig.torque();
+        // 서보 과부하: 팔 관절은 그 자세에서 중력을 버티는 토크(링크 + 쥔 물체 + 그 속 물, kin::gravity_torque — 위치 서보가 움직이며 잠깐 한계까지 쓰는 힘은 빼고),
+        // 집게는 실제 구동기 힘(쥐는 힘)
+        let tq = {
+            let loads = match tg {
+                Some(ti) if held => rig.load_of(ti),
+                _ => vec![],
+            };
+            let g = robot.gravity_torque(&qm, &loads);
+            let f = rig.torque();
+            [g[0], g[1], g[2], g[3], g[4], f[5]]
+        };
         for j in 0..6 {
             over_s[j] = if tq[j].abs() >= OVERLOAD_FRAC * info.frange[j] { over_s[j] + DT } else { 0.0 };
             if over_s[j] > OVERLOAD_S && !over_failed[j] {

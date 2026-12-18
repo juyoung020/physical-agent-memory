@@ -156,6 +156,9 @@ struct Body {
     joint: Option<(usize, V3, V3)>,
     /// 보이는 메쉬 geom(메쉬 이름, 위치, 회전)
     meshes: Vec<(String, V3, M3)>,
+    /// 질량(kg)과 무게 가운데(몸체 틀, MJCF inertial)
+    mass: f64,
+    com: V3,
 }
 
 #[derive(Clone, Debug)]
@@ -249,7 +252,10 @@ pub fn load(path: &Path) -> Result<Robot, String> {
                         )
                     })
                     .collect();
-                bodies.push(Body { name: c.attribute("name").unwrap_or("").to_string(), parent, pos, rot, joint, meshes });
+                let inertial = c.children().find(|x| x.has_tag_name("inertial"));
+                let mass = inertial.and_then(|x| x.attribute("mass")).and_then(|m| m.parse().ok()).unwrap_or(0.0);
+                let com = inertial.and_then(|x| x.attribute("pos")).map(nums::<3>).unwrap_or([0.0; 3]);
+                bodies.push(Body { name: c.attribute("name").unwrap_or("").to_string(), parent, pos, rot, joint, meshes, mass, com });
                 let me = bodies.len() - 1;
                 for x in c.children().filter(|x| x.is_element()) {
                     if x.has_tag_name("camera") && x.attribute("name") == Some("wrist") {
@@ -381,6 +387,38 @@ impl Robot {
     /// 모든 몸체의 세계 자세(몸체 순서) — 한 번 푼 FK 를 여러 값에 나눠 쓸 때(tcp_in · mesh_pose)
     pub fn frames(&self, q: &[f64; 6]) -> Vec<Pose> {
         self.bodies_world(q)
+    }
+    /// 가만히 선 자세 q 에서 팔 관절 5 개가 중력을 버티는 토크(N·m, 크기): 링크 질량(MJCF inertial)과 집게에 실린 짐(질량 kg, 세계 무게 가운데 m).
+    /// 서보 과부하 판정 · 붓기 자세 고르기가 같은 값을 쓴다
+    pub fn gravity_torque(&self, q: &[f64; 6], loads: &[(f64, V3)]) -> [f64; 5] {
+        const G: f64 = 9.81;
+        let w = self.bodies_world(q);
+        let mut out = [0.0; 5];
+        for (bi, b) in self.bodies.iter().enumerate() {
+            let Some((k, axis, jp)) = b.joint.filter(|j| j.0 < 5) else { continue };
+            let a = mv(&w[bi].r, axis);
+            let o = add(w[bi].p, mv(&w[bi].r, jp));
+            // 이 관절 아래(자식 사슬) 몸체들 + 짐: 중력 모멘트를 관절 축에 내린 것
+            let below = |mut i: usize| loop {
+                if i == bi {
+                    break true;
+                }
+                match self.bodies[i].parent {
+                    Some(p) => i = p,
+                    None => break false,
+                }
+            };
+            let mut tq = 0.0;
+            for (i, c) in self.bodies.iter().enumerate().filter(|(i, _)| below(*i)) {
+                let cw = add(w[i].p, mv(&w[i].r, c.com));
+                tq += dot(cross(sub(cw, o), [0.0, 0.0, -c.mass * G]), a);
+            }
+            for (m, cw) in loads {
+                tq += dot(cross(sub(*cw, o), [0.0, 0.0, -m * G]), a);
+            }
+            out[k] = tq.abs();
+        }
+        out
     }
     /// frames 에서 집게 기준점 자세(tcp 와 같은 값)
     pub fn tcp_in(&self, w: &[Pose]) -> Pose {

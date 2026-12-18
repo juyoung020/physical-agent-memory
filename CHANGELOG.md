@@ -121,6 +121,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- `draft` pours only from carry and pour poses whose joints hold the full vessel below 80 % of their torque, and moves the full vessel at half speed.
+- Servo overload counts the static load of the pose (links, held object and its water) for the arm joints instead of the position servo's momentary force while moving.
 - `plan pick` closes the gripper fully and holds the object at 70 % of the servo torque, like `drive`.
 - Object masses use the object's own box, so a turned object weighs the same.
 - **호환 변경:** grasps keep 15 mm free on each side of the jaws (less only where the opening or nearby material leaves less), the same margin in `plan pick`, `grasps`, `draft` and `drive`, and grasps with a larger margin rank first.
@@ -212,6 +214,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- `draft` with `pour_into` no longer overloads the elbow at the pour pose.
 - The jaws centring the target while they close no longer count as pushing it before the grasp.
 - `draft` checks exactly the rounded program it returns.
 - A pour that spills any water fails.

@@ -550,7 +550,8 @@ impl<'m> Sess<'m> {
 
     /// 붓기 자세: 쥔 그릇을 세운 채 입술(부을 쪽 테)이 받는 그릇 입구 위에 오게 나르는 자세(carry)와, 그 입술을 축으로
     /// 부을 쪽으로 θ 만큼 기울인 자세(pour). 부을 방향 8 개 × 세로축 돌림 12 개 × θ 2 개를 IK(위치 + 자세 최소제곱)로 풀어 잔차가 작은 6 개
-    fn pour_poses(&self, (src, _): (&Shape, (M3, V3)), (dst, (rd, td)): (&Shape, (M3, V3)), bc: V3, grip: &Pose, seed: [f64; 5]) -> Vec<(String, [f64; 5], [f64; 5])> {
+    /// load: 가득 찬 그릇(질량 kg, 지금 무게 가운데): 나르는 · 붓는 자세에서 팔 관절 중력 토크(kin::gravity_torque)가 과부하 문턱(OVERLOAD_FRAC)을 넘는 자세는 버리고, 낮을수록 낫다
+    fn pour_poses(&self, (src, _): (&Shape, (M3, V3)), (dst, (rd, td)): (&Shape, (M3, V3)), bc: V3, grip: &Pose, seed: [f64; 5], load: (f64, V3)) -> Vec<(String, [f64; 5], [f64; 5])> {
         let r_src = src.hollow.as_ref().map_or(0.5 * (src.hi[0] - src.lo[0]).min(src.hi[1] - src.lo[1]), |h| h.r_in + h.wall);
         let h_src = src.hi[2] - src.lo[2];
         let r_dst = dst.hollow.as_ref().map_or(0.03, |h| h.r_in);
@@ -587,8 +588,19 @@ impl<'m> Sess<'m> {
                 if ec > 0.006 || ep > 0.010 || ac > 12.0 || ap > 20.0 {
                     return None;
                 }
+                // 가득 찬 그릇을 든 채 버티는 토크(한계 몫): 나르는 자세 · 붓는 자세 둘 다
+                let frac = |q5: &[f64; 5], tp: &Pose| {
+                    let q = [q5[0], q5[1], q5[2], q5[3], q5[4], 0.0];
+                    let com = kin::add(kin::mv(&tp.r, kin::mtv(&grip.r, kin::sub(load.1, grip.p))), tp.p);
+                    let g = robot.gravity_torque(&q, &[(load.0, com)]);
+                    (0..5).map(|j| g[j] / self.info.frange[j]).fold(0.0, f64::max)
+                };
+                let tf = frac(&qc, &Pose { p: pc, r: rc }).max(frac(&qp, &Pose { p: pp, r: rp }));
+                if tf > OVERLOAD_FRAC {
+                    return None;
+                }
                 let travel: f64 = (0..5).map(|j| (qp[j] - qc[j]).abs()).sum();
-                Some((ac + ap + 1000.0 * (ec + ep) + 5.0 * travel, format!("pour toward {b:.0}°, turned {k:.0}°, tilt {th:.0}°"), qc, qp))
+                Some((ac + ap + 1000.0 * (ec + ep) + 5.0 * travel + 20.0 * tf, format!("pour toward {b:.0}°, turned {k:.0}°, tilt {th:.0}°"), qc, qp))
             })
             .collect();
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -806,16 +818,16 @@ impl<'m> Sess<'m> {
             None => None,
         };
         // 계획에 쓰는 모양: 기억 물체면 기억 메쉬(실물 팔이 가진 것), 장면 물체면 장면 메쉬. 물리 판정만 맞춘 시뮬 물체로
-        let known = |v: &Value| -> Result<(Shape, (M3, V3)), String> {
+        let known = |v: &Value| -> Result<(Shape, (M3, V3), f64), String> {
             let q = match v.as_str().filter(|s| s.starts_with('O')) {
                 Some(m) => json!({"mem": m}),
                 None => json!({"id": self.scene_index(v, "draft")?}),
             };
             let tg = self.target_of(&q)?;
-            let (sh, _, tf, ..) = self.target_geo(&tg);
-            Ok((sh.clone(), tf))
+            let (sh, _, tf, _, mass, ..) = self.target_geo(&tg);
+            Ok((sh.clone(), tf, mass.unwrap_or(0.2)))
         };
-        let (k_src, tf_src) = known(tv)?;
+        let (k_src, tf_src, m_src) = known(tv)?;
         let k_dst = match a.get("pour_into") {
             Some(v) => Some(known(v)?),
             None => None,
@@ -867,6 +879,9 @@ impl<'m> Sess<'m> {
         let na = k_src.widths(zmid).1.to_radians() + std::f64::consts::FRAC_PI_2;
         let l = kin::mv(&tf_src.0, [na.cos(), na.sin(), 0.0]);
         let yaw0 = l[1].atan2(l[0]);
+        // 가득 찬 그릇의 짐(붓기 자세 고르기): 물체 질량 + 그 속 물 무게, 무게 가운데(지금 자리, 세계)
+        let water = self.info.liq.as_ref().filter(|l| l.src == ti).map_or(0.0, |l| 1000.0 * (2.0 * l.r).powi(3) * l.n as f64);
+        let load = (m_src + water, w_src(k_src.com));
         // 붓기만 하면 놓을 자리 = 처음 자리
         let place = place_given.unwrap_or([bc[0], bc[1]]);
         let turns: Vec<f64> = match a.get("place_yaw_deg").and_then(Value::as_f64) {
@@ -962,7 +977,7 @@ impl<'m> Sess<'m> {
                 if pour.is_some() {
                     let tip_pose = robot.tcp(&qg);
                     transits = self
-                        .pour_poses((&k_src, tf_src), k_dst.as_ref().map(|d| (&d.0, d.1)).ok_or("draft: pour_into")?, bc, &tip_pose, q5(&ql))
+                        .pour_poses((&k_src, tf_src), k_dst.as_ref().map(|d| (&d.0, d.1)).ok_or("draft: pour_into")?, bc, &tip_pose, q5(&ql), load)
                         .into_iter()
                         .map(|(nm, qc, qpour)| {
                             let (c, pr) = (with(qc, gc), with(qpour, gc));
@@ -974,9 +989,12 @@ impl<'m> Sess<'m> {
                     let mut ks: Vec<(String, f64, [f64; 6])> = vec![];
                     let mut prev = self.reset_snap.target;
                     let mut t = 0.0;
+                    // 가득 찬 그릇을 든 동안(붓기: lift 부터 lower 까지)은 반 빠르기: 무거운 짐을 빨리 돌리면 관절이 한계에서 뒤처진다
+                    let full = pour.is_some();
                     let mut push = |label: &str, q: [f64; 6], min: f64, ks: &mut Vec<(String, f64, [f64; 6])>| {
                         let d = (0..5).map(|j| (q[j] - prev[j]).abs()).fold(0.0, f64::max);
-                        t += (d / 1.05).clamp(min, 3.0);
+                        let carrying = full && matches!(label, "lift" | "carry" | "pour" | "hold" | "untilt" | "above" | "lower");
+                        t += (d / if carrying { 0.5 } else { 1.05 }).clamp(min, if carrying { 6.0 } else { 3.0 });
                         ks.push((label.to_string(), t, q));
                         prev = q;
                     };
