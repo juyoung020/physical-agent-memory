@@ -44,6 +44,8 @@ pub struct Obj {
     pub state: String,
     pub last_seen: f64,
     pub n_obs: u64,
+    /// 옮겨짐 잇기로 이어진 물체의 옛 자리(x, y): 사람이 옮긴 물체가 같은 id 로 새 자리에 있음
+    pub moved_from: Option<[f64; 2]>,
     /// 바닥 자리 가운데(x, y), 주축 방향(rad), 주축 · 부축 폭, 윗면 · 밑면 z(밑면: 놓인 물체는 책상, 집게가 쥔 물체는 들린 높이)
     pub c: [f64; 2],
     pub yaw: f64,
@@ -92,7 +94,8 @@ pub fn load(mem: &Path, floor_z: f64) -> Result<Vec<Obj>, String> {
     let mut out = vec![];
     for o in v["objects"].as_array().ok_or("view.json 에 objects 없음")? {
         let state = o["state"].as_str().unwrap_or("").to_string();
-        if state == "gone" {
+        // 책상 위에 없는 물체(사라짐 · 사람이 들고 감)는 잡기 후보가 아님
+        if state == "gone" || state == "carried" {
             continue;
         }
         let f3 = |k: &str| -> Option<[f64; 3]> { let x = o[k].as_array()?; Some([x[0].as_f64()?, x[1].as_f64()?, x[2].as_f64()?]) };
@@ -114,6 +117,7 @@ pub fn load(mem: &Path, floor_z: f64) -> Result<Vec<Obj>, String> {
             state,
             last_seen: o["last_seen"].as_f64().unwrap_or(0.0),
             n_obs: o["n_obs"].as_u64().unwrap_or(0),
+            moved_from: o["moved_from"]["pos"].as_array().and_then(|p| Some([p.first()?.as_f64()?, p.get(1)?.as_f64()?])),
             c: [pos[0], pos[1]],
             yaw: 0.0,
             len: ext[0].max(ext[1]),
@@ -142,6 +146,7 @@ pub fn load_scene(scene: &sim::Scene) -> Vec<Obj> {
                 state: "truth".into(),
                 last_seen: 0.0,
                 n_obs: 0,
+                moved_from: None,
                 c: [m.center[0], m.center[1]],
                 yaw: 0.0,
                 len: m.extent[0].max(m.extent[1]),
@@ -387,6 +392,7 @@ pub fn objects(mem: &Path, floor_z: f64, robot_xml: &Path) -> Result<Value, Stri
         .map(|o| {
             json!({
                 "id": o.id, "name": o.name, "state": o.state, "last_seen_s": o.last_seen, "n_obs": o.n_obs,
+                "moved_from_mm": o.moved_from.map(|p| [r1(p[0] * 1000.0), r1(p[1] * 1000.0)]),
                 "center_mm": [r1(o.c[0] * 1000.0), r1(o.c[1] * 1000.0)],
                 "size_mm": {"long": r1(o.len * 1000.0), "short": r1(o.wid * 1000.0), "height": r1((o.top - o.bottom) * 1000.0)},
                 "z_range_mm": [r1(o.bottom * 1000.0), r1(o.top * 1000.0)],

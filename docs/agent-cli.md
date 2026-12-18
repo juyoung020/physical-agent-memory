@@ -10,7 +10,7 @@ Coordinates are the arm base frame in mm: x forward, y left, z up. The desk top 
 pam-arm objects <memory dir | scene.txt> [--floor-z m] [--robot <MJCF>]
 ```
 
-- **Memory folder** (`data/memory/<name>_model`, written by `ondevice`): the objects in `view.json` that are not gone. Their shape comes from the object points (`objects/O<id>_points.ply`), moved back by the floor offset (`--floor-z`, default −0.015).
+- **Memory folder** (`data/memory/<name>_model`, written by `ondevice`): the objects in `view.json` that are on the desk (not `gone`, not `carried` away by a person). Their shape comes from the object points (`objects/O<id>_points.ply`), moved back by the floor offset (`--floor-z`, default −0.015).
 - **Scene file** (`arm/scenes/*.txt`): the scene's true objects, measured from their mesh vertices. Ids follow the order in the file.
 
 Shape from points above the desk (more than 4 mm up):
@@ -27,6 +27,7 @@ Shape from points above the desk (more than 4 mm up):
 | `dist_from_base_mm` | horizontal distance from the base |
 | `graspable_width` | `short` + 12 mm fits the gripper's widest opening |
 | `name`, `state`, `last_seen_s`, `n_obs` | from the memory |
+| `moved_from_mm` | the old place (x, y) of an object a person moved and the memory found again under the same id, else `null` |
 
 `gripper_max_open_mm` is the widest gap between the two physics pads (67.8 mm), the surfaces that touch objects; `drive` measures the same pads (`info.gripper.max_open_mm`).
 

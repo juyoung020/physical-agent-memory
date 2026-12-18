@@ -23,6 +23,7 @@ mod export;
 mod forget;
 mod grip;
 mod held;
+mod moved;
 mod phys;
 mod quality;
 mod scan;
@@ -58,9 +59,10 @@ fn usage() -> ! {
          pam-arm objects <기억 폴더 | 장면> [--floor-z m]
          pam-arm plan pick <기억 폴더 | 장면> <id> [--scene <장면>] [--shots <폴더>] [--at mm] [--floor-z m]
          pam-arm check <장면> <기억 폴더> [--floor-z m]
+         pam-arm moved <대본 장면> <기억 폴더> [<끝 장면>]
          pam-arm depth-bench <폴더>... [--depth <공급자>] [--every N] [--note 글]
          pam-arm sim-export <장면> <폴더>
-         pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--then <장면 B> [--then-part a:b]] [--pass <메쉬> [--pass-part a:b] [--pass-line x0,y0:x1,y1 [--pass-yaw rad]]] [--exit]
+         pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--then <장면 B> [--then-part a:b]] [--pass <메쉬> [--pass-part a:b] [--pass-line x0,y0:x1,y1 [--pass-yaw rad]]] [--hold n] [--exit]
          pam-arm quality <장면> <기억 폴더> [--floor-z m] [--robot <MJCF>] [--depth-eval <json>]
          pam-arm view <장면> [--pick <id> [--pick-at mm]] [--depth <공급자>] [--port 8092] [--out <기억 폴더>] [--robot <MJCF>]
 \n         pam-arm (--replay <기록>... | --live <서보 주소:7755> <카메라 주소:7756> | --sim <장면> [--pick <id> [--pick-at mm]] [--sim-save <폴더>]) [--robot <MJCF>] [--calib <json>]\n\
@@ -208,6 +210,15 @@ fn main() {
         let j = check::run(Path::new(sc), Path::new(mem), fz).unwrap_or_else(|e| fail(&e));
         check::print(&j);
         let _ = std::fs::write(Path::new(mem).join("check.json"), serde_json::to_string_pretty(&j).unwrap());
+        return;
+    }
+    // pam-arm moved <대본 장면> <기억 폴더> [<끝 장면>]: 옮김 판정표(moved.json)를 다시 냄(끝 장면 기본 = 대본 장면)
+    if v.first().map(String::as_str) == Some("moved") {
+        let (Some(sc), Some(mem)) = (v.get(1), v.get(2)) else { usage() };
+        let s = sim::load_scene(Path::new(sc)).unwrap_or_else(|e| fail(&e));
+        let j = moved::run(&s, Path::new(v.get(3).unwrap_or(sc)), Path::new(mem)).unwrap_or_else(|e| fail(&e));
+        moved::print(&j);
+        let _ = std::fs::write(Path::new(mem).join("moved.json"), serde_json::to_string_pretty(&j).unwrap());
         return;
     }
     // pam-arm depth-bench <폴더>... [--depth <공급자>] [--every N] [--note 글]

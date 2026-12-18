@@ -240,6 +240,10 @@ const ABSENT_PTS: usize = 8;
 const CELL_MAX: usize = 2000;
 const CELL_CARVE_N: u8 = 3;
 const ABSENT_MIN_OBS: u32 = 4;
+/// 덮였던 때(covered_t)에서 이 시간(초) 안에 빈 자리가 되면 사람이 들고 간 것(carried)
+const COVER_S: f64 = 10.0;
+/// 들고 간 물체가 이 시간(초) 안에 다른 자리에 다시 보이지 않으면 사라짐(gone)
+pub const CARRY_S: f64 = 60.0;
 /// 물체 전체 빈 자리 판정에 쓰는 칸의 화면 가장자리 여유(화면 폭 · 높이 몫)
 const ABSENT_EDGE: f64 = 0.12;
 /// 검출 상자가 물체 상자에 이만큼(m) 안으로 닿으면 그 장면에 물체가 보인 것으로 본다(사라짐 판정)
@@ -388,18 +392,26 @@ pub struct Obj {
     pub extent: V3,
     pub last_seen: f64,
     /// 빈 자리 증거(로그 오즈 몫): 그 자리를 가리지 않고 봤는데 깊이가 물체 점 너머(책상 · 뒤)까지 닿은 장면마다 +1,
-    /// 깊이가 물체 점에 닿은 장면마다 −1(0 아래로는 안 감), 검출되면 0. [`ABSENT_NEED`] 이상이고 두 카메라 자리에서 봤으면 사라짐
+    /// 깊이가 물체 점에 닿은 장면마다 −1(0 아래로는 안 감), 검출되면 0. [`ABSENT_NEED`] 이상이고 두 카메라 자리에서 봤거나
+    /// 같은 자리에서 있음 → 빔으로 바뀐 것을 봤으면 사라짐
     pub absent: f32,
     /// 이번 빈 자리 증거를 처음 낸 카메라 자리, 그 뒤 다른 자리(ABSENT_SPREAD 넘게 떨어짐)에서도 냈나
     pub absent_cam: Option<V3>,
     pub absent_spread: bool,
+    /// 이 물체가 그 자리에 있다고 마지막으로 본 카메라 자리(검출 · 검출 상자 닿음 · 칸 절반 이상 닿음)
+    pub present_cam: Option<V3>,
+    /// 검출되지 않은 채 빔으로 판정한 장면이 잇달아 몇 장(닿음 · 검출이면 0)
+    pub absent_run: u32,
+    /// 화면 안 칸 절반 이상이 침입체(손 · 팔 · 쥔 것) 화소에 덮인 마지막 장면 시각: 그 뒤 곧 비면 누가 들고 간 것(carried)
+    pub covered_t: f64,
+    /// carried · gone 이 된 장면 시각
+    pub off_t: f64,
     /// 화면 안에서 판정한 장면 수(쌓임, 검출돼도 안 지움): 칸 대부분이 빈 곳으로 보임 · 닿음
     pub vis_free: u32,
     pub vis_hit: u32,
     pub state: &'static str,
-    /// 옮겨짐 잇기: 사라진 물체 → 그 뒤 새로 생긴 닮은 물체(같은 것이 다른 자리로 감). 새 물체는 옛 id · 옛 자리를, 옛 물체는 새 id 를 든다
-    pub moved_from: Option<(u32, V3)>,
-    pub moved_to: Option<u32>,
+    /// 옮겨짐 잇기: 사람이 들고 간(carried) · 사라진(gone) 물체가 다른 자리에 다시 보이면 같은 id 로 그 자리에 둔다. 옛 자리
+    pub moved_from: Option<V3>,
     /// 집게가 쥐고 있음(상태 held): 물체 틀 → 세계 자세(점 · 자리는 이 자세로 옮겨 둔 것). 놓으면 None
     pub carry: Option<(crate::geom::M3, V3)>,
     /// 쥔 순간의 모습(자세 · 칸 · 굵은 칸 · 자리 · 크기): 장마다 이것을 (지금 × 쥔 순간⁻¹) 로 한 번에 옮긴다
@@ -454,6 +466,10 @@ pub struct Obj {
 }
 
 impl Obj {
+    /// 책상 위에 없음: 사라짐(gone) 또는 사람이 들고 감(carried). 짝짓기 · 병합 · 빈 자리 판정 · 잡기 후보에서 빠진다
+    pub fn off_desk(&self) -> bool {
+        self.state == "gone" || self.state == "carried"
+    }
     /// 굳은 칸 문턱(refresh 가 보여 주는 점과 같은 문턱): 가장자리 번짐 · 한두 장면 오검출 칸을 뺀 물체 몸통
     fn solid_thr(&self) -> u32 {
         if self.n_obs < 3 { 1 } else { (0.15 * self.n_obs as f64).ceil().clamp(2.0, 10.0) as u32 }
@@ -634,11 +650,15 @@ pub struct Memory {
     emb_gen: u64,
     /// 바닥(책상) 칸(BARE_CELL, 가로) → 그 칸을 처음 맨바닥으로 본 장면(n_seg): 새 물체가 전에 비어 있던 자리에 나타났는지(옮겨짐 잇기)
     bare: FastMap<(i32, i32), u32>,
+    /// 마지막 빈 자리 판정 장면 시각(들고 간 물체의 CARRY_S 재기)
+    pub now: f64,
+    /// 침입체 판정의 배경 깊이(가만히 선 카메라, [`crate::Bg`])
+    pub intr_bg: Option<crate::Bg>,
 }
 
 impl Memory {
     pub fn new(vox: f64, sup: f64) -> Memory {
-        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default() }
+        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), now: 0.0, intr_bg: None }
     }
 
     /// objs 자리가 바뀐 뒤(지우기) id → 자리 표를 다시
@@ -677,7 +697,7 @@ impl Memory {
     pub fn owners(&self, pts: &[(V3, [u8; 3])]) -> (FastMap<u32, u32>, usize) {
         let keys: FastSet<u64> = pts.iter().map(|p| key(&p.0, self.sup)).collect();
         let mut cnt = self.overlaps(&keys);
-        cnt.retain(|id, _| self.at.get(id).is_some_and(|&i| self.objs[i as usize].state != "gone" && self.objs[i as usize].carry.is_none()));
+        cnt.retain(|id, _| self.at.get(id).is_some_and(|&i| !self.objs[i as usize].off_desk() && self.objs[i as usize].carry.is_none()));
         (cnt, keys.len())
     }
 
@@ -722,7 +742,7 @@ impl Memory {
         for (id, n) in cand {
             let i = self.at[&id] as usize;
             let o = &self.objs[i];
-            if o.state == "gone" || o.carry.is_some() || !compat(&o.name, name) {
+            if o.off_desk() || o.carry.is_some() || !compat(&o.name, name) {
                 continue;
             }
             let d = crate::geom::norm(&crate::geom::sub(&o.pos, c));
@@ -786,7 +806,7 @@ impl Memory {
                 let g = gcell(&c);
                 self.objs.push(Obj {
                     id, name: name.into(), votes: FastMap::default(), score: 0.0, n_obs: 0, first_pos: c, pos: c,
-                    extent: ext, last_seen: stamp, absent: 0.0, absent_cam: None, absent_spread: false, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_to: None, carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
+                    extent: ext, last_seen: stamp, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
                     crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![],
                     mdirty: true, solid: Default::default(), hist: Default::default(), emb: None, gcell: g,
                     views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), mesh_put: None,
@@ -835,7 +855,10 @@ impl Memory {
         if o.segs.last() != Some(&ns) {
             o.segs.push(ns);
         }
-        (o.absent, o.absent_cam, o.absent_spread) = (0.0, None, false);
+        (o.absent, o.absent_cam, o.absent_spread, o.absent_run) = (0.0, None, false, 0);
+        if cam.is_some() {
+            o.present_cam = cam;
+        }
         o.state = "seen";
         o.dirty = true;
         o.changed();
@@ -1179,7 +1202,7 @@ impl Memory {
     pub fn wants_view(&self, id: u32, c: &V3) -> bool {
         let Some(&i) = self.at.get(&id) else { return false };
         let o = &self.objs[i as usize];
-        if o.carry.is_some() || o.state == "gone" {
+        if o.carry.is_some() || o.off_desk() {
             return false;
         }
         let d = view_dir(c, &o.pos);
@@ -1215,7 +1238,7 @@ impl Memory {
             && n >= 64
             && !o.views.is_empty()
             && o.carry.is_none()
-            && o.state != "gone"
+            && !o.off_desk()
             && (o.shape_asked == 0 || o.cells.len() * 5 > o.shape_asked * 6 || (top - o.shape_top).abs() > SHAPE_TOP_DZ)
     }
 
@@ -1346,7 +1369,7 @@ impl Memory {
         };
         centers.remove(b.gcell, b.id);
         // 사라진 물체에 작은 조각(칸 GONE_REVIVE 몫 아래)이 붙으면 되살리지 않는다: 옛 자리에 다시 잡힌 번짐 조각
-        let revive = a.state != "gone" || b.support.len() as f32 >= GONE_REVIVE * a.support.len() as f32;
+        let revive = !a.off_desk() || b.support.len() as f32 >= GONE_REVIVE * a.support.len() as f32;
         let (b_cells, a_cells) = (std::mem::take(&mut b.cells), std::sync::Arc::make_mut(&mut a.cells));
         for (&k, v) in b_cells.iter() {
             let e = a_cells.entry(k).or_insert(OV { sum: [0.0; 3], n: 0, col: v.col, best: f32::MAX });
@@ -1381,10 +1404,11 @@ impl Memory {
         if b.last_seen > a.last_seen && revive {
             a.last_seen = b.last_seen;
             a.last_seg = a.last_seg.max(b.last_seg);
-            (a.absent, a.absent_cam, a.absent_spread) = (b.absent, b.absent_cam, b.absent_spread);
+            (a.absent, a.absent_cam, a.absent_spread, a.absent_run, a.present_cam) = (b.absent, b.absent_cam, b.absent_spread, b.absent_run, b.present_cam.or(a.present_cam));
+            (a.covered_t, a.off_t) = (a.covered_t.max(b.covered_t), b.off_t);
             a.state = b.state;
         }
-        (a.moved_from, a.moved_to) = (a.moved_from.or(b.moved_from), a.moved_to.or(b.moved_to));
+        a.moved_from = a.moved_from.or(b.moved_from);
         // 사진: 합친 투표 1 위 이름으로 검출된 사진을 먼저, 그다음 넓이
         let win = a.votes.iter().max_by(|x, y| x.1.partial_cmp(y.1).unwrap()).map(|x| x.0.clone()).unwrap_or_default();
         if b.crop.is_some() && (b.crop_name == win, b.crop_area) > (a.crop.is_some() && a.crop_name == win, a.crop_area) {
@@ -1487,7 +1511,10 @@ impl Memory {
     /// 칸 하나(검출된 물체도): 1 cm 넘게 옮긴 카메라 자리마다 빔을 세어 CELL_CARVE_N 이면 그 칸을 뺀다([`carve_cells`]).
     /// 맨바닥으로 보인 칸도 여기서 적는다(옮겨짐 잇기). floor_z: 바닥(책상) 높이(세계 z)
     #[allow(clippy::too_many_arguments)]
-    pub fn check_missing(&mut self, seen: &std::collections::HashSet<u32>, k: [f64; 4], rwc: &crate::geom::M3, pwc: &V3, depth: &crate::depth::Depth, w: usize, h: usize, floor_z: f64) {
+    /// cover: 침입체(손 · 팔 · 손에 든 것) 화소(깊이는 이미 지움): 그 화소에 비친 칸은 가림으로 센다. t: 장면 시각
+    pub fn check_missing(&mut self, seen: &std::collections::HashSet<u32>, k: [f64; 4], rwc: &crate::geom::M3, pwc: &V3, depth: &crate::depth::Depth, w: usize, h: usize, floor_z: f64,
+                         cover: Option<&[bool]>, t: f64) {
+        self.now = t;
         let (wf, hf) = (w as f64, h as f64);
         let to_cam = |p: &V3| {
             let d = crate::geom::sub(p, pwc);
@@ -1518,7 +1545,7 @@ impl Memory {
         // 칸마다 판정(칸 키, 상자 안, 빔이면 true · 닿음이면 false)
         let mut cls: Vec<(u64, bool, bool)> = Vec::new();
         for o in objs.iter_mut() {
-            if o.state == "gone" || o.carry.is_some() || o.n_obs < ABSENT_MIN_OBS {
+            if o.off_desk() || o.carry.is_some() || o.n_obs < ABSENT_MIN_OBS {
                 continue;
             }
             // 중심이 카메라 앞 범위 밖이거나 상자 반지름만큼 넓힌 화면 밖이면 볼 것도 없다
@@ -1534,6 +1561,8 @@ impl Memory {
             // 물체 칸(평균 점)마다 가림 · 닿음 · 빔. 상자(10–90 % 폭 + 1 cm) 안의 칸만 물체 전체 판정에 쓴다(마스크 번짐 · 튄 깊이 점 빼기)
             cls.clear();
             let half = o.extent.map(|e| 0.5 * e + 0.01);
+            // 화면 안 칸 수 · 그 가운데 침입체 화소에 덮인 칸 수
+            let (mut nv, mut nc) = (0usize, 0usize);
             let step = o.cells.len().div_ceil(CELL_MAX).max(1);
             for (&ck, cv) in o.cells.iter().step_by(step) {
                 if cv.n == 0 {
@@ -1548,7 +1577,13 @@ impl Memory {
                 if !inside(u, v, 0.03) {
                     continue;
                 }
-                let dz = depth.at(v as usize * w + u as usize) as f64;
+                let pix = v as usize * w + u as usize;
+                // 침입체 화소에 비친 칸: 가림(깊이는 지워 둠)
+                if cover.is_some_and(|m| m[pix]) {
+                    (nv, nc) = (nv + 1, nc + 1);
+                    continue;
+                }
+                let dz = depth.at(pix) as f64;
                 if dz <= 0.0 {
                     continue;
                 }
@@ -1559,6 +1594,7 @@ impl Memory {
                 if gap < 2.0 * tol {
                     continue;
                 }
+                nv += 1;
                 if dz < pc[2] - (2.0 * tol).max(0.015) {
                     continue; // 가림
                 }
@@ -1579,26 +1615,40 @@ impl Memory {
                     o.vis_hit += 1;
                 }
             }
+            if nv >= ABSENT_PTS && nc * 2 >= nv {
+                o.covered_t = t;
+            }
+            if touched {
+                // 검출 상자가 닿음: 그 자리에 있다고 본 카메라 자리
+                (o.present_cam, o.absent_run) = (Some(*pwc), 0);
+            }
             if !unseen || n < ABSENT_PTS {
                 // 검출된 물체 · 판정 칸이 모자란 장면: 물체 전체 판정 없이 칸 지우기만
             } else if free * 10 >= n * 7 {
                 o.absent += 1.0;
+                o.absent_run += 1;
                 match o.absent_cam {
                     None => o.absent_cam = Some(*pwc),
                     Some(c0) => o.absent_spread |= crate::geom::norm(&crate::geom::sub(&c0, pwc)) > ABSENT_SPREAD,
                 }
-                if o.absent >= ABSENT_NEED && o.absent_spread {
-                    common::info!("gone: {}#{} 빈 자리 {} 장(빔 {free} / {n} 칸)", o.name, o.id, o.absent);
-                    o.state = "gone";
+                // 같은 자리 바뀜: 이 카메라 자리(ABSENT_SPREAD 안)에서 있다고 본 물체가 COVER_S 안에 위가 덮였다가(손이 지나감) 검출 없이 잇달아 ABSENT_NEED 장 빔으로 보임.
+                // 가만히 선 카메라에서 물체는 무언가 덮지 않고는 없어지지 않는다: 덮임 없는 깜빡임(깊이 모델 흔들림)으로는 지우지 않음
+                let here = o.absent_run as f32 >= ABSENT_NEED && t - o.covered_t <= COVER_S && o.present_cam.is_some_and(|c| crate::geom::norm(&crate::geom::sub(&c, pwc)) <= ABSENT_SPREAD);
+                if o.absent >= ABSENT_NEED && (o.absent_spread || here) {
+                    // 곧 전에 위가 덮였던 물체(손이 가져감)는 carried: 다른 자리에 다시 보이면 같은 id 로 잇고, CARRY_S 뒤 gone
+                    o.state = if t - o.covered_t <= COVER_S { "carried" } else { "gone" };
+                    o.off_t = t;
+                    common::info!("{}: {}#{} 빈 자리 {} 장(빔 {free} / {n} 칸, {})", o.state, o.name, o.id, o.absent, if here { "같은 자리 바뀜" } else { "두 자리" });
                     o.mdirty = true; // 사라진 물체가 낀 짝은 규칙이 다름
                 }
             } else if hit * 2 >= n {
                 o.absent = (o.absent - 1.0).max(0.0);
+                (o.present_cam, o.absent_run) = (Some(*pwc), 0);
                 if o.absent == 0.0 {
                     (o.absent_cam, o.absent_spread) = (None, false);
                 }
             }
-            if o.state == "gone" {
+            if o.off_desk() {
                 continue;
             }
             // 칸 지우기: 빔이 CELL_CARVE_N 장 쌓인 칸(그 사이 닿으면 0 부터)은 물체에서 뺀다. 이웃과 한 물체로 합쳐진 것 · 일부만 옮겨진 것도 빈 쪽만 줄어듦
@@ -1623,22 +1673,35 @@ impl Memory {
             }
             if !del.is_empty() {
                 carve_cells(o, &del, index, sup, floor_z);
-                if o.state == "gone" {
+                if o.off_desk() {
+                    o.off_t = t;
                     common::info!("gone: {}#{} 바닥 위 칸이 모두 빈 곳으로 보임", o.name, o.id);
                 }
             }
         }
+        // 책상 위에 없는 물체가 있으면 장면마다 옮겨짐 잇기(들고 간 물체가 놓이자마자 같은 id 로)
+        if self.objs.iter().any(|o| o.off_desk()) {
+            self.sync_emb();
+            self.link_moved();
+        }
     }
 
-    /// 옮겨짐 잇기: 사라진 물체(아직 안 이음)와, 그 물체를 마지막으로 본 뒤에 처음 생긴 살아 있는 물체 가운데
+    /// 옮겨짐 잇기: 책상 위에 없는 물체(carried · gone)와, 그 물체를 마지막으로 본 뒤에 처음 생긴 살아 있는 물체 가운데
     /// 이름이 맞고 크기가 비슷하며(축마다 1/3–3 배: 작은 물체는 마스크가 이웃까지 번져 크기가 크게 흔들림) 생김새가 닮은(사진 벡터 cos ≥ SEM_COS, 벡터가 없으면 색 분포 cos ≥ 0.8) 것을 하나씩 잇는다.
-    /// 새 물체는 처음 보이기 전에 그 자리(가운데 칸들)의 절반 이상이 맨바닥으로 보였어야 한다(전에 비어 있던 자리에 나타남):
-    /// 훑는 동안 늦게 눈에 든 다른 닮은 물체(줄곧 그 자리에 있던 두 번째 머그)는 잇지 않는다. 반환: 이은 수
+    /// 사라진(gone) 물체의 짝은 처음 보이기 전에 그 자리(가운데 칸들)의 절반 이상이 맨바닥으로 보였어야 한다(전에 비어 있던 자리에 나타남):
+    /// 훑는 동안 늦게 눈에 든 다른 닮은 물체(줄곧 그 자리에 있던 두 번째 머그)는 잇지 않는다. 사람이 들고 간(carried) 물체는 이 조건 없이 잇는다
+    /// (들고 간 뒤에 나타난 닮은 물체가 곧 그 물체). 이으면 새 물체가 옛 id 를 받고 옛 물체 기록은 없어진다(moved_from = 옛 자리).
+    /// 들고 간 지 CARRY_S 가 지나도 못 이은 물체는 gone. 반환: 이은 수
     fn link_moved(&mut self) -> usize {
+        let now = self.now;
+        for o in self.objs.iter_mut().filter(|o| o.state == "carried" && now - o.off_t > CARRY_S) {
+            common::info!("gone: {}#{} 들고 간 지 {:.0} 초", o.name, o.id, now - o.off_t);
+            o.state = "gone";
+        }
         let mut pairs: Vec<(f32, usize, usize)> = vec![];
-        for (i, a) in self.objs.iter().enumerate().filter(|(_, o)| o.state == "gone" && o.moved_to.is_none() && o.n_obs >= ABSENT_MIN_OBS) {
+        for (i, a) in self.objs.iter().enumerate().filter(|(_, o)| o.off_desk() && o.n_obs >= ABSENT_MIN_OBS) {
             for (j, b) in self.objs.iter().enumerate() {
-                if b.state == "gone" || b.carry.is_some() || b.moved_from.is_some() || b.n_obs < ABSENT_MIN_OBS || b.segs.first().is_none_or(|&s| s <= a.last_seg) || !compat(&a.name, &b.name) {
+                if b.off_desk() || b.carry.is_some() || b.moved_from.is_some() || b.n_obs < ABSENT_MIN_OBS || b.segs.first().is_none_or(|&s| s <= a.last_seg) || !compat(&a.name, &b.name) {
                     continue;
                 }
                 let sz = |o: &Obj| {
@@ -1650,7 +1713,7 @@ impl Memory {
                 if (0..3).any(|q| { let r = sa[q] / sb[q].max(1e-3); !(1.0 / 3.0..=3.0).contains(&r) }) {
                     continue;
                 }
-                if !arrived(&self.bare, b) {
+                if a.state == "gone" && !arrived(&self.bare, b) {
                     continue;
                 }
                 let look = match emb_cos(a, b) {
@@ -1665,26 +1728,64 @@ impl Memory {
                 }
             }
         }
+        if pairs.is_empty() {
+            return 0;
+        }
         pairs.sort_by(|x, y| y.0.total_cmp(&x.0).then((x.1, x.2).cmp(&(y.1, y.2))));
-        let mut n = 0;
+        let (mut used_a, mut used_b) = (FastSet::default(), FastSet::default());
+        let mut take = vec![];
         for (s, i, j) in pairs {
-            if self.objs[i].moved_to.is_some() || self.objs[j].moved_from.is_some() {
+            if used_a.contains(&i) || used_b.contains(&j) {
                 continue;
             }
-            let (aid, apos, bid) = (self.objs[i].id, self.objs[i].pos, self.objs[j].id);
-            common::info!("moved: {}#{} → #{} 생김새 {s:.2}, {:.2} m", self.objs[i].name, aid, bid, crate::geom::norm(&crate::geom::sub(&apos, &self.objs[j].pos)));
-            self.objs[i].moved_to = Some(bid);
-            self.objs[j].moved_from = Some((aid, apos));
-            n += 1;
+            used_a.insert(i);
+            used_b.insert(j);
+            take.push((s, i, j));
         }
-        n
+        // 옛 물체를 지우고 새 물체가 그 id 를 받는다: 뒤 자리부터 지워 앞 자리 번호가 밀리지 않게
+        let mut drop: Vec<usize> = vec![];
+        for &(s, i, j) in &take {
+            let (old, new) = (&self.objs[i], &self.objs[j]);
+            common::info!("moved: {}#{} ← #{} 생김새 {s:.2}, {:.2} m ({})", old.name, old.id, new.id, crate::geom::norm(&crate::geom::sub(&old.pos, &new.pos)), old.state);
+            let (aid, apos, a_first) = (old.id, old.pos, old.first_pos);
+            let vers = (old.stamp, old.crop_ver, old.shape_stamp, old.mesh_ver, old.n_obs);
+            let (old_segs, old_vis) = (old.segs.clone(), (old.vis_free, old.vis_hit));
+            crate::embed::merge_ids(aid, new.id);
+            let b = &mut self.objs[j];
+            b.id = aid;
+            b.moved_from = Some(apos);
+            b.first_pos = a_first;
+            b.n_obs += vers.4;
+            // 같은 물체의 지난 기록(본 장면 · 빈 / 닿음 장면 수)도 이어 받음: 막 이은 물체가 잠깐만 보인 헛것으로 지워지지 않게
+            b.segs.extend(old_segs);
+            b.segs.sort_unstable();
+            b.segs.dedup();
+            (b.vis_free, b.vis_hit) = (b.vis_free + old_vis.0, b.vis_hit + old_vis.1);
+            // 뷰어 · 파일: 같은 id 의 판 번호는 옛 것보다 크게(바뀐 파일을 다시 받음), 점 · 사진 · 모양 파일을 새로 씀
+            b.stamp = b.stamp.max(vers.0) + 1;
+            b.crop_ver = b.crop_ver.max(vers.1) + 1;
+            b.shape_stamp = b.shape_stamp.max(vers.2) + 1;
+            b.mesh_ver = b.mesh_ver.max(vers.3);
+            (b.cells_saved, b.crop_saved, b.shape_saved, b.mesh_saved) = (0, b.crop_ver.wrapping_add(1), 0, 0);
+            b.emb = None; // 사진 벡터는 id 에 딸림: 합친 벡터를 다음 sync_emb 에서
+            b.dirty = true;
+            b.changed();
+            drop.push(i);
+        }
+        drop.sort_unstable();
+        for i in drop.into_iter().rev() {
+            self.objs.remove(i);
+        }
+        self.emb_gen = 0; // 바뀐 id 의 사진 벡터를 처음부터 다시 가져옴
+        self.reindex();
+        take.len()
     }
 }
 
 /// 헛것: 화면 안에서 판정한 장면 가운데 칸 대부분이 빈 곳으로 보인 장면이 GHOST_FREE 이상이고 닿은 장면 이상(깊이 번짐 조각),
 /// 또는 사라짐이 된 물체 가운데 잠깐만 보인 것(검출 장면 GONE_BRIEF 아래이거나 닿은 장면보다 빈 장면이 많음)
 fn ghost(o: &Obj) -> bool {
-    (o.vis_free >= GHOST_FREE && o.vis_free >= o.vis_hit) || (o.state == "gone" && (o.segs.len() < GONE_BRIEF || o.vis_free >= o.vis_hit))
+    (o.vis_free >= GHOST_FREE && o.vis_free >= o.vis_hit) || (o.off_desk() && (o.segs.len() < GONE_BRIEF || o.vis_free >= o.vis_hit))
 }
 const GHOST_FREE: u32 = 4;
 const GONE_BRIEF: usize = 8;
@@ -1960,7 +2061,7 @@ pub fn debug_pairs(m: &Memory) {
         common::info!("objdbg #{} {} {} 관측 {} 장면 {} 첫 {} 끝 {} 빈 {} 닿음 {} 칸 {} 지지 {} 자리 {:?}", o.id, o.name, o.state, o.n_obs, o.segs.len(), o.segs.first().copied().unwrap_or(0), o.last_seg,
             o.vis_free, o.vis_hit, o.cells.len(), o.support.len(), o.pos.map(|x| (x * 1000.0).round()));
     }
-    let objs: Vec<&Obj> = m.objs.iter().filter(|o| o.state != "gone").collect();
+    let objs: Vec<&Obj> = m.objs.iter().filter(|o| !o.off_desk()).collect();
     for (i, a) in objs.iter().enumerate() {
         for b in &objs[i + 1..] {
             let gap = (0..3).map(|k| ((a.pos[k] - b.pos[k]).abs() - 0.5 * (a.extent[k] + b.extent[k])).max(0.0)).fold(0.0, f64::max);
@@ -2133,7 +2234,7 @@ fn same_thing_cells(a: &Obj, b: &Obj, inter: usize, sup: f64) -> bool {
         None => votes_cos(a, b),
     };
     let app = if ovl >= 0.6 { a.hist().iter().zip(b.hist()).map(|(x, y)| x * y).sum::<f32>() } else { 0.0 };
-    let any_gone = a.state == "gone" || b.state == "gone";
+    let any_gone = a.off_desk() || b.off_desk();
     // 조각: 작은 쪽 굳은 칸의 대부분이 큰 쪽이 본 칸 안(같은 이름). 전체 칸 겹침은 번짐 칸이 분모를 키워 낮게 나온다
     let frag = || {
         let (s, l) = if a.support.len() <= b.support.len() { (a, b) } else { (b, a) };
@@ -2179,7 +2280,7 @@ const VOTE_OWN: f32 = 0.7;
 /// 나란히 놓인 다른 물체는 마스크 번짐이 닿은 칸이 있어도 그 칸 관측 수는 제 물체가 더 많다
 fn outvoted(a: &Obj, b: &Obj) -> bool {
     let (s, l) = if (a.support.len(), b.n_obs) <= (b.support.len(), a.n_obs) { (a, b) } else { (b, a) };
-    if s.support.len() < 3 || l.n_obs < s.n_obs || s.state == "gone" || l.state == "gone" {
+    if s.support.len() < 3 || l.n_obs < s.n_obs || s.off_desk() || l.off_desk() {
         return false;
     }
     let won = s.support.iter().filter(|&(k, &n)| l.support.get(k).is_some_and(|&m| m >= n)).count();
@@ -2197,7 +2298,7 @@ const SHARE_MIN: f32 = 0.4;
 const SHARE_OBS: u32 = 10;
 fn shared_piece(a: &Obj, b: &Obj) -> bool {
     let (s, l) = if a.support.len() <= b.support.len() { (a, b) } else { (b, a) };
-    if s.support.len() < 3 || 3 * s.support.len() > l.support.len() || s.n_obs > SHARE_OBS || 2 * s.n_obs > l.n_obs || s.state == "gone" || l.state == "gone" {
+    if s.support.len() < 3 || 3 * s.support.len() > l.support.len() || s.n_obs > SHARE_OBS || 2 * s.n_obs > l.n_obs || s.off_desk() || l.off_desk() {
         return false;
     }
     let sh = s.support.keys().filter(|k| l.support.contains_key(k)).count();
@@ -2215,7 +2316,7 @@ const CAP_PAD: f64 = 0.02;
 const CAP_GAP: f64 = 0.1;
 fn capped(a: &Obj, b: &Obj) -> bool {
     let (s, l) = if a.support.len() <= b.support.len() { (a, b) } else { (b, a) };
-    if s.support.len() > CAP_CELLS || s.n_obs > l.n_obs || s.state == "gone" || l.state == "gone" {
+    if s.support.len() > CAP_CELLS || s.n_obs > l.n_obs || s.off_desk() || l.off_desk() {
         return false;
     }
     let inside = (0..2).all(|k| (s.pos[k] - s.extent[k] / 2.0) >= l.pos[k] - l.extent[k] / 2.0 - CAP_PAD && (s.pos[k] + s.extent[k] / 2.0) <= l.pos[k] + l.extent[k] / 2.0 + CAP_PAD);
@@ -2236,7 +2337,7 @@ const CRUMB_ADJ: usize = 2;
 const CRUMB_GROW: f64 = 0.06;
 fn crumb(a: &Obj, b: &Obj) -> bool {
     let (s, l) = if a.support.len() <= b.support.len() { (a, b) } else { (b, a) };
-    if s.support.len() > CRUMB_CELLS || s.n_obs < CRUMB_OBS || 2 * s.n_obs > l.n_obs || s.state == "gone" || l.state == "gone" || grows(&l.pos, &l.extent, &s.pos, &s.extent) > CRUMB_GROW {
+    if s.support.len() > CRUMB_CELLS || s.n_obs < CRUMB_OBS || 2 * s.n_obs > l.n_obs || s.off_desk() || l.off_desk() || grows(&l.pos, &l.extent, &s.pos, &s.extent) > CRUMB_GROW {
         return false;
     }
     let adj = s.support.keys().filter(|&&k| (0..27).any(|d| l.support.contains_key(&nbr(k, [d % 3 - 1, d / 3 % 3 - 1, d / 9 - 1])))).count();
@@ -2346,7 +2447,7 @@ pub const SLIDE_GAP: f64 = 0.25;
 /// 두 긴 축으로 본 면이 작은 쪽의 60 % 이상 겹치고, 얇은 축 틈이 SLIDE_GAP 안이며, 사진 벡터가 아주 닮고(≥ BOX_COS) 사진으로 고른 이름이 같음.
 /// 나란히 놓인 모니터 둘은 긴 축 방향으로 떨어져 면이 안 겹쳐 해당 없음
 fn slid(a: &Obj, b: &Obj) -> bool {
-    if a.state == "gone" || b.state == "gone" || !emb_cos(a, b).is_some_and(|c| c >= BOX_COS) {
+    if a.off_desk() || b.off_desk() || !emb_cos(a, b).is_some_and(|c| c >= BOX_COS) {
         return false;
     }
     if crate::embed::name(a.id, &a.extent).map(|n| n.0) != crate::embed::name(b.id, &b.extent).map(|n| n.0) {
@@ -2930,7 +3031,7 @@ mod tests {
                 let cam = [start[0] + 0.01 * i as f64, start[1], start[2]];
                 let d = ray_depth(&cam, boxes, noise, i as u64 + 1);
                 m.n_seg += 1;
-                m.check_missing(&HashSet::new(), TK, &DOWN, &cam, &d, TW, TH, 0.0);
+                m.check_missing(&HashSet::new(), TK, &DOWN, &cam, &d, TW, TH, 0.0, None, i as f64);
                 m.objs[0].state == "gone"
             })
             .collect()
@@ -2989,15 +3090,87 @@ mod tests {
         assert!(!g.iter().any(|&x| x), "안 본 물체를 지움");
     }
 
+    /// 카메라가 한 자리(0.3, 0, 0.35)에 머묾: 장면마다 boxes 를 그려 빈 자리 판정(검출 없음), 시각은 t0 부터 1 초씩. 장면마다 상태
+    fn still(m: &mut Memory, boxes: &[(V3, V3)], noise: f64, n: usize, t0: f64) -> Vec<&'static str> {
+        (0..n)
+            .map(|i| {
+                let d = ray_depth(&[0.3, 0.0, 0.35], boxes, noise, i as u64 + 7);
+                m.n_seg += 1;
+                m.check_missing(&HashSet::new(), TK, &DOWN, &[0.3, 0.0, 0.35], &d, TW, TH, 0.0, hand_px(boxes).as_deref(), t0 + i as f64);
+                m.objs[0].state
+            })
+            .collect()
+    }
+    /// 머그 위를 지나는 손(머그 윗면보다 높은 넓적한 상자)
+    const HAND: (V3, V3) = ([0.3, 0.0, 0.2], [0.14, 0.14, 0.04]);
+    /// 장면에 손이 있으면 침입체 화소: 손 상자를 그린 화면(손 깊이가 물체보다 앞인 화소)
+    fn hand_px(boxes: &[(V3, V3)]) -> Option<Vec<bool>> {
+        boxes.contains(&HAND).then(|| {
+            let (crate::depth::Depth::M(a), crate::depth::Depth::M(b)) = (ray_depth(&[0.3, 0.0, 0.35], &[HAND], 0.0, 1), ray_depth(&[0.3, 0.0, 0.35], &[], 0.0, 1)) else { unreachable!() };
+            a.iter().zip(&b).map(|(h, d)| h < d).collect()
+        })
+    }
+
     #[test]
-    fn one_viewpoint_is_not_enough() {
-        // 카메라가 한 자리에 머묾: 같은 화면을 여러 번 봐도 두 자리에서 봐야 사라짐
+    fn still_camera_that_never_saw_it_here_keeps_it() {
+        // 이 자리에서 물체가 있다고 본 적 없이 처음부터 빈 자리(깊이 모델의 같은 자리 고정 오차일 수 있음): 두 자리에서 봐야 사라짐
         let mut m = mem_with(MUG.0, MUG.1);
-        let d = ray_depth(&[0.3, 0.0, 0.35], &[], 0.0, 1);
-        for _ in 0..10 {
-            m.check_missing(&HashSet::new(), TK, &DOWN, &[0.3, 0.0, 0.35], &d, TW, TH, 0.0);
+        assert!(still(&mut m, &[], 0.0, 10, 0.0).iter().all(|&s| s == "seen"));
+    }
+
+    #[test]
+    fn still_camera_removes_only_after_a_cover() {
+        // 같은 자리에서 있음을 본 뒤 덮임 없이 빈 자리(깊이 모델 깜빡임과 구별 못 함): 남김. 덮임 뒤 빈 자리는 hand_takes_object_… 시험
+        let mut m = mem_with(MUG.0, MUG.1);
+        assert!(still(&mut m, &[MUG], 0.0, 3, 0.0).iter().all(|&s| s == "seen"));
+        assert!(still(&mut m, &[], 0.0, 6, 3.0).iter().all(|&s| s == "seen"));
+    }
+
+    #[test]
+    fn still_camera_and_unchanged_object_stays() {
+        // 검출만 빠지고 물체는 그대로(깊이 흔들림 ±8 mm): 같은 자리 카메라로 30 장 봐도 남음
+        for (what, ob) in [("머그", MUG), ("마우스", MOUSE)] {
+            for noise in [0.0, 0.008] {
+                let mut m = mem_with(ob.0, ob.1);
+                assert!(still(&mut m, &[ob], noise, 30, 0.0).iter().all(|&s| s == "seen"), "{what} 흔들림 {noise}: 있는 물체를 지움");
+            }
         }
-        assert_eq!(m.objs[0].state, "seen");
+    }
+
+    #[test]
+    fn hand_takes_object_then_it_is_carried_and_relinked_with_same_id() {
+        // 있음 → 손이 위를 덮음 → 빈 자리: carried. 그 뒤 한 번도 비어 있는 걸 못 본 자리에 나타난 같은 물체도 같은 id 로 이음
+        let mut m = mem_with(MUG.0, MUG.1);
+        let old = m.objs[0].id;
+        still(&mut m, &[MUG], 0.0, 3, 0.0);
+        assert!(still(&mut m, &[MUG, HAND], 0.0, 2, 3.0).iter().all(|&s| s == "seen"), "손에 덮인 동안은 그대로");
+        assert_eq!(still(&mut m, &[], 0.0, 3, 5.0), vec!["seen", "seen", "carried"]);
+        let at = [0.1, 0.45, 0.05];
+        let pts = box_surface(at, MUG.1);
+        for i in 0..5 {
+            m.n_seg += 1;
+            m.update("object", 0.9, &pts, 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None);
+        }
+        m.merge_pass();
+        assert_eq!(m.objs.len(), 1, "옛 기록은 새 자리로 합쳐짐");
+        let o = &m.objs[0];
+        assert_eq!((o.id, o.state), (old, "seen"));
+        assert!(o.moved_from.is_some_and(|p| (p[0] - MUG.0[0]).abs() < 0.01) && (o.pos[1] - 0.45).abs() < 0.01);
+    }
+
+    #[test]
+    fn carried_object_not_seen_again_becomes_gone() {
+        let mut m = mem_with(MUG.0, MUG.1);
+        still(&mut m, &[MUG], 0.0, 3, 0.0);
+        still(&mut m, &[MUG, HAND], 0.0, 2, 3.0);
+        still(&mut m, &[], 0.0, 3, 5.0);
+        assert_eq!(m.objs[0].state, "carried");
+        // CARRY_S 안: 그대로, 지나면 gone(화면 밖을 보는 장면에서도)
+        relook(&mut m, [0.3, 0.6, 0.35], &[], 0.0, 1);
+        assert_eq!(m.objs[0].state, "carried");
+        let d = ray_depth(&[0.3, 0.6, 0.35], &[], 0.0, 1);
+        m.check_missing(&HashSet::new(), TK, &DOWN, &[0.3, 0.6, 0.35], &d, TW, TH, 0.0, None, 7.0 + CARRY_S + 1.0);
+        assert_eq!(m.objs[0].state, "gone");
     }
 
     #[test]
@@ -3018,7 +3191,7 @@ mod tests {
             let d = ray_depth(&cam, &[side], 0.0, i as u64 + 1);
             m.n_seg += 1;
             let seen: HashSet<u32> = [m.objs[0].id].into();
-            m.check_missing(&seen, TK, &DOWN, &cam, &d, TW, TH, 0.0);
+            m.check_missing(&seen, TK, &DOWN, &cam, &d, TW, TH, 0.0, None, i as f64);
         }
         let o = &m.objs[0];
         assert_eq!(o.state, "seen");
@@ -3029,7 +3202,7 @@ mod tests {
         assert!(in_side > 50, "옆 상자 칸은 남음({in_side})");
     }
 
-    /// 머그를 지운 기억에 at 자리의 같은 모양 물체를 5 번 보고 병합 단계를 돎: (옛 id, 새 물체가 이은 옛 id)
+    /// 머그를 지운 기억에 at 자리의 같은 모양 물체를 5 번 보고 병합 단계를 돎: (옛 id, 옛 자리를 든 물체의 id, 책상 위 물체 수)
     fn moved_to(at: V3) -> (u32, Option<u32>, usize) {
         let mut m = mem_with(MUG.0, MUG.1);
         relook(&mut m, [0.28, 0.0, 0.35], &[], 0.0, 4);
@@ -3041,22 +3214,19 @@ mod tests {
             m.update("object", 0.9, &pts, 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None);
         }
         m.merge_pass();
-        let new = m.objs.iter().find(|o| o.id != old).unwrap();
-        if new.moved_from.is_some() {
-            assert_eq!(m.objs.iter().find(|o| o.id == old).unwrap().moved_to, Some(new.id));
-        }
-        (old, new.moved_from.map(|x| x.0), m.objs.iter().filter(|o| o.state != "gone").count())
+        let linked = m.objs.iter().find(|o| o.moved_from.is_some()).map(|o| o.id);
+        (old, linked, m.objs.iter().filter(|o| !o.off_desk()).count())
     }
 
     #[test]
     fn moved_object_links_to_its_new_place() {
-        // 사라진 머그 → 그 뒤 전에 맨바닥으로 본 자리에 처음 나타난 같은 색 · 크기 물체는 옮겨진 것으로 이음
-        let (old, from, live) = moved_to([0.15, 0.12, 0.05]);
-        assert_eq!(from, Some(old));
+        // 사라진 머그 → 그 뒤 전에 맨바닥으로 본 자리에 처음 나타난 같은 색 · 크기 물체는 옮겨진 것: 새 자리 물체가 옛 id 를 받음
+        let (old, linked, live) = moved_to([0.15, 0.12, 0.05]);
+        assert_eq!(linked, Some(old));
         assert_eq!(live, 1, "살아 있는 머그는 하나");
         // 한 번도 비어 있는 걸 못 본 자리(화면 밖)에 나타난 닮은 물체는 원래 거기 있던 다른 물체일 수 있음 → 잇지 않음
-        let (_, from, _) = moved_to([0.1, 0.45, 0.05]);
-        assert_eq!(from, None);
+        let (_, linked, _) = moved_to([0.1, 0.45, 0.05]);
+        assert_eq!(linked, None);
     }
 
 }

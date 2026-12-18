@@ -1336,7 +1336,8 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut view = ViewWorker::new(a.out.clone(), viewer_live(a), io.waker()); // 방 · 엣지 · view.json(방 번호를 실행 내내 잇는다)
     let mut traj: Vec<(f64, [f64; 3])> = vec![];
     let mut hist_h: Vec<f64> = vec![];
-    let mut people: (f64, Vec<bool>) = (f64::NEG_INFINITY, vec![]); // 마지막으로 분할을 돌린 장면 시각과 사람 화소(점 지도에서 뺌)
+    let mut intr_last: (f64, Vec<bool>) = (f64::NEG_INFINITY, vec![]); // 마지막으로 분할을 돌린 장면 시각과 침입체 화소(분할을 건너뛴 장면의 점 지도에서 뺌)
+    let mut events = Events::default(); // 물체 사건 기록(events.jsonl)
     let mut z0: Option<f64> = a.floor_z;
     let mut h_hold: Option<f64> = None; // 바닥 높이 원점을 다시 정하는 동안 쓰는 카메라 높이(수평 맞춤 직전 값)
     let mut z0_wait: usize = 0; // 바닥 높이 원점을 기다린 장면 수
@@ -1529,7 +1530,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             if held && no_map {
                 return; // 위치만 장면은 맡아 두지도 않음
             }
-            let person = people_px(&mut people, t, &dets, w, h);
             if held {
                 // 맡아 둘 장면: 믿는 지도와 이어지지 않은 새 지도의 위치라 지금 지도에는 넣지 않고 보관만 한다.
                 // 기준 노드가 믿는 노드로 바뀌면(루프 클로저로 이어짐) 다시 쌓기가 고친 위치로 넣는다
@@ -1537,7 +1537,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 if leveled && kfs.holds(anchor) {
                     let keep = kfs.push_lazy(t, anchor, raw.0, raw.1, cam_height(&hist_h), w, h, dets, true);
                     match (pw.as_mut(), keep) {
-                        (Some(pw), Some(kf)) => pw.hold(drop_people(std::mem::take(&mut *depth), person), std::mem::take(&mut *rgb), w, h, kf), // 이 장면은 여기서 끝: 복사 없이 넘김(압축은 점 작업 스레드)
+                        (Some(pw), Some(kf)) => pw.hold(std::mem::take(&mut *depth), std::mem::take(&mut *rgb), w, h, kf), // 이 장면은 여기서 끝: 복사 없이 넘김(압축은 점 작업 스레드)
                         (None, Some(kf)) => { kf.fill(&rgb, &depth); let _ = kf.pts.set(None); }
                         _ => {}
                     }
@@ -1748,7 +1748,9 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             let tilt_wait = !big_tilt.is_empty() && t - big_t < 1.0;
             let map_ok = leveled && !no_map && !looking_up && !tilt_wait;
             hold_frame(&mut carry, grasp.as_ref(), &r, &pwc, floor_z, &mut mem, pw.as_mut(), &mut *depth, seq.k, w);
-            let (c3, c4) = map_frame(a, seq.k, t, &r, &pwc, floor_z, &depth, &rgb, w, h, &dets, map_ok, &mut grid, &mut mem, &mut traj, &mut map_traj);
+            let had_dets = dets.is_some();
+            let (c3, c4, cover) = map_frame(a, seq.k, t, &r, &pwc, floor_z, &depth, &rgb, w, h, &dets, map_ok, &mut grid, &mut mem, &mut traj, &mut map_traj);
+            let person = hold_intruders(&mut intr_last, t, had_dets, cover);
             clock.part[P::Vo as usize] += (c2 - c_vo).as_secs_f64();
             clock.part[P::Map as usize] += (c3 - c2).as_secs_f64();
             clock.part[P::Obj as usize] += (c4 - c3).as_secs_f64();
@@ -1764,7 +1766,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             if let (Some(p), true) = (pw.as_mut(), map_ok) {
                 // 깊이·사진은 이 뒤 본 스레드가 쓰지 않으므로 복사 없이 넘김
                 let rgb_pts = std::mem::take(&mut *rgb);
-                p.frame(r, pwc, drop_people(std::mem::take(&mut *depth), person), rgb_pts, w, h, keep, behind);
+                p.frame(r, pwc, drop_px(std::mem::take(&mut *depth), person), rgb_pts, w, h, keep, behind);
             } else if let Some(kf) = keep {
                 kf.fill(&rgb, &depth);
             }
@@ -1835,6 +1837,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 }
                 clock.add(P::Prune, c_p);
             }
+            events.step(&mem, t, &a.out);
             let c5 = Instant::now();
             clock.vo += (c2 - c_vo).as_secs_f64();
             clock.map += (c3 - c2).as_secs_f64();
@@ -1860,7 +1863,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             if nkf % 25 == 0 {
                 let n = clock.n as f64;
                 println!("kf {nkf} objects {} ({} gone) | ms/kf wait {:.0} seg {:.0} vo {:.0} map {:.0} obj {:.0} write {:.0} | {:.1} kf/s | pos ({:.2},{:.2},{:.2})",
-                         mem.objs.len(), mem.objs.iter().filter(|o| o.state == "gone").count(),
+                         mem.objs.len(), mem.objs.iter().filter(|o| o.off_desk()).count(),
                          clock.load / n * 1e3, clock.seg / n * 1e3, clock.vo / n * 1e3, clock.map / n * 1e3, clock.obj / n * 1e3, clock.write / n * 1e3,
                          n / t0.elapsed().as_secs_f64(), p[0], p[1], p[2]);
                 // 메모리: 프로세스 RSS · 메모리 기억 폴더(파일 수 · MB) · 보관 장면(MB)
@@ -1956,7 +1959,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
         maps::debug_pairs(&mem);
     }
     if std::env::var("ONDEVICE_NAME_DEBUG").is_ok() {
-        for o in mem.objs.iter().filter(|o| o.state != "gone") {
+        for o in mem.objs.iter().filter(|o| !o.off_desk()) {
             embed::debug_name(o.id);
         }
     }
@@ -1976,7 +1979,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             *by.entry(n).or_default() += 1;
         }
     }
-    let mut summary = json!({"keyframes": nkf, "objects": mem.objs.len(), "gone": mem.objs.iter().filter(|o| o.state == "gone").count(),
+    let mut summary = json!({"keyframes": nkf, "objects": mem.objs.len(), "gone": mem.objs.iter().filter(|o| o.off_desk()).count(),
         "scene_points": n_pts, "scene_mb": scene_mb, "pts_dropped": pts_dropped.0, "pts_near_skipped": pts_dropped.1, "ms_per_kf": {"load": clock.load / n * 1e3, "seg": clock.seg / n * 1e3, "vo": clock.vo / n * 1e3, "map": clock.map / n * 1e3,
         "obj": clock.obj / n * 1e3, "write": clock.write / n * 1e3}, "kf_per_s": n / t0.elapsed().as_secs_f64(), "by_name": by, "merged": mem.merged});
     if !clock.frame.is_empty() {
@@ -2198,7 +2201,7 @@ fn grab(mem: &mut Memory, c: &V3) -> Option<(u32, Vec<u32>)> {
     let mut near: Vec<(f64, u32, u32)> = mem
         .objs
         .iter()
-        .filter(|o| o.state != "gone" && o.carry.is_none() && o.n_obs > 2)
+        .filter(|o| !o.off_desk() && o.carry.is_none() && o.n_obs > 2)
         .map(|o| {
             let d: f64 = (0..3).map(|k| ((c[k] - o.pos[k]).abs() - o.extent[k] / 2.0).max(0.0).powi(2)).sum::<f64>().sqrt();
             (d, o.id, o.n_obs)
@@ -2263,7 +2266,7 @@ fn hold_frame(carry: &mut Option<Carry>, grasp: Option<&slam::stream::Grasp>, r:
             mem.carry_to(c.id, c.now);
             // 쥔 뒤 자리가 빈 후보 = 집게와 함께 들린 같은 물건의 나머지: 옛 자리 점을 떼고 쥔 물체에 합침
             c.parts.retain(|&p| mem.objs.iter().any(|o| o.id == p));
-            let gone: Vec<u32> = c.parts.iter().copied().filter(|&p| mem.objs.iter().any(|o| o.id == p && o.state == "gone")).collect();
+            let gone: Vec<u32> = c.parts.iter().copied().filter(|&p| mem.objs.iter().any(|o| o.id == p && o.off_desk())).collect();
             for p in gone {
                 if let Some(o) = mem.objs.iter().find(|o| o.id == p) {
                     cut_box(pw.as_deref_mut(), o, floor_z);
@@ -2432,7 +2435,7 @@ fn rebuild_maps(a: &Args, k: [f64; 4], snap: &Snap, next_id: u32, moved: (f64, f
         }
         let (kd, kr, kdets) = dec.pop_front().unwrap();
         t_dec += cd.elapsed().as_secs_f64();
-        let (c3, c4) = map_frame(a, k, kf.t, r, pwc, pwc[2] - kf.h_cam, &kd, &kr, kf.w, kf.h, &kdets, true, &mut grid, &mut mem, &mut traj, &mut map_traj);
+        let (c3, c4, _) = map_frame(a, k, kf.t, r, pwc, pwc[2] - kf.h_cam, &kd, &kr, kf.w, kf.h, &kdets, true, &mut grid, &mut mem, &mut traj, &mut map_traj);
         t_map += (c3 - cd).as_secs_f64();
         t_obj += (c4 - c3).as_secs_f64();
         if (i + 1) % 15 == 0 {
@@ -2688,30 +2691,158 @@ fn give_back(rgb: Vec<u8>, depth: Depth) {
     }
 }
 
-/// 사람 화소 둘레(화소): 분할 가장자리 밖 손 · 팔 테두리까지 지움
-const PERSON_PAD: usize = 8;
-/// 분할을 건너뛴 장면은 이 시간(초) 안에 돌린 장면의 사람 화소를 씀
-const PERSON_HOLD_S: f64 = 0.3;
+/// 물체 사건 기록(기억 폴더 events.jsonl, 한 줄 = {t, id, ev, pos[, from]}): 보이는 물체(SHOW_OBS 번 넘게 봄 · 책상 위에 없음)가
+/// 생김(new) · 상태 바뀜(seen · carried · gone · held) · 옮겨짐 잇기(moved, from = 옛 자리) · 3 cm 넘게 자리 바뀜(pos) · 지워짐(forget).
+/// t 는 장면 시각(재생은 기록 시각): 옮긴 물체를 몇 초 만에 따라갔는지 잰다(`pam-arm scan` 판정표)
+#[derive(Default)]
+struct Events {
+    prev: HashMap<u32, (&'static str, Option<V3>, V3)>,
+    buf: Vec<u8>,
+}
 
-/// 이 장면의 사람(COCO person) 화소 + 둘레 PERSON_PAD: 분할을 돌린 장면이면 새로 만들어 last 에 두고, 아니면 PERSON_HOLD_S 안의 last. 없으면 None
-fn people_px<'a>(last: &'a mut (f64, Vec<bool>), t: f64, dets: &Option<Vec<seg::Det>>, w: usize, h: usize) -> Option<&'a [bool]> {
-    if let Some(ds) = dets {
-        let mut m = vec![false; w * h];
-        let mut any = false;
-        for d in ds.iter().filter(|d| seg::det_name(d.cls) == "person") {
-            let [x1, y1, x2, _] = d.box_.map(|v| v.max(0) as usize);
-            let bw = x2.saturating_sub(x1);
-            for (j, _) in d.mask.iter().enumerate().filter(|(_, b)| **b) {
-                let (x, y) = (x1 + j % bw, y1 + j / bw);
-                if x < w && y < h {
-                    m[y * w + x] = true;
-                    any = true;
+impl Events {
+    fn step(&mut self, mem: &Memory, t: f64, dir: &Path) {
+        let mut cur = HashMap::with_capacity(self.prev.len());
+        let mut lines = vec![];
+        let r3 = |p: &V3| p.map(|x| (x * 1000.0).round() / 1000.0);
+        for o in mem.objs.iter().filter(|o| o.n_obs >= SHOW_OBS || o.off_desk()) {
+            match self.prev.get(&o.id) {
+                None => lines.push(json!({"t": t, "id": o.id, "ev": "new", "state": o.state, "pos": r3(&o.pos)})),
+                Some(p) => {
+                    if p.0 != o.state {
+                        lines.push(json!({"t": t, "id": o.id, "ev": o.state, "pos": r3(&o.pos)}));
+                    }
+                    if p.1 != o.moved_from {
+                        lines.push(json!({"t": t, "id": o.id, "ev": "moved", "pos": r3(&o.pos), "from": o.moved_from.map(|f| r3(&f))}));
+                    } else if norm(&sub(&p.2, &o.pos)) > 0.03 {
+                        lines.push(json!({"t": t, "id": o.id, "ev": "pos", "pos": r3(&o.pos)}));
+                    }
+                }
+            }
+            let at = match self.prev.get(&o.id) {
+                Some(p) if norm(&sub(&p.2, &o.pos)) <= 0.03 && p.1 == o.moved_from => p.2,
+                _ => o.pos,
+            };
+            cur.insert(o.id, (o.state, o.moved_from, at));
+        }
+        let mut gone: Vec<u32> = self.prev.keys().filter(|id| !cur.contains_key(id)).copied().collect();
+        gone.sort_unstable();
+        lines.extend(gone.into_iter().map(|id| json!({"t": t, "id": id, "ev": "forget"})));
+        self.prev = cur;
+        if lines.is_empty() {
+            return;
+        }
+        for l in lines {
+            self.buf.extend(serde_json::to_vec(&l).unwrap());
+            self.buf.push(b'\n');
+        }
+        out::write_direct(&dir.join("events.jsonl"), self.buf.clone());
+    }
+}
+
+/// 침입체(손 · 팔 · 손에 쥔 것) 화소 둘레(화소): 가장자리 밖 손 · 팔 테두리까지 지움
+const INTR_PAD: usize = 8;
+/// 분할을 건너뛴 장면은 이 시간(초) 안에 돌린 장면의 침입체 화소를 씀(점 지도)
+const INTR_HOLD_S: f64 = 0.3;
+/// 새로 들어온 화소: 배경 깊이보다 INTR_NEW(m) 넘게 앞이고 책상 위 INTR_DZ(m)보다 높음
+const INTR_NEW: f32 = 0.03;
+const INTR_DZ: f64 = 0.03;
+/// 침입체로 보는 가장 작은 덩어리(화소)
+const INTR_MIN_PX: usize = 300;
+/// 배경 깊이를 이어 쓰는 카메라 움직임 한계(m, 회전 행렬 성분): 넘으면 그 장면 깊이로 배경을 새로 잡음(그 장면엔 침입체 없음)
+const BG_MOVE_M: f64 = 0.005;
+const BG_TURN: f64 = 0.01;
+
+/// 가만히 선 카메라의 배경 깊이(카메라 자리 · 자세 · 화소마다 m). 침입체 화소는 배경으로 들이지 않는다
+#[derive(Clone)]
+pub struct Bg {
+    p: V3,
+    r: M3,
+    d: Vec<f32>,
+}
+
+/// 이 장면의 침입체(손 · 팔 · 손에 쥔 것): 검출마다 침입체인가, 침입체 화소(둘레 INTR_PAD 포함, 없으면 None).
+/// 카메라가 가만히 있는 동안 배경 깊이보다 앞에 새로 나타나 책상 위에 뜬 화소 가운데 화면 가장자리와 이어진 덩어리(화면 밖에서 들어온 손 · 팔과
+/// 그것이 든 것). 분할 마스크가 없어도 깊이만으로 잡는다. 그 덩어리 둘레에 닿은 분할 마스크(쥔 것 · 쥐려는 것)도 침입체: 물체로 넣지 않고,
+/// 그 화소 깊이는 물체 · 점 지도에서 뺀다. 배경은 침입체 밖 화소를 이 장면 깊이로 고치고, 카메라가 움직이면 새로 잡는다
+#[allow(clippy::too_many_arguments)]
+fn intruders(dets: &[seg::Det], depth: &Depth, k: [f64; 4], r: &M3, pwc: &V3, floor_z: f64, w: usize, h: usize, min_depth: f64, bg: &mut Option<Bg>) -> (Vec<bool>, Option<Vec<bool>>) {
+    let [fx, fy, cx, cy] = k;
+    let still = bg.as_ref().is_some_and(|b| {
+        b.d.len() == w * h && norm(&sub(&b.p, pwc)) <= BG_MOVE_M && (0..3).all(|i| (0..3).all(|j| (b.r[i][j] - r[i][j]).abs() <= BG_TURN))
+    });
+    let mut intr = vec![false; dets.len()];
+    let mut mask = None;
+    if still {
+        let bd = &bg.as_ref().unwrap().d;
+        // 새로 들어와 뜬 화소
+        let novel: Vec<bool> = (0..w * h)
+            .map(|o| {
+                let z = depth.at(o);
+                if (z as f64) <= min_depth || bd[o] <= 0.0 || z >= bd[o] - INTR_NEW {
+                    return false;
+                }
+                let (x, y) = ((o % w) as f64, (o / w) as f64);
+                let zw = r[2][0] * (x - cx) / fx * z as f64 + r[2][1] * (y - cy) / fy * z as f64 + r[2][2] * z as f64 + pwc[2];
+                zw > floor_z + INTR_DZ
+            })
+            .collect();
+        // 화면 가장자리에서 이어진 덩어리(4 이웃)
+        let mut comp = vec![false; w * h];
+        let mut stack: Vec<usize> = (0..w).flat_map(|x| [x, (h - 1) * w + x]).chain((0..h).flat_map(|y| [y * w, y * w + w - 1])).filter(|&o| novel[o]).collect();
+        let mut n = 0;
+        while let Some(o) = stack.pop() {
+            if comp[o] {
+                continue;
+            }
+            comp[o] = true;
+            n += 1;
+            let (x, y) = (o % w, o / w);
+            for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+                if nx < w && ny < h && novel[ny * w + nx] && !comp[ny * w + nx] {
+                    stack.push(ny * w + nx);
                 }
             }
         }
-        *last = (t, if any { dilate(&m, w, h, PERSON_PAD) } else { vec![] });
+        if n >= INTR_MIN_PX {
+            // 덩어리 둘레에 닿은 분할 마스크도 침입체
+            let near = dilate(&comp, w, h, INTR_PAD);
+            for (i, d) in dets.iter().enumerate() {
+                let [x1, y1, x2, _] = d.box_.map(|v| v.max(0) as usize);
+                let bw = x2.saturating_sub(x1).max(1);
+                intr[i] = d.mask.iter().enumerate().any(|(j, b)| *b && { let (x, y) = (x1 + j % bw, y1 + j / bw); x < w && y < h && near[y * w + x] });
+                if intr[i] {
+                    for (j, _) in d.mask.iter().enumerate().filter(|(_, b)| **b) {
+                        let (x, y) = (x1 + j % bw, y1 + j / bw);
+                        if x < w && y < h {
+                            comp[y * w + x] = true;
+                        }
+                    }
+                }
+            }
+            mask = Some(dilate(&comp, w, h, INTR_PAD));
+        }
     }
-    (t - last.0 <= PERSON_HOLD_S && !last.1.is_empty()).then_some(&last.1[..])
+    // 배경: 가만히 있으면 침입체 밖 화소를 이 장면 깊이로, 움직였으면 새로
+    match (still, bg.as_mut()) {
+        (true, Some(b)) => {
+            for (o, v) in b.d.iter_mut().enumerate() {
+                if mask.as_ref().is_none_or(|m: &Vec<bool>| !m[o]) {
+                    *v = depth.at(o);
+                }
+            }
+        }
+        _ => *bg = Some(Bg { p: *pwc, r: *r, d: (0..w * h).map(|o| depth.at(o)).collect() }),
+    }
+    (intr, mask)
+}
+
+/// 침입체 화소: 분할을 돌린 장면이면 새 화소를 last 에 두고, 아니면 INTR_HOLD_S 안의 last. 없으면 None
+fn hold_intruders(last: &mut (f64, Vec<bool>), t: f64, dets: bool, now: Option<Vec<bool>>) -> Option<&[bool]> {
+    if dets {
+        *last = (t, now.unwrap_or_default());
+    }
+    (t - last.0 <= INTR_HOLD_S && !last.1.is_empty()).then_some(&last.1[..])
 }
 
 /// 참 화소를 가로 · 세로로 r 만큼 넓힘(정사각형 둘레)
@@ -2753,14 +2884,22 @@ fn dilate(m: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
     b
 }
 
-/// 사람 화소의 깊이를 0 으로(점 지도 · 보관 장면 점 격자에 들지 않게)
-fn drop_people(mut depth: Depth, person: Option<&[bool]>) -> Depth {
-    let Some(m) = person else { return depth };
+/// 침입체 화소의 깊이를 0 으로(물체 · 점 지도 · 보관 장면 점 격자에 들지 않게)
+fn drop_px(mut depth: Depth, mask: Option<&[bool]>) -> Depth {
+    let Some(m) = mask else { return depth };
     match &mut depth {
         Depth::M(v) => v.iter_mut().zip(m).filter(|(_, p)| **p).for_each(|(d, _)| *d = 0.0),
         Depth::Raw { d, .. } => std::sync::Arc::make_mut(d).iter_mut().zip(m).filter(|(_, p)| **p).for_each(|(d, _)| *d = 0),
     }
     depth
+}
+
+/// 깊이 사본(원래 값은 나눠 쥐고 고칠 때 복사)
+fn depth_copy(depth: &Depth) -> Depth {
+    match depth {
+        Depth::M(v) => Depth::M(v.clone()),
+        Depth::Raw { d, per_m } => Depth::Raw { d: d.clone(), per_m: *per_m },
+    }
 }
 
 /// 점 줄의 상태: 점 지도와 그 시간 계측
@@ -2932,9 +3071,22 @@ fn fresh_outputs(run_id: &mut u64, vox: f64, pw: Option<&PtsWorker>) -> serde_js
 #[allow(clippy::too_many_arguments)]
 fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, depth: &Depth, rgb: &[u8], w: usize, h: usize, dets: &Option<Vec<seg::Det>>,
              map_ok: bool, grid: &mut Grid, mem: &mut Memory,
-             traj: &mut Vec<(f64, [f64; 3])>, map_traj: &mut Vec<(f64, V3, M3)>) -> (Instant, Instant) {
+             traj: &mut Vec<(f64, [f64; 3])>, map_traj: &mut Vec<(f64, V3, M3)>) -> (Instant, Instant, Option<Vec<bool>>) {
     let (r, pwc) = (*r_, *pwc_);
     let [fx, fy, cx, cy] = k;
+    // 침입체(손 · 팔 · 손에 든 것): 그 화소 깊이를 지운 사본으로 격자 · 물체 · 빈 자리 판정을 한다(침입체 검출은 물체로 넣지 않음)
+    let (intr, cover) = match dets {
+        Some(ds) if map_ok => intruders(ds, depth, k, &r, &pwc, floor_z, w, h, a.min_depth, &mut mem.intr_bg),
+        _ => (vec![], None),
+    };
+    let dropped;
+    let depth = match &cover {
+        Some(m) => {
+            dropped = drop_px(depth_copy(depth), Some(m));
+            &dropped
+        }
+        None => depth,
+    };
     let back = |u: usize, v: usize| -> Option<V3> {
         let z = depth.at(v * w + u) as f64;
         (z > a.min_depth && z < MAX_DEPTH_M).then(|| [(u as f64 - cx) / fx * z, (v as f64 - cy) / fy * z, z])
@@ -2979,7 +3131,7 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
     let mut eb = EB.with(|c| c.take());
     // 깊이 > --min-depth 판정(점 지도와 같은 문턱: 손목 카메라는 물체 윗면이 0.1 m 안팎): 원래 값이면 문턱 값 하나와 비교(나눗셈 없이 같은 판정)
     let raw_th = depth.raw().zip(depth.raw_above(a.min_depth));
-    for d in dets.iter().flatten().filter(|d| map_ok && seg::indoor(d.cls)) {
+    for (_, d) in dets.iter().flatten().enumerate().filter(|(i, d)| map_ok && seg::indoor(d.cls) && !intr.get(*i).copied().unwrap_or(false)) {
         let c_obj = Instant::now();
         let name = seg::det_name(d.cls);
         let [x1, y1, x2, y2] = d.box_.map(|v| v as usize);
@@ -3098,14 +3250,14 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
     EB.with(|c| c.set(eb));
     OS.with(|c| c.set((valid, pix, zs, pts)));
     if dets.is_some() && map_ok {
-        mem.check_missing(&seen, k, &r, &pwc, &depth, w, h, floor_z);
+        mem.check_missing(&seen, k, &r, &pwc, depth, w, h, floor_z, cover.as_deref(), t);
     }
     let c4 = Instant::now();
     // 지나온 길: 5 cm 이상 움직였을 때만 점 하나(가만히 있어도 장면마다 쌓이면 view.json 이 커져 원격 뷰어가 느려짐)
     if traj.last().is_none_or(|(_, q)| (q[0] - pwc[0]).hypot(q[1] - pwc[1]) >= 0.05) {
         traj.push((t, [pwc[0], pwc[1], floor_z]));
     }
-    (c3, c4)
+    (c3, c4, cover)
 }
 #[allow(clippy::too_many_arguments)]
 /// 지금 기억에 없는 물체의 파일(objects/O<id>_*)을 지운다: 다시 쌓기·병합으로 사라진 id 의 점·사진이 쌓여
@@ -3320,7 +3472,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         }
         // 몇 번 안 본 물체는 기억에만 두고 화면에는 SHOW_OBS 번째로 볼 때부터(한 번 스친 잘못된 검출 · 마스크가 갈려 잠깐 생긴 조각이 이름표로 뜨지 않게:
         // DA3 재생 9 개에서 남는 물체 가운데 관측 3–4 번짜리가 넷, 짝지은 진짜 물체는 모두 14 번 넘게 봄). 사라진 물체는 그대로
-        if o.n_obs < SHOW_OBS && o.state != "gone" {
+        if o.n_obs < SHOW_OBS && !o.off_desk() {
             continue;
         }
         // 이름 없는 분할 모델이 자른 벽 · 바닥 · 천장 면: 구조물 판정 표가 구조물로 본 물체(뷰어가 따로 끄고 켬)
@@ -3331,12 +3483,9 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         if let Some((_, p)) = &look {
             e["name_p"] = json!((*p as f64 * 100.0).round() / 100.0);
         }
-        // 옮겨짐: 새 물체는 옛 id · 옛 자리를, 사라진 옛 물체는 새 id 를
-        if let Some((id, p)) = o.moved_from {
-            e["moved_from"] = json!({"id": id, "pos": p});
-        }
-        if let Some(id) = o.moved_to {
-            e["moved_to"] = json!(id);
+        // 옮겨짐: 들고 간 · 사라진 물체가 다른 자리에 다시 보여 같은 id 로 이어진 물체의 옛 자리
+        if let Some(p) = o.moved_from {
+            e["moved_from"] = json!({"pos": p});
         }
         // 쥔 물체: 이 점 파일 · 자리를 쓴 때의 물체 틀 자세(뷰어가 pose.json 의 지금 자세와 견줘 옮겨 그림)
         if let Some((r, p)) = o.carry {
@@ -3348,7 +3497,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         }
         // 메시: 완성 점 + 믿을 만한 관측 점으로 짠 닫힌 면(관측 색, 못 본 쪽은 옅은 색). 뷰어 기본 그림 · 계획기 물체 모양
         // 면을 짜는 동안(모양 완성이 켜져 있음) 아직 첫 면이 없는 물체: 뷰어는 첫 면이 나올 때까지 그리지 않는다(구겨진 조각 · 점 대신)
-        if shape::on() && o.carry.is_none() && o.state != "gone" && o.mesh_hist.lock().unwrap().last.is_none() {
+        if shape::on() && o.carry.is_none() && !o.off_desk() && o.mesh_hist.lock().unwrap().last.is_none() {
             e["pending"] = json!(true);
         }
         if o.mesh_ver > 0 {
@@ -3364,7 +3513,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
     }
     embed::submit(dir, to_embed);
     // 방 · 엣지 · map.pgm · view.json 짜기는 뷰 스레드가(본 스레드는 물체 JSON 과 격자 그림만 넘김)
-    let ol: Vec<_> = mem.objs.iter().map(|o| (o.id, o.pos, o.extent, o.state == "gone", shown_name(o).map_or_else(|| o.name.clone(), |l| l.0))).filter(|o| embed::structure(o.0) != Some("ceiling")).collect();
+    let ol: Vec<_> = mem.objs.iter().map(|o| (o.id, o.pos, o.extent, o.off_desk(), shown_name(o).map_or_else(|| o.name.clone(), |l| l.0))).filter(|o| embed::structure(o.0) != Some("ceiling")).collect();
     let traj = view.traj_update(traj);
     let wall = if view.live { wall_ms() } else { 0.0 };
     view.send(ViewJob { gi, res: grid.res, objs, ol, traj, stamp, pose, cam: cam.clone(), scene: scene.clone(), wall });
@@ -3602,14 +3751,12 @@ fn facing(d: &[f32], w: usize, h: usize, ax: &[f64], ay: &[f64], u: usize, v: us
     if u < 2 || v < 2 || u + 2 >= w || v + 2 >= h {
         return false;
     }
-    let b = |x: usize, y: usize| {
+    // 면 규칙은 slam::stream::facing 한 곳(pam-arm quality 진짜 표면과 같은 규칙)
+    slam::stream::facing(*pc, |du, dv| {
+        let (x, y) = ((u as i32 + du) as usize, (v as i32 + dv) as usize);
         let z = d[y * w + x] as f64;
         [ax[x] * z, ay[y] * z, z]
-    };
-    let (du, dv) = (sub(&b(u + 2, v), &b(u - 2, v)), sub(&b(u, v + 2), &b(u, v - 2)));
-    let n = cross(&du, &dv);
-    let nn = norm(&n) * norm(pc);
-    nn > 0.0 && dot(&n, pc).abs() / nn >= 0.3
+    })
 }
 
 /// 점 주변 5×5 깊이가 8 % 넘게 들쭉날쭉하면 경계(안쪽 판: 2 ≤ u < w−2, 2 ≤ v < h−2)(2 ≤ u < w−2, 2 ≤ v < h−2): 줄마다 5 칸 조각을 한 번에(같은 최솟값·최댓값)
@@ -3866,27 +4013,72 @@ mod erode_tests {
 }
 
 #[cfg(test)]
-mod people_tests {
+mod intruder_tests {
     use super::*;
 
+    /// 40×30 영상, 0.3 m 위에서 똑바로 내려다봄(책상 z = 0). 깊이 0.2 m = 책상 위 0.1 m(떠 있음), 0.29 m = 1 cm(책상에 놓임)
+    fn frame(boxes: &[([i32; 4], f32)]) -> (Vec<seg::Det>, Depth) {
+        let (w, h) = (40usize, 30usize);
+        let mut d = vec![0.3f32; w * h];
+        let dets = boxes
+            .iter()
+            .map(|&(b, z)| {
+                for y in b[1]..b[3] {
+                    for x in b[0]..b[2] {
+                        d[y as usize * w + x as usize] = z;
+                    }
+                }
+                seg::Det { cls: 0, score: 0.9, box_: b, mask: vec![true; ((b[2] - b[0]) * (b[3] - b[1])) as usize] }
+            })
+            .collect();
+        (dets, Depth::M(d))
+    }
+    const K: [f64; 4] = [30.0, 30.0, 20.0, 15.0];
+    const DOWN: M3 = [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]];
+    const CAM: V3 = [0.0, 0.0, 0.3];
+    /// 왼쪽 가장자리에서 들어온 손 · 팔(책상 위 0.1 m, 400 화소)
+    const HAND: ([i32; 4], f32) = ([0, 5, 20, 25], 0.2);
+    fn run(boxes: &[([i32; 4], f32)], cam: &V3, bg: &mut Option<Bg>) -> (Vec<bool>, Option<Vec<bool>>) {
+        let (dets, depth) = frame(boxes);
+        intruders(&dets, &depth, K, &DOWN, cam, 0.0, 40, 30, 0.1, bg)
+    }
+
     #[test]
-    fn person_pixels_and_border_dropped() {
-        // 30×20 영상, 사람 화소 = 열 10..13 · 줄 8..11: 둘레 PERSON_PAD(8) 화소까지 깊이가 0 이고 그 밖은 그대로.
-        // 분할을 건너뛴 다음 장면은 0.3 초 안이면 같은 화소, 넘으면 없음
-        seg::COCO_MODEL.store(true, std::sync::atomic::Ordering::Relaxed);
-        let (w, h) = (30, 20);
-        let det = seg::Det { cls: 0, score: 0.9, box_: [10, 8, 13, 11], mask: vec![true; 9] };
+    fn hand_entering_a_still_view_and_what_it_holds_are_intruders() {
+        // 책상만 보던 가만한 카메라에 손: 왼쪽 가장자리에서 들어와 떠 있음 · 나: 손 둘레에 닿고 떠 있음(쥔 것) · 다: 손 둘레에 닿고 책상에 놓임(쥐려는 것) · 라: 떠 있지만 손과 떨어짐
+        let mut bg = None;
+        assert_eq!(run(&[], &CAM, &mut bg).0, Vec::<bool>::new());
+        let (intr, m) = run(&[HAND, ([21, 10, 26, 16], 0.2), ([21, 20, 27, 26], 0.29), ([30, 10, 36, 16], 0.2)], &CAM, &mut bg);
+        assert_eq!(intr, vec![true, true, true, false]);
+        let m = m.unwrap();
+        // 둘레 INTR_PAD 화소까지, 깊이는 지움
+        assert!(m[11 * 40] && m[11 * 40 + 25 + INTR_PAD] && !m[11 * 40 + 25 + INTR_PAD + 2]);
+        let (_, depth) = frame(&[HAND]);
+        let Depth::M(v) = drop_px(depth_copy(&depth), Some(&m)) else { panic!() };
+        assert!(v.iter().zip(&m).all(|(&z, &p)| !p || z == 0.0));
+        // 손이 그대로 머물러도 침입체(침입체 화소는 배경으로 들이지 않음)
+        assert_eq!(run(&[HAND], &CAM, &mut bg).0, vec![true]);
+    }
+
+    #[test]
+    fn objects_already_there_or_a_moving_camera_give_no_intruder() {
+        // 처음부터 가장자리에 걸쳐 있던 떠 있는 물체(키 큰 물체): 배경과 깊이가 같음
+        let mut bg = None;
+        run(&[HAND], &CAM, &mut bg);
+        assert_eq!(run(&[HAND], &CAM, &mut bg).0, vec![false]);
+        // 카메라가 움직인 장면: 배경을 새로 잡고 침입체 없음(훑는 동안 화면 가장자리에 처음 들어오는 물체)
+        let mut bg = None;
+        run(&[], &CAM, &mut bg);
+        assert_eq!(run(&[HAND], &[0.02, 0.0, 0.3], &mut bg).0, vec![false]);
+    }
+
+    #[test]
+    fn intruder_pixels_held_briefly_for_frames_without_segmentation() {
         let mut last = (f64::NEG_INFINITY, vec![]);
-        assert!(people_px(&mut last, 1.0, &Some(vec![det]), w, h).is_some());
-        let m = people_px(&mut last, 1.2, &None, w, h).unwrap().to_vec();
-        for y in 0..h {
-            for x in 0..w {
-                assert_eq!(m[y * w + x], (2..=20).contains(&x) && (0..=18).contains(&y), "{x},{y}");
-            }
-        }
-        let Depth::M(v) = drop_people(Depth::M(vec![1.0; w * h]), Some(&m)) else { panic!() };
-        assert!(v.iter().zip(&m).all(|(&z, &p)| if p { z == 0.0 } else { z == 1.0 }));
-        assert!(people_px(&mut last, 1.5, &None, w, h).is_none());
+        assert!(hold_intruders(&mut last, 1.0, true, Some(vec![true; 4])).is_some());
+        assert!(hold_intruders(&mut last, 1.2, false, None).is_some());
+        assert!(hold_intruders(&mut last, 1.5, false, None).is_none());
+        assert!(hold_intruders(&mut last, 1.6, true, None).is_none());
     }
 }
 

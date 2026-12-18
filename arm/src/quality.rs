@@ -128,7 +128,7 @@ pub fn map_points(mem: &Path, floor_z: f64) -> Result<Vec<V3>, String> {
         }
     }
     // 물체 점(배경 지도에서 빼 물체마다 따로 든 점, `objects/O<id>_points.ply` 지도 좌표 f32 xyz + u8 rgb)
-    for o in v["objects"].as_array().into_iter().flatten().filter(|o| o["state"].as_str() != Some("gone")) {
+    for o in v["objects"].as_array().into_iter().flatten().filter(|o| !matches!(o["state"].as_str(), Some("gone" | "carried"))) {
         let Some(rel) = o["points"]["path"].as_str() else { continue };
         let Ok(b) = std::fs::read(mem.join(rel)) else { continue };
         let Some(h) = b.windows(11).position(|w| w == b"end_header

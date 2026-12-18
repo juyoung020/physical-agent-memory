@@ -7,6 +7,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Added
 - The viewer arm follows the real or simulated arm at the servo rate (about 30 Hz real, 50 Hz in `drive --view`) through joint blocks between camera frames, and moves at an even speed.
+- An object a person takes away is marked `carried`; when it shows up elsewhere it keeps its id and records the old place (`moved_from`), and after 60 s unseen it becomes `gone`.
+- A person's hand or forearm reaching into a still wrist camera's view, and what it holds, is masked out of the object memory and the point map instead of becoming an object.
+- The memory writes `events.jsonl` (object appeared, state change, relinked, moved, forgotten, with time).
+- `pam-arm scan` scenes can hold the camera still (`path still x y`, `hold`, `--hold`), move objects (`move`) and show a person's hand that carries an object (`hand`, `carry`, `person`); `moved.json` reports seconds to clear the old place and relink at the new one, ghosts, hand objects and false removals (`arm/scenes/moved_*.txt`).
 - README opens with one continuous demo: from an empty memory the arm maps the desk, the objects register one by one, then it pours water from one mug into another and sets the mug down.
 - Water in `pam-arm drive`: a scene line `liquid <object> <particles>` fills a cup with small spheres that the physics moves along with the arm; `goal.pour_into` reports how much ended in the target and how much spilled.
 - `arm/scenes/pour.txt` and `arm/drive/pour_water.json`: pour from the filled mug into the other mug and set it down beside it.
@@ -123,6 +127,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `draft`, `goal.target` and `goal.pour_into` take memory objects (`"O3"`), judged on the matched sim object.
 - `grasps` lists 3 candidates by default, counts repeated contacts, and keeps the sim truth apart for memory objects; `reach` says why a point fails and the nearest height that works.
 - The `pam-arm drive` help states that it is meant for agents, down to small local models, that design motions from report numbers alone.
+- A still camera now removes an object that a hand covered and that then shows empty for three frames in a row; before, removal needed two camera positions 3 cm apart.
+- **호환 변경:** a moved object keeps its id; `view.json` `moved_from` is `{pos}` and `moved_to` is removed.
+- `pam-arm objects`, check, quality and the viewer treat `carried` like `gone` (off the desk); the viewer colours it purple and shows `moved from`.
 - Object shapes settle during a scan: a new completion replaces the remembered shape only when it fits the new points clearly better, and each object keeps its surface kind (box, revolution, cells) unless the evidence over several updates points to another, so a mug no longer jumps between a cylinder, a lumpy blob and a box.
 - `pam-arm drive --view` maps the scene with model depth, as `pam-arm view` does.
 - Sim objects collide as convex pieces of their mesh, so cup and bowl insides and handle holes stay open (rim pinches work in physics); pieces are computed once per mesh and kept in `data/hull/`.
@@ -186,6 +193,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **Breaking:** embeddings are PE-Core (1024-d) instead of SigLIP2 (768-d); stored memories need a rebuild.
 
 ### Removed
+- The COCO `person` depth mask, which never fired with the ObjectSAM segmenter.
 - Viewer: the reset and level buttons at the bottom right.
 - **Breaking:** ObjectSAM segmentation, the SigLIP2 viewer text encoder, Depth Anything V2 depth and the ONNX Runtime dependency; `--seg`, `--conf` and `pam depthcmp` are gone and `--ep` / `--threads` are ignored.
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.

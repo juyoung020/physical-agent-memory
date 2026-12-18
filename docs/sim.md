@@ -12,7 +12,17 @@ q <6 joints, rad>              start pose (sweep seed; default = the rest pose 0
 mesh <folder> x y yaw [scale]  object: bottom on the desk, centred at x y (m), turned about z (rad)
 desk x0 x1 y0 y1               desk rectangle (m, default -0.6 1.1 -1.0 1.0)
 path grid | ring | around      sweep (default grid)
+path still x y                 one pose looking down at the desk point x y from about 0.5 m (a still camera)
+hold <n>                       stay n frames at every pose of the path
+move <frame> <folder> x y yaw  from that frame on, the object stands at x y yaw (no hand)
+hand <frame> x y z             a waypoint of a person's hand (forearm and palm built in code, `sim::hand_mesh`): the palm tip
+                               moves straight between waypoints and is off screen before the first and after the last
+carry <folder> <pick> <place> x y yaw
+                               the hand holds the object under the palm from frame <pick> and sets it down at x y yaw at <place>
+person x y                     where the person stands (the forearm points there, default 0.9 0)
 ```
+
+Frames count from 0 in the first sweep; the stream time of frame k is k × 0.1 s.
 
 | Scene | Objects | Sweep |
 |---|---|---|
@@ -215,10 +225,34 @@ pam-arm scan arm/scenes/desk.txt --pass <mesh> [--pass-part 0.3:0.5] [--pass-lin
 - `--pass <mesh>`: during the first sweep, `<mesh>` (an asset folder name) is placed at the desk point the camera looks at, moving every few frames, over the `--pass-part` share of the sweep (default 0.3:0.5); after that it is gone.
 - `--pass-line x0,y0:x1,y1`: the passing object instead crosses the desk on a straight line from (x0, y0) to (x1, y1) at constant speed over the same share, every frame, turned `--pass-yaw` rad (default 0), whatever the camera looks at — like a hand or a toy rolling past.
 - `phases.json` in the stream folder records, per sweep, how many frames saw each object's place unoccluded, and the passing object's places (`movers`).
-- With `--then`, `<memory>/forget.json` judges every object of both scenes: kept objects must stay live; removed objects whose old place B saw in at least 3 frames must be `gone`; a moved object must be live at its new place and linked by `moved_from`.
+- With `--then`, `<memory>/forget.json` judges every object of both scenes: kept objects must stay live; removed objects whose old place B saw in at least 3 frames must be `gone`; a moved object must be live at its new place, with the old place in `moved_from`.
 - With `--pass`, `<memory>/ghosts.json` counts map points above the desk inside the passing object's places (away from real objects) and live memory objects there.
 
 Scenes for this are in `arm/scenes/forget/` (`desk_remove.txt`: the blue mug and the mouse removed; `desk_move.txt`: the car moved; `desk_cover.txt`: the toaster put over the mouse).
+
+### Objects a person moves (`moved_*.txt`, `--hold`)
+
+```
+pam-arm scan arm/scenes/moved_carry.txt --exit
+pam-arm scan arm/scenes/desk.txt --hold 5 --exit
+pam-arm moved arm/scenes/moved_carry.txt data/memory/moved_carry_gt data/sim/moved_carry/final.txt   # the table again from a finished memory
+```
+
+A scene with `move`, `hand` or `carry` lines (or a scan with `--hold n`, which holds every pose n frames) gets `<memory>/moved.json` from the memory's object events (`events.jsonl`, docs/architecture.md):
+
+- per moved object: `clear_s`, seconds after the script ends (the hand has left, or the teleport frame) until no live object is within 8 cm of the old place for good; `link_s`, seconds until the memory object that stood at the old place before the move (its id) is live within 8 cm of the new place for good; `ghosts`, live objects at the old place at the end that are not near a real object. `null` = never.
+- `hand_objects`: objects that appeared while the hand was on screen (plus 2 s) away from every real object (old and new places).
+- `false_removals`: objects that were not moved, were in the memory, had a `carried` or `gone` event within 8 cm and have no live object within 8 cm at the end (a fragment removed next to a kept object does not count).
+
+The check and the map quality use the scene as it stands at the end (`final.txt` in the stream folder).
+
+| Scene | What happens (still camera, 4 objects) |
+|---|---|
+| `moved_carry.txt` | the hand picks the white mug, carries it 14 cm and sets it down in view, then leaves |
+| `moved_away.txt` | the hand carries the white mug off screen |
+| `moved_pass.txt` | the hand crosses the view without touching anything |
+| `moved_hover.txt` | the hand covers the white mug for 5 s and leaves without it |
+| `moved_scan.txt` | `desk.txt` with a grid sweep; the white mug jumps to another place at frame 268, between the two grid rows that see it |
 
 ## Viewer in one command
 

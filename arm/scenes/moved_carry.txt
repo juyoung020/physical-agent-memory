@@ -1,0 +1,19 @@
+# 옮김 시험: 가만히 선 카메라 앞에서 사람 손이 흰·노랑 머그를 집어 (0.42, 0.08) 에 놓고 떠남(pam-arm scan 판정표 moved.json)
+assets ../../data/sim/gso
+q -0.0092 -1.790 1.674 1.140 0.0015 -0.164
+path still 0.50 0.08
+mesh Room_Essentials_Mug_White_Yellow        0.52  0.18 -1.2
+mesh Cole_Hardware_Mug_Classic_Blue          0.56 -0.08  0.4
+mesh Great_Dinos_Triceratops_Toy             0.38  0.24  2.0
+mesh 3M_Vinyl_Tape_Green_1_x_36_yd           0.66  0.00  0.0
+person 0.9 0.25
+hold 260
+hand 40 0.90 0.22 0.22
+hand 60 0.52 0.18 0.13
+hand 70 0.52 0.18 0.09
+hand 85 0.48 0.14 0.15
+hand 100 0.42 0.08 0.13
+hand 110 0.42 0.08 0.09
+hand 120 0.46 0.10 0.16
+hand 140 0.90 0.15 0.22
+carry Room_Essentials_Mug_White_Yellow 70 110 0.42 0.08 -1.2

@@ -17,7 +17,8 @@ struct MemObj {
     name: String,
     p: [f64; 2],
     live: bool,
-    moved_from: Option<u64>,
+    /// 옮겨짐 잇기로 이어진 옛 자리(x, y)
+    moved_from: Option<[f64; 2]>,
 }
 
 fn near(a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -38,8 +39,8 @@ pub fn run(scene_a: &Path, scene_b: &Path, mem: &Path, phases: &Value) -> Result
                 id: o["id"].as_u64()?,
                 name: o["name"].as_str().unwrap_or("").into(),
                 p: [p[0].as_f64()?, p[1].as_f64()?],
-                live: o["state"].as_str() != Some("gone"),
-                moved_from: o["moved_from"]["id"].as_u64(),
+                live: !matches!(o["state"].as_str(), Some("gone" | "carried")),
+                moved_from: o["moved_from"]["pos"].as_array().and_then(|p| Some([p.first()?.as_f64()?, p.get(1)?.as_f64()?])),
             })
         })
         .collect();
@@ -85,10 +86,10 @@ pub fn run(scene_a: &Path, scene_b: &Path, mem: &Path, phases: &Value) -> Result
             None => ("never_found", None, None),
         }
     };
-    // 빈 옛 자리: 짝 없는 살아 있는 물체가 남았나(낡음) · 사라짐 물체가 있나(지움)
+    // 빈 옛 자리: 짝 없는 살아 있는 물체가 남았나(낡음) · 사라짐 물체가 있거나 옛 자리를 든 물체(같은 id 로 이어 옮김)가 있나(지움)
     let old_place = |c: [f64; 2], seen: u64| -> (&'static str, Option<bool>) {
         let stale = objs.iter().enumerate().any(|(j, o)| o.live && !used[j] && near(c, o.p) < MATCH_M);
-        let gone = objs.iter().any(|o| !o.live && near(c, o.p) < MATCH_M);
+        let gone = objs.iter().any(|o| (!o.live && near(c, o.p) < MATCH_M) || o.moved_from.is_some_and(|f| near(c, f) < MATCH_M));
         let looked = seen >= MIN_VIEW;
         match (stale, gone, looked) {
             (true, _, true) => ("stale", Some(false)),
@@ -109,7 +110,7 @@ pub fn run(scene_a: &Path, scene_b: &Path, mem: &Path, phases: &Value) -> Result
             Some(ib) => {
                 let (st, ok_new, id) = present(ib);
                 let (old, ok_old) = old_place(ca, viewed(ia));
-                let linked = id.and_then(|id| objs.iter().find(|o| o.id == id)).and_then(|o| o.moved_from);
+                let linked = id.and_then(|id| objs.iter().find(|o| o.id == id)).is_some_and(|o| o.moved_from.is_some_and(|f| near(ca, f) < MATCH_M));
                 let ok = match (ok_new, ok_old) {
                     (Some(false), _) | (_, Some(false)) => Some(false),
                     (Some(true), _) => Some(true),
@@ -166,14 +167,14 @@ pub fn ghosts(scene: &Path, mem: &Path, floor_z: f64, movers: &Value) -> Result<
     let vp = mem.join("view.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&vp).map_err(|e| format!("{}: {e}", vp.display()))?).map_err(|e| e.to_string())?;
     let mut ghost_objs = vec![];
-    for o in v["objects"].as_array().into_iter().flatten().filter(|o| o["state"].as_str() != Some("gone")) {
+    for o in v["objects"].as_array().into_iter().flatten().filter(|o| !matches!(o["state"].as_str(), Some("gone" | "carried"))) {
         let Some(p) = o["pos"].as_array().and_then(|x| Some([x[0].as_f64()?, x[1].as_f64()?, x[2].as_f64()? + floor_z])) else { continue };
         let near_truth = sc.objs.iter().any(|t| near([t.center[0], t.center[1]], [p[0], p[1]]) < MATCH_M);
         if !near_truth && boxes.iter().any(|(c, e)| (0..2).all(|k| (p[k] - c[k]).abs() <= e[k] / 2.0 + 0.03)) {
             ghost_objs.push(json!({"id": o["id"], "name": o["name"], "pos": p}));
         }
     }
-    let gone_near = v["objects"].as_array().into_iter().flatten().filter(|o| o["state"].as_str() == Some("gone")).count();
+    let gone_near = v["objects"].as_array().into_iter().flatten().filter(|o| matches!(o["state"].as_str(), Some("gone" | "carried"))).count();
     Ok(json!({"mover_places": boxes.len(), "map_points": pts.len(), "ghost_points": ghost_pts, "ghost_objects": ghost_objs, "gone_objects": gone_near}))
 }
 

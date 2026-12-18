@@ -27,7 +27,7 @@ pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<serde_json::Value, 
         .as_array()
         .ok_or("view.json 에 objects 없음")?
         .iter()
-        .filter(|o| o["state"].as_str() != Some("gone"))
+        .filter(|o| !matches!(o["state"].as_str(), Some("gone" | "carried")))
         .filter_map(|o| {
             let a = |k: &str| -> Option<[f64; 3]> { let x = o[k].as_array()?; Some([x[0].as_f64()?, x[1].as_f64()?, x[2].as_f64()?]) };
             let p = a("pos")?;

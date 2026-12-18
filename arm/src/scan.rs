@@ -32,6 +32,8 @@ pub struct Opt {
     pub pass: Option<(String, (f64, f64))>,
     /// 지나가는 물체 길(--pass-line): 시작 · 끝 책상 점과 방향(rad). 있으면 카메라와 상관없이 이 직선을 같은 빠르기로 지나감
     pub pass_line: Option<([f64; 2], [f64; 2], f64)>,
+    /// 경로 자세마다 머무는 장 수(--hold, 장면의 hold 대신): 가만히 선 카메라로 다시 보기
+    pub hold: Option<usize>,
 }
 
 pub fn parse(v: &[String], robot: PathBuf) -> Option<Opt> {
@@ -82,13 +84,22 @@ pub fn parse(v: &[String], robot: PathBuf) -> Option<Opt> {
             }
             None => None,
         },
+        hold: get("--hold").and_then(|s| s.parse().ok()),
     })
 }
 
 /// 1. 그리기 + 두 스트림 + 깊이 평가. 장면 수와 훑기 단계마다 물체 자리를 가리지 않고 본 장 수(`--then` 판정용, `phases.json`)
 fn render(o: &Opt, dir: &Path) -> Result<(usize, serde_json::Value), String> {
     let robot = kin::load(&o.robot)?;
-    let first = sim::load_scene(&o.scene)?;
+    let mut first = sim::load_scene(&o.scene)?;
+    if let Some(h) = o.hold {
+        first.hold = h.max(1);
+    }
+    // 대본(옮김 · 손)을 그릴 장면: 장면 물체 + 손 메쉬(맨 끝). 물체마다 장마다 그리기 변환으로 옮긴다
+    let scripted = (!first.script.is_empty()).then(|| sim::load_scene(&o.scene)).transpose()?.map(|mut s| {
+        s.objs.push(sim::hand_mesh());
+        s
+    });
     let then = o.then.as_ref().map(|p| sim::load_scene(p)).transpose()?;
     // 본 장 수를 셀 자리: 두 장면의 물체 모두(A 의 옛 자리 · B 의 새 자리)
     let places: Vec<(String, kin::V3, kin::V3)> = first.objs.iter().chain(then.iter().flat_map(|t| t.objs.iter())).map(|m| (m.name.clone(), m.center, m.extent)).collect();
@@ -139,7 +150,13 @@ fn render(o: &Opt, dir: &Path) -> Result<(usize, serde_json::Value), String> {
             _ => cur = None,
         }
         let scene = cur.as_ref().unwrap_or(scene);
-        let shot = rd.render(&robot, scene, q);
+        let shot = match scripted.as_ref().filter(|_| pi == 0 && cur.is_none()) {
+            Some(rs) => {
+                rd.submit_objs(&robot, rs, q, &script_poses(&first, i));
+                rd.finish()
+            }
+            None => rd.render(&robot, scene, q),
+        };
         let cam = robot.camera(q);
         let mut pred = dp.depth(&shot.rgb, 640, 480, &format!("scan/{k}"), &cam, &intr)?.ok_or("깊이 모델이 깊이를 내지 않음(--depth)")?;
         ev.frame(&pred, &shot.depth_mm, 640, 480, &cam, &intr);
@@ -297,9 +314,12 @@ pub fn run(o: &Opt) -> Result<(), String> {
     for i in 0..2 {
         wait_done(&logs[i], &mut kids[i])?;
     }
+    // 대본이 물체를 옮긴 장면: 끝 자리로 놓은 장면 파일(final.txt)이 판정의 진짜 장면
+    let script = sim::load_scene(&o.scene)?;
+    let fin = (!script.script.is_empty()).then(|| final_scene(&o.scene, &script, dir.join("final.txt"))).transpose()?;
     let mut res = vec![];
     for (i, mem) in mems.iter().enumerate() {
-        let last = o.then.as_deref().unwrap_or(&o.scene);
+        let last = o.then.as_deref().or(fin.as_deref()).unwrap_or(&o.scene);
         let c = check::run(last, mem, kin::DESK_Z)?;
         std::fs::write(mem.join("check.json"), serde_json::to_string_pretty(&c).unwrap()).map_err(|e| e.to_string())?;
         let de = (i == 1).then(|| dir.join("depth_eval.json"));
@@ -316,6 +336,11 @@ pub fn run(o: &Opt) -> Result<(), String> {
             let g = crate::forget::ghosts(last, mem, kin::DESK_Z, &phases["movers"])?;
             std::fs::write(mem.join("ghosts.json"), serde_json::to_string_pretty(&g).unwrap()).map_err(|e| e.to_string())?;
             crate::forget::print_ghosts(&g);
+        }
+        if fin.is_some() || o.hold.is_some() {
+            let v = crate::moved::run(&script, last, mem)?;
+            std::fs::write(mem.join("moved.json"), serde_json::to_string_pretty(&v).unwrap()).map_err(|e| e.to_string())?;
+            crate::moved::print(&v);
         }
         res.push((c, q));
     }
@@ -352,4 +377,51 @@ fn summary(r: &[(serde_json::Value, serde_json::Value)]) {
     row("가려진 부분 CD(관측 점만)", &|c, _| f1(&c["hidden_cd_obs_mm"]));
     row("가려진 부분 CD(완성 모양)", &|c, _| f1(&c["hidden_cd_shape_mm"]));
     row("완성 시간(물체당 중앙)", &|c, _| c["shape_ms_median"].as_f64().map(|x| format!("{x:.1} ms")).unwrap_or("-".into()));
+}
+
+/// 대본의 장 i 그리기 변환(장면 물체 + 끝의 손): 손이 든 물체는 손바닥 아래에, 옮긴 · 놓은 물체는 그 자리에, 나머지는 그대로
+fn script_poses(s: &sim::Scene, i: usize) -> Vec<Option<[f64; 12]>> {
+    let sc = &s.script;
+    let tip = sc.hand_at(i);
+    let mut xf: Vec<Option<[f64; 12]>> = s
+        .objs
+        .iter()
+        .enumerate()
+        .map(|(j, o)| {
+            if sc.held(i) == Some(j) {
+                // 손바닥 밑면에 물체 윗면이 닿게 매달림(손이 없으면 책상 아래)
+                let c = tip.map_or([0.0, 0.0, -2.0], |t| [t[0], t[1], t[2] - 0.5 * o.extent[2]]);
+                return Some(sim::obj_pose(o, c, 0.0));
+            }
+            sc.placed(j, i).map(|at| sim::obj_pose(o, [at[0], at[1], o.center[2]], at[2] - o.yaw))
+        })
+        .collect();
+    xf.push(Some(sim::hand_pose(tip, sc.person)));
+    xf
+}
+
+/// 대본이 끝난 뒤의 진짜 장면 파일: 옮긴 물체의 mesh 줄을 끝 자리로 바꾸고 대본 줄(hold · move · hand · carry · person)은 뺀다.
+/// 물체 폴더(assets)는 절대 경로로. 반환: 쓴 파일
+fn final_scene(scene: &Path, s: &sim::Scene, out: PathBuf) -> Result<PathBuf, String> {
+    let t = std::fs::read_to_string(scene).map_err(|e| format!("{}: {e}", scene.display()))?;
+    let base = std::path::absolute(scene.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
+    let mut txt = String::new();
+    let mut j = 0;
+    for l in t.lines() {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        match w.first().copied() {
+            Some("assets") => txt += &format!("assets {}\n", base.join(l.trim_start()["assets".len()..].trim()).display()),
+            Some("hold" | "move" | "hand" | "carry" | "person") => {}
+            Some("mesh") => {
+                match s.script.placed(j, usize::MAX) {
+                    Some(at) => txt += &format!("mesh {} {:.4} {:.4} {:.4}{}\n", w[1], at[0], at[1], at[2], w.get(5).map_or(String::new(), |k| format!(" {k}"))),
+                    None => txt += &format!("{l}\n"),
+                }
+                j += 1;
+            }
+            _ => txt += &format!("{l}\n"),
+        }
+    }
+    std::fs::write(&out, txt).map_err(|e| e.to_string())?;
+    Ok(out)
 }

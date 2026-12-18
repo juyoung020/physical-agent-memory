@@ -11,9 +11,17 @@
 //! q <관절 6 개 rad>                   시작 자세(훑기 씨앗)
 //! mesh <폴더 이름> x y yaw [배율]      물체: 바닥을 책상에 놓고 xy(m) · z 축 회전(rad)
 //! desk x0 x1 y0 y1                    책상 사각형(m, 기본 DESK_RECT: 팔 뒤 0.6 m · 앞 1.1 m)
-//! path grid | ring | around            훑기 경로(기본 grid): grid = 앞 책상 격자, ring = 어깨 회전 끝에서 끝까지 한 바퀴,
-//!                                      around = 받침 둘레 360°(뒤쪽은 팔을 받침 위로 넘겨, `crate::around`)
+//! path grid | ring | around | still [x y]  훑기 경로(기본 grid): grid = 앞 책상 격자, ring = 어깨 회전 끝에서 끝까지 한 바퀴,
+//!                                      around = 받침 둘레 360°(뒤쪽은 팔을 받침 위로 넘겨, `crate::around`), still = 책상 점 (x, y)를 내려다보는 자세 한 곳(없으면 시작 자세)
+//! hold <n>                             경로 자세마다 n 장씩 머묾(가만히 선 카메라)
+//! move <장> <폴더 이름> x y yaw          그 장부터 물체를 (x, y, 방향 rad)으로 옮겨 놓음(손 없이 순간 이동)
+//! hand <장> x y z                      사람 손(코드로 만든 팔뚝 + 손바닥, [`hand_mesh`]) 손바닥 끝의 길목 점(m): 길목 사이는 곧게,
+//!                                      첫 길목 전 · 끝 길목 뒤에는 화면에 없음
+//! carry <폴더 이름> <집는 장> <놓는 장> x y yaw
+//!                                      손이 그 물체를 집어(손바닥 아래에 매달려 함께 움직임) 놓는 장에 (x, y, 방향)으로 놓음
+//! person x y                           사람이 선 곳(팔뚝이 이쪽으로 뻗음, 기본 0.9 0)
 //! ```
+//! 장 번호는 첫 훑기의 장(0 부터, 스트림 시각 = 장 × 0.1 s).
 use kin::{Pose, Robot, V3};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -50,13 +58,75 @@ pub struct Scene {
     pub path: String,
     /// 책상 사각형 [x0, x1, y0, y1](m)
     pub desk: [f64; 4],
+    /// still 경로가 바라보는 책상 점(x, y). 없으면 시작 자세 그대로
+    pub look: Option<[f64; 2]>,
+    /// 경로 자세마다 머무는 장 수(1 = 머물지 않음)
+    pub hold: usize,
+    /// 물체 옮김 · 사람 손 대본
+    pub script: Script,
+}
+
+/// 물체를 옮겨 놓음: frame 장부터 물체 obj 를 at = (x, y, 방향 rad)에
+#[derive(Clone, Debug)]
+pub struct Move {
+    pub frame: usize,
+    pub obj: usize,
+    pub at: [f64; 3],
+}
+
+/// 장면 대본(장 번호는 첫 훑기의 장)
+#[derive(Clone, Debug, Default)]
+pub struct Script {
+    /// 순간 이동
+    pub moves: Vec<Move>,
+    /// 손바닥 끝 길목(장, 세계 점), 장 순
+    pub hand: Vec<(usize, V3)>,
+    /// 손이 나르는 물체: (물체, 집는 장, 놓는 장, 놓을 자리 x y 방향)
+    pub carry: Option<(usize, usize, usize, [f64; 3])>,
+    /// 사람이 선 곳(x, y)
+    pub person: [f64; 2],
+}
+
+impl Script {
+    pub fn is_empty(&self) -> bool {
+        self.moves.is_empty() && self.hand.is_empty() && self.carry.is_none()
+    }
+
+    /// 그 장의 손바닥 끝(길목 사이 곧게). 첫 길목 전 · 끝 길목 뒤는 None
+    pub fn hand_at(&self, k: usize) -> Option<V3> {
+        let (f, l) = (self.hand.first()?, self.hand.last()?);
+        if k < f.0 || k > l.0 {
+            return None;
+        }
+        let i = self.hand.iter().rposition(|h| h.0 <= k)?;
+        let (a, b) = (self.hand[i], self.hand.get(i + 1).copied().unwrap_or(self.hand[i]));
+        let s = if b.0 > a.0 { (k - a.0) as f64 / (b.0 - a.0) as f64 } else { 0.0 };
+        Some(std::array::from_fn(|j| a.1[j] + s * (b.1[j] - a.1[j])))
+    }
+
+    /// 그 장에 물체 i 가 놓인 자리(x, y, 방향): 마지막으로 옮긴 곳, 손이 놓은 뒤면 놓은 곳. 옮기지 않았으면 None
+    pub fn placed(&self, i: usize, k: usize) -> Option<[f64; 3]> {
+        let mv = self.moves.iter().filter(|m| m.obj == i && m.frame <= k).max_by_key(|m| m.frame).map(|m| (m.frame, m.at));
+        let put = self.carry.filter(|c| c.0 == i && c.2 <= k).map(|c| (c.2, c.3));
+        match (mv, put) {
+            (Some(a), Some(b)) => Some(if a.0 > b.0 { a.1 } else { b.1 }),
+            (a, b) => a.or(b).map(|x| x.1),
+        }
+    }
+
+    /// 손이 그 장에 물체를 들고 있나(집는 장 ≤ 장 < 놓는 장): 그 물체
+    pub fn held(&self, k: usize) -> Option<usize> {
+        self.carry.filter(|c| (c.1..c.2).contains(&k)).map(|c| c.0)
+    }
 }
 
 pub fn load_scene(path: &Path) -> Result<Scene, String> {
     let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("."));
     let mut assets = base.to_path_buf();
-    let mut s = Scene { q0: REST_Q, objs: vec![], path: "grid".into(), desk: DESK_RECT };
+    let mut s = Scene { q0: REST_Q, objs: vec![], path: "grid".into(), desk: DESK_RECT, look: None, hold: 1, script: Script { person: [0.9, 0.0], ..Default::default() } };
+    // 물체 이름으로 적은 대본 줄(물체를 다 읽은 뒤 번호로): (장, 이름, x, y, 방향) · (이름, 집는 장, 놓는 장, x, y, 방향)
+    let (mut moves, mut carry) = (vec![], None);
     let mut todo = vec![];
     for line in t.lines() {
         let w: Vec<&str> = line.split_whitespace().collect();
@@ -69,8 +139,18 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
                     s.q0[k] = num(1 + k)?;
                 }
             }
-            Some("path") => s.path = w.get(1).ok_or("path 에 이름 없음")?.to_string(),
+            Some("path") => {
+                s.path = w.get(1).ok_or("path 에 이름 없음")?.to_string();
+                if w.len() >= 4 {
+                    s.look = Some([num(2)?, num(3)?]);
+                }
+            }
             Some("desk") => s.desk = [num(1)?, num(2)?, num(3)?, num(4)?],
+            Some("hold") => s.hold = (num(1)? as usize).max(1),
+            Some("move") => moves.push((num(1)? as usize, w.get(2).ok_or("move 에 물체 이름 없음")?.to_string(), num(3)?, num(4)?, num(5)?)),
+            Some("hand") => s.script.hand.push((num(1)? as usize, [num(2)?, num(3)?, num(4)?])),
+            Some("carry") => carry = Some((w.get(1).ok_or("carry 에 물체 이름 없음")?.to_string(), num(2)? as usize, num(3)? as usize, num(4)?, num(5)?, num(6)?)),
+            Some("person") => s.script.person = [num(1)?, num(2)?],
             Some("mesh") => {
                 let name = w.get(1).ok_or("mesh 에 이름 없음")?.to_string();
                 let scale = if w.len() > 5 { num(5)? } else { 1.0 };
@@ -87,6 +167,11 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
     for o in got {
         s.objs.push(o?);
     }
+    let find = |n: &str| s.objs.iter().position(|o| o.name == n).ok_or(format!("{}: 대본의 물체 {n} 가 장면에 없음", path.display()));
+    let moves: Vec<Move> = moves.into_iter().map(|(f, n, x, y, yaw)| Ok(Move { frame: f, obj: find(&n)?, at: [x, y, yaw] })).collect::<Result<_, String>>()?;
+    let carry = carry.map(|(n, a, b, x, y, yaw)| find(&n).map(|i| (i, a, b, [x, y, yaw]))).transpose()?;
+    (s.script.moves, s.script.carry) = (moves, carry);
+    s.script.hand.sort_by_key(|h| h.0);
     Ok(s)
 }
 
@@ -346,11 +431,74 @@ impl Renderer {
 
 /// 장면이 고른 훑기 경로
 pub fn path(robot: &Robot, scene: &Scene) -> Vec<[f64; 6]> {
-    match scene.path.as_str() {
+    let p = match scene.path.as_str() {
         "ring" => ring(robot, scene, 6),
         "around" => crate::around::path(robot, scene, 6),
+        "still" => match scene.look {
+            Some(l) => crate::around::safe_path(robot, scene, &[("front", [l[0], l[1], kin::DESK_Z])], &STILL_VIEW, 1).last().copied().into_iter().collect(),
+            None => vec![scene.q0],
+        },
         _ => sweep(robot, scene, 8),
+    };
+    p.into_iter().flat_map(|q| std::iter::repeat_n(q, scene.hold)).collect()
+}
+
+/// 사람 손(팔뚝 + 손바닥) 메쉬: 손바닥 끝이 원점, 팔뚝은 +x 로 뻗으며 올라감(사람 쪽). 살색 질감(마디 무늬).
+/// 그릴 때 [`hand_pose`] 로 놓는다. 손바닥 0.10 × 0.09 × 0.03 m, 팔뚝 0.32 m 를 0.12 m 올라가는 0.07 × 0.06 m 막대
+pub fn hand_mesh() -> MeshObj {
+    // 육면체 하나: 아래 네 점 · 위 네 점(각 x0 쪽 둘, x1 쪽 둘) → 삼각형 12 개
+    fn hexa(out: &mut Vec<([V3; 3], [[f32; 2]; 3])>, x0: f64, x1: f64, hw: f64, z0: [f64; 2], z1: [f64; 2]) {
+        let p = |x: f64, y: f64, top: bool| -> V3 {
+            let zz = if x == x0 { z0 } else { z1 };
+            [x, y, if top { zz[1] } else { zz[0] }]
+        };
+        let c = |x: f64, y: f64, t: bool| p(x, y, t);
+        let quads = [
+            [c(x0, -hw, true), c(x1, -hw, true), c(x1, hw, true), c(x0, hw, true)],
+            [c(x0, -hw, false), c(x0, hw, false), c(x1, hw, false), c(x1, -hw, false)],
+            [c(x0, -hw, false), c(x1, -hw, false), c(x1, -hw, true), c(x0, -hw, true)],
+            [c(x0, hw, false), c(x0, hw, true), c(x1, hw, true), c(x1, hw, false)],
+            [c(x0, -hw, false), c(x0, -hw, true), c(x0, hw, true), c(x0, hw, false)],
+            [c(x1, -hw, false), c(x1, hw, false), c(x1, hw, true), c(x1, -hw, true)],
+        ];
+        let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        for q in quads {
+            out.push(([q[0], q[1], q[2]], [uv[0], uv[1], uv[2]]));
+            out.push(([q[0], q[2], q[3]], [uv[0], uv[2], uv[3]]));
+        }
     }
+    let mut tris = vec![];
+    hexa(&mut tris, 0.0, 0.10, 0.045, [0.0, 0.03], [0.0, 0.03]);
+    hexa(&mut tris, 0.09, 0.41, 0.035, [0.0, 0.06], [0.12, 0.18]);
+    // 살색에 손금 · 마디처럼 어두운 줄(분할 · 깊이 모델이 맨 색 면보다 물체처럼 보게)
+    let (w, h) = (32usize, 32usize);
+    let rgb: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            let d = if x % 8 == 0 || (y % 11 == 0 && x > 4) { 0.82 } else { 1.0 };
+            [(224.0 * d) as u8, (172.0 * d) as u8, (140.0 * d) as u8]
+        })
+        .collect();
+    let tex = std::sync::Arc::new(std::sync::OnceLock::new());
+    let _ = tex.set(Ok(Texture { w, h, rgb }));
+    MeshObj { name: "hand".into(), center: [0.2, 0.0, 0.09], extent: [0.41, 0.09, 0.18], dir: PathBuf::new(), scale: 1.0, yaw: 0.0, off: [0.0; 3], tris, tex_path: PathBuf::new(), tex }
+}
+
+/// 손 메쉬 놓기(그리기 변환, R 9 · p 3): 손바닥 끝을 tip 에, 팔뚝을 사람 쪽(person)으로. None 이면 책상 아래(안 보임)
+pub fn hand_pose(tip: Option<V3>, person: [f64; 2]) -> [f64; 12] {
+    let Some(t) = tip else { return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -2.0] };
+    let a = (person[1] - t[1]).atan2(person[0] - t[0]);
+    let (c, s) = (a.cos(), a.sin());
+    [c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0, t[0], t[1], t[2]]
+}
+
+/// 물체 o 를 처음 놓인 자리에서 가운데가 c(세계)로, z 축으로 dyaw 만큼 돌려 옮기는 그리기 변환
+pub fn obj_pose(o: &MeshObj, c: V3, dyaw: f64) -> [f64; 12] {
+    let (cs, sn) = (dyaw.cos(), dyaw.sin());
+    // v' = R (v − c0) + c
+    let r = [[cs, -sn, 0.0], [sn, cs, 0.0], [0.0, 0.0, 1.0]];
+    let rc = kin::mv(&r, o.center);
+    [cs, -sn, 0.0, sn, cs, 0.0, 0.0, 0.0, 1.0, c[0] - rc[0], c[1] - rc[1], c[2] - rc[2]]
 }
 
 /// 한 바퀴 훑기의 카메라 (책상 점 위 높이, 베이스 쪽 물러섬)(m) 후보, 앞에서부터: 키 큰 물체(0.2 m 남짓) 위로 지나며 비스듬히 내려다본다.
@@ -409,6 +557,9 @@ pub fn sweep(robot: &Robot, scene: &Scene, steps: usize) -> Vec<[f64; 6]> {
     let targets: Vec<(&'static str, V3)> = targets.into_iter().map(|t| ("front", t)).collect();
     crate::around::safe_path(robot, scene, &targets, &GRID_VIEW, steps)
 }
+
+/// 가만히 선 카메라(still)의 (높이, 물러섬)(m) 후보: 책상 0.45 × 0.35 m 쯤을 한 화면에
+const STILL_VIEW: [(f64, f64); 4] = [(0.50, 0.16), (0.46, 0.14), (0.54, 0.18), (0.42, 0.12)];
 
 /// 격자 훑기의 카메라 (높이, 물러섬)(m) 후보, 앞에서부터: 가까이 내려다보고, 물체에 가까우면 더 높이
 const GRID_VIEW: [(f64, f64); 10] = [(0.20, 0.08), (0.18, 0.06), (0.22, 0.10), (0.16, 0.05), (0.24, 0.12), (0.20, 0.0), (0.28, 0.10), (0.32, 0.12), (0.38, 0.14), (0.44, 0.16)];

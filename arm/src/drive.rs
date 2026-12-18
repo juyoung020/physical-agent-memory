@@ -2344,7 +2344,7 @@ fn load_memory(dir: &Path, floor_z: f64, rest: &[(V3, M3)]) -> Result<Vec<MemObj
     let objs = v["objects"].as_array().ok_or("view.json: objects")?;
     let out: Vec<MemObj> = objs
         .par_iter()
-        .filter(|o| o["state"].as_str() != Some("gone"))
+        .filter(|o| !matches!(o["state"].as_str(), Some("gone" | "carried")))
         .filter_map(|o| {
             let path = o["mesh"]["path"].as_str()?;
             let tris = geom::read_ply_mesh(&std::fs::read(dir.join(path)).ok()?, floor_z).ok()?;
@@ -3583,7 +3583,7 @@ fn line(s: &mut Sess, l: &str, quit: &mut bool) -> Option<String> {
 /// 집게 각마다 두 물리 패드 사이 틈(rad, m): 물체 없는 장면의 쉬는 자세에서 잰다(팔 자세와 무관). objects · plan pick 이 쓴다
 pub fn pad_gaps(robot_xml: &Path) -> Result<Vec<(f64, f64)>, String> {
     let robot = kin::load(robot_xml)?;
-    let scene = sim::Scene { q0: sim::REST_Q, objs: vec![], path: "grid".into(), desk: sim::DESK_RECT };
+    let scene = sim::Scene { q0: sim::REST_Q, objs: vec![], path: "grid".into(), desk: sim::DESK_RECT, look: None, hold: 1, script: Default::default() };
     let model = phys::Model::new(robot_xml, &scene)?;
     let tmp = phys::PhysScene::new(&model, &scene.q0)?;
     let info = Info::new(&tmp.w, &robot, robot_xml, &scene, &model)?;

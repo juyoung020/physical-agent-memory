@@ -188,7 +188,7 @@
     <label class="row" title="plan: a footprint rectangle per object, 3D: a box, coloured by class (legend at the bottom: count per class)"><input type="checkbox" id="c_cls" checked> Objects as class-coloured boxes</label>
     <label class="row"><input type="checkbox" id="c_boxes"> Object boxes (state colour)</label>
     <label class="row"><input type="checkbox" id="c_struct" checked> Structural objects</label>
-    <label class="row"><input type="checkbox" id="c_gone" checked> Gone objects</label>
+    <label class="row"><input type="checkbox" id="c_gone" checked> Gone · carried objects</label>
     <label class="row" title="off: map points above the highest camera + 1.2 m and ceiling objects are hidden"><input type="checkbox" id="c_ceil"> 천장 보이기 (show ceiling)</label>
     <label class="row"><input type="checkbox" id="c_walls"> Walls as 2D lines</label>
     <label class="row"><input type="checkbox" id="c_map" checked> Occupancy map</label>
@@ -216,7 +216,7 @@
     <label class="row"><input type="checkbox" id="g_inter" checked> Floor → room → object edges</label>
     <div class="num">Objects layer z [m] <input type="number" id="n_objz" value="3" min="0" max="10" step="0.1"></div>
     <div class="num">Layer spacing [m] <input type="number" id="n_h" value="1" min="0.3" max="5" step="0.1"></div>
-    <div class="legend">Layers above the map: floor (top, red lines to its rooms) → rooms (named from their objects) → objects (cube = state: <span style="color:#2ea043">■</span> seen · <span style="color:#f58c14">■</span> moved · <span style="color:#286ee6">■</span> held · <span style="color:#8c8c8c">■</span> gone).
+    <div class="legend">Layers above the map: floor (top, red lines to its rooms) → rooms (named from their objects) → objects (cube = state: <span style="color:#2ea043">■</span> seen · <span style="color:#f58c14">■</span> moved · <span style="color:#286ee6">■</span> held · <span style="color:#a855f7">■</span> carried (taken away by a person) · <span style="color:#8c8c8c">■</span> gone).
       Thin grey lines drop from each object node to the object. White lines: doors between rooms. Blue line on the floor = camera trajectory.</div>
   </details>
 
@@ -251,7 +251,9 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const STATE_COL = { seen:0x2ea043, moved:0xf58c14, held:0x286ee6, gone:0x8c8c8c };
+const STATE_COL = { seen:0x2ea043, moved:0xf58c14, held:0x286ee6, carried:0xa855f7, gone:0x8c8c8c };
+// off the desk: gone, or carried away by a person (kept with its id until it is seen again elsewhere)
+const offDesk = o => o.state === "gone" || o.state === "carried";
 const EDGE_COL = { place:0x5a5a5a, door:0xe67814, agent:0x286ee6, inter:0x969696, near:0x9aa3ad, on:0xe0a020 };
 
 // ---------------- three.js ----------------
@@ -561,7 +563,7 @@ const monoUniforms = () => ({ uMono:monoUni.on, uObjCut:monoUni.cut, uMapCeil:mo
 function objBoxes() {   // registered objects (merged, with points loaded — no hole while they load) still in place, not structure, at most 2.5 m wide
   const loaded = o => (o.points && (plyCache.get("p" + o.id) || {}).geom) || (o.mesh && opt("c_mesh") && (plyCache.get("m" + o.id) || {}).geom);
   // an object waiting for its first surface (pending) is not drawn: its map points are cut too, so its smeared points do not stand there
-  const list = view ? view.objects.filter(o => (loaded(o) || (o.pending && opt("c_mesh"))) && o.state !== "gone" && !o.structural && Math.max(...o.extent) <= 2.5).sort((a, b) => (b.n_obs || 0) - (a.n_obs || 0)).slice(0, OBJ_BOXES) : [];
+  const list = view ? view.objects.filter(o => (loaded(o) || (o.pending && opt("c_mesh"))) && !offDesk(o) && !o.structural && Math.max(...o.extent) <= 2.5).sort((a, b) => (b.n_obs || 0) - (a.n_obs || 0)).slice(0, OBJ_BOXES) : [];
   // 아래쪽은 물체 밑면 + OBJ_CUT_LIFT 부터: 물체가 놓인 책상 · 바닥 점은 잘라 내지 않음(자르면 물체마다 밑에 검은 네모 구멍)
   list.forEach((o, i) => { const lo = o.pos[2] - o.extent[2] / 2 + OBJ_CUT_LIFT, hi = o.pos[2] + o.extent[2] / 2 + 0.03;
     monoUni.boxC.value[i].set(o.pos[0], o.pos[1], (lo + hi) / 2, 0); monoUni.boxH.value[i].set(o.extent[0] / 2 + 0.03, o.extent[1] / 2 + 0.03, Math.max(hi - lo, 0) / 2, 0); });
@@ -603,7 +605,7 @@ function opt(id) { const e = $(id); return e.type === "checkbox" ? e.checked : (
 function objVisible(o) {
   if (o.pending && opt("c_mesh")) return false;   // surfaces on: an object appears once its first surface is built
   if (!opt("c_struct") && o.structural) return false;
-  if (!opt("c_gone") && o.state === "gone") return false;
+  if (!opt("c_gone") && offDesk(o)) return false;
   if (!opt("c_ceil") && /ceiling/i.test(o.name || "")) return false;
   return true;
 }
@@ -1419,7 +1421,7 @@ function drawObjects() {  invalidate();
     const me = o.mesh && opt("c_mesh") ? plyCache.get("m" + o.id) : null;
     const meshOn = !!(me && me.geom && me.geom.index && me.geom.index.count > 0), raw = !meshOn || opt("c_rawpts");
     if (meshOn) {
-      const m = new THREE.Mesh(me.geom, surfMat(o.state === "gone" ? 0.35 : 1)); m.userData.shared = true;
+      const m = new THREE.Mesh(me.geom, surfMat(offDesk(o) ? 0.35 : 1)); m.userData.shared = true;
       // held: gHeldPts moves by now × (points pose)⁻¹; the mesh was written at its own pose
       if (held && ent && ent.gcarry && me.gcarry) { m.matrixAutoUpdate = false; m.matrix.copy(poseMat(ent.gcarry).multiply(poseMat(me.gcarry).invert())); }
       gO.add(m);
@@ -1447,7 +1449,7 @@ function drawObjects() {  invalidate();
         const sp = new THREE.Points(se.geom, pointMat({ size, vertexColors:true, opacity:opt("n_shop"), square:false }));
         sp.userData.shared = true; gO.add(sp);
         // the filled-in back and hidden sides sit behind the measured front face: drawn again through it (x-ray) so the full volume shows
-        if (o.state !== "gone") {   // a gone object's old shape stays a plain see-through outline
+        if (!offDesk(o)) {   // a gone object's old shape stays a plain see-through outline
           const xr = new THREE.Points(se.geom, pointMat({ size:size * 0.6, vertexColors:true, opacity:opt("n_shop") * 0.5, square:false, xray:true }));
           xr.userData.shared = true; (held ? gXrayHeld : gXray).add(xr);
         }
@@ -1461,7 +1463,7 @@ function drawObjects() {  invalidate();
   for (const [k, e] of plyCache) {
     if (k === "pscene" || objs.has(+k.slice(1))) { delete e.left; continue; }
     e.left = e.left ?? now;
-    if (rb && waiting && k[0] === "p" && e.left >= rebuildT && e.state !== "gone" && e.geom && opt("c_points")) {
+    if (rb && waiting && k[0] === "p" && e.left >= rebuildT && !offDesk(e) && e.geom && opt("c_points")) {
       const pts = new THREE.Points(e.geom, pointMat({ size:(e.voxel || 0.02) * opt("n_psize"), vertexColors:opt("s_pcolor") === "true colour", color:e.st ?? 0xc83cc8, square:false, front:true }));
       pts.userData.shared = true; gObjs.add(pts); kept = true;
     } else if (e.loading == null) { if (e.geom) e.geom.dispose(); plyCache.delete(k); }
@@ -1517,8 +1519,8 @@ function drawClasses() {
     const seg = (a, b) => { line.push(...a, ...b); lcol.push(col.r, col.g, col.b, col.r, col.g, col.b); };
     for (const o of objs.values()) {
       if (!objVisible(o) || o.structural) continue;
-      if (o.state !== "gone") classCount.set(o.name, (classCount.get(o.name) || 0) + 1);   // counts match the header (gone objects are grey and listed there apart)
-      col.setHex(find.ids.size ? (find.ids.has(o.id) ? 0x22e85a : 0x9ca3af) : o.state === "gone" ? 0x6b7280 : classCol(o.name));   // a search paints its hits bright green, the rest grey
+      if (!offDesk(o)) classCount.set(o.name, (classCount.get(o.name) || 0) + 1);   // counts match the header (gone objects are grey and listed there apart)
+      col.setHex(find.ids.size ? (find.ids.has(o.id) ? 0x22e85a : 0x9ca3af) : offDesk(o) ? 0x6b7280 : classCol(o.name));   // a search paints its hits bright green, the rest grey
       if (heldObj(o) && !planMode) { hl = o; continue; }
       const f = objFoot(o, th), W = (u, v, z) => [f.c * u - f.s * v, f.s * u + f.c * v, z], q = [[f.u0, f.v0], [f.u1, f.v0], [f.u1, f.v1], [f.u0, f.v1]];
       if (planMode) {
@@ -1828,7 +1830,7 @@ function updateLabels() {
       if (opt("g_on")) for (const [kind, text] of [["floor", "층"], ["room", "방"], ["object", "물체"]]) putLayer("L" + kind, text, graphNodes.filter(n => n.kind === kind).map(n => [n.x, n.y, n.z]));
     }
     const nMax = opt("n_olmax");
-    let olist = view.objects.filter(o => objVisible(o) && !o.structural && o.id !== selected && o.id !== hoverId && !find.ids.has(o.id) && (nMax <= 0 || o.state !== "gone"));
+    let olist = view.objects.filter(o => objVisible(o) && !o.structural && o.id !== selected && o.id !== hoverId && !find.ids.has(o.id) && (nMax <= 0 || !offDesk(o)));
     if (nMax > 0) {   // the largest object of every class first, then the next largest of every class, … (every class gets a label)
       const by = new Map();
       for (const o of olist.sort((a, b) => b.extent[0] * b.extent[1] * b.extent[2] - a.extent[0] * a.extent[1] * a.extent[2])) { if (!by.has(o.name)) by.set(o.name, []); by.get(o.name).push(o); }
@@ -1837,7 +1839,7 @@ function updateLabels() {
     }
     if (opt("c_olabels") && !gObj) for (const o of olist) {
       put("o" + o.id, nMax > 0 ? o.name : `${o.name}#${o.id}`, heldPos(o, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + 0.1]), "obj", true);
-      const e = labelEls.get("o" + o.id); if (e) e.style.setProperty("--c", "#" + new THREE.Color(o.state === "gone" ? 0x6b7280 : opt("c_cls") ? classCol(o.name) : STATE_COL[o.state] ?? 0xc83cc8).getHexString());
+      const e = labelEls.get("o" + o.id); if (e) e.style.setProperty("--c", "#" + new THREE.Color(offDesk(o) ? 0x6b7280 : opt("c_cls") ? classCol(o.name) : STATE_COL[o.state] ?? 0xc83cc8).getHexString());
     }
   }
   // labels not placed this frame are hidden, not removed: a pill that loses its spot for a frame (another label, off screen) comes back
@@ -1861,6 +1863,7 @@ function infoRows(o) {
   const rows = [["state", `<b>${o.state}</b>${o.structural ? " (structural)" : ""}`], ["pos", f(o.pos)], ["first_pos", f(o.first_pos)], ["n_obs", o.n_obs],
     ["score", o.score.toFixed(3)], ["last seen", `${o.last_seen.toFixed(2)} s (now ${view.stamp.toFixed(2)})`], ["extent", f(o.extent)], ["room", room ? room.name : "-"]];
   if (o.seg_name && o.seg_name !== o.name) rows.push(["seg name", `${o.seg_name} (look ${Math.round((o.name_p || 0) * 100)}%)`]);
+  if (o.moved_from) rows.push(["moved from", f(o.moved_from.pos)]);   // relinked: the same object seen again at a new place
   if (o.points) rows.push(["points", (o.points.n != null ? `${o.points.n} pts, ` : "") + `voxel ${o.points.voxel} m`]);
   return rows;
 }
@@ -2296,8 +2299,8 @@ controls.addEventListener("change", snapGrid);
 function status() {
   if (!view || !view.graph) return;
   const c = k => (view.graph.nodes || []).filter(n => n.kind === k).length;
-  const no = view.objects.filter(o => !o.structural && o.state !== "gone").length, nr = (view.rooms || []).length;
-  const ng = opt("c_gone") ? view.objects.filter(o => !o.structural && o.state === "gone").length : 0;   // gone objects keep a grey label: say how many
+  const no = view.objects.filter(o => !o.structural && !offDesk(o)).length, nr = (view.rooms || []).length;
+  const ng = opt("c_gone") ? view.objects.filter(o => !o.structural && offDesk(o)).length : 0;   // gone objects keep a grey label: say how many
   const sub = `<b>${no}</b> objects${ng ? `<b>${ng}</b> gone` : ""}<b>${nr}</b> room${nr === 1 ? "" : "s"}<b>1</b> floor`;
   if ($("subtitle")._h !== sub) { $("subtitle")._h = sub; $("subtitle").innerHTML = sub; }
   $("status").textContent = `stamp ${view.stamp.toFixed(1)} s · objects ${view.objects.length} · rooms ${(view.rooms || []).length} · trajectory ${c("agent")} poses`;
