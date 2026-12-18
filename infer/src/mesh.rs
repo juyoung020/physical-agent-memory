@@ -10,8 +10,7 @@
 //!    뽑아 Taubin 으로 다듬는다(줄지 않게).
 //! 4. 꺾인 모서리(40° 넘게)의 꼭짓점은 면마다 따로(뷰어의 꼭짓점 법선이 모서리를 뭉개지 않게).
 //! 5. 꼭짓점 색 = 가까운 관측 점 색(거리 가중), 관측이 없는 곳(못 본 뒷면 · 밑면)은 물체 평균 색을 회색 쪽으로 옅게.
-//!
-//! 실험용 다른 길([`Opts`], 환경 변수 PAM_MESHX): 부호 거리(점 법선 평균 면, Hoppe) 등면 · 점에서 먼 면 지우기 · 모양 강제. 견준 수치는 docs/shape.md.
+//! 6. 손잡이 · 주둥이를 뺀 몸통 원이 잘 맞는(둥근) 열린 그릇은 회전체 면.
 use std::collections::HashMap;
 
 #[derive(Clone)]
@@ -62,8 +61,6 @@ pub struct Opts {
     /// 열린 속의 테두리가 높아야 할 방향 수(여덟 가운데): 맞춘 모양 · 칸 채움 파내기
     pub rim_fit: usize,
     pub rim_carve: usize,
-    /// 실험: 0 = 고름, 1 = 상자만, 2 = 회전체만, 3 = 칸 채움 면만
-    pub kind: u8,
     /// 상자 면 자리: 면에 붙은 점 좌표의 바깥쪽 백분위
     pub fq: f32,
     /// 맞음 잣대: 면에서 tau(m, 칸 크기와 큰 쪽) 안 점 몫. 상자는 box_s 넘고 회전체의 box_k 배 넘으면, 회전체는 rev_s · rev_k
@@ -78,7 +75,7 @@ pub struct Opts {
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { div: 50.0, vmin: 0.0025, vmax: 0.008, dilate: 2, obs_near: 0.006, blur: 2, taubin: 4, sdf: false, sdf_r: 2.5, knn: 12, trim: 0.0, ds: 1.0, sigma: 1.0, iso: 0.6, near_xy: 0.008, prim: true, pq: 0.01, ztop: 0.98, cav_m: 0.008, cav_d: 0.015, cav_frac: 0.6, wall: 0.005, rim_fit: 5, rim_carve: 6, kind: 0, fq: 0.7, tau: 0.004, box_s: 0.5, box_k: 1.6, rev_s: 0.4, rev_k: 1.1, crease: 40.0 }
+        Opts { div: 50.0, vmin: 0.0025, vmax: 0.008, dilate: 2, obs_near: 0.006, blur: 2, taubin: 4, sdf: false, sdf_r: 2.5, knn: 12, trim: 0.0, ds: 1.0, sigma: 1.0, iso: 0.6, near_xy: 0.008, prim: true, pq: 0.01, ztop: 0.98, cav_m: 0.008, cav_d: 0.015, cav_frac: 0.6, wall: 0.005, rim_fit: 5, rim_carve: 6, fq: 0.7, tau: 0.004, box_s: 0.5, box_k: 1.6, rev_s: 0.4, rev_k: 1.1, crease: 40.0 }
     }
 }
 /// 꼭짓점 색을 가져올 관측 점 반경(m, 칸 크기의 배수와 큰 쪽)
@@ -86,57 +83,6 @@ const COL_R: f32 = 0.008;
 /// 못 본 쪽 색: 물체 평균 색과 이 회색을 반씩
 const UNSEEN: [f32; 3] = [175.0, 180.0, 190.0];
 
-impl Opts {
-    /// `키=값,…` 로 기본값 바꾸기(실험: 환경 변수 PAM_MESHX). 키: div vmin vmax dil near blur taubin sdf sdfr knn trim ds sig iso
-    pub fn parse(x: &str) -> Opts {
-        let mut op = Opts::default();
-        for kv in x.split(',').filter(|s| !s.is_empty()) {
-            let (k, v) = kv.split_once('=').unwrap_or((kv, "1"));
-            let f = v.parse::<f32>().unwrap_or(0.0);
-            match k {
-                "div" => op.div = f,
-                "vmin" => op.vmin = f,
-                "vmax" => op.vmax = f,
-                "dil" => op.dilate = f as i32,
-                "near" => op.obs_near = f,
-                "blur" => op.blur = f as usize,
-                "taubin" => op.taubin = f as usize,
-                "sdf" => op.sdf = f > 0.5,
-                "sdfr" => op.sdf_r = f,
-                "knn" => op.knn = f as usize,
-                "trim" => op.trim = f,
-                "ds" => op.ds = f,
-                "sig" => op.sigma = f,
-                "iso" => op.iso = f,
-                "nxy" => op.near_xy = f,
-                "prim" => op.prim = f > 0.5,
-                "pq" => op.pq = f,
-                "ztop" => op.ztop = f,
-                "cavm" => op.cav_m = f,
-                "cavd" => op.cav_d = f,
-                "cavf" => op.cav_frac = f,
-                "wall" => op.wall = f,
-                "rimf" => op.rim_fit = f as usize,
-                "rimc" => op.rim_carve = f as usize,
-                "kind" => op.kind = f as u8,
-                "fq" => op.fq = f,
-                "tau" => op.tau = f,
-                "bs" => op.box_s = f,
-                "bk" => op.box_k = f,
-                "rs" => op.rev_s = f,
-                "rk" => op.rev_k = f,
-                "crease" => op.crease = f,
-                _ => {}
-            }
-        }
-        op
-    }
-
-    /// 기본값, PAM_MESHX 가 있으면 그것으로 바꾼 값
-    pub fn from_env() -> Opts {
-        std::env::var("PAM_MESHX").map_or_else(|_| Opts::default(), |x| Opts::parse(&x))
-    }
-}
 
 /// 고른 면 종류: 아직 없음 · 상자 · 회전체 · 칸 채움 면
 pub const KIND_NONE: u8 = 0;
@@ -156,6 +102,8 @@ pub struct Hist {
     /// 종류 고르기 증거: 판마다 상자 점 몫 · 회전체 점 몫 · 열린 속(0/1)을 맞춘 관측 점 수로 무게 매겨 앞 판들 무게를 VOTE_DECAY 배로 줄여
     /// 쌓은 평균과 그 무게 합(sb, sr, cav, w). 한 판의 문턱 근처 흔들림이 아니라 여러 판에 걸친 증거로 고름
     pub vote: [f32; 4],
+    /// 둥근 정도(방위별 바깥 반지름의 표준 편차 ÷ 평균, vote 와 같은 무게 평균). ROUND_DEV 이하면 열린 그릇은 회전체
+    pub round: f32,
     /// 종류가 굳었나(LOCK_W 넘게 본 뒤 상자 · 회전체로 골랐음)
     pub locked: bool,
     /// 앞 판에 쓴 상자 · 회전체(같은 좌표: 놓인 물체는 지도)
@@ -223,7 +171,7 @@ pub struct Built {
 /// desk: 책상 높이(놓인 물체, 같은 좌표). held: 쥔 물체(쥔 순간 모습으로 짜고 부른 쪽이 옮김)
 pub fn build_next(shape: Option<&[[f32; 3]]>, obs: &[([f32; 3], [u8; 3])], desk: Option<f32>, held: bool, hist: &mut Hist) -> Option<Built> {
     static OP: std::sync::OnceLock<Opts> = std::sync::OnceLock::new();
-    let (mesh, kind) = build_core(shape, obs, desk, OP.get_or_init(Opts::from_env), Some(&mut *hist))?;
+    let (mesh, kind) = build_core(shape, obs, desk, OP.get_or_init(Opts::default), Some(&mut *hist))?;
     let pts = sample(&mesh, HIST_N);
     // 놓은 뒤 첫 판: 앞 판 점을 놓은 자리로(바뀜이 옮긴 거리가 아니라 모양 바뀜만 되게)
     if !held {
@@ -326,7 +274,9 @@ fn build_core(shape: Option<&[[f32; 3]]>, obs: &[([f32; 3], [u8; 3])], desk: Opt
     }
     // 처음 면은 관측 점이 SHOW_W 만큼 받칠 때부터(종류 증거는 그 전에도 쌓음): 한두 장 스친 조각의 구겨진 면을 내지 않는다
     let pending = memo.as_ref().is_some_and(|m| m.kind == KIND_NONE && VOTE_DECAY * m.vote[3] + (hp.iter().filter(|q| q.1).count() as f32) < SHOW_W);
-    let fit = if op.prim { fit_prim(&hp, zb, h, op, memo) } else { None };
+    // 회전체 원은 물체의 관측 점 전부로(완성에서 먼 관측 점도: 완성이 옆에 그려지면 그쪽 관측 점이 hp 에서 빠진다)
+    let obs_body: Vec<[f32; 3]> = obs.iter().map(|q| q.0).filter(|p| p[2] > zb).collect();
+    let fit = if op.prim { fit_prim(&hp, &obs_body, zb, h, op, memo) } else { None };
     if pending {
         return None;
     }
@@ -1022,6 +972,17 @@ fn eig3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
 
 /// 맞춘 모양 면 뽑기 격자 칸 수 상한(넘으면 칸을 키움)
 const DC_CELLS: f32 = 300_000.0;
+/// 회전체 원 맞춤에서 몸통 밖으로 보는 반지름 배수(바깥 껍질 가운데 반지름의 이만큼 넘는 점은 손잡이 · 주둥이)
+const SHELL_OUT: f32 = 1.12;
+/// 열린 그릇 벽 두께 상한(m)
+const WALL_MAX: f32 = 0.007;
+/// 둥근 정도 문턱: 방위별 바깥 반지름의 표준 편차 ÷ 평균이 이 아래인 열린 그릇은 회전체(방위 ROUND_SEC 칸 가운데 ROUND_MIN_SEC 칸 이상 잴 때)
+const ROUND_DEV: f32 = 0.06;
+const ROUND_SEC: usize = 16;
+const ROUND_MIN_SEC: usize = 12;
+/// 회전체 원 · 반지름을 관측 점으로만 재는 조건: 관측 점 수, 관측 점이 든 방위 칸 수(ROUND_SEC 가운데)
+const REV_OBS_N: usize = 64;
+const REV_OBS_SEC: usize = 10;
 
 /// 맞춘 기본 모양(세운 것: 밑 zb · 윗면 zt)
 #[derive(Clone)]
@@ -1127,7 +1088,7 @@ impl Fit {
 
 /// 상자 · 회전체를 높이 점 hp(점, 관측 점인가: 완성 점 + 가로로 가까운 관측 점)에 맞춘다. 면에서 tau 안 점 몫으로 고르고
 /// (상자 box_s · box_k, 회전체는 열린 속이 있을 때 rev_s · rev_k), 윗면 높이 · 열린 속도 hp 로 잰다
-fn fit_prim(hp: &[([f32; 3], bool)], zb: f32, h: f32, op: &Opts, memo: Option<&mut Hist>) -> Option<Fit> {
+fn fit_prim(hp: &[([f32; 3], bool)], obs: &[[f32; 3]], zb: f32, h: f32, op: &Opts, memo: Option<&mut Hist>) -> Option<Fit> {
     let pts: Vec<[f32; 3]> = hp.iter().map(|q| q.0).collect();
     let pts = &pts[..];
     if pts.len() < 32 {
@@ -1178,31 +1139,58 @@ fn fit_prim(hp: &[([f32; 3], bool)], zb: f32, h: f32, op: &Opts, memo: Option<&m
         let (uc, vc) = (0.5 * (e[0] + e[1]), 0.5 * (e[2] + e[3]));
         Fit { prim: Prim::Box { c: [c * uc - s * vc, s * uc + c * vc], cs: [c, s], half: [0.5 * (e[1] - e[0]).max(h), 0.5 * (e[3] - e[2]).max(h)] }, zb, zt: e[4], h, cav: None }
     };
-    // 회전체: 가로 원(Kasa), 안쪽 점(반지름 하위 30 %)을 빼며 세 번 → 높이 칸별 반지름
-    let mut keep = vec![true; pts.len()];
-    let mut cr = [0f32; 2];
-    let p0 = pts[0];
-    for _ in 0..3 {
-        let (mut m, mut r) = ([[0f64; 3]; 3], [0f64; 3]);
-        for (p, _) in pts.iter().zip(&keep).filter(|x| *x.1) {
-            let (x, y) = ((p[0] - p0[0]) as f64, (p[1] - p0[1]) as f64);
-            let row = [x, y, 1.0];
-            for i in 0..3 {
-                for j in 0..3 {
-                    m[i][j] += row[i] * row[j];
+    // 회전체: 가로 원(Kasa), 안쪽 점(반지름 하위 30 %)과 몸통 밖 점(바깥 껍질 가운데 반지름의 SHELL_OUT 배 넘게: 손잡이 · 주둥이)을
+    // 빼며 세 번 → 높이 칸별 반지름. 관측 점이 몸통을 둘러싸면(REV_OBS_N 점 이상, 방위 REV_OBS_SEC / ROUND_SEC 칸 이상) 관측 점으로만 잰다:
+    // 완성 모양은 모델 깊이 머그를 8–9 mm 옆에 그리고, 관측 점은 1–2 mm 안에 있다
+    let circle = |set: &[[f32; 3]]| -> Option<([f32; 2], Vec<bool>)> {
+        let mut keep = vec![true; set.len()];
+        let mut cr = [0f32; 2];
+        let p0 = set[0];
+        for _ in 0..3 {
+            let (mut m, mut r) = ([[0f64; 3]; 3], [0f64; 3]);
+            for (p, _) in set.iter().zip(&keep).filter(|x| *x.1) {
+                let (x, y) = ((p[0] - p0[0]) as f64, (p[1] - p0[1]) as f64);
+                let row = [x, y, 1.0];
+                for i in 0..3 {
+                    for j in 0..3 {
+                        m[i][j] += row[i] * row[j];
+                    }
+                    r[i] += row[i] * (x * x + y * y);
                 }
-                r[i] += row[i] * (x * x + y * y);
             }
+            let s = solve3(m, r)?;
+            cr = [(s[0] / 2.0 + p0[0] as f64) as f32, (s[1] / 2.0 + p0[1] as f64) as f32];
+            let rs: Vec<f32> = set.iter().map(|p| (p[0] - cr[0]).hypot(p[1] - cr[1])).collect();
+            let r30 = pct(&mut rs.clone(), 0.3);
+            let mut outer: Vec<f32> = rs.iter().copied().filter(|&x| x > r30).collect();
+            let rmed = pct(&mut outer, 0.5);
+            keep = rs.iter().map(|&x| x > r30 && x < SHELL_OUT * rmed).collect();
         }
-        let s = solve3(m, r)?;
-        cr = [(s[0] / 2.0 + p0[0] as f64) as f32, (s[1] / 2.0 + p0[1] as f64) as f32];
-        let rs: Vec<f32> = pts.iter().map(|p| (p[0] - cr[0]).hypot(p[1] - cr[1])).collect();
-        let r30 = pct(&mut rs.clone(), 0.3);
-        keep = rs.iter().map(|&x| x > r30).collect();
+        Some((cr, keep))
+    };
+    let sector = |c: [f32; 2], p: &[f32; 3]| (((p[1] - c[1]).atan2(p[0] - c[0]) + std::f32::consts::PI) / std::f32::consts::TAU * ROUND_SEC as f32) as usize % ROUND_SEC;
+    let (c_all, _) = circle(pts)?;
+    let mut seen = [false; ROUND_SEC];
+    obs.iter().for_each(|p| seen[sector(c_all, p)] = true);
+    let rpts: &[[f32; 3]] = if obs.len() >= REV_OBS_N && seen.iter().filter(|&&x| x).count() >= REV_OBS_SEC { obs } else { pts };
+    let (cr, keep) = circle(rpts)?;
+    // 둥근 정도: 방위 ROUND_SEC 칸마다 바깥 껍질(몸통 안 점, 책상 1 cm 위) 반지름의 80 % 분위를 재 그 표준 편차 ÷ 평균.
+    // 원기둥은 잡음만큼(0.01–0.05), 네모 기둥은 모서리만큼(0.07–0.14) 크다. 열린 그릇의 안쪽 벽 점은 80 % 분위에 끌리지 않는다
+    let mut circ = f32::INFINITY;
+    {
+        let mut sec: Vec<Vec<f32>> = vec![vec![]; ROUND_SEC];
+        for (p, _) in rpts.iter().zip(&keep).filter(|x| *x.1 && x.0[2] > zb + 0.01) {
+            sec[sector(cr, p)].push((p[0] - cr[0]).hypot(p[1] - cr[1]));
+        }
+        let r: Vec<f32> = sec.iter_mut().filter(|v| v.len() >= 5).map(|v| pct(v, 0.8)).collect();
+        if r.len() >= ROUND_MIN_SEC {
+            let m = r.iter().sum::<f32>() / r.len() as f32;
+            circ = (r.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / r.len() as f32).sqrt() / m.max(1e-4);
+        }
     }
     let nb = (((zt0 - zb) / h).ceil() as usize + 1).max(2);
     let mut bins: Vec<Vec<f32>> = vec![vec![]; nb];
-    for p in pts {
+    for p in rpts {
         let i = (((p[2] - zb) / h).floor().max(0.0) as usize).min(nb - 1);
         bins[i].push((p[0] - cr[0]).hypot(p[1] - cr[1]));
     }
@@ -1266,15 +1254,16 @@ fn fit_prim(hp: &[([f32; 3], bool)], zb: f32, h: f32, op: &Opts, memo: Option<&m
             let zf = if lows { pct(&mut zs, 0.5) } else { pct(&mut zi, 0.5) };
             let zf = if zf < zb + 1.5 * h { zb - 2.0 * h } else { zf };
             let mut ds: Vec<f32> = hp.iter().filter(|q| q.0[2] > f.zt - 3.0 * h).map(|q| f.dxy(q.0[0], q.0[1], q.0[2])).filter(|&d| d > 0.0).collect();
-            let w = if ds.len() < 8 { op.wall } else { pct(&mut ds, 0.9) };
-            f.cav = Some((w.clamp(op.wall, 0.04), zf));
+            // 벽 두께: 테두리 고리 점이 바깥 면에서 안으로 들어온 폭(75 % 분위), WALL_MAX 까지(잡음 띠가 벽을 10 mm 로 부풀리던 것)
+            let w = if ds.len() < 8 { op.wall } else { pct(&mut ds, 0.75) };
+            f.cav = Some((w.clamp(op.wall, WALL_MAX), zf));
         }
         f
     };
     let (fb, fr) = (finish(fb), finish(fr));
     let (sb, sr) = (score(&fb), score(&fr));
     let Some(m) = memo else {
-        return match if (1..=3).contains(&op.kind) { op.kind } else { choose(sb, sr, fr.cav.is_some(), op) } {
+        return match choose(sb, sr, fr.cav.is_some(), circ, op) {
             KIND_BOX => Some(fb),
             KIND_REV => Some(fr),
             _ => None,
@@ -1285,13 +1274,13 @@ fn fit_prim(hp: &[([f32; 3], bool)], zb: f32, h: f32, op: &Opts, memo: Option<&m
     let v = &mut m.vote;
     let (w0, w) = (VOTE_DECAY * v[3], hp.iter().filter(|q| q.1).count().max(1) as f32);
     let avg = |a: f32, b: f32| (w0 * a + w * b) / (w0 + w);
+    let circ = circ.min(1.0);
+    m.round = avg(if w0 > 0.0 { m.round } else { circ }, circ);
     *v = [avg(v[0], sb), avg(v[1], sr), avg(v[2], fr.cav.is_some() as u8 as f32), w0 + w];
-    let kind = if (1..=3).contains(&op.kind) {
-        op.kind
-    } else if m.locked {
+    let kind = if m.locked {
         m.kind
     } else {
-        let k = choose(v[0], v[1], v[2] > 0.5, op);
+        let k = choose(v[0], v[1], v[2] > 0.5, m.round, op);
         m.locked = (k == KIND_BOX || k == KIND_REV) && v[3] >= LOCK_W;
         k
     };
@@ -1316,10 +1305,10 @@ fn fit_prim(hp: &[([f32; 3], bool)], zb: f32, h: f32, op: &Opts, memo: Option<&m
 
 /// 면 종류 고르기(상자 점 몫 sb · 회전체 점 몫 sr · 회전체에 열린 속이 있나): 상자가 뚜렷이 나으면 상자, 열린 속이 있고 회전체가
 /// 나으면 회전체(닫힌 둥근 물체는 칸 채움 면이 더 닮음), 아니면 칸 채움
-fn choose(sb: f32, sr: f32, cav: bool, op: &Opts) -> u8 {
+fn choose(sb: f32, sr: f32, cav: bool, circ: f32, op: &Opts) -> u8 {
     if sb >= op.box_s && sb >= op.box_k * sr {
         KIND_BOX
-    } else if cav && sr >= op.rev_s && sr >= op.rev_k * sb {
+    } else if cav && sr >= op.rev_s && (sr >= op.rev_k * sb || circ <= ROUND_DEV) {
         KIND_REV
     } else {
         KIND_CELLS
@@ -1822,10 +1811,14 @@ mod tests {
     fn kind_by_shares() {
         let op = Opts::default();
         // 문턱(회전체 0.4 · 상자의 1.1 배, 상자 0.5 · 회전체의 1.6 배), 회전체는 열린 속이 있을 때만
-        assert_eq!(choose(0.36, 0.38, true, &op), KIND_CELLS);
-        assert_eq!(choose(0.36, 0.45, true, &op), KIND_REV);
-        assert_eq!(choose(0.36, 0.45, false, &op), KIND_CELLS);
-        assert_eq!(choose(0.7, 0.3, true, &op), KIND_BOX);
+        assert_eq!(choose(0.36, 0.38, true, 1.0, &op), KIND_CELLS);
+        assert_eq!(choose(0.36, 0.45, true, 1.0, &op), KIND_REV);
+        assert_eq!(choose(0.36, 0.45, false, 1.0, &op), KIND_CELLS);
+        assert_eq!(choose(0.7, 0.3, true, 1.0, &op), KIND_BOX);
+        // 둥근 열린 그릇: 상자 몫이 회전체 몫과 비슷해도 회전체, 네모난 것은 그대로 칸 채움
+        assert_eq!(choose(0.57, 0.55, true, 0.03, &op), KIND_REV);
+        assert_eq!(choose(0.57, 0.55, true, 0.10, &op), KIND_CELLS);
+        assert_eq!(choose(0.57, 0.55, false, 0.03, &op), KIND_CELLS);
     }
 
     #[test]

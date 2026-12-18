@@ -99,25 +99,13 @@ pub fn eval(o: &sim::MeshObj, mem: &Path, vo: &serde_json::Value, floor_z: f64) 
     both.extend(sh.iter().flatten().copied());
     j["surf_obs"] = surf(&obs, &gt, &gg);
     j["surf_both"] = surf(&both, &gt, &gg);
-    let mesh = match std::env::var("PAM_MESHX").ok() {
-        // 실험: 기억 파일(관측 점 · 완성 점)로 메시를 다시 짬
-        Some(x) => {
-            let op = infer::mesh::Opts::parse(&x);
-            let shape_on = !x.split(',').any(|k| k == "noshape");
-            let ob: Vec<([f32; 3], [u8; 3])> = obs.iter().map(|p| (*p, [128, 128, 128])).collect();
-            let t0 = std::time::Instant::now();
-            let m = infer::mesh::build_with(if shape_on { sh.as_deref() } else { None }, &ob, Some(kin::DESK_Z as f32), &op);
-            j["mesh_ms"] = serde_json::json!(t0.elapsed().as_secs_f64() * 1e3);
-            m
+    // 기억의 메시 파일: z 를 바닥 원점만큼 되돌림
+    let mesh = vo["mesh"]["path"].as_str().and_then(|p| std::fs::read(mem.join(p)).ok()).and_then(|b| infer::mesh::read_ply(&b)).map(|mut m| {
+        for v in &mut m.v {
+            v[2] += floor_z as f32;
         }
-        // 기억의 메시 파일: z 를 바닥 원점만큼 되돌림
-        None => vo["mesh"]["path"].as_str().and_then(|p| std::fs::read(mem.join(p)).ok()).and_then(|b| infer::mesh::read_ply(&b)).map(|mut m| {
-            for v in &mut m.v {
-                v[2] += floor_z as f32;
-            }
-            m
-        }),
-    };
+        m
+    });
     if let Some(m) = mesh.filter(|m| !m.t.is_empty()) {
         let ms = infer::mesh::sample(&m, GT_N);
         j["surf_mesh"] = surf(&ms, &gt, &gg);

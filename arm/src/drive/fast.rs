@@ -896,6 +896,9 @@ impl<'m> Sess<'m> {
             let (Some(qg), Some(tip), Some(u), Some(ap)) = (rad(&c["q_deg"]), v3_of(&c["tip_mm"]), v3_of(&c["close_dir"]), v3_of(&c["approach"])) else { continue };
             let tip = tip.map(|x| x / 1000.0);
             let gopen = qg[5];
+            // 놓을 때 벌림: 쥔 폭 + 턱마다 GRIP_MARGIN(가장 큰 벌림까지), 쥘 때 벌림보다 좁지 않게. 기억 가운데가 ±10 mm 틀리거나
+            // 못 본 손잡이가 턱 옆에 있어도 벌리며 · 물러서며 걸리지 않게
+            let grel = c["width_mm"].as_f64().and_then(|w| self.info.jaw.open_for((w / 1000.0 + 2.0 * GRIP_MARGIN).min(self.info.jaw.jaw.max_open))).map_or(gopen, |g| g.max(gopen));
             // 쥐는 각: 쥘 자리 폭 − SQUEEZE(grasps 의 grip_close_deg)
             let gc = c["grip_close_deg"].as_f64().map_or(GRIP_RANGE.0, f64::to_radians);
             let tilt = tilt_of(&qg);
@@ -926,7 +929,7 @@ impl<'m> Sess<'m> {
             // 놓는 자세에서 벌린 집게(손목 몸체 · 턱 상자)와 다른 물체의 틈: 15 mm 안이면 벌점
             let n_obj = self.info.obj_body.len();
             for pl in places.iter_mut() {
-                self.rig.kin_set(&with(pl.2, gopen));
+                self.rig.kin_set(&with(pl.2, grel));
                 let mut near = f64::INFINITY;
                 for (gi, bb) in &self.info.arm_geoms {
                     let pn = &self.info.pname[*gi];
@@ -960,7 +963,7 @@ impl<'m> Sess<'m> {
                     .iter()
                     .find_map(|b| ik(kin::sub(tp, kin::scale(axp, *b)), up, qp, tl))
                     .or_else(|| ik(kin::add(tp, [0.0, 0.0, 0.04]), up, qp, tl))
-                    .map(|q| with(q, gopen))
+                    .map(|q| with(q, grel))
                 else {
                     continue;
                 };
@@ -1019,7 +1022,7 @@ impl<'m> Sess<'m> {
                     }
                     push("above", qa, 1.0, &mut ks);
                     push("lower", with(qp, gc), 1.2, &mut ks);
-                    push("open", with(qp, gopen), 0.7, &mut ks);
+                    push("open", with(qp, grel), 0.7, &mut ks);
                     push("retreat", qr, 1.0, &mut ks);
                     let mut t0 = 0.0;
                     let segs = ks

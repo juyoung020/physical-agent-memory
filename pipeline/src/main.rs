@@ -3453,7 +3453,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
                     kept.or_else(|| infer::mesh::build_next(sp.as_deref(), &obs, desk, moved.is_some(), &mut h).map(|b| {
                         let kind = ["", "상자", "회전체", "칸 채움"][b.kind as usize];
                         let churn = b.churn_mm.map_or(String::new(), |c| format!(" · 앞 판과 {c:.1} mm"));
-                        common::info!("메시 #{id} 판 {}: {kind}{churn} · 종류 바뀜 {} · 증거 상자 {:.2} 회전체 {:.2} 열린 속 {:.2} 무게 {:.0}", h.n, h.flips, h.vote[0], h.vote[1], h.vote[2], h.vote[3]);
+                        common::info!("메시 #{id} 판 {}: {kind}{churn} · 종류 바뀜 {} · 증거 상자 {:.2} 회전체 {:.2} 열린 속 {:.2} 둥긂 {:.3} 무게 {:.0}", h.n, h.flips, h.vote[0], h.vote[1], h.vote[2], h.round, h.vote[3]);
                         b.mesh
                     }))
                 };

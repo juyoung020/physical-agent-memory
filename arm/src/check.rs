@@ -64,7 +64,6 @@ pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<serde_json::Value, 
     // 겉면(관측 점 · 관측 + 완성 점 · 메시): [acc, comp, f5] 합과 수
     let mut sf = [[0f64; 3]; 3];
     let mut nsf = [0usize; 3];
-    let mut mesh_ms = vec![];
     let mem_dir = if mem.is_dir() { mem.to_path_buf() } else { mem.parent().unwrap_or(Path::new(".")).to_path_buf() };
     for (i, t) in sc.objs.iter().enumerate() {
         let row = match ti[i] {
@@ -110,9 +109,6 @@ pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<serde_json::Value, 
                             nsf[k] += 1;
                         }
                     }
-                    if let Some(x) = s["mesh_ms"].as_f64() {
-                        mesh_ms.push(x);
-                    }
                     r["shape"] = s;
                 }
                 r
@@ -123,7 +119,6 @@ pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<serde_json::Value, 
     }
     let mean = |v: &[f64]| if v.is_empty() { serde_json::Value::Null } else { serde_json::json!(v.iter().sum::<f64>() / v.len() as f64) };
     ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    mesh_ms.sort_by(|a: &f64, b| a.partial_cmp(b).unwrap());
     let surface: serde_json::Map<String, serde_json::Value> = ["obs", "obs_shape", "mesh"]
         .iter()
         .enumerate()
@@ -144,7 +139,6 @@ pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<serde_json::Value, 
         "hidden_cd_obs_mm": mean(&h_obs), "hidden_cd_shape_mm": mean(&h_shape), "hidden_cd_mesh_mm": mean(&h_mesh), "shaped": n_shape,
         "shape_ms_median": ms.get(ms.len() / 2).copied(), "shape_ms_max": ms.last().copied(),
         "surface": surface,
-        "mesh_ms_median": mesh_ms.get(mesh_ms.len() / 2).copied(),
         "objects": rows, "extra_objects": extra,
     }))
 }
@@ -158,8 +152,8 @@ pub fn print(j: &serde_json::Value) {
         f1(&j["hidden_cd_obs_mm"]), f1(&j["hidden_cd_shape_mm"]), j["shaped"], f1(&j["shape_ms_median"]), f1(&j["shape_ms_max"]));
     let s = &j["surface"];
     let g = |k: &str| format!("{}/{}/{}", f1(&s[k]["acc_mm"]), f1(&s[k]["comp_mm"]), s[k]["f5"].as_f64().map_or("-".into(), |x| format!("{:.0}%", x * 100.0)));
-    println!("겉면(정확 · 빠짐 mm · F@5mm): 관측 점 {} · 관측+완성 점 {} · 메시 {} · 메시 짜기 중앙 {} ms · 가려진 CD 메시 {} mm",
-        g("obs"), g("obs_shape"), g("mesh"), f1(&j["mesh_ms_median"]), f1(&j["hidden_cd_mesh_mm"]));
+    println!("겉면(정확 · 빠짐 mm · F@5mm): 관측 점 {} · 관측+완성 점 {} · 메시 {} · 가려진 CD 메시 {} mm",
+        g("obs"), g("obs_shape"), g("mesh"), f1(&j["hidden_cd_mesh_mm"]));
     for r in j["objects"].as_array().unwrap() {
         match r["id"].as_u64() {
             Some(id) => {
