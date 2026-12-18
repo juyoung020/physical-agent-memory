@@ -12,8 +12,6 @@ use super::*;
 const ROUNDS: usize = 12;
 /// 묶음 판정: 집게 끝이 닫는 · 여는 키에서 이만큼 안이면 같은 국면(m)
 const NEAR: f64 = 0.10;
-/// 집게 닫음 각(rad, −10°)
-const GRIP_CLOSED: f64 = -0.17453;
 
 /// 평가한 프로그램 하나
 #[derive(Clone)]
@@ -62,7 +60,7 @@ fn cost(rep: &Value, dur: f64) -> f64 {
 /// 프로그램(라디안 절대값 키) → 컴파일할 JSON(보간 · 시간 맞춤은 처음 프로그램 것)
 fn prog_json(keys: &[Seg], base: &Value) -> Value {
     let mut j = json!({"keys": keys.iter().map(|s| json!({"label": s.label, "t": s.t1, "q": s.q})).collect::<Vec<_>>()});
-    for k in ["interp", "retime"] {
+    for k in ["interp"] {
         if let Some(v) = base.get(k) {
             j[k] = v.clone();
         }
@@ -587,7 +585,7 @@ impl<'m> Sess<'m> {
     fn keep_last(&mut self, start: &Snap, ev: &Ev, goal: &Goal) {
         let mut p = ev.prog.clone();
         p.cmds.truncate(ev.done);
-        self.last = Some(Rec { start: start.clone(), start_t: 0.0, prog: p, goal: goal.clone(), park: ev.park.clone() });
+        self.last = Some(Rec { start: start.clone(), start_t: 0.0, prog: p, goal: goal.clone(), park: ev.park.clone(), ok: ev.ok() });
         self.rig.load(&self.cur);
     }
 
@@ -617,6 +615,14 @@ impl<'m> Sess<'m> {
                     }
                 }
                 c["fix"] = json!({"move_tip_mm": fix, "apply": ap});
+            } else {
+                // 방향 없는 실패: 다음에 할 일 한 줄
+                let why = f["why"].as_str().unwrap_or("");
+                c["next"] = if why.contains("beyond its limit") {
+                    json!(format!("set that joint inside its range (info.range) in key {}", f["kf"].as_str().unwrap_or("")))
+                } else {
+                    json!(format!("no single tip move fixes this; send {{\"cmd\":\"solve\",\"program\":<this program>,\"free\":[\"{}\"]}} to search moves, raises and slower timing, or change the keys of {}", f["kf"].as_str().unwrap_or(""), f["kf"].as_str().unwrap_or("")))
+                };
             }
             if let Some(n) = rep["failures"].as_array().map(|v| v.len()).filter(|&n| n > 1) {
                 c["more_failures"] = json!(n - 1);
@@ -647,6 +653,9 @@ impl<'m> Sess<'m> {
         if let Some(s) = rep.get("stopped") {
             c["stopped"] = s.clone();
         }
+        if let Some(r) = rep.get("speed").and_then(|s| s.get("retimed")) {
+            c["retimed"] = r.clone();
+        }
         c["more"] = json!("\"level\": 2-6 for events, key table, target, hint, trace");
         c
     }
@@ -661,7 +670,8 @@ impl<'m> Sess<'m> {
     /// solve: 프로그램을 돌리고 고치기 고리를 도구 안에서 돈다
     pub(super) fn solve_cmd(&mut self, a: &Value) -> Result<Value, String> {
         let wall = Instant::now();
-        let p = a.get("program").unwrap_or(a);
+        let p = a.get("program").ok_or("solve: program (a run program: keys, goal, …)")?;
+        known(p, "solve: program", RUN_F)?;
         let mut p = p.clone();
         if p.get("goal").is_none() {
             if let Some(g) = a.get("goal") {
@@ -710,8 +720,12 @@ impl<'m> Sess<'m> {
     /// draft: 대상 · 놓을 자리 → 키 프로그램 뼈대 여럿(쥘 자리 × 놓을 때 돌림 × 지나는 자세)을 물리로 고르고 solve 로 마저 고친다
     pub(super) fn draft_cmd(&mut self, a: &Value) -> Result<Value, String> {
         let wall = Instant::now();
-        let ti = a.get("target").and_then(Value::as_u64).ok_or("draft: target (scene object id)")? as usize;
-        let pour = a.get("pour_into").and_then(Value::as_u64).map(|x| x as usize);
+        let tv = a.get("target").ok_or("draft: target (scene object id, or memory object \"O<n>\")")?;
+        let ti = self.scene_index(tv, "draft: target")?;
+        let pour = match a.get("pour_into") {
+            Some(v) => Some(self.scene_index(v, "draft: pour_into")?),
+            None => None,
+        };
         if let Some(pi) = pour {
             if pi >= self.info.obj_body.len() || pi == ti || self.info.geo[pi].ms.hollow.is_none() {
                 return Err(format!("draft: pour_into {pi} must be another open vessel in the scene"));
@@ -719,11 +733,15 @@ impl<'m> Sess<'m> {
         }
         let place_given: Option<[f64; 2]> = a.get("place_mm").and_then(|x| serde_json::from_value::<[f64; 2]>(x.clone()).ok()).map(|p| p.map(|x| x / 1000.0));
         if place_given.is_none() && pour.is_none() {
-            return Err("draft: place_mm [x, y]".into());
+            return Err("draft: place_mm [x, y] (where the object's body centre should end up, mm), or pour_into".into());
         }
         let lift = a.get("lift_mm").and_then(Value::as_f64).unwrap_or(60.0) / 1000.0;
         let only = a.get("grasp").and_then(Value::as_str);
-        let mut gq = json!({"id": ti, "n": 8});
+        // 기억 물체면 그 메쉬로 쥘 자리를 찾고(실물 팔이 가진 것), 물리는 맞춘 시뮬 물체로 본다
+        let mut gq = match tv.as_str().filter(|s| s.starts_with('O')) {
+            Some(m) => json!({"mem": m, "n": 8}),
+            None => json!({"id": ti, "n": 8}),
+        };
         if let Some(t) = a.get("tilt_deg") {
             gq["tilt_deg"] = t.clone();
         }
@@ -764,9 +782,19 @@ impl<'m> Sess<'m> {
             let (Some(qg), Some(tip), Some(u), Some(ap)) = (rad(&c["q_deg"]), v3_of(&c["tip_mm"]), v3_of(&c["close_dir"]), v3_of(&c["approach"])) else { continue };
             let tip = tip.map(|x| x / 1000.0);
             let gopen = qg[5];
+            // 쥐는 각: 쥘 자리 폭 − SQUEEZE(grasps 의 grip_close_deg)
+            let gc = c["grip_close_deg"].as_f64().map_or(GRIP_RANGE.0, f64::to_radians);
             let tilt = tilt_of(&qg);
             let pre = rad(&c["pre"]["q_deg"]).unwrap_or(qg);
-            let ql = ik(kin::add(tip, [0.0, 0.0, lift + 0.02]), u, q5(&qg), tilt).map(|q| with(q, GRIP_CLOSED)).unwrap_or(with(q5(&pre), GRIP_CLOSED));
+            // 들기: lift + 20 mm 부터 5 mm 씩 낮춰 lift 까지 IK 가 풀리는 첫 높이, 없으면 물러선 자세(이름에 적는다)
+            let up_to = |p0: V3, u: V3, seed: [f64; 5], tl: f64, from: f64, to: f64| -> Option<[f64; 5]> {
+                let n = ((from - to) / 0.005).round().max(0.0) as usize;
+                (0..=n).find_map(|k| ik(kin::add(p0, [0.0, 0.0, from - 0.005 * k as f64]), u, seed, tl))
+            };
+            let (ql, lift_note) = match up_to(tip, u, q5(&qg), tilt, lift + 0.02, lift) {
+                Some(q) => (with(q, gc), ""),
+                None => (with(q5(&pre), gc), ", lift = pre pose"),
+            };
             // 놓는 자세: 몸통 가운데를 놓을 자리에, 쥔 자세를 세로축으로 turn 만큼 돌린 것. 접근 축이 어긋난 만큼 물체가 기운다
             let off = kin::sub(tip, bc);
             let mut places: Vec<(f64, f64, [f64; 5])> = turns
@@ -801,18 +829,33 @@ impl<'m> Sess<'m> {
             }
             self.rig.load(&self.cur);
             places.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for (_, tn, qp) in places.into_iter().take(if pour.is_some() { 1 } else { 3 }) {
+            let keep = if pour.is_some() { 1 } else { 3 };
+            let mut kept = 0;
+            for (_, tn, qp) in places {
+                if kept == keep {
+                    break;
+                }
                 let tp = robot.tcp(&with(qp, 0.0)).p;
                 let up = rz(u, tn);
                 let tl = tilt_of(&with(qp, 0.0));
-                let qa = ik(kin::add(tp, [0.0, 0.0, lift + 0.02]), up, qp, tl).map(|q| with(q, GRIP_CLOSED)).unwrap_or(with(qp, GRIP_CLOSED));
+                // 놓기 위: lift + 20 mm 부터 20 mm 까지 풀리는 첫 높이. 물러서기: 접근 축을 거슬러 60 · 40 · 20 mm, 안 되면 40 mm 위.
+                // 둘 중 하나라도 없으면 이 놓는 자세는 버린다(물체를 낮게 끌거나 집게가 물체에 걸친 채 끝나지 않게)
+                let Some(qa) = up_to(tp, up, qp, tl, lift + 0.02, 0.02).map(|q| with(q, gc)) else { continue };
                 let axp = kin::col(&robot.tcp(&with(qp, 0.0)).r, 0);
-                let qr = ik(kin::sub(tp, kin::scale(axp, 0.06)), up, qp, tl).map(|q| with(q, gopen)).unwrap_or(with(q5(&qa), gopen));
-                let hi = |q: &[f64; 6]| [q[0], -0.5236, -0.5236, 0.0, q[4], GRIP_CLOSED];
+                let Some(qr) = [0.06, 0.04, 0.02]
+                    .iter()
+                    .find_map(|b| ik(kin::sub(tp, kin::scale(axp, *b)), up, qp, tl))
+                    .or_else(|| ik(kin::add(tp, [0.0, 0.0, 0.04]), up, qp, tl))
+                    .map(|q| with(q, gopen))
+                else {
+                    continue;
+                };
+                kept += 1;
+                let hi = |q: &[f64; 6]| [q[0], -0.5236, -0.5236, 0.0, q[4], gc];
                 let (ul, ua) = (hi(&ql), hi(&qa));
                 let mut mid: [f64; 6] = std::array::from_fn(|j| 0.5 * (ul[j] + qa[j]));
                 mid[2] -= 0.35;
-                mid[5] = GRIP_CLOSED;
+                mid[5] = gc;
                 // 다가가기: 쉬는 자세에서 바로 · 먼저 들어 올림 · 들어 올려 돌린 뒤(받침 뒤 · 물체 사이)
                 let rest = self.reset_snap.target;
                 let rise = |q: &[f64; 6]| [q[0], -0.5236, -0.5236, 0.0, q[4], rest[5]];
@@ -825,7 +868,7 @@ impl<'m> Sess<'m> {
                         .pour_poses(ti, pi, bc, &tip_pose, q5(&ql))
                         .into_iter()
                         .map(|(nm, qc, qpour)| {
-                            let (c, pr) = (with(qc, GRIP_CLOSED), with(qpour, GRIP_CLOSED));
+                            let (c, pr) = (with(qc, gc), with(qpour, gc));
                             (nm, vec![c, pr, pr, c])
                         })
                         .collect();
@@ -845,7 +888,7 @@ impl<'m> Sess<'m> {
                     }
                     push("pre", with(q5(&pre), gopen), 1.5, &mut ks);
                     push("down", qg, 1.2, &mut ks);
-                    push("close", with(q5(&qg), GRIP_CLOSED), 0.8, &mut ks);
+                    push("close", with(q5(&qg), gc), 0.8, &mut ks);
                     push("lift", ql, 1.0, &mut ks);
                     if pour.is_some() {
                         // 그릇을 세운 채 나른다(손목을 펴는 들어 올림 자세는 물을 쏟는다)
@@ -858,7 +901,7 @@ impl<'m> Sess<'m> {
                         }
                     }
                     push("above", qa, 1.0, &mut ks);
-                    push("lower", with(qp, GRIP_CLOSED), 1.2, &mut ks);
+                    push("lower", with(qp, gc), 1.2, &mut ks);
                     push("open", with(qp, gopen), 0.7, &mut ks);
                     push("retreat", qr, 1.0, &mut ks);
                     let mut t0 = 0.0;
@@ -870,7 +913,7 @@ impl<'m> Sess<'m> {
                             s
                         })
                         .collect();
-                    progs.push((format!("grasp {id}, approach {aname}, place turned {:.0}°, transit {tname}", tn.to_degrees()), segs, id.clone()));
+                    progs.push((format!("grasp {id}, approach {aname}, place turned {:.0}°, transit {tname}{lift_note}", tn.to_degrees()), segs, id.clone()));
                 }
             }
         }

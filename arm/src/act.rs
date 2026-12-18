@@ -30,7 +30,7 @@ const RISE: f64 = 0.08;
 /// 들기 높이 후보(집는 자리 위, m): 앞 것부터 IK 가 풀리는 첫 높이
 const LIFT_UP: [f64; 3] = [0.12, 0.09, 0.07];
 /// 쥐는 세기: 닫힌 각에서 두 턱 벌림 = 폭 − 이것(m). 물리에서 3 mm 로만 되는 집기보다 8 mm 로만 되는 집기가 많다
-const SQUEEZE: f64 = 0.008;
+const SQUEEZE: f64 = crate::drive::SQUEEZE;
 /// 집는 자세 · 닫힌 자세에서 두 턱 가장 낮은 꼭짓점이 책상 위 이만큼(m) 이상
 const JAW_FLOOR: f64 = 0.003;
 /// 구간마다 관절 보간 걸음
@@ -210,6 +210,8 @@ struct Gripper<'a> {
     jaw_body: usize,
     /// arm_points 와 같은 순서의 턱 메쉬 geom
     jaws: Vec<JawGeom>,
+    /// 물리 패드 틈 표(집게 각 rad, 두 패드 사이 m): 물체에 닿는 것은 패드다(drive::pad_gaps, 팔 자세와 무관)
+    pads: Vec<(f64, f64)>,
 }
 
 impl<'a> Gripper<'a> {
@@ -237,7 +239,7 @@ impl<'a> Gripper<'a> {
             }
             jaws.push(JawGeom { body, k, moving: name == JAW_MOVING, verts, mult });
         }
-        Gripper { rd, robot, jaw_body, jaws }
+        Gripper { rd, robot, jaw_body, jaws, pads: vec![] }
     }
 
     /// frames 에서 닫는 축(close_axis 와 같은 값)
@@ -339,19 +341,26 @@ impl<'a> Gripper<'a> {
         z
     }
 
-    /// 벌림이 want 이상인 가장 작은 집게 각과 그 각의 틈 가운데(gap 의 둘째 값)(없으면 None), 가장 큰 벌림
-    fn open_for(&self, q5: &[f64; 5], want: f64) -> (Option<(f64, f64)>, f64) {
-        let mut best = 0.0f64;
-        let mut g = GRIP_RANGE.0;
-        while g <= GRIP_RANGE.1 {
-            let (w, mid) = self.gap(&[q5[0], q5[1], q5[2], q5[3], q5[4], g]);
-            best = best.max(w);
-            if w >= want {
-                return (Some((g, mid)), best);
-            }
-            g += 0.02;
+    fn with_pads(mut self, pads: Vec<(f64, f64)>) -> Self {
+        self.pads = pads;
+        self
+    }
+    /// 패드 틈이 want 이상인 가장 작은 집게 각
+    fn pad_open(&self, want: f64) -> Option<f64> {
+        self.pads.iter().find(|x| x.1 >= want).map(|x| x.0)
+    }
+    /// 패드 틈이 want 가 되는 집게 각(표 사이는 곧게, 끝까지 닫아도 넓으면 가장 닫힌 각)
+    fn pad_close(&self, want: f64) -> f64 {
+        let t = &self.pads;
+        match t.iter().position(|x| x.1 >= want) {
+            None => t.last().map_or(GRIP_RANGE.1, |x| x.0),
+            Some(0) => t[0].0,
+            Some(k) => t[k - 1].0 + (t[k].0 - t[k - 1].0) * (want - t[k - 1].1) / (t[k].1 - t[k - 1].1).max(1e-9),
         }
-        (None, best)
+    }
+    /// 패드가 벌어지는 가장 큰 틈(m)
+    fn pad_max(&self) -> f64 {
+        self.pads.iter().map(|x| x.1).fold(0.0, f64::max)
     }
 }
 
@@ -362,15 +371,15 @@ fn mm3(p: V3) -> [f64; 3] {
     p.map(|x| r1(x * 1000.0))
 }
 
-/// 집게 최대 벌림(m): 팔 자세와 무관해 쉬는 자세에서 잰다
+/// 집게 최대 벌림(m): 두 패드 사이(물리에서 물체에 닿는 면)
 fn max_open(g: &Gripper) -> f64 {
-    g.open_for(&[0.0, -1.0, 1.0, 1.0, 0.0], f64::INFINITY).1
+    g.pad_max()
 }
 
 pub fn objects(mem: &Path, floor_z: f64, robot_xml: &Path) -> Result<Value, String> {
     let robot = kin::load(robot_xml)?;
     let rd = Renderer::new(robot_xml, 4, 4)?;
-    let g = Gripper::new(&rd, &robot);
+    let g = Gripper::new(&rd, &robot).with_pads(crate::drive::pad_gaps(robot_xml)?);
     let open = max_open(&g);
     let (objs, _) = source(mem, floor_z)?;
     let list: Vec<Value> = objs
@@ -435,13 +444,10 @@ fn grasp_ik_roll(robot: &Robot, ik: &Ik, g: &Gripper, t: &Obj, slack: f64, a: V3
         }
         q[4] = bq;
         // 찾은 각이면 open_for 가 이미 잰 틈 가운데를 그대로 쓴다
-        let found = g.open_for(&q, t.wid + GRIP_CLEAR + slack).0;
-        grip_open = found.map(|x| x.0).unwrap_or(GRIP_RANGE.1);
+        // 벌림은 패드 틈으로(물체에 닿는 면), 틈 가운데 자리는 턱 메쉬로
+        grip_open = g.pad_open(t.wid + GRIP_CLEAR + slack).unwrap_or(GRIP_RANGE.1);
         let qq = [q[0], q[1], q[2], q[3], q[4], grip_open];
-        let mid = match found {
-            Some((_, m)) => m,
-            None => g.gap(&qq).1,
-        };
+        let mid = g.gap(&qq).1;
         let c = g.close_axis(&qq);
         // 틈 가운데(기준점 + c·mid)가 물체 가운데에 오도록 기준점 목표를 옮긴다
         tgt = [t.c[0] - c[0] * mid, t.c[1] - c[1] * mid, gz];
@@ -450,16 +456,9 @@ fn grasp_ik_roll(robot: &Robot, ik: &Ik, g: &Gripper, t: &Obj, slack: f64, a: V3
     Some((qg, tgt, err, grip_open))
 }
 
-/// 닫힌 각: grip_open 에서 0.02 rad 씩 닫으며 두 턱 벌림이 폭 − SQUEEZE 이하가 되는 첫 각, 못 찾으면 가장 닫힌 각
-fn close_for(g: &Gripper, qg: &[f64; 5], grip_open: f64, wid: f64) -> f64 {
-    let mut ang = grip_open;
-    while ang >= GRIP_RANGE.0 {
-        if g.gap(&[qg[0], qg[1], qg[2], qg[3], qg[4], ang]).0 <= wid - SQUEEZE {
-            return ang;
-        }
-        ang -= 0.02;
-    }
-    GRIP_RANGE.0
+/// 닫힌 각: 두 패드 틈이 폭 − SQUEEZE 가 되는 각(drive grip close · grasps · draft 와 같은 쥐는 세기)
+fn close_for(g: &Gripper, _qg: &[f64; 5], grip_open: f64, wid: f64) -> f64 {
+    g.pad_close(wid - SQUEEZE).clamp(GRIP_RANGE.0, grip_open)
 }
 
 /// 풀린 집는 자세
@@ -508,9 +507,24 @@ fn grasp_json(g: &Gripper, cfg: &str, tilt: f64, a: V3, pre: f64, gr: &Grasp) ->
     })
 }
 
-/// 경유점 JSON
+/// 경유점 JSON(도, pam-arm drive 와 같은 단위)
 fn wps_json(robot: &Robot, wps: &[(&str, [f64; 6])]) -> Value {
-    json!(wps.iter().map(|(n, q)| json!({"name": n, "q_rad": q.map(|x| (x * 1e4).round() / 1e4), "tcp_mm": mm3(robot.tcp(q).p)})).collect::<Vec<_>>())
+    json!(wps.iter().map(|(n, q)| json!({"name": n, "q_deg": q.map(|x| (x.to_degrees() * 100.0).round() / 100.0), "tcp_mm": mm3(robot.tcp(q).p)})).collect::<Vec<_>>())
+}
+
+/// 경유점을 pam-arm drive 의 run 키 프로그램으로: 구간 시간 = 가장 크게 도는 관절 ÷ 1 rad/s(0.8 s 이상). 첫 키 = 시작 자세
+fn wps_program(wps: &[(&str, [f64; 6])]) -> Value {
+    let mut prev = wps.first().map_or([0.0; 6], |x| x.1);
+    let keys: Vec<Value> = wps
+        .iter()
+        .skip(1)
+        .map(|(n, q)| {
+            let d = (0..6).map(|j| (q[j] - prev[j]).abs()).fold(0.0, f64::max);
+            prev = *q;
+            json!({"label": n, "dt": (d.clamp(0.8, 3.0) * 100.0).round() / 100.0, "q": q.map(|x| (x.to_degrees() * 100.0).round() / 100.0)})
+        })
+        .collect();
+    json!({"keys": keys})
 }
 
 pub struct PickOpt<'a> {
@@ -619,16 +633,15 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
         let h_src = sc.spawn(|| source(o.mem, o.floor_z));
         let h_scene = o.scene.map(|p| sc.spawn(move || sim::load_scene(p)));
         let h_rd = sc.spawn(|| Renderer::new(o.robot, 4, 4));
+        let h_pads = sc.spawn(|| crate::drive::pad_gaps(o.robot));
         let robot = kin::load(o.robot);
         let rd = h_rd.join().unwrap();
-        let open = match (&robot, &rd) {
-            (Ok(robot), Ok(rd)) => max_open(&Gripper::new(rd, robot)),
-            _ => 0.0,
-        };
-        (robot, rd, h_src.join().unwrap(), h_scene.map(|h| h.join().unwrap()), open)
+        let pads = h_pads.join().unwrap();
+        (robot, rd, h_src.join().unwrap(), h_scene.map(|h| h.join().unwrap()), pads)
     });
     let (robot, rd) = (robot?, rd?);
-    let g = Gripper::new(&rd, &robot);
+    let g = Gripper::new(&rd, &robot).with_pads(open?);
+    let open = max_open(&g);
     let (objs, src_scene) = src?;
     // 기억의 폭은 작게 잡히기도 해서 더 벌린다(장면 물체는 폭이 정확)
     let slack = if src_scene.is_some() { 0.0 } else { OPEN_SLACK };
@@ -659,7 +672,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     let gz = (t.top - (0.025f64).min(h / 2.0)).max(kin::DESK_Z + 0.008);
     // 물체 방향(받침에서, 바깥으로 기울일 쪽)과 팔 자세 씨앗: 앞으로 뻗기, 안 되면 받침 위로 넘겨 뒤로 뻗기(kin::Robot::reach_seeds)
     let bear = t.c[1].atan2(t.c[0]);
-    let q0 = scene.as_ref().map(|s| s.q0).unwrap_or([0.0, -1.79, 1.674, 1.14, 0.0, -0.164]);
+    let q0 = scene.as_ref().map(|s| s.q0).unwrap_or(sim::REST_Q);
     let configs = robot.reach_seeds([t.c[0], t.c[1], gz], [q0[1], q0[2], q0[3]]);
     let full = |j: &[f64; 5], gr: f64| [j[0], j[1], j[2], j[3], j[4], gr];
     let start = full(&[q0[0], q0[1], q0[2], q0[3], q0[4]], q0[5]);
@@ -734,7 +747,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                         "status": if n_hits == 0 { "ok" } else { "collision" },
                         "object": obj,
                         "grasp": grasp_json(&g, cfg, tilt_deg, a, pre, &gr),
-                        "waypoints": wps_json(&robot, &wps),
+                        "waypoints": wps_json(&robot, &wps), "program": wps_program(&wps),
                         "checked": checked(steps),
                         "collision_points": n_hits,
                         "collisions": hits,
@@ -813,6 +826,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                     if let Some(c) = cands.get(pick) {
                         j["result"] = runs[pick].json.clone();
                         j["waypoints"] = wps_json(&robot, &c.wps);
+                        j["program"] = wps_program(&c.wps);
                         if best.is_some() {
                         j["trajectory"] = json!({"rate_hz": phys::CMD_HZ, "joints": kin::JOINTS, "units": "rad",
                             "q_rad": runs[pick].traj.iter().map(|q| q.map(|x| (x * 1e5).round() / 1e5)).collect::<Vec<_>>()});
@@ -834,6 +848,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                         out["status"] = json!("ok");
                         out["grasp"] = c.grasp.clone();
                         out["waypoints"] = wps_json(&robot, &c.wps);
+                        out["program"] = wps_program(&c.wps);
                         out["checked"] = checked(steps);
                         out["collision_points"] = json!(n_hits);
                         out["collisions"] = json!(hits);
@@ -853,7 +868,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
         let mut rd = Renderer::new(o.robot, 640, 480)?;
         let mut files = vec![];
         for (k, w) in wps.iter().enumerate() {
-            let q: Vec<f64> = w["q_rad"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+            let q: Vec<f64> = w["q_deg"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap().to_radians()).collect();
             let shot = rd.render(&robot, sc, &[q[0], q[1], q[2], q[3], q[4], q[5]]);
             let f = dir.join(format!("{k}_{}.png", w["name"].as_str().unwrap_or("")));
             image::save_buffer(&f, &shot.rgb, 640, 480, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())?;

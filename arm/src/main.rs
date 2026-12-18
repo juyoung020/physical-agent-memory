@@ -262,7 +262,7 @@ fn main() {
             let shots = opt("--shots").map(PathBuf::from);
             act::plan_pick(&act::PickOpt { mem: Path::new(mem), id, floor_z: fz, robot: &robot, scene: sc.as_deref(), shots: shots.as_deref(), record: 0, at: opt("--at").and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0) / 1000.0 })
         };
-        println!("{}", serde_json::to_string_pretty(&j.unwrap_or_else(|e| fail(&e))).unwrap());
+        println!("{}", serde_json::to_string(&j.unwrap_or_else(|e| fail(&e))).unwrap());
         return;
     }
     let a = args();

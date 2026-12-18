@@ -1,5 +1,4 @@
 assets ../../data/sim/gso
-q -0.0092 -1.790 1.674 1.140 0.0015 -0.164
 path ring
 mesh Room_Essentials_Mug_White_Yellow 0.22 0.10 1.0
 mesh Threshold_Porcelain_Teapot_White 0.34 -0.18 2.2

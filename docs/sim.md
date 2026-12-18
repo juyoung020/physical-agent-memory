@@ -8,7 +8,7 @@ Desk scene for testing the memory without the real arm. `pam-arm --sim` renders 
 
 ```text
 assets <dir>                   folder with the object folders (relative to the scene file)
-q <6 joints, rad>              start pose (sweep seed)
+q <6 joints, rad>              start pose (sweep seed; default = the rest pose 0 -1.72 1.60 1.20 0 -0.164, within the joint limits with the pads 14 mm above the desk)
 mesh <folder> x y yaw [scale]  object: bottom on the desk, centred at x y (m), turned about z (rad)
 desk x0 x1 y0 y1               desk rectangle (m, default -0.6 1.1 -1.0 1.0)
 path grid | ring | around      sweep (default grid)

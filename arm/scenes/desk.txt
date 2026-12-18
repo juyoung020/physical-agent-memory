@@ -1,6 +1,5 @@
 # 시뮬 책상: Google Scanned Objects(CC BY 4.0) 10 개. 물체 폴더는 data/sim/gso(git 밖, docs/sim.md 의 내려받기)
 assets ../../data/sim/gso
-q -0.0092 -1.790 1.674 1.140 0.0015 -0.164
 mesh Cole_Hardware_Mug_Classic_Blue          0.26 -0.22  0.4
 mesh Room_Essentials_Mug_White_Yellow        0.44  0.20 -1.2
 mesh Threshold_Bead_Cereal_Bowl_White        0.38 -0.02  0.0

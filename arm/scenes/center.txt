@@ -1,6 +1,5 @@
 # 받침 둘레 책상: 팔이 책상 가운데, Google Scanned Objects(CC BY 4.0) 12 개가 사방(방향 0–330°, 30° 간격, 반지름 0.22–0.31 m), 책상은 받침 사방 1 m 넘게. 물체 폴더는 data/sim/gso
 assets ../../data/sim/gso
-q -0.0092 -1.790 1.674 1.140 0.0015 -0.164
 desk -1.1 1.1 -1.0 1.0
 path around
 mesh Crayola_Crayons_Washable_24_crayons       0.260  0.000 -0.5

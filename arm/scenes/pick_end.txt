@@ -1,5 +1,4 @@
 # 긴 물체를 한쪽 끝에서 쥐어 드는 시험 책상(--pick 0 --pick-at 35): 필통(105 × 44 mm)이 팔에서 앞으로 길게 놓임. 물체 폴더는 data/sim/gso(git 밖)
 assets ../../data/sim/gso
-q -0.0092 -1.790 1.674 1.140 0.0015 -0.164
 mesh Wishbone_Pencil_Case                    0.27  0.02  0.0  0.5
 mesh Cole_Hardware_Mug_Classic_Blue          0.38 -0.16  0.4

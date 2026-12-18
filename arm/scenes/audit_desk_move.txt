@@ -1,6 +1,5 @@
 # 감사(docs/map_audit.md): desk.txt 에서 흰·노랑 머그를 (0.44, 0.20) → (0.52, −0.08) 로 옮긴 장면
 assets ../../data/sim/gso
-q -0.0092 -1.790 1.674 1.140 0.0015 -0.164
 mesh Cole_Hardware_Mug_Classic_Blue          0.26 -0.22  0.4
 mesh Room_Essentials_Mug_White_Yellow        0.52 -0.08 -1.2
 mesh Threshold_Bead_Cereal_Bowl_White        0.38 -0.02  0.0

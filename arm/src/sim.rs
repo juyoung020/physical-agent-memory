@@ -56,7 +56,7 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
     let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("."));
     let mut assets = base.to_path_buf();
-    let mut s = Scene { q0: [0.0, -1.79, 1.67, 1.14, 0.0, -0.16], objs: vec![], path: "grid".into(), desk: DESK_RECT };
+    let mut s = Scene { q0: REST_Q, objs: vec![], path: "grid".into(), desk: DESK_RECT };
     let mut todo = vec![];
     for line in t.lines() {
         let w: Vec<&str> = line.split_whitespace().collect();
@@ -187,6 +187,8 @@ fn load_stl(path: &Path) -> Result<Vec<[[f32; 3]; 3]>, String> {
 }
 
 /// 기본 책상 사각형 [x0, x1, y0, y1](m), 높이 kin::DESK_Z(장면 `desk` 줄이 바꾼다)
+/// 쉬는 자세(rad): 관절 범위 안, 패드가 책상 위로 떠 있는 접힌 자세. 장면 파일의 `q` 줄이 없을 때와 기억만으로 계획할 때
+pub const REST_Q: [f64; 6] = [0.0, -1.72, 1.60, 1.20, 0.0, -0.164];
 pub const DESK_RECT: [f64; 4] = [-0.6, 1.1, -1.0, 1.0];
 
 pub struct Renderer {

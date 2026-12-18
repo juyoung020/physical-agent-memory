@@ -1,6 +1,5 @@
 # pick.txt 사본: 파란 머그 대신 손잡이가 팔을 향한 머그(Room Essentials)를 앞쪽에. 손잡이로 들어 받침 뒤로 옮기기(arm/drive/mug_behind.json). 물체 폴더는 data/sim/gso(git 밖)
 assets ../../data/sim/gso
-q -0.0092 -1.790 1.674 1.140 0.0015 -0.164
 mesh Crayola_Crayons_Washable_24_crayons     0.27  0.05  0.3
 mesh Vans_Cereal_Honey_Nut_Crunch_11_oz_box  0.30 -0.16  1.2
 mesh Great_Dinos_Triceratops_Toy             0.22  0.22  2.0

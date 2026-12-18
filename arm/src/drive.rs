@@ -40,19 +40,21 @@ unsafe extern "C" {
 
 pub const HELP: &str = "pam-arm drive <scene.txt> [--port N] [--view P | --stream <file|->] [--stream-speed x] [--out <dir>] [--robot <MJCF>] [--memory <dir> [--floor-z m]]
 pam-arm drive <scene.txt> --run <program.json> [--view P] [--memory <dir>]   one-shot: run one program, print the report (and show it on the viewer)
-pam-arm drive-send <port> [<json> | @<file> | -] [--raw]
+pam-arm drive-send <port> [<json> | @<file> | -]
 
-For a strong-reasoning agent (Claude), not the small local LLM: deliberately low level.
-  No hand-holding: raw joints, raw timing, raw physics numbers.
-  No abstraction: no planner, no IK unless asked (moveto), no safety simplification that hides what happened.
-  Full information: the agent reasons every motion out itself from the numbers.
-The local LLM's high-level tools are `pam-arm objects` and `pam-arm plan pick`.
+For an agent that designs arm motions from report numbers alone, down to a small local language model: every answer is one line of JSON
+with `ok`, and the verdict names the first failure. Units: degrees, mm, s; frame: arm base, x forward, y left, z up, desk top z = -15.
+  Safe by default: keys are slowed to the speed limits, a run that misses its last key or holds a joint at its torque limit fails,
+  a failed live move (move, moveto, grip, wait, traj) stops at its first failure and leaves the session as it was,
+  grip close squeezes the object between the pads to its width minus 8 mm, export writes only OK runs within the limits.
+  Unknown fields and malformed joint lists are errors that list what is accepted.
 
 Core: {\"cmd\":\"run\", \"keys\":[{\"label\":\"approach\",\"t\":1.5,\"q\":[pan,lift,elbow,wflex,wroll,grip]},...],
        \"goal\":{\"target\":0,\"lift_mm\":100,\"place_mm\":[x,y],\"place_yaw_deg\":0}}  -> compact report (verdict, first failure, fix); \"level\":1-6 for the layered one
 Fast loop: {\"cmd\":\"draft\",\"target\":0,\"place_mm\":[x,y]} builds and checks a program from data; {\"cmd\":\"solve\",\"program\":{..},\"free\":[\"lower\",\"down.pan\"]} fixes one in the tool
 Batch: \"variants\":[{\"name\":..,\"keys\":{\"<label>\":{\"q\":{..}}}}] or \"sweep\":{\"kf\":\"grasp\",\"joint\":\"lift\",\"add\":[-4,-2,0,2]}
-Geometry: {\"cmd\":\"shape\",\"id\":3} {\"cmd\":\"grasps\",\"id\":3} {\"cmd\":\"probe\",\"from_mm\":[..],\"dir\":[..]} {\"cmd\":\"reach\",\"xyz_mm\":[..]}  (mem:\"O5\" with --memory)
+Geometry: {\"cmd\":\"shape\",\"id\":3} {\"cmd\":\"grasps\",\"id\":3} {\"cmd\":\"probe\",\"from_mm\":[..],\"dir\":[..]} {\"cmd\":\"reach\",\"xyz_mm\":[..]}
+Memory objects (--memory <dir>): \"mem\":\"O5\" in shape / grasps, \"target\":\"O5\" in draft and goal (physics judges the matched sim object)
 Live: move traj grip wait moveto state look fk replay reset undo mark restore export info config sheet quit
 Docs: docs/agent-cli.md (\"Joint-level drive\").";
 
@@ -63,13 +65,19 @@ const SUB: usize = phys::STEPS_PER_S / phys::CMD_HZ;
 const SHORT: [&str; 6] = ["pan", "lift", "elbow", "wflex", "wroll", "grip"];
 /// 집게 관절 범위(rad, MJCF)
 const GRIP_RANGE: (f64, f64) = (-0.17453, 1.74533);
-/// 기본 속도 · 가속 한계(rad/s, rad/s²): STS3215 무부하 약 4.7 rad/s 의 2/3. 넘으면 보고에 적고 `retime` 이면 시간을 늘린다
+/// 기본 속도 · 가속 한계(rad/s, rad/s²): STS3215 무부하 약 4.7 rad/s 의 2/3. 키 프로그램은 넘는 구간을 늘 늘리고, 날 50 Hz 열은 넘으면 받지 않는다
 const VMAX: f64 = 3.0;
 const AMAX: f64 = 20.0;
 /// 포화: 구동기 힘이 한계의 98 % 이상
 const SAT: f64 = 0.98;
 /// 포화 사건으로 칠 뒤처짐(명령 − 실제, rad): 3°
 const LAG: f64 = 0.05236;
+/// 쥐는 세기: 닫는 각에서 두 패드 틈 = 물체 폭 − 이것(m). plan pick(act.rs SQUEEZE) · grasps · draft · grip close 가 같은 값
+pub const SQUEEZE: f64 = 0.008;
+/// 포화가 이보다 길게 이어지면 실패(s)
+const SAT_FAIL_S: f64 = 1.0;
+/// 프로그램 끝에서 마지막 키와 팔 관절 차이가 이보다 크면 실패(rad, 3°)
+const END_ERR: f64 = 0.05236;
 /// 쥠 · 공중 상태가 바뀌려면 이어져야 할 명령 수(0.1 s)
 const DEB: usize = 5;
 /// 미끄러짐: 쥔 물체가 집게 틀에서 이만큼 넘게 움직임(m)
@@ -848,6 +856,54 @@ struct RunOpt {
     full: bool,
 }
 
+/// 명령마다 받는 필드(cmd · units 는 모두). 모르는 필드는 오류: 오타가 조용히 무시되지 않게
+const RUN_F: &[&str] = &["keys", "q50", "labels", "rel", "interp", "goal", "level", "trace", "until", "full", "from", "commit", "variants", "sweep", "detail", "export"];
+const LIVE_F: &[&str] = &["goal", "level", "trace", "until", "duration", "speed", "joint_duration", "joint_delay", "profile", "hold_s"];
+const STATE_F: &[&str] = &["contacts", "objects", "fk"];
+const CAM_F: &[&str] = &["cam", "eye_mm", "at_mm", "fov_deg", "depth", "name"];
+const CMDS: &[(&str, &[&[&str]])] = &[
+    ("info", &[]),
+    ("state", &[STATE_F]),
+    ("run", &[RUN_F]),
+    ("traj", &[RUN_F]),
+    ("solve", &[&["program", "goal", "free", "max_deg"]]),
+    ("draft", &[&["target", "place_mm", "lift_mm", "place_yaw_deg", "place_tol_mm", "grasp", "tilt_deg", "pour_into", "pour_min"]]),
+    ("move", &[LIVE_F, &["q", "dq"]]),
+    ("grip", &[LIVE_F, &["to"]]),
+    ("wait", &[LIVE_F, &["s"]]),
+    ("moveto", &[LIVE_F, &["xyz_mm", "approach", "dry"]]),
+    ("shape", &[&["id", "mem"]]),
+    ("grasps", &[&["id", "mem", "n", "tilt_deg"]]),
+    ("probe", &[&["from_mm", "dir", "to_mm"]]),
+    ("reach", &[&["xyz_mm", "close_dir", "tilt_deg"]]),
+    ("fk", &[&["q"]]),
+    ("look", &[CAM_F]),
+    ("replay", &[CAM_F, &["at_s", "every_s", "stream", "cols", "scale"]]),
+    ("sheet", &[&["images", "out", "cols", "scale"]]),
+    ("reset", &[STATE_F]),
+    ("undo", &[STATE_F, &["n"]]),
+    ("mark", &[&["name"]]),
+    ("restore", &[STATE_F, &["name"]]),
+    ("export", &[&["path", "run", "from"]]),
+    ("config", &[&["vmax", "amax"]]),
+    ("quit", &[]),
+];
+
+fn fields_of(c: &str) -> Option<Vec<&'static str>> {
+    CMDS.iter().find(|x| x.0 == c).map(|x| x.1.iter().flat_map(|f| f.iter().copied()).collect())
+}
+
+/// 객체의 필드가 모두 아는 것인가(cmd · units 는 늘 받음)
+fn known(v: &Value, what: &str, ok: &[&str]) -> Result<(), String> {
+    let Some(m) = v.as_object() else { return Err(format!("{what}: expected a JSON object")) };
+    for k in m.keys() {
+        if k != "cmd" && k != "units" && !ok.contains(&k.as_str()) {
+            return Err(format!("{what}: unknown field {k:?}; fields: {}", ok.join(" ")));
+        }
+    }
+    Ok(())
+}
+
 fn joint_index(n: &str) -> Option<usize> {
     SHORT.iter().position(|s| *s == n).or_else(|| kin::JOINTS.iter().position(|s| *s == n))
 }
@@ -859,22 +915,23 @@ fn joints(v: &Value, base: &[f64; 6], rel: bool, deg: bool) -> Result<[f64; 6], 
     let mut set = |k: usize, x: f64| q[k] = if rel { base[k] + conv(x) } else { conv(x) };
     match v {
         Value::Array(a) => {
-            if a.len() > 6 {
-                return Err("관절은 6 개까지".into());
+            if a.len() != 6 {
+                return Err(format!("joints: exactly 6 values [pan, lift, elbow, wflex, wroll, grip] (null keeps the previous value), got {}; or an object {{\"pan\": 10}} for some joints", a.len()));
             }
             for (k, x) in a.iter().enumerate() {
-                if let Some(x) = x.as_f64() {
-                    set(k, x);
+                match x {
+                    Value::Null => {}
+                    _ => set(k, x.as_f64().ok_or(format!("joints: {} = {x} is not a number", SHORT[k]))?),
                 }
             }
         }
         Value::Object(m) => {
             for (n, x) in m {
-                let k = joint_index(n).ok_or(format!("joint name {n}: {SHORT:?} or {:?}", kin::JOINTS))?;
-                set(k, x.as_f64().ok_or(format!("{n}: not a number"))?);
+                let k = joint_index(n).ok_or(format!("joints: unknown joint {n:?}; names {SHORT:?}"))?;
+                set(k, x.as_f64().ok_or(format!("joints: {n} = {x} is not a number"))?);
             }
         }
-        _ => return Err("joints: array of 6 or {name: value}".into()),
+        _ => return Err("joints: an array of 6 values or an object {joint: value}".into()),
     }
     Ok(q)
 }
@@ -1000,7 +1057,12 @@ fn compile(a: &Value, from: &[f64; 6], deg: bool, vmax: &[f64; 6], amax: &[f64; 
             segs.push(Seg { label: l, t0, t1: t, q: cmds[k] });
             t0 = t;
         }
-        let (speed, _) = speed_check(from, &cmds, vmax, amax);
+        let (speed, k) = speed_check(from, &cmds, vmax, amax);
+        // 날 50 Hz 열은 시간을 늘려 줄 수 없다: 한계를 넘으면 받지 않는다(실물 재생 형식이라)
+        if k > 1.001 {
+            return Err(format!("q50 rows exceed the speed limits ({}; {:.1}x too fast): spread the rows {:.1}x longer, or send keys, which are timed to the limits automatically",
+                over_text(&speed), k, k));
+        }
         return Ok(Prog { cmds, segs, speed });
     }
     let keys = a.get("keys").and_then(Value::as_array).ok_or("program: keys or q50")?;
@@ -1010,6 +1072,7 @@ fn compile(a: &Value, from: &[f64; 6], deg: bool, vmax: &[f64; 6], amax: &[f64; 
     let mut vs: Vec<Option<[Option<f64>; 6]>> = vec![Some([Some(0.0); 6])];
     let mut labels = vec![];
     for (i, k) in keys.iter().enumerate() {
+        known(k, &format!("keys[{i}]"), &["label", "t", "dt", "q", "dq", "v"])?;
         let last = *ts.last().unwrap();
         let t = match (k.get("t").and_then(Value::as_f64), k.get("dt").and_then(Value::as_f64)) {
             (Some(t), _) => t,
@@ -1037,25 +1100,75 @@ fn compile(a: &Value, from: &[f64; 6], deg: bool, vmax: &[f64; 6], amax: &[f64; 
     if vs.last().unwrap().is_none() {
         *vs.last_mut().unwrap() = Some([Some(0.0); 6]);
     }
-    let mut scale = 1.0;
-    for _ in 0..2 {
-        let tsc: Vec<f64> = ts.iter().map(|t| t * scale).collect();
-        let f = curve(interp, &tsc, &ys, &vs)?;
+    // 속도 · 가속 한계: 넘는 구간만 그 구간 배율만큼 늘린다(늘 켜짐). 이웃 구간이 엮이는 보간(spline 등)은 몇 번 되풀이하고,
+    // 그래도 남으면 전체를 한 번 늘린다. 늘린 구간과 늘어난 시간은 speed.retimed 에 적는다
+    let ts0 = ts.clone();
+    let mut tsc = ts.clone();
+    let build = |tsc: &[f64]| -> Result<Vec<[f64; 6]>, String> {
+        let f = curve(interp, tsc, &ys, &vs)?;
         let dur = *tsc.last().unwrap();
         let n = (dur / DT).round().max(1.0) as usize;
-        let cmds: Vec<[f64; 6]> = (1..=n).map(|i| f((i as f64 * DT).min(dur))).collect();
-        let (mut speed, k) = speed_check(from, &cmds, vmax, amax);
-        if a.get("retime").and_then(Value::as_bool) == Some(true) && k > 1.0 && scale == 1.0 {
-            scale = k * 1.01;
-            continue;
+        Ok((1..=n).map(|i| f((i as f64 * DT).min(dur))).collect())
+    };
+    let mut cmds = build(&tsc)?;
+    for round in 0..5 {
+        let (_, k) = speed_check(from, &cmds, vmax, amax);
+        if k <= 1.0 {
+            break;
         }
-        if scale > 1.0 {
-            speed["retimed_by"] = json!(r2(scale));
+        if round == 4 {
+            let s = k * 1.02;
+            tsc = tsc.iter().map(|t| t * s).collect();
+            cmds = build(&tsc)?;
+            break;
         }
-        let segs = (1..ts.len()).map(|i| Seg { label: labels[i - 1].clone(), t0: tsc[i - 1], t1: tsc[i], q: ys[i] }).collect();
-        return Ok(Prog { cmds, segs, speed });
+        // 구간마다 배율: 그 구간 명령만 본다(앞 구간 끝 명령에서 시작)
+        let mut d: Vec<f64> = tsc.windows(2).map(|w| w[1] - w[0]).collect();
+        for (i, di) in d.iter_mut().enumerate() {
+            let a0 = ((tsc[i] / DT).round() as usize).min(cmds.len());
+            let a1 = ((tsc[i + 1] / DT).round() as usize).min(cmds.len());
+            if a1 <= a0 {
+                continue;
+            }
+            let prev = if a0 == 0 { *from } else { cmds[a0 - 1] };
+            let (_, ks) = speed_check(&prev, &cmds[a0..a1], vmax, amax);
+            if ks > 1.0 {
+                *di *= ks * 1.02;
+            }
+        }
+        let mut acc = 0.0;
+        tsc = std::iter::once(0.0).chain(d.iter().map(|x| {
+            acc += x;
+            acc
+        })).collect();
+        cmds = build(&tsc)?;
     }
-    unreachable!()
+    let (mut speed, _) = speed_check(from, &cmds, vmax, amax);
+    let added = tsc.last().unwrap() - ts0.last().unwrap();
+    if added > 1e-6 {
+        let segs_x: serde_json::Map<String, Value> = (1..ts.len())
+            .filter_map(|i| {
+                let f = (tsc[i] - tsc[i - 1]) / (ts0[i] - ts0[i - 1]);
+                (f > 1.001).then(|| (labels[i - 1].clone(), json!(r2(f))))
+            })
+            .collect();
+        speed["retimed"] = json!({"added_s": r2(added), "stretched": segs_x, "note": "segments too fast for the speed limits were slowed down; key times after them moved by the same amount"});
+    }
+    let segs = (1..ts.len()).map(|i| Seg { label: labels[i - 1].clone(), t0: tsc[i - 1], t1: tsc[i], q: ys[i] }).collect();
+    Ok(Prog { cmds, segs, speed })
+}
+
+/// 한계를 넘은 관절 글: "pan 1653°/s > 172°/s, lift …"
+fn over_text(speed: &Value) -> String {
+    let names = speed["over_limit"].as_array().cloned().unwrap_or_default();
+    names
+        .iter()
+        .filter_map(|n| {
+            let j = SHORT.iter().position(|s| Some(*s) == n.as_str())?;
+            Some(format!("{} {:.0}°/s, {:.0}°/s²", SHORT[j], speed["vmax_deg_s"][j].as_f64().unwrap_or(0.0), speed["amax_deg_s2"][j].as_f64().unwrap_or(0.0)))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn goal_of(a: &Value) -> Goal {
@@ -1101,7 +1214,6 @@ struct Out {
     report: Value,
     end: Snap,
     done: usize,
-    #[allow(dead_code)]
     ok: bool,
     row: Value,
     /// 재웠는데 팔 · 움직인 물체가 다가온 물체: 깨워서 다시 돌려야 함
@@ -1144,6 +1256,7 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
     // 포화 구간: (시작 시각, 시작 구간, 그동안 가장 큰 뒤처짐 rad). 위치 서보 kp 가 커서 움직일 때마다 잠깐 포화하므로 뒤처짐이 LAG 넘는 구간만 사건
     let mut sat_run: [Option<(f64, usize, f64)>; 6] = [None; 6];
     let mut prev_sat = [0usize; 6];
+    let mut sat_failed = [false; 6];
     let mut held = false;
     let mut ever_held: Option<f64> = None;
     let mut grasp_rel: Option<V3> = None;
@@ -1190,8 +1303,7 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
         let mut q = *cmd;
         for j in 0..6 {
             let c = q[j].clamp(info.range[j].0, info.range[j].1);
-            // 시작 자세가 이미 범위 밖(장면 q0 의 lift −102.6° 처럼)이면 그 값까지는 물려받은 것: 그보다 더 나간 명령만 실패
-            let (lo, hi) = (info.range[j].0.min(start.target[j]), info.range[j].1.max(start.target[j]));
+            let (lo, hi) = info.range[j];
             // 0.01° 여유: 도(deg)로 쓴 한계값(−10°)이 MJCF 라디안 한계와 반올림만큼 다른 것
             if (q[j] < lo - 2e-4 || q[j] > hi + 2e-4) && !clipped_seen[j] {
                 clipped_seen[j] = true;
@@ -1238,7 +1350,14 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
             }
             match (now, &mut sat_run[j]) {
                 (true, None) => sat_run[j] = Some((t, si, lag)),
-                (true, Some(r)) => r.2 = r.2.max(lag),
+                (true, Some(r)) => {
+                    r.2 = r.2.max(lag);
+                    // 힘 한계에서 뒤처진 채 1 s 넘게: 무엇에 막혔거나 너무 무겁다(실물 서보는 과부하로 멈춘다)
+                    if !sat_failed[j] && r.2 > LAG && t - r.0 > SAT_FAIL_S {
+                        sat_failed[j] = true;
+                        fails.push(Fail { t, seg: si, why: format!("{} held at its torque limit for over {SAT_FAIL_S:.0} s, {:.0}° behind its command (blocked or overloaded)", SHORT[j], lag.to_degrees()), fix: None });
+                    }
+                }
                 (false, Some((t0, s0, l))) => {
                     if *l > LAG {
                         events.push((*t0, *s0, json!({"ev": "saturated", "joint": SHORT[j], "to": r2(t), "max_lag_deg": d1(*l)})));
@@ -1477,6 +1596,20 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
         }
     }
     let t_end = done as f64 * DT;
+    // 끝까지 돌았는데 마지막 키에 못 닿음: 막혔거나 너무 빠르다
+    if !early && !unstable && stopped.is_none() && done == p.cmds.len() {
+        if let Some(s) = p.segs.last() {
+            let qm = rig.q();
+            if let Some(j) = (0..5).max_by(|&a, &b| (qm[a] - s.q[a]).abs().total_cmp(&(qm[b] - s.q[b]).abs())).filter(|&j| (qm[j] - s.q[j]).abs() > END_ERR) {
+                let why = match &blocked[ns - 1] {
+                    Some(b) => format!("blocked: {b}"),
+                    None if seg_sat[ns - 1].iter().any(|x| *x) => "at its torque limit".into(),
+                    None => "still moving".into(),
+                };
+                fails.push(Fail { t: t_end, seg: ns - 1, why: format!("ended {:.0}° from the last key ({} {:.1}° vs {:.1}°, {why})", (qm[j] - s.q[j]).abs().to_degrees(), SHORT[j], qm[j].to_degrees(), s.q[j].to_degrees()), fix: None });
+            }
+        }
+    }
     for (key, e) in std::mem::take(&mut active) {
         events.push((e.0, e.5, contact_ev(rig, key, &e, json!("end"))));
     }
@@ -1509,6 +1642,11 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
                 fails.push(Fail { t: max_lift_t, seg: s, why: format!("lifted only {:.0} mm (goal {:.0} mm)", max_lift * 1000.0, need * 1000.0), fix: Some([0.0, 0.0, need - max_lift]) });
             }
         }
+        // 쓰러짐을 놓은 자리보다 먼저 적는다(쓰러진 물체의 자리 오차는 옮겨서 고칠 것이 아니다)
+        let toppled = ever_held.is_some() && !held && tilt > TOPPLE_DEG && !early;
+        if toppled {
+            fails.push(Fail { t: released.unwrap_or(t_end), seg: last_seg, why: format!("target toppled (tilt {tilt:.0}°): set it down lower and slower, upright (place pose = grasp pose turned about the vertical)"), fix: None });
+        }
         if let Some(pl) = goal.place {
             // 놓은 자리 = 몸통 가운데 밑면(손잡이 · 튀어나온 곳이 끌어당긴 경계 상자 가운데가 아니라)
             let e = [pl[0] - bc[0], pl[1] - bc[1]];
@@ -1525,11 +1663,8 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
             } else if held {
                 fails.push(Fail { t: t_end, seg: last_seg, why: "still holding the target at the end (no release)".into(), fix: None });
             } else if ever_held.is_some() && d > goal.tol {
-                fails.push(Fail { t: tr, seg: s, why: format!("placed {:.0} mm from the goal (dx {:+.0}, dy {:+.0} mm)", d * 1000.0, e[0] * 1000.0, e[1] * 1000.0), fix: Some([e[0], e[1], 0.0]) });
+                fails.push(Fail { t: tr, seg: s, why: format!("placed {:.0} mm from the goal (dx {:+.0}, dy {:+.0} mm)", d * 1000.0, e[0] * 1000.0, e[1] * 1000.0), fix: (!toppled).then_some([e[0], e[1], 0.0]) });
             }
-        }
-        if ever_held.is_some() && !held && tilt > TOPPLE_DEG && !early {
-            fails.push(Fail { t: released.unwrap_or(t_end), seg: last_seg, why: format!("target toppled (tilt {tilt:.0}°)"), fix: None });
         }
         tj = j;
     }
@@ -1578,6 +1713,11 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
         }
         Some(f) => format!("FAIL t={:.2}s kf={}: {}  (sim={t_end:.2}s wall={wall_ms:.0}ms)", f.t, lbl(f.seg), f.why),
     };
+    // 속도 한계로 늘린 시간도 판정 줄에(키 시각이 보낸 것과 다르다)
+    let verdict = match p.speed.get("retimed").and_then(|r| r["added_s"].as_f64()) {
+        Some(s) => format!("{verdict} [slowed to the speed limits: +{s:.2}s]"),
+        None => verdict,
+    };
     let mut rep = json!({"verdict": verdict, "ok": ok, "parked": park, "sim_s": r2(t_end), "wall_ms": r1(wall_ms), "physics_ms": r1(phys_s * 1000.0), "realtime_x": r1(t_end / (wall_ms / 1000.0).max(1e-9))});
     if !liq_j.is_null() {
         rep["liquid"] = liq_j;
@@ -1612,7 +1752,7 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
     }
     if o.level >= 3 {
         rep["keys"] = json!(rows);
-        if p.speed["over_limit"].as_array().is_some_and(|v| !v.is_empty()) || p.speed.get("retimed_by").is_some() {
+        if p.speed["over_limit"].as_array().is_some_and(|v| !v.is_empty()) || p.speed.get("retimed").is_some() {
             rep["speed"] = p.speed.clone();
         }
     }
@@ -2076,6 +2216,34 @@ fn held_now(rig: &Rig) -> Option<usize> {
     pad[0].filter(|&i| pad[1] == Some(i) && !desk[i])
 }
 
+/// 두 패드 사이에 든 물체와 그 폭(m): 고정 패드 가운데 → 움직이는 패드 가운데 반직선이 물리 모양에 들어가고 나오는 곳. 가장 가까운 것
+fn pads_span(rig: &Rig) -> Option<(usize, f64)> {
+    let info = rig.info;
+    let (pf, pm) = (rig.geom(info.pads[0]).0, rig.geom(info.pads[1]).0);
+    let len = kin::norm(kin::sub(pm, pf));
+    if len < 1e-6 {
+        return None;
+    }
+    let d = kin::scale(kin::sub(pm, pf), 1.0 / len);
+    let mut best: Option<(usize, f64, f64)> = None;
+    for i in 0..info.obj_body.len() {
+        let (r, t) = rig.obj_tf(i);
+        let g = &info.geo[i];
+        let into = g.phys.ray(kin::mtv(&r, kin::sub(pf, t)), kin::mtv(&r, d)).map(|x| x.0);
+        let back = g.phys.ray(kin::mtv(&r, kin::sub(pm, t)), kin::mtv(&r, kin::scale(d, -1.0))).map(|x| x.0);
+        if let (Some(a), Some(b)) = (into, back) {
+            if a < len && b < len && a + b < len && best.is_none_or(|x| a < x.2) {
+                best = Some((i, len - a - b, a));
+            }
+        }
+    }
+    best.map(|x| (x.0, x.1))
+}
+
+fn between_pads(rig: &Rig) -> Option<usize> {
+    pads_span(rig).map(|x| x.0)
+}
+
 /// PNG 여러 장을 cols 칸 격자로(각 장 scale 배). 크기는 첫 장 기준
 fn make_sheet(files: &[PathBuf], cols: usize, scale: f64, out: &Path) -> Result<(u32, u32), String> {
     let imgs: Vec<image::RgbImage> = files.iter().map(|p| image::open(p).map(|i| i.to_rgb8()).map_err(|e| format!("{}: {e}", p.display()))).collect::<Result<_, _>>()?;
@@ -2106,6 +2274,8 @@ struct Rec {
     prog: Prog,
     goal: Goal,
     park: Vec<usize>,
+    /// 판정이 됨(OK)인가: 내보내기는 됨인 실행만
+    ok: bool,
 }
 
 struct Sess<'m> {
@@ -2314,7 +2484,16 @@ impl<'m> Sess<'m> {
 
     /// 목표 읽기 + goal.grasp = "g<k>"(마지막 grasps 의 후보)
     fn goal_full(&self, a: &Value) -> Result<Goal, String> {
+        if let Some(g) = a.get("goal").filter(|g| !g.is_null()) {
+            known(g, "goal", &["target", "lift_mm", "place_mm", "place_yaw_deg", "place_tol_mm", "grasp", "pour_into", "pour_min"])?;
+        }
         let mut goal = goal_of(a);
+        if let Some(t) = a.get("goal").and_then(|g| g.get("target")).filter(|t| !t.is_null()) {
+            goal.target = Some(self.scene_index(t, "goal.target")?);
+        }
+        if let Some(t) = a.get("goal").and_then(|g| g.get("pour_into")).filter(|t| !t.is_null()) {
+            goal.pour_into = Some(self.scene_index(t, "goal.pour_into")?);
+        }
         if let Some(id) = a.get("goal").and_then(|g| g.get("grasp")).and_then(Value::as_str) {
             let d = self.grasps.iter().find(|d| d.id == id).ok_or(format!("goal.grasp {id}: run {{\"cmd\":\"grasps\"}} first (have {})", self.grasps.len()))?;
             if !d.tip[0].is_finite() {
@@ -2325,14 +2504,34 @@ impl<'m> Sess<'m> {
         Ok(goal)
     }
 
-    /// 프로그램 하나 돌리기(+ 변형 표). commit 이면 끝 상태를 세션 상태로
+    /// 물체 번호 읽기: 장면 번호(0, "o3") 또는 기억 물체("O5", 맞춘 시뮬 물체로 물리를 본다)
+    fn scene_index(&self, v: &Value, what: &str) -> Result<usize, String> {
+        let n = self.info.obj_body.len();
+        let i = match v {
+            Value::Number(x) => x.as_u64().map(|x| x as usize).ok_or(format!("{what}: object id {x} is not a whole number"))?,
+            Value::String(s) if s.starts_with('O') => {
+                let m = self.mem.iter().find(|m| m.id == *s).ok_or(format!("{what}: memory object {s} not found (memory objects: {:?}; start the session with --memory <dir>)", self.mem.iter().map(|m| &m.id).collect::<Vec<_>>()))?;
+                m.matched.ok_or(format!("{what}: memory object {s} has no matching sim object, so physics cannot judge it; use shape, grasps and probe on it"))?
+            }
+            Value::String(s) => s.trim_start_matches('o').parse::<usize>().map_err(|_| format!("{what}: {s:?} is not an object id (scene: 0..{}, memory: \"O<n>\")", n.saturating_sub(1)))?,
+            _ => return Err(format!("{what}: object id (scene number or memory \"O<n>\")")),
+        };
+        if i >= n {
+            return Err(format!("{what}: object {i} does not exist; the scene has objects 0..{} (see info)", n.saturating_sub(1)));
+        }
+        Ok(i)
+    }
+
+    /// 프로그램 하나 돌리기(+ 변형 표). commit 이면 됨일 때만 끝 상태를 세션 상태로(실패하면 첫 실패에서 멈추고 되돌린다)
     fn run(&mut self, a: &Value, default_from: &str, commit: bool) -> Result<Value, String> {
         let deg = self.units_deg(a);
         let (start, t0) = self.start_of(a, default_from)?;
-        let goal = self.goal_full(a)?;
+        let mut goal = self.goal_full(a)?;
+        // 지금 상태에서 잇는 움직임에 대상이 없으면: 쥔 물체, 없으면 두 패드 사이 물체를 대상으로(패드가 그 물체에 닿는 것은 부딪힘이 아니다)
+        if commit && goal.target.is_none() {
+            goal.target = held_now(&self.rig).or_else(|| between_pads(&self.rig));
+        }
         let mut o = runopt_of(a);
-        // 세션 상태를 바꾸는 실행은 끝까지, 보고는 레벨을 안 주면 짧은 꼴(fast::compact)
-        o.full |= commit;
         let compact = a.get("level").is_none() && o.trace.is_none();
         if compact {
             o.level = 5;
@@ -2396,8 +2595,13 @@ impl<'m> Sess<'m> {
         let mut rep = if compact { self.compact(&out.report, &prog) } else { out.report };
         let mut prog_done = prog.clone();
         prog_done.cmds.truncate(out.done);
-        self.last = Some(Rec { start: start.clone(), start_t: t0, prog: prog_done.clone(), goal: goal.clone(), park });
-        if commit {
+        self.last = Some(Rec { start: start.clone(), start_t: t0, prog: prog_done.clone(), goal: goal.clone(), park, ok: out.ok });
+        if commit && !out.ok {
+            // 실패한 움직임은 세션에 남기지 않는다: 첫 실패에서 멈춘 뒤 움직이기 전 상태 그대로
+            self.rig.load(&self.cur);
+            rep["rolled_back"] = json!(true);
+            rep["state"] = json!(format!("unchanged: the move stopped at its first failure and the session is back at t={:.2}s as before it; change the command and send it again", self.t));
+        } else if commit {
             self.undo.push((self.cur.clone(), self.t, self.log.len()));
             if self.undo.len() > 200 {
                 self.undo.remove(0);
@@ -2416,6 +2620,9 @@ impl<'m> Sess<'m> {
             self.rig.load(&self.cur);
         }
         if a.get("export").is_some() {
+            if !out.ok {
+                return Err("export: the run failed; only an OK run is exported".into());
+            }
             rep["export"] = self.export_rows(&[&[start.target][..], &prog_done.cmds[..]].concat(), a.get("export").and_then(Value::as_str))?;
         }
         Ok(rep)
@@ -2655,7 +2862,7 @@ impl<'m> Sess<'m> {
     fn grasps_cmd(&mut self, a: &Value) -> Result<Value, String> {
         let wall = Instant::now();
         let tg = self.target_of(a)?;
-        let n_out = a.get("n").and_then(Value::as_u64).unwrap_or(8) as usize;
+        let n_out = a.get("n").and_then(Value::as_u64).unwrap_or(3) as usize;
         let want_tilt = a.get("tilt_deg").and_then(Value::as_f64);
         let jm = self.info.jaw;
         let jaw = jm.jaw;
@@ -2696,7 +2903,7 @@ impl<'m> Sess<'m> {
                 // 닿는 점의 부위: 진짜 모양 틀로 옮겨 이름
                 let part = |x: V3| sh.part(kin::mtv(&r, kin::sub(x, t)), ph.as_ref().map(|q| q.0));
                 let gopen = jm.open_for(width + 2.0 * jaw.clear + 0.004).unwrap_or(GRIP_RANGE.1);
-                let gclose = jm.angle_for(width - 0.008);
+                let gclose = jm.angle_for(width - SQUEEZE);
                 let force = jm.force(gclose);
                 // 미끄러짐 추정: 무게 가운데가 두 닿는 점 가운데에서 떨어진 만큼의 무게 비틀림 ↔ 쥔 힘이 버티는 비틀림
                 let midp = kin::scale(kin::add(fw, mw), 0.5);
@@ -2802,21 +3009,42 @@ impl<'m> Sess<'m> {
                             }
                         }
                     }
-                    let touching: Vec<String> = self
-                        .rig
-                        .contacts()
-                        .iter()
-                        .filter(|c| matches!(self.info.kind(c.a, c.b), "arm-object" | "arm-desk"))
-                        .map(|c| match self.info.obj(c.a).or(self.info.obj(c.b)) {
+                    // 닿은 것: 같은 쌍 · 부위는 한 줄에 개수로
+                    let mut touching: Vec<(String, usize)> = vec![];
+                    for c in self.rig.contacts().iter().filter(|c| matches!(self.info.kind(c.a, c.b), "arm-object" | "arm-desk")) {
+                        let l = match self.info.obj(c.a).or(self.info.obj(c.b)) {
                             Some(i) => format!("{} / {} ({})", self.info.pname[c.a], self.info.pname[c.b], self.rig.part_of(i, c.pos)),
                             None => format!("{} / {}", self.info.pname[c.a], self.info.pname[c.b]),
-                        })
-                        .collect();
-                    let mut c = json!({"gripper_above_desk_mm": r1(desk * 1000.0), "touching_at_grasp_pose": touching});
-                    if near.1 != usize::MAX {
-                        c["nearest_other"] = json!([format!("o{}:{}", near.1, self.info.names[near.1]), r1(near.0 * 1000.0)]);
+                        };
+                        match touching.iter_mut().find(|x| x.0 == l) {
+                            Some(x) => x.1 += 1,
+                            None => touching.push((l, 1)),
+                        }
                     }
-                    j["clearance"] = c;
+                    let touching: Vec<String> = touching.into_iter().map(|(l, n)| if n > 1 { format!("{l} x{n}") } else { l }).collect();
+                    let near_txt = (near.1 != usize::MAX).then(|| json!([format!("o{}:{}", near.1, self.info.names[near.1]), r1(near.0 * 1000.0)]));
+                    j["clearance"] = match &tg {
+                        Tg::Scene(_) => json!({"gripper_above_desk_mm": r1(desk * 1000.0), "touching_at_grasp_pose": touching, "nearest_other": near_txt}),
+                        // 기억 물체: 이웃은 다른 기억 물체(실물 팔이 아는 것), 시뮬 정답과의 비교는 따로
+                        Tg::Mem(k) => {
+                            let mut nm = (f64::INFINITY, String::new());
+                            for (g, bb) in &self.info.arm_geoms {
+                                let pn = &self.info.pname[*g];
+                                if !(pn.starts_with("gripper") || pn.starts_with("moving_jaw")) {
+                                    continue;
+                                }
+                                let ab = self.rig.arm_box(*g, bb);
+                                for (_, m) in self.mem.iter().enumerate().filter(|x| x.0 != *k) {
+                                    let d2 = box_dist(&ab, &(m.shape.lo, m.shape.hi));
+                                    if d2 < nm.0 {
+                                        nm = (d2, format!("{}:{}", m.id, m.name));
+                                    }
+                                }
+                            }
+                            json!({"gripper_above_desk_mm": r1(desk * 1000.0), "nearest_other": nm.0.is_finite().then(|| json!([nm.1, r1(nm.0 * 1000.0)])),
+                                "sim_truth": {"note": "checked against the sim's true objects, which the real arm does not have", "touching_at_grasp_pose": touching, "nearest_object": near_txt}})
+                        }
+                    };
                 }
                 d.id = id.clone();
                 self.grasps.push(d);
@@ -2907,7 +3135,14 @@ impl<'m> Sess<'m> {
                         let ax = kin::col(&robot.tcp(&q).r, 0);
                         json!({"close_dir_deg": b, "tilt_deg": r1((-ax[2]).clamp(-1.0, 1.0).acos().to_degrees()), "approach": ax.map(r3), "q_deg": degs(&q)})
                     }
-                    None => json!({"close_dir_deg": b, "reach": false}),
+                    None => {
+                        // 왜 안 되나: 같은 x, y 에서 위아래 5 mm 씩 150 mm 까지 풀리는 가장 가까운 높이
+                        let near = (1..=30).flat_map(|k| [k as f64 * 0.005, -(k as f64) * 0.005]).find(|dz| p[2] + dz > kin::DESK_Z && ik_pinch(robot, c_tcp, kin::add(p, [0.0, 0.0, *dz]), *u, &seeds, want_tilt).is_some());
+                        match near {
+                            Some(dz) => json!({"close_dir_deg": b, "reach": false, "why": "joint limits at this height (wrist flex usually)", "nearest_z_mm": r1((p[2] + dz) * 1000.0)}),
+                            None => json!({"close_dir_deg": b, "reach": false, "why": "no reachable height within 150 mm at this x, y with this closing direction and tilt; try another close_dir, tilt or point"}),
+                        }
+                    }
                 }
             })
             .collect();
@@ -2968,7 +3203,11 @@ impl<'m> Sess<'m> {
 
     fn export_rows(&self, rows: &[[f64; 6]], path: Option<&str>) -> Result<Value, String> {
         let path = path.filter(|p| !p.is_empty() && *p != "true").map(PathBuf::from).unwrap_or_else(|| self.view.out.join("trajectory.json"));
-        let (sc, _) = speed_check(&rows[0], &rows[1..], &self.vmax, &self.amax);
+        let (sc, k) = speed_check(&rows[0], &rows[1..], &self.vmax, &self.amax);
+        // 실물 재생 형식: 속도 · 가속 한계를 넘는 열은 쓰지 않는다
+        if k > 1.001 {
+            return Err(format!("export: the commands exceed the speed limits ({}; {:.1}x too fast); nothing written", over_text(&sc), k));
+        }
         let j = json!({"rate_hz": phys::CMD_HZ, "joints": kin::JOINTS, "units": "rad", "q_rad": rows.iter().map(|q| q.map(|x| (x * 1e5).round() / 1e5)).collect::<Vec<_>>()});
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
@@ -3009,10 +3248,25 @@ impl<'m> Sess<'m> {
             let m = t.iter().copied().fold(0.0, f64::max).max(0.1);
             t = [m; 6];
         }
-        let d0 = pdel.map(|x| x.unwrap_or(0.0).max(0.0));
+        let mut d0 = pdel.map(|x| x.unwrap_or(0.0).max(0.0));
+        // 속도 · 가속 한계: 넘으면 시간 전체를 그만큼 늘린다(늘 켜짐)
+        let mut rows = self.timed_rows(prof, from, to, &t, &d0);
+        for _ in 0..6 {
+            let (_, k) = speed_check(from, &rows, &self.vmax, &self.amax);
+            if k <= 1.0 {
+                break;
+            }
+            t = t.map(|x| x * k * 1.02);
+            d0 = d0.map(|x| x * k * 1.02);
+            rows = self.timed_rows(prof, from, to, &t, &d0);
+        }
+        Ok(rows)
+    }
+
+    fn timed_rows(&self, prof: &str, from: &[f64; 6], to: &[f64; 6], t: &[f64; 6], d0: &[f64; 6]) -> Vec<[f64; 6]> {
         let total = (0..6).map(|j| d0[j] + t[j]).fold(0.0, f64::max).max(DT);
         let n = (total / DT).round().max(1.0) as usize;
-        Ok((1..=n)
+        (1..=n)
             .map(|i| {
                 let x = i as f64 * DT;
                 std::array::from_fn(|j| {
@@ -3025,12 +3279,12 @@ impl<'m> Sess<'m> {
                     from[j] + (to[j] - from[j]) * e
                 })
             })
-            .collect())
+            .collect()
     }
 
     /// 한 걸음 움직임(move · grip · wait · moveto): 50 Hz 열을 q50 프로그램으로 지금 상태에서 돌리고 세션 상태로
     fn step_run(&mut self, a: &Value, cmds: Vec<[f64; 6]>, label: &str) -> Result<Value, String> {
-        // 명령 열은 라디안 그대로 넘긴다(도 0.1 반올림이 시작 자세의 범위 밖 값을 더 밖으로 밀지 않게)
+        // 명령 열은 라디안 그대로 넘긴다(도 0.1 반올림 없이)
         let mut b = a.clone();
         b["units"] = json!("rad");
         let hold = (a.get("hold_s").and_then(Value::as_f64).unwrap_or(0.0) / DT).round() as usize;
@@ -3049,7 +3303,11 @@ impl<'m> Sess<'m> {
 
     fn cmd(&mut self, a: &Value) -> Value {
         let c = a.get("cmd").and_then(Value::as_str).unwrap_or("");
-        let r: Result<Value, String> = (|| match c {
+        let r: Result<Value, String> = (|| match fields_of(c) {
+            Some(f) => known(a, c, &f),
+            None => Err(format!("unknown cmd {c:?}; commands: {}", CMDS.iter().map(|x| x.0).collect::<Vec<_>>().join(" "))),
+        })()
+        .and_then(|_| match c {
             "info" => Ok(self.info_json()),
             "state" => Ok(self.state(a)),
             "run" => self.run(a, "reset", a.get("commit").and_then(Value::as_bool) == Some(true)),
@@ -3068,9 +3326,13 @@ impl<'m> Sess<'m> {
                 let deg = self.units_deg(a);
                 let to = match a.get("to") {
                     Some(Value::String(s)) if s == "open" => GRIP_RANGE.1,
-                    Some(Value::String(s)) if s == "close" => GRIP_RANGE.0,
+                    // 닫기: 두 패드 사이 물체가 있으면 그 폭 − SQUEEZE 까지(plan pick 과 같은 쥐는 세기), 없으면 끝까지
+                    Some(Value::String(s)) if s == "close" => match pads_span(&self.rig) {
+                        Some((_, w)) => self.info.jaw.angle_for(w - SQUEEZE).max(GRIP_RANGE.0),
+                        None => GRIP_RANGE.0,
+                    },
                     Some(Value::Number(n)) => n.as_f64().map(|x| if deg { x.to_radians() } else { x }).unwrap(),
-                    _ => return Err("grip: to = \"open\" | \"close\" | angle".into()),
+                    _ => return Err("grip: to = \"open\", \"close\" (squeezes the object between the pads to its width minus 8 mm) or an angle".into()),
                 };
                 let from = self.cur.target;
                 let mut q = from;
@@ -3148,7 +3410,10 @@ impl<'m> Sess<'m> {
             "export" => {
                 let path = a.get("path").and_then(Value::as_str);
                 if a.get("run").and_then(Value::as_str) == Some("last") {
-                    let r = self.last.as_ref().ok_or("no run yet")?;
+                    let r = self.last.as_ref().ok_or("export: no run yet; send a run first")?;
+                    if !r.ok {
+                        return Err("export: the last run failed; only an OK run can be exported (fix it with solve, run it again, then export)".into());
+                    }
                     let rows = [&[r.start.target][..], &r.prog.cmds[..]].concat();
                     return self.export_rows(&rows, path);
                 }
@@ -3171,8 +3436,8 @@ impl<'m> Sess<'m> {
                 }
                 Ok(json!({"units": if self.deg { "deg" } else { "rad" }, "vmax": self.angs(&self.vmax), "amax": self.angs(&self.amax)}))
             }
-            _ => Err(format!("cmd {c:?}: run solve draft info shape grasps probe reach state move traj grip wait moveto fk look replay sheet reset undo mark restore export config quit")),
-        })();
+            _ => unreachable!(),
+        });
         let mut j = r.unwrap_or_else(|e| json!({"ok": false, "error": e}));
         if j.get("ok").is_none() {
             j["ok"] = json!(true);
@@ -3302,6 +3567,19 @@ fn line(s: &mut Sess, l: &str, quit: &mut bool) -> Option<String> {
     Some(out.to_string())
 }
 
+/// 집게 각마다 두 물리 패드 사이 틈(rad, m): 물체 없는 장면의 쉬는 자세에서 잰다(팔 자세와 무관). objects · plan pick 이 쓴다
+pub fn pad_gaps(robot_xml: &Path) -> Result<Vec<(f64, f64)>, String> {
+    let robot = kin::load(robot_xml)?;
+    let scene = sim::Scene { q0: sim::REST_Q, objs: vec![], path: "grid".into(), desk: sim::DESK_RECT };
+    let model = phys::Model::new(robot_xml, &scene)?;
+    let tmp = phys::PhysScene::new(&model, &scene.q0)?;
+    let info = Info::new(&tmp.w, &robot, robot_xml, &scene, &model)?;
+    drop(tmp);
+    let mut r = Rig::new(&model, &info, &scene.q0)?;
+    let jm = jaw_model(&mut r, &robot, &scene.q0, robot_xml);
+    Ok(jm.table[..jm.n].to_vec())
+}
+
 pub fn run(o: &Opt) -> Result<(), String> {
     let robot = kin::load(&o.robot)?;
     let t0 = Instant::now();
@@ -3314,6 +3592,9 @@ pub fn run(o: &Opt) -> Result<(), String> {
     let tmp = phys::PhysScene::new(&model, &scene.q0)?;
     let mut info = Info::new(&tmp.w, &robot, &o.robot, &scene, &model)?;
     drop(tmp);
+    if let Some(j) = (0..6).find(|&j| scene.q0[j] < info.range[j].0 || scene.q0[j] > info.range[j].1) {
+        return Err(format!("{}: start pose {} = {:.1}° is outside its limits [{:.1}, {:.1}]°; fix the scene's q line or drop it (rest pose)", o.scene.display(), SHORT[j], scene.q0[j].to_degrees(), info.range[j].0.to_degrees(), info.range[j].1.to_degrees()));
+    }
     // 물: 장면 `liquid <물체> <수> [반지름 mm]` 이면 그 그릇을 채우고 가라앉힌 상태가 처음 상태
     if let Some((src, n, r)) = liquid::spec(&o.scene)? {
         if src >= scene.objs.len() {
@@ -3391,8 +3672,13 @@ pub fn run(o: &Opt) -> Result<(), String> {
     if let Some(p) = &o.run {
         let t = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
         let mut quit = false;
+        let mut failed = false;
         if let Some(a) = line(&mut s, &t.replace(['\r', '\n'], " "), &mut quit) {
-            println!("{}", layout(&serde_json::from_str(&a).unwrap_or(Value::Null)));
+            println!("{a}");
+            failed = !answer_ok(&a);
+        }
+        if failed && s.view.stream.is_none() {
+            std::process::exit(1);
         }
         if s.view.stream.is_some() && s.last.is_some() {
             s.replay(&json!({"stream": true}))?;
@@ -3464,52 +3750,20 @@ fn pipe_file(p: std::process::ChildStdin) -> std::fs::File {
     return std::fs::File::from(std::os::fd::OwnedFd::from(p));
 }
 
-/// 보고 찍기: 맨 위 키마다 한 줄, 객체 배열은 원소마다 한 줄(한 번 읽어 고칠 곳이 보이게). 판정 줄은 맨 위 따로
-pub fn layout(v: &Value) -> String {
-    fn obj(m: &serde_json::Map<String, Value>, ind: &str) -> String {
-        let mut s = String::new();
-        if let Some(v) = m.get("verdict") {
-            s += &format!("{ind}{}\n", v.as_str().unwrap_or(""));
-        }
-        s += &format!("{ind}{{\n");
-        let n = m.len();
-        for (i, (k, v)) in m.iter().enumerate() {
-            let comma = if i + 1 < n { "," } else { "" };
-            match v {
-                Value::Array(a) if a.iter().any(|x| x.is_object() || x.is_array()) || a.iter().map(|x| x.to_string().len()).sum::<usize>() > 160 => {
-                    s += &format!("{ind}  \"{k}\": [\n");
-                    for (j, x) in a.iter().enumerate() {
-                        s += &format!("{ind}    {}{}\n", x, if j + 1 < a.len() { "," } else { "" });
-                    }
-                    s += &format!("{ind}  ]{comma}\n");
-                }
-                Value::Object(o) if v.to_string().len() > 160 => {
-                    s += &format!("{ind}  \"{k}\": {{\n");
-                    let on = o.len();
-                    for (j, (k2, x)) in o.iter().enumerate() {
-                        s += &format!("{ind}    \"{k2}\": {}{}\n", x, if j + 1 < on { "," } else { "" });
-                    }
-                    s += &format!("{ind}  }}{comma}\n");
-                }
-                _ => s += &format!("{ind}  \"{k}\": {v}{comma}\n"),
-            }
-        }
-        s += &format!("{ind}}}");
-        s
-    }
-    match v {
-        Value::Object(m) => obj(m, ""),
-        Value::Array(a) => a.iter().map(layout).collect::<Vec<_>>().join("\n"),
-        _ => v.to_string(),
+/// 답 한 줄(객체 또는 배열)이 모두 ok 인가
+fn answer_ok(a: &str) -> bool {
+    match serde_json::from_str::<Value>(a) {
+        Ok(Value::Array(v)) => v.iter().all(|x| x["ok"] != json!(false)),
+        Ok(v) => v["ok"] != json!(false),
+        Err(_) => false,
     }
 }
 
-/// pam-arm drive-send <port> [<json> | @<파일> | -] [--raw]: 보내고 답을 찍는다(기본: 읽기 좋게 줄 나눔, --raw: 한 줄 JSON).
+/// pam-arm drive-send <port> [<json> | @<파일> | -]: 보내고 답을 한 줄 JSON 으로 찍는다. 답 가운데 ok:false 가 있으면 끝 코드 1.
 /// 파일 · 표준 입력이 JSON 하나면 한 줄로, 아니면 줄마다 보낸다
 pub fn send(v: &[String]) -> Result<(), String> {
     let port: u16 = v.get(1).and_then(|x| x.parse().ok()).ok_or("drive-send <port> <json|@file|->")?;
-    let raw = v.iter().any(|x| x == "--raw");
-    let arg = v.iter().skip(2).find(|x| *x != "--raw").cloned().unwrap_or_else(|| "-".into());
+    let arg = v.get(2).cloned().unwrap_or_else(|| "-".into());
     let text = if arg == "-" {
         let mut s = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(|e| e.to_string())?;
@@ -3526,15 +3780,17 @@ pub fn send(v: &[String]) -> Result<(), String> {
     let c = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("127.0.0.1:{port}: {e} (is `pam-arm drive <scene> --port {port}` running?)"))?;
     let mut w = c.try_clone().map_err(|e| e.to_string())?;
     let mut r = std::io::BufReader::new(c);
+    let mut all_ok = true;
     for l in &lines {
         writeln!(w, "{l}").map_err(|e| e.to_string())?;
         let mut a = String::new();
         r.read_line(&mut a).map_err(|e| e.to_string())?;
-        if raw {
-            print!("{a}");
-        } else {
-            println!("{}", layout(&serde_json::from_str(&a).unwrap_or(Value::String(a.clone()))));
-        }
+        print!("{a}");
+        all_ok &= answer_ok(&a);
+    }
+    if !all_ok {
+        let _ = std::io::stdout().flush();
+        std::process::exit(1);
     }
     Ok(())
 }

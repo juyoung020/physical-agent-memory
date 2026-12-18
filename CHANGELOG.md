@@ -115,6 +115,13 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **호환 변경:** `ondevice --stream` uses every frame of an arm stream without `--every`, so the live map and objects update with every camera frame.
 - **호환 변경:** a `pam-arm --sim … --out -` pipe runs in real time and skips frames whose depth comes too late, so the sim viewer no longer falls behind; `--fps` is gone.
 - The point map streams only the 20 cm pieces that changed, a fraction of the bytes it sent before.
+- **호환 변경:** `pam-arm drive` and `drive-send` answer in one line of JSON and `drive-send` exits 1 on `ok:false`; unknown fields, joint lists that are not 6 numbers and unknown object ids are errors.
+- **호환 변경:** `plan pick` waypoints are in degrees and come with a `program` that `pam-arm drive` runs as is; `objects` and `plan pick` print one line of JSON.
+- **호환 변경:** `objects` and `plan pick` measure the gripper opening between the physics pads (67.8 mm), the same as `pam-arm drive`.
+- Every grip closes to the object's width minus 8 mm (`grip close`, `grasps`, `draft`, `plan pick`).
+- `draft`, `goal.target` and `goal.pour_into` take memory objects (`"O3"`), judged on the matched sim object.
+- `grasps` lists 3 candidates by default, counts repeated contacts, and keeps the sim truth apart for memory objects; `reach` says why a point fails and the nearest height that works.
+- The `pam-arm drive` help states that it is meant for agents, down to small local models, that design motions from report numbers alone.
 - Object shapes settle during a scan: a new completion replaces the remembered shape only when it fits the new points clearly better, and each object keeps its surface kind (box, revolution, cells) unless the evidence over several updates points to another, so a mug no longer jumps between a cylinder, a lumpy blob and a box.
 - `pam-arm drive --view` maps the scene with model depth, as `pam-arm view` does.
 - Sim objects collide as convex pieces of their mesh, so cup and bowl insides and handle holes stay open (rim pinches work in physics); pieces are computed once per mesh and kept in `data/hull/`.
@@ -183,6 +190,12 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- `pam-arm drive` slows keys that are too fast to the speed limits and fails a run that misses its last key or holds a joint at its torque limit for over a second, instead of reporting it OK.
+- A failed live move in `pam-arm drive` (`move`, `moveto`, `grip`, `wait`, `traj`) leaves the session as it was instead of keeping knocked-over objects.
+- `pam-arm drive` `export` writes only OK runs within the speed limits.
+- The arm's rest pose is inside the joint limits and clear of the desk.
+- `draft` keeps real lift, above and retreat poses instead of silently reusing neighbouring keys when the IK has no solution.
+- A toppled object is reported before its place error, without a misleading place fix.
 - Objects on the demo stay clean solids: a carried mug keeps the surface it had on the desk and moves rigidly with the gripper, a set-down mug stands on the desk, cups have no horizontal rings or bulges, and an object appears only once its first surface is built.
 - A mug seen from close up is no longer marked gone and remembered again as a second, crumpled object when model depth shifts it by a few centimetres.
 - The viewer's desk view shows the desk as one continuous surface: no dark square tiles under the objects, no blocky 2D-map cells and no floor grid around the desk.

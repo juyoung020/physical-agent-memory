@@ -1,6 +1,5 @@
 # 다시 보기 시험(가림): desk.txt 에 토스터를 마우스 위에 덮어 놓음(마우스는 그대로 있고 안 보임)
 assets ../../../data/sim/gso
-q -0.0092 -1.790 1.674 1.140 0.0015 -0.164
 mesh Cole_Hardware_Mug_Classic_Blue          0.26 -0.22  0.4
 mesh Room_Essentials_Mug_White_Yellow        0.44  0.20 -1.2
 mesh Threshold_Bead_Cereal_Bowl_White        0.38 -0.02  0.0

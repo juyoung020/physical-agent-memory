@@ -1,6 +1,5 @@
 # 다시 보기 시험(지움): desk.txt 에서 파란 머그 · 마우스(작은 물체)를 뺌
 assets ../../../data/sim/gso
-q -0.0092 -1.790 1.674 1.140 0.0015 -0.164
 mesh Room_Essentials_Mug_White_Yellow        0.44  0.20 -1.2
 mesh Threshold_Bead_Cereal_Bowl_White        0.38 -0.02  0.0
 mesh Vans_Cereal_Honey_Nut_Crunch_11_oz_box  0.50 -0.28  0.6

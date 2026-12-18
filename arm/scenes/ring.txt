@@ -1,5 +1,4 @@
 assets ../../data/sim/gso
-q -0.0092 -1.790 1.674 1.140 0.0015 -0.164
 path ring
 mesh Black_Decker_Stainless_Steel_Toaster_4_Slice 0.50 0.00 0.0
 mesh Calphalon_Kitchen_Essentials_12_Cast_Iron_Fry_Pan_Black 0.32 0.32 0.5
