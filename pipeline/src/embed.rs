@@ -261,11 +261,26 @@ fn look_name(names: &[String], vecs: &[f32], e: &[f32]) -> Option<(String, f32)>
     pick_name(names, &cosines(vecs, e), &[], None)
 }
 
-/// 그 물체의 이름(가장 닮은 이름, 몫): 사진 코사인 − 잰 크기(ext, 세 변 m)에 맞지 않는 이름의 감점. `--vocab` 이 없거나 벡터 계산 전이면 None
+/// 이름 굳히기: 사진 벡터 LOCK_VIEWS 장 이상으로 몫 LOCK_P 이상인 이름이 나오면 그 이름으로 굳힌다(다시 볼 때마다 이름이 바뀌지 않게)
+pub const LOCK_P: f32 = 0.6;
+pub const LOCK_VIEWS: u32 = 3;
+/// 물체 번호 → 굳힌 이름과 몫
+static LOCKED: std::sync::Mutex<Option<std::collections::HashMap<u32, (String, f32)>>> = std::sync::Mutex::new(None);
+
+/// 그 물체의 이름(가장 닮은 이름, 몫): 사진 코사인 − 잰 크기(ext, 세 변 m)에 맞지 않는 이름의 감점. 굳힌 이름이 있으면 그것.
+/// `--vocab` 이 없거나 벡터 계산 전이면 None
 pub fn name(id: u32, ext: &[f64; 3]) -> Option<(String, f32)> {
+    if let Some(l) = LOCKED.lock().unwrap().as_ref().and_then(|m| m.get(&id).cloned()) {
+        return Some(l);
+    }
     let (names, _) = VOCAB.get()?;
     let cos = common::prof::lock(&NAMES, common::prof::W::LockEmbed).as_ref()?.get(&id).cloned()?; // 기준 없이 가장 닮은 이름을 늘 붙임(사용자 결정 26-11-15)
-    pick_name(names, &cos, SIZES.get().map_or(&[], |v| v.as_slice()), Some(ext))
+    let n = pick_name(names, &cos, SIZES.get().map_or(&[], |v| v.as_slice()), Some(ext))?;
+    let views = NCOUNT.lock().unwrap().as_ref().and_then(|c| c.get(&id).copied()).unwrap_or(0);
+    if n.1 >= LOCK_P && views >= LOCK_VIEWS {
+        LOCKED.lock().unwrap().get_or_insert_with(Default::default).insert(id, n.clone());
+    }
+    Some(n)
 }
 #[cfg_attr(not(any(feature = "onnx", feature = "dxrt")), allow(dead_code))]
 /// 벡터 하나를 그 물체에 더함(weight: 그 사진의 화소 수 — 크게 · 온전히 본 사진일수록 이름에 크게, 반쯤 본 작은 사진은 작게).
@@ -305,10 +320,34 @@ pub fn merge_ids(keep: u32, drop: u32) {
     if let Some(m) = common::prof::lock(&NAMES, common::prof::W::LockEmbed).as_mut() {
         m.remove(&drop);
     }
+    if let Some(m) = LOCKED.lock().unwrap().as_mut() {
+        m.remove(&drop);
+    }
     if let Some(m) = common::prof::lock(&STRUCTS, common::prof::W::LockEmbed).as_mut() {
         m.remove(&drop);
     }
     publish(keep, &mean);
+}
+
+/// 지난 실행 기억의 사진 벡터(평균 방향 mean, 쌓인 무게 w)를 그 물체에 들인다(재시작 뒤 이름 · 검색 · 옮겨짐 잇기가 이어짐)
+/// 지난 실행에서 굳힌 이름(locked)도 그대로 굳힌다
+pub fn restore(id: u32, mean: &[f32], w: f32, locked: Option<(String, f32)>) {
+    let s: Vec<f32> = mean.iter().map(|x| x * w.max(1.0)).collect();
+    SUMS.lock().unwrap().get_or_insert_with(Default::default).insert(id, s);
+    if let Some(l) = locked {
+        LOCKED.lock().unwrap().get_or_insert_with(Default::default).insert(id, l);
+    }
+    publish(id, mean);
+}
+
+/// 굳힌 이름이 있나(view.json `name_locked`)
+pub fn locked(id: u32) -> bool {
+    LOCKED.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&id))
+}
+
+/// 그 물체 사진 벡터 합의 길이(쌓인 무게): view.json 에 남겨 재시작 때 [`restore`] 로 되돌림
+pub fn weight(id: u32) -> Option<f32> {
+    SUMS.lock().unwrap().as_ref()?.get(&id).map(|s| s.iter().map(|x| x * x).sum::<f32>().sqrt())
 }
 
 /// 평균 방향이 바뀐 물체: 이름 · 구조물 판정을 다시 고르고, 병합이 가져갈 평균 · 바뀐 기록에 남김
@@ -341,6 +380,7 @@ pub fn clear() {
     *NAMES.lock().unwrap() = None;
     *STRUCTS.lock().unwrap() = None;
     *NCOUNT.lock().unwrap() = None;
+    *LOCKED.lock().unwrap() = None;
 }
 
 /// 이름 고르기 확인(ONDEVICE_NAME_DEBUG): 그 물체의 평균 벡터에서 상위 4 이름 · 코사인 · 사진 수

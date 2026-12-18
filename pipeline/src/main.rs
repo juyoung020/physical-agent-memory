@@ -17,6 +17,7 @@ mod maps;
 #[cfg(feature = "dxrt")]
 mod npu_test;
 mod out;
+mod restore;
 mod rooms;
 mod seg;
 mod segsim;
@@ -538,6 +539,17 @@ mod models {
 }
 
 /// 보이는 이름: 분할이 이름을 붙였으면(COCO 모델) 그 이름 그대로(None), 아니면 사진 벡터로 고른 실내 낱말
+/// 사진 벡터에 넣는 물체 사진: 마스크 밖(책상 · 이웃 물체)을 회색(128)으로 지운 상자 사진. 이름이 배경 · 옆 물체를 닮지 않게
+fn masked_rgb(c: &maps::Crop) -> Vec<u8> {
+    let mut rgb = c.rgb.to_vec();
+    for (px, &m) in rgb.chunks_exact_mut(3).zip(c.mask.iter()) {
+        if m == 0 {
+            px.copy_from_slice(&[128, 128, 128]);
+        }
+    }
+    rgb
+}
+
 fn shown_name(o: &maps::Obj) -> Option<(String, f32)> {
     if o.name != "object" { None } else { embed::name(o.id, &o.extent) }
 }
@@ -1320,8 +1332,9 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             None => panic!("--stream: 장면이 하나도 오지 않음"),
         }
     });
-    // 장면 간격: 팔 카메라 스트림이면 모든 장면(첫 장면에 관절값이 실려 옴)
-    let a = &Args { every: a.every_for(stream_first.as_ref().is_some_and(|f| !f.joints.is_empty())), ..a.clone() };
+    // 팔 카메라 스트림(첫 장면에 관절값이 실려 옴): 모든 장면을 쓰고, 자세가 관절값(FK)이라 고칠 일이 없어 다시 쌓기용 장면 보관도 하지 않는다
+    let arm = stream_first.as_ref().is_some_and(|f| !f.joints.is_empty());
+    let a = &Args { every: a.every_for(arm), ..a.clone() };
     let seq = if let Some(f) = &stream_first {
         tum::Tum::empty(f.k)
     } else {
@@ -1331,13 +1344,22 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let [fx, fy, cx, cy] = seq.k;
     let mut grid = Grid::new(0.05);
     // 점 지도는 점 줄이(스트림은 밀리면 건너뛰고, TUM 입력·--no-drop 은 기다려 결과가 늘 같게)
-    let mut pw = Some(PtsWorker::new(std::sync::Arc::new(a.clone()), seq.k, a.stream.is_none() || a.no_drop)); // --no-drop: 스트림도 기다림
+    // 재시작 뒤 이어받기: 이 프로세스의 첫 실행만 기억 폴더의 지난 기억을 읽어 그 위에 쌓는다(리셋 · --loop 다시 실행은 빈 기억에서)
+    let resume = RESUME.swap(false, std::sync::atomic::Ordering::AcqRel);
+    let mut pw = Some(PtsWorker::new(std::sync::Arc::new(a.clone()), seq.k, a.stream.is_none() || a.no_drop, resume)); // --no-drop: 스트림도 기다림
     let mut mem = Memory::new(OBJ_VOX, OBJ_SUP);
+    let restored = resume.then(|| restore::objects(&a.out, &mut mem));
     let mut view = ViewWorker::new(a.out.clone(), viewer_live(a), io.waker()); // 방 · 엣지 · view.json(방 번호를 실행 내내 잇는다)
     let mut traj: Vec<(f64, [f64; 3])> = vec![];
     let mut hist_h: Vec<f64> = vec![];
     let mut intr_last: (f64, Vec<bool>) = (f64::NEG_INFINITY, vec![]); // 마지막으로 분할을 돌린 장면 시각과 침입체 화소(분할을 건너뛴 장면의 점 지도에서 뺌)
-    let mut events = Events::default(); // 물체 사건 기록(events.jsonl)
+    let mut events = Events::default(); // 물체 사건 기록(events.jsonl): 이어받으면 지난 기록 뒤에 이어 씀
+    if let Some(r) = restored {
+        if r.objects > 0 {
+            common::info!("기억 이어받음: 물체 {} 개(확인 전) · 사건 {} 줄", r.objects, r.events.iter().filter(|&&c| c == b'\n').count());
+        }
+        events.resume(&mem, r.events);
+    }
     let mut z0: Option<f64> = a.floor_z;
     let mut h_hold: Option<f64> = None; // 바닥 높이 원점을 다시 정하는 동안 쓰는 카메라 높이(수평 맞춤 직전 값)
     let mut z0_wait: usize = 0; // 바닥 높이 원점을 기다린 장면 수
@@ -1756,7 +1778,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             clock.part[P::Obj as usize] += (c4 - c3).as_secs_f64();
             let c_pt = Instant::now();
             // 보관(줄인 보관이어도 점 지도는 점 작업 스레드가 붙이는 점 격자로 다시 쌓음)
-            let keep = (map_ok && a.stream.is_some())
+            let keep = (map_ok && a.stream.is_some() && !arm)
                 .then(|| kfs.push_lazy(t, anchor, raw.0, raw.1, h_now, w, h, dets, true))
                 .flatten();
             // 보관 장면에 이때 고친 카메라 자세의 위(카메라 좌표)를 붙여 둠: 다시 쌓을 때 노드가 움직여도 같은 기울기 고침을 다시 함
@@ -2691,7 +2713,7 @@ fn give_back(rgb: Vec<u8>, depth: Depth) {
     }
 }
 
-/// 물체 사건 기록(기억 폴더 events.jsonl, 한 줄 = {t, id, ev, pos[, from]}): 보이는 물체(SHOW_OBS 번 넘게 봄 · 책상 위에 없음)가
+/// 물체 사건 기록(기억 폴더 events.jsonl, 한 줄 = {t, id, ev, pos[, from]}): 보이는 물체(SHOW_OBS 번 넘게 봄)가
 /// 생김(new) · 상태 바뀜(seen · carried · gone · held) · 옮겨짐 잇기(moved, from = 옛 자리) · 3 cm 넘게 자리 바뀜(pos) · 지워짐(forget).
 /// t 는 장면 시각(재생은 기록 시각): 옮긴 물체를 몇 초 만에 따라갔는지 잰다(`pam-arm scan` 판정표)
 #[derive(Default)]
@@ -2700,12 +2722,23 @@ struct Events {
     buf: Vec<u8>,
 }
 
+/// 이 프로세스의 첫 실행이 기억 폴더의 지난 기억을 이어받음
+static RESUME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 impl Events {
+    /// 지난 기록(buf) 뒤에 이어 쓰고, 읽어 온 물체는 이미 기록된 것으로(다시 new 를 쓰지 않음)
+    fn resume(&mut self, mem: &Memory, buf: Vec<u8>) {
+        self.buf = buf;
+        for o in &mem.objs {
+            self.prev.insert(o.id, (o.state, o.moved_from, o.pos));
+        }
+    }
+
     fn step(&mut self, mem: &Memory, t: f64, dir: &Path) {
         let mut cur = HashMap::with_capacity(self.prev.len());
         let mut lines = vec![];
         let r3 = |p: &V3| p.map(|x| (x * 1000.0).round() / 1000.0);
-        for o in mem.objs.iter().filter(|o| o.n_obs >= SHOW_OBS || o.off_desk()) {
+        for o in mem.objs.iter().filter(|o| o.n_obs >= SHOW_OBS) {
             match self.prev.get(&o.id) {
                 None => lines.push(json!({"t": t, "id": o.id, "ev": "new", "state": o.state, "pos": r3(&o.pos)})),
                 Some(p) => {
@@ -2928,9 +2961,15 @@ struct PtsWorker {
 }
 
 impl PtsWorker {
-    fn new(a: std::sync::Arc<Args>, k: [f64; 4], wait: bool) -> PtsWorker {
+    fn new(a: std::sync::Arc<Args>, k: [f64; 4], wait: bool, resume: bool) -> PtsWorker {
         let (json_tx, json_rx) = std::sync::mpsc::channel();
-        let chunks = chunks::ChunkMap::new(a.scene_vox, a.pts_obs);
+        let mut chunks = chunks::ChunkMap::new(a.scene_vox, a.pts_obs);
+        if resume {
+            let n = restore::chunks(&a.out, &mut chunks);
+            if n > 0 {
+                common::info!("기억 이어받음: 점 지도 청크 {n} 개 · 점 {}", chunks.n_points());
+            }
+        }
         let st = PtsSt { a, k, chunks, json_tx, t_grid: 0.0, t_add: 0.0, t_write: 0.0, nf: 0 };
         PtsWorker { lane: common::rt::Lane::new("pts", st, 0), json_rx, json: std::cell::RefCell::new(serde_json::Value::Null), wait,
                     dropped: 0, gap: (PTS_GAP_M, PTS_GAP_DEG.to_radians()), last: None, skipped: 0 }
@@ -2996,7 +3035,6 @@ impl PtsWorker {
             if std::env::var("MEMMAP_PTS_LOG").is_ok() {
                 common::info!("청크 자세 고침: {n} 개 / 지금까지 {} 개 {:.1} ms", cm.n_repose, cm.t_repose * 1e3);
             }
-            cm.begin_batch();
             for (kf, r, p) in &snap {
                 if cm.has(kf.seq) {
                     continue;
@@ -3005,7 +3043,6 @@ impl PtsWorker {
                     chunk_points(s.k, &g, r, p, cm, Some(kf.seq));
                 }
             }
-            cm.end_batch();
         });
     }
     /// 세계 상자 안 점을 지도에서 뺌(쥔 물체를 떼어 감)
@@ -3459,7 +3496,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
                 out::jpg_rgb(&dir.join(format!("{base}_rgb.jpg")), c.w, c.h, c.rgb.clone());
                 out::png_gray(&dir.join(format!("{base}_mask.png")), c.w, c.h, c.mask.clone());
                 out::png_u16(&dir.join(format!("{base}_depth.png")), c.w, c.h, c.depth.clone());
-                to_embed.push((o.id, c.w, c.h, c.rgb.clone()));
+                to_embed.push((o.id, c.w, c.h, std::sync::Arc::new(masked_rgb(c))));
                 common::prof::copy(common::prof::C::CropShare, 0);
             }
             o.crop_saved = o.crop_ver;
@@ -3471,8 +3508,9 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
             continue;
         }
         // 몇 번 안 본 물체는 기억에만 두고 화면에는 SHOW_OBS 번째로 볼 때부터(한 번 스친 잘못된 검출 · 마스크가 갈려 잠깐 생긴 조각이 이름표로 뜨지 않게:
-        // DA3 재생 9 개에서 남는 물체 가운데 관측 3–4 번짜리가 넷, 짝지은 진짜 물체는 모두 14 번 넘게 봄). 사라진 물체는 그대로
-        if o.n_obs < SHOW_OBS && !o.off_desk() {
+        // DA3 재생 9 개에서 남는 물체 가운데 관측 3–4 번짜리가 넷, 짝지은 진짜 물체는 모두 14 번 넘게 봄).
+        // 사라짐도 같음: 화면에 뜬 적 없는 조각이 처음부터 사라짐(회색)으로 뜨지 않게
+        if o.n_obs < SHOW_OBS {
             continue;
         }
         // 이름 없는 분할 모델이 자른 벽 · 바닥 · 천장 면: 구조물 판정 표가 구조물로 본 물체(뷰어가 따로 끄고 켬)
@@ -3497,7 +3535,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         }
         // 메시: 완성 점 + 믿을 만한 관측 점으로 짠 닫힌 면(관측 색, 못 본 쪽은 옅은 색). 뷰어 기본 그림 · 계획기 물체 모양
         // 면을 짜는 동안(모양 완성이 켜져 있음) 아직 첫 면이 없는 물체: 뷰어는 첫 면이 나올 때까지 그리지 않는다(구겨진 조각 · 점 대신)
-        if shape::on() && o.carry.is_none() && !o.off_desk() && o.mesh_hist.lock().unwrap().last.is_none() {
+        if shape::on() && o.carry.is_none() && !o.off_desk() && o.restored.is_none() && o.mesh_hist.lock().unwrap().last.is_none() {
             e["pending"] = json!(true);
         }
         if o.mesh_ver > 0 {
@@ -3507,6 +3545,21 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
             e["rgbd"] = json!({"rgb": format!("{base}_rgb.jpg"), "mask": format!("{base}_mask.png"), "depth": format!("{base}_depth.png"), "v": o.crop_ver});
             if embed::on() {
                 e["emb"] = json!(embed::rel_path(o.id));
+            }
+        }
+        if let Some(w) = embed::weight(o.id) {
+            e["emb_w"] = json!(w);
+        }
+        if embed::locked(o.id) {
+            e["name_locked"] = json!(true);
+        }
+        // 지난 실행에서 읽어 온 물체: 다시 볼 때까지 확인 전, 아직 새로 내지 않은 사진 · 모양 · 메시는 옛 파일 그대로
+        if let Some(sv) = &o.restored {
+            e["unconfirmed"] = json!(true);
+            for (k, v) in sv.as_object().into_iter().flatten() {
+                if e.get(k).is_none() {
+                    e[k] = v.clone();
+                }
             }
         }
         objs.push(e);

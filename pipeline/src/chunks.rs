@@ -10,7 +10,9 @@ use crate::geom::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-/// 청크를 닫는 거리(m) · 각도(°) · 키프레임 수: 기준 자세에서 이만큼 벗어나면 새 청크
+/// 청크를 닫는 거리(m) · 각도(°) · 키프레임 수: 기준 자세에서 이만큼 벗어나면 새 청크.
+/// 닫을 때 기준 자세가 이만큼 가까운 앞 청크가 있으면(같은 자리를 다시 봄) 앞 청크와 안 겹친 새 점만 그 청크로 옮기고 새 청크는 없앤다:
+/// 오래 훑어도 청크 · 점 수가 다시 본 횟수만큼 늘지 않는다
 pub const CHUNK_M: f64 = 0.6;
 pub const CHUNK_DEG: f64 = 25.0;
 pub const CHUNK_KF: u32 = 30;
@@ -26,7 +28,7 @@ const PIECE_MM: i16 = 200;
 const PIECE_MAX: usize = 256;
 /// 빈 곳으로 보인 점 지우기(손 · 옮긴 물건이 남긴 점): 닫은 청크 점이 지금 장면에서 거르기 전 잰 깊이(그 칸이 잰 깊이일 때 둘레 3×3 칸 중 가장 가까운 것)보다
 /// CARVE_M + CARVE_Z × 깊이 넘게 카메라 쪽에 떠 있으면 한 번 셈, CARVE_N 번 세면 지움. 면 위(CARVE_HIT 안)로 다시 보이면 셈을 0 으로.
-/// 장면 CARVE_EVERY 장마다 한 번, 카메라에서 CARVE_NEAR–CARVE_FAR 안의 점만. 문턱은 깊이 잡음에 맞춤(0.3 m 에서 2.4 cm, 2 m 에서 7.5 cm):
+/// 장면 CARVE_EVERY 장마다 한 번, 카메라에서 CARVE_NEAR–CARVE_FAR 안이고 화면에 드는 청크의 점만. 문턱은 깊이 잡음에 맞춤(0.3 m 에서 2.4 cm, 2 m 에서 7.5 cm):
 /// 손목 카메라로 본 책상 위 물건(높이 3–10 cm)이 지나간 자리의 점도 지운다
 const CARVE_M: f64 = 0.015;
 const CARVE_Z: f64 = 0.03;
@@ -350,14 +352,21 @@ pub struct ChunkMap {
     /// 빈 곳으로 보여 지운 점 수 · 걸린 시간(초)
     pub n_carved: usize,
     pub t_carve: f64,
-    /// 여러 장면을 한꺼번에 넣는 동안(맡아 둔 장면이 이어짐) 지운 뒤 세계 칸 다시 세기를 미룸: 미룬 것이 있는지
-    batch: bool,
-    batch_dirty: bool,
+    /// 앞 청크로 합쳐 없앤 청크(id, 조각 수): 다음 기록 때 그 조각 파일을 지움
+    dropped: Vec<(u32, usize)>,
 }
 
 impl ChunkMap {
     pub fn new(vox: f64, min_obs: u8) -> ChunkMap {
-        ChunkMap { vox, min_obs, run: new_run(), chunks: vec![], next_id: 0, added: HashSet::new(), last_kf: None, occ: HashMap::new(), n_repose: 0, t_repose: 0.0, tsdf_peak: 0, n_add: 0, t_add: 0.0, n_carved: 0, t_carve: 0.0, batch: false, batch_dirty: false }
+        ChunkMap { vox, min_obs, run: new_run(), chunks: vec![], next_id: 0, added: HashSet::new(), last_kf: None, occ: HashMap::new(), n_repose: 0, t_repose: 0.0, tsdf_peak: 0, n_add: 0, t_add: 0.0, n_carved: 0, t_carve: 0.0, dropped: vec![] }
+    }
+
+    /// 지난 실행 기억의 청크 하나(기준 자세 r · p, 그 좌표의 점 mm · 색)를 닫은 청크로 들인다(재시작 뒤 지도 이어받기)
+    pub fn restore(&mut self, id: u32, r: M3, p: V3, pts: Vec<[i16; 3]>, col: Vec<[u8; 3]>) {
+        let c = Chunk { id, seq: None, own: false, rel: (I3, [0.0; 3]), r, p, nkf: 0, tsdf: None, miss: vec![0; pts.len()], ball: ball(&pts), all: pts.clone(), all_col: col.clone(), pts, col, ver: 1, written: 0, pose_ver: 0, pieces: vec![], piece_of: HashMap::new() };
+        occ_add(&mut self.occ, &c, DUP_RATIO * self.vox);
+        self.chunks.push(c);
+        self.next_id = self.next_id.max(id + 1);
     }
 
     pub fn has(&self, seq: u64) -> bool {
@@ -443,6 +452,14 @@ impl ChunkMap {
             if m[2] + c.ball.1 < CARVE_NEAR || m[2] - c.ball.1 > CARVE_FAR || norm(&m) - c.ball.1 > CARVE_FAR {
                 continue;
             }
+            // 화면 밖 청크: 구를 화면에 비춘 원이 사진 사각형(0–2cx, 0–2cy)에 닿지 않음(카메라가 구 안이면 봄)
+            if m[2] > c.ball.1 {
+                let rp = fx.max(fy) * c.ball.1 / (m[2] - c.ball.1);
+                let (u, v) = (fx * m[0] / m[2] + cx, fy * m[1] / m[2] + cy);
+                if u + rp < 0.0 || u - rp > 2.0 * cx || v + rp < 0.0 || v - rp > 2.0 * cy {
+                    continue;
+                }
+            }
             if c.miss.len() != c.all.len() {
                 c.miss = vec![0; c.all.len()];
             }
@@ -468,21 +485,21 @@ impl ChunkMap {
             }
             if gone > 0 {
                 let del: HashSet<[i16; 3]> = c.all.iter().zip(&c.miss).filter(|(_, k)| **k >= CARVE_N).map(|(q, _)| *q).collect();
+                // 세계 칸 점 수에서 지운 점을 뺀다(지도 전체를 다시 세지 않음)
+                for q in c.pts.iter().filter(|q| del.contains(*q)) {
+                    if let Some(e) = self.occ.get_mut(&bkey(world_cell(c, q, DUP_RATIO * self.vox))) {
+                        *e = e.saturating_sub(1);
+                    }
+                }
+                // all · all_col · miss 는 차례로 함께 지운다(같은 mm 자리 점이 둘이어도 어긋나지 않게)
                 let miss = std::mem::take(&mut c.miss);
-                let mut it = miss.iter();
-                c.all_col.retain(|_| *it.next().unwrap() < CARVE_N);
-                c.all.retain(|q| !del.contains(q));
+                let (mut ia, mut ic) = (miss.iter(), miss.iter());
+                c.all.retain(|_| *ia.next().unwrap() < CARVE_N);
+                c.all_col.retain(|_| *ic.next().unwrap() < CARVE_N);
                 c.miss = miss.into_iter().filter(|&k| k < CARVE_N).collect();
                 retain_pts(&mut c.pts, &mut c.col, |q| !del.contains(q));
                 c.ver += 1;
                 n += gone;
-            }
-        }
-        if n > 0 {
-            if self.batch {
-                self.batch_dirty = true;
-            } else {
-                self.dedupe();
             }
         }
         self.n_carved += n;
@@ -533,9 +550,49 @@ impl ChunkMap {
         {
             Self::extract(c, &self.occ, vox, min_obs);
             c.tsdf = None;
+        } else {
+            return;
+        }
+        // 다시 본 자리: 기준 자세가 가장 가까운 앞 청크(CHUNK_M · CHUNK_DEG 안)에 새 점(pts)만 옮기고 이 청크는 없앰
+        let n = self.chunks.len();
+        let last = &self.chunks[n - 1];
+        let near = (0..n - 1)
+            .filter(|&j| self.chunks[j].tsdf.is_none() && rot_angle(&last.r, &self.chunks[j].r) < CHUNK_DEG.to_radians())
+            .map(|j| (norm(&sub(&last.p, &self.chunks[j].p)), j))
+            .filter(|x| x.0 < CHUNK_M)
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((_, j)) = near else {
+            let c = &mut self.chunks[n - 1];
             c.all.shrink_to_fit();
             c.all_col.shrink_to_fit();
             occ_add(&mut self.occ, c, DUP_RATIO * vox);
+            return;
+        };
+        let c = self.chunks.pop().unwrap();
+        self.dropped.push((c.id, c.pieces.len()));
+        let t = &mut self.chunks[j];
+        // 청크 c 좌표 → 세계 → 청크 t 좌표(mm)
+        let (a, b) = (mm(&transpose(&t.r), &c.r), mv(&transpose(&t.r), &sub(&c.p, &t.p)));
+        let mut added = vec![];
+        for (q, cc) in c.pts.iter().zip(&c.col) {
+            let w = add(&mv(&a, &[q[0] as f64 * 1e-3, q[1] as f64 * 1e-3, q[2] as f64 * 1e-3]), &b).map(|x| x * 1e3);
+            if w.iter().all(|x| x.abs() <= LIM_MM) {
+                let qt = w.map(|x| x.round() as i16);
+                t.all.push(qt);
+                t.all_col.push(*cc);
+                t.pts.push(qt);
+                t.col.push(*cc);
+                added.push(qt);
+            }
+        }
+        if !added.is_empty() {
+            t.miss.resize(t.all.len(), 0);
+            t.ball = ball(&t.all);
+            t.ver += 1;
+            for q in &added {
+                let e = self.occ.entry(bkey(world_cell(t, q, DUP_RATIO * vox))).or_insert(0);
+                *e = e.saturating_add(1);
+            }
         }
     }
 
@@ -567,18 +624,6 @@ impl ChunkMap {
         self.n_repose += n;
         self.t_repose += c0.elapsed().as_secs_f64();
         n
-    }
-
-    /// 장면을 한꺼번에 넣기 시작: 끝(end_batch)까지 세계 칸 다시 세기를 미룸(트롤리 재생: 이어진 뒤 맡아 둔 장면 약 800 개를 넣을 때
-    /// 장면마다 다시 세어 점 지도가 5 분 넘게 멈췄음). dedupe 는 닫은 청크 점과 자세만으로 처음부터 세므로 끝에 한 번 세면 결과가 같다
-    pub fn begin_batch(&mut self) {
-        self.batch = true;
-    }
-    pub fn end_batch(&mut self) {
-        self.batch = false;
-        if std::mem::take(&mut self.batch_dirty) {
-            self.dedupe();
-        }
     }
 
     /// 자세를 고친 뒤 세계 칸을 처음부터 다시 셈(청크 id 차례): 청크마다 표면 점 전부를 앞 청크들이 찬 곳에 대어 다시 거른다.
@@ -661,6 +706,11 @@ impl ChunkMap {
     pub fn write(&mut self, dir: &Path) -> serde_json::Value {
         let sub_dir = format!("chunks/{}", self.run);
         std::fs::create_dir_all(dir.join(&sub_dir)).unwrap();
+        for (id, np) in std::mem::take(&mut self.dropped) {
+            for k in 0..np {
+                crate::out::remove_file(&dir.join(format!("{sub_dir}/c{}.bin", id as usize * PIECE_MAX + k)));
+            }
+        }
         let (min_obs, vox) = (self.min_obs, self.vox);
         let mut list = Vec::with_capacity(self.chunks.len());
         let mut total = 0usize;
@@ -988,34 +1038,32 @@ mod tests {
     }
 
     #[test]
-    fn fills_only_empty_and_anchor_follows_later_kf() {
+    fn revisits_join_the_first_chunk_and_anchor_follows_later_kf() {
         let mut m = ChunkMap::new(0.02, 1);
         let g = grid(|_, _| 1.51);
         // 보관 안 된 장면으로 청크 시작, 같은 청크의 다음 장면이 보관 장면(순번 5) → 닻
         m.add(None, &I, &[0.0, 0.0, 0.0], &frame(&g));
         m.add(Some(5), &I, &[0.1, 0.0, 0.0], &frame(&g));
         assert_eq!(m.chunks[0].seq, Some(5));
-        // 같은 자리에서 같은 벽을 청크 6 개 더(순번 10–15 가 닻): 3 cm 칸에 앞 청크 표면 점이 6 개 차면 막혀 뒤 청크일수록 줄고 일곱째는 0
+        m.close_last();
+        let n0 = m.chunks[0].pts.len();
+        assert!(n0 > 1000);
+        // 같은 자리에서 같은 벽을 여섯 번 더 봄: 새 청크는 닫을 때 첫 청크로 합쳐지고(청크 하나), 3 cm 칸이 DUP_MIN 개로 차면 더 늘지 않음
         for s in 0..6 {
-            m.close_last();
             m.add(Some(10 + s), &I, &[0.0, 0.0, 0.0], &frame(&g));
             m.add(None, &I, &[0.1, 0.0, 0.0], &frame(&g));
+            m.close_last();
         }
-        m.close_last();
-        let n: Vec<usize> = m.chunks.iter().map(|c| c.pts.len()).collect();
-        assert!(n[0] > 1000 && n[1] == n[0] && n[3] * 3 < n[0] && n[6] == 0, "{n:?}");
-        assert_eq!(m.n_dup(), 6 * n[0] - n[1..].iter().sum::<usize>());
-        // 닻 장면이 옮겨지면 청크도 같은 몫(rel)만큼: 기준 (0,0,0) 이 닻 (0.1,0,0) 에서 −0.1 → 새 닻 (10.1,0,0) 이면 (10,0,0)
+        assert_eq!(m.chunks.len(), 1);
+        let n = m.chunks[0].pts.len();
+        assert!(n >= n0 && n <= 4 * n0, "{n0} → {n}");
+        assert_eq!(m.dropped.len(), 6);
+        // 닻 장면이 옮겨지면 청크도 같은 몫(rel)만큼: 기준 (0,0,0) 이 닻 (0.1,0,0) 에서 −0.1 → 새 닻 (10.1,0,0) 이면 (10,0,0), 세계 칸도 새 자리로
         let mut poses = HashMap::new();
         poses.insert(5u64, (I, [10.1, 0.0, 0.0]));
-        for s in 10..15 {
-            poses.insert(s, (I, [10.0, 0.0, 0.0]));
-        }
-        assert_eq!(m.repose(&poses), 6);
+        assert_eq!(m.repose(&poses), 1);
         assert!((m.chunks[0].p[0] - 10.0).abs() < 1e-9);
-        // 막던 청크가 모두 10 m 옮겨 가면 막혔던 마지막 청크 점이 되살아나고, 세계 칸도 새 자리로
-        assert_eq!(m.chunks[6].pts.len(), n[0]);
         let vk = |x: f64| bkey([x, 0.0, 1.51].map(|v| (v / 0.03).floor() as i64));
-        assert!(m.occ.contains_key(&vk(10.01)) && m.occ.contains_key(&vk(0.01)));
+        assert!(m.occ.contains_key(&vk(10.01)) && !m.occ.contains_key(&vk(0.01)));
     }
 }

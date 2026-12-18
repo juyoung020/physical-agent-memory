@@ -1,0 +1,17 @@
+# 간격을 아는 같은 물체 짝: 크레용 상자 0.5 · 2 · 4 cm, 흰 머그 2 cm · 25 cm, 테이프 1 cm, 따로 놓인 작은 물체 셋(공룡 · 마우스 · 테이프, 3 cm 안팎)
+assets ../../data/sim/gso
+mesh Crayola_Crayons_Washable_24_crayons 0.26 -0.300 0.0
+mesh Crayola_Crayons_Washable_24_crayons 0.26 -0.265 0.0
+mesh Crayola_Crayons_Washable_24_crayons 0.26 -0.140 0.0
+mesh Crayola_Crayons_Washable_24_crayons 0.26 -0.090 0.0
+mesh Crayola_Crayons_Washable_24_crayons 0.26  0.060 0.0
+mesh Crayola_Crayons_Washable_24_crayons 0.26  0.130 0.0
+mesh Room_Essentials_Mug_White_Yellow    0.46 -0.300 0.0
+mesh Room_Essentials_Mug_White_Yellow    0.46 -0.178 0.0
+mesh Room_Essentials_Mug_White_Yellow    0.46  0.050 0.0
+mesh Room_Essentials_Mug_White_Yellow    0.46  0.300 0.0
+mesh 3M_Vinyl_Tape_Green_1_x_36_yd       0.36  0.210 0.0
+mesh 3M_Vinyl_Tape_Green_1_x_36_yd       0.36  0.330 0.0
+mesh Great_Dinos_Triceratops_Toy         0.36 -0.050 1.0 0.4
+mesh Razer_Abyssus_Ambidextrous_Gaming_Mouse 0.36 0.06 0.5 0.3
+mesh 3M_Vinyl_Tape_Green_1_x_36_yd       0.54 -0.050 0.0 0.3

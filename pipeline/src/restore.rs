@@ -1,0 +1,101 @@
+//! 재시작 뒤 기억 이어받기: `--out` 기억 폴더에 지난 실행이 남긴 view.json 이 있으면 물체(점 · 사진 벡터 · 사진 · 모양 · 메시 파일) ·
+//! 점 지도 청크 · 사건 기록을 읽어 들여 그 위에 이어 쌓는다. 팔 자세는 관절값(FK)이라 받침이 그대로면 옛 지도 좌표가 그대로 맞는다.
+//! 읽어 온 물체는 다시 볼 때까지 확인 전(view.json `unconfirmed`), 그 물체 파일은 새로 낼 때까지 그대로 둔다.
+use crate::{chunks, embed, maps, out};
+use std::path::Path;
+
+/// 읽어 온 것: 물체 수 · 청크 수 · 사건 기록(이어 쓸 바이트)
+pub struct Restored {
+    pub objects: usize,
+    pub chunks: usize,
+    pub events: Vec<u8>,
+}
+
+fn view(dir: &Path) -> Option<serde_json::Value> {
+    serde_json::from_slice(&std::fs::read(dir.join("view.json")).ok()?).ok()
+}
+
+fn v3(v: &serde_json::Value) -> Option<[f64; 3]> {
+    let a = v.as_array()?;
+    Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?])
+}
+
+/// 점 PLY(common::img::ply 가 쓴 꼴: 머리 뒤 f32 × 3 + u8 × 3)
+fn read_ply(b: &[u8]) -> Vec<([f32; 3], [u8; 3])> {
+    let Some(end) = b.windows(11).position(|w| w == b"end_header\n") else { return vec![] };
+    b[end + 11..].chunks_exact(15).map(|c| ([0, 1, 2].map(|k| f32::from_le_bytes(c[4 * k..4 * k + 4].try_into().unwrap())), [c[12], c[13], c[14]])).collect()
+}
+
+/// 물체들을 기억에 들이고, 그 물체 파일을 메모리 기억 폴더에도 올림(저장 때 지워지지 않고 뷰어가 바로 받게)
+pub fn objects(dir: &Path, mem: &mut maps::Memory) -> Restored {
+    let mut r = Restored { objects: 0, chunks: 0, events: std::fs::read(dir.join("events.jsonl")).unwrap_or_default() };
+    let Some(v) = view(dir) else { return r };
+    let files: Vec<String> = std::fs::read_dir(dir.join("objects")).map_or_else(|_| vec![], |d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect());
+    for o in v["objects"].as_array().into_iter().flatten() {
+        let (Some(id), Some(pos), Some(ext)) = (o["id"].as_u64(), v3(&o["pos"]), v3(&o["extent"])) else { continue };
+        let id = id as u32;
+        let pts = std::fs::read(dir.join(format!("objects/O{id}_points.ply"))).map(|b| read_ply(&b)).unwrap_or_default();
+        if pts.is_empty() {
+            continue;
+        }
+        let emb: Option<std::sync::Arc<[f32]>> = std::fs::read(dir.join(embed::rel_path(id)))
+            .ok()
+            .filter(|b| !b.is_empty() && b.len() % 4 == 0)
+            .map(|b| b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>().into());
+        if let Some(e) = &emb {
+            let locked = (o["name_locked"].as_bool() == Some(true)).then(|| o["name"].as_str().map(|n| (n.to_string(), o["name_p"].as_f64().unwrap_or(1.0) as f32))).flatten();
+            embed::restore(id, e, o["emb_w"].as_f64().unwrap_or(1.0) as f32, locked);
+        }
+        let name = o["seg_name"].as_str().or(o["name"].as_str()).unwrap_or("object");
+        let mut saved = serde_json::Map::new();
+        for k in ["rgbd", "shape", "mesh", "emb"] {
+            if !o[k].is_null() {
+                saved.insert(k.into(), o[k].clone());
+            }
+        }
+        mem.restore(id, name, o["state"].as_str().unwrap_or("seen"), pos, ext, o["n_obs"].as_u64().unwrap_or(0) as u32, o["score"].as_f64().unwrap_or(0.0) as f32,
+            v3(&o["moved_from"]["pos"]), &pts, emb, serde_json::Value::Object(saved));
+        if out::memory_only() {
+            let pre = format!("O{id}_");
+            for f in files.iter().filter(|f| f.starts_with(&pre)) {
+                if let Ok(b) = std::fs::read(dir.join("objects").join(f)) {
+                    out::write_direct(&dir.join("objects").join(f), b);
+                }
+            }
+        }
+        r.objects += 1;
+    }
+    mem.restored_done();
+    r
+}
+
+/// 점 지도 청크(view.json scene_points.submap: 조각마다 [id, 판, 점 수, R 9 개, p 3 개], 조각 파일 c<id>.bin)를 지도에 들임. 들인 청크 수.
+/// 옛 판 폴더는 들인 뒤 지운다(청크는 새 판 폴더에 다시 씀)
+pub fn chunks(dir: &Path, cm: &mut chunks::ChunkMap) -> usize {
+    let Some(v) = view(dir) else { return 0 };
+    let sub = &v["scene_points"]["submap"];
+    let (Some(d), Some(list)) = (sub["dir"].as_str(), sub["list"].as_array()) else { return 0 };
+    let mut by: std::collections::BTreeMap<u32, ([[f64; 3]; 3], [f64; 3], Vec<[i16; 3]>, Vec<[u8; 3]>)> = Default::default();
+    for e in list {
+        let Some(a) = e.as_array().filter(|a| a.len() == 15) else { continue };
+        let f: Vec<f64> = a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect();
+        let pid = f[0] as usize;
+        let Ok(b) = std::fs::read(dir.join(d).join(format!("c{pid}.bin"))) else { continue };
+        if b.len() < 4 {
+            continue;
+        }
+        let n = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
+        if b.len() < 4 + 9 * n {
+            continue;
+        }
+        let c = by.entry((pid / 256) as u32).or_insert_with(|| ([[f[3], f[4], f[5]], [f[6], f[7], f[8]], [f[9], f[10], f[11]]], [f[12], f[13], f[14]], vec![], vec![]));
+        c.2.extend(b[4..4 + 6 * n].chunks_exact(6).map(|q| [0, 1, 2].map(|k| i16::from_le_bytes([q[2 * k], q[2 * k + 1]]))));
+        c.3.extend(b[4 + 6 * n..4 + 9 * n].chunks_exact(3).map(|q| [q[0], q[1], q[2]]));
+    }
+    let n = by.len();
+    for (id, (r, p, pts, col)) in by {
+        cm.restore(id, r, p, pts, col);
+    }
+    out::remove_dir_all(&dir.join(d));
+    n
+}

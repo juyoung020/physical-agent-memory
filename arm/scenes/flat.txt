@@ -1,0 +1,12 @@
+# 납작한 물체 · 사라짐 · 밝기: 폰(8 mm) · 종이(1 mm) · 펜(1 cm) · 동전 크기 테이프(8 mm)와 머그 · 상자. 장 200 에 폰이 사라지고 장 120–240 은 어두움
+assets ../../data/sim/gso
+mesh Cole_Hardware_Mug_Classic_Blue          0.26 -0.22  0.4
+mesh Vans_Cereal_Honey_Nut_Crunch_11_oz_box  0.50 -0.28  0.6
+mesh 3M_Vinyl_Tape_Green_1_x_36_yd           0.24  0.18  0.0 0.3
+box 0.32 0.05 0.3 0.15 0.072 0.008 25 25 30
+box 0.44 -0.05 0.0 0.21 0.297 0.001 240 240 235
+box 0.30 0.28 1.0 0.14 0.01 0.01 30 60 200
+mesh Crayola_Crayons_Washable_24_crayons     0.46  0.22 0.3
+remove 200 box
+light 120 0.45
+light 240 1.0

@@ -1,0 +1,20 @@
+# 어수선한 책상 18 개: 같은 파란 머그 셋(둘은 맞닿음), 흰 머그 속 크레용 상자(컵 속 펜), 그릇 속 작은 공룡, 맞닿은 마우스 둘, 동전 크기 테이프 · 작은 마우스 · 작은 공룡(3 cm 안팎), 키 큰 크레용 상자
+assets ../../data/sim/gso
+mesh Cole_Hardware_Mug_Classic_Blue          0.26 -0.22  0.4
+mesh Cole_Hardware_Mug_Classic_Blue          0.26 -0.10  0.4
+mesh Cole_Hardware_Mug_Classic_Blue          0.47  0.04  0.4
+mesh Room_Essentials_Mug_White_Yellow        0.44  0.20 -1.2
+mesh Crayola_Crayons_Washable_24_crayons     0.44  0.20  0.3
+mesh Threshold_Bead_Cereal_Bowl_White        0.36 -0.02  0.0
+mesh Great_Dinos_Triceratops_Toy             0.36 -0.02  2.0 0.5
+mesh Vans_Cereal_Honey_Nut_Crunch_11_oz_box  0.52 -0.28  0.6
+mesh Wishbone_Pencil_Case                    0.38 -0.32  1.2
+mesh Razer_Abyssus_Ambidextrous_Gaming_Mouse 0.30  0.30 -0.3
+mesh Razer_Abyssus_Ambidextrous_Gaming_Mouse 0.40  0.32 -0.3
+mesh 3M_Vinyl_Tape_Green_1_x_36_yd           0.24  0.06  0.0
+mesh 3M_Vinyl_Tape_Green_1_x_36_yd           0.22  0.19  0.0 0.3
+mesh Razer_Abyssus_Ambidextrous_Gaming_Mouse 0.52  0.17  0.5 0.3
+mesh Great_Dinos_Triceratops_Toy             0.20 -0.15  1.0 0.4
+mesh BABY_CAR                                0.50 -0.12  1.4
+mesh Crayola_Crayons_Washable_24_crayons     0.32  0.13  0.8
+mesh Wishbone_Pencil_Case                    0.20  0.31  0.5 0.5

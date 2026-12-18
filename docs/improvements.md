@@ -69,7 +69,6 @@ Planning items rate impact for a real-arm run of the plan; the executor runs out
 
 ## Persistence
 
-- Nothing is read back at start: a restart loses the memory (`pipeline/src/out.rs`); SLAM keeps no map, so the world origin moves too. → Versioned snapshot (magic, version, checksum; tmp → fsync → rename), `--resume`, restored objects `stale` until seen again; pose alignment next. (H, M)
 - `view.json` has no format version and three readers parse it apart (`arm/src/act.rs`, `forget.rs`, `quality.rs`). → `"format"` field and one reader in `common`. (M, S)
 - `save()` deletes files missing from memory before it writes the new ones (`out.rs:151-162`); disk errors `expect` (`out.rs:12, 189`) and abort the process. → Write all, then prune; return `io::Result`. (M, S)
 - MMF1 reader panics on an unknown magic or head size and allocates without bounds (`slam/src/stream.rs:369, 550`). (M, S)

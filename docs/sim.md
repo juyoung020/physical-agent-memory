@@ -9,7 +9,9 @@ Desk scene for testing the memory without the real arm. `pam-arm --sim` renders 
 ```text
 assets <dir>                   folder with the object folders (relative to the scene file)
 q <6 joints, rad>              start pose (sweep seed; default = the rest pose 0 -1.72 1.60 1.20 0 -0.164, within the joint limits with the pads 14 mm above the desk)
-mesh <folder> x y yaw [scale]  object: bottom on the desk, centred at x y (m), turned about z (rad)
+mesh <folder> x y yaw [scale] [z]
+                               object: bottom on the desk (or z m above it: stacked, inside a cup), centred at x y (m), turned about z (rad)
+box x y yaw lx ly lz r g b [z] a one-colour box (phone, paper, pen), size in m, colour 0–255, name `box`
 desk x0 x1 y0 y1               desk rectangle (m, default -0.6 1.1 -1.0 1.0)
 path grid | ring | around      sweep (default grid)
 path still x y                 the arm moves from the start pose (one frame per path step) to one pose looking down at the
@@ -23,6 +25,9 @@ hand <frame> x y z             a waypoint of a person's hand (forearm and palm b
 carry <folder> <pick> <place> x y yaw
                                the hand holds the object under the palm from frame <pick> and sets it down at x y yaw at <place>
 person x y                     where the person stands (the forearm points there, default 0.9 0)
+remove <frame> <folder>        from that frame on, the object is gone (no hand)
+shift <frame> dx dy            from that frame on, every object is pushed by dx dy (m): the desk was bumped
+light <frame> <gain>           from that frame on, the photo brightness is multiplied by gain (model depth sees the changed photo)
 ```
 
 Frames count from 0 in the first sweep; the stream time of frame k is k × 0.1 s.
@@ -35,6 +40,9 @@ Frames count from 0 in the first sweep; the stream time of frame k is k × 0.1 s
 | `arm/scenes/center.txt` | The arm in the middle of a 2.2 × 2.0 m desk, 12 objects all around it, 30° apart, 0.22–0.31 m from the base | `around` |
 | `arm/scenes/still.txt` | 4 objects (two mugs, triceratops, tape), the `moved_*` layout without a hand | `still`: the arm comes from the rest pose and looks at the desk from about 0.5 m for 60 frames |
 | `arm/scenes/desk_calib.txt` | `desk.txt` | `grid`, with `arm_error` (joint zeros −2.1 / −0.3 / −4.8 / +7.5°, camera mount 1 / −1 / 0.5°) |
+| `arm/scenes/clutter.txt` | 18 objects: three identical blue mugs (two touching), a crayon box standing in a mug, a small dinosaur in the bowl, two touching mice, a coin-sized tape, a small mouse and a small dinosaur (about 3 cm), a tall crayon box | `grid` |
+| `arm/scenes/gaps.txt` | identical pairs at known gaps (crayon boxes 0.5 / 2 / 4 cm, white mugs 2 cm and 25 cm, tapes 1 cm) and three small objects alone | `grid` |
+| `arm/scenes/flat.txt` | a phone (8 mm), a sheet of paper (1 mm), a pen, a coin-sized tape, a mug, a cereal box and a crayon box; the phone disappears at frame 200, frames 120–240 are dark | `grid` |
 
 The objects are Google Scanned Objects (CC BY 4.0) in `data/sim/gso/<name>/` (`meshes/model.obj` and `materials/textures/texture.png`).
 Download one with:
@@ -281,6 +289,19 @@ The check and the map quality use the scene as it stands at the end (`final.txt`
 | `moved_hover.txt` | the hand covers the white mug for 5 s and leaves without it |
 | `moved_scan.txt` | `desk.txt` with a grid sweep; the white mug jumps to another place at frame 268, between the two grid rows that see it |
 
+### Long sessions and restarts (`--loops`, `--restart-at`)
+
+```
+pam-arm scan arm/scenes/gaps.txt --loops 16 --exit          # the sweep fed 16 times in a row (about 12 min of stream)
+pam-arm scan arm/scenes/gaps.txt --restart-at 250 --exit    # ondevice stops at frame 250 and starts again on the same memory folder
+```
+
+- The sweep is rendered once; `pam-arm` feeds the stream file to `ondevice --stream -` again and again, shifting the frame time and number, at the recorded speed (10 frames/s).
+  When `ondevice` falls behind, the pipe fills and feeding slows down, so the feed time grows past the stream time.
+- `--restart-at k` closes the input at fed frame k (`ondevice` saves the memory and exits) and starts a new `ondevice` on the same memory folder for the rest; the new process takes over the saved memory (docs/architecture.md "재시작 뒤 이어받기").
+- `<memory>/session.json`: frames fed, stream seconds, seconds it took.
+- `pam-arm scan` runs two `ondevice` (exact and model depth) on the same GPU; the real arm runs one.
+
 ## Viewer in one command
 
 ```
@@ -331,7 +352,7 @@ Models in `ondevice`:
 pam-arm check arm/scenes/desk.txt data/memory/sim_model [--floor-z -0.015]
 ```
 
-Each scene object is paired with the closest memory object within 8 cm across the desk (each memory object used once). The command prints the name given, the horizontal and height error and the sizes, plus memory objects left without a match. It writes `check.json` into the memory folder.
+Each scene object is paired with the closest memory object within 8 cm across the desk (each memory object used once). The command prints the name given, the horizontal and height error and the sizes, plus memory objects left without a match. It writes `check.json` into the memory folder. Names are scored against `names.txt` next to the scene file, or `arm/scenes/names.txt` when there is none (scenes outside the repository, `final.txt`).
 
 Results:
 

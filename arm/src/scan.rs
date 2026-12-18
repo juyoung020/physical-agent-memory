@@ -8,6 +8,10 @@
 //!
 //! `--then <장면 B> [--then-part a:b]`: 장면 A 를 훑은 뒤 같은 스트림에 바뀐 장면 B 를 이어 훑는다(다시 보기).
 //! B 는 경로의 a–b 몫(0–1)만 훑을 수 있다(일부만 다시 봄). 끝나면 B 로 물체 검사를 하고 지움 · 옮김 판정표(`forget.json`)를 낸다.
+//!
+//! `--loops n`: 그린 스트림을 n 번 이어 부어 긴 세션을 흉내 낸다(시각 · 순번을 이어 밀고 장면 시각대로 붓는다, 스트림 파일은 한 벌).
+//! `--restart-at k`: 이어 붓는 k 번째 장에서 입력을 닫아 ondevice 를 끝내고(기억 저장) 같은 기억 폴더로 다시 띄워 나머지를 붓는다.
+//! 둘 중 하나라도 있으면 `ondevice --stream -` 로 붓고 `<기억>/session.json` 에 부은 장 수 · 스트림 시간 · 걸린 시간을 남긴다.
 use crate::{check, depth, eval, grip, quality, sim};
 use slam::stream::{OutFrame, Writer};
 use std::path::{Path, PathBuf};
@@ -34,6 +38,10 @@ pub struct Opt {
     pub pass_line: Option<([f64; 2], [f64; 2], f64)>,
     /// 경로 자세마다 머무는 장 수(--hold, 장면의 hold 대신): 가만히 선 카메라로 다시 보기
     pub hold: Option<usize>,
+    /// 스트림을 이어 붓는 횟수(--loops, 긴 세션)
+    pub loops: usize,
+    /// 이 장에서 ondevice 를 다시 띄움(--restart-at, 재시작 뒤 기억 이어받기)
+    pub restart_at: Option<usize>,
 }
 
 pub fn parse(v: &[String], robot: PathBuf) -> Option<Opt> {
@@ -85,6 +93,11 @@ pub fn parse(v: &[String], robot: PathBuf) -> Option<Opt> {
             None => None,
         },
         hold: get("--hold").and_then(|s| s.parse().ok()),
+        loops: get("--loops").map_or(Some(1), |s| s.parse().ok())?.max(1),
+        restart_at: match get("--restart-at") {
+            Some(k) => Some(k.parse().ok()?),
+            None => None,
+        },
     })
 }
 
@@ -172,6 +185,11 @@ fn render(o: &Opt, dir: &Path) -> Result<(usize, serde_json::Value), String> {
             None => rd.render(&truth, scene, q),
         };
         let mut shot = shot;
+        // 조명(대본 light 줄): 사진 밝기만 바꾼다(정답 깊이는 그대로, 모델 깊이는 바뀐 사진으로)
+        let gain = if pi == 0 { first.script.gain_at(i) } else { 1.0 };
+        if gain != 1.0 {
+            shot.rgb.iter_mut().for_each(|c| *c = (*c as f64 * gain).round().clamp(0.0, 255.0) as u8);
+        }
         crate::camera::c270(&mut shot.rgb, 640, 480, &shot.depth_mm, &truth.camera(q), &truth.intrinsics(640, 480), k);
         // 사진 시각과 관절 시각의 남은 어긋남(서버가 사진 시각에 맞춰 준 관절값의 흔들림): 장면마다 ±JITTER_S 고른 값만큼 다음 자세 쪽으로
         let qn = path.get(i + 1).unwrap_or(q);
@@ -201,6 +219,8 @@ fn render(o: &Opt, dir: &Path) -> Result<(usize, serde_json::Value), String> {
             color_is_rgb: true,
             flags: slam::stream::GRAVITY,
             depth_per_m: 1000.0,
+            // 실물 팔 스트림처럼 관절값을 싣는다(ondevice 가 팔 스트림으로 다룸: 자세가 FK 라 다시 쌓기용 장면 보관 없음)
+            joints: crate::stream_joints(&robot, q),
             ..Default::default()
         };
         // 집게 화소는 두 스트림 모두 깊이 없음으로(평가 · 본 장 수는 지우기 전 깊이로 위에서 셈)
@@ -290,17 +310,75 @@ pub fn ondevice_exe() -> PathBuf {
 /// 점 지도 칸 기본값(m)
 pub const VOX: f64 = 0.002;
 
-/// 2. 기억 쌓기(뷰어 포함)
-fn spawn(o: &Opt, stream: &Path, mem: &Path, port: u16, log: &Path) -> Result<Child, String> {
-    let _ = std::fs::remove_dir_all(mem);
-    let f = std::fs::File::create(log).map_err(|e| e.to_string())?;
+/// 2. 기억 쌓기(뷰어 포함). stream = None 이면 표준 입력으로 받음(이어 붓기). exit: 입력이 끝나면 저장하고 끝냄. 로그는 이어 씀
+fn spawn(o: &Opt, stream: Option<&Path>, mem: &Path, port: u16, log: &Path, exit: bool) -> Result<Child, String> {
+    let f = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| e.to_string())?;
     let mut c = Command::new(ondevice_exe());
-    c.args(["--stream", &stream.to_string_lossy(), "--stream-rate", "1", "--every", "1", "--scene-vox", &o.vox.to_string(), "--no-drop", "--max-depth", "1.2", "--min-depth", "0.1"])
+    match stream {
+        Some(s) => c.args(["--stream", &s.to_string_lossy(), "--stream-rate", "1"]),
+        None => c.args(["--stream", "-"]).stdin(Stdio::piped()),
+    };
+    c.args(["--every", "1", "--scene-vox", &o.vox.to_string(), "--no-drop", "--max-depth", "1.2", "--min-depth", "0.1"])
         .args(["--floor-z", &kin::DESK_Z.to_string(), "--out", &mem.to_string_lossy(), "--serve", &port.to_string()]);
-    if o.exit {
+    if exit {
         c.arg("--serve-exit");
     }
     c.stdout(Stdio::null()).stderr(f).spawn().map_err(|e| format!("ondevice 실행 실패({}): {e}", ondevice_exe().display()))
+}
+
+/// 이어 붓기(--loops · --restart-at): 스트림 파일을 loops 번 읽어 장마다 시각 = 장 번호 × 0.1 s · 순번을 이어 밀고, 그 시각이 될 때까지 기다려 붓는다
+/// (ondevice 가 밀리면 파이프가 막혀 붓기도 늦어진다: 걸린 시간 > 스트림 시간). restart 장에서 입력을 닫아 ondevice 를 끝내고(저장) 다시 띄운다.
+/// 반환: 마지막 ondevice, 부은 장 수, 걸린 시간(초)
+fn feed(o: &Opt, stream: &Path, mem: &Path, port: u16, log: &Path) -> Result<(Child, usize, f64), String> {
+    use std::io::{Read, Write};
+    let mut child = spawn(o, None, mem, port, log, o.exit || o.restart_at.is_some())?;
+    let mut input = child.stdin.take().ok_or("ondevice 입력 없음")?;
+    let t0 = Instant::now();
+    let mut g = 0usize;
+    for _ in 0..o.loops {
+        let mut f = std::io::BufReader::with_capacity(1 << 22, std::fs::File::open(stream).map_err(|e| e.to_string())?);
+        let mut head = [0u8; 8];
+        while f.read_exact(&mut head).is_ok() {
+            let len = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+            let mut b = head.to_vec();
+            match &head[..4] {
+                b"MMF1" => {
+                    b.resize(len, 0);
+                    f.read_exact(&mut b[8..]).map_err(|e| e.to_string())?;
+                    let wh = u32::from_le_bytes(b[160..164].try_into().unwrap()) as usize * u32::from_le_bytes(b[164..168].try_into().unwrap()) as usize;
+                    b.resize(len + 5 * wh, 0);
+                    f.read_exact(&mut b[len..]).map_err(|e| e.to_string())?;
+                    let t = g as f64 * 0.1;
+                    b[16..24].copy_from_slice(&(g as u64 + 1).to_le_bytes());
+                    b[24..32].copy_from_slice(&t.to_le_bytes());
+                    if o.restart_at == Some(g) {
+                        // 재시작: 입력을 닫으면 ondevice 가 기억을 저장하고 끝난다. 같은 기억 폴더로 다시 띄움
+                        drop(input);
+                        let st = child.wait().map_err(|e| e.to_string())?;
+                        eprintln!("재시작: 장 {g} 에서 ondevice 끝남({st}), 같은 기억 폴더로 다시 띄움");
+                        child = spawn(o, None, mem, port, log, o.exit)?;
+                        input = child.stdin.take().ok_or("ondevice 입력 없음")?;
+                    }
+                    let wait = t - t0.elapsed().as_secs_f64();
+                    if wait > 0.0 {
+                        std::thread::sleep(Duration::from_secs_f64(wait));
+                    }
+                    g += 1;
+                }
+                b"MMJ1" => {
+                    b.resize(len, 0);
+                    f.read_exact(&mut b[8..]).map_err(|e| e.to_string())?;
+                    b[8..16].copy_from_slice(&((g as f64 - 1.0).max(0.0) * 0.1).to_le_bytes());
+                }
+                m => return Err(format!("{}: 스트림 블록 {m:?} 를 이어 붓지 못함", stream.display())),
+            }
+            if input.write_all(&b).is_err() {
+                return Err(format!("ondevice 가 입력을 받지 않음(로그 {})", log.display()));
+            }
+        }
+    }
+    drop(input);
+    Ok((child, g, t0.elapsed().as_secs_f64()))
 }
 
 /// 입력을 다 먹고 기억 폴더를 쓸 때까지
@@ -327,13 +405,36 @@ pub fn run(o: &Opt) -> Result<(), String> {
     let mems = [PathBuf::from(format!("data/memory/{}_gt", o.name)), PathBuf::from(format!("data/memory/{}_model", o.name))];
     let streams = [dir.join("gt.mmf"), dir.join("model.mmf")];
     let logs = [dir.join("ondevice_gt.log"), dir.join("ondevice_model.log")];
-    let mut kids = vec![];
     for i in 0..2 {
-        kids.push(spawn(o, &streams[i], &mems[i], o.ports[i], &logs[i])?);
+        let _ = std::fs::remove_dir_all(&mems[i]);
+        let _ = std::fs::remove_file(&logs[i]);
     }
-    eprintln!("기억 쌓는 중(장면 {n} 장, 초당 10 장): 뷰어 http://<pc>:{}/?desk (모델 깊이) · :{}/?desk (정답 깊이)", o.ports[1], o.ports[0]);
-    for i in 0..2 {
-        wait_done(&logs[i], &mut kids[i])?;
+    let mut kids = vec![];
+    if o.loops > 1 || o.restart_at.is_some() {
+        eprintln!("기억 쌓는 중(장면 {n} 장 × {} 번 이어 붓기{}): 뷰어 http://<pc>:{}/?desk (모델 깊이) · :{}/?desk (정답 깊이)", o.loops,
+            o.restart_at.map_or(String::new(), |k| format!(", 장 {k} 에서 다시 띄움")), o.ports[1], o.ports[0]);
+        let res: Vec<Result<(Child, usize, f64), String>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..2).map(|i| { let (st, me, lg) = (&streams[i], &mems[i], &logs[i]); sc.spawn(move || feed(o, st, me, o.ports[i], lg)) }).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("붓기 실패".into()))).collect()
+        });
+        for (i, r) in res.into_iter().enumerate() {
+            let (c, frames, secs) = r?;
+            kids.push(c);
+            wait_done(&logs[i], &mut kids[i])?;
+            // 부은 장 · 스트림 시간 · 다 쌓기까지 걸린 시간: 걸린 시간이 스트림 시간보다 길면 실시간을 못 따라감
+            let done = secs.max(0.0);
+            let j = serde_json::json!({"frames": frames, "stream_s": frames as f64 * 0.1, "fed_s": done, "loops": o.loops, "restart_at": o.restart_at});
+            std::fs::write(mems[i].join("session.json"), serde_json::to_string_pretty(&j).unwrap()).map_err(|e| e.to_string())?;
+            eprintln!("이어 붓기 {}: 장 {frames} · 스트림 {:.0} 초 · 부은 시간 {done:.0} 초", ["정답", "모델"][i], frames as f64 * 0.1);
+        }
+    } else {
+        for i in 0..2 {
+            kids.push(spawn(o, Some(&streams[i]), &mems[i], o.ports[i], &logs[i], o.exit)?);
+        }
+        eprintln!("기억 쌓는 중(장면 {n} 장, 초당 10 장): 뷰어 http://<pc>:{}/?desk (모델 깊이) · :{}/?desk (정답 깊이)", o.ports[1], o.ports[0]);
+        for i in 0..2 {
+            wait_done(&logs[i], &mut kids[i])?;
+        }
     }
     // 대본이 물체를 옮긴 장면: 끝 자리로 놓은 장면 파일(final.txt)이 판정의 진짜 장면
     let script = sim::load_scene(&o.scene)?;
@@ -400,10 +501,12 @@ fn summary(r: &[(serde_json::Value, serde_json::Value)]) {
     row("완성 시간(물체당 중앙)", &|c, _| c["shape_ms_median"].as_f64().map(|x| format!("{x:.1} ms")).unwrap_or("-".into()));
 }
 
-/// 대본의 장 i 그리기 변환(장면 물체 + 끝의 손): 손이 든 물체는 손바닥 아래에, 옮긴 · 놓은 물체는 그 자리에, 나머지는 그대로
+/// 대본의 장 i 그리기 변환(장면 물체 + 끝의 손): 손이 든 물체는 손바닥 아래에, 옮긴 · 놓은 물체는 그 자리에, 사라진 물체는 책상 아래에,
+/// 책상 밀림(shift)은 모든 물체에 더함
 fn script_poses(s: &sim::Scene, i: usize) -> Vec<Option<[f64; 12]>> {
     let sc = &s.script;
     let tip = sc.hand_at(i);
+    let d = sc.shift_at(i);
     let mut xf: Vec<Option<[f64; 12]>> = s
         .objs
         .iter()
@@ -414,14 +517,22 @@ fn script_poses(s: &sim::Scene, i: usize) -> Vec<Option<[f64; 12]>> {
                 let c = tip.map_or([0.0, 0.0, -2.0], |t| [t[0], t[1], t[2] - 0.5 * o.extent[2]]);
                 return Some(sim::obj_pose(o, c, 0.0));
             }
-            sc.placed(j, i).map(|at| sim::obj_pose(o, [at[0], at[1], o.center[2]], at[2] - o.yaw))
+            if sc.removed(j, i) {
+                return Some(sim::obj_pose(o, [0.0, 0.0, -2.0], 0.0));
+            }
+            let at = sc.placed(j, i);
+            (at.is_some() || d != [0.0; 2]).then(|| {
+                let at = at.unwrap_or([o.center[0], o.center[1], o.yaw]);
+                sim::obj_pose(o, [at[0] + d[0], at[1] + d[1], o.center[2]], at[2] - o.yaw)
+            })
         })
         .collect();
     xf.push(Some(sim::hand_pose(tip, sc.person)));
     xf
 }
 
-/// 대본이 끝난 뒤의 진짜 장면 파일: 옮긴 물체의 mesh 줄을 끝 자리로 바꾸고 대본 줄(hold · move · hand · carry · person)은 뺀다.
+/// 대본이 끝난 뒤의 진짜 장면 파일: 옮긴 물체의 mesh · box 줄을 끝 자리로(책상 밀림 더함) 바꾸고, 사라진 물체 줄과
+/// 대본 줄(hold · move · hand · carry · person · remove · shift · light)은 뺀다.
 /// 물체 폴더(assets)는 절대 경로로. 반환: 쓴 파일
 fn final_scene(scene: &Path, s: &sim::Scene, out: PathBuf) -> Result<PathBuf, String> {
     let t = std::fs::read_to_string(scene).map_err(|e| format!("{}: {e}", scene.display()))?;
@@ -432,11 +543,17 @@ fn final_scene(scene: &Path, s: &sim::Scene, out: PathBuf) -> Result<PathBuf, St
         let w: Vec<&str> = l.split_whitespace().collect();
         match w.first().copied() {
             Some("assets") => txt += &format!("assets {}\n", base.join(l.trim_start()["assets".len()..].trim()).display()),
-            Some("hold" | "move" | "hand" | "carry" | "person") => {}
-            Some("mesh") => {
-                match s.script.placed(j, usize::MAX) {
-                    Some(at) => txt += &format!("mesh {} {:.4} {:.4} {:.4}{}\n", w[1], at[0], at[1], at[2], w.get(5).map_or(String::new(), |k| format!(" {k}"))),
-                    None => txt += &format!("{l}\n"),
+            Some("hold" | "move" | "hand" | "carry" | "person" | "remove" | "shift" | "light") => {}
+            Some(kind @ ("mesh" | "box")) => {
+                let d = s.script.shift_at(usize::MAX);
+                // 자리 칸: mesh 는 이름 뒤(1 = 이름), box 는 바로(x 가 1 번째)
+                let at0 = if kind == "mesh" { 2 } else { 1 };
+                if !s.script.removed(j, usize::MAX) {
+                    let o = &s.objs[j];
+                    let at = s.script.placed(j, usize::MAX).unwrap_or([o.center[0], o.center[1], o.yaw]);
+                    let mut w: Vec<String> = w.iter().map(|x| x.to_string()).collect();
+                    (w[at0], w[at0 + 1], w[at0 + 2]) = (format!("{:.4}", at[0] + d[0]), format!("{:.4}", at[1] + d[1]), format!("{:.4}", at[2]));
+                    txt += &format!("{}\n", w.join(" "));
                 }
                 j += 1;
             }

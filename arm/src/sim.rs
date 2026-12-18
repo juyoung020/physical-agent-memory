@@ -9,7 +9,8 @@
 //! ```text
 //! assets <폴더>                       물체 폴더들이 있는 곳(장면 파일 기준 상대 경로 또는 절대 경로)
 //! q <관절 6 개 rad>                   시작 자세(훑기 씨앗)
-//! mesh <폴더 이름> x y yaw [배율]      물체: 바닥을 책상에 놓고 xy(m) · z 축 회전(rad)
+//! mesh <폴더 이름> x y yaw [배율] [z]  물체: 바닥을 책상(위로 z m, 쌓기 · 컵 속)에 놓고 xy(m) · z 축 회전(rad)
+//! box x y yaw lx ly lz r g b [z]       한 색 직육면체(폰 · 종이 · 펜, 크기 m, 색 0–255), 이름 box
 //! desk x0 x1 y0 y1                    책상 사각형(m, 기본 DESK_RECT: 팔 뒤 0.6 m · 앞 1.1 m)
 //! path grid | ring | around | still [x y]  훑기 경로(기본 grid): grid = 앞 책상 격자, ring = 어깨 회전 끝에서 끝까지 한 바퀴,
 //!                                      around = 받침 둘레 360°(뒤쪽은 팔을 받침 위로 넘겨, `crate::around`), still = 책상 점 (x, y)를 내려다보는 자세 한 곳(없으면 시작 자세)
@@ -20,6 +21,9 @@
 //! carry <폴더 이름> <집는 장> <놓는 장> x y yaw
 //!                                      손이 그 물체를 집어(손바닥 아래에 매달려 함께 움직임) 놓는 장에 (x, y, 방향)으로 놓음
 //! person x y                           사람이 선 곳(팔뚝이 이쪽으로 뻗음, 기본 0.9 0)
+//! remove <장> <폴더 이름>                그 장부터 물체가 없음(손 없이 사라짐)
+//! shift <장> dx dy                     그 장부터 모든 물체가 (dx, dy)(m) 밀림(책상이 통째로 밀림)
+//! light <장> <밝기>                     그 장부터 사진 밝기 × 밝기(깊이 모델도 이 사진을 봄)
 //! ```
 //! 장 번호는 첫 훑기의 장(0 부터, 스트림 시각 = 장 × 0.1 s).
 use kin::{Pose, Robot, V3};
@@ -85,11 +89,32 @@ pub struct Script {
     pub carry: Option<(usize, usize, usize, [f64; 3])>,
     /// 사람이 선 곳(x, y)
     pub person: [f64; 2],
+    /// 사라지는 물체: (장, 물체)
+    pub removes: Vec<(usize, usize)>,
+    /// 모든 물체 밀림: (장, dx, dy)
+    pub shifts: Vec<(usize, f64, f64)>,
+    /// 사진 밝기: (장, 배)
+    pub lights: Vec<(usize, f64)>,
 }
 
 impl Script {
     pub fn is_empty(&self) -> bool {
-        self.moves.is_empty() && self.hand.is_empty() && self.carry.is_none()
+        self.moves.is_empty() && self.hand.is_empty() && self.carry.is_none() && self.removes.is_empty() && self.shifts.is_empty() && self.lights.is_empty()
+    }
+
+    /// 그 장에 물체 i 가 이미 사라졌나
+    pub fn removed(&self, i: usize, k: usize) -> bool {
+        self.removes.iter().any(|r| r.1 == i && r.0 <= k)
+    }
+
+    /// 그 장까지 쌓인 모든 물체 밀림(dx, dy)
+    pub fn shift_at(&self, k: usize) -> [f64; 2] {
+        self.shifts.iter().filter(|s| s.0 <= k).fold([0.0; 2], |a, s| [a[0] + s.1, a[1] + s.2])
+    }
+
+    /// 그 장의 사진 밝기(마지막 light 줄, 없으면 1)
+    pub fn gain_at(&self, k: usize) -> f64 {
+        self.lights.iter().filter(|l| l.0 <= k).max_by_key(|l| l.0).map_or(1.0, |l| l.1)
     }
 
     /// 그 장의 손바닥 끝(길목 사이 곧게). 첫 길목 전 · 끝 길목 뒤는 None
@@ -126,7 +151,7 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
     let mut assets = base.to_path_buf();
     let mut s = Scene { q0: REST_Q, objs: vec![], path: "grid".into(), desk: DESK_RECT, look: None, hold: 1, script: Script { person: [0.9, 0.0], ..Default::default() } };
     // 물체 이름으로 적은 대본 줄(물체를 다 읽은 뒤 번호로): (장, 이름, x, y, 방향) · (이름, 집는 장, 놓는 장, x, y, 방향)
-    let (mut moves, mut carry) = (vec![], None);
+    let (mut moves, mut carry, mut removes) = (vec![], None, vec![]);
     let mut todo = vec![];
     for line in t.lines() {
         let w: Vec<&str> = line.split_whitespace().collect();
@@ -151,17 +176,34 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
             Some("hand") => s.script.hand.push((num(1)? as usize, [num(2)?, num(3)?, num(4)?])),
             Some("carry") => carry = Some((w.get(1).ok_or("carry 에 물체 이름 없음")?.to_string(), num(2)? as usize, num(3)? as usize, num(4)?, num(5)?, num(6)?)),
             Some("person") => s.script.person = [num(1)?, num(2)?],
+            Some("remove") => removes.push((num(1)? as usize, w.get(2).ok_or("remove 에 물체 이름 없음")?.to_string())),
+            Some("shift") => s.script.shifts.push((num(1)? as usize, num(2)?, num(3)?)),
+            Some("light") => s.script.lights.push((num(1)? as usize, num(2)?)),
             Some("mesh") => {
                 let name = w.get(1).ok_or("mesh 에 이름 없음")?.to_string();
                 let scale = if w.len() > 5 { num(5)? } else { 1.0 };
-                todo.push((assets.join(&name), name, num(2)?, num(3)?, num(4)?, scale));
+                let z = if w.len() > 6 { num(6)? } else { 0.0 };
+                todo.push(Todo::Mesh(assets.join(&name), name, [num(2)?, num(3)?, num(4)?, scale, z]));
+            }
+            Some("box") => {
+                let c = |i: usize| num(i).map(|v| v.clamp(0.0, 255.0) as u8);
+                let z = if w.len() > 10 { num(10)? } else { 0.0 };
+                todo.push(Todo::Box([num(1)?, num(2)?, num(3)?, num(4)?, num(5)?, num(6)?, z], [c(7)?, c(8)?, c(9)?]));
             }
             _ => {}
         }
     }
     // 물체 OBJ 는 따로따로 읽는다(스레드 하나씩)
     let got: Vec<Result<MeshObj, String>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = todo.iter().map(|(d, n, x, y, yaw, k)| sc.spawn(move || load_mesh(d, n, *x, *y, *yaw, *k))).collect();
+        let hs: Vec<_> = todo
+            .iter()
+            .map(|t| {
+                sc.spawn(move || match t {
+                    Todo::Mesh(d, n, [x, y, yaw, k, z]) => load_mesh(d, n, *x, *y, *yaw, *k, *z),
+                    Todo::Box(g, col) => Ok(box_mesh(*g, *col)),
+                })
+            })
+            .collect();
         hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("물체 읽기 실패".into()))).collect()
     });
     for o in got {
@@ -170,13 +212,37 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
     let find = |n: &str| s.objs.iter().position(|o| o.name == n).ok_or(format!("{}: 대본의 물체 {n} 가 장면에 없음", path.display()));
     let moves: Vec<Move> = moves.into_iter().map(|(f, n, x, y, yaw)| Ok(Move { frame: f, obj: find(&n)?, at: [x, y, yaw] })).collect::<Result<_, String>>()?;
     let carry = carry.map(|(n, a, b, x, y, yaw)| find(&n).map(|i| (i, a, b, [x, y, yaw]))).transpose()?;
-    (s.script.moves, s.script.carry) = (moves, carry);
+    let removes: Vec<(usize, usize)> = removes.into_iter().map(|(f, n)| find(&n).map(|i| (f, i))).collect::<Result<_, String>>()?;
+    (s.script.moves, s.script.carry, s.script.removes) = (moves, carry, removes);
     s.script.hand.sort_by_key(|h| h.0);
     Ok(s)
 }
 
 /// `<폴더>/meshes/model.obj` + mtl 의 map_Kd(없으면 materials/textures/texture.png)
-fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64) -> Result<MeshObj, String> {
+/// 장면 파일의 물체 줄: 메쉬 폴더(폴더, 이름, [x, y, 방향, 배율, z]) · 한 색 상자([x, y, 방향, lx, ly, lz, z], 색)
+enum Todo {
+    Mesh(PathBuf, String, [f64; 5]),
+    Box([f64; 7], [u8; 3]),
+}
+
+/// 한 색 직육면체(바닥을 책상 위 z 에, 가로 중심 (x, y), z 축 회전 yaw): 폰 · 종이 · 펜처럼 납작하거나 가는 물체
+fn box_mesh([x, y, yaw, lx, ly, lz, z]: [f64; 7], col: [u8; 3]) -> MeshObj {
+    let (c, s) = (yaw.cos(), yaw.sin());
+    let z0 = kin::DESK_Z + z;
+    let v = |i: usize| -> V3 {
+        let (a, b, h) = (if i & 1 == 0 { -0.5 } else { 0.5 } * lx, if i & 2 == 0 { -0.5 } else { 0.5 } * ly, if i & 4 == 0 { 0.0 } else { lz });
+        [x + c * a - s * b, y + s * a + c * b, z0 + h]
+    };
+    // 면마다 두 삼각형(꼭짓점 번호: 비트 0 = x, 1 = y, 2 = z)
+    const FACES: [[usize; 4]; 6] = [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]];
+    let tris = FACES.iter().flat_map(|f| [([v(f[0]), v(f[1]), v(f[2])], [[0.5f32; 2]; 3]), ([v(f[0]), v(f[2]), v(f[3])], [[0.5f32; 2]; 3])]).collect();
+    let tex = std::sync::Arc::new(std::sync::OnceLock::new());
+    let _ = tex.set(Ok(Texture { w: 1, h: 1, rgb: col.to_vec() }));
+    let ex = [lx * c.abs() + ly * s.abs(), lx * s.abs() + ly * c.abs(), lz];
+    MeshObj { name: "box".into(), center: [x, y, z0 + 0.5 * lz], extent: ex, dir: PathBuf::new(), scale: 1.0, yaw, off: [x, y, z0], tris, tex_path: PathBuf::new(), tex }
+}
+
+fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64, z: f64) -> Result<MeshObj, String> {
     let objp = dir.join("meshes").join("model.obj");
     let txt = std::fs::read_to_string(&objp).map_err(|e| format!("{}: {e}", objp.display()))?;
     let (mut vs, mut vts) = (Vec::<V3>::new(), Vec::<[f32; 2]>::new());
@@ -238,7 +304,7 @@ fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64) -> Re
             hi[k] = hi[k].max(p[k]);
         }
     }
-    let off = [x - 0.5 * (lo[0] + hi[0]), y - 0.5 * (lo[1] + hi[1]), kin::DESK_Z - lo[2]];
+    let off = [x - 0.5 * (lo[0] + hi[0]), y - 0.5 * (lo[1] + hi[1]), kin::DESK_Z + z - lo[2]];
     let wv = |i: usize| -> V3 { kin::add(rv[i], off) };
     let tris: Vec<([V3; 3], [[f32; 2]; 3])> = tri_ix
         .iter()
@@ -247,7 +313,7 @@ fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64) -> Re
             (ix.map(|(v, _)| wv(v)), uv)
         })
         .collect();
-    let center = [x, y, kin::DESK_Z + 0.5 * (hi[2] - lo[2])];
+    let center = [x, y, kin::DESK_Z + z + 0.5 * (hi[2] - lo[2])];
     let extent = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
     Ok(MeshObj { name: name.to_string(), center, extent, dir: dir.to_path_buf(), scale, yaw, off, tris, tex_path: texp, tex: Default::default() })
 }

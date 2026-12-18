@@ -19,7 +19,8 @@ Watch a scene in the viewer: `pam-arm view arm/scenes/<scene>.txt [--pick <id>]`
 
 Each object: `name`, `center_mm`, `size_mm` (long / short / height), `long_axis_deg`, `dist_from_base_mm`, `graspable_width`. `gripper_max_open_mm` is measured from the jaw meshes.
 
-Scenes: `desk`, `ring`, `mix1`, `mix2` (objects in front of the arm), `pick`, `center` (arm in the middle, objects all around; its `around` sweep also looks behind the arm), `still` (a still camera) and `desk_calib` (an uncalibrated arm). Scan photos look like the real C270 (shadows, blur, exposure drift, noise, MJPEG).
+Scenes: `desk`, `ring`, `mix1`, `mix2` (objects in front of the arm), `pick`, `center` (arm in the middle, objects all around; its `around` sweep also looks behind the arm), `still` (a still camera), `desk_calib` (an uncalibrated arm), `clutter` (18 objects, touching duplicates, a box in a cup, 3 cm objects), `gaps` (identical pairs 0.5–4 cm apart) and `flat` (phone, paper, pen; an object removed, a dark stretch). Scan photos look like the real C270 (shadows, blur, exposure drift, noise, MJPEG).
+Long session: `--loops n` feeds the sweep n times; restart: `--restart-at <frame>` restarts `ondevice` on the same memory folder.
 
 To get a memory for a scene: `pam-arm scan arm/scenes/<scene>.txt --name <n> --exit` (about 2.5 min; writes `data/memory/<n>_model` and `<n>_gt` and prints depth, map and object scores). Without `--exit` the two viewers stay up on 8092 (model depth) and 8093 (true depth).
 

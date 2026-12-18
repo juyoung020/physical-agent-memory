@@ -63,7 +63,7 @@ fn usage() -> ! {
          pam-arm moved <대본 장면> <기억 폴더> [<끝 장면>]
          pam-arm depth-bench <폴더>... [--depth <공급자>] [--every N] [--note 글]
          pam-arm sim-export <장면> <폴더>
-         pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--then <장면 B> [--then-part a:b]] [--pass <메쉬> [--pass-part a:b] [--pass-line x0,y0:x1,y1 [--pass-yaw rad]]] [--hold n] [--exit]
+         pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--then <장면 B> [--then-part a:b]] [--pass <메쉬> [--pass-part a:b] [--pass-line x0,y0:x1,y1 [--pass-yaw rad]]] [--hold n] [--loops n] [--restart-at 장] [--exit]
          pam-arm calib <기록 폴더 | 장면.txt>... | --live <서보:7755> <카메라:7756> [--secs 180] [--out <json>]
          pam-arm quality <장면> <기억 폴더> [--floor-z m] [--robot <MJCF>] [--depth-eval <json>]
          pam-arm view <장면> [--pick <id> [--pick-at mm]] [--depth <공급자>] [--port 8092] [--out <기억 폴더>] [--robot <MJCF>]
@@ -253,7 +253,7 @@ fn main() {
         calib::run(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|e| fail(&e));
         return;
     }
-    // pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--robot <MJCF>] [--exit]
+    // pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--robot <MJCF>] [--loops n] [--restart-at 장] [--exit]
     if v.first().map(String::as_str) == Some("scan") {
         let o = scan::parse(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|| usage());
         scan::run(&o).unwrap_or_else(|e| fail(&e));

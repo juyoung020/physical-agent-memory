@@ -54,7 +54,7 @@ pen
 pencil
 marker
 scissors
-tape
+tape: a roll of tape; a roll of green vinyl tape
 stapler
 calculator
 remote control
@@ -127,3 +127,5 @@ glasses
 watch
 keys
 lunch box
+crayon box: a box of crayons; a small cardboard box of crayons
+smartphone: a smartphone lying flat on a desk; a mobile phone

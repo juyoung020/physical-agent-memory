@@ -14,6 +14,11 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm calib` solves the wrist camera calibration (joint zeros, focal length, camera mount) from wrist photos of the textured desk, read-only from the live arm (`--live`) or from recordings; `docs/calibration.md` describes the procedure.
 - `pam-arm scan` photos look like the real C270 (shadows, focus blur, auto exposure and white balance drift, noise, MJPEG) and the joint values carry a small timing error, so the gate sees what the real camera does to depth and maps.
 - Scene line `arm_error` makes the simulated arm differ from the MJCF; `scan` calibrates from its own sweep first. Gate rows `still` (a still camera) and `desk_calib` (an uncalibrated arm).
+- `ondevice` takes over the memory folder it was started on: objects keep their ids, names, photos and meshes, the point map and the event log continue; objects not seen again yet are marked `unconfirmed`.
+- `pam-arm scan --loops n` feeds the sweep n times in a row (long sessions) and `--restart-at <frame>` restarts `ondevice` on the same memory mid-stream.
+- Scene lines `box` (one-colour box: phone, paper, pen), `remove`, `shift`, `light`, and a height for `mesh` (stacked objects, a pen in a cup).
+- Scenes `clutter.txt` (18 objects, touching duplicates, a box in a cup, 3 cm objects), `gaps.txt` (identical pairs 0.5–4 cm apart) and `flat.txt`; `clutter` and `gaps` are in the regression gate.
+- Desk-object names `crayon box` and `smartphone`, and a longer description for `tape`.
 - The viewer arm follows the real or simulated arm at the servo rate (about 30 Hz real, 50 Hz in `drive --view`) through joint blocks between camera frames, and moves at an even speed.
 - An object a person takes away is marked `carried`; when it shows up elsewhere it keeps its id and records the old place (`moved_from`), and after 60 s unseen it becomes `gone`.
 - A person's hand or forearm reaching into a still wrist camera's view, and what it holds, is masked out of the object memory and the point map instead of becoming an object.
@@ -138,6 +143,11 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **호환 변경:** the real arm (`--live`, `--replay`) reads the wrist camera calibration from `arm/calib/so101.json` by default and does not start without one; the camera lag is part of that file.
 - Live frames take the joint values the camera server pairs with each frame at its capture time (`pos_at_frame`) instead of the state at receive time minus a fixed lag.
 - `path still` scenes move the arm from the rest pose to the still pose before holding it, as the real arm does.
+- Objects seen as separate masks in two or more frames are never merged, under any rule; touching identical mugs and boxes 0.5 cm apart stay separate.
+- A revisited place adds its new points to the existing point-map chunk instead of opening a new chunk, and free-space carving only looks at chunks in view, so long sessions keep real time and the map stops growing.
+- Arm streams keep no frame archive for rebuilding (poses come from the joints); `pam-arm scan` frames carry joint angles like the real arm.
+- Object names come from the object photo with the background greyed out, and a name is kept once it is confident.
+- Moved objects are relinked only by photo vector, no longer by colour histogram alone.
 - The map quality yardstick keeps only surfaces the point map's facing rule accepts, and the gate baseline is re-measured with it (all four scenes, both depths).
 - **호환 변경:** `ondevice --stream` uses every frame of an arm stream without `--every`, so the live map and objects update with every camera frame.
 - **호환 변경:** a `pam-arm --sim … --out -` pipe runs in real time and skips frames whose depth comes too late, so the sim viewer no longer falls behind; `--fps` is gone.
@@ -229,6 +239,11 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `grasps` drops pinches whose pad would press on a face the collision model fills in (a handle hole), which are open on the real object.
 - A still wrist camera no longer flushes the earlier views out of the DA3 photo ring: a photo from the same pose replaces the last one.
 - Live frames whose aspect ratio differs from the calibration are refused instead of being used with the wrong intrinsics.
+- Flat objects (phone, paper, a flat roll of tape) are no longer marked gone while they lie still.
+- Objects on a desk that was pushed a few cm no longer stretch over the old and new place.
+- Fragments are no longer shown as gone objects for a moment when they first appear.
+- Completed shapes no longer rise above the observed top (a roll of tape completed as a cup).
+- `pam-arm check` scores names for scenes outside the repository.
 - `pam-arm drive` slows keys that are too fast to the speed limits and fails a run that misses its last key or holds a joint at its torque limit for over a second, instead of reporting it OK.
 - A failed live move in `pam-arm drive` (`move`, `moveto`, `grip`, `wait`, `traj`) leaves the session as it was instead of keeping knocked-over objects.
 - `pam-arm drive` `export` writes only OK runs within the speed limits.
