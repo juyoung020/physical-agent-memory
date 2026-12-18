@@ -673,7 +673,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     // 물체 방향(받침에서, 바깥으로 기울일 쪽)과 팔 자세 씨앗: 앞으로 뻗기, 안 되면 받침 위로 넘겨 뒤로 뻗기(kin::Robot::reach_seeds)
     let bear = t.c[1].atan2(t.c[0]);
     let q0 = scene.as_ref().map(|s| s.q0).unwrap_or(sim::REST_Q);
-    let configs = robot.reach_seeds([t.c[0], t.c[1], gz], [q0[1], q0[2], q0[3]]);
+    let configs = robot.reach_seeds([t.c[0], t.c[1], gz], sim::IK_SEED);
     let full = |j: &[f64; 5], gr: f64| [j[0], j[1], j[2], j[3], j[4], gr];
     let start = full(&[q0[0], q0[1], q0[2], q0[3], q0[4]], q0[5]);
     // 시작 자세에서 먼저 똑바로 RISE 올라선다(책상 가까이 쉬는 자세에서 옆으로 쓸지 않게)

@@ -193,6 +193,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm drive` slows keys that are too fast to the speed limits and fails a run that misses its last key or holds a joint at its torque limit for over a second, instead of reporting it OK.
 - A failed live move in `pam-arm drive` (`move`, `moveto`, `grip`, `wait`, `traj`) leaves the session as it was instead of keeping knocked-over objects.
 - `pam-arm drive` `export` writes only OK runs within the speed limits.
+- `pam-arm drive` refuses keys whose values look like radians in degree slots.
+- `arm/drive/cup_front_to_back.json` rises first from the rest pose, clear of the crayon box.
 - The arm's rest pose is inside the joint limits and clear of the desk.
 - `draft` keeps real lift, above and retreat poses instead of silently reusing neighbouring keys when the IK has no solution.
 - A toppled object is reported before its place error, without a misleading place fix.

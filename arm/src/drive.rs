@@ -1097,6 +1097,19 @@ fn compile(a: &Value, from: &[f64; 6], deg: bool, vmax: &[f64; 6], amax: &[f64; 
         ys.push(q);
         vs.push(v);
     }
+    // 라디안을 도 자리에 쓴 실수: 모든 키 q 값이 ±π 안, 0 아닌 값이 있고, 키끼리 4° 도 안 움직이면 거절
+    if deg {
+        let raw: Vec<Vec<Option<f64>>> = keys.iter().filter_map(|k| k.get("q")?.as_array().map(|a| a.iter().map(Value::as_f64).collect())).collect();
+        let vals = raw.iter().flatten().flatten();
+        if raw.len() == keys.len() && vals.clone().all(|x| x.abs() <= std::f64::consts::PI) && vals.clone().any(|x| *x != 0.0)
+            && (0..6).all(|j| {
+                let c: Vec<f64> = raw.iter().filter_map(|r| r.get(j).copied().flatten()).collect();
+                c.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - c.iter().cloned().fold(f64::INFINITY, f64::min) < 4.0
+            })
+        {
+            return Err("keys: the q values look like radians; q is in degrees (or send {\"cmd\":\"config\",\"units\":\"rad\"} first)".into());
+        }
+    }
     if vs.last().unwrap().is_none() {
         *vs.last_mut().unwrap() = Some([Some(0.0); 6]);
     }

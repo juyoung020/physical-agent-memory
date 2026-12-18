@@ -88,7 +88,7 @@ pub fn safe_path(robot: &Robot, scene: &Scene, targets: &[(&'static str, V3)], v
     let view_ok = |q: &[f64; 6]| sim::clear(robot, scene, q) && off_base(robot, q) && arm_gap(robot, scene, q) >= KEY_EXTRA;
     // 책상 점 t 를 팔 자세 cfg 로 hb 후보 가운데 ok 인 첫 해로 바라보는 자세(앞 해 prev 를 먼저 씨앗으로)
     let solve = |cfg: &str, t: V3, hb: &[(f64, f64)], prev: Option<[f64; 5]>, ok: &dyn Fn(&[f64; 6]) -> bool| -> Option<[f64; 5]> {
-        let homes: Vec<[f64; 5]> = robot.reach_seeds(t, [q0[1], q0[2], q0[3]]).into_iter().filter(|s| s.0 == cfg).map(|s| s.1).collect();
+        let homes: Vec<[f64; 5]> = robot.reach_seeds(t, sim::IK_SEED).into_iter().filter(|s| s.0 == cfg).map(|s| s.1).collect();
         let pan = homes.first()?[0];
         let mut seeds: Vec<[f64; 5]> = prev.map(|mut p| { p[0] = pan; p }).into_iter().collect();
         seeds.extend(homes);
