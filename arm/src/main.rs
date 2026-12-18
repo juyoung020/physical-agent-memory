@@ -6,7 +6,7 @@
 //! ```text
 //! pam-arm --replay <기록> --depth da3file:<파일> | ondevice --stream - --max-depth 1.2 --out data/memory/desk --serve "8092 ..."
 //! pam-arm --live 192.168.219.106:7755 192.168.219.106:7756 --depth <공급자> | ondevice --stream - ...
-//! pam-arm --sim arm/scenes/desk.txt --fps 10 | ondevice --stream - --floor-z -0.015 ...   (시뮬: 모델 깊이, --depth gt 면 정답 깊이)
+//! pam-arm --sim arm/scenes/desk.txt --out - | ondevice --stream - --floor-z -0.015 ...   (시뮬: 모델 깊이, --depth gt 면 정답 깊이)
 //! pam-arm view arm/scenes/pick.txt --pick 0   (시뮬 훑기 + 집기를 ondevice 뷰어 8092 에 바로 띄움)
 //! ```
 //!
@@ -44,7 +44,6 @@ struct Args {
     pick: Option<u64>,
     /// --pick-at: 쥘 자리(물체 가운데에서 긴 축을 따라 mm)
     pick_at: f64,
-    fps: f64,
     robot: PathBuf,
     calib: Option<PathBuf>,
     depth: String,
@@ -64,7 +63,7 @@ fn usage() -> ! {
          pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--then <장면 B> [--then-part a:b]] [--pass <메쉬> [--pass-part a:b] [--pass-line x0,y0:x1,y1 [--pass-yaw rad]]] [--exit]
          pam-arm quality <장면> <기억 폴더> [--floor-z m] [--robot <MJCF>] [--depth-eval <json>]
          pam-arm view <장면> [--pick <id> [--pick-at mm]] [--depth <공급자>] [--port 8092] [--out <기억 폴더>] [--robot <MJCF>]
-\n         pam-arm (--replay <기록>... | --live <서보 주소:7755> <카메라 주소:7756> | --sim <장면> [--pick <id> [--pick-at mm]] [--sim-save <폴더>] [--fps N]) [--robot <MJCF>] [--calib <json>]\n\
+\n         pam-arm (--replay <기록>... | --live <서보 주소:7755> <카메라 주소:7756> | --sim <장면> [--pick <id> [--pick-at mm]] [--sim-save <폴더>]) [--robot <MJCF>] [--calib <json>]\n\
          \x20       [--depth none|gt|da3file:<파일>|<모델>:<onnx>[#맞춤][+mvs]] [--out -|<파일>] [--every N] [--lag 초]   (--sim 깊이 기본 = 모델 깊이)"
     );
     std::process::exit(2)
@@ -78,7 +77,6 @@ fn args() -> Args {
         sim_save: None,
         pick: None,
         pick_at: 0.0,
-        fps: 0.0,
         robot: home("~/skillarm/models/so101/so101_task_robot.xml"),
         calib: std::env::var("PAM_CALIB").ok().map(PathBuf::from),
         depth: "none".into(),
@@ -101,7 +99,6 @@ fn args() -> Args {
                 a.live = Some((s, c));
             }
             "--sim" => a.sim = Some(next(&mut i).into()),
-            "--fps" => a.fps = next(&mut i).parse::<f64>().unwrap_or_else(|_| usage()),
             "--sim-save" => a.sim_save = Some(next(&mut i).into()),
             "--pick" => a.pick = Some(next(&mut i).parse::<u64>().unwrap_or_else(|_| usage())),
             "--pick-at" => a.pick_at = next(&mut i).parse::<f64>().unwrap_or_else(|_| usage()),
@@ -328,11 +325,34 @@ fn main() {
         for f in frames.iter().step_by(every).take(2) {
             rd.submit_objs(&robot, &scene, &f.q, &f.objs);
         }
+        // 파이프(--out -)는 생중계: 장면을 시뮬 시각(0.1 s 간격)에 맞춰 보내고, 깊이가 밀려 다음 장면 시각이 이미 지났으면
+        // 이 장면은 깊이 · 장면 없이 넘긴다(가장 새 장면이 이김). 팔(관절 블록)은 따로 스레드가 제 시각에 빠짐없이 보낸다. 파일은 모든 장면을 바로
+        let live = a.out == "-";
+        let w0 = std::time::Instant::now();
+        std::thread::scope(|sc| {
+        if live {
+            sc.spawn(|| {
+                for (k, fr) in frames.iter().enumerate() {
+                    let ahead = k as f64 * 0.1 - w0.elapsed().as_secs_f64();
+                    if ahead > 0.0 {
+                        std::thread::sleep(std::time::Duration::from_secs_f64(ahead));
+                    }
+                    if !w.push(OutFrame::arm(k as f64 * 0.1, stream_joints(&robot, &fr.q))) {
+                        break;
+                    }
+                }
+            });
+        }
         for (k, fr) in frames.iter().enumerate() {
             let q = &fr.q;
-            // 실시간처럼 보내기(뷰어에서 지도가 쌓이는 과정을 봄)
-            if a.fps > 0.0 && k > 0 {
-                std::thread::sleep(std::time::Duration::from_secs_f64(1.0 / a.fps));
+            let t = k as f64 * 0.1;
+            if live {
+                let ahead = t - w0.elapsed().as_secs_f64();
+                if ahead > 0.0 {
+                    std::thread::sleep(std::time::Duration::from_secs_f64(ahead));
+                }
+            } else if !w.push(OutFrame::arm(t, stream_joints(&robot, q))) {
+                break;
             }
             seq += 1;
             if (seq - 1) % a.every as u64 != 0 {
@@ -341,6 +361,9 @@ fn main() {
             let shot = rd.finish();
             if let Some(n) = frames.get(k + 2 * every) {
                 rd.submit_objs(&robot, &scene, &n.q, &n.objs);
+            }
+            if live && k + 1 < frames.len() && w0.elapsed().as_secs_f64() > t + 0.1 {
+                continue;
             }
             if let Some(d) = &a.sim_save {
                 let _ = image::save_buffer(d.join(format!("f_{k:04}.png")), &shot.rgb, 640, 480, image::ExtendedColorType::Rgb8);
@@ -390,7 +413,7 @@ fn main() {
             }
             let mut f = OutFrame {
                 seq,
-                t: k as f64 * 0.1,
+                t,
                 pose: opencv_pose(&cam),
                 fx: intr.f,
                 fy: intr.fy,
@@ -419,6 +442,7 @@ fn main() {
                 break;
             }
         }
+        });
         if ev.frames > 0 {
             let j = ev.json();
             eprintln!("깊이 평가(모델 vs 시뮬 정답): {}", serde_json::to_string_pretty(&j).unwrap());
@@ -458,6 +482,23 @@ fn main() {
         let live = source::start_live(servo.clone(), camera.clone());
         let mut hold = held::RealTracker::default();
         let mut last = 0u64;
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|sc| {
+        // 관절 블록: 새 관절 상태(~30 Hz)를 받는 대로 사진 · 깊이를 기다리지 않고 보냄(뷰어 팔이 실제 팔을 바로 따라감)
+        sc.spawn(|| {
+            let mut sent = 0.0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let got = live.states.lock().unwrap().back().cloned();
+                if let Some((ts, ticks)) = got.filter(|s| s.0 > sent && s.1.len() >= 6) {
+                    sent = ts;
+                    let q = kin::ticks_to_rad(&ticks);
+                    if !w.push(OutFrame::arm(ts, stream_joints(&robot, &q))) {
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
         loop {
             let got = live.frame.lock().unwrap().clone();
             let Some((t, jpg, n)) = got else {
@@ -487,6 +528,8 @@ fn main() {
                 Err(e) => eprintln!("{e}"),
             }
         }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
     }
     let mut w = w;
     w.close();

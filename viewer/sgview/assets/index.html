@@ -2405,13 +2405,14 @@ function onFilePose(j) {
   if (LIVE || !j.cam) return;
   // 서버는 연결 직후 위치를 view 보다 먼저 보낸다: view 가 없어도 버리지 않고 남겨 두고 팔은 바로 놓는다(view 가 오면 applyView 가 이 위치를 씀).
   // 버리면 장면이 끝난 실행(위치가 더 안 옴)에서는 팔이 끝내 안 그려졌다
-  if (!view) { if (!latestPose || j.t >= latestPose.t) { latestPose = j; if (j.arm) placeArm(j.arm); } return; }
+  if (j.arm) placeArm(j.arm);   // 팔은 제 시각으로 차례를 가림(관절 블록은 같은 장면 위치에 팔만 바꿔 옴)
+  if (!view) { if (!latestPose || j.t >= latestPose.t) latestPose = j; return; }
   // processing rate on the board (camera scenes / s, NPU segmentation runs / s), measured over the last second
   if (j.rate) { const h = `<b>${j.rate.cam.toFixed(1)}</b> FPS · NPU seg <b>${j.rate.seg.toFixed(1)}</b>/s`; if ($("rate")._h !== h) { $("rate")._h = h; $("rate").innerHTML = h; } }
   if (j.wall) poseWall = j.wall;   // ?metrics=1: 손카메라 위치 → 화면 시간(같은 보드 시계)
   if (j.wall && j.t > 1e9) poseCam = (j.ts || j.t) * 1000;   // ?metrics=1: 센서 시각 → 화면(장면 위치는 카메라가 찍은 시각, 장면 사이 위치는 IMU 표본을 읽은 시각, 같은 보드 시계)
   if (j.cam && j.cam.pos && j.cam.pos[2] > camTop) { camTop = j.cam.pos[2]; invalidate(); }
-  if (!latestPose || j.t > latestPose.t || j.t < latestPose.t - 5) { latestPose = j; hhLost = j.ok === false ? (j.held ? "held" : "lost") : ""; view.cam = j.cam; view.pose = j.pose; if (j.arm) placeArm(j.arm); onGrasp(j.grasp); drawRobot(); invalidate(); }
+  if (!latestPose || j.t > latestPose.t || j.t < latestPose.t - 5) { latestPose = j; hhLost = j.ok === false ? (j.held ? "held" : "lost") : ""; view.cam = j.cam; view.pose = j.pose; onGrasp(j.grasp); drawRobot(); invalidate(); }
 }
 function startFileEvents() {
   let up = false;
@@ -2677,22 +2678,27 @@ async function loadRobotModel() {
   invalidate();
 }
 let armLast = null;
-// 팔은 자세가 올 때(약 10 Hz)만 바뀌지 않고 화면 주기마다 목표(armTgt) 쪽으로 다가간다(stepArm, 손카메라 stepHandheld 와 같은 시간 상수)
+// 팔: 받은 자세를 보낸 쪽 시각(a.t, 초)과 함께 쌓고, 화면 주기마다 '지금 − (자세 간격 + 20 ms)' 시각의 자세를 앞뒤 두 자세 사이 직선 보간으로 그린다
+// (일정한 속도로 움직임). 재생 시계 = 페이지 시계 − 가장 이르게 온 자세의 시각 차(armOff)
 const armTgt = { q:null, p:new THREE.Vector3(), r:new THREE.Quaternion() }, armCur = { q:null, p:new THREE.Vector3(), r:new THREE.Quaternion() };
-let armDt = 0.1, armLastT = 0;   // 자세 사이 초(EMA)
-const poseTau = dt => Math.min(0.1, Math.max(0.025, dt * 0.7));   // 다음 자세가 올 때쯤 따라잡는 시간 상수
+const armBuf = [];   // {s, q, p, r}, 시각 차례, 최근 1 초
+let armOff = null, armGap = 0.1;   // 페이지 ms − 보낸 쪽 ms(최솟값, 천천히 따라 올라감), 자세 사이 초(EMA)
+const GRASP_TAU = 0.07;   // 쥔 물체가 새 위치(장면마다)를 따라가는 시간 상수(초)
 function placeArm(a) {
   armLast = a;
   if (!robotModel || robotModel.mount !== "fixed" || !a.q || !a.R) return;
   if (robotModel.root.parent !== armGrp) { armGrp.add(robotModel.root); robotEdges(); }
+  const now = performance.now(), s = a.t ?? now / 1000, last = armBuf[armBuf.length - 1];
+  if (last && s <= last.s) { if (s > last.s - 1) return; armBuf.length = 0; armOff = null; }   // 같은 · 지난 자세는 버림, 1 초 넘게 뒤로 가면(새 실행) 처음부터
+  if (last && s - last.s < 0.5) armGap += (s - last.s - armGap) * 0.1;
   const R = a.R, p = a.pos || [0, 0, 0];
-  armTgt.p.set(p[0], p[1], p[2]);
-  armTgt.r.setFromRotationMatrix(new THREE.Matrix4().set(R[0][0], R[0][1], R[0][2], 0, R[1][0], R[1][1], R[1][2], 0, R[2][0], R[2][1], R[2][2], 0, 0, 0, 0, 1));
-  armTgt.q = a.q.slice();
-  const now = performance.now() / 1000;
-  if (armLastT) { const g = now - armLastT; if (g > 0.002 && g < 0.5) armDt += (g - armDt) * 0.2; }
-  armLastT = now;
-  if (!armCur.q || armCur.q.length !== armTgt.q.length) { armCur.q = armTgt.q.slice(); armCur.p.copy(armTgt.p); armCur.r.copy(armTgt.r); applyArm(); }   // 처음: 바로 그 자세
+  const e = { s, q:a.q.slice(), p:new THREE.Vector3(p[0], p[1], p[2]), r:new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().set(R[0][0], R[0][1], R[0][2], 0, R[1][0], R[1][1], R[1][2], 0, R[2][0], R[2][1], R[2][2], 0, 0, 0, 0, 1)) };
+  armBuf.push(e);
+  while (armBuf.length > 2 && armBuf[1].s < s - 1) armBuf.shift();
+  const off = now - s * 1000;
+  armOff = armOff == null || off < armOff ? off : armOff + (off - armOff) * 0.01;
+  armTgt.q = e.q; armTgt.p.copy(e.p); armTgt.r.copy(e.r);
+  if (!armCur.q || armCur.q.length !== e.q.length) { armCur.q = e.q.slice(); armCur.p.copy(e.p); armCur.r.copy(e.r); applyArm(); }   // 처음: 바로 그 자세
   armGrp.visible = true;
 }
 function applyArm() {
@@ -2702,16 +2708,16 @@ function applyArm() {
 }
 // 화면 주기마다: 팔 관절 · 받침 자세 · 집은 물체 자세를 목표 쪽으로. 움직였으면 true
 function stepArm(dt) {
-  const k = 1 - Math.exp(-dt / poseTau(armDt));
+  const k = 1 - Math.exp(-dt / GRASP_TAU);
   let moved = false;
-  if (armCur.q && armTgt.q && robotModel && robotModel.root.parent === armGrp) {
-    let d = armCur.p.distanceTo(armTgt.p) + (1 - Math.abs(armCur.r.dot(armTgt.r)));
-    for (let i = 0; i < armCur.q.length; i++) d += Math.abs(armTgt.q[i] - armCur.q[i]);
-    if (d > 1e-5) {
-      for (let i = 0; i < armCur.q.length; i++) armCur.q[i] += (armTgt.q[i] - armCur.q[i]) * k;
-      armCur.p.lerp(armTgt.p, k); armCur.r.slerp(armTgt.r, k);
-      applyArm(); moved = true;
-    }
+  if (armCur.q && armBuf.length && robotModel && robotModel.root.parent === armGrp) {
+    const sd = (performance.now() - armOff) / 1000 - Math.min(0.25, armGap + 0.02);
+    let i = armBuf.length - 1; while (i > 0 && armBuf[i].s > sd) i--;
+    const A = armBuf[i], B = armBuf[Math.min(i + 1, armBuf.length - 1)], u = B === A ? 0 : Math.min(1, Math.max(0, (sd - A.s) / (B.s - A.s)));
+    let d = 0;
+    for (let j = 0; j < armCur.q.length; j++) { const v = A.q[j] + (B.q[j] - A.q[j]) * u; d += Math.abs(v - armCur.q[j]); armCur.q[j] = v; }
+    const p0 = armCur.p.clone(); armCur.p.lerpVectors(A.p, B.p, u); armCur.r.slerpQuaternions(A.r, B.r, u);
+    if (d + p0.distanceTo(armCur.p) > 1e-6) { applyArm(); moved = true; }
   }
   if (grasp && graspCur.id === grasp.id && graspCur.p.distanceTo(graspTgt.p) + (1 - Math.abs(graspCur.q.dot(graspTgt.q))) > 1e-6) {
     graspCur.p.lerp(graspTgt.p, k); graspCur.q.slerp(graspTgt.q, k); graspCur.m.compose(graspCur.p, graspCur.q, new THREE.Vector3(1, 1, 1));

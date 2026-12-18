@@ -80,7 +80,8 @@ fn pose_of(t3x4: &[f64; 12]) -> (M3, V3) {
 /// 장면이 오는 곳: 같은 프로세스의 위치 프로그램(처리 루프가 직접 돌림) 또는 바이트 스트림(파이프·파일)
 enum Src {
     Slam(Box<SlamSide>),
-    Bytes(slam::stream::Reader<Box<dyn std::io::Read + Send>>),
+    /// 읽기 스레드가 푼 항목(장면 · 그래프 · 리셋). 관절 블록은 읽기 스레드가 바로 뷰어로 내고 여기 넣지 않는다
+    Bytes(std::sync::mpsc::Receiver<OutFrame>),
 }
 
 /// 미리 푼 재생 장면: (장면, 읽기 ms, 미리 뽑은 특징)
@@ -357,7 +358,23 @@ impl StreamReader {
         } else {
             Box::new(std::io::BufReader::with_capacity(READ_BUF, std::fs::File::open(path).unwrap_or_else(|e| panic!("--stream {path}: {e}"))))
         };
-        StreamReader { src: Some(Src::Bytes(slam::stream::Reader::new(r))), graph: vec![] }
+        // 읽기 스레드: 처리 루프가 장면을 받을 때까지 기다리지 않고 늘 읽는다. 장면은 두 개까지만 앞서 읽고,
+        // 그 사이에 오는 관절 블록은 오는 대로 뷰어 팔로(루프가 다음 장면을 읽을 때 몰아 내면 팔이 장면 간격으로만 움직였다)
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        std::thread::Builder::new()
+            .name("stream-read".into())
+            .spawn(move || {
+                let mut rd = slam::stream::Reader::new(r);
+                while let Some(f) = rd.recv() {
+                    if f.arm_only {
+                        crate::early_arm(f.t, &f.joints);
+                    } else if tx.send(f).is_err() {
+                        return;
+                    }
+                }
+            })
+            .expect("스트림 읽기 스레드");
+        StreamReader { src: Some(Src::Bytes(rx)), graph: vec![] }
     }
 
     /// 스트림이 끝난 뒤 남은 그래프 노드(마지막 장면 뒤에 온 블록)
@@ -414,7 +431,7 @@ impl StreamReader {
                     Err(()) if block => continue,
                     Err(()) => return Next::Wait,
                 },
-                Src::Bytes(r) => r.recv(),
+                Src::Bytes(r) => r.recv().ok(),
             };
             let Some(mut f) = got else { return Next::End };
             if f.reset {

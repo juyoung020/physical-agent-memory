@@ -79,6 +79,8 @@ pub struct OutFrame {
     pub joints: Vec<f32>,
     /// 집게가 쥔 물체(없으면 머리에 덧붙이지 않음)
     pub grasp: Option<Grasp>,
+    /// 관절 블록(MMJ1): 장면 없이 시각 t 의 팔 관절값만(장면 사이 팔을 실시간으로 그림). 큐가 차도 버리거나 기다리지 않음
+    pub arm_only: bool,
 }
 
 impl Default for OutFrame {
@@ -104,6 +106,7 @@ impl Default for OutFrame {
             reset: false,
             joints: vec![],
             grasp: None,
+            arm_only: false,
         }
     }
 }
@@ -112,6 +115,25 @@ impl OutFrame {
     pub fn is_graph(&self) -> bool {
         self.reset || !self.graph.is_empty()
     }
+    /// 관절 블록: 시각 t 의 관절값만 실은 작은 블록
+    pub fn arm(t: f64, joints: Vec<f32>) -> OutFrame {
+        OutFrame { t, joints, arm_only: true, ..Default::default() }
+    }
+}
+
+/// 관절 블록(MMJ1) 바이트: 표시 4 + 블록 크기 4 + 시각 f64 + 관절 수 u32 + f32 rad 마다(장면 머리의 관절값과 같은 차례)
+pub fn encode_arm(t: f64, joints: &[f32]) -> Vec<u8> {
+    let n = joints.len().min(MAX_JOINTS);
+    let len = ARM_HEADER_BYTES + 4 * n;
+    let mut b = Vec::with_capacity(len);
+    b.extend_from_slice(ARM_MAGIC);
+    b.extend_from_slice(&(len as u32).to_le_bytes());
+    b.extend_from_slice(&t.to_le_bytes());
+    b.extend_from_slice(&(n as u32).to_le_bytes());
+    for q in &joints[..n] {
+        b.extend_from_slice(&q.to_le_bytes());
+    }
+    b
 }
 
 /// 그래프 블록(MMG1) 바이트: 머리 16 + 노드마다 id u32 + 맡아 둠 u32 + 3×4 f64
@@ -236,14 +258,14 @@ impl Writer {
         if s.broken {
             return false;
         }
-        // 그래프 블록은 큐 길이와 상관없이 넣는다(노드 위치를 잃으면 memmap 이 장면을 고칠 수 없음)
-        if !f.is_graph() && s.q.len() >= self.cap {
+        // 그래프 블록은 큐 길이와 상관없이 넣는다(노드 위치를 잃으면 memmap 이 장면을 고칠 수 없음). 관절 블록도(작고, 늦으면 팔이 늦게 그려짐)
+        if !f.is_graph() && !f.arm_only && s.q.len() >= self.cap {
             if self.block {
                 s = cv.wait_while(s, |s| s.q.len() >= self.cap && !s.broken).unwrap();
                 if s.broken {
                     return false;
                 }
-            } else if let Some(i) = s.q.iter().position(|x| !x.is_graph()) {
+            } else if let Some(i) = s.q.iter().position(|x| !x.is_graph() && !x.arm_only) {
                 // 가장 오래된 장면을 버림(그래프 블록은 남김)
                 if let Some(mut old) = s.q.remove(i) {
                     crate::bufpool::give_rgb(std::mem::take(&mut old.color));
@@ -302,8 +324,9 @@ fn run(sh: Arc<(Mutex<Q>, Condvar)>, mut file: std::fs::File) {
             cv.notify_all();
             f
         };
-        if f.is_graph() {
-            if file.write_all(&encode_graph(&f.graph, f.reset)).is_err() {
+        if f.is_graph() || f.arm_only {
+            let b = if f.arm_only { encode_arm(f.t, &f.joints) } else { encode_graph(&f.graph, f.reset) };
+            if file.write_all(&b).is_err() {
                 m.lock().unwrap().broken = true;
                 cv.notify_all();
                 return;
@@ -340,6 +363,7 @@ pub(crate) mod parse {
     pub enum Item {
         Frame { head: Vec<u8>, rgb_off: usize, depth_off: usize, w: usize, h: usize },
         Graph { nodes: Vec<super::GraphNode>, reset: bool },
+        Arm { t: f64, n: usize },
     }
     pub fn items(b: &[u8]) -> Vec<Item> {
         let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
@@ -366,6 +390,11 @@ pub(crate) mod parse {
                     out.push(Item::Graph { nodes, reset });
                     o += 16 + 104 * n;
                 }
+                b"MMJ1" => {
+                    let len = u32_at(o + 4) as usize;
+                    out.push(Item::Arm { t: f64::from_le_bytes(b[o + 8..o + 16].try_into().unwrap()), n: u32_at(o + 16) as usize });
+                    o += len;
+                }
                 m => panic!("스트림 형식이 아님 {m:?}"),
             }
         }
@@ -390,16 +419,18 @@ mod tests {
         w.push(OutFrame { graph: vec![GraphNode { id: 7, held: 1, t: IDENTITY }], ..Default::default() });
         let f = OutFrame { flags: LOST | HELD, map_id: 3, seq: 9, t: 1.5, width: 2, height: 1, color: vec![1, 2, 3, 4, 5, 6], depth: vec![10, 20].into(), depth_per_m: 5000.0, anchor: 7, ..Default::default() };
         w.push(f.clone());
+        w.push(OutFrame::arm(1.75, vec![0.5; 6]));
         w.close();
         let b = std::fs::read(&p).unwrap();
         let it = items(&b);
+        assert!(matches!(&it[3], Item::Arm { t, n: 6 } if *t == 1.75));
         assert!(matches!(&it[0], Item::Graph { nodes, reset: true } if nodes.is_empty()));
         assert!(matches!(&it[1], Item::Graph { nodes, reset: false } if nodes[0].id == 7 && nodes[0].held == 1));
         let Item::Frame { head, rgb_off, depth_off, .. } = &it[2] else { panic!() };
         assert_eq!(head, &encode_header(&f));
         assert_eq!(head.len(), HEADER_BYTES); // 관절값이 없으면 예전 머리와 같은 바이트
         assert_eq!(&b[*rgb_off..*rgb_off + 6], &[3, 2, 1, 6, 5, 4]); // BGR → RGB
-        assert_eq!(&b[*depth_off..], &[10, 0, 20, 0]);
+        assert_eq!(&b[*depth_off..*depth_off + 4], &[10, 0, 20, 0]);
         let _ = std::fs::remove_file(p);
     }
 
@@ -422,6 +453,7 @@ mod tests {
                     ng += 1;
                     w.push(OutFrame { graph: nodes, reset, ..Default::default() });
                 }
+                Item::Arm { .. } => {}
                 Item::Frame { head, w: fw, h: fh, .. } => {
                     let u32_at = |o: usize| u32::from_le_bytes(head[o..o + 4].try_into().unwrap());
                     let f64_at = |o: usize| f64::from_le_bytes(head[o..o + 8].try_into().unwrap());
@@ -459,6 +491,7 @@ mod tests {
                         reset: false,
                         joints: vec![],
                         grasp: None,
+                        arm_only: false,
                     });
                     nf += 1;
                 }
@@ -479,6 +512,10 @@ mod tests {
 pub const FRAME_MAGIC: &[u8; 4] = b"MMF1";
 /// 그래프 블록 표시
 pub const GRAPH_MAGIC: &[u8; 4] = b"MMG1";
+/// 관절 블록 표시
+pub const ARM_MAGIC: &[u8; 4] = b"MMJ1";
+/// 관절 블록 머리: 표시 4 + 블록 크기 4 + 시각 8 + 관절 수 4
+pub const ARM_HEADER_BYTES: usize = 20;
 /// 그래프 블록의 노드 하나: id u32 + 맡아 둠 u32 + 3×4 f64
 pub const GRAPH_NODE_BYTES: usize = 8 + 96;
 
@@ -515,7 +552,7 @@ pub fn decode_graph_node(c: &[u8]) -> GraphNode {
     }
 }
 
-/// 바이트 스트림(파이프·파일) 읽기: `Receiver::recv` 와 같은 모양으로 장면·그래프 블록·리셋 블록을 차례로 꺼낸다.
+/// 바이트 스트림(파이프·파일) 읽기: `Receiver::recv` 와 같은 모양으로 장면·그래프 블록·리셋 블록·관절 블록(arm_only)을 차례로 꺼낸다.
 /// 노드 0 개인 보통 그래프 블록은 건너뛴다. 장면 중간에 끊기면 None
 pub struct Reader<R: std::io::Read> {
     r: R,
@@ -546,6 +583,17 @@ impl<R: std::io::Read> Reader<R> {
                     if !graph.is_empty() {
                         return Some(OutFrame { graph, ..Default::default() });
                     }
+                }
+                ARM_MAGIC => {
+                    let mut h = [0u8; ARM_HEADER_BYTES - 4];
+                    self.r.read_exact(&mut h).ok()?;
+                    let len = u32::from_le_bytes(h[0..4].try_into().unwrap()) as usize;
+                    let n = u32::from_le_bytes(h[12..16].try_into().unwrap()) as usize;
+                    assert!(n <= MAX_JOINTS && len == ARM_HEADER_BYTES + 4 * n, "모르는 관절 블록 크기 {len}");
+                    let mut b = vec![0u8; 4 * n];
+                    self.r.read_exact(&mut b).ok()?;
+                    let t = f64::from_le_bytes(h[4..12].try_into().unwrap());
+                    return Some(OutFrame::arm(t, b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()));
                 }
                 _ => panic!("스트림 형식이 아님(머리 {m:?})"),
             }
@@ -604,6 +652,7 @@ mod reader_tests {
         let fg0 = OutFrame { grasp: Some(Grasp { id: GRASP_ANY, t: [0.5; 12] }), ..f.clone() };
         bytes.extend(encode_header(&fg0));
         bytes.extend([1u8, 2, 3, 4, 5, 6, 7, 0, 8, 0]);
+        bytes.extend(encode_arm(2.5, &[0.25, -0.5, 1.0]));
         bytes.extend(encode_graph(&[], true));
         let mut r = Reader::new(&bytes[..]);
         assert_eq!(r.recv().unwrap().graph, nodes);
@@ -615,6 +664,8 @@ mod reader_tests {
         assert_eq!((fr.joints, fr.grasp), (fj.joints.clone(), fg.grasp));
         let fr = r.recv().unwrap();
         assert_eq!((fr.joints.len(), fr.grasp, fr.color), (0, fg0.grasp, vec![1, 2, 3, 4, 5, 6]));
+        let fa = r.recv().unwrap();
+        assert_eq!((fa.arm_only, fa.t, fa.joints, fa.width), (true, 2.5, vec![0.25, -0.5, 1.0], 0));
         assert!(r.recv().unwrap().reset);
         assert!(r.recv().is_none());
     }

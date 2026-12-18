@@ -226,7 +226,7 @@ Scenes for this are in `arm/scenes/forget/` (`desk_remove.txt`: the blue mug and
 pam-arm view arm/scenes/pick.txt [--pick 0 [--pick-at mm]] [--depth gt] [--port 8092] [--out data/memory/view_pick]
 ```
 
-Starts `ondevice` with the arm stream settings below (`--stream-rate 1 --every 1 --scene-vox 0.002 --no-drop --max-depth 1.2 --min-depth 0.1 --floor-z -0.015`) and the viewer on `http://127.0.0.1:8092/`, then feeds it the `--sim` sweep and, with `--pick`, the pick. Depth is model depth unless `--depth` is given. The viewer stays up after the input ends (Ctrl-C ends it); the log is `<memory>.log`.
+Starts `ondevice` with the arm stream settings (`--scene-vox 0.002 --no-drop --max-depth 1.2 --min-depth 0.1 --floor-z -0.015`; the sim feed paces itself) and the viewer on `http://127.0.0.1:8092/`, then feeds it the `--sim` sweep and, with `--pick`, the pick. Depth is model depth unless `--depth` is given. The viewer stays up after the input ends (Ctrl-C ends it); the log is `<memory>.log`.
 
 ## Two maps
 
@@ -245,11 +245,17 @@ ondevice --stream data/sim/gt.mmf  --stream-rate 1 --every 1 --scene-vox 0.004 -
 |---|---|
 | `--stream-rate 1` | Plays the file at its recorded speed (10 frames/s), so the map and the scene graph build up on screen. |
 | `--floor-z -0.015` | Fixes the floor at the desk. The stream marks every frame `GRAVITY` (FK poses are level), so the memory takes the poses as they are. |
-| `--every 1` | Uses every frame. The default of 5 is for a 30 fps camera. |
+| `--every 1` | Uses every frame. Without `--every`, an arm stream (frames carry joint angles) uses every frame and other inputs every fifth. |
 | `--scene-vox 0.004` | Point-map voxel size of 4 mm. |
 | `--min-depth 0.1` | Puts depth from 0.1 m on into the point map and the object memory. The default 0.2 m suits a hand-held camera; the wrist camera sees object tops at about 0.1 m. |
 
-For a live feed, pipe instead: `pam-arm --sim … --fps 4 | ondevice --stream - …`.
+For a live feed, pipe instead: `pam-arm --sim … --out - | ondevice --stream - …`. A pipe is sent in sim time (one frame per 0.1 s); when model depth falls behind, the late frame is skipped and the newest one goes out, so the viewer stays in real time. A file gets every frame as fast as it renders.
+
+## Live path
+
+- **Joint blocks.** Between frames the stream carries `MMJ1` blocks: magic, `u32` block size, `f64` time, `u32` joint count, `f32` angles (the frame header's joint order). `pam-arm --live` sends one per new servo state (about 30 Hz, no camera lag), `--sim` one per path step, and `drive --view` one per physics command (50 Hz). `ondevice` puts them into `pose.json` (`arm.q`, `arm.t`) as soon as it reads them; a stream with joint blocks draws the arm from them only, the map keeps the frame-time FK.
+- **Viewer arm.** The page keeps the received poses with their times and draws the pose one pose interval plus 20 ms back, interpolated linearly between the two around it, so the arm moves at an even speed.
+- **Map pieces.** Each point-map chunk is split into 20 cm pieces, one file and one `submap.list` row each (id = chunk id × 256 + piece); only pieces whose points changed are rewritten and streamed.
 
 Pages: `http://<pc>:8092/` and `:8093`. An arm run opens in desk view by itself (`?desk` forces it, `?desk=0` turns it off): graph layers 0.3 m and 0.12 m apart, a finer grid, the 3D view framed once on the arm workspace (base ± 0.45 m) without camera follow, focus distances, a 6 mm near plane, and a smaller camera glyph. The arm joints and a held object glide between poses.
 

@@ -1982,6 +1982,31 @@ impl<'m> View<'m> {
         Ok(out)
     }
 
+    /// 시뮬 시각대로(배속 stream_speed) 보내 사람이 제 속도로 본다
+    fn pace(&mut self, t: f64) {
+        if self.stream_speed > 0.0 {
+            let (w0, t0) = *self.stream_t0.get_or_insert((Instant::now(), t));
+            let due = (t - t0) / self.stream_speed;
+            let now = w0.elapsed().as_secs_f64();
+            if due > now {
+                std::thread::sleep(std::time::Duration::from_secs_f64((due - now).min(1.0)));
+            } else if now - due > 0.5 || t < t0 {
+                self.stream_t0 = Some((Instant::now(), t));
+            }
+        }
+    }
+
+    /// 관절 블록(명령마다, 50 Hz): 뷰어 팔이 물리 궤적을 장면 사이에도 따라감
+    fn push_arm(&mut self, rig: &Rig, t: f64) {
+        if self.stream.is_none() {
+            return;
+        }
+        self.pace(t);
+        if !self.stream.as_ref().unwrap().push(OutFrame::arm(t, crate::stream_joints(&self.robot, &rig.q()))) {
+            self.stream = None;
+        }
+    }
+
     fn push_stream(&mut self, rig: &Rig, t: f64, held_id: Option<usize>) {
         if self.stream.is_none() {
             return;
@@ -2018,17 +2043,6 @@ impl<'m> View<'m> {
             depth: depth.into(),
             ..Default::default()
         };
-        // 시뮬 시각대로(배속 stream_speed) 보내 사람이 제 속도로 본다
-        if self.stream_speed > 0.0 {
-            let (w0, t0) = *self.stream_t0.get_or_insert((Instant::now(), t));
-            let due = (t - t0) / self.stream_speed;
-            let now = w0.elapsed().as_secs_f64();
-            if due > now {
-                std::thread::sleep(std::time::Duration::from_secs_f64((due - now).min(1.0)));
-            } else if now - due > 0.5 || t < t0 {
-                self.stream_t0 = Some((Instant::now(), t));
-            }
-        }
         if let (Some(lf), Some(l)) = (&self.liquid_file, &rig.info.liq) {
             write_liquid(lf, t, l.r, &rig.liq);
         }
@@ -2442,8 +2456,11 @@ impl<'m> Sess<'m> {
                     Err(e) => err = Some(e),
                 }
             }
-            if stream && (k + 1) % STREAM_EVERY == 0 {
-                view.push_stream(rig, t0 + t, held_now(rig));
+            if stream {
+                view.push_arm(rig, t0 + t);
+                if (k + 1) % STREAM_EVERY == 0 {
+                    view.push_stream(rig, t0 + t, held_now(rig));
+                }
             }
         };
         let o = RunOpt { level: 1, ..Default::default() };

@@ -1,6 +1,6 @@
 //! `pam-arm view <장면> [--pick <id>]`: 시뮬 장면을 뷰어에 바로 띄우는 한 명령.
 //!
-//! `ondevice` 를 팔 스트림 값(`--stream - --stream-rate 1 --every 1 --scene-vox 0.002 --no-drop --max-depth 1.2 --min-depth 0.1
+//! `ondevice` 를 팔 스트림 값(`--stream - --scene-vox 0.002 --no-drop --max-depth 1.2 --min-depth 0.1
 //! --floor-z -0.015 --serve <포트>`)으로 띄우고, 이 실행 파일의 `--sim <장면>`(훑기) · `--sim <장면> --pick <id>`(집기) 스트림을
 //! 차례로 그 표준 입력에 붓는다. 깊이 기본은 모델 깊이(`depth::DEFAULT`), `--depth gt` 면 정답 깊이.
 //! 입력이 끝나도 뷰어는 떠 있다(Ctrl-C 로 끝냄). 로그는 `<기억 폴더>.log`.
@@ -46,7 +46,8 @@ pub fn viewer(port: u16, out: &Path) -> Result<(Child, ChildStdin, File, PathBuf
     let log_path = PathBuf::from(format!("{}.log", out.to_string_lossy()));
     let log = File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
     let mut od = Command::new(crate::scan::ondevice_exe());
-    od.args(["--stream", "-", "--stream-rate", "1", "--every", "1", "--scene-vox", &crate::scan::VOX.to_string(), "--no-drop", "--max-depth", "1.2", "--min-depth", "0.1"])
+    // 시뮬 스트림은 보내는 쪽이 시뮬 시각에 맞춰 보낸다(받는 쪽이 따로 맞추면 두 시계가 어긋나 보내는 쪽이 막힘)
+    od.args(["--stream", "-", "--scene-vox", &crate::scan::VOX.to_string(), "--no-drop", "--max-depth", "1.2", "--min-depth", "0.1"])
         .args(["--floor-z", &kin::DESK_Z.to_string(), "--out", &out.to_string_lossy(), "--serve", &port.to_string()]);
     let mut od = od
         .stdin(Stdio::piped())

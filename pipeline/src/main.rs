@@ -38,7 +38,7 @@ struct Args {
     tum: PathBuf,
     out: PathBuf,
     seg: String,
-    every: usize,
+    every: usize, // --every N: N 장마다 한 장을 지도 · 물체에(0 = 정하지 않음: [`Args::every_for`])
     conf: f32,
     live: f64,
     no_skip: bool,
@@ -77,6 +77,18 @@ struct Args {
     complete_yaws: usize,     // --complete-yaws N: 완성 방향 가설 수(기본 4, 1–8, 한 배치)
 }
 
+impl Args {
+    /// 지도 · 물체에 넣을 장면 간격: --every 가 있으면 그 값, 없으면 팔 카메라 스트림(장면에 관절값이 실림, 10–15 장/초)은 모든 장면,
+    /// 그 밖(30 장/초 손 카메라 · TUM)은 5 장마다
+    fn every_for(&self, arm: bool) -> usize {
+        match self.every {
+            0 if arm => 1,
+            0 => 5,
+            n => n,
+        }
+    }
+}
+
 /// 명령줄을 처음에 한 번 읽는다: 물체 기억 설정 + 묶음 인자(--slam · --serve)는 각 프로그램의 설정으로 바로 읽어 둔다(잘못된 인자는 스레드를 띄우기 전에 멈춤)
 fn args(v: &common::cli::Argv) -> Args {
     let get = |k: &str| v.get(k);
@@ -87,7 +99,7 @@ fn args(v: &common::cli::Argv) -> Args {
         embed: models::opt(get("--embed"), models::embed),
         vocab: models::opt(get("--vocab"), models::vocab).filter(|_| get("--embed").is_none_or(|e| e != "off" && e != "none")), // 이름은 사진 벡터가 있어야
         structural: models::opt(get("--structural"), models::structural).filter(|_| get("--embed").is_none_or(|e| e != "off" && e != "none")),
-        every: get("--every").map_or(5, |s| s.parse().unwrap()),
+        every: get("--every").map_or(0, |s| s.parse::<usize>().unwrap().max(1)),
         conf: get("--conf").map_or(0.35, |s| s.parse().unwrap()),
         live: get("--live").map_or(0.0, |s| s.parse().unwrap()),
         no_skip: v.flag("--no-skip"),
@@ -1248,7 +1260,7 @@ fn seg_check(a: &Args, seg: &mut dyn seg::Segmenter, n_max: usize) {
     };
     while let Some(sf) = rd.next() {
         i += 1;
-        if (i - 1) % a.every != 0 || sf.lost() {
+        if (i - 1) % a.every_for(!sf.joints.is_empty()) != 0 || sf.lost() {
             continue;
         }
         let (w, h) = (sf.w, sf.h);
@@ -1296,7 +1308,8 @@ fn seg_check(a: &Args, seg: &mut dyn seg::Segmenter, n_max: usize) {
 
 fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dyn seg::Segmenter + Send> {
     // 새 실행(리셋): 받는 스레드가 위치를 바로 낼 회전 · 원점과 마지막 위치를 비움(본 스레드가 첫 장면에서 다시 정함)
-    (*POSE_FIX.lock().unwrap(), *POSE_LAST.lock().unwrap()) = (None, None);
+    (*POSE_FIX.lock().unwrap(), *POSE_LAST.lock().unwrap(), *POSE_OUT.lock().unwrap()) = (None, None, None);
+    ARM_BLOCKS.store(false, std::sync::atomic::Ordering::Relaxed);
     // 스트림 입력이면 첫 장면의 보정값, 카메라 입력이면 빈 시퀀스(보정값만), 아니면 TUM
     let mut stream_rd = a.stream.as_deref().map(stream::StreamReader::open);
     // 리셋을 연달아 누르면 첫 장면보다 리셋 블록이 먼저 올 수 있음 → 이어 읽기로 다시 열어 첫 장면을 기다림
@@ -1307,6 +1320,8 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             None => panic!("--stream: 장면이 하나도 오지 않음"),
         }
     });
+    // 장면 간격: 팔 카메라 스트림이면 모든 장면(첫 장면에 관절값이 실려 옴)
+    let a = &Args { every: a.every_for(stream_first.as_ref().is_some_and(|f| !f.joints.is_empty())), ..a.clone() };
     let seq = if let Some(f) = &stream_first {
         tum::Tum::empty(f.k)
     } else {
@@ -2079,6 +2094,20 @@ fn orthonormal(m: &M3) -> M3 {
 static POSE_FIX: std::sync::Mutex<Option<(M3, f64)>> = std::sync::Mutex::new(None);
 /// 받는 스레드가 마지막으로 낸 위치(놓친 장면 · 맡아 둔 장면은 그 자리에 놓침 표시로)
 static POSE_LAST: std::sync::Mutex<Option<(serde_json::Value, [f64; 3])>> = std::sync::Mutex::new(None);
+/// 마지막으로 낸 pose.json(경로, 값): 관절 블록이 팔만 바꿔 다시 낸다
+static POSE_OUT: std::sync::Mutex<Option<(PathBuf, serde_json::Value)>> = std::sync::Mutex::new(None);
+/// 이 실행에서 관절 블록(MMJ1)을 받음: 팔은 관절 블록으로만 그림(장면 머리의 관절값은 사진 시각 것이라 늦음)
+static ARM_BLOCKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 관절 블록: 마지막 pose.json 에 팔(관절값 · 시각)만 바꿔 바로 냄(장면 · 깊이를 기다리지 않음). 첫 장면 전(받침 자세를 모름)은 버림
+pub fn early_arm(t: f64, q: &[f32]) {
+    ARM_BLOCKS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let Some((fix, z0v)) = *POSE_FIX.lock().unwrap() else { return };
+    let mut po = POSE_OUT.lock().unwrap();
+    let Some((pp, j)) = po.as_mut() else { return };
+    j["arm"] = json!({"q": q, "R": fix, "pos": [0.0, 0.0, -z0v], "t": t});
+    out::write_direct(pp, out::json_bytes(j));
+}
 
 /// 받은 장면의 카메라 위치를 pose.json 으로 바로(분할 · 점 지도 · 물체 일을 기다리지 않음, 기록 스레드 줄도 거치지 않음).
 /// 본 스레드가 쓰던 값과 같은 식: 위치 = 수평 회전 · 받은 위치 − 바닥 높이 원점, 방향 = 수평 회전 · 받은 회전
@@ -2282,9 +2311,15 @@ fn early_pose(pp: &Path, sf: &stream::StreamFrame) -> Option<(M3, [f64; 3])> {
     }
     let (cam, pose) = now.as_ref().or(last.as_ref())?;
     let mut j = json!({"t": sf.t, "cam": cam, "pose": pose, "ok": ok, "held": held, "wall": wall_ms(), "rate": {"cam": rc, "seg": rs}});
-    // 팔 카메라 입력(관절값이 실려 옴): 팔 받침 자세(받침 틀 = 받은 위치의 세계)와 관절값 — 뷰어가 팔 모델을 이 장면 자세로 그림
-    if !sf.joints.is_empty() {
-        j["arm"] = json!({"q": sf.joints, "R": fix, "pos": [0.0, 0.0, -z0v]});
+    // 팔 카메라 입력(관절값이 실려 옴): 팔 받침 자세(받침 틀 = 받은 위치의 세계)와 관절값 — 뷰어가 팔 모델을 그림.
+    // 관절 블록이 오는 스트림은 마지막 블록의 팔을 그대로 둠(장면 머리 관절값은 사진 시각이라 늦음)
+    let prev_arm = POSE_OUT.lock().unwrap().as_ref().and_then(|(_, v)| v.get("arm").cloned());
+    if ARM_BLOCKS.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Some(a) = prev_arm {
+            j["arm"] = a;
+        }
+    } else if !sf.joints.is_empty() {
+        j["arm"] = json!({"q": sf.joints, "R": fix, "pos": [0.0, 0.0, -z0v], "t": sf.t});
     }
     // 쥔 물체: 기억의 물체 id 와 지금 물체 틀 자세(뷰어는 view.json 의 carry 자세로 쓴 점 · 상자를 지금 자세로 옮겨 그림)
     if let (Some(g), Some(id)) = (&sf.grasp, *HELD_VIEW.lock().unwrap()) {
@@ -2294,6 +2329,7 @@ fn early_pose(pp: &Path, sf: &stream::StreamFrame) -> Option<(M3, [f64; 3])> {
         }
     }
     out::write_direct(pp, out::json_bytes(&j));
+    *POSE_OUT.lock().unwrap() = Some((pp.to_path_buf(), j));
     rp
 }
 

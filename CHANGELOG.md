@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- The viewer arm follows the real or simulated arm at the servo rate (about 30 Hz real, 50 Hz in `drive --view`) through joint blocks between camera frames, and moves at an even speed.
 - README opens with one continuous demo: from an empty memory the arm maps the desk, the objects register one by one, then it pours water from one mug into another and sets the mug down.
 - Water in `pam-arm drive`: a scene line `liquid <object> <particles>` fills a cup with small spheres that the physics moves along with the arm; `goal.pour_into` reports how much ended in the target and how much spilled.
 - `arm/scenes/pour.txt` and `arm/drive/pour_water.json`: pour from the filled mug into the other mug and set it down beside it.
@@ -111,6 +112,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- **호환 변경:** `ondevice --stream` uses every frame of an arm stream without `--every`, so the live map and objects update with every camera frame.
+- **호환 변경:** a `pam-arm --sim … --out -` pipe runs in real time and skips frames whose depth comes too late, so the sim viewer no longer falls behind; `--fps` is gone.
+- The point map streams only the 20 cm pieces that changed, a fraction of the bytes it sent before.
 - Object shapes settle during a scan: a new completion replaces the remembered shape only when it fits the new points clearly better, and each object keeps its surface kind (box, revolution, cells) unless the evidence over several updates points to another, so a mug no longer jumps between a cylinder, a lumpy blob and a box.
 - `pam-arm drive --view` maps the scene with model depth, as `pam-arm view` does.
 - Sim objects collide as convex pieces of their mesh, so cup and bowl insides and handle holes stay open (rim pinches work in physics); pieces are computed once per mesh and kept in `data/hull/`.

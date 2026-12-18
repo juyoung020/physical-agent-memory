@@ -365,6 +365,9 @@ fn main() {
         let mut shown_pairs: Vec<(V3, V3)> = vec![];
         let (mut rejoin, mut rejoin_t0): (Vec<f64>, Option<f64>) = (vec![], None);
         while let Some(f) = rd.recv() {
+            if f.arm_only {
+                continue;
+            }
             if f.reset {
                 nodes.clear();
                 kfs.clear();

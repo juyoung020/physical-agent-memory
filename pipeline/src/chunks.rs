@@ -4,7 +4,8 @@
 //! 루프 클로저 · 수평 맞춤은 점을 다시 쌓지 않고 청크 기준 자세만 고친다(청크에 든 첫 보관 장면의 고친 위치 × 그 장면에서 본 청크 자세) → 뷰어는 바뀐 자세만 받는다.
 //! 누적: 점은 새 지도 · 다시 이어짐 · 다시 쌓기 모두 그대로 두고, 청크 표면 점은 이미 점이 있는 곳(닫은 다른 청크의 점 둘레 세계 칸, 고친 자세 기준)이면 빼고
 //! 빈 곳만 채운다(같은 곳을 다시 돌아도 점이 늘지 않음). 닫은 청크 점이 뒤 장면들에서 빈 곳으로 보이면(그 너머가 잰 깊이로 보임) 지운다(손 · 옮긴 물건, CARVE_*).
-//! 파일: chunks/<판>/c<id>.bin = u32 n + n × i16 xyz(mm, little-endian) + n × u8 rgb. 목록은 view.json scene_points.submap
+//! 파일: 청크 하나를 20 cm 조각 칸으로 나눠 조각마다 chunks/<판>/c<청크 id × 256 + 조각 번호>.bin = u32 n + n × i16 xyz(mm, little-endian) + n × u8 rgb.
+//! 목록은 view.json scene_points.submap(조각마다 한 줄, 자세는 그 청크 것): 읽는 쪽은 목록의 id 로 파일을 찾는다
 use crate::geom::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -18,6 +19,11 @@ pub const CHUNK_KF: u32 = 30;
 /// 조금 어긋난 뒤 청크의 면이 앞 청크 자리에 막혀, 뷰어에서 그 자리(뒤에 다시 본 벽 · 책상)가 비어 보였다
 pub const DUP_RATIO: f64 = 1.5;
 pub const DUP_MIN: u16 = 6;
+/// 조각 칸(mm): 청크 점을 이 크기 칸으로 나눠 조각마다 파일 하나(id = 청크 id × 256 + 조각 번호). 쌓는 청크는 장면마다
+/// 표면을 다시 뽑지만 바뀌는 곳은 카메라가 본 칸뿐이라, 바뀐 조각만 뷰어로 간다(통째로 보내면 지도 크기의 13 배를 보냈다)
+const PIECE_MM: i16 = 200;
+/// 청크 하나의 조각 수 상한(넘는 칸은 마지막 조각 하나에 모음)
+const PIECE_MAX: usize = 256;
 /// 빈 곳으로 보인 점 지우기(손 · 옮긴 물건이 남긴 점): 닫은 청크 점이 지금 장면에서 거르기 전 잰 깊이(그 칸이 잰 깊이일 때 둘레 3×3 칸 중 가장 가까운 것)보다
 /// CARVE_M + CARVE_Z × 깊이 넘게 카메라 쪽에 떠 있으면 한 번 셈, CARVE_N 번 세면 지움. 면 위(CARVE_HIT 안)로 다시 보이면 셈을 0 으로.
 /// 장면 CARVE_EVERY 장마다 한 번, 카메라에서 CARVE_NEAR–CARVE_FAR 안의 점만. 문턱은 깊이 잡음에 맞춤(0.3 m 에서 2.4 cm, 2 m 에서 7.5 cm):
@@ -310,6 +316,9 @@ struct Chunk {
     ver: u32,
     written: u32,
     pose_ver: u32,
+    /// 조각(청크 좌표 PIECE_MM 칸): (판, 점 집합 해시, 점 수), 칸 → 조각 번호. 파일 · 목록은 조각 단위라 바뀐 조각만 다시 보낸다
+    pieces: Vec<(u32, u64, u32)>,
+    piece_of: HashMap<[i16; 3], usize>,
 }
 
 impl Chunk {
@@ -371,7 +380,7 @@ impl ChunkMap {
         });
         if !open {
             self.close_last();
-            self.chunks.push(Chunk { id: self.next_id, seq, own: seq.is_some(), rel: (I3, [0.0; 3]), r: *r, p: *pwc, nkf: 0, tsdf: Some(Tsdf::default()), all: vec![], all_col: vec![], pts: vec![], col: vec![], miss: vec![], ball: ([0.0; 3], 0.0), ver: 0, written: 0, pose_ver: 0 });
+            self.chunks.push(Chunk { id: self.next_id, seq, own: seq.is_some(), rel: (I3, [0.0; 3]), r: *r, p: *pwc, nkf: 0, tsdf: Some(Tsdf::default()), all: vec![], all_col: vec![], pts: vec![], col: vec![], miss: vec![], ball: ([0.0; 3], 0.0), ver: 0, written: 0, pose_ver: 0, pieces: vec![], piece_of: HashMap::new() });
             self.next_id += 1;
         }
         let c = self.chunks.last_mut().unwrap();
@@ -658,38 +667,70 @@ impl ChunkMap {
         for c in &mut self.chunks {
             if c.ver != c.written {
                 Self::extract(c, &self.occ, vox, min_obs);
-                let mut b = Vec::with_capacity(4 + c.pts.len() * 9);
-                b.extend_from_slice(&(c.pts.len() as u32).to_le_bytes());
-                for q in &c.pts {
-                    for x in q {
-                        b.extend_from_slice(&x.to_le_bytes());
+                // 점을 조각 칸으로 나누고 조각마다 점 집합 해시(점마다 섞은 값의 합: 차례와 무관)
+                let mut idx: Vec<Vec<usize>> = vec![vec![]; c.pieces.len()];
+                let mut hs = vec![0u64; c.pieces.len()];
+                for (i, q) in c.pts.iter().enumerate() {
+                    let key = q.map(|x| x.div_euclid(PIECE_MM));
+                    let n = c.pieces.len();
+                    let k = *c.piece_of.entry(key).or_insert(n.min(PIECE_MAX - 1));
+                    if k == n {
+                        c.pieces.push((0, 0, 0));
+                        idx.push(vec![]);
+                        hs.push(0);
+                    }
+                    idx[k].push(i);
+                    let [r, g, b] = c.col[i];
+                    let v = (q[0] as u16 as u64) | (q[1] as u16 as u64) << 16 | (q[2] as u16 as u64) << 32 | (r as u64 ^ (g as u64) << 3 ^ (b as u64) << 6) << 48;
+                    hs[k] = hs[k].wrapping_add(mix(v));
+                }
+                for (k, ix) in idx.iter().enumerate() {
+                    let pc = &mut c.pieces[k];
+                    if pc.0 > 0 && pc.1 == hs[k] && pc.2 as usize == ix.len() {
+                        continue;
+                    }
+                    (pc.0, pc.1, pc.2) = (c.ver + 1, hs[k], ix.len() as u32);
+                    let mut b = Vec::with_capacity(4 + ix.len() * 9);
+                    b.extend_from_slice(&(ix.len() as u32).to_le_bytes());
+                    for &i in ix.iter() {
+                        for x in c.pts[i] {
+                            b.extend_from_slice(&x.to_le_bytes());
+                        }
+                    }
+                    for &i in ix.iter() {
+                        b.extend_from_slice(&c.col[i]);
+                    }
+                    let dst = dir.join(format!("{sub_dir}/c{}.bin", c.id as usize * PIECE_MAX + k));
+                    // 메모리 기억 폴더(실시간): 다 만든 바이트를 바로 서버에 건다. 기록 줄은 물체 사진 JPEG · PNG 압축 · PLY 짜기를 차례로 하는 줄이라
+                    // 거기 서면 점 조각이 사진 압축 뒤에서 기다려, 목록은 먼저 나가고 점은 늦게 들어왔다
+                    if crate::out::memory_only() {
+                        crate::out::write_direct(&dst, b);
+                    } else {
+                        crate::out::write_owned(&dst, b);
                     }
                 }
-                for cc in &c.col {
-                    b.extend_from_slice(cc);
-                }
                 c.written = c.ver;
-                let dst = dir.join(format!("{sub_dir}/c{}.bin", c.id));
-                // 메모리 기억 폴더(실시간): 다 만든 바이트를 바로 서버에 건다. 기록 줄은 물체 사진 JPEG · PNG 압축 · PLY 짜기를 차례로 하는 줄이라
-                // 거기 서면 점 조각이 사진 압축 뒤에서 기다려, 목록은 먼저 나가고 점은 늦게 들어왔다
-                if crate::out::memory_only() {
-                    crate::out::write_direct(&dst, b);
-                } else {
-                    crate::out::write_owned(&dst, b);
-                }
             }
-            let n = c.pts.len();
-            total += n;
             let r4 = |x: f64| (x * 1e6).round() / 1e6;
-            let mut e = vec![serde_json::json!(c.id), serde_json::json!(c.written), serde_json::json!(n)];
-            for row in &c.r {
-                e.extend(row.iter().map(|x| serde_json::json!(r4(*x))));
+            for (k, pc) in c.pieces.iter().enumerate() {
+                total += pc.2 as usize;
+                let mut e = vec![serde_json::json!(c.id as usize * PIECE_MAX + k), serde_json::json!(pc.0), serde_json::json!(pc.2)];
+                for row in &c.r {
+                    e.extend(row.iter().map(|x| serde_json::json!(r4(*x))));
+                }
+                e.extend(c.p.iter().map(|x| serde_json::json!(r4(*x))));
+                list.push(serde_json::Value::Array(e));
             }
-            e.extend(c.p.iter().map(|x| serde_json::json!(r4(*x))));
-            list.push(serde_json::Value::Array(e));
         }
         serde_json::json!({"run": self.run, "dir": sub_dir, "voxel": self.vox, "n": total, "chunks": self.chunks.len(), "list": list})
     }
+}
+
+/// 점 하나를 섞은 64 비트 값(splitmix64 마무리): 조각 점 집합 해시의 한 항
+fn mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
