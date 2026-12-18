@@ -427,30 +427,17 @@ pub fn revolve(obs: &[[f32; 3]], desk_z: f32) -> Option<Vec<[f32; 3]>> {
         let k = (((p[2] - z0) / dz).floor().max(0.0) as usize).min(nb - 1);
         rs[k].push(((p[0] - cx).powi(2) + (p[1] - cy).powi(2)).sqrt());
     }
-    let mut prof: Vec<Option<f64>> = rs
+    let bands: Vec<(f32, f32)> = rs
         .iter_mut()
         .map(|v| {
-            (v.len() >= 4).then(|| {
-                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                v[v.len() / 2]
-            })
+            if v.len() < 4 {
+                return (f32::NAN, 0.0);
+            }
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            (v[v.len() / 2] as f32, v.len() as f32)
         })
         .collect();
-    if prof.iter().all(|x| x.is_none()) {
-        return None;
-    }
-    // 빈 띠: 가장 가까운 잰 띠 값
-    let known: Vec<(usize, f64)> = prof.iter().enumerate().filter_map(|(i, v)| v.map(|x| (i, x))).collect();
-    for (i, v) in prof.iter_mut().enumerate() {
-        if v.is_none() {
-            *v = Some(known.iter().min_by_key(|(k, _)| (*k as i64 - i as i64).abs()).unwrap().1);
-        }
-    }
-    let prof: Vec<f64> = (0..nb).map(|i| {
-        let mut w: Vec<f64> = (i.saturating_sub(1)..(i + 2).min(nb)).map(|j| prof[j].unwrap()).collect();
-        w.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        w[w.len() / 2]
-    }).collect();
+    let prof: Vec<f64> = smooth_profile(&bands)?.into_iter().map(|x| x as f64).collect();
     // 윗면: 꼭대기 1 cm 안에서 반지름 절반 안쪽에 점이 있으면 닫힌 뚜껑
     let lid = pts.iter().filter(|p| p[2] > top - 0.01 && ((p[0] - cx).powi(2) + (p[1] - cy).powi(2)).sqrt() < 0.5 * r).count() * 20 > pts.len();
     // 넓이에 맞춰 점 나눔: 옆면 띠마다 2πr dz, 바닥 · 뚜껑 πr²
@@ -484,6 +471,37 @@ pub fn revolve(obs: &[[f32; 3]], desk_z: f32) -> Option<Vec<[f32; 3]>> {
         out.push(p);
     }
     Some(out)
+}
+
+/// 회전체 반지름 곡선: 높이 칸마다 (잰 반지름, 점 수)(점이 모자란 칸은 NaN) → 칸마다 매끈한 반지름.
+/// 반지름 = 높이의 1 차식 하나(곧은 옆면 · 원뿔대: 점 수 무게 최소 제곱, 크게 벗어난 칸을 빼고 한 번 더). 칸마다 따로 재면 모델 깊이
+/// 잡음이 높이마다 반지름을 흔들어 옆면에 가로 고리(골)가 생기고, 2 차식은 컵 배가 부푼 항아리가 된다. 잰 반지름 범위 밖으로는 나가지 않는다
+pub fn smooth_profile(bins: &[(f32, f32)]) -> Option<Vec<f32>> {
+    let n = bins.len();
+    let known: Vec<(f64, f64, f64)> = bins.iter().enumerate().filter(|(_, b)| !b.0.is_nan() && b.1 > 0.0).map(|(i, b)| (i as f64, b.0 as f64, b.1 as f64)).collect();
+    if known.is_empty() {
+        return None;
+    }
+    let (lo, hi) = known.iter().fold((f64::MAX, f64::MIN), |a, k| (a.0.min(k.1), a.1.max(k.1)));
+    // 무게 최소 제곱 r = a + b z(칸이 하나면 상수)
+    let fit = |use_: &[bool]| -> (f64, f64) {
+        let (mut sw, mut sz, mut sr, mut szz, mut szr) = (0f64, 0f64, 0f64, 0f64, 0f64);
+        for (&(z, r, w), _) in known.iter().zip(use_).filter(|x| *x.1) {
+            (sw, sz, sr, szz, szr) = (sw + w, sz + w * z, sr + w * r, szz + w * z * z, szr + w * z * r);
+        }
+        let d = sw * szz - sz * sz;
+        if d.abs() < 1e-9 * sw * sw.max(1.0) { (sr / sw, 0.0) } else { let b = (sw * szr - sz * sr) / d; ((sr - b * sz) / sw, b) }
+    };
+    let mut c = fit(&vec![true; known.len()]);
+    let res: Vec<f64> = known.iter().map(|k| (k.1 - (c.0 + c.1 * k.0)).abs()).collect();
+    let mut s = res.clone();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let lim = (2.5 * 1.4826 * s[s.len() / 2]).max(0.002);
+    let keep: Vec<bool> = res.iter().map(|&r| r <= lim).collect();
+    if keep.iter().any(|&k| k) {
+        c = fit(&keep);
+    }
+    Some((0..n).map(|i| (c.0 + c.1 * i as f64).clamp(lo, hi) as f32).collect())
 }
 
 /// 3×3 연립(가우스 소거, 부분 피벗)

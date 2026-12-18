@@ -242,6 +242,10 @@ const CELL_CARVE_N: u8 = 3;
 const ABSENT_MIN_OBS: u32 = 4;
 /// 물체 전체 빈 자리 판정에 쓰는 칸의 화면 가장자리 여유(화면 폭 · 높이 몫)
 const ABSENT_EDGE: f64 = 0.12;
+/// 검출 상자가 물체 상자에 이만큼(m) 안으로 닿으면 그 장면에 물체가 보인 것으로 본다(사라짐 판정)
+const DET_TOUCH: f64 = 0.01;
+/// 놓을 때 옮긴 모양의 밑을 책상까지 내리는 높이 상한(m)
+const SET_DOWN_DZ: f64 = 0.06;
 /// 맨바닥 칸 크기(m)
 const BARE_CELL: f64 = 0.03;
 
@@ -445,6 +449,8 @@ pub struct Obj {
     pub mesh_ver: u32,
     /// 메시 이력(앞 판의 면 종류 · 면 위 점): 다음 판이 앞 종류를 이어 가고 앞 판과의 바뀜을 잼. 짜기는 기록 줄에서
     pub mesh_hist: std::sync::Arc<std::sync::Mutex<infer::mesh::Hist>>,
+    /// 놓은 물체: 쥔 순간 틀 → 놓은 자리 변환. 다음 메시 판이 쥔 순간 면을 이만큼 옮겨 쓴다(다시 짜지 않음)
+    pub mesh_put: Option<infer::mesh::Rigid>,
 }
 
 impl Obj {
@@ -783,7 +789,7 @@ impl Memory {
                     extent: ext, last_seen: stamp, absent: 0.0, absent_cam: None, absent_spread: false, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_to: None, carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
                     crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![],
                     mdirty: true, solid: Default::default(), hist: Default::default(), emb: None, gcell: g,
-                    views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(),
+                    views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), mesh_put: None,
                 });
                 self.centers.add(g, id);
                 self.at.insert(id, (self.objs.len() - 1) as u32);
@@ -1102,22 +1108,38 @@ impl Memory {
     /// 놓음: 지금 자리에 다시 놓인 보통 물체로(상태 seen, 빈 자리 증거는 새로 셈)
     pub fn release(&mut self, id: u32) {
         let Some(&i) = self.at.get(&id) else { return };
-        let o = &mut self.objs[i as usize];
+        let i = i as usize;
+        // 놓은 물체는 책상 위에 선다: 옮긴 모양의 밑이 책상보다 SET_DOWN_DZ 안으로 떠 있으면(집게 자세가 한두 장 늦게 들어옴) 책상까지 내림
+        let drop_z = {
+            let o = &self.objs[i];
+            match (&o.carry0, &o.carry, o.views.last()) {
+                (Some(g0), Some(pose), Some(v)) => g0.shape.as_ref().map_or(0.0, |s| {
+                    let (r, t) = carry_delta(&g0.pose, pose);
+                    let mut z: Vec<f32> = s.moved_pts(&r, &t).iter().map(|p| p[2]).collect();
+                    z.sort_by(|a, b| a.total_cmp(b));
+                    let dz = v.floor_z - z[z.len() / 100] as f64;
+                    if (-SET_DOWN_DZ..0.0).contains(&dz) { dz } else { 0.0 }
+                }),
+                _ => 0.0,
+            }
+        };
+        if drop_z != 0.0
+            && let Some((r, p)) = self.objs[i].carry
+        {
+            self.carry_to(id, (r, [p[0], p[1], p[2] + drop_z]));
+        }
+        let o = &mut self.objs[i];
         // 완성 모양은 쥔 순간 모양을 마지막 자세까지 옮겨 둠
         if let (Some(g0), Some(pose)) = (&o.carry0, &o.carry)
             && let Some(s) = &g0.shape
         {
             let (r, t) = carry_delta(&g0.pose, pose);
             o.shape = Some(s.moved(&r, &t));
-            // 메시는 쥔 동안 마지막으로 쓴 것(쥔 순간 면을 놓은 자세로 옮긴 것)이 곧 옮긴 모양의 면: 다시 짜지 않고 그대로 둔다.
-            // 놓은 자리의 몇 장(모델 깊이 번짐 · 책상 가장자리)만으로 다시 맞추면 밑이 퍼지고 혹이 붙던 것. 새 완성이 이길 때 다시 짠다
-            let fresh = o.mesh_saved == o.shape_stamp && o.mesh_ver > 0;
+            // 메시는 쥔 순간 면을 놓은 자세로 옮긴 것 그대로(다시 짜지 않음, [`infer::mesh::Hist::held_mesh`]). 놓은 자리의 몇 장(모델 깊이 번짐 ·
+            // 책상 가장자리)만으로 다시 맞추면 밑이 퍼지고 혹이 붙던 것. 새 완성이 이길 때 다시 짠다
             o.shape_stamp += 1;
-            if fresh {
-                o.mesh_saved = o.shape_stamp;
-            }
-            // 메시 이력: 다음 놓인 판이 앞 판 점(쥔 순간 틀)을 놓은 자리로 옮겨 견줌
-            o.mesh_hist.lock().unwrap().put = Some((r.map(|row| row.map(|x| x as f32)), t.map(|x| x as f32)));
+            // 메시: 쥔 순간 틀의 면을 놓은 자리로(기록 줄에서 쥔 동안의 판들 뒤에 차례로)
+            o.mesh_put = Some((r.map(|row| row.map(|x| x as f32)), t.map(|x| x as f32)));
         }
         o.state = "seen";
         (o.carry, o.carry0) = (None, None);
@@ -1490,6 +1512,9 @@ impl Memory {
         }
         let sup = self.sup;
         let Memory { objs, index, .. } = self;
+        // 이 장면에 검출된 물체 상자(이름 · 중심 · 크기): 검출이 닿은 자리의 물체는 사라지지 않는다(모델 깊이가 가까이서 물체를 몇 cm 밀어
+        // 놓아 검출이 옆 조각에 붙어도, 그 자리에 물체가 보였다)
+        let det: Vec<(String, V3, V3)> = objs.iter().filter(|o| seen.contains(&o.id)).map(|o| (o.name.clone(), o.pos, o.extent)).collect();
         // 칸마다 판정(칸 키, 상자 안, 빔이면 true · 닿음이면 false)
         let mut cls: Vec<(u64, bool, bool)> = Vec::new();
         for o in objs.iter_mut() {
@@ -1542,7 +1567,8 @@ impl Memory {
                 let inbox = (0..3).all(|j| (p[j] - o.pos[j]).abs() <= half[j]) && inside(u, v, ABSENT_EDGE);
                 cls.push((ck, inbox, dz > pc[2] + (0.5 * gap).min(0.15)));
             }
-            let unseen = !seen.contains(&o.id);
+            let touched = det.iter().any(|d| compat(&d.0, &o.name) && (0..3).all(|j| (d.1[j] - o.pos[j]).abs() <= 0.5 * (d.2[j] + o.extent[j]) + DET_TOUCH));
+            let unseen = !seen.contains(&o.id) && !touched;
             let free = cls.iter().filter(|c| c.1 && c.2).count();
             let n = cls.iter().filter(|c| c.1).count();
             let hit = n - free;

@@ -179,6 +179,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- Objects on the demo stay clean solids: a carried mug keeps the surface it had on the desk and moves rigidly with the gripper, a set-down mug stands on the desk, cups have no horizontal rings or bulges, and an object appears only once its first surface is built.
+- A mug seen from close up is no longer marked gone and remembered again as a second, crumpled object when model depth shifts it by a few centimetres.
 - The viewer's desk view shows the desk as one continuous surface: no dark square tiles under the objects, no blocky 2D-map cells and no floor grid around the desk.
 - Mugs keep a clean cup surface with their handle: lumps from the completion and from model-depth smear are no longer glued onto the round shape, and a mug set down keeps the surface it had in the gripper.
 - A mug set down after being carried keeps the shape it had in the gripper instead of being re-completed from the first few views of its new place.

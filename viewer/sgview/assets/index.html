@@ -560,7 +560,8 @@ const MONO_GLSL = `uniform float uMono; uniform float uObjCut; uniform float uMa
 const monoUniforms = () => ({ uMono:monoUni.on, uObjCut:monoUni.cut, uMapCeil:monoUni.ceil, uMapFloor:monoUni.floor, uZlo:monoUni.zlo, uZhi:monoUni.zhi, uNBox:monoUni.nbox, uBoxC:monoUni.boxC, uBoxH:monoUni.boxH });
 function objBoxes() {   // registered objects (merged, with points loaded — no hole while they load) still in place, not structure, at most 2.5 m wide
   const loaded = o => (o.points && (plyCache.get("p" + o.id) || {}).geom) || (o.mesh && opt("c_mesh") && (plyCache.get("m" + o.id) || {}).geom);
-  const list = view ? view.objects.filter(o => loaded(o) && o.state !== "gone" && !o.structural && Math.max(...o.extent) <= 2.5).sort((a, b) => (b.n_obs || 0) - (a.n_obs || 0)).slice(0, OBJ_BOXES) : [];
+  // an object waiting for its first surface (pending) is not drawn: its map points are cut too, so its smeared points do not stand there
+  const list = view ? view.objects.filter(o => (loaded(o) || (o.pending && opt("c_mesh"))) && o.state !== "gone" && !o.structural && Math.max(...o.extent) <= 2.5).sort((a, b) => (b.n_obs || 0) - (a.n_obs || 0)).slice(0, OBJ_BOXES) : [];
   // 아래쪽은 물체 밑면 + OBJ_CUT_LIFT 부터: 물체가 놓인 책상 · 바닥 점은 잘라 내지 않음(자르면 물체마다 밑에 검은 네모 구멍)
   list.forEach((o, i) => { const lo = o.pos[2] - o.extent[2] / 2 + OBJ_CUT_LIFT, hi = o.pos[2] + o.extent[2] / 2 + 0.03;
     monoUni.boxC.value[i].set(o.pos[0], o.pos[1], (lo + hi) / 2, 0); monoUni.boxH.value[i].set(o.extent[0] / 2 + 0.03, o.extent[1] / 2 + 0.03, Math.max(hi - lo, 0) / 2, 0); });
@@ -600,6 +601,7 @@ function updatePointScale() { pointUniforms.scale.value = (lodOn ? rtSize().y : 
 function opt(id) { const e = $(id); return e.type === "checkbox" ? e.checked : (e.tagName === "SELECT" ? e.value : parseFloat(e.value)); }
 
 function objVisible(o) {
+  if (o.pending && opt("c_mesh")) return false;   // surfaces on: an object appears once its first surface is built
   if (!opt("c_struct") && o.structural) return false;
   if (!opt("c_gone") && o.state === "gone") return false;
   if (!opt("c_ceil") && /ceiling/i.test(o.name || "")) return false;
@@ -2320,7 +2322,7 @@ function applyView(v) {
   photoView();
   if (selected != null && !objs.has(selected)) selected = null;
   // geometry-relevant signature only: n_obs / last_seen / score change every keyframe and must not rebuild anything
-  let sObj = ""; for (const o of view.objects) sObj += o.id + "|" + o.state + "|" + o.pos[0] + "," + o.pos[1] + "," + o.pos[2] + "|" + o.extent[0] + "," + o.extent[1] + "," + o.extent[2] + "|" + (o.points ? o.points.stamp : "") + "|" + (o.shape ? o.shape.stamp : "") + "|" + (o.mesh ? o.mesh.stamp : "") + "|" + (o.rgbd ? 1 : 0) + "|" + (o.room ?? "") + ";";
+  let sObj = ""; for (const o of view.objects) sObj += o.id + "|" + o.state + "|" + o.pos[0] + "," + o.pos[1] + "," + o.pos[2] + "|" + o.extent[0] + "," + o.extent[1] + "," + o.extent[2] + "|" + (o.points ? o.points.stamp : "") + "|" + (o.shape ? o.shape.stamp : "") + "|" + (o.mesh ? o.mesh.stamp : "") + "|" + (o.pending ? 1 : 0) + "|" + (o.rgbd ? 1 : 0) + "|" + (o.room ?? "") + ";";
   if (view.scene_points) sObj += "scene|" + (view.scene_points.octree ? "o" + view.scene_points.octree.run + ":" + view.scene_points.octree.ver : (view.scene_points.chunks ?? view.scene_points.stamp)) + "|" + view.scene_points.run + "|" + (view.scene_points.surface ? view.scene_points.surface.regions.map(r => r[3] * 1000 + (r[4] || 0)).reduce((a, b) => a + b, 0) : "");
   // graph: edges compared as text; the trajectory (grows every keyframe in a live run) only by its length, redrawn at most once a second
   const sGraph = JSON.stringify(view.graph.edges || []), sRooms = JSON.stringify(view.rooms), sGrid = JSON.stringify(view.grid);

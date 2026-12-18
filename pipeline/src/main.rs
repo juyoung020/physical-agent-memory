@@ -3204,6 +3204,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
             })
         };
         let o = &mut mem.objs[i];
+        let placed = if mesh_src.is_some() { o.mesh_put.take() } else { None };
         let base = format!("objects/O{}", o.id);
         if let Some((sp, obs, desk, moved)) = mesh_src {
             let id = o.id;
@@ -3215,12 +3216,22 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
                 // 앞 판의 면 종류를 이어 가며 짬(쥔 물체는 쥔 순간 모습으로 짜서 지금 집게 자세로 옮김)
                 let mut m = {
                     let mut h = hist.lock().unwrap();
-                    infer::mesh::build_next(sp.as_deref(), &obs, desk, moved.is_some(), &mut h).map(|b| {
+                    // 쥔 물체는 강체: 쥐기 전 마지막 면을 다시 짜지 않고 집게를 따라 옮기기만
+                    // 막 놓은 물체는 쥔 순간 면을 놓은 자리로 옮긴 것
+                    let kept = match (moved, placed) {
+                        (Some(_), _) => h.held_mesh(),
+                        (None, Some(p)) => {
+                            h.put = Some(p);
+                            h.held_mesh()
+                        }
+                        _ => None,
+                    };
+                    kept.or_else(|| infer::mesh::build_next(sp.as_deref(), &obs, desk, moved.is_some(), &mut h).map(|b| {
                         let kind = ["", "상자", "회전체", "칸 채움"][b.kind as usize];
                         let churn = b.churn_mm.map_or(String::new(), |c| format!(" · 앞 판과 {c:.1} mm"));
-                        common::info!("메시 #{id} 판 {}: {kind}{churn} · 종류 바뀜 {}", h.n, h.flips);
+                        common::info!("메시 #{id} 판 {}: {kind}{churn} · 종류 바뀜 {} · 증거 상자 {:.2} 회전체 {:.2} 열린 속 {:.2} 무게 {:.0}", h.n, h.flips, h.vote[0], h.vote[1], h.vote[2], h.vote[3]);
                         b.mesh
-                    })
+                    }))
                 };
                 if let (Some(m), Some((r, t))) = (m.as_mut(), moved) {
                     for v in m.v.iter_mut() {
@@ -3300,6 +3311,10 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
             e["shape"] = json!({"path": format!("{base}_shape.ply"), "stamp": o.shape_saved, "n": s.pts.len().div_ceil(SHAPE_PLY_STEP), "fit_mm": (s.fit_mm as f64 * 10.0).round() / 10.0, "ms": (s.ms as f64 * 10.0).round() / 10.0});
         }
         // 메시: 완성 점 + 믿을 만한 관측 점으로 짠 닫힌 면(관측 색, 못 본 쪽은 옅은 색). 뷰어 기본 그림 · 계획기 물체 모양
+        // 면을 짜는 동안(모양 완성이 켜져 있음) 아직 첫 면이 없는 물체: 뷰어는 첫 면이 나올 때까지 그리지 않는다(구겨진 조각 · 점 대신)
+        if shape::on() && o.carry.is_none() && o.state != "gone" && o.mesh_hist.lock().unwrap().last.is_none() {
+            e["pending"] = json!(true);
+        }
         if o.mesh_ver > 0 {
             e["mesh"] = json!({"path": format!("{base}_mesh.ply"), "stamp": o.mesh_ver, "filled": o.shape.as_ref().is_some_and(|s| s.filled)});
         }
