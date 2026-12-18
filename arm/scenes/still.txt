@@ -1,0 +1,9 @@
+# 가만히 선 카메라: 쉬는 자세에서 책상 점 (0.50, 0.08) 을 약 0.5 m 에서 내려다보는 자세로 다가온 뒤 60 장(6 초) 머묾. 물체는 moved_carry.txt 와 같은 넷(손 없음)
+assets ../../data/sim/gso
+q -0.0092 -1.790 1.674 1.140 0.0015 -0.164
+path still 0.50 0.08
+mesh Room_Essentials_Mug_White_Yellow        0.52  0.18 -1.2
+mesh Cole_Hardware_Mug_Classic_Blue          0.56 -0.08  0.4
+mesh Great_Dinos_Triceratops_Toy             0.38  0.24  2.0
+mesh 3M_Vinyl_Tape_Green_1_x_36_yd           0.66  0.00  0.0
+hold 60

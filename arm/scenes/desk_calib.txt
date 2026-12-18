@@ -1,0 +1,14 @@
+# 보정 시험: desk.txt 와 같은 물체 · 훑기, 진짜 팔이 MJCF 와 관절 영점(들기 -2.1° · 팔꿈치 -0.3° · 손목 굽힘 -4.8° · 돌림 +7.5°, 옛 팔 묶음 조정 값)과
+# 카메라 장착(rx 1° · ry -1° · rz 0.5°)만큼 다름. scan 이 이 훑기 사진으로 보정을 풀어 쓴다(docs/calibration.md)
+assets ../../data/sim/gso
+mesh Cole_Hardware_Mug_Classic_Blue          0.26 -0.22  0.4
+mesh Room_Essentials_Mug_White_Yellow        0.44  0.20 -1.2
+mesh Threshold_Bead_Cereal_Bowl_White        0.38 -0.02  0.0
+mesh Vans_Cereal_Honey_Nut_Crunch_11_oz_box  0.50 -0.28  0.6
+mesh Great_Dinos_Triceratops_Toy             0.25  0.12  2.0
+mesh Razer_Abyssus_Ambidextrous_Gaming_Mouse 0.30  0.30 -0.3
+mesh 3M_Vinyl_Tape_Green_1_x_36_yd           0.24 -0.05  0.0
+mesh Wishbone_Pencil_Case                    0.36 -0.32  1.2
+mesh Crayola_Crayons_Washable_24_crayons     0.50  0.05 -0.5
+mesh BABY_CAR                                0.42 -0.15  2.6
+arm_error -2.1 -0.3 -4.8 7.5 1.0 -1.0 0.5

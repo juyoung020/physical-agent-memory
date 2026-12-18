@@ -13,26 +13,28 @@ observations merge, and how deletion works. Short answer:
 
 ## Current state in numbers
 
-### Regression gate baseline (`arm/gate.sh`, all four scenes, both depths)
+### Regression gate baseline (`arm/gate.sh`, six scenes, both depths)
 
 Yardstick: map completeness and F against the true surface the sweep saw within 0.1–1.2 m, keeping only surfaces that pass the point map's facing rule (`slam::stream::facing`).
+The scan photos look like the C270 and the joint values carry up to ± 15 ms of timing error (docs/sim.md, One-command scan); `still` holds the camera still and `desk_calib` is an arm whose joint zeros and camera mount differ from the MJCF, calibrated from its own sweep (docs/calibration.md).
+On `desk`, without the C270 look and the timing error the rows are the earlier ones (gt 9/10 · 12 mm · F 0.998, model 10/10 · 12 mm · F 0.980); the timing error alone takes gt completeness to 0.95, the C270 look alone takes model F to 0.94 and points off the desk area from 1 % to 5 %.
 
 | scene | depth | found | extra | xy err mm | height err mm | names ok | map acc. median mm | map completeness 2 cm | map F 2 cm | map points |
 |---|---|---|---|---|---|---|---|---|---|---|
-| desk | gt | 9/10 | 0 | 12 | 7 | 9/9 | 2.0 | 0.996 | 0.998 | 787,077 |
-| desk | model | 10/10 | 0 | 12 | 13 | 8/10 | 2.1 | 0.991 | 0.980 | 897,014 |
-| ring | gt | 8/10 | 3 | 22 | 25 | 4/8 | 2.0 | 0.998 | 0.999 | 656,297 |
-| ring | model | 7/10 | 5 | 31 | 16 | 4/7 | 2.2 | 0.917 | 0.904 | 771,941 |
-| mix1 | gt | 8/8 | 0 | 18 | 5 | 7/8 | 2.0 | 0.999 | 1.000 | 470,345 |
-| mix1 | model | 8/8 | 0 | 24 | 16 | 6/8 | 2.1 | 0.995 | 0.992 | 485,932 |
-| mix2 | gt | 7/7 | 1 | 29 | 11 | 4/7 | 2.0 | 0.998 | 0.999 | 716,189 |
-| mix2 | model | 7/7 | 3 | 33 | 15 | 4/7 | 2.2 | 0.994 | 0.990 | 827,204 |
+| desk | gt | 10/10 | 0 | 9 | 7 | 9/10 | 2.1 | 0.948 | 0.973 | 722,397 |
+| desk | model | 10/10 | 0 | 13 | 15 | 8/10 | 2.2 | 0.975 | 0.943 | 931,856 |
+| ring | gt | 7/10 | 3 | 33 | 7 | 3/7 | 2.1 | 0.962 | 0.981 | 658,060 |
+| ring | model | 6/10 | 6 | 30 | 10 | 3/6 | 2.2 | 0.844 | 0.872 | 666,400 |
+| mix1 | gt | 8/8 | 0 | 15 | 5 | 6/8 | 2.0 | 0.999 | 1.000 | 479,898 |
+| mix1 | model | 7/8 | 2 | 12 | 8 | 6/7 | 2.1 | 0.986 | 0.982 | 498,927 |
+| mix2 | gt | 7/7 | 1 | 21 | 10 | 4/7 | 2.0 | 0.998 | 0.999 | 715,053 |
+| mix2 | model | 7/7 | 1 | 24 | 15 | 4/7 | 2.2 | 0.993 | 0.989 | 793,582 |
+| still | gt | 4/4 | 0 | 13 | 7 | 2/4 | 1.9 | 1.000 | 0.999 | 163,040 |
+| still | model | 3/4 | 1 | 18 | 10 | 2/3 | 2.1 | 0.966 | 0.965 | 156,757 |
+| desk_calib | gt | 10/10 | 4 | 12 | 5 | 8/10 | 5.2 | 0.733 | 0.844 | 665,289 |
+| desk_calib | model | 9/10 | 3 | 22 | 16 | 6/9 | 2.2 | 0.726 | 0.834 | 636,076 |
 
-Missed objects:
-
-- desk gt: cereal box, triceratops, tape. desk model: the same three, plus the white-and-yellow mug.
-- ring gt: toaster, backpack, bowl (the bowl is out of reach and never in view). ring model: the same, plus the pan and the teapot.
-- mix2 gt: toaster, basket, shoe, flower pot, pencil case and mug. The one match is the cereal box, named "bulletin board" with a −141 mm height error.
+Missed objects: ring gt: toaster, backpack, bowl (out of reach); ring model: the same plus the pan. mix1 model: the pan. still model: the tape. desk_calib model: the crayons.
 
 "names ok" counts the found objects whose name fits the truth (`accept()` in `arm/gate.sh`, which also takes the nearest words in `vocab/indoor.txt`).
 The names vary from run to run. Two desk-gt runs gave the mouse as "mouse" and as "charger", and the crayons as "envelope" and as "paper towel".

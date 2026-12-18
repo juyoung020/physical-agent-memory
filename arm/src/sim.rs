@@ -434,10 +434,16 @@ pub fn path(robot: &Robot, scene: &Scene) -> Vec<[f64; 6]> {
     let p = match scene.path.as_str() {
         "ring" => ring(robot, scene, 6),
         "around" => crate::around::path(robot, scene, 6),
-        "still" => match scene.look {
-            Some(l) => crate::around::safe_path(robot, scene, &[("front", [l[0], l[1], kin::DESK_Z])], &STILL_VIEW, 1).last().copied().into_iter().collect(),
-            None => vec![scene.q0],
-        },
+        // 가만히 선 카메라: 실물처럼 쉬는 자세에서 그 자세로 다가온 뒤(한 장씩) 마지막 자세에서 hold 장
+        "still" => {
+            let mut ap = match scene.look {
+                Some(l) => crate::around::safe_path(robot, scene, &[("front", [l[0], l[1], kin::DESK_Z])], &STILL_VIEW, 1),
+                None => vec![scene.q0],
+            };
+            let last = ap.pop().unwrap_or(scene.q0);
+            ap.extend(std::iter::repeat_n(last, scene.hold));
+            return ap;
+        }
         _ => sweep(robot, scene, 8),
     };
     p.into_iter().flat_map(|q| std::iter::repeat_n(q, scene.hold)).collect()

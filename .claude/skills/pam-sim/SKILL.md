@@ -19,7 +19,7 @@ Watch a scene in the viewer: `pam-arm view arm/scenes/<scene>.txt [--pick <id>]`
 
 Each object: `name`, `center_mm`, `size_mm` (long / short / height), `long_axis_deg`, `dist_from_base_mm`, `graspable_width`. `gripper_max_open_mm` is measured from the jaw meshes.
 
-Scenes: `desk`, `ring`, `mix1`, `mix2` (objects in front of the arm), `pick`, and `center` (arm in the middle, objects all around; its `around` sweep also looks behind the arm).
+Scenes: `desk`, `ring`, `mix1`, `mix2` (objects in front of the arm), `pick`, `center` (arm in the middle, objects all around; its `around` sweep also looks behind the arm), `still` (a still camera) and `desk_calib` (an uncalibrated arm). Scan photos look like the real C270 (shadows, blur, exposure drift, noise, MJPEG).
 
 To get a memory for a scene: `pam-arm scan arm/scenes/<scene>.txt --name <n> --exit` (about 2.5 min; writes `data/memory/<n>_model` and `<n>_gt` and prints depth, map and object scores). Without `--exit` the two viewers stay up on 8092 (model depth) and 8093 (true depth).
 
@@ -78,4 +78,4 @@ Details: `docs/sim.md`, `docs/agent-cli.md`.
 
 ## Real arm
 
-Moving the real arm needs the user's confirmation every time; see `CLAUDE.md` (팔 · 카메라 · GPU).
+Moving the real arm needs the user's confirmation every time; see `CLAUDE.md` (팔 · 카메라 · GPU). Real inputs read the wrist camera calibration `arm/calib/so101.json` (`pam-arm calib`, docs/calibration.md).

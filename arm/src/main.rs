@@ -14,6 +14,8 @@
 mod act;
 mod around;
 mod bench;
+mod calib;
+mod camera;
 mod check;
 mod da3;
 mod depth;
@@ -50,7 +52,6 @@ struct Args {
     depth: String,
     out: String,
     every: usize,
-    lag: f64,
 }
 
 fn usage() -> ! {
@@ -63,10 +64,11 @@ fn usage() -> ! {
          pam-arm depth-bench <폴더>... [--depth <공급자>] [--every N] [--note 글]
          pam-arm sim-export <장면> <폴더>
          pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--then <장면 B> [--then-part a:b]] [--pass <메쉬> [--pass-part a:b] [--pass-line x0,y0:x1,y1 [--pass-yaw rad]]] [--hold n] [--exit]
+         pam-arm calib <기록 폴더 | 장면.txt>... | --live <서보:7755> <카메라:7756> [--secs 180] [--out <json>]
          pam-arm quality <장면> <기억 폴더> [--floor-z m] [--robot <MJCF>] [--depth-eval <json>]
          pam-arm view <장면> [--pick <id> [--pick-at mm]] [--depth <공급자>] [--port 8092] [--out <기억 폴더>] [--robot <MJCF>]
 \n         pam-arm (--replay <기록>... | --live <서보 주소:7755> <카메라 주소:7756> | --sim <장면> [--pick <id> [--pick-at mm]] [--sim-save <폴더>]) [--robot <MJCF>] [--calib <json>]\n\
-         \x20       [--depth none|gt|da3file:<파일>|<모델>:<onnx>[#맞춤][+mvs]] [--out -|<파일>] [--every N] [--lag 초]   (--sim 깊이 기본 = 모델 깊이)"
+         \x20       [--depth none|gt|da3file:<파일>|<모델>:<onnx>[#맞춤][+mvs]] [--out -|<파일>] [--every N]   (--sim 깊이 기본 = 모델 깊이)"
     );
     std::process::exit(2)
 }
@@ -80,11 +82,10 @@ fn args() -> Args {
         pick: None,
         pick_at: 0.0,
         robot: home("~/skillarm/models/so101/so101_task_robot.xml"),
-        calib: std::env::var("PAM_CALIB").ok().map(PathBuf::from),
+        calib: None,
         depth: "none".into(),
         out: "-".into(),
         every: 1,
-        lag: kin::CAM_LAG_S,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -109,7 +110,6 @@ fn args() -> Args {
             "--depth" => a.depth = next(&mut i),
             "--out" => a.out = next(&mut i),
             "--every" => a.every = next(&mut i).parse::<usize>().unwrap_or_else(|_| usage()).max(1),
-            "--lag" => a.lag = next(&mut i).parse::<f64>().unwrap_or_else(|_| usage()),
             _ => usage(),
         }
         i += 1;
@@ -151,6 +151,12 @@ fn stream_joints(robot: &kin::Robot, q: &[f64; 6]) -> Vec<f32> {
 fn frame(robot: &kin::Robot, grip: Option<&grip::Grip>, hold: &mut held::RealTracker, dp: &mut depth::Provider, seq: u64, t: f64, jpg: &[u8], name: &str, q: &[f64; 6]) -> Result<OutFrame, String> {
     let img = image::load_from_memory(jpg).map_err(|e| format!("{name}: {e}"))?.to_rgb8();
     let (w, h) = (img.width() as usize, img.height() as usize);
+    // 보정한 내부 파라미터는 그 가로세로비의 사진에만 맞는다(잘라 낸 화면이면 주점 · 화각이 다름)
+    if let Some(k) = &robot.cam_k {
+        if w * k.h != h * k.w {
+            return Err(format!("{name}: 사진 {w}×{h} 은 보정({}×{})과 가로세로비가 달라 쓰지 않음(카메라 서버를 --width {} --height {} 로)", k.w, k.h, k.w, k.h));
+        }
+    }
     let cam = robot.camera(q);
     let intr = robot.intrinsics(w, h);
     let rgb = img.into_raw();
@@ -242,6 +248,11 @@ fn main() {
         view::run(&o).unwrap_or_else(|e| fail(&e));
         return;
     }
+    // pam-arm calib <기록 | 장면>... | --live <서보> <카메라>: 손목 카메라 보정(calib.rs)
+    if v.first().map(String::as_str) == Some("calib") {
+        calib::run(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|e| fail(&e));
+        return;
+    }
     // pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--robot <MJCF>] [--exit]
     if v.first().map(String::as_str) == Some("scan") {
         let o = scan::parse(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|| usage());
@@ -282,8 +293,14 @@ fn main() {
         gpu::warm_up();
     }
     let mut robot = kin::load(&a.robot).unwrap_or_else(|e| fail(&e));
-    if let Some(c) = &a.calib {
-        robot.apply_calib(c).unwrap_or_else(|e| fail(&e));
+    // 실물 사진(실시간 · 기록)은 보정 파일로 자세 · 내부 파라미터 · 지연을 맞춘다. 시뮬은 MJCF 가 곧 정답 팔이라 그대로
+    if a.sim.is_none() {
+        let c = a.calib.clone().unwrap_or_else(calib::default_path);
+        if !c.is_file() {
+            fail(&format!("보정 파일 없음: {}\nnext: {}", c.display(), calib::NEXT));
+        }
+        robot.apply_calib(&c).unwrap_or_else(|e| fail(&e));
+        eprintln!("보정: {}", c.display());
     }
     let mut dp = depth::Provider::open(&a.depth).unwrap_or_else(|e| fail(&e));
     let grip = grip::Grip::open(&robot, &a.robot);
@@ -464,7 +481,7 @@ fn main() {
     } else if !a.replay.is_empty() {
         let mut hold = held::RealTracker::new(drive::pad_gaps(&a.robot).unwrap_or_else(|e| fail(&e)));
         for r in &a.replay {
-            let items = source::load(r, a.lag).unwrap_or_else(|e| fail(&e));
+            let items = source::load(r, robot.cam_lag_s).unwrap_or_else(|e| fail(&e));
             eprintln!("{}: {} 장", r.display(), items.len());
             for it in items {
                 seq += 1;
@@ -512,7 +529,7 @@ fn main() {
         });
         loop {
             let got = live.frame.lock().unwrap().clone();
-            let Some((t, jpg, n)) = got else {
+            let Some((t, jpg, n, pos)) = got else {
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 continue;
             };
@@ -525,8 +542,8 @@ fn main() {
             if (seq - 1) % a.every as u64 != 0 {
                 continue;
             }
-            // 사진은 관절 상태보다 lag 만큼 늦다
-            let Some(ticks) = live.state_at(t - a.lag) else { continue };
+            // 관절값: 카메라 서버가 사진 찍은 시각에 맞춰 준 값(pos_at_frame). 없으면 받은 시각 − 보정 지연(cam_lag_s)의 상태 보간
+            let Some(ticks) = pos.or_else(|| live.state_at(t - robot.cam_lag_s)) else { continue };
             if ticks.len() < 6 {
                 continue;
             }

@@ -90,8 +90,23 @@ pub fn parse(v: &[String], robot: PathBuf) -> Option<Opt> {
 
 /// 1. 그리기 + 두 스트림 + 깊이 평가. 장면 수와 훑기 단계마다 물체 자리를 가리지 않고 본 장 수(`--then` 판정용, `phases.json`)
 fn render(o: &Opt, dir: &Path) -> Result<(usize, serde_json::Value), String> {
-    let robot = kin::load(&o.robot)?;
+    let nominal = kin::load(&o.robot)?;
     let mut first = sim::load_scene(&o.scene)?;
+    // 장면의 arm_error: 진짜 팔(그리는 팔)이 MJCF 와 다름 → 실물 절차처럼 이 훑기의 사진으로 보정을 풀어 그 값을 믿는 팔로 쓴다
+    let (truth, robot) = match crate::calib::arm_error(&o.scene) {
+        Some(err) => {
+            let grip0 = grip::Grip::open(&nominal, &o.robot);
+            let shots = crate::calib::scene_shots(&nominal, grip0.as_ref(), &o.robot, &o.scene, &err)?;
+            let (p, info) = crate::calib::solve(&nominal, &shots);
+            let j = crate::calib::to_json(&nominal, &p, 0.0, info);
+            eprintln!("보정(이 훑기 사진으로): {}", j["solve"]);
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            std::fs::write(dir.join("calib.json"), serde_json::to_string_pretty(&j).unwrap()).map_err(|e| e.to_string())?;
+            (crate::calib::apply(&nominal, &err).0, crate::calib::apply(&nominal, &p))
+        }
+        None => (nominal.clone(), (nominal.clone(), nominal.intrinsics(640, 480))),
+    };
+    let (robot, intr) = robot;
     if let Some(h) = o.hold {
         first.hold = h.max(1);
     }
@@ -110,7 +125,6 @@ fn render(o: &Opt, dir: &Path) -> Result<(usize, serde_json::Value), String> {
     let mut wg = Writer::new(&p("gt.mmf"), None, 4, true)?;
     let mut wm = Writer::new(&p("model.mmf"), None, 4, true)?;
     let mut ev = eval::DepthEval::default();
-    let intr = robot.intrinsics(640, 480);
     let t0 = Instant::now();
     let mut k = 0usize;
     let mut phases = vec![];
@@ -152,11 +166,18 @@ fn render(o: &Opt, dir: &Path) -> Result<(usize, serde_json::Value), String> {
         let scene = cur.as_ref().unwrap_or(scene);
         let shot = match scripted.as_ref().filter(|_| pi == 0 && cur.is_none()) {
             Some(rs) => {
-                rd.submit_objs(&robot, rs, q, &script_poses(&first, i));
+                rd.submit_objs(&truth, rs, q, &script_poses(&first, i));
                 rd.finish()
             }
-            None => rd.render(&robot, scene, q),
+            None => rd.render(&truth, scene, q),
         };
+        let mut shot = shot;
+        crate::camera::c270(&mut shot.rgb, 640, 480, &shot.depth_mm, &truth.camera(q), &truth.intrinsics(640, 480), k);
+        // 사진 시각과 관절 시각의 남은 어긋남(서버가 사진 시각에 맞춰 준 관절값의 흔들림): 장면마다 ±JITTER_S 고른 값만큼 다음 자세 쪽으로
+        let qn = path.get(i + 1).unwrap_or(q);
+        let a = jitter(k) / 0.1;
+        let qb: [f64; 6] = std::array::from_fn(|j| q[j] + a * (qn[j] - q[j]));
+        let q = &qb;
         let cam = robot.camera(q);
         let mut pred = dp.depth(&shot.rgb, 640, 480, &format!("scan/{k}"), &cam, &intr)?.ok_or("깊이 모델이 깊이를 내지 않음(--depth)")?;
         ev.frame(&pred, &shot.depth_mm, 640, 480, &cam, &intr);
@@ -424,4 +445,16 @@ fn final_scene(scene: &Path, s: &sim::Scene, out: PathBuf) -> Result<PathBuf, St
     }
     std::fs::write(&out, txt).map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+/// 사진 · 관절 시각 어긋남 상한(s): 카메라 서버가 드라이버 캡처 시각에 맞춰 관절값을 보간해 주므로 남는 것은 노출 길이(자동 노출 ≤ 33 ms)의 반쯤
+const JITTER_S: f64 = 0.015;
+
+/// 장면 k 의 시각 어긋남(−JITTER_S..JITTER_S, 장면 번호로 정해짐)
+fn jitter(k: usize) -> f64 {
+    let mut x = (k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 31;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 29;
+    JITTER_S * (2.0 * (x >> 11) as f64 / (1u64 << 53) as f64 - 1.0)
 }

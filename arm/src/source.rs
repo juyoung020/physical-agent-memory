@@ -132,8 +132,9 @@ impl StateReader {
     }
 }
 
-/// 카메라 서버 7756: `frame\n` → JSON 머리(`bytes`) + JPEG
-pub fn grab_frame(addr: &str) -> std::io::Result<Vec<u8>> {
+/// 카메라 서버 7756(skillarm `servo/camera.cpp`): `frame\n` → JSON 머리 한 줄 + `bytes` 바이트(기본 640 × 480 MJPEG 그대로).
+/// 머리의 `pos_at_frame`(서보 틱 6 개)은 서버가 사진 찍은 시각(드라이버 캡처 시각)에 맞춰 서보 상태 고리에서 보간한 관절값이다. → (JPEG, 그 관절값)
+pub fn grab_frame(addr: &str) -> std::io::Result<(Vec<u8>, Option<Vec<f64>>)> {
     let mut c = TcpStream::connect(addr)?;
     c.set_read_timeout(Some(Duration::from_secs(2)))?;
     c.set_nodelay(true)?;
@@ -145,14 +146,16 @@ pub fn grab_frame(addr: &str) -> std::io::Result<Vec<u8>> {
     let n = h["bytes"].as_u64().ok_or_else(|| std::io::Error::other("no bytes"))? as usize;
     let mut b = vec![0u8; n];
     r.read_exact(&mut b)?;
-    Ok(b)
+    let pos = h["pos_at_frame"].as_array().filter(|a| a.len() >= 6).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect());
+    Ok((b, pos))
 }
 
 /// 실시간 입력 상태: 관절값 고리(시각, 틱) + 가장 새 사진(시각, jpg, 번호)
 #[derive(Default)]
 pub struct Live {
     pub states: Mutex<std::collections::VecDeque<(f64, Vec<f64>)>>,
-    pub frame: Mutex<Option<(f64, Arc<Vec<u8>>, u64)>>,
+    /// 가장 새 사진: (받은 시각, JPEG, 번호, 찍은 시각의 관절 틱(서버가 주면))
+    pub frame: Mutex<Option<(f64, Arc<Vec<u8>>, u64, Option<Vec<f64>>)>>,
     pub frame_fps: Mutex<f64>,
     pub state_ok: std::sync::atomic::AtomicBool,
 }
@@ -219,10 +222,10 @@ pub fn start_live(servo: String, camera: String) -> Arc<Live> {
             loop {
                 let t0 = now();
                 match grab_frame(&camera) {
-                    Ok(b) => {
+                    Ok((b, pos)) => {
                         n += 1;
                         let t = now();
-                        *l.frame.lock().unwrap() = Some((t, Arc::new(b), n));
+                        *l.frame.lock().unwrap() = Some((t, Arc::new(b), n, pos));
                         win.push_back(t);
                         while win.len() > 30 {
                             win.pop_front();

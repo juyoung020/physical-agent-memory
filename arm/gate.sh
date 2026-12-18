@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 지도 · 물체 회귀 관문: 장면마다 pam-arm scan(정답 깊이 + 모델 깊이) → check · quality 결과를 표 한 장으로.
-# 쓰는 법(저장소 뿌리에서):  arm/gate.sh [장면 ...]   (기본 desk ring mix1 mix2)
+# 쓰는 법(저장소 뿌리에서):  arm/gate.sh [장면 ...]   (기본 desk ring mix1 mix2 still desk_calib)
 #   BIN=<pam-arm · ondevice 가 있는 폴더>(기본 target/release) · PORTS=<모델,정답 뷰어 포트>(기본 18492,18493: 실시간 8092 · 8093 과 겹치지 않게)
 #   KEEP=1 이면 스트림(data/sim/gate_<장면>/*.mmf, 장면당 0.4–1 GB)을 남긴다. 기본은 잰 뒤 지운다.
 # 결과: data/gate/<시각>.tsv(한 줄 = 장면 · 깊이) 와 화면 표.
@@ -9,7 +9,7 @@
 set -u
 BIN=${BIN:-target/release}
 PORTS=${PORTS:-18492,18493}
-SCENES=${*:-desk ring mix1 mix2}
+SCENES=${*:-desk ring mix1 mix2 still desk_calib}
 BASE=${BASE:-arm/gate_baseline.tsv}
 bad=0
 mkdir -p data/gate

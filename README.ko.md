@@ -53,6 +53,7 @@ target/release/pam-arm plan pick arm/scenes/desk.txt 4 --shots data/shots
 target/release/pam-arm drive arm/scenes/pick.txt --run prog.json --view 8592
 
 # 실물 팔, 읽기만: 관절값(7755) · 손목 사진(7756) → 기억 · 뷰어
+# (손목 카메라 보정 arm/calib/so101.json 을 읽음. 푸는 법: pam-arm calib, docs/calibration.md)
 target/release/pam-arm --live <팔>:7755 <팔>:7756 --depth "da3:models/depth/da3_large.safetensors#scale" \
   | target/release/ondevice --stream - --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out data/memory/desk --serve 8092
 ```

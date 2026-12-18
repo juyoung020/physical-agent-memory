@@ -12,8 +12,11 @@ q <6 joints, rad>              start pose (sweep seed; default = the rest pose 0
 mesh <folder> x y yaw [scale]  object: bottom on the desk, centred at x y (m), turned about z (rad)
 desk x0 x1 y0 y1               desk rectangle (m, default -0.6 1.1 -1.0 1.0)
 path grid | ring | around      sweep (default grid)
-path still x y                 one pose looking down at the desk point x y from about 0.5 m (a still camera)
-hold <n>                       stay n frames at every pose of the path
+path still x y                 the arm moves from the start pose (one frame per path step) to one pose looking down at the
+                               desk point x y from about 0.5 m and stays there `hold` frames (a still camera)
+hold <n>                       stay n frames at every pose of the path (`still`: at its last pose)
+arm_error <6 deg values + 1>   the drawn arm differs from the MJCF: joint zeros lift elbow wrist-flex wrist-roll and camera
+                               mount rx ry rz (degrees); `scan` solves the calibration from the sweep first (docs/calibration.md)
 move <frame> <folder> x y yaw  from that frame on, the object stands at x y yaw (no hand)
 hand <frame> x y z             a waypoint of a person's hand (forearm and palm built in code, `sim::hand_mesh`): the palm tip
                                moves straight between waypoints and is off screen before the first and after the last
@@ -30,6 +33,8 @@ Frames count from 0 in the first sweep; the stream time of frame k is k × 0.1 s
 | `arm/scenes/ring.txt` | 10 objects around the arm, including large ones: a 4-slice toaster (29 × 32 × 19 cm), a 32 cm cast-iron pan, a 25 cm flower pot, a teapot, a shoe and a backpack | `ring` |
 | `arm/scenes/pick.txt` | 5 objects placed for picking (crayon box, cereal box, triceratops, blue mug, tape) | `grid` |
 | `arm/scenes/center.txt` | The arm in the middle of a 2.2 × 2.0 m desk, 12 objects all around it, 30° apart, 0.22–0.31 m from the base | `around` |
+| `arm/scenes/still.txt` | 4 objects (two mugs, triceratops, tape), the `moved_*` layout without a hand | `still`: the arm comes from the rest pose and looks at the desk from about 0.5 m for 60 frames |
+| `arm/scenes/desk_calib.txt` | `desk.txt` | `grid`, with `arm_error` (joint zeros −2.1 / −0.3 / −4.8 / +7.5°, camera mount 1 / −1 / 0.5°) |
 
 The objects are Google Scanned Objects (CC BY 4.0) in `data/sim/gso/<name>/` (`meshes/model.obj` and `materials/textures/texture.png`).
 Download one with:
@@ -141,7 +146,7 @@ The desk plane z = −0.015 is known from FK, so each pixel's ray gives the dist
 
 The arm's camera poses are exact (FK), and DA3 takes camera poses as input, so each depth uses several photos at once (`arm/src/da3.rs`):
 
-1. Every wrist photo is recorded on the GPU (a ring of 48 photos), also frames that need no depth.
+1. Every wrist photo is recorded on the GPU (a ring of 48 photos), also frames that need no depth. A photo from the same pose as the last one (within 2 mm and 0.5°) replaces it, so a still camera keeps the views it came from (otherwise the ring fills with one view and DA3 sees a single photo).
 2. For the current photo, earlier photos are picked going back in time, each at least 2 cm or 6° from the last one picked, up to 8 photos in all.
 3. DA3 runs on these photos with their poses and returns the current photo's depth. Its scale is arbitrary; `#scale` fits it to the desk plane as above. When that fit finds no dense ratio window (little desk in view, far away, so DA3's ratios spread), a fallback fit takes the more confident half of the pixels (leaving out the void and sky), the lowest ratio window of ±6 % holding 8 % of them, and then a per-distance correction: in 6 bins of plane depth the lowest dense ratio, joined into a piecewise-linear factor between 1 and 1.15.
 4. Clean-up after the fit:
@@ -227,7 +232,7 @@ Objects median per scene: `desk` 5 mm, `ring` 11 mm, `mix1` 8 mm, `mix2` 7 mm.
 pam-arm scan arm/scenes/ring.txt [--name ring] [--depth <provider>] [--ports 8092,8093] [--vox 0.002] [--exit]
 ```
 
-1. Renders the scene's sweep. Each frame goes into two streams, `data/sim/<name>/gt.mmf` (true depth) and `model.mmf` (model depth). Model depth is compared with the true depth per frame (`depth_eval.json`), and every 10th photo is saved as `f_*.jpg`.
+1. Renders the scene's sweep and makes each photo look like the real C270 (`arm/src/camera.rs`): shadows of the objects on the desk (renderer light direction), focus blur (two 3 × 3 box passes, σ ≈ 1.2 px: the C270 is fixed-focus and sees objects at 0.1–0.3 m), auto exposure and white balance drifting from frame to frame (brightness ± 8 %, red and blue ± 4 %), sensor noise (σ = 3 of 255) and MJPEG at quality 85. The joint values sent with a photo are those of a time up to ± 15 ms off (the camera server pairs each frame with the joint state at its capture time; what is left is about half the exposure). All of it is fixed by the frame number, so a scan gives the same numbers every time. Each frame goes into two streams, `data/sim/<name>/gt.mmf` (true depth) and `model.mmf` (model depth). Model depth is compared with the true depth per frame (`depth_eval.json`), and every 10th photo is saved as `f_*.jpg`.
 2. Starts two `ondevice` processes with the options below and a 2 mm point-map cell (`--vox`, metres): the model-depth map on the first port (default 8092) and the true-depth map on the second (8093), building `data/memory/<name>_model` and `<name>_gt`.
 3. When both have read their stream, runs `check` and `quality` on each memory and prints a side-by-side table.
 4. Keeps both viewers running until Ctrl-C. With `--exit` both end after the measurement.

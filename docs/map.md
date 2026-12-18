@@ -54,7 +54,7 @@
 
 책상 점은 FK 평면 위라 두께 0 이다. 그림: `results/map5_*_before.png` · `results/map5_*_after.png`(같은 시점).
 
-### 보정(`PAM_CALIB`, 기본 꺼짐)
+### 보정 풀이 비교(지금 보정은 `arm/calib/so101.json`, docs/calibration.md)
 
 `calib_1124/solution.json`(K · 왜곡 · 관절 오프셋 · 카메라 Δ)을 데모 455 장에서 평면 발자국으로 견줌:
 
@@ -144,7 +144,7 @@ K=2 실시간은 미리 계산한 K=8 보다 책상이 덜 맞아(책상 ±5 mm 
 
 카메라 + 관절 풀이는 축척 · 여러 시점 일치를 함께 고치지만(카메라 위치 −4 · +12 · +10 mm, 회전 1.7°, 들기 +2.9° · 팔꿈치 −5.2° ·
 손목 돌림 +6.9°), 같은 자세에서 집게 윤곽이 사진보다 약 25 px 옆으로 가 실제 고정대 자리와 다르다
-(`results/calib_overlay_mjcf.png` · `results/calib_overlay_selfcal.png`). 기본값은 MJCF 그대로이고 `PAM_CALIB` 로 고른다.
+(`results/calib_overlay_mjcf.png` · `results/calib_overlay_selfcal.png`). 지금 실물 입력은 `arm/calib/so101.json`(아래 관절별 영점 풀이)을 기본으로 읽는다.
 
 
 ## 책상이 안 보이는 장면 · 실시간 DA3
@@ -167,7 +167,7 @@ K=2 실시간은 미리 계산한 K=8 보다 책상이 덜 맞아(책상 ±5 mm 
   책상면 거리)를 최소화해 들기 · 팔꿈치 · 손목 굽힘 · 돌림 영점, 초점 · 주점, 책상 높이를 함께 푼다. 결과 들기 −2.1° · 팔꿈치 −0.3° ·
   손목 굽힘 −4.8° · 돌림 +7.5°, 초점 742 px · 주점 (305, 225), 책상 z −0.0153(표준편차 0.2° · 0.7 px · 1 mm). 초점은 집게 윤곽 맞춤
   (skillarm `config/wrist_camera.json`, 739 px)과 맞고, 팬만 돌린 쌍의 665 px 와는 다르다(그 측정은 MJCF 영점을 가정).
-  이 PC 는 `data/serve.env` 의 `PAM_CALIB` 로 넣는다.
+  이 값이 `arm/calib/so101.json` 이다(`pam-arm --live` · `--replay` 가 기본으로 읽음, docs/calibration.md).
 - **본 적 없는 사진과 견주기:** 정지 구간 절반으로 지도를 쌓고(`PAM_REBUILD_HALF=odd PAM_REBUILD_DA3MV=8 pam mapeval rebuild <out> <녹화>`)
   나머지 절반 정지 장면을 `pam mapeval overlay` 로 그려 눈으로 비교했다(13 장). 보정 없음: 지우개가 크게 · 아래로 밀리고 테이프가 두세 겹,
   사진에 없는 마스코트가 나타난다. 들기 −13° · 돌림 +6°: 지우개 · 테이프 · 키보드 장면은 사진과 거의 맞고 잔상이 사라지지만, 배터리 장면은

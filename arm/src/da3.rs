@@ -20,6 +20,9 @@ const SLOTS: usize = 48;
 /// 고른 장 사이 최소 이동(m) · 회전(rad)
 const GAP: f64 = 0.02;
 const ROT: f64 = 6.0 * std::f64::consts::PI / 180.0;
+/// 같은 자세로 보는 이동(m) · 회전(rad): 링 칸을 덮어씀(엔코더 한두 틱 흔들림 포함)
+const SAME: f64 = 0.002;
+const SAME_ROT: f64 = 0.5 * std::f64::consts::PI / 180.0;
 /// 불연속 문턱(처리 크기 3×3 최대/최소 비 − 1)
 const EDGE: f32 = 0.03;
 /// 믿음 로짓(DA3 믿음 = 1 + exp(c))이 그 장 책상 화소의 중앙값보다 CONF + CONF_Z × (책상 중앙 깊이보다 먼 m) 넘게 낮으면 지운다
@@ -52,11 +55,16 @@ fn cv(cam: &kin::Pose) -> M4 {
 }
 
 fn moved(a: &kin::Pose, b: &kin::Pose) -> bool {
+    differs(a, b, GAP, ROT)
+}
+
+/// 두 자세가 이동 gap(m) 또는 회전 rot(rad) 이상 다름
+fn differs(a: &kin::Pose, b: &kin::Pose, gap: f64, rot: f64) -> bool {
     let d = ((a.p[0] - b.p[0]).powi(2) + (a.p[1] - b.p[1]).powi(2) + (a.p[2] - b.p[2]).powi(2)).sqrt();
     // 회전 차: tr(Aᵀ B) = 1 + 2 cos θ
     let tr: f64 = (0..3).map(|i| (0..3).map(|k| a.r[k][i] * b.r[k][i]).sum::<f64>()).sum();
     let th = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
-    d >= GAP || th >= ROT
+    d >= gap || th >= rot
 }
 
 /// 화소마다 책상 평면까지의 광축 깊이(m, 안 닿으면 0). chain.cu plane 과 같은 식
@@ -294,8 +302,13 @@ impl Da3Net {
         self.m.size()
     }
 
-    /// 사진 하나를 링에 기록(깊이를 묻지 않는 사진도)
+    /// 사진 하나를 링에 기록(깊이를 묻지 않는 사진도). 마지막 장과 같은 자세(2 mm · 0.5° 안)면 그 칸을 덮어쓴다:
+    /// 가만히 선 카메라가 링을 같은 시점으로 채워 지난 시점이 밀려나면 DA3 가 한 장만 보게 되고 물체 깊이가 무너진다
     pub fn observe(&mut self, rgb: &[u8], cam: &kin::Pose) -> Result<(), String> {
+        if let Some(last) = self.hist.back_mut().filter(|l| !differs(&l.cam, cam, SAME, SAME_ROT)) {
+            last.cam = cam.clone();
+            return self.m.put(last.slot, rgb);
+        }
         let s = self.next;
         self.next = (self.next + 1) % SLOTS;
         if self.hist.len() >= SLOTS {

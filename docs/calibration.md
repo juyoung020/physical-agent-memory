@@ -1,0 +1,62 @@
+# Wrist camera calibration
+
+The camera pose of every wrist photo is FK of the joint values times the wrist camera in the MJCF. A real arm differs from the MJCF: joint zero offsets of a few degrees, the 3D-printed camera mount, the C270's focal length and principal point, and the time between the photo and the joint values. `arm/calib/so101.json` holds these values and `pam-arm` reads it for every real input (`--live`, `--replay`); `--calib <json>` reads another file. `--live` and `--replay` do not start without a calibration file. The simulator uses the MJCF as it is (it is the true arm there).
+
+## What an uncalibrated arm costs
+
+Measured in simulation on `desk.txt` (true objects unchanged, only the pose or intrinsics the pipeline believes are off):
+
+| Error | Objects, horizontal | Map F-score 2 cm (model depth) | True-depth map, median distance to the true surface |
+|---|---|---|---|
+| none | 12 mm | 98 % | 2 mm |
+| joint zeros −2.1 / −0.3 / −4.8 / +7.5° (lift, elbow, wrist flex, wrist roll) | 34 mm | 78 % | 37 mm |
+| 1° on each joint | 28 mm | 91 % | 19 mm |
+| focal length 10 % off | 13 mm | 96 % | 6 mm |
+| camera mount pitched 2° | 9 mm | 95 % | 11 mm |
+
+Model depth is fitted to the desk plane of the believed pose in every frame, so the desk itself stays flat and pose errors show up as displaced objects; the true-depth map shows the geometric error directly.
+
+## The file
+
+```json
+{
+  "joint_offset_rad": [0, lift, elbow, wrist_flex, wrist_roll, 0],
+  "cam_pos": [x, y, z], "cam_xyaxes": [6 values],
+  "K": [[fx, 0, cx], [0, fy, cy], [0, 0, 1]], "size": [640, 480],
+  "cam_lag_s": 0.23
+}
+```
+
+- `joint_offset_rad` is added to the joint values before FK.
+- `cam_pos` / `cam_xyaxes` replace the MJCF wrist camera (gripper body frame); left out, the MJCF camera is used.
+- `K` is in OpenCV pixels for `size`. A photo whose aspect ratio differs from `size` is refused (a 16:9 mode crops the sensor, so the principal point and field of view differ); the camera server's default is 640 × 480 MJPEG (skillarm `servo/camera.cpp`).
+- `cam_lag_s`: the joint values of a photo are taken from the camera server's `pos_at_frame` (the servo state interpolated at the driver's capture time of that frame, on the Pi). Only when a server does not send it, the state at receive time − `cam_lag_s` is used; recordings use it too.
+
+## Solving it (`pam-arm calib`)
+
+```
+pam-arm calib --live <servo:7755> <camera:7756> [--secs 180] [--out arm/calib/so101.json]
+pam-arm calib <recording>... [--out arm/calib/so101.json]
+```
+
+1. Move the arm (by hand or teleoperation) to 20 or more poses over the textured desk: different heights, distances and directions, wrist turned both ways; hold each pose for about a second. `--live` only reads (`{"cmd":"state"}` and `frame`); it keeps a photo when the joints did not move since the previous photo (2 ticks) and the camera is more than 2 cm or 5° from the last kept pose, and writes them to `data/calib/rec_<time>/` (`steps.jsonl` + `f_<n>.jpg`).
+2. The solver projects desk pixels of one photo (160 × 120 grey, every third pixel) through the desk plane (z = −0.015 m) into up to three neighbouring photos (camera 3–15 cm apart, view directions within 35°) and maximises the agreement of the desk texture, by coordinate descent over eight values: four joint zeros (lift, elbow, wrist flex, wrist roll; the shoulder pan zero turns the whole desk and cannot be seen), focal scale and three camera mount rotations (a small principal point shift makes almost the same photos as a mount rotation, so the principal point stays). The score is the sum over all sample pairs of a brightness agreement (each pair's brightness and contrast matched by median and median absolute deviation, differences cut at 2), so objects off the plane, which never agree, cannot pull the solution, and a value that pushes samples out of the overlap cannot win by raising the mean. Gripper pixels are left out.
+3. With 30 Hz demo episodes (`meta.json`) among the recordings, it also scores the moving frames at lags 0–0.4 s and keeps the best as `cam_lag_s`.
+4. It writes the file and prints the solved values and the score before and after.
+
+Check: replay a recording with the new file and compare objects against the photos in the viewer.
+
+## Simulation check
+
+A scene line `arm_error <lift> <elbow> <wrist flex> <wrist roll> <cam rx> <ry> <rz>` (degrees) makes the drawn arm differ from the MJCF. `pam-arm calib <scene.txt>` solves it from the scene's sweep; `pam-arm scan` of such a scene solves it from its own sweep first and streams with the solved values (`<stream folder>/calib.json`), as the real procedure would. `arm/scenes/desk_calib.txt` (the old arm's joint zeros plus a 1° camera mount error) is a gate row.
+
+Where the believed and the true camera put the desk points under the photo centre and corners (`pam-arm calib <scene>` prints it):
+
+| Scene | Before | After |
+|---|---|---|
+| `desk_calib.txt` | median 63.6 mm, p90 321.6 mm | median 7.6 mm, p90 25.3 mm |
+| `desk.txt` (no error) | 0 | median 4.7 mm, p90 21.2 mm |
+
+Wrist flex and the camera mount pitch both tilt the camera and trade against each other (solved −0.1° and 4.6° for −4.8° and 1.0°); the camera poses, not the split, are what the map uses. On an arm without error the solver still moves the lift by 1.4°, which is the floor of this method (objects off the desk plane).
+
+`arm/calib/so101.json` holds the joint zeros, focal length and principal point solved on 2026-11-25 from four recordings of the arm by bundle adjustment of still-frame feature tracks (docs/map.md), with which held-out photos lined up with the map; `cam_lag_s` is the receive-time lag measured then.

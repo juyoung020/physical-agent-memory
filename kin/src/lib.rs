@@ -15,8 +15,6 @@ pub const DESK_Z: f64 = -0.015;
 /// 뒤로 넘겨 뻗는 자세 씨앗(어깨 들기 · 팔꿈치 · 손목 굽힘, rad): 어깨 회전 0 에서 집게 기준점이 책상 위 3 cm,
 /// 받침 뒤 약 0.20 · 0.26 · 0.30 · 0.32 m(바깥으로 약 10 · 30 · 45 · 60° 기울어 아래를 향함)
 pub const OVER_ARMS: [[f64; 3]; 4] = [[-1.37, -1.56, -1.63], [-1.63, -1.24, -1.34], [-1.59, -1.56, -0.75], [-1.68, -1.61, -0.38]];
-/// 손목 카메라는 관절 상태보다 약 0.23 s 늦다(카메라 사진 시각 − 0.23 s 의 관절값으로 자세를 구함)
-pub const CAM_LAG_S: f64 = 0.23;
 
 pub const JOINTS: [&str; 6] = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"];
 
@@ -190,6 +188,8 @@ pub struct Robot {
     pub cam_delta: Option<(V3, M3)>,
     /// 보정한 내부 파라미터(있으면 fovy 대신)
     pub cam_k: Option<CamK>,
+    /// 사진이 관절값보다 늦는 시간(s, 보정 파일 `cam_lag_s`): 카메라 서버가 사진 시각의 관절값을 함께 주지 않을 때 사진 시각 − 이만큼의 관절값을 쓴다
+    pub cam_lag_s: f64,
 }
 
 /// 보정한 손목 카메라 내부 파라미터(OpenCV 화소 규칙: 첫 화소 중심 = 0, 너비 `w` 기준) + 왜곡 k1 k2 p1 p2 k3
@@ -199,7 +199,9 @@ pub struct CamK {
     pub fy: f64,
     pub cx: f64,
     pub cy: f64,
+    /// 보정한 사진 크기(이 가로세로비와 다른 사진은 이 K 로 쓸 수 없다)
     pub w: usize,
+    pub h: usize,
     pub dist: [f64; 5],
 }
 
@@ -284,7 +286,7 @@ pub fn load(path: &Path) -> Result<Robot, String> {
         }
     }
     walk(wb, None, &mut bodies, &mut cam, &mut tcp, &mut limits);
-    Ok(Robot { bodies, cam: cam.ok_or("no wrist camera")?, tcp: tcp.ok_or("no gripperframe site")?, limits, joint_offset: [0.0; 6], cam_delta: None, cam_k: None })
+    Ok(Robot { bodies, cam: cam.ok_or("no wrist camera")?, tcp: tcp.ok_or("no gripperframe site")?, limits, joint_offset: [0.0; 6], cam_delta: None, cam_k: None, cam_lag_s: 0.0 })
 }
 
 /// 세계 틀 자세(위치, 회전)
@@ -299,7 +301,7 @@ impl Robot {
     /// 보정 파일을 읽어 넣음. 두 형식:
     /// - ChArUco 풀이(`calib_1124/solution.json`): "K" 3×3(640×480, OpenCV 화소), "dist" [k1 k2 p1 p2 (k3)], "joint_offsets_rad" [5],
     ///   "cam_rotvec_delta" [3] · "cam_pos_delta_m" [3](집게 몸체 틀: R = exp(δ)·R_cam, p = p_cam + δp)
-    /// - 직접 값: "joint_offset_rad" [6], "cam_pos" [3], "cam_xyaxes" [6]
+    /// - 직접 값: "joint_offset_rad" [6], "cam_pos" [3], "cam_xyaxes" [6], "K" 3×3 + "size" [w, h](OpenCV 화소), "cam_lag_s"(`pam-arm calib` 이 쓰는 형식)
     pub fn apply_calib(&mut self, path: &Path) -> Result<(), String> {
         let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let j: serde_json::Value = serde_json::from_str(&t).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -341,7 +343,11 @@ impl Robot {
         if let Some(k) = arr("K").filter(|k| k.len() == 9) {
             let d = arr("dist").unwrap_or_default();
             let g = |i: usize| d.get(i).copied().unwrap_or(0.0);
-            self.cam_k = Some(CamK { fx: k[0], fy: k[4], cx: k[2], cy: k[5], w: 640, dist: [g(0), g(1), g(2), g(3), g(4)] });
+            let sz = arr("size").filter(|v| v.len() == 2).unwrap_or(vec![640.0, 480.0]);
+            self.cam_k = Some(CamK { fx: k[0], fy: k[4], cx: k[2], cy: k[5], w: sz[0] as usize, h: sz[1] as usize, dist: [g(0), g(1), g(2), g(3), g(4)] });
+        }
+        if let Some(l) = j.get("cam_lag_s").and_then(|v| v.as_f64()) {
+            self.cam_lag_s = l;
         }
         Ok(())
     }
@@ -1088,7 +1094,7 @@ mod dist_tests {
     use super::*;
     #[test]
     fn distorted_round_trip() {
-        let k = CamK { fx: 746.2, fy: 747.9, cx: 313.4, cy: 297.8, w: 640, dist: [0.1457, -0.1972, 0.0263, -0.0128, 0.0] };
+        let k = CamK { fx: 746.2, fy: 747.9, cx: 313.4, cy: 297.8, w: 640, h: 480, dist: [0.1457, -0.1972, 0.0263, -0.0128, 0.0] };
         let i = Intr::from_k(&k, 512, 384);
         let cam = Pose { p: [0.0; 3], r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
         for (u, v) in [(5.0, 5.0), (256.0, 192.0), (500.0, 380.0), (100.0, 300.0)] {
