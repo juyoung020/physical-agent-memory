@@ -15,8 +15,6 @@ Everything can run against a simulated desk first; the same stream format comes 
 
 One unbroken run in the viewer (sweep sped up about 5×): the memory starts empty, the wrist camera sweeps the desk and the map grows from model depth, each object appears with its name, completed mesh and scene-graph links; then the arm lifts the white mug by its handle, pours its water — 600 small spheres stepped together with the arm physics — into the blue mug and puts the mug down beside it. An agent wrote the pour from `pam-arm drive` data alone, without images ([`arm/drive/pour_water.json`](arm/drive/pour_water.json): 600 of 600 particles poured, none spilled).
 
-![Viewer (8092): in simulation the arm picks the cup in front by its handle and puts it down behind its base; the agent wrote the joint values from `pam-arm drive` data alone (no images), and the memory maps the desk and carries the held cup, its body and handle side joined into one object, to its new place](docs/results/cup_behind.gif)
-
 ## Features
 
 - **Pose from kinematics.** The base is fixed, so the camera pose is FK(joint angles) × the calibrated wrist camera (`kin/`, from the skillarm MJCF).
