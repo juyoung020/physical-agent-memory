@@ -566,17 +566,19 @@ impl<'m> Sess<'m> {
         for b in 0..8 {
             for k in 0..12 {
                 for th in [95.0f64, 115.0] {
-                    combos.push((b as f64 * 45.0, k as f64 * 30.0, th));
+                    for lh in [0.045, 0.06] {
+                        combos.push((b as f64 * 45.0, k as f64 * 30.0, th, lh));
+                    }
                 }
             }
         }
         let mut out: Vec<(f64, String, [f64; 5], [f64; 5])> = combos
             .par_iter()
-            .filter_map(|&(b, k, th)| {
+            .filter_map(|&(b, k, th, lh)| {
                 let d = [b.to_radians().cos(), b.to_radians().sin(), 0.0];
                 let rt = kin::axis_angle([0.0, 0.0, 1.0], k.to_radians());
-                // 입술: 받는 그릇 입구 안쪽(부을 방향 반대쪽 절반) 45 mm 위(나르는 그릇이 받는 그릇에 닿지 않게)
-                let lip = [top[0] - d[0] * 0.5 * r_dst, top[1] - d[1] * 0.5 * r_dst, top[2] + 0.045];
+                // 입술: 받는 그릇 입구 안쪽(부을 방향 반대쪽 절반) 45 · 60 mm 위(나르는 그릇이 받는 그릇에 닿지 않게; 60 은 기억의 높이 오차 1–2 cm 를 덮는다)
+                let lip = [top[0] - d[0] * 0.5 * r_dst, top[1] - d[1] * 0.5 * r_dst, top[2] + lh];
                 let bcc = [lip[0] - d[0] * r_src, lip[1] - d[1] * r_src, lip[2] - h_src];
                 let pc = kin::add(kin::mv(&rt, kin::sub(grip.p, bc)), bcc);
                 let rc = kin::mm(&rt, &grip.r);
@@ -600,7 +602,7 @@ impl<'m> Sess<'m> {
                     return None;
                 }
                 let travel: f64 = (0..5).map(|j| (qp[j] - qc[j]).abs()).sum();
-                Some((ac + ap + 1000.0 * (ec + ep) + 5.0 * travel + 20.0 * tf, format!("pour toward {b:.0}°, turned {k:.0}°, tilt {th:.0}°"), qc, qp))
+                Some((ac + ap + 1000.0 * (ec + ep) + 5.0 * travel + 20.0 * tf, format!("pour toward {b:.0}°, turned {k:.0}°, tilt {th:.0}°, lip {:.0} mm above", lh * 1000.0), qc, qp))
             })
             .collect();
         out.sort_by(|a, b| a.0.total_cmp(&b.0));

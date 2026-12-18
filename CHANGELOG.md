@@ -121,6 +121,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- `draft` also tries a pour lip 60 mm above the receiving opening, so a memory vessel drawn 1–2 cm too tall still pours without hitting it.
 - `draft` pours only from carry and pour poses whose joints hold the full vessel below 80 % of their torque, and moves the full vessel at half speed.
 - Servo overload counts the static load of the pose (links, held object and its water) for the arm joints instead of the position servo's momentary force while moving.
 - `plan pick` closes the gripper fully and holds the object at 70 % of the servo torque, like `drive`.
