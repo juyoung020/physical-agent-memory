@@ -1257,8 +1257,13 @@ fn fit_prim(hp: &[([f32; 3], bool)], zb: f32, h: f32, op: &Opts, memo: Option<&m
             let d = f.dxy(x as f32 * h, y as f32 * h, f.zt);
             (d > -h && d < op.cav_m.max(2.0 * h)).then(|| tops.get(&(x, y)).map(|&t| ([x as f32 * h, y as f32 * h], t))).flatten()
         });
-        if n >= 6 && low as f32 >= op.cav_frac * n as f32 && rim_round(rim, c, f.zt - 0.5 * dmin) >= op.rim_fit {
-            let zf = pct(&mut zs, 0.5);
+        // 관측 점이 속이 빈 것을 보여 줌: 안쪽 관측 점(벽에서 cav_m 안쪽)의 가운데 높이가 윗면보다 충분히 낮음. 완성이 속을 채워
+        // 칸 꼭대기가 높아도(모델 깊이 머그: 안쪽 점은 36 mm 까지 내려가는데 테두리 95 mm, 메시는 25 mm 차 붓기 대상에서 빠짐) 열린 속
+        let mut zi: Vec<f32> = hp.iter().filter(|q| q.1 && f.dxy(q.0[0], q.0[1], f.zt) >= op.cav_m.max(2.0 * h)).map(|q| q.0[2]).collect();
+        let hollow = zi.len() >= 8 && pct(&mut zi, 0.5) < f.zt - dmin;
+        let lows = n >= 6 && low as f32 >= op.cav_frac * n as f32;
+        if (lows || hollow) && rim_round(rim, c, f.zt - 0.5 * dmin) >= op.rim_fit {
+            let zf = if lows { pct(&mut zs, 0.5) } else { pct(&mut zi, 0.5) };
             let zf = if zf < zb + 1.5 * h { zb - 2.0 * h } else { zf };
             let mut ds: Vec<f32> = hp.iter().filter(|q| q.0[2] > f.zt - 3.0 * h).map(|q| f.dxy(q.0[0], q.0[1], q.0[2])).filter(|&d| d > 0.0).collect();
             let w = if ds.len() < 8 { op.wall } else { pct(&mut ds, 0.9) };

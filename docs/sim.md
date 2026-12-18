@@ -302,6 +302,19 @@ pam-arm scan arm/scenes/gaps.txt --restart-at 250 --exit    # ondevice stops at 
 - `<memory>/session.json`: frames fed, stream seconds, seconds it took.
 - `pam-arm scan` runs two `ondevice` (exact and model depth) on the same GPU; the real arm runs one.
 
+### Real-use checks (2026-12-19)
+
+Before = master f184609, after = this branch; model depth unless noted.
+
+| check | command | before | after |
+|---|---|---|---|
+| restart keeps the memory | `scan gaps.txt --restart-at 250` | 13 objects → 10 after a restart, files of unseen objects deleted, `events.jsonl` 31 → 16 lines | 14 objects and 18 chunks taken over, 15/15 found at the end, events continue (28 + 16 lines), 3 objects still `unconfirmed` |
+| long session (12.1 min of stream, one `ondevice`) | `gaps.txt` fed 16 times | 1189 s to process, memory 1459 → 3316 MB and rising, 624 chunks, 222 MB map, carving 884 s, 13 → 11 objects | 725 s (real time), memory 1559 → 1604 MB after the first loop, 24 chunks, 96 MB map, carving 76 s, 15 objects throughout |
+| flat objects lying still | `clutter.txt`, long session | coin-sized tape marked gone after 15 s and its id given to the big tape; gone 34 times in the long session | no gone or relink event in six memories; the coin tape keeps its id |
+| touching identical objects | `clutter.txt` | two touching blue mugs = one 235 × 131 mm object | three blue mugs found separately |
+| fragments shown as gone | events `new` in state `gone` | 1–2 per scan | 0 |
+| search hits (`/api/search`, 5 queries) | `gaps.txt` | 8 / 15 | 9 / 15 |
+
 ## Viewer in one command
 
 ```

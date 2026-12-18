@@ -244,6 +244,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Objects on a desk that was pushed a few cm no longer stretch over the old and new place.
 - Fragments are no longer shown as gone objects for a moment when they first appear.
 - Completed shapes no longer rise above the observed top (a roll of tape completed as a cup).
+- A memory mug whose measured points reach down into it keeps an open top even when the shape completion filled it.
 - `pam-arm check` scores names for scenes outside the repository.
 - `pam-arm drive` slows keys that are too fast to the speed limits and fails a run that misses its last key or holds a joint at its torque limit for over a second, instead of reporting it OK.
 - A failed live move in `pam-arm drive` (`move`, `moveto`, `grip`, `wait`, `traj`) leaves the session as it was instead of keeping knocked-over objects.
