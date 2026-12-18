@@ -179,6 +179,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- The viewer's desk view shows the desk as one continuous surface: no dark square tiles under the objects, no blocky 2D-map cells and no floor grid around the desk.
 - Mugs keep a clean cup surface with their handle: lumps from the completion and from model-depth smear are no longer glued onto the round shape, and a mug set down keeps the surface it had in the gripper.
 - A mug set down after being carried keeps the shape it had in the gripper instead of being re-completed from the first few views of its new place.
 - A thing the memory holds as several objects (a mug body and its handle side) is carried whole when the gripper picks it up, so the put-down mug stays one object with its name, its surface keeps its shape while it rides in the jaws, and its old place is left empty.

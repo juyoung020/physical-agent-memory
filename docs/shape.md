@@ -97,7 +97,7 @@ Kernel check: with TF32 off in the PyTorch reference, the CUDA output matches it
 | `objects/O<id>_mesh.ply` | the closed surface built from completion + well-seen points |
 | merge rules | the shape volume (1 cm columns): `merge(shape)`, attach by footprint, `merge(halo)`, apart |
 | `pam-arm objects`, `plan pick` | object centre, axis, width and top from the mesh; arm path checked against those boxes |
-| point map (`scene_points`) | measured points only; the viewer hides map points inside an object's box while its surface is drawn |
+| point map (`scene_points`) | measured points only; the viewer hides map points inside an object's box (from 1.5 cm above its bottom) while its surface is drawn, so the desk under the object stays |
 
 ## Surfaces
 

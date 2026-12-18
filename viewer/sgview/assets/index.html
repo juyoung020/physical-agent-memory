@@ -264,7 +264,10 @@ const DESK = QS.has("desk") ? QS.get("desk") !== "0" : ARM_RUN, SC = DESK ? 0.12
 const ARM_REACH = 0.45;   // 책상 보기 화면 맞춤: 팔 받침 ± 0.45 m(작업 공간), 지도 전체가 아님
 if (DESK) { const z = document.getElementById("n_objz"), h = document.getElementById("n_h"); z.value = 0.3; h.min = 0.03; h.value = 0.12;
   // 손목 카메라는 팔이 돌 때마다 방향이 크게 바뀐다: 따라가기 대신 책상 전체를 맞춘 3D 보기로 시작
-  document.getElementById("c_chase").checked = false; document.getElementById("b_fit").textContent = "3D"; }
+  document.getElementById("c_chase").checked = false; document.getElementById("b_fit").textContent = "3D";
+  // 책상 면은 3D 점 지도로 그린다: 방 크기 2D 점유 격자(5 cm 칸, 빈 칸 남색 · 막힌 칸 회청색)는 책상 크기에서 네모 칸으로만 보여
+  // 처음엔 꺼 둠(Show 의 2D map 으로 켬). 바닥 격자선도 책상 밖 빈 곳에 네모 칸으로 보여 그리지 않음
+  document.getElementById("c_map").checked = false; }
 // Quality: "high" = device pixel ratio up to 2 and a 3 M point budget for the octree point map; "low" = pixel ratio 1 and 0.8 M points.
 // Every GPU starts at high (?quality=low or the button picks low; the choice is remembered). EDL depth shading stays on in both (one light full-screen pass).
 // The GPU is read from a throwaway context first: weak GPUs get a canvas without multisampling (the scene is drawn into the EDL target,
@@ -545,9 +548,10 @@ const texLoader = new THREE.TextureLoader();
 const pointUniforms = { scale:{ value:600 } };
 // Background map without RGB ("배경 점군 색 없이", on by default): map points are shaded by height above the floor (dark blue low →
 // light blue high, about the ceiling — the camera's highest height + 1.2 m — on top); only the merged objects' own points keep their photo colour.
-// The merged objects are the top layer: map points inside a registered object's box (centre ± extent / 2 + 3 cm) are not drawn,
-// so only the object's own RGB points stand there (objBoxes: up to OBJ_BOXES objects with points, most seen first).
-const OBJ_BOXES = 64;
+// The merged objects are the top layer: map points inside a registered object's box (x, y: centre ± extent / 2 + 3 cm; z: from 1.5 cm
+// above the object's bottom to 3 cm over its top) are not drawn, so only the object's own RGB points stand there — the desk or floor it
+// stands on stays drawn up to the object (objBoxes: up to OBJ_BOXES objects with points, most seen first).
+const OBJ_BOXES = 64, OBJ_CUT_LIFT = 0.015;
 const monoUni = { on:{ value:1 }, cut:{ value:1 }, zlo:{ value:0 }, zhi:{ value:2.5 }, ceil:{ value:1e9 }, floor:{ value:-1e9 }, nbox:{ value:0 },
                   boxC:{ value:Array.from({ length:OBJ_BOXES }, () => new THREE.Vector4()) }, boxH:{ value:Array.from({ length:OBJ_BOXES }, () => new THREE.Vector4()) } };
 const MONO_GLSL = `uniform float uMono; uniform float uObjCut; uniform float uMapCeil; uniform float uMapFloor; uniform float uZlo; uniform float uZhi; uniform float uNBox; uniform vec4 uBoxC[${OBJ_BOXES}]; uniform vec4 uBoxH[${OBJ_BOXES}];
@@ -557,7 +561,9 @@ const monoUniforms = () => ({ uMono:monoUni.on, uObjCut:monoUni.cut, uMapCeil:mo
 function objBoxes() {   // registered objects (merged, with points loaded — no hole while they load) still in place, not structure, at most 2.5 m wide
   const loaded = o => (o.points && (plyCache.get("p" + o.id) || {}).geom) || (o.mesh && opt("c_mesh") && (plyCache.get("m" + o.id) || {}).geom);
   const list = view ? view.objects.filter(o => loaded(o) && o.state !== "gone" && !o.structural && Math.max(...o.extent) <= 2.5).sort((a, b) => (b.n_obs || 0) - (a.n_obs || 0)).slice(0, OBJ_BOXES) : [];
-  list.forEach((o, i) => { monoUni.boxC.value[i].set(o.pos[0], o.pos[1], o.pos[2], 0); monoUni.boxH.value[i].set(o.extent[0] / 2 + 0.03, o.extent[1] / 2 + 0.03, o.extent[2] / 2 + 0.03, 0); });
+  // 아래쪽은 물체 밑면 + OBJ_CUT_LIFT 부터: 물체가 놓인 책상 · 바닥 점은 잘라 내지 않음(자르면 물체마다 밑에 검은 네모 구멍)
+  list.forEach((o, i) => { const lo = o.pos[2] - o.extent[2] / 2 + OBJ_CUT_LIFT, hi = o.pos[2] + o.extent[2] / 2 + 0.03;
+    monoUni.boxC.value[i].set(o.pos[0], o.pos[1], (lo + hi) / 2, 0); monoUni.boxH.value[i].set(o.extent[0] / 2 + 0.03, o.extent[1] / 2 + 0.03, Math.max(hi - lo, 0) / 2, 0); });
   monoUni.nbox.value = list.length;
 }
 // mono: map points (shade by world height when the option is on); front: object points pulled 0.4 % toward the camera so they win
@@ -2266,7 +2272,7 @@ function applyTheme() {
   grid = darkPage ? new THREE.GridHelper(80 * SC, 160, 0x323a48, 0x232a35) : new THREE.GridHelper(80 * SC, 160, 0xb9c0cc, 0xcfd4dd);
   grid.rotation.x = Math.PI / 2; grid.position.set(at[0], at[1], -0.02);
   grid.material.transparent = true; grid.material.opacity = darkPage ? 0.6 : 0.45; grid.material.depthWrite = false; scene.add(grid);
-  grid.visible = !planMode;
+  grid.visible = !planMode && !DESK;
   scene.fog.color.setHex(darkPage ? 0x12161d : 0xe6e9ef);
   mapDark.value = darkPage ? 1 : 0;
   invalidate();
@@ -3332,7 +3338,7 @@ function frame() {
       if (camera.near !== 0.05 * SC) { camera.near = 0.05 * SC; camera.far = 500; camera.updateProjectionMatrix(); }
     }
   }
-  gMap.visible = opt("c_map") || planMode; grid.visible = !planMode; if (planMode) floorPad.visible = false;   // plan: the 2D map is the floor (white, walls black) on the light page
+  gMap.visible = opt("c_map") || planMode; grid.visible = !planMode && !DESK; if (planMode) floorPad.visible = false;   // plan: the 2D map is the floor (white, walls black) on the light page
   monoUni.on.value = opt("c_mono") ? 1 : 0; monoUni.cut.value = opt("c_mono") || (opt("c_mesh") && !opt("c_rawpts")) ? 1 : 0;   // map points inside an object give way to its points or its surface monoUni.zhi.value = camTop > -1e8 ? Math.max(2.0, camTop + 1.2) : 2.5;   // map shade: floor (z 0) → about the ceiling (highest camera + 1.2 m)
   monoUni.ceil.value = planMode ? PLAN_BAND[1] : opt("c_ceil") || !(camTop > -1e8) ? 1e9 : camTop + 1.2;   // chunked map: same ceiling cut as the octree
   monoUni.floor.value = planMode ? PLAN_BAND[0] : -1e9;
