@@ -539,15 +539,14 @@ mod models {
 }
 
 /// 보이는 이름: 분할이 이름을 붙였으면(COCO 모델) 그 이름 그대로(None), 아니면 사진 벡터로 고른 실내 낱말
-/// 사진 벡터에 넣는 물체 사진: 마스크 밖(책상 · 이웃 물체)을 회색(128)으로 지운 상자 사진. 이름이 배경 · 옆 물체를 닮지 않게
-fn masked_rgb(c: &maps::Crop) -> Vec<u8> {
-    let mut rgb = c.rgb.to_vec();
-    for (px, &m) in rgb.chunks_exact_mut(3).zip(c.mask.iter()) {
-        if m == 0 {
-            px.copy_from_slice(&[128, 128, 128]);
-        }
+/// 물체 점 꼭대기: 높이의 95 % 분위(위로 뜬 번짐 점 몇 개에 끌리지 않게). 완성 모양은 이 위 5 mm 까지만(maps::SHAPE_CAP)
+fn top_p95(p: &[([f32; 3], [u8; 3])]) -> f32 {
+    let mut z: Vec<f32> = p.iter().map(|q| q.0[2]).collect();
+    if z.is_empty() {
+        return f32::MIN;
     }
-    rgb
+    let i = (z.len().saturating_sub(1) * 95) / 100;
+    *z.select_nth_unstable_by(i, f32::total_cmp).1
 }
 
 fn shown_name(o: &maps::Obj) -> Option<(String, f32)> {
@@ -3403,7 +3402,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         // 점을 다시 쓴 물체: 점이 충분히 늘었으면 완성을 맡김(관측 점 · 본 시점 · 마지막 시점의 바닥 높이)
         if let Some(p) = &pts
             && shape::on()
-            && let top = p.iter().map(|q| q.0[2]).fold(f32::MIN, f32::max)
+            && let top = top_p95(p)
             && mem.shape_due(i, p.len(), top)
         {
             let o = &mut mem.objs[i];
@@ -3496,7 +3495,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
                 out::jpg_rgb(&dir.join(format!("{base}_rgb.jpg")), c.w, c.h, c.rgb.clone());
                 out::png_gray(&dir.join(format!("{base}_mask.png")), c.w, c.h, c.mask.clone());
                 out::png_u16(&dir.join(format!("{base}_depth.png")), c.w, c.h, c.depth.clone());
-                to_embed.push((o.id, c.w, c.h, std::sync::Arc::new(masked_rgb(c))));
+                to_embed.push((o.id, c.w, c.h, c.rgb.clone()));
                 common::prof::copy(common::prof::C::CropShare, 0);
             }
             o.crop_saved = o.crop_ver;

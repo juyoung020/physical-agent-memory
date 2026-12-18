@@ -144,9 +144,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Live frames take the joint values the camera server pairs with each frame at its capture time (`pos_at_frame`) instead of the state at receive time minus a fixed lag.
 - `path still` scenes move the arm from the rest pose to the still pose before holding it, as the real arm does.
 - Objects seen as separate masks in two or more frames are never merged, under any rule; touching identical mugs and boxes 0.5 cm apart stay separate.
+- Objects seen as separate masks in two or more frames merge only as small fragments of one another; touching identical mugs and boxes 0.5 cm apart stay separate.
 - A revisited place adds its new points to the existing point-map chunk instead of opening a new chunk, and free-space carving only looks at chunks in view, so long sessions keep real time and the map stops growing.
 - Arm streams keep no frame archive for rebuilding (poses come from the joints); `pam-arm scan` frames carry joint angles like the real arm.
-- Object names come from the object photo with the background greyed out, and a name is kept once it is confident.
+- An object name is kept once it is confident (share 0.9 over five photos) instead of changing with each new view.
 - Moved objects are relinked only by photo vector, no longer by colour histogram alone.
 - The map quality yardstick keeps only surfaces the point map's facing rule accepts, and the gate baseline is re-measured with it (all four scenes, both depths).
 - **호환 변경:** `ondevice --stream` uses every frame of an arm stream without `--every`, so the live map and objects update with every camera frame.

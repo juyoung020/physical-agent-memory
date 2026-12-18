@@ -19,9 +19,11 @@ Model depth (DA3) smears object edges and the segmenter sometimes splits one obj
 
 ## Names
 
-The object photo embedding (SigLIP 2) is compared with every name in `vocab/indoor.voc` (129 names, `vocab/indoor.txt`). A photo does not know size: a mug seen from above looks like a bucket or bowl, the front of a box like a book, envelope or poster. Each name has a usual size in `vocab/sizes.txt`: the longest side range, optionally the thinnest side range, and for flat things (`h<`) the highest height-to-width ratio. A name whose range does not fit the measured box loses `SIZE_W` (0.2) × ln(how far it is off) from its cosine. The lower end is loosened by 1.25 because model depth measures objects about 0.8 of their true size.
+The object photo embedding (SigLIP 2) is compared with every name in `vocab/indoor.voc` (131 names, `vocab/indoor.txt`). The embedding is the weighted mean of every photo taken of the object (weight = pixels). A photo does not know size: a mug seen from above looks like a bucket or bowl, the front of a box like a book, envelope or poster. Each name has a usual size in `vocab/sizes.txt`: the longest side range, optionally the thinnest side range, and for flat things (`h<`) the highest height-to-width ratio. A name whose range does not fit the measured box loses `SIZE_W` (0.2) × ln(how far it is off) from its cosine. The lower end is loosened by 1.25 because model depth measures objects about 0.8 of their true size.
 
-`vocab/indoor.txt` also holds general names (mug, cereal box, figurine, toy car, jar, vase, …) so a common object has a name that fits it.
+`vocab/indoor.txt` also holds general names (mug, cereal box, crayon box, smartphone, figurine, toy car, jar, vase, …) so a common object has a name that fits it.
+
+A name whose share reaches 0.9 over at least five photos is locked (`name_locked` in `view.json`, kept across restarts); later views no longer change it. A lower bar locked wrong names (bowl → cardboard at 0.75, cereal box → ruler at 0.69; desk names 9/9 → 4/9).
 
 `pam-arm check` judges names against `arm/scenes/names.txt` (accepted names per sim object, same sense as `arm/gate.sh`).
 

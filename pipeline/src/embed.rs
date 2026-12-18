@@ -261,9 +261,10 @@ fn look_name(names: &[String], vecs: &[f32], e: &[f32]) -> Option<(String, f32)>
     pick_name(names, &cosines(vecs, e), &[], None)
 }
 
-/// 이름 굳히기: 사진 벡터 LOCK_VIEWS 장 이상으로 몫 LOCK_P 이상인 이름이 나오면 그 이름으로 굳힌다(다시 볼 때마다 이름이 바뀌지 않게)
-pub const LOCK_P: f32 = 0.6;
-pub const LOCK_VIEWS: u32 = 3;
+/// 이름 굳히기: 사진 벡터 LOCK_VIEWS 장 이상으로 몫 LOCK_P 이상인 이름이 나오면 그 이름으로 굳힌다(다시 볼 때마다 이름이 바뀌지 않게).
+/// 몫 0.6 · 3 장에서 굳히면 틀린 이름(그릇 → cardboard 0.75, 시리얼 상자 → ruler 0.69)도 굳어 desk 이름이 9/9 → 4/9 로 떨어졌다
+pub const LOCK_P: f32 = 0.9;
+pub const LOCK_VIEWS: u32 = 5;
 /// 물체 번호 → 굳힌 이름과 몫
 static LOCKED: std::sync::Mutex<Option<std::collections::HashMap<u32, (String, f32)>>> = std::sync::Mutex::new(None);
 

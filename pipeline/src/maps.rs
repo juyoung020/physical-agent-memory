@@ -1263,7 +1263,7 @@ impl Memory {
         if o.carry.is_some() || (s.is_none() && o.shape.is_none()) {
             return false;
         }
-        // 손목 카메라는 물체를 위에서 봐 꼭대기는 늘 관측된다: 완성 점은 맡길 때 관측 꼭대기(shape_top) + SHAPE_CAP 까지만
+        // 손목 카메라는 물체를 위에서 봐 꼭대기는 늘 관측된다: 완성 점은 맡길 때 관측 꼭대기(shape_top, 높이 95 % 분위) + SHAPE_CAP 까지만
         // (납작한 고리 · 테이프가 컵처럼 위로 부풀어 완성되던 것)
         let lim = o.shape_top + SHAPE_CAP;
         let s = s.map(|s| match s.pts.iter().any(|p| p[2] > lim) {
@@ -2074,7 +2074,7 @@ const SHAPE_FIND_MIN: f32 = 0.3;
 const SHAPE_FIND_OVL: f64 = 0.6;
 /// 작은 쪽 점이 큰 쪽 완성 부피에 이 몫 이상 들면 같은 물체(한 물체를 조각으로 나눠 잡음)
 const SHAPE_IN: f32 = 0.8;
-/// 한 장면에서 따로 검출된 장면이 이만큼 있는 두 물체는 어떤 규칙으로도 합치지 않는다(맞닿은 같은 머그 둘 · 컵 속 펜 · 2 cm 옆 상자)
+/// 한 장면에서 따로 검출된 장면이 이만큼 있는 두 물체는 작은 조각 규칙으로만 합친다(맞닿은 같은 머그 둘 · 컵 속 펜 · 2 cm 옆 상자는 따로)
 const APART_N: usize = 2;
 /// 몫을 셀 때 쓰는 점 수 상한(고르게 건너뜀)
 const SHAPE_SAMPLE: usize = 256;
@@ -2142,10 +2142,15 @@ const LOOK_GAP: f64 = 0.005;
 /// 두 물체가 같은 것인가: 완성 모양으로 먼저 보고, 나머지는 칸 · 이름 · 사진 규칙([`same_thing_cells`]).
 /// - 작은 쪽 점이 큰 쪽 완성 부피에 SHAPE_IN 이상 들고 합친 상자가 책상 물체 하나(PIECE_MAX) 안이면 같은 물체(한 물체를 보는 방향마다
 ///   다른 조각으로 잡음).
-/// - 한 장면에 따로 검출된 장면이 APART_N 이상인 짝은 다른 물체(아래 어느 규칙보다 먼저).
+/// - 한 장면에 따로 검출된 장면이 APART_N 이상인 짝은 작은 조각 규칙(투표 · 나눈 칸 · 뚜껑 · 부스러기)으로만 같은 물체.
 fn same_thing(a: &Obj, b: &Obj, inter: usize, sup: f64) -> bool {
-    if a.carry.is_some() || b.carry.is_some() || !compat(&a.name, &b.name) || together_n(a, b) >= APART_N {
+    if a.carry.is_some() || b.carry.is_some() || !compat(&a.name, &b.name) {
         return false;
+    }
+    // 따로 보인 짝: 작은 조각 규칙(투표 · 나눈 칸 · 뚜껑 · 부스러기: 작은 쪽이 큰 쪽 칸 안 · 위 · 옆의 몇 칸뿐인 조각)만 본다.
+    // 분할이 한 물체를 늘 두 마스크로 나누는 신발 · 장난감 차의 작은 조각은 이것으로 붙고, 온전한 물체 둘(맞닿은 머그)은 조각 규칙에 걸리지 않는다
+    if together_n(a, b) >= APART_N {
+        return !too_big((&a.name, &a.pos, &a.extent), (&b.name, &b.pos, &b.extent), 0.0) && (outvoted(a, b) || shared_piece(a, b) || capped(a, b) || crumb(a, b));
     }
     let (big, small) = if a.support.len() >= b.support.len() { (a, b) } else { (b, a) };
     if let Some(c) = shape_cover(big, small)
