@@ -2131,6 +2131,26 @@ pub fn debug_pairs(m: &Memory) {
     }
 }
 
+/// 손잡이: 둥근 몸통(가로 두 변 비 HANDLE_ROUND 이상)에 붙은 좁고 높은 조각(가로 긴 변 HANDLE_FOOT 이하, 높이가 그 HANDLE_TALL 배 이상이고
+/// 몸통 높이의 HANDLE_SPAN 이상, 칸이 몸통의 절반 이하, 합쳐도 몸통 상자가 축마다 HANDLE_GROW 안으로만 늘어남). 분할이 머그 손잡이를 따로 잡아 기억 머그에 손잡이가 없으면 집게가 진짜 손잡이에 걸린다
+fn handle_of(a: &Obj, b: &Obj) -> bool {
+    let (s, l) = if a.support.len() <= b.support.len() { (a, b) } else { (b, a) };
+    let round = l.extent[0].min(l.extent[1]) >= HANDLE_ROUND * l.extent[0].max(l.extent[1]);
+    let foot = s.extent[0].max(s.extent[1]);
+    let tall = foot <= HANDLE_FOOT && s.extent[2] >= HANDLE_TALL * foot && s.extent[2] >= HANDLE_SPAN * l.extent[2];
+    let ok = round && tall && s.support.len() >= 3 && 2 * s.support.len() <= l.support.len()
+        && !s.off_desk() && !l.off_desk() && grows(&l.pos, &l.extent, &s.pos, &s.extent) <= HANDLE_GROW;
+    if ok {
+        common::info!("merge(handle): {}#{} 이 {}#{} 의 손잡이", s.name, s.id, l.name, l.id);
+    }
+    ok
+}
+const HANDLE_ROUND: f64 = 0.8;
+const HANDLE_FOOT: f64 = 0.045;
+const HANDLE_TALL: f64 = 1.8;
+const HANDLE_SPAN: f64 = 0.6;
+const HANDLE_GROW: f64 = 0.04;
+
 /// 두 상자 사이 틈(m): 축마다 떨어진 거리 가운데 가장 큰 것(겹치면 0)
 fn box_gap(a: &Obj, b: &Obj) -> f64 {
     (0..3).map(|k| ((a.pos[k] - b.pos[k]).abs() - 0.5 * (a.extent[k] + b.extent[k])).max(0.0)).fold(0.0, f64::max)
@@ -2149,8 +2169,10 @@ fn same_thing(a: &Obj, b: &Obj, inter: usize, sup: f64) -> bool {
     }
     // 따로 보인 짝: 작은 조각 규칙(투표 · 나눈 칸 · 뚜껑 · 부스러기: 작은 쪽이 큰 쪽 칸 안 · 위 · 옆의 몇 칸뿐인 조각)만 본다.
     // 분할이 한 물체를 늘 두 마스크로 나누는 신발 · 장난감 차의 작은 조각은 이것으로 붙고, 온전한 물체 둘(맞닿은 머그)은 조각 규칙에 걸리지 않는다
+    // 따로 보인 짝: 작은 조각 규칙(투표 · 나눈 칸 · 뚜껑 · 부스러기: 작은 쪽이 큰 쪽 칸 안 · 위 · 옆의 몇 칸뿐인 조각)만 본다.
+    // 분할이 한 물체를 늘 두 마스크로 나누는 신발 · 장난감 차의 작은 조각은 이것으로 붙고, 온전한 물체 둘(맞닿은 머그)은 조각 규칙에 걸리지 않는다
     if together_n(a, b) >= APART_N {
-        return !too_big((&a.name, &a.pos, &a.extent), (&b.name, &b.pos, &b.extent), 0.0) && (outvoted(a, b) || shared_piece(a, b) || capped(a, b) || crumb(a, b));
+        return !too_big((&a.name, &a.pos, &a.extent), (&b.name, &b.pos, &b.extent), 0.0) && (outvoted(a, b) || shared_piece(a, b) || capped(a, b) || crumb(a, b) || handle_of(a, b));
     }
     let (big, small) = if a.support.len() >= b.support.len() { (a, b) } else { (b, a) };
     if let Some(c) = shape_cover(big, small)

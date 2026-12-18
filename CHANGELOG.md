@@ -245,6 +245,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Fragments are no longer shown as gone objects for a moment when they first appear.
 - Completed shapes no longer rise above the observed top (a roll of tape completed as a cup).
 - A memory mug whose measured points reach down into it keeps an open top even when the shape completion filled it.
+- A memory mug seen with sparse wall points keeps a closed wall and a level rim, so the arm sees an open vessel it can grasp by the rim.
+- A mug handle the segmenter finds as its own mask joins the mug.
 - `pam-arm check` scores names for scenes outside the repository.
 - `pam-arm drive` slows keys that are too fast to the speed limits and fails a run that misses its last key or holds a joint at its torque limit for over a second, instead of reporting it OK.
 - A failed live move in `pam-arm drive` (`move`, `moveto`, `grip`, `wait`, `traj`) leaves the session as it was instead of keeping knocked-over objects.

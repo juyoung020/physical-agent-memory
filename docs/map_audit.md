@@ -22,19 +22,19 @@ On `desk`, without the C270 look and the timing error the rows are the earlier o
 | scene | depth | found | extra | xy err mm | height err mm | names ok | map acc. median mm | map completeness 2 cm | map F 2 cm | map points |
 |---|---|---|---|---|---|---|---|---|---|---|
 | desk | gt | 10/10 | 0 | 9 | 7 | 9/10 | 2.1 | 0.948 | 0.973 | 722,397 |
-| desk | model | 10/10 | 0 | 13 | 15 | 8/10 | 2.2 | 0.975 | 0.943 | 931,856 |
+| desk | model | 10/10 | 1 | 13 | 14 | 9/10 | 2.2 | 0.975 | 0.943 | 932,226 |
 | ring | gt | 7/10 | 3 | 33 | 7 | 3/7 | 2.1 | 0.962 | 0.981 | 658,060 |
 | ring | model | 6/10 | 6 | 30 | 10 | 3/6 | 2.2 | 0.844 | 0.872 | 666,400 |
 | mix1 | gt | 8/8 | 0 | 15 | 5 | 6/8 | 2.0 | 0.999 | 1.000 | 479,898 |
-| mix1 | model | 7/8 | 2 | 12 | 8 | 6/7 | 2.1 | 0.986 | 0.982 | 498,927 |
-| mix2 | gt | 7/7 | 1 | 21 | 10 | 4/7 | 2.0 | 0.998 | 0.999 | 715,053 |
-| mix2 | model | 7/7 | 1 | 24 | 15 | 4/7 | 2.2 | 0.993 | 0.989 | 793,582 |
+| mix1 | model | 7/8 | 4 | 11 | 8 | 6/7 | 2.1 | 0.986 | 0.983 | 501,272 |
+| mix2 | gt | 7/7 | 1 | 26 | 9 | 4/7 | 2.0 | 0.998 | 0.999 | 720,652 |
+| mix2 | model | 7/7 | 2 | 24 | 14 | 3/7 | 2.2 | 0.994 | 0.989 | 794,972 |
 | still | gt | 4/4 | 0 | 13 | 7 | 2/4 | 1.9 | 1.000 | 0.999 | 163,040 |
 | still | model | 3/4 | 1 | 18 | 10 | 2/3 | 2.1 | 0.966 | 0.965 | 156,757 |
-| desk_calib | gt | 10/10 | 4 | 12 | 5 | 8/10 | 5.2 | 0.733 | 0.844 | 665,289 |
-| desk_calib | model | 9/10 | 3 | 22 | 16 | 6/9 | 2.2 | 0.726 | 0.834 | 636,076 |
+| desk_calib | gt | 10/10 | 6 | 13 | 5 | 8/10 | 5.2 | 0.733 | 0.844 | 666,192 |
+| desk_calib | model | 10/10 | 4 | 18 | 13 | 6/10 | 2.2 | 0.726 | 0.834 | 635,688 |
 | clutter | gt | 13/18 | 0 | 16 | 7 | 11/13 | 2.2 | 0.954 | 0.976 | 875,377 |
-| clutter | model | 13/18 | 0 | 14 | 8 | 10/13 | 2.1 | 0.990 | 0.976 | 1,111,000 |
+| clutter | model | 13/18 | 0 | 15 | 8 | 10/13 | 2.1 | 0.990 | 0.976 | 1,110,972 |
 | gaps | gt | 11/15 | 1 | 10 | 6 | 9/11 | 2.2 | 0.992 | 0.996 | 1,103,741 |
 | gaps | model | 11/15 | 1 | 9 | 7 | 9/11 | 2.1 | 0.887 | 0.913 | 1,191,499 |
 
@@ -43,6 +43,8 @@ Missed objects: ring gt: toaster, backpack, bowl (out of reach); ring model: the
 "names ok" counts the found objects whose name fits the truth (`accept()` in `arm/gate.sh`, which also takes the nearest words in `vocab/indoor.txt`).
 The names vary from run to run. Two desk-gt runs gave the mouse as "mouse" and as "charger", and the crayons as "envelope" and as "paper towel".
 Allow ±1 on names.
+
+Six rows carry the cost of keeping objects seen as separate masks apart (`pipeline/src/maps.rs`, `same_thing`): desk model extra 0 → 1, mix1 model extra 2 → 4, mix2 gt xy 21 → 26 mm, mix2 model extra 1 → 2, desk_calib gt extra 4 → 6, desk_calib model extra 3 → 4 (desk_calib model also found 9/10 → 10/10, xy 22 → 18 mm). The extras are halves of one object that the segmenter splits into two masks in most frames (toy car, shoe). Merging pairs that one mask once covered whole put two touching blue mugs back into one object (clutter gt found 13/18 → 11/18), so only the small-fragment rules join a pair seen apart.
 
 ### Point map ingestion (desk, 160 frames, exact depth, replaying the `pts_grid` and `PtsWorker` filters)
 

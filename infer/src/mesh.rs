@@ -1441,6 +1441,20 @@ fn carve(g: &Grid, o: [f32; 3], h: f32, solid: &mut [bool], hp: &[([f32; 3], boo
     }
     let m = fill_holes_2d(&m, nx, ny);
     let best: Vec<usize> = (0..m.len()).filter(|&i| m[i] && inner[i]).collect();
+    // 벽 띠(발자국에서 안쪽을 뺀 둘레)는 바닥부터 테두리 높이 zr 까지 채우고, zr 한 칸 위로는 비운다: 그릇 벽은 이어져 있다
+    // (C270 사진의 모델 깊이는 벽 점이 성겨 칸 채움 벽에 구멍이 나고 테두리가 들쭉날쭉해, 팔이 열린 그릇 · 테두리 쥐기를 못 찾던 것)
+    let (zlo, zhi) = ((((zb - o[2]) / h).floor() as i32).max(0), (((zr - o[2]) / h).round() as i32).min(g.n[2] - 1));
+    for i in 0..(nx * ny) as usize {
+        let (x, y) = (i as i32 / ny, i as i32 % ny);
+        if full[i] && !inner[i] {
+            for z in zlo..=zhi {
+                solid[g.at([x, y, z])] = true;
+            }
+        }
+        for z in (zhi + 2).max(0)..g.n[2] {
+            solid[g.at([x, y, z])] = false;
+        }
+    }
     for i in best {
         let (x, y) = (i as i32 / ny, i as i32 % ny);
         for z in z0.max(0)..g.n[2] {
