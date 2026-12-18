@@ -1109,7 +1109,13 @@ impl Memory {
         {
             let (r, t) = carry_delta(&g0.pose, pose);
             o.shape = Some(s.moved(&r, &t));
+            // 메시는 쥔 동안 마지막으로 쓴 것(쥔 순간 면을 놓은 자세로 옮긴 것)이 곧 옮긴 모양의 면: 다시 짜지 않고 그대로 둔다.
+            // 놓은 자리의 몇 장(모델 깊이 번짐 · 책상 가장자리)만으로 다시 맞추면 밑이 퍼지고 혹이 붙던 것. 새 완성이 이길 때 다시 짠다
+            let fresh = o.mesh_saved == o.shape_stamp && o.mesh_ver > 0;
             o.shape_stamp += 1;
+            if fresh {
+                o.mesh_saved = o.shape_stamp;
+            }
             // 메시 이력: 다음 놓인 판이 앞 판 점(쥔 순간 틀)을 놓은 자리로 옮겨 견줌
             o.mesh_hist.lock().unwrap().put = Some((r.map(|row| row.map(|x| x as f32)), t.map(|x| x as f32)));
         }

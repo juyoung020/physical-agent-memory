@@ -4,7 +4,7 @@
 //!    밑(책상이 가까우면 책상)부터 맨 아래 점 층까지 깐다. 두 칸 부풀려 바깥에서 채워 들어가 닿지 않은 칸 = 속, 부풀린 만큼 깎는다.
 //! 2. 기본 모양 맞춤: 완성 점 + 가로로 가까운 관측 점에 세운 상자(돌림 · 면 자리)와 회전체(축 · 높이별 반지름)를 맞추고, 윗면 높이와
 //!    위가 열린 속(안쪽 칸 꼭대기가 테두리보다 낮음)을 잰다. 면에서 4 mm 안 점 몫으로 고른다: 상자가 뚜렷이 나으면 상자, 열린 속이 있고
-//!    회전체가 나으면 회전체(밖으로 삐져나온 손잡이 · 주둥이는 칸 채움 면으로 더함). 물체마다 앞 판들의 점 몫을 이어 쌓아 고르고 앞 종류를
+//!    회전체가 나으면 회전체(관측 점에서 밖으로 좁게 뻗은 손잡이 · 주둥이는 칸 채움 면으로 더함). 물체마다 앞 판들의 점 몫을 이어 쌓아 고르고 앞 종류를
 //!    문턱 띠 안에서 이어 간다([`Hist`], 판마다 뒤집히지 않게). 고른 모양은 쌍대 등고(QEF)로 날카로운 모서리 그대로 뽑는다.
 //! 3. 맞는 모양이 없으면 칸 채움 속에서 열린 속을 파내고(관측 꼭대기가 낮은 안쪽 덩어리), 1-2-1 로 두 번 흐려 0.6 등면을 surface nets 로
 //!    뽑아 Taubin 으로 다듬는다(줄지 않게).
@@ -297,12 +297,13 @@ fn build_core(shape: Option<&[[f32; 3]]>, obs: &[([f32; 3], [u8; 3])], desk: Opt
         };
         // 회전체 밖으로 크게 삐져나온 속 덩어리(손잡이 · 주둥이)는 칸 채움 면으로 더함
         let extra = match fit.prim {
-            Prim::Rev { .. } => outgrowth(&g, o, h, &solid, &fit, plo + h, op),
+            Prim::Rev { .. } => outgrowth(obs, h, &fit, plo + h, op),
             Prim::Box { .. } => None,
         };
         let (mut v, mut t) = match &extra {
-            Some((f, a, b)) => {
-                let e = |p: [f32; 3]| trilinear(&g, o, h, f, p);
+            Some((f, eo, en, a, b)) => {
+                let eg = Grid { n: *en };
+                let e = |p: [f32; 3]| trilinear(&eg, *eo, h, f, p);
                 fit.mesh(Some((&e, *a, *b)))
             }
             None => fit.mesh(None),
@@ -1421,13 +1422,43 @@ fn carve(g: &Grid, o: [f32; 3], h: f32, solid: &mut [bool], hp: &[([f32; 3], boo
     }
 }
 
-/// 회전체 밖 덩어리: 속 칸(zmin 위) 가운데 맞춘 모양에서 두 칸 넘게 밖인 칸의 6 이웃 덩어리(속 칸의 3 % · 20 칸 이상)를 속 안으로 세 칸 키우고
-/// 그 칸들만 흐린 속 값 − iso(나머지 −1)로. 돌려줌: (칸 장, 범위 lo, hi)
-fn outgrowth(g: &Grid, o: [f32; 3], h: f32, solid: &[bool], fit: &Fit, zmin: f32, op: &Opts) -> Option<(Vec<f32>, [f32; 3], [f32; 3])> {
+/// 회전체 밖 덩어리(손잡이 · 주둥이): 관측 점만으로 칸(크기 h)을 찍어 부풀려 채우고 깎은 속에서, 맞춘 모양보다 두 칸 넘게 밖인(zmin 위) 칸의
+/// 6 이웃 덩어리 가운데 손잡이 꼴(좁은 둘레 각, 반지름의 절반 넘게 뻗음)을 속 안으로 세 칸 키우고 그 칸들만 흐린 속 값 − iso(나머지 −1)로. 돌려줌: (칸 장, 칸 원점, 칸 수, 범위 lo, hi).
+/// 손잡이는 관측 점에 있고, AdaPoinTr 가 컵을 잘못 채운 혹은 관측에 없다: 관측 점만 보면 혹이 회전체에 붙지 않는다
+fn outgrowth(obs: &[([f32; 3], [u8; 3])], h: f32, fit: &Fit, zmin: f32, op: &Opts) -> Option<(Vec<f32>, [f32; 3], [i32; 3], [f32; 3], [f32; 3])> {
+    if obs.len() < 32 {
+        return None;
+    }
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for (p, _) in obs {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    let pad = op.dilate + 3;
+    let o = [0, 1, 2].map(|k| lo[k] - pad as f32 * h);
+    let n = [0, 1, 2].map(|k| ((hi[k] - lo[k]) / h).ceil() as i32 + 1 + 2 * pad);
+    if n.iter().any(|&x| x > 400) {
+        return None;
+    }
+    let g = &Grid { n };
+    let mut occ = vec![false; g.len()];
+    for (p, _) in obs {
+        occ[g.at([0, 1, 2].map(|k| ((p[k] - o[k]) / h).round() as i32))] = true;
+    }
+    let mut solid = inside(g, &dilate(g, &occ, op.dilate));
+    for _ in 0..op.dilate {
+        solid = erode(g, &solid);
+    }
+    let solid = &solid[..];
     let pos = |c: [i32; 3]| [o[0] + c[0] as f32 * h, o[1] + c[1] as f32 * h, o[2] + c[2] as f32 * h];
     // 밑 발자국 판(맨 아래 점 아래)은 빼고
     let out: Vec<bool> = (0..g.len()).map(|i| solid[i] && pos(g.coord(i))[2] > zmin && fit.field(pos(g.coord(i))) < -2.0 * h).collect();
-    let total = solid.iter().filter(|&&a| a).count();
+    let (c0, r0) = match &fit.prim {
+        Prim::Rev { c, r } => (*c, r.iter().fold(0f32, |a, &b| a.max(b))),
+        Prim::Box { .. } => return None,
+    };
     let mut lab = vec![false; g.len()];
     let mut keep = vec![false; g.len()];
     let nb = [(0, -1), (0, 1), (1, -1), (1, 1), (2, -1), (2, 1)];
@@ -1450,9 +1481,17 @@ fn outgrowth(g: &Grid, o: [f32; 3], h: f32, solid: &[bool], fit: &Fit, zmin: f32
                 }
             }
         }
-        if comp.len() >= 20 && comp.len() * 100 >= 3 * total {
-            for i in comp {
-                keep[i] = true;
+        // 손잡이 · 주둥이: 둘레 좁은 각(OG_ARC 안)에서 벽 밖으로 회전체 반지름의 OG_REACH 배만큼 뻗은 덩어리. 벽을 넓게 감싼 얕은 덩어리는
+        // 모델 깊이 번짐 · 붙은 이웃 조각(혹), 반지름보다 멀리 떨어진 것은 이웃 물체
+        if comp.len() >= 20 {
+            let mut ang: Vec<f32> = comp.iter().map(|&i| { let p = pos(g.coord(i)); (p[1] - c0[1]).atan2(p[0] - c0[0]) }).collect();
+            ang.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let gap = ang.windows(2).map(|w| w[1] - w[0]).fold(ang[0] + std::f32::consts::TAU - ang[ang.len() - 1], f32::max);
+            let reach = comp.iter().map(|&i| { let p = pos(g.coord(i)); -fit.dxy(p[0], p[1], p[2]) }).fold(0f32, f32::max);
+            if std::f32::consts::TAU - gap <= OG_ARC.to_radians() && reach >= OG_REACH.0 * r0 && reach <= OG_REACH.1 * r0 {
+                for i in comp {
+                    keep[i] = true;
+                }
             }
         }
     }
@@ -1493,8 +1532,12 @@ fn outgrowth(g: &Grid, o: [f32; 3], h: f32, solid: &[bool], fit: &Fit, zmin: f32
             f[i] = -1.0;
         }
     }
-    Some((f, lo, hi))
+    Some((f, o, n, lo, hi))
 }
+
+/// 회전체 밖 덩어리로 붙일 둘레 각 상한(도) · 벽 밖으로 뻗은 길이의 범위(회전체 반지름 배)
+const OG_ARC: f32 = 60.0;
+const OG_REACH: (f32, f32) = (0.5, 1.2);
 
 /// 칸 값 세 방향 선형(칸 밖 = −1)
 fn trilinear(g: &Grid, o: [f32; 3], h: f32, f: &[f32], p: [f32; 3]) -> f32 {
