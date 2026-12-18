@@ -189,6 +189,12 @@ int pp_world_contact_force(const pp_world* w, int i, double force[3], double* no
 
 int pp_world_actuator_force(const pp_world* w, double* out) { return copy_out(out, w->w.actuator_force, w->m->nu); }
 
+int pp_world_set_applied(pp_world* w, const double* qfrc) {
+  const int nv = w->m->nv;
+  for (int i = 0; i < nv; i++) w->w.qfrc_applied[i] = qfrc[i];
+  return nv;
+}
+
 int pp_world_geom(const pp_world* w, int geom, double pos[3], double mat[9], double aabb[6], int* body) {
   const mjModel* m = w->m;
   if (geom < 0 || geom >= m->ngeom) return -1;

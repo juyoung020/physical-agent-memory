@@ -365,17 +365,70 @@ fn scale_attr(xml: &mut String, name: &str, attr: &str, k: f64, first: bool) -> 
     Ok(vals[0])
 }
 
-/// 집는 힘 · 마찰을 k 배로 줄인 로봇 MJCF 본문(<mujoco> 안쪽)과 물체 마찰:
-/// 집게 구동기 힘 한계 × k, 두 턱 패드 미끄럼 마찰 × k, 물체 마찰 = min(1, 패드 마찰 × k)(접촉 마찰은 두 geom 가운데 큰 쪽이므로)
-fn scaled_robot(robot_xml: &Path, k: f64) -> Result<(String, f64), String> {
-    let mut x = std::fs::read_to_string(robot_xml).map_err(|e| format!("{}: {e}", robot_xml.display()))?;
-    scale_attr(&mut x, "gripper\" joint=\"gripper", "forcerange", k, false)?;
-    let mu = scale_attr(&mut x, "fixed_jaw_pad", "friction", k, true)?;
-    scale_attr(&mut x, "moving_jaw_pad", "friction", k, true)?;
-    // <mujoco ...> 와 </mujoco> 사이만(include 와 같은 내용)
+/// 시뮬에 쓰는 로봇 MJCF 글: 구동기마다 덧쓴 forcerange 를 지워 서보 class(sts3215) 의 힘 한계 하나로(STS3215 정지 토크 2.94 N·m).
+/// 물리 · drive 의 토크 한계 · 집게 힘이 모두 이 글을 읽는다
+pub fn robot_text(robot_xml: &Path) -> Result<String, String> {
+    let x = std::fs::read_to_string(robot_xml).map_err(|e| format!("{}: {e}", robot_xml.display()))?;
+    let mut out = String::with_capacity(x.len());
+    for (i, el) in x.split('<').enumerate() {
+        if i > 0 {
+            out.push('<');
+        }
+        if el.starts_with("position class=") && !el.starts_with("position class=\"sts3215\" kp") {
+            match el.find(" forcerange=\"").and_then(|a| el[a + 13..].find('"').map(|b| (a, a + 14 + b))) {
+                Some((a, b)) => {
+                    out += &el[..a];
+                    out += &el[b..];
+                }
+                None => out += el,
+            }
+        } else {
+            out += el;
+        }
+    }
+    Ok(out)
+}
+
+/// MJCF 글의 <mujoco ...> 와 </mujoco> 사이(include 와 같은 내용)
+fn mujoco_body(x: &str) -> Result<String, String> {
     let a = x.find("<mujoco").and_then(|i| x[i..].find('>').map(|j| i + j + 1)).ok_or("로봇 MJCF <mujoco>")?;
     let b = x.rfind("</mujoco>").ok_or("로봇 MJCF </mujoco>")?;
-    Ok((x[a..b].to_string(), ((mu * k).min(1.0) * 1e6).round() / 1e6))
+    Ok(x[a..b].to_string())
+}
+
+/// 집는 힘 · 마찰을 k 배로 줄인 로봇 MJCF 본문(<mujoco> 안쪽)과 물체 마찰:
+/// 집게 구동기 힘 한계(서보 class 값) × k, 두 턱 패드 미끄럼 마찰 × k, 물체 마찰 = min(1, 패드 마찰 × k)(접촉 마찰은 두 geom 가운데 큰 쪽이므로)
+fn scaled_robot(robot_xml: &Path, k: f64) -> Result<(String, f64), String> {
+    let mut x = robot_text(robot_xml)?;
+    let lim = servo_limits(&x)[5];
+    let at = x.find("name=\"gripper\" joint=\"gripper\"").ok_or("로봇 MJCF 에 집게 구동기 없음")?;
+    x.insert_str(at, &format!("forcerange=\"{} {}\" ", -lim * k, lim * k));
+    let mu = scale_attr(&mut x, "fixed_jaw_pad", "friction", k, true)?;
+    scale_attr(&mut x, "moving_jaw_pad", "friction", k, true)?;
+    Ok((mujoco_body(&x)?, ((mu * k).min(1.0) * 1e6).round() / 1e6))
+}
+
+/// 로봇 MJCF 글에서 서보 class(sts3215) 위치 이득 kp(N·m/rad)
+pub fn servo_kp(t: &str) -> f64 {
+    t.find("<default class=\"sts3215\"")
+        .and_then(|i| t[i..].split('<').skip(1).take(6).find(|e| e.starts_with("position ")).and_then(|e| e.split(" kp=\"").nth(1).or(e.split("position kp=\"").nth(1))))
+        .and_then(|s| s.split('"').next()?.parse().ok())
+        .unwrap_or(998.22)
+}
+
+/// 로봇 MJCF 글에서 관절 구동기마다 힘 한계(N·m): 구동기의 forcerange, 없으면 그 class(기본값 position) 의 forcerange
+pub fn servo_limits(t: &str) -> [f64; 6] {
+    let hi = |el: &str| el.split(" forcerange=\"").nth(1).and_then(|s| s.split('"').next()).and_then(|f| f.split_whitespace().nth(1)?.parse::<f64>().ok());
+    // class 기본값: <default class="sts3215"> 안의 <position ...>
+    let class_hi = t.find("<default class=\"sts3215\"").and_then(|i| t[i..].split('<').skip(1).take(6).find(|e| e.starts_with("position ")).and_then(hi)).unwrap_or(2.94);
+    let mut out = [class_hi; 6];
+    for el in t.split('<').filter(|e| e.starts_with("position class=") || e.starts_with("motor ")) {
+        let name = el.split(" name=\"").nth(1).and_then(|s| s.split('"').next());
+        if let Some(i) = name.and_then(|n| kin::JOINTS.iter().position(|j| *j == n)) {
+            out[i] = hi(el).unwrap_or(class_hi);
+        }
+    }
+    out
 }
 
 /// 물체마다 (몸체 원점, 볼록 조각 점들, 질량) → MJCF. 조각마다 mesh geom 하나, 질량은 조각 상자 부피 비율로 나눈다.
@@ -437,6 +490,46 @@ pub struct Model {
     robot_xml: std::path::PathBuf,
     objs: Vec<(V3, Vec<Vec<V3>>, f64)>,
     excl: Vec<(usize, usize)>,
+    /// 쥐고 있을 때 집게 명령 = 지금 각 − 이것(rad): 힘 한계의 drive::HOLD_FRAC 만큼(서보 kp 로 나눔)
+    hold_step: f64,
+}
+
+/// 물체 제 틀(놓을 때 돌린 yaw 를 되돌린) 상자 크기(m): 돌려 놓아도 질량이 같게
+fn own_extent(o: &crate::sim::MeshObj) -> V3 {
+    let (sn, cs) = o.yaw.sin_cos();
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in o.vertices() {
+        let d = kin::sub(p, o.off);
+        let l = [cs * d[0] + sn * d[1], -sn * d[0] + cs * d[1], d[2]];
+        for k in 0..3 {
+            lo[k] = lo[k].min(l[k]);
+            hi[k] = hi[k].max(l[k]);
+        }
+    }
+    kin::sub(hi, lo)
+}
+
+/// 이름 낱말 → 상자 부피당 질량(kg/m³, 겉 상자 부피로 나눈 실물 질량: 머그 0.3 kg, 시리얼 상자 0.35 kg 따위)
+const DENSITY: &[(&[&str], f64)] = &[
+    (&["mug", "cup"], 200.0),
+    (&["bowl"], 170.0),
+    (&["teapot", "kettle"], 200.0),
+    (&["pan", "skillet"], 290.0),
+    (&["toaster"], 110.0),
+    (&["cereal"], 90.0),
+    (&["crayon"], 600.0),
+    (&["tape"], 300.0),
+    (&["pencil", "case", "pouch"], 60.0),
+    (&["shoe", "sneaker"], 100.0),
+    (&["backpack", "bag"], 50.0),
+];
+
+/// 물체 질량(kg): 이름(장면 폴더 이름 · 기억 물체 이름)에 든 낱말로 DENSITY, 없으면 상자 부피 절반 × 300 kg/m³. 0.02–3 kg.
+/// 시뮬 물리와 기억 물체의 쥐기 계산(실물 팔이 아는 것)이 같은 규칙을 쓴다
+pub fn mass_of(name: &str, extent: V3) -> f64 {
+    let n = name.to_lowercase();
+    let rho = DENSITY.iter().find(|(ks, _)| ks.iter().any(|k| n.contains(k))).map_or(150.0, |x| x.1);
+    (extent[0] * extent[1] * extent[2] * rho).clamp(0.02, 3.0)
 }
 
 impl Model {
@@ -455,6 +548,7 @@ impl Model {
             robot_xml: self.robot_xml.clone(),
             objs: self.objs.clone(),
             excl: self.excl.clone(),
+            hold_step: self.hold_step * k,
         })
     }
 
@@ -465,14 +559,15 @@ impl Model {
             .par_iter()
             .map(|o| {
                 let (c, pts) = hull_pieces(o);
-                let m = (o.extent[0] * o.extent[1] * o.extent[2] * 0.5 * 300.0).clamp(0.03, 1.5);
+                let m = mass_of(&o.name, own_extent(o));
                 (c, pts, m)
             })
             .collect();
         let dir = robot_xml.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let file = robot_xml.file_name().and_then(|x| x.to_str()).ok_or("로봇 MJCF 이름")?;
         // 장면에서 처음부터 1 mm 넘게 겹쳐 놓인 물체 쌍은 서로 닿지 않게 한다(겹침을 풀며 튕겨 나가지 않게)
-        let inc = format!("<include file=\"{file}\"/>");
+        let rt = robot_text(robot_xml)?;
+        let inc = mujoco_body(&rt)?;
+        let hold_step = crate::drive::HOLD_FRAC * servo_limits(&rt)[5] / servo_kp(&rt);
         let mut w = World::load_str(&scene_xml(&inc, &objs, &[], 1.0), &dir)?;
         w.forward();
         let mut gobj = HashMap::new();
@@ -505,6 +600,7 @@ impl Model {
             robot_xml: robot_xml.to_path_buf(),
             objs,
             excl,
+            hold_step,
         })
     }
 }
@@ -544,6 +640,8 @@ pub struct PhysScene<'m> {
     warnings: usize,
     /// 자리 잡은 상태: (q0, qpos, qvel, ctrl)
     settled: Option<([f64; 6], Vec<f64>, Vec<f64>, Vec<f64>)>,
+    /// 집게 실행기(drive 와 같은 차례): 닫아 조인 뒤 쥐고 있는 동안 Some(쥔 각). 명령이 그보다 열면 놓음
+    grip_held: Option<f64>,
 }
 
 impl<'m> PhysScene<'m> {
@@ -568,7 +666,7 @@ impl<'m> PhysScene<'m> {
         let desk = w.id(Kind::Geom, "desk").ok_or("책상 geom")?;
         let pads = [w.id(Kind::Geom, "fixed_jaw_pad").ok_or("fixed_jaw_pad 없음")?, w.id(Kind::Geom, "moving_jaw_pad").ok_or("moving_jaw_pad 없음")?];
         let grip_body = w.id(Kind::Body, "gripper").ok_or("gripper 몸체 없음")?;
-        let mut ps = PhysScene { w, m, arm_q, arm_u, obj_body, geom_obj, desk, pads, grip_body, rest: vec![], warnings: 0, settled: None };
+        let mut ps = PhysScene { w, m, arm_q, arm_u, obj_body, geom_obj, desk, pads, grip_body, rest: vec![], warnings: 0, settled: None, grip_held: None };
         ps.restart(q0);
         Ok(ps)
     }
@@ -688,7 +786,16 @@ impl<'m> PhysScene<'m> {
         while k < n {
             k += CHUNK;
             let t = k as f64 / n as f64;
-            let q: [f64; 6] = std::array::from_fn(|j| a[j] + (b[j] - a[j]) * t);
+            let mut q: [f64; 6] = std::array::from_fn(|j| a[j] + (b[j] - a[j]) * t);
+            // 쥐고 있기: 지금 집게 각 − hold_step(토크 한계를 낮추고 끝까지 닫은 서보처럼). 명령이 쥔 각보다 열리면 놓음
+            if let Some(h) = self.grip_held {
+                let g = self.arm()[5];
+                if q[5] > g.max(h) + 0.05 {
+                    self.grip_held = None;
+                } else {
+                    q[5] = q[5].max(g - self.m.hold_step);
+                }
+            }
             let c = self.ctrl(&q);
             self.warnings += self.w.step(Some(&c), CHUNK);
             each(self, &q);
@@ -792,6 +899,7 @@ impl<'m> PhysScene<'m> {
                 frames.push(Frame { q: ps.arm(), objs: ps.deltas(), held: pad_hit[0] && pad_hit[1] });
             }
         };
+        self.grip_held = None;
         let z0 = self.rest[target].0[2];
         let w0 = self.warnings;
         let mut knocked = false;
@@ -810,6 +918,10 @@ impl<'m> PhysScene<'m> {
             };
             if hold > 0 {
                 self.segment(&b, &b, hold, &mut each);
+            }
+            // 닫아 조인 뒤(끝까지 닫는 명령 0.2 s)부터는 쥐고 있기: 과부하 보호(80 %, 2 s) 아래 힘으로
+            if wps[s].0 == "close" {
+                self.grip_held = Some(self.arm()[5]);
             }
             // 쥐고 0.2 s 뒤 집게 틀에서 본 물체 자세가 미끄럼 기준
             if wps[s].0 == "close" {

@@ -13,18 +13,16 @@ use slam::stream::{GRASP_ANY, Grasp};
 const CLEAR_MARGIN: f64 = 0.01;
 /// 실물 팔: 물체 크기를 모르니 집게 끝 둘레 이 상자(반 크기, m)를 쥔 물체로 본다
 const REAL_HALF: V3 = [0.04, 0.04, 0.05];
-/// 집게 관절이 다 닫힌 각(rad, MJCF 범위 아래 끝)
-const GRIP_CLOSED: f64 = -0.1745;
-/// 실물 쥠 판정: 닫힌 각보다 이만큼 넘게 벌어진 채 멈추면 물체에 막힌 것
-const REAL_BLOCKED: f64 = 0.10;
+/// 실물 쥠 판정(턱 틈, m): 닫다가 두 패드 틈이 이보다 넓은 채 멈추면 물체에 막힌 것(머그 테 8–10 mm 도 잡힘)
+const REAL_MIN_GAP: f64 = 0.003;
 /// 쥐기 전 닫는 움직임: 최근 REAL_WINDOW_S 초 안에 이만큼 넘게 닫혔어야 함
 const REAL_CLOSING: f64 = 0.2;
 const REAL_WINDOW_S: f64 = 1.5;
 /// 멈춤: 장면 사이 각 변화가 이보다 작음
 const REAL_STILL: f64 = 0.01;
-/// 쥔 뒤: 쥔 각보다 이만큼 더 닫히면 놓침, 이만큼 더 열리면 놓음
-const REAL_DROP: f64 = 0.08;
-const REAL_OPEN: f64 = 0.15;
+/// 쥔 뒤(턱 틈, m): 쥔 틈보다 이만큼 더 좁아지면 놓침(조임 2.5 mm + 1.5 mm), 이만큼 더 넓어지면 놓음
+const REAL_DROP: f64 = 0.004;
+const REAL_OPEN: f64 = 0.008;
 
 /// kin 카메라 자세(MuJoCo 틀: x 오른쪽, y 위, z 뒤) → OpenCV 틀(x 오른쪽, y 아래, z 앞) 회전
 pub fn cv_rot(c: &Pose) -> M3 {
@@ -96,16 +94,32 @@ impl Held {
     }
 }
 
-/// 실물 팔 쥠 판정(집게 관절각만으로). 쥔 동안 쥔 자리(물체 틀 → 집게 몸체 = 카메라)는 고정
-#[derive(Default)]
+/// 실물 팔 쥠 판정(집게 관절각 → 턱 틈). 쥔 동안 쥔 자리(물체 틀 → 집게 몸체 = 카메라)는 고정
 pub struct RealTracker {
     /// 최근 집게 각(시각, rad)
     hist: std::collections::VecDeque<(f64, f64)>,
-    /// 쥔 자리(물체 → 카메라)와 쥔 때 집게 각
+    /// 쥔 자리(물체 → 카메라)와 쥔 때 턱 틈(m)
     held: Option<(Grasp, f64)>,
+    /// 집게 각(rad) → 두 패드 틈(m) 표(drive::pad_gaps, 팔 메쉬에서 잰 것), 각 오름차순
+    pads: Vec<(f64, f64)>,
 }
 
 impl RealTracker {
+    pub fn new(pads: Vec<(f64, f64)>) -> RealTracker {
+        RealTracker { hist: Default::default(), held: None, pads }
+    }
+
+    /// 집게 각 → 턱 틈(m), 표 사이는 곧게
+    fn gap(&self, g: f64) -> f64 {
+        let t = &self.pads;
+        if t.len() < 2 {
+            return 0.0;
+        }
+        let k = t.partition_point(|x| x.0 <= g).clamp(1, t.len() - 1);
+        let (a, b) = (t[k - 1], t[k]);
+        a.1 + (b.1 - a.1) * ((g - a.0) / (b.0 - a.0).max(1e-9)).clamp(0.0, 1.0)
+    }
+
     /// 장면 하나: 시각 t, 관절값 q(rad), 그때 카메라 · 집게 끝 자세. 쥐고 있으면 쥔 물체
     pub fn update(&mut self, t: f64, q: &[f64; 6], cam: &Pose, tcp: &Pose) -> Option<Held> {
         let g = q[5];
@@ -114,18 +128,19 @@ impl RealTracker {
         while self.hist.front().is_some_and(|x| t - x.0 > REAL_WINDOW_S) {
             self.hist.pop_front();
         }
+        let gap = self.gap(g);
         match self.held {
-            Some((_, g0)) if g < g0 - REAL_DROP || g > g0 + REAL_OPEN => self.held = None,
+            Some((_, w0)) if gap < w0 - REAL_DROP || gap > w0 + REAL_OPEN => self.held = None,
             Some(_) => {}
             None => {
                 let top = self.hist.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
                 let still = prev.is_some_and(|p| (g - p).abs() < REAL_STILL);
-                if still && top - g > REAL_CLOSING && g > GRIP_CLOSED + REAL_BLOCKED {
+                if still && top - g > REAL_CLOSING && gap > REAL_MIN_GAP {
                     // 물체 틀: 원점 = 지금 집게 끝, 축 = 세계 축
                     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
                     let mut gr = in_camera(cam, &i3, tcp.p);
                     gr.id = GRASP_ANY;
-                    self.held = Some((gr, g));
+                    self.held = Some((gr, gap));
                 }
             }
         }
@@ -163,7 +178,9 @@ mod tests {
     #[test]
     fn real_tracker_holds_and_releases() {
         let (c, tcp) = (cam(), Pose { r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], p: [0.1, 0.0, 0.05] });
-        let mut tr = RealTracker::default();
+        // 각 → 틈: −0.17 rad 에서 닫힘(0), 1° 에 1.2 mm 꼴
+        let pads: Vec<(f64, f64)> = (0..=40).map(|k| -0.1745 + 0.05 * k as f64).map(|a| (a, ((a + 0.1745).to_degrees() * 0.0012).max(0.0))).collect();
+        let mut tr = RealTracker::new(pads.clone());
         let q = |g: f64| [0.0, 0.0, 0.0, 0.0, 0.0, g];
         // 열림 → 닫힘(물체에 막혀 0.3 rad 에서 멈춤) → 쥠
         let mut got = vec![];
@@ -176,8 +193,16 @@ mod tests {
         assert!((h.grasp.t[11] - 0.25).abs() < 1e-6);
         // 다시 열면 놓음
         assert!(tr.update(0.7, &q(0.6), &c, &tcp).is_none());
+        // 머그 테(조인 틈 6 mm: 예전 0.1 rad 문턱 안쪽)도 쥠으로 잡는다
+        let mut tr = RealTracker::new(pads.clone());
+        let rim = -0.1745 + (0.006f64 / 0.0012).to_radians();
+        let mut got = false;
+        for (k, g) in [1.0, 0.5, rim, rim, rim].iter().enumerate() {
+            got = tr.update(k as f64 * 0.1, &q(*g), &c, &tcp).is_some();
+        }
+        assert!(got && rim < -0.1745 + 0.10);
         // 빈손으로 끝까지 닫음 → 쥐지 않음
-        let mut tr = RealTracker::default();
+        let mut tr = RealTracker::new(pads);
         for (k, g) in [1.0, 0.5, -0.17, -0.17, -0.17].iter().enumerate() {
             assert!(tr.update(k as f64 * 0.1, &q(*g), &c, &tcp).is_none());
         }

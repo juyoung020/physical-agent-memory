@@ -55,6 +55,8 @@ int pp_world_contact(const pp_world* w, int i, int geom[2], double* dist, double
 int pp_world_contact_force(const pp_world* w, int i, double force[3], double* normal_force);
 /* 구동기 힘(관절 토크 N·m, forcerange 로 자른 값) nu 칸 */
 int pp_world_actuator_force(const pp_world* w, double* out);
+/* 바깥 일반화 힘(qfrc_applied, nv 칸)을 정한다: 다음 step 부터 reset 전까지 그대로 더해진다. 반환: nv */
+int pp_world_set_applied(pp_world* w, const double* qfrc);
 /* geom 하나의 전역 자세(마지막 forward 기준), 제 틀의 경계 상자(가운데 3 + 반 크기 3, mjModel geom_aabb)와 몸체 번호. 번호가 틀리면 -1 */
 int pp_world_geom(const pp_world* w, int geom, double pos[3], double mat[9], double aabb[6], int* body);
 /* 번호 → 이름 (kind 는 pp_world_id 와 같음). 이름 없으면 빈 문자열. 반환: 이름 길이, 번호가 틀리면 -1 */

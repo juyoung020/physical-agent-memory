@@ -19,6 +19,7 @@ mod liquid;
 
 use crate::{act, grip, held, phys, sim};
 use geom::{Geo, Jaw, Pinch, Shape};
+pub use geom::{GRIP_MARGIN, margin_for};
 use kin::{M3, Pose, Robot, V3};
 use rayon::prelude::*;
 use serde_json::{Value, json};
@@ -34,6 +35,7 @@ unsafe extern "C" {
     fn pp_world_joint_dofadr(w: *const c_void, joint: c_int) -> c_int;
     fn pp_world_contact_force(w: *const c_void, i: c_int, force: *mut f64, normal: *mut f64) -> c_int;
     fn pp_world_actuator_force(w: *const c_void, out: *mut f64) -> c_int;
+    fn pp_world_set_applied(w: *mut c_void, qfrc: *const f64) -> c_int;
     fn pp_world_geom(w: *const c_void, g: c_int, pos: *mut f64, mat: *mut f64, aabb: *mut f64, body: *mut c_int) -> c_int;
     fn pp_world_name(w: *const c_void, kind: c_int, id: c_int, buf: *mut c_char, len: c_int) -> c_int;
 }
@@ -72,8 +74,24 @@ const AMAX: f64 = 20.0;
 const SAT: f64 = 0.98;
 /// 포화 사건으로 칠 뒤처짐(명령 − 실제, rad): 3°
 const LAG: f64 = 0.05236;
-/// 쥐는 세기: 닫는 각에서 두 패드 틈 = 물체 폭 − 이것(m). plan pick(act.rs SQUEEZE) · grasps · draft · grip close 가 같은 값
-pub const SQUEEZE: f64 = 0.008;
+/// 쥐는 세기: 닫다가 물체에 닿은(집게가 막혀 멈춘) 틈에서 이만큼(m) 더 닫게 명령한다(SQUEEZE_S 동안), 그 뒤 HOLD_FRAC 힘으로 버틴다.
+/// 실물 팔의 실행기도 같은 차례: 닿음 → 2.5 mm 조임 → 힘을 낮춰 쥐고 있기
+pub const SQUEEZE: f64 = 0.0025;
+/// 조이는 시간(s): 서보 과부하 보호(OVERLOAD_S)보다 훨씬 짧게
+const SQUEEZE_S: f64 = 0.3;
+/// 쥐고 있는 동안 집게 힘: 힘 한계의 이 몫(과부하 문턱 OVERLOAD_FRAC 아래). 실물 서보에서는 토크 한계를 이 몫으로 낮추고 끝까지 닫는 것과 같다
+pub const HOLD_FRAC: f64 = 0.7;
+/// 닿음 판정(실물 팔처럼 집게 각만으로): 명령보다 이만큼(rad, 1°) 넘게 열린 채 STALL_N 명령(0.1 s) 동안 STALL_MOVE(rad, 0.5°) 안으로만 움직임
+const STALL_LAG: f64 = 0.01745;
+const STALL_MOVE: f64 = 0.0087;
+const STALL_N: usize = 5;
+/// 쥠 확인: 닿은 틈이 쥘 자리 폭과 이만큼(m) 또는 폭의 GRASP_TOL_K 배 가운데 큰 것보다 다르면 다른 것을 쥔 것
+const GRASP_TOL: f64 = 0.010;
+const GRASP_TOL_K: f64 = 0.4;
+/// STS3215 과부하 보호(데이터시트 기본값: 과부하 문턱 80 %, 보호 시간 2 s → 출력이 보호 토크 20 % 로 떨어짐):
+/// 어느 관절이든 힘 한계의 OVERLOAD_FRAC 이상을 OVERLOAD_S 넘게 내면 실패
+const OVERLOAD_FRAC: f64 = 0.8;
+const OVERLOAD_S: f64 = 2.0;
 /// 포화가 이보다 길게 이어지면 실패(s)
 const SAT_FAIL_S: f64 = 1.0;
 /// 프로그램 끝에서 마지막 키와 팔 관절 차이가 이보다 크면 실패(rad, 3°)
@@ -175,21 +193,6 @@ fn name_of(w: *const c_void, kind: c_int, id: usize) -> String {
     unsafe { CStr::from_ptr(b.as_ptr()) }.to_string_lossy().into_owned()
 }
 
-/// MJCF 텍스트에서 구동기마다 forcerange 위 끝(없으면 3.35)
-fn force_ranges(xml: &Path) -> [f64; 6] {
-    let t = std::fs::read_to_string(xml).unwrap_or_default();
-    let mut out = [3.35; 6];
-    for el in t.split('<').filter(|e| e.starts_with("position ") || e.starts_with("motor ")) {
-        let attr = |k: &str| el.split(&format!(" {k}=\"")).nth(1).and_then(|s| s.split('"').next());
-        if let (Some(n), Some(f)) = (attr("name"), attr("forcerange")) {
-            if let (Some(i), Some(hi)) = (kin::JOINTS.iter().position(|j| *j == n), f.split_whitespace().nth(1).and_then(|x| x.parse().ok())) {
-                out[i] = hi;
-            }
-        }
-    }
-    out
-}
-
 struct Info {
     jq: [usize; 6],
     jv: [usize; 6],
@@ -207,6 +210,8 @@ struct Info {
     /// 물체 몸체의 처음(놓인) 위치 = 장면 상자 가운데, 회전 없음
     placed: Vec<V3>,
     frange: [f64; 6],
+    /// 서보 위치 이득(N·m/rad, class 값): 쥐고 있을 때 힘(HOLD_FRAC) → 각 차이
+    kp: f64,
     range: [(f64, f64); 6],
     names: Vec<String>,
     /// 놓인 자리의 바닥 가운데 · 주축 · 길이 · 폭 · 윗면 · 밑면
@@ -243,7 +248,7 @@ struct JawModel {
 
 impl Default for JawModel {
     fn default() -> Self {
-        JawModel { jaw: Jaw { thick_f: 0.019, thick_m: 0.018, half_w: 0.0085, below: 0.006, len: 0.034, max_open: 0.0935, clear: 0.004, mov: [[0.0, 0.0]; 16] }, table: [(0.0, 0.0); 64], n: 0, c_tcp: [0.0, 0.0, 1.0], mu: 1.5, mu_t: 0.02, tau: 3.35 }
+        JawModel { jaw: Jaw { thick_f: 0.019, thick_m: 0.018, half_w: 0.0085, below: 0.006, len: 0.034, max_open: 0.0935, mov: [[0.0, 0.0]; 16] }, table: [(0.0, 0.0); 64], n: 0, c_tcp: [0.0, 0.0, 1.0], mu: 1.5, mu_t: 0.02, tau: 2.94 }
     }
 }
 
@@ -350,7 +355,8 @@ impl Info {
             obj_adr,
             pads,
             placed,
-            frange: force_ranges(robot_xml),
+            frange: phys::servo_limits(&phys::robot_text(robot_xml)?),
+            kp: phys::servo_kp(&phys::robot_text(robot_xml)?),
             range: [lim[0], lim[1], lim[2], lim[3], lim[4], GRIP_RANGE],
             names: scene.objs.iter().map(|o| o.name.clone()).collect(),
             shape: act::load_scene(scene),
@@ -486,6 +492,7 @@ impl<'m> Rig<'m> {
         for j in 0..6 {
             ctrl[self.info.ju[j]] = q[j];
         }
+        self.water_weight();
         for s in 0..SUB {
             self.ps.w.step(if s == 0 { Some(&ctrl[..self.info.nu]) } else { None }, 1);
             let f = self.torque();
@@ -494,6 +501,36 @@ impl<'m> Rig<'m> {
             }
             self.liquid_step();
         }
+    }
+    /// 물의 무게: 그릇마다 속에 든 알갱이 무게(알갱이 하나 = 지름 정육면체만큼의 물)를 그 알갱이들 가운데에 아래로 건다(명령마다)
+    fn water_weight(&mut self) {
+        let Some(l) = &self.info.liq else { return };
+        let m_p = 1000.0 * (2.0 * l.r).powi(3);
+        let info = self.info;
+        let mut qf = vec![0.0; self.ps.w.qvel().len()];
+        for i in (0..info.obj_body.len()).filter(|&i| info.geo[i].ms.hollow.is_some() && self.parked[i].is_none()) {
+            let (mut n, mut c) = (0usize, [0.0; 3]);
+            for p in self.liq.chunks(6) {
+                let w = [p[0], p[1], p[2]];
+                if liquid::inside(&info.geo[i].ms, self.to_obj(i, w)) {
+                    n += 1;
+                    c = kin::add(c, w);
+                }
+            }
+            if n == 0 {
+                continue;
+            }
+            let c = kin::scale(c, 1.0 / n as f64);
+            let f = [0.0, 0.0, -m_p * 9.81 * n as f64];
+            // 자유 관절: 옮김 3 칸 = 세계 힘, 돌림 3 칸 = 몸체 틀 비틀림(몸체 원점 기준)
+            let (o, r) = self.obj_pose(i);
+            let tw = kin::cross(kin::sub(c, o), f);
+            let tb = kin::mtv(&r, tw);
+            let v = info.obj_adr[i].1;
+            qf[v..v + 3].copy_from_slice(&f);
+            qf[v + 3..v + 6].copy_from_slice(&tb);
+        }
+        unsafe { pp_world_set_applied(self.ps.w.ptr(), qf.as_ptr()) };
     }
     /// 물 한 단계(물리 한 단계와 같은 길이): 물체 자세를 넘긴다
     fn liquid_step(&mut self) {
@@ -843,6 +880,8 @@ struct Decl {
     tip: V3,
     u: V3,
     approach: Option<V3>,
+    /// 쥘 자리 폭(m): 닫은 뒤 쥠 확인이 턱 틈과 견준다
+    width: Option<f64>,
 }
 
 #[derive(Clone, Default)]
@@ -867,6 +906,7 @@ const CMDS: &[(&str, &[&[&str]])] = &[
     ("run", &[RUN_F]),
     ("traj", &[RUN_F]),
     ("solve", &[&["program", "goal", "free", "max_deg"]]),
+    ("robust", &[&["program"]]),
     ("draft", &[&["target", "place_mm", "lift_mm", "place_yaw_deg", "place_tol_mm", "grasp", "tilt_deg", "pour_into", "pour_min"]]),
     ("move", &[LIVE_F, &["q", "dq"]]),
     ("grip", &[LIVE_F, &["to"]]),
@@ -1195,7 +1235,7 @@ fn goal_of(a: &Value) -> Goal {
         tol: num("place_tol_mm").unwrap_or(20.0) / 1000.0,
         grasp: g.get("grasp").and_then(|x| {
             let v3 = |k: &str| serde_json::from_value::<[f64; 3]>(x.get(k)?.clone()).ok();
-            Some(Decl { id: "given".into(), tip: v3("tip_mm")?.map(|c| c / 1000.0), u: kin::unit(v3("close_dir")?), approach: v3("approach").map(kin::unit) })
+            Some(Decl { id: "given".into(), tip: v3("tip_mm")?.map(|c| c / 1000.0), u: kin::unit(v3("close_dir")?), approach: v3("approach").map(kin::unit), width: x.get("width_mm").and_then(Value::as_f64).map(|w| w / 1000.0) })
         }),
         pour_into: g.get("pour_into").and_then(Value::as_u64).map(|x| x as usize),
         pour_min: num("pour_min").unwrap_or(0.8),
@@ -1270,6 +1310,14 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
     let mut sat_run: [Option<(f64, usize, f64)>; 6] = [None; 6];
     let mut prev_sat = [0usize; 6];
     let mut sat_failed = [false; 6];
+    // 서보 과부하: 관절마다 힘 한계의 OVERLOAD_FRAC 이상이 이어진 시간(s)
+    let mut over_s = [0.0f64; 6];
+    let mut over_failed = [false; 6];
+    // 집게 실행기: 닿음 전(None) · 조임(닿은 각, 시작 시각, None) · 쥐고 있기(…, Some(쥐기 시작한 각)). 프로그램 명령이 쥔 각보다 열리면 놓음
+    let mut grip_phase: Option<(f64, f64, Option<f64>)> = None;
+    let mut grip_hist: std::collections::VecDeque<f64> = Default::default();
+    let mut grip_checked = false;
+    let prog_grip = |k: usize| p.cmds[k.min(p.cmds.len() - 1)][5];
     let mut held = false;
     let mut ever_held: Option<f64> = None;
     let mut grasp_rel: Option<V3> = None;
@@ -1324,6 +1372,62 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
             }
             q[j] = c;
         }
+        // 프로그램이 낸 집게 명령(쥠 · 놓음 판정은 이것으로: 실행기가 바꾼 명령이 아니라)
+        let pq5 = q[5];
+        // 집게 실행기(실물 팔도 같은 차례): 닫는 명령이 물체에 막혀 멈추면 그 각에서 SQUEEZE 만큼 더 조이고(SQUEEZE_S),
+        // 그 뒤 힘 한계의 HOLD_FRAC 로 쥐고 있는다(명령마다 지금 각 − HOLD_FRAC 힘만큼: 토크 한계를 낮추고 끝까지 닫은 서보와 같다). 프로그램이 쥔 각보다 열면 놓음
+        {
+            let jm = &info.jaw;
+            let qm0 = rig.q();
+            let pg = q[5];
+            match grip_phase {
+                None => {
+                    grip_hist.push_back(qm0[5]);
+                    if grip_hist.len() > STALL_N {
+                        grip_hist.pop_front();
+                    }
+                    let still = grip_hist.len() == STALL_N && grip_hist.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b)) - grip_hist.iter().fold(f64::INFINITY, |a, &b| a.min(b)) < STALL_MOVE;
+                    if still && pg < qm0[5] - STALL_LAG && pg <= prog_grip(k.saturating_sub(1)) + 1e-9 {
+                        grip_hist.clear();
+                        grip_phase = Some((qm0[5], t, None));
+                        events.push((t, si, json!({"ev": "gripper_contact", "gap_mm": r1(jm.gap(qm0[5]) * 1000.0)})));
+                    }
+                }
+                Some((ac, t0, None)) => {
+                    if pg > ac + 0.05 {
+                        grip_phase = None;
+                    } else if t - t0 >= SQUEEZE_S {
+                        grip_phase = Some((ac, t0, Some(qm0[5])));
+                        let gap = jm.gap(qm0[5]);
+                        events.push((t, si, json!({"ev": "gripper_hold", "gap_mm": r1(gap * 1000.0)})));
+                        // 쥠 확인: 닿은 틈이 쥘 자리 폭과 맞나(실물 팔은 집게 각만 안다)
+                        if !grip_checked && tg.is_some() {
+                            grip_checked = true;
+                            if let Some(w) = goal.grasp.as_ref().and_then(|d| d.width) {
+                                if (gap - w).abs() > GRASP_TOL.max(GRASP_TOL_K * w) {
+                                    fails.push(Fail { t, seg: si, why: format!("grasp check: the jaws stopped at {:.0} mm but the grasp is {:.0} mm wide (holding something else or the wrong part); open, lift, re-scan and retry", gap * 1000.0, w * 1000.0), fix: None });
+                                }
+                            }
+                        }
+                    }
+                }
+                Some((_, _, Some(h))) => {
+                    if pg > qm0[5].max(h) + 0.05 {
+                        grip_phase = None;
+                    }
+                }
+            }
+            match grip_phase {
+                Some((ac, _, None)) => q[5] = q[5].max(jm.angle_for(jm.gap(ac) - SQUEEZE)).max(GRIP_RANGE.0),
+                Some((_, _, Some(_))) => q[5] = q[5].max(qm0[5] - HOLD_FRAC * info.frange[5] / info.kp),
+                None => {}
+            }
+            // 빈손 닫힘: 아직 쥔 적 없이 닫는 키가 끝났는데 닿음이 없다(집게가 명령 각까지 닫힘)
+            if k == ends[si] && !grip_checked && tg.is_some() && ever_held.is_none() && grip_phase.is_none() && si > 0 && p.segs[si].q[5] < p.segs[si - 1].q[5] - 0.1745 {
+                grip_checked = true;
+                fails.push(Fail { t, seg: si, why: format!("grasp check: the gripper closed to {:.0} mm without meeting anything (missed the object); open, lift, re-scan and retry", jm.gap(qm0[5]) * 1000.0), fix: None });
+            }
+        }
         target = q;
         let ts = Instant::now();
         rig.step(&q, &mut sat);
@@ -1345,6 +1449,10 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
                 if spill_t.is_none() && c.1 + c.2 > c0.1 + c0.2 {
                     spill_t = Some(t);
                     events.push((t, si, json!({"ev": "spill_start", "on_desk": c.1, "off_desk": c.2})));
+                    // 붓기는 한 알갱이도 흘리지 않아야 된다(실물은 책상에 물)
+                    if goal.pour_into.is_some() {
+                        fails.push(Fail { t, seg: si, why: format!("spilled water ({} on the desk, {} off it)", c.1.saturating_sub(c0.1), c.2.saturating_sub(c0.2)), fix: None });
+                    }
                 }
             }
         }
@@ -1354,8 +1462,17 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
             break;
         }
         let qm = rig.q();
-        // 포화 구간(팔 관절만: 집게는 쥘 때 늘 포화)
-        for j in 0..5 {
+        // 서보 과부하(모든 관절, 집게 포함)
+        let tq = rig.torque();
+        for j in 0..6 {
+            over_s[j] = if tq[j].abs() >= OVERLOAD_FRAC * info.frange[j] { over_s[j] + DT } else { 0.0 };
+            if over_s[j] > OVERLOAD_S && !over_failed[j] {
+                over_failed[j] = true;
+                fails.push(Fail { t, seg: si, why: format!("{} overloaded: over {:.0} % of its {:.2} N·m for {OVERLOAD_S:.0} s (the STS3215 protection cuts its torque)", SHORT[j], OVERLOAD_FRAC * 100.0, info.frange[j]), fix: None });
+            }
+        }
+        // 포화 구간(집게 포함: 쥐고 있을 때는 실행기가 힘을 낮춘다)
+        for j in 0..6 {
             let now = sat[j] > prev_sat[j];
             let lag = (q[j] - qm[j]).abs();
             if now && lag > LAG {
@@ -1366,7 +1483,7 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
                 (true, Some(r)) => {
                     r.2 = r.2.max(lag);
                     // 힘 한계에서 뒤처진 채 1 s 넘게: 무엇에 막혔거나 너무 무겁다(실물 서보는 과부하로 멈춘다)
-                    if !sat_failed[j] && r.2 > LAG && t - r.0 > SAT_FAIL_S {
+                    if !sat_failed[j] && r.2 > LAG && lag > LAG && t - r.0 > SAT_FAIL_S {
                         sat_failed[j] = true;
                         fails.push(Fail { t, seg: si, why: format!("{} held at its torque limit for over {SAT_FAIL_S:.0} s, {:.0}° behind its command (blocked or overloaded)", SHORT[j], lag.to_degrees()), fix: None });
                     }
@@ -1489,9 +1606,9 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
                     events.push((t0, si, json!({"ev": "grasp_established", "pad_gap_mm": r1(rig.pad_gap() * 1000.0)})));
                     ever_held.get_or_insert(t0);
                     grasp_rel = Some(rel);
-                    grip_at_grasp = q[5];
+                    grip_at_grasp = pq5;
                     (air, air_n) = (false, 0);
-                } else if q[5] > grip_at_grasp + 0.05 {
+                } else if pq5 > grip_at_grasp + 0.05 {
                     released = Some(t0);
                     events.push((t0, si, json!({"ev": "release", "pos_mm": mm3(tp), "height_mm": r1((tp[2] - rest[ti].0[2]) * 1000.0)})));
                 } else if !tg_desk {
@@ -1503,7 +1620,7 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
             }
             if held {
                 // 미끄러짐은 집게를 여는 동안(놓는 중)은 세지 않는다
-                if let Some(r0) = grasp_rel.filter(|_| q[5] <= grip_at_grasp + 0.05) {
+                if let Some(r0) = grasp_rel.filter(|_| pq5 <= grip_at_grasp + 0.05) {
                     let d = kin::norm(kin::sub(rel, r0));
                     if d > SLIP {
                         events.push((t, si, json!({"ev": "slip", "mm": r1(d * 1000.0)})));
@@ -1524,7 +1641,9 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
             if lift > max_lift {
                 (max_lift, max_lift_t) = (lift, t);
             }
-            if ever_held.is_none() && !knocked && kin::norm(kin::sub(tp, start_pose[ti].0)) > KNOCK {
+            // 닫는 구간에서 턱이 물체를 고정 턱 쪽으로 미는 것은 가운데 맞추기(쥘 자리 여유만큼): 밀림으로 치지 않는다
+            let closing = si > 0 && p.segs[si].q[5] < p.segs[si - 1].q[5] - 0.1745;
+            if ever_held.is_none() && !knocked && !closing && kin::norm(kin::sub(tp, start_pose[ti].0)) > KNOCK {
                 knocked = true;
                 fails.push(Fail { t, seg: si, why: format!("pushed the target {:.0} mm before grasping it", kin::norm(kin::sub(tp, start_pose[ti].0)) * 1000.0), fix: None });
             }
@@ -1626,7 +1745,7 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
     for (key, e) in std::mem::take(&mut active) {
         events.push((e.0, e.5, contact_ev(rig, key, &e, json!("end"))));
     }
-    for j in 0..5 {
+    for j in 0..6 {
         if let Some((t0, s0, l)) = sat_run[j] {
             if l > LAG {
                 events.push((t0, s0, json!({"ev": "saturated", "joint": SHORT[j], "to": "end", "max_lag_deg": d1(l)})));
@@ -1695,7 +1814,7 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
             let got = in_of(&c, Some(pi)).saturating_sub(in_of(c0, Some(pi)));
             liq_j["poured"] = json!({"into": pi, "count": got, "share": r3(got as f64 / l.n as f64), "goal_share": goal.pour_min});
             poured = Some((pi, got, spilled));
-            if (got as f64) < goal.pour_min * l.n as f64 && !early {
+            if (spilled > 0 || (got as f64) < goal.pour_min * l.n as f64) && !early {
                 fails.push(Fail { t: t_end, seg: last_seg, why: format!("poured {got} of {} particles into o{pi} ({:.0} %, goal {:.0} %), {spilled} spilled", l.n, 100.0 * got as f64 / l.n as f64, goal.pour_min * 100.0), fix: None });
             }
         }
@@ -1893,8 +2012,9 @@ fn key_row(rig: &Rig, robot: &Robot, p: &Prog, si: usize, qm: &[f64; 6], tg: Opt
                         let ps = &g.ps;
                         let hgt = ps.hi[2] - ps.lo[2];
                         let zt = (ps.hi[2] - (0.025f64).min(0.6 * hgt)).max(ps.lo[2] + info.jaw.jaw.below + 0.003);
-                        let s0 = ps.extent_through(zt, g.ms.c, u2).map_or(-sh.wid / 2.0, |e| e.0);
-                        let want = [g.ms.c[0] + u2[0] * (s0 - info.jaw.jaw.clear), g.ms.c[1] + u2[1] * (s0 - info.jaw.jaw.clear), zt];
+                        let (s0, s1) = ps.extent_through(zt, g.ms.c, u2).unwrap_or((-sh.wid / 2.0, sh.wid / 2.0));
+                        let cl = geom::margin_for(s1 - s0, info.jaw.jaw.max_open).unwrap_or(geom::GRIP_MARGIN / 4.0);
+                        let want = [g.ms.c[0] + u2[0] * (s0 - cl), g.ms.c[1] + u2[1] * (s0 - cl), zt];
                         kin::sub(rig.to_world(ti, want), tcp.p)
                     }
                 };
@@ -2776,10 +2896,11 @@ impl<'m> Sess<'m> {
                 (&g.ms, &g.mesh, tf, Some((&g.ps, &g.phys, tf, i)), Some(self.info.mass[i]), format!("o{i}:{}", self.info.names[i]), "sim scene mesh (true shape)".into())
             }
             Tg::Mem(k) => {
+                // 기억 물체는 기억이 가진 것만: 모양 · 쥘 자리 · 질량(이름 · 크기로 어림)을 기억 메쉬에서. 진짜 모양은 물리 접촉에서만 쓴다
                 let m = &self.mem[k];
-                let ph = m.matched.map(|j| (&self.info.geo[j].ps, &self.info.geo[j].phys, self.rig.obj_tf(j), j));
                 let src = format!("memory object mesh {}/objects ({})", self.mem_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default(), m.id);
-                (&m.shape, &m.geo, (id3, [0.0; 3]), ph, m.matched.map(|j| self.info.mass[j]), format!("{}:{}", m.id, m.name), src)
+                let ext = kin::sub(m.shape.hi, m.shape.lo);
+                (&m.shape, &m.geo, (id3, [0.0; 3]), None, Some(phys::mass_of(&m.name, ext)), format!("{}:{}", m.id, m.name), src)
             }
         }
     }
@@ -2811,7 +2932,7 @@ impl<'m> Sess<'m> {
         }
         j["hollow"] = match &sh.hollow {
             Some(h) => json!({"open_top": true, "inner_radius_mm": r1(h.r_in * 1000.0), "opening_mm": r1(2.0 * h.r_in * 1000.0), "wall_mm": r1(h.wall * 1000.0), "rim_z_mm": w([sh.c[0], sh.c[1], h.rim_z])[2], "inside_floor_z_mm": w([sh.c[0], sh.c[1], h.floor_z])[2], "depth_mm": r1((h.rim_z - h.floor_z) * 1000.0),
-                "jaw_fits_inside": 2.0 * h.r_in > jaw.thick_f.max(jaw.thick_m) + 2.0 * jaw.clear}),
+                "jaw_fits_inside": 2.0 * h.r_in > jaw.thick_f.max(jaw.thick_m) + 2.0 * geom::GRIP_MARGIN / 4.0}),
             None => json!(false),
         };
         j["handle"] = match &sh.handle {
@@ -2820,7 +2941,7 @@ impl<'m> Sess<'m> {
                 let tip = [sh.c[0] + d[0] * h.out_r, sh.c[1] + d[1] * h.out_r, 0.5 * (h.z0 + h.z1)];
                 json!({"bearing_deg": wdir(h.bearing), "span_deg": r1(h.span_deg), "z_mm": [w([0.0, 0.0, h.z0])[2], w([0.0, 0.0, h.z1])[2]], "sticks_out_mm": r1(h.reach * 1000.0),
                     "outer_point_mm": w(tip), "bar_thickness_mm": r1(h.bar * 1000.0), "width_mm": r1(h.width * 1000.0),
-                    "hole": h.hole.map(|x| json!({"gap_mm": r1(x.0 * 1000.0), "z_mm": [w([0.0, 0.0, x.1])[2], w([0.0, 0.0, x.2])[2]], "jaw_fits_through": x.0 > jaw.thick_f.min(jaw.thick_m) + jaw.clear}))})
+                    "hole": h.hole.map(|x| json!({"gap_mm": r1(x.0 * 1000.0), "z_mm": [w([0.0, 0.0, x.1])[2], w([0.0, 0.0, x.2])[2]], "jaw_fits_through": x.0 > jaw.thick_f.min(jaw.thick_m) + geom::GRIP_MARGIN / 4.0}))})
             }
             None => json!(false),
         };
@@ -2867,7 +2988,7 @@ impl<'m> Sess<'m> {
         let zg = (shp.hi[2] - (0.025f64).min(0.6 * (shp.hi[2] - shp.lo[2]))).max(shp.lo[2] + jaw.below + 0.003);
         let (mn, ang, _) = shp.widths(zg);
         j["across"] = json!({"at_z_mm": w([0.0, 0.0, zg])[2], "narrowest_mm": r1(mn * 1000.0), "dir_deg": wdir(ang.to_radians()), "max_open_mm": r1(jaw.max_open * 1000.0),
-            "fits": mn + 2.0 * jaw.clear <= jaw.max_open, "of": if ph.is_some() { "physics shape" } else { "shape" }});
+            "fits": geom::margin_for(mn, jaw.max_open).is_some(), "of": if ph.is_some() { "physics shape" } else { "shape" }});
         Ok(j)
     }
 
@@ -2909,15 +3030,19 @@ impl<'m> Sess<'m> {
                     _ => (p0.clone(), (r, t)),
                 };
                 let pw = |x: V3| kin::add(kin::mv(&pr, x), pt);
-                let tip = pw(p.tip(jaw.clear));
+                let tip = pw(p.tip());
                 let u = kin::mv(&pr, [p.u[0], p.u[1], 0.0]);
                 let (fw, mw) = (pw(p.fixed_pt), pw(p.moving_pt));
                 let width = p.width();
                 // 닿는 점의 부위: 진짜 모양 틀로 옮겨 이름
                 let part = |x: V3| sh.part(kin::mtv(&r, kin::sub(x, t)), ph.as_ref().map(|q| q.0));
-                let gopen = jm.open_for(width + 2.0 * jaw.clear + 0.004).unwrap_or(GRIP_RANGE.1);
-                let gclose = jm.angle_for(width - SQUEEZE);
-                let force = jm.force(gclose);
+                // 시뮬 충돌 모양이 메운 면(손잡이 구멍 · 오목한 곳)에 턱이 닿는 쥠은 실물에서 빈 곳을 쥔다: 버린다
+                let filled = [fw, mw].iter().any(|&x| part(x).contains("filled in physics"));
+                let phys_ok = phys_ok && !filled;
+                let gopen = jm.open_for(width + 2.0 * p.clear).unwrap_or(GRIP_RANGE.1);
+                // 닫는 명령은 끝까지: 실행기가 닿은 각에서 SQUEEZE 만큼 조인 뒤 HOLD_FRAC 힘으로 쥔다(기억 폭이 틀려도 닿는 데서 멈춤)
+                let gclose = GRIP_RANGE.0;
+                let force = HOLD_FRAC * jm.force(jm.angle_for(width));
                 // 미끄러짐 추정: 무게 가운데가 두 닿는 점 가운데에서 떨어진 만큼의 무게 비틀림 ↔ 쥔 힘이 버티는 비틀림
                 let midp = kin::scale(kin::add(fw, mw), 0.5);
                 let wt = mass_used * 9.81;
@@ -2933,16 +3058,17 @@ impl<'m> Sess<'m> {
                 let mut seeds = vec![cur5];
                 seeds.extend(robot.reach_seeds(tip, [-0.3, 0.6, 1.2]).into_iter().map(|x| x.1));
                 let ik = ik_pinch(robot, jm.c_tcp, tip, u, &seeds, want_tilt);
-                let mut j = json!({"kind": p.kind, "width_mm": r1(width * 1000.0), "open_needed_mm": r1((width + 2.0 * jaw.clear) * 1000.0), "moving_contact_above_tip_mm": r1(jaw.moving_above_tip(width) * 1000.0),
+                let mut j = json!({"kind": p.kind, "width_mm": r1(width * 1000.0), "open_needed_mm": r1((width + 2.0 * p.clear) * 1000.0), "margin_mm": r1(p.clear * 1000.0), "moving_contact_above_tip_mm": r1(jaw.moving_above_tip(width) * 1000.0),
                     "tip_mm": mm3(tip), "close_dir": u.map(r3),
                     "contacts": {"fixed_mm": mm3(fw), "moving_mm": mm3(mw), "fixed_part": part(fw), "moving_part": part(mw),
                         "patch_mm": {"fixed": [r1(p.patch_f[0] * 1000.0), r1(p.patch_f[1] * 1000.0)], "moving": [r1(p.patch_m[0] * 1000.0), r1(p.patch_m[1] * 1000.0)]}},
                     "grip_open_deg": d1(gopen), "grip_close_deg": d1(gclose),
                     "slip": {"grip_force_n": r1(force), "torque_about_close_axis_nm": r3(tu), "holds_nm": r3(cap_u), "tilt_torque_nm": r3(tp), "holds_tilt_nm": r3(cap_p), "risk": risk, "ratio": r2(ratio)}});
                 match &phys {
+                    Some(Ok(_)) if filled => j["physics"] = json!({"ok": false, "why": "a jaw would press on a face the sim collision model fills in (open on the real object)"}),
                     Some(Ok(_)) => {
                         j["physics"] = json!({"ok": true, "note": "tip, width and contacts are on the sim collision model"});
-                        j["real_object"] = json!({"width_mm": r1(p0.width() * 1000.0), "tip_mm": mm3(w(p0.tip(jaw.clear))), "fixed_part": sh.part(p0.fixed_pt, None), "moving_part": sh.part(p0.moving_pt, None)});
+                        j["real_object"] = json!({"width_mm": r1(p0.width() * 1000.0), "tip_mm": mm3(w(p0.tip())), "fixed_part": sh.part(p0.fixed_pt, None), "moving_part": sh.part(p0.moving_pt, None)});
                     }
                     Some(Err(e)) => j["physics"] = json!({"ok": false, "why": e}),
                     None => {}
@@ -2975,7 +3101,7 @@ impl<'m> Sess<'m> {
                             }
                             None => json!({"tip_mm": mm3(pre_tip), "q_deg": null}),
                         };
-                        decl = Some((q, Decl { id: String::new(), tip, u, approach: Some(ax) }));
+                        decl = Some((q, Decl { id: String::new(), tip, u, approach: Some(ax), width: Some(width) }));
                     }
                     None => {
                         let sh0 = robot.body_index("shoulder").map_or([0.0; 3], |i| robot.frames(&[0.0; 6])[i].p);
@@ -2984,7 +3110,8 @@ impl<'m> Sess<'m> {
                     }
                 }
                 // 순위: 물리에서 되는가, 닿는가, 미끄러짐, 기울기
-                let score = (!phys_ok) as u8 as f64 * 100.0 + decl.is_none() as u8 as f64 * 50.0 + ratio.min(5.0) * 4.0 + tilt / 30.0;
+                // 여유가 GRIP_MARGIN 보다 1 mm 모자랄 때마다 0.6(기억 · 팔 오차에 견디는 쥠이 먼저)
+                let score = (!phys_ok) as u8 as f64 * 100.0 + decl.is_none() as u8 as f64 * 50.0 + ratio.min(5.0) * 4.0 + tilt / 30.0 + (geom::GRIP_MARGIN - p.clear) * 600.0;
                 (score, j, decl)
             })
             .collect();
@@ -3062,7 +3189,7 @@ impl<'m> Sess<'m> {
                 d.id = id.clone();
                 self.grasps.push(d);
             } else {
-                self.grasps.push(Decl { id: id.clone(), tip: [f64::NAN; 3], u: [0.0; 3], approach: None });
+                self.grasps.push(Decl { id: id.clone(), tip: [f64::NAN; 3], u: [0.0; 3], approach: None, width: None });
             }
             if k < n_out {
                 let mut o = serde_json::Map::new();
@@ -3075,7 +3202,7 @@ impl<'m> Sess<'m> {
         let found = self.grasps.len();
         let reachable = self.grasps.iter().filter(|d| d.tip[0].is_finite()).count();
         Ok(json!({"target": name, "source": src, "physics_checked_on": ph_idx.map(|i| format!("o{i}:{} collision model", self.info.names[i])),
-            "max_open_mm": r1(jaw.max_open * 1000.0), "jaw": {"fixed_thick_mm": r1(jaw.thick_f * 1000.0), "moving_thick_mm": r1(jaw.thick_m * 1000.0), "pad_width_mm": r1(2.0 * jaw.half_w * 1000.0), "tip_to_fingertip_mm": r1(jaw.below * 1000.0), "pad_above_tip_mm": r1(jaw.len * 1000.0), "clearance_mm": r1(jaw.clear * 1000.0)},
+            "max_open_mm": r1(jaw.max_open * 1000.0), "jaw": {"fixed_thick_mm": r1(jaw.thick_f * 1000.0), "moving_thick_mm": r1(jaw.thick_m * 1000.0), "pad_width_mm": r1(2.0 * jaw.half_w * 1000.0), "tip_to_fingertip_mm": r1(jaw.below * 1000.0), "pad_above_tip_mm": r1(jaw.len * 1000.0), "margin_mm": r1(geom::GRIP_MARGIN * 1000.0)},
             "mass_kg": r3(mass_used), "mass_known": mass.is_some(), "com_mm": mm3(com_w),
             "tried": found + why.iter().map(|x| x.1).sum::<usize>(), "fit": found, "reachable": reachable,
             "rejected": why.iter().map(|x| json!([x.0, x.1])).collect::<Vec<_>>(),
@@ -3185,7 +3312,7 @@ impl<'m> Sess<'m> {
                 }
                 json!({"id": i, "name": info.names[i], "center_mm": mm3(p), "long_axis_deg": r1(s.yaw.to_degrees()), "len_wid_h_mm": [r1(s.len * 1000.0), r1(s.wid * 1000.0), r1((s.top - s.bottom) * 1000.0)],
                     "top_z_mm": r1(s.top * 1000.0), "mass_kg": r3(info.mass[i]), "dist_mm": r1((p[0] * p[0] + p[1] * p[1]).sqrt() * 1000.0), "bearing_deg": r1(p[1].atan2(p[0]).to_degrees()),
-                    "body_center_mm": [r1(bc[0] * 1000.0), r1(bc[1] * 1000.0)], "form": kind.join(", "), "narrowest_across_mm": r1(narrow * 1000.0), "fits_across_jaws": narrow + 2.0 * jaw.clear <= jaw.max_open})
+                    "body_center_mm": [r1(bc[0] * 1000.0), r1(bc[1] * 1000.0)], "form": kind.join(", "), "narrowest_across_mm": r1(narrow * 1000.0), "fits_across_jaws": geom::margin_for(narrow, jaw.max_open).is_some()})
             })
             .collect();
         let liquid = info.liq.as_ref().map(|l| {
@@ -3325,6 +3452,7 @@ impl<'m> Sess<'m> {
             "state" => Ok(self.state(a)),
             "run" => self.run(a, "reset", a.get("commit").and_then(Value::as_bool) == Some(true)),
             "solve" => self.solve_cmd(a),
+            "robust" => self.robust_cmd(a),
             "draft" => self.draft_cmd(a),
             "traj" => self.run(a, "current", true),
             "move" => {
@@ -3339,13 +3467,10 @@ impl<'m> Sess<'m> {
                 let deg = self.units_deg(a);
                 let to = match a.get("to") {
                     Some(Value::String(s)) if s == "open" => GRIP_RANGE.1,
-                    // 닫기: 두 패드 사이 물체가 있으면 그 폭 − SQUEEZE 까지(plan pick 과 같은 쥐는 세기), 없으면 끝까지
-                    Some(Value::String(s)) if s == "close" => match pads_span(&self.rig) {
-                        Some((_, w)) => self.info.jaw.angle_for(w - SQUEEZE).max(GRIP_RANGE.0),
-                        None => GRIP_RANGE.0,
-                    },
+                    // 닫기: 끝까지 명령하고, 물체에 막히면 실행기가 닿은 틈 − SQUEEZE 로 조인 뒤 HOLD_FRAC 힘으로 쥔다
+                    Some(Value::String(s)) if s == "close" => GRIP_RANGE.0,
                     Some(Value::Number(n)) => n.as_f64().map(|x| if deg { x.to_radians() } else { x }).unwrap(),
-                    _ => return Err("grip: to = \"open\", \"close\" (squeezes the object between the pads to its width minus 8 mm) or an angle".into()),
+                    _ => return Err("grip: to = \"open\", \"close\" (closes until the jaws meet the object, squeezes 2.5 mm, then holds at half the servo torque) or an angle".into()),
                 };
                 let from = self.cur.target;
                 let mut q = from;

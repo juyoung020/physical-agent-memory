@@ -13,6 +13,16 @@ const ROUNDS: usize = 12;
 /// 묶음 판정: 집게 끝이 닫는 · 여는 키에서 이만큼 안이면 같은 국면(m)
 const NEAR: f64 = 0.10;
 
+/// 흔들기 사본: 대상 물체를 x · y 로 ±10 mm, 세로축으로 ±10° 옮긴 시작(기억의 가운데 오차 · 팔 오차를 견디나)
+const JITTER: [(&str, [f64; 3]); 6] = [
+    ("x+10mm", [0.01, 0.0, 0.0]),
+    ("x-10mm", [-0.01, 0.0, 0.0]),
+    ("y+10mm", [0.0, 0.01, 0.0]),
+    ("y-10mm", [0.0, -0.01, 0.0]),
+    ("yaw+10", [0.0, 0.0, 0.174_532_925]),
+    ("yaw-10", [0.0, 0.0, -0.174_532_925]),
+];
+
 /// 평가한 프로그램 하나
 #[derive(Clone)]
 struct Ev {
@@ -66,6 +76,11 @@ fn prog_json(keys: &[Seg], base: &Value) -> Value {
         }
     }
     j
+}
+
+/// 돌려줄 때와 같은 반올림(0.01°, 0.01 s)을 한 키: 고르기 · 고치기는 이것을 돌려, 돌려준 프로그램이 곧 검증한 프로그램이다
+fn rounded(keys: &[Seg]) -> Vec<Seg> {
+    keys.iter().map(|s| Seg { label: s.label.clone(), t0: r2(s.t0), t1: r2(s.t1), q: s.q.map(|x| r2(x.to_degrees()).to_radians()) }).collect()
 }
 
 /// 에이전트에게 돌려줄 키(도, 0.01)
@@ -323,6 +338,7 @@ impl<'m> Sess<'m> {
                 || Rig::new(model, info, &q0).ok(),
                 |rig, (name, keys)| {
                     let rig = rig.as_mut()?;
+                    let keys = rounded(&keys);
                     let prog = compile(&prog_json(&keys, base), &start.target, false, &vmax, &amax).ok()?;
                     let (out, park) = simulate_auto(rig, robot, start, rest, &prog, goal, &o);
                     let dur = prog.segs.last().map_or(0.0, |s| s.t1);
@@ -522,8 +538,8 @@ impl<'m> Sess<'m> {
         let u2 = [uo[0] / un, uo[1] / un];
         let hgt = ps.hi[2] - ps.lo[2];
         let zt = (ps.hi[2] - (0.025f64).min(0.6 * hgt)).max(ps.lo[2] + self.info.jaw.jaw.below + 0.003);
-        let s0 = ps.extent_through(zt, g.ms.c, u2)?.0;
-        let cl = self.info.jaw.jaw.clear;
+        let (s0, s1) = ps.extent_through(zt, g.ms.c, u2)?;
+        let cl = geom::margin_for(s1 - s0, self.info.jaw.jaw.max_open).unwrap_or(geom::GRIP_MARGIN / 4.0);
         let want = self.rig.to_world(ti, [g.ms.c[0] + u2[0] * (s0 - cl), g.ms.c[1] + u2[1] * (s0 - cl), zt]);
         let d = kin::sub(want, tcp.p);
         if kin::norm(d) < 0.003 {
@@ -534,13 +550,11 @@ impl<'m> Sess<'m> {
 
     /// 붓기 자세: 쥔 그릇을 세운 채 입술(부을 쪽 테)이 받는 그릇 입구 위에 오게 나르는 자세(carry)와, 그 입술을 축으로
     /// 부을 쪽으로 θ 만큼 기울인 자세(pour). 부을 방향 8 개 × 세로축 돌림 12 개 × θ 2 개를 IK(위치 + 자세 최소제곱)로 풀어 잔차가 작은 6 개
-    fn pour_poses(&self, ti: usize, pi: usize, bc: V3, grip: &Pose, seed: [f64; 5]) -> Vec<(String, [f64; 5], [f64; 5])> {
-        let src = &self.info.geo[ti].ms;
-        let dst = &self.info.geo[pi].ms;
+    fn pour_poses(&self, (src, _): (&Shape, (M3, V3)), (dst, (rd, td)): (&Shape, (M3, V3)), bc: V3, grip: &Pose, seed: [f64; 5]) -> Vec<(String, [f64; 5], [f64; 5])> {
         let r_src = src.hollow.as_ref().map_or(0.5 * (src.hi[0] - src.lo[0]).min(src.hi[1] - src.lo[1]), |h| h.r_in + h.wall);
         let h_src = src.hi[2] - src.lo[2];
         let r_dst = dst.hollow.as_ref().map_or(0.03, |h| h.r_in);
-        let top = self.rig.to_world(pi, [dst.c[0], dst.c[1], dst.hi[2]]);
+        let top = kin::add(kin::mv(&rd, [dst.c[0], dst.c[1], dst.hi[2]]), td);
         let robot = &self.robot;
         let seeds = |p: V3, first: [f64; 5]| {
             let mut s = vec![first];
@@ -660,6 +674,71 @@ impl<'m> Sess<'m> {
         c
     }
 
+    /// 시작 상태에서 물체 ti 를 (dx, dy) 옮기고 몸체 원점 둘레로 yaw 돌린 것(그 그릇의 물도 같이)
+    fn jittered(&self, start: &Snap, ti: usize, d: [f64; 3]) -> Snap {
+        let mut s = start.clone();
+        let a = self.info.obj_adr[ti].0;
+        let o = [s.qpos[a], s.qpos[a + 1], s.qpos[a + 2]];
+        let (h, c) = (0.5 * d[2]).sin_cos();
+        let q = [s.qpos[a + 3], s.qpos[a + 4], s.qpos[a + 5], s.qpos[a + 6]];
+        // (c, 0, 0, h) ⊗ q
+        let nq = [c * q[0] - h * q[3], c * q[1] - h * q[2], c * q[2] + h * q[1], c * q[3] + h * q[0]];
+        s.qpos[a] += d[0];
+        s.qpos[a + 1] += d[1];
+        s.qpos[a + 3..a + 7].copy_from_slice(&nq);
+        if self.info.liq.as_ref().is_some_and(|l| l.src == ti) {
+            for p in s.liq.chunks_mut(6) {
+                let r = rz([p[0] - o[0], p[1] - o[1], p[2] - o[2]], d[2]);
+                p[0] = o[0] + r[0] + d[0];
+                p[1] = o[1] + r[1] + d[1];
+            }
+        }
+        s
+    }
+
+    /// 흔들기: 같은 프로그램을 JITTER 시작 6 개에서 모든 코어로 돌려 몇 개가 되나
+    fn robust_of(&self, start: &Snap, goal: &Goal, base: &Value, keys: &[Seg]) -> Value {
+        let Some(ti) = goal.target.filter(|&i| i < self.info.obj_body.len()) else {
+            return json!({"why": "no goal.target"});
+        };
+        let (model, info, robot, rest, q0) = (self.model, self.info, &self.robot, &self.rest, self.scene.q0);
+        let o = RunOpt { level: 1, trace: None, until: None, full: false };
+        let (vmax, amax) = (self.vmax, self.amax);
+        let keys = rounded(keys);
+        let starts: Vec<(&str, Snap)> = JITTER.iter().map(|(n, d)| (*n, self.jittered(start, ti, *d))).collect();
+        let res: Vec<(&str, Value)> = starts
+            .into_par_iter()
+            .map_init(
+                || Rig::new(model, info, &q0).ok(),
+                |rig, (name, st)| {
+                    let rig = rig.as_mut()?;
+                    let prog = compile(&prog_json(&keys, base), &st.target, false, &vmax, &amax).ok()?;
+                    let (out, _) = simulate_auto(rig, robot, &st, rest, &prog, goal, &o);
+                    Some((name, out.report))
+                },
+            )
+            .flatten()
+            .collect();
+        let passed = res.iter().filter(|r| r.1["ok"] == json!(true)).count();
+        let fails: serde_json::Map<String, Value> = res.iter().filter(|r| r.1["ok"] != json!(true)).map(|(n, r)| (n.to_string(), r["verdict"].clone())).collect();
+        json!({"passed": passed, "of": JITTER.len(), "jitter": "target moved ±10 mm in x and y and turned ±10°", "fails": fails})
+    }
+
+    /// robust: 프로그램 하나를 대상 물체 흔들기 사본(±10 mm, ±10°)에서 돌린다
+    pub(super) fn robust_cmd(&mut self, a: &Value) -> Result<Value, String> {
+        let wall = Instant::now();
+        let p = a.get("program").ok_or("robust: program (a run program with goal.target)")?;
+        known(p, "robust: program", RUN_F)?;
+        let deg = self.units_deg(p);
+        let (start, _) = self.start_of(p, "reset")?;
+        let goal = self.goal_full(p)?;
+        let prog = compile(p, &start.target, deg, &self.vmax, &self.amax)?;
+        let mut out = self.robust_of(&start, &goal, p, &prog.segs);
+        out["ok"] = json!(true);
+        out["wall_ms"] = json!(r1(wall.elapsed().as_secs_f64() * 1000.0));
+        Ok(out)
+    }
+
     /// 결과 한 꼴(solve · draft 같이)
     fn solved_json(&self, ev: &Ev, orig: &[Seg], goal_v: &Value, runs: usize, rounds: usize, trail: Vec<Value>, wall: Instant) -> Value {
         json!({"ok": ev.ok(), "verdict": ev.rep["verdict"], "runs": runs, "rounds": rounds, "threads": rayon::current_num_threads(),
@@ -726,9 +805,24 @@ impl<'m> Sess<'m> {
             Some(v) => Some(self.scene_index(v, "draft: pour_into")?),
             None => None,
         };
+        // 계획에 쓰는 모양: 기억 물체면 기억 메쉬(실물 팔이 가진 것), 장면 물체면 장면 메쉬. 물리 판정만 맞춘 시뮬 물체로
+        let known = |v: &Value| -> Result<(Shape, (M3, V3)), String> {
+            let q = match v.as_str().filter(|s| s.starts_with('O')) {
+                Some(m) => json!({"mem": m}),
+                None => json!({"id": self.scene_index(v, "draft")?}),
+            };
+            let tg = self.target_of(&q)?;
+            let (sh, _, tf, ..) = self.target_geo(&tg);
+            Ok((sh.clone(), tf))
+        };
+        let (k_src, tf_src) = known(tv)?;
+        let k_dst = match a.get("pour_into") {
+            Some(v) => Some(known(v)?),
+            None => None,
+        };
         if let Some(pi) = pour {
-            if pi >= self.info.obj_body.len() || pi == ti || self.info.geo[pi].ms.hollow.is_none() {
-                return Err(format!("draft: pour_into {pi} must be another open vessel in the scene"));
+            if pi >= self.info.obj_body.len() || pi == ti || k_dst.as_ref().is_none_or(|d| d.0.hollow.is_none()) {
+                return Err(format!("draft: pour_into {} must be another open vessel (its shape here has no open top)", a["pour_into"]));
             }
         }
         let place_given: Option<[f64; 2]> = a.get("place_mm").and_then(|x| serde_json::from_value::<[f64; 2]>(x.clone()).ok()).map(|p| p.map(|x| x / 1000.0));
@@ -766,9 +860,12 @@ impl<'m> Sess<'m> {
         let tilt_of = |q: &[f64; 6]| (-kin::col(&robot.tcp(q).r, 0)[2]).clamp(-1.0, 1.0).acos().to_degrees();
         let ik = |p: V3, u: V3, seed: [f64; 5], tilt: f64| ik_pinch(robot, c_tcp, p, u, &seeds_at(p, seed), Some(tilt)).or_else(|| ik_pinch(robot, c_tcp, p, u, &seeds_at(p, seed), None)).map(|x| x.0);
         // 몸통 가운데 밑면(놓을 자리 기준), 지금 긴 축 방향
-        let g = &self.info.geo[ti].ms;
-        let bc = self.rig.to_world(ti, [g.c[0], g.c[1], g.lo[2]]);
-        let (_, l, ..) = self.rig.obj_frame(ti);
+        let w_src = |p: V3| kin::add(kin::mv(&tf_src.0, p), tf_src.1);
+        let bc = w_src([k_src.c[0], k_src.c[1], k_src.lo[2]]);
+        // 긴 축: 가장 좁은 폭 방향에 수직
+        let zmid = 0.5 * (k_src.lo[2] + k_src.hi[2]);
+        let na = k_src.widths(zmid).1.to_radians() + std::f64::consts::FRAC_PI_2;
+        let l = kin::mv(&tf_src.0, [na.cos(), na.sin(), 0.0]);
         let yaw0 = l[1].atan2(l[0]);
         // 붓기만 하면 놓을 자리 = 처음 자리
         let place = place_given.unwrap_or([bc[0], bc[1]]);
@@ -862,10 +959,10 @@ impl<'m> Sess<'m> {
                 let approaches: [(&str, Vec<[f64; 6]>); 3] = [("direct", vec![]), ("rise", vec![rise(&rest)]), ("rise, swing", vec![rise(&rest), rise(&pre)])];
                 let mut transits: Vec<(String, Vec<[f64; 6]>)> = vec![("direct".into(), vec![]), ("up".into(), vec![ul]), ("up, swing".into(), vec![ul, ua]), ("up, over".into(), vec![ul, mid])];
                 // 붓기: 지나기 자리에 carry → pour → hold → untilt(나르는 자세로 되돌림)
-                if let Some(pi) = pour {
+                if pour.is_some() {
                     let tip_pose = robot.tcp(&qg);
                     transits = self
-                        .pour_poses(ti, pi, bc, &tip_pose, q5(&ql))
+                        .pour_poses((&k_src, tf_src), k_dst.as_ref().map(|d| (&d.0, d.1)).ok_or("draft: pour_into")?, bc, &tip_pose, q5(&ql))
                         .into_iter()
                         .map(|(nm, qc, qpour)| {
                             let (c, pr) = (with(qc, gc), with(qpour, gc));
@@ -976,6 +1073,10 @@ impl<'m> Sess<'m> {
         let rounds = trail.len();
         let mut out = self.solved_json(&ev, &orig, &gv, runs, rounds, trail, wall);
         out["chosen"] = json!(name);
+        if ev.ok() {
+            out["robust"] = self.robust_of(&start, &goal, &base, &ev.keys);
+            out["wall_ms"] = json!(r1(wall.elapsed().as_secs_f64() * 1000.0));
+        }
         out.as_object_mut().map(|m| m.remove("changed"));
         self.keep_last(&start, &ev, &goal);
         Ok(out)

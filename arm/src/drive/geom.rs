@@ -468,6 +468,7 @@ impl Geo {
 // ------------------------------------------------------------------ 모양 재기
 
 /// 높이 하나의 둥근 몸통 단면 재기: 방위마다 재료 구간
+#[derive(Clone)]
 pub struct Prof {
     pub z: f64,
     pub area: f64,
@@ -482,6 +483,7 @@ pub struct Prof {
     protr: Vec<usize>,
 }
 
+#[derive(Clone)]
 pub struct Hollow {
     pub r_in: f64,
     pub wall: f64,
@@ -490,6 +492,7 @@ pub struct Hollow {
     pub rim_z: f64,
 }
 
+#[derive(Clone)]
 pub struct Handle {
     /// 몸통 가운데에서 본 방위(rad, 물체 틀)와 퍼진 각(도)
     pub bearing: f64,
@@ -506,6 +509,7 @@ pub struct Handle {
     pub hole: Option<(f64, f64, f64)>,
 }
 
+#[derive(Clone)]
 pub struct Shape {
     pub lo: V3,
     pub hi: V3,
@@ -869,7 +873,17 @@ impl Shape {
 
 // ------------------------------------------------------------------ 쥘 자리
 
-/// 집게 턱 크기(m, 집게 기준점 틀): 고정 · 움직이는 턱 두께(닫는 축), 옆 반 폭, 기준점 아래 손끝까지, 기준점 위 패드 길이, 가장 큰 벌림, 옆 여유
+/// 쥘 때 두 턱 바깥 여유(m, 턱마다 같은 값): 기억 물체의 가운데 오차(모델 깊이 1–2 cm)와 팔 오차를 덮는다.
+/// plan pick · grasps · draft · drive 가 모두 이 값 하나를 쓴다. 벌림이 모자라면 남는 만큼(두 턱 같게), 그것이 이 값의 1/4 보다 작으면 못 쥔다
+pub const GRIP_MARGIN: f64 = 0.015;
+
+/// 폭 w 를 가장 큰 벌림 max_open 으로 쥘 때 턱마다 여유(m): GRIP_MARGIN, 모자라면 남는 만큼. 못 쥐면 None
+pub fn margin_for(w: f64, max_open: f64) -> Option<f64> {
+    let c = GRIP_MARGIN.min(0.5 * (max_open - w));
+    (c >= GRIP_MARGIN / 4.0).then_some(c)
+}
+
+/// 집게 턱 크기(m, 집게 기준점 틀): 고정 · 움직이는 턱 두께(닫는 축), 옆 반 폭, 기준점 아래 손끝까지, 기준점 위 패드 길이, 가장 큰 벌림
 #[derive(Clone, Copy)]
 pub struct Jaw {
     pub thick_f: f64,
@@ -878,7 +892,6 @@ pub struct Jaw {
     pub below: f64,
     pub len: f64,
     pub max_open: f64,
-    pub clear: f64,
     /// 움직이는 패드: 집게 각 차례로 (고정 패드 면에서 닫는 축 거리, 그 가장 가까운 점의 접근 축 자리 — 양수 = 기준점보다 손끝 쪽)
     pub mov: [[f64; 2]; 16],
 }
@@ -894,9 +907,11 @@ impl Jaw {
     }
 }
 
-/// 쥘 자리 하나(물체 틀): 종류, 기준점 높이, 지나는 점 m, 닫는 방향 u(고정 턱 → 움직이는 턱), 재료 끝 a · b(m 에서 u 따라), 닿는 점 · 닿는 면(옆, 높이)
+/// 쥘 자리 하나(물체 틀): 종류, 기준점 높이, 지나는 점 m, 닫는 방향 u(고정 턱 → 움직이는 턱), 재료 끝 a · b(m 에서 u 따라), 닿는 점 · 닿는 면(옆, 높이),
+/// 턱마다 여유 clear(GRIP_MARGIN, 벌림 · 옆 재료가 모자라면 남는 만큼)
 #[derive(Clone)]
 pub struct Pinch {
+    pub clear: f64,
     pub kind: &'static str,
     pub z_tip: f64,
     pub m: [f64; 2],
@@ -914,8 +929,8 @@ impl Pinch {
         self.b - self.a
     }
     /// 집게 기준점(고정 패드 안쪽 면) 자리: 고정 쪽 닿는 점에서 여유만큼 바깥, 높이 z_tip
-    pub fn tip(&self, clear: f64) -> V3 {
-        let s = self.a - clear;
+    pub fn tip(&self) -> V3 {
+        let s = self.a - self.clear;
         [self.m[0] + self.u[0] * s, self.m[1] + self.u[1] * s, self.z_tip]
     }
 }
@@ -956,7 +971,7 @@ impl Shape {
         if !a.is_finite() {
             return Err("no material between the jaws at the pad height".into());
         }
-        if b - a + 2.0 * jaw.clear > jaw.max_open {
+        if margin_for(b - a, jaw.max_open).is_none() {
             return Err(format!("too wide: {:.0} mm + clearance > max opening {:.0} mm", (b - a) * 1000.0, jaw.max_open * 1000.0));
         }
         let mut zm = z_tip;
@@ -974,9 +989,8 @@ impl Shape {
             b = nb;
         }
         let in_mov = |z: f64| (z - zm).abs() <= 0.009 + STEP_Z / 2.0;
-        // 턱 자리: 고정 턱 [a − 두께 − 여유, a), 움직이는 턱 (b, b + 여유 + 두께]. 패드 위(턱 몸)에서 덩어리가 a · b 밖으로 넓어지는 것도 막힘
-        let zf_lo = (a - jaw.thick_f - jaw.clear, a - 0.0005);
-        let zm_hi = (b + 0.0005, b + jaw.clear + jaw.thick_m);
+        // 턱 자리 여유: 고정 턱 바깥(a 쪽) · 움직이는 턱 바깥(b 쪽)으로 가장 가까운 재료까지 − 턱 두께. 패드 위(턱 몸)에서 덩어리가 a · b 밖으로 넓어지는 것도 막힘
+        let (mut room_f, mut room_m) = ((f64::INFINITY, 0.0), (f64::INFINITY, 0.0));
         for (z, _, e, others) in &rows {
             let h = (z - self.lo[2]) * 1000.0;
             let below_mov = *z < zm - 0.009 - STEP_Z / 2.0;
@@ -985,17 +999,31 @@ impl Shape {
                 all.push(*e);
             }
             for r in &all {
-                if r.1 >= zf_lo.0 && r.0 <= zf_lo.1 {
-                    return Err(format!("fixed-jaw side blocked by material {:.0} mm above the base", h));
+                if r.0 <= a - 0.0005 {
+                    let g = if r.1 >= a - 0.0005 { 0.0 } else { a - r.1 } - jaw.thick_f;
+                    if g < room_f.0 {
+                        room_f = (g, h);
+                    }
                 }
-                if !below_mov && r.1 >= zm_hi.0 && r.0 <= zm_hi.1 {
-                    return Err(format!("moving-jaw side blocked by material {:.0} mm above the base", h));
+                if !below_mov && r.1 >= b + 0.0005 {
+                    let g = if r.0 <= b + 0.0005 { 0.0 } else { r.0 - b } - jaw.thick_m;
+                    if g < room_m.0 {
+                        room_m = (g, h);
+                    }
                 }
             }
         }
-        if b - a + 2.0 * jaw.clear > jaw.max_open {
-            return Err(format!("too wide: {:.0} mm + clearance > max opening {:.0} mm", (b - a) * 1000.0, jaw.max_open * 1000.0));
+        let floor = GRIP_MARGIN / 4.0;
+        if room_f.0 < floor {
+            return Err(format!("fixed-jaw side blocked by material {:.0} mm above the base", room_f.1));
         }
+        if room_m.0 < floor {
+            return Err(format!("moving-jaw side blocked by material {:.0} mm above the base", room_m.1));
+        }
+        let Some(open_c) = margin_for(b - a, jaw.max_open) else {
+            return Err(format!("too wide: {:.0} mm + clearance > max opening {:.0} mm", (b - a) * 1000.0, jaw.max_open * 1000.0));
+        };
+        let clear = open_c.min(room_f.0).min(room_m.0);
         // 닿는 곳: 끝에서 1.5 mm 안의 (높이, 옆) 범위
         let patch = |fixed: bool| -> (V3, [f64; 2]) {
             let (mut z0, mut z1, mut o0, mut o1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
@@ -1013,7 +1041,7 @@ impl Shape {
         };
         let (fp, pf) = patch(true);
         let (mp, pm) = patch(false);
-        Ok(Pinch { kind, z_tip, m, u, a, b, fixed_pt: fp, moving_pt: mp, patch_f: pf, patch_m: pm })
+        Ok(Pinch { clear, kind, z_tip, m, u, a, b, fixed_pt: fp, moving_pt: mp, patch_f: pf, patch_m: pm })
     }
 
     /// 쥘 자리 후보 전부(물체 틀): across(몸통 가로질러, 방향 10° 마다 · 두 턱 바꿔), rim(열린 그릇의 벽, 방위 15° 마다), handle(손잡이 막대를 옆으로 · 구멍으로).
@@ -1189,7 +1217,7 @@ mod tests {
         assert_eq!(s.part([0.0, 0.0405, 0.04], None), "outer wall");
         assert_eq!(s.part([0.0, 0.0348, 0.04], None), "inner wall");
         assert_eq!(s.part([0.058, 0.0, 0.04], None), "handle");
-        let jaw = Jaw { thick_f: 0.019, thick_m: 0.017, half_w: 0.0085, below: 0.006, len: 0.034, max_open: 0.068, clear: 0.004, mov: std::array::from_fn(|k| [k as f64 * 0.005, -(0.005 + 0.002 * k as f64)]) };
+        let jaw = Jaw { thick_f: 0.019, thick_m: 0.017, half_w: 0.0085, below: 0.006, len: 0.034, max_open: 0.068, mov: std::array::from_fn(|k| [k as f64 * 0.005, -(0.005 + 0.002 * k as f64)]) };
         let (ok, why) = s.candidates(&jaw);
         assert!(why.iter().any(|w| w.0.starts_with("across: too wide")), "80 mm body is wider than 68 mm: {why:?}");
         let rim = ok.iter().find(|p| p.kind == "rim").unwrap_or_else(|| panic!("rim pinch: {why:?}"));

@@ -6,6 +6,7 @@
 //!
 //! 물체 모양은 기억의 물체 점(`objects/O<id>_points.ply`)에서 잰다: 바닥 위 점의 가로 주축(PCA) · 3–97 % 폭 · 95 % 높이.
 //! 집게 벌림은 팔 메쉬에서 잰다: 집게 기준점 둘레 두 턱 꼭짓점의 닫는 축 방향 틈.
+use crate::drive::{GRIP_MARGIN, margin_for};
 use crate::phys;
 use crate::sim::{self, Renderer};
 use kin::{V3, Robot};
@@ -17,10 +18,6 @@ const JAW_MOVING: &str = "moving_jaw_so101_v1";
 const JAW_FIXED: &str = "wrist_roll_follower_so101_v1";
 /// 집게 관절 범위(rad, MJCF)
 const GRIP_RANGE: (f64, f64) = (-0.1745, 1.7453);
-/// 물체 옆 여유: 벌림 ≥ 폭 + 이것
-const GRIP_CLEAR: f64 = 0.012;
-/// 기억에서 집을 때는 폭 + GRIP_CLEAR 에 이만큼(m) 더 벌린다(기억의 폭은 1–2 cm 작게 잡히기도 한다; 최대로 벌려도 모자라면 최대로)
-const OPEN_SLACK: f64 = 0.02;
 /// 다른 물체 상자를 이만큼 키워 본다(m)
 const MARGIN: f64 = 0.01;
 /// 집는 자리에서 접근 축을 거슬러 물러선 접근 자세 후보(m)
@@ -29,8 +26,6 @@ const PRE_BACK: [f64; 3] = [0.10, 0.07, 0.05];
 const RISE: f64 = 0.08;
 /// 들기 높이 후보(집는 자리 위, m): 앞 것부터 IK 가 풀리는 첫 높이
 const LIFT_UP: [f64; 3] = [0.12, 0.09, 0.07];
-/// 쥐는 세기: 닫힌 각에서 두 턱 벌림 = 폭 − 이것(m). 물리에서 3 mm 로만 되는 집기보다 8 mm 로만 되는 집기가 많다
-const SQUEEZE: f64 = crate::drive::SQUEEZE;
 /// 집는 자세 · 닫힌 자세에서 두 턱 가장 낮은 꼭짓점이 책상 위 이만큼(m) 이상
 const JAW_FLOOR: f64 = 0.003;
 /// 구간마다 관절 보간 걸음
@@ -354,15 +349,6 @@ impl<'a> Gripper<'a> {
     fn pad_open(&self, want: f64) -> Option<f64> {
         self.pads.iter().find(|x| x.1 >= want).map(|x| x.0)
     }
-    /// 패드 틈이 want 가 되는 집게 각(표 사이는 곧게, 끝까지 닫아도 넓으면 가장 닫힌 각)
-    fn pad_close(&self, want: f64) -> f64 {
-        let t = &self.pads;
-        match t.iter().position(|x| x.1 >= want) {
-            None => t.last().map_or(GRIP_RANGE.1, |x| x.0),
-            Some(0) => t[0].0,
-            Some(k) => t[k - 1].0 + (t[k].0 - t[k - 1].0) * (want - t[k - 1].1) / (t[k].1 - t[k - 1].1).max(1e-9),
-        }
-    }
     /// 패드가 벌어지는 가장 큰 틈(m)
     fn pad_max(&self) -> f64 {
         self.pads.iter().map(|x| x.1).fold(0.0, f64::max)
@@ -398,7 +384,7 @@ pub fn objects(mem: &Path, floor_z: f64, robot_xml: &Path) -> Result<Value, Stri
                 "z_range_mm": [r1(o.bottom * 1000.0), r1(o.top * 1000.0)],
                 "long_axis_deg": r1(o.yaw.to_degrees()),
                 "dist_from_base_mm": r1(o.c[0].hypot(o.c[1]) * 1000.0),
-                "graspable_width": o.wid + GRIP_CLEAR <= open,
+                "graspable_width": margin_for(o.wid, open).is_some(),
                 "shape_points": o.n_pts,
                 "shape_from": if o.from_mesh { "mesh" } else { "points" },
             })
@@ -421,13 +407,13 @@ type Ik<'a> = dyn Fn(V3, V3, &[f64; 5]) -> Option<([f64; 5], f64)> + 'a;
 
 /// 집는 자세: IK → 손목 돌림(닫는 축을 물체 부축에) → 턱 틈 가운데를 물체 가운데로 옮겨 다시 IK.
 /// (관절, 집게 기준점 목표, IK 오차 m, 벌린 집게 각)
-fn grasp_ik(robot: &Robot, ik: &Ik, g: &Gripper, t: &Obj, slack: f64, a: V3, gz: f64, seed: &[f64; 5]) -> Option<([f64; 5], V3, f64, f64)> {
+fn grasp_ik(robot: &Robot, ik: &Ik, g: &Gripper, t: &Obj, margin: f64, a: V3, gz: f64, seed: &[f64; 5]) -> Option<([f64; 5], V3, f64, f64)> {
     // 손목 돌림은 닫는 축이 물체 부축에 가장 맞는 각을 먼저, 못 풀면 반 바퀴 돌린 각(두 턱이 바뀌어 기준점이 물체 반대쪽으로 옮겨진다:
     // 팔이 닿는 띠가 좁은 받침 위로 넘겨 뻗기에서 그쪽이 닿기도 한다)
-    [false, true].into_iter().find_map(|flip| grasp_ik_roll(robot, ik, g, t, slack, a, gz, seed, flip))
+    [false, true].into_iter().find_map(|flip| grasp_ik_roll(robot, ik, g, t, margin, a, gz, seed, flip))
 }
 
-fn grasp_ik_roll(robot: &Robot, ik: &Ik, g: &Gripper, t: &Obj, slack: f64, a: V3, gz: f64, seed: &[f64; 5], flip: bool) -> Option<([f64; 5], V3, f64, f64)> {
+fn grasp_ik_roll(robot: &Robot, ik: &Ik, g: &Gripper, t: &Obj, margin: f64, a: V3, gz: f64, seed: &[f64; 5], flip: bool) -> Option<([f64; 5], V3, f64, f64)> {
     let mut tgt = [t.c[0], t.c[1], gz];
     let mut q = *seed;
     let mut grip_open = GRIP_RANGE.1;
@@ -451,7 +437,7 @@ fn grasp_ik_roll(robot: &Robot, ik: &Ik, g: &Gripper, t: &Obj, slack: f64, a: V3
         q[4] = bq;
         // 찾은 각이면 open_for 가 이미 잰 틈 가운데를 그대로 쓴다
         // 벌림은 패드 틈으로(물체에 닿는 면), 틈 가운데 자리는 턱 메쉬로
-        grip_open = g.pad_open(t.wid + GRIP_CLEAR + slack).unwrap_or(GRIP_RANGE.1);
+        grip_open = g.pad_open(t.wid + 2.0 * margin).unwrap_or(GRIP_RANGE.1);
         let qq = [q[0], q[1], q[2], q[3], q[4], grip_open];
         let mid = g.gap(&qq).1;
         let c = g.close_axis(&qq);
@@ -462,10 +448,6 @@ fn grasp_ik_roll(robot: &Robot, ik: &Ik, g: &Gripper, t: &Obj, slack: f64, a: V3
     Some((qg, tgt, err, grip_open))
 }
 
-/// 닫힌 각: 두 패드 틈이 폭 − SQUEEZE 가 되는 각(drive grip close · grasps · draft 와 같은 쥐는 세기)
-fn close_for(g: &Gripper, _qg: &[f64; 5], grip_open: f64, wid: f64) -> f64 {
-    g.pad_close(wid - SQUEEZE).clamp(GRIP_RANGE.0, grip_open)
-}
 
 /// 풀린 집는 자세
 struct Grasp {
@@ -478,11 +460,12 @@ struct Grasp {
 
 /// grasp_ik + 닫힌 각 + 턱 바닥 조건: 벌린 자세 · 닫힌 자세의 두 턱 가장 낮은 꼭짓점이 책상 + JAW_FLOOR 아래면
 /// 모자란 만큼(+1 mm) 집는 높이를 올려 다시 푼다(4 번까지, 윗면을 넘으면 그만). Err = 실패 이름(grasp_ik · jaw_floor)
-fn grasp_at(robot: &Robot, ik: &Ik, g: &Gripper, t: &Obj, slack: f64, a: V3, gz: f64, seed: &[f64; 5]) -> Result<Grasp, &'static str> {
+fn grasp_at(robot: &Robot, ik: &Ik, g: &Gripper, t: &Obj, margin: f64, a: V3, gz: f64, seed: &[f64; 5]) -> Result<Grasp, &'static str> {
     let mut z = gz;
     for _ in 0..4 {
-        let (qg, tgt, err, open) = grasp_ik(robot, ik, g, t, slack, a, z, seed).ok_or("grasp_ik")?;
-        let close = close_for(g, &qg, open, t.wid);
+        let (qg, tgt, err, open) = grasp_ik(robot, ik, g, t, margin, a, z, seed).ok_or("grasp_ik")?;
+        // 닫는 명령은 끝까지(drive 와 같다): 물리는 닿은 데서 막히고, 0.2 s 뒤부터 집게 실행기가 힘을 낮춰 쥔다(기억의 폭이 틀려도 닿는 데서 멈춤)
+        let close = GRIP_RANGE.0;
         let full = |gr: f64| [qg[0], qg[1], qg[2], qg[3], qg[4], gr];
         let lack = kin::DESK_Z + JAW_FLOOR - g.lowest(&full(open)).min(g.lowest(&full(close)));
         if lack <= 0.0 {
@@ -581,7 +564,7 @@ fn ik_for(robot: &Robot, free: bool, over: bool) -> impl Fn(V3, V3, &[f64; 5]) -
 
 /// 후보 경로를 모두 만든다(IK 가 풀리고 관절 범위 안인 것만). 충돌은 물리가 본다.
 /// 앞으로 뻗기는 기울기 × 방위 × 높이, 받침 위로 넘겨 뻗기는 기울기를 풀이에 맡기고 높이만 바꾼다
-fn candidates(robot: &Robot, g: &Gripper, t: &Obj, slack: f64, bear: f64, configs: &[(&'static str, [f64; 5])], start: [f64; 6], rise: Option<[f64; 6]>, g0: f64) -> Vec<Cand> {
+fn candidates(robot: &Robot, g: &Gripper, t: &Obj, margin: f64, bear: f64, configs: &[(&'static str, [f64; 5])], start: [f64; 6], rise: Option<[f64; 6]>, g0: f64) -> Vec<Cand> {
     let full = |j: &[f64; 5], gr: f64| [j[0], j[1], j[2], j[3], j[4], gr];
     let in_range = |q: &[f64; 6]| (0..5).all(|k| q[k] >= robot.limits[k].0 && q[k] <= robot.limits[k].1) && q[5] >= GRIP_RANGE.0 && q[5] <= GRIP_RANGE.1;
     let h = t.top - kin::DESK_Z;
@@ -604,7 +587,7 @@ fn candidates(robot: &Robot, g: &Gripper, t: &Obj, slack: f64, bear: f64, config
             let a: V3 = [tl.sin() * ph.cos(), tl.sin() * ph.sin(), -tl.cos()];
             {
                 let gz = (t.top - depth.min(h / 2.0)).max(kin::DESK_Z + 0.008);
-                let Ok(gr) = grasp_at(robot, &ik, g, t, slack, a, gz, &home) else { return out };
+                let Ok(gr) = grasp_at(robot, &ik, g, t, margin, a, gz, &home) else { return out };
                 let (qg, tgt) = (gr.qg, gr.tgt);
                 let (a, tilt) = if free {
                     let a = kin::col(&robot.tcp(&full(&qg, 0.0)).r, 0);
@@ -649,8 +632,6 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     let g = Gripper::new(&rd, &robot).with_pads(open?);
     let open = max_open(&g);
     let (objs, src_scene) = src?;
-    // 기억의 폭은 작게 잡히기도 해서 더 벌린다(장면 물체는 폭이 정확)
-    let slack = if src_scene.is_some() { 0.0 } else { OPEN_SLACK };
     let Some(t) = objs.iter().find(|x| x.id == o.id) else {
         return Ok((json!({"status": "not_found", "id": o.id, "ids": objs.iter().map(|x| x.id).collect::<Vec<_>>()}), vec![]));
     };
@@ -670,9 +651,10 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     };
     let obj = json!({"id": t.id, "name": t.name, "center_mm": [r1(t.c[0] * 1000.0), r1(t.c[1] * 1000.0)],
         "width_mm": r1(t.wid * 1000.0), "height_mm": r1((t.top - kin::DESK_Z) * 1000.0)});
-    if t.wid + GRIP_CLEAR > open {
-        return Ok((json!({"status": "too_wide", "object": obj, "gripper_max_open_mm": r1(open * 1000.0), "need_mm": r1((t.wid + GRIP_CLEAR) * 1000.0)}), vec![]));
-    }
+    // 두 턱 바깥 여유(drive 의 grasps · draft 와 같은 값): 기억의 가운데 · 폭 오차를 덮게 벌림 가운데를 물체 가운데에
+    let Some(margin) = margin_for(t.wid, open) else {
+        return Ok((json!({"status": "too_wide", "object": obj, "gripper_max_open_mm": r1(open * 1000.0), "need_mm": r1((t.wid + GRIP_MARGIN / 2.0) * 1000.0)}), vec![]));
+    };
     // 집는 높이: 윗면에서 2.5 cm(낮은 물체는 높이 절반) 아래, 책상 8 mm 위까지
     let h = t.top - kin::DESK_Z;
     let gz = (t.top - (0.025f64).min(h / 2.0)).max(kin::DESK_Z + 0.008);
@@ -707,7 +689,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                 let ik = ik_for(&robot, free, over);
                 let tl = tilt_deg.to_radians();
                 let a: V3 = [tl.sin() * bear.cos(), tl.sin() * bear.sin(), -tl.cos()];
-                let gr = match grasp_at(&robot, &ik, &g, t, slack, a, gz, &home) {
+                let gr = match grasp_at(&robot, &ik, &g, t, margin, a, gz, &home) {
                     Ok(x) => x,
                     Err(f) => {
                         tried.push(json!({"config": cfg, "tilt_deg": tilt_deg, "fail": f}));
@@ -784,7 +766,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     if let (Some(model), Some(ti)) = (model, truth_t) {
         let t_batch = std::time::Instant::now();
         let mut cands: Vec<Cand> = best_wps.iter().map(|w| Cand { config: if out["grasp"]["config"] == "over" { "over" } else { "front" }, tilt: out["grasp"]["tilt_deg"].as_f64().unwrap_or(0.0), az: 0.0, depth: 0.025, pre: out["grasp"]["pre_back_mm"].as_f64().unwrap_or(0.0) / 1000.0, wps: w.clone(), grasp: out["grasp"].clone() }).collect();
-        cands.extend(candidates(&robot, &g, t, slack, bear, &configs, start, rise, q0[5]));
+        cands.extend(candidates(&robot, &g, t, margin, bear, &configs, start, rise, q0[5]));
         out["physics"] = match model {
             Ok(m) => match phys::batch(&m, &start, &cands.iter().map(|c| c.wps.clone()).collect::<Vec<_>>(), ti) {
                 Ok(runs) => {

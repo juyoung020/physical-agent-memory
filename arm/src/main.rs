@@ -462,7 +462,7 @@ fn main() {
             }
         }
     } else if !a.replay.is_empty() {
-        let mut hold = held::RealTracker::default();
+        let mut hold = held::RealTracker::new(drive::pad_gaps(&a.robot).unwrap_or_else(|e| fail(&e)));
         for r in &a.replay {
             let items = source::load(r, a.lag).unwrap_or_else(|e| fail(&e));
             eprintln!("{}: {} 장", r.display(), items.len());
@@ -491,7 +491,7 @@ fn main() {
         }
     } else if let Some((servo, camera)) = &a.live {
         let live = source::start_live(servo.clone(), camera.clone());
-        let mut hold = held::RealTracker::default();
+        let mut hold = held::RealTracker::new(drive::pad_gaps(&a.robot).unwrap_or_else(|e| fail(&e)));
         let mut last = 0u64;
         let stop = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|sc| {

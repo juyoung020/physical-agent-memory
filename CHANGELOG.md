@@ -6,6 +6,11 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm drive` `robust` reruns a program with the target moved ±10 mm and turned ±10°, `draft` reports the same for its answer, and `arm/robust.sh` checks a fixed set of tasks that way.
+- `pam-arm drive` runs a gripper executor like the real arm's: close until the jaws stop on something, squeeze 2.5 mm, then hold at 70 % of the servo torque.
+- A grasp check after closing fails the run when the jaws meet nothing or stop at the wrong width, and says to open, lift, re-scan and retry.
+- Servo overload: a joint at 80 % or more of its torque for over 2 s fails the run, as the STS3215 protection would cut its torque.
+- Water in a vessel weighs on it.
 - The viewer arm follows the real or simulated arm at the servo rate (about 30 Hz real, 50 Hz in `drive --view`) through joint blocks between camera frames, and moves at an even speed.
 - An object a person takes away is marked `carried`; when it shows up elsewhere it keeps its id and records the old place (`moved_from`), and after 60 s unseen it becomes `gone`.
 - A person's hand or forearm reaching into a still wrist camera's view, and what it holds, is masked out of the object memory and the point map instead of becoming an object.
@@ -116,6 +121,14 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- `plan pick` closes the gripper fully and holds the object at 70 % of the servo torque, like `drive`.
+- Object masses use the object's own box, so a turned object weighs the same.
+- **호환 변경:** grasps keep 15 mm free on each side of the jaws (less only where the opening or nearby material leaves less), the same margin in `plan pick`, `grasps`, `draft` and `drive`, and grasps with a larger margin rank first.
+- **호환 변경:** grasps on a memory object are planned on the memory mesh alone (tip, width, shape, mass); the sim's true shape only decides the physics contacts.
+- **호환 변경:** every joint's torque limit is the STS3215 value in the arm model (2.94 N·m), and `grasps`, `draft` and `grip close` command the gripper fully closed for the executor to stop at contact.
+- Object masses come from a density per kind of object (mug, bowl, cereal box, crayons, tape, …) instead of one rule for all.
+- The real-arm grasp tracker judges the gripper by the pad gap, so a mug rim of 8–10 mm counts as held.
+- `arm/drive/pour_water.json` sets the mug down 0.7 mm from its goal with the water's weight in it.
 - The map quality yardstick keeps only surfaces the point map's facing rule accepts, and the gate baseline is re-measured with it (all four scenes, both depths).
 - **호환 변경:** `ondevice --stream` uses every frame of an arm stream without `--every`, so the live map and objects update with every camera frame.
 - **호환 변경:** a `pam-arm --sim … --out -` pipe runs in real time and skips frames whose depth comes too late, so the sim viewer no longer falls behind; `--fps` is gone.
@@ -190,15 +203,19 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - 3D desk map: range, edge and below-desk filtering, desk points snapped to the FK plane, multi-view keep/clear, exposure-matched colours and normals.
 - Viewer draws the desk map as lit, normal-oriented surfel discs with a desk edge and a 1 / 10 cm ruler; object labels show only confident objects and stay off on phones until tapped.
 - DA3 file depth keeps object heights (FK plane × ratio, γ = 1).
-- **Breaking:** embeddings are PE-Core (1024-d) instead of SigLIP2 (768-d); stored memories need a rebuild.
+- **호환 변경:** embeddings are PE-Core (1024-d) instead of SigLIP2 (768-d); stored memories need a rebuild.
 
 ### Removed
 - The COCO `person` depth mask, which never fired with the ObjectSAM segmenter.
 - Viewer: the reset and level buttons at the bottom right.
-- **Breaking:** ObjectSAM segmentation, the SigLIP2 viewer text encoder, Depth Anything V2 depth and the ONNX Runtime dependency; `--seg`, `--conf` and `pam depthcmp` are gone and `--ep` / `--threads` are ignored.
+- **호환 변경:** ObjectSAM segmentation, the SigLIP2 viewer text encoder, Depth Anything V2 depth and the ONNX Runtime dependency; `--seg`, `--conf` and `pam depthcmp` are gone and `--ep` / `--threads` are ignored.
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- The jaws centring the target while they close no longer count as pushing it before the grasp.
+- `draft` checks exactly the rounded program it returns.
+- A pour that spills any water fails.
+- `grasps` drops pinches whose pad would press on a face the collision model fills in (a handle hole), which are open on the real object.
 - `pam-arm drive` slows keys that are too fast to the speed limits and fails a run that misses its last key or holds a joint at its torque limit for over a second, instead of reporting it OK.
 - A failed live move in `pam-arm drive` (`move`, `moveto`, `grip`, `wait`, `traj`) leaves the session as it was instead of keeping knocked-over objects.
 - `pam-arm drive` `export` writes only OK runs within the speed limits.
