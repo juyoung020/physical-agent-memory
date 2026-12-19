@@ -290,7 +290,8 @@ fn rec_shots(robot: &Robot, grip: Option<&grip::Grip>, items: &[source::Item], s
         .par_iter()
         .enumerate()
         .filter(|(i, it)| {
-            let near = |j: usize| (0..5).map(|k| (items[j].state[k] - it.state[k]).abs()).fold(0.0, f64::max);
+            // 이웃 장면이 0.5 초 안일 때만 움직임 판단에 씀: --live 기록은 멈춘 자세마다 한 장이라 이웃이 몇 초 떨어진 다른 자세다
+            let near = |j: usize| if (items[j].t - it.t).abs() > 0.5 { 0.0 } else { (0..5).map(|k| (items[j].state[k] - it.state[k]).abs()).fold(0.0, f64::max) };
             let moving = (*i > 0 && near(i - 1) > 0.004) || (i + 1 < items.len() && near(i + 1) > 0.004);
             moving != still
         })
