@@ -48,11 +48,7 @@ fn views(r0: &Robot, grip: Option<&grip::Grip>, items: &[source::Item]) -> Vec<V
     items
         .par_iter()
         .filter_map(|it| {
-            let b = std::fs::read(crate::calib::depth_path(&it.jpg)).ok()?;
-            if b.len() != 640 * 480 * 2 {
-                return None;
-            }
-            let mut d: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let mut d = source::read_depth(&it.jpg).filter(|d| d.len() == 640 * 480)?;
             let q = kin::rec_to_rad(&it.state);
             if let Some(g) = grip {
                 g.clear(r0, &q, &intr, &mut d);

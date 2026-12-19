@@ -508,6 +508,8 @@ fn main() {
                     }
                 };
                 let name = it.jpg.to_string_lossy().into_owned();
+                // 깊이 카메라 기록(d_<n>.u16)이면 --depth cam 이 그 깊이를 씀
+                dp.give(source::read_depth(&it.jpg).as_deref());
                 match frame(&robot, grip.as_ref(), &mut hold, &mut dp, seq, it.t, &jpg, &name, &kin::rec_to_rad(&it.state)) {
                     Ok(f) => {
                         if !w.push(f) {

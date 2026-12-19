@@ -368,7 +368,7 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
         items.extend(source::load(r, 0.0)?);
     }
     // 깊이 카메라 기록: 깊이로 풂(무늬 없는 책상에서도)
-    if items.iter().any(|it| depth_path(&it.jpg).exists()) {
+    if items.iter().any(|it| source::depth_path(&it.jpg).exists()) {
         let out = opt("--out").map(PathBuf::from).unwrap_or_else(default_path);
         return crate::calib_depth::run(&r0, grip.as_ref(), &items, &out);
     }
@@ -468,12 +468,6 @@ fn record(servo: &str, camera: &str, secs: f64, r0: &Robot) -> Result<PathBuf, S
     }
     std::fs::write(dir.join("steps.jsonl"), steps).map_err(|e| e.to_string())?;
     Ok(dir)
-}
-
-/// 사진 f_<n>.jpg 옆의 깊이 d_<n>.u16
-pub fn depth_path(jpg: &Path) -> PathBuf {
-    let name = jpg.file_name().map(|n| n.to_string_lossy().replacen("f_", "d_", 1)).unwrap_or_default();
-    jpg.with_file_name(name).with_extension("u16")
 }
 
 /// 중앙값을 빼고 중앙 절대 편차(×1.4826)로 나눈 값(순서는 그대로)

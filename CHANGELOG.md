@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm --replay` of a depth camera recording sends its recorded depth with `--depth cam`.
 - `pam-arm calib` solves a depth camera recording from its depth, so the wrist D435 calibrates over a plain white desk.
 - `--depth cam`: the real arm uses the wrist depth camera's own depth (a D435) instead of a depth model.
 - `realbench <memory>` scores a memory built from the real lab recording against a LiDAR reference: path ATE/RPE per 30 s, map accuracy, completeness and F-score, doubled walls, per-room twist, floating and short-lived objects, and a top-view overlay (`docs/realbench.md`).

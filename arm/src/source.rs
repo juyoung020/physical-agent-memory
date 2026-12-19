@@ -22,6 +22,18 @@ pub struct Item {
     pub state: [f64; 6],
 }
 
+/// 사진 f_<n>.jpg 옆의 깊이 카메라 깊이 d_<n>.u16(u16 mm, 사진과 같은 가로 × 세로)
+pub fn depth_path(jpg: &Path) -> PathBuf {
+    let name = jpg.file_name().map(|n| n.to_string_lossy().replacen("f_", "d_", 1)).unwrap_or_default();
+    jpg.with_file_name(name).with_extension("u16")
+}
+
+/// 사진 옆 깊이(있으면)
+pub fn read_depth(jpg: &Path) -> Option<Vec<u16>> {
+    let b = std::fs::read(depth_path(jpg)).ok()?;
+    Some(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+}
+
 /// 기록 하나 → 장면들. 형식은 폴더 안 파일로 알아본다:
 /// - 데모 에피소드 폴더(ep_*/meta.json, rgb_<step>.jpg, 30 Hz, state[step]) 또는 그 묶음 폴더
 /// - 쓸기(index.json + rgb_<i>.jpg, 자세마다 멈춰 찍음)
