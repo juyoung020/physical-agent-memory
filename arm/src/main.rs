@@ -15,6 +15,7 @@ mod act;
 mod around;
 mod bench;
 mod calib;
+mod calib_depth;
 mod camera;
 mod check;
 mod da3;

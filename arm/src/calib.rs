@@ -263,7 +263,7 @@ pub const NEXT: &str = "팔을 책상 위 여러 자세(높이 · 방향을 바�
 `pam-arm calib --live <서보:7755> <카메라:7756>` 로 손목 사진과 관절값을 읽어(읽기만) 풀고 arm/calib/so101.json 에 쓴다. \
 이미 있는 기록이면 `pam-arm calib <기록 폴더>...`. 절차: docs/calibration.md";
 
-pub const HELP: &str = "pam-arm calib <기록 폴더 | 장면.txt>... [--out <json>] [--robot <MJCF>]
+pub const HELP: &str = "pam-arm calib <기록 폴더 | 장면.txt>... [--out <json>] [--robot <MJCF>] [--calib <시작 보정 json>]
 pam-arm calib --live <서보:7755> <카메라:7756> [--secs 180] [--out <json>]
   손목 사진의 책상 무늬가 사진끼리 맞도록 관절 영점(들기 · 팔꿈치 · 손목 굽힘 · 돌림) · 초점 · 카메라 장착 회전을 푼다.
   --live: 팔이 멈춘 사진(앞 사진과 관절 2 틱 안)만, 앞에 고른 자세에서 2 cm 또는 5° 넘게 옮긴 자세마다 한 장씩 data/calib/rec_<시각>/ 에 기록(읽기만).
@@ -306,13 +306,17 @@ fn rec_shots(robot: &Robot, grip: Option<&grip::Grip>, items: &[source::Item], s
 pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     let opt = |k: &str| v.iter().position(|x| x == k).and_then(|i| v.get(i + 1)).cloned();
     let robot_xml = opt("--robot").map(PathBuf::from).unwrap_or(robot_xml);
-    let r0 = kin::load(&robot_xml)?;
+    let mut r0 = kin::load(&robot_xml)?;
+    // --calib: 이 보정에서 시작(깊이 카메라의 공장 내부 값 · 고정대 도면의 카메라 자리)
+    if let Some(c) = opt("--calib") {
+        r0.apply_calib(Path::new(&c))?;
+    }
     let grip = grip::Grip::open(&r0, &robot_xml);
     let mut inputs: Vec<PathBuf> = vec![];
     let mut i = 1;
     while i < v.len() {
         match v[i].as_str() {
-            "--out" | "--robot" | "--secs" => i += 1,
+            "--out" | "--robot" | "--secs" | "--calib" => i += 1,
             "--live" => {
                 let (s, c) = (v.get(i + 1).ok_or(HELP)?, v.get(i + 2).ok_or(HELP)?);
                 let secs: f64 = opt("--secs").and_then(|x| x.parse().ok()).unwrap_or(180.0);
@@ -362,6 +366,11 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     let mut items = vec![];
     for r in &inputs {
         items.extend(source::load(r, 0.0)?);
+    }
+    // 깊이 카메라 기록: 깊이로 풂(무늬 없는 책상에서도)
+    if items.iter().any(|it| depth_path(&it.jpg).exists()) {
+        let out = opt("--out").map(PathBuf::from).unwrap_or_else(default_path);
+        return crate::calib_depth::run(&r0, grip.as_ref(), &items, &out);
     }
     let shots = rec_shots(&r0, grip.as_ref(), &items, true);
     eprintln!("보정: 멈춘 사진 {} 장", shots.len());
@@ -417,7 +426,7 @@ pub fn scene_shots(r0: &Robot, grip: Option<&grip::Grip>, robot_xml: &Path, scen
 }
 
 /// 실물에서 읽기만 해서 기록: 팔이 멈춘 사진(앞 사진과 관절 2 틱 안)을, 앞에 고른 자세에서 2 cm 또는 5° 넘게 옮긴 자세마다 한 장.
-/// 관절값은 카메라 서버가 사진 시각에 맞춰 준 값(pos_at_frame), 없으면 서보 서버 상태. → 기록 폴더(steps.jsonl + f_<n>.jpg)
+/// 관절값은 카메라 서버가 사진 시각에 맞춰 준 값(pos_at_frame), 없으면 서보 서버 상태. → 기록 폴더(steps.jsonl + f_<n>.jpg, 깊이 카메라면 d_<n>.u16: 사진에 맞춘 u16 mm)
 fn record(servo: &str, camera: &str, secs: f64, r0: &Robot) -> Result<PathBuf, String> {
     let dir = PathBuf::from(format!("data/calib/rec_{}", source::now() as u64));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -427,7 +436,7 @@ fn record(servo: &str, camera: &str, secs: f64, r0: &Robot) -> Result<PathBuf, S
     let mut n = 0usize;
     eprintln!("기록: {} 초 동안 팔을 여러 자세로 옮기며 자세마다 1 초씩 멈추세요 → {}", secs, dir.display());
     while source::now() - t0 < secs {
-        let (jpg, pos, _) = source::grab_frame(camera).map_err(|e| format!("{camera}: {e}"))?;
+        let (jpg, pos, depth) = source::grab_frame(camera).map_err(|e| format!("{camera}: {e}"))?;
         let ticks = match pos {
             Some(p) => p,
             None => st.state().map_err(|e| format!("{servo}: {e}"))?,
@@ -448,6 +457,10 @@ fn record(servo: &str, camera: &str, secs: f64, r0: &Robot) -> Result<PathBuf, S
         }
         last = Some(cam);
         std::fs::write(dir.join(format!("f_{n:05}.jpg")), &jpg).map_err(|e| e.to_string())?;
+        if let Some(d) = depth {
+            let b: Vec<u8> = d.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(dir.join(format!("d_{n:05}.u16")), b).map_err(|e| e.to_string())?;
+        }
         let state = [q[0], q[1], q[2], q[3], q[4], kin::grip_norm_from_ticks(ticks[5])];
         steps += &format!("{}\n", serde_json::json!({"frame": n, "t": source::now(), "state": state}));
         n += 1;
@@ -455,6 +468,12 @@ fn record(servo: &str, camera: &str, secs: f64, r0: &Robot) -> Result<PathBuf, S
     }
     std::fs::write(dir.join("steps.jsonl"), steps).map_err(|e| e.to_string())?;
     Ok(dir)
+}
+
+/// 사진 f_<n>.jpg 옆의 깊이 d_<n>.u16
+pub fn depth_path(jpg: &Path) -> PathBuf {
+    let name = jpg.file_name().map(|n| n.to_string_lossy().replacen("f_", "d_", 1)).unwrap_or_default();
+    jpg.with_file_name(name).with_extension("u16")
 }
 
 /// 중앙값을 빼고 중앙 절대 편차(×1.4826)로 나눈 값(순서는 그대로)

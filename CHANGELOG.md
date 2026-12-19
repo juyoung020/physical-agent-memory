@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm calib` solves a depth camera recording from its depth, so the wrist D435 calibrates over a plain white desk.
 - `--depth cam`: the real arm uses the wrist depth camera's own depth (a D435) instead of a depth model.
 - `realbench <memory>` scores a memory built from the real lab recording against a LiDAR reference: path ATE/RPE per 30 s, map accuracy, completeness and F-score, doubled walls, per-room twist, floating and short-lived objects, and a top-view overlay (`docs/realbench.md`).
 - `pam-arm bench` also reports cover and spill per object, so a memory object that is too big is told apart from one that is too small or shifted.
@@ -133,6 +134,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- **호환 변경:** `arm/calib/so101.json` is the wrist D435 calibration, and the README's real-arm command uses `--depth cam`.
 - The viewer draws an arm run's objects as their measured points; completed shapes are off until turned on in Settings.
 - The viewer opens an arm run with the scene graph and the room layer hidden, so the desk map is not covered by lines and room boxes (Show turns them on).
 - `draft` also tries a pour lip 60 mm above the receiving opening, so a memory vessel drawn 1–2 cm too tall still pours without hitting it.
