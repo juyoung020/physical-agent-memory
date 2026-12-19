@@ -135,6 +135,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- The viewer's arm carries the wrist D435 and its mount instead of the C270.
 - The viewer opens an arm run with the live camera surface off (the camera picture in the corner stays).
 - `ondevice --serve` writes the memory folder to disk every 10 s by default (`--save-every`), so a killed run keeps its memory.
 - **호환 변경:** `arm/calib/so101.json` is the wrist D435 calibration, and the README's real-arm command uses `--depth cam`.
