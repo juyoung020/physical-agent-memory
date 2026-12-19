@@ -235,6 +235,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- The position program runs with its own settings (`slam/rtabmap_pi.ini`, built in) again: without a `--config` it had fallen back to plain RTAB-Map frame-to-frame tracking, which lost the lab recording 57 times and twisted the map.
+- A new map opened in a live run is no longer counted as rejoined on the same frame, so its frames stay provisional until a loop really joins it.
+- Frames of a new map whose first node is not known yet are sent for position only, so they no longer stay at the old place and double the walls when the map is moved.
+- Depth ICP no longer accepts a match on a single flat wall or door, where it slid along the wall by up to 0.4 m per frame.
 - `ondevice slam --out -` writes the frame stream to standard output on Windows instead of a file named `-`.
 - `draft` with `pour_into` no longer overloads the elbow at the pour pose.
 - The jaws centring the target while they close no longer count as pushing it before the grasp.

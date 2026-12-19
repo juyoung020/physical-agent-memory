@@ -332,7 +332,7 @@ fn brief_frame(path: &str, depth: &str, oriented: bool) -> slam::Frame {
 
 fn verify(vb: &str, onnx: Option<&str>) {
     let ps = pairs(vb);
-    let mut params = slam::params::Params::read_ini("docs/rtabmap_pi.ini").unwrap_or_else(|_| slam::params::Params::default());
+    let mut params = slam::params::Params::ours();
     params.set("Vis/MinInliers", "20");
     let ext = slam::features::Extractor::new(&params);
     let reg = slam::register::RegistrationVis::new(&params);

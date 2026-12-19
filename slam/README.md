@@ -1,6 +1,6 @@
 # slam — 위치 프로그램
 
-RTAB-Map 0.24.2 에서 우리 설정(`docs/rtabmap_pi.ini`)이 지나가는 경로 — F2F 위치 추적, 루프 클로저, GTSAM 그래프 최적화 — 를 Rust 로 옮긴 크레이트다. 실행 파일 `ondevice` 안에서(`ondevice --slam "…"`) RGB-D 입력(TUM 폴더 또는 RealSense D435)을 받아 장면마다 위치를 구하고, 위치 + 컬러 + 컬러에 맞춘 깊이를 같은 프로세스의 물체 기억으로 메모리 큐로 넘긴다. 위치만 돌려 장면 스트림을 남길 때는 `ondevice slam …`.
+RTAB-Map 0.24.2 에서 우리 설정(`slam/rtabmap_pi.ini`)이 지나가는 경로 — 위치 추적, 루프 클로저, GTSAM 그래프 최적화 — 를 Rust 로 옮긴 크레이트다. 설정은 빌드에 들어가 기본값이 되고(위치 추적 = 광류 `klt`), `--config <ini>` 가 그 위에, 명령줄 `--Group/Name 값` 이 마지막에 덮는다. 실행 파일 `ondevice` 안에서(`ondevice --slam "…"`) RGB-D 입력(TUM 폴더 또는 RealSense D435)을 받아 장면마다 위치를 구하고, 위치 + 컬러 + 컬러에 맞춘 깊이를 같은 프로세스의 물체 기억으로 메모리 큐로 넘긴다. 위치만 돌려 장면 스트림을 남길 때는 `ondevice slam …`.
 
 - 명령줄과 출력은 C++ 원본(RTAB-Map 0.24.2 연결 프로그램)과 같았다. PC(x86)에서 같은 입력·설정이면 스트림, 보낸 위치(`--poses`), 최종 지도 위치(`--final-poses`), 장면별 판단(`--stats`)이 바이트까지 같다.
 - 속도는 원본의 약 2.2 – 2.3 배(PC WSL, fr1 책상 268 장/초, 복도 232 장/초). 본 스레드 계산이 장면당 2.8 – 3.1 ms 다.
@@ -40,6 +40,15 @@ RTAB-Map 0.24.2 에서 우리 설정(`docs/rtabmap_pi.ini`)이 지나가는 경�
 - "SLAM Rust 이식: 루프 클로저 검증 넓히기 · 속도" — 반복 · 새 지도 상황과 `getGraph`.
 - "Rust 위치 프로그램(slam_bridge) 통합 재검증 · 읽기 스레드 특징점 · kd-나무 짓기" — 18 개 입력(원래 녹화 3 개 + 장면 빠짐 · 검은 장면 · 다시 잡기 · 새 지도 · 리셋 상황 15 개)에서 기본 설정과 정확한 kNN 모두 18/18 바이트 동일.
 
+- 실제 연구실 녹화 `data/real/lab1126`(트롤리 D435 10 Hz, 608 초, 정지 150 초 뒤 사무실을 돌아 제자리)를 LiDAR 정답과 견줌. 정답 = 같은 녹화의 VLP-16 스캔 오도메트리(KISS-ICP, 끝에서 처음 자리와 0.3 m 안), `calib_refined.yaml` 의 LiDAR → 컬러 광학 변환. 찍은 속도 재생(`--rate 1`, 지도 스레드, 사용자 실행과 같은 경로)에서 물체 기억이 쌓는 장면 위치(스트림의 기준 노드 × 최종 노드, 지도 제외 장면 뺌)를 SE(3) 로 맞춘 결과:
+
+  | | 놓침 | 새 지도 | 지도 장면 ATE RMSE · 최대 | 1 초 회전 오차 RMSE · 최대 | 최종 노드 ATE |
+  |---|---|---|---|---|---|
+  | 설정 파일 없이 F2F 로 돌던 때 | 57 | 5 | 0.67 · 1.28 m | 5.7° · 62.6° | 0.31 m |
+  | 지금 | 14 | 11 | 0.38 · 1.04 m | 1.8° · 12.1° | 0.32 m |
+
+  남은 새 지도는 흰 벽 · 문 · 눈앞 30 cm 가구(깊이 ICP 가 미끄러져 받지 않음)와 0.3 초에 크게 도는 순간(312 · 316 · 318 · 469 초)이다. 새 지도 장면은 그 지도 노드가 지도 스레드에서 정해지기 전까지 위치만 보낸다.
+
 비교 기준은 C++ 원본(RTAB-Map 0.24.2 연결 프로그램)에 `std::random_device` 를 고정하는 LD_PRELOAD 심을 넣은 실행이었다. 바이트 동일은 PC(x86, SSE, 곱셈-덧셈 합침 없음) 기준이다. 기본 위치 추적이 KLT 로 바뀐 뒤로는 원본과의 바이트 비교 대상이 아니다.
 
 ## 빌드 · 실행
@@ -49,11 +58,11 @@ RTAB-Map 0.24.2 에서 우리 설정(`docs/rtabmap_pi.ini`)이 지나가는 경�
 cargo build --release
 
 # 한 프로세스: 물체 기억과 같은 프로세스에서 위치 루프를 돌림(라이브러리 `slam::app::spawn`, 장면은 메모리 큐 `stream::Writer::channel`)
-target/release/ondevice --slam "--tum data/d435/rgbd_dataset_freiburg3_office_sync --config docs/rtabmap_pi.ini" \
+target/release/ondevice --slam "--tum data/d435/rgbd_dataset_freiburg3_office_sync" \
   --every 2 --max-depth 3.5 --out data/memory/office
 
 # 위치만: 장면 스트림을 파일로 남기고 물체 기억은 나중에 그 파일로
-target/release/ondevice slam --tum data/d435/rgbd_dataset_freiburg3_office_sync --config docs/rtabmap_pi.ini --out data/office.mmf
+target/release/ondevice slam --tum data/d435/rgbd_dataset_freiburg3_office_sync --out data/office.mmf
 target/release/ondevice --stream data/office.mmf --every 2 --max-depth 3.5 --out data/memory/office
 ```
 

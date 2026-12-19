@@ -258,13 +258,17 @@ fn vtx(d: &[u16], ws: usize, i: usize, j: usize, k: &[f64; 4]) -> Option<Vector3
     Some(Vector3::new((u - k[2]) * z / k[0], (v - k[3]) * z / k[1], z))
 }
 
+/// 깊이 ICP 6 방향 구속(정규화 최소 고윳값) 하한. 흰 벽 · 문 하나(실측 1.4e-3 – 9e-3)는 벽을 따라 미끄러지는 방향이 안 잡혀
+/// 결과가 시작점(등속 예측)을 그대로 따라감: 예측이 틀리면 장면마다 0.4 m 씩 미끄러짐. 책상 · 방 구석은 1e-2 – 3e-2
+const ICP_MIN_EIG: f64 = 1e-2;
+
 /// 점-평면 ICP(투영 짝짓기): 이번 깊이 격자 cur 를 앞 깊이 격자 prev 에 맞춤. t_init·결과 = 이번 광학 → 앞 광학
 fn icp(prev: &[u16], cur: &[u16], ws: usize, hs: usize, k: &[f64; 4], t_init: &Tf) -> Option<Tf> {
-    icp_q(prev, cur, ws, hs, k, t_init, 0.25, 1e-3)
+    icp_q(prev, cur, ws, hs, k, t_init, 0.25)
 }
 
-/// min_ratio: 짝이 된 점 비율 하한, min_eig: 6 방향 구속(정규화 최소 고윳값) 하한
-fn icp_q(prev: &[u16], cur: &[u16], ws: usize, hs: usize, k: &[f64; 4], t_init: &Tf, min_ratio: f64, min_eig: f64) -> Option<Tf> {
+/// min_ratio: 짝이 된 점 비율 하한
+fn icp_q(prev: &[u16], cur: &[u16], ws: usize, hs: usize, k: &[f64; 4], t_init: &Tf, min_ratio: f64) -> Option<Tf> {
     let (mut r, mut t) = rt_from_tf(t_init);
     // 앞 장면 법선(이웃 격자 차의 외적)
     let normal = |i: usize, j: usize| -> Option<(Vector3<f64>, Vector3<f64>)> {
@@ -351,7 +355,7 @@ fn icp_q(prev: &[u16], cur: &[u16], ws: usize, hs: usize, k: &[f64; 4], t_init: 
     if std::env::var("KLT_PROF").is_ok() {
         eprintln!("icp good {good}/{} rms {rms:.4} min_e {min_e:.2e}", pts.len());
     }
-    if (good as f64) < min_ratio * pts.len() as f64 || rms > rms_max || min_e < min_eig {
+    if (good as f64) < min_ratio * pts.len() as f64 || rms > rms_max || min_e < ICP_MIN_EIG {
         return None;
     }
     Some(tf_from_rt(&r, &t))
@@ -837,7 +841,7 @@ impl OdometryKlt {
             if !self.prev_sub.is_empty() && !f.depth_mm.is_empty() && sub_depth(&f.depth_mm, w, h, &mut self.cur_sub) > 1000 {
                 // 확인용이라 엄격하게: 점 절반 이상이 짝, 바닥·벽 하나처럼 미끄러지는 장면은 확인 안 된 것으로
                 let init = rot_b.map(|r| local.inverse().mul(&r).mul(&local)).unwrap_or(Tf::IDENTITY);
-                if let Some(tpo) = icp_q(&self.prev_sub, &self.cur_sub, w / SUB, h / SUB, &k4, &init, 0.5, 1e-2).filter(|tpo| !imu_disagree(&imu_rot, &local.mul(tpo).mul(&local.inverse()))) {
+                if let Some(tpo) = icp_q(&self.prev_sub, &self.cur_sub, w / SUB, h / SUB, &k4, &init, 0.5).filter(|tpo| !imu_disagree(&imu_rot, &local.mul(tpo).mul(&local.inverse()))) {
                     self.pose = self.pose.mul(&local.mul(&tpo).mul(&local.inverse()));
                     self.bridge_verified = true;
                     self.bridges_verified += 1;
@@ -1129,5 +1133,25 @@ mod tests {
         let c = Pyr::new(&img(45.0, 20.0), w, h);
         let r = track_one(&a, &c, [120.0, 100.0], [163.0, 121.0]).unwrap();
         assert!((r[0] - 165.0).abs() < 0.3 && (r[1] - 120.0).abs() < 0.3, "{r:?}");
+    }
+
+    /// 흰 벽 하나(평평한 깊이)는 벽을 따라 미끄러지는 방향이 안 잡힘: 시작점을 벽 따라 옮겨도 그대로 따라가는 결과를 받지 않음.
+    /// 기운 면이 함께 보이면(방 구석) 모든 방향이 잡혀 받아들임
+    #[test]
+    fn icp_rejects_flat_wall() {
+        let (ws, hs) = (160usize, 120usize);
+        let k = [607.6, 606.8, 327.2, 245.3];
+        let wall = vec![2000u16; ws * hs];
+        let slide = Tf::from_xyz_rpy(0.2, 0.0, 0.0, 0.0, 0.0, 0.0);
+        assert!(icp(&wall, &wall, ws, hs, &k, &slide).is_none());
+        // 방 구석: 왼쪽은 옆으로 기운 벽, 아래는 바닥처럼 위아래로 기운 면
+        let mut boxed = wall.clone();
+        for j in 0..hs {
+            for i in 0..ws {
+                boxed[j * ws + i] = if i < 40 { 1000 + 25 * i as u16 } else if j > 80 { 2000 - 25 * (j as u16 - 80) } else { 2000 };
+            }
+        }
+        let r = icp(&boxed, &boxed, ws, hs, &k, &Tf::from_xyz_rpy(0.02, 0.0, 0.0, 0.0, 0.0, 0.0)).expect("상자가 있으면 받아들임");
+        assert!(r.xyz_rpy()[0].abs() < 0.01, "{:?}", r.xyz_rpy());
     }
 }

@@ -27,6 +27,16 @@ impl Params {
         p
     }
 
+    /// 우리 기본 설정(slam/rtabmap_pi.ini, 빌드에 넣음): 위치 프로그램은 이것 위에 --config · 명령줄을 덮는다
+    pub fn ours() -> Params {
+        Params::parse_ini(include_str!("../rtabmap_pi.ini"))
+    }
+
+    /// 다른 설정을 위에 덮음
+    pub fn overlay(&mut self, o: Params) {
+        self.0.extend(o.0);
+    }
+
     pub fn set(&mut self, k: &str, v: &str) {
         self.0.insert(k.to_string(), v.to_string());
     }

@@ -1,4 +1,4 @@
-//! RTAB-Map 0.24.2 에서 우리 설정(docs/rtabmap_pi.ini)이 지나가는 경로를 Rust 로 옮긴 것.
+//! RTAB-Map 0.24.2 에서 우리 설정(slam/rtabmap_pi.ini)이 지나가는 경로를 Rust 로 옮긴 것.
 //! 원본: introlab/rtabmap 0.24.2 (BSD-3-Clause), OpenCV 4.10 (Apache-2.0) 의 해당 함수. 모듈마다 원본 파일·함수를 적는다.
 //!
 //! 흐름(장면마다): 입력(io) → 특징점(features) → 앞 장면과 짝짓기·PnP(register) → 위치 추적(odom)

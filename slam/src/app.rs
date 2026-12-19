@@ -337,13 +337,25 @@ mod engine {
         fn trigger_new_map(&mut self) -> i32 {
             match self {
                 MapHost::Inline(s, _) => s.trigger_new_map(),
-                MapHost::Thread { lane, .. } => {
+                MapHost::Thread { lane, done, st, .. } => {
                     let l = lane.as_mut().unwrap();
                     let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
+                    let d2 = done.clone();
                     l.push(move |(slam, _)| {
-                        let _ = rtx.send(slam.trigger_new_map());
+                        let id = slam.trigger_new_map();
+                        // 새 지도 뒤 상태를 끝난 결과 맨 뒤에: 다음 process 가 새 지도 전 상태(옛 지도 노드)를 지금 것으로 보지 않게
+                        d2.lock().unwrap().0.push(snap_of(slam));
+                        let _ = rtx.send(id);
                     });
-                    rrx.recv().unwrap_or(-1)
+                    let id = rrx.recv().unwrap_or(-1);
+                    // 이 장면의 판단(옛 지도와 이어졌나)도 새 지도 상태로
+                    if let Some(s) = done.lock().unwrap().0.last() {
+                        *st = s.clone();
+                        st.loop_id = 0;
+                        st.corr = ((0.0, 0.0), 0, 0.0);
+                        st.lc = 0;
+                    }
+                    id
                 }
                 MapHost::Empty => -1,
             }
@@ -1571,8 +1583,11 @@ impl Runner {
         let replay_max = !a.tum.is_empty() && a.rate == 0.0;
         let block = if a.block < 0 { replay_max } else { a.block == 1 };
         // 장면 읽기는 따로 도는 스레드에서(최대 속도 재생만 장면을 버리지 않음)
-        // 파라미터: 기본값 ← ini([Core]) ← 명령줄
-        let mut params = if a.config.is_empty() { Params::default() } else { Params::read_ini(&a.config)? };
+        // 파라미터: RTAB-Map 기본값 ← 우리 설정(slam/rtabmap_pi.ini) ← --config ini([Core]) ← 명령줄
+        let mut params = Params::ours();
+        if !a.config.is_empty() {
+            params.overlay(Params::read_ini(&a.config)?);
+        }
         for (k, v) in &a.overrides {
             params.set(k, v);
         }
@@ -1592,7 +1607,7 @@ impl Runner {
         let detection_rate: f32 = params.get("Rtabmap/DetectionRate", 1.0);
 
         common::info!("입력: {}", src.describe());
-        let mut line = format!("slam (RTAB-Map 0.24.2 경로), 설정 {}, 바꾼 파라미터 {} 개:", if a.config.is_empty() { "(기본값)" } else { &a.config }, params.0.len());
+        let mut line = format!("slam (RTAB-Map 0.24.2 경로), 설정 {}, 바꾼 파라미터 {} 개:", if a.config.is_empty() { "slam/rtabmap_pi.ini" } else { &a.config }, params.0.len());
         for (k, v) in &params.0 {
             line += &format!(" {k}={v}");
         }
@@ -1982,8 +1997,9 @@ impl Runner {
         }
         if !self.fresh && !relocalized && pose.is_some() && info.cov[0] >= 9999.0 {
             common::info!("장면 {n}: 위치 추적 다시 시작 → 새 지도");
-            self.eng.map_start = self.eng.last_node() + 1;
+            // 지도 스레드면 쌓인 일이 다 끝난 뒤의 마지막 노드로 새 지도 시작 id 를 정함
             let id = self.eng.trigger_new_map();
+            self.eng.map_start = self.eng.last_node() + 1;
             self.map_id = if id >= 0 { id as u32 } else { self.map_id + 1 };
             new_map = true;
             self.held_last = -1;
@@ -2006,7 +2022,8 @@ impl Runner {
         if self.anchored {
             self.eng.map_start = 0;
         }
-        let mut force_node = false;
+        // 새 지도 첫 장면은 바로 노드로: 뒤 장면들의 기준 노드가 앞 지도 노드로 남지 않게
+        let mut force_node = new_map;
         // 이어지지 않은 새 지도 · 이어 붙인 구간: 장면마다(0.2 초 간격, 장면 예산 안) 앞 지도들의 노드에서 이을 후보를 찾고, 찾으면 이 장면을 바로 노드로
         if (fixing || !self.anchored) && !imu_hold && self.klt_path && pose.is_some() && fr.t - self.last_merge_try >= if self.imu_on || fr.t - self.newmap_t < MERGE_FAST { 0.0 } else { 0.2 } && budget_ok(c1, 25.0) {
             self.last_merge_try = fr.t;
@@ -2219,6 +2236,12 @@ impl Runner {
                 // 기준 노드: 마지막 지도 노드(이 장면 위치 = 그 노드 위치 × 오도메트리 상대 위치)
                 let last_id = self.eng.last_location_id();
                 of.anchor = if self.sent_nodes.contains_key(&last_id) { last_id as u32 } else { 0 };
+                // 이어지지 않은 새 지도인데 그 지도 노드가 아직 없음(지도 스레드가 한 단계 늦음): 앞 지도 노드에 붙이면 지도가 옮겨질 때
+                // 이 장면만 옛 자리에 남아 면이 두 겹으로 쌓인다. 위치만 보내고 지도 · 물체에는 넣지 않음
+                if !held && !self.anchored && self.eng.map_start > 0 && last_id < self.eng.map_start {
+                    of.anchor = 0;
+                    of.flags |= stream::NO_MAP;
+                }
             }
             if held {
                 self.n_map_held += map_hold as i64;
