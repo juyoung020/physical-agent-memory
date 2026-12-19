@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `realbench <memory>` scores a memory built from the real lab recording against a LiDAR reference: path ATE/RPE per 30 s, map accuracy, completeness and F-score, doubled walls, per-room twist, floating and short-lived objects, and a top-view overlay (`docs/realbench.md`).
 - `pam-arm bench` also reports cover and spill per object, so a memory object that is too big is told apart from one that is too small or shifted.
 - `pam-arm bench <scene> <memory>` scores the object memory against the true scene objects: 3D box IoU, precision/recall/F1, mAP, position AP and per-object size error in %; `arm/bench.sh` runs it over the scan scenes with both depths (`docs/bench.md`).
 - `pam-arm drive` `robust` reruns a program with the target moved ±10 mm and turned ±10°, `draft` reports the same for its answer, and `arm/robust.sh` checks a fixed set of tasks that way.

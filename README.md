@@ -22,6 +22,7 @@ One unbroken run in the viewer (sweep sped up about 5×): the memory starts empt
 - **Object memory and viewer.** The [ondevice](https://github.com/juyoung020/ondevice-scene-memory) object memory (`pipeline/`): ObjectSAM segmentation, SigLIP2 names and text search, a 2 mm point map, a scene graph. The 3D viewer runs on port 8092 and draws the arm at each frame's joint angles.
 - **Simulated desk.** Google Scanned Objects on a desk, wrist-camera sweeps that keep the camera at least 6 cm from every object, and true depth for every frame.
 - **Scores against the truth.** Depth benchmark on photoreal renders, objects found, and map vs true surface (accuracy, completeness, F-score), shown on a card in the viewer.
+- **Real recording vs LiDAR.** `realbench` scores the camera path, point map and objects built from a real lab recording against a LiDAR reference ([docs/realbench.md](docs/realbench.md)).
 - **Agent commands.** `pam-arm objects` and `pam-arm plan pick` give JSON:
   - object sizes from their points and the gripper opening measured from the jaw meshes;
   - pick paths tried straight down, then tilted, with every step checked against the desk and the objects;
