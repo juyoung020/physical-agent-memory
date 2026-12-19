@@ -1,6 +1,7 @@
 //! 깊이 공급자: 장면마다 사진 크기 깊이 지도(카메라 광축 거리, mm, u16, 0 = 모름)를 낸다.
 //! - `none`: 깊이 없이 보냄(물체 기억은 사진 · 자세만)
 //! - `gt`: 시뮬 정답 깊이(`--sim` 에서만)
+//! - `cam`: 깊이 카메라(D435)가 사진과 함께 보낸 깊이(`--live`, 카메라 서버의 `depth_bytes`). 모델 · 평면 맞춤 없이 그대로
 //! - `da3file:<파일>`: 미리 계산한 DA3 깊이 파일(`DA3L0001`: u32 개수, 사진마다 u32 이름 길이 · 이름 · u16 h · u16 w ·
 //!   fp16 깊이[h·w] · u8 하늘[h·w]). 사진은 전체 경로로, 없으면 경로 끝 두 조각(에피소드/파일)으로 찾는다
 //! - `da3:<safetensors>[#맞춤][+mvf]`(기본): Depth Anything 3 any-view(ViT-L, 직접 짠 CUDA `gpu::Da3`)에 지난 사진들과 FK 카메라 자세를
@@ -20,6 +21,8 @@ pub const DEFAULT: &str = "da3:models/depth/da3_large.safetensors#scale";
 
 pub enum Provider {
     None,
+    /// 깊이 카메라: 이번 장면에 받은 깊이([`Provider::give`])
+    Camera(Option<Vec<u16>>),
     File(Da3File),
     /// 모델 · 평면 맞춤 · 다시점 보정(`+mvs`)
     Net(Net, Align, Option<crate::stereo::Hist>),
@@ -50,6 +53,7 @@ impl Provider {
         match spec.split_once(':') {
             // gt: 시뮬 정답 깊이(시뮬 입력에서만, 깊이는 main 이 렌더러에서 받음)
             _ if spec == "none" || spec == "gt" => Ok(Provider::None),
+            _ if spec == "cam" => Ok(Provider::Camera(None)),
             Some(("da3file", p)) => Ok(Provider::File(Da3File::open(Path::new(p))?)),
             Some((k, p)) => {
                 let kind = Kind::parse(k)?;
@@ -60,7 +64,7 @@ impl Provider {
                 net.mvf = mvf;
                 Ok(Provider::Net(net, align, mvs.then(crate::stereo::Hist::new)))
             }
-            _ => Err(format!("깊이 공급자 모름: {spec} (none | da3file:<파일> | da3:<safetensors>[#맞춤][+mvf] | metric3d|moge|unidepth|da3m|dav2:<onnx>[#맞춤])")),
+            _ => Err(format!("깊이 공급자 모름: {spec} (none | cam | da3file:<파일> | da3:<safetensors>[#맞춤][+mvf] | metric3d|moge|unidepth|da3m|dav2:<onnx>[#맞춤])")),
         }
     }
 
@@ -68,8 +72,20 @@ impl Provider {
     pub fn depth(&mut self, rgb: &[u8], w: usize, h: usize, name: &str, cam: &kin::Pose, intr: &kin::Intr) -> Result<Option<Vec<u16>>, String> {
         match self {
             Provider::None => Ok(None),
+            Provider::Camera(d) => match d.take() {
+                Some(d) if d.len() == w * h => Ok(Some(d)),
+                Some(d) => Err(format!("{name}: 깊이 {} 화소는 사진 {w}×{h} 과 크기가 다름(카메라 서버가 깊이를 컬러에 맞춰 보내야 함)", d.len())),
+                None => Ok(None),
+            },
             Provider::File(f) => Ok(f.get(name).map(|(d, dw, dh)| to_mm(&d, dw, dh, w, h))),
             Provider::Net(m, al, hist) => Ok(Some(m.depth(rgb, w, h, cam, intr, *al, hist.as_mut())?)),
+        }
+    }
+
+    /// 깊이 카메라 공급자에 이번 장면의 깊이를 넘긴다(다른 공급자는 무시)
+    pub fn give(&mut self, d: Option<&[u16]>) {
+        if let Provider::Camera(slot) = self {
+            *slot = d.map(|d| d.to_vec());
         }
     }
 

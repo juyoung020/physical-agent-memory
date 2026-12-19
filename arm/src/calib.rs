@@ -427,7 +427,7 @@ fn record(servo: &str, camera: &str, secs: f64, r0: &Robot) -> Result<PathBuf, S
     let mut n = 0usize;
     eprintln!("기록: {} 초 동안 팔을 여러 자세로 옮기며 자세마다 1 초씩 멈추세요 → {}", secs, dir.display());
     while source::now() - t0 < secs {
-        let (jpg, pos) = source::grab_frame(camera).map_err(|e| format!("{camera}: {e}"))?;
+        let (jpg, pos, _) = source::grab_frame(camera).map_err(|e| format!("{camera}: {e}"))?;
         let ticks = match pos {
             Some(p) => p,
             None => st.state().map_err(|e| format!("{servo}: {e}"))?,

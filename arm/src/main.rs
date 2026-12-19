@@ -540,7 +540,7 @@ fn main() {
         });
         loop {
             let got = live.frame.lock().unwrap().clone();
-            let Some((t, jpg, n, pos)) = got else {
+            let Some((t, jpg, n, pos, depth)) = got else {
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 continue;
             };
@@ -558,6 +558,7 @@ fn main() {
             if ticks.len() < 6 {
                 continue;
             }
+            dp.give(depth.as_deref().map(|d| d.as_slice()));
             match frame(&robot, grip.as_ref(), &mut hold, &mut dp, seq, t, &jpg, &format!("live/{n}"), &kin::ticks_to_rad(&ticks)) {
                 Ok(f) => {
                     if !w.push(f) {

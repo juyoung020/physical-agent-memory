@@ -124,6 +124,7 @@ While the gripper holds an object, the memory carries it with the gripper as one
 | `gt` | Ground-truth depth from the renderer. Simulation only. |
 | `da3:<safetensors>[#fit][+mvf]` | Depth Anything 3 any-view ViT-L over the current wrist photo, up to 7 earlier ones and their FK camera poses, fitted to the desk plane, then cleaned ([below](#depth-anything-3-da3)). PAM's own CUDA kernels ([gpu.md](gpu.md)). |
 | `<model>:<onnx>[#fit][+mvs]` | A monocular depth model, fitted to the desk plane, optionally corrected from earlier wrist photos. This is the path the real arm uses. MoGe-2 ViT-B runs on PAM's own CUDA kernels with the weights read from the ONNX file ([gpu.md](gpu.md)); the other models run through ONNX Runtime (DirectML). |
+| `cam` | The depth camera's own depth (`--live` with a depth camera server, such as a D435 on the wrist): the camera server sends it aligned to the photo after the JPEG (`depth_bytes` in the frame header, u16 mm per photo pixel, 0 = unknown). No model and no desk fit. |
 | `none` | No depth. |
 
 `--sim`, `pam-arm view`, `pam-arm scan` and the real arm default to `da3:models/depth/da3_large.safetensors#scale`; `--depth gt` sends the true depth. `--replay` and `--live` send no depth unless `--depth` is given.

@@ -271,7 +271,9 @@ if (DESK) { const z = document.getElementById("n_objz"), h = document.getElement
   // 처음엔 꺼 둠(Show 의 2D map 으로 켬). 바닥 격자선도 책상 밖 빈 곳에 네모 칸으로 보여 그리지 않음
   document.getElementById("c_map").checked = false;
   // 책상에는 방이 없다: 방 층과 공중의 장면 그래프(층 → 방 → 물체 선)는 책상 위 지도를 가려 처음엔 꺼 둠(Show 에서 켬)
-  document.getElementById("g_on").checked = false; document.getElementById("g_rooms").checked = false; }
+  document.getElementById("g_on").checked = false; document.getElementById("g_rooms").checked = false;
+  // 팔 실행의 물체는 잰 점 그대로 그림: 매끈한 면 · 완성 모양은 케이블 뭉치처럼 모양 모델이 모르는 물체를 큰 덩어리로 덮음(Settings 에서 켬)
+  document.getElementById("c_mesh").checked = false; document.getElementById("c_shape").checked = false; }
 // Quality: "high" = device pixel ratio up to 2 and a 3 M point budget for the octree point map; "low" = pixel ratio 1 and 0.8 M points.
 // Every GPU starts at high (?quality=low or the button picks low; the choice is remembered). EDL depth shading stays on in both (one light full-screen pass).
 // The GPU is read from a throwaway context first: weak GPUs get a canvas without multisampling (the scene is drawn into the EDL target,

@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `--depth cam`: the real arm uses the wrist depth camera's own depth (a D435) instead of a depth model.
 - `realbench <memory>` scores a memory built from the real lab recording against a LiDAR reference: path ATE/RPE per 30 s, map accuracy, completeness and F-score, doubled walls, per-room twist, floating and short-lived objects, and a top-view overlay (`docs/realbench.md`).
 - `pam-arm bench` also reports cover and spill per object, so a memory object that is too big is told apart from one that is too small or shifted.
 - `pam-arm bench <scene> <memory>` scores the object memory against the true scene objects: 3D box IoU, precision/recall/F1, mAP, position AP and per-object size error in %; `arm/bench.sh` runs it over the scan scenes with both depths (`docs/bench.md`).
@@ -132,6 +133,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- The viewer draws an arm run's objects as their measured points; smooth surfaces and completed shapes are off until turned on in Settings.
 - The viewer opens an arm run with the scene graph and the room layer hidden, so the desk map is not covered by lines and room boxes (Show turns them on).
 - `draft` also tries a pour lip 60 mm above the receiving opening, so a memory vessel drawn 1–2 cm too tall still pours without hitting it.
 - `draft` pours only from carry and pour poses whose joints hold the full vessel below 80 % of their torque, and moves the full vessel at half speed.
