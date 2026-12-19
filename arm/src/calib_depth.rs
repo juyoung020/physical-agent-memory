@@ -1,6 +1,7 @@
 //! 깊이 카메라(D435) 손목 보정: 멈춘 자세마다 잰 깊이 점이 서로 겹치고, 책상 점이 책상 평면(z = DESK_Z)에 놓이도록
-//! 관절 영점 4(들기 · 팔꿈치 · 손목 굽힘 · 돌림) · 카메라 장착 회전 3 · 장착 위치 3 을 좌표 하강으로 푼다(`pam-arm calib <깊이 기록>`).
-//! 장착 위치는 고정대 도면 값(`--calib`)에서 ± POS_LIM 안: 위치 · 회전 · 영점은 서로 비슷한 효과를 내 도면 값이 가장 믿을 만하다.
+//! 관절 영점 4(들기 · 팔꿈치 · 손목 굽힘 · 돌림)를 좌표 하강으로 푼다(`pam-arm calib <깊이 기록>`).
+//! 카메라 자리(위치 · 회전)는 `--calib` 값 그대로 = 고정대 도면 + 카메라 규격(렌즈 자리): 광축 회전은 손목 돌림과, 숙임은 손목 굽힘과 축이
+//! 거의 같고 옆 위치는 이 점수에서 끝없이 미끄러져, 함께 풀면 사진은 맞으면서 집게 몸체(TCP) · 집게 가림이 틀어진다(돌림 +14° · 광축 −20°).
 //! 책상은 z = DESK_Z 에 고정한다(쉬는 자세의 집게가 책상에 닿는 높이): 책상 높이를 함께 풀면 관절 영점 대신 책상을 옮겨 맞춘다.
 //! 처음 보정이 책상을 몇 cm 어긋나게 보면 좁은 평면 거리는 기울기가 없어, 넓게(PLANE_WIDE) 맞춘 뒤 좁게(PLANE_CUT) 다듬는다.
 //! 내부 값(초점 · 주점)은 카메라 공장 값 그대로(`--calib` 의 K). 무늬 없는 흰 책상에서도 면 자체가 맞춤 기준이 된다.
@@ -8,15 +9,13 @@
 //! 점수(작을수록 좋음) = 다른 자세 점까지 가장 가까운 거리(2 cm 에서 자름)의 평균 + 책상 가까운 점(평면 ± 2 cm)의 평면 거리(1 cm 에서 자름) 평균.
 //! 어깨 회전 영점은 책상이 돌아도 같아 보여 풀지 않는다.
 use crate::{grip, source};
-use kin::{M3, Robot, V3};
+use kin::{Robot, V3};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// 풀 값 수: 관절 영점 4(rad) · 장착 회전 3(rad, 카메라 틀) · 장착 위치 3(m, 집게 몸체 틀)
-const NP: usize = 10;
-/// 장착 위치를 도면 값에서 옮길 수 있는 한도(m)
-const POS_LIM: f64 = 0.01;
+/// 풀 값 수: 관절 영점 4(rad)
+const NP: usize = 4;
 /// 깊이 표본 간격(화소)
 const STEP: usize = 8;
 /// 쓰는 깊이 범위(m)
@@ -35,17 +34,11 @@ struct View {
     pts: Vec<V3>,
 }
 
-fn rot3(rx: f64, ry: f64, rz: f64) -> M3 {
-    kin::mm(&kin::mm(&kin::axis_angle([1.0, 0.0, 0.0], rx), &kin::axis_angle([0.0, 1.0, 0.0], ry)), &kin::axis_angle([0.0, 0.0, 1.0], rz))
-}
-
 fn apply(r0: &Robot, p: &[f64; NP]) -> Robot {
     let mut r = r0.clone();
     for k in 0..4 {
         r.joint_offset[k + 1] += p[k];
     }
-    r.cam.rot = kin::mm(&r.cam.rot, &rot3(p[4], p[5], p[6]));
-    r.cam.pos = kin::add(r.cam.pos, [p[7], p[8], p[9]]);
     r
 }
 
@@ -164,8 +157,7 @@ pub fn run(r0: &Robot, grip: Option<&grip::Grip>, items: &[source::Item], out: &
         "K": [[i.f, 0.0, i.cx - 0.5], [0.0, i.fy, i.cy - 0.5], [0.0, 0.0, 1.0]],
         "size": [640, 480],
         "cam_lag_s": r0.cam_lag_s,
-        "solve": {"joint_offset_deg_lift_elbow_wflex_wroll": [p[0] / deg, p[1] / deg, p[2] / deg, p[3] / deg],
-                  "cam_rot_deg": [p[4] / deg, p[5] / deg, p[6] / deg], "cam_pos_mm": [p[7] * 1000.0, p[8] * 1000.0, p[9] * 1000.0], "fit": fit},
+        "solve": {"joint_offset_deg_lift_elbow_wflex_wroll": [p[0] / deg, p[1] / deg, p[2] / deg, p[3] / deg], "fit": fit},
     });
     if let Some(d) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
@@ -178,21 +170,20 @@ pub fn run(r0: &Robot, grip: Option<&grip::Grip>, items: &[source::Item], out: &
 /// 좌표 하강(값마다 ± 한 걸음, 나아지면 그 방향으로 계속, 한 바퀴 안 나아지면 걸음 반)
 fn descend(r0: &Robot, p: &mut [f64; NP], vs: &[View], cut: f64) {
     let deg = std::f64::consts::PI / 180.0;
-    let ok = |q: &[f64; NP], k: usize| !(7..10).contains(&k) || q[k].abs() <= POS_LIM;
     let mut best = score(r0, p, vs, cut).2;
-    let mut step = [2.0 * deg, 2.0 * deg, 2.0 * deg, 2.0 * deg, deg, deg, deg, 0.003, 0.003, 0.003];
+    let mut step = [2.0 * deg; NP];
     for round in 0..40 {
         let mut improved = false;
         for k in 0..NP {
             for sgn in [1.0, -1.0] {
                 let mut q = *p;
                 q[k] += sgn * step[k];
-                if !ok(&q, k) || score(r0, &q, vs, cut).2 >= best {
+                if score(r0, &q, vs, cut).2 >= best {
                     continue;
                 }
                 loop {
                     let s = score(r0, &q, vs, cut).2;
-                    if s >= best || !ok(&q, k) {
+                    if s >= best {
                         break;
                     }
                     (best, *p, improved) = (s, q, true);
