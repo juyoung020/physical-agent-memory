@@ -58,7 +58,7 @@ target/release/pam-arm --live <팔>:7755 <팔>:7756 --depth "da3:models/depth/da
   | target/release/ondevice --stream - --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out data/memory/desk --serve 8092
 ```
 
-모델은 `models/` 와 `C:/ondevice/models` 에 둡니다(git 밖). 모델 파일마다 `$ONDEVICE_MODELS`, 저장소 `models/`, `C:/ondevice/models` 차례로 찾습니다. 시뮬 자세한 내용: [docs/sim.md](docs/sim.md). 에이전트 명령: [docs/agent-cli.md](docs/agent-cli.md).
+모델은 `models/` 와 `C:/ondevice/models` 에 둡니다(git 밖). 모델 파일마다 `$ONDEVICE_MODELS`, 저장소 `models/`, `C:/ondevice/models` 차례로 찾습니다. 시뮬 자세한 내용: [docs/sim.md](docs/sim.md). 에이전트 명령: [docs/agent-cli.md](docs/agent-cli.md). 정답 장면과 견주는 물체 기억 벤치(IoU · 정밀도/재현율/F1 · mAP · 위치 AP · 물체마다 크기 오차): [docs/bench.md](docs/bench.md).
 
 ## 결과(시뮬)
 

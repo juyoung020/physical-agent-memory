@@ -26,6 +26,7 @@ mod forget;
 mod grip;
 mod held;
 mod moved;
+mod objbench;
 mod phys;
 mod quality;
 mod scan;
@@ -60,6 +61,7 @@ fn usage() -> ! {
          pam-arm objects <기억 폴더 | 장면> [--floor-z m]
          pam-arm plan pick <기억 폴더 | 장면> <id> [--scene <장면>] [--shots <폴더>] [--at mm] [--floor-z m]
          pam-arm check <장면> <기억 폴더> [--floor-z m]
+         pam-arm bench <장면.txt> <기억 폴더> [--floor-z m]   (물체 기억 벤치: IoU · P/R/F1 · mAP · 위치 AP · 크기 %)
          pam-arm moved <대본 장면> <기억 폴더> [<끝 장면>]
          pam-arm depth-bench <폴더>... [--depth <공급자>] [--every N] [--note 글]
          pam-arm sim-export <장면> <폴더>
@@ -216,6 +218,15 @@ fn main() {
         let j = check::run(Path::new(sc), Path::new(mem), fz).unwrap_or_else(|e| fail(&e));
         check::print(&j);
         let _ = std::fs::write(Path::new(mem).join("check.json"), serde_json::to_string_pretty(&j).unwrap());
+        return;
+    }
+    // pam-arm bench <장면.txt> <기억 폴더> [--floor-z m]: 물체 기억 벤치(objbench.rs), 결과 <기억>/bench.json
+    if v.first().map(String::as_str) == Some("bench") {
+        let (Some(sc), Some(mem)) = (v.get(1), v.get(2)) else { usage() };
+        let fz = v.iter().position(|x| x == "--floor-z").and_then(|i| v.get(i + 1)).and_then(|x| x.parse().ok()).unwrap_or(kin::DESK_Z);
+        let j = objbench::run(Path::new(sc), Path::new(mem), fz).unwrap_or_else(|e| fail(&e));
+        objbench::print(&j);
+        let _ = std::fs::write(Path::new(mem).join("bench.json"), serde_json::to_string_pretty(&j).unwrap());
         return;
     }
     // pam-arm moved <대본 장면> <기억 폴더> [<끝 장면>]: 옮김 판정표(moved.json)를 다시 냄(끝 장면 기본 = 대본 장면)

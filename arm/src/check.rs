@@ -8,7 +8,7 @@ const MATCH_M: f64 = 0.08;
 
 /// 이름 평가 표(`<물체 이름>: 이름, 이름 …`): 장면 파일 옆 names.txt, 없으면 저장소의 arm/scenes/names.txt
 /// (저장소 밖 장면 · 대본이 끝난 뒤의 final.txt 도 같은 표로)
-fn name_table(scene: &Path) -> std::collections::HashMap<String, Vec<String>> {
+pub(crate) fn name_table(scene: &Path) -> std::collections::HashMap<String, Vec<String>> {
     let p = scene.parent().unwrap_or(Path::new(".")).join("names.txt");
     std::fs::read_to_string(p)
         .or_else(|_| std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("scenes/names.txt")))

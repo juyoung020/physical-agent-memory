@@ -54,7 +54,7 @@ target/release/pam-arm --live <arm>:7755 <arm>:7756 --depth "da3:models/depth/da
   | target/release/ondevice --stream - --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out data/memory/desk --serve 8092
 ```
 
-Models live in `models/` and `C:/ondevice/models` (not in git); each model file is looked up in `$ONDEVICE_MODELS`, the repository's `models/`, then `C:/ondevice/models`. Simulation details: [docs/sim.md](docs/sim.md). Agent commands: [docs/agent-cli.md](docs/agent-cli.md).
+Models live in `models/` and `C:/ondevice/models` (not in git); each model file is looked up in `$ONDEVICE_MODELS`, the repository's `models/`, then `C:/ondevice/models`. Simulation details: [docs/sim.md](docs/sim.md). Agent commands: [docs/agent-cli.md](docs/agent-cli.md). Object-memory benchmark against the true scene (IoU, precision/recall/F1, mAP, position AP, size error per object): [docs/bench.md](docs/bench.md).
 
 ## Results (simulation)
 
