@@ -172,7 +172,9 @@ fn load_truth(dir: &Path) -> Result<Truth, String> {
             let pts: Vec<[f64; 2]> = r["outline"].as_array().into_iter().flatten().filter_map(|p| Some([p[0].as_f64()?, p[1].as_f64()?])).collect();
             // 외곽선 점 순서가 다각형 순서가 아니라(방 나누기 도구 출력) 볼록 껍질로 씀: 사무실 방은 거의 직사각형
             let poly = hull(pts);
-            if poly.len() >= 3 {
+            // 껍질이 방 넓이의 두 배를 넘으면(ㄱ자 복도 같은 오목한 방) 방 몫으로 쓰지 않음
+            let a_room = r["area_m2"].as_f64().unwrap_or(f64::MAX);
+            if poly.len() >= 3 && area(&poly) <= 2.0 * a_room {
                 rooms.push((r["name"].as_str().unwrap_or("?").to_string(), poly));
             }
         }
@@ -734,6 +736,17 @@ fn main() {
             _ => {}
         }
     }
+    // 같은 장면 시각에 5 개 넘게 함께 잊힘 = 다시 쌓기가 물체를 새 id 로 바꿔 넣은 것(검출 유령과 가름)
+    let mut forget_at: FastMap<u64, usize> = FastMap::default();
+    for (_, e, t, _) in &ev {
+        if e == "forget" {
+            *forget_at.entry((t * 10.0).round() as u64).or_default() += 1;
+        }
+    }
+    let g_batch = ghosts.iter().filter(|g| {
+        let tf = ev.iter().find(|x| x.0 == g.0 && x.1 == "forget").map_or(0.0, |x| x.2);
+        forget_at.get(&((tf * 10.0).round() as u64)).copied().unwrap_or(0) >= 5
+    }).count();
     let gcls: Vec<Cls> = ghosts.iter().filter_map(|g| g.2).map(|p| classify(&tr, &to_ref(&p))).collect();
     let g_on = gcls.iter().filter(|c| matches!(c, Cls::Near(d, _) if *d <= 0.2)).count();
     let g_free = gcls.iter().filter(|c| **c == Cls::Free || matches!(c, Cls::Near(d, _) if *d > 0.2)).count();
@@ -748,7 +761,7 @@ fn main() {
         "map": {"all": acc.json(), "scene_only": acc_scene.json(), "visible_truth_points": nvis as usize,
             "completeness_5cm": r3(comp5), "completeness_10cm": r3(comp10), "f_5cm": r3(f1(prec5, comp5)), "f_10cm": r3(f1(prec10, comp10))},
         "objects": {"live": objs.len(), "floating": n_float, "in_free_space": n_free,
-            "events": {"new": n_new, "forget": n_forget, "gone": n_gone, "moved": n_moved, "ghosts_under_10s": ghosts.len(), "ghost_life_median_s": r3(quant(&life, 0.5)),
+            "events": {"new": n_new, "forget": n_forget, "gone": n_gone, "moved": n_moved, "ghosts_under_10s": ghosts.len(), "ghosts_in_batch_forget": g_batch, "ghost_life_median_s": r3(quant(&life, 0.5)),
                 "ghosts_on_surface": g_on, "ghosts_off_surface_or_free": g_free}},
     });
     let out = json!({"summary": summary, "windows": wins, "rooms": rooms_j, "objects": objs});
@@ -809,8 +822,8 @@ fn print(o: &Value) {
     println!("== 물체");
     println!("  남은 물체 {} · 떠 있음(면에서 20 cm 넘게) {} · LiDAR 빈 곳 {}", f(&ob["live"]), f(&ob["floating"]), f(&ob["in_free_space"]));
     println!(
-        "  사건: 생김 {} · 잊힘 {} · 사라짐 {} · 옮김 {} · 10 초 안에 잊힌 유령 {}(수명 중앙 {} 초, 면 위 {} · 면 밖/빈 곳 {})",
-        f(&e["new"]), f(&e["forget"]), f(&e["gone"]), f(&e["moved"]), f(&e["ghosts_under_10s"]), f(&e["ghost_life_median_s"]), f(&e["ghosts_on_surface"]), f(&e["ghosts_off_surface_or_free"])
+        "  사건: 생김 {} · 잊힘 {} · 사라짐 {} · 옮김 {} · 10 초 안에 잊힌 유령 {}(그중 다시 쌓기에서 함께 잊힘 {} · 수명 중앙 {} 초, 면 위 {} · 면 밖/빈 곳 {})",
+        f(&e["new"]), f(&e["forget"]), f(&e["gone"]), f(&e["moved"]), f(&e["ghosts_under_10s"]), f(&e["ghosts_in_batch_forget"]), f(&e["ghost_life_median_s"]), f(&e["ghosts_on_surface"]), f(&e["ghosts_off_surface_or_free"])
     );
 }
 

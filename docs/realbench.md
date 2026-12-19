@@ -48,10 +48,10 @@ The same transform moves the point map and the objects.
 | | wall off 10–50 cm | the same off-surface share for points next to a vertical reference plane (\|n_z\| < 0.3) 0.3–2.0 m above the floor |
 | | completeness 5 / 10 cm | reference points the camera measured (once per second: reference pose, inside the image, within `--max-depth`, the depth pixel within 5 cm + 3 % of the range) with a map point within 5 / 10 cm |
 | | F 5 / 10 cm | harmonic mean of precision and completeness |
-| rooms | per room | the same per room (smallest convex hull of the room's outline points that holds the point), and a 2D fit of the room's wall points to the reference walls: yaw (°) and shift (cm) of the room against the reference |
+| rooms | per room | the same per room (smallest convex hull of the room's outline points that holds the point; rooms whose hull is over twice their area, such as an L-shaped corridor, are left out), and a 2D fit of the room's wall points to the reference walls: yaw (°) and shift (cm) of the room against the reference |
 | objects | floating | live objects whose points' median surface distance is over 20 cm |
 | | in free space | live objects with more than half of their points in LiDAR free space |
-| | ghosts | from `events.jsonl`: objects forgotten within 10 s of appearing, their median life, and whether their last position was within 20 cm of a reference surface |
+| | ghosts | from `events.jsonl`: objects forgotten within 10 s of appearing, how many of them were forgotten together with 5 or more others at the same frame time (a rebuild that put the object back under a new id), their median life, and whether their last position was within 20 cm of a reference surface |
 
 `realbench.png` is the top view at 2.5 cm per pixel, points 0.1–2.2 m above the floor: reference grey, map points green (≤ 5 cm), yellow (≤ 10 cm), red (10–50 cm), magenta (free space), light blue (unverified); reference path blue, memory path orange; room hulls black.
 
@@ -73,7 +73,7 @@ The same transform moves the point map and the objects.
 | completeness 5 / 10 cm | 0.239 / 0.364 |
 | F 5 / 10 cm | 0.348 / 0.503 |
 | live objects · floating · in free space | 95 · 4 · 0 |
-| ghosts (forgotten < 10 s) | 165 of 618 objects that appeared (median life 5.4 s), 150 of them on a reference surface |
+| ghosts (forgotten < 10 s) | 165 of 618 objects that appeared (median life 5.4 s); 94 forgotten in a rebuild batch; 150 on a reference surface |
 
 | window (s) | 0–150 | 150–180 | 180–210 | 210–240 | 240–270 | 270–300 | 300–330 | 330–480 | 480–510 | 510–540 | 540–608 |
 |---|---|---|---|---|---|---|---|---|---|---|---|
@@ -88,8 +88,30 @@ The same transform moves the point map and the objects.
 | R6 | 132,121 | 6.6 | 0.63 | 1.00 | 0.08 | — | — |
 
 What it shows:
-- The largest fault is a hole: the SLAM opened a new map at 315 s that was not joined to the first map until 500 s, and in camera-only mode the frames of a not-yet-joined map were sent as provisional poses only; the memory neither mapped nor kept them, so when the map was joined the 150 s (all of room R6) never came back. Completeness 0.36 is mostly this.
+- The largest fault was a hole: the SLAM opened a new map at 315 s that was not joined to the first map until 500 s, and in camera-only mode the frames of a not-yet-joined map were sent as provisional poses only; the memory neither mapped nor kept them, so when the map was joined the 150 s (all of room R6) never came back. Completeness 0.36 was mostly this (fixed below).
 - The start (0–150 s, stationary) sits 0.6 m off once the rest is aligned: the memory puts the start and end views 0.10 m apart, the LiDAR 0.44 m apart and 12° more turned.
 - The camera height drifts by 0.36 m over the run on a flat floor (1.14–1.50 m), so floors and desk tops do not lie on one plane.
 - Room R7 is turned 3.6° and shifted 36 cm against the reference; walls there are doubled (47 % of wall points 10–50 cm off).
-- A quarter of all objects that appeared were forgotten within 10 s; almost all of them sat on real surfaces, so they are short-lived duplicates, not floating noise.
+- A quarter of all objects that appeared were forgotten within 10 s; almost all of them sat on real surfaces, so they are short-lived duplicates, not floating noise. 94 of the 165 went in rebuild batches (the rebuilt memory replaced them under new ids), the rest one by one.
+
+### Frames of a not-yet-joined map are held (this branch)
+
+The SLAM now holds the frames of a new map that is not joined yet in camera-only mode too (as it already did with the IMU): the memory keeps them aside and puts them in at the corrected poses when a loop closure joins the map.
+Runs are not bit-repeatable (threads, GPU timing), so two runs each:
+
+| | master run 1 | master run 2 | held run 1 | held run 2 |
+|---|---|---|---|---|
+| mapped frames | 1,537 | 1,322 | 2,611 | 2,741 |
+| windows 330–480 s mapped | 0 / 1,482 | 0 / 1,482 | 1,199 / 1,482 | 1,198 / 1,482 |
+| ATE RMSE (m) | 0.243 | 0.264 | 0.339 | 0.228 |
+| precision 10 cm | 0.812 | 0.828 | 0.779 | 0.812 |
+| completeness 10 cm | 0.364 | 0.378 | 0.698 | 0.764 |
+| F 10 cm | 0.503 | 0.519 | 0.736 | 0.787 |
+| wall off 10–50 cm | 0.363 | 0.191 | 0.212 | 0.311 |
+| room R6 completeness 10 cm | 0.08 | 0.09 | 0.77 | 0.78 |
+| live objects | 95 | 89 | 199 | 196 |
+
+What is left:
+- The start room is turned against the rest. The SLAM's heading drifts by about 10° in the first 30 s of motion (146–180 s), and the start view is not seen again, so no loop closure brings it back: the stationary start sits 0.5–1.2 m off after alignment, and room R8 is turned 4–5°.
+- Joining a 150 s map makes the next rebuild long (100–112 s, almost all of it rebuilding objects), and at the recorded rate the memory drops more late frames meanwhile (870–990 against 560): most frames of 510–570 s never reach the map. The point map and the path are not affected; objects seen only then are.
+- About 20 % of the map points still sit 10–50 cm off the LiDAR surface, a third of the wall points: doubled walls from the heading drift.

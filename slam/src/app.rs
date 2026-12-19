@@ -2112,20 +2112,21 @@ impl Runner {
                 self.n_corr += 1;
             }
         }
-        // IMU 모드: 이어지지 않은 새 지도는 위치는 임시 위치로 바로 보내되 지도 · 물체에는 맡겨 두기만(이어지면 다시 쌓기가 고친 위치로 넣음).
-        // 놓친 사이 움직임을 모르는 임시 위치로 바로 쌓으면 같은 표면이 어긋난 채 두 겹으로 남는다
+        // 이어지지 않은 새 지도는 위치는 임시 위치로 바로 보내되 지도 · 물체에는 맡겨 두기만(이어지면 다시 쌓기가 고친 위치로 넣음).
+        // 놓친 사이 움직임을 모르는 임시 위치로 바로 쌓으면 같은 표면이 어긋난 채 두 겹으로 남고, 맡기지 않고 버리면 그 지도가 나중에
+        // 이어져도 그동안 지나간 곳이 지도에 끝내 빠진다(실제 연구실 녹화: 315–480 초 150 초가 통째로 빠졌음, docs/realbench.md)
         // 맡겨 두기: 기본은 이어질 때까지(--imu-hold-wait 초를 주면 그만큼 기다린 뒤, 앞 지도가 작으면 바로) 새 지도를 받아들여 쌓는다(맡겼던 장면도 그 지도 위치로).
         // 나중에 이어지면 노드가 움직여 다시 쌓기가 고친 위치로 옮긴다
         if self.anchored || new_map {
             self.accepted = false;
         }
         let accept = self.prev_map_small || fr.t - self.newmap_t > self.a.imu_hold_wait;
-        if self.imu_on && !self.anchored && accept && !self.accepted {
+        if !self.anchored && accept && !self.accepted {
             self.accepted = true;
             self.n_accept += 1;
             common::info!("장면 {n}: 이어지지 않은 새 지도를 받아들임({:.1} 초 기다림) → 바로 쌓기", fr.t - self.newmap_t);
         }
-        let map_hold = self.imu_on && !self.anchored && !self.accepted;
+        let map_hold = !self.anchored && !self.accepted;
         let hold_g = map_hold;
         if !self.anchored && new_map {
             // 새 지도 첫 장면 = 마지막으로 보낸 위치(그사이 움직임 모름): 표시 변환을 그에 맞춤
