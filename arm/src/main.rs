@@ -31,6 +31,7 @@ mod phys;
 mod quality;
 mod scan;
 mod shapecheck;
+mod sight;
 mod stereo;
 mod view;
 mod sim;

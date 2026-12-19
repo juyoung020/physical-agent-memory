@@ -2712,14 +2712,18 @@ fn give_back(rgb: Vec<u8>, depth: Depth) {
     }
 }
 
-/// 물체 사건 기록(기억 폴더 events.jsonl, 한 줄 = {t, id, ev, pos[, from]}): 보이는 물체(SHOW_OBS 번 넘게 봄)가
-/// 생김(new) · 상태 바뀜(seen · carried · gone · held) · 옮겨짐 잇기(moved, from = 옛 자리) · 3 cm 넘게 자리 바뀜(pos) · 지워짐(forget).
-/// t 는 장면 시각(재생은 기록 시각): 옮긴 물체를 몇 초 만에 따라갔는지 잰다(`pam-arm scan` 판정표)
+/// 물체 사건 기록(기억 폴더 events.jsonl, 한 줄 = {t, id, ev, pos, ext[, from]}): 보이는 물체(SHOW_OBS 번 넘게 봄)가
+/// 생김(new) · 상태 바뀜(seen · carried · gone · held) · 옮겨짐 잇기(moved, from = 옛 자리) · 가운데나 크기가 1 cm 넘게 바뀜(pos) · 지워짐(forget).
+/// t 는 장면 시각(재생은 기록 시각): 옮긴 물체를 몇 초 만에 따라갔는지(`pam-arm scan` 판정표) · 새 물체가 몇 초 만에 등록됐는지(`pam-arm bench`) 잰다
 #[derive(Default)]
 struct Events {
-    prev: HashMap<u32, (&'static str, Option<V3>, V3)>,
+    /// id → (상태, 옛 자리, 마지막으로 적은 가운데 · 크기)
+    prev: HashMap<u32, (&'static str, Option<V3>, V3, V3)>,
     buf: Vec<u8>,
 }
+
+/// 사건으로 적는 가운데 · 크기 바뀜(m)
+const EV_STEP: f64 = 0.01;
 
 /// 이 프로세스의 첫 실행이 기억 폴더의 지난 기억을 이어받음
 static RESUME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -2729,7 +2733,7 @@ impl Events {
     fn resume(&mut self, mem: &Memory, buf: Vec<u8>) {
         self.buf = buf;
         for o in &mem.objs {
-            self.prev.insert(o.id, (o.state, o.moved_from, o.pos));
+            self.prev.insert(o.id, (o.state, o.moved_from, o.pos, o.extent));
         }
     }
 
@@ -2737,25 +2741,28 @@ impl Events {
         let mut cur = HashMap::with_capacity(self.prev.len());
         let mut lines = vec![];
         let r3 = |p: &V3| p.map(|x| (x * 1000.0).round() / 1000.0);
+        // 가운데나 크기(축마다)가 EV_STEP 넘게 바뀜
+        let changed = |p: &(&'static str, Option<V3>, V3, V3), o: &maps::Obj| norm(&sub(&p.2, &o.pos)) > EV_STEP || (0..3).any(|k| (p.3[k] - o.extent[k]).abs() > EV_STEP);
         for o in mem.objs.iter().filter(|o| o.n_obs >= SHOW_OBS) {
+            let (pos, ext) = (r3(&o.pos), r3(&o.extent));
             match self.prev.get(&o.id) {
-                None => lines.push(json!({"t": t, "id": o.id, "ev": "new", "state": o.state, "pos": r3(&o.pos)})),
+                None => lines.push(json!({"t": t, "id": o.id, "ev": "new", "state": o.state, "pos": pos, "ext": ext})),
                 Some(p) => {
                     if p.0 != o.state {
-                        lines.push(json!({"t": t, "id": o.id, "ev": o.state, "pos": r3(&o.pos)}));
+                        lines.push(json!({"t": t, "id": o.id, "ev": o.state, "pos": pos, "ext": ext}));
                     }
                     if p.1 != o.moved_from {
-                        lines.push(json!({"t": t, "id": o.id, "ev": "moved", "pos": r3(&o.pos), "from": o.moved_from.map(|f| r3(&f))}));
-                    } else if norm(&sub(&p.2, &o.pos)) > 0.03 {
-                        lines.push(json!({"t": t, "id": o.id, "ev": "pos", "pos": r3(&o.pos)}));
+                        lines.push(json!({"t": t, "id": o.id, "ev": "moved", "pos": pos, "ext": ext, "from": o.moved_from.map(|f| r3(&f))}));
+                    } else if changed(p, o) {
+                        lines.push(json!({"t": t, "id": o.id, "ev": "pos", "pos": pos, "ext": ext}));
                     }
                 }
             }
             let at = match self.prev.get(&o.id) {
-                Some(p) if norm(&sub(&p.2, &o.pos)) <= 0.03 && p.1 == o.moved_from => p.2,
-                _ => o.pos,
+                Some(p) if !changed(p, o) && p.1 == o.moved_from => (p.2, p.3),
+                _ => (o.pos, o.extent),
             };
-            cur.insert(o.id, (o.state, o.moved_from, at));
+            cur.insert(o.id, (o.state, o.moved_from, at.0, at.1));
         }
         let mut gone: Vec<u32> = self.prev.keys().filter(|id| !cur.contains_key(id)).copied().collect();
         gone.sort_unstable();

@@ -260,6 +260,7 @@ pam-arm scan arm/scenes/desk.txt --pass <mesh> [--pass-part 0.3:0.5] [--pass-lin
 - `--pass <mesh>`: during the first sweep, `<mesh>` (an asset folder name) is placed at the desk point the camera looks at, moving every few frames, over the `--pass-part` share of the sweep (default 0.3:0.5); after that it is gone.
 - `--pass-line x0,y0:x1,y1`: the passing object instead crosses the desk on a straight line from (x0, y0) to (x1, y1) at constant speed over the same share, every frame, turned `--pass-yaw` rad (default 0), whatever the camera looks at — like a hand or a toy rolling past.
 - `phases.json` in the stream folder records, per sweep, how many frames saw each object's place unoccluded, and the passing object's places (`movers`).
+- `sight.json` (stream folder, copied into both memories) records, per placement of each true object, its box and visible pixels per frame and the first frame it is clearly in view; `pam-arm bench` reads it for registration latency and unseen objects (docs/bench.md).
 - With `--then`, `<memory>/forget.json` judges every object of both scenes: kept objects must stay live; removed objects whose old place B saw in at least 3 frames must be `gone`; a moved object must be live at its new place, with the old place in `moved_from`.
 - With `--pass`, `<memory>/ghosts.json` counts map points above the desk inside the passing object's places (away from real objects) and live memory objects there.
 

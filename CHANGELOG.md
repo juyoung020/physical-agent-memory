@@ -7,6 +7,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Added
 - `realbench <memory>` scores a memory built from the real lab recording against a LiDAR reference: path ATE/RPE per 30 s, map accuracy, completeness and F-score, doubled walls, per-room twist, floating and short-lived objects, and a top-view overlay (`docs/realbench.md`).
+- `pam-arm bench` reports registration latency: seconds from an object being clearly in view to the memory holding it, per object and per scene, also for objects put down during the session; `arm/bench.sh` adds four such scenes.
+- `pam-arm bench` marks truth objects the sweep never showed clearly and reports recall over the seen ones.
+- `cargo test` checks the benchmark end to end on memories written from the true meshes (same, shifted, stretched, one missing, one extra).
+- `events.jsonl` lines carry the object extent and are written when the centre or extent moves more than 1 cm.
 - `pam-arm bench` also reports cover and spill per object, so a memory object that is too big is told apart from one that is too small or shifted.
 - `pam-arm bench <scene> <memory>` scores the object memory against the true scene objects: 3D box IoU, precision/recall/F1, mAP, position AP and per-object size error in %; `arm/bench.sh` runs it over the scan scenes with both depths (`docs/bench.md`).
 - `pam-arm drive` `robust` reruns a program with the target moved ±10 mm and turned ±10°, `draft` reports the same for its answer, and `arm/robust.sh` checks a fixed set of tasks that way.
@@ -242,6 +246,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Frames of a new map whose first node is not known yet are sent for position only, so they no longer stay at the old place and double the walls when the map is moved.
 - Depth ICP no longer accepts a match on a single flat wall or door, where it slid along the wall by up to 0.4 m per frame.
 - `ondevice slam --out -` writes the frame stream to standard output on Windows instead of a file named `-`.
+- `pam-arm bench` boxes hold the whole mesh, so meshes with uneven vertex density (backpack, toaster) are no longer measured too small.
+- `pam-arm bench` size, cover, spill and error means leave out grazing wrong pairs (IoU below 0.25) and say how many pairs they cover.
 - `draft` with `pour_into` no longer overloads the elbow at the pour pose.
 - The jaws centring the target while they close no longer count as pushing it before the grasp.
 - `draft` checks exactly the rounded program it returns.

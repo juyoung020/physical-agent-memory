@@ -143,6 +143,7 @@ fn render(o: &Opt, dir: &Path) -> Result<(usize, serde_json::Value), String> {
     let mut phases = vec![];
     let mut grip_px = 0usize;
     let mut movers = vec![];
+    let mut sight = crate::sight::Sight::default();
     for (pi, scene) in std::iter::once(&first).chain(then.as_ref()).enumerate() {
         let mut path = sim::path(&robot, scene);
         if pi == 1 {
@@ -190,7 +191,15 @@ fn render(o: &Opt, dir: &Path) -> Result<(usize, serde_json::Value), String> {
         if gain != 1.0 {
             shot.rgb.iter_mut().for_each(|c| *c = (*c as f64 * gain).round().clamp(0.0, 255.0) as u8);
         }
-        crate::camera::c270(&mut shot.rgb, 640, 480, &shot.depth_mm, &truth.camera(q), &truth.intrinsics(640, 480), k);
+        let (tcam, tintr) = (truth.camera(q), truth.intrinsics(640, 480));
+        crate::camera::c270(&mut shot.rgb, 640, 480, &shot.depth_mm, &tcam, &tintr, k);
+        // 이 장 책상 위 정답 물체(대본: 옮긴 자리, 손에 든 것 · 사라진 것은 뺌. 지나가는 물체는 정답이 아님)
+        let on_desk: Vec<(&sim::MeshObj, Option<[f64; 12]>)> = if pi == 0 {
+            let xf = scripted.is_some().then(|| script_poses(&first, i));
+            first.objs.iter().enumerate().filter(|(j, _)| first.script.held(i) != Some(*j) && !first.script.removed(*j, i)).map(|(j, m)| (m, xf.as_ref().and_then(|x| x[j]))).collect()
+        } else {
+            then.as_ref().map_or(vec![], |t| t.objs.iter().map(|m| (m, None)).collect())
+        };
         // 사진 시각과 관절 시각의 남은 어긋남(서버가 사진 시각에 맞춰 준 관절값의 흔들림): 장면마다 ±JITTER_S 고른 값만큼 다음 자세 쪽으로
         let qn = path.get(i + 1).unwrap_or(q);
         let a = jitter(k) / 0.1;
@@ -229,6 +238,7 @@ fn render(o: &Opt, dir: &Path) -> Result<(usize, serde_json::Value), String> {
             g.clear(&robot, q, &intr, &mut pred);
             grip_px += g.clear(&robot, q, &intr, &mut gt);
         }
+        sight.frame(k, &on_desk, &tcam, &tintr, &gt);
         let mut fm = base.clone();
         fm.depth = pred.into();
         let mut fg = base;
@@ -250,6 +260,7 @@ fn render(o: &Opt, dir: &Path) -> Result<(usize, serde_json::Value), String> {
     eprintln!("집게 화소(깊이 지움): 장면마다 평균 {:.1} %", 100.0 * grip_px as f64 / (k.max(1) * 640 * 480) as f64);
     let j = ev.json();
     std::fs::write(dir.join("depth_eval.json"), serde_json::to_string_pretty(&j).unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("sight.json"), serde_json::to_string_pretty(&sight.json(k)).unwrap()).map_err(|e| e.to_string())?;
     let ph = serde_json::json!({"phases": phases, "movers": movers});
     std::fs::write(dir.join("phases.json"), serde_json::to_string_pretty(&ph).unwrap()).map_err(|e| e.to_string())?;
     Ok((k, ph))
@@ -440,6 +451,10 @@ pub fn run(o: &Opt) -> Result<(), String> {
     let script = sim::load_scene(&o.scene)?;
     let fin = (!script.script.is_empty()).then(|| final_scene(&o.scene, &script, dir.join("final.txt"))).transpose()?;
     let mut res = vec![];
+    for mem in &mems {
+        // 정답이 화면에 든 때(등록 지연 · 못 본 물체, pam-arm bench 가 읽음)
+        std::fs::copy(dir.join("sight.json"), mem.join("sight.json")).map_err(|e| e.to_string())?;
+    }
     for (i, mem) in mems.iter().enumerate() {
         let last = o.then.as_deref().or(fin.as_deref()).unwrap_or(&o.scene);
         let c = check::run(last, mem, kin::DESK_Z)?;
