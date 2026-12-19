@@ -67,17 +67,33 @@ fn clip(a: &[[f64; 2]], b: &[[f64; 2]]) -> Vec<[f64; 2]> {
     out
 }
 
-/// 기울어진 3D 상자 IoU: 바닥 직사각형 겹침 넓이 × 높이 겹침 / 합집합 부피
-pub fn box_iou(a: &Obj, b: &Obj) -> f64 {
-    let h = (a.top.min(b.top) - a.bottom.max(b.bottom)).max(0.0);
-    if h <= 0.0 {
-        return 0.0;
-    }
-    let inter = area(&clip(&corners(a), &corners(b))) * h;
+/// 기울어진 3D 상자 겹침: (교집합 부피, a 부피, b 부피)
+fn box_overlap(a: &Obj, b: &Obj) -> (f64, f64, f64) {
     let va = a.len * a.wid * (a.top - a.bottom);
     let vb = b.len * b.wid * (b.top - b.bottom);
+    let h = (a.top.min(b.top) - a.bottom.max(b.bottom)).max(0.0);
+    let inter = if h > 0.0 { area(&clip(&corners(a), &corners(b))) * h } else { 0.0 };
+    (inter, va, vb)
+}
+
+/// 기울어진 3D 상자 IoU: 바닥 직사각형 겹침 넓이 × 높이 겹침 / 합집합 부피
+pub fn box_iou(a: &Obj, b: &Obj) -> f64 {
+    let (inter, va, vb) = box_overlap(a, b);
     let u = va + vb - inter;
     if u > 0.0 { (inter / u).clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// 덮음 · 넘침: 덮음 = 교집합 / 정답 부피(정답을 얼마나 덮었나), 넘침 = 1 − 교집합 / 기억 부피(기억이 정답 밖으로 얼마나 나갔나)
+fn cover_spill(inter: f64, vt: f64, vm: f64) -> (f64, f64) {
+    let c = if vt > 0.0 { (inter / vt).clamp(0.0, 1.0) } else { 0.0 };
+    let s = if vm > 0.0 { (1.0 - inter / vm).clamp(0.0, 1.0) } else { 0.0 };
+    (c, s)
+}
+
+/// 정답 t · 기억 m 상자의 덮음 · 넘침
+pub fn box_cover_spill(t: &Obj, m: &Obj) -> (f64, f64) {
+    let (inter, vt, vm) = box_overlap(t, m);
+    cover_spill(inter, vt, vm)
 }
 
 /// 헝가리안(최소 비용 배정, 정사각으로 채움): 행마다 짝 열(채운 칸에 배정되면 None)
@@ -242,8 +258,8 @@ fn voxelize(tris: &[[[f64; 3]; 3]], lo: [f64; 3], dims: [usize; 3]) -> Vec<bool>
     occ
 }
 
-/// 1 cm 칸 모양 IoU(두 메시의 속을 채운 칸)
-pub fn voxel_iou(a: &[[[f64; 3]; 3]], b: &[[[f64; 3]; 3]]) -> Option<f64> {
+/// 1 cm 칸 모양 비교(두 메시의 속을 채운 칸): (IoU, 덮음, 넘침), a = 정답 · b = 기억
+pub fn voxel_cmp(a: &[[[f64; 3]; 3]], b: &[[[f64; 3]; 3]]) -> Option<(f64, f64, f64)> {
     if a.is_empty() || b.is_empty() {
         return None;
     }
@@ -259,7 +275,9 @@ pub fn voxel_iou(a: &[[[f64; 3]; 3]], b: &[[[f64; 3]; 3]]) -> Option<f64> {
     let (va, vb) = (voxelize(a, lo, dims), voxelize(b, lo, dims));
     let inter = va.iter().zip(&vb).filter(|(x, y)| **x && **y).count();
     let uni = va.iter().zip(&vb).filter(|(x, y)| **x || **y).count();
-    (uni > 0).then(|| inter as f64 / uni as f64)
+    let (nt, nm) = (va.iter().filter(|x| **x).count(), vb.iter().filter(|x| **x).count());
+    let (c, s) = cover_spill(inter as f64, nt as f64, nm as f64);
+    (uni > 0).then(|| (inter as f64 / uni as f64, c, s))
 }
 
 fn r1(x: f64) -> f64 {
@@ -325,6 +343,7 @@ pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<Value, String> {
     let mut rows = vec![];
     let (mut s_size, mut s_xy, mut s_z, mut s_iou, mut s_vox, mut n_vox, mut n_m) = (0.0, 0.0, 0.0, 0.0, 0.0, 0usize, 0usize);
     let (mut n_named, mut n_right) = (0usize, 0usize);
+    let (mut s_cov, mut s_spill, mut s_vcov, mut s_vspill) = (0.0, 0.0, 0.0, 0.0);
     for (i, t) in truth.iter().enumerate() {
         let Some(k) = pair[i] else {
             rows.push(json!({"truth": t.name, "id": null}));
@@ -340,11 +359,17 @@ pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<Value, String> {
             n_right += r as usize;
         }
         let tt: Vec<[[f64; 3]; 3]> = sc.objs[i].triangles().copied().collect();
-        let vox = voxel_iou(&tt, &mem_mesh(p.id));
-        if let Some(v) = vox {
+        let vc = voxel_cmp(&tt, &mem_mesh(p.id));
+        let vox = vc.map(|v| v.0);
+        if let Some((v, c, sp)) = vc {
             s_vox += v;
+            s_vcov += c;
+            s_vspill += sp;
             n_vox += 1;
         }
+        let (cov, spill) = box_cover_spill(t, p);
+        s_cov += cov;
+        s_spill += spill;
         s_size += (size[0].abs() + size[1].abs() + size[2].abs()) / 3.0;
         s_xy += dxy(i, k);
         s_z += ez.abs();
@@ -353,6 +378,7 @@ pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<Value, String> {
         rows.push(json!({
             "truth": t.name, "id": p.id, "name": p.name, "name_ok": right, "n_obs": p.n_obs,
             "iou": r3(iou[i][k]), "vox_iou": opt3(vox),
+            "cover": r3(cov), "spill": r3(spill), "vox_cover": opt3(vc.map(|v| v.1)), "vox_spill": opt3(vc.map(|v| v.2)),
             "xy_err_mm": r1(dxy(i, k) * 1000.0), "z_err_mm": r1(ez * 1000.0),
             "truth_mm": {"long": r1(t.len * 1000.0), "short": r1(t.wid * 1000.0), "height": r1(ht * 1000.0)},
             "mem_mm": {"long": r1(p.len * 1000.0), "short": r1(p.wid * 1000.0), "height": r1(hp * 1000.0)},
@@ -374,6 +400,7 @@ pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<Value, String> {
             "pos_ap20": opt3(pos_ap[0]), "pos_ap10": opt3(pos_ap[1]),
             "mean_abs_size_pct": mean(s_size, n_m), "mean_xy_mm": mean(s_xy * 1000.0, n_m), "mean_abs_z_mm": mean(s_z * 1000.0, n_m),
             "mean_iou": mean(s_iou, n_m), "mean_vox_iou": mean(s_vox, n_vox), "n_vox": n_vox,
+            "mean_cover": mean(s_cov, n_m), "mean_spill": mean(s_spill, n_m), "mean_vox_cover": mean(s_vcov, n_vox), "mean_vox_spill": mean(s_vspill, n_vox),
             "names_right": n_right, "names_judged": n_named,
         },
         "counts": counts, "ap": ap_by,
@@ -385,7 +412,7 @@ pub fn print(j: &Value) {
     let s = &j["summary"];
     let f = |v: &Value| v.as_f64().map_or("-".to_string(), |x| format!("{x:.3}"));
     let g = |v: &Value, d: usize| v.as_f64().map_or("-".to_string(), |x| format!("{x:+.*}", d));
-    println!("{:<28} {:>3} {:>12} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>7} {:>7} {:>7}  name", "truth", "id", "mem name", "IoU", "voxIoU", "xy mm", "z mm", "long%", "short%", "height%", "vol%", "n_obs");
+    println!("{:<28} {:>3} {:>12} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>7} {:>7} {:>7}  name", "truth", "id", "mem name", "IoU", "cover", "spill", "voxIoU", "xy mm", "z mm", "long%", "short%", "height%", "vol%", "n_obs");
     for o in j["objects"].as_array().into_iter().flatten() {
         let t: String = o["truth"].as_str().unwrap_or("").chars().take(28).collect();
         if o["id"].is_null() {
@@ -396,8 +423,8 @@ pub fn print(j: &Value) {
         let nm: String = o["name"].as_str().unwrap_or("").chars().take(12).collect();
         let ok = match o["name_ok"].as_bool() { Some(true) => "ok", Some(false) => "wrong", None => "?" };
         println!(
-            "{t:<28} {:>3} {nm:>12} {:>6} {:>6} {:>6.1} {:>6} {:>6} {:>7} {:>7} {:>7} {:>7}  {ok}",
-            o["id"], f(&o["iou"]), f(&o["vox_iou"]), o["xy_err_mm"].as_f64().unwrap_or(0.0), g(&o["z_err_mm"], 1), g(&sp["long"], 0), g(&sp["short"], 0), g(&sp["height"], 0), g(&sp["volume"], 0), o["n_obs"]
+            "{t:<28} {:>3} {nm:>12} {:>6} {:>6} {:>6} {:>6} {:>6.1} {:>6} {:>6} {:>7} {:>7} {:>7} {:>7}  {ok}",
+            o["id"], f(&o["iou"]), f(&o["cover"]), f(&o["spill"]), f(&o["vox_iou"]), o["xy_err_mm"].as_f64().unwrap_or(0.0), g(&o["z_err_mm"], 1), g(&sp["long"], 0), g(&sp["short"], 0), g(&sp["height"], 0), g(&sp["volume"], 0), o["n_obs"]
         );
     }
     for e in j["extra_objects"].as_array().into_iter().flatten() {
@@ -408,8 +435,8 @@ pub fn print(j: &Value) {
         println!("IoU {th}: TP {} FP {} FN {}  P {} R {} F1 {}", c["tp"], c["fp"], c["fn"], f(&c["precision"]), f(&c["recall"]), f(&c["f1"]));
     }
     println!(
-        "mAP(0.25:0.75) {}  AP25 {}  AP50 {}  posAP 2cm {}  1cm {}  | paired {}/{} truth, {} memory  mean IoU {}  voxIoU {} ({})  |size| {}%  xy {} mm  |z| {} mm  names {}/{}",
-        f(&s["map"]), f(&s["ap25"]), f(&s["ap50"]), f(&s["pos_ap20"]), f(&s["pos_ap10"]), s["n_paired"], s["n_truth"], s["n_mem"], f(&s["mean_iou"]), f(&s["mean_vox_iou"]), s["n_vox"],
+        "mAP(0.25:0.75) {}  AP25 {}  AP50 {}  posAP 2cm {}  1cm {}  | paired {}/{} truth, {} memory  mean IoU {} (cover {} spill {})  voxIoU {} (cover {} spill {}, {})  |size| {}%  xy {} mm  |z| {} mm  names {}/{}",
+        f(&s["map"]), f(&s["ap25"]), f(&s["ap50"]), f(&s["pos_ap20"]), f(&s["pos_ap10"]), s["n_paired"], s["n_truth"], s["n_mem"], f(&s["mean_iou"]), f(&s["mean_cover"]), f(&s["mean_spill"]), f(&s["mean_vox_iou"]), f(&s["mean_vox_cover"]), f(&s["mean_vox_spill"]), s["n_vox"],
         s["mean_abs_size_pct"].as_f64().map_or("-".into(), |x| format!("{x:.1}")), s["mean_xy_mm"].as_f64().map_or("-".into(), |x| format!("{x:.1}")), s["mean_abs_z_mm"].as_f64().map_or("-".into(), |x| format!("{x:.1}")), s["names_right"], s["names_judged"]
     );
 }
@@ -499,12 +526,29 @@ mod tests {
     #[test]
     fn voxel_iou_boxes() {
         let a = cube([0.0, 0.0, 0.0], [0.1, 0.1, 0.1]);
-        assert!((voxel_iou(&a, &a).unwrap() - 1.0).abs() < 1e-9);
+        assert!((voxel_cmp(&a, &a).unwrap().0 - 1.0).abs() < 1e-9);
         let far = cube([0.5, 0.5, 0.0], [0.6, 0.6, 0.1]);
-        assert_eq!(voxel_iou(&a, &far), Some(0.0));
+        assert_eq!(voxel_cmp(&a, &far).map(|v| v.0), Some(0.0));
         // 반만 겹침(x 쪽 0.05 비낌): 5/15 칸 근처
         let b = cube([0.05, 0.0, 0.0], [0.15, 0.1, 0.1]);
-        let v = voxel_iou(&a, &b).unwrap();
+        let v = voxel_cmp(&a, &b).unwrap().0;
         assert!((v - 1.0 / 3.0).abs() < 0.08, "{v}");
+    }
+
+    #[test]
+    fn cover_spill_bigger_and_smaller() {
+        // 정답 10 cm 정육면체, 기억이 두 배로 커서 정답을 다 덮음: IoU 0.5 · 덮음 1 · 넘침 0.5
+        let t = bx([0.0, 0.0], 0.0, 0.1, 0.1, 0.0, 0.1);
+        let big = bx([0.05, 0.0], 0.0, 0.2, 0.1, 0.0, 0.1);
+        assert!((box_iou(&t, &big) - 0.5).abs() < 1e-9);
+        let (c, s) = box_cover_spill(&t, &big);
+        assert!((c - 1.0).abs() < 1e-9 && (s - 0.5).abs() < 1e-9);
+        // 기억이 정답 안쪽 절반: IoU 0.5 · 덮음 0.5 · 넘침 0
+        let small = bx([0.0, 0.0], 0.0, 0.1, 0.1, 0.0, 0.05);
+        let (c, s) = box_cover_spill(&t, &small);
+        assert!((c - 0.5).abs() < 1e-9 && s.abs() < 1e-9);
+        // 칸 비교도 같은 뜻
+        let (vi, vc, vs) = voxel_cmp(&cube([0.0, 0.0, 0.0], [0.1, 0.1, 0.1]), &cube([0.0, 0.0, 0.0], [0.2, 0.1, 0.1])).unwrap();
+        assert!((vi - 0.5).abs() < 0.08 && vc > 0.9 && (vs - 0.5).abs() < 0.08, "{vi} {vc} {vs}");
     }
 }

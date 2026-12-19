@@ -20,7 +20,7 @@ bad=0
 # json 의 summary 블록에서 키 값(키 이름은 summary 안에서만 쓰임)
 num() { grep -o "\"$2\": *[-0-9.eEnul+]*" "$1" | head -1 | sed 's/.*: *//'; }
 
-printf 'scene\tdepth\ttruth\tmem\tP@.25\tR@.25\tF1@.25\tP@.5\tR@.5\tF1@.5\tmAP\tposAP@2cm\tposAP@1cm\tmeanIoU\tvoxIoU\t|size|%%\txy_mm\t|z|_mm\tnames\n' > "$OUT"
+printf 'scene\tdepth\ttruth\tmem\tP@.25\tR@.25\tF1@.25\tP@.5\tR@.5\tF1@.5\tmAP\tposAP@2cm\tposAP@1cm\tmeanIoU\tcover\tspill\tvoxIoU\tvoxCover\tvoxSpill\t|size|%%\txy_mm\t|z|_mm\tnames\n' > "$OUT"
 for s in $SCENES; do
   n=bench_$s
   echo "== $s" >&2
@@ -31,7 +31,7 @@ for s in $SCENES; do
     j=data/bench/objects_$T/${s}_$d.json
     cp "$m/bench.json" "$j"
     printf '%s\t%s' "$s" "$d" >> "$OUT"
-    for k in n_truth n_mem p25 r25 f1_25 p50 r50 f1_50 map pos_ap20 pos_ap10 mean_iou mean_vox_iou mean_abs_size_pct mean_xy_mm mean_abs_z_mm; do
+    for k in n_truth n_mem p25 r25 f1_25 p50 r50 f1_50 map pos_ap20 pos_ap10 mean_iou mean_cover mean_spill mean_vox_iou mean_vox_cover mean_vox_spill mean_abs_size_pct mean_xy_mm mean_abs_z_mm; do
       printf '\t%s' "$(num "$j" "$k")" >> "$OUT"
     done
     printf '\t%s/%s\n' "$(num "$j" names_right)" "$(num "$j" names_judged)" >> "$OUT"

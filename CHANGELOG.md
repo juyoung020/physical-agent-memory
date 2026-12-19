@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm bench` also reports cover and spill per object, so a memory object that is too big is told apart from one that is too small or shifted.
 - `pam-arm bench <scene> <memory>` scores the object memory against the true scene objects: 3D box IoU, precision/recall/F1, mAP, position AP and per-object size error in %; `arm/bench.sh` runs it over the scan scenes with both depths (`docs/bench.md`).
 - `pam-arm drive` `robust` reruns a program with the target moved ±10 mm and turned ±10°, `draft` reports the same for its answer, and `arm/robust.sh` checks a fixed set of tasks that way.
 - `pam-arm drive` runs a gripper executor like the real arm's: close until the jaws stop on something, squeeze 2.5 mm, then hold at 70 % of the servo torque.
