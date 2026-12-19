@@ -652,6 +652,8 @@ pub struct Memory {
     emb_gen: u64,
     /// 바닥(책상) 칸(BARE_CELL, 가로) → 그 칸을 처음 맨바닥으로 본 장면(n_seg): 새 물체가 전에 비어 있던 자리에 나타났는지(옮겨짐 잇기)
     bare: FastMap<(i32, i32), u32>,
+    /// 1 cm 바닥 칸 → 그 칸에서 책상 높이 깊이 표본을 마지막으로 본 장면(n_seg): 물체가 있던 동안 맨바닥이던 자리에 나중에 놓인 물체 가리기([`Memory::placed_on_bare`])
+    desk_seen: FastMap<(i32, i32), u32>,
     /// 마지막 빈 자리 판정 장면 시각(들고 간 물체의 CARRY_S 재기)
     pub now: f64,
     /// 침입체 판정의 배경 깊이(가만히 선 카메라, [`crate::Bg`])
@@ -660,7 +662,7 @@ pub struct Memory {
 
 impl Memory {
     pub fn new(vox: f64, sup: f64) -> Memory {
-        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), now: 0.0, intr_bg: None }
+        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), desk_seen: FastMap::default(), now: 0.0, intr_bg: None }
     }
 
     /// objs 자리가 바뀐 뒤(지우기) id → 자리 표를 다시
@@ -745,6 +747,10 @@ impl Memory {
             let i = self.at[&id] as usize;
             let o = &self.objs[i];
             if o.off_desk() || o.carry.is_some() || !compat(&o.name, name) {
+                continue;
+            }
+            // 이 물체가 있는 동안 책상으로 보인 자리의 관측은 그 뒤에 놓인 다른 물체([`placed_after`] 와 같은 판정)
+            if ext[2] >= LATE_H && o.segs.first().is_some_and(|&f| on_bare(&self.desk_seen, pts.iter().map(|p| [p.0[0], p.0[1]]), f, self.n_seg)) {
                 continue;
             }
             let d = crate::geom::norm(&crate::geom::sub(&o.pos, c));
@@ -905,7 +911,7 @@ impl Memory {
                 continue;
             }
             let it = inter(a, b);
-            if !same_thing(a, b, it, self.sup) {
+            if !same_thing(a, b, it, self.sup, &self.desk_seen) {
                 continue;
             }
             common::info!("merge(obs): {}#{}({} 회) + {}#{}({} 회) 겹친 칸 {it} / {} · {}, 사진 cos {}", a.name, a.id, a.n_obs, b.name, b.id, b.n_obs, a.support.len(), b.support.len(),
@@ -1372,7 +1378,7 @@ impl Memory {
                         continue;
                     }
                     let b = &self.objs[j];
-                    if near_enough(a, b) && same_thing(a, b, inter as usize, self.sup) {
+                    if near_enough(a, b) && same_thing(a, b, inter as usize, self.sup, &self.desk_seen) {
                         pairs.push((i.min(j), i.max(j)));
                     }
                 }
@@ -1580,6 +1586,7 @@ impl Memory {
                 let q = crate::geom::add(&crate::geom::mv(rwc, &pc), pwc);
                 if (q[2] - floor_z).abs() < 0.004 + 0.01 * z {
                     self.bare.entry(((q[0] / BARE_CELL).floor() as i32, (q[1] / BARE_CELL).floor() as i32)).or_insert(ns);
+                    self.desk_seen.insert(((q[0] / SEEN_CELL).floor() as i32, (q[1] / SEEN_CELL).floor() as i32), ns);
                 }
             }
         }
@@ -1868,6 +1875,29 @@ const SHAPE_CAP: f32 = 0.005;
 
 /// 사라짐 판정에서 바닥 위로 칸이 남아야 하는 높이 상한(m)
 const GONE_LIFT: f64 = 0.02;
+
+/// 나중에 놓인 물체를 가리는 맨바닥 칸(m)
+const SEEN_CELL: f64 = 0.01;
+/// 나중에 놓인 물체로 보는 높이 하한(m): 얇은 물체(폰 · 종이)는 놓인 뒤에도 책상 높이로 보여 뺀다
+const LATE_H: f64 = 0.02;
+
+/// 점(세계 x, y)의 절반 이상이 [lo, hi) 장면에 마지막으로 책상 높이 표본이 든 1 cm 칸에 드나
+fn on_bare(seen: &FastMap<(i32, i32), u32>, pts: impl Iterator<Item = [f64; 2]>, lo: u32, hi: u32) -> bool {
+    let (mut n, mut hit) = (0usize, 0usize);
+    for p in pts {
+        n += 1;
+        hit += seen.get(&((p[0] / SEEN_CELL).floor() as i32, (p[1] / SEEN_CELL).floor() as i32)).is_some_and(|&s| s >= lo && s < hi) as usize;
+    }
+    n > 0 && hit * 2 >= n
+}
+
+/// 나중에 놓인 물체: 높이 LATE_H 이상인 a 의 점 절반 이상이 b 가 이미 있던 동안(b 의 첫 장면 뒤, a 의 첫 장면 전) 책상 높이로 보인 1 cm 칸에 있으면
+/// a 는 b 가 있던 동안 비어 있던 자리에 나중에 놓인 다른 물체다(옆 물체 마스크가 번져 칸 투표 · 부스러기 규칙에 걸려도).
+/// 같이 놓인 물체의 조각끼리는 둘 다 그 맨바닥 뒤에 생겨 해당 없고, 줄곧 있던 물체의 점 자리는 책상으로 보일 수 없다
+fn placed_after(seen: &FastMap<(i32, i32), u32>, a: &Obj, b: &Obj) -> bool {
+    let (Some(&fa), Some(&fb)) = (a.segs.first(), b.segs.first()) else { return false };
+    fb < fa && a.extent[2] >= LATE_H && on_bare(seen, a.cells.values().map(|v| [(v.sum[0] / v.n as f32) as f64, (v.sum[1] / v.n as f32) as f64]), fb, fa)
+}
 
 /// 물체가 처음 보이기 전에 그 자리(중심 ± 크기 × 0.3 안의 맨바닥 칸들)의 절반 이상이 맨바닥으로 보였나
 fn arrived(bare: &FastMap<(i32, i32), u32>, o: &Obj) -> bool {
@@ -2163,8 +2193,9 @@ const LOOK_GAP: f64 = 0.005;
 /// - 작은 쪽 점이 큰 쪽 완성 부피에 SHAPE_IN 이상 들고 합친 상자가 책상 물체 하나(PIECE_MAX) 안이면 같은 물체(한 물체를 보는 방향마다
 ///   다른 조각으로 잡음).
 /// - 한 장면에 따로 검출된 장면이 APART_N 이상인 짝은 작은 조각 규칙(투표 · 나눈 칸 · 뚜껑 · 부스러기)으로만 같은 물체.
-fn same_thing(a: &Obj, b: &Obj, inter: usize, sup: f64) -> bool {
-    if a.carry.is_some() || b.carry.is_some() || !compat(&a.name, &b.name) {
+/// - 한쪽이 다른 쪽이 있던 동안 맨바닥이던 자리에 나중에 놓였으면([`placed_after`]) 다른 물체.
+fn same_thing(a: &Obj, b: &Obj, inter: usize, sup: f64, seen: &FastMap<(i32, i32), u32>) -> bool {
+    if a.carry.is_some() || b.carry.is_some() || !compat(&a.name, &b.name) || placed_after(seen, a, b) || placed_after(seen, b, a) {
         return false;
     }
     // 따로 보인 짝: 작은 조각 규칙(투표 · 나눈 칸 · 뚜껑 · 부스러기: 작은 쪽이 큰 쪽 칸 안 · 위 · 옆의 몇 칸뿐인 조각)만 본다.
@@ -2501,6 +2532,43 @@ mod tests {
     /// 두 벡터의 코사인이 c 가 되게
     fn vecs(a: u32, b: u32, c: f32) -> impl Fn(u32) -> Option<Vec<f32>> {
         move |id| if id == a { Some(vec![1.0, 0.0]) } else if id == b { Some(vec![c, (1.0 - c * c).sqrt()]) } else { None }
+    }
+
+    /// x0–x1 m · y 0–0.2 m 를 장면 s 에 책상 높이로 봄
+    fn desk_at(m: &mut Memory, x0: f64, x1: f64, s: u32) {
+        for cx in (x0 / SEEN_CELL).floor() as i32..=(x1 / SEEN_CELL).floor() as i32 {
+            for cy in 0..=(0.2 / SEEN_CELL).floor() as i32 {
+                m.desk_seen.insert((cx, cy), s);
+            }
+        }
+    }
+
+    #[test]
+    fn placed_next_to_older_object_stays_apart() {
+        // 큰 물체가 있는 동안 책상으로 보인 자리에 나중에 생긴 물체는 그 물체의 조각이 아니다
+        let mut m = Memory::new(0.012, 0.04);
+        let big = block(&mut m, "box", 0, 5);
+        block(&mut m, "box", 0, 5);
+        let s = m.n_seg;
+        desk_at(&mut m, 0.80, 0.88, s);
+        let small = block(&mut m, "box", 20, 2);
+        let (b, sm) = (&m.objs[m.at[&big] as usize], &m.objs[m.at[&small] as usize]);
+        assert!(big != small && placed_after(&m.desk_seen, sm, b) && !placed_after(&m.desk_seen, b, sm));
+        // 큰 물체가 생기기 전에만 책상으로 보였으면(같이 놓여 있던 것) 해당 없음
+        desk_at(&mut m, 0.80, 0.88, 0);
+        let (b, sm) = (&m.objs[m.at[&big] as usize], &m.objs[m.at[&small] as usize]);
+        assert!(!placed_after(&m.desk_seen, sm, b));
+        // 바로 옆(x 0.20–0.28 m) 관측: 책상을 보기 전에는 큰 물체에 붙고, 본 뒤에는 새 물체
+        for seen in [false, true] {
+            let mut m = Memory::new(0.012, 0.04);
+            let big = block(&mut m, "box", 0, 5);
+            block(&mut m, "box", 0, 5);
+            if seen {
+                let s = m.n_seg;
+                desk_at(&mut m, 0.20, 0.28, s);
+            }
+            assert_eq!(block(&mut m, "box", 5, 2) != big, seen);
+        }
     }
 
     #[test]
@@ -2935,7 +3003,7 @@ mod tests {
             for i in 0..m.objs.len() {
                 for j in i + 1..m.objs.len() {
                     let (a, b) = (&m.objs[i], &m.objs[j]);
-                    assert!(!(near_enough(a, b) && same_thing(a, b, inter(a, b), m.sup)), "seed {seed}: O{} O{} 남음", a.id, b.id);
+                    assert!(!(near_enough(a, b) && same_thing(a, b, inter(a, b), m.sup, &m.desk_seen)), "seed {seed}: O{} O{} 남음", a.id, b.id);
                 }
             }
             // 바뀐 것이 없으면 다시 돌려도 0
