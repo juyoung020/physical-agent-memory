@@ -133,7 +133,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
-- The viewer draws an arm run's objects as their measured points; smooth surfaces and completed shapes are off until turned on in Settings.
+- The viewer draws an arm run's objects as their measured points; completed shapes are off until turned on in Settings.
 - The viewer opens an arm run with the scene graph and the room layer hidden, so the desk map is not covered by lines and room boxes (Show turns them on).
 - `draft` also tries a pour lip 60 mm above the receiving opening, so a memory vessel drawn 1–2 cm too tall still pours without hitting it.
 - `draft` pours only from carry and pour poses whose joints hold the full vessel below 80 % of their torque, and moves the full vessel at half speed.
@@ -232,6 +232,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **호환 변경:** embeddings are PE-Core (1024-d) instead of SigLIP2 (768-d); stored memories need a rebuild.
 
 ### Removed
+- The viewer's smooth object surfaces ("Object surfaces", "Points under surfaces"): objects are always drawn as their measured points.
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 - The COCO `person` depth mask, which never fired with the ObjectSAM segmenter.
 - Viewer: the reset and level buttons at the bottom right.
