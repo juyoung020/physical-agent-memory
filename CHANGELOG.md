@@ -236,6 +236,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- The README's real-arm command builds the point map at the arm's 2 mm grid, as the simulation does; it used to build it at 1 cm, which drew the desk as coarse blobs.
 - Without an IMU, places passed while the SLAM ran on a new map that was joined later now enter the point map and the object memory (the lab recording lost 150 s, a whole room, before).
 - The position program runs with its own settings (`slam/rtabmap_pi.ini`, built in) again: without a `--config` it had fallen back to plain RTAB-Map frame-to-frame tracking, which lost the lab recording 57 times and twisted the map.
 - A new map opened in a live run is no longer counted as rejoined on the same frame, so its frames stay provisional until a loop really joins it.
