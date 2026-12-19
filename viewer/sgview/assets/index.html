@@ -271,7 +271,9 @@ if (DESK) { const z = document.getElementById("n_objz"), h = document.getElement
   // 책상에는 방이 없다: 방 층과 공중의 장면 그래프(층 → 방 → 물체 선)는 책상 위 지도를 가려 처음엔 꺼 둠(Show 에서 켬)
   document.getElementById("g_on").checked = false; document.getElementById("g_rooms").checked = false;
   // 팔 실행의 물체는 잰 점 그대로: 완성 모양은 케이블 뭉치처럼 모양 모델이 모르는 물체를 큰 덩어리로 덮음(Settings 에서 켬)
-  document.getElementById("c_shape").checked = false; }
+  document.getElementById("c_shape").checked = false;
+  // 실시간 카메라 층(한 장의 깊이 면)은 손목 카메라가 움직일 때마다 지도 위에서 출렁여 처음엔 꺼 둠(오른쪽 아래 카메라 사진은 그대로)
+  document.getElementById("c_live").checked = false; }
 // Quality: "high" = device pixel ratio up to 2 and a 3 M point budget for the octree point map; "low" = pixel ratio 1 and 0.8 M points.
 // Every GPU starts at high (?quality=low or the button picks low; the choice is remembered). EDL depth shading stays on in both (one light full-screen pass).
 // The GPU is read from a throwaway context first: weak GPUs get a canvas without multisampling (the scene is drawn into the EDL target,
@@ -3247,8 +3249,8 @@ function lcamApply() {
   lcam.wallDrawn = m.wall; lcam.camDrawn = m.t > 1e9 ? m.t * 1000 : 0;
   return true;
 }
-function lcamStart(on) {
-  lcam.on = on;
+// 스트림은 늘 받는다(오른쪽 아래 카메라 사진도 여기서 옴): "Live camera" 는 지도 위 면만 켜고 끔
+function lcamStart() {
   if (!window.DecompressionStream || !window.createImageBitmap) return;
   if (!lcam.worker) {
     lcam.worker = new Worker(URL.createObjectURL(new Blob([LCAM_SRC], { type:"text/javascript" })));
@@ -3261,14 +3263,13 @@ function lcamStart(on) {
       invalidate();
     };
   }
-  lcam.worker.postMessage(on ? { url:new URL("/lstream", location.href).href } : {});
-  if (!on && lcam.mesh) lcam.mesh.visible = false;
+  lcam.worker.postMessage({ url:new URL("/lstream", location.href).href });
   invalidate();
 }
 // a stream that has gone quiet (pipeline ended or stopped): the last frame is hidden after 5 s
 setInterval(() => { if (lcam.mesh && lcam.mesh.visible && Date.now() - lcam.last > 5000) { lcam.mesh.visible = false; invalidate(); } }, 1000);
-$("c_live").addEventListener("change", () => lcamStart(opt("c_live")));
-lcamStart(opt("c_live"));
+$("c_live").addEventListener("change", () => { if (lcam.mesh) lcam.mesh.visible = opt("c_live"); invalidate(); });
+lcamStart();
 const SHOW = [["Live camera", "c_live"], ["Robot", "c_robot"], ["3D map", "c_scene"], ["Objects", "c_cls"], ["Walls", "c_walls"], ["2D map", "c_map"], ["Rooms", "g_rooms"], ["Labels", "c_labels"], ["Scene graph", "g_on"], ["Hide ceilings", "c_ceil", true]];
 function syncShow() { for (const l of $("show").querySelectorAll("label")) l.lastChild.classList.toggle("on", $(l.dataset.id).checked !== (l.dataset.inv === "1")); }
 $("show").innerHTML = '<div class="hd">Show</div>' + SHOW.map(([t, id, inv]) => `<label data-id="${id}" data-inv="${inv ? 1 : 0}">${t}<span class="sw"></span></label>`).join("");

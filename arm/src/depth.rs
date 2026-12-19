@@ -1,7 +1,8 @@
 //! 깊이 공급자: 장면마다 사진 크기 깊이 지도(카메라 광축 거리, mm, u16, 0 = 모름)를 낸다.
 //! - `none`: 깊이 없이 보냄(물체 기억은 사진 · 자세만)
 //! - `gt`: 시뮬 정답 깊이(`--sim` 에서만)
-//! - `cam`: 깊이 카메라(D435)가 사진과 함께 보낸 깊이(`--live`, 카메라 서버의 `depth_bytes`). 모델 · 평면 맞춤 없이 그대로
+//! - `cam`: 깊이 카메라(D435)가 사진과 함께 보낸 깊이(`--live`, 카메라 서버의 `depth_bytes`). 모델 · 평면 맞춤 없이, 혼자 튀는 화소만 지운다
+//!   ([`clean_cam`]). 유효 화소가 CAM_MIN_VALID 보다 적은 장(쉬는 자세처럼 카메라가 최소 거리보다 가까움)은 깊이 없이 보낸다
 //! - `da3file:<파일>`: 미리 계산한 DA3 깊이 파일(`DA3L0001`: u32 개수, 사진마다 u32 이름 길이 · 이름 · u16 h · u16 w ·
 //!   fp16 깊이[h·w] · u8 하늘[h·w]). 사진은 전체 경로로, 없으면 경로 끝 두 조각(에피소드/파일)으로 찾는다
 //! - `da3:<safetensors>[#맞춤][+mvf]`(기본): Depth Anything 3 any-view(ViT-L, 직접 짠 CUDA `gpu::Da3`)에 지난 사진들과 FK 카메라 자세를
@@ -73,7 +74,7 @@ impl Provider {
         match self {
             Provider::None => Ok(None),
             Provider::Camera(d) => match d.take() {
-                Some(d) if d.len() == w * h => Ok(Some(d)),
+                Some(mut d) if d.len() == w * h => Ok((clean_cam(&mut d, w, h) >= CAM_MIN_VALID).then_some(d)),
                 Some(d) => Err(format!("{name}: 깊이 {} 화소는 사진 {w}×{h} 과 크기가 다름(카메라 서버가 깊이를 컬러에 맞춰 보내야 함)", d.len())),
                 None => Ok(None),
             },
@@ -109,6 +110,45 @@ impl Provider {
             }
         }
     }
+}
+
+/// 깊이 카메라 장의 유효 화소 몫이 이보다 작으면 그 장은 깊이 없이 보냄: 최소 거리(D435 약 15 cm)보다 가까우면 화면 대부분이 0 이고
+/// 남은 몇 %는 스테레오 엇맞춤이라 책상 아래 수십 cm 에 점으로 박힌다(쉬는 자세: 유효 1 %)
+const CAM_MIN_VALID: f64 = 0.25;
+
+/// 깊이 카메라 깊이에서 이웃 8 화소 가운데 CAM_SUPPORT 개 넘게 3 % 안으로 맞지 않는 화소를 지운다(스테레오 엇맞춤 · 물체 가장자리 날림 점).
+/// → 남은 유효 화소 몫
+fn clean_cam(d: &mut [u16], w: usize, h: usize) -> f64 {
+    const CAM_SUPPORT: usize = 4;
+    let src = d.to_vec();
+    let mut n = 0usize;
+    for v in 0..h {
+        for u in 0..w {
+            let z = src[v * w + u] as i32;
+            if z == 0 {
+                continue;
+            }
+            let mut ok = 0;
+            for dv in -1i32..=1 {
+                for du in -1i32..=1 {
+                    let (uu, vv) = (u as i32 + du, v as i32 + dv);
+                    if (du, dv) == (0, 0) || uu < 0 || vv < 0 || uu >= w as i32 || vv >= h as i32 {
+                        continue;
+                    }
+                    let y = src[vv as usize * w + uu as usize] as i32;
+                    if y > 0 && (y - z).abs() * 33 <= z {
+                        ok += 1;
+                    }
+                }
+            }
+            if ok < CAM_SUPPORT {
+                d[v * w + u] = 0;
+            } else {
+                n += 1;
+            }
+        }
+    }
+    n as f64 / (w * h) as f64
 }
 
 /// 미터 깊이(dw × dh) → 사진 크기 mm(가장 가까운 칸, 지도는 사진 전체를 늘려 덮음)

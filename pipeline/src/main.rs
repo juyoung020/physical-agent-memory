@@ -54,7 +54,7 @@ struct Args {
     stream_rate: f64,   // --stream-rate R: 스트림을 찍은 시각대로 R 배속으로 내보냄(0 = 최대 속도), 밀림(지연) 기록
     seg_check: usize,   // --seg-check N: 지도는 만들지 않고, 스트림 분할 장면 N 장에 전·후처리를 기준 구현과 견줌(결과 같음 여부 + 시간)
     serve: Option<sgview::Config>, // --serve "<포트> [뷰어 인자...]": 뷰어 서버를 같은 프로세스에서(기억 폴더에 쓴 파일은 메모리로)
-    save_every: f64,       // --save-every S: --serve 의 메모리 기억 폴더를 S 초마다 디스크에(0 = 끝에만, 뷰어 저장 버튼은 언제나)
+    save_every: f64,       // --save-every S: --serve 의 메모리 기억 폴더를 S 초마다 디스크에(기본 10, 0 = 끝에만, 뷰어 저장 버튼은 언제나): 강제 종료해도 기억이 남음
     serve_exit: bool,      // --serve-exit: 입력이 끝나면 뷰어도 끝냄(측정·검증용)
     no_drop: bool,      // --no-drop: 스트림이 밀려도 장면을 버리지 않음(재생 결과가 늘 같게)
     scene_vox: f64,
@@ -128,7 +128,7 @@ fn args(v: &common::cli::Argv) -> Args {
             }
             c
         }),
-        save_every: get("--save-every").map_or(0.0, |s| s.parse().unwrap()),
+        save_every: get("--save-every").map_or(10.0, |s| s.parse().unwrap()),
         serve_exit: v.flag("--serve-exit"),
         no_drop: v.flag("--no-drop"),
         scene_vox: get("--scene-vox").map_or(0.01, |s| s.parse().unwrap()),
@@ -2963,6 +2963,10 @@ impl PtsWorker {
     fn new(a: std::sync::Arc<Args>, k: [f64; 4], wait: bool, resume: bool) -> PtsWorker {
         let (json_tx, json_rx) = std::sync::mpsc::channel();
         let mut chunks = chunks::ChunkMap::new(a.scene_vox, a.pts_obs);
+        // 지도 높이는 책상 · 바닥이 0(위치 z − z0): 아는 바닥(--floor-z) 2 cm 아래 점은 버림
+        if a.floor_z.is_some() {
+            chunks.below = -0.02;
+        }
         if resume {
             let n = restore::chunks(&a.out, &mut chunks);
             if n > 0 {

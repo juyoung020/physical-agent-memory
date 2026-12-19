@@ -135,6 +135,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- The viewer opens an arm run with the live camera surface off (the camera picture in the corner stays).
+- `ondevice --serve` writes the memory folder to disk every 10 s by default (`--save-every`), so a killed run keeps its memory.
 - **호환 변경:** `arm/calib/so101.json` is the wrist D435 calibration, and the README's real-arm command uses `--depth cam`.
 - The viewer draws an arm run's objects as their measured points; completed shapes are off until turned on in Settings.
 - The viewer opens an arm run with the scene graph and the room layer hidden, so the desk map is not covered by lines and room boxes (Show turns them on).
@@ -243,6 +245,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- The real arm's map no longer collects points under the desk: wrist depth camera frames drop isolated pixels and frames closer than the camera's range, and points 2 cm under a known desk are left out.
 - `pam-arm calib --live` solves from the poses it records; it used to drop every recorded photo as moving and stop with 0 still photos.
 - The README's real-arm command builds the point map at the arm's 2 mm grid, as the simulation does; it used to build it at 1 cm, which drew the desk as coarse blobs.
 - Without an IMU, places passed while the SLAM ran on a new map that was joined later now enter the point map and the object memory (the lab recording lost 150 s, a whole room, before).

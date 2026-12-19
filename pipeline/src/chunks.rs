@@ -354,11 +354,13 @@ pub struct ChunkMap {
     pub t_carve: f64,
     /// 앞 청크로 합쳐 없앤 청크(id, 조각 수): 다음 기록 때 그 조각 파일을 지움
     dropped: Vec<(u32, usize)>,
+    /// 이 지도 높이(m, 바닥 = 0) 아래 표면 점은 버림: 아는 책상 · 바닥(--floor-z) 아래는 깊이 카메라의 엇맞춤 점뿐(쉬는 자세처럼 너무 가까울 때 책상 아래 수십 cm 에 박힘)
+    pub below: f64,
 }
 
 impl ChunkMap {
     pub fn new(vox: f64, min_obs: u8) -> ChunkMap {
-        ChunkMap { vox, min_obs, run: new_run(), chunks: vec![], next_id: 0, added: HashSet::new(), last_kf: None, occ: HashMap::new(), n_repose: 0, t_repose: 0.0, tsdf_peak: 0, n_add: 0, t_add: 0.0, n_carved: 0, t_carve: 0.0, dropped: vec![] }
+        ChunkMap { vox, min_obs, run: new_run(), chunks: vec![], next_id: 0, added: HashSet::new(), last_kf: None, occ: HashMap::new(), n_repose: 0, t_repose: 0.0, tsdf_peak: 0, n_add: 0, t_add: 0.0, n_carved: 0, t_carve: 0.0, dropped: vec![], below: f64::NEG_INFINITY }
     }
 
     /// 지난 실행 기억의 청크 하나(기준 자세 r · p, 그 좌표의 점 mm · 색)를 닫은 청크로 들인다(재시작 뒤 지도 이어받기)
@@ -508,7 +510,7 @@ impl ChunkMap {
     }
 
     /// 쌓는 청크의 TSDF 표면을 점으로 뽑아(all) 거름(pts)
-    fn extract(c: &mut Chunk, occ: &HashMap<u64, u16>, vox: f64, min_obs: u8) {
+    fn extract(c: &mut Chunk, occ: &HashMap<u64, u16>, vox: f64, min_obs: u8, below: f64) {
         let Some(t) = &c.tsdf else { return };
         let (mut all, mut col) = (Vec::new(), Vec::new());
         for (q, cc) in t.surface(vox as f32, min_obs) {
@@ -522,14 +524,15 @@ impl ChunkMap {
         (c.all, c.all_col) = (all, col);
         c.miss = vec![0; c.all.len()];
         c.ball = ball(&c.all);
-        Self::filter(c, occ, vox);
+        Self::filter(c, occ, vox, below);
     }
 
-    /// 표면 점 전부(all)에서 세계 칸에 앞 청크 점(occ)이 이미 찬 점을 뺀 것을 pts 로. 바뀌면 판을 올림
-    fn filter(c: &mut Chunk, occ: &HashMap<u64, u16>, vox: f64) {
+    /// 표면 점 전부(all)에서 세계 칸에 앞 청크 점(occ)이 이미 찬 점과 below 아래 점을 뺀 것을 pts 로. 바뀌면 판을 올림
+    fn filter(c: &mut Chunk, occ: &HashMap<u64, u16>, vox: f64, below: f64) {
         let (mut pts, mut col) = (Vec::new(), Vec::new());
         for (q, cc) in c.all.iter().zip(&c.all_col) {
-            if occ.get(&bkey(world_cell(c, q, DUP_RATIO * vox))).is_none_or(|&n| n < DUP_MIN) {
+            let wz = (0..3).map(|k| c.r[2][k] * q[k] as f64 * 1e-3).sum::<f64>() + c.p[2];
+            if wz >= below && occ.get(&bkey(world_cell(c, q, DUP_RATIO * vox))).is_none_or(|&n| n < DUP_MIN) {
                 pts.push(*q);
                 col.push(*cc);
             }
@@ -544,11 +547,11 @@ impl ChunkMap {
 
     /// 쌓던 마지막 청크를 닫고(표면 점만 남기고 TSDF 를 버림) 그 점을 세계 칸에 올림
     fn close_last(&mut self) {
-        let (min_obs, vox) = (self.min_obs, self.vox);
+        let (min_obs, vox, below) = (self.min_obs, self.vox, self.below);
         if let Some(c) = self.chunks.last_mut()
             && c.tsdf.is_some()
         {
-            Self::extract(c, &self.occ, vox, min_obs);
+            Self::extract(c, &self.occ, vox, min_obs, below);
             c.tsdf = None;
         } else {
             return;
@@ -630,12 +633,12 @@ impl ChunkMap {
     /// 이어지기 전 새 지도(임시 위치)로 넣은 점이 이어진 뒤 옛 점과 겹치면 한 벌만 남고, 옛 자세로 막혔던 점은 막던 청크가 옮겨 가면 되살아남
     fn dedupe(&mut self) {
         let mut occ: HashMap<u64, u16> = HashMap::with_capacity(self.occ.len());
-        let vox = self.vox;
+        let (vox, below) = (self.vox, self.below);
         for c in &mut self.chunks {
             if c.tsdf.is_some() {
                 continue;
             }
-            Self::filter(c, &occ, vox);
+            Self::filter(c, &occ, vox, below);
             occ_add(&mut occ, c, DUP_RATIO * vox);
         }
         self.occ = occ;
@@ -711,12 +714,12 @@ impl ChunkMap {
                 crate::out::remove_file(&dir.join(format!("{sub_dir}/c{}.bin", id as usize * PIECE_MAX + k)));
             }
         }
-        let (min_obs, vox) = (self.min_obs, self.vox);
+        let (min_obs, vox, below) = (self.min_obs, self.vox, self.below);
         let mut list = Vec::with_capacity(self.chunks.len());
         let mut total = 0usize;
         for c in &mut self.chunks {
             if c.ver != c.written {
-                Self::extract(c, &self.occ, vox, min_obs);
+                Self::extract(c, &self.occ, vox, min_obs, below);
                 // 점을 조각 칸으로 나누고 조각마다 점 집합 해시(점마다 섞은 값의 합: 차례와 무관)
                 let mut idx: Vec<Vec<usize>> = vec![vec![]; c.pieces.len()];
                 let mut hs = vec![0u64; c.pieces.len()];

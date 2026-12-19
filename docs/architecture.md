@@ -18,7 +18,7 @@ ondevice — 물체 기억 · 점 지도 · 뷰어(pipeline/, 8092)
   중복 합치기 · 헛것 지우기(15 장마다)
   3D 점 지도: 깊이 → 2 mm 청크 TSDF(docs/map.md), 지나간 것의 점 지우기
         ▼
-  기억 폴더: view.json · pose.json · objects/O<id>_* · events.jsonl(물체 사건) — --serve 면 메모리에 두고 끝에 디스크로
+  기억 폴더: view.json · pose.json · objects/O<id>_* · events.jsonl(물체 사건) — --serve 면 메모리에 두고 10 초마다 · 끝에 디스크로(--save-every)
         ▼ 뷰어 · 질의 서버(sgview)
 ```
 
