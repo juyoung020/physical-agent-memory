@@ -235,6 +235,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- `ondevice slam --out -` writes the frame stream to standard output on Windows instead of a file named `-`.
 - `draft` with `pour_into` no longer overloads the elbow at the pour pose.
 - The jaws centring the target while they close no longer count as pushing it before the grasp.
 - `draft` checks exactly the rounded program it returns.

@@ -1525,7 +1525,13 @@ impl Runner {
         // 스트림이 표준출력이면 그 파일 기술자를 따로 떼어 두고 표준출력은 표준오류로 돌린다
         #[cfg(unix)]
         let stream_fd = (!in_proc && a.out == "-").then(sys::take_stdout);
-        #[cfg(not(unix))]
+        // 윈도: 표준출력 핸들을 복제해 스트림으로(라이브러리 출력은 모두 표준오류). "-" 라는 파일을 만들지 않게
+        #[cfg(windows)]
+        let stream_fd = (!in_proc && a.out == "-").then(|| {
+            use std::os::windows::io::AsHandle;
+            std::io::stdout().as_handle().try_clone_to_owned().map(std::fs::File::from).expect("표준출력 핸들")
+        });
+        #[cfg(not(any(unix, windows)))]
         let stream_fd: Option<std::fs::File> = None;
 
         #[allow(unused_assignments)]
