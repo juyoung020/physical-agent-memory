@@ -383,6 +383,8 @@ pub const ADJ_OVL: f32 = 0.45;
 pub const ADJ_COS: f32 = 0.8;
 /// 관측 → 물체 찾기: 트랙 힌트 물체를 믿는 생김새 코사인 하한, 칸이 크게 겹치지 않은 후보를 버리는 코사인
 pub const HINT_COS: f32 = 0.4;
+/// 트랙 힌트 물체가 관측과 떨어져도 되는 거리(m, 두 크기 대각선 절반 너머): 키프레임 사이 손이 옮기는 만큼
+pub const HINT_REACH: f64 = 0.08;
 pub const FIND_COS: f32 = 0.45;
 /// 옮겨짐 잇기: 새 물체 생김새와 옛 물체 기록의 가장 높은 코사인(본 방향이 비슷하면 조금 더 쳐 줌) · SigLIP2 확인 코사인
 pub const MOVE_COS: f32 = 0.7;
@@ -796,9 +798,18 @@ impl Memory {
         let cnt = self.overlaps(&ckeys);
         let proto = look.and_then(|l| l.proto.as_deref());
         // 트랙 힌트: 앞 키프레임에서 같은 트랙(2D 이음 + 생김새)이 들어간 물체가 책상 위에 살아 있고 생김새가 어긋나지 않으면 그 물체
+        // 3D 로도 맞아야: 칸이 겹치거나 중심이 가까움(두 크기 대각선 절반 + HINT_REACH 안), 합친 상자가 책상 물체 하나(PIECE_MAX) 안
+        // (2D 트랙이 옆 마스크로 옮겨 붙어도 먼 물체에 점을 붙여 키우지 않게)
         let hinted = look.and_then(|l| l.hint).and_then(|id| self.at.get(&id).map(|&i| i as usize)).filter(|&i| {
             let o = &self.objs[i];
-            !o.off_desk() && o.carry.is_none() && match proto {
+            let near = cnt.get(&o.id).is_some_and(|&n| n > 0)
+                || crate::geom::norm(&crate::geom::sub(&o.pos, &c)) <= 0.5 * (crate::geom::norm(&o.extent) + crate::geom::norm(&ext)) + HINT_REACH;
+            let fits = {
+                let mut e = [0, 1, 2].map(|k| (o.pos[k] + o.extent[k] / 2.0).max(c[k] + ext[k] / 2.0) - (o.pos[k] - o.extent[k] / 2.0).min(c[k] - ext[k] / 2.0));
+                e.sort_by(|x, y| y.total_cmp(x));
+                within(&e, PIECE_MAX)
+            };
+            near && fits && !o.off_desk() && o.carry.is_none() && match proto {
                 Some(p) => gallery_cos(o, p).is_none_or(|c| c >= HINT_COS),
                 None => true,
             }

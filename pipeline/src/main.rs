@@ -604,6 +604,7 @@ struct Frame {
     t_ready: Option<Instant>, // 스트림: 분할 단계를 마친 때
     grasp: Option<slam::stream::Grasp>, // 스트림(팔 입력): 집게가 쥔 물체(물체 틀 → 카메라)
     own: Vec<u8>, // 스트림(팔 입력): 로봇 자기 화소 비트(slam::stream::SELF_MASK, 비면 없음)
+    look: Option<ident::Feat>, // 스트림: 물체 정체 등뼈 특징(정체 스레드가 채움, 없으면 본 처리가 직접)
 }
 
 /// 스트림 분할 단계별 걸린 시간 합(초)과 분할 횟수, 분할한 구간의 벽시계 길이(초).
@@ -653,7 +654,7 @@ fn seg_stage_post(mut j: SegJob, conf: f32, s: &mut SegStages) -> (Frame, (seg::
     });
     let mut sf = j.sf;
     let f = Frame { t: sf.t, p: sf.p, r: sf.r, rgb: std::mem::take(&mut sf.rgb), w, h, depth: j.depth, dets, load: j.load, seg: j.t_front + j.t[1] + j.t[2], lost, held, held_live, gravity, no_map, anchor: sf.anchor, graph: j.graph,
-        t_in: Some(j.t_in), t_ready: Some(Instant::now()), grasp: sf.grasp, own: std::mem::take(&mut sf.self_mask) };
+        t_in: Some(j.t_in), t_ready: Some(Instant::now()), grasp: sf.grasp, own: std::mem::take(&mut sf.self_mask), look: None };
     (f, j.bufs)
 }
 
@@ -905,6 +906,22 @@ impl Driver {
         let wk = io.waker();
         let seg = std::thread::scope(|sc| {
         let (mtx, mrx) = std::sync::mpsc::channel::<Frame>();
+        // 물체 정체 스레드: 분할을 마친 장면마다 등뼈 특징(ident::features)을 붙여 차례 그대로 돌려줌(루프 · 물체 기억과 겹침)
+        let (ltx, lrx) = std::sync::mpsc::channel::<Frame>();
+        let (otx, orx) = std::sync::mpsc::channel::<Frame>();
+        {
+            let wk = wk.clone();
+            std::thread::Builder::new().name("look".into()).spawn_scoped(sc, move || {
+                for mut f in lrx {
+                    if !f.lost && ident::ready(f.w, f.h) {
+                        f.look = ident::features(&f.rgb, f.w, f.h, f.dets.is_some());
+                    }
+                    let _ = otx.send(f);
+                    wk.wake();
+                }
+            }).expect("물체 정체 스레드");
+        }
+        let mut look_n = 0usize; // 정체 스레드에 있는 장면 수
         {
             let (mem, busy, wk, mem_ns) = (&mem, &busy, wk.clone(), &mem_ns);
             std::thread::Builder::new().name("memory".into()).spawn_scoped(sc, move || {
@@ -937,12 +954,18 @@ impl Driver {
                     }
                 }
             }
-            // 앞 장면부터 차례로 본 처리(물체 기억)
+            // 앞 장면부터 차례로 정체 스레드 → 본 처리(물체 기억)
             let c_st = Instant::now();
-            while mq.len() < 2 && self.q.front().is_some_and(|f| matches!(f.1, FlSt::Ready | FlSt::Done(..))) {
+            for f in orx.try_iter() {
+                mq.push_back(f);
+                look_n -= 1;
+                progress = true;
+            }
+            while mq.len() + look_n < 2 && self.q.front().is_some_and(|f| matches!(f.1, FlSt::Ready | FlSt::Done(..))) {
                 let (job, st) = self.q.pop_front().unwrap();
                 let f = self.finish(job, st, a.conf);
-                mq.push_back(f);
+                let _ = ltx.send(f);
+                look_n += 1;
                 progress = true;
             }
             io.stage[2] += c_st.elapsed().as_secs_f64();
@@ -973,7 +996,7 @@ impl Driver {
                 }
             }
             io.stage[3] += c_st.elapsed().as_secs_f64();
-            if self.ended && self.q.is_empty() && mq.is_empty() && !busy.load(std::sync::atomic::Ordering::Acquire) {
+            if self.ended && self.q.is_empty() && mq.is_empty() && look_n == 0 && !busy.load(std::sync::atomic::Ordering::Acquire) {
                 break;
             }
             if progress {
@@ -993,7 +1016,7 @@ impl Driver {
         }
         if !self.graph.is_empty() {
             let graph = std::mem::take(&mut self.graph);
-            body(Some(Frame { t: 0.0, p: [0.0; 3], r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], rgb: vec![], w: 0, h: 0, depth: Depth::default(), dets: None, load: 0.0, seg: 0.0, lost: true, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph, t_in: None, t_ready: None, grasp: None, own: vec![] }));
+            body(Some(Frame { t: 0.0, p: [0.0; 3], r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], rgb: vec![], w: 0, h: 0, depth: Depth::default(), dets: None, load: 0.0, seg: 0.0, lost: true, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph, t_in: None, t_ready: None, grasp: None, own: vec![], look: None }));
         }
         let (n, n_corr, n_seg) = (self.n, self.n_corr, self.n_seg);
         common::info!("스트림 끝: 장면 {n} 개 받음, 지도 보정 바뀜 {n_corr} 번, 분할 {n_seg} 번, 집게로 뺀 검출 {}", self.stats.own);
@@ -1261,7 +1284,7 @@ impl Driver {
             let c1 = Instant::now();
             let dets = Some(self.seg.run(&rgb, w, h, a.conf));
             let c2 = Instant::now();
-            body(Some(Frame { t, p, r, rgb, w, h, depth: Depth::M(kin), dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, grasp: None, own: vec![] }));
+            body(Some(Frame { t, p, r, rgb, w, h, depth: Depth::M(kin), dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, grasp: None, own: vec![], look: None }));
         }
     }
 }
@@ -1459,11 +1482,12 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut rb_cache: Option<std::sync::Arc<RbCache>> = None; // 지난 다시 쌓기의 중간 상태
     let mut lat: Vec<[f32; 4]> = vec![]; // 장면 지연(ms): 받음→분할 끝, 분할 끝→본 스레드가 받음, 본 스레드 처리, 받음→본 스레드 끝
     let mut carry: Option<Carry> = None; // 집게가 쥔 물체(팔 입력)
-    let mut ident: Option<ident::Ident> = None; // 물체 정체(등뼈 특징 · 트랙): 첫 장면 크기로 만듦
+    // 물체 정체(등뼈 특징 · 트랙): 스트림은 첫 장면 크기로 바로(정체 스레드가 첫 장면부터 특징을 냄), TUM 은 첫 장면에서
+    let mut ident: Option<ident::Ident> = stream_first.as_ref().map(|f| ident::Ident::new(a.vit.as_deref(), f.w, f.h));
     *HELD_VIEW.lock().unwrap() = None;
     // 장면 하나를 지도 · 물체 기억에(None = 장면 없이 뒤처리만: 뷰 판 밀어 넣기)
     let mut body = |f: Option<Frame>| {
-            let Some(Frame { t, mut p, mut r, rgb, w, h, depth, dets, load, seg: seg_s, lost, held, held_live, gravity, no_map, anchor, graph, t_in, t_ready, grasp, own }) = f else {
+            let Some(Frame { t, mut p, mut r, rgb, w, h, depth, dets, load, seg: seg_s, lost, held, held_live, gravity, no_map, anchor, graph, t_in, t_ready, grasp, own, look }) = f else {
                 view.tick();
                 return;
             };
@@ -1788,7 +1812,8 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             let had_dets = dets.is_some();
             // 물체 정체: 장면마다 등뼈 특징(분할 없는 장면은 트랙 번호만 옮김), 분할 장면은 마스크마다 트랙 · 생김새
             let idn = ident.get_or_insert_with(|| ident::Ident::new(a.vit.as_deref(), w, h));
-            let looks = if map_ok { idn.frame(&rgb, w, h, &own, dets.as_deref()) } else { vec![] };
+            // 정체 스레드가 특징을 낸 장면은 지도에 안 넣는 장면도 넘김(기준 칸 번호를 같은 규칙으로 이어 가게)
+            let looks = if map_ok || look.is_some() { idn.frame(look, &rgb, w, h, &own, dets.as_deref().filter(|_| map_ok)) } else { vec![] };
             let (c3, c4, cover, ids) = map_frame(a, seq.k, t, &r, &pwc, floor_z, &depth, &rgb, &own, w, h, &dets, &looks, map_ok, &mut grid, &mut mem, &mut traj, &mut map_traj);
             idn.bind(&looks, &ids, t);
             let person = hold_intruders(&mut intr_last, t, had_dets, cover);

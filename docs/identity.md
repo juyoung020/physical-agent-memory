@@ -107,4 +107,4 @@ Fewer short-lived ids appear on all four recordings. On rec_1797748402 the memor
 
 Feature choice (same replays, ObjectSAM masks before the FastSAM switch): backbone patch tokens and the `dino_v3_7b` adaptor projection gave the same id churn (3.9 vs 3.8 a minute over the four recordings) and DINOv3 ViT-S+ 4.1; the backbone is the default because its propagation is 3× cheaper (5.3 vs 17.0 ms).
 
-Time in the live pipeline (one `ondevice`, FastSAM-x on the same GPU): backbone 41–58 ms a frame, propagation 6–12 ms.
+Time in the live pipeline (one `ondevice`, FastSAM-x on the same GPU): backbone 37–40 ms a frame and propagation 6–8 ms on the `look` thread, which runs between segmentation and the memory thread (`ident::features`), so the memory thread's frame time is 13.6 ms median (2.5 ms without identity; 58 ms when the backbone ran on the memory thread).

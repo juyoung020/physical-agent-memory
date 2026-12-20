@@ -1,6 +1,6 @@
 //! 물체 정체(TrackGraph 식): C-RADIOv4-SO400M 등뼈 패치 특징으로 분할 마스크마다 생김새(프로토타입)를 내고, 장면 사이 마스크 번호(트랙)를 잇는다.
 //!
-//! - 장면마다 등뼈 한 번(gpu::vit). 분할한 장면(키프레임)이 아니면 앞 장면들의 패치 번호를 특징 유사도로 옮겨 온다(전파: 기준 칸 = 마지막
+//! - 장면마다 등뼈 한 번(gpu::vit, [`features`]: 스트림은 분할 단계 스레드에서 돌려 본 스레드를 막지 않는다). 분할한 장면(키프레임)이 아니면 앞 장면들의 패치 번호를 특징 유사도로 옮겨 온다(전파: 기준 칸 = 마지막
 //!   키프레임 · 바로 앞 장면, 패치마다 반경 PROP_R 패치 안 위 5 개, 온도 PROP_TEMP 소프트맥스, 번호마다 무게 합).
 //! - 키프레임: 마스크마다 패치 덮인 몫(집게 화소 뺌)으로 특징 평균 → 길이 1 = 프로토타입. 전파된 트랙 마스크와
 //!   점수 = IOU_W · IoU + (1 − IOU_W) · 코사인(IoU ≥ IOU_GATE, 점수 ≥ MATCH_MIN)으로 짝짓고(점수 큰 짝부터), 짝 없는 마스크는 새 트랙.
@@ -91,13 +91,84 @@ pub struct Stat {
     pub keyframes: u64,
 }
 
+/// 장면 하나의 특징(분할 단계가 만들어 장면과 함께 넘김): 패치 특징(길이 1), 기준 칸들과의 이웃 위 TOPK(없으면 빈), 키프레임 여부
+pub struct Feat {
+    pub feat: Vec<f32>,
+    pub top_i: Vec<i32>,
+    pub top_s: Vec<f32>,
+    pub key: bool,
+    pub ms: f64,
+    pub ms_prop: f64,
+    w: usize,
+    h: usize,
+}
+
+/// 등뼈 모델과 기준 칸 상태(프로세스에 하나): 특징을 내는 쪽(분할 단계 · 본 스레드)이 같은 규칙으로 기준 칸을 채운다
+struct Stage {
+    vit: Vit,
+    nref: usize,
+}
+static STAGE: std::sync::Mutex<Option<Stage>> = std::sync::Mutex::new(None);
+
+/// 등뼈를 싣는다(이미 같은 크기로 실렸으면 그대로) · 기준 칸을 비운다(새 실행). 반환: 실렸나
+pub fn open(path: &str, w: usize, h: usize) -> bool {
+    let mut g = STAGE.lock().unwrap();
+    if !g.as_ref().is_some_and(|s| s.vit.w == w && s.vit.h == h) {
+        *g = match Vit::open(path, w, h) {
+            Ok(v) => {
+                common::info!("물체 생김새 모델 {path}: 패치 {} × {} · {} 차원", v.pw, v.ph, v.dim);
+                Some(Stage { vit: v, nref: 0 })
+            }
+            Err(e) => {
+                common::info!("물체 생김새 모델 끔: {e}");
+                None
+            }
+        };
+    }
+    if let Some(s) = g.as_mut() {
+        s.nref = 0;
+    }
+    g.is_some()
+}
+
+/// 등뼈가 실렸고 이 크기 사진을 받나
+pub fn ready(w: usize, h: usize) -> bool {
+    STAGE.lock().unwrap().as_ref().is_some_and(|s| s.vit.w == w && s.vit.h == h)
+}
+
+/// 사진 한 장 → [`Feat`]. key = 분할한 장면(키프레임). 기준 칸 규칙: 이웃 위 TOPK 를 잰 뒤 키프레임이면 두 칸 모두, 아니면 앞 장면 칸(1)에 이 장면
+pub fn features(rgb: &[u8], w: usize, h: usize, key: bool) -> Option<Feat> {
+    let mut g = STAGE.lock().unwrap();
+    let s = g.as_mut().filter(|s| s.vit.w == w && s.vit.h == h)?;
+    let c = std::time::Instant::now();
+    let feat = match s.vit.run(rgb) {
+        Ok(f) => f.to_vec(),
+        Err(e) => {
+            common::info!("{e}");
+            return None;
+        }
+    };
+    let ms = c.elapsed().as_secs_f64() * 1e3;
+    let c = std::time::Instant::now();
+    let (mut top_i, mut top_s) = (vec![], vec![]);
+    if s.nref > 0
+        && let Ok((ti, ts)) = s.vit.prop(s.nref, PROP_R)
+    {
+        (top_i, top_s) = (ti.to_vec(), ts.to_vec());
+    }
+    let ok = if key { s.vit.keep(0).is_ok() && s.vit.keep(1).is_ok() } else { s.nref > 0 && s.vit.keep(1).is_ok() };
+    if ok {
+        s.nref = 2;
+    }
+    Some(Feat { feat, top_i, top_s, key, ms, ms_prop: c.elapsed().as_secs_f64() * 1e3, w, h })
+}
+
 pub struct Ident {
-    vit: Option<Vit>,
+    on: bool,
     tracks: Vec<Track>,
     next: u32,
     /// 기준 칸마다 패치 번호(0 = 배경)와 믿음
     lab: [Vec<(u32, f32)>; 2],
-    nref: usize,
     /// 지금 장면의 패치 번호
     cur: Vec<(u32, f32)>,
     pub stat: Stat,
@@ -107,40 +178,20 @@ pub struct Ident {
     last_kf: Option<(Vec<u8>, usize, usize, Vec<Det>, Vec<u32>, Vec<u8>)>,
 }
 
-static VIT: std::sync::Mutex<Option<Vit>> = std::sync::Mutex::new(None);
-
 /// 모델 기본 자리(C-RADIOv4-SO400M 등뼈)
 pub fn model() -> String {
     common::models::find("radio/C-RADIOv4-SO400M/model.safetensors").to_string_lossy().into_owned()
 }
 
 impl Ident {
-    /// path = None 이면 끔(프로토타입 · 트랙 없음). 등뼈 모델은 프로세스에 하나(리셋 · 다시 실행이 다시 쓴다)
+    /// path = None 이면 끔(프로토타입 · 트랙 없음). 등뼈 모델은 프로세스에 하나(리셋 · 다시 실행이 다시 쓰고 기준 칸은 비움)
     pub fn new(path: Option<&str>, w: usize, h: usize) -> Ident {
-        let mut vit = None;
-        if let Some(p) = path {
-            let mut g = VIT.lock().unwrap();
-            let have = g.as_ref().is_some_and(|d| d.w == w && d.h == h);
-            if !have {
-                *g = match Vit::open(p, w, h) {
-                    Ok(d) => {
-                        common::info!("물체 생김새 모델 {p}: 패치 {} × {} · {} 차원", d.pw, d.ph, d.dim);
-                        Some(d)
-                    }
-                    Err(e) => {
-                        common::info!("물체 생김새 모델 끔: {e}");
-                        None
-                    }
-                };
-            }
-            vit = g.take();
-        }
+        let on = path.is_some_and(|p| open(p, w, h));
         Ident {
-            vit,
+            on,
             tracks: vec![],
             next: 1,
             lab: [vec![], vec![]],
-            nref: 0,
             cur: vec![],
             stat: Stat::default(),
             overlay: std::env::var_os("PAM_OVERLAY_DIR").map(|d| {
@@ -153,32 +204,27 @@ impl Ident {
         }
     }
 
-    /// 장면 하나. dets 가 있으면 키프레임: 마스크마다 [`Look`](같은 차례). own = 집게 자기 화소 비트(비면 없음)
-    pub fn frame(&mut self, rgb: &[u8], w: usize, h: usize, own: &[u8], dets: Option<&[Det]>) -> Vec<Look> {
-        let Some(d) = self.vit.as_mut() else {
-            return dets.map_or(vec![], |ds| ds.iter().map(|_| Look::default()).collect());
-        };
-        if d.w != w || d.h != h {
-            return dets.map_or(vec![], |ds| ds.iter().map(|_| Look::default()).collect());
+    /// 장면 하나. f = 이 장면 특징(분할 단계가 만든 것, None 이면 여기서 [`features`]). dets 가 있으면 키프레임 마스크: 마스크마다 [`Look`](같은 차례).
+    /// own = 집게 자기 화소 비트(비면 없음)
+    pub fn frame(&mut self, f: Option<Feat>, rgb: &[u8], w: usize, h: usize, own: &[u8], dets: Option<&[Det]>) -> Vec<Look> {
+        let none = |dets: Option<&[Det]>| dets.map_or(vec![], |ds| ds.iter().map(|_| Look::default()).collect());
+        if !self.on {
+            return none(dets);
         }
-        let (pw, ph, dim) = (d.pw, d.ph, d.dim);
-        let np = pw * ph;
-        let c = std::time::Instant::now();
-        let feat = match d.run(rgb) {
-            Ok(f) => f.to_vec(),
-            Err(e) => {
-                common::info!("{e}");
-                return dets.map_or(vec![], |ds| ds.iter().map(|_| Look::default()).collect());
-            }
+        let Some(f) = f.filter(|f| f.w == w && f.h == h).or_else(|| features(rgb, w, h, dets.is_some())) else {
+            return none(dets);
         };
-        self.stat.ms_vit += c.elapsed().as_secs_f64() * 1e3;
+        let (pw, ph) = (w / PATCH, h / PATCH);
+        let np = pw * ph;
+        let dim = f.feat.len() / np.max(1);
+        let feat = &f.feat;
+        self.stat.ms_vit += f.ms;
+        self.stat.ms_prop += f.ms_prop;
         self.stat.frames += 1;
         // 전파: 기준 칸 패치 번호를 지금 장면으로
-        let c = std::time::Instant::now();
         self.cur = vec![(0, 0.0); np];
-        if self.nref > 0
-            && let Ok((ti, ts)) = d.prop(self.nref, PROP_R)
-        {
+        if !f.top_i.is_empty() && self.lab[0].len() == np && self.lab[1].len() == np {
+            let (ti, ts) = (&f.top_i, &f.top_s);
             for p in 0..np {
                 let mut votes: Vec<(u32, f32)> = vec![];
                 let top = &ti[p * TOPK..(p + 1) * TOPK];
@@ -193,9 +239,10 @@ impl Ident {
                     tot += wgt;
                     let r = top[k] as usize;
                     let (l, cf) = self.lab[r / np][r % np];
+                    let v = wgt * if l == 0 { 1.0 } else { cf };
                     match votes.iter_mut().find(|v| v.0 == l) {
-                        Some(v) => v.1 += wgt * cf.max(if l == 0 { 1.0 } else { 0.0 }),
-                        None => votes.push((l, wgt * cf.max(if l == 0 { 1.0 } else { 0.0 }))),
+                        Some(x) => x.1 += v,
+                        None => votes.push((l, v)),
                     }
                 }
                 if let Some(b) = votes.iter().max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0))) {
@@ -203,12 +250,12 @@ impl Ident {
                 }
             }
         }
-        self.stat.ms_prop += c.elapsed().as_secs_f64() * 1e3;
         let Some(dets) = dets else {
-            // 키프레임 아님: 이 장면 번호를 바로 앞 장면 칸에
-            if self.nref > 0 && d.keep(1).is_ok() {
+            // 마스크 없는 장면: 기준 칸 규칙([`features`])대로 번호를 남김(키프레임이었으면 두 칸, 아니면 앞 장면 칸)
+            if f.key {
+                self.lab = [self.cur.clone(), self.cur.clone()];
+            } else if self.lab[0].len() == np {
                 self.lab[1] = self.cur.clone();
-                self.nref = 2;
             }
             return vec![];
         };
@@ -315,10 +362,7 @@ impl Ident {
                 }
             }
         }
-        if d.keep(0).is_ok() && d.keep(1).is_ok() {
-            self.lab = [kl.clone(), kl];
-            self.nref = 2;
-        }
+        self.lab = [kl.clone(), kl];
         self.n_kf += 1;
         if self.overlay.is_some() {
             self.last_kf = Some((rgb.to_vec(), w, h, dets.iter().map(|d| Det { cls: d.cls, score: d.score, box_: d.box_, mask: d.mask.clone(), id: d.id }).collect(), looks.iter().map(|l| l.track).collect(), own.to_vec()));
@@ -356,10 +400,6 @@ impl Drop for Ident {
         let st = self.stat;
         if st.frames > 0 {
             common::info!("물체 정체: 장면 {} (키프레임 {}) · 등뼈 평균 {:.1} ms · 번호 잇기 평균 {:.2} ms · 트랙 {}", st.frames, st.keyframes, st.ms_vit / st.frames as f64, st.ms_prop / st.frames as f64, self.next - 1);
-        }
-        // 등뼈 모델은 프로세스에 하나: 다음 실행(리셋)이 다시 씀
-        if let Some(d) = self.vit.take() {
-            *VIT.lock().unwrap() = Some(d);
         }
     }
 }
