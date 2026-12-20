@@ -1,0 +1,16 @@
+# SAM 3 글 프롬프트: 장면마다 이 개념들의 인스턴스를 전부 분할한다(이름은 SigLIP2 사진 벡터가 따로 붙임, 여기는 찾기만).
+# 줄마다 개념 하나, `이름 @0.4` 면 그 프롬프트만 점수 문턱 0.4(없으면 --conf). 프롬프트 4 개 묶음마다 검출 머리 한 번.
+bottle cap
+cup
+bottle
+box
+tape
+pen
+phone
+calculator
+battery
+eraser
+toy
+can
+scissors
+stapler
