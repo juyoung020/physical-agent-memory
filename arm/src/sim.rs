@@ -185,10 +185,18 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
                 let z = if w.len() > 6 { num(6)? } else { 0.0 };
                 todo.push(Todo::Mesh(assets.join(&name), name, [num(2)?, num(3)?, num(4)?, scale, z]));
             }
+            Some("cyl") => {
+                let c = |i: usize| num(i).map(|v| v.clamp(0.0, 255.0) as u8);
+                let z = if w.len() > 10 { num(10)? } else { 0.0 };
+                let name = w.get(11).map_or("cylinder", |v| v).to_string();
+                todo.push(Todo::Cyl([num(1)?, num(2)?, num(3)?, num(4)?, num(5)?, num(6)?, z], [c(7)?, c(8)?, c(9)?], name));
+            }
             Some("box") => {
                 let c = |i: usize| num(i).map(|v| v.clamp(0.0, 255.0) as u8);
                 let z = if w.len() > 10 { num(10)? } else { 0.0 };
-                todo.push(Todo::Box([num(1)?, num(2)?, num(3)?, num(4)?, num(5)?, num(6)?, z], [c(7)?, c(8)?, c(9)?]));
+                // 11 번째 낱말 = 이름(재질 낱말이 물리 무게 · 무름을 정한다: phys::DENSITY, phys::SOFT)
+                let name = w.get(11).map_or("box", |v| v).to_string();
+                todo.push(Todo::Box([num(1)?, num(2)?, num(3)?, num(4)?, num(5)?, num(6)?, z], [c(7)?, c(8)?, c(9)?], name));
             }
             _ => {}
         }
@@ -200,7 +208,8 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
             .map(|t| {
                 sc.spawn(move || match t {
                     Todo::Mesh(d, n, [x, y, yaw, k, z]) => load_mesh(d, n, *x, *y, *yaw, *k, *z),
-                    Todo::Box(g, col) => Ok(box_mesh(*g, *col)),
+                    Todo::Box(g, col, name) => Ok(box_mesh(*g, *col, name)),
+                    Todo::Cyl(g, col, name) => Ok(cyl_mesh(*g, *col, name)),
                 })
             })
             .collect();
@@ -222,11 +231,46 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
 /// 장면 파일의 물체 줄: 메쉬 폴더(폴더, 이름, [x, y, 방향, 배율, z]) · 한 색 상자([x, y, 방향, lx, ly, lz, z], 색)
 enum Todo {
     Mesh(PathBuf, String, [f64; 5]),
-    Box([f64; 7], [u8; 3]),
+    Box([f64; 7], [u8; 3], String),
+    Cyl([f64; 7], [u8; 3], String),
+}
+
+/// 한 색 누운 타원 원통(축 = 가로 yaw 방향, 길이 len, 단면 폭 wid · 높이 hei, 바닥을 책상 위 z 에): 누운 폼 원통 · 캔
+fn cyl_mesh([x, y, yaw, len, wid, hei, z]: [f64; 7], col: [u8; 3], name: &str) -> MeshObj {
+    const N: usize = 24;
+    let (c, s) = (yaw.cos(), yaw.sin());
+    let z0 = kin::DESK_Z + z;
+    let zc = z0 + 0.5 * hei;
+    let v = |end: usize, k: usize| -> V3 {
+        let t = std::f64::consts::TAU * k as f64 / N as f64;
+        let (a, b, h) = (if end == 0 { -0.5 } else { 0.5 } * len, 0.5 * wid * t.cos(), 0.5 * hei * t.sin());
+        [x + c * a - s * b, y + s * a + c * b, zc + h]
+    };
+    let ctr = [x, y, zc];
+    let cap = |end: usize| -> V3 { kin::add(ctr, kin::scale([c, s, 0.0], if end == 0 { -0.5 } else { 0.5 } * len)) };
+    let mut tris = vec![];
+    // 바깥을 향하게 감기(세 점의 법선이 중심 반대쪽)
+    let mut push = |p: [V3; 3]| {
+        let n = kin::cross(kin::sub(p[1], p[0]), kin::sub(p[2], p[0]));
+        let m = kin::scale(kin::add(kin::add(p[0], p[1]), p[2]), 1.0 / 3.0);
+        let q = if kin::dot(n, kin::sub(m, ctr)) >= 0.0 { p } else { [p[0], p[2], p[1]] };
+        tris.push((q, [[0.5f32; 2]; 3]));
+    };
+    for k in 0..N {
+        let k1 = (k + 1) % N;
+        push([v(0, k), v(1, k), v(1, k1)]);
+        push([v(0, k), v(1, k1), v(0, k1)]);
+        push([cap(0), v(0, k), v(0, k1)]);
+        push([cap(1), v(1, k), v(1, k1)]);
+    }
+    let tex = std::sync::Arc::new(std::sync::OnceLock::new());
+    let _ = tex.set(Ok(Texture { w: 1, h: 1, rgb: col.to_vec() }));
+    let ex = [len * c.abs() + wid * s.abs(), len * s.abs() + wid * c.abs(), hei];
+    MeshObj { name: name.into(), center: [x, y, zc], extent: ex, dir: PathBuf::new(), scale: 1.0, yaw, off: [x, y, z0], tris, tex_path: PathBuf::new(), tex }
 }
 
 /// 한 색 직육면체(바닥을 책상 위 z 에, 가로 중심 (x, y), z 축 회전 yaw): 폰 · 종이 · 펜처럼 납작하거나 가는 물체
-fn box_mesh([x, y, yaw, lx, ly, lz, z]: [f64; 7], col: [u8; 3]) -> MeshObj {
+fn box_mesh([x, y, yaw, lx, ly, lz, z]: [f64; 7], col: [u8; 3], name: &str) -> MeshObj {
     let (c, s) = (yaw.cos(), yaw.sin());
     let z0 = kin::DESK_Z + z;
     let v = |i: usize| -> V3 {
@@ -239,7 +283,7 @@ fn box_mesh([x, y, yaw, lx, ly, lz, z]: [f64; 7], col: [u8; 3]) -> MeshObj {
     let tex = std::sync::Arc::new(std::sync::OnceLock::new());
     let _ = tex.set(Ok(Texture { w: 1, h: 1, rgb: col.to_vec() }));
     let ex = [lx * c.abs() + ly * s.abs(), lx * s.abs() + ly * c.abs(), lz];
-    MeshObj { name: "box".into(), center: [x, y, z0 + 0.5 * lz], extent: ex, dir: PathBuf::new(), scale: 1.0, yaw, off: [x, y, z0], tris, tex_path: PathBuf::new(), tex }
+    MeshObj { name: name.into(), center: [x, y, z0 + 0.5 * lz], extent: ex, dir: PathBuf::new(), scale: 1.0, yaw, off: [x, y, z0], tris, tex_path: PathBuf::new(), tex }
 }
 
 fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64, z: f64) -> Result<MeshObj, String> {

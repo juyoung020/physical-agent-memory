@@ -546,7 +546,7 @@ fn wps_json(robot: &Robot, wps: &[(&str, [f64; 6])]) -> Value {
     json!(wps.iter().map(|(n, q)| json!({"name": n, "q_deg": q.map(|x| (x.to_degrees() * 100.0).round() / 100.0), "tcp_mm": mm3(robot.tcp(q).p)})).collect::<Vec<_>>())
 }
 
-/// 경유점을 pam-arm drive 의 run 키 프로그램으로: 구간 시간 = 가장 크게 도는 관절 ÷ 1 rad/s(0.8 s 이상). 첫 키 = 시작 자세
+/// 경유점을 pam-arm drive 의 run 키 프로그램으로: 구간 시간 = 가장 크게 도는 관절 ÷ 1 rad/s(닫기는 0.5 rad/s, 0.8–4 s). 첫 키 = 시작 자세
 fn wps_program(wps: &[(&str, [f64; 6])]) -> Value {
     let mut prev = wps.first().map_or([0.0; 6], |x| x.1);
     let keys: Vec<Value> = wps
@@ -555,7 +555,9 @@ fn wps_program(wps: &[(&str, [f64; 6])]) -> Value {
         .map(|(n, q)| {
             let d = (0..6).map(|j| (q[j] - prev[j]).abs()).fold(0.0, f64::max);
             prev = *q;
-            json!({"label": n, "dt": (d.clamp(0.8, 3.0) * 100.0).round() / 100.0, "q": q.map(|x| (x.to_degrees() * 100.0).round() / 100.0)})
+            // 닫기는 물리 실행과 같은 속도(phys::GRIP_CLOSE_SPEED)로 천천히
+            let d = if *n == "close" { d / phys::GRIP_CLOSE_SPEED } else { d };
+            json!({"label": n, "dt": (d.clamp(0.8, 4.0) * 100.0).round() / 100.0, "q": q.map(|x| (x.to_degrees() * 100.0).round() / 100.0)})
         })
         .collect();
     json!({"keys": keys})
@@ -674,6 +676,9 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
         (robot, rd, h_src.join().unwrap(), h_scene.map(|h| h.join().unwrap()), pads)
     });
     let (robot, rd) = (robot?, rd?);
+    // 서보 처짐 보상(phys::sag_comp): 물리 실행 · 내보내는 프로그램은 목표 자세가 아니라 처짐을 거스른 명령
+    let kp = phys::servo_kp(&phys::robot_text(o.robot)?);
+    let comp = |w: &[(&'static str, [f64; 6])]| -> Vec<(&'static str, [f64; 6])> { w.iter().map(|(n, q)| (*n, if *n == "start" { *q } else { phys::sag_comp(&robot, kp, q) })).collect() };
     let g = Gripper::new(&rd, &robot).with_pads(open?);
     let open = max_open(&g);
     let (objs, src_scene) = src?;
@@ -780,7 +785,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                         "status": if n_hits == 0 { "ok" } else { "collision" },
                         "object": obj,
                         "grasp": grasp_json(&g, cfg, tilt_deg, a, pre, &gr),
-                        "waypoints": wps_json(&robot, &wps), "program": wps_program(&wps),
+                        "waypoints": wps_json(&robot, &wps), "program": wps_program(&comp(&wps)),
                         "checked": checked(steps),
                         "collision_points": n_hits,
                         "collisions": hits,
@@ -813,7 +818,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
         let mut cands: Vec<Cand> = best_wps.iter().map(|w| Cand { config: if out["grasp"]["config"] == "over" { "over" } else { "front" }, tilt: out["grasp"]["tilt_deg"].as_f64().unwrap_or(0.0), az: 0.0, depth: 0.025, pre: out["grasp"]["pre_back_mm"].as_f64().unwrap_or(0.0) / 1000.0, wps: w.clone(), grasp: out["grasp"].clone() }).collect();
         cands.extend(candidates(&robot, &g, t, margin, bear, &configs, start, rise, q0[5]));
         out["physics"] = match model {
-            Ok(m) => match phys::batch(&m, &start, &cands.iter().map(|c| c.wps.clone()).collect::<Vec<_>>(), ti) {
+            Ok(m) => match phys::batch(&m, &start, &cands.iter().map(|c| comp(&c.wps)).collect::<Vec<_>>(), ti) {
                 Ok(runs) => {
                     // 민감도: 성공한 후보를 집는 힘 · 마찰을 SENS_SCALES 배로 줄인 모델에서 다시 돌린다(배율마다 모델 하나, 함께).
                     // 여유(margin) = 1 배부터 차례로 성공한 가장 작은 배율. 고르기: 여유가 작은(더 약해도 버티는) 것, 다음 흔들림이 적은 것, 다음 앞 후보
@@ -821,7 +826,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                     let sens: Result<Vec<Vec<phys::Run>>, String> = if oks.is_empty() {
                         Ok(vec![])
                     } else {
-                        let sub: Vec<_> = oks.iter().map(|&k| cands[k].wps.clone()).collect();
+                        let sub: Vec<_> = oks.iter().map(|&k| comp(&cands[k].wps)).collect();
                         use rayon::prelude::*;
                         SENS_SCALES.par_iter().map(|&s| phys::batch(&m.scaled(s)?, &start, &sub, ti)).collect()
                     };
@@ -859,7 +864,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                     if let Some(c) = cands.get(pick) {
                         j["result"] = runs[pick].json.clone();
                         j["waypoints"] = wps_json(&robot, &c.wps);
-                        j["program"] = wps_program(&c.wps);
+                        j["program"] = wps_program(&comp(&c.wps));
                         if best.is_some() {
                         j["trajectory"] = json!({"rate_hz": phys::CMD_HZ, "joints": kin::JOINTS, "units": "rad",
                             "q_rad": runs[pick].traj.iter().map(|q| q.map(|x| (x * 1e5).round() / 1e5)).collect::<Vec<_>>()});
@@ -881,7 +886,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                         out["status"] = json!("ok");
                         out["grasp"] = c.grasp.clone();
                         out["waypoints"] = wps_json(&robot, &c.wps);
-                        out["program"] = wps_program(&c.wps);
+                        out["program"] = wps_program(&comp(&c.wps));
                         out["checked"] = checked(steps);
                         out["collision_points"] = json!(n_hits);
                         out["collisions"] = json!(hits);

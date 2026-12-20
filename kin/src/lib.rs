@@ -397,6 +397,10 @@ impl Robot {
     /// 가만히 선 자세 q 에서 팔 관절 5 개가 중력을 버티는 토크(N·m, 크기): 링크 질량(MJCF inertial)과 집게에 실린 짐(질량 kg, 세계 무게 가운데 m).
     /// 서보 과부하 판정 · 붓기 자세 고르기가 같은 값을 쓴다
     pub fn gravity_torque(&self, q: &[f64; 6], loads: &[(f64, V3)]) -> [f64; 5] {
+        self.gravity_signed(q, loads).map(f64::abs)
+    }
+    /// gravity_torque 의 부호 있는 값: 중력이 관절 축(MJCF 축 방향)으로 돌리는 토크(N·m). 위치 서보는 이만큼 처진다(÷ kp)
+    pub fn gravity_signed(&self, q: &[f64; 6], loads: &[(f64, V3)]) -> [f64; 5] {
         const G: f64 = 9.81;
         let w = self.bodies_world(q);
         let mut out = [0.0; 5];
@@ -422,7 +426,7 @@ impl Robot {
             for (m, cw) in loads {
                 tq += dot(cross(sub(*cw, o), [0.0, 0.0, -m * G]), a);
             }
-            out[k] = tq.abs();
+            out[k] = tq;
         }
         out
     }

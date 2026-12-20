@@ -6,7 +6,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
-- `arm/scenes/real_foam.txt`: the real pick test desk (one 5 g black foam block, 31 × 40 × 21 mm).
+- `arm/scenes/real_foam.txt`: the real pick test desk (one 5 g black foam cylinder lying down, 40 mm long, 31 × 21 mm cross-section).
+- Scene line `cyl`: a lying elliptic cylinder; `box` and `cyl` take an optional name. Objects named foam or sponge have soft contacts.
+- `plan pick` commands every waypoint with servo sag compensation; its physics run and exported program use these commands.
 - `pam-arm --replay` of a depth camera recording sends its recorded depth with `--depth cam`.
 - `pam-arm calib` solves a depth camera recording from its depth, so the wrist D435 calibrates over a plain white desk.
 - `--depth cam`: the real arm uses the wrist depth camera's own depth (a D435) instead of a depth model.
@@ -136,7 +138,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
-- The sim arm matches the real one: wrist D435 camera on the new mount, its 92 g mass and collision box, servo kp 25 N·m/rad and frictionloss 0.2 N·m (it sags like the real arm); a pick counts as lifted at 40 mm.
+- The sim arm matches the real one: wrist D435 camera on the new mount, its 92 g mass and collision box, servo kp 25 N·m/rad, kv 0.068 and frictionloss 0.2 N·m (it sags like the real arm); a pick counts as lifted at 40 mm. Replayed in physics, today's real failed picks 3 and 4 fail and the real pick that held succeeds.
+- `plan pick` closes the gripper at 0.5 rad/s (the real pick that held closed over 3 s); sag is not judged on soft objects.
 - `plan pick` keeps the wrist camera up (wrist roll within ±30°) when the object fits across the jaws that way, and opens for the object's width along the closing axis.
 - Objects can weigh down to 4 g.
 - The viewer's arm carries the wrist D435 and its mount instead of the C270.

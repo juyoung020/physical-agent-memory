@@ -192,6 +192,8 @@ pub const CMD_HZ: usize = STEPS_PER_S / CHUNK;
 /// 물체에서 먼 구간(시작 → 올라서기 → 접근 앞)은 2 rad/s, 물체 가까이(벌리기 · 내려가기 · 쥐기 · 들기)는 1 rad/s
 const JOINT_SPEED: f64 = 1.0;
 const JOINT_SPEED_FREE: f64 = 2.0;
+/// 닫기(쥐기) 구간 속도(rad/s): 실물에서 쥔 집기는 집게를 3 s 에 걸쳐 닫았다(빨리 닫으면 가벼운 물체를 굴린다)
+pub const GRIP_CLOSE_SPEED: f64 = 0.5;
 /// 물체가 자리 잡는 시간: 1 s
 const SETTLE_STEPS: usize = STEPS_PER_S;
 /// 그리기에 넘기는 움직임 문턱: 1 mm, 1°
@@ -433,7 +435,7 @@ pub fn servo_limits(t: &str) -> [f64; 6] {
 
 /// 물체마다 (몸체 원점, 볼록 조각 점들, 질량) → MJCF. 조각마다 mesh geom 하나, 질량은 조각 상자 부피 비율로 나눈다.
 /// robot: 로봇 MJCF include 줄 또는 본문. obj_mu: 물체 미끄럼 마찰. excl: 서로 닿지 않게 할 물체 쌍(장면에서 처음부터 겹쳐 놓인 것)
-fn scene_xml(robot: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], excl: &[(usize, usize)], obj_mu: f64) -> String {
+fn scene_xml(robot: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], names: &[String], excl: &[(usize, usize)], obj_mu: f64) -> String {
     use std::fmt::Write;
     let mut s = String::new();
     let _ = writeln!(s, "<mujoco model=\"pam_sim\">\n  {robot}");
@@ -454,8 +456,9 @@ fn scene_xml(robot: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], excl: &[(usize, usiz
     for (i, (c, pieces, m)) in objs.iter().enumerate() {
         let _ = writeln!(s, "    <body name=\"o{i}\" pos=\"{:.6} {:.6} {:.6}\">\n      <freejoint name=\"o{i}\"/>", c[0], c[1], c[2]);
         let tot: f64 = pieces.iter().map(|p| bvol(p)).sum();
+        let contact = soft(names.get(i).map_or("", |n| n.as_str())).unwrap_or("solref=\"0.005 1\"");
         for (k, pts) in pieces.iter().enumerate() {
-            let _ = writeln!(s, "      <geom name=\"o{i}_{k}\" type=\"mesh\" mesh=\"o{i}_{k}\" mass=\"{:.5}\" condim=\"6\" friction=\"{obj_mu} 0.01 0.002\" solref=\"0.005 1\"/>", m * bvol(pts) / tot);
+            let _ = writeln!(s, "      <geom name=\"o{i}_{k}\" type=\"mesh\" mesh=\"o{i}_{k}\" mass=\"{:.5}\" condim=\"6\" friction=\"{obj_mu} 0.01 0.002\" {contact}/>", m * bvol(pts) / tot);
         }
         s += "    </body>\n";
     }
@@ -522,7 +525,16 @@ const DENSITY: &[(&[&str], f64)] = &[
     (&["pencil", "case", "pouch"], 60.0),
     (&["shoe", "sneaker"], 100.0),
     (&["backpack", "bag"], 50.0),
+    (&["foam", "sponge"], 150.0),
 ];
+
+/// 무른 재질(이름에 든 낱말) → 접촉 무름: 폼은 집게에 눌려 들어간다(실물 폼 덩어리는 31 mm 가 쥐면 약 6 mm).
+/// 굳은 물체는 solref 0.005
+pub fn soft(name: &str) -> Option<&'static str> {
+    let n = name.to_lowercase();
+    ["foam", "sponge"].iter().any(|k| n.contains(k)).then_some(SOFT)
+}
+const SOFT: &str = "solref=\"0.01 1\" solimp=\"0.6 0.95 0.005\"";
 
 /// 물체 질량(kg): 이름(장면 폴더 이름 · 기억 물체 이름)에 든 낱말로 DENSITY, 없으면 150 kg/m³ × 상자 부피. 0.004–3 kg(실물 폼 원통 약 5 g).
 /// 시뮬 물리와 기억 물체의 쥐기 계산(실물 팔이 아는 것)이 같은 규칙을 쓴다
@@ -532,12 +544,19 @@ pub fn mass_of(name: &str, extent: V3) -> f64 {
     (extent[0] * extent[1] * extent[2] * rho).clamp(0.004, 3.0)
 }
 
+/// 처짐 보상: 위치 서보(P 만)는 중력 토크 τ 를 버티느라 τ / kp 만큼 처진다. 목표 q 에 서려면 그만큼 거슬러 명령한다
+/// (실물 STS3215 도 같은 P 서보). plan pick 의 물리 실행과 내보내는 프로그램이 이 명령을 쓴다. 팔 관절 5 개만, 집게는 그대로
+pub fn sag_comp(robot: &kin::Robot, kp: f64, q: &[f64; 6]) -> [f64; 6] {
+    let t = robot.gravity_signed(q, &[]);
+    std::array::from_fn(|k| if k < 5 { q[k] - t[k] / kp } else { q[k] })
+}
+
 impl Model {
     /// 같은 장면에서 집는 힘(집게 구동기 힘 한계)과 턱 · 물체 마찰을 k 배로 줄인 모델(민감도 확인)
     pub fn scaled(&self, k: f64) -> Result<Model, String> {
         let (body, mu) = scaled_robot(&self.robot_xml, k)?;
         let dir = self.robot_xml.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let w = World::load_str(&scene_xml(&body, &self.objs, &self.excl, mu), &dir)?;
+        let w = World::load_str(&scene_xml(&body, &self.objs, &self.names, &self.excl, mu), &dir)?;
         Ok(Model {
             base: Base(w),
             settled: Default::default(),
@@ -554,6 +573,7 @@ impl Model {
 
     /// 팔(robot_xml 을 include) + 책상 + 장면 물체
     pub fn new(robot_xml: &Path, scene: &Scene) -> Result<Model, String> {
+        let names: Vec<String> = scene.objs.iter().map(|o| o.name.clone()).collect();
         let objs: Vec<(V3, Vec<Vec<V3>>, f64)> = scene
             .objs
             .par_iter()
@@ -568,7 +588,7 @@ impl Model {
         let rt = robot_text(robot_xml)?;
         let inc = mujoco_body(&rt)?;
         let hold_step = crate::drive::HOLD_FRAC * servo_limits(&rt)[5] / servo_kp(&rt);
-        let mut w = World::load_str(&scene_xml(&inc, &objs, &[], 1.0), &dir)?;
+        let mut w = World::load_str(&scene_xml(&inc, &objs, &names, &[], 1.0), &dir)?;
         w.forward();
         let mut gobj = HashMap::new();
         for (i, o) in objs.iter().enumerate() {
@@ -588,12 +608,12 @@ impl Model {
         excl.sort_unstable();
         excl.dedup();
         if !excl.is_empty() {
-            w = World::load_str(&scene_xml(&inc, &objs, &excl, 1.0), &dir)?;
+            w = World::load_str(&scene_xml(&inc, &objs, &names, &excl, 1.0), &dir)?;
         }
         Ok(Model {
             base: Base(w),
             settled: Default::default(),
-            names: scene.objs.iter().map(|o| o.name.clone()).collect(),
+            names,
             npiece: objs.iter().map(|o| o.1.len()).collect(),
             mass: objs.iter().map(|o| o.2).collect(),
             overlaps: excl.iter().map(|&(a, b)| (scene.objs[a].name.clone(), scene.objs[b].name.clone())).collect(),
@@ -907,7 +927,11 @@ impl<'m> PhysScene<'m> {
         for s in 1..wps.len() {
             let (a, b) = (wps[s - 1].1, wps[s].1);
             let big = (0..6).map(|j| (b[j] - a[j]).abs()).fold(0.0, f64::max);
-            let v = if matches!(wps[s].0, "rise" | "pre") { JOINT_SPEED_FREE } else { JOINT_SPEED };
+            let v = match wps[s].0 {
+                "rise" | "pre" => JOINT_SPEED_FREE,
+                "close" => GRIP_CLOSE_SPEED,
+                _ => JOINT_SPEED,
+            };
             let n = ((big / v * STEPS_PER_S as f64).ceil() as usize).max(STEPS_PER_S / 5);
             self.segment(&a, &b, n, &mut each);
             // 쥐고 0.2 s, 끝에서 0.3 s 그대로
@@ -980,7 +1004,8 @@ impl<'m> PhysScene<'m> {
             Some("dropped")
         } else if slip > SLIP_OK {
             Some("slipped")
-        } else if sag > SAG_OK_DEG {
+        } else if sag > SAG_OK_DEG && soft(&self.m.names[target]).is_none() {
+            // 무른 물체는 실물에서 눌려 넓게 닿아 쥔 채 돌지 않는다(물리 접촉은 점이라 돈다): 돈 각은 판정에서 뺀다
             Some("sagged")
         } else if dmax > DISTURB_OK {
             Some("disturbed")
