@@ -131,6 +131,15 @@ pub fn ticks_to_rad(t: &[f64]) -> [f64; 6] {
 pub fn grip_rad_to_ticks(q: f64) -> f64 {
     GRIP_TICK0 + (q - GRIP_RAD0) * 4096.0 / (2.0 * std::f64::consts::PI)
 }
+/// 실물 집게가 빈손으로 끝까지 닫혀 멈추는 틱(테이프 감은 패드, 2026-12-20 측정 1351–1354)
+pub const GRIP_EMPTY_TICK: f64 = 1354.0;
+/// 쥠 판정: 닫은 집게가 빈손 닫힘보다 이만큼(틱) 넘게 벌어진 채 멈춰야 쥠. 실물 pick-real 과 섭동 관문(물리 판정)이 같은 문턱을 쓴다.
+/// 빈손 닫힘 흩어짐(1351–1354)의 5 배. 무른 스펀지는 세게 눌려 빈손 닫힘 27–30 틱 위에서도 멈추므로 30 이면 쥔 것을 빈손으로 본다
+pub const GRIP_HELD_MARGIN: f64 = 15.0;
+/// 닫은 집게 각(모델 rad, 집게 영점 보정 0)이 쥠인가: 빈손 닫힘 + GRIP_HELD_MARGIN 틱보다 벌어짐
+pub fn grip_holds(q: f64) -> bool {
+    grip_rad_to_ticks(q) > GRIP_EMPTY_TICK + GRIP_HELD_MARGIN
+}
 /// 모델 관절각(rad, 물리 · 계획의 참값) → 서보 틱(소수): 관절 영점 보정(offset)을 뺀 각을 틱으로. FK 는 ticks_to_rad 에 offset 을 더하므로 그 거꿀
 pub fn ticks_from_model(offset: &[f64; 6], q: &[f64; 6]) -> [f64; 6] {
     let k = 4096.0 / (2.0 * std::f64::consts::PI);
@@ -818,6 +827,14 @@ impl DepthSource for DeskPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grip_holds_past_empty_stop() {
+        // 빈손 닫힘(1354 틱) 둘레는 빈손, 15 틱 넘게 벌어져 멈춰야 쥠(벽 두께 1.5 mm 병뚜껑 벽을 거의 닫힌 턱으로 문 1355–1356 틱은 빈손)
+        let q = |t: f64| ticks_to_rad(&[2047.0, 2047.0, 2047.0, 2047.0, 2047.0, t])[5];
+        assert!(!grip_holds(q(1333.0)) && !grip_holds(q(1356.0)) && !grip_holds(q(1369.0)));
+        assert!(grip_holds(q(1370.0)) && grip_holds(q(1603.0)));
+    }
+
     #[test]
     fn ticks_model_round_trip() {
         // 틱 ↔ 모델 각은 서로 거꿀이고, 영점 보정은 FK 가 ticks_to_rad 에 더하는 값과 같다

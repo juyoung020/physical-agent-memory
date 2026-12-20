@@ -25,9 +25,9 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// 집게: 빈손으로 끝까지 닫으면 멈추는 틱(테이프 감은 패드), 그보다 이만큼 넘게 벌어져 있으면 쥠
-const EMPTY_CLOSED: f64 = 1354.0;
-const HELD_MARGIN: f64 = 30.0;
+/// 집게: 빈손으로 끝까지 닫으면 멈추는 틱(테이프 감은 패드), 그보다 이만큼 넘게 벌어져 있으면 쥠(섭동 관문의 물리 판정과 같은 문턱)
+const EMPTY_CLOSED: f64 = kin::GRIP_EMPTY_TICK;
+const HELD_MARGIN: f64 = kin::GRIP_HELD_MARGIN;
 /// 다시 보기 자리(look): 이보다 멀면(m) 그 자리로 다시 계획, 방향은 이보다 크게(rad) 다르면
 const PRE_TOL: f64 = 0.002;
 const PRE_YAW_TOL: f64 = 0.0873;

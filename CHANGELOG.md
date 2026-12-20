@@ -155,6 +155,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- `pick-real` takes a gripper stopped more than 15 ticks (was 30) past the empty stop as held, so a squeezed sponge is not taken for an empty close.
 - The perturbation gate starts each perturbed world just before the descent, so `plan pick` spends less time on it.
 - `pam-arm pick-real` goes looking for an object that is not where it was believed (20–40 mm off, on the photo's edge or out of it): a wide search of the look photos, then of a photo from the higher `open` pose, moves the camera onto it and measures again instead of stopping; when no plan passes at the believed spot it plans 10–30 mm around it to get there.
 - `arm/calib/so101_dyn.json` is fitted to a 186 s real excitation trace (joint RMSE: wrist flex 2.3 → 1.0 ticks, wrist roll 5.3 → 0.5); the gripper keeps its earlier values until a squeeze trace measures grip force.
@@ -286,6 +287,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- `plan pick` no longer passes a grasp that the real gripper reads as an empty close: the physics counts a hold only when the jaws stop more than 15 ticks past the empty stop, the test `pick-real` applies, so tilted grasps that pinched a bottle cap's thin wall are rejected instead of closing empty on the arm.
 - The real arm no longer reports a grasp when the gripper closes on nothing (the taped pads stop a little open), and the map only takes objects narrower than 9 cm as held, so a false grasp cannot lift a desk-sized object out of the map.
 - The real-arm map no longer merges the things beside the gripper jaws into one object that follows the arm, and no longer names jaw photos "stapler": segmentation masks drawn on the jaws are dropped ([docs/objects.md](docs/objects.md#the-robots-own-pixels)).
 - `pam-arm pick-real` no longer knocks the object away on the way down (the open jaw swept it on a joint-interpolated descent) and no longer takes the jaw's shadow for the object.
