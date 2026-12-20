@@ -1166,6 +1166,7 @@ name = "pam-gpu"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "image",
  "serde_json",
 ]
 
@@ -1174,6 +1175,7 @@ name = "pam-infer"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "image",
  "serde_json",
 ]
 

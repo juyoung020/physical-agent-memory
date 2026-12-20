@@ -414,7 +414,7 @@ Pages: `http://<pc>:8092/` and `:8093`. An arm run opens in desk view by itself 
 
 Models in `ondevice`:
 
-- **ObjectSAM** (`ObjectSAM-416_640.onnx`): segmentation on every frame, on PAM's own CUDA kernels (`docs/gpu.md`).
+- **FastSAM-x** (`fastsam/FastSAM-x.safetensors`): segmentation on every frame, on PAM's own CUDA kernels (`docs/gpu.md`). `--seg ObjectSAM-416_640.onnx` uses ObjectSAM instead.
 - **SigLIP2** (`siglip2-base-patch32-256`): the vision model for object vectors and names (`vocab/indoor.voc`), and the text model for `/api/search` (`"semantic": true`).
 
 ## Checking the memory

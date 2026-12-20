@@ -79,19 +79,51 @@ fn strides(d: &[usize; 4]) -> [usize; 4] {
     [d[1] * d[2] * d[3], d[2] * d[3], d[3], 1]
 }
 
+/// 입력 사진 → 모델 입력(GPU 첫 연산): 사진(src) 을 new 크기로 쌍선형으로 줄이거나 늘려(OpenCV INTER_LINEAR 과 같은 좌표, 화소값은 정수로 반올림)
+/// dst 판의 (pad_x, pad_y) 에 놓고, 나머지는 회색 114. new == src 이면 그대로 옮김
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Prep {
+    pub src: (usize, usize),
+    pub dst: (usize, usize),
+    pub new: (usize, usize),
+    pub pad: (usize, usize),
+}
+
+impl Prep {
+    /// 이미 레터박스한 정사각 s×s 사진을 그대로
+    pub fn square(s: usize) -> Prep {
+        Prep { src: (s, s), dst: (s, s), new: (s, s), pad: (0, 0) }
+    }
+    /// Ultralytics LetterBox(auto, 보폭 stride, 가운데): 긴 변을 long 으로 맞춘 뒤 짧은 변은 보폭 배수까지만 채움
+    pub fn letterbox(w: usize, h: usize, long: usize, stride: usize) -> Prep {
+        let r = (long as f64 / h as f64).min(long as f64 / w as f64);
+        let new = ((w as f64 * r).round() as usize, (h as f64 * r).round() as usize);
+        let (dw, dh) = (((long - new.0) % stride) as f64 / 2.0, ((long - new.1) % stride) as f64 / 2.0);
+        // 파이썬 round(짝수 반올림)와 같음: 0.1 을 빼고 더해 반쪽이 정해짐
+        let (l, t) = ((dw - 0.1).round_ties_even() as usize, (dh - 0.1).round_ties_even() as usize);
+        let (r_, b) = ((dw + 0.1).round_ties_even() as usize, (dh + 0.1).round_ties_even() as usize);
+        Prep { src: (w, h), dst: (new.0 + l + r_, new.1 + t + b), new, pad: (l, t) }
+    }
+}
+
 /// 분할 모델 하나(입력 크기 고정). 한 장 = CUDA 그래프 하나
 pub struct Seg {
     raw: *mut Raw,
-    s: usize,
+    pub prep: Prep,
     n_out: usize,
-    /// 출력 버퍼 안 머리 자리: 단계마다 (상자 4, 점수 nc, 계수 pc) 시작
+    /// 출력 버퍼 안 머리 자리: 단계마다 (상자, 점수 nc, 계수 pc) 시작
     pub heads: [[usize; 3]; 3],
+    /// 상자 머리: 변마다 거리 칸 수(1 = 거리 바로, 그 위 = DFL 분포 칸 수)
+    pub reg: usize,
     pub nc: usize,
     /// 원형: 출력 버퍼 안 (시작, 길이)과 채널 · 높이 · 너비
     pub proto: (usize, usize),
     pub pc: usize,
     pub ph: usize,
     pub pw: usize,
+    /// 장치 메모리: 활성값 · 가중치(바이트)
+    pub act_bytes: usize,
+    pub w_bytes: usize,
 }
 
 unsafe impl Send for Seg {}
@@ -200,9 +232,8 @@ fn int(n: &onnx::Node, k: &str, def: i64) -> i64 {
 fn axis(a: i64, rank: usize) -> usize {
     if a < 0 { (a + rank as i64) as usize } else { a as usize }
 }
-
 impl Seg {
-    /// ONNX 파일(입력 [1,3,s,s] f32 /255)로 만든다. 그래프에 모르는 연산이 있으면 Err(부르는 쪽이 ONNX Runtime 으로)
+    /// ONNX 파일(입력 [1,3,s,s] f32 /255, 레터박스한 s×s 사진)로 만든다. 그래프에 모르는 연산이 있으면 Err(부르는 쪽이 ONNX Runtime 으로)
     pub fn open(path: &str, s: usize) -> Result<Seg, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
         let m = onnx::parse(&bytes)?;
@@ -233,6 +264,23 @@ impl Seg {
         }
         let protos: Vec<&String> = m.outputs.iter().filter(|o| !below.contains(o.as_str())).collect();
         let [proto] = protos[..] else { return Err(format!("분할: 원형 출력 {} 개(1 개여야 함)", protos.len())) };
+        // 역할: 높이로 단계(보폭 8 · 16 · 32), 채널로 상자(4) · 계수(원형 채널) · 점수(나머지)
+        let role = |_: &str, d: &[usize], pc: usize| {
+            let l = [8, 16, 32].iter().position(|&st| s / st == d[2]).unwrap_or(9);
+            (l, if d[1] == 4 { 0 } else if d[1] == pc { 2 } else { 1 })
+        };
+        Self::from_graph(&m, &heads, proto, Prep::square(s), &role)
+    }
+
+    /// 그래프 하나(ONNX 노드 꼴)로 만든다: 머리 출력 9 개 · 원형까지만 돌린다. role(이름, 모양, 원형 채널) = (단계 0..3, 0 상자 · 1 점수 · 2 계수)
+    pub fn from_graph(m: &onnx::Model, heads: &[String], proto: &str, prep: Prep, role: &dyn Fn(&str, &[usize], usize) -> (usize, usize)) -> Result<Seg, String> {
+        let made: HashMap<&str, usize> = m.nodes.iter().enumerate().flat_map(|(i, n)| n.outputs.iter().map(move |o| (o.as_str(), i))).collect();
+        let mut uses: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, n) in m.nodes.iter().enumerate() {
+            for x in &n.inputs {
+                uses.entry(x.as_str()).or_default().push(i);
+            }
+        }
         // 필요한 노드: 머리 · 원형에서 거슬러 올라감
         let mut need: HashSet<&str> = heads.iter().map(|s| s.as_str()).collect();
         need.insert(proto);
@@ -255,54 +303,55 @@ impl Seg {
 
         // 자리는 모양을 알아야 정해지므로, 먼저 모양만 따라가는 한 바퀴 뒤 다시 짠다
         let first_lay = Layout::default();
-        let first = Self::plan(&m, &run, &uses, &input, s, &first_lay)?;
+        let first = Self::plan(m, &run, &uses, &input, prep, &first_lay)?;
         let shapes = first.t.clone();
-        let hs = |n: &String| shapes[n].shape.clone();
+        let hs = |n: &str| shapes[n].shape.clone();
         let ps = hs(proto);
         let (pc, ph, pw) = (ps[1], ps[2], ps[3]);
         let mut heads_at = [[usize::MAX; 3]; 3];
         let mut out_at = HashMap::new();
-        let mut nc = 0;
+        let (mut nc, mut reg) = (0, 1);
         let mut off = 0;
         let mut lv: Vec<(usize, usize, &String)> = heads
             .iter()
             .map(|h| {
-                let d = hs(h);
-                let l = [8, 16, 32].iter().position(|&st| s / st == d[2]).unwrap_or(9);
-                let k = if d[1] == 4 { 0 } else if d[1] == pc { 2 } else { 1 };
+                let (l, k) = role(h, &hs(h), pc);
                 (l, k, h)
             })
             .collect();
         lv.sort();
         for &(l, k, h) in &lv {
-            if l > 2 || heads_at[l][k] != usize::MAX {
+            if l > 2 || k > 2 || heads_at[l][k] != usize::MAX {
                 return Err("분할: 머리 출력 모양이 보폭 8 · 16 · 32 × (상자 · 점수 · 계수)가 아님".into());
             }
             let d = hs(h);
-            if k == 1 {
-                nc = d[1];
+            match k {
+                0 => reg = d[1] / 4,
+                1 => nc = d[1],
+                _ => {}
             }
             heads_at[l][k] = off;
             out_at.insert(h.clone(), off);
             off += d[1] * d[2] * d[3];
         }
-        out_at.insert(proto.clone(), off);
+        out_at.insert(proto.to_string(), off);
         let proto_at = (off, pc * ph * pw);
         let n_out = off + pc * ph * pw;
-        let place = Self::place(&m, &run, &first, &out_at, &input);
+        let place = Self::place(m, &run, &first, &out_at, &input);
         let lay = Layout { out_at, place, shapes: shapes.iter().map(|(k, t)| (k.clone(), t.shape.clone())).collect() };
-        let p = Self::plan(&m, &run, &uses, &input, s, &lay)?;
-        let raw = unsafe { pam_seg_create(p.n_act as i64, p.w.len().max(1) as i64, n_out as i64, (s * s * 3) as i64) };
+        let p = Self::plan(m, &run, &uses, &input, prep, &lay)?;
+        let raw = unsafe { pam_seg_create(p.n_act as i64, p.w.len().max(1) as i64, n_out as i64, (prep.src.0 * prep.src.1 * 3) as i64) };
         if raw.is_null() {
             return Err("분할: CUDA 시작 실패(메모리)".into());
         }
-        let me = Seg { raw, s, n_out, heads: heads_at, nc, proto: proto_at, pc, ph, pw };
+        let me = Seg { raw, prep, n_out, heads: heads_at, reg, nc, proto: proto_at, pc, ph, pw, act_bytes: p.n_act * 4, w_bytes: p.w.len() * 4 };
         let ok = unsafe { pam_seg_weights(raw, p.w.as_ptr()) == 0 && pam_seg_ready(raw, p.ops.as_ptr(), p.ops.len() as i32) == 0 };
         if !ok {
             return Err(format!("분할: CUDA {}", me.error()));
         }
         Ok(me)
     }
+
 
     fn error(&self) -> String {
         unsafe { CStr::from_ptr(pam_seg_error(self.raw)) }.to_string_lossy().into_owned()
@@ -355,11 +404,12 @@ impl Seg {
     }
 
     /// 노드를 차례로 연산 목록으로
-    fn plan<'m>(m: &'m onnx::Model<'m>, run: &[bool], uses: &HashMap<&str, Vec<usize>>, input: &str, s: usize, lay: &'m Layout) -> Result<Plan<'m>, String> {
+    fn plan<'m>(m: &'m onnx::Model<'m>, run: &[bool], uses: &HashMap<&str, Vec<usize>>, input: &str, prep: Prep, lay: &'m Layout) -> Result<Plan<'m>, String> {
         let out_at = &lay.out_at;
         let mut p = Plan { m, t: HashMap::new(), ops: vec![], n_act: 0, w: vec![], wloc: HashMap::new(), lay, pre: HashMap::new(), fresh: vec![] };
-        let x = p.alloc(input, vec![1, 3, s, s]);
-        p.op(PREP, &[s], &[at(INP, 0), x]);
+        let x = p.alloc(input, vec![1, 3, prep.dst.1, prep.dst.0]);
+        let (s, d, n, pd) = (prep.src, prep.dst, prep.new, prep.pad);
+        p.op(PREP, &[s.0, s.1, d.0, d.1, n.0, n.1, pd.0, pd.1], &[at(INP, 0), x]);
         let mut skip = vec![false; m.nodes.len()];
         let one_use = |o: &str| uses.get(o).map_or(0, |u| u.len());
         for (i, n) in m.nodes.iter().enumerate() {
@@ -579,9 +629,9 @@ impl Seg {
         Ok(p)
     }
 
-    /// 한 장: 레터박스한 u8 NHWC s×s×3 → 출력 버퍼(머리 9 개 + 원형, 자리는 `heads` · `proto`)
+    /// 한 장: 사진 u8 NHWC(prep.src 크기) → 출력 버퍼(머리 9 개 + 원형, 자리는 `heads` · `proto`)
     pub fn run(&mut self, nhwc: &[u8]) -> Result<&[f32], String> {
-        assert_eq!(nhwc.len(), self.s * self.s * 3);
+        assert_eq!(nhwc.len(), self.prep.src.0 * self.prep.src.1 * 3);
         unsafe {
             std::ptr::copy_nonoverlapping(nhwc.as_ptr(), pam_seg_in(self.raw), nhwc.len());
             if pam_seg_run(self.raw) != 0 {

@@ -71,7 +71,7 @@ fn unpack(z: &[u8]) -> Option<Vec<Det>> {
         let len = ((box_[2] - box_[0]) * (box_[3] - box_[1])) as usize;
         let mask = b.get(i..i + len)?.iter().map(|&m| m != 0).collect();
         i += len;
-        dets.push(Det { cls, score, box_, mask });
+        dets.push(Det { cls, score, box_, mask, id: dets.len() as u32 });
     }
     Some(dets)
 }
@@ -121,8 +121,8 @@ mod tests {
     #[test]
     fn pack_roundtrip() {
         let dets = vec![
-            Det { cls: 56, score: 0.81, box_: [3, 4, 8, 6], mask: (0..10).map(|i| i % 3 == 0).collect() },
-            Det { cls: 0, score: 0.4, box_: [0, 0, 1, 1], mask: vec![true] },
+            Det { cls: 56, score: 0.81, box_: [3, 4, 8, 6], mask: (0..10).map(|i| i % 3 == 0).collect(), id: 0 },
+            Det { cls: 0, score: 0.4, box_: [0, 0, 1, 1], mask: vec![true], id: 1 },
         ];
         let back = unpack(&pack(&dets)).unwrap();
         assert_eq!(back.len(), 2);

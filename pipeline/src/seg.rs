@@ -1,7 +1,8 @@
-//! ObjectSAM 분할(클래스 없는 물체 1 클래스, YOLO 형 머리), end-to-end 출력: [1,300,38] = x1 y1 x2 y2 점수 클래스(늘 0) + 계수 32, 원형 [1,32,160,160].
-//! 이름은 분할이 아니라 SigLIP2 사진 벡터(embed.rs)가 붙인다.
-//! 실행기 두 개가 같은 전처리(레터박스 RGB, 회색 114)·후처리(상자 안 화소만 계수·원형 내적)를 쓴다.
-//!   - PC: ONNX 모델 파일(feature "onnx", 기본 models/ObjectSAM-416_640.onnx)을 직접 짠 CUDA(gpu::seg, 머리 출력 + 원형)로, 모르는 연산이 있는 모델은 ONNX Runtime(입력 f32 NCHW /255)으로
+//! 물체 분할(클래스 없는 물체 1 클래스, YOLO 형 머리 + 원형 마스크). 이름은 분할이 아니라 SigLIP2 사진 벡터(embed.rs)가 붙인다.
+//!   - PC(기본): FastSAM-x(YOLOv8x-seg, models/fastsam/FastSAM-x.safetensors)를 직접 짠 CUDA(gpu::fastsam → gpu::seg)로.
+//!     사진을 그대로 넘기고(긴 변 736 레터박스는 GPU 첫 연산), 후처리는 Ultralytics 와 같은 DFL 상자 · NMS · 원본 해상도 마스크(gpu::fastsam::post).
+//!   - PC: ObjectSAM ONNX(end-to-end 출력 [1,300,38] + 원형 [1,32,160,160])를 직접 짠 CUDA(gpu::seg)로, 모르는 연산이 있는 모델은 ONNX Runtime 으로.
+//!     전처리 레터박스 640(RGB, 회색 114), 후처리는 상자 안 화소만 계수 · 원형 내적
 //!   - Pi5 + DX-M1: DXRT C API (feature "dxrt", 기본 ~/models/objectsam-416_640.dxnn, NPU 만 도는 머리 출력, 입력 u8 NHWC)
 
 
@@ -10,6 +11,8 @@ pub struct Det {
     pub score: f32,
     pub box_: [i32; 4], // 영상 화소 x1 y1 x2 y2 (잘라 맞춤)
     pub mask: Vec<bool>, // 상자 크기 (x2-x1)*(y2-y1), 행 우선
+    /// 마스크 번호: 분할이 이 장면에 붙인 번호(점수 순). 키 장면 사이에 같은 물체를 잇는 단계가 이 번호로 마스크를 가리킨다
+    pub id: u32,
 }
 
 /// 분할 모델 입력 한 변
@@ -208,7 +211,7 @@ pub fn decode(det: &[f32], proto: &[f32], pc: usize, ph: usize, pw: usize, s: us
             }
             yy = ye;
         }
-        dets.push(Det { cls: d[5] as usize, score: d[4], box_: [x1, y1, x2, y2], mask });
+        dets.push(Det { cls: d[5] as usize, score: d[4], box_: [x1, y1, x2, y2], mask, id: dets.len() as u32 });
     }
     dets
 }
@@ -285,7 +288,7 @@ pub mod reference {
                     mask[yy * bw + xx] = top * (1.0 - ay) + bot * ay > 0.0;
                 }
             }
-            dets.push(Det { cls: d[5] as usize, score: d[4], box_: [x1, y1, x2, y2], mask });
+            dets.push(Det { cls: d[5] as usize, score: d[4], box_: [x1, y1, x2, y2], mask, id: dets.len() as u32 });
         }
         dets
     }
@@ -313,6 +316,10 @@ pub struct SegRaw {
     pub heads: Option<[[usize; 3]; 3]>,
     /// 머리 출력 모델의 클래스 수(점수 로짓 채널: ObjectSAM 1, COCO 80)
     pub nc: usize,
+    /// 상자 머리의 변마다 칸 수: 1 = 거리 바로(ObjectSAM), 그 위 = DFL 분포(FastSAM = YOLOv8-seg)
+    pub reg: usize,
+    /// 모델 입력 판 너비 · 높이(FastSAM: 사진을 GPU 가 이 판에 레터박스)
+    pub in_wh: (usize, usize),
 }
 
 /// 머리 출력(상자 거리 [4,n,n] · 점수 로짓 [nc,n,n] · 계수 [pc,n,n], 보폭 8 · 16 · 32)에서 점수 conf 이상만 골라 [k, 6 + pc] 행으로(점수 큰 순, 최대 300).
@@ -356,8 +363,17 @@ pub fn heads_to_det(buf: &[f32], heads: &[[usize; 3]; 3], nc: usize, pc: usize, 
     }
 }
 
-/// 전처리 단계: 레터박스. 추론과 다른 스레드에서 돌려도 된다.
+/// 분할 모델이 사진을 그대로 받으면 true(FastSAM: 크기 바꿈 · 레터박스는 GPU 첫 연산이 함). `make_seg` 가 모델로 정함
+pub static RAW_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 전처리 단계: 레터박스(사진을 그대로 받는 모델이면 사진 복사). 추론과 다른 스레드에서 돌려도 된다.
 pub fn seg_pre(rgb: &[u8], w: usize, h: usize, inp: &mut SegIn) {
+    if RAW_INPUT.load(std::sync::atomic::Ordering::Relaxed) {
+        inp.u8.clear();
+        inp.u8.extend_from_slice(rgb);
+        inp.lb_wh = Some((w, h));
+        return;
+    }
     let keep = inp.lb_wh == Some((w, h));
     inp.geom = letterbox_keep(rgb, w, h, SEG_S, &mut inp.u8, keep);
     inp.lb_wh = Some((w, h));
@@ -449,7 +465,23 @@ pub fn drop_self(dets: &mut Vec<Det>, bits: &[u8], w: usize, h: usize) -> usize 
     before - dets.len()
 }
 
+/// FastSAM 머리 출력 → 검출(gpu::fastsam::post: Ultralytics 와 같은 후처리, 마스크는 원본 해상도). 번호는 점수 순
+#[cfg(target_arch = "x86_64")]
+fn fastsam_post(raw: &SegRaw, w: usize, h: usize, conf: f32) -> Vec<Det> {
+    let hd = raw.heads.expect("FastSAM 머리 자리");
+    let fh = gpu::fastsam::Heads { heads: hd, reg: raw.reg, pc: raw.pc, ph: raw.ph, pw: raw.pw, proto: raw.proto.0, in_w: raw.in_wh.0, in_h: raw.in_wh.1 };
+    gpu::fastsam::post(&raw.buf, &fh, w, h, conf, gpu::fastsam::IOU)
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| Det { cls: 0, score: m.score, box_: [m.x0, m.y0, m.x1, m.y1], mask: m.mask, id: i as u32 })
+        .collect()
+}
+
 fn seg_post_any(raw: &SegRaw, geom: LbGeom, w: usize, h: usize, conf: f32) -> Vec<Det> {
+    #[cfg(target_arch = "x86_64")]
+    if raw.reg > 1 {
+        return fastsam_post(raw, w, h, conf);
+    }
     if let Some(hd) = &raw.heads {
         thread_local!(static DET: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) });
         return DET.with_borrow_mut(|det| {
@@ -514,10 +546,10 @@ fn session(path: &str) -> ort::session::Session {
     b.commit_from_file(path).unwrap_or_else(|e| panic!("onnx model {path}: {e}"))
 }
 
-/// 실행 스레드 안의 추론: 레터박스한 u8 NHWC 한 장 → raw(버퍼 · 배치)
+/// 실행 스레드 안의 추론: 전처리한 u8 NHWC 한 장(사진 크기 wh) → raw(버퍼 · 배치)
 #[cfg(feature = "onnx")]
 trait Engine: Send {
-    fn run(&mut self, nhwc: &[u8], raw: &mut SegRaw);
+    fn run(&mut self, nhwc: &[u8], wh: (usize, usize), raw: &mut SegRaw);
 }
 
 /// ONNX Runtime: 입력 f32 NCHW, 출력 end-to-end 검출 [300, 6 + pc] + 원형
@@ -528,7 +560,7 @@ struct OrtEngine {
 }
 #[cfg(feature = "onnx")]
 impl Engine for OrtEngine {
-    fn run(&mut self, nhwc: &[u8], raw: &mut SegRaw) {
+    fn run(&mut self, nhwc: &[u8], _wh: (usize, usize), raw: &mut SegRaw) {
         nchw_f32(nhwc, SEG_S, &mut self.f);
         common::prof::copy(common::prof::C::SegNchw, self.f.len() * 4);
         let t = ort::value::TensorRef::from_array_view(([1usize, 3, SEG_S, SEG_S], &self.f[..])).unwrap();
@@ -543,17 +575,32 @@ impl Engine for OrtEngine {
         raw.proto = (det.len(), proto.len());
         (raw.pc, raw.ph, raw.pw) = (ps[1] as usize, ps[2] as usize, ps[3] as usize);
         raw.heads = None;
+        (raw.reg, raw.in_wh) = (1, (SEG_S, SEG_S));
     }
 }
 
-/// 직접 짠 CUDA(gpu::seg): 출력은 NPU 머리 출력 모델과 같은 배치(머리 9 개 + 원형), 상위 고르기는 seg_post 가
+/// 직접 짠 CUDA(gpu::seg): 출력은 머리 9 개 + 원형, 상위 고르기 · 마스크는 seg_post 가.
+/// FastSAM 이면 사진 크기마다 입력 판이 정해져 그 크기의 첫 장에서 그래프를 짠다(카메라 하나면 한 번)
 #[cfg(all(feature = "onnx", target_arch = "x86_64"))]
-struct CudaEngine(gpu::seg::Seg);
+struct CudaEngine {
+    g: Option<gpu::seg::Seg>,
+    /// FastSAM 가중치 파일(없으면 g 는 ObjectSAM ONNX 로 이미 짜 둠)
+    fastsam: Option<String>,
+}
 #[cfg(all(feature = "onnx", target_arch = "x86_64"))]
 impl Engine for CudaEngine {
-    fn run(&mut self, nhwc: &[u8], raw: &mut SegRaw) {
-        let g = &mut self.0;
-        let (heads, nc, proto, p) = (g.heads, g.nc, g.proto, (g.pc, g.ph, g.pw));
+    fn run(&mut self, nhwc: &[u8], wh: (usize, usize), raw: &mut SegRaw) {
+        if let Some(p) = &self.fastsam {
+            if self.g.as_ref().is_none_or(|g| g.prep.src != wh) {
+                let c = std::time::Instant::now();
+                let g = gpu::fastsam::open(p, wh.0, wh.1).unwrap_or_else(|e| panic!("{e}"));
+                common::info!("seg: FastSAM {p}, 사진 {}x{} → 입력 {}x{}, GPU 활성값 {:.0} MB · 가중치 {:.0} MB, {:.1} s", wh.0, wh.1, g.prep.dst.0, g.prep.dst.1,
+                    g.act_bytes as f64 / 1048576.0, g.w_bytes as f64 / 1048576.0, c.elapsed().as_secs_f64());
+                self.g = Some(g);
+            }
+        }
+        let g = self.g.as_mut().unwrap();
+        let (heads, nc, proto, p, reg, in_wh) = (g.heads, g.nc, g.proto, (g.pc, g.ph, g.pw), g.reg, g.prep.dst);
         let out = g.run(nhwc).unwrap_or_else(|e| panic!("{e}"));
         raw.buf.clear();
         raw.buf.extend_from_slice(out);
@@ -563,17 +610,18 @@ impl Engine for CudaEngine {
         (raw.pc, raw.ph, raw.pw) = p;
         raw.heads = Some(heads);
         raw.nc = nc;
+        (raw.reg, raw.in_wh) = (reg, in_wh);
     }
 }
 
 #[cfg(feature = "onnx")]
 type Pools = std::sync::Arc<std::sync::Mutex<(Vec<Vec<u8>>, Vec<SegRaw>)>>;
 
-/// PC 분할 실행기(ONNX 모델 파일): 그래프를 직접 짠 CUDA 로 돌리고(gpu::seg), 모르는 연산이 있는 모델이면 ONNX Runtime 으로.
+/// PC 분할 실행기: FastSAM(safetensors) 또는 ObjectSAM(ONNX) 그래프를 직접 짠 CUDA 로 돌리고(gpu::seg), 모르는 연산이 있는 ONNX 모델이면 ONNX Runtime 으로.
 /// 추론은 실행 스레드 하나에 올리고(NPU 의 비동기 실행과 같은 길) 결과는 올린 순서대로 받는다. 입력 · 출력 버퍼는 돌려쓴다
 #[cfg(feature = "onnx")]
-pub struct OnnxSeg {
-    tx: Option<std::sync::mpsc::Sender<(i32, u64, Vec<u8>)>>,
+pub struct PcSeg {
+    tx: Option<std::sync::mpsc::Sender<(i32, u64, Vec<u8>, (usize, usize))>>,
     notify: std::sync::Arc<std::sync::OnceLock<Notify>>,
     rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<(i32, SegRaw)>>>,
     /// 입력 u8 버퍼 줄, 출력 줄
@@ -583,25 +631,25 @@ pub struct OnnxSeg {
     scratch: (SegIn, SegRaw),
 }
 #[cfg(feature = "onnx")]
-impl OnnxSeg {
-    pub fn new(env: &ort::environment::Environment, path: &str) -> OnnxSeg {
+impl PcSeg {
+    pub fn new(env: &ort::environment::Environment, path: &str) -> PcSeg {
         let _ = env;
         let mut eng: Box<dyn Engine> = match Self::cuda(path) {
             Some(e) => e,
             None => Box::new(OrtEngine { sess: session(path), f: vec![] }),
         };
-        let (tx, rx_in) = std::sync::mpsc::channel::<(i32, u64, Vec<u8>)>();
+        let (tx, rx_in) = std::sync::mpsc::channel::<(i32, u64, Vec<u8>, (usize, usize))>();
         let (tx_out, rx) = std::sync::mpsc::channel::<(i32, SegRaw)>();
         let pool: Pools = Default::default();
         let pool_w = pool.clone();
         let notify: std::sync::Arc<std::sync::OnceLock<Notify>> = Default::default();
         let notify_w = notify.clone();
-        let th = std::thread::Builder::new().name("seg-onnx".into()).spawn(move || {
+        let th = std::thread::Builder::new().name("seg-gpu".into()).spawn(move || {
             crate::out::thread_role(crate::out::Role::Infer);
             common::prof::track_thread();
-            for (id, tag, f) in rx_in {
+            for (id, tag, f, wh) in rx_in {
                 let mut raw = pool_w.lock().unwrap().1.pop().unwrap_or_default();
-                eng.run(&f, &mut raw);
+                eng.run(&f, wh, &mut raw);
                 pool_w.lock().unwrap().0.push(f);
                 if tx_out.send((id, raw)).is_err() {
                     break;
@@ -611,19 +659,25 @@ impl OnnxSeg {
                 }
             }
         }).unwrap();
-        OnnxSeg { tx: Some(tx), notify, rx: std::sync::Arc::new(std::sync::Mutex::new(rx)), pool, th: Some(th), next: 0, scratch: Default::default() }
+        PcSeg { tx: Some(tx), notify, rx: std::sync::Arc::new(std::sync::Mutex::new(rx)), pool, th: Some(th), next: 0, scratch: Default::default() }
     }
 
-    /// 직접 짠 CUDA 실행기(x86_64 PC). 그래프에 모르는 연산이 있거나 GPU 가 없으면 None
+    /// 직접 짠 CUDA 실행기(x86_64 PC). FastSAM 가중치(.safetensors)면 사진을 그대로 받는다. ONNX 그래프에 모르는 연산이 있거나 GPU 가 없으면 None
     #[allow(unused_variables)]
     fn cuda(path: &str) -> Option<Box<dyn Engine>> {
         #[cfg(target_arch = "x86_64")]
-        match gpu::seg::Seg::open(path, SEG_S) {
-            Ok(g) => {
-                common::info!("seg: {path} 를 직접 짠 CUDA 로(클래스 {} 개)", g.nc);
-                return Some(Box::new(CudaEngine(g)));
+        {
+            if path.ends_with(".safetensors") {
+                RAW_INPUT.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Some(Box::new(CudaEngine { g: None, fastsam: Some(path.to_string()) }));
             }
-            Err(e) => common::info!("seg: {e} → ONNX Runtime 으로"),
+            match gpu::seg::Seg::open(path, SEG_S) {
+                Ok(g) => {
+                    common::info!("seg: {path} 를 직접 짠 CUDA 로(클래스 {} 개)", g.nc);
+                    return Some(Box::new(CudaEngine { g: Some(g), fastsam: None }));
+                }
+                Err(e) => common::info!("seg: {e} → ONNX Runtime 으로"),
+            }
         }
         None
     }
@@ -637,7 +691,7 @@ fn onnx_take(rx: &std::sync::Mutex<std::sync::mpsc::Receiver<(i32, SegRaw)>>, po
     pool.lock().unwrap().1.push(o);
 }
 #[cfg(feature = "onnx")]
-impl Segmenter for OnnxSeg {
+impl Segmenter for PcSeg {
     fn scratch(&mut self) -> &mut (SegIn, SegRaw) {
         &mut self.scratch
     }
@@ -652,7 +706,7 @@ impl Segmenter for OnnxSeg {
         f.extend_from_slice(&inp.u8);
         let id = self.next;
         self.next = self.next.wrapping_add(1);
-        self.tx.as_ref().unwrap().send((id, tag, f)).expect("분할 실행 스레드");
+        self.tx.as_ref().unwrap().send((id, tag, f, inp.lb_wh.unwrap_or((SEG_S, SEG_S)))).expect("분할 실행 스레드");
         Some(id)
     }
     fn set_notify(&mut self, n: Notify) -> bool {
@@ -667,7 +721,7 @@ impl Segmenter for OnnxSeg {
     }
 }
 #[cfg(feature = "onnx")]
-impl Drop for OnnxSeg {
+impl Drop for PcSeg {
     fn drop(&mut self) {
         self.tx.take();
         if let Some(th) = self.th.take() {
@@ -766,7 +820,7 @@ mod tests {
 
     /// 상자(x1, y1, x2, y2) 를 꽉 채운 마스크 검출
     fn rect(x1: i32, y1: i32, x2: i32, y2: i32) -> Det {
-        Det { cls: 0, score: 0.9, box_: [x1, y1, x2, y2], mask: vec![true; ((x2 - x1) * (y2 - y1)) as usize] }
+        Det { cls: 0, score: 0.9, box_: [x1, y1, x2, y2], mask: vec![true; ((x2 - x1) * (y2 - y1)) as usize], id: 0 }
     }
 
     #[test]

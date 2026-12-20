@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- Every segmentation mask carries its number within the frame (`Det::id`, kept with the keyframe), the handle for linking masks between keyframes.
+- `pam-infer` holds the SAM 3 text-prompt segmenter port again (`infer::sam3`, builds on Windows), not used by the map yet.
 - Arm streams carry the gripper's own pixels (self mask block after the depth, flag `SELF_MASK`).
 - `pam-arm pick-check --offset <mm>` moves the object up to that far from the belief; `pam-arm locate --wide` runs the wide search.
 - `pam-arm sysid`: a safe excitation program for the real arm (checked in the physics), a fitter that replays real servo traces in the physics and fits each joint's servo gain, damping, friction, rotor inertia, latency, deadband, creep and load-dependent friction, and a sim-vs-real joint error check ([docs/sysid.md](docs/sysid.md)).
@@ -156,6 +158,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Changed
 - `pick-real` takes a gripper stopped more than 15 ticks (was 30) past the empty stop as held, so a squeezed sponge is not taken for an empty close.
+- **호환 변경:** `ondevice` on the PC segments with FastSAM-x (YOLOv8x-seg, weights `models/fastsam/FastSAM-x.safetensors`) on PAM's own CUDA kernels instead of ObjectSAM, with TrackGraph's settings (long side 736, score 0.55, NMS IoU 0.85, masks at photo resolution); `--conf` defaults to 0.55 with FastSAM and `--seg ObjectSAM-416_640.onnx` still selects ObjectSAM.
 - The perturbation gate starts each perturbed world just before the descent, so `plan pick` spends less time on it.
 - `pam-arm pick-real` goes looking for an object that is not where it was believed (20–40 mm off, on the photo's edge or out of it): a wide search of the look photos, then of a photo from the higher `open` pose, moves the camera onto it and measures again instead of stopping; when no plan passes at the believed spot it plans 10–30 mm around it to get there.
 - `arm/calib/so101_dyn.json` is fitted to a 186 s real excitation trace (joint RMSE: wrist flex 2.3 → 1.0 ticks, wrist roll 5.3 → 0.5); the gripper keeps its earlier values until a squeeze trace measures grip force.
