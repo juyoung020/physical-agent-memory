@@ -12,7 +12,7 @@ struct Raw {
 }
 
 unsafe extern "C" {
-    fn pam_radio_create(w: i32, h: i32) -> *mut Raw;
+    fn pam_radio_create2(w: i32, h: i32, nw: i32, nh: i32) -> *mut Raw;
     fn pam_radio_weight(m: *mut Raw, name: *const c_char, nd: i32, dims: *const i64, data: *const f32);
     fn pam_radio_ready(m: *mut Raw) -> i32;
     fn pam_radio_error(m: *mut Raw) -> *const c_char;
@@ -104,7 +104,6 @@ pub const REF: usize = 2;
 pub const TOPK: usize = 5;
 
 struct Api {
-    create: unsafe extern "C" fn(i32, i32) -> *mut Raw,
     weight: unsafe extern "C" fn(*mut Raw, *const c_char, i32, *const i64, *const f32),
     ready: unsafe extern "C" fn(*mut Raw) -> i32,
     error: unsafe extern "C" fn(*mut Raw) -> *const c_char,
@@ -118,7 +117,7 @@ struct Api {
 }
 
 const RADIO: Api = Api {
-    create: pam_radio_create, weight: pam_radio_weight, ready: pam_radio_ready, error: pam_radio_error, run: pam_radio_run, feat: pam_radio_feat,
+    weight: pam_radio_weight, ready: pam_radio_ready, error: pam_radio_error, run: pam_radio_run, feat: pam_radio_feat,
     keep: pam_radio_keep, prop: pam_radio_prop, top_i: pam_radio_top_i, top_s: pam_radio_top_s, destroy: pam_radio_destroy,
 };
 
@@ -141,6 +140,12 @@ impl Vit {
     /// 적응 머리 파일(adaptor.<선생>.feat · head, F16 가능)을 주면 run 마다 모든 선생 출력도 낸다([`Vit::heads`]).
     /// `#<선생>` 이면 번호 잇기 · 생김새 특징이 그 선생 패치 머리 출력(길이 1), 없으면 등뼈 패치 토큰
     pub fn open(path: &str, w: usize, h: usize) -> Result<Vit, String> {
+        Self::open_at(path, w, h, w, h)
+    }
+
+    /// [`Vit::open`] 과 같고, 사진 w × h 를 처리 크기 nw × nh 로 늘려(u8 양선형, SAM3 공식 처리기와 같음) 돌린다: 패치 격자 = nw / 16 × nh / 16.
+    /// SAM3 마스크 디코더 입력은 nw = nh = 1152(72 × 72 패치)의 `sam3` 패치 머리 출력(raw)
+    pub fn open_at(path: &str, w: usize, h: usize, nw: usize, nh: usize) -> Result<Vit, String> {
         let (files_s, sel) = match path.split_once('#') {
             Some((a, b)) => (a, Some(b)),
             None => (path, None),
@@ -151,11 +156,11 @@ impl Vit {
             ts.extend(tensors(&b)?);
         }
         let api = &RADIO;
-        let raw = unsafe { (api.create)(w as i32, h as i32) };
+        let raw = unsafe { pam_radio_create2(w as i32, h as i32, nw as i32, nh as i32) };
         if raw.is_null() {
             return Err("RADIO: CUDA 시작 실패".into());
         }
-        let mut me = Vit { raw, api, dim: 0, w, h, pw: w / PATCH, ph: h / PATCH };
+        let mut me = Vit { raw, api, dim: 0, w, h, pw: nw / PATCH, ph: nh / PATCH };
         if let Some(s) = sel {
             let c = CString::new(s).unwrap();
             unsafe { pam_radio_select(me.raw, c.as_ptr()) };

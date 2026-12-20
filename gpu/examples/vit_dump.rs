@@ -8,7 +8,9 @@ fn main() {
     }
     let (w, h): (usize, usize) = (a[3].parse().unwrap(), a[4].parse().unwrap());
     let rgb = std::fs::read(&a[2]).unwrap();
-    let mut d = gpu::vit::Vit::open(&a[1], w, h).unwrap_or_else(|e| panic!("{e}"));
+    // VIT_NET=<nw>x<nh>: 처리 크기(사진을 늘려 돌림, SAM3 는 1152x1152)
+    let (nw, nh) = std::env::var("VIT_NET").ok().and_then(|v| v.split_once('x').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))).unwrap_or((w, h));
+    let mut d = gpu::vit::Vit::open_at(&a[1], w, h, nw, nh).unwrap_or_else(|e| panic!("{e}"));
     let f = d.run(&rgb).unwrap().to_vec();
     let put = |p: &str, v: &[f32]| std::fs::write(p, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
     put(&a[5], &f);

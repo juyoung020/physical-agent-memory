@@ -16,14 +16,20 @@ The port is hand-written CUDA on the safetensors weights (`gpu/cuda/radio.cu`, s
 
 Rust API (`gpu::vit::Vit`): `open(spec, w, h)`, `run(rgb)` → unit-length track features `[ph · pw][dim]`, `raw()` → backbone patch tokens, `heads()` → per teacher `feat` (`[ph · pw][fdim]`, raw) and `summary` (`[sdim]`, raw), `keep(slot)` and `prop(nref, r)` for track propagation. `cargo run --release -p pam-gpu --example vit_dump -- <spec> <rgb8 file> <w> <h> <out> [n]` writes the features and every head output and times `n` runs.
 
-**Parity** with the reference (`trust_remote_code` model code and the checkpoint's adaptor modules, fp32 on the CPU, run in a throwaway environment outside the repository), one 640 × 480 wrist photo from `rec_1797748402`, per-patch cosine:
+**Parity** with the official model, fp32 on the CPU in a throwaway environment outside the repository. The official usage is `torch.hub.load('NVlabs/RADIO', 'radio_model', <checkpoint>, adaptor_names=[...])` and `model(rgb / 255)` (the model applies its own input conditioner; `get_nearest_supported_resolution` keeps 640 × 480 as it is, so the port runs at the photo size like the official model). Three wrist photos (`rec_1797748402` frame 30, `rec_1797681090` frame 10, `rec_1797694824` frame 20), per-patch cosine (min over the three photos, mean ≥ 0.99999 everywhere):
 
-| output | min cosine | mean cosine | max abs error / max abs value |
+| output | min cosine | max abs error / max abs value | summary cosine |
 |---|---|---|---|
-| backbone patch tokens | 0.9998 | 1.0000 | — |
-| `siglip2-g` patches · summary | 1.0000 · 1.0000 | 1.0000 | 0.0025 · 0.0002 |
-| `dino_v3_7b` patches · summary | 1.0000 · 1.0000 | 1.0000 | 0.0015 · 0.0019 |
-| `sam3` patches · summary | 0.9997 · 1.0000 | 1.0000 | 0.0047 · 0.0003 |
+| backbone patch tokens | 0.988 (0.9998 · 0.988 · 0.9999) | — | — |
+| `dino_v3_7b` | 0.9989 | 0.010 | 1.0000 |
+| `sam3` | 0.989 | 0.022 | 1.0000 |
+| `siglip2-g` | 1.0000 | 0.0025 | 1.0000 |
+
+The lowest values are single patches of one photo (fp16 activations); the means are 1.0000. The official `siglip2-g` adaptor also loads the SigLIP2-giant text tower from Hugging Face (several GB, no room on this disk), so `siglip2-g` was checked against the adaptor modules of the reference code (`AttnFDHead`) on the checkpoint's `_feature_projections` / `_heads` weights applied to the official backbone output, one photo.
+
+Deviations from the official usage: none in preprocessing, resolution or the adaptor maths; activations are fp16 with fp32 residuals (the numbers above).
+
+**SAM3 input size.** `Vit::open_at(spec, w, h, nw, nh)` runs the photo at another size, resized on the GPU exactly like the official SAM3 processor (`sam3-radio` `Sam3Processor`: torchvision `v2.Resize` on the u8 photo, antialiased bilinear, horizontal then vertical pass with 14-bit integer weights and u8 rounding in between; bit-identical to torchvision on the wrist photos). At 1152 × 1152 (72 × 72 patches) the raw `sam3` per-patch output is the trunk feature map SAM3's neck takes. Against the official fp32 model on the same ten wrist frames (`rec_1797676668` 8 · 18, `rec_1797681090` 8 · 20, `rec_1797694824` 5 · 15 · 25, `rec_1797748402` 10 · 30 · 45): per-patch cosine mean 0.99999, min 0.9939, max abs error / max abs value ≤ 0.036. A plain bilinear resize with one rounding (±1 on 10 % of the pixels) dropped the min cosine to 0.87, so the resize follows torchvision to the bit. 296 ms a frame at 1152 × 1152 with all three heads (GPU shared with a running gate).
 
 **Speed and memory** (RTX 5070 Ti, 640 × 480, the GPU shared with other work):
 
@@ -53,7 +59,7 @@ Each object keeps up to 6 appearance records (`Rec`): the backbone prototype, th
 
 An observation (a keyframe mask lifted to 3D) goes to:
 
-1. the track's object (above), else
+1. the track's object (above), when it also fits in 3D: their coarse cells overlap or their centres are within half the two box diagonals + 8 cm (`HINT_REACH`), and together they fit one desk object (`PIECE_MAX`), else
 2. the best object found by shared coarse cells (2 cm) or a close centre (`find`), skipping candidates whose gallery cosine is below `FIND_COS` 0.45 unless 60 % of the cells overlap, else
 3. a new object.
 
@@ -73,3 +79,32 @@ Objects detected as separate masks in the same frame at least twice (`APART_N`) 
 ## Overlay and id switches
 
 `PAM_OVERLAY_DIR=<dir>` makes `ondevice` write, per keyframe, `kf_<n>.jpg` (left: masks coloured by their index in the frame, right: masks coloured by the memory object id they went into, jaw pixels grey) and one line of `ids.jsonl` (`kf`, `t`, per mask `i`, `box`, `track`, `obj`). The viewer draws object boxes and labels in the same id colours (`Objects as id-coloured boxes`; points in `id colour` from the point colour menu).
+
+## Numbers (real wrist recordings, 2026-12-20)
+
+Replays of the real desk recordings (`pam-arm --replay data/calib/rec_<t> --depth cam`, then `ondevice --stream … --no-drop --scene-vox 0.002 --max-depth 1.2 --min-depth 0.1 --floor-z -0.015 --embed none --complete none`), FastSAM-x masks cached once (`--seg-cache`) so both runs see the same masks. Before = master `567e760`, after = this identity layer.
+
+Id switches: the memory ids that masks went into over the run minus the objects alive at the end (each such id is a colour that appeared and vanished), per minute and per live object.
+
+| recording | minutes | masks | ids before → after | live objects before → after | id switches / object / min before → after |
+|---|---|---|---|---|---|
+| rec_1797694824 | 2.5 | 114 | 38 → 28 | 7 → 8 | 1.78 → 0.88 |
+| rec_1797681090 | 2.6 | 191 | 71 → 62 | 7 → 10 | 3.58 → 1.98 |
+| rec_1797676668 | 2.6 | 111 | 42 → 33 | 5 → 6 | 2.95 → 1.74 |
+| rec_1797748402 | 4.6 | 163 | 33 → 28 | 11 → 7 | 0.45 → 0.63 |
+| mean | | | | | 2.19 → 1.31 |
+
+Live objects at the end (extent in cm, observations):
+
+| recording | before | after |
+|---|---|---|
+| rec_1797694824 | 8 × 9 × 3 (35), 6 × 8 × 5 (19), 4 × 13 × 5 (6), 6 × 5 × 2 (5), 3 × 2 × 4 (5), 9 × 6 × 3 (5), 4 × 3 × 3 (5) | 16 × 18 × 12 (38), 3 × 6 × 5 (12), 5 × 6 × 2 (10), 5 × 6 × 3 (8), 8 × 5 × 3 (8), 3 × 2 × 4 (6), 5 × 5 × 2 (5), 4 × 5 × 3 (5) |
+| rec_1797681090 | 4 × 7 × 6 (20), 6 × 4 × 4 (17), 5 × 5 × 5 (17), 6 × 7 × 3 (9), 10 × 6 × 5 (8), 8 × 8 × 2 (6), 4 × 12 × 14 (5) | 6 × 11 × 10 (23), 6 × 4 × 4 (19), 4 × 6 × 4 (17), 9 × 10 × 4 (12), 13 × 7 × 8 (12), 6 × 7 × 3 (10), 13 × 12 × 9 (8), 10 × 6 × 5 (8), 4 × 12 × 14 (5), 8 × 12 × 11 (5) |
+| rec_1797676668 | 7 × 6 × 5 (22), 7 × 7 × 5 (17), 4 × 5 × 1 (6), 8 × 3 × 2 (5), 7 × 13 × 2 (5) | 7 × 6 × 5 (24), 7 × 7 × 5 (17), 11 × 13 × 4 (11), 9 × 6 × 4 (9), 9 × 8 × 3 (9), 13 × 6 × 5 (6) |
+| rec_1797748402 | 18 × 10 × 2 (29), 8 × 7 × 3 (18), 5 × 5 × 1 (17), 9 × 11 × 3 (15), 3 × 3 × 3 (14), 8 × 10 × 4 (9), 11 × 4 × 6 (7), 8 × 13 × 6 (6), 2 × 7 × 2 (6), 12 × 5 × 4 (6), 4 × 5 × 2 (5) | 26 × 10 × 2 (56), 8 × 7 × 3 (19), 5 × 5 × 1 (17), 3 × 3 × 3 (13), 18 × 18 × 11 (11), 5 × 12 × 2 (9), 16 × 5 × 6 (9) |
+
+Fewer short-lived ids appear on all four recordings. On rec_1797748402 the memory ends with 7 objects instead of 11: two larger objects (26 × 10 × 2 cm with 56 observations, 18 × 18 × 11 cm) hold pieces that were separate objects before; that recording's switch rate per object rises because the live count fell.
+
+Feature choice (same replays, ObjectSAM masks before the FastSAM switch): backbone patch tokens and the `dino_v3_7b` adaptor projection gave the same id churn (3.9 vs 3.8 a minute over the four recordings) and DINOv3 ViT-S+ 4.1; the backbone is the default because its propagation is 3× cheaper (5.3 vs 17.0 ms).
+
+Time in the live pipeline (one `ondevice`, FastSAM-x on the same GPU): backbone 41–58 ms a frame, propagation 6–12 ms.

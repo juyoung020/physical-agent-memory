@@ -10,7 +10,8 @@
 //   패치 머리(feat) = [attn 판: timm Block 2 개(층 비율 · qkv bias 없음 · LN eps 1e-5)] → MLP2, 요약 머리(head) = 그 선생 cls 토큰 → MLP2.
 //   MLP2 = fc1 → (LN → GELU → Linear, 잔차) × n → LN → GELU → Linear. 한 번 돌리면 모든 선생의 패치 · 요약 출력이 나온다(raw fp32).
 //   번호 잇기 특징은 등뼈 또는 고른 선생 패치 출력(길이 1)
-// 사진은 크기 그대로(640 × 480 → 패치 40 × 30). 활성값 fp16, 잔차 · LN 통계 · softmax 는 fp32.
+// 사진은 크기 그대로(640 × 480 → 패치 40 × 30) 또는 처리 크기를 따로 주면 그 크기로 바꿈(SAM3 공식 처리기의 torchvision v2.Resize(u8,
+// antialias)와 비트까지 같게: 가로 → 세로 두 번, 무게는 14 비트 정수, 사이 결과도 u8 로 반올림; 1152 × 1152 → 72 × 72). 활성값 fp16, 잔차 · LN 통계 · softmax 는 fp32.
 #include <cmath>
 #include <cstring>
 #include <algorithm>
@@ -44,6 +45,31 @@ __device__ __forceinline__ float block_sum(float v, float* sh) {
 }
 
 // 사진(u8 HWC) → (x / 255 − mean) / std → 패치 행 [NP][768]: 열 = 채널 · 256 + ky · 16 + kx
+// u8 사진 크기 바꾸기 한 축(torchvision u8 antialias 양선형): 출력 칸 o 마다 시작 칸 x0[o] · 탭 n[o] · 정수 무게 wt[o · K + k](prec 비트),
+// (합 + 2^(prec−1)) >> prec 를 0–255 로. 가로: src [h][sw][3] → dst [h][dw][3](w = dw, s = sw), 세로: src [sh][w][3] → dst [dh][w][3]
+__global__ void k_rs_h(const uint8_t* src, int sw, uint8_t* dst, int dw, int h, const int* x0, const int* n, const int* wt, int K, int prec) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= int64_t(dw) * h * 3) return;
+    const int c = int(i % 3);
+    const int64_t px = i / 3;
+    const int ox = int(px % dw), y = int(px / dw);
+    int64_t acc = int64_t(1) << (prec - 1);
+    for (int k = 0; k < n[ox]; ++k) acc += int64_t(wt[ox * K + k]) * src[(int64_t(y) * sw + x0[ox] + k) * 3 + c];
+    acc >>= prec;
+    dst[i] = uint8_t(acc < 0 ? 0 : acc > 255 ? 255 : acc);
+}
+__global__ void k_rs_v(const uint8_t* src, int w, uint8_t* dst, int dh, const int* y0, const int* n, const int* wt, int K, int prec) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= int64_t(w) * dh * 3) return;
+    const int c = int(i % 3);
+    const int64_t px = i / 3;
+    const int x = int(px % w), oy = int(px / w);
+    int64_t acc = int64_t(1) << (prec - 1);
+    for (int k = 0; k < n[oy]; ++k) acc += int64_t(wt[oy * K + k]) * src[(int64_t(y0[oy] + k) * w + x) * 3 + c];
+    acc >>= prec;
+    dst[i] = uint8_t(acc < 0 ? 0 : acc > 255 ? 255 : acc);
+}
+
 __global__ void k_patches(const uint8_t* rgb, int w, int pw, int np, const float* mean, const float* stdv, half* y) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= int64_t(np) * PK) return;
@@ -142,6 +168,38 @@ struct Ada {
     float *h_fo = nullptr, *h_so = nullptr;  // 호스트(고정)
 };
 
+// torchvision u8 antialias 양선형 한 축의 표(ATen _compute_indices_weights_aa + u8 정수 무게): 출력마다 시작 · 탭 수, 무게 [d][K], 정밀 비트
+struct RsTab {
+    std::vector<int> x0, n, wt;
+    int K = 0, prec = 0;
+};
+RsTab rs_tab(int s, int d) {
+    RsTab t;
+    const double sc = double(s) / d, sup = sc >= 1.0 ? sc : 1.0, inv = sc >= 1.0 ? 1.0 / sc : 1.0;
+    std::vector<std::vector<double>> ws(d);
+    t.x0.resize(d), t.n.resize(d);
+    double mx = 0;
+    for (int i = 0; i < d; ++i) {
+        const double c = sc * (i + 0.5);
+        const int a = std::max(int(c - sup + 0.5), 0), b = std::min(int(c + sup + 0.5), s);
+        double tot = 0;
+        for (int j = a; j < b; ++j) {
+            const double w = std::max(0.0, 1.0 - std::fabs((j - c + 0.5) * inv));
+            ws[i].push_back(w), tot += w;
+        }
+        for (double& w : ws[i]) w = tot != 0 ? w / tot : w, mx = std::max(mx, w);
+        t.x0[i] = a, t.n[i] = b - a, t.K = std::max(t.K, b - a);
+    }
+    while (t.prec < 22 && int(0.5 + mx * double(1 << (t.prec + 1))) < (1 << 15)) ++t.prec;
+    t.wt.assign(size_t(d) * t.K, 0);
+    for (int i = 0; i < d; ++i)
+        for (size_t k = 0; k < ws[i].size(); ++k) {
+            const double v = ws[i][k] * double(1 << t.prec);
+            t.wt[size_t(i) * t.K + k] = int(v >= 0 ? v + 0.5 : v - 0.5);
+        }
+    return t;
+}
+
 // torch F.interpolate(양선형, align_corners = False, 줄일 때 antialias 없음) 한 축의 (아래, 위, 무게)
 void lin_tab(int in, int out, std::vector<int>& i0, std::vector<int>& i1, std::vector<float>& t) {
     const double sc = double(in) / out;
@@ -159,6 +217,11 @@ void lin_tab(int in, int out, std::vector<int>& i0, std::vector<int>& i1, std::v
 
 struct PamRadio {
     int w, h, pw, ph, np, T;
+    int nw, nh;               // 처리 크기(사진 크기와 다르면 k_rs_h · k_rs_v)
+    uint8_t* rgbn = nullptr;  // 처리 크기 사진
+    uint8_t* rgbm = nullptr;  // 가로만 바꾼 사이 사진 [h][nw][3]
+    RsTab th, tv;             // 가로 · 세로 표
+    int *hx0 = nullptr, *hn = nullptr, *hwt = nullptr, *vy0 = nullptr, *vn = nullptr, *vwt = nullptr;
     cudaStream_t st;
     std::map<std::string, HostT> host;
     std::vector<void*> allocs;
@@ -300,6 +363,18 @@ struct PamRadio {
 
     void buffers() {
         rgb = dev<uint8_t>(size_t(w) * h * 3);
+        rgbn = (nw == w && nh == h) ? rgb : dev<uint8_t>(size_t(nw) * nh * 3);
+        auto upi = [&](const std::vector<int>& v) {
+            int* p = dev<int>(v.size());
+            cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice);
+            return p;
+        };
+        if (nw != w) {
+            th = rs_tab(w, nw);
+            hx0 = upi(th.x0), hn = upi(th.n), hwt = upi(th.wt);
+            rgbm = dev<uint8_t>(size_t(nw) * h * 3);
+        }
+        if (nh != h) tv = rs_tab(h, nh), vy0 = upi(tv.x0), vn = upi(tv.n), vwt = upi(tv.wt);
         prow = dev<half>(size_t(np) * PK);
         x = dev<float>(size_t(T) * C);
         ln = dev<half>(size_t(T) * C);
@@ -376,7 +451,17 @@ struct PamRadio {
     float* ones = nullptr;  // 잔차 더하기(gamma = 1)
 
     void forward() {
-        k_patches<<<nb(int64_t(np) * PK), kT, 0, st>>>(rgb, w, pw, np, mean, stdv, prow);
+        if (rgbn != rgb) {
+            // 가로 → 세로(torchvision 차례). 한 축만 바뀌면 그 축만
+            const uint8_t* a = rgb;
+            if (nw != w) {
+                uint8_t* out = nh != h ? rgbm : rgbn;
+                k_rs_h<<<nb(int64_t(nw) * h * 3), kT, 0, st>>>(rgb, w, out, nw, h, hx0, hn, hwt, th.K, th.prec);
+                a = out;
+            }
+            if (nh != h) k_rs_v<<<nb(int64_t(nw) * nh * 3), kT, 0, st>>>(a, nw, rgbn, nh, vy0, vn, vwt, tv.K, tv.prec);
+        }
+        k_patches<<<nb(int64_t(np) * PK), kT, 0, st>>>(rgbn, nw, pw, np, mean, stdv, prow);
         Epi e;
         e.yf = x + int64_t(PRE) * C, e.ldy = C;
         gemm(prow, PK, emb_w, PK, np, C, PK, e, st);
@@ -410,16 +495,19 @@ struct PamRadio {
 
 extern "C" {
 
-PamRadio* pam_radio_create(int w, int h) {
-    if (w < PS || h < PS) return nullptr;
+// 사진 w × h 를 처리 크기 nw × nh 로(같으면 그대로) 돌린다
+PamRadio* pam_radio_create2(int w, int h, int nw, int nh) {
+    if (nw < PS || nh < PS || w < 1 || h < 1) return nullptr;
     PamRadio* m = new PamRadio();
-    m->w = w, m->h = h, m->pw = w / PS, m->ph = h / PS, m->np = m->pw * m->ph, m->T = PRE + m->np;
+    m->w = w, m->h = h, m->nw = nw, m->nh = nh, m->pw = nw / PS, m->ph = nh / PS, m->np = m->pw * m->ph, m->T = PRE + m->np;
     if (cudaStreamCreateWithFlags(&m->st, cudaStreamNonBlocking) != cudaSuccess) {
         delete m;
         return nullptr;
     }
     return m;
 }
+
+PamRadio* pam_radio_create(int w, int h) { return pam_radio_create2(w, h, w, h); }
 
 void pam_radio_weight(PamRadio* m, const char* name, int nd, const int64_t* dims, const float* data) {
     HostT t;
