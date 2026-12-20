@@ -87,6 +87,55 @@ pp_world* pp_world_copy(const pp_world* src, char* err, int errlen) {
   return make_world(m, err, errlen);
 }
 
+// 모델 값을 곱해 바꾼 세계 (섭동 세계): 모델 복사 → 칸마다 × k → 질량 · 관성에 딸린 상수(subtreemass · invweight0 · acc0 ·
+// meaninertia)를 mj_setConst 로 다시 → 초기 상태. XML 을 다시 읽지 않는다
+pp_world* pp_world_copy_scaled(const pp_world* src, int n, const int* field, const int* id, const double* k, char* err,
+                               int errlen) {
+  if (!src || (n > 0 && (!field || !id || !k))) { put_err(err, errlen, "인자가 NULL"); return nullptr; }
+  mjModel* m = mj_copyModel(nullptr, src->m);
+  if (!m) { put_err(err, errlen, "모델 복사 실패"); return nullptr; }
+  for (int i = 0; i < n; i++) {
+    const int f = field[i], j = id[i];
+    const double s = k[i];
+    const int count[] = {m->nbody, m->ngeom, m->nu, m->nv, m->nu};
+    if (f < 0 || f > 4 || j < 0 || j >= count[f] || !(s > 0)) {
+      mj_deleteModel(m);
+      put_err(err, errlen, "섭동 칸이 틀림 (field " + std::to_string(f) + ", id " + std::to_string(j) + ")");
+      return nullptr;
+    }
+    switch (f) {
+      case 0:  // 몸체 질량 · 관성 (모양이 같으면 함께 k 배)
+        m->body_mass[j] *= s;
+        for (int a = 0; a < 3; a++) m->body_inertia[3 * j + a] *= s;
+        break;
+      case 1:  // 미끄럼 마찰 (접촉 마찰 = 두 geom 가운데 큰 값)
+        m->geom_friction[3 * j] *= s;
+        break;
+      case 2:  // 위치 구동기 kp: gain kp, bias -kp
+        if (m->actuator_biastype[j] != mjBIAS_AFFINE) {
+          mj_deleteModel(m);
+          put_err(err, errlen, "kp 는 위치 구동기(bias affine)만");
+          return nullptr;
+        }
+        m->actuator_gainprm[mjNGAIN * j] *= s;
+        m->actuator_biasprm[mjNBIAS * j + 1] *= s;
+        break;
+      case 3:  // 자유도 정지 마찰
+        m->dof_frictionloss[j] *= s;
+        break;
+      case 4:  // 구동기 힘 한계
+        m->actuator_forcerange[2 * j] *= s;
+        m->actuator_forcerange[2 * j + 1] *= s;
+        break;
+    }
+  }
+  mjData* d = mj_makeData(m);
+  if (!d) { mj_deleteModel(m); put_err(err, errlen, "mjData 만들기 실패"); return nullptr; }
+  mj_setConst(m, d);
+  mj_deleteData(d);
+  return make_world(m, err, errlen);
+}
+
 void pp_world_destroy(pp_world* w) { delete w; }
 
 int pp_world_size(const pp_world* w, int which) {

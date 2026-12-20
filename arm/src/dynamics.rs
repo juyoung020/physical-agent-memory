@@ -223,6 +223,12 @@ pub struct ServoSim {
     /// 토크 켬, 관절마다 토크 상한 몫(0–1)
     on: bool,
     frac: [f64; 6],
+    /// 물리 모델에 써 넣은 kp 에 대한 이 서보 kp 의 배(위치 구동기 ctrl 의 오차에 곱한다; 섭동 세계만 1 아님)
+    gain: [f64; 6],
+    /// 관절 영점 어긋남(rad): 서보는 명령 + 이것을 향한다(실물 관절 = 명령 + 이것; 섭동 세계만 0 아님)
+    off: [f64; 6],
+    /// 정지 마찰이 물리 모델 값과 달라 단계마다 넣어야 하나
+    set_fl: bool,
 }
 
 impl ServoSim {
@@ -230,7 +236,17 @@ impl ServoSim {
     pub fn new(d: &Dyn, g0: &[f64; 6]) -> ServoSim {
         let mut sent = VecDeque::new();
         sent.push_back((f64::NEG_INFINITY, *g0));
-        ServoSim { d: *d, ideal: d.ideal(), sent, lash: [0.0; 6], t: 0.0, on: true, frac: [1.0; 6] }
+        ServoSim { d: *d, ideal: d.ideal(), sent, lash: [0.0; 6], t: 0.0, on: true, frac: [1.0; 6], gain: [1.0; 6], off: [0.0; 6], set_fl: false }
+    }
+
+    /// 물리 모델(구동기 kp · 관절 정지 마찰)에 써 넣은 값이 compiled 이고 이 서보의 값(new 의 d)은 그와 다른 세계: 관절 영점 off 와 함께.
+    /// 섭동 세계가 모델을 다시 짓지 않고 서보 값만 바꾸는 길(kp 는 ctrl 의 오차 배로, 정지 마찰은 단계마다 dof_frictionloss 로)
+    pub fn on_model(mut self, compiled: &Dyn, off: [f64; 6]) -> ServoSim {
+        self.gain = std::array::from_fn(|k| self.d.j[k].kp / compiled.j[k].kp);
+        self.set_fl = (0..6).any(|k| self.d.j[k].frictionloss != compiled.j[k].frictionloss);
+        self.off = off;
+        self.ideal = self.ideal && self.gain == [1.0; 6] && off == [0.0; 6] && !self.set_fl;
+        self
     }
 
     /// 토크 켬 · 끔과 관절마다 토크 상한 몫(서보 레지스터의 토크 켬 · 토크 상한)
@@ -255,10 +271,10 @@ impl ServoSim {
         self.sent.push_back((self.t, *g));
     }
 
-    /// 관절 k 에 지금 닿아 있는 목표
+    /// 관절 k 에 지금 닿아 있는 목표(관절 자리, 영점 어긋남 포함)
     fn goal(&self, k: usize) -> f64 {
         let due = self.t - self.d.j[k].latency_s;
-        self.sent.iter().rev().find(|s| s.0 <= due + 1e-12).map_or(self.sent[0].1[k], |s| s.1[k])
+        self.sent.iter().rev().find(|s| s.0 <= due + 1e-12).map_or(self.sent[0].1[k], |s| s.1[k]) + self.off[k]
     }
 
     /// 관절 k 의 서보 법칙 한 단계(모듈 설명): (위치 구동기 ctrl, 서보 토크 = 구동기와 같은 식 kp·(ctrl − q) − kv·q̇ 를 힘 한계로 자른 것)
@@ -274,8 +290,10 @@ impl ServoSim {
             self.lash[k] += gap.clamp(-V_NOLOAD * STEP_S, V_NOLOAD * STEP_S);
             cross
         };
-        let ctrl = if crossing { q + j.kv * qd / j.kp } else { q + e };
-        (ctrl, (j.kp * (ctrl - q) - j.kv * qd).clamp(-self.d.limit[k], self.d.limit[k]))
+        // 물리 구동기 kp = j.kp / gain: 오차를 gain 배로 넣어 이 서보 kp 의 힘을 낸다
+        let kp_model = j.kp / self.gain[k];
+        let ctrl = if crossing { q + j.kv * qd / kp_model } else { q + self.gain[k] * e };
+        (ctrl, (kp_model * (ctrl - q) - j.kv * qd).clamp(-self.d.limit[k], self.d.limit[k]))
     }
 
     /// 물리 n 단계: 단계마다 서보 법칙으로 ctrl 을 넣는다. 반환: 늘어난 경고 수
@@ -295,7 +313,7 @@ impl ServoSim {
                 let (q, qd, j) = (qp[idx.q[k]], qv[idx.v[k]], self.d.j[k]);
                 let (ctrl, tau) = self.law(k, q, qd);
                 c[idx.u[k]] = ctrl;
-                if j.friction_load != 0.0 {
+                if j.friction_load != 0.0 || self.set_fl {
                     w.set_frictionloss(idx.v[k], j.frictionloss + j.friction_load * tau.abs());
                 }
             }

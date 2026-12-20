@@ -29,8 +29,9 @@ const HELD_MARGIN: f64 = 30.0;
 /// 다시 보기 자리(look): 이보다 멀면(m) 그 자리로 다시 계획, 방향은 이보다 크게(rad) 다르면
 const PRE_TOL: f64 = 0.002;
 const PRE_YAW_TOL: f64 = 0.0873;
-/// 닫기 전 확인: 이 안이면(m) 닫음, 이 밖이면 그만둠, 그 사이면 올라가 다시 계획
-const GRASP_TOL: f64 = 0.003;
+/// 닫기 전 확인: 이 안이면(m) 닫음, 이 밖이면 그만둠, 그 사이면 올라가 다시 계획.
+/// 닫는 문턱은 계획의 섭동 관문이 relook 으로 견딘 자리 오차(phys::Exec::Relook)와 같다
+const GRASP_TOL: f64 = crate::phys::Exec::Relook.residual().0;
 const ABORT_TOL: f64 = 0.020;
 /// 다시 계획 횟수 상한(look · 닫기 전 확인 합쳐)
 const REPLANS: usize = 3;
@@ -165,7 +166,7 @@ pub fn plan(dir: &Path, robot_xml: &Path, robot: &Robot, t: &Target, start: &[f6
     let q0 = model_q(robot, start);
     let text = format!("q {}\n{}\n", q0.map(|x| format!("{x:.6}")).join(" "), t.shape.scene_line(t.c, t.yaw, [30, 120, 220], &t.name));
     std::fs::write(&scene, text).map_err(|e| e.to_string())?;
-    let j = crate::act::plan_pick(&crate::act::PickOpt { mem: &scene, id: 0, floor_z: kin::DESK_Z, robot: robot_xml, scene: None, shots: None, record: 0, at: 0.0 })?;
+    let j = crate::act::plan_pick(&crate::act::PickOpt { mem: &scene, id: 0, floor_z: kin::DESK_Z, robot: robot_xml, scene: None, shots: None, record: 0, at: 0.0, exec: crate::phys::Exec::Relook })?;
     if j["status"] != "ok" || j["physics"]["ok"] != true {
         return Err(format!("계획 실패: {} (물리 {})", j["status"], j["physics"]["ok"]));
     }

@@ -19,6 +19,10 @@ pp_world* pp_world_load(const char* xml_path, char* err, int errlen);
 pp_world* pp_world_load_string(const char* xml, const char* dir, char* err, int errlen);
 /* 같은 모델의 세계를 하나 더 (XML 을 다시 읽지 않고 모델 복사, 초기 상태). 여러 세계를 스레드마다 돌릴 때 */
 pp_world* pp_world_copy(const pp_world* src, char* err, int errlen);
+/* 모델 값을 바꾼 세계 (섭동 세계, XML 을 다시 읽지 않음, 초기 상태): n 개 칸마다 field[i] 의 id[i] 번 값에 k[i](> 0)를 곱하고
+ * 질량에 딸린 상수를 다시 계산한다(mj_setConst). field: 0 = 몸체 질량(관성 함께), 1 = geom 미끄럼 마찰, 2 = 위치 구동기 kp(gain · bias 함께),
+ * 3 = 자유도 정지 마찰(frictionloss), 4 = 구동기 힘 한계(forcerange). 칸이 틀리면 NULL, err 에 이유 */
+pp_world* pp_world_copy_scaled(const pp_world* src, int n, const int* field, const int* id, const double* k, char* err, int errlen);
 void pp_world_destroy(pp_world* w);
 
 /* 크기: 0 = nq, 1 = nv, 2 = nu, 3 = nbody, 4 = ngeom, 5 = njnt */
