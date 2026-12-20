@@ -388,6 +388,9 @@ pub const VOL_COS: f32 = 0.6;
 pub const NEST_OVL: f32 = 0.8;
 /// 한 장면의 두 마스크가 겹쳤다고 치는 몫(작은 쪽 화소 가운데 큰 쪽과 겹친 몫)
 pub const MASK_NEST: f32 = 0.5;
+/// 반쯤 겹친 부분: 작은 쪽 굳은 칸 가운데 큰 쪽 칸과 같은 몫 · 생김새 코사인(함께 보였어도 합침)
+pub const SHARE_OVL: f32 = 0.45;
+pub const SHARE_COS: f32 = 0.85;
 pub const NEST_COS: f32 = 0.8;
 /// 병합하려면 두 물체 모두 이만큼 이상 본 것
 pub const MERGE_OBS: u32 = 3;
@@ -2153,9 +2156,10 @@ fn same_thing(a: &Obj, b: &Obj, _inter: usize, _sup: f64) -> bool {
     let cos = look_cos(a, b);
     // 안에 든 조각: 작은 쪽 굳은 칸 거의 다(NEST_OVL)가 큰 쪽 칸이고 생김새가 아주 닮음(NEST_COS) — 분할이 한 장면에 물체 전체와 그 일부(손잡이 ·
     // 안쪽 · 뚜껑)를 함께 내 '함께 보인 짝'이 되어도 한 물체. 함께 보인 다른 물체는 생김새가 이만큼 닮지 않는다(mix2: 같은 물체 0.85–0.94, 다른 물체 ≤ 0.78)
+    // 반쯤 겹친 부분(SHARE_OVL · SHARE_COS): 점 격자 분할이 물체를 서로 안 겹치는 부분 마스크로 나눠(장난감 차 몸통 · 바퀴) 한 장면에 따로 내도 3D 칸은 반쯤 겹친다.
+    // 나란히 놓인 같은 머그는 칸을 거의 나누지 않는다(clutter: 겹침 0.06)
     if let Some(c) = cos
-        && ovl >= NEST_OVL
-        && c >= NEST_COS
+        && ((ovl >= NEST_OVL && c >= NEST_COS) || (ovl >= SHARE_OVL && c >= SHARE_COS && within(&union_ext(a, b), PIECE_MAX)))
         && a.n_obs.min(b.n_obs) >= MERGE_OBS
     {
         common::info!("merge(nest): #{}({} 회) + #{}({} 회) 표면 겹침 {ovl:.2} 생김새 {c:.2}", a.id, a.n_obs, b.id, b.n_obs);
@@ -2931,6 +2935,26 @@ mod tests {
         let (oa, ob) = (&m.objs[m.at[&a] as usize], &m.objs[m.at[&b] as usize]);
         assert_eq!(together_n(oa, ob), 0);
         assert_eq!(m.merge_pass_with(&|_| Some(at_cos(1.0))), 1);
+    }
+
+    #[test]
+    fn half_shared_part_seen_apart_merges_when_it_looks_the_same() {
+        // 분할이 한 물체를 서로 안 겹치는 부분 마스크로 나눠 따로 냄: 3D 칸 반을 나누고 아주 닮으면(0.9) 한 물체, 덜 닮으면(0.8) 둘
+        for (c, want) in [(0.9, 1), (0.8, 0)] {
+            let mut m = Memory::new(0.012, 0.04);
+            let a = block(&mut m, "object", 0, 6);
+            (m.objs[0].state, m.objs[0].last_seen) = ("gone", -1.0);
+            let b = block(&mut m, "object", 4, 4);
+            m.objs[0].state = "seen";
+            for o in m.objs.iter_mut() {
+                o.n_obs = 3;
+                o.segs = vec![1, 2, 3];
+                o.support.values_mut().for_each(|v| *v = 3);
+                o.changed();
+            }
+            assert_ne!(a, b);
+            assert_eq!(m.merge_pass_with(&|id| Some(if id == a { at_cos(1.0) } else { at_cos(c) })), want, "cos {c}");
+        }
     }
 
     #[test]
