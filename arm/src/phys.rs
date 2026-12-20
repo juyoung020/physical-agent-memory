@@ -413,12 +413,35 @@ fn scaled_robot(robot_xml: &Path, k: f64) -> Result<(String, f64), String> {
     Ok((mujoco_body(&x)?, ((mu * k).min(1.0) * 1e6).round() / 1e6))
 }
 
-/// 로봇 MJCF 글에서 서보 class(sts3215) 위치 이득 kp(N·m/rad)
-pub fn servo_kp(t: &str) -> f64 {
-    t.find("<default class=\"sts3215\"")
-        .and_then(|i| t[i..].split('<').skip(1).take(6).find(|e| e.starts_with("position ")).and_then(|e| e.split(" kp=\"").nth(1).or(e.split("position kp=\"").nth(1))))
-        .and_then(|s| s.split('"').next()?.parse().ok())
-        .unwrap_or(998.22)
+/// 로봇 MJCF 글에서 관절마다 서보 위치 이득 kp(N·m/rad): 구동기의 kp, 없으면 서보 class(sts3215) 의 kp
+pub fn servo_kp(t: &str) -> [f64; 6] {
+    let num = |el: &str, key: &str| el.split(&format!(" {key}=\"")).nth(1).and_then(|s| s.split('"').next()?.parse::<f64>().ok());
+    let class = t
+        .find("<default class=\"sts3215\"")
+        .and_then(|i| t[i..].split('<').skip(1).take(6).find(|e| e.starts_with("position ")).and_then(|e| num(&format!(" {}", &e[9..]), "kp")))
+        .unwrap_or(998.22);
+    let mut out = [class; 6];
+    for el in t.split('<').filter(|e| e.starts_with("position class=")) {
+        let name = el.split(" name=\"").nth(1).and_then(|s| s.split('"').next());
+        if let (Some(i), Some(k)) = (name.and_then(|n| kin::JOINTS.iter().position(|j| *j == n)), num(el, "kp")) {
+            out[i] = k;
+        }
+    }
+    out
+}
+
+/// 로봇 MJCF 글에서 관절마다 정지 마찰 frictionloss(N·m): 관절의 값, 없으면 서보 class 의 값
+pub fn servo_friction(t: &str) -> [f64; 6] {
+    let num = |el: &str| el.split(" frictionloss=\"").nth(1).and_then(|s| s.split('"').next()?.parse::<f64>().ok());
+    let class = t.find("<default class=\"sts3215\"").and_then(|i| t[i..].split('<').skip(1).take(6).find(|e| e.starts_with("joint ")).and_then(|e| num(&format!(" {}", &e[6..])))).unwrap_or(0.0);
+    let mut out = [class; 6];
+    for el in t.split('<').filter(|e| e.starts_with("joint ")) {
+        let name = el.split(" name=\"").nth(1).and_then(|s| s.split('"').next());
+        if let (Some(i), Some(f)) = (name.and_then(|n| kin::JOINTS.iter().position(|j| *j == n)), num(el)) {
+            out[i] = f;
+        }
+    }
+    out
 }
 
 /// 로봇 MJCF 글에서 관절 구동기마다 힘 한계(N·m): 구동기의 forcerange, 없으면 그 class(기본값 position) 의 forcerange
@@ -555,11 +578,20 @@ pub fn mass_of(name: &str, extent: V3) -> f64 {
     (extent[0] * extent[1] * extent[2] * rho).clamp(0.004, 3.0)
 }
 
-/// 처짐 보상: 위치 서보(P 만)는 중력 토크 τ 를 버티느라 τ / kp 만큼 처진다. 목표 q 에 서려면 그만큼 거슬러 명령한다
-/// (실물 STS3215 도 같은 P 서보). plan pick 의 물리 실행과 내보내는 프로그램이 이 명령을 쓴다. 팔 관절 5 개만, 집게는 그대로
-pub fn sag_comp(robot: &kin::Robot, kp: f64, q: &[f64; 6]) -> [f64; 6] {
+/// 처짐 보상: 위치 서보(P 만)는 멈춘 자리에서 중력 토크 τ 와 정지 마찰 τf 를 함께 받아 (τ − s·τf) / kp 만큼 비껴 선다
+/// (s = 그 관절이 움직여 온 방향의 부호: 마찰은 움직임 반대로). 목표 q 에 서려면 그만큼 거슬러 명령한다.
+/// 실물 STS3215 도 같다(실측: 팔꿈치가 들어 올릴 때 1.93°, 내릴 때 0.14° 처짐 → 이 식이 0.01° 안으로 맞춤).
+/// prev = 앞 자세(움직임 방향). plan pick 의 물리 실행과 내보내는 프로그램이 이 명령을 쓴다. 팔 관절 5 개만, 집게는 그대로
+pub fn sag_comp(robot: &kin::Robot, kp: &[f64; 6], fric: &[f64; 6], prev: &[f64; 6], q: &[f64; 6]) -> [f64; 6] {
     let t = robot.gravity_signed(q, &[]);
-    std::array::from_fn(|k| if k < 5 { q[k] - t[k] / kp } else { q[k] })
+    std::array::from_fn(|k| {
+        if k >= 5 {
+            return q[k];
+        }
+        let d = q[k] - prev[k];
+        let s = if d.abs() < 1e-4 { 0.0 } else { d.signum() };
+        q[k] - (t[k] - s * fric[k]) / kp[k]
+    })
 }
 
 impl Model {
@@ -598,7 +630,7 @@ impl Model {
         // 장면에서 처음부터 1 mm 넘게 겹쳐 놓인 물체 쌍은 서로 닿지 않게 한다(겹침을 풀며 튕겨 나가지 않게)
         let rt = robot_text(robot_xml)?;
         let inc = mujoco_body(&rt)?;
-        let hold_step = crate::drive::HOLD_FRAC * servo_limits(&rt)[5] / servo_kp(&rt);
+        let hold_step = crate::drive::HOLD_FRAC * servo_limits(&rt)[5] / servo_kp(&rt)[5];
         let mut w = World::load_str(&scene_xml(&inc, &objs, &names, &[], 1.0), &dir)?;
         w.forward();
         let mut gobj = HashMap::new();

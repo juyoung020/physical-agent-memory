@@ -30,6 +30,8 @@ mod moved;
 mod objbench;
 mod phys;
 mod quality;
+mod real;
+mod rscam;
 mod scan;
 mod servo;
 mod shapecheck;
@@ -253,6 +255,16 @@ fn main() {
         let robot = v.iter().position(|x| x == "--robot").and_then(|i| v.get(i + 1)).map(PathBuf::from).unwrap_or_else(|| home("~/skillarm/models/so101/so101_task_robot.xml"));
         let n = export::run(Path::new(sc), Path::new(out), &robot).unwrap_or_else(|e| fail(&e));
         eprintln!("내보냄: 장면 {n} 장 → {out}");
+        return;
+    }
+    // pam-arm pick-real <x mm> <y mm> [--shape cup|box] [--d mm] [--h mm] [--go]: 시뮬 집기를 실물로(real.rs)
+    if v.first().map(String::as_str) == Some("pick-real") {
+        real::run(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|e| fail(&e));
+        return;
+    }
+    // pam-arm camera [--lib <realsense2>]: 손목 D435 카메라 서버(7756, rscam.rs)
+    if v.first().map(String::as_str) == Some("camera") {
+        rscam::run(&v).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm servo <직렬 포트> [--log <파일>]: 실물 서보 서버(7755 상태 · 7757 동작, servo.rs)

@@ -23,6 +23,11 @@ impl Grip {
         }
     }
 
+    /// 집게 마스크((w/칸)×(h/칸), 1 = 집게)와 칸 크기(화소)
+    pub fn mask(&self, robot: &kin::Robot, grip_q: f64, intr: &kin::Intr) -> (std::sync::Arc<Vec<u8>>, usize) {
+        (self.0.mask(robot, grip_q, intr), self.0.scale)
+    }
+
     /// 깊이(mm, w × h)에서 집게 화소를 0 으로. 지운 화소 수
     pub fn clear(&self, robot: &kin::Robot, q: &[f64; 6], intr: &kin::Intr, depth: &mut [u16]) -> usize {
         let m = self.0.mask(robot, q[5], intr);

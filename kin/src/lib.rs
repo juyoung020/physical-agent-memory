@@ -113,15 +113,23 @@ pub fn xyaxes_mat(a: [f64; 6]) -> M3 {
 }
 
 // ------------------------------------------------------------------ 관절값 변환
-/// 서보 틱 → 관절각(rad). 팔 관절 5 개: (t − 2047)·2π/4096, 집게: [1333, 2768] → [−0.17453, 1.74533] rad(선형)
+/// 집게 서보는 턱에 1:1 로 붙어 다른 관절처럼 4096 틱 = 한 바퀴. GRIP_TICK0 틱이 GRIP_RAD0 rad
+/// (손목 카메라 사진의 턱 윤곽에 맞춘 값, 2026-12-20: 1333 틱 = −10.94°, 빈손으로 끝까지 닫으면 1354 틱 = −9.1°)
+pub const GRIP_TICK0: f64 = 1333.0;
+pub const GRIP_RAD0: f64 = -0.19094;
+/// 서보 틱 → 관절각(rad). 팔 관절 5 개: (t − 2047)·2π/4096, 집게: GRIP_RAD0 + (t − GRIP_TICK0)·2π/4096
 pub fn ticks_to_rad(t: &[f64]) -> [f64; 6] {
     let k = 2.0 * std::f64::consts::PI / 4096.0;
     let mut q = [0.0; 6];
     for i in 0..5 {
         q[i] = (t[i] - 2047.0) * k;
     }
-    q[5] = -0.17453 + 1.91986 * grip_norm_from_ticks(t[5]);
+    q[5] = GRIP_RAD0 + (t[5] - GRIP_TICK0) * k;
     q
+}
+/// 집게 각(rad) → 서보 틱
+pub fn grip_rad_to_ticks(q: f64) -> f64 {
+    GRIP_TICK0 + (q - GRIP_RAD0) * 4096.0 / (2.0 * std::f64::consts::PI)
 }
 pub fn rad_to_ticks(q: &[f64; 5]) -> [i32; 5] {
     let k = 4096.0 / (2.0 * std::f64::consts::PI);
@@ -139,7 +147,8 @@ pub fn grip_norm_from_ticks(t: f64) -> f64 {
 pub fn rec_to_rad(s: &[f64]) -> [f64; 6] {
     let mut q = [0.0; 6];
     q[..5].copy_from_slice(&s[..5]);
-    q[5] = -0.17453 + 1.91986 * s.get(5).copied().unwrap_or(0.66);
+    // 기록의 집게 0..1 = (틱 − 1333) / 1435
+    q[5] = GRIP_RAD0 + s.get(5).copied().unwrap_or(0.66) * 1435.0 * 2.0 * std::f64::consts::PI / 4096.0;
     q
 }
 
@@ -1068,7 +1077,7 @@ impl Robot {
                 let e = rpy(&b.rot);
                 let (name, ty, axis, lim) = match b.joint {
                     Some((k, ax, _)) => {
-                        let l = if k < 5 { self.limits[k] } else { (-0.17453, 1.74533) };
+                        let l = if k < 5 { self.limits[k] } else { (GRIP_RAD0, 2.0) };
                         (JOINTS[k].to_string(), "revolute", ax, format!("[{},{}]", l.0, l.1))
                     }
                     None => (format!("{}_fixed", b.name), "fixed", [0.0, 0.0, 1.0], "null".into()),

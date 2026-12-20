@@ -1,0 +1,279 @@
+//! `pam-arm camera [--lib <realsense2 라이브러리>]`: 손목 D435 카메라 서버(127.0.0.1:7756). librealsense 2 의 C API 를 실행 때 불러 쓴다.
+//!
+//! 컬러 · 깊이 640 × 480 초당 15 장(USB 2 에서도 되는 설정), 깊이는 librealsense 의 align 으로 컬러 화소에 맞춘다.
+//! 요청 한 줄(`frame`)마다 요청 뒤에 찍힌 다음 장을 보낸다: 머리 한 줄 `{"bytes": JPEG 길이, "depth_bytes": 640·480·2, "pos_at_frame": [틱 6]}`
+//! + JPEG(품질 90) + 깊이(u16 mm, 0 = 모름). `pos_at_frame` 은 서보 서버(7755)에 사진 찍은 시각을 물어 받은 관절 틱이다. 한 장 보내고 연결을 닫는다.
+use serde_json::{Value, json};
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+const W: usize = 640;
+const H: usize = 480;
+const FPS: c_int = 15;
+const STREAM_DEPTH: c_int = 1;
+const STREAM_COLOR: c_int = 2;
+const FORMAT_Z16: c_int = 1;
+const FORMAT_RGB8: c_int = 5;
+/// librealsense 2.59 (RS2_API_VERSION)
+const API_VERSION: c_int = 2 * 10000 + 59 * 100 + 2;
+
+type Err = *mut c_void;
+type P = *mut c_void;
+
+/// 실행 때 읽은 librealsense 함수들
+struct Rs {
+    create_context: unsafe extern "C" fn(c_int, *mut Err) -> P,
+    create_pipeline: unsafe extern "C" fn(P, *mut Err) -> P,
+    create_config: unsafe extern "C" fn(*mut Err) -> P,
+    config_enable_stream: unsafe extern "C" fn(P, c_int, c_int, c_int, c_int, c_int, c_int, *mut Err),
+    pipeline_start_with_config: unsafe extern "C" fn(P, P, *mut Err) -> P,
+    pipeline_wait_for_frames: unsafe extern "C" fn(P, c_uint, *mut Err) -> P,
+    create_align: unsafe extern "C" fn(c_int, *mut Err) -> P,
+    create_frame_queue: unsafe extern "C" fn(c_int, *mut Err) -> P,
+    start_processing_queue: unsafe extern "C" fn(P, P, *mut Err),
+    process_frame: unsafe extern "C" fn(P, P, *mut Err),
+    wait_for_frame: unsafe extern "C" fn(P, c_uint, *mut Err) -> P,
+    embedded_frames_count: unsafe extern "C" fn(P, *mut Err) -> c_int,
+    extract_frame: unsafe extern "C" fn(P, c_int, *mut Err) -> P,
+    get_frame_stream_profile: unsafe extern "C" fn(P, *mut Err) -> P,
+    get_stream_profile_data: unsafe extern "C" fn(P, *mut c_int, *mut c_int, *mut c_int, *mut c_int, *mut c_int, *mut Err),
+    get_frame_data: unsafe extern "C" fn(P, *mut Err) -> *const c_void,
+    get_frame_width: unsafe extern "C" fn(P, *mut Err) -> c_int,
+    get_frame_height: unsafe extern "C" fn(P, *mut Err) -> c_int,
+    get_frame_stride_in_bytes: unsafe extern "C" fn(P, *mut Err) -> c_int,
+    get_frame_timestamp: unsafe extern "C" fn(P, *mut Err) -> f64,
+    release_frame: unsafe extern "C" fn(P),
+    get_error_message: unsafe extern "C" fn(Err) -> *const c_char,
+    free_error: unsafe extern "C" fn(Err),
+}
+
+#[cfg(windows)]
+mod dl {
+    use std::ffi::c_void;
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(m: *mut c_void, name: *const u8) -> *mut c_void;
+    }
+    pub fn open(path: &str) -> *mut c_void {
+        let w: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        unsafe { LoadLibraryW(w.as_ptr()) }
+    }
+    pub fn sym(m: *mut c_void, name: &str) -> *mut c_void {
+        let n: Vec<u8> = name.bytes().chain(Some(0)).collect();
+        unsafe { GetProcAddress(m, n.as_ptr()) }
+    }
+}
+#[cfg(not(windows))]
+mod dl {
+    use std::ffi::{c_char, c_int, c_void};
+    unsafe extern "C" {
+        fn dlopen(name: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(m: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    pub fn open(path: &str) -> *mut c_void {
+        let n: Vec<u8> = path.bytes().chain(Some(0)).collect();
+        unsafe { dlopen(n.as_ptr() as *const c_char, 2) }
+    }
+    pub fn sym(m: *mut c_void, name: &str) -> *mut c_void {
+        let n: Vec<u8> = name.bytes().chain(Some(0)).collect();
+        unsafe { dlsym(m, n.as_ptr() as *const c_char) }
+    }
+}
+
+impl Rs {
+    fn load(path: &str) -> Result<Rs, String> {
+        let m = dl::open(path);
+        if m.is_null() {
+            return Err(format!("librealsense 를 못 읽음: {path} (빌드 방법 docs/real-arm.md)"));
+        }
+        macro_rules! f {
+            ($n:literal) => {{
+                let p = dl::sym(m, $n);
+                if p.is_null() {
+                    return Err(format!("librealsense 에 {} 없음", $n));
+                }
+                unsafe { std::mem::transmute(p) }
+            }};
+        }
+        Ok(Rs {
+            create_context: f!("rs2_create_context"),
+            create_pipeline: f!("rs2_create_pipeline"),
+            create_config: f!("rs2_create_config"),
+            config_enable_stream: f!("rs2_config_enable_stream"),
+            pipeline_start_with_config: f!("rs2_pipeline_start_with_config"),
+            pipeline_wait_for_frames: f!("rs2_pipeline_wait_for_frames"),
+            create_align: f!("rs2_create_align"),
+            create_frame_queue: f!("rs2_create_frame_queue"),
+            start_processing_queue: f!("rs2_start_processing_queue"),
+            process_frame: f!("rs2_process_frame"),
+            wait_for_frame: f!("rs2_wait_for_frame"),
+            embedded_frames_count: f!("rs2_embedded_frames_count"),
+            extract_frame: f!("rs2_extract_frame"),
+            get_frame_stream_profile: f!("rs2_get_frame_stream_profile"),
+            get_stream_profile_data: f!("rs2_get_stream_profile_data"),
+            get_frame_data: f!("rs2_get_frame_data"),
+            get_frame_width: f!("rs2_get_frame_width"),
+            get_frame_height: f!("rs2_get_frame_height"),
+            get_frame_stride_in_bytes: f!("rs2_get_frame_stride_in_bytes"),
+            get_frame_timestamp: f!("rs2_get_frame_timestamp"),
+            release_frame: f!("rs2_release_frame"),
+            get_error_message: f!("rs2_get_error_message"),
+            free_error: f!("rs2_free_error"),
+        })
+    }
+    /// 오류가 있으면 글로(그리고 풀어 줌)
+    fn check(&self, e: Err, what: &str) -> Result<(), String> {
+        if e.is_null() {
+            return Ok(());
+        }
+        let m = unsafe { CStr::from_ptr((self.get_error_message)(e)) }.to_string_lossy().into_owned();
+        unsafe { (self.free_error)(e) };
+        Err(format!("{what}: {m}"))
+    }
+}
+
+/// 마지막 사진: (찍은 시각 unix s, 받은 시각, JPEG, 깊이 mm)
+type Shot = (f64, f64, Arc<Vec<u8>>, Arc<Vec<u16>>);
+
+struct Shared {
+    last: Mutex<Option<Shot>>,
+    cv: Condvar,
+}
+
+/// 서보 서버에 시각 t 의 관절 틱을 묻는다
+fn pos_at(t: f64) -> Value {
+    let ask = || -> Option<Value> {
+        let mut s = TcpStream::connect("127.0.0.1:7755").ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+        writeln!(s, "{}", json!({"cmd": "state", "t": t})).ok()?;
+        let mut l = String::new();
+        BufReader::new(s).read_line(&mut l).ok()?;
+        let v: Value = serde_json::from_str(&l).ok()?;
+        Some(v["pos"].clone())
+    };
+    ask().unwrap_or(Value::Null)
+}
+
+fn h_frame(sh: &Shared, c: TcpStream) {
+    let mut w = match c.try_clone() {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+    let mut l = String::new();
+    if BufReader::new(c).read_line(&mut l).unwrap_or(0) == 0 {
+        return;
+    }
+    // 요청 뒤에 받은 다음 장(가장 최근 장을 바로 주면 클라이언트가 같은 장을 되풀이해 받음)
+    let t_req = crate::source::now();
+    let mut g = sh.last.lock().unwrap();
+    while g.as_ref().is_none_or(|s| s.1 <= t_req) {
+        let (ng, to) = sh.cv.wait_timeout(g, Duration::from_secs(2)).unwrap();
+        g = ng;
+        if to.timed_out() {
+            return;
+        }
+    }
+    let (t, _, jpg, depth) = g.clone().unwrap();
+    drop(g);
+    let head = json!({"bytes": jpg.len(), "depth_bytes": depth.len() * 2, "pos_at_frame": pos_at(t)});
+    let mut buf = format!("{head}\n").into_bytes();
+    buf.extend_from_slice(&jpg);
+    for d in depth.iter() {
+        buf.extend_from_slice(&d.to_le_bytes());
+    }
+    let _ = w.write_all(&buf);
+    let _ = w.shutdown(std::net::Shutdown::Both);
+}
+
+pub fn run(v: &[String]) -> Result<(), String> {
+    let default = if cfg!(windows) { "C:/tools/librealsense/build/Release/realsense2.dll" } else { "librealsense2.so" };
+    let lib = v.iter().position(|x| x == "--lib").and_then(|i| v.get(i + 1)).cloned().or_else(|| std::env::var("PAM_REALSENSE").ok()).unwrap_or_else(|| default.into());
+    let rs = Rs::load(&lib)?;
+    let mut e: Err = std::ptr::null_mut();
+    let (pipe, queue) = unsafe {
+        let ctx = (rs.create_context)(API_VERSION, &mut e);
+        rs.check(e, "rs2_create_context")?;
+        let pipe = (rs.create_pipeline)(ctx, &mut e);
+        rs.check(e, "rs2_create_pipeline")?;
+        let cfg = (rs.create_config)(&mut e);
+        rs.check(e, "rs2_create_config")?;
+        (rs.config_enable_stream)(cfg, STREAM_DEPTH, -1, W as c_int, H as c_int, FORMAT_Z16, FPS, &mut e);
+        rs.check(e, "깊이 스트림")?;
+        (rs.config_enable_stream)(cfg, STREAM_COLOR, -1, W as c_int, H as c_int, FORMAT_RGB8, FPS, &mut e);
+        rs.check(e, "컬러 스트림")?;
+        (rs.pipeline_start_with_config)(pipe, cfg, &mut e);
+        rs.check(e, "카메라 시작(D435 가 꽂혀 있나, 다른 프로그램이 쓰고 있지 않나)")?;
+        let align = (rs.create_align)(STREAM_COLOR, &mut e);
+        rs.check(e, "rs2_create_align")?;
+        let queue = (rs.create_frame_queue)(1, &mut e);
+        rs.check(e, "rs2_create_frame_queue")?;
+        (rs.start_processing_queue)(align, queue, &mut e);
+        rs.check(e, "rs2_start_processing_queue")?;
+        (pipe, (align, queue))
+    };
+    let sh = Arc::new(Shared { last: Mutex::new(None), cv: Condvar::new() });
+    let l = TcpListener::bind("127.0.0.1:7756").map_err(|e| format!("127.0.0.1:7756: {e}"))?;
+    {
+        let sh = sh.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                let sh = sh.clone();
+                std::thread::spawn(move || h_frame(&sh, c));
+            }
+        });
+    }
+    eprintln!("카메라 서버: D435 컬러 · 깊이 {W}×{H} {FPS} fps · 127.0.0.1:7756 · {lib}");
+    loop {
+        unsafe {
+            let fs = (rs.pipeline_wait_for_frames)(pipe, 5000, &mut e);
+            rs.check(e, "사진 기다리기")?;
+            (rs.process_frame)(queue.0, fs, &mut e);
+            rs.check(e, "깊이 맞추기")?;
+            let al = (rs.wait_for_frame)(queue.1, 5000, &mut e);
+            rs.check(e, "맞춘 사진")?;
+            let n = (rs.embedded_frames_count)(al, &mut e);
+            let (mut rgb, mut depth, mut t_cam) = (None, None, 0.0);
+            for i in 0..n {
+                let f = (rs.extract_frame)(al, i, &mut e);
+                if f.is_null() {
+                    continue;
+                }
+                let prof = (rs.get_frame_stream_profile)(f, &mut e);
+                let (mut st, mut fm, mut ix, mut uid, mut fps) = (0, 0, 0, 0, 0);
+                (rs.get_stream_profile_data)(prof, &mut st, &mut fm, &mut ix, &mut uid, &mut fps, &mut e);
+                let (fw, fh, stride) = ((rs.get_frame_width)(f, &mut e) as usize, (rs.get_frame_height)(f, &mut e) as usize, (rs.get_frame_stride_in_bytes)(f, &mut e) as usize);
+                let data = (rs.get_frame_data)(f, &mut e) as *const u8;
+                if fw == W && fh == H && !data.is_null() {
+                    if st == STREAM_COLOR {
+                        let mut v = Vec::with_capacity(W * H * 3);
+                        for y in 0..H {
+                            v.extend_from_slice(std::slice::from_raw_parts(data.add(y * stride), W * 3));
+                        }
+                        t_cam = (rs.get_frame_timestamp)(f, &mut e) / 1000.0;
+                        rgb = Some(v);
+                    } else if st == STREAM_DEPTH {
+                        let mut v = Vec::with_capacity(W * H);
+                        for y in 0..H {
+                            let row = std::slice::from_raw_parts(data.add(y * stride), W * 2);
+                            v.extend(row.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
+                        }
+                        depth = Some(v);
+                    }
+                }
+                (rs.release_frame)(f);
+            }
+            (rs.release_frame)(al);
+            let (Some(rgb), Some(depth)) = (rgb, depth) else { continue };
+            // 찍은 시각: 카메라 시계(전역 시각)가 PC 시계와 2 s 안이면 그것, 아니면 받은 시각 − 70 ms(USB 2 전송)
+            let now = crate::source::now();
+            let t = if (t_cam - now).abs() < 2.0 { t_cam } else { now - 0.07 };
+            let mut jpg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 90).encode(&rgb, W as u32, H as u32, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())?;
+            *sh.last.lock().unwrap() = Some((t, now, Arc::new(jpg), Arc::new(depth)));
+            sh.cv.notify_all();
+        }
+    }
+}

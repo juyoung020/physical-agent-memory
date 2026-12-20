@@ -17,7 +17,7 @@ use std::path::Path;
 const JAW_MOVING: &str = "moving_jaw_so101_v1";
 const JAW_FIXED: &str = "wrist_roll_follower_so101_v1";
 /// 집게 관절 범위(rad, MJCF)
-const GRIP_RANGE: (f64, f64) = (-0.1745, 1.7453);
+const GRIP_RANGE: (f64, f64) = (kin::GRIP_RAD0, 2.0);
 /// 다른 물체 상자를 이만큼 키워 본다(m)
 const MARGIN: f64 = 0.01;
 /// 집는 자리에서 접근 축을 거슬러 물러선 접근 자세 후보(m)
@@ -703,8 +703,11 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     });
     let (robot, rd) = (robot?, rd?);
     // 서보 처짐 보상(phys::sag_comp): 물리 실행 · 내보내는 프로그램은 목표 자세가 아니라 처짐을 거스른 명령
-    let kp = phys::servo_kp(&phys::robot_text(o.robot)?);
-    let comp = |w: &[(&'static str, [f64; 6])]| -> Vec<(&'static str, [f64; 6])> { w.iter().map(|(n, q)| (*n, if *n == "start" { *q } else { phys::sag_comp(&robot, kp, q) })).collect() };
+    let rt = phys::robot_text(o.robot)?;
+    let (kp, fric) = (phys::servo_kp(&rt), phys::servo_friction(&rt));
+    let comp = |w: &[(&'static str, [f64; 6])]| -> Vec<(&'static str, [f64; 6])> {
+        w.iter().enumerate().map(|(i, (n, q))| (*n, if *n == "start" { *q } else { phys::sag_comp(&robot, &kp, &fric, &w[i.saturating_sub(1)].1, q) })).collect()
+    };
     let g = Gripper::new(&rd, &robot).with_pads(open?);
     let open = max_open(&g);
     let (objs, src_scene) = src?;

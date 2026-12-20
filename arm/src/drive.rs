@@ -66,7 +66,7 @@ const SUB: usize = phys::STEPS_PER_S / phys::CMD_HZ;
 /// 짧은 이름(관절 순서 = kin::JOINTS)
 const SHORT: [&str; 6] = ["pan", "lift", "elbow", "wflex", "wroll", "grip"];
 /// 집게 관절 범위(rad, MJCF)
-const GRIP_RANGE: (f64, f64) = (-0.17453, 1.74533);
+const GRIP_RANGE: (f64, f64) = (kin::GRIP_RAD0, 2.0);
 /// 기본 속도 · 가속 한계(rad/s, rad/s²): STS3215 무부하 약 4.7 rad/s 의 2/3. 키 프로그램은 넘는 구간을 늘 늘리고, 날 50 Hz 열은 넘으면 받지 않는다
 const VMAX: f64 = 3.0;
 const AMAX: f64 = 20.0;
@@ -359,7 +359,7 @@ impl Info {
             pads,
             placed,
             frange: phys::servo_limits(&phys::robot_text(robot_xml)?),
-            kp: phys::servo_kp(&phys::robot_text(robot_xml)?),
+            kp: phys::servo_kp(&phys::robot_text(robot_xml)?)[5],
             range: [lim[0], lim[1], lim[2], lim[3], lim[4], GRIP_RANGE],
             names: scene.objs.iter().map(|o| o.name.clone()).collect(),
             shape: act::load_scene(scene),
