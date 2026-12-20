@@ -50,6 +50,11 @@ int sam3_timing(sam3_ctx*, float* ms6);
 size_t sam3_gpu_bytes(sam3_ctx*);
 /* 프로세스 GPU 메모리 풀 상한(바이트, 기본 4 GB). sam3_open 앞에 부른다 */
 void sam3_memory_limit(size_t bytes);
+/* 등뼈 특징(호스트 f32 [72*72][1024], 래스터)에서 검출만: C-RADIOv4 sam3 머리 출력 등. w*h = 마스크를 낼 사진 크기 */
+int sam3_segment_feat(sam3_ctx*, const float* feat, int w, int h, int n_prompts, const char* const* prompts, float thr, sam3_instance** out,
+                      int* n_out);
+/* SAM 3 자기 등뼈 출력(호스트 f32 [72*72][1024]): rgb = 호스트 RGB u8 HWC */
+int sam3_trunk(sam3_ctx*, const uint8_t* rgb, int w, int h, float* feat);
 
 #ifdef __cplusplus
 }

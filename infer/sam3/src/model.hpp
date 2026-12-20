@@ -16,6 +16,8 @@
 namespace sam3 {
 
 constexpr int kImg = 1008, kTok = 5184, kQ = 200, kT = 32;
+// 검출기 프롬프트 길이: 글 토큰 32 + 기하 토큰 1(상자 · 점 없이 cls 만 기하 인코더를 거친 것, 공식 Sam3Image._encode_prompt 와 같음)
+constexpr int kP = kT + 1;
 
 struct NetOpts {
   int img = 1008;        // 입력 크기(1008 = 공식; 672 · 336 = 빠른 검출 전용 선택, 추적기 없음)
@@ -55,9 +57,15 @@ class Net {
   void vision(const uint8_t* rgb, int w, int h, float* pix_dbg = nullptr, float* vit_dbg = nullptr, bool det = true, bool trk = true);
   // 같은 입력 크기의 표를 미리(그래프로 잡기 전에)
   void prepare_resize(int w, int h);
+  // 등뼈 특징 → 목: feat = 72 × 72 격자(래스터 순서) × 1024 채널. f16 이면 그대로, f32 이면 f16 으로 바꿔서.
+  // SAM 3 자기 등뼈 출력(vision 이 부름)이든 C-RADIOv4 의 sam3 적응 머리 출력이든 같은 자리
+  void neck_from(const __half* feat, bool det, bool trk);
+  void neck_from_f32(const float* feat, bool det, bool trk);
   // 글: n 개 × 32 토큰 id → text [n,32,256] f16 (장치)
   void text(int n, const int* ids, __half* out);
-  // 검출(인코더 · 디코더 · 점수): n ≤ max_prompts, text [n,32,256], tbias [n,32] (가산: 0 / -inf), tvalid [n,32]
+  // 기하 토큰(프롬프트 33 번째): cls → final_proj → LN → 기하 인코더 3 층(사진 det2 와 교차 주의) → LN. out [256] f16(장치)
+  void geo_token(__half* out);
+  // 검출(인코더 · 디코더 · 점수): n ≤ max_prompts, text [n,kP,256] = 글 32 + 기하 1, tbias [n,kP] (가산: 0 / -inf), tvalid [n,kP]
   DetOut detect(int n, const __half* text, const __half* tbias, const float* tvalid);
   DetOut det_buffers() const { return {dlogits_, dpres_, dbox_, dmembed_, dinst_}; }
   DecOut dec_buffers() const { return {dec_masks_, dec_iou_, dec_obj_, dec_ptr_}; }
@@ -118,6 +126,7 @@ class Net {
   const __half *pos_ = nullptr, *pos01_ = nullptr, *img_pe_ = nullptr, *tok_ = nullptr, *no_mask_ = nullptr, *occ_ = nullptr;
   const float *vcos_w_ = nullptr, *vsin_w_ = nullptr, *vcos_g_ = nullptr, *vsin_g_ = nullptr, *qcos_d_ = nullptr, *qsin_d_ = nullptr;
   const float *dec_init_ = nullptr, *box_init_ = nullptr;
+  const float* geo0_ = nullptr;  // 기하 토큰 첫 값(사진과 무관): LN(final_proj(cls))
   std::vector<float> tok_emb_pos_;
   std::map<std::pair<int, int>, std::pair<ResizeTab, ResizeTab>> rtab_;  // 입력 크기 → 크기 바꿈 표  // 글 위치 임베딩 [32,1024]
   // 버퍼(검출)

@@ -1,56 +1,64 @@
-//! SAM 3 를 기록 폴더의 사진들(f_*.jpg)에 돌려 프롬프트별 인스턴스 수 · 장면 시간 · GPU 메모리를 적고, 마스크를 칠한 사진을 남긴다.
-//!   cargo run --release -p pam-infer --example sam3_run -- <모델 폴더> <프롬프트 파일> <기록 폴더> <출력 폴더> [문턱 0.35] [장면 간격 1]
-use infer::sam3::{Opts, Sam3};
+//! SAM 3 를 사진들(PNG · JPG)에 돌려 마스크를 파일로 남긴다(수치 맞춤 확인용).
+//! own = SAM 3 자기 등뼈(사진 1008), radio = 특징 폴더의 등뼈 특징(<이름>.f32 = [72·72][1024] f32, C-RADIOv4 sam3 머리 출력, 사진 1152).
+//! 출력 <출력 폴더>/<이름>_{own,radio}.bin: 수 u32, 마스크마다 프롬프트 i32 · 점수 f32 · 상자 xyxy f32×4 · x0 y0 x1 y1 i32×4 · 마스크 u8((x1-x0)·(y1-y0))
+//!   cargo run --release -p pam-infer --example sam3_run -- <모델 폴더> <프롬프트 파일> <사진 폴더> <출력 폴더> [특징 폴더]
+use infer::sam3::{Instance, Opts, Sam3};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 5 {
-        eprintln!("usage: sam3_run <model dir> <prompts> <recording dir> <out dir> [thr 0.35] [every 1]");
+        eprintln!("usage: sam3_run <model dir> <prompts> <image dir> <out dir> [feature dir]");
         std::process::exit(2);
     }
-    let thr: f32 = a.get(5).and_then(|v| v.parse().ok()).unwrap_or(0.35);
-    let every: usize = a.get(6).and_then(|v| v.parse().ok()).unwrap_or(1);
-    let prompts: Vec<String> =
-        std::fs::read_to_string(&a[2]).unwrap().lines().map(|l| l.split('@').next().unwrap().trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+    let prompts: Vec<String> = std::fs::read_to_string(&a[2]).unwrap().lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect();
     let names: Vec<&str> = prompts.iter().map(String::as_str).collect();
-    let mb = std::env::var("PAM_GPU_MEM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(3072);
-    let mut m = Sam3::open(&a[1], &Opts::default(), mb).unwrap_or_else(|e| panic!("{e}"));
     let out = std::path::Path::new(&a[4]);
     std::fs::create_dir_all(out).unwrap();
-    let mut frames: Vec<_> = std::fs::read_dir(&a[3]).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "jpg")).collect();
-    frames.sort();
-    let mut per = vec![0usize; prompts.len()];
-    let mut ms = vec![];
-    for f in frames.iter().step_by(every) {
+    let feat_dir = a.get(5).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
+    // 점수 문턱(기준 Sam3Processor 의 confidence_threshold, 기본 0.5)
+    let thr: f32 = std::env::var("SAM3_THR").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
+    let mb = std::env::var("PAM_GPU_MEM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(3072);
+    let mut m = Sam3::open(&a[1], &Opts::default(), mb).unwrap_or_else(|e| panic!("{e}"));
+    let mut files: Vec<_> = std::fs::read_dir(&a[3]).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "jpg" || x == "png")).collect();
+    files.sort();
+    let (mut ms_own, mut ms_feat) = (vec![], vec![]);
+    for f in &files {
         let img = image::open(f).unwrap().to_rgb8();
         let (w, h) = (img.width() as usize, img.height() as usize);
         let rgb = img.into_raw();
+        let stem = f.file_stem().unwrap().to_string_lossy().into_owned();
         let c = std::time::Instant::now();
         let v = m.segment(&rgb, w, h, &names, thr).unwrap_or_else(|e| panic!("{e}"));
-        ms.push(c.elapsed().as_secs_f64() * 1e3);
-        // 마스크를 인스턴스마다 다른 색으로 반쯤 칠함
-        let mut o = rgb.clone();
-        let mut line = String::new();
-        for (k, i) in v.iter().enumerate() {
-            per[i.prompt] += 1;
-            line += &format!(" {}:{:.2}", prompts[i.prompt], i.score);
-            let col = [(k * 97 % 255) as u8, (k * 57 % 255) as u8 + 60, (k * 151 % 255) as u8];
-            let bw = (i.x1 - i.x0) as usize;
-            for (j, _) in i.mask.iter().enumerate().filter(|(_, b)| **b != 0) {
-                let p = ((i.y0 as usize + j / bw) * w + i.x0 as usize + j % bw) * 3;
-                for c in 0..3 {
-                    o[p + c] = ((o[p + c] as u16 + col[c] as u16) / 2) as u8;
-                }
-            }
+        ms_own.push(c.elapsed().as_secs_f64() * 1e3);
+        dump(&v, &out.join(format!("{stem}_own.bin")));
+        if std::env::var_os("SAM3_DUMP").is_some() {
+            // 자기 등뼈 출력도 남김(기준과 층별 비교)
+            let f = m.trunk(&rgb, w, h).unwrap_or_else(|e| panic!("{e}"));
+            std::fs::write(out.join(format!("{stem}_own.f32")), f.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
         }
-        let name = f.file_stem().unwrap().to_string_lossy().into_owned();
-        image::RgbImage::from_raw(w as u32, h as u32, o).unwrap().save(out.join(format!("{name}.png"))).unwrap();
-        println!("{name} {} ms {}{line}", ms.last().unwrap().round(), v.len());
+        let mut line = format!("{stem}: own {} ({:.0} ms)", v.len(), ms_own.last().unwrap());
+        if let Some(p) = feat_dir.as_ref().map(|d| d.join(format!("{stem}.f32"))).filter(|p| p.exists()) {
+            let fv: Vec<f32> = std::fs::read(p).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            let c = std::time::Instant::now();
+            let v = m.segment_feat(&fv, w, h, &names, thr).unwrap_or_else(|e| panic!("{e}"));
+            ms_feat.push(c.elapsed().as_secs_f64() * 1e3);
+            dump(&v, &out.join(format!("{stem}_radio.bin")));
+            line += &format!(", radio features {} ({:.0} ms)", v.len(), ms_feat.last().unwrap());
+        }
+        println!("{line}");
     }
-    ms.sort_by(f64::total_cmp);
-    let t = m.timing();
-    println!("frames {} median {:.0} ms (vision {:.0}, text {:.0}, detect {:.0}) gpu {:.0} MB", ms.len(), ms[ms.len() / 2], t.vision, t.text, t.detect, m.gpu_bytes() as f64 / 1048576.0);
-    for (p, n) in prompts.iter().zip(&per) {
-        println!("  {p}: {n}");
+    let med = |v: &mut Vec<f64>| if v.is_empty() { f64::NAN } else { v.sort_by(f64::total_cmp); v[v.len() / 2] };
+    println!("median own {:.0} ms, from features {:.0} ms, gpu {:.0} MB", med(&mut ms_own), med(&mut ms_feat), m.gpu_bytes() as f64 / 1048576.0);
+}
+
+fn dump(v: &[Instance], path: &std::path::Path) {
+    let mut b = (v.len() as u32).to_le_bytes().to_vec();
+    for i in v {
+        b.extend((i.prompt as i32).to_le_bytes());
+        b.extend(i.score.to_le_bytes());
+        i.bbox.iter().for_each(|x| b.extend(x.to_le_bytes()));
+        [i.x0, i.y0, i.x1, i.y1].iter().for_each(|x| b.extend(x.to_le_bytes()));
+        b.extend(i.mask.iter().copied());
     }
+    std::fs::write(path, b).unwrap();
 }

@@ -2,6 +2,9 @@
 //! 가중치는 모델 폴더(model.safetensors · vocab.json · merges.txt)를 파일 사상으로 빌려 읽는다.
 use std::ffi::{CStr, CString, c_char, c_int};
 
+/// 등뼈 특징 원소 수: 72 × 72 격자 × 1024 채널
+pub const FEAT: usize = 72 * 72 * 1024;
+
 #[repr(C)]
 struct RawCtx {
     _p: [u8; 0],
@@ -56,6 +59,10 @@ unsafe extern "C" {
     fn sam3_timing(c: *mut RawCtx, ms: *mut f32) -> c_int;
     fn sam3_gpu_bytes(c: *mut RawCtx) -> usize;
     fn sam3_memory_limit(bytes: usize);
+    fn sam3_segment_feat(
+        c: *mut RawCtx, feat: *const f32, w: c_int, h: c_int, np: c_int, p: *const *const c_char, thr: f32, out: *mut *mut RawInstance, n: *mut c_int,
+    ) -> c_int;
+    fn sam3_trunk(c: *mut RawCtx, rgb: *const u8, w: c_int, h: c_int, feat: *mut f32) -> c_int;
 }
 
 /// 인스턴스 하나. `mask` 는 상자 [x0,x1)×[y0,y1) 안만, 행 우선 0/1
@@ -65,6 +72,8 @@ pub struct Instance {
     pub prompt: usize,
     /// sigmoid(로짓) · sigmoid(존재)
     pub score: f32,
+    /// 모델 상자 xyxy(사진 화소)
+    pub bbox: [f32; 4],
     pub x0: i32,
     pub y0: i32,
     pub x1: i32,
@@ -104,18 +113,41 @@ impl Sam3 {
         assert_eq!(rgb.len(), w * h * 3);
         let cs: Vec<CString> = prompts.iter().map(|p| CString::new(*p).unwrap()).collect();
         let ps: Vec<*const c_char> = cs.iter().map(|c| c.as_ptr()).collect();
-        let mut out = std::ptr::null_mut();
-        let mut n = 0;
+        let (mut out, mut n) = (std::ptr::null_mut(), 0);
         let r = unsafe { sam3_segment(self.c, rgb.as_ptr(), w as c_int, h as c_int, ps.len() as c_int, ps.as_ptr(), thr, &mut out, &mut n) };
+        self.collect(r, out, n)
+    }
+    /// 등뼈 특징([`FEAT`] = 72 · 72 격자 래스터 × 1024, 사진을 정사각으로 늘린 판) → 검출만. w · h = 마스크를 낼 사진 크기
+    pub fn segment_feat(&mut self, feat: &[f32], w: usize, h: usize, prompts: &[&str], thr: f32) -> Result<Vec<Instance>, String> {
+        assert_eq!(feat.len(), FEAT);
+        let cs: Vec<CString> = prompts.iter().map(|p| CString::new(*p).unwrap()).collect();
+        let ps: Vec<*const c_char> = cs.iter().map(|c| c.as_ptr()).collect();
+        let (mut out, mut n) = (std::ptr::null_mut(), 0);
+        let r = unsafe { sam3_segment_feat(self.c, feat.as_ptr(), w as c_int, h as c_int, ps.len() as c_int, ps.as_ptr(), thr, &mut out, &mut n) };
+        self.collect(r, out, n)
+    }
+    /// SAM 3 자기 등뼈 출력([`FEAT`] 개): `segment_feat` 에 넣으면 `segment` 와 같은 결과
+    pub fn trunk(&mut self, rgb: &[u8], w: usize, h: usize) -> Result<Vec<f32>, String> {
+        assert_eq!(rgb.len(), w * h * 3);
+        let mut f = vec![0f32; FEAT];
+        if unsafe { sam3_trunk(self.c, rgb.as_ptr(), w as c_int, h as c_int, f.as_mut_ptr()) } != 0 {
+            return Err(self.err());
+        }
+        Ok(f)
+    }
+    fn err(&self) -> String {
+        unsafe { CStr::from_ptr(sam3_error(self.c)) }.to_string_lossy().into_owned()
+    }
+    fn collect(&self, r: c_int, out: *mut RawInstance, n: c_int) -> Result<Vec<Instance>, String> {
         if r != 0 {
-            return Err(unsafe { CStr::from_ptr(sam3_error(self.c)) }.to_string_lossy().into_owned());
+            return Err(self.err());
         }
         let mut v = Vec::with_capacity(n as usize);
         for i in 0..n as usize {
             let a = unsafe { &*out.add(i) };
             let len = ((a.x1 - a.x0).max(0) * (a.y1 - a.y0).max(0)) as usize;
             let mask = if len > 0 { unsafe { std::slice::from_raw_parts(a.mask, len) }.to_vec() } else { vec![] };
-            v.push(Instance { prompt: a.prompt as usize, score: a.score, x0: a.x0, y0: a.y0, x1: a.x1, y1: a.y1, mask });
+            v.push(Instance { prompt: a.prompt as usize, score: a.score, bbox: a.bx, x0: a.x0, y0: a.y0, x1: a.x1, y1: a.y1, mask });
         }
         unsafe { sam3_free(out, n) };
         Ok(v)
@@ -135,3 +167,4 @@ impl Drop for Sam3 {
         unsafe { sam3_close(self.c) }
     }
 }
+

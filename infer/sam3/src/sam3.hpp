@@ -52,6 +52,11 @@ class Sam3 {
   // 장치 RGB(HWC u8) 직접
   void segment_rgb(const uint8_t* rgb_dev, int w, int h, const std::vector<const char*>& prompts, float thr, bool track,
                    std::vector<Instance>& out);
+  // 등뼈 특징(호스트 f32 [72·72][1024], 래스터 순서)에서 검출만: 사진 대신 다른 등뼈(C-RADIOv4 sam3 머리)의 출력을 넣는 자리.
+  // w · h = 마스크를 낼 사진 크기(특징은 사진을 정사각으로 늘린 판의 격자)
+  void segment_feat(const float* feat, int w, int h, const std::vector<const char*>& prompts, float thr, std::vector<Instance>& out);
+  // SAM 3 자기 등뼈 출력(호스트 f32 [72·72][1024]): segment_feat 에 넣으면 segment_rgb 와 같아야 함
+  void trunk(const uint8_t* rgb_dev, int w, int h, float* feat);
   // 추적기만(일치 확인용): 288 이진 마스크로 씨앗 · 한 프레임 전파(288 로짓)
   void track_seed(const uint8_t* rgb_dev, int w, int h, const std::vector<std::vector<float>>& masks288, std::vector<int>& ids);
   void track_step(const uint8_t* rgb_dev, int w, int h, std::vector<std::vector<float>>& logits288, std::vector<float>& obj);
@@ -83,6 +88,7 @@ class Sam3 {
     int nvalid;
   };
   void ensure_text(const std::vector<const char*>& prompts);
+  void fill_prompts(const std::vector<const TextE*>& te);
   void detect(const std::vector<const char*>& prompts, float thr, int W, int H, std::vector<Instance>& out, std::vector<uint8_t>& mask288);
   void seed(const std::vector<int>& tidx, const float* m288_dev);  // 이 프레임의 조건 메모리
   void propagate(int W, int H, std::vector<Instance>* out, std::vector<std::vector<float>>* logits, std::vector<float>* objs);
@@ -109,7 +115,7 @@ class Sam3 {
   // 실행 버퍼
   uint8_t* rgb_ = nullptr;
   size_t rgb_cap_ = 0;
-  __half *tbuf_ = nullptr, *tbias_ = nullptr;
+  __half *tbuf_ = nullptr, *tbias_ = nullptr, *geo_ = nullptr;  // 프롬프트 [NP,kP,256] · 가림 · 기하 토큰 [256]
   float* tvalid_ = nullptr;
   float *lr_ = nullptr, *m1008_ = nullptr, *m1152_ = nullptr;
   uint8_t* mout_ = nullptr;
@@ -119,6 +125,7 @@ class Sam3 {
   int max_out_ = 64;
   Timing tm_;
   int* noobj_d_ = nullptr;
+  float* feat_ = nullptr;  // 등뼈 특징 [5184,1024] f32(segment_feat 입력 · trunk 출력)
   // 프레임 일 CUDA 그래프(열쇠 = 단계 + 모양). 같은 열쇠 세 번째부터는 띄우기만
   std::map<std::string, pam::Graph> graphs_;
   std::map<std::string, int> gcalls_;

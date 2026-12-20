@@ -162,6 +162,25 @@ Net::Net(const std::string& dir, const NetOpts& o, pam::Stream& s) : o_(o), s_(s
       tok.insert(tok.end(), v.begin(), v.end());
     }
     tok_ = up16(tok);
+    {
+      // 기하 토큰 첫 값(상자 · 점이 없으면 cls 하나뿐): LN(final_proj(cls)), LayerNorm eps 1e-5
+      const std::string GE = "detector_model.geometry_encoder.";
+      auto cls = st_->to_f32(GE + "cls_embed.weight"), w = st_->to_f32(GE + "final_proj.weight"), b = st_->to_f32(GE + "final_proj.bias");
+      auto g = st_->to_f32(GE + "prompt_layer_norm.weight"), be = st_->to_f32(GE + "prompt_layer_norm.bias");
+      std::vector<float> y(256);
+      for (int o = 0; o < 256; ++o) {
+        double a = b[o];
+        for (int i = 0; i < 256; ++i) a += double(w[size_t(o) * 256 + i]) * cls[i];
+        y[o] = float(a);
+      }
+      double mu = 0, var = 0;
+      for (float v : y) mu += v;
+      mu /= 256;
+      for (float v : y) var += (v - mu) * (v - mu);
+      var /= 256;
+      for (int o = 0; o < 256; ++o) y[o] = float((y[o] - mu) / std::sqrt(var + 1e-5)) * g[o] + be[o];
+      geo0_ = up32(y);
+    }
     no_mask_ = up16(st_->to_f32(TM + "prompt_encoder.no_mask_embed.weight"));
     occ_ = up16(st_->to_f32(TM + "occlusion_spatial_embedding_parameter"));
     mem_tpos = st_->to_f32(TM + "memory_temporal_positional_encoding");
@@ -319,6 +338,12 @@ void Net::vision(const uint8_t* rgb, int w, int h_, float* pix_dbg, float* vit_d
   }
   win_to_raster(s_, x, t16, C, G_);
   if (vit_dbg) to_f32(s_, t16, vit_dbg, int64_t(N) * C);
+  neck_from(t16, det, trk);
+  work_.reset(mk);
+}
+
+void Net::neck_from(const __half* t16, bool det, bool trk) {
+  const size_t mk = work_.mark();
   if (det) neck("detector_model.vision_encoder.neck.", t16, det0, det1, det2);
   if (trk && G_ == 72) {
     __half* a0 = work_.get<__half>(size_t(288 * 288) * 256);
@@ -327,6 +352,14 @@ void Net::vision(const uint8_t* rgb, int w, int h_, float* pix_dbg, float* vit_d
     conv(s_, a0, 1, 288, 288, 256, hconv(TM + "mask_decoder.conv_s0.weight"), f(TM + "mask_decoder.conv_s0.bias"), 32, 1, 1, 0, trk_s0);
     conv(s_, a1, 1, 144, 144, 256, hconv(TM + "mask_decoder.conv_s1.weight"), f(TM + "mask_decoder.conv_s1.bias"), 64, 1, 1, 0, trk_s1);
   }
+  work_.reset(mk);
+}
+
+void Net::neck_from_f32(const float* feat, bool det, bool trk) {
+  const size_t mk = work_.mark();
+  __half* t16 = work_.get<__half>(size_t(N_) * 1024);
+  to_f16(s_, feat, t16, int64_t(N_) * 1024);
+  neck_from(t16, det, trk);
   work_.reset(mk);
 }
 
@@ -399,6 +432,31 @@ void Net::mlp3(const std::string& p, const __half* x, int64_t lda, int64_t za, i
 }
 
 // ---------------- 검출기 ----------------
+// 기하 인코더(공식 SequenceGeometryEncoder, 상자 · 점 없음): geo0_ → 3 층(앞 LN, 자기 주의 · 사진 교차 주의(키 = det2 + 위치) · ReLU MLP) → 끝 LN
+void Net::geo_token(__half* out) {
+  const size_t mk = work_.mark();
+  const int N = N_, C = 256;
+  const std::string GE = "detector_model.geometry_encoder.";
+  float* x = work_.get<float>(C);
+  __half* h16 = work_.get<__half>(C);
+  __half* m16 = work_.get<__half>(2048);
+  __half* kp = work_.get<__half>(size_t(N) * C);
+  S3_CUDA(cudaMemcpyAsync(x, geo0_, C * 4, cudaMemcpyDeviceToDevice, s_));
+  add_f16(s_, det2, pos_, kp, int64_t(N) * C);
+  for (int l = 0; l < 3; ++l) {
+    const std::string L = GE + "layers." + std::to_string(l) + ".";
+    layernorm(s_, x, h16, f(L + "layer_norm1.weight"), f(L + "layer_norm1.bias"), 1, C, 1e-5f);
+    tattn(L + "self_attn", h16, 1, h16, h16, 1, 1, x, true);
+    layernorm(s_, x, h16, f(L + "layer_norm2.weight"), f(L + "layer_norm2.bias"), 1, C, 1e-5f);
+    tattn(L + "cross_attn", h16, 1, kp, det2, N, 1, x, true);
+    layernorm(s_, x, h16, f(L + "layer_norm3.weight"), f(L + "layer_norm3.bias"), 1, C, 1e-5f);
+    linear(s_, h16, 1, C, h(L + "mlp.fc1.weight"), f(L + "mlp.fc1.bias"), 2048, m16, ACT_RELU);
+    linear_res(s_, m16, 1, 2048, h(L + "mlp.fc2.weight"), f(L + "mlp.fc2.bias"), C, x);
+  }
+  layernorm(s_, x, out, f(GE + "output_layer_norm.weight"), f(GE + "output_layer_norm.bias"), 1, C, 1e-5f);
+  work_.reset(mk);
+}
+
 DetOut Net::detect(int n, const __half* text, const __half* tbias, const float* tvalid) {
   S3_CHECK(n >= 1 && n <= o_.max_prompts, "detect: n=%d (max %d)", n, o_.max_prompts);
   const size_t mk = work_.mark();
@@ -411,9 +469,9 @@ DetOut Net::detect(int n, const __half* text, const __half* tbias, const float* 
   __half* v16 = work_.get<__half>(size_t(R) * C);
   __half* ao = work_.get<__half>(size_t(R) * C);
   __half* m16 = work_.get<__half>(size_t(R) * 2048);
-  __half* kv = work_.get<__half>(size_t(n) * kT * 2 * C);
+  __half* kv = work_.get<__half>(size_t(n) * kP * 2 * C);
   auto tattn_bias = [&](AttnP& p) {
-    p.bias = tbias, p.bb = kT, p.bh = 0, p.bq = 0, p.bk = 1;
+    p.bias = tbias, p.bb = kP, p.bh = 0, p.bq = 0, p.bk = 1;
   };
   // --- 인코더 ---
   auto enc_self = [&](const std::string& L, int b) {
@@ -435,9 +493,9 @@ DetOut Net::detect(int n, const __half* text, const __half* tbias, const float* 
     AttnP p;
     layernorm(s_, x, h16, f(L + "layer_norm2.weight"), f(L + "layer_norm2.bias"), R, C, 1e-5f);
     linear(s_, h16, R, C, h(L + "cross_attn.q_proj.weight"), f(L + "cross_attn.q_proj.bias"), C, hp);
-    linear(s_, text, n * kT, C, hcat({L + "cross_attn.k_proj.weight", L + "cross_attn.v_proj.weight"}),
+    linear(s_, text, n * kP, C, hcat({L + "cross_attn.k_proj.weight", L + "cross_attn.v_proj.weight"}),
            fcat({L + "cross_attn.k_proj.bias", L + "cross_attn.v_proj.bias"}), 2 * C, kv);
-    p = attn_tok(hp, C, int64_t(N) * C, kv, 2 * C, int64_t(kT) * 2 * C, kv + C, 2 * C, int64_t(kT) * 2 * C, ao, C, int64_t(N) * C, 32, N, kT, sc);
+    p = attn_tok(hp, C, int64_t(N) * C, kv, 2 * C, int64_t(kP) * 2 * C, kv + C, 2 * C, int64_t(kP) * 2 * C, ao, C, int64_t(N) * C, 32, N, kP, sc);
     tattn_bias(p);
     attention(p, n, 8, 32, s_);
     linear_res(s_, ao, R, C, h(L + "cross_attn.o_proj.weight"), f(L + "cross_attn.o_proj.bias"), C, x);
@@ -495,9 +553,9 @@ DetOut Net::detect(int n, const __half* text, const __half* tbias, const float* 
     // 글 교차 주의
     add_f16(s_, d16, qpos, dq, int64_t(RT) * C);
     linear(s_, dq, RT, C, h(L + "text_cross_attn.q_proj.weight"), f(L + "text_cross_attn.q_proj.bias"), C, hp);
-    linear(s_, text, n * kT, C, hcat({L + "text_cross_attn.k_proj.weight", L + "text_cross_attn.v_proj.weight"}),
+    linear(s_, text, n * kP, C, hcat({L + "text_cross_attn.k_proj.weight", L + "text_cross_attn.v_proj.weight"}),
            fcat({L + "text_cross_attn.k_proj.bias", L + "text_cross_attn.v_proj.bias"}), 2 * C, kv);
-    p = attn_tok(hp, C, int64_t(T) * C, kv, 2 * C, int64_t(kT) * 2 * C, kv + C, 2 * C, int64_t(kT) * 2 * C, ao, C, int64_t(T) * C, 32, T, kT, sc);
+    p = attn_tok(hp, C, int64_t(T) * C, kv, 2 * C, int64_t(kP) * 2 * C, kv + C, 2 * C, int64_t(kP) * 2 * C, ao, C, int64_t(T) * C, 32, T, kP, sc);
     tattn_bias(p);
     attention(p, n, 8, 32, s_);
     to_f32(s_, d16, t32, int64_t(RT) * C);
@@ -530,16 +588,16 @@ DetOut Net::detect(int n, const __half* text, const __half* tbias, const float* 
   // 점수(질의 · 글 내적)
   {
     const std::string S = "detector_model.dot_product_scoring.";
-    __half* tm = work_.get<__half>(size_t(n) * kT * 2048);
-    float* tt = work_.get<float>(size_t(n) * kT * C);
-    __half* tn = work_.get<__half>(size_t(n) * kT * C);
+    __half* tm = work_.get<__half>(size_t(n) * kP * 2048);
+    float* tt = work_.get<float>(size_t(n) * kP * C);
+    __half* tn = work_.get<__half>(size_t(n) * kP * C);
     __half* pooled = work_.get<__half>(size_t(n) * C);
     __half* tp = work_.get<__half>(size_t(n) * C);
-    linear(s_, text, n * kT, C, h(S + "text_mlp.layer1.weight"), f(S + "text_mlp.layer1.bias"), 2048, tm, ACT_RELU);
-    to_f32(s_, text, tt, int64_t(n) * kT * C);
-    linear_res(s_, tm, n * kT, 2048, h(S + "text_mlp.layer2.weight"), f(S + "text_mlp.layer2.bias"), C, tt);
-    layernorm(s_, tt, tn, f(S + "text_mlp_out_norm.weight"), f(S + "text_mlp_out_norm.bias"), n * kT, C, 1e-5f);
-    masked_mean(s_, tn, tvalid, pooled, n, kT, C);
+    linear(s_, text, n * kP, C, h(S + "text_mlp.layer1.weight"), f(S + "text_mlp.layer1.bias"), 2048, tm, ACT_RELU);
+    to_f32(s_, text, tt, int64_t(n) * kP * C);
+    linear_res(s_, tm, n * kP, 2048, h(S + "text_mlp.layer2.weight"), f(S + "text_mlp.layer2.bias"), C, tt);
+    layernorm(s_, tt, tn, f(S + "text_mlp_out_norm.weight"), f(S + "text_mlp_out_norm.bias"), n * kP, C, 1e-5f);
+    masked_mean(s_, tn, tvalid, pooled, n, kP, C);
     linear(s_, pooled, n, C, h(S + "text_proj.weight"), f(S + "text_proj.bias"), C, tp);
     Gemm g{on + C, C, int64_t(T) * C, h(S + "query_proj.weight"), C, 0, rp, C, int64_t(kQ) * C};
     g.bias = f(S + "query_proj.bias");
@@ -562,20 +620,20 @@ void Net::detect_masks(int p, const __half* text, const __half* tbias) {
   const size_t mk = work_.mark();
   const int N = N_, C = 256;
   const float sc = 1.f / std::sqrt(32.f);
-  text += size_t(p) * kT * C;
-  tbias += size_t(p) * kT;
+  text += size_t(p) * kP * C;
+  tbias += size_t(p) * kP;
   float* x = work_.get<float>(size_t(N) * C);
   __half* h16 = work_.get<__half>(size_t(N) * C);
   __half* hp = work_.get<__half>(size_t(N) * C);
   __half* ao = work_.get<__half>(size_t(N) * C);
-  __half* kv = work_.get<__half>(size_t(kT) * 2 * C);
+  __half* kv = work_.get<__half>(size_t(kP) * 2 * C);
   double* gnacc = work_.get<double>(16);
   S3_CUDA(cudaMemcpyAsync(x, denc_ + size_t(p) * N * C, size_t(N) * C * 4, cudaMemcpyDeviceToDevice, s_));
   layernorm(s_, x, h16, f(MD + "prompt_cross_attn_norm.weight"), f(MD + "prompt_cross_attn_norm.bias"), N, C, 1e-5f);
   linear(s_, h16, N, C, h(MD + "prompt_cross_attn.q_proj.weight"), f(MD + "prompt_cross_attn.q_proj.bias"), C, hp);
-  linear(s_, text, kT, C, hcat({MD + "prompt_cross_attn.k_proj.weight", MD + "prompt_cross_attn.v_proj.weight"}),
+  linear(s_, text, kP, C, hcat({MD + "prompt_cross_attn.k_proj.weight", MD + "prompt_cross_attn.v_proj.weight"}),
          fcat({MD + "prompt_cross_attn.k_proj.bias", MD + "prompt_cross_attn.v_proj.bias"}), 2 * C, kv);
-  AttnP pa = attn_tok(hp, C, 0, kv, 2 * C, 0, kv + C, 2 * C, 0, ao, C, 0, 32, N, kT, sc);
+  AttnP pa = attn_tok(hp, C, 0, kv, 2 * C, 0, kv + C, 2 * C, 0, ao, C, 0, 32, N, kP, sc);
   pa.bias = tbias, pa.bb = 0, pa.bh = 0, pa.bq = 0, pa.bk = 1;
   attention(pa, 1, 8, 32, s_);
   linear_res(s_, ao, N, C, h(MD + "prompt_cross_attn.o_proj.weight"), f(MD + "prompt_cross_attn.o_proj.bias"), C, x);
