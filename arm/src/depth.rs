@@ -128,6 +128,7 @@ pub fn d435_sim(gt: &[u16], rgb: &[u8], w: usize, h: usize, f: f64) -> Vec<u16> 
     const D435_MAX_MM: u16 = 3000;
     const D435_DARK_DROP: f64 = 0.7;
     const BASELINE_M: f64 = 0.05;
+    const NEAR_JUNK_BLOCK: f64 = 0.03;
     let hash = |i: usize, salt: u64| -> f64 {
         let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ salt;
         x ^= x >> 31;
@@ -143,8 +144,15 @@ pub fn d435_sim(gt: &[u16], rgb: &[u8], w: usize, h: usize, f: f64) -> Vec<u16> 
             if z == 0 {
                 continue;
             }
-            if !(D435_MIN_MM..=D435_MAX_MM).contains(&z) {
+            if z > D435_MAX_MM {
                 out[i] = 0;
+                continue;
+            }
+            // 최소 거리 안: 대부분 0 이지만 8 × 8 덩어리 몇 개는 스테레오 오매칭으로 170–570 mm 가짜 깊이
+            // (실물 책상 위 7 cm 사진의 1.1 % 화소가 164–3519 mm, 중앙 338 mm. 10–14 cm 에서 병뚜껑이 z −94 mm 로 찍혔다)
+            if z < D435_MIN_MM {
+                let blk = (v / 8) * (w / 8 + 1) + u / 8;
+                out[i] = if hash(blk, 4) < NEAR_JUNK_BLOCK && hash(i, 5) < 0.4 { D435_MIN_MM + (hash(blk, 6) * 400.0) as u16 } else { 0 };
                 continue;
             }
             let lum = (rgb[3 * i] as u32 * 3 + rgb[3 * i + 1] as u32 * 6 + rgb[3 * i + 2] as u32) / 10;

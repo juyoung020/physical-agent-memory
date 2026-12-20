@@ -46,6 +46,8 @@ pub struct MeshObj {
     /// 텍스처 PNG: 그릴 때 처음 한 번 읽는다(계획 · 검사는 모양만 쓴다). 그릴 쪽은 [`Scene::prefetch_textures`] 로 미리 풀기 시작한다
     tex_path: PathBuf,
     tex: std::sync::Arc<std::sync::OnceLock<Result<Texture, String>>>,
+    /// 물리 충돌 모양을 직접 준 볼록 조각(세계, m). 비면 메쉬를 볼록 분해한다(phys::hull_pieces)
+    pub parts: Vec<Vec<V3>>,
 }
 
 struct Texture {
@@ -191,6 +193,13 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
                 let name = w.get(11).map_or("cylinder", |v| v).to_string();
                 todo.push(Todo::Cyl([num(1)?, num(2)?, num(3)?, num(4)?, num(5)?, num(6)?, z], [c(7)?, c(8)?, c(9)?], name));
             }
+            Some("cup") => {
+                // cup x y 지름 높이 벽 r g b [z] [이름]
+                let c = |i: usize| num(i).map(|v| v.clamp(0.0, 255.0) as u8);
+                let z = if w.len() > 9 { num(9)? } else { 0.0 };
+                let name = w.get(10).map_or("cup", |v| v).to_string();
+                todo.push(Todo::Cup([num(1)?, num(2)?, num(3)?, num(4)?, num(5)?, z], [c(6)?, c(7)?, c(8)?], name));
+            }
             Some("box") => {
                 let c = |i: usize| num(i).map(|v| v.clamp(0.0, 255.0) as u8);
                 let z = if w.len() > 10 { num(10)? } else { 0.0 };
@@ -210,6 +219,7 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
                     Todo::Mesh(d, n, [x, y, yaw, k, z]) => load_mesh(d, n, *x, *y, *yaw, *k, *z),
                     Todo::Box(g, col, name) => Ok(box_mesh(*g, *col, name)),
                     Todo::Cyl(g, col, name) => Ok(cyl_mesh(*g, *col, name)),
+                    Todo::Cup(g, col, name) => Ok(cup_mesh(*g, *col, name)),
                 })
             })
             .collect();
@@ -233,6 +243,38 @@ enum Todo {
     Mesh(PathBuf, String, [f64; 5]),
     Box([f64; 7], [u8; 3], String),
     Cyl([f64; 7], [u8; 3], String),
+    Cup([f64; 6], [u8; 3], String),
+}
+
+/// 한 색 선 컵(속 빈 원통, 위가 열림, 바닥 두께 = 벽 두께): 뒤집힌 병뚜껑 · 컵. [x, y, 바깥 지름, 높이, 벽 두께, z].
+/// 물리 모양은 벽 조각 N 개와 바닥판(볼록 조각을 직접 줌): 얇은 벽은 볼록 분해 격자(2 mm)로는 속이 메워진다
+fn cup_mesh([x, y, d, hei, wall, z]: [f64; 6], col: [u8; 3], name: &str) -> MeshObj {
+    const N: usize = 24;
+    let z0 = kin::DESK_Z + z;
+    let (ro, ri) = (0.5 * d, (0.5 * d - wall).max(0.0005));
+    let at = |r: f64, k: usize, h: f64| -> V3 {
+        let t = std::f64::consts::TAU * k as f64 / N as f64;
+        [x + r * t.cos(), y + r * t.sin(), z0 + h]
+    };
+    let mut tris = vec![];
+    let mut quad = |a: V3, b: V3, c: V3, e: V3| {
+        tris.push(([a, b, c], [[0.5f32; 2]; 3]));
+        tris.push(([a, c, e], [[0.5f32; 2]; 3]));
+    };
+    let mut parts = vec![];
+    for k in 0..N {
+        let k1 = (k + 1) % N;
+        quad(at(ro, k, 0.0), at(ro, k1, 0.0), at(ro, k1, hei), at(ro, k, hei));
+        quad(at(ri, k1, wall), at(ri, k, wall), at(ri, k, hei), at(ri, k1, hei));
+        quad(at(ro, k, hei), at(ro, k1, hei), at(ri, k1, hei), at(ri, k, hei));
+        quad(at(ri, k, wall), at(ri, k1, wall), [x, y, z0 + wall], [x, y, z0 + wall]);
+        quad(at(ro, k1, 0.0), at(ro, k, 0.0), [x, y, z0], [x, y, z0]);
+        parts.push(vec![at(ro, k, 0.0), at(ro, k1, 0.0), at(ri, k, 0.0), at(ri, k1, 0.0), at(ro, k, hei), at(ro, k1, hei), at(ri, k, hei), at(ri, k1, hei)]);
+    }
+    parts.push((0..N).flat_map(|k| [at(ri, k, 0.0), at(ri, k, wall)]).collect());
+    let tex = std::sync::Arc::new(std::sync::OnceLock::new());
+    let _ = tex.set(Ok(Texture { w: 1, h: 1, rgb: col.to_vec() }));
+    MeshObj { name: name.into(), center: [x, y, z0 + 0.5 * hei], extent: [d, d, hei], dir: PathBuf::new(), scale: 1.0, yaw: 0.0, off: [x, y, z0], tris, tex_path: PathBuf::new(), tex, parts }
 }
 
 /// 한 색 누운 타원 원통(축 = 가로 yaw 방향, 길이 len, 단면 폭 wid · 높이 hei, 바닥을 책상 위 z 에): 누운 폼 원통 · 캔
@@ -266,7 +308,7 @@ fn cyl_mesh([x, y, yaw, len, wid, hei, z]: [f64; 7], col: [u8; 3], name: &str) -
     let tex = std::sync::Arc::new(std::sync::OnceLock::new());
     let _ = tex.set(Ok(Texture { w: 1, h: 1, rgb: col.to_vec() }));
     let ex = [len * c.abs() + wid * s.abs(), len * s.abs() + wid * c.abs(), hei];
-    MeshObj { name: name.into(), center: [x, y, zc], extent: ex, dir: PathBuf::new(), scale: 1.0, yaw, off: [x, y, z0], tris, tex_path: PathBuf::new(), tex }
+    MeshObj { name: name.into(), center: [x, y, zc], extent: ex, dir: PathBuf::new(), scale: 1.0, yaw, off: [x, y, z0], tris, tex_path: PathBuf::new(), tex, parts: vec![] }
 }
 
 /// 한 색 직육면체(바닥을 책상 위 z 에, 가로 중심 (x, y), z 축 회전 yaw): 폰 · 종이 · 펜처럼 납작하거나 가는 물체
@@ -283,7 +325,7 @@ fn box_mesh([x, y, yaw, lx, ly, lz, z]: [f64; 7], col: [u8; 3], name: &str) -> M
     let tex = std::sync::Arc::new(std::sync::OnceLock::new());
     let _ = tex.set(Ok(Texture { w: 1, h: 1, rgb: col.to_vec() }));
     let ex = [lx * c.abs() + ly * s.abs(), lx * s.abs() + ly * c.abs(), lz];
-    MeshObj { name: name.into(), center: [x, y, z0 + 0.5 * lz], extent: ex, dir: PathBuf::new(), scale: 1.0, yaw, off: [x, y, z0], tris, tex_path: PathBuf::new(), tex }
+    MeshObj { name: name.into(), center: [x, y, z0 + 0.5 * lz], extent: ex, dir: PathBuf::new(), scale: 1.0, yaw, off: [x, y, z0], tris, tex_path: PathBuf::new(), tex, parts: vec![] }
 }
 
 fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64, z: f64) -> Result<MeshObj, String> {
@@ -359,7 +401,7 @@ fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64, z: f6
         .collect();
     let center = [x, y, kin::DESK_Z + z + 0.5 * (hi[2] - lo[2])];
     let extent = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-    Ok(MeshObj { name: name.to_string(), center, extent, dir: dir.to_path_buf(), scale, yaw, off, tris, tex_path: texp, tex: Default::default() })
+    Ok(MeshObj { name: name.to_string(), center, extent, dir: dir.to_path_buf(), scale, yaw, off, tris, tex_path: texp, tex: Default::default(), parts: vec![] })
 }
 
 /// 이진 STL → 삼각형(꼭짓점 3 개씩, m)
@@ -597,7 +639,7 @@ pub fn hand_mesh() -> MeshObj {
         .collect();
     let tex = std::sync::Arc::new(std::sync::OnceLock::new());
     let _ = tex.set(Ok(Texture { w, h, rgb }));
-    MeshObj { name: "hand".into(), center: [0.2, 0.0, 0.09], extent: [0.41, 0.09, 0.18], dir: PathBuf::new(), scale: 1.0, yaw: 0.0, off: [0.0; 3], tris, tex_path: PathBuf::new(), tex }
+    MeshObj { name: "hand".into(), center: [0.2, 0.0, 0.09], extent: [0.41, 0.09, 0.18], dir: PathBuf::new(), scale: 1.0, yaw: 0.0, off: [0.0; 3], tris, tex_path: PathBuf::new(), tex, parts: vec![] }
 }
 
 /// 손 메쉬 놓기(그리기 변환, R 9 · p 3): 손바닥 끝을 tip 에, 팔뚝을 사람 쪽(person)으로. None 이면 책상 아래(안 보임)

@@ -340,6 +340,9 @@ pub(crate) fn hull_pieces(o: &MeshObj) -> (V3, Vec<Vec<V3>>) {
         }
     }
     let c = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
+    if !o.parts.is_empty() {
+        return (c, o.parts.iter().map(|pc| pc.iter().map(|p| kin::sub(*p, c)).collect()).collect());
+    }
     // 세계 → 원래 틀: p = Rz(-yaw)(w - off) / scale
     let (sn, cs) = o.yaw.sin_cos();
     let s = o.scale.max(1e-9);
@@ -449,16 +452,18 @@ fn scene_xml(robot: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], names: &[String], ex
             s += "\"/>\n";
         }
     }
-    let _ = writeln!(s, "  </asset>\n  <worldbody>\n    <geom name=\"desk\" type=\"plane\" pos=\"0 0 {}\" size=\"0 0 0.05\" friction=\"1 0.005 0.0001\" solref=\"0.005 1\"/>", kin::DESK_Z);
+    let _ = writeln!(s, "  </asset>\n  <worldbody>\n    <geom name=\"desk\" type=\"plane\" pos=\"0 0 {}\" size=\"0 0 0.05\" friction=\"{DESK_MU} 0.005 0.0001\" solref=\"0.005 1\"/>", kin::DESK_Z);
     let bvol = |pts: &[V3]| -> f64 {
         (0..3).map(|k| pts.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max) - pts.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min)).product::<f64>().max(1e-9)
     };
     for (i, (c, pieces, m)) in objs.iter().enumerate() {
         let _ = writeln!(s, "    <body name=\"o{i}\" pos=\"{:.6} {:.6} {:.6}\">\n      <freejoint name=\"o{i}\"/>", c[0], c[1], c[2]);
         let tot: f64 = pieces.iter().map(|p| bvol(p)).sum();
-        let contact = soft(names.get(i).map_or("", |n| n.as_str())).unwrap_or("solref=\"0.005 1\"");
+        let name = names.get(i).map_or("", |n| n.as_str());
+        let contact = soft(name).unwrap_or(HARD);
+        let mu = obj_mu * if soft(name).is_some() { SOFT_MU } else { HARD_MU };
         for (k, pts) in pieces.iter().enumerate() {
-            let _ = writeln!(s, "      <geom name=\"o{i}_{k}\" type=\"mesh\" mesh=\"o{i}_{k}\" mass=\"{:.5}\" condim=\"6\" friction=\"{obj_mu} 0.01 0.002\" {contact}/>", m * bvol(pts) / tot);
+            let _ = writeln!(s, "      <geom name=\"o{i}_{k}\" type=\"mesh\" mesh=\"o{i}_{k}\" mass=\"{:.5}\" condim=\"6\" friction=\"{mu} 0.01 0.002\" {contact}/>", m * bvol(pts) / tot);
         }
         s += "    </body>\n";
     }
@@ -534,6 +539,12 @@ pub fn soft(name: &str) -> Option<&'static str> {
     let n = name.to_lowercase();
     ["foam", "sponge"].iter().any(|k| n.contains(k)).then_some(SOFT)
 }
+/// 단단한 물체 접촉: 가벼운 물체(병뚜껑 3 g)에서도 패드가 1 mm 넘게 파고들지 않게 임피던스를 높게(기본 0.9–0.95 은 24 N 에 10 mm)
+const HARD: &str = "solref=\"0.005 1\" solimp=\"0.97 0.995 0.001\"";
+/// 미끄럼 마찰(MuJoCo 는 두 geom 가운데 큰 값): 책상 · 플라스틱 물체 0.35, 폼 0.7. 집게 패드(테이프) 는 로봇 MJCF 에서 0.6
+const DESK_MU: f64 = 0.35;
+const HARD_MU: f64 = 0.35;
+const SOFT_MU: f64 = 0.7;
 const SOFT: &str = "solref=\"0.01 1\" solimp=\"0.6 0.95 0.005\"";
 
 /// 물체 질량(kg): 이름(장면 폴더 이름 · 기억 물체 이름)에 든 낱말로 DENSITY, 없으면 150 kg/m³ × 상자 부피. 0.004–3 kg(실물 폼 원통 약 5 g).

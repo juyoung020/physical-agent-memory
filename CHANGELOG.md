@@ -5,10 +5,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
-### Changed
-- The wrist camera pose in `arm/calib/so101.json` and the sim model follow the new D435 mount (36° down), so the grasp point is at the image centre.
-
 ### Added
+- Scene line `cup`: an upright hollow cylinder open at the top (an upturned bottle cap, a cup) with a hollow physics shape.
+- `arm/scenes/real_cap.txt`: the real pick test desk with an upturned 34 mm bottle cap.
 - `--depth cam` in the sim (`--sim`, `scan`) gives the true depth made to look like a wrist D435's: minimum range, dropout on dark objects, stereo shadow bands and flying edge points.
 - `arm/scenes/real_foam.txt`: the real pick test desk (one 5 g black foam cylinder lying down, 40 mm long, 31 × 21 mm cross-section).
 - Scene line `cyl`: a lying elliptic cylinder; `box` and `cyl` take an optional name. Objects named foam or sponge have soft contacts.
@@ -142,6 +141,11 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- `plan pick` puts the fixed jaw 5 mm outside the object's edge instead of centring the object in the opening, measures the width along the closing axis from the object's points, and keeps the wrist camera up on round objects.
+- The sim matches today's real picks: stiffer contacts on light objects, plastic and desk friction 0.35, taped jaw pads 0.6.
+- The sim D435 gives patches of false depth nearer than its 170 mm minimum, as the real camera does.
+- `pam-arm drive` lets the moving jaw press the desk with the gripper servo's force and counts a key as closing on air only when it closes the gripper to under 20°.
+- The wrist camera pose in `arm/calib/so101.json` and the sim model follow the new D435 mount (36° down), so the grasp point is at the image centre.
 - The sim arm matches the real one: wrist D435 camera on the new mount, its 92 g mass and collision box, servo kp 25 N·m/rad, kv 0.068 and frictionloss 0.2 N·m (it sags like the real arm); a pick counts as lifted at 40 mm. Replayed in physics, today's real failed picks 3 and 4 fail and the real pick that held succeeds.
 - `plan pick` closes the gripper at 0.5 rad/s (the real pick that held closed over 3 s); sag is not judged on soft objects.
 - `plan pick` keeps the wrist camera up (wrist roll within ±30°) when the object fits across the jaws that way, and opens for the object's width along the closing axis.

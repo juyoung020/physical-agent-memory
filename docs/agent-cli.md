@@ -46,9 +46,9 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <
 3. **Approach.** For `front`: straight down first. If the IK has no solution, the gripper tip is tilted outwards, away from the base, by 15, 30, 45 and 60°, then by the 5° steps in between up to 75°, and last with the tilt left to the IK. For `over`, the wrist flex sits at its limit and each reachable point has one tilt, so the IK chooses the tilt (pulled weakly towards straight down) from four folded-back seeds.
 4. **Grasp pose.** For each tilt:
    1. IK puts the gripper point on the grasp spot with the gripper's x axis along the approach.
-   2. The wrist roll is chosen so the closing axis lies along the object's short axis. If the IK then fails, the roll turned by half a turn is tried.
-   3. The gripper opens to the smallest angle whose pad gap is the width plus 12 mm, plus another 20 mm (or as wide as it goes) when the object comes from a memory, whose widths can come out 1–2 cm small.
-   4. The target is shifted so that the middle of the jaw gap falls on the object's centre, and the IK runs again (three rounds).
+   2. The wrist roll is chosen so the closing axis lies along the object's short axis, within ±30° first so the wrist camera looks up; a round or square object (long and short sides within 15 %) gets roll 0. If the IK then fails, the roll turned by half a turn is tried. The width along the closing axis is the spread of the object's points projected on it (3–97 %), so a round object is as wide in every direction.
+   3. The gripper opens to the smallest angle whose pad gap is the width plus 5 mm plus the jaw margin.
+   4. The target is shifted so that the fixed jaw pad sits 5 mm outside the object's edge, and the IK runs again (three rounds).
 5. **Waypoints.**
    - `start`: the scene's start pose (the rest pose unless the scene has a `q` line).
    - `rise`: 8 cm straight up.
@@ -192,7 +192,7 @@ Without `level` a run answers in a compact form (about 0.3–1 KB): `ok`, `verdi
 
 Every level carries `first_failure` when the run fails: `t`, `kf`, `why` and `fix_mm` (the tip move that fixes it, when the failure has a direction).
 
-Failures: a joint commanded beyond its range, the program ending more than 3° from its last key, a joint (the gripper too) at its torque limit more than 3° behind for over 1 s, a joint at 80 % or more of its torque limit for over 2 s (servo overload), an arm link on the desk (over 1 N or 2 mm deep), on a non-target object (0.1 N) or on itself, pushing the target over 15 mm before grasping it (outside a closing key, where the jaws centring it may push it), the grasp check after closing, any water spilled in a pour, another object moved over 5 mm, the jaws closing on air or with one jaw only (with the parts under the pads and the miss in the object's frame or against `goal.grasp`), a drop, the target toppled (over 30°; listed before the place error, which then carries no fix), the goal lift or place not met, still holding at the end.
+Failures: a joint commanded beyond its range, the program ending more than 3° from its last key, a joint (the gripper too) at its torque limit more than 3° behind for over 1 s, a joint at 80 % or more of its torque limit for over 2 s (servo overload), an arm link on the desk (over 1 N or 2 mm deep; the moving jaw, pressed only by the gripper servo, over 50 N), on a non-target object (0.1 N) or on itself, pushing the target over 15 mm before grasping it (outside a closing key, where the jaws centring it may push it), the grasp check after closing, any water spilled in a pour, another object moved over 5 mm, the jaws closing (more than 10° in a key, to under 20°) on air or with one jaw only (with the parts under the pads and the miss in the object's frame or against `goal.grasp`), a drop, the target toppled (over 30°; listed before the place error, which then carries no fix), the goal lift or place not met, still holding at the end.
 
 ### Session commands
 

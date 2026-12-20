@@ -107,6 +107,9 @@ const DISTURB: f64 = 0.005;
 const TOPPLE_DEG: f64 = 30.0;
 /// 팔 – 책상 접촉 실패 문턱: 법선 힘(N) 또는 파고듦(m)
 const DESK_N: f64 = 1.0;
+/// 움직이는 턱 – 책상 접촉 문턱(N): 집게 서보 힘으로만 누르므로 팔이 누르는 것보다 크게 둔다
+/// (실물 병뚜껑 집기는 잡는 높이 10 mm 에서 닫을 때 턱 끝이 책상을 눌러도 쥐고 들었다. 시뮬은 같은 명령에서 17 N, 집게 서보 끝힘은 약 50 N)
+const DESK_N_JAW: f64 = 50.0;
 const DESK_DEPTH: f64 = 0.002;
 /// 생중계 간격(명령 수): 0.1 s
 const STREAM_EVERY: usize = 5;
@@ -1576,7 +1579,12 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
             }
             // 실패가 되는 접촉(쌍마다 한 번)
             let bad = match kd {
-                "arm-desk" => (c.n > DESK_N || c.depth > DESK_DEPTH).then(|| format!("{} hit the desk ({:.1} N, {:.1} mm deep)", info.pname[if info.parts[c.a] == Part::Desk { c.b } else { c.a }], c.n, c.depth * 1000.0)),
+                "arm-desk" => {
+                    let link = &info.pname[if info.parts[c.a] == Part::Desk { c.b } else { c.a }];
+                    let lim = if link.starts_with("moving_jaw") { DESK_N_JAW } else { DESK_N };
+                    c.n > lim || c.depth > DESK_DEPTH
+                }
+                .then(|| format!("{} hit the desk ({:.1} N, {:.1} mm deep)", info.pname[if info.parts[c.a] == Part::Desk { c.b } else { c.a }], c.n, c.depth * 1000.0)),
                 "arm-object" if !is_tg && c.n > 0.1 => Some(format!("{} hit {} ({:.1} N)", info.pname[if info.obj(c.a).is_some() { c.b } else { c.a }], info.pname[if info.obj(c.a).is_some() { c.a } else { c.b }], c.n)),
                 "self" if c.n > 0.1 => Some(format!("self-collision {} / {} ({:.1} N)", info.pname[c.a], info.pname[c.b], c.n)),
                 _ => None,
@@ -2021,9 +2029,10 @@ fn key_row(rig: &Rig, robot: &Robot, p: &Prog, si: usize, qm: &[f64; 6], tg: Opt
         let wz = g.ps.run_at(zc, [mid[0], mid[1]], u2).map_or(sh.wid, |e| e.1 - e.0);
         row["width_between_jaws_mm"] = json!(r1(wz * 1000.0));
         row["gap_minus_width_mm"] = json!(r1((gap - wz) * 1000.0));
-        // 빈손 닫힘: 이 구간에서 집게를 10° 넘게 닫았는데 두 턱이 대상에 없음
+        // 빈손 닫힘: 이 구간에서 집게를 10° 넘게, 20° 아래까지 닫았는데 두 턱이 대상에 없음
+        // (벌린 채 벌림만 줄이는 것은 닫기가 아님: 실물 집기는 위에서 89° → 69° 로 줄인 뒤 내려간다)
         let prev_g = if si == 0 { None } else { Some(p.segs[si - 1].q[5]) };
-        if prev_g.is_some_and(|g| g - s.q[5] > 10f64.to_radians()) {
+        if s.q[5] < 20f64.to_radians() && prev_g.is_some_and(|g| g - s.q[5] > 10f64.to_radians()) {
             let mut on = [false; 2];
             for c in rig.contacts() {
                 for k in 0..2 {

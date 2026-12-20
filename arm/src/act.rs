@@ -51,9 +51,20 @@ pub struct Obj {
     pub n_pts: usize,
     /// 모양을 물체 메시에서 잼(아니면 관측 점)
     pub from_mesh: bool,
+    /// 가로 점(가운데 c 에서, m): 닫는 축 방향 폭을 점 투영으로 잰다(둥근 물체를 상자 대각선 폭으로 키우지 않게)
+    pub outline: Vec<[f64; 2]>,
 }
 
 impl Obj {
+    /// 가로 방향 d(단위, 세계 xy) 로 잰 폭(m): 가로 점 투영의 3–97 % 범위, 점이 없으면 상자 폭
+    fn width_along(&self, d: [f64; 2]) -> f64 {
+        if self.outline.len() < 4 {
+            let (s, c) = self.yaw.sin_cos();
+            return self.len * (d[0] * c + d[1] * s).abs() + self.wid * (-d[0] * s + d[1] * c).abs();
+        }
+        let mut v: Vec<f64> = self.outline.iter().map(|p| p[0] * d[0] + p[1] * d[1]).collect();
+        pct(&mut v, 0.97) - pct(&mut v, 0.03)
+    }
     /// 세계 점이 (MARGIN 만큼 키운) 상자 안인가. (s, c) = yaw 의 sin · cos
     fn inside_sc(&self, p: &V3, m: f64, s: f64, c: f64) -> bool {
         let (dx, dy) = (p[0] - self.c[0], p[1] - self.c[1]);
@@ -121,6 +132,7 @@ pub fn load(mem: &Path, floor_z: f64) -> Result<Vec<Obj>, String> {
             bottom: kin::DESK_Z,
             n_pts: pts.len(),
             from_mesh,
+            outline: vec![],
         };
         out.push(shape(base, &pts, 30));
     }
@@ -153,6 +165,7 @@ pub fn load_scene(scene: &sim::Scene) -> Vec<Obj> {
                 bottom: m.center[2] - m.extent[2] / 2.0,
                 n_pts: pts.len(),
                 from_mesh: false,
+                outline: vec![],
             };
             // 장면 메쉬 꼭짓점은 잡음이 없다: 상자 윗면 꼭짓점 4 개로도 주축 · 폭을 잰다
             shape(base, &pts, 4)
@@ -183,7 +196,10 @@ fn shape(base: Obj, pts: &[V3], min_pts: usize) -> Obj {
         let (uc, vc) = ((u0 + u1) / 2.0, (v0 + v1) / 2.0);
         // 밑면: 집게가 쥔 물체만 점으로(놓인 물체는 책상)
         let bottom = if base.state == "held" { pct(&mut zs, 0.05) } else { base.bottom };
-        Obj { c: [c * uc - s * vc, s * uc + c * vc], yaw, len: u1 - u0, wid: v1 - v0, top: pct(&mut zs, 0.95), bottom, ..base }
+        let cx = [c * uc - s * vc, s * uc + c * vc];
+        let step = (pts.len() / 512).max(1);
+        let outline = pts.iter().step_by(step).map(|p| [p[0] - cx[0], p[1] - cx[1]]).collect();
+        Obj { c: cx, yaw, len: u1 - u0, wid: v1 - v0, top: pct(&mut zs, 0.95), bottom, outline, ..base }
     }
 }
 
@@ -420,6 +436,9 @@ pub fn objects(mem: &Path, floor_z: f64, robot_xml: &Path) -> Result<Value, Stri
     Ok(json!({"frame": "arm base: x forward, y left, z up (mm); desk top z = -15", "gripper_max_open_mm": r1(open * 1000.0), "objects": list}))
 }
 
+/// 고정 턱 패드 면과 물체 가장자리 사이(m): 실물 병뚜껑(34 mm, 3 g)은 두 턱 한가운데에 두면 움직이는 턱이 16 mm 밀다 놓쳤고 5 mm 에서 잡혔다
+const FIX_GAP: f64 = 0.005;
+
 /// 손목 카메라가 위를 보는 손목 돌림 한계(rad): 실물 집기가 성공한 돌림은 +5°
 const CAM_UP_ROLL: f64 = 0.5236;
 
@@ -468,10 +487,15 @@ fn grasp_ik_roll(robot: &Robot, ik: &Ik, g: &Gripper, t: &Obj, margin: f64, a: V
         let qa = q;
         let width_at = |r: f64| {
             let c0 = g.close_axis(&[qa[0], qa[1], qa[2], qa[3], r, 0.0]);
-            t.wid * kin::dot(c0, minor).abs() + t.len * kin::dot(c0, [t.yaw.cos(), t.yaw.sin(), 0.0]).abs()
+            let n = c0[0].hypot(c0[1]).max(1e-9);
+            t.width_along([c0[0] / n, c0[1] / n])
         };
         let mut bq = scan(lo.max(-CAM_UP_ROLL), hi.min(CAM_UP_ROLL)).1;
-        if g.pad_open(width_at(bq) + 2.0 * margin).is_none() {
+        // 둥근 · 네모난 물체(주축 · 부축 폭이 15 % 안): 어느 방향이든 폭이 같으니 카메라가 바로 위를 보는 돌림(0) 으로
+        if t.len < 1.15 * t.wid && (lo..=hi).contains(&0.0) {
+            bq = 0.0;
+        }
+        if g.pad_open(width_at(bq) + FIX_GAP + margin).is_none() {
             bq = scan(lo, hi).1;
         }
         if flip {
@@ -482,12 +506,14 @@ fn grasp_ik_roll(robot: &Robot, ik: &Ik, g: &Gripper, t: &Obj, margin: f64, a: V
         // 찾은 각이면 open_for 가 이미 잰 틈 가운데를 그대로 쓴다
         // 벌림 · 틈 가운데 모두 패드 틈으로(물체에 닿는 면): 턱 메쉬 창은 크게 벌리면 움직이는 턱을 놓친다
         // 닫는 축 위로 잰 물체 폭: 닫는 축이 부축에서 어긋난 만큼 긴 변이 더해진다
-        grip_open = g.pad_open(width_at(bq) + 2.0 * margin).unwrap_or(GRIP_RANGE.1);
+        let w = width_at(bq);
+        grip_open = g.pad_open(w + FIX_GAP + margin).unwrap_or(GRIP_RANGE.1);
         let qq = [q[0], q[1], q[2], q[3], q[4], grip_open];
-        let mid = g.pad_mid(&qq);
+        let side = g.pad_mid(&qq).signum();
         let c = g.close_axis(&qq);
-        // 틈 가운데(기준점 + c·mid)가 물체 가운데에 오도록 기준점 목표를 옮긴다
-        tgt = [t.c[0] - c[0] * mid, t.c[1] - c[1] * mid, gz];
+        // 고정 턱 패드 면(기준점)을 물체 가장자리 FIX_GAP 밖에 둔다: 움직이는 턱이 닫히며 가벼운 물체를 밀고 가는 거리가 FIX_GAP 뿐
+        let off = side * (w / 2.0 + FIX_GAP);
+        tgt = [t.c[0] - c[0] * off, t.c[1] - c[1] * off, gz];
     }
     let (qg, err) = ik(tgt, a, &q)?;
     Some((qg, tgt, err, grip_open))
