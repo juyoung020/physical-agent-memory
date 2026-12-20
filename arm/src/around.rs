@@ -31,6 +31,8 @@ const TRANSIT_TRY: usize = 12;
 const CHECK_STEP: f64 = 0.02;
 /// 그릴 장 사이 관절 움직임 상한(rad)
 const SEG_STEP: f64 = 0.08;
+/// 시작 자세에서 떠나는 길이 시작 자세의 여유보다 더 다가가도 되는 거리(m)
+const START_SLACK: f64 = 0.01;
 
 /// 아래팔부터 끝 몸체 원점이 받침에 파묻히지 않는가
 fn off_base(robot: &Robot, q: &[f64; 6]) -> bool {
@@ -94,9 +96,11 @@ pub fn safe_path(robot: &Robot, scene: &Scene, targets: &[(&'static str, V3)], v
         seeds.extend(homes);
         seeds.iter().find_map(|sd| hb.iter().find_map(|c| robot.view_ik_at(t, sd, std::slice::from_ref(c)).filter(|s| s.pos_err_m < 0.01 && ok(&full(&s.joints))).map(|s| s.joints)))
     };
-    // a → b 를 곧게 잇는 길이 내내 팔이 떨어졌나. a 가 이미 여유 안이면(책상 가까운 쉬는 자세) 그보다 더 다가가지만 않으면 된다
+    // a → b 를 곧게 잇는 길이 내내 팔이 떨어졌나. a 가 이미 여유 안이면(책상 가까운 쉬는 자세) 그보다 더 다가가지만 않으면 된다.
+    // 시작 자세(q0)에서 떠날 때는 START_SLACK 만큼 더 봐줌: 손목 카메라 몸체까지 재면 쉬는 자세가 이미 앞 물체 여유 안이라
+    // 어느 쪽으로 움직이든 처음 몇 cm 는 그보다 조금 다가가, 첫 보기 자세부터 모두 막혀 장면 0 장이 되던 것(mix1)
     let seg_ok = |a: &[f64; 6], b: &[f64; 6]| {
-        let need = (arm_gap(robot, scene, a) - 0.002).min(0.0);
+        let need = (arm_gap(robot, scene, a) - 0.002).min(0.0) - if *a == q0 { START_SLACK } else { 0.0 };
         let n = ((0..5).map(|j| (b[j] - a[j]).abs()).fold(0.0, f64::max) / CHECK_STEP).ceil().max(1.0) as usize;
         (1..=n).all(|i| {
             let q: [f64; 6] = std::array::from_fn(|j| a[j] + (b[j] - a[j]) * i as f64 / n as f64);

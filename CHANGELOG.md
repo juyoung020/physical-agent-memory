@@ -300,6 +300,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- The scan sweep leaves the rest pose again when the wrist camera starts inside an object's clearance: `arm/scenes/mix1.txt` gave 0 frames.
 - `plan pick` no longer passes a grasp that the real gripper reads as an empty close: the physics counts a hold only when the jaws stop more than 15 ticks past the empty stop, the test `pick-real` applies, so tilted grasps that pinched a bottle cap's thin wall are rejected instead of closing empty on the arm.
 - The real arm no longer reports a grasp when the gripper closes on nothing (the taped pads stop a little open), and the map only takes objects narrower than 9 cm as held, so a false grasp cannot lift a desk-sized object out of the map.
 - The real-arm map no longer merges the things beside the gripper jaws into one object that follows the arm, and no longer names jaw photos "stapler": segmentation masks drawn on the jaws are dropped ([docs/objects.md](docs/objects.md#the-robots-own-pixels)).
