@@ -63,6 +63,18 @@ pub struct Tcp {
     pub camera: String,
 }
 
+impl Tcp {
+    /// 동작 요청 한 줄 → 동작 포트, 끝나면 답 한 줄(기록 경로 "trace" 포함)
+    pub fn request(&self, req: &Value) -> Result<Value, String> {
+        let mut s = TcpStream::connect(&self.motion).map_err(|e| format!("서보 서버 {}: {e}", self.motion))?;
+        s.set_read_timeout(Some(Duration::from_secs(600))).ok();
+        writeln!(s, "{req}").map_err(|e| e.to_string())?;
+        let mut l = String::new();
+        BufReader::new(s).read_line(&mut l).map_err(|e| e.to_string())?;
+        serde_json::from_str(&l).map_err(|e| e.to_string())
+    }
+}
+
 impl Arm for Tcp {
     fn state(&mut self) -> Result<[f64; 6], String> {
         let mut s = TcpStream::connect(&self.state).map_err(|e| format!("서보 서버 {}: {e}", self.state))?;
@@ -75,13 +87,7 @@ impl Arm for Tcp {
         Ok(std::array::from_fn(|i| p[i].as_f64().unwrap_or(2047.0)))
     }
     fn stream(&mut self, ticks: &[[f64; 6]], torque_off: bool) -> Result<[f64; 6], String> {
-        let mut s = TcpStream::connect(&self.motion).map_err(|e| format!("서보 서버 {}: {e}", self.motion))?;
-        s.set_read_timeout(Some(Duration::from_secs(600))).ok();
-        let req = json!({"stream": ticks, "dt": 1.0 / crate::phys::CMD_HZ as f64, "torque_off_end": torque_off});
-        writeln!(s, "{req}").map_err(|e| e.to_string())?;
-        let mut l = String::new();
-        BufReader::new(s).read_line(&mut l).map_err(|e| e.to_string())?;
-        let v: Value = serde_json::from_str(&l).map_err(|e| e.to_string())?;
+        let v = self.request(&json!({"stream": ticks, "dt": 1.0 / crate::phys::CMD_HZ as f64, "torque_off_end": torque_off}))?;
         if v["ok"] != true {
             return Err(format!("서보 서버가 멈춤: {}", v["why"]));
         }

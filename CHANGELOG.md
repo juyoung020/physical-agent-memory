@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm sysid`: a safe excitation program for the real arm (checked in the physics), a fitter that replays real servo traces in the physics and fits each joint's servo gain, damping, friction, rotor inertia, latency, deadband, creep and load-dependent friction, and a sim-vs-real joint error check ([docs/sysid.md](docs/sysid.md)).
+- The servo server and the twin record every motion request (`keys` and `stream`) command by command (sent goals, read ticks, loads, gripper state) to `servo_trace/` / `twin_trace/` and return the trace path in their answer.
 - `pam-arm pick-check <scene.txt>`: runs `pick-real`'s whole pick against a simulated arm with the object moved up to ±15 mm / ±15°, shadows, camera error and D435 depth, and reports picks and localisation error ([docs/real-arm.md](docs/real-arm.md#pick-check-in-the-sim)).
 - `pam-arm locate`: finds an object of known shape and size in a saved wrist photo.
 - Servo server (and twin) `stream` requests: a 50 Hz command stream played as given, without interpolation.
@@ -150,6 +152,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- The simulated servos follow the fitted servo model `arm/calib/so101_dyn.json` every physics step (command latency, firmware deadband, friction creep and load-dependent friction) in `plan pick`, `drive`, scans and the twin arm; its first fit, from the real arm's hold poses, cuts the held-out elbow error from 8 to 2 ticks.
 - **호환 변경:** `plan pick` goes down to the grasp in a straight line along the approach axis and lifts straight up (waypoints every 5 / 10 mm, a `look` waypoint on the descent), and times every motion as one smooth minimum-jerk move; `physics.trajectory` also gives each command's waypoint (`wp`, `waypoints`).
 - `plan pick` prefers candidates that still pick the object when it is 2.5 mm off (`physics.position`).
 - `pam-arm pick-real` plays exactly the 50 Hz command stream the physics verified, finds the object by fitting its 3D model to the wrist photo (at a look point on the descent and again before closing), replans from where the arm is, and returns along its own path; it takes `--shape cyl`, `--yaw` and `--name` ([docs/real-arm.md](docs/real-arm.md#real-pick)).

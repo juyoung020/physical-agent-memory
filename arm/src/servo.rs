@@ -200,6 +200,8 @@ pub fn run(v: &[String]) -> Result<(), String> {
         drop(b);
         arm.log(&format!("registers {}", json!(regs)));
         eprintln!("서보 레지스터: {}", json!(regs));
+        // 동작마다 기록: 로그 옆 servo_trace/(docs/real-arm.md, pam-arm sysid)
+        arm.trace_to(std::path::Path::new(&log_path).parent().unwrap_or(std::path::Path::new(".")).join("servo_trace"), json!(regs));
     }
     let a = crate::source::ArmAddr::new(crate::source::REAL_ARM)?;
     arm.serve(&a.state, &a.motion)?;

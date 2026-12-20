@@ -9,6 +9,8 @@
 //! - 동작 포트 흐름: `{"stream":[[틱 6], ...], "dt": 0.02, "torque_off_end": bool}` 한 줄 → 같은 답. 첫 줄 = 지금 자리(80 틱 넘게 다르면 거절),
 //!   명령 k 를 (k−1)·dt ~ k·dt 초에 그대로 건다(보간 없음: `plan pick` 물리가 받은 50 Hz 명령 그대로, `pam-arm pick-real`).
 //!   닫는 흐름(마지막 집게 명령이 시작 때 집게보다 100 틱 넘게 닫힘)에서 집게 실행기가 닿음을 본다. 충돌 정지 · 정착은 키와 같다.
+//! - 동작 기록([`Arm::trace_to`] 폴더가 있으면, `pam-arm sysid` 가 읽는다): 요청마다 `<유닉스 ms>.jsonl`, 답의 "trace". 첫 줄 = 요청(시작 틱 · keys 또는 stream · 레지스터),
+//!   그다음 목표를 걸 때마다 {tc 건 시각 s, cmd 건 틱 6, tr 읽은 시각 s(읽기 가운데), read 틱 6, load 부하 6(0–1000), grip 집게 실행기 상태}, 정착도 같이, 끝 줄 = 답.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -68,11 +70,104 @@ pub struct Arm<B: Bus> {
     ring: Mutex<VecDeque<(f64, [u16; 6])>>,
     log: Mutex<std::fs::File>,
     grip: Mutex<(Phase, VecDeque<u16>)>,
+    /// 동작 기록 폴더(없으면 기록하지 않음)와 기록 첫 줄에 넣을 서보 레지스터
+    trace: Mutex<(Option<std::path::PathBuf>, Value)>,
+}
+
+/// 키 사이 최소 저크 보간: 구간 안 비율 a(0–1) → 옮겨 간 비율
+pub fn minjerk(a: f64) -> f64 {
+    a * a * a * (10.0 - 15.0 * a + 6.0 * a * a)
+}
+
+/// 키 요청의 목표(틱): 시작 틱 p0 에서 키마다 앞 키 목표 → 이 키 목표를 [앞 키 시각, 이 키 시각] 동안 최소 저크로([`Arm::run_keys`] 와 같은 식)
+pub fn goal_at(p0: &[f64; 6], keys: &[(f64, [f64; 6])], t: f64) -> [f64; 6] {
+    let (mut start, mut t_prev) = (*p0, 0.0);
+    for (tk, tgt) in keys {
+        if t < *tk {
+            let a = if tk - t_prev > 0.0 { ((t - t_prev) / (tk - t_prev)).clamp(0.0, 1.0) } else { 1.0 };
+            let m = minjerk(a);
+            return std::array::from_fn(|i| start[i] + m * (tgt[i] - start[i]));
+        }
+        start = *tgt;
+        t_prev = *tk;
+    }
+    start
+}
+
+/// 목표(틱, 소수) → 서보가 받는 정수 틱(0–4095)
+fn goal_ticks(g: &[f64; 6]) -> [u16; 6] {
+    g.map(|t| t.round().clamp(0.0, 4095.0) as u16)
+}
+
+/// 동작 하나의 기록 파일(모듈 설명)
+struct Trace {
+    path: std::path::PathBuf,
+    w: Option<std::io::BufWriter<std::fs::File>>,
+    t0: Instant,
+}
+
+impl Trace {
+    fn open(dir: Option<&std::path::Path>, head: Value) -> Trace {
+        let path = dir.map_or_else(Default::default, |d| d.join(format!("{}.jsonl", (now() * 1000.0) as u64)));
+        let w = dir.and_then(|d| std::fs::create_dir_all(d).ok()).and_then(|_| std::fs::File::create(&path).ok()).map(std::io::BufWriter::new);
+        let mut t = Trace { path, w, t0: Instant::now() };
+        t.line(&head);
+        t
+    }
+    fn line(&mut self, v: &Value) {
+        if let Some(w) = &mut self.w {
+            let _ = writeln!(w, "{v}");
+        }
+    }
+    fn t(&self) -> f64 {
+        self.t0.elapsed().as_secs_f64()
+    }
+    /// 목표 한 번: 건 시각 · 틱, 읽은 시각(읽기 가운데) · 틱 · 부하, 집게 실행기 상태
+    fn row(&mut self, tc: f64, cmd: &[u16; 6], tr: f64, read: &([u16; 6], [u16; 6]), grip: Phase) {
+        if self.w.is_none() {
+            return;
+        }
+        let g = match grip {
+            Phase::Free => "free",
+            Phase::Squeeze(..) => "squeeze",
+            Phase::Hold(_) => "hold",
+        };
+        self.line(&json!({"tc": (tc * 1e4).round() / 1e4, "cmd": cmd, "tr": (tr * 1e4).round() / 1e4, "read": read.0, "load": read.1, "grip": g}));
+    }
+    /// 끝 줄(답)을 쓰고 닫아 답에 경로를 단다
+    fn close(mut self, mut answer: Value) -> Value {
+        self.line(&json!({"end": answer}));
+        if let Some(w) = self.w.take() {
+            if w.into_inner().ok().and_then(|f| f.sync_all().ok()).is_some() {
+                answer["trace"] = json!(self.path.to_string_lossy());
+            }
+        }
+        answer
+    }
 }
 
 impl<B: Bus + 'static> Arm<B> {
     pub fn new(bus: B, log: std::fs::File) -> Arc<Arm<B>> {
-        Arc::new(Arm { bus: Mutex::new(bus), cur: Mutex::new(None), ring: Mutex::new(VecDeque::new()), log: Mutex::new(log), grip: Mutex::new((Phase::Free, VecDeque::new())) })
+        Arc::new(Arm {
+            bus: Mutex::new(bus),
+            cur: Mutex::new(None),
+            ring: Mutex::new(VecDeque::new()),
+            log: Mutex::new(log),
+            grip: Mutex::new((Phase::Free, VecDeque::new())),
+            trace: Mutex::new((None, Value::Null)),
+        })
+    }
+
+    /// 동작 요청마다 dir 에 기록(모듈 설명), 첫 줄에 서보 레지스터 regs
+    pub fn trace_to(&self, dir: std::path::PathBuf, regs: Value) {
+        *self.trace.lock().unwrap() = (Some(dir), regs);
+    }
+
+    fn open_trace(&self, mut head: Value) -> Trace {
+        let t = self.trace.lock().unwrap();
+        head["registers"] = t.1.clone();
+        head["unix"] = json!(now());
+        Trace::open(t.0.as_deref(), head)
     }
 
     /// 서보 줄을 직접 쓸 때(실물 서버가 시작할 때 레지스터를 읽는 것)
@@ -160,15 +255,23 @@ impl<B: Bus + 'static> Arm<B> {
         }
     }
 
-    /// 목표(틱, 소수) → 서보가 받는 정수 틱(0–4095)
     fn set_goal(&self, g: &[f64; 6]) {
-        self.bus.lock().unwrap().sync_goal(&g.map(|t| t.round().clamp(0.0, 4095.0) as u16));
+        self.bus.lock().unwrap().sync_goal(&goal_ticks(g));
+    }
+
+    /// 읽고 기록에 한 줄(목표 cmd 를 tc 에 건 뒤)
+    fn read_traced(&self, tr: &mut Trace, tc: f64, cmd: &[f64; 6]) -> Option<([u16; 6], [u16; 6])> {
+        let r0 = tr.t();
+        let r = self.read()?;
+        tr.row(tc, &goal_ticks(cmd), 0.5 * (r0 + tr.t()), &r, self.grip.lock().unwrap().0);
+        Some(r)
     }
 
     /// 목표 g 를 걸고 읽어 충돌 정지를 본다(목표–실제 > STOP_ERR 또는 부하 > STOP_LOAD 가 STOP_N 번 이어짐). 멈췄으면 답 JSON
-    fn guard(&self, g: &[f64; 6], bad: &mut u32, at: &str) -> Option<Value> {
+    fn guard(&self, g: &[f64; 6], bad: &mut u32, at: &str, tr: &mut Trace) -> Option<Value> {
+        let tc = tr.t();
         self.set_goal(g);
-        let (p, l) = self.read()?;
+        let (p, l) = self.read_traced(tr, tc, g)?;
         let err = (0..5).map(|i| (g[i] - p[i] as f64).abs()).fold(0.0, f64::max);
         let lmax = l[..5].iter().copied().max().unwrap_or(0);
         *bad = if err > STOP_ERR || lmax > STOP_LOAD { *bad + 1 } else { 0 };
@@ -185,9 +288,10 @@ impl<B: Bus + 'static> Arm<B> {
     pub fn run_keys(&self, keys: &[(f64, [f64; 6])], torque_off: bool) -> Value {
         let Some((p0, _)) = self.read() else { return json!({"ok": false, "why": "read fail"}) };
         self.bus.lock().unwrap().enable(&p0);
+        let mut tr = self.open_trace(json!({"start": p0, "keys": keys, "torque_off_end": torque_off}));
         let mut start = p0.map(|x| x as f64);
         let (mut t_prev, mut bad) = (0.0, 0u32);
-        let t0 = Instant::now();
+        let t0 = tr.t0;
         for (k, (tk, tgt)) in keys.iter().enumerate() {
             let dur = tk - t_prev;
             let a5 = self.cur.lock().unwrap().map_or(start[5], |c| c.0[5] as f64);
@@ -195,13 +299,13 @@ impl<B: Bus + 'static> Arm<B> {
             loop {
                 let el = t0.elapsed().as_secs_f64() - t_prev;
                 let a = if dur > 0.0 { (el / dur).clamp(0.0, 1.0) } else { 1.0 };
-                let m = a * a * a * (10.0 - 15.0 * a + 6.0 * a * a);
+                let m = minjerk(a);
                 let mut g: [f64; 6] = std::array::from_fn(|i| start[i] + m * (tgt[i] - start[i]));
                 if let Some(c) = *self.cur.lock().unwrap() {
                     g[5] = self.grip_exec(g[5], c.0[5], closing, a5);
                 }
-                if let Some(stop) = self.guard(&g, &mut bad, &format!("key {k}")) {
-                    return stop;
+                if let Some(stop) = self.guard(&g, &mut bad, &format!("key {k}"), &mut tr) {
+                    return tr.close(stop);
                 }
                 if a >= 1.0 {
                     break;
@@ -212,7 +316,7 @@ impl<B: Bus + 'static> Arm<B> {
             t_prev = *tk;
             self.log(&format!("key {k} reached {:?}", self.cur.lock().unwrap().map(|c| c.0)));
         }
-        self.finish(keys.last().map(|k| k.1), torque_off)
+        self.finish(keys.last().map(|k| k.1), torque_off, tr)
     }
 
     /// 50 Hz 명령 흐름 실행(모듈 설명): qs[0] = 시작(지금 자리와 STOP_ERR 안), 명령 k 를 (k−1)·dt ~ k·dt 초 동안 그대로 건다
@@ -225,10 +329,11 @@ impl<B: Bus + 'static> Arm<B> {
             return json!({"ok": false, "why": format!("stream start is {gap:.0} ticks from the current pose"), "pos": p0});
         }
         self.bus.lock().unwrap().enable(&p0);
+        let mut tr = self.open_trace(json!({"start": p0, "stream": qs, "dt": dt, "torque_off_end": torque_off}));
         let (a5, n) = (p0f[5], qs.len());
         let closing = qs[n - 1][5] < a5 - CLOSE_KEY;
         let mut bad = 0u32;
-        let t0 = Instant::now();
+        let t0 = tr.t0;
         loop {
             let e = t0.elapsed().as_secs_f64();
             let k = ((e / dt).floor() as usize + 1).min(n - 1);
@@ -236,8 +341,8 @@ impl<B: Bus + 'static> Arm<B> {
             if let Some(c) = *self.cur.lock().unwrap() {
                 g[5] = self.grip_exec(g[5], c.0[5], closing, a5);
             }
-            if let Some(stop) = self.guard(&g, &mut bad, &format!("sample {k}/{n}")) {
-                return stop;
+            if let Some(stop) = self.guard(&g, &mut bad, &format!("sample {k}/{n}"), &mut tr) {
+                return tr.close(stop);
             }
             let next = k as f64 * dt;
             if k == n - 1 {
@@ -251,23 +356,26 @@ impl<B: Bus + 'static> Arm<B> {
             std::thread::sleep(Duration::from_secs_f64((next - t0.elapsed().as_secs_f64()).max(0.001)));
         }
         self.log(&format!("stream {n} samples done {:?}", self.cur.lock().unwrap().map(|c| c.0)));
-        self.finish(Some(qs[n - 1]), torque_off)
+        self.finish(Some(qs[n - 1]), torque_off, tr)
     }
 
     /// 끝: 정착(팔 관절이 0.2 s 동안 3 틱 안, 1.5 s 까지; 쥐고 있으면 실행기가 계속 쥔다) · torque_off 면 토크 끔 · 답
-    fn finish(&self, goal: Option<[f64; 6]>, torque_off: bool) -> Value {
+    fn finish(&self, goal: Option<[f64; 6]>, torque_off: bool, mut tr: Trace) -> Value {
         let mut out = json!({"ok": true});
         let t1 = Instant::now();
         let (mut last, mut still0): (Option<[u16; 6]>, Option<Instant>) = (None, None);
+        // 기록용: 지금 걸린 목표(쥐고 있으면 실행기가 바꾼 것)
+        let mut g = goal.unwrap_or_default();
         while t1.elapsed() < Duration::from_millis(1500) {
             if matches!(self.grip.lock().unwrap().0, Phase::Hold(_)) {
                 if let (Some(c), Some(k)) = (*self.cur.lock().unwrap(), goal) {
-                    let mut g = k;
+                    g = k;
                     g[5] = self.grip_exec(g[5], c.0[5], false, c.0[5] as f64);
                     self.set_goal(&g);
                 }
             }
-            if let Some((p, _)) = self.read() {
+            let tc = tr.t();
+            if let Some((p, _)) = self.read_traced(&mut tr, tc, &g) {
                 if last.is_some_and(|l| (0..5).all(|i| (p[i] as i32 - l[i] as i32).abs() <= 3)) {
                     let s0 = *still0.get_or_insert_with(Instant::now);
                     if s0.elapsed() >= Duration::from_millis(200) {
@@ -290,7 +398,7 @@ impl<B: Bus + 'static> Arm<B> {
             g.1.clear();
         }
         out["pos"] = json!(self.cur.lock().unwrap().map(|c| c.0));
-        out
+        tr.close(out)
     }
 
     /// 상태 · 동작 포트를 연다(주소 = host:port, 이 컴퓨터 안에서만 받도록 127.0.0.1 을 쓴다)
@@ -491,6 +599,33 @@ mod tests {
         // 지금 자리와 먼 흐름은 거절
         let far: Vec<[f64; 6]> = vec![[2300.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0]; 3];
         assert_eq!(a.run_stream(&far, 0.02, false)["ok"], false);
+    }
+
+    #[test]
+    fn trace_records_every_goal() {
+        let (a, _, path) = arm(None, 0.0);
+        let dir = path.with_extension("trace");
+        a.trace_to(dir.clone(), json!([{"id": 1, "cw_dead": 1}]));
+        let r = a.run_keys(&[(0.2, [2100.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0])], false);
+        let f = r["trace"].as_str().expect("trace 경로");
+        let lines: Vec<Value> = std::fs::read_to_string(f).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines[0]["start"][0], 2047);
+        assert_eq!(lines[0]["registers"][0]["cw_dead"], 1);
+        let rows: Vec<&Value> = lines.iter().filter(|l| l.get("tc").is_some()).collect();
+        assert!(rows.len() >= 10, "{}", rows.len());
+        assert!(rows.windows(2).all(|w| w[0]["tc"].as_f64() <= w[1]["tc"].as_f64() && w[0]["tc"].as_f64() <= w[0]["tr"].as_f64()));
+        assert_eq!(rows.last().unwrap()["cmd"][0], 2100);
+        assert!(lines.last().unwrap()["end"]["ok"] == true);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn goal_at_follows_keys() {
+        let keys = [(1.0, [100.0; 6]), (2.0, [50.0; 6])];
+        assert_eq!(goal_at(&[0.0; 6], &keys, 0.0), [0.0; 6]);
+        assert!((goal_at(&[0.0; 6], &keys, 0.5)[0] - 50.0).abs() < 1e-9);
+        assert_eq!(goal_at(&[0.0; 6], &keys, 1.0), [100.0; 6]);
+        assert_eq!(goal_at(&[0.0; 6], &keys, 5.0), [50.0; 6]);
     }
 
     #[test]

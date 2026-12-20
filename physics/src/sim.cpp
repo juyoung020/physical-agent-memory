@@ -189,6 +189,15 @@ int pp_world_contact_force(const pp_world* w, int i, double force[3], double* no
 
 int pp_world_actuator_force(const pp_world* w, double* out) { return copy_out(out, w->w.actuator_force, w->m->nu); }
 
+int pp_world_set_dof_frictionloss(pp_world* w, int dof, double v) {
+  mjModel* m = w->m;
+  if (dof < 0 || dof >= m->nv || !(v > 0)) return -1;
+  // 엔진은 mjModel 배열을 그대로 가리킨다(host.cpp): 다음 단계부터 이 값. 0 이 아닌 값끼리만 바꿔 구속 행 수는 그대로
+  if (m->dof_frictionloss[dof] == 0) return -1;
+  m->dof_frictionloss[dof] = v;
+  return 0;
+}
+
 int pp_world_set_applied(pp_world* w, const double* qfrc) {
   const int nv = w->m->nv;
   for (int i = 0; i < nv; i++) w->w.qfrc_applied[i] = qfrc[i];

@@ -56,6 +56,11 @@ target/release/pam-arm drive arm/scenes/pick.txt --run prog.json --view 8592
 # 실물 팔 서보 서버: 관절값 7755 · 동작 7757 (docs/real-arm.md)
 target/release/pam-arm servo COM12
 
+# 시뮬 서보 모델을 실물 팔에 맞추기: 들뜸 프로그램 → 보내기 → 그 기록으로 맞추기 (docs/sysid.md)
+target/release/pam-arm sysid record-plan
+target/release/pam-arm sysid send data/sysid/plan.json
+target/release/pam-arm sysid fit data/servo_trace/<기록>.jsonl
+
 # 실물 팔, 읽기만: 관절값(7755) · 손목 사진(7756) → 기억 · 뷰어
 # (손목 카메라 보정 arm/calib/so101.json 을 읽음. 푸는 법: pam-arm calib, docs/calibration.md)
 target/release/pam-arm --live --arm <팔>:7755 --depth cam \
