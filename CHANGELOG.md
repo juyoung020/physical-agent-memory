@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `--depth cam` in the sim (`--sim`, `scan`) gives the true depth made to look like a wrist D435's: minimum range, dropout on dark objects, stereo shadow bands and flying edge points.
 - `arm/scenes/real_foam.txt`: the real pick test desk (one 5 g black foam cylinder lying down, 40 mm long, 31 × 21 mm cross-section).
 - Scene line `cyl`: a lying elliptic cylinder; `box` and `cyl` take an optional name. Objects named foam or sponge have soft contacts.
 - `plan pick` commands every waypoint with servo sag compensation; its physics run and exported program use these commands.

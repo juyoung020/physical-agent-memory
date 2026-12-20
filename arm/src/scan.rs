@@ -197,7 +197,15 @@ fn render(o: &Opt, dir: &Path) -> Result<(usize, serde_json::Value), String> {
         let qb: [f64; 6] = std::array::from_fn(|j| q[j] + a * (qn[j] - q[j]));
         let q = &qb;
         let cam = robot.camera(q);
-        let mut pred = dp.depth(&shot.rgb, 640, 480, &format!("scan/{k}"), &cam, &intr)?.ok_or("깊이 모델이 깊이를 내지 않음(--depth)")?;
+        if dp.is_camera() {
+            dp.give(Some(&crate::depth::d435_sim(&shot.depth_mm, &shot.rgb, 640, 480, intr.f)));
+        }
+        // 깊이 카메라는 유효 화소가 모자란 장(너무 가까움)을 깊이 없이 보낸다: 그 장은 건너뛴다(실물 --live 와 같음)
+        let mut pred = match dp.depth(&shot.rgb, 640, 480, &format!("scan/{k}"), &cam, &intr)? {
+            Some(p) => p,
+            None if dp.is_camera() => continue,
+            None => return Err("깊이 모델이 깊이를 내지 않음(--depth)".into()),
+        };
         ev.frame(&pred, &shot.depth_mm, 640, 480, &cam, &intr);
         for (j, (_, c, e)) in places.iter().enumerate() {
             viewed[j] += place_viewed(&cam, &intr, &shot.depth_mm, [c[0], c[1], c[2] + 0.5 * e[2]]) as u32;

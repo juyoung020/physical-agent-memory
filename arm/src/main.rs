@@ -426,7 +426,10 @@ fn main() {
                 "gt" => Some(gt),
                 "none" => None,
                 _ => {
-                    // 모델 깊이: 정답과 비교해 쌓고, 뷰어에는 모델 깊이를 보낸다
+                    // 모델 깊이 · 시뮬 D435 깊이(cam): 정답과 비교해 쌓고, 뷰어에는 그 깊이를 보낸다
+                    if dp.is_camera() {
+                        dp.give(Some(&depth::d435_sim(&gt, &shot.rgb, 640, 480, intr.f)));
+                    }
                     let p = dp.depth(&shot.rgb, 640, 480, &format!("sim/{k}"), &cam, &intr).unwrap_or_else(|e| fail(&e));
                     if let Some(p) = &p {
                         ev.frame(p, &gt, 640, 480, &cam, &intr);

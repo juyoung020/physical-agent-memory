@@ -83,6 +83,11 @@ impl Provider {
         }
     }
 
+    /// 깊이 카메라 공급자인가(시뮬은 정답 깊이로 만든 D435 깊이를 넘긴다: d435_sim)
+    pub fn is_camera(&self) -> bool {
+        matches!(self, Provider::Camera(_))
+    }
+
     /// 깊이 카메라 공급자에 이번 장면의 깊이를 넘긴다(다른 공급자는 무시)
     pub fn give(&mut self, d: Option<&[u16]>) {
         if let Provider::Camera(slot) = self {
@@ -110,6 +115,65 @@ impl Provider {
             }
         }
     }
+}
+
+/// 시뮬 D435 깊이: 정답 깊이(mm)를 실물 D435(컬러에 맞춘 깊이, 640×480)처럼 망가뜨린다. 실물 팔(`--depth cam`)과 같은 길을 시뮬에서 탄다.
+/// - 최소 거리 D435_MIN_MM 보다 가깝거나 3 m 보다 멀면 0
+/// - 어두운 화소(밝기 < 40, 검은 폼 · 검은 천): 적외선 무늬가 안 맺혀 D435_DARK_DROP 몫이 0 (실물 검은 폼 58–84 %)
+/// - 스테레오 가림: 왼쪽 적외선 눈에만 보이는 띠(앞 물체 왼쪽 가장자리 너머 f·B·(1/z_앞 − 1/z_뒤) 화소)가 0
+/// - 가장자리 날림 점: 앞뒤 차이가 3 % 넘는 경계 화소의 절반이 앞뒤 사이 값
+/// 무작위는 화소 번호 해시라 같은 장면이면 같은 결과
+pub fn d435_sim(gt: &[u16], rgb: &[u8], w: usize, h: usize, f: f64) -> Vec<u16> {
+    const D435_MIN_MM: u16 = 170;
+    const D435_MAX_MM: u16 = 3000;
+    const D435_DARK_DROP: f64 = 0.7;
+    const BASELINE_M: f64 = 0.05;
+    let hash = |i: usize, salt: u64| -> f64 {
+        let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ salt;
+        x ^= x >> 31;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 29;
+        (x >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut out = gt.to_vec();
+    for v in 0..h {
+        for u in 0..w {
+            let i = v * w + u;
+            let z = gt[i];
+            if z == 0 {
+                continue;
+            }
+            if !(D435_MIN_MM..=D435_MAX_MM).contains(&z) {
+                out[i] = 0;
+                continue;
+            }
+            let lum = (rgb[3 * i] as u32 * 3 + rgb[3 * i + 1] as u32 * 6 + rgb[3 * i + 2] as u32) / 10;
+            if lum < 40 && hash(i, 1) < D435_DARK_DROP {
+                out[i] = 0;
+                continue;
+            }
+            // 가림 띠: 오른쪽으로 앞 물체가 있고 그 시차 차이 안이면 왼쪽 눈만 본다
+            let zf = z as f64 * 1e-3;
+            let reach = ((f * BASELINE_M * (1.0 / 0.17 - 1.0 / zf)).max(0.0) as usize).min(120);
+            let shadow = (1..=reach).take_while(|k| u + k < w).any(|k| {
+                let z2 = gt[i + k];
+                z2 != 0 && (z2 as f64) < z as f64 * 0.97 && (k as f64) < f * BASELINE_M * (1.0 / (z2 as f64 * 1e-3) - 1.0 / zf)
+            });
+            if shadow {
+                out[i] = 0;
+                continue;
+            }
+            // 가장자리 날림 점
+            if u + 1 < w && gt[i + 1] != 0 {
+                let z2 = gt[i + 1];
+                if (z2 as f64 - z as f64).abs() > 0.03 * z.min(z2) as f64 && hash(i, 2) < 0.5 {
+                    let t = hash(i, 3);
+                    out[i] = (z as f64 * (1.0 - t) + z2 as f64 * t).round() as u16;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 깊이 카메라 장의 유효 화소 몫이 이보다 작으면 그 장은 깊이 없이 보냄: 최소 거리(D435 약 15 cm)보다 가까우면 화면 대부분이 0 이고
