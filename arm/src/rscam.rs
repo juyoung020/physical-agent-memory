@@ -1,8 +1,9 @@
 //! `pam-arm camera [--lib <realsense2 라이브러리>]`: 손목 D435 카메라 서버(127.0.0.1:7756). librealsense 2 의 C API 를 실행 때 불러 쓴다.
 //!
 //! 컬러 · 깊이 640 × 480 초당 15 장(USB 2 에서도 되는 설정), 깊이는 librealsense 의 align 으로 컬러 화소에 맞춘다.
-//! 요청 한 줄(`frame`)마다 요청 뒤에 찍힌 다음 장을 보낸다: 머리 한 줄 `{"bytes": JPEG 길이, "depth_bytes": 640·480·2, "pos_at_frame": [틱 6]}`
-//! + JPEG(품질 90) + 깊이(u16 mm, 0 = 모름). `pos_at_frame` 은 서보 서버(7755)에 사진 찍은 시각을 물어 받은 관절 틱이다. 한 장 보내고 연결을 닫는다.
+//! 요청 한 줄(`frame`)마다 요청 뒤에 찍힌 다음 장을 보낸다: 머리 한 줄 `{"bytes": JPEG 길이, "depth_bytes": 640·480·2, "t": 찍은 시각, "pos_at_frame": [틱 6]}`
+//! + JPEG(품질 90) + 깊이(u16 mm, 0 = 모름). 찍은 시각 = 사진을 내놓은 시각 − [`CAM_LAG_S`](실측), `pos_at_frame` 은 서보 서버(7755)에 그 시각을 물어
+//! 받은 관절 틱이다. 한 장 보내고 연결을 닫는다.
 //! 사진 서버([`Frames`])는 쌍둥이 팔(`pam-arm twin`, 시뮬 렌더)도 같이 쓴다.
 use serde_json::{Value, json};
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
@@ -45,7 +46,6 @@ struct Rs {
     get_frame_width: unsafe extern "C" fn(P, *mut Err) -> c_int,
     get_frame_height: unsafe extern "C" fn(P, *mut Err) -> c_int,
     get_frame_stride_in_bytes: unsafe extern "C" fn(P, *mut Err) -> c_int,
-    get_frame_timestamp: unsafe extern "C" fn(P, *mut Err) -> f64,
     release_frame: unsafe extern "C" fn(P),
     get_error_message: unsafe extern "C" fn(Err) -> *const c_char,
     free_error: unsafe extern "C" fn(Err),
@@ -119,7 +119,6 @@ impl Rs {
             get_frame_width: f!("rs2_get_frame_width"),
             get_frame_height: f!("rs2_get_frame_height"),
             get_frame_stride_in_bytes: f!("rs2_get_frame_stride_in_bytes"),
-            get_frame_timestamp: f!("rs2_get_frame_timestamp"),
             release_frame: f!("rs2_release_frame"),
             get_error_message: f!("rs2_get_error_message"),
             free_error: f!("rs2_free_error"),
@@ -149,8 +148,11 @@ pub struct Frames {
 /// 마지막 사진: (찍은 시각 unix s, 받은 시각, JPEG, 깊이 mm)
 type Shot = (f64, f64, Arc<Vec<u8>>, Arc<Vec<u16>>);
 
-/// USB 2 로 사진 한 장이 PC 에 닿는 시간(s): 카메라 시계가 없을 때 찍은 시각 = 받은 시각 − 이것. 쌍둥이 카메라도 이만큼 늦게 내놓는다
-pub const USB_LAG_S: f64 = 0.07;
+/// 사진을 찍은 순간에서 이 서버가 그 장을 내놓기(JPEG 로 줄인 뒤)까지(s): 찍은 시각 = 내놓은 시각 − 이것. 쌍둥이 카메라도 이만큼 늦게 내놓는다.
+/// 실측(2026-12-21, 손목 D435 USB 2 · 15 fps, 166 s 훑기 2582 장): 움직이는 장면의 깊이 점이 멈춘 장면 점과 가장 잘 겹치는 지연 0.12–0.14 s,
+/// 관절마다(어깨 회전 · 팔꿈치 · 손목 굽힘 · 손목 돌림) + 방향 · − 방향 장면의 책상 높이가 같아지는 지연 0.12–0.14 s.
+/// librealsense 의 사진 시각(윈도, UVC 메타데이터 없음)은 내놓는 순간 쪽 시각이라(그 시각으로 물은 관절값 = 내놓을 때의 관절값) 찍은 시각은 이 상수로 정한다
+pub const CAM_LAG_S: f64 = 0.13;
 
 impl Frames {
     /// addr 에서 요청을 받기 시작한다. state = 서보 상태 주소(pos_at_frame)
@@ -161,11 +163,13 @@ impl Frames {
         Ok(sh)
     }
 
-    /// 새 사진: 찍은 시각 t, RGB8 W × H, 컬러에 맞춘 깊이(mm). JPEG(품질 90)으로 줄여 두고 기다리는 요청을 깨운다
-    pub fn publish(&self, t: f64, rgb: &[u8], depth: Vec<u16>) -> Result<(), String> {
+    /// 새 사진: RGB8 W × H, 컬러에 맞춘 깊이(mm). JPEG(품질 90)으로 줄여 두고 기다리는 요청을 깨운다.
+    /// t = 찍은 시각(쌍둥이: 그린 순간), None 이면 지금(내놓는 시각) − [`CAM_LAG_S`]
+    pub fn publish(&self, t: Option<f64>, rgb: &[u8], depth: Vec<u16>) -> Result<(), String> {
         let mut jpg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 90).encode(rgb, W as u32, H as u32, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())?;
-        *self.last.lock().unwrap() = Some((t, crate::source::now(), Arc::new(jpg), Arc::new(depth)));
+        let now = crate::source::now();
+        *self.last.lock().unwrap() = Some((t.unwrap_or(now - CAM_LAG_S), now, Arc::new(jpg), Arc::new(depth)));
         self.cv.notify_all();
         Ok(())
     }
@@ -202,7 +206,7 @@ impl Frames {
         }
         let (t, _, jpg, depth) = g.clone().unwrap();
         drop(g);
-        let head = json!({"bytes": jpg.len(), "depth_bytes": depth.len() * 2, "pos_at_frame": self.pos_at(t)});
+        let head = json!({"bytes": jpg.len(), "depth_bytes": depth.len() * 2, "t": t, "pos_at_frame": self.pos_at(t)});
         let mut buf = format!("{head}\n").into_bytes();
         buf.extend_from_slice(&jpg);
         for d in depth.iter() {
@@ -251,7 +255,7 @@ pub fn run(v: &[String]) -> Result<(), String> {
             let al = (rs.wait_for_frame)(queue.1, 5000, &mut e);
             rs.check(e, "맞춘 사진")?;
             let n = (rs.embedded_frames_count)(al, &mut e);
-            let (mut rgb, mut depth, mut t_cam) = (None, None, 0.0);
+            let (mut rgb, mut depth) = (None, None);
             for i in 0..n {
                 let f = (rs.extract_frame)(al, i, &mut e);
                 if f.is_null() {
@@ -268,7 +272,6 @@ pub fn run(v: &[String]) -> Result<(), String> {
                         for y in 0..H {
                             v.extend_from_slice(std::slice::from_raw_parts(data.add(y * stride), W * 3));
                         }
-                        t_cam = (rs.get_frame_timestamp)(f, &mut e) / 1000.0;
                         rgb = Some(v);
                     } else if st == STREAM_DEPTH {
                         let mut v = Vec::with_capacity(W * H);
@@ -283,10 +286,8 @@ pub fn run(v: &[String]) -> Result<(), String> {
             }
             (rs.release_frame)(al);
             let (Some(rgb), Some(depth)) = (rgb, depth) else { continue };
-            // 찍은 시각: 카메라 시계(전역 시각)가 PC 시계와 2 s 안이면 그것, 아니면 받은 시각 − 70 ms(USB 2 전송)
-            let now = crate::source::now();
-            let t = if (t_cam - now).abs() < 2.0 { t_cam } else { now - USB_LAG_S };
-            frames.publish(t, &rgb, depth)?;
+            // 찍은 시각 = 내놓는 시각 − CAM_LAG_S(publish 가 JPEG 로 줄인 뒤 정함)
+            frames.publish(None, &rgb, depth)?;
         }
     }
 }
