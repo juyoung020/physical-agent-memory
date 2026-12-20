@@ -1,6 +1,6 @@
-//! `pam-arm pick-check <장면.txt> [--trials N] [--seed S]`: `pam-arm pick-real` 의 집기(`real::pick`, 같은 코드)를 시뮬 팔로 끝까지 돌려 본다.
+//! `pam-arm pick-check <장면.txt> [--trials N] [--seed S] [--offset mm]`: `pam-arm pick-real` 의 집기(`real::pick`, 같은 코드)를 시뮬 팔로 끝까지 돌려 본다.
 //!
-//! 장면의 물체 하나가 믿는 자리다. 시도마다 진짜 물체를 ±15 mm · ±15° 안에서 무작위로 옮겨 놓고(믿는 자리는 그대로),
+//! 장면의 물체 하나가 믿는 자리다. 시도마다 진짜 물체를 ±offset(기본 15 mm) · ±15° 안에서 무작위로 옮겨 놓고(믿는 자리는 그대로),
 //! 시뮬 팔([`SimArm`])이 실물 서보 서버와 같은 규약으로 움직인다:
 //! - 흐름: 받은 틱 명령을 모델 각으로 되돌려 50 Hz 마다 물리(`phys::PhysScene::command`)에 그대로 건다. 서보 서버처럼 목표–실제가
 //!   80 틱 넘게 세 번 이어지면 멈추고, 닫는 흐름 뒤에는 집게 실행기가 쥐며, 끝에 정착을 기다린다.
@@ -8,7 +8,7 @@
 //!   빛 하나의 그림자(빛 쪽에서 그린 깊이로 그림자 지도), 흐림 · 잡음, D435 깊이(`depth::d435_sim`: 17 cm 안 없음 · 가짜 덩어리)를 얹는다.
 //!
 //! 끝에 성공(쥐고 40 mm 넘게 들림) 수, 그만둔 까닭, 다시 보기마다 찾은 자리와 그 순간 진짜 자리의 차(준비 · 집는 높이 따로)를 낸다.
-//! 시도 FAR 번은 물체를 찾는 범위 밖(40 mm)에 놓아 그만두는지(그림자 · 집게를 물체로 잡지 않는지) 본다.
+//! 시도 FAR 번은 물체를 넓게 찾는 범위 밖(90 mm)에 놓아 그만두는지(그림자 · 집게를 물체로 잡지 않는지) 본다.
 use crate::grip::Grip;
 use crate::locate::Shape;
 use crate::phys;
@@ -40,7 +40,7 @@ pub(crate) const START_DEG: [f64; 5] = [0.0, -76.94, 52.97, 85.85, 0.0];
 const SETTLE_MOVE: f64 = 0.001;
 /// 찾는 범위 밖 시도 수 · 거리(m)
 const FAR: usize = 2;
-const FAR_D: f64 = 0.04;
+const FAR_D: f64 = 0.09;
 
 /// 결정적 난수(xorshift)
 struct Rng(u64);
@@ -229,7 +229,7 @@ impl Arm for SimArm<'_> {
         let depth = crate::depth::d435_sim(&shot.depth_mm, &out, w, h, intr.f);
         let p = self.ps.obj_pos(self.target);
         self.truth.push([p[0], p[1], self.yaw0() + self.ps.obj_yaw(self.target)]);
-        Ok(Photo { rgb: out, w, h, depth: Some(depth), ticks })
+        Ok(Photo { rgb: out, w, h, depth: Some(depth), ticks, id: self.truth.len() as u64 })
     }
 }
 
@@ -260,9 +260,10 @@ fn stats(v: &mut [f64]) -> Value {
 }
 
 pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
-    let scene_path = PathBuf::from(v.get(1).ok_or("pam-arm pick-check <장면.txt> [--trials N] [--seed S]")?);
+    let scene_path = PathBuf::from(v.get(1).ok_or("pam-arm pick-check <장면.txt> [--trials N] [--seed S] [--offset mm]")?);
     let opt = |k: &str| v.iter().position(|a| a == k).and_then(|i| v.get(i + 1)).and_then(|s| s.parse::<u64>().ok());
     let trials = opt("--trials").unwrap_or(20) as usize;
+    let off = opt("--offset").unwrap_or(15) as f64 / 1000.0;
     let mut rng = Rng(opt("--seed").unwrap_or(1).max(1).wrapping_mul(0x2545_F491_4F6C_DD1D));
     let (shape, c0, yaw0, col, name) = first_object(&scene_path)?;
     // 장면의 책상 · 팔 색 줄은 진짜 장면에 그대로(실물 흰 책상처럼 그린다)
@@ -283,14 +284,14 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     let mut fails: std::collections::BTreeMap<String, usize> = Default::default();
     for k in 0..trials + FAR {
         let far = k >= trials;
-        // 진짜 물체: 시도 0 = 믿는 자리 그대로, 나머지 ±15 mm · ±15°, 끝 FAR 번 = 찾는 범위 밖
+        // 진짜 물체: 시도 0 = 믿는 자리 그대로, 나머지 ±offset · ±15°, 끝 FAR 번 = 넓게 찾는 범위 밖
         let (dx, dy, dyaw) = if far {
             let a = rng.next() * std::f64::consts::TAU;
             (FAR_D * a.cos(), FAR_D * a.sin(), 0.0)
         } else if k == 0 {
             (0.0, 0.0, 0.0)
         } else {
-            (0.015 * rng.sym(), 0.015 * rng.sym(), 15f64.to_radians() * rng.sym())
+            (off * rng.sym(), off * rng.sym(), 15f64.to_radians() * rng.sym())
         };
         let cam_err = (
             [CAM_ERR_P * rng.gauss(), CAM_ERR_P * rng.gauss(), CAM_ERR_P * rng.gauss()],
@@ -341,11 +342,9 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
         let secs = t0.elapsed().as_secs_f64();
         // 다시 보기 사진마다 찾은 자리 − 그 순간 진짜 자리
         let mut errs = vec![];
-        let mut shot = 0usize;
         for e in &log {
             let Some(tag) = e["look"].as_str() else { continue };
-            let tr = arm.truth.get(shot).copied();
-            shot += 1;
+            let tr = e["photo"].as_u64().and_then(|i| arm.truth.get(i as usize - 1)).copied();
             let (Some(tr), Some(f)) = (tr, e["found"]["c_mm"].as_array()) else { continue };
             let d = (f[0].as_f64().unwrap_or(0.0) / 1000.0 - tr[0]).hypot(f[1].as_f64().unwrap_or(0.0) / 1000.0 - tr[1]) * 1000.0;
             errs.push(json!({"look": tag, "err_mm": (d * 10.0).round() / 10.0}));

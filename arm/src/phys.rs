@@ -1189,6 +1189,9 @@ impl<'m> PhysScene<'m> {
         let w0 = self.warnings;
         let mut knocked = false;
         let mut stopped = None;
+        // 닫아 쥔 순간의 집게 틱. 실물 pick-real 처럼 빈손 닫힘 + 문턱(kin::grip_holds) 안이면 빈손으로 보고 거기서 멈춘다(실물은 다시 벌린다)
+        let mut closed_tick = None;
+        let mut closed_empty = false;
         // 닫기 전 구간(그 뒤는 물체가 집게와 함께 움직인다)
         let close_k = wps.iter().position(|w| w.0 == "close").unwrap_or(wps.len());
         let mut i = 1;
@@ -1202,6 +1205,12 @@ impl<'m> PhysScene<'m> {
             // 닫아 조인 뒤(끝까지 닫는 명령 0.2 s)부터는 쥐고 있기: 과부하 보호(80 %, 2 s) 아래 힘으로
             if wps[s].0 == "close" {
                 self.hold_grip();
+                let g = self.arm()[5];
+                closed_tick = Some(kin::grip_rad_to_ticks(g));
+                if !kin::grip_holds(g) {
+                    closed_empty = true;
+                    break;
+                }
             }
             // 쥐고 0.2 s 뒤 집게 틀에서 본 물체 자세가 미끄럼 기준
             if wps[s].0 == "close" {
@@ -1224,7 +1233,8 @@ impl<'m> PhysScene<'m> {
         self.w.forward();
         let (pads, on_desk) = self.grip_state(target);
         let lift = self.pose(target).0[2] - z0;
-        let held = pads[0] && pads[1] && !on_desk;
+        // 쥠 = 두 패드가 물체에 닿고 물체가 책상에서 떨어졌고, 집게가 빈손 닫힘보다 벌어져 멈춤(실물 pick-real 이 든 뒤 보는 것과 같은 판정)
+        let held = pads[0] && pads[1] && !on_desk && kin::grip_holds(self.arm()[5]);
         let lifted = lift >= LIFT_OK;
         let t_main = self.w.time() - t0;
         // 흔들기 확인: 들었고 아직 실패가 없을 때만. 든 자세 ↔ 쥔 자리 쪽 SHAKE_FRAC 두 번, 그다음 그대로. 끝에도 쥐고 들려 있어야 한다
@@ -1252,6 +1262,8 @@ impl<'m> PhysScene<'m> {
             Some("knocked")
         } else if let (Some(_), Some(f)) = (stopped, fatal.get()) {
             Some(f)
+        } else if closed_empty {
+            Some("closed_empty")
         } else if !held {
             Some("not_held")
         } else if !lifted {
@@ -1288,6 +1300,7 @@ impl<'m> PhysScene<'m> {
             "jaw_pads_touching": pads,
             "lifted": lifted,
             "lift_mm": r1(lift * 1000.0),
+            "closed_grip_tick": closed_tick.map(|t| t.round()),
             "held_after_shake": after_shake,
             "slip_mm": r1(slip * 1000.0),
             "sag_deg": r1(sag),

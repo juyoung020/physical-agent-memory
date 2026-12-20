@@ -14,11 +14,9 @@ const CLEAR_MARGIN: f64 = 0.01;
 /// 실물 팔: 물체 크기를 모르니 집게 끝 둘레 이 상자(반 크기, m)를 쥔 물체로 본다
 const REAL_HALF: V3 = [0.04, 0.04, 0.05];
 /// 실물 쥠 판정(턱 틈, m): 닫다가 두 패드 틈이 빈손 닫힘 틈보다 이만큼 넘게 넓은 채 멈추면 물체에 막힌 것(머그 테 8–10 mm 도 잡힘).
-/// 실물 집게는 패드 테이프 때문에 빈손으로도 끝까지 닫히지 않고 EMPTY_TICK 에서 멈춘다: 그 틈을 쥠으로 보면
+/// 실물 집게는 패드 테이프 때문에 빈손으로도 끝까지 닫히지 않고 kin::GRIP_EMPTY_TICK 에서 멈춘다: 그 틈을 쥠으로 보면
 /// 허공에서 닫을 때마다 쥠이 되어, 지도가 집게 둘레 기억 물체를 떼어 들고 간다
 const REAL_OVER_EMPTY: f64 = 0.0025;
-/// 실물 집게가 빈손으로 끝까지 닫혀 멈추는 틱(테이프 감은 패드, 2026-12-20 측정 1351–1354)
-const EMPTY_TICK: f64 = 1354.0;
 /// 쥐기 전 닫는 움직임: 최근 REAL_WINDOW_S 초 안에 이만큼 넘게 닫혔어야 함
 const REAL_CLOSING: f64 = 0.2;
 const REAL_WINDOW_S: f64 = 1.5;
@@ -139,7 +137,7 @@ impl RealTracker {
             None => {
                 let top = self.hist.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
                 let still = prev.is_some_and(|p| (g - p).abs() < REAL_STILL);
-                let empty = self.gap(kin::GRIP_RAD0 + (EMPTY_TICK - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0);
+                let empty = self.gap(kin::GRIP_RAD0 + (kin::GRIP_EMPTY_TICK - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0);
                 if still && top - g > REAL_CLOSING && gap > empty + REAL_OVER_EMPTY {
                     // 물체 틀: 원점 = 지금 집게 끝, 축 = 세계 축
                     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -182,12 +180,12 @@ mod tests {
 
     #[test]
     fn real_tracker_ignores_empty_close() {
-        // 허공에서 끝까지 닫아 테이프 패드가 빈손 닫힘 자리(EMPTY_TICK)에 멈춘 것은 쥠이 아니다
+        // 허공에서 끝까지 닫아 테이프 패드가 빈손 닫힘 자리(kin::GRIP_EMPTY_TICK)에 멈춘 것은 쥠이 아니다
         let (c, tcp) = (cam(), Pose { r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], p: [0.1, 0.0, 0.05] });
         let pads: Vec<(f64, f64)> = (0..=40).map(|k| -0.20 + 0.05 * k as f64).map(|a| (a, ((a + 0.20).to_degrees() * 0.0012).max(0.0))).collect();
         let mut tr = RealTracker::new(pads);
         let q = |g: f64| [0.0, 0.0, 0.0, 0.0, 0.0, g];
-        let empty = kin::GRIP_RAD0 + (EMPTY_TICK - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0;
+        let empty = kin::GRIP_RAD0 + (kin::GRIP_EMPTY_TICK - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0;
         for (k, g) in [1.0, 0.5, empty, empty, empty].iter().enumerate() {
             assert!(tr.update(k as f64 * 0.1, &q(*g), &c, &tcp).is_none());
         }
