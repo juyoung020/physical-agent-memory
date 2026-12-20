@@ -70,7 +70,8 @@ fn usage() -> ! {
     eprintln!(
         "pam-arm drive <장면> [--port N] [--stream <파일|->] [--run <프로그램>]   (관절 수준 시뮬, pam-arm drive --help)
          pam-arm objects <기억 폴더 | 장면> [--floor-z m]
-         pam-arm plan pick <기억 폴더 | 장면> <id> [--scene <장면>] [--shots <폴더>] [--at mm] [--floor-z m]
+         pam-arm plan pick <기억 폴더 | 장면> <id> [--scene <장면>] [--shots <폴더>] [--at mm] [--floor-z m] [--exec open-loop|relook]
+         pam-arm plan score <장면> <계획 JSON> [--exec open-loop|relook]   (plan pick 이 낸 계획을 기본 세계 · 섭동 세계에서 다시 판정)
          pam-arm check <장면> <기억 폴더> [--floor-z m]
          pam-arm bench <장면.txt> <기억 폴더> [--floor-z m]   (물체 기억 벤치: IoU · P/R/F1 · mAP · 위치 AP · 크기 %)
          pam-arm moved <대본 장면> <기억 폴더> [<끝 장면>]
@@ -330,18 +331,27 @@ fn main() {
         return;
     }
     // pam-arm objects <기억 폴더 | 장면> … · pam-arm plan pick <기억 폴더 | 장면> <id> [--scene <장면>] [--shots <폴더>] [--at mm] [--floor-z m] [--robot <MJCF>]
+    // · pam-arm plan score <장면> <계획 JSON> [--robot <MJCF>]
     if matches!(v.first().map(String::as_str), Some("objects" | "plan")) {
         let opt = |k: &str| v.iter().position(|x| x == k).and_then(|i| v.get(i + 1)).cloned();
         let fz = opt("--floor-z").and_then(|x| x.parse().ok()).unwrap_or(kin::DESK_Z);
         let robot = opt("--robot").map(PathBuf::from).unwrap_or_else(|| home("~/skillarm/models/so101/so101_task_robot.xml"));
+        // 실물 실행 방식(섭동 관문의 물체 자리 오차): open-loop(계획 명령 그대로, 기본) · relook(pick-real 처럼 다시 재어 고쳐 닫음)
+        let exec = match opt("--exec") {
+            None => phys::Exec::OpenLoop,
+            Some(x) => phys::Exec::parse(&x).unwrap_or_else(|| fail("--exec 는 open-loop 또는 relook")),
+        };
         let j = if v[0] == "objects" {
             let Some(mem) = v.get(1) else { usage() };
             act::objects(Path::new(mem), fz, &robot)
+        } else if v.get(1).map(String::as_str) == Some("score") {
+            let (Some(scene), Some(plan)) = (v.get(2), v.get(3)) else { usage() };
+            act::score(&robot, Path::new(scene), Path::new(plan), exec)
         } else {
             let (Some("pick"), Some(mem), Some(id)) = (v.get(1).map(String::as_str), v.get(2), v.get(3).and_then(|x| x.trim_start_matches('O').parse().ok())) else { usage() };
             let sc = opt("--scene").map(PathBuf::from);
             let shots = opt("--shots").map(PathBuf::from);
-            act::plan_pick(&act::PickOpt { mem: Path::new(mem), id, floor_z: fz, robot: &robot, scene: sc.as_deref(), shots: shots.as_deref(), record: 0, at: opt("--at").and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0) / 1000.0 })
+            act::plan_pick(&act::PickOpt { mem: Path::new(mem), id, floor_z: fz, robot: &robot, scene: sc.as_deref(), shots: shots.as_deref(), record: 0, at: opt("--at").and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0) / 1000.0, exec })
         };
         println!("{}", serde_json::to_string(&j.unwrap_or_else(|e| fail(&e))).unwrap());
         return;
@@ -381,7 +391,7 @@ fn main() {
         let frames: Vec<phys::Frame> = std::thread::scope(|sc| {
             sc.spawn(|| rd.prepare(&robot, &scene));
             if let Some(id) = a.pick {
-                let o = act::PickOpt { mem: sp, id, floor_z: kin::DESK_Z, robot: &a.robot, scene: None, shots: None, record: phys::STEPS_PER_S / 10, at: a.pick_at / 1000.0 };
+                let o = act::PickOpt { mem: sp, id, floor_z: kin::DESK_Z, robot: &a.robot, scene: None, shots: None, record: phys::STEPS_PER_S / 10, at: a.pick_at / 1000.0, exec: phys::Exec::OpenLoop };
                 let (j, f) = act::plan_pick_run(&o).unwrap_or_else(|e| fail(&e));
                 eprintln!("{}", serde_json::to_string_pretty(&j).unwrap());
                 if f.is_empty() {

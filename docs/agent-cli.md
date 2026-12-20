@@ -34,7 +34,7 @@ Shape from points above the desk (more than 4 mm up):
 ## Pick plan
 
 ```
-pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <dir>] [--floor-z m] [--robot <MJCF>]
+pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <dir>] [--floor-z m] [--robot <MJCF>] [--exec open-loop|relook]
 ```
 
 1. **Grasp height.** 25 mm below the object's top, or half its height when it is lower, and at least 8 mm above the desk. The lowest vertex of the two jaw meshes, open at `grasp` and closed at `close`, stays at least 3 mm above the desk: when it is lower, the grasp point is raised by the shortfall plus 1 mm and the grasp is solved again (up to four rounds, never above the object's top; otherwise the tilt fails with `jaw_floor`).
@@ -66,11 +66,11 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <
 
    Steps are checked in parallel, one thread per step, and merged in step order. A plan takes about 0.4 s and `objects` about 0.2 s. Scene textures are read only when a picture is drawn (`--shots`).
 7. **Choice.** The first configuration, tilt and approach distance with no contact wins. Otherwise the plan with the fewest contact points is returned with status `collision`.
-8. **Physics.** With a sim scene (a scene file, or `--scene`), every grasp candidate is run in physics ([docs/sim.md](sim.md#physics)) and the result goes into `physics`. When a candidate passes (held, lifted, still held after the shake check, no slip or sag, nothing disturbed), the status is `ok` and `grasp`, `waypoints`, `checked`, `collision_points` and `collisions` describe that candidate; a plan that was `collision` or `unreachable` before physics keeps the old status in `promoted_from`. A plan whose status would be `ok` becomes `physics_fail` when no candidate passes. Candidates: the chosen plan first, then for `front` every tilt × azimuth × grasp depth × approach distance, and for `over` (tilt from the IK) every grasp depth × approach distance.
+8. **Physics.** With a sim scene (a scene file, or `--scene`), every grasp candidate is run in physics ([docs/sim.md](sim.md#physics)) and the result goes into `physics`. Every candidate that passes there (held, lifted, still held after the shake check, no slip or sag, nothing disturbed) is run again in 32 perturbed worlds ([perturbation gate](sim.md#perturbation-gate): object position, mass, friction, grip force, servo gain and friction, joint zero offsets), one candidate at a time in candidate order, until one passes in every world. `--exec` says how the plan will be carried out and so how much position error is left when the jaws close: `open-loop` (default; the program is sent as it is: ±5 mm, a ±3 mm camera bias and the jaw displacement from the joint offsets) or `relook` (`pick-real`, which measures the object again in the wrist photo and corrects before closing: ±2.5 mm around where the jaws land). When a candidate passes in at least 90 % of them, the status is `ok`. When candidates pass in the nominal world but none reaches 90 %, the status is `not_robust`. Either way `grasp`, `waypoints`, `program`, `checked`, `collision_points` and `collisions` then describe the most robust candidate, and a plan that was `collision` or `unreachable` before physics keeps the old status in `promoted_from`. A plan whose status would be `ok` becomes `physics_fail` when no candidate passes in the nominal world. `pick-real` sends only an `ok` plan to the real arm. Candidates: the chosen plan first, then for `front` every tilt × azimuth × grasp depth × approach distance, and for `over` (tilt from the IK) every grasp depth × approach distance.
 
 | Field | Meaning |
 |---|---|
-| `status` | `ok`, `physics_fail`, `collision`, `unreachable`, `too_wide` or `not_found` |
+| `status` | `ok`, `not_robust`, `physics_fail`, `collision`, `unreachable`, `too_wide` or `not_found` |
 | `promoted_from` | with a sim scene: `collision` or `unreachable` when the box check failed and a physics candidate succeeded |
 | `grasp` | `config` (`front` or `over`), `tilt_deg`, `approach`, `pre_back_mm`, `tcp_mm`, `close_axis`, `open_mm`, `gripper_open_rad`, `gripper_close_rad`, `ik_err_mm`, `look_margin` (how far inside the photo the object's box is at `look`, as a fraction of the image; negative = partly outside; `null` without `look`) |
 | `waypoints` | name, six joint angles in degrees (`q_deg`, the last is the gripper) and the gripper point in mm |
@@ -85,16 +85,16 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <
 
 | `physics` field | Meaning |
 |---|---|
-| `ok` | at least one candidate passed: held and lifted the object, still held it after the shake check, did not slip or sag, and did not disturb the others |
-| `candidates`, `succeeded` | candidates run and how many passed |
-| `chosen` | index into `tried` of the winner (most passes with the object moved, then smallest `margin`, then the object fully in the photo at `look`, then least disturbance, then earliest), or `null` |
-| `margin` | the winner's margin: the smallest grip force and friction scale (1, 0.5, 0.3) it still passes at |
-| `position` | the winner with the target moved 2.5 mm each way in x and y (`shift_mm`, `ok` per shift): every passing candidate is run on these four scenes, so the pick still works when the wrist photo puts the object up to 2.5 mm off |
-| `sensitivity` | the winner at each reduced scale: `scale`, `ok`, `fail`, `lift_mm`, `slip_mm`, `sag_deg` |
-| `tried` | per candidate: `config`, `tilt_deg`, `azimuth_deg`, `depth_mm`, `pre_back_mm`, `ok`, `fail`, `lift_mm`, `slip_mm`, `sag_deg`, `disturbed_max_mm`, `margin` (`null` when it failed), `look_margin`, `position_ok` (passes out of the four moved scenes) |
-| `result` | the winner's run (or candidate 0's when none passed): `held`, `jaw_pads_touching`, `lifted`, `lift_mm`, `held_after_shake` (`null` when the shake check did not run), `slip_mm`, `sag_deg`, `tilt_deg`, `mass_kg`, `disturbed_max_mm`, `disturbed`, `arm_contacts`, `arm_desk_commands`, `duration_s`, `warnings`, `fail`, `stopped_after` |
-| `waypoints` | the winner's waypoints |
-| `trajectory` | the winner only: `rate_hz` (50), `joints`, `units` (rad), `q_rad` (one 6-value command per 20 ms from `start` to the end of the hold after `lift`), `wp` (for each command, the index of the waypoint it moves to or holds) and `waypoints` (their names). These are exactly the position targets physics was driven with, before the gripper executor; `pam-arm pick-real` sends them to the servo server as they are |
+| `ok` | a candidate passed the perturbation gate: in the nominal world it held and lifted the object, still held it after the shake check, did not slip or sag and did not disturb the others, and it did the same in at least 90 % of the perturbed worlds |
+| `exec` | `mode` (`open_loop` or `relook`), `position_mm`, `camera_bias_mm`, `follows_jaw` (the target follows the jaw displacement from the joint offsets) |
+| `candidates`, `succeeded`, `robust_passed` | distinct candidate paths run, how many passed in the nominal world, how many passed the gate |
+| `chosen` | index into `tried` of the winner, or `null`: among the candidates that passed the gate, the highest pass rate, then the object fully in the wrist photo at `look`, then the smallest `slip_median_mm`, then the least `disturbed_worst_mm`, then the earliest |
+| `most_robust` | index into `tried` of the best candidate by the same order whether it passed the gate or not (`null` when none passed in the nominal world) |
+| `robust` | the gate result of `most_robust`: `pass_rate`, `worlds_passed`, `worlds_run`, `world_fails` (failure name → worlds), `slip_median_mm` (median slip over its passing worlds), `disturbed_worst_mm` (largest disturbance of another object over the nominal and perturbed worlds) |
+| `tried` | per candidate: `config`, `tilt_deg`, `azimuth_deg`, `depth_mm`, `pre_back_mm`, `ok`, `fail`, `lift_mm`, `slip_mm`, `sag_deg`, `disturbed_max_mm` (nominal world), `look_margin`, and for nominal passes the `robust` fields (`pass_rate` `null` when an earlier candidate already passed every world) |
+| `result` | the nominal run of `most_robust` (or of candidate 0 when none passed): `held`, `jaw_pads_touching`, `lifted`, `lift_mm`, `held_after_shake` (`null` when the shake check did not run), `slip_mm`, `sag_deg`, `tilt_deg`, `mass_kg`, `disturbed_max_mm`, `disturbed`, `arm_contacts`, `arm_desk_commands`, `duration_s`, `warnings`, `fail`, `stopped_after` |
+| `waypoints` | `most_robust`'s waypoints (`program` its commands); `trajectory` only when it passed the gate |
+| `trajectory` | the winner only: `rate_hz` (50), `joints`, `units` (rad), `q_rad` (one 6-value command per 20 ms from `start` to the end of the hold after `lift`), `wp` (for each command, the index of the waypoint it moves to or holds) and `waypoints` (their names). These are exactly the position targets physics was driven with, before the gripper executor; `pam-arm pick-real` sends them to the servo server as they are | The gate judged exactly this stream: every perturbed world is driven by the same commands.
 | `overlaps_ignored` | object pairs that start interpenetrating in the scene and are set not to collide with each other |
 
 On `arm/scenes/desk.txt`, from the true objects:
@@ -103,9 +103,26 @@ On `arm/scenes/desk.txt`, from the true objects:
 - The toy car at 45 cm is reachable only at 50°, and that path sweeps through the bowl and the blue mug: `collision`.
 - The crayon box at 50 cm is `unreachable`.
 
-In physics on `desk.txt`, the triceratops is `physics_fail`: across 52 candidates the jaws land on the frill (about 70 mm wide at the grasp height) and nothing holds it. On `arm/scenes/pick.txt` the same toy, placed closer, is `physics_fail` too (47 candidates) and the crayon box is `ok` (1 of 38 candidates passes, lifted 116 mm, at full grip force only).
+In physics on `desk.txt`, the triceratops is `physics_fail`: across 46 candidates the jaws land on the frill (about 70 mm wide at the grasp height) and nothing holds it. On `arm/scenes/pick.txt` the same toy, placed closer, is `physics_fail` too (50 candidates) and the crayon box is `ok` (32 of 33 candidates pass in the nominal world; the first passes all 32 perturbed worlds).
 
-Over the 234 plans for every object of the scan memories in `data/memory` (`*_gt` and `*_model`, each with `--scene` of its scene file): 157 `too_wide`, 28 `unreachable`, 17 `collision`, 25 `physics_fail` and 7 `ok`. Of 1460 physics candidates, 962 end `not_held`, 321 `knocked`, 117 `arm_contact` and 6 `dropped`. All 7 `ok` plans still pass at 0.5× grip force and friction. A plan takes 0.71 s on average (four plans at a time on 32 threads).
+Over the 261 plans for every object of the scan memories in `data/memory` (`*_gt` and `*_model`, each with `--scene` of its scene file): 162 `too_wide`, 35 `unreachable`, 30 `collision`, 20 `physics_fail`, 4 `not_robust` and 10 `ok`. Of the 13 plans with a nominal pass, 9 have a candidate at 0.94–1.0 of the perturbed worlds (open loop) and 4 reach at most 0.53–0.88. Run one at a time on 32 threads, a plan that reaches physics takes 2.3 s on average (median 0.9 s, at most 35.6 s for a `not_robust` plan whose 8 nominal passes each run in all 32 worlds).
+
+### Score a saved plan
+
+```
+pam-arm plan score <scene.txt> <plan.json> [--robot <MJCF>] [--exec open-loop|relook]
+```
+
+Reruns a saved `plan pick` answer's `physics.program` (the commands `pick-real` sends) on a scene, from the scene's start pose, in the nominal world and in the 32 perturbed worlds of the [perturbation gate](sim.md#perturbation-gate). The target is the scene object nearest the plan's `object.center_mm`. Use it to check a plan against where the object really is (a scene written from a new measurement) before sending it again.
+
+| Field | Meaning |
+|---|---|
+| `status` | `ok` (at least 90 % of the worlds pass), `not_robust`, or `physics_fail` (fails in the nominal world) |
+| `target`, `target_center_mm` | the scene object judged |
+| `nominal` | the nominal run, as `physics.result` of `plan pick` |
+| `pass_rate`, `worlds_passed`, `worlds_run`, `world_fails`, `slip_median_mm`, `disturbed_worst_mm` | as `physics.robust` of `plan pick` |
+| `worlds` | per world: `ok`, `fail`, `dxy_mm` (where the target is placed: incl. the camera bias open loop, incl. the jaw displacement with `relook`), `yaw_deg`, `mass`, `friction`, `grip_force`, `joint_off_deg` |
+| `exec`, `threshold`, `ms` | the execution mode, 0.9 and the wall time |
 
 ## Watch a scene
 

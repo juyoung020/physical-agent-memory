@@ -31,11 +31,13 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene arm/scenes/<scene>.txt]
 ```
 
 - From a memory, add `--scene` so the path is also checked against the true objects (what the memory missed).
-- `status`: `ok` (with a sim scene: a physics candidate held and lifted it; `promoted_from` keeps a failed box check) · `physics_fail` (no physics candidate held and lifted it) · `collision` (best path still touches something; see `collisions`) · `unreachable` · `too_wide` · `not_found`.
+- `status`: `ok` (with a sim scene: a physics candidate held and lifted it and still did in at least 90 % of 32 perturbed worlds; `promoted_from` keeps a failed box check) · `not_robust` (held in the nominal world, but no candidate reaches 90 % of the perturbed worlds: do not send it to the real arm) · `physics_fail` (no physics candidate held and lifted it) · `collision` (best path still touches something; see `collisions`) · `unreachable` · `too_wide` · `not_found`.
 - `grasp`: `config` (`front` = reach out towards the object, `over` = arm folded back over the base for objects behind it, about 0.20–0.30 m from the base), tilt from vertical (0° first, then 15–60° outwards; chosen by the IK for `over`), approach vector, gripper open / close angles, opening.
 - `waypoints`: `start → rise → pre → open → grasp → close → lift`, joint angles in degrees (6 values, last = gripper) and the gripper point in mm; `program` is the same as `drive` keys, ready to send as `run`.
 - `tried`: every tilt and approach distance with its failure or collision count.
-- `physics` (with a sim scene): every grasp variant (tilt × azimuth × grasp depth × approach distance) run in physics in about 0.4–0.7 s; `chosen`, its `result` (`held`, `lift_mm`, `disturbed_max_mm`, `arm_contacts`) and `trajectory` (50 Hz joint targets incl. gripper, replayable 1:1 on the real arm).
+- `physics` (with a sim scene): every grasp variant (tilt × azimuth × grasp depth × approach distance) run in physics, the nominal passes again in 32 perturbed worlds (`robust.pass_rate`, per candidate in `tried`); `chosen`, its `result` (`held`, `lift_mm`, `disturbed_max_mm`, `arm_contacts`) and `trajectory` (50 Hz joint targets incl. gripper, replayable 1:1 on the real arm).
+- `--exec relook` when the plan will be carried out by `pick-real` (it re-measures the object before closing, so less position error is left); default `open-loop`.
+- `pam-arm plan score <scene.txt> <plan.json> [--exec relook]`: rerun a saved plan's program in the nominal and the 32 perturbed worlds (e.g. after the object was measured somewhere else).
 - `--shots <dir>`: wrist-camera PNG per waypoint; read them to check that the object sits between the jaws.
 - `pam-arm --sim <scene> --pick <id> --sim-save <dir> --out <file>`: wrist-camera frames (every 0.1 s) of the chosen candidate picking the object in physics (model depth by default, `--depth gt` for true depth).
 

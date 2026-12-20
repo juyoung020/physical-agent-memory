@@ -707,9 +707,30 @@ pub struct PickOpt<'a> {
     pub record: usize,
     /// 쥘 자리: 물체 가운데에서 긴 축을 따라 이만큼(m, 0 = 가운데). 긴 물체를 한쪽 끝에서 쥘 때
     pub at: f64,
+    /// 실물 실행 방식: 섭동 관문의 물체 자리 오차가 이것을 따른다(pick-real = Relook)
+    pub exec: phys::Exec,
 }
 
-/// 위에서 집기 계획(JSON). status: ok · not_found · too_wide · unreachable · collision · physics_fail
+/// 섭동 세계에서 집는 물체를 놓을 자리(후보 번호, 섭동 → x · y m, 세로축 rad). closes = 후보마다 닫는 명령 자세.
+/// Relook 은 다시 재어 턱 기준으로 고쳐 닫으므로 관절 영점 어긋남이 닫는 자세에서 집게 기준점을 옮긴 만큼 물체도 따라 놓는다(턱–물체 사이에는 다시 잰 잔차만)
+fn placer<'a>(robot: &'a Robot, exec: phys::Exec, closes: Vec<[f64; 6]>) -> impl Fn(usize, &phys::Perturb) -> ([f64; 2], f64) + Sync + 'a {
+    move |k: usize, p: &phys::Perturb| {
+        if !exec.residual().2 {
+            return (p.dxy, p.yaw);
+        }
+        let q = closes[k];
+        let qo: [f64; 6] = std::array::from_fn(|j| q[j] + if j < 5 { p.joint_off[j] } else { 0.0 });
+        let d = kin::sub(robot.tcp(&qo).p, robot.tcp(&q).p);
+        ([p.dxy[0] + d[0], p.dxy[1] + d[1]], p.yaw)
+    }
+}
+
+/// 경유점(명령)에서 닫는 자세
+fn close_of(w: &[(&str, [f64; 6])]) -> [f64; 6] {
+    w.iter().find(|x| x.0 == "close").map_or(w[w.len() - 1].1, |x| x.1)
+}
+
+/// 위에서 집기 계획(JSON). status: ok · not_robust · not_found · too_wide · unreachable · collision · physics_fail
 pub fn plan_pick(o: &PickOpt) -> Result<Value, String> {
     plan_pick_run(o).map(|x| x.0)
 }
@@ -730,10 +751,51 @@ struct Cand {
 /// 물리 후보 방위(도, 바깥쪽 기준) · 잡는 높이(윗면에서 m)
 const AZIMUTHS: [f64; 3] = [0.0, 30.0, -30.0];
 const DEPTHS: [f64; 2] = [0.025, 0.012];
-/// 민감도 확인 배율(집는 힘 한계 · 턱 마찰을 함께, 큰 것부터): 모델의 힘 · 마찰이 실물보다 크게 잡혀 있을 수 있어 더 약해도 버티는 후보를 고른다
-const SENS_SCALES: [f64; 2] = [0.5, 0.3];
-/// 자리 오차 확인(m): 물체를 이만큼 옮긴 장면에서도 같은 명령이 집나(손목 사진으로 잰 자리의 오차, `pam-arm pick-check` 기준 95 % 안)
-const POS_SHIFTS: [[f64; 2]; 4] = [[0.0025, 0.0], [-0.0025, 0.0], [0.0, 0.0025], [0.0, -0.0025]];
+/// 섭동 관문 통과율 문턱: 섭동 세계(phys::perturbations) 가운데 이만큼 이상에서 쥐고 들고 흔들어도 버텨야 실물로 보낸다
+pub const ROBUST_PASS: f64 = 0.9;
+
+/// 후보 하나의 섭동 관문 성적: 통과 세계 수 · 돌린 세계 수 · 실패 이유별 수 ·
+/// 통과 세계 미끄럼 가운데값(m, 쥠 여유) · 기본 세계와 모든 섭동 세계 가운데 다른 물체 최대 흔들림(m)
+struct Gate {
+    passed: usize,
+    of: usize,
+    fails: std::collections::BTreeMap<String, usize>,
+    slip_med: f64,
+    disturb: f64,
+}
+
+impl Gate {
+    fn of(nominal: &phys::Run, runs: &[phys::Run]) -> Gate {
+        let mut fails = std::collections::BTreeMap::new();
+        for r in runs.iter().filter(|r| !r.ok) {
+            *fails.entry(r.json["fail"].as_str().unwrap_or("").to_string()).or_insert(0) += 1;
+        }
+        let mut slips: Vec<f64> = runs.iter().filter(|r| r.ok).filter_map(|r| r.json["slip_mm"].as_f64()).map(|x| x / 1000.0).collect();
+        let slip_med = if slips.is_empty() { f64::INFINITY } else { pct(&mut slips, 0.5) };
+        Gate { passed: runs.iter().filter(|r| r.ok).count(), of: runs.len(), fails, slip_med, disturb: runs.iter().map(|r| r.disturb).fold(nominal.disturb, f64::max) }
+    }
+    fn rate(&self) -> f64 {
+        if self.of == 0 { 0.0 } else { self.passed as f64 / self.of as f64 }
+    }
+    /// 통과율이 문턱 이상
+    fn accepted(&self) -> bool {
+        self.of > 0 && self.rate() >= ROBUST_PASS - 1e-9
+    }
+    /// 고르는 열쇠(작을수록 앞): 통과율 높은 것, 다시 보기 자리에서 물체 상자가 손목 사진 안에 다 들어오는 것(look_out = 아님; 실물은 그 사진으로
+    /// 자리를 고친다), 쥠 여유(미끄럼 가운데값 0.1 mm 단위), 흔들림(0.1 mm 단위), 후보 번호
+    fn key(&self, look_out: bool, k: usize) -> (i64, bool, i64, i64, usize) {
+        let mm10 = |x: f64| if x.is_finite() { (x * 1e4).round() as i64 } else { i64::MAX };
+        (-((self.rate() * 1000.0).round() as i64), look_out, mm10(self.slip_med), mm10(self.disturb), k)
+    }
+    fn put(&self, e: &mut Value) {
+        e["pass_rate"] = json!((self.rate() * 1000.0).round() / 1000.0);
+        e["worlds_passed"] = json!(self.passed);
+        e["worlds_run"] = json!(self.of);
+        e["world_fails"] = json!(self.fails);
+        e["slip_median_mm"] = if self.slip_med.is_finite() { json!(r1(self.slip_med * 1000.0)) } else { Value::Null };
+        e["disturbed_worst_mm"] = json!(r1(self.disturb * 1000.0));
+    }
+}
 
 /// 팔 자세 · 기울기에 맞는 집게 기준점 IK. free(기울기 NaN) = 기울기를 풀이에 맡김(tcp_ik_free).
 /// 넘겨 뻗기는 어깨 들기 · 팔꿈치가 범위 끝 가까이라 앞 해에서 못 풀면 기본 씨앗들(어깨 회전 · 손목 돌림은 그대로)로 다시
@@ -935,78 +997,69 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     });
     let mut out = best.unwrap_or_else(|| json!({"status": "unreachable", "object": obj, "reach_mm": r1(t.c[0].hypot(t.c[1]) * 1000.0)}));
     out["tried"] = json!(tried);
-    // 물리로 후보를 모두 돌려 본다: 기울기 × 방위 × 잡는 높이 × 접근 거리. 쥐고 들렸고 흔들기 뒤에도 미끄러지지 않았고 다른 물체를
-    // 흔들지 않은(5 mm 안) 후보 가운데 힘 · 마찰을 줄여도 버티는 것, 다음 흔들림이 가장 적은 것(같으면 앞 후보, 맨 앞 = 위 충돌 검사가
-    // 고른 경로)을 고르고, 그 명령 궤적(50 Hz)을 낸다.
-    // physics.ok = 물리에서 성공한 후보가 있음. 있으면 status = ok 이고 grasp · waypoints · 충돌 검사를 그 후보로 바꾼다
-    // (위 계획이 collision · unreachable 이었으면 promoted_from 에 남긴다). 위 계획이 ok 인데 성공 후보가 없으면 status = physics_fail
+    // 물리로 후보를 모두 돌려 본다: 기울기 × 방위 × 잡는 높이 × 접근 거리. 기본 세계에서 쥐고 들렸고 흔들기 뒤에도 미끄러지지 않았고
+    // 다른 물체를 흔들지 않은(5 mm 안) 후보를 섭동 관문(섭동 세계 phys::ROBUST_N 개)에 다시 돌려, 통과율이 ROBUST_PASS 이상인 것 가운데
+    // 통과율 · 쥠 여유 · 흔들림 · 앞 후보(맨 앞 = 위 충돌 검사가 고른 경로) 차례로 고르고, 그 명령 궤적(50 Hz)을 낸다.
+    // physics.ok = 관문을 넘은 후보가 있음. 기본 세계 성공 후보가 있으면 grasp · waypoints · 충돌 검사를 가장 버티는 후보로 바꾸고
+    // status = ok(관문을 넘음) 또는 not_robust(위 계획이 collision · unreachable 이었으면 promoted_from 에 남긴다).
+    // 기본 세계 성공 후보가 없으면 위 계획 그대로, 위 계획이 ok 였으면 physics_fail
     let mut frames = vec![];
     if let (Some(model), Some(ti)) = (model, truth_t) {
         let t_batch = std::time::Instant::now();
+        let mut rob_ms = 0.0;
         let mut cands: Vec<Cand> = best_wps.iter().map(|(w, look)| Cand { config: if out["grasp"]["config"] == "over" { "over" } else { "front" }, tilt: out["grasp"]["tilt_deg"].as_f64().unwrap_or(0.0), az: 0.0, depth: 0.025, pre: out["grasp"]["pre_back_mm"].as_f64().unwrap_or(0.0) / 1000.0, wps: w.clone(), look: *look, grasp: out["grasp"].clone() }).collect();
-        cands.extend(candidates(&robot, &g, t, margin, bear, &configs, start, &rise, q0[5]));
+        // 같은 경로는 한 번만(낮은 물체는 두 잡는 높이가 같은 높이로 잘리고, 맨 앞 = 충돌 검사가 고른 경로도 후보 하나와 같다)
+        for c in candidates(&robot, &g, t, margin, bear, &configs, start, &rise, q0[5]) {
+            if !cands.iter().any(|u| u.wps == c.wps) {
+                cands.push(c);
+            }
+        }
         out["physics"] = match model {
             Ok(m) => match phys::batch(&m, &start, &cands.iter().map(|c| comp(&c.wps)).collect::<Vec<_>>(), ti) {
-                Ok(runs) => {
-                    // 민감도: 성공한 후보를 집는 힘 · 마찰을 SENS_SCALES 배로 줄인 모델에서 다시 돌린다(배율마다 모델 하나, 함께).
-                    // 여유(margin) = 1 배부터 차례로 성공한 가장 작은 배율. 고르기: 여유가 작은(더 약해도 버티는) 것, 다음 흔들림이 적은 것, 다음 앞 후보
+                Ok(runs) => 'phys: {
+                    // 섭동 관문: 기본 세계에서 성공한 후보를 섭동 세계(phys::perturbations)에서 다시 돌린다
                     let oks: Vec<usize> = (0..runs.len()).filter(|&k| runs[k].ok).collect();
-                    let sens: Result<Vec<Vec<phys::Run>>, String> = if oks.is_empty() {
-                        Ok(vec![])
-                    } else {
-                        let sub: Vec<_> = oks.iter().map(|&k| comp(&cands[k].wps)).collect();
-                        use rayon::prelude::*;
-                        SENS_SCALES.par_iter().map(|&s| phys::batch(&m.scaled(s)?, &start, &sub, ti)).collect()
+                    let t_rob = std::time::Instant::now();
+                    let set = phys::perturbations(phys::ROBUST_N, bear, o.exec);
+                    let sub: Vec<_> = oks.iter().map(|&k| comp(&cands[k].wps)).collect();
+                    let place = placer(&robot, o.exec, sub.iter().map(|w| close_of(w)).collect());
+                    let rob = match phys::robust(&m, &start, &sub, ti, &set, &place) {
+                        Ok(r) => r,
+                        Err(e) => break 'phys json!({"ok": false, "error": e}),
                     };
-                    let mut margin: Vec<Option<f64>> = runs.iter().map(|r| r.ok.then_some(1.0)).collect();
-                    if let Ok(sens) = &sens {
-                        for (n, &k) in oks.iter().enumerate() {
-                            for (si, &s) in SENS_SCALES.iter().enumerate() {
-                                if !sens[si][n].ok {
-                                    break;
-                                }
-                                margin[k] = Some(s);
-                            }
-                        }
+                    let mut gate: Vec<Option<Gate>> = runs.iter().map(|_| None).collect();
+                    // 관문에서 돌린 후보만(모든 세계를 통과한 후보가 나오면 뒤 후보는 돌리지 않는다)
+                    for (n, &k) in oks.iter().enumerate().filter(|(n, _)| !rob[*n].is_empty()) {
+                        gate[k] = Some(Gate::of(&runs[k], &rob[n]));
                     }
-                    // 자리 오차: 성공한 후보를 물체를 POS_SHIFTS 만큼 옮긴 장면마다 다시 돌린다(손목 사진으로 잰 자리의 오차를 견디나)
-                    let pos_runs: Vec<Result<Vec<phys::Run>, String>> = if oks.is_empty() {
-                        vec![]
-                    } else {
-                        let sub: Vec<_> = oks.iter().map(|&k| comp(&cands[k].wps)).collect();
-                        let sc = scene.as_ref().unwrap();
-                        use rayon::prelude::*;
-                        POS_SHIFTS.par_iter().map(|d| phys::batch(&phys::Model::new(o.robot, &sc.with_moved(ti, *d))?, &start, &sub, ti)).collect()
-                    };
-                    let mut pos_ok = vec![0usize; runs.len()];
-                    for rs in pos_runs.iter().flatten() {
-                        for (n, &k) in oks.iter().enumerate() {
-                            pos_ok[k] += rs[n].ok as usize;
-                        }
-                    }
-                    // 고르기: 옮긴 장면에서 더 많이 성공한 것, 다음 힘 여유가 작은 것, 다음 다시 보기 자리에서 물체 상자가 사진 안에 다 들어오는 것
-                    // (실물은 그 사진으로 자리를 고친다), 다음 흔들림이 적은 것, 다음 앞 후보
-                    let best = oks.iter().copied().min_by_key(|&k| (POS_SHIFTS.len() - pos_ok[k], (margin[k].unwrap_or(1.0) * 100.0).round() as i64, cands[k].look < 0.0, (runs[k].disturb * 1000.0).round() as i64, k));
-                    let list: Vec<Value> = cands.iter().zip(&runs).zip(&margin).enumerate().map(|(k, ((c, r), mg))| {
-                        json!({"config": c.config, "tilt_deg": c.tilt, "azimuth_deg": c.az, "depth_mm": c.depth * 1000.0, "pre_back_mm": (c.pre * 1000.0).round(),
+                    rob_ms = t_rob.elapsed().as_secs_f64() * 1e3;
+                    // 고르기: 통과율 높은 것, 다음 다시 보기 자리에서 물체가 사진 안에 다 들어오는 것, 다음 쥠 여유(통과 세계 미끄럼 가운데값이 작은 것),
+                    // 다음 흔들림이 적은 것, 다음 앞 후보.
+                    // 받아들이기: 통과율이 ROBUST_PASS 이상
+                    let top = (0..runs.len()).filter_map(|k| gate[k].as_ref().map(|g| (k, g))).min_by_key(|(k, g)| g.key(cands[*k].look < 0.0, *k)).map(|x| x.0);
+                    let best = top.filter(|&k| gate[k].as_ref().is_some_and(Gate::accepted));
+                    let list: Vec<Value> = cands.iter().zip(&runs).zip(&gate).map(|((c, r), g)| {
+                        let mut e = json!({"config": c.config, "tilt_deg": c.tilt, "azimuth_deg": c.az, "depth_mm": c.depth * 1000.0, "pre_back_mm": (c.pre * 1000.0).round(),
                                "ok": r.ok, "fail": r.json["fail"], "lift_mm": r.json["lift_mm"], "slip_mm": r.json["slip_mm"], "sag_deg": r.json["sag_deg"],
-                               "disturbed_max_mm": r.json["disturbed_max_mm"], "margin": mg, "look_margin": c.grasp["look_margin"], "position_ok": r.ok.then_some(pos_ok[k])})
+                               "disturbed_max_mm": r.json["disturbed_max_mm"], "look_margin": c.grasp["look_margin"]});
+                        match g {
+                            Some(g) => g.put(&mut e),
+                            None if r.ok => e["pass_rate"] = Value::Null,
+                            None => {}
+                        }
+                        e
                     }).collect();
-                    let mut j = json!({"ok": best.is_some(), "candidates": cands.len(), "succeeded": runs.iter().filter(|r| r.ok).count(), "target": scene.as_ref().unwrap().objs[ti].name,
-                        "overlaps_ignored": m.overlaps, "chosen": best, "tried": list});
-                    if let Some(b) = best {
-                        let n = oks.iter().position(|&k| k == b).unwrap();
-                        j["margin"] = json!(margin[b]);
-                        j["position"] = json!({"shift_mm": POS_SHIFTS.map(|d| d.map(|x| x * 1000.0)), "ok": pos_runs.iter().map(|r| r.as_ref().map(|rs| rs[n].ok).ok()).collect::<Vec<_>>()});
-                        j["sensitivity"] = match &sens {
-                            Ok(sens) => json!(SENS_SCALES.iter().zip(sens).map(|(s, rs)| {
-                                let r = &rs[n].json;
-                                json!({"scale": s, "ok": r["ok"], "fail": r["fail"], "lift_mm": r["lift_mm"], "slip_mm": r["slip_mm"], "sag_deg": r["sag_deg"]})
-                            }).collect::<Vec<_>>()),
-                            Err(e) => json!({"error": e}),
-                        };
+                    let (pe, cb, fj) = o.exec.residual();
+                    let mut j = json!({"ok": best.is_some(), "exec": {"mode": o.exec.name(), "position_mm": pe * 1000.0, "camera_bias_mm": cb * 1000.0, "follows_jaw": fj},
+                        "candidates": cands.len(), "succeeded": oks.len(),
+                        "gated": gate.iter().flatten().count(), "robust_passed": gate.iter().flatten().filter(|g| g.accepted()).count(), "target": scene.as_ref().unwrap().objs[ti].name,
+                        "overlaps_ignored": m.overlaps, "chosen": best, "most_robust": top, "tried": list});
+                    if let Some(k) = top {
+                        let mut r = json!({});
+                        gate[k].as_ref().unwrap().put(&mut r);
+                        j["robust"] = r;
                     }
-                    let pick = best.unwrap_or(0);
+                    let pick = top.unwrap_or(0);
                     if let Some(c) = cands.get(pick) {
                         j["result"] = runs[pick].json.clone();
                         j["waypoints"] = wps_json(&robot, &c.wps);
@@ -1022,7 +1075,9 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                             frames = ps.execute(&c.wps, ti, o.record).frames;
                         }
                     }
-                    if let Some(k) = best {
+                    // 기본 세계에서 성공한 후보가 있으면 계획은 가장 버티는 후보(top): 관문을 넘었으면 ok, 아니면 not_robust.
+                    // 없으면 위 계획 그대로(ok 였으면 physics_fail)
+                    if let Some(k) = top {
                         let c = &cands[k];
                         let (n_hits, hits, steps) = check_path(&robot, &rd, &c.wps, &objs, t.id, scene.as_ref(), truth_t);
                         if out["status"] != "ok" {
@@ -1031,7 +1086,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                         if let Some(m) = out.as_object_mut() {
                             m.remove("reach_mm");
                         }
-                        out["status"] = json!("ok");
+                        out["status"] = json!(if best.is_some() { "ok" } else { "not_robust" });
                         out["grasp"] = c.grasp.clone();
                         out["waypoints"] = wps_json(&robot, &c.wps);
                         out["program"] = wps_program(&comp(&c.wps));
@@ -1047,7 +1102,15 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
             },
             Err(e) => json!({"ok": false, "error": e}),
         };
-        eprintln!("물리: 후보 {} 개 · 성공 {} · {:.0} ms (모델은 계획과 겹쳐 {:.0} ms 에 준비)", cands.len(), out["physics"]["succeeded"], t_batch.elapsed().as_secs_f64() * 1e3, t_phys.elapsed().as_secs_f64() * 1e3 - t_batch.elapsed().as_secs_f64() * 1e3);
+        eprintln!(
+            "물리: 후보 {} 개 · 성공 {} · 섭동 관문 통과 {} · {:.0} ms (섭동 관문 {:.0} ms, 모델은 계획과 겹쳐 {:.0} ms 에 준비)",
+            cands.len(),
+            out["physics"]["succeeded"],
+            out["physics"]["robust_passed"],
+            t_batch.elapsed().as_secs_f64() * 1e3,
+            rob_ms,
+            t_phys.elapsed().as_secs_f64() * 1e3 - t_batch.elapsed().as_secs_f64() * 1e3
+        );
     }
     if let (Some(dir), Some(sc), Some(wps)) = (o.shots, scene.as_ref(), out["waypoints"].as_array()) {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -1063,6 +1126,44 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
         out["shots"] = json!(files);
     }
     Ok((out, frames))
+}
+
+/// 이미 낸 집기 계획(plan pick 의 physics.program: pick-real 이 실물 팔에 보내는 명령)을 시뮬 장면에서 기본 세계와 섭동 세계 ROBUST_N 개
+/// 모두에서 판정한다. 시작 = 장면의 처음 자세, 명령 키는 그대로(처짐 보상을 더하지 않음). 집는 물체 = 계획 object 가운데에
+/// 가장 가까운 장면 물체. status: ok(문턱 이상) · not_robust · physics_fail(기본 세계에서 실패)
+pub fn score(robot: &Path, scene: &Path, plan: &Path, exec: phys::Exec) -> Result<Value, String> {
+    let sc = sim::load_scene(scene)?;
+    let p: Value = serde_json::from_str(&std::fs::read_to_string(plan).map_err(|e| format!("{}: {e}", plan.display()))?).map_err(|e| e.to_string())?;
+    let keys = p["physics"]["program"]["keys"].as_array().ok_or("계획에 physics.program 이 없음")?;
+    let mut wps: Vec<(String, [f64; 6])> = vec![("start".into(), sc.q0)];
+    for k in keys {
+        let q = k["q"].as_array().filter(|q| q.len() == 6).ok_or("키의 q 는 관절 6 개(도)")?;
+        wps.push((k["label"].as_str().unwrap_or("").to_string(), std::array::from_fn(|i| q[i].as_f64().unwrap_or(0.0).to_radians())));
+    }
+    if !wps.iter().any(|w| w.0 == "close") {
+        return Err("프로그램에 close 키가 없음".into());
+    }
+    let c = p["object"]["center_mm"].as_array().and_then(|c| Some([c.first()?.as_f64()? / 1000.0, c.get(1)?.as_f64()? / 1000.0])).ok_or("계획에 object.center_mm 이 없음")?;
+    let d = |i: usize| (sc.objs[i].center[0] - c[0]).hypot(sc.objs[i].center[1] - c[1]);
+    let ti = (0..sc.objs.len()).min_by(|&a, &b| d(a).partial_cmp(&d(b)).unwrap()).ok_or("장면에 물체가 없음")?;
+    let m = phys::Model::new(robot, &sc)?;
+    let w: Vec<(&str, [f64; 6])> = wps.iter().map(|(n, q)| (n.as_str(), *q)).collect();
+    let t0 = std::time::Instant::now();
+    let nominal = phys::batch(&m, &sc.q0, std::slice::from_ref(&w), ti)?.remove(0);
+    let o = &sc.objs[ti];
+    let set = phys::perturbations(phys::ROBUST_N, o.center[1].atan2(o.center[0]), exec);
+    let kr = kin::load(robot)?;
+    let place = placer(&kr, exec, vec![close_of(&w)]);
+    let runs = phys::robust(&m, &sc.q0, std::slice::from_ref(&w), ti, &set, &place)?.remove(0);
+    let g = Gate::of(&nominal, &runs);
+    let status = if !nominal.ok { "physics_fail" } else if g.accepted() { "ok" } else { "not_robust" };
+    let mut r = json!({"status": status, "exec": exec.name(), "target": o.name, "target_center_mm": [r1(o.center[0] * 1000.0), r1(o.center[1] * 1000.0)], "threshold": ROBUST_PASS,
+        "nominal": nominal.json, "ms": (t0.elapsed().as_secs_f64() * 1e3).round(),
+        "worlds": runs.iter().zip(&set).map(|(r, p)| json!({"ok": r.ok, "fail": r.json["fail"], "dxy_mm": place(0, p).0.map(|x| r1(x * 1000.0)), "yaw_deg": r1(p.yaw.to_degrees()),
+            "mass": (p.mass * 100.0).round() / 100.0, "friction": (p.friction * 100.0).round() / 100.0, "grip_force": (p.grip_force * 100.0).round() / 100.0,
+            "joint_off_deg": p.joint_off.map(|x| (x.to_degrees() * 100.0).round() / 100.0)})).collect::<Vec<_>>()});
+    g.put(&mut r);
+    Ok(r)
 }
 
 /// 관절 경로를 구간마다 (가장 크게 도는 관절 ÷ STEP_RAD, 1 … STEPS) 걸음으로 보간하며 팔 메쉬 점이 책상 · 다른 물체(기억 상자 MARGIN 여유, 장면 진짜 상자)에 닿는지.
