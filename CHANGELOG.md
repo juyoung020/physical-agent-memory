@@ -153,6 +153,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- The perturbation gate starts each perturbed world just before the descent, so `plan pick` spends less time on it.
 - `arm/calib/so101_dyn.json` is fitted to a 186 s real excitation trace (joint RMSE: wrist flex 2.3 → 1.0 ticks, wrist roll 5.3 → 0.5); the gripper keeps its earlier values until a squeeze trace measures grip force.
 - The simulated servos follow the fitted servo model `arm/calib/so101_dyn.json` every physics step (command latency, firmware deadband, friction creep and load-dependent friction) in `plan pick`, `drive`, scans and the twin arm; its first fit, from the real arm's hold poses, cuts the held-out elbow error from 8 to 2 ticks.
 - **호환 변경:** `plan pick` goes down to the grasp in a straight line along the approach axis and lifts straight up (waypoints every 5 / 10 mm, a `look` waypoint on the descent), and times every motion as one smooth minimum-jerk move; `physics.trajectory` also gives each command's waypoint (`wp`, `waypoints`).
