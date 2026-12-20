@@ -70,6 +70,10 @@ pub struct Scene {
     pub hold: usize,
     /// 물체 옮김 · 사람 손 대본
     pub script: Script,
+    /// 책상 색(RGB 0–255): 있으면 그 색 한 가지(실물 흰 책상), 없으면 나뭇결
+    pub desk_rgb: Option<[u8; 3]>,
+    /// 팔 출력 부품 색(RGB 0–255): 없으면 노랑. 서보는 언제나 검정
+    pub arm_rgb: Option<[u8; 3]>,
 }
 
 /// 물체를 옮겨 놓음: frame 장부터 물체 obj 를 at = (x, y, 방향 rad)에
@@ -151,7 +155,7 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
     let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("."));
     let mut assets = base.to_path_buf();
-    let mut s = Scene { q0: REST_Q, objs: vec![], path: "grid".into(), desk: DESK_RECT, look: None, hold: 1, script: Script { person: [0.9, 0.0], ..Default::default() } };
+    let mut s = Scene { q0: REST_Q, objs: vec![], path: "grid".into(), desk: DESK_RECT, look: None, hold: 1, script: Script { person: [0.9, 0.0], ..Default::default() }, desk_rgb: None, arm_rgb: None };
     // 물체 이름으로 적은 대본 줄(물체를 다 읽은 뒤 번호로): (장, 이름, x, y, 방향) · (이름, 집는 장, 놓는 장, x, y, 방향)
     let (mut moves, mut carry, mut removes) = (vec![], None, vec![]);
     let mut todo = vec![];
@@ -173,6 +177,8 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
                 }
             }
             Some("desk") => s.desk = [num(1)?, num(2)?, num(3)?, num(4)?],
+            Some("desk_color") => s.desk_rgb = Some([num(1)? as u8, num(2)? as u8, num(3)? as u8]),
+            Some("arm_color") => s.arm_rgb = Some([num(1)? as u8, num(2)? as u8, num(3)? as u8]),
             Some("hold") => s.hold = (num(1)? as usize).max(1),
             Some("move") => moves.push((num(1)? as usize, w.get(2).ok_or("move 에 물체 이름 없음")?.to_string(), num(3)?, num(4)?, num(5)?)),
             Some("hand") => s.script.hand.push((num(1)? as usize, [num(2)?, num(3)?, num(4)?])),
@@ -490,8 +496,11 @@ impl Renderer {
         let d = [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]];
         let mut tris = vec![];
         let t = |v: [V3; 3], uv: [[f32; 2]; 3], mat: i32| gpu::Tri { v, uv, mat, pad: 0 };
-        tris.push(t([d[0], d[1], d[2]], [[0.0; 2]; 3], 0));
-        tris.push(t([d[0], d[2], d[3]], [[0.0; 2]; 3], 0));
+        // 책상: 나뭇결(재질 0) 또는 한 가지 색(desk_color: 물체 뒤 텍스처 칸 하나, 움직이지 않음)
+        let n_obj = scene.objs.len();
+        let desk_mat = if scene.desk_rgb.is_some() { 1 + n_obj as i32 } else { 0 };
+        tris.push(t([d[0], d[1], d[2]], [[0.0; 2]; 3], desk_mat));
+        tris.push(t([d[0], d[2], d[3]], [[0.0; 2]; 3], desk_mat));
         for (i, o) in scene.objs.iter().enumerate() {
             tris.extend(o.tris.iter().map(|(v, uv)| t(*v, *uv, 1 + i as i32)));
         }
@@ -504,10 +513,13 @@ impl Renderer {
         }
         // 텍스처는 물체마다 스레드 하나로 푼다(이미 시작했으면 그대로). 렌더러를 먼저 만들고, 풀리는 대로 하나씩 올린다
         scene.prefetch_textures();
-        let mut r = gpu::Raster::new(self.w, self.h, &tris, scene.objs.len())?;
+        let mut r = gpu::Raster::new(self.w, self.h, &tris, n_obj + scene.desk_rgb.is_some() as usize)?;
         for (i, o) in scene.objs.iter().enumerate() {
             let t = o.texture()?;
             r.texture(i, &gpu::Texture { w: t.w, h: t.h, rgb: &t.rgb })?;
+        }
+        if let Some(c) = scene.desk_rgb {
+            r.texture(n_obj, &gpu::Texture { w: 1, h: 1, rgb: &c })?;
         }
         self.gpu = Some((scene as *const Scene as usize, names, r));
         Ok(())
@@ -542,7 +554,7 @@ impl Renderer {
                 continue;
             }
             poses.push([p.r[0][0], p.r[0][1], p.r[0][2], p.r[1][0], p.r[1][1], p.r[1][2], p.r[2][0], p.r[2][1], p.r[2][2], p.p[0], p.p[1], p.p[2]]);
-            cols.push(if name.starts_with("sts3215") { [0.1, 0.1, 0.1] } else { [1.0, 0.82, 0.12] });
+            cols.push(if name.starts_with("sts3215") { [0.1, 0.1, 0.1] } else { scene.arm_rgb.map_or([1.0, 0.82, 0.12], |c| c.map(|x| x as f32 / 255.0)) });
         }
         let cr = [cam.r[0][0], cam.r[0][1], cam.r[0][2], cam.r[1][0], cam.r[1][1], cam.r[1][2], cam.r[2][0], cam.r[2][1], cam.r[2][2]];
         let k = [intr.f, intr.fy, intr.cx, intr.cy];

@@ -35,7 +35,7 @@ Model depth is fitted to the desk plane of the believed pose in every frame, so 
 ## Solving it (`pam-arm calib`)
 
 ```
-pam-arm calib --live <servo:7755> <camera:7756> [--secs 180] [--out arm/calib/so101.json]
+pam-arm calib --live [--arm host:port] [--secs 180] [--out arm/calib/so101.json]
 pam-arm calib <recording>... [--out arm/calib/so101.json]
 ```
 
@@ -49,7 +49,7 @@ Check: replay a recording with the new file and compare objects against the phot
 ## Depth camera (D435)
 
 ```
-pam-arm calib --live <servo:7755> <camera:7756> --calib arm/calib/so101.json [--secs 180] [--out arm/calib/so101.json]
+pam-arm calib --live [--arm host:port] --calib arm/calib/so101.json [--secs 180] [--out arm/calib/so101.json]
 pam-arm calib <recording> --calib <start.json> [--out <json>]
 ```
 

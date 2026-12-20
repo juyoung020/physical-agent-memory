@@ -3,16 +3,17 @@
 //! 컬러 · 깊이 640 × 480 초당 15 장(USB 2 에서도 되는 설정), 깊이는 librealsense 의 align 으로 컬러 화소에 맞춘다.
 //! 요청 한 줄(`frame`)마다 요청 뒤에 찍힌 다음 장을 보낸다: 머리 한 줄 `{"bytes": JPEG 길이, "depth_bytes": 640·480·2, "pos_at_frame": [틱 6]}`
 //! + JPEG(품질 90) + 깊이(u16 mm, 0 = 모름). `pos_at_frame` 은 서보 서버(7755)에 사진 찍은 시각을 물어 받은 관절 틱이다. 한 장 보내고 연결을 닫는다.
+//! 사진 서버([`Frames`])는 쌍둥이 팔(`pam-arm twin`, 시뮬 렌더)도 같이 쓴다.
 use serde_json::{Value, json};
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-const W: usize = 640;
-const H: usize = 480;
-const FPS: c_int = 15;
+pub const W: usize = 640;
+pub const H: usize = 480;
+pub const FPS: c_int = 15;
 const STREAM_DEPTH: c_int = 1;
 const STREAM_COLOR: c_int = 2;
 const FORMAT_Z16: c_int = 1;
@@ -135,57 +136,81 @@ impl Rs {
     }
 }
 
+/// 사진 서버(카메라 쪽 프로토콜 한 곳): 실물 D435(`run`)와 쌍둥이 팔(`crate::twin`)이 같이 쓴다.
+/// 사진은 publish 로 넣고, 요청마다 요청 뒤에 받은 다음 장을 보낸다(모듈 설명).
+pub struct Frames {
+    /// 마지막 사진: (찍은 시각 unix s, 받은 시각, JPEG, 깊이 mm)
+    last: Mutex<Option<Shot>>,
+    cv: Condvar,
+    /// 찍은 시각의 관절 틱을 물을 서보 상태 주소
+    state: String,
+}
+
 /// 마지막 사진: (찍은 시각 unix s, 받은 시각, JPEG, 깊이 mm)
 type Shot = (f64, f64, Arc<Vec<u8>>, Arc<Vec<u16>>);
 
-struct Shared {
-    last: Mutex<Option<Shot>>,
-    cv: Condvar,
-}
+/// USB 2 로 사진 한 장이 PC 에 닿는 시간(s): 카메라 시계가 없을 때 찍은 시각 = 받은 시각 − 이것. 쌍둥이 카메라도 이만큼 늦게 내놓는다
+pub const USB_LAG_S: f64 = 0.07;
 
-/// 서보 서버에 시각 t 의 관절 틱을 묻는다
-fn pos_at(t: f64) -> Value {
-    let ask = || -> Option<Value> {
-        let mut s = TcpStream::connect("127.0.0.1:7755").ok()?;
-        s.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
-        writeln!(s, "{}", json!({"cmd": "state", "t": t})).ok()?;
-        let mut l = String::new();
-        BufReader::new(s).read_line(&mut l).ok()?;
-        let v: Value = serde_json::from_str(&l).ok()?;
-        Some(v["pos"].clone())
-    };
-    ask().unwrap_or(Value::Null)
-}
-
-fn h_frame(sh: &Shared, c: TcpStream) {
-    let mut w = match c.try_clone() {
-        Ok(w) => w,
-        Err(_) => return,
-    };
-    let mut l = String::new();
-    if BufReader::new(c).read_line(&mut l).unwrap_or(0) == 0 {
-        return;
+impl Frames {
+    /// addr 에서 요청을 받기 시작한다. state = 서보 상태 주소(pos_at_frame)
+    pub fn serve(addr: &str, state: &str) -> Result<Arc<Frames>, String> {
+        let sh = Arc::new(Frames { last: Mutex::new(None), cv: Condvar::new(), state: state.into() });
+        let s = sh.clone();
+        crate::motion::listen(addr, move |c| s.h_frame(c))?;
+        Ok(sh)
     }
-    // 요청 뒤에 받은 다음 장(가장 최근 장을 바로 주면 클라이언트가 같은 장을 되풀이해 받음)
-    let t_req = crate::source::now();
-    let mut g = sh.last.lock().unwrap();
-    while g.as_ref().is_none_or(|s| s.1 <= t_req) {
-        let (ng, to) = sh.cv.wait_timeout(g, Duration::from_secs(2)).unwrap();
-        g = ng;
-        if to.timed_out() {
+
+    /// 새 사진: 찍은 시각 t, RGB8 W × H, 컬러에 맞춘 깊이(mm). JPEG(품질 90)으로 줄여 두고 기다리는 요청을 깨운다
+    pub fn publish(&self, t: f64, rgb: &[u8], depth: Vec<u16>) -> Result<(), String> {
+        let mut jpg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 90).encode(rgb, W as u32, H as u32, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())?;
+        *self.last.lock().unwrap() = Some((t, crate::source::now(), Arc::new(jpg), Arc::new(depth)));
+        self.cv.notify_all();
+        Ok(())
+    }
+
+    /// 서보 서버에 시각 t 의 관절 틱을 묻는다
+    fn pos_at(&self, t: f64) -> Value {
+        let ask = || -> Option<Value> {
+            let mut s = TcpStream::connect(&self.state).ok()?;
+            s.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+            writeln!(s, "{}", json!({"cmd": "state", "t": t})).ok()?;
+            let mut l = String::new();
+            BufReader::new(s).read_line(&mut l).ok()?;
+            let v: Value = serde_json::from_str(&l).ok()?;
+            Some(v["pos"].clone())
+        };
+        ask().unwrap_or(Value::Null)
+    }
+
+    fn h_frame(&self, c: TcpStream) {
+        let Ok(mut w) = c.try_clone() else { return };
+        let mut l = String::new();
+        if BufReader::new(c).read_line(&mut l).unwrap_or(0) == 0 {
             return;
         }
+        // 요청 뒤에 받은 다음 장(가장 최근 장을 바로 주면 클라이언트가 같은 장을 되풀이해 받음)
+        let t_req = crate::source::now();
+        let mut g = self.last.lock().unwrap();
+        while g.as_ref().is_none_or(|s| s.1 <= t_req) {
+            let (ng, to) = self.cv.wait_timeout(g, Duration::from_secs(2)).unwrap();
+            g = ng;
+            if to.timed_out() {
+                return;
+            }
+        }
+        let (t, _, jpg, depth) = g.clone().unwrap();
+        drop(g);
+        let head = json!({"bytes": jpg.len(), "depth_bytes": depth.len() * 2, "pos_at_frame": self.pos_at(t)});
+        let mut buf = format!("{head}\n").into_bytes();
+        buf.extend_from_slice(&jpg);
+        for d in depth.iter() {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        let _ = w.write_all(&buf);
+        let _ = w.shutdown(std::net::Shutdown::Both);
     }
-    let (t, _, jpg, depth) = g.clone().unwrap();
-    drop(g);
-    let head = json!({"bytes": jpg.len(), "depth_bytes": depth.len() * 2, "pos_at_frame": pos_at(t)});
-    let mut buf = format!("{head}\n").into_bytes();
-    buf.extend_from_slice(&jpg);
-    for d in depth.iter() {
-        buf.extend_from_slice(&d.to_le_bytes());
-    }
-    let _ = w.write_all(&buf);
-    let _ = w.shutdown(std::net::Shutdown::Both);
 }
 
 pub fn run(v: &[String]) -> Result<(), String> {
@@ -214,18 +239,9 @@ pub fn run(v: &[String]) -> Result<(), String> {
         rs.check(e, "rs2_start_processing_queue")?;
         (pipe, (align, queue))
     };
-    let sh = Arc::new(Shared { last: Mutex::new(None), cv: Condvar::new() });
-    let l = TcpListener::bind("127.0.0.1:7756").map_err(|e| format!("127.0.0.1:7756: {e}"))?;
-    {
-        let sh = sh.clone();
-        std::thread::spawn(move || {
-            for c in l.incoming().flatten() {
-                let sh = sh.clone();
-                std::thread::spawn(move || h_frame(&sh, c));
-            }
-        });
-    }
-    eprintln!("카메라 서버: D435 컬러 · 깊이 {W}×{H} {FPS} fps · 127.0.0.1:7756 · {lib}");
+    let a = crate::source::ArmAddr::new(crate::source::REAL_ARM)?;
+    let frames = Frames::serve(&a.camera, &a.state)?;
+    eprintln!("카메라 서버: D435 컬러 · 깊이 {W}×{H} {FPS} fps · {} · {lib}", a.camera);
     loop {
         unsafe {
             let fs = (rs.pipeline_wait_for_frames)(pipe, 5000, &mut e);
@@ -269,11 +285,8 @@ pub fn run(v: &[String]) -> Result<(), String> {
             let (Some(rgb), Some(depth)) = (rgb, depth) else { continue };
             // 찍은 시각: 카메라 시계(전역 시각)가 PC 시계와 2 s 안이면 그것, 아니면 받은 시각 − 70 ms(USB 2 전송)
             let now = crate::source::now();
-            let t = if (t_cam - now).abs() < 2.0 { t_cam } else { now - 0.07 };
-            let mut jpg = Vec::new();
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 90).encode(&rgb, W as u32, H as u32, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())?;
-            *sh.last.lock().unwrap() = Some((t, now, Arc::new(jpg), Arc::new(depth)));
-            sh.cv.notify_all();
+            let t = if (t_cam - now).abs() < 2.0 { t_cam } else { now - USB_LAG_S };
+            frames.publish(t, &rgb, depth)?;
         }
     }
 }

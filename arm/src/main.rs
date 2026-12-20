@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! pam-arm --replay <기록> --depth da3file:<파일> | ondevice --stream - --max-depth 1.2 --out data/memory/desk --serve "8092 ..."
-//! pam-arm --live 192.168.219.106:7755 192.168.219.106:7756 --depth <공급자> | ondevice --stream - ...
+//! pam-arm --live --arm 192.168.219.106:7755 --depth <공급자> | ondevice --stream - ...   (--arm 바탕 주소: 상태 = 포트, 카메라 = +1; 쌍둥이 팔은 127.0.0.1:17755)
 //! pam-arm --sim arm/scenes/desk.txt --out - | ondevice --stream - --floor-z -0.015 ...   (시뮬: 모델 깊이, --depth gt 면 정답 깊이)
 //! pam-arm view arm/scenes/pick.txt --pick 0   (시뮬 훑기 + 집기를 ondevice 뷰어 8092 에 바로 띄움)
 //! ```
@@ -26,6 +26,7 @@ mod export;
 mod forget;
 mod grip;
 mod held;
+mod motion;
 mod moved;
 mod objbench;
 mod phys;
@@ -36,6 +37,7 @@ mod scan;
 mod servo;
 mod shapecheck;
 mod stereo;
+mod twin;
 mod view;
 mod sim;
 mod source;
@@ -45,7 +47,8 @@ use std::path::{Path, PathBuf};
 
 struct Args {
     replay: Vec<PathBuf>,
-    live: Option<(String, String)>,
+    /// --live: 팔 서버 주소(--arm, 기본 실물)
+    live: Option<source::ArmAddr>,
     sim: Option<PathBuf>,
     sim_save: Option<PathBuf>,
     /// --sim 에서 이 물체(장면 순서 번호)를 물리로 집는 장면을 보낸다
@@ -70,10 +73,13 @@ fn usage() -> ! {
          pam-arm depth-bench <폴더>... [--depth <공급자>] [--every N] [--note 글]
          pam-arm sim-export <장면> <폴더>
          pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--then <장면 B> [--then-part a:b]] [--pass <메쉬> [--pass-part a:b] [--pass-line x0,y0:x1,y1 [--pass-yaw rad]]] [--hold n] [--loops n] [--restart-at 장] [--exit]
-         pam-arm calib <기록 폴더 | 장면.txt>... | --live <서보:7755> <카메라:7756> [--secs 180] [--out <json>]
+         pam-arm calib <기록 폴더 | 장면.txt>... | --live [--arm host:port] [--secs 180] [--out <json>]
+         pam-arm pick-real <x mm> <y mm> [--shape cup|box] [--d mm] [--h mm] [--go] [--arm host:port]
+         pam-arm servo <직렬 포트> [--log <파일>]  ·  pam-arm camera [--lib <realsense2>]   (실물 팔 서버 127.0.0.1:7755 · 7756 · 7757)
+         pam-arm twin <장면.txt> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>]   (쌍둥이 팔 서버, 기본 127.0.0.1:17755 · 17756 · 17757)
          pam-arm quality <장면> <기억 폴더> [--floor-z m] [--robot <MJCF>] [--depth-eval <json>]
          pam-arm view <장면> [--pick <id> [--pick-at mm]] [--depth <공급자>] [--port 8092] [--out <기억 폴더>] [--robot <MJCF>]
-\n         pam-arm (--replay <기록>... | --live <서보 주소:7755> <카메라 주소:7756> | --sim <장면> [--pick <id> [--pick-at mm]] [--sim-save <폴더>]) [--robot <MJCF>] [--calib <json>]\n\
+\n         pam-arm (--replay <기록>... | --live [--arm host:port] | --sim <장면> [--pick <id> [--pick-at mm]] [--sim-save <폴더>]) [--robot <MJCF>] [--calib <json>]\n\
          \x20       [--depth none|gt|da3file:<파일>|<모델>:<onnx>[#맞춤][+mvs]] [--out -|<파일>] [--every N]   (--sim 깊이 기본 = 모델 깊이)"
     );
     std::process::exit(2)
@@ -102,11 +108,8 @@ fn args() -> Args {
     while i < v.len() {
         match v[i].as_str() {
             "--replay" => a.replay.push(next(&mut i).into()),
-            "--live" => {
-                let s = next(&mut i);
-                let c = next(&mut i);
-                a.live = Some((s, c));
-            }
+            "--live" => a.live = Some(source::ArmAddr::from_args(&v, source::REAL_ARM).unwrap_or_else(|e| fail(&e))),
+            "--arm" => i += 1,
             "--sim" => a.sim = Some(next(&mut i).into()),
             "--sim-save" => a.sim_save = Some(next(&mut i).into()),
             "--pick" => a.pick = Some(next(&mut i).parse::<u64>().unwrap_or_else(|_| usage())),
@@ -257,9 +260,14 @@ fn main() {
         eprintln!("내보냄: 장면 {n} 장 → {out}");
         return;
     }
-    // pam-arm pick-real <x mm> <y mm> [--shape cup|box] [--d mm] [--h mm] [--go]: 시뮬 집기를 실물로(real.rs)
+    // pam-arm pick-real <x mm> <y mm> [--shape cup|box] [--d mm] [--h mm] [--go] [--arm host:port]: 시뮬 집기를 실물로(real.rs)
     if v.first().map(String::as_str) == Some("pick-real") {
         real::run(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|e| fail(&e));
+        return;
+    }
+    // pam-arm twin <장면> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>]: 쌍둥이 팔 서버(twin.rs)
+    if v.first().map(String::as_str) == Some("twin") {
+        twin::run(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm camera [--lib <realsense2>]: 손목 D435 카메라 서버(7756, rscam.rs)
@@ -278,7 +286,7 @@ fn main() {
         view::run(&o).unwrap_or_else(|e| fail(&e));
         return;
     }
-    // pam-arm calib <기록 | 장면>... | --live <서보> <카메라>: 손목 카메라 보정(calib.rs)
+    // pam-arm calib <기록 | 장면>... | --live [--arm host:port]: 손목 카메라 보정(calib.rs)
     if v.first().map(String::as_str) == Some("calib") {
         calib::run(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|e| fail(&e));
         return;
@@ -541,8 +549,8 @@ fn main() {
                 }
             }
         }
-    } else if let Some((servo, camera)) = &a.live {
-        let live = source::start_live(servo.clone(), camera.clone());
+    } else if let Some(arm) = &a.live {
+        let live = source::start_live(arm.state.clone(), arm.camera.clone());
         let mut hold = held::RealTracker::new(drive::pad_gaps(&a.robot).unwrap_or_else(|e| fail(&e)));
         let mut last = 0u64;
         let stop = std::sync::atomic::AtomicBool::new(false);

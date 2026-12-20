@@ -39,6 +39,7 @@ unsafe extern "C" {
     fn pp_world_body_pose(w: *const RawWorld, body: c_int, pos: *mut f64, quat: *mut f64) -> c_int;
     fn pp_world_ncon(w: *const RawWorld) -> c_int;
     fn pp_world_contact(w: *const RawWorld, i: c_int, geom: *mut c_int, dist: *mut f64, pos: *mut f64, normal: *mut f64) -> c_int;
+    fn pp_world_actuator_force(w: *const RawWorld, out: *mut f64) -> c_int;
 }
 
 /// sim.h 의 PP_SIM_ABI_VERSION
@@ -155,6 +156,13 @@ impl World {
 
     pub fn time(&self) -> f64 {
         unsafe { pp_world_time(self.raw) }
+    }
+
+    /// 구동기 힘(nu 칸)
+    pub fn actuator_force(&self) -> Vec<f64> {
+        let mut v = vec![0.0; self.nu];
+        unsafe { pp_world_actuator_force(self.raw, v.as_mut_ptr()) };
+        v
     }
 
     /// 몸체 자세(전역, 마지막 forward 기준): 위치 · 쿼터니언(w x y z)
@@ -783,6 +791,18 @@ impl<'m> PhysScene<'m> {
     pub fn arm(&self) -> [f64; 6] {
         let qp = self.w.qpos();
         std::array::from_fn(|k| qp[self.arm_q[k]])
+    }
+
+    /// 한 단계(2 ms): 팔 구동기 목표 q(rad, 관절 6 개). 반환: 늘어난 경고 수
+    pub fn step_arm(&mut self, q: &[f64; 6]) -> usize {
+        let c = self.ctrl(q);
+        self.w.step(Some(&c), 1)
+    }
+
+    /// 팔 구동기 힘(N·m, 마지막 단계 기준, 힘 한계로 자른 값)
+    pub fn arm_force(&self) -> [f64; 6] {
+        let f = self.w.actuator_force();
+        std::array::from_fn(|k| f[self.arm_u[k]])
     }
 
     /// 자리 잡은 뒤 물체 i 가 옮겨 간 거리(m)

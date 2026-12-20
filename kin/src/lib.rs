@@ -131,6 +131,21 @@ pub fn ticks_to_rad(t: &[f64]) -> [f64; 6] {
 pub fn grip_rad_to_ticks(q: f64) -> f64 {
     GRIP_TICK0 + (q - GRIP_RAD0) * 4096.0 / (2.0 * std::f64::consts::PI)
 }
+/// 모델 관절각(rad, 물리 · 계획의 참값) → 서보 틱(소수): 관절 영점 보정(offset)을 뺀 각을 틱으로. FK 는 ticks_to_rad 에 offset 을 더하므로 그 거꿀
+pub fn ticks_from_model(offset: &[f64; 6], q: &[f64; 6]) -> [f64; 6] {
+    let k = 4096.0 / (2.0 * std::f64::consts::PI);
+    let mut t = [0.0; 6];
+    for i in 0..5 {
+        t[i] = 2047.0 + (q[i] - offset[i]) * k;
+    }
+    t[5] = grip_rad_to_ticks(q[5] - offset[5]);
+    t
+}
+/// 서보 틱 → 모델 관절각(rad): ticks_to_rad + 관절 영점 보정(ticks_from_model 의 거꿀)
+pub fn model_from_ticks(offset: &[f64; 6], t: &[f64]) -> [f64; 6] {
+    let q = ticks_to_rad(t);
+    std::array::from_fn(|i| q[i] + offset[i])
+}
 pub fn rad_to_ticks(q: &[f64; 5]) -> [i32; 5] {
     let k = 4096.0 / (2.0 * std::f64::consts::PI);
     let mut t = [0; 5];
@@ -803,6 +818,22 @@ impl DepthSource for DeskPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ticks_model_round_trip() {
+        // 틱 ↔ 모델 각은 서로 거꿀이고, 영점 보정은 FK 가 ticks_to_rad 에 더하는 값과 같다
+        let off = [0.0, 0.042, -0.013, -0.088, 0.050, 0.0];
+        let q = [0.3, -1.2, 1.4, 0.9, -0.2, 0.4];
+        let t = ticks_from_model(&off, &q);
+        let back = model_from_ticks(&off, &t);
+        for i in 0..6 {
+            assert!((back[i] - q[i]).abs() < 1e-12, "{i}: {} != {}", back[i], q[i]);
+        }
+        let r = ticks_to_rad(&t);
+        for i in 0..6 {
+            assert!((r[i] + off[i] - q[i]).abs() < 1e-12);
+        }
+        assert!((ticks_from_model(&[0.0; 6], &[0.0, 0.0, 0.0, 0.0, 0.0, GRIP_RAD0])[5] - GRIP_TICK0).abs() < 1e-9);
+    }
     #[test]
     fn project_backproject_round_trip() {
         // 홈 폴더는 실행할 때 찾는다(윈도우 셸에는 HOME 이 없을 수 있어 USERPROFILE 로)

@@ -58,7 +58,7 @@ target/release/pam-arm servo COM12
 
 # 실물 팔, 읽기만: 관절값(7755) · 손목 사진(7756) → 기억 · 뷰어
 # (손목 카메라 보정 arm/calib/so101.json 을 읽음. 푸는 법: pam-arm calib, docs/calibration.md)
-target/release/pam-arm --live <팔>:7755 <팔>:7756 --depth cam \
+target/release/pam-arm --live --arm <팔>:7755 --depth cam \
   | target/release/ondevice --stream - --scene-vox 0.002 --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out data/memory/desk --serve 8092
 ```
 

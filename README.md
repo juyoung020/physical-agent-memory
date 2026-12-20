@@ -54,7 +54,7 @@ target/release/pam-arm servo COM12
 
 # real arm, read-only: joint states (7755) and wrist frames (7756) into the memory and viewer
 # (reads the wrist camera calibration arm/calib/so101.json; solve it with pam-arm calib, docs/calibration.md)
-target/release/pam-arm --live <arm>:7755 <arm>:7756 --depth cam \
+target/release/pam-arm --live --arm <arm>:7755 --depth cam \
   | target/release/ondevice --stream - --scene-vox 0.002 --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out data/memory/desk --serve 8092
 ```
 

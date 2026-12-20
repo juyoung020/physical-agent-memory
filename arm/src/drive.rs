@@ -34,7 +34,6 @@ use std::time::Instant;
 unsafe extern "C" {
     fn pp_world_joint_dofadr(w: *const c_void, joint: c_int) -> c_int;
     fn pp_world_contact_force(w: *const c_void, i: c_int, force: *mut f64, normal: *mut f64) -> c_int;
-    fn pp_world_actuator_force(w: *const c_void, out: *mut f64) -> c_int;
     fn pp_world_set_applied(w: *mut c_void, qfrc: *const f64) -> c_int;
     fn pp_world_geom(w: *const c_void, g: c_int, pos: *mut f64, mat: *mut f64, aabb: *mut f64, body: *mut c_int) -> c_int;
     fn pp_world_name(w: *const c_void, kind: c_int, id: c_int, buf: *mut c_char, len: c_int) -> c_int;
@@ -485,8 +484,7 @@ impl<'m> Rig<'m> {
         std::array::from_fn(|k| qv[self.info.jv[k]])
     }
     fn torque(&self) -> [f64; 6] {
-        let mut f = [0.0; 32];
-        unsafe { pp_world_actuator_force(self.ptr(), f.as_mut_ptr()) };
+        let f = self.ps.w.actuator_force();
         std::array::from_fn(|k| f[self.info.ju[k]])
     }
     /// 명령 하나(20 ms): ctrl = q, 단계마다 포화 수
@@ -3746,7 +3744,7 @@ fn line(s: &mut Sess, l: &str, quit: &mut bool) -> Option<String> {
 /// 집게 각마다 두 물리 패드 사이 틈(rad, m): 물체 없는 장면의 쉬는 자세에서 잰다(팔 자세와 무관). objects · plan pick 이 쓴다
 pub fn pad_gaps(robot_xml: &Path) -> Result<Vec<(f64, f64)>, String> {
     let robot = kin::load(robot_xml)?;
-    let scene = sim::Scene { q0: sim::REST_Q, objs: vec![], path: "grid".into(), desk: sim::DESK_RECT, look: None, hold: 1, script: Default::default() };
+    let scene = sim::Scene { q0: sim::REST_Q, objs: vec![], path: "grid".into(), desk: sim::DESK_RECT, look: None, hold: 1, script: Default::default(), desk_rgb: None, arm_rgb: None };
     let model = phys::Model::new(robot_xml, &scene)?;
     let tmp = phys::PhysScene::new(&model, &scene.q0)?;
     let info = Info::new(&tmp.w, &robot, robot_xml, &scene, &model)?;

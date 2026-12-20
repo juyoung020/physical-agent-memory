@@ -1,0 +1,429 @@
+//! 서보 쪽 동작 실행기 한 곳: 실물 서보 서버(`servo.rs`, 직렬 STS3215)와 쌍둥이 팔(`twin.rs`, 물리)이 같은 코드를 탄다.
+//! 둘이 다른 것은 서보 줄([`Bus`]) 하나뿐이다.
+//!
+//! - 상태 포트(읽기): 요청 한 줄마다 `{"pos":[틱 6]}`. `{"cmd":"state","t":<초>}` 면 그 시각의 보간 틱(카메라가 사진 찍은 시각의 자세).
+//! - 동작 포트: `{"keys":[[t 초, [틱 6]], ...], "torque_off_end": bool}` 한 줄 → 끝나면 `{"ok":..., "pos":[...]}` 한 줄.
+//!   키 사이는 최소 저크로 50 Hz 마다 목표를 옮긴다. 목표–실제 차이 > 80 틱 또는 부하 > 600 이 세 번 이어지면 그 자리에 서고 남은 키를 버린다.
+//!   집게 실행기는 `pam-arm drive` 와 같은 차례: 닫는 키에서 집게가 막혀 멈추면 23 틱 더 조이고 0.3 s 뒤 토크 상한 70 % 로 쥔다.
+//!   끝에 팔 관절이 0.2 s 동안 3 틱 안으로 멈출 때까지(1.5 s 까지) 기다린다. torque_off_end 면 그 뒤 토크를 끈다(쉬는 자세에서는 끈다).
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// 충돌 정지: 목표–실제 틱 차이 · 부하(0–1000) 문턱, 이어진 횟수
+const STOP_ERR: f64 = 80.0;
+const STOP_LOAD: u16 = 600;
+const STOP_N: u32 = 3;
+/// 집게 실행기(틱): 닫기 키 = 실제 각보다 CLOSE_KEY 넘게 닫는 키, 이 키에서 MOVED 넘게 닫힌 뒤에만 막힘을 본다(출발 지연을 닿음으로 보지 않게),
+/// 5 번 폴링 동안 STILL 안이고 명령이 LAG 넘게 아래면 닿음 → SQUEEZE 더 조이고 0.3 s 뒤 HOLD_FRAC 토크로 쥔다(명령 = 지금 − HOLD_STEP).
+/// 쥔 각보다 RELEASE 넘게 여는 키면 놓음
+const CLOSE_KEY: f64 = 100.0;
+const MOVED: f64 = 20.0;
+const STILL: u16 = 7;
+const LAG: f64 = 13.0;
+const SQUEEZE: f64 = 23.0;
+const HOLD_STEP: f64 = 61.0;
+pub const HOLD_FRAC: f64 = 0.7;
+const RELEASE: f64 = 37.0;
+/// 폴링 · 목표 갱신 주기(50 Hz)
+const POLL: Duration = Duration::from_millis(20);
+
+/// 서보 줄: 여섯 서보(ID 1–6, 6 = 집게)를 읽고 쓰는 방법. 실물 = 직렬 STS3215, 쌍둥이 = 물리 세계
+pub trait Bus: Send {
+    /// 여섯 서보의 위치(틱) · 부하(0–1000, 최대 토크의 천분율)
+    fn read_all(&mut self) -> Option<([u16; 6], [u16; 6])>;
+    /// 목표 위치(틱) 여섯을 한 번에
+    fn sync_goal(&mut self, g: &[u16; 6]);
+    /// 동작 시작: 속도 상한 없음, 목표 = at, 토크 켬
+    fn enable(&mut self, at: &[u16; 6]);
+    /// 모든 서보 토크 끔
+    fn disable(&mut self);
+    /// 집게(6 번) 토크 상한(최대 토크의 몫)
+    fn grip_limit(&mut self, frac: f64);
+}
+
+/// 집게 실행기 상태
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Phase {
+    Free,
+    Squeeze(f64, Instant),
+    Hold(f64),
+}
+
+pub fn now() -> f64 {
+    crate::source::now()
+}
+
+/// 서보 서버 하나: 서보 줄 + 마지막 읽은 값 · 최근 자세 고리 · 집게 실행기 · 기록 파일
+pub struct Arm<B: Bus> {
+    bus: Mutex<B>,
+    /// 마지막 읽은 (위치, 부하)와 최근 4 s 자세(시각, 틱)
+    cur: Mutex<Option<([u16; 6], [u16; 6])>>,
+    ring: Mutex<VecDeque<(f64, [u16; 6])>>,
+    log: Mutex<std::fs::File>,
+    grip: Mutex<(Phase, VecDeque<u16>)>,
+}
+
+impl<B: Bus + 'static> Arm<B> {
+    pub fn new(bus: B, log: std::fs::File) -> Arc<Arm<B>> {
+        Arc::new(Arm { bus: Mutex::new(bus), cur: Mutex::new(None), ring: Mutex::new(VecDeque::new()), log: Mutex::new(log), grip: Mutex::new((Phase::Free, VecDeque::new())) })
+    }
+
+    /// 서보 줄을 직접 쓸 때(실물 서버가 시작할 때 레지스터를 읽는 것)
+    pub fn bus(&self) -> MutexGuard<'_, B> {
+        self.bus.lock().unwrap()
+    }
+
+    pub fn log(&self, s: &str) {
+        let _ = writeln!(self.log.lock().unwrap(), "{:.3} {s}", now());
+    }
+
+    /// 여섯 서보를 읽어 마지막 값 · 자세 고리에 넣는다
+    pub fn read(&self) -> Option<([u16; 6], [u16; 6])> {
+        let r = self.bus.lock().unwrap().read_all();
+        if let Some((p, _)) = r {
+            *self.cur.lock().unwrap() = r;
+            let mut g = self.ring.lock().unwrap();
+            g.push_back((now(), p));
+            while g.len() > 200 {
+                g.pop_front();
+            }
+        }
+        r
+    }
+
+    /// 시각 t 의 자세(앞뒤 읽기 사이 보간)
+    fn state_at(&self, t: f64) -> Option<[f64; 6]> {
+        let g = self.ring.lock().unwrap();
+        let mut prev: Option<&(f64, [u16; 6])> = None;
+        for e in g.iter() {
+            if e.0 >= t {
+                return Some(match prev {
+                    Some(p) if e.0 > p.0 => {
+                        let a = (t - p.0) / (e.0 - p.0);
+                        std::array::from_fn(|k| p.1[k] as f64 + a * (e.1[k] as f64 - p.1[k] as f64))
+                    }
+                    _ => e.1.map(|x| x as f64),
+                });
+            }
+            prev = Some(e);
+        }
+        prev.map(|p| p.1.map(|x| x as f64))
+    }
+
+    /// 집게 명령 g5(틱)를 실행기에 거쳐 낸다. p5 = 지금 집게, closing = 닫기 키, a5 = 이 키 시작 때 실제 집게
+    fn grip_exec(&self, g5: f64, p5: u16, closing: bool, a5: f64) -> f64 {
+        let mut st = self.grip.lock().unwrap();
+        let p = p5 as f64;
+        match st.0 {
+            Phase::Free => {
+                st.1.push_back(p5);
+                while st.1.len() > 5 {
+                    st.1.pop_front();
+                }
+                let still = st.1.len() == 5 && st.1.iter().max().unwrap() - st.1.iter().min().unwrap() < STILL;
+                if closing && a5 - p > MOVED && still && g5 < p - LAG {
+                    st.0 = Phase::Squeeze(p, Instant::now());
+                    st.1.clear();
+                    drop(st);
+                    self.log(&format!("gripper_contact {p5}"));
+                }
+                g5
+            }
+            Phase::Squeeze(ac, _) | Phase::Hold(ac) if g5 > ac + RELEASE => {
+                let was_hold = matches!(st.0, Phase::Hold(_));
+                st.0 = Phase::Free;
+                st.1.clear();
+                drop(st);
+                if was_hold {
+                    self.bus.lock().unwrap().grip_limit(1.0);
+                }
+                self.log("gripper_release");
+                g5
+            }
+            Phase::Squeeze(ac, t0) => {
+                if t0.elapsed() >= Duration::from_millis(300) {
+                    st.0 = Phase::Hold(ac);
+                    drop(st);
+                    self.bus.lock().unwrap().grip_limit(HOLD_FRAC);
+                    self.log(&format!("gripper_hold {p5}"));
+                }
+                g5.max(ac - SQUEEZE)
+            }
+            Phase::Hold(_) => g5.max(p - HOLD_STEP),
+        }
+    }
+
+    /// 목표(틱, 소수) → 서보가 받는 정수 틱(0–4095)
+    fn set_goal(&self, g: &[f64; 6]) {
+        self.bus.lock().unwrap().sync_goal(&g.map(|t| t.round().clamp(0.0, 4095.0) as u16));
+    }
+
+    /// 키 실행(모듈 설명)
+    pub fn run_keys(&self, keys: &[(f64, [f64; 6])], torque_off: bool) -> Value {
+        let Some((p0, _)) = self.read() else { return json!({"ok": false, "why": "read fail"}) };
+        self.bus.lock().unwrap().enable(&p0);
+        let mut start = p0.map(|x| x as f64);
+        let (mut t_prev, mut bad) = (0.0, 0u32);
+        let t0 = Instant::now();
+        let mut out = json!({"ok": true});
+        for (k, (tk, tgt)) in keys.iter().enumerate() {
+            let dur = tk - t_prev;
+            let a5 = self.cur.lock().unwrap().map_or(start[5], |c| c.0[5] as f64);
+            let closing = tgt[5] < a5 - CLOSE_KEY;
+            loop {
+                let el = t0.elapsed().as_secs_f64() - t_prev;
+                let a = if dur > 0.0 { (el / dur).clamp(0.0, 1.0) } else { 1.0 };
+                let m = a * a * a * (10.0 - 15.0 * a + 6.0 * a * a);
+                let mut g: [f64; 6] = std::array::from_fn(|i| start[i] + m * (tgt[i] - start[i]));
+                if let Some(c) = *self.cur.lock().unwrap() {
+                    g[5] = self.grip_exec(g[5], c.0[5], closing, a5);
+                }
+                self.set_goal(&g);
+                if let Some((p, l)) = self.read() {
+                    let err = (0..5).map(|i| (g[i] - p[i] as f64).abs()).fold(0.0, f64::max);
+                    let lmax = l[..5].iter().copied().max().unwrap_or(0);
+                    bad = if err > STOP_ERR || lmax > STOP_LOAD { bad + 1 } else { 0 };
+                    if bad >= STOP_N {
+                        self.set_goal(&p.map(|x| x as f64));
+                        let why = format!("collision stop key {k} err {err:.0} load {lmax} per-joint err {:?} load {:?}", (0..6).map(|i| (g[i] - p[i] as f64).round() as i32).collect::<Vec<_>>(), l);
+                        self.log(&why);
+                        return json!({"ok": false, "why": why, "pos": p});
+                    }
+                }
+                if a >= 1.0 {
+                    break;
+                }
+                std::thread::sleep(POLL);
+            }
+            start = *tgt;
+            t_prev = *tk;
+            self.log(&format!("key {k} reached {:?}", self.cur.lock().unwrap().map(|c| c.0)));
+        }
+        // 정착
+        let t1 = Instant::now();
+        let (mut last, mut still0): (Option<[u16; 6]>, Option<Instant>) = (None, None);
+        while t1.elapsed() < Duration::from_millis(1500) {
+            if matches!(self.grip.lock().unwrap().0, Phase::Hold(_)) {
+                if let (Some(c), Some(k)) = (*self.cur.lock().unwrap(), keys.last()) {
+                    let mut g = k.1;
+                    g[5] = self.grip_exec(g[5], c.0[5], false, c.0[5] as f64);
+                    self.set_goal(&g);
+                }
+            }
+            if let Some((p, _)) = self.read() {
+                if last.is_some_and(|l| (0..5).all(|i| (p[i] as i32 - l[i] as i32).abs() <= 3)) {
+                    let s0 = *still0.get_or_insert_with(Instant::now);
+                    if s0.elapsed() >= Duration::from_millis(200) {
+                        break;
+                    }
+                } else {
+                    still0 = None;
+                }
+                last = Some(p);
+            }
+            std::thread::sleep(POLL);
+        }
+        if torque_off {
+            let mut b = self.bus.lock().unwrap();
+            b.disable();
+            b.grip_limit(1.0);
+            drop(b);
+            let mut g = self.grip.lock().unwrap();
+            g.0 = Phase::Free;
+            g.1.clear();
+        }
+        out["pos"] = json!(self.cur.lock().unwrap().map(|c| c.0));
+        out
+    }
+
+    /// 상태 · 동작 포트를 연다(주소 = host:port, 이 컴퓨터 안에서만 받도록 127.0.0.1 을 쓴다)
+    pub fn serve(self: &Arc<Self>, state: &str, motion: &str) -> Result<(), String> {
+        let sh = self.clone();
+        listen(state, move |c| sh.h_state(c))?;
+        let sh = self.clone();
+        listen(motion, move |c| sh.h_move(c))
+    }
+
+    /// 50 Hz 폴링(동작 중에는 run_keys 가 읽는다: 잠금으로 줄 하나를 나눠 씀)
+    pub fn poll_forever(&self) -> ! {
+        loop {
+            self.read();
+            std::thread::sleep(POLL);
+        }
+    }
+
+    fn h_state(&self, c: TcpStream) {
+        let Ok(mut w) = c.try_clone() else { return };
+        for line in BufReader::new(c).lines().map_while(Result::ok) {
+            let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            let pos: Value = match req["t"].as_f64() {
+                Some(t) => json!(self.state_at(t)),
+                None => json!(self.cur.lock().unwrap().map_or([2047u16; 6], |c| c.0)),
+            };
+            if writeln!(w, "{}", json!({"pos": pos})).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn h_move(&self, c: TcpStream) {
+        let Ok(mut w) = c.try_clone() else { return };
+        for line in BufReader::new(c).lines().map_while(Result::ok) {
+            let req: Value = match serde_json::from_str(&line) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = writeln!(w, "{}", json!({"ok": false, "why": format!("json: {e}")}));
+                    continue;
+                }
+            };
+            let keys: Option<Vec<(f64, [f64; 6])>> = req["keys"].as_array().map(|ks| {
+                ks.iter()
+                    .filter_map(|k| {
+                        let t = k.get(0)?.as_f64()?;
+                        let q = k.get(1)?.as_array()?;
+                        (q.len() == 6).then(|| (t, std::array::from_fn(|i| q[i].as_f64().unwrap_or(2047.0))))
+                    })
+                    .collect()
+            });
+            let res = match keys {
+                Some(k) if !k.is_empty() => self.run_keys(&k, req["torque_off_end"].as_bool().unwrap_or(false)),
+                _ => json!({"ok": false, "why": "keys 없음"}),
+            };
+            self.log(&format!("move {res}"));
+            if writeln!(w, "{res}").is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// 기록 파일(이어 쓰기, 폴더가 없으면 만든다)
+pub fn open_log(path: &str) -> Result<std::fs::File, String> {
+    if let Some(d) = std::path::Path::new(path).parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// 주소 하나에서 연결마다 스레드 하나로 h 를 부른다
+pub fn listen(addr: &str, h: impl Fn(TcpStream) + Send + Sync + 'static) -> Result<(), String> {
+    let l = TcpListener::bind(addr).map_err(|e| format!("{addr}: {e}"))?;
+    let h = Arc::new(h);
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            let h = h.clone();
+            std::thread::spawn(move || h(c));
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 시험용 서보 줄: 읽을 때마다 목표 쪽으로 한 번에 STEP 틱까지 간다. stuck 관절은 서 있고, 집게는 block 아래로 못 닫힌다
+    struct Fake {
+        pos: [f64; 6],
+        goal: [f64; 6],
+        on: bool,
+        stuck: Option<usize>,
+        block: f64,
+        limits: Arc<Mutex<Vec<f64>>>,
+    }
+    const STEP: f64 = 60.0;
+    impl Bus for Fake {
+        fn read_all(&mut self) -> Option<([u16; 6], [u16; 6])> {
+            if self.on {
+                for i in 0..6 {
+                    if Some(i) == self.stuck {
+                        continue;
+                    }
+                    self.pos[i] += (self.goal[i] - self.pos[i]).clamp(-STEP, STEP);
+                }
+                self.pos[5] = self.pos[5].max(self.block);
+            }
+            Some((self.pos.map(|x| x.round() as u16), [0; 6]))
+        }
+        fn sync_goal(&mut self, g: &[u16; 6]) {
+            self.goal = g.map(|x| x as f64);
+        }
+        fn enable(&mut self, at: &[u16; 6]) {
+            self.goal = at.map(|x| x as f64);
+            self.on = true;
+        }
+        fn disable(&mut self) {
+            self.on = false;
+        }
+        fn grip_limit(&mut self, frac: f64) {
+            self.limits.lock().unwrap().push(frac);
+        }
+    }
+
+    fn arm(stuck: Option<usize>, block: f64) -> (Arc<Arm<Fake>>, Arc<Mutex<Vec<f64>>>, std::path::PathBuf) {
+        let limits = Arc::new(Mutex::new(vec![]));
+        let path = std::env::temp_dir().join(format!("pam_motion_{}_{:?}.log", std::process::id(), std::thread::current().id()));
+        let log = std::fs::File::create(&path).unwrap();
+        let fake = Fake { pos: [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0], goal: [0.0; 6], on: false, stuck, block, limits: limits.clone() };
+        (Arm::new(fake, log), limits, path)
+    }
+
+    #[test]
+    fn keys_reach_target_and_torque_off() {
+        let (a, limits, _) = arm(None, 0.0);
+        let tgt = [2147.0, 1947.0, 2100.0, 2000.0, 2047.0, 2300.0];
+        let r = a.run_keys(&[(0.1, [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0]), (0.5, tgt)], true);
+        assert_eq!(r["ok"], true, "{r}");
+        let p: Vec<f64> = r["pos"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+        for i in 0..6 {
+            assert!((p[i] - tgt[i]).abs() <= 1.0, "{i}: {} vs {}", p[i], tgt[i]);
+        }
+        assert!(!a.bus().on, "torque_off_end 면 토크를 끈다");
+        assert_eq!(*limits.lock().unwrap(), vec![1.0]);
+    }
+
+    #[test]
+    fn collision_stop_when_joint_does_not_follow() {
+        let (a, _, _) = arm(Some(1), 0.0);
+        let r = a.run_keys(&[(1.0, [2047.0, 1647.0, 2047.0, 2047.0, 2047.0, 2400.0])], false);
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["why"].as_str().unwrap().starts_with("collision stop key 0"), "{r}");
+    }
+
+    #[test]
+    fn gripper_contact_squeeze_hold_release() {
+        // 집게가 1600 틱에서 막힘(물체): 닿음 → 0.3 s 뒤 70 % 로 쥠 → 여는 키에서 놓고 100 % 로
+        let (a, limits, path) = arm(None, 1600.0);
+        let arm5 = [2047.0; 5];
+        let k = |g: f64| [arm5[0], arm5[1], arm5[2], arm5[3], arm5[4], g];
+        let r = a.run_keys(&[(0.6, k(1350.0)), (1.4, k(1350.0))], false);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(*limits.lock().unwrap(), vec![HOLD_FRAC]);
+        // 쥔 동안 명령은 지금 집게 − HOLD_STEP 아래로 내려가지 않는다
+        assert!(a.bus().goal[5] >= 1600.0 - HOLD_STEP - 1.0, "{}", a.bus().goal[5]);
+        let r = a.run_keys(&[(0.4, k(2000.0))], false);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(*limits.lock().unwrap(), vec![HOLD_FRAC, 1.0]);
+        let log = std::fs::read_to_string(&path).unwrap();
+        for ev in ["gripper_contact", "gripper_hold", "gripper_release"] {
+            assert!(log.contains(ev), "{ev} 없음:\n{log}");
+        }
+    }
+
+    #[test]
+    fn state_at_interpolates_ring() {
+        let (a, _, _) = arm(None, 0.0);
+        {
+            let mut g = a.ring.lock().unwrap();
+            g.push_back((10.0, [100; 6]));
+            g.push_back((10.1, [200; 6]));
+        }
+        assert!((a.state_at(10.05).unwrap()[0] - 150.0).abs() < 1e-6);
+        assert_eq!(a.state_at(9.0).unwrap()[0], 100.0);
+        assert_eq!(a.state_at(11.0).unwrap()[0], 200.0);
+    }
+}
