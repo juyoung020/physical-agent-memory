@@ -126,3 +126,15 @@ Fewer short-lived ids appear on all four recordings. On rec_1797748402 the memor
 Feature choice (same replays, ObjectSAM masks before the FastSAM switch): backbone patch tokens and the `dino_v3_7b` adaptor projection gave the same id churn (3.9 vs 3.8 a minute over the four recordings) and DINOv3 ViT-S+ 4.1; the backbone is the default because its propagation is 3× cheaper (5.3 vs 17.0 ms).
 
 Time in the live pipeline (one `ondevice`, FastSAM-x on the same GPU): backbone 37–40 ms a frame and propagation 6–8 ms on the `look` thread, which runs between segmentation and the memory thread (`ident::features`), so the memory thread's frame time is 13.6 ms median (2.5 ms without identity; 58 ms when the backbone ran on the memory thread).
+
+## Moved objects in the sim (2026-12-21, RADIO → SAM 3 masks, shared identity)
+
+`pam-arm scan arm/scenes/moved_*.txt --exit` (`moved.json`, docs/sim.md) and `pam-arm view arm/scenes/pick.txt --pick 0 --depth gt` (events):
+
+| scene | depth | old place cleared after | old id at the new place | ghosts at the old place |
+|---|---|---|---|---|
+| `moved_carry` (hand moves the white mug 14 cm in view) | gt · model | 0.0 s · 0.0 s | not linked · not linked | 0 · 0 |
+| `moved_away` (hand carries it off screen) | model | 0.9 s | (off screen) | 0 |
+| `pick` (arm lifts the crayon box) | gt | — | same id, `held`, carried up 8 cm with the jaws | 0 |
+
+In `moved_carry` the mug is first segmented while still in the hand and ends up as two small objects at its new place (4 × 3 × 8 cm and 1 × 2 × 3 cm, the mug is 9 × 10 × 8 cm), which are too small to take the old id. Master with FastSAM masks and the old rules links it with exact depth (0.0 s) and not with model depth.
