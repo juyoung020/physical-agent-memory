@@ -910,9 +910,10 @@ impl<'m> PhysScene<'m> {
     /// 자리 잡은 상태는 q0 마다 한 번 재고 저장해 두었다가, 다음부터는 초기화 + 그 상태 쓰기로 바로 돌아간다
     pub fn restart(&mut self, q0: &[f64; 6]) {
         self.w.reset();
-        match self.m.settled.get().or(self.settled.as_ref()) {
-            Some((q, qp, qv, c, sv)) if q == q0 => {
-                let (mut qp, qv, c) = (qp.clone(), qv.clone(), c.clone());
+        // 이 q0 로 자리 잡은 상태: 모델에 남긴 것(처음 잰 q0) 또는 이 세계가 잰 것
+        let found = [self.m.settled.get(), self.settled.as_ref()].into_iter().flatten().find(|st| st.0 == *q0).cloned();
+        match found {
+            Some((_, mut qp, qv, c, sv)) => {
                 // 놓인 자리 옮기기: 자리 잡은 물체를 책상 위에서 x · y 로 밀고 세로축으로 돌린다(freejoint 위치 3 + 쿼터니언 4).
                 // 평평한 책상 위라 그 자리에서 자리 잡은 것과 같다(자리 잡기는 모델마다 한 번)
                 if let Some((i, d, yaw)) = self.shift {
@@ -925,7 +926,7 @@ impl<'m> PhysScene<'m> {
                     let r = [c * q[0] - s * q[3], c * q[1] - s * q[2], c * q[2] + s * q[1], c * q[3] + s * q[0]];
                     qp[a + 3..a + 7].copy_from_slice(&r);
                 }
-                self.servo = sv.clone();
+                self.servo = sv;
                 self.w.set_state(Some(&qp), Some(&qv), Some(&c));
                 self.warnings = 0;
             }
@@ -1423,21 +1424,42 @@ pub fn perturbations(n: usize, bearing: f64, exec: Exec) -> Vec<Perturb> {
         .collect()
 }
 
+/// 섭동 세계가 시작하는 짧은 경로: 내리기 바로 앞 open(준비 자세, 집게 벌림)에 팔 관절마다 그 자세로 들어온 방향을 거슬러 APPROACH_BACK
+/// 물러선 자리에서 시작해 open 으로 들어가고, 그 뒤는 같은 경유점. 정지 마찰이 잡는 자리는 들어온 방향에 따라 다르므로(처짐 보상과 같은 까닭)
+/// 앞 경로(시작 → 올라서기 → 준비)를 다 돌지 않고도 그 방향으로 들어와 선 팔 상태가 된다. open 이 없으면 경로 그대로
+fn approach_tail<'a>(c: &[(&'a str, [f64; 6])]) -> Vec<(&'a str, [f64; 6])> {
+    let Some(o) = c.iter().position(|w| w.0 == "open") else { return c.to_vec() };
+    // 준비 자세로 들어온 움직임: pre 의 앞 경유점 → pre
+    let p = c.iter().position(|w| w.0 == "pre").unwrap_or(o);
+    let (a, b) = (c[p.saturating_sub(1)].1, c[p].1);
+    let q = c[o].1;
+    let back: [f64; 6] = std::array::from_fn(|k| if k < 5 && (b[k] - a[k]).abs() > 1e-4 { q[k] - APPROACH_BACK * (b[k] - a[k]).signum() } else { q[k] });
+    std::iter::once(("start", back)).chain(c[o..].iter().copied()).collect()
+}
+
+/// 섭동 세계의 들어오기 길이(rad, 관절마다)
+const APPROACH_BACK: f64 = 0.05;
+
 /// 섭동 관문: 섭동 모델(값만, 세계는 없음)을 만들어 두고 후보 경로를 앞에서부터 하나씩 모든 섭동 세계에서 함께 돌린다
-/// (세계 하나 = 일감 하나, ROBUST_N 개가 스레드에 고르게; 세계는 일감마다 열고 닫아 메모리는 기본 세계 배치와 같다, 자리 잡기는 모델마다 한 번).
-/// place(후보 번호, 섭동) = 그 세계에서 집는 물체를 옮겨 놓을 (x · y m, 세로축 rad): 실행 방식에 따라 후보마다 다를 수 있다.
+/// (세계 하나 = 일감 하나, ROBUST_N 개가 스레드에 고르게; 세계는 일감마다 열고 닫아 메모리는 기본 세계 배치와 같다).
+/// 섭동 세계는 내리기 바로 앞 open 에서 시작한다([`approach_tail`]): 들어오기 자리의 명령에 팔을 두고 그 세계의 서보(관절 영점 · kp · 정지 마찰)로
+/// 1 s 자리 잡은 뒤 open 으로 들어가 같은 명령 흐름을 따른다. 섭동은 내리기 · 닫기 · 들기 · 흔들기에서 판정을 가르고, 시작 → 준비 자세
+/// 이동은 기본 세계가 본다.
+/// place(후보 번호, 섭동) = 그 세계에서 집는 물체를 옮겨 놓을 (x · y m, 세로축 rad).
 /// 모든 세계를 통과한 후보가 나오면 멈춘다: 뒤 후보는 통과율이 더 높을 수 없다.
 /// 결과: 후보마다 세계 순서대로 판정(돌리지 않은 후보는 비었다; 그릴 장 · 명령 궤적은 비움)
-pub fn robust(m: &Model, q0: &[f64; 6], cands: &[Vec<(&str, [f64; 6])>], target: usize, set: &[Perturb], place: &(dyn Fn(usize, &Perturb) -> ([f64; 2], f64) + Sync)) -> Result<Vec<Vec<Run>>, String> {
+pub fn robust(m: &Model, cands: &[Vec<(&str, [f64; 6])>], target: usize, set: &[Perturb], place: &(dyn Fn(usize, &Perturb) -> ([f64; 2], f64) + Sync)) -> Result<Vec<Vec<Run>>, String> {
     let models: Vec<Model> = set.iter().map(|p| m.perturbed(target, p)).collect::<Result<_, String>>()?;
     let mut out: Vec<Vec<Run>> = vec![];
     for (k, c) in cands.iter().enumerate() {
+        let path = approach_tail(c);
+        let start = path[0].1;
         let runs: Vec<Run> = models
             .par_iter()
             .zip(set)
             .map(|(pm, p)| {
                 let (d, yaw) = place(k, p);
-                PhysScene::placed(pm, q0, Some((target, d, yaw))).map(|mut s| Run { frames: vec![], traj: Default::default(), ..s.execute(c, target, 0) })
+                PhysScene::placed(pm, &start, Some((target, d, yaw))).map(|mut s| Run { frames: vec![], traj: Default::default(), ..s.execute(&path, target, 0) })
             })
             .collect::<Result<_, String>>()?;
         let all = runs.iter().all(|r| r.ok);

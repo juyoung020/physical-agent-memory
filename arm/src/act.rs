@@ -1023,7 +1023,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                     let set = phys::perturbations(phys::ROBUST_N, bear, o.exec);
                     let sub: Vec<_> = oks.iter().map(|&k| comp(&cands[k].wps)).collect();
                     let place = placer(&robot, o.exec, sub.iter().map(|w| close_of(w)).collect());
-                    let rob = match phys::robust(&m, &start, &sub, ti, &set, &place) {
+                    let rob = match phys::robust(&m, &sub, ti, &set, &place) {
                         Ok(r) => r,
                         Err(e) => break 'phys json!({"ok": false, "error": e}),
                     };
@@ -1154,7 +1154,7 @@ pub fn score(robot: &Path, scene: &Path, plan: &Path, exec: phys::Exec) -> Resul
     let set = phys::perturbations(phys::ROBUST_N, o.center[1].atan2(o.center[0]), exec);
     let kr = kin::load(robot)?;
     let place = placer(&kr, exec, vec![close_of(&w)]);
-    let runs = phys::robust(&m, &sc.q0, std::slice::from_ref(&w), ti, &set, &place)?.remove(0);
+    let runs = phys::robust(&m, std::slice::from_ref(&w), ti, &set, &place)?.remove(0);
     let g = Gate::of(&nominal, &runs);
     let status = if !nominal.ok { "physics_fail" } else if g.accepted() { "ok" } else { "not_robust" };
     let mut r = json!({"status": status, "exec": exec.name(), "target": o.name, "target_center_mm": [r1(o.center[0] * 1000.0), r1(o.center[1] * 1000.0)], "threshold": ROBUST_PASS,
