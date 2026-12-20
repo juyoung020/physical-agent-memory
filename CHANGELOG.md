@@ -165,6 +165,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **호환 변경:** `ondevice` on the PC segments with C-RADIOv4 → SAM 3 by default: RADIO's `sam3` adaptor in place of SAM 3's vision trunk, SAM 3's point task on a 32 × 32 point grid, no text prompt ([docs/sam3.md](docs/sam3.md)); `--seg models/fastsam/FastSAM-x.safetensors` selects FastSAM-x.
 - `pam-arm scan` builds the ground-truth-depth map and the model-depth map one after the other, so two maps never hold the GPU at once.
 - SAM 3's point grid runs about 3–5× faster with the same masks (first-layer image projections once per image, grid tokens built once, kept masks decoded again instead of storing every candidate).
+- An object moved by a hand keeps its id when only a part of it is visible at the new place (beside the jaws): the move link accepts a part of a carried object with a stricter appearance bar, and part names that are not sure no longer block it.
+- A part the segmenter always gives together with its object (toy car, multi-tap) joins it when it hugs the object and looks the same.
+- Identity propagation runs on a 36 × 36 grid pooled from the shared RADIO pass.
 - With RADIO → SAM 3 masks, object identity uses the same RADIO pass (DINOv3-7B head on the 72 × 72 grid of the 1152² run): one RADIO a frame instead of two.
 - Identity features come from the RADIO DINOv3-7B adaptor head by default; a part the segmenter gives together with its whole object (handle, inside, lid) joins it when it looks the same.
 - **호환 변경:** Objects merge only on shared or touching 3D surface plus matching appearance, and a moved object is re-linked by its appearance gallery (with a SigLIP2 check) instead of the photo vector alone.

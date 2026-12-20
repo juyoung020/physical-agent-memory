@@ -46,13 +46,13 @@ The C-RADIOv4 checkpoint does not come with the SigLIP2-g text tower, so names a
 
 ## One RADIO pass for masks and identity
 
-With the RADIO → SAM 3 segmenter (the default, `seg.rs` `RadioSam3`) the segmenter's RADIO run, the photo stretched to 1152 × 1152, also gives the identity features: its spec selects the `dino_v3_7b` head (`#dino_v3_7b`), and right after the run `ident::from_vit` takes the head's unit features on the 72 × 72 grid and that RADIO's propagation top-5 (`SegRaw::look` → `Frame::look`). A photo pixel (x, y) falls in patch (x · 72 / w, y · 72 / h). The identity side then loads and runs no RADIO of its own. With another segmenter (FastSAM, `--seg`) identity loads its own RADIO at the photo size (640 × 480, 40 × 30 patches) on first use and runs it on the `look` thread.
+With the RADIO → SAM 3 segmenter (the default, `seg.rs` `RadioSam3`) the segmenter's RADIO run, the photo stretched to 1152 × 1152, also gives the identity features: its spec selects the `dino_v3_7b` head (`#dino_v3_7b`), and right after the run `ident::from_vit` pools the head's 72 × 72 unit features 2 × 2 into a 36 × 36 grid (mean, unit length again) and propagates track labels on that grid (`gpu::vit::Prop`, `gpu/cuda/prop.cu`, radius 6 patches = the same share of the photo as radius 12 on the 40 × 30 grid) (`SegRaw::look` → `Frame::look`). A photo pixel (x, y) falls in patch (x · 36 / w, y · 36 / h). The identity side then loads and runs no RADIO of its own. With another segmenter (FastSAM, `--seg`) identity loads its own RADIO at the photo size (640 × 480, 40 × 30 patches) on first use and runs it on the `look` thread.
 
 On the four real recordings with RADIO → SAM 3 masks (stability 0.9, no mask cache):
 
 | | identity features | RADIO passes a frame | identity cost a frame | id switches / object / min (four recordings) | mean |
 |---|---|---|---|---|---|
-| shared (default) | segmenter's 1152² pass, 72 × 72 | 1 | propagation 68–70 ms | 1.33 · 3.02 · 1.49 · 0.47 | 1.58 |
+| shared (default) | segmenter's 1152² pass, 72 × 72 | 1 | propagation 68–70 ms (11.6–11.9 ms after pooling to 36 × 36) | 1.33 · 3.02 · 1.49 · 0.47 | 1.58 |
 | own | second RADIO at 640 × 480, 40 × 30 | 2 | RADIO 257–294 ms + propagation 16–18 ms, +1.2 GB GPU | 1.13 · 2.67 · 0.99 · 0.44 | 1.31 |
 
 The shared pass switches ids slightly more often (1.58 vs 1.31 a minute per object) and saves a second RADIO (about 270 ms a frame on the busy GPU) and 1.2 GB of GPU memory; it is the default because one RADIO pass is what the live pipeline can afford.
@@ -69,7 +69,7 @@ Masks come from the segmenter interface (`seg::Segmenter`, after `seg::drop_self
 
 ## Galleries
 
-Each object keeps up to 6 appearance records (`Rec`): the backbone prototype, the SigLIP2 photo vector of the same object (filled when the embedding thread delivers it), the viewing direction (camera → object) and the record's quality (jaw share, mask pixels). A record is added only for a mask with under 30 % jaw pixels and at least 400 pixels, and only when its cosine to every record is below 0.85 (a new view); when the gallery is full the weakest record (pixels × (1 − jaw share)) is replaced by a better one.
+Each object keeps up to 6 appearance records (`Rec`): the backbone prototype, the SigLIP2 photo vector of the same object (filled when the embedding thread delivers it), the viewing direction (camera → object) and the record's quality (jaw share, mask pixels). A record is added only for a mask with under 30 % jaw pixels and at least 400 pixels, and only when its cosine to every record is below 0.85 (a new view); when the gallery is full the weakest record (pixels × (1 − jaw share)) is replaced by a better one. An object with no record yet keeps its first record whatever its size (a piece seen only small still has an appearance for re-identification), and a record of the same view (cosine ≥ 0.85) is replaced when a better one (more pixels, less jaw) arrives.
 
 ## Association and merge (`maps.rs`)
 
@@ -86,12 +86,14 @@ Two objects are merged on shared 3D surface and volume plus appearance. Appearan
 - **Touching surface**: at least 45 % of the smaller object's solid cells (3 or more) touch the larger object's cells (within one 2 cm cell, `ADJ_OVL`), the cosine is ≥ 0.8 (`ADJ_COS`) and the two fit one desk object (`PIECE_MAX`).
 - **Completed volume**: at least 80 % of the smaller object's points lie inside the larger object's completed shape (`VOL_IN`, the hidden side filled by shape completion), the cosine is ≥ 0.6 (`VOL_COS`) and the two fit one desk object.
 
-Apart from nested pieces, objects detected as separate masks in the same frame at least twice (`APART_N`) are never merged, and held objects merge with nothing until released.
+- **Hugging part**: at least 60 % of the smaller object's solid cells (3 or more) lie next to the larger object's cells (`PART_ADJ`), the cosine is ≥ 0.88 (`PART_COS`) and the two fit one desk object. This holds even when both were detected in the same frames: the point-grid segmenter cuts one object into parts (the toy car into four). Two identical objects side by side touch only along one face, so their share stays low.
+
+Apart from nested pieces and hugging parts, objects detected as separate masks in the same frame at least twice (`APART_N`) are never merged, and held objects merge with nothing until released.
 
 ## Moved objects
 
 - **Carried by the gripper**: the arm stream says which object the jaws hold (`held.rs`, the grasp in the frame header); the memory moves that object's cells with the gripper and sets it down where it is released, so the id moves with it and the old place is empty (`Memory::hold` · `carry_to` · `release`).
-- **Moved by a person** (or anything else): when the camera sees through an object's old place to the desk (`check_missing`) the object becomes `carried` (a hand covered it shortly before) or `gone`. A new object that appears afterwards is the moved one when its size is within 3× per axis, both SigLIP2 names agree when both are known, and its best record scores at least `MOVE_COS` 0.7 against the old object's gallery (cosine plus up to 0.05 for a similar viewing direction). If the matched record has a SigLIP2 vector, the new object's SigLIP2 vector must agree (cosine ≥ 0.6); while that vector is still being computed (up to 3 s) the link waits. The new object takes the old id, its records are added to the gallery, and the old entry is removed (`moved_from` keeps the old place).
+- **Moved by a person** (or anything else): when the camera sees through an object's old place to the desk (`check_missing`) the object becomes `carried` (a hand covered it shortly before) or `gone`. A new object first seen after the old one was last seen (for a `carried` object: first seen after the old one first was, because the old entry keeps taking the in-hand masks while the hand moves it) is the moved one when its size is within 3× per axis (for a `carried` object a new object more than 3× smaller on some axis, and nowhere larger than 3×, also counts: the part of the object visible beside the jaws, with the stricter appearance bar `MOVE_PIECE_COS` 0.8), the SigLIP2 names agree when both are sure (share ≥ 0.5: a part seen beside the jaws is often named "cardboard" or "toy"), and its best record scores at least `MOVE_COS` 0.7 against the old object's gallery (cosine plus up to 0.05 for a similar viewing direction). If the matched record has a SigLIP2 vector, the new object's SigLIP2 vector must agree (cosine ≥ 0.6); while that vector is still being computed (up to 3 s) the link waits. The new object takes the old id, its records are added to the gallery, and the old entry is removed (`moved_from` keeps the old place).
 - **Twins**: an object whose old place still shows it never becomes `carried`/`gone`, so two identical objects (two caps) stay two objects.
 
 ## Overlay and id switches
@@ -129,12 +131,15 @@ Time in the live pipeline (one `ondevice`, FastSAM-x on the same GPU): backbone 
 
 ## Moved objects in the sim (2026-12-21, RADIO → SAM 3 masks, shared identity)
 
-`pam-arm scan arm/scenes/moved_*.txt --exit` (`moved.json`, docs/sim.md) and `pam-arm view arm/scenes/pick.txt --pick 0 --depth gt` (events):
+`pam-arm scan arm/scenes/moved_*.txt --exit` (`moved.json`, docs/sim.md; `moved_carry` replayed from its kept streams with `ondevice --stream` and `pam-arm moved`) and `pam-arm view arm/scenes/pick.txt --pick 0 --depth gt` (events):
 
-| scene | depth | old place cleared after | old id at the new place | ghosts at the old place |
+| scene | depth | old place cleared after | old id at the new place after | ghosts at the old place |
 |---|---|---|---|---|
-| `moved_carry` (hand moves the white mug 14 cm in view) | gt · model | 0.0 s · 0.0 s | not linked · not linked | 0 · 0 |
+| `moved_carry` (hand moves the white mug 14 cm in view) | gt | 0.0 s | 0.0 s (appearance 0.92) | 0 |
+| `moved_carry` | model | 0.0 s | 0.0 s (appearance 0.99) | 0 |
 | `moved_away` (hand carries it off screen) | model | 0.9 s | (off screen) | 0 |
 | `pick` (arm lifts the crayon box) | gt | — | same id, `held`, carried up 8 cm with the jaws | 0 |
 
-In `moved_carry` the mug is first segmented while still in the hand and ends up as two small objects at its new place (4 × 3 × 8 cm and 1 × 2 × 3 cm, the mug is 9 × 10 × 8 cm), which are too small to take the old id. Master with FastSAM masks and the old rules links it with exact depth (0.0 s) and not with model depth.
+The parked gripper covers the mug's new place: only a part of the mug beside the jaws is mapped (4 × 3 × 8 cm with exact depth, the mug is 9 × 10 × 8 cm), and SigLIP2 names that part "cardboard" or "toy". The link takes such a part when the old object was carried (`MOVE_PIECE_COS` 0.8) and ignores names that are not sure; with model depth the old entry keeps taking the in-hand masks until the hand lets go, so a carried object's successor only has to be first seen after the old one was.
+
+Track propagation on the pooled 36 × 36 grid: 11.6–11.9 ms a frame on these runs (72 × 72: 68–73 ms).

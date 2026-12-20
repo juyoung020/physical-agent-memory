@@ -11,9 +11,9 @@
 //! PAM_OVERLAY_DIR 이 있으면 키프레임마다 [왼쪽: 장면 안 마스크 번호 색 | 오른쪽: 기억 물체 id 색] 사진(집게 화소는 회색)을 그 폴더에 쓴다.
 use crate::seg::Det;
 #[cfg(target_arch = "x86_64")]
-use gpu::vit::{TOPK, Vit};
+use gpu::vit::{Prop, TOPK, Vit};
 #[cfg(not(target_arch = "x86_64"))]
-use nogpu::{TOPK, Vit};
+use nogpu::{Prop, TOPK, Vit};
 
 /// GPU(CUDA) 없는 보드: 특징 모델 없이(늘 끔)
 #[cfg(not(target_arch = "x86_64"))]
@@ -40,6 +40,19 @@ mod nogpu {
             &[]
         }
         pub fn prop(&mut self, _n: usize, _r: usize) -> Result<(&[i32], &[f32]), String> {
+            Err("CUDA 없음".into())
+        }
+    }
+    pub struct Prop {
+        pub pw: usize,
+        pub ph: usize,
+        pub dim: usize,
+    }
+    impl Prop {
+        pub fn new(_pw: usize, _ph: usize, _dim: usize) -> Result<Prop, String> {
+            Err("CUDA 없음".into())
+        }
+        pub fn step(&mut self, _f: &[f32], _n: usize, _r: usize, _k: bool) -> Result<(Vec<i32>, Vec<f32>), String> {
             Err("CUDA 없음".into())
         }
     }
@@ -117,21 +130,52 @@ pub fn shared() -> bool {
 }
 
 /// 분할기가 막 돌린 RADIO(vit, 사진 w × h 를 늘려 돌림)의 번호 잇기 특징 → [`Feat`](분할한 장면 = 키프레임). nref = 그 RADIO 의 기준 칸 수(분할기가 들고 있음)
-pub fn from_vit(vit: &mut Vit, w: usize, h: usize, nref: &mut usize) -> Option<Feat> {
+pub fn from_vit(vit: &mut Vit, w: usize, h: usize, sh: &mut Share) -> Option<Feat> {
     SHARED.store(true, std::sync::atomic::Ordering::Relaxed);
-    let feat = vit.last().to_vec();
     let c = std::time::Instant::now();
-    let (mut top_i, mut top_s) = (vec![], vec![]);
-    if *nref > 0
-        && let Ok((ti, ts)) = vit.prop(*nref, PROP_R)
+    // 2 × 2 로 모아 길이 1(72 × 72 → 36 × 36): 번호 잇기 · 프로토타입 모두 이 격자. 같은 반경 계산이 1/16
+    let (pw, ph, dim) = (vit.pw / POOL, vit.ph / POOL, vit.dim);
+    let src = vit.last();
+    let mut feat = vec![0f32; pw * ph * dim];
     {
-        (top_i, top_s) = (ti.to_vec(), ts.to_vec());
+        use rayon::prelude::*;
+        feat.par_chunks_mut(dim).enumerate().for_each(|(p, out)| {
+            let (px, py) = (p % pw, p / pw);
+            for dy in 0..POOL {
+                for dx in 0..POOL {
+                    let q = (py * POOL + dy) * vit.pw + px * POOL + dx;
+                    for (o, v) in out.iter_mut().zip(&src[q * dim..(q + 1) * dim]) {
+                        *o += v;
+                    }
+                }
+            }
+            let n = out.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+            out.iter_mut().for_each(|x| *x /= n);
+        });
     }
-    if vit.keep(0).is_ok() && vit.keep(1).is_ok() {
-        *nref = 2;
-    }
-    Some(Feat { feat, top_i, top_s, key: true, ms: 0.0, ms_prop: c.elapsed().as_secs_f64() * 1e3, w, h, pw: vit.pw, ph: vit.ph })
+    let prop = match &mut sh.prop {
+        Some(p) if p.pw == pw && p.ph == ph && p.dim == dim => p,
+        slot => {
+            *slot = Prop::new(pw, ph, dim).ok();
+            sh.nref = 0;
+            slot.as_mut()?
+        }
+    };
+    let (top_i, top_s) = prop.step(&feat, sh.nref, PROP_R_POOL, true).unwrap_or_default();
+    sh.nref = 2;
+    Some(Feat { feat, top_i, top_s, key: true, ms: 0.0, ms_prop: c.elapsed().as_secs_f64() * 1e3, w, h, pw, ph })
 }
+
+/// 분할기가 들고 있는 번호 잇기 상태(모은 격자의 기준 칸)
+#[derive(Default)]
+pub struct Share {
+    prop: Option<Prop>,
+    nref: usize,
+}
+
+/// 분할기 특징을 모으는 칸(한 변) · 모은 격자의 번호 잇기 반경(패치, 사진 폭의 약 1/6 = 640 격자 반경 PROP_R 과 같은 넓이)
+const POOL: usize = 2;
+const PROP_R_POOL: usize = 6;
 
 /// 등뼈 모델과 기준 칸 상태(프로세스에 하나): 특징을 내는 쪽(분할 단계 · 본 스레드)이 같은 규칙으로 기준 칸을 채운다
 struct Stage {

@@ -642,8 +642,8 @@ struct RadioSam3 {
     n: usize,
     ms_radio: f64,
     ms_sam3: f64,
-    /// 물체 정체 번호 잇기의 기준 칸 수(이 RADIO 의 칸)
-    nref: usize,
+    /// 물체 정체 번호 잇기 상태(모은 격자의 기준 칸)
+    share: crate::ident::Share,
 }
 #[cfg(all(feature = "onnx", target_arch = "x86_64"))]
 impl Engine for RadioSam3 {
@@ -661,7 +661,7 @@ impl Engine for RadioSam3 {
         let c2 = std::time::Instant::now();
         let inst = self.sam.everything(feat, w, h, &self.amg).unwrap_or_else(|e| panic!("{e}"));
         // 물체 정체: 같은 RADIO 의 dino_v3_7b 머리(72 × 72)로 프로토타입 · 번호 잇기
-        raw.look = crate::ident::from_vit(vit, w, h, &mut self.nref);
+        raw.look = crate::ident::from_vit(vit, w, h, &mut self.share);
         (self.n, self.ms_radio, self.ms_sam3) = (self.n + 1, self.ms_radio + (c2 - c).as_secs_f64() * 1e3, self.ms_sam3 + c2.elapsed().as_secs_f64() * 1e3);
         raw.dets = Some(
             inst.into_iter()
@@ -755,7 +755,7 @@ impl PcSeg {
                     .join("+")
                     + "#dino_v3_7b";
                 common::info!("seg: SAM 3 {path} + RADIO {radio}, SAM 3 GPU {:.0} MB", sam.gpu_bytes() as f64 / 1048576.0);
-                return Some(Box::new(RadioSam3 { sam, radio, vit: None, amg: RADIO_SAM3_AMG, n: 0, ms_radio: 0.0, ms_sam3: 0.0, nref: 0 }));
+                return Some(Box::new(RadioSam3 { sam, radio, vit: None, amg: RADIO_SAM3_AMG, n: 0, ms_radio: 0.0, ms_sam3: 0.0, share: Default::default() }));
             }
             if path.ends_with(".safetensors") {
                 RAW_INPUT.store(true, std::sync::atomic::Ordering::Relaxed);

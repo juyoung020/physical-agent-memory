@@ -250,3 +250,56 @@ impl Drop for Vit {
         unsafe { (self.api.destroy)(self.raw) }
     }
 }
+
+#[repr(C)]
+struct PropRaw {
+    _p: [u8; 0],
+}
+
+unsafe extern "C" {
+    fn pam_prop_create(pw: i32, ph: i32, dim: i32) -> *mut PropRaw;
+    fn pam_prop_step(m: *mut PropRaw, feat: *const f32, nref: i32, r: i32, key: i32) -> i32;
+    fn pam_prop_top_i(m: *mut PropRaw) -> *mut i32;
+    fn pam_prop_top_s(m: *mut PropRaw) -> *mut f32;
+    fn pam_prop_destroy(m: *mut PropRaw);
+}
+
+/// 번호 잇기만 따로: 호스트가 준 패치 특징(길이 1, [ph · pw][dim])을 기준 칸 둘(마지막 키프레임 · 앞 장면)과 견줌(gpu/cuda/prop.cu).
+/// 분할기 RADIO 의 72 × 72 특징을 2 × 2 로 모은 격자에 쓴다
+pub struct Prop {
+    raw: *mut PropRaw,
+    pub pw: usize,
+    pub ph: usize,
+    pub dim: usize,
+}
+
+unsafe impl Send for Prop {}
+
+impl Prop {
+    pub fn new(pw: usize, ph: usize, dim: usize) -> Result<Prop, String> {
+        let raw = unsafe { pam_prop_create(pw as i32, ph as i32, dim as i32) };
+        if raw.is_null() {
+            return Err(format!("번호 잇기 {pw}x{ph}x{dim}: CUDA 시작 실패"));
+        }
+        Ok(Prop { raw, pw, ph, dim })
+    }
+
+    /// feat 올리기 → 기준 칸 0 ..< nref 의 반경 r 안 위 TOPK(nref = 0 이면 빈) → 기준 칸 갱신(key 면 두 칸, 아니면 앞 장면 칸)
+    pub fn step(&mut self, feat: &[f32], nref: usize, r: usize, key: bool) -> Result<(Vec<i32>, Vec<f32>), String> {
+        assert_eq!(feat.len(), self.pw * self.ph * self.dim);
+        if unsafe { pam_prop_step(self.raw, feat.as_ptr(), nref as i32, r as i32, key as i32) } != 0 {
+            return Err("번호 잇기: CUDA 실패".into());
+        }
+        if nref == 0 {
+            return Ok((vec![], vec![]));
+        }
+        let n = self.pw * self.ph * TOPK;
+        Ok(unsafe { (std::slice::from_raw_parts(pam_prop_top_i(self.raw), n).to_vec(), std::slice::from_raw_parts(pam_prop_top_s(self.raw), n).to_vec()) })
+    }
+}
+
+impl Drop for Prop {
+    fn drop(&mut self) {
+        unsafe { pam_prop_destroy(self.raw) }
+    }
+}
