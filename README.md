@@ -11,9 +11,9 @@ Everything can run against a simulated desk first; the same stream format comes 
 
 ## Demo
 
-![Viewer: one continuous simulated run from an empty memory — the wrist-camera sweep builds the desk map, the objects register one by one, then the arm picks the filled mug by its handle, pours the water into the other mug and sets the mug down](docs/results/demo_pour.gif)
+![Viewer: the real SO-101 arm picks a bottle cap from the live desk map — the wrist camera looks, re-centres on the cap, the arm goes straight down, closes, lifts, puts it back and returns to rest](docs/results/real_pick.gif)
 
-One unbroken run in the viewer (sweep sped up about 5×): the memory starts empty, the wrist camera sweeps the desk and the map grows from model depth, each object appears with its name, completed mesh and scene-graph links; then the arm lifts the white mug by its handle, pours its water — 600 small spheres stepped together with the arm physics — into the blue mug and puts the mug down beside it. An agent wrote the pour from `pam-arm drive` data alone, without images ([`arm/drive/pour_water.json`](arm/drive/pour_water.json): 600 of 600 particles poured, none spilled).
+A real pick in the viewer (2× speed): after a wrist-camera sweep builds the live desk map with FastSAM-x masks, `pam-arm pick-real` takes the cap's place from the map, looks, re-centres on it from the photo (the map put it 15 mm off), goes straight down, closes, lifts, puts it back and returns to rest with torque off. The plan and its 50 Hz command stream passed the physics and the 32-world perturbation gate before the arm moved. The wrist camera is in the lower right.
 
 ## Features
 
