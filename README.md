@@ -52,6 +52,11 @@ target/release/pam-arm drive arm/scenes/pick.txt --run prog.json --view 8592
 # real arm servo server: joint states 7755, motions 7757 (docs/real-arm.md)
 target/release/pam-arm servo COM12
 
+# fit the sim servo model to the real arm: excitation program, send it, fit its trace (docs/sysid.md)
+target/release/pam-arm sysid record-plan
+target/release/pam-arm sysid send data/sysid/plan.json
+target/release/pam-arm sysid fit data/servo_trace/<trace>.jsonl
+
 # real arm, read-only: joint states (7755) and wrist frames (7756) into the memory and viewer
 # (reads the wrist camera calibration arm/calib/so101.json; solve it with pam-arm calib, docs/calibration.md)
 target/release/pam-arm --live --arm <arm>:7755 --depth cam \

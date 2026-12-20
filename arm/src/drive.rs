@@ -32,7 +32,6 @@ use std::time::Instant;
 
 // sim.h 가운데 phys::World 가 감싸지 않은 것
 unsafe extern "C" {
-    fn pp_world_joint_dofadr(w: *const c_void, joint: c_int) -> c_int;
     fn pp_world_contact_force(w: *const c_void, i: c_int, force: *mut f64, normal: *mut f64) -> c_int;
     fn pp_world_set_applied(w: *mut c_void, qfrc: *const f64) -> c_int;
     fn pp_world_geom(w: *const c_void, g: c_int, pos: *mut f64, mat: *mut f64, aabb: *mut f64, body: *mut c_int) -> c_int;
@@ -187,7 +186,7 @@ enum Part {
     World,
 }
 
-fn name_of(w: *const c_void, kind: c_int, id: usize) -> String {
+pub(crate) fn name_of(w: *const c_void, kind: c_int, id: usize) -> String {
     let mut b = [0 as c_char; 128];
     if unsafe { pp_world_name(w, kind, id as c_int, b.as_mut_ptr(), 128) } < 0 {
         return String::new();
@@ -283,18 +282,10 @@ impl JawModel {
 impl Info {
     fn new(w: &phys::World, robot: &Robot, robot_xml: &Path, scene: &sim::Scene, model: &phys::Model) -> Result<Info, String> {
         let p = w.ptr();
-        let mut jq = [0; 6];
-        let mut jv = [0; 6];
-        let mut ju = [0; 6];
-        for (k, n) in kin::JOINTS.iter().enumerate() {
-            let j = w.id(phys::Kind::Joint, n).ok_or(format!("관절 {n} 없음"))?;
-            jq[k] = w.qposadr(j);
-            jv[k] = unsafe { pp_world_joint_dofadr(p, j as c_int) } as usize;
-            ju[k] = w.id(phys::Kind::Actuator, n).ok_or(format!("구동기 {n} 없음"))?;
-        }
+        let phys::ArmIdx { q: jq, v: jv, u: ju } = phys::ArmIdx::of(w)?;
         let obj_body: Vec<usize> = (0..scene.objs.len()).map(|i| w.id(phys::Kind::Body, &format!("o{i}")).ok_or("물체 몸체")).collect::<Result<_, _>>()?;
         let obj_adr: Vec<(usize, usize)> = (0..scene.objs.len())
-            .map(|i| w.id(phys::Kind::Joint, &format!("o{i}")).map(|j| (w.qposadr(j), unsafe { pp_world_joint_dofadr(p, j as c_int) } as usize)).ok_or("물체 freejoint"))
+            .map(|i| w.id(phys::Kind::Joint, &format!("o{i}")).map(|j| (w.qposadr(j), w.dofadr(j))).ok_or("물체 freejoint"))
             .collect::<Result<_, _>>()?;
         let desk = w.id(phys::Kind::Geom, "desk").ok_or("책상 geom")?;
         let pads = [w.id(phys::Kind::Geom, "fixed_jaw_pad").ok_or("fixed_jaw_pad")?, w.id(phys::Kind::Geom, "moving_jaw_pad").ok_or("moving_jaw_pad")?];
@@ -397,6 +388,8 @@ struct Snap {
     target: [f64; 6],
     /// 물 알갱이 상태(위치 3 + 속도 3 씩, 물이 없으면 빈 것)
     liq: Vec<f64>,
+    /// 팔 서보 상태(보낸 명령 · 유격)
+    servo: crate::dynamics::ServoSim,
 }
 
 /// 접촉 하나: geom 둘, 파고듦(m), 위치, 법선 힘(N)
@@ -434,6 +427,7 @@ impl<'m> Rig<'m> {
         }
         self.ps.w.reset();
         self.ps.w.set_state(Some(&s.qpos), Some(&s.qvel), Some(&ctrl));
+        self.ps.servo = s.servo.clone();
         self.ps.w.forward();
         self.parked.iter_mut().for_each(|p| *p = None);
         self.liq.clone_from(&s.liq);
@@ -473,7 +467,9 @@ impl<'m> Rig<'m> {
                 qvel[v..v + 6].fill(0.0);
             }
         }
-        Snap { qpos, qvel, target, liq: self.liq.clone() }
+        // 서보: 마지막 명령이 target 이면 그 상태 그대로(지연 중인 명령 · 유격 포함), 아니면 target 에 멈춰 있는 서보
+        let servo = if self.ps.servo.last() == target { self.ps.servo.clone() } else { crate::dynamics::ServoSim::new(&self.ps.servo_params(), &target) };
+        Snap { qpos, qvel, target, liq: self.liq.clone(), servo }
     }
     fn q(&self) -> [f64; 6] {
         let qp = self.ps.w.qpos();
@@ -487,15 +483,13 @@ impl<'m> Rig<'m> {
         let f = self.ps.w.actuator_force();
         std::array::from_fn(|k| f[self.info.ju[k]])
     }
-    /// 명령 하나(20 ms): ctrl = q, 단계마다 포화 수
+    /// 명령 하나(20 ms): 서보에 목표 q 를 보내고(dynamics::ServoSim) 물리 단계마다 포화 수
     fn step(&mut self, q: &[f64; 6], sat: &mut [usize; 6]) {
-        let mut ctrl = [0.0; 32];
-        for j in 0..6 {
-            ctrl[self.info.ju[j]] = q[j];
-        }
+        self.ps.servo.command(q);
         self.water_weight();
-        for s in 0..SUB {
-            self.ps.w.step(if s == 0 { Some(&ctrl[..self.info.nu]) } else { None }, 1);
+        for _ in 0..SUB {
+            let idx = self.ps.idx;
+            self.ps.servo.run(&mut self.ps.w, &idx, 1);
             let f = self.torque();
             for j in 0..6 {
                 sat[j] += (f[j].abs() >= SAT * self.info.frange[j]) as usize;

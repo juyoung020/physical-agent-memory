@@ -3,8 +3,9 @@
 //! 실물 팔 서버 셋(서보 상태 · 카메라 · 서보 동작)과 같은 프로토콜을 물리(`phys::PhysScene`)와 시뮬 렌더(`sim::Renderer`)로 낸다.
 //! 실물 클라이언트(`pick-real` · `calib --live` · `--live`)는 `--arm <이 주소>` 하나로 그대로 붙는다.
 //! - 동작 · 상태: [`crate::motion`] 그대로(키 보간 · 집게 실행기 · 충돌 정지 · 정착 · 토크 끔이 실물 서보 서버와 같은 코드). 다른 것은 서보 줄([`TwinBus`])뿐.
-//! - 서보 줄: 물리 세계가 벽시계에 맞춰 2 ms 단계로 돈다(따로 스레드). 서보 하나 = MJCF 위치 서보(관절마다 실측 kp · 마찰)에
-//!   STS3215 의 정수 틱 목표 · 데드밴드 1 틱 · 토크 상한(집게 쥘 때 70 %) · 토크 끔을 얹은 것. 읽기 = 물리 관절각을 정수 틱으로, 부하 = 구동기 힘 ÷ 힘 한계 × 1000.
+//! - 서보 줄: 물리 세계가 벽시계에 맞춰 2 ms 단계로 돈다(따로 스레드). 서보 = 시뮬 전체와 같은 서보 모델(`dynamics::ServoSim`,
+//!   arm/calib/so101_dyn.json: 지연 · 데드밴드 · 마찰)에 STS3215 의 정수 틱 목표 · 토크 상한(집게 쥘 때 70 %) · 토크 끔을 건 것.
+//!   읽기 = 물리 관절각을 정수 틱으로, 부하 = 구동기 힘 ÷ 힘 한계 × 1000.
 //! - 카메라: 초당 15 장, 그 순간 물리의 팔 · 물체 자세로 640 × 480 컬러 · 정답 깊이를 그려 D435 처럼 망가뜨린 깊이(`depth::d435_sim`)와 함께
 //!   USB 2 전송만큼(rscam::USB_LAG_S) 늦게 [`crate::rscam::Frames`](실물 카메라 서버와 같은 코드)로 낸다.
 //! - 관절 영점 보정(`--calib`, 기본 arm/calib/so101.json)은 클라이언트와 같은 값을 쓴다: 틱 = 물리 참각 − 영점.
@@ -18,8 +19,6 @@ pub const HELP: &str = "pam-arm twin <장면.txt> [--arm host:port] [--robot <MJ
   실물 팔 서버(서보 상태 · 카메라 · 서보 동작)와 같은 프로토콜을 물리 · 시뮬 렌더로 낸다. 기본 --arm 127.0.0.1:17755
   (상태 17755 · 카메라 17756 · 동작 17757). 실물 클라이언트는 --arm 127.0.0.1:17755 로 붙는다(예: pam-arm pick-real 169 5 --shape cup --go --arm 127.0.0.1:17755)";
 
-/// 틱 하나(rad): STS3215 데드밴드(실물 레지스터 1 틱)
-const TICK: f64 = std::f64::consts::TAU / 4096.0;
 /// 카메라 주기(s): D435 초당 15 장
 const FRAME_S: f64 = 1.0 / rscam::FPS as f64;
 
@@ -31,17 +30,6 @@ struct Io {
     grip_frac: f64,
     q: [f64; 6],
     force: [f64; 6],
-}
-
-/// 서보 하나의 명령 → 물리 위치 서보 목표: 목표가 1 틱 안이면 서지 않고(데드밴드), 토크 상한 frac 이면 kp·(목표 − 지금) 이 frac·힘 한계를 넘지 않게 자른다.
-/// 토크 끔 = 상한 0(목표 = 지금, 구동기 감쇠만 남음)
-fn servo_ctrl(goal: &[f64; 6], q: &[f64; 6], frac: &[f64; 6], kp: &[f64; 6], lim: &[f64; 6]) -> [f64; 6] {
-    std::array::from_fn(|k| {
-        let d = goal[k] - q[k];
-        let d = if d.abs() <= TICK { 0.0 } else { d };
-        let m = frac[k] * lim[k] / kp[k];
-        q[k] + d.clamp(-m, m)
-    })
 }
 
 /// 물리 세계로 된 서보 줄
@@ -91,7 +79,7 @@ fn high_priority() {
 fn high_priority() {}
 
 /// 물리 스레드: 벽시계에 맞춰 2 ms 단계를 밟는다(밀리면 따라잡는다). 단계마다 서보 명령을 다시 계산한다
-fn physics(ps: Arc<Mutex<phys::PhysScene<'static>>>, io: Arc<Mutex<Io>>, kp: [f64; 6], lim: [f64; 6], arm: Arc<motion::Arm<TwinBus>>) {
+fn physics(ps: Arc<Mutex<phys::PhysScene<'static>>>, io: Arc<Mutex<Io>>, arm: Arc<motion::Arm<TwinBus>>) {
     high_priority();
     let dt = 1.0 / phys::STEPS_PER_S as f64;
     let t0 = Instant::now();
@@ -109,10 +97,11 @@ fn physics(ps: Arc<Mutex<phys::PhysScene<'static>>>, io: Arc<Mutex<Io>>, kp: [f6
             };
             let frac = if on { [1.0, 1.0, 1.0, 1.0, 1.0, gf] } else { [0.0; 6] };
             let mut w = ps.lock().unwrap();
+            w.servo.torque(on, frac);
+            w.servo.command(&goal);
             while n < due {
                 let ts = Instant::now();
-                let q = w.arm();
-                w.step_arm(&servo_ctrl(&goal, &q, &frac, &kp, &lim));
+                w.run_servo(1);
                 let s = ts.elapsed().as_secs_f64();
                 (busy, busy_max) = (busy + s, busy_max.max(s));
                 n += 1;
@@ -198,8 +187,7 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     let mut robot = kin::load(&robot_xml)?;
     robot.apply_calib(&opt("--calib").map(PathBuf::from).unwrap_or_else(crate::calib::default_path))?;
     let off = robot.joint_offset;
-    let rt = phys::robot_text(&robot_xml)?;
-    let (kp, lim) = (phys::servo_kp(&rt), phys::servo_limits(&rt));
+    let lim = phys::servo_limits(&phys::robot_text(&robot_xml)?);
     let sc = sim::load_scene(&scene)?;
     let model: &'static phys::Model = Box::leak(Box::new(phys::Model::new(&robot_xml, &sc)?));
     let q0 = kin::model_from_ticks(&off, &crate::real::REST);
@@ -208,9 +196,11 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     let ps = Arc::new(Mutex::new(ps));
     let io = Arc::new(Mutex::new(Io { goal: q, on: false, grip_frac: 1.0, q, force: [0.0; 6] }));
     let arm = motion::Arm::new(TwinBus { io: io.clone(), off, lim }, motion::open_log(&log_path)?);
+    // 동작마다 기록: 로그 옆 twin_trace/(실물 servo_trace 와 같은 형식, pam-arm sysid check 로 실물과 견준다)
+    arm.trace_to(Path::new(&log_path).parent().unwrap_or(Path::new(".")).join("twin_trace"), serde_json::Value::Null);
     {
         let (ps, io, arm) = (ps.clone(), io.clone(), arm.clone());
-        std::thread::Builder::new().name("twin-physics".into()).spawn(move || physics(ps, io, kp, lim, arm)).map_err(|e| e.to_string())?;
+        std::thread::Builder::new().name("twin-physics".into()).spawn(move || physics(ps, io, arm)).map_err(|e| e.to_string())?;
     }
     arm.read().ok_or("쌍둥이 서보를 읽지 못함")?;
     arm.serve(&addr.state, &addr.motion)?;
@@ -231,29 +221,4 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     arm.log(&format!("twin ready {} scene {}", addr.state, scene.display()));
     eprintln!("쌍둥이 팔: {} · 상태 {} · 카메라 {} · 동작 {} · 로그 {log_path}", Path::new(&scene).display(), addr.state, addr.camera, addr.motion);
     arm.poll_forever()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn servo_ctrl_deadband_limit_and_off() {
-        let kp = [25.0; 6];
-        let lim = [3.35; 6];
-        let q = [0.0; 6];
-        let on = [1.0; 6];
-        // 1 틱 안의 목표는 서지 않음(데드밴드)
-        let c = servo_ctrl(&[0.5 * TICK; 6], &q, &on, &kp, &lim);
-        assert!(c.iter().all(|&x| x == 0.0));
-        // 작은 목표는 그대로, 큰 목표는 힘 한계에서 자름(kp·d ≤ frac·lim)
-        let c = servo_ctrl(&[0.05; 6], &q, &on, &kp, &lim);
-        assert!((c[0] - 0.05).abs() < 1e-12);
-        let c = servo_ctrl(&[1.0; 6], &q, &[1.0, 1.0, 1.0, 1.0, 1.0, motion::HOLD_FRAC], &kp, &lim);
-        assert!((kp[0] * c[0] - lim[0]).abs() < 1e-9);
-        assert!((kp[5] * c[5] - motion::HOLD_FRAC * lim[5]).abs() < 1e-9);
-        // 토크 끔 = 목표가 지금 자리
-        let q2 = [0.3; 6];
-        assert_eq!(servo_ctrl(&[1.0; 6], &q2, &[0.0; 6], &kp, &lim), q2);
-    }
 }

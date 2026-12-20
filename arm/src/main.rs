@@ -21,6 +21,7 @@ mod check;
 mod da3;
 mod depth;
 mod drive;
+mod dynamics;
 mod eval;
 mod export;
 mod forget;
@@ -39,6 +40,7 @@ mod scan;
 mod servo;
 mod shapecheck;
 mod stereo;
+mod sysid;
 mod twin;
 mod view;
 mod sim;
@@ -79,6 +81,7 @@ fn usage() -> ! {
          pam-arm pick-real <x mm> <y mm> [--shape cup|box] [--d mm] [--h mm] [--go] [--arm host:port]
          pam-arm servo <직렬 포트> [--log <파일>]  ·  pam-arm camera [--lib <realsense2>]   (실물 팔 서버 127.0.0.1:7755 · 7756 · 7757)
          pam-arm twin <장면.txt> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>]   (쌍둥이 팔 서버, 기본 127.0.0.1:17755 · 17756 · 17757)
+         pam-arm sysid record-plan | send | fit <기록>... | check <기록>... | synth   (서보 모델 맞추기, docs/sysid.md)
          pam-arm quality <장면> <기억 폴더> [--floor-z m] [--robot <MJCF>] [--depth-eval <json>]
          pam-arm view <장면> [--pick <id> [--pick-at mm]] [--depth <공급자>] [--port 8092] [--out <기억 폴더>] [--robot <MJCF>]
 \n         pam-arm (--replay <기록>... | --live [--arm host:port] | --sim <장면> [--pick <id> [--pick-at mm]] [--sim-save <폴더>]) [--robot <MJCF>] [--calib <json>]\n\
@@ -290,6 +293,12 @@ fn main() {
     // pam-arm servo <직렬 포트> [--log <파일>]: 실물 서보 서버(7755 상태 · 7757 동작, servo.rs)
     if v.first().map(String::as_str) == Some("servo") {
         servo::run(&v).unwrap_or_else(|e| fail(&e));
+        return;
+    }
+    // pam-arm sysid record-plan | fit | check | synth: 서보 모델을 실물 팔 기록에 맞춤(sysid.rs, docs/sysid.md)
+    if v.first().map(String::as_str) == Some("sysid") {
+        let robot = v.iter().position(|x| x == "--robot").and_then(|i| v.get(i + 1)).map(PathBuf::from).unwrap_or_else(|| home("~/skillarm/models/so101/so101_task_robot.xml"));
+        sysid::run(&v, &robot).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm view <장면> [--pick <id> [--pick-at mm]] [--depth <공급자>] [--port 8092] [--out <기억 폴더>]

@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn pp_world_size(w: *const RawWorld, which: c_int) -> c_int;
     fn pp_world_id(w: *const RawWorld, kind: c_int, name: *const c_char) -> c_int;
     fn pp_world_joint_qposadr(w: *const RawWorld, joint: c_int) -> c_int;
+    fn pp_world_joint_dofadr(w: *const RawWorld, joint: c_int) -> c_int;
     fn pp_world_reset(w: *mut RawWorld);
     fn pp_world_set_state(w: *mut RawWorld, qpos: *const f64, qvel: *const f64, ctrl: *const f64);
     fn pp_world_step(w: *mut RawWorld, ctrl: *const f64, nstep: c_int) -> c_int;
@@ -40,6 +41,8 @@ unsafe extern "C" {
     fn pp_world_ncon(w: *const RawWorld) -> c_int;
     fn pp_world_contact(w: *const RawWorld, i: c_int, geom: *mut c_int, dist: *mut f64, pos: *mut f64, normal: *mut f64) -> c_int;
     fn pp_world_actuator_force(w: *const RawWorld, out: *mut f64) -> c_int;
+    fn pp_world_geom(w: *const std::ffi::c_void, g: c_int, pos: *mut f64, mat: *mut f64, aabb: *mut f64, body: *mut c_int) -> c_int;
+    fn pp_world_set_dof_frictionloss(w: *mut RawWorld, dof: c_int, v: f64) -> c_int;
 }
 
 /// sim.h 의 PP_SIM_ABI_VERSION
@@ -119,6 +122,11 @@ impl World {
         unsafe { pp_world_joint_qposadr(self.raw, joint as c_int) as usize }
     }
 
+    /// 관절의 qvel 시작 칸
+    pub fn dofadr(&self, joint: usize) -> usize {
+        unsafe { pp_world_joint_dofadr(self.raw, joint as c_int) as usize }
+    }
+
     /// 모델 초기 상태로
     pub fn reset(&mut self) {
         unsafe { pp_world_reset(self.raw) }
@@ -172,6 +180,23 @@ impl World {
         (p, q)
     }
 
+    /// geom 마다 몸체 번호
+    pub fn geom_bodies(&self) -> Vec<usize> {
+        let n = unsafe { pp_world_size(self.raw, 4) }.max(0);
+        (0..n)
+            .map(|g| {
+                let mut b: c_int = 0;
+                unsafe { pp_world_geom(self.raw.cast(), g, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut b) };
+                b.max(0) as usize
+            })
+            .collect()
+    }
+
+    /// 자유도 dof 의 정지 마찰(N·m)을 다음 단계부터 v 로(모델 값이 0 이 아니고 v > 0 일 때만)
+    pub fn set_frictionloss(&mut self, dof: usize, v: f64) {
+        unsafe { pp_world_set_dof_frictionloss(self.raw, dof as c_int, v) };
+    }
+
     /// 접촉 전부(마지막 forward 기준)
     pub fn contacts(&self) -> Vec<Contact> {
         let n = unsafe { pp_world_ncon(self.raw) }.max(0);
@@ -191,8 +216,35 @@ impl Drop for World {
     }
 }
 
+/// 팔 관절 6 개(kin::JOINTS 순)의 qpos · qvel 칸과 구동기 번호
+#[derive(Clone, Copy, Debug)]
+pub struct ArmIdx {
+    pub q: [usize; 6],
+    pub v: [usize; 6],
+    pub u: [usize; 6],
+}
+
+impl ArmIdx {
+    pub fn of(w: &World) -> Result<ArmIdx, String> {
+        let mut x = ArmIdx { q: [0; 6], v: [0; 6], u: [0; 6] };
+        for (k, n) in kin::JOINTS.iter().enumerate() {
+            let j = w.id(Kind::Joint, n).ok_or(format!("물리 장면에 관절 {n} 없음"))?;
+            x.q[k] = w.qposadr(j);
+            x.v[k] = w.dofadr(j);
+            x.u[k] = w.id(Kind::Actuator, n).ok_or(format!("물리 장면에 구동기 {n} 없음"))?;
+        }
+        Ok(x)
+    }
+    /// 팔 관절값 · 관절 속도
+    pub fn q(&self, w: &World) -> [f64; 6] {
+        let qp = w.qpos();
+        std::array::from_fn(|k| qp[self.q[k]])
+    }
+}
+
 /// 한 단계 2 ms(초당 500 단계)
 pub const STEPS_PER_S: usize = 500;
+pub const STEP_S: f64 = 1.0 / STEPS_PER_S as f64;
 /// 팔 명령 간격(단계): 20 ms = 50 Hz. 물리에 넣는 ctrl 이 곧 실물 팔에 보낼 궤적 한 줄
 const CHUNK: usize = 10;
 pub const CMD_HZ: usize = STEPS_PER_S / CHUNK;
@@ -377,9 +429,20 @@ fn scale_attr(xml: &mut String, name: &str, attr: &str, k: f64, first: bool) -> 
     Ok(vals[0])
 }
 
-/// 시뮬에 쓰는 로봇 MJCF 글: 구동기마다 덧쓴 forcerange 를 지워 서보 class(sts3215) 의 힘 한계 하나로(STS3215 정지 토크 2.94 N·m).
-/// 물리 · drive 의 토크 한계 · 집게 힘이 모두 이 글을 읽는다
+/// 시뮬에 쓰는 로봇 MJCF 글과 서보 동역학: [`robot_base`] 에 지금 서보 매개변수(dynamics::Dyn::current, arm/calib/so101_dyn.json)를 써 넣은 것.
+/// 물리 · drive 의 토크 한계 · 집게 힘 · 처짐 보상이 모두 이 글을 읽는다
+pub fn robot_model(robot_xml: &Path) -> Result<(String, crate::dynamics::Dyn), String> {
+    let base = robot_base(robot_xml)?;
+    let d = crate::dynamics::Dyn::current(&base)?;
+    Ok((d.apply(&base)?, d))
+}
+
 pub fn robot_text(robot_xml: &Path) -> Result<String, String> {
+    Ok(robot_model(robot_xml)?.0)
+}
+
+/// 로봇 MJCF 글(서보 매개변수를 덮어쓰기 전): 구동기마다 덧쓴 forcerange 를 지워 서보 class(sts3215) 의 힘 한계 하나로(STS3215 정지 토크 2.94 N·m)
+pub fn robot_base(robot_xml: &Path) -> Result<String, String> {
     let x = std::fs::read_to_string(robot_xml).map_err(|e| format!("{}: {e}", robot_xml.display()))?;
     let mut out = String::with_capacity(x.len());
     for (i, el) in x.split('<').enumerate() {
@@ -422,33 +485,12 @@ fn scaled_robot(robot_xml: &Path, k: f64) -> Result<(String, f64), String> {
 
 /// 로봇 MJCF 글에서 관절마다 서보 위치 이득 kp(N·m/rad): 구동기의 kp, 없으면 서보 class(sts3215) 의 kp
 pub fn servo_kp(t: &str) -> [f64; 6] {
-    let num = |el: &str, key: &str| el.split(&format!(" {key}=\"")).nth(1).and_then(|s| s.split('"').next()?.parse::<f64>().ok());
-    let class = t
-        .find("<default class=\"sts3215\"")
-        .and_then(|i| t[i..].split('<').skip(1).take(6).find(|e| e.starts_with("position ")).and_then(|e| num(&format!(" {}", &e[9..]), "kp")))
-        .unwrap_or(998.22);
-    let mut out = [class; 6];
-    for el in t.split('<').filter(|e| e.starts_with("position class=")) {
-        let name = el.split(" name=\"").nth(1).and_then(|s| s.split('"').next());
-        if let (Some(i), Some(k)) = (name.and_then(|n| kin::JOINTS.iter().position(|j| *j == n)), num(el, "kp")) {
-            out[i] = k;
-        }
-    }
-    out
+    crate::dynamics::Dyn::from_mjcf(t).j.map(|j| j.kp)
 }
 
 /// 로봇 MJCF 글에서 관절마다 정지 마찰 frictionloss(N·m): 관절의 값, 없으면 서보 class 의 값
 pub fn servo_friction(t: &str) -> [f64; 6] {
-    let num = |el: &str| el.split(" frictionloss=\"").nth(1).and_then(|s| s.split('"').next()?.parse::<f64>().ok());
-    let class = t.find("<default class=\"sts3215\"").and_then(|i| t[i..].split('<').skip(1).take(6).find(|e| e.starts_with("joint ")).and_then(|e| num(&format!(" {}", &e[6..])))).unwrap_or(0.0);
-    let mut out = [class; 6];
-    for el in t.split('<').filter(|e| e.starts_with("joint ")) {
-        let name = el.split(" name=\"").nth(1).and_then(|s| s.split('"').next());
-        if let (Some(i), Some(f)) = (name.and_then(|n| kin::JOINTS.iter().position(|j| *j == n)), num(el)) {
-            out[i] = f;
-        }
-    }
-    out
+    crate::dynamics::Dyn::from_mjcf(t).j.map(|j| j.frictionloss)
 }
 
 /// 로봇 MJCF 글에서 관절 구동기마다 힘 한계(N·m): 구동기의 forcerange, 없으면 그 class(기본값 position) 의 forcerange
@@ -509,6 +551,14 @@ fn scene_xml(robot: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], names: &[String], ex
     s
 }
 
+/// 자리 잡은 상태: (q0, qpos, qvel, ctrl, 서보)
+type Settled = ([f64; 6], Vec<f64>, Vec<f64>, Vec<f64>, crate::dynamics::ServoSim);
+
+/// 팔 + 책상만 있는 세계(물체 없음): robot = 로봇 MJCF 글(robot_text · dynamics::Dyn::apply), robot_xml = 메쉬 경로의 기준
+pub fn arm_world(robot: &str, robot_xml: &Path) -> Result<World, String> {
+    World::load_str(&scene_xml(&mujoco_body(robot)?, &[], &[], &[], 1.0), robot_xml.parent().unwrap_or(Path::new(".")))
+}
+
 /// 복사 원본 세계: 복사(모델 읽기)만 하므로 여러 스레드가 함께 써도 된다
 struct Base(World);
 unsafe impl Sync for Base {}
@@ -518,7 +568,7 @@ pub struct Model {
     /// 처음 연 세계: 세계는 이것을 복사해 연다(XML 읽기는 MuJoCo 안에서 한 번에 하나씩만 돌아 느리다)
     base: Base,
     /// 자리 잡은 상태 (q0, qpos, qvel, ctrl): 처음 잰 세계가 남기고 나머지 세계는 그대로 쓴다
-    settled: std::sync::OnceLock<([f64; 6], Vec<f64>, Vec<f64>, Vec<f64>)>,
+    settled: std::sync::OnceLock<Settled>,
     names: Vec<String>,
     npiece: Vec<usize>,
     pub mass: Vec<f64>,
@@ -530,6 +580,8 @@ pub struct Model {
     excl: Vec<(usize, usize)>,
     /// 쥐고 있을 때 집게 명령 = 지금 각 − 이것(rad): 힘 한계의 drive::HOLD_FRAC 만큼(서보 kp 로 나눔)
     hold_step: f64,
+    /// 서보 동역학(지연 · 데드밴드 · 유격은 세계마다 ServoSim 이 쓴다)
+    pub dynp: crate::dynamics::Dyn,
 }
 
 /// 물체 제 틀(놓을 때 돌린 yaw 를 되돌린) 상자 크기(m): 돌려 놓아도 질량이 같게
@@ -618,6 +670,7 @@ impl Model {
             objs: self.objs.clone(),
             excl: self.excl.clone(),
             hold_step: self.hold_step * k,
+            dynp: self.dynp,
         })
     }
 
@@ -635,7 +688,7 @@ impl Model {
             .collect();
         let dir = robot_xml.parent().unwrap_or(Path::new(".")).to_path_buf();
         // 장면에서 처음부터 1 mm 넘게 겹쳐 놓인 물체 쌍은 서로 닿지 않게 한다(겹침을 풀며 튕겨 나가지 않게)
-        let rt = robot_text(robot_xml)?;
+        let (rt, dynp) = robot_model(robot_xml)?;
         let inc = mujoco_body(&rt)?;
         let hold_step = crate::drive::HOLD_FRAC * servo_limits(&rt)[5] / servo_kp(&rt)[5];
         let mut w = World::load_str(&scene_xml(&inc, &objs, &names, &[], 1.0), &dir)?;
@@ -671,6 +724,7 @@ impl Model {
             objs,
             excl,
             hold_step,
+            dynp,
         })
     }
 }
@@ -761,8 +815,9 @@ pub struct Run {
 pub struct PhysScene<'m> {
     pub w: World,
     m: &'m Model,
-    arm_q: [usize; 6],
-    arm_u: [usize; 6],
+    pub idx: ArmIdx,
+    /// 팔 서보(명령 → 물리 단계마다 ctrl)
+    pub servo: crate::dynamics::ServoSim,
     obj_body: Vec<usize>,
     geom_obj: HashMap<usize, usize>,
     desk: usize,
@@ -773,7 +828,7 @@ pub struct PhysScene<'m> {
     rest: Vec<(V3, kin::M3)>,
     warnings: usize,
     /// 자리 잡은 상태: (q0, qpos, qvel, ctrl)
-    settled: Option<([f64; 6], Vec<f64>, Vec<f64>, Vec<f64>)>,
+    settled: Option<Settled>,
     /// 집게 실행기(drive 와 같은 차례): 닫아 조인 뒤 쥐고 있는 동안 Some(쥔 각). 명령이 그보다 열면 놓음
     grip_held: Option<f64>,
 }
@@ -782,13 +837,7 @@ impl<'m> PhysScene<'m> {
     /// 세계를 열고 팔을 q0 에 두고 물체가 자리 잡게 한다
     pub fn new(m: &'m Model, q0: &[f64; 6]) -> Result<PhysScene<'m>, String> {
         let w = m.base.0.copy()?;
-        let jid = |n: &str| w.id(Kind::Joint, n).ok_or(format!("물리 장면에 관절 {n} 없음"));
-        let mut arm_q = [0; 6];
-        let mut arm_u = [0; 6];
-        for (k, n) in kin::JOINTS.iter().enumerate() {
-            arm_q[k] = w.qposadr(jid(n)?);
-            arm_u[k] = w.id(Kind::Actuator, n).ok_or(format!("물리 장면에 구동기 {n} 없음"))?;
-        }
+        let idx = ArmIdx::of(&w)?;
         let mut obj_body = vec![];
         let mut geom_obj = HashMap::new();
         for (i, &ns) in m.npiece.iter().enumerate() {
@@ -800,7 +849,7 @@ impl<'m> PhysScene<'m> {
         let desk = w.id(Kind::Geom, "desk").ok_or("책상 geom")?;
         let pads = [w.id(Kind::Geom, "fixed_jaw_pad").ok_or("fixed_jaw_pad 없음")?, w.id(Kind::Geom, "moving_jaw_pad").ok_or("moving_jaw_pad 없음")?];
         let grip_body = w.id(Kind::Body, "gripper").ok_or("gripper 몸체 없음")?;
-        let mut ps = PhysScene { w, m, arm_q, arm_u, obj_body, geom_obj, desk, pads, grip_body, rest: vec![], warnings: 0, settled: None, grip_held: None };
+        let mut ps = PhysScene { servo: crate::dynamics::ServoSim::new(&m.dynp, q0), w, m, idx, obj_body, geom_obj, desk, pads, grip_body, rest: vec![], warnings: 0, settled: None, grip_held: None };
         ps.restart(q0);
         Ok(ps)
     }
@@ -810,20 +859,25 @@ impl<'m> PhysScene<'m> {
     pub fn restart(&mut self, q0: &[f64; 6]) {
         self.w.reset();
         match self.m.settled.get().or(self.settled.as_ref()) {
-            Some((q, qp, qv, c)) if q == q0 => {
+            Some((q, qp, qv, c, sv)) if q == q0 => {
                 let (qp, qv, c) = (qp.clone(), qv.clone(), c.clone());
+                self.servo = sv.clone();
                 self.w.set_state(Some(&qp), Some(&qv), Some(&c));
                 self.warnings = 0;
             }
             _ => {
                 let mut qp = self.w.qpos();
                 for k in 0..6 {
-                    qp[self.arm_q[k]] = q0[k];
+                    qp[self.idx.q[k]] = q0[k];
                 }
-                let ctrl = self.ctrl(q0);
+                let mut ctrl = vec![0.0; self.w.nu];
+                for k in 0..6 {
+                    ctrl[self.idx.u[k]] = q0[k];
+                }
                 self.w.set_state(Some(&qp), None, Some(&ctrl));
-                self.warnings = self.w.step(None, SETTLE_STEPS);
-                let st = (*q0, self.w.qpos(), self.w.qvel(), ctrl);
+                self.servo = crate::dynamics::ServoSim::new(&self.m.dynp, q0);
+                self.warnings = self.servo.run(&mut self.w, &self.idx, SETTLE_STEPS);
+                let st = (*q0, self.w.qpos(), self.w.qvel(), ctrl, self.servo.clone());
                 if self.m.settled.get().is_none() {
                     let _ = self.m.settled.set(st.clone());
                 }
@@ -836,36 +890,31 @@ impl<'m> PhysScene<'m> {
         self.rest = (0..self.obj_body.len()).map(|i| self.pose(i)).collect();
     }
 
-    fn ctrl(&self, q: &[f64; 6]) -> Vec<f64> {
-        let mut c = vec![0.0; self.w.nu];
-        for k in 0..6 {
-            c[self.arm_u[k]] = q[k];
-        }
-        c
-    }
-
     /// 물체 i 의 지금 자세(위치, 회전 행렬)
     fn pose(&self, i: usize) -> (V3, kin::M3) {
         let (p, q) = self.w.body_pose(self.obj_body[i]);
         (p, kin::quat_mat(q))
     }
 
-    /// 팔 관절값(물리)
-    pub fn arm(&self) -> [f64; 6] {
-        let qp = self.w.qpos();
-        std::array::from_fn(|k| qp[self.arm_q[k]])
+    /// 이 장면 모델의 서보 매개변수
+    pub fn servo_params(&self) -> crate::dynamics::Dyn {
+        self.m.dynp
     }
 
-    /// 한 단계(2 ms): 팔 구동기 목표 q(rad, 관절 6 개). 반환: 늘어난 경고 수
-    pub fn step_arm(&mut self, q: &[f64; 6]) -> usize {
-        let c = self.ctrl(q);
-        self.w.step(Some(&c), 1)
+    /// 팔 관절값(물리)
+    pub fn arm(&self) -> [f64; 6] {
+        self.idx.q(&self.w)
+    }
+
+    /// 서보(dynamics::ServoSim)로 n 단계(2 ms 씩): 보낸 목표 · 토크 상태 그대로. 반환: 늘어난 경고 수
+    pub fn run_servo(&mut self, n: usize) -> usize {
+        self.servo.run(&mut self.w, &self.idx, n)
     }
 
     /// 팔 구동기 힘(N·m, 마지막 단계 기준, 힘 한계로 자른 값)
     pub fn arm_force(&self) -> [f64; 6] {
         let f = self.w.actuator_force();
-        std::array::from_fn(|k| f[self.arm_u[k]])
+        std::array::from_fn(|k| f[self.idx.u[k]])
     }
 
     /// 자리 잡은 뒤 물체 i 가 옮겨 간 거리(m)
@@ -949,8 +998,8 @@ impl<'m> PhysScene<'m> {
                 q[5] = q[5].max(g - self.m.hold_step);
             }
         }
-        let c = self.ctrl(&q);
-        self.warnings += self.w.step(Some(&c), CHUNK);
+        self.servo.command(&q);
+        self.warnings += self.run_servo(CHUNK);
         q
     }
 
