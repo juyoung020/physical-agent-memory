@@ -5,6 +5,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+### Changed
+- The wrist camera pose in `arm/calib/so101.json` and the sim model follow the new D435 mount (36° down), so the grasp point is at the image centre.
+
 ### Added
 - `--depth cam` in the sim (`--sim`, `scan`) gives the true depth made to look like a wrist D435's: minimum range, dropout on dark objects, stereo shadow bands and flying edge points.
 - `arm/scenes/real_foam.txt`: the real pick test desk (one 5 g black foam cylinder lying down, 40 mm long, 31 × 21 mm cross-section).
