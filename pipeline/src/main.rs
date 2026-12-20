@@ -2198,6 +2198,8 @@ struct Carry {
 
 /// 쥔 자리에서 쥔 물체로 볼 기억 물체까지의 거리 상한(m, 물체 틀 원점 → 물체 상자)
 const GRAB_M: f64 = 0.05;
+/// 쥘 수 있는 물체의 가로 짧은 변 한도(m): SO-101 집게 패드가 가장 크게 벌어진 틈(약 68 mm) + 기억 상자 번짐
+const GRAB_MAX_W: f64 = 0.09;
 /// 쥔 자리가 이만큼(m) 안으로 상자 안에 든 물체는 모두 쥔 물건의 조각(한 물건이 둘로 나뉘어 기억된 것)
 const GRAB_IN: f64 = 0.005;
 /// 쥔 물체 둘레 여유(m): 점 지도에서 떼어 낼 상자 · 넣지 않을 화소
@@ -2222,7 +2224,8 @@ fn grab(mem: &mut Memory, c: &V3) -> Option<(u32, Vec<u32>)> {
     let mut near: Vec<(f64, u32, u32)> = mem
         .objs
         .iter()
-        .filter(|o| !o.off_desk() && o.carry.is_none() && o.n_obs > 2)
+        // 집게가 쥘 수 있는 것만: 가로 짧은 변이 GRAB_MAX_W 를 넘는 물체(책상 위 더미가 한 물체로 묶인 것 등)는 쥔 물체가 될 수 없다
+        .filter(|o| !o.off_desk() && o.carry.is_none() && o.n_obs > 2 && o.extent[0].min(o.extent[1]) <= GRAB_MAX_W)
         .map(|o| {
             let d: f64 = (0..3).map(|k| ((c[k] - o.pos[k]).abs() - o.extent[k] / 2.0).max(0.0).powi(2)).sum::<f64>().sqrt();
             (d, o.id, o.n_obs)
