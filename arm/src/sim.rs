@@ -735,6 +735,21 @@ const STILL_VIEW: [(f64, f64); 4] = [(0.50, 0.16), (0.46, 0.14), (0.54, 0.18), (
 const GRID_VIEW: [(f64, f64); 10] = [(0.20, 0.08), (0.18, 0.06), (0.22, 0.10), (0.16, 0.05), (0.24, 0.12), (0.20, 0.0), (0.28, 0.10), (0.32, 0.12), (0.38, 0.14), (0.44, 0.16)];
 
 impl Scene {
+    /// 물체 i 만 (dx, dy)(m) 옮긴 사본(나머지 줄 그대로)
+    pub fn with_moved(&self, i: usize, d: [f64; 2]) -> Scene {
+        Scene {
+            q0: self.q0,
+            objs: self.objs.iter().enumerate().map(|(k, o)| o.moved(if k == i { d } else { [0.0; 2] })).collect(),
+            path: self.path.clone(),
+            desk: self.desk,
+            look: self.look,
+            hold: self.hold,
+            script: self.script.clone(),
+            desk_rgb: self.desk_rgb,
+            arm_rgb: self.arm_rgb,
+        }
+    }
+
     /// 텍스처 PNG 를 물체마다 스레드 하나로 풀기 시작한다(기다리지 않음). 이미 풀었거나 푸는 중이면 그 스레드는 바로 끝난다
     pub fn prefetch_textures(&self) {
         for o in &self.objs {
@@ -768,6 +783,24 @@ fn read_texture(p: &Path) -> Result<Texture, String> {
 }
 
 impl MeshObj {
+    /// 책상 위에서 (dx, dy)(m) 옮긴 사본(모양 · 질감 · 물리 조각 그대로)
+    pub fn moved(&self, d: [f64; 2]) -> MeshObj {
+        let mv = |p: &V3| [p[0] + d[0], p[1] + d[1], p[2]];
+        MeshObj {
+            name: self.name.clone(),
+            center: mv(&self.center),
+            extent: self.extent,
+            dir: self.dir.clone(),
+            scale: self.scale,
+            yaw: self.yaw,
+            off: mv(&self.off),
+            tris: self.tris.iter().map(|(t, uv)| (t.map(|p| mv(&p)), *uv)).collect(),
+            tex_path: self.tex_path.clone(),
+            tex: self.tex.clone(),
+            parts: self.parts.iter().map(|pc| pc.iter().map(mv).collect()).collect(),
+        }
+    }
+
     fn texture(&self) -> Result<&Texture, String> {
         self.tex.get_or_init(|| read_texture(&self.tex_path)).as_ref().map_err(|e| e.clone())
     }

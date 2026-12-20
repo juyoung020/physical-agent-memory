@@ -1,290 +1,433 @@
-//! `pam-arm pick-real <x mm> <y mm> [--shape cup|box] [--d mm] [--h mm] [--go] [--arm host:port]`: 시뮬에서 고른 집기를 실물 팔로 옮긴다.
+//! `pam-arm pick-real <x mm> <y mm> [--shape box|cup|cyl] [--d mm] [--l mm] [--w mm] [--h mm] [--yaw deg] [--name 낱말] [--arm host:port] [--go]`:
+//! 시뮬이 검증한 집기를 실물 팔로 그대로 옮긴다.
 //!
-//! 1. 물체 자리 · 크기로 장면을 만들어 `plan pick`(물리 후보 · 처짐 보상)을 돌린다.
-//! 2. 준비 자세(집게 벌림, 물체 위)로 가서 손목 사진으로 물체 자리를 다시 잰다: 사진에서 책상(밝고 색이 옅음)과 집게(자기 마스크)가 아닌 화소 덩어리를
-//!    물체 높이 1/3 평면에 비춘 가운데. 깊이는 쓰지 않는다(D435 는 17 cm 안에서 가짜 깊이를 낸다). 3 mm 넘게 다르면 그 자리로 다시 계획(두 번까지).
-//! 3. 집는 높이까지 내려가 멈추고 한 번 더 잰다. 3 mm 넘게 비껴 있으면 15 mm 들어 옮긴 뒤 다시 내려간다(두 번까지). 15 mm 넘게 비끼거나 못 찾으면 그만둔다.
-//! 4. 닫는다. 집게 틱이 빈손 닫힘(1354) + 30 아래면 빈손. 들어 올려 다시 본다.
-//! 5. 제자리에 내려놓고 벌린 뒤 쉬는 자세로 가서 토크를 끈다(실패해도 같은 길로 돌아간다).
-//! `--go` 가 없으면 계획과 첫 자세만 보여 주고 팔은 움직이지 않는다. 팔 명령은 서보 서버 동작 포트로만 보낸다.
-//! `--arm` = 팔 서버 바탕 주소(상태 · 카메라 · 동작 = 포트, +1, +2): 기본 실물 127.0.0.1:7755, 쌍둥이 팔(`pam-arm twin`)이면 127.0.0.1:17755.
-use crate::source::ArmAddr;
-use crate::{act, grip};
-use kin::{Robot, V3};
+//! 1. 지금 자세(서보 틱)를 시작으로, 물체 자리 · 모양으로 만든 장면에서 `plan pick` 을 돌린다. 물리가 검증한 50 Hz 명령 흐름
+//!    (`physics.trajectory`: 올라서기 선 → 준비 → 벌림 → 접근 축을 따라 곧게 내리기(중간에 다시 보기 자리 look) → 닫기 → 곧게 들기)을
+//!    틱으로 바꿔 서보 서버의 흐름 실행(7757 `stream`)으로 그대로 보낸다. 흐름은 물리의 다시 보기 머묾(look · grasp 끝)에서 끊어 보낸다.
+//! 2. look(물체가 손목 사진 안에 다 들어오고 두 턱이 윗면 위인 내리기 선의 점)에서 물체를 모델 맞추기로 다시 찾는다(`crate::locate`).
+//!    PRE_TOL 넘게 다르면 내려온 선을 거꾸로 준비 자세로 올라가 그 자리로 다시 계획 · 검증하고 다시 간다.
+//! 3. 곧게 내려가 집는 높이에서 닫기 전 확인: 계획한 물체 자리(두 턱 사이)와 찾은 자리를 견준다. GRASP_TOL 안이면 닫고,
+//!    ABORT_TOL 안이면 내려온 선을 거꾸로 올라가 다시 계획 · 검증해 다시 look 으로, 그 밖이거나 못 찾으면 그만둔다(다시 계획은 REPLANS 번까지).
+//! 4. 닫는다. 집게 틱이 빈손 닫힘(EMPTY_CLOSED) + HELD_MARGIN 아래면 빈손. 곧게 들어 다시 본다. 든 길을 거꾸로 내려놓고 벌린다.
+//! 5. 어떻게 끝났든 지금까지 간 명령 흐름을 거꾸로 되짚어 시작 자세로 가서 토크를 끈다.
+//!
+//! 팔과는 [`Arm`] 의 세 함수(상태 · 흐름 · 사진)로만 이야기한다: [`Tcp`] = 서버 셋(`--arm` 바탕 주소: 상태 · 카메라 · 동작 = 포트, +1, +2.
+//! 기본 실물 127.0.0.1:7755, 쌍둥이 팔 `pam-arm twin` 이면 127.0.0.1:17755), 시뮬 안 팔 = `crate::pickcheck`.
+//! `--go` 가 없으면 계획만 보여 주고 팔은 움직이지 않는다.
+use crate::grip::Grip;
+use crate::locate::{self, Found, Shape, View};
+use kin::Robot;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// 쉬는 자세(틱): 실물 팔이 토크 끈 채 놓이는 자세. 쌍둥이 팔도 여기서 시작한다
-pub const REST: [f64; 6] = [2045.0, 1424.0, 2962.0, 2810.0, 2072.0, 1477.0];
-/// 위로 들기 자세(모델 도): 쉬는 자세에서 앞으로 나가기 전
-const RISE: [f64; 5] = [0.0, -76.94, 52.97, 85.85, 0.0];
 /// 집게: 빈손으로 끝까지 닫으면 멈추는 틱(테이프 감은 패드), 그보다 이만큼 넘게 벌어져 있으면 쥠
 const EMPTY_CLOSED: f64 = 1354.0;
 const HELD_MARGIN: f64 = 30.0;
-/// 다시 재기: 이보다 멀면 다시 계획(m), 이보다 멀면 그만둠
-const RELOOK_TOL: f64 = 0.003;
-const ABORT_TOL: f64 = 0.015;
+/// 다시 보기 자리(look): 이보다 멀면(m) 그 자리로 다시 계획, 방향은 이보다 크게(rad) 다르면
+const PRE_TOL: f64 = 0.002;
+const PRE_YAW_TOL: f64 = 0.0873;
+/// 닫기 전 확인: 이 안이면(m) 닫음, 이 밖이면 그만둠, 그 사이면 올라가 다시 계획
+const GRASP_TOL: f64 = 0.003;
+const ABORT_TOL: f64 = 0.020;
+/// 다시 계획 횟수 상한(look · 닫기 전 확인 합쳐)
+const REPLANS: usize = 3;
+/// 찾는 범위(m): 다시 보기 자리(계획 자리 둘레) · 집는 높이
+const PRE_RADIUS: f64 = 0.030;
+const GRASP_RADIUS: f64 = 0.025;
+/// 다시 보기마다 사진 수(가운데 값)
+const SHOTS: usize = 3;
 
-/// 모델 각(rad, 6) → 서보 틱(관절 영점 보정 뺌)
-fn ticks(robot: &Robot, q: &[f64; 6]) -> [f64; 6] {
+/// 손목 사진 한 장: RGB8, 깊이 mm(컬러에 맞춤, 없으면 None), 찍은 때 서보 틱
+pub struct Photo {
+    pub rgb: Vec<u8>,
+    pub w: usize,
+    pub h: usize,
+    pub depth: Option<Vec<u16>>,
+    pub ticks: [f64; 6],
+}
+
+/// 팔: 상태 · 50 Hz 흐름 실행 · 손목 사진. 흐름의 첫 줄은 지금 자리(서버가 80 틱 넘게 다르면 거절), 끝나면 정착한 자세(틱)
+pub trait Arm {
+    fn state(&mut self) -> Result<[f64; 6], String>;
+    fn stream(&mut self, ticks: &[[f64; 6]], torque_off: bool) -> Result<[f64; 6], String>;
+    fn photo(&mut self) -> Result<Photo, String>;
+}
+
+/// 실물(또는 같은 규약의 쌍둥이 서버): 상태 · 동작 · 카메라 주소
+pub struct Tcp {
+    pub state: String,
+    pub motion: String,
+    pub camera: String,
+}
+
+impl Arm for Tcp {
+    fn state(&mut self) -> Result<[f64; 6], String> {
+        let mut s = TcpStream::connect(&self.state).map_err(|e| format!("서보 서버 {}: {e}", self.state))?;
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        s.write_all(b"{\"cmd\":\"state\"}\n").map_err(|e| e.to_string())?;
+        let mut l = String::new();
+        BufReader::new(s).read_line(&mut l).map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_str(&l).map_err(|e| e.to_string())?;
+        let p = v["pos"].as_array().filter(|a| a.len() == 6).ok_or("서보 상태 없음")?;
+        Ok(std::array::from_fn(|i| p[i].as_f64().unwrap_or(2047.0)))
+    }
+    fn stream(&mut self, ticks: &[[f64; 6]], torque_off: bool) -> Result<[f64; 6], String> {
+        let mut s = TcpStream::connect(&self.motion).map_err(|e| format!("서보 서버 {}: {e}", self.motion))?;
+        s.set_read_timeout(Some(Duration::from_secs(600))).ok();
+        let req = json!({"stream": ticks, "dt": 1.0 / crate::phys::CMD_HZ as f64, "torque_off_end": torque_off});
+        writeln!(s, "{req}").map_err(|e| e.to_string())?;
+        let mut l = String::new();
+        BufReader::new(s).read_line(&mut l).map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_str(&l).map_err(|e| e.to_string())?;
+        if v["ok"] != true {
+            return Err(format!("서보 서버가 멈춤: {}", v["why"]));
+        }
+        let p = v["pos"].as_array().filter(|a| a.len() == 6).ok_or("자세 없음")?;
+        Ok(std::array::from_fn(|i| p[i].as_f64().unwrap_or(2047.0)))
+    }
+    fn photo(&mut self) -> Result<Photo, String> {
+        // 서보 서버는 정착(0.2 s 멈춤)을 보고 답한다. 카메라 노출 · 전송 지연만큼 더 기다린 뒤 찍는다
+        std::thread::sleep(Duration::from_millis(300));
+        let (jpg, pos, depth) = crate::source::grab_frame(&self.camera).map_err(|e| format!("카메라 {}: {e}", self.camera))?;
+        let img = image::load_from_memory(&jpg).map_err(|e| e.to_string())?.to_rgb8();
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let ticks = match pos {
+            Some(p) => std::array::from_fn(|i| p[i]),
+            None => self.state()?,
+        };
+        Ok(Photo { rgb: img.into_raw(), w, h, depth: depth.filter(|d| d.len() == w * h), ticks })
+    }
+}
+
+/// 쉬는 자세(틱): 실물 팔이 토크 끈 채 놓이는 자세. 쌍둥이 팔도 여기서 시작한다
+pub const REST: [f64; 6] = [2045.0, 1424.0, 2962.0, 2810.0, 2072.0, 1477.0];
+
+/// 모델 관절각(rad, 6; plan pick 의 단위) → 서보가 받는 정수 틱(관절 영점 보정 뺌)
+pub fn ticks(robot: &Robot, q: &[f64; 6]) -> [f64; 6] {
     let mut t = kin::ticks_from_model(&robot.joint_offset, q);
     t[5] = t[5].clamp(kin::GRIP_TICK0, 2768.0);
-    t
+    t.map(f64::round)
 }
 
-fn state(arm: &ArmAddr) -> Result<[f64; 6], String> {
-    let mut s = TcpStream::connect(&arm.state).map_err(|e| format!("서보 서버 {}: {e}", arm.state))?;
-    s.set_read_timeout(Some(Duration::from_secs(2))).ok();
-    s.write_all(b"{\"cmd\":\"state\"}\n").map_err(|e| e.to_string())?;
-    let mut l = String::new();
-    BufReader::new(s).read_line(&mut l).map_err(|e| e.to_string())?;
-    let v: Value = serde_json::from_str(&l).map_err(|e| e.to_string())?;
-    let p = v["pos"].as_array().filter(|a| a.len() == 6).ok_or("서보 상태 없음")?;
-    Ok(std::array::from_fn(|i| p[i].as_f64().unwrap_or(2047.0)))
+/// 서보 틱 → 모델 관절각(ticks 의 거꿀)
+pub fn model_q(robot: &Robot, t: &[f64; 6]) -> [f64; 6] {
+    kin::model_from_ticks(&robot.joint_offset, t)
 }
 
-/// 키(앞 키에서 걸리는 초, 틱 6) → 서보 서버. 지금 자세에서 시작
-fn send(arm: &ArmAddr, keys: &[(f64, [f64; 6])], torque_off: bool, log: &mut Vec<Value>) -> Result<[f64; 6], String> {
-    let now = state(arm)?;
-    let mut t = 0.3;
-    let mut ks = vec![json!([t, now])];
-    for (dt, q) in keys {
-        t += dt;
-        ks.push(json!([t, q.map(|x| x.round())]));
+/// 집을 물체(믿는 자리 · 방향 · 모양 · 물리 재질 이름)
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub shape: Shape,
+    pub c: [f64; 2],
+    pub yaw: f64,
+    pub name: String,
+}
+
+/// 검증한 계획: 틱 흐름, 명령마다 경유점 번호, 경유점 이름, 계획 JSON 의 grasp
+pub struct Plan {
+    pub q: Vec<[f64; 6]>,
+    pub wp: Vec<usize>,
+    pub names: Vec<String>,
+    pub grasp: Value,
+}
+
+impl Plan {
+    fn idx(&self, name: &str) -> Result<usize, String> {
+        self.names.iter().position(|n| n == name).ok_or(format!("계획에 {name} 없음"))
     }
-    let mut s = TcpStream::connect(&arm.motion).map_err(|e| format!("서보 서버 {}: {e}", arm.motion))?;
-    s.set_read_timeout(Some(Duration::from_secs(600))).ok();
-    writeln!(s, "{}", json!({"keys": ks, "torque_off_end": torque_off})).map_err(|e| e.to_string())?;
-    let mut l = String::new();
-    BufReader::new(s).read_line(&mut l).map_err(|e| e.to_string())?;
-    let v: Value = serde_json::from_str(&l).map_err(|e| e.to_string())?;
-    log.push(json!({"move": ks.len() - 1, "answer": v}));
-    if v["ok"] != true {
-        return Err(format!("서보 서버가 멈춤: {}", v["why"]));
+    /// 첫 다시 보기 자리: 내리기 선의 look(없으면 open)
+    fn look(&self) -> Result<usize, String> {
+        self.idx("look").or_else(|_| self.idx("open"))
     }
-    let p = v["pos"].as_array().filter(|a| a.len() == 6).ok_or("자세 없음")?;
-    Ok(std::array::from_fn(|i| p[i].as_f64().unwrap_or(2047.0)))
+    /// 경유점 a(제외) ~ b(포함) 의 명령, 앞에 a 끝 명령(흐름의 첫 줄 = 서 있는 자리)
+    fn chunk(&self, a: Option<usize>, b: usize) -> Vec<[f64; 6]> {
+        let s = match a {
+            None => 0,
+            Some(a) => self.wp.iter().rposition(|&w| w <= a).unwrap_or(0),
+        };
+        let e = self.wp.iter().rposition(|&w| w <= b).unwrap_or(0);
+        self.q[s..=e].to_vec()
+    }
 }
 
-/// 사진 한 장(RGB, 찍은 때 관절 틱)
-fn photo(arm: &ArmAddr) -> Result<(Vec<u8>, usize, usize, [f64; 6]), String> {
-    let (jpg, pos, _) = crate::source::grab_frame(&arm.camera).map_err(|e| format!("카메라 {}: {e}", arm.camera))?;
-    let img = image::load_from_memory(&jpg).map_err(|e| e.to_string())?.to_rgb8();
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    let t = match pos {
-        Some(p) => std::array::from_fn(|i| p[i]),
-        None => state(arm)?,
-    };
-    Ok((img.into_raw(), w, h, t))
-}
-
-/// 사진에서 물체 가운데(세계 m, 평면 z 위)와 화소 수: 책상 · 집게가 아닌 화소 덩어리 가운데 기대 자리에 가장 가까운 것
-fn locate(robot: &Robot, g: Option<&grip::Grip>, rgb: &[u8], w: usize, h: usize, t: &[f64; 6], z: f64, want: [f64; 2]) -> Option<([f64; 2], usize)> {
-    let q = kin::ticks_to_rad(t);
-    let cam = robot.camera(&q);
-    let intr = robot.intrinsics(w, h);
-    let ray = |u: f64, v: f64| -> Option<V3> {
-        let d = kin::mv(&cam.r, [(u - intr.cx) / intr.f, -(v - intr.cy) / intr.fy, -1.0]);
-        (d[2] < -1e-6).then(|| {
-            let s = (z - cam.p[2]) / d[2];
-            kin::add(cam.p, kin::scale(d, s))
-        })
-    };
-    let gm = g.map(|g| g.mask(robot, q[5], &intr));
-    // 2 화소 칸(320 × 240)에서 물체 후보: 색이 짙거나(채도) 어두움, 집게 아님
-    let (cw, ch) = (w / 2, h / 2);
-    let mut cand = vec![false; cw * ch];
-    for y in 0..ch {
-        for x in 0..cw {
-            let i = (2 * y * w + 2 * x) * 3;
-            let (r, gg, b) = (rgb[i] as f64, rgb[i + 1] as f64, rgb[i + 2] as f64);
-            let mx = r.max(gg).max(b);
-            let sat = if mx > 0.0 { (mx - r.min(gg).min(b)) / mx } else { 0.0 };
-            let on_grip = gm.as_ref().is_some_and(|(m, s)| m.get((2 * y / s) * (w / s) + 2 * x / s).is_some_and(|&b| b != 0));
-            cand[y * cw + x] = !on_grip && (sat > 0.35 || mx < 70.0);
-        }
-    }
-    // 덩어리(4 이웃)마다 평면 위 가운데
-    let mut lab = vec![0u32; cw * ch];
-    let mut best: Option<(f64, [f64; 2], usize)> = None;
-    let mut next = 0u32;
-    for s0 in 0..cw * ch {
-        if !cand[s0] || lab[s0] != 0 {
-            continue;
-        }
-        next += 1;
-        let mut stack = vec![s0];
-        lab[s0] = next;
-        let (mut sx, mut sy, mut n) = (0.0, 0.0, 0usize);
-        while let Some(i) = stack.pop() {
-            let (x, y) = (i % cw, i / cw);
-            if let Some(p) = ray(2.0 * x as f64 + 1.0, 2.0 * y as f64 + 1.0) {
-                sx += p[0];
-                sy += p[1];
-                n += 1;
-            }
-            for (dx, dy) in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
-                let (nx, ny) = (x as i64 + dx, y as i64 + dy);
-                if nx < 0 || ny < 0 || nx >= cw as i64 || ny >= ch as i64 {
-                    continue;
-                }
-                let j = ny as usize * cw + nx as usize;
-                if cand[j] && lab[j] == 0 {
-                    lab[j] = next;
-                    stack.push(j);
-                }
-            }
-        }
-        if n < 150 {
-            continue;
-        }
-        let c = [sx / n as f64, sy / n as f64];
-        let d = (c[0] - want[0]).hypot(c[1] - want[1]);
-        if d < 0.06 && best.is_none_or(|b| d < b.0) {
-            best = Some((d, c, n));
-        }
-    }
-    best.map(|b| (b.1, b.2))
-}
-
-/// 집기 계획(물체 자리 c m, 모양) → 단계별 모델 각(rad): open(준비 · 벌림), grasp, close, lift
-fn plan(dir: &Path, robot_xml: &Path, c: [f64; 2], shape: &str, d: f64, h: f64) -> Result<(Value, Vec<(String, [f64; 6])>), String> {
+/// 지금 자세(틱)에서 물체를 집는 계획을 세우고 물리로 검증한다(plan pick 과 같은 계산). 검증을 통과한 것만
+pub fn plan(dir: &Path, robot_xml: &Path, robot: &Robot, t: &Target, start: &[f64; 6]) -> Result<(Value, Plan), String> {
     let scene = dir.join("scene.txt");
-    let line = match shape {
-        "cup" => format!("cup {:.4} {:.4} {d:.4} {h:.4} 0.0015 30 120 220 0 target\n", c[0], c[1]),
-        _ => format!("box {:.4} {:.4} 0 {d:.4} {d:.4} {h:.4} 30 120 220 0 target\n", c[0], c[1]),
-    };
-    std::fs::write(&scene, line).map_err(|e| e.to_string())?;
-    let j = act::plan_pick(&act::PickOpt { mem: &scene, id: 0, floor_z: kin::DESK_Z, robot: robot_xml, scene: None, shots: None, record: 0, at: 0.0 })?;
-    if j["status"] != "ok" {
-        return Err(format!("계획 실패: {}", j["status"]));
+    let q0 = model_q(robot, start);
+    let text = format!("q {}\n{}\n", q0.map(|x| format!("{x:.6}")).join(" "), t.shape.scene_line(t.c, t.yaw, [30, 120, 220], &t.name));
+    std::fs::write(&scene, text).map_err(|e| e.to_string())?;
+    let j = crate::act::plan_pick(&crate::act::PickOpt { mem: &scene, id: 0, floor_z: kin::DESK_Z, robot: robot_xml, scene: None, shots: None, record: 0, at: 0.0 })?;
+    if j["status"] != "ok" || j["physics"]["ok"] != true {
+        return Err(format!("계획 실패: {} (물리 {})", j["status"], j["physics"]["ok"]));
     }
-    let keys = j["physics"]["program"]["keys"].as_array().ok_or("계획에 program 없음")?;
-    let ks = keys
+    let tr = &j["physics"]["trajectory"];
+    let qs = tr["q_rad"].as_array().ok_or("계획에 trajectory 없음")?;
+    let mut q: Vec<[f64; 6]> = qs
         .iter()
-        .filter_map(|k| {
-            let q = k["q"].as_array()?;
-            (q.len() == 6).then(|| (k["label"].as_str().unwrap_or("").to_string(), std::array::from_fn(|i| q[i].as_f64().unwrap_or(0.0).to_radians())))
+        .map(|r| {
+            let a = r.as_array().filter(|a| a.len() == 6).ok_or("trajectory 줄")?;
+            Ok(ticks(robot, &std::array::from_fn(|i| a[i].as_f64().unwrap_or(0.0))))
         })
-        .collect();
-    Ok((j, ks))
+        .collect::<Result<_, String>>()?;
+    // 첫 줄 = 서 있는 자리 그대로(되돌린 틱의 반올림 차이 없이)
+    q[0] = *start;
+    let wp = tr["wp"].as_array().ok_or("trajectory 에 wp 없음")?.iter().map(|x| x.as_u64().unwrap_or(0) as usize).collect();
+    let names = tr["waypoints"].as_array().ok_or("trajectory 에 waypoints 없음")?.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect();
+    let p = Plan { q, wp, names, grasp: j["grasp"].clone() };
+    Ok((j, p))
 }
 
-fn key<'a>(ks: &'a [(String, [f64; 6])], name: &str) -> Result<&'a [f64; 6], String> {
-    ks.iter().find(|k| k.0 == name).map(|k| &k.1).ok_or(format!("계획에 {name} 없음"))
+/// 계획 JSON 의 물리 검증 요약(기록용): 후보 · 성공 수, 고른 후보의 힘 여유 · 결과
+fn plan_summary(j: &Value) -> Value {
+    let p = &j["physics"];
+    json!({"candidates": p["candidates"], "succeeded": p["succeeded"], "margin": p["margin"], "lift_mm": p["result"]["lift_mm"], "slip_mm": p["result"]["slip_mm"]})
 }
 
-pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
-    let num = |i: usize| v.get(i).and_then(|x| x.parse::<f64>().ok());
-    let (Some(x), Some(y)) = (num(1), num(2)) else {
-        return Err("pam-arm pick-real <x mm> <y mm> [--shape cup|box] [--d mm] [--h mm] [--go] [--arm host:port]".into());
-    };
-    let opt = |k: &str| v.iter().position(|a| a == k).and_then(|i| v.get(i + 1)).cloned();
-    let shape = opt("--shape").unwrap_or_else(|| "box".into());
-    let d = opt("--d").and_then(|s| s.parse::<f64>().ok()).unwrap_or(34.0) / 1000.0;
-    let h = opt("--h").and_then(|s| s.parse::<f64>().ok()).unwrap_or(13.0) / 1000.0;
-    let go = v.iter().any(|a| a == "--go");
-    let arm = ArmAddr::from_args(v, crate::source::REAL_ARM)?;
-    let mut robot = kin::load(&robot_xml)?;
-    robot.apply_calib(&crate::calib::default_path())?;
-    let g = grip::Grip::open(&robot, &robot_xml);
-    let dir = PathBuf::from("data/real").join(format!("{}", crate::source::now() as u64));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let zp = kin::DESK_Z + h / 3.0;
-    let mut c = [x / 1000.0, y / 1000.0];
-    let (j0, mut ks) = plan(&dir, &robot_xml, c, &shape, d, h)?;
-    eprintln!("계획: tilt {}° · 고정 턱 자리 {} mm · 벌림 {} mm", j0["grasp"]["tilt_deg"], j0["grasp"]["tcp_mm"], j0["grasp"]["open_mm"]);
-    if !go {
-        println!("{}", json!({"plan": j0["grasp"], "keys_deg": ks.iter().map(|k| json!({"label": k.0, "q": k.1.map(|x| (x.to_degrees() * 10.0).round() / 10.0)})).collect::<Vec<_>>(), "note": "--go 를 붙이면 실물로 실행"}));
-        return Ok(());
+/// 간 길: 지금까지 보낸 명령(틱)을 차례대로 쌓는다. 거꾸로 가는 흐름은 쌓인 것을 덜어 낸다
+struct Path_ {
+    q: Vec<[f64; 6]>,
+}
+
+impl Path_ {
+    /// 앞으로: 흐름(첫 줄 = 서 있던 자리)을 보내고 쌓는다. 서보가 멈췄으면 지금 자세에 가장 가까운 명령까지만 쌓는다
+    fn forward(&mut self, arm: &mut dyn Arm, s: &[[f64; 6]], log: &mut Vec<Value>, what: &str) -> Result<[f64; 6], String> {
+        let r = arm.stream(s, false);
+        let upto = match &r {
+            Ok(_) => s.len(),
+            Err(_) => arm.state().map(|p| nearest(s, &p) + 1).unwrap_or(1),
+        };
+        if self.q.is_empty() {
+            self.q.push(s[0]);
+        }
+        self.q.extend_from_slice(&s[1..upto]);
+        log.push(json!({"move": what, "samples": s.len(), "ok": r.is_ok(), "pos": r.as_ref().ok(), "why": r.as_ref().err()}));
+        r
     }
-    let mut log: Vec<Value> = vec![json!({"start_mm": [x, y], "arm": arm.state, "shape": shape, "d_mm": d * 1000.0, "h_mm": h * 1000.0})];
-    let rise = |gq: f64| -> [f64; 6] { [RISE[0].to_radians(), RISE[1].to_radians(), RISE[2].to_radians(), RISE[3].to_radians(), RISE[4].to_radians(), gq] };
-    let shut = -0.164;
+    /// 거꾸로 n 명령 되짚기(쌓인 끝에서). 첫 줄 = 지금 쌓인 끝
+    fn back(&mut self, arm: &mut dyn Arm, n: usize, torque_off: bool, log: &mut Vec<Value>, what: &str) -> Result<[f64; 6], String> {
+        let k = self.q.len().saturating_sub(n + 1);
+        let s: Vec<[f64; 6]> = self.q[k..].iter().rev().copied().collect();
+        let r = arm.stream(&s, torque_off);
+        log.push(json!({"move": what, "samples": s.len(), "ok": r.is_ok(), "pos": r.as_ref().ok(), "why": r.as_ref().err()}));
+        if r.is_ok() {
+            self.q.truncate(k + 1);
+        }
+        r
+    }
+}
+
+/// 흐름에서 자세 p 에 가장 가까운 명령 번호(팔 관절 5 개 최대 차)
+fn nearest(s: &[[f64; 6]], p: &[f64; 6]) -> usize {
+    (0..s.len()).min_by_key(|&i| (0..5).map(|j| (s[i][j] - p[j]).abs()).fold(0.0, f64::max) as i64).unwrap_or(0)
+}
+
+/// 다시 보기 한 번: SHOTS 장을 찍어 장마다 모델 맞추기, 찾은 장들의 가운데 값. 첫 장의 사진 · 확인 그림을 남긴다
+fn look(arm: &mut dyn Arm, robot: &Robot, grip: Option<&Grip>, t: &Target, radius: f64, dir: &Path, tag: &str, log: &mut Vec<Value>) -> Result<Option<Found>, String> {
+    let mut found = vec![];
+    for k in 0..SHOTS {
+        let ph = arm.photo()?;
+        let v = View { rgb: &ph.rgb, w: ph.w, h: ph.h, depth: ph.depth.as_deref(), q: kin::ticks_to_rad(&ph.ticks) };
+        let r = locate::locate(robot, grip, &v, &t.shape, t.c, t.yaw, radius);
+        log.push(json!({"look": tag, "shot": k, "ticks": ph.ticks, "want_mm": [t.c[0] * 1000.0, t.c[1] * 1000.0], "found": r.as_ref().map(|f| f.json()).ok(), "why": r.as_ref().err()}));
+        if k == 0 {
+            image::save_buffer(dir.join(format!("{tag}.png")), &ph.rgb, ph.w as u32, ph.h as u32, image::ExtendedColorType::Rgb8).ok();
+            let ov = locate::overlay(robot, grip, &v, &t.shape, r.as_ref().ok(), (t.c, t.yaw));
+            image::save_buffer(dir.join(format!("{tag}_seen.png")), &ov, ph.w as u32, ph.h as u32, image::ExtendedColorType::Rgb8).ok();
+        }
+        if let Ok(f) = r {
+            found.push(f);
+        }
+    }
+    if found.len() * 2 <= SHOTS {
+        return Ok(None);
+    }
+    let med = |mut v: Vec<f64>| {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    };
+    let mut f = found[0].clone();
+    f.c = [med(found.iter().map(|x| x.c[0]).collect()), med(found.iter().map(|x| x.c[1]).collect())];
+    f.yaw = med(found.iter().map(|x| x.yaw).collect());
+    Ok(Some(f))
+}
+
+/// 방향 차(대칭 주기 안에서 가장 작은 것, rad)
+fn yaw_gap(s: &Shape, a: f64, b: f64) -> f64 {
+    match s.period() {
+        None => 0.0,
+        Some(p) => {
+            let d = (a - b).rem_euclid(p);
+            d.min(p - d)
+        }
+    }
+}
+
+/// 집기 한 번(위 모듈 설명 2–5). 결과 JSON(held · lifted · why …)
+pub fn pick(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Grip>, dir: &Path, belief: Target, log: &mut Vec<Value>) -> Result<Value, String> {
+    let mut path = Path_ { q: vec![] };
     let result = (|| -> Result<Value, String> {
-        // 준비 자세로(벌림)
-        let open = *key(&ks, "open")?;
-        send(&arm, &[(4.0, ticks(&robot, &rise(shut))), (3.0, ticks(&robot, &[open[0], open[1], open[2], open[3], open[4], shut])), (1.5, ticks(&robot, &open))], false, &mut log)?;
-        // 준비 자세에서 다시 재기
-        for k in 0..2 {
-            std::thread::sleep(Duration::from_millis(600));
-            let (rgb, w, hh, t) = photo(&arm)?;
-            let Some((m, n)) = locate(&robot, g.as_ref(), &rgb, w, hh, &t, zp, c) else { return Err("준비 자세 사진에서 물체를 못 찾음".into()) };
-            let dd = (m[0] - c[0]).hypot(m[1] - c[1]);
-            log.push(json!({"relook": "pre", "round": k, "seen_mm": [m[0] * 1000.0, m[1] * 1000.0], "px": n, "shift_mm": dd * 1000.0}));
-            eprintln!("준비 자세에서 잰 자리 ({:.1}, {:.1}) mm, {:.1} mm 차이", m[0] * 1000.0, m[1] * 1000.0, dd * 1000.0);
-            if dd < RELOOK_TOL {
-                break;
-            }
-            c = m;
-            ks = plan(&dir, &robot_xml, c, &shape, d, h)?.1;
-            send(&arm, &[(2.0, ticks(&robot, key(&ks, "open")?))], false, &mut log)?;
-        }
-        // 집는 높이로 내려가 닫기 전 확인
-        let mut grasp = *key(&ks, "grasp")?;
-        send(&arm, &[(3.0, ticks(&robot, &grasp))], false, &mut log)?;
+        let mut t = belief.clone();
+        let start = arm.state()?;
+        let (j, mut p) = plan(dir, robot_xml, robot, &t, &start)?;
+        log.push(json!({"plan": 0, "grasp": p.grasp, "physics": plan_summary(&j), "target_mm": [t.c[0] * 1000.0, t.c[1] * 1000.0], "samples": p.q.len()}));
+        path.forward(arm, &p.chunk(None, p.look()?), log, "to_look")?;
+        // 다시 보기 자리(look)에서 보고, 맞으면 곧게 내려가 닫기 전에 한 번 더 본다. 어긋나면 내려온 선을 거꾸로 올라가
+        // 준비 자세에서 찾은 자리로 다시 계획 · 검증하고 다시 look 으로(REPLANS 번까지)
         let mut ok = false;
-        for k in 0..3 {
-            std::thread::sleep(Duration::from_millis(600));
-            let (rgb, w, hh, t) = photo(&arm)?;
-            image::save_buffer(dir.join(format!("grasp_{k}.png")), &rgb, w as u32, hh as u32, image::ExtendedColorType::Rgb8).ok();
-            let Some((m, n)) = locate(&robot, g.as_ref(), &rgb, w, hh, &t, zp, c) else { return Err("집는 높이 사진에서 물체를 못 찾음".into()) };
-            let dd = (m[0] - c[0]).hypot(m[1] - c[1]);
-            log.push(json!({"relook": "grasp", "round": k, "seen_mm": [m[0] * 1000.0, m[1] * 1000.0], "px": n, "shift_mm": dd * 1000.0}));
-            eprintln!("집는 높이에서 잰 자리 ({:.1}, {:.1}) mm, {:.1} mm 차이", m[0] * 1000.0, m[1] * 1000.0, dd * 1000.0);
-            if dd < RELOOK_TOL {
-                ok = true;
-                break;
+        let mut replans = 0;
+        let mut k = 0;
+        // 집는 높이에서 잰 자리로 다시 계획했으면 look 에서는 다시 재지 않는다: 가까이서 두 턱 사이로 본 값이 더 정확하다
+        let mut from_grasp = false;
+        let why: Option<String> = loop {
+            k += 1;
+            let (o, l, g) = (p.idx("open")?, p.look()?, p.idx("grasp")?);
+            let mut seen = None;
+            if !from_grasp {
+                let Some(f) = look(arm, robot, grip, &t, PRE_RADIUS, dir, &format!("look_{k}"), log)? else {
+                    break Some("다시 보기 자리 사진에서 물체를 못 찾음".into());
+                };
+                let d = (f.c[0] - t.c[0]).hypot(f.c[1] - t.c[1]);
+                let dy = yaw_gap(&t.shape, f.yaw, t.yaw);
+                log.push(json!({"relook": "look", "round": k, "seen_mm": [f.c[0] * 1000.0, f.c[1] * 1000.0], "shift_mm": d * 1000.0, "yaw_deg": dy.to_degrees()}));
+                if d >= PRE_TOL || dy >= PRE_YAW_TOL {
+                    seen = Some(f);
+                }
             }
-            if dd > ABORT_TOL || k == 2 {
-                break;
+            if seen.is_none() {
+                // 곧게 내려가 닫기 전 확인
+                let down = p.chunk(Some(l), g);
+                path.forward(arm, &down, log, "descend")?;
+                let Some(f) = look(arm, robot, grip, &t, GRASP_RADIUS, dir, &format!("grasp_{k}"), log)? else {
+                    break Some("집는 높이 사진에서 물체를 못 찾음".into());
+                };
+                let d = (f.c[0] - t.c[0]).hypot(f.c[1] - t.c[1]);
+                // 두 턱 사이 확인: 닫는 축(고정 턱 → 움직이는 턱) 방향 · 옆 방향 차. 고정 턱은 물체 가장자리에서 FIX_GAP(5 mm) 밖
+                let ax = p.grasp["close_axis"].as_array().map(|a| [a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0)]).unwrap_or([0.0, 1.0]);
+                let n = ax[0].hypot(ax[1]).max(1e-9);
+                let (ax, e) = ([ax[0] / n, ax[1] / n], [f.c[0] - t.c[0], f.c[1] - t.c[1]]);
+                log.push(json!({"relook": "grasp", "round": k, "seen_mm": [f.c[0] * 1000.0, f.c[1] * 1000.0], "shift_mm": d * 1000.0,
+                    "along_close_mm": (e[0] * ax[0] + e[1] * ax[1]) * 1000.0, "side_mm": (-e[0] * ax[1] + e[1] * ax[0]) * 1000.0, "seen_px": f.px}));
+                if d < GRASP_TOL {
+                    ok = true;
+                    break None;
+                }
+                if d > ABORT_TOL {
+                    break Some(format!("닫기 전 사진에서 물체가 계획 자리에서 {:.1} mm", d * 1000.0));
+                }
+                // 내려온 선을 거꾸로 올라간다(턱이 물체 옆을 그대로 지난다)
+                path.back(arm, down.len() - 1, false, log, "ascend")?;
+                from_grasp = true;
+                seen = Some(f);
+            } else {
+                from_grasp = false;
             }
-            // 15 mm 들어 옮긴 뒤 다시 내려감(고정 턱이 물체를 치지 않게)
-            c = m;
-            let up = |q: &[f64; 6]| -> Result<[f64; 6], String> {
-                let p = robot.tcp(q).p;
-                let ik = robot.tcp_ik([p[0], p[1], p[2] + 0.015], kin::mv(&robot.tcp(q).r, [1.0, 0.0, 0.0]), &[q[0], q[1], q[2], q[3], q[4]]).ok_or("들기 IK 실패")?.0;
-                Ok([ik[0], ik[1], ik[2], ik[3], ik[4], q[5]])
-            };
-            let lifted = up(&grasp)?;
-            ks = plan(&dir, &robot_xml, c, &shape, d, h)?.1;
-            grasp = *key(&ks, "grasp")?;
-            let over = up(&grasp)?;
-            send(&arm, &[(1.0, ticks(&robot, &lifted)), (1.5, ticks(&robot, &over)), (1.5, ticks(&robot, &grasp))], false, &mut log)?;
-        }
+            let seen = seen.unwrap();
+            if replans == REPLANS {
+                break Some("다시 계획 횟수를 넘겨도 물체 자리가 맞지 않음".into());
+            }
+            replans += 1;
+            // look 에서 준비 자세(open)로 거꾸로 올라가 찾은 자리로 다시 계획
+            let up = p.chunk(Some(o), l).len() - 1;
+            if up > 0 {
+                path.back(arm, up, false, log, "to_open")?;
+            }
+            (t.c, t.yaw) = (seen.c, seen.yaw);
+            let here = arm.state()?;
+            let (j, np) = plan(dir, robot_xml, robot, &t, &here)?;
+            p = np;
+            log.push(json!({"plan": replans, "grasp": p.grasp, "physics": plan_summary(&j), "target_mm": [t.c[0] * 1000.0, t.c[1] * 1000.0], "samples": p.q.len()}));
+            path.forward(arm, &p.chunk(None, p.look()?), log, "to_look")?;
+        };
         if !ok {
-            return Ok(json!({"held": false, "why": "닫기 전 사진에서 물체가 집게 사이에 맞지 않음"}));
+            return Ok(json!({"held": false, "why": why}));
         }
-        let close = *key(&ks, "close")?;
-        let p = send(&arm, &[(2.5, ticks(&robot, &close))], false, &mut log)?;
-        let held = p[5] > EMPTY_CLOSED + HELD_MARGIN;
-        log.push(json!({"closed_ticks": p[5], "held": held}));
+        let (g, c) = (p.idx("grasp")?, p.idx("close")?);
+        let close = p.chunk(Some(g), c);
+        let pc = path.forward(arm, &close, log, "close")?;
+        let held = pc[5] > EMPTY_CLOSED + HELD_MARGIN;
+        log.push(json!({"closed_ticks": pc[5], "held": held}));
         if !held {
-            return Ok(json!({"held": false, "why": format!("닫은 집게 틱 {} (빈손 {})", p[5], EMPTY_CLOSED)}));
+            path.back(arm, close.len() - 1, false, log, "reopen")?;
+            return Ok(json!({"held": false, "why": format!("닫은 집게 틱 {} (빈손 {})", pc[5], EMPTY_CLOSED)}));
         }
-        let lift = *key(&ks, "lift")?;
-        let p = send(&arm, &[(3.0, ticks(&robot, &lift)), (1.5, ticks(&robot, &lift))], false, &mut log)?;
-        let held_up = p[5] > EMPTY_CLOSED + HELD_MARGIN;
-        if let Ok((rgb, w, hh, _)) = photo(&arm) {
-            image::save_buffer(dir.join("lifted.png"), &rgb, w as u32, hh as u32, image::ExtendedColorType::Rgb8).ok();
+        let up = p.chunk(Some(c), p.names.len() - 1);
+        let pl = path.forward(arm, &up, log, "lift")?;
+        let held_up = pl[5] > EMPTY_CLOSED + HELD_MARGIN;
+        if let Ok(ph) = arm.photo() {
+            image::save_buffer(dir.join("lifted.png"), &ph.rgb, ph.w as u32, ph.h as u32, image::ExtendedColorType::Rgb8).ok();
         }
-        log.push(json!({"lifted_ticks": p[5], "held": held_up}));
-        // 내려놓기
-        send(&arm, &[(3.0, ticks(&robot, &close)), (1.5, ticks(&robot, &grasp))], false, &mut log)?;
-        Ok(json!({"held": held_up, "grip_ticks": p[5]}))
+        log.push(json!({"lifted_ticks": pl[5], "held": held_up}));
+        // 든 길을 거꾸로 내려놓고 닫은 길을 거꾸로 벌린다
+        path.back(arm, up.len() - 1, false, log, "put_down")?;
+        path.back(arm, close.len() - 1, false, log, "release")?;
+        Ok(json!({"held": held_up, "grip_ticks": pl[5]}))
     })();
-    // 어떻게 끝났든 벌린 채 위로 → 쉬는 자세 · 토크 끔
+    // 어떻게 끝났든 간 길을 거꾸로 되짚어 시작 자세로 · 토크 끔(멈춘 자리가 쌓인 길 끝과 다르면 가장 가까운 명령부터)
     let back = (|| -> Result<(), String> {
-        let open = *key(&ks, "open")?;
-        send(&arm, &[(2.5, ticks(&robot, &open)), (1.5, ticks(&robot, &[open[0], open[1], open[2], open[3], open[4], shut])), (4.0, ticks(&robot, &rise(shut))), (3.5, REST)], true, &mut log)?;
+        let now = arm.state()?;
+        if path.q.len() > 1 {
+            let k = nearest(&path.q, &now);
+            path.q.truncate(k + 1);
+            path.q[k] = now;
+            let n = path.q.len() - 1;
+            path.back(arm, n, true, log, "home")?;
+        }
         Ok(())
     })();
-    let out = json!({"result": result.as_ref().map_err(|e| e.clone()), "back_to_rest": back.as_ref().map_err(|e| e.clone()).is_ok(), "log": log, "dir": dir});
+    // 계획 실패 · 서보 정지 같은 오류도 결과로(그만둔 까닭): 돌아왔는지와 함께
+    let mut r = result.unwrap_or_else(|e| json!({"held": false, "why": e, "error": true}));
+    r["back_to_start"] = json!(back.is_ok());
+    if let Err(e) = back {
+        r["back_error"] = json!(e);
+    }
+    Ok(r)
+}
+
+/// 명령줄의 물체: 자리(mm) · 모양 인자
+pub fn target_of(v: &[String], at: usize) -> Result<Target, String> {
+    let num = |i: usize| v.get(i).and_then(|x| x.parse::<f64>().ok());
+    let (Some(x), Some(y)) = (num(at), num(at + 1)) else { return Err("물체 자리 <x mm> <y mm> 가 없음".into()) };
+    let opt = |k: &str| v.iter().position(|a| a == k).and_then(|i| v.get(i + 1)).cloned();
+    let mm = |k: &str, d: f64| opt(k).and_then(|s| s.parse::<f64>().ok()).unwrap_or(d) / 1000.0;
+    let shape = match opt("--shape").as_deref().unwrap_or("box") {
+        "cup" => Shape::Cup { d: mm("--d", 34.0), h: mm("--h", 13.0) },
+        "cyl" => Shape::Lying { len: mm("--l", 40.0), wid: mm("--w", 31.0), hei: mm("--h", 21.0) },
+        "box" => {
+            let d = mm("--d", 34.0);
+            Shape::Box { lx: mm("--l", d * 1000.0), ly: mm("--w", d * 1000.0), lz: mm("--h", 13.0) }
+        }
+        s => return Err(format!("모양 {s}: cup · box · cyl")),
+    };
+    let yaw = opt("--yaw").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0).to_radians();
+    Ok(Target { shape, c: [x / 1000.0, y / 1000.0], yaw, name: opt("--name").unwrap_or_else(|| "target".into()) })
+}
+
+pub const USAGE: &str = "pam-arm pick-real <x mm> <y mm> [--shape box|cup|cyl] [--d mm] [--l mm] [--w mm] [--h mm] [--yaw deg] [--name 낱말] [--arm host:port] [--go]";
+
+pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
+    let t = target_of(v, 1).map_err(|e| format!("{e}\n{USAGE}"))?;
+    let go = v.iter().any(|a| a == "--go");
+    let a = crate::source::ArmAddr::from_args(v, crate::source::REAL_ARM)?;
+    let mut arm = Tcp { state: a.state, motion: a.motion, camera: a.camera };
+    let mut robot = kin::load(&robot_xml)?;
+    robot.apply_calib(&crate::calib::default_path())?;
+    let grip = Grip::open(&robot, &robot_xml);
+    let dir = PathBuf::from("data/real").join(format!("{}", crate::source::now() as u64));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let start = arm.state()?;
+    let (j, p) = plan(&dir, &robot_xml, &robot, &t, &start)?;
+    eprintln!("계획: tilt {}° · 고정 턱 자리 {} mm · 벌림 {} mm · 명령 {} 개({:.1} s)", j["grasp"]["tilt_deg"], j["grasp"]["tcp_mm"], j["grasp"]["open_mm"], p.q.len(), p.q.len() as f64 / crate::phys::CMD_HZ as f64);
+    if !go {
+        println!("{}", json!({"plan": j["grasp"], "physics": j["physics"]["result"], "waypoints": p.names, "samples": p.q.len(), "note": "--go 를 붙이면 실물로 실행"}));
+        return Ok(());
+    }
+    let mut log: Vec<Value> = vec![json!({"target": {"c_mm": [t.c[0] * 1000.0, t.c[1] * 1000.0], "yaw_deg": t.yaw.to_degrees(), "shape": format!("{:?}", t.shape), "name": t.name}})];
+    let r = pick(&mut arm, &robot, &robot_xml, grip.as_ref(), &dir, t, &mut log);
+    let out = json!({"result": r.as_ref().map_err(|e| e.clone()), "log": log, "dir": dir});
     std::fs::write(dir.join("log.json"), serde_json::to_string_pretty(&out).unwrap()).ok();
-    println!("{}", serde_json::to_string(&json!({"result": out["result"], "back_to_rest": out["back_to_rest"], "dir": dir})).unwrap());
-    back?;
-    result.map(|_| ())
+    println!("{}", serde_json::to_string(&json!({"result": out["result"], "dir": dir})).unwrap());
+    r.map(|_| ())
 }

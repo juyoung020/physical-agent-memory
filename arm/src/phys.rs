@@ -196,10 +196,9 @@ pub const STEPS_PER_S: usize = 500;
 /// 팔 명령 간격(단계): 20 ms = 50 Hz. 물리에 넣는 ctrl 이 곧 실물 팔에 보낼 궤적 한 줄
 const CHUNK: usize = 10;
 pub const CMD_HZ: usize = STEPS_PER_S / CHUNK;
-/// 관절 속도(rad/s): 경유점 사이 걸리는 시간 = 가장 많이 도는 관절 기준, 구간마다 0.2 s 이상.
-/// 물체에서 먼 구간(시작 → 올라서기 → 접근 앞)은 2 rad/s, 물체 가까이(벌리기 · 내려가기 · 쥐기 · 들기)는 1 rad/s
+/// 관절 속도(rad/s): 움직임의 최소 저크 꼭대기 속도 상한([`stream`]). 실물 서보(쌍둥이 팔 서보 모델)는 쉬는 자세에서 팔꿈치를
+/// 2 rad/s 로 곧바로 출발시키면 토크 한계에 걸려 80 틱 넘게 밀린다(충돌 정지)
 const JOINT_SPEED: f64 = 1.0;
-const JOINT_SPEED_FREE: f64 = 2.0;
 /// 닫기(쥐기) 구간 속도(rad/s): 실물에서 쥔 집기는 집게를 3 s 에 걸쳐 닫았다(빨리 닫으면 가벼운 물체를 굴린다)
 pub const GRIP_CLOSE_SPEED: f64 = 0.5;
 /// 물체가 자리 잡는 시간: 1 s
@@ -684,12 +683,76 @@ pub struct Frame {
     pub held: bool,
 }
 
-/// 물리 실행 결과: 판정 JSON, 그릴 장(rec > 0 일 때), 팔에 보낸 명령 궤적(CMD_HZ 마다 관절 6 개, 마지막 = 집게)
+/// 다시 보기 머묾(명령 수): "open"(준비 자세에서 벌린 뒤) · "look"(내리기 선의 다시 보기 자리) · "grasp"(집는 높이) 끝에서 팔이 이만큼 그대로 선다.
+/// 실물 pick-real 은 이 머묾에서 흐름을 끊고 손목 사진을 찍는다(물리도 같은 자리에서 같은 시간 선다)
+pub const RELOOK_HOLD: usize = CMD_HZ / 2;
+
+/// 50 Hz 명령 흐름: 물리 실행과 실물 서보가 똑같이 받는 위치 목표. q[0] = 경유점 0(시작 자세), 그 뒤 명령마다 하나(1/CMD_HZ 초).
+/// wp[k] = 명령 k 가 속한 경유점(그 경유점으로 가는 구간과 그 뒤 머묾). 명령 k 는 (k−1)/CMD_HZ ~ k/CMD_HZ 초 동안 그대로 걸린다
+#[derive(Clone, Debug, Default)]
+pub struct Stream {
+    pub q: Vec<[f64; 6]>,
+    pub wp: Vec<usize>,
+}
+
+/// 곧은 선 · 올라서기의 사이 경유점: 이 이름 다음 경유점까지 한 움직임으로 잇는다
+const THROUGH: [&str; 3] = ["rise", "descend", "raise"];
+
+/// 경유점 → 명령 흐름. 움직임 하나 = 사이 경유점(THROUGH)을 거쳐 다음 멈춤 경유점까지(올라서기 선 + 준비 자세, 곧은 내리기 선 하나,
+/// 들기 선 하나, 벌리기 · 닫기는 저마다 하나). 움직임 안은 관절 공간 꺾은선을 따라가고, 길이(가장 크게 도는 관절 합)를 최소 저크로 나눈다:
+/// 멈춘 데서 부드럽게 출발해 멈춘다(속도가 한 번에 뛰지 않아 실물 서보가 밀리지 않는다). 시간 = 구간마다 (가장 크게 도는 관절 ÷ 관절 속도,
+/// 0.2 s 아래로는 줄이지 않음)의 합, 최소 저크 꼭대기 속도(평균의 1.875 배)가 관절 속도를 넘으면 그만큼 늘림.
+/// 관절 속도: close 는 GRIP_CLOSE_SPEED, 그 밖 JOINT_SPEED. 머묾: close 뒤 0.2 s, open · look · grasp 뒤 RELOOK_HOLD, 마지막 뒤 0.3 s
+pub fn stream(wps: &[(&str, [f64; 6])]) -> Stream {
+    let mut out = Stream { q: vec![wps[0].1], wp: vec![0] };
+    let big = |k: usize| (0..6).map(|j| (wps[k].1[j] - wps[k - 1].1[j]).abs()).fold(0.0, f64::max);
+    let speed = |k: usize| if wps[k].0 == "close" { GRIP_CLOSE_SPEED } else { JOINT_SPEED };
+    let mut s = 1;
+    while s < wps.len() {
+        let mut e = s;
+        while e + 1 < wps.len() && THROUGH.contains(&wps[e].0) {
+            e += 1;
+        }
+        let lens: Vec<f64> = (s..=e).map(big).collect();
+        let total: f64 = lens.iter().sum();
+        let t_seg: f64 = (s..=e).map(|k| (big(k) / speed(k)).max(0.2)).sum();
+        let t_peak = (s..=e).map(|k| 1.875 * total / speed(k)).fold(0.0, f64::max);
+        let nc = ((t_seg.max(t_peak) * CMD_HZ as f64).ceil() as usize).max(1);
+        for j in 1..=nc {
+            let a = j as f64 / nc as f64;
+            let u = total * a * a * a * (10.0 - 15.0 * a + 6.0 * a * a);
+            // 길이 u 가 놓인 구간 k 와 그 안 몫 f
+            let (mut k, mut acc) = (0usize, 0.0);
+            while k + 1 < lens.len() && acc + lens[k] < u {
+                acc += lens[k];
+                k += 1;
+            }
+            let f = if lens[k] > 1e-12 { ((u - acc) / lens[k]).clamp(0.0, 1.0) } else { 1.0 };
+            let (p0, p1) = (wps[s + k - 1].1, wps[s + k].1);
+            out.q.push(std::array::from_fn(|i| p0[i] + (p1[i] - p0[i]) * f));
+            out.wp.push(s + k);
+        }
+        let hold = match wps[e].0 {
+            "close" => CMD_HZ / 5,
+            "open" | "look" | "grasp" => RELOOK_HOLD,
+            _ if e + 1 == wps.len() => CMD_HZ * 3 / 10,
+            _ => 0,
+        };
+        for _ in 0..hold {
+            out.q.push(wps[e].1);
+            out.wp.push(e);
+        }
+        s = e + 1;
+    }
+    out
+}
+
+/// 물리 실행 결과: 판정 JSON, 그릴 장(rec > 0 일 때), 팔에 보낸 명령 흐름(집게 실행기를 거치기 전, [`stream`])
 pub struct Run {
     pub json: Value,
     pub ok: bool,
     pub frames: Vec<Frame>,
-    pub traj: Vec<[f64; 6]>,
+    pub traj: Stream,
     /// 순위 열쇠: 다른 물체 최대 흔들림(m)
     pub disturb: f64,
 }
@@ -869,20 +932,48 @@ impl<'m> PhysScene<'m> {
         while k < n {
             k += CHUNK;
             let t = k as f64 / n as f64;
-            let mut q: [f64; 6] = std::array::from_fn(|j| a[j] + (b[j] - a[j]) * t);
-            // 쥐고 있기: 지금 집게 각 − hold_step(토크 한계를 낮추고 끝까지 닫은 서보처럼). 명령이 쥔 각보다 열리면 놓음
-            if let Some(h) = self.grip_held {
-                let g = self.arm()[5];
-                if q[5] > g.max(h) + 0.05 {
-                    self.grip_held = None;
-                } else {
-                    q[5] = q[5].max(g - self.m.hold_step);
-                }
-            }
-            let c = self.ctrl(&q);
-            self.warnings += self.w.step(Some(&c), CHUNK);
+            let q = self.command(&std::array::from_fn(|j| a[j] + (b[j] - a[j]) * t));
             each(self, &q);
         }
+    }
+
+    /// 명령 하나(1/CMD_HZ 초): 집게 실행기를 거쳐 CHUNK 단계 돈다. 실제로 건 목표를 돌려준다.
+    /// 쥐고 있기: 지금 집게 각 − hold_step(토크 한계를 낮추고 끝까지 닫은 서보처럼). 명령이 쥔 각보다 열리면 놓음
+    pub fn command(&mut self, q: &[f64; 6]) -> [f64; 6] {
+        let mut q = *q;
+        if let Some(h) = self.grip_held {
+            let g = self.arm()[5];
+            if q[5] > g.max(h) + 0.05 {
+                self.grip_held = None;
+            } else {
+                q[5] = q[5].max(g - self.m.hold_step);
+            }
+        }
+        let c = self.ctrl(&q);
+        self.warnings += self.w.step(Some(&c), CHUNK);
+        q
+    }
+
+    /// 집게 실행기를 쥠으로: 닫는 명령(0.2 s 머묾 포함)이 끝난 뒤 지금 집게 각으로 쥔다(실물 서보 서버의 닿음 → 조임 → 쥠과 같은 자리)
+    pub fn hold_grip(&mut self) {
+        self.grip_held = Some(self.arm()[5]);
+    }
+
+    /// 집는 물체 번호 i 의 지금 자리(세계 m)
+    pub fn obj_pos(&self, i: usize) -> V3 {
+        self.pose(i).0
+    }
+
+    /// 물체 i 가 자리 잡은 뒤 옮겨 간 거리(m)
+    pub fn obj_moved(&self, i: usize) -> f64 {
+        self.moved(i)
+    }
+
+    /// 물체 i 의 지금 z 축 돌림(rad, 자리 잡은 자세 기준 세계 z 둘레)
+    pub fn obj_yaw(&self, i: usize) -> f64 {
+        let r = self.pose(i).1;
+        let r0 = self.rest[i].1;
+        r[1][0].atan2(r[0][0]) - r0[1][0].atan2(r0[0][0])
     }
 
     /// 훑기: 팔 목표를 장면 사이 0.1 s 씩 옮기며 장마다 물체 변환. 끝까지 아무것도 안 움직였으면 None. from: 지금 팔 목표(new 의 q0)
@@ -909,7 +1000,7 @@ impl<'m> PhysScene<'m> {
         let mut desk_hits = 0usize;
         let mut disturb = vec![0.0f64; n_obj];
         let mut frames = vec![];
-        let mut traj = vec![wps[0].1];
+        let traj = stream(wps);
         if rec > 0 {
             frames.push(Frame { q: self.arm(), objs: self.deltas(), held: false });
         }
@@ -925,7 +1016,7 @@ impl<'m> PhysScene<'m> {
         let rel0: Cell<Option<(kin::M3, V3, V3)>> = Cell::new(None);
         let (slip, sag, tilt, checking) = (Cell::new(0.0f64), Cell::new(0.0f64), Cell::new(0.0f64), Cell::new(false));
         let rest_up = kin::col(&self.rest[target].1, 2);
-        let mut each = |ps: &mut PhysScene, q: &[f64; 6]| {
+        let mut each = |ps: &mut PhysScene, _q: &[f64; 6]| {
             if let Some((r0, g, x)) = rel0.get() {
                 let (p, r) = ps.in_grip(target);
                 slip.set(slip.get().max(kin::norm(kin::sub(kin::add(p, kin::mv(&r, x)), g))));
@@ -933,9 +1024,6 @@ impl<'m> PhysScene<'m> {
                 let tr: f64 = (0..3).map(|a| (0..3).map(|k| r0[k][a] * r[k][a]).sum::<f64>()).sum();
                 sag.set(sag.get().max(((tr - 1.0) / 2.0).clamp(-1.0, 1.0).acos()));
                 tilt.set(tilt.get().max(kin::dot(rest_up, kin::col(&ps.pose(target).1, 2)).clamp(-1.0, 1.0).acos()));
-            }
-            if !checking.get() {
-                traj.push(*q);
             }
             let mut on_desk = false;
             // 두 턱 패드가 집는 물체에 닿았나(그릴 장의 쥠 표시)
@@ -987,28 +1075,19 @@ impl<'m> PhysScene<'m> {
         let w0 = self.warnings;
         let mut knocked = false;
         let mut stopped = None;
+        // 닫기 전 구간(그 뒤는 물체가 집게와 함께 움직인다)
+        let close_k = wps.iter().position(|w| w.0 == "close").unwrap_or(wps.len());
+        let mut i = 1;
         for s in 1..wps.len() {
-            let (a, b) = (wps[s - 1].1, wps[s].1);
-            let big = (0..6).map(|j| (b[j] - a[j]).abs()).fold(0.0, f64::max);
-            let v = match wps[s].0 {
-                "rise" | "pre" => JOINT_SPEED_FREE,
-                "close" => GRIP_CLOSE_SPEED,
-                _ => JOINT_SPEED,
-            };
-            let n = ((big / v * STEPS_PER_S as f64).ceil() as usize).max(STEPS_PER_S / 5);
-            self.segment(&a, &b, n, &mut each);
-            // 쥐고 0.2 s, 끝에서 0.3 s 그대로
-            let hold = match wps[s].0 {
-                "close" => STEPS_PER_S / 5,
-                _ if s + 1 == wps.len() => STEPS_PER_S * 3 / 10,
-                _ => 0,
-            };
-            if hold > 0 {
-                self.segment(&b, &b, hold, &mut each);
+            // 이 경유점의 명령(구간 + 머묾): 실물 서보가 받는 흐름 그대로
+            while i < traj.q.len() && traj.wp[i] == s {
+                let q = self.command(&traj.q[i]);
+                each(self, &q);
+                i += 1;
             }
             // 닫아 조인 뒤(끝까지 닫는 명령 0.2 s)부터는 쥐고 있기: 과부하 보호(80 %, 2 s) 아래 힘으로
             if wps[s].0 == "close" {
-                self.grip_held = Some(self.arm()[5]);
+                self.hold_grip();
             }
             // 쥐고 0.2 s 뒤 집게 틀에서 본 물체 자세가 미끄럼 기준
             if wps[s].0 == "close" {
@@ -1019,7 +1098,7 @@ impl<'m> PhysScene<'m> {
                 rel0.set(Some((r0, g, std::array::from_fn(|a| (0..3).map(|k| r0[k][a] * d[k]).sum()))));
             }
             // 쥐기 전에 집을 물체를 15 mm 넘게 밀었으면(턱이 얹힘 · 쓰러뜨림) 거기서 멈춘다: 남은 구간은 볼 필요가 없다
-            if s + 1 < wps.len() && wps[s].0 != "close" && wps[s].0 != "lift" && self.moved(target) > KNOCK {
+            if s + 1 < wps.len() && s < close_k && self.moved(target) > KNOCK {
                 knocked = true;
                 break;
             }
@@ -1135,4 +1214,32 @@ pub fn batch(m: &Model, q0: &[f64; 6], cands: &[Vec<(&str, [f64; 6])>], target: 
             },
         )
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_lines_are_one_smooth_motion() {
+        // 시작 → 벌림 → 내리기 선(경유점 3) → 집는 자리: 각 움직임은 경유점에서 시작해 마지막 경유점에서 끝나고, 처음 · 끝 명령 걸음이 작다(최소 저크)
+        let p = |x: f64, g: f64| [x, 0.0, 0.0, 0.0, 0.0, g];
+        let wps = [("start", p(0.0, 0.0)), ("open", p(0.0, 1.0)), ("descend", p(0.1, 1.0)), ("descend", p(0.2, 1.0)), ("grasp", p(0.3, 1.0))];
+        let s = stream(&wps);
+        assert_eq!(s.q.len(), s.wp.len());
+        let last_of = |w: usize| s.wp.iter().rposition(|&x| x == w).unwrap();
+        assert_eq!(s.q[last_of(1)], wps[1].1);
+        assert_eq!(s.q[last_of(4)], wps[4].1);
+        // 머묾: open · grasp 뒤 RELOOK_HOLD 명령이 그대로
+        let g = last_of(4);
+        assert!(s.q[g + 1 - RELOOK_HOLD..=g].iter().all(|q| *q == wps[4].1));
+        // 내리기 선은 한 움직임: 처음 걸음이 꼭대기 걸음보다 훨씬 작다(멈춘 데서 부드럽게 출발)
+        let line: Vec<f64> = s.q.iter().zip(&s.wp).filter(|(_, w)| (2..=4).contains(*w)).map(|(q, _)| q[0]).collect();
+        let steps: Vec<f64> = line.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(steps.iter().all(|&d| d >= -1e-12), "곧은 선은 앞으로만");
+        let peak = steps.iter().copied().fold(0.0, f64::max);
+        assert!(steps[0] < 0.2 * peak && peak > 0.0, "처음 {} 꼭대기 {peak}", steps[0]);
+        // 꼭대기 속도 ≤ JOINT_SPEED
+        assert!(steps.iter().all(|&d| d * CMD_HZ as f64 <= JOINT_SPEED + 1e-9));
+    }
 }
