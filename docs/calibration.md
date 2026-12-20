@@ -30,7 +30,7 @@ Model depth is fitted to the desk plane of the believed pose in every frame, so 
 - `joint_offset_rad` is added to the joint values before FK.
 - `cam_pos` / `cam_xyaxes` replace the MJCF wrist camera (gripper body frame); left out, the MJCF camera is used.
 - `K` is in OpenCV pixels for `size`. A photo whose aspect ratio differs from `size` is refused (a 16:9 mode crops the sensor, so the principal point and field of view differ); the camera server's default is 640 × 480 MJPEG (skillarm `servo/camera.cpp`).
-- `cam_lag_s`: the joint values of a photo are taken from the camera server's `pos_at_frame` (the servo state interpolated at the driver's capture time of that frame, on the Pi). Only when a server does not send it, the state at receive time − `cam_lag_s` is used; recordings use it too.
+- `cam_lag_s`: the joint values of a photo are taken from the camera server's `pos_at_frame` (the servo state interpolated at the frame's capture time, [real-arm.md](real-arm.md#camera-server)). Only when a server does not send it, the state at receive time − `cam_lag_s` is used; recordings use it too.
 
 ## Solving it (`pam-arm calib`)
 

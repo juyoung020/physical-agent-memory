@@ -7,7 +7,7 @@
 //!   arm/calib/so101_dyn.json: 지연 · 데드밴드 · 마찰)에 STS3215 의 정수 틱 목표 · 토크 상한(집게 쥘 때 70 %) · 토크 끔을 건 것.
 //!   읽기 = 물리 관절각을 정수 틱으로, 부하 = 구동기 힘 ÷ 힘 한계 × 1000.
 //! - 카메라: 초당 15 장, 그 순간 물리의 팔 · 물체 자세로 640 × 480 컬러 · 정답 깊이를 그려 D435 처럼 망가뜨린 깊이(`depth::d435_sim`)와 함께
-//!   USB 2 전송만큼(rscam::USB_LAG_S) 늦게 [`crate::rscam::Frames`](실물 카메라 서버와 같은 코드)로 낸다.
+//!   실물 카메라가 찍고서 내놓기까지 걸리는 만큼(rscam::CAM_LAG_S) 늦게 [`crate::rscam::Frames`](실물 카메라 서버와 같은 코드)로 낸다.
 //! - 관절 영점 보정(`--calib`, 기본 arm/calib/so101.json)은 클라이언트와 같은 값을 쓴다: 틱 = 물리 참각 − 영점.
 //! - 처음 자세 = 실물 쉬는 자세(`real::REST` 틱), 토크 꺼진 채로 시작한다(실물 서보 서버처럼).
 use crate::{motion, phys, rscam, sim, source};
@@ -121,7 +121,7 @@ fn physics(ps: Arc<Mutex<phys::PhysScene<'static>>>, io: Arc<Mutex<Io>>, arm: Ar
     }
 }
 
-/// 카메라: 초당 15 장, 찍은 순간의 물리 자세로 그린다. 그린 장은 따로 스레드가 USB 전송만큼 늦게 낸다(찍기 주기는 그대로)
+/// 카메라: 초당 15 장, 찍은 순간의 물리 자세로 그린다. 그린 장은 따로 스레드가 실물 카메라 지연(CAM_LAG_S)만큼 늦게 낸다(찍기 주기는 그대로)
 fn camera(ps: Arc<Mutex<phys::PhysScene<'static>>>, robot: kin::Robot, robot_xml: PathBuf, scene: PathBuf, frames: Arc<rscam::Frames>, arm: Arc<motion::Arm<TwinBus>>) -> Result<(), String> {
     let sc = sim::load_scene(&scene)?;
     let mut rd = sim::Renderer::new(&robot_xml, rscam::W, rscam::H)?;
@@ -135,11 +135,11 @@ fn camera(ps: Arc<Mutex<phys::PhysScene<'static>>>, robot: kin::Robot, robot_xml
                 // 30 s 마다 기록: 낸 장 수, 찍은 시각 → 내놓은 시각 가장 긴 것
                 let (mut n, mut late_max, mut t_rep) = (0u64, 0.0f64, source::now());
                 for (t, rgb, depth) in rx {
-                    let wait = t + rscam::USB_LAG_S - source::now();
+                    let wait = t + rscam::CAM_LAG_S - source::now();
                     if wait > 0.0 {
                         std::thread::sleep(Duration::from_secs_f64(wait));
                     }
-                    if frames.publish(t, &rgb, depth).is_err() {
+                    if frames.publish(Some(t), &rgb, depth).is_err() {
                         return;
                     }
                     n += 1;
