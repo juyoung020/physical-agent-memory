@@ -1,6 +1,25 @@
 # Object identity and names
 
-How the memory keeps one entry per real object and picks its name. Code: `pipeline/src/maps.rs` (merge, prune), `pipeline/src/embed.rs` (names), `pipeline/src/main.rs` (`SHOW_OBS`).
+How the memory keeps one entry per real object and picks its name. Code: `pipeline/src/maps.rs` (merge, prune), `pipeline/src/embed.rs` (names), `pipeline/src/seg.rs` (`drop_self`), `pipeline/src/main.rs` (`SHOW_OBS`).
+
+## The robot's own pixels
+
+The two gripper jaws fill about a third of every wrist D435 photo, and ObjectSAM segments them like any object, often with its highest scores (0.7–0.9). Such a mask covers a jaw and runs on into whatever lies beside it in the photo. `pam-arm` clears the jaw depth, so only the spill kept depth: the multi-tap, cables, box and calculator beside the jaw became one object that followed the arm (the live "radiator", 29 × 34 × 10 cm), and crops of the jaw itself were named "stapler".
+
+`pam-arm` sends the rendered gripper pixels with each frame (the self mask, [docs/sim.md](sim.md)). Before a frame's masks reach the memory, `ondevice` splits the self mask into its connected parts (the two jaws) and drops a mask when its overlap with one part is at least half of the smaller of the two (`SELF_OVL` 0.5): a mask that covers a jaw and spills sideways, and a mask on a piece of a jaw, are the robot; an object mask that runs a few pixels onto a jaw edge stays. Jaw pixels inside an object's photo are painted grey (114) before the photo vector is computed. The `스트림 끝` log line counts the dropped masks.
+
+Replays of the real desk recordings (`pam-arm --replay data/calib/rec_<t> --depth cam | ondevice … --embed none --complete none`, the same cached ObjectSAM masks both times), objects as extent in cm (observations):
+
+| recording | frames | masks dropped | before | after |
+|---|---|---|---|---|
+| rec_1797676668 | 25 | 29 | 17 × 7 × 5 (19) | 6 × 4 × 3 (7), 5 × 4 × 6 (6) |
+| rec_1797681090 | 29 | 26 | 16 × 19 × 11 (12), 6 × 3 × 4 (5) | 6 × 3 × 4 (5), 3 × 10 × 4 (5) |
+| rec_1797694824 | 30 | 30 | 13 × 10 × 7 (12) | none |
+| rec_1797748402 | 50 | 82 of 158 | 16 × 20 × 12 (35), 11 × 18 × 10 (11), 7 × 6 × 7 (7), 3 × 3 × 3 (10) | 15 × 17 × 13 (9, the black box), 7 × 3 × 7 (5), 3 × 3 × 3 (10) |
+
+On rec_1797748402 the 158 masks fall in two groups by the larger of (share of the mask on the gripper, share of a jaw the mask covers): 0–0.2 holds 63 masks (objects), 0.7–1.0 holds 76 (jaws and jaw spill), 0.2–0.7 holds 19.
+
+`data/real/arm_wide1` (2026-12-19) was taken with another camera mount: the jaws rendered from today's calibration do not line up with that video, so it cannot be replayed with the self mask.
 
 ## Fragments
 

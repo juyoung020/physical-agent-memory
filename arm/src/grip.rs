@@ -28,6 +28,21 @@ impl Grip {
         (self.0.mask(robot, grip_q, intr), self.0.scale)
     }
 
+    /// 집게 화소 비트(w × h 화소, 스트림 자기 화소 형식 slam::stream::SELF_MASK): 받는 쪽이 집게에 그려진 분할 마스크를 물체로 넣지 않게
+    pub fn bits(&self, robot: &kin::Robot, q: &[f64; 6], intr: &kin::Intr) -> Vec<u8> {
+        let m = self.0.mask(robot, q[5], intr);
+        let (w, h, s) = (intr.w, intr.h, self.0.scale);
+        let mw = w / s;
+        let mut b = vec![0u8; slam::stream::self_mask_bytes(w, h)];
+        for i in 0..w * h {
+            let (x, y) = (i % w / s, i / w / s);
+            if m.get(y * mw + x).is_some_and(|&v| v != 0) {
+                b[i / 8] |= 1 << (i % 8);
+            }
+        }
+        b
+    }
+
     /// 깊이(mm, w × h)에서 집게 화소를 0 으로. 지운 화소 수
     pub fn clear(&self, robot: &kin::Robot, q: &[f64; 6], intr: &kin::Intr, depth: &mut [u16]) -> usize {
         let m = self.0.mask(robot, q[5], intr);

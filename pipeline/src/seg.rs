@@ -394,6 +394,61 @@ pub fn indoor(cls: usize) -> bool {
     !OUTDOOR.contains(&det_name(cls))
 }
 
+/// 검출이 로봇 부분(자기 화소 덩어리 하나: 손목 카메라의 두 턱)과 겹친 몫이 이 이상이면 그 검출은 로봇이다.
+/// 겹친 몫 = 겹친 화소 / (마스크 · 덩어리 중 작은 쪽 화소): 턱 하나를 덮고 옆으로 번진 마스크(1 에 가까움)와 턱 일부만 잡은 마스크(1)는 로봇,
+/// 턱 가장자리에 조금 걸친 물체 마스크(작음)는 물체
+pub const SELF_OVL: f32 = 0.5;
+
+/// 로봇 자기 화소(slam::stream::SELF_MASK 비트, w × h 영상)에 그려진 검출을 뺀다: 분할 모델은 손목 카메라에 늘 보이는 턱을 물체로 잡고
+/// 그 마스크는 턱 옆에 보이는 것(책상 위 여러 물체)까지 번진다. 턱 화소는 깊이가 지워져 있어 번진 화소만 남아 여러 물체를 한 물체로 묶었다.
+/// 반환: 뺀 검출 수
+pub fn drop_self(dets: &mut Vec<Det>, bits: &[u8], w: usize, h: usize) -> usize {
+    if bits.is_empty() || dets.is_empty() {
+        return 0;
+    }
+    // 자기 화소 덩어리(4 이웃): 화소 → 덩어리 번호, 덩어리마다 화소 수
+    let mut comp = vec![u32::MAX; w * h];
+    let mut size: Vec<usize> = vec![];
+    let mut stack = vec![];
+    for s in 0..w * h {
+        if comp[s] != u32::MAX || !slam::stream::self_px(bits, s) {
+            continue;
+        }
+        let id = size.len() as u32;
+        let mut n = 0;
+        comp[s] = id;
+        stack.push(s);
+        while let Some(o) = stack.pop() {
+            n += 1;
+            let (x, y) = (o % w, o / w);
+            for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+                if nx < w && ny < h && comp[ny * w + nx] == u32::MAX && slam::stream::self_px(bits, ny * w + nx) {
+                    comp[ny * w + nx] = id;
+                    stack.push(ny * w + nx);
+                }
+            }
+        }
+        size.push(n);
+    }
+    let before = dets.len();
+    let mut hit = vec![0usize; size.len()];
+    dets.retain(|d| {
+        let [x1, y1, x2, _] = d.box_.map(|v| v.max(0) as usize);
+        let bw = x2.saturating_sub(x1).max(1);
+        hit.iter_mut().for_each(|c| *c = 0);
+        let mut n = 0;
+        for (j, _) in d.mask.iter().enumerate().filter(|(_, b)| **b) {
+            n += 1;
+            let c = comp[(y1 + j / bw) * w + x1 + j % bw];
+            if c != u32::MAX {
+                hit[c as usize] += 1;
+            }
+        }
+        !hit.iter().zip(&size).any(|(&i, &p)| i as f32 >= SELF_OVL * n.min(p).max(1) as f32)
+    });
+    before - dets.len()
+}
+
 fn seg_post_any(raw: &SegRaw, geom: LbGeom, w: usize, h: usize, conf: f32) -> Vec<Det> {
     if let Some(hd) = &raw.heads {
         thread_local!(static DET: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) });
@@ -707,6 +762,35 @@ mod tests {
     fn rnd(s: &mut u64) -> f32 {
         *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         ((*s >> 40) as f32) / (1u64 << 24) as f32
+    }
+
+    /// 상자(x1, y1, x2, y2) 를 꽉 채운 마스크 검출
+    fn rect(x1: i32, y1: i32, x2: i32, y2: i32) -> Det {
+        Det { cls: 0, score: 0.9, box_: [x1, y1, x2, y2], mask: vec![true; ((x2 - x1) * (y2 - y1)) as usize] }
+    }
+
+    #[test]
+    fn detections_drawn_on_the_gripper_are_dropped() {
+        // 20 × 10 영상, 턱 둘: 왼쪽 x 0–3, 오른쪽 x 14–19(아래 5 줄)
+        let (w, h) = (20usize, 10usize);
+        let mut bits = vec![0u8; slam::stream::self_mask_bytes(w, h)];
+        for y in 5..h {
+            for x in (0..4).chain(14..20) {
+                let i = y * w + x;
+                bits[i / 8] |= 1 << (i % 8);
+            }
+        }
+        let mut d = vec![
+            rect(12, 0, 20, 10), // 오른쪽 턱 전부 + 위로 번짐(턱 30 칸 모두 덮음): 로봇
+            rect(1, 6, 3, 8),    // 왼쪽 턱 안의 작은 조각: 로봇
+            rect(5, 2, 10, 6),   // 턱에 안 닿은 물체
+            rect(8, 0, 15, 10),  // 오른쪽 턱 가장자리 한 줄에만 걸친 물체(70 화소 중 5): 물체
+        ];
+        assert_eq!(drop_self(&mut d, &bits, w, h), 2);
+        assert_eq!(d.iter().map(|d| d.box_[0]).collect::<Vec<_>>(), vec![5, 8]);
+        // 자기 화소가 없는 입력(실물 팔이 아닌 스트림)은 그대로
+        let mut e = vec![rect(0, 0, 20, 10)];
+        assert_eq!(drop_self(&mut e, &[], w, h), 0);
     }
 
     #[test]

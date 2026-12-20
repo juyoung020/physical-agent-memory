@@ -593,6 +593,7 @@ struct Frame {
     t_in: Option<Instant>,    // 스트림: 루프가 받은 때
     t_ready: Option<Instant>, // 스트림: 분할 단계를 마친 때
     grasp: Option<slam::stream::Grasp>, // 스트림(팔 입력): 집게가 쥔 물체(물체 틀 → 카메라)
+    own: Vec<u8>, // 스트림(팔 입력): 로봇 자기 화소 비트(slam::stream::SELF_MASK, 비면 없음)
 }
 
 /// 스트림 분할 단계별 걸린 시간 합(초)과 분할 횟수, 분할한 구간의 벽시계 길이(초).
@@ -606,6 +607,8 @@ struct SegStages {
     npu: f64,
     n: u32,
     wall: f64,
+    /// 로봇(집게)으로 뺀 검출 수
+    own: usize,
 }
 
 /// 스트림 장면 하나가 분할 단계(전처리 → 추론 → 후처리)를 지나며 들고 다니는 것. 분할을 안 하는 장면(위치 놓침·생략)도 순서를 지키려 같은 길로 지나간다.
@@ -630,7 +633,9 @@ fn seg_stage_post(mut j: SegJob, conf: f32, s: &mut SegStages) -> (Frame, (seg::
     let held_live = j.sf.held_live();
     let dets = j.do_seg.then(|| {
         let c = Instant::now();
-        let d = j.dets.take().unwrap_or_else(|| seg::seg_post(&j.bufs.1, j.bufs.0.geom, w, h, conf));
+        let mut d = j.dets.take().unwrap_or_else(|| seg::seg_post(&j.bufs.1, j.bufs.0.geom, w, h, conf));
+        // 집게(로봇 자기 화소)에 그려진 검출은 물체가 아님
+        s.own += seg::drop_self(&mut d, &j.sf.self_mask, w, h);
         out::slow(c);
         j.t[2] = c.elapsed().as_secs_f64();
         (s.pre, s.infer, s.post, s.sub, s.npu, s.n) = (s.pre + j.t[0], s.infer + j.t[1], s.post + j.t[2], s.sub + j.t_sub, s.npu + j.t_npu, s.n + 1);
@@ -638,7 +643,7 @@ fn seg_stage_post(mut j: SegJob, conf: f32, s: &mut SegStages) -> (Frame, (seg::
     });
     let mut sf = j.sf;
     let f = Frame { t: sf.t, p: sf.p, r: sf.r, rgb: std::mem::take(&mut sf.rgb), w, h, depth: j.depth, dets, load: j.load, seg: j.t_front + j.t[1] + j.t[2], lost, held, held_live, gravity, no_map, anchor: sf.anchor, graph: j.graph,
-        t_in: Some(j.t_in), t_ready: Some(Instant::now()), grasp: sf.grasp };
+        t_in: Some(j.t_in), t_ready: Some(Instant::now()), grasp: sf.grasp, own: std::mem::take(&mut sf.self_mask) };
     (f, j.bufs)
 }
 
@@ -978,10 +983,10 @@ impl Driver {
         }
         if !self.graph.is_empty() {
             let graph = std::mem::take(&mut self.graph);
-            body(Some(Frame { t: 0.0, p: [0.0; 3], r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], rgb: vec![], w: 0, h: 0, depth: Depth::default(), dets: None, load: 0.0, seg: 0.0, lost: true, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph, t_in: None, t_ready: None, grasp: None }));
+            body(Some(Frame { t: 0.0, p: [0.0; 3], r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], rgb: vec![], w: 0, h: 0, depth: Depth::default(), dets: None, load: 0.0, seg: 0.0, lost: true, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph, t_in: None, t_ready: None, grasp: None, own: vec![] }));
         }
         let (n, n_corr, n_seg) = (self.n, self.n_corr, self.n_seg);
-        common::info!("스트림 끝: 장면 {n} 개 받음, 지도 보정 바뀜 {n_corr} 번, 분할 {n_seg} 번");
+        common::info!("스트림 끝: 장면 {n} 개 받음, 지도 보정 바뀜 {n_corr} 번, 분할 {n_seg} 번, 집게로 뺀 검출 {}", self.stats.own);
         let st = &mut self.stats;
         st.wall = self.c_seg0.map_or(0.0, |c| c.elapsed().as_secs_f64());
         if st.n > 0 {
@@ -1246,14 +1251,14 @@ impl Driver {
             let c1 = Instant::now();
             let dets = Some(self.seg.run(&rgb, w, h, a.conf));
             let c2 = Instant::now();
-            body(Some(Frame { t, p, r, rgb, w, h, depth: Depth::M(kin), dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, grasp: None }));
+            body(Some(Frame { t, p, r, rgb, w, h, depth: Depth::M(kin), dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, grasp: None, own: vec![] }));
         }
     }
 }
 
 thread_local! {
     /// 끝난 실행의 입력 통계(버린 장면, 분할 수, 분할 단계 시간): 끝 요약용
-    static DRV_STATS: std::cell::Cell<(u32, u32, SegStages)> = std::cell::Cell::new((0, 0, SegStages { pre: 0.0, infer: 0.0, post: 0.0, sub: 0.0, npu: 0.0, n: 0, wall: 0.0 }));
+    static DRV_STATS: std::cell::Cell<(u32, u32, SegStages)> = std::cell::Cell::new((0, 0, SegStages { pre: 0.0, infer: 0.0, post: 0.0, sub: 0.0, npu: 0.0, n: 0, wall: 0.0, own: 0 }));
 }
 
 
@@ -1447,7 +1452,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     *HELD_VIEW.lock().unwrap() = None;
     // 장면 하나를 지도 · 물체 기억에(None = 장면 없이 뒤처리만: 뷰 판 밀어 넣기)
     let mut body = |f: Option<Frame>| {
-            let Some(Frame { t, mut p, mut r, rgb, w, h, depth, dets, load, seg: seg_s, lost, held, held_live, gravity, no_map, anchor, graph, t_in, t_ready, grasp }) = f else {
+            let Some(Frame { t, mut p, mut r, rgb, w, h, depth, dets, load, seg: seg_s, lost, held, held_live, gravity, no_map, anchor, graph, t_in, t_ready, grasp, own }) = f else {
                 view.tick();
                 return;
             };
@@ -1770,7 +1775,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             let map_ok = leveled && !no_map && !looking_up && !tilt_wait;
             hold_frame(&mut carry, grasp.as_ref(), &r, &pwc, floor_z, &mut mem, pw.as_mut(), &mut *depth, seq.k, w);
             let had_dets = dets.is_some();
-            let (c3, c4, cover) = map_frame(a, seq.k, t, &r, &pwc, floor_z, &depth, &rgb, w, h, &dets, map_ok, &mut grid, &mut mem, &mut traj, &mut map_traj);
+            let (c3, c4, cover) = map_frame(a, seq.k, t, &r, &pwc, floor_z, &depth, &rgb, &own, w, h, &dets, map_ok, &mut grid, &mut mem, &mut traj, &mut map_traj);
             let person = hold_intruders(&mut intr_last, t, had_dets, cover);
             clock.part[P::Vo as usize] += (c2 - c_vo).as_secs_f64();
             clock.part[P::Map as usize] += (c3 - c2).as_secs_f64();
@@ -2456,7 +2461,7 @@ fn rebuild_maps(a: &Args, k: [f64; 4], snap: &Snap, next_id: u32, moved: (f64, f
         }
         let (kd, kr, kdets) = dec.pop_front().unwrap();
         t_dec += cd.elapsed().as_secs_f64();
-        let (c3, c4, _) = map_frame(a, k, kf.t, r, pwc, pwc[2] - kf.h_cam, &kd, &kr, kf.w, kf.h, &kdets, true, &mut grid, &mut mem, &mut traj, &mut map_traj);
+        let (c3, c4, _) = map_frame(a, k, kf.t, r, pwc, pwc[2] - kf.h_cam, &kd, &kr, &[], kf.w, kf.h, &kdets, true, &mut grid, &mut mem, &mut traj, &mut map_traj);
         t_map += (c3 - cd).as_secs_f64();
         t_obj += (c4 - c3).as_secs_f64();
         if (i + 1) % 15 == 0 {
@@ -2487,7 +2492,7 @@ fn install(a: &Args, k: [f64; 4], rb: Rebuilt, kfs: &kfstore::KfStore, fix: &M3,
         pw.repose(&snapshot(kfs, fix, z0)); // 지금 보관 장면 위치로 청크 자세만(다시 쌓기 시작 때 한 번 고쳤고 그 뒤 움직임까지)
     }
     for ((kf, r, pwc), (d, rgb, dets)) in newer.iter().zip(unpack_all(&newer)) {
-        map_frame(a, k, kf.t, r, pwc, pwc[2] - kf.h_cam, &d, &rgb, kf.w, kf.h, &dets, true, grid, mem, traj, map_traj);
+        map_frame(a, k, kf.t, r, pwc, pwc[2] - kf.h_cam, &d, &rgb, &[], kf.w, kf.h, &dets, true, grid, mem, traj, map_traj);
     }
     common::info!("다시 쌓기: 노드 최대 {:.1} cm·{:.1}° 움직임 → 장면 {} 개(그중 {} 번부터 다시) {:.2} 초(작업 스레드), 그동안 들어온 장면 {} 개 이어 넣음(작업 스레드 + 본 스레드), 물체 {} 개(id 이어받음 {kept})",
               rb.moved.0 * 100.0, rb.moved.1, rb.n, rb.start, rb.secs, format!("{n_extra} + {}", newer.len()), mem.objs.len());
@@ -3109,7 +3114,7 @@ fn fresh_outputs(run_id: &mut u64, vox: f64, pw: Option<&PtsWorker>) -> serde_js
 /// 한 장면을 지도(점유 격자)·물체·지나온 길에 넣는다. 실시간 장면과 루프 클로저 뒤 다시 쌓기가 같이 쓴다.
 /// r, pwc: 카메라 → 지도(바닥 높이 맞춘 뒤), floor_z: 이 장면의 바닥 높이. 돌려줌: (지도 끝, 물체 끝) 시각
 #[allow(clippy::too_many_arguments)]
-fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, depth: &Depth, rgb: &[u8], w: usize, h: usize, dets: &Option<Vec<seg::Det>>,
+fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, depth: &Depth, rgb: &[u8], own: &[u8], w: usize, h: usize, dets: &Option<Vec<seg::Det>>,
              map_ok: bool, grid: &mut Grid, mem: &mut Memory,
              traj: &mut Vec<(f64, [f64; 3])>, map_traj: &mut Vec<(f64, V3, M3)>) -> (Instant, Instant, Option<Vec<bool>>) {
     let (r, pwc) = (*r_, *pwc_);
@@ -3256,6 +3261,15 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
             for yy in 0..bh {
                 let o = ((y1 + yy) * w + x1) * 3;
                 crgb.extend_from_slice(&rgb[o..o + bw * 3]);
+                // 로봇(집게) 화소는 물체 사진에서 회색으로(사진 벡터 · 이름이 늘 보이는 턱을 보지 않게)
+                if !own.is_empty() {
+                    let row = crgb.len() - bw * 3;
+                    for xx in 0..bw {
+                        if slam::stream::self_px(own, (y1 + yy) * w + x1 + xx) {
+                            crgb[row + xx * 3..row + xx * 3 + 3].copy_from_slice(&[114, 114, 114]);
+                        }
+                    }
+                }
                 depth.extend_mm_trunc((y1 + yy) * w + x1, bw, &mut cdep);
             }
             common::prof::copy(common::prof::C::Crop, bw * bh * (3 + 2 + 1));
@@ -4019,7 +4033,7 @@ fn unpack_all(snap: &[(std::sync::Arc<kfstore::Kf>, M3, V3)]) -> Vec<(Depth, Vec
 fn catch_up(a: &Args, k: [f64; 4], rb: &mut Rebuilt, newer: Snap) {
     let c0 = Instant::now();
     for ((kf, r, pwc), (d, rgb, dets)) in newer.iter().zip(unpack_all(&newer)) {
-        map_frame(a, k, kf.t, r, pwc, pwc[2] - kf.h_cam, &d, &rgb, kf.w, kf.h, &dets, true, &mut rb.grid, &mut rb.mem, &mut rb.traj, &mut rb.map_traj);
+        map_frame(a, k, kf.t, r, pwc, pwc[2] - kf.h_cam, &d, &rgb, &[], kf.w, kf.h, &dets, true, &mut rb.grid, &mut rb.mem, &mut rb.traj, &mut rb.map_traj);
         rb.last_seq = kf.seq;
     }
     rb.secs += c0.elapsed().as_secs_f64();
