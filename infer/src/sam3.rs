@@ -34,6 +34,12 @@ impl Default for Opts {
         Opts { max_prompts: 4, max_objs: 6, tracker: 0, max_tracks: 16, mem_frames: 7, img: 1008, f16_accum: 0, work_mb: 0 }
     }
 }
+impl Opts {
+    /// 글 없이 모두 분할(`Sam3::everything`)용: 마스크 디코더를 점 batch 개씩 묶어 돌림. 작업 판은 묶음 점 하나당 약 26 MB
+    pub fn everything(batch: usize) -> Opts {
+        Opts { max_objs: batch as c_int, work_mb: 300 + 26 * batch, ..Opts::default() }
+    }
+}
 #[repr(C)]
 struct RawInstance {
     prompt: c_int,

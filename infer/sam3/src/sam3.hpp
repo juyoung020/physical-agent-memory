@@ -137,7 +137,9 @@ class Sam3 {
   int max_out_ = 256;  // 한 장 최대 마스크 수(lr_ 크기)
   Timing tm_;
   int* noobj_d_ = nullptr;
-  __half *ptok_ = nullptr, *amg_emb_ = nullptr;  // 점 토큰 [max_objs,8,256] · SAM1 과제 사진 임베딩 [max_objs,5184,256]
+  __half *grid_tok_ = nullptr, *amg_emb_ = nullptr;  // 격자 점 디코더 토큰 [kAmgPts,8,256] · SAM1 과제 사진 임베딩 [5184,256]
+  int grid_side_ = 0;                                // grid_tok_ 를 만든 격자 한 변
+  static constexpr int kAmgSide = 64, kAmgPts = kAmgSide * kAmgSide;
   float* amg_ = nullptr;                         // 자동 마스크 후보 로짓 [kAmgCap, 288·288]
   int* amg_st_ = nullptr;                        // 후보 판정 [max_objs·4, 6]
   static constexpr int kAmgCap = 512;

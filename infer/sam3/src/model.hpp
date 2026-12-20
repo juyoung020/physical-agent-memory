@@ -79,11 +79,12 @@ class Net {
   void mem_attention(int B, int Nk, int F, const __half* mem, const __half* mpos, __half* out);
   // SAM 마스크 디코더: emb [B,5184,256] (null = trk2 를 B 번), dense [B,5184,256] (null = no_mask)
   // tokens [B,8,256] (null = 점 없음 토큰 tok_ 를 B 번): 점 프롬프트는 point_tokens 로 만든다
-  DecOut sam_decode(int B, const __half* emb, const __half* dense, const __half* tokens = nullptr);
+  // emb_one: emb 가 사진 하나(B 개 모두 같음, dense 없음) → 첫 층의 사진 쪽 투영을 한 번만
+  DecOut sam_decode(int B, const __half* emb, const __half* dense, const __half* tokens = nullptr, bool emb_one = false);
   // 점 프롬프트(양성 점 하나씩, 1008 판 화소 좌표 xy[B][2]) → 디코더 토큰 [B,8,256] f16 (장치 out)
   void point_tokens(int B, const float* xy, __half* out);
-  // 점 · 상자 과제(SAM1 과제)의 사진 임베딩: trk2 + no_memory_embedding 을 B 번 → out [B,5184,256]
-  void sam1_embed(int B, __half* out);
+  // 점 · 상자 과제(SAM1 과제)의 사진 임베딩: trk2 + no_memory_embedding → out [5184,256]
+  void sam1_embed(__half* out);
   // 마스크 입력 → dense 임베딩: m1008 [B,1008,1008] f32 (0..1)
   void mask_prompt(int B, const float* m1008, __half* dense);
   // 메모리 인코더: m1152 [B,1152,1152] f32(이미 ×20−10), noobj[b](장치 int, 1 = 안 보임) → mem [B,5184,64]
@@ -119,7 +120,9 @@ class Net {
   void neck(const std::string& p, const __half* x, __half* l0, __half* l1, __half* l2);
   void mlp3(const std::string& p, const __half* x, int64_t lda, int64_t za, int M, int batch, int out_dim, void* y, bool y_f32,
             int64_t ldy, int64_t zy, bool relu_last = false);
-  void tattn(const std::string& p, const __half* q, int Nq, const __half* k, const __half* v, int Nk, int B, float* res, bool add_res);
+  // shared_q / shared_kv: 질의 / 키 · 값 입력이 B 개 모두 같으면 한 번만 투영하고 배치 간격 0 으로 읽음(결과 같음)
+  void tattn(const std::string& p, const __half* q, int Nq, const __half* k, const __half* v, int Nk, int B, float* res, bool add_res,
+             bool shared_q = false, bool shared_kv = false);
 
   NetOpts o_;
   int IMG_ = 1008, G_ = 72, N_ = 5184, S1_ = 144, S0_ = 288;  // 입력 · 격자 · 토큰 · 목 크기

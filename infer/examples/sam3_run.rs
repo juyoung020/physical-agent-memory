@@ -26,8 +26,9 @@ fn main() {
     // 점수 문턱(기준 Sam3Processor 의 confidence_threshold, 기본 0.5)
     let thr: f32 = std::env::var("SAM3_THR").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
     let mb = std::env::var("PAM_GPU_MEM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(3072);
-    // 점 격자는 마스크 디코더를 점 16 개씩 묶어 돌림
-    let opts = Opts { max_objs: if every { 16 } else { Opts::default().max_objs }, ..Opts::default() };
+    // 점 격자는 마스크 디코더를 점 SAM3_BATCH 개(기본 32)씩 묶어 돌림
+    let batch: usize = std::env::var("SAM3_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+    let opts = if every { Opts::everything(batch) } else { Opts::default() };
     let mut m = Sam3::open(&a[1], &opts, mb).unwrap_or_else(|e| panic!("{e}"));
     let mut files: Vec<_> = std::fs::read_dir(&a[3]).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "jpg" || x == "png")).collect();
     files.sort();

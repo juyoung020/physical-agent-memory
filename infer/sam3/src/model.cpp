@@ -740,18 +740,21 @@ void Net::mem_attention(int B, int Nk, int F, const __half* mem, const __half* m
 }
 
 // 두 갈래 주의 하나: res(f32) (+)= o_proj(attn(q_proj(q), k_proj(k), v_proj(v)))
-void Net::tattn(const std::string& p, const __half* q, int Nq, const __half* k, const __half* v, int Nk, int B, float* res, bool add_res) {
+void Net::tattn(const std::string& p, const __half* q, int Nq, const __half* k, const __half* v, int Nk, int B, float* res, bool add_res,
+                bool shared_q, bool shared_kv) {
   const size_t mk = work_.mark();
   const int Di = int(st_->at(p + ".q_proj.weight").shape[0]), D = Di / 8;
-  __half* q16 = work_.get<__half>(size_t(B) * Nq * Di);
-  __half* k16 = work_.get<__half>(size_t(B) * Nk * Di);
-  __half* v16 = work_.get<__half>(size_t(B) * Nk * Di);
+  const int Bq = shared_q ? 1 : B, Bk = shared_kv ? 1 : B;
+  __half* q16 = work_.get<__half>(size_t(Bq) * Nq * Di);
+  __half* k16 = work_.get<__half>(size_t(Bk) * Nk * Di);
+  __half* v16 = work_.get<__half>(size_t(Bk) * Nk * Di);
   __half* ao = work_.get<__half>(size_t(B) * Nq * Di);
-  linear(s_, q, B * Nq, 256, h(p + ".q_proj.weight"), f(p + ".q_proj.bias"), Di, q16);
-  linear(s_, k, B * Nk, 256, h(p + ".k_proj.weight"), f(p + ".k_proj.bias"), Di, k16);
-  linear(s_, v, B * Nk, 256, h(p + ".v_proj.weight"), f(p + ".v_proj.bias"), Di, v16);
-  AttnP a = attn_tok(q16, Di, int64_t(Nq) * Di, k16, Di, int64_t(Nk) * Di, v16, Di, int64_t(Nk) * Di, ao, Di, int64_t(Nq) * Di, D, Nq, Nk,
-                     1.f / std::sqrt(float(D)));
+  linear(s_, q, Bq * Nq, 256, h(p + ".q_proj.weight"), f(p + ".q_proj.bias"), Di, q16);
+  linear(s_, k, Bk * Nk, 256, h(p + ".k_proj.weight"), f(p + ".k_proj.bias"), Di, k16);
+  linear(s_, v, Bk * Nk, 256, h(p + ".v_proj.weight"), f(p + ".v_proj.bias"), Di, v16);
+  // 같은 입력이면 배치 간격 0(모든 배치가 한 벌을 읽음)
+  const int64_t zq = shared_q ? 0 : int64_t(Nq) * Di, zk = shared_kv ? 0 : int64_t(Nk) * Di;
+  AttnP a = attn_tok(q16, Di, zq, k16, Di, zk, v16, Di, zk, ao, Di, int64_t(Nq) * Di, D, Nq, Nk, 1.f / std::sqrt(float(D)));
   attention(a, B, 8, D, s_);
   Gemm g{ao, Di, 0, h(p + ".o_proj.weight"), Di, 0, res, 256, 0};
   g.c_f32 = true;
@@ -781,12 +784,9 @@ void Net::point_tokens(int B, const float* xy, __half* out) {
   S3_CUDA(cudaStreamSynchronize(s_));  // t 는 이 함수 안에서만 삶
 }
 
-void Net::sam1_embed(int B, __half* out) {
-  add_f16(s_, trk2, no_mem_, out, int64_t(N_) * 256, 256);
-  if (B > 1) repeat_rows(s_, out, int64_t(N_) * 256 * 2, out + size_t(N_) * 256, B - 1);
-}
+void Net::sam1_embed(__half* out) { add_f16(s_, trk2, no_mem_, out, int64_t(N_) * 256, 256); }
 
-DecOut Net::sam_decode(int B, const __half* emb, const __half* dense, const __half* tokens) {
+DecOut Net::sam_decode(int B, const __half* emb, const __half* dense, const __half* tokens, bool emb_one) {
   S3_CHECK(B >= 1 && B <= o_.max_objs, "sam_decode: B=%d", B);
   const size_t mk = work_.mark();
   const int N = kTok, C = 256, R = B * N;
@@ -798,13 +798,22 @@ DecOut Net::sam_decode(int B, const __half* emb, const __half* dense, const __ha
   __half* q16 = work_.get<__half>(size_t(B) * 8 * C);
   __half* qp = work_.get<__half>(size_t(B) * 8 * C);
   __half* m16 = work_.get<__half>(size_t(B) * 8 * 2048);
-  if (!emb) {
-    repeat_rows(s_, trk2, int64_t(N) * C * 2, keys, B);
-    emb = keys;
+  // 사진 쪽이 B 개 모두 같으면(dense 없음): 첫 층 토큰→사진 주의의 키 · 값과 사진→토큰 주의의 질의를 한 벌만 투영(결과 같음)
+  const bool one = !dense && (!emb || emb_one);
+  if (one) {
+    to_f32(s_, emb ? emb : trk2, keys32, int64_t(N) * C, no_mask_, C);
+    to_f16(s_, keys32, keys, int64_t(N) * C);
+    add_f16(s_, keys, img_pe_, kp, int64_t(N) * C);
+    if (B > 1) repeat_rows(s_, keys32, int64_t(N) * C * 4, keys32 + size_t(N) * C, B - 1);  // 사진→토큰 주의가 배치마다 더함
+  } else {
+    if (!emb) {
+      repeat_rows(s_, trk2, int64_t(N) * C * 2, keys, B);
+      emb = keys;
+    }
+    to_f32(s_, emb, keys32, int64_t(R) * C, dense ? dense : no_mask_, dense ? 0 : C);
+    to_f16(s_, keys32, keys, int64_t(R) * C);
+    add_f16(s_, keys, img_pe_, kp, int64_t(R) * C, int64_t(N) * C);
   }
-  to_f32(s_, emb, keys32, int64_t(R) * C, dense ? dense : no_mask_, dense ? 0 : C);
-  to_f16(s_, keys32, keys, int64_t(R) * C);
-  add_f16(s_, keys, img_pe_, kp, int64_t(R) * C, int64_t(N) * C);
   // 질의 토큰: 점 프롬프트가 있으면 B 개 따로, 없으면 tok_ 를 B 번. 토큰은 질의 위치로도 더함
   const __half* tq = tokens ? tokens : tok_;
   const int64_t tper = tokens ? int64_t(B) * 8 * C : 8 * C;
@@ -824,14 +833,14 @@ DecOut Net::sam_decode(int B, const __half* emb, const __half* dense, const __ha
     layernorm(s_, q32, q16, f(L + "layer_norm1.weight"), f(L + "layer_norm1.bias"), B * 8, C, 1e-5f);
     add_f16(s_, q16, tq, qp, int64_t(B) * 8 * C, tper);
     to_f32(s_, q16, q32, int64_t(B) * 8 * C);
-    tattn(L + "cross_attn_token_to_image", qp, 8, kp, keys, N, B, q32, true);
+    tattn(L + "cross_attn_token_to_image", qp, 8, kp, keys, N, B, q32, true, false, one && l == 0);
     layernorm(s_, q32, q16, f(L + "layer_norm2.weight"), f(L + "layer_norm2.bias"), B * 8, C, 1e-5f);
     linear(s_, q16, B * 8, C, h(L + "mlp.proj_in.weight"), f(L + "mlp.proj_in.bias"), 2048, m16, ACT_RELU);
     to_f32(s_, q16, q32, int64_t(B) * 8 * C);
     linear_res(s_, m16, B * 8, 2048, h(L + "mlp.proj_out.weight"), f(L + "mlp.proj_out.bias"), C, q32);
     layernorm(s_, q32, q16, f(L + "layer_norm3.weight"), f(L + "layer_norm3.bias"), B * 8, C, 1e-5f);
     add_f16(s_, q16, tq, qp, int64_t(B) * 8 * C, tper);
-    tattn(L + "cross_attn_image_to_token", kp, N, qp, q16, 8, B, keys32, true);
+    tattn(L + "cross_attn_image_to_token", kp, N, qp, q16, 8, B, keys32, true, one && l == 0, false);
     layernorm(s_, keys32, keys, f(L + "layer_norm4.weight"), f(L + "layer_norm4.bias"), R, C, 1e-5f);
     to_f32(s_, keys, keys32, int64_t(R) * C);
     add_f16(s_, keys, img_pe_, kp, int64_t(R) * C, int64_t(N) * C);
