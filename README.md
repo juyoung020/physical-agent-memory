@@ -49,6 +49,9 @@ target/release/pam-arm plan pick arm/scenes/desk.txt 4 --shots data/shots
 # write the joint motion yourself and run it in physics (docs/agent-cli.md, Joint-level drive)
 target/release/pam-arm drive arm/scenes/pick.txt --run prog.json --view 8592
 
+# real arm servo server: joint states 7755, motions 7757 (docs/real-arm.md)
+target/release/pam-arm servo COM12
+
 # real arm, read-only: joint states (7755) and wrist frames (7756) into the memory and viewer
 # (reads the wrist camera calibration arm/calib/so101.json; solve it with pam-arm calib, docs/calibration.md)
 target/release/pam-arm --live <arm>:7755 <arm>:7756 --depth cam \

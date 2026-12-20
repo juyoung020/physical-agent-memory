@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm servo <port>`: the real arm's servo server (joint states on 7755, motions on 7757 with collision stop and the same gripper executor as the sim), in Rust ([docs/real-arm.md](docs/real-arm.md)).
 - Scene line `cup`: an upright hollow cylinder open at the top (an upturned bottle cap, a cup) with a hollow physics shape.
 - `arm/scenes/real_cap.txt`: the real pick test desk with an upturned 34 mm bottle cap.
 - `--depth cam` in the sim (`--sim`, `scan`) gives the true depth made to look like a wrist D435's: minimum range, dropout on dark objects, stereo shadow bands and flying edge points.

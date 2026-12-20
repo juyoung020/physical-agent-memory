@@ -31,6 +31,7 @@ mod objbench;
 mod phys;
 mod quality;
 mod scan;
+mod servo;
 mod shapecheck;
 mod stereo;
 mod view;
@@ -252,6 +253,11 @@ fn main() {
         let robot = v.iter().position(|x| x == "--robot").and_then(|i| v.get(i + 1)).map(PathBuf::from).unwrap_or_else(|| home("~/skillarm/models/so101/so101_task_robot.xml"));
         let n = export::run(Path::new(sc), Path::new(out), &robot).unwrap_or_else(|e| fail(&e));
         eprintln!("내보냄: 장면 {n} 장 → {out}");
+        return;
+    }
+    // pam-arm servo <직렬 포트> [--log <파일>]: 실물 서보 서버(7755 상태 · 7757 동작, servo.rs)
+    if v.first().map(String::as_str) == Some("servo") {
+        servo::run(&v).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm view <장면> [--pick <id> [--pick-at mm]] [--depth <공급자>] [--port 8092] [--out <기억 폴더>]

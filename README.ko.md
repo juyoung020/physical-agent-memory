@@ -53,6 +53,9 @@ target/release/pam-arm plan pick arm/scenes/desk.txt 4 --shots data/shots
 # 관절 움직임을 직접 써서 물리로 돌리기(docs/agent-cli.md, Joint-level drive)
 target/release/pam-arm drive arm/scenes/pick.txt --run prog.json --view 8592
 
+# 실물 팔 서보 서버: 관절값 7755 · 동작 7757 (docs/real-arm.md)
+target/release/pam-arm servo COM12
+
 # 실물 팔, 읽기만: 관절값(7755) · 손목 사진(7756) → 기억 · 뷰어
 # (손목 카메라 보정 arm/calib/so101.json 을 읽음. 푸는 법: pam-arm calib, docs/calibration.md)
 target/release/pam-arm --live <팔>:7755 <팔>:7756 --depth cam \
