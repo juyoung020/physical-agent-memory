@@ -6,7 +6,7 @@ Three commands connect the real SO-101 and its wrist D435 to PAM, and one stands
 |---|---|
 | `pam-arm servo <port>` | servo server: joint states on 7755, motions on 7757 |
 | `pam-arm camera` | wrist camera server: colour and aligned depth on 7756 |
-| `pam-arm pick-real <x> <y> ...` | plans a pick in the sim and carries it out on the real arm through 7757 |
+| `pam-arm pick-real <x> <y> ...` | plans a pick in the sim and plays the 50 Hz command stream the physics verified on the real arm through 7757 |
 | `pam-arm twin <scene.txt>` | twin arm: the same three servers backed by the physics and the sim renderer, on 17755 · 17756 · 17757 |
 
 `pam-arm servo` is the one place in the repository that sends motions to the servos.
@@ -39,18 +39,23 @@ One JSON line per request line:
 
 ## 7757 motion
 
-Request line: `{"keys":[[t, [6 ticks]], ...], "torque_off_end": true|false}` with t in seconds from the start, increasing. Answer line when done: `{"ok":true,"pos":[...]}`, or `{"ok":false,"why":"...","pos":[...]}`.
+Two request forms, one JSON line each. Answer line when done: `{"ok":true,"pos":[...]}`, or `{"ok":false,"why":"...","pos":[...]}`.
+
+- **Keys** `{"keys":[[t, [6 ticks]], ...], "torque_off_end": true|false}` with t in seconds from the start, increasing.
+- **Stream** `{"stream":[[6 ticks], ...], "dt": 0.02, "torque_off_end": true|false}`: a command stream as `plan pick`'s physics ran it. The first row is where the arm stands (refused when more than 80 ticks away); command k is held from (k−1)·dt to k·dt after the start, sent as it is (no interpolation, the same zero-order hold the physics applies at 50 Hz). A stream whose last gripper command is more than 100 ticks below the gripper at the start is a closing stream for the gripper executor. `pam-arm pick-real` sends only streams.
+
+For both:
 
 - Before the first key every servo's speed limit is lifted, its goal set to where it is, and torque switched on.
-- Between keys the goal moves along a minimum-jerk curve, sent to all six servos at once (sync write) every 20 ms.
+- Keys: between keys the goal moves along a minimum-jerk curve, sent to all six servos at once (sync write) every 20 ms.
 - **Collision stop.** If any arm joint is more than 80 ticks (7°) behind its goal or loaded over 600 (of 1000) on three readings in a row, the goal is set to where the arm is and the rest of the keys are dropped (`ok: false`, the joint errors and loads in `why`). Torque stays on.
 - **Gripper executor**, the same sequence as `pam-arm drive`: a key that closes the gripper more than 100 ticks below where it actually is at the key's start is a closing key. In it, once the gripper has closed more than 20 ticks and has stayed within 7 ticks over 5 readings while its goal is more than 13 ticks further closed, the jaws are on something: the goal goes 23 ticks past that angle, and after 0.3 s the gripper's torque limit drops to 70 % and its goal follows 61 ticks inside the current angle (holding). A key that opens more than 37 ticks past the held angle releases (torque limit 100 %).
 - **Settling.** After the last key it waits until the arm joints stay within 3 ticks for 0.2 s (at most 1.5 s).
 - `torque_off_end: true` switches all torque off after settling, and the gripper's torque limit back to 100 %. Send it with a motion that ends at the rest pose: the arm rests on its own there and should not hold against the motors.
 
-Every key reached, contact, hold, release, collision stop and answer is appended to the log with its time.
+Every key reached, stream done, contact, hold, release, collision stop and answer is appended to the log with its time.
 
-The state and motion protocols, the key interpolation, the gripper executor, the collision stop, settling and torque off are one module, `arm/src/motion.rs`, behind a servo bus with five operations (read positions and loads, sync-write goals, enable at a pose, torque off, gripper torque limit). `pam-arm servo` gives it the serial bus; `pam-arm twin` gives it the physics. Both run literally the same code for every motion.
+The state and motion protocols, the key interpolation, the stream player, the gripper executor, the collision stop, settling and torque off are one module, `arm/src/motion.rs`, behind a servo bus with five operations (read positions and loads, sync-write goals, enable at a pose, torque off, gripper torque limit). `pam-arm servo` gives it the serial bus; `pam-arm twin` gives it the physics. Both run literally the same code for every motion.
 
 ## Ticks
 
@@ -74,18 +79,61 @@ cmake --build build --config Release --target realsense2
 # Real pick
 
 ```
-target/release/pam-arm pick-real <x mm> <y mm> [--shape cup|box] [--d mm] [--h mm] [--go] [--arm host:port]
+target/release/pam-arm pick-real <x mm> <y mm> [--shape box|cup|cyl] [--d mm] [--l mm] [--w mm] [--h mm] [--yaw deg] [--name word] [--go] [--arm host:port]
 ```
 
-The object's rough position (arm base frame) and size go in; `--shape cup` is an upright hollow cylinder of diameter `--d` (an upturned bottle cap), `box` a square box of side `--d`; `--h` is the height. Without `--go` it prints the plan and moves nothing. With `--go`:
+The object's rough position (arm base frame) and shape go in: `cup` = upright hollow cylinder of diameter `--d` and height `--h` (an upturned bottle cap), `box` = box `--l` × `--w` × `--h` (`--d` sets both sides), `cyl` = lying cylinder of length `--l`, cross-section `--w` × `--h`, axis at `--yaw`. `--name` is the physics material word (`phys::DENSITY`, `phys::SOFT`: `foam` is soft). Without `--go` it plans from the arm's current pose, prints the plan and moves nothing. With `--go`:
 
-1. `plan pick` on a scene holding that one object (physics candidates, sag-compensated commands).
-2. To the plan's `open` pose (gripper open, about 7 cm above). The object is measured again in the wrist photo: the pixels that are neither desk (bright, unsaturated) nor gripper (the jaw mask drawn from the arm meshes), projected onto the plane one third of the object's height above the desk. Depth is not used (the D435 gives false depth nearer than 17 cm). More than 3 mm off: plan again there (twice at most).
-3. Down to the grasp pose; measure again. More than 3 mm off: 15 mm up, over, down again (twice at most). More than 15 mm off or nothing found: stop without closing.
-4. Close; the gripper ticks tell held (more than 30 past the empty stop, 1354). Lift, photograph, put the object back where it was.
-5. Whatever happened: open, up, to the rest pose with torque off.
+1. **Plan from where the arm is.** The scene is the current joint ticks (`q` line) and the one object. `plan pick` runs (docs/agent-cli.md): straight-line rise, transfer to `pre`, open, then a **straight Cartesian descent along the approach axis** (IK every 5 mm, `descend` waypoints) to `grasp`, close, and a straight lift (IK every 10 mm, `raise`). The physics runs every candidate as the 50 Hz command stream `phys::stream` builds; only a plan whose chosen candidate passed is used. Its `physics.trajectory` is converted to ticks (`kin::ticks_from_model`, rounded) and sent to 7757 as streams, cut at the stream's holds: the arm executes exactly the commands the physics was driven with (to tick rounding, ≤ 0.044°).
+2. **Look.** At `look`, the descent waypoint where the object's box is furthest inside the wrist photo while both jaws are still 5 mm above its top (the wrist camera looks 36° forward from the gripper axis: right above the object at `pre` the object sits on the photo's top edge and only comes between the jaws on the way down), three photos, each put through the object finder (below); the median. More than 2 mm (or 5° of yaw) off: back up the descent to `open` (the stream in reverse), plan and verify again from there for the measured position, and down to the new `look`.
+3. **Pre-close check.** Down the rest of the line to `grasp`, three more photos. The planned object position is where the plan put the object between the jaws (fixed jaw pad 5 mm outside its edge); the finder's position is compared with it (logged along the close axis and sideways, with the object's pixel centre). Within 3 mm: close. 3–20 mm: back up the line, replan from the measured position (the look step then trusts this closer measurement and goes straight down). Over 20 mm or not found: stop. At most three replans in all.
+4. **Close.** The gripper ticks tell held (more than 30 past the empty stop, 1354). Lift along the line, photograph, then put the object back down along the same line in reverse and open (the close stream in reverse).
+5. **Return.** Whatever happened, every stream sent so far is played back in reverse to the starting pose (from the command nearest to where the arm stopped), then torque off. The way back passes the object exactly as the way in did, beside it on the straight line.
 
-Each run writes `data/real/<time>/` (`scene.txt`, `grasp_<n>.png`, `lifted.png`, `log.json` with every motion and measurement).
+All motion goes through `real::Arm`'s three calls (state, stream, photo): `real::Tcp` talks to the three servers at `--arm`, `pam-arm pick-check` plugs in a simulated arm. Each run writes `data/real/<time>/` (`scene.txt` of the last plan, `look_<k>.png` / `grasp_<k>.png` and their `_seen.png` overlays, `lifted.png`, `log.json` with every plan summary, stream, photo measurement and decision).
+
+## Object finder
+
+`arm/src/locate.rs`, also `pam-arm locate <photo.png> <x mm> <y mm> [shape] --ticks <6 ticks> [--depth <u16 file>] [--out overlay.png]` for a saved photo. Model-based, region-based fitting (the idea of PWP3D / RBOT region trackers) instead of a colour-blob centroid:
+
+- The object model (its shape and size) is placed on the desk at candidate poses (x, y and, unless round, yaw) within 30 mm of the expected position (25 mm at grasp height) and projected through the calibrated wrist camera at the photo's joint ticks. A pose scores the evidence inside its silhouette minus the evidence in a 4 mm band around it; coarse 2 mm / 5° grid, then 0.5 mm / 1°.
+- Evidence per 2 × 2 pixel cell: the gripper (jaw meshes drawn at the current gripper angle, `kin::SelfMask`) is unknown and not counted. The desk is the most common chromaticity in the photo (a shadow darkens but keeps the chromaticity, so shaded desk falls in the same bin) with its 80th-percentile brightness. A cell is object if its chromaticity is 0.06 away from the desk's (more for dark cells, whose chromaticity is noise) or it is darker than 0.18 × the desk; desk if bright with the desk's chromaticity; anything else (a shadow) counts for neither.
+- Depth is used only when a quarter of the photo has it (the camera beyond 17 cm; nearer the D435 gives no or false depth). The desk plane is refitted to the depth points; points more than 6 mm (+1 % of the range) above it are object, points at desk height are desk unless their colour says object (the inside of an upturned cap is at desk height).
+- Found when at least 60 % of the decided cells inside the silhouette are object, at most 30 % of the band cells are, at least 35 % of the silhouette is in the photo and not behind the jaws (candidate poses mostly out of the photo are not considered), and the best pose is not on the edge of the search range. Otherwise not found, with the reason.
+
+Because the whole 3D silhouette is fitted, an obliquely seen object's top and side do not bias the position, a jaw shadow or the jaw itself (wrong shape, masked) is not taken for the object, and an empty view is reported as not found rather than as the nearest dark blob.
+
+## Pick check in the sim
+
+```
+target/release/pam-arm pick-check <scene.txt> [--trials 20] [--seed 1]
+```
+
+Runs `real::pick` (the same code as `pick-real --go`) against an in-process simulated arm, `pickcheck::SimArm`, with the scene's object as the believed position. Trial 0 leaves the object there, trials 1…N move it by up to ±15 mm in x and y and ±15° in yaw, and two more put it 40 mm away (outside the search range: the pick must stop without touching it). The simulated arm:
+
+- streams: each tick command is turned back into model angles and applied for 20 ms in the physics (`phys::PhysScene::command`, the same call the plan's physics uses), with the servo server's collision stop (80 ticks, three times), gripper hold after a closing stream and settling;
+- photos: the wrist camera rendered at the physics pose with the objects where the physics has them (`sim::Renderer`), a camera calibration error drawn per trial (1 mm, 0.3° per axis, 1 σ), the shadow of one light (shadow map from a light camera 0.8 m away, 50–75° up, random azimuth, shaded pixels × 0.4), 3 × 3 blur and ±6 noise, and D435 depth (`depth::d435_sim`);
+- starts at the pose the real arm lifts to from rest (`START_DEG`), clear of an object moved towards the base.
+
+It prints the success count (held and lifted 40 mm), the reasons of the failures, how many far trials stopped safely, and the error of every photo measurement against the physics position at that moment (look and grasp height separately); `data/pickcheck/<scene>_<time>/` has every trial's photos, overlays and log.
+
+Results (2026-12-20, seed 1, 20 trials + 2 far trials per scene, 3 photos per measurement):
+
+| Scene | Picked | Failures | Far trials stopped safely | Error at look: median / p95 / max | Error before closing: median / p95 / max | Object pushed before closing |
+|---|---|---|---|---|---|---|
+| `real_cap.txt` (34 mm cap) | 16 / 20 | 2 replans found no candidate passing in physics at the measured spot; 2 closed empty | 2 / 2 | 1.4 / 2.7 / 2.7 mm (108 photos) | 1.4 / 2.2 / 2.4 mm (54) | 0 mm in every trial |
+| `real_foam.txt` (lying 40 mm foam) | 15 / 20 | 4 replans found no candidate passing in physics; 1 stopped after three replans (one look photo, the foam two-thirds outside it, put it 17 mm off) | 2 / 2 | 1.4 / 3.9 / 17.9 mm (114) | 1.4 / 2.8 / 2.8 mm (45) | 0.7 mm |
+
+No trial knocked the object on the way down, and every run (failed or not) went back to the start without a collision stop. The two empty closes on the cap had the cap within 1.3 mm of the plan and the plan passed in physics at ±2.5 mm, yet the 15°-tilted grasp the replan chose closed beside it: a residual difference between the plan's one-run physics and the stopped-and-photographed execution, not localisation. The physics-fail replans are spots where no candidate holds the object in physics (the planner's coverage), not measurement errors.
+
+## Real photos
+
+`pam-arm locate` on the saved real wrist photos:
+
+- **The failed run of 2026-12-20 (`data/real/1797750365`, `grasp_0`–`grasp_2`)**, taken at grasp height after the jaw had knocked the cap away; the old finder took the jaw's shadow for the cap (14–15 mm shifts, 3862–5789 px) and chased it. The new finder, with the logged joint ticks and the then-expected positions: not found in all three (fill 0.02, 0.03, 0.25 against 0.6; the jaw is masked and the shadow counts for neither side).
+- **`cap_look2.png`** (wrist camera about 20 cm away, cap fully in view, with its joint ticks and aligned depth): found at (189.0, −1.5) mm from colour and geometry alone and at (189.0, −2.0) mm with depth (fill 0.96 / 0.93, spill 0.07): the two independent cues agree within 0.5 mm. Searched from four start guesses 20–40 mm apart, the same answer whenever the cap is within the 30 mm search range, and not found otherwise.
+- **`cap_look.png`** (the camera turned away, no cap in view): not found.
+- The hand-guided photos `g1`–`g8` have no recorded joint ticks, so they cannot be placed on the desk.
 
 # Twin arm
 
@@ -108,12 +156,12 @@ Give `calib --live` an `--out` when it reads the twin, so the real arm's `arm/ca
 - **Camera (17756).** `rscam::Frames`, the code `pam-arm camera` runs. 15 times a second the twin takes the arm and object poses from the physics at that instant, renders colour and true depth (`sim::Renderer`, 640 × 480, the calibrated wrist camera), turns the depth into D435 depth (`depth::d435_sim`) and hands the frame over 70 ms later (`rscam::USB_LAG_S`) with that instant as its capture time, so `pos_at_frame` comes from the twin's 17755 exactly as on the real arm.
 - **Ticks.** The joint zero offsets come from the same calibration file the clients read (`--calib`, default `arm/calib/so101.json`): ticks = physics angle − offset (`kin::ticks_from_model`).
 - **Start.** The arm is at the real rest pose (`real::REST` ticks) with torque off, as `pam-arm servo` starts.
-- **Scene.** `desk_color` and `arm_color` (docs/sim.md) make the photos look like the real wrist photos: `real_cap.txt` has the measured white desk and grey arm parts. With the default wood-grain desk `pick-real`'s object finder takes the whole desk for the object.
+- **Scene.** `desk_color` and `arm_color` (docs/sim.md) make the photos look like the real wrist photos: `real_cap.txt` has the measured white desk and grey arm parts.
 - **Log.** Besides the servo events of `pam-arm servo`, every 30 s: physics steps, the longest lag behind the wall clock and the mean and longest step time; camera frames handed over and the longest capture-to-hand-over time.
 
 ## Twin runs (2026-12-20)
 
-`pick-real 169 5 --shape cup --d 34 --h 13 --go` against `twin arm/scenes/real_cap.txt`, three runs with the same result: the pre-pose relook saw the cap 8.3–8.6 mm off and replanned twice (3.8 mm), the grasp-height relook 7.2–7.3 mm then 2.7 mm; the gripper stopped on the cap at 1607–1609 ticks, held at 70 % (`held: true`, 1596 ticks after lifting), set it down and opened. On the way back to rest the moving jaw came down on the rim of the cap (put back at the measured (172, 3) mm) and the collision stop fired (`err 40 load 622` on the elbow), so `back_to_rest` was false. The same command with the cap at (200, 30) mm (`--arm` unchanged, scene line moved) held the cap (1607 ticks) and reached rest at `[2045, 1419, 2957, 2817, 2067, 1470]`; the real arm's rest readings are `[2045, 1421, 2960, 2812, 2068, 1453–1457]`.
+`pick-real 169 5 --shape cup --d 34 --h 13 --name cap --go --arm <twin>` against `twin arm/scenes/real_cap.txt` (cap at (169, 5) mm), from the rest pose: the look and the pre-close photos both put the cap at (169.0, 5.0) mm (0.0 mm shift, no replan); closed on the cap at 1603 ticks, held after lifting (1599 ticks), put it back, opened, and the reversed streams brought the arm back to the start with torque off (`back_to_start: true`, no collision stop). The same with the belief 15 mm off, `pick-real 180 -5 …`: the look photo saw the cap at (169.0, 5.0) mm (14.9 mm shift), the arm backed up the descent, replanned there and went down to a new look (0.0 mm), the pre-close check agreed (0.0 mm), held at 1603 ticks and returned to the start.
 
 `calib --live --arm 127.0.0.1:17755` while the twin was driven through 25 poses, twice: 26 poses recorded each time, desk residual 0.30 and 0.33 mm before and after solving, solved joint zero changes 0.00 / 0.00 / 0.00 / 0.00° and 0.00 / 0.00 / 0.00 / −0.03° (lift, elbow, wrist flex, wrist roll): the twin's ticks, `pos_at_frame` timing and depth agree with the calibration it was started with.
 

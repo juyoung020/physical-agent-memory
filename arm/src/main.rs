@@ -26,10 +26,12 @@ mod export;
 mod forget;
 mod grip;
 mod held;
+mod locate;
 mod motion;
 mod moved;
 mod objbench;
 mod phys;
+mod pickcheck;
 mod quality;
 mod real;
 mod rscam;
@@ -260,7 +262,7 @@ fn main() {
         eprintln!("내보냄: 장면 {n} 장 → {out}");
         return;
     }
-    // pam-arm pick-real <x mm> <y mm> [--shape cup|box] [--d mm] [--h mm] [--go] [--arm host:port]: 시뮬 집기를 실물로(real.rs)
+    // pam-arm pick-real <x mm> <y mm> [모양 인자] [--arm host:port] [--go]: 시뮬이 검증한 집기 흐름을 실물로(real.rs)
     if v.first().map(String::as_str) == Some("pick-real") {
         real::run(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|e| fail(&e));
         return;
@@ -268,6 +270,16 @@ fn main() {
     // pam-arm twin <장면> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>]: 쌍둥이 팔 서버(twin.rs)
     if v.first().map(String::as_str) == Some("twin") {
         twin::run(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|e| fail(&e));
+        return;
+    }
+    // pam-arm pick-check <장면.txt> [--trials N] [--seed S]: pick-real 의 집기를 시뮬 팔(물리 + 손목 사진)로 끝까지(pickcheck.rs)
+    if v.first().map(String::as_str) == Some("pick-check") {
+        pickcheck::run(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|e| fail(&e));
+        return;
+    }
+    // pam-arm locate <사진.png> <x mm> <y mm> [모양 인자] --ticks …: 손목 사진에서 물체 찾기(locate.rs)
+    if v.first().map(String::as_str) == Some("locate") {
+        locate::cli(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm camera [--lib <realsense2>]: 손목 D435 카메라 서버(7756, rscam.rs)

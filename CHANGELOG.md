@@ -6,6 +6,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm pick-check <scene.txt>`: runs `pick-real`'s whole pick against a simulated arm with the object moved up to ±15 mm / ±15°, shadows, camera error and D435 depth, and reports picks and localisation error ([docs/real-arm.md](docs/real-arm.md#pick-check-in-the-sim)).
+- `pam-arm locate`: finds an object of known shape and size in a saved wrist photo.
+- Servo server (and twin) `stream` requests: a 50 Hz command stream played as given, without interpolation.
 - `pam-arm twin <scene.txt>`: a twin arm that serves the real arm's servo state, camera and motion protocols from the physics and the sim renderer (127.0.0.1:17755–17757), running the same servo-side motion code as `pam-arm servo` ([docs/real-arm.md](docs/real-arm.md#twin-arm)).
 - `--arm <host:port>` points `pam-arm pick-real`, `pam-arm calib --live` and `pam-arm --live` at a real or twin arm (state on that port, camera +1, motion +2).
 - Scene lines `desk_color` and `arm_color`: a plain desk and arm parts of a measured colour; `real_cap.txt` and `real_foam.txt` use the real white desk and grey arm.
@@ -147,6 +150,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- **호환 변경:** `plan pick` goes down to the grasp in a straight line along the approach axis and lifts straight up (waypoints every 5 / 10 mm, a `look` waypoint on the descent), and times every motion as one smooth minimum-jerk move; `physics.trajectory` also gives each command's waypoint (`wp`, `waypoints`).
+- `plan pick` prefers candidates that still pick the object when it is 2.5 mm off (`physics.position`).
+- `pam-arm pick-real` plays exactly the 50 Hz command stream the physics verified, finds the object by fitting its 3D model to the wrist photo (at a look point on the descent and again before closing), replans from where the arm is, and returns along its own path; it takes `--shape cyl`, `--yaw` and `--name` ([docs/real-arm.md](docs/real-arm.md#real-pick)).
 - **호환 변경:** `pam-arm --live` and `pam-arm calib --live` take the arm servers as `--arm <host:port>` (default 127.0.0.1:7755) instead of two addresses.
 - **호환 변경:** gripper ticks map 1:1 to the jaw angle (4096 ticks a turn, 1333 = −10.94°) instead of 1435 ticks for 110°; the gripper range is −10.94° to 115°.
 - The wrist camera pose comes from the jaw outlines in real wrist photos, and the sim servos use the gain and static friction measured per joint; sag compensation counts the friction in the direction of motion.
@@ -270,6 +276,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- `pam-arm pick-real` no longer knocks the object away on the way down (the open jaw swept it on a joint-interpolated descent) and no longer takes the jaw's shadow for the object.
 - `plan pick` puts the middle of the jaw gap on the object at any opening; with the gripper open wider than about 66° the middle was taken as 0, so the fixed jaw came down on the object's centre.
 - `plan pick` reads a rotated scene box with its own long axis and width instead of its axis-aligned bounds.
 - The real arm's map no longer collects points under the desk: wrist depth camera frames drop isolated pixels and frames closer than the camera's range, and points 2 cm under a known desk are left out.

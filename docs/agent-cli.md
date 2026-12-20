@@ -51,12 +51,12 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <
    4. The target is shifted so that the fixed jaw pad sits 5 mm outside the object's edge, and the IK runs again (three rounds).
 5. **Waypoints.**
    - `start`: the scene's start pose (the rest pose unless the scene has a `q` line).
-   - `rise`: 8 cm straight up.
+   - `rise`: 8 cm straight up, a waypoint every 10 mm (IK keeping the start's approach axis, or with the axis left to the IK when the start's wrist cannot keep it; none when neither solves).
    - `pre`: 10, 7 or 5 cm back along the approach.
-   - `open`, `grasp`.
+   - `open`, then the straight descent along the approach axis to `grasp`: a waypoint every 5 mm (`descend`), each solved by IK from the previous one; a line that cannot be solved, or where a joint jumps more than 0.25 rad between waypoints, drops the candidate. One of them is `look`: the point where the object's box is furthest inside the wrist photo while both jaws are still 5 mm above its top (`pick-real` measures the object there).
    - `close`: fully closed (−10°); the jaws stop at the object. In physics the gripper keeps that command for 0.2 s after `close`, then holds with 70 % of its torque limit (the same gripper executor as `drive`), so a memory width that is off by a centimetre still grips.
-   - `lift`: 12 cm straight up, or 9 or 7 cm when the IK has no solution higher up.
-6. **Collision check.** Joint angles are interpolated in 15 steps per segment. At every step, every third triangle of the arm meshes is tested against:
+   - `lift`: 12 cm straight up, or 9 or 7 cm when the IK has no solution higher up, a waypoint every 10 mm (`raise`).
+6. **Collision check.** Joint angles are interpolated between waypoints, one step per 0.05 rad of the largest joint change (1–15 steps). At every step, every third triangle of the arm meshes is tested against:
    - the desk;
    - the arm's own base (the box around the base body's meshes), for every mesh from the upper arm to the jaws (`self:base`);
    - the other objects' boxes from the source, grown by 1 cm;
@@ -72,7 +72,7 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <
 |---|---|
 | `status` | `ok`, `physics_fail`, `collision`, `unreachable`, `too_wide` or `not_found` |
 | `promoted_from` | with a sim scene: `collision` or `unreachable` when the box check failed and a physics candidate succeeded |
-| `grasp` | `config` (`front` or `over`), `tilt_deg`, `approach`, `pre_back_mm`, `tcp_mm`, `close_axis`, `open_mm`, `gripper_open_rad`, `gripper_close_rad`, `ik_err_mm` |
+| `grasp` | `config` (`front` or `over`), `tilt_deg`, `approach`, `pre_back_mm`, `tcp_mm`, `close_axis`, `open_mm`, `gripper_open_rad`, `gripper_close_rad`, `ik_err_mm`, `look_margin` (how far inside the photo the object's box is at `look`, as a fraction of the image; negative = partly outside; `null` without `look`) |
 | `waypoints` | name, six joint angles in degrees (`q_deg`, the last is the gripper) and the gripper point in mm |
 | `program` | the waypoints as `drive` keys (`label`, `dt` = the largest joint change at 1 rad/s, at least 0.8 s, `q` in degrees): send it as `{"cmd":"run", …}` |
 | `collisions` | per segment, arm mesh and object touched: number of points, first step and first point |
@@ -87,13 +87,14 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <
 |---|---|
 | `ok` | at least one candidate passed: held and lifted the object, still held it after the shake check, did not slip or sag, and did not disturb the others |
 | `candidates`, `succeeded` | candidates run and how many passed |
-| `chosen` | index into `tried` of the winner (smallest `margin`, then least disturbance, then earliest), or `null` |
+| `chosen` | index into `tried` of the winner (most passes with the object moved, then smallest `margin`, then the object fully in the photo at `look`, then least disturbance, then earliest), or `null` |
 | `margin` | the winner's margin: the smallest grip force and friction scale (1, 0.5, 0.3) it still passes at |
+| `position` | the winner with the target moved 2.5 mm each way in x and y (`shift_mm`, `ok` per shift): every passing candidate is run on these four scenes, so the pick still works when the wrist photo puts the object up to 2.5 mm off |
 | `sensitivity` | the winner at each reduced scale: `scale`, `ok`, `fail`, `lift_mm`, `slip_mm`, `sag_deg` |
-| `tried` | per candidate: `config`, `tilt_deg`, `azimuth_deg`, `depth_mm`, `pre_back_mm`, `ok`, `fail`, `lift_mm`, `slip_mm`, `sag_deg`, `disturbed_max_mm`, `margin` (`null` when it failed) |
+| `tried` | per candidate: `config`, `tilt_deg`, `azimuth_deg`, `depth_mm`, `pre_back_mm`, `ok`, `fail`, `lift_mm`, `slip_mm`, `sag_deg`, `disturbed_max_mm`, `margin` (`null` when it failed), `look_margin`, `position_ok` (passes out of the four moved scenes) |
 | `result` | the winner's run (or candidate 0's when none passed): `held`, `jaw_pads_touching`, `lifted`, `lift_mm`, `held_after_shake` (`null` when the shake check did not run), `slip_mm`, `sag_deg`, `tilt_deg`, `mass_kg`, `disturbed_max_mm`, `disturbed`, `arm_contacts`, `arm_desk_commands`, `duration_s`, `warnings`, `fail`, `stopped_after` |
 | `waypoints` | the winner's waypoints |
-| `trajectory` | the winner only: `rate_hz` (50), `joints`, `units` (rad) and `q_rad`, one 6-value command per 20 ms from `start` to the end of the hold after `lift` — exactly the position targets physics was driven with, so the real arm can replay it 1:1 |
+| `trajectory` | the winner only: `rate_hz` (50), `joints`, `units` (rad), `q_rad` (one 6-value command per 20 ms from `start` to the end of the hold after `lift`), `wp` (for each command, the index of the waypoint it moves to or holds) and `waypoints` (their names). These are exactly the position targets physics was driven with, before the gripper executor; `pam-arm pick-real` sends them to the servo server as they are |
 | `overlaps_ignored` | object pairs that start interpenetrating in the scene and are set not to collide with each other |
 
 On `arm/scenes/desk.txt`, from the true objects:
