@@ -12,7 +12,15 @@ fn main() {
         std::process::exit(2);
     }
     let every = a[2] == "-";
-    let amg = Amg { points_per_side: std::env::var("SAM3_PPS").ok().and_then(|v| v.parse().ok()).unwrap_or(32), ..Amg::default() };
+    // 점 격자 설정: SAM3_PPS(격자 한 변) · SAM3_IOU(예측 IoU 문턱) · SAM3_STAB(안정성 문턱), 없으면 SAM 2 기본값
+    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok());
+    let d = Amg::default();
+    let amg = Amg {
+        points_per_side: env("SAM3_PPS").map_or(d.points_per_side, |v| v as usize),
+        pred_iou_thresh: env("SAM3_IOU").unwrap_or(d.pred_iou_thresh),
+        stability_thresh: env("SAM3_STAB").unwrap_or(d.stability_thresh),
+        ..d
+    };
     let prompts: Vec<String> = if every { String::new() } else { std::fs::read_to_string(&a[2]).unwrap() }
         .lines()
         .map(str::trim)
@@ -39,7 +47,15 @@ fn main() {
         let rgb = img.into_raw();
         let stem = f.file_stem().unwrap().to_string_lossy().into_owned();
         let c = std::time::Instant::now();
-        let v = if every { m.trunk(&rgb, w, h).and_then(|f| m.everything(&f, w, h, &amg)) } else { m.segment(&rgb, w, h, &names, thr) };
+        // SAM3_FEAT_ONLY 면 SAM 3 자기 등뼈 길은 건너뜀(특징 폴더만)
+        let own = std::env::var_os("SAM3_FEAT_ONLY").is_none();
+        let v = if !own {
+            Ok(vec![])
+        } else if every {
+            m.trunk(&rgb, w, h).and_then(|f| m.everything(&f, w, h, &amg))
+        } else {
+            m.segment(&rgb, w, h, &names, thr)
+        };
         let v = v.unwrap_or_else(|e| panic!("{e}"));
         ms_own.push(c.elapsed().as_secs_f64() * 1e3);
         dump(&v, &out.join(format!("{stem}_own.bin")));

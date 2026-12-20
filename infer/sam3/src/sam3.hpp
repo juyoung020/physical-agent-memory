@@ -139,7 +139,7 @@ class Sam3 {
   int* noobj_d_ = nullptr;
   __half *grid_tok_ = nullptr, *amg_emb_ = nullptr;  // 격자 점 디코더 토큰 [kAmgPts,8,256] · SAM1 과제 사진 임베딩 [5184,256]
   int grid_side_ = 0;                                // grid_tok_ 를 만든 격자 한 변
-  static constexpr int kAmgSide = 32, kAmgPts = kAmgSide * kAmgSide;
+  static constexpr int kAmgSide = 64, kAmgPts = kAmgSide * kAmgSide;
   __half* ptok_ = nullptr;                       // 남은 마스크를 다시 디코드할 점 토큰 [max_objs,8,256]
   int* amg_st_ = nullptr;                        // 후보 판정 [max_objs·4, 6]
   float* feat_ = nullptr;  // 등뼈 특징 [5184,1024] f32(segment_feat 입력 · trunk 출력)

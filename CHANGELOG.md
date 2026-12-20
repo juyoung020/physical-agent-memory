@@ -161,6 +161,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- The RADIO → SAM 3 point grid keeps masks with stability ≥ 0.9 (was 0.95): the real-desk maps find 23 real objects instead of 10 (FastSAM 16), with more objects left in two pieces.
 - **호환 변경:** `ondevice` on the PC segments with C-RADIOv4 → SAM 3 by default: RADIO's `sam3` adaptor in place of SAM 3's vision trunk, SAM 3's point task on a 32 × 32 point grid, no text prompt ([docs/sam3.md](docs/sam3.md)); `--seg models/fastsam/FastSAM-x.safetensors` selects FastSAM-x.
 - `pam-arm scan` builds the ground-truth-depth map and the model-depth map one after the other, so two maps never hold the GPU at once.
 - SAM 3's point grid runs about 3–5× faster with the same masks (first-layer image projections once per image, grid tokens built once, kept masks decoded again instead of storing every candidate).

@@ -23,32 +23,32 @@ On rec_1797748402 the 158 masks fall in two groups by the larger of (share of th
 
 ## Segmenter
 
-The PC segments every frame with C-RADIOv4 → SAM 3 ([docs/sam3.md](sam3.md)): RADIO's `sam3` adaptor output for the photo stretched to 1152 × 1152 takes the place of SAM 3's vision trunk, and SAM 3's point task on a 32 × 32 point grid gives class-agnostic masks (SAM 2 automatic mask generator defaults). `--seg models/fastsam/FastSAM-x.safetensors` selects FastSAM-x (below). Each mask keeps its number within the frame (`Det::id`, score order), stored with the keyframe, so a later step can link masks between keyframes.
+The PC segments every frame with C-RADIOv4 → SAM 3 ([docs/sam3.md](sam3.md)): RADIO's `sam3` adaptor output for the photo stretched to 1152 × 1152 takes the place of SAM 3's vision trunk, and SAM 3's point task on a 32 × 32 point grid gives class-agnostic masks (SAM 2 automatic mask generator defaults with stability ≥ 0.9). `--seg models/fastsam/FastSAM-x.safetensors` selects FastSAM-x (below). Each mask keeps its number within the frame (`Det::id`, score order), stored with the keyframe, so a later step can link masks between keyframes.
 
 ### C-RADIOv4 → SAM 3 against FastSAM-x on the real recordings
 
-Replays of the four desk recordings as below (identity on, `--embed none --complete none`), map objects as extent in cm (observations):
+Replays of the four desk recordings as below (identity on, `--embed none --complete none`), map objects as extent in cm (observations). The default point grid uses stability ≥ 0.9 ([docs/sam3.md](sam3.md#prompt-choice-on-the-wrist-camera)):
 
-| recording | frames | jaw masks dropped (FastSAM → RADIO) | FastSAM-x | C-RADIOv4 → SAM 3 |
+| recording | frames | jaw masks dropped (FastSAM / RADIO) | FastSAM-x | C-RADIOv4 → SAM 3 |
 |---|---|---|---|---|
-| rec_1797676668 | 25 | 138 → 39 | 7 × 6 × 5 (24), 7 × 7 × 5 (17), 11 × 13 × 4 (11), 9 × 6 × 4 (9), 9 × 8 × 3 (9), 13 × 6 × 5 (6) | 7 × 6 × 4 (11), 5 × 8 × 5 (8), 10 × 6 × 4 (6) |
-| rec_1797681090 | 29 | 166 → 72 | 6 × 11 × 10 (23), 6 × 4 × 4 (19), 4 × 6 × 4 (17), 9 × 10 × 4 (12), 13 × 7 × 8 (12), 6 × 7 × 3 (10), 13 × 12 × 9 (8), 10 × 6 × 5 (8), 4 × 12 × 14 (5), 8 × 12 × 11 (5) | 14 × 13 × 9 (26), 9 × 10 × 4 (10), 5 × 6 × 5 (5) |
-| rec_1797694824 | 30 | 172 → 94 | 16 × 18 × 12 (38), 3 × 6 × 5 (12), 5 × 6 × 2 (10), 5 × 6 × 3 (8), 8 × 5 × 3 (8), 3 × 2 × 4 (6), 5 × 5 × 2 (5), 4 × 5 × 3 (5) | 10 × 9 × 2 (27), 9 × 8 × 3 (13), 7 × 7 × 4 (8) |
-| rec_1797748402 | 50 | 166 → 106 | 26 × 10 × 2 (56), 8 × 7 × 3 (19), 5 × 5 × 1 (17), 3 × 3 × 3 (13), 18 × 18 × 11 (11), 5 × 12 × 2 (9), 16 × 5 × 6 (9) | 3 × 3 × 3 (14), 11 × 4 × 5 (10), 8 × 8 × 2 (8), 9 × 9 × 1 (6), 2 × 7 × 2 (6), 5 × 6 × 1 (5) |
+| rec_1797676668 | 25 | 138 / 147 | 7 × 6 × 5 (24), 7 × 7 × 5 (17), 11 × 13 × 4 (11), 9 × 6 × 4 (9), 9 × 8 × 3 (9), 13 × 6 × 5 (6) | 4 × 10 × 4 (14), 11 × 7 × 3 (14), 5 × 8 × 6 (13), 9 × 19 × 4 (13), 7 × 6 × 4 (13), 8 × 5 × 4 (10), 9 × 5 × 3 (10), 3 × 8 × 3 (8), 8 × 9 × 2 (5), 5 × 8 × 1 (5) |
+| rec_1797681090 | 29 | 166 / 192 | 6 × 11 × 10 (23), 6 × 4 × 4 (19), 4 × 6 × 4 (17), 9 × 10 × 4 (12), 13 × 7 × 8 (12), 6 × 7 × 3 (10), 13 × 12 × 9 (8), 10 × 6 × 5 (8), 4 × 12 × 14 (5), 8 × 12 × 11 (5) | 5 × 9 × 8 (37), 4 × 5 × 5 (12), 9 × 10 × 6 (11), 6 × 4 × 3 (10), 9 × 10 × 4 (10), 12 × 13 × 5 (9), 7 × 11 × 5 (8), 7 × 9 × 4 (8), 4 × 11 × 9 (7), 6 × 6 × 5 (7), 3 × 16 × 12 (7), 4 × 17 × 13 (6), 14 × 11 × 10 (5), 7 × 8 × 4 (5), 5 × 12 × 2 (5), 9 × 9 × 3 (5) |
+| rec_1797694824 | 30 | 172 / 224 | 16 × 18 × 12 (38), 3 × 6 × 5 (12), 5 × 6 × 2 (10), 5 × 6 × 3 (8), 8 × 5 × 3 (8), 3 × 2 × 4 (6), 5 × 5 × 2 (5), 4 × 5 × 3 (5) | 8 × 18 × 2 (30), 13 × 14 × 2 (25), 7 × 13 × 2 (19), 10 × 7 × 2 (15), 18 × 7 × 3 (14), 4 × 6 × 5 (12), 7 × 6 × 2 (9), 4 × 16 × 5 (7), 3 × 4 × 1 (6) |
+| rec_1797748402 | 50 | 166 / 312 | 26 × 10 × 2 (56), 8 × 7 × 3 (19), 5 × 5 × 1 (17), 3 × 3 × 3 (13), 18 × 18 × 11 (11), 5 × 12 × 2 (9), 16 × 5 × 6 (9) | 7 × 12 × 3 (54), 19 × 10 × 2 (30), 9 × 11 × 3 (29), 13 × 7 × 5 (20), 7 × 9 × 2 (19), 6 × 5 × 1 (15), 3 × 3 × 3 (14), 6 × 5 × 3 (14), 7 × 13 × 2 (9), 3 × 12 × 9 (7), 8 × 11 × 2 (6), 4 × 5 × 3 (6) |
 
 Each map object judged from its stored best view (crop and mask):
 
-| | FastSAM-x | C-RADIOv4 → SAM 3 |
-|---|---|---|
-| objects in the maps | 31 | 15 |
-| real desk objects found (cap, battery pack, multi-tap, junction box, boxes, calculator, pipe, packages) | 16 | 10 |
-| merged blobs (two or more objects in one) | 1 (pipe + cable + box) | 0 |
-| one object split into pieces | 0 | 1 (the black LED device, two pieces) |
-| background objects (paper, cables, desk area, far wall) | 14 | 4 |
+| | FastSAM-x | RADIO → SAM 3, stability 0.95 | RADIO → SAM 3, stability 0.9 (default) |
+|---|---|---|---|
+| objects in the maps | 31 | 15 | 47 |
+| real desk objects found (cap, battery pack, multi-tap, junction box, boxes, calculator, pipe, packages, bag, tape, plug) | 16 | 10 | 23 |
+| merged blobs (two or more objects in one) | 1 | 0 | 1 |
+| extra pieces of an object already found | 0 | 1 | 8 |
+| background objects (paper, cables, desk area, far wall) | 14 | 4 | 15 |
 
-RADIO → SAM 3 keeps far fewer background pieces (4 against 14) and no blob, and finds the cap, battery pack, multi-tap, black boxes and pipe; it misses the calculator, the cardboard boxes and the small packages that FastSAM finds. The maps were not measured against true positions (the recordings have no ground truth in 3D).
+With stability 0.9 RADIO → SAM 3 finds the calculator, the cardboard boxes, the plastic bag and packages that the stricter grid missed, and more real objects than FastSAM, with as many background pieces as FastSAM. Its extra cost is objects that stay in two pieces (cap, multi-tap, pipe, LED device), which the merge rules would have to join. The maps were not measured against true positions (the recordings have no ground truth in 3D).
 
-`docs/results/radio_sam3_map.gif`: rec_1797748402 replayed with C-RADIOv4 → SAM 3 in the viewer.
+`docs/results/radio_sam3_map.gif`: rec_1797748402 replayed with C-RADIOv4 → SAM 3 (stability 0.95) in the viewer.
 
 ### FastSAM-x
 

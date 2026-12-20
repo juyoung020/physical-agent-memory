@@ -42,10 +42,17 @@ Timing (RTX 5070 Ti, 640 × 480, 9 prompts): from features 150–330 ms per fram
 | `vocab/indoor.txt` names (131) | 9.0 | 10/24 (0 · 2/6 · 7/14 · 1/1 · 0) | 69 | 2446 |
 | `everything`, 16 × 16 points | 5.9 | 11/24 (2/2 · 3/6 · 5/14 · 0 · 1/1) | 46 | 370 |
 | `everything`, 32 × 32 points | 7.8 | 14/24 (2/2 · 5/6 · 6/14 · 0 · 1/1) | 62 | 1500 |
+| `everything`, 48 × 48 points | 9.2 | 13/24 | 76 | 1450 |
+| `everything`, 64 × 64 points | 10.2 | 14/24 | 85 | 2550 |
+| `everything`, 32 × 32, predicted IoU > 0.7 | 8.4 | 14/24 | 68 | 650 |
+| `everything`, 32 × 32, stability ≥ 0.92, IoU > 0.75 | 19.0 | 18/24 | 168 | 660 |
+| **`everything`, 32 × 32, stability ≥ 0.9 (default in the map)** | 22.6 | **20/24** (2/2 · 6/6 · 11/14 · 0 · 1/1) | 201 | 665 |
+| `everything`, 32 × 32, stability ≥ 0.9, IoU > 0.7 | 26.7 | 20/24 | 240 | 670 |
+| `everything`, 32 × 32, stability ≥ 0.85, IoU > 0.6 | 42.5 | 23/24 (2/2 · 6/6 · 14/14 · 0 · 1/1) | 387 | 700 |
 
 ## In the live map (default segmenter)
 
-`ondevice` on the PC segments with C-RADIOv4 → SAM 3 when `models/sam3` and `models/radio/C-RADIOv4-SO400M/adaptors.safetensors` are present (`pipeline/src/seg.rs`, `RadioSam3`): the RADIO backbone (`gpu::vit::Vit::open_at(…, 1152, 1152)`, the photo stretched like the official SAM 3 processor) gives the `sam3` adaptor output, and `Sam3::everything` runs the 32 × 32 point grid on it in batches of 16 points. Only SAM 3's tracker neck and mask decoder are loaded (`Opts::everything`, no text prompts). `--seg models/fastsam/FastSAM-x.safetensors` selects FastSAM-x.
+`ondevice` on the PC segments with C-RADIOv4 → SAM 3 when `models/sam3` and `models/radio/C-RADIOv4-SO400M/adaptors.safetensors` are present (`pipeline/src/seg.rs`, `RadioSam3`): the RADIO backbone (`gpu::vit::Vit::open_at(…, 1152, 1152)`, the photo stretched like the official SAM 3 processor) gives the `sam3` adaptor output, and `Sam3::everything` runs the 32 × 32 point grid on it in batches of 16 points, with stability ≥ 0.9 instead of 0.95 (`RADIO_SAM3_AMG`; the table above: 14 → 20 of 24 marked objects). Only SAM 3's tracker neck and mask decoder are loaded (`Opts::everything`, no text prompts). `--seg models/fastsam/FastSAM-x.safetensors` selects FastSAM-x.
 
 Point-grid speed, 10 frames from features, outputs byte-identical before and after (GPU shared with another job at 60–90 %, so the times are upper bounds):
 

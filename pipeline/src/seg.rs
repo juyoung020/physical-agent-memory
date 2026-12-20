@@ -683,6 +683,8 @@ impl Drop for RadioSam3 {
 pub const RADIO_SAM3_IN: usize = 1152;
 /// RADIO → SAM 3 의 점 격자 마스크 디코더 묶음(점 수)
 pub const RADIO_SAM3_BATCH: usize = 16;
+/// RADIO → SAM 3 의 점 격자 설정: SAM 2 자동 마스크 생성기 기본값에서 안정성 문턱만 0.95 → 0.9(손목 사진 10 장 · 표시한 책상 물체 24 개에서 찾음 14 → 20)
+pub const RADIO_SAM3_AMG: infer::sam3::Amg = infer::sam3::Amg { points_per_side: 32, pred_iou_thresh: 0.8, stability_thresh: 0.9, box_nms_thresh: 0.7 };
 #[cfg(feature = "onnx")]
 type Pools = std::sync::Arc<std::sync::Mutex<(Vec<Vec<u8>>, Vec<SegRaw>)>>;
 
@@ -746,7 +748,7 @@ impl PcSeg {
                     .map(|p| p.to_string_lossy().into_owned())
                     .join("+");
                 common::info!("seg: SAM 3 {path} + RADIO {radio}, SAM 3 GPU {:.0} MB", sam.gpu_bytes() as f64 / 1048576.0);
-                return Some(Box::new(RadioSam3 { sam, radio, vit: None, amg: infer::sam3::Amg::default(), n: 0, ms_radio: 0.0, ms_sam3: 0.0 }));
+                return Some(Box::new(RadioSam3 { sam, radio, vit: None, amg: RADIO_SAM3_AMG, n: 0, ms_radio: 0.0, ms_sam3: 0.0 }));
             }
             if path.ends_with(".safetensors") {
                 RAW_INPUT.store(true, std::sync::atomic::Ordering::Relaxed);
