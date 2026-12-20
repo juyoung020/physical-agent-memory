@@ -111,6 +111,38 @@ fn load_ep(dir: &Path, lag_s: f64) -> Result<Vec<Item>, String> {
     Ok(out)
 }
 
+// ------------------------------------------------------------------ 팔 서버 주소
+
+/// 실물 팔 서버(서보 `pam-arm servo` · 카메라 `pam-arm camera`)의 바탕 주소
+pub const REAL_ARM: &str = "127.0.0.1:7755";
+/// 쌍둥이 팔(`pam-arm twin`)의 기본 바탕 주소: 실물 포트와 겹치지 않게
+pub const TWIN_ARM: &str = "127.0.0.1:17755";
+
+/// 팔 서버 주소 셋: 바탕 주소 host:port 에서 상태 = port, 카메라 = port + 1, 동작 = port + 2
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArmAddr {
+    pub state: String,
+    pub camera: String,
+    pub motion: String,
+}
+
+impl ArmAddr {
+    pub fn new(base: &str) -> Result<ArmAddr, String> {
+        let bad = || format!("팔 주소 '{base}': host:port 꼴(예: {REAL_ARM})");
+        let (host, port) = base.rsplit_once(':').ok_or_else(bad)?;
+        let p: u16 = port.parse().map_err(|_| bad())?;
+        let at = |k: u16| p.checked_add(k).map(|q| format!("{host}:{q}")).ok_or_else(bad);
+        Ok(ArmAddr { state: at(0)?, camera: at(1)?, motion: at(2)? })
+    }
+    /// 인자의 `--arm <host:port>`, 없으면 default
+    pub fn from_args(v: &[String], default: &str) -> Result<ArmAddr, String> {
+        match v.iter().position(|x| x == "--arm") {
+            Some(i) => ArmAddr::new(v.get(i + 1).ok_or("--arm <host:port>")?),
+            None => ArmAddr::new(default),
+        }
+    }
+}
+
 // ------------------------------------------------------------------ 실시간(읽기만)
 
 /// 서보 서버 7755 읽기 전용 연결. 보낼 수 있는 명령은 `{"cmd":"state"}` 하나뿐(움직임 · 토크 명령을 만들 길이 없음)
@@ -272,4 +304,19 @@ pub fn start_live(servo: String, camera: String) -> Arc<Live> {
         })
         .unwrap();
     live
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn arm_addr_from_base() {
+        let a = ArmAddr::new(REAL_ARM).unwrap();
+        assert_eq!((a.state.as_str(), a.camera.as_str(), a.motion.as_str()), ("127.0.0.1:7755", "127.0.0.1:7756", "127.0.0.1:7757"));
+        let v: Vec<String> = ["pick-real", "--arm", "127.0.0.1:17755"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(ArmAddr::from_args(&v, REAL_ARM).unwrap().motion, "127.0.0.1:17757");
+        assert_eq!(ArmAddr::from_args(&v[..1], REAL_ARM).unwrap(), a);
+        assert!(ArmAddr::new("127.0.0.1").is_err());
+        assert!(ArmAddr::new("h:65535").is_err());
+    }
 }

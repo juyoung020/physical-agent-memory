@@ -260,13 +260,14 @@ pub fn default_path() -> PathBuf {
 
 /// 보정 파일이 없을 때 할 일
 pub const NEXT: &str = "팔을 책상 위 여러 자세(높이 · 방향을 바꿔 20 곳 이상, 자세마다 1 초 멈춤)로 옮기는 동안 \
-`pam-arm calib --live <서보:7755> <카메라:7756>` 로 손목 사진과 관절값을 읽어(읽기만) 풀고 arm/calib/so101.json 에 쓴다. \
+`pam-arm calib --live` 로 손목 사진과 관절값을 읽어(읽기만) 풀고 arm/calib/so101.json 에 쓴다. \
 이미 있는 기록이면 `pam-arm calib <기록 폴더>...`. 절차: docs/calibration.md";
 
 pub const HELP: &str = "pam-arm calib <기록 폴더 | 장면.txt>... [--out <json>] [--robot <MJCF>] [--calib <시작 보정 json>]
-pam-arm calib --live <서보:7755> <카메라:7756> [--secs 180] [--out <json>]
+pam-arm calib --live [--arm host:port] [--secs 180] [--out <json>]
   손목 사진의 책상 무늬가 사진끼리 맞도록 관절 영점(들기 · 팔꿈치 · 손목 굽힘 · 돌림) · 초점 · 카메라 장착 회전을 푼다.
-  --live: 팔이 멈춘 사진(앞 사진과 관절 2 틱 안)만, 앞에 고른 자세에서 2 cm 또는 5° 넘게 옮긴 자세마다 한 장씩 data/calib/rec_<시각>/ 에 기록(읽기만).
+  --live: 팔 서버(--arm 바탕 주소의 상태 · 카메라, 기본 실물 127.0.0.1:7755 · 7756, 쌍둥이 팔은 127.0.0.1:17755)에서 팔이 멈춘 사진(앞 사진과 관절 2 틱 안)만,
+  앞에 고른 자세에서 2 cm 또는 5° 넘게 옮긴 자세마다 한 장씩 data/calib/rec_<시각>/ 에 기록(읽기만).
   30 Hz 데모 에피소드가 있으면 지연(cam_lag_s)도 0–0.4 s 에서 고른다. 장면(.txt)은 시뮬 확인용(장면의 arm_error 를 되찾는지).
   기본 --out: 실물 = arm/calib/so101.json, 장면 = data/sim/calib_<장면>.json";
 
@@ -316,12 +317,11 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     let mut i = 1;
     while i < v.len() {
         match v[i].as_str() {
-            "--out" | "--robot" | "--secs" | "--calib" => i += 1,
+            "--out" | "--robot" | "--secs" | "--calib" | "--arm" => i += 1,
             "--live" => {
-                let (s, c) = (v.get(i + 1).ok_or(HELP)?, v.get(i + 2).ok_or(HELP)?);
+                let a = source::ArmAddr::from_args(v, source::REAL_ARM)?;
                 let secs: f64 = opt("--secs").and_then(|x| x.parse().ok()).unwrap_or(180.0);
-                inputs.push(record(s, c, secs, &r0)?);
-                i += 2;
+                inputs.push(record(&a.state, &a.camera, secs, &r0)?);
             }
             x if x.starts_with("--") => return Err(HELP.into()),
             x => inputs.push(x.into()),

@@ -15,6 +15,8 @@ box x y yaw lx ly lz r g b [z] [name]   a one-colour box (phone, paper, pen), si
 cyl x y yaw len w h r g b [z] [name]    a one-colour lying elliptic cylinder (axis along yaw, cross-section w × h), name `cylinder` unless given
 cup x y d h wall r g b [z] [name]       a one-colour upright hollow cylinder open at the top (outer diameter d, wall and bottom `wall` thick): an upturned bottle cap, a cup; name `cup` unless given. Its physics shape is 24 wall pieces and a bottom disc given directly (the 2 mm decomposition grid would fill a thin wall)
 desk x0 x1 y0 y1               desk rectangle (m, default -0.6 1.1 -1.0 1.0)
+desk_color r g b               a plain desk of that colour (0–255) instead of the wood grain (the real white desk: 170 173 172)
+arm_color r g b                the printed arm parts in that colour (0–255) instead of yellow; the servos stay black
 path grid | ring | around      sweep (default grid)
 path still x y                 the arm moves from the start pose (one frame per path step) to one pose looking down at the
                                desk point x y from about 0.5 m and stays there `hold` frames (a still camera)
@@ -59,7 +61,7 @@ The arm meshes and the wrist camera come from `~/skillarm/models/so101/so101_tas
 
 - GPU rasteriser with perspective-correct textures, 640 × 480, about 5 ms per frame ([gpu.md](gpu.md#sim-renderer-gpucudarastercu)).
 - Camera pose and intrinsics come from `kin`: FK of the joint values and the MJCF wrist camera (fovy 39.7°).
-- The desk is a wood-grain plane at z = −0.015 m.
+- The desk is a plane at z = −0.015 m, wood grain or the `desk_color`.
 - The gripper jaws are drawn from the arm meshes, so they show in the lower part of each photo.
 - Every sweep keeps the whole arm clear of the objects, so the real arm could take the same path and nothing is pushed (`arm/src/around.rs`):
   - Each view pose has the camera looking down at the desk (optical axis at least 17° below horizontal), outside every object's box and more than 6 cm from every object's surface.

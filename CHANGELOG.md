@@ -6,6 +6,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm twin <scene.txt>`: a twin arm that serves the real arm's servo state, camera and motion protocols from the physics and the sim renderer (127.0.0.1:17755–17757), running the same servo-side motion code as `pam-arm servo` ([docs/real-arm.md](docs/real-arm.md#twin-arm)).
+- `--arm <host:port>` points `pam-arm pick-real`, `pam-arm calib --live` and `pam-arm --live` at a real or twin arm (state on that port, camera +1, motion +2).
+- Scene lines `desk_color` and `arm_color`: a plain desk and arm parts of a measured colour; `real_cap.txt` and `real_foam.txt` use the real white desk and grey arm.
 - `pam-arm camera`: the wrist D435 camera server in Rust on librealsense's C API ([docs/real-arm.md](docs/real-arm.md)).
 - `pam-arm pick-real`: plans a pick in the sim and carries it out on the real arm, measuring the object again in the wrist photo above it and before closing.
 - `pam-arm servo <port>`: the real arm's servo server (joint states on 7755, motions on 7757 with collision stop and the same gripper executor as the sim), in Rust ([docs/real-arm.md](docs/real-arm.md)).
@@ -144,6 +147,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- **호환 변경:** `pam-arm --live` and `pam-arm calib --live` take the arm servers as `--arm <host:port>` (default 127.0.0.1:7755) instead of two addresses.
 - **호환 변경:** gripper ticks map 1:1 to the jaw angle (4096 ticks a turn, 1333 = −10.94°) instead of 1435 ticks for 110°; the gripper range is −10.94° to 115°.
 - The wrist camera pose comes from the jaw outlines in real wrist photos, and the sim servos use the gain and static friction measured per joint; sag compensation counts the friction in the direction of motion.
 - `plan pick` puts the fixed jaw 5 mm outside the object's edge instead of centring the object in the opening, measures the width along the closing axis from the object's points, and keeps the wrist camera up on round objects.
