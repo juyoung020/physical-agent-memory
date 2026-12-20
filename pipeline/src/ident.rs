@@ -11,14 +11,13 @@
 //! PAM_OVERLAY_DIR 이 있으면 키프레임마다 [왼쪽: 장면 안 마스크 번호 색 | 오른쪽: 기억 물체 id 색] 사진(집게 화소는 회색)을 그 폴더에 쓴다.
 use crate::seg::Det;
 #[cfg(target_arch = "x86_64")]
-use gpu::vit::{PATCH, TOPK, Vit};
+use gpu::vit::{TOPK, Vit};
 #[cfg(not(target_arch = "x86_64"))]
-use nogpu::{PATCH, TOPK, Vit};
+use nogpu::{TOPK, Vit};
 
 /// GPU(CUDA) 없는 보드: 특징 모델 없이(늘 끔)
 #[cfg(not(target_arch = "x86_64"))]
 mod nogpu {
-    pub const PATCH: usize = 16;
     pub const TOPK: usize = 5;
     pub struct Vit {
         pub dim: usize,
@@ -36,6 +35,9 @@ mod nogpu {
         }
         pub fn keep(&mut self, _s: usize) -> Result<(), String> {
             Err("CUDA 없음".into())
+        }
+        pub fn last(&self) -> &[f32] {
+            &[]
         }
         pub fn prop(&mut self, _n: usize, _r: usize) -> Result<(&[i32], &[f32]), String> {
             Err("CUDA 없음".into())
@@ -101,6 +103,34 @@ pub struct Feat {
     pub ms_prop: f64,
     w: usize,
     h: usize,
+    /// 패치 격자(사진을 늘려 돌린 등뼈면 그 격자: 1152² → 72 × 72, 사진 화소 x → 패치 x · pw / w)
+    pw: usize,
+    ph: usize,
+}
+
+/// 분할기가 돌린 RADIO(사진을 1152² 로 늘려 돌린 것, 번호 잇기 특징 = dino_v3_7b 머리)가 특징을 내고 있음: 그 장면은 이 특징을 쓰고,
+/// 정체 쪽 등뼈(사진 크기)는 싣지도 돌리지도 않는다(RADIO 한 번이 마스크 · 정체 · 이름을 함께)
+static SHARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn shared() -> bool {
+    SHARED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 분할기가 막 돌린 RADIO(vit, 사진 w × h 를 늘려 돌림)의 번호 잇기 특징 → [`Feat`](분할한 장면 = 키프레임). nref = 그 RADIO 의 기준 칸 수(분할기가 들고 있음)
+pub fn from_vit(vit: &mut Vit, w: usize, h: usize, nref: &mut usize) -> Option<Feat> {
+    SHARED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let feat = vit.last().to_vec();
+    let c = std::time::Instant::now();
+    let (mut top_i, mut top_s) = (vec![], vec![]);
+    if *nref > 0
+        && let Ok((ti, ts)) = vit.prop(*nref, PROP_R)
+    {
+        (top_i, top_s) = (ti.to_vec(), ts.to_vec());
+    }
+    if vit.keep(0).is_ok() && vit.keep(1).is_ok() {
+        *nref = 2;
+    }
+    Some(Feat { feat, top_i, top_s, key: true, ms: 0.0, ms_prop: c.elapsed().as_secs_f64() * 1e3, w, h, pw: vit.pw, ph: vit.ph })
 }
 
 /// 등뼈 모델과 기준 칸 상태(프로세스에 하나): 특징을 내는 쪽(분할 단계 · 본 스레드)이 같은 규칙으로 기준 칸을 채운다
@@ -160,11 +190,15 @@ pub fn features(rgb: &[u8], w: usize, h: usize, key: bool) -> Option<Feat> {
     if ok {
         s.nref = 2;
     }
-    Some(Feat { feat, top_i, top_s, key, ms, ms_prop: c.elapsed().as_secs_f64() * 1e3, w, h })
+    let (pw, ph) = (s.vit.pw, s.vit.ph);
+    Some(Feat { feat, top_i, top_s, key, ms, ms_prop: c.elapsed().as_secs_f64() * 1e3, w, h, pw, ph })
 }
 
 pub struct Ident {
     on: bool,
+    /// 사진 크기 등뼈(정체 쪽): 분할기 특징이 없는 장면이 처음 올 때 싣는다
+    path: Option<String>,
+    opened: bool,
     tracks: Vec<Track>,
     next: u32,
     /// 기준 칸마다 패치 번호(0 = 배경)와 믿음
@@ -186,10 +220,14 @@ pub fn model() -> String {
 
 impl Ident {
     /// path = None 이면 끔(프로토타입 · 트랙 없음). 등뼈 모델은 프로세스에 하나(리셋 · 다시 실행이 다시 쓰고 기준 칸은 비움)
-    pub fn new(path: Option<&str>, w: usize, h: usize) -> Ident {
-        let on = path.is_some_and(|p| open(p, w, h));
+    pub fn new(path: Option<&str>, _w: usize, _h: usize) -> Ident {
+        if let Some(s) = STAGE.lock().unwrap().as_mut() {
+            s.nref = 0;
+        }
         Ident {
-            on,
+            on: path.is_some(),
+            path: path.map(Into::into),
+            opened: false,
             tracks: vec![],
             next: 1,
             lab: [vec![], vec![]],
@@ -212,10 +250,22 @@ impl Ident {
         if !self.on {
             return none(dets);
         }
-        let Some(f) = f.filter(|f| f.w == w && f.h == h).or_else(|| features(rgb, w, h, dets.is_some())) else {
+        // 분할기 특징이 없는 장면: 분할기가 특징을 내는 실행이면 건너뜀(다른 격자 · 공간을 섞지 않게), 아니면 사진 크기 등뼈를 처음 쓸 때 실어 돌림
+        let f = match f.filter(|f| f.w == w && f.h == h) {
+            Some(f) => Some(f),
+            None if shared() => None,
+            None => {
+                if !self.opened {
+                    self.opened = true;
+                    self.on = self.path.as_deref().is_some_and(|p| open(p, w, h));
+                }
+                if self.on { features(rgb, w, h, dets.is_some()) } else { None }
+            }
+        };
+        let Some(f) = f else {
             return none(dets);
         };
-        let (pw, ph) = (w / PATCH, h / PATCH);
+        let (pw, ph) = (f.pw, f.ph);
         let np = pw * ph;
         let dim = f.feat.len() / np.max(1);
         let feat = &f.feat;
@@ -276,12 +326,14 @@ impl Ident {
                     jaw += 1;
                     continue;
                 }
-                let (px, py) = (x / PATCH, y / PATCH);
+                let (px, py) = (x * pw / w, y * ph / h);
                 if px < pw && py < ph {
                     *cnt.entry(py * pw + px).or_insert(0) += 1;
                 }
             }
-            let mut cv: Vec<(usize, f32)> = cnt.into_iter().map(|(p, k)| (p, k as f32 / (PATCH * PATCH) as f32)).collect();
+            // 패치 하나가 덮는 사진 화소 수(늘려 돌린 등뼈면 사진 화소로 w/pw × h/ph)
+            let area = (w as f32 / pw as f32) * (h as f32 / ph as f32);
+            let mut cv: Vec<(usize, f32)> = cnt.into_iter().map(|(p, k)| (p, (k as f32 / area).min(1.0))).collect();
             cv.sort_unstable_by_key(|x| x.0);
             let mut pr = vec![0f32; dim];
             let mut wsum = 0.0;

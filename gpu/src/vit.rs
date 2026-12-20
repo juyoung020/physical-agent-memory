@@ -199,6 +199,11 @@ impl Vit {
         Ok(unsafe { std::slice::from_raw_parts((self.api.feat)(self.raw), self.patches() * self.dim) })
     }
 
+    /// 마지막 run 의 번호 잇기 · 생김새 특징(길이 1, [`Vit::run`] 이 준 것과 같음)
+    pub fn last(&self) -> &[f32] {
+        unsafe { std::slice::from_raw_parts((self.api.feat)(self.raw), self.patches() * self.dim) }
+    }
+
     /// 마지막 run 의 등뼈 패치 토큰(raw, [ph · pw][1152])
     pub fn raw(&self) -> &[f32] {
         unsafe { std::slice::from_raw_parts(pam_radio_raw(self.raw), self.patches() * 1152) }

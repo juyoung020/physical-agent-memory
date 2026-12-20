@@ -325,6 +325,8 @@ pub struct SegRaw {
     pub in_wh: (usize, usize),
     /// 실행기가 마스크까지 다 만든 결과(RADIO → SAM 3): 있으면 후처리 없이 그대로
     pub dets: Option<Vec<Det>>,
+    /// 같은 RADIO 한 번에서 낸 물체 정체 특징(dino_v3_7b 머리, 72 × 72, ident::from_vit): 정체 쪽이 RADIO 를 또 돌리지 않게
+    pub look: Option<crate::ident::Feat>,
 }
 
 /// 머리 출력(상자 거리 [4,n,n] · 점수 로짓 [nc,n,n] · 계수 [pc,n,n], 보폭 8 · 16 · 32)에서 점수 conf 이상만 골라 [k, 6 + pc] 행으로(점수 큰 순, 최대 300).
@@ -640,6 +642,8 @@ struct RadioSam3 {
     n: usize,
     ms_radio: f64,
     ms_sam3: f64,
+    /// 물체 정체 번호 잇기의 기준 칸 수(이 RADIO 의 칸)
+    nref: usize,
 }
 #[cfg(all(feature = "onnx", target_arch = "x86_64"))]
 impl Engine for RadioSam3 {
@@ -656,6 +660,8 @@ impl Engine for RadioSam3 {
         let feat = vit.heads().into_iter().find(|h| h.name == "sam3").and_then(|h| h.feat).expect("RADIO 적응 머리 sam3");
         let c2 = std::time::Instant::now();
         let inst = self.sam.everything(feat, w, h, &self.amg).unwrap_or_else(|e| panic!("{e}"));
+        // 물체 정체: 같은 RADIO 의 dino_v3_7b 머리(72 × 72)로 프로토타입 · 번호 잇기
+        raw.look = crate::ident::from_vit(vit, w, h, &mut self.nref);
         (self.n, self.ms_radio, self.ms_sam3) = (self.n + 1, self.ms_radio + (c2 - c).as_secs_f64() * 1e3, self.ms_sam3 + c2.elapsed().as_secs_f64() * 1e3);
         raw.dets = Some(
             inst.into_iter()
@@ -746,9 +752,10 @@ impl PcSeg {
                 let sam = infer::sam3::Sam3::open(path, &infer::sam3::Opts::everything(RADIO_SAM3_BATCH), mb).unwrap_or_else(|e| panic!("sam3 {path}: {e}"));
                 let radio = [common::models::find("radio/C-RADIOv4-SO400M/model.safetensors"), common::models::find("radio/C-RADIOv4-SO400M/adaptors.safetensors")]
                     .map(|p| p.to_string_lossy().into_owned())
-                    .join("+");
+                    .join("+")
+                    + "#dino_v3_7b";
                 common::info!("seg: SAM 3 {path} + RADIO {radio}, SAM 3 GPU {:.0} MB", sam.gpu_bytes() as f64 / 1048576.0);
-                return Some(Box::new(RadioSam3 { sam, radio, vit: None, amg: RADIO_SAM3_AMG, n: 0, ms_radio: 0.0, ms_sam3: 0.0 }));
+                return Some(Box::new(RadioSam3 { sam, radio, vit: None, amg: RADIO_SAM3_AMG, n: 0, ms_radio: 0.0, ms_sam3: 0.0, nref: 0 }));
             }
             if path.ends_with(".safetensors") {
                 RAW_INPUT.store(true, std::sync::atomic::Ordering::Relaxed);

@@ -660,7 +660,7 @@ fn seg_stage_post(mut j: SegJob, conf: f32, s: &mut SegStages) -> (Frame, (seg::
     });
     let mut sf = j.sf;
     let f = Frame { t: sf.t, p: sf.p, r: sf.r, rgb: std::mem::take(&mut sf.rgb), w, h, depth: j.depth, dets, load: j.load, seg: j.t_front + j.t[1] + j.t[2], lost, held, held_live, gravity, no_map, anchor: sf.anchor, graph: j.graph,
-        t_in: Some(j.t_in), t_ready: Some(Instant::now()), grasp: sf.grasp, own: std::mem::take(&mut sf.self_mask), look: None };
+        t_in: Some(j.t_in), t_ready: Some(Instant::now()), grasp: sf.grasp, own: std::mem::take(&mut sf.self_mask), look: j.bufs.1.look.take().filter(|_| j.do_seg) };
     (f, j.bufs)
 }
 
@@ -919,7 +919,7 @@ impl Driver {
             let wk = wk.clone();
             std::thread::Builder::new().name("look".into()).spawn_scoped(sc, move || {
                 for mut f in lrx {
-                    if !f.lost && ident::ready(f.w, f.h) {
+                    if f.look.is_none() && !f.lost && !ident::shared() && ident::ready(f.w, f.h) {
                         f.look = ident::features(&f.rgb, f.w, f.h, f.dets.is_some());
                     }
                     let _ = otx.send(f);

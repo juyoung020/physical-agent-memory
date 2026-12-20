@@ -44,6 +44,19 @@ Deviations from the official usage: none in preprocessing, resolution or the ada
 
 The C-RADIOv4 checkpoint does not come with the SigLIP2-g text tower, so names and text search keep using the SigLIP2 photo vectors and text vocabulary (`embed.rs`); the `siglip2-g` summary and patch outputs are available from `heads()` for when that text tower is added.
 
+## One RADIO pass for masks and identity
+
+With the RADIO → SAM 3 segmenter (the default, `seg.rs` `RadioSam3`) the segmenter's RADIO run, the photo stretched to 1152 × 1152, also gives the identity features: its spec selects the `dino_v3_7b` head (`#dino_v3_7b`), and right after the run `ident::from_vit` takes the head's unit features on the 72 × 72 grid and that RADIO's propagation top-5 (`SegRaw::look` → `Frame::look`). A photo pixel (x, y) falls in patch (x · 72 / w, y · 72 / h). The identity side then loads and runs no RADIO of its own. With another segmenter (FastSAM, `--seg`) identity loads its own RADIO at the photo size (640 × 480, 40 × 30 patches) on first use and runs it on the `look` thread.
+
+On the four real recordings with RADIO → SAM 3 masks (stability 0.9, no mask cache):
+
+| | identity features | RADIO passes a frame | identity cost a frame | id switches / object / min (four recordings) | mean |
+|---|---|---|---|---|---|
+| shared (default) | segmenter's 1152² pass, 72 × 72 | 1 | propagation 68–70 ms | 1.33 · 3.02 · 1.49 · 0.47 | 1.58 |
+| own | second RADIO at 640 × 480, 40 × 30 | 2 | RADIO 257–294 ms + propagation 16–18 ms, +1.2 GB GPU | 1.13 · 2.67 · 0.99 · 0.44 | 1.31 |
+
+The shared pass switches ids slightly more often (1.58 vs 1.31 a minute per object) and saves a second RADIO (about 270 ms a frame on the busy GPU) and 1.2 GB of GPU memory; it is the default because one RADIO pass is what the live pipeline can afford.
+
 ## Tracks (`ident.rs`)
 
 Every frame goes through the backbone once.
@@ -78,7 +91,7 @@ Apart from nested pieces, objects detected as separate masks in the same frame a
 ## Moved objects
 
 - **Carried by the gripper**: the arm stream says which object the jaws hold (`held.rs`, the grasp in the frame header); the memory moves that object's cells with the gripper and sets it down where it is released, so the id moves with it and the old place is empty (`Memory::hold` · `carry_to` · `release`).
-- **Moved by a person** (or anything else): when the camera sees through an object's old place to the desk (`check_missing`) the object becomes `carried` (a hand covered it shortly before) or `gone`. A new object that appears afterwards is the moved one when its size is within 2× per axis, both SigLIP2 names agree when both are known, and its best record scores at least `MOVE_COS` 0.7 against the old object's gallery (cosine plus up to 0.05 for a similar viewing direction). If the matched record has a SigLIP2 vector, the new object's SigLIP2 vector must agree (cosine ≥ 0.6); while that vector is still being computed (up to 3 s) the link waits. The new object takes the old id, its records are added to the gallery, and the old entry is removed (`moved_from` keeps the old place).
+- **Moved by a person** (or anything else): when the camera sees through an object's old place to the desk (`check_missing`) the object becomes `carried` (a hand covered it shortly before) or `gone`. A new object that appears afterwards is the moved one when its size is within 3× per axis, both SigLIP2 names agree when both are known, and its best record scores at least `MOVE_COS` 0.7 against the old object's gallery (cosine plus up to 0.05 for a similar viewing direction). If the matched record has a SigLIP2 vector, the new object's SigLIP2 vector must agree (cosine ≥ 0.6); while that vector is still being computed (up to 3 s) the link waits. The new object takes the old id, its records are added to the gallery, and the old entry is removed (`moved_from` keeps the old place).
 - **Twins**: an object whose old place still shows it never becomes `carried`/`gone`, so two identical objects (two caps) stay two objects.
 
 ## Overlay and id switches

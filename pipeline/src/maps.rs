@@ -1803,7 +1803,7 @@ impl Memory {
                     [xy[0], xy[1], o.extent[2]]
                 };
                 let (sa, sb) = (sz(a), sz(b));
-                if (0..3).any(|q| { let r = sa[q] / sb[q].max(1e-3); !(1.0 / 2.0..=2.0).contains(&r) }) {
+                if (0..3).any(|q| { let r = sa[q] / sb[q].max(1e-3); !(1.0 / 3.0..=3.0).contains(&r) }) {
                     continue;
                 }
                 if a.state == "gone" && !arrived(&self.bare, b) {
@@ -2122,33 +2122,16 @@ fn same_thing(a: &Obj, b: &Obj, _inter: usize, _sup: f64) -> bool {
     if cos.is_some() && a.n_obs.min(b.n_obs) < MERGE_OBS {
         return false;
     }
-    let t = tune();
     let (big, small) = if a.support.len() >= b.support.len() { (a, b) } else { (b, a) };
     let vol = shape_cover(big, small).unwrap_or(0.0);
     let ok = match cos {
-        Some(c) => (ovl >= t[0] && c >= t[1]) || (adj >= t[2] && c >= t[3] && small.solid().len() >= 3 && within(&union_ext(a, b), PIECE_MAX)) || (vol >= VOL_IN && c >= t[4] && within(&union_ext(a, b), PIECE_MAX)),
+        Some(c) => (ovl >= SURF_OVL && c >= SAME_COS) || (adj >= ADJ_OVL && c >= ADJ_COS && small.solid().len() >= 3 && within(&union_ext(a, b), PIECE_MAX)) || (vol >= VOL_IN && c >= VOL_COS && within(&union_ext(a, b), PIECE_MAX)),
         None => iou >= SURF_IOU || (vol >= VOL_IN && within(&union_ext(a, b), PIECE_MAX)),
     };
     if ok {
         common::info!("merge: #{}({} 회) + #{}({} 회) 표면 겹침 {ovl:.2} 맞닿음 {adj:.2} IoU {iou:.2} 생김새 {}", a.id, a.n_obs, b.id, b.n_obs, cos.map_or("-".to_string(), |c| format!("{c:.2}")));
     }
     ok
-}
-
-/// 실험용 문턱(PAM_TUNE="표면 겹침,코사인,맞닿음,코사인,부피 코사인")
-fn tune() -> [f32; 5] {
-    static T: std::sync::OnceLock<[f32; 5]> = std::sync::OnceLock::new();
-    *T.get_or_init(|| {
-        let mut t = [SURF_OVL, SAME_COS, ADJ_OVL, ADJ_COS, VOL_COS];
-        if let Ok(v) = std::env::var("PAM_TUNE") {
-            for (k, x) in v.split(',').enumerate().take(5) {
-                if let Ok(f) = x.parse() {
-                    t[k] = f;
-                }
-            }
-        }
-        t
-    })
 }
 
 /// b 의 점(칸 평균) 가운데 a 의 완성 부피 안(칸 하나 여유)인 몫. a 에 완성 모양이 없으면 None
