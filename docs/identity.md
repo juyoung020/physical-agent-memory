@@ -86,7 +86,7 @@ Two objects are merged on shared 3D surface and volume plus appearance. Appearan
 - **Touching surface**: at least 45 % of the smaller object's solid cells (3 or more) touch the larger object's cells (within one 2 cm cell, `ADJ_OVL`), the cosine is ≥ 0.8 (`ADJ_COS`) and the two fit one desk object (`PIECE_MAX`).
 - **Completed volume**: at least 80 % of the smaller object's points lie inside the larger object's completed shape (`VOL_IN`, the hidden side filled by shape completion), the cosine is ≥ 0.6 (`VOL_COS`) and the two fit one desk object.
 
-Apart from nested pieces, objects detected as separate masks in the same frame at least twice (`APART_N`) are never merged, and held objects merge with nothing until released.
+Apart from nested pieces, objects detected as separate masks in the same frame at least twice (`APART_N`) are never merged. A frame counts only when the two masks do not overlap: when at least half of the smaller mask lies inside the other (`MASK_NEST`), the segmenter gave an object and a part of it (the point grid returns the whole, part and sub-part masks of each point), so that frame is left out. Identical mugs side by side have disjoint masks and keep counting, and held objects merge with nothing until released.
 
 ## Moved objects
 

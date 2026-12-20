@@ -3355,6 +3355,34 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
     }
     EB.with(|c| c.set(eb));
     OS.with(|c| c.set((valid, pix, zs, pts)));
+    // 한 장면에서 서로 겹친 마스크 짝(작은 쪽 화소의 MASK_NEST 이상이 큰 쪽): 점 격자 분할이 물체 전체와 그 부분(장난감 차의 바퀴 · 지붕)을 함께 낸 것.
+    // 그 장면은 두 물체가 '따로 보인' 장면으로 세지 않는다(나란히 놓인 같은 머그 셋의 마스크는 서로 겹치지 않음)
+    if let Some(ds) = dets {
+        let area: Vec<usize> = ds.iter().map(|d| d.mask.iter().filter(|&&b| b).count()).collect();
+        for i in 0..ds.len() {
+            for j in i + 1..ds.len() {
+                let (Some(a), Some(b)) = (ids[i], ids[j]) else { continue };
+                if a == b {
+                    continue;
+                }
+                let (p, q) = (&ds[i], &ds[j]);
+                let (x0, y0, x1, y1) = (p.box_[0].max(q.box_[0]), p.box_[1].max(q.box_[1]), p.box_[2].min(q.box_[2]), p.box_[3].min(q.box_[3]));
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                let at = |d: &seg::Det, x: i32, y: i32| d.mask[((y - d.box_[1]) * (d.box_[2] - d.box_[0]) + x - d.box_[0]) as usize];
+                let mut inter = 0;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        inter += (at(p, x, y) && at(q, x, y)) as usize;
+                    }
+                }
+                if inter as f32 >= maps::MASK_NEST * area[i].min(area[j]).max(1) as f32 {
+                    mem.mark_nested(a, b);
+                }
+            }
+        }
+    }
     if dets.is_some() && map_ok {
         mem.check_missing(&seen, k, &r, &pwc, depth, w, h, floor_z, cover.as_deref(), t);
     }

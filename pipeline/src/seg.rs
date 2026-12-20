@@ -421,10 +421,14 @@ pub fn indoor(cls: usize) -> bool {
 /// 겹친 몫 = 겹친 화소 / (마스크 · 덩어리 중 작은 쪽 화소): 턱 하나를 덮고 옆으로 번진 마스크(1 에 가까움)와 턱 일부만 잡은 마스크(1)는 로봇,
 /// 턱 가장자리에 조금 걸친 물체 마스크(작음)는 물체
 pub const SELF_OVL: f32 = 0.5;
+/// 두 턱 사이 칸에 든 몫이 이 이상이고 사진 아래 가장자리에 닿은 마스크는 턱 사이로 보이는 책상
+pub const BETWEEN_JAWS: f32 = 0.8;
+/// 턱으로 치는 자기 화소 덩어리의 최소 크기(사진 화소의 몫)
+const JAW_MIN: f32 = 0.01;
 
 /// 로봇 자기 화소(slam::stream::SELF_MASK 비트, w × h 영상)에 그려진 검출을 뺀다: 분할 모델은 손목 카메라에 늘 보이는 턱을 물체로 잡고
 /// 그 마스크는 턱 옆에 보이는 것(책상 위 여러 물체)까지 번진다. 턱 화소는 깊이가 지워져 있어 번진 화소만 남아 여러 물체를 한 물체로 묶었다.
-/// 반환: 뺀 검출 수
+/// 두 턱 사이로 보이는 책상 쐐기 마스크도 뺀다(BETWEEN_JAWS). 반환: 뺀 검출 수
 pub fn drop_self(dets: &mut Vec<Det>, bits: &[u8], w: usize, h: usize) -> usize {
     if bits.is_empty() || dets.is_empty() {
         return 0;
@@ -453,21 +457,50 @@ pub fn drop_self(dets: &mut Vec<Det>, bits: &[u8], w: usize, h: usize) -> usize 
         }
         size.push(n);
     }
+    // 두 턱 사이: 가장 큰 덩어리 둘이 한 줄에 함께 있으면 그 줄에서 왼 턱 오른 끝과 오른 턱 왼 끝 사이 칸(줄마다 [l, r), 없으면 빈 구간)
+    let mut gap = vec![(0usize, 0usize); h];
+    let mut big: Vec<usize> = (0..size.len()).filter(|&c| size[c] as f32 >= JAW_MIN * (w * h) as f32).collect();
+    big.sort_by(|&a, &b| size[b].cmp(&size[a]));
+    if big.len() >= 2 {
+        let (ca, cb) = (big[0] as u32, big[1] as u32);
+        for (y, g) in gap.iter_mut().enumerate() {
+            let row = &comp[y * w..(y + 1) * w];
+            let (mut a0, mut a1, mut b0, mut b1) = (usize::MAX, 0, usize::MAX, 0);
+            for (x, &c) in row.iter().enumerate() {
+                if c == ca {
+                    (a0, a1) = (a0.min(x), x);
+                } else if c == cb {
+                    (b0, b1) = (b0.min(x), x);
+                }
+            }
+            if a0 == usize::MAX || b0 == usize::MAX {
+                continue;
+            }
+            *g = if a1 < b0 { (a1 + 1, b0) } else if b1 < a0 { (b1 + 1, a0) } else { (0, 0) };
+        }
+    }
     let before = dets.len();
     let mut hit = vec![0usize; size.len()];
     dets.retain(|d| {
         let [x1, y1, x2, _] = d.box_.map(|v| v.max(0) as usize);
         let bw = x2.saturating_sub(x1).max(1);
         hit.iter_mut().for_each(|c| *c = 0);
-        let mut n = 0;
+        let (mut n, mut between, mut edge) = (0, 0, false);
         for (j, _) in d.mask.iter().enumerate().filter(|(_, b)| **b) {
             n += 1;
-            let c = comp[(y1 + j / bw) * w + x1 + j % bw];
+            let (x, y) = (x1 + j % bw, y1 + j / bw);
+            let c = comp[y * w + x];
             if c != u32::MAX {
                 hit[c as usize] += 1;
             }
+            if (gap[y].0..gap[y].1).contains(&x) {
+                between += 1;
+            }
+            edge |= y + 1 >= h;
         }
-        !hit.iter().zip(&size).any(|(&i, &p)| i as f32 >= SELF_OVL * n.min(p).max(1) as f32)
+        // 두 턱 사이로 보이는 책상(아래 가장자리까지 이어진 쐐기): 분할이 물체로 내고, 모델 깊이는 턱 가까이에서 책상을 몇 cm 띄워 물체로 남았다
+        let wedge = edge && between as f32 >= BETWEEN_JAWS * n.max(1) as f32;
+        !wedge && !hit.iter().zip(&size).any(|(&i, &p)| i as f32 >= SELF_OVL * n.min(p).max(1) as f32)
     });
     before - dets.len()
 }
@@ -935,6 +968,10 @@ mod tests {
         // 자기 화소가 없는 입력(실물 팔이 아닌 스트림)은 그대로
         let mut e = vec![rect(0, 0, 20, 10)];
         assert_eq!(drop_self(&mut e, &[], w, h), 0);
+        // 두 턱 사이로 보이는 책상(아래 가장자리까지 이어진 쐐기)은 뺌, 턱 끝 사이의 물체(아래 가장자리에 안 닿음)는 남김
+        let mut f = vec![rect(4, 5, 14, 10), rect(5, 5, 13, 8)];
+        assert_eq!(drop_self(&mut f, &bits, w, h), 1);
+        assert_eq!(f[0].box_, [5, 5, 13, 8]);
     }
 
     #[test]
