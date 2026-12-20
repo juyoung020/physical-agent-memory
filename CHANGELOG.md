@@ -161,6 +161,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- **호환 변경:** `ondevice` on the PC segments with C-RADIOv4 → SAM 3 by default: RADIO's `sam3` adaptor in place of SAM 3's vision trunk, SAM 3's point task on a 32 × 32 point grid, no text prompt ([docs/sam3.md](docs/sam3.md)); `--seg models/fastsam/FastSAM-x.safetensors` selects FastSAM-x.
+- `pam-arm scan` builds the ground-truth-depth map and the model-depth map one after the other, so two maps never hold the GPU at once.
+- SAM 3's point grid runs about 3–5× faster with the same masks (first-layer image projections once per image, grid tokens built once, kept masks decoded again instead of storing every candidate).
 - **호환 변경:** Objects merge only on shared or touching 3D surface plus matching appearance, and a moved object is re-linked by its appearance gallery (with a SigLIP2 check) instead of the photo vector alone.
 - `pick-real` takes a gripper stopped more than 15 ticks (was 30) past the empty stop as held, so a squeezed sponge is not taken for an empty close.
 - **호환 변경:** `ondevice` on the PC segments with FastSAM-x (YOLOv8x-seg, weights `models/fastsam/FastSAM-x.safetensors`) on PAM's own CUDA kernels instead of ObjectSAM, with TrackGraph's settings (long side 736, score 0.55, NMS IoU 0.85, masks at photo resolution); `--conf` defaults to 0.55 with FastSAM and `--seg ObjectSAM-416_640.onnx` still selects ObjectSAM.

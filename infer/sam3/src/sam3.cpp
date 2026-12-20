@@ -34,7 +34,7 @@ Sam3::Sam3(const std::string& dir, const Options& o) : o_(o) {
                 size_t(NP) * kP * 256 * 2 + NP * kP * 6 + 512 + size_t(std::max(max_out_, OB)) * 82944 * 4 +
                 size_t(TB) * 1008 * 1008 * 4 + size_t(TB) * 1152 * 1152 * 4 + size_t(16) * 1280 * 720 + kQ * 4 + kQ * 256 * 2 +
                 size_t(TB) * nk_max * 64 * 2 * 2 + size_t(TB) * kTok * 256 * 2 * 2 + size_t(TB) * kTok * 64 * 2 + size_t(TB) * 82944 * 4 + TB * 4 +
-                size_t(kTok) * 1024 * 4 + size_t(kAmgPts) * 8 * 256 * 2 + size_t(kTok) * 256 * 2 + size_t(kAmgCap) * 82944 * 4 + size_t(OB) * 96 +
+                size_t(kTok) * 1024 * 4 + size_t(kAmgPts) * 8 * 256 * 2 + size_t(kTok) * 256 * 2 + size_t(OB) * 8 * 256 * 2 + size_t(OB) * 96 +
                 (size_t(16) << 20);
   arena_.init(need, st_);
   text_pool_ = arena_.get<__half>(size_t(text_cap_) * kT * 256);
@@ -70,10 +70,11 @@ Sam3::Sam3(const std::string& dir, const Options& o) : o_(o) {
   feat_ = arena_.get<float>(size_t(kTok) * 1024);
   grid_tok_ = arena_.get<__half>(size_t(kAmgPts) * 8 * 256);
   amg_emb_ = arena_.get<__half>(size_t(kTok) * 256);
-  amg_ = arena_.get<float>(size_t(kAmgCap) * 82944);
+  ptok_ = arena_.get<__half>(size_t(OB) * 8 * 256);
   amg_st_ = arena_.get<int>(size_t(OB) * 4 * 6);
   S3_CUDA(cudaStreamSynchronize(st_.get()));
-  warmup();
+  // 글 프롬프트가 없으면(max_prompts 0: 등뼈 특징 → 점 격자만) SAM 3 비전 등뼈 · 글 인코더 · 검출기 가중치를 올리지 않음(처음 쓸 때 올림)
+  if (o.max_prompts > 0) warmup();
 }
 
 // 시작할 때 한 번: 빈 사진으로 모든 단계를 돌려 가중치를 다 올리고(이후 프레임 중 할당 없음) 커널 설정을 마침
@@ -593,7 +594,7 @@ void Sam3::everything(const float* feat, int w, int h, const AmgOpts& a, std::ve
   constexpr int A = 82944;  // 288²
   struct Cand {
     float score;
-    int slot;
+    int p, k;    // 격자 점 번호 · 마스크 토큰(1–3)
     int box[4];  // 사진 화소 x0 y0 x1 y1(끝 화소 포함 = SAM batched_mask_to_box)
   };
   std::vector<Cand> cand;
@@ -628,10 +629,7 @@ void Sam3::everything(const float* feat, int w, int h, const AmgOpts& a, std::ve
         const float s = sig(iou[i * 4 + k]);
         const int* q = &st[(size_t(i) * 4 + k) * 6];
         if (!(s > a.pred_iou_thresh) || q[1] == 0 || double(q[0]) / q[1] < a.stability_thresh || q[4] <= q[2]) continue;
-        S3_CHECK(int(cand.size()) < kAmgCap, "everything: more than %d candidate masks", kAmgCap);
-        Cand c{s, int(cand.size()), {q[2], q[3], q[4] - 1, q[5] - 1}};
-        S3_CUDA(cudaMemcpyAsync(amg_ + size_t(c.slot) * A, d.masks + (size_t(i) * 4 + k) * A, A * 4, cudaMemcpyDeviceToDevice, st_.get()));
-        cand.push_back(c);
+        cand.push_back(Cand{s, p0 + i, k, {q[2], q[3], q[4] - 1, q[5] - 1}});
       }
   }
   // 상자 NMS(torchvision: 점수 큰 순, IoU > 문턱이면 뺌, 넓이 = (x1 − x0)(y1 − y0))
@@ -652,12 +650,21 @@ void Sam3::everything(const float* feat, int w, int h, const AmgOpts& a, std::ve
     if (!dup) keep.push_back(&c);
   }
   S3_CHECK(int(keep.size()) <= max_out_, "everything: %d masks after NMS (max %d)", int(keep.size()), max_out_);
-  for (size_t i = 0; i < keep.size(); ++i) {
-    S3_CUDA(cudaMemcpyAsync(lr_ + i * A, amg_ + size_t(keep[i]->slot) * A, A * 4, cudaMemcpyDeviceToDevice, st_.get()));
+  // 남은 마스크의 로짓: 남은 점만 다시 디코드(점마다 디코더는 다른 점과 따로 = 같은 값). 후보 로짓을 다 들고 있지 않아도 됨
+  for (size_t i0 = 0; i0 < keep.size(); i0 += B) {
+    const int b = int(std::min<size_t>(B, keep.size() - i0));
+    for (int j = 0; j < b; ++j)
+      S3_CUDA(cudaMemcpyAsync(ptok_ + size_t(j) * 8 * 256, grid_tok_ + size_t(keep[i0 + j]->p) * 8 * 256, 8 * 256 * 2, cudaMemcpyDeviceToDevice, st_.get()));
+    G("amg-keep:" + std::to_string(b), [&] { net_->sam_decode(b, amg_emb_, nullptr, ptok_, true); });
+    const DecOut d = net_->dec_buffers();
+    for (int j = 0; j < b; ++j)
+      S3_CUDA(cudaMemcpyAsync(lr_ + (i0 + j) * A, d.masks + (size_t(j) * 4 + keep[i0 + j]->k) * A, A * 4, cudaMemcpyDeviceToDevice, st_.get()));
+  }
+  for (const Cand* k : keep) {
     Instance in;
     in.prompt = 0;
-    in.score = keep[i]->score;
-    for (int j = 0; j < 4; ++j) in.box[j] = float(keep[i]->box[j] + (j >= 2));
+    in.score = k->score;
+    for (int j = 0; j < 4; ++j) in.box[j] = float(k->box[j] + (j >= 2));
     out.push_back(std::move(in));
   }
   tm_.detect_ms = float(now_ms() - t1);

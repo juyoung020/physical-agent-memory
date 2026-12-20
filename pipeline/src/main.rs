@@ -1,6 +1,6 @@
 //! 손카메라 영상 + 포즈 → 점유 지도·3D 점 지도·물체 기억·씬그래프(방·엣지) → 기억 폴더(view.json, sgview 가 읽음).
 //!
-//!   ondevice --tum data/tum/<seq> --out data/memory/<name> [--seg <분할 모델>(PC 기본 FastSAM-x, 보드 ObjectSAM)] [--embed <SigLIP2>] [--vocab <이름 표>] [--every 5] [--conf 0.55 FastSAM · 0.35 ObjectSAM] [--live 1] [--no-skip] [--loop]
+//!   ondevice --tum data/tum/<seq> --out data/memory/<name> [--seg <분할 모델>(PC 기본 RADIO → SAM 3 모델 폴더 models/sam3, FastSAM-x 파일도 됨, 보드 ObjectSAM)] [--embed <SigLIP2>] [--vocab <이름 표>] [--every 5] [--conf 0.55 FastSAM · 0.35 ObjectSAM] [--live 1] [--no-skip] [--loop]
 //!   ondevice --slam "<위치 인자>" --out <dir> [--serve "<포트> [뷰어 인자]" [--save-every S]] ...   (위치 프로그램을 같은 프로세스에서, docs/bridge.md)
 //!   ondevice --stream <파일|-> --out <dir> ...   (녹화한 장면 스트림)
 //!   ondevice slam <위치 인자> · ondevice view <기억 폴더> [뷰어 인자]
@@ -498,7 +498,8 @@ fn up_normal(depth: &Depth, w: usize, h: usize, k: [f64; 4], r: &M3, floor_only:
     Some(mv(r, &best_n))
 }
 
-/// 기본 모델: 분할(PC = FastSAM-x models/fastsam/FastSAM-x.safetensors, 보드 = ObjectSAM, 둘 다 물체만 · 이름 없음) + SigLIP2 사진 벡터 + 실내 이름 표(vocab/indoor.voc).
+/// 기본 모델: 분할(PC = C-RADIOv4 → SAM 3 점 격자 자동 마스크 models/sam3 + models/radio/C-RADIOv4-SO400M, `--seg models/fastsam/FastSAM-x.safetensors` 로 FastSAM,
+/// 보드 = ObjectSAM, 모두 물체만 · 이름 없음) + SigLIP2 사진 벡터 + 실내 이름 표(vocab/indoor.voc).
 /// 모델 파일 = common::models::find(모델 폴더들 차례). `--embed off` · `--vocab off` 로 끔.
 /// `--seg` 에 YOLO 분할 모델(파일 이름에 yolo, COCO 80 종)을 주면 물체 이름은 검출 클래스로 붙는다.
 mod models {
@@ -512,6 +513,11 @@ mod models {
         if cfg!(feature = "dxrt") {
             first(vec![find("objectsam-416_640.dxnn"), find("ObjectSAM-416_640.onnx")])
         } else {
+            // RADIO → SAM 3(SAM 3 모델 폴더 + C-RADIOv4 등뼈 · 적응 머리), 없으면 FastSAM, 그다음 ObjectSAM
+            let sam3 = find("sam3/model.safetensors");
+            if sam3.exists() && find("radio/C-RADIOv4-SO400M/adaptors.safetensors").exists() {
+                return sam3.parent().unwrap().to_string_lossy().into_owned();
+            }
             first(vec![find("fastsam/FastSAM-x.safetensors"), find("ObjectSAM-416_640.onnx")])
         }
     }

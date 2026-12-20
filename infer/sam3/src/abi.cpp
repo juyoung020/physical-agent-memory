@@ -21,7 +21,7 @@ static Sam3::Options opts_of(const sam3_opts* o) {
   Sam3::Options so;
   so.max_objs = 6;
   if (o) {
-    if (o->max_prompts > 0) so.max_prompts = o->max_prompts;
+    if (o->max_prompts >= 0) so.max_prompts = o->max_prompts;
     if (o->max_objs > 0) so.max_objs = o->max_objs;
     so.tracker = o->tracker != 0;
     if (o->max_tracks > 0) so.max_tracks = o->max_tracks;

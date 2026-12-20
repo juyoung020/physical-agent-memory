@@ -11,7 +11,7 @@ struct RawCtx {
 }
 #[repr(C)]
 pub struct Opts {
-    /// 검출기 한 번에 도는 프롬프트 수(0 = 기본 4)
+    /// 검출기 한 번에 도는 프롬프트 수(0 = 글 프롬프트 없음: 점 격자만, SAM 3 비전 등뼈 · 글 · 검출 가중치를 안 올림)
     pub max_prompts: c_int,
     /// 추적기 한 번에 도는 물체 수(0 = 기본 6)
     pub max_objs: c_int,
@@ -35,9 +35,10 @@ impl Default for Opts {
     }
 }
 impl Opts {
-    /// 글 없이 모두 분할(`Sam3::everything`)용: 마스크 디코더를 점 batch 개씩 묶어 돌림. 작업 판은 묶음 점 하나당 약 26 MB
+    /// 글 없이 모두 분할(`Sam3::everything`)용: 마스크 디코더를 점 batch 개씩 묶어 돌림. 작업 판은 160 MB(목) + 묶음 점 하나당 약 26 MB
     pub fn everything(batch: usize) -> Opts {
-        Opts { max_objs: batch as c_int, work_mb: 300 + 26 * batch, ..Opts::default() }
+        // 글 프롬프트 없음(max_prompts 0): SAM 3 비전 등뼈 · 글 인코더 · 검출기 가중치를 GPU 에 올리지 않음
+        Opts { max_prompts: 0, max_objs: batch as c_int, work_mb: 160 + 26 * batch, ..Opts::default() }
     }
 }
 #[repr(C)]

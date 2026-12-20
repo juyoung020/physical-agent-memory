@@ -42,3 +42,16 @@ Timing (RTX 5070 Ti, 640 × 480, 9 prompts): from features 150–330 ms per fram
 | `vocab/indoor.txt` names (131) | 9.0 | 10/24 (0 · 2/6 · 7/14 · 1/1 · 0) | 69 | 2446 |
 | `everything`, 16 × 16 points | 5.9 | 11/24 (2/2 · 3/6 · 5/14 · 0 · 1/1) | 46 | 370 |
 | `everything`, 32 × 32 points | 7.8 | 14/24 (2/2 · 5/6 · 6/14 · 0 · 1/1) | 62 | 1500 |
+
+## In the live map (default segmenter)
+
+`ondevice` on the PC segments with C-RADIOv4 → SAM 3 when `models/sam3` and `models/radio/C-RADIOv4-SO400M/adaptors.safetensors` are present (`pipeline/src/seg.rs`, `RadioSam3`): the RADIO backbone (`gpu::vit::Vit::open_at(…, 1152, 1152)`, the photo stretched like the official SAM 3 processor) gives the `sam3` adaptor output, and `Sam3::everything` runs the 32 × 32 point grid on it in batches of 16 points. Only SAM 3's tracker neck and mask decoder are loaded (`Opts::everything`, no text prompts). `--seg models/fastsam/FastSAM-x.safetensors` selects FastSAM-x.
+
+Point-grid speed, 10 frames from features, outputs byte-identical before and after (GPU shared with another job at 60–90 %, so the times are upper bounds):
+
+| | ms / frame |
+|---|---|
+| before: every point projects the image side again, tokens built per batch, stability on all masks, all candidate logits kept | 3072 |
+| after: first-layer image projections once per image, grid tokens built once, stability only for masks past the IoU threshold, kept masks decoded again instead of storing every candidate | 620–1040 |
+
+GPU memory in `ondevice`: about 4.7 GB with RADIO → SAM 3 (SAM 3 about 1.8 GB, the 1152 RADIO pass and the identity RADIO pass the rest), 1.9 GB with FastSAM-x.

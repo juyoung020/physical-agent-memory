@@ -172,7 +172,7 @@ Visibility is one 64-bit `atomicMin` per pixel on (depth bits, triangle id), so 
 
 ## Segmentation (`gpu/cuda/seg.cu`)
 
-`ondevice` on an x86_64 PC segments with FastSAM-x (`models/fastsam/FastSAM-x.safetensors`, the YOLOv8x-seg network with one class) on these kernels. `--seg <file>.onnx` runs ObjectSAM (`ObjectSAM-416_640.onnx`, a YOLO26-seg style network with an end-to-end head) on the same kernels instead; the Pi 5 board runs ObjectSAM as `.dxnn` on the DX-M1 NPU.
+`ondevice` on an x86_64 PC segments with C-RADIOv4 → SAM 3 by default ([docs/sam3.md](sam3.md)); `--seg models/fastsam/FastSAM-x.safetensors` runs FastSAM-x (`models/fastsam/FastSAM-x.safetensors`, the YOLOv8x-seg network with one class) on these kernels. `--seg <file>.onnx` runs ObjectSAM (`ObjectSAM-416_640.onnx`, a YOLO26-seg style network with an end-to-end head) on the same kernels instead; the Pi 5 board runs ObjectSAM as `.dxnn` on the DX-M1 NPU.
 
 **FastSAM graph.** `gpu/src/fastsam.rs` writes the YOLOv8-seg layer list (backbone, neck, `Segment` head) in code and reads the weights from the safetensors file, a one-time conversion of the Ultralytics release `FastSAM-x.pt` (v8.3.0) state dict to f32. Channel counts, bottleneck counts and the DFL bin count (26) come from the tensor shapes. Each convolution and its BatchNorm (eps from the file header) become one convolution at load time. The graph is built in the same node vocabulary as an ONNX graph and goes through the same planner as ObjectSAM.
 

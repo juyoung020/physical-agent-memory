@@ -2,7 +2,7 @@
 //!
 //! 1. 장면의 훑기 경로(`path grid | ring`)를 따라 손목 카메라 사진 · 정답 깊이를 그리고, 깊이 모델을 돌려 두 스트림을 쓴다:
 //!    `data/sim/<이름>/gt.mmf`(정답 깊이) · `model.mmf`(모델 깊이). 장면마다 모델 깊이를 정답과 비교해 `depth_eval.json`.
-//! 2. `ondevice` 둘을 띄워 각 스트림으로 기억을 쌓는다(`data/memory/<이름>_gt` · `_model`, 뷰어 포트 둘).
+//! 2. `ondevice` 를 스트림마다 차례로 띄워(정답 → 모델 깊이) 기억을 쌓는다(`data/memory/<이름>_gt` · `_model`, 뷰어 포트 둘).
 //! 3. 다 쌓이면 기억마다 물체 검사(`check.json`)와 표면 품질(`quality/`)을 내고 두 지도를 한 표로 견준다.
 //! 4. 뷰어는 띄운 채로 둔다(`--exit` 면 측정 뒤 끝냄).
 //!
@@ -439,12 +439,14 @@ pub fn run(o: &Opt) -> Result<(), String> {
             eprintln!("이어 붓기 {}: 장 {frames} · 스트림 {:.0} 초 · 부은 시간 {done:.0} 초", ["정답", "모델"][i], frames as f64 * 0.1);
         }
     } else {
+        // 정답 깊이 → 모델 깊이 차례로(RADIO → SAM 3 분할이 한 프로세스에 GPU 약 5 GB: 둘을 함께 띄우면 GPU 를 나눠 쓰는 다른 작업이 밀림)
+        eprintln!("기억 쌓는 중(장면 {n} 장, 초당 10 장, 정답 → 모델 깊이 차례로): 뷰어 http://<pc>:{}/?desk (모델 깊이) · :{}/?desk (정답 깊이)", o.ports[1], o.ports[0]);
         for i in 0..2 {
             kids.push(spawn(o, Some(&streams[i]), &mems[i], o.ports[i], &logs[i], o.exit)?);
-        }
-        eprintln!("기억 쌓는 중(장면 {n} 장, 초당 10 장): 뷰어 http://<pc>:{}/?desk (모델 깊이) · :{}/?desk (정답 깊이)", o.ports[1], o.ports[0]);
-        for i in 0..2 {
             wait_done(&logs[i], &mut kids[i])?;
+            if o.exit {
+                let _ = kids[i].wait(); // 다음 것을 띄우기 전에 GPU 를 돌려받음
+            }
         }
     }
     // 대본이 물체를 옮긴 장면: 끝 자리로 놓은 장면 파일(final.txt)이 판정의 진짜 장면

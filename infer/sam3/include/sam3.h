@@ -10,7 +10,7 @@ extern "C" {
 typedef struct sam3_ctx sam3_ctx;
 
 typedef struct {
-  int max_prompts; /* 검출기 한 번에 도는 프롬프트 수(기본 4). 프롬프트가 더 많으면 나눠 돎 */
+  int max_prompts; /* 검출기 한 번에 도는 프롬프트 수(Rust 기본 4, 프롬프트가 더 많으면 나눠 돎). 0 = 글 프롬프트 없음(등뼈 특징 → 점 격자만) */
   int max_objs;    /* 추적기 한 번에 도는 물체 수(기본 6) */
   int tracker;     /* 1 = 검출 결과로 추적기 씨앗(기본), 0 = 검출만 */
   int max_tracks;  /* 동시에 추적하는 물체 수 상한(기본 16) */

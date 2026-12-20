@@ -139,10 +139,9 @@ class Sam3 {
   int* noobj_d_ = nullptr;
   __half *grid_tok_ = nullptr, *amg_emb_ = nullptr;  // 격자 점 디코더 토큰 [kAmgPts,8,256] · SAM1 과제 사진 임베딩 [5184,256]
   int grid_side_ = 0;                                // grid_tok_ 를 만든 격자 한 변
-  static constexpr int kAmgSide = 64, kAmgPts = kAmgSide * kAmgSide;
-  float* amg_ = nullptr;                         // 자동 마스크 후보 로짓 [kAmgCap, 288·288]
+  static constexpr int kAmgSide = 32, kAmgPts = kAmgSide * kAmgSide;
+  __half* ptok_ = nullptr;                       // 남은 마스크를 다시 디코드할 점 토큰 [max_objs,8,256]
   int* amg_st_ = nullptr;                        // 후보 판정 [max_objs·4, 6]
-  static constexpr int kAmgCap = 512;
   float* feat_ = nullptr;  // 등뼈 특징 [5184,1024] f32(segment_feat 입력 · trunk 출력)
   // 프레임 일 CUDA 그래프(열쇠 = 단계 + 모양). 같은 열쇠 세 번째부터는 띄우기만
   std::map<std::string, pam::Graph> graphs_;

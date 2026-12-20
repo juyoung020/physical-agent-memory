@@ -23,7 +23,36 @@ On rec_1797748402 the 158 masks fall in two groups by the larger of (share of th
 
 ## Segmenter
 
-The PC segments every frame with FastSAM-x on PAM's own CUDA kernels ([docs/gpu.md](gpu.md#segmentation-gpucudasegcu)), with TrackGraph's settings: long side 736, score > 0.55, box NMS IoU 0.85, masks at photo resolution. Each mask keeps its number within the frame (`Det::id`, score order), stored with the keyframe, so a later step can link masks between keyframes.
+The PC segments every frame with C-RADIOv4 → SAM 3 ([docs/sam3.md](sam3.md)): RADIO's `sam3` adaptor output for the photo stretched to 1152 × 1152 takes the place of SAM 3's vision trunk, and SAM 3's point task on a 32 × 32 point grid gives class-agnostic masks (SAM 2 automatic mask generator defaults). `--seg models/fastsam/FastSAM-x.safetensors` selects FastSAM-x (below). Each mask keeps its number within the frame (`Det::id`, score order), stored with the keyframe, so a later step can link masks between keyframes.
+
+### C-RADIOv4 → SAM 3 against FastSAM-x on the real recordings
+
+Replays of the four desk recordings as below (identity on, `--embed none --complete none`), map objects as extent in cm (observations):
+
+| recording | frames | jaw masks dropped (FastSAM → RADIO) | FastSAM-x | C-RADIOv4 → SAM 3 |
+|---|---|---|---|---|
+| rec_1797676668 | 25 | 138 → 39 | 7 × 6 × 5 (24), 7 × 7 × 5 (17), 11 × 13 × 4 (11), 9 × 6 × 4 (9), 9 × 8 × 3 (9), 13 × 6 × 5 (6) | 7 × 6 × 4 (11), 5 × 8 × 5 (8), 10 × 6 × 4 (6) |
+| rec_1797681090 | 29 | 166 → 72 | 6 × 11 × 10 (23), 6 × 4 × 4 (19), 4 × 6 × 4 (17), 9 × 10 × 4 (12), 13 × 7 × 8 (12), 6 × 7 × 3 (10), 13 × 12 × 9 (8), 10 × 6 × 5 (8), 4 × 12 × 14 (5), 8 × 12 × 11 (5) | 14 × 13 × 9 (26), 9 × 10 × 4 (10), 5 × 6 × 5 (5) |
+| rec_1797694824 | 30 | 172 → 94 | 16 × 18 × 12 (38), 3 × 6 × 5 (12), 5 × 6 × 2 (10), 5 × 6 × 3 (8), 8 × 5 × 3 (8), 3 × 2 × 4 (6), 5 × 5 × 2 (5), 4 × 5 × 3 (5) | 10 × 9 × 2 (27), 9 × 8 × 3 (13), 7 × 7 × 4 (8) |
+| rec_1797748402 | 50 | 166 → 106 | 26 × 10 × 2 (56), 8 × 7 × 3 (19), 5 × 5 × 1 (17), 3 × 3 × 3 (13), 18 × 18 × 11 (11), 5 × 12 × 2 (9), 16 × 5 × 6 (9) | 3 × 3 × 3 (14), 11 × 4 × 5 (10), 8 × 8 × 2 (8), 9 × 9 × 1 (6), 2 × 7 × 2 (6), 5 × 6 × 1 (5) |
+
+Each map object judged from its stored best view (crop and mask):
+
+| | FastSAM-x | C-RADIOv4 → SAM 3 |
+|---|---|---|
+| objects in the maps | 31 | 15 |
+| real desk objects found (cap, battery pack, multi-tap, junction box, boxes, calculator, pipe, packages) | 16 | 10 |
+| merged blobs (two or more objects in one) | 1 (pipe + cable + box) | 0 |
+| one object split into pieces | 0 | 1 (the black LED device, two pieces) |
+| background objects (paper, cables, desk area, far wall) | 14 | 4 |
+
+RADIO → SAM 3 keeps far fewer background pieces (4 against 14) and no blob, and finds the cap, battery pack, multi-tap, black boxes and pipe; it misses the calculator, the cardboard boxes and the small packages that FastSAM finds. The maps were not measured against true positions (the recordings have no ground truth in 3D).
+
+`docs/results/radio_sam3_map.gif`: rec_1797748402 replayed with C-RADIOv4 → SAM 3 in the viewer.
+
+### FastSAM-x
+
+FastSAM-x runs on PAM's own CUDA kernels ([docs/gpu.md](gpu.md#segmentation-gpucudasegcu)) with TrackGraph's settings: long side 736, score > 0.55, box NMS IoU 0.85, masks at photo resolution.
 
 Against Ultralytics 8.3.0 (`FastSAM-x.pt`, CPU, `retina_masks=True`) on 10 real wrist frames from the four recordings below: the same 132 masks, 0 of 1.47 million mask pixels differ, scores equal. Boxes are equal except where Ultralytics' FastSAM step snaps a box edge within 20 px to the photo border (boxes only; PAM uses the mask). The first kernel resizes the photo bit-exactly like OpenCV's `INTER_LINEAR`; a plain float bilinear changed 10 % of the input pixels by one level and moved scores by up to 0.03.
 
