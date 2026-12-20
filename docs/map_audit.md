@@ -15,28 +15,30 @@ observations merge, and how deletion works. Short answer:
 
 ### Regression gate baseline (`arm/gate.sh`, six scenes, both depths)
 
+Measured on master `567e760` (FastSAM-x segmentation) with the sweep fix for `mix1`, 2026-12-21, GPU shared with another `ondevice`.
+
 Yardstick: map completeness and F against the true surface the sweep saw within 0.1–1.2 m, keeping only surfaces that pass the point map's facing rule (`slam::stream::facing`).
 The scan photos look like the C270 and the joint values carry up to ± 15 ms of timing error (docs/sim.md, One-command scan); `still` holds the camera still and `desk_calib` is an arm whose joint zeros and camera mount differ from the MJCF, calibrated from its own sweep (docs/calibration.md).
 On `desk`, without the C270 look and the timing error the rows are the earlier ones (gt 9/10 · 12 mm · F 0.998, model 10/10 · 12 mm · F 0.980); the timing error alone takes gt completeness to 0.95, the C270 look alone takes model F to 0.94 and points off the desk area from 1 % to 5 %.
 
 | scene | depth | found | extra | xy err mm | height err mm | names ok | map acc. median mm | map completeness 2 cm | map F 2 cm | map points |
 |---|---|---|---|---|---|---|---|---|---|---|
-| desk | gt | 10/10 | 0 | 9 | 7 | 9/10 | 2.1 | 0.948 | 0.973 | 722,397 |
-| desk | model | 10/10 | 1 | 13 | 14 | 9/10 | 2.2 | 0.975 | 0.943 | 932,226 |
-| ring | gt | 7/10 | 3 | 33 | 7 | 3/7 | 2.1 | 0.962 | 0.981 | 658,060 |
-| ring | model | 6/10 | 6 | 30 | 10 | 3/6 | 2.2 | 0.844 | 0.872 | 666,400 |
-| mix1 | gt | 8/8 | 0 | 15 | 5 | 6/8 | 2.0 | 0.999 | 1.000 | 479,898 |
-| mix1 | model | 7/8 | 4 | 11 | 8 | 6/7 | 2.1 | 0.986 | 0.983 | 501,272 |
-| mix2 | gt | 7/7 | 1 | 26 | 9 | 4/7 | 2.0 | 0.998 | 0.999 | 720,652 |
-| mix2 | model | 7/7 | 2 | 24 | 14 | 3/7 | 2.2 | 0.994 | 0.989 | 794,972 |
-| still | gt | 4/4 | 0 | 13 | 7 | 2/4 | 1.9 | 1.000 | 0.999 | 163,040 |
-| still | model | 3/4 | 1 | 18 | 10 | 2/3 | 2.1 | 0.966 | 0.965 | 156,757 |
-| desk_calib | gt | 10/10 | 6 | 13 | 5 | 8/10 | 5.2 | 0.733 | 0.844 | 666,192 |
-| desk_calib | model | 10/10 | 4 | 18 | 13 | 6/10 | 2.2 | 0.726 | 0.834 | 635,688 |
-| clutter | gt | 13/18 | 0 | 16 | 7 | 11/13 | 2.2 | 0.954 | 0.976 | 875,377 |
-| clutter | model | 13/18 | 0 | 15 | 8 | 10/13 | 2.1 | 0.990 | 0.976 | 1,110,972 |
-| gaps | gt | 11/15 | 1 | 10 | 6 | 9/11 | 2.2 | 0.992 | 0.996 | 1,103,741 |
-| gaps | model | 11/15 | 1 | 9 | 7 | 9/11 | 2.1 | 0.887 | 0.913 | 1,191,499 |
+| desk | gt | 10/10 | 0 | 10 | 8 | 9/10 | 2.0 | 0.996 | 0.998 | 485,745 |
+| desk | model | 10/10 | 0 | 15 | 16 | 6/10 | 2.3 | 0.980 | 0.971 | 510,106 |
+| ring | gt | 9/10 | 7 | 33 | 16 | 4/9 | 2.1 | 0.966 | 0.983 | 582,204 |
+| ring | model | 8/10 | 6 | 40 | 15 | 3/8 | 2.5 | 0.768 | 0.816 | 567,505 |
+| mix1 | gt | 7/8 | 1 | 8 | 5 | 5/7 | 2.0 | 0.999 | 1.000 | 485,387 |
+| mix1 | model | 7/8 | 3 | 9 | 11 | 5/7 | 2.3 | 0.977 | 0.958 | 496,856 |
+| mix2 | gt | 6/7 | 2 | 22 | 7 | 2/6 | 2.0 | 0.996 | 0.998 | 585,573 |
+| mix2 | model | 7/7 | 4 | 21 | 15 | 4/7 | 2.5 | 0.983 | 0.958 | 663,553 |
+| still | gt | 3/4 | 0 | 11 | 8 | 3/3 | 1.9 | 0.998 | 0.999 | 203,868 |
+| still | model | 2/4 | 0 | 22 | 27 | 2/2 | 2.1 | 0.922 | 0.931 | 176,390 |
+| desk_calib | gt | 9/10 | 6 | 12 | 10 | 8/9 | 6.1 | 0.941 | 0.969 | 506,712 |
+| desk_calib | model | 10/10 | 4 | 13 | 13 | 5/10 | 2.3 | 0.956 | 0.957 | 550,838 |
+| clutter | gt | 14/18 | 0 | 19 | 11 | 9/14 | 2.1 | 0.909 | 0.952 | 644,692 |
+| clutter | model | 10/18 | 3 | 30 | 23 | 6/10 | 2.3 | 0.861 | 0.890 | 699,727 |
+| gaps | gt | 10/15 | 1 | 13 | 9 | 7/10 | 2.0 | 0.902 | 0.949 | 667,737 |
+| gaps | model | 11/15 | 0 | 24 | 20 | 6/11 | 2.1 | 0.873 | 0.923 | 707,061 |
 
 Missed objects: ring gt: toaster, backpack, bowl (out of reach); ring model: the same plus the pan. mix1 model: the pan. still model: the tape. desk_calib model: the crayons.
 
