@@ -196,9 +196,9 @@ pub const STEPS_PER_S: usize = 500;
 /// 팔 명령 간격(단계): 20 ms = 50 Hz. 물리에 넣는 ctrl 이 곧 실물 팔에 보낼 궤적 한 줄
 const CHUNK: usize = 10;
 pub const CMD_HZ: usize = STEPS_PER_S / CHUNK;
-/// 관절 속도(rad/s): 움직임의 최소 저크 꼭대기 속도 상한([`stream`]). 실물 서보(쌍둥이 팔 서보 모델)는 쉬는 자세에서 팔꿈치를
-/// 2 rad/s 로 곧바로 출발시키면 토크 한계에 걸려 80 틱 넘게 밀린다(충돌 정지)
-const JOINT_SPEED: f64 = 1.0;
+/// 관절 속도(rad/s): 움직임의 최소 저크 꼭대기 속도 상한([`stream`]). 실물 팔은 쉬는 자세에서 일어설 때 1 rad/s 꼭대기로도
+/// 팔꿈치가 83 틱 밀려 충돌 정지가 났다(2026-12-20, 부하 31 %). 0.5 rad/s 로 그 절반
+const JOINT_SPEED: f64 = 0.5;
 /// 닫기(쥐기) 구간 속도(rad/s): 실물에서 쥔 집기는 집게를 3 s 에 걸쳐 닫았다(빨리 닫으면 가벼운 물체를 굴린다)
 pub const GRIP_CLOSE_SPEED: f64 = 0.5;
 /// 물체가 자리 잡는 시간: 1 s
