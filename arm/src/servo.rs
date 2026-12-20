@@ -452,6 +452,19 @@ pub fn run(v: &[String]) -> Result<(), String> {
         grip: Mutex::new((Phase::Free, VecDeque::new())),
     });
     sh.read().ok_or("서보 6 개를 읽지 못함(전원 · 포트 · ID 1–6 확인)")?;
+    // 서보마다 제어 레지스터(읽기만): 최대 토크 16, P 21, D 22, I 23, 데드밴드 26 · 27, 가속 41. 시뮬 서보 모델을 맞출 때 쓴다
+    {
+        let mut b = sh.bus.lock().unwrap();
+        let regs: Vec<Value> = (1..=6u8)
+            .map(|id| {
+                let mut r = |a: u8, n: u8| b.read(id, a, n).map(|v| if n == 2 { v[0] as u32 | (v[1] as u32) << 8 } else { v[0] as u32 });
+                json!({"id": id, "max_torque": r(16, 2), "p": r(21, 1), "d": r(22, 1), "i": r(23, 1), "cw_dead": r(26, 1), "ccw_dead": r(27, 1), "acc": r(41, 1)})
+            })
+            .collect();
+        drop(b);
+        sh.log(&format!("registers {}", json!(regs)));
+        eprintln!("서보 레지스터: {}", json!(regs));
+    }
     serve(7755, sh.clone(), h_state)?;
     serve(7757, sh.clone(), h_move)?;
     sh.log("servo ready");
