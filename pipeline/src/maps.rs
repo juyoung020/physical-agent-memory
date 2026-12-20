@@ -387,9 +387,6 @@ pub const VOL_COS: f32 = 0.6;
 /// 안에 든 조각(함께 보였어도 합침): 작은 쪽 굳은 칸이 큰 쪽 칸과 같은 몫 · 생김새 코사인
 pub const NEST_OVL: f32 = 0.8;
 pub const NEST_COS: f32 = 0.8;
-/// 감싸 붙은 부분(함께 보였어도 합침): 작은 쪽 굳은 칸이 큰 쪽 칸 바로 옆인 몫 · 생김새 코사인
-pub const PART_ADJ: f32 = 0.6;
-pub const PART_COS: f32 = 0.88;
 /// 병합하려면 두 물체 모두 이만큼 이상 본 것
 pub const MERGE_OBS: u32 = 3;
 /// 관측 → 물체 찾기: 트랙 힌트 물체를 믿는 생김새 코사인 하한, 칸이 크게 겹치지 않은 후보를 버리는 코사인
@@ -2146,19 +2143,6 @@ fn same_thing(a: &Obj, b: &Obj, _inter: usize, _sup: f64) -> bool {
         common::info!("merge(nest): #{}({} 회) + #{}({} 회) 표면 겹침 {ovl:.2} 생김새 {c:.2}", a.id, a.n_obs, b.id, b.n_obs);
         return true;
     }
-    // 감싸 붙은 부분: 분할이 한 물체를 부분 마스크 여럿으로 늘 함께 낸 것(장난감 차 · 멀티탭 · 뚜껑). 작은 쪽 굳은 칸(3 개 이상)의
-    // PART_ADJ 이상이 큰 쪽 칸 바로 옆(2 cm 안)이고 생김새가 아주 닮음(PART_COS) · 합친 상자가 책상 물체 하나 안. 나란히 맞닿은 같은 물체 둘
-    // (똑같은 머그 셋)은 맞닿은 쪽 칸만 이웃이라 몫이 낮다
-    if let Some(c) = cos
-        && adj >= PART_ADJ
-        && c >= PART_COS
-        && a.n_obs.min(b.n_obs) >= MERGE_OBS
-        && (if a.support.len() <= b.support.len() { a } else { b }).solid().len() >= 3
-        && within(&union_ext(a, b), PIECE_MAX)
-    {
-        common::info!("merge(part): #{}({} 회) + #{}({} 회) 맞닿음 {adj:.2} 생김새 {c:.2}", a.id, a.n_obs, b.id, b.n_obs);
-        return true;
-    }
     if together_n(a, b) >= APART_N {
         return false;
     }
@@ -2932,34 +2916,6 @@ mod tests {
             assert_ne!(a, b);
             assert_eq!(m.merge_pass_with(&|id| Some(if id == a { at_cos(1.0) } else { at_cos(c) })), want, "cos {c}");
         }
-    }
-
-    /// 두 덩어리(따로 본 물체)를 세 장면에서 함께 따로 검출된 것으로 만든다(같은 장면 검출은 찾기가 칸으로 붙일 수 있어 세 장면 기록을 직접)
-    fn seen_together(x0: i32, nx: i32, y0: i32, ny: i32) -> (Memory, u32, u32) {
-        let mut m = Memory::new(0.012, 0.04);
-        let a = block(&mut m, "object", x0, nx);
-        (m.objs[0].state, m.objs[0].last_seen) = ("gone", -1.0);
-        let b = block(&mut m, "object", y0, ny);
-        m.objs[0].state = "seen";
-        for o in m.objs.iter_mut() {
-            o.n_obs = 3;
-            o.segs = vec![1, 2, 3];
-            o.support.values_mut().for_each(|v| *v = 3);
-            o.changed();
-        }
-        (m, a, b)
-    }
-
-    #[test]
-    fn hugging_part_merges_but_side_by_side_twins_stay_two() {
-        // 몸통(5 칸) 옆에 붙은 한 칸 부분: 늘 함께 검출됐어도 생김새가 아주 닮으면 한 물체
-        let (mut m, a, b) = seen_together(0, 5, 5, 1);
-        assert_ne!(a, b);
-        assert_eq!(m.merge_pass_with(&|_| Some(at_cos(1.0))), 1);
-        // 나란히 맞닿은 똑같은 두 물체(5 칸씩): 맞닿은 쪽 칸만 이웃이라 그대로 둘
-        let (mut m, a, b) = seen_together(0, 5, 5, 5);
-        assert_ne!(a, b);
-        assert_eq!(m.merge_pass_with(&|_| Some(at_cos(1.0))), 0);
     }
 
     #[test]

@@ -86,9 +86,7 @@ Two objects are merged on shared 3D surface and volume plus appearance. Appearan
 - **Touching surface**: at least 45 % of the smaller object's solid cells (3 or more) touch the larger object's cells (within one 2 cm cell, `ADJ_OVL`), the cosine is ≥ 0.8 (`ADJ_COS`) and the two fit one desk object (`PIECE_MAX`).
 - **Completed volume**: at least 80 % of the smaller object's points lie inside the larger object's completed shape (`VOL_IN`, the hidden side filled by shape completion), the cosine is ≥ 0.6 (`VOL_COS`) and the two fit one desk object.
 
-- **Hugging part**: at least 60 % of the smaller object's solid cells (3 or more) lie next to the larger object's cells (`PART_ADJ`), the cosine is ≥ 0.88 (`PART_COS`) and the two fit one desk object. This holds even when both were detected in the same frames: the point-grid segmenter cuts one object into parts (the toy car into four). Two identical objects side by side touch only along one face, so their share stays low.
-
-Apart from nested pieces and hugging parts, objects detected as separate masks in the same frame at least twice (`APART_N`) are never merged, and held objects merge with nothing until released.
+Apart from nested pieces, objects detected as separate masks in the same frame at least twice (`APART_N`) are never merged, and held objects merge with nothing until released.
 
 ## Moved objects
 
@@ -141,5 +139,7 @@ Time in the live pipeline (one `ondevice`, FastSAM-x on the same GPU): backbone 
 | `pick` (arm lifts the crayon box) | gt | — | same id, `held`, carried up 8 cm with the jaws | 0 |
 
 The parked gripper covers the mug's new place: only a part of the mug beside the jaws is mapped (4 × 3 × 8 cm with exact depth, the mug is 9 × 10 × 8 cm), and SigLIP2 names that part "cardboard" or "toy". The link takes such a part when the old object was carried (`MOVE_PIECE_COS` 0.8) and ignores names that are not sure; with model depth the old entry keeps taking the in-hand masks until the hand lets go, so a carried object's successor only has to be first seen after the old one was.
+
+With these rules the clutter scene's three identical blue mugs stay three objects with three ids (gate, both depths; found 16/18 with either depth).
 
 Track propagation on the pooled 36 × 36 grid: 11.6–11.9 ms a frame on these runs (72 × 72: 68–73 ms).
