@@ -14,7 +14,7 @@
 //!   17 cm 안에서는 깊이가 거의 없거나 가짜라 쓰지 않는다(모양 · 카메라 기하만으로 찾는다).
 //!
 //! 점수 = 실루엣 안 증거 합 − 바깥 띠(BAND) 증거 합. 찾음 조건: 실루엣 안 판정(물체 · 책상) 화소 가운데 물체 몫 ≥ FILL_MIN, 띠의 아는 화소 가운데 물체 몫 ≤ SPILL_MAX,
-//! 실루엣의 VISIBLE_MIN 이상이 화면 안 · 집게 밖.
+//! 실루엣의 일정 몫([`Search`]: 자리 재기 35 %, 넓게 찾기 12 %) 이상이 화면 안 · 집게 밖.
 use crate::grip::Grip;
 use kin::{Intr, Pose, Robot, V3};
 use rayon::prelude::*;
@@ -36,7 +36,24 @@ const BAND: f64 = 0.004;
 /// 찾음 조건
 const FILL_MIN: f64 = 0.6;
 const SPILL_MAX: f64 = 0.3;
-const VISIBLE_MIN: f64 = 0.35;
+
+/// 찾는 방식: 범위(m, 기대 자리 둘레), 화면 안 · 집게 밖 몫의 하한, 실루엣 안 물체 칸(2 화소 칸) 수의 하한
+#[derive(Clone, Copy, Debug)]
+pub struct Search {
+    pub radius: f64,
+    pub visible_min: f64,
+    pub min_cells: f64,
+}
+
+impl Search {
+    /// 자리 재기: 실루엣의 35 % 이상이 보이는 자리만
+    pub const fn precise(radius: f64) -> Search {
+        Search { radius, visible_min: 0.35, min_cells: 0.0 }
+    }
+    /// 넓게 찾기(물체가 믿는 자리에서 수 cm 벗어나 사진 가장자리에 걸린 때): 70 mm 안, 실루엣의 12 % 만 보여도(물체 칸 60 개 = 240 화소 이상).
+    /// 그 자리로 카메라를 옮겨 다시 재는 데만 쓴다
+    pub const WIDE: Search = Search { radius: 0.07, visible_min: 0.12, min_cells: 60.0 };
+}
 const DECIDED_MIN: f64 = 0.3;
 /// 찾는 격자: 거친 칸(m) · 고운 칸(m) · 방향 칸(rad)
 const COARSE: f64 = 0.002;
@@ -390,7 +407,7 @@ pub fn silhouette(shape: &Shape, c: [f64; 2], yaw: f64, cam: &Pose, intr: &Intr)
 }
 
 /// 후보 하나의 점수: (점수, fill, spill, visible)
-fn score(ev: &Ev, shape: &Shape, grown: &Shape, c: [f64; 2], yaw: f64, cam: &Pose, intr: &Intr) -> Option<(f64, f64, f64, f64)> {
+fn score(ev: &Ev, shape: &Shape, grown: &Shape, c: [f64; 2], yaw: f64, cam: &Pose, intr: &Intr, sr: &Search) -> Option<(f64, f64, f64, f64)> {
     let inner = silhouette(shape, c, yaw, cam, intr)?;
     let outer = silhouette(grown, c, yaw, cam, intr)?;
     let a = ev.sums(&inner);
@@ -402,7 +419,7 @@ fn score(ev: &Ev, shape: &Shape, grown: &Shape, c: [f64; 2], yaw: f64, cam: &Pos
     let spill = if band[1] > 0.0 { band[2] / band[1] } else { 0.0 };
     let visible = if a[4] > 0.0 { a[1] / a[4] } else { 0.0 };
     // 대부분 화면 밖 · 집게 뒤인 자리는 후보가 아니다(아는 것이 없어 점수 0 이 빈 책상의 음수 점수를 이기지 않게)
-    if visible < VISIBLE_MIN {
+    if visible < sr.visible_min || a[2] < sr.min_cells {
         return None;
     }
     // 판정 칸이 너무 적으면(그림자 · 모름뿐) 점수를 깎는다
@@ -410,8 +427,9 @@ fn score(ev: &Ev, shape: &Shape, grown: &Shape, c: [f64; 2], yaw: f64, cam: &Pos
     Some((s, fill, spill, visible))
 }
 
-/// 물체 찾기: want(세계 xy m) · want_yaw 둘레 radius(m) 안에서 shape 의 자리 · 방향. 못 찾으면 Err(까닭)
-pub fn locate(robot: &Robot, grip: Option<&Grip>, v: &View, shape: &Shape, want: [f64; 2], want_yaw: f64, radius: f64) -> Result<Found, String> {
+/// 물체 찾기: want(세계 xy m) · want_yaw 둘레 sr.radius 안에서 shape 의 자리 · 방향. 못 찾으면 Err(까닭)
+pub fn locate(robot: &Robot, grip: Option<&Grip>, v: &View, shape: &Shape, want: [f64; 2], want_yaw: f64, sr: &Search) -> Result<Found, String> {
+    let radius = sr.radius;
     let cam = robot.camera(&v.q);
     let intr = robot.intrinsics(v.w, v.h);
     let ev = Ev::new(robot, grip, v, &intr, &cam);
@@ -432,7 +450,7 @@ pub fn locate(robot: &Robot, grip: Option<&Grip>, v: &View, shape: &Shape, want:
     let best_of = |cs: Vec<[f64; 2]>, ys: Vec<f64>| -> Option<(f64, [f64; 2], f64, f64, f64, f64)> {
         let jobs: Vec<([f64; 2], f64)> = cs.iter().flat_map(|&c| ys.iter().map(move |&y| (c, y))).collect();
         jobs.par_iter()
-            .filter_map(|&(c, y)| score(&ev, shape, &grown, c, y, &cam, &intr).map(|(s, f, sp, vi)| (s, c, y, f, sp, vi)))
+            .filter_map(|&(c, y)| score(&ev, shape, &grown, c, y, &cam, &intr, sr).map(|(s, f, sp, vi)| (s, c, y, f, sp, vi)))
             .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(b.1[0].partial_cmp(&a.1[0]).unwrap()).then(b.1[1].partial_cmp(&a.1[1]).unwrap()))
     };
     // 방향: 기대 방향 둘레 반 주기(대칭이면 그 안이 전부)
@@ -508,10 +526,10 @@ pub fn overlay(robot: &Robot, grip: Option<&Grip>, v: &View, shape: &Shape, foun
 }
 
 pub const USAGE: &str = "pam-arm locate <사진.png> <x mm> <y mm> [--shape box|cup|cyl] [--d mm] [--l mm] [--w mm] [--h mm] [--yaw deg] \
---ticks t1,t2,t3,t4,t5,t6 [--depth <u16 mm 날 파일>] [--out <그림.png>]";
+--ticks t1,t2,t3,t4,t5,t6 [--wide] [--depth <u16 mm 날 파일>] [--out <그림.png>]";
 
 /// `pam-arm locate`: 저장한 손목 사진 한 장에서 물체 찾기(pick-real 의 다시 보기와 같은 계산, 찾는 범위 30 mm).
-/// --ticks = 찍은 때 서보 틱, --depth = 컬러에 맞춘 깊이(u16 mm 날 파일, 640 × 480), --out = 확인 그림(overlay)
+/// --ticks = 찍은 때 서보 틱, --wide = 넓게 찾기([`Search::WIDE`]), --depth = 컬러에 맞춘 깊이(u16 mm 날 파일, 640 × 480), --out = 확인 그림(overlay)
 pub fn cli(v: &[String], robot_xml: std::path::PathBuf) -> Result<(), String> {
     let photo = v.get(1).ok_or(USAGE)?;
     let t = crate::real::target_of(v, 2).map_err(|e| format!("{e}\n{USAGE}"))?;
@@ -538,7 +556,8 @@ pub fn cli(v: &[String], robot_xml: std::path::PathBuf) -> Result<(), String> {
         let tk: [f64; 6] = tk.try_into().map_err(|_| "--ticks 는 6 개")?;
         let q = kin::ticks_to_rad(&tk);
         let vw = View { rgb: &rgb, w, h, depth: depth.as_deref(), q };
-        let r = locate(&robot, grip.as_ref(), &vw, &t.shape, t.c, t.yaw, 0.03);
+        let sr = if v.iter().any(|a| a == "--wide") { Search::WIDE } else { Search::precise(0.03) };
+        let r = locate(&robot, grip.as_ref(), &vw, &t.shape, t.c, t.yaw, &sr);
         save(q, r.as_ref().ok(), t.c);
         println!("{}", serde_json::json!({"found": r.as_ref().map(|f| f.json()).ok(), "why": r.as_ref().err()}));
         return Ok(());
