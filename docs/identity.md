@@ -6,11 +6,14 @@ The design follows TrackGraph (NTNU ARL `instance_tracking` + `trackgraph`): 2D 
 
 ## Backbone
 
-`--vit <safetensors>` picks the feature model (default `models/radio/C-RADIOv4-SO400M/model.safetensors`, `--vit off` turns identity off). The spec is `<backbone>[+<adaptors>][#<teacher>]`:
+`--vit <spec>` picks the feature model (`--vit off` turns identity off). The default is the backbone with the DINOv3-7B adaptor head, whose per-patch output (the official teacher space, 4096 wide) is the track and appearance feature: `models/radio/C-RADIOv4-SO400M/model.safetensors+…/adaptors.safetensors@dino_v3_7b#dino_v3_7b`. The spec is `<backbone>[+<adaptors>][@<teacher>,…][#<teacher>]`:
 
 - `<backbone>`: the Hugging Face C-RADIOv4-SO400M `model.safetensors` (backbone only: ViT 1152 wide, 27 blocks, 16 heads of 72).
 - `+<adaptors>`: a safetensors file with the per-teacher adaptor heads, converted once from the training checkpoint next to it (`c-radio_v4-so400m_half.pth.tar`: `_feature_projections.<teacher>` → `adaptor.<teacher>.feat.*`, `_heads.<teacher>` → `adaptor.<teacher>.head.*`, fp16, `models/radio/C-RADIOv4-SO400M/adaptors.safetensors`). With it every forward pass also gives, per teacher, the per-patch projection and the summary vector: `siglip2-g` (1536, an attention head: two transformer blocks with layer scale, then an MLP), `dino_v3_7b` (4096), `sam3` (1024). The teacher order is the cls token order (0, 1, 2).
+- `@<teacher>,…`: load only these teachers' heads (the others are not run).
 - `#<teacher>`: track and appearance features come from that teacher's per-patch projection instead of the backbone patch tokens.
+
+Track propagation reads the unit features and the two reference frames in fp16 (half the memory traffic of fp32).
 
 The port is hand-written CUDA on the safetensors weights (`gpu/cuda/radio.cu`, shared kernels in `gpu/cuda/vit.cuh`): tensor-core GEMM (`gemm.cuh`), a fused flash-attention kernel templated on the head size (72-wide heads padded to 80), LayerNorm and GELU MLPs with fp16 activations and an fp32 residual stream. Input `rgb / 255` normalised with the checkpoint's `input_conditioner`, linear patch embedder, the 128 × 128 position grid resized bilinearly to a max(rows, cols) square and cut to the top-left rows × cols (the reference CPE path at inference), 10 cls/register tokens, 27 pre-norm blocks (GELU MLP 4304, LayerNorm eps 1e-6); adaptor MLPs are `fc1 → (LN → GELU → Linear, residual) × n → LN → GELU → Linear` (eps 1e-5). It runs at the photo's own size (640 × 480 → 40 × 30 patches).
 
@@ -63,12 +66,14 @@ An observation (a keyframe mask lifted to 3D) goes to:
 2. the best object found by shared coarse cells (2 cm) or a close centre (`find`), skipping candidates whose gallery cosine is below `FIND_COS` 0.45 unless 60 % of the cells overlap, else
 3. a new object.
 
-Two objects are merged on two signals only:
+Two objects are merged on shared 3D surface and volume plus appearance. Appearance for merging is the cosine between the two galleries' mean prototypes (the best pair over two galleries is high for different objects too: 0.7–0.9 in the DINOv3-7B space); appearance merges wait until both objects were seen `MERGE_OBS` (3) times, so a one-frame mask does not snap onto its neighbour and grow an object chain.
 
-- **Shared surface**: at least half of the smaller object's solid cells are cells of the larger (`SURF_OVL` 0.5) and the galleries agree (best cosine ≥ `SAME_COS` 0.6); without galleries (identity off) the coarse-cell IoU must reach 0.5.
-- **Touching surface**: at least 45 % of the smaller object's solid cells touch the larger object's cells (within one 2 cm cell, `ADJ_OVL`), the galleries agree closely (≥ `ADJ_COS` 0.8) and the two fit one desk object (`PIECE_MAX`).
+- **Nested piece**: at least 80 % of the smaller object's solid cells are cells of the larger (`NEST_OVL`) and the appearance cosine is ≥ 0.8 (`NEST_COS`). This holds even when both were detected in the same frames: the segmenter often gives the whole object and a part of it (handle, inside, lid) as two masks (mix2: same object 0.85–0.94, different objects ≤ 0.78).
+- **Shared surface**: at least half of the smaller object's solid cells are cells of the larger (`SURF_OVL` 0.5) and the cosine is ≥ 0.6 (`SAME_COS`); without galleries (identity off) the coarse-cell IoU must reach 0.5.
+- **Touching surface**: at least 45 % of the smaller object's solid cells (3 or more) touch the larger object's cells (within one 2 cm cell, `ADJ_OVL`), the cosine is ≥ 0.8 (`ADJ_COS`) and the two fit one desk object (`PIECE_MAX`).
+- **Completed volume**: at least 80 % of the smaller object's points lie inside the larger object's completed shape (`VOL_IN`, the hidden side filled by shape completion), the cosine is ≥ 0.6 (`VOL_COS`) and the two fit one desk object.
 
-Objects detected as separate masks in the same frame at least twice (`APART_N`) are never merged, and held objects merge with nothing until released.
+Apart from nested pieces, objects detected as separate masks in the same frame at least twice (`APART_N`) are never merged, and held objects merge with nothing until released.
 
 ## Moved objects
 

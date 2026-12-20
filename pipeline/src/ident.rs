@@ -178,9 +178,10 @@ pub struct Ident {
     last_kf: Option<(Vec<u8>, usize, usize, Vec<Det>, Vec<u32>, Vec<u8>)>,
 }
 
-/// 모델 기본 자리(C-RADIOv4-SO400M 등뼈)
+/// 모델 기본 자리: C-RADIOv4-SO400M 등뼈 + DINOv3-7B 적응 머리(공식 선생 공간)의 패치 출력을 생김새 · 번호 잇기 특징으로
 pub fn model() -> String {
-    common::models::find("radio/C-RADIOv4-SO400M/model.safetensors").to_string_lossy().into_owned()
+    let d = common::models::find("radio/C-RADIOv4-SO400M");
+    format!("{}+{}@dino_v3_7b#dino_v3_7b", d.join("model.safetensors").display(), d.join("adaptors.safetensors").display())
 }
 
 impl Ident {

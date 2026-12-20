@@ -154,14 +154,16 @@ __global__ void __launch_bounds__(FW * 32) k_flash(const half* __restrict__ Q, c
     }
 }
 
-// 번호 잇기: 지금 패치 하나(블록 하나)와 기준 칸 nref 개의 반경 r(패치) 원 안 패치의 코사인(특징 길이 1, 차원 C) → 위 TOPK 개(칸 · np + 패치, 코사인). 없으면 −1
+// 번호 잇기: 지금 패치 하나(블록 하나)와 기준 칸 nref 개의 반경 r(패치) 원 안 패치의 코사인(특징 길이 1, 차원 C, fp16 으로 둔 것) → 위 TOPK 개
+// (칸 · np + 패치, 코사인). 없으면 −1. 읽기가 시간의 대부분이라 특징 · 기준 칸은 fp16(half2 로 읽음), 곱은 fp32 로 더함
 constexpr int TOPK = 5, PT = 128, PMAXC = 4096;
-static __global__ void __launch_bounds__(PT) k_prop(const float* cur, const float* ring, int C, int nref, int pw, int ph, int r, int* oi, float* os) {
-    __shared__ float q[PMAXC];
+static __global__ void __launch_bounds__(PT) k_prop(const half* cur, const half* ring, int C, int nref, int pw, int ph, int r, int* oi, float* os) {
+    __shared__ float2 q[PMAXC / 2];
     __shared__ float cs[PT * TOPK];
     __shared__ int ci[PT * TOPK];
-    const int p = blockIdx.x, np = pw * ph;
-    for (int i = threadIdx.x; i < C; i += PT) q[i] = cur[int64_t(p) * C + i];
+    const int p = blockIdx.x, np = pw * ph, C2 = C / 2;
+    const half2* cq = reinterpret_cast<const half2*>(cur + int64_t(p) * C);
+    for (int i = threadIdx.x; i < C2; i += PT) q[i] = __half22float2(cq[i]);
     __syncthreads();
     const int py = p / pw, px = p % pw, side = 2 * r + 1;
     float bs[TOPK];
@@ -174,9 +176,12 @@ static __global__ void __launch_bounds__(PT) k_prop(const float* cur, const floa
         const int y = py + dy, x = px + dx;
         if (y < 0 || y >= ph || x < 0 || x >= pw || dy * dy + dx * dx > r * r) continue;
         const int ref = s * np + y * pw + x;
-        const float* f = ring + int64_t(ref) * C;
+        const half2* f = reinterpret_cast<const half2*>(ring + int64_t(ref) * C);
         float d = 0.f;
-        for (int i = 0; i < C; ++i) d += q[i] * f[i];
+        for (int i = 0; i < C2; ++i) {
+            const float2 a = __half22float2(f[i]);
+            d += q[i].x * a.x + q[i].y * a.y;
+        }
         if (d > bs[TOPK - 1]) {
             int k = TOPK - 1;
             while (k > 0 && bs[k - 1] < d) bs[k] = bs[k - 1], bi[k] = bi[k - 1], --k;

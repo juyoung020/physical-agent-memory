@@ -237,7 +237,8 @@ struct PamRadio {
     char sel_name[64] = "";  // pam_radio_select 로 고른 선생 이름(빈 = 등뼈)
     uint8_t* rgb;
     half *prow, *ln, *qkv, *Q, *K, *V, *att, *hid;
-    float *x, *feat, *ring, *ps;
+    float *x, *feat, *ps;
+    half *feath = nullptr, *ring = nullptr;  // 번호 잇기 특징 · 기준 칸(fp16)
     int* pi;
     float* h_feat = nullptr;
     float* h_ps = nullptr;
@@ -383,8 +384,9 @@ struct PamRadio {
         att = dev<half>(size_t(T) * C);
         hid = dev<half>(size_t(T) * MLP);
         feat = dev<float>(size_t(np) * dim);
-        ring = dev<float>(size_t(REF) * np * dim);
-        cudaMemsetAsync(ring, 0, size_t(REF) * np * dim * 4, st);
+        feath = dev<half>(size_t(np) * dim);
+        ring = dev<half>(size_t(REF) * np * dim);
+        cudaMemsetAsync(ring, 0, size_t(REF) * np * dim * 2, st);
         pi = dev<int>(size_t(np) * TOPK);
         ps = dev<float>(size_t(np) * TOPK);
         if (!ada.empty()) {
@@ -489,6 +491,7 @@ struct PamRadio {
             }
         }
         k_unit<<<np, 256, 0, st>>>(sel < 0 ? x + int64_t(PRE) * C : ada[sel].fo, dim, feat);
+        k_f2h<<<nb(int64_t(np) * dim), kT, 0, st>>>(feat, int64_t(np) * dim, feath);
         cudaMemcpyAsync(h_feat, feat, size_t(np) * dim * 4, cudaMemcpyDeviceToHost, st);
     }
 };
@@ -580,13 +583,13 @@ float* pam_radio_adaptor_summary(PamRadio* m, int i) { return m->ada[i].h_so; }
 
 int pam_radio_keep(PamRadio* m, int slot) {
     if (slot < 0 || slot >= REF) return fail(m, "기준 칸 번호");
-    cudaMemcpyAsync(m->ring + size_t(slot) * m->np * m->dim, m->feat, size_t(m->np) * m->dim * 4, cudaMemcpyDeviceToDevice, m->st);
+    cudaMemcpyAsync(m->ring + size_t(slot) * m->np * m->dim, m->feath, size_t(m->np) * m->dim * 2, cudaMemcpyDeviceToDevice, m->st);
     return 0;
 }
 
 int pam_radio_prop(PamRadio* m, int nref, int r) {
     if (nref < 1 || nref > REF) return fail(m, "기준 칸 개수(1-2)");
-    k_prop<<<m->np, PT, 0, m->st>>>(m->feat, m->ring, m->dim, nref, m->pw, m->ph, r, m->pi, m->ps);
+    k_prop<<<m->np, PT, 0, m->st>>>(m->feath, m->ring, m->dim, nref, m->pw, m->ph, r, m->pi, m->ps);
     cudaMemcpyAsync(m->h_pi, m->pi, size_t(m->np) * TOPK * 4, cudaMemcpyDeviceToHost, m->st);
     cudaMemcpyAsync(m->h_ps, m->ps, size_t(m->np) * TOPK * 4, cudaMemcpyDeviceToHost, m->st);
     if (cudaStreamSynchronize(m->st) != cudaSuccess) return fail(m, cudaGetErrorString(cudaGetLastError()));

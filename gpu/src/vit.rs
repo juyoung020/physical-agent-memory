@@ -136,7 +136,8 @@ pub struct Vit {
 unsafe impl Send for Vit {}
 
 impl Vit {
-    /// 사진 w × h(16 의 배수가 아니면 나머지 오른쪽 · 아래는 버림). path = `<등뼈>[+<적응 머리>][#<선생>]`:
+    /// 사진 w × h(16 의 배수가 아니면 나머지 오른쪽 · 아래는 버림). path = `<등뼈>[+<적응 머리>][@<선생>,…][#<선생>]`:
+    /// `@` 이면 그 선생들의 적응 머리만 싣는다(나머지 머리는 돌리지 않음).
     /// 적응 머리 파일(adaptor.<선생>.feat · head, F16 가능)을 주면 run 마다 모든 선생 출력도 낸다([`Vit::heads`]).
     /// `#<선생>` 이면 번호 잇기 · 생김새 특징이 그 선생 패치 머리 출력(길이 1), 없으면 등뼈 패치 토큰
     pub fn open(path: &str, w: usize, h: usize) -> Result<Vit, String> {
@@ -150,10 +151,14 @@ impl Vit {
             Some((a, b)) => (a, Some(b)),
             None => (path, None),
         };
+        let (files_s, only) = match files_s.split_once('@') {
+            Some((a, b)) => (a, Some(b.split(',').map(|t| format!("adaptor.{t}.")).collect::<Vec<_>>())),
+            None => (files_s, None),
+        };
         let mut ts = vec![];
         for p in files_s.split('+') {
             let b = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
-            ts.extend(tensors(&b)?);
+            ts.extend(tensors(&b)?.into_iter().filter(|t| !t.0.starts_with("adaptor.") || only.as_ref().is_none_or(|o| o.iter().any(|p| t.0.starts_with(p.as_str())))));
         }
         let api = &RADIO;
         let raw = unsafe { pam_radio_create2(w as i32, h as i32, nw as i32, nh as i32) };
