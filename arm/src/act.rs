@@ -122,7 +122,7 @@ pub fn load(mem: &Path, floor_z: f64) -> Result<Vec<Obj>, String> {
             n_pts: pts.len(),
             from_mesh,
         };
-        out.push(shape(base, &pts));
+        out.push(shape(base, &pts, 30));
     }
     Ok(out)
 }
@@ -134,7 +134,10 @@ pub fn load_scene(scene: &sim::Scene) -> Vec<Obj> {
         .iter()
         .enumerate()
         .map(|(i, m)| {
-            let pts: Vec<V3> = m.vertices().filter(|p| p[2] > kin::DESK_Z + 0.004).collect();
+            // 삼각형마다 되풀이된 꼭짓점은 한 번만(겹친 수만큼 주축이 기운다)
+            let mut pts: Vec<V3> = m.vertices().filter(|p| p[2] > kin::DESK_Z + 0.004).collect();
+            pts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            pts.dedup();
             let base = Obj {
                 id: i as u64,
                 name: m.name.clone(),
@@ -151,14 +154,15 @@ pub fn load_scene(scene: &sim::Scene) -> Vec<Obj> {
                 n_pts: pts.len(),
                 from_mesh: false,
             };
-            shape(base, &pts)
+            // 장면 메쉬 꼭짓점은 잡음이 없다: 상자 윗면 꼭짓점 4 개로도 주축 · 폭을 잰다
+            shape(base, &pts, 4)
         })
         .collect()
 }
 
-/// 점으로 바닥 자리 · 주축 · 폭 · 윗면을 잰다(점이 30 개 미만이면 그대로)
-fn shape(base: Obj, pts: &[V3]) -> Obj {
-    if pts.len() < 30 {
+/// 점으로 바닥 자리 · 주축 · 폭 · 윗면을 잰다(점이 min_pts 개 미만이면 그대로)
+fn shape(base: Obj, pts: &[V3], min_pts: usize) -> Obj {
+    if pts.len() < min_pts {
         return base;
     }
     {
@@ -349,6 +353,29 @@ impl<'a> Gripper<'a> {
     fn pad_open(&self, want: f64) -> Option<f64> {
         self.pads.iter().find(|x| x.1 >= want).map(|x| x.0)
     }
+    /// 집게 각(rad)에서 두 패드 사이 틈(m): 표 사이는 직선으로 잇는다
+    fn pad_gap(&self, a: f64) -> f64 {
+        let p = &self.pads;
+        if p.is_empty() {
+            return 0.0;
+        }
+        if a <= p[0].0 {
+            return p[0].1;
+        }
+        for w in p.windows(2) {
+            if a <= w[1].0 {
+                let t = (a - w[0].0) / (w[1].0 - w[0].0).max(1e-12);
+                return w[0].1 + t * (w[1].1 - w[0].1);
+            }
+        }
+        p[p.len() - 1].1
+    }
+    /// 틈 가운데의 닫는 축 위치(기준점에서 m): 기준점은 고정 턱 패드 면이라 가운데는 패드 틈의 절반,
+    /// 방향(움직이는 턱이 닫는 축 + 쪽인지)은 턱이 메쉬 창 안에 드는 조금 벌린 각에서 잰다
+    fn pad_mid(&self, q: &[f64; 6]) -> f64 {
+        let side = self.gap(&[q[0], q[1], q[2], q[3], q[4], 0.35]).1.signum();
+        side * self.pad_gap(q[5]) / 2.0
+    }
     /// 패드가 벌어지는 가장 큰 틈(m)
     fn pad_max(&self) -> f64 {
         self.pads.iter().map(|x| x.1).fold(0.0, f64::max)
@@ -393,6 +420,9 @@ pub fn objects(mem: &Path, floor_z: f64, robot_xml: &Path) -> Result<Value, Stri
     Ok(json!({"frame": "arm base: x forward, y left, z up (mm); desk top z = -15", "gripper_max_open_mm": r1(open * 1000.0), "objects": list}))
 }
 
+/// 손목 카메라가 위를 보는 손목 돌림 한계(rad): 실물 집기가 성공한 돌림은 +5°
+const CAM_UP_ROLL: f64 = 0.5236;
+
 /// 접근 기울기 후보(도, 0 = 바로 위에서)
 const TILTS: [f64; 5] = [0.0, 15.0, 30.0, 45.0, 60.0];
 
@@ -421,14 +451,28 @@ fn grasp_ik_roll(robot: &Robot, ik: &Ik, g: &Gripper, t: &Obj, margin: f64, a: V
     for _ in 0..3 {
         q = ik(tgt, a, &q)?.0;
         let minor = t.minor();
-        let (mut best, mut bq) = (-1.0, q[4]);
-        let mut r = lo;
-        while r <= hi {
-            let s = kin::dot(g.close_axis(&[q[0], q[1], q[2], q[3], r, 0.0]), minor).abs();
-            if s > best {
-                (best, bq) = (s, r);
+        // 손목 카메라가 위를 보는 돌림(|wroll| ≤ CAM_UP_ROLL)을 먼저: 옆으로 돌리면 카메라가 두 턱 사이를 못 보고 케이블이 꼬인다.
+        // 그 안에서 가장 맞는 돌림으로 잰 물체 폭이 집게에 안 들어갈 때만 온 범위
+        let scan = |a: f64, b: f64| {
+            let (mut best, mut bq) = (-1.0, q[4]);
+            let mut r = a;
+            while r <= b {
+                let s = kin::dot(g.close_axis(&[q[0], q[1], q[2], q[3], r, 0.0]), minor).abs();
+                if s > best {
+                    (best, bq) = (s, r);
+                }
+                r += 0.03;
             }
-            r += 0.03;
+            (best, bq)
+        };
+        let qa = q;
+        let width_at = |r: f64| {
+            let c0 = g.close_axis(&[qa[0], qa[1], qa[2], qa[3], r, 0.0]);
+            t.wid * kin::dot(c0, minor).abs() + t.len * kin::dot(c0, [t.yaw.cos(), t.yaw.sin(), 0.0]).abs()
+        };
+        let mut bq = scan(lo.max(-CAM_UP_ROLL), hi.min(CAM_UP_ROLL)).1;
+        if g.pad_open(width_at(bq) + 2.0 * margin).is_none() {
+            bq = scan(lo, hi).1;
         }
         if flip {
             let pi = std::f64::consts::PI;
@@ -436,10 +480,11 @@ fn grasp_ik_roll(robot: &Robot, ik: &Ik, g: &Gripper, t: &Obj, margin: f64, a: V
         }
         q[4] = bq;
         // 찾은 각이면 open_for 가 이미 잰 틈 가운데를 그대로 쓴다
-        // 벌림은 패드 틈으로(물체에 닿는 면), 틈 가운데 자리는 턱 메쉬로
-        grip_open = g.pad_open(t.wid + 2.0 * margin).unwrap_or(GRIP_RANGE.1);
+        // 벌림 · 틈 가운데 모두 패드 틈으로(물체에 닿는 면): 턱 메쉬 창은 크게 벌리면 움직이는 턱을 놓친다
+        // 닫는 축 위로 잰 물체 폭: 닫는 축이 부축에서 어긋난 만큼 긴 변이 더해진다
+        grip_open = g.pad_open(width_at(bq) + 2.0 * margin).unwrap_or(GRIP_RANGE.1);
         let qq = [q[0], q[1], q[2], q[3], q[4], grip_open];
-        let mid = g.gap(&qq).1;
+        let mid = g.pad_mid(&qq);
         let c = g.close_axis(&qq);
         // 틈 가운데(기준점 + c·mid)가 물체 가운데에 오도록 기준점 목표를 옮긴다
         tgt = [t.c[0] - c[0] * mid, t.c[1] - c[1] * mid, gz];
@@ -492,7 +537,7 @@ fn grasp_json(g: &Gripper, cfg: &str, tilt: f64, a: V3, pre: f64, gr: &Grasp) ->
         "config": cfg, "tilt_deg": tilt, "approach": a.map(r3), "pre_back_mm": pre * 1000.0,
         "tcp_mm": mm3(gr.tgt), "ik_err_mm": r1(gr.err * 1000.0),
         "close_axis": g.close_axis(&gq).map(r3),
-        "open_mm": r1(g.gap(&gq).0 * 1000.0), "gripper_open_rad": r3(gr.open), "gripper_close_rad": r3(gr.close),
+        "open_mm": r1(g.pad_gap(gq[5]) * 1000.0), "gripper_open_rad": r3(gr.open), "gripper_close_rad": r3(gr.close),
     })
 }
 

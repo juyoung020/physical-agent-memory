@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `arm/scenes/real_foam.txt`: the real pick test desk (one 5 g black foam block, 31 × 40 × 21 mm).
 - `pam-arm --replay` of a depth camera recording sends its recorded depth with `--depth cam`.
 - `pam-arm calib` solves a depth camera recording from its depth, so the wrist D435 calibrates over a plain white desk.
 - `--depth cam`: the real arm uses the wrist depth camera's own depth (a D435) instead of a depth model.
@@ -135,6 +136,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- The sim arm matches the real one: wrist D435 camera on the new mount, its 92 g mass and collision box, servo kp 25 N·m/rad and frictionloss 0.2 N·m (it sags like the real arm); a pick counts as lifted at 40 mm.
+- `plan pick` keeps the wrist camera up (wrist roll within ±30°) when the object fits across the jaws that way, and opens for the object's width along the closing axis.
+- Objects can weigh down to 4 g.
 - The viewer's arm carries the wrist D435 and its mount instead of the C270.
 - The viewer opens an arm run with the live camera surface off (the camera picture in the corner stays).
 - `ondevice --serve` writes the memory folder to disk every 10 s by default (`--save-every`), so a killed run keeps its memory.
@@ -246,6 +250,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- `plan pick` puts the middle of the jaw gap on the object at any opening; with the gripper open wider than about 66° the middle was taken as 0, so the fixed jaw came down on the object's centre.
+- `plan pick` reads a rotated scene box with its own long axis and width instead of its axis-aligned bounds.
 - The real arm's map no longer collects points under the desk: wrist depth camera frames drop isolated pixels and frames closer than the camera's range, and points 2 cm under a known desk are left out.
 - `pam-arm calib --live` solves from the poses it records; it used to drop every recorded photo as moving and stop with 0 still photos.
 - The README's real-arm command builds the point map at the arm's 2 mm grid, as the simulation does; it used to build it at 1 cm, which drew the desk as coarse blobs.

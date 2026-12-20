@@ -197,8 +197,8 @@ const SETTLE_STEPS: usize = STEPS_PER_S;
 /// 그리기에 넘기는 움직임 문턱: 1 mm, 1°
 const MOVE_EPS: f64 = 0.001;
 const TURN_EPS_DEG: f64 = 1.0;
-/// 집기 판정: 든 높이(올린 거리의 절반 이상), 다른 물체 흔들림 상한
-const LIFT_OK: f64 = 0.06;
+/// 집기 판정: 든 높이(책상에서 4 cm: 실물처럼 무른 서보는 처져서 명령보다 덜 오른다), 다른 물체 흔들림 상한
+const LIFT_OK: f64 = 0.04;
 pub const DISTURB_OK: f64 = 0.005;
 /// 쥐기 전에 집을 물체를 이만큼 넘게 밀면 실패로 끝낸다
 const KNOCK: f64 = 0.015;
@@ -524,12 +524,12 @@ const DENSITY: &[(&[&str], f64)] = &[
     (&["backpack", "bag"], 50.0),
 ];
 
-/// 물체 질량(kg): 이름(장면 폴더 이름 · 기억 물체 이름)에 든 낱말로 DENSITY, 없으면 상자 부피 절반 × 300 kg/m³. 0.02–3 kg.
+/// 물체 질량(kg): 이름(장면 폴더 이름 · 기억 물체 이름)에 든 낱말로 DENSITY, 없으면 150 kg/m³ × 상자 부피. 0.004–3 kg(실물 폼 원통 약 5 g).
 /// 시뮬 물리와 기억 물체의 쥐기 계산(실물 팔이 아는 것)이 같은 규칙을 쓴다
 pub fn mass_of(name: &str, extent: V3) -> f64 {
     let n = name.to_lowercase();
     let rho = DENSITY.iter().find(|(ks, _)| ks.iter().any(|k| n.contains(k))).map_or(150.0, |x| x.1);
-    (extent[0] * extent[1] * extent[2] * rho).clamp(0.02, 3.0)
+    (extent[0] * extent[1] * extent[2] * rho).clamp(0.004, 3.0)
 }
 
 impl Model {
