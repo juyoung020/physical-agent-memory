@@ -1,7 +1,6 @@
 // pam-infer core 커널: 전 · 후처리와 비교용 기준 구현
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <nvjpeg.h>
 
 #include "pam/kernels.cuh"
 
@@ -268,25 +267,6 @@ void letterbox(const uint8_t* rgb, int w, int h, int out, const float mean[3], c
   if (used_scale) *used_scale = r;
   if (pad_x) *pad_x = px;
   if (pad_y) *pad_y = py;
-}
-
-void decode_jpeg(const uint8_t* jpg, size_t n, Tensor& rgb, Stream& s) {
-  static thread_local nvjpegHandle_t hd = nullptr;
-  static thread_local nvjpegJpegState_t js = nullptr;
-  if (!hd) {
-    PAM_CHECK(nvjpegCreateSimple(&hd) == NVJPEG_STATUS_SUCCESS, "nvjpeg create");
-    PAM_CHECK(nvjpegJpegStateCreate(hd, &js) == NVJPEG_STATUS_SUCCESS, "nvjpeg state");
-  }
-  int nc;
-  nvjpegChromaSubsampling_t sub;
-  int ws[NVJPEG_MAX_COMPONENT], hs[NVJPEG_MAX_COMPONENT];
-  PAM_CHECK(nvjpegGetImageInfo(hd, jpg, n, &nc, &sub, ws, hs) == NVJPEG_STATUS_SUCCESS, "nvjpeg info");
-  const int w = ws[0], h = hs[0];
-  if (rgb.empty_() || !(rgb.shape() == Shape{h, w, 3})) rgb = Tensor::empty(Shape{h, w, 3}, DType::U8, s);
-  nvjpegImage_t im{};
-  im.channel[0] = static_cast<unsigned char*>(rgb.data());
-  im.pitch[0] = size_t(w) * 3;
-  PAM_CHECK(nvjpegDecode(hd, js, jpg, n, NVJPEG_OUTPUT_RGBI, &im, s.get()) == NVJPEG_STATUS_SUCCESS, "nvjpeg decode");
 }
 
 void layernorm(const void* x, const float* g, const float* b, void* y, int rows, int dim, float eps, DType t, cudaStream_t s) {

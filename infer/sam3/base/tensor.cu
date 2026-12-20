@@ -143,27 +143,6 @@ void Graph::reset() {
 Frame::~Frame() {
   if (ready) cudaEventDestroy(ready);
 }
-std::unique_ptr<Frame> frame_from_jpeg(const uint8_t* jpg, size_t n) {
-  auto f = std::make_unique<Frame>();
-  // 핀드 스테이징(스레드마다 하나, 커지면 다시 잡음) → 장치 바이트 → nvJPEG(호스트 바이트를 읽으므로 핀드 그대로 넘김)
-  static thread_local uint8_t* pinned = nullptr;
-  static thread_local size_t cap = 0;
-  if (n > cap) {
-    if (pinned) cudaFreeHost(pinned);
-    cap = n * 2;
-    PAM_CUDA(cudaMallocHost(&pinned, cap));
-  }
-  memcpy(pinned, jpg, n);
-  prof().h2d(n);
-  decode_jpeg(pinned, n, f->rgb, f->stream);
-  f->h = int(f->rgb.shape()[0]);
-  f->w = int(f->rgb.shape()[1]);
-  PAM_CUDA(cudaEventCreateWithFlags(&f->ready, cudaEventDisableTiming));
-  PAM_CUDA(cudaEventRecord(f->ready, f->stream.get()));
-  // 다음 프레임이 핀드 버퍼를 덮기 전에 nvJPEG 가 읽기를 끝내야 함
-  PAM_CUDA(cudaEventSynchronize(f->ready));
-  return f;
-}
 void Tensor::reshape(Shape s) {
   PAM_CHECK(s.numel() == shape_.numel(), "reshape %s -> %s", shape_.str().c_str(), s.str().c_str());
   shape_ = std::move(s);

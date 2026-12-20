@@ -16,6 +16,5 @@ struct Frame {
   void wait_on(cudaStream_t s) const { PAM_CUDA(cudaStreamWaitEvent(s, ready, 0)); }
 };
 // JPEG 을 핀드 메모리로 한 번 올리고 nvJPEG 로 풂(기다리지 않음)
-std::unique_ptr<Frame> frame_from_jpeg(const uint8_t* jpg, size_t n);
 
 }  // namespace pam

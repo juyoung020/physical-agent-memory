@@ -118,6 +118,7 @@ impl PtsZ {
 /// 보관한 검출: 마스크는 화소 8 개를 한 바이트에(받은 bool 마스크의 1/8)
 struct DetZ {
     cls: usize,
+    id: u32,
     score: f32,
     box_: [i32; 4],
     n: usize,
@@ -127,10 +128,10 @@ struct DetZ {
 impl DetZ {
     fn pack(d: &Det) -> DetZ {
         let bits = d.mask.chunks(8).map(|c| c.iter().enumerate().fold(0u8, |b, (i, &m)| b | (m as u8) << i)).collect();
-        DetZ { cls: d.cls, score: d.score, box_: d.box_, n: d.mask.len(), bits }
+        DetZ { cls: d.cls, id: d.id, score: d.score, box_: d.box_, n: d.mask.len(), bits }
     }
     fn unpack(&self) -> Det {
-        Det { cls: self.cls, score: self.score, box_: self.box_, mask: (0..self.n).map(|i| self.bits[i / 8] >> (i % 8) & 1 == 1).collect() }
+        Det { cls: self.cls, score: self.score, box_: self.box_, mask: (0..self.n).map(|i| self.bits[i / 8] >> (i % 8) & 1 == 1).collect(), id: self.id }
     }
 }
 
@@ -529,7 +530,7 @@ mod tests {
     #[test]
     fn det_bits_roundtrip() {
         for n in [0usize, 1, 7, 8, 9, 20 * 16 + 3] {
-            let d = Det { cls: 3, score: 0.7, box_: [1, 2, 3, 4], mask: (0..n).map(|i| (i * 7 + i / 3) % 5 < 2).collect() };
+            let d = Det { cls: 3, score: 0.7, box_: [1, 2, 3, 4], mask: (0..n).map(|i| (i * 7 + i / 3) % 5 < 2).collect(), id: 5 };
             let u = DetZ::pack(&d).unpack();
             assert_eq!((u.cls, u.score.to_bits(), u.box_, u.mask), (d.cls, d.score.to_bits(), d.box_, d.mask));
         }
@@ -626,7 +627,7 @@ mod tests {
         let d: Vec<f32> = (0..w * h).map(|i| 0.5 + (i % 97) as f32 * 0.01).collect();
         let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 7 % 251) as u8).collect();
         // 상자 [10, 5, 30, 21] 안 왼쪽 절반만 마스크
-        let det = Det { cls: 1, score: 0.9, box_: [10, 5, 30, 21], mask: (0..20 * 16).map(|i| i % 20 < 10).collect() };
+        let det = Det { cls: 1, score: 0.9, box_: [10, 5, 30, 21], mask: (0..20 * 16).map(|i| i % 20 < 10).collect(), id: 2 };
         let mut st = KfStore::new(100);
         st.push(0.0, 0, rz(0.0), [0.0; 3], 1.0, w, h, &rgb, &crate::depth::Depth::M(d.clone()), Some(vec![det]), true);
         let kf = &st.kfs()[0];

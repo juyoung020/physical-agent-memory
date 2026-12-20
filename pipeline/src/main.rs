@@ -1,6 +1,6 @@
 //! 손카메라 영상 + 포즈 → 점유 지도·3D 점 지도·물체 기억·씬그래프(방·엣지) → 기억 폴더(view.json, sgview 가 읽음).
 //!
-//!   ondevice --tum data/tum/<seq> --out data/memory/<name> [--seg <분할 모델>(기본 ObjectSAM)] [--embed <SigLIP2>] [--vocab <이름 표>] [--every 5] [--conf 0.35] [--live 1] [--no-skip] [--loop]
+//!   ondevice --tum data/tum/<seq> --out data/memory/<name> [--seg <분할 모델>(PC 기본 FastSAM-x, 보드 ObjectSAM)] [--embed <SigLIP2>] [--vocab <이름 표>] [--every 5] [--conf 0.55 FastSAM · 0.35 ObjectSAM] [--live 1] [--no-skip] [--loop]
 //!   ondevice --slam "<위치 인자>" --out <dir> [--serve "<포트> [뷰어 인자]" [--save-every S]] ...   (위치 프로그램을 같은 프로세스에서, docs/bridge.md)
 //!   ondevice --stream <파일|-> --out <dir> ...   (녹화한 장면 스트림)
 //!   ondevice slam <위치 인자> · ondevice view <기억 폴더> [뷰어 인자]
@@ -93,15 +93,18 @@ impl Args {
 /// 명령줄을 처음에 한 번 읽는다: 물체 기억 설정 + 묶음 인자(--slam · --serve)는 각 프로그램의 설정으로 바로 읽어 둔다(잘못된 인자는 스레드를 띄우기 전에 멈춤)
 fn args(v: &common::cli::Argv) -> Args {
     let get = |k: &str| v.get(k);
+    let seg = get("--seg").unwrap_or_else(models::seg);
+    // 점수 문턱 기본: FastSAM 0.55(TrackGraph 설정), ObjectSAM 0.35
+    let conf = if seg.ends_with(".safetensors") { 0.55 } else { 0.35 };
     Args {
         tum: get("--tum").unwrap_or_default().into(),
         out: get("--out").or_else(|| get("--seg-check").map(|_| String::new())).expect("--out <dir>").into(), // --seg-check 는 쓰는 파일이 없음
-        seg: get("--seg").unwrap_or_else(|| models::seg()),
+        seg,
         embed: models::opt(get("--embed"), models::embed),
         vocab: models::opt(get("--vocab"), models::vocab).filter(|_| get("--embed").is_none_or(|e| e != "off" && e != "none")), // 이름은 사진 벡터가 있어야
         structural: models::opt(get("--structural"), models::structural).filter(|_| get("--embed").is_none_or(|e| e != "off" && e != "none")),
         every: get("--every").map_or(0, |s| s.parse::<usize>().unwrap().max(1)),
-        conf: get("--conf").map_or(0.35, |s| s.parse().unwrap()),
+        conf: get("--conf").map_or(conf, |s| s.parse().unwrap()),
         live: get("--live").map_or(0.0, |s| s.parse().unwrap()),
         no_skip: v.flag("--no-skip"),
         looping: v.flag("--loop"),
@@ -492,7 +495,7 @@ fn up_normal(depth: &Depth, w: usize, h: usize, k: [f64; 4], r: &M3, floor_only:
     Some(mv(r, &best_n))
 }
 
-/// 기본 모델: ObjectSAM 분할(물체만, 이름 없음) + SigLIP2 사진 벡터 + 실내 이름 표(vocab/indoor.voc).
+/// 기본 모델: 분할(PC = FastSAM-x models/fastsam/FastSAM-x.safetensors, 보드 = ObjectSAM, 둘 다 물체만 · 이름 없음) + SigLIP2 사진 벡터 + 실내 이름 표(vocab/indoor.voc).
 /// 모델 파일 = common::models::find(모델 폴더들 차례). `--embed off` · `--vocab off` 로 끔.
 /// `--seg` 에 YOLO 분할 모델(파일 이름에 yolo, COCO 80 종)을 주면 물체 이름은 검출 클래스로 붙는다.
 mod models {
@@ -503,7 +506,11 @@ mod models {
         c.iter().find(|p| p.exists()).unwrap_or(&c[0]).to_string_lossy().into_owned()
     }
     pub fn seg() -> String {
-        if cfg!(feature = "dxrt") { first(vec![find("objectsam-416_640.dxnn"), find("ObjectSAM-416_640.onnx")]) } else { first(vec![find("ObjectSAM-416_640.onnx")]) }
+        if cfg!(feature = "dxrt") {
+            first(vec![find("objectsam-416_640.dxnn"), find("ObjectSAM-416_640.onnx")])
+        } else {
+            first(vec![find("fastsam/FastSAM-x.safetensors"), find("ObjectSAM-416_640.onnx")])
+        }
     }
     pub fn embed() -> String {
         let onnx = find("siglip2-base-patch32-256/vision_model.onnx");
@@ -564,7 +571,7 @@ fn make_seg(path: &str) -> Box<dyn seg::Segmenter + Send> {
     }
     #[cfg(feature = "onnx")]
     {
-        return Box::new(seg::OnnxSeg::new(common::ort::env(), path));
+        return Box::new(seg::PcSeg::new(common::ort::env(), path));
     }
     #[allow(unreachable_code)]
     {
@@ -4101,7 +4108,7 @@ mod intruder_tests {
                         d[y as usize * w + x as usize] = z;
                     }
                 }
-                seg::Det { cls: 0, score: 0.9, box_: b, mask: vec![true; ((b[2] - b[0]) * (b[3] - b[1])) as usize] }
+                seg::Det { cls: 0, score: 0.9, box_: b, mask: vec![true; ((b[2] - b[0]) * (b[3] - b[1])) as usize], id: 0 }
             })
             .collect();
         (dets, Depth::M(d))

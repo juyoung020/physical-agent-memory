@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- Every segmentation mask carries its number within the frame (`Det::id`, kept with the keyframe), the handle for linking masks between keyframes.
+- `pam-infer` holds the SAM 3 text-prompt segmenter port again (`infer::sam3`, builds on Windows), not used by the map yet.
 - Arm streams carry the gripper's own pixels (self mask block after the depth, flag `SELF_MASK`).
 - `pam-arm sysid`: a safe excitation program for the real arm (checked in the physics), a fitter that replays real servo traces in the physics and fits each joint's servo gain, damping, friction, rotor inertia, latency, deadband, creep and load-dependent friction, and a sim-vs-real joint error check ([docs/sysid.md](docs/sysid.md)).
 - The servo server and the twin record every motion request (`keys` and `stream`) command by command (sent goals, read ticks, loads, gripper state) to `servo_trace/` / `twin_trace/` and return the trace path in their answer.
@@ -154,6 +156,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- **호환 변경:** `ondevice` on the PC segments with FastSAM-x (YOLOv8x-seg, weights `models/fastsam/FastSAM-x.safetensors`) on PAM's own CUDA kernels instead of ObjectSAM, with TrackGraph's settings (long side 736, score 0.55, NMS IoU 0.85, masks at photo resolution); `--conf` defaults to 0.55 with FastSAM and `--seg ObjectSAM-416_640.onnx` still selects ObjectSAM.
 - The perturbation gate starts each perturbed world just before the descent, so `plan pick` spends less time on it.
 - `arm/calib/so101_dyn.json` is fitted to a 186 s real excitation trace (joint RMSE: wrist flex 2.3 → 1.0 ticks, wrist roll 5.3 → 0.5); the gripper keeps its earlier values until a squeeze trace measures grip force.
 - The simulated servos follow the fitted servo model `arm/calib/so101_dyn.json` every physics step (command latency, firmware deadband, friction creep and load-dependent friction) in `plan pick`, `drive`, scans and the twin arm; its first fit, from the real arm's hold poses, cuts the held-out elbow error from 8 to 2 ticks.

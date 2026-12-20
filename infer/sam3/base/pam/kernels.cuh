@@ -15,7 +15,6 @@ void preprocess(const uint8_t* rgb, int w, int h, int x0, int y0, int cw, int ch
 void letterbox(const uint8_t* rgb, int w, int h, int out, const float mean[3], const float stdv[3], float scale, float fill,
                DType out_t, void* dst, float* used_scale, int* pad_x, int* pad_y, cudaStream_t s);
 // nvJPEG 풀기 → 장치 RGB u8(rgb 는 [h, w, 3] 로 다시 잡힘)
-void decode_jpeg(const uint8_t* jpg, size_t n, Tensor& rgb, Stream& s);
 
 void layernorm(const void* x, const float* g, const float* b, void* y, int rows, int dim, float eps, DType t, cudaStream_t s);
 void rmsnorm(const void* x, const float* g, void* y, int rows, int dim, float eps, DType t, cudaStream_t s);

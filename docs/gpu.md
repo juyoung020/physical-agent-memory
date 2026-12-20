@@ -170,11 +170,19 @@ Visibility is one 64-bit `atomicMin` per pixel on (depth bits, triangle id), so 
 | CPU rasteriser | 58 (desk) · 68 (ring) |
 | GPU | 4.4 (desk) |
 
-## ObjectSAM segmentation (`gpu/cuda/seg.cu`)
+## Segmentation (`gpu/cuda/seg.cu`)
 
-`ondevice` on an x86_64 PC runs its segmentation model (`ObjectSAM-416_640.onnx`, a YOLO26-seg style network with an end-to-end head) on these kernels. The Pi 5 board runs the same model as `.dxnn` on the DX-M1 NPU.
+`ondevice` on an x86_64 PC segments with FastSAM-x (`models/fastsam/FastSAM-x.safetensors`, the YOLOv8x-seg network with one class) on these kernels. `--seg <file>.onnx` runs ObjectSAM (`ObjectSAM-416_640.onnx`, a YOLO26-seg style network with an end-to-end head) on the same kernels instead; the Pi 5 board runs ObjectSAM as `.dxnn` on the DX-M1 NPU.
 
-**Graph.** `gpu/src/seg.rs` reads the ONNX graph itself (nodes, attributes, int64 constants, outputs; `gpu/src/onnx.rs`) and turns it into an op list once at start-up:
+**FastSAM graph.** `gpu/src/fastsam.rs` writes the YOLOv8-seg layer list (backbone, neck, `Segment` head) in code and reads the weights from the safetensors file, a one-time conversion of the Ultralytics release `FastSAM-x.pt` (v8.3.0) state dict to f32. Channel counts, bottleneck counts and the DFL bin count (26) come from the tensor shapes. Each convolution and its BatchNorm (eps from the file header) become one convolution at load time. The graph is built in the same node vocabulary as an ONNX graph and goes through the same planner as ObjectSAM.
+
+**FastSAM input and output** (the settings of TrackGraph's FastSAM stage):
+- The photo goes to the GPU as it is. The first kernel resizes it so that the long side is 736 (bit-identical to OpenCV `cv::resize` INTER_LINEAR on 8-bit images, fixed-point weights included) and pads the short side with grey 114 up to a multiple of 32, centred: 640 × 480 becomes 736 × 552 inside 736 × 576.
+- `fastsam::post` follows Ultralytics' `SegmentationPredictor` with `retina_masks`: score > 0.55, box = expectation of the 26-bin distribution per side, NMS dropping boxes with IoU > 0.85, at most 300; boxes back to photo pixels; a mask is the coefficient · prototype product, bilinearly upsampled to the photo (the letterbox margin cut at integer prototype rows), > 0 inside the box.
+
+**FastSAM result.** 44.5 ms of GPU time per 640 × 480 frame (median, GPU otherwise idle), 1 ms post-processing; 468 MB of activations and 275 MB of weights on the device. Against Ultralytics 8.3.0 on 10 real wrist frames the 132 masks are pixel-identical and the scores equal ([docs/objects.md](objects.md#segmenter)).
+
+**ObjectSAM graph.** `gpu/src/seg.rs` reads the ONNX graph itself (nodes, attributes, int64 constants, outputs; `gpu/src/onnx.rs`) and turns it into an op list once at start-up:
 - It runs the network up to the nine head outputs (box distances, score logits and mask coefficients at strides 8, 16 and 32) and the prototype masks. The top-300 selection and the box decoding are the CPU code shared with the NPU head-output model (`seg::heads_to_det` in `pipeline/src/seg.rs`).
 - Conv → Sigmoid → Mul becomes one convolution with SiLU, and a residual Add that follows folds into the same convolution.
 - Channel splits are views. A tensor that feeds a channel Concat is written straight into the Concat output, so concatenation needs no copy.
@@ -186,7 +194,7 @@ Visibility is one 64-bit `atomicMin` per pixel on (depth bits, triangle id), so 
 
 | Part | Kernel |
 |---|---|
-| u8 NHWC photo → f32 NCHW / 255 | `k_prep` (reads the pinned input directly) |
+| u8 NHWC photo → f32 NCHW / 255 (resize and letterbox for FastSAM) | `k_prep` (reads the pinned input directly) |
 | convolutions (1 × 1, 3 × 3, stride 1 or 2) | `k_conv`: implicit GEMM, tile by output channels (64 × 128, 32 × 128, 16 × 256, 8 × 256 pixels), next k slice prefetched into registers, double-buffered shared memory; epilogue adds bias, SiLU and the residual |
 | small layers | the same kernel with k split so that there are at least two blocks per SM, then `k_reduce` adds the parts in a fixed order |
 | depthwise 3 × 3 | `k_dw` |

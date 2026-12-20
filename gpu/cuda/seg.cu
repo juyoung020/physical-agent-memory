@@ -1,4 +1,4 @@
-// 분할 모델(ObjectSAM · YOLO26-seg 꼴) 추론. 그래프는 Rust(gpu/src/seg.rs)가 ONNX 노드에서 연산 목록으로 풀어 넘기고, 여기서는 연산마다 커널을 올린다.
+// 분할 모델(ObjectSAM · YOLO26-seg · FastSAM = YOLOv8-seg 꼴) 추론. 그래프는 Rust(gpu/src/seg.rs · fastsam.rs)가 연산 목록으로 풀어 넘기고, 여기서는 연산마다 커널을 올린다.
 //
 // - 값은 모두 fp32 NCHW(배치 1): ONNX Runtime 과 같은 정밀도라 마스크 · 점수가 거의 그대로다.
 // - 메모리는 판 셋: 활성값(장치), 가중치(장치), 입력 u8 · 출력 f32(고정 호스트 메모리, 커널이 바로 읽고 씀 = 복사 엔진 전환 없음).
@@ -28,12 +28,40 @@ inline unsigned nb(int64_t n) { return unsigned((n + kT - 1) / kT); }
 
 __device__ __forceinline__ float silu(float v) { return v * (1.f / (1.f + expf(-v))); }
 
-// u8 NHWC s×s×3 → f32 NCHW(값 / 255)
-__global__ void k_prep(const uint8_t* in, float* y, int s) {
+// 사진 u8 NHWC(sw×sh) → 모델 입력 f32 NCHW(dw×dh, 값 / 255): 사진을 nw×nh 로 쌍선형(OpenCV INTER_LINEAR 과 비트까지 같음,
+// 아래 설명)으로 줄이거나 늘려 (px, py) 에 두고 나머지는 회색 114. nw×nh == sw×sh 이면 그대로 옮김
+__global__ void k_prep(const uint8_t* in, float* y, int sw, int sh, int dw, int dh, int nw, int nh, int px, int py) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= s * s) return;
-    const int64_t n = int64_t(s) * s;
-    for (int c = 0; c < 3; ++c) y[c * n + i] = float(in[i * 3 + c]) / 255.f;
+    if (i >= dw * dh) return;
+    const int64_t n = int64_t(dw) * dh;
+    const int x = i % dw - px, yy = i / dw - py;
+    if (x < 0 || yy < 0 || x >= nw || yy >= nh) {
+        for (int c = 0; c < 3; ++c) y[c * n + i] = 114.f / 255.f;
+        return;
+    }
+    if (nw == sw && nh == sh) {
+        const int o = (yy * sw + x) * 3;
+        for (int c = 0; c < 3; ++c) y[c * n + i] = float(in[o + c]) / 255.f;
+        return;
+    }
+    // OpenCV cv::resize(INTER_LINEAR, u8) 와 비트까지 같게: 좌표 f = (d + 0.5) / (새 / 원본) − 0.5(배정밀도 → 단정밀도), 앞 칸 = 내림.
+    // 가로는 범위 밖이면 끝 칸에 가중 0, 세로는 그대로 두고 줄만 범위 안으로. 가중 = 반올림(가중 × 2048) 정수,
+    // 가로 합(정수) 뒤 세로는 SIMD 경로 그대로 ((b0·(r0 >> 4)) >> 16 + (b1·(r1 >> 4)) >> 16 + 2) >> 2
+    float fx = float((x + 0.5) * (1.0 / (double(nw) / sw)) - 0.5), fy = float((yy + 0.5) * (1.0 / (double(nh) / sh)) - 0.5);
+    int x0 = int(floorf(fx)), y0 = int(floorf(fy));
+    fx -= x0, fy -= y0;
+    if (x0 < 0) x0 = 0, fx = 0.f;
+    if (x0 >= sw - 1) x0 = sw - 1, fx = 0.f;
+    const int x1 = min(x0 + 1, sw - 1);
+    const int ya = min(max(y0, 0), sh - 1), yb = min(max(y0 + 1, 0), sh - 1);
+    const int a0 = int(rintf((1.f - fx) * 2048.f)), a1 = int(rintf(fx * 2048.f));
+    const int b0 = int(rintf((1.f - fy) * 2048.f)), b1 = int(rintf(fy * 2048.f));
+    for (int c = 0; c < 3; ++c) {
+        const int r0 = in[(ya * sw + x0) * 3 + c] * a0 + in[(ya * sw + x1) * 3 + c] * a1;
+        const int r1 = in[(yb * sw + x0) * 3 + c] * a0 + in[(yb * sw + x1) * 3 + c] * a1;
+        const int v = (((b0 * (r0 >> 4)) >> 16) + ((b1 * (r1 >> 4)) >> 16) + 2) >> 2;
+        y[c * n + i] = float(min(max(v, 0), 255)) / 255.f;
+    }
 }
 
 // 합성곱(groups = 1): 암묵 GEMM. 출력 [Co][OH·OW] = W[Co][Ci·K·K] · col[Ci·K·K][OH·OW]
@@ -361,7 +389,7 @@ bool enqueue(PamSeg* s, cudaStream_t st, bool check = false) {
         const int* a = o.a;
         const float* x = ptr<float>(s, o.p[0]);
         switch (o.kind) {
-            case kPrep: k_prep<<<nb(int64_t(a[0]) * a[0]), kT, 0, st>>>(ptr<uint8_t>(s, o.p[0]), ptr<float>(s, o.p[1]), a[0]); break;
+            case kPrep: k_prep<<<nb(int64_t(a[2]) * a[3]), kT, 0, st>>>(ptr<uint8_t>(s, o.p[0]), ptr<float>(s, o.p[1]), a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]); break;
             case kConv: conv(x, ptr<float>(s, o.p[1]), ptr<float>(s, o.p[2]), ptr<float>(s, o.p[3]), ptr<float>(s, o.p[4]), a, s->ws, st); break;
             case kDw:
                 k_dw<<<nb(int64_t(a[3]) * a[4] * a[5]), kT, 0, st>>>(x, ptr<float>(s, o.p[1]), ptr<float>(s, o.p[2]), ptr<float>(s, o.p[3]), ptr<float>(s, o.p[4]), a[0], a[1], a[2], a[4], a[5], a[6], a[7], a[8], a[10]);
