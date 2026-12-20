@@ -294,6 +294,31 @@ All four scenes take a few minutes. Run it with the GPU otherwise idle: with the
 
 **Target** (the object fix): desk gt found ≥ 9/10 with height error ≤ 10 mm, mix2 gt found ≥ 5/7, and no row worse than the pass rule.
 
+### Gate with RADIO → SAM 3 masks and the identity layer (2026-12-21)
+
+Branch head `b2838d3` (masks: RADIO → SAM 3 point grid, stability 0.9; identity: DINOv3-7B head of the same RADIO pass, appearance galleries, the surface / appearance merge rules of docs/identity.md) against the FastSAM-x baseline above. Each cell is baseline → this run.
+
+| scene | depth | found | extra | xy err mm | height err mm | names ok | map F 2 cm |
+|---|---|---|---|---|---|---|---|
+| desk | gt | 10/10 → 10/10 | 0 → 2 | 10 → 10 | 8 → 8 | 9/10 → 9/10 | 0.998 → 0.998 |
+| desk | model | 10/10 → 10/10 | 0 → 9 | 15 → 11 | 16 → 15 | 6/10 → 9/10 | 0.971 → 0.970 |
+| ring | gt | 9/10 → 8/10 | 7 → 8 | 33 → 29 | 16 → 10 | 4/9 → 4/8 | 0.983 → 0.983 |
+| ring | model | 8/10 → 8/10 | 6 → 18 | 40 → 30 | 15 → 19 | 3/8 → 4/8 | 0.816 → 0.817 |
+| mix1 | gt | 7/8 → 7/8 | 1 → 5 | 8 → 11 | 5 → 7 | 5/7 → 5/7 | 1.000 → 1.000 |
+| mix1 | model | 7/8 → 8/8 | 3 → 9 | 9 → 20 | 11 → 12 | 5/7 → 5/8 | 0.958 → 0.958 |
+| mix2 | gt | 6/7 → 7/7 | 2 → 4 | 22 → 25 | 7 → 13 | 2/6 → 2/7 | 0.998 → 0.998 |
+| mix2 | model | 7/7 → 7/7 | 4 → 7 | 21 → 26 | 15 → 16 | 4/7 → 5/7 | 0.958 → 0.957 |
+| still | gt | 3/4 → 3/4 | 0 → 0 | 11 → 11 | 8 → 9 | 3/3 → 3/3 | 0.999 → 0.999 |
+| still | model | 2/4 → 2/4 | 0 → 2 | 22 → 21 | 27 → 28 | 2/2 → 2/2 | 0.931 → 0.931 |
+| desk_calib | gt | 9/10 → 10/10 | 6 → 7 | 12 → 12 | 10 → 10 | 8/9 → 8/10 | 0.969 → 0.969 |
+| desk_calib | model | 10/10 → 10/10 | 4 → 8 | 13 → 9 | 13 → 14 | 5/10 → 8/10 | 0.957 → 0.956 |
+| clutter | gt | 14/18 → 16/18 | 0 → 1 | 19 → 16 | 11 → 9 | 9/14 → 9/16 | 0.952 → 0.952 |
+| clutter | model | 10/18 → 17/18 | 3 → 7 | 30 → 22 | 23 → 18 | 6/10 → 8/17 | 0.890 → 0.894 |
+| gaps | gt | 10/15 → 11/15 | 1 → 1 | 13 → 18 | 9 → 12 | 7/10 → 7/11 | 0.949 → 0.949 |
+| gaps | model | 11/15 → 14/15 | 0 → 6 | 24 → 19 | 20 → 13 | 6/11 → 8/14 | 0.923 → 0.923 |
+
+Found objects go up or stay on 15 of 16 rows (clutter model 10 → 17, gaps model 11 → 14, clutter gt 14 → 16; ring gt 9 → 8 is the one loss). Extra objects go up on 14 rows, most with model depth (ring model 6 → 18, desk model 0 → 9): the point-grid masks cut one object into parts in the same frame (the toy car in four), and parts that never merge stay as extras. Map quality is unchanged (the point map does not depend on the masks). The pass rule fails on the extras.
+
 ### Gate after the object-layer, cell-vote and deletion fixes
 
 Both runs on the same machine with the GPU otherwise idle. The map columns use the true surface without the gripper (`quality.rs` clears the gripper pixels, see `docs/sim.md`), so the "before" map numbers differ slightly from the baseline table above.
