@@ -63,6 +63,9 @@ unsafe extern "C" {
         c: *mut RawCtx, feat: *const f32, w: c_int, h: c_int, np: c_int, p: *const *const c_char, thr: f32, out: *mut *mut RawInstance, n: *mut c_int,
     ) -> c_int;
     fn sam3_trunk(c: *mut RawCtx, rgb: *const u8, w: c_int, h: c_int, feat: *mut f32) -> c_int;
+    fn sam3_everything(
+        c: *mut RawCtx, feat: *const f32, w: c_int, h: c_int, pps: c_int, iou: f32, stab: f32, nms: f32, out: *mut *mut RawInstance, n: *mut c_int,
+    ) -> c_int;
 }
 
 /// 인스턴스 하나. `mask` 는 상자 [x0,x1)×[y0,y1) 안만, 행 우선 0/1
@@ -135,6 +138,15 @@ impl Sam3 {
         }
         Ok(f)
     }
+    /// 글 없이 모두 분할(공식 SAM1 과제 + SAM 2 자동 마스크 생성기의 점 격자): 등뼈 특징([`FEAT`] 개) → 마스크(`score` = 예측 IoU, `prompt` = 0)
+    pub fn everything(&mut self, feat: &[f32], w: usize, h: usize, a: &Amg) -> Result<Vec<Instance>, String> {
+        assert_eq!(feat.len(), FEAT);
+        let (mut out, mut n) = (std::ptr::null_mut(), 0);
+        let r = unsafe {
+            sam3_everything(self.c, feat.as_ptr(), w as c_int, h as c_int, a.points_per_side as c_int, a.pred_iou_thresh, a.stability_thresh, a.box_nms_thresh, &mut out, &mut n)
+        };
+        self.collect(r, out, n)
+    }
     fn err(&self) -> String {
         unsafe { CStr::from_ptr(sam3_error(self.c)) }.to_string_lossy().into_owned()
     }
@@ -168,3 +180,21 @@ impl Drop for Sam3 {
     }
 }
 
+
+/// 점 격자 자동 마스크 설정(SAM 2 `SAM2AutomaticMaskGenerator` 기본값)
+#[derive(Clone, Copy, Debug)]
+pub struct Amg {
+    /// 사진 위 점 격자 한 변
+    pub points_per_side: usize,
+    /// 예측 IoU(시그모이드 뒤) 문턱
+    pub pred_iou_thresh: f32,
+    /// 안정성(로짓 > +1 화소 / 로짓 > −1 화소) 문턱
+    pub stability_thresh: f32,
+    /// 상자 NMS IoU(이보다 크면 뺌)
+    pub box_nms_thresh: f32,
+}
+impl Default for Amg {
+    fn default() -> Self {
+        Amg { points_per_side: 32, pred_iou_thresh: 0.8, stability_thresh: 0.95, box_nms_thresh: 0.7 }
+    }
+}

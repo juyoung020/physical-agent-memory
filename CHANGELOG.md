@@ -11,6 +11,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_OVERLAY_DIR`: per keyframe a side-by-side picture (masks by frame index | by memory object id) and an `ids.jsonl` line.
 - Every segmentation mask carries its number within the frame (`Det::id`, kept with the keyframe), the handle for linking masks between keyframes.
 - `pam-infer` runs SAM 3 detection and masks from a given backbone feature map (`infer::sam3`, `segment_feat`): the slot for C-RADIOv4's `sam3` adaptor, matching the official sam3-radio reference ([docs/sam3.md](docs/sam3.md)).
+- `pam-infer` SAM 3 makes masks without a prompt (`everything`: point grid on the tracker's mask decoder, SAM 2 automatic mask generator defaults).
 - Arm streams carry the gripper's own pixels (self mask block after the depth, flag `SELF_MASK`).
 - `pam-arm pick-check --offset <mm>` moves the object up to that far from the belief; `pam-arm locate --wide` runs the wide search.
 - `pam-arm sysid`: a safe excitation program for the real arm (checked in the physics), a fitter that replays real servo traces in the physics and fits each joint's servo gain, damping, friction, rotor inertia, latency, deadband, creep and load-dependent friction, and a sim-vs-real joint error check ([docs/sysid.md](docs/sysid.md)).

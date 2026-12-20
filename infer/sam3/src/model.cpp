@@ -162,6 +162,12 @@ Net::Net(const std::string& dir, const NetOpts& o, pam::Stream& s) : o_(o), s_(s
       tok.insert(tok.end(), v.begin(), v.end());
     }
     tok_ = up16(tok);
+    tok_host_ = tok;
+    pt_g_ = st_->to_f32(TM + "prompt_encoder.shared_embedding.positional_embedding");  // [2,128]
+    auto pt = st_->to_f32(TM + "prompt_encoder.point_embed.weight");                   // [4,256]: 0 음성 · 1 양성 · 2 · 3 상자 모서리
+    pt_pos_.assign(pt.begin() + 256, pt.begin() + 512);
+    pt_pad_ = st_->to_f32(TM + "prompt_encoder.not_a_point_embed.weight");
+    no_mem_ = up16(st_->to_f32(TM + "no_memory_embedding"));
     {
       // 기하 토큰 첫 값(상자 · 점이 없으면 cls 하나뿐): LN(final_proj(cls)), LayerNorm eps 1e-5
       const std::string GE = "detector_model.geometry_encoder.";
@@ -755,7 +761,32 @@ void Net::tattn(const std::string& p, const __half* q, int Nq, const __half* k, 
   work_.reset(mk);
 }
 
-DecOut Net::sam_decode(int B, const __half* emb, const __half* dense) {
+// 점 토큰(SAM 2 PromptEncoder._embed_points): (좌표 + 0.5) / 판 크기 → [-1, 1] → 무작위 푸리에 위치(sin · cos) + 양성 점 임베딩,
+// 상자가 없으니 빈 점(위치 0 + not_a_point) 하나를 덧붙임. 출력 토큰 6 개(물체 · IoU · 마스크 4) 뒤에
+void Net::point_tokens(int B, const float* xy, __half* out) {
+  const int C = 256;
+  std::vector<uint16_t> t(size_t(B) * 8 * C);
+  for (int b = 0; b < B; ++b) {
+    uint16_t* d = &t[size_t(b) * 8 * C];
+    for (int i = 0; i < 6 * C; ++i) d[i] = f2h(tok_host_[i]);
+    const float cx = 2.f * (xy[2 * b] + 0.5f) / float(IMG_) - 1.f, cy = 2.f * (xy[2 * b + 1] + 0.5f) / float(IMG_) - 1.f;
+    for (int j = 0; j < 128; ++j) {
+      const double v = 2 * kPi * (cx * pt_g_[j] + cy * pt_g_[128 + j]);
+      d[6 * C + j] = f2h(float(std::sin(v)) + pt_pos_[j]);
+      d[6 * C + 128 + j] = f2h(float(std::cos(v)) + pt_pos_[128 + j]);
+    }
+    for (int j = 0; j < C; ++j) d[7 * C + j] = f2h(pt_pad_[j]);
+  }
+  S3_CUDA(cudaMemcpyAsync(out, t.data(), t.size() * 2, cudaMemcpyHostToDevice, s_));
+  S3_CUDA(cudaStreamSynchronize(s_));  // t 는 이 함수 안에서만 삶
+}
+
+void Net::sam1_embed(int B, __half* out) {
+  add_f16(s_, trk2, no_mem_, out, int64_t(N_) * 256, 256);
+  if (B > 1) repeat_rows(s_, out, int64_t(N_) * 256 * 2, out + size_t(N_) * 256, B - 1);
+}
+
+DecOut Net::sam_decode(int B, const __half* emb, const __half* dense, const __half* tokens) {
   S3_CHECK(B >= 1 && B <= o_.max_objs, "sam_decode: B=%d", B);
   const size_t mk = work_.mark();
   const int N = kTok, C = 256, R = B * N;
@@ -774,18 +805,24 @@ DecOut Net::sam_decode(int B, const __half* emb, const __half* dense) {
   to_f32(s_, emb, keys32, int64_t(R) * C, dense ? dense : no_mask_, dense ? 0 : C);
   to_f16(s_, keys32, keys, int64_t(R) * C);
   add_f16(s_, keys, img_pe_, kp, int64_t(R) * C, int64_t(N) * C);
-  repeat_rows(s_, tok_, 8 * C * 2, q16, B);
+  // 질의 토큰: 점 프롬프트가 있으면 B 개 따로, 없으면 tok_ 를 B 번. 토큰은 질의 위치로도 더함
+  const __half* tq = tokens ? tokens : tok_;
+  const int64_t tper = tokens ? int64_t(B) * 8 * C : 8 * C;
+  if (tokens)
+    S3_CUDA(cudaMemcpyAsync(q16, tokens, size_t(B) * 8 * C * 2, cudaMemcpyDeviceToDevice, s_));
+  else
+    repeat_rows(s_, tok_, 8 * C * 2, q16, B);
   for (int l = 0; l < 2; ++l) {
     const std::string L = X + "layers." + std::to_string(l) + ".";
     if (l == 0) {
       tattn(L + "self_attn", q16, 8, q16, q16, 8, B, q32, false);
     } else {
-      add_f16(s_, q16, tok_, qp, int64_t(B) * 8 * C, 8 * C);
+      add_f16(s_, q16, tq, qp, int64_t(B) * 8 * C, tper);
       to_f32(s_, q16, q32, int64_t(B) * 8 * C);
       tattn(L + "self_attn", qp, 8, qp, q16, 8, B, q32, true);
     }
     layernorm(s_, q32, q16, f(L + "layer_norm1.weight"), f(L + "layer_norm1.bias"), B * 8, C, 1e-5f);
-    add_f16(s_, q16, tok_, qp, int64_t(B) * 8 * C, 8 * C);
+    add_f16(s_, q16, tq, qp, int64_t(B) * 8 * C, tper);
     to_f32(s_, q16, q32, int64_t(B) * 8 * C);
     tattn(L + "cross_attn_token_to_image", qp, 8, kp, keys, N, B, q32, true);
     layernorm(s_, q32, q16, f(L + "layer_norm2.weight"), f(L + "layer_norm2.bias"), B * 8, C, 1e-5f);
@@ -793,13 +830,13 @@ DecOut Net::sam_decode(int B, const __half* emb, const __half* dense) {
     to_f32(s_, q16, q32, int64_t(B) * 8 * C);
     linear_res(s_, m16, B * 8, 2048, h(L + "mlp.proj_out.weight"), f(L + "mlp.proj_out.bias"), C, q32);
     layernorm(s_, q32, q16, f(L + "layer_norm3.weight"), f(L + "layer_norm3.bias"), B * 8, C, 1e-5f);
-    add_f16(s_, q16, tok_, qp, int64_t(B) * 8 * C, 8 * C);
+    add_f16(s_, q16, tq, qp, int64_t(B) * 8 * C, tper);
     tattn(L + "cross_attn_image_to_token", kp, N, qp, q16, 8, B, keys32, true);
     layernorm(s_, keys32, keys, f(L + "layer_norm4.weight"), f(L + "layer_norm4.bias"), R, C, 1e-5f);
     to_f32(s_, keys, keys32, int64_t(R) * C);
     add_f16(s_, keys, img_pe_, kp, int64_t(R) * C, int64_t(N) * C);
   }
-  add_f16(s_, q16, tok_, qp, int64_t(B) * 8 * C, 8 * C);
+  add_f16(s_, q16, tq, qp, int64_t(B) * 8 * C, tper);
   to_f32(s_, q16, q32, int64_t(B) * 8 * C);
   tattn(X + "final_attn_token_to_image", qp, 8, kp, keys, N, B, q32, true);
   layernorm(s_, q32, q16, f(X + "layer_norm_final_attn.weight"), f(X + "layer_norm_final_attn.bias"), B * 8, C, 1e-5f);

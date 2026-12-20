@@ -1,16 +1,24 @@
 //! SAM 3 를 사진들(PNG · JPG)에 돌려 마스크를 파일로 남긴다(수치 맞춤 확인용).
 //! own = SAM 3 자기 등뼈(사진 1008), radio = 특징 폴더의 등뼈 특징(<이름>.f32 = [72·72][1024] f32, C-RADIOv4 sam3 머리 출력, 사진 1152).
 //! 출력 <출력 폴더>/<이름>_{own,radio}.bin: 수 u32, 마스크마다 프롬프트 i32 · 점수 f32 · 상자 xyxy f32×4 · x0 y0 x1 y1 i32×4 · 마스크 u8((x1-x0)·(y1-y0))
-//!   cargo run --release -p pam-infer --example sam3_run -- <모델 폴더> <프롬프트 파일> <사진 폴더> <출력 폴더> [특징 폴더]
-use infer::sam3::{Instance, Opts, Sam3};
+//! 프롬프트 파일 대신 `-` 면 글 없이 모두 분할(점 격자 자동 마스크, 격자 한 변 = SAM3_PPS, 기본 32). 점수 문턱 SAM3_THR(기본 0.5).
+//!   cargo run --release -p pam-infer --example sam3_run -- <모델 폴더> <프롬프트 파일 | -> <사진 폴더> <출력 폴더> [특징 폴더]
+use infer::sam3::{Amg, Instance, Opts, Sam3};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 5 {
-        eprintln!("usage: sam3_run <model dir> <prompts> <image dir> <out dir> [feature dir]");
+        eprintln!("usage: sam3_run <model dir> <prompts | -> <image dir> <out dir> [feature dir]");
         std::process::exit(2);
     }
-    let prompts: Vec<String> = std::fs::read_to_string(&a[2]).unwrap().lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect();
+    let every = a[2] == "-";
+    let amg = Amg { points_per_side: std::env::var("SAM3_PPS").ok().and_then(|v| v.parse().ok()).unwrap_or(32), ..Amg::default() };
+    let prompts: Vec<String> = if every { String::new() } else { std::fs::read_to_string(&a[2]).unwrap() }
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect();
     let names: Vec<&str> = prompts.iter().map(String::as_str).collect();
     let out = std::path::Path::new(&a[4]);
     std::fs::create_dir_all(out).unwrap();
@@ -18,7 +26,9 @@ fn main() {
     // 점수 문턱(기준 Sam3Processor 의 confidence_threshold, 기본 0.5)
     let thr: f32 = std::env::var("SAM3_THR").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
     let mb = std::env::var("PAM_GPU_MEM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(3072);
-    let mut m = Sam3::open(&a[1], &Opts::default(), mb).unwrap_or_else(|e| panic!("{e}"));
+    // 점 격자는 마스크 디코더를 점 16 개씩 묶어 돌림
+    let opts = Opts { max_objs: if every { 16 } else { Opts::default().max_objs }, ..Opts::default() };
+    let mut m = Sam3::open(&a[1], &opts, mb).unwrap_or_else(|e| panic!("{e}"));
     let mut files: Vec<_> = std::fs::read_dir(&a[3]).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "jpg" || x == "png")).collect();
     files.sort();
     let (mut ms_own, mut ms_feat) = (vec![], vec![]);
@@ -28,7 +38,8 @@ fn main() {
         let rgb = img.into_raw();
         let stem = f.file_stem().unwrap().to_string_lossy().into_owned();
         let c = std::time::Instant::now();
-        let v = m.segment(&rgb, w, h, &names, thr).unwrap_or_else(|e| panic!("{e}"));
+        let v = if every { m.trunk(&rgb, w, h).and_then(|f| m.everything(&f, w, h, &amg)) } else { m.segment(&rgb, w, h, &names, thr) };
+        let v = v.unwrap_or_else(|e| panic!("{e}"));
         ms_own.push(c.elapsed().as_secs_f64() * 1e3);
         dump(&v, &out.join(format!("{stem}_own.bin")));
         if std::env::var_os("SAM3_DUMP").is_some() {
@@ -40,7 +51,8 @@ fn main() {
         if let Some(p) = feat_dir.as_ref().map(|d| d.join(format!("{stem}.f32"))).filter(|p| p.exists()) {
             let fv: Vec<f32> = std::fs::read(p).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
             let c = std::time::Instant::now();
-            let v = m.segment_feat(&fv, w, h, &names, thr).unwrap_or_else(|e| panic!("{e}"));
+            let v = if every { m.everything(&fv, w, h, &amg) } else { m.segment_feat(&fv, w, h, &names, thr) };
+            let v = v.unwrap_or_else(|e| panic!("{e}"));
             ms_feat.push(c.elapsed().as_secs_f64() * 1e3);
             dump(&v, &out.join(format!("{stem}_radio.bin")));
             line += &format!(", radio features {} ({:.0} ms)", v.len(), ms_feat.last().unwrap());

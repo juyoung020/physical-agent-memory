@@ -148,3 +148,17 @@ extern "C" int sam3_trunk(sam3_ctx* c, const uint8_t* rgb, int w, int h, float* 
     return 0;
   });
 }
+extern "C" int sam3_everything(sam3_ctx* c, const float* feat, int w, int h, int points_per_side, float pred_iou_thresh, float stability_thresh,
+                               float box_nms_thresh, sam3_instance** out, int* n) {
+  return guard(c, [&] {
+    AmgOpts a;
+    a.points_per_side = points_per_side, a.pred_iou_thresh = pred_iou_thresh, a.stability_thresh = stability_thresh, a.box_nms_thresh = box_nms_thresh;
+    std::vector<Instance> v;
+    c->m->everything(feat, w, h, a, v);
+    *n = int(v.size());
+    *out = static_cast<sam3_instance*>(calloc(std::max<size_t>(v.size(), 1), sizeof(sam3_instance)));
+    export_instances(v, w, *out);
+    for (size_t i = 0; i < v.size(); ++i) memcpy((*out)[i].box, v[i].box, sizeof(float) * 4);
+    return 0;
+  });
+}

@@ -24,6 +24,15 @@ struct Instance {
   std::vector<uint8_t> full_mask;  // 프레임 크기 이진(0/1)
 };
 
+// 점 격자 자동 마스크(SAM 2 SAM2AutomaticMaskGenerator 기본값, 자르기 없음): SAM1 과제(점 · 상자 → 추적기 마스크 디코더)
+struct AmgOpts {
+  int points_per_side = 32;        // 사진 위 점 격자 한 변
+  float pred_iou_thresh = 0.8f;    // 예측 IoU(시그모이드 뒤) 문턱
+  float stability_thresh = 0.95f;  // 안정성 = (로짓 > +1 화소) / (로짓 > −1 화소)
+  float stability_offset = 1.f;
+  float box_nms_thresh = 0.7f;     // 상자 NMS(IoU 가 이보다 크면 뺌)
+};
+
 struct Timing {
   float vision_ms = 0, text_ms = 0, detect_ms = 0, track_ms = 0, seed_ms = 0, total_ms = 0;
   float memattn_ms = 0, memenc_ms = 0;  // 추적 단계 안: 메모리 주의 + 마스크 디코더, 메모리 인코더(GPU)
@@ -57,6 +66,9 @@ class Sam3 {
   void segment_feat(const float* feat, int w, int h, const std::vector<const char*>& prompts, float thr, std::vector<Instance>& out);
   // SAM 3 자기 등뼈 출력(호스트 f32 [72·72][1024]): segment_feat 에 넣으면 segment_rgb 와 같아야 함
   void trunk(const uint8_t* rgb_dev, int w, int h, float* feat);
+  // 글 없이 모두 분할(공식 SAM1 과제 + 점 격자 자동 마스크): 등뼈 특징(호스트 f32 [72·72][1024]) → 추적기 목 →
+  // 점마다 마스크 디코더 다중 마스크 3 개 → 예측 IoU · 안정성 문턱 → 상자 NMS. score = 예측 IoU, prompt = 0
+  void everything(const float* feat, int w, int h, const AmgOpts& a, std::vector<Instance>& out);
   // 추적기만(일치 확인용): 288 이진 마스크로 씨앗 · 한 프레임 전파(288 로짓)
   void track_seed(const uint8_t* rgb_dev, int w, int h, const std::vector<std::vector<float>>& masks288, std::vector<int>& ids);
   void track_step(const uint8_t* rgb_dev, int w, int h, std::vector<std::vector<float>>& logits288, std::vector<float>& obj);
@@ -122,9 +134,13 @@ class Sam3 {
   float* bin_ = nullptr;
   int* idx_ = nullptr;
   __half *rows_ = nullptr, *mem_in_ = nullptr, *mpos_in_ = nullptr, *pix_ = nullptr, *dense_ = nullptr, *mem_out_ = nullptr;
-  int max_out_ = 64;
+  int max_out_ = 256;  // 한 장 최대 마스크 수(lr_ 크기)
   Timing tm_;
   int* noobj_d_ = nullptr;
+  __half *ptok_ = nullptr, *amg_emb_ = nullptr;  // 점 토큰 [max_objs,8,256] · SAM1 과제 사진 임베딩 [max_objs,5184,256]
+  float* amg_ = nullptr;                         // 자동 마스크 후보 로짓 [kAmgCap, 288·288]
+  int* amg_st_ = nullptr;                        // 후보 판정 [max_objs·4, 6]
+  static constexpr int kAmgCap = 512;
   float* feat_ = nullptr;  // 등뼈 특징 [5184,1024] f32(segment_feat 입력 · trunk 출력)
   // 프레임 일 CUDA 그래프(열쇠 = 단계 + 모양). 같은 열쇠 세 번째부터는 띄우기만
   std::map<std::string, pam::Graph> graphs_;

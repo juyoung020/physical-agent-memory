@@ -23,3 +23,22 @@ Reference: the official `sam3` package with the `sam3-radio` changes (`replace_s
 With the port's own trunk on the photo (fp16) the SAM 3 row is 6 of 6, IoU 0.9975, score max diff 0.0075.
 
 Timing (RTX 5070 Ti, 640 × 480, 9 prompts): from features 150–330 ms per frame (neck, geometry token, detector, masks); the GPU memory pool is 2.6 GB.
+
+## Masks without a prompt (`everything`)
+
+`Sam3::everything` (`sam3_everything`) is the official class-agnostic path: SAM 3's SAM1 task (point prompts on the tracker's mask decoder, image embedding = tracker neck + `no_memory_embedding`) driven by an automatic point grid as in SAM 2's `SAM2AutomaticMaskGenerator` with its defaults and no crops: a `points_per_side`² grid (32), three masks per point, predicted IoU (after the sigmoid) > 0.8, stability (pixels with logit > +1 over pixels with logit > −1, on the logits resized to the photo) ≥ 0.95, then box NMS at IoU 0.7 with the predicted IoU as score. The input is the same backbone feature map as `segment_feat`.
+
+## Prompt choice on the wrist camera
+
+10 wrist frames from `data/calib/rec_*`, C-RADIOv4 `sam3` features from the official reference, score threshold 0.5 for text prompts. Desk objects marked by hand as boxes (24: 2 caps, 6 battery packs, 14 boxes, 1 calculator, 1 multi-tap); a hit is a mask whose box has IoU ≥ 0.4 with a marked box. "Other" masks lie on none of them (jaws, paper, cables, background). Time per frame from the backbone features (the RADIO backbone itself not included), GPU shared with another job.
+
+| masks from | masks / frame | recall (cap · battery · box · calculator · multi-tap) | other masks | ms / frame |
+|---|---|---|---|---|
+| FastSAM-x (photo) | 13.2 | 18/24 (2/2 · 5/6 · 10/14 · 0/1 · 1/1) | 112 | 61 |
+| "object" | 0 | 0/24 | 0 | 34 |
+| "object", "small object", "item" | 4.8 | 4/24 (2/2 · 0 · 2/14 · 0 · 0) | 44 | 57 |
+| `vocab/sam3_prompts.txt` (9) | 0.7 | 7/24 (0 · 0 · 6/14 · 1/1 · 0) | 0 | 119 |
+| 12 desk nouns | 0.8 | 7/24 (0 · 0 · 6/14 · 1/1 · 0) | 0 | 160 |
+| `vocab/indoor.txt` names (131) | 9.0 | 10/24 (0 · 2/6 · 7/14 · 1/1 · 0) | 69 | 2446 |
+| `everything`, 16 × 16 points | 5.9 | 11/24 (2/2 · 3/6 · 5/14 · 0 · 1/1) | 46 | 370 |
+| `everything`, 32 × 32 points | 7.8 | 14/24 (2/2 · 5/6 · 6/14 · 0 · 1/1) | 62 | 1500 |

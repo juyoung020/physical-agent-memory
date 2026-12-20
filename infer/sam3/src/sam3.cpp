@@ -30,8 +30,8 @@ Sam3::Sam3(const std::string& dir, const Options& o) : o_(o) {
   const int nk_max = 80 + 10 * kTok;
   size_t need = size_t(text_cap_) * kT * 256 * 2 + nslots * slot * 2 + 7 * slot * 2 + (size_t(8) << 20) +
                 size_t(NP) * kP * 256 * 2 + NP * kP * 6 + 512 + size_t(std::max(max_out_, OB)) * 82944 * 4 + size_t(OB) * 82944 * 4 +
-                size_t(OB) * 1008 * 1008 * 4 + size_t(OB) * 1152 * 1152 * 4 + size_t(16) * 1280 * 720 + 64 * 4 + 64 * 256 * 2 +
-                size_t(OB) * nk_max * 64 * 2 * 2 + size_t(OB) * kTok * 256 * 2 * 2 + size_t(OB) * kTok * 64 * 2 + size_t(OB) * 82944 * 4 + OB * 4 + (size_t(16) << 20) + size_t(kTok) * 1024 * 4;
+                size_t(OB) * 1008 * 1008 * 4 + size_t(OB) * 1152 * 1152 * 4 + size_t(16) * 1280 * 720 + kQ * 4 + kQ * 256 * 2 +
+                size_t(OB) * nk_max * 64 * 2 * 2 + size_t(OB) * kTok * 256 * 2 * 2 + size_t(OB) * kTok * 64 * 2 + size_t(OB) * 82944 * 4 + OB * 4 + (size_t(16) << 20) + size_t(kTok) * 1024 * 4 + size_t(OB) * 8 * 256 * 2 + size_t(OB) * kTok * 256 * 2 + size_t(kAmgCap) * 82944 * 4 + size_t(OB) * 96 + 4096;
   arena_.init(need, st_);
   text_pool_ = arena_.get<__half>(size_t(text_cap_) * kT * 256);
   slots_ = arena_.get<__half>(nslots * slot);
@@ -54,8 +54,8 @@ Sam3::Sam3(const std::string& dir, const Options& o) : o_(o) {
   m1008_ = arena_.get<float>(size_t(OB) * 1008 * 1008);
   m1152_ = arena_.get<float>(size_t(OB) * 1152 * 1152);
   mout_ = arena_.get<uint8_t>(size_t(16) * 1280 * 720);
-  idx_ = arena_.get<int>(64);
-  rows_ = arena_.get<__half>(64 * 256);
+  idx_ = arena_.get<int>(kQ);
+  rows_ = arena_.get<__half>(kQ * 256);
   mem_in_ = arena_.get<__half>(size_t(OB) * nk_max * 64);
   mpos_in_ = arena_.get<__half>(size_t(OB) * nk_max * 64);
   pix_ = arena_.get<__half>(size_t(OB) * kTok * 256);
@@ -64,6 +64,10 @@ Sam3::Sam3(const std::string& dir, const Options& o) : o_(o) {
   bin_ = arena_.get<float>(size_t(OB) * 82944);
   noobj_d_ = arena_.get<int>(OB);
   feat_ = arena_.get<float>(size_t(kTok) * 1024);
+  ptok_ = arena_.get<__half>(size_t(OB) * 8 * 256);
+  amg_emb_ = arena_.get<__half>(size_t(OB) * kTok * 256);
+  amg_ = arena_.get<float>(size_t(kAmgCap) * 82944);
+  amg_st_ = arena_.get<int>(size_t(OB) * 4 * 6);
   S3_CUDA(cudaStreamSynchronize(st_.get()));
   warmup();
 }
@@ -561,6 +565,93 @@ void Sam3::segment_feat(const float* feat, int w, int h, const std::vector<const
   o_.tracker = false;  // 특징 입력은 검출만(추적 목이 없음)
   detect(prompts, thr, w, h, out, lrh);
   o_.tracker = trk;
+  ++frame_;
+  tm_.total_ms = float(now_ms() - t0);
+}
+
+// SAM2AutomaticMaskGenerator(자르기 0 층, 점 묶음 단위만 다름)와 같은 순서: 점 격자 → 점마다 다중 마스크 3 개(예측 IoU 는 시그모이드 뒤) →
+// IoU > 문턱 → 사진 크기로 키운 로짓에서 안정성 ≥ 문턱 → 마스크(로짓 > 0) 상자 → 상자 NMS(점수 = 예측 IoU)
+void Sam3::everything(const float* feat, int w, int h, const AmgOpts& a, std::vector<Instance>& out) {
+  out.clear();
+  S3_CHECK(net_->grid() == 72, "everything needs the 72 x 72 grid (1008 input)");
+  const double t0 = now_ms();
+  S3_CUDA(cudaMemcpyAsync(feat_, feat, size_t(kTok) * 1024 * 4, cudaMemcpyHostToDevice, st_.get()));
+  pam::prof().h2d(size_t(kTok) * 1024 * 4);
+  const int B = o_.max_objs;
+  G("amg-neck", [&] {
+    net_->neck_from_f32(feat_, false, true);
+    net_->sam1_embed(B, amg_emb_);
+  });
+  S3_CUDA(cudaStreamSynchronize(st_.get()));
+  tm_ = Timing{};
+  tm_.vision_ms = float(now_ms() - t0);
+  const double t1 = now_ms();
+  constexpr int A = 82944;  // 288²
+  struct Cand {
+    float score;
+    int slot;
+    int box[4];  // 사진 화소 x0 y0 x1 y1(끝 화소 포함 = SAM batched_mask_to_box)
+  };
+  std::vector<Cand> cand;
+  const int n_pts = a.points_per_side * a.points_per_side;
+  std::vector<float> xy(size_t(B) * 2), iou(size_t(B) * 4);
+  std::vector<int> st(size_t(B) * 4 * 6);
+  for (int p0 = 0; p0 < n_pts; p0 += B) {
+    const int b = std::min(B, n_pts - p0);
+    // 격자 점(사진 좌표 (i + 0.5) / n · 크기) → 1008 판 좌표
+    for (int i = 0; i < b; ++i) {
+      const int p = p0 + i;
+      xy[2 * i] = (p % a.points_per_side + 0.5f) / a.points_per_side * kImg;
+      xy[2 * i + 1] = (p / a.points_per_side + 0.5f) / a.points_per_side * kImg;
+    }
+    net_->point_tokens(b, xy.data(), ptok_);
+    G("amg:" + std::to_string(b), [&] {
+      net_->sam_decode(b, amg_emb_, nullptr, ptok_);
+      amg_stats(st_.get(), net_->dec_buffers().masks, b * 4, 288, 288, h, w, a.stability_offset, amg_st_);
+    });
+    const DecOut d = net_->dec_buffers();
+    S3_CUDA(cudaMemcpyAsync(iou.data(), d.iou, size_t(b) * 4 * 4, cudaMemcpyDeviceToHost, st_.get()));
+    S3_CUDA(cudaMemcpyAsync(st.data(), amg_st_, size_t(b) * 4 * 6 * 4, cudaMemcpyDeviceToHost, st_.get()));
+    S3_CUDA(cudaStreamSynchronize(st_.get()));
+    for (int i = 0; i < b; ++i)
+      for (int k = 1; k < 4; ++k) {  // 다중 마스크 = 마스크 토큰 1–3
+        const float s = sig(iou[i * 4 + k]);
+        const int* q = &st[(size_t(i) * 4 + k) * 6];
+        if (!(s > a.pred_iou_thresh) || q[1] == 0 || double(q[0]) / q[1] < a.stability_thresh || q[4] <= q[2]) continue;
+        S3_CHECK(int(cand.size()) < kAmgCap, "everything: more than %d candidate masks", kAmgCap);
+        Cand c{s, int(cand.size()), {q[2], q[3], q[4] - 1, q[5] - 1}};
+        S3_CUDA(cudaMemcpyAsync(amg_ + size_t(c.slot) * A, d.masks + (size_t(i) * 4 + k) * A, A * 4, cudaMemcpyDeviceToDevice, st_.get()));
+        cand.push_back(c);
+      }
+  }
+  // 상자 NMS(torchvision: 점수 큰 순, IoU > 문턱이면 뺌, 넓이 = (x1 − x0)(y1 − y0))
+  std::stable_sort(cand.begin(), cand.end(), [](const Cand& x, const Cand& y) { return x.score > y.score; });
+  auto area = [](const int* r) { return double(r[2] - r[0]) * (r[3] - r[1]); };
+  std::vector<const Cand*> keep;
+  for (const Cand& c : cand) {
+    bool dup = false;
+    for (const Cand* k : keep) {
+      const double iw = std::max(0, std::min(c.box[2], k->box[2]) - std::max(c.box[0], k->box[0]));
+      const double ih = std::max(0, std::min(c.box[3], k->box[3]) - std::max(c.box[1], k->box[1]));
+      const double in = iw * ih;
+      if (in / (area(c.box) + area(k->box) - in) > a.box_nms_thresh) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) keep.push_back(&c);
+  }
+  S3_CHECK(int(keep.size()) <= max_out_, "everything: %d masks after NMS (max %d)", int(keep.size()), max_out_);
+  for (size_t i = 0; i < keep.size(); ++i) {
+    S3_CUDA(cudaMemcpyAsync(lr_ + i * A, amg_ + size_t(keep[i]->slot) * A, A * 4, cudaMemcpyDeviceToDevice, st_.get()));
+    Instance in;
+    in.prompt = 0;
+    in.score = keep[i]->score;
+    for (int j = 0; j < 4; ++j) in.box[j] = float(keep[i]->box[j] + (j >= 2));
+    out.push_back(std::move(in));
+  }
+  tm_.detect_ms = float(now_ms() - t1);
+  finish_instances(w, h, out, lr_, int(keep.size()), 288);
   ++frame_;
   tm_.total_ms = float(now_ms() - t0);
 }

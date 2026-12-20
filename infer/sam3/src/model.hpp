@@ -78,7 +78,12 @@ class Net {
   // 메모리 주의: mem/mpos [B,Nk,64] = 프레임 F 개(F·5184 행, 공간 RoPE) 다음 물체 포인터 토큰 → out [B,5184,256]
   void mem_attention(int B, int Nk, int F, const __half* mem, const __half* mpos, __half* out);
   // SAM 마스크 디코더: emb [B,5184,256] (null = trk2 를 B 번), dense [B,5184,256] (null = no_mask)
-  DecOut sam_decode(int B, const __half* emb, const __half* dense);
+  // tokens [B,8,256] (null = 점 없음 토큰 tok_ 를 B 번): 점 프롬프트는 point_tokens 로 만든다
+  DecOut sam_decode(int B, const __half* emb, const __half* dense, const __half* tokens = nullptr);
+  // 점 프롬프트(양성 점 하나씩, 1008 판 화소 좌표 xy[B][2]) → 디코더 토큰 [B,8,256] f16 (장치 out)
+  void point_tokens(int B, const float* xy, __half* out);
+  // 점 · 상자 과제(SAM1 과제)의 사진 임베딩: trk2 + no_memory_embedding 을 B 번 → out [B,5184,256]
+  void sam1_embed(int B, __half* out);
   // 마스크 입력 → dense 임베딩: m1008 [B,1008,1008] f32 (0..1)
   void mask_prompt(int B, const float* m1008, __half* dense);
   // 메모리 인코더: m1152 [B,1152,1152] f32(이미 ×20−10), noobj[b](장치 int, 1 = 안 보임) → mem [B,5184,64]
@@ -124,6 +129,8 @@ class Net {
   std::map<std::string, const void*> cache_;
   // 상수
   const __half *pos_ = nullptr, *pos01_ = nullptr, *img_pe_ = nullptr, *tok_ = nullptr, *no_mask_ = nullptr, *occ_ = nullptr;
+  const __half* no_mem_ = nullptr;                          // 메모리 없는 사진에 더하는 임베딩 [256]
+  std::vector<float> tok_host_, pt_g_, pt_pos_, pt_pad_;  // 디코더 토큰(호스트 [8,256]) · 점 위치 표 [2,128] · 양성 점 · 빈 점 임베딩
   const float *vcos_w_ = nullptr, *vsin_w_ = nullptr, *vcos_g_ = nullptr, *vsin_g_ = nullptr, *qcos_d_ = nullptr, *qsin_d_ = nullptr;
   const float *dec_init_ = nullptr, *box_init_ = nullptr;
   const float* geo0_ = nullptr;  // 기하 토큰 첫 값(사진과 무관): LN(final_proj(cls))
