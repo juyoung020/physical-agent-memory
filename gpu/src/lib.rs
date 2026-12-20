@@ -5,6 +5,7 @@
 use std::ffi::{CStr, CString, c_char};
 
 pub mod da3;
+pub mod vit;
 pub mod fastsam;
 pub mod onnx;
 pub mod seg;

@@ -1,0 +1,237 @@
+//! ViT 패치 특징(물체 생김새 · 마스크 번호 잇기): C-RADIOv4-SO400M 등뼈(gpu/cuda/radio.cu, 1152 차원), 직접 짠 CUDA,
+//! 가중치는 HF safetensors(F32)에서. `<등뼈>+<적응 머리>` 로 두 파일을 주면 적응 머리(`adaptor.*`, 체크포인트
+//! `_feature_projections.<선생>` 을 옮긴 것)의 패치 출력(DINOv3-7B 머리는 4096 차원)을 특징으로 쓴다
+//!
+//! [`Vit::run`] = 사진 한 장 → 패치마다 길이 1 특징([ph · pw][dim]). [`Vit::keep`] 은 그 특징을 기준 칸(0 · 1)에 남기고,
+//! [`Vit::prop`] 은 지금 특징 패치마다 기준 칸들의 반경 안 패치 가운데 코사인 위 [`TOPK`] 개를 낸다(번호 잇기).
+use std::ffi::{CStr, CString, c_char};
+
+#[repr(C)]
+struct Raw {
+    _p: [u8; 0],
+}
+
+unsafe extern "C" {
+    fn pam_radio_create(w: i32, h: i32) -> *mut Raw;
+    fn pam_radio_weight(m: *mut Raw, name: *const c_char, nd: i32, dims: *const i64, data: *const f32);
+    fn pam_radio_ready(m: *mut Raw) -> i32;
+    fn pam_radio_error(m: *mut Raw) -> *const c_char;
+    fn pam_radio_run(m: *mut Raw, rgb: *const u8) -> i32;
+    fn pam_radio_feat(m: *mut Raw) -> *mut f32;
+    fn pam_radio_dim(m: *mut Raw) -> i32;
+    fn pam_radio_select(m: *mut Raw, name: *const c_char);
+    fn pam_radio_raw(m: *mut Raw) -> *mut f32;
+    fn pam_radio_adaptors(m: *mut Raw) -> i32;
+    fn pam_radio_adaptor_name(m: *mut Raw, i: i32) -> *const c_char;
+    fn pam_radio_adaptor_fdim(m: *mut Raw, i: i32) -> i32;
+    fn pam_radio_adaptor_sdim(m: *mut Raw, i: i32) -> i32;
+    fn pam_radio_adaptor_feat(m: *mut Raw, i: i32) -> *mut f32;
+    fn pam_radio_adaptor_summary(m: *mut Raw, i: i32) -> *mut f32;
+    fn pam_radio_keep(m: *mut Raw, slot: i32) -> i32;
+    fn pam_radio_prop(m: *mut Raw, nref: i32, r: i32) -> i32;
+    fn pam_radio_top_i(m: *mut Raw) -> *mut i32;
+    fn pam_radio_top_s(m: *mut Raw) -> *mut f32;
+    fn pam_radio_destroy(m: *mut Raw);
+}
+
+/// safetensors 텐서: (이름, 모양, 값 f32). F32 · F16 만(정수 버퍼 summary_idxs 등은 뺌)
+fn tensors(bytes: &[u8]) -> Result<Vec<(String, Vec<i64>, Vec<f32>)>, String> {
+    if bytes.len() < 8 {
+        return Err("safetensors: 짧음".into());
+    }
+    let n = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let head: serde_json::Value = serde_json::from_slice(bytes.get(8..8 + n).ok_or("safetensors: 머리말")?).map_err(|e| format!("safetensors: {e}"))?;
+    let base = 8 + n;
+    let mut out = vec![];
+    for (k, v) in head.as_object().ok_or("safetensors: 머리말")? {
+        let dt = v["dtype"].as_str().unwrap_or("");
+        if k == "__metadata__" || !(dt == "F32" || dt == "F16") {
+            continue;
+        }
+        let shape: Vec<i64> = v["shape"].as_array().ok_or("모양")?.iter().filter_map(|x| x.as_i64()).collect();
+        let off: Vec<usize> = v["data_offsets"].as_array().ok_or("자리")?.iter().filter_map(|x| x.as_u64().map(|y| y as usize)).collect();
+        if off.len() != 2 || base + off[1] > bytes.len() {
+            return Err(format!("safetensors: {k} 자리"));
+        }
+        let b = &bytes[base + off[0]..base + off[1]];
+        let vals: Vec<f32> = if dt == "F32" {
+            b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        } else {
+            b.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect()
+        };
+        out.push((k.clone(), shape, vals));
+    }
+    Ok(out)
+}
+
+/// IEEE 반정밀도 → f32
+fn f16_to_f32(h: u16) -> f32 {
+    let s = ((h >> 15) as u32) << 31;
+    let e = ((h >> 10) & 0x1f) as u32;
+    let m = (h & 0x3ff) as u32;
+    let bits = match e {
+        0 if m == 0 => s,
+        0 => {
+            // 비정규 수: 정규화
+            let mut e = 127 - 15 + 1;
+            let mut m = m;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            s | (e << 23) | ((m & 0x3ff) << 13)
+        }
+        31 => s | 0x7f80_0000 | (m << 13),
+        _ => s | ((e + 127 - 15) << 23) | (m << 13),
+    };
+    f32::from_bits(bits)
+}
+
+/// 선생 하나의 적응 머리 출력(마지막 run, raw): 패치 [ph · pw][fdim] · 요약 [sdim]
+pub struct Head<'a> {
+    pub name: String,
+    pub feat: Option<&'a [f32]>,
+    pub fdim: usize,
+    pub summary: Option<&'a [f32]>,
+    pub sdim: usize,
+}
+
+/// 패치 한 변(화소)
+pub const PATCH: usize = 16;
+/// 기준 칸 수
+pub const REF: usize = 2;
+/// 번호 잇기에서 패치마다 내는 이웃 수
+pub const TOPK: usize = 5;
+
+struct Api {
+    create: unsafe extern "C" fn(i32, i32) -> *mut Raw,
+    weight: unsafe extern "C" fn(*mut Raw, *const c_char, i32, *const i64, *const f32),
+    ready: unsafe extern "C" fn(*mut Raw) -> i32,
+    error: unsafe extern "C" fn(*mut Raw) -> *const c_char,
+    run: unsafe extern "C" fn(*mut Raw, *const u8) -> i32,
+    feat: unsafe extern "C" fn(*mut Raw) -> *mut f32,
+    keep: unsafe extern "C" fn(*mut Raw, i32) -> i32,
+    prop: unsafe extern "C" fn(*mut Raw, i32, i32) -> i32,
+    top_i: unsafe extern "C" fn(*mut Raw) -> *mut i32,
+    top_s: unsafe extern "C" fn(*mut Raw) -> *mut f32,
+    destroy: unsafe extern "C" fn(*mut Raw),
+}
+
+const RADIO: Api = Api {
+    create: pam_radio_create, weight: pam_radio_weight, ready: pam_radio_ready, error: pam_radio_error, run: pam_radio_run, feat: pam_radio_feat,
+    keep: pam_radio_keep, prop: pam_radio_prop, top_i: pam_radio_top_i, top_s: pam_radio_top_s, destroy: pam_radio_destroy,
+};
+
+pub struct Vit {
+    raw: *mut Raw,
+    api: &'static Api,
+    /// 특징 차원
+    pub dim: usize,
+    pub w: usize,
+    pub h: usize,
+    /// 패치 격자(열 · 행)
+    pub pw: usize,
+    pub ph: usize,
+}
+
+unsafe impl Send for Vit {}
+
+impl Vit {
+    /// 사진 w × h(16 의 배수가 아니면 나머지 오른쪽 · 아래는 버림). path = `<등뼈>[+<적응 머리>][#<선생>]`:
+    /// 적응 머리 파일(adaptor.<선생>.feat · head, F16 가능)을 주면 run 마다 모든 선생 출력도 낸다([`Vit::heads`]).
+    /// `#<선생>` 이면 번호 잇기 · 생김새 특징이 그 선생 패치 머리 출력(길이 1), 없으면 등뼈 패치 토큰
+    pub fn open(path: &str, w: usize, h: usize) -> Result<Vit, String> {
+        let (files_s, sel) = match path.split_once('#') {
+            Some((a, b)) => (a, Some(b)),
+            None => (path, None),
+        };
+        let mut ts = vec![];
+        for p in files_s.split('+') {
+            let b = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
+            ts.extend(tensors(&b)?);
+        }
+        let api = &RADIO;
+        let raw = unsafe { (api.create)(w as i32, h as i32) };
+        if raw.is_null() {
+            return Err("RADIO: CUDA 시작 실패".into());
+        }
+        let mut me = Vit { raw, api, dim: 0, w, h, pw: w / PATCH, ph: h / PATCH };
+        if let Some(s) = sel {
+            let c = CString::new(s).unwrap();
+            unsafe { pam_radio_select(me.raw, c.as_ptr()) };
+        }
+        for (k, dims, v) in ts {
+
+            let c = CString::new(k).unwrap();
+            unsafe { (api.weight)(me.raw, c.as_ptr(), dims.len() as i32, dims.as_ptr(), v.as_ptr()) };
+        }
+        if unsafe { (api.ready)(me.raw) } != 0 {
+            return Err(me.error());
+        }
+        me.dim = unsafe { pam_radio_dim(me.raw) } as usize;
+        Ok(me)
+    }
+
+    fn error(&self) -> String {
+        format!("RADIO: {}", unsafe { CStr::from_ptr((self.api.error)(self.raw)) }.to_string_lossy())
+    }
+
+    pub fn patches(&self) -> usize {
+        self.pw * self.ph
+    }
+
+    /// 사진(RGB8 w × h) → 패치 특징(길이 1, 행 우선 [ph · pw][dim]). 다음 run 까지 유효
+    pub fn run(&mut self, rgb: &[u8]) -> Result<&[f32], String> {
+        assert!(rgb.len() >= self.w * self.h * 3);
+        if unsafe { (self.api.run)(self.raw, rgb.as_ptr()) } != 0 {
+            return Err(self.error());
+        }
+        Ok(unsafe { std::slice::from_raw_parts((self.api.feat)(self.raw), self.patches() * self.dim) })
+    }
+
+    /// 마지막 run 의 등뼈 패치 토큰(raw, [ph · pw][1152])
+    pub fn raw(&self) -> &[f32] {
+        unsafe { std::slice::from_raw_parts(pam_radio_raw(self.raw), self.patches() * 1152) }
+    }
+
+    /// 마지막 run 의 적응 머리 출력(선생마다 패치 · 요약, raw). 적응 머리 파일을 안 줬으면 비어 있음
+    pub fn heads(&self) -> Vec<Head<'_>> {
+        let n = unsafe { pam_radio_adaptors(self.raw) };
+        (0..n)
+            .map(|i| unsafe {
+                let (fd, sd) = (pam_radio_adaptor_fdim(self.raw, i) as usize, pam_radio_adaptor_sdim(self.raw, i) as usize);
+                let (fp, sp) = (pam_radio_adaptor_feat(self.raw, i), pam_radio_adaptor_summary(self.raw, i));
+                Head {
+                    name: CStr::from_ptr(pam_radio_adaptor_name(self.raw, i)).to_string_lossy().into_owned(),
+                    feat: (!fp.is_null() && fd > 0).then(|| std::slice::from_raw_parts(fp, self.patches() * fd)),
+                    fdim: fd,
+                    summary: (!sp.is_null() && sd > 0).then(|| std::slice::from_raw_parts(sp, sd)),
+                    sdim: sd,
+                }
+            })
+            .collect()
+    }
+
+    /// 마지막 run 의 특징을 기준 칸 slot 에
+    pub fn keep(&mut self, slot: usize) -> Result<(), String> {
+        if unsafe { (self.api.keep)(self.raw, slot as i32) } != 0 {
+            return Err(self.error());
+        }
+        Ok(())
+    }
+
+    /// 마지막 run 의 패치마다 기준 칸 0 ..< nref 의 반경 r(패치) 원 안 위 TOPK: (칸 · 패치 수 + 패치 번호(없으면 −1), 코사인)
+    pub fn prop(&mut self, nref: usize, r: usize) -> Result<(&[i32], &[f32]), String> {
+        if unsafe { (self.api.prop)(self.raw, nref as i32, r as i32) } != 0 {
+            return Err(self.error());
+        }
+        let n = self.patches() * TOPK;
+        Ok(unsafe { (std::slice::from_raw_parts((self.api.top_i)(self.raw), n), std::slice::from_raw_parts((self.api.top_s)(self.raw), n)) })
+    }
+}
+
+impl Drop for Vit {
+    fn drop(&mut self) {
+        unsafe { (self.api.destroy)(self.raw) }
+    }
+}

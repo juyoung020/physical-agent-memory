@@ -1,0 +1,434 @@
+//! 물체 정체(TrackGraph 식): C-RADIOv4-SO400M 등뼈 패치 특징으로 분할 마스크마다 생김새(프로토타입)를 내고, 장면 사이 마스크 번호(트랙)를 잇는다.
+//!
+//! - 장면마다 등뼈 한 번(gpu::vit). 분할한 장면(키프레임)이 아니면 앞 장면들의 패치 번호를 특징 유사도로 옮겨 온다(전파: 기준 칸 = 마지막
+//!   키프레임 · 바로 앞 장면, 패치마다 반경 PROP_R 패치 안 위 5 개, 온도 PROP_TEMP 소프트맥스, 번호마다 무게 합).
+//! - 키프레임: 마스크마다 패치 덮인 몫(집게 화소 뺌)으로 특징 평균 → 길이 1 = 프로토타입. 전파된 트랙 마스크와
+//!   점수 = IOU_W · IoU + (1 − IOU_W) · 코사인(IoU ≥ IOU_GATE, 점수 ≥ MATCH_MIN)으로 짝짓고(점수 큰 짝부터), 짝 없는 마스크는 새 트랙.
+//!   트랙 프로토타입은 키프레임에서만 EMA(α = EMA_A, 집게가 많이 가린 마스크는 빼고).
+//! - 짝 없는 트랙은 GRACE 키프레임 동안 남는다(집게 뒤로 가려진 물체가 돌아오면 같은 트랙): 그동안 전파 번호를 이어 간다.
+//! - 트랙은 기억 물체 id 에 묶인다([`Ident::bind`]): 다음 키프레임에 같은 트랙이면 그 물체로 바로(maps::Memory::update 의 힌트).
+//!
+//! PAM_OVERLAY_DIR 이 있으면 키프레임마다 [왼쪽: 장면 안 마스크 번호 색 | 오른쪽: 기억 물체 id 색] 사진(집게 화소는 회색)을 그 폴더에 쓴다.
+use crate::seg::Det;
+#[cfg(target_arch = "x86_64")]
+use gpu::vit::{PATCH, TOPK, Vit};
+#[cfg(not(target_arch = "x86_64"))]
+use nogpu::{PATCH, TOPK, Vit};
+
+/// GPU(CUDA) 없는 보드: 특징 모델 없이(늘 끔)
+#[cfg(not(target_arch = "x86_64"))]
+mod nogpu {
+    pub const PATCH: usize = 16;
+    pub const TOPK: usize = 5;
+    pub struct Vit {
+        pub dim: usize,
+        pub w: usize,
+        pub h: usize,
+        pub pw: usize,
+        pub ph: usize,
+    }
+    impl Vit {
+        pub fn open(_p: &str, _w: usize, _h: usize) -> Result<Vit, String> {
+            Err("CUDA 없음".into())
+        }
+        pub fn run(&mut self, _rgb: &[u8]) -> Result<&[f32], String> {
+            Err("CUDA 없음".into())
+        }
+        pub fn keep(&mut self, _s: usize) -> Result<(), String> {
+            Err("CUDA 없음".into())
+        }
+        pub fn prop(&mut self, _n: usize, _r: usize) -> Result<(&[i32], &[f32]), String> {
+            Err("CUDA 없음".into())
+        }
+    }
+}
+use std::sync::Arc;
+
+/// 전파 반경(패치) · 온도
+const PROP_R: usize = 12;
+const PROP_TEMP: f32 = 0.2;
+/// 짝짓기: IoU 몫 · IoU 문턱 · 점수 문턱
+const IOU_W: f32 = 0.5;
+const IOU_GATE: f32 = 0.15;
+const MATCH_MIN: f32 = 0.35;
+/// 프로토타입 EMA
+const EMA_A: f32 = 0.2;
+/// 마스크에서 집게 화소 몫이 이 이상이면 생김새를 믿지 않음(갱신 · 새 시점 기록에서 뺌)
+pub const JAW_MAX: f32 = 0.3;
+/// 짝 없는 트랙을 남겨 두는 키프레임 수
+const GRACE: u32 = 4;
+/// 패치가 마스크에 속하는 덮인 몫
+const COVER: f32 = 0.5;
+
+/// 키프레임 마스크 하나의 정체 정보(dets 와 같은 차례)
+#[derive(Clone, Default)]
+pub struct Look {
+    /// 트랙 번호(1 부터)
+    pub track: u32,
+    /// 트랙이 묶인 기억 물체(앞 키프레임에서)
+    pub hint: Option<u32>,
+    /// 생김새 프로토타입(길이 1), 패치가 하나도 안 덮이면 None
+    pub proto: Option<Arc<[f32]>>,
+    /// 마스크 화소 중 집게 화소 몫
+    pub jaw: f32,
+    /// 마스크 화소 수
+    pub px: u32,
+}
+
+struct Track {
+    id: u32,
+    proto: Option<Vec<f32>>,
+    obj: Option<u32>,
+    miss: u32,
+}
+
+/// 장면 하나를 마친 정체기 기록(오버레이 · 측정)
+#[derive(Default, Clone, Copy)]
+pub struct Stat {
+    pub ms_vit: f64,
+    pub ms_prop: f64,
+    pub frames: u64,
+    pub keyframes: u64,
+}
+
+pub struct Ident {
+    vit: Option<Vit>,
+    tracks: Vec<Track>,
+    next: u32,
+    /// 기준 칸마다 패치 번호(0 = 배경)와 믿음
+    lab: [Vec<(u32, f32)>; 2],
+    nref: usize,
+    /// 지금 장면의 패치 번호
+    cur: Vec<(u32, f32)>,
+    pub stat: Stat,
+    overlay: Option<std::path::PathBuf>,
+    n_kf: u64,
+    /// 오버레이 오른쪽에 그릴 마지막 키프레임: (사진, 마스크 목록, 트랙 목록)
+    last_kf: Option<(Vec<u8>, usize, usize, Vec<Det>, Vec<u32>, Vec<u8>)>,
+}
+
+static VIT: std::sync::Mutex<Option<Vit>> = std::sync::Mutex::new(None);
+
+/// 모델 기본 자리(C-RADIOv4-SO400M 등뼈)
+pub fn model() -> String {
+    common::models::find("radio/C-RADIOv4-SO400M/model.safetensors").to_string_lossy().into_owned()
+}
+
+impl Ident {
+    /// path = None 이면 끔(프로토타입 · 트랙 없음). 등뼈 모델은 프로세스에 하나(리셋 · 다시 실행이 다시 쓴다)
+    pub fn new(path: Option<&str>, w: usize, h: usize) -> Ident {
+        let mut vit = None;
+        if let Some(p) = path {
+            let mut g = VIT.lock().unwrap();
+            let have = g.as_ref().is_some_and(|d| d.w == w && d.h == h);
+            if !have {
+                *g = match Vit::open(p, w, h) {
+                    Ok(d) => {
+                        common::info!("물체 생김새 모델 {p}: 패치 {} × {} · {} 차원", d.pw, d.ph, d.dim);
+                        Some(d)
+                    }
+                    Err(e) => {
+                        common::info!("물체 생김새 모델 끔: {e}");
+                        None
+                    }
+                };
+            }
+            vit = g.take();
+        }
+        Ident {
+            vit,
+            tracks: vec![],
+            next: 1,
+            lab: [vec![], vec![]],
+            nref: 0,
+            cur: vec![],
+            stat: Stat::default(),
+            overlay: std::env::var_os("PAM_OVERLAY_DIR").map(|d| {
+                let d = std::path::PathBuf::from(d);
+                std::fs::create_dir_all(&d).ok();
+                d
+            }),
+            n_kf: 0,
+            last_kf: None,
+        }
+    }
+
+    /// 장면 하나. dets 가 있으면 키프레임: 마스크마다 [`Look`](같은 차례). own = 집게 자기 화소 비트(비면 없음)
+    pub fn frame(&mut self, rgb: &[u8], w: usize, h: usize, own: &[u8], dets: Option<&[Det]>) -> Vec<Look> {
+        let Some(d) = self.vit.as_mut() else {
+            return dets.map_or(vec![], |ds| ds.iter().map(|_| Look::default()).collect());
+        };
+        if d.w != w || d.h != h {
+            return dets.map_or(vec![], |ds| ds.iter().map(|_| Look::default()).collect());
+        }
+        let (pw, ph, dim) = (d.pw, d.ph, d.dim);
+        let np = pw * ph;
+        let c = std::time::Instant::now();
+        let feat = match d.run(rgb) {
+            Ok(f) => f.to_vec(),
+            Err(e) => {
+                common::info!("{e}");
+                return dets.map_or(vec![], |ds| ds.iter().map(|_| Look::default()).collect());
+            }
+        };
+        self.stat.ms_vit += c.elapsed().as_secs_f64() * 1e3;
+        self.stat.frames += 1;
+        // 전파: 기준 칸 패치 번호를 지금 장면으로
+        let c = std::time::Instant::now();
+        self.cur = vec![(0, 0.0); np];
+        if self.nref > 0
+            && let Ok((ti, ts)) = d.prop(self.nref, PROP_R)
+        {
+            for p in 0..np {
+                let mut votes: Vec<(u32, f32)> = vec![];
+                let top = &ti[p * TOPK..(p + 1) * TOPK];
+                let sim = &ts[p * TOPK..(p + 1) * TOPK];
+                let m = sim[0];
+                let mut tot = 0.0;
+                for k in 0..TOPK {
+                    if top[k] < 0 {
+                        continue;
+                    }
+                    let wgt = ((sim[k] - m) / PROP_TEMP).exp();
+                    tot += wgt;
+                    let r = top[k] as usize;
+                    let (l, cf) = self.lab[r / np][r % np];
+                    match votes.iter_mut().find(|v| v.0 == l) {
+                        Some(v) => v.1 += wgt * cf.max(if l == 0 { 1.0 } else { 0.0 }),
+                        None => votes.push((l, wgt * cf.max(if l == 0 { 1.0 } else { 0.0 }))),
+                    }
+                }
+                if let Some(b) = votes.iter().max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0))) {
+                    self.cur[p] = (b.0, if tot > 0.0 { b.1 / tot } else { 0.0 });
+                }
+            }
+        }
+        self.stat.ms_prop += c.elapsed().as_secs_f64() * 1e3;
+        let Some(dets) = dets else {
+            // 키프레임 아님: 이 장면 번호를 바로 앞 장면 칸에
+            if self.nref > 0 && d.keep(1).is_ok() {
+                self.lab[1] = self.cur.clone();
+                self.nref = 2;
+            }
+            return vec![];
+        };
+        self.stat.keyframes += 1;
+        // 마스크마다 패치 덮인 몫 · 집게 몫 · 프로토타입
+        let mut cover: Vec<Vec<(usize, f32)>> = Vec::with_capacity(dets.len());
+        let mut looks: Vec<Look> = Vec::with_capacity(dets.len());
+        for det in dets {
+            let [x1, y1, x2, _] = det.box_.map(|v| v.max(0) as usize);
+            let bw = x2.saturating_sub(x1).max(1);
+            let mut cnt: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+            let (mut n, mut jaw) = (0u32, 0u32);
+            for (j, _) in det.mask.iter().enumerate().filter(|(_, b)| **b) {
+                let (x, y) = (x1 + j % bw, y1 + j / bw);
+                n += 1;
+                if !own.is_empty() && slam::stream::self_px(own, y * w + x) {
+                    jaw += 1;
+                    continue;
+                }
+                let (px, py) = (x / PATCH, y / PATCH);
+                if px < pw && py < ph {
+                    *cnt.entry(py * pw + px).or_insert(0) += 1;
+                }
+            }
+            let mut cv: Vec<(usize, f32)> = cnt.into_iter().map(|(p, k)| (p, k as f32 / (PATCH * PATCH) as f32)).collect();
+            cv.sort_unstable_by_key(|x| x.0);
+            let mut pr = vec![0f32; dim];
+            let mut wsum = 0.0;
+            for &(p, f) in &cv {
+                for (a, b) in pr.iter_mut().zip(&feat[p * dim..(p + 1) * dim]) {
+                    *a += f * b;
+                }
+                wsum += f;
+            }
+            let proto = (wsum > 0.0).then(|| unit(pr));
+            looks.push(Look { track: 0, hint: None, proto: proto.map(Into::into), jaw: if n > 0 { jaw as f32 / n as f32 } else { 0.0 }, px: n });
+            cover.push(cv);
+        }
+        // 짝짓기: 전파된 트랙 마스크(패치)와 IoU + 코사인
+        let mut pairs: Vec<(f32, usize, usize)> = vec![];
+        for (i, cv) in cover.iter().enumerate() {
+            let dm: Vec<usize> = cv.iter().filter(|x| x.1 >= COVER).map(|x| x.0).collect();
+            for (ti, t) in self.tracks.iter().enumerate() {
+                let inter = dm.iter().filter(|&&p| self.cur[p].0 == t.id).count();
+                let tn = self.cur.iter().filter(|x| x.0 == t.id).count();
+                let uni = dm.len() + tn - inter;
+                let iou = if uni > 0 { inter as f32 / uni as f32 } else { 0.0 };
+                if iou < IOU_GATE {
+                    continue;
+                }
+                let cos = match (&looks[i].proto, &t.proto) {
+                    (Some(a), Some(b)) => dot(a, b),
+                    _ => 0.0,
+                };
+                let s = IOU_W * iou + (1.0 - IOU_W) * cos;
+                if s >= MATCH_MIN {
+                    pairs.push((s, i, ti));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+        let (mut used_d, mut used_t) = (vec![false; dets.len()], vec![false; self.tracks.len()]);
+        for (_, i, ti) in pairs {
+            if used_d[i] || used_t[ti] {
+                continue;
+            }
+            (used_d[i], used_t[ti]) = (true, true);
+            let t = &mut self.tracks[ti];
+            looks[i].track = t.id;
+            looks[i].hint = t.obj;
+            t.miss = 0;
+            if looks[i].jaw < JAW_MAX
+                && let Some(p) = &looks[i].proto
+            {
+                t.proto = Some(match t.proto.take() {
+                    Some(o) => unit(o.iter().zip(p.iter()).map(|(a, b)| (1.0 - EMA_A) * a + EMA_A * b).collect()),
+                    None => p.to_vec(),
+                });
+            }
+        }
+        for (i, l) in looks.iter_mut().enumerate().filter(|(i, _)| !used_d[*i]) {
+            let _ = i;
+            l.track = self.next;
+            self.tracks.push(Track { id: self.next, proto: l.proto.as_ref().map(|p| p.to_vec()), obj: None, miss: 0 });
+            self.next += 1;
+            used_t.push(true);
+        }
+        // 짝 없는 트랙: 남은 동안 전파 번호를 이어 감
+        for (ti, t) in self.tracks.iter_mut().enumerate() {
+            if !used_t[ti] {
+                t.miss += 1;
+            }
+        }
+        let alive: std::collections::HashSet<u32> = self.tracks.iter().filter(|t| t.miss <= GRACE).map(|t| t.id).collect();
+        self.tracks.retain(|t| alive.contains(&t.id));
+        // 키프레임 패치 번호: 마스크가 덮은 패치는 그 트랙(믿음 1), 나머지는 남은 트랙의 전파 번호(믿음 그대로) 또는 배경
+        let mut kl: Vec<(u32, f32)> = self.cur.iter().map(|&(l, cf)| if l != 0 && alive.contains(&l) { (l, cf) } else { (0, 1.0) }).collect();
+        let mut best = vec![0f32; np];
+        for (i, cv) in cover.iter().enumerate() {
+            for &(p, f) in cv {
+                if f >= COVER && f > best[p] {
+                    best[p] = f;
+                    kl[p] = (looks[i].track, 1.0);
+                }
+            }
+        }
+        if d.keep(0).is_ok() && d.keep(1).is_ok() {
+            self.lab = [kl.clone(), kl];
+            self.nref = 2;
+        }
+        self.n_kf += 1;
+        if self.overlay.is_some() {
+            self.last_kf = Some((rgb.to_vec(), w, h, dets.iter().map(|d| Det { cls: d.cls, score: d.score, box_: d.box_, mask: d.mask.clone(), id: d.id }).collect(), looks.iter().map(|l| l.track).collect(), own.to_vec()));
+        }
+        looks
+    }
+
+    /// 트랙 → 기억 물체 id(관측이 들어간 물체). objs[i] = dets[i] 가 들어간 물체(없으면 None), t = 장면 시각(오버레이 기록)
+    pub fn bind(&mut self, looks: &[Look], objs: &[Option<u32>], t: f64) {
+        for (l, o) in looks.iter().zip(objs) {
+            if let (Some(o), Some(t)) = (o, self.tracks.iter_mut().find(|t| t.id == l.track)) {
+                t.obj = Some(*o);
+            }
+        }
+        if let (Some(dir), Some((rgb, w, h, dets, tracks, own))) = (&self.overlay, self.last_kf.take()) {
+            write_overlay(&dir.join(format!("kf_{:05}.jpg", self.n_kf)), &rgb, w, h, &dets, objs, &own);
+            // 키프레임마다 한 줄: 검출 상자 · 트랙 · 물체(번호 바뀜 재기)
+            let row: Vec<serde_json::Value> = dets
+                .iter()
+                .zip(&tracks)
+                .zip(objs)
+                .enumerate()
+                .map(|(i, ((d, t), o))| serde_json::json!({"i": i, "box": d.box_, "track": t, "obj": o}))
+                .collect();
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("ids.jsonl")) {
+                let _ = writeln!(f, "{}", serde_json::json!({"kf": self.n_kf, "t": t, "dets": row}));
+            }
+        }
+    }
+}
+
+impl Drop for Ident {
+    fn drop(&mut self) {
+        let st = self.stat;
+        if st.frames > 0 {
+            common::info!("물체 정체: 장면 {} (키프레임 {}) · 등뼈 평균 {:.1} ms · 번호 잇기 평균 {:.2} ms · 트랙 {}", st.frames, st.keyframes, st.ms_vit / st.frames as f64, st.ms_prop / st.frames as f64, self.next - 1);
+        }
+        // 등뼈 모델은 프로세스에 하나: 다음 실행(리셋)이 다시 씀
+        if let Some(d) = self.vit.take() {
+            *VIT.lock().unwrap() = Some(d);
+        }
+    }
+}
+
+fn unit(mut v: Vec<f32>) -> Vec<f32> {
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+    v.iter_mut().for_each(|x| *x /= n);
+    v
+}
+
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// 번호 → 색(황금비 색상환: 이웃 번호도 색이 크게 다름)
+pub fn id_color(id: u32) -> [u8; 3] {
+    let hue = (id as f32 * 0.618_034).fract() * 6.0;
+    let (i, f) = (hue.floor() as i32, hue.fract());
+    let (v, s) = (235.0, 0.85);
+    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
+    let c = match i {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    [c.0 as u8, c.1 as u8, c.2 as u8]
+}
+
+/// [왼쪽: 마스크 차례 색 | 오른쪽: 기억 물체 id 색], 집게 화소는 회색
+fn write_overlay(path: &std::path::Path, rgb: &[u8], w: usize, h: usize, dets: &[Det], objs: &[Option<u32>], own: &[u8]) {
+    let mut img = vec![0u8; w * 2 * h * 3];
+    for y in 0..h {
+        for half in 0..2 {
+            let o = (y * w * 2 + half * w) * 3;
+            img[o..o + w * 3].copy_from_slice(&rgb[y * w * 3..(y + 1) * w * 3]);
+        }
+    }
+    let mut paint = |half: usize, x: usize, y: usize, c: [u8; 3], a: f32| {
+        let o = (y * w * 2 + half * w + x) * 3;
+        for k in 0..3 {
+            img[o + k] = (img[o + k] as f32 * (1.0 - a) + c[k] as f32 * a) as u8;
+        }
+    };
+    for (i, d) in dets.iter().enumerate() {
+        let [x1, y1, x2, _] = d.box_.map(|v| v.max(0) as usize);
+        let bw = x2.saturating_sub(x1).max(1);
+        for (j, _) in d.mask.iter().enumerate().filter(|(_, b)| **b) {
+            let (x, y) = (x1 + j % bw, y1 + j / bw);
+            if x >= w || y >= h {
+                continue;
+            }
+            paint(0, x, y, id_color(i as u32 + 1), 0.55);
+            if let Some(o) = objs.get(i).copied().flatten() {
+                paint(1, x, y, id_color(o + 1), 0.55);
+            }
+        }
+    }
+    if !own.is_empty() {
+        for y in 0..h {
+            for x in 0..w {
+                if slam::stream::self_px(own, y * w + x) {
+                    paint(0, x, y, [128, 128, 128], 0.6);
+                    paint(1, x, y, [128, 128, 128], 0.6);
+                }
+            }
+        }
+    }
+    let _ = image::save_buffer(path, &img, (w * 2) as u32, h as u32, image::ColorType::Rgb8);
+}

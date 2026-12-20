@@ -11,6 +11,7 @@ mod depth;
 mod embed;
 mod geom;
 mod graph;
+mod ident;
 mod chunks;
 mod kfstore;
 mod maps;
@@ -76,6 +77,7 @@ struct Args {
     pool: usize,            // --pool N: 작업 풀 일꾼 수(기본 3, 펼치기 · 줄 일이 모두 여기서)
     complete: Option<String>, // --complete <safetensors>: 물체 모양 완성(AdaPoinTr, 기본 models/complete/adapointr_pcn.safetensors, off 로 끔, 파일이 없으면 끔)
     complete_yaws: usize,     // --complete-yaws N: 완성 방향 가설 수(기본 4, 1–8, 한 배치)
+    vit: Option<String>,      // --vit <safetensors>: 물체 정체 등뼈(생김새 · 트랙, 기본 models/radio/C-RADIOv4-SO400M/model.safetensors, `<등뼈>+<적응 머리>` 면 적응 머리 출력, off 로 끔)
 }
 
 impl Args {
@@ -152,6 +154,7 @@ fn args(v: &common::cli::Argv) -> Args {
         pool: get("--pool").map_or(3, |s| s.parse().unwrap()),
         complete: models::opt(get("--complete"), models::complete),
         complete_yaws: get("--complete-yaws").map_or(4, |s| s.parse().unwrap()),
+        vit: models::opt(get("--vit"), ident::model),
     }
 }
 
@@ -1456,6 +1459,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut rb_cache: Option<std::sync::Arc<RbCache>> = None; // 지난 다시 쌓기의 중간 상태
     let mut lat: Vec<[f32; 4]> = vec![]; // 장면 지연(ms): 받음→분할 끝, 분할 끝→본 스레드가 받음, 본 스레드 처리, 받음→본 스레드 끝
     let mut carry: Option<Carry> = None; // 집게가 쥔 물체(팔 입력)
+    let mut ident: Option<ident::Ident> = None; // 물체 정체(등뼈 특징 · 트랙): 첫 장면 크기로 만듦
     *HELD_VIEW.lock().unwrap() = None;
     // 장면 하나를 지도 · 물체 기억에(None = 장면 없이 뒤처리만: 뷰 판 밀어 넣기)
     let mut body = |f: Option<Frame>| {
@@ -1782,7 +1786,11 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             let map_ok = leveled && !no_map && !looking_up && !tilt_wait;
             hold_frame(&mut carry, grasp.as_ref(), &r, &pwc, floor_z, &mut mem, pw.as_mut(), &mut *depth, seq.k, w);
             let had_dets = dets.is_some();
-            let (c3, c4, cover) = map_frame(a, seq.k, t, &r, &pwc, floor_z, &depth, &rgb, &own, w, h, &dets, map_ok, &mut grid, &mut mem, &mut traj, &mut map_traj);
+            // 물체 정체: 장면마다 등뼈 특징(분할 없는 장면은 트랙 번호만 옮김), 분할 장면은 마스크마다 트랙 · 생김새
+            let idn = ident.get_or_insert_with(|| ident::Ident::new(a.vit.as_deref(), w, h));
+            let looks = if map_ok { idn.frame(&rgb, w, h, &own, dets.as_deref()) } else { vec![] };
+            let (c3, c4, cover, ids) = map_frame(a, seq.k, t, &r, &pwc, floor_z, &depth, &rgb, &own, w, h, &dets, &looks, map_ok, &mut grid, &mut mem, &mut traj, &mut map_traj);
+            idn.bind(&looks, &ids, t);
             let person = hold_intruders(&mut intr_last, t, had_dets, cover);
             clock.part[P::Vo as usize] += (c2 - c_vo).as_secs_f64();
             clock.part[P::Map as usize] += (c3 - c2).as_secs_f64();
@@ -2471,7 +2479,7 @@ fn rebuild_maps(a: &Args, k: [f64; 4], snap: &Snap, next_id: u32, moved: (f64, f
         }
         let (kd, kr, kdets) = dec.pop_front().unwrap();
         t_dec += cd.elapsed().as_secs_f64();
-        let (c3, c4, _) = map_frame(a, k, kf.t, r, pwc, pwc[2] - kf.h_cam, &kd, &kr, &[], kf.w, kf.h, &kdets, true, &mut grid, &mut mem, &mut traj, &mut map_traj);
+        let (c3, c4, _, _) = map_frame(a, k, kf.t, r, pwc, pwc[2] - kf.h_cam, &kd, &kr, &[], kf.w, kf.h, &kdets, &[], true, &mut grid, &mut mem, &mut traj, &mut map_traj);
         t_map += (c3 - cd).as_secs_f64();
         t_obj += (c4 - c3).as_secs_f64();
         if (i + 1) % 15 == 0 {
@@ -2502,7 +2510,7 @@ fn install(a: &Args, k: [f64; 4], rb: Rebuilt, kfs: &kfstore::KfStore, fix: &M3,
         pw.repose(&snapshot(kfs, fix, z0)); // 지금 보관 장면 위치로 청크 자세만(다시 쌓기 시작 때 한 번 고쳤고 그 뒤 움직임까지)
     }
     for ((kf, r, pwc), (d, rgb, dets)) in newer.iter().zip(unpack_all(&newer)) {
-        map_frame(a, k, kf.t, r, pwc, pwc[2] - kf.h_cam, &d, &rgb, &[], kf.w, kf.h, &dets, true, grid, mem, traj, map_traj);
+        map_frame(a, k, kf.t, r, pwc, pwc[2] - kf.h_cam, &d, &rgb, &[], kf.w, kf.h, &dets, &[], true, grid, mem, traj, map_traj);
     }
     common::info!("다시 쌓기: 노드 최대 {:.1} cm·{:.1}° 움직임 → 장면 {} 개(그중 {} 번부터 다시) {:.2} 초(작업 스레드), 그동안 들어온 장면 {} 개 이어 넣음(작업 스레드 + 본 스레드), 물체 {} 개(id 이어받음 {kept})",
               rb.moved.0 * 100.0, rb.moved.1, rb.n, rb.start, rb.secs, format!("{n_extra} + {}", newer.len()), mem.objs.len());
@@ -3125,8 +3133,8 @@ fn fresh_outputs(run_id: &mut u64, vox: f64, pw: Option<&PtsWorker>) -> serde_js
 /// r, pwc: 카메라 → 지도(바닥 높이 맞춘 뒤), floor_z: 이 장면의 바닥 높이. 돌려줌: (지도 끝, 물체 끝) 시각
 #[allow(clippy::too_many_arguments)]
 fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, depth: &Depth, rgb: &[u8], own: &[u8], w: usize, h: usize, dets: &Option<Vec<seg::Det>>,
-             map_ok: bool, grid: &mut Grid, mem: &mut Memory,
-             traj: &mut Vec<(f64, [f64; 3])>, map_traj: &mut Vec<(f64, V3, M3)>) -> (Instant, Instant, Option<Vec<bool>>) {
+             looks: &[ident::Look], map_ok: bool, grid: &mut Grid, mem: &mut Memory,
+             traj: &mut Vec<(f64, [f64; 3])>, map_traj: &mut Vec<(f64, V3, M3)>) -> (Instant, Instant, Option<Vec<bool>>, Vec<Option<u32>>) {
     let (r, pwc) = (*r_, *pwc_);
     let [fx, fy, cx, cy] = k;
     // 침입체(손 · 팔 · 손에 든 것): 그 화소 깊이를 지운 사본으로 격자 · 물체 · 빈 자리 판정을 한다(침입체 검출은 물체로 넣지 않음)
@@ -3173,6 +3181,8 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
 
     // 물체
     let mut seen = HashSet::new();
+    // 검출마다 관측이 들어간 물체(트랙 → 물체 묶기 · 오버레이)
+    let mut ids: Vec<Option<u32>> = vec![None; dets.as_ref().map_or(0, |d| d.len())];
     if dets.is_some() && map_ok {
         mem.n_seg += 1;
     }
@@ -3186,7 +3196,7 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
     let mut eb = EB.with(|c| c.take());
     // 깊이 > --min-depth 판정(점 지도와 같은 문턱: 손목 카메라는 물체 윗면이 0.1 m 안팎): 원래 값이면 문턱 값 하나와 비교(나눗셈 없이 같은 판정)
     let raw_th = depth.raw().zip(depth.raw_above(a.min_depth));
-    for (_, d) in dets.iter().flatten().enumerate().filter(|(i, d)| map_ok && seg::indoor(d.cls) && !intr.get(*i).copied().unwrap_or(false)) {
+    for (di, d) in dets.iter().flatten().enumerate().filter(|(i, d)| map_ok && seg::indoor(d.cls) && !intr.get(*i).copied().unwrap_or(false)) {
         let c_obj = Instant::now();
         let name = seg::det_name(d.cls);
         let [x1, y1, x2, y2] = d.box_.map(|v| v as usize);
@@ -3291,7 +3301,8 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
         }
         let c_up = Instant::now();
         // 카메라 위치를 넘김: 같은 물체를 다시 볼 때 시선 방향(깊이) 오차는 거리의 25 % 까지 봐줌(앞뒤로 밀려 새 물체로 갈라지지 않게)
-        let id = mem.update(name, d.score, &pts, med as f32, t, crop_score(rgb, w, h, x1, y1, bw, bh, m), crop, Some(pwc));
+        let id = mem.update(name, d.score, &pts, med as f32, t, crop_score(rgb, w, h, x1, y1, bw, bh, m), crop, Some(pwc), looks.get(di));
+        ids[di] = Some(id);
         if on_main {
             common::prof::time(common::prof::T::ObjUpdate, c_up);
         }
@@ -3321,7 +3332,7 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
     if traj.last().is_none_or(|(_, q)| (q[0] - pwc[0]).hypot(q[1] - pwc[1]) >= 0.05) {
         traj.push((t, [pwc[0], pwc[1], floor_z]));
     }
-    (c3, c4, cover)
+    (c3, c4, cover, ids)
 }
 #[allow(clippy::too_many_arguments)]
 /// 지금 기억에 없는 물체의 파일(objects/O<id>_*)을 지운다: 다시 쌓기·병합으로 사라진 id 의 점·사진이 쌓여
@@ -4043,7 +4054,7 @@ fn unpack_all(snap: &[(std::sync::Arc<kfstore::Kf>, M3, V3)]) -> Vec<(Depth, Vec
 fn catch_up(a: &Args, k: [f64; 4], rb: &mut Rebuilt, newer: Snap) {
     let c0 = Instant::now();
     for ((kf, r, pwc), (d, rgb, dets)) in newer.iter().zip(unpack_all(&newer)) {
-        map_frame(a, k, kf.t, r, pwc, pwc[2] - kf.h_cam, &d, &rgb, &[], kf.w, kf.h, &dets, true, &mut rb.grid, &mut rb.mem, &mut rb.traj, &mut rb.map_traj);
+        map_frame(a, k, kf.t, r, pwc, pwc[2] - kf.h_cam, &d, &rgb, &[], kf.w, kf.h, &dets, &[], true, &mut rb.grid, &mut rb.mem, &mut rb.traj, &mut rb.map_traj);
         rb.last_seq = kf.seq;
     }
     rb.secs += c0.elapsed().as_secs_f64();

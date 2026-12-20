@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- Object identity from C-RADIOv4-SO400M patch features (own CUDA port with the SigLIP2-g, DINOv3-7B and SAM3 adaptor heads from one forward pass): mask tracks carried from keyframe to keyframe, a per-object appearance gallery, and the same colour per object id in the overlay frames and the viewer ([docs/identity.md](docs/identity.md)).
+- `PAM_OVERLAY_DIR`: per keyframe a side-by-side picture (masks by frame index | by memory object id) and an `ids.jsonl` line.
 - Every segmentation mask carries its number within the frame (`Det::id`, kept with the keyframe), the handle for linking masks between keyframes.
 - `pam-infer` holds the SAM 3 text-prompt segmenter port again (`infer::sam3`, builds on Windows), not used by the map yet.
 - Arm streams carry the gripper's own pixels (self mask block after the depth, flag `SELF_MASK`).
@@ -157,6 +159,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- **호환 변경:** Objects merge only on shared or touching 3D surface plus matching appearance, and a moved object is re-linked by its appearance gallery (with a SigLIP2 check) instead of the photo vector alone.
 - `pick-real` takes a gripper stopped more than 15 ticks (was 30) past the empty stop as held, so a squeezed sponge is not taken for an empty close.
 - **호환 변경:** `ondevice` on the PC segments with FastSAM-x (YOLOv8x-seg, weights `models/fastsam/FastSAM-x.safetensors`) on PAM's own CUDA kernels instead of ObjectSAM, with TrackGraph's settings (long side 736, score 0.55, NMS IoU 0.85, masks at photo resolution); `--conf` defaults to 0.55 with FastSAM and `--seg ObjectSAM-416_640.onnx` still selects ObjectSAM.
 - The perturbation gate starts each perturbed world just before the descent, so `plan pick` spends less time on it.
@@ -282,6 +285,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **호환 변경:** embeddings are PE-Core (1024-d) instead of SigLIP2 (768-d); stored memories need a rebuild.
 
 ### Removed
+- **호환 변경:** The layered merge rules (names, colour histogram, photo-vector box/twin/slid/inside, vote, shared piece, cap, crumb, handle, completed-shape merge) are gone; merging uses shared 3D surface and appearance only.
 - The viewer's smooth object surfaces ("Object surfaces", "Points under surfaces"): objects are always drawn as their measured points.
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 - The COCO `person` depth mask, which never fired with the ObjectSAM segmenter.

@@ -175,7 +175,7 @@
     <label class="row" title="completed-shape points (AdaPoinTr) of objects drawn as points (surfaces off, or Points under surfaces on): grey where a camera saw that surface, sky blue where it is filled in (drawn through the front face)"><input type="checkbox" id="c_shape" checked> Completed shape</label>
     <div class="num">Completed shape opacity <input type="number" id="n_shop" value="0.6" min="0.05" max="1" step="0.05"></div>
     <label class="row">Point colour
-      <select id="s_pcolor"><option>true colour</option><option>state colour</option></select></label>
+      <select id="s_pcolor"><option>true colour</option><option>state colour</option><option>id colour</option></select></label>
     <label class="row"><input type="checkbox" id="c_scene" checked> 3D map points</label>
     <label class="row" title="background point map drawn without its photo colour (shade = height above the floor); only the merged objects keep RGB"><input type="checkbox" id="c_mono"> 배경 점군 색 없이 (map without RGB)</label>
     <div class="num" title="octree point map: splat diameter as a multiple of the local point spacing">3D map point size <input type="number" id="n_octk" value="1.3" min="0.5" max="4" step="0.1"></div>
@@ -183,7 +183,7 @@
     <div class="num">3D map opacity <input type="number" id="n_sop" value="1" min="0.05" max="1" step="0.05"></div>
     <div class="num" title="splat size / voxel: 1.0 draws each point one voxel (2 cm by default) wide so floor, walls and desks read as surfaces; above 1.4 neighbouring points overlap">3D map splat × voxel <input type="number" id="n_ssize" value="1.0" min="0.1" max="4" step="0.05"></div>
     <div class="num">Point size × voxel <input type="number" id="n_psize" value="1.1" min="0.2" max="5" step="0.1"></div>
-    <label class="row" title="plan: a footprint rectangle per object, 3D: a box, coloured by class (legend at the bottom: count per class)"><input type="checkbox" id="c_cls" checked> Objects as class-coloured boxes</label>
+    <label class="row" title="plan: a footprint rectangle per object, 3D: a box, coloured by memory object id, the same colour for as long as the id lives (legend at the bottom: count per class)"><input type="checkbox" id="c_cls" checked> Objects as id-coloured boxes</label>
     <label class="row"><input type="checkbox" id="c_boxes"> Object boxes (state colour)</label>
     <label class="row"><input type="checkbox" id="c_struct" checked> Structural objects</label>
     <label class="row"><input type="checkbox" id="c_gone" checked> Gone · carried objects</label>
@@ -1411,7 +1411,7 @@ function drawObjects() {  invalidate();
   let waiting = 0;   // shown objects whose points are still loading
   for (const o of objs.values()) {
     if (!objVisible(o)) continue;
-    const st = STATE_COL[o.state] ?? 0xc83cc8;
+    const st = opt("s_pcolor") === "id colour" ? idCol(o.id) : STATE_COL[o.state] ?? 0xc83cc8;
     const held = heldObj(o), gO = held ? gHeldPts : gObjs;   // held object: drawn in the groups that follow the gripper
     if (bx && !held) bx.push(o);
     if (bx && held) gHeldBox.add(boxLines([o]));
@@ -1470,6 +1470,9 @@ function drawObjects() {  invalidate();
 // them; the registered axis-aligned box until the points have loaded). The legend at the bottom counts the objects of each class.
 const CLASS_COL = { chair:0xf59e0b, tv:0x38bdf8, "dining table":0xa78bfa, laptop:0x22d3ee, keyboard:0xcbd5e1, mouse:0x94a3b8, person:0xf472b6, couch:0x84cc16, bottle:0x2dd4bf, book:0xfb923c, cup:0xfacc15 };
 const CLASS_SHOW = { tv:"tv · monitor", "dining table":"table · desk" };   // legend words for COCO names that read oddly in a classroom
+// id colour: one colour per memory object id (golden-ratio hue steps, the same colours as the ondevice overlay frames), stable while the id lives
+function idCol(id) { return new THREE.Color().setHSL(((id + 1) * 0.618034) % 1, 0.85, 0.55).getHex(); }
+function objCol(o) { return idCol(o.id); }   // object boxes and labels: the stable id colour (the class colour stays in the legend)
 function classCol(n) { if (CLASS_COL[n] != null) return CLASS_COL[n]; let h = 0; for (const ch of String(n)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return new THREE.Color().setHSL((h % 360) / 360, 0.65, 0.62).getHex(); }
 const gCls = new THREE.Group(); scene.add(gCls);
 function objFoot(o, th) {   // {c, s, u0, u1, v0, v1, z0, z1}: ranges along (cos th, sin th), (−sin th, cos th) and z
@@ -1498,7 +1501,7 @@ function drawClasses() {
     for (const o of objs.values()) {
       if (!objVisible(o) || o.structural) continue;
       if (!offDesk(o)) classCount.set(o.name, (classCount.get(o.name) || 0) + 1);   // counts match the header (gone objects are grey and listed there apart)
-      col.setHex(find.ids.size ? (find.ids.has(o.id) ? 0x22e85a : 0x9ca3af) : offDesk(o) ? 0x6b7280 : classCol(o.name));   // a search paints its hits bright green, the rest grey
+      col.setHex(find.ids.size ? (find.ids.has(o.id) ? 0x22e85a : 0x9ca3af) : offDesk(o) ? 0x6b7280 : objCol(o));   // a search paints its hits bright green, the rest grey
       if (heldObj(o) && !planMode) { hl = o; continue; }
       const f = objFoot(o, th), W = (u, v, z) => [f.c * u - f.s * v, f.s * u + f.c * v, z], q = [[f.u0, f.v0], [f.u1, f.v0], [f.u1, f.v1], [f.u0, f.v1]];
       if (planMode) {
@@ -1514,7 +1517,7 @@ function drawClasses() {
     if (fill.length) { const m = new THREE.Mesh(geo(fill, fcol), new THREE.MeshBasicMaterial({ vertexColors:true, transparent:true, opacity:0.3, depthTest:false, depthWrite:false, side:THREE.DoubleSide, fog:false })); m.renderOrder = 5; gCls.add(m); }
     if (line.length) { const l = new THREE.LineSegments(geo(line, lcol), new THREE.LineBasicMaterial({ vertexColors:true, depthTest:!planMode, depthWrite:false, transparent:true, fog:false })); l.renderOrder = 6; gCls.add(l); }
     if (hl) {   // held object: its box at the pose view.json wrote it at, moved with the gripper by gHeldCls
-      const h = hl.extent.map(v => Math.min(v, 3) / 2), c = new THREE.Color(find.ids.size ? (find.ids.has(hl.id) ? 0x22e85a : 0x9ca3af) : classCol(hl.name)), p = [], cc = [];
+      const h = hl.extent.map(v => Math.min(v, 3) / 2), c = new THREE.Color(find.ids.size ? (find.ids.has(hl.id) ? 0x22e85a : 0x9ca3af) : objCol(hl)), p = [], cc = [];
       for (const i of BOX_E) { p.push(hl.pos[0] + (i & 1 ? h[0] : -h[0]), hl.pos[1] + (i & 2 ? h[1] : -h[1]), hl.pos[2] + (i & 4 ? h[2] : -h[2])); cc.push(c.r, c.g, c.b); }
       const l = new THREE.LineSegments(geo(p, cc), new THREE.LineBasicMaterial({ vertexColors:true, depthWrite:false, transparent:true, fog:false })); l.renderOrder = 6; gHeldCls.add(l);
     }
@@ -1817,7 +1820,7 @@ function updateLabels() {
     }
     if (opt("c_olabels") && !gObj) for (const o of olist) {
       put("o" + o.id, nMax > 0 ? o.name : `${o.name}#${o.id}`, heldPos(o, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + 0.1]), "obj", true);
-      const e = labelEls.get("o" + o.id); if (e) e.style.setProperty("--c", "#" + new THREE.Color(offDesk(o) ? 0x6b7280 : opt("c_cls") ? classCol(o.name) : STATE_COL[o.state] ?? 0xc83cc8).getHexString());
+      const e = labelEls.get("o" + o.id); if (e) e.style.setProperty("--c", "#" + new THREE.Color(offDesk(o) ? 0x6b7280 : opt("c_cls") ? objCol(o) : STATE_COL[o.state] ?? 0xc83cc8).getHexString());
     }
   }
   // labels not placed this frame are hidden, not removed: a pill that loses its spot for a frame (another label, off screen) comes back
