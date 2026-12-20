@@ -52,6 +52,17 @@ pub const UNCERTAIN: u32 = 32;
 pub const GRAVITY: u32 = 64;
 /// 위치만: IMU 로 이어 붙인 장면 · 영상이 IMU 회전과 어긋난 장면과 그 뒤 몇 장. 받는 쪽은 카메라 위치만 옮기고 지도(점유 격자 · 점 지도 · 물체 기억 · 보관)에 넣지 않는다
 pub const NO_MAP: u32 = 128;
+/// 로봇 자기 화소: 깊이 뒤에 [`self_mask_bytes`] 바이트(화소 i = 바이트 i / 8 의 비트 i % 8, 1 = 그 화소에 로봇 자신(손목 카메라에 늘 보이는 집게)).
+/// 받는 쪽은 그 화소에 그려진 분할 마스크를 물체가 아니라 로봇으로 본다. 쓰기는 self_mask 가 있으면 이 표시를 켠다
+pub const SELF_MASK: u32 = 256;
+/// 자기 화소 비트 바이트 수(w × h 화소)
+pub fn self_mask_bytes(w: usize, h: usize) -> usize {
+    (w * h).div_ceil(8)
+}
+/// 자기 화소 비트에서 화소 i 가 로봇인가
+pub fn self_px(bits: &[u8], i: usize) -> bool {
+    bits.get(i / 8).is_some_and(|b| (b >> (i % 8)) & 1 != 0)
+}
 /// 그래프 블록 MMG1 머리: 표시 4 + 머리 크기 4 + 노드 수 4 + 예약 4
 pub const GRAPH_HEADER_BYTES: usize = 16;
 pub const IDENTITY: [f64; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
@@ -94,6 +105,8 @@ pub struct OutFrame {
     pub joints: Vec<f32>,
     /// 집게가 쥔 물체(없으면 머리에 덧붙이지 않음)
     pub grasp: Option<Grasp>,
+    /// 로봇 자기 화소 비트(비면 없음, [`SELF_MASK`]): 깊이 뒤에 붙여 씀
+    pub self_mask: Vec<u8>,
     /// 관절 블록(MMJ1): 장면 없이 시각 t 의 팔 관절값만(장면 사이 팔을 실시간으로 그림). 큐가 차도 버리거나 기다리지 않음
     pub arm_only: bool,
 }
@@ -121,6 +134,7 @@ impl Default for OutFrame {
             reset: false,
             joints: vec![],
             grasp: None,
+            self_mask: vec![],
             arm_only: false,
         }
     }
@@ -177,7 +191,7 @@ pub fn encode_header(f: &OutFrame) -> Vec<u8> {
     let mut put = |off: usize, b: &[u8]| o[off..off + b.len()].copy_from_slice(b);
     put(0, b"MMF1");
     put(4, &(len as u32).to_le_bytes());
-    put(8, &f.flags.to_le_bytes());
+    put(8, &(f.flags | if f.self_mask.is_empty() { 0 } else { SELF_MASK }).to_le_bytes());
     put(12, &f.map_id.to_le_bytes());
     put(16, &f.seq.to_le_bytes());
     put(24, &f.t.to_le_bytes());
@@ -359,7 +373,8 @@ fn run(sh: Arc<(Mutex<Q>, Condvar)>, mut file: std::fs::File) {
         let n = f.width as usize * f.height as usize;
         let ok = file.write_all(&encode_header(&f)).is_ok()
             && file.write_all(&f.color).is_ok()
-            && if f.depth.is_empty() { file.write_all(&vec![0u8; n * 2]).is_ok() } else { file.write_all(as_bytes(&f.depth)).is_ok() };
+            && if f.depth.is_empty() { file.write_all(&vec![0u8; n * 2]).is_ok() } else { file.write_all(as_bytes(&f.depth)).is_ok() }
+            && (f.self_mask.is_empty() || file.write_all(&f.self_mask).is_ok());
         let ms = c0.elapsed().as_secs_f64() * 1e3;
         let mut s = m.lock().unwrap();
         if !ok {
@@ -390,7 +405,7 @@ pub(crate) mod parse {
                     assert!(hl >= 176);
                     let (w, h) = (u32_at(o + 160) as usize, u32_at(o + 164) as usize);
                     out.push(Item::Frame { head: b[o..o + hl].to_vec(), rgb_off: o + hl, depth_off: o + hl + w * h * 3, w, h });
-                    o += hl + w * h * 5;
+                    o += hl + w * h * 5 + if u32_at(o + 8) & super::SELF_MASK != 0 { super::self_mask_bytes(w, h) } else { 0 };
                 }
                 b"MMG1" => {
                     assert_eq!(u32_at(o + 4), 16);
@@ -506,6 +521,7 @@ mod tests {
                         reset: false,
                         joints: vec![],
                         grasp: None,
+                        self_mask: vec![],
                         arm_only: false,
                     });
                     nf += 1;
@@ -639,6 +655,10 @@ impl<R: std::io::Read> Reader<R> {
             return None;
         }
         f.depth = d.into();
+        if f.flags & SELF_MASK != 0 {
+            f.self_mask = vec![0u8; self_mask_bytes(n, 1)];
+            self.r.read_exact(&mut f.self_mask).ok()?;
+        }
         Some(f)
     }
 }
@@ -667,6 +687,10 @@ mod reader_tests {
         let fg0 = OutFrame { grasp: Some(Grasp { id: GRASP_ANY, t: [0.5; 12] }), ..f.clone() };
         bytes.extend(encode_header(&fg0));
         bytes.extend([1u8, 2, 3, 4, 5, 6, 7, 0, 8, 0]);
+        // 로봇 자기 화소: 깊이 뒤 비트(2 화소 → 1 바이트), 머리 표시가 켜짐
+        let fs = OutFrame { self_mask: vec![0b10], ..fj.clone() };
+        bytes.extend(encode_header(&fs));
+        bytes.extend([1u8, 2, 3, 4, 5, 6, 7, 0, 8, 0, 0b10]);
         bytes.extend(encode_arm(2.5, &[0.25, -0.5, 1.0]));
         bytes.extend(encode_graph(&[], true));
         let mut r = Reader::new(&bytes[..]);
@@ -679,6 +703,9 @@ mod reader_tests {
         assert_eq!((fr.joints, fr.grasp), (fj.joints.clone(), fg.grasp));
         let fr = r.recv().unwrap();
         assert_eq!((fr.joints.len(), fr.grasp, fr.color), (0, fg0.grasp, vec![1, 2, 3, 4, 5, 6]));
+        let fr = r.recv().unwrap();
+        assert_eq!((fr.flags & SELF_MASK, fr.joints, (*fr.depth).clone()), (SELF_MASK, fj.joints.clone(), vec![7, 8]));
+        assert!(!self_px(&fr.self_mask, 0) && self_px(&fr.self_mask, 1));
         let fa = r.recv().unwrap();
         assert_eq!((fa.arm_only, fa.t, fa.joints, fa.width), (true, 2.5, vec![0.25, -0.5, 1.0], 0));
         assert!(r.recv().unwrap().reset);

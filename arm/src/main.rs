@@ -200,6 +200,8 @@ fn frame(robot: &kin::Robot, grip: Option<&grip::Grip>, hold: &mut held::RealTra
         flags: slam::stream::GRAVITY,
         joints: stream_joints(robot, q),
         grasp: hd.map(|h| h.grasp),
+        // 집게 화소 비트: 받는 쪽이 집게(손목 카메라에 늘 보이는 턱)에 그려진 분할 마스크를 물체로 넣지 않게
+        self_mask: grip.map(|g| g.bits(robot, q, &intr)).unwrap_or_default(),
         ..Default::default()
     };
     if let Some(mm) = d {
@@ -528,8 +530,11 @@ fn main() {
                 grasp: hd.as_ref().map(|h| h.grasp),
                 ..Default::default()
             };
-            if let (Some(g), Some(mm)) = (&grip, d.as_mut()) {
-                g.clear(&robot, q, &intr, mm);
+            if let Some(g) = &grip {
+                if let Some(mm) = d.as_mut() {
+                    g.clear(&robot, q, &intr, mm);
+                }
+                f.self_mask = g.bits(&robot, q, &intr);
             }
             if let (Some(hd), Some(mm)) = (&hd, d.as_mut()) {
                 hd.clear(&intr, mm);

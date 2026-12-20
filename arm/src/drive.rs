@@ -2344,6 +2344,7 @@ impl<'m> View<'m> {
             grasp: hd.map(|h| h.grasp),
             depth_per_m: 1000.0,
             depth: depth.into(),
+            self_mask: self.grip_mask.as_ref().map(|g| g.bits(&self.robot, &q, &intr)).unwrap_or_default(),
             ..Default::default()
         };
         if let (Some(lf), Some(l)) = (&self.liquid_file, &rig.info.liq) {

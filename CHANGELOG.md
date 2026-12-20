@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- Arm streams carry the gripper's own pixels (self mask block after the depth, flag `SELF_MASK`).
 - `pam-arm sysid`: a safe excitation program for the real arm (checked in the physics), a fitter that replays real servo traces in the physics and fits each joint's servo gain, damping, friction, rotor inertia, latency, deadband, creep and load-dependent friction, and a sim-vs-real joint error check ([docs/sysid.md](docs/sysid.md)).
 - The servo server and the twin record every motion request (`keys` and `stream`) command by command (sent goals, read ticks, loads, gripper state) to `servo_trace/` / `twin_trace/` and return the trace path in their answer.
 - `pam-arm pick-check <scene.txt>`: runs `pick-real`'s whole pick against a simulated arm with the object moved up to ±15 mm / ±15°, shadows, camera error and D435 depth, and reports picks and localisation error ([docs/real-arm.md](docs/real-arm.md#pick-check-in-the-sim)).
@@ -284,6 +285,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Fixed
 - The real arm no longer reports a grasp when the gripper closes on nothing (the taped pads stop a little open), and the map only takes objects narrower than 9 cm as held, so a false grasp cannot lift a desk-sized object out of the map.
+- The real-arm map no longer merges the things beside the gripper jaws into one object that follows the arm, and no longer names jaw photos "stapler": segmentation masks drawn on the jaws are dropped ([docs/objects.md](docs/objects.md#the-robots-own-pixels)).
 - `pam-arm pick-real` no longer knocks the object away on the way down (the open jaw swept it on a joint-interpolated descent) and no longer takes the jaw's shadow for the object.
 - `plan pick` puts the middle of the jaw gap on the object at any opening; with the gripper open wider than about 66° the middle was taken as 0, so the fixed jaw came down on the object's centre.
 - `plan pick` reads a rotated scene box with its own long axis and width instead of its axis-aligned bounds.

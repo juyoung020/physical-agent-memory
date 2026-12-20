@@ -232,10 +232,13 @@ fn render(o: &Opt, dir: &Path) -> Result<(usize, serde_json::Value), String> {
             ..Default::default()
         };
         // 집게 화소는 두 스트림 모두 깊이 없음으로(평가 · 본 장 수는 지우기 전 깊이로 위에서 셈)
+        // 집게 화소 비트도 실어 받는 쪽이 집게에 그려진 분할 마스크를 물체로 넣지 않게
         let mut gt = shot.depth_mm;
+        let mut base = base;
         if let Some(g) = &grip {
             g.clear(&robot, q, &intr, &mut pred);
             grip_px += g.clear(&robot, q, &intr, &mut gt);
+            base.self_mask = g.bits(&robot, q, &intr);
         }
         let mut fm = base.clone();
         fm.depth = pred.into();
