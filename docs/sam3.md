@@ -62,3 +62,20 @@ Point-grid speed, 10 frames from features, outputs byte-identical before and aft
 | after: first-layer image projections once per image, grid tokens built once, stability only for masks past the IoU threshold, kept masks decoded again instead of storing every candidate | 620–1040 |
 
 GPU memory in `ondevice`: about 4.7 GB with RADIO → SAM 3 (SAM 3 about 1.8 GB, the 1152 RADIO pass and the identity RADIO pass the rest), 1.9 GB with FastSAM-x.
+
+## Sim gate, FastSAM-x and C-RADIOv4 → SAM 3
+
+`arm/gate.sh desk ring` (identity on; mix1 could not be scanned: the scan path found no reachable poses). found = true objects matched, extra = map objects that match no true object (pieces and ghosts), xy · z = mean position error, names = right names of found, acc · comp · F = map surface accuracy (median), completeness and F-score at 2 cm.
+
+| scene | depth | segmenter | found | extra | xy mm | z mm | names | acc mm | comp 2 cm | F 2 cm |
+|---|---|---|---|---|---|---|---|---|---|---|
+| desk | true | FastSAM-x | 10/10 | 2 | 10 | 8 | 9/10 | 2.0 | 0.994 | 0.997 |
+| desk | true | RADIO → SAM 3 | 8/10 | 3 | 16 | 15 | 8/8 | 2.0 | 0.994 | 0.997 |
+| desk | model | FastSAM-x | 9/10 | 4 | 28 | 22 | 7/9 | 2.2 | 0.976 | 0.964 |
+| desk | model | RADIO → SAM 3 | 10/10 | 3 | 20 | 19 | 8/10 | 2.2 | 0.975 | 0.963 |
+| ring | true | FastSAM-x | 8/10 | 8 | 32 | 9 | 4/8 | 2.1 | 0.965 | 0.982 |
+| ring | true | RADIO → SAM 3 | 8/10 | 10 | 32 | 9 | 4/8 | 2.1 | 0.969 | 0.984 |
+| ring | model | FastSAM-x | 8/10 | 9 | 36 | 22 | 4/8 | 2.5 | 0.769 | 0.816 |
+| ring | model | RADIO → SAM 3 | 7/10 | 15 | 30 | 23 | 3/7 | 2.5 | 0.774 | 0.818 |
+
+Time per frame in these runs (GPU shared with other jobs): RADIO 264–410 ms, point grid 710–1206 ms. The point grid's GPU kernels for one frame take about 360 ms (Nsight Systems, batches of 16 points).
