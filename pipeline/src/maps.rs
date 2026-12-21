@@ -396,6 +396,12 @@ pub const VOL_IN: f32 = 0.8;
 pub const VOL_COS: f32 = 0.6;
 /// 안에 든 조각(함께 보였어도 합침): 작은 쪽 굳은 칸이 큰 쪽 칸과 같은 몫 · 생김새 코사인
 pub const NEST_OVL: f32 = 0.8;
+/// 납작한 판: 높이 < 가로 짧은 변 × SHEET_RATIO 인 물체에 안에 든 조각으로 합치려면 생김새 SHEET_COS 이상
+pub const SHEET_RATIO: f64 = 0.25;
+pub const SHEET_COS: f32 = 0.95;
+/// 옆으로 자라는 안에 든 조각: 합친 가로 긴 변 / 큰 쪽 가로 긴 변이 이 배를 넘으면 생김새 GROW_COS 이상이어야
+pub const GROW_MAX: f64 = 1.3;
+pub const GROW_COS: f32 = 0.9;
 /// 솟은 물체: 다른 쪽 윗면 위로 솟은 높이(m) · 그 윗면 아래로 내려와도 되는 바닥(m) · 이 생김새 코사인 미만이면 합치지 않음
 pub const RIM_OUT: f64 = 0.015;
 pub const RIM_COS: f32 = 0.9;
@@ -415,7 +421,7 @@ fn desk_patch(o: &Obj) -> bool {
 }
 /// 한 장면의 두 마스크가 겹쳤다고 치는 몫(작은 쪽 화소 가운데 큰 쪽과 겹친 몫)
 pub const MASK_NEST: f32 = 0.5;
-pub const NEST_COS: f32 = 0.8;
+pub const NEST_COS: f32 = 0.85;
 /// 병합하려면 두 물체 모두 이만큼 이상 본 것
 pub const MERGE_OBS: u32 = 3;
 /// 관측 → 물체 찾기: 트랙 힌트 물체를 믿는 생김새 코사인 하한, 칸이 크게 겹치지 않은 후보를 버리는 코사인
@@ -2375,9 +2381,21 @@ fn same_thing(a: &Obj, b: &Obj, _inter: usize, _sup: f64) -> bool {
     }
     // 안에 든 조각: 작은 쪽 굳은 칸 거의 다(NEST_OVL)가 큰 쪽 칸이고 생김새가 아주 닮음(NEST_COS) — 분할이 한 장면에 물체 전체와 그 일부(손잡이 ·
     // 안쪽 · 뚜껑)를 함께 내 '함께 보인 짝'이 되어도 한 물체. 함께 보인 다른 물체는 생김새가 이만큼 닮지 않는다(mix2: 같은 물체 0.85–0.94, 다른 물체 ≤ 0.78)
+    // 작은 쪽 중심이 큰 쪽 가로 상자 안이어야 하고, 큰 쪽이 납작한 판(높이가 가로 짧은 변의 SHEET_RATIO 미만)이면 생김새가 아주 닮아야(SHEET_COS):
+    // 책상 위 종이 · 봉지는 위에서 보면 옆 물체와 칸을 많이 나눠 종이가 면도기 · 종이 · 상자를 사슬로 먹었다(실물 책상 354 × 174 mm)
+    let (big, small) = if a.support.len() >= b.support.len() { (a, b) } else { (b, a) };
+    let within_big = (0..2).all(|k| (small.pos[k] - big.pos[k]).abs() <= big.extent[k] / 2.0);
+    let sheet = big.extent[2] < SHEET_RATIO * big.extent[0].min(big.extent[1]);
+    // 옆으로 자라는 안에 든 조각: 합친 가로 상자의 긴 변이 큰 쪽 긴 변의 GROW_MAX 배를 넘으면 생김새가 아주 닮아야(GROW_COS). 이 규칙은 함께 보인 짝도
+    // 합치므로, 하얀 책상 위 종이 · 봉지 · 면도기가 이 규칙을 타고 한 물체(354 × 174 mm)로 사슬처럼 자랐다(실물 merge_nest_1221)
+    let grow = {
+        let u = [0, 1].map(|k| (a.pos[k] + a.extent[k] / 2.0).max(b.pos[k] + b.extent[k] / 2.0) - (a.pos[k] - a.extent[k] / 2.0).min(b.pos[k] - b.extent[k] / 2.0));
+        u[0].max(u[1]) > GROW_MAX * big.extent[0].max(big.extent[1])
+    };
     if let Some(c) = cos
         && ovl >= NEST_OVL
-        && c >= NEST_COS
+        && c >= if sheet { SHEET_COS } else if grow { GROW_COS } else { NEST_COS }
+        && within_big
         && a.n_obs.min(b.n_obs) >= MERGE_OBS
     {
         common::info!("merge(nest): #{}({} 회) {:?} + #{}({} 회) {:?} 표면 겹침 {ovl:.2} 생김새 {c:.2} · 크기 {:?} · {:?}", a.id, a.n_obs, a.pos.map(|x| (x * 1000.0).round()), b.id, b.n_obs, b.pos.map(|x| (x * 1000.0).round()), a.extent.map(|x| (x * 1000.0).round()), b.extent.map(|x| (x * 1000.0).round()));
