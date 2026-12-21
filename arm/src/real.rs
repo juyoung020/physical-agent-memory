@@ -238,9 +238,10 @@ impl Path_ {
     }
 }
 
-/// 흐름에서 자세 p 에 가장 가까운 명령 번호(팔 관절 5 개 최대 차)
+/// 흐름에서 자세 p 에 가장 가까운 명령 번호(관절 6 개 · 집게 포함 최대 차, 같으면 나중 명령).
+/// 든 자세는 팔 관절이 준비 자세(벌린 집게)와 같다: 집게를 빼고 재면 앞의 준비 자세로 잘라 되짚기 첫 명령이 든 높이에서 집게를 벌렸다
 fn nearest(s: &[[f64; 6]], p: &[f64; 6]) -> usize {
-    (0..s.len()).min_by_key(|&i| (0..5).map(|j| (s[i][j] - p[j]).abs()).fold(0.0, f64::max) as i64).unwrap_or(0)
+    (0..s.len()).min_by_key(|&i| ((0..6).map(|j| (s[i][j] - p[j]).abs()).fold(0.0, f64::max) as i64, std::cmp::Reverse(i))).unwrap_or(0)
 }
 
 /// 다시 보기 한 번: SHOTS 장을 찍어 모델 맞추기(sr). 찍은 사진도 돌려준다(못 찾았을 때 같은 사진으로 넓게 찾기)
@@ -561,4 +562,26 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     eprintln!("계획: tilt {}° · 고정 턱 자리 {} mm · 벌림 {} mm · 명령 {} 개({:.1} s)", j["grasp"]["tilt_deg"], j["grasp"]["tcp_mm"], j["grasp"]["open_mm"], p.q.len(), p.q.len() as f64 / crate::phys::CMD_HZ as f64);
     println!("{}", json!({"plan": j["grasp"], "physics": j["physics"]["result"], "waypoints": p.names, "samples": p.q.len(), "plan_target_mm": [p.c[0] * 1000.0, p.c[1] * 1000.0], "log": log, "note": "--go 를 붙이면 실물로 실행"}));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearest_keeps_the_closed_jaws() {
+        // 쉬는 자세 → 준비 자세(벌린 집게 2103) → 집는 자세 → 닫음(1603) → 준비 자세로 들기(쥔 집게). 든 자리(집게 1536 을 읽음)에서
+        // 되짚기를 자를 곳은 든 명령(쥔 집게)이지 앞의 준비 자세(벌린 집게)가 아니다
+        let s = [
+            [2045.0, 1427.0, 2953.0, 2821.0, 2069.0, 1465.0],
+            [2073.0, 2109.0, 1999.0, 3102.0, 2014.0, 2103.0],
+            [2073.0, 2196.0, 2217.0, 2789.0, 2014.0, 2103.0],
+            [2073.0, 2196.0, 2217.0, 2789.0, 2014.0, 1603.0],
+            [2073.0, 2109.0, 1999.0, 3102.0, 2014.0, 1603.0],
+        ];
+        assert_eq!(nearest(&s, &[2073.0, 2109.0, 1999.0, 3102.0, 2014.0, 1536.0]), 4);
+        // 같은 거리면 나중 명령
+        let t = [[0.0; 6], [0.0; 6]];
+        assert_eq!(nearest(&t, &[0.0; 6]), 1);
+    }
 }
