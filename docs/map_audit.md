@@ -269,7 +269,7 @@ Naming improves only through problem 7.
 `arm/gate.sh` (bash; no Python). It runs `pam-arm scan` per scene, which renders the sweep and builds the exact-depth and model-depth memories with `ondevice`
 on ports 18492/18493. Then it reads `check.json` and `quality/quality.json`, prints one table and checks it against the pass rule below.
 It deletes the two streams of each scene after measuring (0.4–1 GB per scene; set `KEEP=1` to keep them).
-The memories stay as `data/memory/gate_<scene>_{gt,model}` and the table as `data/gate/<time>.tsv`.
+Each run scans under its own name `gate_<scene>_<TAG>` (`TAG` defaults to the start time and process id), so runs side by side never share streams or memories. The memories stay as `data/memory/gate_<scene>_<TAG>_{gt,model}` and the table as `data/gate/<time>.tsv`; without `KEEP=1` a run deletes only the streams it wrote.
 
 ```
 ONDEVICE_MODELS=C:/ondevice/models arm/gate.sh                    # desk ring mix1 mix2

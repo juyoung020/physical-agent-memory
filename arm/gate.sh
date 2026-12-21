@@ -2,7 +2,9 @@
 # 지도 · 물체 회귀 관문: 장면마다 pam-arm scan(정답 깊이 + 모델 깊이) → check · quality 결과를 표 한 장으로.
 # 쓰는 법(저장소 뿌리에서):  arm/gate.sh [장면 ...]   (기본 desk ring mix1 mix2 still desk_calib clutter gaps)
 #   BIN=<pam-arm · ondevice 가 있는 폴더>(기본 target/release) · PORTS=<모델,정답 뷰어 포트>(기본 18492,18493: 실시간 8092 · 8093 과 겹치지 않게)
-#   KEEP=1 이면 스트림(data/sim/gate_<장면>/*.mmf, 장면당 0.4–1 GB)을 남긴다. 기본은 잰 뒤 지운다.
+#   TAG=<이름>(기본 <시각>_<pid>): 이 실행의 스캔 이름 gate_<장면>_<TAG>. 스트림 data/sim/gate_<장면>_<TAG>/*.mmf · 기억 data/memory/gate_<장면>_<TAG>_{gt,model}
+#   은 이 실행만의 것이라 다른 실행과 겹치지 않는다.
+#   KEEP=1 이면 스트림(장면당 0.4–1 GB)을 남긴다. 기본은 잰 뒤 이 실행이 만든 스트림만 지운다.
 # 결과: data/gate/<시각>.tsv(한 줄 = 장면 · 깊이) 와 화면 표.
 # 판정: 기준선 BASE(기본 arm/gate_baseline.tsv = docs/map_audit.md "Regression gate baseline" 표)와 장면 · 깊이마다 docs/map_audit.md
 #   "Pass rule" 대로 견준다. 스캔이 실패하거나 한 줄이라도 규칙을 어기면 그 줄을 찍고 끝 코드 1.
@@ -12,6 +14,7 @@ PORTS=${PORTS:-18492,18493}
 SCENES=${*:-desk ring mix1 mix2 still desk_calib clutter gaps}
 BASE=${BASE:-arm/gate_baseline.tsv}
 bad=0
+TAG=${TAG:-$(date +%Y%m%d_%H%M%S)_$$}
 mkdir -p data/gate
 OUT=data/gate/$(date +%Y%m%d_%H%M%S).tsv
 
@@ -56,7 +59,7 @@ names() {
 
 printf 'scene\tdepth\tfound\textra\txy_mm\tz_mm\tnames_ok\tacc_med_mm\tcomp_2cm\tF_2cm\tmap_pts\tmissed\n' > "$OUT"
 for s in $SCENES; do
-  n=gate_$s
+  n=gate_${s}_$TAG
   echo "== $s" >&2
   "$BIN/pam-arm" scan "arm/scenes/$s.txt" --name "$n" --ports "$PORTS" --exit > "data/gate/$n.log" 2>&1 || { echo "scan 실패: $s (data/gate/$n.log)" >&2; printf '%s\t-\tFAIL\n' "$s" >> "$OUT"; bad=1; continue; }
   for d in gt model; do
@@ -71,7 +74,7 @@ for s in $SCENES; do
   [ "${KEEP:-0}" = 1 ] || rm -f "data/sim/$n/gt.mmf" "data/sim/$n/model.mmf"
 done
 column -t -s $'\t' "$OUT"
-echo "표: $OUT" >&2
+echo "표: $OUT · 기억 data/memory/gate_<장면>_${TAG}_{gt,model}" >&2
 
 # 기준선과 견주기: 나빠진 줄마다 한 줄, 하나라도 있으면 끝 코드 1
 awk -F'\t' 'NR == FNR { if (FNR > 1) b[$1 " " $2] = $0; next }
