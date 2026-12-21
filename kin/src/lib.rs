@@ -13,9 +13,58 @@ pub type M3 = [[f64; 3]; 3];
 /// 실제 책상 평면 높이(모델 틀, m). `~/skillarm/vla/data/real_depth/*/plane.json` 과 같음
 pub const DESK_Z: f64 = -0.015;
 
-/// 기본 팔 모델(MJCF): 저장소의 `kin/so101/so101_task_robot.xml`. STL 메쉬(`kin/so101/assets/`)는 git 밖이라 `pam-arm models fetch` 가 받는다
+/// 기본 팔 모델(MJCF): 저장소의 `kin/so101/so101_task_robot.xml`. STL 메쉬(`kin/so101/assets/`)는 git 밖이라 `pam-arm models fetch` 가 받는다.
+/// 메쉬가 있는 첫 저장소([`data_roots`])의 것을 쓴다(git worktree 에서 띄워도 본 저장소의 메쉬)
 pub fn robot_xml() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("so101").join("so101_task_robot.xml")
+    let rel = Path::new("kin").join("so101");
+    find_data(rel.join("assets").join("base_so101_v2.stl"))
+        .ok()
+        .and_then(|p| p.parent().and_then(Path::parent).map(|d| d.join("so101_task_robot.xml")))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("so101").join("so101_task_robot.xml"))
+}
+
+/// git 밖 데이터(팔 메쉬 `kin/so101/assets` · 시뮬 물체 `data/sim/gso`)를 찾는 저장소 뿌리, 찾는 차례:
+/// (1) 실행 파일이 든 저장소, (2) 작업 폴더의 저장소, (3) 빌드한 저장소, (4) 앞 뿌리가 git worktree 면 그 본 저장소
+pub fn data_roots() -> Vec<std::path::PathBuf> {
+    let up = |p: &Path| p.ancestors().find(|a| a.join("Cargo.toml").is_file() && a.join("kin").is_dir()).map(Path::to_path_buf);
+    let mut c: Vec<std::path::PathBuf> = vec![];
+    c.extend(std::env::current_exe().ok().and_then(|e| up(&e)));
+    c.extend(std::env::current_dir().ok().and_then(|d| up(&d)));
+    c.extend(Path::new(env!("CARGO_MANIFEST_DIR")).parent().map(Path::to_path_buf));
+    let mains: Vec<_> = c.iter().filter_map(|r| main_checkout(r)).collect();
+    c.extend(mains);
+    let mut out: Vec<std::path::PathBuf> = vec![];
+    for r in c {
+        let k = r.canonicalize().unwrap_or_else(|_| r.clone());
+        if !out.iter().any(|o| o.canonicalize().unwrap_or_else(|_| o.clone()) == k) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// git worktree 뿌리면 그 본 저장소 뿌리: `.git` 파일의 `gitdir:` → 그 안 `commondir`(없으면 `../..`) → 그 부모
+pub fn main_checkout(root: &Path) -> Option<std::path::PathBuf> {
+    let g = std::fs::read_to_string(root.join(".git")).ok()?;
+    let gitdir = std::path::PathBuf::from(g.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim());
+    let gitdir = if gitdir.is_absolute() { gitdir } else { root.join(gitdir) };
+    let common = std::fs::read_to_string(gitdir.join("commondir")).map(|c| c.trim().to_string()).unwrap_or_else(|_| "../..".into());
+    let common = gitdir.join(common);
+    let main = common.canonicalize().unwrap_or(common).parent()?.to_path_buf();
+    main.join("Cargo.toml").is_file().then_some(main)
+}
+
+/// git 밖 데이터 rel 이 있는 첫 뿌리의 경로([`data_roots`] 차례). 없으면 찾아본 경로 모두와 받는 명령
+pub fn find_data(rel: impl AsRef<Path>) -> Result<std::path::PathBuf, String> {
+    find_data_in(&data_roots(), rel.as_ref())
+}
+
+pub fn find_data_in(roots: &[std::path::PathBuf], rel: &Path) -> Result<std::path::PathBuf, String> {
+    roots.iter().map(|r| r.join(rel)).find(|p| p.exists()).ok_or_else(|| {
+        let tried: Vec<String> = roots.iter().map(|r| r.join(rel).display().to_string()).collect();
+        format!("{} not found (looked in: {}); run `pam-arm models fetch` (docs/setup.md)", rel.display(), tried.join(", "))
+    })
 }
 
 /// MJCF 가 부르는 메쉬 파일(`<compiler meshdir>` 기준)이 모두 있는지: 없으면 첫 파일과 받는 명령을 한 줄로
@@ -1167,6 +1216,35 @@ impl Robot {
         );
         std::fs::write(out.join("robot.json"), json).map_err(|e| e.to_string())?;
         Ok(written.len())
+    }
+}
+
+#[cfg(test)]
+mod data_root_tests {
+    use super::*;
+
+    #[test]
+    fn worktree_finds_data_in_its_main_checkout() {
+        // 본 저장소 main(Cargo.toml · kin · 데이터) 과 그 worktree wt(Cargo.toml · kin, 데이터 없음, `.git` 파일이 main/.git/worktrees/wt 를 가리킴)
+        let t = std::env::temp_dir().join(format!("pam_roots_{}", std::process::id()));
+        let (main, wt) = (t.join("main"), t.join("wt"));
+        let gd = main.join(".git").join("worktrees").join("wt");
+        for d in [main.join("kin"), main.join("data").join("sim").join("gso").join("Mug"), wt.join("kin"), gd.clone()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(main.join("Cargo.toml"), "").unwrap();
+        std::fs::write(wt.join("Cargo.toml"), "").unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gd.display())).unwrap();
+        std::fs::write(gd.join("commondir"), "../..\n").unwrap();
+        let m = main_checkout(&wt).expect("worktree 의 본 저장소");
+        assert_eq!(m.canonicalize().unwrap(), main.canonicalize().unwrap());
+        assert!(main_checkout(&main).is_none());
+        let rel = Path::new("data/sim/gso/Mug");
+        let got = find_data_in(&[wt.clone(), m], rel).unwrap();
+        assert!(got.is_dir());
+        let e = find_data_in(&[wt.clone()], Path::new("data/sim/gso/None")).unwrap_err();
+        assert!(e.contains("looked in") && e.contains("pam-arm models fetch"));
+        let _ = std::fs::remove_dir_all(&t);
     }
 }
 

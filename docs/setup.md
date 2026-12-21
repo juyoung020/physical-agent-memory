@@ -76,7 +76,7 @@ The token is sent only to `huggingface.co`. When Hugging Face refuses the token 
 target\release\pam-arm models fetch
 ```
 
-Model files go to `%ONDEVICE_MODELS%` if set, otherwise to the repository's `models\` (`--to <folder>` picks another folder; then set `ONDEVICE_MODELS` to it). Each file is downloaded to `<file>.part` and checked against its size and SHA-256; an interrupted download resumes when the command runs again. Files already present anywhere in the model folders are skipped.
+Model files go to `%ONDEVICE_MODELS%` if set, otherwise to the repository's `models\` (`--to <folder>` picks another folder; then set `ONDEVICE_MODELS` to it). Each file is downloaded to `<file>.part` and checked against its size and SHA-256; an interrupted download resumes when the command runs again. Files already present anywhere in the model folders are skipped. The programs look for model files in `%ONDEVICE_MODELS%`, the working folder's `models\`, the `models\` of the repository holding the executable and, when that repository is a git worktree, of its main checkout. The arm meshes (`kin\so101\assets`) and sim objects (`data\sim\gso`) are looked up in the repository holding the executable, the working folder's repository, and the main checkout of a git worktree, first hit wins; a miss names every path tried.
 
 Files already downloaded elsewhere are used as they are:
 

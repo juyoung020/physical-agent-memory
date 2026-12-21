@@ -246,7 +246,8 @@ fn items() -> Vec<Item> {
 fn present(it: &Item) -> Option<PathBuf> {
     let p = match it.base {
         Base::Models => common::models::find(&it.rel),
-        Base::Repo => repo().join(&it.rel),
+        // 저장소 데이터: 실행 파일 · 작업 폴더의 저장소, git worktree 면 본 저장소까지([`kin::data_roots`])
+        Base::Repo => kin::find_data(&it.rel).unwrap_or_else(|_| repo().join(&it.rel)),
     };
     let ok = match it.how {
         How::Zip(_) => p.join("meshes").join("model.obj").is_file(),

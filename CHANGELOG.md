@@ -355,6 +355,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- Programs built in a git worktree find the models, arm meshes and sim objects of the main checkout.
 - A thin rim in the gripper (a tape roll) counts as a grasp in the live map, by the gripper load: the object leaves its old place at once and keeps its id at the new one.
 - An object gripped before its detection has arrived is found at the place where the jaws closed and moved along, and a gripped object is shown at once however few times it was seen.
 - Frames with depth from a model are marked (`MODEL_DEPTH`), so the map no longer applies its sensor-only rules for low objects to them.
