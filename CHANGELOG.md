@@ -347,6 +347,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Fixed
 - With sensor depth, an object about 1 cm high that was moved while the map was off or the camera looked elsewhere stayed at its old place for good. It now goes once 5 views, from places at least 3 cm apart, show the desk there without a detection.
 - With `--serve`, the point, mesh and photo files of an object seen fewer than 5 times were deleted after 5 s and not written again until its points grew: small objects then had no shape in the viewer and were lost when the map was restarted. Files of every object in memory now stay. A restarted map also no longer gives a new object an id that is already in `events.jsonl`.
+- A removed object is no longer relinked to the first similar-looking object seen a few times elsewhere: weaker appearance matches wait for more observations.
 - On Linux, opening the D435 without the RealSense udev rules ("failed to set power state", permission denied) says to install them and replug the camera.
 - The viewer port check looks only at the address the viewer binds (default 127.0.0.1): `tailscale serve` on the tailnet address:8092 no longer stops `pam-arm live`.
 - `grasps` and `draft` find pinches across the narrow side of a long flat object (a 170 × 28 × 7 mm bag had none): the moving jaw closes on it with its lower part.

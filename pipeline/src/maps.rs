@@ -428,6 +428,9 @@ pub const MOVE_SIG_COS: f32 = 0.6;
 /// 옮김 잇기에서 일부만 보인 조각(어느 축이 옛 물체의 1/3 아래)이 받는 생김새 문턱: 손이 들고 간 물체가 집게 뒤로 가려진 채 놓인 것,
 /// 방 크기에서 새 자리를 한쪽만 본 것(Office 쓰레기통 24 × 24 → 17 × 6 cm 가 DINOv3 0.875 · SigLIP2 0.986)
 pub const MOVE_PIECE_COS: f32 = 0.8;
+/// 옮겨짐 잇기: 이 코사인 아래 짝은 새 물체를 MOVE_WAIT_OBS 번 본 뒤에만(DINOv3 은 다른 물체끼리도 0.6–0.8)
+pub const MOVE_SURE_COS: f32 = 0.85;
+pub const MOVE_WAIT_OBS: u32 = 8;
 /// 관측 생김새가 물체 기록과 맞았다고 보는 코사인(look_seg)
 pub const LOOK_SAME_COS: f32 = MOVE_COS;
 /// 옮긴 물체의 새 자리 조각들을 합친 상자가 옛 물체 크기의 몇 배까지(축마다)
@@ -1998,6 +2001,12 @@ impl Memory {
                     why(&format!("생김새 {s:.2}"));
                     continue;
                 }
+                // 생김새가 아주 닮지 않으면(MOVE_SURE_COS 아래) 새 물체를 MOVE_WAIT_OBS 번 볼 때까지 기다림: 몇 번 본 첫 후보에 바로 잇지 않고
+                // 기록 · 크기가 쌓인 뒤 가장 닮은 후보가 이기게(Office: 4–7 번 본 같은 종류 의자 · 조각에 0.74–0.81 로 잘못 이음)
+                if s < MOVE_SURE_COS && b.n_obs < MOVE_WAIT_OBS {
+                    why("관측을 더 기다림");
+                    continue;
+                }
                 // SigLIP2 확인: 고른 옛 기록의 SigLIP2 와 새 물체 벡터가 분명히 다르면 잇지 않음. 새 물체 벡터가 곧 올 것이면 기다림
                 match (&a.gallery[ra].sig, &b.emb) {
                     (Some(sa), Some(sb)) if crate::ident::dot(sa, sb) < MOVE_SIG_COS => {
@@ -3310,11 +3319,15 @@ mod tests {
         let at = [0.15, 0.12, 0.05];
         let pts = box_surface(at, MUG.1);
         let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.8).into()), jaw: 0.0, px: 4000, sig: None };
-        for i in 0..5 {
+        // 생김새 0.8(MOVE_SURE_COS 아래)은 새 물체를 MOVE_WAIT_OBS 번 볼 때까지 기다렸다 잇는다
+        for i in 0..MOVE_WAIT_OBS {
             m.n_seg += 1;
             m.update("object", 0.9, &pts, 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, Some([0.0, 0.5, 0.4]), Some(&l));
+            m.merge_pass();
+            if i + 1 == ABSENT_MIN_OBS + 1 {
+                assert!(m.objs.iter().any(|o| o.id == old && o.off_desk()), "몇 번 본 새 물체에는 아직 잇지 않음");
+            }
         }
-        m.merge_pass();
         let live: Vec<&Obj> = m.objs.iter().filter(|o| !o.off_desk()).collect();
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].id, old, "옛 id 를 새 자리에서 이어받음");
