@@ -1640,7 +1640,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             // 밀림: 장면이 나올 시각보다 LAG_DEGRADE 초 넘게 늦으면 가볍게 — 점 격자 일부만, 새 다시 쌓기 미룸, view.json 15 장마다
             let behind = lag_on && lag_of(pace0, pace_t0, t, lag_rate) > LAG_DEGRADE;
             n_behind += behind as u32;
-            let (write_late, scene_late) = (std::mem::take(&mut write_due), std::mem::take(&mut scene_due));
+            let (mut write_late, mut scene_late) = (std::mem::take(&mut write_due), std::mem::take(&mut scene_due));
             let mut busy = false; // 이 장면에서 갈아 끼우기 일을 했으면 정기 기록은 다음 장면으로
             kfs.settle(false); // 앞 장면 압축이 끝났으면 예산 맞추기(덜 끝났어도 예산 안이면 기다리지 않음)
             let c_g = Instant::now();
@@ -1949,7 +1949,9 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             } else {
                 pwc[2] - h_now
             };
-            hold_frame(&mut carry, &mut grip, grasp.as_ref(), &r, &pwc, floor_z, &mut mem, pw.as_mut(), &mut *depth, seq.k, w);
+            // 막 놓았으면 이 장면의 판에 놓은 자리 점까지 담아 바로 낸다(뷰어는 이 판부터 쥔 물체를 따로 그리지 않음)
+            let put = hold_frame(&mut carry, &mut grip, grasp.as_ref(), &r, &pwc, floor_z, &mut mem, pw.as_mut(), &mut *depth, seq.k, w);
+            (write_late, scene_late) = (write_late || put, scene_late || put);
             let had_dets = dets.is_some();
             // 물체 정체: 장면마다 등뼈 특징(분할 없는 장면은 트랙 번호만 옮김), 분할 장면은 마스크마다 트랙 · 생김새
             let idn = ident.get_or_insert_with(|| ident::Ident::new(a.vit.as_deref(), w, h));
@@ -2040,6 +2042,9 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                     scene_json = json!({"run": run_id, "voxel": a.scene_vox});
                     if let Some(p) = pw.as_mut() {
                         p.write();
+                        if put {
+                            p.lane.wait_idle();
+                        }
                         scene_json["submap"] = p.json();
                     }
                 }
@@ -2451,6 +2456,10 @@ const GRAB_M: f64 = 0.05;
 const GRAB_MAX_W: f64 = 0.09;
 /// 쥔 자리가 이만큼(m) 안으로 상자 안에 든 물체는 모두 쥔 물건의 조각(한 물건이 둘로 나뉘어 기억된 것)
 const GRAB_IN: f64 = 0.005;
+/// 쥔 자리(집게 끝)에서 위로 패드가 물건을 덮는 높이(m)
+const GRAB_PAD: f64 = 0.015;
+/// 쥔 물건의 전체와 조각이 이만큼 닮으면 함께 듦: 실물 흰 테이프의 전체–조각 0.77 · 0.78, 둘레의 다른 물체 0.51–0.64(재생 두 번)
+const GRAB_COS: f32 = 0.7;
 /// 쥔 물체 둘레 여유(m): 점 지도에서 떼어 낼 상자 · 넣지 않을 화소
 const HOLD_MARGIN: f64 = 0.01;
 /// 떼어 낼 상자를 상자 밖 물체 칸까지 넓히는 한도(m)
@@ -2475,6 +2484,8 @@ fn grab(mem: &mut Memory, c: &V3) -> Option<(u32, Vec<u32>)> {
         .iter()
         // 집게가 쥘 수 있는 것만: 가로 짧은 변이 GRAB_MAX_W 를 넘는 물체(책상 위 더미가 한 물체로 묶인 것 등)는 쥔 물체가 될 수 없다
         .filter(|o| !o.off_desk() && o.carry.is_none() && o.extent[0].min(o.extent[1]) <= GRAB_MAX_W)
+        // 윗면이 쥔 높이보다 낮은 것(밑 · 옆에 깔린 종이)은 집게 사이에 있을 수 없다
+        .filter(|o| o.pos[2] + o.extent[2] / 2.0 >= c[2] - HOLD_MARGIN)
         .map(|o| {
             let d: f64 = (0..3).map(|k| ((c[k] - o.pos[k]).abs() - o.extent[k] / 2.0).max(0.0).powi(2)).sum::<f64>().sqrt();
             (d, o.id, o.n_obs)
@@ -2483,7 +2494,33 @@ fn grab(mem: &mut Memory, c: &V3) -> Option<(u32, Vec<u32>)> {
         .filter(|x| x.0 <= if x.2 > 2 { GRAB_M } else { GRAB_IN })
         .collect();
     near.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.2.cmp(&a.2)));
-    let inside: Vec<(u32, u32)> = near.iter().filter(|x| x.0 <= GRAB_IN).map(|x| (x.1, x.2)).collect();
+    // 쥔 자리를 품은 것(없으면 가장 가까운 것) + 그것과 닮았고(GRAB_COS) 한쪽 가운데가 다른 쪽 상자 안인 것: 한 물건을 전체와 조각으로 따로 기억한 것.
+    // 상자는 5–95 % 점이라 얇은 테두리를 물면 전체의 상자는 몇 mm 빗나가고 조각의 상자만 쥔 자리를 품는다
+    let mut same: Vec<u32> = near.iter().filter(|x| x.0 <= GRAB_IN).map(|x| x.1).collect();
+    let of = |id: u32| mem.objs.iter().find(|o| o.id == id);
+    if same.is_empty() {
+        // 가장 가까운 것: 패드 높이만큼 솟지 못한 물체는 모자란 만큼 먼 것으로 침(곁에 깔린 공책 < 물린 테이프)
+        let short = |id: u32| of(id).map_or(0.0, |o| (c[2] + GRAB_PAD - o.pos[2] - o.extent[2] / 2.0).max(0.0));
+        same.extend(near.iter().min_by(|a, b| (a.0 + short(a.1)).total_cmp(&(b.0 + short(b.1)))).map(|x| x.1));
+    }
+    let holds = |a: &maps::Obj, b: &maps::Obj| (0..3).all(|k| (a.pos[k] - b.pos[k]).abs() <= a.extent[k] / 2.0 + HOLD_MARGIN);
+    // 아직 몇 번 못 본 조각(SHOW_OBS 미만)은 생김새도 못 믿는다: 그 가운데를 품은, 더 많이 본 물체 중 가장 가까운 것이 쥔 물건이다
+    if same.iter().all(|&s| of(s).is_some_and(|o| o.n_obs < SHOW_OBS)) {
+        let whole = near.iter().map(|x| x.1).find(|&id| same.iter().any(|&s| of(id).zip(of(s)).is_some_and(|(a, b)| a.n_obs > b.n_obs && holds(a, b))));
+        same.extend(whole);
+    }
+    let more: Vec<u32> = near
+        .iter()
+        .map(|x| x.1)
+        .filter(|id| !same.contains(id))
+        .filter(|&id| same.iter().any(|&s| of(s).zip(of(id)).is_some_and(|(a, b)| (holds(a, b) || holds(b, a)) && maps::look_cos(a, b).is_some_and(|c| c >= GRAB_COS))))
+        .collect();
+    same.extend(more);
+    let list: Vec<String> = near.iter().map(|x| format!("O{} {:.0} mm {} 회 생김새 {:.2}", x.1, x.0 * 1e3, x.2, same.first().and_then(|&s| of(s)).zip(of(x.1)).and_then(|(a, b)| maps::look_cos(a, b)).unwrap_or(0.0))).collect();
+    let inside: Vec<(u32, u32)> = near.iter().filter(|x| same.contains(&x.1)).map(|x| (x.1, x.2)).collect();
+    if !list.is_empty() {
+        common::info!("쥠 후보: {} → 같은 물건 {same:?}", list.join(" · "));
+    }
     let keep = match inside.iter().max_by_key(|x| x.1) {
         Some(&(id, _)) => {
             for &(other, _) in inside.iter().filter(|x| x.0 != id) {
@@ -2506,7 +2543,7 @@ fn take_up(mem: &mut Memory, w: &Unmatched, pw: Option<&mut PtsWorker>, floor_z:
     let i = mem.objs.iter().position(|o| o.id == id)?;
     // 집게가 문 것은 확실히 있는 물체: 몇 번 못 봤어도 바로 화면에 내어 손과 함께 그린다(안 그러면 놓고 나서야 새 물체처럼 뜸)
     mem.objs[i].n_obs = mem.objs[i].n_obs.max(SHOW_OBS);
-    cut_box(pw, &mem.objs[i], floor_z);
+    lift_box(pw, &mem.objs[i], floor_z, true);
     mem.carry_to(id, w.now);
     Some((id, parts))
 }
@@ -2517,6 +2554,28 @@ fn take_up(mem: &mut Memory, w: &Unmatched, pw: Option<&mut PtsWorker>, floor_z:
 const FINE_VOX: f64 = 0.005;
 
 fn cut_box(pw: Option<&mut PtsWorker>, o: &maps::Obj, floor_z: f64) {
+    let (lo, hi) = obj_box(o, floor_z);
+    if let Some(pw) = pw {
+        pw.cut(lo, hi);
+    }
+}
+
+/// 쥔 물체의 점: 떼되 그 물체 칸에 붙은 점은 들고 있다가 놓는 자리에 돌려놓는다. first = 새로 쥠(앞서 들던 점은 버림)
+fn lift_box(pw: Option<&mut PtsWorker>, o: &maps::Obj, floor_z: f64, first: bool) {
+    let (lo, hi) = obj_box(o, floor_z);
+    if let Some(pw) = pw {
+        pw.lift(lo, hi, o.cells.values().map(|v| lift_cell(&v.sum.map(|x| x as f64 / v.n as f64))).collect(), first);
+    }
+}
+
+/// 물체 점인지 보는 칸(m): 이웃 칸까지 = 물체 칸에서 LIFT_CELL–2 배 안
+const LIFT_CELL: f64 = 0.006;
+fn lift_cell(p: &V3) -> [i32; 3] {
+    p.map(|x| (x / LIFT_CELL).floor() as i32)
+}
+
+/// 물체 점을 뗄 상자(lo, hi)
+fn obj_box(o: &maps::Obj, floor_z: f64) -> (V3, V3) {
     let (b0, b1): (V3, V3) = (std::array::from_fn(|i| o.pos[i] - o.extent[i] / 2.0), std::array::from_fn(|i| o.pos[i] + o.extent[i] / 2.0));
     let (mut lo, mut hi) = (b0, b1);
     for v in o.cells.values() {
@@ -2530,15 +2589,14 @@ fn cut_box(pw: Option<&mut PtsWorker>, o: &maps::Obj, floor_z: f64) {
     let mut lo: V3 = std::array::from_fn(|i| lo[i] - HOLD_MARGIN);
     let hi: V3 = std::array::from_fn(|i| hi[i] + HOLD_MARGIN);
     lo[2] = lo[2].max(floor_z + HOLD_FLOOR_KEEP);
-    if let Some(pw) = pw {
-        pw.cut(lo, hi);
-    }
+    (lo, hi)
 }
 
 /// 쥔 물체 한 장면: 쥐기 시작(기억 물체와 짝짓고 held, 점 지도에서 그 자리 점을 떼어 냄) · 쥔 동안 물체를 집게와 함께 옮김 · 놓음(그 자리에 다시 놓인 물체로).
-/// 쥔 물체 상자 안 화소는 깊이에서 지워 지도 · 물체에 넣지 않는다. r, pwc: 이 장면 카메라 → 세계
+/// 쥔 물체 상자 안 화소는 깊이에서 지워 지도 · 물체에 넣지 않는다. r, pwc: 이 장면 카메라 → 세계. 답: 이 장면에 놓았는가
 #[allow(clippy::too_many_arguments)]
-fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Option<&slam::stream::Grasp>, r: &M3, pwc: &V3, floor_z: f64, mem: &mut Memory, mut pw: Option<&mut PtsWorker>, depth: &mut Depth, k: [f64; 4], w: usize) {
+fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Option<&slam::stream::Grasp>, r: &M3, pwc: &V3, floor_z: f64, mem: &mut Memory, mut pw: Option<&mut PtsWorker>, depth: &mut Depth, k: [f64; 4], w: usize) -> bool {
+    let mut put = false;
     match (grasp, carry.as_mut()) {
         (Some(g), None) => {
             let now = grasp_pose(r, pwc, g);
@@ -2549,7 +2607,7 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
             };
             let Some((id, parts)) = take_up(mem, &w, pw.as_deref_mut(), floor_z) else {
                 *grip = Some(w);
-                return;
+                return false;
             };
             common::info!("쥠: 물체 O{id} (장면 물체 {}) 를 집게와 함께 옮김", g.id as i64);
             *carry = Some(Carry { id, o0: w.o0, now, parts });
@@ -2563,7 +2621,7 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
             let gone: Vec<u32> = c.parts.iter().copied().filter(|&p| mem.objs.iter().any(|o| o.id == p && o.off_desk())).collect();
             for p in gone {
                 if let Some(o) = mem.objs.iter().find(|o| o.id == p) {
-                    cut_box(pw.as_deref_mut(), o, floor_z);
+                    lift_box(pw.as_deref_mut(), o, floor_z, false);
                 }
                 if mem.join_held(c.id, p) {
                     common::info!("쥠: 물체 O{p} 자리가 비어 쥔 물체 O{} 에 합침", c.id);
@@ -2572,7 +2630,8 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
             }
         }
         (None, Some(c)) => {
-            mem.release(c.id);
+            put_down(mem.release(c.id), pw.as_deref_mut());
+            put = true;
             common::info!("놓음: 물체 O{} 를 지금 자리에 다시 놓음", c.id);
             *carry = None;
             *HELD_VIEW.lock().unwrap() = None;
@@ -2581,7 +2640,8 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
             if let Some(mut w) = grip.take() {
                 w.left -= 1;
                 if let Some((id, _)) = take_up(mem, &w, pw.as_deref_mut(), floor_z) {
-                    mem.release(id);
+                    put_down(mem.release(id), pw.as_deref_mut());
+                    put = true;
                     common::info!("놓음: 늦게 들어온 물체 O{id} 를 집게가 놓은 자리로 옮김");
                 } else if w.left > 0 {
                     *grip = Some(w);
@@ -2589,8 +2649,8 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
             }
         }
     }
-    let Some(c) = carry.as_ref() else { return };
-    let Some(o) = mem.objs.iter().find(|o| o.id == c.id) else { return };
+    let Some(c) = carry.as_ref() else { return put };
+    let Some(o) = mem.objs.iter().find(|o| o.id == c.id) else { return put };
     let (lo, hi): (V3, V3) = (std::array::from_fn(|i| o.pos[i] - o.extent[i] / 2.0 - HOLD_MARGIN), std::array::from_fn(|i| o.pos[i] + o.extent[i] / 2.0 + HOLD_MARGIN));
     let [fx, fy, cx, cy] = k;
     depth.clear_where(|i, z| {
@@ -2599,6 +2659,14 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
         let q = add(&mv(r, &pc), pwc);
         (0..3).all(|j| q[j] >= lo[j] && q[j] <= hi[j])
     });
+    put
+}
+
+/// 놓음: 들고 있던 점을 놓은 자리에(카메라가 그 자리를 다시 보기 전에도 화면 · 지도에 있게)
+fn put_down(put: Option<(M3, V3)>, pw: Option<&mut PtsWorker>) {
+    if let (Some((r, t)), Some(pw)) = (put, pw) {
+        pw.put(r, t);
+    }
 }
 
 fn early_pose(pp: &Path, sf: &stream::StreamFrame) -> Option<(M3, [f64; 3])> {
@@ -3194,6 +3262,8 @@ struct PtsSt {
     t_add: f64,
     t_write: f64,
     nf: u32,
+    /// 쥔 물체의 점(쥔 순간 세계 좌표)
+    lifted: Vec<(V3, [u8; 3])>,
 }
 
 /// 점 줄: 점 고르기·청크 넣기·청크 파일 쓰기를 작업 풀에서 차례대로(스레드 없음). 루프는 장면을 넘기기만 한다.
@@ -3223,7 +3293,7 @@ impl PtsWorker {
                 common::info!("기억 이어받음: 점 지도 청크 {n} 개 · 점 {}", chunks.n_points());
             }
         }
-        let st = PtsSt { a, k, chunks, json_tx, t_grid: 0.0, t_add: 0.0, t_write: 0.0, nf: 0 };
+        let st = PtsSt { a, k, chunks, json_tx, t_grid: 0.0, t_add: 0.0, t_write: 0.0, nf: 0, lifted: vec![] };
         PtsWorker { lane: common::rt::Lane::new("pts", st, 0), json_rx, json: std::cell::RefCell::new(serde_json::Value::Null), wait,
                     dropped: 0, gap: (PTS_GAP_M, PTS_GAP_DEG.to_radians()), last: None, skipped: 0 }
     }
@@ -3306,6 +3376,28 @@ impl PtsWorker {
         self.lane.push(move |s: &mut PtsSt| {
             let n = s.chunks.cut(&lo, &hi);
             common::info!("점 지도: 쥔 물체 자리 점 {n} 개를 뗌");
+        });
+    }
+    /// 쥔 물체의 점을 떼어 들고 있음(cells: 물체 칸, [`lift_cell`])
+    fn lift(&mut self, lo: V3, hi: V3, cells: std::collections::HashSet<[i32; 3]>, first: bool) {
+        self.lane.push(move |s: &mut PtsSt| {
+            if first {
+                s.lifted.clear();
+            }
+            let near = |p: &V3| {
+                let c = lift_cell(p);
+                (0..27).any(|i| cells.contains(&[c[0] + i % 3 - 1, c[1] + i / 3 % 3 - 1, c[2] + i / 9 - 1]))
+            };
+            s.lifted.extend(s.chunks.lift(&lo, &hi, near));
+            common::info!("점 지도: 쥔 물체 점 {} 개를 듦", s.lifted.len());
+        });
+    }
+    /// 들고 있던 점을 놓은 자리로(r, t: 쥔 순간 → 놓은 자리)
+    fn put(&mut self, r: M3, t: V3) {
+        self.lane.push(move |s: &mut PtsSt| {
+            let p: Vec<_> = s.lifted.drain(..).map(|(p, c)| (add(&mv(&r, &p), &t), c)).collect();
+            s.chunks.put(&p);
+            common::info!("점 지도: 놓은 물체 점 {} 개를 새 자리에 둠", p.len());
         });
     }
     /// 밀린 장면 없음(실시간 점 노드 쓰기를 장면마다 해도 줄이 늘지 않을 때)
@@ -4680,6 +4772,53 @@ mod seg_frame_tests {
         assert_eq!(dets.len(), 1);
         assert!(look.is_some());
         assert!(s.0.1.look.is_none(), "다시 쓰는 버퍼에 특징을 남기지 않음");
+    }
+}
+
+#[cfg(test)]
+mod grab_tests {
+    use super::*;
+
+    /// 상자(가운데 c, 크기 s)의 겉면을 n 번 본 물체를 넣음: id
+    fn seen(m: &mut Memory, c: V3, s: V3, n: usize) -> u32 {
+        let old: Vec<u32> = m.objs.iter().map(|o| o.id).collect();
+        let k = |x: f64| (x / 0.004).round().max(1.0) as i32;
+        let mut pts = vec![];
+        for i in 0..=k(s[0]) {
+            for j in 0..=k(s[1]) {
+                for l in 0..=k(s[2]) {
+                    if i == 0 || i == k(s[0]) || j == 0 || j == k(s[1]) || l == 0 || l == k(s[2]) {
+                        let u = [i as f64 / k(s[0]) as f64, j as f64 / k(s[1]) as f64, l as f64 / k(s[2]) as f64];
+                        pts.push((std::array::from_fn(|a| c[a] + (u[a] - 0.5) * s[a]), [200u8; 3]));
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            m.n_seg += 1;
+            m.update("object", 0.9, &pts, 0.3, i as f64, 1, || maps::Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+        }
+        m.objs.iter().map(|o| o.id).find(|id| !old.contains(id)).expect("새 물체")
+    }
+
+    /// 실물 흰 테이프 자리: 쥔 자리는 테이프 테두리(상자 6 mm 밖), 곁에 깔린 공책의 상자가 더 가까움
+    const GRIP: V3 = [0.321, 0.202, 0.028];
+
+    #[test]
+    fn the_notebook_beside_the_tape_is_not_grabbed() {
+        let mut m = Memory::new(0.006, 0.04);
+        let book = seen(&mut m, [0.264, 0.235, 0.020], [0.085, 0.085, 0.020], 14);
+        let tape = seen(&mut m, [0.369, 0.166, 0.037], [0.080, 0.080, 0.049], 6);
+        let (id, _) = grab(&mut m, &GRIP).unwrap();
+        assert_eq!(id, tape);
+        assert!(m.objs.iter().any(|o| o.id == book));
+    }
+
+    #[test]
+    fn paper_under_the_jaws_is_never_grabbed() {
+        let mut m = Memory::new(0.006, 0.04);
+        seen(&mut m, [0.300, 0.193, 0.008], [0.085, 0.080, 0.010], 6);
+        assert!(grab(&mut m, &GRIP).is_none());
     }
 }
 

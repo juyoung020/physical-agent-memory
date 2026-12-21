@@ -1389,8 +1389,9 @@ impl Memory {
     }
 
     /// 놓음: 지금 자리에 다시 놓인 보통 물체로(상태 seen, 빈 자리 증거는 새로 셈)
-    pub fn release(&mut self, id: u32) {
-        let Some(&i) = self.at.get(&id) else { return };
+    /// 답: 쥔 순간 → 놓은 자리 변환(R, t). 든 적이 없으면 None
+    pub fn release(&mut self, id: u32) -> Option<(crate::geom::M3, V3)> {
+        let &i = self.at.get(&id)?;
         let i = i as usize;
         // 놓은 물체는 책상 위에 선다: 옮긴 모양의 밑이 책상보다 SET_DOWN_DZ 안으로 떠 있으면(집게 자세가 한두 장 늦게 들어옴) 책상까지 내림
         let drop_z = {
@@ -1424,6 +1425,7 @@ impl Memory {
             // 메시: 쥔 순간 틀의 면을 놓은 자리로(기록 줄에서 쥔 동안의 판들 뒤에 차례로)
             o.mesh_put = Some((r.map(|row| row.map(|x| x as f32)), t.map(|x| x as f32)));
         }
+        let put = o.carry0.as_ref().zip(o.carry.as_ref()).map(|(g0, pose)| carry_delta(&g0.pose, pose));
         o.state = "seen";
         (o.carry, o.carry0) = (None, None);
         (o.absent, o.absent_cam, o.absent_spread, o.free_cam) = (0.0, None, false, None);
@@ -1432,6 +1434,7 @@ impl Memory {
         o.views.clear();
         o.dirty = true;
         o.changed();
+        put
     }
 
     /// 지금 자세의 완성 점(쥔 물체는 쥔 순간 모양을 지금 집게 자세로 옮긴 것)
@@ -2335,7 +2338,7 @@ fn shape_frac_by<'a>(s: &Shape, pts: impl Iterator<Item = &'a V3>, n: usize, xy:
 
 /// 병합용 생김새 코사인: 두 물체 기록 평균 방향끼리(둘 중 하나라도 기록이 없으면 None). 가장 높은 짝(옮김 잇기의 [`best_rec`])은
 /// 기록이 여럿이면 다른 물체끼리도 높게 나와(DINOv3 선생 공간에서 다른 물체 0.7–0.9) 병합에는 평균을 쓴다
-fn look_cos(a: &Obj, b: &Obj) -> Option<f32> {
+pub fn look_cos(a: &Obj, b: &Obj) -> Option<f32> {
     let mean = |o: &Obj| -> Option<Vec<f32>> {
         let r0 = o.gallery.first()?;
         let mut m = vec![0f32; r0.proto.len()];

@@ -11,9 +11,9 @@ Everything can run against a simulated desk first; the same stream format comes 
 
 ## Demo
 
-![Viewer: the real SO-101 arm picks a bottle cap from the live desk map — the wrist camera looks, re-centres on the cap, the arm goes straight down, closes, lifts, puts it back and returns to rest](docs/results/real_pick.gif)
+![Viewer: the real SO-101 arm grips a white tape roll by its rim, carries it to a spot near its base and sets it down, and the desk map moves the roll with the gripper](docs/results/real_move.gif)
 
-A real pick in the viewer (2× speed): after a wrist-camera sweep builds the live desk map with FastSAM-x masks, `pam-arm pick-real` takes the cap's place from the map, looks, re-centres on it from the photo (the map put it 15 mm off), goes straight down, closes, lifts, puts it back and returns to rest with torque off. The plan and its 50 Hz command stream passed the physics and the 32-world perturbation gate before the arm moved. The wrist camera is in the lower right.
+The real arm moves a tape roll, seen in the viewer (3× speed, a recorded run fed to the map at its real rate): the wrist camera sweeps the desk and builds the map, the arm grips the roll by its rim, and the map carries that same object with the gripper to its new place, where it stays when the jaws open. The gripper's load tells the map that something is held. `pam-arm move <object> --to <x> <y> --go` does the whole move, from planning to the check on the map ([docs/real-arm.md](docs/real-arm.md#move-an-object)). The wrist camera is in the lower right.
 
 ## Features
 

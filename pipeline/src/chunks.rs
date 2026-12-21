@@ -695,6 +695,31 @@ impl ChunkMap {
         n
     }
 
+    /// 상자 안 점을 떼며, 그중 물체의 점(near)만 세계 좌표로 돌려준다: 놓을 때 [`ChunkMap::put`] 으로 새 자리에 그대로 돌려놓게
+    pub fn lift(&mut self, lo: &V3, hi: &V3, near: impl Fn(&V3) -> bool) -> Vec<(V3, [u8; 3])> {
+        // 쌓던 청크도 표면 점으로(TSDF 칸만으로는 점을 못 꺼냄)
+        self.close_last();
+        let mut out = vec![];
+        for c in &self.chunks {
+            for (q, cc) in c.pts.iter().zip(&c.col) {
+                let w = add(&mv(&c.r, &q.map(|x| x as f64 * 1e-3)), &c.p);
+                if (0..3).all(|k| w[k] >= lo[k] && w[k] <= hi[k]) && near(&w) {
+                    out.push((w, *cc));
+                }
+            }
+        }
+        self.cut(lo, hi);
+        out
+    }
+
+    /// 세계 점들을 닫은 청크 하나로 넣는다(놓은 물체: 카메라가 다시 보기 전에도 지도에 있게). 뒤 장면에서 빈 곳으로 보이면 다른 점처럼 지워진다
+    pub fn put(&mut self, pts: &[(V3, [u8; 3])]) {
+        let Some((o, _)) = pts.first() else { return };
+        self.close_last();
+        let q: Vec<[i16; 3]> = pts.iter().map(|(w, _)| sub(w, o).map(|x| (x * 1e3).round().clamp(-LIM_MM, LIM_MM) as i16)).collect();
+        self.restore(self.next_id, I3, *o, q, pts.iter().map(|x| x.1).collect());
+    }
+
     /// 앞 청크 점과 겹쳐 뺀 표면 점 수(지금 자세 기준)
     pub fn n_dup(&self) -> usize {
         self.chunks.iter().map(|c| c.all.len() - c.pts.len()).sum()
@@ -914,6 +939,28 @@ mod tests {
         let after = world(&m, 0);
         assert_eq!(after.iter().filter(|p| inn(p)).count(), 0);
         assert_eq!(after.len(), before.len() - n_in);
+    }
+
+    #[test]
+    fn lifted_points_come_back_where_they_are_put() {
+        // 쌓는 중인 평면에서 물체 점(y < 0)만 들어 옮겨 놓음: 상자는 비고, 든 점은 새 자리에 그대로, 그 뒤 장면도 계속 들어감
+        let mut m = ChunkMap::new(0.02, 2);
+        let g = grid(|_, _| 1.503);
+        for s in 0..3 {
+            m.add(Some(s), &I, &[0.0; 3], &frame(&g));
+        }
+        let (lo, hi) = ([-0.3, -0.3, 1.4], [0.0, 0.3, 1.6]);
+        let up = m.lift(&lo, &hi, |p| p[1] < 0.0);
+        assert!(up.len() > 50 && up.iter().all(|(p, _)| p[1] < 0.0 && p[0] <= 0.0), "{}", up.len());
+        let inn = |p: &V3| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]);
+        assert!(!world(&m, 0).iter().any(inn));
+        m.put(&up.iter().map(|(p, c)| ([p[0] + 2.0, p[1], p[2]], *c)).collect::<Vec<_>>());
+        let w = world(&m, 1);
+        assert_eq!(w.len(), up.len());
+        assert!(w.iter().zip(&up).all(|(a, (b, _))| (a[0] - b[0] - 2.0).abs() < 0.001 && (a[2] - b[2]).abs() < 0.001));
+        m.add(Some(3), &I, &[0.0; 3], &frame(&g));
+        assert_eq!(m.chunks.len(), 3);
+        assert!(m.chunks[2].tsdf.is_some());
     }
 
     #[test]
