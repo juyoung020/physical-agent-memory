@@ -107,7 +107,11 @@ fn pick_wps(robot: &Robot, g: &Gripper, t: &Obj, start: [f64; 6], rise: &[[f64; 
     if (0..5).any(|j| (down[down.len() - 1][j] - gr.qg[j]).abs() > STEP_RAD) {
         return None;
     }
-    let up = line(robot, tgt, lift, a, &gr.qg, RAISE_STEP)?;
+    // 들기 선: 들기 자세(lift_ik 가 끝점만 푼 높이)까지 곧은 선이 안 풀리면(팔이 닿는 끝: 끝점 IK 오차가 선 문턱 1 mm 를 넘음) 더 낮은 LIFT_UP 높이로
+    let h0 = lift[2] - tgt[2];
+    let up = std::iter::once(lift)
+        .chain(LIFT_UP.iter().filter(|&&h| h < h0 - 1e-9).map(|&h| [tgt[0], tgt[1], tgt[2] + h]))
+        .find_map(|p| line(robot, tgt, p, a, &gr.qg, RAISE_STEP))?;
     let mut w = vec![("start", start)];
     w.extend(rise.iter().map(|q| ("rise", *q)));
     w.extend([("pre", full(qp, g0)), ("open", full(qp, gr.open))]);

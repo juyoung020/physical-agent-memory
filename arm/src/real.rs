@@ -628,4 +628,59 @@ mod tests {
         assert_eq!(arm.0, 0);
         assert!(r["held"] == json!(false) && r["why"].as_str().is_some_and(|w| w.contains("놓을 자리")), "{r}");
     }
+
+    #[test]
+    fn cap_at_258_is_reachable_straight_down() {
+        // 실물 병뚜껑 자리(258, −10): 곧게 내려 집는 후보의 들기 선이 끝 높이(9 cm)에서 IK 오차 3.2 mm 로 안 풀려 후보가 모두 빠졌다
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+        let xml = PathBuf::from(home).join("skillarm/models/so101/so101_task_robot.xml");
+        if !xml.exists() {
+            return;
+        }
+        let mut robot = kin::load(&xml).unwrap();
+        robot.apply_calib(&crate::calib::default_path()).unwrap();
+        let dir = std::env::temp_dir().join("pam_cap258");
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = Target { shape: Shape::Cup { d: 0.034, h: 0.013 }, c: [0.258, -0.01], yaw: 0.0, name: "cap".into() };
+        let scene = dir.join("scene.txt");
+        std::fs::write(&scene, format!("q {}\n{}\n", model_q(&robot, &REST).map(|x| format!("{x:.6}")).join(" "), t.shape.scene_line(t.c, t.yaw, [30, 120, 220], &t.name))).unwrap();
+        let j = crate::act::plan_pick(&crate::act::PickOpt { mem: &scene, id: 0, floor_z: kin::DESK_Z, robot: &xml, scene: None, shots: None, record: 0, at: 0.0, exec: crate::phys::Exec::Relook }).unwrap();
+        let tried = j["physics"]["tried"].as_array().unwrap();
+        assert!(tried.iter().any(|x| x["tilt_deg"] == json!(0.0) && x["fail"].is_null()), "{}", j["physics"]["tried"]);
+    }
+
+    #[test]
+    #[ignore]
+    fn robust_grid() {
+        // 놓인 병뚜껑 자리 × 시작 자세(쉬는 자세 집게 1477 · 실물에서 읽힌 1766)로 계획: 통과 여부와 까닭
+        let home = std::env::var("USERPROFILE").unwrap_or_default();
+        let xml = PathBuf::from(home).join("skillarm/models/so101/so101_task_robot.xml");
+        let mut robot = kin::load(&xml).unwrap();
+        robot.apply_calib(&crate::calib::default_path()).unwrap();
+        let dir = std::env::temp_dir().join("pam_grid");
+        std::fs::create_dir_all(&dir).unwrap();
+        let xs: Vec<f64> = std::env::var("GRID_X").unwrap_or("180,200,220,240,250,258,265,273,285,300".into()).split(',').map(|v| v.parse().unwrap()).collect();
+        let ys: Vec<f64> = std::env::var("GRID_Y").unwrap_or("-10".into()).split(',').map(|v| v.parse().unwrap()).collect();
+        let gs: Vec<f64> = std::env::var("GRID_G").unwrap_or("1477,1766".into()).split(',').map(|v| v.parse().unwrap()).collect();
+        for g in &gs {
+            for y in &ys {
+                for x in &xs {
+                    let mut st = REST;
+                    st[5] = *g;
+                    let t = Target { shape: Shape::Cup { d: 0.034, h: 0.013 }, c: [x / 1000.0, y / 1000.0], yaw: 0.0, name: "cap".into() };
+                    let scene = dir.join("scene.txt");
+                    let q0 = model_q(&robot, &st);
+                    std::fs::write(&scene, format!("q {}\n{}\n", q0.map(|x| format!("{x:.6}")).join(" "), t.shape.scene_line(t.c, t.yaw, [30, 120, 220], &t.name))).unwrap();
+                    let j = crate::act::plan_pick(&crate::act::PickOpt { mem: &scene, id: 0, floor_z: kin::DESK_Z, robot: &xml, scene: None, shots: None, record: 0, at: 0.0, exec: crate::phys::Exec::Relook }).unwrap_or(Value::Null);
+                    let mut ph = j["physics"].clone();
+                    if let Some(o) = ph.as_object_mut() {
+                        o.remove("trajectory");
+                        o.remove("program");
+                    }
+                    std::fs::write(dir.join(format!("grid_{g}_{x}_{y}.json")), serde_json::to_string_pretty(&json!({"status": j["status"], "grasp": j["grasp"], "physics": ph, "candidates": j["candidates"]})).unwrap()).ok();
+                    println!("GRID g {g} x {x} y {y} status {} grasp {} physics {}", j["status"], j["grasp"], ph.to_string().chars().take(900).collect::<String>());
+                }
+            }
+        }
+    }
 }

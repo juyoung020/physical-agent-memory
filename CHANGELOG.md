@@ -292,6 +292,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Fixed
 - The live map from the real wrist camera places the desk and objects where they are while the arm moves: the camera server stamps each frame 0.13 s before it hands it over, so `pos_at_frame` is the arm pose at capture instead of at hand-over.
+- A pick whose straight lift could not reach the planned lift height drops to a lower one instead of losing every straight-down candidate (the real cap at 258 mm had no plan).
 - The live arm stream counts a grasp only when the arm stood still while the gripper closed: closing to the rest tick on the way home made the map carry a nearby object off with the gripper.
 - `pick-real --place` plans and gates the place before the pick and refuses to pick when the place fails, instead of carrying the object home.
 - `pick-real` going home after a failed step with the object lifted no longer opens the jaws at lift height first (it dropped the object from about 7 cm): the way back starts from the nearest command with the gripper counted.
