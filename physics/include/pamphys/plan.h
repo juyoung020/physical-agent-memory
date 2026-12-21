@@ -11,13 +11,17 @@ extern "C" {
 typedef struct pp_planner pp_planner;
 
 /* ABI 확인: 구조체를 바꿀 때마다 PP_ABI_VERSION 을 올린다. 부르는 쪽은 열자마자 pp_abi_version() 과 pp_sizeof() 를
- * 자기 정의와 비교하고 다르면 쓰지 않는다. pp_sizeof: 0 = pp_candidate, 1 = pp_plan_result, 2 = pp_push_result */
-#define PP_ABI_VERSION 6
+ * 자기 정의와 비교하고 다르면 쓰지 않는다. pp_sizeof: 0 = pp_candidate, 1 = pp_plan_result, 2 = pp_push_result,
+ * 3 = pp_path, 4 = pp_sweep_result */
+#define PP_ABI_VERSION 7
 int pp_abi_version(void);
 unsigned long pp_sizeof(int which);
 
-/* 로봇 모델 (real_desk.xml 처럼 팔 + 책상 평면). nthread: 후보 병렬 스레드 수(0 = 3). 실패 시 NULL, err 에 이유 */
+/* 로봇 모델 (real_desk.xml 처럼 팔 + 책상 평면, 또는 pp_model_save 로 만든 .mjb). nthread: 후보 병렬 스레드 수(0 = 3).
+ * 실패 시 NULL, err 에 이유 */
 pp_planner* pp_planner_create(const char* robot_xml, int nthread, char* err, int errlen);
+/* MJCF 를 컴파일해 .mjb 로 저장 (메쉬 껍질까지 담겨 pp_planner_create 가 빨리 연다). 0 = 성공 */
+int pp_model_save(const char* robot_xml, const char* mjb, char* err, int errlen);
 void pp_planner_destroy(pp_planner* p);
 
 /* 장면 물체 지우기 */
@@ -127,6 +131,40 @@ typedef struct {
  * 반환: status */
 int pp_push(pp_planner* p, int object, const double start[3], const double goal[3], const double* q_start,
             pp_push_result* out);
+
+/* ---------------------------------------------------------------- 임의 관절 경로 스윕 (물리 없이) */
+/* 경로 하나: 경유점 n 개(관절값 nq 개씩, 사이는 선형 보간), 구간(n - 1 개)마다 뺄 물체 둘과 턱 패드 책상 여유.
+ * 구간마다 pp_plan ② 과 같은 29 점 · 보수적 전진 · GJK 로 팔 충돌 geom ↔ 책상 · 장면 물체 · 점 지도 간격을 잰다.
+ * 시작 자세에서 이미 팔에 닿아 있는 물체는 첫 구간에서 팔이 떨어질 때까지 뺀다. */
+typedef struct {
+  int n;                  /* 경유점 수 */
+  const double* q;        /* n × nq 관절값 (rad) */
+  const int* skip;        /* (n - 1) × 2: 구간 k 에서 뺄 물체 번호 skip[2k], skip[2k + 1] (-1 = 없음). NULL = 없음 */
+  const double* pad_desk; /* n - 1: 구간마다 두 턱 패드가 책상 아래로 들어가도 되는 깊이 (m). NULL = 0 */
+  const int* carry;       /* n - 1: 구간마다 집게에 들린 물체 번호 (-1 = 없음, NULL = 없음). 들기 시작한 구간의 시작 자세에서 집게와 묶여
+                             함께 움직이고, 다른 물체와 간격을 잰다 (책상 · 뺄 물체와는 재지 않는다) */
+  double margin;          /* 이 간격 (m) 이하면 충돌 */
+} pp_path;
+
+typedef struct {
+  int status;             /* PP_OK, PP_COLLISION, PP_BAD_INPUT */
+  int detail;             /* = who */
+  int who;                /* 가장 가까웠던 것: 물체 번호, -1 책상, -2 점 지도 */
+  int segment;            /* 그 구간 */
+  double t;               /* 구간 안 자리 (0–1) */
+  double min_clearance;   /* 검사한 점들의 최소 간격 (m, 충돌이면 그 점에서 멈춘 값) */
+  int start_overlap;      /* 시작 자세에서 이미 닿아 있어 첫 구간에서 뺀 물체 수 */
+  char arm_part[48];      /* 가장 가까웠던 팔 geom (이름 없으면 몸체 이름) */
+  char reason[128];
+  double time_us;
+} pp_sweep_result;
+
+/* 경로 n 개를 플래너 스레드로 나눠 스윕. 반환: 통과 못 한 경로 수 */
+int pp_sweep(pp_planner* p, const pp_path* paths, int n, pp_sweep_result* out);
+
+/* 물체 object 를 (pos, quat w x y z) 에 놓으면 다른 물체 · 점 지도와 겹치는가: 겹치는 물체 번호(-2 = 점 지도), 비었으면 -100,
+ * 잘못된 번호 -3. 처음 자리에서 이미 겹쳐 있던 물체는 뺀다 (pp_plan 의 놓을 자리 검사와 같은 것) */
+int pp_place_blocked(pp_planner* p, int object, const double pos[3], const double quat[4]);
 
 #ifdef __cplusplus
 }

@@ -6,7 +6,7 @@ Three commands connect the real SO-101 and its wrist D435 to PAM, and one stands
 |---|---|
 | `pam-arm servo <port>` | servo server: joint states on 7755, motions on 7757 |
 | `pam-arm camera` | wrist camera server: colour and aligned depth on 7756 |
-| `pam-arm move <object> --to <x> <y> --go` | moves one object of the live map to another place: plan, physics check, grasp, carry, set down, rest, and a look at the map ([below](#move-an-object)) |
+| `pam-arm move <object> --to <x> <y> --go` | moves one object of the live map to another place: plan, collision check, grasp, carry, set down, rest, and a look at the map ([below](#move-an-object)) |
 | `pam-arm rest` | takes the arm to the rest pose at a slow speed and turns the torque off |
 | `pam-arm pick-real <x> <y> ...` | plans a pick in the sim and plays the 50 Hz command stream the physics verified on the real arm through 7757 |
 | `pam-arm twin <scene.txt>` | twin arm: the same three servers backed by the physics and the sim renderer, on 17755 · 17756 · 17757 |
@@ -93,17 +93,36 @@ target/release/pam-arm move O23 --to 364 160          # plan only
 target/release/pam-arm move tape --to 364 160 --go    # move the real arm
 ```
 
-The object is an id (`O23`), a name if only one object has it (one thing the map holds twice, centres within 3 cm, counts as one), or a place `<x mm> <y mm>`. It is read from the live map (`--mem`, default `data/memory/desk`). `--shape ring|box|cyl` overrides the shape guessed from the name (tape, cup, mug, bowl, ring: ring; the rest: box).
+The object is an id (`O23`), a name if only one object has it (one thing the map holds twice, centres within 3 cm, counts as one), or a place `<x mm> <y mm>`. It is read from the live map (`--mem`, default `data/memory/desk`). `--shape ring|box|cyl` overrides the shape guessed from the name (tape, cup, mug, bowl, ring: ring; the rest: box). The plan starts from the arm's pose on the servo server; a plan-only call without a servo server starts from the rest pose (`start` in the answer).
 
-1. The object and its neighbours become a sim scene. A neighbour box that overlaps the object (paper under it) is left out and listed in `ignored_neighbours`: the plan does not check against it.
-2. `drive grasps` gives the grasp candidates; each gets waypoints to the new place with the gripper direction kept, or turned by ±30°.
-3. 12 plans run in physics, different grasps first, the shortest of each. The first one that also works in at least 3 of 4 runs with the object 7 mm off is taken (`shaken_ok`), and the way back to rest is checked with the object at its new place.
-4. With `--go` the arm moves at 170 ticks/s at most. After closing, the gripper load or opening must show a held object; empty jaws open, retreat and rest. A servo stop or a pan load over 220 ends the move with the torque on.
+1. The object and its neighbours become a scene (`scene.txt`, the same lines `pam-arm drive` reads). A neighbour box that overlaps the object (paper under it) is left out and listed in `ignored_neighbours`.
+2. The grasp candidates are those of `drive grasps` (tilts 35° and 15°, 40 each), computed in the same process. The gripper model they need (pad gaps, jaw sizes, closing axis) is measured once in a physics scene and kept in `data/cache/jaw_<hash>.json`; the hash covers the robot MJCF with its servo parameters and the calibration file. Each candidate gets waypoints to the new place with the gripper direction kept, or turned by ±30°.
+3. Every plan is checked without simulation: the joint path from the start pose over the grasp, carry and set-down back to rest is swept with the arm's collision shapes (pam-physics `pp_sweep`: 29 points per segment, conservative advancement, GJK on convex hulls) against the desk and the scene objects.
+   - Before closing, the open jaws must clear the object; while held, the object moves with the gripper and must clear the other objects; after opening, the arm must clear the object at its new place.
+   - The jaw pads may touch the desk 3 mm deep while grasping and setting down, and at the rest pose where they lie on the desk. Objects the arm already touches at the start are skipped until the arm leaves them.
+   - The object set down must not overlap another object.
+   - Robustness: with the object 7 mm off in ±x and ±y, the approach must still clear it and the shift along the closing axis must stay inside the jaw margin, in at least 3 of 4 (`shaken_ok`).
+   - Plans go shortest first, different grasps first; the first that passes is taken. The answer gives its smallest clearance (`clearance_mm`, `closest`), the check time `plan_ms` and its stages `stages_ms`.
+4. With `--go` the arm moves at 350 ticks/s (500 trips the servo server's collision stop; at 350 the elbow load reaches about 300), segments last at least 0.8 s, closing and opening 1.0 s, the hold 0.4 s. After closing, the gripper load or opening must show a held object; empty jaws open, retreat and rest. A slip while lifting, a servo stop or a pan load over 220 ends the move with the torque on.
 5. The answer's `map` says whether the live map shows the object at the new place (`seen_at_goal`, `off_goal_mm`) and what stayed at the old one.
 
-The answer is one JSON line. On failure: `ok: false`, `stage` (`find`, `plan`, `approach`, `grasp`, `carry`, `home`), `why`, and `next`, what to do then. Scenes and programs are kept in `data/real/move_<time>/`.
+The answer is one JSON line. On failure: `ok: false`, `stage` (`find`, `plan`, `approach`, `grasp`, `carry`, `home`), `why`, and `next`, what to do then. The scene and the answer are kept in `data/real/move_<time>/`.
 
-Real run (2026-12-22, one run): a white tape roll from (240, 63) to (364, 160) mm, 15 s planning, 76 s in all; the map showed it at (373, 163) with nothing left at the old place.
+The planning model of the arm is the robot MJCF with every mesh cut down to its convex hull points, compiled once into `data/cache/plan_<hash>.mjb` (9 MB, opens in about 15 ms; the full model is 60 MB and takes 100 ms). It is kept only if its hulls match the full model's within 0.01 mm.
+
+Plan-only times on this PC (12 cores, the desk memory of 2026-12-22, `/usr/bin/time`, whole process):
+
+| Move | Wall | `plan_ms` | Result |
+|---|---|---|---|
+| first call, no cache (O4 screwdriver to 350, 150) | 0.52 s | 494 | jaw model 289 ms, planning model 173 ms |
+| O4 screwdriver to 350, 150 | 0.05 s | 51 | across, 4/4 |
+| O5 tape to 364, 160 | 0.09 s | 89 | rim, 4/4 |
+| O5 tape to 240, 69 | 0.09 s | 93 | rim, 4/4 |
+| O6 screw to 230, 120 | 0.04 s | 39 | across, turned −30°, 3/4 |
+| O3 cable to 300, 200 | 0.04 s | 39 | refused: the carried cable hits the tape |
+| O5 tape to 300, 250 | 0.08 s | 82 | refused: the tape set down on O14 paper |
+
+Most of a ring's time is the grasp candidates (about 40 ms: inverse kinematics for 96 candidates); a box takes about 12 ms there.
 
 # Real pick
 

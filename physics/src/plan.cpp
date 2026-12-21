@@ -586,7 +586,9 @@ static double hm_dist(const Ctx& c, int ga, const Posed& A, double rb, double be
   return best;
 }
 
-static double clearance(Ctx& c, const std::vector<Object>& objs, int skip, int* who, int* arm_who = nullptr) {
+// skip2 · off: 더 뺄 물체 (off[o] != 0), pad_allow: 두 턱 패드는 책상 아래로 이만큼 들어가도 된다 (쥐기 · 놓기에서 패드가 책상을 스침)
+static double clearance(Ctx& c, const std::vector<Object>& objs, int skip, int* who, int* arm_who = nullptr, int skip2 = -1,
+                        double pad_allow = 0, const char* off = nullptr) {
   const Arm& arm = *c.arm;
   const double* X = c.w.geom_xpos;
   const double* R = c.w.geom_xmat;
@@ -594,12 +596,13 @@ static double clearance(Ctx& c, const std::vector<Object>& objs, int skip, int* 
   for (int ga : arm.arm_geoms) {
     const Shape& sa = arm.shapes[ga];
     Posed A{&sa, {X[3 * ga], X[3 * ga + 1], X[3 * ga + 2]}, R + 9 * ga};
-    if (A.pos.z - sa.rbound - arm.desk_z < best) {
+    double dz = arm.desk_z - ((ga == arm.pad1 || ga == arm.pad2) ? pad_allow : 0);
+    if (A.pos.z - sa.rbound - dz < best) {
       V3 s = support(A, V3{0, 0, -1}, &c.hint[ga]);
-      if (s.z - arm.desk_z < best) { best = s.z - arm.desk_z; *who = -1; if (arm_who) *arm_who = ga; }
+      if (s.z - dz < best) { best = s.z - dz; *who = -1; if (arm_who) *arm_who = ga; }
     }
     for (int o = 0; o < (int)objs.size(); o++) {
-      if (o == skip) continue;
+      if (o == skip || o == skip2 || (off && off[o])) continue;
       const Object& ob = objs[o];
       for (size_t k = 0; k < ob.pieces.size(); k++) {
         double cd = nrm(A.pos - ob.center[k]) - sa.rbound - ob.pieces[k].rbound;
@@ -1008,6 +1011,157 @@ static void push_one(Ctx& c, const std::vector<Object>& objs, int oi, V3 s, V3 g
   r.time_us = ms(t0, clk::now()) * 1e3;
 }
 
+// 지금 기구학 자세에서 팔 ↔ 물체 하나의 최소 간격
+static double obj_clearance(Ctx& c, const Object& ob) {
+  double best = 1e9;
+  for (int ga : c.arm->arm_geoms) {
+    const Shape& sa = c.arm->shapes[ga];
+    Posed A{&sa, {c.w.geom_xpos[3 * ga], c.w.geom_xpos[3 * ga + 1], c.w.geom_xpos[3 * ga + 2]}, c.w.geom_xmat + 9 * ga};
+    for (size_t k = 0; k < ob.pieces.size(); k++) {
+      if (nrm(A.pos - ob.center[k]) - sa.rbound - ob.pieces[k].rbound > best) continue;
+      Posed B{&ob.pieces[k], ob.pos, ob.R};
+      int hb = 0;
+      best = std::min(best, gjk_dist(A, B, &c.hint[ga], &hb));
+    }
+  }
+  return best;
+}
+
+// 집게에 들린 물체 ↔ 다른 물체 최소 간격. Rr · pr: 집게 몸체 틀에서 본 물체 자세, skip · skip2 · off: 뺄 물체. who: 가장 가까운 물체
+static double carried_clearance(Ctx& c, const std::vector<Object>& objs, int self, const double* Rr, V3 pr, int skip,
+                                int skip2, const char* off, int* who) {
+  int gb = c.arm->m->site_bodyid[c.arm->site];
+  const double* Rg = c.w.xmat + 9 * gb;
+  V3 pg{c.w.xpos[3 * gb], c.w.xpos[3 * gb + 1], c.w.xpos[3 * gb + 2]};
+  double R[9];
+  for (int i = 0; i < 3; i++)
+    for (int j = 0; j < 3; j++) R[3 * i + j] = Rg[3 * i] * Rr[j] + Rg[3 * i + 1] * Rr[3 + j] + Rg[3 * i + 2] * Rr[6 + j];
+  V3 pos = pg + V3{Rg[0] * pr.x + Rg[1] * pr.y + Rg[2] * pr.z, Rg[3] * pr.x + Rg[4] * pr.y + Rg[5] * pr.z, Rg[6] * pr.x + Rg[7] * pr.y + Rg[8] * pr.z};
+  const Object& ob = objs[self];
+  double best = 1e9;
+  for (size_t k = 0; k < ob.pieces.size(); k++) {
+    // 조각 경계 구 중심: 물체 틀로 되돌려 새 자세로
+    V3 d = ob.center[k] - ob.pos;
+    V3 l{ob.R[0] * d.x + ob.R[3] * d.y + ob.R[6] * d.z, ob.R[1] * d.x + ob.R[4] * d.y + ob.R[7] * d.z, ob.R[2] * d.x + ob.R[5] * d.y + ob.R[8] * d.z};
+    V3 ck = pos + V3{R[0] * l.x + R[1] * l.y + R[2] * l.z, R[3] * l.x + R[4] * l.y + R[5] * l.z, R[6] * l.x + R[7] * l.y + R[8] * l.z};
+    Posed A{&ob.pieces[k], pos, R};
+    for (int o = 0; o < (int)objs.size(); o++) {
+      if (o == self || o == skip || o == skip2 || (off && off[o])) continue;
+      for (size_t j = 0; j < objs[o].pieces.size(); j++) {
+        if (nrm(ck - objs[o].center[j]) - ob.pieces[k].rbound - objs[o].pieces[j].rbound > best) continue;
+        Posed B{&objs[o].pieces[j], objs[o].pos, objs[o].R};
+        int ha = 0, hb = 0;
+        double dd = gjk_dist(A, B, &ha, &hb);
+        if (dd < best) { best = dd; *who = o; }
+      }
+    }
+  }
+  return best;
+}
+
+// 임의 관절 경로 스윕 (설명은 plan.h pp_sweep): plan_one ② 과 같은 29 점 · 보수적 전진 · GJK
+static void sweep_one(Ctx& c, const std::vector<Object>& objs, const pp_path& P, pp_sweep_result& r) {
+  auto t0 = clk::now();
+  memset(&r, 0, sizeof r);
+  r.min_clearance = 1e9;
+  r.who = -3;
+  r.segment = -1;
+  int nq = c.g().nq;
+  if (P.n < 1 || !P.q || nq > PP_MAXQ) {
+    r.status = PP_BAD_INPUT;
+    snprintf(r.reason, sizeof r.reason, "잘못된 입력 (경유점 %d)", P.n);
+    return;
+  }
+  auto skip_of = [&](int k, int j) { return P.skip ? P.skip[2 * k + j] : -1; };
+  auto allow_of = [&](int k) { return P.pad_desk ? P.pad_desk[k] : 0.0; };
+  // 시작 자세에서 이미 팔이 닿아 있는 물체 (지도 상자가 쉬는 팔에 겹친 것) 는 첫 구간에서 팔이 빠져나올 때까지 뺀다
+  std::vector<char> off(objs.size(), 0);
+  c.kin(P.q);
+  c.kin_arm();
+  for (size_t guard = 0; guard <= objs.size(); guard++) {
+    int who = -3;
+    double cl = clearance(c, objs, skip_of(0, 0), &who, nullptr, skip_of(0, 1), allow_of(0), off.data());
+    if (cl > P.margin || who < 0) break;
+    off[who] = 1;
+  }
+  bool escaping = std::find(off.begin(), off.end(), 1) != off.end();
+  for (size_t o = 0; o < objs.size(); o++)
+    if (off[o]) r.start_overlap++;
+  bool hm_escaping = c.mark_start_ignored(P.q) > 0;
+  c.mask = Mask{};
+  int arm_min = -1;
+  double q[PP_MAXQ];
+  int held = -1;              // 지금 들고 있는 물체
+  double Rr[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  V3 pr{0, 0, 0};
+  bool carried_min = false;
+  for (int k = 0; k + 1 < P.n && r.status == PP_OK; k++) {
+    const double* a = P.q + (size_t)k * nq;
+    const double* b = a + nq;
+    int cy = P.carry ? P.carry[k] : -1;
+    if (cy != held) {
+      held = cy;
+      if (held >= 0 && held < (int)objs.size()) {
+        // 구간 시작 자세에서 집게 몸체 틀로 본 물체 자세 (이 구간부터 집게와 함께 움직인다)
+        c.kin(a);
+        int gb = c.arm->m->site_bodyid[c.arm->site];
+        const double* Rg = c.w.xmat + 9 * gb;
+        const Object& ob = objs[held];
+        V3 d = ob.pos - V3{c.w.xpos[3 * gb], c.w.xpos[3 * gb + 1], c.w.xpos[3 * gb + 2]};
+        pr = V3{Rg[0] * d.x + Rg[3] * d.y + Rg[6] * d.z, Rg[1] * d.x + Rg[4] * d.y + Rg[7] * d.z, Rg[2] * d.x + Rg[5] * d.y + Rg[8] * d.z};
+        for (int i = 0; i < 3; i++)
+          for (int j = 0; j < 3; j++) Rr[3 * i + j] = Rg[i] * ob.R[j] + Rg[3 + i] * ob.R[3 + j] + Rg[6 + i] * ob.R[6 + j];
+      } else held = -1;
+    }
+    const int n = 29;
+    double dstep = 0;
+    for (int i = 0; i < 5; i++) dstep += std::fabs(b[i] - a[i]) / n;
+    dstep = dstep * 0.5 + std::fabs(b[5] - a[5]) / n * 0.1;
+    double budget = 0;
+    for (int s = 1; s <= n; s++) {
+      budget -= dstep;
+      if (budget > 0 && s < n) continue;
+      double t = s / (double)n;
+      for (int i = 0; i < nq; i++) q[i] = a[i] + (b[i] - a[i]) * t;
+      c.kin(q);
+      c.kin_arm();
+      if (hm_escaping) hm_escaping = k == 0 && c.mark_ignored_here() > 0;
+      if (escaping && k == 0) {
+        // 뺀 물체마다 아직 닿아 있나: 떨어졌으면 다시 넣는다
+        escaping = false;
+        for (size_t o = 0; o < objs.size(); o++) {
+          if (!off[o]) continue;
+          if (obj_clearance(c, objs[o]) <= P.margin) escaping = true;
+          else off[o] = 0;
+        }
+      } else if (k > 0 && escaping) {
+        escaping = false;
+        std::fill(off.begin(), off.end(), 0);
+      }
+      int who = -3, aw = -1;
+      double cl = clearance(c, objs, skip_of(k, 0), &who, &aw, skip_of(k, 1), allow_of(k), off.data());
+      bool by_held = false;
+      if (held >= 0) {
+        int wh = -3;
+        double ch = carried_clearance(c, objs, held, Rr, pr, skip_of(k, 0), skip_of(k, 1), off.data(), &wh);
+        if (ch < cl) { cl = ch; who = wh; by_held = true; }
+      }
+      if (cl < r.min_clearance) { r.min_clearance = cl; r.who = who; r.segment = k; r.t = t; arm_min = aw; carried_min = by_held; }
+      if (cl <= P.margin) { r.status = PP_COLLISION; break; }
+      budget = (escaping || hm_escaping) ? 0 : cl - P.margin;
+    }
+  }
+  r.detail = r.who;
+  const char* an = arm_min >= 0 ? mj_id2name(c.arm->m, mjOBJ_GEOM, arm_min) : nullptr;
+  if (!an && arm_min >= 0) an = mj_id2name(c.arm->m, mjOBJ_BODY, c.arm->m->geom_bodyid[arm_min]);
+  if (carried_min) an = "carried object";
+  snprintf(r.arm_part, sizeof r.arm_part, "%s", an ? an : "");
+  const char* nm = r.who == -1 ? "desk" : r.who == -2 ? "point map" : r.who >= 0 ? objs[r.who].name.c_str() : "";
+  if (r.status == PP_OK) snprintf(r.reason, sizeof r.reason, "clear (min %.1f mm, %s)", r.min_clearance * 1e3, nm);
+  else snprintf(r.reason, sizeof r.reason, "%s hits %s in segment %d (%.1f mm)", r.arm_part, nm, r.segment, r.min_clearance * 1e3);
+  r.time_us = ms(t0, clk::now()) * 1e3;
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------ C ABI
@@ -1022,9 +1176,12 @@ struct pp_planner {
 
 extern "C" pp_planner* pp_planner_create(const char* robot_xml, int nthread, char* err, int errlen) {
   char e[1000] = "";
-  mjModel* m = mj_loadXML(robot_xml, nullptr, e, sizeof e);
+  // .mjb (pp_model_save 로 만든 컴파일된 모델) 는 메쉬 껍질을 다시 만들지 않아 빨리 열린다
+  size_t len = strlen(robot_xml);
+  bool mjb = len > 4 && strcmp(robot_xml + len - 4, ".mjb") == 0;
+  mjModel* m = mjb ? mj_loadModel(robot_xml, nullptr) : mj_loadXML(robot_xml, nullptr, e, sizeof e);
   if (!m) {
-    if (err) snprintf(err, errlen, "%s", e);
+    if (err) snprintf(err, errlen, "%s", mjb ? "mj_loadModel failed" : e);
     return nullptr;
   }
   auto* p = new pp_planner;
@@ -1277,12 +1434,172 @@ extern "C" int pp_push(pp_planner* p, int object, const double start[3], const d
   return out->status;
 }
 
+
+extern "C" int pp_sweep(pp_planner* p, const pp_path* paths, int n, pp_sweep_result* out) {
+  int nt = (int)p->ctx.size(), bad = 0;
+  for (auto& c : p->ctx) c.hm = p->hm.valid() ? &p->hm : nullptr;
+  std::atomic<int> next{0};
+  p->pool->run([&](int k) {
+    for (int i; (i = next.fetch_add(1)) < n;) sweep_one(p->ctx[k], p->objs, paths[i], out[i]);
+  });
+  (void)nt;
+  for (int i = 0; i < n; i++) bad += out[i].status != PP_OK;
+  return bad;
+}
+
+extern "C" int pp_place_blocked(pp_planner* p, int object, const double pos[3], const double quat[4]) {
+  if (object < 0 || object >= (int)p->objs.size()) return -3;
+  Ctx& c = p->ctx[0];
+  c.hm = p->hm.valid() ? &p->hm : nullptr;
+  const Object& ob = p->objs[object];
+  c.mask = obj_mask(ob);
+  double q[4] = {quat ? quat[0] : 1, quat ? quat[1] : 0, quat ? quat[2] : 0, quat ? quat[3] : 0}, R[9];
+  normalize4(q);
+  quat2mat(R, q);
+  c.clear_ignored();
+  int r = place_blocked(c, p->objs, object, ob, V3{pos[0], pos[1], pos[2]}, R);
+  c.mask = Mask{};
+  return r;
+}
+
+// 메쉬 geom 들의 세계 꼭짓점(껍질 그래프 점)을 qpos0 에서: 두 모델 비교용
+static std::vector<std::vector<V3>> hull_world(const mjModel* m) {
+  mjData* d = mj_makeData(m);
+  mj_kinematics(m, d);
+  std::vector<std::vector<V3>> out(m->ngeom);
+  for (int g = 0; g < m->ngeom; g++) {
+    if (m->geom_type[g] != mjGEOM_MESH) continue;
+    int id = m->geom_dataid[g], ga = m->mesh_graphadr[id];
+    if (ga < 0) continue;
+    const float* vert = m->mesh_vert + 3 * m->mesh_vertadr[id];
+    int nv = m->mesh_graph[ga];
+    const double* R = d->geom_xmat + 9 * g;
+    V3 P{d->geom_xpos[3 * g], d->geom_xpos[3 * g + 1], d->geom_xpos[3 * g + 2]};
+    for (int k = 0; k < nv; k++) {
+      const float* l = vert + 3 * m->mesh_graph[ga + 2 + nv + k];
+      out[g].push_back(V3{R[0] * l[0] + R[1] * l[1] + R[2] * l[2], R[3] * l[0] + R[4] * l[1] + R[5] * l[2], R[6] * l[0] + R[7] * l[1] + R[8] * l[2]} + P);
+    }
+  }
+  mj_deleteData(d);
+  return out;
+}
+
+// MJCF → 계획용 모델(.mjb): 메쉬마다 그 볼록 껍질 꼭짓점만 남긴 모델(메쉬 파일 전체를 담으면 60 MB · 여는 데 100 ms).
+// 껍질 꼭짓점은 컴파일된 메쉬 틀(질량 중심 · 관성 축) → 자산 틀(mesh_pos · mesh_quat 를 되돌림)로 옮겨 넣는다.
+// 두 모델의 메쉬 geom 세계 꼭짓점이 0.01 mm 안에서 같아야 저장한다
+extern "C" int pp_model_save(const char* robot_xml, const char* mjb, char* err, int errlen) {
+  char e[1000] = "";
+  mjModel* full = mj_loadXML(robot_xml, nullptr, e, sizeof e);
+  if (!full) {
+    if (err) snprintf(err, errlen, "%s", e);
+    return -1;
+  }
+  mjSpec* sp = mj_parseXML(robot_xml, nullptr, e, sizeof e);
+  if (!sp) {
+    if (err) snprintf(err, errlen, "%s", e);
+    mj_deleteModel(full);
+    return -1;
+  }
+  for (mjsElement* el = mjs_firstElement(sp, mjOBJ_MESH); el; el = mjs_nextElement(sp, el)) {
+    mjsMesh* ms = mjs_asMesh(el);
+    // 이름 없는 메쉬는 파일 이름(확장자 뺌)이 이름: 파일을 지우기 전에 이름으로 박아 둔다
+    std::string nm = mjs_getString(mjs_getName(el));
+    if (nm.empty()) {
+      nm = mjs_getString(ms->file);
+      size_t sl = nm.find_last_of("/\\");
+      if (sl != std::string::npos) nm = nm.substr(sl + 1);
+      size_t dt = nm.find_last_of('.');
+      if (dt != std::string::npos) nm = nm.substr(0, dt);
+      mjs_setName(el, nm.c_str());
+    }
+    int id = mj_name2id(full, mjOBJ_MESH, nm.c_str());
+    if (getenv("PP_DEBUG")) fprintf(stderr, "  메쉬 %s → %d\n", nm.c_str(), id);
+    if (id < 0) continue;
+    int ga = full->mesh_graphadr[id];
+    const float* vert = full->mesh_vert + 3 * full->mesh_vertadr[id];
+    double R[9];
+    quat2mat(R, full->mesh_quat + 4 * id);
+    const double* p = full->mesh_pos + 3 * id;
+    // 껍질 그래프가 있으면(충돌 메쉬) 그 꼭짓점, 없으면(보기 전용) 경계 상자 8 점
+    std::vector<V3> loc;
+    if (ga >= 0) {
+      int nv = full->mesh_graph[ga];
+      for (int k = 0; k < nv; k++) {
+        const float* l = vert + 3 * full->mesh_graph[ga + 2 + nv + k];
+        loc.push_back({l[0], l[1], l[2]});
+      }
+    } else {
+      V3 lo{1e9, 1e9, 1e9}, hi{-1e9, -1e9, -1e9};
+      for (int k = 0; k < full->mesh_vertnum[id]; k++) {
+        const float* l = vert + 3 * k;
+        lo = {std::min(lo.x, (double)l[0]), std::min(lo.y, (double)l[1]), std::min(lo.z, (double)l[2])};
+        hi = {std::max(hi.x, (double)l[0]), std::max(hi.y, (double)l[1]), std::max(hi.z, (double)l[2])};
+      }
+      for (int k = 0; k < 8; k++) loc.push_back({k & 1 ? hi.x : lo.x, k & 2 ? hi.y : lo.y, k & 4 ? hi.z : lo.z});
+    }
+    int nv = (int)loc.size();
+    std::vector<float> v;
+    for (const V3& l : loc)
+      for (int i = 0; i < 3; i++) v.push_back((float)(p[i] + R[3 * i] * l.x + R[3 * i + 1] * l.y + R[3 * i + 2] * l.z));
+    mjs_setString(ms->file, "");
+    mjs_setFloat(ms->uservert, v.data(), (int)v.size());
+    if (getenv("PP_DEBUG")) fprintf(stderr, "    껍질 %d 점, 파일 '%s', uservert %zu\n", nv, mjs_getString(ms->file), ms->uservert->size());
+    mjs_setFloat(ms->usernormal, nullptr, 0);
+    mjs_setFloat(ms->usertexcoord, nullptr, 0);
+    ms->userface->clear();
+    ms->userfacenormal->clear();
+    ms->userfacetexcoord->clear();
+    for (int i = 0; i < 3; i++) { ms->scale[i] = 1; ms->refpos[i] = 0; }
+    ms->refquat[0] = 1; ms->refquat[1] = ms->refquat[2] = ms->refquat[3] = 0;
+  }
+  mjModel* small = mj_compile(sp, nullptr);
+  if (getenv("PP_DEBUG") && small) fprintf(stderr, "  계획 모델 메쉬 꼭짓점 %ld (원래 %ld)\n", (long)small->nmeshvert, (long)full->nmeshvert);
+  if (!small) {
+    if (err) snprintf(err, errlen, "hull model: %s", mjs_getError(sp));
+    mj_deleteSpec(sp);
+    mj_deleteModel(full);
+    return -1;
+  }
+  double worst = 0;
+  bool same = small->ngeom == full->ngeom;
+  if (same) {
+    auto a = hull_world(full), b = hull_world(small);
+    for (int g = 0; g < full->ngeom && same; g++) {
+      same = a[g].empty() || !b[g].empty();
+      // 방향 26 개 지지점 비교 (껍질이 같으면 같다)
+      for (int dx = -1; dx <= 1; dx++)
+        for (int dy = -1; dy <= 1; dy++)
+          for (int dz = -1; dz <= 1; dz++) {
+            if (!(dx || dy || dz) || a[g].empty()) continue;
+            V3 dir{(double)dx, (double)dy, (double)dz};
+            double sa = -1e9, sb = -1e9;
+            for (const V3& x : a[g]) sa = std::max(sa, dot(x, dir));
+            for (const V3& x : b[g]) sb = std::max(sb, dot(x, dir));
+            worst = std::max(worst, std::fabs(sa - sb) / nrm(dir));
+          }
+    }
+  }
+  int rc = 0;
+  if (!same || worst > 1e-5) {
+    if (err) snprintf(err, errlen, "hull model differs from the full model (%.3f mm)", worst * 1e3);
+    rc = -1;
+  } else {
+    mj_saveModel(small, mjb, nullptr, 0);
+  }
+  mj_deleteModel(small);
+  mj_deleteSpec(sp);
+  mj_deleteModel(full);
+  return rc;
+}
+
 extern "C" int pp_abi_version(void) { return PP_ABI_VERSION; }
 extern "C" unsigned long pp_sizeof(int which) {
   switch (which) {
     case 0: return sizeof(pp_candidate);
     case 1: return sizeof(pp_plan_result);
     case 2: return sizeof(pp_push_result);
+    case 3: return sizeof(pp_path);
+    case 4: return sizeof(pp_sweep_result);
   }
   return 0;
 }

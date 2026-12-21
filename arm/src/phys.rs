@@ -610,7 +610,7 @@ pub struct Perturb {
 }
 
 /// 물체 제 틀(놓을 때 돌린 yaw 를 되돌린) 상자 크기(m): 돌려 놓아도 질량이 같게
-fn own_extent(o: &crate::sim::MeshObj) -> V3 {
+pub(crate) fn own_extent(o: &crate::sim::MeshObj) -> V3 {
     let (sn, cs) = o.yaw.sin_cos();
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for p in o.vertices() {

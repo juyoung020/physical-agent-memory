@@ -1,14 +1,18 @@
 //! `pam-arm move <물체> --to <x mm> <y mm> [--go]`: 지도의 물체 하나를 다른 자리로 옮긴다(에이전트용 한 번 호출).
 //!
 //! 1. 기억 폴더 view.json 에서 물체를 찾는다: `23` · `O23` · 이름(하나뿐일 때) · `<x> <y>`(그 자리에서 가장 가까운 것).
-//! 2. 그 물체(고리 · 상자 · 원기둥)와 둘레 물체로 장면을 만들어 `drive grasps` 로 잡는 자세 후보를 받고, 후보마다
-//!    가기 → 내리기 → 닫기 → 들기 → 옮기기 → 놓기 → 물러나기 경유점을 푼다(집게 방향은 잡은 그대로, 회전만 더함).
-//! 3. 물리 검사: 되는 계획 가운데 짧은 것부터, 물체 자리를 ±JITTER 옮긴 네 번에서 세 번 넘게 되는 첫 계획을 쓴다.
+//! 2. 그 물체(고리 · 상자 · 원기둥)와 둘레 물체로 장면을 만들고, `drive grasps` 와 같은 잡는 자세 후보(기울기 35° · 15°)를 이 프로세스에서 받는다
+//!    (집게 모델은 data/cache 에 둔 것). 후보마다 가기 → 내리기 → 닫기 → 들기 → 옮기기 → 놓기 → 물러나기 경유점을 푼다(집게 방향은 잡은 그대로, 회전만 더함).
+//! 3. 검사(물리 시뮬 없음, 밀리초): 시작 자세 → 잡기 → 놓기 → 쉬는 자세까지 관절 경로를 팔 충돌 모양으로 쓸어 책상 · 물체와의 간격을 잰다
+//!    (pam-physics `pp_sweep`, 든 물체도 함께), 놓인 물체가 다른 물체와 겹치지 않는지 보고, 물체 자리를 ±JITTER 옮긴 네 번에서 세 번 넘게 되는가를 본다.
+//!    짧은 계획부터(같은 집기는 돌아가며) 처음 통과하는 것을 쓴다.
 //! 4. `--go` 면 실물로: 닫은 뒤 집게 부하 · 틈으로 쥠을 확인하고(빈손이면 벌리고 물러남), 옮긴 뒤 새 자리를 내려다보고 쉬는 자세로 간다(토크 끔).
 //! 5. 지도에서 그 물체가 새 자리에 있는지 읽어 답에 싣는다.
 //!
 //! 답은 JSON 한 줄. 안 되면 `ok: false`, `stage`(find · plan · approach · grasp · carry · home), `why`, 다음에 할 일 `next`.
-//! `pam-arm rest`: 어느 자세에서든 천천히 쉬는 자세로 가서 토크를 끈다.
+//! `pam-arm rest`: 어느 자세에서든 쉬는 자세로 가서 토크를 끈다.
+mod pp;
+
 use crate::act::Obj;
 use crate::real::{Arm, REST, Tcp, model_q, ticks};
 use kin::{M3, Robot, V3};
@@ -19,8 +23,14 @@ use std::time::{Duration, Instant};
 pub const USAGE: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <memory folder>] [--arm host:port] [--go]
 pam-arm rest [--arm host:port]";
 
-/// 관절 속도 상한(틱/s): 이보다 빠르면 실물 팔꿈치 · 손목이 못 따라가 충돌 정지가 걸린다
-const SPEED: f64 = 170.0;
+/// 관절 속도(틱/s): 실물에서 잰 상한. 500 이면 서보 서버의 충돌 정지가 걸리고(손목 오차 88, 팔꿈치 부하 300), 350 에서 팔꿈치 부하가 약 300
+const SPEED: f64 = 350.0;
+/// 구간 가장 짧은 시간(s): 옮기기 · 내리기(down · lower) · 집게 닫기/벌리기 · 쥐고 머묾 · 새 자리 내려다보기
+const MIN_S: f64 = 0.8;
+const DOWN_S: f64 = 0.8;
+const GRIP_S: f64 = 1.0;
+const HOLD_S: f64 = 0.4;
+const LOOK_S: f64 = 1.0;
 /// 회전 관절 부하 상한(0–1000): 보통 40–130, 받침대가 돌아간 사고 때 340 넘음
 const PAN_LOAD: u64 = 220;
 /// 쥠: 닫고 멈춘 집게 부하(held.rs 와 같은 값) 또는 빈손 닫힘보다 벌어진 틱
@@ -30,8 +40,6 @@ const JITTER: f64 = 0.007;
 /// 들어 올리는 높이 · 놓을 때 띄우는 높이(mm)
 const LIFT: f64 = 55.0;
 const SET: f64 = 3.0;
-/// 놓은 자리 허용(mm)
-const PLACE_TOL: f64 = 30.0;
 /// 고리(테이프) 벽 두께(m)
 const WALL: f64 = 0.009;
 /// 지도가 옮긴 물체를 싣기를 기다리는 시간(s). view.json 은 10 초마다 쓴다
@@ -39,12 +47,30 @@ const MAP_WAIT: f64 = 14.0;
 /// 쉬는 자세 앞 경유점, 책상 위로 든 보기 자세(틱)
 const UP: [f64; 6] = [2048.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0];
 const HOVER: [f64; 6] = [1871.0, 1507.0, 2053.0, 3109.0, 1004.0, 2072.0];
+/// 쥐기 · 놓기 구간에서 두 턱 패드가 책상에 들어가도 되는 깊이(m): 턱은 책상 2 mm 위에서 닫고, 닫는 턱이 원호로 책상을 스친다
+const PAD_DESK: f64 = 0.003;
+/// 후보: 기울기(도), 기울기마다 수
+const TILTS: [f64; 2] = [35.0, 15.0];
+const N_CAND: usize = 40;
 
 /// 같은 이름의 두 물체 중심이 이보다 가까우면(m) 한 물건
 const TWIN: f64 = 0.03;
 
 /// 경유점: (이름, 틱)
 type Way = (&'static str, [f64; 6]);
+
+/// FNV-1a 64 해시(캐시 열쇠)
+pub(crate) struct Fnv(pub u64);
+impl Fnv {
+    pub fn new() -> Fnv {
+        Fnv(0xcbf29ce484222325)
+    }
+    pub fn eat(&mut self, b: &[u8]) {
+        for x in b {
+            self.0 = (self.0 ^ *x as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+}
 
 fn fail(stage: &str, why: impl Into<String>, next: &str) -> Value {
     json!({"ok": false, "stage": stage, "why": why.into(), "next": next})
@@ -106,28 +132,6 @@ fn scene(o: &Obj, shape: &str, at: [f64; 2], objs: &[Obj]) -> (String, Vec<Strin
         s += &format!("box {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} 128 128 128 0 other{}\n", b.c[0], b.c[1], b.yaw, b.len.max(0.005), b.wid.max(0.005), (b.top - kin::DESK_Z).max(0.005), b.id);
     }
     (s, skipped)
-}
-
-/// `pam-arm drive` 한 번(따로 띄워 여럿을 동시에): 답 JSON
-fn drive(dir: &Path, tag: &str, robot: &Robot, start: &[f64; 6], scene: &str, cmd: &Value) -> Value {
-    let (sp, cp) = (dir.join(format!("{tag}.txt")), dir.join(format!("{tag}.json")));
-    let q = model_q(robot, start).map(|x| format!("{x:.6}")).join(" ");
-    let wrote = std::fs::write(&sp, format!("q {q}\n{scene}")).and_then(|_| std::fs::write(&cp, cmd.to_string()));
-    let bad = |e: String| json!({"ok": false, "verdict": e});
-    if let Err(e) = wrote {
-        return bad(e.to_string());
-    }
-    let exe = match std::env::current_exe() {
-        Ok(e) => e,
-        Err(e) => return bad(e.to_string()),
-    };
-    match std::process::Command::new(exe).arg("drive").arg(&sp).arg("--run").arg(&cp).output() {
-        Ok(o) => {
-            let s = String::from_utf8_lossy(&o.stdout);
-            s.lines().last().and_then(|l| serde_json::from_str(l).ok()).unwrap_or_else(|| bad(String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("").to_string()))
-        }
-        Err(e) => bad(e.to_string()),
-    }
 }
 
 /// 집게 끝이 자리 p, 방향 r 이 되는 팔 관절(감쇠 최소제곱, 방향은 KEEP m/rad 만큼 약하게): (틱, 자리 오차 m)
@@ -243,26 +247,16 @@ fn timed(from: &[f64; 6], w: &[Way]) -> Vec<(f64, [f64; 6])> {
         .map(|(n, q)| {
             let far = (0..5).map(|k| (q[k] - p[k]).abs()).fold(0.0, f64::max);
             t += match *n {
-                "hold" => 0.8,
-                "close" | "open" => 2.0,
-                "down" | "lower" => (far / SPEED).max(3.0),
-                "look" => (far / SPEED).max(3.0),
-                _ => (far / SPEED).max(1.5),
+                "hold" => HOLD_S,
+                "close" | "open" => GRIP_S,
+                "down" | "lower" => (far / SPEED).max(DOWN_S),
+                "look" => (far / SPEED).max(LOOK_S),
+                _ => (far / SPEED).max(MIN_S),
             };
             p = *q;
             (t, *q)
         })
         .collect()
-}
-
-/// 경유점을 물리로: 답의 ok · verdict
-fn check(dir: &Path, tag: &str, robot: &Robot, start: &[f64; 6], w: &[Way], scene: &str, goal: Option<Value>) -> Value {
-    let keys: Vec<Value> = timed(start, w).iter().zip(w).map(|((t, q), (n, _))| json!({"label": n, "t": t, "q": model_q(robot, q).map(f64::to_degrees)})).collect();
-    let mut c = json!({"cmd": "run", "from": "reset", "level": 2, "keys": keys});
-    if let Some(g) = goal {
-        c["goal"] = g;
-    }
-    drive(dir, tag, robot, start, scene, &c)
 }
 
 /// 여러 일을 n 개씩 동시에
@@ -348,14 +342,71 @@ fn live(mem: &Path) -> Result<Vec<Obj>, String> {
     Ok(objs.into_iter().filter(|o| !matches!(o.state.as_str(), "gone" | "carried" | "held")).collect())
 }
 
+/// 장면 물체의 (조각 가운데, 볼록 조각들(가운데 기준)): 고리는 벽 조각, 상자 · 원기둥은 꼭짓점 전체가 볼록 하나
+fn pieces(o: &crate::sim::MeshObj) -> (V3, Vec<Vec<V3>>) {
+    crate::phys::hull_pieces(o)
+}
+
+/// 단계별 걸린 시간(ms)
+struct Laps {
+    t: Instant,
+    ms: serde_json::Map<String, Value>,
+}
+impl Laps {
+    fn lap(&mut self, name: &str) {
+        self.ms.insert(name.into(), json!((self.t.elapsed().as_secs_f64() * 1e4).round() / 10.0));
+        self.t = Instant::now();
+    }
+}
+
+/// 구간(끝 경유점 이름 · 단계)마다 검사 설정: (뺄 물체 둘, 턱 패드 책상 여유, 든 물체). 물체 0 = 지금 자리의 대상, 1 = 놓인 대상
+fn segment(dest: &str, phase: u8) -> ([i32; 2], f64, i32) {
+    match (phase, dest) {
+        (0, "down") => ([1, -1], PAD_DESK, -1),
+        (0, _) => ([1, -1], 0.0, -1),
+        (1, "lift" | "lower") => ([0, 1], PAD_DESK, 0),
+        (1, "above") => ([0, 1], 0.0, 0),
+        (1, _) => ([0, 1], PAD_DESK, -1),
+        (_, "back") => ([0, -1], PAD_DESK, -1),
+        _ => ([0, -1], 0.0, -1),
+    }
+}
+
+/// 경유점 목록 → 스윕 경로(모델 관절각)와 구간 이름
+fn sweep_path(robot: &Robot, w: &[Way]) -> (pp::Path6, Vec<String>) {
+    let mut p = pp::Path6 { q: w.iter().map(|x| model_q(robot, &x.1)).collect(), ..Default::default() };
+    let mut phase = 0u8;
+    let mut names = vec![];
+    for k in 1..w.len() {
+        if w[k].0 == "close" {
+            phase = 1;
+        }
+        let (skip, mut pad, carry) = segment(w[k].0, phase);
+        // 쉬는 자세의 집게 턱은 책상에 얹혀 있다: 거기서 떠나는 첫 구간 · 거기로 가는 구간
+        if k == 1 || w[k].0 == "rest" {
+            pad = PAD_DESK;
+        }
+        if w[k].0 == "open" {
+            phase = 2;
+        }
+        p.skip.push(skip);
+        p.pad_desk.push(pad);
+        p.carry.push(carry);
+        names.push(format!("{} → {}", w[k - 1].0, w[k].0));
+    }
+    (p, names)
+}
+
 fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
     let t0 = Instant::now();
+    let mut laps = Laps { t: t0, ms: Default::default() };
     let opt = |k: &str| v.iter().position(|a| a == k).map(|i| i + 1);
     let usage = |e: String| fail("find", e, USAGE);
     let num = |i: usize| v.get(i).and_then(|x| x.parse::<f64>().ok()).map(|x| x / 1e3);
     let to = opt("--to").and_then(|i| Some([num(i)?, num(i + 1)?])).ok_or_else(|| usage("--to <x mm> <y mm> is missing".into()))?;
     let what: Vec<&str> = v[1..].iter().take_while(|a| !a.starts_with("--")).map(String::as_str).collect();
     let mem = opt("--mem").and_then(|i| v.get(i)).map_or_else(|| PathBuf::from("data/memory/desk"), PathBuf::from);
+    let go = v.iter().any(|a| a == "--go");
     let objs = live(&mem).map_err(|e| fail("find", e, "start the live map (pam-arm live) or give --mem <folder>"))?;
     let o = find(&objs, &what).map_err(usage)?;
     let from = [o.c[0], o.c[1]];
@@ -368,67 +419,178 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
     let mut arm = Tcp { state: a.state, motion: a.motion, camera: a.camera };
     let mut robot = kin::load(robot_xml).map_err(usage)?;
     robot.apply_calib(&crate::calib::default_path()).map_err(usage)?;
-    let start = arm.state().map_err(|e| fail("find", e, "start the servo server: pam-arm servo <port>"))?;
+    // 계획만 할 때 서보 서버가 없으면 쉬는 자세에서 시작하는 것으로 본다
+    let (start, start_from) = match arm.state() {
+        Ok(s) => (s, "arm".to_string()),
+        Err(e) if !go => (REST, format!("rest (servo server not reached: {e})")),
+        Err(e) => return Err(fail("find", e, "start the servo server: pam-arm servo <port>")),
+    };
+    laps.lap("load");
 
-    // 후보: 기울기 둘을 동시에
+    // 장면: drive 장면 글과 같은 줄(재현용으로 scene.txt 에 남긴다)
     let (sc, skipped) = scene(o, shape, from, &objs);
-    let tilts = [35.0, 15.0];
-    let got = many(&tilts, 2, |i, t| drive(dir, &format!("grasps{i}"), &robot, &HOVER, &sc, &json!({"cmd": "grasps", "id": 0, "n": 40, "tilt_deg": t})));
-    let cands: Vec<Value> = got.iter().flat_map(|g| g["candidates"].as_array().into_iter().flatten().filter(|c| c["pre"]["q_deg"].is_array() && c["q_deg"].is_array()).cloned()).collect();
+    let q_hover = model_q(&robot, &HOVER);
+    let scene_txt = dir.join("scene.txt");
+    std::fs::write(&scene_txt, format!("q {}\n{sc}", q_hover.map(|x| format!("{x:.6}")).join(" "))).map_err(|e| fail("plan", e.to_string(), "run it from the repository folder"))?;
+    let mut sc = crate::sim::load_scene(&scene_txt).map_err(|e| fail("plan", e, "check the memory objects"))?;
+    // 상자 · 원기둥은 볼록: 꼭짓점 전체를 조각 하나로(볼록 분해를 거치지 않음)
+    for m in sc.objs.iter_mut().filter(|m| m.parts.is_empty()) {
+        m.parts = vec![m.vertices().collect()];
+    }
+    laps.lap("scene");
+    let cache = PathBuf::from("data/cache");
+    let (jm, fresh) = crate::drive::jaw_cached(robot_xml, &crate::calib::default_path(), &cache).map_err(|e| fail("plan", e, "check the robot model (kin/so101)"))?;
+    laps.lap(if fresh { "jaw_measured" } else { "jaw_cache" });
+
+    // 후보: drive grasps 와 같은 모델(관절 영점 보정 없음) · 같은 씨앗(장면 q = 책상 위 자세)
+    let mut r0 = robot.clone();
+    r0.joint_offset = [0.0; 6];
+    let cands: Vec<Value> = crate::drive::grasps_of(&sc.objs[0], &r0, &jm, &q_hover, N_CAND, &TILTS).into_iter().filter(|c| c["pre"]["q_deg"].is_array() && c["q_deg"].is_array()).collect();
+    laps.lap("candidates");
+    let ncpu = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let jobs: Vec<(&Value, f64)> = cands.iter().flat_map(|c| [0.0, 30.0, -30.0].map(|t| (c, t))).collect();
+    let got = many(&jobs, ncpu, |_, (c, turn)| ways(&robot, c, from, to, *turn));
     let mut plans: Vec<(f64, Value, Vec<Way>)> = vec![];
-    for c in &cands {
-        for turn in [0.0, 30.0, -30.0] {
-            if let Some(w) = ways(&robot, c, from, to, turn) {
-                let t = timed(&HOVER, &w).last().unwrap().0;
-                plans.push((t + turn.abs() / 30.0, json!({"id": c["id"], "kind": c["kind"], "tilt_deg": c["tilt_deg"], "turn_deg": turn}), w));
-            }
+    for ((c, turn), w) in jobs.iter().zip(got) {
+        if let Some(w) = w {
+            let t = timed(&HOVER, &w).last().unwrap().0;
+            plans.push((t + turn.abs() / 30.0, json!({"id": c["id"], "kind": c["kind"], "tilt_deg": c["tilt_deg"], "turn_deg": turn, "close_dir": c["close_dir"], "margin_mm": c["margin_mm"]}), w));
         }
     }
     if plans.is_empty() {
         return Err(fail("plan", format!("no grasp reaches both places ({} candidates): O{} is {:.0} × {:.0} mm, {:.0} mm from the arm", cands.len(), o.id, o.len * 1e3, o.wid * 1e3, (from[0] - 0.0388).hypot(from[1]) * 1e3), "another --to, or --shape ring|box|cyl if the shape was guessed wrong"));
     }
     plans.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let plans = varied(plans, |p| (p.1["tilt_deg"].to_string(), p.1["id"].to_string()), 12);
-    let goal = json!({"target": 0, "lift_mm": 40, "place_mm": [to[0] * 1e3, to[1] * 1e3], "place_tol_mm": PLACE_TOL});
-    // 시작 자세에서 책상 위 자세를 거쳐 잡으러 가는 길까지 같이 본다
+    let n_plans = plans.len();
+    let plans = varied(plans, |p| (p.1["tilt_deg"].to_string(), p.1["id"].to_string()), n_plans);
+    laps.lap("ways");
+
+    // 검사 장면: 0 = 대상(지금 자리), 1 = 놓인 대상(회전마다 옮김), 2.. = 둘레 물체
+    let model = pp::model_file(robot_xml, &cache).map_err(|e| fail("plan", e, "check the robot model (kin/so101)"))?;
+    let mut pl = pp::Planner::open(&model, ncpu, kin::DESK_Z).map_err(|e| fail("plan", e, "rebuild pam-arm"))?;
+    let (c0, tp) = pieces(&sc.objs[0]);
+    let add = |pl: &mut pp::Planner, name: &str, m: &crate::sim::MeshObj| {
+        let (c, p) = pieces(m);
+        pl.add(name, &p, c, 0.0)
+    };
+    let bad = |e: String| fail("plan", e, "check the memory objects");
+    pl.add(&format!("O{} {}", o.id, o.name), &tp, c0, 0.0).map_err(bad)?;
+    pl.add(&format!("O{} {} (placed)", o.id, o.name), &tp, c0, 0.0).map_err(bad)?;
+    let others: Vec<&Obj> = objs.iter().filter(|b| b.id != o.id && !skipped.contains(&format!("O{} {}", b.id, b.name))).collect();
+    for (m, b) in sc.objs[1..].iter().zip(&others) {
+        add(&mut pl, &format!("O{} {}", b.id, b.name), m).map_err(bad)?;
+    }
+    let placed = |turn: f64| -> V3 {
+        let (s, c) = turn.to_radians().sin_cos();
+        let d = [c0[0] - from[0], c0[1] - from[1]];
+        [to[0] + c * d[0] - s * d[1], to[1] + s * d[0] + c * d[1], c0[2]]
+    };
+    laps.lap("planner");
+    // 시작 자세에서 책상 위 자세를 거쳐 잡으러 가는 길
     let full = |w: &[Way]| -> Vec<Way> {
         let mut p = if (0..5).all(|k| (start[k] - REST[k]).abs() < 60.0) { vec![("up", UP), ("hover", HOVER)] } else { vec![("hover", HOVER)] };
-        // 가는 동안 집게는 잡을 때의 벌림 그대로(도중에 조금이라도 닫으면 집게 실행기와 물리가 집기로 본다)
+        // 가는 동안 집게는 잡을 때의 벌림 그대로(도중에 조금이라도 닫으면 집게 실행기가 집기로 본다)
         p.iter_mut().for_each(|x| x.1[5] = w[0].1[5]);
         p.extend_from_slice(w);
         p
     };
-    let first = many(&plans, 6, |i, p| check(dir, &format!("plan{i}"), &robot, &start, &full(&p.2), &sc, Some(goal.clone())));
-    let mut why = String::new();
-    let mut chosen = None;
-    for (i, r) in first.iter().enumerate() {
-        if r["ok"] != true {
-            if why.is_empty() {
-                why = r["verdict"].as_str().unwrap_or("").to_string();
-            }
+    let paths: Vec<(pp::Path6, Vec<String>)> = plans
+        .iter()
+        .map(|p| {
+            let mut f = vec![("start", start)];
+            f.extend(full(&p.2));
+            f.extend(home_ways());
+            sweep_path(&robot, &f)
+        })
+        .collect();
+    // 길 전체: 놓인 대상의 자리가 회전마다 달라 회전끼리 묶어 쓴다
+    let mut res: Vec<Option<pp::Sweep>> = vec![None; plans.len()];
+    let mut place_ok = std::collections::HashMap::new();
+    for turn in [0.0, 30.0, -30.0] {
+        let idx: Vec<usize> = (0..plans.len()).filter(|&i| plans[i].1["turn_deg"].as_f64() == Some(turn)).collect();
+        if idx.is_empty() {
             continue;
         }
-        let shake = [[JITTER, 0.0], [-JITTER, 0.0], [0.0, JITTER], [0.0, -JITTER]];
-        let ok = many(&shake, 4, |k, d| check(dir, &format!("shake{i}_{k}"), &robot, &HOVER, &plans[i].2, &scene(o, shape, [from[0] + d[0], from[1] + d[1]], &objs).0, Some(goal.clone()))["ok"] == true);
-        let n = ok.iter().filter(|x| **x).count();
-        if n >= 3 {
-            chosen = Some((i, n));
-            break;
+        // 놓을 자리: 대상의 옛 자리는 비우고 본다(처음 자리에서 이미 겹친 물체는 pp 가 뺀다)
+        pl.set_pose(0, [10.0, 10.0, 0.0], 0.0);
+        pl.set_pose(1, c0, 0.0);
+        let blk = pl.place_blocked(1, placed(turn), turn.to_radians());
+        place_ok.insert(turn as i64, blk.map(|b| pl.name(b)));
+        pl.set_pose(0, c0, 0.0);
+        pl.set_pose(1, placed(turn), turn.to_radians());
+        let ps: Vec<pp::Path6> = idx.iter().map(|&i| paths[i].0.clone()).collect();
+        for (i, r) in idx.iter().zip(pl.sweep(&ps)) {
+            res[*i] = Some(r);
         }
-        why = format!("works at the mapped place but only {n} of 4 times with the object {:.0} mm off", JITTER * 1e3);
     }
-    let Some((i, n)) = chosen else {
-        return Err(fail("plan", format!("none of {} plans passed the physics: {why}", plans.len()), "another --to, or look at the object again so that its place on the map is better"));
+    laps.lap("sweep");
+    // 자리 오차: 대상을 ±JITTER 옮겨 내리기까지 다시(그 뒤는 대상을 쥔 채라 뺀다), 닫는 축으로 옮긴 만큼이 턱 여유 안인가
+    let pass: Vec<usize> = (0..plans.len()).filter(|&i| res[i].as_ref().is_some_and(|r| r.ok) && place_ok[&(plans[i].1["turn_deg"].as_f64().unwrap_or(0.0) as i64)].is_none()).collect();
+    let shake = [[JITTER, 0.0], [-JITTER, 0.0], [0.0, JITTER], [0.0, -JITTER]];
+    let mut shaken = vec![0usize; plans.len()];
+    if !pass.is_empty() {
+        let approach: Vec<pp::Path6> = pass
+            .iter()
+            .map(|&i| {
+                let (p, names) = &paths[i];
+                let n = names.iter().position(|s| s.ends_with("→ down")).map_or(p.q.len(), |k| k + 2);
+                pp::Path6 { q: p.q[..n].to_vec(), skip: p.skip[..n - 1].to_vec(), pad_desk: p.pad_desk[..n - 1].to_vec(), carry: p.carry[..n - 1].to_vec(), margin: p.margin }
+            })
+            .collect();
+        for d in shake {
+            pl.set_pose(0, [c0[0] + d[0], c0[1] + d[1], c0[2]], 0.0);
+            for (&i, r) in pass.iter().zip(pl.sweep(&approach)) {
+                let u = &plans[i].1["close_dir"];
+                let along = (d[0] * u[0].as_f64().unwrap_or(0.0) + d[1] * u[1].as_f64().unwrap_or(0.0)).abs();
+                if r.ok && along * 1e3 < plans[i].1["margin_mm"].as_f64().unwrap_or(0.0) {
+                    shaken[i] += 1;
+                }
+            }
+        }
+        pl.set_pose(0, c0, 0.0);
+    }
+    laps.lap("shake");
+    let chosen = pass.iter().copied().find(|&i| shaken[i] >= 3);
+    let Some(i) = chosen else {
+        // 앞 계획부터 처음 걸린 까닭
+        let why = (0..plans.len())
+            .find_map(|i| {
+                let r = res[i].as_ref()?;
+                if !r.ok {
+                    let seg = paths[i].1.get(r.segment.max(0) as usize).cloned().unwrap_or_default();
+                    return Some(format!("{} hits {} on {seg} ({:.1} mm)", r.arm_part, pl.name(r.who), r.min_clearance * 1e3));
+                }
+                let turn = plans[i].1["turn_deg"].as_f64().unwrap_or(0.0);
+                if let Some(Some(b)) = place_ok.get(&(turn as i64)) {
+                    return Some(format!("the object set down at the goal (turned {turn:.0}°) overlaps {b}"));
+                }
+                Some(format!("clear at the mapped place but only {} of 4 times with the object {:.0} mm off", shaken[i], JITTER * 1e3))
+            })
+            .unwrap_or_default();
+        let mut e = fail("plan", format!("none of {} plans passed the collision check: {why}", plans.len()), "another --to, or look at the object again so that its place on the map is better");
+        laps.lap("why");
+        e["plan_ms"] = json!((t0.elapsed().as_secs_f64() * 1e4).round() / 10.0);
+        e["stages_ms"] = Value::Object(laps.ms);
+        return Err(e);
     };
     let (_, grasp, w) = &plans[i];
-    // 놓은 뒤 돌아오는 길: 놓인 물체에 닿지 않는가
-    let back = w.last().unwrap().1;
-    let hv = check(dir, "home", &robot, &back, &home_ways(), &scene(o, shape, to, &objs).0, None);
-    if hv["ok"] != true {
-        return Err(fail("plan", format!("the way back to rest fails: {}", hv["verdict"]), "another --to"));
+    let r = res[i].as_ref().unwrap();
+    let mut grasp = grasp.clone();
+    for k in ["close_dir", "margin_mm"] {
+        grasp.as_object_mut().unwrap().remove(k);
     }
-    let mut out = json!({"ok": true, "object": format!("O{} {}", o.id, o.name), "shape": shape, "from_mm": from.map(|x| (x * 1e3).round()), "to_mm": to.map(|x| (x * 1e3).round()), "grasp": grasp, "shaken_ok": format!("{n}/4"), "ignored_neighbours": skipped, "plan_s": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0});
-    if !v.iter().any(|a| a == "--go") {
+    let plan_ms = (t0.elapsed().as_secs_f64() * 1e4).round() / 10.0;
+    let total = timed(&start, &{
+        let mut f = full(w);
+        f.extend(home_ways());
+        f
+    })
+    .last()
+    .map_or(0.0, |x| x.0);
+    let mut out = json!({"ok": true, "object": format!("O{} {}", o.id, o.name), "shape": shape, "from_mm": from.map(|x| (x * 1e3).round()), "to_mm": to.map(|x| (x * 1e3).round()), "grasp": grasp,
+        "clearance_mm": (r.min_clearance * 1e4).round() / 10.0, "closest": format!("{} / {} on {}", r.arm_part, pl.name(r.who), paths[i].1.get(r.segment.max(0) as usize).map_or("", |s| s.as_str())), "shaken_ok": format!("{}/4 (geometric)", shaken[i]), "plans_checked": plans.len(), "start_touching": r.start_overlap, "ignored_neighbours": skipped,
+        "start": start_from, "motion_s": (total * 10.0).round() / 10.0, "plan_s": (plan_ms / 100.0).round() / 10.0, "plan_ms": plan_ms, "stages_ms": Value::Object(laps.ms)});
+    if !go {
         out["note"] = json!("planned only; add --go to move the real arm");
         return Ok(out);
     }
@@ -468,12 +630,16 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
 }
 
 pub fn run(v: &[String], robot_xml: PathBuf) -> i32 {
-    let dir = PathBuf::from("data/real").join(format!("move_{}", crate::source::now() as u64));
+    let t0 = Instant::now();
+    let dir = PathBuf::from("data/real").join(format!("move_{}", (crate::source::now() * 1e3) as u64));
     if let Err(e) = std::fs::create_dir_all(&dir) {
         println!("{}", fail("find", format!("{}: {e}", dir.display()), "run it from the repository folder"));
         return 1;
     }
     let mut r = job(v, &robot_xml, &dir).unwrap_or_else(|e| e);
+    if r.get("plan_ms").is_none() {
+        r["plan_ms"] = json!((t0.elapsed().as_secs_f64() * 1e4).round() / 10.0);
+    }
     r["dir"] = json!(dir);
     let _ = std::fs::write(dir.join("result.json"), r.to_string());
     println!("{r}");
@@ -550,6 +716,27 @@ mod tests {
     fn times_keep_the_joint_speed() {
         let w: Vec<Way> = vec![("pre", [2387.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0]), ("close", [2387.0, 1300.0, 2800.0, 2810.0, 2072.0, 1333.0])];
         let t = timed(&[2047.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0], &w);
-        assert!((t[0].0 - 2.0).abs() < 1e-9 && (t[1].0 - 4.0).abs() < 1e-9);
+        // 어깨 340 틱을 SPEED 로, 집게 닫기는 GRIP_S
+        assert!((t[0].0 - 340.0 / SPEED).abs() < 1e-9 && (t[1].0 - t[0].0 - GRIP_S).abs() < 1e-9, "{t:?}");
+        // 짧은 구간은 MIN_S
+        let t = timed(&w[1].1, &[("lift", w[1].1)]);
+        assert!((t[0].0 - MIN_S).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sweep_segments_skip_and_carry_the_target_while_held() {
+        let Ok(robot) = kin::load(&kin::robot_xml()) else { return };
+        let names = ["start", "up", "hover", "pre", "down", "close", "hold", "lift", "above", "lower", "open", "back", "hover", "up", "rest"];
+        let w: Vec<Way> = names.iter().map(|n| (*n, UP)).collect();
+        let (p, seg) = sweep_path(&robot, &w);
+        assert_eq!(seg[3], "pre → down");
+        // 잡기 전: 놓인 대상(1)만 뺌, 쥔 동안: 둘 다 빼고 들 때 대상(0)을 집게에 매닮, 놓은 뒤: 옛 자리 대상(0)만 뺌
+        assert_eq!((p.skip[3], p.carry[3], p.pad_desk[3]), ([1, -1], -1, PAD_DESK));
+        assert_eq!((p.skip[6], p.carry[6]), ([0, 1], 0));
+        assert_eq!((p.skip[7], p.carry[7], p.pad_desk[7]), ([0, 1], 0, 0.0));
+        assert_eq!((p.skip[9], p.carry[9]), ([0, 1], -1));
+        assert_eq!((p.skip[10], p.skip[13]), ([0, -1], [0, -1]));
+        // 쉬는 자세를 떠나고 돌아오는 구간은 턱이 책상에 얹혀도 된다
+        assert_eq!((p.pad_desk[0], p.pad_desk[1], p.pad_desk[13]), (PAD_DESK, 0.0, PAD_DESK));
     }
 }
