@@ -852,6 +852,9 @@ impl<'m> Sess<'m> {
         };
         if let Some(t) = a.get("tilt_deg") {
             gq["tilt_deg"] = t.clone();
+        } else if let Some(pt) = a.get("place_tilt_deg").and_then(Value::as_f64).filter(|t| *t != 0.0) {
+            // 기울여 놓기: 놓는 자세의 집게 기울기는 60° 까지(손목이 아래쪽으로 다가가는 자세), 남는 만큼은 쥘 때 반대쪽으로 기울여 쥔다(90° → 30° 쥐고 60° 놓음)
+            gq["tilt_deg"] = json!((pt.abs() - 60.0).max(0.0));
         }
         let gr = self.grasps_cmd(&gq)?;
         let cands: Vec<&Value> = gr["candidates"]
@@ -886,6 +889,11 @@ impl<'m> Sess<'m> {
         let load = (m_src + water, w_src(k_src.com));
         // 붓기만 하면 놓을 자리 = 처음 자리
         let place = place_given.unwrap_or([bc[0], bc[1]]);
+        // 기울여 놓기(place_tilt_deg, 90 = 누운 긴 물체를 세움): 쥔 채 닫는 축 둘레로 그만큼 돌려, 돌린 물체의 밑이 place_z_mm(기본 지금 밑면 높이,
+        // 구멍이면 구멍 바닥)에 닿고 몸통 가운데가 place_mm 위에 오게 내린다
+        let place_tilt = a.get("place_tilt_deg").and_then(Value::as_f64).unwrap_or(0.0).to_radians();
+        let place_z = a.get("place_z_mm").and_then(Value::as_f64).map_or(bc[2], |z| z / 1000.0);
+        let corners: Vec<V3> = (0..8).map(|i| w_src([if i & 1 == 0 { k_src.lo[0] } else { k_src.hi[0] }, if i & 2 == 0 { k_src.lo[1] } else { k_src.hi[1] }, if i & 4 == 0 { k_src.lo[2] } else { k_src.hi[2] }])).collect();
         let turns: Vec<f64> = match a.get("place_yaw_deg").and_then(Value::as_f64) {
             Some(y) => vec![y.to_radians() - yaw0, y.to_radians() - yaw0 + std::f64::consts::PI],
             None => (0..24).map(|k| (k as f64 * 15.0).to_radians()).collect(),
@@ -916,12 +924,33 @@ impl<'m> Sess<'m> {
             let off = kin::sub(tip, bc);
             let mut places: Vec<(f64, f64, [f64; 5])> = turns
                 .par_iter()
-                .filter_map(|&tn| {
-                    let o = rz(off, tn);
-                    let tp = [place[0] + o[0], place[1] + o[1], tip[2] + 0.003];
-                    let q = ik(tp, rz(u, tn), q5(&ql), tilt)?;
+                .flat_map(|&tn| if place_tilt == 0.0 { vec![(tn, 0.0)] } else { vec![(tn, place_tilt), (tn, -place_tilt)] })
+                .filter_map(|(tn, th)| {
+                    let ut = rz(u, tn);
+                    if th == 0.0 {
+                        let o = rz(off, tn);
+                        let tp = [place[0] + o[0], place[1] + o[1], tip[2] + 0.003];
+                        let q = ik(tp, ut, q5(&ql), tilt)?;
+                        let ax = kin::col(&robot.tcp(&with(q, 0.0)).r, 0);
+                        let lean = kin::dot(ax, rz(ap, tn)).clamp(-1.0, 1.0).acos().to_degrees();
+                        let travel: f64 = (0..5).map(|j| (q[j] - ql[j]).abs()).sum();
+                        return Some((lean + 10.0 * travel, tn, q));
+                    }
+                    // 쥔 기준점 둘레로 세로축 tn, 그다음 닫는 축 둘레 th: 물체 모서리 · 접근 축이 어디로 가나
+                    let rq = kin::axis_angle(ut, th);
+                    let moved: Vec<V3> = corners.iter().map(|c| kin::mv(&rq, rz(kin::sub(*c, tip), tn))).collect();
+                    let zmin = moved.iter().map(|c| c[2]).fold(f64::INFINITY, f64::min);
+                    let (cx, cy) = (moved.iter().map(|c| c[0]).sum::<f64>() / 8.0, moved.iter().map(|c| c[1]).sum::<f64>() / 8.0);
+                    let tp = [place[0] - cx, place[1] - cy, place_z - zmin + 0.003];
+                    let ax_goal = kin::mv(&rq, rz(ap, tn));
+                    let tl = (-ax_goal[2]).clamp(-1.0, 1.0).acos().to_degrees();
+                    let q = ik_pinch(robot, c_tcp, tp, ut, &seeds_at(tp, q5(&ql)), Some(tl)).map(|x| x.0)?;
                     let ax = kin::col(&robot.tcp(&with(q, 0.0)).r, 0);
-                    let lean = kin::dot(ax, rz(ap, tn)).clamp(-1.0, 1.0).acos().to_degrees();
+                    let lean = kin::dot(ax, ax_goal).clamp(-1.0, 1.0).acos().to_degrees();
+                    // 바라는 기울기를 IK 가 못 맞추면(5° 넘게) 버린다
+                    if lean > 5.0 {
+                        return None;
+                    }
                     let travel: f64 = (0..5).map(|j| (q[j] - ql[j]).abs()).sum();
                     Some((lean + 10.0 * travel, tn, q))
                 })
@@ -959,12 +988,10 @@ impl<'m> Sess<'m> {
                 // 둘 중 하나라도 없으면 이 놓는 자세는 버린다(물체를 낮게 끌거나 집게가 물체에 걸친 채 끝나지 않게)
                 let Some(qa) = up_to(tp, up, qp, tl, lift + 0.02, 0.02).map(|q| with(q, gc)) else { continue };
                 let axp = kin::col(&robot.tcp(&with(qp, 0.0)).r, 0);
-                let Some(qr) = [0.06, 0.04, 0.02]
-                    .iter()
-                    .find_map(|b| ik(kin::sub(tp, kin::scale(axp, *b)), up, qp, tl))
-                    .or_else(|| ik(kin::add(tp, [0.0, 0.0, 0.04]), up, qp, tl))
-                    .map(|q| with(q, grel))
-                else {
+                let back = || [0.06, 0.04, 0.02].iter().find_map(|b| ik(kin::sub(tp, kin::scale(axp, *b)), up, qp, tl));
+                let rise = || ik(kin::add(tp, [0.0, 0.0, 0.04]), up, qp, tl);
+                // 기울여 세워 놓았으면 벌린 턱을 물체를 따라 위로 빼는 것이 먼저(옆으로 물러서는 길은 팔이 크게 돈다)
+                let Some(qr) = (if place_tilt != 0.0 { rise().or_else(back) } else { back().or_else(rise) }).map(|q| with(q, grel)) else {
                     continue;
                 };
                 kept += 1;
@@ -1044,7 +1071,7 @@ impl<'m> Sess<'m> {
         if let Some(pi) = pour {
             goal_v["pour_into"] = json!(pi);
         }
-        for k in ["place_yaw_deg", "place_tol_mm", "pour_min"] {
+        for k in ["place_yaw_deg", "place_tilt_deg", "place_tol_mm", "pour_min"] {
             if let Some(v) = a.get(k) {
                 goal_v[k] = v.clone();
             }

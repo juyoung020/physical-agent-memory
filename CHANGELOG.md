@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `draft` and the goal take `place_tilt_deg` (90 stands a lying long object upright) and `place_z_mm` (a hole floor); an object ending at the asked tilt is no longer judged toppled ([docs/agent-cli.md](docs/agent-cli.md)).
 - The live log and the viewer say `desk not in view` while the wrist camera has no depth of the desk (the rest pose), when the map cannot change.
 - The viewer's text search finds RADIO-named objects by picture with SigLIP2-giant name and phrase vectors made ahead of time (English and Korean), without a text tower ([docs/identity.md](docs/identity.md#names-from-the-same-radio-pass)).
 - On Linux the programs find ONNX Runtime 1.31+ by themselves (model folders, `~/opt`, `/usr/lib`, ROS) or name the one that is too old, and `pam-arm models fetch --only onnxruntime` fetches it; the viewer text search falls back to its built-in encoder without it.

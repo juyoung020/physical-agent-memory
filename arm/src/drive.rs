@@ -880,6 +880,8 @@ struct Goal {
     lift: Option<f64>,
     place: Option<[f64; 2]>,
     place_yaw: Option<f64>,
+    /// 놓은 뒤 바라는 기울기(°, 처음 자세의 위 축에서): 0 = 그대로 눕힘 · 세움, 90 = 누운 긴 물체를 세움(`place_tilt_deg`)
+    place_tilt: f64,
     tol: f64,
     /// 에이전트가 정한 쥘 자리(`goal.grasp`): 고침 힌트 · 키프레임 표가 물체 가운데가 아니라 이 자리를 기준으로 잰다
     grasp: Option<Decl>,
@@ -922,7 +924,7 @@ const CMDS: &[(&str, &[&[&str]])] = &[
     ("traj", &[RUN_F]),
     ("solve", &[&["program", "goal", "free", "max_deg"]]),
     ("robust", &[&["program"]]),
-    ("draft", &[&["target", "place_mm", "lift_mm", "place_yaw_deg", "place_tol_mm", "grasp", "tilt_deg", "pour_into", "pour_min"]]),
+    ("draft", &[&["target", "place_mm", "lift_mm", "place_yaw_deg", "place_tilt_deg", "place_z_mm", "place_tol_mm", "grasp", "tilt_deg", "pour_into", "pour_min"]]),
     ("move", &[LIVE_F, &["q", "dq"]]),
     ("grip", &[LIVE_F, &["to"]]),
     ("wait", &[LIVE_F, &["s"]]),
@@ -1247,6 +1249,7 @@ fn goal_of(a: &Value) -> Goal {
         lift: num("lift_mm").map(|x| x / 1000.0),
         place: g.get("place_mm").and_then(|x| serde_json::from_value::<[f64; 2]>(x.clone()).ok()).map(|p| p.map(|x| x / 1000.0)),
         place_yaw: num("place_yaw_deg").map(f64::to_radians),
+        place_tilt: num("place_tilt_deg").unwrap_or(0.0),
         tol: num("place_tol_mm").unwrap_or(20.0) / 1000.0,
         grasp: g.get("grasp").and_then(|x| {
             let v3 = |k: &str| serde_json::from_value::<[f64; 3]>(x.get(k)?.clone()).ok();
@@ -1684,7 +1687,7 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
                     rest_seen = true;
                     let tilt = kin::dot(kin::col(&tr, 2), kin::col(&rest[ti].1, 2)).clamp(-1.0, 1.0).acos().to_degrees();
                     events.push((t - 9.0 * DT, si, json!({"ev": "target_at_rest", "pos_mm": mm3(tp), "tilt_deg": r1(tilt)})));
-                    if tilt > TOPPLE_DEG {
+                    if (tilt - goal.place_tilt).abs() > TOPPLE_DEG {
                         events.push((t, si, json!({"ev": "toppled", "tilt_deg": r1(tilt)})));
                     }
                 }
@@ -1790,9 +1793,12 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
         let tilt = kin::dot(kin::col(&tr, 2), kin::col(&rest[ti].1, 2)).clamp(-1.0, 1.0).acos().to_degrees();
         let yaw = l[1].atan2(l[0]);
         let gm = &info.geo[ti].ms;
-        let bc = rig.to_world(ti, [gm.c[0], gm.c[1], gm.lo[2]]);
+        // 놓은 자리 기준: 눕힌 · 세운 그대로면 몸통 가운데 밑면, 기울여 놓는 목표(place_tilt_deg)면 몸통 가운데(밑면이 옆으로 감)
+        let tilted_goal = goal.place_tilt.abs() > TOPPLE_DEG;
+        let bc = rig.to_world(ti, [gm.c[0], gm.c[1], if tilted_goal { 0.5 * (gm.lo[2] + gm.hi[2]) } else { gm.lo[2] }]);
+        let orient_ok = (tilt - goal.place_tilt).abs() <= TOPPLE_DEG;
         let mut j = json!({"id": ti, "name": info.names[ti], "start_mm": mm3(start_pose[ti].0), "max_lift_mm": r1(max_lift * 1000.0), "max_lift_t": r2(max_lift_t),
-            "final_mm": mm3(tp), "body_center_final_mm": mm3(bc), "final_yaw_deg": r1(yaw.to_degrees()), "tilt_deg": r1(tilt), "upright": tilt <= TOPPLE_DEG, "held_at_end": held,
+            "final_mm": mm3(tp), "body_center_final_mm": mm3(bc), "final_yaw_deg": r1(yaw.to_degrees()), "tilt_deg": r1(tilt), "upright": tilt <= TOPPLE_DEG, "orientation_ok": orient_ok, "held_at_end": held,
             "grasped_at": ever_held.map(r2), "released_at": released.map(r2)});
         if ever_held.is_none() && !unstable && !early {
             fails.push(Fail { t: t_end, seg: last_seg, why: "never grasped the target".into(), fix: None });
@@ -1804,9 +1810,14 @@ fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, M3)], p: &P
             }
         }
         // 쓰러짐을 놓은 자리보다 먼저 적는다(쓰러진 물체의 자리 오차는 옮겨서 고칠 것이 아니다)
-        let toppled = ever_held.is_some() && !held && tilt > TOPPLE_DEG && !early;
+        let toppled = ever_held.is_some() && !held && !orient_ok && !early;
         if toppled {
-            fails.push(Fail { t: released.unwrap_or(t_end), seg: last_seg, why: format!("target toppled (tilt {tilt:.0}°): set it down lower and slower, upright (place pose = grasp pose turned about the vertical)"), fix: None });
+            let why = if tilted_goal {
+                format!("target toppled (tilt {tilt:.0}°, goal {:.0}°): turn it by the goal tilt about the closing axis before setting it down, then lower it straight", goal.place_tilt)
+            } else {
+                format!("target toppled (tilt {tilt:.0}°): set it down lower and slower, upright (place pose = grasp pose turned about the vertical)")
+            };
+            fails.push(Fail { t: released.unwrap_or(t_end), seg: last_seg, why, fix: None });
         }
         if let Some(pl) = goal.place {
             // 놓은 자리 = 몸통 가운데 밑면(손잡이 · 튀어나온 곳이 끌어당긴 경계 상자 가운데가 아니라)
@@ -2676,7 +2687,7 @@ impl<'m> Sess<'m> {
     /// 목표 읽기 + goal.grasp = "g<k>"(마지막 grasps 의 후보)
     fn goal_full(&self, a: &Value) -> Result<Goal, String> {
         if let Some(g) = a.get("goal").filter(|g| !g.is_null()) {
-            known(g, "goal", &["target", "lift_mm", "place_mm", "place_yaw_deg", "place_tol_mm", "grasp", "pour_into", "pour_min"])?;
+            known(g, "goal", &["target", "lift_mm", "place_mm", "place_yaw_deg", "place_tilt_deg", "place_tol_mm", "grasp", "pour_into", "pour_min"])?;
         }
         let mut goal = goal_of(a);
         if let Some(t) = a.get("goal").and_then(|g| g.get("target")).filter(|t| !t.is_null()) {
