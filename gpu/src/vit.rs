@@ -13,6 +13,7 @@ struct Raw {
 
 unsafe extern "C" {
     fn pam_radio_create2(w: i32, h: i32, nw: i32, nh: i32) -> *mut Raw;
+    fn pam_radio_share(p: *mut Raw, w: i32, h: i32, nw: i32, nh: i32) -> *mut Raw;
     fn pam_radio_weight(m: *mut Raw, name: *const c_char, nd: i32, dims: *const i64, data: *const f32);
     fn pam_radio_ready(m: *mut Raw) -> i32;
     fn pam_radio_error(m: *mut Raw) -> *const c_char;
@@ -180,6 +181,16 @@ impl Vit {
         }
         me.dim = unsafe { pam_radio_dim(me.raw) } as usize;
         Ok(me)
+    }
+
+    /// 이 모델의 가중치를 나눠 쓰고 처리 크기만 다른 인스턴스(사진 w × h → nw × nh). 고른 선생(`#`)의 패치 머리만 돌린다.
+    /// 다른 스레드에서 원래 모델과 동시에 돌려도 된다(가중치는 읽기만). self 보다 먼저 없애야 한다
+    pub fn share(&self, w: usize, h: usize, nw: usize, nh: usize) -> Result<Vit, String> {
+        let raw = unsafe { pam_radio_share(self.raw, w as i32, h as i32, nw as i32, nh as i32) };
+        if raw.is_null() {
+            return Err("RADIO 나눠 쓰기 실패".into());
+        }
+        Ok(Vit { raw, api: self.api, dim: self.dim, w, h, pw: nw / PATCH, ph: nh / PATCH })
     }
 
     fn error(&self) -> String {

@@ -33,6 +33,8 @@ const PIECE_MAX: usize = 256;
 const CARVE_M: f64 = 0.015;
 const CARVE_Z: f64 = 0.03;
 const CARVE_HIT: f64 = 0.015;
+/// 센서 깊이로 쌓는 고운 지도(책상 앞 손목 카메라): 0.3 m 에서 5.5 mm(D435 잡음 약 0.5 mm). 위 문턱은 높이 2 cm 남짓한 물건(테이프)이 떠난 자리의 점을 못 지움
+pub const CARVE_FINE: [f64; 3] = [0.004, 0.005, 0.004];
 const CARVE_N: u8 = 3;
 const CARVE_EVERY: usize = 3;
 const CARVE_NEAR: f64 = 0.1;
@@ -350,6 +352,8 @@ pub struct ChunkMap {
     pub n_add: usize,
     pub t_add: f64,
     /// 빈 곳으로 보여 지운 점 수 · 걸린 시간(초)
+    /// 빈 곳으로 보인 점의 문턱(CARVE_M · CARVE_Z · CARVE_HIT)
+    pub carve_at: [f64; 3],
     pub n_carved: usize,
     pub t_carve: f64,
     /// 앞 청크로 합쳐 없앤 청크(id, 조각 수): 다음 기록 때 그 조각 파일을 지움
@@ -360,7 +364,7 @@ pub struct ChunkMap {
 
 impl ChunkMap {
     pub fn new(vox: f64, min_obs: u8) -> ChunkMap {
-        ChunkMap { vox, min_obs, run: new_run(), chunks: vec![], next_id: 0, added: HashSet::new(), last_kf: None, occ: HashMap::new(), n_repose: 0, t_repose: 0.0, tsdf_peak: 0, n_add: 0, t_add: 0.0, n_carved: 0, t_carve: 0.0, dropped: vec![], below: f64::NEG_INFINITY }
+        ChunkMap { vox, min_obs, run: new_run(), chunks: vec![], next_id: 0, added: HashSet::new(), last_kf: None, occ: HashMap::new(), n_repose: 0, t_repose: 0.0, tsdf_peak: 0, n_add: 0, t_add: 0.0, n_carved: 0, carve_at: [CARVE_M, CARVE_Z, CARVE_HIT], t_carve: 0.0, dropped: vec![], below: f64::NEG_INFINITY }
     }
 
     /// 지난 실행 기억의 청크 하나(기준 자세 r · p, 그 좌표의 점 mm · 색)를 닫은 청크로 들인다(재시작 뒤 지도 이어받기)
@@ -425,6 +429,7 @@ impl ChunkMap {
     fn carve(&mut self, r: &M3, pwc: &V3, f: &Frame) -> usize {
         let c0 = std::time::Instant::now();
         let [fx, fy, cx, cy] = f.k;
+        let [cm, cz, hit] = self.carve_at;
         let rt = transpose(r);
         let (step, gw, gh) = (f.step as f64, f.gw as i64, f.gh as i64);
         let fd = if f.free.is_empty() { f.d } else { f.free };
@@ -478,10 +483,10 @@ impl ChunkMap {
                 if dm <= 0.0 {
                     continue;
                 }
-                if z < dm - (CARVE_M + CARVE_Z * dm) {
+                if z < dm - (cm + cz * dm) {
                     *k = k.saturating_add(1);
                     gone += (*k == CARVE_N) as usize;
-                } else if (z - dm).abs() < CARVE_HIT {
+                } else if (z - dm).abs() < hit {
                     *k = 0;
                 }
             }
@@ -954,6 +959,24 @@ mod tests {
         assert!(m.n_carved > 100, "{}", m.n_carved);
         assert!(w.iter().all(|p| p[2] > 1.4), "{:?}", w.iter().find(|p| p[2] <= 1.4));
         assert!(w.len() > 1000, "{}", w.len());
+    }
+
+    #[test]
+    fn low_thing_taken_from_the_desk_leaves_no_points_with_sensor_depth() {
+        // 0.28 m 앞 책상에 높이 2 cm 물건이 있다가 떠남: 센서 문턱이면 그 점이 지워지고 책상은 남음
+        let mut m = ChunkMap::new(0.002, 1);
+        m.carve_at = CARVE_FINE;
+        let thing = grid(|u, v| if (60..100).contains(&u) && (40..80).contains(&v) { 0.26 } else { 0.28 });
+        let desk = grid(|_, _| 0.28);
+        for _ in 0..CHUNK_KF {
+            m.add(None, &I, &[0.0; 3], &frame(&thing));
+        }
+        for _ in 0..CARVE_N as usize * CARVE_EVERY + 1 {
+            m.add(None, &I, &[0.0; 3], &frame(&desk));
+        }
+        let w = world(&m, 0);
+        assert!(m.n_carved > 100 && w.len() > 1000, "{} {}", m.n_carved, w.len());
+        assert!(w.iter().all(|p| p[2] > 0.274), "{:?}", w.iter().find(|p| p[2] <= 0.274));
     }
 
     #[test]

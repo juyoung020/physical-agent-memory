@@ -3,7 +3,7 @@
 //!
 //! 덩어리(리틀 엔디언): u32 길이(뒤 바이트 수, 0 = 살아 있음 신호), 그 뒤
 //! f64 t(찍은 시각) · f64 wall(받은 때, 유닉스 ms) · f32 enc_ms(짜는 데 든 ms) · u32 seq · u16 w · u16 h · f32 per_m(깊이 값/m) ·
-//! f32 fx fy cx cy(이 크기 기준) · f32 R[9](OpenCV 카메라 → 세계, 행 우선) · f32 p[3] · u32 JPEG 길이 · u32 깊이 길이 · JPEG · 깊이.
+//! f32 fx fy cx cy(이 크기 기준) · f32 R[9](OpenCV 카메라 → 세계, 행 우선) · f32 p[3] · u32 JPEG 길이 · u32 깊이 길이 · JPEG · 깊이 · 움직인 물체들([`set_objs`], 끝까지).
 //! 깊이: w×h u16 을 행마다 왼쪽 값과의 차(첫 칸은 윗줄 첫 칸과)로 바꿔 지그재그, 낮은 바이트 면 · 높은 바이트 면 순서로 raw deflate(빠름).
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -16,6 +16,15 @@ pub const HEAD: usize = 104;
 static LATEST: Mutex<Option<(u64, Arc<Vec<u8>>)>> = Mutex::new(None);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static WATCH: AtomicUsize = AtomicUsize::new(0);
+/// 물체 따라가기 결과(물체마다 20 바이트: u32 id · u32 상태 1 움직임 · 2 없어짐 · f32 자리 3)
+static OBJS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+pub fn set_objs(b: &[u8]) {
+    let mut g = OBJS.lock().unwrap();
+    g.clear();
+    g.extend_from_slice(b);
+}
+
 static WAKER: OnceLock<Arc<common::rt::Waker>> = OnceLock::new();
 
 /// 장면 하나(파이프라인이 받은 그대로 + 뷰어 세계 기준 카메라 위치)
@@ -75,8 +84,9 @@ fn pack(c: &Cam, t0: Instant, seq: u64) -> Vec<u8> {
     let f = c.f.max(1);
     let (w2, h2) = (c.w / f, c.h / f);
     let dz = if c.depth.len() >= c.w * c.h { depth_z(c.depth, c.w, w2, h2, f) } else { Vec::new() };
-    let mut b = Vec::with_capacity(4 + HEAD + c.jpg.len() + dz.len());
-    b.extend_from_slice(&((HEAD + c.jpg.len() + dz.len()) as u32).to_le_bytes());
+    let objs = OBJS.lock().unwrap();
+    let mut b = Vec::with_capacity(4 + HEAD + c.jpg.len() + dz.len() + objs.len());
+    b.extend_from_slice(&((HEAD + c.jpg.len() + dz.len() + objs.len()) as u32).to_le_bytes());
     b.extend_from_slice(&c.t.to_le_bytes());
     b.extend_from_slice(&c.wall.to_le_bytes());
     let enc_at = b.len();
@@ -103,6 +113,7 @@ fn pack(c: &Cam, t0: Instant, seq: u64) -> Vec<u8> {
     debug_assert_eq!(b.len(), 4 + HEAD);
     b.extend_from_slice(c.jpg);
     b.extend_from_slice(&dz);
+    b.extend_from_slice(&objs);
     let ms = t0.elapsed().as_secs_f32() * 1e3;
     b[enc_at..enc_at + 4].copy_from_slice(&ms.to_le_bytes());
     b

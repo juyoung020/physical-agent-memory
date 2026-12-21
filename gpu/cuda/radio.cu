@@ -13,6 +13,7 @@
 // 사진은 크기 그대로(640 × 480 → 패치 40 × 30) 또는 처리 크기를 따로 주면 그 크기로 바꿈(SAM3 공식 처리기의 torchvision v2.Resize(u8,
 // antialias)와 비트까지 같게: 가로 → 세로 두 번, 무게는 14 비트 정수, 사이 결과도 u8 로 반올림; 1152 × 1152 → 72 × 72). 활성값 fp16, 잔차 · LN 통계 · softmax 는 fp32.
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <algorithm>
 #include <map>
@@ -244,6 +245,7 @@ struct PamRadio {
     float* h_ps = nullptr;
     int* h_pi = nullptr;
     const char* err = "";
+    HostT pe;  // 위치 격자(원본, 호스트): 다른 처리 크기의 인스턴스(share)가 다시 맞춤
 
     template <class U>
     U* dev(size_t n) {
@@ -271,6 +273,26 @@ struct PamRadio {
     }
     float* f(const std::string& k) { return upf(get(k).v); }
 
+    // 위치: [1][G·G][C] 격자 → max(행, 열) 정사각 양선형 → 왼쪽 위 ph × pw
+    void position() {
+        const int G = int(std::lround(std::sqrt(double(pe.dims[1])))), S = pw > ph ? pw : ph;
+        std::vector<int> a0, a1;
+        std::vector<float> at;
+        lin_tab(G, S, a0, a1, at);
+        std::vector<float> o(size_t(np) * C);
+        for (int y = 0; y < ph; ++y)
+            for (int xx = 0; xx < pw; ++xx) {
+                float* d = &o[(size_t(y) * pw + xx) * C];
+                const float ty = at[y], tx = at[xx];
+                const float* p00 = &pe.v[(size_t(a0[y]) * G + a0[xx]) * C];
+                const float* p01 = &pe.v[(size_t(a0[y]) * G + a1[xx]) * C];
+                const float* p10 = &pe.v[(size_t(a1[y]) * G + a0[xx]) * C];
+                const float* p11 = &pe.v[(size_t(a1[y]) * G + a1[xx]) * C];
+                for (int c = 0; c < C; ++c) d[c] = (p00[c] * (1 - tx) + p01[c] * tx) * (1 - ty) + (p10[c] * (1 - tx) + p11[c] * tx) * ty;
+            }
+        pos = upf(o);
+    }
+
     void load() {
         const std::string M = "radio_model.model.";
         const HostT& ew = get(M + "patch_generator.embedder.weight");
@@ -281,26 +303,8 @@ struct PamRadio {
         if (get(M + "patch_generator.cls_token.token").dims[0] != PRE) throw std::string("cls · 레지스터 토큰 수가 10 이 아님");
         mean = f("radio_model.input_conditioner.norm_mean");
         stdv = f("radio_model.input_conditioner.norm_std");
-        {
-            // 위치: [1][G·G][C] 격자 → max(행, 열) 정사각 양선형 → 왼쪽 위 ph × pw
-            const HostT& pe = get(M + "patch_generator.pos_embed");
-            const int G = int(std::lround(std::sqrt(double(pe.dims[1])))), S = pw > ph ? pw : ph;
-            std::vector<int> a0, a1;
-            std::vector<float> at;
-            lin_tab(G, S, a0, a1, at);
-            std::vector<float> o(size_t(np) * C);
-            for (int y = 0; y < ph; ++y)
-                for (int xx = 0; xx < pw; ++xx) {
-                    float* d = &o[(size_t(y) * pw + xx) * C];
-                    const float ty = at[y], tx = at[xx];
-                    const float* p00 = &pe.v[(size_t(a0[y]) * G + a0[xx]) * C];
-                    const float* p01 = &pe.v[(size_t(a0[y]) * G + a1[xx]) * C];
-                    const float* p10 = &pe.v[(size_t(a1[y]) * G + a0[xx]) * C];
-                    const float* p11 = &pe.v[(size_t(a1[y]) * G + a1[xx]) * C];
-                    for (int c = 0; c < C; ++c) d[c] = (p00[c] * (1 - tx) + p01[c] * tx) * (1 - ty) + (p10[c] * (1 - tx) + p11[c] * tx) * ty;
-                }
-            pos = upf(o);
-        }
+        pe = get(M + "patch_generator.pos_embed");
+        position();
         for (int i = 0; i < DEPTH; ++i) {
             const std::string b = M + "blocks." + std::to_string(i) + ".";
             Blk& k = blk[i];
@@ -510,6 +514,8 @@ PamRadio* pam_radio_create2(int w, int h, int nw, int nh) {
     return m;
 }
 
+void pam_radio_destroy(PamRadio* m);
+
 PamRadio* pam_radio_create(int w, int h) { return pam_radio_create2(w, h, w, h); }
 
 void pam_radio_weight(PamRadio* m, const char* name, int nd, const int64_t* dims, const float* data) {
@@ -549,6 +555,36 @@ int pam_radio_ready(PamRadio* m) {
         return fail(m, e);
     }
     return 0;
+}
+
+// 가중치를 나눠 쓰는 다른 처리 크기의 인스턴스(버퍼 · 스트림 · 기준 칸은 따로): 고른 선생의 패치 머리만 돌린다. p 보다 먼저 없애야 한다
+PamRadio* pam_radio_share(PamRadio* p, int w, int h, int nw, int nh) {
+    PamRadio* m = pam_radio_create2(w, h, nw, nh);
+    if (!m) return nullptr;
+    try {
+        m->emb_w = p->emb_w, m->cls = p->cls, m->mean = p->mean, m->stdv = p->stdv, m->ones = p->ones;
+        for (int i = 0; i < DEPTH; ++i) m->blk[i] = p->blk[i];
+        m->pe = p->pe;
+        m->position();
+        m->amaxH = p->amaxH, m->amaxM = p->amaxM, m->dim = p->dim;
+        if (p->sel >= 0) {
+            Ada a = p->ada[p->sel];
+            a.fo = a.so = a.h_fo = a.h_so = nullptr;
+            a.head = Mlp2();
+            m->ada.push_back(std::move(a));
+            m->sel = 0;
+        }
+        m->buffers();
+        cudaMemsetAsync(m->rgb, 0, size_t(m->w) * m->h * 3, m->st);
+        m->forward();
+        if (cudaStreamSynchronize(m->st) != cudaSuccess) throw std::string(cudaGetErrorString(cudaGetLastError()));
+    } catch (const std::string& e) {
+        fail(m, e);
+        fprintf(stderr, "RADIO 나눠 쓰기: %s\n", e.c_str());
+        pam_radio_destroy(m);
+        return nullptr;
+    }
+    return m;
 }
 
 const char* pam_radio_error(PamRadio* m) { return m->err; }

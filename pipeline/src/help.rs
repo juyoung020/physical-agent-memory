@@ -52,6 +52,7 @@ MODELS (found in $ONDEVICE_MODELS or the repository's models/; `pam-arm models` 
   --embed-jobs K         photo vector jobs in flight
   --vocab <file>         name vectors (default vocab/siglip2-g/indoor.voc)
   --structural <file>    wall / floor / ceiling vectors (default vocab/siglip2-g/structural.voc)
+  --follow <w>x<h>       follow the objects on every camera frame between masks: the segmenter's RADIO at this small size (e.g. 320x240; off by default)
   --vit <safetensors|off>  identity backbone (default models/radio/C-RADIOv4-SO400M/model.safetensors)
   --complete <safetensors|off>  shape completion (default models/complete/adapointr_pcn.safetensors)
   --complete-yaws N      completion yaw hypotheses (default 4, 1-8)

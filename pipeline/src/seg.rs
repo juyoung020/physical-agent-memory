@@ -685,6 +685,8 @@ impl Engine for RadioSam3 {
         if self.vit.as_ref().is_none_or(|v| (v.w, v.h) != wh) {
             let v = gpu::vit::Vit::open_at(&self.radio, w, h, RADIO_SAM3_IN, RADIO_SAM3_IN).unwrap_or_else(|e| panic!("{e}"));
             common::info!("seg: RADIO → SAM 3, 사진 {w}x{h} → {RADIO_SAM3_IN}², 패치 {} × {}, 점 격자 {}²", v.pw, v.ph, self.amg.points_per_side);
+            crate::follow::stop();
+            crate::follow::start(&v);
             self.vit = Some(v);
         }
         let vit = self.vit.as_mut().unwrap();
@@ -710,6 +712,7 @@ impl Engine for RadioSam3 {
 #[cfg(all(feature = "onnx", target_arch = "x86_64"))]
 impl Drop for RadioSam3 {
     fn drop(&mut self) {
+        crate::follow::stop(); // 이 RADIO 의 가중치를 나눠 씀
         if self.n > 0 {
             let n = self.n as f64;
             common::info!("RADIO → SAM 3: 장면 {} 개, 장면당 RADIO {:.0} ms · SAM 3 점 격자 {:.0} ms, SAM 3 GPU {:.0} MB", self.n, self.ms_radio / n, self.ms_sam3 / n,

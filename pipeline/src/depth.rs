@@ -75,6 +75,14 @@ impl Depth {
     }
 
     /// 원래 값 칸(u16)
+    /// 센서 값과 1 m 당 값(깊이 모델이면 None)
+    pub fn raw_mm(&self) -> Option<(&[u16], f32)> {
+        match self {
+            Depth::Raw { d, per_m } => Some((d, *per_m)),
+            Depth::M(_) => None,
+        }
+    }
+
     pub fn raw(&self) -> Option<&[u16]> {
         match self {
             Depth::Raw { d, .. } => Some(d),
