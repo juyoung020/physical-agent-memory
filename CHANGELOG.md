@@ -360,6 +360,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- The viewer no longer draws dark stripes across a desk seen at a slant: the depth shading (EDL) ignores depth steps under 0.08 (was 0.025), real edges stay dark.
 - `pam-arm movebench` stops with the object and the reason when its gripper never held the object, instead of scoring a move that did not happen.
 - `pam-arm live`, `movebench` and `scan` take the next free viewer port when the default one is taken by another program, and say which; a port given with `--port` (`--ports`) still stops the run when it is taken.
 - `pam-arm scan` marks its model-depth stream as model depth, so sim runs measure the model-depth rules.
