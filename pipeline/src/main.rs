@@ -11,6 +11,8 @@ mod depth;
 mod desk;
 mod dyngraph;
 mod embed;
+#[cfg(target_arch = "x86_64")]
+mod follow;
 mod geom;
 mod graph;
 mod help;
@@ -103,6 +105,10 @@ fn args(v: &common::cli::Argv) -> Args {
     // 점수 문턱 기본: FastSAM 0.55(TrackGraph 설정), ObjectSAM 0.35
     let conf = if seg.ends_with(".safetensors") { 0.55 } else { 0.35 };
     let radio_seg = models::radio_names(&seg);
+    #[cfg(target_arch = "x86_64")]
+    if let Some(f) = get("--follow") {
+        follow::set_size(&f).unwrap_or_else(|e| panic!("{e}"));
+    }
     let radio = get("--embed").map_or(radio_seg, |e| e == "radio");
     Args {
         tum: get("--tum").unwrap_or_default().into(),
@@ -1277,6 +1283,10 @@ impl Driver {
             // 실시간 층(/lstream 을 보는 페이지가 있을 때): 같은 JPEG + 줄인 깊이 + 위치를 장면마다 바로(분할 · 지도를 기다리지 않음)
             let card = sgview::memfs::enabled() && self.cam_t.elapsed().as_secs_f64() >= CAM_EVERY;
             let live = cam.filter(|_| sgview::livecam::watching());
+            #[cfg(target_arch = "x86_64")]
+            if let Some((r, p)) = cam.filter(|_| follow::on() && !sf.lost() && sf.depth.len() == sf.w * sf.h && sf.rgb.len() >= sf.w * sf.h * 3) {
+                follow::live(follow::Shot { t: sf.t, rgb: sf.rgb.to_vec(), depth: sf.depth.to_vec(), per_m: sf.depth_per_m, w: sf.w, h: sf.h, k: sf.k, r, p });
+            }
             if (card || live.is_some()) && sf.rgb.len() >= sf.w * sf.h * 3 {
                 let t0 = Instant::now();
                 let f = (sf.w / LIVE_W).max(1);
@@ -1933,8 +1943,24 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             let idn = ident.get_or_insert_with(|| ident::Ident::new(a.vit.as_deref(), w, h));
             // 정체 스레드가 특징을 낸 장면은 지도에 안 넣는 장면도 넘김(기준 칸 번호를 같은 규칙으로 이어 가게)
             let looks = if map_ok || look.is_some() { idn.frame(look, &rgb, w, h, &own, dets.as_deref().filter(|_| map_ok)) } else { vec![] };
+            // 따라가기: 이 장면 때 물체가 있던 자리로 먼저 옮긴 뒤 검출을 넣는다(새 자리의 검출이 같은 id 로 들어감)
+            #[cfg(target_arch = "x86_64")]
+            if had_dets && map_ok && grasp.is_none() {
+                for &(id, now) in follow::at(t).iter().flat_map(|v| v.iter()) {
+                    let to = match now { follow::Now::At(p) => Some(p), follow::Now::Gone => None };
+                    // 떠난 자리의 점도 점 지도에서 떼어 냄
+                    if let Some(o) = mem.objs.iter().find(|o| o.id == id && !o.off_desk() && to.is_none_or(|p| norm(&sub(&p, &o.pos)) >= 0.01)) {
+                        cut_box(pw.as_mut(), o, floor_z);
+                    }
+                    mem.follow(id, to, t);
+                }
+            }
             let (c3, c4, cover, ids) = map_frame(a, seq.k, t, &r, &pwc, floor_z, &depth, &rgb, &own, w, h, &dets, &looks, map_ok, &mut grid, &mut mem, &mut traj, &mut map_traj);
             idn.bind(&looks, &ids, t);
+            #[cfg(target_arch = "x86_64")]
+            if let (true, Some(ds), Some((d, per_m))) = (map_ok && follow::on(), dets.as_deref(), depth.raw_mm()) {
+                follow::key(follow::Shot { t, rgb: rgb.to_vec(), depth: d.to_vec(), per_m, w, h, k: seq.k, r, p: pwc }, ds, &ids, mem.objs.iter().filter(|o| !o.off_desk() && o.carry.is_none() && o.n_obs >= SHOW_OBS).map(|o| (o.id, o.pos)));
+            }
             let person = hold_intruders(&mut intr_last, t, had_dets, cover);
             clock.part[P::Vo as usize] += (c2 - c_vo).as_secs_f64();
             clock.part[P::Map as usize] += (c3 - c2).as_secs_f64();
@@ -2418,6 +2444,9 @@ fn grab(mem: &mut Memory, c: &V3) -> Option<(u32, Vec<u32>)> {
 
 /// 물체 o 의 점을 점 지도에서 뗀다: 상자(축마다 5–95 % 점)를 그 밖 칸 끝(상자에서 HOLD_REACH 안)까지 넓히고 둘레 HOLD_MARGIN,
 /// 책상 면 위 HOLD_FLOOR_KEEP 부터(가장자리 5 % 점인 컵 테두리 · 손잡이 끝도 옛 자리에 남지 않게)
+/// 이보다 고운 점 지도(m)는 가까이서 보는 책상: 센서 깊이면 빈 곳 문턱을 좁게(chunks::CARVE_FINE)
+const FINE_VOX: f64 = 0.005;
+
 fn cut_box(pw: Option<&mut PtsWorker>, o: &maps::Obj, floor_z: f64) {
     let (b0, b1): (V3, V3) = (std::array::from_fn(|i| o.pos[i] - o.extent[i] / 2.0), std::array::from_fn(|i| o.pos[i] + o.extent[i] / 2.0));
     let (mut lo, mut hi) = (b0, b1);
@@ -3138,6 +3167,9 @@ impl PtsWorker {
             let c0 = Instant::now();
             if let Some(z) = &keep {
                 z.fill(&rgb, &depth); // 보관 장면 압축(루프 대신)
+            }
+            if depth.raw().is_some() && s.a.scene_vox <= FINE_VOX {
+                s.chunks.carve_at = chunks::CARVE_FINE;
             }
             let g = pts_grid(&s.a, s.k, &depth, &rgb, w, h, part);
             give_back(rgb, depth);

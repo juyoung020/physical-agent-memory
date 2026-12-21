@@ -55,6 +55,12 @@ On the four real recordings with RADIO → SAM 3 masks (stability 0.9, no mask c
 
 The shared pass switches ids slightly more often (1.58 vs 1.31 a minute per object) and saves a second RADIO (about 270 ms a frame on the busy GPU) and 1.2 GB of GPU memory; it is the default because one RADIO pass is what the live pipeline can afford.
 
+## Following objects between masks (`--follow <w>x<h>`)
+
+A keyframe takes seconds on a slow GPU, so `pipeline/src/follow.rs` runs the same label propagation on every camera frame it can keep up with. `gpu::vit::Vit::share` makes a second instance of the segmenter's RADIO on the same weights at a small size (buffers and stream of its own, only the `dino_v3_7b` patch head); its features equal those of a separately opened model. After each keyframe the patches its masks cover get their object ids; every later frame takes labels from that keyframe, the mean patch shift gives the object's shift in the photo, and depth gives its place. While the camera rests, an object whose own pixels did not change stays put. An object is gone when its patches are lost, its place changed, and nothing stands in front of it, two frames in a row. The result goes to the viewer with the live stream and into the memory before the next keyframe's masks.
+
+RTX 3060, live desk, GPU shared with the segmenter and another job: 320x240 runs 5-8 times a second (108-154 ms a frame).
+
 ## Names from the same RADIO pass
 
 `--embed radio` (the default when the segmenter is RADIO → SAM 3 and `models/siglip2-g/` holds the files below) names objects from the segmenter's RADIO run as well, so one RADIO pass a keyframe gives masks, identity and names; the SigLIP2-base photo encoder (`--embed <vision_model.onnx>`) does not run.

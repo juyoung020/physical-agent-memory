@@ -564,7 +564,7 @@ impl Drop for Ident {
 
 /// 마스크가 패치 격자 pw × ph 의 칸마다 덮은 몫(패치 번호 차례). 집게가 많이 덮은 마스크는 기억 쪽이 뺀다(JAW_MAX)
 #[cfg(target_arch = "x86_64")]
-fn patch_cover(det: &Det, w: usize, h: usize, pw: usize, ph: usize) -> Vec<(usize, f32)> {
+pub fn patch_cover(det: &Det, w: usize, h: usize, pw: usize, ph: usize) -> Vec<(usize, f32)> {
     let [x1, y1, x2, _] = det.box_.map(|v| v.max(0) as usize);
     let bw = x2.saturating_sub(x1).max(1);
     // 상자가 걸친 패치 칸만 센다(행 우선 조각 격자)
@@ -590,6 +590,10 @@ pub fn unit(mut v: Vec<f32>) -> Vec<f32> {
     let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
     v.iter_mut().for_each(|x| *x /= n);
     v
+}
+
+pub fn dot3(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
