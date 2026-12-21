@@ -362,6 +362,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Fixed
 - `pam-arm movebench` stops with the object and the reason when its gripper never held the object, instead of scoring a move that did not happen.
 - `pam-arm live`, `movebench` and `scan` take the next free viewer port when the default one is taken by another program, and say which; a port given with `--port` (`--ports`) still stops the run when it is taken.
+- When a person swaps two similar objects, each keeps its own id; an object that was already on the desk is no longer taken for one the hand carried away.
 - `pam-arm scan` marks its model-depth stream as model depth, so sim runs measure the model-depth rules.
 - Two separate objects a few centimetres apart no longer merge into one.
 - Two similar objects seen side by side (two cables) no longer swap ids when one is seen through or missed, and the arm passing in front of an object no longer counts as its place being empty.

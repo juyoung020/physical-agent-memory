@@ -517,6 +517,8 @@ pub const FIND_COS: f32 = 0.45;
 /// 옮겨짐 잇기: 새 물체 생김새와 옛 물체 기록의 가장 높은 코사인(본 방향이 비슷하면 조금 더 쳐 줌) · SigLIP2 확인 코사인
 pub const MOVE_COS: f32 = 0.7;
 pub const MOVE_SIG_COS: f32 = 0.6;
+/// 들고 간 물체의 새 자리 물체: 덮이기 시작한 때보다 이만큼(초) 먼저 처음 보인 것까지(손이 들어오는 장면 사이 여유)
+const COVER_LEAD: f64 = 0.5;
 /// 옮김 잇기에서 일부만 보인 조각(어느 축이 옛 물체의 1/3 아래)이 받는 생김새 문턱: 손이 들고 간 물체가 집게 뒤로 가려진 채 놓인 것,
 /// 방 크기에서 새 자리를 한쪽만 본 것(Office 쓰레기통 24 × 24 → 17 × 6 cm 가 DINOv3 0.875 · SigLIP2 0.986)
 pub const MOVE_PIECE_COS: f32 = 0.8;
@@ -562,6 +564,8 @@ pub struct Obj {
     pub absent_run: u32,
     /// 화면 안 칸 절반 이상이 침입체(손 · 팔 · 쥔 것) 화소에 덮인 마지막 장면 시각: 그 뒤 곧 비면 누가 들고 간 것(carried)
     pub covered_t: f64,
+    /// 이번 덮임이 처음 시작된 시각(COVER_S 넘게 덮이지 않다가 덮인 장면): 들고 간 물체의 새 자리 물체는 이 뒤에 처음 보였어야
+    pub cover_from: f64,
     /// carried · gone 이 된 장면 시각
     pub off_t: f64,
     /// 화면 안에서 판정한 장면 수(쌓임, 검출돼도 안 지움): 칸 대부분이 빈 곳으로 보임 · 닿음
@@ -994,7 +998,7 @@ impl Memory {
                 let g = gcell(&c);
                 self.objs.push(Obj {
                     id, name: name.into(), votes: FastMap::default(), score: 0.0, n_obs: 0, first_pos: c, pos: c,
-                    extent: ext, last_seen: stamp, first_t: stamp, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_by: "", carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
+                    extent: ext, last_seen: stamp, first_t: stamp, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_by: "", carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
                     crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![], nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
                     mdirty: true, solid: Default::default(), emb: None, gallery: vec![], gcell: g, look_seg: 0, seen_c: c, seen_t: stamp,
                     views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), mesh_put: None, restored: None,
@@ -1214,7 +1218,7 @@ impl Memory {
         votes.insert(name.to_string(), score.max(0.01));
         let state = if state == "seen" { "seen" } else { "gone" };
         self.objs.push(Obj {
-            id, name: name.into(), votes, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
+            id, name: name.into(), votes, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
             crop: None, crop_area: 0, crop_name: name.into(), crop_ver: 0, dirty: true, stamp: 1, n_pts: pts.len(), crop_saved: 0, cells_saved: pts.len(), saved_t: 0.0, last_seg: RESTORED_SEGS[APART_N - 1], segs: RESTORED_SEGS.to_vec(), nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
             mdirty: false, solid: Default::default(), emb, gallery, gcell: g, look_seg: RESTORED_SEGS[APART_N - 1], seen_c: pos, seen_t: 0.0,
             views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), mesh_put: None, restored: Some(std::sync::Arc::new(saved)),
@@ -1982,6 +1986,9 @@ impl Memory {
                 }
             }
             if nv >= ABSENT_PTS && nc * 2 >= nv {
+                if t - o.covered_t > COVER_S {
+                    o.cover_from = t;
+                }
                 o.covered_t = t;
             }
             if touched {
@@ -2113,9 +2120,15 @@ impl Memory {
             return None;
         }
         // 새 물체는 옛 물체를 마지막으로 본 뒤에 처음 보였어야. 손이 들고 간 물체(carried: 덮인 뒤 빈 자리)는 옛 물체보다 나중에 처음 보였으면 된다:
-        // 손이 옮기는 동안 옛 물체가 손 안 검출을 받아 새 자리 조각보다 늦게까지 보인다(모델 깊이). 옛 자리에 그대로 있는 쌍둥이는 carried 가 되지 않는다
+        // 손이 옮기는 동안 옛 물체가 손 안 검출을 받아 새 자리 조각보다 늦게까지 보인다(모델 깊이). 옛 자리에 그대로 있는 쌍둥이는 carried 가 되지 않는다.
+        // 들고 간 물체의 새 자리 물체는 손이 옛 물체를 덮기 시작한 뒤에 처음 보였어야(moved_swap: 처음부터 있던 흰 머그를 파란 머그의 새 자리
+        // 물체로 이어 흰 머그 id 가 사라졌다). 덮임을 못 봤으면(센서 깊이의 같은 자리 바뀜) 옛 물체보다 나중에 처음 보인 물체
         let carried = a.state == "carried" && !fast;
-        let after = if carried { b.segs.first() > a.segs.first() } else { b.segs.first().is_some_and(|&s| s > a.look_seg) };
+        let after = if carried {
+            if a.cover_from.is_finite() { b.first_t >= a.cover_from - COVER_LEAD } else { b.segs.first() > a.segs.first() }
+        } else {
+            b.segs.first().is_some_and(|&s| s > a.look_seg)
+        };
         let why = |r: &str| move_dbg(a, b, r);
         // 한 장면에 둘 다 따로 검출된 적이 있으면 서로 다른 물체(옛 자리와 새 자리에 동시에 있었음). 손이 들고 간 물체는 손 안 검출이 겹치므로 빼고
         if !carried && together_n(a, b) > 0 {
@@ -2219,16 +2232,10 @@ impl Memory {
             return 0;
         }
         pairs.sort_by(|x, y| y.0.total_cmp(&x.0).then((x.1, x.2).cmp(&(y.1, y.2))));
-        let (mut used_a, mut used_b) = (FastSet::default(), FastSet::default());
-        let mut take = vec![];
-        for (s, i, j) in pairs {
-            if used_a.contains(&i) || used_b.contains(&j) {
-                continue;
-            }
-            used_a.insert(i);
-            used_b.insert(j);
-            take.push((s, i, j));
-        }
+        // 짝 고르기: 옛 물체 하나에 새 물체 하나. 후보가 적으면(짝 MATCH_EXACT 개 이하) 생김새 합이 가장 큰 짝 묶음을 통째로 찾고(먼저 온 짝이
+        // 다른 옛 물체의 더 맞는 새 물체를 가로채지 않게: 바꿔 놓은 비슷한 두 물체), 많으면 높은 짝부터
+        let take = best_matching(&pairs);
+        let (used_a, used_b): (FastSet<usize>, FastSet<usize>) = (take.iter().map(|t| t.1).collect(), take.iter().map(|t| t.2).collect());
         // 옮긴 물체의 다른 조각: 가만히 선 카메라 앞에 집게 · 손이 놓인 물체 일부를 가리면 새 자리 물체가 둘로 갈려 보인다(moved_carry: 머그 양쪽 조각).
         // 이은 새 물체 말고도, 옛 물체 뒤에 처음 보였고(이은 짝과 같은 규칙) 옛 물체 기록과 생김새가 MOVE_PIECE_COS 이상이며 이은 물체와 합친
         // 상자가 옛 물체 크기(축마다 PIECE_GROW 배) 안인 조각은 같은 물체로 합친다
@@ -2245,7 +2252,11 @@ impl Memory {
                 if k == i || k == j || used_b.contains(&k) || c.off_desk() || c.carry.is_some() || c.moved_from.is_some() || c.n_obs < ABSENT_MIN_OBS {
                     continue;
                 }
-                let after = if a.state == "carried" { c.segs.first() > a.segs.first() } else { c.segs.first().is_some_and(|&x| x > a.look_seg) };
+                let after = if a.state == "carried" {
+                    if a.cover_from.is_finite() { c.first_t >= a.cover_from - COVER_LEAD } else { c.segs.first() > a.segs.first() }
+                } else {
+                    c.segs.first().is_some_and(|&x| x > a.look_seg)
+                };
                 if !after || best_rec(a, c).is_none_or(|(sc, _)| sc < MOVE_PIECE_COS) {
                     continue;
                 }
@@ -2712,6 +2723,40 @@ fn cells_within(a: &Obj, b: &Obj, vox: f64, dist: f64) -> bool {
         (f(42, d[0]) << 42) | (f(21, d[1]) << 21) | f(0, d[2])
     };
     s.cells.keys().any(|&k| (-r..=r).any(|x| (-r..=r).any(|y| (-r..=r).any(|z| l.cells.contains_key(&sh(k, [x, y, z]))))))
+}
+
+/// 옮김 잇기 짝 묶음: (점수, 옛 물체 자리, 새 물체 자리) 가운데 옛 · 새가 겹치지 않고 점수 합이 가장 큰 묶음(짝 MATCH_EXACT 개 이하일 때 모두 따져 봄,
+/// 그보다 많으면 높은 점수부터). pairs 는 점수 큰 순
+const MATCH_EXACT: usize = 12;
+fn best_matching(pairs: &[(f32, usize, usize)]) -> Vec<(f32, usize, usize)> {
+    if pairs.len() > MATCH_EXACT {
+        let (mut ua, mut ub, mut out) = (FastSet::default(), FastSet::default(), vec![]);
+        for &(s, i, j) in pairs {
+            if !ua.contains(&i) && !ub.contains(&j) {
+                ua.insert(i);
+                ub.insert(j);
+                out.push((s, i, j));
+            }
+        }
+        return out;
+    }
+    fn go(k: usize, p: &[(f32, usize, usize)], cur: &mut Vec<usize>, best: &mut (f32, Vec<usize>), sum: f32) {
+        if k == p.len() {
+            if sum > best.0 {
+                *best = (sum, cur.clone());
+            }
+            return;
+        }
+        go(k + 1, p, cur, best, sum);
+        if cur.iter().all(|&c| p[c].1 != p[k].1 && p[c].2 != p[k].2) {
+            cur.push(k);
+            go(k + 1, p, cur, best, sum + p[k].0);
+            cur.pop();
+        }
+    }
+    let mut best = (0.0f32, vec![]);
+    go(0, pairs, &mut vec![], &mut best, 0.0);
+    best.1.into_iter().map(|k| pairs[k]).collect()
 }
 
 /// 두 물체 상자 사이 틈(m): 축마다 떨어진 거리(겹치면 0)의 최댓값
@@ -3459,6 +3504,38 @@ mod tests {
         let o = &m.objs[0];
         assert_eq!((o.id, o.state), (old, "seen"));
         assert!(o.moved_from.is_some_and(|p| (p[0] - MUG.0[0]).abs() < 0.01) && (o.pos[1] - 0.45).abs() < 0.01);
+    }
+
+    #[test]
+    fn relink_pairs_are_chosen_jointly_not_first_come() {
+        // 옛 A · B, 새 X · Y: A–X 0.90 이 가장 높지만 그걸 고르면 B 는 X 밖에 없어 못 이음. 합이 큰 묶음(A–Y 0.85, B–X 0.88)을 고름
+        let pairs = vec![(0.90, 0, 10), (0.88, 1, 10), (0.85, 0, 11)];
+        let mut got = best_matching(&pairs);
+        got.sort_by_key(|t| t.1);
+        assert_eq!(got.iter().map(|t| (t.1, t.2)).collect::<Vec<_>>(), vec![(0, 11), (1, 10)]);
+    }
+
+    #[test]
+    fn object_already_there_before_the_hand_came_is_not_the_carried_ones_successor() {
+        // moved_swap: 손이 머그 A 를 들고 가는 동안, 처음부터 다른 자리에 있던 닮은 머그 B 가 A 의 새 자리 물체로 이어져 B 의 id 가 사라졌다.
+        // 손이 A 를 덮기 전부터 있던 물체는 A 를 잇지 않는다(A 는 carried 로 남고 B 는 제 id 그대로)
+        let mut m = mem_with(MUG.0, MUG.1);
+        let a = m.objs[0].id;
+        let pts = box_surface([0.1, 0.45, 0.05], MUG.1);
+        for i in 0..5 {
+            m.n_seg += 1;
+            m.update("object", 0.9, &pts, 0.3, 0.5 + 0.1 * i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+        }
+        let b = m.objs.iter().find(|o| o.id != a).unwrap().id;
+        still(&mut m, &[MUG], 0.0, 3, 1.0);
+        still(&mut m, &[MUG, HAND], 0.0, 2, 3.0);
+        still(&mut m, &[], 0.0, 3, 5.0);
+        assert_eq!(m.objs.iter().find(|o| o.id == a).unwrap().state, "carried");
+        same_look(&mut m);
+        m.merge_pass();
+        let ob = m.objs.iter().find(|o| o.id == b).expect("B 는 제 id 그대로");
+        assert!(ob.moved_from.is_none());
+        assert_eq!(m.objs.iter().find(|o| o.id == a).map(|o| o.state), Some("carried"));
     }
 
     #[test]
