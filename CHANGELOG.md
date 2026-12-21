@@ -360,6 +360,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- An object put down where a carried object used to stand no longer takes the carried object's id unless it looks like it.
 - A flat piece lying next to a tape roll is no longer named tape.
 - `pam-arm movebench` stops with the object and the reason when its gripper never held the object, instead of scoring a move that did not happen.
 - `pam-arm live`, `movebench` and `scan` take the next free viewer port when the default one is taken by another program, and say which; a port given with `--port` (`--ports`) still stops the run when it is taken.

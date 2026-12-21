@@ -138,6 +138,8 @@ When two objects merge, the id that stays is the one of the object the gripper h
 
 Two objects whose raw point cells (6 mm) are more than 3 cm apart (`GAP_ANY`) never merge, and the surface and touching rules need a pair of raw cells within 1 cm (`GAP_TOUCH`): the coarse support cells (2 cm) of young objects reach a neighbouring cell, so a blue bottle cap and a blue box 45 mm apart looked touching (contact 1.00) and merged into one 147 mm object.
 
+A `carried` or `gone` object takes part in no merge: only the moved-object link, which checks the gallery, brings it back. A plain merge revived the carried blue mug's entry with the white mug a person had put in its place (moved_swap).
+
 Apart from nested pieces, objects detected as separate masks in the same frame at least twice (`APART_N`) are never merged. A frame counts only when the two masks do not overlap: when at least half of the smaller mask lies inside the other (`MASK_NEST`), the segmenter gave an object and a part of it (the point grid returns the whole, part and sub-part masks of each point), so that frame is left out. Identical mugs side by side have disjoint masks and keep counting, and held objects merge with nothing until released.
 
 ## Moved objects

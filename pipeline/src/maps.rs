@@ -1009,6 +1009,17 @@ impl Memory {
                 self.objs.len() - 1
             }
         };
+        // 확인용(PAM_PAIRDBG): 이 관측의 SigLIP2-g 벡터가 붙는 물체 기록 · 30 cm 안 다른 물체 기록과 닮은 정도(같은 물체 · 다른 물체 문턱 재기)
+        if std::env::var_os("PAM_PAIRDBG").is_some()
+            && let Some(sg) = look.and_then(|l| l.sig.as_deref())
+        {
+            let best = |o: &Obj| o.gallery.iter().filter_map(|r| r.sig.as_deref()).map(|r| crate::ident::dot(r, sg)).fold(f32::NAN, f32::max);
+            let own = best(&self.objs[i]);
+            let others: Vec<String> = self.objs.iter().filter(|o| o.id != self.objs[i].id && crate::geom::norm(&crate::geom::sub(&o.pos, &c)) < 0.3).map(|o| (o.id, best(o))).filter(|x| x.1.is_finite()).map(|(id, v)| format!("#{id} {v:.3}")).collect();
+            if own.is_finite() || !others.is_empty() {
+                common::info!("sigdbg #{} {:?} 자기 {own:.3} | {}", self.objs[i].id, c.map(|x| (x * 1000.0).round()), others.join(" "));
+            }
+        }
         let ns = self.n_seg;
         let Memory { objs, index, .. } = self;
         let o = &mut objs[i];
@@ -2599,6 +2610,11 @@ fn same_thing(a: &Obj, b: &Obj, _inter: usize, vox: f64) -> bool {
     if a.carry.is_some() || b.carry.is_some() {
         return false;
     }
+    // 들고 간 · 사라진 물체는 병합으로 되살리지 않는다: 그 자리에 놓인 다른 물체(바꿔 놓은 닮은 머그)를 옛 물체로 삼았다(moved_swap).
+    // 되살림은 생김새 기록을 견주는 옮김 잇기(link_moved)로만
+    if a.off_desk() || b.off_desk() {
+        return false;
+    }
     // 두 물체 상자 사이 틈(축마다 떨어진 거리의 최댓값): 굵은 칸(지지 칸)의 이웃은 칸 하나 너머까지 닿아 45 mm 떨어진 두 물체도 '맞닿음 1.00' 이었다
     // (sim twin: 파란 병뚜껑과 45 mm 옆 파란 상자가 한 물체 147 mm 로). 어느 규칙이든 틈이 GAP_ANY 를 넘으면 두 물체
     let gap = raw_gap(a, b, vox);
@@ -3140,15 +3156,15 @@ mod tests {
     }
 
     #[test]
-    fn observation_spanning_two_objects_merges_them() {
-        // 같은 덩어리를 두 번 따로 잡은 두 물체(사라짐 표시로 find 가 하나를 건너뜀) → 둘을 다 덮는 관측이 들어오면 그 자리에서 하나로
+    fn observation_at_a_gone_objects_place_is_not_merged_into_it() {
+        // 사라진 물체 자리에 다시 잡힌 관측은 병합으로 되살리지 않는다(그 자리에 놓인 다른 물체일 수 있음: 바꿔 놓은 머그).
+        // 되살림은 생김새 기록을 견주는 옮김 잇기로만
         let mut m = Memory::new(0.012, 0.04);
         block(&mut m, "object", 0, 10);
         (m.objs[0].state, m.objs[0].last_seen) = ("gone", -1.0);
         block(&mut m, "object", 0, 10);
-        assert_eq!(m.objs.len(), 1, "같은 칸을 다 덮은 관측이 사라진 물체와 바로 합쳐짐");
-        assert_eq!(m.objs[0].state, "seen");
-        assert_eq!(m.objs[0].n_obs, 2);
+        assert_eq!(m.objs.len(), 2);
+        assert_eq!(m.objs.iter().filter(|o| o.state == "gone").count(), 1);
         check_index(&m);
     }
 
