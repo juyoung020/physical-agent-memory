@@ -2314,7 +2314,7 @@ impl Memory {
             let (aid, apos, a_first, old_state) = (old.id, old.pos, old.first_pos, old.state);
             self.vacated.push((self.now, apos, old.extent));
             let vers = (old.stamp, old.crop_ver, old.shape_stamp, old.mesh_ver, old.n_obs);
-            let (old_segs, old_vis, old_gal) = (old.segs.clone(), (old.vis_free, old.vis_hit), old.gallery.clone());
+            let (old_segs, old_hit, old_gal) = (old.segs.clone(), old.vis_hit, old.gallery.clone());
             crate::embed::merge_ids(aid, new.id);
             let b = &mut self.objs[j];
             b.id = aid;
@@ -2325,11 +2325,13 @@ impl Memory {
             b.moved_by = old_state;
             b.first_pos = a_first;
             b.n_obs += vers.4;
-            // 같은 물체의 지난 기록(본 장면 · 빈 / 닿음 장면 수)도 이어 받음: 막 이은 물체가 잠깐만 보인 헛것으로 지워지지 않게
+            // 같은 물체의 지난 기록(본 장면 · 닿음 장면 수)도 이어 받음: 막 이은 물체가 잠깐만 보인 헛것으로 지워지지 않게.
+            // 빈 장면 수는 옛 자리가 비었다는 증거(그래서 옮겨짐)라 새 자리 물체에는 넘기지 않음: 넘기면 새 자리 물체가 헛것(ghost)으로 지워짐
+            // (실물 tape_forget_1222: 공중에 놓인 테이프의 빈 5 장을 받은 새 자리 테이프가 24 초 뒤 지워짐)
             b.segs.extend(old_segs);
             b.segs.sort_unstable();
             b.segs.dedup();
-            (b.vis_free, b.vis_hit) = (b.vis_free + old_vis.0, b.vis_hit + old_vis.1);
+            b.vis_hit += old_hit;
             // 뷰어 · 파일: 같은 id 의 판 번호는 옛 것보다 크게(바뀐 파일을 다시 받음), 점 · 사진 · 모양 파일을 새로 씀
             b.stamp = b.stamp.max(vers.0) + 1;
             b.crop_ver = b.crop_ver.max(vers.1) + 1;
@@ -3964,6 +3966,26 @@ mod tests {
     }
 
     /// 사라진 머그(기록 cos 1.0)와 새 자리에 한쪽만 보인 조각(8 × 2 cm): 생김새가 MOVE_PIECE_COS 넘으면 잇고 아니면 잇지 않음
+    #[test]
+    fn relinked_object_does_not_inherit_the_empty_old_place() {
+        // 실물 tape_forget_1222: 옛 자리 빈 장면 수(옮겨짐의 증거)를 새 자리 물체가 받아 헛것(ghost)으로 지워지던 것
+        let mut m = mem_with(MUG.0, MUG.1);
+        relook(&mut m, [0.28, 0.0, 0.35], &[], 0.0, 4);
+        m.objs[0].vis_free = 6;
+        let old = m.objs[0].id;
+        m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 }];
+        let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.95).into()), jaw: 0.0, px: 4000, sig: None };
+        for i in 0..5 {
+            m.n_seg += 1;
+            m.update("object", 0.9, &box_surface([0.15, 0.12, 0.05], MUG.1), 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, Some([0.0, 0.5, 0.4]), Some(&l));
+        }
+        m.merge_pass();
+        let o = m.objs.iter().find(|o| o.id == old && !o.off_desk()).expect("이음");
+        assert!(o.vis_free < GHOST_FREE && !ghost(o));
+        m.prune(20.0);
+        assert!(m.objs.iter().any(|o| o.id == old), "지우지 않음");
+    }
+
     fn gone_then_piece(cos: f32) -> (u32, Vec<u32>) {
         let mut m = mem_with(MUG.0, MUG.1);
         relook(&mut m, [0.28, 0.0, 0.35], &[], 0.0, 4);
