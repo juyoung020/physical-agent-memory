@@ -1524,6 +1524,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut intr_last: (f64, Vec<bool>) = (f64::NEG_INFINITY, vec![]); // 마지막으로 분할을 돌린 장면 시각과 침입체 화소(분할을 건너뛴 장면의 점 지도에서 뺌)
     let mut events = Events::new(surface_name(a.floor_z, a.slam.is_some())); // 물체 사건 · 관계 기록(events.jsonl, dyngraph.rs): 이어받으면 지난 기록 뒤에 이어 씀
     // 지도 시간표(map_timeline.csv, timeline.rs): 장면 표 · TUM 입력은 장면 시각으로, 스트림은 받은 장면 차례로 장면 번호
+    let mut bare_saved = 0usize; // 마지막으로 쓴 맨바닥 칸 수
     let mut timeline = timeline::Timeline::new(&a.out, if a.stream.is_some() { vec![] } else { seq.rgb.iter().map(|x| x.0).collect() }, seq.k, stream_first.as_ref().map_or((0, 0), |f| (f.w, f.h)));
     if let Some(r) = restored {
         if r.objects > 0 {
@@ -2067,6 +2068,11 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 clock.add(P::Prune, c_p);
             }
             events.step(&mem, t, &a.out);
+            // 맨바닥 칸(bare.bin): 2 % 넘게 늘었을 때만 다시 씀
+            if mem.bare_len() > bare_saved + bare_saved / 50 {
+                bare_saved = mem.bare_len();
+                out::write_owned(&a.out.join("bare.bin"), mem.bare_bytes());
+            }
             timeline.step(&mem, t);
             let c5 = Instant::now();
             clock.vo += (c2 - c_vo).as_secs_f64();
@@ -3834,6 +3840,10 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         if let Some(pts) = pts {
             o.n_pts = pts.len();
             out::ply(&dir.join(format!("{base}_points.ply")), pts);
+            // 생김새 기록: 재시작 뒤 이어받기(restore.rs)가 옮겨짐 잇기 · 병합에 쓰게
+            if !o.gallery.is_empty() {
+                out::write_owned(&dir.join(format!("{base}_gallery.bin")), maps::gallery_bytes(&o.gallery));
+            }
             o.cells_saved = o.cells.len();
             o.saved_t = stamp;
             o.dirty = false;

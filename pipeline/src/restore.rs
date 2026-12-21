@@ -1,4 +1,4 @@
-//! 재시작 뒤 기억 이어받기: `--out` 기억 폴더에 지난 실행이 남긴 view.json 이 있으면 물체(점 · 사진 벡터 · 사진 · 모양 · 메시 파일) ·
+//! 재시작 뒤 기억 이어받기: `--out` 기억 폴더에 지난 실행이 남긴 view.json 이 있으면 물체(점 · 사진 벡터 · 생김새 기록 · 사진 · 모양 · 메시 파일) · 맨바닥 칸 ·
 //! 점 지도 청크 · 사건 기록을 읽어 들여 그 위에 이어 쌓는다. 팔 자세는 관절값(FK)이라 받침이 그대로면 옛 지도 좌표가 그대로 맞는다.
 //! 읽어 온 물체는 다시 볼 때까지 확인 전(view.json `unconfirmed`), 그 물체 파일은 새로 낼 때까지 그대로 둔다.
 use crate::{chunks, embed, maps, out};
@@ -52,6 +52,8 @@ pub fn objects(dir: &Path, mem: &mut maps::Memory) -> Restored {
             let locked = (o["name_locked"].as_bool() == Some(true)).then(|| o["name"].as_str().map(|n| (n.to_string(), o["name_p"].as_f64().unwrap_or(1.0) as f32))).flatten();
             embed::restore(id, e, o["emb_w"].as_f64().unwrap_or(1.0) as f32, locked);
         }
+        // 생김새 기록(DINOv3 프로토타입 · SigLIP2 · 본 방향): 옮겨짐 잇기 · 병합이 재시작 뒤에도 생김새로
+        let gallery = std::fs::read(dir.join(format!("objects/O{id}_gallery.bin"))).map(|b| maps::gallery_from(&b)).unwrap_or_default();
         let name = o["seg_name"].as_str().or(o["name"].as_str()).unwrap_or("object");
         let mut saved = serde_json::Map::new();
         for k in ["rgbd", "shape", "mesh", "emb"] {
@@ -60,7 +62,7 @@ pub fn objects(dir: &Path, mem: &mut maps::Memory) -> Restored {
             }
         }
         mem.restore(id, name, o["state"].as_str().unwrap_or("seen"), pos, ext, o["n_obs"].as_u64().unwrap_or(0) as u32, o["score"].as_f64().unwrap_or(0.0) as f32,
-            v3(&o["moved_from"]["pos"]), &pts, emb, serde_json::Value::Object(saved));
+            v3(&o["moved_from"]["pos"]), &pts, emb, gallery, serde_json::Value::Object(saved));
         if out::memory_only() {
             let pre = format!("O{id}_");
             for f in files.iter().filter(|f| f.starts_with(&pre)) {
@@ -72,6 +74,13 @@ pub fn objects(dir: &Path, mem: &mut maps::Memory) -> Restored {
         r.objects += 1;
     }
     mem.restored_done();
+    // 맨바닥으로 본 칸: 재시작 뒤 새 자리에 나타난 물체도 '전에 비어 있던 자리'를 알게
+    if let Ok(b) = std::fs::read(dir.join("bare.bin")) {
+        mem.restore_bare(&b);
+        if out::memory_only() {
+            out::write_direct(&dir.join("bare.bin"), b);
+        }
+    }
     // 지난 기록에 나온 번호는 지워진 물체의 것도 다시 쓰지 않는다(사건 기록 · 이름이 다른 물체로 이어지지 않게)
     mem.next = mem.next.max(next_id(&r.events));
     r
