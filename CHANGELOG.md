@@ -190,6 +190,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- The README cover GIF is a new real move recorded as the viewer page shows it, wrist camera included: the white tape planned in 0.1 s and moved in 27 s, the map smooth and the roll keeping its id.
 - `pam-arm move` plans in milliseconds instead of 18 s: grasp candidates in the same process and a geometric sweep of the whole path instead of physics runs, and the real arm moves faster (pan and wrist 350 ticks/s, shoulder and elbow 200, was 170 for all) ([docs/real-arm.md](docs/real-arm.md#move-an-object)).
 - The SAM 3 point decoder runs its layer norms and element steps as fused kernels with byte-identical masks, 7 % faster.
 - RADIO copies its backbone patch tokens to the host only when they are asked for (24 MB less per frame).
