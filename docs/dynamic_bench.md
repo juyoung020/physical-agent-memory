@@ -130,7 +130,7 @@ target/release/pam-arm twin arm/scenes/movebench.txt              # the same on 
 target/release/pam-arm movebench arm/scenes/movebench_plan.txt --arm 127.0.0.1:17755 --map on --sweep arm/scenes/movebench_sweep.json
 ```
 
-The run (`arm/src/movebench.rs`): a new map (`pam-arm live`, own folder and port 8095) · sweep 1 (`sweep-keys`, or `--sweep <keys.json>`)
+The run (`arm/src/movebench.rs`): a new map (`pam-arm live`, own folder and port 8095, or the next free port above it when 8095 is taken; `--port` takes exactly that one) · sweep 1 (`sweep-keys`, or `--sweep <keys.json>`)
 · with `--map off` the map is stopped and saved · `pick-real --place` for each `move` line, with the mapped objects as obstacles
 · the map is started again on the same memory · sweep 2 · score. With `--map on` the map keeps running while the arm carries.
 

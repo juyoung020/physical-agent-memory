@@ -54,7 +54,11 @@ pub fn parse(v: &[String], robot: PathBuf) -> Option<Opt> {
             // 인자 순서는 모델, 정답(주 뷰어 = 모델 깊이)
             [b.parse().ok()?, a.parse().ok()?]
         }
-        None => [8093, 8092],
+        None => {
+            // 기본 포트가 쓰이면 위로 빈 포트(두 뷰어가 같은 포트를 잡지 않게 앞에 고른 것은 건넘)
+            let a = common::port::pick("127.0.0.1", 8093, false, &[]).ok()?;
+            [a, common::port::pick("127.0.0.1", 8092, false, &[a]).ok()?]
+        }
     };
     Some(Opt {
         scene,

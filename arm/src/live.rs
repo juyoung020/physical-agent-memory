@@ -14,6 +14,8 @@ pub const HELP: &str = "pam-arm live [--arm host:port] [--port 8092] [--bind <ad
 pub struct Opt {
     pub arm: String,
     pub port: u16,
+    /// --port 로 줌(쓰이면 오류). 안 줬으면 기본 포트가 쓰일 때 위로 빈 포트
+    pub port_set: bool,
     pub bind: Option<String>,
     pub out: PathBuf,
     pub depth: String,
@@ -27,13 +29,16 @@ pub fn parse(v: &[String]) -> Result<Opt, String> {
         Some(i) => (&v[1..i], v[i + 1..].to_vec()),
         None => (&v[1..], vec![]),
     };
-    let mut o = Opt { arm: crate::source::REAL_ARM.into(), port: 8092, bind: None, out: PathBuf::from("data/memory/desk"), depth: "cam".into(), calib: None, extra };
+    let mut o = Opt { arm: crate::source::REAL_ARM.into(), port: 8092, port_set: false, bind: None, out: PathBuf::from("data/memory/desk"), depth: "cam".into(), calib: None, extra };
     let mut i = 0;
     while i < own.len() {
         let val = || own.get(i + 1).cloned().ok_or_else(|| format!("{} needs a value\n{HELP}", own[i]));
         match own[i].as_str() {
             "--arm" => o.arm = val()?,
-            "--port" => o.port = val()?.parse().map_err(|_| format!("--port: a number\n{HELP}"))?,
+            "--port" => {
+                o.port = val()?.parse().map_err(|_| format!("--port: a number\n{HELP}"))?;
+                o.port_set = true;
+            }
             "--bind" => o.bind = Some(val()?),
             "--out" => o.out = val()?.into(),
             "--depth" => o.depth = val()?,
@@ -63,15 +68,13 @@ pub fn ondevice_args(o: &Opt) -> Vec<String> {
 }
 
 pub fn run(v: &[String]) -> Result<(), String> {
-    let o = parse(v)?;
+    let mut o = parse(v)?;
     crate::models::require_default()?;
     let calib = o.calib.clone().map(PathBuf::from).unwrap_or_else(crate::calib::default_path);
     if !calib.is_file() {
         return Err(format!("calibration file missing: {}\nnext: {}", calib.display(), crate::calib::NEXT));
     }
-    if let Some(m) = common::port::busy(o.bind.as_deref().unwrap_or("127.0.0.1"), o.port) {
-        return Err(format!("viewer {m} (--port)"));
-    }
+    o.port = common::port::pick(o.bind.as_deref().unwrap_or("127.0.0.1"), o.port, o.port_set, &[]).map_err(|m| format!("viewer {m} (--port)"))?;
     let od_exe = crate::scan::ondevice_exe();
     if !od_exe.is_file() {
         return Err(format!("{} not found: build both programs with `cargo build --release -p pam-arm -p ondevice`", od_exe.display()));

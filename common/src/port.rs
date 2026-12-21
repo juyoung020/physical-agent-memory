@@ -35,6 +35,25 @@ pub fn busy(bind: &str, port: u16) -> Option<String> {
     Some(format!("{bind}:{port} is already in use by {h}: stop it ({stop}) or pick another port"))
 }
 
+/// 기본 뷰어 포트(--port 를 안 줌)가 쓰이면 위로 비어 있는 포트를 골라 한 줄 알리고 그 포트를, --port 로 준 포트가 쓰이면 오류를 낸다
+pub fn pick(bind: &str, port: u16, explicit: bool, skip: &[u16]) -> Result<u16, String> {
+    next_free(port, explicit, |p| if skip.contains(&p) { Some("this run".into()) } else { holder(bind, p) }).map(|(p, note)| {
+        if let Some(n) = note {
+            eprintln!("{n}");
+        }
+        p
+    }).map_err(|h| format!("{bind}:{port} is already in use by {h}: stop it ({}) or pick another port", if cfg!(windows) { "taskkill /PID <pid>" } else { "kill <pid>" }))
+}
+
+/// 고르기만(쓰임 확인은 held): (고른 포트, 알릴 줄) 또는 쓰는 프로그램 설명. 기본 포트에서 20 개 위까지 찾음
+fn next_free(port: u16, explicit: bool, held: impl Fn(u16) -> Option<String>) -> Result<(u16, Option<String>), String> {
+    let Some(h) = held(port) else { return Ok((port, None)) };
+    if explicit {
+        return Err(h);
+    }
+    (port.saturating_add(1)..=port.saturating_add(20)).find(|&p| held(p).is_none()).map(|p| (p, Some(format!("{port} in use by {h}, using {p}")))).ok_or(h)
+}
+
 /// "주소:포트" · "[v6]:포트" → (주소, 포트)
 #[cfg_attr(not(windows), allow(dead_code))]
 fn split_addr(s: &str) -> Option<(IpAddr, u16)> {
@@ -142,6 +161,16 @@ mod tests {
         assert!(holders(port).iter().any(|h| h.0 == IpAddr::V4(Ipv4Addr::LOCALHOST)), "the listener is seen with its address");
         drop(l);
         assert!(holders(port).is_empty());
+    }
+
+    #[test]
+    fn default_port_moves_up_explicit_fails() {
+        let held = |p: u16| (p == 8095 || p == 8096).then(|| format!("PID 1 (svchost.exe) on 0.0.0.0:{p}"));
+        assert_eq!(next_free(8092, false, held).unwrap(), (8092, None));
+        let (p, note) = next_free(8095, false, held).unwrap();
+        assert_eq!(p, 8097);
+        assert!(note.unwrap().starts_with("8095 in use by PID 1 (svchost.exe)"));
+        assert!(next_free(8095, true, held).unwrap_err().contains("svchost"));
     }
 
     #[test]

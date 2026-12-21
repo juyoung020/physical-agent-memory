@@ -311,6 +311,8 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     }
     let base = opt("--arm").unwrap_or_else(|| source::REAL_ARM.into());
     let port = opt("--port").map_or(Ok(8095), |s| s.parse().map_err(|_| "--port: a number"))?;
+    // 기본 8095 가 쓰이면 위로 빈 포트(live 에는 고른 포트를 --port 로 넘김)
+    let port = common::port::pick("127.0.0.1", port, opt("--port").is_some(), &[])?;
     let out = opt("--out").map_or_else(|| PathBuf::from(format!("data/bench/desk/move_{}", source::now() as u64)), PathBuf::from);
     let mem = out.join("memory");
     if mem.exists() {
