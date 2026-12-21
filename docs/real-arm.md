@@ -174,7 +174,7 @@ A stand-in for the real arm and its wrist camera: the same three servers, the sa
 target/release/pam-arm twin arm/scenes/real_cap.txt
 target/release/pam-arm pick-real 169 5 --shape cup --d 34 --h 13 --go --arm 127.0.0.1:17755
 target/release/pam-arm calib --live --arm 127.0.0.1:17755 --calib arm/calib/so101.json --out data/twin_calib.json
-target/release/pam-arm --live --arm 127.0.0.1:17755 --depth cam | ondevice --stream - ...
+target/release/pam-arm live --arm 127.0.0.1:17755
 ```
 
 Give `calib --live` an `--out` when it reads the twin, so the real arm's `arm/calib/so101.json` stays as it is. Stop the twin with Ctrl-C.

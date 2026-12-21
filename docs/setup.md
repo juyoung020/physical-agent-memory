@@ -2,7 +2,7 @@
 
 From a fresh clone to (1) the simulated desk demo and (2) the live desk map from the real SO-101 arm with its wrist RealSense D435, on one Windows PC with an NVIDIA GPU. The pipeline is the default one: C-RADIOv4 → SAM 3 masks, object identity from RADIO's DINOv3 head, object names from RADIO's SigLIP2-giant head, AdaPoinTr shape completion, Depth Anything 3 depth in the simulation and the D435 depth on the real arm.
 
-Commands below are for a Windows command prompt (`cmd.exe`); single commands work the same in PowerShell. The live map pipes binary data from one program into another, which needs `cmd.exe` (Windows PowerShell 5.1 turns piped program output into text).
+Commands below are for a Windows command prompt (`cmd.exe`) and work the same in PowerShell.
 
 ## 1. What the PC needs
 
@@ -126,11 +126,11 @@ Each server runs in its own window; stop them with Ctrl-C.
    target\release\pam-arm calib --live --calib arm\calib\so101.json --out arm\calib\so101.json
    ```
    It solves the joint zeros from the D435 depth and writes `arm\calib\so101.json` ([calibration.md](calibration.md#depth-camera-d435)).
-5. **Live map** (window 3, `cmd.exe`):
+5. **Live map** (window 3):
    ```
-   target\release\pam-arm --live --arm 127.0.0.1:7755 --depth cam | target\release\ondevice --stream - --scene-vox 0.002 --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out data\memory\desk --serve 8092
+   target\release\pam-arm live
    ```
-   Open http://127.0.0.1:8092/ in a browser and move the arm over the desk. The map, objects, names and shapes build up as in the demo; the memory is saved to `data\memory\desk\`. This path reads the servos and the camera only.
+   Open http://127.0.0.1:8092/ in a browser and move the arm over the desk. The map, objects, names and shapes build up as in the demo; the memory is saved to `data\memory\desk\`. This path reads the servos and the camera only. `pam-arm live` runs `pam-arm --live --arm 127.0.0.1:7755 --depth cam` and feeds its stream to `ondevice --stream - --scene-vox 0.002 --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out data\memory\desk --serve 8092`, and prints that command line. Options: `--arm <host:port>` (another servo server; the camera server is the next port), `--port <n>`, `--bind <address>` (serve the viewer on another address), `--out <folder>`, `--calib <json>`; anything after `--` goes to `ondevice` as it is (`ondevice --help` lists it). Ctrl-C stops both programs.
 
 Moving the arm from PAM (`pam-arm pick-real`) is described in [real-arm.md](real-arm.md#real-pick).
 

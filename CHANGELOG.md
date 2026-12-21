@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm live`: the live desk map from the real arm in one command (servo and camera servers in, memory `data/memory/desk` and viewer on 8092 out), the same in cmd, PowerShell and bash.
 - The lab1126 trolley replay levels its map with the recording's IMU and puts the floor at the trolley's camera height ([docs/realbench.md](docs/realbench.md#gravity-and-floor-height-datareallab1126-not-in-git)).
 - One setup guide from a fresh clone on Windows to the sim demo and the real arm's live map ([docs/setup.md](docs/setup.md)).
 - `pam-arm models` lists the model files, arm meshes and sim objects the default pipeline and the simulation need and where each was found; `pam-arm models fetch` downloads the missing ones from their official sources, checks size and SHA-256, and converts the RADIO adaptor heads, the SigLIP2-giant pooling head, AdaPoinTr and FastSAM-x from their checkpoints.

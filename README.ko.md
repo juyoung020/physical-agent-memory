@@ -66,8 +66,8 @@ target/release/pam-arm sysid fit data/servo_trace/<기록>.jsonl
 
 # 실물 팔, 읽기만: 관절값(7755) · 손목 사진(7756) → 기억 · 뷰어
 # (손목 카메라 보정 arm/calib/so101.json 을 읽음. 푸는 법: pam-arm calib, docs/calibration.md)
-target/release/pam-arm --live --arm <팔>:7755 --depth cam \
-  | target/release/ondevice --stream - --scene-vox 0.002 --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out data/memory/desk --serve 8092
+# 한 명령: pam-arm --live 를 책상 값의 ondevice 에 이어 붙임, 기억 data/memory/desk, 뷰어 8092
+target/release/pam-arm live --arm <팔>:7755
 ```
 
 모델 파일은 git 밖에 있습니다: `pam-arm models` 가 기본 파이프라인에 필요한 파일과 각 파일을 찾은 곳(`$ONDEVICE_MODELS`, 저장소 `models/`, `C:/ondevice/models` 차례)을 보여 주고, `pam-arm models fetch` 가 없는 파일을 받아 바꿉니다([docs/setup.md](docs/setup.md#3-model-files-arm-meshes-and-sim-objects)). 시뮬 자세한 내용: [docs/sim.md](docs/sim.md). 에이전트 명령: [docs/agent-cli.md](docs/agent-cli.md). 정답 장면과 견주는 물체 기억 벤치(IoU · 정밀도/재현율/F1 · mAP · 위치 AP · 물체마다 크기 오차): [docs/bench.md](docs/bench.md).

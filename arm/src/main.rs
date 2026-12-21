@@ -27,6 +27,7 @@ mod export;
 mod forget;
 mod grip;
 mod held;
+mod live;
 mod locate;
 mod models;
 mod motion;
@@ -82,6 +83,7 @@ fn usage() -> ! {
          pam-arm calib <기록 폴더 | 장면.txt>... | --live [--arm host:port] [--secs 180] [--out <json>]
          pam-arm pick-real <x mm> <y mm> [--shape cup|box] [--d mm] [--h mm] [--go] [--arm host:port]
          pam-arm models [check [--remote] | fetch [--optional] [--only <글,…>] [--to <폴더>] [--src <체크포인트>] | ls <체크포인트>]   (모델 · 팔 메쉬 · 시뮬 물체 확인 · 받기, docs/setup.md)
+         pam-arm live [--arm host:port] [--port 8092] [--out <기억 폴더>] [-- <ondevice 인자>]   (실물 팔 실시간 책상 지도 + 뷰어 한 명령)
          pam-arm servo <직렬 포트> [--log <파일>]  ·  pam-arm camera [--lib <realsense2>] [--check]   (실물 팔 서버 127.0.0.1:7755 · 7756 · 7757)
          pam-arm twin <장면.txt> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>]   (쌍둥이 팔 서버, 기본 127.0.0.1:17755 · 17756 · 17757)
          pam-arm sysid record-plan | send | fit <기록>... | check <기록>... | synth   (서보 모델 맞추기, docs/sysid.md)
@@ -281,6 +283,11 @@ fn main() {
     // pam-arm locate <사진.png> <x mm> <y mm> [모양 인자] --ticks …: 손목 사진에서 물체 찾기(locate.rs)
     if v.first().map(String::as_str) == Some("locate") {
         locate::cli(&v, kin::robot_xml()).unwrap_or_else(|e| fail(&e));
+        return;
+    }
+    // pam-arm live [--arm host:port] [--port 8092] [--out <기억 폴더>] [-- <ondevice 인자>]: 실물 팔 실시간 책상 지도 한 명령(live.rs)
+    if v.first().map(String::as_str) == Some("live") {
+        live::run(&v).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm models [check | fetch | ls]: 기본 파이프라인 · 팔 · 시뮬 파일 확인 · 받기(models/)

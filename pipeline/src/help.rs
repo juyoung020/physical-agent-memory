@@ -10,6 +10,7 @@ USAGE
   ondevice view <memory dir> [viewer args]             viewer server only
   ondevice slam <slam args>                            tracker only
   ondevice --embed-check <model> <photo dir> <vector file>
+  pam-arm live                                         live desk map from the real arm in one command (pam-arm live --help)
 
 INPUT
   --stream <file|->      scene stream; '-' = standard input
