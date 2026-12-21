@@ -3,7 +3,7 @@
 //! 이 실행 파일의 `--live --arm <주소> --depth cam --out -`(서보 · 카메라 서버를 읽기만) 표준 출력을 `ondevice` 의 표준 입력에
 //! 바로 잇고(셸 파이프 없음: cmd · PowerShell · bash 어디서나 같음), ondevice 는 책상 값
 //! (`--stream - --scene-vox 0.002 --floor-z −0.015 --min-depth 0.1 --max-depth 1.2 --serve <포트>`)으로 띄운다.
-//! 둘 중 하나가 끝나면 다른 쪽도 끝낸다. `--` 뒤 인자는 ondevice 에 그대로 붙인다.
+//! 둘 중 하나가 끝나면 다른 쪽도 끝낸다. 끝내기 신호는 ondevice 에 넘겨 기억 폴더를 저장하게 한다. `--` 뒤 인자는 ondevice 에 그대로 붙인다.
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -69,6 +69,9 @@ pub fn run(v: &[String]) -> Result<(), String> {
     if !calib.is_file() {
         return Err(format!("calibration file missing: {}\nnext: {}", calib.display(), crate::calib::NEXT));
     }
+    if let Some(m) = common::port::busy(o.port) {
+        return Err(format!("viewer {m} (--port)"));
+    }
     let od_exe = crate::scan::ondevice_exe();
     if !od_exe.is_file() {
         return Err(format!("{} not found: build both programs with `cargo build --release -p pam-arm -p ondevice`", od_exe.display()));
@@ -92,14 +95,24 @@ pub fn run(v: &[String]) -> Result<(), String> {
     let host = o.bind.as_deref().unwrap_or("127.0.0.1");
     eprintln!("pam-arm live: arm {} · memory {} · viewer http://{host}:{}/ (Ctrl-C stops both)", o.arm, o.out.display(), o.port);
     eprintln!("pam-arm live: ondevice {}", args.join(" "));
-    // 둘 중 하나가 끝나면 다른 쪽도 끝냄
+    // 둘 중 하나가 끝나면 다른 쪽도 끝냄. 끝내기 신호(Ctrl-C · SIGINT · SIGTERM)는 ondevice 에 넘겨 기억 폴더를 저장하게 하고 기다림
+    common::sig::install();
+    let mut stop_at: Option<std::time::Instant> = None;
     loop {
+        if common::sig::stopped() && stop_at.is_none() {
+            stop_at = Some(std::time::Instant::now());
+            let _ = src.kill();
+            common::sig::interrupt(od.id());
+        }
+        if stop_at.is_some_and(|t| t.elapsed().as_secs() > 60) {
+            let _ = od.kill();
+        }
         if let Some(st) = od.try_wait().map_err(|e| e.to_string())? {
             let _ = src.kill();
             let _ = src.wait();
-            return if st.success() { Ok(()) } else { Err(format!("ondevice ended ({st})")) };
+            return if st.success() || stop_at.is_some() { Ok(()) } else { Err(format!("ondevice ended ({st})")) };
         }
-        if let Some(st) = src.try_wait().map_err(|e| e.to_string())? {
+        if let Some(st) = src.try_wait().map_err(|e| e.to_string())?.filter(|_| stop_at.is_none()) {
             // 입력이 끝나도 ondevice 는 뷰어를 띄운 채 남는다: 팔 쪽 오류를 알리고 끝냄
             let _ = od.kill();
             let _ = od.wait();

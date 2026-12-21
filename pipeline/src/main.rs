@@ -4079,6 +4079,24 @@ fn main() {
         return embed::check(g(1), g(2), g(3));
     }
     let a = args(&argv);
+    // --serve 포트를 다른 프로그램이 쓰면 모델을 읽기 전에 알리고 끝냄
+    if let Some(m) = a.serve.as_ref().and_then(|c| common::port::busy(c.port)) {
+        eprintln!("ondevice: --serve: {m}");
+        std::process::exit(1);
+    }
+    // Ctrl-C · SIGINT · SIGTERM(백그라운드로 띄운 경우 포함): 기억 폴더를 저장하고 끝냄(두 번째 신호는 바로 끝냄)
+    {
+        let (out, mem) = (a.out.clone(), a.serve.is_some());
+        common::sig::on_stop(move || {
+            common::info!("stop signal: saving the memory folder {}", out.display());
+            out::flush_writer();
+            if mem {
+                let n = out::save(&out);
+                common::info!("기억 폴더 저장: 파일 {n} 개");
+            }
+            std::process::exit(0);
+        });
+    }
     // 결과를 늘 같게 하는 입력(밀림을 재지 않음: TUM, --stream-rate 없는 --no-drop 스트림): 사진 벡터는 기록 회차 앞에서 차례대로 반영
     let det = !(a.stream_rate > 0.0 || (a.stream.is_some() && !a.no_drop));
     out::set_layout(&a.threads);
