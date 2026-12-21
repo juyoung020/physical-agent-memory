@@ -133,8 +133,11 @@ fn args(v: &common::cli::Argv) -> Args {
             let port = it.next().expect("--serve <포트>");
             let out = get("--out").unwrap_or_default();
             let mut c = sgview::Config::parse([out, "--port".into(), port].into_iter().chain(it).collect());
-            // 글 검색: 따로 주지 않으면 모델 폴더의 SigLIP2 글 모델(사진 벡터와 같은 모델)
-            if c.search_model.is_none() {
+            // 글 검색: 따로 주지 않으면 사진 벡터와 같은 공간의 글 벡터. --embed radio 면 미리 만든 SigLIP2-giant 이름 · 구절 표(글 탑 없이),
+            // 아니면 모델 폴더의 SigLIP2-base 글 모델
+            if radio && c.search_model.is_none() && c.vocab.is_none() {
+                c.vocab = Some(format!("{},{}", models::radio_vocab(), models::radio_phrases()));
+            } else if c.search_model.is_none() {
                 let d = common::models::find("siglip2-base-patch32-256");
                 if d.join("tokenizer.json").exists() {
                     c.search_model = Some(d.to_string_lossy().into_owned());
@@ -562,6 +565,10 @@ mod models {
     /// SigLIP2-giant 글 벡터(저장소 vocab/siglip2-g/, 없으면 모델 폴더의 siglip2-g/)
     pub fn radio_vocab() -> String {
         voc("siglip2-g/indoor.voc")
+    }
+    /// 뷰어 글 검색용 SigLIP2-giant 구절 벡터(vocab/phrases.txt 를 글 탑으로 한 번 만든 것)
+    pub fn radio_phrases() -> String {
+        voc("siglip2-g/phrases.voc")
     }
     pub fn radio_structural() -> String {
         voc("siglip2-g/structural.voc")
