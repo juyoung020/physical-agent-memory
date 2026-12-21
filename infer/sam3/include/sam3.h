@@ -44,8 +44,8 @@ int sam3_segment_dev(sam3_ctx*, const uint8_t* rgb_dev, int w, int h, int n_prom
                      sam3_instance** out, int* n_out);
 void sam3_free(sam3_instance*, int n);
 int sam3_reset_tracks(sam3_ctx*);
-/* 마지막 호출 시간(ms): [비전, 글, 검출, 추적, 씨앗, 전체] */
-int sam3_timing(sam3_ctx*, float* ms6);
+/* 마지막 호출 시간(ms): [비전, 글, 검출, 추적, 씨앗, 전체, 점 디코드, NMS · 마스크] (점 격자: 비전 = 특징 올리기 · 목, 검출 = 점 디코드 + NMS · 마스크) */
+int sam3_timing(sam3_ctx*, float* ms8);
 /* 이 ctx 가 잡은 GPU 메모리(바이트) */
 size_t sam3_gpu_bytes(sam3_ctx*);
 /* 프로세스 GPU 메모리 풀 상한(바이트, 기본 4 GB). sam3_open 앞에 부른다 */

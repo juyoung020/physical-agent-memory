@@ -841,9 +841,8 @@ DecOut Net::sam_decode(int B, const __half* emb, const __half* dense, const __ha
     layernorm(s_, q32, q16, f(L + "layer_norm3.weight"), f(L + "layer_norm3.bias"), B * 8, C, 1e-5f);
     add_f16(s_, q16, tq, qp, int64_t(B) * 8 * C, tper);
     tattn(L + "cross_attn_image_to_token", kp, N, qp, q16, 8, B, keys32, true, one && l == 0, false);
-    layernorm(s_, keys32, keys, f(L + "layer_norm4.weight"), f(L + "layer_norm4.bias"), R, C, 1e-5f);
-    to_f32(s_, keys, keys32, int64_t(R) * C);
-    add_f16(s_, keys, img_pe_, kp, int64_t(R) * C, int64_t(N) * C);
+    // 층 정규화 · f32 잔차 · 위치 더하기를 한 커널로(따로 돌린 것과 비트까지 같음)
+    layernorm_keys(s_, keys32, keys, f(L + "layer_norm4.weight"), f(L + "layer_norm4.bias"), R, C, 1e-5f, img_pe_, N, keys32, kp);
   }
   add_f16(s_, q16, tq, qp, int64_t(B) * 8 * C, tper);
   to_f32(s_, q16, q32, int64_t(B) * 8 * C);
@@ -855,8 +854,7 @@ DecOut Net::sam_decode(int B, const __half* emb, const __half* dense, const __ha
   __half* u2 = work_.get<__half>(size_t(B) * 82944 * 32);
   __half* hyper = work_.get<__half>(size_t(B) * 4 * 32);
   deconv2(s_, keys, B, 72, 72, C, hdeconv(M + "upscale_conv1.weight"), f(M + "upscale_conv1.bias"), 64, u1, trk_s1, ACT_NONE, true);
-  layernorm(s_, u1, u1b, f(M + "upscale_layer_norm.weight"), f(M + "upscale_layer_norm.bias"), B * 144 * 144, 64, 1e-6f);
-  gelu_inplace(s_, u1b, int64_t(B) * 144 * 144 * 64);
+  layernorm_gelu(s_, u1, u1b, f(M + "upscale_layer_norm.weight"), f(M + "upscale_layer_norm.bias"), B * 144 * 144, 64, 1e-6f);
   deconv2(s_, u1b, B, 144, 144, 64, hdeconv(M + "upscale_conv2.weight"), f(M + "upscale_conv2.bias"), 32, u2, trk_s0, ACT_GELU, true);
   for (int i = 0; i < 4; ++i) {
     const std::string H = M + "output_hypernetworks_mlps." + std::to_string(i) + ".";

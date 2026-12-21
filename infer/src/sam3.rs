@@ -98,6 +98,9 @@ pub struct Timing {
     pub text: f32,
     pub detect: f32,
     pub total: f32,
+    /// 점 격자: 점 디코드(판정 포함) · NMS + 남은 마스크 · 사진 크기 마스크
+    pub decode: f32,
+    pub nms: f32,
 }
 
 pub struct Sam3 {
@@ -172,9 +175,9 @@ impl Sam3 {
         Ok(v)
     }
     pub fn timing(&self) -> Timing {
-        let mut m = [0f32; 6];
+        let mut m = [0f32; 8];
         unsafe { sam3_timing(self.c, m.as_mut_ptr()) };
-        Timing { vision: m[0], text: m[1], detect: m[2], total: m[5] }
+        Timing { vision: m[0], text: m[1], detect: m[2], total: m[5], decode: m[6], nms: m[7] }
     }
     /// 이 모델이 잡은 GPU 메모리(바이트)
     pub fn gpu_bytes(&self) -> usize {

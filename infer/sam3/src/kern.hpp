@@ -64,6 +64,11 @@ void layernorm(cudaStream_t s, const float* x, __half* y, const float* g, const 
                const __half* add = nullptr, int add_period = 0, __half* y2 = nullptr);
 void layernorm(cudaStream_t s, const __half* x, __half* y, const float* g, const float* b, int rows, int dim, float eps,
                const __half* add = nullptr, int add_period = 0, __half* y2 = nullptr);
+// LN 뒤 원소 일까지 한 번에(따로 돌린 것과 비트까지 같음): y = LN(x), y32 = f32(y), y2 = y + add(행 주기 add_period, f16 덧셈)
+void layernorm_keys(cudaStream_t s, const float* x, __half* y, const float* g, const float* b, int rows, int dim, float eps, const __half* add,
+                    int add_period, float* y32, __half* y2);
+// y = gelu(LN(x)) (LN 결과를 f16 으로 반올림한 뒤 gelu, layernorm → gelu_inplace 와 같은 값)
+void layernorm_gelu(cudaStream_t s, const __half* x, __half* y, const float* g, const float* b, int rows, int dim, float eps);
 // 잔차 f32 = x(f16) [+ pos(f16, 주기)] 로 채우기 / f32 → f16
 void to_f32(cudaStream_t s, const __half* x, float* y, int64_t n, const __half* add = nullptr, int64_t add_period = 0);
 void to_f16(cudaStream_t s, const float* x, __half* y, int64_t n);

@@ -66,6 +66,52 @@ void layernorm(cudaStream_t s, const __half* x, __half* y, const float* g, const
   k_ln<__half><<<(rows + 7) / 8, 256, 0, s>>>(x, y, g, b, rows, dim, eps, add, per, y2);
 }
 
+// 층 정규화 뒤 원소 일을 한 번에(따로 돌린 결과와 비트까지 같음):
+// MODE 1 = y(f16) · y32 = f32(y) · y2 = f16(f32(y) + add[r % per]) (layernorm → to_f32 → add_f16),
+// MODE 2 = y = f16(gelu(f32(f16(v)))) (layernorm → gelu_inplace)
+template <class T, int MODE>
+__global__ void k_ln_ew(const T* x, __half* y, const float* g, const float* b, int rows, int dim, float eps, const __half* add, int per,
+                        float* y32, __half* y2) {
+  const int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  if (r >= rows) return;
+  const T* xr = x + int64_t(r) * dim;
+  float s = 0.f, ss = 0.f;
+  for (int c = lane; c < dim; c += 32) s += ldf(xr + c);
+#pragma unroll
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+  const float mean = s / dim;
+  for (int c = lane; c < dim; c += 32) {
+    const float d = ldf(xr + c) - mean;
+    ss += d * d;
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, o);
+  const float inv = rsqrtf(ss / dim + eps);
+  __half* yr = y + int64_t(r) * dim;
+  for (int c = lane; c < dim; c += 32) {
+    const float v = (ldf(xr + c) - mean) * inv * g[c] + b[c];
+    const __half h = __float2half_rn(v);
+    if constexpr (MODE == 1) {
+      yr[c] = h;
+      const float f = __half2float(h);
+      y32[int64_t(r) * dim + c] = f;
+      y2[int64_t(r) * dim + c] = __float2half_rn(f + __half2float(add[int64_t(r % per) * dim + c]));
+    } else {
+      const float f = __half2float(h);
+      yr[c] = __float2half_rn(0.5f * f * (1.f + erff(f * 0.70710678118654752f)));
+    }
+  }
+}
+void layernorm_keys(cudaStream_t s, const float* x, __half* y, const float* g, const float* b, int rows, int dim, float eps, const __half* add,
+                    int per, float* y32, __half* y2) {
+  count_launch();
+  k_ln_ew<float, 1><<<(rows + 7) / 8, 256, 0, s>>>(x, y, g, b, rows, dim, eps, add, per, y32, y2);
+}
+void layernorm_gelu(cudaStream_t s, const __half* x, __half* y, const float* g, const float* b, int rows, int dim, float eps) {
+  count_launch();
+  k_ln_ew<__half, 2><<<(rows + 7) / 8, 256, 0, s>>>(x, y, g, b, rows, dim, eps, nullptr, 1, nullptr, nullptr);
+}
+
 // ---------------- 원소 ----------------
 __global__ void k_to_f32(const __half* x, float* y, int64_t n, const __half* add, int64_t per) {
   const int64_t i = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;

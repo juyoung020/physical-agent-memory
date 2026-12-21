@@ -11,7 +11,7 @@
 //   MLP2 = fc1 → (LN → GELU → Linear, 잔차) × n → LN → GELU → Linear. 한 번 돌리면 모든 선생의 패치 · 요약 출력이 나온다(raw fp32).
 //   번호 잇기 특징은 등뼈 또는 고른 선생 패치 출력(길이 1)
 // 사진은 크기 그대로(640 × 480 → 패치 40 × 30) 또는 처리 크기를 따로 주면 그 크기로 바꿈(SAM3 공식 처리기의 torchvision v2.Resize(u8,
-// antialias)와 비트까지 같게: 가로 → 세로 두 번, 무게는 14 비트 정수, 사이 결과도 u8 로 반올림; 1152 × 1152 → 72 × 72). 활성값 fp16, 잔차 · LN 통계 · softmax 는 fp32.
+// antialias)와 비트까지 같게: 가로 → 세로 두 번, 무게는 14 비트 정수, 사이 결과도 u8 로 반올림; 1152 × 1152 → 72 × 72). 활성값 fp16, 잔차 · LN 통계 · softmax 는 fp32. 텐서 코어 곱 누적은 fp16(GEMM 은 k 32 칸마다, 주의는 Q·Kᵀ · 키 64 개 묶음마다 fp32 에 더함).
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -246,6 +246,8 @@ struct PamRadio {
     int* h_pi = nullptr;
     const char* err = "";
     HostT pe;  // 위치 격자(원본, 호스트): 다른 처리 크기의 인스턴스(share)가 다시 맞춤
+    cudaEvent_t ev[3] = {};    // 단계 시간: 시작 · 등뼈 끝 · 적응 머리 끝
+    float ms_bb = 0, ms_ada = 0;  // 마지막 run 의 등뼈 · 적응 머리(+ 내려받기) GPU 시간
 
     template <class U>
     U* dev(size_t n) {
@@ -421,20 +423,22 @@ struct PamRadio {
     void layer(const Blk& k, float* xx, int n, half* hd) {
         k_ln<<<n, 256, 0, st>>>(xx, ln, k.n1g, k.n1b, k.eps);
         Epi e1;
-        e1.bias = k.qkvb, e1.yh = qkv, e1.ldy = 3 * C;
+        e1.bias = k.qkvb, e1.yh = qkv, e1.ldy = 3 * C, e1.acc16 = true;
         gemm(ln, C, k.qkv, C, n, 3 * C, C, e1, st);
         k_qkv<<<nb(int64_t(3) * HEADS * n * DP), kT, 0, st>>>(qkv, n, Q, K, V);
-        k_flash<DP><<<dim3(cdiv(n, FQ), HEADS, 1), FW * 32, fsm<DP>(), st>>>(Q, K, V, att, n, C, HD, float(1.0 / std::sqrt(double(HD)) * 1.4426950408889634));
+        const float sl2 = float(1.0 / std::sqrt(double(HD)) * 1.4426950408889634);
+        // 곱 누적은 f16(GeForce 텐서 코어 두 배 속도): 주의 Q·Kᵀ · P·V(키 64 개 묶음마다 f32 에 더함), 층 GEMM(k 32 칸마다 f32 에 더함)
+        k_flash<DP><<<dim3(cdiv(n, FQ), HEADS, 1), FW * 32, fsm<DP>(), st>>>(Q, K, V, att, n, C, HD, sl2);
         Epi e2;
         e2.bias = k.pb, e2.yf = xx, e2.ldy = C;
-        e2.gamma = k.ls1 ? k.ls1 : ones;
+        e2.gamma = k.ls1 ? k.ls1 : ones, e2.acc16 = true;
         gemm(att, C, k.p, C, n, C, C, e2, st);
         k_ln<<<n, 256, 0, st>>>(xx, ln, k.n2g, k.n2b, k.eps);
         Epi e3;
-        e3.bias = k.f1b, e3.act = kGelu, e3.yh = hd, e3.ldy = k.mlp;
+        e3.bias = k.f1b, e3.act = kGelu, e3.yh = hd, e3.ldy = k.mlp, e3.acc16 = true;
         gemm(ln, C, k.f1, C, n, k.mlp, C, e3, st);
         Epi e4;
-        e4.bias = k.f2b, e4.gamma = k.ls2 ? k.ls2 : ones, e4.yf = xx, e4.ldy = C;
+        e4.bias = k.f2b, e4.gamma = k.ls2 ? k.ls2 : ones, e4.yf = xx, e4.ldy = C, e4.acc16 = true;
         gemm(hd, k.mlp, k.f2, k.mlp, n, C, k.mlp, e4, st);
     }
 
@@ -457,6 +461,9 @@ struct PamRadio {
     float* ones = nullptr;  // 잔차 더하기(gamma = 1)
 
     void forward() {
+        if (!ev[0])
+            for (auto& e : ev) cudaEventCreate(&e);
+        cudaEventRecord(ev[0], st);
         if (rgbn != rgb) {
             // 가로 → 세로(torchvision 차례). 한 축만 바뀌면 그 축만
             const uint8_t* a = rgb;
@@ -473,7 +480,7 @@ struct PamRadio {
         gemm(prow, PK, emb_w, PK, np, C, PK, e, st);
         k_tok<<<nb(int64_t(T) * C), kT, 0, st>>>(x, cls, pos, np);
         for (int i = 0; i < DEPTH; ++i) layer(blk[i], x, T, hid);
-        cudaMemcpyAsync(h_raw, x + int64_t(PRE) * C, size_t(np) * C * 4, cudaMemcpyDeviceToHost, st);
+        cudaEventRecord(ev[1], st);
         for (Ada& a : ada) {
             // 요약 머리: 그 선생 cls 토큰 한 행
             if (a.head.O) {
@@ -497,6 +504,7 @@ struct PamRadio {
         k_unit<<<np, 256, 0, st>>>(sel < 0 ? x + int64_t(PRE) * C : ada[sel].fo, dim, feat);
         k_f2h<<<nb(int64_t(np) * dim), kT, 0, st>>>(feat, int64_t(np) * dim, feath);
         cudaMemcpyAsync(h_feat, feat, size_t(np) * dim * 4, cudaMemcpyDeviceToHost, st);
+        cudaEventRecord(ev[2], st);
     }
 };
 
@@ -593,8 +601,13 @@ int pam_radio_run(PamRadio* m, const uint8_t* rgb) {
     cudaMemcpyAsync(m->rgb, rgb, size_t(m->w) * m->h * 3, cudaMemcpyHostToDevice, m->st);
     m->forward();
     if (cudaStreamSynchronize(m->st) != cudaSuccess) return fail(m, cudaGetErrorString(cudaGetLastError()));
+    cudaEventElapsedTime(&m->ms_bb, m->ev[0], m->ev[1]);
+    cudaEventElapsedTime(&m->ms_ada, m->ev[1], m->ev[2]);
     return 0;
 }
+
+// 마지막 run 의 단계 GPU 시간(ms): [0] 사진 늘리기 · 패치 · 등뼈 27 층, [1] 적응 머리 · 특징 내려받기
+void pam_radio_timing(PamRadio* m, float* ms2) { ms2[0] = m->ms_bb, ms2[1] = m->ms_ada; }
 
 float* pam_radio_feat(PamRadio* m) { return m->h_feat; }
 
@@ -607,7 +620,12 @@ void pam_radio_select(PamRadio* m, const char* name) {
 }
 
 // 마지막 run 의 등뼈 패치 토큰(raw) [np][1152]
-float* pam_radio_raw(PamRadio* m) { return m->h_raw; }
+// 등뼈 패치 토큰은 부를 때만 내려받는다(장치의 x 는 다음 run 까지 그대로, 장면마다 24 MB 복사를 아낌)
+float* pam_radio_raw(PamRadio* m) {
+    cudaMemcpyAsync(m->h_raw, m->x + int64_t(PRE) * C, size_t(m->np) * C * 4, cudaMemcpyDeviceToHost, m->st);
+    cudaStreamSynchronize(m->st);
+    return m->h_raw;
+}
 
 // 실린 적응 머리(선생) 수 · 이름 · 패치 출력(raw [np][fdim], 없으면 null) · 요약 출력(raw [sdim], 없으면 null)
 int pam_radio_adaptors(PamRadio* m) { return int(m->ada.size()); }
@@ -641,6 +659,8 @@ void pam_radio_destroy(PamRadio* m) {
     if (!m) return;
     cudaStreamSynchronize(m->st);
     for (void* p : m->allocs) cudaFree(p);
+    for (auto e : m->ev)
+        if (e) cudaEventDestroy(e);
     if (m->h_feat) cudaFreeHost(m->h_feat);
     if (m->h_ps) cudaFreeHost(m->h_ps);
     if (m->h_pi) cudaFreeHost(m->h_pi);

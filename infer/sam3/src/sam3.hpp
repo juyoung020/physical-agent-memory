@@ -36,6 +36,7 @@ struct AmgOpts {
 struct Timing {
   float vision_ms = 0, text_ms = 0, detect_ms = 0, track_ms = 0, seed_ms = 0, total_ms = 0;
   float memattn_ms = 0, memenc_ms = 0;  // 추적 단계 안: 메모리 주의 + 마스크 디코더, 메모리 인코더(GPU)
+  float decode_ms = 0, nms_ms = 0;      // 점 격자 안: 점 디코드(판정 포함), NMS + 남은 마스크 다시 디코드 · 사진 크기 마스크
 };
 
 class Sam3 {

@@ -632,6 +632,7 @@ void Sam3::everything(const float* feat, int w, int h, const AmgOpts& a, std::ve
         cand.push_back(Cand{s, p0 + i, k, {q[2], q[3], q[4] - 1, q[5] - 1}});
       }
   }
+  tm_.decode_ms = float(now_ms() - t1);
   // 상자 NMS(torchvision: 점수 큰 순, IoU > 문턱이면 뺌, 넓이 = (x1 − x0)(y1 − y0))
   std::stable_sort(cand.begin(), cand.end(), [](const Cand& x, const Cand& y) { return x.score > y.score; });
   auto area = [](const int* r) { return double(r[2] - r[0]) * (r[3] - r[1]); };
@@ -667,8 +668,9 @@ void Sam3::everything(const float* feat, int w, int h, const AmgOpts& a, std::ve
     for (int j = 0; j < 4; ++j) in.box[j] = float(k->box[j] + (j >= 2));
     out.push_back(std::move(in));
   }
-  tm_.detect_ms = float(now_ms() - t1);
   finish_instances(w, h, out, lr_, int(keep.size()), 288);
+  tm_.detect_ms = float(now_ms() - t1);
+  tm_.nms_ms = tm_.detect_ms - tm_.decode_ms;
   ++frame_;
   tm_.total_ms = float(now_ms() - t0);
 }

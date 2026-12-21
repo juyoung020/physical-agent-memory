@@ -41,7 +41,8 @@ fn main() {
         for _ in 0..n {
             d.run(&rgb).unwrap();
         }
-        println!("run {:.2} ms", t.elapsed().as_secs_f64() * 1e3 / n as f64);
+        let (bb, ada) = d.timing();
+        println!("run {:.2} ms (last run on the GPU: backbone {bb:.1} ms, adaptor heads {ada:.1} ms)", t.elapsed().as_secs_f64() * 1e3 / n as f64);
         let t = std::time::Instant::now();
         d.keep(0).unwrap();
         d.keep(1).unwrap();

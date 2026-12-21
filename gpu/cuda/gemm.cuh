@@ -22,6 +22,8 @@ struct Epi {
     int ldy = 0;
     const half* add = nullptr;
     half* yr = nullptr;
+    // 곱 누적을 k 32 칸마다 f16 으로(GeForce 텐서 코어 두 배 속도), 그 합은 f32
+    bool acc16 = false;
 };
 
 void gemm(const half* A, int lda, const half* W, int ldw, int64_t M, int N, int K, const Epi& e, cudaStream_t st);

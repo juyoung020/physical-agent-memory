@@ -124,6 +124,7 @@ int sam3_reset_tracks(sam3_ctx* c) {
 int sam3_timing(sam3_ctx* c, float* ms) {
   const Timing& t = c->m->timing();
   ms[0] = t.vision_ms, ms[1] = t.text_ms, ms[2] = t.detect_ms, ms[3] = t.track_ms, ms[4] = t.seed_ms, ms[5] = t.total_ms;
+  ms[6] = t.decode_ms, ms[7] = t.nms_ms;
   return 0;
 }
 size_t sam3_gpu_bytes(sam3_ctx* c) { return c ? c->m->gpu_bytes() : 0; }

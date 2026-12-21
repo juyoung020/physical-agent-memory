@@ -671,10 +671,9 @@ struct RadioSam3 {
     /// 사진 크기마다 한 번 실음
     vit: Option<gpu::vit::Vit>,
     amg: infer::sam3::Amg,
-    /// 장면 수 · RADIO ms 합 · SAM 3 ms 합(끝에 한 줄)
+    /// 장면 수 · 단계별 ms 합(STAGES 차례, 20 장마다 · 끝에 한 줄)
     n: usize,
-    ms_radio: f64,
-    ms_sam3: f64,
+    ms: [f64; 8],
     /// 물체 정체 번호 잇기 상태(모은 격자의 기준 칸)
     share: crate::ident::Share,
 }
@@ -695,7 +694,7 @@ impl Engine for RadioSam3 {
         let feat = vit.heads().into_iter().find(|h| h.name == "sam3").and_then(|h| h.feat).expect("RADIO 적응 머리 sam3");
         let c2 = std::time::Instant::now();
         let inst = self.sam.everything(feat, w, h, &self.amg).unwrap_or_else(|e| panic!("{e}"));
-        (self.n, self.ms_radio, self.ms_sam3) = (self.n + 1, self.ms_radio + (c2 - c).as_secs_f64() * 1e3, self.ms_sam3 + c2.elapsed().as_secs_f64() * 1e3);
+        let c3 = std::time::Instant::now();
         let dets: Vec<Det> = inst
             .into_iter()
             .enumerate()
@@ -704,8 +703,30 @@ impl Engine for RadioSam3 {
             .collect();
         // 물체 정체: 같은 RADIO 의 dino_v3_7b 머리(72 × 72)로 프로토타입 · 번호 잇기, siglip2-g 머리로 마스크마다 이름 · 검색 벡터
         raw.look = crate::ident::from_vit(vit, w, h, &mut self.share, &dets);
+        // 단계 시간: RADIO 등뼈 · 적응 머리(GPU), RADIO 전체(벽시계), SAM 3 사진 쪽 · 점 디코드 · NMS + 마스크, SAM 3 전체, 이름 · 정체 모으기
+        let (bb, ada) = vit.timing();
+        let t = self.sam.timing();
+        let ms = [bb as f64, ada as f64, (c2 - c).as_secs_f64() * 1e3, t.vision as f64, t.decode as f64, t.nms as f64, (c3 - c2).as_secs_f64() * 1e3, c3.elapsed().as_secs_f64() * 1e3];
+        self.ms.iter_mut().zip(ms).for_each(|(a, b)| *a += b);
+        self.n += 1;
+        if self.n % 20 == 0 {
+            self.log();
+        }
         raw.dets = Some(dets);
         (raw.heads, raw.reg, raw.in_wh) = (None, 0, wh);
+    }
+}
+
+#[cfg(all(feature = "onnx", target_arch = "x86_64"))]
+impl RadioSam3 {
+    /// 지금까지 장면당 단계 평균 한 줄
+    fn log(&self) {
+        let n = self.n.max(1) as f64;
+        let m = self.ms.map(|v| v / n);
+        common::info!(
+            "RADIO → SAM 3: 장면 {} 개, 장면당 ms: RADIO {:.0} (등뼈 {:.0} · 적응 머리 {:.0}), SAM 3 {:.0} (사진 쪽 {:.0} · 점 {} 개 디코드 {:.0} · NMS · 마스크 {:.0}), 이름 · 정체 {:.0}; SAM 3 GPU {:.0} MB",
+            self.n, m[2], m[0], m[1], m[6], m[3], self.amg.points_per_side * self.amg.points_per_side, m[4], m[5], m[7], self.sam.gpu_bytes() as f64 / 1048576.0
+        );
     }
 }
 
@@ -714,9 +735,7 @@ impl Drop for RadioSam3 {
     fn drop(&mut self) {
         crate::follow::stop(); // 이 RADIO 의 가중치를 나눠 씀
         if self.n > 0 {
-            let n = self.n as f64;
-            common::info!("RADIO → SAM 3: 장면 {} 개, 장면당 RADIO {:.0} ms · SAM 3 점 격자 {:.0} ms, SAM 3 GPU {:.0} MB", self.n, self.ms_radio / n, self.ms_sam3 / n,
-                self.sam.gpu_bytes() as f64 / 1048576.0);
+            self.log();
         }
     }
 }
@@ -725,7 +744,7 @@ impl Drop for RadioSam3 {
 pub const RADIO_SAM3_IN: usize = 1152;
 /// RADIO → SAM 3 의 점 격자 마스크 디코더 묶음(점 수)
 pub const RADIO_SAM3_BATCH: usize = 16;
-/// RADIO → SAM 3 의 점 격자 설정: SAM 2 자동 마스크 생성기 기본값에서 안정성 문턱만 0.95 → 0.9(손목 사진 10 장 · 표시한 책상 물체 24 개에서 찾음 14 → 20)
+/// RADIO → SAM 3 의 점 격자 설정: SAM 2 자동 마스크 생성기 기본값에서 안정성 문턱 0.95 → 0.9(손목 사진 10 장 · 표시한 책상 물체 24 개에서 찾음 14 → 20)
 pub const RADIO_SAM3_AMG: infer::sam3::Amg = infer::sam3::Amg { points_per_side: 32, pred_iou_thresh: 0.8, stability_thresh: 0.9, box_nms_thresh: 0.7 };
 #[cfg(feature = "onnx")]
 type Pools = std::sync::Arc<std::sync::Mutex<(Vec<Vec<u8>>, Vec<SegRaw>)>>;
@@ -791,7 +810,7 @@ impl PcSeg {
                     .join("+")
                     + "#dino_v3_7b";
                 common::info!("seg: SAM 3 {path} + RADIO {radio}, SAM 3 GPU {:.0} MB", sam.gpu_bytes() as f64 / 1048576.0);
-                return Some(Box::new(RadioSam3 { sam, radio, vit: None, amg: RADIO_SAM3_AMG, n: 0, ms_radio: 0.0, ms_sam3: 0.0, share: Default::default() }));
+                return Some(Box::new(RadioSam3 { sam, radio, vit: None, amg: RADIO_SAM3_AMG, n: 0, ms: [0.0; 8], share: Default::default() }));
             }
             if path.ends_with(".safetensors") {
                 RAW_INPUT.store(true, std::sync::atomic::Ordering::Relaxed);

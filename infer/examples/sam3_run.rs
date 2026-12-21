@@ -72,7 +72,8 @@ fn main() {
             let v = v.unwrap_or_else(|e| panic!("{e}"));
             ms_feat.push(c.elapsed().as_secs_f64() * 1e3);
             dump(&v, &out.join(format!("{stem}_radio.bin")));
-            line += &format!(", radio features {} ({:.0} ms)", v.len(), ms_feat.last().unwrap());
+            let t = m.timing();
+            line += &format!(", radio features {} ({:.0} ms: image side {:.0}, points {:.0}, NMS and masks {:.0})", v.len(), ms_feat.last().unwrap(), t.vision, t.decode, t.nms);
         }
         println!("{line}");
     }

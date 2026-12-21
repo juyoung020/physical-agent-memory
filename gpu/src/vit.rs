@@ -18,6 +18,7 @@ unsafe extern "C" {
     fn pam_radio_ready(m: *mut Raw) -> i32;
     fn pam_radio_error(m: *mut Raw) -> *const c_char;
     fn pam_radio_run(m: *mut Raw, rgb: *const u8) -> i32;
+    fn pam_radio_timing(m: *mut Raw, ms2: *mut f32);
     fn pam_radio_feat(m: *mut Raw) -> *mut f32;
     fn pam_radio_dim(m: *mut Raw) -> i32;
     fn pam_radio_select(m: *mut Raw, name: *const c_char);
@@ -216,7 +217,7 @@ impl Vit {
         unsafe { std::slice::from_raw_parts((self.api.feat)(self.raw), self.patches() * self.dim) }
     }
 
-    /// 마지막 run 의 등뼈 패치 토큰(raw, [ph · pw][1152])
+    /// 마지막 run 의 등뼈 패치 토큰(raw, [ph · pw][1152]). 부를 때 GPU 에서 내려받는다
     pub fn raw(&self) -> &[f32] {
         unsafe { std::slice::from_raw_parts(pam_radio_raw(self.raw), self.patches() * 1152) }
     }
@@ -247,6 +248,13 @@ impl Vit {
             let p = pam_radio_adaptor_feat_dev(self.raw, i);
             (nm == name && !p.is_null()).then(|| (p as *const f32, pam_radio_adaptor_fdim(self.raw, i) as usize))
         })
+    }
+
+    /// 마지막 run 의 단계 GPU 시간(ms): (사진 늘리기 · 패치 · 등뼈 27 층, 적응 머리 · 특징 내려받기)
+    pub fn timing(&self) -> (f32, f32) {
+        let mut m = [0f32; 2];
+        unsafe { pam_radio_timing(self.raw, m.as_mut_ptr()) };
+        (m[0], m[1])
     }
 
     /// 마지막 run 의 특징을 기준 칸 slot 에

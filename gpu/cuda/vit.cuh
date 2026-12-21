@@ -26,16 +26,19 @@ __device__ __forceinline__ void ldsm4(uint32_t* r, const void* p) {
 __device__ __forceinline__ void ldsm4t(uint32_t* r, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s_u32(p)));
 }
-__device__ __forceinline__ void mma(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+// f16 누적 mma: c 두 칸 = half2
+__device__ __forceinline__ void mmah(uint32_t* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+__device__ __forceinline__ float2 h2f2(uint32_t u) { return __half22float2(*reinterpret_cast<const half2*>(&u)); }
 __device__ __forceinline__ uint32_t pack2(float a, float b) {
     half2 h = __floats2half2_rn(a, b);
     return *reinterpret_cast<uint32_t*>(&h);
 }
 
+// 곱 누적은 f16(GeForce 텐서 코어에서 f32 누적의 두 배 속도): Q·Kᵀ 는 f16 로 누적해 f32 로, P·V 는 키 묶음(64)마다 f16 로 누적해 f32 출력에 더함
 template <int D>
 __global__ void __launch_bounds__(FW * 32) k_flash(const half* __restrict__ Q, const half* __restrict__ K, const half* __restrict__ V, half* __restrict__ O, int N, int ldo, int hd, float sl2) {
     constexpr int LD = D + 8, KD = D / 16, ND = D / 8, CH = D / 8;
@@ -80,17 +83,23 @@ __global__ void __launch_bounds__(FW * 32) k_flash(const half* __restrict__ Q, c
         const half* k = sK + buf * FKV * LD;
         const half* v = sV + buf * FKV * LD;
         float s[8][4];
+        uint32_t sh[8][2];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
+        for (int j = 0; j < 8; ++j) sh[j][0] = sh[j][1] = 0u;
 #pragma unroll
         for (int kk = 0; kk < KD; ++kk)
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 uint32_t b[4];
                 ldsm4(b, k + (j * 16 + (lane & 7) + ((lane >> 4) << 3)) * LD + kk * 16 + ((lane >> 3) & 1) * 8);
-                mma(s[2 * j], qf[kk], b[0], b[1]);
-                mma(s[2 * j + 1], qf[kk], b[2], b[3]);
+                mmah(sh[2 * j], qf[kk], b[0], b[1]);
+                mmah(sh[2 * j + 1], qf[kk], b[2], b[3]);
             }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float2 a = h2f2(sh[j][0]), c = h2f2(sh[j][1]);
+            s[j][0] = a.x, s[j][1] = a.y, s[j][2] = c.x, s[j][3] = c.y;
+        }
         const int kbase = t * FKV + (lane & 3) * 2;
         float mx[2] = {-INFINITY, -INFINITY};
 #pragma unroll
@@ -123,6 +132,9 @@ __global__ void __launch_bounds__(FW * 32) k_flash(const half* __restrict__ Q, c
         for (int j = 0; j < ND; ++j)
 #pragma unroll
             for (int e = 0; e < 4; ++e) o[j][e] *= alpha[e >> 1];
+        uint32_t oh[ND][2];
+#pragma unroll
+        for (int j = 0; j < ND; ++j) oh[j][0] = oh[j][1] = 0u;
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
             uint32_t a[4] = {pack2(s[2 * kk][0], s[2 * kk][1]), pack2(s[2 * kk][2], s[2 * kk][3]), pack2(s[2 * kk + 1][0], s[2 * kk + 1][1]), pack2(s[2 * kk + 1][2], s[2 * kk + 1][3])};
@@ -130,9 +142,14 @@ __global__ void __launch_bounds__(FW * 32) k_flash(const half* __restrict__ Q, c
             for (int jn = 0; jn < KD; ++jn) {
                 uint32_t b[4];
                 ldsm4t(b, v + (kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * LD + jn * 16 + (lane >> 4) * 8);
-                mma(o[2 * jn], a, b[0], b[1]);
-                mma(o[2 * jn + 1], a, b[2], b[3]);
+                mmah(oh[2 * jn], a, b[0], b[1]);
+                mmah(oh[2 * jn + 1], a, b[2], b[3]);
             }
+        }
+#pragma unroll
+        for (int j = 0; j < ND; ++j) {
+            const float2 a = h2f2(oh[j][0]), c = h2f2(oh[j][1]);
+            o[j][0] += a.x, o[j][1] += a.y, o[j][2] += c.x, o[j][3] += c.y;
         }
         asm volatile("cp.async.wait_group 0;\n" ::);
         __syncthreads();

@@ -26,6 +26,12 @@ __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, const uint
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
+// f16 누적 mma(GeForce 텐서 코어에서 f32 누적의 두 배 속도): c 두 칸 = half2 (행 g 의 두 열, 행 g + 8 의 두 열)
+__device__ __forceinline__ void mma16816h(uint32_t* c, const uint32_t* a, const uint32_t* b) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
 __device__ __forceinline__ float gelu(float x) { return 0.5f * x * (1.f + erff(x * 0.70710678118654752f)); }
 
 struct LoadA {
@@ -36,7 +42,7 @@ struct LoadA {
     Conv3 g;
 };
 
-template <int BM, int BN, bool CONV>
+template <int BM, int BN, bool CONV, bool A16>
 __global__ void __launch_bounds__(NT) k_gemm(LoadA la, const half* __restrict__ W, int ldw, int N, Epi e) {
     constexpr int WN = BN / 32, WM = 8 / WN;
     constexpr int WR = BM / WM;
@@ -139,6 +145,14 @@ __global__ void __launch_bounds__(NT) k_gemm(LoadA la, const half* __restrict__ 
         cp_commit();
         const half* a = sA + (kt % STAGES) * BM * LDS + (wm * WR) * LDS;
         const half* b = sB + (kt % STAGES) * BN * LDS + (wn * 32) * LDS;
+        // A16: 타일 하나(k 32)는 f16 으로 누적한 뒤 f32 누적에 더함
+        uint32_t ah[MT][4][2];
+        if constexpr (A16) {
+#pragma unroll
+            for (int i = 0; i < MT; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) ah[i][j][0] = ah[i][j][1] = 0u;
+        }
 #pragma unroll
         for (int ks = 0; ks < BK; ks += 16) {
             uint32_t af[MT][4], bf[4][2];
@@ -153,7 +167,23 @@ __global__ void __launch_bounds__(NT) k_gemm(LoadA la, const half* __restrict__ 
 #pragma unroll
             for (int i = 0; i < MT; ++i)
 #pragma unroll
-                for (int j = 0; j < 4; ++j) mma16816(acc[i][j], af[i], bf[j]);
+                for (int j = 0; j < 4; ++j) {
+                    if constexpr (A16)
+                        mma16816h(ah[i][j], af[i], bf[j]);
+                    else
+                        mma16816(acc[i][j], af[i], bf[j]);
+                }
+        }
+        if constexpr (A16) {
+#pragma unroll
+            for (int i = 0; i < MT; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+#pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        const float2 f = __half22float2(*reinterpret_cast<const half2*>(&ah[i][j][r]));
+                        acc[i][j][2 * r] += f.x, acc[i][j][2 * r + 1] += f.y;
+                    }
         }
     }
     cp_wait<0>();
@@ -189,16 +219,23 @@ __global__ void __launch_bounds__(NT) k_gemm(LoadA la, const half* __restrict__ 
 }
 
 int g_sms = 0;
-template <int BM, int BN, bool CONV>
-void launch(const LoadA& la, const half* W, int ldw, int N, const Epi& e, cudaStream_t st) {
+template <int BM, int BN, bool CONV, bool A16>
+void launch2(const LoadA& la, const half* W, int ldw, int N, const Epi& e, cudaStream_t st) {
     static bool attr = false;
     const int smem = STAGES * (BM + BN) * LDS * int(sizeof(half));
     if (!attr) {
-        cudaFuncSetAttribute(k_gemm<BM, BN, CONV>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        cudaFuncSetAttribute(k_gemm<BM, BN, CONV, A16>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
         attr = true;
     }
     dim3 grid(cdiv(N, BN), unsigned(cdiv(la.M, BM)));
-    k_gemm<BM, BN, CONV><<<grid, NT, smem, st>>>(la, W, ldw, N, e);
+    k_gemm<BM, BN, CONV, A16><<<grid, NT, smem, st>>>(la, W, ldw, N, e);
+}
+template <int BM, int BN, bool CONV>
+void launch(const LoadA& la, const half* W, int ldw, int N, const Epi& e, cudaStream_t st) {
+    if (e.acc16)
+        launch2<BM, BN, CONV, true>(la, W, ldw, N, e, st);
+    else
+        launch2<BM, BN, CONV, false>(la, W, ldw, N, e, st);
 }
 template <bool CONV>
 void dispatch(const LoadA& la, const half* W, int ldw, int N, const Epi& e, cudaStream_t st) {

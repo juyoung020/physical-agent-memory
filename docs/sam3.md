@@ -47,19 +47,37 @@ Timing (RTX 5070 Ti, 640 × 480, 9 prompts): from features 150–330 ms per fram
 | `everything`, 32 × 32, predicted IoU > 0.7 | 8.4 | 14/24 | 68 | 650 |
 | `everything`, 32 × 32, stability ≥ 0.92, IoU > 0.75 | 19.0 | 18/24 | 168 | 660 |
 | **`everything`, 32 × 32, stability ≥ 0.9 (default in the map)** | 22.6 | **20/24** (2/2 · 6/6 · 11/14 · 0 · 1/1) | 201 | 665 |
+| `everything`, 16 × 16, stability ≥ 0.9 | 16.9 | 20/24 (2/2 · 6/6 · 11/14 · 0 · 1/1) | 145 | 113 |
 | `everything`, 32 × 32, stability ≥ 0.9, IoU > 0.7 | 26.7 | 20/24 | 240 | 670 |
 | `everything`, 32 × 32, stability ≥ 0.85, IoU > 0.6 | 42.5 | 23/24 (2/2 · 6/6 · 14/14 · 0 · 1/1) | 387 | 700 |
 
 ## In the live map (default segmenter)
 
-`ondevice` on the PC segments with C-RADIOv4 → SAM 3 when `models/sam3` and `models/radio/C-RADIOv4-SO400M/adaptors.safetensors` are present (`pipeline/src/seg.rs`, `RadioSam3`): the RADIO backbone (`gpu::vit::Vit::open_at(…, 1152, 1152)`, the photo stretched like the official SAM 3 processor) gives the `sam3` adaptor output, and `Sam3::everything` runs the 32 × 32 point grid on it in batches of 16 points, with stability ≥ 0.9 instead of 0.95 (`RADIO_SAM3_AMG`; the table above: 14 → 20 of 24 marked objects). Only SAM 3's tracker neck and mask decoder are loaded (`Opts::everything`, no text prompts). `--seg models/fastsam/FastSAM-x.safetensors` selects FastSAM-x.
+`ondevice` on the PC segments with C-RADIOv4 → SAM 3 when `models/sam3` and `models/radio/C-RADIOv4-SO400M/adaptors.safetensors` are present (`pipeline/src/seg.rs`, `RadioSam3`): the RADIO backbone (`gpu::vit::Vit::open_at(…, 1152, 1152)`, the photo stretched like the official SAM 3 processor) gives the `sam3` adaptor output, and `Sam3::everything` runs a 32 × 32 point grid on it in batches of 16 points, with stability ≥ 0.9 instead of 0.95 (`RADIO_SAM3_AMG`). Only SAM 3's tracker neck and mask decoder are loaded (`Opts::everything`, no text prompts). `--seg models/fastsam/FastSAM-x.safetensors` selects FastSAM-x.
 
-Point-grid speed, 10 frames from features, outputs byte-identical before and after (GPU shared with another job at 60–90 %, so the times are upper bounds):
+Every 20 keyframes and at the end `ondevice` logs the mean time per keyframe of each stage: RADIO (backbone and adaptor heads, GPU time), SAM 3 (image side, point decoding, NMS and the kept masks at photo size), names and identity. `sam3_run` prints the SAM 3 split per frame and `vit_dump` the RADIO split.
 
-| | ms / frame |
-|---|---|
-| before: every point projects the image side again, tokens built per batch, stability on all masks, all candidate logits kept | 3072 |
-| after: first-layer image projections once per image, grid tokens built once, stability only for masks past the IoU threshold, kept masks decoded again instead of storing every candidate | 620–1040 |
+Replays of the four desk recordings (RTX 5070 Ti, nothing else on the GPU, no per-frame tracking pass): RADIO 115 ms (backbone 97, adaptor heads 18), SAM 3 350 ms (image side 8, 1024-point decoding 332, NMS and masks 10), names and identity 8 ms. With 16 × 16 points SAM 3 takes 98 ms.
+
+### Point grid size
+
+The 10 marked wrist frames above, C-RADIOv4 `sam3` features from PAM's own RADIO port (identical results to the official reference features at 32 × 32: 22.6 masks per frame, 20/24), stability ≥ 0.9. RTX 5070 Ti with nothing else on the GPU, median of the 10 frames; "points" is the point decoding, "total" adds the image side (6 ms) and NMS with the kept masks (8–16 ms). Best IoU = mean over the 24 marked objects of the best mask box IoU.
+
+| grid | points | masks / frame | recall | other masks | best IoU | points ms | total ms |
+|---|---|---|---|---|---|---|---|
+| 12 × 12 | 144 | 13.3 | 18/24 | 111 | 0.655 | 47 | 61 |
+| 16 × 16 | 256 | 16.9 | **20/24** | 145 | 0.726 | 83 | 100 |
+| 20 × 20 | 400 | 17.7 | 19/24 | 153 | 0.723 | 127 | 145 |
+| 24 × 24 | 576 | 19.3 | 21/24 | 167 | 0.743 | 183 | 202 |
+| **32 × 32 (default)** | 1024 | 22.6 | 20/24 | 201 | 0.723 | 331 | 352 |
+
+On the marked frames 16 × 16 finds the same objects as 32 × 32 and drops background pieces; on the four desk recordings it loses three real objects (a second battery pack, a small LED device, and the calculator, which joins the notebook next to it), see [docs/objects.md](objects.md). A second pass at 32 × 32 spacing inside the masks whose box is longer than 35 % of the photo width adds 180–550 points and 60–180 ms a keyframe and keeps the calculator joined; the full second pass (also inside low-score masks and outside every mask, 1276 points, 430 ms) separates it. Two other ways to spend fewer points, measured on the official reference features, match a uniform grid of the same size at extra cost, so the grid stays uniform: skipping grid points inside an already kept mask (32 × 32 processed coarse to fine: 489 points, 20/24, best IoU 0.691) and points at the centres of SLIC clusters of the SAM 3 image embedding (256 points: 20/24, best IoU 0.709; 529 points: 20/24, 0.722).
+
+RADIO at 1152², same GPU, idle: 114 ms a frame (GPU: backbone 98 ms, the three adaptor heads and their copies to the host 16 ms; fp16 accumulation, [docs/identity.md](identity.md)). RADIO at 1024² or 896² with the `sam3` features resized to 72 × 72 is faster (115 · 83 ms with fp32 accumulation) but finds 16/24 and 15/24 marked objects. The backbone patch tokens (24 MB) go to the host only when `Vit::raw` asks for them.
+
+### Point-grid kernels
+
+The point decoder projects the image side of the first layer once per image, builds the grid tokens once, checks stability only for masks past the IoU threshold and decodes the kept masks again instead of storing every candidate. The image tokens' layer norm, f32 residual copy and position add run as one kernel, and so do the upscaling layer norm and GELU; their output is byte-identical to the separate kernels (32 × 32, idle RTX 5070 Ti: 378 → 352 ms a frame). Batches of 32 points give the same bytes in 319 ms with 0.4 GB more GPU memory (5 % on an RTX 3060).
 
 GPU memory in `ondevice`: about 4.7 GB with RADIO → SAM 3 (SAM 3 about 1.8 GB, the 1152 RADIO pass and the identity RADIO pass the rest), 1.9 GB with FastSAM-x.
 
@@ -79,3 +97,16 @@ GPU memory in `ondevice`: about 4.7 GB with RADIO → SAM 3 (SAM 3 about 1.8 GB,
 | ring | model | RADIO → SAM 3 | 7/10 | 15 | 30 | 23 | 3/7 | 2.5 | 0.774 | 0.818 |
 
 Time per frame in these runs (GPU shared with other jobs): RADIO 264–410 ms, point grid 710–1206 ms. The point grid's GPU kernels for one frame take about 360 ms (Nsight Systems, batches of 16 points).
+
+`arm/gate.sh desk clutter` with the 32 × 32 grid (fp32-accumulating RADIO) and the 16 × 16 grid (fp16-accumulating RADIO), 2026-12-22, same columns as above (the memory takes 10 frames a second, so the frames that reach the segmenter differ with its speed):
+
+| scene | depth | grid | found | extra | xy mm | z mm | names |
+|---|---|---|---|---|---|---|---|
+| desk | true | 16 × 16 | 10/10 | 6 | 12 | 8 | 10/10 |
+| desk | true | 32 × 32 | 10/10 | 4 | 10 | 8 | 10/10 |
+| desk | model | 16 × 16 | 10/10 | 9 | 17 | 16 | 9/10 |
+| desk | model | 32 × 32 | 10/10 | 7 | 17 | 15 | 9/10 |
+| clutter | true | 16 × 16 | 16/18 | 8 | 10 | 8 | 14/16 |
+| clutter | true | 32 × 32 | 16/18 | 8 | 10 | 7 | 16/16 |
+| clutter | model | 16 × 16 | 16/18 | 6 | 20 | 18 | 13/16 |
+| clutter | model | 32 × 32 | 16/18 | 6 | 21 | 18 | 14/16 |

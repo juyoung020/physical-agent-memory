@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `ondevice` logs the time per keyframe of each RADIO → SAM 3 stage (RADIO backbone and adaptor heads, SAM 3 image side, point decoding, NMS and masks, names and identity) every 20 keyframes; `sam3_run` and `vit_dump` print the same split.
 - `pam-arm move <object> --to <x mm> <y mm> [--go]`: one command moves an object of the live map to another place, from planning to the check on the map, and `pam-arm rest` brings the arm home ([docs/real-arm.md](docs/real-arm.md#move-an-object)).
 - `pam-arm movebench <plan.txt> [--map off|on]`: the arm moves desk objects itself between two sweeps, with the map off or on meanwhile, and the map is scored: found, same id at the new place, old place cleared, untouched objects lost, extra objects, and times (docs/dynamic_bench.md).
 - The `dev-fast` profile for the edit loop: a one-line change rebuilds in about 10 s instead of 2 minutes, and `cargo test --profile dev-fast` reuses the build ([docs/setup.md](docs/setup.md#fast-edit-loop)).
@@ -189,6 +190,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- The SAM 3 point decoder runs its layer norms and element steps as fused kernels with byte-identical masks, 7 % faster.
+- RADIO copies its backbone patch tokens to the host only when they are asked for (24 MB less per frame).
+- RADIO runs about 25 % faster: its tensor cores accumulate in fp16, with the same head outputs (per-patch cosine ≥ 0.9999).
 - The viewer draws two pixels per screen pixel at high quality on ordinary monitors too, and an open page reloads itself when the viewer was rebuilt.
 - `pick-real` and `plan pick` plan in about 1–2 s next to a crowded memory (were 10–30 s): the physics includes only the objects near the candidate paths, with the same plans and verdicts ([docs/real-arm.md](docs/real-arm.md#real-pick)).
 - The setup guide covers Linux (Ubuntu 22.04) next to Windows, with no environment variables to set ([docs/setup.md](docs/setup.md)).
