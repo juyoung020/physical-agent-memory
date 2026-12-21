@@ -81,4 +81,4 @@ Details: `docs/sim.md`, `docs/agent-cli.md`.
 
 ## Real arm
 
-Moving the real arm needs the user's confirmation every time; see `CLAUDE.md` (팔 · 카메라 · GPU). Real inputs read the wrist camera calibration `arm/calib/so101.json` (`pam-arm calib`, docs/calibration.md).
+Moving the real arm is allowed without asking (user, 2026-12-21): announce the move, keep the planner collision check, end at the rest pose with torque off, and agree the time with any other session using the arm; see `CLAUDE.md` (팔 · 카메라 · GPU). Real inputs read the wrist camera calibration `arm/calib/so101.json` (`pam-arm calib`, docs/calibration.md).
