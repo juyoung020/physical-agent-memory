@@ -30,7 +30,7 @@ target/release/ondevice view <memory_dir> [--port 8080] [--bind 127.0.0.1] [--se
 
 ## 팔(SO-101)
 
-- 모델은 `assets/robot/`(robot.json 링크 · 관절 트리 + 메쉬마다 GLB, 바이너리에 넣음). MJCF(`~/skillarm/models/so101/so101_task_robot.xml`)에 손목 D435 와 고정대(`kin/assets/d435_wrist_mount.stl`, 집게 틀 mm: 3d 모델링 고정대 + 데이터시트 카메라 상자)를 붙여 `cargo run -p pam-kin --example viewer_assets` 로 만든다. `"mount": "fixed"` = 받침이 세계에 고정된 팔.
+- 모델은 `assets/robot/`(robot.json 링크 · 관절 트리 + 메쉬마다 GLB, 바이너리에 넣음). MJCF(`kin/so101/so101_task_robot.xml`)에 손목 D435 와 고정대(`kin/assets/d435_wrist_mount.stl`, 집게 틀 mm: 3d 모델링 고정대 + 데이터시트 카메라 상자)를 붙여 `cargo run -p pam-kin --example viewer_assets` 로 만든다. `"mount": "fixed"` = 받침이 세계에 고정된 팔.
 - 관절값은 장면 스트림(MMF1) 머리 뒤에 붙어 온다: 머리 크기 칸 = 176 + 4 + 4 × 관절 수, 176 바이트 뒤 u32 관절 수 · f32 rad(`kin::JOINTS` 차례, 관절 영점 보정을 더한 값). 관절값이 없는 장면은 머리 176 바이트 그대로.
 - `ondevice` 는 받은 장면마다 pose.json 에 `arm` {q, R, pos}(받침 자세 = 받은 위치의 세계 → 지도 좌표, 관절값)을 싣는다. 페이지는 팔을 그 받침 자세에 놓고 관절을 그 값으로 돌린다: 그린 손목 카메라가 그 장면 카메라 자리에 온다. 연결 직후 서버는 위치를 view 보다 먼저 보내고, 페이지는 그 위치로 팔을 바로 놓는다(입력이 끝나 위치가 더 오지 않는 실행에서도 팔이 보임).
 - 관절 · 받침 자세 · 집은 물체 자세는 자세가 올 때(약 10 Hz) 뛰지 않고 화면 주기마다 새 값 쪽으로 다가간다(손카메라와 같은 시간 상수: 자세 간격 × 0.7, 25–100 ms).

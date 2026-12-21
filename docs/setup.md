@@ -1,0 +1,148 @@
+# Setup
+
+From a fresh clone to (1) the simulated desk demo and (2) the live desk map from the real SO-101 arm with its wrist RealSense D435, on one Windows PC with an NVIDIA GPU. The pipeline is the default one: C-RADIOv4 → SAM 3 masks, object identity from RADIO's DINOv3 head, object names from RADIO's SigLIP2-giant head, AdaPoinTr shape completion, Depth Anything 3 depth in the simulation and the D435 depth on the real arm.
+
+Commands below are for a Windows command prompt (`cmd.exe`); single commands work the same in PowerShell. The live map pipes binary data from one program into another, which needs `cmd.exe` (Windows PowerShell 5.1 turns piped program output into text).
+
+## 1. What the PC needs
+
+| | Version | Notes |
+|---|---|---|
+| Windows | 10 or 11, x64 | |
+| NVIDIA GPU | RTX 50 series (built for `sm_120`) | Tested on an RTX 5070 Ti 16 GB. The sim demo uses about 6.5 GB of GPU memory, the live map about 5 GB. Another generation: set `PAM_CUDA_ARCH` before building (e.g. `89` for RTX 40, `86` for RTX 30; only `120` is tested). |
+| NVIDIA driver | one that supports your CUDA Toolkit | Tested with 621.47. |
+| Visual Studio 2022 Build Tools | MSVC v143 (tested 14.44) + Windows SDK | Install the "Desktop development with C++" workload. |
+| CUDA Toolkit | 12.8 or newer (tested 13.4) | The installer sets `CUDA_PATH`; `PAM_CUDA` overrides it. |
+| Rust | stable 1.92 or newer (tested 1.99; the `ort` crate needs 1.92), from [rustup.rs](https://rustup.rs) | Default `x86_64-pc-windows-msvc` toolchain. |
+| MuJoCo | 4.0.1 | Download `mujoco-4.0.1-windows-x86_64.zip` from [the MuJoCo releases](https://github.com/google-deepmind/mujoco/releases/tag/4.0.1) and unpack it so that `%USERPROFILE%\mujoco-4.0.1\include\mujoco\mujoco.h` exists (another folder: set `PAM_MUJOCO`). The build copies `mujoco.dll` next to the programs. |
+| Git | any | |
+| Disk | about 10 GB | 7.3 GB of model files and sim objects, about 2 GB for the build. |
+| Internet | for the build and the first `pam-arm models fetch` | The `ort` crate downloads ONNX Runtime while building. |
+
+For the real arm, also: the RealSense SDK 2.0 v2.59.2 (section 5).
+
+## 2. Clone and build
+
+```
+git clone https://github.com/juyoung020/physical-agent-memory
+cd physical-agent-memory
+cargo build --release -p pam-arm -p ondevice
+```
+
+The first build takes 5–15 minutes (CUDA kernels). It makes `target\release\pam-arm.exe` and `target\release\ondevice.exe`. A missing MuJoCo or CUDA Toolkit stops the build with a one-line message naming the folder it looked in.
+
+## 3. Model files, arm meshes and sim objects
+
+None of these are in git. One command lists what the default pipeline, the arm and the simulation need, and where each file was found:
+
+```
+target\release\pam-arm models
+```
+
+### Hugging Face access for SAM 3
+
+`facebook/sam3` is gated. Once per account:
+
+1. Sign in at [huggingface.co](https://huggingface.co), open [facebook/sam3](https://huggingface.co/facebook/sam3) and accept its license (access is granted after Meta's review).
+2. Make a read token under Settings → Access Tokens.
+3. Give it to `pam-arm` in the same window: `set HF_TOKEN=hf_...` (PowerShell: `$env:HF_TOKEN="hf_..."`). A token saved by `hf auth login` works too.
+
+The token is sent only to `huggingface.co`. `pam-arm models check --remote` asks every source for its size without downloading and shows a gated file without access as `HTTP 401` or `403`.
+
+### Fetch
+
+```
+target\release\pam-arm models fetch
+```
+
+Model files go to `%ONDEVICE_MODELS%` if set, otherwise to the repository's `models\` (`--to <folder>` picks another folder; then set `ONDEVICE_MODELS` to it). Each file is downloaded to `<file>.part` and checked against its size and SHA-256; an interrupted download resumes when the command runs again. Files already present anywhere in the model folders are skipped.
+
+| File | Size | Source | Made how |
+|---|---|---|---|
+| `models/sam3/model.safetensors`, `vocab.json`, `merges.txt`, `LICENSE` | 3.44 GB | [facebook/sam3](https://huggingface.co/facebook/sam3) (gated) | downloaded |
+| `models/radio/C-RADIOv4-SO400M/model.safetensors` | 1.72 GB | [nvidia/C-RADIOv4-SO400M](https://huggingface.co/nvidia/C-RADIOv4-SO400M) | downloaded |
+| `models/radio/C-RADIOv4-SO400M/adaptors.safetensors` | 172 MB | `c-radio_v4-so400m_half.pth.tar` in the same repository | the `sam3`, `dino_v3_7b` and `siglip2-g` adaptor heads read out of the PyTorch checkpoint by byte ranges (343 MB of its 1.2 GB), F32 → F16 ([identity.md](identity.md#backbone)) |
+| `models/siglip2-g/vision_head.safetensors` | 113 MB | [google/siglip2-giant-opt-patch16-384](https://huggingface.co/google/siglip2-giant-opt-patch16-384) | `vision_model.head.*`, `logit_scale`, `logit_bias` read out of its two safetensors files by byte ranges |
+| `models/depth/da3_large.safetensors` | 1.64 GB | [depth-anything/DA3-LARGE-1.1](https://huggingface.co/depth-anything/DA3-LARGE-1.1) | downloaded (the simulation's depth; the real arm uses the D435 depth) |
+| `models/complete/adapointr_pcn.safetensors` | 130 MB | `AdaPoinTr_PCN.pth` from the [PoinTr](https://github.com/yuxumin/PoinTr) model zoo (Google Drive) | `base_model.*` read out of the training checkpoint by byte ranges, F32 |
+| `kin/so101/assets/*.stl` (13 files) | 16 MB | [TheRobotStudio/SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100) `Simulation/SO101/assets` | downloaded; the arm's MJCF is `kin/so101/so101_task_robot.xml` |
+| `data/sim/gso/<object>/` (17 objects) | 185 MB | [Google Scanned Objects](https://app.gazebosim.org/GoogleResearch/fuel/collections/Scanned%20Objects%20by%20Google%20Research) on Gazebo Fuel | every object named in `arm/scenes/*.txt`, unzipped |
+
+The SigLIP2-giant name vectors (`vocab/siglip2-g/indoor.voc`, `structural.voc`) are in the repository.
+
+Each converted file is checked against the SHA-256 of the file the pipeline was validated with, so a conversion gives the same bytes on every PC. `pam-arm models ls <file or URL>` lists the tensors of a PyTorch checkpoint or a safetensors file.
+
+Google Drive sometimes answers with a "quota exceeded" page instead of `AdaPoinTr_PCN.pth`. `pam-arm` then names the Drive page; download the file there in a browser and convert it from disk:
+
+```
+target\release\pam-arm models fetch --only adapointr --src %USERPROFILE%\Downloads\AdaPoinTr_PCN.pth
+```
+
+`pam-arm models fetch --optional` also fetches the files of the other segmenter and the viewer's text search: `fastsam/FastSAM-x.safetensors` (converted from Ultralytics `FastSAM-x.pt` v8.3.0, F16 → F32) and the SigLIP2-base ONNX files from [onnx-community/siglip2-base-patch32-256-ONNX](https://huggingface.co/onnx-community/siglip2-base-patch32-256-ONNX). `--only <text,...>` fetches only the files whose path contains one of the texts.
+
+Run `target\release\pam-arm models` again: it ends with `all default files present`.
+
+## 4. Simulation demo
+
+```
+target\release\pam-arm view arm\scenes\desk.txt
+```
+
+Open http://127.0.0.1:8092/ in a browser. The wrist camera of the simulated SO-101 sweeps a desk with ten scanned objects; the map, the objects with their names and completed shapes, and the arm at each frame's joint angles appear as the sweep goes. The memory is saved to `data\memory\view_desk\` and the log to `data\memory\view_desk.log`. The command ends when the sweep ends; the viewer stays up until Ctrl-C.
+
+```
+target\release\pam-arm view arm\scenes\pick.txt --pick 0
+```
+
+maps a smaller desk and then picks object 0 in the physics. More: [sim.md](sim.md), agent commands: [agent-cli.md](agent-cli.md).
+
+## 5. Real arm and wrist D435
+
+### Hardware
+
+- An SO-101 follower arm ([LeRobot SO-101](https://huggingface.co/docs/lerobot/so101)) with six Feetech STS3215 servos, IDs 1–6 (shoulder pan, shoulder lift, elbow, wrist flex, wrist roll, gripper) on one bus at 1 Mbps, through the bus servo adapter's USB serial port. IDs and baud rate are set once per servo as in the LeRobot assembly guide.
+- Joint zeros: PAM reads raw servo ticks. Ticks 2047 on joints 1–5 are the MJCF's zero pose, so the horns go on at the servo's middle position as in the LeRobot assembly guide; the remaining few degrees per joint are solved by `pam-arm calib` (step 4 below). The gripper's closed jaws are tick 1333 on the arm the defaults were measured on (`GRIP_TICK0` in `kin/src/lib.rs`).
+- A RealSense D435 upright on the printed wrist mount, tilted 36° down, as in `kin/so101/so101_task_robot.xml`. `arm/calib/so101.json` holds the camera pose and lens for that mount; another mount needs its own `cam_pos` / `cam_xyaxes` ([calibration.md](calibration.md#the-file)).
+- The D435 on USB 2 at 640 × 480, 15 fps colour and depth is the supported setup (USB 3 runs the same settings).
+
+### Software
+
+Install the RealSense SDK 2.0 v2.59.2 for Windows: `RealSense.SDK-WIN10-2.59.2.11152.exe` from [the librealsense v2.59.2 release](https://github.com/realsenseai/librealsense/releases/tag/v2.59.2). `pam-arm camera` loads `realsense2.dll` from the first of: `--lib <dll>`, `%PAM_REALSENSE%`, `C:\Program Files (x86)\Intel RealSense SDK 2.0\bin\x64\`, `C:\Program Files (x86)\RealSense SDK 2.0\bin\x64\`, `C:\Program Files\RealSense SDK 2.0\bin\x64\`, a source build in `C:\tools\librealsense\build\Release\` ([real-arm.md](real-arm.md#camera-server)), then `PATH`.
+
+### Steps
+
+Each server runs in its own window; stop them with Ctrl-C.
+
+1. **Serial port.** Plug in the servo adapter and find its port in Device Manager → Ports (COM & LPT), e.g. `COM12`.
+2. **Servo server** (window 1): `target\release\pam-arm servo COM12`. It reads all six servos once (it stops with a message if one does not answer) and serves joint states on 127.0.0.1:7755 ([real-arm.md](real-arm.md#servo-server)). It moves nothing by itself.
+3. **Camera check, then camera server** (window 2):
+   ```
+   target\release\pam-arm camera --check
+   target\release\pam-arm camera
+   ```
+   `--check` prints the camera's name, serial number, firmware and USB type and the size of one colour and depth frame (640 × 480), then exits. The server serves colour + aligned depth on 127.0.0.1:7756.
+4. **Calibrate the joint zeros** once per arm (window 3): with the servo torque off so the joints turn by hand, move the arm to 20 or more still poses over the desk, 1–2 s each, for about three minutes:
+   ```
+   target\release\pam-arm calib --live --calib arm\calib\so101.json --out arm\calib\so101.json
+   ```
+   It solves the joint zeros from the D435 depth and writes `arm\calib\so101.json` ([calibration.md](calibration.md#depth-camera-d435)).
+5. **Live map** (window 3, `cmd.exe`):
+   ```
+   target\release\pam-arm --live --arm 127.0.0.1:7755 --depth cam | target\release\ondevice --stream - --scene-vox 0.002 --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out data\memory\desk --serve 8092
+   ```
+   Open http://127.0.0.1:8092/ in a browser and move the arm over the desk. The map, objects, names and shapes build up as in the demo; the memory is saved to `data\memory\desk\`. This path reads the servos and the camera only.
+
+Moving the arm from PAM (`pam-arm pick-real`) is described in [real-arm.md](real-arm.md#real-pick).
+
+## Messages and what they mean
+
+| Message | Do |
+|---|---|
+| `MuJoCo 4.0.1 not found at <folder>` (build) | Unpack the MuJoCo zip there or set `PAM_MUJOCO` (section 1). |
+| `CUDA Toolkit not found` (build) | Install the CUDA Toolkit or set `PAM_CUDA`. |
+| `model file <file> not found (looked in: ...)` | `pam-arm models fetch`. |
+| `<path>: robot mesh missing` · `sim object mesh missing` · `depth model not found` | `pam-arm models fetch`. |
+| `... HTTP 401: gated; accept the license at https://huggingface.co/facebook/sam3 ...` | Section 3, Hugging Face access. |
+| `Google Drive refused the download` | Download `AdaPoinTr_PCN.pth` in a browser and use `--src` (section 3). |
+| `cannot load librealsense: <path>` | Install the RealSense SDK or pass `--lib`. |
+| `no RealSense camera found` | Check the USB cable; close other programs that use the camera (RealSense Viewer). |

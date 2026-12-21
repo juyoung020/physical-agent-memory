@@ -1,4 +1,6 @@
-//! `pam-arm camera [--lib <realsense2 라이브러리>]`: 손목 D435 카메라 서버(127.0.0.1:7756). librealsense 2 의 C API 를 실행 때 불러 쓴다.
+//! `pam-arm camera [--lib <realsense2 라이브러리>] [--check]`: 손목 D435 카메라 서버(127.0.0.1:7756). librealsense 2 의 C API 를 실행 때 불러 쓴다.
+//! 라이브러리 찾는 차례: `--lib`, `$PAM_REALSENSE`, (윈도) RealSense SDK 2.0 설치 폴더의 bin/x64/realsense2.dll, 소스 빌드 C:/tools/librealsense, 그다음 PATH.
+//! `--check`: 카메라 하나를 열어 이름 · 일련번호 · 펌웨어 · USB 종류와 한 장의 컬러 · 깊이 크기를 찍고 끝낸다(서버는 띄우지 않음).
 //!
 //! 컬러 · 깊이 640 × 480 초당 15 장(USB 2 에서도 되는 설정), 깊이는 librealsense 의 align 으로 컬러 화소에 맞춘다.
 //! 요청 한 줄(`frame`)마다 요청 뒤에 찍힌 다음 장을 보낸다: 머리 한 줄 `{"bytes": JPEG 길이, "depth_bytes": 640·480·2, "t": 찍은 시각, "pos_at_frame": [틱 6]}`
@@ -47,6 +49,12 @@ struct Rs {
     get_frame_height: unsafe extern "C" fn(P, *mut Err) -> c_int,
     get_frame_stride_in_bytes: unsafe extern "C" fn(P, *mut Err) -> c_int,
     release_frame: unsafe extern "C" fn(P),
+    query_devices: unsafe extern "C" fn(P, *mut Err) -> P,
+    get_device_count: unsafe extern "C" fn(P, *mut Err) -> c_int,
+    create_device: unsafe extern "C" fn(P, c_int, *mut Err) -> P,
+    supports_device_info: unsafe extern "C" fn(P, c_int, *mut Err) -> c_int,
+    get_device_info: unsafe extern "C" fn(P, c_int, *mut Err) -> *const c_char,
+    pipeline_stop: unsafe extern "C" fn(P, *mut Err),
     get_error_message: unsafe extern "C" fn(Err) -> *const c_char,
     free_error: unsafe extern "C" fn(Err),
 }
@@ -88,7 +96,7 @@ impl Rs {
     fn load(path: &str) -> Result<Rs, String> {
         let m = dl::open(path);
         if m.is_null() {
-            return Err(format!("librealsense 를 못 읽음: {path} (빌드 방법 docs/real-arm.md)"));
+            return Err(format!("cannot load librealsense: {path} (install the RealSense SDK 2.0 v2.59, or pass --lib / set PAM_REALSENSE; docs/setup.md)"));
         }
         macro_rules! f {
             ($n:literal) => {{
@@ -120,6 +128,12 @@ impl Rs {
             get_frame_height: f!("rs2_get_frame_height"),
             get_frame_stride_in_bytes: f!("rs2_get_frame_stride_in_bytes"),
             release_frame: f!("rs2_release_frame"),
+            query_devices: f!("rs2_query_devices"),
+            get_device_count: f!("rs2_get_device_count"),
+            create_device: f!("rs2_create_device"),
+            supports_device_info: f!("rs2_supports_device_info"),
+            get_device_info: f!("rs2_get_device_info"),
+            pipeline_stop: f!("rs2_pipeline_stop"),
             get_error_message: f!("rs2_get_error_message"),
             free_error: f!("rs2_free_error"),
         })
@@ -217,12 +231,28 @@ impl Frames {
     }
 }
 
-pub fn run(v: &[String]) -> Result<(), String> {
-    let default = if cfg!(windows) { "C:/tools/librealsense/build/Release/realsense2.dll" } else { "librealsense2.so" };
-    let lib = v.iter().position(|x| x == "--lib").and_then(|i| v.get(i + 1)).cloned().or_else(|| std::env::var("PAM_REALSENSE").ok()).unwrap_or_else(|| default.into());
-    let rs = Rs::load(&lib)?;
+/// librealsense 후보: `--lib`, `$PAM_REALSENSE`, 설치 폴더들(있는 첫 파일), 마지막은 이름만(PATH 에서)
+fn lib_path(v: &[String]) -> String {
+    if let Some(p) = v.iter().position(|x| x == "--lib").and_then(|i| v.get(i + 1)).cloned().or_else(|| std::env::var("PAM_REALSENSE").ok()) {
+        return p;
+    }
+    let cands: &[&str] = if cfg!(windows) {
+        &[
+            "C:/Program Files (x86)/Intel RealSense SDK 2.0/bin/x64/realsense2.dll",
+            "C:/Program Files (x86)/RealSense SDK 2.0/bin/x64/realsense2.dll",
+            "C:/Program Files/RealSense SDK 2.0/bin/x64/realsense2.dll",
+            "C:/tools/librealsense/build/Release/realsense2.dll",
+        ]
+    } else {
+        &[]
+    };
+    cands.iter().find(|p| std::path::Path::new(p).is_file()).map(|p| p.to_string()).unwrap_or_else(|| if cfg!(windows) { "realsense2.dll" } else { "librealsense2.so" }.into())
+}
+
+/// 카메라 시작: 컬러 · 깊이 W × H · FPS, 깊이를 컬러에 맞추는 처리 줄. (pipeline, (align, queue))
+fn start(rs: &Rs) -> Result<(P, (P, P)), String> {
     let mut e: Err = std::ptr::null_mut();
-    let (pipe, queue) = unsafe {
+    unsafe {
         let ctx = (rs.create_context)(API_VERSION, &mut e);
         rs.check(e, "rs2_create_context")?;
         let pipe = (rs.create_pipeline)(ctx, &mut e);
@@ -234,60 +264,118 @@ pub fn run(v: &[String]) -> Result<(), String> {
         (rs.config_enable_stream)(cfg, STREAM_COLOR, -1, W as c_int, H as c_int, FORMAT_RGB8, FPS, &mut e);
         rs.check(e, "컬러 스트림")?;
         (rs.pipeline_start_with_config)(pipe, cfg, &mut e);
-        rs.check(e, "카메라 시작(D435 가 꽂혀 있나, 다른 프로그램이 쓰고 있지 않나)")?;
+        rs.check(e, "camera start (is the D435 plugged in and not used by another program?)")?;
         let align = (rs.create_align)(STREAM_COLOR, &mut e);
         rs.check(e, "rs2_create_align")?;
         let queue = (rs.create_frame_queue)(1, &mut e);
         rs.check(e, "rs2_create_frame_queue")?;
         (rs.start_processing_queue)(align, queue, &mut e);
         rs.check(e, "rs2_start_processing_queue")?;
-        (pipe, (align, queue))
-    };
+        Ok((pipe, (align, queue)))
+    }
+}
+
+/// 맞춘 한 장: (컬러 RGB8, 깊이 mm). 둘 중 하나라도 없으면 None
+fn grab(rs: &Rs, pipe: P, queue: (P, P)) -> Result<Option<(Vec<u8>, Vec<u16>)>, String> {
+    let mut e: Err = std::ptr::null_mut();
+    unsafe {
+        let fs = (rs.pipeline_wait_for_frames)(pipe, 5000, &mut e);
+        rs.check(e, "사진 기다리기")?;
+        (rs.process_frame)(queue.0, fs, &mut e);
+        rs.check(e, "깊이 맞추기")?;
+        let al = (rs.wait_for_frame)(queue.1, 5000, &mut e);
+        rs.check(e, "맞춘 사진")?;
+        let n = (rs.embedded_frames_count)(al, &mut e);
+        let (mut rgb, mut depth) = (None, None);
+        for i in 0..n {
+            let f = (rs.extract_frame)(al, i, &mut e);
+            if f.is_null() {
+                continue;
+            }
+            let prof = (rs.get_frame_stream_profile)(f, &mut e);
+            let (mut st, mut fm, mut ix, mut uid, mut fps) = (0, 0, 0, 0, 0);
+            (rs.get_stream_profile_data)(prof, &mut st, &mut fm, &mut ix, &mut uid, &mut fps, &mut e);
+            let (fw, fh, stride) = ((rs.get_frame_width)(f, &mut e) as usize, (rs.get_frame_height)(f, &mut e) as usize, (rs.get_frame_stride_in_bytes)(f, &mut e) as usize);
+            let data = (rs.get_frame_data)(f, &mut e) as *const u8;
+            if fw == W && fh == H && !data.is_null() {
+                if st == STREAM_COLOR {
+                    let mut v = Vec::with_capacity(W * H * 3);
+                    for y in 0..H {
+                        v.extend_from_slice(std::slice::from_raw_parts(data.add(y * stride), W * 3));
+                    }
+                    rgb = Some(v);
+                } else if st == STREAM_DEPTH {
+                    let mut v = Vec::with_capacity(W * H);
+                    for y in 0..H {
+                        let row = std::slice::from_raw_parts(data.add(y * stride), W * 2);
+                        v.extend(row.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
+                    }
+                    depth = Some(v);
+                }
+            }
+            (rs.release_frame)(f);
+        }
+        (rs.release_frame)(al);
+        Ok(rgb.zip(depth))
+    }
+}
+
+/// `--check`: 장치 정보(이름 0 · 일련번호 1 · 펌웨어 2 · USB 종류 9)와 한 장의 크기
+fn check(rs: &Rs, lib: &str) -> Result<(), String> {
+    let mut e: Err = std::ptr::null_mut();
+    println!("librealsense: {lib}");
+    unsafe {
+        let ctx = (rs.create_context)(API_VERSION, &mut e);
+        rs.check(e, "rs2_create_context")?;
+        let list = (rs.query_devices)(ctx, &mut e);
+        rs.check(e, "rs2_query_devices")?;
+        let n = (rs.get_device_count)(list, &mut e);
+        rs.check(e, "rs2_get_device_count")?;
+        if n < 1 {
+            return Err("no RealSense camera found (USB cable, or another program has it open)".into());
+        }
+        let dev = (rs.create_device)(list, 0, &mut e);
+        rs.check(e, "rs2_create_device")?;
+        let info = |k: c_int| -> String {
+            let mut e: Err = std::ptr::null_mut();
+            if (rs.supports_device_info)(dev, k, &mut e) == 0 || !e.is_null() {
+                return "?".into();
+            }
+            let p = (rs.get_device_info)(dev, k, &mut e);
+            if p.is_null() || !e.is_null() { "?".into() } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
+        };
+        let usb = info(9);
+        println!("camera: {} · serial {} · firmware {} · USB {usb}", info(0), info(1), info(2));
+    }
+    let (pipe, queue) = start(rs)?;
+    let mut got = None;
+    for _ in 0..30 {
+        if let Some(f) = grab(rs, pipe, queue)? {
+            got = Some(f);
+            break;
+        }
+    }
+    unsafe { (rs.pipeline_stop)(pipe, &mut e) };
+    let (rgb, depth) = got.ok_or("no aligned colour + depth frame in 30 tries")?;
+    let valid = depth.iter().filter(|&&d| d > 0).count();
+    println!("frame: colour {W}x{H} RGB8 ({} bytes), depth {W}x{H} Z16 aligned to colour ({:.0} % pixels with depth), {FPS} fps", rgb.len(), 100.0 * valid as f64 / depth.len() as f64);
+    println!("ok: this is the supported setup (640x480 at 15 fps works on USB 2 and USB 3)");
+    Ok(())
+}
+
+pub fn run(v: &[String]) -> Result<(), String> {
+    let lib = lib_path(v);
+    let rs = Rs::load(&lib)?;
+    if v.iter().any(|x| x == "--check") {
+        return check(&rs, &lib);
+    }
+    let (pipe, queue) = start(&rs)?;
     let a = crate::source::ArmAddr::new(crate::source::REAL_ARM)?;
     let frames = Frames::serve(&a.camera, &a.state)?;
     eprintln!("카메라 서버: D435 컬러 · 깊이 {W}×{H} {FPS} fps · {} · {lib}", a.camera);
     loop {
-        unsafe {
-            let fs = (rs.pipeline_wait_for_frames)(pipe, 5000, &mut e);
-            rs.check(e, "사진 기다리기")?;
-            (rs.process_frame)(queue.0, fs, &mut e);
-            rs.check(e, "깊이 맞추기")?;
-            let al = (rs.wait_for_frame)(queue.1, 5000, &mut e);
-            rs.check(e, "맞춘 사진")?;
-            let n = (rs.embedded_frames_count)(al, &mut e);
-            let (mut rgb, mut depth) = (None, None);
-            for i in 0..n {
-                let f = (rs.extract_frame)(al, i, &mut e);
-                if f.is_null() {
-                    continue;
-                }
-                let prof = (rs.get_frame_stream_profile)(f, &mut e);
-                let (mut st, mut fm, mut ix, mut uid, mut fps) = (0, 0, 0, 0, 0);
-                (rs.get_stream_profile_data)(prof, &mut st, &mut fm, &mut ix, &mut uid, &mut fps, &mut e);
-                let (fw, fh, stride) = ((rs.get_frame_width)(f, &mut e) as usize, (rs.get_frame_height)(f, &mut e) as usize, (rs.get_frame_stride_in_bytes)(f, &mut e) as usize);
-                let data = (rs.get_frame_data)(f, &mut e) as *const u8;
-                if fw == W && fh == H && !data.is_null() {
-                    if st == STREAM_COLOR {
-                        let mut v = Vec::with_capacity(W * H * 3);
-                        for y in 0..H {
-                            v.extend_from_slice(std::slice::from_raw_parts(data.add(y * stride), W * 3));
-                        }
-                        rgb = Some(v);
-                    } else if st == STREAM_DEPTH {
-                        let mut v = Vec::with_capacity(W * H);
-                        for y in 0..H {
-                            let row = std::slice::from_raw_parts(data.add(y * stride), W * 2);
-                            v.extend(row.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
-                        }
-                        depth = Some(v);
-                    }
-                }
-                (rs.release_frame)(f);
-            }
-            (rs.release_frame)(al);
-            let (Some(rgb), Some(depth)) = (rgb, depth) else { continue };
-            // 찍은 시각 = 내놓는 시각 − CAM_LAG_S(publish 가 JPEG 로 줄인 뒤 정함)
-            frames.publish(None, &rgb, depth)?;
-        }
+        let Some((rgb, depth)) = grab(&rs, pipe, queue)? else { continue };
+        // 찍은 시각 = 내놓는 시각 − CAM_LAG_S(publish 가 JPEG 로 줄인 뒤 정함)
+        frames.publish(None, &rgb, depth)?;
     }
 }

@@ -410,6 +410,7 @@ fn wait_done(log: &Path, child: &mut Child) -> Result<(), String> {
 }
 
 pub fn run(o: &Opt) -> Result<(), String> {
+    crate::models::require_default()?;
     let dir = PathBuf::from("data/sim").join(&o.name);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let (n, phases) = render(o, &dir)?;

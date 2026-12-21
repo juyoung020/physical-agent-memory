@@ -12,6 +12,27 @@ pub type M3 = [[f64; 3]; 3];
 
 /// 실제 책상 평면 높이(모델 틀, m). `~/skillarm/vla/data/real_depth/*/plane.json` 과 같음
 pub const DESK_Z: f64 = -0.015;
+
+/// 기본 팔 모델(MJCF): 저장소의 `kin/so101/so101_task_robot.xml`. STL 메쉬(`kin/so101/assets/`)는 git 밖이라 `pam-arm models fetch` 가 받는다
+pub fn robot_xml() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("so101").join("so101_task_robot.xml")
+}
+
+/// MJCF 가 부르는 메쉬 파일(`<compiler meshdir>` 기준)이 모두 있는지: 없으면 첫 파일과 받는 명령을 한 줄로
+pub fn check_meshes(xml: &Path, txt: &str) -> Result<(), String> {
+    let doc = roxmltree::Document::parse(txt).map_err(|e| format!("{}: {e}", xml.display()))?;
+    let dir = doc.descendants().find(|n| n.has_tag_name("compiler")).and_then(|n| n.attribute("meshdir")).unwrap_or("");
+    let base = xml.parent().unwrap_or(Path::new(".")).join(dir);
+    for m in doc.descendants().filter(|n| n.has_tag_name("mesh")) {
+        if let Some(f) = m.attribute("file") {
+            let p = base.join(f);
+            if !p.is_file() {
+                return Err(format!("{}: robot mesh missing; run `pam-arm models fetch` (docs/setup.md)", p.display()));
+            }
+        }
+    }
+    Ok(())
+}
 /// 뒤로 넘겨 뻗는 자세 씨앗(어깨 들기 · 팔꿈치 · 손목 굽힘, rad): 어깨 회전 0 에서 집게 기준점이 책상 위 3 cm,
 /// 받침 뒤 약 0.20 · 0.26 · 0.30 · 0.32 m(바깥으로 약 10 · 30 · 45 · 60° 기울어 아래를 향함)
 pub const OVER_ARMS: [[f64; 3]; 4] = [[-1.37, -1.56, -1.63], [-1.63, -1.24, -1.34], [-1.59, -1.56, -0.75], [-1.68, -1.61, -0.38]];
@@ -248,6 +269,7 @@ fn nums<const N: usize>(s: &str) -> [f64; N] {
 /// 경로의 MJCF 를 읽는다. `<include>` 는 따라가지 않는다(로봇 파일 `so101_task_robot.xml` 을 직접 준다).
 pub fn load(path: &Path) -> Result<Robot, String> {
     let txt = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    check_meshes(path, &txt)?;
     let doc = roxmltree::Document::parse(&txt).map_err(|e| e.to_string())?;
     let wb = doc.descendants().find(|n| n.has_tag_name("worldbody")).ok_or("no worldbody")?;
     let mut bodies: Vec<Body> = Vec::new();
@@ -853,9 +875,7 @@ mod tests {
     }
     #[test]
     fn project_backproject_round_trip() {
-        // 홈 폴더는 실행할 때 찾는다(윈도우 셸에는 HOME 이 없을 수 있어 USERPROFILE 로)
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).expect("HOME or USERPROFILE");
-        let xml = Path::new(&home).join("skillarm/models/so101/so101_task_robot.xml");
+        let xml = robot_xml();
         let r = load(&xml).unwrap_or_else(|e| panic!("{}: {e}", xml.display()));
         let q = [0.1, -0.2, 0.3, 1.2, -0.4, 0.5];
         let cam = r.camera(&q);

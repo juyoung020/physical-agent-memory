@@ -1150,6 +1150,9 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "common",
+ "flate2",
+ "half",
+ "hmac-sha256",
  "image",
  "ort",
  "pam-gpu",
@@ -1159,6 +1162,7 @@ dependencies = [
  "rayon",
  "serde_json",
  "slam",
+ "ureq",
 ]
 
 [[package]]

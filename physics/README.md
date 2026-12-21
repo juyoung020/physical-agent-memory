@@ -32,7 +32,7 @@ Floating-point order follows MuJoCo: no FMA contraction (`-fmad=false`), MuJoCo'
 Header `include/pamphys/plan.h`, shared library `../target/physics/libpamplan.so` (CPU only, links `libmujoco.so`).
 
 ```c
-pp_planner* p = pp_planner_create("/home/juyoung/skillarm/models/so101/real_desk.xml", 3, err, sizeof err);
+pp_planner* p = pp_planner_create("kin/so101/real_desk.xml", 3, err, sizeof err);
 pp_scene_clear(p);
 int obj = pp_scene_add_convex(p, "mug", verts, piece_nvert, npiece, pos, quat);  // convex pieces, object frame
 pp_scene_add_box(p, "eraser", half, pos, quat);
@@ -77,7 +77,7 @@ Header `include/pamphys/sim.h`: one MJCF scene stepped on the CPU path (FP64), b
 
 ```c
 char err[1000];
-pp_world* w = pp_world_load_string(xml, "/path/to/skillarm/models/so101", err, sizeof err);  // or pp_world_load(path, ...)
+pp_world* w = pp_world_load_string(xml, "kin/so101", err, sizeof err);  // or pp_world_load(path, ...)
 int mug = pp_world_id(w, 0 /* body */, "mug");
 pp_world_step(w, ctrl /* nu values, or NULL to keep */, 50);    // returns new warnings (0 = normal)
 pp_world_forward(w);                                             // optional: poses of the current state

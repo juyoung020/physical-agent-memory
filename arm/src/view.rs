@@ -79,6 +79,7 @@ pub fn pour(scene: &Path, depth: &str, robot: &Path, extra: &[String], sink: &mu
 }
 
 pub fn run(o: &Opt) -> Result<(), String> {
+    crate::models::require_default()?;
     let (mut od, mut sink, log, log_path) = viewer(o.port, &o.out)?;
     eprintln!("뷰어: http://127.0.0.1:{}/  (기억 {} · 로그 {} · 깊이 {})", o.port, o.out.display(), log_path.display(), o.depth);
     // 훑기(지도 · 물체), 그다음 --pick 이면 집기

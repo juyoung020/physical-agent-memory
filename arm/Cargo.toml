@@ -21,6 +21,11 @@ png = "0.18"
 rayon = "1"
 serde_json = { workspace = true }
 common = { path = "../common", features = ["onnx"] }
+# `pam-arm models`: 모델 · 팔 메쉬 · 시뮬 물체 받기(HTTPS, 운영체제 TLS), 받은 파일 sha256 확인, 물체 zip 풀기
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+hmac-sha256 = "1"
+flate2 = "1"
+half = "2"
 
 # ONNX Runtime: 윈도우는 DirectML 로 정적 링크, 리눅스는 실행 때 libonnxruntime.so 를 읽는다(미리 빌드된 정적 판은 glibc 2.38 이상)
 [target.'cfg(windows)'.dependencies]

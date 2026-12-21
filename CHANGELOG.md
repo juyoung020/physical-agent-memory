@@ -6,6 +6,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- One setup guide from a fresh clone on Windows to the sim demo and the real arm's live map ([docs/setup.md](docs/setup.md)).
+- `pam-arm models` lists the model files, arm meshes and sim objects the default pipeline and the simulation need and where each was found; `pam-arm models fetch` downloads the missing ones from their official sources, checks size and SHA-256, and converts the RADIO adaptor heads, the SigLIP2-giant pooling head, AdaPoinTr and FastSAM-x from their checkpoints.
+- `pam-arm camera --check` opens the D435 and prints its USB type and the size of one colour and depth frame.
+- The SigLIP2-giant name vectors are in the repository (`vocab/siglip2-g/`).
 - `sgcheck --expect <file>`: scripted scene-graph expectations (removed, held, kept, relation, moved, no moves) with the time each happened, and relation changes per object per minute; expectations for `moved_carry`, `moved_away` and `clutter` in `arm/scenes/expect/`.
 - `pick-real` looks at the pick spot before descending and at the place spot after setting down, so the live map and its scene graph see the object at both places even where no sweep looked.
 - `pick-real --mem <memory folder>`: the memory's other objects go into the pick and place plans' physics and the carry check.
@@ -171,6 +175,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- **호환 변경:** the arm model is in the repository (`kin/so101/so101_task_robot.xml`, its meshes fetched by `pam-arm models fetch`) and is the default `--robot` in place of `~/skillarm/models/so101/so101_task_robot.xml`.
+- `pam-arm camera` finds `realsense2.dll` in the RealSense SDK 2.0 install folder without `PAM_REALSENSE`.
+- A missing model file, arm mesh, sim object, MuJoCo or CUDA Toolkit stops with one line naming the file and the command that fetches it.
 - Names with `--embed radio` pool all masks of a keyframe in one pass over the pooling head (its weights are read once a keyframe, not once a mask).
 - The name size prior uses the longest side and the flat ratio only; measured thickness no longer pushes papers and cables to other names.
 - **호환 변경:** `view.json` object relations are `on` · `in` · `next_to` · `held_by` (`next_to` replaces `near`); `graph` also carries `places` and `events`.

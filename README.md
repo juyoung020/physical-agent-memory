@@ -17,7 +17,7 @@ A real pick in the viewer (2× speed): after a wrist-camera sweep builds the liv
 
 ## Features
 
-- **Pose from kinematics.** The base is fixed, so the camera pose is FK(joint angles) × the calibrated wrist camera (`kin/`, from the skillarm MJCF).
+- **Pose from kinematics.** The base is fixed, so the camera pose is FK(joint angles) × the calibrated wrist camera (`kin/`, from the SO-101 MJCF in `kin/so101/`).
 - **Depth from one photo.** MoGe-2 ViT-B depth fitted to the desk plane known from FK, then corrected by plane-sweep stereo against earlier wrist photos. On photoreal renders: objects median error 8–9 mm, coverage 99.9 %.
 - **Object memory and viewer.** The [ondevice](https://github.com/juyoung020/ondevice-scene-memory) object memory (`pipeline/`): C-RADIOv4 → SAM 3 class-agnostic segmentation (own CUDA), names from the same C-RADIOv4 pass (its SigLIP2-g head) and text search, a 2 mm point map, a scene graph. The 3D viewer runs on port 8092 and draws the arm at each frame's joint angles.
 - **Simulated desk.** Google Scanned Objects on a desk, wrist-camera sweeps that keep the camera at least 6 cm from every object, and true depth for every frame.
@@ -33,8 +33,11 @@ A real pick in the viewer (2× speed): after a wrist-camera sweep builds the liv
 
 ## Quick start
 
+New here? [docs/setup.md](docs/setup.md) goes step by step from a fresh clone on Windows (Visual Studio 2022, CUDA, Rust, MuJoCo 4.0.1) to the sim demo and the real arm's live map.
+
 ```bash
 cargo build --release -p pam-arm -p ondevice      # target/release/pam-arm, target/release/ondevice
+target/release/pam-arm models fetch               # model files, arm meshes and sim objects (SAM 3 needs HF_TOKEN, docs/setup.md)
 
 # watch a simulated desk being mapped and object 0 picked, in the viewer at http://127.0.0.1:8092/
 target/release/pam-arm view arm/scenes/pick.txt --pick 0
@@ -63,7 +66,7 @@ target/release/pam-arm --live --arm <arm>:7755 --depth cam \
   | target/release/ondevice --stream - --scene-vox 0.002 --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out data/memory/desk --serve 8092
 ```
 
-Models live in `models/` and `C:/ondevice/models` (not in git); each model file is looked up in `$ONDEVICE_MODELS`, the repository's `models/`, then `C:/ondevice/models`. Simulation details: [docs/sim.md](docs/sim.md). Agent commands: [docs/agent-cli.md](docs/agent-cli.md). Object-memory benchmark against the true scene (IoU, precision/recall/F1, mAP, position AP, size error per object): [docs/bench.md](docs/bench.md).
+Model files are not in git: `pam-arm models` lists what the default pipeline needs and where each file was found (`$ONDEVICE_MODELS`, the repository's `models/`, then `C:/ondevice/models`), and `pam-arm models fetch` downloads and converts the missing ones ([docs/setup.md](docs/setup.md#3-model-files-arm-meshes-and-sim-objects)). Simulation details: [docs/sim.md](docs/sim.md). Agent commands: [docs/agent-cli.md](docs/agent-cli.md). Object-memory benchmark against the true scene (IoU, precision/recall/F1, mAP, position AP, size error per object): [docs/bench.md](docs/bench.md).
 
 ## Results (simulation)
 
@@ -79,7 +82,7 @@ Depth benchmark on held-out photoreal scenes (default `da3`): objects median 4 m
 | Path | What |
 |---|---|
 | `arm/` | `pam-arm`: wrist camera + joints → scene stream; depth providers and multi-view stereo; simulated desk, scans, depth benchmark, checks; agent commands |
-| `kin/` | MJCF kinematics, wrist camera model, IK |
+| `kin/` | the SO-101 MJCF with the wrist D435 (`kin/so101/`), its kinematics, wrist camera model, IK |
 | `gpu/` | own CUDA kernels: MoGe-2 depth and multi-view stereo, one CUDA graph per frame each (`docs/gpu.md`) |
 | `pipeline/` | `ondevice`: object memory, point map, scene graph, viewer server |
 | `slam/`, `common/`, `viewer/sgview/` | stream format, shared pieces, viewer pages |

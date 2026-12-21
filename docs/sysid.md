@@ -10,7 +10,7 @@ The same 50 Hz joint command should move the simulated arm and the real arm the 
 | `pam-arm sysid synth [<dir>]` | fitter test: simulates the excitation program with known servo values and fits them back (default `data/sysid/synth`) |
 | `pam-arm sysid send <plan.json> [--arm host:port]` | real arm (default 127.0.0.1:7755) or twin: checks the program in the physics again, checks that the arm is at rest (every joint within 40 ticks of `real::REST`), sends it to the motion port and prints the answer with its trace path |
 
-All take `--robot <MJCF>` (default `~/skillarm/models/so101/so101_task_robot.xml`) and read the joint zeros from `arm/calib/so101.json`.
+All take `--robot <MJCF>` (default `kin/so101/so101_task_robot.xml`) and read the joint zeros from `arm/calib/so101.json`.
 
 ## Servo model
 

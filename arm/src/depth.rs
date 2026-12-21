@@ -350,7 +350,7 @@ impl Net {
         let path = &common::models::resolve(path)[..];
         if kind == Kind::Moge || kind == Kind::Da3 {
             if !Path::new(path).exists() {
-                return Err(format!("{path}: 파일 없음"));
+                return Err(format!("{path}: depth model not found; run `pam-arm models fetch` (docs/setup.md)"));
             }
             return Ok(Net { sess: None, gpu: None, path: path.into(), kind, unaligned: 0, da3: None, mvf: false });
         }

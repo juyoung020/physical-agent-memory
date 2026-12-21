@@ -6,7 +6,7 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda");
     println!("cargo:rerun-if-env-changed=PAM_CUDA");
     println!("cargo:rerun-if-env-changed=PAM_CUDA_ARCH");
-    let cuda = std::env::var("PAM_CUDA").or_else(|_| std::env::var("CUDA_PATH")).expect("CUDA 를 찾지 못함: PAM_CUDA 또는 CUDA_PATH");
+    let cuda = std::env::var("PAM_CUDA").or_else(|_| std::env::var("CUDA_PATH")).expect("CUDA Toolkit not found: install CUDA 12.8 or newer (sets CUDA_PATH) or set PAM_CUDA (docs/setup.md)");
     let arch = std::env::var("PAM_CUDA_ARCH").unwrap_or_else(|_| "120".into());
     let srcs: Vec<PathBuf> = std::fs::read_dir("cuda")
         .unwrap()

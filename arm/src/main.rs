@@ -28,6 +28,7 @@ mod forget;
 mod grip;
 mod held;
 mod locate;
+mod models;
 mod motion;
 mod moved;
 mod objbench;
@@ -80,7 +81,8 @@ fn usage() -> ! {
          pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--then <장면 B> [--then-part a:b]] [--pass <메쉬> [--pass-part a:b] [--pass-line x0,y0:x1,y1 [--pass-yaw rad]]] [--hold n] [--loops n] [--restart-at 장] [--exit]
          pam-arm calib <기록 폴더 | 장면.txt>... | --live [--arm host:port] [--secs 180] [--out <json>]
          pam-arm pick-real <x mm> <y mm> [--shape cup|box] [--d mm] [--h mm] [--go] [--arm host:port]
-         pam-arm servo <직렬 포트> [--log <파일>]  ·  pam-arm camera [--lib <realsense2>]   (실물 팔 서버 127.0.0.1:7755 · 7756 · 7757)
+         pam-arm models [check [--remote] | fetch [--optional] [--only <글,…>] [--to <폴더>] [--src <체크포인트>] | ls <체크포인트>]   (모델 · 팔 메쉬 · 시뮬 물체 확인 · 받기, docs/setup.md)
+         pam-arm servo <직렬 포트> [--log <파일>]  ·  pam-arm camera [--lib <realsense2>] [--check]   (실물 팔 서버 127.0.0.1:7755 · 7756 · 7757)
          pam-arm twin <장면.txt> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>]   (쌍둥이 팔 서버, 기본 127.0.0.1:17755 · 17756 · 17757)
          pam-arm sysid record-plan | send | fit <기록>... | check <기록>... | synth   (서보 모델 맞추기, docs/sysid.md)
          pam-arm quality <장면> <기억 폴더> [--floor-z m] [--robot <MJCF>] [--depth-eval <json>]
@@ -99,7 +101,7 @@ fn args() -> Args {
         sim_save: None,
         pick: None,
         pick_at: 0.0,
-        robot: home("~/skillarm/models/so101/so101_task_robot.xml"),
+        robot: kin::robot_xml(),
         calib: None,
         depth: "none".into(),
         out: "-".into(),
@@ -137,13 +139,6 @@ fn args() -> Args {
         a.depth = depth::DEFAULT.into();
     }
     a
-}
-
-fn home(p: &str) -> PathBuf {
-    match (p.strip_prefix("~/"), std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))) {
-        (Some(rest), Some(h)) => PathBuf::from(h).join(rest),
-        _ => PathBuf::from(p),
-    }
 }
 
 /// MuJoCo 카메라(x 오른쪽, y 위, z 뒤) → OpenCV 카메라(x 오른쪽, y 아래, z 앞): 둘째 · 셋째 열 부호를 바꾼 3×4 행 우선
@@ -215,7 +210,7 @@ fn main() {
     let v: Vec<String> = std::env::args().skip(1).collect();
     // pam-arm drive <장면> … · pam-arm drive-send <port> …: 관절 수준 시뮬 세션(drive.rs)
     if v.first().map(String::as_str) == Some("drive") {
-        let o = drive::parse(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|| {
+        let o = drive::parse(&v, kin::robot_xml()).unwrap_or_else(|| {
             eprintln!("{}", drive::HELP);
             std::process::exit(2)
         });
@@ -263,32 +258,37 @@ fn main() {
     // pam-arm sim-export <장면> <폴더> [--robot <MJCF>]
     if v.first().map(String::as_str) == Some("sim-export") {
         let (Some(sc), Some(out)) = (v.get(1), v.get(2)) else { usage() };
-        let robot = v.iter().position(|x| x == "--robot").and_then(|i| v.get(i + 1)).map(PathBuf::from).unwrap_or_else(|| home("~/skillarm/models/so101/so101_task_robot.xml"));
+        let robot = v.iter().position(|x| x == "--robot").and_then(|i| v.get(i + 1)).map(PathBuf::from).unwrap_or_else(|| kin::robot_xml());
         let n = export::run(Path::new(sc), Path::new(out), &robot).unwrap_or_else(|e| fail(&e));
         eprintln!("내보냄: 장면 {n} 장 → {out}");
         return;
     }
     // pam-arm pick-real <x mm> <y mm> [모양 인자] [--arm host:port] [--go]: 시뮬이 검증한 집기 흐름을 실물로(real.rs)
     if v.first().map(String::as_str) == Some("pick-real") {
-        real::run(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|e| fail(&e));
+        real::run(&v, kin::robot_xml()).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm twin <장면> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>]: 쌍둥이 팔 서버(twin.rs)
     if v.first().map(String::as_str) == Some("twin") {
-        twin::run(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|e| fail(&e));
+        twin::run(&v, kin::robot_xml()).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm pick-check <장면.txt> [--trials N] [--seed S]: pick-real 의 집기를 시뮬 팔(물리 + 손목 사진)로 끝까지(pickcheck.rs)
     if v.first().map(String::as_str) == Some("pick-check") {
-        pickcheck::run(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|e| fail(&e));
+        pickcheck::run(&v, kin::robot_xml()).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm locate <사진.png> <x mm> <y mm> [모양 인자] --ticks …: 손목 사진에서 물체 찾기(locate.rs)
     if v.first().map(String::as_str) == Some("locate") {
-        locate::cli(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|e| fail(&e));
+        locate::cli(&v, kin::robot_xml()).unwrap_or_else(|e| fail(&e));
         return;
     }
-    // pam-arm camera [--lib <realsense2>]: 손목 D435 카메라 서버(7756, rscam.rs)
+    // pam-arm models [check | fetch | ls]: 기본 파이프라인 · 팔 · 시뮬 파일 확인 · 받기(models/)
+    if v.first().map(String::as_str) == Some("models") {
+        models::run(&v).unwrap_or_else(|e| fail(&e));
+        return;
+    }
+    // pam-arm camera [--lib <realsense2>] [--check]: 손목 D435 카메라 서버(7756, rscam.rs)
     if v.first().map(String::as_str) == Some("camera") {
         rscam::run(&v).unwrap_or_else(|e| fail(&e));
         return;
@@ -300,24 +300,24 @@ fn main() {
     }
     // pam-arm sysid record-plan | fit | check | synth: 서보 모델을 실물 팔 기록에 맞춤(sysid.rs, docs/sysid.md)
     if v.first().map(String::as_str) == Some("sysid") {
-        let robot = v.iter().position(|x| x == "--robot").and_then(|i| v.get(i + 1)).map(PathBuf::from).unwrap_or_else(|| home("~/skillarm/models/so101/so101_task_robot.xml"));
+        let robot = v.iter().position(|x| x == "--robot").and_then(|i| v.get(i + 1)).map(PathBuf::from).unwrap_or_else(|| kin::robot_xml());
         sysid::run(&v, &robot).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm view <장면> [--pick <id> [--pick-at mm]] [--depth <공급자>] [--port 8092] [--out <기억 폴더>]
     if v.first().map(String::as_str) == Some("view") {
-        let o = view::parse(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|| usage());
+        let o = view::parse(&v, kin::robot_xml()).unwrap_or_else(|| usage());
         view::run(&o).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm calib <기록 | 장면>... | --live [--arm host:port]: 손목 카메라 보정(calib.rs)
     if v.first().map(String::as_str) == Some("calib") {
-        calib::run(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|e| fail(&e));
+        calib::run(&v, kin::robot_xml()).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--robot <MJCF>] [--loops n] [--restart-at 장] [--exit]
     if v.first().map(String::as_str) == Some("scan") {
-        let o = scan::parse(&v, home("~/skillarm/models/so101/so101_task_robot.xml")).unwrap_or_else(|| usage());
+        let o = scan::parse(&v, kin::robot_xml()).unwrap_or_else(|| usage());
         scan::run(&o).unwrap_or_else(|e| fail(&e));
         return;
     }
@@ -326,7 +326,7 @@ fn main() {
         let (Some(sc), Some(mem)) = (v.get(1), v.get(2)) else { usage() };
         let opt = |k: &str| v.iter().position(|x| x == k).and_then(|i| v.get(i + 1)).cloned();
         let fz = opt("--floor-z").and_then(|x| x.parse().ok()).unwrap_or(kin::DESK_Z);
-        let robot = opt("--robot").map(PathBuf::from).unwrap_or_else(|| home("~/skillarm/models/so101/so101_task_robot.xml"));
+        let robot = opt("--robot").map(PathBuf::from).unwrap_or_else(|| kin::robot_xml());
         let de = opt("--depth-eval").map(PathBuf::from);
         let j = quality::run(Path::new(sc), Path::new(mem), fz, &robot, de.as_deref()).unwrap_or_else(|e| fail(&e));
         quality::print(&j);
@@ -337,7 +337,7 @@ fn main() {
     if matches!(v.first().map(String::as_str), Some("objects" | "plan")) {
         let opt = |k: &str| v.iter().position(|x| x == k).and_then(|i| v.get(i + 1)).cloned();
         let fz = opt("--floor-z").and_then(|x| x.parse().ok()).unwrap_or(kin::DESK_Z);
-        let robot = opt("--robot").map(PathBuf::from).unwrap_or_else(|| home("~/skillarm/models/so101/so101_task_robot.xml"));
+        let robot = opt("--robot").map(PathBuf::from).unwrap_or_else(|| kin::robot_xml());
         // 실물 실행 방식(섭동 관문의 물체 자리 오차): open-loop(계획 명령 그대로, 기본) · relook(pick-real 처럼 다시 재어 고쳐 닫음)
         let exec = match opt("--exec") {
             None => phys::Exec::OpenLoop,

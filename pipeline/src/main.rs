@@ -518,40 +518,53 @@ mod models {
         if cfg!(feature = "dxrt") {
             first(vec![find("objectsam-416_640.dxnn"), find("ObjectSAM-416_640.onnx")])
         } else {
-            // RADIO → SAM 3(SAM 3 모델 폴더 + C-RADIOv4 등뼈 · 적응 머리), 없으면 FastSAM, 그다음 ObjectSAM
-            let sam3 = find("sam3/model.safetensors");
-            if sam3.exists() && find("radio/C-RADIOv4-SO400M/adaptors.safetensors").exists() {
-                return sam3.parent().unwrap().to_string_lossy().into_owned();
+            // RADIO → SAM 3(SAM 3 모델 폴더 + C-RADIOv4 등뼈 · 적응 머리), 없으면 FastSAM, 그다음 ObjectSAM.
+            // 셋 다 없으면 기본(RADIO → SAM 3)에서 빠진 첫 파일과 받는 명령을 한 줄로 알리고 끝낸다
+            let need = ["sam3/model.safetensors", "sam3/vocab.json", "sam3/merges.txt", "radio/C-RADIOv4-SO400M/model.safetensors", "radio/C-RADIOv4-SO400M/adaptors.safetensors"];
+            let missing: Vec<&str> = need.iter().copied().filter(|r| !find(r).exists()).collect();
+            if missing.is_empty() {
+                return find("sam3/model.safetensors").parent().unwrap().to_string_lossy().into_owned();
             }
-            first(vec![find("fastsam/FastSAM-x.safetensors"), find("ObjectSAM-416_640.onnx")])
+            let alt = [find("fastsam/FastSAM-x.safetensors"), find("ObjectSAM-416_640.onnx")];
+            match alt.iter().find(|p| p.exists()) {
+                Some(p) => {
+                    common::info!("분할: RADIO → SAM 3 파일이 없음({}) → {} (pam-arm models fetch 로 받음)", missing.join(", "), p.display());
+                    p.to_string_lossy().into_owned()
+                }
+                None => common::models::missing(missing[0]),
+            }
         }
-    }
-    /// `--embed radio` 가 쓰는 SigLIP2-giant 파일(풀링 머리 · 로짓, 글 벡터)이 든 폴더
-    fn radio_dir() -> PathBuf {
-        find("siglip2-g")
     }
     /// 분할이 RADIO → SAM 3 이고 SigLIP2-giant 풀링 머리 · 이름 글 벡터가 있으면 사진 벡터를 그 RADIO 의 siglip2-g 머리에서
     pub fn radio_names(seg: &str) -> bool {
-        !cfg!(feature = "dxrt") && std::path::Path::new(seg).join("vocab.json").exists() && radio_dir().join("vision_head.safetensors").exists() && radio_dir().join("indoor.voc").exists()
+        if cfg!(feature = "dxrt") || !std::path::Path::new(seg).join("vocab.json").exists() {
+            return false;
+        }
+        // RADIO → SAM 3 분할인데 SigLIP2-giant 풀링 머리가 없고 SigLIP2-base 사진 인코더도 없으면 이름을 붙일 수 없으니 받는 명령을 알리고 끝낸다
+        if !radio_head().exists() && !std::path::Path::new(&embed()).exists() {
+            common::models::missing("siglip2-g/vision_head.safetensors");
+        }
+        radio_head().exists() && std::path::Path::new(&radio_vocab()).exists()
     }
     pub fn radio() -> String {
         "radio".into()
     }
+    /// SigLIP2-giant 글 벡터(저장소 vocab/siglip2-g/, 없으면 모델 폴더의 siglip2-g/)
     pub fn radio_vocab() -> String {
-        radio_dir().join("indoor.voc").to_string_lossy().into_owned()
+        voc("siglip2-g/indoor.voc")
     }
     pub fn radio_structural() -> String {
-        radio_dir().join("structural.voc").to_string_lossy().into_owned()
+        voc("siglip2-g/structural.voc")
     }
     /// `--embed radio` 의 풀링 머리 파일
     pub fn radio_head() -> PathBuf {
-        radio_dir().join("vision_head.safetensors")
+        find("siglip2-g/vision_head.safetensors")
     }
     pub fn embed() -> String {
         let onnx = find("siglip2-base-patch32-256/vision_model.onnx");
         if cfg!(feature = "dxrt") { first(vec![find("siglip2-vision_npu.dxnn"), onnx]) } else { first(vec![onnx]) }
     }
-    /// 저장소 vocab/ 의 글 벡터 파일(작업 폴더 · 모델 폴더 · 실행 파일 옆 순)
+    /// 저장소 vocab/ 의 글 벡터 파일(작업 폴더 · 모델 폴더 · 실행 파일 옆 · 실행 파일 위 저장소 순)
     fn voc(file: &str) -> String {
         let mut c = vec![PathBuf::from("vocab").join(file), find(file)];
         if let Some(e) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
@@ -4057,7 +4070,7 @@ fn main() {
         if Path::new(m).exists() {
             shape::start(Path::new(m), a.complete_yaws, det);
         } else {
-            common::info!("모양 완성 끔: {m} 없음");
+            common::info!("모양 완성 끔: {m} 없음 (pam-arm models fetch 로 받음, docs/setup.md)");
         }
     }
     out::set_slow(a.slow);

@@ -1540,11 +1540,11 @@ mod tests {
         assert_eq!(cell, (0..ROBUST_N).collect::<Vec<_>>());
     }
 
-    /// 실물 팔 모델(~/skillarm)이 있을 때만: 배율 1 · 옮김 0 섭동 세계는 기본 세계와 판정이 같고, 옮긴 세계는 물체가 그만큼 옮겨 놓인다
+    /// 팔 메쉬(`pam-arm models fetch`)가 있을 때만: 배율 1 · 옮김 0 섭동 세계는 기본 세계와 판정이 같고, 옮긴 세계는 물체가 그만큼 옮겨 놓인다
     #[test]
     fn identity_perturbation_matches_nominal() {
-        let robot = std::path::PathBuf::from(std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default()).join("skillarm/models/so101/so101_task_robot.xml");
-        if !robot.exists() {
+        let robot = kin::robot_xml();
+        if kin::load(&robot).is_err() {
             eprintln!("{} 없음: 건너뜀", robot.display());
             return;
         }

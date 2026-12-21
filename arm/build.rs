@@ -17,6 +17,13 @@ fn main() {
     let mj = std::env::var("PAM_MUJOCO").map(PathBuf::from).unwrap_or_else(|_| {
         if win { PathBuf::from(&home).join("mujoco-4.0.1") } else { PathBuf::from(&home).join("skillarm/third_party/mujoco") }
     });
+    // 없으면 빌드 오류 한 줄: 어느 폴더를 찾았는지와 받는 곳
+    if !mj.join("include").join("mujoco").join("mujoco.h").is_file() {
+        panic!(
+            "MuJoCo 4.0.1 not found at {} : unpack mujoco-4.0.1-windows-x86_64.zip from https://github.com/google-deepmind/mujoco/releases/tag/4.0.1 there, or set PAM_MUJOCO (docs/setup.md)",
+            mj.display()
+        );
+    }
     let mut b = cc::Build::new();
     b.cpp(true).include(&inc).include(mj.join("include")).include(&src).files(["host.cpp", "plan.cpp", "sim.cpp", "liquid.cpp", "decomp.cpp"].map(|f| src.join(f)));
     if win {

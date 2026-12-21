@@ -49,6 +49,13 @@ pub fn find(rel: impl AsRef<Path>) -> PathBuf {
     ds.iter().map(|d| d.join(rel)).find(|p| p.exists()).unwrap_or_else(|| ds.first().cloned().unwrap_or_else(|| PathBuf::from("models")).join(rel))
 }
 
+/// 꼭 있어야 할 모델 파일 rel 이 어느 모델 폴더에도 없을 때: 찾은 폴더들과 받는 명령을 한 줄로 알리고 끝낸다
+pub fn missing(rel: &str) -> ! {
+    let ds: Vec<String> = dirs().iter().map(|d| d.display().to_string()).collect();
+    eprintln!("model file {rel} not found (looked in: {}); run `pam-arm models fetch` (docs/setup.md)", if ds.is_empty() { "no model folder".into() } else { ds.join(", ") });
+    std::process::exit(2)
+}
+
 /// 모델 파일 경로 인자: 그대로 있으면 그것, 없고 `models/` 로 시작하면 [`find`] 로 모델 폴더들에서 찾음
 pub fn resolve(path: &str) -> String {
     if Path::new(path).exists() {

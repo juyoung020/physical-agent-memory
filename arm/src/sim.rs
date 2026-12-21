@@ -336,6 +336,9 @@ fn box_mesh([x, y, yaw, lx, ly, lz, z]: [f64; 7], col: [u8; 3], name: &str) -> M
 
 fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64, z: f64) -> Result<MeshObj, String> {
     let objp = dir.join("meshes").join("model.obj");
+    if !objp.is_file() {
+        return Err(format!("{}: sim object mesh missing; run `pam-arm models fetch` (docs/setup.md)", objp.display()));
+    }
     let txt = std::fs::read_to_string(&objp).map_err(|e| format!("{}: {e}", objp.display()))?;
     let (mut vs, mut vts) = (Vec::<V3>::new(), Vec::<[f32; 2]>::new());
     // 면은 읽으면서 부채꼴 삼각형 (꼭짓점, UV) 번호 셋으로 편다(면마다 Vec 을 만들지 않게)

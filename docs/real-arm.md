@@ -66,10 +66,10 @@ Joint angle (model degrees) to ticks: `2047 + (deg − offset) × 4096 / 360` wi
 # Camera server
 
 ```
-target/release/pam-arm camera [--lib <realsense2 library>]
+target/release/pam-arm camera [--lib <realsense2 library>] [--check]
 ```
 
-Opens the D435 through librealsense 2's C API (loaded at run time: `--lib`, else `$PAM_REALSENSE`, else `C:/tools/librealsense/build/Release/realsense2.dll` on Windows, `librealsense2.so` elsewhere): colour RGB8 and depth Z16, 640 × 480 at 15 fps (works on USB 2), depth aligned to the colour pixels by librealsense's `align`. Listens on 127.0.0.1:7756. For each request line it waits for the next frame taken after the request and sends one header line `{"bytes": <JPEG length>, "depth_bytes": 614400, "t": <capture time>, "pos_at_frame": [6 ticks]}`, the JPEG (quality 90) and the depth (u16 mm, little-endian, 0 = unknown), then closes. The capture time is the hand-over time (after the JPEG encode) minus 0.13 s (`rscam::CAM_LAG_S`), and `pos_at_frame` comes from 7755 at that time. The request handling is `rscam::Frames`, which the twin arm uses as well.
+Opens the D435 through librealsense 2's C API, loaded at run time from the first of: `--lib`, `$PAM_REALSENSE`, the RealSense SDK 2.0 install folder (`C:/Program Files (x86)/Intel RealSense SDK 2.0/bin/x64/realsense2.dll`, also `.../RealSense SDK 2.0/...`), the source build `C:/tools/librealsense/build/Release/realsense2.dll`, then `realsense2.dll` on `PATH` (`librealsense2.so` elsewhere). `--check` opens the camera, prints its name, serial number, firmware and USB type and one frame's colour and depth size, and exits without starting the server. The server: colour RGB8 and depth Z16, 640 × 480 at 15 fps (works on USB 2), depth aligned to the colour pixels by librealsense's `align`. Listens on 127.0.0.1:7756. For each request line it waits for the next frame taken after the request and sends one header line `{"bytes": <JPEG length>, "depth_bytes": 614400, "t": <capture time>, "pos_at_frame": [6 ticks]}`, the JPEG (quality 90) and the depth (u16 mm, little-endian, 0 = unknown), then closes. The capture time is the hand-over time (after the JPEG encode) minus 0.13 s (`rscam::CAM_LAG_S`), and `pos_at_frame` comes from 7755 at that time. The request handling is `rscam::Frames`, which the twin arm uses as well.
 
 **Capture delay.** 0.13 s is measured on the real arm (2026-12-21, D435 on USB 2 at 15 fps, librealsense on Windows without UVC metadata, whose frame timestamps sit at the hand-over end): the 166 s high sweep recorded with every frame (2582 frames, servo state polled at about 150 Hz alongside) and scored against its own still frames.
 - Depth points of the moving frames lie closest to the still frames' points at a pose 0.12–0.14 s before hand-over, in both halves of the sweep and for each joint moving alone (shoulder pan, elbow, wrist flex, wrist roll).
@@ -77,7 +77,7 @@ Opens the D435 through librealsense 2's C API (loaded at run time: `--lib`, else
 - At the hand-over pose, the desk point under the image centre of a moving frame sits 15 mm (median; 36 mm at the 90th percentile) from where it is at capture.
 - Desk height of single moving frames over a clear desk patch (x 240–380 mm, y −120–40 mm): spread (standard deviation) 4.3 mm at the hand-over pose and 2.7 mm at capture for frames above 100 ticks/s, 2.4 and 1.6 mm at 40–100 ticks/s; still frames 1.9 mm.
 
-Build librealsense once (Windows, Visual Studio 2022): unpack the `v2.59.2` source to `C:/tools/librealsense/src`, then
+The supported setup is the D435 on USB 2 at 640 × 480, 15 fps (USB 3 works the same). librealsense comes from the RealSense SDK 2.0 v2.59.2 Windows installer (`RealSense.SDK-WIN10-2.59.2.11152.exe` on the [librealsense releases](https://github.com/realsenseai/librealsense/releases/tag/v2.59.2)), or from a source build: unpack the `v2.59.2` source to `C:/tools/librealsense/src`, then (Visual Studio 2022)
 
 ```
 cmake -S src -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_EXAMPLES=OFF -DBUILD_GRAPHICAL_EXAMPLES=OFF -DBUILD_TOOLS=OFF -DBUILD_GLSL_EXTENSIONS=OFF -DCHECK_FOR_UPDATES=OFF -DBUILD_WITH_DDS=OFF

@@ -17,7 +17,7 @@ Claude Code 같은 에이전트는 JSON 으로 묻고, 물체 목록과 충돌 �
 
 ## 되는 것
 
-- **기구학으로 자세.** 받침이 고정이라 카메라 자세 = FK(관절값) × 보정된 손목 카메라입니다(`kin/`, skillarm MJCF).
+- **기구학으로 자세.** 받침이 고정이라 카메라 자세 = FK(관절값) × 보정된 손목 카메라입니다(`kin/`, `kin/so101/` 의 SO-101 MJCF).
 - **사진 한 장에서 깊이.** MoGe-2 ViT-B 깊이를 FK 로 아는 책상 평면에 맞춘 뒤, 앞 손목 사진들과의 평면 쓸기 스테레오로 고칩니다. 사실 렌더에서 물체 중앙 오차는 8–9 mm, 깊이가 채워진 비율은 99.9 %입니다.
 - **물체 기억과 뷰어.** [ondevice](https://github.com/juyoung020/ondevice-scene-memory) 물체 기억(`pipeline/`)을 씁니다. 구성은 아래와 같고, 3D 뷰어는 8092 포트입니다. 뷰어는 팔도 장면마다 그때 관절값 자세로 그립니다.
   - C-RADIOv4 → SAM 3 분할(글 없이 점 격자, 직접 짠 CUDA)
@@ -37,8 +37,11 @@ Claude Code 같은 에이전트는 JSON 으로 묻고, 물체 목록과 충돌 �
 
 ## 빠른 시작
 
+처음이면 [docs/setup.md](docs/setup.md)(영어)가 윈도우에서 새로 받은 저장소(Visual Studio 2022, CUDA, Rust, MuJoCo 4.0.1)부터 시뮬 데모와 실물 팔의 실시간 지도까지 차례로 안내합니다.
+
 ```bash
 cargo build --release -p pam-arm -p ondevice      # target/release/pam-arm, target/release/ondevice
+target/release/pam-arm models fetch               # 모델 파일 · 팔 메쉬 · 시뮬 물체 받기(SAM 3 는 HF_TOKEN 필요, docs/setup.md)
 
 # 시뮬 책상을 훑어 지도를 쌓고 0 번 물체를 집는 모습을 뷰어(http://127.0.0.1:8092/)로 보기
 target/release/pam-arm view arm/scenes/pick.txt --pick 0
@@ -67,7 +70,7 @@ target/release/pam-arm --live --arm <팔>:7755 --depth cam \
   | target/release/ondevice --stream - --scene-vox 0.002 --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out data/memory/desk --serve 8092
 ```
 
-모델은 `models/` 와 `C:/ondevice/models` 에 둡니다(git 밖). 모델 파일마다 `$ONDEVICE_MODELS`, 저장소 `models/`, `C:/ondevice/models` 차례로 찾습니다. 시뮬 자세한 내용: [docs/sim.md](docs/sim.md). 에이전트 명령: [docs/agent-cli.md](docs/agent-cli.md). 정답 장면과 견주는 물체 기억 벤치(IoU · 정밀도/재현율/F1 · mAP · 위치 AP · 물체마다 크기 오차): [docs/bench.md](docs/bench.md).
+모델 파일은 git 밖에 있습니다: `pam-arm models` 가 기본 파이프라인에 필요한 파일과 각 파일을 찾은 곳(`$ONDEVICE_MODELS`, 저장소 `models/`, `C:/ondevice/models` 차례)을 보여 주고, `pam-arm models fetch` 가 없는 파일을 받아 바꿉니다([docs/setup.md](docs/setup.md#3-model-files-arm-meshes-and-sim-objects)). 시뮬 자세한 내용: [docs/sim.md](docs/sim.md). 에이전트 명령: [docs/agent-cli.md](docs/agent-cli.md). 정답 장면과 견주는 물체 기억 벤치(IoU · 정밀도/재현율/F1 · mAP · 위치 AP · 물체마다 크기 오차): [docs/bench.md](docs/bench.md).
 
 ## 결과(시뮬)
 
@@ -83,7 +86,7 @@ target/release/pam-arm --live --arm <팔>:7755 --depth cam \
 | 경로 | 무엇 |
 |---|---|
 | `arm/` | `pam-arm`: 손목 카메라 + 관절 → 장면 스트림. 깊이 공급자 · 다시점 스테레오, 시뮬 책상 · 훑기 · 깊이 평가 · 검사, 에이전트 명령 |
-| `kin/` | MJCF 기구학, 손목 카메라 모델, IK |
+| `kin/` | 손목 D435 가 달린 SO-101 MJCF(`kin/so101/`), 그 기구학, 손목 카메라 모델, IK |
 | `gpu/` | 직접 짠 CUDA 커널: MoGe-2 깊이 · 다시점 스테레오, 각각 프레임마다 CUDA 그래프 하나(`docs/gpu.md`) |
 | `pipeline/` | `ondevice`: 물체 기억, 점 지도, 장면 그래프, 뷰어 서버 |
 | `slam/`, `common/`, `viewer/sgview/` | 스트림 형식, 공용 조각, 뷰어 페이지 |

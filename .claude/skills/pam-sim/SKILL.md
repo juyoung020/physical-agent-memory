@@ -6,7 +6,7 @@ description: Plan and check SO-101 arm actions in simulation before the real arm
 # Sim first, then the real arm
 
 Everything here runs on the PC; nothing moves the real arm. Coordinates are the arm base frame in mm: x forward, y left, z up, desk top z = −15.
-Build once: `cargo build --release -p pam-arm -p ondevice` (binaries in `target/release/`). Models are found in `$ONDEVICE_MODELS`, the repo `models/`, then `C:/ondevice/models`.
+Build once: `cargo build --release -p pam-arm -p ondevice` (binaries in `target/release/`), then `target/release/pam-arm models fetch` for the model files, arm meshes and sim objects ([docs/setup.md](../../../docs/setup.md)). Models are found in `$ONDEVICE_MODELS`, the repo `models/`, then `C:/ondevice/models`.
 
 Watch a scene in the viewer: `pam-arm view arm/scenes/<scene>.txt [--pick <id>]` → `http://127.0.0.1:8092/` (model depth; `--depth gt` for true depth, `--port` for another port).
 
