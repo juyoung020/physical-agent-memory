@@ -178,6 +178,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- Pieces of a large object keep its name: the size penalty for "too small" is capped (keyboard pieces read `keyboard`, not `keys`).
 - Cable, paper and toothpaste keep their names when only a piece is seen (lower size bounds 2, 3 and 5 cm).
 - Names with `--embed radio` pool the masks on the GPU: 2 ms a keyframe instead of 66–94 ms on the CPU.
 - **호환 변경:** the arm model is in the repository (`kin/so101/so101_task_robot.xml`, its meshes fetched by `pam-arm models fetch`) and is the default `--robot` in place of `~/skillarm/models/so101/so101_task_robot.xml`.
