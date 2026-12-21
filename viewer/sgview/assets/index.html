@@ -798,8 +798,6 @@ function parsePly(buf, normals) {
   return { pos, col, nrm, uv, idx };
 }
 const bufs = g => [g.pos, g.col, g.nrm, g.uv, g.idx].filter(Boolean).map(a => a.buffer);
-// The server answers buttons, search and metrics only with this header (another site's page cannot send it)
-const PAM_HDR = { "X-PAM":"1" }, PAM_POST = { method:"POST", headers:PAM_HDR };
 async function get(url) { const r = await fetch(url); if (!r.ok) throw new Error("http " + r.status); return r.arrayBuffer(); }
 onmessage = async e => {
   const { id, kind, url, normals } = e.data;
@@ -819,6 +817,8 @@ onmessage = async e => {
     postMessage({ id, parts }, tr);
   } catch (err) { postMessage({ id, err:String(err) }); }
 };`;
+// The server answers buttons, search and metrics only with this header (another site's page cannot send it)
+const PAM_HDR = { "X-PAM":"1" }, PAM_POST = { method:"POST", headers:PAM_HDR };
 const loader = { w:new Worker(URL.createObjectURL(new Blob([WORKER_SRC], { type:"text/javascript" }))), next:1, wait:new Map() };
 loader.w.onmessage = e => { const p = loader.wait.get(e.data.id); loader.wait.delete(e.data.id); if (!p) return; e.data.err ? p.fail(new Error(e.data.err)) : p.ok(e.data); };
 function work(msg) { return new Promise((ok, fail) => { const id = loader.next++; loader.wait.set(id, { ok, fail }); loader.w.postMessage({ ...msg, id, url:msg.url && new URL(msg.url, location.href).href }); }); }
