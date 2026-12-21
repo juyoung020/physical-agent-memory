@@ -105,6 +105,8 @@ On an arm stream with `--floor-z`, the desk surface is measured from depth in ev
 desk plane measured: z -14.1 mm in the stream frame (--floor-z -15.0 mm, +0.9 mm), tilt 0.2°, 950 points, 31 frames
 ```
 
+A frame with depth on less than 10 % of its sampled pixels is `desk not in view` (logged when it starts and ends, `"desk": false` in the camera of `pose.json` and `view.json`, a banner in the viewer). The real arm's rest pose is such a frame: the camera is about 8 cm above the mat, nearer than the D435's minimum range (`cap260`: no depth in the first and last frames).
+
 | Stream (2026-12-21) | Measured desk |
 |---|---|
 | sim `gate_desk`, true depth (desk at −15.0 mm) | −15.2 mm, tilt 0.1° |

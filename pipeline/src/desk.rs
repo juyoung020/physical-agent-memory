@@ -31,6 +31,18 @@ pub struct Seen {
     /// 책상 면 점 수 · 깊이가 있는 점 수
     pub n_desk: usize,
     pub n_valid: usize,
+    /// 본 점 칸 수(깊이 유무 상관없이)
+    pub n_samples: usize,
+}
+
+/// 책상이 보이는 장면: 깊이 범위 안의 점이 DESK_VIEW_FRAC 넘음. 실물 쉬는 자세는 카메라가 매트 위 약 8 cm 라
+/// D435 최소 거리(약 17 cm)보다 가까워 깊이가 하나도 없다(cap260 처음 · 끝): 그동안 지도는 바뀌지 않는다
+const DESK_VIEW_FRAC: f64 = 0.1;
+
+impl Seen {
+    pub fn in_view(&self) -> bool {
+        self.n_valid as f64 >= DESK_VIEW_FRAC * self.n_samples.max(1) as f64
+    }
 }
 
 pub struct Desk {
@@ -40,11 +52,13 @@ pub struct Desk {
     tilt: Vec<f64>,
     z: Option<f64>,
     logged: Option<f64>,
+    /// 마지막 장면에서 책상이 보였나(처음 장면 전 None)
+    view: Option<bool>,
 }
 
 impl Desk {
     pub fn new(base: f64) -> Desk {
-        Desk { base, hist: vec![], tilt: vec![], z: None, logged: None }
+        Desk { base, hist: vec![], tilt: vec![], z: None, logged: None, view: None }
     }
 
     /// 쓰는 책상 높이(지도 z): 잰 값, 아직 못 쟀으면 받은 높이(0)
@@ -52,10 +66,28 @@ impl Desk {
         self.z.unwrap_or(0.0)
     }
 
+    /// 마지막 장면에서 책상이 보였나(아직 장면이 없으면 true)
+    pub fn in_view(&self) -> bool {
+        self.view.unwrap_or(true)
+    }
+
     /// 장면 하나를 재어 넣는다. k = [fx, fy, cx, cy], r · pwc = 카메라 → 지도
     #[allow(clippy::too_many_arguments)]
     pub fn frame(&mut self, depth: &Depth, w: usize, h: usize, k: [f64; 4], r: &M3, pwc: &V3, min_d: f64, max_d: f64) -> Seen {
         let s = measure(depth, w, h, k, r, pwc, min_d, max_d);
+        // 책상이 보이다 안 보이게 · 다시 보이게 바뀔 때 한 줄
+        let v = s.1.in_view();
+        if self.view != Some(v) {
+            if !v {
+                common::info!(
+                    "desk not in view: depth on {:.0} % of the photo (the camera is nearer than the depth camera's minimum range, as at the rest pose, or looks away); the map does not change until the arm looks over the desk",
+                    100.0 * s.1.n_valid as f64 / s.1.n_samples.max(1) as f64
+                );
+            } else if self.view.is_some() {
+                common::info!("desk in view again (the map updates)");
+            }
+            self.view = Some(v);
+        }
         if let Some((z, tilt)) = s.0.filter(|(z, _)| self.hist.len() < DESK_WARM || (z - median(&self.hist)).abs() <= DESK_JUMP) {
             self.hist.push(z);
             self.tilt.push(tilt);
@@ -98,6 +130,7 @@ fn measure(depth: &Depth, w: usize, h: usize, [fx, fy, cx, cy]: [f64; 4], r: &M3
     let mut pts: Vec<V3> = vec![];
     for v in (DESK_STEP / 2..h).step_by(DESK_STEP) {
         for u in (DESK_STEP / 2..w).step_by(DESK_STEP) {
+            seen.n_samples += 1;
             let z = depth.at(v * w + u) as f64;
             if !(z > min_d && z < max_d) {
                 continue;
@@ -169,9 +202,10 @@ mod tests {
         let mut desk = Desk::new(-0.015);
         let s = desk.frame(&Depth::M(d), w, h, k, &r, &pwc, 0.1, 1.2);
         assert!((desk.z() - 0.006).abs() < 0.0005, "{}", desk.z());
-        assert!(s.n_desk > DESK_MIN_N);
+        assert!(s.n_desk > DESK_MIN_N && s.in_view() && desk.in_view());
         // 깊이가 없는 장면: 재지 않고 앞 값 그대로
         let s = desk.frame(&Depth::M(vec![0.0; w * h]), w, h, k, &r, &pwc, 0.1, 1.2);
         assert!(s.z.is_none() && (desk.z() - 0.006).abs() < 0.0005);
+        assert!(!s.in_view() && !desk.in_view());
     }
 }

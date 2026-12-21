@@ -2315,6 +2315,13 @@ $("b_demo").onclick = () => { if (planMode && !controls.autoRotate) fitView(fals
 let hhBadSince = 0;
 setInterval(() => {
   const b = $("trk");
+  // arm stream: pose.json cam.desk === false = the wrist camera has no depth of the desk (rest pose: nearer than the D435's minimum range)
+  if (!hhLost && latestPose && latestPose.cam && latestPose.cam.desk === false) {
+    if (!hhBadSince) hhBadSince = Date.now();
+    if (Date.now() - hhBadSince < 1000) return;
+    b.textContent = "Desk not in view — no depth (the camera is too close, as at the rest pose, or looks away); move the arm over the desk to update the map";
+    b.style.background = "rgba(90,100,120,.95)"; b.style.display = "block"; return;
+  }
   if (!hhLost) { hhBadSince = 0; b.style.display = "none"; return; }
   if (!hhBadSince) hhBadSince = Date.now();
   if (Date.now() - hhBadSince < 1000) return;

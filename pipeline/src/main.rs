@@ -1984,6 +1984,10 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             clock.add(P::Pts, c_pt);
             last_pose = [pwc[0], pwc[1], (r[1][2]).atan2(r[0][2])];
             cam_json = json!({"pos": pwc, "R": r});
+            // 팔 스트림: 책상이 안 보이는 장면(쉬는 자세는 받침 옆 매트만 봄)이면 뷰어가 알림 띠를 띄움
+            if arm && a.floor_z.is_some() && !desk.in_view() {
+                cam_json["desk"] = json!(false);
+            }
             nkf += 1;
             // 실시간: 카메라 위치만 담은 작은 pose.json 은 장면마다(스트림은 받는 스레드가 받자마자 냄, 여기서는 첫 장면과 TUM · 카메라 입력만),
             // 지도·물체·그래프(view.json)는 0.4 초마다
