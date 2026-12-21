@@ -984,7 +984,17 @@ impl Shape {
                 }
             }
             if !nb.is_finite() {
-                return Err(format!("the moving pad would close {:.0} mm above the tip, above the material there", (zm - z_tip) * 1000.0));
+                // 낮고 납작한 물체: 움직이는 턱의 가장 가까운 점은 재료 위를 지나지만, 턱은 더 닫히며 그 아래(손끝 쪽) 부분으로 재료 끝에 닿는다.
+                // 패드 띠 안 그 높이 아래의 재료 중 가장 높은 줄을 닿는 높이로(실물: 170 × 28 × 7 mm 봉지를 28 mm 쪽으로 쥠)
+                let z0 = zm;
+                let low: Vec<_> = rows.iter().filter(|(z, _, e, _)| e.is_some() && in_pad(*z) && *z < z0).collect();
+                let zt = low.iter().map(|r| r.0).fold(f64::NEG_INFINITY, f64::max);
+                if !zt.is_finite() {
+                    return Err(format!("the moving pad would close {:.0} mm above the tip, above the material there", (z0 - z_tip) * 1000.0));
+                }
+                zm = zt;
+                b = low.iter().filter(|r| (r.0 - zt).abs() <= 0.009 + STEP_Z / 2.0).filter_map(|r| r.2.map(|e| e.1)).fold(f64::NEG_INFINITY, f64::max);
+                break;
             }
             b = nb;
         }
@@ -1238,5 +1248,24 @@ mod tests {
         let (dp, n) = pg.ray([0.01, 0.003, 0.2], [0.0, 0.0, -1.0]).unwrap();
         assert!((0.2 - dp - 0.010).abs() < 0.004 && n[2] > 0.9, "physics hits the inside floor at {}", 0.2 - dp);
         assert!(s.part([0.01, 0.003, 0.2 - dp], Some(&ps)).starts_with("inside"));
+    }
+    /// 납작한 봉지(170 × 28 × 7 mm, 책상 z = 0): 긴 쪽은 너무 넓고, 좁은 28 mm 쪽을 가로질러 쥐는 후보가 있다(실물 팔에서 된 쥠)
+    #[test]
+    fn long_flat_object_is_pinched_across_its_narrow_side() {
+        let (lx, ly, lz) = (0.085, 0.014, 0.007);
+        let p = |i: usize| [if i & 1 == 0 { -lx } else { lx }, if i & 2 == 0 { -ly } else { ly }, if i & 4 == 0 { 0.0 } else { lz }];
+        let mut t = vec![];
+        for f in [[0, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]] {
+            t.push([p(f[0]), p(f[1]), p(f[2])]);
+            t.push([p(f[0]), p(f[2]), p(f[3])]);
+        }
+        let s = Shape::new(&Geo::mesh(t));
+        let jaw = Jaw { thick_f: 0.019, thick_m: 0.017, half_w: 0.0085, below: 0.006, len: 0.034, max_open: 0.068, mov: std::array::from_fn(|k| [k as f64 * 0.005, -(0.005 + 0.002 * k as f64)]) };
+        let (ok, why) = s.candidates(&jaw);
+        let narrow: Vec<&Pinch> = ok.iter().filter(|p| p.kind == "across" && (p.width() - 0.028).abs() < 0.003).collect();
+        assert!(!narrow.is_empty(), "a pinch across the 28 mm side: {why:?}");
+        assert!(narrow.iter().all(|p| p.u[0].abs() < 0.2), "closing along y (the narrow side)");
+        assert!(narrow.iter().all(|p| p.moving_pt[2] <= lz + 0.002 && p.fixed_pt[2] <= lz + 0.002), "both pads touch the 7 mm body");
+        assert!(!ok.iter().any(|p| p.width() > 0.1), "never across the 170 mm side");
     }
 }
