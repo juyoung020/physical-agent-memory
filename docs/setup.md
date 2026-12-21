@@ -109,7 +109,23 @@ maps a smaller desk and then picks object 0 in the physics. More: [sim.md](sim.m
 
 ### Software
 
-Install the RealSense SDK 2.0 v2.59.2 for Windows: `RealSense.SDK-WIN10-2.59.2.11152.exe` from [the librealsense v2.59.2 release](https://github.com/realsenseai/librealsense/releases/tag/v2.59.2). `pam-arm camera` loads `realsense2.dll` from the first of: `--lib <dll>`, `%PAM_REALSENSE%`, `C:\Program Files (x86)\Intel RealSense SDK 2.0\bin\x64\`, `C:\Program Files (x86)\RealSense SDK 2.0\bin\x64\`, `C:\Program Files\RealSense SDK 2.0\bin\x64\`, a source build in `C:\tools\librealsense\build\Release\` ([real-arm.md](real-arm.md#camera-server)), then `PATH`.
+Windows: install the RealSense SDK 2.0 v2.59.2: `RealSense.SDK-WIN10-2.59.2.11152.exe` from [the librealsense v2.59.2 release](https://github.com/realsenseai/librealsense/releases/tag/v2.59.2).
+
+Linux: build librealsense v2.59.2 from source with the V4L2 backend (the RSUSB backend needs raw USB access, which fails without extra permissions). ROS 2 humble ships librealsense 2.58, which `pam-arm camera` passes over.
+
+```
+sudo apt install git cmake build-essential pkg-config libssl-dev libusb-1.0-0-dev libudev-dev libgtk-3-dev libglfw3-dev libgl1-mesa-dev libglu1-mesa-dev
+git clone --depth 1 --branch v2.59.2 https://github.com/realsenseai/librealsense ~/opt/librealsense-2.59.2
+cd ~/opt/librealsense-2.59.2
+sudo ./scripts/setup_udev_rules.sh
+mkdir build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release -DFORCE_RSUSB_BACKEND=OFF -DBUILD_EXAMPLES=OFF -DBUILD_GRAPHICAL_EXAMPLES=OFF
+make -j$(nproc)
+```
+
+The udev rules give your user access to the camera; unplug and replug the D435 after `setup_udev_rules.sh`.
+
+`pam-arm camera` loads the first librealsense of version 2.59 or newer (it asks each library its version) from: `--lib <library>`, `PAM_REALSENSE`, then on Windows `C:\Program Files (x86)\Intel RealSense SDK 2.0\bin\x64\`, `C:\Program Files (x86)\RealSense SDK 2.0\bin\x64\`, `C:\Program Files\RealSense SDK 2.0\bin\x64\`, a source build in `C:\tools\librealsense\build\Release\` ([real-arm.md](real-arm.md#camera-server)); on Linux a source build in `~/opt/*realsense*/` (`build*/`, `lib/`, `install/lib/`), `/usr/local/lib`, `/usr/lib`, `/usr/lib/x86_64-linux-gnu` and `/opt/ros/*/lib`; then the system library path. With only an older one it names it and stops.
 
 ### Steps
 
@@ -149,5 +165,6 @@ Moving the arm from PAM (`pam-arm pick-real`) is described in [real-arm.md](real
 | `... HTTP 401: gated; accept the license at https://huggingface.co/facebook/sam3 ...` | Section 3, Hugging Face access. |
 | `Google Drive refused the download` | Download `AdaPoinTr_PCN.pth` in a browser and use `--src` (section 3). |
 | `ONNX Runtime 1.31 or newer not found` · `ONNX Runtime <version> at <path> is older than 1.31` (Linux) | `pam-arm models fetch --only onnxruntime`, or set `ORT_DYLIB_PATH` to a 1.31+ `libonnxruntime.so`. |
+| `librealsense 2.59.2 or a newer 2.x is needed, found only 2.58.4 at ...` · `librealsense 2.59.2 not found` | Windows: install the SDK v2.59.2; Linux: build it as in section 5 (or pass `--lib`). |
 | `cannot load librealsense: <path>` | Install the RealSense SDK or pass `--lib`. |
 | `no RealSense camera found` | Check the USB cable; close other programs that use the camera (RealSense Viewer). |
