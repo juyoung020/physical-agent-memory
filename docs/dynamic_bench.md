@@ -33,6 +33,11 @@ frame → world), `intrinsics.json` (`fx fy cx cy`), depth PNG in millimetres. T
 it is: `map_timeline.csv` is in the benchmark's world frame. Only these allowed inputs are read; `instance/`, `objects.csv`,
 `object_poses.csv`, `changes.csv` are ground truth.
 
+**Floor.** Without `--floor-z` the camera height comes from depth (`floor_drop`, `pipeline/src/main.rs`): points of the
+lower half of the image, binned in 4 cm by their drop below the camera; the floor is the lowest place where a 3-bin window
+holds `FLOOR_MIN_FRAC` of them, at the median of the samples within ±2 cm of the window's fullest bin; the height is the
+median of the last 15 frames. On Office dynamic1 it is 1.40 m, the given camera height.
+
 The released archives (`dataset-office-seed1-v1`) hold `raw/color`, `raw/segmask`, `gt_pose.txt` and `gt/`. The scorer reads
 the toolkit layout, so each sequence is rearranged once: `color → rgb`, `segmask → instance`, `gt_pose.txt → poses.txt`,
 `gt/* → .`, and the `frames.csv` header becomes `frame,stamp_ns,rgb,depth,instance`.
