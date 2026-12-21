@@ -242,6 +242,8 @@ fn render(o: &Opt, dir: &Path) -> Result<(usize, serde_json::Value), String> {
         }
         let mut fm = base.clone();
         fm.depth = pred.into();
+        // 모델 깊이 스트림 표시(받는 쪽이 센서 전용 규칙을 끄고 깊이 모델 규칙을 씀)
+        fm.flags |= slam::stream::MODEL_DEPTH;
         let mut fg = base;
         fg.depth = gt.into();
         if !wg.push(fg) || !wm.push(fm) {

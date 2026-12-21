@@ -356,6 +356,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- `pam-arm scan` marks its model-depth stream as model depth, so sim runs measure the model-depth rules.
 - Two separate objects a few centimetres apart no longer merge into one.
 - An object the arm sets down shows at its new place at once: its map points travel with it instead of waiting about 10 s for the camera to look there again. The gripped object is the whole thing, not a loose fragment of it or the paper beside it.
 - Programs built in a git worktree find the models, arm meshes and sim objects of the main checkout.
