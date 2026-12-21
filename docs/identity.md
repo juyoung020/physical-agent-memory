@@ -73,7 +73,7 @@ RTX 3060, live desk, GPU shared with the segmenter and another job: 320x240 runs
 
 **Files:**
 - `models/siglip2-g/vision_head.safetensors`: `vision_model.head.*`, `logit_scale`, `logit_bias` (F32, 113 MB), read at start; `pam-arm models fetch` copies these tensors out of the Hugging Face checkpoint's two safetensors files by byte ranges.
-- `vocab/siglip2-g/indoor.voc`, `vocab/siglip2-g/structural.voc` (in the repository, 0.9 MB): the `vocab/indoor.txt` and `vocab/structural.txt` lists encoded by the SigLIP2-giant text tower with the sentence rules of `sgview --encode-vocab` (six "a photo of a {}." templates averaged, plus the description lines), text canonicalised as the official `SigLIP2WrappedTokenizer` does (lower case, punctuation removed, Gemma tokenizer, padded to 64). The text tower used for this matches Hugging Face `SiglipTextModel` (pooled output cosine 1.0000, max abs error 3e-6).
+- `vocab/siglip2-g/indoor.voc`, `vocab/siglip2-g/structural.voc` (in the repository, 0.9 MB, 141 names): the `vocab/indoor.txt` and `vocab/structural.txt` lists encoded by the SigLIP2-giant text tower with the sentence rules of `sgview --encode-vocab` (six "a photo of a {}." templates averaged, plus the description lines), text canonicalised as the official `SigLIP2WrappedTokenizer` does (lower case, punctuation removed, Gemma tokenizer, padded to 64). The text tower used for this matches Hugging Face `SiglipTextModel` (pooled output cosine 1.0000, max abs error 3e-6). `vocab/siglip2-g/phrases.voc` holds `vocab/phrases.txt` encoded the same way (viewer text search). `pam-arm models` checks these files by size and sha256 (`arm/src/models/mod.rs`): a re-encoded `.voc` goes in together with its new size and sha256 there, or `pam-arm scan` / `view` stop with "missing".
 
 **Checks.**
 - `cargo test -p ondevice region`: the folded pooling equals the official `nn.MultiheadAttention` pooling head on the same tokens (cosine > 0.99999).
@@ -85,11 +85,13 @@ RTX 3060, live desk, GPU shared with the segmenter and another job: 320x240 runs
 |---|---|---|
 | rec_1797676668 | 3/3 | 0/3 |
 | rec_1797681090 | 8/8 | 1/9 |
-| rec_1797694824 | 4/7 | 6/8 |
+| rec_1797694824 | 3/7 | 6/8 |
 | rec_1797748402 | 7/9 | 2/10 |
-| all | 22/27 (81 %) | 9/30 (30 %) |
+| all | 21/27 (78 %) | 9/30 (30 %) |
 
-RADIO names the charger, cables, cardboard box, tube and papers that SigLIP2-base called battery, toy car, mouse, glass, bag, speaker, wallet and knife; the blue bottle cap of `cap260` and of the twin is `bottle cap` (raw cosine 0.042 against 0.027 for `plate`). Wrong RADIO names: a cardboard box and a battery pack under paper read as `paper`, boxes under a cable as `cable`, the keypad as `remote control`. The 1225-name table, names without descriptions, a stricter (≥ 0.5) or widened (one patch) mask, and mixing in the pooled box around the mask change none of these. The RADIO column uses the size prior of [objects.md](objects.md#names) (longest side and flat ratio). Re-picking the names of one replay's objects from their stored vectors: 23/28 with this prior, 22/28 with none, 16/28 with a thinnest-side range added.
+RADIO names the charger, cables, cardboard box, tube and papers that SigLIP2-base called battery, toy car, mouse, glass, bag, speaker, wallet and knife; the blue bottle cap of `cap260` and of the twin is `bottle cap` (raw cosine 0.042 against 0.027 for `plate`). Wrong RADIO names: a cardboard box, a box piece and a battery pack under paper read as `paper`, boxes under a cable as `cable`, the keypad as `toaster`. The 1225-name table, names without descriptions, a stricter (≥ 0.5) or widened (one patch) mask, and mixing in the pooled box around the mask change none of these. The RADIO column uses the size prior of [objects.md](objects.md#names) (longest side and flat ratio). Re-picking the names of one replay's objects from their stored vectors: 23/28 with this prior, 22/28 with none, 16/28 with a thinnest-side range added.
+
+**Lab desk** (two memory folders from the lab PC and a pen sweep, names re-picked from the stored object vectors): the bolt reads `screw` / `bolt` (was `bottle cap` / `screwdriver`), the toothpaste tube `toothpaste` (was `battery`), cable plugs `cable` and paper strips `paper` (were `charger` and `box`), the pen `pen` (cosine 0.104 against marker 0.080). Pieces of a keyboard read `keys` or `keypad` (keyboard's lower size bound is 28 cm). Small pieces of a knife handle or a battery score under cosine 0.03 for every name and stay unreliable.
 
 **Sim gate** (`arm/gate.sh desk ring`, names right per row, same build, only the name source differs): RADIO 10/10 · 10/10 · 4/8 · 4/7 (desk gt · desk model · ring gt · ring model), SigLIP2-base 8/10 · 8/10 · 4/8 · 4/7. RADIO names are not locked ([objects.md](objects.md#names)); with locking they were 7/10 · 5/10 · 2/8 · 2/7.
 

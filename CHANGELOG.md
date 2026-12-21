@@ -10,6 +10,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `dev-fast` profile for the edit loop: a one-line change rebuilds in about 10 s instead of 2 minutes, and `cargo test --profile dev-fast` reuses the build ([docs/setup.md](docs/setup.md#fast-edit-loop)).
 - `draft` and the goal take `place_tilt_deg` (90 stands a lying long object upright) and `place_z_mm` (a hole floor); an object ending at the asked tilt is no longer judged toppled ([docs/agent-cli.md](docs/agent-cli.md)).
 - The live log and the viewer say `desk not in view` while the wrist camera has no depth of the desk (the rest pose), when the map cannot change.
+- Names bolt, screw, nut, keypad, toothpaste, tube, chopsticks, eraser and usb stick in the name table.
 - The viewer's text search finds RADIO-named objects by picture with SigLIP2-giant name and phrase vectors made ahead of time (English and Korean), without a text tower ([docs/identity.md](docs/identity.md#names-from-the-same-radio-pass)).
 - On Linux the programs find ONNX Runtime 1.31+ by themselves (model folders, `~/opt`, `/usr/lib`, ROS) or name the one that is too old, and `pam-arm models fetch --only onnxruntime` fetches it; the viewer text search falls back to its built-in encoder without it.
 - `pam-arm live`: the live desk map from the real arm in one command (servo and camera servers in, memory `data/memory/desk` and viewer on 8092 out), the same in cmd, PowerShell and bash.
@@ -191,6 +192,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm camera` asks each librealsense it finds for its version and loads the first 2.59+ one, also on Linux (`~/opt` source builds, `/usr/local/lib`, `/usr/lib`, ROS); with only an older one it names it and says what to do ([docs/setup.md](docs/setup.md#software)).
 - The build finds the CUDA Toolkit (`CUDA_PATH`, `nvcc` on `PATH`, the default install folders) and builds the kernels for the GPUs `nvidia-smi` reports; a missing MuJoCo 4.0.1 is downloaded into `models/mujoco-4.0.1` ([docs/setup.md](docs/setup.md#1-what-the-pc-needs)).
 - On an arm stream the desk height is measured from depth (the lowest dense flat surface near `--floor-z`) and logged; objects are cut from the measured desk instead of the fixed `--floor-z` ([docs/objects.md](docs/objects.md#desk-height)).
+- Cable, paper and toothpaste keep their names when only a piece is seen (lower size bounds 2, 3 and 5 cm).
 - Names with `--embed radio` pool the masks on the GPU: 2 ms a keyframe instead of 66–94 ms on the CPU.
 - **호환 변경:** the arm model is in the repository (`kin/so101/so101_task_robot.xml`, its meshes fetched by `pam-arm models fetch`) and is the default `--robot` in place of `~/skillarm/models/so101/so101_task_robot.xml`.
 - `pam-arm camera` finds `realsense2.dll` in the RealSense SDK 2.0 install folder without `PAM_REALSENSE`.
@@ -368,6 +370,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - With sensor depth, an object that was moved or taken in front of a resting camera leaves its old place after 5 keyframes even when the hand was not seen, also when its new place overlaps the old one; flat objects (bolt, chopstick) leave too.
 - Black or shiny objects the depth camera gives no depth for (a black bolt) are placed on the desk height around them instead of being dropped.
 - A hand is kept out of the objects also when it crosses the photo fast enough to leave holes in the depth.
+- Objects carried over from the last run are named again instead of showing `object` until they are seen.
 - The desk viewer's map follows the camera at frame rate where something changed: while the wrist camera rests, a hand or an object that came, went or moved replaces the map there and nothing is drawn over the rest (switch "Live changes", on by default; it was off for the arm).
 - `ondevice` saves its memory folder and ends on Ctrl-C, SIGINT and SIGTERM, also when started in the background; a viewer port already in use stops it at once with the program that holds the port.
 - `pam-arm models fetch` with an expired Hugging Face token downloads the public files without it and says so; files in the Hugging Face cache or given with `--src` are used instead of downloading.
