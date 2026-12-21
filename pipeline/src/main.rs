@@ -225,6 +225,38 @@ fn shrink_depth(depth: &Depth, w: usize, h: usize) -> std::sync::Arc<Vec<f32>> {
     std::sync::Arc::new(out)
 }
 
+/// 깊이가 빈 책상 위 물체를 놓는 높이(책상 문턱 위, m)
+const LOW_H: f64 = 0.003;
+
+/// 마스크 둘레(RING 화소 안, 마스크에서 2 화소 넘게 떨어진 곳) 책상 높이 위의 문턱: 둘레 높이의 중앙값 + max(3 mm, 3 × 1.4826 × MAD).
+/// 둘레에 책상(바닥에서 2 cm 안)이 60 화소가 안 되거나 깊이가 거칠면(MAD 2 mm 넘음) None: 낮은 물체를 책상과 가를 수 없음
+fn desk_around(mask: &[bool], [x1, y1, x2, y2]: [usize; 4], w: usize, h: usize, height: impl Fn(usize, usize) -> Option<f64>, floor_z: f64) -> Option<f64> {
+    const RING: usize = 12;
+    let (bw, bh) = (x2 - x1, y2 - y1);
+    let near = |u: usize, v: usize| {
+        (v.saturating_sub(2).max(y1)..(v + 3).min(y1 + bh)).any(|b| (u.saturating_sub(2).max(x1)..(u + 3).min(x1 + bw)).any(|a| mask[(b - y1) * bw + a - x1]))
+    };
+    let mut z = vec![];
+    for v in y1.saturating_sub(RING)..(y2 + RING).min(h) {
+        for u in x1.saturating_sub(RING)..(x2 + RING).min(w) {
+            if let Some(q) = height(u, v)
+                && (q - floor_z).abs() < 0.02
+                && !near(u, v)
+            {
+                z.push(q);
+            }
+        }
+    }
+    if z.len() < 60 {
+        return None;
+    }
+    let mid = z.len() / 2;
+    let med = *z.select_nth_unstable_by(mid, f64::total_cmp).1;
+    z.iter_mut().for_each(|q| *q = (*q - med).abs());
+    let mad = *z.select_nth_unstable_by(mid, f64::total_cmp).1;
+    (mad <= 0.002).then_some(med + (3.0 * 1.4826 * mad).max(0.003))
+}
+
 /// 마스크 침식(정사각 k×k): 가장자리 깊이 번짐 제거
 #[cfg(test)]
 fn erode(m: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
@@ -2886,7 +2918,26 @@ fn intruders(dets: &[seg::Det], depth: &Depth, k: [f64; 4], r: &M3, pwc: &V3, fl
             .collect();
         // 화면 가장자리에서 이어진 덩어리(4 이웃)
         let mut comp = vec![false; w * h];
-        let mut stack: Vec<usize> = (0..w).flat_map(|x| [x, (h - 1) * w + x]).chain((0..h).flat_map(|y| [y * w, y * w + w - 1])).filter(|&o| novel[o]).collect();
+        // D435 는 화면 가장자리 깊이가 자주 빈다: 가장자리에서 안쪽으로 깊이 없는 화소만 지나(가로 1/40 까지) 처음 만나는 뜬 화소부터
+        let edge = (w / 40).max(1);
+        let inward = |o0: usize, step: isize| {
+            let mut o = o0 as isize;
+            for _ in 0..=edge {
+                if novel[o as usize] {
+                    return Some(o as usize);
+                }
+                if depth.at(o as usize) as f64 > min_depth {
+                    return None;
+                }
+                o += step;
+            }
+            None
+        };
+        let mut stack: Vec<usize> = (0..w)
+            .flat_map(|x| [(x, w as isize), ((h - 1) * w + x, -(w as isize))])
+            .chain((0..h).flat_map(|y| [(y * w, 1), (y * w + w - 1, -1)]))
+            .filter_map(|(o, step)| inward(o, step))
+            .collect();
         let mut n = 0;
         while let Some(o) = stack.pop() {
             if comp[o] {
@@ -2924,8 +2975,10 @@ fn intruders(dets: &[seg::Det], depth: &Depth, k: [f64; 4], r: &M3, pwc: &V3, fl
     match (still, bg.as_mut()) {
         (true, Some(b)) => {
             for (o, v) in b.d.iter_mut().enumerate() {
-                if mask.as_ref().is_none_or(|m: &Vec<bool>| !m[o]) {
-                    *v = depth.at(o);
+                // 깊이가 빈 화소(손이 빨리 지나간 장면)는 그대로: 0 을 들이면 다음 장면의 손을 새로 들어온 것으로 못 본다
+                let z = depth.at(o);
+                if z > 0.0 && mask.as_ref().is_none_or(|m: &Vec<bool>| !m[o]) {
+                    *v = z;
                 }
             }
         }
@@ -3290,7 +3343,23 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
             }
         }
         let cnt = valid.len();
-        if cnt < 80 {
+        // 책상 위 물체인데 센서 깊이가 거의 빈 마스크(검은 볼트 · 광택: 적외선이 안 돌아옴): 둘레 책상 높이에 놓인 낮은 물체로 자리를 잡는다
+        let on_desk = if depth.raw().is_some() && [x1 > 1, y1 > 1, x2 + 1 < w, y2 + 1 < h] == [true; 4] {
+            let n = m.iter().filter(|b| **b).count();
+            let own_px = |o: usize| !own.is_empty() && slam::stream::self_px(own, o);
+            let clean = || !(0..bw * bh).any(|i| m[i] && (own_px((y1 + i / bw) * w + x1 + i % bw) || cover.as_ref().is_some_and(|c| c[(y1 + i / bw) * w + x1 + i % bw])));
+            if n >= 80 && cnt * 2 < n && clean() {
+                desk_around(&d.mask, [x1, y1, x2, y2], w, h, |u, v| {
+                    let z = depth.at(v * w + u) as f64;
+                    (z > a.min_depth).then(|| r[2][0] * (u as f64 - cx) / fx * z + r[2][1] * (v as f64 - cy) / fy * z + r[2][2] * z + pwc[2])
+                }, floor_z)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if cnt < 80 && on_desk.is_none() {
             if wt {
                 common::info!("watch: 검출 {di} 깊이 화소 {cnt} < 80");
             }
@@ -3298,12 +3367,37 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
         }
         let step = (cnt / OBJ_PIX).max(1);
         pix.clear();
+        if let Some(top) = on_desk {
+            // 깊이는 모르고 자리만 안다: 책상 위 LOW_H 높이 면에 마스크를 내려놓음
+            let inside: Vec<usize> = (0..bw * bh).filter(|&i| m[i]).collect();
+            pix.extend(inside.iter().step_by((inside.len() / OBJ_PIX).max(1)).filter_map(|&i| {
+                let (u, v) = (x1 + i % bw, y1 + i / bw);
+                let down = r[2][0] * (u as f64 - cx) / fx + r[2][1] * (v as f64 - cy) / fy + r[2][2];
+                let z = (top + LOW_H - pwc[2]) / down;
+                (down < -0.2 && z > a.min_depth).then_some((u, v, z))
+            }));
+        }
         // 책상(바닥)에 번진 마스크 화소는 뺀다: 바닥에서 깊이 오차(5 mm + 거리의 1 %) 안이거나 아래인 점(물체 몸통 깊이 · 크기가 책상으로 끌려가지 않게)
         let rz = [r[2][0], r[2][1], r[2][2]];
-        pix.extend(valid.iter().step_by(step).map(|&o| {
-            let o = o as usize;
-            (o % w, o / w, depth.at(o) as f64)
-        }).filter(|&(u, v, z)| rz[0] * (u as f64 - cx) / fx * z + rz[1] * (v as f64 - cy) / fy * z + rz[2] * z + pwc[2] > floor_z + 0.005 + 0.01 * z));
+        if on_desk.is_none() {
+            pix.extend(valid.iter().step_by(step).map(|&o| {
+                let o = o as usize;
+                (o % w, o / w, depth.at(o) as f64)
+            }).filter(|&(u, v, z)| rz[0] * (u as f64 - cx) / fx * z + rz[1] * (v as f64 - cy) / fy * z + rz[2] * z + pwc[2] > floor_z + 0.005 + 0.01 * z));
+        }
+        // 낮은 물체(볼트 · 젓가락)는 그 띠 안에 다 들어 버려진다: 둘레 책상의 실제 높이를 재서 그보다 솟은 점이면 둔다
+        if pix.len() < 50
+            && let Some(top) = desk_around(&d.mask, [x1, y1, x2, y2], w, h, |u, v| {
+                let z = depth.at(v * w + u) as f64;
+                (z > a.min_depth).then(|| rz[0] * (u as f64 - cx) / fx * z + rz[1] * (v as f64 - cy) / fy * z + rz[2] * z + pwc[2])
+            }, floor_z)
+        {
+            pix.clear();
+            pix.extend(valid.iter().step_by(step).map(|&o| {
+                let o = o as usize;
+                (o % w, o / w, depth.at(o) as f64)
+            }).filter(|&(u, v, z)| rz[0] * (u as f64 - cx) / fx * z + rz[1] * (v as f64 - cy) / fy * z + rz[2] * z + pwc[2] > top));
+        }
         if pix.len() < 50 {
             // 점이 거의 다 책상 높이인 큰 마스크 = 책상: 그 생김새로 책상 프로토타입을 갱신
             if cnt >= DESK_MASK_PX
@@ -4250,6 +4344,21 @@ mod erode_tests {
     }
 
     #[test]
+    fn low_object_stands_out_from_the_desk_around_it() {
+        // 책상이 바닥 설정보다 2 mm 높고, 그 위 40 × 20 화소 물체(높이 7 mm). 잡음 ±1 mm
+        let (w, h) = (100, 80);
+        let bx = [30, 30, 70, 50];
+        let mask = vec![true; 40 * 20];
+        let noise = |u: usize, v: usize| ((u * 7 + v * 13) % 5) as f64 * 0.0005 - 0.001;
+        let desk = |u: usize, v: usize| Some(0.002 + noise(u, v) + if (30..70).contains(&u) && (30..50).contains(&v) { 0.007 } else { 0.0 });
+        let top = super::desk_around(&mask, bx, w, h, desk, 0.0).unwrap();
+        assert!(top > 0.004 && top < 0.008, "문턱 {top}");
+        // 거친 깊이 · 둘레에 책상이 없음: 가르지 않음
+        assert!(super::desk_around(&mask, bx, w, h, |u, v| Some(((u * 7 + v * 13) % 9) as f64 * 0.002 - 0.008), 0.0).is_none());
+        assert!(super::desk_around(&mask, bx, w, h, |_, _| None, 0.0).is_none());
+    }
+
+    #[test]
     fn erode_same_as_before() {
         let mut s = 99u64;
         let mut eb = super::ErodeBuf::default();
@@ -4310,6 +4419,23 @@ mod intruder_tests {
         assert!(v.iter().zip(&m).all(|(&z, &p)| !p || z == 0.0));
         // 손이 그대로 머물러도 침입체(침입체 화소는 배경으로 들이지 않음)
         assert_eq!(run(&[HAND], &CAM, &mut bg).0, vec![true]);
+        // 손이 빨리 지나 깊이가 통째로 빈 장면 뒤에도, 가장자리 한 줄의 깊이가 비어도 침입체
+        let holes = |boxes: &[([i32; 4], f32)], all: bool, bg: &mut Option<Bg>| {
+            let (d, depth) = frame(boxes);
+            let Depth::M(mut v) = depth_copy(&depth) else { panic!() };
+            let (w, h) = (40, v.len() / 40);
+            for (o, z) in v.iter_mut().enumerate() {
+                if all || o % w == 0 || o % w == w - 1 || o / w == 0 || o / w == h - 1 {
+                    *z = 0.0;
+                }
+            }
+            intruders(&d, &Depth::M(v), K, &DOWN, &CAM, 0.0, w, h, 0.1, bg).0
+        };
+        let mut bg = None;
+        run(&[], &CAM, &mut bg);
+        holes(&[], true, &mut bg);
+        assert_eq!(run(&[HAND], &CAM, &mut bg).0, vec![true], "빈 장면 뒤의 손");
+        assert_eq!(holes(&[HAND], false, &mut bg), vec![true], "가장자리 깊이가 빈 손");
     }
 
     #[test]
