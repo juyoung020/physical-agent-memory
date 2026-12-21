@@ -331,6 +331,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- The viewer's reset button empties the map on the real arm's live stream (`ondevice --stream`), not only with `--slam`.
 - A recorded-IMU replay (`--imu-csv`) whose IMU starts after the first camera frame now levels the map with gravity: frames before the IMU has its first samples are skipped.
 - `--floor-z` on a `--slam` run names the scene graph's support surface `floor` (it said `desk`).
 - The `pick-real --place` carry is collision-checked like every planned path (arm and held object against the desk and the other objects), rises over what it would touch, and the pick is refused when no carry is clear.

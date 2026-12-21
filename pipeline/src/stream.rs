@@ -433,7 +433,12 @@ impl StreamReader {
                     Err(()) if block => continue,
                     Err(()) => return Next::Wait,
                 },
-                Src::Bytes(r) => r.recv().ok(),
+                Src::Bytes(r) => match r.recv() {
+                    // 뷰어 리셋 버튼: 파일 · 파이프로 온 스트림은 보내는 쪽이 신호를 못 보므로 받는 쪽이 리셋 블록을 받은 것처럼 한다
+                    // (누르기 전에 온 이 장면은 버림. --slam 은 위치 프로그램이 신호를 받아 리셋 블록을 보냄)
+                    Ok(_) if common::control::take_reset() => Some(OutFrame { reset: true, ..Default::default() }),
+                    f => f.ok(),
+                },
             };
             let Some(mut f) = got else { return Next::End };
             if f.reset {
@@ -475,5 +480,26 @@ impl StreamReader {
                 self_mask: std::mem::take(&mut f.self_mask),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 뷰어 리셋 버튼: 바이트 스트림(실물 팔)도 누르기 전 장면을 버리고 끝난 뒤, 같은 스트림을 다음 장면부터 이어 읽는다
+    #[test]
+    fn reset_button_restarts_byte_stream() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(3);
+        for seq in 1..=3 {
+            tx.send(OutFrame { seq, ..Default::default() }).unwrap();
+        }
+        let mut r = StreamReader { src: Some(Src::Bytes(rx)), graph: vec![] };
+        assert_eq!(r.next().unwrap().seq, 1);
+        common::control::request_reset();
+        assert!(r.next().is_none() && reset_pending());
+        let mut r = StreamReader::open("-");
+        assert!(!reset_pending());
+        assert_eq!(r.next().unwrap().seq, 3);
     }
 }
