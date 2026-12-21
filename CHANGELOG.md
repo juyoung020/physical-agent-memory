@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- Scene graph results on the twin arm: a picked and placed cap keeps its id through held, moved by the gripper and back on the desk, with a viewer GIF ([docs/scene_graph.md](docs/scene_graph.md#results-2026-12-21)).
 - `pam-arm pick-real --place <x mm> <y mm>` carries the picked object to another spot and sets it down there.
 - Dynamic desk scene graph: objects, the desk and the gripper as nodes, `on` · `in` · `next_to` · `held_by` relations kept current, and every change (object added, moved by the gripper or a hand, removed, relation gained or lost) logged with its time ([docs/scene_graph.md](docs/scene_graph.md)).
 - Viewer `Scene graph` card: what stands on what, next-to pairs and the newest changes; relation lines and the moved object's old place in the map.

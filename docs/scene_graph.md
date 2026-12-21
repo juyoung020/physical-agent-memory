@@ -58,3 +58,23 @@ sgcheck <memory> [--scene <scene.txt>] [--moved x0,y0:x1,y1] [--from s]
 ```
 
 Prints the change story (without `pos`) and one JSON line: relation changes per minute, the final edges; with `--scene`, for each object of the scene the live memory object within 5 cm and its support relation (`on S0` expected), and live objects matching no scene object; with `--moved` (mm), the object that stood at the old place before `--from` seconds: when it was grasped, moved and set down, whether the same id is live at the new place, the live objects left at the old place, and its final relations.
+
+## Results (2026-12-21)
+
+**Twin arm, the real test end to end.** `pam-arm twin` with the real desk (the blue 34 × 13 mm cap), the live client (`pam-arm --live --arm 127.0.0.1:17755 --depth cam`) into `ondevice --serve`, the 166 s high sweep, then `pam-arm pick-real 258 -10 --shape cup --d 34 --h 13 --name cap --place 180 -10 --go`. The change story of the cap (`sgcheck`, seconds from the first event):
+
+| t (s) | event |
+|---|---|
+| 0.0 | `new` O0 at (255, −19) mm, `rel + on S0` |
+| 215.3 | `held`, `rel − on S0`, `rel + held_by G0` (same frame as the grasp) |
+| 229.6 | `seen` at (179, −9), `moved` by gripper (256, −10) → (179, −9), `rel − held_by G0`, `rel + on S0` |
+
+Same id from the sweep to the new place, no live object left at the old place, 14.3 s from grasp to set-down. A second run (258 → 182) gave the same story with the same id. The viewer during that move:
+
+![Scene graph card and map while the twin arm moves the cap](results/scene_graph_twin_move.gif)
+
+When the carry stopped on a servo collision stop (a run before the smooth carry), the arm went back along its way with the cap and set it down where it was picked; the graph read `held` → `seen` 3 mm from the grasp spot, with no `moved`.
+
+**Hand-moved mug (sim, `moved_carry`, true depth, replay of the kept stream).** The white mug keeps its id across the move: `moved` (by `unseen`: the hand covered the mug and its old place went empty in the same frame) 11.2 s into the stream, from (516, 181) to (455, 29) mm. Beside the parked gripper the mug at the new place is mapped as two pieces (docs/identity.md); both stand `on S0`.
+
+**Real desk, wrist camera at the rest pose (50 s, no sweep).** Three objects, all `on S0`, `next_to` between each pair (a can and two small key-sized pieces 2–5 cm apart); one fragment appeared and was forgotten 2.3 s later, its relations leaving in the same frame. Relation changes: 14 a minute in the first 50 s while objects were still appearing.
