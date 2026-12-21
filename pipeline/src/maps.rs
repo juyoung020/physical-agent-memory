@@ -503,6 +503,9 @@ fn desk_patch(o: &Obj) -> bool {
 }
 /// 한 장면의 두 마스크가 겹쳤다고 치는 몫(작은 쪽 화소 가운데 큰 쪽과 겹친 몫)
 pub const MASK_NEST: f32 = 0.5;
+/// 병합 틈 상한: 상자 틈이 GAP_ANY 를 넘으면 어느 규칙이든 두 물체, 표면 · 맞닿음 · 맞댄 부분 규칙은 GAP_TOUCH 안일 때만
+pub const GAP_ANY: f64 = 0.03;
+pub const GAP_TOUCH: f64 = 0.01;
 pub const NEST_COS: f32 = 0.85;
 /// 병합하려면 두 물체 모두 이만큼 이상 본 것
 pub const MERGE_OBS: u32 = 3;
@@ -1097,7 +1100,7 @@ impl Memory {
                 continue;
             }
             let it = inter(a, b);
-            if !same_thing(a, b, it, self.sup) {
+            if !same_thing(a, b, it, self.vox) {
                 continue;
             }
             common::info!("merge(obs): {}#{}({} 회) + {}#{}({} 회) 겹친 칸 {it} / {} · {}, 생김새 {}", a.name, a.id, a.n_obs, b.name, b.id, b.n_obs, a.support.len(), b.support.len(),
@@ -1643,7 +1646,7 @@ impl Memory {
                         continue;
                     }
                     let b = &self.objs[j];
-                    if near_enough(a, b) && same_thing(a, b, inter as usize, self.sup) {
+                    if near_enough(a, b) && same_thing(a, b, inter as usize, self.vox) {
                         pairs.push((i.min(j), i.max(j)));
                     }
                 }
@@ -2459,7 +2462,7 @@ pub fn debug_pairs(m: &Memory) {
     let objs: Vec<&Obj> = m.objs.iter().filter(|o| !o.off_desk()).collect();
     for (i, a) in objs.iter().enumerate() {
         for b in &objs[i + 1..] {
-            let gap = (0..3).map(|k| ((a.pos[k] - b.pos[k]).abs() - 0.5 * (a.extent[k] + b.extent[k])).max(0.0)).fold(0.0, f64::max);
+            let gap = box_gap(a, b);
             if gap > 0.1 {
                 continue;
             }
@@ -2501,10 +2504,18 @@ fn keeps_id(a: &Obj, b: &Obj) -> bool {
 /// - 공유 표면: 작은 쪽 굳은 칸의 SURF_OVL 이상이 큰 쪽 칸과 같고 생김새 코사인 SAME_COS 이상(생김새가 없으면 지지 칸 IoU SURF_IOU 이상).
 /// - 맞닿은 표면: 작은 쪽 굳은 칸의 ADJ_OVL 이상이 큰 쪽 칸 이웃(2 cm 안)이고 생김새 코사인 ADJ_COS 이상이며 합친 상자가 책상 물체 하나(PIECE_MAX) 안.
 /// 쥔 물체는 놓을 때까지 합치지 않는다
-fn same_thing(a: &Obj, b: &Obj, _inter: usize, _sup: f64) -> bool {
+fn same_thing(a: &Obj, b: &Obj, _inter: usize, vox: f64) -> bool {
     if a.carry.is_some() || b.carry.is_some() {
         return false;
     }
+    // 두 물체 상자 사이 틈(축마다 떨어진 거리의 최댓값): 굵은 칸(지지 칸)의 이웃은 칸 하나 너머까지 닿아 45 mm 떨어진 두 물체도 '맞닿음 1.00' 이었다
+    // (sim twin: 파란 병뚜껑과 45 mm 옆 파란 상자가 한 물체 147 mm 로). 어느 규칙이든 틈이 GAP_ANY 를 넘으면 두 물체
+    let gap = raw_gap(a, b, vox);
+    if gap > GAP_ANY {
+        return false;
+    }
+    // 맞닿음: 날 점 칸(vox) 사이 거리가 GAP_TOUCH 안인 칸 짝이 있음
+    let touching = gap <= GAP_TOUCH && cells_within(a, b, vox, GAP_TOUCH);
     let (ovl, adj, iou) = surface(a, b);
     let cos = look_cos(a, b);
     // 솟은 물체: 한쪽이 다른 쪽 윗면 언저리(RIM_LOW 아래까지)에서 시작해 그 윗면보다 RIM_OUT 넘게 솟았고 생김새가 아주 닮지는 않으면(RIM_COS 미만) 두 물체
@@ -2554,7 +2565,7 @@ fn same_thing(a: &Obj, b: &Obj, _inter: usize, _sup: f64) -> bool {
     let (big, small) = if a.support.len() >= b.support.len() { (a, b) } else { (b, a) };
     let vol = shape_cover(big, small).unwrap_or(0.0);
     let ok = match cos {
-        Some(c) => (ovl >= SURF_OVL && c >= SAME_COS) || (adj >= ADJ_OVL && c >= if a.n_obs.min(b.n_obs) >= ADJ_OLD { ADJ_OLD_COS } else { ADJ_COS } && small.solid().len() >= 3 && within(&union_ext(a, b), PIECE_MAX)) || (vol >= VOL_IN && c >= VOL_COS && within(&union_ext(a, b), PIECE_MAX)),
+        Some(c) => (touching && ovl >= SURF_OVL && c >= SAME_COS) || (touching && adj >= ADJ_OVL && c >= if a.n_obs.min(b.n_obs) >= ADJ_OLD { ADJ_OLD_COS } else { ADJ_COS } && small.solid().len() >= 3 && within(&union_ext(a, b), PIECE_MAX)) || (vol >= VOL_IN && c >= VOL_COS && within(&union_ext(a, b), PIECE_MAX)),
         None => iou >= SURF_IOU || (vol >= VOL_IN && within(&union_ext(a, b), PIECE_MAX)),
     };
     if ok {
@@ -2590,6 +2601,43 @@ fn within(e: &[f64; 3], lim: [f64; 3]) -> bool {
 
 /// 맞닿은 조각을 한 물체로 합칠 때 합친 상자 상한(m, 큰 순서): 책상 물체(프라이팬 손잡이까지 · 시리얼 상자 높이)
 pub const PIECE_MAX: [f64; 3] = [0.40, 0.30, 0.30];
+
+/// 날 점 칸(크기 vox) 범위: 축마다 칸 번호 최소 · 최대
+fn cell_bounds(o: &Obj) -> Option<([i64; 3], [i64; 3])> {
+    let mut lo = [i64::MAX; 3];
+    let mut hi = [i64::MIN; 3];
+    for &k in o.cells.keys() {
+        let c = [(k >> 42) & 0x1F_FFFF, (k >> 21) & 0x1F_FFFF, k & 0x1F_FFFF].map(|v| v as i64);
+        for j in 0..3 {
+            (lo[j], hi[j]) = (lo[j].min(c[j]), hi[j].max(c[j]));
+        }
+    }
+    (lo[0] <= hi[0]).then_some((lo, hi))
+}
+
+/// 두 물체 날 점 칸 범위 사이 틈(m, 축마다 떨어진 거리의 최댓값). 칸이 없으면 상자 틈
+fn raw_gap(a: &Obj, b: &Obj, vox: f64) -> f64 {
+    match (cell_bounds(a), cell_bounds(b)) {
+        (Some((al, ah)), Some((bl, bh))) => (0..3).map(|j| ((bl[j] - ah[j]).max(al[j] - bh[j]) - 1).max(0) as f64 * vox).fold(0.0, f64::max),
+        _ => box_gap(a, b),
+    }
+}
+
+/// 작은 쪽 날 점 칸 가운데 하나라도 큰 쪽 칸에서 dist 안인가(칸 vox 단위 이웃을 찾아봄)
+fn cells_within(a: &Obj, b: &Obj, vox: f64, dist: f64) -> bool {
+    let (s, l) = if a.cells.len() <= b.cells.len() { (a, b) } else { (b, a) };
+    let r = (dist / vox).ceil().max(1.0) as i64;
+    let sh = |k: u64, d: [i64; 3]| {
+        let f = |o: u32, dv: i64| ((((k >> o) & 0x1F_FFFF) as i64 + dv) as u64) & 0x1F_FFFF;
+        (f(42, d[0]) << 42) | (f(21, d[1]) << 21) | f(0, d[2])
+    };
+    s.cells.keys().any(|&k| (-r..=r).any(|x| (-r..=r).any(|y| (-r..=r).any(|z| l.cells.contains_key(&sh(k, [x, y, z]))))))
+}
+
+/// 두 물체 상자 사이 틈(m): 축마다 떨어진 거리(겹치면 0)의 최댓값
+fn box_gap(a: &Obj, b: &Obj) -> f64 {
+    (0..3).map(|k| ((a.pos[k] - b.pos[k]).abs() - 0.5 * (a.extent[k] + b.extent[k])).max(0.0)).fold(0.0, f64::max)
+}
 
 /// 두 물체가 한 장면에 따로 검출된 장면 수(두 장면 목록에 같은 번호, 두 마스크가 겹친 장면은 뺌)
 fn together_n(a: &Obj, b: &Obj) -> usize {
@@ -2631,7 +2679,10 @@ mod tests {
         for x in x0..x0 + nx {
             for y in 0..5 {
                 for z in 0..5 {
-                    pts.push(([x as f64 * 0.04 + 0.02, y as f64 * 0.04 + 0.02, z as f64 * 0.04 + 0.02], [128u8, 128, 128]));
+                    // x 로는 1 cm 간격 넷(맞붙은 덩어리의 날 점이 1 cm 안): 칸 가운데 하나만 두면 맞붙은 덩어리도 4 cm 떨어져 보임
+                    for dx in [0.005, 0.015, 0.025, 0.035] {
+                        pts.push(([x as f64 * 0.04 + dx, y as f64 * 0.04 + 0.02, z as f64 * 0.04 + 0.02], [128u8, 128, 128]));
+                    }
                 }
             }
         }
@@ -2645,7 +2696,10 @@ mod tests {
         for x in x0..x0 + nx {
             for y in 0..5 {
                 for z in 0..5 {
-                    pts.push(([x as f64 * 0.04 + 0.02, y as f64 * 0.04 + 0.02, z as f64 * 0.04 + 0.02], [128u8, 128, 128]));
+                    // x 로는 1 cm 간격 넷(맞붙은 덩어리의 날 점이 1 cm 안): 칸 가운데 하나만 두면 맞붙은 덩어리도 4 cm 떨어져 보임
+                    for dx in [0.005, 0.015, 0.025, 0.035] {
+                        pts.push(([x as f64 * 0.04 + dx, y as f64 * 0.04 + 0.02, z as f64 * 0.04 + 0.02], [128u8, 128, 128]));
+                    }
                 }
             }
         }
@@ -2678,7 +2732,8 @@ mod tests {
         let o = &m.objs[i];
         assert!((o.pos[2] - up[2]).abs() < 1e-6 && (o.pos[0] - up[0]).abs() < 1e-6, "{:?}", o.pos);
         assert!((o.extent[0] - e0[1]).abs() < 1e-6 && (o.extent[1] - e0[0]).abs() < 1e-6, "{:?} {:?}", o.extent, e0);
-        assert!(o.cells.len() + 2 >= n0);
+        // 돌리면 칸이 다시 나뉘어 몇 개 합쳐질 수 있음
+        assert!(o.cells.len() * 10 >= n0 * 8, "{} / {n0}", o.cells.len());
         assert!(o.cells.values().all(|v| v.sum[2] / v.n as f32 > up[2] as f32 - 0.2));
         // 쥔 동안 같은 자리 관측은 쥔 물체에 붙지 않는다
         let n = m.objs.len();
@@ -2951,7 +3006,7 @@ mod tests {
             for i in 0..m.objs.len() {
                 for j in i + 1..m.objs.len() {
                     let (a, b) = (&m.objs[i], &m.objs[j]);
-                    assert!(!(near_enough(a, b) && same_thing(a, b, inter(a, b), m.sup)), "seed {seed}: O{} O{} 남음", a.id, b.id);
+                    assert!(!(near_enough(a, b) && same_thing(a, b, inter(a, b), m.vox)), "seed {seed}: O{} O{} 남음", a.id, b.id);
                 }
             }
             // 바뀐 것이 없으면 다시 돌려도 0
@@ -3406,6 +3461,42 @@ mod tests {
     }
 
     #[test]
+    fn neighbours_45_mm_apart_do_not_merge_through_coarse_cells() {
+        // sim twin: 파란 병뚜껑과 45 mm 옆 파란 상자(생김새 0.84)가 굵은 칸(4 cm) 이웃이라 '맞닿음 1.00' 으로 합쳐졌다.
+        // 날 점 틈 45 mm 는 생김새가 닮아도(0.95) 두 물체(맞붙은 조각이 합쳐지는 것은 touching_piece_merges_only_when_it_looks_the_same)
+        for (gap, want) in [(0.045, 0)] {
+            let mut m = Memory::new(0.006, 0.04);
+            let pts = |x0: f64, x1: f64| -> Vec<(V3, [u8; 3])> {
+                let mut p = vec![];
+                let mut x = x0;
+                while x <= x1 + 1e-9 {
+                    for y in 0..6 {
+                        for z in 0..6 {
+                            p.push(([x, 0.005 + y as f64 * 0.005, 0.005 + z as f64 * 0.005], [128u8, 128, 128]));
+                        }
+                    }
+                    x += 0.005;
+                }
+                p
+            };
+            let up = |m: &mut Memory, p: &[(V3, [u8; 3])], c: f32| {
+                m.n_seg += 1;
+                let l = crate::ident::Look { track: 0, hint: None, proto: Some(at_cos(c).into()), jaw: 0.0, px: 5000, sig: None };
+                m.update("object", 0.9, p, 1.0, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l))
+            };
+            let (pa, pb) = (pts(0.0, 0.045), pts(0.045 + gap, 0.045 + gap + 0.04));
+            let a = up(&mut m, &pa, 1.0);
+            let b = up(&mut m, &pb, 0.95);
+            assert_ne!(a, b);
+            for _ in 0..4 {
+                assert_eq!(up(&mut m, &pa, 1.0), a);
+                assert_eq!(up(&mut m, &pb, 0.95), b);
+            }
+            assert_eq!(m.merge_pass_with(&|id| Some(if id == a { at_cos(1.0) } else { at_cos(0.95) })), want, "틈 {gap}");
+        }
+    }
+
+    #[test]
     fn seen_apart_never_merges() {
         // 한 장면에서 따로 검출된 적이 APART_N 번 넘는 두 물체는 칸이 겹치고 생김새가 같아도 둘(맞닿은 똑같은 머그 둘)
         let mut m = Memory::new(0.012, 0.04);
@@ -3444,7 +3535,10 @@ mod tests {
             for x in xs.clone() {
                 for y in 0..4 {
                     for z in zs.clone() {
-                        pts.push(([x as f64 * 0.04 + 0.02, y as f64 * 0.04 + 0.02, z as f64 * 0.04 + 0.02], [128u8, 128, 128]));
+                        // z 로 1 cm 간격 넷(위아래로 맞붙은 덩어리의 날 점이 1 cm 안)
+                        for dz in [0.005, 0.015, 0.025, 0.035] {
+                            pts.push(([x as f64 * 0.04 + 0.02, y as f64 * 0.04 + 0.02, z as f64 * 0.04 + dz], [128u8, 128, 128]));
+                        }
                     }
                 }
             }
@@ -3536,7 +3630,10 @@ mod tests {
             for &x in xs {
                 for y in 0..n {
                     for z in 0..n {
-                        p.push(([x as f64 * 0.04 + 0.02, y as f64 * 0.04 + 0.02, z as f64 * 0.04 + 0.02], [128u8, 128, 128]));
+                        // x 로는 1 cm 간격 넷(맞붙은 덩어리의 날 점이 1 cm 안): 칸 가운데 하나만 두면 맞붙은 덩어리도 4 cm 떨어져 보임
+                        for dx in [0.005, 0.015, 0.025, 0.035] {
+                            p.push(([x as f64 * 0.04 + dx, y as f64 * 0.04 + 0.02, z as f64 * 0.04 + 0.02], [128u8, 128, 128]));
+                        }
                     }
                 }
             }
