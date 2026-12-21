@@ -1,0 +1,60 @@
+# Dynamic desk scene graph
+
+`ondevice` keeps a scene graph of the desk next to the object memory: the objects, the desk surface and the gripper as nodes, their spatial relations as edges, and every change to them, with the time it happened, in the memory folder's event log. Code: `pipeline/src/dyngraph.rs` (relations, change log), `pipeline/src/maps.rs` (the object memory it reads: positions, states, moved-object links), `viewer/sgview/assets/index.html` (the scene graph card and the relation lines), `pipeline/src/bin/sgcheck.rs` (the check tool).
+
+Objects come from one C-RADIOv4 pass per frame: masks from the SAM 3 point grid on the `sam3` head ([sam3.md](sam3.md)), identity from the `dino_v3_7b` head ([identity.md](identity.md)), names from the photo vectors ([objects.md](objects.md)).
+
+## Nodes
+
+| node | what |
+|---|---|
+| `O<id>` | a memory object: name, centre `pos`, box `extent`, state (`seen`, `held`, `carried`, `gone`), in `view.json` `objects` |
+| `S0` | the support surface: `desk` for an arm run (`--floor-z` given), `floor` for a handheld run. In memory coordinates it lies at z = 0 |
+| `G0` | the gripper |
+
+`S0` and `G0` are listed in `view.json` `graph.places` (`{"id", "kind", "name", "z"}`).
+
+## Relations
+
+Measured every frame from the object boxes of the objects shown in the viewer (seen at least 5 times), and written as `view.json` `graph.edges`: `[subject, object, relation]`.
+
+| relation | rule |
+|---|---|
+| `held_by` | `O → G0`: the gripper holds the object (state `held`, from the grasp in the arm stream). A held object has no other relation |
+| `in` | `O → O`: at least 70 % of the subject's footprint lies in the container's box, the subject is no wider than the container on both axes, and its bottom lies between the container's bottom (−1 cm) and 1.5 cm below the container's top |
+| `on` | `O → O`: at least half of the subject's footprint lies on the support's box, the support's footprint is at least 0.6 of the subject's, the subject's bottom is within 2.5 cm of the support's top, and the support's top is below the subject's top. Of several supports the highest wins, and `in` wins over `on` |
+| `on` | `O → S0`: every object on the desk with no object under it. The bottom of an object seen only from above or beside the jaws often floats a few centimetres in the map; objects do not float, so the desk carries them |
+| `next_to` | `O → O`: both stand on the same support and their boxes are at most 5 cm apart; each object keeps its 3 nearest |
+
+Objects that left the desk (`carried`, `gone`) have no relations. Room edges (`contains`, `door`, from the floor map) are in the same list for handheld runs.
+
+A relation enters or leaves the graph only after the change held for 1 s (mask and depth noise moves box edges by a centimetre or two from frame to frame); a relation of an object whose state changed in this frame (grasped, released, appeared, removed, relinked) changes at once.
+
+## Changes (`events.jsonl`)
+
+One JSON line per change, `t` = frame time (seconds; the capture clock on a live arm, the stream time in a replay), `id` = the object:
+
+| `ev` | meaning | extra fields |
+|---|---|---|
+| `new` | a new object is shown | `state`, `pos` |
+| `seen` · `held` · `carried` · `gone` | the object's state changed: back on the desk, grasped by the gripper, taken away by a hand (covered, then its place is empty), removed (its place is empty) | `pos` |
+| `moved` | the same object (same id) is at another place: relinked by appearance after a hand or an unseen change moved it, or set down by the gripper away from where it was grasped (more than 3 cm across the desk) | `by` (`gripper`, `hand`, `unseen`), `from`, `pos` |
+| `pos` | the object's centre moved more than 3 cm (also while held) | `pos` |
+| `forget` | the object left the memory (merged into another or pruned) | |
+| `rel` | a relation appeared (`op` `+`) or ended (`op` `-`) | `rel`, `to` |
+
+A gripper move therefore reads, for one id: `held`, `rel - on S0`, `rel + held_by G0`, `pos` …, `seen`, `moved` (by gripper, `from` = where it was grasped), `rel - held_by G0`, `rel + on S0`. The old place is empty in the memory from the grasp on: the held object's cells move with the jaws ([sim.md](sim.md)).
+
+`view.json` `graph.events` carries the newest 40 lines for the viewer.
+
+## Viewer
+
+The `Scene graph` card (top right) lists what stands on what (desk, objects, gripper), the next-to pairs, and the 12 newest changes with their age. In the map, `on` and `in` are lines from the object's top to its support's top (orange, purple), `next_to` grey lines, and a moved object has a dashed orange line from its old place to it.
+
+## Check tool
+
+```
+sgcheck <memory> [--scene <scene.txt>] [--moved x0,y0:x1,y1] [--from s]
+```
+
+Prints the change story (without `pos`) and one JSON line: relation changes per minute, the final edges; with `--scene`, for each object of the scene the live memory object within 5 cm and its support relation (`on S0` expected), and live objects matching no scene object; with `--moved` (mm), the object that stood at the old place before `--from` seconds: when it was grasped, moved and set down, whether the same id is live at the new place, the live objects left at the old place, and its final relations.

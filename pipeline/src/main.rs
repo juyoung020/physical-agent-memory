@@ -8,6 +8,7 @@
 //! 지도·트래커는 누적식(maps.rs): 키프레임마다 새 점만 해시 칸에 더하고, 기록은 칸을 한 번 훑기만 한다.
 //! 깊이는 센서 실측(스트림 · TUM Kinect)을 쓴다.
 mod depth;
+mod dyngraph;
 mod embed;
 mod geom;
 mod graph;
@@ -28,6 +29,7 @@ mod thermal;
 mod tum;
 
 use depth::Depth;
+use dyngraph::Events;
 use geom::*;
 use maps::*;
 use serde_json::json;
@@ -1396,7 +1398,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut traj: Vec<(f64, [f64; 3])> = vec![];
     let mut hist_h: Vec<f64> = vec![];
     let mut intr_last: (f64, Vec<bool>) = (f64::NEG_INFINITY, vec![]); // 마지막으로 분할을 돌린 장면 시각과 침입체 화소(분할을 건너뛴 장면의 점 지도에서 뺌)
-    let mut events = Events::default(); // 물체 사건 기록(events.jsonl): 이어받으면 지난 기록 뒤에 이어 씀
+    let mut events = Events::new(if a.floor_z.is_some() { "desk" } else { "floor" }); // 물체 사건 · 관계 기록(events.jsonl, dyngraph.rs): 이어받으면 지난 기록 뒤에 이어 씀
     if let Some(r) = restored {
         if r.objects > 0 {
             common::info!("기억 이어받음: 물체 {} 개(확인 전) · 사건 {} 줄", r.objects, r.events.iter().filter(|&&c| c == b'\n').count());
@@ -1900,7 +1902,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                     }
                     view_due = true;
                 } else {
-                    write_view(&a.out, &grid, &mut mem, &mut view, &traj, t, last_pose, &cam_json, &scene_json, merge, VIEW_REFRESH);
+                    write_view(&a.out, &grid, &mut mem, &mut view, &traj, t, last_pose, &cam_json, &scene_json, &events, merge, VIEW_REFRESH);
                 }
                 clock.add(if merge { P::Merge } else { P::View }, c_v);
                 let c_p = Instant::now();
@@ -2008,16 +2010,16 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     }
     embed::drain(); // 마지막 병합이 모든 물체의 사진 벡터를 보게
     shape::drain(); // 맡긴 완성 모양도
-    write_view(&a.out, &grid, &mut mem, &mut view, &traj, t_end, last_pose, &cam_json, &scene_json, true, usize::MAX);
+    write_view(&a.out, &grid, &mut mem, &mut view, &traj, t_end, last_pose, &cam_json, &scene_json, &events, true, usize::MAX);
     if a.vocab.is_some() {
         // 방금 기록이 맡긴 사진의 벡터가 끝난 뒤 그 이름을 view.json 에 넣음
         embed::drain();
-        write_view(&a.out, &grid, &mut mem, &mut view, &traj, t_end, last_pose, &cam_json, &scene_json, true, usize::MAX);
+        write_view(&a.out, &grid, &mut mem, &mut view, &traj, t_end, last_pose, &cam_json, &scene_json, &events, true, usize::MAX);
     }
     if shape::on() {
         // 마지막 기록이 맡긴 완성 모양을 넣고 한 번 더(병합도 새 모양으로)
         shape::drain();
-        write_view(&a.out, &grid, &mut mem, &mut view, &traj, t_end, last_pose, &cam_json, &scene_json, true, usize::MAX);
+        write_view(&a.out, &grid, &mut mem, &mut view, &traj, t_end, last_pose, &cam_json, &scene_json, &events, true, usize::MAX);
         let (n, avg, max) = shape::stats();
         common::info!("모양 완성 {n} 번: 물체당 평균 {avg:.1} ms · 최대 {max:.1} ms, 모양 있는 물체 {} / {}", mem.objs.iter().filter(|o| o.shape.is_some()).count(), mem.objs.len());
     }
@@ -2769,65 +2771,8 @@ fn give_back(rgb: Vec<u8>, depth: Depth) {
     }
 }
 
-/// 물체 사건 기록(기억 폴더 events.jsonl, 한 줄 = {t, id, ev, pos[, from]}): 보이는 물체(SHOW_OBS 번 넘게 봄)가
-/// 생김(new) · 상태 바뀜(seen · carried · gone · held) · 옮겨짐 잇기(moved, from = 옛 자리) · 3 cm 넘게 자리 바뀜(pos) · 지워짐(forget).
-/// t 는 장면 시각(재생은 기록 시각): 옮긴 물체를 몇 초 만에 따라갔는지 잰다(`pam-arm scan` 판정표)
-#[derive(Default)]
-struct Events {
-    prev: HashMap<u32, (&'static str, Option<V3>, V3)>,
-    buf: Vec<u8>,
-}
-
 /// 이 프로세스의 첫 실행이 기억 폴더의 지난 기억을 이어받음
 static RESUME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-impl Events {
-    /// 지난 기록(buf) 뒤에 이어 쓰고, 읽어 온 물체는 이미 기록된 것으로(다시 new 를 쓰지 않음)
-    fn resume(&mut self, mem: &Memory, buf: Vec<u8>) {
-        self.buf = buf;
-        for o in &mem.objs {
-            self.prev.insert(o.id, (o.state, o.moved_from, o.pos));
-        }
-    }
-
-    fn step(&mut self, mem: &Memory, t: f64, dir: &Path) {
-        let mut cur = HashMap::with_capacity(self.prev.len());
-        let mut lines = vec![];
-        let r3 = |p: &V3| p.map(|x| (x * 1000.0).round() / 1000.0);
-        for o in mem.objs.iter().filter(|o| o.n_obs >= SHOW_OBS) {
-            match self.prev.get(&o.id) {
-                None => lines.push(json!({"t": t, "id": o.id, "ev": "new", "state": o.state, "pos": r3(&o.pos)})),
-                Some(p) => {
-                    if p.0 != o.state {
-                        lines.push(json!({"t": t, "id": o.id, "ev": o.state, "pos": r3(&o.pos)}));
-                    }
-                    if p.1 != o.moved_from {
-                        lines.push(json!({"t": t, "id": o.id, "ev": "moved", "pos": r3(&o.pos), "from": o.moved_from.map(|f| r3(&f))}));
-                    } else if norm(&sub(&p.2, &o.pos)) > 0.03 {
-                        lines.push(json!({"t": t, "id": o.id, "ev": "pos", "pos": r3(&o.pos)}));
-                    }
-                }
-            }
-            let at = match self.prev.get(&o.id) {
-                Some(p) if norm(&sub(&p.2, &o.pos)) <= 0.03 && p.1 == o.moved_from => p.2,
-                _ => o.pos,
-            };
-            cur.insert(o.id, (o.state, o.moved_from, at));
-        }
-        let mut gone: Vec<u32> = self.prev.keys().filter(|id| !cur.contains_key(id)).copied().collect();
-        gone.sort_unstable();
-        lines.extend(gone.into_iter().map(|id| json!({"t": t, "id": id, "ev": "forget"})));
-        self.prev = cur;
-        if lines.is_empty() {
-            return;
-        }
-        for l in lines {
-            self.buf.extend(serde_json::to_vec(&l).unwrap());
-            self.buf.push(b'\n');
-        }
-        out::write_direct(&dir.join("events.jsonl"), self.buf.clone());
-    }
-}
 
 /// 침입체(손 · 팔 · 손에 쥔 것) 화소 둘레(화소): 가장자리 밖 손 · 팔 테두리까지 지움
 const INTR_PAD: usize = 8;
@@ -3530,7 +3475,7 @@ const SHAPE_SEEN_M: f32 = 0.01;
 const SHAPE_SEEN_REL: f32 = 0.03;
 
 fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, traj: &[(f64, [f64; 3])], stamp: f64, pose: [f64; 3],
-              cam: &serde_json::Value, scene: &serde_json::Value, merge: bool, refresh: usize) {
+              cam: &serde_json::Value, scene: &serde_json::Value, sg: &Events, merge: bool, refresh: usize) {
     // 재생(결과를 늘 같게): 앞 회차에 맡긴 사진 벡터를 이 회차 앞에서 차례대로 반영(실시간은 끝나는 대로 반영됨)
     embed::sync_round();
     // 완성 모양: 작업 스레드가 낸 결과를 병합 앞에 넣음(병합 규칙이 새 부피를 봄)
@@ -3724,7 +3669,8 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
     let ol: Vec<_> = mem.objs.iter().map(|o| (o.id, o.pos, o.extent, o.off_desk(), shown_name(o).map_or_else(|| o.name.clone(), |l| l.0))).filter(|o| embed::structure(o.0) != Some("ceiling")).collect();
     let traj = view.traj_update(traj);
     let wall = if view.live { wall_ms() } else { 0.0 };
-    view.send(ViewJob { gi, res: grid.res, objs, ol, traj, stamp, pose, cam: cam.clone(), scene: scene.clone(), wall });
+    let (sg_nodes, sg_events) = sg.extra();
+    view.send(ViewJob { gi, res: grid.res, objs, ol, traj, stamp, pose, cam: cam.clone(), scene: scene.clone(), wall, rels: sg.edges(), sg_nodes, sg_events });
 }
 
 /// 지나온 길 바뀐 몫: 덧붙인 점, 또는 다시 쌓기로 새로 만든 길 전체
@@ -3745,6 +3691,10 @@ struct ViewJob {
     cam: serde_json::Value,
     scene: serde_json::Value,
     wall: f64, // 실시간: 이 판을 낸 장면의 벽시계(ms) — 뷰어(?metrics=1)가 지도 → 화면 지연을 잼. 재생은 0(view.json 에 안 실음)
+    /// 책상 씬그래프(dyngraph.rs): 물체 관계 엣지 · 받침면과 집게 노드 · 최근 사건
+    rels: Vec<serde_json::Value>,
+    sg_nodes: serde_json::Value,
+    sg_events: serde_json::Value,
 }
 
 /// 빈 카메라 자리 상자
@@ -3818,11 +3768,13 @@ fn view_job(st: &mut ViewSt, j: ViewJob) {
             }
             (json!({"width": g.w, "height": g.h, "resolution": j.res, "origin": [g.x0 as f64 * j.res, g.y0 as f64 * j.res]}), rj, dj, ej)
         }
-        None => (json!(null), json!([]), json!([]), json!([])),
+        None => (json!(null), json!([]), json!([]), vec![]),
     };
+    let mut edges = edges;
+    edges.extend(j.rels);
     // view.json 에서 graph.nodes(지나온 길)만 뺀 값: 길은 로그에서 짤 때 끼움(같은 바이트)
     let mut head = json!({"stamp": j.stamp, "pose": j.pose, "grid": grid_j, "objects": j.objs, "rooms": rooms, "doors": doors,
-        "graph": {"edges": edges}, "robot": "handheld camera", "cam": j.cam});
+        "graph": {"edges": edges, "places": j.sg_nodes, "events": j.sg_events}, "robot": "handheld camera", "cam": j.cam});
     if !j.scene.is_null() {
         head["scene_points"] = j.scene;
     }

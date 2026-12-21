@@ -443,6 +443,8 @@ pub struct Obj {
     pub state: &'static str,
     /// 옮겨짐 잇기: 사람이 들고 간(carried) · 사라진(gone) 물체가 다른 자리에 다시 보이면 같은 id 로 그 자리에 둔다. 옛 자리
     pub moved_from: Option<V3>,
+    /// 옮겨짐 잇기 때 옛 물체의 상태(carried = 손이 들고 감 · gone = 안 보는 새 사라짐), 잇지 않았으면 ""
+    pub moved_by: &'static str,
     /// 집게가 쥐고 있음(상태 held): 물체 틀 → 세계 자세(점 · 자리는 이 자세로 옮겨 둔 것). 놓으면 None
     pub carry: Option<(crate::geom::M3, V3)>,
     /// 쥔 순간의 모습(자세 · 칸 · 굵은 칸 · 자리 · 크기): 장마다 이것을 (지금 × 쥔 순간⁻¹) 로 한 번에 옮긴다
@@ -849,7 +851,7 @@ impl Memory {
                 let g = gcell(&c);
                 self.objs.push(Obj {
                     id, name: name.into(), votes: FastMap::default(), score: 0.0, n_obs: 0, first_pos: c, pos: c,
-                    extent: ext, last_seen: stamp, first_t: stamp, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
+                    extent: ext, last_seen: stamp, first_t: stamp, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_by: "", carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
                     crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![], nested: vec![],
                     mdirty: true, solid: Default::default(), emb: None, gallery: vec![], gcell: g,
                     views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), mesh_put: None, restored: None,
@@ -1058,7 +1060,7 @@ impl Memory {
         votes.insert(name.to_string(), score.max(0.01));
         let state = if state == "seen" { "seen" } else { "gone" };
         self.objs.push(Obj {
-            id, name: name.into(), votes, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
+            id, name: name.into(), votes, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
             crop: None, crop_area: 0, crop_name: name.into(), crop_ver: 0, dirty: true, stamp: 1, n_pts: pts.len(), crop_saved: 0, cells_saved: pts.len(), saved_t: 0.0, last_seg: 0, segs: RESTORED_SEGS.to_vec(), nested: vec![],
             mdirty: false, solid: Default::default(), emb, gallery: vec![], gcell: g,
             views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), mesh_put: None, restored: Some(std::sync::Arc::new(saved)),
@@ -1523,7 +1525,9 @@ impl Memory {
             (a.covered_t, a.off_t) = (a.covered_t.max(b.covered_t), b.off_t);
             a.state = b.state;
         }
-        a.moved_from = a.moved_from.or(b.moved_from);
+        if a.moved_from.is_none() {
+            (a.moved_from, a.moved_by) = (b.moved_from, b.moved_by);
+        }
         // 사진: 합친 투표 1 위 이름으로 검출된 사진을 먼저, 그다음 넓이
         let win = a.votes.iter().max_by(|x, y| x.1.partial_cmp(y.1).unwrap()).map(|x| x.0.clone()).unwrap_or_default();
         if b.crop.is_some() && (b.crop_name == win, b.crop_area) > (a.crop.is_some() && a.crop_name == win, a.crop_area) {
@@ -1899,7 +1903,7 @@ impl Memory {
         for &(s, i, j) in &take {
             let (old, new) = (&self.objs[i], &self.objs[j]);
             common::info!("moved: {}#{} ← #{} 생김새 {s:.2}, {:.2} m ({})", old.name, old.id, new.id, crate::geom::norm(&crate::geom::sub(&old.pos, &new.pos)), old.state);
-            let (aid, apos, a_first) = (old.id, old.pos, old.first_pos);
+            let (aid, apos, a_first, old_state) = (old.id, old.pos, old.first_pos, old.state);
             let vers = (old.stamp, old.crop_ver, old.shape_stamp, old.mesh_ver, old.n_obs);
             let (old_segs, old_vis, old_gal) = (old.segs.clone(), (old.vis_free, old.vis_hit), old.gallery.clone());
             crate::embed::merge_ids(aid, new.id);
@@ -1909,6 +1913,7 @@ impl Memory {
             let mine = std::mem::replace(&mut b.gallery, old_gal);
             add_recs(&mut b.gallery, mine);
             b.moved_from = Some(apos);
+            b.moved_by = old_state;
             b.first_pos = a_first;
             b.n_obs += vers.4;
             // 같은 물체의 지난 기록(본 장면 · 빈 / 닿음 장면 수)도 이어 받음: 막 이은 물체가 잠깐만 보인 헛것으로 지워지지 않게

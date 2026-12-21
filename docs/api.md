@@ -36,7 +36,7 @@ curl -s -X POST -H 'X-PAM: 1' http://127.0.0.1:8092/api/save
 
 ```text
 <memory dir>/
-  view.json            objects, rooms, the scene graph, robot pose and grid info (everything the page needs)
+  view.json            objects, rooms, the scene graph (graph.edges · places · events, docs/scene_graph.md), robot pose and grid info (everything the page needs)
   map.pgm · map.yaml   2D occupancy map
   pose.json            latest camera pose, arm joints (`arm`) and the held object (`grasp`)
   chunks/              point map chunks (octree nodes)
