@@ -67,7 +67,9 @@ impl Timeline {
     /// 시각 t 장면을 처리한 뒤의 지도: 바뀌었으면 적는다
     pub fn step(&mut self, mem: &Memory, t: f64) {
         let mut cur: Vec<(u32, V3, bool)> = vec![];
-        for o in mem.objs.iter().filter(|o| shown(o)) {
+        // 사라진 물체 자리(가로 상자 + SUPPORT_PAD): 그 뒤에 처음 보인 납작한 조각은 드러난 받침(책상 · 탁자 면)
+        let gone: Vec<(f64, V3, V3)> = mem.objs.iter().filter(|o| o.state == "gone").map(|o| (o.off_t, o.pos, o.extent)).collect();
+        for o in mem.objs.iter().filter(|o| shown(o) && !exposed_support(o, &gone)) {
             let h = self.hist.entry(o.id).or_default();
             if h.back().is_none_or(|x| x.0 < o.seen_t) {
                 h.push_back((o.seen_t, o.seen_c));
@@ -119,6 +121,25 @@ mod tests {
         v.iter().map(|&(t, x, y)| (t, [x, y, 0.0])).collect()
     }
 
+    /// 책 · 노트북을 치운 자리에 처음 보인 납작한 탁자 면 조각은 내지 않음, 사라지기 전부터 있던 조각 · 다른 자리 조각은 냄
+    #[test]
+    fn exposed_support_is_not_a_new_object() {
+        let mut m = crate::maps::Memory::new(0.006, 0.04);
+        let flat = |c: [f64; 2]| -> Vec<(crate::geom::V3, [u8; 3])> { (0..40).flat_map(|i| (0..40).map(move |j| ([c[0] - 0.1 + 0.005 * i as f64, c[1] - 0.1 + 0.005 * j as f64, 0.7], [90, 60, 30]))).collect() };
+        let crop = || crate::maps::Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
+        let book = m.update("object", 0.9, &flat([0.0, 0.0]).iter().map(|(p, c)| ([p[0], p[1], p[2] + 0.1], *c)).collect::<Vec<_>>(), 0.3, 1.0, 1, crop, None, None);
+        let a = m.objs.iter().position(|o| o.id == book).unwrap();
+        (m.objs[a].state, m.objs[a].off_t) = ("gone", 5.0);
+        m.n_seg += 1;
+        let piece = m.update("object", 0.9, &flat([0.02, 0.0]), 0.3, 6.0, 1, crop, None, None);
+        m.n_seg += 1;
+        let away = m.update("object", 0.9, &flat([1.0, 1.0]), 0.3, 6.0, 1, crop, None, None);
+        let gone: Vec<(f64, crate::geom::V3, crate::geom::V3)> = m.objs.iter().filter(|o| o.state == "gone").map(|o| (o.off_t, o.pos, o.extent)).collect();
+        let get = |id: u32| m.objs.iter().find(|o| o.id == id).unwrap();
+        assert!(super::exposed_support(get(piece), &gone));
+        assert!(!super::exposed_support(get(away), &gone));
+    }
+
     #[test]
     fn moving_needs_steady_steps_beyond_its_size() {
         let steady = h(&[(0.0, 0.0, 0.0), (0.3, 0.2, 0.0), (0.6, 0.4, 0.02), (0.9, 0.6, 0.0)]);
@@ -128,6 +149,16 @@ mod tests {
         assert!(!super::moving(&h(&[(0.0, 0.0, 0.0), (0.3, 0.1, 0.0), (0.6, 0.0, 0.0), (0.9, 0.1, 0.0)]), 0.05), "오락가락");
         assert!(!super::moving(&h(&[(0.0, 0.0, 0.0), (1.0, 0.1, 0.0), (2.0, 0.2, 0.0), (3.0, 0.3, 0.0)]), 0.05), "느림(0.1 m/s)");
     }
+}
+
+/// 받침 조각으로 보는 두께(m) · 사라진 물체 상자에 더하는 둘레(m)
+const SUPPORT_Z: f64 = 0.02;
+const SUPPORT_PAD: f64 = 0.05;
+
+/// 사라진 물체가 떠난 뒤 그 자리에 처음 보인 납작한 조각(두께 SUPPORT_Z 아래): 물체가 가리던 받침 면이 드러난 것이라 새 물체로 내지 않음
+fn exposed_support(o: &crate::maps::Obj, gone: &[(f64, V3, V3)]) -> bool {
+    o.extent[2] < SUPPORT_Z
+        && gone.iter().any(|(t, p, e)| *t <= o.first_t && (0..2).all(|k| (o.pos[k] - p[k]).abs() <= 0.5 * e[k] + SUPPORT_PAD))
 }
 
 /// 지도에 있는 물체: 화면에 내는 물체(SHOW_OBS 번 이상 봄) 가운데 사라짐 · 들고 감이 아니고, 벽 · 바닥 · 천장 면이 아닌 것

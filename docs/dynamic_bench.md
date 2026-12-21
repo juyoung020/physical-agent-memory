@@ -16,7 +16,7 @@ Both write `map_timeline.csv` (`frame,obj_id,x,y,z,moving`) into the memory fold
 `ondevice` writes `<out>/map_timeline.csv` on every run (`pipeline/src/timeline.rs`). After each processed frame it takes the
 current map — objects seen at least 5 times (`SHOW_OBS`, the viewer's rule), not `gone` or `carried`, not a wall, floor or
 ceiling piece (`--structural`) — and writes it whole when it changed (an object added or dropped, or one moved by 5 mm or
-more), or an object's `moving` flag changed. The scorer holds each snapshot until the next one. Positions are the object
+more), or an object's `moving` flag changed. A flat piece (under 2 cm thick) first seen at a `gone` object's place (its box + 5 cm) after it left is the exposed desk or table top, not a new object, and stays out of the timeline. The scorer holds each snapshot until the next one. Positions are the object
 centres in the map frame, metres. `moving` is 1 for an object held by the gripper, and for one whose observed centre (the
 centre of its mask points in the frame, `Obj::seen_c`) made its last 3 steps within 1.5 s one way (each at least 0.15 m/s,
 neighbouring steps within 60° of each other) and more than its own horizontal size (at least 0.15 m) in all; a moving
