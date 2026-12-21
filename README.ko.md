@@ -37,7 +37,7 @@ Claude Code 같은 에이전트는 JSON 으로 묻고, 물체 목록과 충돌 �
 
 ## 빠른 시작
 
-처음이면 [docs/setup.md](docs/setup.md)(영어)가 윈도우에서 새로 받은 저장소(Visual Studio 2022, CUDA, Rust, MuJoCo 4.0.1)부터 시뮬 데모와 실물 팔의 실시간 지도까지 차례로 안내합니다.
+처음이면 [docs/setup.md](docs/setup.md)(영어)가 윈도우 · 리눅스에서 새로 받은 저장소(CUDA, Rust 만 설치, 나머지는 빌드가 찾거나 받음)부터 시뮬 데모와 실물 팔의 실시간 지도(`pam-arm live`)까지 차례로 안내합니다.
 
 ```bash
 cargo build --release -p pam-arm -p ondevice      # target/release/pam-arm, target/release/ondevice

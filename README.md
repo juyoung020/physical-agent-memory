@@ -33,7 +33,7 @@ A real pick in the viewer (2× speed): after a wrist-camera sweep builds the liv
 
 ## Quick start
 
-New here? [docs/setup.md](docs/setup.md) goes step by step from a fresh clone on Windows (Visual Studio 2022, CUDA, Rust, MuJoCo 4.0.1) to the sim demo and the real arm's live map.
+New here? [docs/setup.md](docs/setup.md) goes step by step from a fresh clone on Windows or Linux (CUDA, Rust; the build finds or fetches the rest) to the sim demo and the real arm's live map (`pam-arm live`).
 
 ```bash
 cargo build --release -p pam-arm -p ondevice      # target/release/pam-arm, target/release/ondevice

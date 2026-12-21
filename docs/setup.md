@@ -1,25 +1,25 @@
 # Setup
 
-From a fresh clone to (1) the simulated desk demo and (2) the live desk map from the real SO-101 arm with its wrist RealSense D435, on one Windows PC with an NVIDIA GPU. The pipeline is the default one: C-RADIOv4 → SAM 3 masks, object identity from RADIO's DINOv3 head, object names from RADIO's SigLIP2-giant head, AdaPoinTr shape completion, Depth Anything 3 depth in the simulation and the D435 depth on the real arm.
+From a fresh clone to (1) the simulated desk demo and (2) the live desk map from the real SO-101 arm with its wrist RealSense D435, on one Windows or Linux PC with an NVIDIA GPU. The pipeline is the default one: C-RADIOv4 → SAM 3 masks, object identity from RADIO's DINOv3 head, object names from RADIO's SigLIP2-giant head, AdaPoinTr shape completion, Depth Anything 3 depth in the simulation and the D435 depth on the real arm.
 
-Commands below are for a Windows command prompt (`cmd.exe`) and work the same in PowerShell.
+Commands below are for a Windows command prompt (`cmd.exe`) and work the same in PowerShell; on Linux write the paths with `/` (`target/release/pam-arm`). No environment variables are needed: the build and the programs find CUDA, the GPU generation, MuJoCo, ONNX Runtime and librealsense themselves, and each variable named below only overrides what they find.
 
 ## 1. What the PC needs
 
 | | Version | Notes |
 |---|---|---|
-| Windows | 10 or 11, x64 | |
+| Windows or Linux | Windows 10 or 11, x64; or Linux x64 (tested Ubuntu 22.04) | Linux packages: `sudo apt install build-essential pkg-config libssl-dev curl git`. |
 | NVIDIA GPU | RTX 30 series or newer | Tested on an RTX 5070 Ti 16 GB (`sm_120`) and an RTX 3060 (`sm_86`). The build asks `nvidia-smi` for the GPUs of the PC and builds the kernels for them; `PAM_CUDA_ARCH` (e.g. `86`, or `86,120`) picks other generations. The sim demo uses about 6.5 GB of GPU memory, the live map about 5 GB. |
 | NVIDIA driver | one that supports your CUDA Toolkit | Tested with 621.47. |
-| Visual Studio 2022 Build Tools | MSVC v143 (tested 14.44) + Windows SDK | Install the "Desktop development with C++" workload. |
+| Visual Studio 2022 Build Tools (Windows) | MSVC v143 (tested 14.44) + Windows SDK | Install the "Desktop development with C++" workload. |
 | CUDA Toolkit | 12.8 or newer (tested 13.4) | The build finds it in `PAM_CUDA`, `CUDA_PATH`, `CUDA_HOME`, the folder of `nvcc` on `PATH`, then the default install folder (the newest `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*`; on Linux `/usr/local/cuda`, `/usr/local/cuda-*`, `/opt/cuda`). |
-| Rust | stable 1.92 or newer (tested 1.99; the `ort` crate needs 1.92), from [rustup.rs](https://rustup.rs) | Default `x86_64-pc-windows-msvc` toolchain. |
+| Rust | stable 1.92 or newer (tested 1.99; the `ort` crate needs 1.92), from [rustup.rs](https://rustup.rs) | Default toolchain (`x86_64-pc-windows-msvc` on Windows). |
 | MuJoCo | 4.0.1 | The build looks in `PAM_MUJOCO`, the repository's `models\mujoco-4.0.1`, `%USERPROFILE%\mujoco-4.0.1` (Linux: `~/mujoco-4.0.1`, `~/skillarm/third_party/mujoco`, `~/.mujoco/mujoco-4.0.1`, `/opt/mujoco-4.0.1`, `/usr/local`) and otherwise downloads [the 4.0.1 release](https://github.com/google-deepmind/mujoco/releases/tag/4.0.1) into `models\mujoco-4.0.1` with `curl` and `tar`. On Windows the build copies `mujoco.dll` next to the programs; on Linux the programs find `libmujoco.so` in that folder. |
 | Git | any | |
 | Disk | about 10 GB | 7.3 GB of model files and sim objects, about 2 GB for the build. |
-| Internet | for the build and the first `pam-arm models fetch` | The `ort` crate downloads ONNX Runtime while building. |
+| Internet | for the build and the first `pam-arm models fetch` | On Windows the `ort` crate downloads ONNX Runtime while building; the build downloads MuJoCo when it finds none. |
 
-For the real arm, also: the RealSense SDK 2.0 v2.59.2 (section 5).
+For the real arm, also: librealsense v2.59.2 (Windows: the RealSense SDK 2.0; Linux: a source build, section 5).
 
 ## 2. Clone and build
 
