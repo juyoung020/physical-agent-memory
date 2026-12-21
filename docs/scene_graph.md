@@ -90,3 +90,15 @@ TrackGraph (NTNU ARL `trackgraph` on Hydra, the design the identity layer follow
 | object moved out of view | the lost track is frozen as a historical record; re-identification rejects candidates outside a radius, so the moved object becomes a new id | relinked by appearance to the old id with `moved_from` (docs/identity.md) |
 | robot holding an object | not modelled | `held_by G0` from the grasp in the arm stream; the object travels with the jaws |
 | changes over time | first and last seen times and counters per object | `events.jsonl`: added, held, moved (by gripper, hand, unseen) with from and to, removed, forgotten, relation gained or lost, each with its time |
+
+## Compared with DovSG
+
+DovSG (Yan et al., `BJHYZJ/DovSG`) builds a tree of object nodes under a floor node and updates it after each of the robot's own pick and place steps (`dovsg/memory/scene_graph/scene_graph_processer.py`, `dovsg/memory/instances/instance_process.py`, `dovsg/controller/controller.py`):
+
+| | DovSG | this scene graph |
+|---|---|---|
+| object relations | `on` (support below with the smallest height gap, top-view alpha-shape overlap), `belong` (parts such as handles), `inside` (95 % of the points in a part-bearing parent's hull) | `on`, `in`, `next_to` from object boxes, `held_by` the gripper; each change needs 1 s unless the object's state changed |
+| when the graph changes | after each robot pick or place: the wrist camera looks again, relocalizes, deletes stored points that the new views contradict, and rebuilds the affected part of the graph | every frame of the live stream, whoever moved the object |
+| object moved | new detections match old instances by 0.5 spatial + 0.4 appearance + 0.1 text ≥ 0.75; with no spatial overlap the score stays below the bar, so a moved object becomes a new node | same id: carried with the gripper, or relinked by appearance after a hand or an unseen change, with `moved_from` |
+| robot holding an object | not modelled (pick and place send poses only) | `held_by G0` from the grasp in the arm stream |
+| changes over time | a saved snapshot per step (`memory/step_N/`), no times or change events | `events.jsonl` with the time of every added, held, moved, removed and forgotten object and every relation gained or lost |
