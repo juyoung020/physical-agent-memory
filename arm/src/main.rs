@@ -42,6 +42,7 @@ mod scan;
 mod servo;
 mod shapecheck;
 mod stereo;
+mod sweepkeys;
 mod sysid;
 mod twin;
 mod view;
@@ -258,6 +259,11 @@ fn main() {
         return;
     }
     // pam-arm sim-export <장면> <폴더> [--robot <MJCF>]
+    // pam-arm sweep-keys [<장면>] [--slow k] [--calib json]: 벤치 바퀴마다 같은 책상 훑기(7757 keys 요청 한 줄)
+    if v.first().map(String::as_str) == Some("sweep-keys") {
+        println!("{}", sweepkeys::run(&v, &kin::robot_xml()).unwrap_or_else(|e| fail(&e)));
+        return;
+    }
     if v.first().map(String::as_str) == Some("sim-export") {
         let (Some(sc), Some(out)) = (v.get(1), v.get(2)) else { usage() };
         let robot = v.iter().position(|x| x == "--robot").and_then(|i| v.get(i + 1)).map(PathBuf::from).unwrap_or_else(|| kin::robot_xml());

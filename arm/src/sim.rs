@@ -151,11 +151,16 @@ impl Script {
     }
 }
 
+/// 물체 없는 책상 장면(쉬는 자세에서 시작, 격자 훑기): 장면 파일 줄이 없을 때의 값
+pub fn empty_scene() -> Scene {
+    Scene { q0: REST_Q, objs: vec![], path: "grid".into(), desk: DESK_RECT, look: None, hold: 1, script: Script { person: [0.9, 0.0], ..Default::default() }, desk_rgb: None, arm_rgb: None }
+}
+
 pub fn load_scene(path: &Path) -> Result<Scene, String> {
     let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("."));
     let mut assets = base.to_path_buf();
-    let mut s = Scene { q0: REST_Q, objs: vec![], path: "grid".into(), desk: DESK_RECT, look: None, hold: 1, script: Script { person: [0.9, 0.0], ..Default::default() }, desk_rgb: None, arm_rgb: None };
+    let mut s = empty_scene();
     // 물체 이름으로 적은 대본 줄(물체를 다 읽은 뒤 번호로): (장, 이름, x, y, 방향) · (이름, 집는 장, 놓는 장, x, y, 방향)
     let (mut moves, mut carry, mut removes) = (vec![], None, vec![]);
     let mut todo = vec![];
