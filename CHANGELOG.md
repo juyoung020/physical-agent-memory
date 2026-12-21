@@ -312,6 +312,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- The live arm stream counts a grasp only when the arm stood still while the gripper closed: closing to the rest tick on the way home made the map carry a nearby object off with the gripper.
 - `pick-real --place` plans and gates the place before the pick and refuses to pick when the place fails, instead of carrying the object home.
 - `pick-real` going home after a failed step with the object lifted no longer opens the jaws at lift height first (it dropped the object from about 7 cm): the way back starts from the nearest command with the gripper counted.
 - The scan sweep leaves the rest pose again when the wrist camera starts inside an object's clearance: `arm/scenes/mix1.txt` gave 0 frames.
