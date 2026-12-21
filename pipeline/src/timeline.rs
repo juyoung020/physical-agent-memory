@@ -8,13 +8,14 @@ use std::path::Path;
 
 /// 다시 적는 자리 바뀜(m): 이보다 덜 움직인 물체만 있으면 같은 지도로 본다
 const MOVE_EPS: f64 = 0.005;
-/// 움직이는 물체(moving = 1): 집게가 쥔 물체, 그리고 중심이 최근 MOVING_WIN 초 안에 MOVING_STEPS 걸음 넘게 잇달아 같은 쪽으로
-/// (걸음마다 MOVING_STEP m 이상, 이웃 걸음 방향 코사인 MOVING_DIR 이상) 모두 MOVING_DIST m 넘게 옮겨 간 물체. 조각이 합쳐져 중심이 한 번 튀는 것은 움직임이 아니다
+/// 움직이는 물체(moving = 1): 집게가 쥔 물체, 그리고 관측(그 장면 마스크 점) 중심이 최근 MOVING_WIN 초 안 마지막 MOVING_STEPS 걸음을
+/// 잇달아 같은 쪽으로(이웃 걸음 방향 코사인 MOVING_DIR 이상, 걸음마다 MOVING_SPEED m/s 이상) 모두 제 크기(가로 큰 축)와 MOVING_MIN 넘게 옮겨 간 물체.
+/// 쌓인 칸 중심은 지나온 길만큼 뒤처지고, 한쪽만 보인 물체의 관측 중심은 제 크기 안에서만 흔들린다. 움직이는 물체의 자리는 마지막 관측 중심
 const MOVING_WIN: f64 = 1.5;
 const MOVING_STEPS: usize = 3;
-const MOVING_STEP: f64 = 0.03;
+const MOVING_SPEED: f64 = 0.15;
 const MOVING_DIR: f64 = 0.5;
-const MOVING_DIST: f64 = 0.2;
+const MOVING_MIN: f64 = 0.15;
 
 pub struct Timeline {
     out: std::io::BufWriter<std::fs::File>,
@@ -24,7 +25,7 @@ pub struct Timeline {
     n_in: usize,
     /// 마지막으로 적은 지도: (id, 자리, 움직임), id 차례
     last: Option<Vec<(u32, V3, bool)>>,
-    /// 물체마다 최근 MOVING_WIN 초의 (시각, 자리): 중심이 1 cm 넘게 바뀐 때만
+    /// 물체마다 최근 MOVING_WIN 초의 관측 (시각, 마스크 점 중심)
     hist: std::collections::HashMap<u32, std::collections::VecDeque<(f64, V3)>>,
     /// 스트림 입력: 받은 장면마다 장면 표(frames.csv: frame,stamp_ns,t) · 카메라 위치(poses.txt, TUM) — 정답 변환기(deskbench)가 읽음
     frames: Option<(std::io::BufWriter<std::fs::File>, std::io::BufWriter<std::fs::File>)>,
@@ -68,13 +69,14 @@ impl Timeline {
         let mut cur: Vec<(u32, V3, bool)> = vec![];
         for o in mem.objs.iter().filter(|o| shown(o)) {
             let h = self.hist.entry(o.id).or_default();
-            if h.back().is_none_or(|x| (x.1[0] - o.pos[0]).hypot(x.1[1] - o.pos[1]) > 0.01) {
-                h.push_back((t, o.pos));
+            if h.back().is_none_or(|x| x.0 < o.seen_t) {
+                h.push_back((o.seen_t, o.seen_c));
             }
             while h.front().is_some_and(|x| t - x.0 > MOVING_WIN) {
                 h.pop_front();
             }
-            cur.push((o.id, o.pos, o.carry.is_some() || moving(h)));
+            let mv = moving(h, o.extent[0].max(o.extent[1]));
+            cur.push((o.id, if mv { o.seen_c } else { o.pos }, o.carry.is_some() || mv));
         }
         let live: std::collections::HashSet<u32> = cur.iter().map(|x| x.0).collect();
         self.hist.retain(|id, _| live.contains(id));
@@ -97,18 +99,18 @@ impl Timeline {
     }
 }
 
-/// 최근 자리 표본(시각 차례)의 마지막 MOVING_STEPS 걸음이 잇달아 같은 쪽으로, 걸음마다 MOVING_STEP 넘게, 모두 MOVING_DIST 넘게
-fn moving(h: &std::collections::VecDeque<(f64, V3)>) -> bool {
+/// 관측 중심 표본(시각 차례)의 마지막 MOVING_STEPS 걸음이 잇달아 같은 쪽으로, 걸음마다 MOVING_SPEED 넘게, 모두 size(물체 가로 큰 축) · MOVING_MIN 넘게
+fn moving(h: &std::collections::VecDeque<(f64, V3)>, size: f64) -> bool {
     if h.len() < MOVING_STEPS + 1 {
         return false;
     }
-    let p: Vec<[f64; 2]> = h.iter().skip(h.len() - MOVING_STEPS - 1).map(|x| [x.1[0], x.1[1]]).collect();
-    let d: Vec<[f64; 2]> = p.windows(2).map(|w| [w[1][0] - w[0][0], w[1][1] - w[0][1]]).collect();
+    let p: Vec<(f64, [f64; 2])> = h.iter().skip(h.len() - MOVING_STEPS - 1).map(|x| (x.0, [x.1[0], x.1[1]])).collect();
+    let d: Vec<(f64, [f64; 2])> = p.windows(2).map(|w| (w[1].0 - w[0].0, [w[1].1[0] - w[0].1[0], w[1].1[1] - w[0].1[1]])).collect();
     let n = |v: &[f64; 2]| v[0].hypot(v[1]);
-    let tot = [p[MOVING_STEPS][0] - p[0][0], p[MOVING_STEPS][1] - p[0][1]];
-    d.iter().all(|v| n(v) >= MOVING_STEP)
-        && d.windows(2).all(|w| (w[0][0] * w[1][0] + w[0][1] * w[1][1]) / (n(&w[0]) * n(&w[1])) >= MOVING_DIR)
-        && n(&tot) > MOVING_DIST
+    let tot = n(&[p[MOVING_STEPS].1[0] - p[0].1[0], p[MOVING_STEPS].1[1] - p[0].1[1]]);
+    d.iter().all(|(dt, v)| *dt > 0.0 && n(v) >= MOVING_SPEED * dt)
+        && d.windows(2).all(|w| (w[0].1[0] * w[1].1[0] + w[0].1[1] * w[1].1[1]) / (n(&w[0].1) * n(&w[1].1)) >= MOVING_DIR)
+        && tot > size.max(MOVING_MIN)
 }
 
 #[cfg(test)]
@@ -118,11 +120,13 @@ mod tests {
     }
 
     #[test]
-    fn moving_needs_steady_steps_one_way() {
-        assert!(super::moving(&h(&[(0.0, 0.0, 0.0), (0.3, 0.1, 0.0), (0.6, 0.2, 0.01), (0.9, 0.3, 0.0)])), "고르게 한쪽으로");
-        assert!(!super::moving(&h(&[(0.0, 0.0, 0.0), (0.3, 0.4, 0.0)])), "조각 합침: 한 번 튐");
-        assert!(!super::moving(&h(&[(0.0, 0.0, 0.0), (0.3, 0.1, 0.0), (0.6, 0.0, 0.0), (0.9, 0.1, 0.0)])), "오락가락");
-        assert!(!super::moving(&h(&[(0.0, 0.0, 0.0), (0.3, 0.04, 0.0), (0.6, 0.08, 0.0), (0.9, 0.12, 0.0)])), "느림(합 0.12 m)");
+    fn moving_needs_steady_steps_beyond_its_size() {
+        let steady = h(&[(0.0, 0.0, 0.0), (0.3, 0.2, 0.0), (0.6, 0.4, 0.02), (0.9, 0.6, 0.0)]);
+        assert!(super::moving(&steady, 0.4), "고르게 한쪽으로 제 크기 넘게");
+        assert!(!super::moving(&steady, 0.8), "큰 물체: 한쪽만 보인 중심이 제 크기 안에서 흐름");
+        assert!(!super::moving(&h(&[(0.0, 0.0, 0.0), (0.3, 0.4, 0.0)]), 0.1), "한 번 튐");
+        assert!(!super::moving(&h(&[(0.0, 0.0, 0.0), (0.3, 0.1, 0.0), (0.6, 0.0, 0.0), (0.9, 0.1, 0.0)]), 0.05), "오락가락");
+        assert!(!super::moving(&h(&[(0.0, 0.0, 0.0), (1.0, 0.1, 0.0), (2.0, 0.2, 0.0), (3.0, 0.3, 0.0)]), 0.05), "느림(0.1 m/s)");
     }
 }
 

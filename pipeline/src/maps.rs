@@ -594,6 +594,9 @@ pub struct Obj {
     /// 생김새가 이 물체 기록과 맞은(LOOK_SAME_COS 이상, 생김새가 없으면 늘) 마지막 관측의 Memory::n_seg: 옮겨짐 잇기의 "옛 물체를 마지막으로 본 때".
     /// 자리를 맞바꾼 다른 물체가 옛 자리에서 이 물체로 붙은 관측은 세지 않는다
     pub look_seg: u32,
+    /// 마지막 관측의 마스크 점 중심과 그 장면 시각: 움직이는 물체의 지금 자리(쌓인 칸 중심은 지나온 길만큼 뒤처짐)
+    pub seen_c: V3,
+    pub seen_t: f64,
     /// 이 물체로 검출이 붙은 장면(Memory::n_seg, 오름차순 · 겹침 없음): 한 장면에서 따로 검출된 두 물체는 합치지 않는다([`seen_together`])
     segs: Vec<u32>,
     /// (장면, 다른 물체 id), 오름차순: 그 장면에서 이 물체 마스크와 다른 물체 마스크가 겹쳤다(분할이 낸 물체 전체와 그 부분). 그 장면은 따로 보인 장면으로 세지 않는다
@@ -985,7 +988,7 @@ impl Memory {
                     id, name: name.into(), votes: FastMap::default(), score: 0.0, n_obs: 0, first_pos: c, pos: c,
                     extent: ext, last_seen: stamp, first_t: stamp, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_by: "", carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
                     crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![], nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
-                    mdirty: true, solid: Default::default(), emb: None, gallery: vec![], gcell: g, look_seg: 0,
+                    mdirty: true, solid: Default::default(), emb: None, gallery: vec![], gcell: g, look_seg: 0, seen_c: c, seen_t: stamp,
                     views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), mesh_put: None, restored: None,
                 });
                 self.centers.add(g, id);
@@ -1028,6 +1031,7 @@ impl Memory {
         o.n_obs += 1;
         o.score = o.score.max(score);
         o.last_seen = stamp;
+        (o.seen_c, o.seen_t) = (c, stamp);
         o.last_seg = ns;
         if look.and_then(|l| l.proto.as_deref()).is_none_or(|p| gallery_cos(o, p).is_none_or(|c| c >= LOOK_SAME_COS)) {
             o.look_seg = ns;
@@ -1204,7 +1208,7 @@ impl Memory {
         self.objs.push(Obj {
             id, name: name.into(), votes, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
             crop: None, crop_area: 0, crop_name: name.into(), crop_ver: 0, dirty: true, stamp: 1, n_pts: pts.len(), crop_saved: 0, cells_saved: pts.len(), saved_t: 0.0, last_seg: 0, segs: RESTORED_SEGS.to_vec(), nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
-            mdirty: false, solid: Default::default(), emb, gallery, gcell: g, look_seg: 0,
+            mdirty: false, solid: Default::default(), emb, gallery, gcell: g, look_seg: 0, seen_c: pos, seen_t: 0.0,
             views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), mesh_put: None, restored: Some(std::sync::Arc::new(saved)),
         });
         for k in support.keys() {
@@ -1729,6 +1733,7 @@ impl Memory {
             a.last_seen = b.last_seen;
             a.last_seg = a.last_seg.max(b.last_seg);
             a.look_seg = a.look_seg.max(b.look_seg);
+            (a.seen_c, a.seen_t) = (b.seen_c, b.seen_t);
             (a.absent, a.absent_cam, a.absent_spread, a.absent_run, a.present_cam) = (b.absent, b.absent_cam, b.absent_spread, b.absent_run, b.present_cam.or(a.present_cam));
             (a.covered_t, a.off_t) = (a.covered_t.max(b.covered_t), b.off_t);
             a.state = b.state;
