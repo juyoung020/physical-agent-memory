@@ -421,8 +421,11 @@ pub const FIND_COS: f32 = 0.45;
 /// 옮겨짐 잇기: 새 물체 생김새와 옛 물체 기록의 가장 높은 코사인(본 방향이 비슷하면 조금 더 쳐 줌) · SigLIP2 확인 코사인
 pub const MOVE_COS: f32 = 0.7;
 pub const MOVE_SIG_COS: f32 = 0.6;
-/// 옮김 잇기에서 일부만 보인 조각이 받는 생김새 문턱
+/// 옮김 잇기에서 일부만 보인 조각(어느 축이 옛 물체의 1/3 아래)이 받는 생김새 문턱: 손이 들고 간 물체가 집게 뒤로 가려진 채 놓인 것,
+/// 방 크기에서 새 자리를 한쪽만 본 것(Office 쓰레기통 24 × 24 → 17 × 6 cm 가 DINOv3 0.875 · SigLIP2 0.986)
 pub const MOVE_PIECE_COS: f32 = 0.8;
+/// 관측 생김새가 물체 기록과 맞았다고 보는 코사인(look_seg)
+pub const LOOK_SAME_COS: f32 = MOVE_COS;
 /// 옮긴 물체의 새 자리 조각들을 합친 상자가 옛 물체 크기의 몇 배까지(축마다)
 const PIECE_GROW: f64 = 1.3;
 /// 새 물체의 SigLIP2 벡터를 기다리는 시간(초): 이보다 젊고 벡터가 없으면 잇기를 미룸
@@ -487,6 +490,9 @@ pub struct Obj {
     pub cells_saved: usize, // 점 파일을 쓸 때의 칸 수(5 % 넘게 늘어야 다시 씀)
     pub saved_t: f64,       // 점 파일을 쓴 장면 시각(다시 쓰기는 OBJ_PLY_GAP 뒤에)
     pub last_seg: u32, // 마지막으로 본 때의 Memory::n_seg
+    /// 생김새가 이 물체 기록과 맞은(LOOK_SAME_COS 이상, 생김새가 없으면 늘) 마지막 관측의 Memory::n_seg: 옮겨짐 잇기의 "옛 물체를 마지막으로 본 때".
+    /// 자리를 맞바꾼 다른 물체가 옛 자리에서 이 물체로 붙은 관측은 세지 않는다
+    pub look_seg: u32,
     /// 이 물체로 검출이 붙은 장면(Memory::n_seg, 오름차순 · 겹침 없음): 한 장면에서 따로 검출된 두 물체는 합치지 않는다([`seen_together`])
     segs: Vec<u32>,
     /// (장면, 다른 물체 id), 오름차순: 그 장면에서 이 물체 마스크와 다른 물체 마스크가 겹쳤다(분할이 낸 물체 전체와 그 부분). 그 장면은 따로 보인 장면으로 세지 않는다
@@ -876,7 +882,7 @@ impl Memory {
                     id, name: name.into(), votes: FastMap::default(), score: 0.0, n_obs: 0, first_pos: c, pos: c,
                     extent: ext, last_seen: stamp, first_t: stamp, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_by: "", carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
                     crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![], nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
-                    mdirty: true, solid: Default::default(), emb: None, gallery: vec![], gcell: g,
+                    mdirty: true, solid: Default::default(), emb: None, gallery: vec![], gcell: g, look_seg: 0,
                     views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), mesh_put: None, restored: None,
                 });
                 self.centers.add(g, id);
@@ -920,6 +926,9 @@ impl Memory {
         o.score = o.score.max(score);
         o.last_seen = stamp;
         o.last_seg = ns;
+        if look.and_then(|l| l.proto.as_deref()).is_none_or(|p| gallery_cos(o, p).is_none_or(|c| c >= LOOK_SAME_COS)) {
+            o.look_seg = ns;
+        }
         if o.segs.last() != Some(&ns) {
             o.segs.push(ns);
         }
@@ -1092,7 +1101,7 @@ impl Memory {
         self.objs.push(Obj {
             id, name: name.into(), votes, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
             crop: None, crop_area: 0, crop_name: name.into(), crop_ver: 0, dirty: true, stamp: 1, n_pts: pts.len(), crop_saved: 0, cells_saved: pts.len(), saved_t: 0.0, last_seg: 0, segs: RESTORED_SEGS.to_vec(), nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
-            mdirty: false, solid: Default::default(), emb, gallery: vec![], gcell: g,
+            mdirty: false, solid: Default::default(), emb, gallery: vec![], gcell: g, look_seg: 0,
             views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), mesh_put: None, restored: Some(std::sync::Arc::new(saved)),
         });
         for k in support.keys() {
@@ -1562,6 +1571,7 @@ impl Memory {
         if b.last_seen > a.last_seen && revive {
             a.last_seen = b.last_seen;
             a.last_seg = a.last_seg.max(b.last_seg);
+            a.look_seg = a.look_seg.max(b.look_seg);
             (a.absent, a.absent_cam, a.absent_spread, a.absent_run, a.present_cam) = (b.absent, b.absent_cam, b.absent_spread, b.absent_run, b.present_cam.or(a.present_cam));
             (a.covered_t, a.off_t) = (a.covered_t.max(b.covered_t), b.off_t);
             a.state = b.state;
@@ -1896,16 +1906,18 @@ impl Memory {
             for (j, b) in self.objs.iter().enumerate() {
                 // 새 물체는 옛 물체를 마지막으로 본 뒤에 처음 보였어야. 손이 들고 간 물체(carried: 덮인 뒤 빈 자리)는 옛 물체보다 나중에 처음 보였으면 된다:
                 // 손이 옮기는 동안 옛 물체가 손 안 검출을 받아 새 자리 조각보다 늦게까지 보인다(모델 깊이). 옛 자리에 그대로 있는 쌍둥이는 carried 가 되지 않는다
-                let after = if a.state == "carried" { b.segs.first() > a.segs.first() } else { b.segs.first().is_some_and(|&s| s > a.last_seg) };
-                if b.off_desk() || b.carry.is_some() || b.moved_from.is_some() || b.n_obs < ABSENT_MIN_OBS || !after {
+                let after = if a.state == "carried" { b.segs.first() > a.segs.first() } else { b.segs.first().is_some_and(|&s| s > a.look_seg) };
+                let why = |r: &str| move_dbg(a, b, r);
+                if b.off_desk() || b.carry.is_some() || b.moved_from.is_some() {
                     continue;
                 }
-                let dbg = std::env::var_os("PAM_PAIRDBG").is_some();
-                let why = |r: &str| {
-                    if dbg {
-                        common::info!("movedbg #{} → #{}: {r}", a.id, b.id);
+                if b.n_obs < ABSENT_MIN_OBS || !after {
+                    // 생김새가 닮은 짝만 남김(나머지는 너무 많음)
+                    if best_rec(a, b).is_some_and(|x| x.0 >= MOVE_DBG_COS) {
+                        why(if after { "관측 부족" } else { "옛 물체보다 먼저 보임" });
                     }
-                };
+                    continue;
+                }
                 // SigLIP2 이름이 둘 다 확실하면(몫 NAME_SURE 이상) 같아야. 집게 뒤로 일부만 보인 조각의 이름(머그 → 판지 · 장난감)은 확실하지 않아 막지 않는다
                 if let (Some(na), Some(nb)) = (crate::embed::name(a.id, &a.extent), crate::embed::name(b.id, &b.extent))
                     && na.1 >= NAME_SURE
@@ -1921,13 +1933,14 @@ impl Memory {
                     [xy[0], xy[1], o.extent[2]]
                 };
                 let (sa, sb) = (sz(a), sz(b));
-                // 새 물체가 옛 물체보다 3 배 넘게 작은 축이 있으면 일부만 보인 조각(집게 뒤로 가려진 채 놓인 물체): 손이 들고 간 물체에만, 생김새는 더 엄격히
-                let piece = a.state == "carried" && (0..3).all(|q| sb[q] <= 3.0 * sa[q]) && (0..3).any(|q| sb[q] * 3.0 < sa[q]);
+                // 새 물체가 옛 물체보다 3 배 넘게 작은 축이 있으면 일부만 보인 조각(집게 뒤로 가려진 채 놓인 물체 · 방에서 한쪽만 본 새 자리): 생김새는 더 엄격히
+                let piece = (0..3).all(|q| sb[q] <= 3.0 * sa[q]) && (0..3).any(|q| sb[q] * 3.0 < sa[q]);
                 if !piece && (0..3).any(|q| { let r = sa[q] / sb[q].max(1e-3); !(1.0 / 3.0..=3.0).contains(&r) }) {
                     why(&format!("크기 {:?} 대 {:?}", sa.map(|x| (x * 100.0).round()), sb.map(|x| (x * 100.0).round())));
                     continue;
                 }
                 if a.state == "gone" && !arrived(&self.bare, b) {
+                    why("새 자리가 전에 빈 곳으로 안 보임");
                     continue;
                 }
                 // 생김새: 새 물체 기록과 옛 물체 기록의 가장 높은 코사인(본 방향이 비슷한 기록을 조금 더 쳐 줌). 둘 다 있을 때만
@@ -1948,6 +1961,7 @@ impl Memory {
                     (Some(_), None) if crate::embed::on() && now - b.first_t < MOVE_SIG_WAIT => continue,
                     _ => {}
                 }
+                why("후보");
                 pairs.push((s, i, j));
             }
         }
@@ -1981,7 +1995,7 @@ impl Memory {
                 if k == i || k == j || used_b.contains(&k) || c.off_desk() || c.carry.is_some() || c.moved_from.is_some() || c.n_obs < ABSENT_MIN_OBS {
                     continue;
                 }
-                let after = if a.state == "carried" { c.segs.first() > a.segs.first() } else { c.segs.first().is_some_and(|&x| x > a.last_seg) };
+                let after = if a.state == "carried" { c.segs.first() > a.segs.first() } else { c.segs.first().is_some_and(|&x| x > a.look_seg) };
                 if !after || best_rec(a, c).is_none_or(|(sc, _)| sc < MOVE_PIECE_COS) {
                     continue;
                 }
@@ -2190,6 +2204,32 @@ fn look_cos(a: &Obj, b: &Obj) -> Option<f32> {
 /// 물체 기록과 프로토타입 p 의 가장 높은 코사인(기록이 없으면 None)
 fn gallery_cos(o: &Obj, p: &[f32]) -> Option<f32> {
     o.gallery.iter().map(|r| crate::ident::dot(&r.proto, p)).reduce(f32::max)
+}
+
+/// 옮겨짐 잇기 확인 기록(PAM_PAIRDBG)에 남길 최소 생김새 코사인(관측 부족 · 순서로 거른 짝)
+const MOVE_DBG_COS: f32 = 0.5;
+
+/// 옮겨짐 잇기 확인 기록(PAM_PAIRDBG): 옛 물체 a → 새 물체 b 짝마다 거리 · DINOv3 기록 코사인 · SigLIP2 코사인 · 크기 · 이유. 같은 짝 · 같은 이유는 한 번만
+fn move_dbg(a: &Obj, b: &Obj, why: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SEEN: std::sync::Mutex<Option<FastSet<(u32, u32, String)>>> = std::sync::Mutex::new(None);
+    if !*ON.get_or_init(|| std::env::var_os("PAM_PAIRDBG").is_some()) {
+        return;
+    }
+    let br = best_rec(a, b);
+    // 생김새가 먼 짝(옛 물체 × 모든 새 물체)은 남기지 않음: 후보가 된 짝은 늘
+    if why != "후보" && br.is_none_or(|x| x.0 < MOVE_DBG_COS) {
+        return;
+    }
+    let kind: String = why.split(|c: char| c.is_ascii_digit() || c == '[').next().unwrap_or("").trim().to_string();
+    if !SEEN.lock().unwrap().get_or_insert_with(FastSet::default).insert((a.id, b.id, kind)) {
+        return;
+    }
+    let sig = br.and_then(|(_, ra)| Some(crate::ident::dot(a.gallery[ra].sig.as_ref()?, b.emb.as_ref()?)));
+    let d = (a.pos[0] - b.pos[0]).hypot(a.pos[1] - b.pos[1]);
+    let r2 = |x: f64| (x * 100.0).round() / 100.0;
+    common::info!("movedbg #{} {} → #{} 거리 {:.2} m · dino {} · sig {} · 기록 {}/{} · 크기 {:?}/{:?} · 관측 {}/{}: {why}", a.id, a.state, b.id, d,
+        br.map_or("-".into(), |x| format!("{:.3}", x.0)), sig.map_or("-".into(), |x| format!("{x:.3}")), a.gallery.len(), b.gallery.len(), a.extent.map(r2), b.extent.map(r2), a.n_obs, b.n_obs);
 }
 
 /// 옮겨짐 잇기의 생김새 점수: 옛 물체 a 의 기록 × 새 물체 b 의 기록 코사인에 본 방향이 비슷한 짝을 조금(최대 0.05) 더함 → (점수, a 의 기록 번호)
@@ -3214,6 +3254,50 @@ mod tests {
         assert!(live[0].moved_from.is_some_and(|p| (p[0] - MUG.0[0]).abs() < 0.01));
         assert!(live[0].gallery.len() >= 2, "새 시점 기록도 더해짐");
         assert_eq!(m.objs.len(), 1, "옛 자리 물체는 지워짐");
+    }
+
+    /// 사라진 머그(기록 cos 1.0)와 새 자리에 한쪽만 보인 조각(8 × 2 cm): 생김새가 MOVE_PIECE_COS 넘으면 잇고 아니면 잇지 않음
+    fn gone_then_piece(cos: f32) -> (u32, Vec<u32>) {
+        let mut m = mem_with(MUG.0, MUG.1);
+        relook(&mut m, [0.28, 0.0, 0.35], &[], 0.0, 4);
+        assert_eq!(m.objs[0].state, "gone");
+        let old = m.objs[0].id;
+        m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 }];
+        let pts = box_surface([0.15, 0.12, 0.05], [0.08, 0.02, 0.1]);
+        let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(cos).into()), jaw: 0.0, px: 4000, sig: None };
+        for i in 0..5 {
+            m.n_seg += 1;
+            m.update("object", 0.9, &pts, 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, Some([0.0, 0.5, 0.4]), Some(&l));
+        }
+        m.merge_pass();
+        (old, m.objs.iter().filter(|o| !o.off_desk()).map(|o| o.id).collect())
+    }
+
+    #[test]
+    fn gone_object_links_to_a_partial_view_only_when_it_looks_the_same() {
+        let (old, live) = gone_then_piece(0.95);
+        assert_eq!(live, vec![old], "한쪽만 보인 새 자리 조각이 옛 id 를 받음");
+        let (old, live) = gone_then_piece(0.75);
+        assert_eq!(live.len(), 1);
+        assert_ne!(live[0], old, "조각은 생김새가 MOVE_PIECE_COS 아래면 잇지 않음");
+    }
+
+    #[test]
+    fn other_object_at_the_old_place_does_not_count_as_seeing_it() {
+        // 생김새가 다른 관측(자리를 맞바꾼 다른 물체)이 붙어도 look_seg 는 그대로, 같은 생김새 관측은 올림
+        let mut m = mem_with(MUG.0, MUG.1);
+        m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 }];
+        let pts = box_surface(MUG.0, MUG.1);
+        let other = crate::ident::Look { track: 3, hint: None, proto: Some(vec![0.0, 1.0].into()), jaw: 0.0, px: 4000, sig: None };
+        let before = m.objs[0].look_seg;
+        m.n_seg += 1;
+        m.update("object", 0.9, &pts, 0.3, 20.0, 0, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&other));
+        assert_eq!(m.objs[0].last_seg, m.n_seg);
+        assert_eq!(m.objs[0].look_seg, before);
+        let same = crate::ident::Look { proto: Some(at_cos(0.9).into()), ..other };
+        m.n_seg += 1;
+        m.update("object", 0.9, &pts, 0.3, 21.0, 0, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&same));
+        assert_eq!(m.objs[0].look_seg, m.n_seg);
     }
 
     #[test]
