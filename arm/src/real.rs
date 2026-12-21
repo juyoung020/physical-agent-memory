@@ -140,7 +140,24 @@ pub struct Target {
     pub c: [f64; 2],
     pub yaw: f64,
     pub name: String,
+    /// 책상의 다른 물체(기억 폴더 `--mem` 의 살아 있는 물체): 집기 · 놓기 계획의 물리 장면과 옮기기 길 검사에 장애물로 넣는다
+    pub others: Vec<crate::act::Obj>,
 }
+
+impl Target {
+    /// 자리 c 둘레(이 물체 반지름 + OTHER_CLEAR) 밖의 다른 물체: 집을 물체 자신 · 그 조각은 장애물에서 뺀다
+    fn others_away(&self, c: [f64; 2]) -> Vec<crate::act::Obj> {
+        let r = self.shape.half_width() + OTHER_CLEAR;
+        self.others.iter().filter(|o| (o.c[0] - c[0]).hypot(o.c[1] - c[1]) > r + 0.5 * o.wid.min(o.len)).cloned().collect()
+    }
+    /// 든 물체 상자: (가로 반너비, 집게 끝 아래 깊이, 위 높이) m
+    fn held_box(&self) -> (f64, f64, f64) {
+        (self.shape.half_width() + 0.005, self.shape.height() + 0.005, 0.01)
+    }
+}
+
+/// 장애물로 넣지 않는 둘레(m): 집을 물체 반지름 밖으로 이만큼(기억의 그 물체 조각 · 자리 오차)
+const OTHER_CLEAR: f64 = 0.015;
 
 /// 검증한 계획: 틱 흐름, 명령마다 경유점 번호, 경유점 이름, 계획 JSON 의 grasp
 pub struct Plan {
@@ -176,7 +193,12 @@ impl Plan {
 pub fn plan(dir: &Path, robot_xml: &Path, robot: &Robot, t: &Target, start: &[f64; 6]) -> Result<(Value, Plan), String> {
     let scene = dir.join("scene.txt");
     let q0 = model_q(robot, start);
-    let text = format!("q {}\n{}\n", q0.map(|x| format!("{x:.6}")).join(" "), t.shape.scene_line(t.c, t.yaw, [30, 120, 220], &t.name));
+    let mut text = format!("q {}\n{}\n", q0.map(|x| format!("{x:.6}")).join(" "), t.shape.scene_line(t.c, t.yaw, [30, 120, 220], &t.name));
+    // 다른 물체: 기억 상자 그대로(밑 높이 · 키), 이름은 질량 낱말이 안 걸리게 other<id>
+    for o in t.others_away(t.c) {
+        let z = (o.bottom - kin::DESK_Z).max(0.0);
+        text += &format!("box {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} 128 128 128 {z:.4} other{}\n", o.c[0], o.c[1], o.yaw, o.len.max(0.005), o.wid.max(0.005), (o.top - o.bottom).max(0.005), o.id);
+    }
     std::fs::write(&scene, text).map_err(|e| e.to_string())?;
     let j = crate::act::plan_pick(&crate::act::PickOpt { mem: &scene, id: 0, floor_z: kin::DESK_Z, robot: robot_xml, scene: None, shots: None, record: 0, at: 0.0, exec: crate::phys::Exec::Relook })?;
     if j["status"] != "ok" || j["physics"]["ok"] != true {
@@ -341,6 +363,13 @@ pub fn pick(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Gr
             None => None,
         };
         let (j, mut p) = plan_near(dir, robot_xml, robot, &t, &start, log)?;
+        // 옮기기 길도 집기 전에: 두 계획의 든 자세 사이에 안 닿는 길이 없으면 집지 않는다
+        if let Some((at, p2)) = &place {
+            let a = *p.q.last().ok_or("집기 계획이 비었음")?;
+            let mut b = *p2.q.last().ok_or("놓기 계획이 비었음")?;
+            b[5] = a[5];
+            carry_plan(robot, robot_xml, &t, *at, &a, &b, log).map_err(|e| format!("옮기기 길 없음, 집지 않음: {e}"))?;
+        }
         log.push(json!({"plan": 0, "grasp": p.grasp, "physics": plan_summary(&j), "target_mm": [t.c[0] * 1000.0, t.c[1] * 1000.0], "samples": p.q.len()}));
         path.forward(arm, &p.chunk(None, p.look()?), log, "to_look")?;
         // 다시 보기 자리(look)에서 보고, 맞으면 곧게 내려가 닫기 전에 한 번 더 본다. 어긋나면 내려온 선을 거꾸로 올라가
@@ -453,7 +482,7 @@ pub fn pick(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Gr
         }
         log.push(json!({"lifted_ticks": pl[5], "held": held_up}));
         if let (Some((at, p2)), true) = (&place, held_up) {
-            place_at(arm, p2, dir, &mut path, log)?;
+            place_at(arm, robot, robot_xml, &t, *at, p2, dir, &mut path, log)?;
             return Ok(json!({"held": true, "grip_ticks": pl[5], "placed_mm": [at[0] * 1000.0, at[1] * 1000.0]}));
         }
         // 든 길을 거꾸로 내려놓고 닫은 길을 거꾸로 벌린다
@@ -510,10 +539,28 @@ fn place_plan(dir: &Path, robot_xml: &Path, robot: &Robot, t: &Target, at: [f64;
     Ok((at, p2))
 }
 
-/// 든 물체를 놓기 계획(p2)의 자리에 내려놓는다: 지금 든 자세에서 그 계획의 든 자세(lift)로 관절 직선 이동(집게는 쥔 그대로)
+/// 든 자세(틱) a → 놓기 계획의 든 자세 b 로 옮기는 흐름(틱): 팔 메쉬와 든 물체가 책상 · 다른 물체에 안 닿는 길(act::carry_path:
+/// 곧은 관절 선, 닿으면 두 끝에서 곧게 올라 지남)을 경유점마다 최소 저크로. 안 닿는 길이 없으면 Err
+fn carry_plan(robot: &Robot, robot_xml: &Path, t: &Target, at: [f64; 2], a: &[f64; 6], b: &[f64; 6], log: &mut Vec<Value>) -> Result<Vec<[f64; 6]>, String> {
+    let rd = crate::sim::Renderer::new(robot_xml, 4, 4)?;
+    // 장애물: 집은 자리 · 놓을 자리 둘 다의 둘레 밖
+    let away = Target { others: t.others_away(t.c), ..t.clone() };
+    let objs = away.others_away(at);
+    let (w, info) = crate::act::carry_path(robot, &rd, model_q(robot, a), model_q(robot, b), &objs, t.held_box())?;
+    log.push(json!({"carry_path": info, "waypoints": w.len(), "obstacles": objs.len()}));
+    let wt: Vec<[f64; 6]> = w.iter().enumerate().map(|(i, q)| if i == 0 { *a } else if i == w.len() - 1 { *b } else { let mut x = ticks(robot, q); x[5] = a[5]; x }).collect();
+    let mut out = vec![wt[0]];
+    for k in 1..wt.len() {
+        out.extend(carry_line(&wt[k - 1], &wt[k]).into_iter().skip(1));
+    }
+    Ok(out)
+}
+
+/// 든 물체를 놓기 계획(p2)의 자리에 내려놓는다: 지금 든 자세에서 그 계획의 든 자세(lift)로 옮기기([`carry_plan`], 집게는 쥔 그대로)
 /// → 그 계획의 닫기 · 들기를 거꾸로(내려놓고 벌림). 간 길은 그 계획의 쉬는 자세 → 집는 자세로 바꿔 두어,
 /// 끝의 되짚기가 벌린 집게로 그 길을 거꾸로 올라 쉬는 자세로 간다
-fn place_at(arm: &mut dyn Arm, p2: &Plan, dir: &Path, path: &mut Path_, log: &mut Vec<Value>) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn place_at(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, t: &Target, at: [f64; 2], p2: &Plan, dir: &Path, path: &mut Path_, log: &mut Vec<Value>) -> Result<(), String> {
     let (g2, c2, l2) = (p2.idx("grasp")?, p2.idx("close")?, p2.names.len() - 1);
     let lift2 = p2.chunk(Some(c2), l2);
     let close2 = p2.chunk(Some(g2), c2);
@@ -521,7 +568,7 @@ fn place_at(arm: &mut dyn Arm, p2: &Plan, dir: &Path, path: &mut Path_, log: &mu
     let held = here[5];
     let mut goal = *lift2.last().ok_or("놓기 계획에 들기 없음")?;
     goal[5] = held;
-    let carry = carry_line(&here, &goal);
+    let carry = carry_plan(robot, robot_xml, t, at, &here, &goal, log)?;
     path.forward(arm, &carry, log, "carry")?;
     // 놓기 계획의 들기 · 닫기를 거꾸로: 들린 높이에서 곧게 내려놓고 벌린다(집게 명령은 내려가는 동안 쥔 값)
     let mut down: Vec<[f64; 6]> = lift2.iter().rev().copied().collect();
@@ -557,10 +604,10 @@ pub fn target_of(v: &[String], at: usize) -> Result<Target, String> {
         s => return Err(format!("모양 {s}: cup · box · cyl")),
     };
     let yaw = opt("--yaw").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0).to_radians();
-    Ok(Target { shape, c: [x / 1000.0, y / 1000.0], yaw, name: opt("--name").unwrap_or_else(|| "target".into()) })
+    Ok(Target { shape, c: [x / 1000.0, y / 1000.0], yaw, name: opt("--name").unwrap_or_else(|| "target".into()), others: vec![] })
 }
 
-pub const USAGE: &str = "pam-arm pick-real <x mm> <y mm> [--shape box|cup|cyl] [--d mm] [--l mm] [--w mm] [--h mm] [--yaw deg] [--name 낱말] [--place <x mm> <y mm>] [--arm host:port] [--go]";
+pub const USAGE: &str = "pam-arm pick-real <x mm> <y mm> [--shape box|cup|cyl] [--d mm] [--l mm] [--w mm] [--h mm] [--yaw deg] [--name 낱말] [--place <x mm> <y mm>] [--mem <기억 폴더>] [--arm host:port] [--go]";
 
 /// --place <x mm> <y mm>: 든 물체를 놓을 자리(m)
 fn place_of(v: &[String]) -> Result<Option<[f64; 2]>, String> {
@@ -573,7 +620,12 @@ fn place_of(v: &[String]) -> Result<Option<[f64; 2]>, String> {
 }
 
 pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
-    let t = target_of(v, 1).map_err(|e| format!("{e}\n{USAGE}"))?;
+    let mut t = target_of(v, 1).map_err(|e| format!("{e}\n{USAGE}"))?;
+    // --mem <기억 폴더>: 책상의 다른 물체(살아 있는 것)를 장애물로
+    if let Some(m) = v.iter().position(|a| a == "--mem").and_then(|i| v.get(i + 1)) {
+        let (objs, _) = crate::act::source(Path::new(m), kin::DESK_Z)?;
+        t.others = objs.into_iter().filter(|o| !matches!(o.state.as_str(), "gone" | "carried" | "held")).collect();
+    }
     let go = v.iter().any(|a| a == "--go");
     let place = place_of(v)?;
     let a = crate::source::ArmAddr::from_args(v, crate::source::REAL_ARM)?;
@@ -656,6 +708,64 @@ mod tests {
     }
 
     #[test]
+    fn carry_rises_over_an_obstacle() {
+        // 병뚜껑을 258 에서 180 mm 로: 그 사이(218, −10)에 두께 1 cm · 키 6 cm 판이 있으면 곧은 옮기기는(든 병뚜껑이) 닿고, 올려 지나는 길은 안 닿는다. 키 25 cm 면 길 없음
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+        let xml = PathBuf::from(home).join("skillarm/models/so101/so101_task_robot.xml");
+        if !xml.exists() {
+            return;
+        }
+        let mut robot = kin::load(&xml).unwrap();
+        robot.apply_calib(&crate::calib::default_path()).unwrap();
+        let dir = std::env::temp_dir().join("pam_carry");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cap = |x: f64| Target { shape: Shape::Cup { d: 0.034, h: 0.013 }, c: [x, -0.01], yaw: 0.0, name: "cap".into(), others: vec![] };
+        let (_, p1) = plan(&dir, &xml, &robot, &cap(0.258), &REST).unwrap();
+        let (_, p2) = plan(&dir, &xml, &robot, &cap(0.180), &REST).unwrap();
+        let (a, mut b) = (*p1.q.last().unwrap(), *p2.q.last().unwrap());
+        b[5] = a[5];
+        let rd = crate::sim::Renderer::new(&xml, 4, 4).unwrap();
+        let wall = |h: f64| {
+            let f = dir.join("wall.txt");
+            std::fs::write(&f, format!("box 0.218 -0.010 0 0.01 0.06 {h} 128 128 128 0 wall\n")).unwrap();
+            crate::act::source(&f, kin::DESK_Z).unwrap().0
+        };
+        let held = cap(0.258).held_box();
+        let (qa, qb) = (model_q(&robot, &a), model_q(&robot, &b));
+        let low = wall(0.06);
+        assert!(crate::act::carry_hits(&robot, &rd, &[qa, qb], &low, held).0 > 0);
+        let (w, info) = crate::act::carry_path(&robot, &rd, qa, qb, &low, held).unwrap();
+        assert!(info["via_z_mm"].as_f64().is_some() && crate::act::carry_hits(&robot, &rd, &w, &low, held).0 == 0, "{info}");
+        assert!(crate::act::carry_path(&robot, &rd, qa, qb, &wall(0.25), held).is_err());
+        // 장애물이 없으면 곧은 관절 선 그대로
+        assert_eq!(crate::act::carry_path(&robot, &rd, qa, qb, &[], held).unwrap().0.len(), 2);
+    }
+
+    #[test]
+    fn blocked_carry_refuses_before_moving() {
+        // 집을 자리와 놓을 자리 사이에 넘을 수 없는 판(키 25 cm, 기억의 다른 물체): 팔은 한 번도 움직이지 않고 그만둔다
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+        let xml = PathBuf::from(home).join("skillarm/models/so101/so101_task_robot.xml");
+        if !xml.exists() {
+            return;
+        }
+        let mut robot = kin::load(&xml).unwrap();
+        robot.apply_calib(&crate::calib::default_path()).unwrap();
+        let dir = std::env::temp_dir().join("pam_carry_block");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("wall.txt");
+        std::fs::write(&f, "box 0.218 -0.010 0 0.01 0.06 0.25 128 128 128 0 wall\n").unwrap();
+        let others = crate::act::source(&f, kin::DESK_Z).unwrap().0;
+        let t = Target { shape: Shape::Cup { d: 0.034, h: 0.013 }, c: [0.258, -0.01], yaw: 0.0, name: "cap".into(), others };
+        let mut arm = Count(0);
+        let mut log = vec![];
+        let r = pick(&mut arm, &robot, &xml, None, &dir, t, Some([0.18, -0.01]), &mut log).unwrap();
+        assert_eq!(arm.0, 0);
+        // 판이 놓기 계획 길도 막아 놓기 계획에서 먼저 그만둔다(어느 관문이든 집기 전)
+        assert!(r["held"] == json!(false) && r["why"].as_str().is_some_and(|w| w.contains("집지 않음")), "{r}");
+    }
+
+    #[test]
     fn place_is_planned_before_the_pick() {
         // 팔이 못 닿는 놓을 자리: 집으러 가기 전에 그만두고 팔은 한 번도 움직이지 않는다
         let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
@@ -666,7 +776,7 @@ mod tests {
         let robot = kin::load(&xml).unwrap();
         let dir = std::env::temp_dir().join("pam_place_first");
         std::fs::create_dir_all(&dir).unwrap();
-        let t = Target { shape: Shape::Cup { d: 0.034, h: 0.013 }, c: [0.26, -0.01], yaw: 0.0, name: "cap".into() };
+        let t = Target { shape: Shape::Cup { d: 0.034, h: 0.013 }, c: [0.26, -0.01], yaw: 0.0, name: "cap".into(), others: vec![] };
         let mut arm = Count(0);
         let mut log = vec![];
         let r = pick(&mut arm, &robot, &xml, None, &dir, t, Some([1.5, 0.0]), &mut log).unwrap();
@@ -686,7 +796,7 @@ mod tests {
         robot.apply_calib(&crate::calib::default_path()).unwrap();
         let dir = std::env::temp_dir().join("pam_cap258");
         std::fs::create_dir_all(&dir).unwrap();
-        let t = Target { shape: Shape::Cup { d: 0.034, h: 0.013 }, c: [0.258, -0.01], yaw: 0.0, name: "cap".into() };
+        let t = Target { shape: Shape::Cup { d: 0.034, h: 0.013 }, c: [0.258, -0.01], yaw: 0.0, name: "cap".into(), others: vec![] };
         let scene = dir.join("scene.txt");
         std::fs::write(&scene, format!("q {}\n{}\n", model_q(&robot, &REST).map(|x| format!("{x:.6}")).join(" "), t.shape.scene_line(t.c, t.yaw, [30, 120, 220], &t.name))).unwrap();
         let j = crate::act::plan_pick(&crate::act::PickOpt { mem: &scene, id: 0, floor_z: kin::DESK_Z, robot: &xml, scene: None, shots: None, record: 0, at: 0.0, exec: crate::phys::Exec::Relook }).unwrap();
@@ -712,7 +822,7 @@ mod tests {
                 for x in &xs {
                     let mut st = REST;
                     st[5] = *g;
-                    let t = Target { shape: Shape::Cup { d: 0.034, h: 0.013 }, c: [x / 1000.0, y / 1000.0], yaw: 0.0, name: "cap".into() };
+                    let t = Target { shape: Shape::Cup { d: 0.034, h: 0.013 }, c: [x / 1000.0, y / 1000.0], yaw: 0.0, name: "cap".into(), others: vec![] };
                     let scene = dir.join("scene.txt");
                     let q0 = model_q(&robot, &st);
                     std::fs::write(&scene, format!("q {}\n{}\n", q0.map(|x| format!("{x:.6}")).join(" "), t.shape.scene_line(t.c, t.yaw, [30, 120, 220], &t.name))).unwrap();

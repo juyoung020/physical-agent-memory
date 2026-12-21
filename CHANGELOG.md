@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pick-real --mem <memory folder>`: the memory's other objects go into the pick and place plans' physics and the carry check.
 - Scene graph results on the twin arm: a picked and placed cap keeps its id through held, moved by the gripper and back on the desk, with a viewer GIF ([docs/scene_graph.md](docs/scene_graph.md#results-2026-12-21)).
 - `pam-arm pick-real --place <x mm> <y mm>` carries the picked object to another spot and sets it down there.
 - Dynamic desk scene graph: objects, the desk and the gripper as nodes, `on` · `in` · `next_to` · `held_by` relations kept current, and every change (object added, moved by the gripper or a hand, removed, relation gained or lost) logged with its time ([docs/scene_graph.md](docs/scene_graph.md)).
@@ -315,6 +316,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- The `pick-real --place` carry is collision-checked like every planned path (arm and held object against the desk and the other objects), rises over what it would touch, and the pick is refused when no carry is clear.
 - `pick-real` keeps the jaws open on the way home once they opened: closing them at the pre-grasp pose with the arm still looked like a grasp, and the map carried off the object just set down.
 - `pick-real --place` carries the object with a smooth start and stop: the constant-speed carry tripped the servo collision stop on its first commands (shoulder load 672).
 - The physics holds light thin-walled objects through the gate's shake (friction cone `impratio` 15): the bottle cap passes the gate at 31–32 of 32 worlds from 180 to 285 mm instead of 27–29, and `pick-check` on the cap scene picks 20 of 20.

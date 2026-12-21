@@ -138,7 +138,7 @@ fn rise_line(robot: &Robot, start: &[f64; 6]) -> Vec<[f64; 6]> {
 }
 
 /// 기억 물체 하나(세계 m)
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Obj {
     pub id: u64,
     pub name: String,
@@ -1330,4 +1330,82 @@ fn check_path(robot: &Robot, rd: &Renderer, wps: &[(&str, [f64; 6])], objs: &[Ob
         .map(|((k, mesh, w), (n, s, p, _))| json!({"segment": format!("{}->{}", wps[k - 1].0, wps[*k].0), "mesh": mesh, "with": w, "points": n, "first_step": s, "first_at_mm": mm3(*p)}))
         .collect();
     (n_hits, list, steps)
+}
+
+/// 옮기기를 올려 지나는 높이(m): 두 끝 가운데 높은 집게 끝 높이에서 이만큼 위까지 두 끝을 곧게 올리고 그 사이를 관절 선으로
+const CARRY_UP: [f64; 4] = [0.0, 0.03, 0.06, 0.09];
+/// 든 물체가 책상 위로 지나야 하는 틈(m)
+const CARRY_DESK: f64 = 0.005;
+
+/// 든 물체(집게 끝 둘레 상자: 가로 반너비 half_xy, 집게 끝 아래 below · 위 above m)와 팔 메쉬가 경로(관절 rad, 경유점 사이는 관절 직선)에서
+/// 책상 · 물체(objs, MARGIN 여유)에 닿는 점 수와 첫 닿음
+pub fn carry_hits(robot: &Robot, rd: &Renderer, wps: &[[f64; 6]], objs: &[Obj], held: (f64, f64, f64)) -> (usize, Option<Value>) {
+    let named: Vec<(&str, [f64; 6])> = wps.iter().map(|q| ("carry", *q)).collect();
+    let (n_arm, hits, _) = check_path(robot, rd, &named, objs, u64::MAX, None, None);
+    if n_arm > 0 {
+        return (n_arm, hits.first().cloned());
+    }
+    // 든 물체 상자: 경유점 사이를 STEP_RAD 걸음으로
+    let (hxy, below, above) = held;
+    let trig: Vec<(f64, f64)> = objs.iter().map(|o| o.yaw.sin_cos()).collect();
+    for k in 1..wps.len() {
+        let (a, b) = (wps[k - 1], wps[k]);
+        let n = (((0..6).map(|j| (b[j] - a[j]).abs()).fold(0.0, f64::max) / STEP_RAD).ceil() as usize).max(1);
+        for s in 0..=n {
+            let q: [f64; 6] = std::array::from_fn(|j| a[j] + (b[j] - a[j]) * s as f64 / n as f64);
+            let p = robot.tcp(&q).p;
+            if p[2] - below < kin::DESK_Z + CARRY_DESK {
+                return (1, Some(json!({"held_object": "desk", "tcp_mm": mm3(p)})));
+            }
+            // 상자 꼭짓점 · 가운데 아래 위 점이 물체 상자(여유 MARGIN) 안이면 닿음
+            for (i, o) in objs.iter().enumerate() {
+                let (sn, cs) = trig[i];
+                for dx in [-hxy, 0.0, hxy] {
+                    for dy in [-hxy, 0.0, hxy] {
+                        for dz in [-below, 0.0, above] {
+                            if o.inside_sc(&[p[0] + dx, p[1] + dy, p[2] + dz], MARGIN, sn, cs) {
+                                return (1, Some(json!({"held_object": format!("O{}:{}", o.id, o.name), "tcp_mm": mm3(p)})));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (0, None)
+}
+
+/// 든 자세 a → b 옮기기 길(관절 rad 경유점): 곧은 관절 선이 책상 · 물체에 안 닿으면 [a, b], 닿으면 두 끝을 같은 높이(높은 끝 + CARRY_UP)까지
+/// 곧게(접근 축을 지키고, 안 되면 축을 풀어) 올려 그 사이를 관절 선으로 [a, a 위 …, b 위 …, b](낮은 높이부터, 처음 안 닿는 것). 다 닿으면 Err(닿은 곳)
+pub fn carry_path(robot: &Robot, rd: &Renderer, a: [f64; 6], b: [f64; 6], objs: &[Obj], held: (f64, f64, f64)) -> Result<(Vec<[f64; 6]>, Value), String> {
+    let (n, first) = carry_hits(robot, rd, &[a, b], objs, held);
+    if n == 0 {
+        return Ok((vec![a, b], json!({"via_z_mm": null})));
+    }
+    let up = |q: [f64; 6], h: f64| -> Option<Vec<[f64; 6]>> {
+        if h < 0.002 {
+            return Some(vec![]);
+        }
+        let t = robot.tcp(&q);
+        let ax = kin::col(&t.r, 0);
+        let s5 = [q[0], q[1], q[2], q[3], q[4]];
+        // 접근 축을 지켜 못 오르면(팔이 닿는 끝) 축을 풀이에 맡긴 IK 로(rise_line 과 같음)
+        let top = kin::add(t.p, [0.0, 0.0, h]);
+        line(robot, t.p, top, ax, &s5, RAISE_STEP)
+            .or_else(|| line_with(t.p, top, &s5, RAISE_STEP, |p, s| robot.tcp_ik_free(p, s)))
+            .map(|l| l.iter().map(|x| [x[0], x[1], x[2], x[3], x[4], q[5]]).collect())
+    };
+    let (za, zb) = (robot.tcp(&a).p[2], robot.tcp(&b).p[2]);
+    for h in CARRY_UP {
+        let z = za.max(zb) + h;
+        let (Some(ua), Some(ub)) = (up(a, z - za), up(b, z - zb)) else { continue };
+        let mut w = vec![a];
+        w.extend(&ua);
+        w.extend(ub.iter().rev());
+        w.push(b);
+        if carry_hits(robot, rd, &w, objs, held).0 == 0 {
+            return Ok((w, json!({"via_z_mm": r1(z * 1000.0), "rise_a_mm": r1((z - za) * 1000.0), "rise_b_mm": r1((z - zb) * 1000.0), "direct_hit": first})));
+        }
+    }
+    Err(format!("옮기기 길이 높은 끝 위 {} mm 까지 올려도 닿음(또는 못 오름): {}", CARRY_UP[CARRY_UP.len() - 1] * 1000.0, first.unwrap_or(Value::Null)))
 }

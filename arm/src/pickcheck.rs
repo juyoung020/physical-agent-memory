@@ -335,7 +335,7 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
             knock: 0.0,
             samples: 0,
         };
-        let belief = Target { shape, c: c0, yaw: yaw0, name: name.clone() };
+        let belief = Target { shape, c: c0, yaw: yaw0, name: name.clone(), others: vec![] };
         let mut log = vec![];
         let t0 = std::time::Instant::now();
         let r = real::pick(&mut arm, &robot, &robot_xml, grip.as_ref(), &dir, belief, None, &mut log);

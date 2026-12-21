@@ -81,6 +81,22 @@ impl Shape {
             _ => Some(pi),
         }
     }
+    /// 가로 반너비(m): 가운데에서 가장 먼 둘레까지
+    pub fn half_width(&self) -> f64 {
+        match *self {
+            Shape::Cup { d, .. } => 0.5 * d,
+            Shape::Box { lx, ly, .. } => 0.5 * lx.hypot(ly),
+            Shape::Lying { len, wid, .. } => 0.5 * len.hypot(wid),
+        }
+    }
+    /// 키(m)
+    pub fn height(&self) -> f64 {
+        match *self {
+            Shape::Cup { h, .. } => h,
+            Shape::Box { lz, .. } => lz,
+            Shape::Lying { hei, .. } => hei,
+        }
+    }
     /// 가로를 양쪽 m 씩, 높이를 위로 m 키운 모양(바깥 띠)
     fn grown(&self, m: f64) -> Shape {
         match *self {
