@@ -211,6 +211,8 @@ pub const TINY_CELLS: usize = 40;
 /// 물체 크기(축마다) 하한: 점 몇 개뿐인 물체도 크기가 0 이 되지 않게(책상 물체는 3–15 cm 라 실제 크기를 그대로)
 const MIN_EXT: f64 = 0.01;
 pub const ABSENT_NEED: f32 = 3.0;
+/// 깊이 모델로 본 빈 자리는 ABSENT_NEED 의 이 배 장이 쌓여야 사라짐 · 들고 감
+const MODEL_NEED_X: f32 = 2.0;
 pub const ABSENT_SPREAD: f64 = 0.03;
 /// 빈 자리 판정에 쓰는 물체 점 수(최소 · 최대)와 판정을 받는 물체의 최소 관측 수(서너 번 스친 조각은 깊이 오차로 엉뚱한 자리에 있기도 함)
 const ABSENT_PTS: usize = 8;
@@ -1979,8 +1981,12 @@ impl Memory {
                 // 가만히 선 카메라에서 물체는 무언가 덮지 않고는 없어지지 않는다: 덮임 없는 깜빡임(깊이 모델 흔들림)으로는 지우지 않음
                 // 센서 깊이면 덮임을 못 봤어도(손이 분할 장면 사이에 지나감) LOW_NEED 장 잇달아 비면 옮겨진 것
                 let taken = t - o.covered_t <= COVER_S;
+                // 깊이 모델은 보이는 물체를 가끔 책상 깊이로 메워(물체 칸 너머가 보임) 가만히 둔 물체가 3–5 장 빈 자리로 보였다(시뮬 모델 깊이:
+                // clutter 7 · desk 4 개가 사라짐 · 들고 감): 센서 깊이가 아니고 덮이지도 않았으면 빈 자리 장 수를 MODEL_NEED_X 배로
+                // 손 · 팔이 곧 전에 덮은 물체(taken)는 그대로: 덮였다가 비는 것이 옮김의 증거
+                let need = if sensor || taken { ABSENT_NEED } else { ABSENT_NEED * MODEL_NEED_X };
                 let here = (o.absent_run as f32 >= ABSENT_NEED && taken || sensor && o.absent_run >= LOW_NEED) && o.present_cam.is_some_and(|c| crate::geom::norm(&crate::geom::sub(&c, pwc)) <= ABSENT_SPREAD);
-                if o.absent >= ABSENT_NEED && (o.absent_spread || here) {
+                if o.absent >= need && (o.absent_spread || here) {
                     // 곧 전에 위가 덮였던 물체(손이 가져감)는 carried: 다른 자리에 다시 보이면 같은 id 로 잇고, CARRY_S 뒤 gone
                     // 가만히 선 카메라 앞에서 없어진 것(here)도 누가 옮긴 것이므로 carried
                     o.state = if taken || here { "carried" } else { "gone" };
@@ -3029,6 +3035,20 @@ mod tests {
 
     const MUG: (V3, V3) = ([0.3, 0.0, 0.05], [0.08, 0.08, 0.1]);
     const MOUSE: (V3, V3) = ([0.3, 0.0, 0.016], [0.12, 0.06, 0.032]);
+
+    #[test]
+    fn model_depth_needs_twice_the_empty_views_without_a_hand() {
+        // 깊이 모델(덮임 없음): 두 자리에서 빈 자리를 이미 4 장 본 물체가 한 장 더 비어 보여도 남고(5 < 6), 6 장째에 사라짐
+        let mut m = mem_with(MUG.0, MUG.1);
+        (m.objs[0].absent, m.objs[0].absent_spread, m.objs[0].absent_cam) = (4.0, true, Some([0.2, 0.0, 0.35]));
+        let d = ray_depth(&[0.28, 0.0, 0.35], &[], 0.0, 1);
+        m.n_seg += 1;
+        m.check_missing(&HashSet::new(), TK, &DOWN, &[0.28, 0.0, 0.35], &d, TW, TH, 0.0, None, 10.0);
+        assert_eq!(m.objs[0].state, "seen");
+        m.n_seg += 1;
+        m.check_missing(&HashSet::new(), TK, &DOWN, &[0.28, 0.0, 0.35], &d, TW, TH, 0.0, None, 10.1);
+        assert_eq!(m.objs[0].state, "gone");
+    }
 
     #[test]
     fn removed_object_goes_after_a_few_views() {

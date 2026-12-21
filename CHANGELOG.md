@@ -357,6 +357,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Fixed
 - An object the arm sets down shows at its new place at once: its map points travel with it instead of waiting about 10 s for the camera to look there again. The gripped object is the whole thing, not a loose fragment of it or the paper beside it.
 - Programs built in a git worktree find the models, arm meshes and sim objects of the main checkout.
+- With model depth, objects nobody touched no longer go missing after a few frames where the depth model fills them in with the desk.
 - Gate runs started side by side no longer delete or overwrite each other's streams and memories.
 - Programs built in a git worktree find the models, arm meshes and sim objects of the main checkout, and load the arm's physics scene from there.
 - A thin rim in the gripper (a tape roll) counts as a grasp in the live map, by the gripper load: the object leaves its old place at once and keeps its id at the new one.
