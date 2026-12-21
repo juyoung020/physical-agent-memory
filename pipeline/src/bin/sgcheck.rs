@@ -7,7 +7,9 @@
 //! - --expect: 기대 파일(한 줄에 하나, 자리는 m, 시각은 스트림 초)을 차례로 보고 줄마다 (기대, 얻은 시각, id, 맞음)을 낸다. 자리는 8 cm 안:
 //!   `gone x y [after t]` 그 자리 물체가 carried/gone/forget 이 되고(t 뒤) 끝에 그 자리에 살아 있는 물체 없음 ·
 //!   `held x y` 그 자리 물체가 held 가 됨 · `kept x y` 끝에 그 자리에 살아 있는 물체가 있고 그 id 에 moved 사건 없음(kept 끼리 id 가 다름) ·
-//!   `rel x y <관계> x2 y2|desk` 끝 그래프에 두 자리 물체 사이 그 관계 · `moved x0 y0 x1 y1` 옛 자리 물체 id 가 새 자리에 살아 있음 · `no_moved` moved 사건이 하나도 없음
+//!   `rel x y <관계> x2 y2|desk` 끝 그래프에 두 자리 물체 사이 그 관계(next_to 는 양쪽 어느 쪽이든) ·
+//!   `carry x0 y0 x1 y1` 집게가 옮긴 물체의 쥠 → held_by → 내려놓음 → moved 시각, 옛 next_to 가 쥔 뒤 · 새 next_to 가 내려놓은 뒤 몇 초(둘 다 2 초 안),
+//!   새 자리에 같은 id 로 on S0, 그동안 안 옮긴 물체끼리 관계 바뀜 없음 · `moved x0 y0 x1 y1` 옛 자리 물체 id 가 새 자리에 살아 있음 · `no_moved` moved 사건이 하나도 없음
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -263,7 +265,8 @@ fn expect(path: &str, evs: &[Value], objs: &HashMap<u64, &Value>, edges: &[(Stri
                 let a = near_ids([f(1), f(2)]);
                 let b = if w.get(4) == Some(&"desk") { vec!["S0".to_string()] } else { near_ids([f(4), f(5)]) };
                 let r = w.get(3).copied().unwrap_or("");
-                let hit = edges.iter().find(|e| e.2 == r && a.contains(&e.0) && b.contains(&e.1) && e.0 != e.1);
+                // next_to 는 짝(작은 id 가 주어)이라 양쪽 어느 쪽이든
+                let hit = edges.iter().find(|e| e.2 == r && e.0 != e.1 && ((a.contains(&e.0) && b.contains(&e.1)) || (r == "next_to" && b.contains(&e.0) && a.contains(&e.1))));
                 let have: Vec<String> = edges.iter().filter(|e| a.contains(&e.0) && e.2 != "next_to").map(|e| format!("{} {} {}", e.0, e.2, e.1)).collect();
                 json!({"check": l, "edge": hit.map(|e| format!("{} {} {}", e.0, e.2, e.1)), "ok": hit.is_some(), "relations_here": have})
             }
@@ -274,6 +277,47 @@ fn expect(path: &str, evs: &[Value], objs: &HashMap<u64, &Value>, edges: &[(Stri
                 let end = id.and_then(|id| objs.get(&id)).and_then(|o| pos(o));
                 let ok = t.is_some() && end.is_some_and(|e| dist(e, p1) < EXPECT_NEAR) && live_at(p0).is_none();
                 json!({"check": l, "id": id, "got_t": t, "end_mm": end.map(|e| [(e[0] * 1000.0).round(), (e[1] * 1000.0).round()]), "ok": ok})
+            }
+            "carry" => {
+                // 옛 자리(x0, y0) 물체를 집게가 옮김: 쥠 → held_by → 내려놓음(held 뒤 첫 상태 바뀜) → 새 자리(x1, y1) 같은 id 로 on 받침,
+                // 옛 next_to 는 쥔 뒤 몇 초에 없어졌나 · 새 next_to 는 내려놓은 뒤 몇 초에 생겼나, 그동안 안 옮긴 물체끼리의 관계 바뀜 수
+                let (p0, p1) = ([f(1), f(2)], [f(3), f(4)]);
+                let id = first_at(p0);
+                let at = |id: u64, pred: &dyn Fn(&Value) -> bool, after: f64| evs.iter().find(|e| e["id"].as_u64() == Some(id) && e["t"].as_f64().unwrap_or(0.0) >= after && pred(e)).and_then(|e| e["t"].as_f64());
+                let res = id.map(|id| {
+                    let me = format!("O{id}");
+                    let held = at(id, &|e| e["ev"] == "held", f64::NEG_INFINITY);
+                    let held_by = held.and_then(|h| at(id, &|e| e["ev"] == "rel" && e["rel"] == "held_by" && e["op"] == "+", h - 1.0));
+                    let down = held.and_then(|h| evs.iter().find(|e| e["id"].as_u64() == Some(id) && e["t"].as_f64().unwrap_or(0.0) > h && matches!(e["ev"].as_str(), Some("seen") | Some("gone") | Some("carried"))).and_then(|e| e["t"].as_f64()));
+                    let moved = held.and_then(|h| at(id, &|e| e["ev"] == "moved", h));
+                    let with = |e: &Value| e["ev"] == "rel" && e["rel"] == "next_to" && (e["id"].as_u64() == Some(id) || e["to"].as_str() == Some(me.as_str()));
+                    let other = |e: &Value| if e["id"].as_u64() == Some(id) { e["to"].as_str().unwrap_or("").to_string() } else { format!("O{}", e["id"].as_u64().unwrap_or(0)) };
+                    // 쥐기 전에 있던 이웃 → 없어진 시각(쥔 뒤)
+                    let mut before: HashMap<String, bool> = HashMap::new();
+                    for e in evs.iter().filter(|e| held.is_some_and(|h| e["t"].as_f64().unwrap_or(0.0) < h) && with(e)) {
+                        before.insert(other(e), e["op"] == "+");
+                    }
+                    let lost: Vec<Value> = before.iter().filter(|x| *x.1).map(|(o, _)| {
+                        let t = evs.iter().find(|e| e["t"].as_f64().unwrap_or(0.0) >= held.unwrap() && with(e) && e["op"] == "-" && other(e) == *o).and_then(|e| e["t"].as_f64());
+                        json!({"with": o, "after_held_s": t.map(|t| ((t - held.unwrap()) * 100.0).round() / 100.0)})
+                    }).collect();
+                    let gained: Vec<Value> = down.map(|d| evs.iter().filter(|e| e["t"].as_f64().unwrap_or(0.0) >= d && with(e) && e["op"] == "+").map(|e| json!({"with": other(e), "after_down_s": ((e["t"].as_f64().unwrap() - d) * 100.0).round() / 100.0})).collect()).unwrap_or_default();
+                    // 쥔 때부터 내려놓고 10 초까지, 옮긴 물체가 끼지 않은 관계 바뀜
+                    let win = held.map(|h| (h, down.unwrap_or(h) + 10.0));
+                    let untouched: Vec<String> = win.map(|(a, b)| evs.iter().filter(|e| e["ev"] == "rel" && (a..=b).contains(&e["t"].as_f64().unwrap_or(0.0)) && e["id"].as_u64() != Some(id) && e["to"].as_str() != Some(me.as_str())).map(|e| format!("{:.2} O{} {} {} {}", e["t"].as_f64().unwrap_or(0.0), e["id"], e["op"].as_str().unwrap_or(""), e["rel"].as_str().unwrap_or(""), e["to"].as_str().unwrap_or(""))).collect()).unwrap_or_default();
+                    let end = objs.get(&id).and_then(|o| pos(o));
+                    let on_desk = edges.iter().any(|e| e.0 == me && e.2 == "on" && e.1 == "S0");
+                    let same_id = end.is_some_and(|e| dist(e, p1) < EXPECT_NEAR) && objs.get(&id).is_some_and(|o| live(o));
+                    let lost_ok = lost.iter().all(|x| x["after_held_s"].as_f64().is_some_and(|t| t <= 2.0));
+                    let gained_ok = !gained.is_empty() && gained.iter().any(|x| x["after_down_s"].as_f64().is_some_and(|t| t <= 2.0));
+                    let ok = held_by.is_some() && moved.is_some() && same_id && on_desk && lost_ok && gained_ok && untouched.is_empty();
+                    json!({"id": id, "held_t": held, "held_by_after_held_s": held_by.zip(held).map(|(a, b)| ((a - b) * 100.0).round() / 100.0),
+                        "down_t": down, "moved_after_down_s": moved.zip(down).map(|(a, b)| ((a - b) * 100.0).round() / 100.0), "same_id_at_new_place": same_id, "on_desk": on_desk,
+                        "old_next_to_lost": lost, "new_next_to": gained, "untouched_rel_changes": untouched, "ok": ok})
+                });
+                let mut r = res.unwrap_or(json!({"id": null, "ok": false}));
+                r["check"] = json!(l);
+                r
             }
             "no_moved" => {
                 let n = evs.iter().filter(|e| e["ev"] == "moved").count();

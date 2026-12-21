@@ -59,7 +59,7 @@ sgcheck <memory> [--scene <scene.txt>] [--moved x0,y0:x1,y1] [--from s] [--expec
 
 Prints the change story (without `pos`) and one JSON line: relation changes per minute, the final edges; with `--scene`, for each object of the scene the live memory object within 5 cm and its support relation (`on S0` expected), and live objects matching no scene object; with `--moved` (mm), the object that stood at the old place before `--from` seconds: when it was grasped, moved and set down, whether the same id is live at the new place, the live objects left at the old place, and its final relations.
 
-`--expect <file>` checks one expectation per line (positions in m, within 8 cm; times are stream seconds) and reports, per line, the time it happened, the id and whether it holds: `gone x y [after t]` (the object first seen there becomes carried, gone or forgotten after t, and nothing live is left there), `held x y`, `kept x y` (a live object there at the end with no `moved` event, a different id from every other `kept` line), `rel x y <relation> x2 y2|desk` (that relation between any objects at the two places), `moved x0 y0 x1 y1` (the object first seen at the old place is live at the new one and nothing live is left at the old one), `no_moved`. The expectations of the sim scenes are in `arm/scenes/expect/`. The JSON line also gives, for every object that stayed in the memory a minute or more, its relation changes per minute (median, how many above 1, the three highest), its flips per minute (relation changes in frames where neither of the two objects appeared, got its first relations, was forgotten, changed state or was moved: the relation changed while both objects stayed), and flicker (the same relation gained and lost, or lost and gained, within 10 s).
+`--expect <file>` checks one expectation per line (positions in m, within 8 cm; times are stream seconds) and reports, per line, the time it happened, the id and whether it holds: `gone x y [after t]` (the object first seen there becomes carried, gone or forgotten after t, and nothing live is left there), `held x y`, `kept x y` (a live object there at the end with no `moved` event, a different id from every other `kept` line), `rel x y <relation> x2 y2|desk` (that relation between any objects at the two places; `next_to` in either order), `moved x0 y0 x1 y1` (the object first seen at the old place is live at the new one and nothing live is left at the old one), `carry x0 y0 x1 y1` (the object first seen at the old place is `held`, gets `held_by G0`, is set down and `moved`, and ends live at the new place with the same id `on S0`; it reports each latency, the old `next_to` partners and the seconds after `held` until each pair ends, the new ones and the seconds after the set-down until each begins (both at most 2 s), and every relation change between other objects from `held` until 10 s after the set-down, which must be none), `no_moved`. The expectations of the sim scenes are in `arm/scenes/expect/`. The JSON line also gives, for every object that stayed in the memory a minute or more, its relation changes per minute (median, how many above 1, the three highest), its flips per minute (relation changes in frames where neither of the two objects appeared, got its first relations, was forgotten, changed state or was moved: the relation changed while both objects stayed), and flicker (the same relation gained and lost, or lost and gained, within 10 s).
 
 ## Results (2026-12-21)
 
@@ -74,6 +74,21 @@ Prints the change story (without `pos`) and one JSON line: relation changes per 
 Same id from the first look to the new place, 2 mm from where the cap was set down, no live object left at the old place, and no further event while the arm went home and stood at rest (25 s). The viewer through the whole run:
 
 ![Scene graph card and map while the twin arm moves the cap](results/scene_graph_twin_move.gif)
+
+**Carry between neighbours on the twin (`pam-arm movebench`, map on).** `pam-arm twin arm/scenes/movebench_sg.txt` and
+`pam-arm movebench arm/scenes/movebench_sg_plan.txt --arm 127.0.0.1:17755 --map on --sweep arm/scenes/movebench_sweep.json`, then
+`sgcheck <out>/memory --expect arm/scenes/expect/movebench_sg.txt`: the arm carries a blue bottle cap from beside a blue box (45 mm gap) to beside an
+orange box (45 mm gap) while a green cylinder stays. 6 of 6 expectations hold:
+
+| stream s | events |
+|---|---|
+| 126.2 | `held`; in the same frame `rel + held_by G0`, `rel − on S0`, `rel − next_to` (blue box) |
+| 139.8 | `seen` at (184, −81) mm, `moved` by gripper (257, −9) → (184, −81); in the same frame `rel − held_by G0`, `rel + on S0`, `rel + next_to` (orange box) |
+
+The cap keeps its id, the old place is empty, the three other objects keep their ids, and no relation between the other objects changes
+from the grasp until 10 s after the set-down. The same carry with 55 mm gaps (`movebench_sg55`, no neighbours within 5 cm) also holds 6 of 6.
+
+![Scene graph card while the twin arm carries the cap from the blue box to the orange box](results/scene_graph_twin_carry.gif)
 
 **Scripted sim scenes (`sgcheck --expect arm/scenes/expect/<scene>.txt`, true depth unless noted).** Times are stream seconds.
 

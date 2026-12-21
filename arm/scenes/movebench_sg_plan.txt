@@ -1,0 +1,6 @@
+# object <id> <class> <sx> <sy> <sz> <x> <y> <yaw> [box|cup|cyl]   (mm, 도). 쌍둥이 장면: movebench_sg.txt
+object cap  cap      34 34 13  258  -10  0 cup
+object blu  box      60 80 30  258   92  0
+object org  box      60 80 30  180 -182  0
+object grn  cylinder 50 30 30  330 -160 34 cyl
+move cap 180 -80

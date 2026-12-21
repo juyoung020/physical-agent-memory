@@ -1,0 +1,8 @@
+# 씬그래프가 옮김을 따라가나(pam-arm movebench + sgcheck --expect arm/scenes/expect/movebench_sg.txt)의 쌍둥이 팔 장면. 계획: movebench_sg_plan.txt
+# 병뚜껑은 옛 자리에서 파란 상자 옆(틈 45 mm), 새 자리에서 주황 상자 옆(틈 45 mm). 초록 원기둥은 안 건드림
+desk_color 170 173 172
+arm_color 200 200 196
+cup 0.258 -0.010 0.034 0.013 0.0015 30 120 220 0 cap
+box 0.258 0.092 0.0 0.060 0.080 0.030 40 80 200 0 bluebox
+box 0.180 -0.182 0.0 0.060 0.080 0.030 230 130 30 0 orangebox
+cyl 0.330 -0.160 0.6 0.050 0.030 0.030 60 150 70 0 greencyl

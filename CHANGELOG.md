@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `sgcheck --expect` `carry` checks one carried object end to end (held, held_by, set down, moved, same id on the desk, old and new `next_to` within 2 s, nothing else changing), with twin scenes `movebench_sg` (45 mm neighbours) and `movebench_sg55`.
 - `ondevice` logs the time per keyframe of each RADIO → SAM 3 stage (RADIO backbone and adaptor heads, SAM 3 image side, point decoding, NMS and masks, names and identity) every 20 keyframes; `sam3_run` and `vit_dump` print the same split.
 - `pam-arm move <object> --to <x mm> <y mm> [--go]`: one command moves an object of the live map to another place, from planning to the check on the map, and `pam-arm rest` brings the arm home ([docs/real-arm.md](docs/real-arm.md#move-an-object)).
 - `pam-arm movebench <plan.txt> [--map off|on]`: the arm moves desk objects itself between two sweeps, with the map off or on meanwhile, and the map is scored: found, same id at the new place, old place cleared, untouched objects lost, extra objects, and times (docs/dynamic_bench.md).

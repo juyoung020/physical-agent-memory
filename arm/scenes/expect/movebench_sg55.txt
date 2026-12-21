@@ -1,0 +1,7 @@
+# movebench_sg55: movebench_sg 와 같은 옮김, 틈 55 mm(next_to 5 cm 밖이라 이웃 관계는 보지 않음): 쥠 → 같은 id 로 새 자리 on 책상, 안 옮긴 물체 그대로
+held 0.258 -0.010
+moved 0.258 -0.010 0.180 -0.080
+rel 0.180 -0.080 on desk
+kept 0.258 0.102
+kept 0.180 -0.192
+kept 0.330 -0.160
