@@ -238,6 +238,17 @@ impl Path_ {
     }
 }
 
+/// 되짚기 흐름(끝에서 앞으로 보낸다)의 집게: 한 번 벌린 뒤로는 다시 닫지 않는다(지금 읽은 끝 명령은 그대로).
+/// 집기 길은 준비 자세에서 팔이 선 채 집게만 벌렸다: 그대로 거꾸로 하면 같은 자리에서 팔이 선 채 집게를 시작 틱까지 닫고 멈춰,
+/// 손목 흐름의 쥠 판정(held.rs)이 쥠으로 보아 지도가 방금 놓은 물체를 들고 갔다(쌍둥이 팔). 쥔 채 되짚을 때 내려놓기 · 벌리기 전 명령은 그대로
+fn keep_open(q: &mut [[f64; 6]]) {
+    let mut m = f64::NEG_INFINITY;
+    for c in q.iter_mut().rev().skip(1) {
+        m = m.max(c[5]);
+        c[5] = m;
+    }
+}
+
 /// 흐름에서 자세 p 에 가장 가까운 명령 번호(관절 6 개 · 집게 포함 최대 차, 같으면 나중 명령).
 /// 든 자세는 팔 관절이 준비 자세(벌린 집게)와 같다: 집게를 빼고 재면 앞의 준비 자세로 잘라 되짚기 첫 명령이 든 높이에서 집게를 벌렸다
 fn nearest(s: &[[f64; 6]], p: &[f64; 6]) -> usize {
@@ -457,6 +468,7 @@ pub fn pick(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Gr
             let k = nearest(&path.q, &now);
             path.q.truncate(k + 1);
             path.q[k] = now;
+            keep_open(&mut path.q);
             let n = path.q.len() - 1;
             path.back(arm, n, true, log, "home")?;
         }
@@ -590,6 +602,16 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_keeps_the_jaws_open() {
+        // 시작(집게 1468) → 준비(1468) → 벌림(2103) → 집는 자세 → 닫음(1333) → 듦(1333) → 지금(쥔 채 1601)
+        let mut q = vec![[0.0, 0.0, 0.0, 0.0, 0.0, 1468.0], [1.0, 0.0, 0.0, 0.0, 0.0, 1468.0], [1.0, 0.0, 0.0, 0.0, 0.0, 2103.0], [2.0, 0.0, 0.0, 0.0, 0.0, 2103.0], [2.0, 0.0, 0.0, 0.0, 0.0, 1333.0], [1.0, 0.0, 0.0, 0.0, 0.0, 1333.0], [1.0, 0.0, 0.0, 0.0, 0.0, 1601.0]];
+        keep_open(&mut q);
+        let g: Vec<f64> = q.iter().map(|c| c[5]).collect();
+        // 쥔 채 내려놓을 때는 닫는 명령 그대로, 벌린 뒤로는 시작 자세까지 벌린 채
+        assert_eq!(g, [2103.0, 2103.0, 2103.0, 2103.0, 1333.0, 1333.0, 1601.0]);
+    }
 
     #[test]
     fn nearest_keeps_the_closed_jaws() {
