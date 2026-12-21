@@ -78,3 +78,15 @@ When the carry stopped on a servo collision stop (a run before the smooth carry)
 **Hand-moved mug (sim, `moved_carry`, true depth, replay of the kept stream).** The white mug keeps its id across the move: `moved` (by `unseen`: the hand covered the mug and its old place went empty in the same frame) 11.2 s into the stream, from (516, 181) to (455, 29) mm. Beside the parked gripper the mug at the new place is mapped as two pieces (docs/identity.md); both stand `on S0`.
 
 **Real desk, wrist camera at the rest pose (50 s, no sweep).** Three objects, all `on S0`, `next_to` between each pair (a can and two small key-sized pieces 2–5 cm apart); one fragment appeared and was forgotten 2.3 s later, its relations leaving in the same frame. Relation changes: 14 a minute in the first 50 s while objects were still appearing.
+
+## Compared with TrackGraph
+
+TrackGraph (NTNU ARL `trackgraph` on Hydra, the design the identity layer follows) keeps tracked 3D segments as object nodes under Hydra's places, rooms and buildings (`src/frontend/trackgraph/segment_objects.cpp`, `include/hydra/frontend/tracked_object_types.h`):
+
+| | TrackGraph | this scene graph |
+|---|---|---|
+| object relations | none between objects (one parent link per node from the nearest-neighbour connector) | `on`, `in`, `next_to` between objects and the desk, `held_by` the gripper |
+| object moved while tracked | same id; the mesh vertices it covered are only added, never removed, so the old place stays part of the object | same id; the old place is cleared (cells move with the gripper; a hand-moved object's old entry goes when its place is seen empty) |
+| object moved out of view | the lost track is frozen as a historical record; re-identification rejects candidates outside a radius, so the moved object becomes a new id | relinked by appearance to the old id with `moved_from` (docs/identity.md) |
+| robot holding an object | not modelled | `held_by G0` from the grasp in the arm stream; the object travels with the jaws |
+| changes over time | first and last seen times and counters per object | `events.jsonl`: added, held, moved (by gripper, hand, unseen) with from and to, removed, forgotten, relation gained or lost, each with its time |
