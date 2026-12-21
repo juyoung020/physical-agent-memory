@@ -115,14 +115,13 @@ static VOCAB: std::sync::OnceLock<(Vec<String>, Vec<f32>)> = std::sync::OnceLock
 static STRUCT_VOCAB: std::sync::OnceLock<(Vec<String>, Vec<f32>)> = std::sync::OnceLock::new();
 /// 물체 번호 → 이름표 전체의 코사인(이름 고르기는 크기와 함께 [`name`] 에서)
 static NAMES: std::sync::Mutex<Option<std::collections::HashMap<u32, std::sync::Arc<Vec<f32>>>>> = std::sync::Mutex::new(None);
-/// 이름마다 흔한 크기(vocab/sizes.txt): 가장 긴 변 [lo, hi] m, 있으면 가장 얇은 변 위 끝 m
+/// 이름마다 흔한 크기(vocab/sizes.txt): 가장 긴 변 [lo, hi] m, 있으면 높이 / 가로 상한
 static SIZES: std::sync::OnceLock<Vec<Option<Size>>> = std::sync::OnceLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Size {
     pub lo: f32,
     pub hi: f32,
-    pub thin: Option<f32>,
     /// 높이 / 가로(긴 변) 상한: 그릇 · 접시처럼 낮고 넓은 것
     pub flat: Option<f32>,
 }
@@ -132,8 +131,6 @@ pub struct Size {
 pub const SIZE_W: f32 = 0.2;
 /// 모델 깊이는 물체를 작게 잰다(가장자리가 뒤로 번져 잘림, 재생에서 진짜의 약 0.8): 아래 끝은 이만큼 넉넉히
 pub const SIZE_LO_SLACK: f32 = 1.25;
-/// 얇은 변 위 끝 여유(m)
-pub const THIN_PAD: f32 = 0.01;
 
 impl Size {
     /// 잰 상자 크기(m, x · y · z)에 대한 감점(ln 배율, 맞으면 0)
@@ -147,23 +144,18 @@ impl Size {
         }
         let mut e = ext.map(|x| x as f32);
         e.sort_by(f32::total_cmp);
-        let (t, l) = (e[0].max(1e-3), e[2].max(1e-3));
+        let l = e[2].max(1e-3);
         if l < self.lo / SIZE_LO_SLACK {
             d += (self.lo / SIZE_LO_SLACK / l).ln();
         }
         if l > self.hi {
             d += (l / self.hi).ln();
         }
-        if let Some(th) = self.thin {
-            if t > th + THIN_PAD {
-                d += (t / (th + THIN_PAD)).ln();
-            }
-        }
         d
     }
 }
 
-/// sizes.txt: `<이름> <긴 변 lo> <긴 변 hi> [<얇은 변 lo> <얇은 변 hi>] [h<높이/가로 상한]`(m), # 뒤는 주석. 이름표 차례로(없으면 None)
+/// sizes.txt: `<이름> <긴 변 lo> <긴 변 hi> [h<높이/가로 상한]`(m), # 뒤는 주석. 이름표 차례로(없으면 None)
 pub fn parse_sizes(text: &str, names: &[String]) -> Vec<Option<Size>> {
     let mut m = std::collections::HashMap::new();
     for l in text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).filter(|l| !l.is_empty()) {
@@ -178,17 +170,16 @@ pub fn parse_sizes(text: &str, names: &[String]) -> Vec<Option<Size>> {
             w.pop();
         }
         if v.len() >= 2 {
-            m.insert(w.join(" "), Size { lo: v[0], hi: v[1], thin: v.get(3).copied(), flat });
+            m.insert(w.join(" "), Size { lo: v[0], hi: v[1], flat });
         }
     }
     names.iter().map(|n| m.get(n).copied()).collect()
 }
 
-/// 이름표(`--vocab` 파일) 옆 sizes.txt 를 읽어 둔다(없으면 크기 없이 사진만으로)
-pub fn load_sizes(vocab: &str) {
+/// 이름마다 흔한 크기 파일(sizes.txt)을 읽어 둔다(없으면 크기 없이 사진만으로)
+pub fn load_sizes(path: &Path) {
     let Some((names, _)) = VOCAB.get() else { return };
-    let p = std::path::Path::new(vocab).with_file_name("sizes.txt");
-    let s = std::fs::read_to_string(&p).map(|t| parse_sizes(&t, names)).unwrap_or_default();
+    let s = std::fs::read_to_string(path).map(|t| parse_sizes(&t, names)).unwrap_or_default();
     let _ = SIZES.set(s);
 }
 /// 물체 번호 → 구조물 낱말(벽 · 바닥 · 천장 면이면)
@@ -1295,17 +1286,17 @@ mod tests {
     #[test]
     fn size_pushes_out_names_that_do_not_fit() {
         let names: Vec<String> = ["bucket", "cup", "bowl", "envelope", "box"].iter().map(|s| s.to_string()).collect();
-        let sizes = parse_sizes("# 주석\nbucket 0.2 0.5\ncup 0.05 0.18\nbowl 0.08 0.35 h<0.6\nenvelope 0.1 0.35 0 0.02\nbox 0.04 1\n", &names);
-        assert_eq!(sizes[3], Some(Size { lo: 0.1, hi: 0.35, thin: Some(0.02), flat: None }));
+        let sizes = parse_sizes("# 주석\nbucket 0.2 0.5\ncup 0.05 0.18\nbowl 0.08 0.35 h<0.6\nenvelope 0.1 0.35\nbox 0.04 1\n", &names);
+        assert_eq!(sizes[3], Some(Size { lo: 0.1, hi: 0.35, flat: None }));
         assert_eq!(sizes[2].unwrap().flat, Some(0.6));
         // 머그(12 × 11 × 9 cm): 사진은 양동이 · 그릇 쪽이어도 크기로 컵
         let mug = [0.12, 0.11, 0.09];
         let cos = [0.12, 0.10, 0.115, 0.0, 0.0];
         assert_eq!(pick_name(&names, &cos, &sizes, Some(&mug)).unwrap().0, "cup");
         assert_eq!(pick_name(&names, &cos, &sizes, None).unwrap().0, "bucket");
-        // 두께 7 cm 상자 앞면: 봉투가 아니라 상자
+        // 긴 변 4 cm 짜리: 봉투(10 cm 이상)가 아니라 상자
         let cos = [0.0, 0.0, 0.0, 0.095, 0.085];
-        assert_eq!(pick_name(&names, &cos, &sizes, Some(&[0.07, 0.17, 0.2])).unwrap().0, "box");
+        assert_eq!(pick_name(&names, &cos, &sizes, Some(&[0.03, 0.02, 0.04])).unwrap().0, "box");
         // 맞는 크기면 감점 없음
         assert_eq!(sizes[1].unwrap().penalty(&[0.1, 0.08, 0.1]), 0.0);
     }

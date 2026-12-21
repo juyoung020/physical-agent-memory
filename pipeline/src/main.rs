@@ -563,6 +563,10 @@ mod models {
     pub fn vocab() -> String {
         voc("indoor.voc")
     }
+    /// 이름마다 흔한 크기(vocab/sizes.txt)
+    pub fn sizes() -> String {
+        voc("sizes.txt")
+    }
     pub fn structural() -> String {
         voc("structural.voc")
     }
@@ -1450,7 +1454,9 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut names: Vec<String> = vec!["object".into()];
     if let Some(f) = &a.vocab {
         names.extend(embed::load_vocab(f));
-        embed::load_sizes(f);
+        // 이름표 옆 sizes.txt, 없으면 저장소 vocab/sizes.txt(SigLIP2-giant 이름표 models/siglip2-g/indoor.voc 도 같은 이름 목록)
+        let near = Path::new(f).with_file_name("sizes.txt");
+        embed::load_sizes(&if near.exists() { near } else { PathBuf::from(models::sizes()) });
         names.sort();
         names.dedup();
     }

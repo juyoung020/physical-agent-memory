@@ -9,6 +9,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pick-real` looks at the pick spot before descending and at the place spot after setting down, so the live map and its scene graph see the object at both places even where no sweep looked.
 - `pick-real --mem <memory folder>`: the memory's other objects go into the pick and place plans' physics and the carry check.
 - Scene graph results on the twin arm: a picked and placed cap keeps its id through held, moved by the gripper and back on the desk, with a viewer GIF ([docs/scene_graph.md](docs/scene_graph.md#results-2026-12-21)).
+- Name `bottle cap` in the name table (`vocab/indoor.txt`, size 2–6 cm).
 - `pam-arm pick-real --place <x mm> <y mm>` carries the picked object to another spot and sets it down there.
 - Dynamic desk scene graph: objects, the desk and the gripper as nodes, `on` · `in` · `next_to` · `held_by` relations kept current, and every change (object added, moved by the gripper or a hand, removed, relation gained or lost) logged with its time ([docs/scene_graph.md](docs/scene_graph.md)).
 - Viewer `Scene graph` card: what stands on what, next-to pairs and the newest changes; relation lines and the moved object's old place in the map.
@@ -169,6 +170,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- The name size prior uses the longest side and the flat ratio only; measured thickness no longer pushes papers and cables to other names.
 - **호환 변경:** `view.json` object relations are `on` · `in` · `next_to` · `held_by` (`next_to` replaces `near`); `graph` also carries `places` and `events`.
 - **호환 변경:** with the RADIO → SAM 3 segmenter, object names and `objects/O<id>_emb.bin` are in the SigLIP2-giant space (1536 floats instead of 768); the name table is `models/siglip2-g/indoor.voc`.
 - The RADIO → SAM 3 point grid keeps masks with stability ≥ 0.9 (was 0.95): the real-desk maps find 23 real objects instead of 10 (FastSAM 16), with more objects left in two pieces.
@@ -320,6 +322,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Fixed
 - The `pick-real --place` carry is collision-checked like every planned path (arm and held object against the desk and the other objects), rises over what it would touch, and the pick is refused when no carry is clear.
 - `pick-real` keeps the jaws open on the way home once they opened: closing them at the pre-grasp pose with the arm still looked like a grasp, and the map carried off the object just set down.
+- The name size prior (`vocab/sizes.txt`) also applies with the SigLIP2-giant name table: a 3 cm bottle cap was named `plate` and a keypad `monitor`.
 - `pick-real --place` carries the object with a smooth start and stop: the constant-speed carry tripped the servo collision stop on its first commands (shoulder load 672).
 - The physics holds light thin-walled objects through the gate's shake (friction cone `impratio` 15): the bottle cap passes the gate at 31–32 of 32 worlds from 180 to 285 mm instead of 27–29, and `pick-check` on the cap scene picks 20 of 20.
 - The live map from the real wrist camera places the desk and objects where they are while the arm moves: the camera server stamps each frame 0.13 s before it hands it over, so `pos_at_frame` is the arm pose at capture instead of at hand-over.

@@ -37,6 +37,7 @@ clock
 wall clock
 cup: a coffee mug
 bottle
+bottle cap: a plastic bottle cap; a screw cap lid of a bottle
 can
 bowl
 plate
