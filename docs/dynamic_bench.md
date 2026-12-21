@@ -52,7 +52,7 @@ the toolkit layout, so each sequence is rearranged once: `color → rgb`, `segma
 `gt/* → .`, and the `frames.csv` header becomes `frame,stamp_ns,rgb,depth,instance`.
 
 ```
-target/release/ondevice --tum data/bench/meridian/data/dynamic1 --every 2 --no-drop --out data/bench/meridian/mem/dynamic1
+target/release/ondevice --tum data/bench/meridian/data/dynamic1 --every 3 --no-drop --complete none --out data/bench/meridian/mem/dynamic1
 mkdir -p preds/dynamic1 && cp data/bench/meridian/mem/dynamic1/map_timeline.csv preds/dynamic1/
 dynamic-object-mapping check-submission data/bench/meridian/data preds
 dynamic-object-mapping score data/bench/meridian/data preds [-v]
