@@ -341,6 +341,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - A recorded-IMU replay (`--imu-csv`) whose IMU starts after the first camera frame now levels the map with gravity: frames before the IMU has its first samples are skipped.
 - `--floor-z` on a `--slam` run names the scene graph's support surface `floor` (it said `desk`).
 - An object moved and set down half behind the gripper or a hand is one object at its new place: the piece on the other side joins the relinked object.
+- `ondevice --slam … --serve` opens the viewer at room scale (it opened in desk view because the build carries the arm model; `sgview --room` does the same), and at room scale the scene graph layers stack above the top of the map instead of at a fixed height.
+- `--floor-z` on a `--slam` run keeps map points down to 10 cm below the floor (the 2 cm desk margin cut the floor seen 2.5–3.5 m away).
 - The `pick-real --place` carry is collision-checked like every planned path (arm and held object against the desk and the other objects), rises over what it would touch, and the pick is refused when no carry is clear.
 - `pick-real` keeps the jaws open on the way home once they opened: closing them at the pre-grasp pose with the arm still looked like a grasp, and the map carried off the object just set down.
 - The name size prior (`vocab/sizes.txt`) also applies with the SigLIP2-giant name table: a 3 cm bottle cap was named `plate` and a keypad `monitor`.

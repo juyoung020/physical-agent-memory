@@ -133,6 +133,8 @@ fn args(v: &common::cli::Argv) -> Args {
             let port = it.next().expect("--serve <포트>");
             let out = get("--out").unwrap_or_default();
             let mut c = sgview::Config::parse([out, "--port".into(), port].into_iter().chain(it).collect());
+            // 위치 추적(--slam) 재생은 방 · 건물 기억: 뷰어를 책상 보기로 시작하지 않음
+            c.room |= v.group("--slam").is_some();
             // 글 검색: 따로 주지 않으면 사진 벡터와 같은 공간의 글 벡터. --embed radio 면 미리 만든 SigLIP2-giant 이름 · 구절 표(글 탑 없이),
             // 아니면 모델 폴더의 SigLIP2-base 글 모델
             if radio && c.search_model.is_none() && c.vocab.is_none() {
@@ -196,6 +198,12 @@ fn starts_upright(a: &Args) -> bool {
 /// 높이를 모르면 바닥
 fn surface_name(floor_z: Option<f64>, slam: bool) -> &'static str {
     if floor_z.is_some() && !slam { "desk" } else { "floor" }
+}
+
+/// 아는 바닥(--floor-z) 아래로 이만큼(m, 음수) 넘은 지도 점은 버림: 책상(팔, 깊이 0.1–1.2 m)은 2 cm,
+/// 방(--slam: 바닥을 2.5–3.5 m 에서 비스듬히 봐 깊이 잡음 · 남은 기울기로 바닥 띠가 수 cm 퍼짐)은 10 cm. 바닥을 모르면 없음
+fn below_floor(floor_z: Option<f64>, slam: bool) -> Option<f64> {
+    floor_z.map(|_| if slam { -0.10 } else { -0.02 })
 }
 
 /// 뷰어로 바로 내보내는 실행: 실시간 입력(--live) 또는 같은 프로세스 뷰어(--serve). 위치는 장면마다, 지도 · 물체 판은 키프레임마다(빈 지도부터)
@@ -3028,9 +3036,9 @@ impl PtsWorker {
     fn new(a: std::sync::Arc<Args>, k: [f64; 4], wait: bool, resume: bool) -> PtsWorker {
         let (json_tx, json_rx) = std::sync::mpsc::channel();
         let mut chunks = chunks::ChunkMap::new(a.scene_vox, a.pts_obs);
-        // 지도 높이는 책상 · 바닥이 0(위치 z − z0): 아는 바닥(--floor-z) 2 cm 아래 점은 버림
-        if a.floor_z.is_some() {
-            chunks.below = -0.02;
+        // 지도 높이는 책상 · 바닥이 0(위치 z − z0): 아는 바닥(--floor-z) 아래 점은 버림
+        if let Some(b) = below_floor(a.floor_z, a.slam.is_some()) {
+            chunks.below = b;
         }
         if resume {
             let n = restore::chunks(&a.out, &mut chunks);
@@ -4219,6 +4227,13 @@ mod surface_tests {
         assert_eq!(super::surface_name(Some(-0.91), true), "floor");
         assert_eq!(super::surface_name(None, false), "floor");
         assert_eq!(super::surface_name(None, true), "floor");
+    }
+
+    #[test]
+    fn floor_cut_desk_2cm_room_10cm() {
+        assert_eq!(super::below_floor(Some(-0.015), false), Some(-0.02));
+        assert_eq!(super::below_floor(Some(-0.91), true), Some(-0.10));
+        assert_eq!(super::below_floor(None, true), None);
     }
 }
 

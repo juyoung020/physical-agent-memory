@@ -1626,6 +1626,15 @@ function deskGraphText() {
   $("sgc").classList.toggle("on", ed.length > 0 || rows.length > 0);
 }
 
+// top of what the map shows (m): the ceiling cut (highest camera + 1.2 m) unless the ceiling is shown, never under the highest object
+function mapTop() {
+  let top = 0;
+  for (const o of (view && view.objects) || []) if (o.state !== "gone" && o.pos && o.extent) top = Math.max(top, o.pos[2] + o.extent[2] / 2);
+  let cam = -1e9; try { cam = camTop; } catch (e) { /* not set up yet */ }
+  if (cam > -1e8) top = opt("c_ceil") ? Math.max(top, cam + 1.2) : cam + 1.2;
+  return top;
+}
+
 function drawGraph() {
   invalidate();
   disposeGroup(gGraph); classLegend();
@@ -1694,7 +1703,9 @@ function drawGraph() {
     }
   }
   if (!view || !opt("g_on")) return;
-  const zo = opt("n_objz"), zr = zo + opt("n_h"), zf = zr + opt("n_h");   // layers in the air above the map: objects, rooms, floor
+  // layers in the air above the map: objects, rooms, floor. Room scale: the objects layer is at least 0.5 m over the top of what the map shows
+  // (the ceiling cut, or the highest object when the ceiling is shown), so the cards never sit inside or under a map that is not at floor level
+  const zo = DESK ? opt("n_objz") : Math.max(opt("n_objz"), mapTop() + 0.5), zr = zo + opt("n_h"), zf = zr + opt("n_h");
   const rooms = opt("g_rooms") ? (view.rooms || []) : [];
   const vis = opt("g_objs") ? view.objects.filter(o => objVisible(o) && !o.structural) : [];
   const cen = rooms.length ? rooms.map(r => r.centroid) : vis.map(o => o.pos);

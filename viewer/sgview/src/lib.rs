@@ -148,6 +148,7 @@ const MAP_HIST: usize = 8;
 
 struct State {
     dir: PathBuf,
+    room: bool,
     walls: Mutex<Option<Arc<WallMap>>>,
     view: Mutex<Option<Arc<live::View>>>, // view.json read from the folder, by version (a separate viewer)
     maps: Mutex<MapHist>,
@@ -344,9 +345,12 @@ fn robot_kind(st: &State) -> Option<String> {
     None
 }
 
-/// 팔 실행인가: 이 빌드에 실린 로봇 모델이 받침 고정 팔(robot.json `"mount":"fixed"`)이거나 run 의 robot_footprint.json 이 SO-101 팔을 말할 때.
+/// 팔 실행인가(--room 이면 아님): 이 빌드에 실린 로봇 모델이 받침 고정 팔(robot.json `"mount":"fixed"`)이거나 run 의 robot_footprint.json 이 SO-101 팔을 말할 때.
 /// 페이지는 이때 책상 보기(팔 작업 공간 틀)로 시작한다.
 fn arm_run(st: &State) -> bool {
+    if st.room {
+        return false;
+    }
     let fixed = ROBOT_FILES.iter().any(|(n, b)| *n == "robot.json" && std::str::from_utf8(b).is_ok_and(|t| t.contains("\"mount\":\"fixed\"")));
     fixed || robot_kind(st).is_some_and(|r| r.contains("so101"))
 }
@@ -1002,6 +1006,8 @@ pub struct Config {
     pub search_model: Option<String>,
     pub vocab: Option<String>,
     pub encode_vocab: Option<(String, String)>,
+    /// 방 · 건물 기억(--room: 위치 추적 재생 · 수레 · 손에 든 카메라): 이 빌드에 실린 로봇이 팔이어도 페이지를 책상 보기로 시작하지 않음
+    pub room: bool,
 }
 
 impl Config {
@@ -1016,6 +1022,7 @@ impl Config {
                 "--search-model" => c.search_model = it.next(),
                 "--vocab" => c.vocab = it.next(),
                 "--encode-vocab" => c.encode_vocab = it.next().zip(it.next()),
+                "--room" => c.room = true,
                 _ => c.dir = Some(a),
             }
         }
@@ -1146,7 +1153,7 @@ fn search_thread(st: Arc<State>, out: std::sync::mpsc::Sender<(u64, Vec<u8>)>, w
 impl Server {
     /// 설정을 읽고 듣는 소켓을 연다. waker: 검색이 끝나거나 memfs 가 바뀌면 루프를 깨움. `--encode-vocab` 이면 그 일만 하고 None
     pub fn new(c: Config, waker: Arc<common::rt::Waker>) -> Option<Server> {
-        let Config { dir, port, bind, search_model, vocab, encode_vocab } = c;
+        let Config { dir, port, bind, search_model, vocab, encode_vocab, room } = c;
         #[cfg(not(feature = "search"))]
         let _ = &vocab;
         // word vectors for a name list, made once (on a PC): sgview --search-model <dir> --encode-vocab <names.txt> <out>
@@ -1175,7 +1182,7 @@ impl Server {
                 std::process::exit(2);
             }
         };
-        let st = Arc::new(State { dir, walls: Mutex::new(None), view: Mutex::new(None), maps: Mutex::new(MapHist { vers: Vec::new() }), streams: Mutex::new(Vec::new()), gone: Mutex::new(Default::default()),
+        let st = Arc::new(State { dir, room, walls: Mutex::new(None), view: Mutex::new(None), maps: Mutex::new(MapHist { vers: Vec::new() }), streams: Mutex::new(Vec::new()), gone: Mutex::new(Default::default()),
             parts: Mutex::new(None), octidx: Mutex::new(None),
             #[cfg(feature = "search")]
             text_src: (search_model.is_some() || vocab.is_some()).then(|| (search_model.clone(), vocab.clone())),
