@@ -25,10 +25,6 @@ const REAL_STILL: f64 = 0.01;
 /// 쥐는 동안 팔이 서 있음: 닫는 창(REAL_WINDOW_S) 안 팔 관절 5 개가 지금 값에서 이만큼(rad) 안.
 /// 팔이 움직이며 집게를 닫는 것(쉬는 자세로 돌아가며 집게를 쉬는 틱까지 닫음)은 물체에 막힌 것이 아니다
 const REAL_ARM_STILL: f64 = 0.02;
-/// 쉬는 자세 둘레(rad, 팔 관절 5 개 모두 이 안): 여기서는 쥠을 시작하지 않는다. 쉬는 자세는 집게 끝이 받침 옆에 접혀 물체를 쥘 수 없고,
-/// 놓고 돌아온 집게는 팔이 선 뒤에도 쉬는 틱까지 천천히 닫혀 쥠처럼 보였다(쌍둥이 팔: 놓은 병뚜껑을 지도가 쉬는 자세로 들고 감).
-/// 집는 자세는 어깨가 쉬는 자세에서 0.9 rad 넘게 떨어져 있다
-const REAL_REST_NEAR: f64 = 0.3;
 /// 쥔 뒤(턱 틈, m): 쥔 틈보다 이만큼 더 좁아지면 놓침(조임 2.5 mm + 1.5 mm), 이만큼 더 넓어지면 놓음
 const REAL_DROP: f64 = 0.004;
 const REAL_OPEN: f64 = 0.008;
@@ -146,10 +142,8 @@ impl RealTracker {
                 let top = self.hist.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
                 let still = prev.is_some_and(|p| (g - p).abs() < REAL_STILL);
                 let arm_still = self.hist.iter().all(|x| (0..5).all(|k| (x.2[k] - arm[k]).abs() < REAL_ARM_STILL));
-                let rest = kin::ticks_to_rad(&crate::real::REST);
-                let at_rest = (0..5).all(|k| (arm[k] - rest[k]).abs() < REAL_REST_NEAR);
                 let empty = self.gap(kin::GRIP_RAD0 + (kin::GRIP_EMPTY_TICK - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0);
-                if still && arm_still && !at_rest && top - g > REAL_CLOSING && gap > empty + REAL_OVER_EMPTY {
+                if still && arm_still && top - g > REAL_CLOSING && gap > empty + REAL_OVER_EMPTY {
                     // 물체 틀: 원점 = 지금 집게 끝, 축 = 세계 축
                     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
                     let mut gr = in_camera(cam, &i3, tcp.p);
@@ -233,12 +227,6 @@ mod tests {
         for (k, g) in [1.0, 0.8, 0.5, 0.3, 0.3, 0.3, 0.3].iter().enumerate() {
             let q = [0.05 * k.min(4) as f64, -0.04 * k.min(4) as f64, 0.0, 0.0, 0.0, *g];
             assert!(tr.update(k as f64 * 0.1, &q, &c, &tcp).is_none());
-        }
-        // 쉬는 자세에 선 채 집게가 천천히 닫혀 멈춤 → 쥐지 않음(놓고 돌아온 뒤)
-        let mut tr = RealTracker::new(pads.clone());
-        let r = kin::ticks_to_rad(&crate::real::REST);
-        for (k, g) in [1.0, 0.8, 0.5, 0.3, 0.3, 0.3].iter().enumerate() {
-            assert!(tr.update(k as f64 * 0.1, &[r[0], r[1], r[2], r[3], r[4], *g], &c, &tcp).is_none());
         }
         // 빈손으로 끝까지 닫음 → 쥐지 않음
         let mut tr = RealTracker::new(pads);
