@@ -523,6 +523,8 @@ pub const MOVE_PIECE_COS: f32 = 0.8;
 /// 옮겨짐 잇기: 이 코사인 아래 짝은 새 물체를 MOVE_WAIT_OBS 번 본 뒤에만(DINOv3 은 다른 물체끼리도 0.6–0.8)
 pub const MOVE_SURE_COS: f32 = 0.85;
 pub const MOVE_WAIT_OBS: u32 = 8;
+/// 그 아래 짝에서 새 물체가 옛 물체를 다른 살아 있는 물체보다 이만큼 더 닮아야
+pub const MOVE_MARGIN: f32 = 0.03;
 /// 관측 생김새가 물체 기록과 맞았다고 보는 코사인(look_seg)
 pub const LOOK_SAME_COS: f32 = MOVE_COS;
 /// 옮긴 물체의 새 자리 조각들을 합친 상자가 옛 물체 크기의 몇 배까지(축마다)
@@ -2139,6 +2141,14 @@ impl Memory {
                 // 기록 · 크기가 쌓인 뒤 가장 닮은 후보가 이기게(Office: 4–7 번 본 같은 종류 의자 · 조각에 0.74–0.81 로 잘못 이음)
                 if s < MOVE_SURE_COS && b.n_obs < MOVE_WAIT_OBS {
                     why("관측을 더 기다림");
+                    continue;
+                }
+                // 아주 닮지 않은 짝은 새 물체가 옛 물체를 다른 살아 있는 물체보다 뚜렷이 닮아야(같은 종류가 여럿인 방: 의자 · 책): 아니면 그 종류의 다른 하나일 수 있음
+                if s < MOVE_SURE_COS
+                    && let Some((k, c)) = self.objs.iter().enumerate().filter(|(k, c)| *k != j && *k != i && !c.off_desk() && c.n_obs >= ABSENT_MIN_OBS).filter_map(|(k, c)| Some((k, best_rec(c, b)?.0))).max_by(|x, y| x.1.total_cmp(&y.1))
+                    && c > s - MOVE_MARGIN
+                {
+                    why(&format!("다른 물체 #{} 도 닮음 {c:.3}", self.objs[k].id));
                     continue;
                 }
                 // SigLIP2 확인: 고른 옛 기록의 SigLIP2 와 새 물체 벡터가 분명히 다르면 잇지 않음. 새 물체 벡터가 곧 올 것이면 기다림
@@ -3774,6 +3784,30 @@ mod tests {
         let mut m2 = Memory::new(0.006, 0.04);
         assert_eq!(m2.restore_bare(&b), m.bare_len());
         assert!(m2.bare.values().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn weak_match_does_not_link_when_another_object_looks_the_same() {
+        // 사라진 머그(cos 1.0) · 새 자리 물체(0.8, MOVE_SURE_COS 아래) · 그 새 물체와 똑같이 생긴 다른 살아 있는 물체 → 같은 종류의 다른 하나일 수 있어 잇지 않음
+        let mut m = mem_with(MUG.0, MUG.1);
+        relook(&mut m, [0.28, 0.0, 0.35], &[], 0.0, 4);
+        let old = m.objs[0].id;
+        m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 }];
+        let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.8).into()), jaw: 0.0, px: 4000, sig: None };
+        let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
+        let other = box_surface([0.1, -0.4, 0.05], MUG.1);
+        for i in 0..MOVE_WAIT_OBS {
+            m.n_seg += 1;
+            m.update("object", 0.9, &other, 0.3, 5.0 + i as f64, 1, crop, Some([0.0, -0.5, 0.4]), Some(&l));
+        }
+        let pts = box_surface([0.15, 0.12, 0.05], MUG.1);
+        for i in 0..MOVE_WAIT_OBS {
+            m.n_seg += 1;
+            m.update("object", 0.9, &pts, 0.3, 10.0 + i as f64, 1, crop, Some([0.0, 0.5, 0.4]), Some(&l));
+            m.merge_pass();
+        }
+        assert!(m.objs.iter().any(|o| o.id == old && o.off_desk()), "옛 머그는 사라진 채");
+        assert_eq!(m.objs.iter().filter(|o| !o.off_desk()).count(), 2);
     }
 
     #[test]
