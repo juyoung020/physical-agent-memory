@@ -1213,8 +1213,8 @@ impl Memory {
         let state = if state == "seen" { "seen" } else { "gone" };
         self.objs.push(Obj {
             id, name: name.into(), votes, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
-            crop: None, crop_area: 0, crop_name: name.into(), crop_ver: 0, dirty: true, stamp: 1, n_pts: pts.len(), crop_saved: 0, cells_saved: pts.len(), saved_t: 0.0, last_seg: 0, segs: RESTORED_SEGS.to_vec(), nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
-            mdirty: false, solid: Default::default(), emb, gallery, gcell: g, look_seg: 0, seen_c: pos, seen_t: 0.0,
+            crop: None, crop_area: 0, crop_name: name.into(), crop_ver: 0, dirty: true, stamp: 1, n_pts: pts.len(), crop_saved: 0, cells_saved: pts.len(), saved_t: 0.0, last_seg: RESTORED_SEGS[APART_N - 1], segs: RESTORED_SEGS.to_vec(), nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
+            mdirty: false, solid: Default::default(), emb, gallery, gcell: g, look_seg: RESTORED_SEGS[APART_N - 1], seen_c: pos, seen_t: 0.0,
             views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), mesh_put: None, restored: Some(std::sync::Arc::new(saved)),
         });
         for k in support.keys() {
@@ -3831,6 +3831,24 @@ mod tests {
         m.n_seg += 1;
         m.update("object", 0.9, &pts, 0.3, 21.0, 0, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&same));
         assert_eq!(m.objs[0].look_seg, m.n_seg);
+    }
+
+    #[test]
+    fn restored_objects_do_not_relink_to_each_other() {
+        // 지도를 끈 사이 옮긴 물체: 이어받은 물체끼리는 서로의 '나중에 처음 보인 새 물체'가 아님(늦게 본 다른 물체로 id 가 옮겨 가던 것)
+        let mut m = Memory::new(0.006, 0.04);
+        let rec = || vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 }];
+        let pts = |c: V3| box_surface(c, MUG.1).iter().map(|(p, col)| ([p[0] as f32, p[1] as f32, p[2] as f32], *col)).collect::<Vec<_>>();
+        m.restore(1, "object", "seen", MUG.0, MUG.1, 20, 0.9, None, &pts(MUG.0), None, rec(), serde_json::json!({}));
+        m.restore(3, "object", "seen", [0.15, 0.12, 0.05], MUG.1, 20, 0.9, None, &pts([0.15, 0.12, 0.05]), None, rec(), serde_json::json!({}));
+        m.restored_done();
+        // 두 번째 물체 자리는 전에 맨바닥으로 본 곳(지난 실행)
+        let c = |x: f64| (x / BARE_CELL).floor() as i32;
+        let b: Vec<u8> = (c(0.10)..=c(0.20)).flat_map(|x| (c(0.07)..=c(0.17)).map(move |y| (x, y))).flat_map(|(x, y): (i32, i32)| x.to_le_bytes().into_iter().chain(y.to_le_bytes())).collect();
+        m.restore_bare(&b);
+        assert!(m.objs.iter().all(|o| o.look_seg == RESTORED_SEGS[APART_N - 1]));
+        m.objs[0].state = "gone";
+        assert!(m.move_pair(0, 1, true).is_none(), "이어받은 다른 물체로 잇지 않음");
     }
 
     #[test]

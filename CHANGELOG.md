@@ -372,6 +372,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - A thin rim in the gripper (a tape roll) counts as a grasp in the live map, by the gripper load: the object leaves its old place at once and keeps its id at the new one.
 - An object gripped before its detection has arrived is found at the place where the jaws closed and moved along, and a gripped object is shown at once however few times it was seen.
 - Frames with depth from a model are marked (`MODEL_DEPTH`), so the map no longer applies its sensor-only rules for low objects to them.
+- After a restart, an object moved while the map was off is no longer relinked to another object that was already in the memory.
 - An object moved by hand (or by a missed grasp) keeps its id at the new place as soon as its old place is seen empty in two sensor-depth frames, instead of staying at both places for up to half a minute.
 - On Windows, `pam-arm movebench` and `pam-arm live` stop their child programs (saving the memory) also when started without a console, instead of leaving `ondevice` holding the viewer port.
 - A removed object is no longer relinked to another object of the same kind (a chair among chairs): a weaker appearance match must be distinctly better than the match to every other object.
