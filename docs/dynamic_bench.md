@@ -1,0 +1,108 @@
+# Dynamic object mapping benchmark
+
+The memory is scored with the [Dynamic Object Mapping Benchmark](https://github.com/neoul-ro/dynamic-object-mapping-benchmark)
+(Meridian): a camera goes the same route twice; between or during the two laps objects are moved, swapped, removed or added.
+The score asks whether the map keeps each object's `obj_id` when it moves, notices removed and added objects, and keeps the
+unchanged ones in place. Two scenario sets use it:
+
+- **Office** (Isaac Sim, room scale): the published `static`, `dynamic1`, `dynamic2` sequences.
+- **Desk** (the real SO-101 wrist D435): the same three sequences recorded on our desk, with hand-written ground truth.
+
+Both write `map_timeline.csv` (`frame,obj_id,x,y,z`) into the memory folder, and the benchmark's own scorer
+(`dynamic-object-mapping score`, Python, installed outside this repository) judges it.
+
+## Output: `map_timeline.csv`
+
+`ondevice` writes `<out>/map_timeline.csv` on every run (`pipeline/src/timeline.rs`). After each processed frame it takes the
+current map — objects seen at least 5 times (`SHOW_OBS`, the viewer's rule), not `gone` or `carried`, not a wall, floor or
+ceiling piece (`--structural`) — and writes it whole when it changed (an object added or dropped, or one moved by 5 mm or
+more). The scorer holds each snapshot until the next one. Positions are the object centres in the map frame, metres.
+
+- **Frame numbers.** Frame-table and TUM inputs (`--tum`): the index of the frame's time in the input list. Stream inputs
+  (`--stream`): the count of frames received; replay with `--no-drop` so that every recorded frame arrives.
+- **Stream inputs** also write `frames.csv` (`frame,stamp_ns,t`: index, time from the first frame, stream time in seconds),
+  `poses.txt` (TUM, camera optical frame in the map frame) and `intrinsics.json`, for the desk ground-truth converter.
+
+## Office
+
+### Input
+
+`ondevice --tum <sequence folder>` reads the benchmark layout directly when the folder holds `frames.csv` and `poses.txt`
+(`pipeline/src/tum.rs`): `frames.csv` (`frame,stamp_ns,rgb,depth,…`), `poses.txt` (TUM `t x y z qx qy qz qw`, camera optical
+frame → world), `intrinsics.json` (`fx fy cx cy`), depth PNG in millimetres. The world is already Z up, so the map uses it as
+it is: `map_timeline.csv` is in the benchmark's world frame. Only these allowed inputs are read; `instance/`, `objects.csv`,
+`object_poses.csv`, `changes.csv` are ground truth.
+
+The released archives (`dataset-office-seed1-v1`) hold `raw/color`, `raw/segmask`, `gt_pose.txt` and `gt/`. The scorer reads
+the toolkit layout, so each sequence is rearranged once: `color → rgb`, `segmask → instance`, `gt_pose.txt → poses.txt`,
+`gt/* → .`, and the `frames.csv` header becomes `frame,stamp_ns,rgb,depth,instance`.
+
+```
+target/release/ondevice --tum data/bench/meridian/data/dynamic1 --every 2 --no-drop --out data/bench/meridian/mem/dynamic1
+mkdir -p preds/dynamic1 && cp data/bench/meridian/mem/dynamic1/map_timeline.csv preds/dynamic1/
+dynamic-object-mapping check-submission data/bench/meridian/data preds
+dynamic-object-mapping score data/bench/meridian/data preds [-v]
+```
+
+## Desk
+
+The same three sequences on the real desk, at desk scale.
+
+| sequence | what happens |
+|---|---|
+| `static` | two sweeps, nothing changes (false alarms) |
+| `dynamic1` | between the sweeps, while the arm rests and the camera sees no objects, a person moves, swaps, removes and adds objects |
+| `dynamic2` | the same kind of changes, but each move and swap is done by hand in front of the camera during the second sweep; removals and additions still between the sweeps |
+
+### Recording
+
+1. Start the servers (`pam-arm servo <port>`, `pam-arm camera`) with a current `arm/calib/so101.json`.
+2. Make the sweep once and keep it for every lap of every sequence:
+   `target/release/pam-arm sweep-keys > data/bench/desk/sweep_keys.json`.
+   It is a 7757 keys request (`arm/src/sweepkeys.rs`): from the real rest pose, a zigzag over a 3 × 5 grid of desk points
+   (x 0.22–0.46 m, y −0.30–0.30 m) looked at from 0.28–0.44 m up, planned with the sim sweep planner (`around::safe_path`:
+   arm, base and desk clearance), back along the same path to rest, `torque_off_end: true`. Joint speed is the sim sweep's
+   step every 0.1 s × `--slow` (default 3). A scene file as the first argument adds its objects as obstacles. Try it on the
+   twin first (`pam-arm twin <scene>`, then send the same request to port 17757).
+3. Record the stream of each sequence to a file:
+   `target/release/pam-arm --live --arm 127.0.0.1:7755 --depth cam --out data/bench/desk/<seq>.mmf`.
+   Start it before lap 1, send the sweep request (lap 1), make the between-lap changes while the arm rests, send it again
+   (lap 2), then stop the recording.
+4. Objects: 8–12 rigid objects of at least 3 cm, apart from each other. Each moved object goes more than 0.2 m; swapped
+   objects are more than 0.2 m apart.
+
+### Ground truth file (`gt.txt`)
+
+Arm frame, millimetres, degrees, stream (Unix) seconds; `#` starts a comment.
+
+```
+desk_z <mm>                                       # desk plane height in the arm frame (as measured for this session)
+lap1_end <t>                                      # the arm is back at rest after lap 1
+object <id> <class> <sx> <sy> <sz> <x> <y> <yaw>  # one per object present at the start: box size, box centre on the desk, yaw
+move <id> <x> <y> <yaw> <t_start> <t_end>         # new place; dynamic1: t_start = t_end (between the laps)
+swap <idA> <idB> <t_start> <t_end>                # A takes B's place and B takes A's
+remove <id> <t>
+add <id> <class> <sx> <sy> <sz> <x> <y> <yaw> <t>
+```
+
+`class` is a free word (it is used only by `score --class-check`). In `dynamic2` a hand move is taken as a straight slide
+from `t_start` to `t_end`.
+
+### Converter and scoring
+
+```
+target/release/ondevice --stream data/bench/desk/<seq>.mmf --stream-rate 0 --every 1 --no-drop --out data/memory/bench_<seq>
+target/release/deskbench data/bench/desk/<seq>/gt.txt data/memory/bench_<seq> data/bench/desk/gt/<seq>
+mkdir -p preds/<seq> && cp data/memory/bench_<seq>/map_timeline.csv preds/<seq>/
+dynamic-object-mapping score data/bench/desk/gt preds --d-match 0.20 --d-near 0.05 --dyn-d-match 0.05
+```
+
+`deskbench` (`pipeline/src/bin/deskbench.rs`) writes the toolkit's ground-truth folder: `metadata.json` (lap 1 ends at the
+last frame before `lap1_end`), `objects.csv` (with sizes), `object_poses.csv` (start state; one row per frame during a
+hand move), `changes.csv`, `frames.csv`, `poses.txt`, `intrinsics.json`, and `instance/<frame>.png`: each present box
+drawn from that frame's camera (nearest box per pixel). The scorer counts an object as well seen from these masks
+(400 px in 10 frames).
+
+Desk radii: `--d-match 0.20` (never further; also the "moved" distance and the swap tolerance), `--d-near 0.05`
+(on-object radius and the lap-to-lap pairing radius), `--dyn-d-match 0.05`. The footprint margin is a constant of the
+toolkit: in a local copy set `segmentation.py` `SEG_MARGIN_M = 0.01` (Office: 0.10).
