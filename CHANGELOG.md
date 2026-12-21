@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm movebench <plan.txt> [--map off|on]`: the arm moves desk objects itself between two sweeps, with the map off or on meanwhile, and the map is scored: found, same id at the new place, old place cleared, untouched objects lost, extra objects, and times (docs/dynamic_bench.md).
 - `draft` and the goal take `place_tilt_deg` (90 stands a lying long object upright) and `place_z_mm` (a hole floor); an object ending at the asked tilt is no longer judged toppled ([docs/agent-cli.md](docs/agent-cli.md)).
 - The live log and the viewer say `desk not in view` while the wrist camera has no depth of the desk (the rest pose), when the map cannot change.
 - The viewer's text search finds RADIO-named objects by picture with SigLIP2-giant name and phrase vectors made ahead of time (English and Korean), without a text tower ([docs/identity.md](docs/identity.md#names-from-the-same-radio-pass)).
@@ -343,6 +344,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- With `--serve`, the point, mesh and photo files of an object seen fewer than 5 times were deleted after 5 s and not written again until its points grew: small objects then had no shape in the viewer and were lost when the map was restarted. Files of every object in memory now stay. A restarted map also no longer gives a new object an id that is already in `events.jsonl`.
 - On Linux, opening the D435 without the RealSense udev rules ("failed to set power state", permission denied) says to install them and replug the camera.
 - The viewer port check looks only at the address the viewer binds (default 127.0.0.1): `tailscale serve` on the tailnet address:8092 no longer stops `pam-arm live`.
 - `grasps` and `draft` find pinches across the narrow side of a long flat object (a 170 × 28 × 7 mm bag had none): the moving jaw closes on it with its lower part.

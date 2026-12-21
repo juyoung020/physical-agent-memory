@@ -3925,7 +3925,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
     let traj = view.traj_update(traj);
     let wall = if view.live { wall_ms() } else { 0.0 };
     let (sg_nodes, sg_events) = sg.extra();
-    view.send(ViewJob { gi, res: grid.res, objs, ol, traj, stamp, pose, cam: cam.clone(), scene: scene.clone(), wall, rels: sg.edges(), sg_nodes, sg_events });
+    view.send(ViewJob { gi, res: grid.res, objs, ol, traj, stamp, pose, cam: cam.clone(), scene: scene.clone(), wall, rels: sg.edges(), sg_nodes, sg_events, kept: mem.objs.iter().map(|o| o.id).collect() });
 }
 
 /// 지나온 길 바뀐 몫: 덧붙인 점, 또는 다시 쌓기로 새로 만든 길 전체
@@ -3950,6 +3950,8 @@ struct ViewJob {
     rels: Vec<serde_json::Value>,
     sg_nodes: serde_json::Value,
     sg_events: serde_json::Value,
+    /// 기억에 있는 물체 전부의 id(아직 화면에 안 낸 것도): 이 물체들의 파일은 지우지 않는다
+    kept: HashSet<u32>,
 }
 
 /// 빈 카메라 자리 상자
@@ -3971,7 +3973,7 @@ struct ViewSt {
 /// 내보낸 판에서 빠진 물체의 파일을 지우기까지 기다리는 시간(초): 앞 판을 그리는 페이지가 받을 틈
 const PHOTO_GRACE_S: f64 = 5.0;
 
-/// 방금 내보낸 판(ids)에 없는 물체 파일(objects/O<id>_*)을 PHOTO_GRACE_S 넘게 계속 없을 때 지움(1 초에 한 번 살핌).
+/// 방금 내보낸 판에도 기억에도 없는(ids 밖) 물체 파일(objects/O<id>_*)을 PHOTO_GRACE_S 넘게 계속 없을 때 지움(1 초에 한 번 살핌).
 /// 내보낸 판에 있는 물체의 파일은 지우지 않는다(지우기가 내보내기 뒤에, 같은 줄에서)
 fn prune_published(st: &mut ViewSt, ids: &HashSet<u32>) {
     if st.prune_t.is_some_and(|t| t.elapsed().as_secs_f64() < 1.0) {
@@ -4049,7 +4051,9 @@ fn view_job(st: &mut ViewSt, j: ViewJob) {
                 }
             }
         }
-        let ids: HashSet<u32> = head["objects"].as_array().map_or_else(HashSet::new, |v| v.iter().filter_map(|o| o["id"].as_u64()).map(|x| x as u32).collect());
+        // 화면에 내기 전(SHOW_OBS)의 물체도 지킨다: 점 · 사진은 바뀔 때만 다시 쓰므로 한 번 지우면 화면에 낸 뒤에도 없고, 다시 켤 때 물체를 잃는다
+        let mut ids = j.kept;
+        ids.extend(head["objects"].as_array().into_iter().flatten().filter_map(|o| o["id"].as_u64()).map(|x| x as u32));
         sgview::live::publish(sgview::live::View::live(st.n, head, st.log.clone(), len));
         prune_published(st, &ids);
     } else {
@@ -4430,6 +4434,32 @@ mod surface_tests {
         assert_eq!(super::below_floor(Some(-0.015), false), Some(-0.02));
         assert_eq!(super::below_floor(Some(-0.91), true), Some(-0.10));
         assert_eq!(super::below_floor(None, true), None);
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+
+    /// 5 초 넘게 화면에 없어도 기억에 있는 물체(ids)의 파일은 남고, 기억에서 빠진 물체의 파일만 지워진다
+    #[test]
+    fn files_of_remembered_objects_stay() {
+        let dir = std::env::temp_dir().join(format!("pam_prune_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("objects")).unwrap();
+        for f in ["O1_points.ply", "O2_points.ply"] {
+            std::fs::write(dir.join("objects").join(f), b"x").unwrap();
+        }
+        let mut st = ViewSt { dir: dir.clone(), tr: rooms::Tracker::default(), log: sgview::live::TrajLog::new(), n: 0, dead: HashMap::new(), prune_t: None, span: SPAN0 };
+        let ids: HashSet<u32> = [1].into();
+        prune_published(&mut st, &ids);
+        let old = Instant::now().checked_sub(std::time::Duration::from_secs(PHOTO_GRACE_S as u64 + 1)).unwrap();
+        st.dead.values_mut().for_each(|t| *t = old);
+        st.prune_t = Some(old);
+        prune_published(&mut st, &ids);
+        let left = |f: &str| dir.join("objects").join(f).exists();
+        let r = (left("O1_points.ply"), left("O2_points.ply"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(r, (true, false));
     }
 }
 

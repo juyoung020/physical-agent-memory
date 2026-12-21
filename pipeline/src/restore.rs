@@ -11,6 +11,12 @@ pub struct Restored {
     pub events: Vec<u8>,
 }
 
+/// 사건 기록에 나온 가장 큰 물체 번호 + 1
+fn next_id(events: &[u8]) -> u32 {
+    let ids = events.split(|&c| c == b'\n').filter_map(|l| serde_json::from_slice::<serde_json::Value>(l).ok()?["id"].as_u64());
+    ids.max().map_or(0, |i| i as u32 + 1)
+}
+
 fn view(dir: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(dir.join("view.json")).ok()?).ok()
 }
@@ -66,6 +72,8 @@ pub fn objects(dir: &Path, mem: &mut maps::Memory) -> Restored {
         r.objects += 1;
     }
     mem.restored_done();
+    // 지난 기록에 나온 번호는 지워진 물체의 것도 다시 쓰지 않는다(사건 기록 · 이름이 다른 물체로 이어지지 않게)
+    mem.next = mem.next.max(next_id(&r.events));
     r
 }
 
@@ -98,4 +106,13 @@ pub fn chunks(dir: &Path, cm: &mut chunks::ChunkMap) -> usize {
     }
     out::remove_dir_all(&dir.join(d));
     n
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ids_in_the_record_are_not_given_again() {
+        assert_eq!(super::next_id(b""), 0);
+        assert_eq!(super::next_id(b"{\"ev\":\"new\",\"id\":4,\"t\":1}\n{\"ev\":\"forget\",\"id\":4,\"t\":2}\n{\"ev\":\"new\",\"id\":2,\"t\":3}\n"), 5);
+    }
 }
