@@ -9,6 +9,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Dynamic desk scene graph: objects, the desk and the gripper as nodes, `on` · `in` · `next_to` · `held_by` relations kept current, and every change (object added, moved by the gripper or a hand, removed, relation gained or lost) logged with its time ([docs/scene_graph.md](docs/scene_graph.md)).
 - Viewer `Scene graph` card: what stands on what, next-to pairs and the newest changes; relation lines and the moved object's old place in the map.
 - `sgcheck`: the change story and final graph of a memory folder, checked against a scene or one pick-and-place.
+- `--embed radio` (the default with the RADIO → SAM 3 segmenter): object names and search vectors come from the same RADIO pass as the masks and identity, through the SigLIP2-giant pooling head on each mask's `siglip2-g` patch features; the separate SigLIP2 photo encoder does not run ([docs/identity.md](docs/identity.md#names-from-the-same-radio-pass)).
 - Object identity from C-RADIOv4-SO400M patch features (own CUDA port with the SigLIP2-g, DINOv3-7B and SAM3 adaptor heads from one forward pass): mask tracks carried from keyframe to keyframe, a per-object appearance gallery, and the same colour per object id in the overlay frames and the viewer ([docs/identity.md](docs/identity.md)).
 - `gpu::vit::Vit::open_at`: RADIO at another input size with the official SAM3 resize (1152 × 1152 gives the raw `sam3` trunk features SAM3 takes).
 - `PAM_OVERLAY_DIR`: per keyframe a side-by-side picture (masks by frame index | by memory object id) and an `ids.jsonl` line.
@@ -166,6 +167,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Changed
 - **호환 변경:** `view.json` object relations are `on` · `in` · `next_to` · `held_by` (`next_to` replaces `near`); `graph` also carries `places` and `events`.
+- **호환 변경:** with the RADIO → SAM 3 segmenter, object names and `objects/O<id>_emb.bin` are in the SigLIP2-giant space (1536 floats instead of 768); the name table is `models/siglip2-g/indoor.voc`.
 - The RADIO → SAM 3 point grid keeps masks with stability ≥ 0.9 (was 0.95): the real-desk maps find 23 real objects instead of 10 (FastSAM 16), with more objects left in two pieces.
 - **호환 변경:** `ondevice` on the PC segments with C-RADIOv4 → SAM 3 by default: RADIO's `sam3` adaptor in place of SAM 3's vision trunk, SAM 3's point task on a 32 × 32 point grid, no text prompt ([docs/sam3.md](docs/sam3.md)); `--seg models/fastsam/FastSAM-x.safetensors` selects FastSAM-x.
 - `pam-arm scan` builds the ground-truth-depth map and the model-depth map one after the other, so two maps never hold the GPU at once.
