@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm move <object> --to <x mm> <y mm> [--go]`: one command moves an object of the live map to another place, from planning to the check on the map, and `pam-arm rest` brings the arm home ([docs/real-arm.md](docs/real-arm.md#move-an-object)).
 - `pam-arm movebench <plan.txt> [--map off|on]`: the arm moves desk objects itself between two sweeps, with the map off or on meanwhile, and the map is scored: found, same id at the new place, old place cleared, untouched objects lost, extra objects, and times (docs/dynamic_bench.md).
 - The `dev-fast` profile for the edit loop: a one-line change rebuilds in about 10 s instead of 2 minutes, and `cargo test --profile dev-fast` reuses the build ([docs/setup.md](docs/setup.md#fast-edit-loop)).
 - `draft` and the goal take `place_tilt_deg` (90 stands a lying long object upright) and `place_z_mm` (a hole floor); an object ending at the asked tilt is no longer judged toppled ([docs/agent-cli.md](docs/agent-cli.md)).

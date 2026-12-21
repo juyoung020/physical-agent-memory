@@ -138,7 +138,7 @@ fn rise_line(robot: &Robot, start: &[f64; 6]) -> Vec<[f64; 6]> {
 }
 
 /// 기억 물체 하나(세계 m)
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Obj {
     pub id: u64,
     pub name: String,

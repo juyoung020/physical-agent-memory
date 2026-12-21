@@ -6,6 +6,8 @@ Three commands connect the real SO-101 and its wrist D435 to PAM, and one stands
 |---|---|
 | `pam-arm servo <port>` | servo server: joint states on 7755, motions on 7757 |
 | `pam-arm camera` | wrist camera server: colour and aligned depth on 7756 |
+| `pam-arm move <object> --to <x> <y> --go` | moves one object of the live map to another place: plan, physics check, grasp, carry, set down, rest, and a look at the map ([below](#move-an-object)) |
+| `pam-arm rest` | takes the arm to the rest pose at a slow speed and turns the torque off |
 | `pam-arm pick-real <x> <y> ...` | plans a pick in the sim and plays the 50 Hz command stream the physics verified on the real arm through 7757 |
 | `pam-arm twin <scene.txt>` | twin arm: the same three servers backed by the physics and the sim renderer, on 17755 · 17756 · 17757 |
 
@@ -83,6 +85,25 @@ The supported setup is the D435 on USB 2 at 640 × 480, 15 fps (USB 3 works the 
 cmake -S src -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_EXAMPLES=OFF -DBUILD_GRAPHICAL_EXAMPLES=OFF -DBUILD_TOOLS=OFF -DBUILD_GLSL_EXTENSIONS=OFF -DCHECK_FOR_UPDATES=OFF -DBUILD_WITH_DDS=OFF
 cmake --build build --config Release --target realsense2
 ```
+
+# Move an object
+
+```bash
+target/release/pam-arm move O23 --to 364 160          # plan only
+target/release/pam-arm move tape --to 364 160 --go    # move the real arm
+```
+
+The object is an id (`O23`), a name if only one object has it (one thing the map holds twice, centres within 3 cm, counts as one), or a place `<x mm> <y mm>`. It is read from the live map (`--mem`, default `data/memory/desk`). `--shape ring|box|cyl` overrides the shape guessed from the name (tape, cup, mug, bowl, ring: ring; the rest: box).
+
+1. The object and its neighbours become a sim scene. A neighbour box that overlaps the object (paper under it) is left out and listed in `ignored_neighbours`: the plan does not check against it.
+2. `drive grasps` gives the grasp candidates; each gets waypoints to the new place with the gripper direction kept, or turned by ±30°.
+3. The 12 shortest plans run in physics. The first one that also works in at least 3 of 4 runs with the object 7 mm off is taken (`shaken_ok`), and the way back to rest is checked with the object at its new place.
+4. With `--go` the arm moves at 170 ticks/s at most. After closing, the gripper load or opening must show a held object; empty jaws open, retreat and rest. A servo stop or a pan load over 220 ends the move with the torque on.
+5. The answer's `map` says whether the live map shows the object at the new place (`seen_at_goal`, `off_goal_mm`) and what stayed at the old one.
+
+The answer is one JSON line. On failure: `ok: false`, `stage` (`find`, `plan`, `approach`, `grasp`, `carry`, `home`), `why`, and `next`, what to do then. Scenes and programs are kept in `data/real/move_<time>/`.
+
+Real run (2026-12-22, one run): a white tape roll from (240, 63) to (364, 160) mm, 15 s planning, 76 s in all; the map showed it at (373, 163) with nothing left at the old place.
 
 # Real pick
 

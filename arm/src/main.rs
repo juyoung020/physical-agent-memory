@@ -32,6 +32,7 @@ mod locate;
 mod models;
 mod motion;
 mod movebench;
+mod moveto;
 mod moved;
 mod objbench;
 mod phys;
@@ -282,6 +283,14 @@ fn main() {
     // pam-arm pick-real <x mm> <y mm> [모양 인자] [--arm host:port] [--go]: 시뮬이 검증한 집기 흐름을 실물로(real.rs)
     if v.first().map(String::as_str) == Some("pick-real") {
         real::run(&v, kin::robot_xml()).unwrap_or_else(|e| fail(&e));
+        return;
+    }
+    // pam-arm move <물체> --to <x mm> <y mm> [--go] · pam-arm rest: 지도의 물체를 다른 자리로(moveto.rs)
+    if v.first().map(String::as_str) == Some("move") {
+        std::process::exit(moveto::run(&v, kin::robot_xml()));
+    }
+    if v.first().map(String::as_str) == Some("rest") {
+        moveto::rest(&v).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm twin <장면> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>]: 쌍둥이 팔 서버(twin.rs)
