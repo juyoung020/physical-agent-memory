@@ -1,4 +1,4 @@
-# 이름마다 흔한 크기(m): <이름> <가장 긴 변 lo> <가장 긴 변 hi> [h<높이/가로 상한]
+# 이름마다 흔한 크기(m): <이름> <가장 긴 변 lo> <가장 긴 변 hi> [h<높이/가로 상한] [h>높이/가로 하한]
 # 물체 이름을 고를 때 잰 크기에 맞지 않는 이름을 사진 코사인에서 덜어 낸다(pipeline/src/embed.rs SIZE_W). 이름은 indoor.txt 와 같게
 monitor 0.3 1
 laptop computer 0.25 0.45
@@ -57,7 +57,7 @@ pen 0.1 0.18
 pencil 0.1 0.2
 marker 0.1 0.16
 scissors 0.1 0.25
-tape 0.04 0.16
+tape 0.04 0.16 h>0.25
 stapler 0.1 0.25
 calculator 0.08 0.2
 remote control 0.1 0.25

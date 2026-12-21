@@ -124,6 +124,8 @@ pub struct Size {
     pub hi: f32,
     /// 높이 / 가로(긴 변) 상한: 그릇 · 접시처럼 낮고 넓은 것
     pub flat: Option<f32>,
+    /// 높이 / 가로(긴 변) 하한: 테이프 롤처럼 납작한 판일 수 없는 것
+    pub tall: Option<f32>,
 }
 
 /// 크기가 맞지 않는 이름의 코사인 감점: SIZE_W × ln(벗어난 배율). 물체 사진은 크기를 모른다(머그를 위에서 보면 양동이 · 그릇,
@@ -138,11 +140,16 @@ impl Size {
     /// 잰 상자 크기(m, x · y · z)에 대한 감점(ln 배율, 맞으면 0)
     pub fn penalty(&self, ext: &[f64; 3]) -> f32 {
         let mut d = 0.0;
-        if let Some(f) = self.flat {
-            let r = ext[2] as f32 / (ext[0].max(ext[1]) as f32).max(1e-3);
-            if r > f {
-                d += (r / f).ln();
-            }
+        let r = ext[2] as f32 / (ext[0].max(ext[1]) as f32).max(1e-3);
+        if let Some(f) = self.flat
+            && r > f
+        {
+            d += (r / f).ln();
+        }
+        if let Some(t) = self.tall
+            && r < t
+        {
+            d += (t / r.max(1e-3)).ln();
         }
         let mut e = ext.map(|x| x as f32);
         e.sort_by(f32::total_cmp);
@@ -158,13 +165,20 @@ impl Size {
     }
 }
 
-/// sizes.txt: `<이름> <긴 변 lo> <긴 변 hi> [h<높이/가로 상한]`(m), # 뒤는 주석. 이름표 차례로(없으면 None)
+/// sizes.txt: `<이름> <긴 변 lo> <긴 변 hi> [h<높이/가로 상한] [h>높이/가로 하한]`(m), # 뒤는 주석. 이름표 차례로(없으면 None)
 pub fn parse_sizes(text: &str, names: &[String]) -> Vec<Option<Size>> {
     let mut m = std::collections::HashMap::new();
     for l in text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).filter(|l| !l.is_empty()) {
         let mut w: Vec<&str> = l.split_whitespace().collect();
-        let flat = w.last().and_then(|x| x.strip_prefix("h<")).and_then(|x| x.parse::<f32>().ok());
-        if flat.is_some() {
+        let (mut flat, mut tall) = (None, None);
+        while let Some(x) = w.last().copied() {
+            if let Some(v) = x.strip_prefix("h<").and_then(|x| x.parse::<f32>().ok()) {
+                flat = Some(v);
+            } else if let Some(v) = x.strip_prefix("h>").and_then(|x| x.parse::<f32>().ok()) {
+                tall = Some(v);
+            } else {
+                break;
+            }
             w.pop();
         }
         let mut v = vec![];
@@ -173,7 +187,7 @@ pub fn parse_sizes(text: &str, names: &[String]) -> Vec<Option<Size>> {
             w.pop();
         }
         if v.len() >= 2 {
-            m.insert(w.join(" "), Size { lo: v[0], hi: v[1], flat });
+            m.insert(w.join(" "), Size { lo: v[0], hi: v[1], flat, tall });
         }
     }
     names.iter().map(|n| m.get(n).copied()).collect()
@@ -1430,7 +1444,7 @@ mod tests {
     fn size_pushes_out_names_that_do_not_fit() {
         let names: Vec<String> = ["bucket", "cup", "bowl", "envelope", "box"].iter().map(|s| s.to_string()).collect();
         let sizes = parse_sizes("# 주석\nbucket 0.2 0.5\ncup 0.05 0.18\nbowl 0.08 0.35 h<0.6\nenvelope 0.1 0.35\nbox 0.04 1\n", &names);
-        assert_eq!(sizes[3], Some(Size { lo: 0.1, hi: 0.35, flat: None }));
+        assert_eq!(sizes[3], Some(Size { lo: 0.1, hi: 0.35, flat: None, tall: None }));
         assert_eq!(sizes[2].unwrap().flat, Some(0.6));
         // 머그(12 × 11 × 9 cm): 사진은 양동이 · 그릇 쪽이어도 크기로 컵
         let mug = [0.12, 0.11, 0.09];
@@ -1442,6 +1456,19 @@ mod tests {
         assert_eq!(pick_name(&names, &cos, &sizes, Some(&[0.03, 0.02, 0.04])).unwrap().0, "box");
         // 맞는 크기면 감점 없음
         assert_eq!(sizes[1].unwrap().penalty(&[0.1, 0.08, 0.1]), 0.0);
+    }
+
+    #[test]
+    fn flat_piece_is_not_a_tape_roll() {
+        // 실물 sweep_182c5b1 O11: 구겨진 흰 종이(58 × 65 × 10 mm)의 마스크 벡터가 옆 테이프 롤을 보고 tape 0.102 · paper 0.044.
+        // 테이프 롤은 높이 / 가로 ≥ 0.25(h>0.25): 납작한 판은 paper, 롤(78 × 79 × 48)과 납작한 시뮬 테이프(33 × 33 × 8)는 tape
+        let names: Vec<String> = ["tape", "paper"].iter().map(|s| s.to_string()).collect();
+        let sizes = parse_sizes("tape 0.04 0.16 h>0.25\npaper 0.03 0.5\n", &names);
+        assert_eq!(sizes[0].unwrap().tall, Some(0.25));
+        let cos = [0.102, 0.044];
+        assert_eq!(pick_name(&names, &cos, &sizes, Some(&[0.058, 0.065, 0.010])).unwrap().0, "paper");
+        assert_eq!(pick_name(&names, &cos, &sizes, Some(&[0.078, 0.079, 0.048])).unwrap().0, "tape");
+        assert_eq!(pick_name(&names, &cos, &sizes, Some(&[0.033, 0.033, 0.008])).unwrap().0, "tape");
     }
 
     /// 이어받은 기억: 이름표를 읽기 전에 들어온 벡터(restore)도 표를 읽으면 이름이 생기고, 새 벡터 없이(쉬는 자세 · 책상 안 보임) 몇 번을
