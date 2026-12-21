@@ -1,6 +1,6 @@
 //! 책상 동적 씬그래프 판정(`sgcheck <기억 폴더> [--scene <장면.txt>] [--moved x0,y0:x1,y1] [--from s] [--expect <기대 파일>]`): 기억 폴더의 사건 기록(events.jsonl)과
 //! 끝 그래프(view.json graph)를 읽어
-//! - 사건 줄거리(자리 흔들림 pos 는 뺌, 시각은 첫 사건부터 초)와 관계 바뀜 수(분당, 1 분 넘게 있던 물체마다 분당: 가운데 값 · 1 넘는 물체 수 · 가장 많은 셋),
+//! - 사건 줄거리(자리 흔들림 pos 는 뺌, 시각은 첫 사건부터 초)와 관계 바뀜 수(분당, 1 분 넘게 있던 물체마다 분당: 가운데 값 · 1 넘는 물체 수 · 가장 많은 셋)와 깜빡임(같은 관계가 10 초 안에 생겼다 없어지거나 그 반대: 수, 물체마다 분당 가장 큰 값),
 //! - --scene: 끝 장면의 진짜 물체마다 5 cm 안 살아 있는 기억 물체와 그 받침 관계(on S0 이어야 함), 진짜 물체에 안 붙은 살아 있는 기억 물체(덤),
 //! - --moved: 옛 자리(x0, y0 mm)에 있던 물체 id 가 쥠(held) → 옮김(moved) → 새 자리(x1, y1 mm)에 같은 id 로 살아 있나, 옛 자리 비움, 끝 관계
 //!   를 JSON 한 줄로 낸다. --from: 이 시각(초, 첫 사건 기준) 뒤 사건만 옮김 판정에 씀.
@@ -13,6 +13,8 @@ use std::collections::HashMap;
 
 /// 같은 자리로 보는 가로 거리(m)
 const NEAR: f64 = 0.05;
+/// 깜빡임으로 세는 되돌림 간격(초)
+const FLICKER_S: f64 = 10.0;
 /// --expect 의 같은 자리(m): pam-arm moved 판정표와 같음(머그처럼 10 cm 가까운 물체가 집게 옆으로 일부만 보여 가운데가 비켜도)
 const EXPECT_NEAR: f64 = 0.08;
 
@@ -92,13 +94,30 @@ fn main() {
             l.2 += 1;
         }
     }
+    // 깜빡임: 같은 관계(주어, 관계, 상대)가 FLICKER_S 안에 생겼다 없어지거나 없어졌다 다시 생김(새 물체가 들어와 생기는 관계 · 받침이 바뀌는 것은 아님)
+    let mut last: HashMap<(u64, String, String), (f64, String)> = HashMap::new();
+    let mut flick: HashMap<u64, usize> = HashMap::new();
+    for e in evs.iter().filter(|e| e["ev"] == "rel") {
+        let (Some(id), Some(t)) = (e["id"].as_u64(), e["t"].as_f64()) else { continue };
+        let key = (id, e["rel"].as_str().unwrap_or("").to_string(), e["to"].as_str().unwrap_or("").to_string());
+        let op = e["op"].as_str().unwrap_or("").to_string();
+        if let Some((t0, op0)) = last.get(&key)
+            && *op0 != op
+            && t - t0 <= FLICKER_S
+        {
+            *flick.entry(id).or_insert(0) += 1;
+        }
+        last.insert(key, (t, op));
+    }
+    let n_flick: usize = flick.values().sum();
     let mut per: Vec<(u64, f64)> = life.iter().filter(|(_, l)| l.1 - l.0 >= 60.0).map(|(id, l)| (*id, l.2 as f64 / ((l.1 - l.0) / 60.0))).collect();
     per.sort_by(|a, b| a.1.total_cmp(&b.1));
     let med = per.get(per.len() / 2).map(|x| (x.1 * 100.0).round() / 100.0);
     let worst: Vec<Value> = per.iter().rev().take(3).map(|x| json!([x.0, (x.1 * 100.0).round() / 100.0])).collect();
     let minutes = ((t_end - t0) / 60.0).max(1e-6);
     let mut out = json!({"mem": mem, "seconds": t_end - t0, "events": evs.len(), "rel_changes": n_rel, "rel_changes_per_min": (n_rel as f64 / minutes * 10.0).round() / 10.0,
-        "live_objects": objs.values().filter(|o| live(o)).count(), "rel_changes_per_object_min": {"objects": per.len(), "median": med, "over_1": per.iter().filter(|x| x.1 > 1.0).count(), "worst": worst}, "edges": edges.iter().map(|e| format!("{} {} {}", e.0, e.2, e.1)).collect::<Vec<_>>()});
+        "live_objects": objs.values().filter(|o| live(o)).count(), "rel_changes_per_object_min": {"objects": per.len(), "median": med, "over_1": per.iter().filter(|x| x.1 > 1.0).count(), "worst": worst},
+        "rel_flicker": {"within_s": FLICKER_S, "count": n_flick, "per_object_min": per.iter().map(|x| (flick.get(&x.0).copied().unwrap_or(0) as f64 / (life[&x.0].1 - life[&x.0].0).max(1.0) * 60.0 * 100.0).round() / 100.0).fold(0.0, f64::max)}, "edges": edges.iter().map(|e| format!("{} {} {}", e.0, e.2, e.1)).collect::<Vec<_>>()});
     // 진짜 장면과 견줌
     if let Some(sc) = opt("--scene") {
         let truth = scene_objs(&sc);

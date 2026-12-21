@@ -75,6 +75,28 @@ Same id from the first look to the new place, 2 mm from where the cap was set do
 
 ![Scene graph card and map while the twin arm moves the cap](results/scene_graph_twin_move.gif)
 
+**Scripted sim scenes (`sgcheck --expect arm/scenes/expect/<scene>.txt`, true depth unless noted).** Times are stream seconds.
+
+| scene | expectation | got | id |
+|---|---|---|---|
+| `moved_away` (hand carries the white mug off screen, frames 70–125) | old place empty after 7 s, no `moved` | `carried` at 7.9 s, nothing live at the old place, 0 `moved` | O2 |
+| `moved_away` | blue mug, tape, triceratops kept | blue mug O0, tape O1 kept; the triceratops is never mapped | |
+| `moved_away`, model depth | the same | `gone` at 13.4 s, 0 `moved`; blue mug and tape kept, triceratops not mapped | O6 |
+| `moved_carry` (hand moves the white mug 14 cm in view) | same id at the new place | `moved` (by unseen) at 12.5 s, 5 cm off the true place (only the part beside the parked jaws is mapped) | O2 |
+| `clutter` (18 objects, three identical blue mugs) | no `moved`, three mugs three ids | 0 `moved`, mugs O20, O24, O45 | |
+| `clutter` | triceratops `in` the bowl | `O27 in O7` | |
+| `clutter` | crayon box `in` the white mug | the two are one memory object (O69), so no `in` | |
+
+17 of the 18 clutter objects are mapped and 17 stand `on S0`.
+
+**Real wrist recordings (relation flicker).** `pam-arm --replay data/calib/rec_<t> --depth cam` into `ondevice --no-drop`; the recordings hold 25–30 frames over 1.5–2.5 min. Relation changes per object per minute (objects kept a minute or more) are 1.3–3.0 (median), almost all from objects appearing and from a large object growing over smaller ones (they become `in` it). Flicker, the same relation gained and lost (or lost and gained) within 10 s, is at most 0.52 a minute for any object:
+
+| recording | span (s) | objects | relation changes / object / min (median) | flicker events | flicker / object / min (max) |
+|---|---|---|---|---|---|
+| rec_1797676668 | 115 | 6 | 1.56 | 2 | 0.52 |
+| rec_1797681090 | 90 | 10 | 1.34 | 0 | 0 |
+| rec_1797694824 | 142 | 7 | 2.97 | 0 | 0 |
+
 When the carry stopped on a servo collision stop (a run before the smooth carry), the arm went back along its way with the cap and set it down where it was picked; the graph read `held` → `seen` 3 mm from the grasp spot, with no `moved`.
 
 **Hand-moved mug (sim, `moved_carry`, true depth, replay of the kept stream).** The white mug keeps its id across the move: `moved` (by `unseen`: the hand covered the mug and its old place went empty in the same frame) 11.2 s into the stream, from (516, 181) to (455, 29) mm. Beside the parked gripper the mug at the new place is mapped as two pieces (docs/identity.md); both stand `on S0`.
