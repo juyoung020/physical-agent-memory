@@ -94,6 +94,17 @@ The object's rough position (arm base frame) and shape go in: `cup` = upright ho
 
 All motion goes through `real::Arm`'s three calls (state, stream, photo): `real::Tcp` talks to the three servers at `--arm`, `pam-arm pick-check` plugs in a simulated arm. Each run writes `data/real/<time>/` (`scene.txt` of the last plan, `look_<k>.png` / `grasp_<k>.png` and their `_seen.png` overlays, `lifted.png`, `log.json` with every plan summary, stream, photo measurement and decision).
 
+## Where the bottle cap can be picked
+
+Plans for the upturned 34 × 13 mm cap from the rest pose, y = −10 mm (`cargo test -p pam-arm -- --ignored robust_grid --nocapture`, `GRID_X` · `GRID_Y` · `GRID_G` pick the grid; the start gripper tick, 1477 or 1766, changes nothing). Only straight-down grasps hold the cap; the gate needs 29 of 32 perturbed worlds (`act::ROBUST_PASS` 0.9):
+
+| x (mm) | 180 | 200 | 220 | 240 | 250 | 258 | 265 | 273 | 285 | 300 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| worlds passed (best straight-down candidate) | 32 | 29 | 29 | 28 | 28 | 29 | 29 | 28 | 27 | — |
+| plan | ok | ok | ok | not robust | not robust | ok | ok | not robust | not robust | no candidate |
+
+The failing worlds drop the cap on the lift (2–4 worlds) or close on nothing (1). From 200 to 285 mm the pass count sits at the threshold, so a spot can pass or fail by one world; 180 mm passes all 32. The lift of a straight-down grasp rises to the highest of 12 · 9 · 7 cm whose whole straight line solves (at 258 mm the 9 cm end is at the edge of reach, IK error 3.2 mm).
+
 ## Object finder
 
 `arm/src/locate.rs`, also `pam-arm locate <photo.png> <x mm> <y mm> [shape] --ticks <6 ticks> [--depth <u16 file>] [--out overlay.png]` for a saved photo. Model-based, region-based fitting (the idea of PWP3D / RBOT region trackers) instead of a colour-blob centroid:
