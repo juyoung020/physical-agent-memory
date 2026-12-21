@@ -690,6 +690,19 @@ fn make_seg(path: &str) -> Box<dyn seg::Segmenter + Send> {
     }
 }
 
+/// 장면 하나를 분할: 검출과, 분할기가 함께 낸 물체 정체 특징(RADIO → SAM 3 은 같은 RADIO 의 dino_v3_7b · siglip2-g 머리).
+/// TUM · 장면 표 입력이 쓴다(스트림 입력은 분할 단계 스레드가 같은 일을 함). 특징을 버리면 정체 쪽이 공유 특징만 기다려 생김새 기록이 비고
+/// 옮겨짐 잇기 · 병합이 생김새 없이 돈다
+fn seg_frame(seg: &mut dyn seg::Segmenter, rgb: &[u8], w: usize, h: usize, conf: f32) -> (Vec<seg::Det>, Option<ident::Feat>) {
+    let (mut inp, mut raw) = std::mem::take(seg.scratch());
+    seg::seg_pre(rgb, w, h, &mut inp);
+    seg.infer(&inp, &mut raw);
+    let dets = seg::seg_post(&raw, inp.geom, w, h, conf);
+    let look = raw.look.take();
+    *seg.scratch() = (inp, raw);
+    (dets, look)
+}
+
 struct Frame {
     t: f64,
     p: V3,
@@ -1390,9 +1403,10 @@ impl Driver {
             let Some((dw, dh, kin)) = seq.kinect_depth(t) else { continue };
             assert_eq!((dw as usize, dh as usize), (w, h));
             let c1 = Instant::now();
-            let dets = Some(self.seg.run(&rgb, w, h, a.conf));
+            let (dets, look) = seg_frame(self.seg.as_mut(), &rgb, w, h, a.conf);
+            let dets = Some(dets);
             let c2 = Instant::now();
-            body(Some(Frame { t, p, r, rgb, w, h, depth: Depth::M(kin), dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, grasp: None, own: vec![], look: None }));
+            body(Some(Frame { t, p, r, rgb, w, h, depth: Depth::M(kin), dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, grasp: None, own: vec![], look }));
         }
     }
 }
@@ -4518,6 +4532,33 @@ mod intruder_tests {
         assert!(hold_intruders(&mut last, 1.2, false, None).is_some());
         assert!(hold_intruders(&mut last, 1.5, false, None).is_none());
         assert!(hold_intruders(&mut last, 1.6, true, None).is_none());
+    }
+}
+
+#[cfg(test)]
+mod seg_frame_tests {
+    use crate::seg::{Det, SegIn, SegRaw, Segmenter};
+
+    /// 검출 하나와 정체 특징을 함께 내는 분할기(RADIO → SAM 3 처럼)
+    struct WithLook((SegIn, SegRaw));
+    impl Segmenter for WithLook {
+        fn infer(&mut self, _inp: &SegIn, raw: &mut SegRaw) {
+            raw.dets = Some(vec![Det { cls: 0, score: 0.9, box_: [0, 0, 2, 2], mask: vec![true; 4], id: 0 }]);
+            raw.look = Some(crate::ident::Feat::test(4, 4));
+        }
+        fn scratch(&mut self) -> &mut (SegIn, SegRaw) {
+            &mut self.0
+        }
+    }
+
+    /// TUM · 장면 표 입력의 분할이 분할기의 정체 특징을 장면에 넘김(버리면 생김새 기록이 빈다)
+    #[test]
+    fn seg_frame_keeps_the_segmenter_features() {
+        let mut s = WithLook(Default::default());
+        let (dets, look) = super::seg_frame(&mut s, &[0u8; 4 * 4 * 3], 4, 4, 0.3);
+        assert_eq!(dets.len(), 1);
+        assert!(look.is_some());
+        assert!(s.0.1.look.is_none(), "다시 쓰는 버퍼에 특징을 남기지 않음");
     }
 }
 

@@ -340,6 +340,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- `--tum` runs with the RADIO → SAM 3 segmenter keep each object's DINOv3 and SigLIP2 appearance records, so moved objects can be relinked and merges compare appearance as in stream runs.
 - Room runs without `--floor-z` find the floor at its height instead of 4 cm below it, so floor patches no longer enter the map as flat objects ([docs/dynamic_bench.md](docs/dynamic_bench.md#office)).
 - With sensor depth, an object that was moved or taken in front of a resting camera leaves its old place after 5 keyframes even when the hand was not seen, also when its new place overlaps the old one; flat objects (bolt, chopstick) leave too.
 - Black or shiny objects the depth camera gives no depth for (a black bolt) are placed on the desk height around them instead of being dropped.

@@ -128,6 +128,14 @@ pub struct Feat {
     ph: usize,
 }
 
+#[cfg(test)]
+impl Feat {
+    /// 시험용: 패치 1 개짜리 빈 특징
+    pub fn test(w: usize, h: usize) -> Feat {
+        Feat { feat: vec![1.0], top_i: vec![], top_s: vec![], key: true, ms: 0.0, ms_prop: 0.0, sigs: vec![], ms_sig: 0.0, w, h, pw: 1, ph: 1 }
+    }
+}
+
 /// 분할기가 돌린 RADIO(사진을 1152² 로 늘려 돌린 것, 번호 잇기 특징 = dino_v3_7b 머리)가 특징을 내고 있음: 그 장면은 이 특징을 쓰고,
 /// 정체 쪽 등뼈(사진 크기)는 싣지도 돌리지도 않는다(RADIO 한 번이 마스크 · 정체 · 이름을 함께)
 static SHARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
