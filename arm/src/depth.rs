@@ -83,6 +83,11 @@ impl Provider {
         }
     }
 
+    /// 이 공급자의 깊이를 실은 장면의 스트림 표시: 모델이 추정한 깊이면 MODEL_DEPTH(센서 · 시뮬 정답은 0)
+    pub fn stream_flag(&self) -> u32 {
+        if matches!(self, Provider::File(_) | Provider::Net(..)) { slam::stream::MODEL_DEPTH } else { 0 }
+    }
+
     /// 깊이 카메라 공급자인가(시뮬은 정답 깊이로 만든 D435 깊이를 넘긴다: d435_sim)
     pub fn is_camera(&self) -> bool {
         matches!(self, Provider::Camera(_))

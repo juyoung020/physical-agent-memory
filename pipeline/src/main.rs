@@ -1344,7 +1344,7 @@ impl Driver {
             common::info!("스트림 장면 {}: RTAB-Map 새 지도 {}", sf.seq, sf.map_id);
         }
         // 깊이는 u16 그대로 넘김(미터 값은 쓰는 곳에서 같은 식으로)
-        let depth = Depth::Raw { d: std::mem::take(&mut sf.depth), per_m: sf.depth_per_m };
+        let depth = Depth::Raw { d: std::mem::take(&mut sf.depth), per_m: sf.depth_per_m, model: sf.flags & slam::stream::MODEL_DEPTH != 0 };
         // --no-drop(재생 · 시험)은 늘 분할(결과가 GPU 부하에 따라 바뀌지 않게). 실시간은 스트림이 SEG_SKIP_LAG 초 넘게 밀렸을 때만: 직전 분할 키프레임에서 조금만 움직였으면 화면이 거의 같으니 분할을 건너뜀(물체 기억은 그 장면을 안 본 것으로).
         // 밀리지 않았으면(NPU 가 따라감) 늘 분할(안 밀려도 건너뛰면 물체 관측만 줄어 물체를 잃음)
         let want_seg = match &self.last_seg {
@@ -3135,7 +3135,7 @@ fn drop_px(mut depth: Depth, mask: Option<&[bool]>) -> Depth {
 fn depth_copy(depth: &Depth) -> Depth {
     match depth {
         Depth::M(v) => Depth::M(v.clone()),
-        Depth::Raw { d, per_m } => Depth::Raw { d: d.clone(), per_m: *per_m },
+        Depth::Raw { d, per_m, model } => Depth::Raw { d: d.clone(), per_m: *per_m, model: *model },
     }
 }
 
@@ -3207,7 +3207,7 @@ impl PtsWorker {
             if let Some(z) = &keep {
                 z.fill(&rgb, &depth); // 보관 장면 압축(루프 대신)
             }
-            if depth.raw().is_some() && s.a.scene_vox <= FINE_VOX {
+            if depth.sensor() && s.a.scene_vox <= FINE_VOX {
                 s.chunks.carve_at = chunks::CARVE_FINE;
             }
             let g = pts_grid(&s.a, s.k, &depth, &rgb, w, h, part);
@@ -3434,7 +3434,7 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
         }
         let cnt = valid.len();
         // 책상 위 물체인데 센서 깊이가 거의 빈 마스크(검은 볼트 · 광택: 적외선이 안 돌아옴): 둘레 책상 높이에 놓인 낮은 물체로 자리를 잡는다
-        let on_desk = if depth.raw().is_some() && [x1 > 1, y1 > 1, x2 + 1 < w, y2 + 1 < h] == [true; 4] {
+        let on_desk = if depth.sensor() && [x1 > 1, y1 > 1, x2 + 1 < w, y2 + 1 < h] == [true; 4] {
             let n = m.iter().filter(|b| **b).count();
             let own_px = |o: usize| !own.is_empty() && slam::stream::self_px(own, o);
             let clean = || !(0..bw * bh).any(|i| m[i] && (own_px((y1 + i / bw) * w + x1 + i % bw) || cover.as_ref().is_some_and(|c| c[(y1 + i / bw) * w + x1 + i % bw])));
@@ -3478,7 +3478,7 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
         // 센서 깊이에서만(깊이 모델은 책상 면이 고르지 않아 없는 낮은 물체가 생긴다):
         // 낮은 물체(볼트 · 젓가락)는 그 띠 안에 다 들어 버려진다: 둘레 책상의 실제 높이를 재서 그보다 솟은 점이면 둔다
         if pix.len() < 50
-            && depth.raw().is_some()
+            && depth.sensor()
             && let Some(top) = desk_around(&d.mask, [x1, y1, x2, y2], w, h, |u, v| {
                 let z = depth.at(v * w + u) as f64;
                 (z > a.min_depth).then(|| rz[0] * (u as f64 - cx) / fx * z + rz[1] * (v as f64 - cy) / fy * z + rz[2] * z + pwc[2])

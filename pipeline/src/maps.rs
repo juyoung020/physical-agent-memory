@@ -1739,7 +1739,7 @@ impl Memory {
         }
         let sup = self.sup;
         // 센서 깊이(RGB-D): 깊이 모델과 달리 있는 물체를 통째로 책상 깊이로 메우며 깜빡이지 않음
-        let sensor = depth.raw().is_some();
+        let sensor = depth.sensor();
         let Memory { objs, index, .. } = self;
         // 이 장면에 검출된 물체 상자(이름 · 중심 · 크기): 검출이 닿은 자리의 물체는 사라지지 않는다(모델 깊이가 가까이서 물체를 몇 cm 밀어
         // 놓아 검출이 옆 조각에 붙어도, 그 자리에 물체가 보였다)
@@ -2921,7 +2921,7 @@ mod tests {
     fn low_run(ob: (V3, V3), boxes: &[(V3, V3)], step: f64, sensor: bool) -> Vec<&'static str> {
         let cam = [0.3, 0.0, 0.28];
         let see = |c: &V3, b: &[(V3, V3)], i: u64| match ray_depth(c, b, 0.002, i) {
-            crate::depth::Depth::M(d) if sensor => crate::depth::Depth::Raw { d: d.iter().map(|z| (z * 10000.0) as u16).collect::<Vec<_>>().into(), per_m: 10000.0 },
+            crate::depth::Depth::M(d) if sensor => crate::depth::Depth::Raw { d: d.iter().map(|z| (z * 10000.0) as u16).collect::<Vec<_>>().into(), per_m: 10000.0, model: false },
             d => d,
         };
         let mut m = mem_with(ob.0, ob.1);
@@ -3043,7 +3043,7 @@ mod tests {
             let other = m.objs.iter().find(|o| o.id != old).unwrap().id;
             let mut look = |b: &[(V3, V3)], seen: &[u32], i: usize| {
                 let crate::depth::Depth::M(d) = ray_depth(&cam, b, 0.002, i as u64 + 1) else { unreachable!() };
-                let d = crate::depth::Depth::Raw { d: d.iter().map(|z| (z * 1000.0) as u16).collect::<Vec<_>>().into(), per_m: 1000.0 };
+                let d = crate::depth::Depth::Raw { d: d.iter().map(|z| (z * 1000.0) as u16).collect::<Vec<_>>().into(), per_m: 1000.0, model: false };
                 m.n_seg += 1;
                 m.check_missing(&seen.iter().copied().collect(), TK, &DOWN, &cam, &d, TW, TH, 0.0, None, 60.0 + i as f64);
                 m.objs.iter().find(|o| o.id == old).map(|o| o.state)

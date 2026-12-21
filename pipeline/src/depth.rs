@@ -5,8 +5,8 @@
 pub enum Depth {
     /// 미터 f32(TUM 읽기 · 딥러닝 깊이 · 보관 장면 풀기)
     M(Vec<f32>),
-    /// 스트림이 보낸 원래 값과 미터당 값(RealSense 1000, TUM 5000)
-    Raw { d: slam::DepthBuf, per_m: f32 },
+    /// 스트림이 보낸 원래 값과 미터당 값(RealSense 1000, TUM 5000). model = 센서가 아니라 모델이 추정한 깊이(스트림 표시 MODEL_DEPTH)
+    Raw { d: slam::DepthBuf, per_m: f32, model: bool },
 }
 
 impl Default for Depth {
@@ -16,11 +16,16 @@ impl Default for Depth {
 }
 
 impl Depth {
+    /// 센서가 잰 깊이인가(깊이 모델 · 미터 칸이면 아님)
+    pub fn sensor(&self) -> bool {
+        matches!(self, Depth::Raw { model: false, .. })
+    }
+
     #[inline(always)]
     pub fn at(&self, i: usize) -> f32 {
         match self {
             Depth::M(v) => v[i],
-            Depth::Raw { d, per_m } => d[i] as f32 * (1.0 / *per_m), // 역수 곱(나눗셈보다 빠름, 값은 끝자리 1 비트까지 다를 수 있음)
+            Depth::Raw { d, per_m, .. } => d[i] as f32 * (1.0 / *per_m), // 역수 곱(나눗셈보다 빠름, 값은 끝자리 1 비트까지 다를 수 있음)
         }
     }
 
@@ -29,7 +34,7 @@ impl Depth {
     pub fn rows<'a>(&'a self, y0: usize, n: usize, w: usize, buf: &'a mut Vec<f32>) -> &'a [f32] {
         match self {
             Depth::M(v) => &v[y0 * w..(y0 + n) * w],
-            Depth::Raw { d, per_m } => {
+            Depth::Raw { d, per_m, .. } => {
                 buf.clear();
                 let inv = 1.0 / *per_m;
                 buf.extend(d[y0 * w..(y0 + n) * w].iter().map(|&v| v as f32 * inv));
@@ -42,7 +47,7 @@ impl Depth {
     #[inline(always)]
     pub fn mm_round(&self, i: usize) -> u16 {
         match self {
-            Depth::Raw { d, per_m } if *per_m == 1000.0 => d[i],
+            Depth::Raw { d, per_m, .. } if *per_m == 1000.0 => d[i],
             _ => (self.at(i) * 1000.0).round().clamp(0.0, 65535.0) as u16,
         }
     }
@@ -51,7 +56,7 @@ impl Depth {
     /// 원래 값이면 u16 → 결과 표(65,536 칸, 같은 식으로 한 번 만듦)로 바로(나눗셈·곱셈 없이 같은 값)
     pub fn extend_mm_trunc(&self, i0: usize, n: usize, out: &mut Vec<u16>) {
         match self {
-            Depth::Raw { d, per_m } => {
+            Depth::Raw { d, per_m, .. } => {
                 let t = trunc_lut(*per_m);
                 out.extend(d[i0..i0 + n].iter().map(|&v| t[v as usize]));
             }
@@ -78,7 +83,7 @@ impl Depth {
     /// 센서 값과 1 m 당 값(깊이 모델이면 None)
     pub fn raw_mm(&self) -> Option<(&[u16], f32)> {
         match self {
-            Depth::Raw { d, per_m } => Some((d, *per_m)),
+            Depth::Raw { d, per_m, .. } => Some((d, *per_m)),
             Depth::M(_) => None,
         }
     }
@@ -102,7 +107,7 @@ impl Depth {
                     }
                 }
             }
-            Depth::Raw { d, per_m } => {
+            Depth::Raw { d, per_m, .. } => {
                 let s = 1.0 / *per_m;
                 let hit: Vec<usize> = d.iter().enumerate().filter(|&(i, &v)| v != 0 && drop(i, v as f32 * s)).map(|(i, _)| i).collect();
                 if !hit.is_empty() {
@@ -146,7 +151,7 @@ mod tests {
     #[test]
     fn mm_identity() {
         let d: Vec<u16> = (0..=65535u16).collect();
-        let raw = Depth::Raw { d: d.clone().into(), per_m: 1000.0 };
+        let raw = Depth::Raw { d: d.clone().into(), per_m: 1000.0, model: false };
         let m = Depth::M(d.iter().map(|&v| v as f32 / 1000.0).collect());
         for i in 0..d.len() {
             assert_eq!(raw.mm_round(i), m.mm_round(i), "반올림 {i}");
@@ -158,7 +163,7 @@ mod tests {
         let d: Vec<u16> = (0..=65535u16).step_by(7).collect();
         for per_m in [1000.0f32, 5000.0, 999.87] {
             let full: Vec<f32> = d.iter().map(|&v| v as f32 * (1.0 / per_m)).collect();
-            let r = Depth::Raw { d: d.clone().into(), per_m };
+            let r = Depth::Raw { d: d.clone().into(), per_m, model: false };
             for (i, &x) in full.iter().enumerate() {
                 assert_eq!(r.at(i).to_bits(), x.to_bits());
             }
@@ -178,7 +183,7 @@ mod raw_tests {
     fn trunc_and_threshold_same() {
         let d: Vec<u16> = (0..=65535u16).collect();
         for per_m in [1000.0f32, 5000.0, 999.87] {
-            let r = Depth::Raw { d: d.clone().into(), per_m };
+            let r = Depth::Raw { d: d.clone().into(), per_m, model: false };
             let mut got = vec![];
             r.extend_mm_trunc(0, d.len(), &mut got);
             let th = r.raw_above(0.2).unwrap();
@@ -209,7 +214,7 @@ mod meters_tests {
     fn raw_same_bits_as_meters() {
         let d: Vec<u16> = (0..=65535u16).collect();
         for per_m in [1000.0f32, 5000.0, 999.87] {
-            let r = Depth::Raw { d: d.clone().into(), per_m };
+            let r = Depth::Raw { d: d.clone().into(), per_m, model: false };
             let inv = 1.0 / per_m;
             let m = Depth::M(d.iter().map(|&v| v as f32 * inv).collect());
             let mut buf = vec![];

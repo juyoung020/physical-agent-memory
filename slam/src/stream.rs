@@ -55,6 +55,8 @@ pub const NO_MAP: u32 = 128;
 /// 로봇 자기 화소: 깊이 뒤에 [`self_mask_bytes`] 바이트(화소 i = 바이트 i / 8 의 비트 i % 8, 1 = 그 화소에 로봇 자신(손목 카메라에 늘 보이는 집게)).
 /// 받는 쪽은 그 화소에 그려진 분할 마스크를 물체가 아니라 로봇으로 본다. 쓰기는 self_mask 가 있으면 이 표시를 켠다
 pub const SELF_MASK: u32 = 256;
+/// 깊이가 센서가 잰 값이 아니라 모델이 추정한 값: 받는 쪽은 센서 깊이에만 맞는 규칙(책상과 1 cm 안쪽으로 다른 낮은 물체 · 가는 빈 곳 지우기)을 끈다
+pub const MODEL_DEPTH: u32 = 512;
 /// 자기 화소 비트 바이트 수(w × h 화소)
 pub fn self_mask_bytes(w: usize, h: usize) -> usize {
     (w * h).div_ceil(8)

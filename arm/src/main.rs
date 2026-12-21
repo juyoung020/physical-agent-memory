@@ -205,6 +205,7 @@ fn frame(robot: &kin::Robot, grip: Option<&grip::Grip>, hold: &mut held::RealTra
         ..Default::default()
     };
     if let Some(mm) = d {
+        f.flags |= dp.stream_flag();
         f.depth_per_m = 1000.0;
         f.depth = mm.into();
     }
@@ -560,6 +561,7 @@ fn main() {
                 hd.clear(&intr, mm);
             }
             if let Some(mm) = d {
+                f.flags |= dp.stream_flag();
                 f.depth_per_m = 1000.0;
                 f.depth = mm.into();
             }
