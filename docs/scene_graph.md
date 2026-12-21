@@ -59,7 +59,7 @@ sgcheck <memory> [--scene <scene.txt>] [--moved x0,y0:x1,y1] [--from s] [--expec
 
 Prints the change story (without `pos`) and one JSON line: relation changes per minute, the final edges; with `--scene`, for each object of the scene the live memory object within 5 cm and its support relation (`on S0` expected), and live objects matching no scene object; with `--moved` (mm), the object that stood at the old place before `--from` seconds: when it was grasped, moved and set down, whether the same id is live at the new place, the live objects left at the old place, and its final relations.
 
-`--expect <file>` checks one expectation per line (positions in m, within 8 cm; times are stream seconds) and reports, per line, the time it happened, the id and whether it holds: `gone x y [after t]` (the object first seen there becomes carried, gone or forgotten after t, and nothing live is left there), `held x y`, `kept x y` (a live object there at the end with no `moved` event, a different id from every other `kept` line), `rel x y <relation> x2 y2|desk` (that relation between any objects at the two places), `moved x0 y0 x1 y1` (the object first seen at the old place is live at the new one and nothing live is left at the old one), `no_moved`. The expectations of the sim scenes are in `arm/scenes/expect/`. The JSON line also gives the relation changes per minute of every object that stayed in the memory a minute or more (median, how many above 1, the three highest).
+`--expect <file>` checks one expectation per line (positions in m, within 8 cm; times are stream seconds) and reports, per line, the time it happened, the id and whether it holds: `gone x y [after t]` (the object first seen there becomes carried, gone or forgotten after t, and nothing live is left there), `held x y`, `kept x y` (a live object there at the end with no `moved` event, a different id from every other `kept` line), `rel x y <relation> x2 y2|desk` (that relation between any objects at the two places), `moved x0 y0 x1 y1` (the object first seen at the old place is live at the new one and nothing live is left at the old one), `no_moved`. The expectations of the sim scenes are in `arm/scenes/expect/`. The JSON line also gives, for every object that stayed in the memory a minute or more, its relation changes per minute (median, how many above 1, the three highest), its flips per minute (relation changes in frames where neither of the two objects appeared, was forgotten, changed state or was moved: the relation changed while both objects stayed), and flicker (the same relation gained and lost, or lost and gained, within 10 s).
 
 ## Results (2026-12-21)
 
@@ -91,11 +91,13 @@ Same id from the first look to the new place, 2 mm from where the cap was set do
 
 **Real wrist recordings (relation flicker).** `pam-arm --replay data/calib/rec_<t> --depth cam` into `ondevice --no-drop`; the recordings hold 25–30 frames over 1.5–2.5 min. Relation changes per object per minute (objects kept a minute or more) are 1.3–3.0 (median), almost all from objects appearing and from a large object growing over smaller ones (they become `in` it). Flicker, the same relation gained and lost (or lost and gained) within 10 s, is at most 0.52 a minute for any object:
 
-| recording | span (s) | objects | relation changes / object / min (median) | flicker events | flicker / object / min (max) |
-|---|---|---|---|---|---|
-| rec_1797676668 | 115 | 6 | 1.56 | 2 | 0.52 |
-| rec_1797681090 | 90 | 10 | 1.34 | 0 | 0 |
-| rec_1797694824 | 142 | 7 | 2.97 | 0 | 0 |
+| recording | span (s) | objects | relation changes / object / min (median) | flips / object / min (median · max) | flicker events | flicker / object / min (max) |
+|---|---|---|---|---|---|---|
+| rec_1797676668 | 115 | 6 | 1.56 | 0.52 · 1.04 | 2 | 0.52 |
+| rec_1797681090 | 90 | 10 | 1.34 | 0 · 0 | 0 | 0 |
+| rec_1797694824 | 142 | 7 | 2.97 | 1.29 · 1.39 | 0 | 0 |
+
+The flips of rec_1797694824 are one frame (120 s) where a large "paper" object grew over three smaller ones and they became `in` it.
 
 When the carry stopped on a servo collision stop (a run before the smooth carry), the arm went back along its way with the cap and set it down where it was picked; the graph read `held` → `seen` 3 mm from the grasp spot, with no `moved`.
 
