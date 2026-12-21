@@ -20,10 +20,10 @@ fn near(a: [f64; 2], b: [f64; 2]) -> bool {
 }
 
 /// 사건 한 줄
-struct Ev {
-    t: f64,
-    id: u64,
-    ev: String,
+pub struct Ev {
+    pub t: f64,
+    pub id: u64,
+    pub ev: String,
     pos: Option<[f64; 2]>,
     /// 높이(세계 z)
     z: f64,
@@ -31,10 +31,10 @@ struct Ev {
 
 /// 물체 상태(시각 순 사건을 차례로 먹임): id → (살아 있나, 자리)
 #[derive(Default, Clone)]
-struct World(HashMap<u64, (bool, [f64; 2])>);
+pub struct World(pub HashMap<u64, (bool, [f64; 2])>);
 
 impl World {
-    fn eat(&mut self, e: &Ev) {
+    pub fn eat(&mut self, e: &Ev) {
         match e.ev.as_str() {
             "forget" => {
                 self.0.remove(&e.id);
@@ -58,7 +58,7 @@ impl World {
     }
 }
 
-fn read_events(mem: &Path) -> Result<Vec<Ev>, String> {
+pub fn read_events(mem: &Path) -> Result<Vec<Ev>, String> {
     let p = mem.join("events.jsonl");
     let t = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
     Ok(t.lines()

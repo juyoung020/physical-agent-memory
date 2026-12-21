@@ -115,3 +115,37 @@ drawn from that frame's camera (nearest box per pixel). The scorer counts an obj
 Desk radii: `--d-match 0.20` (never further; also the "moved" distance and the swap tolerance), `--d-near 0.05`
 (on-object radius and the lap-to-lap pairing radius), `--dyn-d-match 0.05`. The footprint margin is a constant of the
 toolkit: in a local copy set `segmentation.py` `SEG_MARGIN_M = 0.01` (Office: 0.10).
+
+## Desk, moved by the arm (`pam-arm movebench`)
+
+No person is needed: the arm itself moves the objects between the two sweeps and the truth is written from what it did.
+
+```
+target/release/pam-arm movebench <plan.txt> --dry                 # plan every pick in the sim, no motion
+target/release/pam-arm movebench <plan.txt> --map off             # real arm (default 127.0.0.1:7755)
+target/release/pam-arm twin arm/scenes/movebench.txt              # the same on the twin arm
+target/release/pam-arm movebench arm/scenes/movebench_plan.txt --arm 127.0.0.1:17755 --map on --sweep arm/scenes/movebench_sweep.json
+```
+
+The run (`arm/src/movebench.rs`): a new map (`pam-arm live`, own folder and port 8095) · sweep 1 (`sweep-keys`, or `--sweep <keys.json>`)
+· with `--map off` the map is stopped and saved · `pick-real --place` for each `move` line, with the mapped objects as obstacles
+· the map is started again on the same memory · sweep 2 · score. With `--map on` the map keeps running while the arm carries.
+
+`plan.txt` (mm, degrees): `object <id> <class> <sx> <sy> <sz> <x> <y> <yaw> [box|cup|cyl]` and `move <id> <x> <y>`; places,
+old and new, at least 100 mm apart. An object counts as the one at a place within 50 mm. A pick that fails stops the run without a score.
+
+| score (`score.json`) | meaning |
+|---|---|
+| `found`, `appear_s` | in the map after sweep 1; seconds from the start of the sweep |
+| `same_id`, `error_mm`, `link_s` | the object's old map id is at the new place; distance to the commanded place; seconds after the release (`--map off`: after the map is back) |
+| `old_cleared`, `clear_s` | nothing is left at the old place; seconds as above |
+| `still_lost`, `still_id_changed` | objects nobody moved that disappeared or got another id |
+| `extra` | objects in the map that are not in the plan (arm, pieces, or things left out of the plan) |
+
+An id that `events.jsonl` records as `new` again after the move is a different object, and an object missing from the last `view.json` counts
+as gone. The map shows an object from its 5th view, so a short sweep can miss one that sweep 2 then finds.
+
+The true new place is where the arm was told to put the object, so `error_mm` holds the placing error too. The seconds include the
+time until the sweep looks there. `gt.txt` in the folder is the `deskbench` truth file; with `--map on --record` the stream is kept as
+`stream.mmf`, to replay and score with the toolkit as above. The twin arm stops on load in the far poses of the default sweep, so its plan comes with a
+shorter one (`arm/scenes/movebench_sweep.json`, 79 s). The live map needs about 4 GB of GPU memory next to other maps.

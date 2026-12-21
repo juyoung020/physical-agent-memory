@@ -1,0 +1,6 @@
+# 팔이 옮기는 평가(pam-arm movebench)의 쌍둥이 팔 장면. 계획: movebench_plan.txt
+desk_color 170 173 172
+arm_color 200 200 196
+cup 0.258 -0.010 0.034 0.013 0.0015 30 120 220 0 cap
+box 0.300 0.150 0.3 0.050 0.040 0.030 200 60 40 0 redbox
+cyl 0.330 -0.160 0.6 0.050 0.030 0.030 60 150 70 0 greencyl

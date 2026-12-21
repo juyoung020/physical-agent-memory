@@ -1,0 +1,5 @@
+# object <id> <class> <sx> <sy> <sz> <x> <y> <yaw> [box|cup|cyl]   (mm, 도)
+object cap  cap      34 34 13  258  -10  0 cup
+object red  box      50 40 30  300  150 17
+object grn  cylinder 50 30 30  330 -160 34 cyl
+move cap 180 -80

@@ -31,6 +31,7 @@ mod live;
 mod locate;
 mod models;
 mod motion;
+mod movebench;
 mod moved;
 mod objbench;
 mod phys;
@@ -77,6 +78,7 @@ fn usage() -> ! {
          pam-arm plan score <장면> <계획 JSON> [--exec open-loop|relook]   (plan pick 이 낸 계획을 기본 세계 · 섭동 세계에서 다시 판정)
          pam-arm check <장면> <기억 폴더> [--floor-z m]
          pam-arm bench <장면.txt> <기억 폴더> [--floor-z m]   (물체 기억 벤치: IoU · P/R/F1 · mAP · 위치 AP · 크기 %)
+         pam-arm movebench <계획.txt> [--map off|on] [--dry]   (팔이 직접 물체를 옮기고 지도를 채점)
          pam-arm moved <대본 장면> <기억 폴더> [<끝 장면>]
          pam-arm depth-bench <폴더>... [--depth <공급자>] [--every N] [--note 글]
          pam-arm sim-export <장면> <폴더>
@@ -249,6 +251,11 @@ fn main() {
         let j = moved::run(&s, Path::new(v.get(3).unwrap_or(sc)), Path::new(mem)).unwrap_or_else(|e| fail(&e));
         moved::print(&j);
         let _ = std::fs::write(Path::new(mem).join("moved.json"), serde_json::to_string_pretty(&j).unwrap());
+        return;
+    }
+    // pam-arm movebench <계획.txt> [--map off|on]: 팔이 직접 물체를 옮기고 그 앞뒤 지도를 채점(movebench.rs)
+    if v.first().map(String::as_str) == Some("movebench") {
+        movebench::run(&v, kin::robot_xml()).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm depth-bench <폴더>... [--depth <공급자>] [--every N] [--note 글]
