@@ -386,6 +386,8 @@ pub const VOL_IN: f32 = 0.8;
 pub const VOL_COS: f32 = 0.6;
 /// 안에 든 조각(함께 보였어도 합침): 작은 쪽 굳은 칸이 큰 쪽 칸과 같은 몫 · 생김새 코사인
 pub const NEST_OVL: f32 = 0.8;
+/// 중심이 먼 물체에 칸 겹침만으로 붙일 때 관측 칸 가운데 그 물체 굳은 칸이어야 하는 몫
+const FIND_SOLID: f64 = 0.5;
 /// 한 장면의 두 마스크가 겹쳤다고 치는 몫(작은 쪽 화소 가운데 큰 쪽과 겹친 몫)
 pub const MASK_NEST: f32 = 0.5;
 /// 반쯤 겹친 부분: 작은 쪽 굳은 칸 가운데 큰 쪽 칸과 같은 몫 · 생김새 코사인(함께 보였어도 합침)
@@ -676,11 +678,13 @@ pub struct Memory {
     pub now: f64,
     /// 침입체 판정의 배경 깊이(가만히 선 카메라, [`crate::Bg`])
     pub intr_bg: Option<crate::Bg>,
+    /// 책상 생김새(길이 1): 점이 다 책상 높이인 큰 마스크의 프로토타입을 지수 평균
+    pub desk: Option<Vec<f32>>,
 }
 
 impl Memory {
     pub fn new(vox: f64, sup: f64) -> Memory {
-        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), now: 0.0, intr_bg: None }
+        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), now: 0.0, intr_bg: None, desk: None }
     }
 
     /// objs 자리가 바뀐 뒤(지우기) id → 자리 표를 다시
@@ -739,7 +743,7 @@ impl Memory {
     /// 후보는 겹친 물체와 중심이 문턱 안일 수 있는 물체(중심 칸)뿐 — 모든 물체를 돌지 않는다. 고르는 규칙 · 점수 · 같은 점수일 때
     /// 앞 자리를 고르는 것은 모두 돌던 때와 같다
     #[allow(clippy::too_many_arguments)]
-    fn find(&self, _name: &str, c: &V3, ext: &V3, nkeys: usize, cnt: &FastMap<u32, u32>, cam: Option<&V3>, pts: &[(V3, [u8; 3])], proto: Option<&[f32]>) -> Option<usize> {
+    fn find(&self, _name: &str, c: &V3, ext: &V3, keys: &FastSet<u64>, cnt: &FastMap<u32, u32>, cam: Option<&V3>, pts: &[(V3, [u8; 3])], proto: Option<&[f32]>) -> Option<usize> {
         // 겹침 없이 같은 물체로 볼 수 있는 가장 먼 중심 거리
         let r = {
             let g0 = 0.5 * crate::geom::norm(ext);
@@ -770,6 +774,7 @@ impl Memory {
             if d > 2.0 {
                 continue;
             }
+            let nkeys = keys.len();
             let ov = n as f64 / nkeys.max(1) as f64;
             // 생김새(등뼈 특징)가 다른 물체는 칸이 크게 겹칠 때만(맞닿은 다른 물체 · 깊이 번짐으로 중심이 가까운 옆 물체를 붙이지 않음)
             if ov < SHAPE_FIND_OVL && proto.is_some_and(|p| gallery_cos(o, p).is_some_and(|c| c < FIND_COS)) {
@@ -791,7 +796,13 @@ impl Memory {
             if ov < SHAPE_FIND_OVL && o.segs.last() == Some(&self.n_seg) {
                 continue;
             }
-            if ov >= 0.25 || d < gate || along_ok {
+            // 칸 겹침만으로 붙일 때(중심이 문턱 밖)는 겹친 칸 대부분이 그 물체의 굳은 칸이어야: 두 물체를 함께 덮은 마스크 한두 장이 남긴 옅은 칸
+            // (지지 1–2)으로 13 cm 떨어진 병뚜껑이 옆 물체에 붙어, 뒤로는 트랙 힌트가 계속 그 물체로 이었다(cap260)
+            let by_cells = ov >= 0.25 && (d < gate || along_ok || {
+                let t = o.solid_thr();
+                keys.iter().filter(|k| o.support.get(k).is_some_and(|&n| n >= t)).count() as f64 >= FIND_SOLID * nkeys as f64
+            });
+            if by_cells || d < gate || along_ok {
                 // 완성 모양이 있는 물체: 관측 점 대부분이 완성 부피 밖이면(칸이 아주 많이 겹치지 않는 한) 붙이지 않는다
                 // (옆에 놓인 다른 물체 검출이 중심 문턱 · 굵은 칸 겹침으로 이 물체에 붙어 칸을 넓히던 것: 머그가 크레용 상자를 먹음)
                 if ov < SHAPE_FIND_OVL && o.shape.as_ref().is_some_and(|s| shape_foot_frac(s, pts.iter().map(|p| &p.0), pts.len()) < SHAPE_FIND_MIN) {
@@ -831,7 +842,7 @@ impl Memory {
                 None => true,
             }
         });
-        let i = match hinted.or_else(|| self.find(name, &c, &ext, ckeys.len(), &cnt, cam.as_ref(), pts, proto)) {
+        let i = match hinted.or_else(|| self.find(name, &c, &ext, &ckeys, &cnt, cam.as_ref(), pts, proto)) {
             Some(i) => i,
             None => {
                 let id = self.next;
@@ -2462,7 +2473,8 @@ mod tests {
                 let lat = crate::geom::norm(&crate::geom::sub(&diff, &u.map(|x| x * along)));
                 lat < gate && along.abs() < gate.max(0.25 * rn)
             });
-            if ov >= 0.25 || d < gate || along_ok {
+            let solid = keys.iter().filter(|k| o.support.get(k).is_some_and(|&n| n >= o.solid_thr())).count() as f64 >= FIND_SOLID * keys.len() as f64;
+            if (ov >= 0.25 && (d < gate || along_ok || solid)) || d < gate || along_ok {
                 let s = ov + (1.0 - d / 2.0) * 0.1;
                 if s > bs {
                     bs = s;
@@ -2540,7 +2552,7 @@ mod tests {
                 let name = names[(r.f() * names.len() as f64) as usize % names.len()];
                 let cnt = m.overlaps(&keys);
                 for cam in [None, Some(&cam)] {
-                    assert_eq!(m.find(name, &oc, &ext, keys.len(), &cnt, cam, &[], None), find_ref(&m, name, &oc, &ext, &keys, cam));
+                    assert_eq!(m.find(name, &oc, &ext, &keys, &cnt, cam, &[], None), find_ref(&m, name, &oc, &ext, &keys, cam));
                 }
             }
             // 물체를 바꾼 뒤(병합 · 지우기 · 위치 다시 재기)에도 색인이 맞음
@@ -2935,6 +2947,33 @@ mod tests {
         let (oa, ob) = (&m.objs[m.at[&a] as usize], &m.objs[m.at[&b] as usize]);
         assert_eq!(together_n(oa, ob), 0);
         assert_eq!(m.merge_pass_with(&|_| Some(at_cos(1.0))), 1);
+    }
+
+    #[test]
+    fn small_object_is_not_taken_by_stray_cells_of_a_far_object() {
+        // 몸통(x 0–4)을 네 번 봄, 한 장면은 마스크가 옆 9 칸까지 덮어 옅은 칸(지지 1)을 남김 → 9 칸에 놓인 작은 물체는 새 물체
+        let pts = |xs: &[i32], n: i32| -> Vec<(V3, [u8; 3])> {
+            let mut p = vec![];
+            for &x in xs {
+                for y in 0..n {
+                    for z in 0..n {
+                        p.push(([x as f64 * 0.04 + 0.02, y as f64 * 0.04 + 0.02, z as f64 * 0.04 + 0.02], [128u8, 128, 128]));
+                    }
+                }
+            }
+            p
+        };
+        let up = |m: &mut Memory, p: &[(V3, [u8; 3])]| {
+            m.n_seg += 1;
+            m.update("object", 0.9, p, 1.0, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None)
+        };
+        let mut m = Memory::new(0.012, 0.04);
+        let a = up(&mut m, &pts(&[0, 1, 2, 3, 4], 5));
+        for _ in 0..3 {
+            assert_eq!(up(&mut m, &pts(&[0, 1, 2, 3, 4], 5)), a);
+        }
+        assert_eq!(up(&mut m, &pts(&[0, 1, 2, 3, 4, 9], 5)), a);
+        assert_ne!(up(&mut m, &pts(&[9], 1)), a);
     }
 
     #[test]

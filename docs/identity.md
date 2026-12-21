@@ -76,7 +76,7 @@ Each object keeps up to 6 appearance records (`Rec`): the backbone prototype, th
 An observation (a keyframe mask lifted to 3D) goes to:
 
 1. the track's object (above), when it also fits in 3D: their coarse cells overlap or their centres are within half the two box diagonals + 8 cm (`HINT_REACH`), and together they fit one desk object (`PIECE_MAX`), else
-2. the best object found by shared coarse cells (2 cm) or a close centre (`find`), skipping candidates whose gallery cosine is below `FIND_COS` 0.45 unless 60 % of the cells overlap, else
+2. the best object found by shared coarse cells (2 cm) or a close centre (`find`), skipping candidates whose gallery cosine is below `FIND_COS` 0.45 unless 60 % of the cells overlap. When the candidate's centre is outside the centre gate, the shared cells count only if at least half of the observation's cells are solid cells of the candidate (`FIND_SOLID`): a mask that once covered two objects leaves faint cells (support 1–2) on the second, and a small object standing there is its own object, else
 3. a new object.
 
 Two objects are merged on shared 3D surface and volume plus appearance. Appearance for merging is the cosine between the two galleries' mean prototypes (the best pair over two galleries is high for different objects too: 0.7–0.9 in the DINOv3-7B space); appearance merges wait until both objects were seen `MERGE_OBS` (3) times, so a one-frame mask does not snap onto its neighbour and grow an object chain.

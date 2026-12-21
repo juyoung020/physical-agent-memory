@@ -2554,6 +2554,9 @@ const OBJ_VOX: f64 = 0.006;
 const OBJ_SUP: f64 = 0.02;
 /// 물체 관측 한 번에 쓰는 마스크 화소 상한(넘으면 고르게 솎음)
 const OBJ_PIX: usize = 6000;
+/// 책상 프로토타입을 갱신하는 마스크의 최소 깊이 화소 수 · 지수 평균 몫
+const DESK_MASK_PX: usize = 3000;
+const DESK_EMA: f32 = 0.1;
 /// 같은 물체 점 파일을 다시 쓰는 최소 간격(장면 시각 초)
 const OBJ_PLY_GAP: f64 = 0.5;
 const SEG_SKIP_M: f64 = 0.10;
@@ -3227,8 +3230,29 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
     let mut eb = EB.with(|c| c.take());
     // 깊이 > --min-depth 판정(점 지도와 같은 문턱: 손목 카메라는 물체 윗면이 0.1 m 안팎): 원래 값이면 문턱 값 하나와 비교(나눗셈 없이 같은 판정)
     let raw_th = depth.raw().zip(depth.raw_above(a.min_depth));
-    for (di, d) in dets.iter().flatten().enumerate().filter(|(i, d)| map_ok && seg::indoor(d.cls) && !intr.get(*i).copied().unwrap_or(false)) {
+    // 진단: PAM_WATCH="x,y"(mm, 책상 위 점)이 마스크 안에 든 검출이 어느 단계에서 빠지는지 찍는다
+    let watch = std::env::var("PAM_WATCH").ok().and_then(|s| {
+        let v: Vec<f64> = s.split(',').filter_map(|x| x.parse().ok()).collect();
+        let q = [v.first()? / 1000.0 - pwc[0], v.get(1)? / 1000.0 - pwc[1], floor_z + 0.006 - pwc[2]];
+        let pc = [0, 1, 2].map(|k| r[0][k] * q[0] + r[1][k] * q[1] + r[2][k] * q[2]);
+        (pc[2] > 0.05).then(|| ((fx * pc[0] / pc[2] + cx) as i32, (fy * pc[1] / pc[2] + cy) as i32))
+    });
+    if let (Some((u, v)), Some(ds)) = (watch, dets)
+        && u >= 0 && v >= 0 && (u as usize) < w && (v as usize) < h
+    {
+        let hit: Vec<usize> = ds.iter().enumerate().filter(|(_, d)| u >= d.box_[0] && u < d.box_[2] && v >= d.box_[1] && v < d.box_[3] && d.mask[((v - d.box_[1]) * (d.box_[2] - d.box_[0]) + u - d.box_[0]) as usize]).map(|(i, _)| i).collect();
+        common::info!("watch: 장면 {} 화소 ({u},{v}) 검출 {} 개 중 든 것 {:?} 상자 {:?}", mem.n_seg, ds.len(), hit, hit.iter().map(|&i| ds[i].box_).collect::<Vec<_>>());
+    }
+    let watched = |d: &seg::Det| watch.is_some_and(|(u, v)| u >= d.box_[0] && u < d.box_[2] && v >= d.box_[1] && v < d.box_[3] && d.mask[((v - d.box_[1]) * (d.box_[2] - d.box_[0]) + u - d.box_[0]) as usize]);
+    for (di, d) in dets.iter().flatten().enumerate().filter(|(i, d)| {
+        let ok = map_ok && seg::indoor(d.cls) && !intr.get(*i).copied().unwrap_or(false);
+        if !ok && watched(d) {
+            common::info!("watch: 검출 {i} 빠짐(map_ok {map_ok} · 침입체 {:?})", intr.get(*i));
+        }
+        ok
+    }) {
         let c_obj = Instant::now();
+        let wt = watched(d);
         let name = seg::det_name(d.cls);
         let [x1, y1, x2, y2] = d.box_.map(|v| v as usize);
         let (bw, bh) = (x2 - x1, y2 - y1);
@@ -3259,6 +3283,9 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
         }
         let cnt = valid.len();
         if cnt < 80 {
+            if wt {
+                common::info!("watch: 검출 {di} 깊이 화소 {cnt} < 80");
+            }
             continue;
         }
         let step = (cnt / OBJ_PIX).max(1);
@@ -3270,6 +3297,18 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
             (o % w, o / w, depth.at(o) as f64)
         }).filter(|&(u, v, z)| rz[0] * (u as f64 - cx) / fx * z + rz[1] * (v as f64 - cy) / fy * z + rz[2] * z + pwc[2] > floor_z + 0.005 + 0.01 * z));
         if pix.len() < 50 {
+            // 점이 거의 다 책상 높이인 큰 마스크 = 책상: 그 생김새로 책상 프로토타입을 갱신
+            if cnt >= DESK_MASK_PX
+                && let Some(p) = looks.get(di).and_then(|l| l.proto.as_deref())
+            {
+                mem.desk = Some(match mem.desk.take() {
+                    Some(o) => ident::unit(o.iter().zip(p).map(|(a, b)| (1.0 - DESK_EMA) * a + DESK_EMA * b).collect()),
+                    None => p.to_vec(),
+                });
+            }
+            if wt {
+                common::info!("watch: 검출 {di} 책상 위 화소 {} < 50 (깊이 화소 {cnt})", pix.len());
+            }
             continue;
         }
         zs.clear();
@@ -3296,10 +3335,16 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
             }));
         drop_spill(&mut pts, mem);
         if pts.len() < 50 || is_wall(&pts) {
+            if wt {
+                common::info!("watch: 검출 {di} 점 {} (벽 {})", pts.len(), pts.len() >= 50);
+            }
             continue;
         }
         let border = [x1 <= 1, y1 <= 1, x2 + 1 >= w, y2 + 1 >= h].iter().filter(|b| **b).count();
         if let Some(why) = fragment(&pts, floor_z, pwc[2], border) {
+            if wt {
+                common::info!("watch: 검출 {di} 조각 {why}");
+            }
             if std::env::var("ONDEVICE_NAME_DEBUG").is_ok() {
                 println!("fragdbg {why}");
             }
@@ -3334,6 +3379,19 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
         // 카메라 위치를 넘김: 같은 물체를 다시 볼 때 시선 방향(깊이) 오차는 거리의 25 % 까지 봐줌(앞뒤로 밀려 새 물체로 갈라지지 않게)
         let id = mem.update(name, d.score, &pts, med as f32, t, crop_score(rgb, w, h, x1, y1, bw, bh, m), crop, Some(pwc), looks.get(di));
         ids[di] = Some(id);
+        if wt {
+            let n = pts.len().max(1) as f64;
+            let c = [0, 1, 2].map(|k| pts.iter().map(|p| p.0[k]).sum::<f64>() / n * 1000.0);
+            let (lo, hi) = ([0, 1, 2].map(|k| pts.iter().map(|p| p.0[k]).fold(f64::MAX, f64::min)), [0, 1, 2].map(|k| pts.iter().map(|p| p.0[k]).fold(f64::MIN, f64::max)));
+            let l = looks.get(di);
+            common::info!("watch: 검출 {di} 점 {} 중심 {:?} 크기 {:?} mm · 트랙 {:?} 힌트 {:?} → 물체 #{id}", pts.len(), c.map(|x| x.round()), [0, 1, 2].map(|k| ((hi[k] - lo[k]) * 1000.0).round()),
+                l.map(|l| l.track), l.and_then(|l| l.hint));
+        }
+        if std::env::var_os("PAM_PAIRDBG").is_some()
+            && let (Some(dk), Some(p)) = (&mem.desk, looks.get(di).and_then(|l| l.proto.as_deref()))
+        {
+            common::info!("deskdbg #{id} {:.3} px {cnt}", ident::dot(dk, p));
+        }
         if on_main {
             common::prof::time(common::prof::T::ObjUpdate, c_up);
         }

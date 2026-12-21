@@ -84,7 +84,7 @@ Model depth (DA3) smears object edges and the segmenter sometimes splits one obj
 
 `view.json` lists an object from its 5th observation on (`SHOW_OBS`); younger objects stay in the memory and keep merging.
 
-`PAM_PAIRDBG=1` logs, at the end of a run, every object's observation, frame, in-view empty / hit counts and gallery size (`objdbg`) and every pair of objects within 10 cm with the values the merge uses (gap, shared and touching surface, coarse-cell IoU, frames together, gallery cosine). Each deleted ghost is logged as `ghost:`, and each moved-object candidate that is not linked as `movedbg` with the reason (name, size, no record, appearance, SigLIP2).
+`PAM_PAIRDBG=1` logs, at the end of a run, every object's observation, frame, in-view empty / hit counts and gallery size (`objdbg`) and every pair of objects within 10 cm with the values the merge uses (gap, shared and touching surface, coarse-cell IoU, frames together, gallery cosine). Each deleted ghost is logged as `ghost:`, and each moved-object candidate that is not linked as `movedbg` with the reason (name, size, no record, appearance, SigLIP2). `PAM_WATCH=x,y` (mm, a point on the desk) logs, per frame, which masks cover that point and where each one leaves the object layer (no depth, desk height, too few points, fragment) or which object it joins, with its track and track hint.
 
 ## Names
 
