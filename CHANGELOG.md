@@ -364,6 +364,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Fixed
 - An object relinked to its new place is no longer forgotten as a ghost because its old place was seen empty (a tape put back by hand after the arm stopped mid-lift).
 - `pam-arm move` no longer refuses every plan because of a map box beside the resting gripper (it is ignored while the arm leaves and returns to rest, and the gripper opens only after leaving rest), and two calls in the same millisecond no longer share a record folder.
+- A detection no longer joins a map object it does not come within 3 cm of: a blue box 45 mm from a blue bottle cap stayed its own object instead of growing the cap's object over the place the arm had to grasp.
 - The desk seen through the hole of a tape roll, and thicker mug floors, are no longer kept as objects.
 - An object put down where a carried object used to stand no longer takes the carried object's id unless it looks like it.
 - A flat piece lying next to a tape roll is no longer named tape.

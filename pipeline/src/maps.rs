@@ -903,7 +903,8 @@ impl Memory {
     /// 후보는 겹친 물체와 중심이 문턱 안일 수 있는 물체(중심 칸)뿐 — 모든 물체를 돌지 않는다. 고르는 규칙 · 점수 · 같은 점수일 때
     /// 앞 자리를 고르는 것은 모두 돌던 때와 같다
     #[allow(clippy::too_many_arguments)]
-    fn find(&self, _name: &str, c: &V3, ext: &V3, keys: &FastSet<u64>, cnt: &FastMap<u32, u32>, cam: Option<&V3>, pts: &[(V3, [u8; 3])], proto: Option<&[f32]>) -> Option<usize> {
+    fn find(&self, _name: &str, c: &V3, ext: &V3, keys: &FastSet<u64>, cnt: &FastMap<u32, u32>, cam: Option<&V3>, pts: &[(V3, [u8; 3])], look: Option<&crate::ident::Look>) -> Option<usize> {
+        let proto = look.and_then(|l| l.proto.as_deref());
         // 겹침 없이 같은 물체로 볼 수 있는 가장 먼 중심 거리
         let r = {
             let g0 = 0.5 * crate::geom::norm(ext);
@@ -968,6 +969,10 @@ impl Memory {
                 if ov < SHAPE_FIND_OVL && o.shape.as_ref().is_some_and(|s| shape_foot_frac(s, pts.iter().map(|p| &p.0), pts.len()) < SHAPE_FIND_MIN) {
                     continue;
                 }
+                // 날 점이 3 cm 안이어야(4.5 cm 옆 같은 색 물체가 붙어 자라지 않게)
+                if !attach_ok(o, &Det { pts, c, ext, look }, self.vox) {
+                    continue;
+                }
                 let s = ov + (1.0 - d / 2.0) * 0.1;
                 if s > bs || (s == bs && best.is_some_and(|b| i < b)) {
                     bs = s;
@@ -1012,12 +1017,12 @@ impl Memory {
                 let (a, b) = (srt(o.seen_e), srt(ext));
                 (0..3).all(|k| b[k] <= 2.0 * a[k].max(MIN_EXT) && a[k] <= 2.0 * b[k].max(MIN_EXT))
             };
-            near && (fits || alike) && !o.off_desk() && o.carry.is_none() && flat_ok && match proto {
+            near && (fits || alike) && !o.off_desk() && o.carry.is_none() && flat_ok && attach_ok(o, &Det { pts, c: &c, ext: &ext, look }, self.vox) && match proto {
                 Some(p) => gallery_cos(o, p).is_none_or(|c| c >= HINT_COS),
                 None => true,
             }
         });
-        let i = match hinted.or_else(|| self.find(name, &c, &ext, &ckeys, &cnt, cam.as_ref(), pts, proto)) {
+        let i = match hinted.or_else(|| self.find(name, &c, &ext, &ckeys, &cnt, cam.as_ref(), pts, look)) {
             Some(i) => i,
             None => {
                 let id = self.next;
@@ -2734,6 +2739,37 @@ fn within(e: &[f64; 3], lim: [f64; 3]) -> bool {
     (0..3).all(|k| e[k] <= lim[k])
 }
 
+/// 검출을 있는 물체에 붙이는 날 점 거리(m): 검출 점 하나라도 물체 날 점 칸에서 이만큼 안이어야(4.5 cm 떨어진 같은 색 상자가 병뚜껑에 붙어 자라던 것)
+const ATTACH_GAP: f64 = 0.03;
+
+/// 기억에 붙이려는 검출 하나: 마스크 안 점 · 색, 상자(가운데 · 크기), 생김새(트랙 · 힌트 · 프로토타입 · 이름 벡터)
+pub struct Det<'a> {
+    pub pts: &'a [(V3, [u8; 3])],
+    pub c: &'a V3,
+    pub ext: &'a V3,
+    pub look: Option<&'a crate::ident::Look>,
+}
+
+/// 검출 d 를 물체 o 에 붙여도 되나(트랙 힌트 · find 둘 다 이 함수만 봄): 검출 날 점 하나라도 o 의 날 점 칸에서 ATTACH_GAP 안
+fn attach_ok(o: &Obj, d: &Det, vox: f64) -> bool {
+    let pts = d.pts;
+    // 점 없이 부른 것(상자만으로 찾기) · 날 점 칸이 없는 물체는 거리로 거르지 않음
+    let Some((lo, hi)) = cell_bounds(o).filter(|_| !pts.is_empty()) else { return true };
+    // 날 점: 먼저 칸 범위로 거르고(대개 여기서 끝), 걸치면 1 cm 칸으로 이웃을 찾음
+    let r = (ATTACH_GAP / vox).ceil() as i64;
+    let ck = |p: &V3| [0, 1, 2].map(|j| (p[j] / vox).floor() as i64 + (1 << 20));
+    let near_box = |q: [i64; 3]| (0..3).all(|j| q[j] >= lo[j] - r && q[j] <= hi[j] + r);
+    if !pts.iter().any(|p| near_box(ck(&p.0))) {
+        return false;
+    }
+    const G: f64 = 0.01;
+    let g = |v: [i64; 3]| v.map(|x| ((x - (1 << 20)) as f64 * vox / G).floor() as i64);
+    let cells: FastSet<[i64; 3]> = o.cells.keys().map(|&k| g([(k >> 42) & 0x1F_FFFF, (k >> 21) & 0x1F_FFFF, k & 0x1F_FFFF].map(|v| v as i64))).collect();
+    let rg = (ATTACH_GAP / G).ceil() as i64;
+    let mut seen: FastSet<[i64; 3]> = FastSet::default();
+    pts.iter().map(|p| g(ck(&p.0))).filter(|q| seen.insert(*q)).any(|q| (-rg..=rg).any(|x| (-rg..=rg).any(|y| (-rg..=rg).any(|z| cells.contains(&[q[0] + x, q[1] + y, q[2] + z])))))
+}
+
 /// 맞닿은 조각을 한 물체로 합칠 때 합친 상자 상한(m, 큰 순서): 책상 물체(프라이팬 손잡이까지 · 시리얼 상자 높이)
 pub const PIECE_MAX: [f64; 3] = [0.40, 0.30, 0.30];
 
@@ -4198,4 +4234,40 @@ mod tests {
         assert_eq!(linked, None);
     }
 
+    /// 병뚜껑 모양(지름 d, 높이 h) 윗면 · 옆면 점, 색 col
+    fn cap_pts(c: V3, d: f64, h: f64, col: [u8; 3]) -> Vec<(V3, [u8; 3])> {
+        let mut pts = vec![];
+        for i in -10..=10 {
+            for j in -10..=10 {
+                let (x, y) = (i as f64 * 0.002, j as f64 * 0.002);
+                if x.hypot(y) <= d / 2.0 {
+                    pts.push(([c[0] + x, c[1] + y, c[2] + h / 2.0], col));
+                }
+            }
+        }
+        for a in 0..48 {
+            let t = a as f64 / 48.0 * std::f64::consts::TAU;
+            for k in 0..4 {
+                pts.push(([c[0] + d / 2.0 * t.cos(), c[1] + d / 2.0 * t.sin(), c[2] - h / 2.0 + k as f64 * h / 3.0], col));
+            }
+        }
+        pts
+    }
+
+    #[test]
+    fn a_box_45mm_away_does_not_attach_to_the_cap() {
+        // 쌍둥이 movebench_sg: 파란 병뚜껑(30, 120, 220, 34 × 13 mm, (258, −10)) 옆 45 mm 에 파란 상자(40, 80, 200, 60 × 80 × 30, (258, 92)).
+        // 상자 검출에 병뚜껑 트랙 힌트가 붙어 와도(2D 트랙이 옆 마스크로 옮겨 감) 병뚜껑 물체에 붙지 않는다
+        let mut m = Memory::new(0.006, 0.02);
+        let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
+        let cap = cap_pts([0.258, -0.010, 0.0065], 0.034, 0.013, [30, 120, 220]);
+        let a = m.update("object", 0.9, &cap, 0.3, 0.0, 1, crop, None, None);
+        let hint = crate::ident::Look { track: 1, hint: Some(a), proto: None, jaw: 0.0, px: 5000, sig: None };
+        let bx: Vec<(V3, [u8; 3])> = box_surface([0.258, 0.092, 0.015], [0.060, 0.080, 0.030]).into_iter().map(|p| (p.0, [40, 80, 200])).collect();
+        let b = m.update("object", 0.9, &bx, 0.3, 1.0, 1, crop, None, Some(&hint));
+        assert_ne!(a, b, "상자가 병뚜껑 물체에 붙음");
+        // 병뚜껑을 5 mm 옆에서 다시 본 검출은 같은 물체
+        let cap2 = cap_pts([0.258, -0.005, 0.0065], 0.034, 0.013, [30, 120, 220]);
+        assert_eq!(m.update("object", 0.9, &cap2, 0.3, 2.0, 1, crop, None, Some(&hint)), a);
+    }
 }
