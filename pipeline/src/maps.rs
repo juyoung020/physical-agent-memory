@@ -1980,9 +1980,11 @@ impl Memory {
 }
 
 /// 헛것: 화면 안에서 판정한 장면 가운데 칸 대부분이 빈 곳으로 보인 장면이 GHOST_FREE 이상이고 닿은 장면 이상(깊이 번짐 조각),
-/// 또는 사라짐이 된 물체 가운데 잠깐만 보인 것(검출 장면 GONE_BRIEF 아래이거나 닿은 장면보다 빈 장면이 많음)
+/// 또는 사라짐이 된 물체 가운데 잠깐만 보인 것(검출 장면 GONE_BRIEF 아래이거나, 닿은 장면 + 검출 장면보다 빈 장면이 많음).
+/// 검출 장면도 세는 까닭: 납작한 물체(젓가락 봉지 · 종이)는 칸이 책상 깊이 오차 안이라 닿음이 거의 세어지지 않아, 오래 본 물체도 치우자마자 헛것으로 잊혀
+/// 새 자리와 잇지 못했다
 fn ghost(o: &Obj) -> bool {
-    (o.vis_free >= GHOST_FREE && o.vis_free >= o.vis_hit) || (o.off_desk() && (o.segs.len() < GONE_BRIEF || o.vis_free >= o.vis_hit))
+    (o.vis_free >= GHOST_FREE && o.vis_free >= o.vis_hit) || (o.off_desk() && (o.segs.len() < GONE_BRIEF || o.vis_free as usize >= o.vis_hit as usize + o.segs.len()))
 }
 const GHOST_FREE: u32 = 4;
 const GONE_BRIEF: usize = 8;
@@ -2451,6 +2453,10 @@ mod tests {
         assert_eq!(m.prune(0.0), 1);
         let mut m = fresh(12);
         (m.objs[0].state, m.objs[0].vis_free, m.objs[0].vis_hit) = ("gone", 3, 20);
+        assert_eq!(m.prune(0.0), 0);
+        // 납작한 물체: 닿음이 거의 없어도 오래 검출했으면 남김(실물 젓가락 봉지: 검출 132 장면, 빈 3, 닿음 2)
+        let mut m = fresh(12);
+        (m.objs[0].state, m.objs[0].vis_free, m.objs[0].vis_hit) = ("gone", 3, 2);
         assert_eq!(m.prune(0.0), 0);
     }
 
