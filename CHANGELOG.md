@@ -167,7 +167,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
-- Names with `--embed radio` pool all masks of a keyframe in one pass over the pooling head (a keyframe of 80 masks 39 ms of CPU instead of about 100 ms).
+- Names with `--embed radio` pool all masks of a keyframe in one pass over the pooling head (its weights are read once a keyframe, not once a mask).
 - The name size prior uses the longest side and the flat ratio only; measured thickness no longer pushes papers and cables to other names.
 - **호환 변경:** `view.json` object relations are `on` · `in` · `next_to` · `held_by` (`next_to` replaces `near`); `graph` also carries `places` and `events`.
 - **호환 변경:** with the RADIO → SAM 3 segmenter, object names and `objects/O<id>_emb.bin` are in the SigLIP2-giant space (1536 floats instead of 768); the name table is `models/siglip2-g/indoor.voc`.
