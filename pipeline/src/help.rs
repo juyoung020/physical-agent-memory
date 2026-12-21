@@ -73,6 +73,7 @@ THREADS AND TIMING
 ENVIRONMENT
   ONDEVICE_MODELS        model folder searched first
   PAM_GPU_MEM_MB         GPU memory pool limit of this process
+  ORT_DYLIB_PATH         ONNX Runtime library (Linux; found automatically otherwise, docs/setup.md)
 
   -h, --help             this text
 ";

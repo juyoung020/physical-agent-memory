@@ -99,11 +99,12 @@ impl TextEnc {
     }
 
     fn open_net(dir: &Path, onnx: bool) -> Result<Net, String> {
+        // ONNX Runtime 을 못 읽으면(리눅스에 없거나 낡음) 한 줄 알리고 내장 글 인코더로
         #[cfg(feature = "search-onnx")]
-        if onnx {
+        if let Some(env) = if onnx { common::ort::try_env().map_err(|e| eprintln!("search: {e}; using the built-in text encoder")).ok() } else { None } {
             let model = ["text_model_fp16.onnx", "text_model.onnx"].iter().map(|n| dir.join(n)).find(|p| p.exists())
                 .ok_or_else(|| format!("no text_model*.onnx in {}", dir.display()))?;
-            let sess = ort::session::Session::builder(common::ort::env()).map_err(|e| e.to_string())?
+            let sess = ort::session::Session::builder(env).map_err(|e| e.to_string())?
                 .with_intra_threads(4).map_err(|e| e.to_string())?
                 .commit_from_file(&model).map_err(|e| format!("{}: {e}", model.display()))?;
             return Ok(Net::Onnx(Mutex::new(sess)));

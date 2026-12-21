@@ -80,6 +80,8 @@ target\release\pam-arm models fetch --only adapointr --src %USERPROFILE%\Downloa
 
 `pam-arm models fetch --optional` also fetches the files of the other segmenter and the viewer's text search: `fastsam/FastSAM-x.safetensors` (converted from Ultralytics `FastSAM-x.pt` v8.3.0, F16 → F32) and the SigLIP2-base ONNX files from [onnx-community/siglip2-base-patch32-256-ONNX](https://huggingface.co/onnx-community/siglip2-base-patch32-256-ONNX). `--only <text,...>` fetches only the files whose path contains one of the texts.
 
+On Linux the optional files include ONNX Runtime 1.31.0 (`onnxruntime/libonnxruntime.so.1.31.0`, from the [official release](https://github.com/microsoft/onnxruntime/releases/tag/v1.31.0); `pam-arm models fetch --only onnxruntime` fetches just that). The programs load the newest ONNX Runtime of 1.31 or newer from `ORT_DYLIB_PATH`, the program's folder, the model folders' `onnxruntime/`, `~/opt/onnxruntime*` and `/opt/onnxruntime*`, `/usr/local/lib`, `/usr/lib` and ROS's `/opt/ros/*/lib`. The default pipeline runs without it; the viewer's text search then uses its built-in text encoder. On Windows ONNX Runtime is part of the programs.
+
 Run `target\release\pam-arm models` again: it ends with `all default files present`.
 
 ## 4. Simulation demo
@@ -146,5 +148,6 @@ Moving the arm from PAM (`pam-arm pick-real`) is described in [real-arm.md](real
 | `<path>: robot mesh missing` · `sim object mesh missing` · `depth model not found` | `pam-arm models fetch`. |
 | `... HTTP 401: gated; accept the license at https://huggingface.co/facebook/sam3 ...` | Section 3, Hugging Face access. |
 | `Google Drive refused the download` | Download `AdaPoinTr_PCN.pth` in a browser and use `--src` (section 3). |
+| `ONNX Runtime 1.31 or newer not found` · `ONNX Runtime <version> at <path> is older than 1.31` (Linux) | `pam-arm models fetch --only onnxruntime`, or set `ORT_DYLIB_PATH` to a 1.31+ `libonnxruntime.so`. |
 | `cannot load librealsense: <path>` | Install the RealSense SDK or pass `--lib`. |
 | `no RealSense camera found` | Check the USB cable; close other programs that use the camera (RealSense Viewer). |

@@ -45,6 +45,8 @@ enum How {
     Torch(String, Conv),
     /// zip 을 받아 폴더로 풀기(시뮬 물체: 폴더 안 `meshes/model.obj` 로 있는지 봄)
     Zip(String),
+    /// tar.gz(주소, 크기, sha256)를 받아 그 안의 파일 하나만 꺼냄
+    TarMember(String, u64, &'static str, &'static str),
     /// 저장소에 들어 있음(받을 것 없음)
     InRepo,
 }
@@ -82,6 +84,8 @@ const SO_ARM100: &str = "141aea7bcac2744d92998e30268c413202a56f96";
 /// AdaPoinTr PCN 가중치(PoinTr README 의 Google Drive 공개 링크, MIT)
 const ADAPOINTR_URL: &str = "https://drive.usercontent.google.com/download?id=17pE2U2T2k4w1KfmDbL6U-GkEwD-duTaF&export=download&confirm=t";
 const FASTSAM_URL: &str = "https://github.com/ultralytics/assets/releases/download/v8.3.0/FastSAM-x.pt";
+/// 리눅스 ONNX Runtime(공식 릴리스, MIT): ort 크레이트가 실행 때 읽는 판(common::ort::MIN_MINOR 이상)
+const ORT_TGZ: (&str, u64, &str) = ("https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-linux-x64-1.31.0.tgz", 11408003, "cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57");
 
 /// C-RADIOv4 학습 체크포인트(.pth.tar, F32) → 선생마다 적응 머리, F16 (docs/identity.md 'Backbone'):
 /// `state_dict._feature_projections.<선생>.*` → `adaptor.<선생>.feat.*`, `state_dict._heads.<선생>.*` → `adaptor.<선생>.head.*`
@@ -207,6 +211,18 @@ fn items() -> Vec<Item> {
         Item { rel: "siglip2-base-patch32-256/text_model_fp16.onnx".into(), base: Models, group: Optional, size: 564862230, sha256: "3f8149272095410332433ca84f2c99611ed4679429eff43fbf3983ea15664ef3", how: How::Url(hf(SIGLIP2B.0, SIGLIP2B.1, "onnx/text_model_fp16.onnx")), what: "SigLIP2-base text tower (viewer text search)" },
         Item { rel: "siglip2-base-patch32-256/tokenizer.json".into(), base: Models, group: Optional, size: 34363039, sha256: "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322", how: How::Url(hf(SIGLIP2B.0, SIGLIP2B.1, "tokenizer.json")), what: "SigLIP2 tokenizer (viewer text search)" },
     ];
+    // 리눅스만: 윈도우는 ONNX Runtime 이 실행 파일에 들어 있다
+    if cfg!(not(windows)) {
+        v.push(Item {
+            rel: "onnxruntime/libonnxruntime.so.1.31.0".into(),
+            base: Models,
+            group: Optional,
+            size: 29345384,
+            sha256: "469849977cb60744ea160927e1a3a0643fd4c55c0aff743251c6d293402e334e",
+            how: How::TarMember(ORT_TGZ.0.into(), ORT_TGZ.1, ORT_TGZ.2, "onnxruntime-linux-x64-1.31.0/lib/libonnxruntime.so.1.31.0"),
+            what: "ONNX Runtime 1.31.0 for Linux (ONNX models: viewer text search, --seg FastSAM photo vectors)",
+        });
+    }
     for (f, size, sha) in STL {
         v.push(Item {
             rel: format!("kin/so101/assets/{f}"),
@@ -259,7 +275,7 @@ fn mb(n: u64) -> String {
 
 fn source(it: &Item) -> String {
     match &it.how {
-        How::Url(u) | How::Torch(u, _) | How::Zip(u) => u.clone(),
+        How::Url(u) | How::Torch(u, _) | How::Zip(u) | How::TarMember(u, ..) => u.clone(),
         How::Tensors(us, _) => us.join(" + "),
         How::InRepo => "in the repository".into(),
     }
@@ -289,7 +305,7 @@ fn check(v: &[String]) -> Result<(), String> {
             if let (Some(n), None) = (&net, &p) {
                 // 원본에 크기를 물어 받을 수 있는지 본다(통째 받기만: 구간 받기 · zip 은 원본 크기)
                 let first = match &it.how {
-                    How::Url(u) | How::Torch(u, _) | How::Zip(u) => Some(u.clone()),
+                    How::Url(u) | How::Torch(u, _) | How::Zip(u) | How::TarMember(u, ..) => Some(u.clone()),
                     How::Tensors(us, _) => us.first().cloned(),
                     How::InRepo => None,
                 };
@@ -323,6 +339,22 @@ fn fetch_one(net: &Net, it: &Item, to: &Path, local: Option<&Path>) -> Result<Pa
     match &it.how {
         How::InRepo => Err(format!("{}: missing from the repository; restore it with `git checkout -- {}`", dest.display(), it.rel)),
         How::Url(u) => net.download(u, &dest, it.size, it.sha256).map(|_| dest),
+        How::TarMember(u, size, sha, member) => {
+            let tmp = PathBuf::from(format!("{}.tgz.part", dest.display()));
+            net.download(u, &tmp, *size, sha)?;
+            let f = std::fs::File::open(&tmp).map_err(|e| e.to_string())?;
+            let bytes = untar_member(flate2::read::GzDecoder::new(f), member)?.ok_or_else(|| format!("{u}: no {member} in the archive"))?;
+            if let Some(p) = dest.parent() {
+                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&dest, &bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
+            std::fs::remove_file(&tmp).ok();
+            let got = net::sha256_file(&dest)?;
+            if bytes.len() as u64 != it.size || got != it.sha256 {
+                return Err(format!("{}: unpacked file differs ({} bytes, sha256 {got})", dest.display(), bytes.len()));
+            }
+            Ok(dest)
+        }
         How::Zip(u) => {
             let tmp = PathBuf::from(format!("{}.zip.part", dest.display()));
             net.download(u, &tmp, 0, "")?;
@@ -444,6 +476,28 @@ fn fetch(v: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// tar 묶음에서 이름이 name 인 보통 파일 하나의 내용(ustar 머리: 이름 0..100 + 앞 이름 345..500, 크기 8 진수 124..136, 종류 156)
+fn untar_member(mut r: impl std::io::Read, name: &str) -> Result<Option<Vec<u8>>, String> {
+    let mut h = [0u8; 512];
+    loop {
+        if r.read_exact(&mut h).is_err() || h.iter().all(|&b| b == 0) {
+            return Ok(None);
+        }
+        let s = |a: usize, b: usize| String::from_utf8_lossy(&h[a..b]).trim_end_matches('\0').to_string();
+        let full = match s(345, 500) {
+            p if p.is_empty() => s(0, 100),
+            p => format!("{p}/{}", s(0, 100)),
+        };
+        let size = u64::from_str_radix(s(124, 136).trim(), 8).map_err(|_| format!("bad tar header for {full}"))?;
+        let mut body = vec![0u8; size.div_ceil(512) as usize * 512];
+        r.read_exact(&mut body).map_err(|e| format!("tar {full}: {e}"))?;
+        if full == name && matches!(h[156], b'0' | 0) {
+            body.truncate(size as usize);
+            return Ok(Some(body));
+        }
+    }
+}
+
 /// 체크포인트 · safetensors 의 텐서 목록
 fn ls(v: &[String]) -> Result<(), String> {
     let what = v.get(1).ok_or("pam-arm models ls <checkpoint file | URL>")?;
@@ -468,5 +522,30 @@ pub fn run(v: &[String]) -> Result<(), String> {
         Some("fetch") => fetch(v),
         Some("ls") => ls(&v[1..]),
         Some(x) => Err(format!("pam-arm models: unknown '{x}' (check [--remote] | fetch [--optional] [--only <text,...>] [--to <dir>] [--src <checkpoint>] | ls <checkpoint>)")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// ustar 머리 하나 + 내용
+    fn entry(name: &str, body: &[u8], kind: u8) -> Vec<u8> {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        let size = format!("{:011o}\0", body.len());
+        h[124..136].copy_from_slice(size.as_bytes());
+        h[156] = kind;
+        let mut v = h.to_vec();
+        v.extend_from_slice(body);
+        v.resize(512 + body.len().div_ceil(512) * 512, 0);
+        v
+    }
+    #[test]
+    fn untar_member_picks_the_named_file() {
+        let mut t = entry("ort/lib/libonnxruntime.so.1", b"", b'2');
+        t.extend(entry("ort/lib/other", &[7u8; 700], b'0'));
+        t.extend(entry("ort/lib/libonnxruntime.so.1.31.0", b"hello", b'0'));
+        t.extend([0u8; 1024]);
+        assert_eq!(super::untar_member(&t[..], "ort/lib/libonnxruntime.so.1.31.0").unwrap().as_deref(), Some(&b"hello"[..]));
+        assert_eq!(super::untar_member(&t[..], "ort/lib/nope").unwrap(), None);
     }
 }
