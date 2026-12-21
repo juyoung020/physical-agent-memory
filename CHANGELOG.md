@@ -187,6 +187,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm scan` builds the ground-truth-depth map and the model-depth map one after the other, so two maps never hold the GPU at once.
 - SAM 3's point grid runs about 3–5× faster with the same masks (first-layer image projections once per image, grid tokens built once, kept masks decoded again instead of storing every candidate).
 - The desk seen between the gripper jaws is no longer mapped as an object.
+- An object standing inside a container (a crayon box in a mug) stays its own object.
 - Flat patches of desk or shadow that look like the desk are no longer kept as objects.
 - A small object standing next to a larger one keeps its own id instead of joining the larger one through faint cells a shared mask once left there.
 - A part of an object that the segmenter gives together with the whole object (overlapping masks in one frame) can merge into it.

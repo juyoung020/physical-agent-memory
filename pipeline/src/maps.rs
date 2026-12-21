@@ -390,6 +390,9 @@ pub const VOL_IN: f32 = 0.8;
 pub const VOL_COS: f32 = 0.6;
 /// 안에 든 조각(함께 보였어도 합침): 작은 쪽 굳은 칸이 큰 쪽 칸과 같은 몫 · 생김새 코사인
 pub const NEST_OVL: f32 = 0.8;
+/// 담긴 물체: 큰 쪽 윗면 위로 솟은 높이(m) · 이 생김새 코사인 미만이면 합치지 않음
+pub const RIM_OUT: f64 = 0.015;
+pub const RIM_COS: f32 = 0.9;
 /// 중심이 먼 물체에 칸 겹침만으로 붙일 때 관측 칸 가운데 그 물체 굳은 칸이어야 하는 몫
 const FIND_SOLID: f64 = 0.5;
 /// 책상 판: 마스크가 평균으로 책상 생김새와 DESK_COS 이상 닮고, 마스크 DESK_FRAC 이상이 DESK_COS 를 넘고, 높이가 DESK_H 이하인 물체.
@@ -2204,6 +2207,16 @@ fn same_thing(a: &Obj, b: &Obj, _inter: usize, _sup: f64) -> bool {
     }
     let (ovl, adj, iou) = surface(a, b);
     let cos = look_cos(a, b);
+    // 담긴 물체: 작은 쪽이 큰 쪽 가로 상자 안에 서서 큰 쪽 윗면보다 RIM_OUT 넘게 솟았고 생김새가 아주 닮지는 않으면(RIM_COS 미만) 두 물체
+    // (clutter gt: 흰 머그 안에 세운 크레용 상자가 머그에 합쳐졌다). 물체의 손잡이 · 차 바퀴 같은 부분은 그 물체 윗면 위로 솟지 않는다
+    {
+        let (big, small) = if a.support.len() >= b.support.len() { (a, b) } else { (b, a) };
+        let inside = (0..2).all(|k| (small.pos[k] - big.pos[k]).abs() <= big.extent[k] / 2.0);
+        let out = (small.pos[2] + small.extent[2] / 2.0) - (big.pos[2] + big.extent[2] / 2.0);
+        if inside && out > RIM_OUT && cos.is_none_or(|c| c < RIM_COS) {
+            return false;
+        }
+    }
     // 안에 든 조각: 작은 쪽 굳은 칸 거의 다(NEST_OVL)가 큰 쪽 칸이고 생김새가 아주 닮음(NEST_COS) — 분할이 한 장면에 물체 전체와 그 일부(손잡이 ·
     // 안쪽 · 뚜껑)를 함께 내 '함께 보인 짝'이 되어도 한 물체. 함께 보인 다른 물체는 생김새가 이만큼 닮지 않는다(mix2: 같은 물체 0.85–0.94, 다른 물체 ≤ 0.78)
     if let Some(c) = cos
@@ -2211,7 +2224,7 @@ fn same_thing(a: &Obj, b: &Obj, _inter: usize, _sup: f64) -> bool {
         && c >= NEST_COS
         && a.n_obs.min(b.n_obs) >= MERGE_OBS
     {
-        common::info!("merge(nest): #{}({} 회) + #{}({} 회) 표면 겹침 {ovl:.2} 생김새 {c:.2}", a.id, a.n_obs, b.id, b.n_obs);
+        common::info!("merge(nest): #{}({} 회) {:?} + #{}({} 회) {:?} 표면 겹침 {ovl:.2} 생김새 {c:.2}", a.id, a.n_obs, a.pos.map(|x| (x * 1000.0).round()), b.id, b.n_obs, b.pos.map(|x| (x * 1000.0).round()));
         return true;
     }
     if together_n(a, b) >= APART_N {
@@ -2229,7 +2242,7 @@ fn same_thing(a: &Obj, b: &Obj, _inter: usize, _sup: f64) -> bool {
         None => iou >= SURF_IOU || (vol >= VOL_IN && within(&union_ext(a, b), PIECE_MAX)),
     };
     if ok {
-        common::info!("merge: #{}({} 회) + #{}({} 회) 표면 겹침 {ovl:.2} 맞닿음 {adj:.2} IoU {iou:.2} 생김새 {}", a.id, a.n_obs, b.id, b.n_obs, cos.map_or("-".to_string(), |c| format!("{c:.2}")));
+        common::info!("merge: #{}({} 회) {:?} + #{}({} 회) {:?} 표면 겹침 {ovl:.2} 맞닿음 {adj:.2} IoU {iou:.2} 생김새 {}", a.id, a.n_obs, a.pos.map(|x| (x * 1000.0).round()), b.id, b.n_obs, b.pos.map(|x| (x * 1000.0).round()), cos.map_or("-".to_string(), |c| format!("{c:.2}")));
     }
     ok
 }
