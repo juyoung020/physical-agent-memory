@@ -10,6 +10,11 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 ort = { version = "=2.0.0-rc.15", optional = true }
 rayon = "1"
 
+# 리눅스: ONNX Runtime 을 실행 때 읽는다(ort.rs 가 찾음). 미리 빌드된 정적 판은 glibc 2.38 이상이라 Ubuntu 22.04 에서 링크가 안 된다.
+# ort 를 쓰는 크레이트는 모두 이 크레이트를 거치므로 `cargo build -p ondevice` 하나만 빌드해도 같은 판이 된다
+[target.'cfg(not(windows))'.dependencies]
+ort = { version = "=2.0.0-rc.15", optional = true, features = ["load-dynamic"] }
+
 [features]
 default = []
 # ONNX Runtime 환경 하나(분할·깊이·사진 벡터·글 검색 모델이 함께 씀)
