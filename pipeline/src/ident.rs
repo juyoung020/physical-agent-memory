@@ -198,10 +198,10 @@ fn sig_vectors(vit: &Vit, w: usize, h: usize, dets: &[Det]) -> Vec<Option<Arc<[f
     }
     let n = dets.iter().map(|d| d.id as usize + 1).max().unwrap_or(0);
     let (pw, ph) = (vit.pw, vit.ph);
-    let got: Vec<(usize, Option<Arc<[f32]>>)> = dets.par_iter().map(|d| (d.id as usize, m.pool(f, &logits, &patch_cover(d, w, h, pw, ph)).map(Into::into))).collect();
+    let covers: Vec<Vec<(usize, f32)>> = dets.par_iter().map(|d| patch_cover(d, w, h, pw, ph)).collect();
     let mut out = vec![None; n];
-    for (i, v) in got {
-        out[i] = v;
+    for (d, v) in dets.iter().zip(m.pool_many(f, &logits, &covers)) {
+        out[d.id as usize] = v.map(Into::into);
     }
     out
 }
@@ -551,18 +551,23 @@ impl Drop for Ident {
 fn patch_cover(det: &Det, w: usize, h: usize, pw: usize, ph: usize) -> Vec<(usize, f32)> {
     let [x1, y1, x2, _] = det.box_.map(|v| v.max(0) as usize);
     let bw = x2.saturating_sub(x1).max(1);
-    let mut cnt: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+    // 상자가 걸친 패치 칸만 센다(행 우선 조각 격자)
+    let (px0, py0) = (x1 * pw / w, y1 * ph / h);
+    let gw = pw - px0.min(pw);
+    let mut cnt = vec![0u32; gw * (ph - py0.min(ph))];
     for (j, _) in det.mask.iter().enumerate().filter(|(_, b)| **b) {
         let (x, y) = (x1 + j % bw, y1 + j / bw);
         let (px, py) = (x * pw / w, y * ph / h);
         if px < pw && py < ph {
-            *cnt.entry(py * pw + px).or_insert(0) += 1;
+            cnt[(py - py0) * gw + px - px0] += 1;
         }
     }
     let area = (w as f32 / pw as f32) * (h as f32 / ph as f32);
-    let mut cv: Vec<(usize, f32)> = cnt.into_iter().map(|(p, k)| (p, (k as f32 / area).min(1.0))).collect();
-    cv.sort_unstable_by_key(|x| x.0);
-    cv
+    cnt.iter()
+        .enumerate()
+        .filter(|(_, k)| **k > 0)
+        .map(|(i, &k)| ((py0 + i / gw) * pw + px0 + i % gw, (k as f32 / area).min(1.0)))
+        .collect()
 }
 
 pub fn unit(mut v: Vec<f32>) -> Vec<f32> {

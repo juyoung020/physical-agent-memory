@@ -538,41 +538,97 @@ pub mod region {
 
         /// 마스크가 덮은 패치(패치 번호, 덮인 몫) → 사진 벡터(길이 1). 덮인 몫은 주의 무게에 곱한다. 덮인 패치가 없으면 None
         pub fn pool(&self, feat: &[f32], logits: &[f32], cover: &[(usize, f32)]) -> Option<Vec<f32>> {
-            if cover.is_empty() {
-                return None;
+            self.pool_many(feat, logits, &[cover.to_vec()]).pop().flatten()
+        }
+
+        /// 마스크 여럿을 한꺼번에([`Map::pool`] 과 같은 값): 마스크마다 머리별 가중 평균을 낸 뒤, 값 투영 · 출력 투영 · MLP 는
+        /// 가중치 줄마다 모든 마스크에 곱한다(가중치 약 60 MB 를 마스크마다 다시 읽지 않음)
+        pub fn pool_many(&self, feat: &[f32], logits: &[f32], covers: &[Vec<(usize, f32)>]) -> Vec<Option<Vec<f32>>> {
+            use rayon::prelude::*;
+            // 마스크마다 머리별 가중 평균 [NH][D]
+            let means: Vec<Option<Vec<f32>>> = covers
+                .par_iter()
+                .map(|cover| {
+                    if cover.is_empty() {
+                        return None;
+                    }
+                    let mut xs = vec![0f32; NH * D];
+                    for h in 0..NH {
+                        let m = cover.iter().map(|&(p, _)| logits[p * NH + h]).fold(f32::NEG_INFINITY, f32::max);
+                        let x = &mut xs[h * D..(h + 1) * D];
+                        let mut z = 0.0;
+                        for &(p, f) in cover {
+                            let a = f * (logits[p * NH + h] - m).exp();
+                            z += a;
+                            for (o, v) in x.iter_mut().zip(&feat[p * D..(p + 1) * D]) {
+                                *o += a * v;
+                            }
+                        }
+                        if z <= 0.0 {
+                            return None;
+                        }
+                        x.iter_mut().for_each(|v| *v /= z);
+                    }
+                    Some(xs)
+                })
+                .collect();
+            let live: Vec<usize> = (0..covers.len()).filter(|&i| means[i].is_some()).collect();
+            if live.is_empty() {
+                return vec![None; covers.len()];
             }
-            let mut att = vec![0f32; D];
-            for h in 0..NH {
-                let m = cover.iter().map(|&(p, _)| logits[p * NH + h]).fold(f32::NEG_INFINITY, f32::max);
-                let mut xs = vec![0f32; D];
-                let mut z = 0.0;
-                for &(p, f) in cover {
-                    let a = f * (logits[p * NH + h] - m).exp();
-                    z += a;
-                    for (o, v) in xs.iter_mut().zip(&feat[p * D..(p + 1) * D]) {
-                        *o += a * v;
+            let xs: Vec<&[f32]> = live.iter().map(|&i| means[i].as_deref().unwrap()).collect();
+            // 머리 h 의 값 = W_v[h 줄] · 머리 h 가중 평균 + b_v (줄 r 은 머리 r / HD)
+            let att = rows(&self.wv, &self.bv, D, |m, r| &xs[m][(r / HD) * D..(r / HD + 1) * D], xs.len());
+            let o = rows(&self.wo, &self.bo, D, |m, _| &att[m], att.len());
+            // LN(eps 1e-6) → fc1 → GELU(tanh) → fc2, 잔차
+            let n: Vec<Vec<f32>> = o
+                .iter()
+                .map(|o| {
+                    let mu = o.iter().sum::<f32>() / D as f32;
+                    let var = o.iter().map(|x| (x - mu) * (x - mu)).sum::<f32>() / D as f32;
+                    let r = 1.0 / (var + 1e-6).sqrt();
+                    o.iter().zip(&self.lnw).zip(&self.lnb).map(|((x, w), b)| (x - mu) * r * w + b).collect()
+                })
+                .collect();
+            let mut hdn = rows(&self.w1, &self.b1, D, |m, _| &n[m], n.len());
+            hdn.iter_mut().flatten().for_each(|x| *x = 0.5 * *x * (1.0 + (0.797_884_6 * (*x + 0.044715 * *x * *x * *x)).tanh()));
+            let y = rows(&self.w2, &self.b2, FF, |m, _| &hdn[m], hdn.len());
+            let mut out = vec![None; covers.len()];
+            for (k, &i) in live.iter().enumerate() {
+                let mut v: Vec<f32> = o[k].iter().zip(&y[k]).map(|(a, b)| a + b).collect();
+                super::normalize(&mut v);
+                out[i] = Some(v);
+            }
+            out
+        }
+    }
+
+    /// 행렬 w [줄][폭] 의 줄 r 마다 입력 m 개(x(m, r), 길이 폭)와 내적 + b[r] → 입력마다 [줄 수]. 줄 묶음을 일꾼에 나눠 줄을 한 번만 읽는다
+    fn rows<'a>(w: &[f32], b: &[f32], width: usize, x: impl Fn(usize, usize) -> &'a [f32] + Sync, n: usize) -> Vec<Vec<f32>> {
+        use rayon::prelude::*;
+        let nr = b.len();
+        const BLK: usize = 32;
+        let cols: Vec<Vec<f32>> = (0..nr.div_ceil(BLK))
+            .into_par_iter()
+            .map(|c| {
+                let (r0, r1) = (c * BLK, ((c + 1) * BLK).min(nr));
+                let mut out = vec![0f32; (r1 - r0) * n];
+                for r in r0..r1 {
+                    let row = &w[r * width..(r + 1) * width];
+                    for m in 0..n {
+                        out[(r - r0) * n + m] = row.iter().zip(x(m, r)).map(|(a, c)| a * c).sum::<f32>() + b[r];
                     }
                 }
-                if z <= 0.0 {
-                    return None;
-                }
-                xs.iter_mut().for_each(|x| *x /= z);
-                // 머리 h 의 값 = W_v[h 줄] · 가중 평균 + b_v
-                let v = mv(&self.wv[h * HD * D..(h + 1) * HD * D], &self.bv[h * HD..(h + 1) * HD], &xs);
-                att[h * HD..(h + 1) * HD].copy_from_slice(&v);
+                out
+            })
+            .collect();
+        let mut res = vec![vec![0f32; nr]; n];
+        for (c, blk) in cols.iter().enumerate() {
+            for (k, v) in blk.iter().enumerate() {
+                res[k % n][c * BLK + k / n] = *v;
             }
-            let o = mv(&self.wo, &self.bo, &att);
-            // LN(eps 1e-6) → fc1 → GELU(tanh) → fc2, 잔차
-            let mu = o.iter().sum::<f32>() / D as f32;
-            let var = o.iter().map(|x| (x - mu) * (x - mu)).sum::<f32>() / D as f32;
-            let r = 1.0 / (var + 1e-6).sqrt();
-            let n: Vec<f32> = o.iter().zip(&self.lnw).zip(&self.lnb).map(|((x, w), b)| (x - mu) * r * w + b).collect();
-            let hdn: Vec<f32> = mv(&self.w1, &self.b1, &n).into_iter().map(|x| 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh())).collect();
-            let y = mv(&self.w2, &self.b2, &hdn);
-            let mut out: Vec<f32> = o.iter().zip(&y).map(|(a, b)| a + b).collect();
-            super::normalize(&mut out);
-            Some(out)
         }
+        res
     }
 
     #[cfg(test)]
@@ -655,6 +711,15 @@ pub mod region {
             let cos: f32 = got.iter().zip(&want).map(|(a, b)| a * b).sum();
             assert!(cos > 0.99999, "코사인 {cos}");
             assert!(m.pool(&x, &l, &[]).is_none());
+            // 여럿 한꺼번에 = 하나씩(빈 마스크는 None)
+            let cvs = vec![pick.iter().map(|&p| (p, 1.0)).collect::<Vec<_>>(), vec![], vec![(3, 0.5), (9, 1.0)]];
+            let many = m.pool_many(&x, &l, &cvs);
+            assert!(many[1].is_none());
+            for k in [0, 2] {
+                let one = m.pool(&x, &l, &cvs[k]).unwrap();
+                let c: f32 = one.iter().zip(many[k].as_ref().unwrap()).map(|(a, b)| a * b).sum();
+                assert!(c > 0.99999, "{k}: {c}");
+            }
         }
 
         /// 물체 하나 풀링 CPU 시간(패치 400 개 ≈ 사진 1/13): cargo test --release -- --ignored --nocapture pool_time
@@ -673,6 +738,11 @@ pub mod region {
                 std::hint::black_box(m.pool(&x, &l, &cv));
             }
             println!("로짓 72 × 72: {ml:.1} ms, 물체 하나(패치 400): {:.2} ms", t.elapsed().as_secs_f64() * 1e3 / 20.0);
+            // 한 장면 마스크 80 개(패치 150 개씩) 한꺼번에
+            let cvs: Vec<Vec<(usize, f32)>> = (0..80).map(|k| (0..150).map(|i| ((k * 61 + i * 3) % (72 * 72), 1.0)).collect()).collect();
+            let t = std::time::Instant::now();
+            std::hint::black_box(m.pool_many(&x, &l, &cvs));
+            println!("마스크 80 개 한꺼번에: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
         }
     }
 }
