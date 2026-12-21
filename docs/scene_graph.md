@@ -61,15 +61,15 @@ Prints the change story (without `pos`) and one JSON line: relation changes per 
 
 ## Results (2026-12-21)
 
-**Twin arm, the real test end to end.** `pam-arm twin` with the real desk (the blue 34 × 13 mm cap), the live client (`pam-arm --live --arm 127.0.0.1:17755 --depth cam`) into `ondevice --serve`, the 166 s high sweep, then `pam-arm pick-real 258 -10 --shape cup --d 34 --h 13 --name cap --place 180 -10 --go`. The change story of the cap (`sgcheck`, seconds from the first event):
+**Twin arm, the real test end to end.** `pam-arm twin` with the real desk (the blue 34 × 13 mm cap at (258, −10) mm), the live client (`pam-arm --live --arm 127.0.0.1:17755 --depth cam`) into `ondevice --serve`, no sweep: the map starts empty. Then `pam-arm pick-real 258 -10 --shape cup --d 34 --h 13 --name cap --place 200 -10 --mem <live memory> --go`, which looks at the pick spot first, picks, carries, sets down, looks at the place spot and goes home (docs/real-arm.md). The change story of the cap (`sgcheck`, seconds from the first event):
 
 | t (s) | event |
 |---|---|
-| 0.0 | `new` O0 at (255, −19) mm, `rel + on S0` |
-| 215.3 | `held`, `rel − on S0`, `rel + held_by G0` (same frame as the grasp) |
-| 229.6 | `seen` at (179, −9), `moved` by gripper (256, −10) → (179, −9), `rel − held_by G0`, `rel + on S0` |
+| 0.0 | `new` O0 "bottle cap" at (257, −9) mm (from the look at the pick spot), `rel + on S0` |
+| 30.8 | `held`, `rel − on S0`, `rel + held_by G0` (same frame as the grasp) |
+| 44.0 | `seen` at (203, −9), `moved` by gripper (257, −9) → (203, −9), `rel − held_by G0`, `rel + on S0` |
 
-Same id from the sweep to the new place, no live object left at the old place, 14.3 s from grasp to set-down. A second run (258 → 182) gave the same story with the same id. The viewer during that move:
+Same id from the first look to the new place, 2 mm from where the cap was set down, no live object left at the old place, and no further event while the arm went home and stood at rest (25 s). The viewer through the whole run:
 
 ![Scene graph card and map while the twin arm moves the cap](results/scene_graph_twin_move.gif)
 
