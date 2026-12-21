@@ -1951,7 +1951,11 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             #[cfg(target_arch = "x86_64")]
             if had_dets && map_ok && grasp.is_none() {
                 for &(id, now) in follow::at(t).iter().flat_map(|v| v.iter()) {
-                    let to = match now { follow::Now::At(p) => Some(p), follow::Now::Gone => None };
+                    let to = match now {
+                        follow::Now::At(p, true) => Some(p),
+                        follow::Now::At(_, false) => continue,
+                        follow::Now::Gone => None,
+                    };
                     // 떠난 자리의 점도 점 지도에서 떼어 냄
                     if let Some(o) = mem.objs.iter().find(|o| o.id == id && !o.off_desk() && to.is_none_or(|p| norm(&sub(&p, &o.pos)) >= 0.01)) {
                         cut_box(pw.as_mut(), o, floor_z);

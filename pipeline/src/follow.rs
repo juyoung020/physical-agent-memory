@@ -4,8 +4,12 @@
 //! dino_v3_7b 패치 특징을 내고, 마지막 키프레임의 패치 번호(= 물체 id)를 이웃 위 TOPK 로 지금 장면에 옮긴다. 가장 새 장면만 돌리고 밀린 장면은 버린다.
 //!
 //! - 자리: 그 물체 번호가 붙은 패치마다 (지금 패치 − 짝지은 키프레임 패치)의 평균 = 화면에서 움직인 양, 깊이로 세계 자리.
-//! - 바뀐 증거: 카메라가 가만히 있으면, 물체의 키프레임 자리 화소(색 · 깊이)가 그대로인 물체는 움직이지 않은 것으로 둔다.
-//! - 없어짐: 번호가 붙은 패치가 거의 없고, 그 자리가 바뀌었고, 앞을 가린 것이 없는 장면이 GONE_N 장 이어짐.
+//! - 카메라가 키프레임 뒤 움직였으면 새 움직임을 내지 않는다(자세 · 패치 자리 오차가 물체의 움직임으로 보임): 앞서 낸 결과만 그대로 두고 다음 키프레임이 맞춘다.
+//! - 바뀐 증거: 물체의 키프레임 자리 화소(색 · 깊이)가 그대로인 물체는 움직이지 않은 것으로 둔다.
+//! - 믿을 짝만: 옮겨 간 패치들이 함께(SPREAD) 옮겨 갔고, 수가 물체만 하고, 닮음이 SIM 을 넘고, 새 자리가 키프레임과 달라졌을 때. 손이 물체를 가리면
+//!   번호가 손으로 흩어져 붙으므로 이 조건이 없으면 상자가 손을 따라간다.
+//! - 없어짐: 믿을 짝이 없고, 그 자리가 바뀌었고, 둘레에 앞으로 나온 것(손)이 없는 장면이 GONE_N 장 이어짐.
+//! - 기억에는 자리가 SETTLE_N 장 멈춘 뒤에만 넣는다(뷰어에는 바로).
 use crate::ident::{dot3, patch_cover};
 use crate::seg::Det;
 use gpu::vit::{TOPK, Vit};
@@ -26,10 +30,21 @@ const DDEP: f32 = 0.006;
 const CHG: f32 = 0.34;
 /// 화면에서 이보다 적게 움직인 물체는 가만히 있는 것(패치)
 const STILL: f32 = 0.35;
-const GONE_N: u32 = 2;
+const GONE_N: u32 = 3;
+/// 옮겨 간 양의 흩어짐(패치, 제곱 평균) · 짝의 코사인 평균 · 번호 붙은 패치 수의 위 한계(키프레임 수의 배) · 새 자리에서 바뀐 패치 몫
+const SPREAD: f32 = 1.2;
+const SIM: f32 = 0.5;
+const MORE: f32 = 2.0;
+const NEWCHG: f32 = 0.5;
+/// 키프레임보다 이만큼(m) 앞이면 손 같은 것이 들어온 패치, 그 둘레 PAD 패치 안에서는 없어짐을 판단하지 않음
+const FRONT: f32 = 0.02;
+const PAD: i32 = 2;
+/// 멈춤: 이어진 장 수 · 자리 차(m)
+const SETTLE_N: u32 = 4;
+const SETTLE_M: f64 = 0.008;
 /// 카메라가 가만히 있다고 보는 한계(m · 회전 행렬 성분)
-const CAM_M: f64 = 0.005;
-const CAM_R: f64 = 0.01;
+const CAM_M: f64 = 0.002;
+const CAM_R: f64 = 0.004;
 /// 결과를 기억에 넣을 때 장면 시각 차 한계(s)
 const NEAR_S: f64 = 0.4;
 
@@ -50,13 +65,15 @@ pub struct Shot {
 struct Item {
     id: u32,
     pos: V3,
+    /// 기억의 자리(pos 는 아직 기억에 넣지 않은 움직임까지)
+    mem: V3,
     cover: Vec<(usize, f32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Now {
-    /// 이 자리로 움직임
-    At(V3),
+    /// 이 자리로 움직임(true = 멈춤: 기억에 넣음)
+    At(V3, bool),
     Gone,
 }
 
@@ -159,7 +176,7 @@ pub fn key(s: Shot, dets: &[Det], ids: &[Option<u32>], objs: impl Iterator<Item 
             }
             let mut cover: Vec<_> = cover.into_iter().collect();
             cover.sort_unstable_by_key(|c| c.0);
-            Item { id, pos, cover }
+            Item { id, pos, mem: pos, cover }
         })
         .collect();
     l.inbox.lock().unwrap().key = Some((s, items));
@@ -229,7 +246,7 @@ fn pack(r: &[(u32, Now)]) -> Vec<u8> {
     let mut b = vec![];
     for (id, n) in r {
         let (s, p) = match n {
-            Now::At(p) => (1u32, *p),
+            Now::At(p, _) => (1u32, *p),
             Now::Gone => (2, [0.0; 3]),
         };
         b.extend(id.to_le_bytes());
@@ -239,13 +256,20 @@ fn pack(r: &[(u32, Now)]) -> Vec<u8> {
     b
 }
 
+#[derive(Clone, Copy)]
+struct Last {
+    now: Now,
+    /// 없어짐으로 본 이어진 장 수 · 자리가 멈춘 이어진 장 수
+    miss: u32,
+    rest: u32,
+}
+
 #[derive(Default)]
 struct State {
     pw: usize,
     ph: usize,
     key: Option<Key>,
-    /// 물체마다 마지막 자리 · 없어짐으로 본 이어진 장 수
-    last: HashMap<u32, (Now, u32)>,
+    last: HashMap<u32, Last>,
 }
 
 impl State {
@@ -274,7 +298,7 @@ impl State {
             .collect()
     }
 
-    fn set_key(&mut self, s: &Shot, items: Vec<Item>, ti: &[i32], ts: &[f32]) {
+    fn set_key(&mut self, s: &Shot, mut items: Vec<Item>, ti: &[i32], ts: &[f32]) {
         let np = self.pw * self.ph;
         let mut lab = vec![(0u32, 1.0f32); np];
         // 검출되지 않은 물체(손에 들린 것 등): 앞 키프레임에서 옮겨 온 번호를 이어 감
@@ -283,6 +307,12 @@ impl State {
                 if l != 0 && c >= CONF && items.iter().any(|i| i.id == l && i.cover.is_empty()) {
                     lab[p] = (l, c);
                 }
+            }
+        }
+        // 아직 기억에 넣지 않은 움직임은 이어 감
+        for i in items.iter_mut().filter(|i| i.cover.is_empty()) {
+            if let Some(Now::At(p, _)) = self.last.get(&i.id).map(|l| l.now) {
+                i.pos = p;
             }
         }
         let mut best = vec![0f32; np];
@@ -295,7 +325,8 @@ impl State {
                 }
             }
         }
-        self.last.retain(|id, _| items.iter().any(|i| i.id == *id));
+        // 이 키프레임에서 다시 검출된 물체는 기억한 자리가 새 기준
+        self.last.retain(|id, _| items.iter().any(|i| i.id == *id && i.cover.is_empty()));
         self.key = Some(Key { t: s.t, items, lab, obs: observe(s, self.pw, self.ph) });
     }
 
@@ -305,6 +336,20 @@ impl State {
         let k = self.key.as_ref().unwrap();
         let still = (0..3).all(|i| (o.p[i] - k.obs.p[i]).abs() <= CAM_M && (0..3).all(|j| (o.r[i][j] - k.obs.r[i][j]).abs() <= CAM_R));
         let changed = change(&k.obs, &o);
+        let near: Vec<usize> = (0..changed.len()).filter(|&p| o.dep[p] > 0.0 && o.dep[p] < k.obs.dep[p] - FRONT).collect();
+        let xy = |p: usize| [(p % self.pw) as i32, (p / self.pw) as i32];
+        let hand_by = |ps: &[usize]| {
+            ps.iter().any(|&p| {
+                let a = xy(p);
+                near.iter().any(|&q| (xy(q)[0] - a[0]).abs() <= PAD && (xy(q)[1] - a[1]).abs() <= PAD)
+            })
+        };
+        let med = |o: &Obs, ps: &[usize]| {
+            let mut z: Vec<f32> = ps.iter().map(|&p| o.dep[p]).filter(|z| *z > 0.0).collect();
+            z.sort_by(f32::total_cmp);
+            z.get(z.len() / 2).copied()
+        };
+        let dbg = std::env::var_os("PAM_FOLLOW_DBG").is_some();
         let mut out = vec![];
         for it in &k.items {
             let at: Vec<usize> = (0..k.lab.len()).filter(|&p| k.lab[p].0 == it.id).collect();
@@ -312,29 +357,44 @@ impl State {
                 continue;
             }
             let was = self.last.get(&it.id).copied();
-            let chg = at.iter().filter(|&&p| changed[p]).count() as f32 / at.len() as f32;
-            if still && chg < CHG {
-                self.last.remove(&it.id); // 그 자리가 그대로: 움직이지 않음
+            // 새 증거가 없을 때: 앞서 낸 것(기억과 다르면)
+            let keep = was.map(|w| w.now).or((it.pos != it.mem).then_some(Now::At(it.pos, false)));
+            if !still {
+                out.extend(keep.map(|n| (it.id, n)));
+                continue;
+            }
+            let part = |ps: &[usize]| ps.iter().filter(|&&p| changed[p]).count() as f32 / ps.len().max(1) as f32;
+            if part(&at) < CHG {
+                // 키프레임 자리 그대로
+                self.last.remove(&it.id);
+                if it.pos != it.mem {
+                    out.push((it.id, Now::At(it.pos, true)));
+                }
                 continue;
             }
             let found: Vec<usize> = (0..v.len()).filter(|&p| v[p].0 == it.id && v[p].1 >= CONF).collect();
-            let med = |o: &Obs, ps: &[usize]| {
-                let mut z: Vec<f32> = ps.iter().map(|&p| o.dep[p]).filter(|z| *z > 0.0).collect();
-                z.sort_by(f32::total_cmp);
-                z.get(z.len() / 2).copied()
-            };
-            if found.len() as f32 >= (KEEP * at.len() as f32).max(1.0) {
-                let (mut d, mut n) = ([0f32; 2], 0.0);
-                for &p in &found {
-                    let (_, c, q) = v[p];
-                    d = [d[0] + c * ((p % self.pw) as f32 - q[0]), d[1] + c * ((p / self.pw) as f32 - q[1])];
-                    n += c;
+            let (mut d, mut n, mut sim) = ([0f32; 2], 1e-9, 0.0);
+            let disp = |p: usize| [(p % self.pw) as f32 - v[p].2[0], (p / self.pw) as f32 - v[p].2[1]];
+            for &p in &found {
+                let (c, e) = (v[p].1, disp(p));
+                d = [d[0] + c * e[0], d[1] + c * e[1]];
+                (n, sim) = (n + c, sim + ts[p * TOPK] / found.len() as f32);
+            }
+            let d = d.map(|x| x / n);
+            let spread = (found.iter().map(|&p| v[p].1 * ((disp(p)[0] - d[0]).powi(2) + (disp(p)[1] - d[1]).powi(2))).sum::<f32>() / n).sqrt();
+            let (nf, na) = (found.len() as f32, at.len() as f32);
+            let good = nf >= (KEEP * na).max(1.0) && nf <= MORE * na + 1.0 && spread <= SPREAD && sim >= SIM;
+            if dbg {
+                common::info!("따라가기 {:.2} #{} 패치 {}→{} 흩어짐 {spread:.2} 닮음 {sim:.2} 옮김 ({:.1}, {:.1}) 바뀜 {:.2} → {:.2} 손 {} {}", s.t, it.id, at.len(), found.len(), d[0], d[1], part(&at), part(&found), hand_by(&at), if good { "O" } else { "x" });
+            }
+            if good && d[0].hypot(d[1]) < STILL {
+                self.last.remove(&it.id);
+                if it.pos != it.mem {
+                    out.push((it.id, Now::At(it.pos, true)));
                 }
-                let d = d.map(|x| x / n);
-                if still && d[0].hypot(d[1]) < STILL {
-                    self.last.remove(&it.id);
-                    continue;
-                }
+                continue;
+            }
+            if good && part(&found) >= NEWCHG {
                 // 키프레임 자리 가운데(마스크가 덮은 몫으로) → 화면에서 d 만큼 → 깊이로 세계 자리
                 let (mut c, mut n) = ([0f64; 2], 0.0);
                 let cover: Vec<(usize, f32)> = if it.cover.is_empty() { at.iter().map(|&p| (p, 1.0)).collect() } else { it.cover.clone() };
@@ -346,27 +406,23 @@ impl State {
                 let w0 = k.obs.world(c, med(&k.obs, &at), it.pos[2]);
                 let w1 = o.world([c[0] + d[0] as f64, c[1] + d[1] as f64], med(&o, &found), it.pos[2]);
                 if let (Some(a), Some(b)) = (w0, w1) {
-                    let now = Now::At([0, 1, 2].map(|i| it.pos[i] + b[i] - a[i]));
-                    self.last.insert(it.id, (now, 0));
+                    let p = [0, 1, 2].map(|i| it.pos[i] + b[i] - a[i]);
+                    let rest = match was {
+                        Some(Last { now: Now::At(q, _), rest, .. }) if crate::geom::norm(&crate::geom::sub(&p, &q)) <= SETTLE_M => rest + 1,
+                        _ => 0,
+                    };
+                    let now = Now::At(p, rest >= SETTLE_N);
+                    self.last.insert(it.id, Last { now, miss: 0, rest });
                     out.push((it.id, now));
+                    continue;
                 }
-                continue;
             }
-            // 안 보임: 그 자리 앞을 가린 것이 없으면 없어짐, 가렸으면 마지막 자리 그대로
-            let front = match (med(&k.obs, &at), med(&o, &at)) {
-                (Some(a), Some(b)) => b < a - 0.015,
-                (None, Some(b)) => o.world([(at[0] % self.pw) as f64, (at[0] / self.pw) as f64], Some(b), 0.0).is_some_and(|q| q[2] > it.pos[2] + 0.03),
-                (_, None) => true, // 깊이가 빈 장면으로는 모름
-            };
-            let miss = was.map_or(0, |w| w.1);
-            let now = match was {
-                Some((Now::Gone, _)) => Some(Now::Gone),
-                _ if still && !front && miss + 1 >= GONE_N => Some(Now::Gone),
-                Some((a, _)) if a != Now::At(it.pos) => Some(a),
-                _ => None,
-            };
-            self.last.insert(it.id, (now.unwrap_or(Now::At(it.pos)), if still && !front { miss + 1 } else { 0 }));
-            out.extend(now.map(|n| (it.id, n)));
+            // 믿을 짝이 없음: 둘레에 손이 없으면 없어짐, 있으면 앞서 낸 것 그대로
+            let seen = at.iter().filter(|&&p| o.dep[p] > 0.0).count() * 3 >= at.len();
+            let miss = if seen && !hand_by(&at) { was.map_or(0, |w| w.miss) + 1 } else { 0 };
+            let now = if miss >= GONE_N { Some(Now::Gone) } else { keep };
+            self.last.insert(it.id, Last { now: now.unwrap_or(Now::At(it.pos, false)), miss, rest: 0 });
+            out.extend(now.filter(|n| *n == Now::Gone || !matches!(n, Now::At(p, _) if *p == it.mem)).map(|n| (it.id, n)));
         }
         out
     }
@@ -464,7 +520,7 @@ mod tests {
     fn keyed() -> State {
         let mut s = State { pw: 20, ph: 15, ..Default::default() };
         let cover = (5..8).flat_map(|y| (5..8).map(move |x| (y * 20 + x, 1.0))).collect();
-        s.set_key(&shot(0.0, &[(CUP, 260, 200)]), vec![Item { id: 7, pos: [-0.06, 0.03, 0.02], cover }], &[], &[]);
+        s.set_key(&shot(0.0, &[(CUP, 260, 200)]), vec![Item { id: 7, pos: [-0.06, 0.03, 0.02], mem: [-0.06, 0.03, 0.02], cover }], &[], &[]);
         s
     }
 
@@ -476,15 +532,54 @@ mod tests {
         // 오른쪽으로 4 패치(128 화소, 깊이 0.26 m 에서 55 mm)
         let (ti, ts) = top(CUP, Some([4, 0]));
         let r = s.step(&shot(0.2, &[([9, 5, 12, 8], 260, 200)]), &ti, &ts);
-        let [(7, Now::At(p))] = r[..] else { panic!("{r:?}") };
+        let [(7, Now::At(p, false))] = r[..] else { panic!("{r:?}") };
         assert!((p[0] - (-0.06 + 0.0555)).abs() < 0.003 && (p[1] - 0.03).abs() < 0.003 && (p[2] - 0.02).abs() < 0.003, "{p:?}");
     }
 
     #[test]
-    fn taken_object_goes_in_two_frames_but_a_covered_one_stays() {
+    fn hand_that_draws_the_labels_moves_nothing() {
+        // 손이 가리는 동안 번호가 손의 패치에 흩어져 붙음(짝지은 자리가 제각각)
+        let mut s = keyed();
+        let (mut ti, ts) = top(CUP, None);
+        for (n, p) in [63usize, 70, 105, 108, 124, 147, 169, 190].into_iter().enumerate() {
+            ti[p * TOPK] = ((5 + n / 3) * 20 + 5 + n % 3) as i32;
+        }
+        for i in 1..9 {
+            assert!(s.step(&shot(0.1 * i as f64, &[([3, 3, 12, 12], 150, 120)]), &ti, &ts).is_empty());
+        }
+    }
+
+    #[test]
+    fn rested_object_is_settled() {
+        let mut s = keyed();
+        let (ti, ts) = top(CUP, Some([4, 0]));
+        let mut last = None;
+        for i in 0..=SETTLE_N {
+            last = s.step(&shot(0.1 * i as f64, &[([9, 5, 12, 8], 260, 200)]), &ti, &ts).pop();
+        }
+        assert!(matches!(last, Some((7, Now::At(_, true)))), "{last:?}");
+    }
+
+    #[test]
+    fn moving_camera_moves_no_object() {
+        // 팔이 카메라를 옮기는 동안(자세 10 mm · 화면 4 패치) 물체는 그대로, 없어짐도 내지 않음
+        for by in [Some([4, 0]), None] {
+            let (mut s, (ti, ts)) = (keyed(), top(CUP, by));
+            for i in 1..9 {
+                let mut f = shot(0.1 * i as f64, &[([9, 5, 12, 8], 260, 200)]);
+                f.p[0] = 0.01;
+                assert!(s.step(&f, &ti, &ts).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn taken_object_goes_in_a_few_frames_but_a_covered_one_stays() {
         let none = top(CUP, None);
         let mut s = keyed();
-        assert!(s.step(&shot(0.1, &[]), &none.0, &none.1).is_empty());
+        for _ in 1..GONE_N {
+            assert!(s.step(&shot(0.1, &[]), &none.0, &none.1).is_empty());
+        }
         assert_eq!(s.step(&shot(0.2, &[]), &none.0, &none.1), vec![(7, Now::Gone)]);
         // 손이 앞을 가림(깊이 0.15 m): 몇 장이 지나도 그대로
         let mut s = keyed();
