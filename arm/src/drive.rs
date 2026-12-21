@@ -2469,6 +2469,9 @@ struct Sess<'m> {
     /// `--memory` 기억 폴더의 물체(실물 팔이 가질 모양)
     mem: Vec<MemObj>,
     mem_dir: Option<PathBuf>,
+    /// 기억의 바닥 높이 · 읽은 view.json 의 고친 시각(바뀌면 명령 앞에서 다시 읽음)
+    mem_floor: f64,
+    mem_stamp: Option<std::time::SystemTime>,
     /// 마지막 `grasps` 의 후보(`goal.grasp: "g3"`)
     grasps: Vec<Decl>,
 }
@@ -2486,6 +2489,30 @@ struct MemObj {
     shape: Shape,
     geo: Geo,
     matched: Option<usize>,
+}
+
+/// 기억 폴더 view.json 의 고친 시각
+fn view_stamp(dir: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(dir.join("view.json")).and_then(|m| m.modified()).ok()
+}
+
+impl Sess<'_> {
+    /// `--memory` 의 view.json 이 바뀌었으면 기억 물체를 다시 읽는다(명령마다 앞에서: 나중에 지도에 들어온 물체도 찾음)
+    fn refresh_mem(&mut self) {
+        let Some(d) = self.mem_dir.clone() else { return };
+        let st = view_stamp(&d);
+        if st.is_none() || st == self.mem_stamp {
+            return;
+        }
+        match load_memory(&d, self.mem_floor, &self.rest) {
+            Ok(m) => {
+                eprintln!("drive: memory {} changed, reloaded: {} objects (was {})", d.display(), m.len(), self.mem.len());
+                self.mem = m;
+                self.mem_stamp = st;
+            }
+            Err(e) => eprintln!("drive: memory {} changed but could not be read ({e}); keeping the last one", d.display()),
+        }
+    }
 }
 
 /// 기억 폴더의 물체 메쉬(view.json 의 objects, 사라진 것 빼고). floor_z = 기억의 바닥 높이(책상 윗면)
@@ -3711,6 +3738,7 @@ fn line(s: &mut Sess, l: &str, quit: &mut bool) -> Option<String> {
         Ok(v) => v,
         Err(e) => return Some(json!({"ok": false, "error": format!("JSON: {e}")}).to_string()),
     };
+    s.refresh_mem();
     let mut one = |a: &Value| -> Value {
         if a.get("cmd").and_then(Value::as_str) == Some("quit") {
             *quit = true;
@@ -3834,6 +3862,8 @@ pub fn run(o: &Opt) -> Result<(), String> {
         phys_wall: 0.0,
         mem,
         mem_dir: o.memory.clone(),
+        mem_floor: o.floor_z,
+        mem_stamp: o.memory.as_ref().and_then(|d| view_stamp(d)),
         grasps: vec![],
     };
     s.reset();
