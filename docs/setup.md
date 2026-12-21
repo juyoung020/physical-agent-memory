@@ -173,4 +173,5 @@ Moving the arm from PAM (`pam-arm pick-real`) is described in [real-arm.md](real
 | `librealsense 2.59.2 or a newer 2.x is needed, found only 2.58.4 at ...` · `librealsense 2.59.2 not found` | Windows: install the SDK v2.59.2; Linux: build it as in section 5 (or pass `--lib`). |
 | `cannot load librealsense: <path>` | Install the RealSense SDK or pass `--lib`. |
 | `127.0.0.1:8092 is already in use by PID <n> (<program>) on <address>` | Stop that program (`taskkill /PID <n>`, Linux `kill <n>`) or use another port (`--port`, `--serve <port>`). |
+| `rs2_create_device: failed to set power state; your user cannot open the D435: install the RealSense udev rules ...` (Linux) | Run `sudo ./scripts/setup_udev_rules.sh` in the librealsense source folder (it writes `/etc/udev/rules.d/99-realsense-libusb.rules`), then unplug and replug the D435 (section 5). |
 | `no RealSense camera found` | Check the USB cable; close other programs that use the camera (RealSense Viewer). |

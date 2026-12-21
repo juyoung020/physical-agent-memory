@@ -343,6 +343,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- On Linux, opening the D435 without the RealSense udev rules ("failed to set power state", permission denied) says to install them and replug the camera.
 - The viewer port check looks only at the address the viewer binds (default 127.0.0.1): `tailscale serve` on the tailnet address:8092 no longer stops `pam-arm live`.
 - `grasps` and `draft` find pinches across the narrow side of a long flat object (a 170 × 28 × 7 mm bag had none): the moving jaw closes on it with its lower part.
 - `pam-arm drive --memory` reads the memory folder again when it changes, so objects that a live map adds later are found.
