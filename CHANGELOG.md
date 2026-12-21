@@ -192,6 +192,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm camera` asks each librealsense it finds for its version and loads the first 2.59+ one, also on Linux (`~/opt` source builds, `/usr/local/lib`, `/usr/lib`, ROS); with only an older one it names it and says what to do ([docs/setup.md](docs/setup.md#software)).
 - The build finds the CUDA Toolkit (`CUDA_PATH`, `nvcc` on `PATH`, the default install folders) and builds the kernels for the GPUs `nvidia-smi` reports; a missing MuJoCo 4.0.1 is downloaded into `models/mujoco-4.0.1` ([docs/setup.md](docs/setup.md#1-what-the-pc-needs)).
 - On an arm stream the desk height is measured from depth (the lowest dense flat surface near `--floor-z`) and logged; objects are cut from the measured desk instead of the fixed `--floor-z` ([docs/objects.md](docs/objects.md#desk-height)).
+- Pieces of a large object keep its name: the size penalty for "too small" is capped (keyboard pieces read `keyboard`, not `keys`).
 - Cable, paper and toothpaste keep their names when only a piece is seen (lower size bounds 2, 3 and 5 cm).
 - Names with `--embed radio` pool the masks on the GPU: 2 ms a keyframe instead of 66–94 ms on the CPU.
 - **호환 변경:** the arm model is in the repository (`kin/so101/so101_task_robot.xml`, its meshes fetched by `pam-arm models fetch`) and is the default `--robot` in place of `~/skillarm/models/so101/so101_task_robot.xml`.

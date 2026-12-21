@@ -129,6 +129,8 @@ pub struct Size {
 /// 크기가 맞지 않는 이름의 코사인 감점: SIZE_W × ln(벗어난 배율). 물체 사진은 크기를 모른다(머그를 위에서 보면 양동이 · 그릇,
 /// 상자 앞면은 책 · 봉투 · 포스터): 잰 크기로 그런 이름을 밀어낸다. 수치는 docs/objects.md
 pub const SIZE_W: f32 = 0.2;
+/// 너무 작다는 감점의 상한(ln 배율, SIZE_W 를 곱하면 코사인 0.04)
+pub const SIZE_LO_MAX: f32 = 0.2;
 /// 모델 깊이는 물체를 작게 잰다(가장자리가 뒤로 번져 잘림, 재생에서 진짜의 약 0.8): 아래 끝은 이만큼 넉넉히
 pub const SIZE_LO_SLACK: f32 = 1.25;
 
@@ -145,8 +147,9 @@ impl Size {
         let mut e = ext.map(|x| x as f32);
         e.sort_by(f32::total_cmp);
         let l = e[2].max(1e-3);
+        // 너무 작다는 감점은 SIZE_LO_MAX 까지: 손목 카메라는 큰 물체를 조각으로 자주 본다(키보드 조각 2–5 cm 가 keys · keypad 이던 것)
         if l < self.lo / SIZE_LO_SLACK {
-            d += (self.lo / SIZE_LO_SLACK / l).ln();
+            d += (self.lo / SIZE_LO_SLACK / l).ln().min(SIZE_LO_MAX);
         }
         if l > self.hi {
             d += (l / self.hi).ln();
