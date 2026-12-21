@@ -16,9 +16,13 @@ pub fn dirs() -> Vec<PathBuf> {
         }
     }
     c.push(PathBuf::from("models"));
-    // 실행 파일 위 저장소(Cargo.toml 이 있는 가장 가까운 위 폴더)의 models/: 다른 폴더에서 띄워도 찾음
+    // 실행 파일 위 저장소(Cargo.toml 이 있는 가장 가까운 위 폴더)의 models/: 다른 폴더에서 띄워도 찾음. 그 저장소가 git worktree 면 본 저장소의 models/ 도
     if let Some(r) = std::env::current_exe().ok().and_then(|e| e.ancestors().skip(1).find(|p| p.join("Cargo.toml").is_file()).map(Path::to_path_buf)) {
         c.push(r.join("models"));
+        c.extend(main_checkout(&r).map(|m| m.join("models")));
+    }
+    if let Some(r) = std::env::current_dir().ok().and_then(|d| d.ancestors().find(|p| p.join("Cargo.toml").is_file()).map(Path::to_path_buf)) {
+        c.extend(main_checkout(&r).map(|m| m.join("models")));
     }
     c.push(PathBuf::from(if cfg!(windows) { "C:/ondevice/models" } else { "/mnt/c/ondevice/models" }));
     let mut out: Vec<PathBuf> = vec![];
@@ -28,6 +32,17 @@ pub fn dirs() -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// git worktree 뿌리면 그 본 저장소 뿌리: `.git` 파일의 `gitdir:` → 그 안 `commondir`(없으면 `../..`) → 그 부모(kin::main_checkout 과 같은 규칙)
+pub fn main_checkout(root: &Path) -> Option<PathBuf> {
+    let g = std::fs::read_to_string(root.join(".git")).ok()?;
+    let gitdir = PathBuf::from(g.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim());
+    let gitdir = if gitdir.is_absolute() { gitdir } else { root.join(gitdir) };
+    let common = std::fs::read_to_string(gitdir.join("commondir")).map(|c| c.trim().to_string()).unwrap_or_else(|_| "../..".into());
+    let common = gitdir.join(common);
+    let main = common.canonicalize().unwrap_or(common).parent()?.to_path_buf();
+    main.join("Cargo.toml").is_file().then_some(main)
 }
 
 fn same(a: &Path, b: &Path) -> bool {
