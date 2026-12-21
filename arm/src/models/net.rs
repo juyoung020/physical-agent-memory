@@ -8,6 +8,8 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 pub struct Net {
     agent: ureq::Agent,
     token: Option<String>,
+    /// 토큰을 거절당해 토큰 없이 다시 받은 것을 알렸음(한 번만)
+    told: std::sync::atomic::AtomicBool,
 }
 
 /// 사용자의 Hugging Face 토큰(환경 변수 · `hf auth login` 토큰 파일). 저장소에는 두지 않는다
@@ -68,16 +70,38 @@ impl Net {
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_per_read(Some(Duration::from_secs(120)))
             .build();
-        Net { agent: ureq::Agent::new_with_config(cfg), token: hf_token() }
+        Net { agent: ureq::Agent::new_with_config(cfg), token: hf_token(), told: Default::default() }
     }
 
     pub fn has_token(&self) -> bool {
         self.token.is_some()
     }
 
+    /// 받기. Hugging Face 가 토큰을 거절하면(401 · 403: 만료 · 잘못된 토큰) 토큰 없이 한 번 더 묻는다(공개 파일은 그대로 받힘)
     fn get(&self, url: &str, range: Option<(u64, Option<u64>)>) -> Result<ureq::http::Response<ureq::Body>, String> {
+        let with = is_hf(url) && self.token.is_some();
+        match self.get_with(url, range, with) {
+            Err((st, _)) if with && (st == 401 || st == 403) => match self.get_with(url, range, false) {
+                Ok(r) => {
+                    if !self.told.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!("  note: Hugging Face refused your token (HTTP {st}: expired or revoked?); public files are downloaded without it. Gated files (facebook/sam3) need a new read token: https://huggingface.co/settings/tokens");
+                    }
+                    Ok(r)
+                }
+                Err((st2, _)) if st2 == 401 || st2 == 403 => {
+                    let repo = url.trim_start_matches("https://huggingface.co/").split("/resolve/").next().unwrap_or("");
+                    Err(format!("{url}: HTTP {st} with your Hugging Face token and HTTP {st2} without it: make a new read token at https://huggingface.co/settings/tokens with the account that accepted the license at https://huggingface.co/{repo}, and set HF_TOKEN to it (docs/setup.md)"))
+                }
+                Err((_, e)) => Err(e),
+            },
+            r => r.map_err(|e| e.1),
+        }
+    }
+
+    /// 한 번 묻기(토큰을 붙일지 with). 실패는 (HTTP 상태, 0 = 연결 실패, 알림)
+    fn get_with(&self, url: &str, range: Option<(u64, Option<u64>)>, with: bool) -> Result<ureq::http::Response<ureq::Body>, (u16, String)> {
         let mut r = self.agent.get(url);
-        if is_hf(url) {
+        if with {
             if let Some(t) = &self.token {
                 r = r.header("Authorization", &format!("Bearer {t}"));
             }
@@ -88,22 +112,22 @@ impl Net {
                 None => format!("bytes={a}-"),
             });
         }
-        let resp = r.call().map_err(|e| format!("{url}: {e}"))?;
+        let resp = r.call().map_err(|e| (0, format!("{url}: {e}")))?;
         let st = resp.status().as_u16();
         if st == 401 || st == 403 {
-            return Err(if is_hf(url) {
+            return Err((st, if is_hf(url) {
                 let repo = url.trim_start_matches("https://huggingface.co/").split("/resolve/").next().unwrap_or("");
-                if self.token.is_some() {
+                if with {
                     format!("{url}: HTTP {st}: your Hugging Face token has no access; accept the license at https://huggingface.co/{repo} with the same account")
                 } else {
                     format!("{url}: HTTP {st}: gated; accept the license at https://huggingface.co/{repo}, then set HF_TOKEN to a read token (docs/setup.md)")
                 }
             } else {
                 format!("{url}: HTTP {st}")
-            });
+            }));
         }
         if !(200..300).contains(&st) {
-            return Err(format!("{url}: HTTP {st}"));
+            return Err((st, format!("{url}: HTTP {st}")));
         }
         Ok(resp)
     }

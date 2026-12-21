@@ -2,7 +2,7 @@
 //!
 //! - `pam-arm models` · `models check [--remote]`: 파일마다 있는지 · 어디서 찾았는지(모델은 common::models 차례), `--remote` 면 원본 주소의 크기도 묻는다.
 //! - `pam-arm models fetch [--optional] [--only <글,…>] [--to <폴더>] [--src <체크포인트>]`: 없는 것만 받는다(`--only`: 경로에 그 글이 든 것만,
-//!   `--src`: 손으로 받아 둔 원본 체크포인트에서 바꿈). 모델은 `--to`, 없으면 `$ONDEVICE_MODELS`, 없으면 저장소 `models/` 에.
+//!   `--src`: 손으로 받아 둔 원본 체크포인트에서 바꾸거나 받아 둔 파일을 넣음. Hugging Face 캐시에 같은 파일이 있으면 그것을 씀). 모델은 `--to`, 없으면 `$ONDEVICE_MODELS`, 없으면 저장소 `models/` 에.
 //!   받은 파일은 크기와 sha256 을 맞춰 본다. 바꿔야 하는 것(체크포인트 안 일부 텐서)은 바이트 구간으로 필요한 텐서만 받아 safetensors 로 쓴다.
 //! - `pam-arm models ls <체크포인트 파일 | 주소>`: torch zip 체크포인트 · safetensors 의 텐서 목록(이름 · 자료형 · 모양).
 //!
@@ -45,6 +45,8 @@ enum How {
     Torch(String, Conv),
     /// zip 을 받아 폴더로 풀기(시뮬 물체: 폴더 안 `meshes/model.obj` 로 있는지 봄)
     Zip(String),
+    /// tar.gz(주소, 크기, sha256)를 받아 그 안의 파일 하나만 꺼냄
+    TarMember(String, u64, &'static str, &'static str),
     /// 저장소에 들어 있음(받을 것 없음)
     InRepo,
 }
@@ -82,6 +84,8 @@ const SO_ARM100: &str = "141aea7bcac2744d92998e30268c413202a56f96";
 /// AdaPoinTr PCN 가중치(PoinTr README 의 Google Drive 공개 링크, MIT)
 const ADAPOINTR_URL: &str = "https://drive.usercontent.google.com/download?id=17pE2U2T2k4w1KfmDbL6U-GkEwD-duTaF&export=download&confirm=t";
 const FASTSAM_URL: &str = "https://github.com/ultralytics/assets/releases/download/v8.3.0/FastSAM-x.pt";
+/// 리눅스 ONNX Runtime(공식 릴리스, MIT): ort 크레이트가 실행 때 읽는 판(common::ort::MIN_MINOR 이상)
+const ORT_TGZ: (&str, u64, &str) = ("https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-linux-x64-1.31.0.tgz", 11408003, "cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57");
 
 /// C-RADIOv4 학습 체크포인트(.pth.tar, F32) → 선생마다 적응 머리, F16 (docs/identity.md 'Backbone'):
 /// `state_dict._feature_projections.<선생>.*` → `adaptor.<선생>.feat.*`, `state_dict._heads.<선생>.*` → `adaptor.<선생>.head.*`
@@ -207,6 +211,18 @@ fn items() -> Vec<Item> {
         Item { rel: "siglip2-base-patch32-256/text_model_fp16.onnx".into(), base: Models, group: Optional, size: 564862230, sha256: "3f8149272095410332433ca84f2c99611ed4679429eff43fbf3983ea15664ef3", how: How::Url(hf(SIGLIP2B.0, SIGLIP2B.1, "onnx/text_model_fp16.onnx")), what: "SigLIP2-base text tower (viewer text search)" },
         Item { rel: "siglip2-base-patch32-256/tokenizer.json".into(), base: Models, group: Optional, size: 34363039, sha256: "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322", how: How::Url(hf(SIGLIP2B.0, SIGLIP2B.1, "tokenizer.json")), what: "SigLIP2 tokenizer (viewer text search)" },
     ];
+    // 리눅스만: 윈도우는 ONNX Runtime 이 실행 파일에 들어 있다
+    if cfg!(not(windows)) {
+        v.push(Item {
+            rel: "onnxruntime/libonnxruntime.so.1.31.0".into(),
+            base: Models,
+            group: Optional,
+            size: 29345384,
+            sha256: "469849977cb60744ea160927e1a3a0643fd4c55c0aff743251c6d293402e334e",
+            how: How::TarMember(ORT_TGZ.0.into(), ORT_TGZ.1, ORT_TGZ.2, "onnxruntime-linux-x64-1.31.0/lib/libonnxruntime.so.1.31.0"),
+            what: "ONNX Runtime 1.31.0 for Linux (ONNX models: viewer text search, --seg FastSAM photo vectors)",
+        });
+    }
     for (f, size, sha) in STL {
         v.push(Item {
             rel: format!("kin/so101/assets/{f}"),
@@ -259,7 +275,7 @@ fn mb(n: u64) -> String {
 
 fn source(it: &Item) -> String {
     match &it.how {
-        How::Url(u) | How::Torch(u, _) | How::Zip(u) => u.clone(),
+        How::Url(u) | How::Torch(u, _) | How::Zip(u) | How::TarMember(u, ..) => u.clone(),
         How::Tensors(us, _) => us.join(" + "),
         How::InRepo => "in the repository".into(),
     }
@@ -289,7 +305,7 @@ fn check(v: &[String]) -> Result<(), String> {
             if let (Some(n), None) = (&net, &p) {
                 // 원본에 크기를 물어 받을 수 있는지 본다(통째 받기만: 구간 받기 · zip 은 원본 크기)
                 let first = match &it.how {
-                    How::Url(u) | How::Torch(u, _) | How::Zip(u) => Some(u.clone()),
+                    How::Url(u) | How::Torch(u, _) | How::Zip(u) | How::TarMember(u, ..) => Some(u.clone()),
                     How::Tensors(us, _) => us.first().cloned(),
                     How::InRepo => None,
                 };
@@ -322,7 +338,27 @@ fn fetch_one(net: &Net, it: &Item, to: &Path, local: Option<&Path>) -> Result<Pa
     };
     match &it.how {
         How::InRepo => Err(format!("{}: missing from the repository; restore it with `git checkout -- {}`", dest.display(), it.rel)),
-        How::Url(u) => net.download(u, &dest, it.size, it.sha256).map(|_| dest),
+        How::Url(u) => match local.map(Path::to_path_buf).or_else(|| hf_cached(u, it.size)) {
+            // 손으로 받아 둔 파일(--src) · Hugging Face 캐시(다른 프로그램이 받아 둔 것)가 있으면 그것을 넣고 확인
+            Some(src) => copy_in(&src, &dest, it).map(|_| dest),
+            None => net.download(u, &dest, it.size, it.sha256).map(|_| dest),
+        },
+        How::TarMember(u, size, sha, member) => {
+            let tmp = PathBuf::from(format!("{}.tgz.part", dest.display()));
+            net.download(u, &tmp, *size, sha)?;
+            let f = std::fs::File::open(&tmp).map_err(|e| e.to_string())?;
+            let bytes = untar_member(flate2::read::GzDecoder::new(f), member)?.ok_or_else(|| format!("{u}: no {member} in the archive"))?;
+            if let Some(p) = dest.parent() {
+                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&dest, &bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
+            std::fs::remove_file(&tmp).ok();
+            let got = net::sha256_file(&dest)?;
+            if bytes.len() as u64 != it.size || got != it.sha256 {
+                return Err(format!("{}: unpacked file differs ({} bytes, sha256 {got})", dest.display(), bytes.len()));
+            }
+            Ok(dest)
+        }
         How::Zip(u) => {
             let tmp = PathBuf::from(format!("{}.zip.part", dest.display()));
             net.download(u, &tmp, 0, "")?;
@@ -377,6 +413,37 @@ fn fetch_one(net: &Net, it: &Item, to: &Path, local: Option<&Path>) -> Result<Pa
     }
 }
 
+/// Hugging Face 캐시(`$HF_HUB_CACHE`, `$HF_HOME/hub`, ~/.cache/huggingface/hub)에 같은 저장소 · 같은 크기의 그 파일이 있으면 그 경로
+fn hf_cached(u: &str, size: u64) -> Option<PathBuf> {
+    let rest = u.strip_prefix("https://huggingface.co/")?;
+    let (repo, file) = rest.split_once("/resolve/")?;
+    let file = file.split_once('/')?.1;
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)?;
+    let hub = std::env::var_os("HF_HUB_CACHE").map(PathBuf::from).or_else(|| std::env::var_os("HF_HOME").map(|h| PathBuf::from(h).join("hub"))).unwrap_or_else(|| home.join(".cache").join("huggingface").join("hub"));
+    let snaps = hub.join(format!("models--{}", repo.replace('/', "--"))).join("snapshots");
+    std::fs::read_dir(snaps).ok()?.flatten().map(|e| e.path().join(file)).find(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == size || size == 0))
+}
+
+/// 있는 파일 src 를 dest 에(같은 디스크면 하드 링크, 아니면 복사) 넣고 크기 · sha256 확인
+fn copy_in(src: &Path, dest: &Path, it: &Item) -> Result<(), String> {
+    println!("  from {}", src.display());
+    if let Some(p) = dest.parent() {
+        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    let _ = std::fs::remove_file(dest);
+    let real = src.canonicalize().unwrap_or_else(|_| src.to_path_buf());
+    if std::fs::hard_link(&real, dest).is_err() {
+        std::fs::copy(&real, dest).map_err(|e| format!("{} → {}: {e}", src.display(), dest.display()))?;
+    }
+    let size = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+    let sha = if it.sha256.is_empty() { String::new() } else { net::sha256_file(dest)? };
+    if (it.size > 0 && size != it.size) || sha != it.sha256 {
+        let _ = std::fs::remove_file(dest);
+        return Err(format!("{}: not the expected file ({size} bytes, sha256 {sha}; expected {} bytes, {})", src.display(), it.size, it.sha256));
+    }
+    Ok(())
+}
+
 /// Google Drive 가 파일 대신 안내 쪽(받기 한도 초과 등)을 줄 때: 브라우저로 받아 `--src` 로 넘기는 길을 알림
 fn hint(u: &str, e: String) -> String {
     if u.contains("drive.usercontent.google.com") && (e.contains("not a zip") || e.contains("byte range")) {
@@ -414,8 +481,8 @@ fn fetch(v: &[String]) -> Result<(), String> {
         .filter(|it| if only.is_empty() { it.group == Group::Default || optional } else { only.iter().any(|o| it.rel.contains(o)) })
         .filter(|it| present(it).is_none())
         .collect();
-    if local.is_some() && (todo.len() != 1 || !matches!(todo[0].how, How::Torch(..))) {
-        return Err("--src <checkpoint> needs --only selecting exactly one missing converted file (e.g. --only adapointr)".into());
+    if local.is_some() && (todo.len() != 1 || !matches!(todo[0].how, How::Torch(..) | How::Url(_))) {
+        return Err("--src <file> needs --only selecting exactly one missing file (e.g. --only adapointr, --only sam3/model.safetensors)".into());
     }
     if todo.is_empty() {
         println!("nothing to fetch: all {} files present", if optional { "default and optional" } else { "default" });
@@ -444,6 +511,28 @@ fn fetch(v: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// tar 묶음에서 이름이 name 인 보통 파일 하나의 내용(ustar 머리: 이름 0..100 + 앞 이름 345..500, 크기 8 진수 124..136, 종류 156)
+fn untar_member(mut r: impl std::io::Read, name: &str) -> Result<Option<Vec<u8>>, String> {
+    let mut h = [0u8; 512];
+    loop {
+        if r.read_exact(&mut h).is_err() || h.iter().all(|&b| b == 0) {
+            return Ok(None);
+        }
+        let s = |a: usize, b: usize| String::from_utf8_lossy(&h[a..b]).trim_end_matches('\0').to_string();
+        let full = match s(345, 500) {
+            p if p.is_empty() => s(0, 100),
+            p => format!("{p}/{}", s(0, 100)),
+        };
+        let size = u64::from_str_radix(s(124, 136).trim(), 8).map_err(|_| format!("bad tar header for {full}"))?;
+        let mut body = vec![0u8; size.div_ceil(512) as usize * 512];
+        r.read_exact(&mut body).map_err(|e| format!("tar {full}: {e}"))?;
+        if full == name && matches!(h[156], b'0' | 0) {
+            body.truncate(size as usize);
+            return Ok(Some(body));
+        }
+    }
+}
+
 /// 체크포인트 · safetensors 의 텐서 목록
 fn ls(v: &[String]) -> Result<(), String> {
     let what = v.get(1).ok_or("pam-arm models ls <checkpoint file | URL>")?;
@@ -468,5 +557,30 @@ pub fn run(v: &[String]) -> Result<(), String> {
         Some("fetch") => fetch(v),
         Some("ls") => ls(&v[1..]),
         Some(x) => Err(format!("pam-arm models: unknown '{x}' (check [--remote] | fetch [--optional] [--only <text,...>] [--to <dir>] [--src <checkpoint>] | ls <checkpoint>)")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// ustar 머리 하나 + 내용
+    fn entry(name: &str, body: &[u8], kind: u8) -> Vec<u8> {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        let size = format!("{:011o}\0", body.len());
+        h[124..136].copy_from_slice(size.as_bytes());
+        h[156] = kind;
+        let mut v = h.to_vec();
+        v.extend_from_slice(body);
+        v.resize(512 + body.len().div_ceil(512) * 512, 0);
+        v
+    }
+    #[test]
+    fn untar_member_picks_the_named_file() {
+        let mut t = entry("ort/lib/libonnxruntime.so.1", b"", b'2');
+        t.extend(entry("ort/lib/other", &[7u8; 700], b'0'));
+        t.extend(entry("ort/lib/libonnxruntime.so.1.31.0", b"hello", b'0'));
+        t.extend([0u8; 1024]);
+        assert_eq!(super::untar_member(&t[..], "ort/lib/libonnxruntime.so.1.31.0").unwrap().as_deref(), Some(&b"hello"[..]));
+        assert_eq!(super::untar_member(&t[..], "ort/lib/nope").unwrap(), None);
     }
 }

@@ -7,6 +7,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Added
 - The viewer's text search finds RADIO-named objects by picture with SigLIP2-giant name and phrase vectors made ahead of time (English and Korean), without a text tower ([docs/identity.md](docs/identity.md#names-from-the-same-radio-pass)).
+- On Linux the programs find ONNX Runtime 1.31+ by themselves (model folders, `~/opt`, `/usr/lib`, ROS) or name the one that is too old, and `pam-arm models fetch --only onnxruntime` fetches it; the viewer text search falls back to its built-in encoder without it.
+- `pam-arm live`: the live desk map from the real arm in one command (servo and camera servers in, memory `data/memory/desk` and viewer on 8092 out), the same in cmd, PowerShell and bash.
 - The lab1126 trolley replay levels its map with the recording's IMU and puts the floor at the trolley's camera height ([docs/realbench.md](docs/realbench.md#gravity-and-floor-height-datareallab1126-not-in-git)).
 - One setup guide from a fresh clone on Windows to the sim demo and the real arm's live map ([docs/setup.md](docs/setup.md)).
 - `pam-arm models` lists the model files, arm meshes and sim objects the default pipeline and the simulation need and where each was found; `pam-arm models fetch` downloads the missing ones from their official sources, checks size and SHA-256, and converts the RADIO adaptor heads, the SigLIP2-giant pooling head, AdaPoinTr and FastSAM-x from their checkpoints.
@@ -177,6 +179,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- `pam-arm camera` asks each librealsense it finds for its version and loads the first 2.59+ one, also on Linux (`~/opt` source builds, `/usr/local/lib`, `/usr/lib`, ROS); with only an older one it names it and says what to do ([docs/setup.md](docs/setup.md#software)).
+- The build finds the CUDA Toolkit (`CUDA_PATH`, `nvcc` on `PATH`, the default install folders) and builds the kernels for the GPUs `nvidia-smi` reports; a missing MuJoCo 4.0.1 is downloaded into `models/mujoco-4.0.1` ([docs/setup.md](docs/setup.md#1-what-the-pc-needs)).
+- On an arm stream the desk height is measured from depth (the lowest dense flat surface near `--floor-z`) and logged; objects are cut from the measured desk instead of the fixed `--floor-z` ([docs/objects.md](docs/objects.md#desk-height)).
 - **호환 변경:** the arm model is in the repository (`kin/so101/so101_task_robot.xml`, its meshes fetched by `pam-arm models fetch`) and is the default `--robot` in place of `~/skillarm/models/so101/so101_task_robot.xml`.
 - `pam-arm camera` finds `realsense2.dll` in the RealSense SDK 2.0 install folder without `PAM_REALSENSE`.
 - A missing model file, arm mesh, sim object, MuJoCo or CUDA Toolkit stops with one line naming the file and the command that fetches it.
@@ -337,6 +342,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Black or shiny objects the depth camera gives no depth for (a black bolt) are placed on the desk height around them instead of being dropped.
 - A hand is kept out of the objects also when it crosses the photo fast enough to leave holes in the depth.
 - The desk viewer's map follows the camera at frame rate where something changed: while the wrist camera rests, a hand or an object that came, went or moved replaces the map there and nothing is drawn over the rest (switch "Live changes", on by default; it was off for the arm).
+- `ondevice` saves its memory folder and ends on Ctrl-C, SIGINT and SIGTERM, also when started in the background; a viewer port already in use stops it at once with the program that holds the port.
+- `pam-arm models fetch` with an expired Hugging Face token downloads the public files without it and says so; files in the Hugging Face cache or given with `--src` are used instead of downloading.
+- `cargo build -p ondevice` on its own links on Linux (Ubuntu 22.04): every crate loads ONNX Runtime at run time there.
 - `ondevice --help` (and `-h`, or no arguments) lists every command and option; a missing `--out` is a one-line message instead of a crash.
 - A flat object (chopstick sleeve, paper) that was seen for long is no longer forgotten as a ghost as soon as it is taken away, so it can be linked to its new place.
 - The viewer's reset and level buttons and its object search work again: they stopped on a script error, with the button spinning forever.

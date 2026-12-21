@@ -8,6 +8,7 @@
 //! 지도·트래커는 누적식(maps.rs): 키프레임마다 새 점만 해시 칸에 더하고, 기록은 칸을 한 번 훑기만 한다.
 //! 깊이는 센서 실측(스트림 · TUM Kinect)을 쓴다.
 mod depth;
+mod desk;
 mod dyngraph;
 mod embed;
 mod geom;
@@ -1504,6 +1505,8 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
         events.resume(&mem, r.events);
     }
     let mut z0: Option<f64> = a.floor_z;
+    // --floor-z: 책상 면은 깊이에서 잰다(desk.rs), 받은 값은 처음 값
+    let mut desk = desk::Desk::new(a.floor_z.unwrap_or(0.0));
     let mut h_hold: Option<f64> = None; // 바닥 높이 원점을 다시 정하는 동안 쓰는 카메라 높이(수평 맞춤 직전 값)
     let mut z0_wait: usize = 0; // 바닥 높이 원점을 기다린 장면 수
     let mut clock = Clock::default();
@@ -1908,7 +1911,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             // 실시간 스트림: 받는 스레드가 다음 장면부터 이 회전 · 원점으로 위치를 바로 냄(이 장면은 아직 아무도 안 냈으면 아래에서)
             let pose_first = early_pose_on && POSE_FIX.lock().unwrap().replace((stream_fix, z0v)).is_none();
             let pwc = [p[0], p[1], p[2] - z0v];
-            let floor_z = pwc[2] - h_now;
             // 위치가 확인된 장면만 지도·물체에 넣는다(실패해 예측 위치뿐인 장면은 지도를 어긋나게 함).
             // 위를 보는 장면(수평 맞춘 지도에서 카메라 시선이 수평보다 LOOK_UP_DEG 넘게 위 = 천장을 보는 중)도 넣지 않는다: 점 · 물체 · 보관 모두 빼고 위치만
             let looking_up = r[2][2] > LOOK_UP_DEG.to_radians().sin();
@@ -1916,6 +1918,15 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             // 기운 채 넣은 장면은 고친 뒤에도 남아 바닥 아래로 비탈을 만든다
             let tilt_wait = !big_tilt.is_empty() && t - big_t < 1.0;
             let map_ok = leveled && !no_map && !looking_up && !tilt_wait;
+            // 이 장면의 바닥(책상) 높이: 팔 스트림 + --floor-z 면 깊이로 잰 책상 면(못 재면 앞 값), --floor-z 만이면 그 높이, 아니면 카메라 높이에서
+            let floor_z = if a.floor_z.is_some() && arm {
+                if map_ok {
+                    desk.frame(&depth, w, h, seq.k, &r, &pwc, a.min_depth, a.max_depth);
+                }
+                desk.z()
+            } else {
+                pwc[2] - h_now
+            };
             hold_frame(&mut carry, grasp.as_ref(), &r, &pwc, floor_z, &mut mem, pw.as_mut(), &mut *depth, seq.k, w);
             let had_dets = dets.is_some();
             // 물체 정체: 장면마다 등뼈 특징(분할 없는 장면은 트랙 번호만 옮김), 분할 장면은 마스크마다 트랙 · 생김새
@@ -4177,6 +4188,24 @@ fn main() {
         return embed::check(g(1), g(2), g(3));
     }
     let a = args(&argv);
+    // --serve 포트를 다른 프로그램이 쓰면 모델을 읽기 전에 알리고 끝냄
+    if let Some(m) = a.serve.as_ref().and_then(|c| common::port::busy(c.port)) {
+        eprintln!("ondevice: --serve: {m}");
+        std::process::exit(1);
+    }
+    // Ctrl-C · SIGINT · SIGTERM(백그라운드로 띄운 경우 포함): 기억 폴더를 저장하고 끝냄(두 번째 신호는 바로 끝냄)
+    {
+        let (out, mem) = (a.out.clone(), a.serve.is_some());
+        common::sig::on_stop(move || {
+            common::info!("stop signal: saving the memory folder {}", out.display());
+            out::flush_writer();
+            if mem {
+                let n = out::save(&out);
+                common::info!("기억 폴더 저장: 파일 {n} 개");
+            }
+            std::process::exit(0);
+        });
+    }
     // 결과를 늘 같게 하는 입력(밀림을 재지 않음: TUM, --stream-rate 없는 --no-drop 스트림): 사진 벡터는 기록 회차 앞에서 차례대로 반영
     let det = !(a.stream_rate > 0.0 || (a.stream.is_some() && !a.no_drop));
     out::set_layout(&a.threads);

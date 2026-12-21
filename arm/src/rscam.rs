@@ -1,5 +1,6 @@
 //! `pam-arm camera [--lib <realsense2 라이브러리>] [--check]`: 손목 D435 카메라 서버(127.0.0.1:7756). librealsense 2 의 C API 를 실행 때 불러 쓴다.
-//! 라이브러리 찾는 차례: `--lib`, `$PAM_REALSENSE`, (윈도) RealSense SDK 2.0 설치 폴더의 bin/x64/realsense2.dll, 소스 빌드 C:/tools/librealsense, 그다음 PATH.
+//! 라이브러리 찾는 차례: `--lib`, `$PAM_REALSENSE`, (윈도) RealSense SDK 2.0 설치 폴더의 bin/x64/realsense2.dll · 소스 빌드 C:/tools/librealsense,
+//! (리눅스) ~/opt 의 소스 빌드 · /usr/local/lib · /usr/lib · ROS /opt/ros/*/lib, 그다음 PATH. 판(rs2_get_api_version)이 2.59 이상인 첫 것을 쓴다.
 //! `--check`: 카메라 하나를 열어 이름 · 일련번호 · 펌웨어 · USB 종류와 한 장의 컬러 · 깊이 크기를 찍고 끝낸다(서버는 띄우지 않음).
 //!
 //! 컬러 · 깊이 640 × 480 초당 15 장(USB 2 에서도 되는 설정), 깊이는 librealsense 의 align 으로 컬러 화소에 맞춘다.
@@ -231,22 +232,117 @@ impl Frames {
     }
 }
 
-/// librealsense 후보: `--lib`, `$PAM_REALSENSE`, 설치 폴더들(있는 첫 파일), 마지막은 이름만(PATH 에서)
-fn lib_path(v: &[String]) -> String {
-    if let Some(p) = v.iter().position(|x| x == "--lib").and_then(|i| v.get(i + 1)).cloned().or_else(|| std::env::var("PAM_REALSENSE").ok()) {
-        return p;
+/// 라이브러리 판(rs2_get_api_version: 주 × 10000 + 부 × 100 + 고침). 못 읽으면 None
+fn api_version(path: &str) -> Option<c_int> {
+    let m = dl::open(path);
+    if m.is_null() {
+        return None;
     }
-    let cands: &[&str] = if cfg!(windows) {
-        &[
+    let f = dl::sym(m, "rs2_get_api_version");
+    if f.is_null() {
+        return None;
+    }
+    let f: unsafe extern "C" fn(*mut Err) -> c_int = unsafe { std::mem::transmute(f) };
+    let mut e: Err = std::ptr::null_mut();
+    let v = unsafe { f(&mut e) };
+    e.is_null().then_some(v)
+}
+
+fn ver(v: c_int) -> String {
+    format!("{}.{}.{}", v / 10000, v / 100 % 100, v % 100)
+}
+
+/// 판이 맞음: 주 판이 같고 부 판이 API_VERSION 이상
+fn compatible(v: c_int) -> bool {
+    v / 10000 == API_VERSION / 10000 && v / 100 >= API_VERSION / 100
+}
+
+/// 설치 · 소스 빌드 자리들(있는 파일만). 리눅스: ~/opt 아래 소스 빌드(librealsense*/build*), /usr/local/lib, /usr/lib, ROS /opt/ros/*/lib
+fn lib_candidates() -> Vec<String> {
+    let mut c: Vec<std::path::PathBuf> = vec![];
+    if cfg!(windows) {
+        for p in [
             "C:/Program Files (x86)/Intel RealSense SDK 2.0/bin/x64/realsense2.dll",
             "C:/Program Files (x86)/RealSense SDK 2.0/bin/x64/realsense2.dll",
             "C:/Program Files/RealSense SDK 2.0/bin/x64/realsense2.dll",
             "C:/tools/librealsense/build/Release/realsense2.dll",
-        ]
+        ] {
+            c.push(p.into());
+        }
     } else {
-        &[]
-    };
-    cands.iter().find(|p| std::path::Path::new(p).is_file()).map(|p| p.to_string()).unwrap_or_else(|| if cfg!(windows) { "realsense2.dll" } else { "librealsense2.so" }.into())
+        let mut dirs: Vec<std::path::PathBuf> = vec![];
+        // 소스 빌드: ~/opt/<librealsense*>/{build*, build*/Release, lib, install/lib}
+        if let Some(h) = std::env::var_os("HOME") {
+            let opt = std::path::PathBuf::from(h).join("opt");
+            for e in std::fs::read_dir(&opt).into_iter().flatten().flatten() {
+                let d = e.path();
+                if !d.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("realsense")) {
+                    continue;
+                }
+                dirs.extend([d.join("lib"), d.join("install/lib"), d.join("lib/x86_64-linux-gnu")]);
+                for b in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                    if b.file_name().to_str().is_some_and(|n| n.starts_with("build")) {
+                        dirs.extend([b.path(), b.path().join("Release")]);
+                    }
+                }
+            }
+            dirs.push(opt.join("lib"));
+        }
+        dirs.extend(["/usr/local/lib", "/usr/local/lib/x86_64-linux-gnu", "/usr/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu"].map(std::path::PathBuf::from));
+        let mut ros: Vec<_> = std::fs::read_dir("/opt/ros").into_iter().flatten().flatten().map(|e| e.path().join("lib")).collect();
+        ros.sort();
+        dirs.extend(ros);
+        for d in dirs {
+            let mut v: Vec<_> = std::fs::read_dir(&d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == "librealsense2.so" || n.starts_with("librealsense2.so."))).collect();
+            v.sort();
+            c.extend(v);
+        }
+    }
+    let mut out: Vec<String> = vec![];
+    for p in c.into_iter().filter(|p| p.is_file()) {
+        let s = p.to_string_lossy().into_owned();
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// 쓸 librealsense: `--lib` · `$PAM_REALSENSE` 가 있으면 그것, 없으면 후보 중 판이 맞는 첫 것(없으면 PATH 의 이름).
+/// 판이 맞는 것이 없고 낡은 것만 있으면 무엇을 할지 한 줄로
+fn lib_path(v: &[String]) -> Result<String, String> {
+    if let Some(p) = v.iter().position(|x| x == "--lib").and_then(|i| v.get(i + 1)).cloned().or_else(|| std::env::var("PAM_REALSENSE").ok()) {
+        return Ok(p);
+    }
+    let cands = lib_candidates();
+    let mut old: Vec<String> = vec![];
+    for p in &cands {
+        match api_version(p) {
+            Some(x) if compatible(x) => return Ok(p.clone()),
+            Some(x) => old.push(format!("{} at {p}", ver(x))),
+            None => {}
+        }
+    }
+    let name = if cfg!(windows) { "realsense2.dll" } else { "librealsense2.so" };
+    match api_version(name) {
+        Some(x) if compatible(x) => return Ok(name.into()),
+        Some(x) => old.push(format!("{} on the library path", ver(x))),
+        None => {}
+    }
+    let need = ver(API_VERSION);
+    Err(if !old.is_empty() {
+        format!(
+            "librealsense {need} or a newer 2.x is needed, found only {}: {} (docs/setup.md, section 5), or pass --lib <library>",
+            old.join(", "),
+            if cfg!(windows) { "install the RealSense SDK 2.0 v2.59.2" } else { "build v2.59.2 from source with the V4L2 backend into ~/opt" }
+        )
+    } else {
+        format!(
+            "librealsense {need} not found (looked in: {}): {} (docs/setup.md, section 5), or pass --lib <library> / set PAM_REALSENSE",
+            if cands.is_empty() { "the standard folders".into() } else { cands.join(", ") },
+            if cfg!(windows) { "install the RealSense SDK 2.0 v2.59.2" } else { "build v2.59.2 from source with the V4L2 backend into ~/opt" }
+        )
+    })
 }
 
 /// 카메라 시작: 컬러 · 깊이 W × H · FPS, 깊이를 컬러에 맞추는 처리 줄. (pipeline, (align, queue))
@@ -364,7 +460,7 @@ fn check(rs: &Rs, lib: &str) -> Result<(), String> {
 }
 
 pub fn run(v: &[String]) -> Result<(), String> {
-    let lib = lib_path(v);
+    let lib = lib_path(v)?;
     let rs = Rs::load(&lib)?;
     if v.iter().any(|x| x == "--check") {
         return check(&rs, &lib);

@@ -62,8 +62,8 @@ target/release/pam-arm sysid fit data/servo_trace/<trace>.jsonl
 
 # real arm, read-only: joint states (7755) and wrist frames (7756) into the memory and viewer
 # (reads the wrist camera calibration arm/calib/so101.json; solve it with pam-arm calib, docs/calibration.md)
-target/release/pam-arm --live --arm <arm>:7755 --depth cam \
-  | target/release/ondevice --stream - --scene-vox 0.002 --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out data/memory/desk --serve 8092
+# one command: pam-arm --live piped into ondevice with the desk settings, memory data/memory/desk, viewer on 8092
+target/release/pam-arm live --arm <arm>:7755
 ```
 
 Model files are not in git: `pam-arm models` lists what the default pipeline needs and where each file was found (`$ONDEVICE_MODELS`, the repository's `models/`, then `C:/ondevice/models`), and `pam-arm models fetch` downloads and converts the missing ones ([docs/setup.md](docs/setup.md#3-model-files-arm-meshes-and-sim-objects)). Simulation details: [docs/sim.md](docs/sim.md). Agent commands: [docs/agent-cli.md](docs/agent-cli.md). Object-memory benchmark against the true scene (IoU, precision/recall/F1, mAP, position AP, size error per object): [docs/bench.md](docs/bench.md).

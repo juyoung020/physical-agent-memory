@@ -1,6 +1,6 @@
 # skillarm 연결
 
-PAM 은 skillarm 의 한 구성 요소로 같은 PC 에서 서버로 돕니다(`pam run --live … --serve 127.0.0.1:8092` 또는 테일스케일 주소). skillarm 쪽은 읽기만 합니다.
+PAM 은 skillarm 의 한 구성 요소로 같은 PC 에서 서버로 돕니다(`pam-arm live --bind 127.0.0.1` 또는 테일스케일 주소). skillarm 쪽은 읽기만 합니다.
 
 | 쓰는 쪽 | 길 | 받는 것 |
 |---|---|---|

@@ -2,19 +2,19 @@
 
 From a fresh clone to (1) the simulated desk demo and (2) the live desk map from the real SO-101 arm with its wrist RealSense D435, on one Windows PC with an NVIDIA GPU. The pipeline is the default one: C-RADIOv4 → SAM 3 masks, object identity from RADIO's DINOv3 head, object names from RADIO's SigLIP2-giant head, AdaPoinTr shape completion, Depth Anything 3 depth in the simulation and the D435 depth on the real arm.
 
-Commands below are for a Windows command prompt (`cmd.exe`); single commands work the same in PowerShell. The live map pipes binary data from one program into another, which needs `cmd.exe` (Windows PowerShell 5.1 turns piped program output into text).
+Commands below are for a Windows command prompt (`cmd.exe`) and work the same in PowerShell.
 
 ## 1. What the PC needs
 
 | | Version | Notes |
 |---|---|---|
 | Windows | 10 or 11, x64 | |
-| NVIDIA GPU | RTX 50 series (built for `sm_120`) | Tested on an RTX 5070 Ti 16 GB. The sim demo uses about 6.5 GB of GPU memory, the live map about 5 GB. Another generation: set `PAM_CUDA_ARCH` before building (e.g. `89` for RTX 40, `86` for RTX 30; only `120` is tested). |
+| NVIDIA GPU | RTX 30 series or newer | Tested on an RTX 5070 Ti 16 GB (`sm_120`) and an RTX 3060 (`sm_86`). The build asks `nvidia-smi` for the GPUs of the PC and builds the kernels for them; `PAM_CUDA_ARCH` (e.g. `86`, or `86,120`) picks other generations. The sim demo uses about 6.5 GB of GPU memory, the live map about 5 GB. |
 | NVIDIA driver | one that supports your CUDA Toolkit | Tested with 621.47. |
 | Visual Studio 2022 Build Tools | MSVC v143 (tested 14.44) + Windows SDK | Install the "Desktop development with C++" workload. |
-| CUDA Toolkit | 12.8 or newer (tested 13.4) | The installer sets `CUDA_PATH`; `PAM_CUDA` overrides it. |
+| CUDA Toolkit | 12.8 or newer (tested 13.4) | The build finds it in `PAM_CUDA`, `CUDA_PATH`, `CUDA_HOME`, the folder of `nvcc` on `PATH`, then the default install folder (the newest `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*`; on Linux `/usr/local/cuda`, `/usr/local/cuda-*`, `/opt/cuda`). |
 | Rust | stable 1.92 or newer (tested 1.99; the `ort` crate needs 1.92), from [rustup.rs](https://rustup.rs) | Default `x86_64-pc-windows-msvc` toolchain. |
-| MuJoCo | 4.0.1 | Download `mujoco-4.0.1-windows-x86_64.zip` from [the MuJoCo releases](https://github.com/google-deepmind/mujoco/releases/tag/4.0.1) and unpack it so that `%USERPROFILE%\mujoco-4.0.1\include\mujoco\mujoco.h` exists (another folder: set `PAM_MUJOCO`). The build copies `mujoco.dll` next to the programs. |
+| MuJoCo | 4.0.1 | The build looks in `PAM_MUJOCO`, the repository's `models\mujoco-4.0.1`, `%USERPROFILE%\mujoco-4.0.1` (Linux: `~/mujoco-4.0.1`, `~/skillarm/third_party/mujoco`, `~/.mujoco/mujoco-4.0.1`, `/opt/mujoco-4.0.1`, `/usr/local`) and otherwise downloads [the 4.0.1 release](https://github.com/google-deepmind/mujoco/releases/tag/4.0.1) into `models\mujoco-4.0.1` with `curl` and `tar`. On Windows the build copies `mujoco.dll` next to the programs; on Linux the programs find `libmujoco.so` in that folder. |
 | Git | any | |
 | Disk | about 10 GB | 7.3 GB of model files and sim objects, about 2 GB for the build. |
 | Internet | for the build and the first `pam-arm models fetch` | The `ort` crate downloads ONNX Runtime while building. |
@@ -29,7 +29,7 @@ cd physical-agent-memory
 cargo build --release -p pam-arm -p ondevice
 ```
 
-The first build takes 5–15 minutes (CUDA kernels). It makes `target\release\pam-arm.exe` and `target\release\ondevice.exe`. A missing MuJoCo or CUDA Toolkit stops the build with a one-line message naming the folder it looked in. `target\release\ondevice --help` lists every option of the map program.
+The first build takes 5–15 minutes (CUDA kernels). It makes `target\release\pam-arm.exe` and `target\release\ondevice.exe` (on Linux `target/release/pam-arm` and `target/release/ondevice`). Each program also builds on its own (`-p ondevice`, `-p pam-arm`); `pam-arm live` and `pam-arm view` start `ondevice`, so build both for them. A missing MuJoCo or CUDA Toolkit stops the build with a one-line message naming the folder it looked in. `target\release\ondevice --help` lists every option of the map program.
 
 ## 3. Model files, arm meshes and sim objects
 
@@ -47,7 +47,7 @@ target\release\pam-arm models
 2. Make a read token under Settings → Access Tokens.
 3. Give it to `pam-arm` in the same window: `set HF_TOKEN=hf_...` (PowerShell: `$env:HF_TOKEN="hf_..."`). A token saved by `hf auth login` works too.
 
-The token is sent only to `huggingface.co`. `pam-arm models check --remote` asks every source for its size without downloading and shows a gated file without access as `HTTP 401` or `403`.
+The token is sent only to `huggingface.co`. When Hugging Face refuses the token (expired or revoked), `pam-arm` downloads the public files without it and says so once; `facebook/sam3` then needs a new token. `pam-arm models check --remote` asks every source for its size without downloading and shows a gated file without access as `HTTP 401` or `403`.
 
 ### Fetch
 
@@ -56,6 +56,11 @@ target\release\pam-arm models fetch
 ```
 
 Model files go to `%ONDEVICE_MODELS%` if set, otherwise to the repository's `models\` (`--to <folder>` picks another folder; then set `ONDEVICE_MODELS` to it). Each file is downloaded to `<file>.part` and checked against its size and SHA-256; an interrupted download resumes when the command runs again. Files already present anywhere in the model folders are skipped.
+
+Files already downloaded elsewhere are used as they are:
+
+- A file in the Hugging Face cache (`$HF_HUB_CACHE`, `$HF_HOME/hub` or `~/.cache/huggingface/hub`, e.g. from `hf download facebook/sam3`) of the pinned revision's size is linked (or copied) into the model folder and checked against its SHA-256.
+- A file copied from another PC: `pam-arm models fetch --only sam3/model.safetensors --src <file>` (one file per command, checked the same way). A whole model folder of another PC works as it is with `ONDEVICE_MODELS=<folder>`.
 
 | File | Size | Source | Made how |
 |---|---|---|---|
@@ -79,6 +84,8 @@ target\release\pam-arm models fetch --only adapointr --src %USERPROFILE%\Downloa
 ```
 
 `pam-arm models fetch --optional` also fetches the files of the other segmenter and the viewer's text search: `fastsam/FastSAM-x.safetensors` (converted from Ultralytics `FastSAM-x.pt` v8.3.0, F16 → F32) and the SigLIP2-base ONNX files from [onnx-community/siglip2-base-patch32-256-ONNX](https://huggingface.co/onnx-community/siglip2-base-patch32-256-ONNX). `--only <text,...>` fetches only the files whose path contains one of the texts.
+
+On Linux the optional files include ONNX Runtime 1.31.0 (`onnxruntime/libonnxruntime.so.1.31.0`, from the [official release](https://github.com/microsoft/onnxruntime/releases/tag/v1.31.0); `pam-arm models fetch --only onnxruntime` fetches just that). The programs load the newest ONNX Runtime of 1.31 or newer from `ORT_DYLIB_PATH`, the program's folder, the model folders' `onnxruntime/`, `~/opt/onnxruntime*` and `/opt/onnxruntime*`, `/usr/local/lib`, `/usr/lib` and ROS's `/opt/ros/*/lib`. The default pipeline runs without it; the viewer's text search then uses its built-in text encoder. On Windows ONNX Runtime is part of the programs.
 
 Run `target\release\pam-arm models` again: it ends with `all default files present`.
 
@@ -107,7 +114,23 @@ maps a smaller desk and then picks object 0 in the physics. More: [sim.md](sim.m
 
 ### Software
 
-Install the RealSense SDK 2.0 v2.59.2 for Windows: `RealSense.SDK-WIN10-2.59.2.11152.exe` from [the librealsense v2.59.2 release](https://github.com/realsenseai/librealsense/releases/tag/v2.59.2). `pam-arm camera` loads `realsense2.dll` from the first of: `--lib <dll>`, `%PAM_REALSENSE%`, `C:\Program Files (x86)\Intel RealSense SDK 2.0\bin\x64\`, `C:\Program Files (x86)\RealSense SDK 2.0\bin\x64\`, `C:\Program Files\RealSense SDK 2.0\bin\x64\`, a source build in `C:\tools\librealsense\build\Release\` ([real-arm.md](real-arm.md#camera-server)), then `PATH`.
+Windows: install the RealSense SDK 2.0 v2.59.2: `RealSense.SDK-WIN10-2.59.2.11152.exe` from [the librealsense v2.59.2 release](https://github.com/realsenseai/librealsense/releases/tag/v2.59.2).
+
+Linux: build librealsense v2.59.2 from source with the V4L2 backend (the RSUSB backend needs raw USB access, which fails without extra permissions). ROS 2 humble ships librealsense 2.58, which `pam-arm camera` passes over.
+
+```
+sudo apt install git cmake build-essential pkg-config libssl-dev libusb-1.0-0-dev libudev-dev libgtk-3-dev libglfw3-dev libgl1-mesa-dev libglu1-mesa-dev
+git clone --depth 1 --branch v2.59.2 https://github.com/realsenseai/librealsense ~/opt/librealsense-2.59.2
+cd ~/opt/librealsense-2.59.2
+sudo ./scripts/setup_udev_rules.sh
+mkdir build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release -DFORCE_RSUSB_BACKEND=OFF -DBUILD_EXAMPLES=OFF -DBUILD_GRAPHICAL_EXAMPLES=OFF
+make -j$(nproc)
+```
+
+The udev rules give your user access to the camera; unplug and replug the D435 after `setup_udev_rules.sh`.
+
+`pam-arm camera` loads the first librealsense of version 2.59 or newer (it asks each library its version) from: `--lib <library>`, `PAM_REALSENSE`, then on Windows `C:\Program Files (x86)\Intel RealSense SDK 2.0\bin\x64\`, `C:\Program Files (x86)\RealSense SDK 2.0\bin\x64\`, `C:\Program Files\RealSense SDK 2.0\bin\x64\`, a source build in `C:\tools\librealsense\build\Release\` ([real-arm.md](real-arm.md#camera-server)); on Linux a source build in `~/opt/*realsense*/` (`build*/`, `lib/`, `install/lib/`), `/usr/local/lib`, `/usr/lib`, `/usr/lib/x86_64-linux-gnu` and `/opt/ros/*/lib`; then the system library path. With only an older one it names it and stops.
 
 ### Steps
 
@@ -126,11 +149,11 @@ Each server runs in its own window; stop them with Ctrl-C.
    target\release\pam-arm calib --live --calib arm\calib\so101.json --out arm\calib\so101.json
    ```
    It solves the joint zeros from the D435 depth and writes `arm\calib\so101.json` ([calibration.md](calibration.md#depth-camera-d435)).
-5. **Live map** (window 3, `cmd.exe`):
+5. **Live map** (window 3):
    ```
-   target\release\pam-arm --live --arm 127.0.0.1:7755 --depth cam | target\release\ondevice --stream - --scene-vox 0.002 --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out data\memory\desk --serve 8092
+   target\release\pam-arm live
    ```
-   Open http://127.0.0.1:8092/ in a browser and move the arm over the desk. The map, objects, names and shapes build up as in the demo; the memory is saved to `data\memory\desk\`. This path reads the servos and the camera only.
+   Open http://127.0.0.1:8092/ in a browser and move the arm over the desk. The map, objects, names and shapes build up as in the demo; the memory is saved to `data\memory\desk\`. This path reads the servos and the camera only. `pam-arm live` runs `pam-arm --live --arm 127.0.0.1:7755 --depth cam` and feeds its stream to `ondevice --stream - --scene-vox 0.002 --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out data\memory\desk --serve 8092`, and prints that command line. Options: `--arm <host:port>` (another servo server; the camera server is the next port), `--port <n>`, `--bind <address>` (serve the viewer on another address), `--out <folder>`, `--calib <json>`; anything after `--` goes to `ondevice` as it is (`ondevice --help` lists it). Ctrl-C (or SIGTERM / SIGINT, also for a run started in the background) saves the memory folder and stops both programs; a second Ctrl-C stops at once. When another program already listens on the viewer port, `pam-arm live` and `ondevice --serve` stop before loading anything and name it (`port 8092 is already in use by PID … (ondevice)`).
 
 Moving the arm from PAM (`pam-arm pick-real`) is described in [real-arm.md](real-arm.md#real-pick).
 
@@ -138,11 +161,16 @@ Moving the arm from PAM (`pam-arm pick-real`) is described in [real-arm.md](real
 
 | Message | Do |
 |---|---|
-| `MuJoCo 4.0.1 not found at <folder>` (build) | Unpack the MuJoCo zip there or set `PAM_MUJOCO` (section 1). |
-| `CUDA Toolkit not found` (build) | Install the CUDA Toolkit or set `PAM_CUDA`. |
+| `MuJoCo 4.0.1 not found (looked in: ...) and the download failed` (build) | Unpack the MuJoCo 4.0.1 release into the folder the message names, or set `PAM_MUJOCO` (section 1). |
+| `CUDA Toolkit not found (looked in: ...)` (build) | Install the CUDA Toolkit or set `PAM_CUDA` to its folder. |
+| `<nvcc> cannot build for sm_<n>` (build) | Install a newer CUDA Toolkit, or set `PAM_CUDA_ARCH` to a generation it knows. |
+| `no GPU found by nvidia-smi` (build warning) | The kernels are built for `sm_120`; set `PAM_CUDA_ARCH` for another GPU. |
 | `model file <file> not found (looked in: ...)` | `pam-arm models fetch`. |
 | `<path>: robot mesh missing` · `sim object mesh missing` · `depth model not found` | `pam-arm models fetch`. |
 | `... HTTP 401: gated; accept the license at https://huggingface.co/facebook/sam3 ...` | Section 3, Hugging Face access. |
 | `Google Drive refused the download` | Download `AdaPoinTr_PCN.pth` in a browser and use `--src` (section 3). |
+| `ONNX Runtime 1.31 or newer not found` · `ONNX Runtime <version> at <path> is older than 1.31` (Linux) | `pam-arm models fetch --only onnxruntime`, or set `ORT_DYLIB_PATH` to a 1.31+ `libonnxruntime.so`. |
+| `librealsense 2.59.2 or a newer 2.x is needed, found only 2.58.4 at ...` · `librealsense 2.59.2 not found` | Windows: install the SDK v2.59.2; Linux: build it as in section 5 (or pass `--lib`). |
 | `cannot load librealsense: <path>` | Install the RealSense SDK or pass `--lib`. |
+| `port 8092 is already in use by PID <n> (<program>)` | Stop that program (`taskkill /PID <n>`, Linux `kill <n>`) or use another port (`--port`, `--serve <port>`). |
 | `no RealSense camera found` | Check the USB cable; close other programs that use the camera (RealSense Viewer). |

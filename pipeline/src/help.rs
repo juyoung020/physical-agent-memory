@@ -10,6 +10,7 @@ USAGE
   ondevice view <memory dir> [viewer args]             viewer server only
   ondevice slam <slam args>                            tracker only
   ondevice --embed-check <model> <photo dir> <vector file>
+  pam-arm live                                         live desk map from the real arm in one command (pam-arm live --help)
 
 INPUT
   --stream <file|->      scene stream; '-' = standard input
@@ -32,7 +33,8 @@ OUTPUT
   --quiet                fewer log lines
 
 MAP
-  --floor-z m            desk height in the world z of the stream (arm streams: -0.015)
+  --floor-z m            desk height in the world z of the stream (arm streams: -0.015); on an arm stream the desk
+                         surface is then measured from depth and the measured height is used (docs/objects.md)
   --scene-vox m          point map cell (default 0.01; desk: 0.002)
   --min-depth m          nearest depth used (default 0.2; wrist camera: 0.1)
   --max-depth m          farthest depth used (default 4.0; desk: 1.2)
@@ -71,6 +73,7 @@ THREADS AND TIMING
 ENVIRONMENT
   ONDEVICE_MODELS        model folder searched first
   PAM_GPU_MEM_MB         GPU memory pool limit of this process
+  ORT_DYLIB_PATH         ONNX Runtime library (Linux; found automatically otherwise, docs/setup.md)
 
   -h, --help             this text
 ";
