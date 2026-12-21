@@ -28,7 +28,7 @@ Rust API (`gpu::vit::Vit`): `open(spec, w, h)`, `run(rgb)` → unit-length track
 | `sam3` | 0.989 | 0.022 | 1.0000 |
 | `siglip2-g` | 1.0000 | 0.0025 | 1.0000 |
 
-The lowest values are single patches of one photo (fp16 activations); the means are 1.0000. The official `siglip2-g` adaptor also loads the SigLIP2-giant text tower from Hugging Face (several GB, no room on this disk), so `siglip2-g` was checked against the adaptor modules of the reference code (`AttnFDHead`) on the checkpoint's `_feature_projections` / `_heads` weights applied to the official backbone output, one photo.
+The lowest values are single patches of one photo (fp16 activations); the means are 1.0000. `siglip2-g` was checked against the adaptor modules of the reference code (`AttnFDHead`) on the checkpoint's `_feature_projections` / `_heads` weights applied to the official backbone output, one photo.
 
 Deviations from the official usage: none in preprocessing, resolution or the adaptor maths; activations are fp16 with fp32 residuals (the numbers above).
 
@@ -42,8 +42,6 @@ Deviations from the official usage: none in preprocessing, resolution or the ada
 | backbone + DINOv3 adaptor as track features | 29.5 ms | 17.0 ms | 1.24 GB |
 | backbone + all three adaptors | 66.7 ms | — | 1.53 GB |
 
-The C-RADIOv4 checkpoint does not come with the SigLIP2-g text tower, so names and text search keep using the SigLIP2 photo vectors and text vocabulary (`embed.rs`); the `siglip2-g` summary and patch outputs are available from `heads()` for when that text tower is added.
-
 ## One RADIO pass for masks and identity
 
 With the RADIO → SAM 3 segmenter (the default, `seg.rs` `RadioSam3`) the segmenter's RADIO run, the photo stretched to 1152 × 1152, also gives the identity features: its spec selects the `dino_v3_7b` head (`#dino_v3_7b`), and right after the run `ident::from_vit` pools the head's 72 × 72 unit features 2 × 2 into a 36 × 36 grid (mean, unit length again) and propagates track labels on that grid (`gpu::vit::Prop`, `gpu/cuda/prop.cu`, radius 6 patches = the same share of the photo as radius 12 on the 40 × 30 grid) (`SegRaw::look` → `Frame::look`). A photo pixel (x, y) falls in patch (x · 36 / w, y · 36 / h). The identity side then loads and runs no RADIO of its own. With another segmenter (FastSAM, `--seg`) identity loads its own RADIO at the photo size (640 × 480, 40 × 30 patches) on first use and runs it on the `look` thread.
@@ -56,6 +54,38 @@ On the four real recordings with RADIO → SAM 3 masks (stability 0.9, no mask c
 | own | second RADIO at 640 × 480, 40 × 30 | 2 | RADIO 257–294 ms + propagation 16–18 ms, +1.2 GB GPU | 1.13 · 2.67 · 0.99 · 0.44 | 1.31 |
 
 The shared pass switches ids slightly more often (1.58 vs 1.31 a minute per object) and saves a second RADIO (about 270 ms a frame on the busy GPU) and 1.2 GB of GPU memory; it is the default because one RADIO pass is what the live pipeline can afford.
+
+## Names from the same RADIO pass
+
+`--embed radio` (the default when the segmenter is RADIO → SAM 3 and `models/siglip2-g/` holds the files below) names objects from the segmenter's RADIO run as well, so one RADIO pass a keyframe gives masks, identity and names; the SigLIP2-base photo encoder (`--embed <vision_model.onnx>`) does not run.
+
+**Official usage.** RADIO's zero-shot path (NVlabs/RADIO README, `examples/zero_shot_imagenet.py`) compares the `siglip2-g` adaptor's summary with the SigLIP2-giant (`google/siglip2-giant-opt-patch16-384`) text embedding `encode_text(tokenizer(texts), normalize=True)`, by cosine. The summary is one vector for the whole photo; the adaptor's per-patch output is the teacher's last-layer patch tokens, the tokens SigLIP2's own pooling head (`vision_model.head`, a multihead attention pooling with one learned probe query, 16 heads, then LayerNorm and a residual MLP) turns into its image embedding.
+
+**Per mask.** `ident::from_vit` (on the segmentation thread, right after SAM 3) runs that teacher pooling head on the `siglip2-g` patches each mask covers (72 × 72 grid, a patch weighted by the share of it the mask covers): `embed::region::Map::pool`. With one probe query the key projection folds into one 1536-wide vector per head (`(W_kᵀ q_h) · x / √96`, computed once per frame for all patches), and the value projection is applied once to each head's weighted mean. The vector (unit length) goes to the mask's `Look::sig`; the memory adds it to the object's mean with weight = mask pixels off the jaw (masks more than `JAW_MAX` jaw are skipped) and to the gallery record (`Rec::sig`). Names, `name_p`, locking, the structural check and `objects/O<id>_emb.bin` then work as before (`embed.rs`), in 1536 dimensions, with the SigLIP2-giant `logit_scale` (e^4.685 = 108.3) and `logit_bias` (−15.98).
+
+**Files** (`models/siglip2-g/`, made once outside the repository from the Hugging Face checkpoint by byte-range reads of its two safetensors files):
+- `vision_head.safetensors`: `vision_model.head.*`, `logit_scale`, `logit_bias` (F32, 113 MB), read at start.
+- `indoor.voc`, `structural.voc`, `names.voc`: the `vocab/*.txt` lists encoded by the SigLIP2-giant text tower with the sentence rules of `sgview --encode-vocab` (six "a photo of a {}." templates averaged, plus the description lines), text canonicalised as the official `SigLIP2WrappedTokenizer` does (lower case, punctuation removed, Gemma tokenizer, padded to 64). The text tower used for this matches Hugging Face `SiglipTextModel` (pooled output cosine 1.0000, max abs error 3e-6).
+
+**Checks.**
+- `cargo test -p ondevice region`: the folded pooling equals the official `nn.MultiheadAttention` pooling head on the same tokens (cosine > 0.99999).
+- `PAM_SIGDBG=1` logs, per keyframe, the cosine between the pooling head over all 72 × 72 patches and RADIO's own `siglip2-g` summary: 0.85–0.89 on the real recordings. The plain mean of the patches gives about 0.0, and LayerNorm (`post_layernorm`) before the head gives 0.05–0.11, so the patch output is the head's input space and the rest of the gap is between the student and the teacher.
+
+**Names on the four real recordings** (each shown object judged by eye from its photo and mask; objects that cannot be told are left out; same segmenter and replay command, only `--embed` differs):
+
+| recording | RADIO `siglip2-g` | SigLIP2-base photo encoder |
+|---|---|---|
+| rec_1797676668 | 3/3 | 0/3 |
+| rec_1797681090 | 9/9 | 1/9 |
+| rec_1797694824 | 5/9 | 6/8 |
+| rec_1797748402 | 8/11 | 2/10 |
+| all | 25/32 (78 %) | 9/30 (30 %) |
+
+RADIO names the charger, cables, cardboard box, tube and papers that SigLIP2-base called battery, toy car, mouse, glass, bag, speaker, wallet and knife. Wrong RADIO names: a keypad read as `monitor`, and boxes half under a cable or paper read as `cable` or `paper`. The 1225-name table, names without descriptions, a stricter (≥ 0.5) or widened (one patch) mask change none of these.
+
+**Cost** (RTX 5070 Ti shared, 640 × 480 photos, every frame segmented): pooling all masks of a keyframe takes 66–98 ms on the segmentation thread (rayon, 4 ms of it the per-frame logits); the main thread is unchanged (median 5–7 ms a frame against 6–7 ms with SigLIP2-base). The SigLIP2-base encoder no longer runs (34–37 ms of CPU per object photo, 52–125 photos a recording). GPU memory is the same: the segmenter's RADIO already computed the `siglip2-g` head.
+
+The viewer's text search encodes the query with the SigLIP2-base text tower; it reads names, and object vectors only when they are 768 wide, so in this mode it searches by name.
 
 ## Tracks (`ident.rs`)
 

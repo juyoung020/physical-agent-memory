@@ -12,7 +12,7 @@ ondevice — 물체 기억 · 점 지도 · 뷰어(pipeline/, 8092)
   C-RADIOv4 → SAM 3 분할(RADIO 등뼈 sam3 머리 → SAM 3 점 격자 자동 마스크, 이름 없는 물체 마스크 + 장면 안 마스크 번호, 직접 짠 CUDA, --seg 로 FastSAM-x, 보드는 ObjectSAM): 일꾼이 한가한 장면마다(실시간은 밀리면 건너뜀, 재생 --no-drop 은 모든 장면)
   침입체 가리기: 가만히 선 카메라 앞에 화면 가장자리에서 새로 들어와 책상 위에 뜬 깊이 덩어리(손 · 팔)와 그것이 쥔 것은 물체로 넣지 않고 그 화소 깊이를 지움
   마스크 → 세계 점(책상 번짐 · 뜬 깊이 빼기) → 물체 기억에 더함(같은 물체 찾기 · 관측 때 합치기, pipeline/src/maps.rs)
-  SigLIP2 사진 벡터(비동기 일꾼) → 이름 표(vocab/indoor.voc) · 구조물 표(vocab/structural.voc: 벽 · 바닥 · 천장)
+  이름 · 검색 벡터: RADIO → SAM 3 이면 같은 RADIO 의 siglip2-g 머리를 마스크마다 SigLIP2-giant 풀링 머리로(분할 단계) → 이름 표(models/siglip2-g/indoor.voc) · 구조물 표(models/siglip2-g/structural.voc: 벽 · 바닥 · 천장), 다른 분할기면 SigLIP2 사진 벡터(비동기 일꾼) → vocab/indoor.voc · vocab/structural.voc
         ▼ 물체 기억
   빈 자리 증거 · 사람이 들고 감 · 옮겨짐 잇기 → 아래 "물체 지우기 · 옮김"
   중복 합치기 · 헛것 지우기(15 장마다)
@@ -28,7 +28,7 @@ ondevice — 물체 기억 · 점 지도 · 뷰어(pipeline/, 8092)
 |---|---|
 | `viewer/sgview`(Rust 서버 + three.js 페이지, bstream · 검색 · 물체 정보) | 통째로 가져옴. 바꾼 곳: 더한 끝점 걸이(`set_extra`), ORT 를 작업 공간 설정으로, 페이지에 팔 상태 줄 · 그리퍼 경로 · 누르기(상세 · 집기/옮기기 요청) · 따라가기 · 책상 시점 · 폰 툴바, 로봇 모델은 MJCF 에서 만든 SO-101(`pam robot-assets`) |
 | `common`(PLY · 명령줄 등) | 통째로 가져옴 |
-| `pipeline/`(물체 기억 · 점 지도 · 장면 그래프) | 그대로 쓰고 더함: 분할은 C-RADIOv4 → SAM 3 점 격자(직접 짠 CUDA, --seg 로 FastSAM-x, 보드는 ObjectSAM), 이름은 SigLIP2 + 실내 이름 표, 쥔 물체 · 침입체 가리기 · 사람이 들고 감 · 완성 모양 · 메시 |
+| `pipeline/`(물체 기억 · 점 지도 · 장면 그래프) | 그대로 쓰고 더함: 분할은 C-RADIOv4 → SAM 3 점 격자(직접 짠 CUDA, --seg 로 FastSAM-x, 보드는 ObjectSAM), 이름은 RADIO 의 siglip2-g 머리(SigLIP2-giant 공간, 분할기가 FastSAM · ObjectSAM 이면 SigLIP2 사진 인코더) + 실내 이름 표, 쥔 물체 · 침입체 가리기 · 사람이 들고 감 · 완성 모양 · 메시 |
 | `slam/`(RTAB-Map 이식), 수평 · 바닥 추정 | `kin`: MJCF FK + 보정된 손목 카메라, 책상 z = −0.015 고정 |
 | `rsdriver/`, `tools/`(D435 · 깊이 정렬), 점유 격자 · 방 나누기 · 옥트리 · kfstore | 입력이 RGB 한 장이라 빼고, 점 지도는 책상 높이 지도 PLY 로 |
 

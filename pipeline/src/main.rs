@@ -98,13 +98,16 @@ fn args(v: &common::cli::Argv) -> Args {
     let seg = get("--seg").unwrap_or_else(models::seg);
     // 점수 문턱 기본: FastSAM 0.55(TrackGraph 설정), ObjectSAM 0.35
     let conf = if seg.ends_with(".safetensors") { 0.55 } else { 0.35 };
+    let radio_seg = models::radio_names(&seg);
+    let radio = get("--embed").map_or(radio_seg, |e| e == "radio");
     Args {
         tum: get("--tum").unwrap_or_default().into(),
         out: get("--out").or_else(|| get("--seg-check").map(|_| String::new())).expect("--out <dir>").into(), // --seg-check 는 쓰는 파일이 없음
         seg,
-        embed: models::opt(get("--embed"), models::embed),
-        vocab: models::opt(get("--vocab"), models::vocab).filter(|_| get("--embed").is_none_or(|e| e != "off" && e != "none")), // 이름은 사진 벡터가 있어야
-        structural: models::opt(get("--structural"), models::structural).filter(|_| get("--embed").is_none_or(|e| e != "off" && e != "none")),
+        // 사진 벡터: RADIO → SAM 3 분할이면 같은 RADIO 의 siglip2-g 머리(radio), 아니면 SigLIP2 사진 인코더
+        embed: models::opt(get("--embed"), if radio_seg { models::radio } else { models::embed }),
+        vocab: models::opt(get("--vocab"), if radio { models::radio_vocab } else { models::vocab }).filter(|_| get("--embed").is_none_or(|e| e != "off" && e != "none")), // 이름은 사진 벡터가 있어야
+        structural: models::opt(get("--structural"), if radio { models::radio_structural } else { models::structural }).filter(|_| get("--embed").is_none_or(|e| e != "off" && e != "none")),
         every: get("--every").map_or(0, |s| s.parse::<usize>().unwrap().max(1)),
         conf: get("--conf").map_or(conf, |s| s.parse().unwrap()),
         live: get("--live").map_or(0.0, |s| s.parse().unwrap()),
@@ -520,6 +523,27 @@ mod models {
             }
             first(vec![find("fastsam/FastSAM-x.safetensors"), find("ObjectSAM-416_640.onnx")])
         }
+    }
+    /// `--embed radio` 가 쓰는 SigLIP2-giant 파일(풀링 머리 · 로짓, 글 벡터)이 든 폴더
+    fn radio_dir() -> PathBuf {
+        find("siglip2-g")
+    }
+    /// 분할이 RADIO → SAM 3 이고 SigLIP2-giant 풀링 머리 · 이름 글 벡터가 있으면 사진 벡터를 그 RADIO 의 siglip2-g 머리에서
+    pub fn radio_names(seg: &str) -> bool {
+        !cfg!(feature = "dxrt") && std::path::Path::new(seg).join("vocab.json").exists() && radio_dir().join("vision_head.safetensors").exists() && radio_dir().join("indoor.voc").exists()
+    }
+    pub fn radio() -> String {
+        "radio".into()
+    }
+    pub fn radio_vocab() -> String {
+        radio_dir().join("indoor.voc").to_string_lossy().into_owned()
+    }
+    pub fn radio_structural() -> String {
+        radio_dir().join("structural.voc").to_string_lossy().into_owned()
+    }
+    /// `--embed radio` 의 풀링 머리 파일
+    pub fn radio_head() -> PathBuf {
+        radio_dir().join("vision_head.safetensors")
     }
     pub fn embed() -> String {
         let onnx = find("siglip2-base-patch32-256/vision_model.onnx");
@@ -3593,7 +3617,9 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
                 out::jpg_rgb(&dir.join(format!("{base}_rgb.jpg")), c.w, c.h, c.rgb.clone());
                 out::png_gray(&dir.join(format!("{base}_mask.png")), c.w, c.h, c.mask.clone());
                 out::png_u16(&dir.join(format!("{base}_depth.png")), c.w, c.h, c.depth.clone());
-                to_embed.push((o.id, c.w, c.h, c.rgb.clone()));
+                if !embed::radio() {
+                    to_embed.push((o.id, c.w, c.h, c.rgb.clone()));
+                }
                 common::prof::copy(common::prof::C::CropShare, 0);
             }
             o.crop_saved = o.crop_ver;
@@ -3662,6 +3688,9 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         objs.push(e);
     }
     embed::submit(dir, to_embed);
+    if embed::radio() {
+        embed::write_fresh(dir);
+    }
     // 방 · 엣지 · map.pgm · view.json 짜기는 뷰 스레드가(본 스레드는 물체 JSON 과 격자 그림만 넘김)
     let ol: Vec<_> = mem.objs.iter().map(|o| (o.id, o.pos, o.extent, o.off_desk(), shown_name(o).map_or_else(|| o.name.clone(), |l| l.0))).filter(|o| embed::structure(o.0) != Some("ceiling")).collect();
     let traj = view.traj_update(traj);
@@ -3999,7 +4028,14 @@ fn main() {
         if let Some(k) = argv.get("--embed-jobs").and_then(|s| s.parse().ok()) {
             embed::set_jobs(k);
         }
-        embed::start(m, det);
+        if m == "radio" {
+            #[cfg(target_arch = "x86_64")]
+            embed::region::load(&models::radio_head()).unwrap_or_else(|e| panic!("--embed radio: {e}"));
+            #[cfg(not(target_arch = "x86_64"))]
+            panic!("--embed radio: 이 빌드에는 RADIO 가 없다");
+        } else {
+            embed::start(m, det);
+        }
     }
     if let Some(m) = &a.complete {
         if Path::new(m).exists() {

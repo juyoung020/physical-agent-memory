@@ -693,16 +693,16 @@ impl Engine for RadioSam3 {
         let feat = vit.heads().into_iter().find(|h| h.name == "sam3").and_then(|h| h.feat).expect("RADIO 적응 머리 sam3");
         let c2 = std::time::Instant::now();
         let inst = self.sam.everything(feat, w, h, &self.amg).unwrap_or_else(|e| panic!("{e}"));
-        // 물체 정체: 같은 RADIO 의 dino_v3_7b 머리(72 × 72)로 프로토타입 · 번호 잇기
-        raw.look = crate::ident::from_vit(vit, w, h, &mut self.share);
         (self.n, self.ms_radio, self.ms_sam3) = (self.n + 1, self.ms_radio + (c2 - c).as_secs_f64() * 1e3, self.ms_sam3 + c2.elapsed().as_secs_f64() * 1e3);
-        raw.dets = Some(
-            inst.into_iter()
-                .enumerate()
-                .filter(|(_, i)| i.x1 > i.x0 && i.y1 > i.y0)
-                .map(|(k, i)| Det { cls: 0, score: i.score, box_: [i.x0, i.y0, i.x1, i.y1], mask: i.mask.iter().map(|&m| m != 0).collect(), id: k as u32 })
-                .collect(),
-        );
+        let dets: Vec<Det> = inst
+            .into_iter()
+            .enumerate()
+            .filter(|(_, i)| i.x1 > i.x0 && i.y1 > i.y0)
+            .map(|(k, i)| Det { cls: 0, score: i.score, box_: [i.x0, i.y0, i.x1, i.y1], mask: i.mask.iter().map(|&m| m != 0).collect(), id: k as u32 })
+            .collect();
+        // 물체 정체: 같은 RADIO 의 dino_v3_7b 머리(72 × 72)로 프로토타입 · 번호 잇기, siglip2-g 머리로 마스크마다 이름 · 검색 벡터
+        raw.look = crate::ident::from_vit(vit, w, h, &mut self.share, &dets);
+        raw.dets = Some(dets);
         (raw.heads, raw.reg, raw.in_wh) = (None, 0, wh);
     }
 }

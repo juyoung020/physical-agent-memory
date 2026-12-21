@@ -88,6 +88,8 @@ pub struct Look {
     pub jaw: f32,
     /// 마스크 화소 수
     pub px: u32,
+    /// SigLIP2-giant 사진 벡터(길이 1, 같은 RADIO 의 siglip2-g 머리를 마스크로 풀링, `--embed radio`)
+    pub sig: Option<Arc<[f32]>>,
 }
 
 struct Track {
@@ -102,6 +104,8 @@ struct Track {
 pub struct Stat {
     pub ms_vit: f64,
     pub ms_prop: f64,
+    /// 이름 · 검색 벡터 풀링(키프레임마다 모든 마스크)
+    pub ms_sig: f64,
     pub frames: u64,
     pub keyframes: u64,
 }
@@ -114,6 +118,9 @@ pub struct Feat {
     pub key: bool,
     pub ms: f64,
     pub ms_prop: f64,
+    /// 마스크마다 SigLIP2-giant 사진 벡터(`Det::id` 차례, `--embed radio`: 분할 단계가 같은 RADIO 의 siglip2-g 머리로 풀링) · 그 시간
+    pub sigs: Vec<Option<Arc<[f32]>>>,
+    pub ms_sig: f64,
     w: usize,
     h: usize,
     /// 패치 격자(사진을 늘려 돌린 등뼈면 그 격자: 1152² → 72 × 72, 사진 화소 x → 패치 x · pw / w)
@@ -130,7 +137,8 @@ pub fn shared() -> bool {
 }
 
 /// 분할기가 막 돌린 RADIO(vit, 사진 w × h 를 늘려 돌림)의 번호 잇기 특징 → [`Feat`](분할한 장면 = 키프레임). nref = 그 RADIO 의 기준 칸 수(분할기가 들고 있음)
-pub fn from_vit(vit: &mut Vit, w: usize, h: usize, sh: &mut Share) -> Option<Feat> {
+/// dets = 그 장면 마스크(`--embed radio` 면 마스크마다 SigLIP2-giant 사진 벡터를 여기서, 분할 단계 스레드가 냄)
+pub fn from_vit(vit: &mut Vit, w: usize, h: usize, sh: &mut Share, dets: &[Det]) -> Option<Feat> {
     SHARED.store(true, std::sync::atomic::Ordering::Relaxed);
     let c = std::time::Instant::now();
     // 2 × 2 로 모아 길이 1(72 × 72 → 36 × 36): 번호 잇기 · 프로토타입 모두 이 격자. 같은 반경 계산이 1/16
@@ -163,7 +171,39 @@ pub fn from_vit(vit: &mut Vit, w: usize, h: usize, sh: &mut Share) -> Option<Fea
     };
     let (top_i, top_s) = prop.step(&feat, sh.nref, PROP_R_POOL, true).unwrap_or_default();
     sh.nref = 2;
-    Some(Feat { feat, top_i, top_s, key: true, ms: 0.0, ms_prop: c.elapsed().as_secs_f64() * 1e3, w, h, pw, ph })
+    let ms_prop = c.elapsed().as_secs_f64() * 1e3;
+    // 이름 · 검색 벡터: siglip2-g 패치 머리(72 × 72, 모으지 않음)를 마스크마다 풀링
+    let c = std::time::Instant::now();
+    #[cfg(not(target_arch = "x86_64"))]
+    let sigs: Vec<Option<Arc<[f32]>>> = vec![];
+    #[cfg(target_arch = "x86_64")]
+    let sigs = sig_vectors(vit, w, h, dets);
+    let ms_sig = c.elapsed().as_secs_f64() * 1e3;
+    Some(Feat { feat, top_i, top_s, key: true, ms: 0.0, ms_prop, sigs, ms_sig, w, h, pw, ph })
+}
+
+/// RADIO 의 siglip2-g 패치 머리 → 마스크마다 SigLIP2-giant 사진 벡터(`Det::id` 차례, 풀링 머리가 없으면 빈)
+#[cfg(target_arch = "x86_64")]
+fn sig_vectors(vit: &Vit, w: usize, h: usize, dets: &[Det]) -> Vec<Option<Arc<[f32]>>> {
+    use rayon::prelude::*;
+    let Some(m) = crate::embed::region::get() else { return vec![] };
+    let Some(f) = vit.heads().into_iter().find(|h| h.name == "siglip2-g" && h.fdim == crate::embed::region::D).and_then(|h| h.feat) else { return vec![] };
+    let logits = m.logits(f);
+    // 확인(PAM_SIGDBG): 모든 패치 풀링 = 사진 전체 벡터가 RADIO 의 siglip2-g 요약 출력(공식 영샷 벡터)과 얼마나 같은 방향인지
+    if std::env::var_os("PAM_SIGDBG").is_some()
+        && let Some(s) = vit.heads().into_iter().find(|h| h.name == "siglip2-g").and_then(|h| h.summary)
+        && let Some(p) = m.pool(f, &logits, &(0..vit.pw * vit.ph).map(|i| (i, 1.0)).collect::<Vec<_>>())
+    {
+        common::info!("sigdbg: 전체 풀링 · 요약 코사인 {:.4}", dot(&p, &unit(s.to_vec())));
+    }
+    let n = dets.iter().map(|d| d.id as usize + 1).max().unwrap_or(0);
+    let (pw, ph) = (vit.pw, vit.ph);
+    let got: Vec<(usize, Option<Arc<[f32]>>)> = dets.par_iter().map(|d| (d.id as usize, m.pool(f, &logits, &patch_cover(d, w, h, pw, ph)).map(Into::into))).collect();
+    let mut out = vec![None; n];
+    for (i, v) in got {
+        out[i] = v;
+    }
+    out
 }
 
 /// 분할기가 들고 있는 번호 잇기 상태(모은 격자의 기준 칸)
@@ -235,7 +275,7 @@ pub fn features(rgb: &[u8], w: usize, h: usize, key: bool) -> Option<Feat> {
         s.nref = 2;
     }
     let (pw, ph) = (s.vit.pw, s.vit.ph);
-    Some(Feat { feat, top_i, top_s, key, ms, ms_prop: c.elapsed().as_secs_f64() * 1e3, w, h, pw, ph })
+    Some(Feat { feat, top_i, top_s, key, ms, ms_prop: c.elapsed().as_secs_f64() * 1e3, sigs: vec![], ms_sig: 0.0, w, h, pw, ph })
 }
 
 pub struct Ident {
@@ -388,9 +428,14 @@ impl Ident {
                 wsum += f;
             }
             let proto = (wsum > 0.0).then(|| unit(pr));
-            looks.push(Look { track: 0, hint: None, proto: proto.map(Into::into), jaw: if n > 0 { jaw as f32 / n as f32 } else { 0.0 }, px: n });
+            looks.push(Look { track: 0, hint: None, proto: proto.map(Into::into), jaw: if n > 0 { jaw as f32 / n as f32 } else { 0.0 }, px: n, sig: None });
             cover.push(cv);
         }
+        // 이름 · 검색 벡터: 분할 단계가 마스크마다 낸 것(Det::id 로)
+        for (l, det) in looks.iter_mut().zip(dets) {
+            l.sig = f.sigs.get(det.id as usize).cloned().flatten();
+        }
+        self.stat.ms_sig += f.ms_sig;
         // 짝짓기: 전파된 트랙 마스크(패치)와 IoU + 코사인
         let mut pairs: Vec<(f32, usize, usize)> = vec![];
         for (i, cv) in cover.iter().enumerate() {
@@ -496,9 +541,28 @@ impl Drop for Ident {
     fn drop(&mut self) {
         let st = self.stat;
         if st.frames > 0 {
-            common::info!("물체 정체: 장면 {} (키프레임 {}) · 등뼈 평균 {:.1} ms · 번호 잇기 평균 {:.2} ms · 트랙 {}", st.frames, st.keyframes, st.ms_vit / st.frames as f64, st.ms_prop / st.frames as f64, self.next - 1);
+            common::info!("물체 정체: 장면 {} (키프레임 {}) · 등뼈 평균 {:.1} ms · 번호 잇기 평균 {:.2} ms · 이름 벡터 풀링 키프레임당 {:.1} ms · 트랙 {}", st.frames, st.keyframes, st.ms_vit / st.frames as f64, st.ms_prop / st.frames as f64, st.ms_sig / st.keyframes.max(1) as f64, self.next - 1);
         }
     }
+}
+
+/// 마스크가 패치 격자 pw × ph 의 칸마다 덮은 몫(패치 번호 차례). 집게가 많이 덮은 마스크는 기억 쪽이 뺀다(JAW_MAX)
+#[cfg(target_arch = "x86_64")]
+fn patch_cover(det: &Det, w: usize, h: usize, pw: usize, ph: usize) -> Vec<(usize, f32)> {
+    let [x1, y1, x2, _] = det.box_.map(|v| v.max(0) as usize);
+    let bw = x2.saturating_sub(x1).max(1);
+    let mut cnt: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+    for (j, _) in det.mask.iter().enumerate().filter(|(_, b)| **b) {
+        let (x, y) = (x1 + j % bw, y1 + j / bw);
+        let (px, py) = (x * pw / w, y * ph / h);
+        if px < pw && py < ph {
+            *cnt.entry(py * pw + px).or_insert(0) += 1;
+        }
+    }
+    let area = (w as f32 / pw as f32) * (h as f32 / ph as f32);
+    let mut cv: Vec<(usize, f32)> = cnt.into_iter().map(|(p, k)| (p, (k as f32 / area).min(1.0))).collect();
+    cv.sort_unstable_by_key(|x| x.0);
+    cv
 }
 
 fn unit(mut v: Vec<f32>) -> Vec<f32> {

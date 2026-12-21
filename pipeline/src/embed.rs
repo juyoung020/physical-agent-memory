@@ -90,6 +90,14 @@ pub fn fresh_since(since: u64) -> (u64, Vec<(u32, std::sync::Arc<[f32]>)>) {
 
 /// SigLIP2 base patch32-256: 로짓 = SCALE · 코사인 (체크포인트의 logit_scale = e^4.717)
 const SCALE: f32 = 111.83;
+/// 이름 고르기의 로짓 배율 · 치우침: 사진 벡터가 RADIO 의 siglip2-g 머리면 SigLIP2-giant 체크포인트 값([`region`]), 아니면 SigLIP2 base 값
+static LOGIT: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+fn scale() -> f32 {
+    LOGIT.get().map_or(SCALE, |l| l.0)
+}
+fn bias() -> f32 {
+    LOGIT.get().map_or(LOGIT_BIAS, |l| l.1)
+}
 /// 1 등 이름과 2 등 이름의 코사인 차가 이보다 작으면 이름을 붙이지 않는다. fr1_desk 물체 23 개(사람이 이름을 단 것)에서
 /// 몫 0.15 만 쓸 때 맞은 이름 비율 0.52, 차 0.003 을 더하면 0.67(이름 붙은 물체 15 개)
 pub const NAME_MARGIN: f32 = 0.003;
@@ -198,10 +206,10 @@ fn read_voc(path: &str, opt: &str) -> (Vec<String>, Vec<f32>) {
     };
     let head = line();
     let h: Vec<&str> = head.split(' ').collect();
-    assert!(h.len() == 4 && h[0] == "SGVOC" && h[1] == "1" && h[3].parse() == Ok(DIM), "{opt} {path}: 글 벡터 파일이 아님");
-    let n: usize = h[2].parse().unwrap_or_else(|_| panic!("{opt} {path}: 글 벡터 파일이 아님"));
+    assert!(h.len() == 4 && h[0] == "SGVOC" && h[1] == "1", "{opt} {path}: 글 벡터 파일이 아님");
+    let (n, dim): (usize, usize) = (h[2].parse().unwrap_or_else(|_| panic!("{opt} {path}: 글 벡터 파일이 아님")), h[3].parse().unwrap_or_else(|_| panic!("{opt} {path}: 글 벡터 파일이 아님")));
     let names: Vec<String> = (0..n).map(|_| line()).collect();
-    assert_eq!(b.len(), pos + n * DIM * 4, "{opt} {path}: 벡터 수가 이름 수와 다름");
+    assert_eq!(b.len(), pos + n * dim * 4, "{opt} {path}: 벡터 수가 이름 수와 다름");
     (names, b[pos..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
@@ -219,8 +227,8 @@ pub fn load_structural(path: &str) {
 
 /// 구조물 판정: 표에서 가장 닮은 낱말이 STRUCTURAL 중 하나이고 p ≥ STRUCT_MIN_P 이면 그 낱말
 fn look_structure(names: &[String], vecs: &[f32], e: &[f32]) -> Option<&'static str> {
-    let (i, c) = vecs.chunks(DIM).map(|t| t.iter().zip(e).map(|(a, b)| a * b).sum::<f32>()).enumerate().max_by(|a, b| a.1.total_cmp(&b.1))?;
-    let p = 1.0 / (1.0 + (-(SCALE * c + LOGIT_BIAS)).exp());
+    let (i, c) = cosines(vecs, e).into_iter().enumerate().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let p = 1.0 / (1.0 + (-(scale() * c + bias())).exp());
     STRUCTURAL.iter().find(|s| **s == names[i]).copied().filter(|_| p >= STRUCT_MIN_P)
 }
 
@@ -229,9 +237,9 @@ pub fn structure(id: u32) -> Option<&'static str> {
     common::prof::lock(&STRUCTS, common::prof::W::LockEmbed).as_ref()?.get(&id).copied()
 }
 
-/// 이름마다 사진 코사인
+/// 이름마다 사진 코사인(글 벡터 차원 = 사진 벡터 차원)
 fn cosines(vecs: &[f32], e: &[f32]) -> Vec<f32> {
-    vecs.chunks(DIM).map(|t| t.iter().zip(e).map(|(a, b)| a * b).sum::<f32>()).collect()
+    vecs.chunks(e.len().max(1)).map(|t| t.iter().zip(e).map(|(a, b)| a * b).sum::<f32>()).collect()
 }
 
 /// 가장 닮은 이름과 그 몫: 코사인에서 크기 감점(SIZE_W × ln 배율, sizes 가 있고 ext 가 주어질 때)을 뺀 값으로 고르고, 몫은 이름 전체에 대한
@@ -245,13 +253,13 @@ fn pick_name(names: &[String], cos: &[f32], sizes: &[Option<Size>], ext: Option<
                 (Some(e), Some(s)) => SIZE_W * s.penalty(e),
                 _ => 0.0,
             };
-            SCALE * (c - pen)
+            scale() * (c - pen)
         })
         .collect();
     let (i, m) = l.iter().cloned().enumerate().max_by(|a, b| a.1.total_cmp(&b.1))?;
     let second = l.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, x)| *x).fold(f32::NEG_INFINITY, f32::max);
     let z: f32 = l.iter().map(|x| (x - m).exp()).sum();
-    let share = if (m - second) / SCALE >= NAME_MARGIN { 1.0 / z } else { 0.0 };
+    let share = if (m - second) / scale() >= NAME_MARGIN { 1.0 / z } else { 0.0 };
     Some((names[i].clone(), share))
 }
 
@@ -390,7 +398,7 @@ pub fn debug_name(id: u32) {
     let Some(mut m) = SUMS.lock().unwrap().as_ref().and_then(|s| s.get(&id).cloned()) else { return };
     let n = NCOUNT.lock().unwrap().as_ref().and_then(|c| c.get(&id).cloned()).unwrap_or(0);
     normalize(&mut m);
-    let mut l: Vec<(f32, &str)> = vecs.chunks(DIM).zip(names).map(|(t, nm)| (t.iter().zip(&m).map(|(a, b)| a * b).sum::<f32>(), nm.as_str())).collect();
+    let mut l: Vec<(f32, &str)> = vecs.chunks(m.len().max(1)).zip(names).map(|(t, nm)| (t.iter().zip(&m).map(|(a, b)| a * b).sum::<f32>(), nm.as_str())).collect();
     l.sort_by(|a, b| b.0.total_cmp(&a.0));
     println!("namedbg O{id} n{n} top {}", l.iter().take(10).map(|(c, nm)| format!("{nm}:{c:.4}")).collect::<Vec<_>>().join(" "));
 }
@@ -399,6 +407,283 @@ static NCOUNT: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> = s
 /// 벡터 파일 경로(기억 폴더 기준 상대 경로)
 pub fn rel_path(id: u32) -> String {
     format!("objects/O{id}_emb.bin")
+}
+
+/// 사진 벡터를 분할 RADIO 의 siglip2-g 머리에서 받는 실행인가(`--embed radio`): 사진 인코더 없이 [`add`] 가 마스크마다 벡터를 넣는다
+static RADIO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn radio() -> bool {
+    RADIO.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 마스크 하나의 사진 벡터(길이 1, [`region::Map::pool`])를 그 물체에 더한다(weight = 마스크 화소 수)
+pub fn add(id: u32, v: &[f32], weight: f32) {
+    put(id, v.to_vec(), weight);
+}
+
+/// 지난번 뒤에 평균 방향이 바뀐 물체의 검색 줄 파일(`objects/O<id>_emb.bin`)을 쓴다(`--embed radio`: 기록 회차마다)
+pub fn write_fresh(dir: &Path) {
+    static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (g, fresh) = fresh_since(WRITTEN.load(std::sync::atomic::Ordering::Relaxed));
+    WRITTEN.store(g, std::sync::atomic::Ordering::Relaxed);
+    for (id, mean) in fresh {
+        let path = dir.join(rel_path(id));
+        let bytes: Vec<u8> = mean.iter().flat_map(|x| x.to_le_bytes()).collect();
+        if crate::out::memory_only() {
+            crate::out::publish(&path, bytes);
+        } else {
+            let tmp = path.with_extension("bin.tmp");
+            if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+                crate::out::publish(&path, bytes);
+            }
+        }
+    }
+}
+
+/// 마스크 → SigLIP2-giant 사진 벡터: C-RADIOv4 의 `siglip2-g` 패치 머리 출력(선생 SigLIP2-g 사진 탑의 마지막 토큰 자리)에
+/// 선생의 풀링 머리(SigLIP MAP 머리: 탐침 질의 하나의 16 머리 주의 → 출력 투영 → LN · MLP 잔차)를 마스크가 덮은 패치만 보고 돌린다.
+/// 공식 영(0)샷(RADIO README)은 사진 전체의 siglip2-g 요약을 글 벡터와 코사인으로 견준다: 같은 풀링을 마스크 안 토큰에 한정한 것.
+/// 탐침이 하나라 키 투영은 머리마다 벡터 하나로 접힌다(로짓 = (W_kᵀ q_h) · x / √96), 값 투영은 가중 평균 뒤에 한 번
+pub mod region {
+    /// 사진 탑 폭 · 머리 수 · MLP 폭
+    pub const D: usize = 1536;
+    const NH: usize = 16;
+    const HD: usize = D / NH;
+    const FF: usize = 6144;
+
+    pub struct Map {
+        /// 머리마다 접힌 키 벡터 [NH][D]
+        kq: Vec<f32>,
+        wv: Vec<f32>,
+        bv: Vec<f32>,
+        wo: Vec<f32>,
+        bo: Vec<f32>,
+        lnw: Vec<f32>,
+        lnb: Vec<f32>,
+        w1: Vec<f32>,
+        b1: Vec<f32>,
+        w2: Vec<f32>,
+        b2: Vec<f32>,
+    }
+
+    static MAP: std::sync::OnceLock<Map> = std::sync::OnceLock::new();
+
+    pub fn get() -> Option<&'static Map> {
+        MAP.get()
+    }
+
+    /// 행렬 [o][i] · x
+    fn mv(w: &[f32], b: &[f32], x: &[f32]) -> Vec<f32> {
+        w.chunks_exact(x.len()).zip(b).map(|(r, b)| r.iter().zip(x).map(|(a, c)| a * c).sum::<f32>() + b).collect()
+    }
+
+    /// 풀링 머리 가중치(SigLIP2-giant `vision_model.head.*` 와 `logit_scale` · `logit_bias`, F32 safetensors)를 싣고 이름 고르기 로짓을 그 모델 값으로
+    #[cfg(target_arch = "x86_64")]
+    pub fn load(path: &std::path::Path) -> Result<(), String> {
+        let mut t: std::collections::HashMap<String, Vec<f32>> = Default::default();
+        infer::read_safetensors(path, |k, v| {
+            if let Some(k) = k.strip_prefix("vision_model.head.").or(Some(k).filter(|k| k.starts_with("logit_"))) {
+                t.insert(k.to_string(), v.to_vec());
+            }
+        })?;
+        let (m, (ls, lb)) = Map::build(t).map_err(|e| format!("{}: {e}", path.display()))?;
+        let _ = super::LOGIT.set((ls.exp(), lb));
+        let _ = MAP.set(m);
+        super::RADIO.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    impl Map {
+        /// 이름 → 값(머리 접두어를 뗀 이름: probe, attention.in_proj_weight, …, logit_scale, logit_bias) → 머리와 (logit_scale(로그), logit_bias)
+        pub fn build(mut t: std::collections::HashMap<String, Vec<f32>>) -> Result<(Map, (f32, f32)), String> {
+            let mut g = |k: &str| t.remove(k).ok_or_else(|| format!("{k} 없음"));
+            let (probe, inw, inb) = (g("probe")?, g("attention.in_proj_weight")?, g("attention.in_proj_bias")?);
+            if probe.len() != D || inw.len() != 3 * D * D {
+                return Err(format!("폭이 {D} 가 아님"));
+            }
+            // q = W_q · 탐침 + b_q, 머리 h 의 접힌 키 = W_k[h 줄]ᵀ q_h / √HD (키 치우침은 토큰마다 같아 소프트맥스에서 빠짐)
+            let q = mv(&inw[..D * D], &inb[..D], &probe);
+            let wk = &inw[D * D..2 * D * D];
+            let mut kq = vec![0f32; NH * D];
+            let s = 1.0 / (HD as f32).sqrt();
+            for h in 0..NH {
+                for r in 0..HD {
+                    let (qq, row) = (q[h * HD + r] * s, &wk[(h * HD + r) * D..(h * HD + r + 1) * D]);
+                    for (o, w) in kq[h * D..(h + 1) * D].iter_mut().zip(row) {
+                        *o += qq * w;
+                    }
+                }
+            }
+            let m = Map {
+                kq,
+                wv: inw[2 * D * D..].to_vec(),
+                bv: inb[2 * D..].to_vec(),
+                wo: g("attention.out_proj.weight")?,
+                bo: g("attention.out_proj.bias")?,
+                lnw: g("layernorm.weight")?,
+                lnb: g("layernorm.bias")?,
+                w1: g("mlp.fc1.weight")?,
+                b1: g("mlp.fc1.bias")?,
+                w2: g("mlp.fc2.weight")?,
+                b2: g("mlp.fc2.bias")?,
+            };
+            if m.w1.len() != FF * D || m.w2.len() != D * FF {
+                return Err(format!("MLP 폭이 {FF} 가 아님"));
+            }
+            Ok((m, (g("logit_scale")?[0], g("logit_bias")?[0])))
+        }
+
+        /// 모든 패치의 머리마다 로짓 [n][NH] (feat = [n][D], 장면마다 한 번)
+        pub fn logits(&self, feat: &[f32]) -> Vec<f32> {
+            use rayon::prelude::*;
+            let mut l = vec![0f32; feat.len() / D * NH];
+            l.par_chunks_mut(NH).zip(feat.par_chunks(D)).for_each(|(o, x)| {
+                for (h, o) in o.iter_mut().enumerate() {
+                    *o = self.kq[h * D..(h + 1) * D].iter().zip(x).map(|(a, b)| a * b).sum();
+                }
+            });
+            l
+        }
+
+        /// 마스크가 덮은 패치(패치 번호, 덮인 몫) → 사진 벡터(길이 1). 덮인 몫은 주의 무게에 곱한다. 덮인 패치가 없으면 None
+        pub fn pool(&self, feat: &[f32], logits: &[f32], cover: &[(usize, f32)]) -> Option<Vec<f32>> {
+            if cover.is_empty() {
+                return None;
+            }
+            let mut att = vec![0f32; D];
+            for h in 0..NH {
+                let m = cover.iter().map(|&(p, _)| logits[p * NH + h]).fold(f32::NEG_INFINITY, f32::max);
+                let mut xs = vec![0f32; D];
+                let mut z = 0.0;
+                for &(p, f) in cover {
+                    let a = f * (logits[p * NH + h] - m).exp();
+                    z += a;
+                    for (o, v) in xs.iter_mut().zip(&feat[p * D..(p + 1) * D]) {
+                        *o += a * v;
+                    }
+                }
+                if z <= 0.0 {
+                    return None;
+                }
+                xs.iter_mut().for_each(|x| *x /= z);
+                // 머리 h 의 값 = W_v[h 줄] · 가중 평균 + b_v
+                let v = mv(&self.wv[h * HD * D..(h + 1) * HD * D], &self.bv[h * HD..(h + 1) * HD], &xs);
+                att[h * HD..(h + 1) * HD].copy_from_slice(&v);
+            }
+            let o = mv(&self.wo, &self.bo, &att);
+            // LN(eps 1e-6) → fc1 → GELU(tanh) → fc2, 잔차
+            let mu = o.iter().sum::<f32>() / D as f32;
+            let var = o.iter().map(|x| (x - mu) * (x - mu)).sum::<f32>() / D as f32;
+            let r = 1.0 / (var + 1e-6).sqrt();
+            let n: Vec<f32> = o.iter().zip(&self.lnw).zip(&self.lnb).map(|((x, w), b)| (x - mu) * r * w + b).collect();
+            let hdn: Vec<f32> = mv(&self.w1, &self.b1, &n).into_iter().map(|x| 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh())).collect();
+            let y = mv(&self.w2, &self.b2, &hdn);
+            let mut out: Vec<f32> = o.iter().zip(&y).map(|(a, b)| a + b).collect();
+            super::normalize(&mut out);
+            Some(out)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn rnd(seed: &mut u64, n: usize, a: f32) -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (((*seed >> 40) as f32) / (1u64 << 24) as f32 - 0.5) * 2.0 * a
+                })
+                .collect()
+        }
+
+        fn weights(seed: &mut u64) -> std::collections::HashMap<String, Vec<f32>> {
+            let s = 1.0 / (D as f32).sqrt();
+            [
+                ("probe", D, 1.0),
+                ("attention.in_proj_weight", 3 * D * D, s),
+                ("attention.in_proj_bias", 3 * D, 0.1),
+                ("attention.out_proj.weight", D * D, s),
+                ("attention.out_proj.bias", D, 0.1),
+                ("layernorm.weight", D, 1.0),
+                ("layernorm.bias", D, 0.1),
+                ("mlp.fc1.weight", FF * D, s),
+                ("mlp.fc1.bias", FF, 0.1),
+                ("mlp.fc2.weight", D * FF, 1.0 / (FF as f32).sqrt()),
+                ("mlp.fc2.bias", D, 0.1),
+                ("logit_scale", 1, 1.0),
+                ("logit_bias", 1, 1.0),
+            ]
+            .into_iter()
+            .map(|(k, n, a)| (k.to_string(), rnd(seed, n, a)))
+            .collect()
+        }
+
+        /// 공식 MAP 머리(nn.MultiheadAttention: 질의 = 탐침, 키 · 값 = 고른 토큰, 머리 16) 그대로 계산
+        fn reference(w: &std::collections::HashMap<String, Vec<f32>>, x: &[f32], pick: &[usize]) -> Vec<f32> {
+            let (inw, inb) = (&w["attention.in_proj_weight"], &w["attention.in_proj_bias"]);
+            let q = mv(&inw[..D * D], &inb[..D], &w["probe"]);
+            let ks: Vec<Vec<f32>> = pick.iter().map(|&p| mv(&inw[D * D..2 * D * D], &inb[D..2 * D], &x[p * D..(p + 1) * D])).collect();
+            let vs: Vec<Vec<f32>> = pick.iter().map(|&p| mv(&inw[2 * D * D..], &inb[2 * D..], &x[p * D..(p + 1) * D])).collect();
+            let mut att = vec![0f32; D];
+            for h in 0..NH {
+                let r = h * HD..(h + 1) * HD;
+                let l: Vec<f32> = ks.iter().map(|k| q[r.clone()].iter().zip(&k[r.clone()]).map(|(a, b)| a * b).sum::<f32>() / (HD as f32).sqrt()).collect();
+                let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let e: Vec<f32> = l.iter().map(|x| (x - m).exp()).collect();
+                let z: f32 = e.iter().sum();
+                for (a, v) in e.iter().zip(&vs) {
+                    for i in r.clone() {
+                        att[i] += a / z * v[i];
+                    }
+                }
+            }
+            let o = mv(&w["attention.out_proj.weight"], &w["attention.out_proj.bias"], &att);
+            let mu = o.iter().sum::<f32>() / D as f32;
+            let var = o.iter().map(|x| (x - mu) * (x - mu)).sum::<f32>() / D as f32;
+            let n: Vec<f32> = o.iter().zip(&w["layernorm.weight"]).zip(&w["layernorm.bias"]).map(|((x, g), b)| (x - mu) / (var + 1e-6).sqrt() * g + b).collect();
+            let hd: Vec<f32> = mv(&w["mlp.fc1.weight"], &w["mlp.fc1.bias"], &n).into_iter().map(|x| 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh())).collect();
+            let y = mv(&w["mlp.fc2.weight"], &w["mlp.fc2.bias"], &hd);
+            let mut out: Vec<f32> = o.iter().zip(&y).map(|(a, b)| a + b).collect();
+            super::super::normalize(&mut out);
+            out
+        }
+
+        /// 접은 키 · 가중 평균 뒤 값 투영이 공식 MAP 머리(마스크 안 토큰만)와 같은 벡터를 냄, 덮인 몫 0 인 패치는 없는 것과 같음
+        #[test]
+        fn pool_matches_official_head() {
+            let mut seed = 7u64;
+            let w = weights(&mut seed);
+            let (m, _) = Map::build(w.clone()).unwrap();
+            let n = 64;
+            let x = rnd(&mut seed, n * D, 1.0);
+            let l = m.logits(&x);
+            let pick: Vec<usize> = (0..n).filter(|i| i % 3 != 1).collect();
+            let got = m.pool(&x, &l, &pick.iter().map(|&p| (p, 1.0)).collect::<Vec<_>>()).unwrap();
+            let want = reference(&w, &x, &pick);
+            let cos: f32 = got.iter().zip(&want).map(|(a, b)| a * b).sum();
+            assert!(cos > 0.99999, "코사인 {cos}");
+            assert!(m.pool(&x, &l, &[]).is_none());
+        }
+
+        /// 물체 하나 풀링 CPU 시간(패치 400 개 ≈ 사진 1/13): cargo test --release -- --ignored --nocapture pool_time
+        #[test]
+        #[ignore]
+        fn pool_time() {
+            let mut seed = 3u64;
+            let (m, _) = Map::build(weights(&mut seed)).unwrap();
+            let x = rnd(&mut seed, 72 * 72 * D, 1.0);
+            let t = std::time::Instant::now();
+            let l = m.logits(&x);
+            let ml = t.elapsed().as_secs_f64() * 1e3;
+            let cv: Vec<(usize, f32)> = (0..400).map(|i| (i * 7, 1.0)).collect();
+            let t = std::time::Instant::now();
+            for _ in 0..20 {
+                std::hint::black_box(m.pool(&x, &l, &cv));
+            }
+            println!("로짓 72 × 72: {ml:.1} ms, 물체 하나(패치 400): {:.2} ms", t.elapsed().as_secs_f64() * 1e3 / 20.0);
+        }
+    }
 }
 
 #[cfg(any(feature = "onnx", feature = "dxrt"))]
@@ -696,8 +981,9 @@ mod worker {
         JOBS.store(k.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// 사진 벡터가 나오는 실행인가(사진 인코더 줄 또는 `--embed radio`)
     pub fn on() -> bool {
-        LANE.lock().unwrap().is_some()
+        super::radio() || LANE.lock().unwrap().is_some()
     }
 
     /// 폴더의 사진(png·jpg, 이름 순)을 벡터로 바꿔 `vec_file` 에 쓴다. 파일이 이미 있으면 그 벡터와 코사인을 견준다
@@ -887,7 +1173,7 @@ pub fn throttle(_on: bool) {}
 pub fn set_jobs(_k: usize) {}
 #[cfg(not(any(feature = "onnx", feature = "dxrt")))]
 pub fn on() -> bool {
-    false
+    radio()
 }
 #[cfg(not(any(feature = "onnx", feature = "dxrt")))]
 pub fn submit(_dir: &Path, _items: Vec<(u32, u32, u32, std::sync::Arc<Vec<u8>>)>) {}
