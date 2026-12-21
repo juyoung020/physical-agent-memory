@@ -12,6 +12,7 @@ mod dyngraph;
 mod embed;
 mod geom;
 mod graph;
+mod help;
 mod ident;
 mod chunks;
 mod kfstore;
@@ -104,7 +105,10 @@ fn args(v: &common::cli::Argv) -> Args {
     let radio = get("--embed").map_or(radio_seg, |e| e == "radio");
     Args {
         tum: get("--tum").unwrap_or_default().into(),
-        out: get("--out").or_else(|| get("--seg-check").map(|_| String::new())).expect("--out <dir>").into(), // --seg-check 는 쓰는 파일이 없음
+        out: get("--out").or_else(|| get("--seg-check").map(|_| String::new())).unwrap_or_else(|| { // --seg-check 는 쓰는 파일이 없음
+            eprintln!("ondevice: --out <dir> is required (ondevice --help lists every option)");
+            std::process::exit(2)
+        }).into(),
         seg,
         // 사진 벡터: RADIO → SAM 3 분할이면 같은 RADIO 의 siglip2-g 머리(radio), 아니면 SigLIP2 사진 인코더
         embed: models::opt(get("--embed"), if radio_seg { models::radio } else { models::embed }),
@@ -4026,6 +4030,11 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() {
     // 한 프로그램(ondevice): 첫 인자가 slam · view 면 위치 프로그램만 · 뷰어 서버만, 그 밖(run 또는 없음)은 물체 기억(+ --slam · --serve)
     let argv = common::cli::Argv::env();
+    // --help · -h · 인자 없음: 명령 · 인자 전부(help.rs)
+    if argv.0.len() == 1 || argv.flag("--help") || argv.flag("-h") {
+        print!("{}", help::HELP);
+        std::process::exit(if argv.0.len() == 1 { 2 } else { 0 });
+    }
     // --rt: 역할별 SCHED_FIFO(카메라 받기·추론 등). 권한이 없으면 조용히 그대로
     common::threads::set_rt(&argv.get("--rt").unwrap_or_default());
     common::log::set_quiet(argv.flag("--quiet"));

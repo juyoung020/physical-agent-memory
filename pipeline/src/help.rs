@@ -1,0 +1,76 @@
+//! `ondevice --help`: 명령 · 인자 전부를 한 화면에(인자를 고치면 여기도 함께 고친다)
+
+pub const HELP: &str = "\
+ondevice: object memory, point map and viewer from a camera stream (docs/setup.md, docs/bridge.md)
+
+USAGE
+  ondevice --stream <file|-> --out <dir> [options]     scene stream (MMF1) from a file or a pipe (pam-arm)
+  ondevice --tum <folder> --out <dir> [options]        TUM RGB-D folder
+  ondevice --slam \"<slam args>\" --out <dir> [options]  run the tracker in the same process (docs/bridge.md)
+  ondevice view <memory dir> [viewer args]             viewer server only
+  ondevice slam <slam args>                            tracker only
+  ondevice --embed-check <model> <photo dir> <vector file>
+
+INPUT
+  --stream <file|->      scene stream; '-' = standard input
+  --tum <folder>         TUM RGB-D sequence
+  --slam \"<args>\"        tracker arguments, scenes passed in memory
+  --gt <file>            TUM-format poses for --tum
+  --stream-rate R        replay a stream file at R x its recorded speed (0 = as fast as possible, default 0)
+  --no-drop              never drop a scene when the stream runs ahead (replays give the same result every time)
+  --live R               TUM input at R x real time
+  --loop                 start again when the input ends
+  --no-skip              keep near-duplicate frames
+  --every N              map every N-th frame (default: every frame of an arm stream, 5 otherwise)
+
+OUTPUT
+  --out <dir>            memory folder (required): view.json, objects.json, point map chunks
+  --serve \"<port> [viewer args]\"  viewer in the same process (e.g. --serve 8092); viewer args: --bind <addr>,
+                         --search-model <dir>, --vocab <file>
+  --serve-exit           end the viewer when the input ends
+  --save-every S         with --serve, write the memory folder every S seconds (default 10, 0 = only at the end)
+  --quiet                fewer log lines
+
+MAP
+  --floor-z m            desk height in the world z of the stream (arm streams: -0.015)
+  --scene-vox m          point map cell (default 0.01; desk: 0.002)
+  --min-depth m          nearest depth used (default 0.2; wrist camera: 0.1)
+  --max-depth m          farthest depth used (default 4.0; desk: 1.2)
+  --pts-depth m          farthest depth for the point map (default 4.0)
+  --pts-obs N            frames a point-map cell must be seen in (default 2)
+  --scene-step N         pixel step of the point map (default 4)
+  --scene-every N        scene graph every N keyframes (default 10)
+  --rebuild-every S      rebuild moved map nodes at most every S seconds (default 5, 0 = only at the end)
+  --kf-store-mb MB       memory for kept keyframes
+
+MODELS (found in $ONDEVICE_MODELS or the repository's models/; `pam-arm models` lists them)
+  --seg <model>          segmenter (default RADIO + SAM 3: models/sam3; also a FastSAM-x .safetensors)
+  --conf X               mask score threshold (default 0.55 FastSAM, 0.35 otherwise)
+  --embed <model|radio|off>  photo vectors for names and search (default radio with RADIO + SAM 3)
+  --embed-jobs K         photo vector jobs in flight
+  --vocab <file>         name vectors (default vocab/siglip2-g/indoor.voc)
+  --structural <file>    wall / floor / ceiling vectors (default vocab/siglip2-g/structural.voc)
+  --vit <safetensors|off>  identity backbone (default models/radio/C-RADIOv4-SO400M/model.safetensors)
+  --complete <safetensors|off>  shape completion (default models/complete/adapointr_pcn.safetensors)
+  --complete-yaws N      completion yaw hypotheses (default 4, 1-8)
+
+THREADS AND TIMING
+  --pool N               worker pool size (default 3)
+  --threads <auto|none|role=nice[:core],...>  thread priority and cores (default auto)
+  --rt <roles>           SCHED_FIFO roles (Linux, needs permission)
+  --mlock                lock the loaded memory
+  --npu-jobs K           NPU jobs in flight (board, default 4)
+  --npu-wake <thread|callback>  NPU completion signal (board)
+  --slow F               board emulation: slow worker threads by F
+  --seg-cache <dir>      board emulation: keep / reuse segmentation results
+  --seg-cpu-ms M         board emulation: CPU time per cached segmentation
+  --seg-check N          compare segmentation pre/post-processing on N stream scenes, then exit
+  --no-thermal           turn the thermal guard off (board); --thermal-cpu C, --thermal-npu C,
+                         --thermal-file F, --thermal-npu-file F, --thermal-every S
+
+ENVIRONMENT
+  ONDEVICE_MODELS        model folder searched first
+  PAM_GPU_MEM_MB         GPU memory pool limit of this process
+
+  -h, --help             this text
+";

@@ -333,6 +333,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Fixed
 - The desk viewer's map follows the camera at frame rate where something changed: while the wrist camera rests, a hand or an object that came, went or moved replaces the map there and nothing is drawn over the rest (switch "Live changes", on by default; it was off for the arm).
+- `ondevice --help` (and `-h`, or no arguments) lists every command and option; a missing `--out` is a one-line message instead of a crash.
 - A flat object (chopstick sleeve, paper) that was seen for long is no longer forgotten as a ghost as soon as it is taken away, so it can be linked to its new place.
 - The viewer's reset and level buttons and its object search work again: they stopped on a script error, with the button spinning forever.
 - The viewer's reset button empties the map on the real arm's live stream (`ondevice --stream`), not only with `--slam`.
