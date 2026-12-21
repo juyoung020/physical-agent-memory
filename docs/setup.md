@@ -9,12 +9,12 @@ Commands below are for a Windows command prompt (`cmd.exe`) and work the same in
 | | Version | Notes |
 |---|---|---|
 | Windows | 10 or 11, x64 | |
-| NVIDIA GPU | RTX 50 series (built for `sm_120`) | Tested on an RTX 5070 Ti 16 GB. The sim demo uses about 6.5 GB of GPU memory, the live map about 5 GB. Another generation: set `PAM_CUDA_ARCH` before building (e.g. `89` for RTX 40, `86` for RTX 30; only `120` is tested). |
+| NVIDIA GPU | RTX 30 series or newer | Tested on an RTX 5070 Ti 16 GB (`sm_120`) and an RTX 3060 (`sm_86`). The build asks `nvidia-smi` for the GPUs of the PC and builds the kernels for them; `PAM_CUDA_ARCH` (e.g. `86`, or `86,120`) picks other generations. The sim demo uses about 6.5 GB of GPU memory, the live map about 5 GB. |
 | NVIDIA driver | one that supports your CUDA Toolkit | Tested with 621.47. |
 | Visual Studio 2022 Build Tools | MSVC v143 (tested 14.44) + Windows SDK | Install the "Desktop development with C++" workload. |
-| CUDA Toolkit | 12.8 or newer (tested 13.4) | The installer sets `CUDA_PATH`; `PAM_CUDA` overrides it. |
+| CUDA Toolkit | 12.8 or newer (tested 13.4) | The build finds it in `PAM_CUDA`, `CUDA_PATH`, `CUDA_HOME`, the folder of `nvcc` on `PATH`, then the default install folder (the newest `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*`; on Linux `/usr/local/cuda`, `/usr/local/cuda-*`, `/opt/cuda`). |
 | Rust | stable 1.92 or newer (tested 1.99; the `ort` crate needs 1.92), from [rustup.rs](https://rustup.rs) | Default `x86_64-pc-windows-msvc` toolchain. |
-| MuJoCo | 4.0.1 | Download `mujoco-4.0.1-windows-x86_64.zip` from [the MuJoCo releases](https://github.com/google-deepmind/mujoco/releases/tag/4.0.1) and unpack it so that `%USERPROFILE%\mujoco-4.0.1\include\mujoco\mujoco.h` exists (another folder: set `PAM_MUJOCO`). The build copies `mujoco.dll` next to the programs. |
+| MuJoCo | 4.0.1 | The build looks in `PAM_MUJOCO`, the repository's `models\mujoco-4.0.1`, `%USERPROFILE%\mujoco-4.0.1` (Linux: `~/mujoco-4.0.1`, `~/skillarm/third_party/mujoco`, `~/.mujoco/mujoco-4.0.1`, `/opt/mujoco-4.0.1`, `/usr/local`) and otherwise downloads [the 4.0.1 release](https://github.com/google-deepmind/mujoco/releases/tag/4.0.1) into `models\mujoco-4.0.1` with `curl` and `tar`. On Windows the build copies `mujoco.dll` next to the programs; on Linux the programs find `libmujoco.so` in that folder. |
 | Git | any | |
 | Disk | about 10 GB | 7.3 GB of model files and sim objects, about 2 GB for the build. |
 | Internet | for the build and the first `pam-arm models fetch` | The `ort` crate downloads ONNX Runtime while building. |
@@ -138,8 +138,10 @@ Moving the arm from PAM (`pam-arm pick-real`) is described in [real-arm.md](real
 
 | Message | Do |
 |---|---|
-| `MuJoCo 4.0.1 not found at <folder>` (build) | Unpack the MuJoCo zip there or set `PAM_MUJOCO` (section 1). |
-| `CUDA Toolkit not found` (build) | Install the CUDA Toolkit or set `PAM_CUDA`. |
+| `MuJoCo 4.0.1 not found (looked in: ...) and the download failed` (build) | Unpack the MuJoCo 4.0.1 release into the folder the message names, or set `PAM_MUJOCO` (section 1). |
+| `CUDA Toolkit not found (looked in: ...)` (build) | Install the CUDA Toolkit or set `PAM_CUDA` to its folder. |
+| `<nvcc> cannot build for sm_<n>` (build) | Install a newer CUDA Toolkit, or set `PAM_CUDA_ARCH` to a generation it knows. |
+| `no GPU found by nvidia-smi` (build warning) | The kernels are built for `sm_120`; set `PAM_CUDA_ARCH` for another GPU. |
 | `model file <file> not found (looked in: ...)` | `pam-arm models fetch`. |
 | `<path>: robot mesh missing` · `sim object mesh missing` · `depth model not found` | `pam-arm models fetch`. |
 | `... HTTP 401: gated; accept the license at https://huggingface.co/facebook/sam3 ...` | Section 3, Hugging Face access. |
