@@ -14,14 +14,17 @@ pub type M3 = [[f64; 3]; 3];
 pub const DESK_Z: f64 = -0.015;
 
 /// 기본 팔 모델(MJCF): 저장소의 `kin/so101/so101_task_robot.xml`. STL 메쉬(`kin/so101/assets/`)는 git 밖이라 `pam-arm models fetch` 가 받는다.
-/// 메쉬가 있는 첫 저장소([`data_roots`])의 것을 쓴다(git worktree 에서 띄워도 본 저장소의 메쉬)
+/// MJCF 가 부르는 메쉬가 모두 있는 첫 저장소([`data_roots`])의 것을 쓴다(git worktree 에서 띄워도 본 저장소의 메쉬).
+/// 물리 장면(MuJoCo)은 이 파일이 든 폴더를 메쉬 경로의 기준으로 읽는다
 pub fn robot_xml() -> std::path::PathBuf {
-    let rel = Path::new("kin").join("so101");
-    find_data(rel.join("assets").join("base_so101_v2.stl"))
-        .ok()
-        .and_then(|p| p.parent().and_then(Path::parent).map(|d| d.join("so101_task_robot.xml")))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("so101").join("so101_task_robot.xml"))
+    robot_xml_in(&data_roots()).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("so101").join("so101_task_robot.xml"))
+}
+
+/// 뿌리들 가운데 `kin/so101/so101_task_robot.xml` 이 있고 그 메쉬가 모두 있는 첫 것
+pub fn robot_xml_in(roots: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    roots.iter().map(|r| r.join("kin").join("so101").join("so101_task_robot.xml")).find(|x| {
+        std::fs::read_to_string(x).is_ok_and(|t| check_meshes(x, &t).is_ok())
+    })
 }
 
 /// git 밖 데이터(팔 메쉬 `kin/so101/assets` · 시뮬 물체 `data/sim/gso`)를 찾는 저장소 뿌리, 찾는 차례:
@@ -51,7 +54,10 @@ pub fn main_checkout(root: &Path) -> Option<std::path::PathBuf> {
     let gitdir = if gitdir.is_absolute() { gitdir } else { root.join(gitdir) };
     let common = std::fs::read_to_string(gitdir.join("commondir")).map(|c| c.trim().to_string()).unwrap_or_else(|_| "../..".into());
     let common = gitdir.join(common);
-    let main = common.canonicalize().unwrap_or(common).parent()?.to_path_buf();
+    // canonicalize 는 Windows 에서 \\?\ 접두 경로를 내고, MuJoCo 는 그 경로의 메쉬를 못 연다: 접두를 뗀다
+    let c = common.canonicalize().unwrap_or(common);
+    let c = c.to_string_lossy().strip_prefix(r"\\?\").map(std::path::PathBuf::from).unwrap_or(c);
+    let main = c.parent()?.to_path_buf();
     main.join("Cargo.toml").is_file().then_some(main)
 }
 
