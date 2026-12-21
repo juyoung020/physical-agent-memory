@@ -54,10 +54,12 @@ The `Scene graph` card (top right) lists what stands on what (desk, objects, gri
 ## Check tool
 
 ```
-sgcheck <memory> [--scene <scene.txt>] [--moved x0,y0:x1,y1] [--from s]
+sgcheck <memory> [--scene <scene.txt>] [--moved x0,y0:x1,y1] [--from s] [--expect <file>]
 ```
 
 Prints the change story (without `pos`) and one JSON line: relation changes per minute, the final edges; with `--scene`, for each object of the scene the live memory object within 5 cm and its support relation (`on S0` expected), and live objects matching no scene object; with `--moved` (mm), the object that stood at the old place before `--from` seconds: when it was grasped, moved and set down, whether the same id is live at the new place, the live objects left at the old place, and its final relations.
+
+`--expect <file>` checks one expectation per line (positions in m, within 8 cm; times are stream seconds) and reports, per line, the time it happened, the id and whether it holds: `gone x y [after t]` (the object first seen there becomes carried, gone or forgotten after t, and nothing live is left there), `held x y`, `kept x y` (a live object there at the end with no `moved` event, a different id from every other `kept` line), `rel x y <relation> x2 y2|desk` (that relation between any objects at the two places), `moved x0 y0 x1 y1` (the object first seen at the old place is live at the new one and nothing live is left at the old one), `no_moved`. The expectations of the sim scenes are in `arm/scenes/expect/`. The JSON line also gives the relation changes per minute of every object that stayed in the memory a minute or more (median, how many above 1, the three highest).
 
 ## Results (2026-12-21)
 

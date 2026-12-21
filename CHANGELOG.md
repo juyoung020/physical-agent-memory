@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `sgcheck --expect <file>`: scripted scene-graph expectations (removed, held, kept, relation, moved, no moves) with the time each happened, and relation changes per object per minute; expectations for `moved_carry`, `moved_away` and `clutter` in `arm/scenes/expect/`.
 - `pick-real` looks at the pick spot before descending and at the place spot after setting down, so the live map and its scene graph see the object at both places even where no sweep looked.
 - `pick-real --mem <memory folder>`: the memory's other objects go into the pick and place plans' physics and the carry check.
 - Scene graph results on the twin arm: a picked and placed cap keeps its id through held, moved by the gripper and back on the desk, with a viewer GIF ([docs/scene_graph.md](docs/scene_graph.md#results-2026-12-21)).
