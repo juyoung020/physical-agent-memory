@@ -183,6 +183,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- `pick-real` and `plan pick` plan in about 1–2 s next to a crowded memory (were 10–30 s): the physics includes only the objects near the candidate paths, with the same plans and verdicts ([docs/real-arm.md](docs/real-arm.md#real-pick)).
 - The setup guide covers Linux (Ubuntu 22.04) next to Windows, with no environment variables to set ([docs/setup.md](docs/setup.md)).
 - `pam-arm camera` asks each librealsense it finds for its version and loads the first 2.59+ one, also on Linux (`~/opt` source builds, `/usr/local/lib`, `/usr/lib`, ROS); with only an older one it names it and says what to do ([docs/setup.md](docs/setup.md#software)).
 - The build finds the CUDA Toolkit (`CUDA_PATH`, `nvcc` on `PATH`, the default install folders) and builds the kernels for the GPUs `nvidia-smi` reports; a missing MuJoCo 4.0.1 is downloaded into `models/mujoco-4.0.1` ([docs/setup.md](docs/setup.md#1-what-the-pc-needs)).

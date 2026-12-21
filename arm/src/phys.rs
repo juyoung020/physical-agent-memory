@@ -719,16 +719,14 @@ impl Model {
 
     /// 팔(robot_xml 을 include) + 책상 + 장면 물체
     pub fn new(robot_xml: &Path, scene: &Scene) -> Result<Model, String> {
-        let names: Vec<String> = scene.objs.iter().map(|o| o.name.clone()).collect();
-        let objs: Vec<(V3, Vec<Vec<V3>>, f64)> = scene
-            .objs
-            .par_iter()
-            .map(|o| {
-                let (c, pts) = hull_pieces(o);
-                let m = mass_of(&o.name, own_extent(o));
-                (c, pts, m)
-            })
-            .collect();
+        Model::from_hulls(robot_xml, scene, &hulls(scene), None)
+    }
+
+    /// [`hulls`] 로 미리 만든 물체 껍질로 모델을 만든다. keep = 넣을 장면 물체 번호(차례대로, None = 모두): 모델의 물체 i 는 keep[i]
+    pub fn from_hulls(robot_xml: &Path, scene: &Scene, hulls: &Hulls, keep: Option<&[usize]>) -> Result<Model, String> {
+        let idx: Vec<usize> = keep.map_or_else(|| (0..scene.objs.len()).collect(), <[usize]>::to_vec);
+        let names: Vec<String> = idx.iter().map(|&i| scene.objs[i].name.clone()).collect();
+        let objs: Vec<(V3, Vec<Vec<V3>>, f64)> = idx.iter().map(|&i| hulls.0[i].clone()).collect();
         let dir = robot_xml.parent().unwrap_or(Path::new(".")).to_path_buf();
         // 장면에서 처음부터 1 mm 넘게 겹쳐 놓인 물체 쌍은 서로 닿지 않게 한다(겹침을 풀며 튕겨 나가지 않게)
         let (rt, dynp) = robot_model(robot_xml)?;
@@ -756,6 +754,7 @@ impl Model {
         if !excl.is_empty() {
             w = World::load_str(&scene_xml(&inc, &objs, &names, &excl), &dir)?;
         }
+        let overlaps = excl.iter().map(|&(a, b)| (names[a].clone(), names[b].clone())).collect();
         Ok(Model {
             base: std::sync::Arc::new(Base(w)),
             edits: vec![],
@@ -763,13 +762,29 @@ impl Model {
             names,
             npiece: objs.iter().map(|o| o.1.len()).collect(),
             mass: objs.iter().map(|o| o.2).collect(),
-            overlaps: excl.iter().map(|&(a, b)| (scene.objs[a].name.clone(), scene.objs[b].name.clone())).collect(),
+            overlaps,
             hold_step,
             dynp,
             dyn_mjcf: dynp,
             joint_off: [0.0; 6],
         })
     }
+}
+
+/// 장면 물체마다 물리 껍질(볼록 조각 가운데 · 조각들)과 질량: 모델 만들기에서 가장 오래 걸리는 몫이라 따로(계획과 겹쳐) 만든다
+pub struct Hulls(Vec<(V3, Vec<Vec<V3>>, f64)>);
+
+pub fn hulls(scene: &Scene) -> Hulls {
+    Hulls(
+        scene
+            .objs
+            .par_iter()
+            .map(|o| {
+                let (c, pts) = hull_pieces(o);
+                (c, pts, mass_of(&o.name, own_extent(o)))
+            })
+            .collect(),
+    )
 }
 
 /// 그릴 장 하나: 팔 관절값(물리가 실제로 간 곳)과 물체마다 놓인 자리 → 지금 자리 변환, 집게 두 턱이 집는 물체에 닿아 있나(쥠)

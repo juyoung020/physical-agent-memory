@@ -861,6 +861,47 @@ fn candidates(robot: &Robot, g: &Gripper, t: &Obj, margin: f64, bear: f64, confi
 }
 
 /// 집기 계획 + 물리 실행(진짜 장면이 있을 때): (JSON, 물리 실행의 그릴 장)
+/// 팔 몸체 둘레 여유(m): 이 안에 드는 물체만 물리에 넣는다. 관절 사이 마디 축에서 잰다(마디 반폭 약 3.5 cm + 물리가 계획 자세에서 벗어나는 몫)
+const KEEP_R: f64 = 0.06;
+/// 물리에 넣을 장면 물체 번호(차례대로): 집는 물체와, 후보 경로(경유점 사이 8 걸음)마다 팔 관절 사이 마디 위 1 cm 점에서 KEEP_R 안
+/// (집게 끝은 KEEP_R + 집는 물체 반 대각선: 든 물체가 쓸고 지나는 곳)에 상자가 드는 물체. 그 밖의 물체에 닿으려면 먼저 넣은 물체를
+/// 밀어야 하는데, 그 후보는 이미 흔듦 · 닿음으로 떨어진다(실물 기억 6 곳 · 시뮬 10 곳에서 계획 · 판정이 모든 물체를 넣은 것과 같음)
+fn near_paths(robot: &Robot, scene: &sim::Scene, ti: usize, paths: &[Vec<(&'static str, [f64; 6])>]) -> Vec<usize> {
+    let objs = &scene.objs;
+    let gap = |a: &sim::MeshObj, p: V3| -> f64 {
+        let d: V3 = std::array::from_fn(|k| ((p[k] - a.center[k]).abs() - a.extent[k] / 2.0).max(0.0));
+        kin::norm(d)
+    };
+    let held_r = kin::norm(objs[ti].extent) / 2.0;
+    let mut near = vec![false; objs.len()];
+    near[ti] = true;
+    let mut pts: Vec<(V3, f64)> = vec![];
+    for w in paths {
+        for k in 0..w.len().max(1) {
+            let (a, b) = (w[k.saturating_sub(1)].1, w[k].1);
+            for s in 0..=8 {
+                let f = s as f64 / 8.0;
+                let q: [f64; 6] = std::array::from_fn(|j| a[j] + f * (b[j] - a[j]));
+                let fr = robot.frames(&q);
+                for pair in fr.windows(2) {
+                    let (p0, p1) = (pair[0].p, pair[1].p);
+                    let n = (kin::norm(kin::sub(p1, p0)) / 0.01).ceil().max(1.0) as usize;
+                    for i in 0..=n {
+                        pts.push((kin::add(p0, kin::scale(kin::sub(p1, p0), i as f64 / n as f64)), KEEP_R));
+                    }
+                }
+                pts.push((robot.tcp(&q).p, KEEP_R + held_r));
+            }
+        }
+    }
+    for (i, o) in objs.iter().enumerate() {
+        if !near[i] && pts.iter().any(|(p, r)| gap(o, *p) < *r) {
+            near[i] = true;
+        }
+    }
+    (0..objs.len()).filter(|&i| near[i]).collect()
+}
+
 pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     // 읽기를 겹친다: 물체 출처 · --scene 장면 · 팔 메쉬는 스레드로, 그동안 본 스레드는 로봇을 읽고 집게 최대 벌림을 잰다.
     // 오류는 차례대로 본다(로봇 → 메쉬 → 출처 → not_found → 장면)
@@ -930,8 +971,8 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     let mut tried = vec![];
     let checked = |steps: usize| json!({"steps": steps, "memory_objects": objs.len(), "scene_objects": scene.as_ref().map(|s| s.objs.len()), "scene_target": truth_t.map(|i| scene.as_ref().unwrap().objs[i].name.clone())});
     let t_phys = std::time::Instant::now();
-    let model = std::thread::scope(|sc| {
-        let h_model = scene.as_ref().filter(|_| truth_t.is_some()).map(|s| sc.spawn(move || phys::Model::new(o.robot, s)));
+    let hulls = std::thread::scope(|sc| {
+        let h_model = scene.as_ref().filter(|_| truth_t.is_some()).map(|s| sc.spawn(move || phys::hulls(s)));
         for &(cfg, home) in &configs {
             // 기울기 NaN = 기울기를 풀이에 맡김(tcp_ik_free): 넘겨 뻗기는 이것만, 앞으로 뻗기는 정한 기울기가 다 안 되면 마지막에
             let over = cfg == "over";
@@ -1008,7 +1049,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     // status = ok(관문을 넘음) 또는 not_robust(위 계획이 collision · unreachable 이었으면 promoted_from 에 남긴다).
     // 기본 세계 성공 후보가 없으면 위 계획 그대로, 위 계획이 ok 였으면 physics_fail
     let mut frames = vec![];
-    if let (Some(model), Some(ti)) = (model, truth_t) {
+    if let (Some(hulls), Some(ti_s)) = (hulls, truth_t) {
         let t_batch = std::time::Instant::now();
         let mut rob_ms = 0.0;
         let mut cands: Vec<Cand> = best_wps.iter().map(|(w, look)| Cand { config: if out["grasp"]["config"] == "over" { "over" } else { "front" }, tilt: out["grasp"]["tilt_deg"].as_f64().unwrap_or(0.0), az: 0.0, depth: 0.025, pre: out["grasp"]["pre_back_mm"].as_f64().unwrap_or(0.0) / 1000.0, wps: w.clone(), look: *look, grasp: out["grasp"].clone() }).collect();
@@ -1018,6 +1059,13 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                 cands.push(c);
             }
         }
+        // 물리에 넣는 물체: 후보 경로가 지나는 곳 둘레의 것만(멀리 있는 물체는 결과를 바꾸지 않고 걸음마다 접촉 계산만 늘린다).
+        // 그릴 장을 내면(record) 장면 물체 번호 그대로 모두
+        let sc_ = scene.as_ref().unwrap();
+        let keep = (o.record == 0).then(|| near_paths(&robot, sc_, ti_s, &cands.iter().map(|c| comp(&c.wps)).collect::<Vec<_>>()));
+        let ti = keep.as_ref().map_or(ti_s, |k| k.iter().position(|&i| i == ti_s).unwrap_or(0));
+        let model = phys::Model::from_hulls(o.robot, sc_, &hulls, keep.as_deref());
+        let n_phys = keep.as_ref().map_or(sc_.objs.len(), Vec::len);
         out["physics"] = match model {
             Ok(m) => match phys::batch(&m, &start, &cands.iter().map(|c| comp(&c.wps)).collect::<Vec<_>>(), ti) {
                 Ok(runs) => 'phys: {
@@ -1056,7 +1104,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                     let (pe, cb, fj) = o.exec.residual();
                     let mut j = json!({"ok": best.is_some(), "exec": {"mode": o.exec.name(), "position_mm": pe * 1000.0, "camera_bias_mm": cb * 1000.0, "follows_jaw": fj},
                         "candidates": cands.len(), "succeeded": oks.len(),
-                        "gated": gate.iter().flatten().count(), "robust_passed": gate.iter().flatten().filter(|g| g.accepted()).count(), "target": scene.as_ref().unwrap().objs[ti].name,
+                        "gated": gate.iter().flatten().count(), "robust_passed": gate.iter().flatten().filter(|g| g.accepted()).count(), "target": scene.as_ref().unwrap().objs[ti_s].name, "physics_objects": n_phys,
                         "overlaps_ignored": m.overlaps, "chosen": best, "most_robust": top, "tried": list});
                     if let Some(k) = top {
                         let mut r = json!({});
