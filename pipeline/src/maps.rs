@@ -914,7 +914,14 @@ impl Memory {
             && (l.px >= GALLERY_MIN_PX || o.gallery.is_empty())
         {
             let dir = cam.map_or([0.0; 3], |cp| view_dir(&cp, &c));
-            add_recs(&mut o.gallery, vec![Rec { proto: p.clone(), sig: None, dir, jaw: l.jaw, px: l.px }]);
+            add_recs(&mut o.gallery, vec![Rec { proto: p.clone(), sig: l.sig.clone(), dir, jaw: l.jaw, px: l.px }]);
+        }
+        // 이름 · 검색 벡터(`--embed radio`): 집게가 많이 가리지 않은 마스크마다 그 SigLIP2-g 벡터를 화소 수 무게로 물체 평균에
+        if let Some(l) = look
+            && let Some(v) = &l.sig
+            && l.jaw < crate::ident::JAW_MAX
+        {
+            crate::embed::add(o.id, v, l.px as f32 * (1.0 - l.jaw));
         }
         let first = o.n_obs <= 2;
         if first {
@@ -2282,7 +2289,7 @@ mod tests {
                 }
             }
         }
-        let l = crate::ident::Look { track: 0, hint: None, proto: Some(v.to_vec().into()), jaw: 0.0, px: 5000 };
+        let l = crate::ident::Look { track: 0, hint: None, proto: Some(v.to_vec().into()), jaw: 0.0, px: 5000, sig: None };
         m.update("object", 0.9, &pts, 1.0, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l))
     }
 
@@ -3031,7 +3038,7 @@ mod tests {
         ];
         let at = [0.15, 0.12, 0.05];
         let pts = box_surface(at, MUG.1);
-        let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.8).into()), jaw: 0.0, px: 4000 };
+        let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.8).into()), jaw: 0.0, px: 4000, sig: None };
         for i in 0..5 {
             m.n_seg += 1;
             m.update("object", 0.9, &pts, 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, Some([0.0, 0.5, 0.4]), Some(&l));
