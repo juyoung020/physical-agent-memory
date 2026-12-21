@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm pick-real --place <x mm> <y mm>` carries the picked object to another spot and sets it down there.
 - Every segmentation mask carries its number within the frame (`Det::id`, kept with the keyframe), the handle for linking masks between keyframes.
 - `pam-infer` holds the SAM 3 text-prompt segmenter port again (`infer::sam3`, builds on Windows), not used by the map yet.
 - Arm streams carry the gripper's own pixels (self mask block after the depth, flag `SELF_MASK`).

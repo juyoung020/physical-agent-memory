@@ -318,7 +318,7 @@ fn yaw_gap(s: &Shape, a: f64, b: f64) -> f64 {
 }
 
 /// 집기 한 번(위 모듈 설명 2–5). 결과 JSON(held · lifted · why …)
-pub fn pick(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Grip>, dir: &Path, belief: Target, log: &mut Vec<Value>) -> Result<Value, String> {
+pub fn pick(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Grip>, dir: &Path, belief: Target, place: Option<[f64; 2]>, log: &mut Vec<Value>) -> Result<Value, String> {
     let mut path = Path_ { q: vec![] };
     let result = (|| -> Result<Value, String> {
         let mut t = belief.clone();
@@ -435,6 +435,9 @@ pub fn pick(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Gr
             image::save_buffer(dir.join("lifted.png"), &ph.rgb, ph.w as u32, ph.h as u32, image::ExtendedColorType::Rgb8).ok();
         }
         log.push(json!({"lifted_ticks": pl[5], "held": held_up}));
+        if let (Some(at), true) = (place, held_up) {
+            return place_at(arm, robot, robot_xml, dir, &t, at, &start, &mut path, log).map(|placed| json!({"held": true, "grip_ticks": pl[5], "placed_mm": [placed[0] * 1000.0, placed[1] * 1000.0]}));
+        }
         // 든 길을 거꾸로 내려놓고 닫은 길을 거꾸로 벌린다
         path.back(arm, up.len() - 1, false, log, "put_down")?;
         path.back(arm, close.len() - 1, false, log, "release")?;
@@ -461,6 +464,47 @@ pub fn pick(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Gr
     Ok(r)
 }
 
+/// 옮겨 놓기 한 칸의 관절 최대 차(틱): 50 Hz 에서 초당 약 300 틱(26°)
+const CARRY_STEP: f64 = 6.0;
+
+/// 든 물체를 다른 자리(at, m)에 내려놓는다. 놓을 자리는 쉬는 자세(start)에서 그 자리 물체를 집는 계획(물리 검증)으로 정한다:
+/// 지금 든 자세에서 그 계획의 든 자세(lift)로 관절 직선 이동(집게는 쥔 그대로) → 그 계획의 닫기 · 들기를 거꾸로(내려놓고 벌림).
+/// 간 길은 그 계획의 쉬는 자세 → 집는 자세로 바꿔 두어, 끝의 되짚기가 벌린 집게로 그 길을 거꾸로 올라 쉬는 자세로 간다
+#[allow(clippy::too_many_arguments)]
+fn place_at(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, dir: &Path, t: &Target, at: [f64; 2], start: &[f64; 6], path: &mut Path_, log: &mut Vec<Value>) -> Result<[f64; 2], String> {
+    let mut u = t.clone();
+    u.c = at;
+    let (j, p2) = plan(dir, robot_xml, robot, &u, start)?;
+    log.push(json!({"plan": "place", "grasp": p2.grasp, "physics": plan_summary(&j), "target_mm": [at[0] * 1000.0, at[1] * 1000.0]}));
+    let (g2, c2, l2) = (p2.idx("grasp")?, p2.idx("close")?, p2.names.len() - 1);
+    let lift2 = p2.chunk(Some(c2), l2);
+    let close2 = p2.chunk(Some(g2), c2);
+    let here = arm.state()?;
+    let held = here[5];
+    let mut goal = *lift2.last().ok_or("놓기 계획에 들기 없음")?;
+    goal[5] = held;
+    let n = (0..5).map(|k| (goal[k] - here[k]).abs()).fold(0.0, f64::max) / CARRY_STEP;
+    let n = (n.ceil() as usize).max(1);
+    let carry: Vec<[f64; 6]> = (0..=n).map(|i| std::array::from_fn(|k| here[k] + (goal[k] - here[k]) * i as f64 / n as f64)).collect();
+    path.forward(arm, &carry, log, "carry")?;
+    // 놓기 계획의 들기 · 닫기를 거꾸로: 들린 높이에서 곧게 내려놓고 벌린다(집게 명령은 내려가는 동안 쥔 값)
+    let mut down: Vec<[f64; 6]> = lift2.iter().rev().copied().collect();
+    for q in down.iter_mut() {
+        q[5] = held;
+    }
+    down[0] = goal;
+    path.forward(arm, &down, log, "place_down")?;
+    let mut open: Vec<[f64; 6]> = close2.iter().rev().copied().collect();
+    open[0][5] = held;
+    path.forward(arm, &open, log, "place_release")?;
+    if let Ok(ph) = arm.photo() {
+        image::save_buffer(dir.join("placed.png"), &ph.rgb, ph.w as u32, ph.h as u32, image::ExtendedColorType::Rgb8).ok();
+    }
+    // 되짚을 길 = 놓기 계획의 쉬는 자세 → 집는 자세(벌린 집게)
+    path.q = p2.chunk(None, g2);
+    Ok(at)
+}
+
 /// 명령줄의 물체: 자리(mm) · 모양 인자
 pub fn target_of(v: &[String], at: usize) -> Result<Target, String> {
     let num = |i: usize| v.get(i).and_then(|x| x.parse::<f64>().ok());
@@ -480,11 +524,22 @@ pub fn target_of(v: &[String], at: usize) -> Result<Target, String> {
     Ok(Target { shape, c: [x / 1000.0, y / 1000.0], yaw, name: opt("--name").unwrap_or_else(|| "target".into()) })
 }
 
-pub const USAGE: &str = "pam-arm pick-real <x mm> <y mm> [--shape box|cup|cyl] [--d mm] [--l mm] [--w mm] [--h mm] [--yaw deg] [--name 낱말] [--arm host:port] [--go]";
+pub const USAGE: &str = "pam-arm pick-real <x mm> <y mm> [--shape box|cup|cyl] [--d mm] [--l mm] [--w mm] [--h mm] [--yaw deg] [--name 낱말] [--place <x mm> <y mm>] [--arm host:port] [--go]";
+
+/// --place <x mm> <y mm>: 든 물체를 놓을 자리(m)
+fn place_of(v: &[String]) -> Result<Option<[f64; 2]>, String> {
+    let Some(i) = v.iter().position(|a| a == "--place") else { return Ok(None) };
+    let num = |k: usize| v.get(k).and_then(|x| x.parse::<f64>().ok());
+    match (num(i + 1), num(i + 2)) {
+        (Some(x), Some(y)) => Ok(Some([x / 1000.0, y / 1000.0])),
+        _ => Err("--place <x mm> <y mm>".into()),
+    }
+}
 
 pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     let t = target_of(v, 1).map_err(|e| format!("{e}\n{USAGE}"))?;
     let go = v.iter().any(|a| a == "--go");
+    let place = place_of(v)?;
     let a = crate::source::ArmAddr::from_args(v, crate::source::REAL_ARM)?;
     let mut arm = Tcp { state: a.state, motion: a.motion, camera: a.camera };
     let mut robot = kin::load(&robot_xml)?;
@@ -494,7 +549,7 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     if go {
         let mut log: Vec<Value> = vec![json!({"target": {"c_mm": [t.c[0] * 1000.0, t.c[1] * 1000.0], "yaw_deg": t.yaw.to_degrees(), "shape": format!("{:?}", t.shape), "name": t.name}})];
-        let r = pick(&mut arm, &robot, &robot_xml, grip.as_ref(), &dir, t, &mut log);
+        let r = pick(&mut arm, &robot, &robot_xml, grip.as_ref(), &dir, t, place, &mut log);
         let out = json!({"result": r.as_ref().map_err(|e| e.clone()), "log": log, "dir": dir});
         std::fs::write(dir.join("log.json"), serde_json::to_string_pretty(&out).unwrap()).ok();
         println!("{}", serde_json::to_string(&json!({"result": out["result"], "dir": dir})).unwrap());

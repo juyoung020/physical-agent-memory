@@ -338,7 +338,7 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
         let belief = Target { shape, c: c0, yaw: yaw0, name: name.clone() };
         let mut log = vec![];
         let t0 = std::time::Instant::now();
-        let r = real::pick(&mut arm, &robot, &robot_xml, grip.as_ref(), &dir, belief, &mut log);
+        let r = real::pick(&mut arm, &robot, &robot_xml, grip.as_ref(), &dir, belief, None, &mut log);
         let secs = t0.elapsed().as_secs_f64();
         // 다시 보기 사진마다 찾은 자리 − 그 순간 진짜 자리
         let mut errs = vec![];
