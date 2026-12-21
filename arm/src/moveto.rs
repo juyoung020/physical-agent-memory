@@ -23,8 +23,9 @@ use std::time::{Duration, Instant};
 pub const USAGE: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <memory folder>] [--arm host:port] [--go]
 pam-arm rest [--arm host:port]";
 
-/// 관절 속도(틱/s): 실물에서 잰 상한. 500 이면 서보 서버의 충돌 정지가 걸리고(손목 오차 88, 팔꿈치 부하 300), 350 에서 팔꿈치 부하가 약 300
-const SPEED: f64 = 350.0;
+/// 관절 속도(틱/s, 회전 · 어깨 · 팔꿈치 · 손목 굽힘 · 손목 돌림): 실물에서 잰 상한. 위쪽 자세끼리는 350 이 되지만(500 이면 충돌 정지),
+/// 중력을 받는 어깨 · 팔꿈치가 크게 움직이면(테이프 들고 600 틱, 낮은 자세에서 쉬러 860 틱) 350 에서 오차 86 · 부하 344–372 로 서보 서버가 멈춘다
+const SPEED: [f64; 5] = [350.0, 200.0, 200.0, 350.0, 350.0];
 /// 구간 가장 짧은 시간(s): 옮기기 · 내리기(down · lower) · 집게 닫기/벌리기 · 쥐고 머묾 · 새 자리 내려다보기
 const MIN_S: f64 = 0.8;
 const DOWN_S: f64 = 0.8;
@@ -245,13 +246,13 @@ fn timed(from: &[f64; 6], w: &[Way]) -> Vec<(f64, [f64; 6])> {
     let (mut t, mut p) = (0.0, *from);
     w.iter()
         .map(|(n, q)| {
-            let far = (0..5).map(|k| (q[k] - p[k]).abs()).fold(0.0, f64::max);
+            let far = (0..5).map(|k| (q[k] - p[k]).abs() / SPEED[k]).fold(0.0, f64::max);
             t += match *n {
                 "hold" => HOLD_S,
                 "close" | "open" => GRIP_S,
-                "down" | "lower" => (far / SPEED).max(DOWN_S),
-                "look" => (far / SPEED).max(LOOK_S),
-                _ => (far / SPEED).max(MIN_S),
+                "down" | "lower" => (far).max(DOWN_S),
+                "look" => (far).max(LOOK_S),
+                _ => (far).max(MIN_S),
             };
             p = *q;
             (t, *q)
@@ -716,8 +717,8 @@ mod tests {
     fn times_keep_the_joint_speed() {
         let w: Vec<Way> = vec![("pre", [2387.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0]), ("close", [2387.0, 1300.0, 2800.0, 2810.0, 2072.0, 1333.0])];
         let t = timed(&[2047.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0], &w);
-        // 어깨 340 틱을 SPEED 로, 집게 닫기는 GRIP_S
-        assert!((t[0].0 - 340.0 / SPEED).abs() < 1e-9 && (t[1].0 - t[0].0 - GRIP_S).abs() < 1e-9, "{t:?}");
+        // 회전 관절 340 틱을 그 SPEED 로, 집게 닫기는 GRIP_S
+        assert!((t[0].0 - 340.0 / SPEED[0]).abs() < 1e-9 && (t[1].0 - t[0].0 - GRIP_S).abs() < 1e-9, "{t:?}");
         // 짧은 구간은 MIN_S
         let t = timed(&w[1].1, &[("lift", w[1].1)]);
         assert!((t[0].0 - MIN_S).abs() < 1e-9);
