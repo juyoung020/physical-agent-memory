@@ -292,6 +292,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Fixed
 - The live map from the real wrist camera places the desk and objects where they are while the arm moves: the camera server stamps each frame 0.13 s before it hands it over, so `pos_at_frame` is the arm pose at capture instead of at hand-over.
+- `pick-real --place` plans and gates the place before the pick and refuses to pick when the place fails, instead of carrying the object home.
 - `pick-real` going home after a failed step with the object lifted no longer opens the jaws at lift height first (it dropped the object from about 7 cm): the way back starts from the nearest command with the gripper counted.
 - The scan sweep leaves the rest pose again when the wrist camera starts inside an object's clearance: `arm/scenes/mix1.txt` gave 0 frames.
 - `plan pick` no longer passes a grasp that the real gripper reads as an empty close: the physics counts a hold only when the jaws stop more than 15 ticks past the empty stop, the test `pick-real` applies, so tilted grasps that pinched a bottle cap's thin wall are rejected instead of closing empty on the arm.

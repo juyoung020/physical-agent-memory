@@ -324,6 +324,11 @@ pub fn pick(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Gr
     let result = (|| -> Result<Value, String> {
         let mut t = belief.clone();
         let start = arm.state()?;
+        // 놓을 자리는 집기 전에 쉬는 자세에서 계획 · 검증: 서지 않으면 물체를 들지 않고 그만둔다(든 채 돌아가지 않게)
+        let place = match place {
+            Some(at) => Some(place_plan(dir, robot_xml, robot, &t, at, &start, log)?),
+            None => None,
+        };
         let (j, mut p) = plan_near(dir, robot_xml, robot, &t, &start, log)?;
         log.push(json!({"plan": 0, "grasp": p.grasp, "physics": plan_summary(&j), "target_mm": [t.c[0] * 1000.0, t.c[1] * 1000.0], "samples": p.q.len()}));
         path.forward(arm, &p.chunk(None, p.look()?), log, "to_look")?;
@@ -436,8 +441,9 @@ pub fn pick(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Gr
             image::save_buffer(dir.join("lifted.png"), &ph.rgb, ph.w as u32, ph.h as u32, image::ExtendedColorType::Rgb8).ok();
         }
         log.push(json!({"lifted_ticks": pl[5], "held": held_up}));
-        if let (Some(at), true) = (place, held_up) {
-            return place_at(arm, robot, robot_xml, dir, &t, at, &start, &mut path, log).map(|placed| json!({"held": true, "grip_ticks": pl[5], "placed_mm": [placed[0] * 1000.0, placed[1] * 1000.0]}));
+        if let (Some((at, p2)), true) = (&place, held_up) {
+            place_at(arm, p2, dir, &mut path, log)?;
+            return Ok(json!({"held": true, "grip_ticks": pl[5], "placed_mm": [at[0] * 1000.0, at[1] * 1000.0]}));
         }
         // 든 길을 거꾸로 내려놓고 닫은 길을 거꾸로 벌린다
         path.back(arm, up.len() - 1, false, log, "put_down")?;
@@ -468,15 +474,19 @@ pub fn pick(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Gr
 /// 옮겨 놓기 한 칸의 관절 최대 차(틱): 50 Hz 에서 초당 약 300 틱(26°)
 const CARRY_STEP: f64 = 6.0;
 
-/// 든 물체를 다른 자리(at, m)에 내려놓는다. 놓을 자리는 쉬는 자세(start)에서 그 자리 물체를 집는 계획(물리 검증)으로 정한다:
-/// 지금 든 자세에서 그 계획의 든 자세(lift)로 관절 직선 이동(집게는 쥔 그대로) → 그 계획의 닫기 · 들기를 거꾸로(내려놓고 벌림).
-/// 간 길은 그 계획의 쉬는 자세 → 집는 자세로 바꿔 두어, 끝의 되짚기가 벌린 집게로 그 길을 거꾸로 올라 쉬는 자세로 간다
-#[allow(clippy::too_many_arguments)]
-fn place_at(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, dir: &Path, t: &Target, at: [f64; 2], start: &[f64; 6], path: &mut Path_, log: &mut Vec<Value>) -> Result<[f64; 2], String> {
+/// 놓을 자리(at, m)의 계획: 쉬는 자세(start)에서 그 자리 물체를 집는 계획(물리 검증 · 섭동 관문). 집기 전에 세운다
+fn place_plan(dir: &Path, robot_xml: &Path, robot: &Robot, t: &Target, at: [f64; 2], start: &[f64; 6], log: &mut Vec<Value>) -> Result<([f64; 2], Plan), String> {
     let mut u = t.clone();
     u.c = at;
-    let (j, p2) = plan(dir, robot_xml, robot, &u, start)?;
+    let (j, p2) = plan(dir, robot_xml, robot, &u, start).map_err(|e| format!("놓을 자리 ({:.0}, {:.0}) mm 계획 실패, 집지 않음: {e}", at[0] * 1000.0, at[1] * 1000.0))?;
     log.push(json!({"plan": "place", "grasp": p2.grasp, "physics": plan_summary(&j), "target_mm": [at[0] * 1000.0, at[1] * 1000.0]}));
+    Ok((at, p2))
+}
+
+/// 든 물체를 놓기 계획(p2)의 자리에 내려놓는다: 지금 든 자세에서 그 계획의 든 자세(lift)로 관절 직선 이동(집게는 쥔 그대로)
+/// → 그 계획의 닫기 · 들기를 거꾸로(내려놓고 벌림). 간 길은 그 계획의 쉬는 자세 → 집는 자세로 바꿔 두어,
+/// 끝의 되짚기가 벌린 집게로 그 길을 거꾸로 올라 쉬는 자세로 간다
+fn place_at(arm: &mut dyn Arm, p2: &Plan, dir: &Path, path: &mut Path_, log: &mut Vec<Value>) -> Result<(), String> {
     let (g2, c2, l2) = (p2.idx("grasp")?, p2.idx("close")?, p2.names.len() - 1);
     let lift2 = p2.chunk(Some(c2), l2);
     let close2 = p2.chunk(Some(g2), c2);
@@ -503,7 +513,7 @@ fn place_at(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, dir: &Path, t: &
     }
     // 되짚을 길 = 놓기 계획의 쉬는 자세 → 집는 자세(벌린 집게)
     path.q = p2.chunk(None, g2);
-    Ok(at)
+    Ok(())
 }
 
 /// 명령줄의 물체: 자리(mm) · 모양 인자
@@ -583,5 +593,39 @@ mod tests {
         // 같은 거리면 나중 명령
         let t = [[0.0; 6], [0.0; 6]];
         assert_eq!(nearest(&t, &[0.0; 6]), 1);
+    }
+
+    /// 상태만 주고 보낸 흐름 수를 세는 팔
+    struct Count(usize);
+    impl Arm for Count {
+        fn state(&mut self) -> Result<[f64; 6], String> {
+            Ok(REST)
+        }
+        fn stream(&mut self, t: &[[f64; 6]], _: bool) -> Result<[f64; 6], String> {
+            self.0 += 1;
+            Ok(*t.last().unwrap())
+        }
+        fn photo(&mut self) -> Result<Photo, String> {
+            Err("사진 없음".into())
+        }
+    }
+
+    #[test]
+    fn place_is_planned_before_the_pick() {
+        // 팔이 못 닿는 놓을 자리: 집으러 가기 전에 그만두고 팔은 한 번도 움직이지 않는다
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+        let xml = PathBuf::from(home).join("skillarm/models/so101/so101_task_robot.xml");
+        if !xml.exists() {
+            return;
+        }
+        let robot = kin::load(&xml).unwrap();
+        let dir = std::env::temp_dir().join("pam_place_first");
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = Target { shape: Shape::Cup { d: 0.034, h: 0.013 }, c: [0.26, -0.01], yaw: 0.0, name: "cap".into() };
+        let mut arm = Count(0);
+        let mut log = vec![];
+        let r = pick(&mut arm, &robot, &xml, None, &dir, t, Some([1.5, 0.0]), &mut log).unwrap();
+        assert_eq!(arm.0, 0);
+        assert!(r["held"] == json!(false) && r["why"].as_str().is_some_and(|w| w.contains("놓을 자리")), "{r}");
     }
 }
