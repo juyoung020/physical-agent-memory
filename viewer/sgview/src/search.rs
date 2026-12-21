@@ -11,13 +11,27 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+/// SigLIP2 base text encoder output width (`--search-model`)
 pub const DIM: usize = 768;
 /// SigLIP2 base patch32-256: logits = SCALE · cos + LOGIT_BIAS (logit_scale = e^4.717 and logit_bias in the checkpoint)
 const SCALE: f32 = 111.83;
 pub const LOGIT_BIAS: f32 = -16.766876;
+/// SigLIP2-giant (RADIO `siglip2-g` object vectors, 1536 wide; phrase table made ahead of time): logit_scale = e^4.685, logit_bias
+pub const DIM_G: usize = 1536;
+const SCALE_G: f32 = 108.33;
+const LOGIT_BIAS_G: f32 = -15.98057;
 /// Default threshold on p (cosine 0.1006); a query with Hangul gets DIRECT_MIN_KO (cosine 0.0964): Korean queries score lower (docs/search_direct.md)
 pub const DIRECT_MIN: f32 = 0.004;
 pub const DIRECT_MIN_KO: f32 = 0.0025;
+/// SigLIP2-giant (RADIO object vectors × phrase table, docs/identity.md "Text search"): p threshold = cosine 0.05 for Latin and Hangul queries
+/// (four real recordings: right objects median cosine 0.053–0.064, others' 90th percentile 0.045–0.057). Name reading: the phrase table's
+/// vectors are made with the same sentences as the names, so they sit closer together: a query that is a name stands 0.18–0.30 above the
+/// median name, one that is none (dice, motor, apple) 0.08–0.09
+pub const DIRECT_MIN_G: f32 = 2.6e-5;
+pub const DIRECT_MIN_KO_G: f32 = 2.6e-5;
+const NAME_GAP_LO_G: f32 = 0.10;
+const NAME_GAP_HI_G: f32 = 0.17;
+const NAME_FALLOFF_G: f32 = 0.03;
 /// Token count the text encoder was trained with
 const TOKENS: usize = 64;
 /// Reading the query as a class name (text × text, no picture): constants read off 36 Korean / English queries against the 1,225 names of
@@ -37,16 +51,17 @@ static READ_VOCAB: std::sync::OnceLock<Vec<(String, Arc<Vec<f32>>)>> = std::sync
 /// How strongly the query means each name: conf · e^((cos − best) / NAME_FALLOFF), conf = how far the closest name stands out from the median
 /// name (text vectors of this model all sit close together, so cosines are read relative to each other). Names: `vocab` ∪ `present`
 fn read_names(tq: &[f32], vocab: &[(String, Arc<Vec<f32>>)], present: &[(String, Arc<Vec<f32>>)]) -> HashMap<String, f32> {
-    let mut all: Vec<(&str, f32)> = vocab.iter().chain(present.iter()).map(|(n, v)| (n.as_str(), cos(tq, v))).collect();
+    let sp = space(tq.len());
+    let mut all: Vec<(&str, f32)> = vocab.iter().chain(present.iter()).filter(|(_, v)| v.len() == tq.len()).map(|(n, v)| (n.as_str(), cos(tq, v))).collect();
     if all.is_empty() {
         return HashMap::new();
     }
     let mut sorted: Vec<f32> = all.iter().map(|x| x.1).collect();
     sorted.sort_by(|a, b| b.total_cmp(a));
     let (best, median) = (sorted[0], sorted[sorted.len() / 2]);
-    let conf = ((best - median - NAME_GAP_LO) / (NAME_GAP_HI - NAME_GAP_LO)).clamp(0.0, 1.0);
+    let conf = ((best - median - sp.gap_lo) / (sp.gap_hi - sp.gap_lo)).clamp(0.0, 1.0);
     all.dedup_by(|a, b| a.0 == b.0);
-    all.into_iter().map(|(n, c)| (n.to_string(), conf * ((c - best) / NAME_FALLOFF).exp())).collect()
+    all.into_iter().map(|(n, c)| (n.to_string(), conf * ((c - best) / sp.falloff).exp())).collect()
 }
 
 /// a · b (unit vectors → cosine): [`crate::objtable::dot`] (NEON on the board, the plain loop elsewhere)
@@ -54,20 +69,39 @@ pub fn cos(a: &[f32], b: &[f32]) -> f32 {
     crate::objtable::dot(a, b)
 }
 
-/// p = sigmoid(SCALE · cos + LOGIT_BIAS)
-pub fn prob(c: f32) -> f32 {
-    1.0 / (1.0 + (-(SCALE * c + LOGIT_BIAS)).exp())
+/// The constants of one vector space: logit scale · bias, default p thresholds (Latin · Hangul query) and the name-reading gaps
+struct Space {
+    scale: f32,
+    bias: f32,
+    min: f32,
+    min_ko: f32,
+    gap_lo: f32,
+    gap_hi: f32,
+    falloff: f32,
+}
+const BASE: Space = Space { scale: SCALE, bias: LOGIT_BIAS, min: DIRECT_MIN, min_ko: DIRECT_MIN_KO, gap_lo: NAME_GAP_LO, gap_hi: NAME_GAP_HI, falloff: NAME_FALLOFF };
+/// SigLIP2-giant: thresholds read off the four real recordings (docs/identity.md "Text search")
+const GIANT: Space = Space { scale: SCALE_G, bias: LOGIT_BIAS_G, min: DIRECT_MIN_G, min_ko: DIRECT_MIN_KO_G, gap_lo: NAME_GAP_LO_G, gap_hi: NAME_GAP_HI_G, falloff: NAME_FALLOFF_G };
+fn space(dim: usize) -> &'static Space {
+    if dim == DIM_G { &GIANT } else { &BASE }
 }
 
-/// The threshold for this query: DIRECT_MIN, DIRECT_MIN_KO when it holds Hangul
-pub fn default_min(q: &str) -> f32 {
-    if q.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c) || ('\u{3131}'..='\u{318E}').contains(&c)) { DIRECT_MIN_KO } else { DIRECT_MIN }
+/// p = sigmoid(SCALE · cos + LOGIT_BIAS) of the model whose vectors are `dim` wide
+pub fn prob(c: f32, dim: usize) -> f32 {
+    let s = space(dim);
+    1.0 / (1.0 + (-(s.scale * c + s.bias)).exp())
+}
+
+/// The threshold for this query in the space of `dim`-wide vectors: the Latin one, the Hangul one when it holds Hangul
+pub fn default_min(q: &str, dim: usize) -> f32 {
+    let s = space(dim);
+    if q.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c) || ('\u{3131}'..='\u{318E}').contains(&c)) { s.min_ko } else { s.min }
 }
 
 #[cfg(feature = "search")]
 pub struct TextEnc {
-    net: Net,
-    tok: tokenizers::Tokenizer,
+    /// the encoder and its tokenizer; None = phrase table only (`--vocab` vectors made ahead of time, no model on disk)
+    model: Option<(Net, tokenizers::Tokenizer)>,
     cache: Mutex<HashMap<String, Arc<Vec<f32>>>>,
     /// word vectors read from a file (`--vocab`): never dropped, never computed
     known: std::sync::OnceLock<HashMap<String, Arc<Vec<f32>>>>,
@@ -95,7 +129,32 @@ impl TextEnc {
         let mut tok = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}"))?;
         tok.with_truncation(Some(tokenizers::TruncationParams { max_length: TOKENS, ..Default::default() })).map_err(|e| e.to_string())?;
         tok.with_padding(Some(tokenizers::PaddingParams { strategy: tokenizers::PaddingStrategy::Fixed(TOKENS), pad_id: 0, pad_token: "<pad>".into(), ..Default::default() }));
-        Ok(TextEnc { net, tok, cache: Mutex::new(HashMap::new()), known: std::sync::OnceLock::new() })
+        Ok(TextEnc { model: Some((net, tok)), cache: Mutex::new(HashMap::new()), known: std::sync::OnceLock::new() })
+    }
+
+    /// No encoder: only the texts of the phrase table ([`TextEnc::know`]) have vectors (RADIO `siglip2-g` object vectors, whose text tower is
+    /// too big to keep: its vectors for the name and phrase lists are made once and read here)
+    pub fn table() -> TextEnc {
+        TextEnc { model: None, cache: Mutex::new(HashMap::new()), known: std::sync::OnceLock::new() }
+    }
+
+    /// Phrase-table keys a query may be written as: itself, without a leading article, without a plural ending
+    fn keys(text: &str) -> Vec<String> {
+        let k = text.trim().to_lowercase();
+        let k = k.trim_end_matches(['.', '?', '!']).to_string();
+        let mut v = vec![k.clone()];
+        let bare = ["a ", "an ", "the "].iter().find_map(|a| k.strip_prefix(a)).unwrap_or(&k).to_string();
+        for b in [bare.clone(), bare.strip_suffix("es").unwrap_or(&bare).to_string(), bare.strip_suffix('s').unwrap_or(&bare).to_string()] {
+            if !v.contains(&b) {
+                v.push(b);
+            }
+        }
+        v
+    }
+
+    fn known_any(&self, text: &str) -> Option<Arc<Vec<f32>>> {
+        let k = self.known.get()?;
+        Self::keys(text).iter().find_map(|x| k.get(x).cloned())
     }
 
     fn open_net(dir: &Path, onnx: bool) -> Result<Net, String> {
@@ -120,8 +179,8 @@ impl TextEnc {
     /// The vector of a text only when it needs no encoder run (a known word or one encoded before)
     pub fn lookup(&self, text: &str) -> Option<Arc<Vec<f32>>> {
         let key = text.trim().to_lowercase();
-        if let Some(v) = self.known.get().and_then(|k| k.get(&key)) {
-            return Some(v.clone());
+        if let Some(v) = self.known_any(&key) {
+            return Some(v);
         }
         self.cache.lock().unwrap().get(&key).cloned()
     }
@@ -129,8 +188,11 @@ impl TextEnc {
     /// Text → unit vector. SigLIP2 was trained on lower-cased text; results are kept (class names repeat on every query).
     pub fn encode(&self, text: &str) -> Result<Arc<Vec<f32>>, String> {
         let key = text.trim().to_lowercase();
-        if let Some(v) = self.known.get().and_then(|k| k.get(&key)) {
-            return Ok(v.clone());
+        if let Some(v) = self.known_any(&key) {
+            return Ok(v);
+        }
+        if self.model.is_none() {
+            return Err(format!("\"{key}\" is not in the phrase table"));
         }
         if let Some(v) = self.cache.lock().unwrap().get(&key) {
             return Ok(v.clone());
@@ -151,9 +213,10 @@ impl TextEnc {
 
     /// Text (already lower-cased) → encoder output, not normalised
     pub fn run(&self, text: &str) -> Result<Vec<f32>, String> {
-        let enc = self.tok.encode(text, true).map_err(|e| e.to_string())?;
+        let (net, tok) = self.model.as_ref().ok_or("no text encoder (phrase table only)")?;
+        let enc = tok.encode(text, true).map_err(|e| e.to_string())?;
         let ids = enc.get_ids();
-        match &self.net {
+        match net {
             Net::Rust(n) => n.run(ids),
             #[cfg(feature = "search-onnx")]
             Net::Onnx(sess) => {
@@ -216,7 +279,7 @@ pub fn read_vocab(p: &Path) -> Result<Vec<(String, Arc<Vec<f32>>)>, String> {
         _ => return Err(bad()),
     };
     let names: Vec<String> = (0..n).map(|_| line().map(str::to_string)).collect::<Option<_>>().ok_or_else(bad)?;
-    if dim != DIM || b.len() != pos + n * dim * 4 {
+    if dim == 0 || b.len() != pos + n * dim * 4 {
         return Err(bad());
     }
     let f: Vec<f32> = b[pos..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -278,11 +341,12 @@ static TABLE: Mutex<Option<crate::objtable::ObjTable<std::path::PathBuf>>> = Mut
 /// letter matches first (score 1, by "name"), then by cosine (score = p, by "look"), at most `k`.
 pub fn search(root: &Path, view: &serde_json::Value, q: &str, enc: Encode, k: usize, min: Option<f32>) -> serde_json::Value {
     let ql = q.trim().to_lowercase();
-    let min = min.unwrap_or_else(|| default_min(&ql));
     let objs = view["objects"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
     // text encodings first, with no lock held: the encoder runs rayon, and a lock held across it let a pool worker that stole another
     // search block on that same lock (all three workers deadlocked on the board, 26-11-19)
     let tq = if ql.is_empty() { None } else { enc(&ql) };
+    let dim = tq.as_ref().map_or(DIM, |t| t.len());
+    let min = min.unwrap_or_else(|| default_min(&ql, dim));
     // the query read as class names (text × text): "마우스" → mouse even when the picture alone is too weak (Korean queries score low on pictures)
     let p_names: HashMap<String, f32> = match &tq {
         Some(t) => {
@@ -300,7 +364,11 @@ pub fn search(root: &Path, view: &serde_json::Value, q: &str, enc: Encode, k: us
         Some(t) => {
             let items: Vec<(std::path::PathBuf, Arc<Vec<u8>>)> = paths.iter().flatten().filter_map(|p| crate::memfs::read(p).map(|b| (p.clone(), b))).collect();
             let mut table = TABLE.lock().unwrap();
-            let table = table.get_or_insert_with(|| crate::objtable::ObjTable::new(DIM));
+            // 물체 벡터 폭 = 질의 벡터 폭(SigLIP2-base 768 · RADIO siglip2-g 1536): 폭이 바뀌면 새 표
+            if table.as_ref().is_some_and(|tb| tb.dim() != t.len()) {
+                *table = None;
+            }
+            let table = table.get_or_insert_with(|| crate::objtable::ObjTable::new(t.len()));
             table.sync_bytes(&items);
             paths.iter().map(|p| p.as_ref().and_then(|p| table.row(p)).map(|r| crate::objtable::dot(t, table.vector(r)))).collect()
         }
@@ -315,7 +383,7 @@ pub fn search(root: &Path, view: &serde_json::Value, q: &str, enc: Encode, k: us
         let nl = o["name"].as_str().unwrap_or("").to_lowercase();
         let exact = !nl.is_empty() && (nl.contains(&ql) || ql.contains(nl.as_str()));
         let c = *c;
-        let pl = c.map_or(0.0, prob);
+        let pl = c.map_or(0.0, |c| prob(c, dim));
         let pn = if exact { 1.0 } else { p_names.get(&nl).copied().unwrap_or(0.0) };
         if exact || pn >= NAME_MIN_P || pl >= min {
             let score = 1.0 - (1.0 - pn) * (1.0 - pl);
@@ -329,8 +397,8 @@ pub fn search(root: &Path, view: &serde_json::Value, q: &str, enc: Encode, k: us
         near.sort_by(|a, b| b.0.total_cmp(&a.0));
         for (c, o) in near.into_iter().take(NEAR_K) {
             let r4 = |x: f32| (x as f64 * 10000.0).round() / 10000.0;
-            hits.push((false, prob(c), c, serde_json::json!({"id": o["id"], "name": o["name"], "state": o["state"], "pos": o["pos"],
-                "score": r4(prob(c)), "cos": r4(c), "p_name": 0.0, "p_look": r4(prob(c)), "by": "near"})));
+            hits.push((false, prob(c, dim), c, serde_json::json!({"id": o["id"], "name": o["name"], "state": o["state"], "pos": o["pos"],
+                "score": r4(prob(c, dim)), "cos": r4(c), "p_name": 0.0, "p_look": r4(prob(c, dim)), "by": "near"})));
         }
     }
     hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(b.2.total_cmp(&a.2)));
@@ -424,6 +492,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// RADIO object vectors (1536 wide) searched with the phrase table only (no text encoder): a phrase in the table, its plural or with an
+    /// article finds the object; a text not in the table finds objects by letters only
+    #[cfg(feature = "search")]
+    #[test]
+    fn phrase_table_finds_giant_vectors() {
+        let unit = |i: usize, j: usize, t: f32| {
+            let mut v = vec![0.0f32; DIM_G];
+            (v[i], v[j]) = (1.0, t);
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            Arc::new(v.iter().map(|x| x / n).collect::<Vec<f32>>())
+        };
+        let root = std::env::temp_dir().join(format!("sgview_search_giant_{}", std::process::id()));
+        std::fs::create_dir_all(root.join("objects")).unwrap();
+        let mut objs = vec![];
+        for (id, (name, ax)) in [("chair", 0), ("cup", 1), ("box", 2)].into_iter().enumerate() {
+            let rel = format!("objects/O{id}_emb.bin");
+            std::fs::write(root.join(&rel), unit(ax, 9, 0.0).iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+            objs.push(serde_json::json!({"id": id, "name": name, "state": "present", "pos": [0, 0, 0], "emb": rel}));
+        }
+        let view = serde_json::json!({"objects": objs});
+        let te = TextEnc::table();
+        te.know(vec![("coffee mug".into(), unit(1, 5, 0.3)), ("상자".into(), unit(2, 5, 0.3)), ("cardboard box".into(), unit(2, 6, 0.3))]);
+        let enc = |t: &str| te.encode(t).ok();
+        for q in ["coffee mug", "Coffee mugs", "a coffee mug"] {
+            let r = search(&root, &view, q, &enc, 10, None);
+            assert_eq!(r["results"][0]["id"], 1, "{q}: {r}");
+            assert_eq!(r["min"].as_f64().unwrap() as f32, DIRECT_MIN_G);
+        }
+        assert_eq!(search(&root, &view, "상자", &enc, 10, None)["results"][0]["id"], 2);
+        let r = search(&root, &view, "giraffe", &enc, 10, None);
+        assert_eq!(r["semantic"], false, "{r}");
+        assert!(r["results"].as_array().unwrap().is_empty(), "{r}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn absent_thing_matches_nothing() {
         // "고양이" (cat): no picture in the memory points its way
@@ -455,11 +558,11 @@ mod tests {
 
     #[test]
     fn threshold_by_language() {
-        assert_eq!(default_min("chair"), DIRECT_MIN);
-        assert_eq!(default_min("빨간 의자"), DIRECT_MIN_KO);
+        assert_eq!(default_min("chair", DIM), DIRECT_MIN);
+        assert_eq!(default_min("빨간 의자", DIM), DIRECT_MIN_KO);
         // p = 0.5 at cosine 0.150, p = 0.004 near cosine 0.1006
-        assert!((prob(0.15) - 0.5).abs() < 0.01);
-        assert!((prob(0.1006) - 0.004).abs() < 0.0003);
+        assert!((prob(0.15, DIM) - 0.5).abs() < 0.01);
+        assert!((prob(0.1006, DIM) - 0.004).abs() < 0.0003);
     }
 
     #[test]
@@ -506,14 +609,20 @@ mod tests {
 
 /// The viewer's encoder (first search): model dir + word vectors made ahead of time (`--vocab`): queries that are one of these words skip the encoder
 #[cfg(feature = "search")]
-pub fn load_encoder(dir: &str, vocab: Option<&str>) -> Option<TextEnc> {
-    match TextEnc::load(Path::new(dir)) {
+/// `dir` = None: phrase table only (`vocab` lists, any width)
+pub fn load_encoder(dir: Option<&str>, vocab: Option<&str>) -> Option<TextEnc> {
+    match dir.map_or_else(|| Ok(TextEnc::table()), |d| TextEnc::load(Path::new(d))) {
         Ok(e) => {
-            // `--vocab a.voc,b.voc`: every list's words skip the encoder (the memory's own name list too, so a stored name never costs an encode)
+            // `--vocab a.voc,b.voc`: every list's words skip the encoder (the memory's own name list too, so a stored name never costs an encode).
+            // The query is read as a name against the first list only (the name table; later lists are phrases a query may be written as)
             let mut all: Vec<(String, Arc<Vec<f32>>)> = vec![];
+            let mut first = true;
             for f in vocab.into_iter().flat_map(|v| v.split(',')).map(str::trim).filter(|f| !f.is_empty()) {
                 match read_vocab(Path::new(f)) {
                     Ok(v) => {
+                        if std::mem::take(&mut first) {
+                            let _ = READ_VOCAB.set(v.clone());
+                        }
                         for (n, x) in v {
                             if !all.iter().any(|(m, _)| m.eq_ignore_ascii_case(&n)) {
                                 all.push((n, x));
@@ -524,10 +633,12 @@ pub fn load_encoder(dir: &str, vocab: Option<&str>) -> Option<TextEnc> {
                 }
             }
             if !all.is_empty() {
-                let _ = READ_VOCAB.set(all.clone());
                 e.know(all)
             }
-            eprintln!("search: text encoder ready ({dir})");
+            match dir {
+                Some(d) => eprintln!("search: text encoder ready ({d})"),
+                None => eprintln!("search: phrase table ready (names {})", READ_VOCAB.get().map_or(0, |v| v.len())),
+            }
             Some(e)
         }
         Err(e) => {

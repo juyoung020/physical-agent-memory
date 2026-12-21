@@ -1,0 +1,381 @@
+coffee mug
+tea cup
+paper cup
+plastic cup
+glass cup
+red cup
+blue cup
+green cup
+white cup
+black cup
+red mug
+blue mug
+green mug
+white mug
+black mug
+yellow mug
+water glass
+drinking glass
+plastic bottle
+glass bottle
+red bottle
+blue bottle
+green bottle
+white bottle
+bottle lid
+blue bottle cap
+red bottle cap
+white bottle cap
+green bottle cap
+black bottle cap
+lid
+cap
+jar lid
+soda can
+tin can
+cardboard box
+small box
+white box
+brown box
+black box
+red box
+blue box
+shoe box
+gift box
+tissue box
+packaging
+package
+battery pack
+aa batteries
+usb cable
+power cable
+charging cable
+ethernet cable
+blue cable
+black cable
+white cable
+power adapter
+phone charger
+laptop charger
+power strip
+extension cord
+wall plug
+usb stick
+usb hub
+hard drive
+mouse pad
+computer mouse
+wireless mouse
+gaming mouse
+computer keyboard
+keypad
+numeric keypad
+calculator with buttons
+tv remote
+headset
+earphones
+earbuds
+bluetooth speaker
+mobile phone
+cell phone
+tablet
+laptop
+computer monitor
+computer screen
+webcam
+desk lamp
+light bulb
+flashlight
+alarm clock
+sticky notes
+notepad
+sheet of paper
+printed paper
+document
+receipt
+card
+business card
+paper card
+label
+sticker
+magazine
+newspaper
+booklet
+manual
+folder
+file folder
+clipboard
+envelope
+pencil holder
+pen holder
+ballpoint pen
+marker pen
+highlighter
+eraser
+pencil sharpener
+glue stick
+tape dispenser
+roll of tape
+green tape
+duct tape
+masking tape
+rubber band
+paper clip
+binder clip
+stapler
+hole punch
+ruler
+scissors
+cutter knife
+utility knife
+screwdriver
+wrench
+pliers
+hammer
+allen key
+toolbox
+multimeter
+soldering iron
+circuit board
+breadboard
+arduino
+raspberry pi
+electronic component
+sensor
+motor
+servo motor
+robot arm
+gripper
+wires
+cable tie
+toy car
+toy truck
+toy dinosaur
+plastic toy
+figurine
+stuffed toy
+teddy bear
+lego bricks
+dice
+ball
+tennis ball
+rubber duck
+game controller
+plant pot
+small plant
+cactus
+flower
+vase
+candle
+picture frame
+photo
+poster
+book
+notebook
+paperback book
+textbook
+stack of books
+bowl
+cereal bowl
+plate
+spoon
+fork
+knife
+chopsticks
+lunch box
+food container
+snack bag
+chip bag
+candy
+chocolate bar
+banana
+apple
+orange
+fruit
+cereal box
+crayon box
+crayons
+paint brush
+sponge
+towel
+tissue
+wet wipes
+hand sanitizer
+lotion bottle
+spray bottle
+toothbrush
+comb
+glasses case
+sunglasses
+glasses
+watch
+wallet
+keys
+key chain
+coin
+cash
+id card
+credit card
+backpack
+handbag
+pouch
+pencil case
+cosmetic pouch
+plastic bag
+paper bag
+shoe
+sock
+hat
+glove
+umbrella
+black rubber cylinder
+rubber stopper
+foam block
+sponge block
+wooden block
+metal block
+metal part
+plastic part
+3d printed part
+cylinder
+cube
+tube
+pipe
+roll
+spool
+spool of filament
+toilet paper roll
+paper towel roll
+cup holder
+coaster
+tray
+basket
+bin
+trash can
+컵
+머그
+머그컵
+커피잔
+종이컵
+유리컵
+병
+물병
+페트병
+병뚜껑
+뚜껑
+캔
+그릇
+접시
+숟가락
+포크
+젓가락
+칼
+가위
+자
+연필
+볼펜
+펜
+마커
+형광펜
+지우개
+테이프
+스테이플러
+클립
+종이
+서류
+영수증
+카드
+명함
+공책
+노트
+책
+봉투
+폴더
+상자
+박스
+택배 상자
+골판지
+종이 상자
+휴지
+티슈
+수건
+스펀지
+배터리
+건전지
+충전기
+어댑터
+멀티탭
+케이블
+전선
+랜선
+USB 케이블
+마우스
+키보드
+키패드
+계산기
+리모컨
+휴대폰
+핸드폰
+스마트폰
+태블릿
+노트북
+모니터
+스피커
+이어폰
+헤드폰
+카메라
+시계
+손목시계
+지갑
+열쇠
+안경
+가방
+배낭
+필통
+파우치
+비닐봉지
+장난감
+장난감 자동차
+인형
+공룡 장난감
+피규어
+화분
+식물
+꽃병
+양초
+액자
+사진
+드라이버
+펜치
+망치
+공구함
+납땜인두
+회로 기판
+로봇
+로봇 팔
+빨간 컵
+파란 컵
+하얀 컵
+검은 컵
+파란 머그
+빨간 머그
+파란 병뚜껑
+흰 상자
+검은 상자
+갈색 상자
+파란 케이블
+검은 케이블
+시리얼 상자
+크레용
+크레용 상자
+도시락
+과자
+사과
+바나나
+쟁반
+바구니
+쓰레기통
+신발
+모자
+장갑
+우산

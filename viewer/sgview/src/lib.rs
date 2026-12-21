@@ -158,7 +158,7 @@ struct State {
     gone: Mutex<std::collections::HashSet<u64>>,
     // --search-model (dir, --vocab): the encoder and tokenizer are loaded on the first search, so a viewer nobody searches holds neither
     #[cfg(feature = "search")]
-    text_src: Option<(String, Option<String>)>,
+    text_src: Option<(Option<String>, Option<String>)>,
     #[cfg(feature = "search")]
     text_enc: std::sync::OnceLock<Option<search::TextEnc>>,
 }
@@ -481,7 +481,7 @@ fn search_reply(s: &mut Vec<u8>, st: &Arc<State>, q: &HashMap<String, String>, f
     let text = q.get("q").map_or("", |v| v.as_str());
     let missed = std::cell::Cell::new(false);
     #[cfg(feature = "search")]
-    let te = if fast { st.text_enc.get().and_then(|e| e.as_ref()) } else { st.text_enc.get_or_init(|| st.text_src.as_ref().and_then(|(m, vocab)| search::load_encoder(m, vocab.as_deref()))).as_ref() };
+    let te = if fast { st.text_enc.get().and_then(|e| e.as_ref()) } else { st.text_enc.get_or_init(|| st.text_src.as_ref().and_then(|(m, vocab)| search::load_encoder(m.as_deref(), vocab.as_deref()))).as_ref() };
     #[cfg(feature = "search")]
     let enc = |t: &str| {
         let e = te?;
@@ -1098,7 +1098,7 @@ fn search_thread(st: Arc<State>, out: std::sync::mpsc::Sender<(u64, Vec<u8>)>, w
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).thread_name(|i| format!("search-{i}")).build().expect("search pool");
         #[cfg(feature = "search")]
         pool.install(|| {
-            if let Some(e) = st.text_enc.get_or_init(|| st.text_src.as_ref().and_then(|(m, vocab)| search::load_encoder(m, vocab.as_deref()))) {
+            if let Some(e) = st.text_enc.get_or_init(|| st.text_src.as_ref().and_then(|(m, vocab)| search::load_encoder(m.as_deref(), vocab.as_deref()))) {
                 let _ = e.encode("warm up");
             }
         });
@@ -1178,7 +1178,7 @@ impl Server {
         let st = Arc::new(State { dir, walls: Mutex::new(None), view: Mutex::new(None), maps: Mutex::new(MapHist { vers: Vec::new() }), streams: Mutex::new(Vec::new()), gone: Mutex::new(Default::default()),
             parts: Mutex::new(None), octidx: Mutex::new(None),
             #[cfg(feature = "search")]
-            text_src: search_model.clone().map(|m| (m, vocab.clone())),
+            text_src: (search_model.is_some() || vocab.is_some()).then(|| (search_model.clone(), vocab.clone())),
             #[cfg(feature = "search")]
             text_enc: std::sync::OnceLock::new() });
         learn_hosts(&bind);
