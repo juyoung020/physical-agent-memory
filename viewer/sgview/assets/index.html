@@ -116,6 +116,13 @@
   #cam .hd { color:var(--mute); font-size:11px; margin:0 2px 4px; }
   #cam img { display:block; width:100%; aspect-ratio:4/3; object-fit:cover; border-radius:8px; background:#11151e; }
   body.panel-open #cam { right:348px; }
+  /* desk scene graph card: top right under the tools (relations now + newest changes) */
+  #sgc { position:absolute; right:14px; top:64px; z-index:7; width:330px; max-height:calc(100vh - 360px); overflow-y:auto; padding:8px 10px; box-sizing:border-box;
+    background:var(--panel); border:1px solid var(--line); border-radius:12px; backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); box-shadow:0 6px 24px rgba(0,0,0,.35);
+    font-size:12px; line-height:1.45; color:var(--ink); display:none; scrollbar-width:thin; }
+  #sgc.on { display:block; }
+  #sgc .hd { color:var(--mute); font-size:11px; margin-bottom:4px; }
+  body.panel-open #sgc { right:348px; }
   #find { position:absolute; left:18px; top:64px; width:330px; z-index:8; }   /* left column: the middle of the map stays free for the match the camera flies to */
   #f_q { width:100%; box-sizing:border-box; padding:8px 30px 8px 14px; background:var(--panel); color:var(--ink); border:1px solid var(--line); border-radius:12px; font:inherit; font-size:13px;
     outline:none; backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); box-shadow:0 6px 24px rgba(0,0,0,.35); }
@@ -132,10 +139,10 @@
   .hit .pc { font-variant-numeric:tabular-nums; font-weight:600; width:38px; text-align:right; }
   .hit .by { font-size:10.5px; padding:1px 7px; border-radius:999px; border:1px solid var(--line); color:#c9cfdc; }
   .lbl.find { border-color:rgba(74,222,128,.6); }
-  body.ui-off #b_reset, body.ui-off #b_level, body.ui-off #trk, body.ui-off #cam, body.ui-off #tools, body.ui-off #panel, body.ui-off #title, body.ui-off #keys, body.ui-off #find, body.ui-off #floors, body.ui-off #show, body.ui-off #legend { display:none; }
+  body.ui-off #b_reset, body.ui-off #b_level, body.ui-off #trk, body.ui-off #cam, body.ui-off #sgc, body.ui-off #tools, body.ui-off #panel, body.ui-off #title, body.ui-off #keys, body.ui-off #find, body.ui-off #floors, body.ui-off #show, body.ui-off #legend { display:none; }
   canvas.crop { max-width:100%; image-rendering:pixelated; border:1px solid var(--line); display:block; }
   .stats { color:var(--mute); font-size:11px; }
-  @media (max-width:700px) { #panel { left:8px; right:8px; width:auto; top:auto; height:45%; } body.panel-open #b_reset { right:14px; bottom:calc(45% + 24px); } body.panel-open #b_level { right:64px; bottom:calc(45% + 24px); } #keys, #legend, #floors, #cam { display:none !important; } #show { bottom:14px; } #find { left:8px; right:8px; top:56px; width:auto; } #f_out { max-height:30vh; } }
+  @media (max-width:700px) { #panel { left:8px; right:8px; width:auto; top:auto; height:45%; } body.panel-open #b_reset { right:14px; bottom:calc(45% + 24px); } body.panel-open #b_level { right:64px; bottom:calc(45% + 24px); } #keys, #legend, #floors, #cam, #sgc { display:none !important; } #show { bottom:14px; } #find { left:8px; right:8px; top:56px; width:auto; } #f_out { max-height:30vh; } }
 </style>
 </head>
 <body>
@@ -155,6 +162,7 @@
 <div id="trk" role="status"></div>
 <button id="b_level" title="Level: hold the camera level, then press to turn the map so the current camera pose is horizontal" aria-label="Level the map"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 12h18"/><circle cx="12" cy="12" r="3"/></svg>Level</button>
 <div id="cam"><div class="hd">Camera</div><img id="cam_img" alt="live camera"></div>
+<div id="sgc"><div class="hd">Scene graph</div><div id="sgdesk"></div></div>
 <div id="card"></div>
 <div id="tools"><button id="b_top" title="Floor plan: straight down, turned to the room walls (T)">Plan</button><button id="b_fit" title="3D orbit view; press again to follow the handheld camera (F)">3D Follow</button><button id="b_demo" title="Slow auto-rotate (R)">Demo</button><button id="b_q" title="Rendering quality">High</button><button id="b_theme" title="Dark / light page">Light</button><button id="b_panel" title="Settings (G)">Settings</button></div>
 <div id="panel">
@@ -210,7 +218,7 @@
     <label class="row"><input type="checkbox" id="g_thumbs" checked> Object photos</label>
     <label class="row"><input type="checkbox" id="g_agents" checked> Agent trajectory</label>
     <label class="row"><input type="checkbox" id="g_rooms" checked> Rooms</label>
-    <label class="row"><input type="checkbox" id="g_intra" checked> Doors · object relations (on, near)</label>
+    <label class="row"><input type="checkbox" id="g_intra" checked> Doors · object relations (on, in, next to)</label>
     <label class="row"><input type="checkbox" id="g_inter" checked> Floor → room → object edges</label>
     <div class="num">Objects layer z [m] <input type="number" id="n_objz" value="3" min="0" max="10" step="0.1"></div>
     <div class="num">Layer spacing [m] <input type="number" id="n_h" value="1" min="0.3" max="5" step="0.1"></div>
@@ -252,7 +260,7 @@ const $ = id => document.getElementById(id);
 const STATE_COL = { seen:0x2ea043, moved:0xf58c14, held:0x286ee6, carried:0xa855f7, gone:0x8c8c8c };
 // off the desk: gone, or carried away by a person (kept with its id until it is seen again elsewhere)
 const offDesk = o => o.state === "gone" || o.state === "carried";
-const EDGE_COL = { place:0x5a5a5a, door:0xe67814, agent:0x286ee6, inter:0x969696, near:0x9aa3ad, on:0xe0a020 };
+const EDGE_COL = { place:0x5a5a5a, door:0xe67814, agent:0x286ee6, inter:0x969696, next_to:0x9aa3ad, on:0xe0a020, in:0xa855f7 };
 
 // ---------------- three.js ----------------
 const host = $("view");
@@ -1571,6 +1579,46 @@ let robotKind = null;
 function robotLabel() { if (DESK) return "wrist camera"; const k = (view && view.robot) || robotKind; return k ? (ROBOT_NAMES[k] || k) : "robot"; }
 async function loadRobotKind() { try { robotKind = (await (await fetch("/api/robot")).json()).robot || null; } catch (e) { robotKind = null; } }
 
+// Desk scene graph panel: what stands on what (desk, objects, gripper), next-to pairs, and the newest changes (pipeline dyngraph.rs:
+// view.graph.edges + view.graph.places + view.graph.events)
+let sgPrev = "";
+function deskGraphText() {
+  const g = (view && view.graph) || {}, ev = g.events || [], ed = (g.edges || []).filter(e => e[2] === "on" || e[2] === "in" || e[2] === "next_to" || e[2] === "held_by");
+  const sig = JSON.stringify([ed, ev.length && ev[ev.length - 1], view && view.objects.map(o => o.id + o.name).join()]);
+  if (sig === sgPrev) return;
+  sgPrev = sig;
+  const esc = s => String(s).replace(/[&<>]/g, ch => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;" })[ch]);
+  const places = new Map((g.places || []).map(p => [p.id, p.name]));
+  const nm = n => n[0] === "O" ? (objs.get(+n.slice(1)) ? esc(objs.get(+n.slice(1)).name) + " #" + n.slice(1) : "#" + n.slice(1)) : esc(places.get(n) || n);
+  const under = new Map();
+  for (const [a, b, k] of ed) if (k !== "next_to") { const key = (k === "held_by" ? "held by " : k + " ") + nm(b); if (!under.has(key)) under.set(key, []); under.get(key).push(nm(a)); }
+  let h = "";
+  for (const [k, v] of under) h += "<b>" + k + "</b>: " + v.join(", ") + "<br>";
+  const nx = ed.filter(e => e[2] === "next_to").map(e => nm(e[0]) + " – " + nm(e[1]));
+  if (nx.length) h += "<b>next to</b>: " + nx.join(" · ") + "<br>";
+  const mm = p => p ? "(" + Math.round(p[0] * 1000) + ", " + Math.round(p[1] * 1000) + ") mm" : "";
+  const t0 = ev.length ? ev[ev.length - 1].t : 0;
+  const ago = t => { const d = t0 - t; return d < 0.05 ? "now" : "−" + d.toFixed(1) + " s"; };
+  const txt = e => {
+    const o = nm("O" + e.id);
+    switch (e.ev) {
+      case "new": return "added " + o + " at " + mm(e.pos);
+      case "held": return o + " picked up by the gripper";
+      case "seen": return o + " on the desk again at " + mm(e.pos);
+      case "carried": return o + " taken by a hand";
+      case "gone": return o + " removed (old place empty)";
+      case "moved": return o + " moved" + (e.by === "gripper" ? " by the gripper" : e.by === "hand" ? " by a hand" : "") + ": " + mm(e.from) + " → " + mm(e.pos);
+      case "forget": return o + " forgotten";
+      case "rel": return (e.op === "+" ? "+ " : "− ") + o + " " + (e.rel === "held_by" ? "held by" : e.rel.replace("_", " ")) + " " + nm(e.to);
+      default: return null;
+    }
+  };
+  const rows = ev.slice().reverse().map(e => [e, txt(e)]).filter(r => r[1]).slice(0, 12);
+  if (rows.length) h += "<div style='margin-top:4px'><b>changes</b> (newest first)</div>" + rows.map(([e, s]) => "<span style='opacity:.7'>" + ago(e.t) + "</span> " + s).join("<br>");
+  $("sgdesk").innerHTML = h;
+  $("sgc").classList.toggle("on", ed.length > 0 || rows.length > 0);
+}
+
 function drawGraph() {
   invalidate();
   disposeGroup(gGraph); classLegend();
@@ -1615,6 +1663,27 @@ function drawGraph() {
       if (!arr.length) continue;
       const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(arr), 3));
       gGraph.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color:col, transparent:true, opacity:op })));
+    }
+  }
+  // desk relations in the map, from box top to box top: on (orange) and in (purple) from the object to its support, next to (grey).
+  // Moved objects: a dashed line from the old place (on the desk) to the object
+  if (view && opt("g_intra")) {
+    const P = [], C = [], D = [], c = new THREE.Color();
+    const top = id => { const o = objs.get(id); return o && objVisible(o) && o.state !== "gone" && o.state !== "carried" ? [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2] : null; };
+    for (const [a, b, kind] of (view.graph && view.graph.edges) || []) {
+      if (!(kind === "on" || kind === "in" || kind === "next_to") || b[0] !== "O") continue;
+      const qa = top(+a.slice(1)), qb = top(+b.slice(1));
+      if (!qa || !qb) continue;
+      P.push(...qa, ...qb); c.setHex(EDGE_COL[kind]); C.push(c.r, c.g, c.b, c.r, c.g, c.b);
+    }
+    for (const o of view.objects) { const q = top(o.id); if (q && o.moved_from) D.push(o.moved_from.pos[0], o.moved_from.pos[1], 0.002, ...q); }
+    if (P.length) {
+      const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(P), 3)); g.setAttribute("color", new THREE.BufferAttribute(new Float32Array(C), 3));
+      const l = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ vertexColors:true, depthTest:false, transparent:true, opacity:0.95 })); l.renderOrder = 9; gGraph.add(l);
+    }
+    if (D.length) {
+      const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(D), 3));
+      const l = new THREE.LineSegments(g, new THREE.LineDashedMaterial({ color:0xf58c14, dashSize:0.01, gapSize:0.008, depthTest:false })); l.computeLineDistances(); l.renderOrder = 9; gGraph.add(l);
     }
   }
   if (!view || !opt("g_on")) return;
@@ -1664,7 +1733,7 @@ function drawGraph() {
   }
   if (opt("g_intra")) for (const [a, b, kind] of (view.graph && view.graph.edges) || []) {
     if (kind === "door") { const qa = roomPos.get(+a.slice(1)), qb = roomPos.get(+b.slice(1)); if (qa && qb) seg(rel, qa, qb, 0xffffff); }
-    else if (kind === "on" || kind === "near") { const qa = objPos.get(+a.slice(1)), qb = objPos.get(+b.slice(1)); if (qa && qb) seg(rel, qa, qb, EDGE_COL[kind]); }
+    else if (EDGE_COL[kind] !== undefined) { const qa = objPos.get(+a.slice(1)), qb = objPos.get(+b.slice(1)); if (qa && qb) seg(rel, qa, qb, EDGE_COL[kind]); }
   }
   for (const [L, op] of [[tree, 0.75], [rel, 0.9], [drop, 0.3]]) {
     if (!L.p.length) continue;
@@ -2325,6 +2394,7 @@ function applyView(v) {
   if (!setChanged && selected != null) renderInfoSoon();
   if (!LIVE) { const sPose = JSON.stringify(view.pose); if (sPose !== prev.pose) drawRobot(); prev.pose = sPose; }
   status();
+  deskGraphText();
   Object.assign(prev, { obj:sObj, set:sSet, graph:sGraph, rooms:sRooms, grid:sGrid });
   // the pipeline re-stacked the map (leveling correction, loop closure): new run → refit once if the user has not moved the camera
   const run = view.scene_points && view.scene_points.run;
@@ -2580,7 +2650,7 @@ function applyDelta(m) {
   if (changed) {
     const v = Object.assign({}, dlt.head);
     v.objects = []; for (const id of dlt.order) { const o = dlt.objs.get(id); if (o) v.objects.push(o); }
-    v.graph = { edges:(dlt.head.graph && dlt.head.graph.edges) || [], nodes:dlt.traj.nodes };
+    v.graph = Object.assign({ edges:[] }, dlt.head.graph || {}, { nodes:dlt.traj.nodes });
     view = v;
   }
   // map tiles / octree nodes that came before the view keys they need (grid origin, octree meta) wait for them

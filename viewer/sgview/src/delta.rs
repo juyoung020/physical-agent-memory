@@ -129,7 +129,17 @@ pub fn parts(cache: &Mutex<Option<Arc<Parts>>>, v: &View) -> Option<Arc<Parts>> 
                 head.push((k.clone(), fnv(&b), b));
             }
             _ => {
-                let b = if k == "graph" { serde_json::to_vec(&serde_json::json!({"edges": x["edges"]})) } else { serde_json::to_vec(x) }.unwrap_or_default();
+                // graph: 지나온 길(nodes)은 따로 보내고 엣지 · 받침면 노드 · 최근 사건만
+                let b = if k == "graph" {
+                    let mut y = x.clone();
+                    if let Some(o) = y.as_object_mut() {
+                        o.remove("nodes");
+                    }
+                    serde_json::to_vec(&y)
+                } else {
+                    serde_json::to_vec(x)
+                }
+                .unwrap_or_default();
                 head.push((k.clone(), fnv(&b), b));
             }
         }
