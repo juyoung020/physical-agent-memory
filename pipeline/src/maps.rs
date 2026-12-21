@@ -218,6 +218,8 @@ const ABSENT_PTS: usize = 8;
 const CELL_MAX: usize = 2000;
 const CELL_CARVE_N: u8 = 3;
 const ABSENT_MIN_OBS: u32 = 4;
+/// 낮은 물체를 같은 카메라 자리에서 이만큼 잇달아 못 보면 사라짐(손이 덮은 것을 봤으면 ABSENT_NEED)
+const LOW_NEED: u32 = 5;
 /// 덮였던 때(covered_t)에서 이 시간(초) 안에 빈 자리가 되면 사람이 들고 간 것(carried)
 const COVER_S: f64 = 10.0;
 /// 들고 간 물체가 이 시간(초) 안에 다른 자리에 다시 보이지 않으면 사라짐(gone)
@@ -1697,6 +1699,8 @@ impl Memory {
             }
         }
         let sup = self.sup;
+        // 센서 깊이(RGB-D): 깊이 모델과 달리 있는 물체를 통째로 책상 깊이로 메우며 깜빡이지 않음
+        let sensor = depth.raw().is_some();
         let Memory { objs, index, .. } = self;
         // 이 장면에 검출된 물체 상자(이름 · 중심 · 크기): 검출이 닿은 자리의 물체는 사라지지 않는다(모델 깊이가 가까이서 물체를 몇 cm 밀어
         // 놓아 검출이 옆 조각에 붙어도, 그 자리에 물체가 보였다)
@@ -1722,6 +1726,8 @@ impl Memory {
             let half = o.extent.map(|e| 0.5 * e + 0.01);
             // 화면 안 칸 수 · 그 가운데 침입체 화소에 덮인 칸 수
             let (mut nv, mut nc) = (0usize, 0usize);
+            // 책상 가까운 칸(깊이 오차 2 배 안): 칸 하나로는 못 가려 모아서 본다. 가리지 않은 칸 수 · 칸 너머로 더 본 깊이 합 · 책상까지 남은 깊이 합
+            let (mut low, mut low_past, mut low_gap) = (0usize, 0.0f64, 0.0f64);
             let step = o.cells.len().div_ceil(CELL_MAX).max(1);
             for (&ck, cv) in o.cells.iter().step_by(step) {
                 if cv.n == 0 {
@@ -1751,6 +1757,9 @@ impl Memory {
                 // 이 시선이 바닥에 닿는 깊이까지 남은 거리(카메라가 점보다 위일 때만, 아니면 뒤가 멂)
                 let gap = if p[2] - pwc[2] < -0.01 { pc[2] * (floor_z - pwc[2]) / (p[2] - pwc[2]) - pc[2] } else { f64::INFINITY };
                 if gap < 2.0 * tol {
+                    if gap > 0.0 && dz >= pc[2] - (2.0 * tol).max(0.015) && inside(u, v, ABSENT_EDGE) {
+                        (low, low_past, low_gap) = (low + 1, low_past + (dz - pc[2]), low_gap + gap);
+                    }
                     continue;
                 }
                 nv += 1;
@@ -1766,10 +1775,13 @@ impl Memory {
                 let behind = dz > pc[2] + (2.0 * tol).max(0.015);
                 cls.push((ck, inbox, past, behind));
             }
-            let touched = det.iter().any(|d| (0..3).all(|j| (d.1[j] - o.pos[j]).abs() <= 0.5 * (d.2[j] + o.extent[j]) + DET_TOUCH));
-            let unseen = !seen.contains(&o.id) && !touched;
             let free = cls.iter().filter(|c| c.1 && c.2).count();
             let n = cls.iter().filter(|c| c.1).count();
+            // 센서 깊이로 빈 자리가 뚜렷하면 옆 물체 상자가 귀퉁이만 닿은 것은 그 물체를 본 것이 아니다(조금 옮긴 물체의 새 상자가 옛 상자와 겹침):
+            // 중심이 검출 상자 안일 때만 닿음
+            let clear = sensor && n >= ABSENT_PTS && free * 10 >= n * 7;
+            let touched = det.iter().any(|d| (0..3).all(|j| (d.1[j] - o.pos[j]).abs() <= 0.5 * (d.2[j] + if clear { 0.0 } else { o.extent[j] }) + DET_TOUCH));
+            let unseen = !seen.contains(&o.id) && !touched;
             let hit = n - free;
             if n >= ABSENT_PTS {
                 if free * 10 >= n * 7 {
@@ -1785,7 +1797,20 @@ impl Memory {
                 // 검출 상자가 닿음: 그 자리에 있다고 본 카메라 자리
                 (o.present_cam, o.absent_run) = (Some(*pwc), 0);
             }
-            if !unseen || n < ABSENT_PTS {
+            if unseen && n < ABSENT_PTS && low >= ABSENT_PTS {
+                // 낮은 물체(볼트 · 젓가락): 책상과 깊이 차가 오차 안이라 칸으로는 못 가린다. 있다고 본 바로 그 카메라 자리에서 잇달아 검출이 없고,
+                // 칸 너머로 더 본 깊이의 평균이 책상까지의 절반을 넘을 때만 센다(가만히 있는 물체의 평균은 0 둘레)
+                if o.present_cam.is_some_and(|c| crate::geom::norm(&crate::geom::sub(&c, pwc)) <= ABSENT_SPREAD) && low_past > 0.5 * low_gap {
+                    o.absent_run += 1;
+                    let covered = o.covered_t > o.last_seen;
+                    if o.absent_run >= if covered { ABSENT_NEED as u32 } else { LOW_NEED } {
+                        o.state = "carried"; // 가만히 선 카메라 앞에서 없어짐: 누가 옮김(CARRY_S 뒤 gone)
+                        o.off_t = t;
+                        common::info!("{}: {}#{} 낮은 물체 빈 자리 {} 장(칸 {low}, 깊이 +{:.1} / {:.1} mm)", o.state, o.name, o.id, o.absent_run, low_past / low as f64 * 1e3, low_gap / low as f64 * 1e3);
+                        o.mdirty = true;
+                    }
+                }
+            } else if !unseen || n < ABSENT_PTS {
                 // 검출된 물체 · 판정 칸이 모자란 장면: 물체 전체 판정 없이 칸 지우기만
             } else if free * 10 >= n * 7 {
                 o.absent += 1.0;
@@ -1796,10 +1821,13 @@ impl Memory {
                 }
                 // 같은 자리 바뀜: 이 카메라 자리(ABSENT_SPREAD 안)에서 있다고 본 물체가 COVER_S 안에 위가 덮였다가(손이 지나감) 검출 없이 잇달아 ABSENT_NEED 장 빔으로 보임.
                 // 가만히 선 카메라에서 물체는 무언가 덮지 않고는 없어지지 않는다: 덮임 없는 깜빡임(깊이 모델 흔들림)으로는 지우지 않음
-                let here = o.absent_run as f32 >= ABSENT_NEED && t - o.covered_t <= COVER_S && o.present_cam.is_some_and(|c| crate::geom::norm(&crate::geom::sub(&c, pwc)) <= ABSENT_SPREAD);
+                // 센서 깊이면 덮임을 못 봤어도(손이 분할 장면 사이에 지나감) LOW_NEED 장 잇달아 비면 옮겨진 것
+                let taken = t - o.covered_t <= COVER_S;
+                let here = (o.absent_run as f32 >= ABSENT_NEED && taken || sensor && o.absent_run >= LOW_NEED) && o.present_cam.is_some_and(|c| crate::geom::norm(&crate::geom::sub(&c, pwc)) <= ABSENT_SPREAD);
                 if o.absent >= ABSENT_NEED && (o.absent_spread || here) {
                     // 곧 전에 위가 덮였던 물체(손이 가져감)는 carried: 다른 자리에 다시 보이면 같은 id 로 잇고, CARRY_S 뒤 gone
-                    o.state = if t - o.covered_t <= COVER_S { "carried" } else { "gone" };
+                    // 가만히 선 카메라 앞에서 없어진 것(here)도 누가 옮긴 것이므로 carried
+                    o.state = if taken || here { "carried" } else { "gone" };
                     o.off_t = t;
                     common::info!("{}: {}#{} 빈 자리 {} 장(빔 {free} / {n} 칸, {})", o.state, o.name, o.id, o.absent, if here { "같은 자리 바뀜" } else { "두 자리" });
                     o.mdirty = true; // 사라진 물체가 낀 짝은 규칙이 다름
@@ -2803,6 +2831,32 @@ mod tests {
         }
     }
 
+    /// 책상과 깊이 차가 오차 안인 낮은 물체(볼트 · 젓가락)
+    #[test]
+    fn low_object_goes_when_missed_from_the_same_view() {
+        const BOLT: (V3, V3) = ([0.3, 0.0, 0.005], [0.05, 0.03, 0.010]);
+        let cam = [0.3, 0.0, 0.28];
+        let run = |boxes: &[(V3, V3)], step: f64| {
+            let mut m = mem_with(BOLT.0, BOLT.1);
+            let id = m.objs[0].id;
+            // 있는 것을 한 번 본 자리
+            m.n_seg += 1;
+            m.check_missing(&HashSet::from([id]), TK, &DOWN, &cam, &ray_depth(&cam, &[BOLT], 0.002, 1), TW, TH, 0.0, None, 5.0);
+            (0..8)
+                .map(|i| {
+                    let c = [cam[0] + step * (i + 1) as f64, cam[1], cam[2]];
+                    m.n_seg += 1;
+                    m.check_missing(&HashSet::new(), TK, &DOWN, &c, &ray_depth(&c, boxes, 0.002, i as u64 + 2), TW, TH, 0.0, None, 6.0 + i as f64);
+                    m.objs[0].state
+                })
+                .collect::<Vec<_>>()
+        };
+        let g = run(&[], 0.0);
+        assert_eq!(g.iter().position(|&s| s == "carried"), Some(LOW_NEED as usize - 1), "치운 낮은 물체 {g:?}");
+        assert!(run(&[BOLT], 0.0).iter().all(|&s| s == "seen"), "검출만 빠진 낮은 물체는 남음");
+        assert!(run(&[], 0.04).iter().all(|&s| s == "seen"), "다른 자리에서 못 본 것은 증거가 아님");
+    }
+
     #[test]
     fn noisy_depth_still_finds_removed_object() {
         let mut m = mem_with(MUG.0, MUG.1);
@@ -2864,6 +2918,35 @@ mod tests {
         let mut m = mem_with(MUG.0, MUG.1);
         assert!(still(&mut m, &[MUG], 0.0, 3, 0.0).iter().all(|&s| s == "seen"));
         assert!(still(&mut m, &[], 0.0, 6, 3.0).iter().all(|&s| s == "seen"));
+    }
+
+    #[test]
+    fn still_sensor_camera_removes_moved_object_without_a_cover() {
+        // 센서 깊이(Raw), 손을 못 본 채 옮겨짐. 새 자리 물체의 상자가 옛 상자 귀퉁이와 겹쳐도 옛 자리는 LOW_NEED 장 뒤 carried
+        let cam = [0.3, 0.0, 0.35];
+        let new: (V3, V3) = ([0.3, 0.075, 0.05], MUG.1);
+        let run = |boxes: &[(V3, V3)]| {
+            let mut m = mem_with(MUG.0, MUG.1);
+            let old = m.objs[0].id;
+            for i in 0..5 {
+                m.n_seg += 1;
+                m.update("other", 0.9, &box_surface(new.0, new.1), 0.3, i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            }
+            assert_eq!(m.objs.len(), 2);
+            let other = m.objs.iter().find(|o| o.id != old).unwrap().id;
+            let mut look = |b: &[(V3, V3)], seen: &[u32], i: usize| {
+                let crate::depth::Depth::M(d) = ray_depth(&cam, b, 0.002, i as u64 + 1) else { unreachable!() };
+                let d = crate::depth::Depth::Raw { d: d.iter().map(|z| (z * 1000.0) as u16).collect::<Vec<_>>().into(), per_m: 1000.0 };
+                m.n_seg += 1;
+                m.check_missing(&seen.iter().copied().collect(), TK, &DOWN, &cam, &d, TW, TH, 0.0, None, 60.0 + i as f64);
+                m.objs.iter().find(|o| o.id == old).map(|o| o.state)
+            };
+            look(&[MUG], &[old], 0);
+            (1..9).map(|i| look(boxes, &[other], i)).collect::<Vec<_>>()
+        };
+        let g = run(&[new]);
+        assert_eq!(g.iter().position(|&s| s == Some("carried")), Some(LOW_NEED as usize - 1), "{g:?}");
+        assert!(run(&[MUG, new]).iter().all(|&s| s == Some("seen")), "검출만 빠진 물체는 남음");
     }
 
     #[test]

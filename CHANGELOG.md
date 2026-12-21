@@ -333,6 +333,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- With sensor depth, an object that was moved or taken in front of a resting camera leaves its old place after 5 keyframes even when the hand was not seen, also when its new place overlaps the old one; flat objects (bolt, chopstick) leave too.
+- Black or shiny objects the depth camera gives no depth for (a black bolt) are placed on the desk height around them instead of being dropped.
+- A hand is kept out of the objects also when it crosses the photo fast enough to leave holes in the depth.
 - The desk viewer's map follows the camera at frame rate where something changed: while the wrist camera rests, a hand or an object that came, went or moved replaces the map there and nothing is drawn over the rest (switch "Live changes", on by default; it was off for the arm).
 - `ondevice --help` (and `-h`, or no arguments) lists every command and option; a missing `--out` is a one-line message instead of a crash.
 - A flat object (chopstick sleeve, paper) that was seen for long is no longer forgotten as a ghost as soon as it is taken away, so it can be linked to its new place.
