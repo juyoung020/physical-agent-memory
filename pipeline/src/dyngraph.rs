@@ -36,6 +36,9 @@ const NEXT_KEEP: f64 = 0.07;
 const NEXT_MAX: usize = 3;
 /// 관계 바뀜을 받기까지 이어져야 하는 시간(초)
 const REL_HOLD_S: f64 = 1.0;
+/// 관계를 받는 물체: 보이기 시작(new)하고 이만큼(초) 지났고 PROVE_KF 장면 넘게 검출된 물체(3–5 초 살다 지워지는 조각은 관계를 안 만듦, 지도에는 바로 보임)
+const PROVE_S: f64 = 3.0;
+const PROVE_KF: u32 = 2;
 /// 쥐었다 놓은 물체: 가로로 이만큼(m) 넘게 옮겨졌으면 moved(by gripper). 들었다 제자리에 놓음 · 공중에서 놓침은 옮김이 아님
 const MOVE_MIN: f64 = 0.03;
 /// 내려놓음: 놓은 물체 밑이 받침면에서 이만큼(m) 안
@@ -171,11 +174,13 @@ pub struct Events {
     recent: VecDeque<Value>,
     /// 받침면 이름(책상 · 바닥)
     surface: &'static str,
+    /// 아직 관계를 안 받는 물체: id → (보이기 시작한 시각, 검출된 장면 수, 마지막 검출 시각)
+    trial: HashMap<u32, (f64, u32, f64)>,
 }
 
 impl Events {
     pub fn new(surface: &'static str) -> Self {
-        Events { prev: HashMap::new(), buf: vec![], rels: BTreeMap::new(), pend: HashMap::new(), held_at: HashMap::new(), recent: VecDeque::new(), surface }
+        Events { prev: HashMap::new(), buf: vec![], rels: BTreeMap::new(), pend: HashMap::new(), held_at: HashMap::new(), recent: VecDeque::new(), surface, trial: HashMap::new() }
     }
 
     /// 지난 기록(buf) 뒤에 이어 쓰고, 읽어 온 물체 · 관계는 이미 기록된 것으로(다시 쓰지 않음)
@@ -195,9 +200,18 @@ impl Events {
         let mut now: Vec<u32> = vec![];
         for o in mem.objs.iter().filter(|o| o.n_obs >= crate::SHOW_OBS) {
             match self.prev.get(&o.id) {
-                // 새 물체의 관계는 REL_HOLD_S 기다림: 한 장면에 생겼다 1 초 안에 지워지는 조각(실물 훑기 cap260: 깜빡임 204 가운데 152)이 관계를 만들지 않게
-                None => lines.push(json!({"t": t, "id": o.id, "ev": "new", "state": o.state, "pos": r3(&o.pos)})),
+                // 새 물체는 시험 중(관계 없음): PROVE_S · PROVE_KF 를 넘기거나 상태가 바뀌면 그 장면에 관계를 받음
+                None => {
+                    lines.push(json!({"t": t, "id": o.id, "ev": "new", "state": o.state, "pos": r3(&o.pos)}));
+                    self.trial.insert(o.id, (t, 1, o.last_seen));
+                }
                 Some(p) => {
+                    if let Some(tr) = self.trial.get_mut(&o.id)
+                        && proven(tr, t, o.last_seen, p.0 != o.state)
+                    {
+                        self.trial.remove(&o.id);
+                        now.push(o.id);
+                    }
                     if p.0 != o.state {
                         lines.push(json!({"t": t, "id": o.id, "ev": o.state, "pos": r3(&o.pos)}));
                         now.push(o.id);
@@ -234,6 +248,7 @@ impl Events {
         gone.sort_unstable();
         for &id in &gone {
             self.held_at.remove(&id);
+            self.trial.remove(&id);
         }
         now.extend(&gone);
         lines.extend(gone.into_iter().map(|id| json!({"t": t, "id": id, "ev": "forget"})));
@@ -255,7 +270,7 @@ impl Events {
 
     /// 관계 바뀜: 지금 잰 관계와 받은 관계를 견줘 REL_HOLD_S 넘게 이어진 바뀜(상태가 바뀐 물체 · 지워진 노드는 바로)을 받는다
     fn step_rels(&mut self, mem: &Memory, t: f64, now: &[u32], lines: &mut Vec<Value>) {
-        let shown: Vec<Node> = nodes(mem).into_iter().filter(|n| self.prev.contains_key(&n.id)).collect();
+        let shown: Vec<Node> = nodes(mem).into_iter().filter(|n| self.prev.contains_key(&n.id) && !self.trial.contains_key(&n.id)).collect();
         let raw = relations(&shown);
         // 없어짐은 놓는 틈(NEXT_KEEP)으로 잰 관계에도 없을 때만
         let keep = relations_gap(&shown, NEXT_KEEP);
@@ -320,6 +335,15 @@ impl Events {
     }
 }
 
+/// 시험 중인 물체(보이기 시작한 시각, 검출된 장면 수, 마지막 검출 시각)에 이 장면을 더하고 관계를 받을 때가 됐나
+fn proven(tr: &mut (f64, u32, f64), t: f64, last_seen: f64, state_changed: bool) -> bool {
+    if last_seen != tr.2 {
+        tr.1 += 1;
+        tr.2 = last_seen;
+    }
+    state_changed || (t - tr.0 >= PROVE_S && tr.1 >= PROVE_KF)
+}
+
 /// 기억의 물체 → 관계 노드(구조물 면 · 천장은 뺌)
 fn nodes(mem: &Memory) -> Vec<Node> {
     mem.objs.iter().filter(|o| crate::embed::structure(o.id).is_none()).map(|o| Node { id: o.id, pos: o.pos, ext: o.extent, state: o.state }).collect()
@@ -378,5 +402,18 @@ mod tests {
         let plate = n(0, [0.30, 0.00, 0.01], [0.20, 0.20, 0.02]);
         let apple = n(1, [0.30, 0.00, 0.06], [0.07, 0.07, 0.08]);
         assert!(relations(&[plate, apple]).iter().any(|x| x.0 == 1 && x.1 == "on" && x.2 == "O0"));
+    }
+
+    #[test]
+    fn new_object_waits_for_proof() {
+        // 한 장면에서만 검출된 조각은 3 초가 지나도 시험 중, 두 장면 넘게 검출되고 3 초 지나면 관계를 받음, 쥐면 바로
+        let mut a = (0.0, 1, 0.0);
+        assert!(!proven(&mut a, 1.0, 0.0, false));
+        assert!(!proven(&mut a, 3.5, 0.0, false));
+        let mut b = (0.0, 1, 0.0);
+        assert!(!proven(&mut b, 1.0, 1.0, false));
+        assert!(proven(&mut b, 3.0, 1.0, false));
+        let mut c = (0.0, 1, 0.0);
+        assert!(proven(&mut c, 0.5, 0.0, true));
     }
 }
