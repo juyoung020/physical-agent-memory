@@ -375,6 +375,60 @@ pub struct Rec {
     pub px: u32,
 }
 
+/// 생김새 기록 → 바이트(기억 폴더 objects/O<id>_gallery.bin): 기록 수 u32, 기록마다 등뼈 차원 u32 · f32 들, SigLIP2 차원 u32(0 = 없음) · f32 들,
+/// 본 방향 f64 × 3, 집게 몫 f32, 화소 u32 (리틀 엔디언)
+pub fn gallery_bytes(g: &[Rec]) -> Vec<u8> {
+    let mut b = (g.len() as u32).to_le_bytes().to_vec();
+    for r in g {
+        let sig: &[f32] = r.sig.as_deref().unwrap_or(&[]);
+        for v in [&r.proto[..], sig] {
+            b.extend((v.len() as u32).to_le_bytes());
+            b.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+        }
+        b.extend(r.dir.iter().flat_map(|x| x.to_le_bytes()));
+        b.extend(r.jaw.to_le_bytes());
+        b.extend(r.px.to_le_bytes());
+    }
+    b
+}
+
+/// [`gallery_bytes`] 의 거꿀(모자라거나 깨진 파일이면 읽은 데까지)
+pub fn gallery_from(b: &[u8]) -> Vec<Rec> {
+    struct Cur<'a>(&'a [u8], usize);
+    impl Cur<'_> {
+        fn take(&mut self, n: usize) -> Option<&[u8]> {
+            let s = self.0.get(self.1..self.1 + n)?;
+            self.1 += n;
+            Some(s)
+        }
+        fn u32(&mut self) -> Option<u32> {
+            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+        }
+        fn f32s(&mut self) -> Option<Vec<f32>> {
+            let d = self.u32()? as usize;
+            Some(self.take(4 * d)?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+        }
+    }
+    let mut c = Cur(b, 0);
+    let mut out = vec![];
+    let n = c.u32().unwrap_or(0);
+    for _ in 0..n.min(GALLERY_MAX as u32) {
+        let rec = (|| {
+            let (proto, sig) = (c.f32s()?, c.f32s()?);
+            let d = c.take(24)?;
+            let dir: V3 = std::array::from_fn(|k| f64::from_le_bytes(d[8 * k..8 * k + 8].try_into().unwrap()));
+            let jaw = f32::from_le_bytes(c.take(4)?.try_into().ok()?);
+            let px = c.u32()?;
+            Some(Rec { proto: proto.into(), sig: (!sig.is_empty()).then(|| sig.into()), dir, jaw, px })
+        })();
+        match rec {
+            Some(r) if !r.proto.is_empty() => out.push(r),
+            _ => break,
+        }
+    }
+    out
+}
+
 /// 물체마다 생김새 기록 상한 · 새 기록으로 넣는 문턱(모든 기록과의 코사인이 이보다 낮을 때) · 기록으로 쓰는 마스크 최소 화소
 pub const GALLERY_MAX: usize = 6;
 pub const GALLERY_NEW_COS: f32 = 0.85;
@@ -428,6 +482,9 @@ pub const MOVE_SIG_COS: f32 = 0.6;
 /// 옮김 잇기에서 일부만 보인 조각(어느 축이 옛 물체의 1/3 아래)이 받는 생김새 문턱: 손이 들고 간 물체가 집게 뒤로 가려진 채 놓인 것,
 /// 방 크기에서 새 자리를 한쪽만 본 것(Office 쓰레기통 24 × 24 → 17 × 6 cm 가 DINOv3 0.875 · SigLIP2 0.986)
 pub const MOVE_PIECE_COS: f32 = 0.8;
+/// 옮겨짐 잇기: 이 코사인 아래 짝은 새 물체를 MOVE_WAIT_OBS 번 본 뒤에만(DINOv3 은 다른 물체끼리도 0.6–0.8)
+pub const MOVE_SURE_COS: f32 = 0.85;
+pub const MOVE_WAIT_OBS: u32 = 8;
 /// 관측 생김새가 물체 기록과 맞았다고 보는 코사인(look_seg)
 pub const LOOK_SAME_COS: f32 = MOVE_COS;
 /// 옮긴 물체의 새 자리 조각들을 합친 상자가 옛 물체 크기의 몇 배까지(축마다)
@@ -1089,7 +1146,7 @@ impl Memory {
     /// 읽어 온 물체끼리는 한 장면에 따로 검출된 것으로 적어(장면 RESTORED_SEGS) 다시 합치지 않는다(지난 실행에서 따로 남은 물체).
     /// 새 실행의 장면 번호는 그 뒤부터([`Memory::restored_done`])
     #[allow(clippy::too_many_arguments)]
-    pub fn restore(&mut self, id: u32, name: &str, state: &str, pos: V3, extent: V3, n_obs: u32, score: f32, moved_from: Option<V3>, pts: &[([f32; 3], [u8; 3])], emb: Option<std::sync::Arc<[f32]>>, saved: serde_json::Value) {
+    pub fn restore(&mut self, id: u32, name: &str, state: &str, pos: V3, extent: V3, n_obs: u32, score: f32, moved_from: Option<V3>, pts: &[([f32; 3], [u8; 3])], emb: Option<std::sync::Arc<[f32]>>, gallery: Vec<Rec>, saved: serde_json::Value) {
         let n_obs = n_obs.max(WEAK_OBS);
         let mut cells: FastMap<u64, OV> = FastMap::default();
         let mut support: FastMap<u64, u32> = FastMap::default();
@@ -1105,7 +1162,7 @@ impl Memory {
         self.objs.push(Obj {
             id, name: name.into(), votes, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
             crop: None, crop_area: 0, crop_name: name.into(), crop_ver: 0, dirty: true, stamp: 1, n_pts: pts.len(), crop_saved: 0, cells_saved: pts.len(), saved_t: 0.0, last_seg: 0, segs: RESTORED_SEGS.to_vec(), nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
-            mdirty: false, solid: Default::default(), emb, gallery: vec![], gcell: g, look_seg: 0,
+            mdirty: false, solid: Default::default(), emb, gallery, gcell: g, look_seg: 0,
             views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), mesh_put: None, restored: Some(std::sync::Arc::new(saved)),
         });
         for k in support.keys() {
@@ -1114,6 +1171,25 @@ impl Memory {
         self.centers.add(g, id);
         self.at.insert(id, (self.objs.len() - 1) as u32);
         self.next = self.next.max(id + 1);
+    }
+
+    /// 맨바닥으로 본 칸(옮겨짐 잇기의 '전에 비어 있던 자리'): 기억 폴더 bare.bin 으로 저장 · 이어받기
+    pub fn bare_bytes(&self) -> Vec<u8> {
+        let mut c: Vec<&(i32, i32)> = self.bare.keys().collect();
+        c.sort();
+        c.into_iter().flat_map(|&(x, y)| x.to_le_bytes().into_iter().chain(y.to_le_bytes())).collect()
+    }
+    pub fn bare_len(&self) -> usize {
+        self.bare.len()
+    }
+    /// 지난 실행에서 맨바닥으로 본 칸: 이 실행의 어느 장면보다 먼저 본 것으로(장면 0)
+    pub fn restore_bare(&mut self, b: &[u8]) -> usize {
+        for c in b.chunks_exact(8) {
+            let x = i32::from_le_bytes(c[0..4].try_into().unwrap());
+            let y = i32::from_le_bytes(c[4..8].try_into().unwrap());
+            self.bare.entry((x, y)).or_insert(0);
+        }
+        b.len() / 8
     }
 
     /// 읽어 온 물체를 다 들인 뒤: 새 실행의 장면 번호를 읽어 온 물체의 장면(RESTORED_SEGS) 뒤부터 센다
@@ -1996,6 +2072,12 @@ impl Memory {
                 };
                 if s < if piece { MOVE_PIECE_COS } else { MOVE_COS } {
                     why(&format!("생김새 {s:.2}"));
+                    continue;
+                }
+                // 생김새가 아주 닮지 않으면(MOVE_SURE_COS 아래) 새 물체를 MOVE_WAIT_OBS 번 볼 때까지 기다림: 몇 번 본 첫 후보에 바로 잇지 않고
+                // 기록 · 크기가 쌓인 뒤 가장 닮은 후보가 이기게(Office: 4–7 번 본 같은 종류 의자 · 조각에 0.74–0.81 로 잘못 이음)
+                if s < MOVE_SURE_COS && b.n_obs < MOVE_WAIT_OBS {
+                    why("관측을 더 기다림");
                     continue;
                 }
                 // SigLIP2 확인: 고른 옛 기록의 SigLIP2 와 새 물체 벡터가 분명히 다르면 잇지 않음. 새 물체 벡터가 곧 올 것이면 기다림
@@ -3310,11 +3392,15 @@ mod tests {
         let at = [0.15, 0.12, 0.05];
         let pts = box_surface(at, MUG.1);
         let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.8).into()), jaw: 0.0, px: 4000, sig: None };
-        for i in 0..5 {
+        // 생김새 0.8(MOVE_SURE_COS 아래)은 새 물체를 MOVE_WAIT_OBS 번 볼 때까지 기다렸다 잇는다
+        for i in 0..MOVE_WAIT_OBS {
             m.n_seg += 1;
             m.update("object", 0.9, &pts, 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, Some([0.0, 0.5, 0.4]), Some(&l));
+            m.merge_pass();
+            if i + 1 == ABSENT_MIN_OBS + 1 {
+                assert!(m.objs.iter().any(|o| o.id == old && o.off_desk()), "몇 번 본 새 물체에는 아직 잇지 않음");
+            }
         }
-        m.merge_pass();
         let live: Vec<&Obj> = m.objs.iter().filter(|o| !o.off_desk()).collect();
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].id, old, "옛 id 를 새 자리에서 이어받음");
@@ -3365,6 +3451,28 @@ mod tests {
         m.n_seg += 1;
         m.update("object", 0.9, &pts, 0.3, 21.0, 0, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&same));
         assert_eq!(m.objs[0].look_seg, m.n_seg);
+    }
+
+    #[test]
+    fn gallery_and_bare_survive_a_restart() {
+        let g = vec![
+            Rec { proto: vec![0.6, 0.8].into(), sig: Some(vec![1.0, 0.0, 0.0].into()), dir: [0.0, 1.0, 0.0], jaw: 0.1, px: 900 },
+            Rec { proto: vec![1.0, 0.0].into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 },
+        ];
+        let back = gallery_from(&gallery_bytes(&g));
+        assert_eq!(back.len(), 2);
+        assert_eq!(&back[0].proto[..], &[0.6, 0.8]);
+        assert_eq!(back[0].sig.as_deref(), Some(&[1.0f32, 0.0, 0.0][..]));
+        assert!(back[1].sig.is_none() && back[1].px == 4000 && back[0].dir == [0.0, 1.0, 0.0]);
+        assert!(gallery_from(&gallery_bytes(&g)[..20]).len() <= 1, "잘린 파일은 읽은 데까지");
+        // 맨바닥 칸: 이어받은 칸은 이 실행의 어느 장면보다 먼저 본 것
+        let mut m = mem_with(MUG.0, MUG.1);
+        relook(&mut m, [0.28, 0.0, 0.35], &[], 0.0, 4);
+        let b = m.bare_bytes();
+        assert!(m.bare_len() > 0 && b.len() == 8 * m.bare_len());
+        let mut m2 = Memory::new(0.006, 0.04);
+        assert_eq!(m2.restore_bare(&b), m.bare_len());
+        assert!(m2.bare.values().all(|&s| s == 0));
     }
 
     #[test]

@@ -8,7 +8,7 @@ unchanged ones in place. Two scenario sets use it:
 - **Office** (Isaac Sim, room scale): the published `static`, `dynamic1`, `dynamic2` sequences.
 - **Desk** (the real SO-101 wrist D435): the same three sequences recorded on our desk, with hand-written ground truth.
 
-Both write `map_timeline.csv` (`frame,obj_id,x,y,z`) into the memory folder, and the benchmark's own scorer
+Both write `map_timeline.csv` (`frame,obj_id,x,y,z,moving`) into the memory folder, and the benchmark's own scorer
 (`dynamic-object-mapping score`, Python, installed outside this repository) judges it.
 
 ## Output: `map_timeline.csv`
@@ -16,7 +16,10 @@ Both write `map_timeline.csv` (`frame,obj_id,x,y,z`) into the memory folder, and
 `ondevice` writes `<out>/map_timeline.csv` on every run (`pipeline/src/timeline.rs`). After each processed frame it takes the
 current map — objects seen at least 5 times (`SHOW_OBS`, the viewer's rule), not `gone` or `carried`, not a wall, floor or
 ceiling piece (`--structural`) — and writes it whole when it changed (an object added or dropped, or one moved by 5 mm or
-more). The scorer holds each snapshot until the next one. Positions are the object centres in the map frame, metres.
+more), or an object's `moving` flag changed. The scorer holds each snapshot until the next one. Positions are the object
+centres in the map frame, metres. `moving` is 1 for an object held by the gripper, and for one whose centre made its last 3
+steps within 1.5 s one way (each at least 3 cm, neighbouring steps within 60° of each other) and more than 0.2 m in all; a
+single jump of the centre (pieces merging) is not motion.
 
 - **Frame numbers.** Frame-table and TUM inputs (`--tum`): the index of the frame's time in the input list. Stream inputs
   (`--stream`): the count of frames received; replay with `--no-drop` so that every recorded frame arrives.

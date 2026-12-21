@@ -127,3 +127,27 @@ impl Tum {
         Some((w, h, img.into_raw().into_iter().map(|v| v as f32 / self.depth_div).collect()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 장면 표 시퀀스: 시각 · 파일 · 위치 · 내부 값을 그대로, 수평 맞춤 없이
+    #[test]
+    fn frames_layout_keeps_world() {
+        let d = std::env::temp_dir().join(format!("pam_tum_frames_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("frames.csv"), "frame,stamp_ns,rgb,depth,instance\n0,0,rgb/000000.png,depth/000000.png,i/0.png\n1,100000000,rgb/000001.png,depth/000001.png,i/1.png\n").unwrap();
+        std::fs::write(d.join("poses.txt"), "# t x y z qx qy qz qw\n0.0 1 2 1.4 0 0 0 1\n0.1 1.1 2 1.4 0 0 0 1\n").unwrap();
+        std::fs::write(d.join("intrinsics.json"), r#"{"width":720,"height":480,"fx":415.692,"fy":415.692,"cx":360.0,"cy":240.0}"#).unwrap();
+        let s = Tum::open(&d, None);
+        assert_eq!(s.rgb, vec![(0.0, "rgb/000000.png".to_string()), (0.1, "rgb/000001.png".to_string())]);
+        assert_eq!(s.depth[1].1, "depth/000001.png");
+        assert_eq!(s.k, [415.692, 415.692, 360.0, 240.0]);
+        assert_eq!(s.depth_div, 1000.0);
+        let (p, r) = s.pose(0.05).unwrap();
+        assert!((p[0] - 1.05).abs() < 1e-9 && (p[2] - 1.4).abs() < 1e-9);
+        assert!((r[0][0] - 1.0).abs() < 1e-9 && (r[2][2] - 1.0).abs() < 1e-9);
+        std::fs::remove_dir_all(&d).ok();
+    }
+}

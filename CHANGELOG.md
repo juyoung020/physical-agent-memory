@@ -13,6 +13,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The viewer's text search finds RADIO-named objects by picture with SigLIP2-giant name and phrase vectors made ahead of time (English and Korean), without a text tower ([docs/identity.md](docs/identity.md#names-from-the-same-radio-pass)).
 - On Linux the programs find ONNX Runtime 1.31+ by themselves (model folders, `~/opt`, `/usr/lib`, ROS) or name the one that is too old, and `pam-arm models fetch --only onnxruntime` fetches it; the viewer text search falls back to its built-in encoder without it.
 - `pam-arm live`: the live desk map from the real arm in one command (servo and camera servers in, memory `data/memory/desk` and viewer on 8092 out), the same in cmd, PowerShell and bash.
+- `map_timeline.csv` marks moving objects (`moving` column: held by the gripper or moving faster than 0.2 m/s) for the benchmark's dynamic-objects row ([docs/dynamic_bench.md](docs/dynamic_bench.md#output-map_timelinecsv)).
 - Every run writes `map_timeline.csv`, the submission of the Dynamic Object Mapping Benchmark; `ondevice --tum` reads the benchmark's sequence layout (frames.csv, poses.txt, intrinsics.json) with the given poses, and `deskbench` turns a hand-written desk ground truth into the benchmark's format ([docs/dynamic_bench.md](docs/dynamic_bench.md)).
 - `pam-arm sweep-keys` prints one fixed desk sweep as a 7757 keys request (from the rest pose and back), the same route for every lap of the desk change benchmark ([docs/dynamic_bench.md](docs/dynamic_bench.md#recording)).
 - The lab1126 trolley replay levels its map with the recording's IMU and puts the floor at the trolley's camera height ([docs/realbench.md](docs/realbench.md#gravity-and-floor-height-datareallab1126-not-in-git)).
@@ -348,7 +349,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Fixed
 - Frames with depth from a model are marked (`MODEL_DEPTH`), so the map no longer applies its sensor-only rules for low objects to them.
 - With sensor depth, an object about 1 cm high that was moved while the map was off or the camera looked elsewhere stayed at its old place for good. It now goes once 5 views, from places at least 3 cm apart, show the desk there without a detection.
+- An object moved while the map was off keeps its id after the restart: appearance records and bare desk cells are saved in the memory folder and read back.
 - With `--serve`, the point, mesh and photo files of an object seen fewer than 5 times were deleted after 5 s and not written again until its points grew: small objects then had no shape in the viewer and were lost when the map was restarted. Files of every object in memory now stay. A restarted map also no longer gives a new object an id that is already in `events.jsonl`.
+- A removed object is no longer relinked to the first similar-looking object seen a few times elsewhere: weaker appearance matches wait for more observations.
 - On Linux, opening the D435 without the RealSense udev rules ("failed to set power state", permission denied) says to install them and replug the camera.
 - The viewer port check looks only at the address the viewer binds (default 127.0.0.1): `tailscale serve` on the tailnet address:8092 no longer stops `pam-arm live`.
 - `grasps` and `draft` find pinches across the narrow side of a long flat object (a 170 × 28 × 7 mm bag had none): the moving jaw closes on it with its lower part.
