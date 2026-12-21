@@ -286,6 +286,21 @@ fn many<T: Sync, R: Send>(v: &[T], n: usize, f: impl Fn(usize, &T) -> R + Sync) 
     o.into_iter().map(|x| x.1).collect()
 }
 
+/// 앞에서부터 n 개: 같은 열쇠(집기)는 한 번씩 돌아가며 고른다(짧은 것 하나가 놓는 방향만 바꿔 자리를 다 차지하지 않게)
+fn varied<T, K: std::hash::Hash + Eq>(v: Vec<T>, key: impl Fn(&T) -> K, n: usize) -> Vec<T> {
+    let mut seen = std::collections::HashMap::new();
+    let mut v: Vec<(usize, T)> = v
+        .into_iter()
+        .map(|x| {
+            let c = seen.entry(key(&x)).or_insert(0usize);
+            *c += 1;
+            (*c, x)
+        })
+        .collect();
+    v.sort_by_key(|x| x.0);
+    v.into_iter().take(n).map(|x| x.1).collect()
+}
+
 /// 실물로 한 구간. 서보가 서거나 회전 관절 부하가 넘으면 Err
 fn send(arm: &mut Tcp, w: &[Way], off: bool) -> Result<[f64; 6], String> {
     let s = arm.state()?;
@@ -373,7 +388,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
         return Err(fail("plan", format!("no grasp reaches both places ({} candidates): O{} is {:.0} × {:.0} mm, {:.0} mm from the arm", cands.len(), o.id, o.len * 1e3, o.wid * 1e3, (from[0] - 0.0388).hypot(from[1]) * 1e3), "another --to, or --shape ring|box|cyl if the shape was guessed wrong"));
     }
     plans.sort_by(|a, b| a.0.total_cmp(&b.0));
-    plans.truncate(12);
+    let plans = varied(plans, |p| (p.1["tilt_deg"].to_string(), p.1["id"].to_string()), 12);
     let goal = json!({"target": 0, "lift_mm": 40, "place_mm": [to[0] * 1e3, to[1] * 1e3], "place_tol_mm": PLACE_TOL});
     // 시작 자세에서 책상 위 자세를 거쳐 잡으러 가는 길까지 같이 본다
     let full = |w: &[Way]| -> Vec<Way> {
@@ -513,6 +528,12 @@ mod tests {
         assert_eq!(arrived(&o, 23, "tape", [0.364, 0.160]).unwrap().id, 29);
         assert!(arrived(&o, 23, "tape", [0.24, 0.063]).is_none());
         assert!(arrived(&o[1..], 23, "tape", [0.364, 0.160]).is_none());
+    }
+
+    #[test]
+    fn plans_try_different_grasps_first() {
+        let v = varied(vec!["a1", "a2", "a3", "b1", "c1", "b2"], |x| x.as_bytes()[0], 4);
+        assert_eq!(v, ["a1", "b1", "c1", "a2"]);
     }
 
     #[test]

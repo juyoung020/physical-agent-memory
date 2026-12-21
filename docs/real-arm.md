@@ -97,7 +97,7 @@ The object is an id (`O23`), a name if only one object has it (one thing the map
 
 1. The object and its neighbours become a sim scene. A neighbour box that overlaps the object (paper under it) is left out and listed in `ignored_neighbours`: the plan does not check against it.
 2. `drive grasps` gives the grasp candidates; each gets waypoints to the new place with the gripper direction kept, or turned by ±30°.
-3. The 12 shortest plans run in physics. The first one that also works in at least 3 of 4 runs with the object 7 mm off is taken (`shaken_ok`), and the way back to rest is checked with the object at its new place.
+3. 12 plans run in physics, different grasps first, the shortest of each. The first one that also works in at least 3 of 4 runs with the object 7 mm off is taken (`shaken_ok`), and the way back to rest is checked with the object at its new place.
 4. With `--go` the arm moves at 170 ticks/s at most. After closing, the gripper load or opening must show a held object; empty jaws open, retreat and rest. A servo stop or a pan load over 220 ends the move with the torque on.
 5. The answer's `map` says whether the live map shows the object at the new place (`seen_at_goal`, `off_goal_mm`) and what stayed at the old one.
 
