@@ -32,6 +32,8 @@ const DOWN_S: f64 = 0.8;
 const GRIP_S: f64 = 1.0;
 const HOLD_S: f64 = 0.4;
 const LOOK_S: f64 = 1.0;
+/// 쉬는 집게 끝 둘레(m): 그 안 지도 물체는 쉬는 자세를 떠나고 돌아오는 구간에서 뺀다(sweep_path)
+const REST_NEAR: f64 = 0.06;
 /// 회전 관절 부하 상한(0–1000): 보통 40–130, 받침대가 돌아간 사고 때 340 넘음
 const PAN_LOAD: u64 = 220;
 /// 쥠: 닫고 멈춘 집게 부하(held.rs 와 같은 값) 또는 빈손 닫힘보다 벌어진 틱
@@ -374,7 +376,9 @@ fn segment(dest: &str, phase: u8) -> ([i32; 2], f64, i32) {
 }
 
 /// 경유점 목록 → 스윕 경로(모델 관절각)와 구간 이름
-fn sweep_path(robot: &Robot, w: &[Way]) -> (pp::Path6, Vec<String>) {
+/// rest_near: 쉬는 집게 옆 지도 물체(검사 장면 번호): 쉬는 자세를 떠나는 첫 구간과 돌아오는 끝 구간에서만 뺀다.
+/// 쉬는 턱은 책상에 얹혀 있어 그 옆 상자(지도 오차만큼 큼)를 늘 스친다; 이 두 구간은 언제나 같은 길이다
+fn sweep_path(robot: &Robot, w: &[Way], rest_near: i32) -> (pp::Path6, Vec<String>) {
     let mut p = pp::Path6 { q: w.iter().map(|x| model_q(robot, &x.1)).collect(), ..Default::default() };
     let mut phase = 0u8;
     let mut names = vec![];
@@ -382,10 +386,13 @@ fn sweep_path(robot: &Robot, w: &[Way]) -> (pp::Path6, Vec<String>) {
         if w[k].0 == "close" {
             phase = 1;
         }
-        let (skip, mut pad, carry) = segment(w[k].0, phase);
+        let (mut skip, mut pad, carry) = segment(w[k].0, phase);
         // 쉬는 자세의 집게 턱은 책상에 얹혀 있다: 거기서 떠나는 첫 구간 · 거기로 가는 구간
         if k == 1 || w[k].0 == "rest" {
             pad = PAD_DESK;
+            if (w[k - 1].0 == "start" && w[k].0 == "up") || w[k].0 == "rest" {
+                skip[1] = rest_near;
+            }
         }
         if w[k].0 == "open" {
             phase = 2;
@@ -478,6 +485,15 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
     pl.add(&format!("O{} {}", o.id, o.name), &tp, c0, 0.0).map_err(bad)?;
     pl.add(&format!("O{} {} (placed)", o.id, o.name), &tp, c0, 0.0).map_err(bad)?;
     let others: Vec<&Obj> = objs.iter().filter(|b| b.id != o.id && !skipped.contains(&format!("O{} {}", b.id, b.name))).collect();
+    // 쉬는 집게 끝에서 REST_NEAR 안에 가운데가 있는 둘레 물체 하나(가장 가까운 것)
+    let rest_tip = robot.tcp(&model_q(&robot, &REST)).p;
+    let rest_near = others
+        .iter()
+        .enumerate()
+        .map(|(k, b)| (k, (b.c[0] - rest_tip[0]).hypot(b.c[1] - rest_tip[1])))
+        .filter(|x| x.1 < REST_NEAR)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(-1, |x| x.0 as i32 + 2);
     for (m, b) in sc.objs[1..].iter().zip(&others) {
         add(&mut pl, &format!("O{} {}", b.id, b.name), m).map_err(bad)?;
     }
@@ -490,8 +506,12 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
     // 시작 자세에서 책상 위 자세를 거쳐 잡으러 가는 길
     let full = |w: &[Way]| -> Vec<Way> {
         let mut p = if (0..5).all(|k| (start[k] - REST[k]).abs() < 60.0) { vec![("up", UP), ("hover", HOVER)] } else { vec![("hover", HOVER)] };
-        // 가는 동안 집게는 잡을 때의 벌림 그대로(도중에 조금이라도 닫으면 집게 실행기가 집기로 본다)
+        // 가는 동안 집게는 잡을 때의 벌림 그대로(도중에 조금이라도 닫으면 집게 실행기가 집기로 본다).
+        // 다만 쉬는 자세에서 올라가는 동안은 쉴 때 벌림 그대로: 책상에 붙은 턱을 그 자리에서 벌리면 옆 물체를 친다(벌리기만 하므로 집기로 보이지 않음)
         p.iter_mut().for_each(|x| x.1[5] = w[0].1[5]);
+        if p[0].0 == "up" {
+            p[0].1[5] = start[5].min(w[0].1[5]);
+        }
         p.extend_from_slice(w);
         p
     };
@@ -501,7 +521,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
             let mut f = vec![("start", start)];
             f.extend(full(&p.2));
             f.extend(home_ways());
-            sweep_path(&robot, &f)
+            sweep_path(&robot, &f, rest_near)
         })
         .collect();
     // 길 전체: 놓인 대상의 자리가 회전마다 달라 회전끼리 묶어 쓴다
@@ -632,7 +652,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
 
 pub fn run(v: &[String], robot_xml: PathBuf) -> i32 {
     let t0 = Instant::now();
-    let dir = PathBuf::from("data/real").join(format!("move_{}", (crate::source::now() * 1e3) as u64));
+    let dir = PathBuf::from("data/real").join(format!("move_{}_{}", (crate::source::now() * 1e3) as u64, std::process::id()));
     if let Err(e) = std::fs::create_dir_all(&dir) {
         println!("{}", fail("find", format!("{}: {e}", dir.display()), "run it from the repository folder"));
         return 1;
@@ -729,7 +749,7 @@ mod tests {
         let Ok(robot) = kin::load(&kin::robot_xml()) else { return };
         let names = ["start", "up", "hover", "pre", "down", "close", "hold", "lift", "above", "lower", "open", "back", "hover", "up", "rest"];
         let w: Vec<Way> = names.iter().map(|n| (*n, UP)).collect();
-        let (p, seg) = sweep_path(&robot, &w);
+        let (p, seg) = sweep_path(&robot, &w, -1);
         assert_eq!(seg[3], "pre → down");
         // 잡기 전: 놓인 대상(1)만 뺌, 쥔 동안: 둘 다 빼고 들 때 대상(0)을 집게에 매닮, 놓은 뒤: 옛 자리 대상(0)만 뺌
         assert_eq!((p.skip[3], p.carry[3], p.pad_desk[3]), ([1, -1], -1, PAD_DESK));

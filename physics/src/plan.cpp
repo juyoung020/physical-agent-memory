@@ -1074,14 +1074,16 @@ static void sweep_one(Ctx& c, const std::vector<Object>& objs, const pp_path& P,
   }
   auto skip_of = [&](int k, int j) { return P.skip ? P.skip[2 * k + j] : -1; };
   auto allow_of = [&](int k) { return P.pad_desk ? P.pad_desk[k] : 0.0; };
-  // 시작 자세에서 이미 팔이 닿아 있는 물체 (지도 상자가 쉬는 팔에 겹친 것) 는 첫 구간에서 팔이 빠져나올 때까지 뺀다
+  // 시작 자세에서 이미 팔이 닿아 있거나 START_NEAR 안인 물체 (지도 상자가 쉬는 팔에 겹치거나 붙은 것: 쉬는 집게 옆 상자는
+  // 지도 오차만큼 크다) 는 첫 구간에서 팔이 빠져나올 때까지 뺀다
+  constexpr double START_NEAR = 0.005;
   std::vector<char> off(objs.size(), 0);
   c.kin(P.q);
   c.kin_arm();
   for (size_t guard = 0; guard <= objs.size(); guard++) {
     int who = -3;
     double cl = clearance(c, objs, skip_of(0, 0), &who, nullptr, skip_of(0, 1), allow_of(0), off.data());
-    if (cl > P.margin || who < 0) break;
+    if (cl > std::max(P.margin, START_NEAR) || who < 0) break;
     off[who] = 1;
   }
   bool escaping = std::find(off.begin(), off.end(), 1) != off.end();
