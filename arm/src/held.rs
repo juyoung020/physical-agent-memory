@@ -22,6 +22,9 @@ const REAL_CLOSING: f64 = 0.2;
 const REAL_WINDOW_S: f64 = 1.5;
 /// 멈춤: 장면 사이 각 변화가 이보다 작음
 const REAL_STILL: f64 = 0.01;
+/// 쥐는 동안 팔이 서 있음: 닫는 창(REAL_WINDOW_S) 안 팔 관절 5 개가 지금 값에서 이만큼(rad) 안.
+/// 팔이 움직이며 집게를 닫는 것(쉬는 자세로 돌아가며 집게를 쉬는 틱까지 닫음)은 물체에 막힌 것이 아니다
+const REAL_ARM_STILL: f64 = 0.02;
 /// 쥔 뒤(턱 틈, m): 쥔 틈보다 이만큼 더 좁아지면 놓침(조임 2.5 mm + 1.5 mm), 이만큼 더 넓어지면 놓음
 const REAL_DROP: f64 = 0.004;
 const REAL_OPEN: f64 = 0.008;
@@ -98,8 +101,8 @@ impl Held {
 
 /// 실물 팔 쥠 판정(집게 관절각 → 턱 틈). 쥔 동안 쥔 자리(물체 틀 → 집게 몸체 = 카메라)는 고정
 pub struct RealTracker {
-    /// 최근 집게 각(시각, rad)
-    hist: std::collections::VecDeque<(f64, f64)>,
+    /// 최근 집게 각 · 팔 관절(시각, rad)
+    hist: std::collections::VecDeque<(f64, f64, [f64; 5])>,
     /// 쥔 자리(물체 → 카메라)와 쥔 때 턱 틈(m)
     held: Option<(Grasp, f64)>,
     /// 집게 각(rad) → 두 패드 틈(m) 표(drive::pad_gaps, 팔 메쉬에서 잰 것), 각 오름차순
@@ -126,7 +129,8 @@ impl RealTracker {
     pub fn update(&mut self, t: f64, q: &[f64; 6], cam: &Pose, tcp: &Pose) -> Option<Held> {
         let g = q[5];
         let prev = self.hist.back().map(|x| x.1);
-        self.hist.push_back((t, g));
+        let arm = [q[0], q[1], q[2], q[3], q[4]];
+        self.hist.push_back((t, g, arm));
         while self.hist.front().is_some_and(|x| t - x.0 > REAL_WINDOW_S) {
             self.hist.pop_front();
         }
@@ -137,8 +141,9 @@ impl RealTracker {
             None => {
                 let top = self.hist.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
                 let still = prev.is_some_and(|p| (g - p).abs() < REAL_STILL);
+                let arm_still = self.hist.iter().all(|x| (0..5).all(|k| (x.2[k] - arm[k]).abs() < REAL_ARM_STILL));
                 let empty = self.gap(kin::GRIP_RAD0 + (kin::GRIP_EMPTY_TICK - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0);
-                if still && top - g > REAL_CLOSING && gap > empty + REAL_OVER_EMPTY {
+                if still && arm_still && top - g > REAL_CLOSING && gap > empty + REAL_OVER_EMPTY {
                     // 물체 틀: 원점 = 지금 집게 끝, 축 = 세계 축
                     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
                     let mut gr = in_camera(cam, &i3, tcp.p);
@@ -217,6 +222,12 @@ mod tests {
             got = tr.update(k as f64 * 0.1, &q(*g), &c, &tcp).is_some();
         }
         assert!(got && rim < -0.1745 + 0.10);
+        // 쉬는 자세로 돌아가며(팔이 움직이는 동안) 집게를 쉬는 틱까지 닫음 → 쥐지 않음(쌍둥이 팔: 들었다 놓친 뒤 집으로 가며 다시 쥠으로 봄)
+        let mut tr = RealTracker::new(pads.clone());
+        for (k, g) in [1.0, 0.8, 0.5, 0.3, 0.3, 0.3, 0.3].iter().enumerate() {
+            let q = [0.05 * k.min(4) as f64, -0.04 * k.min(4) as f64, 0.0, 0.0, 0.0, *g];
+            assert!(tr.update(k as f64 * 0.1, &q, &c, &tcp).is_none());
+        }
         // 빈손으로 끝까지 닫음 → 쥐지 않음
         let mut tr = RealTracker::new(pads);
         for (k, g) in [1.0, 0.5, -0.17, -0.17, -0.17].iter().enumerate() {
