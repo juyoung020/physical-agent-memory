@@ -200,56 +200,80 @@ fn scene_text(t: &Target, q0: &[f64; 6]) -> String {
     text
 }
 
-/// 책상 점 보기(지도가 그 자리를 깊이로 보게): 손목 카메라가 그 점을 LOOK_VIEW (높이, 물러섬)에서 내려다보는 자세로 [`crate::around::safe_path`]
-/// (팔 전체가 물체 · 책상에서 떨어진 길) 따라 가서 LOOK_HOLD_S 머문다. 놓은 물체는 집게 턱 바로 아래라 깊이 최소 거리 안이고, 높은 훑기는
-/// 받침 가까운 책상(x 180 mm 둘레)을 못 본다. 병뚜껑 높이 y −10 mm 에서 x 200 mm 부터 볼 자세가 있다(180 · 190 은 없음). 못 풀면 건너뜀(false)
-const LOOK_VIEW: [(f64, f64); 6] = [(0.36, 0.06), (0.40, 0.08), (0.32, 0.05), (0.44, 0.10), (0.26, 0.14), (0.30, 0.16)];
+/// 책상 점 보기(지도가 그 자리를 깊이로 보게): 손목 카메라가 그 점을 내려다보는 자세로 가서 LOOK_HOLD_S 머문다. 놓은 물체는 집게 턱
+/// 바로 아래라 깊이 최소 거리 안이고, 높은 훑기는 받침 가까운 책상(x 180 mm 둘레)을 못 본다.
+/// 보기 자세는 실물 높은 훑기 자세의 무리(어깨 들기 LOOK_LIFT · 팔꿈치 LOOK_ELBOW · 손목 굽힘 LOOK_FLEX 틱 범위, 손목 돌림은 쉬는 자세 그대로,
+/// 어깨 회전은 그 점 쪽) 격자에서, 그 점이 사진 가운데에 가장 가깝고(가장자리 LOOK_EDGE 몫 안) 카메라에서 LOOK_Z 범위인 것.
+/// 가는 길은 옮기기와 같은 검사(act::carry_path: 팔 메쉬가 책상 · 물체에서 떨어짐, 닿으면 올라 지남). 못 찾으면 건너뜀(false).
+/// IK 로 푼 보기 자세(around::safe_path)는 어깨를 뒤로 젖히고 손목을 −90° 돌려(쌍둥이 팔 955 · 1004 틱) 손목 돌림 부하 608 로
+/// 되짚기 첫머리에 충돌 정지했다
+const LOOK_LIFT: (f64, f64) = (1450.0, 1850.0);
+const LOOK_ELBOW: (f64, f64) = (1750.0, 2650.0);
+const LOOK_FLEX: (f64, f64) = (2700.0, 3117.0);
+const LOOK_GRID: usize = 9;
+const LOOK_PAN: f64 = 0.3;
+const LOOK_PAN_N: usize = 7;
 const LOOK_HOLD_S: f64 = 1.5;
-const LOOK_SHIFT: f64 = 0.02;
-const LOOK_SHIFT_N: usize = 7;
 const LOOK_EDGE: f64 = 0.1;
-const LOOK_MIN_Z: f64 = 0.17;
+const LOOK_Z: (f64, f64) = (0.17, 0.45);
 #[allow(clippy::too_many_arguments)]
-fn look_at_spot(arm: &mut dyn Arm, robot: &Robot, dir: &Path, t: &Target, spot: [f64; 2], path: &mut Path_, log: &mut Vec<Value>, what: &str) -> Result<bool, String> {
+fn look_at_spot(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, dir: &Path, t: &Target, spot: [f64; 2], path: &mut Path_, log: &mut Vec<Value>, what: &str) -> Result<bool, String> {
     let here = arm.state()?;
-    let q0 = model_q(robot, &here);
-    let u = Target { c: spot, ..t.clone() };
-    let f = dir.join("look_scene.txt");
-    std::fs::write(&f, scene_text(&u, &q0)).map_err(|e| e.to_string())?;
-    let mut sc = crate::sim::load_scene(&f)?;
-    sc.q0 = q0;
-    // 받침 가까운 점은 그 점을 가운데로 보는 자세가 안 풀린다(x 180 mm): 바라볼 점을 받침 반대쪽으로 LOOK_SHIFT 만큼씩 옮겨,
-    // 그 자세의 사진 안쪽(가장자리 LOOK_EDGE 몫 안)에 놓을 자리가 깊이 최소 거리 LOOK_MIN_Z 넘게 보이는 첫 길
     let intr = robot.intrinsics(640, 480);
-    let r = spot[0].hypot(spot[1]).max(1e-6);
-    let mut found = None;
-    for k in 0..LOOK_SHIFT_N {
-        let d = LOOK_SHIFT * k as f64;
-        let aim = [spot[0] * (r + d) / r, spot[1] * (r + d) / r, kin::DESK_Z];
-        let route = crate::around::safe_path(robot, &sc, &[("front", aim)], &LOOK_VIEW, 1);
-        let Some(last) = route.last() else { continue };
-        let sees = intr.project(&robot.camera(last), [spot[0], spot[1], kin::DESK_Z]).is_some_and(|(u, v, z)| {
-            u > LOOK_EDGE * 640.0 && u < (1.0 - LOOK_EDGE) * 640.0 && v > LOOK_EDGE * 480.0 && v < (1.0 - LOOK_EDGE) * 480.0 && z > LOOK_MIN_Z
-        });
-        if sees {
-            found = Some((route, d));
-            break;
+    let p = [spot[0], spot[1], kin::DESK_Z];
+    // 어깨 회전: 그 점 방위(모델 각) 둘레 ±LOOK_PAN rad(카메라가 집게 옆에 달려 가운데가 비켜 있음)
+    let mut q_pan = model_q(robot, &REST);
+    let az = spot[1].atan2(spot[0]);
+    let g = |r: (f64, f64), k: usize| r.0 + (r.1 - r.0) * k as f64 / (LOOK_GRID - 1) as f64;
+    let mut best: Option<(f64, [f64; 6])> = None;
+    for a in 0..LOOK_PAN_N {
+        q_pan[0] = az + LOOK_PAN * (2.0 * a as f64 / (LOOK_PAN_N - 1) as f64 - 1.0);
+        let pan = ticks(robot, &q_pan)[0];
+        for i in 0..LOOK_GRID {
+            for j in 0..LOOK_GRID {
+                for k in 0..LOOK_GRID {
+                    let tk = [pan, g(LOOK_LIFT, i), g(LOOK_ELBOW, j), g(LOOK_FLEX, k), REST[4], here[5]];
+                    let q = model_q(robot, &tk);
+                    let Some((u, v, z)) = intr.project(&robot.camera(&q), p) else { continue };
+                    let inside = u > LOOK_EDGE * 640.0 && u < (1.0 - LOOK_EDGE) * 640.0 && v > LOOK_EDGE * 480.0 && v < (1.0 - LOOK_EDGE) * 480.0;
+                    if !inside || z < LOOK_Z.0 || z > LOOK_Z.1 || robot.tcp(&q).p[2] < kin::DESK_Z + 0.08 {
+                        continue;
+                    }
+                    let off = (u - 320.0).hypot(v - 240.0);
+                    if best.is_none_or(|b| off < b.0) {
+                        best = Some((off, tk));
+                    }
+                }
+            }
         }
     }
-    let Some((route, shift)) = found else {
+    let Some((off, view)) = best else {
         log.push(json!({"look_spot": what, "spot_mm": [spot[0] * 1000.0, spot[1] * 1000.0], "skipped": "보기 자세 없음"}));
         return Ok(false);
     };
-    let rt: Vec<[f64; 6]> = route.iter().map(|q| { let mut x = ticks(robot, q); x[5] = here[5]; x }).collect();
+    // 가는 길 검사: 다른 물체와 그 점의 물체(놓인 것)를 장애물로
+    let u = Target { c: spot, ..t.clone() };
+    let f = dir.join("look_scene.txt");
+    std::fs::write(&f, scene_text(&u, &model_q(robot, &here))).map_err(|e| e.to_string())?;
+    let objs = crate::act::source(&f, kin::DESK_Z)?.0;
+    let rd = crate::sim::Renderer::new(robot_xml, 4, 4)?;
+    let (w, info) = match crate::act::carry_path(robot, &rd, model_q(robot, &here), model_q(robot, &view), &objs, (0.0, 0.0, 0.0)) {
+        Ok(x) => x,
+        Err(e) => {
+            log.push(json!({"look_spot": what, "spot_mm": [spot[0] * 1000.0, spot[1] * 1000.0], "skipped": format!("가는 길 없음: {e}")}));
+            return Ok(false);
+        }
+    };
+    let wt: Vec<[f64; 6]> = w.iter().enumerate().map(|(i, q)| if i == 0 { here } else if i == w.len() - 1 { view } else { let mut x = ticks(robot, q); x[5] = here[5]; x }).collect();
     let mut s = vec![here];
-    for k in 1..rt.len() {
+    for k in 1..wt.len() {
         let a = *s.last().unwrap();
-        s.extend(carry_line(&a, &rt[k]).into_iter().skip(1));
+        s.extend(carry_line(&a, &wt[k]).into_iter().skip(1));
     }
     let last = *s.last().unwrap();
     s.extend(std::iter::repeat_n(last, (LOOK_HOLD_S * crate::phys::CMD_HZ as f64) as usize));
     path.forward(arm, &s, log, what)?;
-    log.push(json!({"look_spot": what, "spot_mm": [spot[0] * 1000.0, spot[1] * 1000.0], "aim_shift_mm": shift * 1000.0, "route": route.len()}));
+    log.push(json!({"look_spot": what, "spot_mm": [spot[0] * 1000.0, spot[1] * 1000.0], "view_ticks": view.map(|x| x.round()), "center_off_px": off.round(), "path": info}));
     Ok(true)
 }
 
@@ -430,7 +454,7 @@ pub fn pick(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Gr
             carry_plan(robot, robot_xml, &t, *at, &a, &b, log).map_err(|e| format!("옮기기 길 없음, 집지 않음: {e}"))?;
         }
         // 계획이 다 선 뒤, 집기 전에 그 자리를 내려다보고 시작 자세로 돌아온다: 지도에 없던 물체도 들어와 집기 · 옮김이 씬그래프 사건으로 남는다
-        if look_at_spot(arm, robot, dir, &t, t.c, &mut path, log, "look_pick_spot")? {
+        if look_at_spot(arm, robot, robot_xml, dir, &t, t.c, &mut path, log, "look_pick_spot")? {
             let n = path.q.len() - 1;
             path.back(arm, n, false, log, "look_back")?;
         }
@@ -548,8 +572,14 @@ pub fn pick(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Gr
         log.push(json!({"lifted_ticks": pl[5], "held": held_up}));
         if let (Some((at, p2)), true) = (&place, held_up) {
             place_at(arm, robot, robot_xml, &t, *at, p2, dir, &mut path, log)?;
-            // 놓은 자리를 내려다봄(벌린 집게 그대로): 지도가 새 자리의 물체를 깊이로 본다. 되짚기가 이 길을 거꾸로 돌아간다
-            look_at_spot(arm, robot, dir, &t, *at, &mut path, log, "look_place_spot")?;
+            // 놓은 자리를 내려다봄(벌린 집게 그대로): 놓기 계획의 내리기를 거꾸로 준비 자세까지 올라간 뒤(집는 자세에서는 손목이 놓은 물체 여유 안이라
+            // 길 검사가 곧바로 닿음) 보기 자세로. 지도가 새 자리의 물체를 깊이로 본다. 되짚기가 이 길을 거꾸로 돌아간다
+            keep_open(&mut path.q);
+            let up = path.q.len().saturating_sub(p2.chunk(None, p2.idx("pre")?).len());
+            if up > 0 {
+                path.back(arm, up, false, log, "place_up")?;
+            }
+            look_at_spot(arm, robot, robot_xml, dir, &t, *at, &mut path, log, "look_place_spot")?;
             return Ok(json!({"held": true, "grip_ticks": pl[5], "placed_mm": [at[0] * 1000.0, at[1] * 1000.0]}));
         }
         // 든 길을 거꾸로 내려놓고 닫은 길을 거꾸로 벌린다
@@ -863,9 +893,13 @@ mod tests {
         let t = Target { shape: Shape::Cup { d: 0.034, h: 0.013 }, c: [0.258, -0.01], yaw: 0.0, name: "cap".into(), others: vec![] };
         let mut arm = Rec(vec![]);
         let (mut path, mut log) = (Path_ { q: vec![] }, vec![]);
-        assert!(look_at_spot(&mut arm, &robot, &dir, &t, [0.20, -0.01], &mut path, &mut log, "look").unwrap());
-        assert!(!look_at_spot(&mut Rec(vec![]), &robot, &dir, &t, [0.18, -0.01], &mut Path_ { q: vec![] }, &mut vec![], "look").unwrap());
-        let q = model_q(&robot, arm.0.last().unwrap());
+        let ok = look_at_spot(&mut arm, &robot, &xml, &dir, &t, [0.20, -0.01], &mut path, &mut log, "look").unwrap();
+        assert!(ok, "{log:?}");
+        assert!(!look_at_spot(&mut Rec(vec![]), &robot, &xml, &dir, &t, [0.18, -0.01], &mut Path_ { q: vec![] }, &mut vec![], "look").unwrap());
+        let last = *arm.0.last().unwrap();
+        // 실물 훑기 자세 무리 안(손목 돌림은 쉬는 자세 그대로)
+        assert!(last[1] >= LOOK_LIFT.0 && last[1] <= LOOK_LIFT.1 && last[4] == REST[4], "{last:?}");
+        let q = model_q(&robot, &last);
         let cam = robot.camera(&q);
         let intr = robot.intrinsics(640, 480);
         let (u, v, z) = intr.project(&cam, [0.20, -0.01, kin::DESK_Z]).unwrap();
