@@ -170,7 +170,7 @@
   <div id="hud" class="mono"></div>
 
   <details open><summary>Display</summary>
-    <label class="row" title="every processed camera frame (colour + depth, about 320 × 240) drawn as a surface at the camera pose over the map: what moves shows where it is now"><input type="checkbox" id="c_live" checked> Live camera layer</label>
+    <label class="row" title="every processed camera frame (colour + depth, about 320 × 240) compared with the view since the camera came to rest: only what changed (a hand, an object that came, went or moved) replaces the map there"><input type="checkbox" id="c_live" checked> Live changes in the map</label>
     <label class="row" title="High quality: overlapping point splats are blended into one smooth surface instead of the nearest disc winning (one extra pass of the point map)"><input type="checkbox" id="c_blend" checked> Blend point splats (High)</label>
     <label class="row" title="eye-dome lighting: shades edges and depth steps so the point map reads as 3D surfaces"><input type="checkbox" id="c_edl" checked> Depth shading (EDL)</label>
     <div class="num">EDL strength <input type="number" id="n_edl" value="0.4" min="0" max="3" step="0.05"></div>
@@ -280,8 +280,7 @@ if (DESK) { const z = document.getElementById("n_objz"), h = document.getElement
   document.getElementById("g_on").checked = false; document.getElementById("g_rooms").checked = false;
   // 팔 실행의 물체는 잰 점 그대로: 완성 모양은 케이블 뭉치처럼 모양 모델이 모르는 물체를 큰 덩어리로 덮음(Settings 에서 켬)
   document.getElementById("c_shape").checked = false;
-  // 실시간 카메라 층(한 장의 깊이 면)은 손목 카메라가 움직일 때마다 지도 위에서 출렁여 처음엔 꺼 둠(오른쪽 아래 카메라 사진은 그대로)
-  document.getElementById("c_live").checked = false; }
+}
 // Quality: "high" = device pixel ratio up to 2 and a 3 M point budget for the octree point map; "low" = pixel ratio 1 and 0.8 M points.
 // Every GPU starts at high (?quality=low or the button picks low; the choice is remembered). EDL depth shading stays on in both (one light full-screen pass).
 // The GPU is read from a throwaway context first: weak GPUs get a canvas without multisampling (the scene is drawn into the EDL target,
@@ -568,10 +567,18 @@ const pointUniforms = { scale:{ value:600 } };
 const OBJ_BOXES = 64, OBJ_CUT_LIFT = 0.015;
 const monoUni = { on:{ value:1 }, cut:{ value:1 }, zlo:{ value:0 }, zhi:{ value:2.5 }, ceil:{ value:1e9 }, floor:{ value:-1e9 }, nbox:{ value:0 },
                   boxC:{ value:Array.from({ length:OBJ_BOXES }, () => new THREE.Vector4()) }, boxH:{ value:Array.from({ length:OBJ_BOXES }, () => new THREE.Vector4()) } };
-const MONO_GLSL = `uniform float uMono; uniform float uObjCut; uniform float uMapCeil; uniform float uMapFloor; uniform float uZlo; uniform float uZhi; uniform float uNBox; uniform vec4 uBoxC[${OBJ_BOXES}]; uniform vec4 uBoxH[${OBJ_BOXES}];
+// Live map: only where something changed since the camera came to rest (the worker's changed pixels: a hand, an object that came, went or moved)
+// the live surface replaces the map; everywhere else the map stays as it is. uLiveTex: R = depth (m), G = changed.
+const liveUni = { on:{ value:0 }, tex:{ value:null }, K:{ value:new THREE.Vector4(1, 1, 0, 0) }, sz:{ value:new THREE.Vector2(1, 1) }, view:{ value:new THREE.Matrix4() } };
+const liveUniforms = () => ({ uLive:liveUni.on, uLiveTex:liveUni.tex, uLiveK:liveUni.K, uLiveSz:liveUni.sz, uLiveView:liveUni.view });
+const LIVE_GLSL = `uniform float uLive; uniform sampler2D uLiveTex; uniform vec4 uLiveK; uniform vec2 uLiveSz; uniform mat4 uLiveView;
+  bool liveCut(vec3 p){ if (uLive < 0.5) return false; vec3 c = (uLiveView * vec4(p, 1.0)).xyz; if (c.z < 0.05) return false;
+    vec2 q = floor(vec2(uLiveK.x * c.x / c.z + uLiveK.z, uLiveK.y * c.y / c.z + uLiveK.w) + 0.5); if (q.x < 0.0 || q.y < 0.0 || q.x >= uLiveSz.x || q.y >= uLiveSz.y) return false;
+    vec2 t = texture2D(uLiveTex, (q + 0.5) / uLiveSz).rg; return t.g > 0.5 && abs(t.r) > 0.05 && c.z < abs(t.r) + 0.015; }`;
+const MONO_GLSL = LIVE_GLSL + `uniform float uMono; uniform float uObjCut; uniform float uMapCeil; uniform float uMapFloor; uniform float uZlo; uniform float uZhi; uniform float uNBox; uniform vec4 uBoxC[${OBJ_BOXES}]; uniform vec4 uBoxH[${OBJ_BOXES}];
   vec3 monoCol(float z){ float t = clamp((z - uZlo) / max(uZhi - uZlo, 0.3), 0.0, 1.0); return mix(vec3(0.12, 0.20, 0.31), vec3(0.58, 0.74, 0.90), t); }
   bool inObj(vec3 p){ for (int i = 0; i < ${OBJ_BOXES}; i++) { if (float(i) >= uNBox) break; if (all(lessThanEqual(abs(p - uBoxC[i].xyz), uBoxH[i].xyz))) return true; } return false; }`;
-const monoUniforms = () => ({ uMono:monoUni.on, uObjCut:monoUni.cut, uMapCeil:monoUni.ceil, uMapFloor:monoUni.floor, uZlo:monoUni.zlo, uZhi:monoUni.zhi, uNBox:monoUni.nbox, uBoxC:monoUni.boxC, uBoxH:monoUni.boxH });
+const monoUniforms = () => ({ ...liveUniforms(), uMono:monoUni.on, uObjCut:monoUni.cut, uMapCeil:monoUni.ceil, uMapFloor:monoUni.floor, uZlo:monoUni.zlo, uZhi:monoUni.zhi, uNBox:monoUni.nbox, uBoxC:monoUni.boxC, uBoxH:monoUni.boxH });
 function objBoxes() {   // registered objects (merged, with points loaded — no hole while they load) still in place, not structure, at most 2.5 m wide
   const loaded = o => (o.points && (plyCache.get("p" + o.id) || {}).geom);
   const list = view ? view.objects.filter(o => loaded(o) && !offDesk(o) && !o.structural && Math.max(...o.extent) <= 2.5).sort((a, b) => (b.n_obs || 0) - (a.n_obs || 0)).slice(0, OBJ_BOXES) : [];
@@ -587,12 +594,12 @@ function pointMat({ size, color = 0xffffff, vertexColors = false, rim = 0, opaci
   // Coverage is analytic and symmetric around the true radius (the point quad is padded by 1.5 px), so the outline is smooth
   // at any size instead of being cut at the quad edge.
   return new THREE.ShaderMaterial({
-    uniforms:{ uSize:{ value:size }, uColor:{ value:new THREE.Color(color) }, uRim:{ value:rim }, uOpacity:{ value:opacity }, uScale:pointUniforms.scale, ...(mono ? monoUniforms() : {}) },
-    vertexShader:`attribute vec3 color; uniform float uSize; uniform float uScale; varying vec3 vC; varying float vPx; varying float vPad; ${mono ? MONO_GLSL : ""}
+    uniforms:{ uSize:{ value:size }, uColor:{ value:new THREE.Color(color) }, uRim:{ value:rim }, uOpacity:{ value:opacity }, uScale:pointUniforms.scale, ...(mono ? monoUniforms() : liveUniforms()) },
+    vertexShader:`attribute vec3 color; uniform float uSize; uniform float uScale; varying vec3 vC; varying float vPx; varying float vPad; ${mono ? MONO_GLSL : LIVE_GLSL}
       void main(){ vC = color;
         ${mono ? `{ vec3 wp = (modelMatrix * vec4(position, 1.0)).xyz;
-          if (wp.z > uMapCeil || wp.z < uMapFloor || (uObjCut > 0.5 && inObj(wp))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vPx = 1.0; vPad = 1.0; return; }   // height cut (ceiling; plan: PLAN_BAND) · a registered object stands here
-          if (uMono > 0.5) vC = monoCol(wp.z); }` : ""}
+          if (wp.z > uMapCeil || wp.z < uMapFloor || (uObjCut > 0.5 && inObj(wp)) || liveCut(wp)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vPx = 1.0; vPad = 1.0; return; }   // height cut (ceiling; plan: PLAN_BAND) · a registered object stands here
+          if (uMono > 0.5) vC = monoCol(wp.z); }` : `if (liveCut((modelMatrix * vec4(position, 1.0)).xyz)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vPx = 1.0; vPad = 1.0; return; }`}
         vec4 mv = modelViewMatrix * vec4(position,1.0); ${front ? "mv.xyz *= 0.996;" : ""}
         vPx = max(${square ? "2.0" : "3.0"}, uSize * uScale / -mv.z); vPad = vPx + ${square ? "0.0" : "3.0"}; gl_PointSize = vPad; gl_Position = projectionMatrix * mv; }`,
     fragmentShader:`uniform vec3 uColor; uniform float uRim; uniform float uOpacity; varying vec3 vC; varying float vPx; varying float vPad;
@@ -926,7 +933,7 @@ function subSplatMat() {
     uniforms:{ uSize:{ value:0.01 }, uScale:pointUniforms.scale, uMin:octUni.minPx, uMax:octUni.maxPx, uPass:octUni.pass, uDepth:octUni.depth, uRes:octUni.res, uNear:octUni.near, uFar:octUni.far, uBand:octUni.band, ...monoUniforms() },
     vertexShader:`attribute vec3 color; uniform float uSize; uniform float uScale; uniform float uMin; uniform float uMax; varying vec3 vC; varying float vR; varying float vZ; ${MONO_GLSL}
       void main(){ vec3 wp = (modelMatrix * vec4(position, 1.0)).xyz;
-        if (wp.z > uMapCeil || wp.z < uMapFloor || (uObjCut > 0.5 && inObj(wp))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vR = 0.0; vZ = 0.0; return; }   // height cut · a registered object stands here
+        if (wp.z > uMapCeil || wp.z < uMapFloor || (uObjCut > 0.5 && inObj(wp)) || liveCut(wp)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vR = 0.0; vZ = 0.0; return; }   // height cut · a registered object stands here
         vC = uMono > 0.5 ? monoCol(wp.z) : color; vec4 mv = modelViewMatrix * vec4(position, 1.0);
         gl_PointSize = clamp(uSize * uScale / -mv.z, uMin, uMax); vR = 0.5 * gl_PointSize * -mv.z / uScale; vZ = -mv.z; gl_Position = projectionMatrix * mv; }`,
     fragmentShader:SPLAT_FRAG, extensions:{ fragDepth:true } }));
@@ -1267,7 +1274,7 @@ function octMaterial() {
         if (vi < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vR = 0.0; vZ = 0.0; return; }
         float lv = nd.w - 16.0 * floor(nd.w / 16.0), sp = uVox * exp2(uDepthL - lv);
         vec3 wp = nd.xyz + position * sp * uG;
-        if (wp.z > uCeil || wp.z > uMapCeil || wp.z < uMapFloor || (uObjCut > 0.5 && inObj(wp))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vR = 0.0; vZ = 0.0; return; }   // ceiling cut (no re-upload) · a registered object stands here
+        if (wp.z > uCeil || wp.z > uMapCeil || wp.z < uMapFloor || (uObjCut > 0.5 && inObj(wp)) || liveCut(wp)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vR = 0.0; vZ = 0.0; return; }   // ceiling cut (no re-upload) · a registered object stands here
         vC = uMono > 0.5 ? monoCol(wp.z) : color; vec4 mv = modelViewMatrix * vec4(wp, 1.0);
         vec3 p = position; float idx = vi, d = 0.0;
         for (int i = 0; i < 8; i++) {
@@ -3218,6 +3225,37 @@ $("c_mono").onchange = () => invalidate();   // a shader uniform (set every fram
 // camera pose over the static map, so what moves shows where it is now and is gone when it leaves.
 const LCAM_SRC = `
 let gen = 0, ctl = null, want = null, busy = false, net = 0, dropped = 0;
+// What changed since the camera came to rest: per pixel against a background (colour + depth) kept while the camera stands still.
+// The background follows slow drift where nothing changed; auto exposure is taken out with one gain per frame. A pixel is changed when its
+// depth moved by more than 6 mm + 1.5 % or its colour by more than CHG_COL; single pixels are dropped, the rest grown by 2 pixels.
+// Camera moving, or fewer than BG_WAIT frames at rest: no background, nothing is changed (null).
+const BG_WAIT = 6, CHG_COL = 60, bg = { R:null, P:null, n:0, c:null, d:null };
+let cv = null, cx = null;
+function changed(m, v, s) {
+  const w = m.w, h = m.h, n = w * h;
+  const moved = !bg.P || bg.w !== w || m.P.some((x, i) => Math.abs(x - bg.P[i]) > 0.004) || m.R.some((x, i) => Math.abs(x - bg.R[i]) > 0.012);
+  if (moved) { bg.R = m.R; bg.P = m.P; bg.w = w; bg.n = 0; bg.c = null; }
+  if (++bg.n < BG_WAIT) return null;
+  if (!cv || cv.width !== w || cv.height !== h) { cv = new OffscreenCanvas(w, h); cx = cv.getContext("2d", { willReadFrequently:true }); }
+  cx.drawImage(m.bmp, 0, 0, w, h);
+  const c = cx.getImageData(0, 0, w, h).data;
+  if (!bg.c) { bg.c = new Float32Array(3 * n); bg.d = new Float32Array(n); bg.was = new Uint8Array(n); for (let i = 0; i < n; i++) { for (let k = 0; k < 3; k++) bg.c[3 * i + k] = c[4 * i + k]; bg.d[i] = v[i] * s; } return new Uint8Array(n); }
+  let sb = 1, sc = 1;
+  for (let i = 0; i < n; i += 7) if (!bg.was[i] && c[4 * i + 1] < 240 && bg.c[3 * i + 1] < 240) { sb += bg.c[3 * i + 1]; sc += c[4 * i + 1]; }
+  const g = Math.min(1.7, Math.max(0.6, sb / sc)), raw = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const d = v[i] * s, b = bg.d[i], j = 3 * i, q = 4 * i;
+    const e = Math.abs(Math.min(255, c[q] * g) - bg.c[j]) + Math.abs(Math.min(255, c[q + 1] * g) - bg.c[j + 1]) + Math.abs(Math.min(255, c[q + 2] * g) - bg.c[j + 2]);
+    if (e > CHG_COL || (d > 0 && b > 0 && Math.abs(d - b) > 0.006 + 0.015 * b)) raw[i] = 1;
+    else { for (let k = 0; k < 3; k++) bg.c[j + k] += 0.03 * (c[q + k] * g - bg.c[j + k]); if (d > 0) bg.d[i] = b > 0 ? b + 0.05 * (d - b) : d; }
+  }
+  const out = new Uint8Array(n);
+  for (let y = 2; y < h - 2; y++) for (let x = 2; x < w - 2; x++) { const i = y * w + x; if (!raw[i]) continue;
+    if (raw[i - 1] + raw[i + 1] + raw[i - w] + raw[i + w] + raw[i - w - 1] + raw[i - w + 1] + raw[i + w - 1] + raw[i + w + 1] < 6) continue;
+    for (let a = -2; a <= 2; a++) for (let b = -2; b <= 2; b++) out[i + a * w + b] = 1; }
+  bg.was = out;
+  return out;
+}
 function cat(a, b) { const o = new Uint8Array(a.length + b.length); o.set(a); o.set(b, a.length); return o; }
 async function decode(fr) {
   const dv = new DataView(fr.buffer, fr.byteOffset, fr.byteLength), f = i => dv.getFloat32(i, true);
@@ -3241,7 +3279,7 @@ async function decode(fr) {
         bad = (a && Math.abs(a - c) > th) || (b && Math.abs(b - c) > th) || (e && Math.abs(e - c) > th) || (g && Math.abs(g - c) > th); }
       dep[i] = bad ? -Math.max(d, 1e-3) : d;
     }
-    m.dep = dep; tr.push(dep.buffer);
+    m.dep = dep; m.chg = changed(m, v, s); tr.push(dep.buffer);
   }
   postMessage(m, tr);
 }
@@ -3295,15 +3333,31 @@ function lcamMesh(w, h) {
   g.setIndex(new THREE.BufferAttribute(idx, 1));
   if (!lcam.tex) { lcam.tex = new THREE.Texture(); lcam.tex.flipY = false; lcam.tex.generateMipmaps = false; lcam.tex.minFilter = THREE.LinearFilter; }
   const mat = new THREE.ShaderMaterial({
-    uniforms:{ map:{ value:lcam.tex }, K:{ value:new THREE.Vector4(1, 1, 0, 0) }, sz:{ value:new THREE.Vector2(w, h) } },
+    uniforms:{ map:{ value:lcam.tex }, K:{ value:new THREE.Vector4(1, 1, 0, 0) }, sz:{ value:new THREE.Vector2(w, h) }, uLiveTex:liveUni.tex },
     vertexShader:`attribute float dep; uniform vec4 K; uniform vec2 sz; varying vec2 vUv; varying float vCut;
       void main(){ float d = abs(dep); vCut = dep > 0.0 ? 0.0 : 1.0; vUv = (position.xy + 0.5) / sz;
         gl_Position = projectionMatrix * modelViewMatrix * vec4((position.x - K.z) / K.x * d, (position.y - K.w) / K.y * d, d, 1.0); }`,
-    fragmentShader:`uniform sampler2D map; varying vec2 vUv; varying float vCut;
-      void main(){ if (vCut > 0.0001) discard; gl_FragColor = vec4(texture2D(map, vUv).rgb, 1.0); }`,
+    fragmentShader:`uniform sampler2D map; uniform sampler2D uLiveTex; varying vec2 vUv; varying float vCut;
+      void main(){ if (vCut > 0.0001 || texture2D(uLiveTex, vUv).g < 0.5) discard; gl_FragColor = vec4(texture2D(map, vUv).rgb, 1.0); }`,
     side:THREE.DoubleSide, polygonOffset:true, polygonOffsetFactor:-1, polygonOffsetUnits:-1 });
   const m = new THREE.Mesh(g, mat); m.frustumCulled = false; m.matrixAutoUpdate = false; m.visible = false;
   scene.add(m); lcam.mesh = m; lcam.w = w; lcam.h = h;
+}
+// the live frame's depth, pose and intrinsics for the map shaders (LIVE_GLSL)
+const _liveM = new THREE.Matrix4();
+function liveMap(m) {
+  if (!m.chg) { liveUni.on.value = 0; return; }   // camera moving: the map alone
+  const t = liveUni.tex.value;
+  if (!t || t.image.width !== m.w || t.image.height !== m.h) {
+    if (t) t.dispose();
+    const n = new THREE.DataTexture(new Float32Array(4 * m.w * m.h), m.w, m.h, THREE.RGBAFormat, THREE.FloatType); n.minFilter = n.magFilter = THREE.NearestFilter; n.generateMipmaps = false; liveUni.tex.value = n;
+  }
+  const px = liveUni.tex.value.image.data;
+  for (let i = 0, n = m.dep.length; i < n; i++) { px[4 * i] = m.dep[i]; px[4 * i + 1] = m.chg[i]; }
+  liveUni.tex.value.needsUpdate = true;
+  liveUni.K.value.set(...m.K); liveUni.sz.value.set(m.w, m.h);
+  _liveM.copy(lcam.mesh.matrix).invert(); liveUni.view.value.copy(_liveM);
+  liveUni.on.value = lcam.mesh.visible ? 1 : 0;
 }
 // newest decoded frame → GPU, once per drawn frame (frames that came in between are closed unseen)
 function lcamApply() {
@@ -3318,7 +3372,8 @@ function lcamApply() {
   me.material.uniforms.K.value.set(...m.K);
   const R = m.R, P = m.P;
   me.matrix.set(R[0], R[1], R[2], P[0], R[3], R[4], R[5], P[1], R[6], R[7], R[8], P[2], 0, 0, 0, 1); me.matrixWorldNeedsUpdate = true;
-  me.visible = opt("c_live");
+  me.visible = opt("c_live") && !!m.chg;
+  liveMap(m);
   lcam.wallDrawn = m.wall; lcam.camDrawn = m.t > 1e9 ? m.t * 1000 : 0;
   return true;
 }
@@ -3340,10 +3395,10 @@ function lcamStart() {
   invalidate();
 }
 // a stream that has gone quiet (pipeline ended or stopped): the last frame is hidden after 5 s
-setInterval(() => { if (lcam.mesh && lcam.mesh.visible && Date.now() - lcam.last > 5000) { lcam.mesh.visible = false; invalidate(); } }, 1000);
-$("c_live").addEventListener("change", () => { if (lcam.mesh) lcam.mesh.visible = opt("c_live"); invalidate(); });
+setInterval(() => { if (lcam.mesh && lcam.mesh.visible && Date.now() - lcam.last > 5000) { lcam.mesh.visible = false; liveUni.on.value = 0; invalidate(); } }, 1000);
+$("c_live").addEventListener("change", () => { if (lcam.mesh && !opt("c_live")) { lcam.mesh.visible = false; liveUni.on.value = 0; } invalidate(); });   // on: the next frame shows it
 lcamStart();
-const SHOW = [["Live camera", "c_live"], ["Robot", "c_robot"], ["3D map", "c_scene"], ["Objects", "c_cls"], ["Walls", "c_walls"], ["2D map", "c_map"], ["Rooms", "g_rooms"], ["Labels", "c_labels"], ["Scene graph", "g_on"], ["Hide ceilings", "c_ceil", true]];
+const SHOW = [["Live changes", "c_live"], ["Robot", "c_robot"], ["3D map", "c_scene"], ["Objects", "c_cls"], ["Walls", "c_walls"], ["2D map", "c_map"], ["Rooms", "g_rooms"], ["Labels", "c_labels"], ["Scene graph", "g_on"], ["Hide ceilings", "c_ceil", true]];
 function syncShow() { for (const l of $("show").querySelectorAll("label")) l.lastChild.classList.toggle("on", $(l.dataset.id).checked !== (l.dataset.inv === "1")); }
 $("show").innerHTML = '<div class="hd">Show</div>' + SHOW.map(([t, id, inv]) => `<label data-id="${id}" data-inv="${inv ? 1 : 0}">${t}<span class="sw"></span></label>`).join("");
 for (const l of $("show").querySelectorAll("label")) l.onclick = e => { e.preventDefault(); const c = $(l.dataset.id); c.checked = !c.checked; c.dispatchEvent(new Event("change")); syncShow(); invalidate(); };
