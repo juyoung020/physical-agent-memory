@@ -388,6 +388,15 @@ pub const VOL_COS: f32 = 0.6;
 pub const NEST_OVL: f32 = 0.8;
 /// 중심이 먼 물체에 칸 겹침만으로 붙일 때 관측 칸 가운데 그 물체 굳은 칸이어야 하는 몫
 const FIND_SOLID: f64 = 0.5;
+/// 책상 판: 마스크가 평균으로 책상 생김새와 DESK_COS 이상 닮고(진짜 물체 ≤ 0.69, 책상 · 그림자 판 0.77–0.96, desk · clutter · mix1 model ·
+/// desk_calib gt) 높이가 DESK_H 이하인 물체. 나무 상자처럼 책상을 닮은 진짜 물체는 높이로 남는다
+pub const DESK_COS: f32 = 0.75;
+pub const DESK_H: f64 = 0.015;
+/// 책상 판으로 지우기 전에 볼 마스크 수
+const DESK_N: u32 = 3;
+fn desk_patch(o: &Obj) -> bool {
+    o.desk_n >= DESK_N && o.desk_sum >= DESK_COS * o.desk_n as f32 && o.extent[2] <= DESK_H
+}
 /// 한 장면의 두 마스크가 겹쳤다고 치는 몫(작은 쪽 화소 가운데 큰 쪽과 겹친 몫)
 pub const MASK_NEST: f32 = 0.5;
 /// 반쯤 겹친 부분: 작은 쪽 굳은 칸 가운데 큰 쪽 칸과 같은 몫 · 생김새 코사인(함께 보였어도 합침)
@@ -472,6 +481,9 @@ pub struct Obj {
     segs: Vec<u32>,
     /// (장면, 다른 물체 id), 오름차순: 그 장면에서 이 물체 마스크와 다른 물체 마스크가 겹쳤다(분할이 낸 물체 전체와 그 부분). 그 장면은 따로 보인 장면으로 세지 않는다
     nested: Vec<(u32, u32)>,
+    /// 마스크 생김새와 책상 생김새(Memory::desk) 코사인의 합 · 수
+    desk_sum: f32,
+    desk_n: u32,
     /// 병합 검사가 필요함: 점 · 상태 · 사진 벡터 · 위치 · 이름이 바뀐 물체. 병합 단계는 이 물체와 그 이웃만 본다
     mdirty: bool,
     /// 굳은 칸(여러 관측이 지지한 굵은 칸): 처음 쓸 때 만들고 점이 바뀌면 비운다
@@ -852,7 +864,7 @@ impl Memory {
                 self.objs.push(Obj {
                     id, name: name.into(), votes: FastMap::default(), score: 0.0, n_obs: 0, first_pos: c, pos: c,
                     extent: ext, last_seen: stamp, first_t: stamp, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_by: "", carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
-                    crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![], nested: vec![],
+                    crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![], nested: vec![], desk_sum: 0.0, desk_n: 0,
                     mdirty: true, solid: Default::default(), emb: None, gallery: vec![], gcell: g,
                     views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), mesh_put: None, restored: None,
                 });
@@ -1068,7 +1080,7 @@ impl Memory {
         let state = if state == "seen" { "seen" } else { "gone" };
         self.objs.push(Obj {
             id, name: name.into(), votes, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
-            crop: None, crop_area: 0, crop_name: name.into(), crop_ver: 0, dirty: true, stamp: 1, n_pts: pts.len(), crop_saved: 0, cells_saved: pts.len(), saved_t: 0.0, last_seg: 0, segs: RESTORED_SEGS.to_vec(), nested: vec![],
+            crop: None, crop_area: 0, crop_name: name.into(), crop_ver: 0, dirty: true, stamp: 1, n_pts: pts.len(), crop_saved: 0, cells_saved: pts.len(), saved_t: 0.0, last_seg: 0, segs: RESTORED_SEGS.to_vec(), nested: vec![], desk_sum: 0.0, desk_n: 0,
             mdirty: false, solid: Default::default(), emb, gallery: vec![], gcell: g,
             views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), mesh_put: None, restored: Some(std::sync::Arc::new(saved)),
         });
@@ -1099,11 +1111,14 @@ impl Memory {
         // 시각이 거꾸로 감(스트림을 이어 붓는 pam-arm view: 훑기 뒤 집기 스트림이 0 초부터)도 지난 것으로
         let old = |o: &Obj| now - o.last_seen > 3.0 || now < o.last_seen - 1.0;
         // 헛것([`ghost`]: 카메라가 대개 꿰뚫어 본 조각 · 잠깐 보이고 깎여 사라진 물체)은 언제든 지움
-        let del: Vec<bool> = self.objs.iter().map(|o| o.carry.is_none() && ((weak(o) && old(o) && ns.saturating_sub(o.last_seg) >= 8) || ghost(o))).collect();
+        let del: Vec<bool> = self.objs.iter().map(|o| o.carry.is_none() && ((weak(o) && old(o) && ns.saturating_sub(o.last_seg) >= 8) || ghost(o) || desk_patch(o))).collect();
         if !del.contains(&true) {
             return 0;
         }
         for (o, _) in self.objs.iter().zip(&del).filter(|(_, d)| **d) {
+            if desk_patch(o) {
+                common::info!("desk: {}#{} 관측 {} 책상 생김새 {:.2} 높이 {:.0} mm 자리 {:?}", o.name, o.id, o.n_obs, o.desk_sum / o.desk_n as f32, o.extent[2] * 1000.0, o.pos.map(|x| (x * 1000.0).round()));
+            }
             if ghost(o) {
                 common::info!("ghost: {}#{} {} 관측 {} 장면 {} 빈 {} 닿음 {} 자리 {:?}", o.name, o.id, o.state, o.n_obs, o.segs.len(), o.vis_free, o.vis_hit, o.pos.map(|x| (x * 1000.0).round()));
             }
@@ -1296,6 +1311,13 @@ impl Memory {
         let pts: Vec<_> = all().filter(|(p, _)| g0.support.get(&key(&[p[0] as f64, p[1] as f64, p[2] as f64], sup)).copied().unwrap_or(0) >= thr).collect();
         let pts = if pts.len() < 20 { all().collect() } else { pts };
         Some((g0.shape.as_ref().filter(|s| s.filled).map(|s| s.pts.clone()), pts, r, t))
+    }
+    /// 물체 id 의 이번 마스크가 책상 생김새와 닮은 정도(코사인)를 더함
+    pub fn add_desk(&mut self, id: u32, cos: f32) {
+        if let Some(&i) = self.at.get(&id) {
+            let o = &mut self.objs[i as usize];
+            (o.desk_sum, o.desk_n) = (o.desk_sum + cos, o.desk_n + 1);
+        }
     }
     /// 지금 장면(n_seg)에서 물체 a · b 의 마스크가 겹쳤다(분할이 낸 물체 전체와 그 부분): 이 장면은 둘이 따로 보인 장면이 아님
     pub fn mark_nested(&mut self, a: u32, b: u32) {
@@ -1522,6 +1544,7 @@ impl Memory {
         a.segs.sort_unstable();
         a.segs.dedup();
         a.nested.extend(std::mem::take(&mut b.nested));
+        (a.desk_sum, a.desk_n) = (a.desk_sum + b.desk_sum, a.desk_n + b.desk_n);
         a.nested.sort_unstable();
         a.nested.dedup();
         a.score = a.score.max(b.score);
@@ -2959,6 +2982,21 @@ mod tests {
         let (oa, ob) = (&m.objs[m.at[&a] as usize], &m.objs[m.at[&b] as usize]);
         assert_eq!(together_n(oa, ob), 0);
         assert_eq!(m.merge_pass_with(&|_| Some(at_cos(1.0))), 1);
+    }
+
+    #[test]
+    fn flat_desk_like_patch_is_dropped_but_a_desk_like_box_stays() {
+        // 책상과 닮은(코사인 0.9) 마스크로 세 번 본 물체: 평평하면(높이 1 cm) 책상 판으로 지우고, 높으면(20 cm) 남김. 덜 닮으면(0.6) 평평해도 남김
+        for (h, c, gone) in [(0.01, 0.9, true), (0.2, 0.9, false), (0.01, 0.6, false)] {
+            let mut m = Memory::new(0.012, 0.04);
+            let a = block(&mut m, "object", 0, 2);
+            for _ in 0..3 {
+                m.add_desk(a, c);
+            }
+            m.objs[0].extent[2] = h;
+            m.prune(0.0);
+            assert_eq!(m.objs.is_empty(), gone, "h {h} cos {c}");
+        }
     }
 
     #[test]

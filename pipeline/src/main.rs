@@ -3356,10 +3356,10 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
             common::info!("watch: 검출 {di} 점 {} 중심 {:?} 크기 {:?} mm · 트랙 {:?} 힌트 {:?} → 물체 #{id}", pts.len(), c.map(|x| x.round()), [0, 1, 2].map(|k| ((hi[k] - lo[k]) * 1000.0).round()),
                 l.map(|l| l.track), l.and_then(|l| l.hint));
         }
-        if std::env::var_os("PAM_PAIRDBG").is_some()
-            && let (Some(dk), Some(p)) = (&mem.desk, looks.get(di).and_then(|l| l.proto.as_deref()))
-        {
-            common::info!("deskdbg #{id} {:.3} px {cnt}", ident::dot(dk, p));
+        // 책상을 닮은 정도: 평평하고 책상을 닮은 물체는 책상 판(maps::desk_patch)으로 지운다
+        if let (Some(dk), Some(p)) = (&mem.desk, looks.get(di).and_then(|l| l.proto.as_deref())) {
+            let c = ident::dot(dk, p);
+            mem.add_desk(id, c);
         }
         if on_main {
             common::prof::time(common::prof::T::ObjUpdate, c_up);
