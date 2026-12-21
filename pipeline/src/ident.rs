@@ -188,19 +188,35 @@ fn sig_vectors(vit: &Vit, w: usize, h: usize, dets: &[Det]) -> Vec<Option<Arc<[f
     use rayon::prelude::*;
     let Some(m) = crate::embed::region::get() else { return vec![] };
     let Some(f) = vit.heads().into_iter().find(|h| h.name == "siglip2-g" && h.fdim == crate::embed::region::D).and_then(|h| h.feat) else { return vec![] };
-    let logits = m.logits(f);
-    // 확인(PAM_SIGDBG): 모든 패치 풀링 = 사진 전체 벡터가 RADIO 의 siglip2-g 요약 출력(공식 영샷 벡터)과 얼마나 같은 방향인지
-    if std::env::var_os("PAM_SIGDBG").is_some()
-        && let Some(s) = vit.heads().into_iter().find(|h| h.name == "siglip2-g").and_then(|h| h.summary)
-        && let Some(p) = m.pool(f, &logits, &(0..vit.pw * vit.ph).map(|i| (i, 1.0)).collect::<Vec<_>>())
-    {
-        common::info!("sigdbg: 전체 풀링 · 요약 코사인 {:.4}", dot(&p, &unit(s.to_vec())));
-    }
     let n = dets.iter().map(|d| d.id as usize + 1).max().unwrap_or(0);
     let (pw, ph) = (vit.pw, vit.ph);
     let covers: Vec<Vec<(usize, f32)>> = dets.par_iter().map(|d| patch_cover(d, w, h, pw, ph)).collect();
+    // GPU 판이 있으면 RADIO 출력을 장치에서 바로, 없으면 CPU(같은 값)
+    let dev = vit.head_dev("siglip2-g").and_then(|(x, _)| crate::embed::region::pool_dev(x, pw * ph, &covers));
+    let dbg = std::env::var_os("PAM_SIGDBG").is_some();
+    let pooled = match dev {
+        Some(g) if !dbg => g,
+        dev => {
+            let logits = m.logits(f);
+            let cpu = m.pool_many(f, &logits, &covers);
+            // 확인(PAM_SIGDBG): 모든 패치 풀링 · RADIO 의 siglip2-g 요약(공식 영샷 벡터) 코사인, GPU 판 · CPU 판 가장 낮은 코사인
+            if dbg {
+                if let (Some(s), Some(p)) = (
+                    vit.heads().into_iter().find(|h| h.name == "siglip2-g").and_then(|h| h.summary),
+                    m.pool(f, &logits, &(0..pw * ph).map(|i| (i, 1.0)).collect::<Vec<_>>()),
+                ) {
+                    common::info!("sigdbg: 전체 풀링 · 요약 코사인 {:.4}", dot(&p, &unit(s.to_vec())));
+                }
+                if let Some(g) = &dev {
+                    let lo = g.iter().zip(&cpu).filter_map(|(a, b)| Some(dot(a.as_ref()?, b.as_ref()?))).fold(1f32, f32::min);
+                    common::info!("sigdbg: GPU · CPU 풀링 가장 낮은 코사인 {lo:.6} (마스크 {})", covers.len());
+                }
+            }
+            dev.unwrap_or(cpu)
+        }
+    };
     let mut out = vec![None; n];
-    for (d, v) in dets.iter().zip(m.pool_many(f, &logits, &covers)) {
+    for (d, v) in dets.iter().zip(pooled) {
         out[d.id as usize] = v.map(Into::into);
     }
     out

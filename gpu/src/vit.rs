@@ -26,6 +26,7 @@ unsafe extern "C" {
     fn pam_radio_adaptor_fdim(m: *mut Raw, i: i32) -> i32;
     fn pam_radio_adaptor_sdim(m: *mut Raw, i: i32) -> i32;
     fn pam_radio_adaptor_feat(m: *mut Raw, i: i32) -> *mut f32;
+    fn pam_radio_adaptor_feat_dev(m: *mut Raw, i: i32) -> *mut f32;
     fn pam_radio_adaptor_summary(m: *mut Raw, i: i32) -> *mut f32;
     fn pam_radio_keep(m: *mut Raw, slot: i32) -> i32;
     fn pam_radio_prop(m: *mut Raw, nref: i32, r: i32) -> i32;
@@ -225,6 +226,16 @@ impl Vit {
                 }
             })
             .collect()
+    }
+
+    /// 마지막 run 의 선생 name 패치 머리 출력의 장치 주소([ph · pw][fdim], 다음 run 까지 유효): 장치에서 바로 읽는 연산(gpu::sigpool)에 넘김
+    pub fn head_dev(&self, name: &str) -> Option<(*const f32, usize)> {
+        let n = unsafe { pam_radio_adaptors(self.raw) };
+        (0..n).find_map(|i| unsafe {
+            let nm = CStr::from_ptr(pam_radio_adaptor_name(self.raw, i)).to_string_lossy();
+            let p = pam_radio_adaptor_feat_dev(self.raw, i);
+            (nm == name && !p.is_null()).then(|| (p as *const f32, pam_radio_adaptor_fdim(self.raw, i) as usize))
+        })
     }
 
     /// 마지막 run 의 특징을 기준 칸 slot 에

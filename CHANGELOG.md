@@ -182,11 +182,11 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm camera` asks each librealsense it finds for its version and loads the first 2.59+ one, also on Linux (`~/opt` source builds, `/usr/local/lib`, `/usr/lib`, ROS); with only an older one it names it and says what to do ([docs/setup.md](docs/setup.md#software)).
 - The build finds the CUDA Toolkit (`CUDA_PATH`, `nvcc` on `PATH`, the default install folders) and builds the kernels for the GPUs `nvidia-smi` reports; a missing MuJoCo 4.0.1 is downloaded into `models/mujoco-4.0.1` ([docs/setup.md](docs/setup.md#1-what-the-pc-needs)).
 - On an arm stream the desk height is measured from depth (the lowest dense flat surface near `--floor-z`) and logged; objects are cut from the measured desk instead of the fixed `--floor-z` ([docs/objects.md](docs/objects.md#desk-height)).
+- Names with `--embed radio` pool the masks on the GPU: 2 ms a keyframe instead of 66–94 ms on the CPU.
 - **호환 변경:** the arm model is in the repository (`kin/so101/so101_task_robot.xml`, its meshes fetched by `pam-arm models fetch`) and is the default `--robot` in place of `~/skillarm/models/so101/so101_task_robot.xml`.
 - `pam-arm camera` finds `realsense2.dll` in the RealSense SDK 2.0 install folder without `PAM_REALSENSE`.
 - A missing model file, arm mesh, sim object, MuJoCo or CUDA Toolkit stops with one line naming the file and the command that fetches it.
 - With `--embed radio` names are not locked: early small pieces locked wrong names (sim gate `desk` names 7/10 → 10/10).
-- Names with `--embed radio` pool all masks of a keyframe in one pass over the pooling head (its weights are read once a keyframe, not once a mask).
 - The name size prior uses the longest side and the flat ratio only; measured thickness no longer pushes papers and cables to other names.
 - **호환 변경:** `view.json` object relations are `on` · `in` · `next_to` · `held_by` (`next_to` replaces `near`); `graph` also carries `places` and `events`.
 - **호환 변경:** with the RADIO → SAM 3 segmenter, object names and `objects/O<id>_emb.bin` are in the SigLIP2-giant space (1536 floats instead of 768); the name table is `models/siglip2-g/indoor.voc`.

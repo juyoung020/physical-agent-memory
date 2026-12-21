@@ -579,6 +579,8 @@ const char* pam_radio_adaptor_name(PamRadio* m, int i) { return m->ada[i].name.c
 int pam_radio_adaptor_fdim(PamRadio* m, int i) { return m->ada[i].feat.O; }
 int pam_radio_adaptor_sdim(PamRadio* m, int i) { return m->ada[i].head.O; }
 float* pam_radio_adaptor_feat(PamRadio* m, int i) { return m->ada[i].h_fo; }
+// 같은 패치 출력의 장치 주소(마지막 run 뒤 다음 run 까지 유효, 장치 연산이 그대로 읽음)
+float* pam_radio_adaptor_feat_dev(PamRadio* m, int i) { return m->ada[i].fo; }
 float* pam_radio_adaptor_summary(PamRadio* m, int i) { return m->ada[i].h_so; }
 
 int pam_radio_keep(PamRadio* m, int slot) {
