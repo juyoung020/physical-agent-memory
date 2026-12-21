@@ -281,7 +281,7 @@ if (DESK) { const z = document.getElementById("n_objz"), h = document.getElement
   // 팔 실행의 물체는 잰 점 그대로: 완성 모양은 케이블 뭉치처럼 모양 모델이 모르는 물체를 큰 덩어리로 덮음(Settings 에서 켬)
   document.getElementById("c_shape").checked = false;
 }
-// Quality: "high" = device pixel ratio up to 2 and a 3 M point budget for the octree point map; "low" = pixel ratio 1 and 0.8 M points.
+// Quality: "high" = pixel ratio 2 (weak GPU: the screen's own, up to 2) and a 3 M point budget for the octree point map; "low" = pixel ratio 1 and 0.8 M points.
 // Every GPU starts at high (?quality=low or the button picks low; the choice is remembered). EDL depth shading stays on in both (one light full-screen pass).
 // The GPU is read from a throwaway context first: weak GPUs get a canvas without multisampling (the scene is drawn into the EDL target,
 // which has none, so canvas MSAA only cost a resolve per frame there, and with EDL off it doubled the point fill cost).
@@ -294,13 +294,15 @@ if (QS.has("flat") ? QS.get("flat") === "1" : WEAK_GPU) document.body.classList.
 renderer.setClearColor(0x000000, 0);
 host.appendChild(renderer.domElement);
 let quality = QS.get("quality") || "high";   // normal quality by default on every screen; ?quality=low only when asked (a saved choice never forces Low)
+// high: two drawn pixels per screen pixel each way, on ordinary monitors (ratio 1) too, so that a PC shows the map as finely as a phone
+function pixelRatio() { return quality !== "high" ? 1 : WEAK_GPU ? Math.min(devicePixelRatio, 2) : 2; }
 function applyQuality() {
-  renderer.setPixelRatio(quality === "high" ? Math.min(devicePixelRatio, 2) : 1);
+  renderer.setPixelRatio(pixelRatio());
   const b = $("b_q"); if (b) { b.textContent = quality === "high" ? "High" : "Low"; b.title = "Rendering quality (GPU: " + (GPU_NAME || "unknown") + ")"; }
   try { octQuality(octMat); subMat(); } catch (e) {}   // point map not set up yet
   if (typeof resize === "function") { resize(); invalidate(); }
 }
-renderer.setPixelRatio(quality === "high" ? Math.min(devicePixelRatio, 2) : 1);
+renderer.setPixelRatio(pixelRatio());
 const scene = new THREE.Scene();
 const isDark = true;   // the viewer is dark-themed (gradient page background)
 THREE.Object3D.DefaultUp.set(0, 0, 1);
@@ -2519,7 +2521,10 @@ function startFileEvents() {
   let up = false;
   // ?poll=1: no event stream (headless screenshot tools wait for open connections and would never finish)
   const es = QS.get("poll") === "1" ? { addEventListener() {} } : new EventSource("/stream");
-  es.onopen = () => { up = true; };
+  // the server came back with another page (a new build): load it, so that no open tab keeps an old viewer
+  let pageTag = null;
+  const checkPage = async () => { try { const t = (await fetch("/", { cache:"no-store" })).headers.get("ETag"); if (pageTag && t && t !== pageTag) location.reload(); pageTag = pageTag || t; } catch (e) {} };
+  es.onopen = () => { up = true; checkPage(); };
   es.onerror = () => { up = false; };   // EventSource reconnects by itself; the slow poll covers the gap
   es.addEventListener("vv", e => { up = true; if (JSON.parse(e.data) !== viewVer) fetchView(); });
   es.addEventListener("fpose", e => { up = true; try { onFilePose(JSON.parse(e.data)); } catch (err) {} });

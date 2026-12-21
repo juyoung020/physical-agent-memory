@@ -34,7 +34,7 @@ One JSON line per request line:
 
 | Request | Answer |
 |---|---|
-| any line (`{"cmd":"state"}`) | `{"pos":[6 ticks]}`, the last reading |
+| any line (`{"cmd":"state"}`) | `{"pos":[6 ticks], "load":[6 loads, 0–1000]}`, the last reading. The gripper load tells a thin rim in the jaws (184–500) from an empty close (72); the live map takes it as the grasp |
 | `{"cmd":"state","t":<unix s>}` | `{"pos":[6 ticks]}` interpolated at time t from the last 4 s of readings (the pose when a photo was taken) |
 
 ## 7757 motion

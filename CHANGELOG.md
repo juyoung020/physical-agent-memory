@@ -187,6 +187,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- The viewer draws two pixels per screen pixel at high quality on ordinary monitors too, and an open page reloads itself when the viewer was rebuilt.
 - `pick-real` and `plan pick` plan in about 1–2 s next to a crowded memory (were 10–30 s): the physics includes only the objects near the candidate paths, with the same plans and verdicts ([docs/real-arm.md](docs/real-arm.md#real-pick)).
 - The setup guide covers Linux (Ubuntu 22.04) next to Windows, with no environment variables to set ([docs/setup.md](docs/setup.md)).
 - `pam-arm camera` asks each librealsense it finds for its version and loads the first 2.59+ one, also on Linux (`~/opt` source builds, `/usr/local/lib`, `/usr/lib`, ROS); with only an older one it names it and says what to do ([docs/setup.md](docs/setup.md#software)).
@@ -350,6 +351,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- A thin rim in the gripper (a tape roll) counts as a grasp in the live map, by the gripper load: the object leaves its old place at once and keeps its id at the new one.
+- An object gripped before its detection has arrived is found at the place where the jaws closed and moved along, and a gripped object is shown at once however few times it was seen.
 - Frames with depth from a model are marked (`MODEL_DEPTH`), so the map no longer applies its sensor-only rules for low objects to them.
 - With sensor depth, an object about 1 cm high that was moved while the map was off or the camera looked elsewhere stayed at its old place for good. It now goes once 5 views, from places at least 3 cm apart, show the desk there without a detection.
 - An object moved while the map was off keeps its id after the restart: appearance records and bare desk cells are saved in the memory folder and read back.

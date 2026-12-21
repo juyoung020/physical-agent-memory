@@ -159,6 +159,10 @@ impl StateReader {
     }
     /// 서보 틱 6 개
     pub fn state(&mut self) -> std::io::Result<Vec<f64>> {
+        Ok(self.state_load()?.0)
+    }
+    /// 서보 틱 6 개와 집게 부하(0–1000, 서버가 안 주면 None)
+    pub fn state_load(&mut self) -> std::io::Result<(Vec<f64>, Option<f64>)> {
         const REQ: &[u8] = b"{\"cmd\":\"state\"}\n";
         self.w.write_all(REQ)?;
         loop {
@@ -171,7 +175,7 @@ impl StateReader {
                 continue; // 사건 알림은 건너뜀
             }
             let pos = v["pos"].as_array().ok_or_else(|| std::io::Error::other("no pos"))?;
-            return Ok(pos.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect());
+            return Ok((pos.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect(), v["load"][5].as_f64()));
         }
     }
 }
@@ -213,6 +217,8 @@ pub struct Live {
     #[allow(clippy::type_complexity)]
     pub frame: Mutex<Option<(f64, Arc<Vec<u8>>, u64, Option<Vec<f64>>, Option<Arc<Vec<u16>>>)>>,
     pub frame_fps: Mutex<f64>,
+    /// 가장 새 집게 부하(0–1000): 쥠 판정(held.rs)
+    pub grip_load: Mutex<Option<f64>>,
     pub state_ok: std::sync::atomic::AtomicBool,
 }
 impl Live {
@@ -245,8 +251,9 @@ pub fn start_live(servo: String, camera: String) -> Arc<Live> {
         .spawn(move || loop {
             match StateReader::connect(&servo) {
                 Ok(mut r) => loop {
-                    match r.state() {
-                        Ok(p) => {
+                    match r.state_load() {
+                        Ok((p, load)) => {
+                            *l.grip_load.lock().unwrap() = load;
                             l.state_ok.store(true, std::sync::atomic::Ordering::Relaxed);
                             let mut q = l.states.lock().unwrap();
                             q.push_back((now(), p));

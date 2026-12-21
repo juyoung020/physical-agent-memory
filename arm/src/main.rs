@@ -161,9 +161,9 @@ fn stream_joints(robot: &kin::Robot, q: &[f64; 6]) -> Vec<f32> {
     (0..6).map(|i| (q[i] + robot.joint_offset[i]) as f32).collect()
 }
 
-/// 장면 하나를 OutFrame 으로: 사진 풀기 · FK 자세 · 내부 파라미터 · 깊이(mm, u16) · 쥔 물체(집게 각으로 판정, 그 화소는 깊이에서 지움)
+/// 장면 하나를 OutFrame 으로: 사진 풀기 · FK 자세 · 내부 파라미터 · 깊이(mm, u16) · 쥔 물체(집게 각 · 부하로 판정, 그 화소는 깊이에서 지움)
 #[allow(clippy::too_many_arguments)]
-fn frame(robot: &kin::Robot, grip: Option<&grip::Grip>, hold: &mut held::RealTracker, dp: &mut depth::Provider, seq: u64, t: f64, jpg: &[u8], name: &str, q: &[f64; 6]) -> Result<OutFrame, String> {
+fn frame(robot: &kin::Robot, grip: Option<&grip::Grip>, hold: &mut held::RealTracker, dp: &mut depth::Provider, seq: u64, t: f64, jpg: &[u8], name: &str, q: &[f64; 6], load: Option<f64>) -> Result<OutFrame, String> {
     let img = image::load_from_memory(jpg).map_err(|e| format!("{name}: {e}"))?.to_rgb8();
     let (w, h) = (img.width() as usize, img.height() as usize);
     // 보정한 내부 파라미터는 그 가로세로비의 사진에만 맞는다(잘라 낸 화면이면 주점 · 화각이 다름)
@@ -179,7 +179,7 @@ fn frame(robot: &kin::Robot, grip: Option<&grip::Grip>, hold: &mut held::RealTra
     if let (Some(g), Some(mm)) = (grip, d.as_mut()) {
         g.clear(robot, q, &intr, mm);
     }
-    let hd = hold.update(t, q, &cam, &robot.tcp(q));
+    let hd = hold.update(t, q, load, &cam, &robot.tcp(q));
     if let (Some(hd), Some(mm)) = (&hd, d.as_mut()) {
         hd.clear(&intr, mm);
     }
@@ -597,7 +597,7 @@ fn main() {
                 let name = it.jpg.to_string_lossy().into_owned();
                 // 깊이 카메라 기록(d_<n>.u16)이면 --depth cam 이 그 깊이를 씀
                 dp.give(source::read_depth(&it.jpg).as_deref());
-                match frame(&robot, grip.as_ref(), &mut hold, &mut dp, seq, it.t, &jpg, &name, &kin::rec_to_rad(&it.state)) {
+                match frame(&robot, grip.as_ref(), &mut hold, &mut dp, seq, it.t, &jpg, &name, &kin::rec_to_rad(&it.state), None) {
                     Ok(f) => {
                         if !w.push(f) {
                             break;
@@ -649,7 +649,7 @@ fn main() {
                 continue;
             }
             dp.give(depth.as_deref().map(|d| d.as_slice()));
-            match frame(&robot, grip.as_ref(), &mut hold, &mut dp, seq, t, &jpg, &format!("live/{n}"), &kin::ticks_to_rad(&ticks)) {
+            match frame(&robot, grip.as_ref(), &mut hold, &mut dp, seq, t, &jpg, &format!("live/{n}"), &kin::ticks_to_rad(&ticks), *live.grip_load.lock().unwrap()) {
                 Ok(f) => {
                     if !w.push(f) {
                         break;
