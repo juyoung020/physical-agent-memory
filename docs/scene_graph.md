@@ -28,7 +28,7 @@ Measured every frame from the object boxes of the objects shown in the viewer (s
 
 Objects that left the desk (`carried`, `gone`) have no relations. Room edges (`contains`, `door`, from the floor map) are in the same list for handheld runs.
 
-A relation enters or leaves the graph only after the change held for 1 s (mask and depth noise moves box edges by a centimetre or two from frame to frame), also for a newly shown object (pieces that appear and are forgotten within a second leave no relations); a relation of an object whose state changed in this frame (grasped, released, removed, relinked) or that left the memory changes at once.
+A newly shown object takes part in relations once it has been shown for 3 s and detected in at least 2 keyframes, or at once when its state changes (the map shows it right away; pieces that appear and are forgotten within a few seconds leave no relations); its relations enter in that frame. After that a relation enters or leaves the graph only after the change held for 1 s (mask and depth noise moves box edges by a centimetre or two from frame to frame); a relation of an object whose state changed in this frame (grasped, released, removed, relinked) or that left the memory changes at once.
 
 ## Changes (`events.jsonl`)
 
@@ -59,7 +59,7 @@ sgcheck <memory> [--scene <scene.txt>] [--moved x0,y0:x1,y1] [--from s] [--expec
 
 Prints the change story (without `pos`) and one JSON line: relation changes per minute, the final edges; with `--scene`, for each object of the scene the live memory object within 5 cm and its support relation (`on S0` expected), and live objects matching no scene object; with `--moved` (mm), the object that stood at the old place before `--from` seconds: when it was grasped, moved and set down, whether the same id is live at the new place, the live objects left at the old place, and its final relations.
 
-`--expect <file>` checks one expectation per line (positions in m, within 8 cm; times are stream seconds) and reports, per line, the time it happened, the id and whether it holds: `gone x y [after t]` (the object first seen there becomes carried, gone or forgotten after t, and nothing live is left there), `held x y`, `kept x y` (a live object there at the end with no `moved` event, a different id from every other `kept` line), `rel x y <relation> x2 y2|desk` (that relation between any objects at the two places), `moved x0 y0 x1 y1` (the object first seen at the old place is live at the new one and nothing live is left at the old one), `no_moved`. The expectations of the sim scenes are in `arm/scenes/expect/`. The JSON line also gives, for every object that stayed in the memory a minute or more, its relation changes per minute (median, how many above 1, the three highest), its flips per minute (relation changes in frames where neither of the two objects appeared (or appeared less than 1.25 s before, while its first relations wait), was forgotten, changed state or was moved: the relation changed while both objects stayed), and flicker (the same relation gained and lost, or lost and gained, within 10 s).
+`--expect <file>` checks one expectation per line (positions in m, within 8 cm; times are stream seconds) and reports, per line, the time it happened, the id and whether it holds: `gone x y [after t]` (the object first seen there becomes carried, gone or forgotten after t, and nothing live is left there), `held x y`, `kept x y` (a live object there at the end with no `moved` event, a different id from every other `kept` line), `rel x y <relation> x2 y2|desk` (that relation between any objects at the two places), `moved x0 y0 x1 y1` (the object first seen at the old place is live at the new one and nothing live is left at the old one), `no_moved`. The expectations of the sim scenes are in `arm/scenes/expect/`. The JSON line also gives, for every object that stayed in the memory a minute or more, its relation changes per minute (median, how many above 1, the three highest), its flips per minute (relation changes in frames where neither of the two objects appeared, got its first relations, was forgotten, changed state or was moved: the relation changed while both objects stayed), and flicker (the same relation gained and lost, or lost and gained, within 10 s).
 
 ## Results (2026-12-21)
 
@@ -90,17 +90,17 @@ Same id from the first look to the new place, 2 mm from where the cap was set do
 
 17 of the 18 clutter objects are mapped and 17 stand `on S0`.
 
-**Real wrist recordings (relation flicker).** `pam-arm --replay data/calib/rec_<t> --depth cam` into `ondevice --no-drop`; the recordings hold 25–30 frames over 1.5–2.5 min. Relation changes per object per minute (objects kept a minute or more) are 1.3–3.0 (median), almost all from objects appearing and from a large object growing over smaller ones (they become `in` it). Flicker, the same relation gained and lost (or lost and gained) within 10 s, is at most 0.52 a minute for any object:
+**Real wrist recordings (relation flicker).** `pam-arm --replay data/calib/rec_<t> --depth cam` into `ondevice --no-drop`; the recordings hold 25–30 frames over 1.5–2.5 min. Relation changes per object per minute (objects kept a minute or more) are 1.0–3.0 (median), almost all from objects appearing and from a large object growing over smaller ones (they become `in` it). Flicker, the same relation gained and lost (or lost and gained) within 10 s, is zero in all three:
 
 | recording | span (s) | objects | relation changes / object / min (median) | flips / object / min (median · max) | flicker events | flicker / object / min (max) |
 |---|---|---|---|---|---|---|
-| rec_1797676668 | 115 | 6 | 1.56 | 0.52 · 1.04 | 2 | 0.52 |
-| rec_1797681090 | 90 | 10 | 1.34 | 0 · 0 | 0 | 0 |
-| rec_1797694824 | 142 | 7 | 2.97 | 1.29 · 1.39 | 0 | 0 |
+| rec_1797676668 | 115 | 6 | 1.04 | 0 · 0.52 | 0 | 0 |
+| rec_1797681090 | 96 | 11 | 1.88 | 0 · 0 | 0 | 0 |
+| rec_1797694824 | 142 | 7 | 2.97 | 1.29 · 2.32 | 0 | 0 |
 
 The flips of rec_1797694824 are one frame (120 s) where a large "paper" object grew over three smaller ones and they became `in` it.
 
-**Dense real stream (cap260).** `ondevice --stream data/calib/cap260/stream.bin --no-drop` replays 2591 frames over 155 s of a cluttered desk where a hand moves several objects. 47 objects are kept a minute or more; relation changes per object per minute are 3.12 (median). Flicker is 106 events, at most 4.4 a minute for one object; flips are 1.38 (median) and 10.5 (max) per object per minute. The flips that remain come from the memory, not from relation thresholds: fragment objects that live 3–5 s near a real one before they are forgotten, boxes that grow when pieces join, and a flat "picture" whose support switches between the desk and the object it half covers every 20–40 s.
+**Dense real stream (cap260).** `ondevice --stream data/calib/cap260/stream.bin --no-drop` replays 2591 frames over 155 s of a cluttered desk where a hand moves several objects. 47 objects are kept a minute or more; relation changes per object per minute are 3.12 (median). Flicker is 108 events, at most 4.4 a minute for one object; flips are 1.32 (median) and 8.77 (max) per object per minute. Fragments that live 3–5 s get their first relations 3 s after they appear, so most leave none. More than half of the remaining flips come in frames with four or more changes: one object's support switches (a candle between `on S0` and `in` the box beside it, a flat picture between the desk and the object it half covers), and its `next_to` links and its neighbours' are rebuilt for the new support in the same frame.
 
 When the carry stopped on a servo collision stop (a run before the smooth carry), the arm went back along its way with the cap and set it down where it was picked; the graph read `held` → `seen` 3 mm from the grasp spot, with no `moved`.
 

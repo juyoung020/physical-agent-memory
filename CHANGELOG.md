@@ -338,7 +338,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
-- Scene-graph relations of a new object wait a second like other changes, `next_to` ends only past 7 cm, and an object standing in a mug's opening is `in` it: half the relation flicker on a dense real stream.
+- Scene-graph relations of a new object wait until it has been shown 3 s in two keyframes, `next_to` ends only past 7 cm, and an object standing in a mug's opening is `in` it: half the relation flicker on a dense real stream.
 - `--follow <w>x<h>` (off by default): objects are followed on every camera frame between masks. The segmenter's RADIO runs a second time at a small size on the same weights, and its DINOv3 patch labels carry each object's id to the new frame; a moving object moves in the viewer and the memory under the same id, and one taken away is hidden after two frames.
 - Points of low things (a tape roll, 2 cm) that left the desk are removed from the point map: with sensor depth and a fine map the see-through threshold is 5.5 mm at 0.3 m (was 24 mm).
 - With sensor depth, an object that was moved or taken in front of a resting camera leaves its old place after 5 keyframes even when the hand was not seen, also when its new place overlaps the old one; flat objects (bolt, chopstick) leave too.

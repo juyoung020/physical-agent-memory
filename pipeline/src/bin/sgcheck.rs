@@ -1,6 +1,6 @@
 //! 책상 동적 씬그래프 판정(`sgcheck <기억 폴더> [--scene <장면.txt>] [--moved x0,y0:x1,y1] [--from s] [--expect <기대 파일>]`): 기억 폴더의 사건 기록(events.jsonl)과
 //! 끝 그래프(view.json graph)를 읽어
-//! - 사건 줄거리(자리 흔들림 pos 는 뺌, 시각은 첫 사건부터 초)와 관계 바뀜 수(분당, 1 분 넘게 있던 물체마다 분당: 가운데 값 · 1 넘는 물체 수 · 가장 많은 셋)와 뒤집힘(두 물체가 그대로인 장면의 관계 바뀜: 새 물체(첫 관계가 나오는 1.25 초까지) · 지워짐 · 상태 바뀜 · 옮김과 같은 장면의 바뀜은 뺌, 물체마다 분당 가운데 · 가장 큰 값), 깜빡임(같은 관계가 10 초 안에 생겼다 없어지거나 그 반대),
+//! - 사건 줄거리(자리 흔들림 pos 는 뺌, 시각은 첫 사건부터 초)와 관계 바뀜 수(분당, 1 분 넘게 있던 물체마다 분당: 가운데 값 · 1 넘는 물체 수 · 가장 많은 셋)와 뒤집힘(두 물체가 그대로인 장면의 관계 바뀜: 새 물체 · 그래프에 처음 들어온 장면 · 지워짐 · 상태 바뀜 · 옮김과 같은 장면의 바뀜은 뺌, 물체마다 분당 가운데 · 가장 큰 값), 깜빡임(같은 관계가 10 초 안에 생겼다 없어지거나 그 반대),
 //! - --scene: 끝 장면의 진짜 물체마다 5 cm 안 살아 있는 기억 물체와 그 받침 관계(on S0 이어야 함), 진짜 물체에 안 붙은 살아 있는 기억 물체(덤),
 //! - --moved: 옛 자리(x0, y0 mm)에 있던 물체 id 가 쥠(held) → 옮김(moved) → 새 자리(x1, y1 mm)에 같은 id 로 살아 있나, 옛 자리 비움, 끝 관계
 //!   를 JSON 한 줄로 낸다. --from: 이 시각(초, 첫 사건 기준) 뒤 사건만 옮김 판정에 씀.
@@ -15,8 +15,6 @@ use std::collections::HashMap;
 const NEAR: f64 = 0.05;
 /// 깜빡임으로 세는 되돌림 간격(초)
 const FLICKER_S: f64 = 10.0;
-/// 새 물체의 첫 관계가 나오는 늦음(초): dyngraph REL_HOLD_S 1 초 + 키프레임 하나 여유. 이 안의 바뀜은 뒤집힘이 아님
-const NEW_WAIT_S: f64 = 1.25;
 /// --expect 의 같은 자리(m): pam-arm moved 판정표와 같음(머그처럼 10 cm 가까운 물체가 집게 옆으로 일부만 보여 가운데가 비켜도)
 const EXPECT_NEAR: f64 = 0.08;
 
@@ -112,7 +110,7 @@ fn main() {
         last.insert(key, (t, op));
     }
     let n_flick: usize = flick.values().sum();
-    // 뒤집힘: 같은 장면에 주어나 상대 물체가 생기거나(new, 그 뒤 NEW_WAIT_S 까지) 지워지거나(forget) 상태가 바뀌거나 옮겨진(moved) 사건이 없는 관계 바뀜(두 물체가 그대로인데 관계만 바뀐 것)
+    // 뒤집힘: 같은 장면에 주어나 상대 물체가 생기거나(new) 그래프에 처음 들어오거나 지워지거나(forget) 상태가 바뀌거나 옮겨진(moved) 사건이 없는 관계 바뀜(두 물체가 그대로인데 관계만 바뀐 것)
     let key_t = |t: f64| (t * 1000.0).round() as i64;
     let mut map_ev: std::collections::HashSet<(u64, i64)> = Default::default();
     for e in evs.iter().filter(|e| e["ev"] != "rel" && e["ev"] != "pos") {
@@ -120,17 +118,22 @@ fn main() {
             map_ev.insert((id, key_t(t)));
         }
     }
-    let mut born: HashMap<u64, f64> = HashMap::new();
-    for e in evs.iter().filter(|e| e["ev"] == "new") {
+    // 물체가 그래프에 처음 들어온 장면(주어나 상대로 첫 관계): 새 물체는 시험을 마친 뒤 관계를 받음(dyngraph PROVE_S)
+    let rel_to = |e: &Value| e["to"].as_str().and_then(|x| x.strip_prefix('O')).and_then(|x| x.parse::<u64>().ok());
+    let mut entered: HashMap<u64, i64> = HashMap::new();
+    for e in evs.iter().filter(|e| e["ev"] == "rel") {
         if let (Some(id), Some(t)) = (e["id"].as_u64(), e["t"].as_f64()) {
-            born.entry(id).or_insert(t);
+            entered.entry(id).or_insert(key_t(t));
+            if let Some(to) = rel_to(e) {
+                entered.entry(to).or_insert(key_t(t));
+            }
         }
     }
-    let settled = |id: u64, t: f64| !map_ev.contains(&(id, key_t(t))) && born.get(&id).is_none_or(|b| t - b > NEW_WAIT_S);
+    let settled = |id: u64, t: f64| !map_ev.contains(&(id, key_t(t))) && entered.get(&id) != Some(&key_t(t));
     let mut flips: HashMap<u64, usize> = HashMap::new();
     for e in evs.iter().filter(|e| e["ev"] == "rel") {
         let (Some(id), Some(t)) = (e["id"].as_u64(), e["t"].as_f64()) else { continue };
-        let to = e["to"].as_str().and_then(|x| x.strip_prefix('O')).and_then(|x| x.parse::<u64>().ok());
+        let to = rel_to(e);
         if settled(id, t) && to.is_none_or(|to| settled(to, t)) {
             *flips.entry(id).or_insert(0) += 1;
         }
