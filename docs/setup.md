@@ -47,7 +47,7 @@ target\release\pam-arm models
 2. Make a read token under Settings → Access Tokens.
 3. Give it to `pam-arm` in the same window: `set HF_TOKEN=hf_...` (PowerShell: `$env:HF_TOKEN="hf_..."`). A token saved by `hf auth login` works too.
 
-The token is sent only to `huggingface.co`. `pam-arm models check --remote` asks every source for its size without downloading and shows a gated file without access as `HTTP 401` or `403`.
+The token is sent only to `huggingface.co`. When Hugging Face refuses the token (expired or revoked), `pam-arm` downloads the public files without it and says so once; `facebook/sam3` then needs a new token. `pam-arm models check --remote` asks every source for its size without downloading and shows a gated file without access as `HTTP 401` or `403`.
 
 ### Fetch
 
@@ -56,6 +56,11 @@ target\release\pam-arm models fetch
 ```
 
 Model files go to `%ONDEVICE_MODELS%` if set, otherwise to the repository's `models\` (`--to <folder>` picks another folder; then set `ONDEVICE_MODELS` to it). Each file is downloaded to `<file>.part` and checked against its size and SHA-256; an interrupted download resumes when the command runs again. Files already present anywhere in the model folders are skipped.
+
+Files already downloaded elsewhere are used as they are:
+
+- A file in the Hugging Face cache (`$HF_HUB_CACHE`, `$HF_HOME/hub` or `~/.cache/huggingface/hub`, e.g. from `hf download facebook/sam3`) of the pinned revision's size is linked (or copied) into the model folder and checked against its SHA-256.
+- A file copied from another PC: `pam-arm models fetch --only sam3/model.safetensors --src <file>` (one file per command, checked the same way). A whole model folder of another PC works as it is with `ONDEVICE_MODELS=<folder>`.
 
 | File | Size | Source | Made how |
 |---|---|---|---|

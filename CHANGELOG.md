@@ -337,6 +337,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- `pam-arm models fetch` with an expired Hugging Face token downloads the public files without it and says so; files in the Hugging Face cache or given with `--src` are used instead of downloading.
 - `cargo build -p ondevice` on its own links on Linux (Ubuntu 22.04): every crate loads ONNX Runtime at run time there.
 - `ondevice --help` (and `-h`, or no arguments) lists every command and option; a missing `--out` is a one-line message instead of a crash.
 - A flat object (chopstick sleeve, paper) that was seen for long is no longer forgotten as a ghost as soon as it is taken away, so it can be linked to its new place.

@@ -2,7 +2,7 @@
 //!
 //! - `pam-arm models` · `models check [--remote]`: 파일마다 있는지 · 어디서 찾았는지(모델은 common::models 차례), `--remote` 면 원본 주소의 크기도 묻는다.
 //! - `pam-arm models fetch [--optional] [--only <글,…>] [--to <폴더>] [--src <체크포인트>]`: 없는 것만 받는다(`--only`: 경로에 그 글이 든 것만,
-//!   `--src`: 손으로 받아 둔 원본 체크포인트에서 바꿈). 모델은 `--to`, 없으면 `$ONDEVICE_MODELS`, 없으면 저장소 `models/` 에.
+//!   `--src`: 손으로 받아 둔 원본 체크포인트에서 바꾸거나 받아 둔 파일을 넣음. Hugging Face 캐시에 같은 파일이 있으면 그것을 씀). 모델은 `--to`, 없으면 `$ONDEVICE_MODELS`, 없으면 저장소 `models/` 에.
 //!   받은 파일은 크기와 sha256 을 맞춰 본다. 바꿔야 하는 것(체크포인트 안 일부 텐서)은 바이트 구간으로 필요한 텐서만 받아 safetensors 로 쓴다.
 //! - `pam-arm models ls <체크포인트 파일 | 주소>`: torch zip 체크포인트 · safetensors 의 텐서 목록(이름 · 자료형 · 모양).
 //!
@@ -338,7 +338,11 @@ fn fetch_one(net: &Net, it: &Item, to: &Path, local: Option<&Path>) -> Result<Pa
     };
     match &it.how {
         How::InRepo => Err(format!("{}: missing from the repository; restore it with `git checkout -- {}`", dest.display(), it.rel)),
-        How::Url(u) => net.download(u, &dest, it.size, it.sha256).map(|_| dest),
+        How::Url(u) => match local.map(Path::to_path_buf).or_else(|| hf_cached(u, it.size)) {
+            // 손으로 받아 둔 파일(--src) · Hugging Face 캐시(다른 프로그램이 받아 둔 것)가 있으면 그것을 넣고 확인
+            Some(src) => copy_in(&src, &dest, it).map(|_| dest),
+            None => net.download(u, &dest, it.size, it.sha256).map(|_| dest),
+        },
         How::TarMember(u, size, sha, member) => {
             let tmp = PathBuf::from(format!("{}.tgz.part", dest.display()));
             net.download(u, &tmp, *size, sha)?;
@@ -409,6 +413,37 @@ fn fetch_one(net: &Net, it: &Item, to: &Path, local: Option<&Path>) -> Result<Pa
     }
 }
 
+/// Hugging Face 캐시(`$HF_HUB_CACHE`, `$HF_HOME/hub`, ~/.cache/huggingface/hub)에 같은 저장소 · 같은 크기의 그 파일이 있으면 그 경로
+fn hf_cached(u: &str, size: u64) -> Option<PathBuf> {
+    let rest = u.strip_prefix("https://huggingface.co/")?;
+    let (repo, file) = rest.split_once("/resolve/")?;
+    let file = file.split_once('/')?.1;
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)?;
+    let hub = std::env::var_os("HF_HUB_CACHE").map(PathBuf::from).or_else(|| std::env::var_os("HF_HOME").map(|h| PathBuf::from(h).join("hub"))).unwrap_or_else(|| home.join(".cache").join("huggingface").join("hub"));
+    let snaps = hub.join(format!("models--{}", repo.replace('/', "--"))).join("snapshots");
+    std::fs::read_dir(snaps).ok()?.flatten().map(|e| e.path().join(file)).find(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == size || size == 0))
+}
+
+/// 있는 파일 src 를 dest 에(같은 디스크면 하드 링크, 아니면 복사) 넣고 크기 · sha256 확인
+fn copy_in(src: &Path, dest: &Path, it: &Item) -> Result<(), String> {
+    println!("  from {}", src.display());
+    if let Some(p) = dest.parent() {
+        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    let _ = std::fs::remove_file(dest);
+    let real = src.canonicalize().unwrap_or_else(|_| src.to_path_buf());
+    if std::fs::hard_link(&real, dest).is_err() {
+        std::fs::copy(&real, dest).map_err(|e| format!("{} → {}: {e}", src.display(), dest.display()))?;
+    }
+    let size = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+    let sha = if it.sha256.is_empty() { String::new() } else { net::sha256_file(dest)? };
+    if (it.size > 0 && size != it.size) || sha != it.sha256 {
+        let _ = std::fs::remove_file(dest);
+        return Err(format!("{}: not the expected file ({size} bytes, sha256 {sha}; expected {} bytes, {})", src.display(), it.size, it.sha256));
+    }
+    Ok(())
+}
+
 /// Google Drive 가 파일 대신 안내 쪽(받기 한도 초과 등)을 줄 때: 브라우저로 받아 `--src` 로 넘기는 길을 알림
 fn hint(u: &str, e: String) -> String {
     if u.contains("drive.usercontent.google.com") && (e.contains("not a zip") || e.contains("byte range")) {
@@ -446,8 +481,8 @@ fn fetch(v: &[String]) -> Result<(), String> {
         .filter(|it| if only.is_empty() { it.group == Group::Default || optional } else { only.iter().any(|o| it.rel.contains(o)) })
         .filter(|it| present(it).is_none())
         .collect();
-    if local.is_some() && (todo.len() != 1 || !matches!(todo[0].how, How::Torch(..))) {
-        return Err("--src <checkpoint> needs --only selecting exactly one missing converted file (e.g. --only adapointr)".into());
+    if local.is_some() && (todo.len() != 1 || !matches!(todo[0].how, How::Torch(..) | How::Url(_))) {
+        return Err("--src <file> needs --only selecting exactly one missing file (e.g. --only adapointr, --only sam3/model.safetensors)".into());
     }
     if todo.is_empty() {
         println!("nothing to fetch: all {} files present", if optional { "default and optional" } else { "default" });
