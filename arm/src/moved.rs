@@ -108,9 +108,10 @@ pub fn run(scene: &sim::Scene, last: &Path, mem: &Path) -> Result<Value, String>
     let hand_end = sc.hand.last().map(|h| h.0);
     for (j, o) in scene.objs.iter().enumerate() {
         let Some(to) = sc.placed(j, usize::MAX) else { continue };
-        let carry = sc.carry.filter(|c| c.0 == j);
-        let start = carry.map_or_else(|| sc.moves.iter().filter(|m| m.obj == j).map(|m| m.frame).min().unwrap_or(0), |c| c.1) as f64 * DT;
-        let done = carry.map_or_else(|| sc.moves.iter().filter(|m| m.obj == j).map(|m| m.frame).max().unwrap_or(0), |c| c.2.max(hand_end.unwrap_or(0))) as f64 * DT;
+        // 이 물체를 나른 첫 집기 ~ 마지막 놓기(여러 번 나르면 처음과 끝)
+        let picks: Vec<_> = sc.carry.iter().filter(|c| c.0 == j).collect();
+        let start = picks.iter().map(|c| c.1).min().unwrap_or_else(|| sc.moves.iter().filter(|m| m.obj == j).map(|m| m.frame).min().unwrap_or(0)) as f64 * DT;
+        let done = picks.iter().map(|c| c.2.max(hand_end.unwrap_or(0))).max().unwrap_or_else(|| sc.moves.iter().filter(|m| m.obj == j).map(|m| m.frame).max().unwrap_or(0)) as f64 * DT;
         let (old, new) = (xy(o.center), [to[0], to[1]]);
         moved_old.push(old);
         // 옮기기 전(손이 들어오기 전) 옛 자리의 기억 물체
@@ -123,8 +124,21 @@ pub fn run(scene: &sim::Scene, last: &Path, mem: &Path) -> Result<Value, String>
         let link = id0.and_then(|id| settles(start, &|w: &World| w.0.get(&id).is_some_and(|(l, p)| *l && near(*p, new)))).map(|t| (t - done).max(0.0));
         let end = snaps.last().map(|s| s.1.clone()).unwrap_or_default();
         let ghosts = end.0.values().filter(|(l, p)| *l && near(*p, old) && !fin.objs.iter().any(|f| near(xy(f.center), *p))).count();
-        rows.push(json!({"object": o.name, "from": old, "to": new, "t_start": start, "t_done": done, "id": id0,
-                         "clear_s": clear, "link_s": link, "ghosts": ghosts}));
+        // 끝에 새 자리 8 cm 안에서 가장 가까운 살아 있는 물체 id, 그 물체가 대본 전부터 있던 물체인지(새 물체면 손이 들여온 것)
+        let end_id = end.0.iter().filter(|(_, (l, p))| *l && near(*p, new)).min_by(|a, b| {
+            let d = |p: &[f64; 2]| (p[0] - new[0]).hypot(p[1] - new[1]);
+            d(&a.1 .1).total_cmp(&d(&b.1 .1))
+        }).map(|(id, _)| *id);
+        let first_t = |id: u64| evs.iter().find(|e| e.id == id).map(|e| e.t);
+        rows.push(json!({"object": o.name, "from": old, "to": new, "t_start": start, "t_done": done, "id": id0, "end_id": end_id,
+                         "end_new": end_id.and_then(first_t).map(|t| t >= start), "clear_s": clear, "link_s": link, "ghosts": ghosts}));
+    }
+    // 잘못 이음: 새 자리 끝 id 가 다른 옮긴 물체의 옛 id(바꿔 놓은 비슷한 두 물체의 id 가 뒤바뀜). 들여온 물체(옛 id 없음)는 새 id 여야
+    let ids0: Vec<(usize, Option<u64>)> = rows.iter().enumerate().map(|(k, r)| (k, r["id"].as_u64())).collect();
+    for k in 0..rows.len() {
+        let e = rows[k]["end_id"].as_u64();
+        let wrong = e.is_some_and(|e| ids0.iter().any(|(q, i)| *q != k && *i == Some(e)));
+        rows[k]["wrong_link"] = json!(wrong);
     }
     // 손 물체: 손이 화면에 있던 동안 생긴 물체 가운데 진짜 물체(처음 · 끝 자리) 어디에도 가깝지 않거나, 가까운 진짜 물체 윗면보다 3 cm 넘게 뜬 것
     let truth: Vec<([f64; 2], f64)> = scene.objs.iter().chain(fin.objs.iter()).map(|o| (xy(o.center), o.center[2] + 0.5 * o.extent[2])).collect();
@@ -155,7 +169,8 @@ pub fn run(scene: &sim::Scene, last: &Path, mem: &Path) -> Result<Value, String>
 pub fn print(v: &Value) {
     let s = |x: &Value| x.as_f64().map_or("없음".to_string(), |t| format!("{t:.1} 초"));
     for r in v["moves"].as_array().into_iter().flatten() {
-        println!("옮김 {}: 옛 자리 비움 {} · 새 자리 잇기 {} · 유령 {} (기억 id {})", r["object"].as_str().unwrap_or(""), s(&r["clear_s"]), s(&r["link_s"]), r["ghosts"], r["id"]);
+        println!("옮김 {}: 옛 자리 비움 {} · 새 자리 잇기 {} · 유령 {} (기억 id {} → 끝 id {}{}{})", r["object"].as_str().unwrap_or(""), s(&r["clear_s"]), s(&r["link_s"]), r["ghosts"], r["id"], r["end_id"],
+            if r["wrong_link"].as_bool() == Some(true) { ", 잘못 이음" } else { "" }, if r["id"].is_null() && r["end_new"].as_bool() == Some(true) { ", 새 물체" } else { "" });
     }
     println!("손 물체 {} · 잘못 지움 {} (사라짐 · 들고 감 사건 {})", v["hand_objects"], v["false_removals"], v["off_events"]);
 }

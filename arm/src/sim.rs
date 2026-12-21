@@ -19,7 +19,8 @@
 //! hand <장> x y z                      사람 손(코드로 만든 팔뚝 + 손바닥, [`hand_mesh`]) 손바닥 끝의 길목 점(m): 길목 사이는 곧게,
 //!                                      첫 길목 전 · 끝 길목 뒤에는 화면에 없음
 //! carry <폴더 이름> <집는 장> <놓는 장> x y yaw
-//!                                      손이 그 물체를 집어(손바닥 아래에 매달려 함께 움직임) 놓는 장에 (x, y, 방향)으로 놓음
+//!                                      손이 그 물체를 집어(손바닥 아래에 매달려 함께 움직임) 놓는 장에 (x, y, 방향)으로 놓음.
+//!                                      여러 줄이면 차례로(두 물체 바꿔 놓기, 화면 밖에 둔 물체를 들여와 새로 놓기)
 //! person x y                           사람이 선 곳(팔뚝이 이쪽으로 뻗음, 기본 0.9 0)
 //! remove <장> <폴더 이름>                그 장부터 물체가 없음(손 없이 사라짐)
 //! shift <장> dx dy                     그 장부터 모든 물체가 (dx, dy)(m) 밀림(책상이 통째로 밀림)
@@ -91,8 +92,8 @@ pub struct Script {
     pub moves: Vec<Move>,
     /// 손바닥 끝 길목(장, 세계 점), 장 순
     pub hand: Vec<(usize, V3)>,
-    /// 손이 나르는 물체: (물체, 집는 장, 놓는 장, 놓을 자리 x y 방향)
-    pub carry: Option<(usize, usize, usize, [f64; 3])>,
+    /// 손이 나르는 물체: (물체, 집는 장, 놓는 장, 놓을 자리 x y 방향), 대본 차례(여러 번 · 여러 물체: 바꿔 놓기 · 화면 밖에서 들여옴)
+    pub carry: Vec<(usize, usize, usize, [f64; 3])>,
     /// 사람이 선 곳(x, y)
     pub person: [f64; 2],
     /// 사라지는 물체: (장, 물체)
@@ -105,7 +106,7 @@ pub struct Script {
 
 impl Script {
     pub fn is_empty(&self) -> bool {
-        self.moves.is_empty() && self.hand.is_empty() && self.carry.is_none() && self.removes.is_empty() && self.shifts.is_empty() && self.lights.is_empty()
+        self.moves.is_empty() && self.hand.is_empty() && self.carry.is_empty() && self.removes.is_empty() && self.shifts.is_empty() && self.lights.is_empty()
     }
 
     /// 그 장에 물체 i 가 이미 사라졌나
@@ -138,7 +139,7 @@ impl Script {
     /// 그 장에 물체 i 가 놓인 자리(x, y, 방향): 마지막으로 옮긴 곳, 손이 놓은 뒤면 놓은 곳. 옮기지 않았으면 None
     pub fn placed(&self, i: usize, k: usize) -> Option<[f64; 3]> {
         let mv = self.moves.iter().filter(|m| m.obj == i && m.frame <= k).max_by_key(|m| m.frame).map(|m| (m.frame, m.at));
-        let put = self.carry.filter(|c| c.0 == i && c.2 <= k).map(|c| (c.2, c.3));
+        let put = self.carry.iter().filter(|c| c.0 == i && c.2 <= k).max_by_key(|c| c.2).map(|c| (c.2, c.3));
         match (mv, put) {
             (Some(a), Some(b)) => Some(if a.0 > b.0 { a.1 } else { b.1 }),
             (a, b) => a.or(b).map(|x| x.1),
@@ -147,7 +148,7 @@ impl Script {
 
     /// 손이 그 장에 물체를 들고 있나(집는 장 ≤ 장 < 놓는 장): 그 물체
     pub fn held(&self, k: usize) -> Option<usize> {
-        self.carry.filter(|c| (c.1..c.2).contains(&k)).map(|c| c.0)
+        self.carry.iter().find(|c| (c.1..c.2).contains(&k)).map(|c| c.0)
     }
 }
 
@@ -162,7 +163,7 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
     let mut assets = base.to_path_buf();
     let mut s = empty_scene();
     // 물체 이름으로 적은 대본 줄(물체를 다 읽은 뒤 번호로): (장, 이름, x, y, 방향) · (이름, 집는 장, 놓는 장, x, y, 방향)
-    let (mut moves, mut carry, mut removes) = (vec![], None, vec![]);
+    let (mut moves, mut carry, mut removes) = (vec![], vec![], vec![]);
     let mut todo = vec![];
     for line in t.lines() {
         let w: Vec<&str> = line.split_whitespace().collect();
@@ -187,7 +188,7 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
             Some("hold") => s.hold = (num(1)? as usize).max(1),
             Some("move") => moves.push((num(1)? as usize, w.get(2).ok_or("move 에 물체 이름 없음")?.to_string(), num(3)?, num(4)?, num(5)?)),
             Some("hand") => s.script.hand.push((num(1)? as usize, [num(2)?, num(3)?, num(4)?])),
-            Some("carry") => carry = Some((w.get(1).ok_or("carry 에 물체 이름 없음")?.to_string(), num(2)? as usize, num(3)? as usize, num(4)?, num(5)?, num(6)?)),
+            Some("carry") => carry.push((w.get(1).ok_or("carry 에 물체 이름 없음")?.to_string(), num(2)? as usize, num(3)? as usize, num(4)?, num(5)?, num(6)?)),
             Some("person") => s.script.person = [num(1)?, num(2)?],
             Some("remove") => removes.push((num(1)? as usize, w.get(2).ok_or("remove 에 물체 이름 없음")?.to_string())),
             Some("shift") => s.script.shifts.push((num(1)? as usize, num(2)?, num(3)?)),
@@ -241,7 +242,7 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
     }
     let find = |n: &str| s.objs.iter().position(|o| o.name == n).ok_or(format!("{}: 대본의 물체 {n} 가 장면에 없음", path.display()));
     let moves: Vec<Move> = moves.into_iter().map(|(f, n, x, y, yaw)| Ok(Move { frame: f, obj: find(&n)?, at: [x, y, yaw] })).collect::<Result<_, String>>()?;
-    let carry = carry.map(|(n, a, b, x, y, yaw)| find(&n).map(|i| (i, a, b, [x, y, yaw]))).transpose()?;
+    let carry = carry.into_iter().map(|(n, a, b, x, y, yaw)| find(&n).map(|i| (i, a, b, [x, y, yaw]))).collect::<Result<Vec<_>, _>>()?;
     let removes: Vec<(usize, usize)> = removes.into_iter().map(|(f, n)| find(&n).map(|i| (f, i))).collect::<Result<_, String>>()?;
     (s.script.moves, s.script.carry, s.script.removes) = (moves, carry, removes);
     s.script.hand.sort_by_key(|h| h.0);

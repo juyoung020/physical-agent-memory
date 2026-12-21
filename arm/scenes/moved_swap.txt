@@ -1,0 +1,40 @@
+# 옮김 시험: 가만히 선 카메라 앞에서 사람 손이 비슷한 두 머그(흰·노랑, 파랑)의 자리를 바꾸고, 화면 밖에 있던 공룡을 들여와 새로 놓음
+# (흰 머그 → 빈 자리 C, 파란 머그 → 흰 머그 자리 A, 흰 머그 → 파란 머그 자리 B, 공룡 → D). pam-arm scan 판정표 moved.json
+assets ../../data/sim/gso
+q -0.0092 -1.790 1.674 1.140 0.0015 -0.164
+path still 0.50 0.08
+mesh Room_Essentials_Mug_White_Yellow        0.52  0.18 -1.2
+mesh Cole_Hardware_Mug_Classic_Blue          0.56 -0.08  0.4
+mesh 3M_Vinyl_Tape_Green_1_x_36_yd           0.66  0.00  0.0
+mesh Great_Dinos_Triceratops_Toy             0.88  0.32  2.0
+person 0.9 0.25
+hold 420
+hand 40 0.90 0.22 0.22
+hand 60 0.52 0.18 0.13
+hand 70 0.52 0.18 0.09
+hand 85 0.48 0.10 0.15
+hand 100 0.42 0.02 0.13
+hand 110 0.42 0.02 0.09
+hand 120 0.46 0.00 0.16
+hand 135 0.56 -0.08 0.13
+hand 145 0.56 -0.08 0.09
+hand 160 0.55 0.05 0.16
+hand 175 0.52 0.18 0.13
+hand 185 0.52 0.18 0.09
+hand 195 0.48 0.12 0.16
+hand 210 0.42 0.02 0.13
+hand 220 0.42 0.02 0.09
+hand 235 0.56 -0.08 0.13
+hand 245 0.56 -0.08 0.09
+hand 255 0.62 0.05 0.18
+hand 270 0.88 0.32 0.15
+hand 280 0.88 0.32 0.09
+hand 295 0.60 0.18 0.16
+hand 305 0.44 0.10 0.13
+hand 315 0.44 0.10 0.09
+hand 325 0.50 0.14 0.16
+hand 345 0.95 0.15 0.22
+carry Room_Essentials_Mug_White_Yellow 70 110 0.42 0.02 -1.2
+carry Cole_Hardware_Mug_Classic_Blue 145 185 0.52 0.18 0.4
+carry Room_Essentials_Mug_White_Yellow 220 245 0.56 -0.08 -1.2
+carry Great_Dinos_Triceratops_Toy 280 315 0.44 0.10 2.0
