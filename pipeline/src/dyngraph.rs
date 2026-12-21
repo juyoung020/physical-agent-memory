@@ -26,8 +26,13 @@ const ON_OVL: f64 = 0.5;
 const IN_OVL: f64 = 0.7;
 /// in: 물체 밑이 그릇 윗면보다 이만큼(m) 넘게 아래
 const IN_DEPTH: f64 = 0.015;
+/// in(입구에 서서 테 위로 솟음): 물체 밑이 그릇 테에서 이만큼(m) 안, 그릇 키가 좁은 쪽 폭의 IN_DEEP 배 이상
+const IN_RIM: f64 = 0.01;
+const IN_DEEP: f64 = 0.35;
 /// next_to: 같은 받침 위 두 상자의 가로 틈(m) · 물체마다 가까운 것 몇 개
 const NEXT_GAP: f64 = 0.05;
+/// next_to 를 놓는 틈(m): 생기는 틈(NEXT_GAP)보다 넓게(상자 가장자리가 장면마다 1–2 cm 흔들려도 붙었다 떨어졌다 하지 않게)
+const NEXT_KEEP: f64 = 0.07;
 const NEXT_MAX: usize = 3;
 /// 관계 바뀜을 받기까지 이어져야 하는 시간(초)
 const REL_HOLD_S: f64 = 1.0;
@@ -83,6 +88,11 @@ pub fn obj_node(id: u32) -> String {
 
 /// 지금 물체 상자로 잰 관계(정렬됨). 쥔 물체는 held_by 하나, 책상 위에 없는 물체(carried · gone)는 관계 없음
 pub fn relations(objs: &[Node]) -> Vec<Rel> {
+    relations_gap(objs, NEXT_GAP)
+}
+
+/// relations 와 같고 next_to 틈만 next_gap
+fn relations_gap(objs: &[Node], next_gap: f64) -> Vec<Rel> {
     let mut out: Vec<Rel> = vec![];
     let on_desk: Vec<&Node> = objs.iter().filter(|o| o.state != "held" && o.state != "carried" && o.state != "gone").collect();
     for o in objs.iter().filter(|o| o.state == "held") {
@@ -96,7 +106,13 @@ pub fn relations(objs: &[Node]) -> Vec<Rel> {
             if a.id == b.id {
                 continue;
             }
-            let inside = a.in_xy(b) >= IN_OVL && a.ext[0] <= b.ext[0] && a.ext[1] <= b.ext[1] && a.bottom() >= b.bottom() - 0.01 && a.bottom() < b.top() - IN_DEPTH && a.top() > b.bottom() + IN_DEPTH;
+            let fits = a.in_xy(b) >= IN_OVL && a.ext[0] <= b.ext[0] && a.ext[1] <= b.ext[1];
+            // 그릇 안에 다 든 물체 · 그릇 입구에 서서 테 위로 솟은 물체(속은 가려 기억에는 테 위 부분만: 밑이 테 높이 둘레). 둘째는 그릇이 깊을 때만
+            // (키 ≥ 좁은 쪽 폭의 IN_DEEP 배: 머그 · 그릇. 접시 · 책 위에 놓인 것은 on)
+            let deep = b.ext[2] >= IN_DEEP * b.ext[0].min(b.ext[1]);
+            let inside = fits
+                && ((a.bottom() >= b.bottom() - 0.01 && a.bottom() < b.top() - IN_DEPTH && a.top() > b.bottom() + IN_DEPTH)
+                    || (deep && a.ext[0] < b.ext[0] && a.ext[1] < b.ext[1] && a.top() > b.top() && a.bottom() <= b.top() + IN_RIM));
             let on = !inside && a.in_xy(b) >= ON_OVL && b.area() >= 0.6 * a.area() && (a.bottom() - b.top()).abs() <= ON_DZ && b.top() < a.top();
             let cand = if inside { Some(("in", 1.0 + b.top())) } else if on { Some(("on", b.top())) } else { None };
             if let Some((k, s)) = cand
@@ -122,7 +138,7 @@ pub fn relations(objs: &[Node]) -> Vec<Rel> {
     for (i, a) in on_desk.iter().enumerate() {
         for b in &on_desk[i + 1..] {
             let (pa, pb) = (parent.get(&a.id), parent.get(&b.id));
-            if pa.is_some() && pa == pb && a.gap(b) <= NEXT_GAP {
+            if pa.is_some() && pa == pb && a.gap(b) <= next_gap {
                 pairs.push((a.gap(b), a.id.min(b.id), a.id.max(b.id)));
             }
         }
@@ -179,10 +195,8 @@ impl Events {
         let mut now: Vec<u32> = vec![];
         for o in mem.objs.iter().filter(|o| o.n_obs >= crate::SHOW_OBS) {
             match self.prev.get(&o.id) {
-                None => {
-                    lines.push(json!({"t": t, "id": o.id, "ev": "new", "state": o.state, "pos": r3(&o.pos)}));
-                    now.push(o.id);
-                }
+                // 새 물체의 관계는 REL_HOLD_S 기다림: 한 장면에 생겼다 1 초 안에 지워지는 조각(실물 훑기 cap260: 깜빡임 204 가운데 152)이 관계를 만들지 않게
+                None => lines.push(json!({"t": t, "id": o.id, "ev": "new", "state": o.state, "pos": r3(&o.pos)})),
                 Some(p) => {
                     if p.0 != o.state {
                         lines.push(json!({"t": t, "id": o.id, "ev": o.state, "pos": r3(&o.pos)}));
@@ -243,6 +257,8 @@ impl Events {
     fn step_rels(&mut self, mem: &Memory, t: f64, now: &[u32], lines: &mut Vec<Value>) {
         let shown: Vec<Node> = nodes(mem).into_iter().filter(|n| self.prev.contains_key(&n.id)).collect();
         let raw = relations(&shown);
+        // 없어짐은 놓는 틈(NEXT_KEEP)으로 잰 관계에도 없을 때만
+        let keep = relations_gap(&shown, NEXT_KEEP);
         let alive = |node: &str| node.strip_prefix('O').and_then(|s| s.parse::<u32>().ok()).is_none_or(|id| self.prev.contains_key(&id));
         let urgent = |r: &Rel| now.contains(&r.0) || r.2.strip_prefix('O').and_then(|s| s.parse::<u32>().ok()).is_some_and(|id| now.contains(&id));
         let mut add = vec![];
@@ -264,7 +280,7 @@ impl Events {
             }
         }
         for r in self.rels.keys() {
-            if raw.binary_search(r).is_ok() {
+            if raw.binary_search(r).is_ok() || keep.binary_search(r).is_ok() {
                 continue;
             }
             let since = match self.pend.get(r) {
@@ -279,7 +295,7 @@ impl Events {
             }
         }
         // 기다리던 바뀜이 되돌아간 것은 버림
-        self.pend.retain(|r, (a, _)| if *a { raw.binary_search(r).is_ok() } else { raw.binary_search(r).is_err() });
+        self.pend.retain(|r, (a, _)| if *a { raw.binary_search(r).is_ok() } else { raw.binary_search(r).is_err() && keep.binary_search(r).is_err() });
         for r in del {
             self.pend.remove(&r);
             self.rels.remove(&r);
@@ -338,5 +354,29 @@ mod tests {
         assert!(has(0, "next_to", "O4") && !has(1, "on", "S0") && has(5, "on", "S0"));
         assert!(has(6, "held_by", "G0") && !r.iter().any(|x| x.0 == 7 || x.2 == "O7"));
         assert!(!r.iter().any(|x| x.1 == "next_to" && (x.0 == 5 || x.2 == "O5")));
+    }
+
+    #[test]
+    fn next_to_keeps_until_wider_gap() {
+        // 4 cm 틈이면 생기고, 6 cm 로 벌어져도 놓는 틈(7 cm) 안이라 남는다
+        let a = n(0, [0.30, 0.00, 0.02], [0.04, 0.04, 0.04]);
+        let near = n(1, [0.38, 0.00, 0.02], [0.04, 0.04, 0.04]);
+        let mid = n(1, [0.40, 0.00, 0.02], [0.04, 0.04, 0.04]);
+        assert!(relations(&[a, near]).iter().any(|r| r.1 == "next_to"));
+        assert!(!relations(&[a, mid]).iter().any(|r| r.1 == "next_to"));
+        assert!(relations_gap(&[a, mid], NEXT_KEEP).iter().any(|r| r.1 == "next_to"));
+    }
+
+    #[test]
+    fn standing_in_a_mug() {
+        // 머그(9 × 9 × 8 cm) 입구에 선 크레용 상자: 기억에는 테 위 부분만(밑 ≈ 테 높이, 테 위로 6 cm 솟음) → in
+        let mug = n(0, [0.44, 0.20, 0.04], [0.09, 0.09, 0.08]);
+        let box_ = n(1, [0.44, 0.20, 0.11], [0.04, 0.06, 0.06]);
+        let r = relations(&[mug, box_]);
+        assert!(r.iter().any(|x| x.0 == 1 && x.1 == "in" && x.2 == "O0"), "{r:?}");
+        // 접시(20 × 20 × 2 cm) 위 사과는 그대로 on
+        let plate = n(0, [0.30, 0.00, 0.01], [0.20, 0.20, 0.02]);
+        let apple = n(1, [0.30, 0.00, 0.06], [0.07, 0.07, 0.08]);
+        assert!(relations(&[plate, apple]).iter().any(|x| x.0 == 1 && x.1 == "on" && x.2 == "O0"));
     }
 }
