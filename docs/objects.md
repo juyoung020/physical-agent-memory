@@ -92,7 +92,7 @@ The object embedding is compared with every name in the name table (132 names, `
 
 `vocab/indoor.txt` also holds general names (mug, cereal box, crayon box, smartphone, figurine, toy car, jar, vase, …) so a common object has a name that fits it.
 
-A name whose share reaches 0.9 over at least five photos is locked (`name_locked` in `view.json`, kept across restarts); later views no longer change it. A lower bar locked wrong names (bowl → cardboard at 0.75, cereal box → ruler at 0.69; desk names 9/9 → 4/9).
+A name whose share reaches 0.9 over at least five photos is locked (`name_locked` in `view.json`, kept across restarts); later views no longer change it. A lower bar locked wrong names (bowl → cardboard at 0.75, cereal box → ruler at 0.69; desk names 9/9 → 4/9). With RADIO names (`--embed radio`) names are not locked: every keyframe adds one mask vector, so five views came within the first frames, when an object was still a small piece (a mug locked as `bottle cap`); the mean over all masks settles on its own (sim gate `desk`: 10/10 names unlocked against 7/10 and 5/10 locked). Unlocked names change as an object grows and merges, never back to a name shown before: on the four real recordings 0.2 changes per object-minute, in a 30 s sim gate scan about one change per object (desk: 16 changes over 14 objects, 0 back). Holding the shown name until a new name had been best for 2 s, or until it led by 0.005, changed none of these counts and kept the blue mug as `bowl`, so names are shown as they are picked. `ONDEVICE_NAME_DEBUG=1` logs per object the changes, the returns to an earlier name and the time shown (`namechg`).
 
 `pam-arm check` judges names against `arm/scenes/names.txt` (accepted names per sim object, same sense as `arm/gate.sh`).
 

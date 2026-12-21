@@ -261,7 +261,9 @@ fn look_name(names: &[String], vecs: &[f32], e: &[f32]) -> Option<(String, f32)>
 }
 
 /// 이름 굳히기: 사진 벡터 LOCK_VIEWS 장 이상으로 몫 LOCK_P 이상인 이름이 나오면 그 이름으로 굳힌다(다시 볼 때마다 이름이 바뀌지 않게).
-/// 몫 0.6 · 3 장에서 굳히면 틀린 이름(그릇 → cardboard 0.75, 시리얼 상자 → ruler 0.69)도 굳어 desk 이름이 9/9 → 4/9 로 떨어졌다
+/// 몫 0.6 · 3 장에서 굳히면 틀린 이름(그릇 → cardboard 0.75, 시리얼 상자 → ruler 0.69)도 굳어 desk 이름이 9/9 → 4/9 로 떨어졌다.
+/// 사진 인코더 길만: `--embed radio` 는 키프레임마다 마스크 벡터가 하나씩 쌓여 처음 몇 장면의 작은 조각(작은 크기 → bottle cap)이 굳었다
+/// (관문 desk 정답 깊이 굳힘 7/10 · 안 굳힘 10/10). 그 길은 모든 마스크의 평균이 이미 흔들리지 않는다
 pub const LOCK_P: f32 = 0.9;
 pub const LOCK_VIEWS: u32 = 5;
 /// 물체 번호 → 굳힌 이름과 몫
@@ -277,7 +279,7 @@ pub fn name(id: u32, ext: &[f64; 3]) -> Option<(String, f32)> {
     let cos = common::prof::lock(&NAMES, common::prof::W::LockEmbed).as_ref()?.get(&id).cloned()?; // 기준 없이 가장 닮은 이름을 늘 붙임(사용자 결정 26-11-15)
     let n = pick_name(names, &cos, SIZES.get().map_or(&[], |v| v.as_slice()), Some(ext))?;
     let views = NCOUNT.lock().unwrap().as_ref().and_then(|c| c.get(&id).copied()).unwrap_or(0);
-    if n.1 >= LOCK_P && views >= LOCK_VIEWS {
+    if n.1 >= LOCK_P && views >= LOCK_VIEWS && !radio() {
         LOCKED.lock().unwrap().get_or_insert_with(Default::default).insert(id, n.clone());
     }
     Some(n)
@@ -334,10 +336,35 @@ pub fn merge_ids(keep: u32, drop: u32) {
 pub fn restore(id: u32, mean: &[f32], w: f32, locked: Option<(String, f32)>) {
     let s: Vec<f32> = mean.iter().map(|x| x * w.max(1.0)).collect();
     SUMS.lock().unwrap().get_or_insert_with(Default::default).insert(id, s);
-    if let Some(l) = locked {
+    if let Some(l) = locked.filter(|_| !radio()) {
         LOCKED.lock().unwrap().get_or_insert_with(Default::default).insert(id, l);
     }
     publish(id, mean);
+}
+
+/// 화면에 낸 이름 바뀜 기록(ONDEVICE_NAME_DEBUG 끝 줄 `namechg`): 물체 → (낸 이름들(마지막이 지금), 바뀐 횟수, 앞에 낸 이름으로 되돌아간 횟수, 처음 · 마지막 시각)
+type Shown = (Vec<String>, u32, u32, f64, f64);
+static SHOWN: std::sync::Mutex<Option<std::collections::HashMap<u32, Shown>>> = std::sync::Mutex::new(None);
+
+/// 화면(view.json)에 그 물체 이름을 냄
+pub fn note_shown(id: u32, name: &str, t: f64) {
+    let mut g = SHOWN.lock().unwrap();
+    let e = g.get_or_insert_with(Default::default).entry(id).or_insert_with(|| (vec![name.to_string()], 0, 0, t, t));
+    if e.0.last().is_some_and(|l| l != name) {
+        e.1 += 1;
+        if e.0.iter().any(|x| x == name) {
+            e.2 += 1;
+        }
+        e.0.push(name.to_string());
+    }
+    e.4 = t;
+}
+
+/// 물체마다 (번호, 이름 바뀐 횟수, 되돌아간 횟수, 화면에 있은 시간 s)
+pub fn shown_changes() -> Vec<(u32, u32, u32, f64)> {
+    let mut v: Vec<(u32, u32, u32, f64)> = SHOWN.lock().unwrap().as_ref().map_or(vec![], |m| m.iter().map(|(id, e)| (*id, e.1, e.2, e.4 - e.3)).collect());
+    v.sort_unstable_by_key(|x| x.0);
+    v
 }
 
 /// 굳힌 이름이 있나(view.json `name_locked`)
