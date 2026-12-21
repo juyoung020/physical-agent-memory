@@ -2015,10 +2015,7 @@ impl Memory {
                     _ => {}
                 }
                 why("후보");
-                if dbg {
-                    let sig = match (&a.gallery[ra].sig, &b.emb) { (Some(sa), Some(sb)) => format!("{:.2}", crate::ident::dot(sa, sb)), _ => "-".into() };
-                    common::info!("movedbg #{} → #{}: 잇기 후보 생김새 {s:.2} 사진 벡터 {sig}", a.id, b.id);
-                }
+                why("잇기 후보");
                 pairs.push((s, i, j));
             }
         }
