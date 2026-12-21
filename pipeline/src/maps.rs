@@ -523,6 +523,8 @@ pub const MOVE_PIECE_COS: f32 = 0.8;
 /// 옮겨짐 잇기: 이 코사인 아래 짝은 새 물체를 MOVE_WAIT_OBS 번 본 뒤에만(DINOv3 은 다른 물체끼리도 0.6–0.8)
 pub const MOVE_SURE_COS: f32 = 0.85;
 pub const MOVE_WAIT_OBS: u32 = 8;
+/// 빠른 사라짐에 드는 빈 자리 장 수(센서 깊이): 다른 자리에 이을 새 물체가 있을 때
+pub const FAST_GONE_N: f32 = 2.0;
 /// 그 아래 짝에서 새 물체가 옛 물체를 다른 살아 있는 물체보다 이만큼 더 닮아야
 pub const MOVE_MARGIN: f32 = 0.03;
 /// 관측 생김새가 물체 기록과 맞았다고 보는 코사인(look_seg)
@@ -811,6 +813,8 @@ pub struct Memory {
     emb_gen: u64,
     /// 바닥(책상) 칸(BARE_CELL, 가로) → 그 칸을 처음 맨바닥으로 본 장면(n_seg): 새 물체가 전에 비어 있던 자리에 나타났는지(옮겨짐 잇기)
     bare: FastMap<(i32, i32), u32>,
+    /// 빠른 사라짐(옛 자리가 센서 깊이로 한두 장 비고, 다른 자리에 생김새가 맞는 새 물체가 있어 바로 gone 으로 둔 물체 id): 잇기에서 관측을 더 기다리지 않음
+    fast_gone: FastSet<u32>,
     /// 마지막 빈 자리 판정 장면 시각(들고 간 물체의 CARRY_S 재기)
     pub now: f64,
     /// 침입체 판정의 배경 깊이(가만히 선 카메라, [`crate::Bg`])
@@ -823,7 +827,7 @@ pub struct Memory {
 
 impl Memory {
     pub fn new(vox: f64, sup: f64) -> Memory {
-        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), now: 0.0, intr_bg: None, desk: None, hold_seq: 0 }
+        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), fast_gone: FastSet::default(), now: 0.0, intr_bg: None, desk: None, hold_seq: 0 }
     }
 
     /// objs 자리가 바뀐 뒤(지우기) id → 자리 표를 다시
@@ -1881,7 +1885,9 @@ impl Memory {
         let det: Vec<(String, V3, V3)> = objs.iter().filter(|o| seen.contains(&o.id)).map(|o| (o.name.clone(), o.pos, o.extent)).collect();
         // 칸마다 판정(칸 키, 상자 안, 빔이면 true · 닿음이면 false)
         let mut cls: Vec<(u64, bool, bool, bool)> = Vec::new();
-        for o in objs.iter_mut() {
+        // 이 장면에 빈 자리 증거가 늘어난 물체(빠른 사라짐 후보)
+        let mut emptied: Vec<usize> = vec![];
+        for (oi, o) in objs.iter_mut().enumerate() {
             if o.off_desk() || o.carry.is_some() || o.n_obs < ABSENT_MIN_OBS {
                 continue;
             }
@@ -1992,6 +1998,7 @@ impl Memory {
                 // 있다고 본 자리가 아니어도, 떨어진 두 자리를 넣어 LOW_NEED 장에서 검출 없이 책상이 드러나 보이면 없는 것
                 if !o.off_desk() && low_gap > LOW_MIN_GAP * low as f64 && low_past > LOW_AWAY * low_gap {
                     o.absent += 1.0;
+                    emptied.push(oi);
                     match o.absent_cam {
                         None => o.absent_cam = Some(*pwc),
                         Some(c0) => o.absent_spread |= crate::geom::norm(&crate::geom::sub(&c0, pwc)) > ABSENT_SPREAD,
@@ -2006,6 +2013,9 @@ impl Memory {
             } else if free * 10 >= n * 7 {
                 o.absent += 1.0;
                 o.absent_run += 1;
+                if sensor {
+                    emptied.push(oi);
+                }
                 match o.absent_cam {
                     None => o.absent_cam = Some(*pwc),
                     Some(c0) => o.absent_spread |= crate::geom::norm(&crate::geom::sub(&c0, pwc)) > ABSENT_SPREAD,
@@ -2065,11 +2075,106 @@ impl Memory {
                 }
             }
         }
+        // 빠른 사라짐: 센서 깊이로 옛 자리가 FAST_GONE_N 장 비어 보였고, 다른 자리에 그 물체로 이을 새 물체가 이미 있으면 바로 gone
+        // (그 자리가 빈 것 + 생김새 · 크기가 맞는 새 물체 = 옮겨짐. 두 자리 · 같은 자리 다섯 장을 기다리면 손이 옮긴 물체가 30 초 가까이 두 곳에 남았다)
+        for i in emptied {
+            if self.objs[i].off_desk() || self.objs[i].absent < FAST_GONE_N || !(0..self.objs.len()).any(|j| self.move_pair(i, j, true).is_some()) {
+                continue;
+            }
+            let o = &mut self.objs[i];
+            (o.state, o.off_t, o.mdirty) = ("gone", t, true);
+            self.fast_gone.insert(o.id);
+            common::info!("gone: {}#{} 빈 자리 {} 장 + 다른 자리에 같은 물체(빠른 사라짐)", o.name, o.id, o.absent);
+        }
         // 책상 위에 없는 물체가 있으면 장면마다 옮겨짐 잇기(들고 간 물체가 놓이자마자 같은 id 로)
         if self.objs.iter().any(|o| o.off_desk()) {
             self.sync_emb();
             self.link_moved();
         }
+    }
+
+    /// 옛 물체 i → 새 물체 j 옮겨짐 잇기 짝이면 생김새 점수. fast: 옛 자리가 센서 깊이로 막 비어 보인 물체(아직 gone 전이거나 빠른 길로 gone):
+    /// gone 규칙(새 자리가 전에 빈 곳)을 쓰고, 관측을 더 기다리지 않는다
+    fn move_pair(&self, i: usize, j: usize, fast: bool) -> Option<f32> {
+        let (a, b) = (&self.objs[i], &self.objs[j]);
+        let now = self.now;
+        if i == j {
+            return None;
+        }
+        // 새 물체는 옛 물체를 마지막으로 본 뒤에 처음 보였어야. 손이 들고 간 물체(carried: 덮인 뒤 빈 자리)는 옛 물체보다 나중에 처음 보였으면 된다:
+        // 손이 옮기는 동안 옛 물체가 손 안 검출을 받아 새 자리 조각보다 늦게까지 보인다(모델 깊이). 옛 자리에 그대로 있는 쌍둥이는 carried 가 되지 않는다
+        let carried = a.state == "carried" && !fast;
+        let after = if carried { b.segs.first() > a.segs.first() } else { b.segs.first().is_some_and(|&s| s > a.look_seg) };
+        let why = |r: &str| move_dbg(a, b, r);
+        if b.off_desk() || b.carry.is_some() || b.moved_from.is_some() {
+            return None;
+        }
+        if b.n_obs < ABSENT_MIN_OBS || !after {
+            // 생김새가 닮은 짝만 남김(나머지는 너무 많음)
+            if best_rec(a, b).is_some_and(|x| x.0 >= MOVE_DBG_COS) {
+                why(if after { "관측 부족" } else { "옛 물체보다 먼저 보임" });
+            }
+            return None;
+        }
+        // SigLIP2 이름이 둘 다 확실하면(몫 NAME_SURE 이상) 같아야. 집게 뒤로 일부만 보인 조각의 이름(머그 → 판지 · 장난감)은 확실하지 않아 막지 않는다
+        if let (Some(na), Some(nb)) = (crate::embed::name(a.id, &a.extent), crate::embed::name(b.id, &b.extent))
+            && na.1 >= NAME_SURE
+            && nb.1 >= NAME_SURE
+            && na.0 != nb.0
+        {
+            why(&format!("이름 {} ≠ {}", na.0, nb.0));
+            return None;
+        }
+        let sz = |o: &Obj| {
+            let mut xy = [o.extent[0], o.extent[1]];
+            xy.sort_by(|x, y| y.total_cmp(x));
+            [xy[0], xy[1], o.extent[2]]
+        };
+        let (sa, sb) = (sz(a), sz(b));
+        // 새 물체가 옛 물체보다 3 배 넘게 작은 축이 있으면 일부만 보인 조각(집게 뒤로 가려진 채 놓인 물체 · 방에서 한쪽만 본 새 자리): 생김새는 더 엄격히
+        let piece = (0..3).all(|q| sb[q] <= 3.0 * sa[q]) && (0..3).any(|q| sb[q] * 3.0 < sa[q]);
+        if !piece && (0..3).any(|q| { let r = sa[q] / sb[q].max(1e-3); !(1.0 / 3.0..=3.0).contains(&r) }) {
+            why(&format!("크기 {:?} 대 {:?}", sa.map(|x| (x * 100.0).round()), sb.map(|x| (x * 100.0).round())));
+            return None;
+        }
+        if !carried && !arrived(&self.bare, b) {
+            why("새 자리가 전에 빈 곳으로 안 보임");
+            return None;
+        }
+        // 생김새: 새 물체 기록과 옛 물체 기록의 가장 높은 코사인(본 방향이 비슷한 기록을 조금 더 쳐 줌). 둘 다 있을 때만
+        let Some((s, ra)) = best_rec(a, b) else {
+            why(&format!("기록 없음 {} · {}", a.gallery.len(), b.gallery.len()));
+            return None;
+        };
+        if s < if piece { MOVE_PIECE_COS } else { MOVE_COS } {
+            why(&format!("생김새 {s:.2}"));
+            return None;
+        }
+        // 생김새가 아주 닮지 않으면(MOVE_SURE_COS 아래) 새 물체를 MOVE_WAIT_OBS 번 볼 때까지 기다림: 몇 번 본 첫 후보에 바로 잇지 않고
+        // 기록 · 크기가 쌓인 뒤 가장 닮은 후보가 이기게(Office: 4–7 번 본 같은 종류 의자 · 조각에 0.74–0.81 로 잘못 이음)
+        if s < MOVE_SURE_COS && b.n_obs < MOVE_WAIT_OBS && !fast {
+            why("관측을 더 기다림");
+            return None;
+        }
+        // 아주 닮지 않은 짝은 새 물체가 옛 물체를 다른 살아 있는 물체보다 뚜렷이 닮아야(같은 종류가 여럿인 방: 의자 · 책): 아니면 그 종류의 다른 하나일 수 있음
+        if s < MOVE_SURE_COS
+            && let Some((k, c)) = self.objs.iter().enumerate().filter(|(k, c)| *k != j && *k != i && !c.off_desk() && c.n_obs >= ABSENT_MIN_OBS).filter_map(|(k, c)| Some((k, best_rec(c, b)?.0))).max_by(|x, y| x.1.total_cmp(&y.1))
+            && c > s - MOVE_MARGIN
+        {
+            why(&format!("다른 물체 #{} 도 닮음 {c:.3}", self.objs[k].id));
+            return None;
+        }
+        // SigLIP2 확인: 고른 옛 기록의 SigLIP2 와 새 물체 벡터가 분명히 다르면 잇지 않음. 새 물체 벡터가 곧 올 것이면 기다림
+        match (&a.gallery[ra].sig, &b.emb) {
+            (Some(sa), Some(sb)) if crate::ident::dot(sa, sb) < MOVE_SIG_COS => {
+                why(&format!("SigLIP2 {:.2}", crate::ident::dot(sa, sb)));
+                return None;
+            }
+            (Some(_), None) if crate::embed::on() && now - b.first_t < MOVE_SIG_WAIT => return None,
+            _ => {}
+        }
+        why("후보");
+        Some(s)
     }
 
     /// 옮겨짐 잇기: 책상 위에 없는 물체(carried · gone)와, 그 물체를 마지막으로 본 뒤에 처음 생긴 살아 있는 물체 가운데
@@ -2088,81 +2193,11 @@ impl Memory {
         // 후보 옛 물체 = 자리가 빈 것으로 보인 물체(carried · gone: 시선이 책상까지 꿰뚫음). 그 자리에 아직 물체가 보이면 off_desk 가 되지 않으므로
         // 똑같이 생긴 두 물체(쌍둥이 뚜껑)는 둘로 남는다
         for (i, a) in self.objs.iter().enumerate().filter(|(_, o)| o.off_desk() && o.n_obs >= ABSENT_MIN_OBS) {
-            for (j, b) in self.objs.iter().enumerate() {
-                // 새 물체는 옛 물체를 마지막으로 본 뒤에 처음 보였어야. 손이 들고 간 물체(carried: 덮인 뒤 빈 자리)는 옛 물체보다 나중에 처음 보였으면 된다:
-                // 손이 옮기는 동안 옛 물체가 손 안 검출을 받아 새 자리 조각보다 늦게까지 보인다(모델 깊이). 옛 자리에 그대로 있는 쌍둥이는 carried 가 되지 않는다
-                let after = if a.state == "carried" { b.segs.first() > a.segs.first() } else { b.segs.first().is_some_and(|&s| s > a.look_seg) };
-                let why = |r: &str| move_dbg(a, b, r);
-                if b.off_desk() || b.carry.is_some() || b.moved_from.is_some() {
-                    continue;
+            let fast = self.fast_gone.contains(&a.id);
+            for j in 0..self.objs.len() {
+                if let Some(s) = self.move_pair(i, j, fast) {
+                    pairs.push((s, i, j));
                 }
-                if b.n_obs < ABSENT_MIN_OBS || !after {
-                    // 생김새가 닮은 짝만 남김(나머지는 너무 많음)
-                    if best_rec(a, b).is_some_and(|x| x.0 >= MOVE_DBG_COS) {
-                        why(if after { "관측 부족" } else { "옛 물체보다 먼저 보임" });
-                    }
-                    continue;
-                }
-                // SigLIP2 이름이 둘 다 확실하면(몫 NAME_SURE 이상) 같아야. 집게 뒤로 일부만 보인 조각의 이름(머그 → 판지 · 장난감)은 확실하지 않아 막지 않는다
-                if let (Some(na), Some(nb)) = (crate::embed::name(a.id, &a.extent), crate::embed::name(b.id, &b.extent))
-                    && na.1 >= NAME_SURE
-                    && nb.1 >= NAME_SURE
-                    && na.0 != nb.0
-                {
-                    why(&format!("이름 {} ≠ {}", na.0, nb.0));
-                    continue;
-                }
-                let sz = |o: &Obj| {
-                    let mut xy = [o.extent[0], o.extent[1]];
-                    xy.sort_by(|x, y| y.total_cmp(x));
-                    [xy[0], xy[1], o.extent[2]]
-                };
-                let (sa, sb) = (sz(a), sz(b));
-                // 새 물체가 옛 물체보다 3 배 넘게 작은 축이 있으면 일부만 보인 조각(집게 뒤로 가려진 채 놓인 물체 · 방에서 한쪽만 본 새 자리): 생김새는 더 엄격히
-                let piece = (0..3).all(|q| sb[q] <= 3.0 * sa[q]) && (0..3).any(|q| sb[q] * 3.0 < sa[q]);
-                if !piece && (0..3).any(|q| { let r = sa[q] / sb[q].max(1e-3); !(1.0 / 3.0..=3.0).contains(&r) }) {
-                    why(&format!("크기 {:?} 대 {:?}", sa.map(|x| (x * 100.0).round()), sb.map(|x| (x * 100.0).round())));
-                    continue;
-                }
-                if a.state == "gone" && !arrived(&self.bare, b) {
-                    why("새 자리가 전에 빈 곳으로 안 보임");
-                    continue;
-                }
-                // 생김새: 새 물체 기록과 옛 물체 기록의 가장 높은 코사인(본 방향이 비슷한 기록을 조금 더 쳐 줌). 둘 다 있을 때만
-                let Some((s, ra)) = best_rec(a, b) else {
-                    why(&format!("기록 없음 {} · {}", a.gallery.len(), b.gallery.len()));
-                    continue;
-                };
-                if s < if piece { MOVE_PIECE_COS } else { MOVE_COS } {
-                    why(&format!("생김새 {s:.2}"));
-                    continue;
-                }
-                // 생김새가 아주 닮지 않으면(MOVE_SURE_COS 아래) 새 물체를 MOVE_WAIT_OBS 번 볼 때까지 기다림: 몇 번 본 첫 후보에 바로 잇지 않고
-                // 기록 · 크기가 쌓인 뒤 가장 닮은 후보가 이기게(Office: 4–7 번 본 같은 종류 의자 · 조각에 0.74–0.81 로 잘못 이음)
-                if s < MOVE_SURE_COS && b.n_obs < MOVE_WAIT_OBS {
-                    why("관측을 더 기다림");
-                    continue;
-                }
-                // 아주 닮지 않은 짝은 새 물체가 옛 물체를 다른 살아 있는 물체보다 뚜렷이 닮아야(같은 종류가 여럿인 방: 의자 · 책): 아니면 그 종류의 다른 하나일 수 있음
-                if s < MOVE_SURE_COS
-                    && let Some((k, c)) = self.objs.iter().enumerate().filter(|(k, c)| *k != j && *k != i && !c.off_desk() && c.n_obs >= ABSENT_MIN_OBS).filter_map(|(k, c)| Some((k, best_rec(c, b)?.0))).max_by(|x, y| x.1.total_cmp(&y.1))
-                    && c > s - MOVE_MARGIN
-                {
-                    why(&format!("다른 물체 #{} 도 닮음 {c:.3}", self.objs[k].id));
-                    continue;
-                }
-                // SigLIP2 확인: 고른 옛 기록의 SigLIP2 와 새 물체 벡터가 분명히 다르면 잇지 않음. 새 물체 벡터가 곧 올 것이면 기다림
-                match (&a.gallery[ra].sig, &b.emb) {
-                    (Some(sa), Some(sb)) if crate::ident::dot(sa, sb) < MOVE_SIG_COS => {
-                        why(&format!("SigLIP2 {:.2}", crate::ident::dot(sa, sb)));
-                        continue;
-                    }
-                    (Some(_), None) if crate::embed::on() && now - b.first_t < MOVE_SIG_WAIT => continue,
-                    _ => {}
-                }
-                why("후보");
-                why("잇기 후보");
-                pairs.push((s, i, j));
             }
         }
         if pairs.is_empty() {
@@ -3327,6 +3362,40 @@ mod tests {
         let g = run(&[new]);
         assert_eq!(g.iter().position(|&s| s == Some("carried")), Some(LOW_NEED as usize - 1), "{g:?}");
         assert!(run(&[MUG, new]).iter().all(|&s| s == Some("seen")), "검출만 빠진 물체는 남음");
+    }
+
+    #[test]
+    fn moved_object_relinks_as_soon_as_its_old_place_is_seen_empty() {
+        // 센서 깊이, 가만히 선 카메라: 머그를 손이 옮김(덮임 못 봄) → 새 자리에 생김새가 같은 물체 → 옛 자리 빔 FAST_GONE_N 장에 같은 id 로 이음
+        // (전에는 LOW_NEED 장 빔 + CARRY 를 기다림)
+        let cam = [0.3, 0.0, 0.35];
+        let new: (V3, V3) = ([0.3, 0.16, 0.05], MUG.1);
+        let mut m = mem_with(MUG.0, MUG.1);
+        let old = m.objs[0].id;
+        m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 }];
+        let mut look = |m: &mut Memory, b: &[(V3, V3)], seen: &[u32], i: usize| {
+            let crate::depth::Depth::M(d) = ray_depth(&cam, b, 0.002, i as u64 + 1) else { unreachable!() };
+            let d = crate::depth::Depth::Raw { d: d.iter().map(|z| (z * 1000.0) as u16).collect::<Vec<_>>().into(), per_m: 1000.0 };
+            m.n_seg += 1;
+            m.check_missing(&seen.iter().copied().collect(), TK, &DOWN, &cam, &d, TW, TH, 0.0, None, 60.0 + i as f64);
+        };
+        look(&mut m, &[MUG], &[old], 0);
+        let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.95).into()), jaw: 0.0, px: 4000, sig: None };
+        for i in 0..ABSENT_MIN_OBS {
+            m.n_seg += 1;
+            m.update("object", 0.9, &box_surface(new.0, new.1), 0.3, 61.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, Some(cam), Some(&l));
+        }
+        let fresh = m.objs.iter().find(|o| o.id != old).unwrap().id;
+        let mut n = 0;
+        while m.objs.iter().any(|o| o.id == fresh) && n < 8 {
+            n += 1;
+            look(&mut m, &[new], &[fresh], n);
+        }
+        assert_eq!(n, FAST_GONE_N as usize, "옛 자리 빔 두 장에 이음");
+        let live: Vec<&Obj> = m.objs.iter().filter(|o| !o.off_desk()).collect();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].id, old);
+        assert!((live[0].pos[1] - 0.16).abs() < 0.02, "새 자리");
     }
 
     #[test]
