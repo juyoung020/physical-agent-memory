@@ -396,9 +396,10 @@ pub const VOL_IN: f32 = 0.8;
 pub const VOL_COS: f32 = 0.6;
 /// 안에 든 조각(함께 보였어도 합침): 작은 쪽 굳은 칸이 큰 쪽 칸과 같은 몫 · 생김새 코사인
 pub const NEST_OVL: f32 = 0.8;
-/// 담긴 물체: 큰 쪽 윗면 위로 솟은 높이(m) · 이 생김새 코사인 미만이면 합치지 않음
+/// 솟은 물체: 다른 쪽 윗면 위로 솟은 높이(m) · 그 윗면 아래로 내려와도 되는 바닥(m) · 이 생김새 코사인 미만이면 합치지 않음
 pub const RIM_OUT: f64 = 0.015;
 pub const RIM_COS: f32 = 0.9;
+pub const RIM_LOW: f64 = 0.02;
 /// 중심이 먼 물체에 칸 겹침만으로 붙일 때 관측 칸 가운데 그 물체 굳은 칸이어야 하는 몫
 const FIND_SOLID: f64 = 0.5;
 /// 책상 판: 마스크가 평균으로 책상 생김새와 DESK_COS 이상 닮고, 마스크 DESK_FRAC 이상이 DESK_COS 를 넘고, 높이가 DESK_H 이하인 물체.
@@ -2008,6 +2009,10 @@ impl Memory {
                     _ => {}
                 }
                 why("후보");
+                if dbg {
+                    let sig = match (&a.gallery[ra].sig, &b.emb) { (Some(sa), Some(sb)) => format!("{:.2}", crate::ident::dot(sa, sb)), _ => "-".into() };
+                    common::info!("movedbg #{} → #{}: 잇기 후보 생김새 {s:.2} 사진 벡터 {sig}", a.id, b.id);
+                }
                 pairs.push((s, i, j));
             }
         }
@@ -2359,13 +2364,12 @@ fn same_thing(a: &Obj, b: &Obj, _inter: usize, _sup: f64) -> bool {
     }
     let (ovl, adj, iou) = surface(a, b);
     let cos = look_cos(a, b);
-    // 담긴 물체: 작은 쪽이 큰 쪽 가로 상자 안에 서서 큰 쪽 윗면보다 RIM_OUT 넘게 솟았고 생김새가 아주 닮지는 않으면(RIM_COS 미만) 두 물체
-    // (clutter gt: 흰 머그 안에 세운 크레용 상자가 머그에 합쳐졌다). 물체의 손잡이 · 차 바퀴 같은 부분은 그 물체 윗면 위로 솟지 않는다
-    {
-        let (big, small) = if a.support.len() >= b.support.len() { (a, b) } else { (b, a) };
-        let inside = (0..2).all(|k| (small.pos[k] - big.pos[k]).abs() <= big.extent[k] / 2.0);
-        let out = (small.pos[2] + small.extent[2] / 2.0) - (big.pos[2] + big.extent[2] / 2.0);
-        if inside && out > RIM_OUT && cos.is_none_or(|c| c < RIM_COS) {
+    // 솟은 물체: 한쪽이 다른 쪽 윗면 언저리(RIM_LOW 아래까지)에서 시작해 그 윗면보다 RIM_OUT 넘게 솟았고 생김새가 아주 닮지는 않으면(RIM_COS 미만) 두 물체
+    // (clutter gt: 흰 머그 안에 세운 크레용 상자의 테 위 부분 조각들이 머그 옆면 조각에 붙었다). 손잡이 · 바퀴 같은 부분은 그 물체 윗면 위로 솟지 않는다
+    for (lo, hi) in [(a, b), (b, a)] {
+        let top = |o: &Obj| o.pos[2] + o.extent[2] / 2.0;
+        let bottom = |o: &Obj| o.pos[2] - o.extent[2] / 2.0;
+        if bottom(hi) >= top(lo) - RIM_LOW && top(hi) > top(lo) + RIM_OUT && cos.is_none_or(|c| c < RIM_COS) {
             return false;
         }
     }
@@ -2376,7 +2380,7 @@ fn same_thing(a: &Obj, b: &Obj, _inter: usize, _sup: f64) -> bool {
         && c >= NEST_COS
         && a.n_obs.min(b.n_obs) >= MERGE_OBS
     {
-        common::info!("merge(nest): #{}({} 회) {:?} + #{}({} 회) {:?} 표면 겹침 {ovl:.2} 생김새 {c:.2}", a.id, a.n_obs, a.pos.map(|x| (x * 1000.0).round()), b.id, b.n_obs, b.pos.map(|x| (x * 1000.0).round()));
+        common::info!("merge(nest): #{}({} 회) {:?} + #{}({} 회) {:?} 표면 겹침 {ovl:.2} 생김새 {c:.2} · 크기 {:?} · {:?}", a.id, a.n_obs, a.pos.map(|x| (x * 1000.0).round()), b.id, b.n_obs, b.pos.map(|x| (x * 1000.0).round()), a.extent.map(|x| (x * 1000.0).round()), b.extent.map(|x| (x * 1000.0).round()));
         return true;
     }
     if together_n(a, b) >= APART_N {
@@ -2394,7 +2398,7 @@ fn same_thing(a: &Obj, b: &Obj, _inter: usize, _sup: f64) -> bool {
         None => iou >= SURF_IOU || (vol >= VOL_IN && within(&union_ext(a, b), PIECE_MAX)),
     };
     if ok {
-        common::info!("merge: #{}({} 회) {:?} + #{}({} 회) {:?} 표면 겹침 {ovl:.2} 맞닿음 {adj:.2} IoU {iou:.2} 생김새 {}", a.id, a.n_obs, a.pos.map(|x| (x * 1000.0).round()), b.id, b.n_obs, b.pos.map(|x| (x * 1000.0).round()), cos.map_or("-".to_string(), |c| format!("{c:.2}")));
+        common::info!("merge: #{}({} 회) {:?} + #{}({} 회) {:?} 표면 겹침 {ovl:.2} 맞닿음 {adj:.2} IoU {iou:.2} 생김새 {} · 크기 {:?} · {:?}", a.id, a.n_obs, a.pos.map(|x| (x * 1000.0).round()), b.id, b.n_obs, b.pos.map(|x| (x * 1000.0).round()), cos.map_or("-".to_string(), |c| format!("{c:.2}")), a.extent.map(|x| (x * 1000.0).round()), b.extent.map(|x| (x * 1000.0).round()));
     }
     ok
 }
@@ -3230,6 +3234,35 @@ mod tests {
         let (oa, ob) = (&m.objs[m.at[&a] as usize], &m.objs[m.at[&b] as usize]);
         assert_eq!(together_n(oa, ob), 0);
         assert_eq!(m.merge_pass_with(&|_| Some(at_cos(1.0))), 1);
+    }
+
+    #[test]
+    fn object_rising_above_anothers_top_stays_apart_unless_it_looks_the_same() {
+        // 아래 물체(높이 3 칸) 윗면 위에 맞닿아 한 칸 솟은 물체(그릇에 세운 상자): 덜 닮으면(0.82) 둘, 아주 닮으면(0.95, 한 물체의 위 · 아래 조각) 하나
+        let obs = |m: &mut Memory, xs: std::ops::Range<i32>, zs: std::ops::Range<i32>, v: &[f32]| {
+            m.n_seg += 1;
+            let mut pts = vec![];
+            for x in xs.clone() {
+                for y in 0..4 {
+                    for z in zs.clone() {
+                        pts.push(([x as f64 * 0.04 + 0.02, y as f64 * 0.04 + 0.02, z as f64 * 0.04 + 0.02], [128u8, 128, 128]));
+                    }
+                }
+            }
+            let l = crate::ident::Look { track: 0, hint: None, proto: Some(v.to_vec().into()), jaw: 0.0, px: 5000, sig: None };
+            m.update("object", 0.9, &pts, 1.0, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l))
+        };
+        for (c, want) in [(0.82, 0), (0.95, 1)] {
+            let mut m = Memory::new(0.012, 0.04);
+            let a = obs(&mut m, 0..5, 0..3, &at_cos(1.0));
+            let b = obs(&mut m, 1..4, 3..4, &at_cos(c));
+            assert_ne!(a, b);
+            for _ in 0..3 {
+                obs(&mut m, 0..5, 0..3, &at_cos(1.0));
+                obs(&mut m, 1..4, 3..4, &at_cos(c));
+            }
+            assert_eq!(m.merge_pass_with(&|id| Some(if id == a { at_cos(1.0) } else { at_cos(c) })), want, "cos {c}");
+        }
     }
 
     #[test]
