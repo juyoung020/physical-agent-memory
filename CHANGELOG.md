@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- Names bolt, screw, nut, keypad, toothpaste, tube, chopsticks, eraser and usb stick in the name table.
 - The viewer's text search finds RADIO-named objects by picture with SigLIP2-giant name and phrase vectors made ahead of time (English and Korean), without a text tower ([docs/identity.md](docs/identity.md#names-from-the-same-radio-pass)).
 - The lab1126 trolley replay levels its map with the recording's IMU and puts the floor at the trolley's camera height ([docs/realbench.md](docs/realbench.md#gravity-and-floor-height-datareallab1126-not-in-git)).
 - One setup guide from a fresh clone on Windows to the sim demo and the real arm's live map ([docs/setup.md](docs/setup.md)).
@@ -177,6 +178,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- Cable, paper and toothpaste keep their names when only a piece is seen (lower size bounds 2, 3 and 5 cm).
 - Names with `--embed radio` pool the masks on the GPU: 2 ms a keyframe instead of 66–94 ms on the CPU.
 - **호환 변경:** the arm model is in the repository (`kin/so101/so101_task_robot.xml`, its meshes fetched by `pam-arm models fetch`) and is the default `--robot` in place of `~/skillarm/models/so101/so101_task_robot.xml`.
 - `pam-arm camera` finds `realsense2.dll` in the RealSense SDK 2.0 install folder without `PAM_REALSENSE`.
@@ -333,6 +335,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- Objects carried over from the last run are named again instead of showing `object` until they are seen.
 - The desk viewer's map follows the camera at frame rate where something changed: while the wrist camera rests, a hand or an object that came, went or moved replaces the map there and nothing is drawn over the rest (switch "Live changes", on by default; it was off for the arm).
 - `ondevice --help` (and `-h`, or no arguments) lists every command and option; a missing `--out` is a one-line message instead of a crash.
 - A flat object (chopstick sleeve, paper) that was seen for long is no longer forgotten as a ghost as soon as it is taken away, so it can be linked to its new place.

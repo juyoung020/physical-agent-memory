@@ -130,3 +130,12 @@ keys
 lunch box
 crayon box: a box of crayons; a small cardboard box of crayons
 smartphone: a smartphone lying flat on a desk; a mobile phone
+bolt: a metal bolt; a hex head bolt; a threaded steel bolt
+screw: a metal screw; a small steel screw
+nut: a metal hex nut; a steel nut for a bolt
+keypad: a numeric keypad with buttons; a calculator keypad
+toothpaste: a tube of toothpaste
+tube: a squeeze tube; a plastic tube of cream
+chopsticks: a pair of chopsticks; chopsticks in a paper wrapper
+eraser: a rubber eraser
+usb stick: a usb flash drive

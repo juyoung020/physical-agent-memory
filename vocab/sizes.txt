@@ -14,13 +14,13 @@ cabinet 0.4 2.5
 drawer 0.3 1
 book 0.1 0.4
 notebook 0.1 0.35
-paper 0.1 0.5
+paper 0.03 0.5
 cardboard 0.1 1
 box 0.04 1
 bag 0.15 0.7
 backpack 0.3 0.6
 plastic bag 0.15 0.6
-cable 0.1 2
+cable 0.02 2
 charger 0.03 0.15
 phone 0.1 0.3
 headphones 0.12 0.25
@@ -132,3 +132,12 @@ keys 0.03 0.15
 lunch box 0.15 0.3
 crayon box 0.08 0.16
 smartphone 0.1 0.18
+bolt 0.01 0.1
+screw 0.005 0.08
+nut 0.005 0.04
+keypad 0.06 0.2
+toothpaste 0.05 0.22
+tube 0.05 0.25
+chopsticks 0.18 0.3
+eraser 0.02 0.07
+usb stick 0.03 0.08

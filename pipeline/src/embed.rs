@@ -208,12 +208,22 @@ fn read_voc(path: &str, opt: &str) -> (Vec<String>, Vec<f32>) {
 pub fn load_vocab(path: &str) -> Vec<String> {
     let (names, v) = read_voc(path, "--vocab");
     let _ = VOCAB.set((names.clone(), v));
+    renamed();
     names
 }
 
 /// 구조물 판정 표(`--structural`)를 읽어 둔다
 pub fn load_structural(path: &str) {
     let _ = STRUCT_VOCAB.set(read_voc(path, "--structural"));
+    renamed();
+}
+
+/// 표를 읽기 전에 벡터가 들어온 물체(지난 실행에서 이어받은 기억)도 이름 · 구조물 판정을 다시 고른다
+fn renamed() {
+    let means: Vec<(u32, std::sync::Arc<[f32]>)> = MEANS.lock().unwrap().as_ref().map_or(vec![], |(m, _)| m.iter().map(|(id, v)| (*id, v.clone())).collect());
+    for (id, mean) in means {
+        name_and_structure(id, &mean);
+    }
 }
 
 /// 구조물 판정: 표에서 가장 닮은 낱말이 STRUCTURAL 중 하나이고 p ≥ STRUCT_MIN_P 이면 그 낱말
@@ -379,18 +389,7 @@ pub fn weight(id: u32) -> Option<f32> {
 
 /// 평균 방향이 바뀐 물체: 이름 · 구조물 판정을 다시 고르고, 병합이 가져갈 평균 · 바뀐 기록에 남김
 fn publish(id: u32, mean: &[f32]) {
-    if let Some((_, vecs)) = VOCAB.get() {
-        let c = std::sync::Arc::new(cosines(vecs, mean));
-        common::prof::lock(&NAMES, common::prof::W::LockEmbed).get_or_insert_with(Default::default).insert(id, c);
-    }
-    if let Some((names, vecs)) = STRUCT_VOCAB.get() {
-        let mut g = common::prof::lock(&STRUCTS, common::prof::W::LockEmbed);
-        let m = g.get_or_insert_with(Default::default);
-        match look_structure(names, vecs, mean) {
-            Some(s) => m.insert(id, s),
-            None => m.remove(&id),
-        };
-    }
+    name_and_structure(id, mean);
     // 병합도 같은 평균 방향을 본다(한 장의 흔들림에 덜 휘둘림)
     let mut g = common::prof::lock(&MEANS, common::prof::W::LockEmbed);
     let (means, log) = g.get_or_insert_with(Default::default);
@@ -398,6 +397,23 @@ fn publish(id: u32, mean: &[f32]) {
     let s = GEN.load(std::sync::atomic::Ordering::Acquire) + 1; // 리셋해도 이어 감(기억이 가진 순번이 거꾸로 가지 않게)
     log.push((s, id));
     GEN.store(s, std::sync::atomic::Ordering::Release);
+}
+
+/// 평균 방향으로 이름표 코사인 · 구조물 판정을 다시 고른다
+fn name_and_structure(id: u32, mean: &[f32]) {
+    // 표와 폭이 다른 벡터(다른 모델로 만든 지난 기억)는 이름 · 구조물을 고르지 않음
+    if let Some((_, vecs)) = VOCAB.get().filter(|(n, v)| v.len() == n.len() * mean.len()) {
+        let c = std::sync::Arc::new(cosines(vecs, mean));
+        common::prof::lock(&NAMES, common::prof::W::LockEmbed).get_or_insert_with(Default::default).insert(id, c);
+    }
+    if let Some((names, vecs)) = STRUCT_VOCAB.get().filter(|(n, v)| v.len() == n.len() * mean.len()) {
+        let mut g = common::prof::lock(&STRUCTS, common::prof::W::LockEmbed);
+        let m = g.get_or_insert_with(Default::default);
+        match look_structure(names, vecs, mean) {
+            Some(s) => m.insert(id, s),
+            None => m.remove(&id),
+        };
+    }
 }
 
 /// 리셋: 물체 id 가 처음부터 다시 쓰이므로 id 별 이름·벡터 합을 비운다
@@ -1423,6 +1439,27 @@ mod tests {
         assert_eq!(pick_name(&names, &cos, &sizes, Some(&[0.03, 0.02, 0.04])).unwrap().0, "box");
         // 맞는 크기면 감점 없음
         assert_eq!(sizes[1].unwrap().penalty(&[0.1, 0.08, 0.1]), 0.0);
+    }
+
+    /// 이어받은 기억: 이름표를 읽기 전에 들어온 벡터(restore)도 표를 읽으면 이름이 생기고, 새 벡터 없이(쉬는 자세 · 책상 안 보임) 몇 번을
+    /// 물어도 그대로다
+    #[test]
+    fn restored_names_survive_without_new_views() {
+        let dir = std::env::temp_dir().join(format!("pam_voc_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.voc");
+        let mut b = b"SGVOC 1 2 4\nbolt\npaper\n".to_vec();
+        for v in [[1f32, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]] {
+            b.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+        }
+        std::fs::write(&p, b).unwrap();
+        let mean = [0.9f32, 0.1, 0.0, 0.0];
+        restore(9001, &mean, 3.0, None);
+        load_vocab(p.to_str().unwrap());
+        for _ in 0..5 {
+            assert_eq!(name(9001, &[0.02, 0.02, 0.01]).map(|n| n.0).as_deref(), Some("bolt"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
