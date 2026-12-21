@@ -189,7 +189,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The desk seen between the gripper jaws is no longer mapped as an object.
 - Flat patches of desk or shadow that look like the desk are no longer kept as objects.
 - A small object standing next to a larger one keeps its own id instead of joining the larger one through faint cells a shared mask once left there.
-- A part of an object that the segmenter gives together with the whole object (overlapping masks in one frame), or as a separate mask that shares half its space with the object, merges into it.
+- A part of an object that the segmenter gives together with the whole object (overlapping masks in one frame) can merge into it.
 - An object moved by a hand keeps its id when only a part of it is visible at the new place (beside the jaws): the move link accepts a part of a carried object with a stricter appearance bar, and part names that are not sure no longer block it.
 - Identity propagation runs on a 36 × 36 grid pooled from the shared RADIO pass.
 - With RADIO → SAM 3 masks, object identity uses the same RADIO pass (DINOv3-7B head on the 72 × 72 grid of the 1152² run): one RADIO a frame instead of two.
