@@ -82,7 +82,7 @@ Same id from the first look to the new place, 2 mm from where the cap was set do
 | `moved_away` (hand carries the white mug off screen, frames 70–125) | old place empty after 7 s, no `moved` | `carried` at 7.9 s, nothing live at the old place, 0 `moved` | O2 |
 | `moved_away` | blue mug, tape, triceratops kept | blue mug O0, tape O1 kept; the triceratops is never mapped | |
 | `moved_away`, model depth | the same | `gone` at 13.4 s, 0 `moved`; blue mug and tape kept, triceratops not mapped | O6 |
-| `moved_carry` (hand moves the white mug 14 cm in view) | same id at the new place | `moved` (by unseen) at 12.5 s, 5 cm off the true place (only the part beside the parked jaws is mapped) | O2 |
+| `moved_carry` (hand moves the white mug 14 cm in view) | same id at the new place | `moved` at 12.5 s; the piece on the other side of the parked jaws joins it: 4 mm from the true place, 8.6 × 11.3 × 7.6 cm | O2 |
 | `clutter` (18 objects, three identical blue mugs) | no `moved`, three mugs three ids | 0 `moved`, mugs O20, O24, O45 | |
 | `clutter` | triceratops `in` the bowl | `O27 in O7` | |
 | `clutter` | crayon box `in` the white mug | the two are one memory object (O69), so no `in` | |
