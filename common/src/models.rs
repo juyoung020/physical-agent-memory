@@ -41,7 +41,10 @@ pub fn main_checkout(root: &Path) -> Option<PathBuf> {
     let gitdir = if gitdir.is_absolute() { gitdir } else { root.join(gitdir) };
     let common = std::fs::read_to_string(gitdir.join("commondir")).map(|c| c.trim().to_string()).unwrap_or_else(|_| "../..".into());
     let common = gitdir.join(common);
-    let main = common.canonicalize().unwrap_or(common).parent()?.to_path_buf();
+    // canonicalize 는 Windows 에서 \\?\ 접두 경로를 내고, MuJoCo 는 그 경로의 메쉬를 못 연다: 접두를 뗀다
+    let c = common.canonicalize().unwrap_or(common);
+    let c = c.to_string_lossy().strip_prefix(r"\\?\").map(PathBuf::from).unwrap_or(c);
+    let main = c.parent()?.to_path_buf();
     main.join("Cargo.toml").is_file().then_some(main)
 }
 

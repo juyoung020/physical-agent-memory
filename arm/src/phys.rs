@@ -1551,6 +1551,27 @@ mod tests {
 
     /// 팔 메쉬(`pam-arm models fetch`)가 있을 때만: 배율 1 · 옮김 0 섭동 세계는 기본 세계와 판정이 같고, 옮긴 세계는 물체가 그만큼 옮겨 놓인다
     #[test]
+    fn arm_world_loads_from_a_worktree_without_meshes() {
+        // 이 시험은 git worktree 에서도 돈다: kin::robot_xml 이 메쉬가 모두 있는 저장소(본 저장소)를 골라 물리 장면이 메쉬를 연다.
+        // 메쉬를 받은 저장소가 하나도 없으면(새 클론) 건너뜀
+        let roots = kin::data_roots();
+        let Some(robot) = kin::robot_xml_in(&roots) else {
+            eprintln!("메쉬 있는 저장소 없음(찾은 곳 {roots:?}): 건너뜀");
+            return;
+        };
+        assert_eq!(kin::robot_xml(), robot);
+        let w = arm_world(&robot_text(&robot).unwrap(), &robot);
+        assert!(w.is_ok(), "물리 장면 읽기 실패: {:?}", w.err());
+        // 메쉬가 빠진 가짜 worktree 뿌리만으로는 고르지 않음
+        let t = std::env::temp_dir().join(format!("pam_wt_{}", std::process::id()));
+        std::fs::create_dir_all(t.join("kin").join("so101").join("assets")).unwrap();
+        std::fs::copy(&robot, t.join("kin").join("so101").join("so101_task_robot.xml")).unwrap();
+        assert!(kin::robot_xml_in(std::slice::from_ref(&t)).is_none());
+        assert_eq!(kin::robot_xml_in(&[t.clone(), robot.parent().unwrap().parent().unwrap().parent().unwrap().to_path_buf()]), Some(robot.clone()));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
     fn identity_perturbation_matches_nominal() {
         let robot = kin::robot_xml();
         if kin::load(&robot).is_err() {
