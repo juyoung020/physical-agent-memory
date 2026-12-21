@@ -33,7 +33,8 @@ OUTPUT
   --quiet                fewer log lines
 
 MAP
-  --floor-z m            desk height in the world z of the stream (arm streams: -0.015)
+  --floor-z m            desk height in the world z of the stream (arm streams: -0.015); on an arm stream the desk
+                         surface is then measured from depth and the measured height is used (docs/objects.md)
   --scene-vox m          point map cell (default 0.01; desk: 0.002)
   --min-depth m          nearest depth used (default 0.2; wrist camera: 0.1)
   --max-depth m          farthest depth used (default 4.0; desk: 1.2)

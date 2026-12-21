@@ -97,6 +97,20 @@ A name whose share reaches 0.9 over at least five photos is locked (`name_locked
 
 `pam-arm check` judges names against `arm/scenes/names.txt` (accepted names per sim object, same sense as `arm/gate.sh`).
 
+## Desk height
+
+On an arm stream with `--floor-z`, the desk surface is measured from depth in every mapped frame (`pipeline/src/desk.rs`): depth points every 8 pixels are taken to the map, and of the 1 mm height bins within ±20 mm of `--floor-z` the lowest peak (3-bin window) holding at least 150 points and 15 % of the frame's depth points is that frame's desk. The desk height used for the desk band of every object (and its shape completion and mesh) is the median of the last 31 frame values; after 8 frames a value more than 4 mm from that median is left out (a frame that sees only a box top). Frames without enough desk keep the last value. The coordinates of the map stay those of `--floor-z`. The log prints the height when it first comes and whenever it moves by 1 mm, with the tilt of a plane fitted to the same points:
+
+```
+desk plane measured: z -14.1 mm in the stream frame (--floor-z -15.0 mm, +0.9 mm), tilt 0.2°, 950 points, 31 frames
+```
+
+| Stream (2026-12-21) | Measured desk |
+|---|---|
+| sim `gate_desk`, true depth (desk at −15.0 mm) | −15.2 mm, tilt 0.1° |
+| sim `gate_desk`, DA3 depth | −14.7 mm, tilt 0.6° |
+| real `cap260` (D435) | −15.5 … −12.7 mm over the recording, tilt 0.2–0.6° |
+
 ## Numbers (2026-12-17, DA3 recordings, `pam-arm check`)
 
 Names right / judged, extra objects. `pv` is the `pam-arm view pick --pick 0` stream (scan + pick).

@@ -177,6 +177,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- On an arm stream the desk height is measured from depth (the lowest dense flat surface near `--floor-z`) and logged; objects are cut from the measured desk instead of the fixed `--floor-z` ([docs/objects.md](docs/objects.md#desk-height)).
 - **호환 변경:** the arm model is in the repository (`kin/so101/so101_task_robot.xml`, its meshes fetched by `pam-arm models fetch`) and is the default `--robot` in place of `~/skillarm/models/so101/so101_task_robot.xml`.
 - `pam-arm camera` finds `realsense2.dll` in the RealSense SDK 2.0 install folder without `PAM_REALSENSE`.
 - A missing model file, arm mesh, sim object, MuJoCo or CUDA Toolkit stops with one line naming the file and the command that fetches it.
