@@ -1190,7 +1190,7 @@ impl Server {
             text_enc: std::sync::OnceLock::new() });
         learn_hosts(&bind);
         // 다른 프로그램이 이 포트를 이미 들으면(주소가 달라 bind 가 되는 경우 포함) 누구인지 알리고 끝냄
-        if let Some(m) = common::port::busy(port) {
+        if let Some(m) = common::port::busy(&bind, port) {
             eprintln!("cannot listen on {bind}:{port}: {m}");
             std::process::exit(1);
         }

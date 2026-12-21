@@ -4260,7 +4260,7 @@ fn main() {
     }
     let a = args(&argv);
     // --serve 포트를 다른 프로그램이 쓰면 모델을 읽기 전에 알리고 끝냄
-    if let Some(m) = a.serve.as_ref().and_then(|c| common::port::busy(c.port)) {
+    if let Some(m) = a.serve.as_ref().and_then(|c| common::port::busy(&c.bind, c.port)) {
         eprintln!("ondevice: --serve: {m}");
         std::process::exit(1);
     }

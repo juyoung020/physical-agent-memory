@@ -69,7 +69,7 @@ pub fn run(v: &[String]) -> Result<(), String> {
     if !calib.is_file() {
         return Err(format!("calibration file missing: {}\nnext: {}", calib.display(), crate::calib::NEXT));
     }
-    if let Some(m) = common::port::busy(o.port) {
+    if let Some(m) = common::port::busy(o.bind.as_deref().unwrap_or("127.0.0.1"), o.port) {
         return Err(format!("viewer {m} (--port)"));
     }
     let od_exe = crate::scan::ondevice_exe();

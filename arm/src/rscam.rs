@@ -146,8 +146,20 @@ impl Rs {
         }
         let m = unsafe { CStr::from_ptr((self.get_error_message)(e)) }.to_string_lossy().into_owned();
         unsafe { (self.free_error)(e) };
-        Err(format!("{what}: {m}"))
+        match udev_hint(&m).filter(|_| cfg!(target_os = "linux")) {
+            Some(h) => Err(format!("{what}: {m}; {h}")),
+            None => Err(format!("{what}: {m}")),
+        }
     }
+}
+
+/// 리눅스에서 udev 규칙 없이 D435 를 열 때 librealsense 가 내는 오류(장치 권한 없음)면 할 일
+fn udev_hint(m: &str) -> Option<&'static str> {
+    let l = m.to_ascii_lowercase();
+    (l.contains("failed to set power state") || l.contains("permission denied")).then_some(
+        "your user cannot open the D435: install the RealSense udev rules (`sudo ./scripts/setup_udev_rules.sh` in the librealsense source folder, \
+         which writes /etc/udev/rules.d/99-realsense-libusb.rules), then unplug and replug the camera (docs/setup.md, section 5)",
+    )
 }
 
 /// 사진 서버(카메라 쪽 프로토콜 한 곳): 실물 D435(`run`)와 쌍둥이 팔(`crate::twin`)이 같이 쓴다.
@@ -473,5 +485,16 @@ pub fn run(v: &[String]) -> Result<(), String> {
         let Some((rgb, depth)) = grab(&rs, pipe, queue)? else { continue };
         // 찍은 시각 = 내놓는 시각 − CAM_LAG_S(publish 가 JPEG 로 줄인 뒤 정함)
         frames.publish(None, &rgb, depth)?;
+    }
+}
+
+#[cfg(test)]
+mod udev_tests {
+    #[test]
+    fn names_the_udev_fix_for_permission_errors() {
+        let h = super::udev_hint("xioctl(VIDIOC_S_FMT) failed, errno=13 Last Error: Permission denied").unwrap();
+        assert!(h.contains("setup_udev_rules.sh") && h.contains("99-realsense-libusb.rules"));
+        assert!(super::udev_hint("failed to set power state").is_some());
+        assert!(super::udev_hint("No device connected").is_none());
     }
 }
