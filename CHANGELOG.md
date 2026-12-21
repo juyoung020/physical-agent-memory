@@ -12,6 +12,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Object identity from C-RADIOv4-SO400M patch features (own CUDA port with the SigLIP2-g, DINOv3-7B and SAM3 adaptor heads from one forward pass): mask tracks carried from keyframe to keyframe, a per-object appearance gallery, and the same colour per object id in the overlay frames and the viewer ([docs/identity.md](docs/identity.md)).
 - `gpu::vit::Vit::open_at`: RADIO at another input size with the official SAM3 resize (1152 × 1152 gives the raw `sam3` trunk features SAM3 takes).
 - `PAM_OVERLAY_DIR`: per keyframe a side-by-side picture (masks by frame index | by memory object id) and an `ids.jsonl` line.
+- `pam-arm pick-real --place <x mm> <y mm>` carries the picked object to another spot and sets it down there.
 - Every segmentation mask carries its number within the frame (`Det::id`, kept with the keyframe), the handle for linking masks between keyframes.
 - `pam-infer` runs SAM 3 detection and masks from a given backbone feature map (`infer::sam3`, `segment_feat`): the slot for C-RADIOv4's `sam3` adaptor, matching the official sam3-radio reference ([docs/sam3.md](docs/sam3.md)).
 - `pam-infer` SAM 3 makes masks without a prompt (`everything`: point grid on the tracker's mask decoder, SAM 2 automatic mask generator defaults).
