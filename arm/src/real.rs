@@ -471,8 +471,23 @@ pub fn pick(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Gr
     Ok(r)
 }
 
-/// 옮겨 놓기 한 칸의 관절 최대 차(틱): 50 Hz 에서 초당 약 300 틱(26°)
+/// 옮겨 놓기 한 칸의 관절 최대 차(틱): 50 Hz 에서 꼭대기 초당 약 300 틱(26°)
 const CARRY_STEP: f64 = 6.0;
+
+/// 든 자세 a → b 관절 직선, 최소 저크 시간 곡선(멈춤에서 출발해 멈춤으로): 꼭대기 한 칸이 CARRY_STEP.
+/// 같은 빠르기로 곧장 출발하면 첫 칸부터 어깨가 부하 672 · 차 39 틱으로 충돌 정지했다(쌍둥이 팔, 258 → 180 mm)
+fn carry_line(a: &[f64; 6], b: &[f64; 6]) -> Vec<[f64; 6]> {
+    // 최소 저크 s(t) = 10t³ − 15t⁴ + 6t⁵ 의 꼭대기 기울기 1.875
+    let d = (0..5).map(|k| (b[k] - a[k]).abs()).fold(0.0, f64::max);
+    let n = ((1.875 * d / CARRY_STEP).ceil() as usize).max(1);
+    (0..=n)
+        .map(|i| {
+            let t = i as f64 / n as f64;
+            let s = t * t * t * (10.0 - 15.0 * t + 6.0 * t * t);
+            std::array::from_fn(|k| a[k] + (b[k] - a[k]) * s)
+        })
+        .collect()
+}
 
 /// 놓을 자리(at, m)의 계획: 쉬는 자세(start)에서 그 자리 물체를 집는 계획(물리 검증 · 섭동 관문). 집기 전에 세운다
 fn place_plan(dir: &Path, robot_xml: &Path, robot: &Robot, t: &Target, at: [f64; 2], start: &[f64; 6], log: &mut Vec<Value>) -> Result<([f64; 2], Plan), String> {
@@ -494,9 +509,7 @@ fn place_at(arm: &mut dyn Arm, p2: &Plan, dir: &Path, path: &mut Path_, log: &mu
     let held = here[5];
     let mut goal = *lift2.last().ok_or("놓기 계획에 들기 없음")?;
     goal[5] = held;
-    let n = (0..5).map(|k| (goal[k] - here[k]).abs()).fold(0.0, f64::max) / CARRY_STEP;
-    let n = (n.ceil() as usize).max(1);
-    let carry: Vec<[f64; 6]> = (0..=n).map(|i| std::array::from_fn(|k| here[k] + (goal[k] - here[k]) * i as f64 / n as f64)).collect();
+    let carry = carry_line(&here, &goal);
     path.forward(arm, &carry, log, "carry")?;
     // 놓기 계획의 들기 · 닫기를 거꾸로: 들린 높이에서 곧게 내려놓고 벌린다(집게 명령은 내려가는 동안 쥔 값)
     let mut down: Vec<[f64; 6]> = lift2.iter().rev().copied().collect();
@@ -608,6 +621,16 @@ mod tests {
         fn photo(&mut self) -> Result<Photo, String> {
             Err("사진 없음".into())
         }
+    }
+
+    #[test]
+    fn carry_starts_and_ends_at_rest() {
+        let (a, b) = ([2074.0, 2098.0, 2015.0, 3098.0, 2014.0, 1601.0], [2050.0, 1900.0, 2300.0, 3000.0, 2014.0, 1601.0]);
+        let c = carry_line(&a, &b);
+        assert_eq!((c[0], *c.last().unwrap()), (a, b));
+        let step = |i: usize| (0..5).map(|k| (c[i + 1][k] - c[i][k]).abs()).fold(0.0, f64::max);
+        let steps: Vec<f64> = (0..c.len() - 1).map(step).collect();
+        assert!(steps.iter().all(|&s| s <= CARRY_STEP + 1e-9) && steps[0] < 0.5 && steps[steps.len() - 1] < 0.5, "{steps:?}");
     }
 
     #[test]
