@@ -5,7 +5,7 @@
 //! - 동작 · 상태: [`crate::motion`] 그대로(키 보간 · 집게 실행기 · 충돌 정지 · 정착 · 토크 끔이 실물 서보 서버와 같은 코드). 다른 것은 서보 줄([`TwinBus`])뿐.
 //! - 서보 줄: 물리 세계가 벽시계에 맞춰 2 ms 단계로 돈다(따로 스레드). 서보 = 시뮬 전체와 같은 서보 모델(`dynamics::ServoSim`,
 //!   arm/calib/so101_dyn.json: 지연 · 데드밴드 · 마찰)에 STS3215 의 정수 틱 목표 · 토크 상한(집게 쥘 때 70 %) · 토크 끔을 건 것.
-//!   읽기 = 물리 관절각을 정수 틱으로, 부하 = 구동기 힘 ÷ 힘 한계 × 1000.
+//!   읽기 = 물리 관절각을 정수 틱으로, 부하 = 실물 STS3215 부하 레지스터(펌웨어 출력 듀티)의 법칙 [`LOAD_LAW`]을 그 오차 · 속도에.
 //! - 카메라: 초당 15 장, 그 순간 물리의 팔 · 물체 자세로 640 × 480 컬러 · 정답 깊이를 그려 D435 처럼 망가뜨린 깊이(`depth::d435_sim`)와 함께
 //!   실물 카메라가 찍고서 내놓기까지 걸리는 만큼(rscam::CAM_LAG_S) 늦게 [`crate::rscam::Frames`](실물 카메라 서버와 같은 코드)로 낸다.
 //! - 관절 영점 보정(`--calib`, 기본 arm/calib/so101.json)은 클라이언트와 같은 값을 쓴다: 틱 = 물리 참각 − 영점.
@@ -19,17 +19,30 @@ pub const HELP: &str = "pam-arm twin <장면.txt> [--arm host:port] [--robot <MJ
   실물 팔 서버(서보 상태 · 카메라 · 서보 동작)와 같은 프로토콜을 물리 · 시뮬 렌더로 낸다. 기본 --arm 127.0.0.1:17755
   (상태 17755 · 카메라 17756 · 동작 17757). 실물 클라이언트는 --arm 127.0.0.1:17755 로 붙는다(예: pam-arm pick-real 169 5 --shape cup --go --arm 127.0.0.1:17755)";
 
+/// 실물 STS3215 부하 레지스터(0–1000) = |a · 오차(틱) − b · 속도(틱/s)|, 1000 에서 자름, 토크 끄면 0: 관절마다 (a, b).
+/// 실물 기록 둘(data/servo_trace/1797860231110 · 1797854707413, 같은 판의 훑기 8100 읽기)에 맞춘 값, 잔차 8–13(부하 p95 56–216).
+/// 오차 = 서보가 받은 마지막 목표 − 읽은 자리, 속도 = 읽은 자리의 변화(LOAD_V_DT 넘는 간격). 구동기 힘 ÷ 힘 한계로 내면 같은 명령에서 실물의 2–3 배였다
+/// (어깨 들기 최대 703 대 324, 실물은 오차 1 틱에 8.65, 쌍둥이는 23.6)
+pub const LOAD_LAW: [(f64, f64); 6] = [(9.31, 0.421), (8.51, 0.379), (8.43, 0.313), (8.81, 0.328), (8.91, 0.443), (8.91, 0.443)];
+/// 속도를 재는 최소 간격(s): 실물 기록의 읽기 간격(20 ms 마다). 더 촘촘한 읽기는 앞 속도를 그대로(정수 틱 차를 짧은 시간으로 나누면 튐)
+const LOAD_V_DT: f64 = 0.015;
+
+/// 부하 레지스터 값: e · v 는 틱 · 틱/s
+pub fn load_reg(k: usize, e: f64, v: f64) -> u16 {
+    let (a, b) = LOAD_LAW[k];
+    (a * e - b * v).abs().round().min(1000.0) as u16
+}
+
 /// 카메라 주기(s): D435 초당 15 장
 const FRAME_S: f64 = 1.0 / rscam::FPS as f64;
 
-/// 서보 줄과 물리 스레드가 나누는 값: 명령(목표 · 토크 · 집게 상한)과 마지막 단계의 관절각 · 구동기 힘
+/// 서보 줄과 물리 스레드가 나누는 값: 명령(목표 · 토크 · 집게 상한)과 마지막 단계의 관절각
 struct Io {
     /// 목표(물리 참각 rad)
     goal: [f64; 6],
     on: bool,
     grip_frac: f64,
     q: [f64; 6],
-    force: [f64; 6],
 }
 
 /// 물리 세계로 된 서보 줄
@@ -37,17 +50,28 @@ pub struct TwinBus {
     io: Arc<Mutex<Io>>,
     /// 관절 영점 보정(rad): 틱 = 참각 − 이것
     off: [f64; 6],
-    /// 구동기 힘 한계(N·m): 부하 1000 = 이것
-    lim: [f64; 6],
+    /// 속도를 잰 앞 읽기(시각, 틱)와 그 속도(틱/s): 부하 레지스터의 속도
+    prev: Option<(Instant, [f64; 6])>,
+    vel: [f64; 6],
 }
 
 impl motion::Bus for TwinBus {
     fn read_all(&mut self) -> Option<([u16; 6], [u16; 6])> {
         let io = self.io.lock().unwrap();
-        let t = kin::ticks_from_model(&self.off, &io.q);
-        let pos = t.map(|x| x.round().clamp(0.0, 4095.0) as u16);
-        let load = std::array::from_fn(|k| (io.force[k].abs() / self.lim[k] * 1000.0).round().min(1000.0) as u16);
-        Some((pos, load))
+        let pos = kin::ticks_from_model(&self.off, &io.q).map(|x| x.round().clamp(0.0, 4095.0));
+        let goal = kin::ticks_from_model(&self.off, &io.goal);
+        let now = Instant::now();
+        match self.prev {
+            Some((t0, _)) if (now - t0).as_secs_f64() < LOAD_V_DT => {}
+            Some((t0, p0)) => {
+                self.vel = std::array::from_fn(|k| (pos[k] - p0[k]) / (now - t0).as_secs_f64());
+                self.prev = Some((now, pos));
+            }
+            None => self.prev = Some((now, pos)),
+        }
+        let v = self.vel;
+        let load = std::array::from_fn(|k| if io.on { load_reg(k, goal[k] - pos[k], v[k]) } else { 0 });
+        Some((pos.map(|x| x as u16), load))
     }
     fn sync_goal(&mut self, g: &[u16; 6]) {
         self.io.lock().unwrap().goal = kin::model_from_ticks(&self.off, &g.map(|x| x as f64));
@@ -106,11 +130,9 @@ fn physics(ps: Arc<Mutex<phys::PhysScene<'static>>>, io: Arc<Mutex<Io>>, arm: Ar
                 (busy, busy_max) = (busy + s, busy_max.max(s));
                 n += 1;
             }
-            let (q, f) = (w.arm(), w.arm_force());
+            let q = w.arm();
             drop(w);
-            let mut io = io.lock().unwrap();
-            io.q = q;
-            io.force = f;
+            io.lock().unwrap().q = q;
         }
         if el - t_rep >= 30.0 {
             let k = (n - n_rep).max(1) as f64;
@@ -187,15 +209,14 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     let mut robot = kin::load(&robot_xml)?;
     robot.apply_calib(&opt("--calib").map(PathBuf::from).unwrap_or_else(crate::calib::default_path))?;
     let off = robot.joint_offset;
-    let lim = phys::servo_limits(&phys::robot_text(&robot_xml)?);
     let sc = sim::load_scene(&scene)?;
     let model: &'static phys::Model = Box::leak(Box::new(phys::Model::new(&robot_xml, &sc)?));
     let q0 = kin::model_from_ticks(&off, &crate::real::REST);
     let ps = phys::PhysScene::new(model, &q0)?;
     let q = ps.arm();
     let ps = Arc::new(Mutex::new(ps));
-    let io = Arc::new(Mutex::new(Io { goal: q, on: false, grip_frac: 1.0, q, force: [0.0; 6] }));
-    let arm = motion::Arm::new(TwinBus { io: io.clone(), off, lim }, motion::open_log(&log_path)?);
+    let io = Arc::new(Mutex::new(Io { goal: q, on: false, grip_frac: 1.0, q }));
+    let arm = motion::Arm::new(TwinBus { io: io.clone(), off, prev: None, vel: [0.0; 6] }, motion::open_log(&log_path)?);
     // 동작마다 기록: 로그 옆 twin_trace/(실물 servo_trace 와 같은 형식, pam-arm sysid check 로 실물과 견준다)
     arm.trace_to(Path::new(&log_path).parent().unwrap_or(Path::new(".")).join("twin_trace"), serde_json::Value::Null);
     {
@@ -221,4 +242,16 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     arm.log(&format!("twin ready {} scene {}", addr.state, scene.display()));
     eprintln!("쌍둥이 팔: {} · 상태 {} · 카메라 {} · 동작 {} · 로그 {log_path}", Path::new(&scene).display(), addr.state, addr.camera, addr.motion);
     arm.poll_forever()
+}
+
+#[cfg(test)]
+mod tests {
+    /// 실물 기록의 부하: 어깨 들기가 목표에 40 틱 뒤처진 채 멈춰 있으면 약 340, 따라가는 중(같은 쪽으로 300 틱/s)이면 줄고, 1000 에서 자름
+    #[test]
+    fn load_follows_the_real_register_law() {
+        assert_eq!(super::load_reg(1, 40.0, 0.0), 340);
+        assert_eq!(super::load_reg(1, 40.0, 300.0), 227);
+        assert_eq!(super::load_reg(1, -40.0, -300.0), 227);
+        assert_eq!(super::load_reg(2, 500.0, 0.0), 1000);
+    }
 }

@@ -978,12 +978,6 @@ impl<'m> PhysScene<'m> {
         self.servo.run(&mut self.w, &self.idx, n)
     }
 
-    /// 팔 구동기 힘(N·m, 마지막 단계 기준, 힘 한계로 자른 값)
-    pub fn arm_force(&self) -> [f64; 6] {
-        let f = self.w.actuator_force();
-        std::array::from_fn(|k| f[self.idx.u[k]])
-    }
-
     /// 자리 잡은 뒤 물체 i 가 옮겨 간 거리(m)
     fn moved(&self, i: usize) -> f64 {
         kin::norm(kin::sub(self.pose(i).0, self.rest[i].0))
