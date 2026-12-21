@@ -1,14 +1,20 @@
-//! 책상 동적 씬그래프 판정(`sgcheck <기억 폴더> [--scene <장면.txt>] [--moved x0,y0:x1,y1] [--from s]`): 기억 폴더의 사건 기록(events.jsonl)과
+//! 책상 동적 씬그래프 판정(`sgcheck <기억 폴더> [--scene <장면.txt>] [--moved x0,y0:x1,y1] [--from s] [--expect <기대 파일>]`): 기억 폴더의 사건 기록(events.jsonl)과
 //! 끝 그래프(view.json graph)를 읽어
-//! - 사건 줄거리(자리 흔들림 pos 는 뺌, 시각은 첫 사건부터 초)와 관계 바뀜 수(분당),
+//! - 사건 줄거리(자리 흔들림 pos 는 뺌, 시각은 첫 사건부터 초)와 관계 바뀜 수(분당, 1 분 넘게 있던 물체마다 분당: 가운데 값 · 1 넘는 물체 수 · 가장 많은 셋),
 //! - --scene: 끝 장면의 진짜 물체마다 5 cm 안 살아 있는 기억 물체와 그 받침 관계(on S0 이어야 함), 진짜 물체에 안 붙은 살아 있는 기억 물체(덤),
 //! - --moved: 옛 자리(x0, y0 mm)에 있던 물체 id 가 쥠(held) → 옮김(moved) → 새 자리(x1, y1 mm)에 같은 id 로 살아 있나, 옛 자리 비움, 끝 관계
 //!   를 JSON 한 줄로 낸다. --from: 이 시각(초, 첫 사건 기준) 뒤 사건만 옮김 판정에 씀.
+//! - --expect: 기대 파일(한 줄에 하나, 자리는 m, 시각은 스트림 초)을 차례로 보고 줄마다 (기대, 얻은 시각, id, 맞음)을 낸다. 자리는 8 cm 안:
+//!   `gone x y [after t]` 그 자리 물체가 carried/gone/forget 이 되고(t 뒤) 끝에 그 자리에 살아 있는 물체 없음 ·
+//!   `held x y` 그 자리 물체가 held 가 됨 · `kept x y` 끝에 그 자리에 살아 있는 물체가 있고 그 id 에 moved 사건 없음(kept 끼리 id 가 다름) ·
+//!   `rel x y <관계> x2 y2|desk` 끝 그래프에 두 자리 물체 사이 그 관계 · `moved x0 y0 x1 y1` 옛 자리 물체 id 가 새 자리에 살아 있음 · `no_moved` moved 사건이 하나도 없음
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
 /// 같은 자리로 보는 가로 거리(m)
 const NEAR: f64 = 0.05;
+/// --expect 의 같은 자리(m): pam-arm moved 판정표와 같음(머그처럼 10 cm 가까운 물체가 집게 옆으로 일부만 보여 가운데가 비켜도)
+const EXPECT_NEAR: f64 = 0.08;
 
 fn xy(v: &Value) -> Option<[f64; 2]> {
     Some([v.get(0)?.as_f64()?, v.get(1)?.as_f64()?])
@@ -74,9 +80,25 @@ fn main() {
     }
     let live = |o: &Value| !matches!(o["state"].as_str(), Some("gone") | Some("carried"));
     let n_rel = evs.iter().filter(|e| e["ev"] == "rel").count();
+    // 관계 깜빡임: 물체마다 그 물체가 주어인 관계 바뀜 수 ÷ 그 물체가 기억에 있던 분(처음 사건 → 지워짐 또는 끝), 1 분 넘게 있던 물체만
+    let mut life: HashMap<u64, (f64, f64, usize)> = HashMap::new();
+    for e in &evs {
+        let (Some(id), Some(t)) = (e["id"].as_u64(), e["t"].as_f64()) else { continue };
+        let l = life.entry(id).or_insert((t, t_end, 0));
+        if e["ev"] == "forget" {
+            l.1 = t;
+        }
+        if e["ev"] == "rel" {
+            l.2 += 1;
+        }
+    }
+    let mut per: Vec<(u64, f64)> = life.iter().filter(|(_, l)| l.1 - l.0 >= 60.0).map(|(id, l)| (*id, l.2 as f64 / ((l.1 - l.0) / 60.0))).collect();
+    per.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let med = per.get(per.len() / 2).map(|x| (x.1 * 100.0).round() / 100.0);
+    let worst: Vec<Value> = per.iter().rev().take(3).map(|x| json!([x.0, (x.1 * 100.0).round() / 100.0])).collect();
     let minutes = ((t_end - t0) / 60.0).max(1e-6);
     let mut out = json!({"mem": mem, "seconds": t_end - t0, "events": evs.len(), "rel_changes": n_rel, "rel_changes_per_min": (n_rel as f64 / minutes * 10.0).round() / 10.0,
-        "live_objects": objs.values().filter(|o| live(o)).count(), "edges": edges.iter().map(|e| format!("{} {} {}", e.0, e.2, e.1)).collect::<Vec<_>>()});
+        "live_objects": objs.values().filter(|o| live(o)).count(), "rel_changes_per_object_min": {"objects": per.len(), "median": med, "over_1": per.iter().filter(|x| x.1 > 1.0).count(), "worst": worst}, "edges": edges.iter().map(|e| format!("{} {} {}", e.0, e.2, e.1)).collect::<Vec<_>>()});
     // 진짜 장면과 견줌
     if let Some(sc) = opt("--scene") {
         let truth = scene_objs(&sc);
@@ -136,5 +158,80 @@ fn main() {
         });
         out["moved"] = res.unwrap_or_else(|| json!({"error": "no live object at the old place before the move", "before": at.iter().filter(|s| s.1.1).map(|(id, s)| json!([id, (s.0[0] * 1000.0).round(), (s.0[1] * 1000.0).round()])).collect::<Vec<_>>()}));
     }
+    if let Some(f) = opt("--expect") {
+        out["expect"] = expect(&f, &evs, &objs, &edges);
+    }
     println!("{}", serde_json::to_string(&out).unwrap());
+}
+
+/// 기대 파일 판정(모듈 설명). 시각은 사건 기록의 t 그대로(시뮬 스트림 초)
+fn expect(path: &str, evs: &[Value], objs: &HashMap<u64, &Value>, edges: &[(String, String, String)]) -> Value {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let live = |o: &Value| !matches!(o["state"].as_str(), Some("gone") | Some("carried"));
+    let pos = |o: &Value| xy(&o["pos"]);
+    // 끝에 그 자리 가까운 살아 있는 물체(가장 가까운 것) · 그 자리 둘레 살아 있는 물체 모두
+    let live_at = |p: [f64; 2]| objs.values().filter(|o| live(o)).filter_map(|o| Some((o["id"].as_u64()?, dist(pos(o)?, p)))).filter(|x| x.1 < EXPECT_NEAR).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0);
+    let near_ids = |p: [f64; 2]| -> Vec<String> {
+        objs.values().filter(|o| live(o)).filter(|o| pos(o).is_some_and(|q| dist(q, p) < EXPECT_NEAR)).filter_map(|o| o["id"].as_u64()).map(|id| format!("O{id}")).collect()
+    };
+    // 사건 기록으로 그 자리에 처음 생긴 물체 id
+    let first_at = |p: [f64; 2]| evs.iter().find(|e| e["ev"] == "new" && xy(&e["pos"]).is_some_and(|q| dist(q, p) < EXPECT_NEAR)).and_then(|e| e["id"].as_u64());
+    let t_of = |id: u64, ev: &[&str], after: f64| evs.iter().find(|e| e["id"].as_u64() == Some(id) && e["t"].as_f64().unwrap_or(0.0) >= after && ev.contains(&e["ev"].as_str().unwrap_or(""))).and_then(|e| e["t"].as_f64());
+    let mut kept_ids = vec![];
+    let mut rows = vec![];
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        let f = |i: usize| w.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(f64::NAN);
+        let row = match w[0] {
+            "gone" => {
+                let p = [f(1), f(2)];
+                let after = if w.get(3) == Some(&"after") { f(4) } else { f64::NEG_INFINITY };
+                let id = first_at(p);
+                let t = id.and_then(|id| t_of(id, &["carried", "gone", "forget"], after));
+                let end = live_at(p);
+                json!({"check": l, "id": id, "got_t": t, "live_at_end": end, "ok": t.is_some() && end.is_none()})
+            }
+            "held" => {
+                let p = [f(1), f(2)];
+                let id = first_at(p);
+                let t = id.and_then(|id| t_of(id, &["held"], f64::NEG_INFINITY));
+                json!({"check": l, "id": id, "got_t": t, "ok": t.is_some()})
+            }
+            "kept" => {
+                let p = [f(1), f(2)];
+                let id = live_at(p);
+                let moved = id.is_some_and(|id| evs.iter().any(|e| e["id"].as_u64() == Some(id) && e["ev"] == "moved"));
+                let dup = id.is_some_and(|id| kept_ids.contains(&id));
+                if let Some(id) = id {
+                    kept_ids.push(id);
+                }
+                json!({"check": l, "id": id, "ok": id.is_some() && !moved && !dup, "moved": moved, "same_id_as_another": dup})
+            }
+            "rel" => {
+                // 그 자리 둘레 물체들 가운데 어느 짝이든 그 관계면 맞음(그릇과 그 속 물체처럼 같은 자리의 둘도)
+                let a = near_ids([f(1), f(2)]);
+                let b = if w.get(4) == Some(&"desk") { vec!["S0".to_string()] } else { near_ids([f(4), f(5)]) };
+                let r = w.get(3).copied().unwrap_or("");
+                let hit = edges.iter().find(|e| e.2 == r && a.contains(&e.0) && b.contains(&e.1) && e.0 != e.1);
+                let have: Vec<String> = edges.iter().filter(|e| a.contains(&e.0) && e.2 != "next_to").map(|e| format!("{} {} {}", e.0, e.2, e.1)).collect();
+                json!({"check": l, "edge": hit.map(|e| format!("{} {} {}", e.0, e.2, e.1)), "ok": hit.is_some(), "relations_here": have})
+            }
+            "moved" => {
+                let (p0, p1) = ([f(1), f(2)], [f(3), f(4)]);
+                let id = first_at(p0);
+                let t = id.and_then(|id| t_of(id, &["moved"], f64::NEG_INFINITY));
+                let end = id.and_then(|id| objs.get(&id)).and_then(|o| pos(o));
+                let ok = t.is_some() && end.is_some_and(|e| dist(e, p1) < EXPECT_NEAR) && live_at(p0).is_none();
+                json!({"check": l, "id": id, "got_t": t, "end_mm": end.map(|e| [(e[0] * 1000.0).round(), (e[1] * 1000.0).round()]), "ok": ok})
+            }
+            "no_moved" => {
+                let n = evs.iter().filter(|e| e["ev"] == "moved").count();
+                json!({"check": l, "moved_events": n, "ok": n == 0})
+            }
+            _ => json!({"check": l, "error": "unknown"}),
+        };
+        rows.push(row);
+    }
+    let ok = rows.iter().filter(|r| r["ok"] == true).count();
+    json!({"passed": ok, "total": rows.len(), "rows": rows})
 }
