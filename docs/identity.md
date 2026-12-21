@@ -75,15 +75,17 @@ The shared pass switches ids slightly more often (1.58 vs 1.31 a minute per obje
 
 | recording | RADIO `siglip2-g` | SigLIP2-base photo encoder |
 |---|---|---|
-| rec_1797676668 | 3/3 | 0/3 |
+| rec_1797676668 | 2/3 | 0/3 |
 | rec_1797681090 | 8/8 | 1/9 |
 | rec_1797694824 | 4/7 | 6/8 |
-| rec_1797748402 | 8/10 | 2/10 |
-| all | 23/28 (82 %) | 9/30 (30 %) |
+| rec_1797748402 | 7/9 | 2/10 |
+| all | 21/27 (78 %) | 9/30 (30 %) |
 
-RADIO names the charger, cables, cardboard box, tube and papers that SigLIP2-base called battery, toy car, mouse, glass, bag, speaker, wallet and knife; the blue bottle cap of `cap260` and of the twin is `bottle cap` (raw cosine 0.042 against 0.027 for `plate`). Wrong RADIO names: a cardboard box and a battery pack under paper read as `paper`, a box under a cable as `cable`, the keypad as `remote control`. The 1225-name table, names without descriptions, a stricter (≥ 0.5) or widened (one patch) mask, and mixing in the pooled box around the mask change none of these. The RADIO column uses the size prior of [objects.md](objects.md#names) (longest side and flat ratio; a thinnest-side range turned 7 of these 28 names wrong, and no size prior at all leaves 22 of 28).
+RADIO names the charger, cables, cardboard box, tube and papers that SigLIP2-base called battery, toy car, mouse, glass, bag, speaker, wallet and knife; the blue bottle cap of `cap260` and of the twin is `bottle cap` (raw cosine 0.042 against 0.027 for `plate`). Wrong RADIO names: a cardboard box and a battery pack under paper read as `paper`, boxes under a cable as `cable`, a printed sheet as `box`, the keypad as `remote control`. The 1225-name table, names without descriptions, a stricter (≥ 0.5) or widened (one patch) mask, and mixing in the pooled box around the mask change none of these. The RADIO column uses the size prior of [objects.md](objects.md#names) (longest side and flat ratio). Re-picking the names of one replay's objects from their stored vectors: 23/28 with this prior, 22/28 with none, 16/28 with a thinnest-side range added.
 
-**Cost** (RTX 5070 Ti shared, 640 × 480 photos, every frame segmented): pooling all masks of a keyframe takes 66–98 ms on the segmentation thread (rayon, 4 ms of it the per-frame logits); the main thread is unchanged (median 5–7 ms a frame against 6–7 ms with SigLIP2-base). The SigLIP2-base encoder no longer runs (34–37 ms of CPU per object photo, 52–125 photos a recording). GPU memory is the same: the segmenter's RADIO already computed the `siglip2-g` head.
+**`cap260`** (real stream, 2591 keyframes, the same objects in both runs): of the eight objects that can be told, RADIO names 7 (bottle cap, calculator, battery, cable, charger, charger box, cup) and SigLIP2-base 4 (it calls the charger `camera`, the charger box `router`, the cup `speaker`); both miss a black terminal block (`bottle cap` / `phone`).
+
+**Cost** (RTX 5070 Ti shared, 640 × 480 photos, every frame segmented): `Map::pool_many` pools all masks of a keyframe together, so the value, output and MLP weights (94 MB) are read once a frame instead of once a mask: 80 masks of 150 patches take 39 ms on the CPU (a single mask alone 2.7 ms), the per-frame logits 3 ms. This runs on the segmentation thread; the main thread is unchanged (`cap260` median 8.8 ms a frame, 7.2 ms with SigLIP2-base). The SigLIP2-base encoder no longer runs (35 ms of CPU per object photo, 570 photos on `cap260`). GPU memory is the same: the segmenter's RADIO already computed the `siglip2-g` head.
 
 The viewer's text search encodes the query with the SigLIP2-base text tower; it reads names, and object vectors only when they are 768 wide, so in this mode it searches by name.
 
