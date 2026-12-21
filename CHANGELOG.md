@@ -218,6 +218,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - A flat object (paper, notebook, flat bag) no longer takes a neighbouring object, and an object carried by the arm keeps its id when it merges with a piece at its new place.
 - Neighbouring objects on a desk no longer chain into one large object (paper sheets, a bag and a razor on a white desk; a tape roll beside a flat bag).
 - Flat patches of desk or shadow that look like the desk are no longer kept as objects.
+- The inside floor of a mug or bowl seen from above is no longer kept as a separate flat object.
 - A small object standing next to a larger one keeps its own id instead of joining the larger one through faint cells a shared mask once left there.
 - A part of an object that the segmenter gives together with the whole object (overlapping masks in one frame) can merge into it.
 - An object moved by a hand keeps its id when only a part of it is visible at the new place (beside the jaws): the move link accepts a part of a carried object with a stricter appearance bar, and part names that are not sure no longer block it.
@@ -361,8 +362,11 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Fixed
 - `pam-arm movebench` stops with the object and the reason when its gripper never held the object, instead of scoring a move that did not happen.
 - `pam-arm live`, `movebench` and `scan` take the next free viewer port when the default one is taken by another program, and say which; a port given with `--port` (`--ports`) still stops the run when it is taken.
+- `pam-arm scan` marks its model-depth stream as model depth, so sim runs measure the model-depth rules.
+- Two separate objects a few centimetres apart no longer merge into one.
 - An object the arm sets down shows at its new place at once: its map points travel with it instead of waiting about 10 s for the camera to look there again. The gripped object is the whole thing, not a loose fragment of it or the paper beside it.
 - Programs built in a git worktree find the models, arm meshes and sim objects of the main checkout.
+- With model depth, objects nobody touched no longer go missing after a few frames where the depth model fills them in with the desk.
 - Gate runs started side by side no longer delete or overwrite each other's streams and memories.
 - Programs built in a git worktree find the models, arm meshes and sim objects of the main checkout, and load the arm's physics scene from there.
 - A thin rim in the gripper (a tape roll) counts as a grasp in the live map, by the gripper load: the object leaves its old place at once and keeps its id at the new one.

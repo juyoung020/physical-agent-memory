@@ -136,6 +136,8 @@ A flat larger object (height under a quarter of its shorter side: a sheet of pap
 
 When two objects merge, the id that stays is the one of the object the gripper held most recently (`held_seq`), else the older one (`first_t`), else the one seen more often: an object carried by the arm keeps its id when it merges with a piece found at its new place.
 
+Two objects whose raw point cells (6 mm) are more than 3 cm apart (`GAP_ANY`) never merge, and the surface and touching rules need a pair of raw cells within 1 cm (`GAP_TOUCH`): the coarse support cells (2 cm) of young objects reach a neighbouring cell, so a blue bottle cap and a blue box 45 mm apart looked touching (contact 1.00) and merged into one 147 mm object.
+
 Apart from nested pieces, objects detected as separate masks in the same frame at least twice (`APART_N`) are never merged. A frame counts only when the two masks do not overlap: when at least half of the smaller mask lies inside the other (`MASK_NEST`), the segmenter gave an object and a part of it (the point grid returns the whole, part and sub-part masks of each point), so that frame is left out. Identical mugs side by side have disjoint masks and keep counting, and held objects merge with nothing until released.
 
 ## Moved objects
