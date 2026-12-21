@@ -479,22 +479,27 @@ pub const DESK_H: f64 = 0.015;
 pub const DESK_FRAC: f32 = 0.8;
 /// 책상 판으로 지우기 전에 볼 마스크 수
 const DESK_N: u32 = 3;
-/// 그릇 안 바닥: 평평한 조각(높이 ≤ DESK_H)이 더 높은 물체(높이 3 배 이상) 가로 상자 안(1 cm 여유)에 있고 그 윗면 아래이며,
-/// 바닥이 그 물체 바닥 위이고, 그 물체 가로 넓이의 FLOOR_AREA 이상이면 머그 · 그릇 안쪽 바닥을 위에서 본 판(clutter gt 파란 머그 안 '그릇' 두 개).
-/// 동전처럼 작은 물건 · 머그 밑 받침(바닥이 머그 바닥보다 아래)은 남음
+/// 그릇 안 바닥 · 구멍: 납작한 조각(높이 DESK_H 이하, 또는 그 물체 높이의 ⅓ 이하)의 날 점 칸 FLOOR_IN 이상이 더 높은 물체(높이 3 배 이상)의
+/// 가로 상자 안(1 cm 여유)에 있고, 그 윗면 아래이며, 그 물체 가로 넓이의 FLOOR_AREA 이상이면 머그 · 그릇 안 바닥이나 테이프 롤 구멍으로 보인 책상
+/// (clutter gt 파란 머그 안 '그릇' 두 개 · 22 mm 머그 바닥, cover_white 실물 테이프 롤 구멍 48 × 58 × 10 mm '전선'). 바닥 높이는 보지 않는다:
+/// 구멍 속 책상은 롤 바닥과 같은 높이. 동전처럼 작은 물건 · 머그 밖으로 삐져나온 받침은 남음
 const FLOOR_AREA: f64 = 0.25;
+const FLOOR_IN: f64 = 0.8;
 fn container_floor(o: &Obj, objs: &[Obj]) -> bool {
-    if o.extent[2] > DESK_H || o.n_obs < DESK_N || o.carry.is_some() {
+    if o.n_obs < DESK_N || o.carry.is_some() || o.cells.is_empty() {
         return false;
     }
     objs.iter().any(|c| {
         c.id != o.id
             && !c.off_desk()
             && c.extent[2] >= 3.0 * o.extent[2]
-            && (0..2).all(|k| (o.pos[k] - c.pos[k]).abs() + o.extent[k] / 2.0 <= c.extent[k] / 2.0 + 0.01)
+            && o.extent[2] <= DESK_H.max(c.extent[2] / 3.0)
             && o.pos[2] + o.extent[2] / 2.0 <= c.pos[2] + c.extent[2] / 2.0
-            && o.pos[2] - o.extent[2] / 2.0 >= c.pos[2] - c.extent[2] / 2.0
             && o.extent[0] * o.extent[1] >= FLOOR_AREA * c.extent[0] * c.extent[1]
+            && {
+                let inside = o.cells.values().filter(|v| (0..2).all(|k| (v.sum[k] as f64 / v.n.max(1) as f64 - c.pos[k]).abs() <= c.extent[k] / 2.0 + 0.01)).count();
+                inside as f64 >= FLOOR_IN * o.cells.len() as f64
+            }
     })
 }
 
@@ -3257,7 +3262,7 @@ mod tests {
 
     #[test]
     fn floor_patch_inside_a_mug_is_dropped_but_a_coaster_stays() {
-        // 머그(10 × 10 × 9 cm) 안 바닥 판(6 × 6 × 1 cm, 바닥 5 mm 위)은 지우고, 머그 밑 받침(같은 크기, 바닥이 머그보다 아래)과 동전(2 cm)은 남김
+        // 머그(10 × 10 × 9 cm) 안 바닥 판(6 × 6 × 1 cm, 바닥 5 mm 위)은 지우고, 머그 밖으로 삐져나온 받침(14 × 14 cm)과 동전(2 cm)은 남김
         let obj = |id: u32, c: V3, e: V3| {
             let mut m = Memory::new(0.012, 0.04);
             let pts = box_surface(c, e);
@@ -3271,13 +3276,38 @@ mod tests {
         };
         let mug = obj(1, [0.3, 0.0, 0.053], [0.1, 0.1, 0.09]);
         let floor = obj(2, [0.3, 0.0, 0.018], [0.06, 0.06, 0.01]);
-        let coaster = obj(3, [0.3, 0.0, 0.004], [0.06, 0.06, 0.008]);
+        let coaster = obj(3, [0.3, 0.0, 0.004], [0.14, 0.14, 0.008]);
         let coin = obj(4, [0.3, 0.0, 0.018], [0.02, 0.02, 0.01]);
         let all = vec![mug.clone(), floor.clone(), coaster.clone(), coin.clone()];
         assert!(container_floor(&floor, &all));
         assert!(!container_floor(&coaster, &[mug.clone(), coaster.clone()]));
         assert!(!container_floor(&coin, &all));
         assert!(!container_floor(&mug, &all));
+        // 머그 바닥 판 22 mm(높이 ⅓ 이하: 머그 9 cm)도 바닥
+        let thick = obj(5, [0.3, 0.0, 0.03], [0.06, 0.06, 0.022]);
+        assert!(container_floor(&thick, &[mug.clone(), thick.clone()]));
+    }
+
+    #[test]
+    fn desk_seen_through_a_tape_roll_hole_is_dropped() {
+        // cover_white 실물: 테이프 롤 79 × 78 × 49 mm (367, 155) 안 구멍으로 본 책상 48 × 58 × 10 mm (348, 164),
+        // 바닥이 롤 바닥과 같은 높이(책상)라 바닥 높이 규칙에 걸리지 않았다
+        let obj = |id: u32, c: V3, e: V3| {
+            let mut m = Memory::new(0.012, 0.04);
+            let pts = box_surface(c, e);
+            for _ in 0..4 {
+                m.n_seg += 1;
+                m.update("object", 0.9, &pts, 0.3, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            }
+            let mut o = m.objs.remove(0);
+            (o.id, o.pos, o.extent) = (id, c, e);
+            o
+        };
+        let tape = obj(1, [0.367, 0.155, 0.0095], [0.079, 0.078, 0.049]);
+        let hole = obj(2, [0.348, 0.164, 0.008], [0.048, 0.058, 0.01]);
+        let hole3 = obj(3, [0.356, 0.162, 0.008], [0.034, 0.054, 0.01]);
+        assert!(container_floor(&hole, &[tape.clone(), hole.clone()]));
+        assert!(container_floor(&hole3, &[tape.clone(), hole3.clone()]));
     }
 
     #[test]
