@@ -185,6 +185,12 @@ fn starts_upright(a: &Args) -> bool {
     a.stream.is_some() && (a.live > 0.0 || a.slam.as_ref().is_some_and(|s| s.is_own_recording()))
 }
 
+/// 장면 그래프 받침면(S0) 이름: 팔 스트림의 --floor-z 는 책상 면, 위치 추적(--slam) 재생의 --floor-z 는 바닥(카메라 높이를 아는 수레 · 삼각대),
+/// 높이를 모르면 바닥
+fn surface_name(floor_z: Option<f64>, slam: bool) -> &'static str {
+    if floor_z.is_some() && !slam { "desk" } else { "floor" }
+}
+
 /// 뷰어로 바로 내보내는 실행: 실시간 입력(--live) 또는 같은 프로세스 뷰어(--serve). 위치는 장면마다, 지도 · 물체 판은 키프레임마다(빈 지도부터)
 fn viewer_live(a: &Args) -> bool {
     a.live > 0.0 || a.serve.is_some()
@@ -1439,7 +1445,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut traj: Vec<(f64, [f64; 3])> = vec![];
     let mut hist_h: Vec<f64> = vec![];
     let mut intr_last: (f64, Vec<bool>) = (f64::NEG_INFINITY, vec![]); // 마지막으로 분할을 돌린 장면 시각과 침입체 화소(분할을 건너뛴 장면의 점 지도에서 뺌)
-    let mut events = Events::new(if a.floor_z.is_some() { "desk" } else { "floor" }); // 물체 사건 · 관계 기록(events.jsonl, dyngraph.rs): 이어받으면 지난 기록 뒤에 이어 씀
+    let mut events = Events::new(surface_name(a.floor_z, a.slam.is_some())); // 물체 사건 · 관계 기록(events.jsonl, dyngraph.rs): 이어받으면 지난 기록 뒤에 이어 씀
     if let Some(r) = restored {
         if r.objects > 0 {
             common::info!("기억 이어받음: 물체 {} 개(확인 전) · 사건 {} 줄", r.objects, r.events.iter().filter(|&&c| c == b'\n').count());
@@ -4183,6 +4189,17 @@ fn catch_up(a: &Args, k: [f64; 4], rb: &mut Rebuilt, newer: Snap) {
     }
     rb.secs += c0.elapsed().as_secs_f64();
     rb.extra.extend(newer);
+}
+
+#[cfg(test)]
+mod surface_tests {
+    #[test]
+    fn floor_z_names_desk_for_arm_and_floor_for_slam() {
+        assert_eq!(super::surface_name(Some(-0.015), false), "desk");
+        assert_eq!(super::surface_name(Some(-0.91), true), "floor");
+        assert_eq!(super::surface_name(None, false), "floor");
+        assert_eq!(super::surface_name(None, true), "floor");
+    }
 }
 
 #[cfg(test)]

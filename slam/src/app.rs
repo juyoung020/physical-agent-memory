@@ -1552,6 +1552,13 @@ impl Runner {
         let src: Box<dyn FrameSource> = if !a.tum.is_empty() {
             let mut ts = TumSource::with_stride(&a.tum, a.rate, a.stride)?;
             skipped = Some(ts.skipped_counter());
+            // 녹화 IMU 재생: IMU 표본이 모이기 전 장면은 건너뜀(첫 장면에서 중력으로 수평을 맞추게, 실시간은 IMU 를 먼저 띄움)
+            if let Some(r) = imu_replay.as_ref() {
+                let n = ts.skip_before(r.first_frame_t());
+                if n > 0 {
+                    common::info!("IMU 재생: IMU 표본 {} 개가 모이기 전 장면 {n} 개 건너뜀", crate::imu::INIT_SAMPLES);
+                }
+            }
             // 끊김 시험: 첫 장면 + 주기 k 번째마다 길이만큼 장면(--stress-imu-gap 이면 IMU 표본도) 뺌
             if a.stress_gap.0 > 0.0 && a.stress_gap.1 > 0.0 {
                 let t0 = ts.t_first();
