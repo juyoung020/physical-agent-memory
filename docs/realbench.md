@@ -25,6 +25,9 @@ The replay starts at the first frame that has 40 IMU samples before it (the reco
 `--floor-z -0.91` is the floor in the tracking frame: the colour camera is 0.910 m above `base_link`, and the VLP-16 scans put `base_link` on the floor.
 With `--slam`, `--floor-z` names the scene graph's support surface `floor`.
 On the rolling trolley the mapped camera height is the floor check: with the IMU it is 0.91 m at the start and the end (median 0.912 m; 0.85–1.16 m in 400–480 s, where tracking breaks into new map fragments); camera-only, the map leans 4.2° and the height runs 1.21–1.45 m above a floor guessed at 1.40 m below the camera.
+While the trolley moves, the sent poses lean away from the IMU's gravity: the tracker itself stays within 1–2°, the map correction after loop closures and map joins adds up to 8–13° (`ondevice slam … --stats`, columns `tilt_deg` and `tilt_map`).
+The floor is in view only 2.5–3.5 m ahead (bottom image rows, about 20 % of the frames), so at that lean it lands 0.3–0.5 m off the floor band and the map shows little floor.
+The top image row reaches 2.4 m above the floor at 3.5 m depth, so a ceiling higher than that is out of view.
 
 ## The reference (`data/real/lab1126/lidar/`, not in git)
 
