@@ -27,7 +27,8 @@ move <frame> <folder> x y yaw  from that frame on, the object stands at x y yaw 
 hand <frame> x y z             a waypoint of a person's hand (forearm and palm built in code, `sim::hand_mesh`): the palm tip
                                moves straight between waypoints and is off screen before the first and after the last
 carry <folder> <pick> <place> x y yaw
-                               the hand holds the object under the palm from frame <pick> and sets it down at x y yaw at <place>
+                               the hand holds the object under the palm from frame <pick> and sets it down at x y yaw at <place>;
+                               several carry lines run in order (swapping two objects, bringing an object in from off screen)
 person x y                     where the person stands (the forearm points there, default 0.9 0)
 remove <frame> <folder>        from that frame on, the object is gone (no hand)
 shift <frame> dx dy            from that frame on, every object is pushed by dx dy (m): the desk was bumped
@@ -330,7 +331,7 @@ pam-arm moved arm/scenes/moved_carry.txt data/memory/moved_carry_gt data/sim/mov
 
 A scene with `move`, `hand` or `carry` lines (or a scan with `--hold n`, which holds every pose n frames) gets `<memory>/moved.json` from the memory's object events (`events.jsonl`, docs/architecture.md):
 
-- per moved object: `clear_s`, seconds after the script ends (the hand has left, or the teleport frame) until no live object is within 8 cm of the old place for good; `link_s`, seconds until the memory object that stood at the old place before the move (its id) is live within 8 cm of the new place for good; `ghosts`, live objects at the old place at the end that are not near a real object. `null` = never.
+- per moved object: `clear_s`, seconds after the script ends (the hand has left, or the teleport frame) until no live object is within 8 cm of the old place for good; `link_s`, seconds until the memory object that stood at the old place before the move (its id) is live within 8 cm of the new place for good; `ghosts`, live objects at the old place at the end that are not near a real object; `end_id`, the live object nearest the new place at the end; `wrong_link`, `end_id` is the old id of another moved object (two similar objects swapped and their ids crossed); `end_new`, `end_id` was first seen after the move began (for an object brought in from off screen, `id` is `null` and `end_new` should be true). `null` = never.
 - `hand_objects`: objects that appeared while the hand was on screen (plus 2 s) away from every real object (old and new places).
 - `false_removals`: objects that were not moved, were in the memory, had a `carried` or `gone` event within 8 cm and have no live object within 8 cm at the end (a fragment removed next to a kept object does not count).
 
@@ -340,6 +341,7 @@ The check and the map quality use the scene as it stands at the end (`final.txt`
 |---|---|
 | `moved_carry.txt` | the hand picks the white mug, carries it 14 cm and sets it down in view, then leaves |
 | `moved_away.txt` | the hand carries the white mug off screen |
+| `moved_swap.txt` | the hand swaps the white and the blue mug (white → empty spot, blue → white's place, white → blue's place), then brings a dino in from off screen and sets it down |
 | `moved_pass.txt` | the hand crosses the view without touching anything |
 | `moved_hover.txt` | the hand covers the white mug for 5 s and leaves without it |
 | `moved_scan.txt` | `desk.txt` with a grid sweep; the white mug jumps to another place at frame 268, between the two grid rows that see it |

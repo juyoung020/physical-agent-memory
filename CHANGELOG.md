@@ -18,6 +18,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `map_timeline.csv` marks moving objects (`moving` column: held by the gripper or moving faster than 0.2 m/s) for the benchmark's dynamic-objects row ([docs/dynamic_bench.md](docs/dynamic_bench.md#output-map_timelinecsv)).
 - Every run writes `map_timeline.csv`, the submission of the Dynamic Object Mapping Benchmark; `ondevice --tum` reads the benchmark's sequence layout (frames.csv, poses.txt, intrinsics.json) with the given poses, and `deskbench` turns a hand-written desk ground truth into the benchmark's format ([docs/dynamic_bench.md](docs/dynamic_bench.md)).
 - `pam-arm sweep-keys` prints one fixed desk sweep as a 7757 keys request (from the rest pose and back), the same route for every lap of the desk change benchmark ([docs/dynamic_bench.md](docs/dynamic_bench.md#recording)).
+- Sim scenes can carry several objects in turn (swap two objects, bring a new one in), and the moved-object table reports crossed ids and newly added objects.
 - The lab1126 trolley replay levels its map with the recording's IMU and puts the floor at the trolley's camera height ([docs/realbench.md](docs/realbench.md#gravity-and-floor-height-datareallab1126-not-in-git)).
 - One setup guide from a fresh clone on Windows to the sim demo and the real arm's live map ([docs/setup.md](docs/setup.md)).
 - `pam-arm models` lists the model files, arm meshes and sim objects the default pipeline and the simulation need and where each was found; `pam-arm models fetch` downloads the missing ones from their official sources, checks size and SHA-256, and converts the RADIO adaptor heads, the SigLIP2-giant pooling head, AdaPoinTr and FastSAM-x from their checkpoints.
@@ -210,6 +211,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - SAM 3's point grid runs about 3–5× faster with the same masks (first-layer image projections once per image, grid tokens built once, kept masks decoded again instead of storing every candidate).
 - The desk seen between the gripper jaws is no longer mapped as an object.
 - An object standing inside a container (a crayon box in a mug) stays its own object.
+- A flat object (paper, notebook, flat bag) no longer takes a neighbouring object, and an object carried by the arm keeps its id when it merges with a piece at its new place.
+- Neighbouring objects on a desk no longer chain into one large object (paper sheets, a bag and a razor on a white desk; a tape roll beside a flat bag).
 - Flat patches of desk or shadow that look like the desk are no longer kept as objects.
 - A small object standing next to a larger one keeps its own id instead of joining the larger one through faint cells a shared mask once left there.
 - A part of an object that the segmenter gives together with the whole object (overlapping masks in one frame) can merge into it.
