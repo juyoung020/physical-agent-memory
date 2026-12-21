@@ -485,6 +485,25 @@ pub mod region {
     }
 
     static MAP: std::sync::OnceLock<Map> = std::sync::OnceLock::new();
+    /// 같은 머리의 GPU 판(gpu/cuda/sigpool.cu)
+    #[cfg(target_arch = "x86_64")]
+    static GPU: std::sync::OnceLock<std::sync::Mutex<gpu::sigpool::SigPool>> = std::sync::OnceLock::new();
+
+    /// GPU 로: x = 장치 패치 특징 [np][D](`gpu::vit::Vit::head_dev`) → 마스크마다 사진 벡터(길이 1, [`Map::pool`] 과 같은 값). GPU 판이 없으면 None
+    #[cfg(target_arch = "x86_64")]
+    pub fn pool_dev(x: *const f32, np: usize, covers: &[Vec<(usize, f32)>]) -> Option<Vec<Option<Vec<f32>>>> {
+        let mut g = GPU.get()?.lock().unwrap();
+        match g.run(x, np, covers) {
+            Ok(v) => Some(v.into_iter().map(|o| o.map(|mut v| {
+                super::normalize(&mut v);
+                v
+            })).collect()),
+            Err(e) => {
+                common::info!("{e}");
+                None
+            }
+        }
+    }
 
     pub fn get() -> Option<&'static Map> {
         MAP.get()
@@ -505,6 +524,14 @@ pub mod region {
             }
         })?;
         let (m, (ls, lb)) = Map::build(t).map_err(|e| format!("{}: {e}", path.display()))?;
+        // 같은 머리를 GPU 에도(장면마다 RADIO 출력을 장치에서 바로 풀링). 못 올리면 CPU 로
+        let w = gpu::sigpool::Weights { kq: &m.kq, wv: &m.wv, bv: &m.bv, wo: &m.wo, bo: &m.bo, lnw: &m.lnw, lnb: &m.lnb, w1: &m.w1, b1: &m.b1, w2: &m.w2, b2: &m.b2 };
+        match gpu::sigpool::SigPool::new(&w) {
+            Ok(g) => {
+                let _ = GPU.set(std::sync::Mutex::new(g));
+            }
+            Err(e) => common::info!("이름 벡터 풀링 CPU 로: {e}"),
+        }
         let _ = super::LOGIT.set((ls.exp(), lb));
         let _ = MAP.set(m);
         super::RADIO.store(true, std::sync::atomic::Ordering::Relaxed);
