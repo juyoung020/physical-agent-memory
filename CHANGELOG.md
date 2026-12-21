@@ -364,6 +364,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm live`, `movebench` and `scan` take the next free viewer port when the default one is taken by another program, and say which; a port given with `--port` (`--ports`) still stops the run when it is taken.
 - `pam-arm scan` marks its model-depth stream as model depth, so sim runs measure the model-depth rules.
 - Two separate objects a few centimetres apart no longer merge into one.
+- Two similar objects seen side by side (two cables) no longer swap ids when one is seen through or missed, and the arm passing in front of an object no longer counts as its place being empty.
+- The desk or table top uncovered by a picked, moved or removed object (also seen through a tape roll's hole) is no longer kept as a new flat object.
 - An object the arm sets down shows at its new place at once: its map points travel with it instead of waiting about 10 s for the camera to look there again. The gripped object is the whole thing, not a loose fragment of it or the paper beside it.
 - Programs built in a git worktree find the models, arm meshes and sim objects of the main checkout.
 - With model depth, objects nobody touched no longer go missing after a few frames where the depth model fills them in with the desk.

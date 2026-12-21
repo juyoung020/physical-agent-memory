@@ -815,6 +815,8 @@ pub struct Memory {
     bare: FastMap<(i32, i32), u32>,
     /// 빠른 사라짐(옛 자리가 센서 깊이로 한두 장 비고, 다른 자리에 생김새가 맞는 새 물체가 있어 바로 gone 으로 둔 물체 id): 잇기에서 관측을 더 기다리지 않음
     fast_gone: FastSet<u32>,
+    /// 물체가 떠난 자리(시각, 중심, 크기): 옮겨짐 잇기의 옛 자리 · 집게가 쥐어 든 자리. 그 뒤 그 자리에 처음 보인 납작한 조각은 드러난 받침 면([`exposed_support`])
+    vacated: Vec<(f64, V3, V3)>,
     /// 마지막 빈 자리 판정 장면 시각(들고 간 물체의 CARRY_S 재기)
     pub now: f64,
     /// 침입체 판정의 배경 깊이(가만히 선 카메라, [`crate::Bg`])
@@ -827,7 +829,7 @@ pub struct Memory {
 
 impl Memory {
     pub fn new(vox: f64, sup: f64) -> Memory {
-        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), fast_gone: FastSet::default(), now: 0.0, intr_bg: None, desk: None, hold_seq: 0 }
+        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), fast_gone: FastSet::default(), vacated: vec![], now: 0.0, intr_bg: None, desk: None, hold_seq: 0 }
     }
 
     /// objs 자리가 바뀐 뒤(지우기) id → 자리 표를 다시
@@ -1264,7 +1266,12 @@ impl Memory {
         let old = |o: &Obj| now - o.last_seen > 3.0 || now < o.last_seen - 1.0;
         // 헛것([`ghost`]: 카메라가 대개 꿰뚫어 본 조각 · 잠깐 보이고 깎여 사라진 물체)은 언제든 지움
         let floors: Vec<bool> = self.objs.iter().map(|o| container_floor(o, &self.objs)).collect();
-        let del: Vec<bool> = self.objs.iter().zip(&floors).map(|(o, &fl)| o.carry.is_none() && ((weak(o) && old(o) && ns.saturating_sub(o.last_seg) >= 8) || ghost(o) || desk_patch(o) || fl)).collect();
+        // 떠난 자리: 기록한 옛 자리 · 쥔 자리 + 지금 사라진(gone · carried) 물체 자리
+        let now_t = self.now;
+        self.vacated.retain(|v| now_t - v.0 <= VACATE_S);
+        let left: Vec<(f64, V3, V3)> = self.vacated.iter().copied().chain(self.objs.iter().filter(|o| o.off_desk()).map(|o| (o.off_t, o.pos, o.extent))).collect();
+        let bare_top = |o: &Obj| exposed_support(o, &left);
+        let del: Vec<bool> = self.objs.iter().zip(&floors).map(|(o, &fl)| o.carry.is_none() && ((weak(o) && old(o) && ns.saturating_sub(o.last_seg) >= 8) || ghost(o) || desk_patch(o) || fl || bare_top(o))).collect();
         if !del.contains(&true) {
             return 0;
         }
@@ -1274,6 +1281,9 @@ impl Memory {
             }
             if desk_patch(o) {
                 common::info!("desk: {}#{} 관측 {} 책상 생김새 {:.2} 높이 {:.0} mm 자리 {:?}", o.name, o.id, o.n_obs, o.desk_sum / o.desk_n as f32, o.extent[2] * 1000.0, o.pos.map(|x| (x * 1000.0).round()));
+            }
+            if bare_top(o) && !container_floor(o, &self.objs) {
+                common::info!("bare: {}#{} 떠난 물체 자리에 드러난 받침 면 높이 {:.0} mm 자리 {:?}", o.name, o.id, o.extent[2] * 1000.0, o.pos.map(|x| (x * 1000.0).round()));
             }
             if ghost(o) {
                 common::info!("ghost: {}#{} {} 관측 {} 장면 {} 빈 {} 닿음 {} 자리 {:?}", o.name, o.id, o.state, o.n_obs, o.segs.len(), o.vis_free, o.vis_hit, o.pos.map(|x| (x * 1000.0).round()));
@@ -1295,6 +1305,7 @@ impl Memory {
         self.hold_seq += 1;
         let seq = self.hold_seq;
         let o = &mut self.objs[i as usize];
+        self.vacated.push((self.now, o.pos, o.extent));
         o.state = "held";
         o.held_seq = seq;
         o.carry = Some(pose);
@@ -2106,6 +2117,11 @@ impl Memory {
         let carried = a.state == "carried" && !fast;
         let after = if carried { b.segs.first() > a.segs.first() } else { b.segs.first().is_some_and(|&s| s > a.look_seg) };
         let why = |r: &str| move_dbg(a, b, r);
+        // 한 장면에 둘 다 따로 검출된 적이 있으면 서로 다른 물체(옛 자리와 새 자리에 동시에 있었음). 손이 들고 간 물체는 손 안 검출이 겹치므로 빼고
+        if !carried && together_n(a, b) > 0 {
+            why("같은 장면에 함께 보인 적 있음");
+            return None;
+        }
         if b.off_desk() || b.carry.is_some() || b.moved_from.is_some() {
             return None;
         }
@@ -2248,6 +2264,7 @@ impl Memory {
             let (old, new) = (&self.objs[i], &self.objs[j]);
             common::info!("moved: {}#{} ← #{} 생김새 {s:.2}, {:.2} m ({})", old.name, old.id, new.id, crate::geom::norm(&crate::geom::sub(&old.pos, &new.pos)), old.state);
             let (aid, apos, a_first, old_state) = (old.id, old.pos, old.first_pos, old.state);
+            self.vacated.push((self.now, apos, old.extent));
             let vers = (old.stamp, old.crop_ver, old.shape_stamp, old.mesh_ver, old.n_obs);
             let (old_segs, old_vis, old_gal) = (old.segs.clone(), (old.vis_free, old.vis_hit), old.gallery.clone());
             crate::embed::merge_ids(aid, new.id);
@@ -2438,6 +2455,20 @@ pub fn look_cos(a: &Obj, b: &Obj) -> Option<f32> {
 /// 물체 기록과 프로토타입 p 의 가장 높은 코사인(기록이 없으면 None)
 fn gallery_cos(o: &Obj, p: &[f32]) -> Option<f32> {
     o.gallery.iter().map(|r| crate::ident::dot(&r.proto, p)).reduce(f32::max)
+}
+
+/// 받침 조각으로 보는 두께(m) · 떠난 물체 상자에 더하는 둘레(m)
+const SUPPORT_Z: f64 = 0.02;
+const SUPPORT_PAD: f64 = 0.05;
+/// 떠난 자리를 기억하는 시간(s): 그 뒤에 처음 보인 납작한 것은 새로 놓인 물체일 수 있음
+const VACATE_S: f64 = 30.0;
+
+/// 물체가 떠난 뒤 그 자리(상자 + SUPPORT_PAD)에 처음 보인 납작한 조각(두께 SUPPORT_Z 아래, 화면에 낸 물체가 아님): 물체가 가리던 받침 면
+/// (책상 · 탁자 면, 테이프 구멍으로 보이던 책상)이 드러난 것이라 기억에서 지움
+fn exposed_support(o: &Obj, left: &[(f64, V3, V3)]) -> bool {
+    o.extent[2] < SUPPORT_Z
+        && o.moved_from.is_none()
+        && left.iter().any(|(t, p, e)| *t <= o.first_t && o.first_t - t <= VACATE_S && (0..2).all(|k| (o.pos[k] - p[k]).abs() <= 0.5 * e[k] + SUPPORT_PAD))
 }
 
 /// 옮겨짐 잇기 확인 기록(PAM_PAIRDBG)에 남길 최소 생김새 코사인(관측 부족 · 순서로 거른 짝)
@@ -3374,7 +3405,7 @@ mod tests {
         m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 }];
         let mut look = |m: &mut Memory, b: &[(V3, V3)], seen: &[u32], i: usize| {
             let crate::depth::Depth::M(d) = ray_depth(&cam, b, 0.002, i as u64 + 1) else { unreachable!() };
-            let d = crate::depth::Depth::Raw { d: d.iter().map(|z| (z * 1000.0) as u16).collect::<Vec<_>>().into(), per_m: 1000.0 };
+            let d = crate::depth::Depth::Raw { d: d.iter().map(|z| (z * 1000.0) as u16).collect::<Vec<_>>().into(), per_m: 1000.0, model: false };
             m.n_seg += 1;
             m.check_missing(&seen.iter().copied().collect(), TK, &DOWN, &cam, &d, TW, TH, 0.0, None, 60.0 + i as f64);
         };
@@ -3830,6 +3861,61 @@ mod tests {
         m.n_seg += 1;
         m.update("object", 0.9, &pts, 0.3, 21.0, 0, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&same));
         assert_eq!(m.objs[0].look_seg, m.n_seg);
+    }
+
+    #[test]
+    fn object_seen_together_with_the_old_one_is_not_it() {
+        // 실물 move_1222: 케이블 둘(굵은 다발 #26 · 가는 선 #33)이 같은 장면에 함께 보였는데, #26 이 빈 것으로 보이자 0.20 m 옆 #33 으로 잇던 것.
+        // 옛 물체의 최근 관측 생김새가 기록과 달라(굵은 다발) look_seg 가 앞에 머물러도, 같은 장면에 함께 검출된 물체는 그 물체가 아님
+        let mut m = Memory::new(0.006, 0.04);
+        let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
+        let lk = |p: Vec<f32>| crate::ident::Look { track: 1, hint: None, proto: Some(p.into()), jaw: 0.0, px: 4000, sig: None };
+        let (pa, pb) = (box_surface(MUG.0, MUG.1), box_surface([0.15, 0.16, 0.05], MUG.1));
+        let c = |x: f64| (x / BARE_CELL).floor() as i32;
+        let bare: Vec<u8> = (c(0.10)..=c(0.20)).flat_map(|x| (c(0.11)..=c(0.21)).map(move |y| (x, y))).flat_map(|(x, y): (i32, i32)| x.to_le_bytes().into_iter().chain(y.to_le_bytes())).collect();
+        m.restore_bare(&bare);
+        for i in 0..5 {
+            m.n_seg += 1;
+            m.update("object", 0.9, &pa, 0.3, i as f64, 1, crop, None, Some(&lk(at_cos(1.0))));
+        }
+        let a = m.objs[0].id;
+        for i in 0..8 {
+            m.n_seg += 1;
+            m.update("object", 0.9, &pb, 0.3, 10.0 + i as f64, 1, crop, None, Some(&lk(at_cos(0.95))));
+            m.update("object", 0.9, &pa, 0.3, 10.0 + i as f64, 1, crop, None, Some(&lk(vec![0.0, 1.0])));
+        }
+        let (ia, ib) = (m.objs.iter().position(|o| o.id == a).unwrap(), m.objs.iter().position(|o| o.id != a).unwrap());
+        assert!(together_n(&m.objs[ia], &m.objs[ib]) >= 8);
+        // 굵은 다발의 관측이 기록과 달랐던 것: 생김새가 맞은 마지막 관측은 처음 다섯 장
+        m.objs[ia].look_seg = 5;
+        m.objs[ia].state = "gone";
+        assert!(m.move_pair(ia, ib, false).is_none() && m.move_pair(ia, ib, true).is_none());
+    }
+
+    #[test]
+    fn exposed_support_is_removed_from_the_memory() {
+        // 테이프 · 책을 치운(쥔 · 옮긴 · 사라진) 자리에 처음 보인 납작한 조각(테이프 구멍으로 보이던 책상 · 책 아래 탁자 면)은 지움.
+        // 떠나기 전부터 있던 조각 · 다른 자리 조각 · VACATE_S 넘게 뒤에 놓인 납작한 것은 남김
+        let mut m = Memory::new(0.006, 0.04);
+        let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
+        let flat = |c: [f64; 2]| -> Vec<(V3, [u8; 3])> { (0..12).flat_map(|i| (0..12).map(move |j| ([c[0] - 0.03 + 0.005 * i as f64, c[1] - 0.03 + 0.005 * j as f64, 0.005], [90, 60, 30]))).collect() };
+        let before = m.update("object", 0.9, &flat([0.5, 0.5]), 0.3, 0.0, 1, crop, None, None);
+        m.vacated.push((10.0, [0.5, 0.5, 0.02], [0.06, 0.06, 0.04]));
+        m.vacated.push((10.0, [0.0, 0.0, 0.02], [0.06, 0.06, 0.04]));
+        m.vacated.push((10.0, [-0.5, -0.5, 0.02], [0.06, 0.06, 0.04]));
+        m.n_seg += 1;
+        let hole = m.update("object", 0.9, &flat([0.01, 0.0]), 0.3, 11.0, 1, crop, None, None);
+        m.n_seg += 1;
+        let away = m.update("object", 0.9, &flat([1.0, 1.0]), 0.3, 11.0, 1, crop, None, None);
+        m.n_seg += 1;
+        let late = m.update("object", 0.9, &flat([-0.5, -0.5]), 0.3, 10.0 + VACATE_S + 1.0, 1, crop, None, None);
+        let left = m.vacated.clone();
+        let get = |id: u32| m.objs.iter().find(|o| o.id == id).unwrap();
+        assert!(exposed_support(get(hole), &left));
+        assert!(!exposed_support(get(before), &left) && !exposed_support(get(away), &left) && !exposed_support(get(late), &left));
+        m.now = 12.0;
+        m.prune(12.0);
+        assert!(m.objs.iter().all(|o| o.id != hole), "기억에서 지움");
     }
 
     #[test]

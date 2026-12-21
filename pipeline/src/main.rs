@@ -3773,7 +3773,9 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
         }
     }
     if dets.is_some() && map_ok {
-        mem.check_missing(&seen, k, &r, &pwc, depth, w, h, floor_z, cover.as_deref(), t);
+        // 빈 자리 판정의 가림: 침입체(손 · 쥔 것) 화소에 로봇 자기 화소(집게 · 팔)를 더함. 팔이 카메라와 물체 사이를 지나며 가린 칸을 빈 곳으로 세지 않게
+        let hide: Option<Vec<bool>> = (!own.is_empty()).then(|| (0..w * h).map(|i| cover.as_ref().is_some_and(|c| c[i]) || slam::stream::self_px(own, i)).collect());
+        mem.check_missing(&seen, k, &r, &pwc, depth, w, h, floor_z, hide.as_deref().or(cover.as_deref()), t);
     }
     let c4 = Instant::now();
     // 지나온 길: 5 cm 이상 움직였을 때만 점 하나(가만히 있어도 장면마다 쌓이면 view.json 이 커져 원격 뷰어가 느려짐)
