@@ -214,6 +214,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - A flat object (paper, notebook, flat bag) no longer takes a neighbouring object, and an object carried by the arm keeps its id when it merges with a piece at its new place.
 - Neighbouring objects on a desk no longer chain into one large object (paper sheets, a bag and a razor on a white desk; a tape roll beside a flat bag).
 - Flat patches of desk or shadow that look like the desk are no longer kept as objects.
+- The inside floor of a mug or bowl seen from above is no longer kept as a separate flat object.
 - A small object standing next to a larger one keeps its own id instead of joining the larger one through faint cells a shared mask once left there.
 - A part of an object that the segmenter gives together with the whole object (overlapping masks in one frame) can merge into it.
 - An object moved by a hand keeps its id when only a part of it is visible at the new place (beside the jaws): the move link accepts a part of a carried object with a stricter appearance bar, and part names that are not sure no longer block it.

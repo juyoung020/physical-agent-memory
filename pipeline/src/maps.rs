@@ -479,6 +479,25 @@ pub const DESK_H: f64 = 0.015;
 pub const DESK_FRAC: f32 = 0.8;
 /// 책상 판으로 지우기 전에 볼 마스크 수
 const DESK_N: u32 = 3;
+/// 그릇 안 바닥: 평평한 조각(높이 ≤ DESK_H)이 더 높은 물체(높이 3 배 이상) 가로 상자 안(1 cm 여유)에 있고 그 윗면 아래이며,
+/// 바닥이 그 물체 바닥 위이고, 그 물체 가로 넓이의 FLOOR_AREA 이상이면 머그 · 그릇 안쪽 바닥을 위에서 본 판(clutter gt 파란 머그 안 '그릇' 두 개).
+/// 동전처럼 작은 물건 · 머그 밑 받침(바닥이 머그 바닥보다 아래)은 남음
+const FLOOR_AREA: f64 = 0.25;
+fn container_floor(o: &Obj, objs: &[Obj]) -> bool {
+    if o.extent[2] > DESK_H || o.n_obs < DESK_N || o.carry.is_some() {
+        return false;
+    }
+    objs.iter().any(|c| {
+        c.id != o.id
+            && !c.off_desk()
+            && c.extent[2] >= 3.0 * o.extent[2]
+            && (0..2).all(|k| (o.pos[k] - c.pos[k]).abs() + o.extent[k] / 2.0 <= c.extent[k] / 2.0 + 0.01)
+            && o.pos[2] + o.extent[2] / 2.0 <= c.pos[2] + c.extent[2] / 2.0
+            && o.pos[2] - o.extent[2] / 2.0 >= c.pos[2] - c.extent[2] / 2.0
+            && o.extent[0] * o.extent[1] >= FLOOR_AREA * c.extent[0] * c.extent[1]
+    })
+}
+
 fn desk_patch(o: &Obj) -> bool {
     o.desk_n >= DESK_N && o.desk_sum >= DESK_COS * o.desk_n as f32 && o.desk_hi as f32 >= DESK_FRAC * o.desk_n as f32 && o.extent[2] <= DESK_H
 }
@@ -1231,11 +1250,15 @@ impl Memory {
         // 시각이 거꾸로 감(스트림을 이어 붓는 pam-arm view: 훑기 뒤 집기 스트림이 0 초부터)도 지난 것으로
         let old = |o: &Obj| now - o.last_seen > 3.0 || now < o.last_seen - 1.0;
         // 헛것([`ghost`]: 카메라가 대개 꿰뚫어 본 조각 · 잠깐 보이고 깎여 사라진 물체)은 언제든 지움
-        let del: Vec<bool> = self.objs.iter().map(|o| o.carry.is_none() && ((weak(o) && old(o) && ns.saturating_sub(o.last_seg) >= 8) || ghost(o) || desk_patch(o))).collect();
+        let floors: Vec<bool> = self.objs.iter().map(|o| container_floor(o, &self.objs)).collect();
+        let del: Vec<bool> = self.objs.iter().zip(&floors).map(|(o, &fl)| o.carry.is_none() && ((weak(o) && old(o) && ns.saturating_sub(o.last_seg) >= 8) || ghost(o) || desk_patch(o) || fl)).collect();
         if !del.contains(&true) {
             return 0;
         }
         for (o, _) in self.objs.iter().zip(&del).filter(|(_, d)| **d) {
+            if container_floor(o, &self.objs) {
+                common::info!("floor: {}#{} 관측 {} 높이 {:.0} mm 자리 {:?}: 더 높은 물체 안 바닥", o.name, o.id, o.n_obs, o.extent[2] * 1000.0, o.pos.map(|x| (x * 1000.0).round()));
+            }
             if desk_patch(o) {
                 common::info!("desk: {}#{} 관측 {} 책상 생김새 {:.2} 높이 {:.0} mm 자리 {:?}", o.name, o.id, o.n_obs, o.desk_sum / o.desk_n as f32, o.extent[2] * 1000.0, o.pos.map(|x| (x * 1000.0).round()));
             }
@@ -3035,6 +3058,31 @@ mod tests {
 
     const MUG: (V3, V3) = ([0.3, 0.0, 0.05], [0.08, 0.08, 0.1]);
     const MOUSE: (V3, V3) = ([0.3, 0.0, 0.016], [0.12, 0.06, 0.032]);
+
+    #[test]
+    fn floor_patch_inside_a_mug_is_dropped_but_a_coaster_stays() {
+        // 머그(10 × 10 × 9 cm) 안 바닥 판(6 × 6 × 1 cm, 바닥 5 mm 위)은 지우고, 머그 밑 받침(같은 크기, 바닥이 머그보다 아래)과 동전(2 cm)은 남김
+        let obj = |id: u32, c: V3, e: V3| {
+            let mut m = Memory::new(0.012, 0.04);
+            let pts = box_surface(c, e);
+            for _ in 0..4 {
+                m.n_seg += 1;
+                m.update("object", 0.9, &pts, 0.3, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            }
+            let mut o = m.objs.remove(0);
+            (o.id, o.pos, o.extent) = (id, c, e);
+            o
+        };
+        let mug = obj(1, [0.3, 0.0, 0.053], [0.1, 0.1, 0.09]);
+        let floor = obj(2, [0.3, 0.0, 0.018], [0.06, 0.06, 0.01]);
+        let coaster = obj(3, [0.3, 0.0, 0.004], [0.06, 0.06, 0.008]);
+        let coin = obj(4, [0.3, 0.0, 0.018], [0.02, 0.02, 0.01]);
+        let all = vec![mug.clone(), floor.clone(), coaster.clone(), coin.clone()];
+        assert!(container_floor(&floor, &all));
+        assert!(!container_floor(&coaster, &[mug.clone(), coaster.clone()]));
+        assert!(!container_floor(&coin, &all));
+        assert!(!container_floor(&mug, &all));
+    }
 
     #[test]
     fn model_depth_needs_twice_the_empty_views_without_a_hand() {
