@@ -1,7 +1,7 @@
 //! 서보 쪽 동작 실행기 한 곳: 실물 서보 서버(`servo.rs`, 직렬 STS3215)와 쌍둥이 팔(`twin.rs`, 물리)이 같은 코드를 탄다.
 //! 둘이 다른 것은 서보 줄([`Bus`]) 하나뿐이다.
 //!
-//! - 상태 포트(읽기): 요청 한 줄마다 `{"pos":[틱 6]}`. `{"cmd":"state","t":<초>}` 면 그 시각의 보간 틱(카메라가 사진 찍은 시각의 자세).
+//! - 상태 포트(읽기): 요청 한 줄마다 `{"pos":[틱 6], "load":[부하 6]}`(부하 0–1000). `{"cmd":"state","t":<초>}` 면 그 시각의 보간 틱(카메라가 사진 찍은 시각의 자세).
 //! - 동작 포트: `{"keys":[[t 초, [틱 6]], ...], "torque_off_end": bool}` 한 줄 → 끝나면 `{"ok":..., "pos":[...]}` 한 줄.
 //!   키 사이는 최소 저크로 50 Hz 마다 목표를 옮긴다. 목표–실제 차이 > 80 틱 또는 부하 > 600 이 세 번 이어지면 그 자리에 서고 남은 키를 버린다.
 //!   집게 실행기는 `pam-arm drive` 와 같은 차례: 닫는 키에서 집게가 막혀 멈추면 23 틱 더 조이고 0.3 s 뒤 토크 상한 70 % 로 쥔다.
@@ -421,11 +421,14 @@ impl<B: Bus + 'static> Arm<B> {
         let Ok(mut w) = c.try_clone() else { return };
         for line in BufReader::new(c).lines().map_while(Result::ok) {
             let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-            let pos: Value = match req["t"].as_f64() {
-                Some(t) => json!(self.state_at(t)),
-                None => json!(self.cur.lock().unwrap().map_or([2047u16; 6], |c| c.0)),
+            let ans = match req["t"].as_f64() {
+                Some(t) => json!({"pos": self.state_at(t)}),
+                None => {
+                    let (p, load) = self.cur.lock().unwrap().unwrap_or(([2047; 6], [0; 6]));
+                    json!({"pos": p, "load": load})
+                }
             };
-            if writeln!(w, "{}", json!({"pos": pos})).is_err() {
+            if writeln!(w, "{ans}").is_err() {
                 return;
             }
         }

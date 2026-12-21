@@ -1621,6 +1621,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut rb_cache: Option<std::sync::Arc<RbCache>> = None; // 지난 다시 쌓기의 중간 상태
     let mut lat: Vec<[f32; 4]> = vec![]; // 장면 지연(ms): 받음→분할 끝, 분할 끝→본 스레드가 받음, 본 스레드 처리, 받음→본 스레드 끝
     let mut carry: Option<Carry> = None; // 집게가 쥔 물체(팔 입력)
+    let mut grip: Option<Unmatched> = None; // 쥐었는데 아직 기억에 없는 물체
     // 물체 정체(등뼈 특징 · 트랙): 스트림은 첫 장면 크기로 바로(정체 스레드가 첫 장면부터 특징을 냄), TUM 은 첫 장면에서
     let mut ident: Option<ident::Ident> = stream_first.as_ref().map(|f| ident::Ident::new(a.vit.as_deref(), f.w, f.h));
     *HELD_VIEW.lock().unwrap() = None;
@@ -1948,7 +1949,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             } else {
                 pwc[2] - h_now
             };
-            hold_frame(&mut carry, grasp.as_ref(), &r, &pwc, floor_z, &mut mem, pw.as_mut(), &mut *depth, seq.k, w);
+            hold_frame(&mut carry, &mut grip, grasp.as_ref(), &r, &pwc, floor_z, &mut mem, pw.as_mut(), &mut *depth, seq.k, w);
             let had_dets = dets.is_some();
             // 물체 정체: 장면마다 등뼈 특징(분할 없는 장면은 트랙 번호만 옮김), 분할 장면은 마스크마다 트랙 · 생김새
             let idn = ident.get_or_insert_with(|| ident::Ident::new(a.vit.as_deref(), w, h));
@@ -2434,6 +2435,16 @@ struct Carry {
     parts: Vec<u32>,
 }
 
+/// 쥐었지만 그 자리 물체가 아직 기억에 없음: 분할은 몇 초 늦게 들어오므로 쥔 첫 자리와 마지막 자리를 들고 기다렸다가,
+/// 물체가 들어오면(놓은 뒤 LATE_FRAMES 장면까지) 첫 자리에서 찾아 마지막 자리로 옮긴다
+struct Unmatched {
+    o0: (M3, V3),
+    now: (M3, V3),
+    left: u32,
+}
+/// 놓은 뒤 늦게 들어오는 물체를 기다리는 장면 수(15 fps 에서 10 초: 분할 지연 2–5 초의 두 배)
+const LATE_FRAMES: u32 = 150;
+
 /// 쥔 자리에서 쥔 물체로 볼 기억 물체까지의 거리 상한(m, 물체 틀 원점 → 물체 상자)
 const GRAB_M: f64 = 0.05;
 /// 쥘 수 있는 물체의 가로 짧은 변 한도(m): SO-101 집게 패드가 가장 크게 벌어진 틈(약 68 mm) + 기억 상자 번짐
@@ -2463,12 +2474,13 @@ fn grab(mem: &mut Memory, c: &V3) -> Option<(u32, Vec<u32>)> {
         .objs
         .iter()
         // 집게가 쥘 수 있는 것만: 가로 짧은 변이 GRAB_MAX_W 를 넘는 물체(책상 위 더미가 한 물체로 묶인 것 등)는 쥔 물체가 될 수 없다
-        .filter(|o| !o.off_desk() && o.carry.is_none() && o.n_obs > 2 && o.extent[0].min(o.extent[1]) <= GRAB_MAX_W)
+        .filter(|o| !o.off_desk() && o.carry.is_none() && o.extent[0].min(o.extent[1]) <= GRAB_MAX_W)
         .map(|o| {
             let d: f64 = (0..3).map(|k| ((c[k] - o.pos[k]).abs() - o.extent[k] / 2.0).max(0.0).powi(2)).sum::<f64>().sqrt();
             (d, o.id, o.n_obs)
         })
-        .filter(|x| x.0 <= GRAB_M)
+        // 쥔 자리를 품은 물체는 한 번만 봤어도, 곁의 물체는 세 번 넘게 본 것만
+        .filter(|x| x.0 <= if x.2 > 2 { GRAB_M } else { GRAB_IN })
         .collect();
     near.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.2.cmp(&a.2)));
     let inside: Vec<(u32, u32)> = near.iter().filter(|x| x.0 <= GRAB_IN).map(|x| (x.1, x.2)).collect();
@@ -2485,6 +2497,18 @@ fn grab(mem: &mut Memory, c: &V3) -> Option<(u32, Vec<u32>)> {
     };
     let parts = near.iter().map(|x| x.1).filter(|&id| id != keep && !inside.iter().any(|x| x.0 == id)).collect();
     Some((keep, parts))
+}
+
+/// 쥔 첫 자리의 물체를 쥐어 지금 자리로 옮긴다: (쥔 물체 id, 나머지 후보). 그 자리에 물체가 없으면 None
+fn take_up(mem: &mut Memory, w: &Unmatched, pw: Option<&mut PtsWorker>, floor_z: f64) -> Option<(u32, Vec<u32>)> {
+    let (id, parts) = grab(mem, &w.o0.1)?;
+    mem.hold(id, w.o0);
+    let i = mem.objs.iter().position(|o| o.id == id)?;
+    // 집게가 문 것은 확실히 있는 물체: 몇 번 못 봤어도 바로 화면에 내어 손과 함께 그린다(안 그러면 놓고 나서야 새 물체처럼 뜸)
+    mem.objs[i].n_obs = mem.objs[i].n_obs.max(SHOW_OBS);
+    cut_box(pw, &mem.objs[i], floor_z);
+    mem.carry_to(id, w.now);
+    Some((id, parts))
 }
 
 /// 물체 o 의 점을 점 지도에서 뗀다: 상자(축마다 5–95 % 점)를 그 밖 칸 끝(상자에서 HOLD_REACH 안)까지 넓히고 둘레 HOLD_MARGIN,
@@ -2514,16 +2538,21 @@ fn cut_box(pw: Option<&mut PtsWorker>, o: &maps::Obj, floor_z: f64) {
 /// 쥔 물체 한 장면: 쥐기 시작(기억 물체와 짝짓고 held, 점 지도에서 그 자리 점을 떼어 냄) · 쥔 동안 물체를 집게와 함께 옮김 · 놓음(그 자리에 다시 놓인 물체로).
 /// 쥔 물체 상자 안 화소는 깊이에서 지워 지도 · 물체에 넣지 않는다. r, pwc: 이 장면 카메라 → 세계
 #[allow(clippy::too_many_arguments)]
-fn hold_frame(carry: &mut Option<Carry>, grasp: Option<&slam::stream::Grasp>, r: &M3, pwc: &V3, floor_z: f64, mem: &mut Memory, mut pw: Option<&mut PtsWorker>, depth: &mut Depth, k: [f64; 4], w: usize) {
+fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Option<&slam::stream::Grasp>, r: &M3, pwc: &V3, floor_z: f64, mem: &mut Memory, mut pw: Option<&mut PtsWorker>, depth: &mut Depth, k: [f64; 4], w: usize) {
     match (grasp, carry.as_mut()) {
         (Some(g), None) => {
-            let o0 = grasp_pose(r, pwc, g);
-            let Some((id, parts)) = grab(mem, &o0.1) else { return };
-            mem.hold(id, o0);
-            let o = &mem.objs[mem.objs.iter().position(|o| o.id == id).unwrap()];
-            cut_box(pw.as_deref_mut(), o, floor_z);
-            common::info!("쥠: 물체 O{id} {}(장면 물체 {}) 를 집게와 함께 옮김", o.name, g.id as i64);
-            *carry = Some(Carry { id, o0, now: o0, parts });
+            let now = grasp_pose(r, pwc, g);
+            // 다시 쥠(놓고 기다리던 것이 있었음)이면 새 첫 자리부터
+            let w = match grip.take() {
+                Some(w) if w.left == LATE_FRAMES => Unmatched { now, ..w },
+                _ => Unmatched { o0: now, now, left: LATE_FRAMES },
+            };
+            let Some((id, parts)) = take_up(mem, &w, pw.as_deref_mut(), floor_z) else {
+                *grip = Some(w);
+                return;
+            };
+            common::info!("쥠: 물체 O{id} (장면 물체 {}) 를 집게와 함께 옮김", g.id as i64);
+            *carry = Some(Carry { id, o0: w.o0, now, parts });
             *HELD_VIEW.lock().unwrap() = Some(id);
         }
         (Some(g), Some(c)) => {
@@ -2548,7 +2577,17 @@ fn hold_frame(carry: &mut Option<Carry>, grasp: Option<&slam::stream::Grasp>, r:
             *carry = None;
             *HELD_VIEW.lock().unwrap() = None;
         }
-        (None, None) => {}
+        (None, None) => {
+            if let Some(mut w) = grip.take() {
+                w.left -= 1;
+                if let Some((id, _)) = take_up(mem, &w, pw.as_deref_mut(), floor_z) {
+                    mem.release(id);
+                    common::info!("놓음: 늦게 들어온 물체 O{id} 를 집게가 놓은 자리로 옮김");
+                } else if w.left > 0 {
+                    *grip = Some(w);
+                }
+            }
+        }
     }
     let Some(c) = carry.as_ref() else { return };
     let Some(o) = mem.objs.iter().find(|o| o.id == c.id) else { return };

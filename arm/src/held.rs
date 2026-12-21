@@ -17,6 +17,9 @@ const REAL_HALF: V3 = [0.04, 0.04, 0.05];
 /// 실물 집게는 패드 테이프 때문에 빈손으로도 끝까지 닫히지 않고 kin::GRIP_EMPTY_TICK 에서 멈춘다: 그 틈을 쥠으로 보면
 /// 허공에서 닫을 때마다 쥠이 되어, 지도가 집게 둘레 기억 물체를 떼어 들고 간다
 const REAL_OVER_EMPTY: f64 = 0.0025;
+/// 얇은 것(테이프 테두리 · 종이)은 틈이 빈손과 1 mm 도 다르지 않다: 닫다가 멈춘 집게의 부하(0–1000)가 이만큼이면 물체를 누르는 것으로 본다.
+/// 실물(2026-12-22): 빈손 72, 쥠 184–500. 옮기는 동안에는 0 까지 떨어지므로 쥐는 순간에만 쓴다
+const REAL_HOLD_LOAD: f64 = 150.0;
 /// 쥐기 전 닫는 움직임: 최근 REAL_WINDOW_S 초 안에 이만큼 넘게 닫혔어야 함
 const REAL_CLOSING: f64 = 0.2;
 const REAL_WINDOW_S: f64 = 1.5;
@@ -28,6 +31,8 @@ const REAL_ARM_STILL: f64 = 0.02;
 /// 쥔 뒤(턱 틈, m): 쥔 틈보다 이만큼 더 좁아지면 놓침(조임 2.5 mm + 1.5 mm), 이만큼 더 넓어지면 놓음
 const REAL_DROP: f64 = 0.004;
 const REAL_OPEN: f64 = 0.008;
+/// 얇은 것을 쥔 틈은 끝까지 닫힌 틈과 REAL_DROP 도 차이 나지 않는다: 그 차이의 이 몫만큼 좁아지면 놓침
+const REAL_DROP_FRAC: f64 = 0.5;
 
 /// kin 카메라 자세(MuJoCo 틀: x 오른쪽, y 위, z 뒤) → OpenCV 틀(x 오른쪽, y 아래, z 앞) 회전
 pub fn cv_rot(c: &Pose) -> M3 {
@@ -126,7 +131,8 @@ impl RealTracker {
     }
 
     /// 장면 하나: 시각 t, 관절값 q(rad), 그때 카메라 · 집게 끝 자세. 쥐고 있으면 쥔 물체
-    pub fn update(&mut self, t: f64, q: &[f64; 6], cam: &Pose, tcp: &Pose) -> Option<Held> {
+    /// load: 집게 부하(0–1000, 모르면 None)
+    pub fn update(&mut self, t: f64, q: &[f64; 6], load: Option<f64>, cam: &Pose, tcp: &Pose) -> Option<Held> {
         let g = q[5];
         let prev = self.hist.back().map(|x| x.1);
         let arm = [q[0], q[1], q[2], q[3], q[4]];
@@ -136,14 +142,14 @@ impl RealTracker {
         }
         let gap = self.gap(g);
         match self.held {
-            Some((_, w0)) if gap < w0 - REAL_DROP || gap > w0 + REAL_OPEN => self.held = None,
+            Some((_, w0)) if gap < w0 - REAL_DROP.min((w0 - self.gap(kin::GRIP_RAD0)) * REAL_DROP_FRAC) || gap > w0 + REAL_OPEN => self.held = None,
             Some(_) => {}
             None => {
                 let top = self.hist.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
                 let still = prev.is_some_and(|p| (g - p).abs() < REAL_STILL);
                 let arm_still = self.hist.iter().all(|x| (0..5).all(|k| (x.2[k] - arm[k]).abs() < REAL_ARM_STILL));
                 let empty = self.gap(kin::GRIP_RAD0 + (kin::GRIP_EMPTY_TICK - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0);
-                if still && arm_still && top - g > REAL_CLOSING && gap > empty + REAL_OVER_EMPTY {
+                if still && arm_still && top - g > REAL_CLOSING && (gap > empty + REAL_OVER_EMPTY || load.is_some_and(|l| l >= REAL_HOLD_LOAD)) {
                     // 물체 틀: 원점 = 지금 집게 끝, 축 = 세계 축
                     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
                     let mut gr = in_camera(cam, &i3, tcp.p);
@@ -192,8 +198,23 @@ mod tests {
         let q = |g: f64| [0.0, 0.0, 0.0, 0.0, 0.0, g];
         let empty = kin::GRIP_RAD0 + (kin::GRIP_EMPTY_TICK - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0;
         for (k, g) in [1.0, 0.5, empty, empty, empty].iter().enumerate() {
-            assert!(tr.update(k as f64 * 0.1, &q(*g), &c, &tcp).is_none());
+            assert!(tr.update(k as f64 * 0.1, &q(*g), None, &c, &tcp).is_none());
         }
+    }
+
+    #[test]
+    fn thin_rim_is_held_by_load() {
+        // 흰 테이프 테두리(실물 2026-12-22): 1360 틱에 멈춤 = 빈손(1341–1354)과 거의 같은 틈, 부하로만 갈린다
+        let (c, tcp) = (cam(), Pose { r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], p: [0.1, 0.0, 0.05] });
+        let pads: Vec<(f64, f64)> = (0..=40).map(|k| kin::GRIP_RAD0 + 0.05 * k as f64).map(|a| (a, (a - kin::GRIP_RAD0).to_degrees() * 0.0012)).collect();
+        let rad = |tick: f64| kin::GRIP_RAD0 + (tick - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0;
+        let run = |ticks: &[f64], load: f64| {
+            let mut tr = RealTracker::new(pads.clone());
+            ticks.iter().enumerate().map(|(k, t)| tr.update(k as f64 * 0.1, &[0.0, 0.0, 0.0, 0.0, 0.0, rad(*t)], Some(load), &c, &tcp).is_some()).collect::<Vec<_>>()
+        };
+        // 쥠 → 들고 가는 동안 유지 → 미끄러져 빈손 틈(1341)이 되면 끝
+        assert_eq!(run(&[1855.0, 1600.0, 1360.0, 1360.0, 1359.0, 1361.0, 1341.0], 216.0), [false, false, false, true, true, true, false]);
+        assert!(run(&[1855.0, 1600.0, 1341.0, 1341.0, 1341.0], 72.0).iter().all(|h| !h));
     }
 
     #[test]
@@ -206,32 +227,32 @@ mod tests {
         // 열림 → 닫힘(물체에 막혀 0.3 rad 에서 멈춤) → 쥠
         let mut got = vec![];
         for (k, g) in [1.0, 0.8, 0.5, 0.3, 0.3, 0.3].iter().enumerate() {
-            got.push(tr.update(k as f64 * 0.1, &q(*g), &c, &tcp).is_some());
+            got.push(tr.update(k as f64 * 0.1, &q(*g), None, &c, &tcp).is_some());
         }
         assert_eq!(got, [false, false, false, false, true, true]);
-        let h = tr.update(0.6, &q(0.3), &c, &tcp).unwrap();
+        let h = tr.update(0.6, &q(0.3), None, &c, &tcp).unwrap();
         assert_eq!(h.grasp.id, GRASP_ANY);
         assert!((h.grasp.t[11] - 0.25).abs() < 1e-6);
         // 다시 열면 놓음
-        assert!(tr.update(0.7, &q(0.6), &c, &tcp).is_none());
+        assert!(tr.update(0.7, &q(0.6), None, &c, &tcp).is_none());
         // 머그 테(조인 틈 6 mm: 예전 0.1 rad 문턱 안쪽)도 쥠으로 잡는다
         let mut tr = RealTracker::new(pads.clone());
         let rim = -0.1745 + (0.006f64 / 0.0012).to_radians();
         let mut got = false;
         for (k, g) in [1.0, 0.5, rim, rim, rim].iter().enumerate() {
-            got = tr.update(k as f64 * 0.1, &q(*g), &c, &tcp).is_some();
+            got = tr.update(k as f64 * 0.1, &q(*g), None, &c, &tcp).is_some();
         }
         assert!(got && rim < -0.1745 + 0.10);
         // 쉬는 자세로 돌아가며(팔이 움직이는 동안) 집게를 쉬는 틱까지 닫음 → 쥐지 않음(쌍둥이 팔: 들었다 놓친 뒤 집으로 가며 다시 쥠으로 봄)
         let mut tr = RealTracker::new(pads.clone());
         for (k, g) in [1.0, 0.8, 0.5, 0.3, 0.3, 0.3, 0.3].iter().enumerate() {
             let q = [0.05 * k.min(4) as f64, -0.04 * k.min(4) as f64, 0.0, 0.0, 0.0, *g];
-            assert!(tr.update(k as f64 * 0.1, &q, &c, &tcp).is_none());
+            assert!(tr.update(k as f64 * 0.1, &q, None, &c, &tcp).is_none());
         }
         // 빈손으로 끝까지 닫음 → 쥐지 않음
         let mut tr = RealTracker::new(pads);
         for (k, g) in [1.0, 0.5, -0.17, -0.17, -0.17].iter().enumerate() {
-            assert!(tr.update(k as f64 * 0.1, &q(*g), &c, &tcp).is_none());
+            assert!(tr.update(k as f64 * 0.1, &q(*g), None, &c, &tcp).is_none());
         }
     }
 }
