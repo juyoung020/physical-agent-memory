@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- The `dev-fast` profile for the edit loop: a one-line change rebuilds in about 10 s instead of 2 minutes, and `cargo test --profile dev-fast` reuses the build ([docs/setup.md](docs/setup.md#fast-edit-loop)).
 - `draft` and the goal take `place_tilt_deg` (90 stands a lying long object upright) and `place_z_mm` (a hole floor); an object ending at the asked tilt is no longer judged toppled ([docs/agent-cli.md](docs/agent-cli.md)).
 - The live log and the viewer say `desk not in view` while the wrist camera has no depth of the desk (the rest pose), when the map cannot change.
 - The viewer's text search finds RADIO-named objects by picture with SigLIP2-giant name and phrase vectors made ahead of time (English and Korean), without a text tower ([docs/identity.md](docs/identity.md#names-from-the-same-radio-pass)).

@@ -31,6 +31,27 @@ cargo build --release -p pam-arm -p ondevice
 
 The first build takes 5–15 minutes (CUDA kernels). It makes `target\release\pam-arm.exe` and `target\release\ondevice.exe` (on Linux `target/release/pam-arm` and `target/release/ondevice`). Each program also builds on its own (`-p ondevice`, `-p pam-arm`); `pam-arm live` and `pam-arm view` start `ondevice`, so build both for them. A missing MuJoCo or CUDA Toolkit stops the build with a one-line message naming the folder it looked in. `target\release\ondevice --help` lists every option of the map program.
 
+### Fast edit loop
+
+The release profile links with full LTO into one code unit: a one-line change in `pipeline/src/maps.rs` rebuilds in about 2 minutes, and `cargo test --release` compiles again with unwinding panics (another 45 s). While changing code, build, test and run with the `dev-fast` profile (same `opt-level 3`, no LTO, 16 code units, incremental, unwinding panics so tests reuse the build):
+
+```
+cargo build --profile dev-fast -p pam-arm -p ondevice
+cargo test --profile dev-fast -p ondevice -p pam-arm
+target\dev-fast\pam-arm view arm\scenes\desk.txt
+```
+
+The programs are in `target\dev-fast\`. The first `dev-fast` build compiles everything once (about 3 minutes, CUDA kernels included). On the RTX 5070 Ti PC (32 threads, 2026-12-21), after changing one constant in `pipeline/src/maps.rs`:
+
+| | `--release` | `--profile dev-fast` |
+|---|---|---|
+| build `-p pam-arm -p ondevice` | 124 s | 10.0 s |
+| then `cargo test -p ondevice --no-run` | 43 s | 5.4 s |
+| `ondevice` replay of `gate_desk/gt.mmf` (`--seg none`) | 2.8–3.0 s | 2.8–3.0 s |
+| `pam-arm plan pick arm/scenes/pick.txt 0` | 1.42–1.49 s | 1.46–1.51 s |
+
+Ship and measure with `--release`.
+
 ## 3. Model files, arm meshes and sim objects
 
 None of these are in git. One command lists what the default pipeline, the arm and the simulation need, and where each file was found:
