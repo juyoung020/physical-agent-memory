@@ -7,6 +7,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Added
 - `pam-arm movebench <plan.txt> [--map off|on]`: the arm moves desk objects itself between two sweeps, with the map off or on meanwhile, and the map is scored: found, same id at the new place, old place cleared, untouched objects lost, extra objects, and times (docs/dynamic_bench.md).
+- The `dev-fast` profile for the edit loop: a one-line change rebuilds in about 10 s instead of 2 minutes, and `cargo test --profile dev-fast` reuses the build ([docs/setup.md](docs/setup.md#fast-edit-loop)).
 - `draft` and the goal take `place_tilt_deg` (90 stands a lying long object upright) and `place_z_mm` (a hole floor); an object ending at the asked tilt is no longer judged toppled ([docs/agent-cli.md](docs/agent-cli.md)).
 - The live log and the viewer say `desk not in view` while the wrist camera has no depth of the desk (the rest pose), when the map cannot change.
 - The viewer's text search finds RADIO-named objects by picture with SigLIP2-giant name and phrase vectors made ahead of time (English and Korean), without a text tower ([docs/identity.md](docs/identity.md#names-from-the-same-radio-pass)).
@@ -184,6 +185,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- `pick-real` and `plan pick` plan in about 1–2 s next to a crowded memory (were 10–30 s): the physics includes only the objects near the candidate paths, with the same plans and verdicts ([docs/real-arm.md](docs/real-arm.md#real-pick)).
 - The setup guide covers Linux (Ubuntu 22.04) next to Windows, with no environment variables to set ([docs/setup.md](docs/setup.md)).
 - `pam-arm camera` asks each librealsense it finds for its version and loads the first 2.59+ one, also on Linux (`~/opt` source builds, `/usr/local/lib`, `/usr/lib`, ROS); with only an older one it names it and says what to do ([docs/setup.md](docs/setup.md#software)).
 - The build finds the CUDA Toolkit (`CUDA_PATH`, `nvcc` on `PATH`, the default install folders) and builds the kernels for the GPUs `nvidia-smi` reports; a missing MuJoCo 4.0.1 is downloaded into `models/mujoco-4.0.1` ([docs/setup.md](docs/setup.md#1-what-the-pc-needs)).

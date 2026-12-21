@@ -15,8 +15,11 @@ codegen-units = 1
 lto = "fat"
 panic = "abort"
 
+# 고치고 확인하는 고리(빌드 · cargo test · 로컬 실행): 같은 opt-level 3, LTO 없이 코드 단위 16 · 증분.
+# panic = unwind 라 `cargo test --profile dev-fast` 가 `cargo build --profile dev-fast` 의 의존 산출물을 그대로 쓴다. 내보내는 판은 release
 [profile.dev-fast]
 inherits = "release"
 lto = false
 codegen-units = 16
 incremental = true
+panic = "unwind"
