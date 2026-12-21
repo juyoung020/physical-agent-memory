@@ -61,7 +61,7 @@ The shared pass switches ids slightly more often (1.58 vs 1.31 a minute per obje
 
 **Official usage.** RADIO's zero-shot path (NVlabs/RADIO README, `examples/zero_shot_imagenet.py`) compares the `siglip2-g` adaptor's summary with the SigLIP2-giant (`google/siglip2-giant-opt-patch16-384`) text embedding `encode_text(tokenizer(texts), normalize=True)`, by cosine. The summary is one vector for the whole photo; the adaptor's per-patch output is the teacher's last-layer patch tokens, the tokens SigLIP2's own pooling head (`vision_model.head`, a multihead attention pooling with one learned probe query, 16 heads, then LayerNorm and a residual MLP) turns into its image embedding.
 
-**Per mask.** `ident::from_vit` (on the segmentation thread, right after SAM 3) runs that teacher pooling head on the `siglip2-g` patches each mask covers (72 × 72 grid, a patch weighted by the share of it the mask covers): `embed::region::Map::pool`. With one probe query the key projection folds into one 1536-wide vector per head (`(W_kᵀ q_h) · x / √96`, computed once per frame for all patches), and the value projection is applied once to each head's weighted mean. The vector (unit length) goes to the mask's `Look::sig`; the memory adds it to the object's mean with weight = mask pixels off the jaw (masks more than `JAW_MAX` jaw are skipped) and to the gallery record (`Rec::sig`). Names, `name_p`, locking, the structural check and `objects/O<id>_emb.bin` then work as before (`embed.rs`), in 1536 dimensions, with the SigLIP2-giant `logit_scale` (e^4.685 = 108.3) and `logit_bias` (−15.98).
+**Per mask.** `ident::from_vit` (on the segmentation thread, right after SAM 3) runs that teacher pooling head on the `siglip2-g` patches each mask covers (72 × 72 grid, a patch weighted by the share of it the mask covers): `embed::region::Map::pool`. With one probe query the key projection folds into one 1536-wide vector per head (`(W_kᵀ q_h) · x / √96`, computed once per frame for all patches), and the value projection is applied once to each head's weighted mean. The vector (unit length) goes to the mask's `Look::sig`; the memory adds it to the object's mean with weight = mask pixels off the jaw (masks more than `JAW_MAX` jaw are skipped) and to the gallery record (`Rec::sig`). Names, `name_p`, the size prior (`vocab/sizes.txt`), locking, the structural check and `objects/O<id>_emb.bin` then work as before (`embed.rs`), in 1536 dimensions, with the SigLIP2-giant `logit_scale` (e^4.685 = 108.3) and `logit_bias` (−15.98).
 
 **Files** (`models/siglip2-g/`, made once outside the repository from the Hugging Face checkpoint by byte-range reads of its two safetensors files):
 - `vision_head.safetensors`: `vision_model.head.*`, `logit_scale`, `logit_bias` (F32, 113 MB), read at start.
@@ -76,12 +76,12 @@ The shared pass switches ids slightly more often (1.58 vs 1.31 a minute per obje
 | recording | RADIO `siglip2-g` | SigLIP2-base photo encoder |
 |---|---|---|
 | rec_1797676668 | 3/3 | 0/3 |
-| rec_1797681090 | 9/9 | 1/9 |
-| rec_1797694824 | 5/9 | 6/8 |
-| rec_1797748402 | 8/11 | 2/10 |
-| all | 25/32 (78 %) | 9/30 (30 %) |
+| rec_1797681090 | 8/8 | 1/9 |
+| rec_1797694824 | 4/7 | 6/8 |
+| rec_1797748402 | 8/10 | 2/10 |
+| all | 23/28 (82 %) | 9/30 (30 %) |
 
-RADIO names the charger, cables, cardboard box, tube and papers that SigLIP2-base called battery, toy car, mouse, glass, bag, speaker, wallet and knife. Wrong RADIO names: a keypad read as `monitor`, and boxes half under a cable or paper read as `cable` or `paper`. The 1225-name table, names without descriptions, a stricter (≥ 0.5) or widened (one patch) mask change none of these.
+RADIO names the charger, cables, cardboard box, tube and papers that SigLIP2-base called battery, toy car, mouse, glass, bag, speaker, wallet and knife; the blue bottle cap of `cap260` and of the twin is `bottle cap` (raw cosine 0.042 against 0.027 for `plate`). Wrong RADIO names: a cardboard box and a battery pack under paper read as `paper`, a box under a cable as `cable`, the keypad as `remote control`. The 1225-name table, names without descriptions, a stricter (≥ 0.5) or widened (one patch) mask, and mixing in the pooled box around the mask change none of these. The RADIO column uses the size prior of [objects.md](objects.md#names) (longest side and flat ratio; a thinnest-side range turned 7 of these 28 names wrong, and no size prior at all leaves 22 of 28).
 
 **Cost** (RTX 5070 Ti shared, 640 × 480 photos, every frame segmented): pooling all masks of a keyframe takes 66–98 ms on the segmentation thread (rayon, 4 ms of it the per-frame logits); the main thread is unchanged (median 5–7 ms a frame against 6–7 ms with SigLIP2-base). The SigLIP2-base encoder no longer runs (34–37 ms of CPU per object photo, 52–125 photos a recording). GPU memory is the same: the segmenter's RADIO already computed the `siglip2-g` head.
 
