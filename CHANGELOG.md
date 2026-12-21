@@ -179,6 +179,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **호환 변경:** the arm model is in the repository (`kin/so101/so101_task_robot.xml`, its meshes fetched by `pam-arm models fetch`) and is the default `--robot` in place of `~/skillarm/models/so101/so101_task_robot.xml`.
 - `pam-arm camera` finds `realsense2.dll` in the RealSense SDK 2.0 install folder without `PAM_REALSENSE`.
 - A missing model file, arm mesh, sim object, MuJoCo or CUDA Toolkit stops with one line naming the file and the command that fetches it.
+- With `--embed radio` names are not locked: early small pieces locked wrong names (sim gate `desk` names 7/10 → 10/10).
 - Names with `--embed radio` pool all masks of a keyframe in one pass over the pooling head (its weights are read once a keyframe, not once a mask).
 - The name size prior uses the longest side and the flat ratio only; measured thickness no longer pushes papers and cables to other names.
 - **호환 변경:** `view.json` object relations are `on` · `in` · `next_to` · `held_by` (`next_to` replaces `near`); `graph` also carries `places` and `events`.
