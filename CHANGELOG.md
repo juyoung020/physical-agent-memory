@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- The lab1126 trolley replay levels its map with the recording's IMU and puts the floor at the trolley's camera height ([docs/realbench.md](docs/realbench.md#gravity-and-floor-height-datareallab1126-not-in-git)).
 - One setup guide from a fresh clone on Windows to the sim demo and the real arm's live map ([docs/setup.md](docs/setup.md)).
 - `pam-arm models` lists the model files, arm meshes and sim objects the default pipeline and the simulation need and where each was found; `pam-arm models fetch` downloads the missing ones from their official sources, checks size and SHA-256, and converts the RADIO adaptor heads, the SigLIP2-giant pooling head, AdaPoinTr and FastSAM-x from their checkpoints.
 - `pam-arm camera --check` opens the D435 and prints its USB type and the size of one colour and depth frame.
@@ -330,6 +331,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- A recorded-IMU replay (`--imu-csv`) whose IMU starts after the first camera frame now levels the map with gravity: frames before the IMU has its first samples are skipped.
+- `--floor-z` on a `--slam` run names the scene graph's support surface `floor` (it said `desk`).
 - The `pick-real --place` carry is collision-checked like every planned path (arm and held object against the desk and the other objects), rises over what it would touch, and the pick is refused when no carry is clear.
 - `pick-real` keeps the jaws open on the way home once they opened: closing them at the pre-grasp pose with the arm still looked like a grasp, and the map carried off the object just set down.
 - The name size prior (`vocab/sizes.txt`) also applies with the SigLIP2-giant name table: a 3 cm bottle cap was named `plate` and a keypad `monitor`.

@@ -5,10 +5,26 @@ It is separate from the regression gate (`arm/gate.sh`) and from the simulated o
 
 ```bash
 # build the memory from the recording at the recorded rate (the user's path)
-target/release/ondevice --slam "--tum data/real/lab1126 --rate 1" --every 1 --max-depth 3.5 --out data/memory/lab
+target/release/ondevice --slam "--tum data/real/lab1126 --rate 1 --imu-csv data/real/lab1126/imu0.csv --imu-calib data/real/lab1126/imu_cam_calib.yaml" --every 1 --max-depth 3.5 --floor-z -0.91 --out data/memory/lab
 # score it: table on screen, data/memory/lab/realbench.json and realbench.png
 target/release/realbench data/memory/lab [--ref data/real/lab1126/lidar] [--tum data/real/lab1126] [--window 30] [--max-depth 3.5]
 ```
+
+## Gravity and floor height (`data/real/lab1126/`, not in git)
+
+The camera does not see the floor within 3.5 m in this recording (the trolley stands facing a desk for the first 150 s, and the corridor floor starts beyond the depth range), so the memory's floor-plane levelling and floor-height probe get no samples.
+Gravity and the floor height come from the trolley:
+
+| file | content |
+|---|---|
+| `imu0.csv` | `/vectornav/imu` of the recording (100 Hz, frame `vectornav`): `t_ns, gyro xyz (rad/s), acc xyz (m/s²)`, header stamps on the clock of `rgb.txt` |
+| `imu_cam_calib.yaml` | `T_cam_imu` (vectornav → colour optical) from the recording's `/tf_static`, the same chain as `calib_refined.yaml` of the 2026-11-25 map; `timeshift_cam_imu` = its `img_time_offset` (0.0113 s) |
+
+With `--imu-csv` the tracker levels the first frame with the IMU's gravity (the colour camera stands 4.2° off upright) and marks the stream `GRAVITY`, so the memory keeps the tracker's level.
+The replay starts at the first frame that has 40 IMU samples before it (the recorded IMU starts 0.12 s after the camera, so the first 5 frames are skipped), as a live run starts the IMU reader before the camera.
+`--floor-z -0.91` is the floor in the tracking frame: the colour camera is 0.910 m above `base_link`, and the VLP-16 scans put `base_link` on the floor.
+With `--slam`, `--floor-z` names the scene graph's support surface `floor`.
+On the rolling trolley the mapped camera height is the floor check: with the IMU it is 0.91 m at the start and the end (median 0.912 m; 0.85–1.16 m in 400–480 s, where tracking breaks into new map fragments); camera-only, the map leans 4.2° and the height runs 1.21–1.45 m above a floor guessed at 1.40 m below the camera.
 
 ## The reference (`data/real/lab1126/lidar/`, not in git)
 

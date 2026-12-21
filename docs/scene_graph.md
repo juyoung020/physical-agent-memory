@@ -9,7 +9,7 @@ Objects come from one C-RADIOv4 pass per frame: masks from the SAM 3 point grid 
 | node | what |
 |---|---|
 | `O<id>` | a memory object: name, centre `pos`, box `extent`, state (`seen`, `held`, `carried`, `gone`), in `view.json` `objects` |
-| `S0` | the support surface: `desk` for an arm run (`--floor-z` given), `floor` for a handheld run. In memory coordinates it lies at z = 0 |
+| `S0` | the support surface: `desk` for an arm stream with `--floor-z`, `floor` for a `--slam` run (there `--floor-z` is the known floor height in the tracking frame) or a run without `--floor-z`. In memory coordinates it lies at z = 0 |
 | `G0` | the gripper |
 
 `S0` and `G0` are listed in `view.json` `graph.places` (`{"id", "kind", "name", "z"}`).

@@ -199,7 +199,13 @@ impl TumSource {
     }
     /// 첫 장면 시각
     pub fn t_first(&self) -> f64 {
-        self.rgb[0].0
+        self.rgb[self.i.min(self.rgb.len() - 1)].0
+    }
+    /// 시각 t 앞 장면은 내지 않음(녹화 IMU 가 모이기 전 장면). 돌려줌: 건너뛸 장면 수
+    pub fn skip_before(&mut self, t: f64) -> usize {
+        let k = self.rgb.partition_point(|x| x.0 < t).min(self.rgb.len() - 1);
+        self.i = self.i.max(k);
+        k
     }
     pub fn len(&self) -> usize {
         self.rgb.len()

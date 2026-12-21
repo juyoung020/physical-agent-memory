@@ -389,7 +389,7 @@ impl Fusion {
         if !self.lp_init {
             // 처음: 지금까지 모인 표본(최대 1 초) 평균. 가만히 있으면(자이로 흔들림 작고 가속도 ≈ g) 자이로 평균 = 치우침
             let n = a.len() + b.len();
-            if n < 40 {
+            if n < INIT_SAMPLES {
                 return;
             }
             let (mut sa, mut sw, mut sw2) = ([0f64; 3], [0f64; 3], 0f64);
@@ -525,6 +525,9 @@ impl Fusion {
 /// 재생: 카메라 장면 시각보다 이만큼(초) 앞선 IMU 표본까지 링에 있다고 본다(실시간은 장면이 찍힌 뒤 받기 · 처리까지 약 20 ms 걸리는 동안 IMU 는 계속 들어옴)
 pub const REPLAY_LEAD: f64 = 0.02;
 
+/// 중력 · 치우침을 처음 잡는 데 드는 표본 수(첫 장면 수평 맞춤은 이만큼 모인 뒤에만 됨)
+pub const INIT_SAMPLES: usize = 40;
+
 /// 녹화 IMU 재생(Kalibr imu0.csv: 시각 ns, 자이로 rad/s xyz, 가속도 m/s² xyz[, 그 밖 칸]). 읽기 단 거르기(같은 값 반복 · 시각 역행 · 튐)를
 /// 실시간 읽기 스레드와 같은 규칙으로 하고, 남은 표본을 같은 링 · 장면 사이 위치 칸에 넣는다(Fusion 이하 경로는 실시간과 같음)
 pub struct CsvReplay {
@@ -570,7 +573,7 @@ impl CsvReplay {
             (prev, jumps) = (Some(x), 0);
             s.push(Sample { w: [x[0], x[1], x[2], 0.0], a: [x[3], x[4], x[5], 0.0], t });
         }
-        if s.len() < 40 {
+        if s.len() < INIT_SAMPLES {
             return Err(format!("{path}: IMU 표본이 모자람({} 개)", s.len()));
         }
         Ok(CsvReplay { s: Arc::new(s), i: 0, bad, drop: Vec::new(), shift })
@@ -583,6 +586,12 @@ impl CsvReplay {
     /// (첫, 마지막) 표본 시각(IMU 시계)
     pub fn span(&self) -> (f64, f64) {
         (self.s[0].t, self.s[self.s.len() - 1].t)
+    }
+
+    /// 첫 장면으로 쓸 수 있는 가장 이른 장면 시각(카메라 시계): 그 장면을 처리할 때 링에 INIT_SAMPLES 개가 있음
+    /// (실시간은 IMU 읽기가 카메라보다 먼저 돌아 첫 장면에 중력이 있다. 녹화는 IMU 가 카메라보다 늦게 시작하기도 함)
+    pub fn first_frame_t(&self) -> f64 {
+        self.s[INIT_SAMPLES - 1].t - self.shift - REPLAY_LEAD + 1e-6 // 1 µs: 되돌려 더한 시각이 반올림으로 그 표본 앞이 되지 않게
     }
 
     /// 읽기 단 거른 수를 링 집계에 더함(끝 요약 줄에 실시간과 같은 꼴로 나옴)
@@ -912,6 +921,29 @@ mod tests {
         // 0 – 60 번 표본(1000.0 – 1000.3), 반복 3 개 · 끊김 구간 20 개 뺌
         assert_eq!(a.len() + b.len(), 61 - 3 - 20);
         assert!(a.iter().all(|s| !(1000.0975..1000.1975).contains(&s.t)));
+    }
+
+    /// 녹화 재생 첫 장면: first_frame_t 장면을 처리할 때 링에 표본 INIT_SAMPLES 개가 들어 있어 중력을 잡을 수 있고, 그 앞 장면은 모자람
+    #[test]
+    fn csv_replay_first_frame_has_gravity() {
+        let p = std::env::temp_dir().join(format!("imu_csv_first_{}.csv", std::process::id()));
+        let mut s = String::new();
+        for i in 0..200u64 {
+            s += &format!("{},{},0,0,0,0,9.8\n", 1_000_000_000_000 + i * 10_000_000, i as f64 * 1e-6); // 100 Hz
+        }
+        std::fs::write(&p, s).unwrap();
+        let shift = 0.0113;
+        let csv = CsvReplay::load(p.to_str().unwrap(), shift).unwrap();
+        let _ = std::fs::remove_file(&p);
+        let t = csv.first_frame_t();
+        let count = |tf: f64| {
+            let (mut r, ring) = (CsvReplay { s: csv.s.clone(), i: 0, bad: [0; 5], drop: Vec::new(), shift }, Ring::new());
+            r.feed(&ring, tf + shift + REPLAY_LEAD);
+            let (_, a, b) = ring.view(0);
+            a.len() + b.len()
+        };
+        assert_eq!(count(t), INIT_SAMPLES);
+        assert!(count(t - 0.011) < INIT_SAMPLES);
     }
 
     /// 구간 안 표본 간격이 벌어지면 적분하지 않음
