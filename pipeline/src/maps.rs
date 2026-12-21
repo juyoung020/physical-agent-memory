@@ -525,7 +525,7 @@ pub const MOVE_SURE_COS: f32 = 0.85;
 pub const MOVE_WAIT_OBS: u32 = 8;
 /// 빠른 사라짐에 드는 빈 자리 장 수(센서 깊이): 다른 자리에 이을 새 물체가 있을 때
 pub const FAST_GONE_N: f32 = 2.0;
-/// 그 아래 짝에서 새 물체가 옛 물체를 다른 살아 있는 물체보다 이만큼 더 닮아야
+/// 새 물체가 옛 물체를 다른 살아 있는 물체보다 이만큼 더 닮아야(옮겨짐 잇기)
 pub const MOVE_MARGIN: f32 = 0.03;
 /// 관측 생김새가 물체 기록과 맞았다고 보는 코사인(look_seg)
 pub const LOOK_SAME_COS: f32 = MOVE_COS;
@@ -2156,9 +2156,8 @@ impl Memory {
             why("관측을 더 기다림");
             return None;
         }
-        // 아주 닮지 않은 짝은 새 물체가 옛 물체를 다른 살아 있는 물체보다 뚜렷이 닮아야(같은 종류가 여럿인 방: 의자 · 책): 아니면 그 종류의 다른 하나일 수 있음
-        if s < MOVE_SURE_COS
-            && let Some((k, c)) = self.objs.iter().enumerate().filter(|(k, c)| *k != j && *k != i && !c.off_desk() && c.n_obs >= ABSENT_MIN_OBS).filter_map(|(k, c)| Some((k, best_rec(c, b)?.0))).max_by(|x, y| x.1.total_cmp(&y.1))
+        // 새 물체가 옛 물체를 다른 살아 있는 물체보다 뚜렷이 닮아야(같은 종류가 여럿인 방: 의자 · 모니터 · 노트북은 DINOv3 0.9 끼리도): 아니면 그 종류의 다른 하나일 수 있음
+        if let Some((k, c)) = self.objs.iter().enumerate().filter(|(k, c)| *k != j && *k != i && !c.off_desk() && c.n_obs >= ABSENT_MIN_OBS).filter_map(|(k, c)| Some((k, best_rec(c, b)?.0))).max_by(|x, y| x.1.total_cmp(&y.1))
             && c > s - MOVE_MARGIN
         {
             why(&format!("다른 물체 #{} 도 닮음 {c:.3}", self.objs[k].id));
