@@ -29,7 +29,7 @@ cd physical-agent-memory
 cargo build --release -p pam-arm -p ondevice
 ```
 
-The first build takes 5–15 minutes (CUDA kernels). It makes `target\release\pam-arm.exe` and `target\release\ondevice.exe`. A missing MuJoCo or CUDA Toolkit stops the build with a one-line message naming the folder it looked in.
+The first build takes 5–15 minutes (CUDA kernels). It makes `target\release\pam-arm.exe` and `target\release\ondevice.exe`. A missing MuJoCo or CUDA Toolkit stops the build with a one-line message naming the folder it looked in. `target\release\ondevice --help` lists every option of the map program.
 
 ## 3. Model files, arm meshes and sim objects
 
