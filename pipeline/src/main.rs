@@ -3475,8 +3475,10 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
                 (o % w, o / w, depth.at(o) as f64)
             }).filter(|&(u, v, z)| rz[0] * (u as f64 - cx) / fx * z + rz[1] * (v as f64 - cy) / fy * z + rz[2] * z + pwc[2] > floor_z + 0.005 + 0.01 * z));
         }
+        // 센서 깊이에서만(깊이 모델은 책상 면이 고르지 않아 없는 낮은 물체가 생긴다):
         // 낮은 물체(볼트 · 젓가락)는 그 띠 안에 다 들어 버려진다: 둘레 책상의 실제 높이를 재서 그보다 솟은 점이면 둔다
         if pix.len() < 50
+            && depth.raw().is_some()
             && let Some(top) = desk_around(&d.mask, [x1, y1, x2, y2], w, h, |u, v| {
                 let z = depth.at(v * w + u) as f64;
                 (z > a.min_depth).then(|| rz[0] * (u as f64 - cx) / fx * z + rz[1] * (v as f64 - cy) / fy * z + rz[2] * z + pwc[2])

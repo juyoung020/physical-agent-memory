@@ -1822,7 +1822,7 @@ impl Memory {
                 // 검출 상자가 닿음: 그 자리에 있다고 본 카메라 자리
                 (o.present_cam, o.absent_run) = (Some(*pwc), 0);
             }
-            if unseen && n < ABSENT_PTS && low >= ABSENT_PTS {
+            if sensor && unseen && n < ABSENT_PTS && low >= ABSENT_PTS {
                 // 낮은 물체(볼트 · 젓가락): 책상과 깊이 차가 오차 안이라 칸으로는 못 가린다. 있다고 본 바로 그 카메라 자리에서 잇달아 검출이 없고,
                 // 칸 너머로 더 본 깊이의 평균이 책상까지의 절반을 넘을 때만 센다(가만히 있는 물체의 평균은 0 둘레)
                 if o.present_cam.is_some_and(|c| crate::geom::norm(&crate::geom::sub(&c, pwc)) <= ABSENT_SPREAD) && low_past > 0.5 * low_gap {
@@ -2861,25 +2861,30 @@ mod tests {
     fn low_object_goes_when_missed_from_the_same_view() {
         const BOLT: (V3, V3) = ([0.3, 0.0, 0.005], [0.05, 0.03, 0.010]);
         let cam = [0.3, 0.0, 0.28];
-        let run = |boxes: &[(V3, V3)], step: f64| {
+        let run = |boxes: &[(V3, V3)], step: f64, sensor: bool| {
+            let see = |c: &V3, b: &[(V3, V3)], i: u64| match ray_depth(c, b, 0.002, i) {
+                crate::depth::Depth::M(d) if sensor => crate::depth::Depth::Raw { d: d.iter().map(|z| (z * 10000.0) as u16).collect::<Vec<_>>().into(), per_m: 10000.0 },
+                d => d,
+            };
             let mut m = mem_with(BOLT.0, BOLT.1);
             let id = m.objs[0].id;
             // 있는 것을 한 번 본 자리
             m.n_seg += 1;
-            m.check_missing(&HashSet::from([id]), TK, &DOWN, &cam, &ray_depth(&cam, &[BOLT], 0.002, 1), TW, TH, 0.0, None, 5.0);
+            m.check_missing(&HashSet::from([id]), TK, &DOWN, &cam, &see(&cam, &[BOLT], 1), TW, TH, 0.0, None, 5.0);
             (0..8)
                 .map(|i| {
                     let c = [cam[0] + step * (i + 1) as f64, cam[1], cam[2]];
                     m.n_seg += 1;
-                    m.check_missing(&HashSet::new(), TK, &DOWN, &c, &ray_depth(&c, boxes, 0.002, i as u64 + 2), TW, TH, 0.0, None, 6.0 + i as f64);
+                    m.check_missing(&HashSet::new(), TK, &DOWN, &c, &see(&c, boxes, i as u64 + 2), TW, TH, 0.0, None, 6.0 + i as f64);
                     m.objs[0].state
                 })
                 .collect::<Vec<_>>()
         };
-        let g = run(&[], 0.0);
+        let g = run(&[], 0.0, true);
         assert_eq!(g.iter().position(|&s| s == "carried"), Some(LOW_NEED as usize - 1), "치운 낮은 물체 {g:?}");
-        assert!(run(&[BOLT], 0.0).iter().all(|&s| s == "seen"), "검출만 빠진 낮은 물체는 남음");
-        assert!(run(&[], 0.04).iter().all(|&s| s == "seen"), "다른 자리에서 못 본 것은 증거가 아님");
+        assert!(run(&[BOLT], 0.0, true).iter().all(|&s| s == "seen"), "검출만 빠진 낮은 물체는 남음");
+        assert!(run(&[], 0.04, true).iter().all(|&s| s == "seen"), "다른 자리에서 못 본 것은 증거가 아님");
+        assert!(run(&[], 0.0, false).iter().all(|&s| s == "seen"), "깊이 모델은 낮은 물체를 책상과 못 가림");
     }
 
     #[test]

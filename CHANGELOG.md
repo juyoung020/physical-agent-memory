@@ -353,6 +353,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Points of low things (a tape roll, 2 cm) that left the desk are removed from the point map: with sensor depth and a fine map the see-through threshold is 5.5 mm at 0.3 m (was 24 mm).
 - `--tum` runs with the RADIO → SAM 3 segmenter keep each object's DINOv3 and SigLIP2 appearance records, so moved objects can be relinked and merges compare appearance as in stream runs.
 - Room runs without `--floor-z` find the floor at its height instead of 4 cm below it, so floor patches no longer enter the map as flat objects ([docs/dynamic_bench.md](docs/dynamic_bench.md#office)).
+- The rules for low objects (bolt, chopstick) apply to sensor depth only; with a depth model they made false low objects and false disappearances.
 - With sensor depth, an object that was moved or taken in front of a resting camera leaves its old place after 5 keyframes even when the hand was not seen, also when its new place overlaps the old one; flat objects (bolt, chopstick) leave too.
 - Black or shiny objects the depth camera gives no depth for (a black bolt) are placed on the desk height around them instead of being dropped.
 - A hand is kept out of the objects also when it crosses the photo fast enough to leave holes in the depth.
