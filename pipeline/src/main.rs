@@ -696,6 +696,19 @@ fn make_seg(path: &str) -> Box<dyn seg::Segmenter + Send> {
     }
 }
 
+/// 장면 하나를 분할: 검출과, 분할기가 함께 낸 물체 정체 특징(RADIO → SAM 3 은 같은 RADIO 의 dino_v3_7b · siglip2-g 머리).
+/// TUM · 장면 표 입력이 쓴다(스트림 입력은 분할 단계 스레드가 같은 일을 함). 특징을 버리면 정체 쪽이 공유 특징만 기다려 생김새 기록이 비고
+/// 옮겨짐 잇기 · 병합이 생김새 없이 돈다
+fn seg_frame(seg: &mut dyn seg::Segmenter, rgb: &[u8], w: usize, h: usize, conf: f32) -> (Vec<seg::Det>, Option<ident::Feat>) {
+    let (mut inp, mut raw) = std::mem::take(seg.scratch());
+    seg::seg_pre(rgb, w, h, &mut inp);
+    seg.infer(&inp, &mut raw);
+    let dets = seg::seg_post(&raw, inp.geom, w, h, conf);
+    let look = raw.look.take();
+    *seg.scratch() = (inp, raw);
+    (dets, look)
+}
+
 struct Frame {
     t: f64,
     p: V3,
@@ -1400,9 +1413,10 @@ impl Driver {
             let Some((dw, dh, kin)) = seq.kinect_depth(t) else { continue };
             assert_eq!((dw as usize, dh as usize), (w, h));
             let c1 = Instant::now();
-            let dets = Some(self.seg.run(&rgb, w, h, a.conf));
+            let (dets, look) = seg_frame(self.seg.as_mut(), &rgb, w, h, a.conf);
+            let dets = Some(dets);
             let c2 = Instant::now();
-            body(Some(Frame { t, p, r, rgb, w, h, depth: Depth::M(kin), dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, grasp: None, own: vec![], look: None }));
+            body(Some(Frame { t, p, r, rgb, w, h, depth: Depth::M(kin), dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, grasp: None, own: vec![], look }));
         }
     }
 }
@@ -1892,15 +1906,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 }
             }
             if below.len() > 50 {
-                // 바닥 = 점이 FLOOR_MIN_FRAC 넘게 모인 높이 칸(4 cm) 중 가장 낮은 것. 먼 깊이 잡음처럼 드문 점은 칸을 못 채워 끌려가지 않음
-                let mut bins = [0usize; 64];
-                for &b in &below {
-                    if (0.3..2.86).contains(&b) {
-                        bins[((b - 0.3) / 0.04) as usize] += 1;
-                    }
-                }
-                let need = ((below.len() as f64 * FLOOR_MIN_FRAC) as usize).max(10);
-                let ch = (1..63).rev().find(|&i| bins[i - 1] + bins[i] + bins[i + 1] >= need).map_or(0.0, |i| 0.3 + (i as f64 + 0.5) * 0.04);
+                let ch = floor_drop(&below);
                 if (0.5..2.5).contains(&ch) && !no_map {
                     hist_h.push(ch);
                 }
@@ -2298,6 +2304,26 @@ type Snap = Vec<(std::sync::Arc<kfstore::Kf>, M3, V3)>;
 
 /// 보관한 장면과 지금 노드 위치로 만든 위치(수평 맞춤·바닥 높이 원점 적용, 지도 좌표)
 /// 카메라 높이(바닥 위): 최근 15 번 잰 값의 가운데 값
+/// 한 장면의 카메라 높이(m): below = 화면 아래쪽 점이 카메라보다 낮은 거리들. 바닥 = 점이 FLOOR_MIN_FRAC 넘게 모인 높이 칸(4 cm, 3 칸 창) 중
+/// 가장 낮은 자리. 그 창에서 점이 가장 많은 칸 ± 2 cm 의 중앙값을 낸다(창 가장자리 칸 가운데를 쓰면 바닥보다 한 칸 낮게: Office 1.44 대 1.40 m).
+/// 못 찾으면 0. 먼 깊이 잡음처럼 드문 점은 칸을 못 채워 끌려가지 않음
+fn floor_drop(below: &[f64]) -> f64 {
+    let mut bins = [0usize; 64];
+    for &b in below {
+        if (0.3..2.86).contains(&b) {
+            bins[((b - 0.3) / 0.04) as usize] += 1;
+        }
+    }
+    let need = ((below.len() as f64 * FLOOR_MIN_FRAC) as usize).max(10);
+    (1..63).rev().find(|&i| bins[i - 1] + bins[i] + bins[i + 1] >= need).map_or(0.0, |i| {
+        let j = (i - 1..=i + 1).max_by_key(|&j| (bins[j], j)).unwrap();
+        let (lo, hi) = (0.3 + j as f64 * 0.04 - 0.02, 0.3 + (j + 1) as f64 * 0.04 + 0.02);
+        let mut s: Vec<f64> = below.iter().copied().filter(|b| (lo..hi).contains(b)).collect();
+        let m = s.len() / 2;
+        *s.select_nth_unstable_by(m, f64::total_cmp).1
+    })
+}
+
 fn cam_height(hist: &[f64]) -> f64 {
     if hist.is_empty() {
         return 1.4;
@@ -4542,6 +4568,49 @@ mod intruder_tests {
         assert!(hold_intruders(&mut last, 1.2, false, None).is_some());
         assert!(hold_intruders(&mut last, 1.5, false, None).is_none());
         assert!(hold_intruders(&mut last, 1.6, true, None).is_none());
+    }
+}
+
+#[cfg(test)]
+mod seg_frame_tests {
+    use crate::seg::{Det, SegIn, SegRaw, Segmenter};
+
+    /// 검출 하나와 정체 특징을 함께 내는 분할기(RADIO → SAM 3 처럼)
+    struct WithLook((SegIn, SegRaw));
+    impl Segmenter for WithLook {
+        fn infer(&mut self, _inp: &SegIn, raw: &mut SegRaw) {
+            raw.dets = Some(vec![Det { cls: 0, score: 0.9, box_: [0, 0, 2, 2], mask: vec![true; 4], id: 0 }]);
+            raw.look = Some(crate::ident::Feat::test(4, 4));
+        }
+        fn scratch(&mut self) -> &mut (SegIn, SegRaw) {
+            &mut self.0
+        }
+    }
+
+    /// TUM · 장면 표 입력의 분할이 분할기의 정체 특징을 장면에 넘김(버리면 생김새 기록이 빈다)
+    #[test]
+    fn seg_frame_keeps_the_segmenter_features() {
+        let mut s = WithLook(Default::default());
+        let (dets, look) = super::seg_frame(&mut s, &[0u8; 4 * 4 * 3], 4, 4, 0.3);
+        assert_eq!(dets.len(), 1);
+        assert!(look.is_some());
+        assert!(s.0.1.look.is_none(), "다시 쓰는 버퍼에 특징을 남기지 않음");
+    }
+}
+
+#[cfg(test)]
+mod floor_tests {
+    /// 카메라 1.40 m: 바닥 점(1.40 ± 5 mm) 70 % + 의자 · 책상 윗면(0.4–0.9 m) 30 % → 1.40 m(칸 가장자리 1.44 가 아님)
+    #[test]
+    fn floor_drop_is_the_floor_not_the_bin_below() {
+        let mut b: Vec<f64> = (0..700).map(|k| 1.395 + 0.01 * (k % 11) as f64 / 10.0).collect();
+        b.extend((0..300).map(|k| 0.4 + 0.5 * (k as f64 / 300.0)));
+        let h = super::floor_drop(&b);
+        assert!((h - 1.40).abs() < 0.006, "{h}");
+        // 바닥이 칸 경계(1.38 · 1.42)에 걸쳐도
+        let b2: Vec<f64> = (0..500).map(|k| 1.415 + 0.01 * (k % 7) as f64 / 6.0).collect();
+        assert!((super::floor_drop(&b2) - 1.42).abs() < 0.006);
+        assert_eq!(super::floor_drop(&[0.1; 20]), 0.0);
     }
 }
 
