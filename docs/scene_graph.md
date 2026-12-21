@@ -21,14 +21,14 @@ Measured every frame from the object boxes of the objects shown in the viewer (s
 | relation | rule |
 |---|---|
 | `held_by` | `O → G0`: the gripper holds the object (state `held`, from the grasp in the arm stream). A held object has no other relation |
-| `in` | `O → O`: at least 70 % of the subject's footprint lies in the container's box, the subject is no wider than the container on both axes, and its bottom lies between the container's bottom (−1 cm) and 1.5 cm below the container's top |
+| `in` | `O → O`: at least 70 % of the subject's footprint lies in the container's box and the subject is no wider than the container on both axes, and either it lies inside (its bottom between the container's bottom − 1 cm and 1.5 cm below the container's top) or it stands in the opening of a deep container (container height ≥ 0.35 × its narrower width, subject narrower on both axes, subject top above the rim, subject bottom within 1 cm above the rim: the memory sees only the part above the rim) |
 | `on` | `O → O`: at least half of the subject's footprint lies on the support's box, the support's footprint is at least 0.6 of the subject's, the subject's bottom is within 2.5 cm of the support's top, and the support's top is below the subject's top. Of several supports the highest wins, and `in` wins over `on` |
 | `on` | `O → S0`: every object on the desk with no object under it. The bottom of an object seen only from above or beside the jaws often floats a few centimetres in the map; objects do not float, so the desk carries them |
-| `next_to` | `O → O`: both stand on the same support and their boxes are at most 5 cm apart; each object keeps its 3 nearest |
+| `next_to` | `O → O`: both stand on the same support and their boxes are at most 5 cm apart; it ends only when they are more than 7 cm apart; each object keeps its 3 nearest |
 
 Objects that left the desk (`carried`, `gone`) have no relations. Room edges (`contains`, `door`, from the floor map) are in the same list for handheld runs.
 
-A relation enters or leaves the graph only after the change held for 1 s (mask and depth noise moves box edges by a centimetre or two from frame to frame); a relation of an object whose state changed in this frame (grasped, released, appeared, removed, relinked) changes at once.
+A relation enters or leaves the graph only after the change held for 1 s (mask and depth noise moves box edges by a centimetre or two from frame to frame), also for a newly shown object (pieces that appear and are forgotten within a second leave no relations); a relation of an object whose state changed in this frame (grasped, released, removed, relinked) or that left the memory changes at once.
 
 ## Changes (`events.jsonl`)
 
@@ -59,7 +59,7 @@ sgcheck <memory> [--scene <scene.txt>] [--moved x0,y0:x1,y1] [--from s] [--expec
 
 Prints the change story (without `pos`) and one JSON line: relation changes per minute, the final edges; with `--scene`, for each object of the scene the live memory object within 5 cm and its support relation (`on S0` expected), and live objects matching no scene object; with `--moved` (mm), the object that stood at the old place before `--from` seconds: when it was grasped, moved and set down, whether the same id is live at the new place, the live objects left at the old place, and its final relations.
 
-`--expect <file>` checks one expectation per line (positions in m, within 8 cm; times are stream seconds) and reports, per line, the time it happened, the id and whether it holds: `gone x y [after t]` (the object first seen there becomes carried, gone or forgotten after t, and nothing live is left there), `held x y`, `kept x y` (a live object there at the end with no `moved` event, a different id from every other `kept` line), `rel x y <relation> x2 y2|desk` (that relation between any objects at the two places), `moved x0 y0 x1 y1` (the object first seen at the old place is live at the new one and nothing live is left at the old one), `no_moved`. The expectations of the sim scenes are in `arm/scenes/expect/`. The JSON line also gives, for every object that stayed in the memory a minute or more, its relation changes per minute (median, how many above 1, the three highest), its flips per minute (relation changes in frames where neither of the two objects appeared, was forgotten, changed state or was moved: the relation changed while both objects stayed), and flicker (the same relation gained and lost, or lost and gained, within 10 s).
+`--expect <file>` checks one expectation per line (positions in m, within 8 cm; times are stream seconds) and reports, per line, the time it happened, the id and whether it holds: `gone x y [after t]` (the object first seen there becomes carried, gone or forgotten after t, and nothing live is left there), `held x y`, `kept x y` (a live object there at the end with no `moved` event, a different id from every other `kept` line), `rel x y <relation> x2 y2|desk` (that relation between any objects at the two places), `moved x0 y0 x1 y1` (the object first seen at the old place is live at the new one and nothing live is left at the old one), `no_moved`. The expectations of the sim scenes are in `arm/scenes/expect/`. The JSON line also gives, for every object that stayed in the memory a minute or more, its relation changes per minute (median, how many above 1, the three highest), its flips per minute (relation changes in frames where neither of the two objects appeared (or appeared less than 1.25 s before, while its first relations wait), was forgotten, changed state or was moved: the relation changed while both objects stayed), and flicker (the same relation gained and lost, or lost and gained, within 10 s).
 
 ## Results (2026-12-21)
 
@@ -86,6 +86,7 @@ Same id from the first look to the new place, 2 mm from where the cap was set do
 | `clutter` (18 objects, three identical blue mugs) | no `moved`, three mugs three ids | 0 `moved`, mugs O20, O24, O45 | |
 | `clutter` | triceratops `in` the bowl | `O27 in O7` | |
 | `clutter` | crayon box `in` the white mug | the two are one memory object (O69), so no `in` | |
+| `pick` (sweep, then the arm picks the crayon box) | box `held`, the other four kept, no `moved` | `held` at 20.9 s of the pick stream with `rel − on S0`, `rel + held_by G0` and its `next_to` gone in the same frame; the other four kept, 0 `moved` (7 of 7) | O12 |
 
 17 of the 18 clutter objects are mapped and 17 stand `on S0`.
 
@@ -98,6 +99,8 @@ Same id from the first look to the new place, 2 mm from where the cap was set do
 | rec_1797694824 | 142 | 7 | 2.97 | 1.29 · 1.39 | 0 | 0 |
 
 The flips of rec_1797694824 are one frame (120 s) where a large "paper" object grew over three smaller ones and they became `in` it.
+
+**Dense real stream (cap260).** `ondevice --stream data/calib/cap260/stream.bin --no-drop` replays 2591 frames over 155 s of a cluttered desk where a hand moves several objects. 47 objects are kept a minute or more; relation changes per object per minute are 3.12 (median). Flicker is 106 events, at most 4.4 a minute for one object; flips are 1.38 (median) and 10.5 (max) per object per minute. The flips that remain come from the memory, not from relation thresholds: fragment objects that live 3–5 s near a real one before they are forgotten, boxes that grow when pieces join, and a flat "picture" whose support switches between the desk and the object it half covers every 20–40 s.
 
 When the carry stopped on a servo collision stop (a run before the smooth carry), the arm went back along its way with the cap and set it down where it was picked; the graph read `held` → `seen` 3 mm from the grasp spot, with no `moved`.
 
