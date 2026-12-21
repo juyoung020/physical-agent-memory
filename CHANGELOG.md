@@ -360,6 +360,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- An object relinked to its new place is no longer forgotten as a ghost because its old place was seen empty (a tape put back by hand after the arm stopped mid-lift).
 - The desk seen through the hole of a tape roll, and thicker mug floors, are no longer kept as objects.
 - An object put down where a carried object used to stand no longer takes the carried object's id unless it looks like it.
 - A flat piece lying next to a tape roll is no longer named tape.
