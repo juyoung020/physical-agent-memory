@@ -33,7 +33,6 @@ const IN_DEEP: f64 = 0.35;
 const NEXT_GAP: f64 = 0.05;
 /// next_to 를 놓는 틈(m): 생기는 틈(NEXT_GAP)보다 넓게(상자 가장자리가 장면마다 1–2 cm 흔들려도 붙었다 떨어졌다 하지 않게)
 const NEXT_KEEP: f64 = 0.07;
-const NEXT_MAX: usize = 3;
 /// 관계 바뀜을 받기까지 이어져야 하는 시간(초)
 const REL_HOLD_S: f64 = 1.0;
 /// 관계를 받는 물체: 보이기 시작(new)하고 이만큼(초) 지났고 PROVE_KF 장면 넘게 검출된 물체(3–5 초 살다 지워지는 조각은 관계를 안 만듦, 지도에는 바로 보임)
@@ -136,24 +135,18 @@ fn relations_gap(objs: &[Node], next_gap: f64) -> Vec<Rel> {
             }
         }
     }
-    // 같은 받침 위 가까운 물체(물체마다 가까운 NEXT_MAX 개까지, 짝은 작은 id 가 주어)
+    // 상자 틈이 가까운 물체 모두(받침과 상관없음: 받침이 바뀌어도 이웃은 그대로. 한쪽이 다른 쪽의 받침인 짝은 뺌. 짝은 작은 id 가 주어).
+    // 물체마다 개수를 자르지 않음: 가까운 몇 개만 남기면 한 짝이 바뀔 때 다른 짝이 밀려나 줄줄이 바뀜(cap260: 뒤집힘 209 → 94)
     let mut pairs = vec![];
     for (i, a) in on_desk.iter().enumerate() {
         for b in &on_desk[i + 1..] {
-            let (pa, pb) = (parent.get(&a.id), parent.get(&b.id));
-            if pa.is_some() && pa == pb && a.gap(b) <= next_gap {
+            let holds = |x: &Node, y: &Node| parent.get(&x.id) == Some(&obj_node(y.id));
+            if !holds(a, b) && !holds(b, a) && a.gap(b) <= next_gap {
                 pairs.push((a.gap(b), a.id.min(b.id), a.id.max(b.id)));
             }
         }
     }
-    pairs.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let mut deg: HashMap<u32, usize> = HashMap::new();
     for (_, a, b) in pairs {
-        if deg.get(&a).copied().unwrap_or(0) >= NEXT_MAX || deg.get(&b).copied().unwrap_or(0) >= NEXT_MAX {
-            continue;
-        }
-        *deg.entry(a).or_insert(0) += 1;
-        *deg.entry(b).or_insert(0) += 1;
         out.push((a, "next_to", obj_node(b)));
     }
     out.sort();
@@ -415,5 +408,20 @@ mod tests {
         assert!(proven(&mut b, 3.0, 1.0, false));
         let mut c = (0.0, 1, 0.0);
         assert!(proven(&mut c, 0.5, 0.0, true));
+    }
+
+    #[test]
+    fn next_to_ignores_support() {
+        // 상자 옆 양초: 상자 안(in)으로 읽혀도 곁의 컵과 이웃은 그대로, 상자와는 in 만(next_to 아님)
+        let box_ = n(0, [0.30, 0.00, 0.04], [0.10, 0.10, 0.08]);
+        let cup = n(2, [0.30, 0.10, 0.04], [0.07, 0.07, 0.08]);
+        let beside = n(1, [0.30, 0.06, 0.04], [0.04, 0.04, 0.08]);
+        let inside = n(1, [0.30, 0.03, 0.06], [0.04, 0.04, 0.08]);
+        let nb = |r: &[Rel]| r.iter().filter(|x| x.1 == "next_to").map(|x| (x.0, x.2.clone())).collect::<Vec<_>>();
+        let r0 = relations(&[box_.clone(), beside, cup.clone()]);
+        let r1 = relations(&[box_, inside, cup]);
+        assert!(r1.iter().any(|x| x.0 == 1 && x.1 == "in" && x.2 == "O0"), "{r1:?}");
+        assert!(nb(&r0).contains(&(1, "O2".into())) && nb(&r1).contains(&(1, "O2".into())), "{r0:?} {r1:?}");
+        assert!(!nb(&r1).contains(&(0, "O1".into())), "{r1:?}");
     }
 }

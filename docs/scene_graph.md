@@ -24,7 +24,7 @@ Measured every frame from the object boxes of the objects shown in the viewer (s
 | `in` | `O → O`: at least 70 % of the subject's footprint lies in the container's box and the subject is no wider than the container on both axes, and either it lies inside (its bottom between the container's bottom − 1 cm and 1.5 cm below the container's top) or it stands in the opening of a deep container (container height ≥ 0.35 × its narrower width, subject narrower on both axes, subject top above the rim, subject bottom within 1 cm above the rim: the memory sees only the part above the rim) |
 | `on` | `O → O`: at least half of the subject's footprint lies on the support's box, the support's footprint is at least 0.6 of the subject's, the subject's bottom is within 2.5 cm of the support's top, and the support's top is below the subject's top. Of several supports the highest wins, and `in` wins over `on` |
 | `on` | `O → S0`: every object on the desk with no object under it. The bottom of an object seen only from above or beside the jaws often floats a few centimetres in the map; objects do not float, so the desk carries them |
-| `next_to` | `O → O`: both stand on the same support and their boxes are at most 5 cm apart; it ends only when they are more than 7 cm apart; each object keeps its 3 nearest |
+| `next_to` | `O → O`: their boxes are at most 5 cm apart, whatever each stands on (a support switch keeps the neighbours), and neither is the other's support; it ends only when they are more than 7 cm apart; every such pair is kept (the viewer draws each object's 8 nearest) |
 
 Objects that left the desk (`carried`, `gone`) have no relations. Room edges (`contains`, `door`, from the floor map) are in the same list for handheld runs.
 
@@ -90,17 +90,17 @@ Same id from the first look to the new place, 2 mm from where the cap was set do
 
 17 of the 18 clutter objects are mapped and 17 stand `on S0`.
 
-**Real wrist recordings (relation flicker).** `pam-arm --replay data/calib/rec_<t> --depth cam` into `ondevice --no-drop`; the recordings hold 25–30 frames over 1.5–2.5 min. Relation changes per object per minute (objects kept a minute or more) are 1.0–3.0 (median), almost all from objects appearing and from a large object growing over smaller ones (they become `in` it). Flicker, the same relation gained and lost (or lost and gained) within 10 s, is zero in all three:
+**Real wrist recordings (relation flicker).** `pam-arm --replay data/calib/rec_<t> --depth cam` into `ondevice --no-drop`; the recordings hold 25–30 frames over 1.5–2.5 min. Relation changes per object per minute (objects kept a minute or more) are 1.0–3.8 (median), almost all from objects appearing and from a large object growing over smaller ones (they become `in` it). Flicker, the same relation gained and lost (or lost and gained) within 10 s, is zero in all three:
 
 | recording | span (s) | objects | relation changes / object / min (median) | flips / object / min (median · max) | flicker events | flicker / object / min (max) |
 |---|---|---|---|---|---|---|
 | rec_1797676668 | 115 | 6 | 1.04 | 0 · 0.52 | 0 | 0 |
 | rec_1797681090 | 96 | 11 | 1.88 | 0 · 0 | 0 | 0 |
-| rec_1797694824 | 142 | 7 | 2.97 | 1.29 · 2.32 | 0 | 0 |
+| rec_1797694824 | 142 | 7 | 3.82 | 1.29 · 1.85 | 0 | 0 |
 
 The flips of rec_1797694824 are one frame (120 s) where a large "paper" object grew over three smaller ones and they became `in` it.
 
-**Dense real stream (cap260).** `ondevice --stream data/calib/cap260/stream.bin --no-drop` replays 2591 frames over 155 s of a cluttered desk where a hand moves several objects. 47 objects are kept a minute or more; relation changes per object per minute are 3.12 (median). Flicker is 108 events, at most 4.4 a minute for one object; flips are 1.32 (median) and 8.77 (max) per object per minute. Fragments that live 3–5 s get their first relations 3 s after they appear, so most leave none. More than half of the remaining flips come in frames with four or more changes: one object's support switches (a candle between `on S0` and `in` the box beside it, a flat picture between the desk and the object it half covers), and its `next_to` links and its neighbours' are rebuilt for the new support in the same frame.
+**Dense real stream (cap260).** `ondevice --stream data/calib/cap260/stream.bin --no-drop` replays 2591 frames over 155 s of a cluttered desk where a hand moves several objects. 47 objects are kept a minute or more; relation changes per object per minute are 3.7 (median). Flicker is 60 events, at most 2.81 a minute for one object; flips are 0.47 (median) and 5.73 (max) per object per minute. Fragments that live 3–5 s get their first relations 3 s after they appear, so most leave none. Each `next_to` pair depends only on its own two boxes, so a support switch or a new close neighbour changes no other pair; on this desk an object has up to 12 neighbours within 5 cm (3.8 on average).
 
 When the carry stopped on a servo collision stop (a run before the smooth carry), the arm went back along its way with the cap and set it down where it was picked; the graph read `held` → `seen` 3 mm from the grasp spot, with no `moved`.
 

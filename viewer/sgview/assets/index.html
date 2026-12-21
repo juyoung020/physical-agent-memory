@@ -1613,8 +1613,20 @@ async function loadRobotKind() { try { robotKind = (await (await fetch("/api/rob
 // Desk scene graph panel: what stands on what (desk, objects, gripper), next-to pairs, and the newest changes (pipeline dyngraph.rs:
 // view.graph.edges + view.graph.places + view.graph.events)
 let sgPrev = "";
+// next to 는 물체마다 가까운(가운데 거리) NEXT_SHOW 개만 그림: 어수선한 책상은 한 물체에 이웃이 열 개 넘음. 관계 자체(view.graph.edges)는 그대로
+const NEXT_SHOW = 8;
+function shownEdges(edges) {
+  const d = e => { const a = objs.get(+e[0].slice(1)), b = objs.get(+e[1].slice(1)); return a && b ? Math.hypot(a.pos[0] - b.pos[0], a.pos[1] - b.pos[1]) : 0; };
+  const nx = edges.filter(e => e[2] === "next_to").sort((x, y) => d(x) - d(y)), n = new Map(), keep = new Set();
+  for (const e of nx) {
+    const [ca, cb] = [n.get(e[0]) || 0, n.get(e[1]) || 0];
+    if (ca < NEXT_SHOW || cb < NEXT_SHOW) keep.add(e);
+    n.set(e[0], ca + 1); n.set(e[1], cb + 1);
+  }
+  return edges.filter(e => e[2] !== "next_to" || keep.has(e));
+}
 function deskGraphText() {
-  const g = (view && view.graph) || {}, ev = g.events || [], ed = (g.edges || []).filter(e => e[2] === "on" || e[2] === "in" || e[2] === "next_to" || e[2] === "held_by");
+  const g = (view && view.graph) || {}, ev = g.events || [], ed = shownEdges((g.edges || []).filter(e => e[2] === "on" || e[2] === "in" || e[2] === "next_to" || e[2] === "held_by"));
   const sig = JSON.stringify([ed, ev.length && ev[ev.length - 1], view && view.objects.map(o => o.id + o.name).join()]);
   if (sig === sgPrev) return;
   sgPrev = sig;
@@ -1710,7 +1722,7 @@ function drawGraph() {
   if (view && opt("g_intra")) {
     const P = [], C = [], D = [], c = new THREE.Color();
     const top = id => { const o = objs.get(id); return o && objVisible(o) && o.state !== "gone" && o.state !== "carried" ? [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2] : null; };
-    for (const [a, b, kind] of (view.graph && view.graph.edges) || []) {
+    for (const [a, b, kind] of shownEdges((view.graph && view.graph.edges) || [])) {
       if (!(kind === "on" || kind === "in" || kind === "next_to") || b[0] !== "O") continue;
       const qa = top(+a.slice(1)), qb = top(+b.slice(1));
       if (!qa || !qb) continue;
