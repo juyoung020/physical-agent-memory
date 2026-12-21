@@ -189,16 +189,75 @@ impl Plan {
     }
 }
 
-/// 지금 자세(틱)에서 물체를 집는 계획을 세우고 물리로 검증한다(plan pick 과 같은 계산). 검증을 통과한 것만
-pub fn plan(dir: &Path, robot_xml: &Path, robot: &Robot, t: &Target, start: &[f64; 6]) -> Result<(Value, Plan), String> {
-    let scene = dir.join("scene.txt");
-    let q0 = model_q(robot, start);
+
+/// 계획 · 보기 장면 글(`sim::load_scene` 형식): 시작 자세(rad) q0, 물체 t(첫 물체 = 집을 것), 다른 물체는 기억 상자 그대로(밑 높이 · 키, 이름 other<id>)
+fn scene_text(t: &Target, q0: &[f64; 6]) -> String {
     let mut text = format!("q {}\n{}\n", q0.map(|x| format!("{x:.6}")).join(" "), t.shape.scene_line(t.c, t.yaw, [30, 120, 220], &t.name));
-    // 다른 물체: 기억 상자 그대로(밑 높이 · 키), 이름은 질량 낱말이 안 걸리게 other<id>
     for o in t.others_away(t.c) {
         let z = (o.bottom - kin::DESK_Z).max(0.0);
         text += &format!("box {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} 128 128 128 {z:.4} other{}\n", o.c[0], o.c[1], o.yaw, o.len.max(0.005), o.wid.max(0.005), (o.top - o.bottom).max(0.005), o.id);
     }
+    text
+}
+
+/// 책상 점 보기(지도가 그 자리를 깊이로 보게): 손목 카메라가 그 점을 LOOK_VIEW (높이, 물러섬)에서 내려다보는 자세로 [`crate::around::safe_path`]
+/// (팔 전체가 물체 · 책상에서 떨어진 길) 따라 가서 LOOK_HOLD_S 머문다. 놓은 물체는 집게 턱 바로 아래라 깊이 최소 거리 안이고, 높은 훑기는
+/// 받침 가까운 책상(x 180 mm 둘레)을 못 본다. 병뚜껑 높이 y −10 mm 에서 x 200 mm 부터 볼 자세가 있다(180 · 190 은 없음). 못 풀면 건너뜀(false)
+const LOOK_VIEW: [(f64, f64); 6] = [(0.36, 0.06), (0.40, 0.08), (0.32, 0.05), (0.44, 0.10), (0.26, 0.14), (0.30, 0.16)];
+const LOOK_HOLD_S: f64 = 1.5;
+const LOOK_SHIFT: f64 = 0.02;
+const LOOK_SHIFT_N: usize = 7;
+const LOOK_EDGE: f64 = 0.1;
+const LOOK_MIN_Z: f64 = 0.17;
+#[allow(clippy::too_many_arguments)]
+fn look_at_spot(arm: &mut dyn Arm, robot: &Robot, dir: &Path, t: &Target, spot: [f64; 2], path: &mut Path_, log: &mut Vec<Value>, what: &str) -> Result<bool, String> {
+    let here = arm.state()?;
+    let q0 = model_q(robot, &here);
+    let u = Target { c: spot, ..t.clone() };
+    let f = dir.join("look_scene.txt");
+    std::fs::write(&f, scene_text(&u, &q0)).map_err(|e| e.to_string())?;
+    let mut sc = crate::sim::load_scene(&f)?;
+    sc.q0 = q0;
+    // 받침 가까운 점은 그 점을 가운데로 보는 자세가 안 풀린다(x 180 mm): 바라볼 점을 받침 반대쪽으로 LOOK_SHIFT 만큼씩 옮겨,
+    // 그 자세의 사진 안쪽(가장자리 LOOK_EDGE 몫 안)에 놓을 자리가 깊이 최소 거리 LOOK_MIN_Z 넘게 보이는 첫 길
+    let intr = robot.intrinsics(640, 480);
+    let r = spot[0].hypot(spot[1]).max(1e-6);
+    let mut found = None;
+    for k in 0..LOOK_SHIFT_N {
+        let d = LOOK_SHIFT * k as f64;
+        let aim = [spot[0] * (r + d) / r, spot[1] * (r + d) / r, kin::DESK_Z];
+        let route = crate::around::safe_path(robot, &sc, &[("front", aim)], &LOOK_VIEW, 1);
+        let Some(last) = route.last() else { continue };
+        let sees = intr.project(&robot.camera(last), [spot[0], spot[1], kin::DESK_Z]).is_some_and(|(u, v, z)| {
+            u > LOOK_EDGE * 640.0 && u < (1.0 - LOOK_EDGE) * 640.0 && v > LOOK_EDGE * 480.0 && v < (1.0 - LOOK_EDGE) * 480.0 && z > LOOK_MIN_Z
+        });
+        if sees {
+            found = Some((route, d));
+            break;
+        }
+    }
+    let Some((route, shift)) = found else {
+        log.push(json!({"look_spot": what, "spot_mm": [spot[0] * 1000.0, spot[1] * 1000.0], "skipped": "보기 자세 없음"}));
+        return Ok(false);
+    };
+    let rt: Vec<[f64; 6]> = route.iter().map(|q| { let mut x = ticks(robot, q); x[5] = here[5]; x }).collect();
+    let mut s = vec![here];
+    for k in 1..rt.len() {
+        let a = *s.last().unwrap();
+        s.extend(carry_line(&a, &rt[k]).into_iter().skip(1));
+    }
+    let last = *s.last().unwrap();
+    s.extend(std::iter::repeat_n(last, (LOOK_HOLD_S * crate::phys::CMD_HZ as f64) as usize));
+    path.forward(arm, &s, log, what)?;
+    log.push(json!({"look_spot": what, "spot_mm": [spot[0] * 1000.0, spot[1] * 1000.0], "aim_shift_mm": shift * 1000.0, "route": route.len()}));
+    Ok(true)
+}
+
+/// 지금 자세(틱)에서 물체를 집는 계획을 세우고 물리로 검증한다(plan pick 과 같은 계산). 검증을 통과한 것만
+pub fn plan(dir: &Path, robot_xml: &Path, robot: &Robot, t: &Target, start: &[f64; 6]) -> Result<(Value, Plan), String> {
+    let scene = dir.join("scene.txt");
+    let q0 = model_q(robot, start);
+    let text = scene_text(t, &q0);
     std::fs::write(&scene, text).map_err(|e| e.to_string())?;
     let j = crate::act::plan_pick(&crate::act::PickOpt { mem: &scene, id: 0, floor_z: kin::DESK_Z, robot: robot_xml, scene: None, shots: None, record: 0, at: 0.0, exec: crate::phys::Exec::Relook })?;
     if j["status"] != "ok" || j["physics"]["ok"] != true {
@@ -370,6 +429,12 @@ pub fn pick(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Gr
             b[5] = a[5];
             carry_plan(robot, robot_xml, &t, *at, &a, &b, log).map_err(|e| format!("옮기기 길 없음, 집지 않음: {e}"))?;
         }
+        // 계획이 다 선 뒤, 집기 전에 그 자리를 내려다보고 시작 자세로 돌아온다: 지도에 없던 물체도 들어와 집기 · 옮김이 씬그래프 사건으로 남는다
+        if look_at_spot(arm, robot, dir, &t, t.c, &mut path, log, "look_pick_spot")? {
+            let n = path.q.len() - 1;
+            path.back(arm, n, false, log, "look_back")?;
+        }
+        path.q.clear();
         log.push(json!({"plan": 0, "grasp": p.grasp, "physics": plan_summary(&j), "target_mm": [t.c[0] * 1000.0, t.c[1] * 1000.0], "samples": p.q.len()}));
         path.forward(arm, &p.chunk(None, p.look()?), log, "to_look")?;
         // 다시 보기 자리(look)에서 보고, 맞으면 곧게 내려가 닫기 전에 한 번 더 본다. 어긋나면 내려온 선을 거꾸로 올라가
@@ -483,6 +548,8 @@ pub fn pick(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Gr
         log.push(json!({"lifted_ticks": pl[5], "held": held_up}));
         if let (Some((at, p2)), true) = (&place, held_up) {
             place_at(arm, robot, robot_xml, &t, *at, p2, dir, &mut path, log)?;
+            // 놓은 자리를 내려다봄(벌린 집게 그대로): 지도가 새 자리의 물체를 깊이로 본다. 되짚기가 이 길을 거꾸로 돌아간다
+            look_at_spot(arm, robot, dir, &t, *at, &mut path, log, "look_place_spot")?;
             return Ok(json!({"held": true, "grip_ticks": pl[5], "placed_mm": [at[0] * 1000.0, at[1] * 1000.0]}));
         }
         // 든 길을 거꾸로 내려놓고 닫은 길을 거꾸로 벌린다
@@ -763,6 +830,49 @@ mod tests {
         assert_eq!(arm.0, 0);
         // 판이 놓기 계획 길도 막아 놓기 계획에서 먼저 그만둔다(어느 관문이든 집기 전)
         assert!(r["held"] == json!(false) && r["why"].as_str().is_some_and(|w| w.contains("집지 않음")), "{r}");
+    }
+
+    /// 흐름을 모두 기억하는 팔
+    struct Rec(Vec<[f64; 6]>);
+    impl Arm for Rec {
+        fn state(&mut self) -> Result<[f64; 6], String> {
+            Ok(self.0.last().copied().unwrap_or(REST))
+        }
+        fn stream(&mut self, t: &[[f64; 6]], _: bool) -> Result<[f64; 6], String> {
+            self.0.extend_from_slice(t);
+            Ok(*t.last().unwrap())
+        }
+        fn photo(&mut self) -> Result<Photo, String> {
+            Err("사진 없음".into())
+        }
+    }
+
+    #[test]
+    fn look_at_spot_sees_the_spot() {
+        // 쉬는 자세에서 놓을 자리(200, −10)를 내려다보는 자세로: 마지막 자세 사진 가장자리 10 % 안쪽에 그 점, 카메라에서 17 cm 넘게(D435 깊이).
+        // 받침에 더 가까운 180 mm 는 손목 카메라가 볼 자세가 없다(그 점을 가운데로 보는 자세가 안 풀리고, 바깥 점을 보면 사진 아래 밖)
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+        let xml = PathBuf::from(home).join("skillarm/models/so101/so101_task_robot.xml");
+        if !xml.exists() {
+            return;
+        }
+        let mut robot = kin::load(&xml).unwrap();
+        robot.apply_calib(&crate::calib::default_path()).unwrap();
+        let dir = std::env::temp_dir().join("pam_look");
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = Target { shape: Shape::Cup { d: 0.034, h: 0.013 }, c: [0.258, -0.01], yaw: 0.0, name: "cap".into(), others: vec![] };
+        let mut arm = Rec(vec![]);
+        let (mut path, mut log) = (Path_ { q: vec![] }, vec![]);
+        assert!(look_at_spot(&mut arm, &robot, &dir, &t, [0.20, -0.01], &mut path, &mut log, "look").unwrap());
+        assert!(!look_at_spot(&mut Rec(vec![]), &robot, &dir, &t, [0.18, -0.01], &mut Path_ { q: vec![] }, &mut vec![], "look").unwrap());
+        let q = model_q(&robot, arm.0.last().unwrap());
+        let cam = robot.camera(&q);
+        let intr = robot.intrinsics(640, 480);
+        let (u, v, z) = intr.project(&cam, [0.20, -0.01, kin::DESK_Z]).unwrap();
+        assert!((64.0..576.0).contains(&u) && (48.0..432.0).contains(&v) && z > 0.17, "{u} {v} {z}");
+        // 끝은 LOOK_HOLD_S 동안 같은 자세
+        let n = (LOOK_HOLD_S * crate::phys::CMD_HZ as f64) as usize;
+        assert!(arm.0[arm.0.len() - n..].iter().all(|x| x == arm.0.last().unwrap()));
     }
 
     #[test]
