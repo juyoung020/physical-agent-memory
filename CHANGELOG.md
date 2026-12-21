@@ -205,6 +205,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - SAM 3's point grid runs about 3–5× faster with the same masks (first-layer image projections once per image, grid tokens built once, kept masks decoded again instead of storing every candidate).
 - The desk seen between the gripper jaws is no longer mapped as an object.
 - An object standing inside a container (a crayon box in a mug) stays its own object.
+- A flat object (paper, notebook, flat bag) no longer takes a neighbouring object, and an object carried by the arm keeps its id when it merges with a piece at its new place.
 - Neighbouring objects on a desk no longer chain into one large object (paper sheets, a bag and a razor on a white desk; a tape roll beside a flat bag).
 - Flat patches of desk or shadow that look like the desk are no longer kept as objects.
 - A small object standing next to a larger one keeps its own id instead of joining the larger one through faint cells a shared mask once left there.

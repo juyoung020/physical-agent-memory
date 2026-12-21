@@ -130,6 +130,10 @@ Two objects are merged on shared 3D surface and volume plus appearance. Appearan
 
 Two objects where one starts at or above the other's top (its bottom at most 20 mm below that top, `RIM_LOW`) and rises more than 15 mm above it (`RIM_OUT`) stay apart unless they look nearly identical (cosine ≥ 0.9, `RIM_COS`): the part of a crayon box that sticks out of a mug stays out of the mug, and an object stacked on another stays separate. A handle or a wheel does not rise above its object's top.
 
+A flat larger object (height under a quarter of its shorter side: a sheet of paper, a notebook, a flat bag, a bolt lying down) takes a merge under any rule only at cosine ≥ 0.95 (`SHEET_COS`), and a detection joins it through `find` or a track hint only when the detection's centre lies within its horizontal box plus 2 cm (`FLAT_REACH`). On the real white desk a notebook took a white tape roll 20 cm away and the gripper then carried the whole notebook; a paper sheet took the yellow tape roll beside it.
+
+When two objects merge, the id that stays is the one of the object the gripper held most recently (`held_seq`), else the older one (`first_t`), else the one seen more often: an object carried by the arm keeps its id when it merges with a piece found at its new place.
+
 Apart from nested pieces, objects detected as separate masks in the same frame at least twice (`APART_N`) are never merged. A frame counts only when the two masks do not overlap: when at least half of the smaller mask lies inside the other (`MASK_NEST`), the segmenter gave an object and a part of it (the point grid returns the whole, part and sub-part masks of each point), so that frame is left out. Identical mugs side by side have disjoint masks and keep counting, and held objects merge with nothing until released.
 
 ## Moved objects
