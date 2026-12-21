@@ -213,11 +213,13 @@ const LOOK_FLEX: (f64, f64) = (2700.0, 3117.0);
 const LOOK_GRID: usize = 9;
 const LOOK_PAN: f64 = 0.3;
 const LOOK_PAN_N: usize = 7;
-const LOOK_HOLD_S: f64 = 1.5;
+const LOOK_HOLD_S: f64 = 5.0;
 const LOOK_EDGE: f64 = 0.1;
 const LOOK_Z: (f64, f64) = (0.17, 0.45);
+/// 보는 동안 집게 틱(벌림): 집기 계획의 벌림(2080–2103)과 같은 쪽
+const LOOK_GRIP: f64 = 2100.0;
 #[allow(clippy::too_many_arguments)]
-fn look_at_spot(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, dir: &Path, t: &Target, spot: [f64; 2], path: &mut Path_, log: &mut Vec<Value>, what: &str) -> Result<bool, String> {
+fn look_at_spot(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Grip>, dir: &Path, t: &Target, spot: [f64; 2], path: &mut Path_, log: &mut Vec<Value>, what: &str) -> Result<bool, String> {
     let here = arm.state()?;
     let intr = robot.intrinsics(640, 480);
     let p = [spot[0], spot[1], kin::DESK_Z];
@@ -225,6 +227,17 @@ fn look_at_spot(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, dir: &Path, 
     let mut q_pan = model_q(robot, &REST);
     let az = spot[1].atan2(spot[0]);
     let g = |r: (f64, f64), k: usize| r.0 + (r.1 - r.0) * k as f64 / (LOOK_GRID - 1) as f64;
+    // 집게 턱이 가리는 화소(카메라가 집게에 붙어 턱 자리는 집게 각으로만 정해짐): 그 점의 물체 둘레가 턱에 걸리는 자세는 뺀다
+    // 보는 동안 집게는 벌린다(LOOK_GRIP 틱 이상): 닫힌 턱은 사진 가운데를 가린다. 가는 길에 팔이 움직이며 벌리고, 되짚으면 움직이며 닫는다
+    let grip_t = here[5].max(LOOK_GRIP);
+    let jaw: Option<Vec<bool>> = grip.map(|gp| {
+        let mut d = vec![1u16; 640 * 480];
+        let mut gq = REST;
+        gq[5] = grip_t;
+        gp.clear(robot, &model_q(robot, &gq), &intr, &mut d);
+        d.iter().map(|&x| x == 0).collect()
+    });
+    let rad = t.shape.half_width() + 0.01;
     let mut best: Option<(f64, [f64; 6])> = None;
     for a in 0..LOOK_PAN_N {
         q_pan[0] = az + LOOK_PAN * (2.0 * a as f64 / (LOOK_PAN_N - 1) as f64 - 1.0);
@@ -232,12 +245,22 @@ fn look_at_spot(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, dir: &Path, 
         for i in 0..LOOK_GRID {
             for j in 0..LOOK_GRID {
                 for k in 0..LOOK_GRID {
-                    let tk = [pan, g(LOOK_LIFT, i), g(LOOK_ELBOW, j), g(LOOK_FLEX, k), REST[4], here[5]];
+                    let tk = [pan, g(LOOK_LIFT, i), g(LOOK_ELBOW, j), g(LOOK_FLEX, k), REST[4], grip_t];
                     let q = model_q(robot, &tk);
                     let Some((u, v, z)) = intr.project(&robot.camera(&q), p) else { continue };
                     let inside = u > LOOK_EDGE * 640.0 && u < (1.0 - LOOK_EDGE) * 640.0 && v > LOOK_EDGE * 480.0 && v < (1.0 - LOOK_EDGE) * 480.0;
                     if !inside || z < LOOK_Z.0 || z > LOOK_Z.1 || robot.tcp(&q).p[2] < kin::DESK_Z + 0.08 {
                         continue;
+                    }
+                    if let Some(m) = &jaw {
+                        let rp = (intr.f * rad / z).ceil() as i64;
+                        let hit = (-rp..=rp).step_by(2).any(|dy| (-rp..=rp).step_by(2).any(|dx| {
+                            let (x, y) = (u as i64 + dx, v as i64 + dy);
+                            dx * dx + dy * dy <= rp * rp && (0..640).contains(&x) && (0..480).contains(&y) && m[(y * 640 + x) as usize]
+                        }));
+                        if hit {
+                            continue;
+                        }
                     }
                     let off = (u - 320.0).hypot(v - 240.0);
                     if best.is_none_or(|b| off < b.0) {
@@ -257,14 +280,28 @@ fn look_at_spot(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, dir: &Path, 
     std::fs::write(&f, scene_text(&u, &model_q(robot, &here))).map_err(|e| e.to_string())?;
     let objs = crate::act::source(&f, kin::DESK_Z)?.0;
     let rd = crate::sim::Renderer::new(robot_xml, 4, 4)?;
-    let (w, info) = match crate::act::carry_path(robot, &rd, model_q(robot, &here), model_q(robot, &view), &objs, (0.0, 0.0, 0.0)) {
+    // 길은 집게를 닫은 채로 찾고(책상 가까운 시작 자세에서 벌리면 움직이는 턱이 책상 · 물체 쪽으로 쓸린다), 마지막 길의 뒤쪽 절반에서 벌린다
+    let mut vc = view;
+    vc[5] = here[5];
+    let found = crate::act::carry_path(robot, &rd, model_q(robot, &here), model_q(robot, &vc), &objs, (0.0, 0.0, 0.0)).and_then(|(w, info)| {
+        let mut wt: Vec<[f64; 6]> = w.iter().enumerate().map(|(i, q)| if i == 0 { here } else { let mut x = ticks(robot, q); x[5] = here[5]; x }).collect();
+        let pre = wt[wt.len() - 2];
+        let last = wt.len() - 1;
+        wt[last] = std::array::from_fn(|j| if j == 5 { here[5] } else { 0.5 * (pre[j] + vc[j]) });
+        wt.push(view);
+        let wr: Vec<[f64; 6]> = wt.iter().map(|x| model_q(robot, x)).collect();
+        match crate::act::carry_hits(robot, &rd, &wr, &objs, (0.0, 0.0, 0.0)) {
+            (0, _) => Ok((wt, info)),
+            (_, h) => Err(format!("집게를 벌리는 길이 닿음: {}", h.unwrap_or(Value::Null))),
+        }
+    });
+    let (wt, info) = match found {
         Ok(x) => x,
         Err(e) => {
             log.push(json!({"look_spot": what, "spot_mm": [spot[0] * 1000.0, spot[1] * 1000.0], "skipped": format!("가는 길 없음: {e}")}));
             return Ok(false);
         }
     };
-    let wt: Vec<[f64; 6]> = w.iter().enumerate().map(|(i, q)| if i == 0 { here } else if i == w.len() - 1 { view } else { let mut x = ticks(robot, q); x[5] = here[5]; x }).collect();
     let mut s = vec![here];
     for k in 1..wt.len() {
         let a = *s.last().unwrap();
@@ -454,7 +491,7 @@ pub fn pick(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Gr
             carry_plan(robot, robot_xml, &t, *at, &a, &b, log).map_err(|e| format!("옮기기 길 없음, 집지 않음: {e}"))?;
         }
         // 계획이 다 선 뒤, 집기 전에 그 자리를 내려다보고 시작 자세로 돌아온다: 지도에 없던 물체도 들어와 집기 · 옮김이 씬그래프 사건으로 남는다
-        if look_at_spot(arm, robot, robot_xml, dir, &t, t.c, &mut path, log, "look_pick_spot")? {
+        if look_at_spot(arm, robot, robot_xml, grip, dir, &t, t.c, &mut path, log, "look_pick_spot")? {
             let n = path.q.len() - 1;
             path.back(arm, n, false, log, "look_back")?;
         }
@@ -579,7 +616,7 @@ pub fn pick(arm: &mut dyn Arm, robot: &Robot, robot_xml: &Path, grip: Option<&Gr
             if up > 0 {
                 path.back(arm, up, false, log, "place_up")?;
             }
-            look_at_spot(arm, robot, robot_xml, dir, &t, *at, &mut path, log, "look_place_spot")?;
+            look_at_spot(arm, robot, robot_xml, grip, dir, &t, *at, &mut path, log, "look_place_spot")?;
             return Ok(json!({"held": true, "grip_ticks": pl[5], "placed_mm": [at[0] * 1000.0, at[1] * 1000.0]}));
         }
         // 든 길을 거꾸로 내려놓고 닫은 길을 거꾸로 벌린다
@@ -891,11 +928,12 @@ mod tests {
         let dir = std::env::temp_dir().join("pam_look");
         std::fs::create_dir_all(&dir).unwrap();
         let t = Target { shape: Shape::Cup { d: 0.034, h: 0.013 }, c: [0.258, -0.01], yaw: 0.0, name: "cap".into(), others: vec![] };
+        let grip = Grip::open(&robot, &xml);
         let mut arm = Rec(vec![]);
         let (mut path, mut log) = (Path_ { q: vec![] }, vec![]);
-        let ok = look_at_spot(&mut arm, &robot, &xml, &dir, &t, [0.20, -0.01], &mut path, &mut log, "look").unwrap();
+        let ok = look_at_spot(&mut arm, &robot, &xml, grip.as_ref(), &dir, &t, [0.20, -0.01], &mut path, &mut log, "look").unwrap();
         assert!(ok, "{log:?}");
-        assert!(!look_at_spot(&mut Rec(vec![]), &robot, &xml, &dir, &t, [0.18, -0.01], &mut Path_ { q: vec![] }, &mut vec![], "look").unwrap());
+        assert!(!look_at_spot(&mut Rec(vec![]), &robot, &xml, grip.as_ref(), &dir, &t, [0.18, -0.01], &mut Path_ { q: vec![] }, &mut vec![], "look").unwrap());
         let last = *arm.0.last().unwrap();
         // 실물 훑기 자세 무리 안(손목 돌림은 쉬는 자세 그대로)
         assert!(last[1] >= LOOK_LIFT.0 && last[1] <= LOOK_LIFT.1 && last[4] == REST[4], "{last:?}");
