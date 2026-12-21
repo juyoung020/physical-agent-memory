@@ -30,6 +30,7 @@ mod segsim;
 mod shape;
 mod stream;
 mod thermal;
+mod timeline;
 mod tum;
 
 use depth::Depth;
@@ -1508,6 +1509,8 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut hist_h: Vec<f64> = vec![];
     let mut intr_last: (f64, Vec<bool>) = (f64::NEG_INFINITY, vec![]); // 마지막으로 분할을 돌린 장면 시각과 침입체 화소(분할을 건너뛴 장면의 점 지도에서 뺌)
     let mut events = Events::new(surface_name(a.floor_z, a.slam.is_some())); // 물체 사건 · 관계 기록(events.jsonl, dyngraph.rs): 이어받으면 지난 기록 뒤에 이어 씀
+    // 지도 시간표(map_timeline.csv, timeline.rs): 장면 표 · TUM 입력은 장면 시각으로, 스트림은 받은 장면 차례로 장면 번호
+    let mut timeline = timeline::Timeline::new(&a.out, if a.stream.is_some() { vec![] } else { seq.rgb.iter().map(|x| x.0).collect() }, seq.k, stream_first.as_ref().map_or((0, 0), |f| (f.w, f.h)));
     if let Some(r) = restored {
         if r.objects > 0 {
             common::info!("기억 이어받음: 물체 {} 개(확인 전) · 사건 {} 줄", r.objects, r.events.iter().filter(|&&c| c == b'\n').count());
@@ -1612,6 +1615,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 view.tick();
                 return;
             };
+            timeline.frame_in(t, &p, &r);
             // 이 장면의 컬러·깊이: 어느 길로 끝나든(놓침·맡김·지도 밖) 다 쓰면 카메라 입력에 돌려줌
             let (mut rgb, mut depth) = (Recycle(rgb), Recycle(depth));
             let c_top = Instant::now();
@@ -2053,6 +2057,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 clock.add(P::Prune, c_p);
             }
             events.step(&mem, t, &a.out);
+            timeline.step(&mem, t);
             let c5 = Instant::now();
             clock.vo += (c2 - c_vo).as_secs_f64();
             clock.map += (c3 - c2).as_secs_f64();

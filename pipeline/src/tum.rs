@@ -25,6 +25,9 @@ impl Tum {
 
     /// gt: 위치 파일(TUM 형식). 없으면 폴더의 groundtruth.txt(다른 SLAM 이 낸 위치를 넣을 때 씀)
     pub fn open(dir: &Path, gt: Option<&Path>) -> Tum {
+        if dir.join("frames.csv").is_file() && dir.join("poses.txt").is_file() {
+            return Self::open_frames(dir, gt);
+        }
         let rgb = common::tum::read_list(dir.join("rgb.txt")).unwrap_or_default();
         let depth = common::tum::read_list(dir.join("depth.txt")).unwrap_or_default();
         let (mut ts, mut ps, mut qs) = (vec![], vec![], vec![]);
@@ -73,6 +76,37 @@ impl Tum {
             }
         }
         Tum { dir: dir.to_path_buf(), rgb, depth, ts, ps, qs, level, k, depth_div }
+    }
+
+    /// 장면 표 시퀀스(Dynamic Object Mapping Benchmark 형식, docs/dynamic_bench.md): frames.csv(frame,stamp_ns,rgb,depth,…)
+    /// · poses.txt(TUM, 광학 카메라 → 세계) · intrinsics.json(fx fy cx cy) · 깊이 u16 mm. 세계가 이미 z 위라 수평 맞춤 없이 그 틀 그대로
+    /// (지도 · map_timeline.csv 가 주어진 위치의 세계 틀).
+    fn open_frames(dir: &Path, gt: Option<&Path>) -> Tum {
+        let text = std::fs::read_to_string(dir.join("frames.csv")).expect("frames.csv");
+        let mut lines = text.lines();
+        let head: Vec<&str> = lines.next().unwrap_or_default().split(',').map(str::trim).collect();
+        let col = |n: &str| head.iter().position(|h| *h == n).unwrap_or_else(|| panic!("frames.csv: {n} 열 없음"));
+        let (cs, cr, cd) = (col("stamp_ns"), col("rgb"), col("depth"));
+        let (mut rgb, mut depth) = (vec![], vec![]);
+        for l in lines.filter(|l| !l.trim().is_empty()) {
+            let v: Vec<&str> = l.split(',').map(str::trim).collect();
+            let t = v[cs].parse::<i64>().expect("stamp_ns") as f64 * 1e-9;
+            rgb.push((t, v[cr].to_string()));
+            depth.push((t, v[cd].to_string()));
+        }
+        let (mut ts, mut ps, mut qs) = (vec![], vec![], vec![]);
+        let gt_path = gt.map_or_else(|| dir.join("poses.txt"), |p| p.to_path_buf());
+        for v in common::tum::rows(&std::fs::read_to_string(&gt_path).expect("poses.txt")) {
+            if v.len() == 8 {
+                ts.push(v[0]);
+                ps.push([v[1], v[2], v[3]]);
+                qs.push([v[4], v[5], v[6], v[7]]);
+            }
+        }
+        let c: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("intrinsics.json")).expect("intrinsics.json")).expect("intrinsics.json");
+        let k = ["fx", "fy", "cx", "cy"].map(|n| c[n].as_f64().unwrap_or_else(|| panic!("intrinsics.json: {n}")));
+        let level = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        Tum { dir: dir.to_path_buf(), rgb, depth, ts, ps, qs, level, k, depth_div: 1000.0 }
     }
 
     /// 시각 t 의 카메라 포즈(수평 세계): (위치, OpenCV 카메라 → 세계 회전)
