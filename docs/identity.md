@@ -1,0 +1,146 @@
+# Object identity (C-RADIOv4 features, tracks, galleries)
+
+How `ondevice` decides that a mask in this frame is the same thing as an object it already remembers, also after the object was moved. Code: `pipeline/src/ident.rs` (features, tracks, overlay), `pipeline/src/maps.rs` (association, merge, galleries, moved-object links), `gpu/cuda/radio.cu` · `gpu/cuda/vit.cuh` · `gpu/src/vit.rs` (the backbone).
+
+The design follows TrackGraph (NTNU ARL `instance_tracking` + `trackgraph`): 2D tracks keep a mask's id from keyframe to keyframe, the 3D memory checks that a track still lands on the same surface, and a per-object appearance gallery re-identifies an object that left its place.
+
+## Backbone
+
+`--vit <spec>` picks the feature model (`--vit off` turns identity off). The default is the backbone with the DINOv3-7B adaptor head, whose per-patch output (the official teacher space, 4096 wide) is the track and appearance feature: `models/radio/C-RADIOv4-SO400M/model.safetensors+…/adaptors.safetensors@dino_v3_7b#dino_v3_7b`. The spec is `<backbone>[+<adaptors>][@<teacher>,…][#<teacher>]`:
+
+- `<backbone>`: the Hugging Face C-RADIOv4-SO400M `model.safetensors` (backbone only: ViT 1152 wide, 27 blocks, 16 heads of 72).
+- `+<adaptors>`: a safetensors file with the per-teacher adaptor heads, converted once from the training checkpoint next to it (`c-radio_v4-so400m_half.pth.tar`: `_feature_projections.<teacher>` → `adaptor.<teacher>.feat.*`, `_heads.<teacher>` → `adaptor.<teacher>.head.*`, fp16, `models/radio/C-RADIOv4-SO400M/adaptors.safetensors`). With it every forward pass also gives, per teacher, the per-patch projection and the summary vector: `siglip2-g` (1536, an attention head: two transformer blocks with layer scale, then an MLP), `dino_v3_7b` (4096), `sam3` (1024). The teacher order is the cls token order (0, 1, 2).
+- `@<teacher>,…`: load only these teachers' heads (the others are not run).
+- `#<teacher>`: track and appearance features come from that teacher's per-patch projection instead of the backbone patch tokens.
+
+Track propagation reads the unit features and the two reference frames in fp16 (half the memory traffic of fp32).
+
+The port is hand-written CUDA on the safetensors weights (`gpu/cuda/radio.cu`, shared kernels in `gpu/cuda/vit.cuh`): tensor-core GEMM (`gemm.cuh`), a fused flash-attention kernel templated on the head size (72-wide heads padded to 80), LayerNorm and GELU MLPs with fp16 activations and an fp32 residual stream. Input `rgb / 255` normalised with the checkpoint's `input_conditioner`, linear patch embedder, the 128 × 128 position grid resized bilinearly to a max(rows, cols) square and cut to the top-left rows × cols (the reference CPE path at inference), 10 cls/register tokens, 27 pre-norm blocks (GELU MLP 4304, LayerNorm eps 1e-6); adaptor MLPs are `fc1 → (LN → GELU → Linear, residual) × n → LN → GELU → Linear` (eps 1e-5). It runs at the photo's own size (640 × 480 → 40 × 30 patches).
+
+Rust API (`gpu::vit::Vit`): `open(spec, w, h)`, `run(rgb)` → unit-length track features `[ph · pw][dim]`, `raw()` → backbone patch tokens, `heads()` → per teacher `feat` (`[ph · pw][fdim]`, raw) and `summary` (`[sdim]`, raw), `keep(slot)` and `prop(nref, r)` for track propagation. `cargo run --release -p pam-gpu --example vit_dump -- <spec> <rgb8 file> <w> <h> <out> [n]` writes the features and every head output and times `n` runs.
+
+**Parity** with the official model, fp32 on the CPU in a throwaway environment outside the repository. The official usage is `torch.hub.load('NVlabs/RADIO', 'radio_model', <checkpoint>, adaptor_names=[...])` and `model(rgb / 255)` (the model applies its own input conditioner; `get_nearest_supported_resolution` keeps 640 × 480 as it is, so the port runs at the photo size like the official model). Three wrist photos (`rec_1797748402` frame 30, `rec_1797681090` frame 10, `rec_1797694824` frame 20), per-patch cosine (min over the three photos, mean ≥ 0.99999 everywhere):
+
+| output | min cosine | max abs error / max abs value | summary cosine |
+|---|---|---|---|
+| backbone patch tokens | 0.988 (0.9998 · 0.988 · 0.9999) | — | — |
+| `dino_v3_7b` | 0.9989 | 0.010 | 1.0000 |
+| `sam3` | 0.989 | 0.022 | 1.0000 |
+| `siglip2-g` | 1.0000 | 0.0025 | 1.0000 |
+
+The lowest values are single patches of one photo (fp16 activations); the means are 1.0000. The official `siglip2-g` adaptor also loads the SigLIP2-giant text tower from Hugging Face (several GB, no room on this disk), so `siglip2-g` was checked against the adaptor modules of the reference code (`AttnFDHead`) on the checkpoint's `_feature_projections` / `_heads` weights applied to the official backbone output, one photo.
+
+Deviations from the official usage: none in preprocessing, resolution or the adaptor maths; activations are fp16 with fp32 residuals (the numbers above).
+
+**SAM3 input size.** `Vit::open_at(spec, w, h, nw, nh)` runs the photo at another size, resized on the GPU exactly like the official SAM3 processor (`sam3-radio` `Sam3Processor`: torchvision `v2.Resize` on the u8 photo, antialiased bilinear, horizontal then vertical pass with 14-bit integer weights and u8 rounding in between; bit-identical to torchvision on the wrist photos). At 1152 × 1152 (72 × 72 patches) the raw `sam3` per-patch output is the trunk feature map SAM3's neck takes. Against the official fp32 model on the same ten wrist frames (`rec_1797676668` 8 · 18, `rec_1797681090` 8 · 20, `rec_1797694824` 5 · 15 · 25, `rec_1797748402` 10 · 30 · 45): per-patch cosine mean 0.99999, min 0.9939, max abs error / max abs value ≤ 0.036. A plain bilinear resize with one rounding (±1 on 10 % of the pixels) dropped the min cosine to 0.87, so the resize follows torchvision to the bit. 296 ms a frame at 1152 × 1152 with all three heads (GPU shared with a running gate).
+
+**Speed and memory** (RTX 5070 Ti, 640 × 480, the GPU shared with other work):
+
+| spec | forward | propagation (2 reference frames, radius 12) | GPU memory |
+|---|---|---|---|
+| backbone (default) | 26.5 ms | 5.3 ms | 1.14 GB |
+| backbone + DINOv3 adaptor as track features | 29.5 ms | 17.0 ms | 1.24 GB |
+| backbone + all three adaptors | 66.7 ms | — | 1.53 GB |
+
+The C-RADIOv4 checkpoint does not come with the SigLIP2-g text tower, so names and text search keep using the SigLIP2 photo vectors and text vocabulary (`embed.rs`); the `siglip2-g` summary and patch outputs are available from `heads()` for when that text tower is added.
+
+## One RADIO pass for masks and identity
+
+With the RADIO → SAM 3 segmenter (the default, `seg.rs` `RadioSam3`) the segmenter's RADIO run, the photo stretched to 1152 × 1152, also gives the identity features: its spec selects the `dino_v3_7b` head (`#dino_v3_7b`), and right after the run `ident::from_vit` pools the head's 72 × 72 unit features 2 × 2 into a 36 × 36 grid (mean, unit length again) and propagates track labels on that grid (`gpu::vit::Prop`, `gpu/cuda/prop.cu`, radius 6 patches = the same share of the photo as radius 12 on the 40 × 30 grid) (`SegRaw::look` → `Frame::look`). A photo pixel (x, y) falls in patch (x · 36 / w, y · 36 / h). The identity side then loads and runs no RADIO of its own. With another segmenter (FastSAM, `--seg`) identity loads its own RADIO at the photo size (640 × 480, 40 × 30 patches) on first use and runs it on the `look` thread.
+
+On the four real recordings with RADIO → SAM 3 masks (stability 0.9, no mask cache):
+
+| | identity features | RADIO passes a frame | identity cost a frame | id switches / object / min (four recordings) | mean |
+|---|---|---|---|---|---|
+| shared (default) | segmenter's 1152² pass, 72 × 72 | 1 | propagation 68–70 ms (11.6–11.9 ms after pooling to 36 × 36) | 1.33 · 3.02 · 1.49 · 0.47 | 1.58 |
+| own | second RADIO at 640 × 480, 40 × 30 | 2 | RADIO 257–294 ms + propagation 16–18 ms, +1.2 GB GPU | 1.13 · 2.67 · 0.99 · 0.44 | 1.31 |
+
+The shared pass switches ids slightly more often (1.58 vs 1.31 a minute per object) and saves a second RADIO (about 270 ms a frame on the busy GPU) and 1.2 GB of GPU memory; it is the default because one RADIO pass is what the live pipeline can afford.
+
+## Tracks (`ident.rs`)
+
+Every frame goes through the backbone once.
+
+- **Keyframe** (a frame the segmenter ran on): each mask's prototype is the coverage-weighted mean of the patch features under it (jaw pixels from the self mask left out), unit length. Masks are matched to live tracks by `0.5 · IoU + 0.5 · cosine` (IoU against the track's propagated patches ≥ 0.15, score ≥ 0.35), best pairs first; an unmatched mask starts a new track. A matched track's prototype follows the mask by EMA (α 0.2), not from masks the jaws cover by 30 % or more. A track that finds no mask stays for 4 keyframes (an object behind the jaws keeps its track and its colour when it comes back).
+- **Other frames**: track labels are carried over from the last keyframe and the previous frame: for every patch the 5 most similar patches within 12 patches in those two frames vote (softmax, temperature 0.2), on the GPU (`k_prop`).
+- A track is bound to the memory object its mask went into; on the next keyframe the same track goes straight to that object (`Look::hint`) unless the object left the desk, is held, or its gallery disagrees (best cosine below `HINT_COS` 0.4).
+
+Masks come from the segmenter interface (`seg::Segmenter`, after `seg::drop_self`), so any segmenter's keyframe masks work.
+
+## Galleries
+
+Each object keeps up to 6 appearance records (`Rec`): the backbone prototype, the SigLIP2 photo vector of the same object (filled when the embedding thread delivers it), the viewing direction (camera → object) and the record's quality (jaw share, mask pixels). A record is added only for a mask with under 30 % jaw pixels and at least 400 pixels, and only when its cosine to every record is below 0.85 (a new view); when the gallery is full the weakest record (pixels × (1 − jaw share)) is replaced by a better one. An object with no record yet keeps its first record whatever its size (a piece seen only small still has an appearance for re-identification), and a record of the same view (cosine ≥ 0.85) is replaced when a better one (more pixels, less jaw) arrives.
+
+## Association and merge (`maps.rs`)
+
+An observation (a keyframe mask lifted to 3D) goes to:
+
+1. the track's object (above), when it also fits in 3D: their coarse cells overlap or their centres are within half the two box diagonals + 8 cm (`HINT_REACH`), and together they fit one desk object (`PIECE_MAX`), else
+2. the best object found by shared coarse cells (2 cm) or a close centre (`find`), skipping candidates whose gallery cosine is below `FIND_COS` 0.45 unless 60 % of the cells overlap. When the candidate's centre is outside the centre gate, the shared cells count only if at least half of the observation's cells are solid cells of the candidate (`FIND_SOLID`): a mask that once covered two objects leaves faint cells (support 1–2) on the second, and a small object standing there is its own object, else
+3. a new object.
+
+Two objects are merged on shared 3D surface and volume plus appearance. Appearance for merging is the cosine between the two galleries' mean prototypes (the best pair over two galleries is high for different objects too: 0.7–0.9 in the DINOv3-7B space); appearance merges wait until both objects were seen `MERGE_OBS` (3) times, so a one-frame mask does not snap onto its neighbour and grow an object chain.
+
+- **Nested piece**: at least 80 % of the smaller object's solid cells are cells of the larger (`NEST_OVL`) and the appearance cosine is ≥ 0.8 (`NEST_COS`). This holds even when both were detected in the same frames: the segmenter often gives the whole object and a part of it (handle, inside, lid) as two masks (mix2: same object 0.85–0.94, different objects ≤ 0.78).
+- **Half-shared part**: at least 45 % of the smaller object's solid cells are cells of the larger (`SHARE_OVL`), the cosine is ≥ 0.85 (`SHARE_COS`) and the two fit one desk object (`PIECE_MAX`). This also holds when both were detected apart in the same frames: the point grid cuts an object into parts whose masks do not overlap (the toy car's body and wheels), yet in 3D the parts share half their cells. Identical mugs side by side share almost none (clutter: 0.06).
+- **Shared surface**: at least half of the smaller object's solid cells are cells of the larger (`SURF_OVL` 0.5) and the cosine is ≥ 0.6 (`SAME_COS`); without galleries (identity off) the coarse-cell IoU must reach 0.5.
+- **Touching surface**: at least 45 % of the smaller object's solid cells (3 or more) touch the larger object's cells (within one 2 cm cell, `ADJ_OVL`), the cosine is ≥ 0.8 (`ADJ_COS`) and the two fit one desk object (`PIECE_MAX`).
+- **Completed volume**: at least 80 % of the smaller object's points lie inside the larger object's completed shape (`VOL_IN`, the hidden side filled by shape completion), the cosine is ≥ 0.6 (`VOL_COS`) and the two fit one desk object.
+
+Apart from nested pieces and half-shared parts, objects detected as separate masks in the same frame at least twice (`APART_N`) are never merged. A frame counts only when the two masks do not overlap: when at least half of the smaller mask lies inside the other (`MASK_NEST`), the segmenter gave an object and a part of it (the point grid returns the whole, part and sub-part masks of each point), so that frame is left out. Identical mugs side by side have disjoint masks and keep counting, and held objects merge with nothing until released.
+
+## Moved objects
+
+- **Carried by the gripper**: the arm stream says which object the jaws hold (`held.rs`, the grasp in the frame header); the memory moves that object's cells with the gripper and sets it down where it is released, so the id moves with it and the old place is empty (`Memory::hold` · `carry_to` · `release`).
+- **Moved by a person** (or anything else): when the camera sees through an object's old place to the desk (`check_missing`) the object becomes `carried` (a hand covered it shortly before) or `gone`. A new object first seen after the old one was last seen (for a `carried` object: first seen after the old one first was, because the old entry keeps taking the in-hand masks while the hand moves it) is the moved one when its size is within 3× per axis (for a `carried` object a new object more than 3× smaller on some axis, and nowhere larger than 3×, also counts: the part of the object visible beside the jaws, with the stricter appearance bar `MOVE_PIECE_COS` 0.8), the SigLIP2 names agree when both are sure (share ≥ 0.5: a part seen beside the jaws is often named "cardboard" or "toy"), and its best record scores at least `MOVE_COS` 0.7 against the old object's gallery (cosine plus up to 0.05 for a similar viewing direction). If the matched record has a SigLIP2 vector, the new object's SigLIP2 vector must agree (cosine ≥ 0.6); while that vector is still being computed (up to 3 s) the link waits. The new object takes the old id, its records are added to the gallery, and the old entry is removed (`moved_from` keeps the old place).
+- **Twins**: an object whose old place still shows it never becomes `carried`/`gone`, so two identical objects (two caps) stay two objects.
+
+## Overlay and id switches
+
+`PAM_OVERLAY_DIR=<dir>` makes `ondevice` write, per keyframe, `kf_<n>.jpg` (left: masks coloured by their index in the frame, right: masks coloured by the memory object id they went into, jaw pixels grey) and one line of `ids.jsonl` (`kf`, `t`, per mask `i`, `box`, `track`, `obj`). The viewer draws object boxes and labels in the same id colours (`Objects as id-coloured boxes`; points in `id colour` from the point colour menu).
+
+## Numbers (real wrist recordings, 2026-12-20)
+
+Replays of the real desk recordings (`pam-arm --replay data/calib/rec_<t> --depth cam`, then `ondevice --stream … --no-drop --scene-vox 0.002 --max-depth 1.2 --min-depth 0.1 --floor-z -0.015 --embed none --complete none`), FastSAM-x masks cached once (`--seg-cache`) so both runs see the same masks. Before = master `567e760`, after = this identity layer.
+
+Id switches: the memory ids that masks went into over the run minus the objects alive at the end (each such id is a colour that appeared and vanished), per minute and per live object.
+
+| recording | minutes | masks | ids before → after | live objects before → after | id switches / object / min before → after |
+|---|---|---|---|---|---|
+| rec_1797694824 | 2.5 | 114 | 38 → 28 | 7 → 8 | 1.78 → 0.88 |
+| rec_1797681090 | 2.6 | 191 | 71 → 62 | 7 → 10 | 3.58 → 1.98 |
+| rec_1797676668 | 2.6 | 111 | 42 → 33 | 5 → 6 | 2.95 → 1.74 |
+| rec_1797748402 | 4.6 | 163 | 33 → 28 | 11 → 7 | 0.45 → 0.63 |
+| mean | | | | | 2.19 → 1.31 |
+
+Live objects at the end (extent in cm, observations):
+
+| recording | before | after |
+|---|---|---|
+| rec_1797694824 | 8 × 9 × 3 (35), 6 × 8 × 5 (19), 4 × 13 × 5 (6), 6 × 5 × 2 (5), 3 × 2 × 4 (5), 9 × 6 × 3 (5), 4 × 3 × 3 (5) | 16 × 18 × 12 (38), 3 × 6 × 5 (12), 5 × 6 × 2 (10), 5 × 6 × 3 (8), 8 × 5 × 3 (8), 3 × 2 × 4 (6), 5 × 5 × 2 (5), 4 × 5 × 3 (5) |
+| rec_1797681090 | 4 × 7 × 6 (20), 6 × 4 × 4 (17), 5 × 5 × 5 (17), 6 × 7 × 3 (9), 10 × 6 × 5 (8), 8 × 8 × 2 (6), 4 × 12 × 14 (5) | 6 × 11 × 10 (23), 6 × 4 × 4 (19), 4 × 6 × 4 (17), 9 × 10 × 4 (12), 13 × 7 × 8 (12), 6 × 7 × 3 (10), 13 × 12 × 9 (8), 10 × 6 × 5 (8), 4 × 12 × 14 (5), 8 × 12 × 11 (5) |
+| rec_1797676668 | 7 × 6 × 5 (22), 7 × 7 × 5 (17), 4 × 5 × 1 (6), 8 × 3 × 2 (5), 7 × 13 × 2 (5) | 7 × 6 × 5 (24), 7 × 7 × 5 (17), 11 × 13 × 4 (11), 9 × 6 × 4 (9), 9 × 8 × 3 (9), 13 × 6 × 5 (6) |
+| rec_1797748402 | 18 × 10 × 2 (29), 8 × 7 × 3 (18), 5 × 5 × 1 (17), 9 × 11 × 3 (15), 3 × 3 × 3 (14), 8 × 10 × 4 (9), 11 × 4 × 6 (7), 8 × 13 × 6 (6), 2 × 7 × 2 (6), 12 × 5 × 4 (6), 4 × 5 × 2 (5) | 26 × 10 × 2 (56), 8 × 7 × 3 (19), 5 × 5 × 1 (17), 3 × 3 × 3 (13), 18 × 18 × 11 (11), 5 × 12 × 2 (9), 16 × 5 × 6 (9) |
+
+Fewer short-lived ids appear on all four recordings. On rec_1797748402 the memory ends with 7 objects instead of 11: two larger objects (26 × 10 × 2 cm with 56 observations, 18 × 18 × 11 cm) hold pieces that were separate objects before; that recording's switch rate per object rises because the live count fell.
+
+Feature choice (same replays, ObjectSAM masks before the FastSAM switch): backbone patch tokens and the `dino_v3_7b` adaptor projection gave the same id churn (3.9 vs 3.8 a minute over the four recordings) and DINOv3 ViT-S+ 4.1; the backbone is the default because its propagation is 3× cheaper (5.3 vs 17.0 ms).
+
+Time in the live pipeline (one `ondevice`, FastSAM-x on the same GPU): backbone 37–40 ms a frame and propagation 6–8 ms on the `look` thread, which runs between segmentation and the memory thread (`ident::features`), so the memory thread's frame time is 13.6 ms median (2.5 ms without identity; 58 ms when the backbone ran on the memory thread).
+
+## Moved objects in the sim (2026-12-21, RADIO → SAM 3 masks, shared identity)
+
+`pam-arm scan arm/scenes/moved_*.txt --exit` (`moved.json`, docs/sim.md; `moved_carry` replayed from its kept streams with `ondevice --stream` and `pam-arm moved`) and `pam-arm view arm/scenes/pick.txt --pick 0 --depth gt` (events):
+
+| scene | depth | old place cleared after | old id at the new place after | ghosts at the old place |
+|---|---|---|---|---|
+| `moved_carry` (hand moves the white mug 14 cm in view) | gt | 0.0 s | 0.0 s (appearance 0.92) | 0 |
+| `moved_carry` | model | 0.0 s | 0.0 s (appearance 0.99) | 0 |
+| `moved_away` (hand carries it off screen) | model | 0.9 s | (off screen) | 0 |
+| `pick` (arm lifts the crayon box) | gt | — | same id, `held`, carried up 8 cm with the jaws | 0 |
+
+The parked gripper covers the mug's new place: only a part of the mug beside the jaws is mapped (4 × 3 × 8 cm with exact depth, the mug is 9 × 10 × 8 cm), and SigLIP2 names that part "cardboard" or "toy". The link takes such a part when the old object was carried (`MOVE_PIECE_COS` 0.8) and ignores names that are not sure; with model depth the old entry keeps taking the in-hand masks until the hand lets go, so a carried object's successor only has to be first seen after the old one was.
+
+With these rules the clutter scene's three identical blue mugs stay three objects with three ids (gate, both depths; found 16/18 with either depth).
+
+Track propagation on the pooled 36 × 36 grid: 11.6–11.9 ms a frame on these runs (72 × 72: 68–73 ms).

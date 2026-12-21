@@ -2,13 +2,16 @@
 //! 가중치는 모델 폴더(model.safetensors · vocab.json · merges.txt)를 파일 사상으로 빌려 읽는다.
 use std::ffi::{CStr, CString, c_char, c_int};
 
+/// 등뼈 특징 원소 수: 72 × 72 격자 × 1024 채널
+pub const FEAT: usize = 72 * 72 * 1024;
+
 #[repr(C)]
 struct RawCtx {
     _p: [u8; 0],
 }
 #[repr(C)]
 pub struct Opts {
-    /// 검출기 한 번에 도는 프롬프트 수(0 = 기본 4)
+    /// 검출기 한 번에 도는 프롬프트 수(0 = 글 프롬프트 없음: 점 격자만, SAM 3 비전 등뼈 · 글 · 검출 가중치를 안 올림)
     pub max_prompts: c_int,
     /// 추적기 한 번에 도는 물체 수(0 = 기본 6)
     pub max_objs: c_int,
@@ -29,6 +32,13 @@ impl Default for Opts {
     /// 지도용: 키 사진마다 검출만(추적기 없음, GPU 메모리 절약)
     fn default() -> Self {
         Opts { max_prompts: 4, max_objs: 6, tracker: 0, max_tracks: 16, mem_frames: 7, img: 1008, f16_accum: 0, work_mb: 0 }
+    }
+}
+impl Opts {
+    /// 글 없이 모두 분할(`Sam3::everything`)용: 마스크 디코더를 점 batch 개씩 묶어 돌림. 작업 판은 160 MB(목) + 묶음 점 하나당 약 26 MB
+    pub fn everything(batch: usize) -> Opts {
+        // 글 프롬프트 없음(max_prompts 0): SAM 3 비전 등뼈 · 글 인코더 · 검출기 가중치를 GPU 에 올리지 않음
+        Opts { max_prompts: 0, max_objs: batch as c_int, work_mb: 160 + 26 * batch, ..Opts::default() }
     }
 }
 #[repr(C)]
@@ -56,6 +66,13 @@ unsafe extern "C" {
     fn sam3_timing(c: *mut RawCtx, ms: *mut f32) -> c_int;
     fn sam3_gpu_bytes(c: *mut RawCtx) -> usize;
     fn sam3_memory_limit(bytes: usize);
+    fn sam3_segment_feat(
+        c: *mut RawCtx, feat: *const f32, w: c_int, h: c_int, np: c_int, p: *const *const c_char, thr: f32, out: *mut *mut RawInstance, n: *mut c_int,
+    ) -> c_int;
+    fn sam3_trunk(c: *mut RawCtx, rgb: *const u8, w: c_int, h: c_int, feat: *mut f32) -> c_int;
+    fn sam3_everything(
+        c: *mut RawCtx, feat: *const f32, w: c_int, h: c_int, pps: c_int, iou: f32, stab: f32, nms: f32, out: *mut *mut RawInstance, n: *mut c_int,
+    ) -> c_int;
 }
 
 /// 인스턴스 하나. `mask` 는 상자 [x0,x1)×[y0,y1) 안만, 행 우선 0/1
@@ -65,6 +82,8 @@ pub struct Instance {
     pub prompt: usize,
     /// sigmoid(로짓) · sigmoid(존재)
     pub score: f32,
+    /// 모델 상자 xyxy(사진 화소)
+    pub bbox: [f32; 4],
     pub x0: i32,
     pub y0: i32,
     pub x1: i32,
@@ -104,18 +123,50 @@ impl Sam3 {
         assert_eq!(rgb.len(), w * h * 3);
         let cs: Vec<CString> = prompts.iter().map(|p| CString::new(*p).unwrap()).collect();
         let ps: Vec<*const c_char> = cs.iter().map(|c| c.as_ptr()).collect();
-        let mut out = std::ptr::null_mut();
-        let mut n = 0;
+        let (mut out, mut n) = (std::ptr::null_mut(), 0);
         let r = unsafe { sam3_segment(self.c, rgb.as_ptr(), w as c_int, h as c_int, ps.len() as c_int, ps.as_ptr(), thr, &mut out, &mut n) };
+        self.collect(r, out, n)
+    }
+    /// 등뼈 특징([`FEAT`] = 72 · 72 격자 래스터 × 1024, 사진을 정사각으로 늘린 판) → 검출만. w · h = 마스크를 낼 사진 크기
+    pub fn segment_feat(&mut self, feat: &[f32], w: usize, h: usize, prompts: &[&str], thr: f32) -> Result<Vec<Instance>, String> {
+        assert_eq!(feat.len(), FEAT);
+        let cs: Vec<CString> = prompts.iter().map(|p| CString::new(*p).unwrap()).collect();
+        let ps: Vec<*const c_char> = cs.iter().map(|c| c.as_ptr()).collect();
+        let (mut out, mut n) = (std::ptr::null_mut(), 0);
+        let r = unsafe { sam3_segment_feat(self.c, feat.as_ptr(), w as c_int, h as c_int, ps.len() as c_int, ps.as_ptr(), thr, &mut out, &mut n) };
+        self.collect(r, out, n)
+    }
+    /// SAM 3 자기 등뼈 출력([`FEAT`] 개): `segment_feat` 에 넣으면 `segment` 와 같은 결과
+    pub fn trunk(&mut self, rgb: &[u8], w: usize, h: usize) -> Result<Vec<f32>, String> {
+        assert_eq!(rgb.len(), w * h * 3);
+        let mut f = vec![0f32; FEAT];
+        if unsafe { sam3_trunk(self.c, rgb.as_ptr(), w as c_int, h as c_int, f.as_mut_ptr()) } != 0 {
+            return Err(self.err());
+        }
+        Ok(f)
+    }
+    /// 글 없이 모두 분할(공식 SAM1 과제 + SAM 2 자동 마스크 생성기의 점 격자): 등뼈 특징([`FEAT`] 개) → 마스크(`score` = 예측 IoU, `prompt` = 0)
+    pub fn everything(&mut self, feat: &[f32], w: usize, h: usize, a: &Amg) -> Result<Vec<Instance>, String> {
+        assert_eq!(feat.len(), FEAT);
+        let (mut out, mut n) = (std::ptr::null_mut(), 0);
+        let r = unsafe {
+            sam3_everything(self.c, feat.as_ptr(), w as c_int, h as c_int, a.points_per_side as c_int, a.pred_iou_thresh, a.stability_thresh, a.box_nms_thresh, &mut out, &mut n)
+        };
+        self.collect(r, out, n)
+    }
+    fn err(&self) -> String {
+        unsafe { CStr::from_ptr(sam3_error(self.c)) }.to_string_lossy().into_owned()
+    }
+    fn collect(&self, r: c_int, out: *mut RawInstance, n: c_int) -> Result<Vec<Instance>, String> {
         if r != 0 {
-            return Err(unsafe { CStr::from_ptr(sam3_error(self.c)) }.to_string_lossy().into_owned());
+            return Err(self.err());
         }
         let mut v = Vec::with_capacity(n as usize);
         for i in 0..n as usize {
             let a = unsafe { &*out.add(i) };
             let len = ((a.x1 - a.x0).max(0) * (a.y1 - a.y0).max(0)) as usize;
             let mask = if len > 0 { unsafe { std::slice::from_raw_parts(a.mask, len) }.to_vec() } else { vec![] };
-            v.push(Instance { prompt: a.prompt as usize, score: a.score, x0: a.x0, y0: a.y0, x1: a.x1, y1: a.y1, mask });
+            v.push(Instance { prompt: a.prompt as usize, score: a.score, bbox: a.bx, x0: a.x0, y0: a.y0, x1: a.x1, y1: a.y1, mask });
         }
         unsafe { sam3_free(out, n) };
         Ok(v)
@@ -133,5 +184,24 @@ impl Sam3 {
 impl Drop for Sam3 {
     fn drop(&mut self) {
         unsafe { sam3_close(self.c) }
+    }
+}
+
+
+/// 점 격자 자동 마스크 설정(SAM 2 `SAM2AutomaticMaskGenerator` 기본값)
+#[derive(Clone, Copy, Debug)]
+pub struct Amg {
+    /// 사진 위 점 격자 한 변
+    pub points_per_side: usize,
+    /// 예측 IoU(시그모이드 뒤) 문턱
+    pub pred_iou_thresh: f32,
+    /// 안정성(로짓 > +1 화소 / 로짓 > −1 화소) 문턱
+    pub stability_thresh: f32,
+    /// 상자 NMS IoU(이보다 크면 뺌)
+    pub box_nms_thresh: f32,
+}
+impl Default for Amg {
+    fn default() -> Self {
+        Amg { points_per_side: 32, pred_iou_thresh: 0.8, stability_thresh: 0.95, box_nms_thresh: 0.7 }
     }
 }

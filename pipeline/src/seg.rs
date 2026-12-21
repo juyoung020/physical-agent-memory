@@ -1,11 +1,14 @@
 //! 물체 분할(클래스 없는 물체 1 클래스, YOLO 형 머리 + 원형 마스크). 이름은 분할이 아니라 SigLIP2 사진 벡터(embed.rs)가 붙인다.
-//!   - PC(기본): FastSAM-x(YOLOv8x-seg, models/fastsam/FastSAM-x.safetensors)를 직접 짠 CUDA(gpu::fastsam → gpu::seg)로.
+//!   - PC(기본): C-RADIOv4 → SAM 3(RadioSam3): RADIO 등뼈를 사진을 1152² 로 늘려 돌린 sam3 적응 머리 출력을 SAM 3 등뼈 자리에, SAM 3 점 · 상자 과제를
+//!     32 × 32 점 격자로(SAM 2 자동 마스크 생성기 기본값) 돌려 글 없이 모든 물체 마스크(infer::sam3::Sam3::everything). `--seg` 에 SAM 3 모델 폴더(models/sam3)
+//!   - PC: FastSAM-x(YOLOv8x-seg, `--seg models/fastsam/FastSAM-x.safetensors`)를 직접 짠 CUDA(gpu::fastsam → gpu::seg)로.
 //!     사진을 그대로 넘기고(긴 변 736 레터박스는 GPU 첫 연산), 후처리는 Ultralytics 와 같은 DFL 상자 · NMS · 원본 해상도 마스크(gpu::fastsam::post).
 //!   - PC: ObjectSAM ONNX(end-to-end 출력 [1,300,38] + 원형 [1,32,160,160])를 직접 짠 CUDA(gpu::seg)로, 모르는 연산이 있는 모델은 ONNX Runtime 으로.
 //!     전처리 레터박스 640(RGB, 회색 114), 후처리는 상자 안 화소만 계수 · 원형 내적
 //!   - Pi5 + DX-M1: DXRT C API (feature "dxrt", 기본 ~/models/objectsam-416_640.dxnn, NPU 만 도는 머리 출력, 입력 u8 NHWC)
 
 
+#[derive(Clone)]
 pub struct Det {
     pub cls: usize,
     pub score: f32,
@@ -320,6 +323,10 @@ pub struct SegRaw {
     pub reg: usize,
     /// 모델 입력 판 너비 · 높이(FastSAM: 사진을 GPU 가 이 판에 레터박스)
     pub in_wh: (usize, usize),
+    /// 실행기가 마스크까지 다 만든 결과(RADIO → SAM 3): 있으면 후처리 없이 그대로
+    pub dets: Option<Vec<Det>>,
+    /// 같은 RADIO 한 번에서 낸 물체 정체 특징(dino_v3_7b 머리, 72 × 72, ident::from_vit): 정체 쪽이 RADIO 를 또 돌리지 않게
+    pub look: Option<crate::ident::Feat>,
 }
 
 /// 머리 출력(상자 거리 [4,n,n] · 점수 로짓 [nc,n,n] · 계수 [pc,n,n], 보폭 8 · 16 · 32)에서 점수 conf 이상만 골라 [k, 6 + pc] 행으로(점수 큰 순, 최대 300).
@@ -414,10 +421,14 @@ pub fn indoor(cls: usize) -> bool {
 /// 겹친 몫 = 겹친 화소 / (마스크 · 덩어리 중 작은 쪽 화소): 턱 하나를 덮고 옆으로 번진 마스크(1 에 가까움)와 턱 일부만 잡은 마스크(1)는 로봇,
 /// 턱 가장자리에 조금 걸친 물체 마스크(작음)는 물체
 pub const SELF_OVL: f32 = 0.5;
+/// 두 턱 사이 칸에 든 몫이 이 이상이고 사진 아래 가장자리에 닿은 마스크는 턱 사이로 보이는 책상
+pub const BETWEEN_JAWS: f32 = 0.8;
+/// 턱으로 치는 자기 화소 덩어리의 최소 크기(사진 화소의 몫)
+const JAW_MIN: f32 = 0.01;
 
 /// 로봇 자기 화소(slam::stream::SELF_MASK 비트, w × h 영상)에 그려진 검출을 뺀다: 분할 모델은 손목 카메라에 늘 보이는 턱을 물체로 잡고
 /// 그 마스크는 턱 옆에 보이는 것(책상 위 여러 물체)까지 번진다. 턱 화소는 깊이가 지워져 있어 번진 화소만 남아 여러 물체를 한 물체로 묶었다.
-/// 반환: 뺀 검출 수
+/// 두 턱 사이로 보이는 책상 쐐기 마스크도 뺀다(BETWEEN_JAWS). 반환: 뺀 검출 수
 pub fn drop_self(dets: &mut Vec<Det>, bits: &[u8], w: usize, h: usize) -> usize {
     if bits.is_empty() || dets.is_empty() {
         return 0;
@@ -446,21 +457,50 @@ pub fn drop_self(dets: &mut Vec<Det>, bits: &[u8], w: usize, h: usize) -> usize 
         }
         size.push(n);
     }
+    // 두 턱 사이: 가장 큰 덩어리 둘이 한 줄에 함께 있으면 그 줄에서 왼 턱 오른 끝과 오른 턱 왼 끝 사이 칸(줄마다 [l, r), 없으면 빈 구간)
+    let mut gap = vec![(0usize, 0usize); h];
+    let mut big: Vec<usize> = (0..size.len()).filter(|&c| size[c] as f32 >= JAW_MIN * (w * h) as f32).collect();
+    big.sort_by(|&a, &b| size[b].cmp(&size[a]));
+    if big.len() >= 2 {
+        let (ca, cb) = (big[0] as u32, big[1] as u32);
+        for (y, g) in gap.iter_mut().enumerate() {
+            let row = &comp[y * w..(y + 1) * w];
+            let (mut a0, mut a1, mut b0, mut b1) = (usize::MAX, 0, usize::MAX, 0);
+            for (x, &c) in row.iter().enumerate() {
+                if c == ca {
+                    (a0, a1) = (a0.min(x), x);
+                } else if c == cb {
+                    (b0, b1) = (b0.min(x), x);
+                }
+            }
+            if a0 == usize::MAX || b0 == usize::MAX {
+                continue;
+            }
+            *g = if a1 < b0 { (a1 + 1, b0) } else if b1 < a0 { (b1 + 1, a0) } else { (0, 0) };
+        }
+    }
     let before = dets.len();
     let mut hit = vec![0usize; size.len()];
     dets.retain(|d| {
         let [x1, y1, x2, _] = d.box_.map(|v| v.max(0) as usize);
         let bw = x2.saturating_sub(x1).max(1);
         hit.iter_mut().for_each(|c| *c = 0);
-        let mut n = 0;
+        let (mut n, mut between, mut edge) = (0, 0, false);
         for (j, _) in d.mask.iter().enumerate().filter(|(_, b)| **b) {
             n += 1;
-            let c = comp[(y1 + j / bw) * w + x1 + j % bw];
+            let (x, y) = (x1 + j % bw, y1 + j / bw);
+            let c = comp[y * w + x];
             if c != u32::MAX {
                 hit[c as usize] += 1;
             }
+            if (gap[y].0..gap[y].1).contains(&x) {
+                between += 1;
+            }
+            edge |= y + 1 >= h;
         }
-        !hit.iter().zip(&size).any(|(&i, &p)| i as f32 >= SELF_OVL * n.min(p).max(1) as f32)
+        // 두 턱 사이로 보이는 책상(아래 가장자리까지 이어진 쐐기): 분할이 물체로 내고, 모델 깊이는 턱 가까이에서 책상을 몇 cm 띄워 물체로 남았다
+        let wedge = edge && between as f32 >= BETWEEN_JAWS * n.max(1) as f32;
+        !wedge && !hit.iter().zip(&size).any(|(&i, &p)| i as f32 >= SELF_OVL * n.min(p).max(1) as f32)
     });
     before - dets.len()
 }
@@ -478,6 +518,9 @@ fn fastsam_post(raw: &SegRaw, w: usize, h: usize, conf: f32) -> Vec<Det> {
 }
 
 fn seg_post_any(raw: &SegRaw, geom: LbGeom, w: usize, h: usize, conf: f32) -> Vec<Det> {
+    if let Some(d) = &raw.dets {
+        return d.clone();
+    }
     #[cfg(target_arch = "x86_64")]
     if raw.reg > 1 {
         return fastsam_post(raw, w, h, conf);
@@ -575,6 +618,7 @@ impl Engine for OrtEngine {
         raw.proto = (det.len(), proto.len());
         (raw.pc, raw.ph, raw.pw) = (ps[1] as usize, ps[2] as usize, ps[3] as usize);
         raw.heads = None;
+        raw.dets = None;
         (raw.reg, raw.in_wh) = (1, (SEG_S, SEG_S));
     }
 }
@@ -609,11 +653,77 @@ impl Engine for CudaEngine {
         raw.proto = proto;
         (raw.pc, raw.ph, raw.pw) = p;
         raw.heads = Some(heads);
+        raw.dets = None;
         raw.nc = nc;
         (raw.reg, raw.in_wh) = (reg, in_wh);
     }
 }
 
+
+/// C-RADIOv4 → SAM 3(공식 sam3-radio 구조): RADIO 등뼈를 사진을 1152 × 1152 로 늘려 돌린 `sam3` 적응 머리 출력(72 × 72 × 1024)이
+/// SAM 3 등뼈 자리에 들어가고, SAM 3 의 점 · 상자 과제(추적기 목 · 마스크 디코더)를 점 격자로 돌려 글 없이 모든 물체 마스크를 낸다
+/// (SAM 2 자동 마스크 생성기 기본값: 32 × 32 점, 예측 IoU > 0.8, 안정성 ≥ 0.95, 상자 NMS 0.7). 점수 = 예측 IoU
+#[cfg(all(feature = "onnx", target_arch = "x86_64"))]
+struct RadioSam3 {
+    sam: infer::sam3::Sam3,
+    /// RADIO 가중치(등뼈 + 적응 머리 파일, `+` 로 이음)
+    radio: String,
+    /// 사진 크기마다 한 번 실음
+    vit: Option<gpu::vit::Vit>,
+    amg: infer::sam3::Amg,
+    /// 장면 수 · RADIO ms 합 · SAM 3 ms 합(끝에 한 줄)
+    n: usize,
+    ms_radio: f64,
+    ms_sam3: f64,
+    /// 물체 정체 번호 잇기 상태(모은 격자의 기준 칸)
+    share: crate::ident::Share,
+}
+#[cfg(all(feature = "onnx", target_arch = "x86_64"))]
+impl Engine for RadioSam3 {
+    fn run(&mut self, nhwc: &[u8], wh: (usize, usize), raw: &mut SegRaw) {
+        let (w, h) = wh;
+        if self.vit.as_ref().is_none_or(|v| (v.w, v.h) != wh) {
+            let v = gpu::vit::Vit::open_at(&self.radio, w, h, RADIO_SAM3_IN, RADIO_SAM3_IN).unwrap_or_else(|e| panic!("{e}"));
+            common::info!("seg: RADIO → SAM 3, 사진 {w}x{h} → {RADIO_SAM3_IN}², 패치 {} × {}, 점 격자 {}²", v.pw, v.ph, self.amg.points_per_side);
+            self.vit = Some(v);
+        }
+        let vit = self.vit.as_mut().unwrap();
+        let c = std::time::Instant::now();
+        vit.run(nhwc).unwrap_or_else(|e| panic!("{e}"));
+        let feat = vit.heads().into_iter().find(|h| h.name == "sam3").and_then(|h| h.feat).expect("RADIO 적응 머리 sam3");
+        let c2 = std::time::Instant::now();
+        let inst = self.sam.everything(feat, w, h, &self.amg).unwrap_or_else(|e| panic!("{e}"));
+        // 물체 정체: 같은 RADIO 의 dino_v3_7b 머리(72 × 72)로 프로토타입 · 번호 잇기
+        raw.look = crate::ident::from_vit(vit, w, h, &mut self.share);
+        (self.n, self.ms_radio, self.ms_sam3) = (self.n + 1, self.ms_radio + (c2 - c).as_secs_f64() * 1e3, self.ms_sam3 + c2.elapsed().as_secs_f64() * 1e3);
+        raw.dets = Some(
+            inst.into_iter()
+                .enumerate()
+                .filter(|(_, i)| i.x1 > i.x0 && i.y1 > i.y0)
+                .map(|(k, i)| Det { cls: 0, score: i.score, box_: [i.x0, i.y0, i.x1, i.y1], mask: i.mask.iter().map(|&m| m != 0).collect(), id: k as u32 })
+                .collect(),
+        );
+        (raw.heads, raw.reg, raw.in_wh) = (None, 0, wh);
+    }
+}
+
+#[cfg(all(feature = "onnx", target_arch = "x86_64"))]
+impl Drop for RadioSam3 {
+    fn drop(&mut self) {
+        if self.n > 0 {
+            let n = self.n as f64;
+            common::info!("RADIO → SAM 3: 장면 {} 개, 장면당 RADIO {:.0} ms · SAM 3 점 격자 {:.0} ms, SAM 3 GPU {:.0} MB", self.n, self.ms_radio / n, self.ms_sam3 / n,
+                self.sam.gpu_bytes() as f64 / 1048576.0);
+        }
+    }
+}
+
+/// RADIO → SAM 3 의 RADIO 입력 한 변(공식 DEFAULT_RADIO_RESOLUTION = 1008 · 16 / 14)
+pub const RADIO_SAM3_IN: usize = 1152;
+/// RADIO → SAM 3 의 점 격자 마스크 디코더 묶음(점 수)
+pub const RADIO_SAM3_BATCH: usize = 16;
+/// RADIO → SAM 3 의 점 격자 설정: SAM 2 자동 마스크 생성기 기본값에서 안정성 문턱만 0.95 → 0.9(손목 사진 10 장 · 표시한 책상 물체 24 개에서 찾음 14 → 20)
+pub const RADIO_SAM3_AMG: infer::sam3::Amg = infer::sam3::Amg { points_per_side: 32, pred_iou_thresh: 0.8, stability_thresh: 0.9, box_nms_thresh: 0.7 };
 #[cfg(feature = "onnx")]
 type Pools = std::sync::Arc<std::sync::Mutex<(Vec<Vec<u8>>, Vec<SegRaw>)>>;
 
@@ -662,11 +772,24 @@ impl PcSeg {
         PcSeg { tx: Some(tx), notify, rx: std::sync::Arc::new(std::sync::Mutex::new(rx)), pool, th: Some(th), next: 0, scratch: Default::default() }
     }
 
-    /// 직접 짠 CUDA 실행기(x86_64 PC). FastSAM 가중치(.safetensors)면 사진을 그대로 받는다. ONNX 그래프에 모르는 연산이 있거나 GPU 가 없으면 None
+    /// 직접 짠 CUDA 실행기(x86_64 PC). SAM 3 모델 폴더면 RADIO → SAM 3, FastSAM 가중치(.safetensors)면 FastSAM(둘 다 사진을 그대로 받음).
+    /// ONNX 그래프에 모르는 연산이 있거나 GPU 가 없으면 None
     #[allow(unused_variables)]
     fn cuda(path: &str) -> Option<Box<dyn Engine>> {
         #[cfg(target_arch = "x86_64")]
         {
+            // SAM 3 모델 폴더(가중치 · 토크나이저): 등뼈는 C-RADIOv4(sam3 적응 머리)
+            if std::path::Path::new(path).join("model.safetensors").exists() && std::path::Path::new(path).join("vocab.json").exists() {
+                RAW_INPUT.store(true, std::sync::atomic::Ordering::Relaxed);
+                let mb = std::env::var("PAM_GPU_MEM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
+                let sam = infer::sam3::Sam3::open(path, &infer::sam3::Opts::everything(RADIO_SAM3_BATCH), mb).unwrap_or_else(|e| panic!("sam3 {path}: {e}"));
+                let radio = [common::models::find("radio/C-RADIOv4-SO400M/model.safetensors"), common::models::find("radio/C-RADIOv4-SO400M/adaptors.safetensors")]
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .join("+")
+                    + "#dino_v3_7b";
+                common::info!("seg: SAM 3 {path} + RADIO {radio}, SAM 3 GPU {:.0} MB", sam.gpu_bytes() as f64 / 1048576.0);
+                return Some(Box::new(RadioSam3 { sam, radio, vit: None, amg: RADIO_SAM3_AMG, n: 0, ms_radio: 0.0, ms_sam3: 0.0, share: Default::default() }));
+            }
             if path.ends_with(".safetensors") {
                 RAW_INPUT.store(true, std::sync::atomic::Ordering::Relaxed);
                 return Some(Box::new(CudaEngine { g: None, fastsam: Some(path.to_string()) }));
@@ -845,6 +968,10 @@ mod tests {
         // 자기 화소가 없는 입력(실물 팔이 아닌 스트림)은 그대로
         let mut e = vec![rect(0, 0, 20, 10)];
         assert_eq!(drop_self(&mut e, &[], w, h), 0);
+        // 두 턱 사이로 보이는 책상(아래 가장자리까지 이어진 쐐기)은 뺌, 턱 끝 사이의 물체(아래 가장자리에 안 닿음)는 남김
+        let mut f = vec![rect(4, 5, 14, 10), rect(5, 5, 13, 8)];
+        assert_eq!(drop_self(&mut f, &bits, w, h), 1);
+        assert_eq!(f[0].box_, [5, 5, 13, 8]);
     }
 
     #[test]

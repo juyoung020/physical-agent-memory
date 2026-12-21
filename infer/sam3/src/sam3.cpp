@@ -25,18 +25,22 @@ Sam3::Sam3(const std::string& dir, const Options& o) : o_(o) {
   net_ = std::make_unique<Net>(dir, no, st_);
   tok_ = std::make_unique<Tokenizer>(dir);
   const int OB = o.max_objs, NP = o.max_prompts;
+  // 추적기 버퍼는 추적기를 켰을 때만(검출 · 점 격자만 쓰면 max_objs 만큼 마스크 디코더 묶음만 키움)
+  const int TB = o_.tracker ? OB : 0;
   const size_t slot = size_t(kTok) * 64;
-  const int nslots = o.max_tracks * (4 + o.num_maskmem);
+  const int nslots = o_.tracker ? o.max_tracks * (4 + o.num_maskmem) : 0;
   const int nk_max = 80 + 10 * kTok;
-  size_t need = size_t(text_cap_) * kT * 256 * 2 + nslots * slot * 2 + 7 * slot * 2 + (size_t(8) << 20) +
-                size_t(NP) * kT * 256 * 2 + NP * kT * 6 + size_t(std::max(max_out_, OB)) * 82944 * 4 + size_t(OB) * 82944 * 4 +
-                size_t(OB) * 1008 * 1008 * 4 + size_t(OB) * 1152 * 1152 * 4 + size_t(16) * 1280 * 720 + 64 * 4 + 64 * 256 * 2 +
-                size_t(OB) * nk_max * 64 * 2 * 2 + size_t(OB) * kTok * 256 * 2 * 2 + size_t(OB) * kTok * 64 * 2 + size_t(OB) * 82944 * 4 + OB * 4 + (size_t(16) << 20);
+  size_t need = size_t(text_cap_) * kT * 256 * 2 + nslots * slot * 2 + (o_.tracker ? 7 * slot * 2 : 0) + (size_t(8) << 20) +
+                size_t(NP) * kP * 256 * 2 + NP * kP * 6 + 512 + size_t(std::max(max_out_, OB)) * 82944 * 4 +
+                size_t(TB) * 1008 * 1008 * 4 + size_t(TB) * 1152 * 1152 * 4 + size_t(16) * 1280 * 720 + kQ * 4 + kQ * 256 * 2 +
+                size_t(TB) * nk_max * 64 * 2 * 2 + size_t(TB) * kTok * 256 * 2 * 2 + size_t(TB) * kTok * 64 * 2 + size_t(TB) * 82944 * 4 + TB * 4 +
+                size_t(kTok) * 1024 * 4 + size_t(kAmgPts) * 8 * 256 * 2 + size_t(kTok) * 256 * 2 + size_t(OB) * 8 * 256 * 2 + size_t(OB) * 96 +
+                (size_t(16) << 20);
   arena_.init(need, st_);
   text_pool_ = arena_.get<__half>(size_t(text_cap_) * kT * 256);
   slots_ = arena_.get<__half>(nslots * slot);
   for (int i = nslots - 1; i >= 0; --i) free_slots_.push_back(i);
-  {
+  if (o_.tracker) {
     auto sp = sine_pos(72, 72, 32);
     std::vector<uint16_t> h(7 * slot);
     for (int t = 0; t < 7; ++t)
@@ -46,24 +50,31 @@ Sam3::Sam3(const std::string& dir, const Options& o) : o_(o) {
   }
   rgb_cap_ = size_t(8) << 20;
   rgb_ = arena_.get<uint8_t>(rgb_cap_);
-  tbuf_ = arena_.get<__half>(size_t(NP) * kT * 256);
-  tbias_ = arena_.get<__half>(NP * kT);
-  tvalid_ = arena_.get<float>(NP * kT);
+  tbuf_ = arena_.get<__half>(size_t(NP) * kP * 256);
+  geo_ = arena_.get<__half>(256);
+  tbias_ = arena_.get<__half>(NP * kP);
+  tvalid_ = arena_.get<float>(NP * kP);
   lr_ = arena_.get<float>(size_t(std::max(max_out_, OB)) * 82944);
-  m1008_ = arena_.get<float>(size_t(OB) * 1008 * 1008);
-  m1152_ = arena_.get<float>(size_t(OB) * 1152 * 1152);
+  m1008_ = arena_.get<float>(size_t(TB) * 1008 * 1008);
+  m1152_ = arena_.get<float>(size_t(TB) * 1152 * 1152);
   mout_ = arena_.get<uint8_t>(size_t(16) * 1280 * 720);
-  idx_ = arena_.get<int>(64);
-  rows_ = arena_.get<__half>(64 * 256);
-  mem_in_ = arena_.get<__half>(size_t(OB) * nk_max * 64);
-  mpos_in_ = arena_.get<__half>(size_t(OB) * nk_max * 64);
-  pix_ = arena_.get<__half>(size_t(OB) * kTok * 256);
-  dense_ = arena_.get<__half>(size_t(OB) * kTok * 256);
-  mem_out_ = arena_.get<__half>(size_t(OB) * kTok * 64);
-  bin_ = arena_.get<float>(size_t(OB) * 82944);
-  noobj_d_ = arena_.get<int>(OB);
+  idx_ = arena_.get<int>(kQ);
+  rows_ = arena_.get<__half>(kQ * 256);
+  mem_in_ = arena_.get<__half>(size_t(TB) * nk_max * 64);
+  mpos_in_ = arena_.get<__half>(size_t(TB) * nk_max * 64);
+  pix_ = arena_.get<__half>(size_t(TB) * kTok * 256);
+  dense_ = arena_.get<__half>(size_t(TB) * kTok * 256);
+  mem_out_ = arena_.get<__half>(size_t(TB) * kTok * 64);
+  bin_ = arena_.get<float>(size_t(TB) * 82944);
+  noobj_d_ = arena_.get<int>(TB);
+  feat_ = arena_.get<float>(size_t(kTok) * 1024);
+  grid_tok_ = arena_.get<__half>(size_t(kAmgPts) * 8 * 256);
+  amg_emb_ = arena_.get<__half>(size_t(kTok) * 256);
+  ptok_ = arena_.get<__half>(size_t(OB) * 8 * 256);
+  amg_st_ = arena_.get<int>(size_t(OB) * 4 * 6);
   S3_CUDA(cudaStreamSynchronize(st_.get()));
-  warmup();
+  // 글 프롬프트가 없으면(max_prompts 0: 등뼈 특징 → 점 격자만) SAM 3 비전 등뼈 · 글 인코더 · 검출기 가중치를 올리지 않음(처음 쓸 때 올림)
+  if (o.max_prompts > 0) warmup();
 }
 
 // 시작할 때 한 번: 빈 사진으로 모든 단계를 돌려 가중치를 다 올리고(이후 프레임 중 할당 없음) 커널 설정을 마침
@@ -72,16 +83,11 @@ void Sam3::warmup() {
   S3_CUDA(cudaMemsetAsync(rgb_, 127, size_t(w) * h * 3, st_.get()));
   run_vision(rgb_, w, h, true, net_->grid() == 72);
   ensure_text({"object"});
-  const TextE& te = text_["object"];
-  S3_CUDA(cudaMemcpyAsync(tbuf_, te.feat, size_t(kT) * 256 * 2, cudaMemcpyDeviceToDevice, st_.get()));
-  std::vector<uint16_t> hb(kT);
-  std::vector<float> hv(kT);
-  for (int k = 0; k < kT; ++k) hb[k] = f2h(k < te.nvalid ? 0.f : -INFINITY), hv[k] = k < te.nvalid ? 1.f : 0.f;
-  S3_CUDA(cudaMemcpyAsync(tbias_, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice, st_.get()));
-  S3_CUDA(cudaMemcpyAsync(tvalid_, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice, st_.get()));
+  net_->geo_token(geo_);
+  fill_prompts({&text_["object"]});
   net_->detect(1, tbuf_, tbias_, tvalid_);
   net_->detect_masks(0, tbuf_, tbias_);
-  if (net_->grid() != 72) {
+  if (net_->grid() != 72 || !o_.tracker) {
     S3_CUDA(cudaStreamSynchronize(st_.get()));
     return;
   }
@@ -161,6 +167,25 @@ void Sam3::finish_instances(int W, int H, std::vector<Instance>& out, const floa
   }
 }
 
+// 프롬프트 n 개 = 글 토큰 32(뒤쪽은 채움 토큰, 가림) + 기하 토큰 1(geo_) → tbuf_ [n,kP,256] · tbias_ · tvalid_
+void Sam3::fill_prompts(const std::vector<const TextE*>& te) {
+  const int n = int(te.size());
+  std::vector<uint16_t> hb(size_t(n) * kP);
+  std::vector<float> hv(size_t(n) * kP);
+  for (int p = 0; p < n; ++p) {
+    __half* dst = tbuf_ + size_t(p) * kP * 256;
+    S3_CUDA(cudaMemcpyAsync(dst, te[p]->feat, size_t(kT) * 256 * 2, cudaMemcpyDeviceToDevice, st_.get()));
+    S3_CUDA(cudaMemcpyAsync(dst + size_t(kT) * 256, geo_, 256 * 2, cudaMemcpyDeviceToDevice, st_.get()));
+    for (int k = 0; k < kP; ++k) {
+      const bool ok = k < te[p]->nvalid || k == kT;
+      hb[size_t(p) * kP + k] = f2h(ok ? 0.f : -INFINITY), hv[size_t(p) * kP + k] = ok ? 1.f : 0.f;
+    }
+  }
+  S3_CUDA(cudaMemcpyAsync(tbias_, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice, st_.get()));
+  S3_CUDA(cudaMemcpyAsync(tvalid_, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice, st_.get()));
+  pam::prof().h2d(hb.size() * 6);
+}
+
 void Sam3::detect(const std::vector<const char*>& prompts, float thr, int W, int H, std::vector<Instance>& out, std::vector<uint8_t>& lrh) {
   const double t0 = now_ms();
   ensure_text(prompts);
@@ -168,18 +193,13 @@ void Sam3::detect(const std::vector<const char*>& prompts, float thr, int W, int
   const double t1 = now_ms();
   const int NP = o_.max_prompts;
   int nout = 0;
+  // 기하 토큰은 사진에만 달림: 장면마다 한 번
+  G("geo", [&] { net_->geo_token(geo_); });
   for (size_t c0 = 0; c0 < prompts.size(); c0 += NP) {
     const int n = int(std::min<size_t>(NP, prompts.size() - c0));
-    std::vector<uint16_t> hb(size_t(n) * kT);
-    std::vector<float> hv(size_t(n) * kT);
-    for (int p = 0; p < n; ++p) {
-      const TextE& te = text_[prompts[c0 + p]];
-      S3_CUDA(cudaMemcpyAsync(tbuf_ + size_t(p) * kT * 256, te.feat, size_t(kT) * 256 * 2, cudaMemcpyDeviceToDevice, st_.get()));
-      for (int k = 0; k < kT; ++k) hb[p * kT + k] = f2h(k < te.nvalid ? 0.f : -INFINITY), hv[p * kT + k] = k < te.nvalid ? 1.f : 0.f;
-    }
-    S3_CUDA(cudaMemcpyAsync(tbias_, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice, st_.get()));
-    S3_CUDA(cudaMemcpyAsync(tvalid_, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice, st_.get()));
-    pam::prof().h2d(hb.size() * 6);
+    std::vector<const TextE*> te(n);
+    for (int p = 0; p < n; ++p) te[p] = &text_[prompts[c0 + p]];
+    fill_prompts(te);
     G("det:" + std::to_string(n), [&] { net_->detect(n, tbuf_, tbias_, tvalid_); });
     const DetOut d = net_->det_buffers();
     std::vector<float> lg(size_t(n) * kQ), pr(n), bx(size_t(n) * kQ * 4);
@@ -533,6 +553,134 @@ void Sam3::segment_rgb(const uint8_t* rgb, int w, int h, const std::vector<const
 void Sam3::segment(pam::Frame& f, const std::vector<const char*>& prompts, float thr, bool track, std::vector<Instance>& out) {
   f.wait_on(st_.get());
   segment_rgb(static_cast<const uint8_t*>(f.rgb.data()), f.w, f.h, prompts, thr, track, out);
+}
+
+void Sam3::segment_feat(const float* feat, int w, int h, const std::vector<const char*>& prompts, float thr, std::vector<Instance>& out) {
+  out.clear();
+  S3_CHECK(net_->grid() == 72, "segment_feat needs the 72 x 72 grid (1008 input)");
+  const double t0 = now_ms();
+  S3_CUDA(cudaMemcpyAsync(feat_, feat, size_t(kTok) * 1024 * 4, cudaMemcpyHostToDevice, st_.get()));
+  pam::prof().h2d(size_t(kTok) * 1024 * 4);
+  G("feat", [&] { net_->neck_from_f32(feat_, true, false); });
+  S3_CUDA(cudaStreamSynchronize(st_.get()));
+  tm_ = Timing{};
+  tm_.vision_ms = float(now_ms() - t0);
+  std::vector<uint8_t> lrh;
+  const bool trk = o_.tracker;
+  o_.tracker = false;  // 특징 입력은 검출만(추적 목이 없음)
+  detect(prompts, thr, w, h, out, lrh);
+  o_.tracker = trk;
+  ++frame_;
+  tm_.total_ms = float(now_ms() - t0);
+}
+
+// SAM2AutomaticMaskGenerator(자르기 0 층, 점 묶음 단위만 다름)와 같은 순서: 점 격자 → 점마다 다중 마스크 3 개(예측 IoU 는 시그모이드 뒤) →
+// IoU > 문턱 → 사진 크기로 키운 로짓에서 안정성 ≥ 문턱 → 마스크(로짓 > 0) 상자 → 상자 NMS(점수 = 예측 IoU)
+void Sam3::everything(const float* feat, int w, int h, const AmgOpts& a, std::vector<Instance>& out) {
+  out.clear();
+  S3_CHECK(net_->grid() == 72, "everything needs the 72 x 72 grid (1008 input)");
+  const double t0 = now_ms();
+  S3_CUDA(cudaMemcpyAsync(feat_, feat, size_t(kTok) * 1024 * 4, cudaMemcpyHostToDevice, st_.get()));
+  pam::prof().h2d(size_t(kTok) * 1024 * 4);
+  const int B = o_.max_objs;
+  G("amg-neck", [&] {
+    net_->neck_from_f32(feat_, false, true);
+    net_->sam1_embed(amg_emb_);
+  });
+  S3_CUDA(cudaStreamSynchronize(st_.get()));
+  tm_ = Timing{};
+  tm_.vision_ms = float(now_ms() - t0);
+  const double t1 = now_ms();
+  constexpr int A = 82944;  // 288²
+  struct Cand {
+    float score;
+    int p, k;    // 격자 점 번호 · 마스크 토큰(1–3)
+    int box[4];  // 사진 화소 x0 y0 x1 y1(끝 화소 포함 = SAM batched_mask_to_box)
+  };
+  std::vector<Cand> cand;
+  const int n_pts = a.points_per_side * a.points_per_side;
+  S3_CHECK(n_pts <= kAmgPts, "everything: points_per_side %d > %d", a.points_per_side, kAmgSide);
+  if (grid_side_ != a.points_per_side) {
+    // 격자 점(사진 좌표 (i + 0.5) / n · 크기 → 1008 판 좌표)의 디코더 토큰은 사진과 무관: 격자가 바뀔 때만 만듦
+    std::vector<float> xy(size_t(n_pts) * 2);
+    for (int p = 0; p < n_pts; ++p) {
+      xy[2 * p] = (p % a.points_per_side + 0.5f) / a.points_per_side * kImg;
+      xy[2 * p + 1] = (p / a.points_per_side + 0.5f) / a.points_per_side * kImg;
+    }
+    net_->point_tokens(n_pts, xy.data(), grid_tok_);
+    grid_side_ = a.points_per_side;
+  }
+  std::vector<float> iou(size_t(B) * 4);
+  std::vector<int> st(size_t(B) * 4 * 6);
+  // 안정성 판정은 예측 IoU 문턱을 넘을 수 있는 마스크만(GPU 쪽 문턱은 조금 낮게, 최종 판정은 아래 호스트에서)
+  const float iou_logit = std::log(a.pred_iou_thresh / (1.f - a.pred_iou_thresh)) - 0.01f;
+  for (int p0 = 0; p0 < n_pts; p0 += B) {
+    const int b = std::min(B, n_pts - p0);
+    G("amg:" + std::to_string(p0) + ":" + std::to_string(b), [&] {
+      net_->sam_decode(b, amg_emb_, nullptr, grid_tok_ + size_t(p0) * 8 * 256, true);
+      amg_stats(st_.get(), net_->dec_buffers().masks, net_->dec_buffers().iou, iou_logit, b * 4, 288, 288, h, w, a.stability_offset, amg_st_);
+    });
+    const DecOut d = net_->dec_buffers();
+    S3_CUDA(cudaMemcpyAsync(iou.data(), d.iou, size_t(b) * 4 * 4, cudaMemcpyDeviceToHost, st_.get()));
+    S3_CUDA(cudaMemcpyAsync(st.data(), amg_st_, size_t(b) * 4 * 6 * 4, cudaMemcpyDeviceToHost, st_.get()));
+    S3_CUDA(cudaStreamSynchronize(st_.get()));
+    for (int i = 0; i < b; ++i)
+      for (int k = 1; k < 4; ++k) {  // 다중 마스크 = 마스크 토큰 1–3
+        const float s = sig(iou[i * 4 + k]);
+        const int* q = &st[(size_t(i) * 4 + k) * 6];
+        if (!(s > a.pred_iou_thresh) || q[1] == 0 || double(q[0]) / q[1] < a.stability_thresh || q[4] <= q[2]) continue;
+        cand.push_back(Cand{s, p0 + i, k, {q[2], q[3], q[4] - 1, q[5] - 1}});
+      }
+  }
+  // 상자 NMS(torchvision: 점수 큰 순, IoU > 문턱이면 뺌, 넓이 = (x1 − x0)(y1 − y0))
+  std::stable_sort(cand.begin(), cand.end(), [](const Cand& x, const Cand& y) { return x.score > y.score; });
+  auto area = [](const int* r) { return double(r[2] - r[0]) * (r[3] - r[1]); };
+  std::vector<const Cand*> keep;
+  for (const Cand& c : cand) {
+    bool dup = false;
+    for (const Cand* k : keep) {
+      const double iw = std::max(0, std::min(c.box[2], k->box[2]) - std::max(c.box[0], k->box[0]));
+      const double ih = std::max(0, std::min(c.box[3], k->box[3]) - std::max(c.box[1], k->box[1]));
+      const double in = iw * ih;
+      if (in / (area(c.box) + area(k->box) - in) > a.box_nms_thresh) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) keep.push_back(&c);
+  }
+  S3_CHECK(int(keep.size()) <= max_out_, "everything: %d masks after NMS (max %d)", int(keep.size()), max_out_);
+  // 남은 마스크의 로짓: 남은 점만 다시 디코드(점마다 디코더는 다른 점과 따로 = 같은 값). 후보 로짓을 다 들고 있지 않아도 됨
+  for (size_t i0 = 0; i0 < keep.size(); i0 += B) {
+    const int b = int(std::min<size_t>(B, keep.size() - i0));
+    for (int j = 0; j < b; ++j)
+      S3_CUDA(cudaMemcpyAsync(ptok_ + size_t(j) * 8 * 256, grid_tok_ + size_t(keep[i0 + j]->p) * 8 * 256, 8 * 256 * 2, cudaMemcpyDeviceToDevice, st_.get()));
+    G("amg-keep:" + std::to_string(b), [&] { net_->sam_decode(b, amg_emb_, nullptr, ptok_, true); });
+    const DecOut d = net_->dec_buffers();
+    for (int j = 0; j < b; ++j)
+      S3_CUDA(cudaMemcpyAsync(lr_ + (i0 + j) * A, d.masks + (size_t(j) * 4 + keep[i0 + j]->k) * A, A * 4, cudaMemcpyDeviceToDevice, st_.get()));
+  }
+  for (const Cand* k : keep) {
+    Instance in;
+    in.prompt = 0;
+    in.score = k->score;
+    for (int j = 0; j < 4; ++j) in.box[j] = float(k->box[j] + (j >= 2));
+    out.push_back(std::move(in));
+  }
+  tm_.detect_ms = float(now_ms() - t1);
+  finish_instances(w, h, out, lr_, int(keep.size()), 288);
+  ++frame_;
+  tm_.total_ms = float(now_ms() - t0);
+}
+
+void Sam3::trunk(const uint8_t* rgb, int w, int h, float* feat) {
+  const size_t n = size_t(w) * h * 3;
+  S3_CHECK(n <= rgb_cap_, "image too large (%dx%d)", w, h);
+  if (rgb != rgb_) S3_CUDA(cudaMemcpyAsync(rgb_, rgb, n, cudaMemcpyDeviceToDevice, st_.get()));
+  net_->prepare_resize(w, h);
+  net_->vision(rgb_, w, h, nullptr, feat_, false, false);
+  S3_CUDA(cudaMemcpyAsync(feat, feat_, size_t(kTok) * 1024 * 4, cudaMemcpyDeviceToHost, st_.get()));
+  S3_CUDA(cudaStreamSynchronize(st_.get()));
 }
 
 // 사진을 고정 자리(rgb_)로 옮긴 뒤 그래프로(주소가 같아야 다시 띄움)

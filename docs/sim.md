@@ -299,7 +299,7 @@ pam-arm scan arm/scenes/ring.txt [--name ring] [--depth <provider>] [--ports 809
 ```
 
 1. Renders the scene's sweep and makes each photo look like the real C270 (`arm/src/camera.rs`): shadows of the objects on the desk (renderer light direction), focus blur (two 3 × 3 box passes, σ ≈ 1.2 px: the C270 is fixed-focus and sees objects at 0.1–0.3 m), auto exposure and white balance drifting from frame to frame (brightness ± 8 %, red and blue ± 4 %), sensor noise (σ = 3 of 255) and MJPEG at quality 85. The joint values sent with a photo are those of a time up to ± 15 ms off (the camera server pairs each frame with the joint state at its capture time; what is left is about half the exposure). All of it is fixed by the frame number, so a scan gives the same numbers every time. Each frame goes into two streams, `data/sim/<name>/gt.mmf` (true depth) and `model.mmf` (model depth). Model depth is compared with the true depth per frame (`depth_eval.json`), and every 10th photo is saved as `f_*.jpg`.
-2. Starts two `ondevice` processes with the options below and a 2 mm point-map cell (`--vox`, metres): the model-depth map on the first port (default 8092) and the true-depth map on the second (8093), building `data/memory/<name>_model` and `<name>_gt`.
+2. Runs `ondevice` for each stream, the true-depth one first and then the model-depth one, with the options below and a 2 mm point-map cell (`--vox`, metres): the model-depth map on the first port (default 8092) and the true-depth map on the second (8093), building `data/memory/<name>_model` and `<name>_gt`.
 3. When both have read their stream, runs `check` and `quality` on each memory and prints a side-by-side table.
 4. Keeps both viewers running until Ctrl-C. With `--exit` both end after the measurement.
 
@@ -358,7 +358,7 @@ pam-arm scan arm/scenes/gaps.txt --restart-at 250 --exit    # ondevice stops at 
   When `ondevice` falls behind, the pipe fills and feeding slows down, so the feed time grows past the stream time.
 - `--restart-at k` closes the input at fed frame k (`ondevice` saves the memory and exits) and starts a new `ondevice` on the same memory folder for the rest; the new process takes over the saved memory (docs/architecture.md "재시작 뒤 이어받기").
 - `<memory>/session.json`: frames fed, stream seconds, seconds it took.
-- `pam-arm scan` runs two `ondevice` (exact and model depth) on the same GPU; the real arm runs one.
+- `pam-arm scan` runs its two `ondevice` (exact and model depth) one after the other on the same GPU; the real arm runs one.
 
 ### Real-use checks (2026-12-19)
 
@@ -414,7 +414,7 @@ Pages: `http://<pc>:8092/` and `:8093`. An arm run opens in desk view by itself 
 
 Models in `ondevice`:
 
-- **FastSAM-x** (`fastsam/FastSAM-x.safetensors`): segmentation on every frame, on PAM's own CUDA kernels (`docs/gpu.md`). `--seg ObjectSAM-416_640.onnx` uses ObjectSAM instead.
+- **C-RADIOv4 → SAM 3** (`radio/C-RADIOv4-SO400M` + `sam3/`): class-agnostic segmentation on every frame, on PAM's own CUDA kernels ([docs/sam3.md](sam3.md)). `--seg fastsam/FastSAM-x.safetensors` uses FastSAM-x, `--seg ObjectSAM-416_640.onnx` ObjectSAM.
 - **SigLIP2** (`siglip2-base-patch32-256`): the vision model for object vectors and names (`vocab/indoor.voc`), and the text model for `/api/search` (`"semantic": true`).
 
 ## Checking the memory

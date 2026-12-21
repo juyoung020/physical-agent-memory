@@ -110,6 +110,10 @@ void patch_rows_pix(cudaStream_t s, const float* pix, __half* out);
 void resize_bilinear(cudaStream_t s, const float* in, int B, int hi, int wi, float* out, int ho, int wo);
 // 마스크 로짓 [B,hi,wi] → 시그모이드 → 쌍선형 → > 0.5 → u8 [B,ho,wo]
 void mask_out(cudaStream_t s, const float* logits, int B, int hi, int wi, uint8_t* out, int ho, int wo);
+// 자동 마스크 판정용(SAM 자동 마스크 생성기): 로짓 [B, hi·wi] 를 사진 ho × wo 로 쌍선형(align_corners 거짓)으로 키운 값에서
+// 마스크마다 st[6] = (> +off 화소 수, > −off 화소 수, > 0 인 화소의 x0, y0, x1, y1 반열림). st 는 이 함수가 채움
+// iou [B] 예측 IoU 로짓: 4 개 묶음의 0 번(단일 마스크)과 로짓이 iou_logit 이하인 마스크는 건너뜀(st 는 0)
+void amg_stats(cudaStream_t s, const float* logits, const float* iou, float iou_logit, int B, int hi, int wi, int ho, int wo, float off, int* st);
 // 메모리 인코더 입력: mode 0 = sigmoid(x)*20-10, mode 1 = (x>0 ? 10 : -10), mode 2 = (x>0.5 ? 10 : -10)
 void mem_mask_prep(cudaStream_t s, float* x, int64_t n, int mode);
 // x[b][r][c] += v[c] (flag[b] 일 때만, flag 는 장치)

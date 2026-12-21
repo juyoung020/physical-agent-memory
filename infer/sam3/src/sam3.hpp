@@ -24,6 +24,15 @@ struct Instance {
   std::vector<uint8_t> full_mask;  // 프레임 크기 이진(0/1)
 };
 
+// 점 격자 자동 마스크(SAM 2 SAM2AutomaticMaskGenerator 기본값, 자르기 없음): SAM1 과제(점 · 상자 → 추적기 마스크 디코더)
+struct AmgOpts {
+  int points_per_side = 32;        // 사진 위 점 격자 한 변
+  float pred_iou_thresh = 0.8f;    // 예측 IoU(시그모이드 뒤) 문턱
+  float stability_thresh = 0.95f;  // 안정성 = (로짓 > +1 화소) / (로짓 > −1 화소)
+  float stability_offset = 1.f;
+  float box_nms_thresh = 0.7f;     // 상자 NMS(IoU 가 이보다 크면 뺌)
+};
+
 struct Timing {
   float vision_ms = 0, text_ms = 0, detect_ms = 0, track_ms = 0, seed_ms = 0, total_ms = 0;
   float memattn_ms = 0, memenc_ms = 0;  // 추적 단계 안: 메모리 주의 + 마스크 디코더, 메모리 인코더(GPU)
@@ -52,6 +61,14 @@ class Sam3 {
   // 장치 RGB(HWC u8) 직접
   void segment_rgb(const uint8_t* rgb_dev, int w, int h, const std::vector<const char*>& prompts, float thr, bool track,
                    std::vector<Instance>& out);
+  // 등뼈 특징(호스트 f32 [72·72][1024], 래스터 순서)에서 검출만: 사진 대신 다른 등뼈(C-RADIOv4 sam3 머리)의 출력을 넣는 자리.
+  // w · h = 마스크를 낼 사진 크기(특징은 사진을 정사각으로 늘린 판의 격자)
+  void segment_feat(const float* feat, int w, int h, const std::vector<const char*>& prompts, float thr, std::vector<Instance>& out);
+  // SAM 3 자기 등뼈 출력(호스트 f32 [72·72][1024]): segment_feat 에 넣으면 segment_rgb 와 같아야 함
+  void trunk(const uint8_t* rgb_dev, int w, int h, float* feat);
+  // 글 없이 모두 분할(공식 SAM1 과제 + 점 격자 자동 마스크): 등뼈 특징(호스트 f32 [72·72][1024]) → 추적기 목 →
+  // 점마다 마스크 디코더 다중 마스크 3 개 → 예측 IoU · 안정성 문턱 → 상자 NMS. score = 예측 IoU, prompt = 0
+  void everything(const float* feat, int w, int h, const AmgOpts& a, std::vector<Instance>& out);
   // 추적기만(일치 확인용): 288 이진 마스크로 씨앗 · 한 프레임 전파(288 로짓)
   void track_seed(const uint8_t* rgb_dev, int w, int h, const std::vector<std::vector<float>>& masks288, std::vector<int>& ids);
   void track_step(const uint8_t* rgb_dev, int w, int h, std::vector<std::vector<float>>& logits288, std::vector<float>& obj);
@@ -83,6 +100,7 @@ class Sam3 {
     int nvalid;
   };
   void ensure_text(const std::vector<const char*>& prompts);
+  void fill_prompts(const std::vector<const TextE*>& te);
   void detect(const std::vector<const char*>& prompts, float thr, int W, int H, std::vector<Instance>& out, std::vector<uint8_t>& mask288);
   void seed(const std::vector<int>& tidx, const float* m288_dev);  // 이 프레임의 조건 메모리
   void propagate(int W, int H, std::vector<Instance>* out, std::vector<std::vector<float>>* logits, std::vector<float>* objs);
@@ -109,16 +127,22 @@ class Sam3 {
   // 실행 버퍼
   uint8_t* rgb_ = nullptr;
   size_t rgb_cap_ = 0;
-  __half *tbuf_ = nullptr, *tbias_ = nullptr;
+  __half *tbuf_ = nullptr, *tbias_ = nullptr, *geo_ = nullptr;  // 프롬프트 [NP,kP,256] · 가림 · 기하 토큰 [256]
   float* tvalid_ = nullptr;
   float *lr_ = nullptr, *m1008_ = nullptr, *m1152_ = nullptr;
   uint8_t* mout_ = nullptr;
   float* bin_ = nullptr;
   int* idx_ = nullptr;
   __half *rows_ = nullptr, *mem_in_ = nullptr, *mpos_in_ = nullptr, *pix_ = nullptr, *dense_ = nullptr, *mem_out_ = nullptr;
-  int max_out_ = 64;
+  int max_out_ = 256;  // 한 장 최대 마스크 수(lr_ 크기)
   Timing tm_;
   int* noobj_d_ = nullptr;
+  __half *grid_tok_ = nullptr, *amg_emb_ = nullptr;  // 격자 점 디코더 토큰 [kAmgPts,8,256] · SAM1 과제 사진 임베딩 [5184,256]
+  int grid_side_ = 0;                                // grid_tok_ 를 만든 격자 한 변
+  static constexpr int kAmgSide = 64, kAmgPts = kAmgSide * kAmgSide;
+  __half* ptok_ = nullptr;                       // 남은 마스크를 다시 디코드할 점 토큰 [max_objs,8,256]
+  int* amg_st_ = nullptr;                        // 후보 판정 [max_objs·4, 6]
+  float* feat_ = nullptr;  // 등뼈 특징 [5184,1024] f32(segment_feat 입력 · trunk 출력)
   // 프레임 일 CUDA 그래프(열쇠 = 단계 + 모양). 같은 열쇠 세 번째부터는 띄우기만
   std::map<std::string, pam::Graph> graphs_;
   std::map<std::string, int> gcalls_;

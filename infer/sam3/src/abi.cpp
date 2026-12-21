@@ -21,7 +21,7 @@ static Sam3::Options opts_of(const sam3_opts* o) {
   Sam3::Options so;
   so.max_objs = 6;
   if (o) {
-    if (o->max_prompts > 0) so.max_prompts = o->max_prompts;
+    if (o->max_prompts >= 0) so.max_prompts = o->max_prompts;
     if (o->max_objs > 0) so.max_objs = o->max_objs;
     so.tracker = o->tracker != 0;
     if (o->max_tracks > 0) so.max_tracks = o->max_tracks;
@@ -129,3 +129,36 @@ int sam3_timing(sam3_ctx* c, float* ms) {
 size_t sam3_gpu_bytes(sam3_ctx* c) { return c ? c->m->gpu_bytes() : 0; }
 }
 extern "C" void sam3_memory_limit(size_t bytes) { pam::set_memory_limit(bytes); }
+extern "C" int sam3_segment_feat(sam3_ctx* c, const float* feat, int w, int h, int np, const char* const* p, float thr, sam3_instance** out,
+                                 int* n) {
+  return guard(c, [&] {
+    std::vector<const char*> pr(p, p + np);
+    std::vector<Instance> v;
+    c->m->segment_feat(feat, w, h, pr, thr, v);
+    *n = int(v.size());
+    *out = static_cast<sam3_instance*>(calloc(std::max<size_t>(v.size(), 1), sizeof(sam3_instance)));
+    export_instances(v, w, *out);
+    for (size_t i = 0; i < v.size(); ++i) memcpy((*out)[i].box, v[i].box, sizeof(float) * 4);
+    return 0;
+  });
+}
+extern "C" int sam3_trunk(sam3_ctx* c, const uint8_t* rgb, int w, int h, float* feat) {
+  return guard(c, [&] {
+    c->m->trunk(upload(c, rgb, w, h), w, h, feat);
+    return 0;
+  });
+}
+extern "C" int sam3_everything(sam3_ctx* c, const float* feat, int w, int h, int points_per_side, float pred_iou_thresh, float stability_thresh,
+                               float box_nms_thresh, sam3_instance** out, int* n) {
+  return guard(c, [&] {
+    AmgOpts a;
+    a.points_per_side = points_per_side, a.pred_iou_thresh = pred_iou_thresh, a.stability_thresh = stability_thresh, a.box_nms_thresh = box_nms_thresh;
+    std::vector<Instance> v;
+    c->m->everything(feat, w, h, a, v);
+    *n = int(v.size());
+    *out = static_cast<sam3_instance*>(calloc(std::max<size_t>(v.size(), 1), sizeof(sam3_instance)));
+    export_instances(v, w, *out);
+    for (size_t i = 0; i < v.size(); ++i) memcpy((*out)[i].box, v[i].box, sizeof(float) * 4);
+    return 0;
+  });
+}

@@ -7,8 +7,12 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Added
 - `pam-arm pick-real --place <x mm> <y mm>` carries the picked object to another spot and sets it down there.
+- Object identity from C-RADIOv4-SO400M patch features (own CUDA port with the SigLIP2-g, DINOv3-7B and SAM3 adaptor heads from one forward pass): mask tracks carried from keyframe to keyframe, a per-object appearance gallery, and the same colour per object id in the overlay frames and the viewer ([docs/identity.md](docs/identity.md)).
+- `gpu::vit::Vit::open_at`: RADIO at another input size with the official SAM3 resize (1152 × 1152 gives the raw `sam3` trunk features SAM3 takes).
+- `PAM_OVERLAY_DIR`: per keyframe a side-by-side picture (masks by frame index | by memory object id) and an `ids.jsonl` line.
 - Every segmentation mask carries its number within the frame (`Det::id`, kept with the keyframe), the handle for linking masks between keyframes.
-- `pam-infer` holds the SAM 3 text-prompt segmenter port again (`infer::sam3`, builds on Windows), not used by the map yet.
+- `pam-infer` runs SAM 3 detection and masks from a given backbone feature map (`infer::sam3`, `segment_feat`): the slot for C-RADIOv4's `sam3` adaptor, matching the official sam3-radio reference ([docs/sam3.md](docs/sam3.md)).
+- `pam-infer` SAM 3 makes masks without a prompt (`everything`: point grid on the tracker's mask decoder, SAM 2 automatic mask generator defaults).
 - Arm streams carry the gripper's own pixels (self mask block after the depth, flag `SELF_MASK`).
 - `pam-arm pick-check --offset <mm>` moves the object up to that far from the belief; `pam-arm locate --wide` runs the wide search.
 - `pam-arm sysid`: a safe excitation program for the real arm (checked in the physics), a fitter that replays real servo traces in the physics and fits each joint's servo gain, damping, friction, rotor inertia, latency, deadband, creep and load-dependent friction, and a sim-vs-real joint error check ([docs/sysid.md](docs/sysid.md)).
@@ -158,6 +162,18 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- The RADIO → SAM 3 point grid keeps masks with stability ≥ 0.9 (was 0.95): the real-desk maps find 23 real objects instead of 10 (FastSAM 16), with more objects left in two pieces.
+- **호환 변경:** `ondevice` on the PC segments with C-RADIOv4 → SAM 3 by default: RADIO's `sam3` adaptor in place of SAM 3's vision trunk, SAM 3's point task on a 32 × 32 point grid, no text prompt ([docs/sam3.md](docs/sam3.md)); `--seg models/fastsam/FastSAM-x.safetensors` selects FastSAM-x.
+- `pam-arm scan` builds the ground-truth-depth map and the model-depth map one after the other, so two maps never hold the GPU at once.
+- SAM 3's point grid runs about 3–5× faster with the same masks (first-layer image projections once per image, grid tokens built once, kept masks decoded again instead of storing every candidate).
+- The desk seen between the gripper jaws is no longer mapped as an object.
+- A small object standing next to a larger one keeps its own id instead of joining the larger one through faint cells a shared mask once left there.
+- A part of an object that the segmenter gives together with the whole object (overlapping masks in one frame), or as a separate mask that shares half its space with the object, merges into it.
+- An object moved by a hand keeps its id when only a part of it is visible at the new place (beside the jaws): the move link accepts a part of a carried object with a stricter appearance bar, and part names that are not sure no longer block it.
+- Identity propagation runs on a 36 × 36 grid pooled from the shared RADIO pass.
+- With RADIO → SAM 3 masks, object identity uses the same RADIO pass (DINOv3-7B head on the 72 × 72 grid of the 1152² run): one RADIO a frame instead of two.
+- Identity features come from the RADIO DINOv3-7B adaptor head by default; a part the segmenter gives together with its whole object (handle, inside, lid) joins it when it looks the same.
+- **호환 변경:** Objects merge only on shared or touching 3D surface plus matching appearance, and a moved object is re-linked by its appearance gallery (with a SigLIP2 check) instead of the photo vector alone.
 - `pick-real` takes a gripper stopped more than 15 ticks (was 30) past the empty stop as held, so a squeezed sponge is not taken for an empty close.
 - **호환 변경:** `ondevice` on the PC segments with FastSAM-x (YOLOv8x-seg, weights `models/fastsam/FastSAM-x.safetensors`) on PAM's own CUDA kernels instead of ObjectSAM, with TrackGraph's settings (long side 736, score 0.55, NMS IoU 0.85, masks at photo resolution); `--conf` defaults to 0.55 with FastSAM and `--seg ObjectSAM-416_640.onnx` still selects ObjectSAM.
 - The perturbation gate starts each perturbed world just before the descent, so `plan pick` spends less time on it.
@@ -283,6 +299,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **호환 변경:** embeddings are PE-Core (1024-d) instead of SigLIP2 (768-d); stored memories need a rebuild.
 
 ### Removed
+- **호환 변경:** The layered merge rules (names, colour histogram, photo-vector box/twin/slid/inside, vote, shared piece, cap, crumb, handle, completed-shape merge) are gone; merging uses shared 3D surface and appearance only.
 - The viewer's smooth object surfaces ("Object surfaces", "Points under surfaces"): objects are always drawn as their measured points.
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 - The COCO `person` depth mask, which never fired with the ObjectSAM segmenter.

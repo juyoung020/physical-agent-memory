@@ -1,12 +1,12 @@
 # Object identity and names
 
-How the memory keeps one entry per real object and picks its name. Code: `pipeline/src/maps.rs` (merge, prune), `pipeline/src/embed.rs` (names), `pipeline/src/seg.rs` (`drop_self`), `pipeline/src/main.rs` (`SHOW_OBS`).
+How the memory keeps one entry per real object and picks its name. Code: `pipeline/src/maps.rs` (merge, prune), `pipeline/src/ident.rs` (appearance, tracks), `pipeline/src/embed.rs` (names), `pipeline/src/seg.rs` (`drop_self`), `pipeline/src/main.rs` (`SHOW_OBS`).
 
 ## The robot's own pixels
 
 The two gripper jaws fill about a third of every wrist D435 photo, and the segmenter segments them like any object (ObjectSAM often with its highest scores, 0.7–0.9; FastSAM in several pieces per jaw). Such a mask covers a jaw and runs on into whatever lies beside it in the photo. `pam-arm` clears the jaw depth, so only the spill kept depth: the multi-tap, cables, box and calculator beside the jaw became one object that followed the arm (the live "radiator", 29 × 34 × 10 cm), and crops of the jaw itself were named "stapler".
 
-`pam-arm` sends the rendered gripper pixels with each frame (the self mask, [docs/sim.md](sim.md)). Before a frame's masks reach the memory, `ondevice` splits the self mask into its connected parts (the two jaws) and drops a mask when its overlap with one part is at least half of the smaller of the two (`SELF_OVL` 0.5): a mask that covers a jaw and spills sideways, and a mask on a piece of a jaw, are the robot; an object mask that runs a few pixels onto a jaw edge stays. Jaw pixels inside an object's photo are painted grey (114) before the photo vector is computed. The `스트림 끝` log line counts the dropped masks.
+`pam-arm` sends the rendered gripper pixels with each frame (the self mask, [docs/sim.md](sim.md)). Before a frame's masks reach the memory, `ondevice` splits the self mask into its connected parts (the two jaws) and drops a mask when its overlap with one part is at least half of the smaller of the two (`SELF_OVL` 0.5): a mask that covers a jaw and spills sideways, and a mask on a piece of a jaw, are the robot; an object mask that runs a few pixels onto a jaw edge stays. A mask that reaches the bottom edge of the photo with at least 80 % of its pixels between the two jaws (`BETWEEN_JAWS`; per row, between the right end of one jaw and the left end of the other) is the desk seen between the jaws and is dropped too: the point-grid segmenter outlines that wedge, and model depth lifts it a few centimetres off the desk. Jaw pixels inside an object's photo are painted grey (114) before the photo vector is computed. The `스트림 끝` log line counts the dropped masks.
 
 Replays of the real desk recordings (`pam-arm --replay data/calib/rec_<t> --depth cam | ondevice … --embed none --complete none`, the same cached ObjectSAM masks both times), objects as extent in cm (observations):
 
@@ -23,7 +23,36 @@ On rec_1797748402 the 158 masks fall in two groups by the larger of (share of th
 
 ## Segmenter
 
-The PC segments every frame with FastSAM-x on PAM's own CUDA kernels ([docs/gpu.md](gpu.md#segmentation-gpucudasegcu)), with TrackGraph's settings: long side 736, score > 0.55, box NMS IoU 0.85, masks at photo resolution. Each mask keeps its number within the frame (`Det::id`, score order), stored with the keyframe, so a later step can link masks between keyframes.
+The PC segments every frame with C-RADIOv4 → SAM 3 ([docs/sam3.md](sam3.md)): RADIO's `sam3` adaptor output for the photo stretched to 1152 × 1152 takes the place of SAM 3's vision trunk, and SAM 3's point task on a 32 × 32 point grid gives class-agnostic masks (SAM 2 automatic mask generator defaults with stability ≥ 0.9). `--seg models/fastsam/FastSAM-x.safetensors` selects FastSAM-x (below). Each mask keeps its number within the frame (`Det::id`, score order), stored with the keyframe, so a later step can link masks between keyframes.
+
+### C-RADIOv4 → SAM 3 against FastSAM-x on the real recordings
+
+Replays of the four desk recordings as below (identity on, `--embed none --complete none`), map objects as extent in cm (observations). The default point grid uses stability ≥ 0.9 ([docs/sam3.md](sam3.md#prompt-choice-on-the-wrist-camera)):
+
+| recording | frames | jaw masks dropped (FastSAM / RADIO) | FastSAM-x | C-RADIOv4 → SAM 3 |
+|---|---|---|---|---|
+| rec_1797676668 | 25 | 138 / 147 | 7 × 6 × 5 (24), 7 × 7 × 5 (17), 11 × 13 × 4 (11), 9 × 6 × 4 (9), 9 × 8 × 3 (9), 13 × 6 × 5 (6) | 4 × 10 × 4 (14), 11 × 7 × 3 (14), 5 × 8 × 6 (13), 9 × 19 × 4 (13), 7 × 6 × 4 (13), 8 × 5 × 4 (10), 9 × 5 × 3 (10), 3 × 8 × 3 (8), 8 × 9 × 2 (5), 5 × 8 × 1 (5) |
+| rec_1797681090 | 29 | 166 / 192 | 6 × 11 × 10 (23), 6 × 4 × 4 (19), 4 × 6 × 4 (17), 9 × 10 × 4 (12), 13 × 7 × 8 (12), 6 × 7 × 3 (10), 13 × 12 × 9 (8), 10 × 6 × 5 (8), 4 × 12 × 14 (5), 8 × 12 × 11 (5) | 5 × 9 × 8 (37), 4 × 5 × 5 (12), 9 × 10 × 6 (11), 6 × 4 × 3 (10), 9 × 10 × 4 (10), 12 × 13 × 5 (9), 7 × 11 × 5 (8), 7 × 9 × 4 (8), 4 × 11 × 9 (7), 6 × 6 × 5 (7), 3 × 16 × 12 (7), 4 × 17 × 13 (6), 14 × 11 × 10 (5), 7 × 8 × 4 (5), 5 × 12 × 2 (5), 9 × 9 × 3 (5) |
+| rec_1797694824 | 30 | 172 / 224 | 16 × 18 × 12 (38), 3 × 6 × 5 (12), 5 × 6 × 2 (10), 5 × 6 × 3 (8), 8 × 5 × 3 (8), 3 × 2 × 4 (6), 5 × 5 × 2 (5), 4 × 5 × 3 (5) | 8 × 18 × 2 (30), 13 × 14 × 2 (25), 7 × 13 × 2 (19), 10 × 7 × 2 (15), 18 × 7 × 3 (14), 4 × 6 × 5 (12), 7 × 6 × 2 (9), 4 × 16 × 5 (7), 3 × 4 × 1 (6) |
+| rec_1797748402 | 50 | 166 / 312 | 26 × 10 × 2 (56), 8 × 7 × 3 (19), 5 × 5 × 1 (17), 3 × 3 × 3 (13), 18 × 18 × 11 (11), 5 × 12 × 2 (9), 16 × 5 × 6 (9) | 7 × 12 × 3 (54), 19 × 10 × 2 (30), 9 × 11 × 3 (29), 13 × 7 × 5 (20), 7 × 9 × 2 (19), 6 × 5 × 1 (15), 3 × 3 × 3 (14), 6 × 5 × 3 (14), 7 × 13 × 2 (9), 3 × 12 × 9 (7), 8 × 11 × 2 (6), 4 × 5 × 3 (6) |
+
+Each map object judged from its stored best view (crop and mask):
+
+| | FastSAM-x | RADIO → SAM 3, stability 0.95 | RADIO → SAM 3, stability 0.9 (default) |
+|---|---|---|---|
+| objects in the maps | 31 | 15 | 47 |
+| real desk objects found (cap, battery pack, multi-tap, junction box, boxes, calculator, pipe, packages, bag, tape, plug) | 16 | 10 | 23 |
+| merged blobs (two or more objects in one) | 1 | 0 | 1 |
+| extra pieces of an object already found | 0 | 1 | 8 |
+| background objects (paper, cables, desk area, far wall) | 14 | 4 | 15 |
+
+With stability 0.9 RADIO → SAM 3 finds the calculator, the cardboard boxes, the plastic bag and packages that the stricter grid missed, and more real objects than FastSAM, with as many background pieces as FastSAM. Its extra cost is objects that stay in two pieces (cap, multi-tap, pipe, LED device), which the merge rules would have to join. The maps were not measured against true positions (the recordings have no ground truth in 3D).
+
+`docs/results/radio_sam3_map.gif`: rec_1797748402 replayed with C-RADIOv4 → SAM 3 (stability 0.95) in the viewer.
+
+### FastSAM-x
+
+FastSAM-x runs on PAM's own CUDA kernels ([docs/gpu.md](gpu.md#segmentation-gpucudasegcu)) with TrackGraph's settings: long side 736, score > 0.55, box NMS IoU 0.85, masks at photo resolution.
 
 Against Ultralytics 8.3.0 (`FastSAM-x.pt`, CPU, `retina_masks=True`) on 10 real wrist frames from the four recordings below: the same 132 masks, 0 of 1.47 million mask pixels differ, scores equal. Boxes are equal except where Ultralytics' FastSAM step snaps a box edge within 20 px to the photo border (boxes only; PAM uses the mask). The first kernel resizes the photo bit-exactly like OpenCV's `INTER_LINEAR`; a plain float bilinear changed 10 % of the input pixels by one level and moved scores by up to 0.03.
 
@@ -47,18 +76,15 @@ FastSAM finds 31 objects where ObjectSAM found 7. No FastSAM object is taller th
 
 ## Fragments
 
-Model depth (DA3) smears object edges and the segmenter sometimes splits one object into two masks for a few frames. The memory handles the pieces in these steps.
+Model depth (DA3) smears object edges and the segmenter sometimes splits one object into two masks for a few frames. Which mask goes into which object, and which two objects are one, is decided by shared 3D surface and appearance (C-RADIOv4 galleries): [docs/identity.md](identity.md). Besides that:
 
-1. **One frame, one object per mask** (`find`). Two masks from the same frame are two objects: an object that already took a detection in this frame takes no second one unless more than 60 % of its coarse cells overlap (`SHAPE_FIND_OVL`). Detections that spill onto a neighbour form their own piece, which the rules below either join or forget.
-2. **Merge by completed volume** (`merge(shape)`). A piece whose points fall inside another object's completed shape joins it when the two were never in the same frame together, or were in the same frame in fewer than 10 % of the piece's observations (`TOGETHER_RARE`: the segmenter split one object for a few frames).
-3. **Merge by look** (`merge(same look)`). Two touching pieces (boxes within 5 mm, `LOOK_GAP`) whose photo vectors (cosine ≥ 0.9, `BOX_COS`) and colour histograms (cosine ≥ 0.9) match, that were detected separately in fewer than half of the smaller piece's frames and fit one desk object together, are one object that model depth placed a few centimetres apart from different views.
-4. **Keep neighbours apart.** Two objects that were in the same frame in at least 4 frames, and not rarely, and whose boxes are more than 15 mm apart (`SHAPE_APART_GAP`) are separate objects standing side by side; one's completed volume does not swallow the other. A printed box split into faces has touching boxes and still merges.
-5. **Forget what the camera sees through** (`ghost`). Each object counts, over its whole life, the in-view frames in which most of its cells were seen empty (`vis_free`, the camera's depth reached past them) and those in which the depth landed on them (`vis_hit`). An object with at least 4 empty frames (`GHOST_FREE`) and no more hit frames than empty ones is model-depth bleed or a mask sliver and is deleted. A gone object that was detected in fewer than 8 frames (`GONE_BRIEF`), or seen empty at least as often as hit, is deleted too instead of staying as a gone object; a gone object seen longer stays gone so a later move can be linked to it. On the desk scan with model depth the first tape object was seen through in half its in-view frames (model depth presses the 26 mm tape into the desk) and was taking in the masks of the bowl beside it; forgetting it lets the later tape masks form the tape.
-6. **Prune weak pieces.** An object seen fewer than `WEAK_OBS` times is deleted once it has been out of view for 8 segmentations when it is tiny (under 40 cells of 2 mm, `TINY_CELLS`), or when its detection score is low and its name is not sure (name share under 0.5, `NAME_SURE`) or it was seen at most 3 times. The age test also counts a stream whose clock went back (the pick stream after the scan in `pam-arm view`).
+1. **One frame, one object per mask** (`find`). Two masks from the same frame are two objects: an object that already took a detection in this frame takes no second one unless more than 60 % of its coarse cells overlap (`SHAPE_FIND_OVL`).
+2. **Forget what the camera sees through** (`ghost`). Each object counts, over its whole life, the in-view frames in which most of its cells were seen empty (`vis_free`, the camera's depth reached past them) and those in which the depth landed on them (`vis_hit`). An object with at least 4 empty frames (`GHOST_FREE`) and no more hit frames than empty ones is model-depth bleed or a mask sliver and is deleted. A gone object that was detected in fewer than 8 frames (`GONE_BRIEF`), or seen empty at least as often as hit, is deleted too instead of staying as a gone object; a gone object seen longer stays gone so a later move can be linked to it.
+3. **Prune weak pieces.** An object seen fewer than `WEAK_OBS` times is deleted once it has been out of view for 8 segmentations when it is tiny (under 40 cells of 2 mm, `TINY_CELLS`), or when its detection score is low and its name is not sure (name share under 0.5, `NAME_SURE`) or it was seen at most 3 times. The age test also counts a stream whose clock went back (the pick stream after the scan in `pam-arm view`).
 
 `view.json` lists an object from its 5th observation on (`SHOW_OBS`); younger objects stay in the memory and keep merging.
 
-`PAM_PAIRDBG=1` logs, at the end of a run, every object's observation, frame and in-view empty / hit counts (`objdbg`) and every pair of objects within 10 cm with the values the merge uses (gap, shape cover both ways, frames together, photo and colour cosine, merged box). Each deleted ghost is logged as `ghost:`.
+`PAM_PAIRDBG=1` logs, at the end of a run, every object's observation, frame, in-view empty / hit counts and gallery size (`objdbg`) and every pair of objects within 10 cm with the values the merge uses (gap, shared and touching surface, coarse-cell IoU, frames together, gallery cosine). Each deleted ghost is logged as `ghost:`, and each moved-object candidate that is not linked as `movedbg` with the reason (name, size, no record, appearance, SigLIP2). `PAM_WATCH=x,y` (mm, a point on the desk) logs, per frame, which masks cover that point and where each one leaves the object layer (no depth, desk height, too few points, fragment) or which object it joins, with its track and track hint.
 
 ## Names
 
@@ -88,17 +114,3 @@ Names right / judged, extra objects. `pv` is the `pam-arm view pick --pick 0` st
 
 Total names 40/63 → 54/63, extra objects 10 → 4. Found objects, position error and hidden-part chamfer distance are unchanged. Live `pam-arm view arm/scenes/pick.txt --pick 0`: 7 → 5 objects, names 2/5 → 5/5, the same in three playbacks at live rate.
 
-## Numbers with the fragment rules (2026-12-17, DA3 recordings, replays)
-
-Found / extra / names right with model depth, before → after steps 1, 3 and 5:
-
-| scene | found | extra | names |
-|---|---|---|---|
-| pick | 5/5 → 5/5 | 0 → 0 | 5/5 → 5/5 |
-| desk | 9/10 → 10/10 | 0 → 0 | 7/9 → 8/10 |
-| mix1 | 8/8 → 8/8 | 0 → 0 | 7/8 → 7/8 |
-| mix2 | 7/7 → 7/7 | 3 → 2 | 5/7 → 5/7 |
-
-True depth is unchanged (pick, desk, mix1 all found, no extra; mix2 6/7 with one extra).
-
-Open: on mix2 with model depth the flower pot stays in two pieces, its front wall (94 observations) and its inside (14): the segmenter gives them separate masks in most frames and their colours differ, so no rule joins them. A sliver at the toaster's edge is forgotten as a ghost and found again near the end of the stream (7 observations).

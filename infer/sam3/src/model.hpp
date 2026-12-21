@@ -16,6 +16,8 @@
 namespace sam3 {
 
 constexpr int kImg = 1008, kTok = 5184, kQ = 200, kT = 32;
+// 검출기 프롬프트 길이: 글 토큰 32 + 기하 토큰 1(상자 · 점 없이 cls 만 기하 인코더를 거친 것, 공식 Sam3Image._encode_prompt 와 같음)
+constexpr int kP = kT + 1;
 
 struct NetOpts {
   int img = 1008;        // 입력 크기(1008 = 공식; 672 · 336 = 빠른 검출 전용 선택, 추적기 없음)
@@ -55,9 +57,15 @@ class Net {
   void vision(const uint8_t* rgb, int w, int h, float* pix_dbg = nullptr, float* vit_dbg = nullptr, bool det = true, bool trk = true);
   // 같은 입력 크기의 표를 미리(그래프로 잡기 전에)
   void prepare_resize(int w, int h);
+  // 등뼈 특징 → 목: feat = 72 × 72 격자(래스터 순서) × 1024 채널. f16 이면 그대로, f32 이면 f16 으로 바꿔서.
+  // SAM 3 자기 등뼈 출력(vision 이 부름)이든 C-RADIOv4 의 sam3 적응 머리 출력이든 같은 자리
+  void neck_from(const __half* feat, bool det, bool trk);
+  void neck_from_f32(const float* feat, bool det, bool trk);
   // 글: n 개 × 32 토큰 id → text [n,32,256] f16 (장치)
   void text(int n, const int* ids, __half* out);
-  // 검출(인코더 · 디코더 · 점수): n ≤ max_prompts, text [n,32,256], tbias [n,32] (가산: 0 / -inf), tvalid [n,32]
+  // 기하 토큰(프롬프트 33 번째): cls → final_proj → LN → 기하 인코더 3 층(사진 det2 와 교차 주의) → LN. out [256] f16(장치)
+  void geo_token(__half* out);
+  // 검출(인코더 · 디코더 · 점수): n ≤ max_prompts, text [n,kP,256] = 글 32 + 기하 1, tbias [n,kP] (가산: 0 / -inf), tvalid [n,kP]
   DetOut detect(int n, const __half* text, const __half* tbias, const float* tvalid);
   DetOut det_buffers() const { return {dlogits_, dpres_, dbox_, dmembed_, dinst_}; }
   DecOut dec_buffers() const { return {dec_masks_, dec_iou_, dec_obj_, dec_ptr_}; }
@@ -70,7 +78,13 @@ class Net {
   // 메모리 주의: mem/mpos [B,Nk,64] = 프레임 F 개(F·5184 행, 공간 RoPE) 다음 물체 포인터 토큰 → out [B,5184,256]
   void mem_attention(int B, int Nk, int F, const __half* mem, const __half* mpos, __half* out);
   // SAM 마스크 디코더: emb [B,5184,256] (null = trk2 를 B 번), dense [B,5184,256] (null = no_mask)
-  DecOut sam_decode(int B, const __half* emb, const __half* dense);
+  // tokens [B,8,256] (null = 점 없음 토큰 tok_ 를 B 번): 점 프롬프트는 point_tokens 로 만든다
+  // emb_one: emb 가 사진 하나(B 개 모두 같음, dense 없음) → 첫 층의 사진 쪽 투영을 한 번만
+  DecOut sam_decode(int B, const __half* emb, const __half* dense, const __half* tokens = nullptr, bool emb_one = false);
+  // 점 프롬프트(양성 점 하나씩, 1008 판 화소 좌표 xy[B][2]) → 디코더 토큰 [B,8,256] f16 (장치 out)
+  void point_tokens(int B, const float* xy, __half* out);
+  // 점 · 상자 과제(SAM1 과제)의 사진 임베딩: trk2 + no_memory_embedding → out [5184,256]
+  void sam1_embed(__half* out);
   // 마스크 입력 → dense 임베딩: m1008 [B,1008,1008] f32 (0..1)
   void mask_prompt(int B, const float* m1008, __half* dense);
   // 메모리 인코더: m1152 [B,1152,1152] f32(이미 ×20−10), noobj[b](장치 int, 1 = 안 보임) → mem [B,5184,64]
@@ -106,7 +120,9 @@ class Net {
   void neck(const std::string& p, const __half* x, __half* l0, __half* l1, __half* l2);
   void mlp3(const std::string& p, const __half* x, int64_t lda, int64_t za, int M, int batch, int out_dim, void* y, bool y_f32,
             int64_t ldy, int64_t zy, bool relu_last = false);
-  void tattn(const std::string& p, const __half* q, int Nq, const __half* k, const __half* v, int Nk, int B, float* res, bool add_res);
+  // shared_q / shared_kv: 질의 / 키 · 값 입력이 B 개 모두 같으면 한 번만 투영하고 배치 간격 0 으로 읽음(결과 같음)
+  void tattn(const std::string& p, const __half* q, int Nq, const __half* k, const __half* v, int Nk, int B, float* res, bool add_res,
+             bool shared_q = false, bool shared_kv = false);
 
   NetOpts o_;
   int IMG_ = 1008, G_ = 72, N_ = 5184, S1_ = 144, S0_ = 288;  // 입력 · 격자 · 토큰 · 목 크기
@@ -116,8 +132,11 @@ class Net {
   std::map<std::string, const void*> cache_;
   // 상수
   const __half *pos_ = nullptr, *pos01_ = nullptr, *img_pe_ = nullptr, *tok_ = nullptr, *no_mask_ = nullptr, *occ_ = nullptr;
+  const __half* no_mem_ = nullptr;                          // 메모리 없는 사진에 더하는 임베딩 [256]
+  std::vector<float> tok_host_, pt_g_, pt_pos_, pt_pad_;  // 디코더 토큰(호스트 [8,256]) · 점 위치 표 [2,128] · 양성 점 · 빈 점 임베딩
   const float *vcos_w_ = nullptr, *vsin_w_ = nullptr, *vcos_g_ = nullptr, *vsin_g_ = nullptr, *qcos_d_ = nullptr, *qsin_d_ = nullptr;
   const float *dec_init_ = nullptr, *box_init_ = nullptr;
+  const float* geo0_ = nullptr;  // 기하 토큰 첫 값(사진과 무관): LN(final_proj(cls))
   std::vector<float> tok_emb_pos_;
   std::map<std::pair<int, int>, std::pair<ResizeTab, ResizeTab>> rtab_;  // 입력 크기 → 크기 바꿈 표  // 글 위치 임베딩 [32,1024]
   // 버퍼(검출)

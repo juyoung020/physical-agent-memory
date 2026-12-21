@@ -10,7 +10,7 @@ extern "C" {
 typedef struct sam3_ctx sam3_ctx;
 
 typedef struct {
-  int max_prompts; /* 검출기 한 번에 도는 프롬프트 수(기본 4). 프롬프트가 더 많으면 나눠 돎 */
+  int max_prompts; /* 검출기 한 번에 도는 프롬프트 수(Rust 기본 4, 프롬프트가 더 많으면 나눠 돎). 0 = 글 프롬프트 없음(등뼈 특징 → 점 격자만) */
   int max_objs;    /* 추적기 한 번에 도는 물체 수(기본 6) */
   int tracker;     /* 1 = 검출 결과로 추적기 씨앗(기본), 0 = 검출만 */
   int max_tracks;  /* 동시에 추적하는 물체 수 상한(기본 16) */
@@ -50,6 +50,15 @@ int sam3_timing(sam3_ctx*, float* ms6);
 size_t sam3_gpu_bytes(sam3_ctx*);
 /* 프로세스 GPU 메모리 풀 상한(바이트, 기본 4 GB). sam3_open 앞에 부른다 */
 void sam3_memory_limit(size_t bytes);
+/* 등뼈 특징(호스트 f32 [72*72][1024], 래스터)에서 검출만: C-RADIOv4 sam3 머리 출력 등. w*h = 마스크를 낼 사진 크기 */
+int sam3_segment_feat(sam3_ctx*, const float* feat, int w, int h, int n_prompts, const char* const* prompts, float thr, sam3_instance** out,
+                      int* n_out);
+/* SAM 3 자기 등뼈 출력(호스트 f32 [72*72][1024]): rgb = 호스트 RGB u8 HWC */
+int sam3_trunk(sam3_ctx*, const uint8_t* rgb, int w, int h, float* feat);
+/* 글 없이 모두 분할(공식 SAM1 과제 + SAM2AutomaticMaskGenerator 점 격자, 자르기 없음): 등뼈 특징(호스트 f32 [72*72][1024]) →
+   점마다 다중 마스크 3 개 → 예측 IoU > pred_iou_thresh · 안정성 >= stability_thresh → 상자 NMS(box_nms_thresh). score = 예측 IoU */
+int sam3_everything(sam3_ctx*, const float* feat, int w, int h, int points_per_side, float pred_iou_thresh, float stability_thresh,
+                    float box_nms_thresh, sam3_instance** out, int* n_out);
 
 #ifdef __cplusplus
 }
