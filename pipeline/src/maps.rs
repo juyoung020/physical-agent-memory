@@ -415,6 +415,8 @@ pub const MOVE_COS: f32 = 0.7;
 pub const MOVE_SIG_COS: f32 = 0.6;
 /// 옮김 잇기에서 일부만 보인 조각이 받는 생김새 문턱
 pub const MOVE_PIECE_COS: f32 = 0.8;
+/// 옮긴 물체의 새 자리 조각들을 합친 상자가 옛 물체 크기의 몇 배까지(축마다)
+const PIECE_GROW: f64 = 1.3;
 /// 새 물체의 SigLIP2 벡터를 기다리는 시간(초): 이보다 젊고 벡터가 없으면 잇기를 미룸
 const MOVE_SIG_WAIT: f64 = 3.0;
 
@@ -1928,6 +1930,35 @@ impl Memory {
             used_b.insert(j);
             take.push((s, i, j));
         }
+        // 옮긴 물체의 다른 조각: 가만히 선 카메라 앞에 집게 · 손이 놓인 물체 일부를 가리면 새 자리 물체가 둘로 갈려 보인다(moved_carry: 머그 양쪽 조각).
+        // 이은 새 물체 말고도, 옛 물체 뒤에 처음 보였고(이은 짝과 같은 규칙) 옛 물체 기록과 생김새가 MOVE_PIECE_COS 이상이며 이은 물체와 합친
+        // 상자가 옛 물체 크기(축마다 PIECE_GROW 배) 안인 조각은 같은 물체로 합친다
+        let mut pieces: Vec<(u32, u32)> = vec![];
+        for &(_, i, j) in &take {
+            let (a, b) = (&self.objs[i], &self.objs[j]);
+            let size = |o: &Obj| {
+                let mut xy = [o.extent[0], o.extent[1]];
+                xy.sort_by(|x, y| y.total_cmp(x));
+                [xy[0], xy[1], o.extent[2]]
+            };
+            let sa = size(a);
+            for (k, c) in self.objs.iter().enumerate() {
+                if k == i || k == j || used_b.contains(&k) || c.off_desk() || c.carry.is_some() || c.moved_from.is_some() || c.n_obs < ABSENT_MIN_OBS {
+                    continue;
+                }
+                let after = if a.state == "carried" { c.segs.first() > a.segs.first() } else { c.segs.first().is_some_and(|&x| x > a.last_seg) };
+                if !after || best_rec(a, c).is_none_or(|(sc, _)| sc < MOVE_PIECE_COS) {
+                    continue;
+                }
+                let lo: V3 = std::array::from_fn(|q| (b.pos[q] - b.extent[q] / 2.0).min(c.pos[q] - c.extent[q] / 2.0));
+                let hi: V3 = std::array::from_fn(|q| (b.pos[q] + b.extent[q] / 2.0).max(c.pos[q] + c.extent[q] / 2.0));
+                let mut u = [hi[0] - lo[0], hi[1] - lo[1]];
+                u.sort_by(|x, y| y.total_cmp(x));
+                if u[0] <= PIECE_GROW * sa[0] && u[1] <= PIECE_GROW * sa[1] && hi[2] - lo[2] <= PIECE_GROW * sa[2] {
+                    pieces.push((a.id, c.id));
+                }
+            }
+        }
         // 옛 물체를 지우고 새 물체가 그 id 를 받는다: 뒤 자리부터 지워 앞 자리 번호가 밀리지 않게
         let mut drop: Vec<usize> = vec![];
         for &(s, i, j) in &take {
@@ -1968,6 +1999,11 @@ impl Memory {
         }
         self.emb_gen = 0; // 바뀐 id 의 사진 벡터를 처음부터 다시 가져옴
         self.reindex();
+        for (aid, cid) in pieces {
+            if self.join(aid, cid) {
+                common::info!("moved: #{aid} 에 새 자리 조각 #{cid} 합침");
+            }
+        }
         take.len()
     }
 }

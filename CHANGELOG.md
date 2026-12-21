@@ -321,6 +321,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- An object moved and set down half behind the gripper or a hand is one object at its new place: the piece on the other side joins the relinked object.
 - The `pick-real --place` carry is collision-checked like every planned path (arm and held object against the desk and the other objects), rises over what it would touch, and the pick is refused when no carry is clear.
 - `pick-real` keeps the jaws open on the way home once they opened: closing them at the pre-grasp pose with the arm still looked like a grasp, and the map carried off the object just set down.
 - The name size prior (`vocab/sizes.txt`) also applies with the SigLIP2-giant name table: a 3 cm bottle cap was named `plate` and a keypad `monitor`.
