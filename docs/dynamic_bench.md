@@ -135,7 +135,7 @@ The run (`arm/src/movebench.rs`): a new map (`pam-arm live`, own folder and port
 · the map is started again on the same memory · sweep 2 · score. With `--map on` the map keeps running while the arm carries.
 
 `plan.txt` (mm, degrees): `object <id> <class> <sx> <sy> <sz> <x> <y> <yaw> [box|cup|cyl]` and `move <id> <x> <y>`; places,
-old and new, at least 100 mm apart. An object counts as the one at a place within 50 mm. A pick that fails stops the run without a score.
+old and new, at least 100 mm apart. An object counts as the one at a place within 50 mm. A pick that fails, or whose gripper never held the object (a plan refused at the grasp, an empty close), stops the run without a score and names that pick's `log.json`.
 
 | score (`score.json`) | meaning |
 |---|---|

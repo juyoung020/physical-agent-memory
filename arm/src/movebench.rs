@@ -182,11 +182,25 @@ impl Rig {
         if !r.status.success() {
             return Err(format!("{} was not moved: {}", o.id, out.lines().last().unwrap_or("pick-real failed (see above)")));
         }
+        let last = out.lines().last().and_then(|l| serde_json::from_str::<Value>(l).ok());
+        if go {
+            moved_ok(o, last.as_ref())?;
+        }
         // 놓고 벌린 순간의 사진 시각. 못 찾으면 명령이 끝난 때
-        let dir = out.lines().last().and_then(|l| serde_json::from_str::<Value>(l).ok()).and_then(|v| v["dir"].as_str().map(PathBuf::from));
+        let dir = last.and_then(|v| v["dir"].as_str().map(PathBuf::from));
         let put = dir.and_then(|d| d.join("placed.png").metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs_f64());
         Ok((t0, put.unwrap_or_else(source::now)))
     }
+}
+
+/// pick-real 결과 줄({"result": {"Ok": {"held": .., "placed_mm": ..}}, "dir": ..}): 쥐고 놓은 것만 옮김. 집게가 안 쥐었거나 놓지 못했으면 그 까닭과 함께 오류
+fn moved_ok(o: &Obj, last: Option<&Value>) -> Result<(), String> {
+    let r = last.map(|v| &v["result"]["Ok"]).filter(|r| r.is_object()).ok_or_else(|| format!("{} ({}) was not moved: pick-real gave no result", o.id, o.class))?;
+    if r["held"] == true && r["placed_mm"].is_array() {
+        return Ok(());
+    }
+    let dir = last.and_then(|v| v["dir"].as_str()).unwrap_or("?");
+    Err(format!("{} ({}) was not moved: the gripper never held it ({}), see {dir}/log.json", o.id, o.class, r["why"].as_str().unwrap_or("no grasp")))
 }
 
 /// 옮김 하나의 정답: 물체 번호 · 새 자리 · 시작 · 놓은 시각
@@ -425,5 +439,16 @@ mod tests {
         let v = scored(&format!("{LAP1}{{\"ev\":\"new\",\"id\":3,\"pos\":[0.2,-0.15,0.0],\"t\":28}}\n{{\"ev\":\"gone\",\"id\":2,\"pos\":[0.3,0.15,0.0],\"t\":29}}\n{{\"ev\":\"new\",\"id\":4,\"pos\":[0.4,0.3,0.1],\"t\":30}}\n"), "ghost");
         assert_eq!([&v["same_id"], &v["old_cleared"], &v["still_lost"], &v["extra"]].map(|x| x.as_u64()), [Some(0), Some(0), Some(1), Some(2)], "{v}");
         assert_eq!((v["rows"][0]["moved"]["seen_there"].clone(), v["rows"][0]["moved"]["link_s"].clone()), (json!(3), Value::Null));
+    }
+
+    #[test]
+    fn a_pick_that_never_held_fails_the_run() {
+        let o = parse(PLAN).unwrap().objs[0].clone();
+        let ok = json!({"result": {"Ok": {"held": true, "grip_ticks": 1600, "placed_mm": [200.0, -150.0]}}, "dir": "data/real/1"});
+        assert!(moved_ok(&o, Some(&ok)).is_ok());
+        let miss = json!({"result": {"Ok": {"back_to_start": true, "error": true, "held": false, "why": "계획 실패: \"collision\""}}, "dir": "data/real/2"});
+        let e = moved_ok(&o, Some(&miss)).unwrap_err();
+        assert!(e.contains("never held") && e.contains("collision") && e.contains("data/real/2/log.json"), "{e}");
+        assert!(moved_ok(&o, None).is_err());
     }
 }
