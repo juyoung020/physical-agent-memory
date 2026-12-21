@@ -106,10 +106,10 @@ Plans for the upturned 34 × 13 mm cap from the rest pose, y = −10 mm (`cargo 
 
 | x (mm) | 180 | 200 | 220 | 240 | 250 | 258 | 265 | 273 | 285 | 300 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| worlds passed (best straight-down candidate) | 32 | 29 | 29 | 28 | 28 | 29 | 29 | 28 | 27 | — |
-| plan | ok | ok | ok | not robust | not robust | ok | ok | not robust | not robust | no candidate |
+| worlds passed (best straight-down candidate) | 32 | 32 | 32 | 31 | 31 | 31 | 31 | 31 | 31 | — |
+| plan | ok | ok | ok | ok | ok | ok | ok | ok | ok | no candidate |
 
-The failing worlds drop the cap on the lift (2–4 worlds) or close on nothing (1). From 200 to 285 mm the pass count sits at the threshold, so a spot can pass or fail by one world; 180 mm passes all 32. The lift of a straight-down grasp rises to the highest of 12 · 9 · 7 cm whose whole straight line solves (at 258 mm the 9 cm end is at the edge of reach, IK error 3.2 mm).
+The one failing world (cap at ×0.63 mass, grip force ×0.86) drops the cap in the shake; the closed gripper stops at 1598–1599 ticks (the real arm 1534–1541). The lift of a straight-down grasp rises to the highest of 12 · 9 · 7 cm whose whole straight line solves (at 258 mm the 9 cm end is at the edge of reach, IK error 3.2 mm).
 
 ## Object finder
 
@@ -136,11 +136,11 @@ Runs `real::pick` (the same code as `pick-real --go`) against an in-process simu
 
 It prints the success count (held and lifted 40 mm), the reasons of the failures, how many far trials stopped safely, and the error of every photo measurement against the physics position at that moment (look and grasp height separately); `data/pickcheck/<scene>_<time>/` has every trial's photos, overlays and log.
 
-Results (2026-12-20, seed 1, 20 trials + 2 far trials per scene, 3 photos per measurement, with the fitted servo model and the 32-world robustness gate of `plan pick`):
+Results (seed 1, 20 trials + 2 far trials per scene; `real_cap.txt` ±15 mm on 2026-12-21 with `impratio` 15 and the lower-lift fallback, the other rows 2026-12-20, 3 photos per measurement, with the fitted servo model and the 32-world robustness gate of `plan pick`):
 
 | Scene, object moved up to | Picked | Failures | Far trials stopped safely | Wide search used | Error at look: median / p95 / max | Error before closing: median / p95 / max |
 |---|---|---|---|---|---|---|
-| `real_cap.txt`, ±15 mm | 16 / 20 | 4 no plan passed in physics at the measured spot | 2 / 2 | 0 | 1.5 / 2.7 / 2.7 mm (102 photos) | 1.5 / 2.2 / 2.4 mm (48) |
+| `real_cap.txt`, ±15 mm | 20 / 20 | — | 2 / 2 | 0 | 1.3 / 2.3 / 2.7 mm (114 photos) | 1.3 / 2.2 / 2.4 mm (60) |
 | `real_cap.txt`, ±40 mm | 12 / 20 | 8 no plan at the measured spot (4 in physics, 1 in the gate, 3 unreachable near the base) | 2 / 2 | 12 trials | 1.3 / 5.1 / 11.7 mm (99) | 1.3 / 2.5 / 2.5 mm (36) |
 | `real_foam.txt`, ±15 mm | 14 / 20 | 6 no plan passed (4 in physics, 2 in the robustness gate) | 2 / 2 | 0 | 1.4 / 3.5 / 3.9 mm (99) | 1.4 / 2.8 / 2.8 mm (42) |
 | `real_foam.txt`, ±40 mm | 7 / 20 | 13 no plan passed (6 in physics, 7 in the gate) | 2 / 2 | 11 trials | 1.7 / 11.6 / 19.2 mm (85) | 1.2 / 2.3 / 2.3 mm (21) |

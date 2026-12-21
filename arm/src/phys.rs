@@ -514,7 +514,9 @@ fn scene_xml(robot: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], names: &[String], ex
     use std::fmt::Write;
     let mut s = String::new();
     let _ = writeln!(s, "<mujoco model=\"pam_sim\">\n  {robot}");
-    s += "  <option timestep=\"0.002\" integrator=\"implicitfast\" cone=\"elliptic\" impratio=\"10\"/>\n  <asset>\n";
+    // impratio(마찰 대 수직 임피던스 비) 15: 10 에서는 가벼운 얇은 벽 물체(병뚜껑 2–3 g)가 쥔 채 흔들기에서 무른 마찰로 기어 나와 빠졌다
+    // (섭동 관문 질량 ×0.55 에서 16/32, ×2 는 32/32: 실물과 거꾸로). 15 에서 ×0.55 31/32, 병뚜껑 x 180–285 mm 31–32/32
+    s += "  <option timestep=\"0.002\" integrator=\"implicitfast\" cone=\"elliptic\" impratio=\"15\"/>\n  <asset>\n";
     for (i, (_, pieces, _)) in objs.iter().enumerate() {
         for (k, pts) in pieces.iter().enumerate() {
             let _ = write!(s, "    <mesh name=\"o{i}_{k}\" vertex=\"");

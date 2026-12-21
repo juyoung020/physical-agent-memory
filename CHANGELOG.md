@@ -314,6 +314,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- The physics holds light thin-walled objects through the gate's shake (friction cone `impratio` 15): the bottle cap passes the gate at 31–32 of 32 worlds from 180 to 285 mm instead of 27–29, and `pick-check` on the cap scene picks 20 of 20.
 - The live map from the real wrist camera places the desk and objects where they are while the arm moves: the camera server stamps each frame 0.13 s before it hands it over, so `pos_at_frame` is the arm pose at capture instead of at hand-over.
 - A pick whose straight lift could not reach the planned lift height drops to a lower one instead of losing every straight-down candidate (the real cap at 258 mm had no plan).
 - The live arm stream counts a grasp only when the arm stood still while the gripper closed: closing to the rest tick on the way home made the map carry a nearby object off with the gripper.
