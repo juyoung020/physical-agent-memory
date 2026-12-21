@@ -2082,6 +2082,9 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
         maps::debug_pairs(&mem);
     }
     if std::env::var("ONDEVICE_NAME_DEBUG").is_ok() {
+        for (id, n, back, secs) in embed::shown_changes() {
+            eprintln!("namechg O{id} {n} 번 · {secs:.1} s · 되돌아감 {back}");
+        }
         for o in mem.objs.iter().filter(|o| !o.off_desk()) {
             embed::debug_name(o.id);
         }
@@ -3664,6 +3667,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         if o.n_obs < SHOW_OBS {
             continue;
         }
+        embed::note_shown(o.id, look.as_ref().map_or(&o.name, |l| &l.0), stamp);
         // 이름 없는 분할 모델이 자른 벽 · 바닥 · 천장 면: 구조물 판정 표가 구조물로 본 물체(뷰어가 따로 끄고 켬)
         let structural = o.name == "object" && embed::structure(o.id).is_some();
         let mut e = json!({"id": o.id, "name": look.as_ref().map_or(&o.name, |l| &l.0), "seg_name": o.name, "state": o.state, "pos": o.pos, "first_pos": o.first_pos, "extent": o.extent,

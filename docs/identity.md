@@ -75,13 +75,15 @@ The shared pass switches ids slightly more often (1.58 vs 1.31 a minute per obje
 
 | recording | RADIO `siglip2-g` | SigLIP2-base photo encoder |
 |---|---|---|
-| rec_1797676668 | 2/3 | 0/3 |
+| rec_1797676668 | 3/3 | 0/3 |
 | rec_1797681090 | 8/8 | 1/9 |
 | rec_1797694824 | 4/7 | 6/8 |
 | rec_1797748402 | 7/9 | 2/10 |
-| all | 21/27 (78 %) | 9/30 (30 %) |
+| all | 22/27 (81 %) | 9/30 (30 %) |
 
-RADIO names the charger, cables, cardboard box, tube and papers that SigLIP2-base called battery, toy car, mouse, glass, bag, speaker, wallet and knife; the blue bottle cap of `cap260` and of the twin is `bottle cap` (raw cosine 0.042 against 0.027 for `plate`). Wrong RADIO names: a cardboard box and a battery pack under paper read as `paper`, boxes under a cable as `cable`, a printed sheet as `box`, the keypad as `remote control`. The 1225-name table, names without descriptions, a stricter (≥ 0.5) or widened (one patch) mask, and mixing in the pooled box around the mask change none of these. The RADIO column uses the size prior of [objects.md](objects.md#names) (longest side and flat ratio). Re-picking the names of one replay's objects from their stored vectors: 23/28 with this prior, 22/28 with none, 16/28 with a thinnest-side range added.
+RADIO names the charger, cables, cardboard box, tube and papers that SigLIP2-base called battery, toy car, mouse, glass, bag, speaker, wallet and knife; the blue bottle cap of `cap260` and of the twin is `bottle cap` (raw cosine 0.042 against 0.027 for `plate`). Wrong RADIO names: a cardboard box and a battery pack under paper read as `paper`, boxes under a cable as `cable`, the keypad as `remote control`. The 1225-name table, names without descriptions, a stricter (≥ 0.5) or widened (one patch) mask, and mixing in the pooled box around the mask change none of these. The RADIO column uses the size prior of [objects.md](objects.md#names) (longest side and flat ratio). Re-picking the names of one replay's objects from their stored vectors: 23/28 with this prior, 22/28 with none, 16/28 with a thinnest-side range added.
+
+**Sim gate** (`arm/gate.sh desk ring`, names right per row, same build, only the name source differs): RADIO 10/10 · 10/10 · 4/8 · 4/7 (desk gt · desk model · ring gt · ring model), SigLIP2-base 8/10 · 8/10 · 4/8 · 4/7. RADIO names are not locked ([objects.md](objects.md#names)); with locking they were 7/10 · 5/10 · 2/8 · 2/7.
 
 **`cap260`** (real stream, 2591 keyframes, the same objects in both runs): of the eight objects that can be told, RADIO names 7 (bottle cap, calculator, battery, cable, charger, charger box, cup) and SigLIP2-base 4 (it calls the charger `camera`, the charger box `router`, the cup `speaker`); both miss a black terminal block (`bottle cap` / `phone`).
 
