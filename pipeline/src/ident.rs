@@ -689,7 +689,7 @@ pub fn patch_cover(det: &Det, w: usize, h: usize, pw: usize, ph: usize) -> Vec<(
 }
 
 pub fn unit(mut v: Vec<f32>) -> Vec<f32> {
-    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+    let n = dot(&v, &v).sqrt().max(1e-12);
     v.iter_mut().for_each(|x| *x /= n);
     v
 }
@@ -698,8 +698,28 @@ pub fn dot3(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+/// 안쪽 곱: 32 줄로 나눠 더한 뒤 줄끼리 짝지어 더함. 차례가 정해져 있어 결과가 늘 같고(mapcore 의 장치 셈과도 비트까지),
+/// 한 줄로 차례대로 더할 때와 달리 여러 칸을 한 번에 셈
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    const L: usize = 32;
+    let mut s = [0f32; L];
+    let (mut p, mut q) = (a.chunks_exact(L), b.chunks_exact(L));
+    for (x, y) in p.by_ref().zip(q.by_ref()) {
+        for i in 0..L {
+            s[i] += x[i] * y[i];
+        }
+    }
+    for (i, (x, y)) in p.remainder().iter().zip(q.remainder()).enumerate() {
+        s[i] += x * y;
+    }
+    let mut k = L / 2;
+    while k > 0 {
+        for i in 0..k {
+            s[i] += s[i + k];
+        }
+        k /= 2;
+    }
+    s[0]
 }
 
 /// 번호 → 색(황금비 색상환: 이웃 번호도 색이 크게 다름)

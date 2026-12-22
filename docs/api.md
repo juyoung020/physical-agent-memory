@@ -44,4 +44,4 @@ curl -s -X POST -H 'X-PAM: 1' http://127.0.0.1:8092/api/save
   check.json · quality/  sim runs: object and map scores against the true scene (`pam-arm check`)
 ```
 
-Object fields in `view.json` and the shape and mesh files are described in [objects.md](objects.md) and [shape.md](shape.md); the point map in [map.md](map.md).
+Object fields in `view.json` and the shape and mesh files are described in [objects.md](objects.md) and [shape.md](shape.md).

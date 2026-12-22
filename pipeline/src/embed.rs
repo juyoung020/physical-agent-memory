@@ -1,11 +1,13 @@
-//! 물체 사진 → 검색용 벡터. SigLIP2 영상 인코더(PC: vision_model.onnx, 보드 NPU: .dxnn)가 사진 한 장을 768 차원 벡터로 바꾸고,
-//! 길이를 1 로 맞춰 `objects/O<id>_emb.bin`(f32 리틀 엔디언 768 개)에 남긴다. 뷰어의 검색이 글 벡터와 내적해 닮은 물체를 찾는다.
-//! 지도 쌓기와 따로 도는 스레드 하나가 맡는다: 사진이 바뀐 물체만 받아, 밀리면 물체마다 가장 새 사진만 계산한다.
-use std::path::{Path, PathBuf};
+//! 물체 → 이름 · 검색용 벡터. PC 는 분할 RADIO 의 siglip2-g 머리를 마스크로 풀링한 SigLIP2-giant 벡터(1536, `--embed radio`, [`region`]),
+//! 보드는 SigLIP2-base 영상 인코더(NPU, .dxnn)의 사진 벡터(768). 길이를 1 로 맞춰 `objects/O<id>_emb.bin`(f32 리틀 엔디언)에 남기고,
+//! 뷰어의 검색이 글 벡터와 내적해 닮은 물체를 찾는다. 사진 인코더는 지도 쌓기와 따로 도는 줄 하나가 맡는다: 사진이 바뀐 물체만 받아,
+//! 밀리면 물체마다 가장 새 사진만 계산한다.
+use std::path::Path;
 
 /// 인코더 입력 한 변(화소)
 pub const SIZE: usize = 256;
-/// 벡터 차원
+/// 보드 사진 인코더의 벡터 차원
+#[cfg(any(test, feature = "dxrt"))]
 pub const DIM: usize = 768;
 
 /// w×h RGB 를 256×256 으로 늘려(작아질 땐 넓게 평균) NCHW, 값 −1..1 (SigLIP 전처리: (x/255 − 0.5)/0.5)
@@ -17,6 +19,7 @@ pub fn preprocess(rgb: &[u8], w: u32, h: u32, out: &mut Vec<f32>) {
 /// 사진(RGB w×h) → 256×256 쌍선형으로 줄여 (값 / 127.5 − 1) 을 out 에 바로 쓴다(중간 사진 없음).
 /// patches = false: [3, 256, 256] (채널, 행, 열). true: 32×32 조각 64 개 [64, 3·32·32] (조각 = 행 우선, 안은 채널·행·열) —
 /// 조각 나누기 합성곱을 행렬곱으로 바꿔 NPU 에 다 올린 모델(입력 `patches`)이 받는 배치
+#[cfg_attr(not(feature = "dxrt"), allow(dead_code))]
 pub fn preprocess_into(rgb: &[u8], w: u32, h: u32, patches: bool, out: &mut Vec<f32>) {
     let (w, h) = (w as usize, h as usize);
     let n = SIZE * SIZE;
@@ -57,7 +60,7 @@ pub fn preprocess_into(rgb: &[u8], w: u32, h: u32, patches: bool, out: &mut Vec<
 
 /// 길이 1 로 맞춤(0 벡터는 그대로)
 pub fn normalize(v: &mut [f32]) {
-    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let n = crate::ident::dot(v, v).sqrt();
     if n > 0.0 {
         v.iter_mut().for_each(|x| *x /= n);
     }
@@ -106,7 +109,7 @@ pub const NAME_MARGIN: f32 = 0.003;
 pub const STRUCTURAL: [&str; 4] = ["floor", "wall", "ceiling", "baseboard"];
 /// SigLIP2 의 글 · 사진 한 쌍 확률 p = sigmoid(SCALE · cos + LOGIT_BIAS) (체크포인트 logit_bias)
 pub const LOGIT_BIAS: f32 = -16.766876;
-/// 구조물로 보는 가장 낮은 p(docs/search_direct.md "구조물 판정용 최소 단어": 바닥 · 벽 조각 0.87 맞춤, 물체 59 개 중 0 개를 구조물로)
+/// 구조물로 보는 가장 낮은 p(바닥 · 벽 조각 0.87 맞춤, 물체 59 개 중 0 개를 구조물로)
 pub const STRUCT_MIN_P: f32 = 0.003;
 
 /// 이름 목록과 그 글 벡터(`--vocab`): PC 에서 `sgview --encode-vocab` 로 한 번 만들어 둔 파일이라 글 인코더 없이 쓴다
@@ -257,7 +260,7 @@ pub fn structure(id: u32) -> Option<&'static str> {
 
 /// 이름마다 사진 코사인(글 벡터 차원 = 사진 벡터 차원)
 fn cosines(vecs: &[f32], e: &[f32]) -> Vec<f32> {
-    vecs.chunks(e.len().max(1)).map(|t| t.iter().zip(e).map(|(a, b)| a * b).sum::<f32>()).collect()
+    vecs.chunks(e.len().max(1)).map(|t| crate::ident::dot(t, e)).collect()
 }
 
 /// 가장 닮은 이름과 그 몫: 코사인에서 크기 감점(SIZE_W × ln 배율, sizes 가 있고 ext 가 주어질 때)을 뺀 값으로 고르고, 몫은 이름 전체에 대한
@@ -311,7 +314,6 @@ pub fn name(id: u32, ext: &[f64; 3]) -> Option<(String, f32)> {
     }
     Some(n)
 }
-#[cfg_attr(not(any(feature = "onnx", feature = "dxrt")), allow(dead_code))]
 /// 벡터 하나를 그 물체에 더함(weight: 그 사진의 화소 수 — 크게 · 온전히 본 사진일수록 이름에 크게, 반쯤 본 작은 사진은 작게).
 /// 돌려줌: 지금까지 사진 벡터의 가중 평균 방향(길이 1, 검색 줄 · 이름 · 구조물 판정이 쓰는 벡터)
 fn put(id: u32, v: Vec<f32>, weight: f32) -> Vec<f32> {
@@ -834,9 +836,10 @@ pub mod region {
     }
 }
 
-#[cfg(any(feature = "onnx", feature = "dxrt"))]
+#[cfg(feature = "dxrt")]
 mod worker {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::Mutex;
 
     struct Job {
@@ -882,96 +885,40 @@ mod worker {
     /// NPU 에 함께 올리는 사진 수(`--embed-jobs`, 기본 3 = DX-M1 NPU 코어 수). 밀린 사진을 이만큼 한꺼번에 올려 올린 순서대로 받는다
     pub static JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(3);
 
-    /// 인코더 실행기: 입력 NCHW f32(−1..1) 256×256 → 768 차원
-    enum Net {
-        #[cfg(feature = "onnx")]
-        Onnx(ort::session::Session),
-        /// DX-M1: 입력·출력 모두 f32(조각 배치 입력, NPU 작업 하나)
-        #[cfg(feature = "dxrt")]
-        Dx(crate::seg::dx::Engine),
-    }
+    /// 인코더 실행기(DX-M1): 입력 f32(−1..1) 256×256 → 768 차원, 입력·출력 모두 f32(NPU 작업 하나)
+    struct Net(crate::seg::dx::Engine);
     impl Net {
         fn open(model: &str) -> Net {
-            #[cfg(feature = "dxrt")]
-            if model.ends_with(".dxnn") {
-                // 함께 올릴 수만큼 DXRT 입출력 버퍼를 잡는다(모자라면 올리기가 DXRT 안에서 기다림)
-                let jobs = JOBS.load(std::sync::atomic::Ordering::Relaxed).max(1) as i32;
-                let e = crate::seg::dx::Engine::try_open(model, crate::seg::dx::EMBED_BOUND.load(std::sync::atomic::Ordering::Relaxed),
-                    crate::seg::dx::BUFFERS.load(std::sync::atomic::Ordering::Relaxed).max(jobs)).unwrap_or_else(|e| panic!("{e}"));
-                assert_eq!(e.out_len, DIM * 4, "embed model output");
-                common::info!("embed: NPU 모델 {model}, 출력 {}, 함께 올림 {jobs}", e.tensors[0].0);
-                return Net::Dx(e);
-            }
-            #[cfg(feature = "onnx")]
-            {
-                // 지도 쌓기·분할과 코어를 다투지 않게 스레드 둘만
-                let sess = ort::session::Session::builder(common::ort::env()).unwrap().with_intra_threads(2).unwrap()
-                    .commit_from_file(model).unwrap_or_else(|e| panic!("embed model {model}: {e}"));
-                Net::Onnx(sess)
-            }
-            #[cfg(not(feature = "onnx"))]
-            panic!("--embed {model}: 이 빌드는 NPU 모델(.dxnn)을 받는다");
+            // 함께 올릴 수만큼 DXRT 입출력 버퍼를 잡는다(모자라면 올리기가 DXRT 안에서 기다림)
+            let jobs = JOBS.load(std::sync::atomic::Ordering::Relaxed).max(1) as i32;
+            let e = crate::seg::dx::Engine::try_open(model, crate::seg::dx::EMBED_BOUND.load(std::sync::atomic::Ordering::Relaxed),
+                crate::seg::dx::BUFFERS.load(std::sync::atomic::Ordering::Relaxed).max(jobs)).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(e.out_len, DIM * 4, "embed model output");
+            common::info!("embed: NPU 모델 {model}, 출력 {}, 함께 올림 {jobs}", e.tensors[0].0);
+            Net(e)
         }
-        /// 입력이 조각 배치(`patches`)인 NPU 모델인가
+        /// 입력이 조각 배치(`patches`)인 모델인가
         fn patches(&self) -> bool {
-            match self {
-                #[cfg(feature = "dxrt")]
-                Net::Dx(e) => e.input == "patches",
-                #[allow(unreachable_patterns)]
-                _ => false,
-            }
+            self.0.input == "patches"
         }
-        /// 끝 알림을 단다(NPU 만: `--npu-wake thread` = 기다림 스레드 npu-wait-emb, `callback` = DXRT 콜백)
-        #[allow(unused_variables)]
+        /// 끝 알림을 단다(`--npu-wake thread` = 기다림 스레드 npu-wait-emb, `callback` = DXRT 콜백)
         fn on_done(&mut self, notify: crate::seg::Notify) {
-            #[cfg(feature = "dxrt")]
-            if let Net::Dx(e) = self {
-                e.on_done(crate::seg::dx::wake(), "emb", notify);
-            }
+            self.0.on_done(crate::seg::dx::wake(), "emb", notify);
         }
-        /// 한 장 올리기(표 = 버퍼 자리): NPU 는 결과가 out 에 바로 쓰이고 끝나면 알림. CPU(ONNX)는 여기서 계산해 out 에 둠(None)
-        #[allow(unused_variables)]
-        fn submit(&mut self, buf: &[f32], out: &mut Vec<f32>, tag: u64) -> Option<i32> {
-            match self {
-                #[cfg(feature = "dxrt")]
-                Net::Dx(e) => {
-                    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len() * 4) };
-                    Some(e.submit_tagged(bytes, out, tag))
-                }
-                #[allow(unreachable_patterns)]
-                _ => {
-                    self.run(buf, out);
-                    None
-                }
-            }
+        /// 한 장 올리기(표 = 버퍼 자리): 결과가 out 에 바로 쓰이고 끝나면 알림
+        fn submit(&mut self, buf: &[f32], out: &mut Vec<f32>, tag: u64) -> i32 {
+            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len() * 4) };
+            self.0.submit_tagged(bytes, out, tag)
         }
         /// 끝 알림을 받은 작업의 자리를 놓음(콜백 길만, 이미 끝나 바로 돌아옴)
-        #[allow(unused_variables)]
-        fn release(&mut self, id: Option<i32>) {
-            #[cfg(feature = "dxrt")]
-            if let (Net::Dx(e), Some(id)) = (self, id) {
-                if e.callback_mode() {
-                    e.waiter().wait(id);
-                }
+        fn release(&mut self, id: i32) {
+            if self.0.callback_mode() {
+                self.0.waiter().wait(id);
             }
         }
         fn run(&mut self, buf: &[f32], v: &mut Vec<f32>) {
-            match self {
-                #[cfg(feature = "onnx")]
-                Net::Onnx(sess) => {
-                    let inp = ort::value::TensorRef::from_array_view(([1usize, 3, SIZE, SIZE], buf)).unwrap();
-                    let out = sess.run(ort::inputs![inp]).expect("embed run");
-                    let (_, o) = out["pooler_output"].try_extract_tensor::<f32>().unwrap();
-                    assert_eq!(o.len(), DIM, "embed model output");
-                    v.clear();
-                    v.extend_from_slice(o);
-                }
-                #[cfg(feature = "dxrt")]
-                Net::Dx(e) => {
-                    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len() * 4) };
-                    e.run_into(bytes, v);
-                }
-            }
+            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len() * 4) };
+            self.0.run_into(bytes, v);
         }
     }
 
@@ -984,10 +931,10 @@ mod worker {
         batches: u32,
         max_batch: usize,
     }
-    /// 올린 사진 하나: 일, 작업 번호(NPU), 올린 때, 전처리 시간
+    /// 올린 사진 하나: 일, 작업 번호, 올린 때, 전처리 시간
     struct Flight {
         job: Job,
-        id: Option<i32>,
+        id: i32,
         t0: std::time::Instant,
         pre: f64,
     }
@@ -1005,11 +952,9 @@ mod worker {
         /// 열 보호로 늦출 때: 지난 묶음 올린 때, 늦춤을 무시하고 올림(끝 · 회차 맞추기)
         last_pump: std::time::Instant,
         force: bool,
-        /// CPU 실행기(올리면 그 자리에서 계산)
-        cpu: bool,
     }
     impl St {
-        /// 빈 자리만큼 밀린 사진을 전처리(여럿이면 풀에서 함께)해 올린다. CPU(ONNX)는 그 자리에서 계산까지 끝냄
+        /// 빈 자리만큼 밀린 사진을 전처리(여럿이면 풀에서 함께)해 올린다
         fn pump(&mut self) {
             // 비상 열 보호 2 단: 묶음 사이를 THROTTLE_GAP 넘게 띄움(밀린 사진은 물체마다 가장 새 것만 남아 기다림)
             let det = DET.load(std::sync::atomic::Ordering::Relaxed);
@@ -1031,9 +976,7 @@ mod worker {
                         });
                     }
                 }
-                // CPU 실행기는 한 장씩(그 사이 건너뛰기 표시를 다시 봄)
-                let cap = if self.cpu { 1 } else { self.queue.len() };
-                let free: Vec<usize> = (0..self.fly.len()).filter(|i| self.fly[*i].is_none()).take(self.queue.len().min(cap)).collect();
+                let free: Vec<usize> = (0..self.fly.len()).filter(|i| self.fly[*i].is_none()).take(self.queue.len()).collect();
                 if free.is_empty() {
                     return;
                 }
@@ -1053,9 +996,6 @@ mod worker {
                     common::prof::copy(common::prof::C::EmbedIn, self.ins[slot].len() * 4);
                     let id = self.net.as_mut().expect("embed 모델").submit(&self.ins[slot], &mut self.outs[slot], slot as u64);
                     self.fly[slot] = Some(Flight { job: j, id, t0: t, pre });
-                    if id.is_none() {
-                        self.done(slot); // CPU: 이미 계산함
-                    }
                 }
             }
         }
@@ -1110,7 +1050,7 @@ mod worker {
         let mut net = Net::open(model);
         let patches = net.patches();
         let k = JOBS.load(std::sync::atomic::Ordering::Relaxed).max(1);
-        let st = St { net: None, patches, ins: vec![Vec::new(); k], outs: vec![Vec::new(); k], fly: (0..k).map(|_| None).collect(), queue: Default::default(), st: Stat::default(), last_pump: std::time::Instant::now(), force: false, cpu: !model.ends_with(".dxnn") };
+        let st = St { net: None, patches, ins: vec![Vec::new(); k], outs: vec![Vec::new(); k], fly: (0..k).map(|_| None).collect(), queue: Default::default(), st: Stat::default(), last_pump: std::time::Instant::now(), force: false };
         let lane = common::rt::SharedLane::new("embed", st, 0, None);
         // NPU 끝 알림(기다림 스레드 또는 DXRT 콜백) → 이 줄에 "자리 slot 끝" 일
         let l2 = lane.clone();
@@ -1135,7 +1075,7 @@ mod worker {
     }
 
     /// 폴더의 사진(png·jpg, 이름 순)을 벡터로 바꿔 `vec_file` 에 쓴다. 파일이 이미 있으면 그 벡터와 코사인을 견준다
-    /// (PC 의 ONNX 벡터를 기준으로 보드 NPU 벡터를 확인): `memmap --embed-check <모델> <사진 폴더> <벡터 파일>`
+    /// (같은 모델의 다른 실행을 기준으로 보드 NPU 벡터를 확인): `memmap --embed-check <모델> <사진 폴더> <벡터 파일>`
     pub fn check(model: &str, dir: &str, vec_file: &str) {
         let mut net = Net::open(model);
         let mut files: Vec<PathBuf> = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{dir}: {e}")).filter_map(|e| e.ok().map(|e| e.path()))
@@ -1301,33 +1241,33 @@ mod worker {
     }
 }
 
-/// 인코더를 올리고 계산 스레드를 띄운다(`--embed <vision_model.onnx | .dxnn>`)
-#[cfg(any(feature = "onnx", feature = "dxrt"))]
+/// 인코더를 올리고 계산 줄을 띄운다(`--embed <.dxnn>`)
+#[cfg(feature = "dxrt")]
 pub use worker::{check, drain, finish, on, set_jobs, start, submit, sync_round, throttle};
 
-#[cfg(not(any(feature = "onnx", feature = "dxrt")))]
+#[cfg(not(feature = "dxrt"))]
 pub fn start(_model: &str, _det: bool) {
-    panic!("--embed: 이 빌드에는 모델 실행기가 없다(onnx 또는 dxrt 기능으로 빌드)");
+    panic!("--embed: radio or off (a .dxnn photo encoder needs the board build, feature dxrt)");
 }
-#[cfg(not(any(feature = "onnx", feature = "dxrt")))]
+#[cfg(not(feature = "dxrt"))]
 pub fn check(model: &str, _dir: &str, _vec_file: &str) {
     start(model, false);
 }
-#[cfg(not(any(feature = "onnx", feature = "dxrt")))]
+#[cfg(not(feature = "dxrt"))]
 pub fn sync_round() {}
-#[cfg(not(any(feature = "onnx", feature = "dxrt")))]
+#[cfg(not(feature = "dxrt"))]
 pub fn throttle(_on: bool) {}
-#[cfg(not(any(feature = "onnx", feature = "dxrt")))]
+#[cfg(not(feature = "dxrt"))]
 pub fn set_jobs(_k: usize) {}
-#[cfg(not(any(feature = "onnx", feature = "dxrt")))]
+#[cfg(not(feature = "dxrt"))]
 pub fn on() -> bool {
     radio()
 }
-#[cfg(not(any(feature = "onnx", feature = "dxrt")))]
+#[cfg(not(feature = "dxrt"))]
 pub fn submit(_dir: &Path, _items: Vec<(u32, u32, u32, std::sync::Arc<Vec<u8>>)>) {}
-#[cfg(not(any(feature = "onnx", feature = "dxrt")))]
+#[cfg(not(feature = "dxrt"))]
 pub fn finish() {}
-#[cfg(not(any(feature = "onnx", feature = "dxrt")))]
+#[cfg(not(feature = "dxrt"))]
 pub fn drain() {}
 
 #[cfg(test)]

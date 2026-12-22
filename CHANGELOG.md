@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `docs/dynamic_objects.md`: the problem of moved objects and how it is solved, with the state of each part.
 - `docs/experiments.md`: what has been measured on dynamic objects (benchmark metrics, identity, empty places, real arm), with its conditions and open points.
 - `ondevice --score` replays a benchmark sequence without viewer files and point map, more than three times as fast with the same timeline ([docs/dynamic_bench.md](docs/dynamic_bench.md#repeat-runs-without-a-gpu)).
 - `ondevice --seg-cache <dir>` keeps the object identity features with the masks and works with `--tum`: a sequence is segmented once and replayed with other map rules without a GPU ([docs/dynamic_bench.md](docs/dynamic_bench.md#repeat-runs-without-a-gpu)).
@@ -201,10 +202,13 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Changed
 - An object the arm moves is one body with a pose: carrying, setting down and the set-down fit move its points, mesh, completed shape and listed place together.
+- `pam-arm live` keeps the point map at 1 mm instead of 2 mm (about three times the points), drawn as 1.5 mm discs: the desk shows no gaps and finer detail.
 - Whether a large object's place is empty is judged on cells picked by their position, so the result is the same whatever order they were stored in.
+- Linking moved objects takes half the time: appearance vectors are compared 32 numbers at a time.
+- The object step on room-size scenes is about 16 times faster (Office, first 150 frames: 588 → 36 ms a frame), with the same map.
 - `pam-arm move` corrects the arm's sag before it closes the jaws: the gripper tip was 12–15 mm from the planned grasp and is about 5 mm from it after one correction (0.3 s).
 - After setting an object down, `pam-arm move` looks at the place it put it (the whole object in the wrist picture, found in 1.5 ms) instead of always looking from one pose, from which a far place was half outside the picture; and it looks with the gripper wide open (2500 ticks), since a half-open jaw hides one eye of the depth camera (depth on 78 % of the picture at 2072 ticks, 95 % at 2500).
-- The README cover GIF is three real moves in one take, recorded as the viewer page shows it, wrist camera included: a white tube, then a white tape roll across the desk and back, each planned in 0.05 to 0.13 s and carried out in 19 to 27 s, every object keeping its id.
+- The README cover GIF is three real moves in one take, recorded as the viewer page shows it, wrist camera included: a white tube, then a white tape roll across the desk and back, each planned in 0.07 to 0.16 s and carried out in 19 to 27 s, every object riding in the jaws on the map and keeping its id.
 - `pam-arm move` plans in milliseconds instead of 18 s: grasp candidates in the same process and a geometric sweep of the whole path instead of physics runs, and the real arm moves faster (pan and wrist 350 ticks/s, shoulder and elbow 200, was 170 for all) ([docs/real-arm.md](docs/real-arm.md#move-an-object)).
 - The SAM 3 point decoder runs its layer norms and element steps as fused kernels with byte-identical masks, 7 % faster.
 - The SAM 3 point grid decodes 14 % faster with byte-identical masks: the last upscaling writes the three masks directly instead of a 288² × 32 feature map.
@@ -368,6 +372,15 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **호환 변경:** embeddings are PE-Core (1024-d) instead of SigLIP2 (768-d); stored memories need a rebuild.
 
 ### Removed
+- The optional link to the original RTAB-Map C++ program (`rtabmap` feature); the Rust SLAM in `slam/` is unchanged.
+- The `MEMMAP_PARTS`, `MEMMAP_PTS_LOG` and `MEMMAP_CKPT_EVERY` debug switches of `ondevice`.
+- Three stale programs of the `ondevice` crate: `bench` (it called the former `memmap`), `objcmp` and `rgbd2tum`.
+- **호환 변경:** The unused depth providers of `pam-arm --depth`: `metric3d`, `moge`, `unidepth`, `da3m`, `dav2` and `da3file`, the multi-view corrections `+mvs` and `+mvf` and the fits `#affine` and `#affine_inv`. What stays is `gt`, `cam`, `da3:<safetensors>` with `#raw` or `#scale`, and `none`; `pam-arm` no longer links ONNX Runtime.
+- **호환 변경:** The SigLIP2-base photo encoder on the PC (`--embed <vision_model.onnx>`) and its model list entry; `--embed` takes `radio` or `off` on the PC and a `.dxnn` file on the board.
+- **호환 변경:** The PC's other segmenters: FastSAM-x, ObjectSAM as ONNX (own CUDA or ONNX Runtime) and COCO YOLO, with `--seg-check`, the `directml` build feature and the model list entry `fastsam/FastSAM-x.safetensors`. On the PC `--seg` takes a SAM 3 model folder or `none`; the board keeps its NPU segmenters.
+- `docs/map_audit.md`, the 2026-12-16 map audit whose findings are fixed or moved to `docs/improvements.md`, and its two scenes; the gate's baseline and pass rule are in `docs/gate.md`.
+- Pages and files of the former `pam` process: `docs/map.md`, `docs/validation.md`, `docs/skillarm.md`, `integration/` (a client for `/api/query` and `/api/brief`), `include/pam_grasp.h`, and the pictures and tables in `docs/results/` that no page shows.
+- `physics/archive/rust`, the first Rust port of the physics engine; the C++/CUDA engine in `physics/` is the only one.
 - **호환 변경:** The layered merge rules (names, colour histogram, photo-vector box/twin/slid/inside, vote, shared piece, cap, crumb, handle, completed-shape merge) are gone; merging uses shared 3D surface and appearance only.
 - The viewer's smooth object surfaces ("Object surfaces", "Points under surfaces"): objects are always drawn as their measured points.
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
@@ -377,13 +390,14 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- The viewer hides the Level button for an arm run: pressing it rebuilt the map from frames an arm run does not keep and so emptied it, and a fixed base is level anyway.
+- The viewer moves a gripped object with the gripper from the moment the jaws close: it waited for the map to process a frame (about 2 s), and a quick carry was over by then, so the object jumped after it had been set down. The object the arm names (`GRASP_MEM_ID`) is now drawn in the jaws at once, its points at the old place are hidden, and after the release it stays where it was let go until the map has it there.
 - A set-down object is still fitted to what the camera sees when a small leftover piece of it merges into it first.
 - Frames taken while the arm moves are placed where they were taken: the camera server uses the driver's capture time instead of a constant delay measured on another PC, which was 50 ms off on Linux (a still object seen from the moving arm spread 5.8 mm, now 1.3 mm).
 - Two equally large parts of one mask are told apart the same way in every run (the pick followed a random table order).
 - `pam-arm rest --help` and `grip-cal --help` print the help instead of moving the arm; `move`, `rest` and `grip-cal` refuse options they do not know. `pam-arm --help` and docs/agent-cli.md now describe the three.
 - After a failure with the arm in motion, `pam-arm move` gives the elapsed time as `total_s`, no longer as `plan_ms`.
 - A set-down tube or tape roll in full view is fitted to what the camera sees even when its remembered shape has a blurred edge or the depth camera misses parts of it.
-- The rate in the viewer header is true: it counted every camera frame handed to segmentation, also the ones dropped, and called it NPU on every machine ("NPU seg 14.9/s" on a PC that segments 0.5 frames a second). It now shows the camera frame rate and the segmentations finished per second over the last 10 s.
 - An object that turned or slid in the jaws no longer smears into two layers after it is set down: its cells, mesh and map points are fitted to the first good view.
 - The rate in the viewer header is true: it counted every camera frame handed to segmentation, also the ones dropped, and called it NPU on every machine ("NPU seg 14.9/s" on a PC that segments 0.5 frames a second). It now shows the camera frame rate and the segmentations finished per second over the last 10 s, and the end-of-stream log line and `seg_runs` in the run summary count finished segmentations too.
 - An object a person puts down at the edge of the picture is mapped once it stands still, instead of being taken for a hand for as long as the camera stays there.
@@ -407,7 +421,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The desk seen through the hole of a tape roll, and thicker mug floors, are no longer kept as objects.
 - An object put down where a carried object used to stand no longer takes the carried object's id unless it looks like it.
 - A flat piece lying next to a tape roll is no longer named tape.
-- The viewer no longer draws dark stripes across a desk seen at a slant: the depth shading (EDL) ignores depth steps under 0.08 (was 0.025), real edges stay dark.
+- The viewer no longer draws wavy dark lines and bands across flat surfaces: the depth it reads back for shading and splat blending came at 16-bit float precision (steps of 5 cm on a desk 0.75 m away) and is now read at 24 bits; the EDL tolerance, raised to 0.08 for a while to hide them, is 0.025 again.
 - `pam-arm movebench` stops with the object and the reason when its gripper never held the object, instead of scoring a move that did not happen.
 - `pam-arm live`, `movebench` and `scan` take the next free viewer port when the default one is taken by another program, and say which; a port given with `--port` (`--ports`) still stops the run when it is taken.
 - When a person swaps two similar objects, each keeps its own id; an object that was already on the desk is no longer taken for one the hand carried away.

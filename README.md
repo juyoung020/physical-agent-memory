@@ -11,19 +11,19 @@ Everything can run against a simulated desk first; the same stream format comes 
 
 ## Demo
 
-![Viewer at 4x speed, as the page shows it with the wrist camera: the real SO-101 arm does three moves in a row (a white tube, then a white tape roll across the desk and back), each planned in 0.05 to 0.13 s and carried out in 19 to 27 s, and the desk map moves each object with the gripper, fits it to where the camera sees it and keeps its id](docs/results/real_moves.gif)
+![Viewer at 4x speed, as the page shows it with the wrist camera: the real SO-101 arm does three moves in a row (a white tube, then a white tape roll across the desk and back), each planned in 0.07 to 0.16 s and carried out in 19 to 27 s; each object rides in the jaws on the desk map from the moment they close, is fitted to where the camera sees it once set down, and keeps its id](docs/results/real_arm.gif)
 
 The real arm moves a tape roll, seen in the viewer (3× speed, a recorded run fed to the map at its real rate): the wrist camera sweeps the desk and builds the map, the arm grips the roll by its rim, and the map carries that same object with the gripper to its new place, where it stays when the jaws open. The gripper's load tells the map that something is held. `pam-arm move <object> --to <x> <y> --go` does the whole move, from planning to the check on the map ([docs/real-arm.md](docs/real-arm.md#move-an-object)). The wrist camera is in the lower right.
 
 ## Features
 
 - **Pose from kinematics.** The base is fixed, so the camera pose is FK(joint angles) × the calibrated wrist camera (`kin/`, from the SO-101 MJCF in `kin/so101/`).
-- **Depth from one photo.** MoGe-2 ViT-B depth fitted to the desk plane known from FK, then corrected by plane-sweep stereo against earlier wrist photos. On photoreal renders: objects median error 8–9 mm, coverage 99.9 %.
+- **Depth.** The real arm uses the wrist D435's own depth. The simulation estimates depth from the photos: Depth Anything 3 over up to 8 wrist photos with their FK camera poses, fitted to the desk plane known from FK. On photoreal renders: objects median error 4 mm, coverage 97 %.
 - **Object memory and viewer.** The [ondevice](https://github.com/juyoung020/ondevice-scene-memory) object memory (`pipeline/`): C-RADIOv4 → SAM 3 class-agnostic segmentation (own CUDA), names from the same C-RADIOv4 pass (its SigLIP2-g head) and text search, a 2 mm point map, a scene graph. The 3D viewer runs on port 8092 and draws the arm at each frame's joint angles.
 - **Simulated desk.** Google Scanned Objects on a desk, wrist-camera sweeps that keep the camera at least 6 cm from every object, and true depth for every frame.
 - **Scores against the truth.** Depth benchmark on photoreal renders, objects found, and map vs true surface (accuracy, completeness, F-score), shown on a card in the viewer.
 - **Real recording vs LiDAR.** `realbench` scores the camera path, point map and objects built from a real lab recording against a LiDAR reference ([docs/realbench.md](docs/realbench.md)).
-- **Dynamic objects.** Scores on the Meridian dynamic object mapping benchmark (moved, removed, added, swapped, moving), identity, and the real arm, with their conditions and what is still open ([docs/experiments.md](docs/experiments.md)).
+- **Dynamic objects.** Scores on the Meridian dynamic object mapping benchmark (moved, removed, added, swapped, moving), identity, and the real arm, with their conditions and what is still open ([docs/experiments.md](docs/experiments.md)); the problem and the method: [docs/dynamic_objects.md](docs/dynamic_objects.md).
 - **Agent commands.** `pam-arm objects` and `pam-arm plan pick` give JSON:
   - object sizes from their points and the gripper opening measured from the jaw meshes;
   - pick paths tried straight down, then tilted, with every step checked against the desk and the objects;
@@ -82,9 +82,9 @@ Depth benchmark on held-out photoreal scenes (default `da3`): objects median 4 m
 
 | Path | What |
 |---|---|
-| `arm/` | `pam-arm`: wrist camera + joints → scene stream; depth providers and multi-view stereo; simulated desk, scans, depth benchmark, checks; agent commands |
+| `arm/` | `pam-arm`: wrist camera + joints → scene stream; depth providers; simulated desk, scans, depth benchmark, checks; agent commands |
 | `kin/` | the SO-101 MJCF with the wrist D435 (`kin/so101/`), its kinematics, wrist camera model, IK |
-| `gpu/` | own CUDA kernels: MoGe-2 depth and multi-view stereo, one CUDA graph per frame each (`docs/gpu.md`) |
+| `gpu/` | own CUDA kernels: C-RADIOv4, Depth Anything 3 depth and its desk-plane fit, the sim renderer (`docs/gpu.md`) |
 | `pipeline/` | `ondevice`: object memory, point map, scene graph, viewer server |
 | `slam/`, `common/`, `viewer/sgview/` | stream format, shared pieces, viewer pages |
 | `arm/scenes/` | simulated desks (`desk`, `ring`, `mix1`, `mix2`) |

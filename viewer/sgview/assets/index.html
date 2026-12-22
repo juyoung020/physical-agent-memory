@@ -174,7 +174,7 @@
     <label class="row" title="High quality: overlapping point splats are blended into one smooth surface instead of the nearest disc winning (one extra pass of the point map)"><input type="checkbox" id="c_blend" checked> Blend point splats (High)</label>
     <label class="row" title="eye-dome lighting: shades edges and depth steps so the point map reads as 3D surfaces"><input type="checkbox" id="c_edl" checked> Depth shading (EDL)</label>
     <div class="num">EDL strength <input type="number" id="n_edl" value="0.4" min="0" max="3" step="0.05"></div>
-    <div class="num" title="depth steps smaller than this (log2 view depth, 0.08 ≈ 5.7 %: depth noise between neighbouring splats, and the step between overlapping layers of one surface seen at a slant) are not shaded: the small depth jitter between overlapping splats of one surface stays unshaded (at 0.025 and still at 0.05 a desk seen at a slant showed dark stripes), real edges and creases still darken">EDL tolerance <input type="number" id="n_edltol" value="0.08" min="0" max="0.1" step="0.002"></div>
+    <div class="num" title="depth steps smaller than this (log2 view depth, 0.025 ≈ 1.7 %: depth noise between neighbouring splats) are not shaded">EDL tolerance <input type="number" id="n_edltol" value="0.025" min="0" max="0.1" step="0.002"></div>
     <label class="row"><input type="checkbox" id="c_labels" checked> Labels</label>
     <label class="row"><input type="checkbox" id="c_olabels" checked> Object name labels</label>
     <div class="num" title="label at most N objects still in place, by name: the largest of every class first, then the next largest of every class (0 = every object with its id); labels that would overlap another are left out">Max object name labels <input type="number" id="n_olmax" value="12" min="0" max="200" step="1"></div>
@@ -189,7 +189,7 @@
     <div class="num" title="octree point map: splat diameter as a multiple of the local point spacing">3D map point size <input type="number" id="n_octk" value="1.3" min="0.5" max="4" step="0.1"></div>
     <div id="octinfo" class="mono"></div>
     <div class="num">3D map opacity <input type="number" id="n_sop" value="1" min="0.05" max="1" step="0.05"></div>
-    <div class="num" title="splat size / voxel: 1.0 draws each point one voxel (2 cm by default) wide so floor, walls and desks read as surfaces; above 1.4 neighbouring points overlap">3D map splat × voxel <input type="number" id="n_ssize" value="1.0" min="0.1" max="4" step="0.05"></div>
+    <div class="num" title="splat size / voxel: 1.0 draws each point one voxel (2 cm by default) wide so floor, walls and desks read as surfaces; above 1.4 neighbouring points overlap; maps finer than 5 mm are drawn 1.5 times as large">3D map splat × voxel <input type="number" id="n_ssize" value="1.0" min="0.1" max="4" step="0.05"></div>
     <div class="num">Point size × voxel <input type="number" id="n_psize" value="1.1" min="0.2" max="5" step="0.1"></div>
     <label class="row" title="plan: a footprint rectangle per object, 3D: a box, coloured by memory object id, the same colour for as long as the id lives (legend at the bottom: count per class)"><input type="checkbox" id="c_cls" checked> Objects as id-coloured boxes</label>
     <label class="row"><input type="checkbox" id="c_boxes"> Object boxes (state colour)</label>
@@ -365,22 +365,31 @@ function onFollow(list) {
   placeFol();
 }
 function placeFol() { for (const [id, f] of fol) { const o = objs.get(id); if (o) f.g.position.set(...folOff(o)); } }
-const heldObj = o => !!(grasp && o && o.id === grasp.id && o.carry);
+// the grasp is known before the map has processed it (segmentation takes ~2 s a frame, a quick carry is over by then): until view.json
+// gives the object a carry pose, grasp.from (its pose when the jaws closed) stands in for it, and its map points at the old place are hidden
+const heldFrom = o => o.carry || (grasp && grasp.from) || null;
+const heldObj = o => !!(grasp && o && o.id === grasp.id && heldFrom(o));
 function heldMove(from) { return from ? graspCur.m.clone().multiply(poseMat(from).invert()) : new THREE.Matrix4(); }
-function heldPos(o, p) { return heldObj(o) ? new THREE.Vector3(...p).applyMatrix4(heldMove(o.carry)).toArray() : fol.has(o.id) ? p.map((v, i) => v + folOff(o)[i]) : p; }
+function heldPos(o, p) { return heldObj(o) ? new THREE.Vector3(...p).applyMatrix4(heldMove(heldFrom(o))).toArray() : fol.has(o.id) ? p.map((v, i) => v + folOff(o)[i]) : p; }
 function placeHeld() {   // the held object's groups to its pose now
   const o = grasp && objs.get(grasp.id), ent = o && plyCache.get("p" + o.id);
-  gHeldPts.matrix.copy(heldObj(o) ? heldMove(ent && ent.gcarry) : new THREE.Matrix4()); gXrayHeld.matrix.copy(gHeldPts.matrix); gXrayHeld.matrixWorldNeedsUpdate = true;
-  const mb = heldObj(o) ? heldMove(o.carry) : new THREE.Matrix4();
+  gHeldPts.matrix.copy(heldObj(o) ? heldMove((ent && ent.gcarry) || (grasp && grasp.from)) : new THREE.Matrix4()); gXrayHeld.matrix.copy(gHeldPts.matrix); gXrayHeld.matrixWorldNeedsUpdate = true;
+  const mb = heldObj(o) ? heldMove(heldFrom(o)) : new THREE.Matrix4();
+  liveUni.held.value = heldObj(o) && grasp.at ? 1 : 0;   // until it is let go: the map chunks without its points come a little after its carry pose
+  if (liveUni.held.value) { liveUni.heldC.value.set(...grasp.at); liveUni.heldH.value.set(...grasp.ext).multiplyScalar(0.5); }
   gHeldBox.matrix.copy(mb); gHeldCls.matrix.copy(mb);
   for (const g of [gHeldPts, gHeldBox, gHeldCls]) g.matrixWorldNeedsUpdate = true;
 }
+const EARLY_KEEP_MS = 8000;
 function onGrasp(g) {
   const was = grasp ? grasp.id : null;
   // 놓음: view 의 그 물체가 아직 carry(들고 있을 때 쓴 자세)를 가지면 마지막 집은 자세를 그대로 둔다 — 지우면 물체가 carry 자리로 되돌아갔다가
   // 새 view 에서 놓은 자리로 다시 뛴다. carry 없는 view 가 오면 applyView 가 지움
-  if (!g && grasp) { const o = objs.get(grasp.id); if (o && o.carry) { grasp.released = true; return; } }
+  // carry 가 아직 없던 이른 쥠도 같다: 지도가 옮긴 자리를 담은 view 가 올 때까지(길어도 EARLY_KEEP_MS) 놓은 자세를 둔다
+  if (!g && grasp) { const o = objs.get(grasp.id); if (o && heldFrom(o)) { if (!grasp.released) { grasp.released = performance.now(); } releaseHeld(); return; } }
+  const kept = g && grasp && !grasp.released && grasp.id === g.id ? grasp : null;
   grasp = g || null;
+  if (grasp) { const o = objs.get(grasp.id); [grasp.at, grasp.ext] = kept ? [kept.at, kept.ext] : o && !o.carry ? [[...o.pos], [...o.extent]] : [null, null]; grasp.done = !!(kept && kept.done) || !!(o && o.carry); }
   if (grasp) {
     const m = poseMat(grasp), p = new THREE.Vector3(), q = new THREE.Quaternion(), s = new THREE.Vector3(); m.decompose(p, q, s);
     graspTgt.p.copy(p); graspTgt.q.copy(q);
@@ -392,7 +401,9 @@ function onGrasp(g) {
 // 놓은 뒤 남겨 둔 집은 자세: 그 물체가 carry 없이(놓은 자리로) 온 view 에서 지움
 function releaseHeld() {
   if (!grasp || !grasp.released) return;
-  const o = objs.get(grasp.id); if (o && o.carry) return;
+  const o = objs.get(grasp.id); if (o && o.carry) { grasp.done = true; return; }
+  // 이른 쥠: 지도가 이 옮김을 아직 처리하지 않았으면(carry 를 본 적 없고 자리도 그대로) 기다림
+  if (o && !grasp.done && grasp.at && Math.hypot(...o.pos.map((v, i) => v - grasp.at[i])) < 0.01 && performance.now() - grasp.released < EARLY_KEEP_MS) return;
   grasp = null; graspCur.id = null; queueObjects(); placeHeld();
 }
 
@@ -401,11 +412,15 @@ function releaseHeld() {
 // circle of `radius` pixels and sums how much farther it is than they are in log2 view depth (minus a small tolerance, see n_edltol); colour × exp(−sum/8 · 300 · strength).
 // Object outlines, steps and creases darken, so a point map reads as solid surfaces. A background pixel next to geometry gets a soft
 // dark halo (Potree adds 100 per covered neighbour there).
+// Depth read back in a shader: 24 bits, and `highp` on its sampler. A sampler without a precision is lowp in GLSL ES, and drivers may then
+// return 16-bit floats; with the near plane at 6 mm that cut the depth of a desk 0.75 m away into steps of 5 cm, drawn as wavy dark lines
+// (EDL) and bands of blended and unblended splats across flat surfaces.
+const depthTex = (w, h) => new THREE.DepthTexture(w, h, renderer.capabilities.isWebGL2 || renderer.extensions.get("WEBGL_depth_texture") ? THREE.UnsignedIntType : THREE.UnsignedShortType);
 const edl = { rt:null, acc:null, w:0, h:0, scene:new THREE.Scene(), cam:new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1) };
 edl.mat = new THREE.ShaderMaterial({
   uniforms:{ tColor:{ value:null }, tDepth:{ value:null }, tAcc:{ value:null }, uBlend:{ value:0 }, uPx:{ value:new THREE.Vector2() }, uNear:{ value:0.05 }, uFar:{ value:500 }, uStr:{ value:0.4 }, uRad:{ value:1.4 }, uTol:{ value:0.025 }, uN:{ value:8 } },
   vertexShader:`varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
-  fragmentShader:`uniform sampler2D tColor; uniform sampler2D tDepth; uniform sampler2D tAcc; uniform float uBlend; uniform vec2 uPx; uniform float uNear; uniform float uFar; uniform float uStr; uniform float uRad; uniform float uTol; uniform int uN; varying vec2 vUv;
+  fragmentShader:`uniform sampler2D tColor; uniform highp sampler2D tDepth; uniform sampler2D tAcc; uniform float uBlend; uniform vec2 uPx; uniform float uNear; uniform float uFar; uniform float uStr; uniform float uRad; uniform float uTol; uniform int uN; varying vec2 vUv;
     float ld(float d){ if (d >= 1.0) return 0.0; float z = d * 2.0 - 1.0; return log2((2.0 * uNear * uFar) / (uFar + uNear - z * (uFar - uNear))); }
     void main(){
       vec4 c = texture2D(tColor, vUv); float l0 = ld(texture2D(tDepth, vUv).r), s = 0.0;
@@ -453,14 +468,14 @@ function renderFrame() {
   if (lodOn) {
     if (!lo.rt || lo.w !== s.x || lo.h !== s.y) {
       if (lo.rt) { lo.rt.depthTexture.dispose(); lo.rt.dispose(); }
-      lo.rt = new THREE.WebGLRenderTarget(s.x, s.y); lo.rt.depthTexture = new THREE.DepthTexture(s.x, s.y); lo.w = s.x; lo.h = s.y;
+      lo.rt = new THREE.WebGLRenderTarget(s.x, s.y); lo.rt.depthTexture = depthTex(s.x, s.y); lo.w = s.x; lo.h = s.y;
     }
     rt = lo.rt;
   } else {
     if (!edl.rt || edl.w !== s.x || edl.h !== s.y) {
       if (edl.rt) { edl.rt.depthTexture.dispose(); edl.rt.dispose(); }
       if (edl.acc) { edl.acc.dispose(); edl.acc = null; }
-      edl.rt = new THREE.WebGLRenderTarget(s.x, s.y); edl.rt.depthTexture = new THREE.DepthTexture(s.x, s.y);
+      edl.rt = new THREE.WebGLRenderTarget(s.x, s.y); edl.rt.depthTexture = depthTex(s.x, s.y);
       edl.w = s.x; edl.h = s.y;
     }
     rt = edl.rt;
@@ -588,10 +603,12 @@ const monoUni = { on:{ value:1 }, cut:{ value:1 }, zlo:{ value:0 }, zhi:{ value:
                   boxC:{ value:Array.from({ length:OBJ_BOXES }, () => new THREE.Vector4()) }, boxH:{ value:Array.from({ length:OBJ_BOXES }, () => new THREE.Vector4()) } };
 // Live map: only where something changed since the camera came to rest (the worker's changed pixels: a hand, an object that came, went or moved)
 // the live surface replaces the map; everywhere else the map stays as it is. uLiveTex: R = depth (m), G = changed.
-const liveUni = { on:{ value:0 }, tex:{ value:null }, K:{ value:new THREE.Vector4(1, 1, 0, 0) }, sz:{ value:new THREE.Vector2(1, 1) }, view:{ value:new THREE.Matrix4() } };
-const liveUniforms = () => ({ uLive:liveUni.on, uLiveTex:liveUni.tex, uLiveK:liveUni.K, uLiveSz:liveUni.sz, uLiveView:liveUni.view });
-const LIVE_GLSL = `uniform float uLive; uniform sampler2D uLiveTex; uniform vec4 uLiveK; uniform vec2 uLiveSz; uniform mat4 uLiveView;
-  bool liveCut(vec3 p){ if (uLive < 0.5) return false; vec3 c = (uLiveView * vec4(p, 1.0)).xyz; if (c.z < 0.05) return false;
+const liveUni = { on:{ value:0 }, tex:{ value:null }, K:{ value:new THREE.Vector4(1, 1, 0, 0) }, sz:{ value:new THREE.Vector2(1, 1) }, view:{ value:new THREE.Matrix4() },
+  held:{ value:0 }, heldC:{ value:new THREE.Vector3() }, heldH:{ value:new THREE.Vector3() } };   // held*: old place of the object just gripped, hidden until the map lifts its points
+const liveUniforms = () => ({ uHeld:liveUni.held, uHeldC:liveUni.heldC, uHeldH:liveUni.heldH, uLive:liveUni.on, uLiveTex:liveUni.tex, uLiveK:liveUni.K, uLiveSz:liveUni.sz, uLiveView:liveUni.view });
+const LIVE_GLSL = `uniform float uHeld; uniform vec3 uHeldC; uniform vec3 uHeldH; uniform float uLive; uniform highp sampler2D uLiveTex; uniform vec4 uLiveK; uniform vec2 uLiveSz; uniform mat4 uLiveView;
+  bool heldCut(vec3 p){ vec3 d = p - uHeldC; return uHeld > 0.5 && abs(d.x) < uHeldH.x + 0.008 && abs(d.y) < uHeldH.y + 0.008 && d.z > 0.006 - uHeldH.z && d.z < uHeldH.z + 0.02; }
+  bool liveCut(vec3 p){ if (heldCut(p)) return true; if (uLive < 0.5) return false; vec3 c = (uLiveView * vec4(p, 1.0)).xyz; if (c.z < 0.05) return false;
     vec2 q = floor(vec2(uLiveK.x * c.x / c.z + uLiveK.z, uLiveK.y * c.y / c.z + uLiveK.w) + 0.5); if (q.x < 0.0 || q.y < 0.0 || q.x >= uLiveSz.x || q.y >= uLiveSz.y) return false;
     vec2 t = texture2D(uLiveTex, (q + 0.5) / uLiveSz).rg; return t.g > 0.5 && abs(t.r) > 0.05 && c.z < abs(t.r) + 0.015; }`;
 const MONO_GLSL = LIVE_GLSL + `uniform float uMono; uniform float uObjCut; uniform float uMapCeil; uniform float uMapFloor; uniform float uZlo; uniform float uZhi; uniform float uNBox; uniform vec4 uBoxC[${OBJ_BOXES}]; uniform vec4 uBoxH[${OBJ_BOXES}];
@@ -613,7 +630,7 @@ function pointMat({ size, color = 0xffffff, vertexColors = false, rim = 0, opaci
   // Coverage is analytic and symmetric around the true radius (the point quad is padded by 1.5 px), so the outline is smooth
   // at any size instead of being cut at the quad edge.
   return new THREE.ShaderMaterial({
-    uniforms:{ uSize:{ value:size }, uColor:{ value:new THREE.Color(color) }, uRim:{ value:rim }, uOpacity:{ value:opacity }, uScale:pointUniforms.scale, ...(mono ? monoUniforms() : liveUniforms()) },
+    uniforms:{ uSize:{ value:size }, uColor:{ value:new THREE.Color(color) }, uRim:{ value:rim }, uOpacity:{ value:opacity }, uScale:pointUniforms.scale, ...(mono ? monoUniforms() : { ...liveUniforms(), uHeld:{ value:0 } }) },   // object points are never hidden by the held object's old place
     vertexShader:`attribute vec3 color; uniform float uSize; uniform float uScale; varying vec3 vC; varying float vPx; varying float vPad; ${mono ? MONO_GLSL : LIVE_GLSL}
       void main(){ vC = color;
         ${mono ? `{ vec3 wp = (modelMatrix * vec4(position, 1.0)).xyz;
@@ -917,7 +934,9 @@ function mergeSceneChunks() {
   gs.splice(sceneChunks.merged, K, m); sceneChunks.merged++;
   addSceneChunk(m);
 }
-function sceneMat() { const sp = view.scene_points; return pointMat({ size:(sp.voxel || 0.02) * opt("n_ssize"), vertexColors:true, square:true, opacity:opt("n_sop"), mono:true }); }
+// splat size / voxel. A desk map (1 mm voxels) holds one thin layer of points: discs one voxel wide leave gaps between them, 1.5 voxels close them
+const splatK = sp => opt("n_ssize") * (sp && sp.voxel && sp.voxel < 0.005 ? 1.5 : 1);
+function sceneMat() { const sp = view.scene_points; return pointMat({ size:(sp.voxel || 0.02) * splatK(sp), vertexColors:true, square:true, opacity:opt("n_sop"), mono:true }); }
 function addSceneChunk(g) { if (!opt("c_scene")) return; if (!gScene.userData.mat) gScene.userData.mat = sceneMat(); const p = new THREE.Points(g, gScene.userData.mat); p.userData.shared = true; gScene.add(p); }
 // display options changed: rebuild the chunk points with the new material (geometry is reused)
 function rebuildScene() { for (const c of [...gScene.children]) gScene.remove(c); if (gScene.userData.mat) gScene.userData.mat.dispose(); gScene.userData.mat = null; if (view && view.scene_points) for (const g of sceneChunks.geoms) addSceneChunk(g); invalidate(); }
@@ -959,7 +978,7 @@ function subSplatMat() {
     fragmentShader:SPLAT_FRAG, extensions:{ fragDepth:true } }));
 }
 function subMat() {
-  const sp = view && view.scene_points, vox = ((sp && sp.voxel) || 0.01) * opt("n_ssize");
+  const sp = view && view.scene_points, vox = ((sp && sp.voxel) || 0.01) * splatK(sp);
   const kind = quality === "high" && opt("n_sop") >= 1 && !WEAK_GPU ? "splat" : "square";   // weak GPU: squares (no discard, ~35 % less per point)
   if (sub.mat && sub.kind !== kind) { sub.mat.dispose(); sub.mat = null; }
   if (!sub.mat) {
@@ -1264,7 +1283,7 @@ octVis.tex.magFilter = octVis.tex.minFilter = THREE.NearestFilter; octVis.tex.ge
 const octUni = { sizeK:{ value:1.3 }, minPx:{ value:1.5 }, maxPx:{ value:matchMedia("(pointer: coarse)").matches ? 14 : 50 }, vis:{ value:octVis.tex }, nodes:{ value:null }, ceil:{ value:1e9 }, vox:{ value:0.02 }, g:{ value:32 }, depthL:{ value:5 },
                  pass:{ value:0 }, depth:{ value:null }, res:{ value:new THREE.Vector2(1, 1) }, near:{ value:0.05 }, far:{ value:500 }, band:{ value:1.5 } };
 // round splat fragment shader (octree map and High chunk map): pass 0 colour (+ paraboloid depth in High), pass 1 blended colour × weight
-const SPLAT_FRAG = `uniform float uPass; uniform sampler2D uDepth; uniform vec2 uRes; uniform float uNear; uniform float uFar; uniform float uBand; varying vec3 vC; varying float vR; varying float vZ;
+const SPLAT_FRAG = `uniform float uPass; uniform highp sampler2D uDepth; uniform vec2 uRes; uniform float uNear; uniform float uFar; uniform float uBand; varying vec3 vC; varying float vR; varying float vZ;
       void main(){ vec2 q = gl_PointCoord * 2.0 - 1.0; float r2 = dot(q, q); if (r2 > 1.0) discard;
         if (uPass < 0.5) {
           gl_FragColor = vec4(vC, 1.0);
@@ -1430,7 +1449,7 @@ function drawObjects() {  invalidate();
   gObjs.visible = true;
   gSub.visible = !!(view && view.scene_points && view.scene_points.submap && opt("c_scene"));
   if (view && view.scene_points && opt("c_scene")) {   // whole-scene 3D map points (walls, desks, floor)
-    const sp = view.scene_points, mat = () => pointMat({ size:(sp.voxel || 0.02) * opt("n_ssize"), vertexColors:true, square:true, opacity:opt("n_sop"), mono:true });
+    const sp = view.scene_points, mat = () => pointMat({ size:(sp.voxel || 0.02) * splatK(sp), vertexColors:true, square:true, opacity:opt("n_sop"), mono:true });
     if (sp.octree) {   // octree map: the level-of-detail pass (octUpdate) picks and fetches nodes every frame (node list: binary stream, else octree.json)
       if (!DELTA) loadOctree(sp.octree);
     } else if (sp.submap) {   // pose chunks: the list comes in the binary stream (section 8), else whole from view.json
@@ -2344,6 +2363,8 @@ setInterval(() => {
   b.style.background = held ? "rgba(240,160,32,.95)" : "rgba(229,72,77,.95)";
   b.style.display = "block";
 }, 250);
+// an arm run is level by its fixed base: re-levelling rebuilds the map, and an arm run keeps no frames to rebuild it from
+if (ARM_RUN) $("b_level").style.display = "none";
 $("b_level").onclick = () => { const b = $("b_level"); b.disabled = true; fetch("/api/level", PAM_POST).finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
 $("b_reset").onclick = () => { const b = $("b_reset"); b.disabled = true; fetch("/api/reset", PAM_POST).finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
 $("b_panel").onclick = () => togglePanel();
@@ -3395,7 +3416,7 @@ function lcamMesh(w, h) {
     vertexShader:`attribute float dep; uniform vec4 K; uniform vec2 sz; varying vec2 vUv; varying float vCut;
       void main(){ float d = abs(dep); vCut = dep > 0.0 ? 0.0 : 1.0; vUv = (position.xy + 0.5) / sz;
         gl_Position = projectionMatrix * modelViewMatrix * vec4((position.x - K.z) / K.x * d, (position.y - K.w) / K.y * d, d, 1.0); }`,
-    fragmentShader:`uniform sampler2D map; uniform sampler2D uLiveTex; varying vec2 vUv; varying float vCut;
+    fragmentShader:`uniform sampler2D map; uniform highp sampler2D uLiveTex; varying vec2 vUv; varying float vCut;
       void main(){ if (vCut > 0.0001 || texture2D(uLiveTex, vUv).g < 0.5) discard; gl_FragColor = vec4(texture2D(map, vUv).rgb, 1.0); }`,
     side:THREE.DoubleSide, polygonOffset:true, polygonOffsetFactor:-1, polygonOffsetUnits:-1 });
   const m = new THREE.Mesh(g, mat); m.frustumCulled = false; m.matrixAutoUpdate = false; m.visible = false;

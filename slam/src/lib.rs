@@ -14,12 +14,10 @@ pub mod register;
 pub mod stream;
 pub mod app;
 pub mod backend;
-#[cfg(feature = "rtabmap")]
-pub mod rtab;
 pub mod bufpool;
 pub mod simd;
 pub mod imu;
-// 루프 · 재위치 신경망 경로(MegaLoc 후보 · XFeat 검증 · 중력 고정 검증, docs/loop_closure_npu.md), 앱 연결은 lcnet
+// 루프 · 재위치 신경망 경로(MegaLoc 후보 · XFeat 검증 · 중력 고정 검증), 앱 연결은 lcnet
 pub mod lcnet;
 pub mod place;
 pub mod xfeat;
@@ -67,7 +65,7 @@ pub struct Frame {
 
 /// 위치 추적 영상: D435 왼쪽 적외선(글로벌 셔터) + 그 격자의 정렬 전 깊이(같은 노출에서 계산).
 /// cam.local = 컬러 몸체 → 적외선 광학 축이라 나오는 위치는 컬러 카메라 위치 그대로.
-/// 컬러(롤링 셔터, 깊이와 찍는 순간이 다름)보다 빠르게 돌린 녹화에서 위치가 덜 튐(docs/pose_issues.md "적외선 위치 추적")
+/// 컬러(롤링 셔터, 깊이와 찍는 순간이 다름)보다 빠르게 돌린 녹화에서 위치가 덜 튐
 #[derive(Clone)]
 pub struct Track {
     pub gray: Vec<u8>,

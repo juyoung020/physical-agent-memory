@@ -1,5 +1,5 @@
 // 원시 도형 · 상자 좁은 단계 (MuJoCo engine_collision_primitive.c / engine_collision_box.c).
-// 평면 · 구 · 캡슐 · 원기둥 · 상자. 연산 순서는 archive/rust/src/collision/{primitive,boxes}.rs 와 같다.
+// 평면 · 구 · 캡슐 · 원기둥 · 상자.
 // raw_* 는 con 이 가리키는 칸부터 쓰고 접촉 수를 돌려준다 (부르는 쪽이 con + n 을 넘긴다).
 #pragma once
 #include "collide_common.h"
@@ -7,7 +7,7 @@
 namespace pp {
 namespace PP_NS {
 
-// ---------------------------------------------------------------- 작은 벡터 도우미 (Rust math.rs 와 같은 순서)
+// ---------------------------------------------------------------- 작은 벡터 도우미
 PP_HD void cp_add3(real* r, const real* a, const real* b) {
   r[0] = a[0] + b[0]; r[1] = a[1] + b[1]; r[2] = a[2] + b[2];
 }
@@ -250,7 +250,7 @@ PP_HD int sphere_cylinder(const GModel& m, const W& d, PreContact* con, int g1, 
   return raw_sphere_sphere(con, margin, p1, m1, s1, vec, m2, zero);
 }
 
-// seg_weights 안의 끝 자르기 (Rust 의 closure)
+// seg_weights 안의 끝 자르기
 PP_HD void cp_seg_clamp(real* w, real s, real t, real s0, real s1) {
   if (t < 0) {
     w[0] = clip(s0, 0, 1);
@@ -504,7 +504,7 @@ PP_HD int capsule_box(const GModel& m, const W& d, PreContact* con, int g1, int 
 
   if (cltype == -4) return 0;
 
-  // 둘째 접촉 위치 (Rust 의 'skip 블록: break 로 빠져나간다)
+  // 둘째 접촉 위치 (break 로 빠져나간다)
   do {
     if (cltype >= 0 && cltype / 3 != 1) {
       int c1 = axisdir ^ clcorner;

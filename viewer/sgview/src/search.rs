@@ -1,4 +1,4 @@
-//! Text search over the objects of a memory folder, in one step (docs/search_direct.md).
+//! Text search over the objects of a memory folder, in one step.
 //!
 //! memmap (`--embed`) leaves one SigLIP2 image vector per object (`objects/O<id>_emb.bin`, 768 f32, unit length), kept in memory as one
 //! table ([`crate::objtable`]). A query is turned into a vector by the SigLIP2 text encoder and every object gets
@@ -20,7 +20,7 @@ pub const LOGIT_BIAS: f32 = -16.766876;
 pub const DIM_G: usize = 1536;
 const SCALE_G: f32 = 108.33;
 const LOGIT_BIAS_G: f32 = -15.98057;
-/// Default threshold on p (cosine 0.1006); a query with Hangul gets DIRECT_MIN_KO (cosine 0.0964): Korean queries score lower (docs/search_direct.md)
+/// Default threshold on p (cosine 0.1006); a query with Hangul gets DIRECT_MIN_KO (cosine 0.0964): Korean queries score lower
 pub const DIRECT_MIN: f32 = 0.004;
 pub const DIRECT_MIN_KO: f32 = 0.0025;
 /// SigLIP2-giant (RADIO object vectors × phrase table, docs/identity.md "Text search"): p threshold = cosine 0.05 for Latin and Hangul queries
@@ -35,7 +35,7 @@ const NAME_FALLOFF_G: f32 = 0.03;
 /// Token count the text encoder was trained with
 const TOKENS: usize = 64;
 /// Reading the query as a class name (text × text, no picture): constants read off 36 Korean / English queries against the 1,225 names of
-/// vocab/names.voc (docs/performance_log.md). Closest-name cosine minus the median cosine below which the query is no class name, and from which it surely is
+/// vocab/names.voc. Closest-name cosine minus the median cosine below which the query is no class name, and from which it surely is
 const NAME_GAP_LO: f32 = 0.06;
 const NAME_GAP_HI: f32 = 0.10;
 /// cosine distance from the closest name over which a name's share drops by e
@@ -120,7 +120,7 @@ impl TextEnc {
     /// `dir` holds `tokenizer.json` and `text_model_fp16.onnx` (or `text_model.onnx` for ONNX Runtime).
     /// `onnx`: run it with ONNX Runtime instead of the Rust encoder (`search-onnx` builds)
     pub fn load(dir: &Path) -> Result<TextEnc, String> {
-        // PC(search-onnx): ONNX Runtime 이 Rust 인코더보다 2.2 배 빠르다(docs/npu_models.md "글 인코더")
+        // PC(search-onnx): ONNX Runtime 이 Rust 인코더보다 2.2 배 빠르다
         Self::load_with(dir, cfg!(feature = "search-onnx"))
     }
 

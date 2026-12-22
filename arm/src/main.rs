@@ -1,10 +1,10 @@
-//! pam-arm: 팔 입력 → 온디바이스 장면 스트림(MMF1, docs/bridge.md "스트림 형식").
+//! pam-arm: 팔 입력 → 온디바이스 장면 스트림(MMF1, `slam::stream`).
 //!
 //! 장면마다 손목 카메라 사진, 그 순간의 관절값으로 구한 카메라 자세(FK, OpenCV 카메라 → 팔 받침 세계), 내부 파라미터, 깊이를 보낸다.
 //! 받는 쪽은 바뀌지 않은 온디바이스 물체 기억 · 뷰어다:
 //!
 //! ```text
-//! pam-arm --replay <기록> --depth da3file:<파일> | ondevice --stream - --max-depth 1.2 --out data/memory/desk --serve "8092 ..."
+//! pam-arm --replay <기록> --depth cam | ondevice --stream - --max-depth 1.2 --out data/memory/desk --serve "8092 ..."
 //! pam-arm --live --arm 192.168.219.106:7755 --depth <공급자> | ondevice --stream - ...   (--arm 바탕 주소: 상태 = 포트, 카메라 = +1; 쌍둥이 팔은 127.0.0.1:17755)
 //! pam-arm --sim arm/scenes/desk.txt --out - | ondevice --stream - --floor-z -0.015 ...   (시뮬: 모델 깊이, --depth gt 면 정답 깊이)
 //! pam-arm view arm/scenes/pick.txt --pick 0   (시뮬 훑기 + 집기를 ondevice 뷰어 8092 에 바로 띄움)
@@ -43,7 +43,6 @@ mod rscam;
 mod scan;
 mod servo;
 mod shapecheck;
-mod stereo;
 mod sweepkeys;
 mod sysid;
 mod twin;
@@ -96,7 +95,7 @@ fn usage() -> ! {
          pam-arm quality <장면> <기억 폴더> [--floor-z m] [--robot <MJCF>] [--depth-eval <json>]
          pam-arm view <장면> [--pick <id> [--pick-at mm]] [--depth <공급자>] [--port 8092] [--out <기억 폴더>] [--robot <MJCF>]
 \n         pam-arm (--replay <기록>... | --live [--arm host:port] | --sim <장면> [--pick <id> [--pick-at mm]] [--sim-save <폴더>]) [--robot <MJCF>] [--calib <json>]\n\
-         \x20       [--depth none|gt|da3file:<파일>|<모델>:<onnx>[#맞춤][+mvs]] [--out -|<파일>] [--every N]   (--sim 깊이 기본 = 모델 깊이)"
+         \x20       [--depth none|gt|cam|da3:<safetensors>[#raw|#scale]] [--out -|<파일>] [--every N]   (--sim 깊이 기본 = 모델 깊이)"
     );
     std::process::exit(2)
 }

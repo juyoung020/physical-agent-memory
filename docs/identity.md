@@ -44,7 +44,7 @@ Deviations from the official usage: none in preprocessing, resolution or the ada
 
 ## One RADIO pass for masks and identity
 
-With the RADIO → SAM 3 segmenter (the default, `seg.rs` `RadioSam3`) the segmenter's RADIO run, the photo stretched to 1152 × 1152, also gives the identity features: its spec selects the `dino_v3_7b` head (`#dino_v3_7b`), and right after the run `ident::from_vit` pools the head's 72 × 72 unit features 2 × 2 into a 36 × 36 grid (mean, unit length again) and propagates track labels on that grid (`gpu::vit::Prop`, `gpu/cuda/prop.cu`, radius 6 patches = the same share of the photo as radius 12 on the 40 × 30 grid) (`SegRaw::look` → `Frame::look`). A photo pixel (x, y) falls in patch (x · 36 / w, y · 36 / h). The identity side then loads and runs no RADIO of its own. With another segmenter (FastSAM, `--seg`) identity loads its own RADIO at the photo size (640 × 480, 40 × 30 patches) on first use and runs it on the `look` thread.
+With the RADIO → SAM 3 segmenter (`seg.rs` `RadioSam3`) the segmenter's RADIO run, the photo stretched to 1152 × 1152, also gives the identity features: its spec selects the `dino_v3_7b` head (`#dino_v3_7b`), and right after the run `ident::from_vit` pools the head's 72 × 72 unit features 2 × 2 into a 36 × 36 grid (mean, unit length again) and propagates track labels on that grid (`gpu::vit::Prop`, `gpu/cuda/prop.cu`, radius 6 patches = the same share of the photo as radius 12 on the 40 × 30 grid) (`SegRaw::look` → `Frame::look`). A photo pixel (x, y) falls in patch (x · 36 / w, y · 36 / h). The identity side then loads and runs no RADIO of its own. When the masks come from a file (`--seg-cache`) identity loads its own RADIO at the photo size (640 × 480, 40 × 30 patches) on first use and runs it on the `look` thread.
 
 On the four real recordings with RADIO → SAM 3 masks (stability 0.9, no mask cache):
 
@@ -65,7 +65,7 @@ RTX 3060, live desk, GPU shared with the segmenter and another job: 320x240 runs
 
 ## Names from the same RADIO pass
 
-`--embed radio` (the default when the segmenter is RADIO → SAM 3 and `models/siglip2-g/` holds the files below) names objects from the segmenter's RADIO run as well, so one RADIO pass a keyframe gives masks, identity and names; the SigLIP2-base photo encoder (`--embed <vision_model.onnx>`) does not run.
+`--embed radio` (the default on the PC; `off` leaves objects unnamed) names objects from the segmenter's RADIO run as well, so one RADIO pass a keyframe gives masks, identity and names. The Pi 5 board names objects with a SigLIP2-base photo encoder on its NPU (`--embed <file>.dxnn`).
 
 **Official usage.** RADIO's zero-shot path (NVlabs/RADIO README, `examples/zero_shot_imagenet.py`) compares the `siglip2-g` adaptor's summary with the SigLIP2-giant (`google/siglip2-giant-opt-patch16-384`) text embedding `encode_text(tokenizer(texts), normalize=True)`, by cosine. The summary is one vector for the whole photo; the adaptor's per-patch output is the teacher's last-layer patch tokens, the tokens SigLIP2's own pooling head (`vision_model.head`, a multihead attention pooling with one learned probe query, 16 heads, then LayerNorm and a residual MLP) turns into its image embedding.
 

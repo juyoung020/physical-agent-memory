@@ -1066,8 +1066,6 @@ dependencies = [
  "image",
  "lz4_flex",
  "mimalloc",
- "ndarray",
- "ort",
  "pam-gpu",
  "pam-infer",
  "rayon",
@@ -1154,7 +1152,6 @@ dependencies = [
  "half",
  "hmac-sha256",
  "image",
- "ort",
  "pam-gpu",
  "pam-infer",
  "pam-kin",
@@ -1707,7 +1704,6 @@ dependencies = [
 name = "slam"
 version = "0.1.0"
 dependencies = [
- "cc",
  "common",
  "image",
  "nalgebra",

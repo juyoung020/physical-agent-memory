@@ -1,6 +1,6 @@
 //! 위치 프로그램 갈아 끼우기: 같은 프로세스 처리 루프(pipeline `stream.rs`)는 이 trait 만 본다.
 //! 백엔드는 장면을 받아 장면 스트림 항목(`OutFrame`: 위치 · 플래그 · 컬러 · 깊이, 그래프 블록: 루프 보정 · 지도 합치기로 움직인 노드)을
-//! 넣은 차례대로 내놓는다. 형식과 좌표 약속은 docs/bridge.md "스트림 형식". 물체 기억 · 점 지도 · 뷰어는 백엔드와 상관없이 같다.
+//! 넣은 차례대로 내놓는다. 형식과 좌표 약속은 [`crate::stream`]. 물체 기억 · 점 지도 · 뷰어는 백엔드와 상관없이 같다.
 use crate::io::{FrameSource, Prep};
 use crate::stream::OutFrame;
 use crate::{Features, Frame};
@@ -39,13 +39,8 @@ impl SlamBackend for crate::app::Runner {
     }
 }
 
-/// 같은 프로세스 처리 루프용 백엔드와 장면 입력(원래 입력, 미리 할 일)을 연다. `rtabmap` 기능이면 원본 RTAB-Map(C++), 아니면 포팅판
+/// 같은 프로세스 처리 루프용 백엔드와 장면 입력(원래 입력, 미리 할 일)을 연다
 pub fn open(a: crate::app::Args) -> Result<(Box<dyn SlamBackend>, Box<dyn FrameSource>, Option<Prep>), String> {
-    #[cfg(feature = "rtabmap")]
-    return crate::rtab::open(a);
-    #[cfg(not(feature = "rtabmap"))]
-    {
-        let (r, src, prep) = crate::app::Runner::new(a, true, None)?;
-        Ok((Box::new(r), src, prep))
-    }
+    let (r, src, prep) = crate::app::Runner::new(a, true, None)?;
+    Ok((Box::new(r), src, prep))
 }

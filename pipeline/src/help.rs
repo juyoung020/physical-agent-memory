@@ -1,15 +1,15 @@
 //! `ondevice --help`: 명령 · 인자 전부를 한 화면에(인자를 고치면 여기도 함께 고친다)
 
 pub const HELP: &str = "\
-ondevice: object memory, point map and viewer from a camera stream (docs/setup.md, docs/bridge.md)
+ondevice: object memory, point map and viewer from a camera stream (docs/setup.md)
 
 USAGE
   ondevice --stream <file|-> --out <dir> [options]     scene stream (MMF1) from a file or a pipe (pam-arm)
   ondevice --tum <folder> --out <dir> [options]        TUM RGB-D folder
-  ondevice --slam \"<slam args>\" --out <dir> [options]  run the tracker in the same process (docs/bridge.md)
+  ondevice --slam \"<slam args>\" --out <dir> [options]  run the tracker in the same process (ondevice slam --help)
   ondevice view <memory dir> [viewer args]             viewer server only
   ondevice slam <slam args>                            tracker only
-  ondevice --embed-check <model> <photo dir> <vector file>
+  ondevice --embed-check <model> <photo dir> <vector file>  check photo vectors on the NPU (board)
   pam-arm live                                         live desk map from the real arm in one command (pam-arm live --help)
 
 INPUT
@@ -47,10 +47,10 @@ MAP
   --kf-store-mb MB       memory for kept keyframes
 
 MODELS (found in $ONDEVICE_MODELS or the repository's models/; `pam-arm models` lists them)
-  --seg <model>          segmenter (default RADIO + SAM 3: models/sam3; also a FastSAM-x .safetensors)
-  --conf X               mask score threshold (default 0.55 FastSAM, 0.35 otherwise)
-  --embed <model|radio|off>  photo vectors for names and search (default radio with RADIO + SAM 3)
-  --embed-jobs K         photo vector jobs in flight
+  --seg <model>          segmenter: a SAM 3 model folder (default models/sam3, behind RADIO), none, or a .dxnn (board)
+  --conf X               mask score threshold of the board segmenter (default 0.35)
+  --embed <radio|off>    object vectors for names and search (default radio; the board takes a .dxnn photo encoder)
+  --embed-jobs K         photo vector jobs in flight (board, default 3)
   --vocab <file>         name vectors (default vocab/siglip2-g/indoor.voc)
   --structural <file>    wall / floor / ceiling vectors (default vocab/siglip2-g/structural.voc)
   --follow <w>x<h>       follow the objects on every camera frame between masks: the segmenter's RADIO at this small size (e.g. 320x240; off by default)
@@ -68,7 +68,6 @@ THREADS AND TIMING
   --slow F               board emulation: slow worker threads by F
   --seg-cache <dir>      keep segmentation results (masks, identity features) per photo, or reuse them without a GPU
   --seg-cpu-ms M         board emulation: CPU time per cached segmentation
-  --seg-check N          compare segmentation pre/post-processing on N stream scenes, then exit
   --no-thermal           turn the thermal guard off (board); --thermal-cpu C, --thermal-npu C,
                          --thermal-file F, --thermal-npu-file F, --thermal-every S
 

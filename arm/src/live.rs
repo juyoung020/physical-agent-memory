@@ -2,7 +2,7 @@
 //!
 //! 이 실행 파일의 `--live --arm <주소> --depth cam --out -`(서보 · 카메라 서버를 읽기만) 표준 출력을 `ondevice` 의 표준 입력에
 //! 바로 잇고(셸 파이프 없음: cmd · PowerShell · bash 어디서나 같음), ondevice 는 책상 값
-//! (`--stream - --scene-vox 0.002 --floor-z −0.015 --min-depth 0.1 --max-depth 1.2 --serve <포트>`)으로 띄운다.
+//! (`--stream - --scene-vox 0.001 --floor-z −0.015 --min-depth 0.1 --max-depth 1.2 --serve <포트>`)으로 띄운다.
 //! ondevice 의 출력(표준 출력 · 오류)은 화면에 그대로 내면서 `data/logs/live_ondevice_<unix ms>.log` 에도 적는다(누가 어떻게 띄워도
 //! 남게, 가장 최근 KEEP_LOGS 개만 둔다).
 //! 둘 중 하나가 끝나면 다른 쪽도 끝낸다. 끝내기 신호는 ondevice 에 넘겨 기억 폴더를 저장하게 한다. `--` 뒤 인자는 ondevice 에 그대로 붙인다.
@@ -14,6 +14,9 @@ pub const HELP: &str = "pam-arm live [--arm host:port] [--port 8092] [--bind <ad
   live desk map from the real arm: reads the servo server (default 127.0.0.1:7755) and the camera server (port + 1),
   builds the memory in data/memory/desk and serves the viewer on http://127.0.0.1:8092/ (docs/setup.md, step 5);
   the map's output is also written to data/logs/live_ondevice_<unix ms>.log (the newest 20 kept)";
+
+/// 점 지도 칸(m): 책상 0.3 m 위 D435 의 화소 간격이 0.5 mm 라 2 mm 칸(시뮬 훑기 scan::VOX)은 본 것을 버린다. 점이 3 배쯤 늘고 결이 산다
+const VOX: f64 = 0.001;
 
 /// 남길 ondevice 로그 수
 const KEEP_LOGS: usize = 20;
@@ -101,7 +104,7 @@ pub fn ondevice_args(o: &Opt) -> Vec<String> {
         Some(b) => format!("{} --bind {b}", o.port),
         None => o.port.to_string(),
     };
-    let mut a: Vec<String> = ["--stream", "-", "--scene-vox", &crate::scan::VOX.to_string(), "--floor-z", &kin::DESK_Z.to_string(), "--min-depth", "0.1", "--max-depth", "1.2"]
+    let mut a: Vec<String> = ["--stream", "-", "--scene-vox", &VOX.to_string(), "--floor-z", &kin::DESK_Z.to_string(), "--min-depth", "0.1", "--max-depth", "1.2"]
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -188,7 +191,7 @@ mod tests {
         let o = parse(&v("live")).unwrap();
         assert_eq!((o.arm.as_str(), o.port, o.depth.as_str()), ("127.0.0.1:7755", 8092, "cam"));
         let a = ondevice_args(&o).join(" ");
-        assert!(a.starts_with("--stream - --scene-vox 0.002 --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out "), "{a}");
+        assert!(a.starts_with("--stream - --scene-vox 0.001 --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out "), "{a}");
         assert!(a.ends_with("--serve 8092"), "{a}");
         let o = parse(&v("live --port 8095 --bind 0.0.0.0 -- --embed none")).unwrap();
         assert!(ondevice_args(&o).join(" ").ends_with("--serve 8095 --bind 0.0.0.0 --embed none"));

@@ -31,7 +31,7 @@ enum Base {
 enum Group {
     /// 기본 파이프라인(RADIO → SAM 3 마스크 · RADIO DINOv3 정체 · RADIO SigLIP2-g 이름 · DA3 깊이 · AdaPoinTr 모양) + 팔 + 시뮬
     Default,
-    /// 기본이 아닌 길(`--seg` FastSAM, SigLIP2-base 사진 인코더 · 뷰어 글 검색)
+    /// 기본이 아닌 길(뷰어의 SigLIP2-base 글 탑)
     Optional,
 }
 
@@ -51,12 +51,11 @@ enum How {
     InRepo,
 }
 
-/// 바꾸는 법: 원본 텐서 이름 → 새 이름(None 이면 버림), 자료형 바꾸기, 머리 `__metadata__`
+/// 바꾸는 법: 원본 텐서 이름 → 새 이름(None 이면 버림), 자료형 바꾸기
 #[derive(Clone, Copy)]
 struct Conv {
     pick: fn(&str) -> Option<String>,
     cast: Option<&'static str>,
-    meta: &'static [(&'static str, &'static str)],
 }
 
 struct Item {
@@ -83,7 +82,6 @@ const SIGLIP2B: (&str, &str) = ("onnx-community/siglip2-base-patch32-256-ONNX", 
 const SO_ARM100: &str = "141aea7bcac2744d92998e30268c413202a56f96";
 /// AdaPoinTr PCN 가중치(PoinTr README 의 Google Drive 공개 링크, MIT)
 const ADAPOINTR_URL: &str = "https://drive.usercontent.google.com/download?id=17pE2U2T2k4w1KfmDbL6U-GkEwD-duTaF&export=download&confirm=t";
-const FASTSAM_URL: &str = "https://github.com/ultralytics/assets/releases/download/v8.3.0/FastSAM-x.pt";
 /// 리눅스 ONNX Runtime(공식 릴리스, MIT): ort 크레이트가 실행 때 읽는 판(common::ort::MIN_MINOR 이상)
 const ORT_TGZ: (&str, u64, &str) = ("https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-linux-x64-1.31.0.tgz", 11408003, "cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57");
 
@@ -102,24 +100,11 @@ const RADIO_ADAPTORS: Conv = Conv {
         }
     },
     cast: Some("F16"),
-    meta: &[],
 };
 /// SigLIP2-giant → 사진 풀링 머리 · 로짓 배율 · 치우침(이름 · F32 그대로)
-const SIGLIP2G_HEAD: Conv = Conv { pick: |n| (n.starts_with("vision_model.head.") || n == "logit_scale" || n == "logit_bias").then(|| n.to_string()), cast: None, meta: &[] };
+const SIGLIP2G_HEAD: Conv = Conv { pick: |n| (n.starts_with("vision_model.head.") || n == "logit_scale" || n == "logit_bias").then(|| n.to_string()), cast: None };
 /// AdaPoinTr 학습 체크포인트 → 모델 가중치: `base_model.*` 의 앞 `base_model.` 를 떼고, 배치 정규화 횟수(num_batches_tracked)는 버림. F32 그대로
-const ADAPOINTR: Conv = Conv { pick: |n| n.strip_prefix("base_model.").filter(|r| !r.ends_with("num_batches_tracked")).map(str::to_string), cast: None, meta: &[] };
-/// Ultralytics FastSAM-x.pt(모듈째 저장, F16) → `model.*` 가중치 F32. 학습 횟수(num_batches_tracked)와 검출 머리의 고정 값
-/// (격자 anchors · strides · stride, DFL 의 0..15 고정 합성곱)은 버림(추론 코드가 스스로 만듦)
-const FASTSAM: Conv = Conv {
-    pick: |n| {
-        let r = n.strip_prefix("model.")?;
-        let fixed = ["num_batches_tracked", "anchors", "strides", "stride", "dfl.conv.weight"];
-        (r.starts_with("model.") && !fixed.iter().any(|f| r.ends_with(f))).then(|| r.to_string())
-    },
-    cast: Some("F32"),
-    meta: &[("source", "FastSAM-x.pt (Ultralytics v8.3.0 release)"), ("bn_eps", "0.001")],
-};
-
+const ADAPOINTR: Conv = Conv { pick: |n| n.strip_prefix("base_model.").filter(|r| !r.ends_with("num_batches_tracked")).map(str::to_string), cast: None };
 const STL: [(&str, u64, &str); 13] = [
     ("base_motor_holder_so101_v1.stl", 1877084, "8cd2f241037ea377af1191fffe0dd9d9006beea6dcc48543660ed41647072424"),
     ("base_so101_v2.stl", 471584, "bb12b7026575e1f70ccc7240051f9d943553bf34e5128537de6cd86fae33924d"),
@@ -206,9 +191,7 @@ fn items() -> Vec<Item> {
         Item { rel: "vocab/siglip2-g/structural.voc".into(), base: Repo, group: Default, size: 49225, sha256: "504ec5098fa9eabf0ed32499a555cd51a925312b1a7b3cb11d7efff1dc7acc7d", how: How::InRepo, what: "structure names encoded by the SigLIP2-giant text tower" },
         Item { rel: "depth/da3_large.safetensors".into(), base: Models, group: Default, size: 1643843860, sha256: "739905c423cf0d6ccaf9e61a8401d82ba1ac32d7f4d3ee6dca8f92b377633f64", how: How::Url(hf(DA3.0, DA3.1, "model.safetensors")), what: "Depth Anything 3 (sim depth; the real arm uses the D435 depth)" },
         Item { rel: "complete/adapointr_pcn.safetensors".into(), base: Models, group: Default, size: 130025908, sha256: "e37d5319052b0efbf7c3f2a04e2cb4bd667164a63fe444d1007d9dac466efc19", how: How::Torch(ADAPOINTR_URL.into(), ADAPOINTR), what: "AdaPoinTr PCN shape completion (from AdaPoinTr_PCN.pth)" },
-        Item { rel: "fastsam/FastSAM-x.safetensors".into(), base: Models, group: Optional, size: 289232636, sha256: "fa75949e2a4d201d2c63991d1c9f1cd847664b5705180a6229c1ad09263336c9", how: How::Torch(FASTSAM_URL.into(), FASTSAM), what: "FastSAM-x segmenter (--seg)" },
-        Item { rel: "siglip2-base-patch32-256/vision_model.onnx".into(), base: Models, group: Optional, size: 378478689, sha256: "0ddb7507cfcb54c2cd503029949add9dc6586de67164bb69c2c09588cdcc9719", how: How::Url(hf(SIGLIP2B.0, SIGLIP2B.1, "onnx/vision_model.onnx")), what: "SigLIP2-base photo encoder (names with --seg FastSAM)" },
-        Item { rel: "siglip2-base-patch32-256/text_model_fp16.onnx".into(), base: Models, group: Optional, size: 564862230, sha256: "3f8149272095410332433ca84f2c99611ed4679429eff43fbf3983ea15664ef3", how: How::Url(hf(SIGLIP2B.0, SIGLIP2B.1, "onnx/text_model_fp16.onnx")), what: "SigLIP2-base text tower (viewer text search)" },
+        Item { rel: "siglip2-base-patch32-256/text_model_fp16.onnx".into(), base: Models, group: Optional, size: 564862230, sha256: "3f8149272095410332433ca84f2c99611ed4679429eff43fbf3983ea15664ef3", how: How::Url(hf(SIGLIP2B.0, SIGLIP2B.1, "onnx/text_model_fp16.onnx")), what: "SigLIP2-base text tower (viewer text search of memories made on the board)" },
         Item { rel: "siglip2-base-patch32-256/tokenizer.json".into(), base: Models, group: Optional, size: 34363039, sha256: "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322", how: How::Url(hf(SIGLIP2B.0, SIGLIP2B.1, "tokenizer.json")), what: "SigLIP2 tokenizer (viewer text search)" },
     ];
     // 리눅스만: 윈도우는 ONNX Runtime 이 실행 파일에 들어 있다
@@ -220,7 +203,7 @@ fn items() -> Vec<Item> {
             size: 29345384,
             sha256: "469849977cb60744ea160927e1a3a0643fd4c55c0aff743251c6d293402e334e",
             how: How::TarMember(ORT_TGZ.0.into(), ORT_TGZ.1, ORT_TGZ.2, "onnxruntime-linux-x64-1.31.0/lib/libonnxruntime.so.1.31.0"),
-            what: "ONNX Runtime 1.31.0 for Linux (ONNX models: viewer text search, --seg FastSAM photo vectors)",
+            what: "ONNX Runtime 1.31.0 for Linux (viewer text search)",
         });
     }
     for (f, size, sha) in STL {
@@ -291,7 +274,7 @@ fn check(v: &[String]) -> Result<(), String> {
     let mut missing = 0usize;
     let mut need = 0u64;
     for g in [Group::Default, Group::Optional] {
-        println!("{}", if g == Group::Default { "-- default pipeline, arm and sim --" } else { "-- optional (other segmenter, viewer text search) --" });
+        println!("{}", if g == Group::Default { "-- default pipeline, arm and sim --" } else { "-- optional (viewer text search) --" });
         for it in items().iter().filter(|it| it.group == g) {
             let p = present(it);
             if p.is_none() && g == Group::Default {
@@ -455,14 +438,14 @@ fn hint(u: &str, e: String) -> String {
     }
 }
 
-/// 바꾼 텐서들을 쓰고(자료형 바꾸기 · 머리 메타) 크기 · sha256 확인
+/// 바꾼 텐서들을 쓰고(자료형 바꾸기) 크기 · sha256 확인
 fn finish(dest: &Path, mut ts: Vec<st::Tensor>, c: &Conv, it: &Item) -> Result<PathBuf, String> {
     if let Some(to) = c.cast {
         for t in &mut ts {
             st::cast(t, to)?;
         }
     }
-    st::write(dest, ts, c.meta)?;
+    st::write(dest, ts)?;
     let size = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
     let sha = net::sha256_file(dest)?;
     if (it.size > 0 && size != it.size) || (!it.sha256.is_empty() && sha != it.sha256) {
