@@ -365,22 +365,31 @@ function onFollow(list) {
   placeFol();
 }
 function placeFol() { for (const [id, f] of fol) { const o = objs.get(id); if (o) f.g.position.set(...folOff(o)); } }
-const heldObj = o => !!(grasp && o && o.id === grasp.id && o.carry);
+// the grasp is known before the map has processed it (segmentation takes ~2 s a frame, a quick carry is over by then): until view.json
+// gives the object a carry pose, grasp.from (its pose when the jaws closed) stands in for it, and its map points at the old place are hidden
+const heldFrom = o => o.carry || (grasp && grasp.from) || null;
+const heldObj = o => !!(grasp && o && o.id === grasp.id && heldFrom(o));
 function heldMove(from) { return from ? graspCur.m.clone().multiply(poseMat(from).invert()) : new THREE.Matrix4(); }
-function heldPos(o, p) { return heldObj(o) ? new THREE.Vector3(...p).applyMatrix4(heldMove(o.carry)).toArray() : fol.has(o.id) ? p.map((v, i) => v + folOff(o)[i]) : p; }
+function heldPos(o, p) { return heldObj(o) ? new THREE.Vector3(...p).applyMatrix4(heldMove(heldFrom(o))).toArray() : fol.has(o.id) ? p.map((v, i) => v + folOff(o)[i]) : p; }
 function placeHeld() {   // the held object's groups to its pose now
   const o = grasp && objs.get(grasp.id), ent = o && plyCache.get("p" + o.id);
-  gHeldPts.matrix.copy(heldObj(o) ? heldMove(ent && ent.gcarry) : new THREE.Matrix4()); gXrayHeld.matrix.copy(gHeldPts.matrix); gXrayHeld.matrixWorldNeedsUpdate = true;
-  const mb = heldObj(o) ? heldMove(o.carry) : new THREE.Matrix4();
+  gHeldPts.matrix.copy(heldObj(o) ? heldMove((ent && ent.gcarry) || (grasp && grasp.from)) : new THREE.Matrix4()); gXrayHeld.matrix.copy(gHeldPts.matrix); gXrayHeld.matrixWorldNeedsUpdate = true;
+  const mb = heldObj(o) ? heldMove(heldFrom(o)) : new THREE.Matrix4();
+  liveUni.held.value = heldObj(o) && grasp.at ? 1 : 0;   // until it is let go: the map chunks without its points come a little after its carry pose
+  if (liveUni.held.value) { liveUni.heldC.value.set(...grasp.at); liveUni.heldH.value.set(...grasp.ext).multiplyScalar(0.5); }
   gHeldBox.matrix.copy(mb); gHeldCls.matrix.copy(mb);
   for (const g of [gHeldPts, gHeldBox, gHeldCls]) g.matrixWorldNeedsUpdate = true;
 }
+const EARLY_KEEP_MS = 8000;
 function onGrasp(g) {
   const was = grasp ? grasp.id : null;
   // 놓음: view 의 그 물체가 아직 carry(들고 있을 때 쓴 자세)를 가지면 마지막 집은 자세를 그대로 둔다 — 지우면 물체가 carry 자리로 되돌아갔다가
   // 새 view 에서 놓은 자리로 다시 뛴다. carry 없는 view 가 오면 applyView 가 지움
-  if (!g && grasp) { const o = objs.get(grasp.id); if (o && o.carry) { grasp.released = true; return; } }
+  // carry 가 아직 없던 이른 쥠도 같다: 지도가 옮긴 자리를 담은 view 가 올 때까지(길어도 EARLY_KEEP_MS) 놓은 자세를 둔다
+  if (!g && grasp) { const o = objs.get(grasp.id); if (o && heldFrom(o)) { if (!grasp.released) { grasp.released = performance.now(); } releaseHeld(); return; } }
+  const kept = g && grasp && !grasp.released && grasp.id === g.id ? grasp : null;
   grasp = g || null;
+  if (grasp) { const o = objs.get(grasp.id); [grasp.at, grasp.ext] = kept ? [kept.at, kept.ext] : o && !o.carry ? [[...o.pos], [...o.extent]] : [null, null]; grasp.done = !!(kept && kept.done) || !!(o && o.carry); }
   if (grasp) {
     const m = poseMat(grasp), p = new THREE.Vector3(), q = new THREE.Quaternion(), s = new THREE.Vector3(); m.decompose(p, q, s);
     graspTgt.p.copy(p); graspTgt.q.copy(q);
@@ -392,7 +401,9 @@ function onGrasp(g) {
 // 놓은 뒤 남겨 둔 집은 자세: 그 물체가 carry 없이(놓은 자리로) 온 view 에서 지움
 function releaseHeld() {
   if (!grasp || !grasp.released) return;
-  const o = objs.get(grasp.id); if (o && o.carry) return;
+  const o = objs.get(grasp.id); if (o && o.carry) { grasp.done = true; return; }
+  // 이른 쥠: 지도가 이 옮김을 아직 처리하지 않았으면(carry 를 본 적 없고 자리도 그대로) 기다림
+  if (o && !grasp.done && grasp.at && Math.hypot(...o.pos.map((v, i) => v - grasp.at[i])) < 0.01 && performance.now() - grasp.released < EARLY_KEEP_MS) return;
   grasp = null; graspCur.id = null; queueObjects(); placeHeld();
 }
 
@@ -588,10 +599,12 @@ const monoUni = { on:{ value:1 }, cut:{ value:1 }, zlo:{ value:0 }, zhi:{ value:
                   boxC:{ value:Array.from({ length:OBJ_BOXES }, () => new THREE.Vector4()) }, boxH:{ value:Array.from({ length:OBJ_BOXES }, () => new THREE.Vector4()) } };
 // Live map: only where something changed since the camera came to rest (the worker's changed pixels: a hand, an object that came, went or moved)
 // the live surface replaces the map; everywhere else the map stays as it is. uLiveTex: R = depth (m), G = changed.
-const liveUni = { on:{ value:0 }, tex:{ value:null }, K:{ value:new THREE.Vector4(1, 1, 0, 0) }, sz:{ value:new THREE.Vector2(1, 1) }, view:{ value:new THREE.Matrix4() } };
-const liveUniforms = () => ({ uLive:liveUni.on, uLiveTex:liveUni.tex, uLiveK:liveUni.K, uLiveSz:liveUni.sz, uLiveView:liveUni.view });
-const LIVE_GLSL = `uniform float uLive; uniform sampler2D uLiveTex; uniform vec4 uLiveK; uniform vec2 uLiveSz; uniform mat4 uLiveView;
-  bool liveCut(vec3 p){ if (uLive < 0.5) return false; vec3 c = (uLiveView * vec4(p, 1.0)).xyz; if (c.z < 0.05) return false;
+const liveUni = { on:{ value:0 }, tex:{ value:null }, K:{ value:new THREE.Vector4(1, 1, 0, 0) }, sz:{ value:new THREE.Vector2(1, 1) }, view:{ value:new THREE.Matrix4() },
+  held:{ value:0 }, heldC:{ value:new THREE.Vector3() }, heldH:{ value:new THREE.Vector3() } };   // held*: old place of the object just gripped, hidden until the map lifts its points
+const liveUniforms = () => ({ uHeld:liveUni.held, uHeldC:liveUni.heldC, uHeldH:liveUni.heldH, uLive:liveUni.on, uLiveTex:liveUni.tex, uLiveK:liveUni.K, uLiveSz:liveUni.sz, uLiveView:liveUni.view });
+const LIVE_GLSL = `uniform float uHeld; uniform vec3 uHeldC; uniform vec3 uHeldH; uniform float uLive; uniform sampler2D uLiveTex; uniform vec4 uLiveK; uniform vec2 uLiveSz; uniform mat4 uLiveView;
+  bool heldCut(vec3 p){ vec3 d = p - uHeldC; return uHeld > 0.5 && abs(d.x) < uHeldH.x + 0.008 && abs(d.y) < uHeldH.y + 0.008 && d.z > 0.006 - uHeldH.z && d.z < uHeldH.z + 0.02; }
+  bool liveCut(vec3 p){ if (heldCut(p)) return true; if (uLive < 0.5) return false; vec3 c = (uLiveView * vec4(p, 1.0)).xyz; if (c.z < 0.05) return false;
     vec2 q = floor(vec2(uLiveK.x * c.x / c.z + uLiveK.z, uLiveK.y * c.y / c.z + uLiveK.w) + 0.5); if (q.x < 0.0 || q.y < 0.0 || q.x >= uLiveSz.x || q.y >= uLiveSz.y) return false;
     vec2 t = texture2D(uLiveTex, (q + 0.5) / uLiveSz).rg; return t.g > 0.5 && abs(t.r) > 0.05 && c.z < abs(t.r) + 0.015; }`;
 const MONO_GLSL = LIVE_GLSL + `uniform float uMono; uniform float uObjCut; uniform float uMapCeil; uniform float uMapFloor; uniform float uZlo; uniform float uZhi; uniform float uNBox; uniform vec4 uBoxC[${OBJ_BOXES}]; uniform vec4 uBoxH[${OBJ_BOXES}];
@@ -613,7 +626,7 @@ function pointMat({ size, color = 0xffffff, vertexColors = false, rim = 0, opaci
   // Coverage is analytic and symmetric around the true radius (the point quad is padded by 1.5 px), so the outline is smooth
   // at any size instead of being cut at the quad edge.
   return new THREE.ShaderMaterial({
-    uniforms:{ uSize:{ value:size }, uColor:{ value:new THREE.Color(color) }, uRim:{ value:rim }, uOpacity:{ value:opacity }, uScale:pointUniforms.scale, ...(mono ? monoUniforms() : liveUniforms()) },
+    uniforms:{ uSize:{ value:size }, uColor:{ value:new THREE.Color(color) }, uRim:{ value:rim }, uOpacity:{ value:opacity }, uScale:pointUniforms.scale, ...(mono ? monoUniforms() : { ...liveUniforms(), uHeld:{ value:0 } }) },   // object points are never hidden by the held object's old place
     vertexShader:`attribute vec3 color; uniform float uSize; uniform float uScale; varying vec3 vC; varying float vPx; varying float vPad; ${mono ? MONO_GLSL : LIVE_GLSL}
       void main(){ vC = color;
         ${mono ? `{ vec3 wp = (modelMatrix * vec4(position, 1.0)).xyz;

@@ -2689,6 +2689,11 @@ fn put_down(id: u32, put: Option<(M3, V3)>, pw: Option<&mut PtsWorker>) {
     }
 }
 
+/// 화면에 쥔 것으로 보일 물체: 처리한 쥠, 없으면 장면에 실려 온 기억 id(모르면 None)
+fn shown_held(done: Option<u32>, want: u32) -> Option<u32> {
+    done.or(Some(want).filter(|&w| w != slam::stream::GRASP_ANY))
+}
+
 fn early_pose(pp: &Path, sf: &stream::StreamFrame) -> Option<(M3, [f64; 3])> {
     let (rc, rs) = rate_tick();
     let (fix, z0v) = (*POSE_FIX.lock().unwrap())?;
@@ -2717,10 +2722,15 @@ fn early_pose(pp: &Path, sf: &stream::StreamFrame) -> Option<(M3, [f64; 3])> {
         j["arm"] = json!({"q": sf.joints, "R": fix, "pos": [0.0, 0.0, -z0v], "t": sf.t});
     }
     // 쥔 물체: 기억의 물체 id 와 지금 물체 틀 자세(뷰어는 view.json 의 carry 자세로 쓴 점 · 상자를 지금 자세로 옮겨 그림)
-    if let (Some(g), Some(id)) = (&sf.grasp, *HELD_VIEW.lock().unwrap()) {
-        if let Some((r, p)) = rp {
+    // 처리(분할)는 장면당 2 초 안팎이라 실물의 빠른 옮김(2 초)이 끝난 뒤에야 쥠을 안다: 쥔 물체 번호가 장면에 실려 오면(GRASP_MEM_ID)
+    // 처리를 기다리지 않고 그 번호와 쥔 첫 자세(from)를 바로 보낸다. 처리한 쥠(HELD_VIEW)이 생기면 그 번호가 이긴다
+    if let (Some(g), Some((r, p))) = (&sf.grasp, rp) {
+        if let Some(id) = shown_held(*HELD_VIEW.lock().unwrap(), mem_grasp(*g, sf.flags).id) {
             let (orr, op) = grasp_pose(&r, &p, g);
             j["grasp"] = json!({"id": id, "R": orr, "p": op});
+            if let Some(h) = HOLD_SEEN.lock().unwrap().filter(|h| h.open) {
+                j["grasp"]["from"] = json!({"R": h.first.0, "p": h.first.1});
+            }
         }
     }
     out::write_direct(pp, out::json_bytes(&j));
@@ -4617,7 +4627,15 @@ fn catch_up(a: &Args, k: [f64; 4], rb: &mut Rebuilt, newer: Snap) {
 
 #[cfg(test)]
 mod surface_tests {
-    use super::{Instant, seg_rate};
+    use super::{Instant, seg_rate, shown_held};
+
+    #[test]
+    fn a_named_grasp_shows_before_it_is_processed() {
+        let any = slam::stream::GRASP_ANY;
+        assert_eq!(shown_held(None, 6), Some(6));
+        assert_eq!(shown_held(Some(9), 6), Some(9));
+        assert_eq!((shown_held(None, any), shown_held(Some(9), any)), (None, Some(9)));
+    }
 
     #[test]
     fn seg_rate_counts_finished_in_the_window() {
