@@ -536,7 +536,7 @@ pub const HINT_COS: f32 = 0.4;
 /// 트랙 힌트 물체가 관측과 떨어져도 되는 거리(m, 두 크기 대각선 절반 너머): 키프레임 사이 손이 옮기는 만큼
 pub const HINT_REACH: f64 = 0.08;
 pub const FIND_COS: f32 = 0.45;
-/// 옮겨짐 잇기: 새 물체 생김새와 옛 물체 기록의 가장 높은 코사인(본 방향이 비슷하면 조금 더 쳐 줌)
+/// 옮겨짐 잇기: 새 물체 생김새와 옛 물체 기록의 가장 높은 코사인
 pub const MOVE_COS: f32 = 0.7;
 /// 들고 간 물체의 새 자리 물체: 덮이기 시작한 때보다 이만큼(초) 먼저 처음 보인 것까지(손이 들어오는 장면 사이 여유)
 const COVER_LEAD: f64 = 0.5;
@@ -2285,7 +2285,7 @@ impl Memory {
             why("새 자리가 전에 빈 곳으로 안 보임");
             return None;
         }
-        // 생김새: 새 물체 기록과 옛 물체 기록의 가장 높은 코사인(본 방향이 비슷한 기록을 조금 더 쳐 줌). 둘 다 있을 때만
+        // 생김새: 새 물체 기록과 옛 물체 기록의 가장 높은 코사인. 둘 다 있을 때만
         let Some((s, _)) = best_rec(a, b) else {
             why(&format!("기록 없음 {} · {}", a.gallery.len(), b.gallery.len()));
             return None;
@@ -2625,12 +2625,12 @@ fn move_dbg(a: &Obj, b: &Obj, why: &str) {
         br.map_or("-".into(), |x| format!("{:.3}", x.0)), sig.map_or("-".into(), |x| format!("{x:.3}")), a.gallery.len(), b.gallery.len(), a.extent.map(r2), b.extent.map(r2), a.n_obs, b.n_obs);
 }
 
-/// 옮겨짐 잇기의 생김새 점수: 옛 물체 a 의 기록 × 새 물체 b 의 기록 코사인에 본 방향이 비슷한 짝을 조금(최대 0.05) 더함 → (점수, a 의 기록 번호)
+/// 옮겨짐 잇기의 생김새 점수: 옛 물체 a 의 기록 × 새 물체 b 의 기록 가장 높은 코사인 → (점수, a 의 기록 번호)
 fn best_rec(a: &Obj, b: &Obj) -> Option<(f32, usize)> {
     let mut best: Option<(f32, usize)> = None;
     for (i, r) in a.gallery.iter().enumerate() {
         for q in &b.gallery {
-            let s = crate::ident::dot(&r.proto, &q.proto) + 0.05 * crate::geom::dot(&r.dir, &q.dir).max(0.0) as f32;
+            let s = crate::ident::dot(&r.proto, &q.proto);
             if best.is_none_or(|(bs, _)| s > bs) {
                 best = Some((s, i));
             }
