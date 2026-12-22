@@ -1,6 +1,6 @@
 //! 장면 입력(--slam · --stream): 위치 프로그램이 보내는 장면(위치·컬러·깊이)과 그 사이에 끼어 오는 그래프 블록(새로 생기거나 움직인 지도 노드 위치).
 //! 같은 프로세스의 위치 프로그램(--slam)은 메모리 큐로, 녹화·파이프(--stream)는 바이트 스트림으로 온다. 형식·읽기는 `slam::stream` 하나를 쓰고,
-//! 여기서는 둘 다 같은 함수로 `StreamFrame` 을 만든다. 형식과 좌표 약속은 docs/bridge.md "스트림 형식".
+//! 여기서는 둘 다 같은 함수로 `StreamFrame` 을 만든다. 형식과 좌표 약속은 `slam::stream`.
 use crate::geom::*;
 pub use slam::stream::{GRAVITY, HELD, LOST, MAP_CORRECTED, NEW_MAP, NO_MAP, PROVISIONAL, UNCERTAIN};
 use slam::stream::OutFrame;

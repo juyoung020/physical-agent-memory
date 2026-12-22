@@ -1,6 +1,6 @@
 //! Pi 5 + DX-M1: DXRT 3.4 C API(`dxrt_c_api.h`) — NPU 모델 하나 열기·돌리기와 런타임 설정.
 //! 설정은 [`Config`] 하나로 모은다(명령줄 `--seg-npu` · `--embed-npu` · `--npu-buffers` · `--npu-nfh` ·
-//! `--npu-profile` · `--npu-ort`). 무엇을 왜 골랐는지는 docs/npu_models.md "DXRT 설정".
+//! `--npu-profile` · `--npu-ort`).
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::Relaxed};
 
@@ -120,7 +120,7 @@ unsafe extern "C" {
 
 /// NPU 모델 하나: 입력 바이트 그대로(u8 NHWC 또는 f32), 출력은 모든 텐서를 이어 붙인 f32 버퍼.
 /// 출력은 받을 쪽 버퍼를 올릴 때(`run_into` · `submit`) 함께 넘겨 DXRT 가 거기에 바로 쓴다(DXRT 안 버퍼 → 우리 버퍼 memcpy 없음:
-/// `dxrt_engine_wait` 는 출력 포인터가 있으면 텐서마다 memcpy, NULL 이면 건너뜀 — libdxrt 3.4.0 디스어셈블로 확인, docs/threads_npu.md)
+/// `dxrt_engine_wait` 는 출력 포인터가 있으면 텐서마다 memcpy, NULL 이면 건너뜀 — libdxrt 3.4.0 디스어셈블로 확인)
 pub struct Engine {
     e: *mut c_void,
     /// 출력 전체 바이트(텐서를 이어 붙임)

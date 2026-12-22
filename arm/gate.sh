@@ -6,7 +6,7 @@
 #   은 이 실행만의 것이라 다른 실행과 겹치지 않는다.
 #   KEEP=1 이면 스트림(장면당 0.4–1 GB)을 남긴다. 기본은 잰 뒤 이 실행이 만든 스트림만 지운다.
 # 결과: data/gate/<시각>.tsv(한 줄 = 장면 · 깊이) 와 화면 표.
-# 판정: 기준선 BASE(기본 arm/gate_baseline.tsv = docs/map_audit.md "Regression gate baseline" 표)와 장면 · 깊이마다 docs/map_audit.md
+# 판정: 기준선 BASE(기본 arm/gate_baseline.tsv = docs/gate.md "Baseline" 표)와 장면 · 깊이마다 docs/gate.md
 #   "Pass rule" 대로 견준다. 스캔이 실패하거나 한 줄이라도 규칙을 어기면 그 줄을 찍고 끝 코드 1.
 set -u
 BIN=${BIN:-target/release}

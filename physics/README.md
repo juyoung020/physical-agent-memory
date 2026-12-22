@@ -189,6 +189,5 @@ From 16 worlds up each thread keeps its world in local memory at a small capacit
 ## Layout
 
 - `include/pamphys/` public headers, `src/` engine, host, kernels and planner, `tools/` verification and benchmarks, `refdump/` MuJoCo C dump (test only), `tests/scen/` scenarios.
-- `archive/rust/` the first Rust port (model compiler and Newton bit-identical to MuJoCo), kept as a porting reference.
 
 Real desk scene from PAM memory (`tests/pam_desk/scene.txt`, 20 objects, start pose = the arm's rest pose, desk z = -0.015), `../target/physics/pp_plan_scene`: vertical approach only 5 of 20 objects pass, with automatic tilt 13 of 20. Objects beyond 0.55 m are reported as `PP_UNREACHABLE`; the remaining failures are neighbours touched while closing in dense clutter and near-vertical waypoints at 0.30-0.38 m.

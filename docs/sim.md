@@ -187,34 +187,23 @@ While the gripper holds an object, the memory carries it with the gripper as one
 | Provider | Depth sent |
 |---|---|
 | `gt` | Ground-truth depth from the renderer. Simulation only. |
-| `da3:<safetensors>[#fit][+mvf]` | Depth Anything 3 any-view ViT-L over the current wrist photo, up to 7 earlier ones and their FK camera poses, fitted to the desk plane, then cleaned ([below](#depth-anything-3-da3)). PAM's own CUDA kernels ([gpu.md](gpu.md)). |
-| `<model>:<onnx>[#fit][+mvs]` | A monocular depth model, fitted to the desk plane, optionally corrected from earlier wrist photos. This is the path the real arm uses. MoGe-2 ViT-B runs on PAM's own CUDA kernels with the weights read from the ONNX file ([gpu.md](gpu.md)); the other models run through ONNX Runtime (DirectML). |
+| `da3:<safetensors>[#fit]` | Depth Anything 3 any-view ViT-L over the current wrist photo, up to 7 earlier ones and their FK camera poses, fitted to the desk plane, then cleaned ([below](#depth-anything-3-da3)). PAM's own CUDA kernels ([gpu.md](gpu.md)). |
 | `cam` | The depth camera's own depth (`--live` with a depth camera server, such as a D435 on the wrist): the camera server sends it aligned to the photo after the JPEG (`depth_bytes` in the frame header, u16 mm per photo pixel, 0 = unknown). No model and no desk fit; a pixel is dropped unless 4 of its 8 neighbours lie within 3 % of its depth (stereo mismatches, flying edge points), and a frame with less than 25 % valid pixels goes without depth (the camera is closer than its 15 cm minimum, as in the rest pose, and the few left are mismatches that land tens of centimetres under the desk). `--replay` of a depth camera recording (`d_<n>.u16` next to each `f_<n>.jpg`) sends that depth the same way. In the sim (`--sim`, `scan`) it is the true depth made to look like a D435's (`depth::d435_sim`): nothing farther than 3 m and, nearer than 170 mm, nothing but a few 8 × 8 patches (3 % of the patches, 40 % of their pixels) of false depth 170–570 mm, as the real D435 gives there (1.1 % of the pixels of a photo 7 cm above the desk; a bottle cap 10–14 cm away read 94 mm under the desk), 70 % of dark pixels (brightness under 40, as black foam) dropped, the band only the left infrared eye sees beside a nearer surface (50 mm baseline) dropped, and half of the edge pixels set between the near and far depth; a scan skips the frames that go without depth. |
 | `none` | No depth. |
 
-`--sim`, `pam-arm view`, `pam-arm scan` and the real arm default to `da3:models/depth/da3_large.safetensors#scale`; `--depth gt` sends the true depth. `--replay` and `--live` send no depth unless `--depth` is given.
+`--sim`, `pam-arm view` and `pam-arm scan` default to `da3:models/depth/da3_large.safetensors#scale`; `--depth gt` sends the true depth. `--replay` and `--live` send no depth unless `--depth` is given; the real arm runs with `--depth cam`.
 
 Model files are looked up in `$ONDEVICE_MODELS`, the repository's `models/` (working folder, then the repository above the executable), then `C:/ondevice/models`, file by file: depth models can sit in the repository and the segmentation and image-embedding models in `C:/ondevice/models`.
 
-| `<model>` | Network | Input |
-|---|---|---|
-| `da3` | Depth Anything 3 any-view ViT-L, `DA3-LARGE-1.1` (`models/depth/da3_large.safetensors`) | 504 × 378, up to 8 photos |
-| `moge` | MoGe-2 ViT-B (`models/depth/moge2_b.onnx`) | full photo, 1800 tokens |
-| `metric3d` | Metric3D v2 ViT-S (`models/metric3d/vit-small.onnx`) | 672 × 504 |
-| `unidepth` | UniDepth v2 ViT-S (`models/depth/unidepth_s.onnx`) | 644 × 364 |
-| `da3m` | Depth Anything 3 Metric | 504 × 504 |
-| `dav2` | Depth Anything V2 Metric Hypersim ViT-S (`models/depth/dav2_hypersim_s.onnx`) | 518 × 518 |
-
-MoGe depth is used at every pixel, including pixels its validity mask marks invalid (it marks plain desk surfaces invalid); the desk-plane fit and the multi-view correction take care of them.
+The model is Depth Anything 3 any-view ViT-L, `DA3-LARGE-1.1` (`models/depth/da3_large.safetensors`), run at 504 × 378 on up to 8 photos.
 
 ### Desk-plane fit (`#fit`)
 
 The desk plane z = −0.015 is known from FK, so each pixel's ray gives the distance to the plane.
 
-- `#scale`: one factor per frame. The ratio plane / model is taken at every pixel. Nothing lies below the desk, so object pixels always have larger ratios than desk pixels: the factor is the lowest dense mode of the ratios (a ±3 % window holding at least 8 % of the pixels), refined twice with the median of the pixels within 5 %. This keeps the fit on the desk when a box top fills much of the view.
-- `#affine` (default): starts from the factor, then fits depth = a · model + b on the pixels within 8, 4, 2 and 2 % of the plane. The desk pixels cover a narrow depth range, so the slope is a ridge fit pulled towards the factor (penalty 0.0025 · n · mean²), kept within 0.8–1.25 × the factor, and the shift follows from the means. When the plane pixels' depth spread (standard deviation / mean) is under 4.3 % (about 15 % from nearest to farthest), the fit stays at the factor alone.
+- `#scale` (default): one factor per frame. The ratio plane / model is taken at every pixel. Nothing lies below the desk, so object pixels always have larger ratios than desk pixels: the factor is the lowest dense mode of the ratios (a ±3 % window holding at least 8 % of the pixels), refined twice with the median of the pixels within 5 %. This keeps the fit on the desk when a box top fills much of the view.
 - A frame with no dense ratio window (no desk in view) gets no depth: every pixel is 0. `depth-bench` counts these frames (`unaligned`).
-- `#affine_inv`: the same fit in inverse depth. `#raw`: no fit.
+- `#raw`: no fit.
 
 ### Depth Anything 3 (`da3`)
 
@@ -228,21 +217,8 @@ The arm's camera poses are exact (FK), and DA3 takes camera poses as input, so e
    - Desk growing: DA3 puts the far desk a few per cent too close, so it floats 1–3 cm above the true desk. From the pixels set onto the plane, the desk grows into 4-neighbours whose depth / plane ratio differs by less than 0.3 % from the pixel it grows from (ratio 0.85–1.15), and those pixels are set onto the plane too. A floating desk joins the snapped desk smoothly; objects are cut off at their edges. Within 0.45 m the desk grows only into pixels within 2 % of a desk ratio measured per 40-pixel tile (the lowest dense ratio of the tile, median of 3 × 3 tiles), so it does not climb the sides of nearby objects.
    - Pixels whose 3 × 3 neighbourhood (at 504 × 378) spans a depth ratio above 1.03 are removed (points smeared across an object edge).
    - Pixels whose confidence logit is more than 3 + 8 × (metres beyond the median depth of the desk pixels) below the median logit of the frame's desk pixels are removed (the void beyond the desk, sky). DA3's confidence drops with distance on the far desk too, hence the distance term.
-5. `+mvf` (multi-view filter): each pixel is projected into 6 earlier depth maps (every 2nd frame) and kept only when at least 2 of them agree within 2 %; pixels on the desk plane are always kept. The map gets more precise and less complete.
 
 One frame takes about 95 ms on the desktop GPU (DA3 over 8 photos) and about 10–15 ms on the CPU for the clean-up (desk ratio per depth bin and per tile on threads); `depth-bench` also counts reading the photos and the evaluation.
-
-### Multi-view correction (`+mvs`)
-
-The wrist camera moves a few centimetres between photos and its poses are exact (FK), so nearby objects can be measured by stereo against earlier photos (`arm/src/stereo.rs` picks the neighbours, `gpu/cuda/stereo.cu` does the rest on the GPU, see [gpu.md](gpu.md)):
-
-1. Keep the last 60 photos (gray, half size) with their poses. For each new photo pick up to 4 earlier ones with a baseline of 1.5–7 cm, a view direction within 25° and at least 1.2 cm between them.
-2. Plane sweep at half size: for each pixel, 61 inverse-depth steps from 0.45 to 1.3 × the fitted model depth, scored by 5 × 5 normalised cross-correlation, averaged over the neighbours after dropping the worst one. A depth counts as measured when the texture is strong enough, the best score is at least 0.85, it is not at the end of the range, and no second peak comes within 0.05. Depth more than 1 % beyond the desk plane is rejected; when the plane itself scores within 0.03 of the best, the plane wins.
-3. A second pass at quarter size measures pixels the first pass left out, kept when it agrees with the model within 3 %.
-4. Unmeasured pixels take their depth from measured ones: a bilateral fill weighted by the model depth (cells of 16 px), then per-segment affine fits of measured to model depth (segments grown where the model depth changes by less than 1.5 %), then the median ratio of the cell.
-5. Depth is clamped to 1 % beyond the desk plane, and unmeasured pixels within 2.5 % of the plane are set onto it.
-
-One frame takes about 45 ms on the desktop GPU: MoGe-2 ViT-B about 20 ms, the stereo pass about 22 ms.
 
 With a model provider, `--sim` compares every frame against the ground truth. It prints the result and writes `depth_eval.json` into `--sim-save`. Pixels are split by their true height (desk below 5 mm, objects above) and the gripper is left out.
 
@@ -256,7 +232,7 @@ pam-arm depth-bench data/depthbench/desk data/depthbench/ring [--depth <provider
 
 1. `sim-export` writes the scene's sweep for a photoreal renderer: `scene.json` (intrinsics, desk, object meshes and placements, arm meshes and poses per frame), `poses.txt` (camera per frame) and `d_<k>.u16` (true depth, optical-axis mm, from the same geometry).
 2. The Blender script (kept with the data in `data/sim/blender/`) renders `f_<k>.png` with Cycles: a textured desk, HDRI lighting, the AgX view transform and an exposure picked per frame from a quick preview, so the photos look like a camera's and match the true depth pixel for pixel.
-3. `depth-bench` runs a depth provider over every frame in sweep order (frames skipped with `--every` still feed the multi-view history), compares with the true depth at 0.12–1.2 m, splits desk and object pixels by true height, prints per scene and overall, and appends one line to `data/depthbench/leaderboard.jsonl`. It also prints the scale wobble between neighbouring frames: per frame the median of model / true depth over object pixels (frames with at least 2000), then |s_k / s_k−1 − 1| within each scene (median, 95th percentile, maximum). `--sim` and `scan` write the same into `depth_eval.json` (`wobble`).
+3. `depth-bench` runs a depth provider over every frame in sweep order (frames skipped with `--every` are still recorded as earlier photos), compares with the true depth at 0.12–1.2 m, splits desk and object pixels by true height, prints per scene and overall, and appends one line to `data/depthbench/leaderboard.jsonl`. It also prints the scale wobble between neighbouring frames: per frame the median of model / true depth over object pixels (frames with at least 2000), then |s_k / s_k−1 − 1| within each scene (median, 95th percentile, maximum). `--sim` and `scan` write the same into `depth_eval.json` (`wobble`).
 
 Pass, aimed at nearby objects:
 
@@ -266,37 +242,17 @@ Pass, aimed at nearby objects:
 
 Scenes: `desk`, `ring`, and `mix1` / `mix2` (`arm/scenes/mix*.txt`, other objects and layouts, kept out of tuning).
 
-Single-frame models on `desk` (every 6th frame):
-
-| Provider | Objects median | All median | All p90 |
-|---|---|---|---|
-| Metric3D ViT-S `#scale` | 34 mm | 14 mm | 77 mm |
-| Metric3D ViT-S `#affine` | 34 mm | 10 mm | 74 mm |
-| UniDepth ViT-S `#affine` | 32 mm | 9 mm | 65 mm |
-| Depth Anything V2 ViT-S `#affine` | 32 mm | 12 mm | 64 mm |
-| MoGe-2 ViT-S `#affine` | 33 mm | 6 mm | 65 mm |
-| MoGe-2 ViT-B `#affine` | 27 mm | 9 mm | 60 mm |
-| MoGe-2 ViT-L `#affine` | 25 mm | 5 mm | 62 mm |
-
 The default (`da3:…#scale`), all four scenes, every frame:
 
 | Provider | Objects median | Objects p90 | All median | All p90 | Coverage | Scale wobble median / p95 / max | ms / frame | Pass |
 |---|---|---|---|---|---|---|---|---|
 | `da3:…#scale` (default) | 4 mm | 15 mm | 0 mm | 10 mm | 96.7 % | 0.6 / 3.4 / 20.3 % | 263 | yes |
-| `moge:…#affine+mvs` | 7 mm | 49 mm | 1 mm | 27 mm | 100 % | 0.7 / 11.3 / 57.0 % | 92 | yes |
 
-The desk growing, fallback fit and distance term leave these numbers as they were (no frame of these scenes fails the desk-plane fit). Other `da3` variants: `#scale+mvf` objects 3 / 10 mm at 73.7 % coverage (fails), `#affine` 7 / 19 mm, `#scale+mvs` 5 / 30 mm.
+The desk growing, fallback fit and distance term leave these numbers as they were (no frame of these scenes fails the desk-plane fit).
 
-The same benchmark on frames rendered by `pam-arm --sim --sim-save` (`pick.txt` + `desk.txt`, 695 frames, flat-shaded): default objects 8 / 23 mm, all p90 12 mm, wobble 1.0 / 6.1 / 81.8 %; MoGe-2 `#affine+mvs` 5 / 54 mm, all p90 33 mm, wobble 0.6 / 25.1 / 183.1 %.
+The same benchmark on frames rendered by `pam-arm --sim --sim-save` (`pick.txt` + `desk.txt`, 695 frames, flat-shaded): default objects 8 / 23 mm, all p90 12 mm, wobble 1.0 / 6.1 / 81.8 %.
 
 Objects median per scene with the default: `desk` 3 mm, `ring` 6 mm, `mix1` 5 mm, `mix2` 4 mm.
-
-MoGe-2 ViT-B `#affine+mvs`:
-
-| Run | Frames | Objects median | Objects p90 | All median | All p90 | Coverage | Pass |
-|---|---|---|---|---|---|---|---|
-| `desk` + `ring`, every frame | 304 | 7 mm | 52 mm | 1 mm | 30 mm | 100 % | yes |
-| `mix1` + `mix2` (held out), every frame | 273 | 7 mm | 46 mm | 1 mm | 23 mm | 100 % | yes |
 
 Objects median per scene: `desk` 5 mm, `ring` 11 mm, `mix1` 8 mm, `mix2` 7 mm.
 
@@ -423,8 +379,8 @@ Pages: `http://<pc>:8092/` and `:8093`. An arm run opens in desk view by itself 
 
 Models in `ondevice`:
 
-- **C-RADIOv4 → SAM 3** (`radio/C-RADIOv4-SO400M` + `sam3/`): class-agnostic segmentation on every frame, on PAM's own CUDA kernels ([docs/sam3.md](sam3.md)). `--seg fastsam/FastSAM-x.safetensors` uses FastSAM-x, `--seg ObjectSAM-416_640.onnx` ObjectSAM.
-- **SigLIP2** (`siglip2-base-patch32-256`): the vision model for object vectors and names (`vocab/indoor.voc`), and the text model for `/api/search` (`"semantic": true`).
+- **C-RADIOv4 → SAM 3** (`radio/C-RADIOv4-SO400M` + `sam3/`): class-agnostic segmentation on every frame, on PAM's own CUDA kernels ([docs/sam3.md](sam3.md)).
+- **Names and search** (`siglip2-g/vision_head.safetensors`): the SigLIP2-giant pooling head on the same RADIO pass, compared with `vocab/siglip2-g/` ([docs/identity.md](identity.md#names-from-the-same-radio-pass)).
 
 ## Checking the memory
 
@@ -449,7 +405,7 @@ Missed:
 - `ring.txt`, both maps: the toaster, the pan, the backpack and the bowl. The model-depth map also misses the teapot.
 
 The extra objects are mostly second pieces of a found object (a mug handle side, a box top) and pieces of the pan.
-All four scenes and both depths are in `arm/gate.sh` (`docs/map_audit.md`).
+These scenes and both depths are in `arm/gate.sh` (`docs/gate.md`).
 
 ## Map quality against the true scene
 
@@ -478,16 +434,12 @@ Results (`pam-arm scan`, 2 mm cells):
 |---|---|---|---|---|---|---|---|
 | `pick.txt` · true | 5 / 5 | 0 | 94 % | 88 % | 0 % | 7.7 mm | – |
 | `pick.txt` · `da3` (default) | 5 / 5 | 1 | 91 % | 84 % | 0 % | 10.5 mm | 9.7 % |
-| `pick.txt` · `moge +mvs` | 5 / 5 | 0 | 82 % | 78 % | 26 % | 10.8 mm | 35.5 % |
 | `desk.txt` · true | 10 / 10 | 0 | 98 % | 96 % | 0 % | 8.5 mm | – |
 | `desk.txt` · `da3` (default) | 10 / 10 | 1 | 96 % | 96 % | 1 % | 12.6 mm | 5.7 % |
-| `desk.txt` · `moge +mvs` | 10 / 10 | 2 | 90 % | 93 % | 14 % | 15.2 mm | – |
 | `mix1.txt` · true | 8 / 8 | 0 | 100 % | 100 % | 0 % | 9.6 mm | – |
 | `mix1.txt` · `da3` (default) | 8 / 8 | 0 | 99 % | 99 % | 0 % | 14.8 mm | 9.1 % |
-| `mix1.txt` · `moge +mvs` | 8 / 8 | 1 | 98 % | 99 % | 0 % | 21.2 mm | – |
 | `mix2.txt` · true | 7 / 7 | 0 | 100 % | 100 % | 0 % | 18.0 mm | – |
 | `mix2.txt` · `da3` (default) | 7 / 7 | 3 | 99 % | 99 % | 0 % | 19.9 mm | 3.6 % |
-| `mix2.txt` · `moge +mvs` | 7 / 7 | 5 | 94 % | 97 % | 0 % | 18.1 mm | 7.5 % |
 
 In `pick.txt` the crayon box stands next to the mug; with small changes in depth the mug's completed shape can take in the box (`merge(shape)` in the log) and the box counts as not found.
 

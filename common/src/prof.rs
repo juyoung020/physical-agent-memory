@@ -12,12 +12,8 @@ use std::time::Instant;
 pub enum C {
     /// 분할 전처리: 컬러 → NPU 입력(640×640 레터박스, u8)
     SegLetterbox,
-    /// PC ONNX: u8 NHWC → f32 NCHW
-    SegNchw,
     /// NPU 출력을 DXRT 안 버퍼에서 우리 버퍼로(wait 의 memcpy)
     SegNpuOut,
-    /// PC ONNX: 출력 텐서 → 후처리 버퍼
-    SegOnnxOut,
     /// 사진 벡터 전처리: 물체 사진 → 인코더 입력(f32)
     EmbedIn,
     /// 사진 벡터 출력을 DXRT 안 버퍼에서 우리 버퍼로
@@ -35,12 +31,12 @@ pub enum C {
     /// 뷰 스레드에 넘기는 지나온 길 점
     ViewTraj,
 }
-pub const COPY_NAMES: [&str; 12] = [
-    "seg_letterbox", "seg_nchw_f32", "seg_npu_out_memcpy", "seg_onnx_out", "embed_in", "embed_npu_out_memcpy", "embed_bytes", "embed_disk_write",
+pub const COPY_NAMES: [&str; 10] = [
+    "seg_letterbox", "seg_npu_out_memcpy", "embed_in", "embed_npu_out_memcpy", "embed_bytes", "embed_disk_write",
     "crop", "crop_png_share", "depth_meters", "view_traj",
 ];
-static CN: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
-static CB: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static CN: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static CB: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// 복사 한 번(bytes 바이트)
 #[inline]
