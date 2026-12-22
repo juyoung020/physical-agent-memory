@@ -69,6 +69,9 @@ const LOOK_LOWER: f64 = 0.03;
 /// 바라보는 방향이 똑바로 아래에서 이만큼(코사인, 25°) 안: 눕혀 보면 물체 가장자리 깊이가 책상 위로 길게 끌려 지도에 번진다
 const LOOK_DOWN: f64 = 0.906;
 const LOOK_TICKS: (f64, f64) = (900.0, 3195.0);
+/// 바라보는 자세에서 팔 무게가 어깨를 앞으로 돌리는 힘(N·m)의 하한: 이보다 작으면 어깨 유격(약 1.9°)이 뒤로 넘어가고 관절값은 그것을 못 봐
+/// 책상이 8 mm 낮게 재인다. 실물 2026-12-22(wood_fold 녹화 8 자세): 0.010 · 0.033 에서 −8 mm, 0.094 부터 −1–+2 mm
+const LOOK_AHEAD: f64 = 0.09;
 /// 쉬는 집게 끝 둘레(m): 가장자리(가운데 − 긴 변 절반)가 그 안인 지도 물체는 쉬는 자세를 떠나고 돌아오는 구간에서 뺀다(sweep_path).
 /// 지도 상자는 실제보다 크다(튜브 30 mm 폭이 84 × 99 mm): 가운데만 보면 쉬는 턱에 걸친 큰 상자를 놓친다
 const REST_NEAR: f64 = 0.03;
@@ -458,7 +461,7 @@ fn look_at(robot: &Robot, c: [f64; 2], r: f64) -> [f64; 6] {
                     let mut q = HOVER;
                     (0..4).for_each(|k| q[k] += d[k]);
                     let rad = kin::ticks_to_rad(&q);
-                    if q[..5].iter().any(|t| !(LOOK_TICKS.0..=LOOK_TICKS.1).contains(t)) || robot.tcp(&rad).p[2] < low {
+                    if q[..5].iter().any(|t| !(LOOK_TICKS.0..=LOOK_TICKS.1).contains(t)) || robot.tcp(&rad).p[2] < low || robot.gravity_signed(&rad, &[])[1] < LOOK_AHEAD {
                         continue;
                     }
                     let cam = robot.camera(&rad);
@@ -1171,6 +1174,10 @@ mod tests {
             println!("{c:?} {q:?} 보임 {} 기울기 {:.0}°", seen(&q, c, r), down.acos().to_degrees());
             assert!(seen(&q, c, r) >= 14 && down >= LOOK_DOWN, "{c:?} {q:?}");
         }
+        // 어깨 유격이 넘어가 책상이 8 mm 낮게 재인 두 자세는 고르지 않는다
+        let g = |q: &[f64; 6]| robot.gravity_signed(&kin::ticks_to_rad(q), &[])[1];
+        assert!(g(&[2150.0, 1300.0, 2150.0, 3020.0, 1004.0, 2500.0]) < LOOK_AHEAD && g(&[2200.0, 1400.0, 2000.0, 3080.0, 1004.0, 2500.0]) < LOOK_AHEAD);
+        assert!((0..40).all(|i| g(&look_at(&robot, [0.2 + 0.004 * i as f64, -0.08 + 0.007 * i as f64], 0.08)) >= LOOK_AHEAD));
     }
 
     /// 모르는 인자 · 남는 인자가 있으면 팔을 움직이기 전에 거절
