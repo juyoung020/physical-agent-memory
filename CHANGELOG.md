@@ -201,6 +201,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- `pam-arm live` keeps the point map at 1 mm instead of 2 mm (about three times the points), drawn as 1.5 mm discs: the desk shows no gaps and finer detail.
 - Whether a large object's place is empty is judged on cells picked by their position, so the result is the same whatever order they were stored in.
 - Linking moved objects takes half the time: appearance vectors are compared 32 numbers at a time.
 - The object step on room-size scenes is about 16 times faster (Office, first 150 frames: 588 → 36 ms a frame), with the same map.
@@ -413,7 +414,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The desk seen through the hole of a tape roll, and thicker mug floors, are no longer kept as objects.
 - An object put down where a carried object used to stand no longer takes the carried object's id unless it looks like it.
 - A flat piece lying next to a tape roll is no longer named tape.
-- The viewer no longer draws dark stripes across a desk seen at a slant: the depth shading (EDL) ignores depth steps under 0.08 (was 0.025), real edges stay dark.
+- The viewer no longer draws wavy dark lines and bands across flat surfaces: the depth it reads back for shading and splat blending came at 16-bit float precision (steps of 5 cm on a desk 0.75 m away) and is now read at 24 bits; the EDL tolerance, raised to 0.08 for a while to hide them, is 0.025 again.
 - `pam-arm movebench` stops with the object and the reason when its gripper never held the object, instead of scoring a move that did not happen.
 - `pam-arm live`, `movebench` and `scan` take the next free viewer port when the default one is taken by another program, and say which; a port given with `--port` (`--ports`) still stops the run when it is taken.
 - When a person swaps two similar objects, each keeps its own id; an object that was already on the desk is no longer taken for one the hand carried away.
