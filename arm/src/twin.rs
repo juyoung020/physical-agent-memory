@@ -161,7 +161,7 @@ fn camera(ps: Arc<Mutex<phys::PhysScene<'static>>>, robot: kin::Robot, robot_xml
                     if wait > 0.0 {
                         std::thread::sleep(Duration::from_secs_f64(wait));
                     }
-                    if frames.publish(Some(t), &rgb, depth).is_err() {
+                    if frames.publish(Some(t), &rgb, depth, None).is_err() {
                         return;
                     }
                     n += 1;

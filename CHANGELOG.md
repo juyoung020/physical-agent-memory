@@ -372,6 +372,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- Frames taken while the arm moves are placed where they were taken: the camera server uses the driver's capture time instead of a constant delay measured on another PC, which was 50 ms off on Linux (a still object seen from the moving arm spread 5.8 mm, now 1.3 mm).
 - `pam-arm rest --help` and `grip-cal --help` print the help instead of moving the arm; `move`, `rest` and `grip-cal` refuse options they do not know. `pam-arm --help` and docs/agent-cli.md now describe the three.
 - After a failure with the arm in motion, `pam-arm move` gives the elapsed time as `total_s`, no longer as `plan_ms`.
 - A set-down tube or tape roll in full view is fitted to what the camera sees even when its remembered shape has a blurred edge or the depth camera misses parts of it.
