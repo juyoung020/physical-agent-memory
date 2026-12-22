@@ -1672,7 +1672,7 @@ function classLegend() {
   const hex = n => "#" + new THREE.Color(classCol(n)).getHexString(), list = [...classCount].sort((a, b) => b[1] - a[1]), top = list.slice(0, 8);
   let h = top.map(([n, k]) => `<i class="bx" style="--c:${hex(n)};background:${hex(n)}55"></i>${htmlEsc(CLASS_SHOW[n] || n)} <b>${k}</b>`).join("");
   if (list.length > top.length) h += `<i></i>+${list.length - top.length} more`;
-  h += `<i class="ln" style="--c:#ff3d9a"></i>Walked path<i class="dt" style="--c:#22c55e"></i>Start`;
+  if (opt("g_agents")) h += `<i class="ln" style="--c:#ff3d9a"></i>Walked path<i class="dt" style="--c:#22c55e"></i>Start`;
   if (opt("g_rooms")) h += `<i class="bx" style="--c:#3b82f6"></i>Rooms<i class="bx" style="--c:#f59e0b"></i>Doors`;
   if (opt("c_walls")) h += `<i class="ln" style="--c:#ffffff"></i>Walls`;
   if ($("legend").innerHTML !== h) $("legend").innerHTML = h;
@@ -2450,6 +2450,8 @@ setInterval(() => {
 }, 250);
 // an arm run is level by its fixed base: re-levelling rebuilds the map, and an arm run keeps no frames to rebuild it from
 if (ARM_RUN) $("b_level").style.display = "none";
+// the wrist camera's path over a desk covers the arm and the objects: off until asked for (Settings, Agent trajectory)
+if (ARM_RUN) { $("g_agents").checked = false; $("legend").textContent = ""; }
 $("b_level").onclick = () => { const b = $("b_level"); b.disabled = true; fetch("/api/level", PAM_POST).finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
 $("b_reset").onclick = () => { const b = $("b_reset"); b.disabled = true; fetch("/api/reset", PAM_POST).finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
 $("b_panel").onclick = () => togglePanel();
