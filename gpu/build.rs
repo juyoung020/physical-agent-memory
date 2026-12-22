@@ -2,7 +2,6 @@
 //! CUDA 위치 · GPU 세대는 cuda_env.rs 가 찾는다(PAM_CUDA · PAM_CUDA_ARCH 로 바꿀 수 있음).
 use std::path::PathBuf;
 
-#[allow(dead_code)]
 mod cuda_env {
     include!("cuda_env.rs");
 }

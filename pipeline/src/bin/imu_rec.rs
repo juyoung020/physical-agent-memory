@@ -1,4 +1,4 @@
-//! IMU 녹화(보드): ICM-42688-P 200 Hz 표본을 Kalibr imu0.csv 꼴로 — `rsd_rec` 과 함께 돌려 카메라 + IMU 녹화를 만든다.
+//! IMU 녹화: ICM-42688-P 200 Hz 표본을 Kalibr imu0.csv 꼴로 — `rsd_rec` 과 함께 돌려 카메라 + IMU 녹화를 만든다.
 //!   imu_rec [/dev/i2c-1] <출력 csv> [초=60]
 //! 줄: 시각(ns, 카메라 장면과 같은 시계), 자이로 xyz(rad/s), 가속도 xyz(m/s²). 재생: `ondevice slam --rsdrec <폴더> --imu-csv <csv>`
 fn main() {

@@ -15,6 +15,5 @@ ort = { version = "=2.0.0-rc.15", optional = true }
 
 [features]
 default = []
-# 루프 · 재위치 신경망 실행기(nnrun): PC = ONNX Runtime, 보드 = DXRT
+# 루프 · 재위치 신경망 실행기(nnrun): ONNX Runtime
 onnx = ["dep:ort", "common/onnx"]
-dxrt = ["common/dxrt"]

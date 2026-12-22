@@ -1,6 +1,6 @@
 //! 손카메라 영상 + 포즈 → 점유 지도·3D 점 지도·물체 기억·씬그래프(방·엣지) → 기억 폴더(view.json, sgview 가 읽음).
 //!
-//!   ondevice --tum data/tum/<seq> --out data/memory/<name> [--seg <분할 모델>(PC RADIO → SAM 3 모델 폴더 models/sam3, 보드 ObjectSAM)] [--embed radio|off] [--vocab <이름 표>] [--every 5] [--conf 0.35] [--live 1] [--no-skip] [--loop]
+//!   ondevice --tum data/tum/<seq> --out data/memory/<name> [--seg <SAM 3 모델 폴더>] [--embed radio|off] [--vocab <이름 표>] [--every 5] [--live 1] [--loop]
 //!   ondevice --slam "<위치 인자>" --out <dir> [--serve "<포트> [뷰어 인자]" [--save-every S]] ...   (위치 프로그램을 같은 프로세스에서)
 //!   ondevice --stream <파일|-> --out <dir> ...   (녹화한 장면 스트림)
 //!   ondevice slam <위치 인자> · ondevice view <기억 폴더> [뷰어 인자]
@@ -11,8 +11,6 @@ mod depth;
 mod desk;
 mod dyngraph;
 mod embed;
-#[cfg(target_arch = "x86_64")]
-mod follow;
 mod geom;
 mod graph;
 mod help;
@@ -24,8 +22,6 @@ mod laps;
 mod link;
 mod maps;
 mod motion;
-#[cfg(feature = "dxrt")]
-mod npu_test;
 mod out;
 mod owned;
 mod restore;
@@ -57,17 +53,9 @@ struct Args {
     out: PathBuf,
     seg: String,
     every: usize, // --every N: N 장마다 한 장을 지도 · 물체에(0 = 정하지 않음: [`Args::every_for`])
-    conf: f32,
     live: f64,
-    no_skip: bool,
     looping: bool,
-    scene_every: u32,
-    gt: Option<String>, // --gt <파일>: TUM 영상의 위치를 이 파일(TUM 형식)로(예: RTAB-Map 이 낸 위치)
-    npu_jobs: usize,    // --npu-jobs K: 스트림 분할 추론을 NPU 에 K 장까지 함께 올림(코어 여럿이 나눠 돎, 기본 4, 1 = 한 장씩)
-    threads: String,    // --threads: 스레드 우선순위·코어 배치(auto · none · 역할=nice[:코어],…)
-    slow: f32,          // --slow F: 보드 흉내, 본·점·다시 쌓기 스레드 일을 F 배로(코어를 붙잡고 기다림)
-    seg_cache: Option<PathBuf>, // --seg-cache DIR: 보드 흉내, 장면별 분할 결과를 폴더에 남기고 있으면 읽어 씀(추론이 코어를 쓰지 않음)
-    seg_cpu_ms: f64,    // --seg-cpu-ms M: --seg-cache 로 읽어 온 장면마다 읽기 스레드가 M ms 코어를 붙잡음(보드 분할의 CPU 전·후처리 몫)
+    seg_cache: Option<PathBuf>, // --seg-cache DIR: 장면별 분할 결과를 폴더에 남기고 있으면 읽어 씀(추론이 코어를 쓰지 않음)
     stream_rate: f64,   // --stream-rate R: 스트림을 찍은 시각대로 R 배속으로 내보냄(0 = 최대 속도), 밀림(지연) 기록
     serve: Option<sgview::Config>, // --serve "<포트> [뷰어 인자...]": 뷰어 서버를 같은 프로세스에서(기억 폴더에 쓴 파일은 메모리로)
     save_every: f64,       // --save-every S: --serve 의 메모리 기억 폴더를 S 초마다 디스크에(기본 10, 0 = 끝에만, 뷰어 저장 버튼은 언제나): 강제 종료해도 기억이 남음
@@ -79,20 +67,14 @@ struct Args {
     min_depth: f64,
     /// 바닥(책상) 높이를 받은 세계 z 로 고정(팔 받침 세계처럼 위치 쪽이 이미 아는 경우). 없으면 화면 아래 점으로 잰다
     floor_z: Option<f64>,
-    scene_step: usize, // 3D 지도에 쓸 화소 간격
-    pts_depth: f64,    // --pts-depth M: 점 지도에 넣을 최대 깊이(멀수록 깊이 잡음이 커 표면이 두꺼워짐)
-    pts_obs: u8,       // --pts-obs N(기본 2): TSDF 칸이 표면 점이 되려면 표면 띠 안에서 N 장 이상 보여야(한 번 맞은 잡음 점을 거름: demo1205 모니터 앞 흰 방울)
     stream: Option<String>, // --stream <파일|->: 녹화·파이프로 받는 장면 스트림(위치·컬러·깊이). --slam 이면 "--slam"
     slam: Option<slam::app::Args>, // --slam "<위치 인자>": 같은 프로세스에서 위치 프로그램을 돌림(장면은 메모리 큐로)
-    rebuild_every: f64,     // --rebuild-every S: 지도 노드가 움직이면(루프 클로저) S 초에 한 번까지 보관한 장면을 고친 위치로 다시 쌓음(0 = 끝에만)
-    embed: Option<String>,  // --embed radio | <.dxnn>(보드): 물체마다 이름 · 검색용 벡터를 남김
+    embed: bool,            // --embed radio | off: 물체마다 이름 · 검색용 벡터를 남김
     vocab: Option<String>,  // --vocab <글 벡터 파일>: 물체 사진이 가장 닮은 이름을 물체 이름으로 씀(--embed 와 함께, 파일은 sgview --encode-vocab 이 만듦)
-    structural: Option<String>, // --structural <글 벡터 파일>: 벽 · 바닥 · 천장 판정 표(기본 vocab/structural.voc, 사진 벡터가 있어야)
-    kf_store_mb: usize,     // --kf-store-mb: 다시 쌓기용 장면 보관 예산(넘으면 하나 걸러 버림)
+    structural: Option<String>, // --structural <글 벡터 파일>: 벽 · 바닥 · 천장 판정 표(기본 vocab/siglip2-g/structural.voc, 사진 벡터가 있어야)
     pool: usize,            // --pool N: 작업 풀 일꾼 수(기본 3, --tum 은 8, 펼치기 · 줄 일이 모두 여기서)
     complete: Option<String>, // --complete <safetensors>: 물체 모양 완성(AdaPoinTr, 기본 models/complete/adapointr_pcn.safetensors, off 로 끔, 파일이 없으면 끔)
-    complete_yaws: usize,     // --complete-yaws N: 완성 방향 가설 수(기본 4, 1–8, 한 배치)
-    vit: Option<String>,      // --vit <safetensors>: 물체 정체 등뼈(생김새 · 트랙, 기본 models/radio/C-RADIOv4-SO400M/model.safetensors, `<등뼈>+<적응 머리>` 면 적응 머리 출력, off 로 끔)
+    vit: bool,                // --vit off: 물체 생김새 · 트랙 없이
 }
 
 impl Args {
@@ -111,18 +93,16 @@ impl Args {
 fn args(v: &common::cli::Argv) -> Args {
     let get = |k: &str| v.get(k);
     let seg = get("--seg").unwrap_or_else(models::seg);
-    let radio_seg = models::radio_names(&seg);
-    #[cfg(target_arch = "x86_64")]
-    if let Some(f) = get("--follow") {
-        follow::set_size(&f).unwrap_or_else(|e| panic!("{e}"));
-    }
-    // 이름 · 검색 벡터: RADIO → SAM 3 분할이면 같은 RADIO 의 siglip2-g 머리(radio), 보드면 SigLIP2 사진 인코더(NPU), 분할이 없으면 끔
-    let embed = match get("--embed") {
-        None if radio_seg => Some("radio".into()),
-        None if cfg!(feature = "dxrt") => Some(models::embed()),
-        e => e.filter(|e| e != "off" && e != "none"),
+    // 이름 · 검색 벡터: 분할 RADIO 의 siglip2-g 머리에서. 분할이 없으면(--seg none) 끔
+    let embed = match get("--embed").as_deref() {
+        None => models::radio_names(&seg),
+        Some("radio") => true,
+        Some("off" | "none") => false,
+        Some(e) => {
+            eprintln!("ondevice: --embed {e}: radio or off");
+            std::process::exit(2)
+        }
     };
-    let radio = embed.as_deref() == Some("radio");
     Args {
         tum: get("--tum").unwrap_or_default().into(),
         fork: None,
@@ -131,22 +111,14 @@ fn args(v: &common::cli::Argv) -> Args {
             std::process::exit(2)
         }).into(),
         seg,
-        vocab: models::opt(get("--vocab"), if radio { models::radio_vocab } else { models::vocab }).filter(|_| embed.is_some()), // 이름은 사진 벡터가 있어야
-        structural: models::opt(get("--structural"), if radio { models::radio_structural } else { models::structural }).filter(|_| embed.is_some()),
+        vocab: models::opt(get("--vocab"), models::vocab).filter(|_| embed), // 이름은 사진 벡터가 있어야
+        structural: models::opt(get("--structural"), models::structural).filter(|_| embed),
         embed,
         every: get("--every").map_or(0, |s| s.parse::<usize>().unwrap().max(1)),
-        conf: get("--conf").map_or(0.35, |s| s.parse().unwrap()),
         live: get("--live").map_or(0.0, |s| s.parse().unwrap()),
-        no_skip: v.flag("--no-skip"),
         looping: v.flag("--loop"),
-        scene_every: get("--scene-every").map_or(10, |s| s.parse().unwrap()),
-        gt: get("--gt"),
-        npu_jobs: get("--npu-jobs").and_then(|s| s.parse().ok()).unwrap_or(4).clamp(1, 8),
-        threads: get("--threads").unwrap_or("auto".into()),
-        slow: get("--slow").map_or(1.0, |s| s.parse().unwrap()),
         stream_rate: get("--stream-rate").map_or(0.0, |s| s.parse().unwrap()),
         seg_cache: get("--seg-cache").map(Into::into),
-        seg_cpu_ms: get("--seg-cpu-ms").map_or(0.0, |s| s.parse().unwrap()),
         serve: v.group("--serve").map(|g| {
             let mut it = g.into_iter();
             let port = it.next().expect("--serve <포트>");
@@ -154,15 +126,9 @@ fn args(v: &common::cli::Argv) -> Args {
             let mut c = sgview::Config::parse([out, "--port".into(), port].into_iter().chain(it).collect());
             // 위치 추적(--slam) 재생은 방 · 건물 기억: 뷰어를 책상 보기로 시작하지 않음
             c.room |= v.group("--slam").is_some();
-            // 글 검색: 따로 주지 않으면 물체 벡터와 같은 공간의 글 벡터. --embed radio 면 미리 만든 SigLIP2-giant 이름 · 구절 표(글 탑 없이),
-            // 아니면(보드) 모델 폴더의 SigLIP2-base 글 모델
-            if radio && c.search_model.is_none() && c.vocab.is_none() {
-                c.vocab = Some(format!("{},{}", models::radio_vocab(), models::radio_phrases()));
-            } else if c.search_model.is_none() {
-                let d = common::models::find("siglip2-base-patch32-256");
-                if d.join("tokenizer.json").exists() {
-                    c.search_model = Some(d.to_string_lossy().into_owned());
-                }
+            // 글 검색: 따로 주지 않으면 물체 벡터와 같은 공간의 글 벡터(미리 만든 SigLIP2-giant 이름 · 구절 표, 글 탑 없이)
+            if embed && c.search_model.is_none() && c.vocab.is_none() {
+                c.vocab = Some(format!("{},{}", models::vocab(), models::phrases()));
             }
             c
         }),
@@ -173,22 +139,16 @@ fn args(v: &common::cli::Argv) -> Args {
         max_depth: get("--max-depth").map_or(4.0, |s| s.parse().unwrap()),
         min_depth: get("--min-depth").map_or(0.2, |s| s.parse().unwrap()),
         floor_z: get("--floor-z").map(|s| s.parse().unwrap()),
-        scene_step: get("--scene-step").map_or(4, |s| s.parse().unwrap()),
-        pts_depth: get("--pts-depth").map_or(4.0, |s| s.parse().unwrap()),
-        pts_obs: get("--pts-obs").map_or(2, |s| s.parse().unwrap()),
         // --slam "<slam_bridge 인자>": 위치 프로그램을 이 프로세스 안에서 돌려 장면을 메모리로 받음(스트림 입력과 같은 경로, 이름만 "--slam")
         stream: get("--stream").or_else(|| get("--slam").map(|_| "--slam".into())),
         slam: v.group("--slam").map(|g| {
             let argv: Vec<String> = std::iter::once("slam".to_string()).chain(g).collect();
             slam::app::parse(&argv).unwrap_or_else(|c| std::process::exit(c))
         }),
-        rebuild_every: get("--rebuild-every").map_or(5.0, |s| s.parse::<f64>().unwrap().max(0.0)),
-        kf_store_mb: get("--kf-store-mb").map_or_else(kf_store_default_mb, |s| s.parse().unwrap()),
         // 시퀀스 재생(--tum)은 실시간 몫을 남길 일이 없어 넓게(장면 안을 나눠 도는 일이 여덟 줄까지 빨라짐)
         pool: get("--pool").map_or(if get("--tum").is_some() { 8 } else { 3 }, |s| s.parse().unwrap()),
         complete: models::opt(get("--complete"), models::complete),
-        complete_yaws: get("--complete-yaws").map_or(4, |s| s.parse().unwrap()),
-        vit: models::opt(get("--vit"), ident::model),
+        vit: !matches!(get("--vit").as_deref(), Some("off" | "none")),
     }
 }
 
@@ -767,10 +727,8 @@ fn up_normal(depth: &Depth, w: usize, h: usize, k: [f64; 4], r: &M3, floor_only:
     Some(mv(r, &best_n))
 }
 
-/// 기본 모델: 분할(PC = C-RADIOv4 → SAM 3 점 격자 자동 마스크 models/sam3 + models/radio/C-RADIOv4-SO400M, 보드 = ObjectSAM, 모두 물체만 · 이름 없음)
-/// + SigLIP2 사진 벡터 + 실내 이름 표.
+/// 기본 모델: 분할(C-RADIOv4 → SAM 3 점 격자 자동 마스크 models/sam3 + models/radio/C-RADIOv4-SO400M, 물체만 · 이름 없음)과 실내 이름 표.
 /// 모델 파일 = common::models::find(모델 폴더들 차례). `--embed off` · `--vocab off` 로 끔.
-/// `--seg` 에 YOLO 분할 모델(파일 이름에 yolo, COCO 80 종)을 주면 물체 이름은 검출 클래스로 붙는다.
 mod models {
     use common::models::find;
     use std::path::PathBuf;
@@ -778,21 +736,17 @@ mod models {
     fn first(c: Vec<PathBuf>) -> String {
         c.iter().find(|p| p.exists()).unwrap_or(&c[0]).to_string_lossy().into_owned()
     }
+    /// SAM 3 모델 폴더 + C-RADIOv4 등뼈 · 적응 머리. 빠진 파일이 있으면 첫 파일과 받는 명령을 한 줄로 알리고 끝낸다
     pub fn seg() -> String {
-        if cfg!(feature = "dxrt") {
-            first(vec![find("objectsam-416_640.dxnn")])
-        } else {
-            // SAM 3 모델 폴더 + C-RADIOv4 등뼈 · 적응 머리. 빠진 파일이 있으면 첫 파일과 받는 명령을 한 줄로 알리고 끝낸다
-            let need = ["sam3/model.safetensors", "sam3/vocab.json", "sam3/merges.txt", "radio/C-RADIOv4-SO400M/model.safetensors", "radio/C-RADIOv4-SO400M/adaptors.safetensors"];
-            if let Some(r) = need.iter().find(|r| !find(r).exists()) {
-                common::models::missing(r);
-            }
-            find("sam3/model.safetensors").parent().unwrap().to_string_lossy().into_owned()
+        let need = ["sam3/model.safetensors", "sam3/vocab.json", "sam3/merges.txt", "radio/C-RADIOv4-SO400M/model.safetensors", "radio/C-RADIOv4-SO400M/adaptors.safetensors"];
+        if let Some(r) = need.iter().find(|r| !find(r).exists()) {
+            common::models::missing(r);
         }
+        find("sam3/model.safetensors").parent().unwrap().to_string_lossy().into_owned()
     }
     /// 분할이 RADIO → SAM 3 이면 이름 · 검색 벡터를 그 RADIO 의 siglip2-g 머리에서(풀링 머리가 없으면 받는 명령을 알리고 끝낸다)
     pub fn radio_names(seg: &str) -> bool {
-        if cfg!(feature = "dxrt") || !std::path::Path::new(seg).join("vocab.json").exists() {
+        if !std::path::Path::new(seg).join("vocab.json").exists() {
             return false;
         }
         if !radio_head().exists() {
@@ -801,23 +755,19 @@ mod models {
         true
     }
     /// SigLIP2-giant 글 벡터(저장소 vocab/siglip2-g/, 없으면 모델 폴더의 siglip2-g/)
-    pub fn radio_vocab() -> String {
+    pub fn vocab() -> String {
         voc("siglip2-g/indoor.voc")
     }
     /// 뷰어 글 검색용 SigLIP2-giant 구절 벡터(vocab/phrases.txt 를 글 탑으로 한 번 만든 것)
-    pub fn radio_phrases() -> String {
+    pub fn phrases() -> String {
         voc("siglip2-g/phrases.voc")
     }
-    pub fn radio_structural() -> String {
+    pub fn structural() -> String {
         voc("siglip2-g/structural.voc")
     }
     /// `--embed radio` 의 풀링 머리 파일
     pub fn radio_head() -> PathBuf {
         find("siglip2-g/vision_head.safetensors")
-    }
-    /// 보드의 사진 인코더(NPU)
-    pub fn embed() -> String {
-        first(vec![find("siglip2-vision_npu.dxnn")])
     }
     /// 저장소 vocab/ 의 글 벡터 파일(작업 폴더 · 모델 폴더 · 실행 파일 옆 · 실행 파일 위 저장소 순)
     fn voc(file: &str) -> String {
@@ -828,15 +778,9 @@ mod models {
         }
         first(c)
     }
-    pub fn vocab() -> String {
-        voc("indoor.voc")
-    }
     /// 이름마다 흔한 크기(vocab/sizes.txt)
     pub fn sizes() -> String {
         voc("sizes.txt")
-    }
-    pub fn structural() -> String {
-        voc("structural.voc")
     }
     /// 모양 완성 가중치(모델 폴더들 차례)
     pub fn complete() -> String {
@@ -852,7 +796,6 @@ mod models {
     }
 }
 
-/// 보이는 이름: 분할이 이름을 붙였으면(COCO 모델) 그 이름 그대로(None), 아니면 사진 벡터로 고른 실내 낱말
 /// 물체 점 꼭대기: 높이의 95 % 분위(위로 뜬 번짐 점 몇 개에 끌리지 않게). 완성 모양은 이 위 5 mm 까지만(maps::SHAPE_CAP)
 fn top_p95(p: &[([f32; 3], [u8; 3])]) -> f32 {
     let mut z: Vec<f32> = p.iter().map(|q| q.0[2]).collect();
@@ -863,39 +806,34 @@ fn top_p95(p: &[([f32; 3], [u8; 3])]) -> f32 {
     *z.select_nth_unstable_by(i, f32::total_cmp).1
 }
 
+/// 보이는 이름: 물체 벡터로 고른 실내 낱말(아직 없으면 None)
 fn shown_name(o: &maps::Obj) -> Option<(String, f32)> {
-    if o.name != "object" { None } else { embed::name(o.id, &o.extent) }
+    embed::name(o.id, &o.extent)
 }
+
+/// 이름이 아직 없는 물체
+const NAMELESS: &str = "object";
 
 fn make_seg(path: &str) -> Box<dyn seg::Segmenter + Send> {
     if path == "none" {
         return Box::<segsim::NoSeg>::default();
     }
-    seg::COCO_MODEL.store(path.to_lowercase().contains("yolo"), std::sync::atomic::Ordering::Relaxed);
-    #[cfg(feature = "dxrt")]
-    if path.ends_with(".dxnn") {
-        return Box::new(seg::DxSeg::new(path));
-    }
-    #[cfg(target_arch = "x86_64")]
-    return Box::new(seg::PcSeg::new(path));
-    #[cfg(not(target_arch = "x86_64"))]
-    panic!("no backend for {path}")
+    Box::new(seg::PcSeg::new(path))
 }
 
 /// 장면 하나를 분할: 검출과, 분할기가 함께 낸 물체 정체 특징(RADIO → SAM 3 은 같은 RADIO 의 dino_v3_7b · siglip2-g 머리).
 /// TUM · 장면 표 입력이 쓴다(스트림 입력은 분할 단계 스레드가 같은 일을 함). 특징을 버리면 정체 쪽이 공유 특징만 기다려 생김새 기록이 비고
 /// 옮겨짐 잇기 · 병합이 생김새 없이 돈다
-fn seg_frame(seg: &mut dyn seg::Segmenter, rgb: &[u8], w: usize, h: usize, conf: f32) -> (Vec<seg::Det>, Option<ident::Feat>) {
+fn seg_frame(seg: &mut dyn seg::Segmenter, rgb: &[u8], w: usize, h: usize) -> (Vec<seg::Det>, Option<ident::Feat>) {
     // 분할 대역(--seg-cache)은 남겨 둔 결과를 바로
     let mut look = None;
-    if let Some(dets) = seg.direct(rgb, w, h, conf, &mut look) {
+    if let Some(dets) = seg.direct(rgb, w, h, &mut look) {
         return (dets, look);
     }
     let (mut inp, mut raw) = std::mem::take(seg.scratch());
     seg::seg_pre(rgb, w, h, &mut inp);
     seg.infer(&inp, &mut raw);
-    let dets = seg::seg_post(&raw, inp.geom, w, h, conf);
-    let look = raw.look.take();
+    let (dets, look) = (std::mem::take(&mut raw.dets), raw.look.take());
     *seg.scratch() = (inp, raw);
     (dets, look)
 }
@@ -922,18 +860,18 @@ struct Frame {
     t_ready: Option<Instant>, // 스트림: 분할 단계를 마친 때
     grasp: Option<slam::stream::Grasp>, // 스트림(팔 입력): 집게가 쥔 물체(물체 틀 → 카메라)
     own: Vec<u8>, // 스트림(팔 입력): 로봇 자기 화소 비트(slam::stream::SELF_MASK, 비면 없음)
-    look: Option<ident::Feat>, // 스트림: 물체 정체 등뼈 특징(정체 스레드가 채움, 없으면 본 처리가 직접)
+    look: Option<ident::Feat>, // 스트림: 물체 정체 특징(분할 단계가 냄, 분할하지 않은 장면은 None)
 }
 
 /// 스트림 분할 단계별 걸린 시간 합(초)과 분할 횟수, 분할한 구간의 벽시계 길이(초).
-/// infer = 올린 때부터 결과까지(비동기면 NPU 에 있던 시간), sub = 올리기 호출, npu = 끝 알림을 받고 결과를 맞추는 데 쓴 시간
+/// infer = 올린 때부터 결과까지(비동기면 분할 스레드에 있던 시간), sub = 올리기 호출, take = 끝 알림을 받고 결과를 맞추는 데 쓴 시간
 #[derive(Default, Clone, Copy)]
 struct SegStages {
     pre: f64,
     infer: f64,
     post: f64,
     sub: f64,
-    npu: f64,
+    take: f64,
     n: u32,
     wall: f64,
     /// 로봇(집게)으로 뺀 검출 수
@@ -952,23 +890,22 @@ struct SegJob {
     t_front: f64, // 고른 뒤 전처리 끝까지(깊이 변환 + 전처리)
     t: [f64; 3],  // 전처리, 추론, 후처리
     t_sub: f64,   // 올리기 호출
-    t_npu: f64,   // 끝 알림 뒤 결과 맞추기
+    t_take: f64,   // 끝 알림 뒤 결과 맞추기
     t_in: Instant, // 루프가 장면을 받은 때(장면 지연 재기)
 }
 
-/// 분할 단계 3 — 후처리: 마스크 해독, 본 스레드에 넘길 장면으로 묶음. 버퍼는 돌려준다.
-fn seg_stage_post(mut j: SegJob, conf: f32, s: &mut SegStages) -> (Frame, (seg::SegIn, seg::SegRaw)) {
+/// 분할 단계 3 — 후처리: 집게에 그려진 검출 빼기, 본 스레드에 넘길 장면으로 묶음. 버퍼는 돌려준다.
+fn seg_stage_post(mut j: SegJob, s: &mut SegStages) -> (Frame, (seg::SegIn, seg::SegRaw)) {
     let (w, h, lost, held, gravity, no_map) = (j.sf.w, j.sf.h, j.sf.lost(), j.sf.held(), j.sf.gravity(), j.sf.no_map());
     let held_live = j.sf.held_live();
     let dets = j.do_seg.then(|| {
         let c = Instant::now();
-        let mut d = j.dets.take().unwrap_or_else(|| seg::seg_post(&j.bufs.1, j.bufs.0.geom, w, h, conf));
+        let mut d = j.dets.take().unwrap_or_else(|| std::mem::take(&mut j.bufs.1.dets));
         // 집게(로봇 자기 화소)에 그려진 검출은 물체가 아님
         s.own += seg::drop_self(&mut d, &j.sf.self_mask, w, h);
-        out::slow(c);
         j.t[2] = c.elapsed().as_secs_f64();
         SEG_DONE.lock().unwrap().push_back(Instant::now());
-        (s.pre, s.infer, s.post, s.sub, s.npu, s.n) = (s.pre + j.t[0], s.infer + j.t[1], s.post + j.t[2], s.sub + j.t_sub, s.npu + j.t_npu, s.n + 1);
+        (s.pre, s.infer, s.post, s.sub, s.take, s.n) = (s.pre + j.t[0], s.infer + j.t[1], s.post + j.t[2], s.sub + j.t_sub, s.take + j.t_take, s.n + 1);
         d
     });
     let mut sf = j.sf;
@@ -977,7 +914,7 @@ fn seg_stage_post(mut j: SegJob, conf: f32, s: &mut SegStages) -> (Frame, (seg::
     (f, j.bufs)
 }
 
-/// 처리 루프가 잠드는 곳 · 깨우개 · NPU 끝 줄 · 저장 시각(실행마다 같은 것: 리셋으로 run 을 다시 불러도 그대로)
+/// 처리 루프가 잠드는 곳 · 깨우개 · 분할 끝 줄 · 저장 시각(실행마다 같은 것: 리셋으로 run 을 다시 불러도 그대로)
 struct LoopIo {
     poll: common::rt::Poll,
     /// 장면 입력(같은 프로세스 위치 프로그램의 큐)이 깨움
@@ -991,8 +928,8 @@ struct LoopIo {
     /// 뷰어 서버(--serve): 듣는 소켓 · 연결이 이 루프 epoll 에
     /// 비상 열 보호(선택 일만 줄임)
     thermal: thermal::Thermal,
-    npu_tx: common::rt::DoneTx<u64>,
-    npu_rx: common::rt::DoneRx<u64>,
+    seg_tx: common::rt::DoneTx<u64>,
+    seg_rx: common::rt::DoneRx<u64>,
     /// 분할 실행기가 비동기(올리고 끝 알림을 받음)인지
     seg_async: bool,
     toks: Vec<u64>,
@@ -1011,7 +948,7 @@ struct LoopIo {
 const STAGE_NAMES: [&str; 5] = ["track", "submit", "post", "misc", "memory_pool"];
 
 const T_IN: u64 = 1;
-const T_NPU: u64 = 2;
+const T_SEG: u64 = 2;
 const T_MISC: u64 = 3;
 const T_IMU: u64 = 4;
 
@@ -1019,13 +956,13 @@ impl LoopIo {
     fn new(a: &Args, argv: &common::cli::Argv) -> LoopIo {
         let mut poll = common::rt::Poll::new();
         let w_in = poll.waker(T_IN);
-        let w_npu = poll.waker(T_NPU);
+        let w_seg = poll.waker(T_SEG);
         let w_misc = poll.waker(T_MISC);
         let w_imu = poll.waker(T_IMU);
-        let (npu_tx, npu_rx) = common::rt::done(w_npu);
+        let (seg_tx, seg_rx) = common::rt::done(w_seg);
         let wm = w_misc.clone();
         common::control::on_signal(move || wm.wake());
-        LoopIo { poll, w_in, w_misc, w_imu, fast_out: None, thermal: thermal::Thermal::from_args(argv), npu_tx, npu_rx, seg_async: false, toks: vec![], out: a.out.clone(), save_every: if a.serve.is_some() { a.save_every } else { 0.0 },
+        LoopIo { poll, w_in, w_misc, w_imu, fast_out: None, thermal: thermal::Thermal::from_args(argv), seg_tx, seg_rx, seg_async: false, toks: vec![], out: a.out.clone(), save_every: if a.serve.is_some() { a.save_every } else { 0.0 },
                  last_save: Instant::now(), turns: 0, turn_max: 0.0, turn_sum: 0.0, turn_t0: None, stage: [0.0; 5] }
     }
     fn waker(&self) -> std::sync::Arc<common::rt::Waker> {
@@ -1058,10 +995,9 @@ impl LoopIo {
     }
     /// 뷰어 저장 버튼 · --save-every: 메모리 기억 폴더를 디스크에(기록 줄에서, 루프는 기다리지 않음)
     fn misc(&mut self) {
-        // 비상 열 보호: 1 단 = 신경망 루프(MegaLoc)를 노드 3 개에 하나로, 2 단 = 사진 벡터 묶음 늦춤. 분할 · 위치 추적은 그대로
+        // 비상 열 보호: 1 단 = 신경망 루프(MegaLoc)를 노드 3 개에 하나로. 분할 · 위치 추적은 그대로
         if let Some(l) = self.thermal.check() {
             slam::lcnet::throttle(l >= 1);
-            embed::throttle(l >= 2);
             common::info!("열 보호 {l} 단: {}", self.thermal.json());
         }
         let due = self.save_every > 0.0 && self.last_save.elapsed().as_secs_f64() >= self.save_every;
@@ -1117,16 +1053,16 @@ impl<T: Send + 'static> Pending<T> {
 enum FlSt {
     /// 분할 결과까지 다 있음(분할 안 함 · 동기 실행기)
     Ready,
-    /// NPU 자리를 기다림
+    /// 분할 자리를 기다림
     Wait,
-    /// NPU 에 올림: (작업 번호, 표, 올린 때)
-    Npu(i32, u64, Instant),
-    /// NPU 끝 알림을 받음
+    /// 분할 스레드에 올림: (작업 번호, 표, 올린 때)
+    Run(i32, u64, Instant),
+    /// 분할 끝 알림을 받음
     Done(i32, Instant),
 }
 
-/// 장면 입력 · 분할 올리기 · 받기를 처리 루프 안에서: 장면마다 (분할 차례면) 전처리해 NPU 자리가 나면 올리고, 끝 알림이 오면
-/// 올린 차례대로 후처리해 본 처리(물체 기억)에 넘긴다. NPU 를 기다리는 동안 루프는 잠들고(끝 알림 · 새 장면이 깨움) 다른 장면 일을 한다
+/// 장면 입력 · 분할 올리기 · 받기를 처리 루프 안에서: 장면마다 (분할 차례면) 복사해 분할 자리가 나면 올리고, 끝 알림이 오면
+/// 올린 차례대로 후처리해 본 처리(물체 기억)에 넘긴다. 분할을 기다리는 동안 루프는 잠들고(끝 알림 · 새 장면이 깨움) 다른 장면 일을 한다
 struct Driver {
     seg: Box<dyn seg::Segmenter + Send>,
     seg_async: bool,
@@ -1167,10 +1103,9 @@ struct Driver {
 impl Driver {
     #[allow(clippy::too_many_arguments)]
     fn new(a: &Args, seg: Box<dyn seg::Segmenter + Send>, rd: Option<stream::StreamReader>, first: Option<stream::StreamFrame>, pace0: Instant, pace_t0: f64, lag_on: bool, io: &LoopIo) -> Driver {
-        // 함께 올려 둘 수: 실시간은 실행기 상한까지(PC ONNX 1: 더 올리면 장면 지연만 늚). 결과를 늘 같게 하는 재생(--no-drop)은 모든 분할 장면을 어차피
-        // 차례대로 하므로 다음 장면을 미리 올려 둬(상한 2 이상) 앞 장면이 끝나는 즉시 이어 돌게 한다(루프가 위치 추적 중이어도 실행기가 쉬지 않음)
-        let cap = if a.no_drop { seg.max_jobs().max(2) } else { seg.max_jobs() };
-        let jobs = if io.seg_async { a.npu_jobs.min(cap).max(1) } else { 1 };
+        // 함께 올려 둘 수: 실시간은 한 장(더 올리면 장면 지연만 늚). 결과를 늘 같게 하는 재생(--no-drop)은 모든 분할 장면을 어차피 차례대로 하므로
+        // 다음 장면도 미리 올려 둬 앞 장면이 끝나는 즉시 이어 돌게 한다(루프가 위치 추적 중이어도 실행기가 쉬지 않음)
+        let jobs = if io.seg_async && a.no_drop { 2 } else { 1 };
         Driver {
             seg_async: io.seg_async,
             seg,
@@ -1223,22 +1158,6 @@ impl Driver {
         let wk = io.waker();
         let seg = std::thread::scope(|sc| {
         let (mtx, mrx) = std::sync::mpsc::channel::<Frame>();
-        // 물체 정체 스레드: 분할을 마친 장면마다 등뼈 특징(ident::features)을 붙여 차례 그대로 돌려줌(루프 · 물체 기억과 겹침)
-        let (ltx, lrx) = std::sync::mpsc::channel::<Frame>();
-        let (otx, orx) = std::sync::mpsc::channel::<Frame>();
-        {
-            let wk = wk.clone();
-            std::thread::Builder::new().name("look".into()).spawn_scoped(sc, move || {
-                for mut f in lrx {
-                    if f.look.is_none() && !f.lost && !ident::shared() && ident::ready(f.w, f.h) {
-                        f.look = ident::features(&f.rgb, f.w, f.h, f.dets.is_some());
-                    }
-                    let _ = otx.send(f);
-                    wk.wake();
-                }
-            }).expect("물체 정체 스레드");
-        }
-        let mut look_n = 0usize; // 정체 스레드에 있는 장면 수
         {
             let (mem, busy, wk, mem_ns) = (&mem, &busy, wk.clone(), &mem_ns);
             std::thread::Builder::new().name("memory".into()).spawn_scoped(sc, move || {
@@ -1263,26 +1182,20 @@ impl Driver {
                 }
             }
             let mut progress = false;
-            // NPU 끝 알림
-            for tag in io.npu_rx.try_iter() {
-                if let Some(f) = self.q.iter_mut().find(|f| matches!(f.1, FlSt::Npu(_, t, _) if t == tag)) {
-                    if let FlSt::Npu(id, _, c) = f.1 {
+            // 분할 끝 알림
+            for tag in io.seg_rx.try_iter() {
+                if let Some(f) = self.q.iter_mut().find(|f| matches!(f.1, FlSt::Run(_, t, _) if t == tag)) {
+                    if let FlSt::Run(id, _, c) = f.1 {
                         f.1 = FlSt::Done(id, c);
                     }
                 }
             }
-            // 앞 장면부터 차례로 정체 스레드 → 본 처리(물체 기억)
+            // 앞 장면부터 차례로 본 처리(물체 기억)로
             let c_st = Instant::now();
-            for f in orx.try_iter() {
-                mq.push_back(f);
-                look_n -= 1;
-                progress = true;
-            }
-            while mq.len() + look_n < 2 && self.q.front().is_some_and(|f| matches!(f.1, FlSt::Ready | FlSt::Done(..))) {
+            while mq.len() < 2 && self.q.front().is_some_and(|f| matches!(f.1, FlSt::Ready | FlSt::Done(..))) {
                 let (job, st) = self.q.pop_front().unwrap();
-                let f = self.finish(job, st, a.conf);
-                let _ = ltx.send(f);
-                look_n += 1;
+                let f = self.finish(job, st);
+                mq.push_back(f);
                 progress = true;
             }
             io.stage[2] += c_st.elapsed().as_secs_f64();
@@ -1290,7 +1203,7 @@ impl Driver {
                 continue;
             }
             let c_st = Instant::now();
-            self.submit_waiting(a.conf);
+            self.submit_waiting();
             io.stage[1] += c_st.elapsed().as_secs_f64();
             let c_st = Instant::now();
             if let Some(rd) = self.rd.as_mut() {
@@ -1313,7 +1226,7 @@ impl Driver {
                 }
             }
             io.stage[3] += c_st.elapsed().as_secs_f64();
-            if self.ended && self.q.is_empty() && mq.is_empty() && look_n == 0 && !busy.load(std::sync::atomic::Ordering::Acquire) {
+            if self.ended && self.q.is_empty() && mq.is_empty() && !busy.load(std::sync::atomic::Ordering::Acquire) {
                 break;
             }
             if progress {
@@ -1341,7 +1254,7 @@ impl Driver {
         st.wall = self.c_seg0.map_or(0.0, |c| c.elapsed().as_secs_f64());
         if st.n > 0 {
             let m = 1e3 / st.n as f64;
-            common::info!("분할 단계({}) 평균 ms: 전처리 {:.2}, 추론 {:.1}(올리기 {:.2} · 결과 맞추기 {:.2}), 후처리 {:.2} · 분할 {:.2} 번/초", if self.seg_async { "비동기" } else { "동기" }, st.pre * m, st.infer * m, st.sub * m, st.npu * m, st.post * m,
+            common::info!("분할 단계({}) 평균 ms: 전처리 {:.2}, 추론 {:.1}(올리기 {:.2} · 결과 맞추기 {:.2}), 후처리 {:.2} · 분할 {:.2} 번/초", if self.seg_async { "비동기" } else { "동기" }, st.pre * m, st.infer * m, st.sub * m, st.take * m, st.post * m,
                           st.n as f64 / st.wall.max(1e-9));
         }
         DRV_STATS.with(|d| d.set((self.dropped, self.stats.n as u32, self.stats)));
@@ -1349,21 +1262,21 @@ impl Driver {
     }
 
     /// 분할 차례가 끝난 장면: 결과를 맞추고 후처리해 본 처리에 넘길 장면으로
-    fn finish(&mut self, mut job: SegJob, st: FlSt, conf: f32) -> Frame {
+    fn finish(&mut self, mut job: SegJob, st: FlSt) -> Frame {
         if let FlSt::Done(id, c) = st {
             let c2 = Instant::now();
             self.seg.take(id, &mut job.bufs.1);
-            job.t_npu = c2.elapsed().as_secs_f64();
+            job.t_take = c2.elapsed().as_secs_f64();
             job.t[1] = c.elapsed().as_secs_f64();
             self.busy -= 1;
         }
-        let (f, b) = seg_stage_post(job, conf, &mut self.stats);
+        let (f, b) = seg_stage_post(job, &mut self.stats);
         self.bufs.push(b);
         f
     }
 
-    /// NPU 자리가 나는 대로 기다리던 장면을 차례대로 올림
-    fn submit_waiting(&mut self, conf: f32) {
+    /// 분할 자리가 나는 대로 기다리던 장면을 차례대로 올림
+    fn submit_waiting(&mut self) {
         for i in 0..self.q.len() {
             if self.busy >= self.jobs {
                 return;
@@ -1378,11 +1291,11 @@ impl Driver {
             match self.seg.submit(&job.bufs.0, &mut job.bufs.1, tag) {
                 Some(id) => {
                     job.t_sub = c.elapsed().as_secs_f64();
-                    self.q[i].1 = FlSt::Npu(id, tag, c);
+                    self.q[i].1 = FlSt::Run(id, tag, c);
                     self.busy += 1;
                 }
                 None => {
-                    Self::run_sync(self.seg.as_mut(), job, conf);
+                    Self::run_sync(self.seg.as_mut(), job);
                     self.q[i].1 = FlSt::Ready;
                 }
             }
@@ -1390,16 +1303,16 @@ impl Driver {
     }
 
     /// 동기 실행기(--seg-cache 분할 대역 · 올리기가 없는 실행기): 그 자리에서
-    fn run_sync(seg: &mut (dyn seg::Segmenter + Send), j: &mut SegJob, conf: f32) {
+    fn run_sync(seg: &mut (dyn seg::Segmenter + Send), j: &mut SegJob) {
         let c = Instant::now();
-        j.dets = seg.direct(&j.sf.rgb, j.sf.w, j.sf.h, conf, &mut j.bufs.1.look);
+        j.dets = seg.direct(&j.sf.rgb, j.sf.w, j.sf.h, &mut j.bufs.1.look);
         if j.dets.is_none() {
             seg.infer(&j.bufs.0, &mut j.bufs.1);
         }
         j.t[1] = c.elapsed().as_secs_f64();
     }
 
-    /// 입력 장면 받기: 결과를 늘 같게(--no-drop)면 NPU 자리를 기다리는 장면이 있는 동안 다음 장면을 읽지 않고(위치 쪽 큐가 막음),
+    /// 입력 장면 받기: 결과를 늘 같게(--no-drop)면 분할 자리를 기다리는 장면이 있는 동안 다음 장면을 읽지 않고(위치 쪽 큐가 막음),
     /// 실시간이면 늘 받되 자리를 기다리던 분할 장면은 새 장면이 이긴다(가장 새로 추적된 장면을 올림). 돌려줌: 받은 장면이 있었는지
     fn pull(&mut self, a: &Args) -> bool {
         let mut got = false;
@@ -1450,19 +1363,19 @@ impl Driver {
             }
             got = true;
             if let Some(job) = self.take(a, sf) {
-                self.push(job, a.conf);
+                self.push(job);
             }
         }
     }
 
-    /// 분할 길에 넣기: 분할 장면은 NPU 자리를 기다림(실시간이면 기다리던 장면을 이 장면이 대신함), 나머지는 바로 준비됨
-    fn push(&mut self, mut job: SegJob, conf: f32) {
+    /// 분할 길에 넣기: 분할 장면은 분할 자리를 기다림(실시간이면 기다리던 장면을 이 장면이 대신함), 나머지는 바로 준비됨
+    fn push(&mut self, mut job: SegJob) {
         if !(job.do_seg && !job.sf.lost()) {
             self.q.push_back((job, FlSt::Ready));
             return;
         }
         if !self.seg_async {
-            Self::run_sync(self.seg.as_mut(), &mut job, conf);
+            Self::run_sync(self.seg.as_mut(), &mut job);
             self.q.push_back((job, FlSt::Ready));
             return;
         }
@@ -1488,10 +1401,6 @@ impl Driver {
             // 실시간 층(/lstream 을 보는 페이지가 있을 때): 같은 JPEG + 줄인 깊이 + 위치를 장면마다 바로(분할 · 지도를 기다리지 않음)
             let card = sgview::memfs::enabled() && self.cam_t.elapsed().as_secs_f64() >= CAM_EVERY;
             let live = cam.filter(|_| sgview::livecam::watching());
-            #[cfg(target_arch = "x86_64")]
-            if let Some((r, p)) = cam.filter(|_| follow::on() && !sf.lost() && sf.depth.len() == sf.w * sf.h && sf.rgb.len() >= sf.w * sf.h * 3) {
-                follow::live(follow::Shot { t: sf.t, rgb: sf.rgb.to_vec(), depth: sf.depth.to_vec(), per_m: sf.depth_per_m, w: sf.w, h: sf.h, k: sf.k, r, p });
-            }
             if (card || live.is_some()) && sf.rgb.len() >= sf.w * sf.h * 3 {
                 let t0 = Instant::now();
                 let f = (sf.w / LIVE_W).max(1);
@@ -1537,7 +1446,7 @@ impl Driver {
         // 깊이는 u16 그대로 넘김(미터 값은 쓰는 곳에서 같은 식으로)
         let depth = Depth::Raw { d: std::mem::take(&mut sf.depth), per_m: sf.depth_per_m, model: sf.flags & slam::stream::MODEL_DEPTH != 0 };
         // --no-drop(재생 · 시험)은 늘 분할(결과가 GPU 부하에 따라 바뀌지 않게). 실시간은 스트림이 SEG_SKIP_LAG 초 넘게 밀렸을 때만: 직전 분할 키프레임에서 조금만 움직였으면 화면이 거의 같으니 분할을 건너뜀(물체 기억은 그 장면을 안 본 것으로).
-        // 밀리지 않았으면(NPU 가 따라감) 늘 분할(안 밀려도 건너뛰면 물체 관측만 줄어 물체를 잃음)
+        // 밀리지 않았으면 늘 분할(안 밀려도 건너뛰면 물체 관측만 줄어 물체를 잃음)
         let want_seg = match &self.last_seg {
             Some(_) if !self.lag_on || !self.drop_late || late <= SEG_SKIP_LAG => true,
             Some((lp, lr, ns)) => {
@@ -1562,14 +1471,13 @@ impl Driver {
         if do_seg {
             let c = Instant::now();
             seg::seg_pre(&sf.rgb, sf.w, sf.h, &mut bufs.0);
-            out::slow(c);
             t[0] = c.elapsed().as_secs_f64();
             self.c_seg0.get_or_insert(c);
         }
-        Some(SegJob { sf, depth, do_seg, load: self.read_s, graph: std::mem::take(&mut self.graph), bufs, dets: None, t_front: c1.elapsed().as_secs_f64(), t, t_sub: 0.0, t_npu: 0.0, t_in: self.t_got })
+        Some(SegJob { sf, depth, do_seg, load: self.read_s, graph: std::mem::take(&mut self.graph), bufs, dets: None, t_front: c1.elapsed().as_secs_f64(), t, t_sub: 0.0, t_take: 0.0, t_in: self.t_got })
     }
 
-    /// TUM 입력(--tum, 위치 = 정답 · --gt): 영상 · 깊이 읽기와 분할을 루프에서 차례로(--live 면 찍은 속도에 맞춤)
+    /// TUM 입력(--tum, 위치 = 정답): 영상 · 깊이 읽기와 분할을 루프에서 차례로(--live 면 찍은 속도에 맞춤)
     fn run_tum(&mut self, a: &Args, seq: &tum::Tum, body: &mut (dyn FnMut(Option<Frame>) + Send)) {
         // 앞부분을 다른 갈래가 넣는 시퀀스는 그 마지막 장면부터(그 장면은 풀기만: 저장된 정체 특징이 앞 장면과 짝지어 있음)
         let from = a.fork.as_ref().filter(|f| !f.first).map(|f| f.hub.at);
@@ -1584,7 +1492,7 @@ impl Driver {
             let (dw, dh, depth) = seq.sensor_depth(t)?;
             assert_eq!((dw as usize, dh as usize), (w, h));
             let c1 = Instant::now();
-            let (dets, look) = seg_frame(seg_, &rgb, w, h, a.conf);
+            let (dets, look) = seg_frame(seg_, &rgb, w, h);
             let dets = Some(dets);
             let c2 = Instant::now();
             Some(Frame { t, p, r, rgb, w, h, depth, dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, grasp: None, own: vec![], look })
@@ -1600,7 +1508,7 @@ impl Driver {
                     }
                     Some(ts) => {
                         let ahead = (t - ts) / a.live - w_start.elapsed().as_secs_f64();
-                        if !a.no_skip && ahead < -0.1 {
+                        if ahead < -0.1 {
                             continue; // 처리가 밀렸으면 건너뛰어 실제 시간에 맞춤
                         }
                         if ahead > 0.0 {
@@ -1625,7 +1533,7 @@ impl Driver {
 
 thread_local! {
     /// 끝난 실행의 입력 통계(버린 장면, 분할 수, 분할 단계 시간): 끝 요약용
-    static DRV_STATS: std::cell::Cell<(u32, u32, SegStages)> = std::cell::Cell::new((0, 0, SegStages { pre: 0.0, infer: 0.0, post: 0.0, sub: 0.0, npu: 0.0, n: 0, wall: 0.0, own: 0 }));
+    static DRV_STATS: std::cell::Cell<(u32, u32, SegStages)> = std::cell::Cell::new((0, 0, SegStages { pre: 0.0, infer: 0.0, post: 0.0, sub: 0.0, take: 0.0, n: 0, wall: 0.0, own: 0 }));
 }
 
 
@@ -1642,7 +1550,7 @@ struct LapState {
     events: Events,
     timeline: timeline::Past,
     motion: motion::Motion,
-    ident: Option<ident::Ident>,
+    ident: ident::Ident,
     names: embed::Kept,
     intr_last: (f64, Vec<bool>),
     counts: (u32, u32, usize),
@@ -1652,8 +1560,8 @@ struct LapState {
 /// `--tum A,B,C --score`: 앞부분이 같은 시퀀스들을 한 번에(laps.rs). 결과는 시퀀스마다 `--out` 아래 제 이름 폴더에
 fn run_laps(a: &Args, argv: &common::cli::Argv, make: &(dyn Fn() -> Box<dyn seg::Segmenter + Send> + Sync)) {
     let dirs: Vec<PathBuf> = a.tum.to_string_lossy().split(',').map(PathBuf::from).collect();
-    assert!(out::score() && a.live <= 0.0 && cfg!(not(feature = "dxrt")) && dirs.len() <= laps::LANES, "--tum 여럿은 --score 재생에서 {} 개까지(--live 없이, PC)", laps::LANES);
-    let seqs: Vec<tum::Tum> = dirs.iter().map(|d| tum::Tum::open(d, a.gt.as_deref().map(Path::new))).collect();
+    assert!(out::score() && a.live <= 0.0 && dirs.len() <= laps::LANES, "--tum 여럿은 --score 재생에서 {} 개까지(--live 없이)", laps::LANES);
+    let seqs: Vec<tum::Tum> = dirs.iter().map(|d| tum::Tum::open(d)).collect();
     let hub = laps::shared(&seqs, a.every_for(false)).map(|t| std::sync::Arc::new(laps::Hub::new(t, dirs.len() - 1)));
     common::info!("시퀀스 {} 개: {}", dirs.len(), hub.as_ref().map_or("같은 앞부분 없음".into(), |h| format!("시각 {:.3} 까지 한 번만", h.at)));
     std::thread::scope(|s| {
@@ -1693,7 +1601,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let seq = if let Some(f) = &stream_first {
         tum::Tum::empty(f.k)
     } else {
-        tum::Tum::open(&a.tum, a.gt.as_deref().map(Path::new))
+        tum::Tum::open(&a.tum)
     };
     std::fs::create_dir_all(a.out.join("objects")).unwrap();
     let [fx, fy, cx, cy] = seq.k;
@@ -1784,10 +1692,10 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let (mut stream_lost, mut map_traj) = (0u32, Vec::<(f64, V3, M3)>::new()); // map_traj: 지도에 넣은 장면의 카메라 위치(지도 좌표) → poses_map.txt
     // 루프 클로저 뒤 다시 쌓기: 지도에 넣은 장면을 기준 노드와 함께 보관, 노드가 움직이면 작업 스레드가 고친 위치로 지도·물체를 처음부터 다시 쌓고
     // 끝나면 본 스레드가 갈아 끼운다(그동안 실시간 장면은 계속 들어옴)
-    let mut kfs = kfstore::KfStore::new(a.kf_store_mb);
+    let mut kfs = kfstore::KfStore::new(kf_store_mb());
     let mut last_rebuild = Instant::now();
     // 재생(밀림을 재지 않음: TUM, --stream-rate 없는 --no-drop 스트림)은 다시 쌓기 시작과 갈아 끼우기를 장면 시각으로 정한다:
-    // 시작 = 앞 시작에서 장면 시각 --rebuild-every 초 뒤, 갈아 끼우기 = 시작한 장면 시각 + --rebuild-every 초가 된 장면(덜 끝났으면 기다림).
+    // 시작 = 앞 시작에서 장면 시각 REBUILD_EVERY_S 초 뒤, 갈아 끼우기 = 시작한 장면 시각 + REBUILD_EVERY_S 초가 된 장면(덜 끝났으면 기다림).
     // 벽시계로 정하면 시작 때의 물체 id · 갈아 끼우는 장면이 실행마다 달라 같은 입력에서 결과가 달랐다. 실시간 입력은 지연이 늘지 않게 벽시계 그대로
     let det_rb = !lag_on;
     let (mut rb_t0, mut rb_due) = (f64::NAN, f64::INFINITY);
@@ -1811,8 +1719,8 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut carry: Option<Carry> = None; // 집게가 쥔 물체(팔 입력)
     let mut owners: Option<std::sync::Arc<owned::Owners>> = None; // 점의 임자(고운 지도)
     let mut grip: Option<Unmatched> = None; // 쥐었는데 아직 기억에 없는 물체
-    // 물체 정체(등뼈 특징 · 트랙): 스트림은 첫 장면 크기로 바로(정체 스레드가 첫 장면부터 특징을 냄), TUM 은 첫 장면에서
-    let mut ident: Option<ident::Ident> = stream_first.as_ref().map(|f| ident::Ident::new(a.vit.as_deref(), f.w, f.h));
+    // 물체 정체(분할기의 RADIO 특징 · 트랙)
+    let mut ident = ident::Ident::new(a.vit);
     *HELD_VIEW.lock().unwrap() = None;
     // 장면 하나를 지도 · 물체 기억에(None = 장면 없이 뒤처리만: 뷰 판 밀어 넣기)
     let mut body = |f: Option<Frame>| {
@@ -1856,12 +1764,10 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 let newer = newer_than(&kfs, &stream_fix, z0.unwrap_or(0.0), rb.last_seq);
                 if newer.len() > CATCH_UP_MAX {
                     // 쌓는 동안 들어온 장면이 많으면 작업 스레드가 먼저 이어 넣고 다시 옴(그사이 들어온 몇 장만 본 스레드가)
-                    rb_due = t + a.rebuild_every;
+                    rb_due = t + REBUILD_EVERY_S;
                     let (ar, k) = (a_rb.clone(), seq.k);
                     rb_job = Some(Pending::on(&mut rb_lane, move || {
-                        let c = Instant::now();
                         catch_up(&ar, k, &mut rb, newer);
-                        out::slow(c);
                         rb
                     }));
                 } else {
@@ -1892,7 +1798,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             }
             clock.add(P::Install, c_in);
             let c_rs = Instant::now();
-            if rb_job.is_none() && !behind && kfs.stale() && z0.is_some() && a.rebuild_every > 0.0 && (force_rb || if det_rb { t - rb_t0 >= a.rebuild_every } else { last_rebuild.elapsed().as_secs_f64() >= a.rebuild_every }) {
+            if rb_job.is_none() && !behind && kfs.stale() && z0.is_some() && (force_rb || if det_rb { t - rb_t0 >= REBUILD_EVERY_S } else { last_rebuild.elapsed().as_secs_f64() >= REBUILD_EVERY_S }) {
                 force_rb = false;
                 UPS.lock().unwrap().retain(|s, _| kfs.kfs().iter().any(|k| k.seq == *s));
                 let snap = snapshot(&kfs, &stream_fix, z0.unwrap_or(0.0));
@@ -1904,9 +1810,9 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 kfs.clear_dirty();
                 // 지난 중간 상태는 새 작업에 넘기고 여기서는 놓는다: 이어 받지 않는 것(처음 달라진 장면 뒤)이 다시 쌓는 동안 남지 않게
                 let cache = rb_cache.take();
-                rb_job = Some(Pending::on(&mut rb_lane, move || { let c_rb = Instant::now(); let r = rebuild_maps(&ar, k, &snap, next, moved, cache); out::slow(c_rb); r }));
+                rb_job = Some(Pending::on(&mut rb_lane, move || rebuild_maps(&ar, k, &snap, next, moved, cache)));
                 last_rebuild = Instant::now();
-                (rb_t0, rb_due) = (t, t + a.rebuild_every);
+                (rb_t0, rb_due) = (t, t + REBUILD_EVERY_S);
             }
             clock.add(P::RbStart, c_rs);
             let raw = (r, p); // 받은 위치(수평 맞춤 전): 다시 쌓기용 보관
@@ -2015,7 +1921,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                             for e in est_traj.iter_mut() {
                                 (e.1, e.2) = (mv(&fix, &e.1), mm(&fix, &e.2));
                             }
-                            // 바닥 높이 원점은 지금 보이는 카메라 높이가 새 좌표에서도 이어지게(보드 실시간: 다시 재면 1.40 → 0.52 m 로 바뀌어 지도 전체가 0.88 m 내려감).
+                            // 바닥 높이 원점은 지금 보이는 카메라 높이가 새 좌표에서도 이어지게(실시간: 다시 재면 1.40 → 0.52 m 로 바뀌어 지도 전체가 0.88 m 내려감).
                             // 아직 안 정했으면 기울어진 채 잰 표본은 버리고 다시 모음
                             match z0 {
                                 Some(z) => z0 = Some(mv(&fix, &p)[2] - (p[2] - z)),
@@ -2147,22 +2053,10 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             let put = hold_frame(&mut carry, &mut grip, grasp.as_ref(), seen, &r, &pwc, &mut mem, &mut *depth, seq.k, w);
             (write_late, scene_late) = (write_late || put, scene_late || put);
             let had_dets = dets.is_some();
-            // 물체 정체: 장면마다 등뼈 특징(분할 없는 장면은 트랙 번호만 옮김), 분할 장면은 마스크마다 트랙 · 생김새
-            let idn = ident.get_or_insert_with(|| ident::Ident::new(a.vit.as_deref(), w, h));
-            // 정체 스레드가 특징을 낸 장면은 지도에 안 넣는 장면도 넘김(기준 칸 번호를 같은 규칙으로 이어 가게)
+            // 물체 정체: 분할 장면은 마스크마다 트랙 · 생김새
+            let idn = &mut ident;
+            // 특징이 있는 장면은 지도에 안 넣는 장면도 넘김(기준 칸 번호를 같은 규칙으로 이어 가게)
             let looks = if map_ok || look.is_some() { idn.frame(look, &rgb, w, h, &own, dets.as_deref().filter(|_| map_ok)) } else { vec![] };
-            // 따라가기: 이 장면 때 물체가 있던 자리로 먼저 옮긴 뒤 검출을 넣는다(새 자리의 검출이 같은 id 로 들어감)
-            #[cfg(target_arch = "x86_64")]
-            if had_dets && map_ok && grasp.is_none() {
-                for &(id, now) in follow::at(t).iter().flat_map(|v| v.iter()) {
-                    let to = match now {
-                        follow::Now::At(p, true) => Some(p),
-                        follow::Now::At(_, false) => continue,
-                        follow::Now::Gone => None,
-                    };
-                    mem.follow(id, to, t);
-                }
-            }
             let (c3, c4, cover, ids) = map_frame(a, seq.k, t, &r, &pwc, floor_z, &depth, &rgb, &own, w, h, &dets, &looks, map_ok, &mut grid, &mut mem, &mut traj, &mut map_traj);
             if std::mem::take(&mut mem.settled) {
                 (write_late, scene_late) = (true, true);
@@ -2175,7 +2069,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 )));
             }
             *SHOWN.lock().unwrap() = Some(std::sync::Arc::new(mem.objs.iter().filter(|o| !o.off_desk() && o.n_obs >= SHOW_OBS).map(|o| (o.id, (o.pose, o.frame))).collect()));
-            idn.bind(&looks, &ids, t);
+            idn.overlay(&ids, t);
             // 움직이는 것: 조금 전 빈 곳으로 본 자리에 온 표면(집게 · 손 화소는 빼고)
             let c_m = Instant::now();
             if map_ok && w > 0 {
@@ -2188,10 +2082,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 o.moving = motion.movers().iter().find(|m| m.id == o.id).map(|m| m.c);
             }
             clock.add(P::Motion, c_m);
-            #[cfg(target_arch = "x86_64")]
-            if let (true, Some(ds), Some((d, per_m))) = (map_ok && follow::on(), dets.as_deref(), depth.raw_mm()) {
-                follow::key(follow::Shot { t, rgb: rgb.to_vec(), depth: d.to_vec(), per_m, w, h, k: seq.k, r, p: pwc }, ds, &ids, mem.objs.iter().filter(|o| !o.off_desk() && o.carry.is_none() && o.n_obs >= SHOW_OBS).map(|o| (o.id, o.pos)));
-            }
             let person = hold_intruders(&mut intr_last, t, had_dets, cover);
             clock.part[P::Vo as usize] += (c2 - c_vo).as_secs_f64();
             clock.part[P::Map as usize] += (c3 - c2).as_secs_f64();
@@ -2228,7 +2118,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             // 메모리 기억 폴더(--serve): 받은 장면마다 바로 뷰어에(view 판은 뷰 스레드가 짜고 밀리면 마지막 것만, 점 노드는 점 작업 스레드가 한가할 때마다). 디스크 기록이면 0.4 · 1 초 간격
             let write_now = write_late || if viewer_live(a) { last_view.elapsed().as_secs_f64() >= view_gap || nkf == 1 } else { nkf % (if behind { 15 } else { 5 }) == 0 || nkf == 1 };
             // 3D 점 지도: 실시간은 1 초마다(전에는 장면 번호가 기록 시점과 우연히 맞을 때만 나가 몇 초씩 비었다), 아니면 장면 수로
-            let scene_now = write_now && (scene_late || if viewer_live(a) { let e = last_scene.elapsed().as_secs_f64(); (e >= scene_gap && pw.as_ref().is_none_or(|p| p.idle())) || e >= scene_max } else { nkf % 50 == 0 || nkf % a.scene_every == 1 || a.scene_every == 1 });
+            let scene_now = write_now && (scene_late || if viewer_live(a) { let e = last_scene.elapsed().as_secs_f64(); (e >= scene_gap && pw.as_ref().is_none_or(|p| p.idle())) || e >= scene_max } else { nkf % 50 == 0 || nkf % SCENE_EVERY == 1 });
             // 갈아 끼우기 일을 한 장면이면 정기 기록을 다음 장면으로
             let write_now = if busy && write_now {
                 (write_due, scene_due) = (true, scene_now);
@@ -2306,7 +2196,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             clock.obj += (c4 - c3).as_secs_f64();
             clock.write += (c5 - c4).as_secs_f64();
             clock.n += 1;
-            out::slow(c_top);
             clock.end_frame(c_top.elapsed().as_secs_f32() * 1e3, nkf);
             if let (Some(ti), Some(tr)) = (t_in, t_ready) {
                 let ms = |a: Instant, b: Instant| b.saturating_duration_since(a).as_secs_f32() * 1e3;
@@ -2335,7 +2224,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             }
         };
     // ---------------------------------------------------------------- 처리 루프
-    // 입력(스트림 · TUM) → 분할(NPU 비동기 · 동기) → 장면 차례대로 물체 기억. 스레드 넘김 없이 한 루프에서, 무거운 뒤 일은 줄(점 · 뷰 · 기록 · 사진 벡터 · 다시 쌓기)이 작업 풀에서
+    // 입력(스트림 · TUM) → 분할(비동기 · 동기) → 장면 차례대로 물체 기억. 스레드 넘김 없이 한 루프에서, 무거운 뒤 일은 줄(점 · 뷰 · 기록 · 사진 벡터 · 다시 쌓기)이 작업 풀에서
     let drv = Driver::new(a, seg, stream_rd, stream_first, pace0, pace_t0, lag_on, io);
     let seg = drv.run(a, &seq, io, &mut body);
     drop(body);
@@ -2396,12 +2285,10 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     for o in mem.objs.iter_mut().filter(|o| o.dirty) {
         o.cells_saved = 0; // 마지막 기록은 바뀐 물체를 모두 내보냄
     }
-    embed::drain(); // 마지막 병합이 모든 물체의 사진 벡터를 보게
     shape::drain(); // 맡긴 완성 모양도
     write_view(&a.out, &grid, &mut mem, &mut view, &traj, t_end, last_pose, &cam_json, &scene_json, &events, true, usize::MAX);
     if a.vocab.is_some() {
-        // 방금 기록이 맡긴 사진의 벡터가 끝난 뒤 그 이름을 view.json 에 넣음
-        embed::drain();
+        // 방금 병합으로 바뀐 이름까지 view.json 에 넣음
         write_view(&a.out, &grid, &mut mem, &mut view, &traj, t_end, last_pose, &cam_json, &scene_json, &events, true, usize::MAX);
     }
     if shape::on() {
@@ -2431,18 +2318,15 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             embed::debug_name(o.id);
         }
     }
-    // 리셋으로 끝난 실행이면 사진 벡터 작업 스레드는 다음 실행이 이어 씀(끄면 리셋 뒤 물체 이름이 안 붙음), id 별 이름·벡터 합만 비움
+    // 리셋으로 끝난 실행: 물체 id 가 처음부터 다시 쓰이므로 id 별 이름·벡터 합을 비움
     if stream::reset_pending() {
-        embed::drain();
         embed::clear();
-    } else {
-        embed::finish();
     }
     let n = clock.n.max(1) as f64;
-    // 물체 이름별 수: 화면에 쓰는 이름(사진으로 붙인 이름, 없으면 분할 이름 object)
+    // 물체 이름별 수: 화면에 쓰는 이름
     let mut by: std::collections::BTreeMap<String, u32> = Default::default();
     for o in &mem.objs {
-        let n = shown_name(o).map_or_else(|| o.name.clone(), |l| l.0);
+        let n = shown_name(o).map_or_else(|| NAMELESS.into(), |l| l.0);
         if embed::structure(o.id) != Some("ceiling") {
             *by.entry(n).or_default() += 1;
         }
@@ -2469,7 +2353,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
         let s = drv_stats;
         if s.n > 0 {
             let m = 1e3 / s.n as f64;
-            summary["seg_stage_ms"] = json!({ "pre": s.pre * m, "infer": s.infer * m, "post": s.post * m, "submit": s.sub * m, "npu_take": s.npu * m });
+            summary["seg_stage_ms"] = json!({ "pre": s.pre * m, "infer": s.infer * m, "post": s.post * m, "submit": s.sub * m, "take": s.take * m });
             summary["seg_per_s"] = json!(s.n as f64 / s.wall.max(1e-9));
         }
     }
@@ -2485,7 +2369,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     }
     let (cpu, cpu_all) = out::cpu::report();
     if cpu_all > 0.0 {
-        summary["cpu_s"] = json!({"main": cpu[0], "reader": cpu[1], "pts": cpu[2], "rebuild": cpu[3], "writer": cpu[4], "infer": cpu[5], "other": cpu_all - cpu.iter().sum::<f64>(), "total": cpu_all});
+        summary["cpu_s"] = json!({"main": cpu[0], "pts": cpu[1], "infer": cpu[2], "other": cpu_all - cpu.iter().sum::<f64>(), "total": cpu_all});
     }
     if !lat.is_empty() {
         let col = |k: usize| { let mut v: Vec<f32> = lat.iter().map(|x| x[k]).collect(); common::prof::pct(&mut v) };
@@ -3259,17 +3143,17 @@ impl PtsGrid {
     }
 }
 
-/// 장면에서 점 지도에 넣을 점을 고른다(--scene-step 간격): 깊이 경계·비스듬히 본 면을 빼고 --pts-depth 안만.
+/// 장면에서 점 지도에 넣을 점을 고른다(SCENE_STEP 간격): 깊이 경계·비스듬히 본 면을 빼고 MAX_DEPTH_M 안만.
 /// 깊이는 5×5 이웃 중 같은 면(Kinect 잡음 폭 안)의 평균으로 — 평면에서는 가운데 값과 같고
 /// 잡음은 이웃 수의 제곱근만큼 줄어 면이 얇아짐.
 /// part: Some(p) = 간격 PTS_SUB 배 격자의 p 번째 어긋남(점 1/PTS_SUB²) — 가까운 자리 장면이 돌아가며 모든 칸을 채움
 fn pts_grid(a: &Args, k: [f64; 4], depth: &Depth, rgb: &[u8], w: usize, h: usize, part: Option<usize>) -> PtsGrid {
     use rayon::prelude::*;
     let [fx, fy, cx, cy] = k;
-    let maxd = a.max_depth.min(a.pts_depth);
+    let maxd = a.max_depth.min(MAX_DEPTH_M);
     let (step, off) = match part {
-        Some(p) => (a.scene_step * PTS_SUB, [(p % PTS_SUB) * a.scene_step, (p / PTS_SUB % PTS_SUB) * a.scene_step]),
-        None => (a.scene_step, [0, 0]),
+        Some(p) => (SCENE_STEP * PTS_SUB, [(p % PTS_SUB) * SCENE_STEP, (p / PTS_SUB % PTS_SUB) * SCENE_STEP]),
+        None => (SCENE_STEP, [0, 0]),
     };
     let (gw, gh) = ((w - off[0]).div_ceil(step), (h - off[1]).div_ceil(step));
     let mut d = vec![0f32; gw * gh];
@@ -3340,6 +3224,14 @@ fn smooth_depth(d: &[f32], w: usize, u: usize, v: usize) -> f32 {
     s / n as f32
 }
 
+/// 지도 노드가 움직이면(루프 클로저) 이만큼(초)에 한 번까지 보관한 장면을 고친 위치로 다시 쌓음
+const REBUILD_EVERY_S: f64 = 5.0;
+/// 디스크 기록에서 점 지도를 쓰는 간격(장면 수)
+const SCENE_EVERY: u32 = 10;
+/// 점 지도에 쓰는 화소 간격
+const SCENE_STEP: usize = 4;
+/// TSDF 칸이 표면 점이 되려면 표면 띠 안에서 이만큼의 장면에 보여야(한 번 맞은 잡음 점을 거름: demo1205 모니터 앞 흰 방울)
+const PTS_OBS: u8 = 2;
 /// 카메라 깊이를 이 거리(m)까지만 씀(D435 깊이 오차 약 6.7 cm @ 4 m)
 const MAX_DEPTH_M: f64 = 4.0;
 /// 바닥 높이 칸이 바닥으로 인정받는 데 필요한 점 몫(화면 아래쪽 점 중)
@@ -3670,7 +3562,7 @@ struct PtsWorker {
 impl PtsWorker {
     fn new(a: std::sync::Arc<Args>, k: [f64; 4], wait: bool, resume: bool) -> PtsWorker {
         let (json_tx, json_rx) = std::sync::mpsc::channel();
-        let mut chunks = chunks::ChunkMap::new(a.scene_vox, a.pts_obs);
+        let mut chunks = chunks::ChunkMap::new(a.scene_vox, PTS_OBS);
         // 지도 높이는 책상 · 바닥이 0(위치 z − z0): 아는 바닥(--floor-z) 아래 점은 버림
         if let Some(b) = below_floor(a.floor_z, a.slam.is_some()) {
             chunks.below = b;
@@ -3681,7 +3573,7 @@ impl PtsWorker {
                 common::info!("기억 이어받음: 점 지도 청크 {n} 개 · 점 {}", chunks.n_points());
             }
         }
-        let mut bodies = owned::Bodies::new(a.scene_vox, a.pts_obs);
+        let mut bodies = owned::Bodies::new(a.scene_vox, PTS_OBS);
         if resume {
             let (n, m) = restore::bodies(&a.out, &mut bodies);
             if n > 0 {
@@ -3714,7 +3606,6 @@ impl PtsWorker {
             None
         };
         self.lane.push(move |s: &mut PtsSt| {
-            let c0 = Instant::now();
             if let Some(z) = &keep {
                 z.fill(&rgb, &depth); // 보관 장면 압축(루프 대신)
             }
@@ -3737,7 +3628,6 @@ impl PtsWorker {
                 g.d = d;
             }
             chunk_points(s.k, &g, &r, &pwc, &mut s.chunks, seq);
-            out::slow(c0);
         });
     }
     /// 맡아 둘 장면: 점 격자만 만들어 붙이게 넘김
@@ -3747,11 +3637,9 @@ impl PtsWorker {
             common::rt::wait_until(|| (self.lane.pending() as usize) < PTS_QUEUE * 2);
         }
         self.lane.push(move |s: &mut PtsSt| {
-            let c0 = Instant::now();
             keep.fill(&rgb, &depth);
             let _ = keep.pts.set(Some(pts_grid(&s.a, s.k, &depth, &rgb, w, h, None).pack()));
             give_back(rgb, depth);
-            out::slow(c0);
         });
     }
     /// 고친 보관 장면 위치로 청크 기준 자세만 고치고, 이제 지도에 들어갈 보관 장면(맡아 둔 것이 이어짐)을 넣는다
@@ -3784,7 +3672,6 @@ impl PtsWorker {
             if !parts.is_empty() {
                 j["bodies"] = s.bodies.write(&s.a.out, s.chunks.run, &parts);
             }
-            out::slow(c0);
             s.t_write += c0.elapsed().as_secs_f64();
             let _ = s.json_tx.send(j);
         });
@@ -3907,7 +3794,7 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
     // 지도와 무관한 셈(마스크 → 점 · 칸 · 덩어리)은 검출끼리 나란히, 물체에 넣기는 검출 차례대로
     let lift = Lift { k, r, p: pwc, floor_z, min_depth: a.min_depth, depth, own, cover: cover.as_deref(), w, h };
     let ds = dets.as_deref().unwrap_or(&[]);
-    let mut lifted: Vec<Option<Lifted>> = common::rt::each(ds.len(), 1, |i| (map_ok && seg::indoor(ds[i].cls) && !intr.get(i).copied().unwrap_or(false)).then(|| lift.run(&ds[i], rgb)));
+    let mut lifted: Vec<Option<Lifted>> = common::rt::each(ds.len(), 1, |i| (map_ok && !intr.get(i).copied().unwrap_or(false)).then(|| lift.run(&ds[i], rgb)));
     // 물체에 넣을 검출만 남김
     let mut ready: Vec<Option<(Vec<bool>, f64, Vec<(V3, [u8; 3])>, maps::Obs)>> = (0..ids.len()).map(|_| None).collect();
     for (di, d) in dets.iter().flatten().enumerate() {
@@ -3986,12 +3873,11 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
         ready[di] = Some((m, med, pts, obs));
     }
     // 어느 기록에 넣을지: 검출마다 제게 가장 맞는 기록, 여럿이 고른 기록은 그중 가장 맞는 검출이 받음. 나머지는 차례에서 다시 찾음
-    let item = |di: usize| ready[di].as_ref().map(|(_, med, pts, obs)| maps::Det { pts, obs, dist: *med, look: looks.get(di) });
+    let item = |di: usize| ready[di].as_ref().map(|(_, med, pts, _)| maps::Det { pts, dist: *med, look: looks.get(di) });
     let kept = mem.assign(&(0..ds.len()).map(item).collect::<Vec<_>>());
     for (di, d) in ds.iter().enumerate() {
         let Some((m, med, pts, obs)) = &ready[di] else { continue };
         let wt = watched(d);
-        let name = seg::det_name(d.cls);
         let [x1, y1, x2, y2] = d.box_.map(|v| v as usize);
         let (bw, bh) = (x2 - x1, y2 - y1);
         // 사진은 그 물체의 지금 사진보다 클 때만 만든다(장면마다 모든 검출을 복사하지 않게)
@@ -4023,15 +3909,15 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
                 (0..ds.len()).filter(|&e| e != di && (ids[e] == Some(id) || (e > di && kept[e] == Some(id)))).map(|e| mask_share(d, &ds[e])).max_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1))).map(|(h, n)| (h as u32, n as u32))
             })
         });
-        let id = mem.update_obs(to, name, d.score, pts, obs, *med as f32, t, crop_score(rgb, w, h, x1, y1, bw, bh, m), crop, Some(pwc), looks.get(di));
+        let id = mem.update_obs(to, d.score, pts, obs, *med as f32, t, crop_score(rgb, w, h, x1, y1, bw, bh, m), crop, Some(pwc), looks.get(di));
         ids[di] = Some(id);
         if wt {
             let n = pts.len().max(1) as f64;
             let c = [0, 1, 2].map(|k| pts.iter().map(|p| p.0[k]).sum::<f64>() / n * 1000.0);
             let (lo, hi) = ([0, 1, 2].map(|k| pts.iter().map(|p| p.0[k]).fold(f64::MAX, f64::min)), [0, 1, 2].map(|k| pts.iter().map(|p| p.0[k]).fold(f64::MIN, f64::max)));
             let l = looks.get(di);
-            common::info!("watch: 검출 {di} 점 {} 중심 {:?} 크기 {:?} mm · 트랙 {:?} 힌트 {:?} → 물체 #{id}", pts.len(), c.map(|x| x.round()), [0, 1, 2].map(|k| ((hi[k] - lo[k]) * 1000.0).round()),
-                l.map(|l| l.track), l.and_then(|l| l.hint));
+            common::info!("watch: 검출 {di} 점 {} 중심 {:?} 크기 {:?} mm · 트랙 {:?} → 물체 #{id}", pts.len(), c.map(|x| x.round()), [0, 1, 2].map(|k| ((hi[k] - lo[k]) * 1000.0).round()),
+                l.map(|l| l.track));
         }
         // 책상을 닮은 정도: 평평하고 책상을 닮은 물체는 책상 판(maps::desk_patch)으로 지운다
         if let (Some(dk), Some(p)) = (&mem.desk, looks.get(di).and_then(|l| l.proto.as_deref())) {
@@ -4173,8 +4059,6 @@ const SHAPE_SEEN_REL: f32 = 0.03;
 
 fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, traj: &[(f64, [f64; 3])], stamp: f64, pose: [f64; 3],
               cam: &serde_json::Value, scene: &serde_json::Value, sg: &Events, merge: bool, refresh: usize) {
-    // 재생(결과를 늘 같게): 앞 회차에 맡긴 사진 벡터를 이 회차 앞에서 차례대로 반영(실시간은 끝나는 대로 반영됨)
-    embed::sync_round();
     // 완성 모양: 작업 스레드가 낸 결과를 병합 앞에 넣음(병합 규칙이 새 부피를 봄)
     for (id, s) in shape::take() {
         mem.set_shape(id, s);
@@ -4185,7 +4069,6 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         mem.merge_pass();
     }
     let gi = if out::score() { None } else { grid.image() };
-    let mut to_embed = vec![]; // 이번 회차에 바뀐 물체 사진: 끝에 한 묶음으로 사진 벡터에
     let mut objs = vec![];
     for i in 0..mem.objs.len() {
         // 점 파일: 처음 잡힌 물체는 바로(분할 마스크 + 깊이로 만든 RGB 점이 그 장면에 지도로), 그 뒤는 점(칸)이 5 % 넘게 늘었고 그 물체를
@@ -4294,14 +4177,11 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
                 out::jpg_rgb(&dir.join(format!("{base}_rgb.jpg")), c.w, c.h, c.rgb.clone());
                 out::png_gray(&dir.join(format!("{base}_mask.png")), c.w, c.h, c.mask.clone());
                 out::png_u16(&dir.join(format!("{base}_depth.png")), c.w, c.h, c.depth.clone());
-                if !embed::radio() {
-                    to_embed.push((o.id, c.w, c.h, c.rgb.clone()));
-                }
                 common::prof::copy(common::prof::C::CropShare, 0);
             }
             o.crop_saved = o.crop_ver;
         }
-        // 이름: 사진이 닮은 이름(--vocab)이 있으면 그것, 없으면 분할 모델이 준 이름
+        // 이름: 물체 벡터가 닮은 이름(--vocab), 아직 없으면 NAMELESS
         let look = shown_name(o);
         // 천장 면은 기억에 넣지 않음(위에서 볼 때 지도를 가림): 구조물 판정 표(--structural)로
         if embed::structure(o.id) == Some("ceiling") {
@@ -4313,10 +4193,10 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         if o.n_obs < SHOW_OBS {
             continue;
         }
-        embed::note_shown(o.id, look.as_ref().map_or(&o.name, |l| &l.0), stamp);
-        // 이름 없는 분할 모델이 자른 벽 · 바닥 · 천장 면: 구조물 판정 표가 구조물로 본 물체(뷰어가 따로 끄고 켬)
-        let structural = o.name == "object" && embed::structure(o.id).is_some();
-        let mut e = json!({"id": o.id, "name": look.as_ref().map_or(&o.name, |l| &l.0), "seg_name": o.name, "state": o.state, "pos": o.pos, "first_pos": o.first_pos, "extent": o.extent,
+        embed::note_shown(o.id, look.as_ref().map_or(NAMELESS, |l| &l.0), stamp);
+        // 분할이 자른 벽 · 바닥 · 천장 면: 구조물 판정 표가 구조물로 본 물체(뷰어가 따로 끄고 켬)
+        let structural = embed::structure(o.id).is_some();
+        let mut e = json!({"id": o.id, "name": look.as_ref().map_or(NAMELESS, |l| &l.0), "seg_name": NAMELESS, "state": o.state, "pos": o.pos, "first_pos": o.first_pos, "extent": o.extent,
             "n_obs": o.n_obs, "score": o.score, "last_seen": o.last_seen, "structural": structural,
             "points": {"path": format!("{base}_points.ply"), "stamp": o.stamp, "voxel": mem.vox, "n": o.n_pts}});
         if let Some((_, p)) = &look {
@@ -4356,9 +4236,6 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         if let Some(w) = embed::weight(o.id) {
             e["emb_w"] = json!(w);
         }
-        if embed::locked(o.id) {
-            e["name_locked"] = json!(true);
-        }
         // 지난 실행에서 읽어 온 물체: 다시 볼 때까지 확인 전, 아직 새로 내지 않은 사진 · 모양 · 메시는 옛 파일 그대로
         if let Some(sv) = &o.restored {
             e["unconfirmed"] = json!(true);
@@ -4373,12 +4250,11 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
     if out::score() {
         return;
     }
-    embed::submit(dir, to_embed);
-    if embed::radio() {
+    if embed::on() {
         embed::write_fresh(dir);
     }
     // 방 · 엣지 · map.pgm · view.json 짜기는 뷰 스레드가(본 스레드는 물체 JSON 과 격자 그림만 넘김)
-    let ol: Vec<_> = mem.objs.iter().map(|o| (o.id, o.pos, o.extent, o.off_desk(), shown_name(o).map_or_else(|| o.name.clone(), |l| l.0))).filter(|o| embed::structure(o.0) != Some("ceiling")).collect();
+    let ol: Vec<_> = mem.objs.iter().map(|o| (o.id, o.pos, o.extent, o.off_desk(), shown_name(o).map_or_else(|| NAMELESS.into(), |l| l.0))).filter(|o| embed::structure(o.0) != Some("ceiling")).collect();
     let traj = view.traj_update(traj);
     let wall = if view.live { wall_ms() } else { 0.0 };
     let (sg_nodes, sg_events) = sg.extra();
@@ -4614,9 +4490,9 @@ fn crop_score(rgb: &[u8], w: usize, h: usize, x1: usize, y1: usize, bw: usize, b
     ((bw * bh) as f32 * bright * crisp * edge) as u32
 }
 
-/// 장면 보관 예산 기본값: 시작할 때 쓸 수 있는 메모리(MemAvailable)의 15 %(리눅스), 그 밖은 3000 MB.
-/// 8 GB 보드에서 3000 MB 는 다른 실행과 겹치면 OOM 이 났다. 예산 안이면 보관·다시 쌓기 결과는 같다
-fn kf_store_default_mb() -> usize {
+/// 장면 보관 예산: 시작할 때 쓸 수 있는 메모리(MemAvailable)의 15 %(리눅스), 그 밖은 3000 MB.
+/// 메모리 8 GB 에서 3000 MB 는 다른 실행과 겹치면 OOM 이 났다. 예산 안이면 보관·다시 쌓기 결과는 같다
+fn kf_store_mb() -> usize {
     std::fs::read_to_string("/proc/meminfo").ok()
         .and_then(|m| m.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<usize>().ok())
         .map_or(3000, |kb| (kb / 1024 * 15 / 100).max(256))
@@ -4692,14 +4568,6 @@ fn main() {
     // --rt: 역할별 SCHED_FIFO(카메라 받기·추론 등). 권한이 없으면 조용히 그대로
     common::threads::set_rt(&argv.get("--rt").unwrap_or_default());
     common::log::set_quiet(argv.flag("--quiet"));
-    // DXRT 설정(NPU 코어 묶기 · 버퍼 · NFH 스레드 · 프로파일러, common::dxrt::Config): 하위 명령(view)에도
-    #[cfg(feature = "dxrt")]
-    common::dxrt::Config::from_args(|k| argv.get(k), |k| argv.flag(k)).apply();
-    // NPU 끝 알림: thread(기본, 모델마다 기다림 스레드) | callback(DXRT 콜백 → 루프 깨움, 보드 `ondevice npu-test` 통과 뒤)
-    #[cfg(feature = "dxrt")]
-    if argv.get("--npu-wake").as_deref() == Some("callback") {
-        common::dxrt::set_wake(common::dxrt::Wake::Callback);
-    }
     match argv.0.get(1).map(String::as_str) {
         Some("slam") => {
             let code = slam::app::run(&argv.0[1..]).unwrap_or_else(|e| {
@@ -4709,18 +4577,9 @@ fn main() {
             std::process::exit(code);
         }
         Some("view") => return sgview::run(argv.0[2..].to_vec()),
-        // NPU 끝 알림 시험(보드): 콜백 · 기다림 스레드 길의 비트 같음 · 지연 · 콜백 스레드
-        #[cfg(feature = "dxrt")]
-        Some("npu-test") => return npu_test::run(&argv),
         _ => {}
     }
     limit_malloc_arenas();
-    // 사진 벡터 확인: ondevice --embed-check <모델> <사진 폴더> <벡터 파일>
-    let v = &argv.0;
-    if let Some(i) = v.iter().position(|x| x == "--embed-check") {
-        let g = |k: usize| v.get(i + k).unwrap_or_else(|| panic!("--embed-check <모델> <사진 폴더> <벡터 파일>")).as_str();
-        return embed::check(g(1), g(2), g(3));
-    }
     let a = args(&argv);
     // --serve 포트를 다른 프로그램이 쓰면 모델을 읽기 전에 알리고 끝냄
     if let Some(m) = a.serve.as_ref().and_then(|c| common::port::busy(&c.bind, c.port)) {
@@ -4740,31 +4599,20 @@ fn main() {
             std::process::exit(0);
         });
     }
-    // 결과를 늘 같게 하는 입력(밀림을 재지 않음: TUM, --stream-rate 없는 --no-drop 스트림): 사진 벡터는 기록 회차 앞에서 차례대로 반영
+    // 결과를 늘 같게 하는 입력(밀림을 재지 않음: TUM, --stream-rate 없는 --no-drop 스트림): 완성 모양은 기록 회차 앞에서 차례대로 반영
     let det = !(a.stream_rate > 0.0 || (a.stream.is_some() && !a.no_drop));
-    out::set_layout(&a.threads);
+    out::set_layout();
     out::start_pools(a.pool);
-    if let Some(m) = &a.embed {
-        if let Some(k) = argv.get("--embed-jobs").and_then(|s| s.parse().ok()) {
-            embed::set_jobs(k);
-        }
-        if m == "radio" {
-            #[cfg(target_arch = "x86_64")]
-            embed::region::load(&models::radio_head()).unwrap_or_else(|e| panic!("--embed radio: {e}"));
-            #[cfg(not(target_arch = "x86_64"))]
-            panic!("--embed radio: 이 빌드에는 RADIO 가 없다");
-        } else {
-            embed::start(m, det);
-        }
+    if a.embed {
+        embed::region::load(&models::radio_head()).unwrap_or_else(|e| panic!("--embed radio: {e}"));
     }
     if let Some(m) = &a.complete {
         if Path::new(m).exists() {
-            shape::start(Path::new(m), a.complete_yaws, det);
+            shape::start(Path::new(m), det);
         } else {
             common::info!("모양 완성 끔: {m} 없음 (pam-arm models fetch 로 받음, docs/setup.md)");
         }
     }
-    out::set_slow(a.slow);
     out::thread_role(out::Role::Main);
     if a.live > 0.0 || a.stream.is_some() {
         out::start_writer(); // 실시간·스트림: 파일 쓰기(PLY·PNG 짜기 포함)는 기록 줄이
@@ -4773,7 +4621,7 @@ fn main() {
         out::set_score();
     }
     let new_seg = || match &a.seg_cache {
-        Some(dir) => { let path = a.seg.clone(); Box::new(segsim::CachedSeg::new(dir, a.seg_cpu_ms, a.stream.is_some(), Box::new(move || make_seg(&path)))) as Box<dyn seg::Segmenter + Send> }
+        Some(dir) => { let path = a.seg.clone(); Box::new(segsim::CachedSeg::new(dir, a.stream.is_some(), Box::new(move || make_seg(&path)))) as Box<dyn seg::Segmenter + Send> }
         None => make_seg(&a.seg),
     };
     if a.tum.to_string_lossy().contains(',') {
@@ -4784,9 +4632,9 @@ fn main() {
     // 분할 모델은 추론 스레드 역할의 코어에서 만든다(실행 스레드가 만든 스레드의 코어 묶음을 물려받음)
     out::thread_role(out::Role::Infer);
     let mut seg = new_seg();
-    // NPU(PC 는 분할 실행 스레드) 작업 끝 → 루프 깨움
-    let ntx = io.npu_tx.clone();
-    io.seg_async = seg.set_notify(std::sync::Arc::new(move |tag| ntx.send(tag)));
+    // 분할 실행 스레드의 작업 끝 → 루프 깨움
+    let done = io.seg_tx.clone();
+    io.seg_async = seg.set_notify(std::sync::Arc::new(move |tag| done.send(tag)));
     out::thread_role(out::Role::Main);
     // --serve: 뷰어 서버(sgview)는 제 스레드에서(처리 루프가 분할 · 지도 일로 바빠도 요청 · 스트림이 멈추지 않음).
     // 기억 폴더에 쓰는 파일은 쓴 바이트를 메모리로 넘겨받는다(디스크에서 다시 읽지 않음)
@@ -5091,7 +4939,7 @@ mod intruder_tests {
                         (q[2] > 0.01).then_some((q, [200u8; 3]))
                     }).collect();
                     let crop = || maps::Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
-                    seen.insert(mem.update("thing", 0.9, &pts, 0.25, t, 1, crop, Some(CAM), None));
+                    seen.insert(mem.update(0.9, &pts, 0.25, t, 1, crop, Some(CAM), None));
                 }
                 let hide: Vec<maps::Hide> = (0..w * h).map(|i| if cover.as_ref().is_some_and(|c| c[i]) { maps::Hide::Hand } else { maps::Hide::No }).collect();
                 mem.check_missing(&seen, k, &DOWN, &CAM, &depth, w, h, 0.0, Some(&hide), t);
@@ -5147,7 +4995,7 @@ mod intruder_tests {
                 // 머그 윗면을 촘촘히
                 let pts: Vec<_> = (0..256).map(|i| (add(&mv(&DOWN, &[(28.0 + (i % 16) as f64 / 2.0 - K[2]) / K[0] * 0.22, (11.0 + (i / 16) as f64 / 2.0 - K[3]) / K[1] * 0.22, 0.22]), &CAM), [200u8; 3])).collect();
                 let crop = || maps::Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
-                seen.insert(mem.update("mug", 0.9, &pts, 0.22, t, 1, crop, Some(CAM), None));
+                seen.insert(mem.update(0.9, &pts, 0.22, t, 1, crop, Some(CAM), None));
             }
             let hide: Vec<maps::Hide> = (0..w * h).map(|i| if cover.as_ref().is_some_and(|c| c[i]) { maps::Hide::Hand } else { maps::Hide::No }).collect();
             mem.check_missing(&seen, K, &DOWN, &CAM, &depth, w, h, 0.0, Some(&hide), t);
@@ -5238,7 +5086,7 @@ mod seg_frame_tests {
     struct WithLook((SegIn, SegRaw));
     impl Segmenter for WithLook {
         fn infer(&mut self, _inp: &SegIn, raw: &mut SegRaw) {
-            raw.dets = Some(vec![Det { cls: 0, score: 0.9, box_: [0, 0, 2, 2], mask: vec![true; 4], id: 0 }]);
+            raw.dets = vec![Det { cls: 0, score: 0.9, box_: [0, 0, 2, 2], mask: vec![true; 4], id: 0 }];
             raw.look = Some(crate::ident::Feat::test(4, 4));
         }
         fn scratch(&mut self) -> &mut (SegIn, SegRaw) {
@@ -5250,7 +5098,7 @@ mod seg_frame_tests {
     #[test]
     fn seg_frame_keeps_the_segmenter_features() {
         let mut s = WithLook(Default::default());
-        let (dets, look) = super::seg_frame(&mut s, &[0u8; 4 * 4 * 3], 4, 4, 0.3);
+        let (dets, look) = super::seg_frame(&mut s, &[0u8; 4 * 4 * 3], 4, 4);
         assert_eq!(dets.len(), 1);
         assert!(look.is_some());
         assert!(s.0.1.look.is_none(), "다시 쓰는 버퍼에 특징을 남기지 않음");
@@ -5318,7 +5166,7 @@ mod spill_tests {
             for o in 0..4 {
                 m.n_seg += 1;
                 let pts: Vec<_> = (0..300).map(|_| ([o as f64 * 0.12 + rnd() * 0.06, rnd() * 0.06, rnd() * 0.06], [9u8; 3])).collect();
-                m.update("object", 0.9, &pts, 0.3, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+                m.update(0.9, &pts, 0.3, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
             }
             let mut p = vec![];
             for _ in 0..3 + round % 5 {
@@ -5358,7 +5206,7 @@ mod grab_tests {
         }
         for i in 0..n {
             m.n_seg += 1;
-            m.update("object", 0.9, &pts, 0.3, i as f64, 1, || maps::Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            m.update(0.9, &pts, 0.3, i as f64, 1, || maps::Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
         }
         m.objs.iter().map(|o| o.id).find(|id| !old.contains(id)).expect("새 물체")
     }
@@ -5515,16 +5363,13 @@ mod run_tests {
         fn scratch(&mut self) -> &mut (seg::SegIn, seg::SegRaw) {
             unreachable!()
         }
-        fn direct(&mut self, rgb: &[u8], w: usize, h: usize, conf: f32, _: &mut Option<ident::Feat>) -> Option<Vec<seg::Det>> {
-            Some(self.run(rgb, w, h, conf))
-        }
-        fn run(&mut self, rgb: &[u8], w: usize, h: usize, _: f32) -> Vec<seg::Det> {
+        fn direct(&mut self, rgb: &[u8], w: usize, h: usize, _: &mut Option<ident::Feat>) -> Option<Vec<seg::Det>> {
             // 물체 화소는 빨강으로 칠해 둠
             let on: Vec<(usize, usize)> = (0..w * h).filter(|i| rgb[3 * i] == 200).map(|i| (i % w, i / w)).collect();
             let (x0, y0) = (on.iter().map(|p| p.0).min().unwrap(), on.iter().map(|p| p.1).min().unwrap());
             let (x1, y1) = (on.iter().map(|p| p.0).max().unwrap() + 1, on.iter().map(|p| p.1).max().unwrap() + 1);
             let mask = (y0..y1).flat_map(|y| (x0..x1).map(move |x| rgb[3 * (y * w + x)] == 200)).collect();
-            vec![seg::Det { cls: 0, score: 0.9, box_: [x0, y0, x1, y1].map(|v| v as i32), mask, id: 0 }]
+            Some(vec![seg::Det { cls: 0, score: 0.9, box_: [x0, y0, x1, y1].map(|v| v as i32), mask, id: 0 }])
         }
     }
 
@@ -5556,11 +5401,11 @@ mod run_tests {
 
     #[test]
     fn a_run_without_kept_frames_keeps_its_objects_when_the_floor_is_fixed() {
-        // 장면 표 입력은 장면을 보관하지 않는다: 15 장 뒤 바닥 높이가 정해지고 다시 쌓기 때(--rebuild-every)가 와도 물체는 같은 id 로 남아야 한다
+        // 장면 표 입력은 장면을 보관하지 않는다: 15 장 뒤 바닥 높이가 정해지고 다시 쌓기 때(REBUILD_EVERY_S)가 와도 물체는 같은 id 로 남아야 한다
         let d = std::env::temp_dir().join(format!("pam_run_floor_{}", std::process::id()));
         let out = d.join("out");
         sequence(&d, 40, |i| 0.01 * i as f64);
-        let v = ["ondevice", "--tum", d.to_str().unwrap(), "--out", out.to_str().unwrap(), "--every", "1", "--no-drop", "--seg", "none", "--embed", "none", "--complete", "none", "--vit", "none", "--rebuild-every", "3"];
+        let v = ["ondevice", "--tum", d.to_str().unwrap(), "--out", out.to_str().unwrap(), "--every", "1", "--no-drop", "--seg", "none", "--embed", "none", "--complete", "none", "--vit", "none"];
         let argv = common::cli::Argv::new(v.iter().map(|s| s.to_string()).collect());
         let a = args(&argv);
         run(&a, Box::new(OneBox), &mut LoopIo::new(&a, &argv));
@@ -5592,7 +5437,7 @@ mod run_tests {
             }
         };
         let dirs: Vec<String> = names.iter().map(|n| d.join(n).to_str().unwrap().to_string()).collect();
-        let seqs: Vec<tum::Tum> = dirs.iter().map(|p| tum::Tum::open(Path::new(p), None)).collect();
+        let seqs: Vec<tum::Tum> = dirs.iter().map(|p| tum::Tum::open(Path::new(p))).collect();
         assert_eq!(laps::shared(&seqs, 1), Some(9.5), "20 번째 장면(0.5 초 간격)까지 같음");
         replay(&dirs.join(","), &d.join("together"), true);
         for (n, p) in names.iter().zip(&dirs) {

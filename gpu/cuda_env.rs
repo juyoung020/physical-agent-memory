@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 pub struct Cuda {
     pub root: PathBuf,
-    pub nvcc: PathBuf,
     pub archs: Vec<String>,
 }
 
@@ -103,7 +102,7 @@ pub fn find() -> Cuda {
     }
     // cc 는 NVCC 의 nvcc 를 쓴다(PATH 에 없어도)
     unsafe { std::env::set_var("NVCC", &nvcc) };
-    Cuda { root: root.clone(), nvcc, archs }
+    Cuda { root: root.clone(), archs }
 }
 
 impl Cuda {

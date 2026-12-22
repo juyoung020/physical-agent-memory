@@ -14,20 +14,18 @@ serde_json = "1.0.154"
 slam = { path = "../slam" }
 # --serve: 뷰어 서버(sgview)를 같은 프로세스에서, 기억 폴더에 쓴 파일은 메모리로 넘김
 sgview = { path = "../viewer/sgview", default-features = false }
+# 분할 모델 · 모양 완성을 직접 짠 CUDA 로
+gpu = { package = "pam-gpu", path = "../gpu" }
+infer = { package = "pam-infer", path = "../infer" }
 # --features mimalloc: 할당기를 mimalloc 으로(장면마다 크고 작은 버퍼를 잡고 놓는 비용·조각남 줄임). 값은 같음
 mimalloc = { version = "0.1", default-features = false, optional = true }
 
-# PC(x86_64): 분할 모델을 직접 짠 CUDA 로(gpu::seg)
-[target.'cfg(target_arch = "x86_64")'.dependencies]
-gpu = { package = "pam-gpu", path = "../gpu" }
-infer = { package = "pam-infer", path = "../infer" }
 
 
 [features]
 default = ["onnx"]
 # ONNX Runtime 으로 도는 뷰어 글 인코더 · 루프 클로저 특징 모델
 onnx = ["sgview/search-onnx", "slam/onnx"]
-dxrt = ["common/dxrt", "sgview/dxrt", "slam/dxrt"]
 mimalloc = ["dep:mimalloc"]
 
 # 한 프로그램: ondevice [run] … = 물체 기억(memmap), ondevice slam … = 위치 프로그램, ondevice view … = 뷰어 서버

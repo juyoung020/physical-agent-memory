@@ -1,6 +1,4 @@
 //! 분할 대역(`--seg-cache <폴더>`): 장면별 분할 결과와 물체 정체 특징을 파일로 남겨 두고, 있으면 모델 대신 그 파일을 읽어 쓴다(GPU 없이 규칙만 바꿔 다시 재생 · 보드 흉내).
-//! 보드는 추론을 NPU 가 맡아 CPU 는 전·후처리만 쓴다. PC 의 CPU 분할(ORT)은 memmap 몫 코어를 추론에 쓰므로,
-//! 코어 2 개 흉내에서는 추론을 읽어 오기로 바꾸고 전·후처리 몫만 `--seg-cpu-ms` 만큼 읽기 스레드가 코어를 붙잡는다.
 //! 같은 장면은 늘 같은 검출이 나와 실행끼리 물체 수를 견주기도 쉽다.
 //! 파일 이름은 사진 내용이라 앞부분이 같은 시퀀스들은 폴더 하나를 함께 쓴다(다른 장면만 돌림). 분할 모델 · 설정을 바꾸면 새 폴더에.
 use crate::seg::{Det, SegIn, SegRaw, Segmenter};
@@ -12,7 +10,6 @@ pub struct CachedSeg {
     make: Option<Make>, // 파일이 없는 장면이 처음 나올 때 진짜 모델을 만든다(모두 있으면 모델을 올리지 않음)
     inner: Option<Box<dyn Segmenter + Send>>,
     dir: PathBuf,
-    cpu_ms: f64,
     /// 팔 입력이 올 수 있음(스트림): 패치 특징을 통째로 남김
     all: bool,
     hits: u32,
@@ -23,13 +20,10 @@ pub struct CachedSeg {
     ran: Option<u64>,
 }
 
-/// 이 폴더의 분할기가 정체 특징도 낸다는 표시: 마스크가 있어도 이 차례의 특징이 없으면 다시 돌린다
-const LOOKS: &str = "looks";
-
 impl CachedSeg {
-    pub fn new(dir: &Path, cpu_ms: f64, all: bool, make: Make) -> CachedSeg {
+    pub fn new(dir: &Path, all: bool, make: Make) -> CachedSeg {
         std::fs::create_dir_all(dir).expect("--seg-cache 폴더");
-        CachedSeg { make: Some(make), inner: None, dir: dir.to_path_buf(), cpu_ms, all, hits: 0, misses: 0, prev: None, ran: None }
+        CachedSeg { make: Some(make), inner: None, dir: dir.to_path_buf(), all, hits: 0, misses: 0, prev: None, ran: None }
     }
     /// 진짜 모델(처음 쓸 때 만든다)
     fn model(&mut self) -> &mut (dyn Segmenter + Send) {
@@ -39,13 +33,12 @@ impl CachedSeg {
         self.inner.as_deref_mut().expect("분할 모델")
     }
 
-    fn infer_one(&mut self, rgb: &[u8], w: usize, h: usize, conf: f32) -> (Vec<Det>, Option<crate::ident::Feat>) {
+    fn infer_one(&mut self, rgb: &[u8], w: usize, h: usize) -> (Vec<Det>, Option<crate::ident::Feat>) {
         let m = self.model();
         let (mut inp, mut raw) = std::mem::take(m.scratch());
         crate::seg::seg_pre(rgb, w, h, &mut inp);
         m.infer(&inp, &mut raw);
-        let dets = crate::seg::seg_post(&raw, inp.geom, w, h, conf);
-        let f = raw.look.take();
+        let (dets, f) = (std::mem::take(&mut raw.dets), raw.look.take());
         *m.scratch() = (inp, raw);
         (dets, f)
     }
@@ -60,11 +53,14 @@ fn write(path: &Path, b: &[u8]) {
     }
 }
 
-/// 장면 열쇠: 화소 5 개마다 하나 + 크기 + 확신도(FNV-1a)
-fn key(rgb: &[u8], w: usize, h: usize, conf: f32) -> u64 {
+/// 장면 열쇠에 드는 고정값: 이미 남긴 폴더의 파일 이름이 이 값으로 만들어져 있음
+const SALT: f32 = 0.35;
+
+/// 장면 열쇠: 화소 5 개마다 하나 + 크기 + [`SALT`](FNV-1a)
+fn key(rgb: &[u8], w: usize, h: usize) -> u64 {
     let mut x = 0xcbf29ce484222325u64;
     let mut eat = |b: u8| x = (x ^ b as u64).wrapping_mul(0x100000001b3);
-    for b in (w as u32).to_le_bytes().into_iter().chain((h as u32).to_le_bytes()).chain(conf.to_le_bytes()) {
+    for b in (w as u32).to_le_bytes().into_iter().chain((h as u32).to_le_bytes()).chain(SALT.to_le_bytes()) {
         eat(b);
     }
     for &b in rgb.iter().step_by(5) {
@@ -113,41 +109,32 @@ impl Segmenter for CachedSeg {
     fn scratch(&mut self) -> &mut (SegIn, SegRaw) {
         self.model().scratch()
     }
-    fn run(&mut self, rgb: &[u8], w: usize, h: usize, conf: f32) -> Vec<Det> {
-        self.direct(rgb, w, h, conf, &mut None).unwrap()
-    }
-    fn direct(&mut self, rgb: &[u8], w: usize, h: usize, conf: f32, look: &mut Option<crate::ident::Feat>) -> Option<Vec<Det>> {
-        let c0 = std::time::Instant::now();
+    fn direct(&mut self, rgb: &[u8], w: usize, h: usize, look: &mut Option<crate::ident::Feat>) -> Option<Vec<Det>> {
         *look = None;
-        let k = key(rgb, w, h, conf);
+        let k = key(rgb, w, h);
         let path = self.dir.join(format!("{k:016x}.seg"));
         let prev = self.prev.take();
         let look_at = self.dir.join(format!("{k:016x}_{:016x}.look", prev.as_ref().map_or(0, |p| p.0)));
         let kept = std::fs::read(&path).ok().and_then(|z| unpack(&z));
         *look = std::fs::read(&look_at).ok().and_then(|b| crate::ident::Feat::unpack(&b));
         let dets = match kept {
-            Some(dets) if look.is_some() || !self.dir.join(LOOKS).exists() => {
+            Some(dets) if look.is_some() => {
                 self.hits += 1;
-                // 전·후처리 몫: 잠들지 않고 코어를 붙잡음(보드 시간 그대로, --slow 와 무관)
-                while c0.elapsed().as_secs_f64() * 1e3 < self.cpu_ms {
-                    std::hint::spin_loop();
-                }
                 dets
             }
             _ => {
                 // 앞 장면을 파일에서 읽었으면 모델은 그 장면을 본 적이 없다: 번호 잇기가 앞 장면과 견주게 먼저 돌린다
                 if let Some((pk, prgb)) = prev.as_ref().filter(|p| self.ran != Some(p.0)) {
-                    self.infer_one(prgb, w, h, conf);
+                    self.infer_one(prgb, w, h);
                     self.ran = Some(*pk);
                 }
-                let (dets, f) = self.infer_one(rgb, w, h, conf);
+                let (dets, f) = self.infer_one(rgb, w, h);
                 self.ran = Some(k);
                 if let Some(f) = f {
                     // 처음 실행도 읽어 쓰는 실행과 같은 값을 쓰게 남긴 것을 되읽음
                     let mut b = vec![];
                     f.pack(&dets, self.all, &mut b);
                     write(&look_at, &b);
-                    write(&self.dir.join(LOOKS), &[]);
                     *look = crate::ident::Feat::unpack(&b);
                 }
                 write(&path, &pack(&dets));
@@ -193,8 +180,8 @@ mod tests {
         fn infer(&mut self, inp: &SegIn, raw: &mut SegRaw) {
             let mut l = self.1.lock().unwrap();
             let last = l.last().copied().unwrap_or(-1);
-            l.push(inp.u8.iter().copied().max().unwrap() as i32);
-            raw.dets = Some(vec![]);
+            l.push(inp.rgb.iter().copied().max().unwrap() as i32);
+            raw.dets.clear();
             let mut f = crate::ident::Feat::test(16, 16);
             (f.top_i, f.top_s) = (vec![last], vec![0.0]);
             raw.look = Some(f);
@@ -212,10 +199,10 @@ mod tests {
         let run = |ids: &[u8]| {
             let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
             let l = log.clone();
-            let mut c = CachedSeg::new(&dir, 0.0, true, Box::new(move || Box::new(Fake(Default::default(), l))));
+            let mut c = CachedSeg::new(&dir, true, Box::new(move || Box::new(Fake(Default::default(), l))));
             let links: Vec<i32> = ids.iter().map(|&i| {
                 let mut look = None;
-                c.direct(&[i; 16 * 16 * 3], 16, 16, 0.5, &mut look).unwrap();
+                c.direct(&[i; 16 * 16 * 3], 16, 16, &mut look).unwrap();
                 look.unwrap().top_i()[0]
             }).collect();
             (log.lock().unwrap().len(), links)
@@ -244,10 +231,7 @@ impl Segmenter for NoSeg {
     fn scratch(&mut self) -> &mut (SegIn, SegRaw) {
         &mut self.0
     }
-    fn direct(&mut self, _rgb: &[u8], _w: usize, _h: usize, _conf: f32, _look: &mut Option<crate::ident::Feat>) -> Option<Vec<Det>> {
+    fn direct(&mut self, _rgb: &[u8], _w: usize, _h: usize, _look: &mut Option<crate::ident::Feat>) -> Option<Vec<Det>> {
         Some(Vec::new())
-    }
-    fn run(&mut self, _rgb: &[u8], _w: usize, _h: usize, _conf: f32) -> Vec<Det> {
-        Vec::new()
     }
 }

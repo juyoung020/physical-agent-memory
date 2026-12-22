@@ -245,7 +245,7 @@ struct PamRadio {
     float* h_ps = nullptr;
     int* h_pi = nullptr;
     const char* err = "";
-    HostT pe;  // 위치 격자(원본, 호스트): 다른 처리 크기의 인스턴스(share)가 다시 맞춤
+    HostT pe;  // 위치 격자(원본, 호스트)
     cudaEvent_t ev[3] = {};    // 단계 시간: 시작 · 등뼈 끝 · 적응 머리 끝
     float ms_bb = 0, ms_ada = 0;  // 마지막 run 의 등뼈 · 적응 머리(+ 내려받기) GPU 시간
 
@@ -522,8 +522,6 @@ PamRadio* pam_radio_create2(int w, int h, int nw, int nh) {
     return m;
 }
 
-void pam_radio_destroy(PamRadio* m);
-
 PamRadio* pam_radio_create(int w, int h) { return pam_radio_create2(w, h, w, h); }
 
 void pam_radio_weight(PamRadio* m, const char* name, int nd, const int64_t* dims, const float* data) {
@@ -563,36 +561,6 @@ int pam_radio_ready(PamRadio* m) {
         return fail(m, e);
     }
     return 0;
-}
-
-// 가중치를 나눠 쓰는 다른 처리 크기의 인스턴스(버퍼 · 스트림 · 기준 칸은 따로): 고른 선생의 패치 머리만 돌린다. p 보다 먼저 없애야 한다
-PamRadio* pam_radio_share(PamRadio* p, int w, int h, int nw, int nh) {
-    PamRadio* m = pam_radio_create2(w, h, nw, nh);
-    if (!m) return nullptr;
-    try {
-        m->emb_w = p->emb_w, m->cls = p->cls, m->mean = p->mean, m->stdv = p->stdv, m->ones = p->ones;
-        for (int i = 0; i < DEPTH; ++i) m->blk[i] = p->blk[i];
-        m->pe = p->pe;
-        m->position();
-        m->amaxH = p->amaxH, m->amaxM = p->amaxM, m->dim = p->dim;
-        if (p->sel >= 0) {
-            Ada a = p->ada[p->sel];
-            a.fo = a.so = a.h_fo = a.h_so = nullptr;
-            a.head = Mlp2();
-            m->ada.push_back(std::move(a));
-            m->sel = 0;
-        }
-        m->buffers();
-        cudaMemsetAsync(m->rgb, 0, size_t(m->w) * m->h * 3, m->st);
-        m->forward();
-        if (cudaStreamSynchronize(m->st) != cudaSuccess) throw std::string(cudaGetErrorString(cudaGetLastError()));
-    } catch (const std::string& e) {
-        fail(m, e);
-        fprintf(stderr, "RADIO 나눠 쓰기: %s\n", e.c_str());
-        pam_radio_destroy(m);
-        return nullptr;
-    }
-    return m;
 }
 
 const char* pam_radio_error(PamRadio* m) { return m->err; }

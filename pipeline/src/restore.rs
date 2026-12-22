@@ -4,10 +4,9 @@
 use crate::{chunks, embed, maps, out, owned};
 use std::path::Path;
 
-/// 읽어 온 것: 물체 수 · 청크 수 · 사건 기록(이어 쓸 바이트)
+/// 읽어 온 것: 물체 수 · 사건 기록(이어 쓸 바이트)
 pub struct Restored {
     pub objects: usize,
-    pub chunks: usize,
     pub events: Vec<u8>,
 }
 
@@ -34,7 +33,7 @@ fn read_ply(b: &[u8]) -> Vec<([f32; 3], [u8; 3])> {
 
 /// 물체들을 기억에 들이고, 그 물체 파일을 메모리 기억 폴더에도 올림(저장 때 지워지지 않고 뷰어가 바로 받게)
 pub fn objects(dir: &Path, mem: &mut maps::Memory) -> Restored {
-    let mut r = Restored { objects: 0, chunks: 0, events: std::fs::read(dir.join("events.jsonl")).unwrap_or_default() };
+    let mut r = Restored { objects: 0, events: std::fs::read(dir.join("events.jsonl")).unwrap_or_default() };
     let Some(v) = view(dir) else { return r };
     let files: Vec<String> = std::fs::read_dir(dir.join("objects")).map_or_else(|_| vec![], |d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect());
     for o in v["objects"].as_array().into_iter().flatten() {
@@ -49,20 +48,18 @@ pub fn objects(dir: &Path, mem: &mut maps::Memory) -> Restored {
             .filter(|b| !b.is_empty() && b.len() % 4 == 0)
             .map(|b| b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>().into());
         if let Some(e) = &emb {
-            let locked = (o["name_locked"].as_bool() == Some(true)).then(|| o["name"].as_str().map(|n| (n.to_string(), o["name_p"].as_f64().unwrap_or(1.0) as f32))).flatten();
-            embed::restore(id, e, o["emb_w"].as_f64().unwrap_or(1.0) as f32, locked);
+            embed::restore(id, e, o["emb_w"].as_f64().unwrap_or(1.0) as f32);
         }
         // 생김새 기록(DINOv3 프로토타입 · SigLIP2 · 본 방향): 옮겨짐 잇기 · 병합이 재시작 뒤에도 생김새로
         let gallery = std::fs::read(dir.join(format!("objects/O{id}_gallery.bin"))).map(|b| maps::gallery_from(&b)).unwrap_or_default();
-        let name = o["seg_name"].as_str().or(o["name"].as_str()).unwrap_or("object");
         let mut saved = serde_json::Map::new();
         for k in ["rgbd", "shape", "mesh", "emb"] {
             if !o[k].is_null() {
                 saved.insert(k.into(), o[k].clone());
             }
         }
-        mem.restore(id, name, o["state"].as_str().unwrap_or("seen"), pos, ext, o["n_obs"].as_u64().unwrap_or(0) as u32, o["score"].as_f64().unwrap_or(0.0) as f32,
-            v3(&o["moved_from"]["pos"]), &pts, emb, gallery, serde_json::Value::Object(saved));
+        mem.restore(id, o["state"].as_str().unwrap_or("seen"), pos, ext, o["n_obs"].as_u64().unwrap_or(0) as u32, o["score"].as_f64().unwrap_or(0.0) as f32,
+            v3(&o["moved_from"]["pos"]), &pts, gallery, serde_json::Value::Object(saved));
         if out::memory_only() {
             let pre = format!("O{id}_");
             for f in files.iter().filter(|f| f.starts_with(&pre)) {

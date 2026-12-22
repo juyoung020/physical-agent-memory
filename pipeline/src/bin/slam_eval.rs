@@ -11,9 +11,7 @@
 //!        전체 맞춤과 상관없고, 같은 장면을 정답 위치로 쌓은 지도의 값(깊이 잡음 · 정답 시각 어긋남 몫)을 함께 낸다
 //!  - 지도 오차: 쌓인 점에서 같은 장면을 정답 위치로 쌓은 지도까지 거리 p50 · p90(cm), 5 cm 넘게 떨어진 점 비율(%, 두 겹 · 어긋난 면)
 //!  - 처리 시간: 통계 CSV 의 위치 추적 · 지도 갱신 ms
-#[path = "../horn.rs"]
-mod horn;
-use horn::*;
+use common::horn::*;
 use std::collections::BTreeMap;
 
 type T34 = [f64; 12];
@@ -285,7 +283,7 @@ fn main() {
     }
     let tag = arg(&a, "--tag").unwrap_or("-");
     let every: usize = arg(&a, "--every").map(|s| s.parse().unwrap()).unwrap_or(2);
-    // 정답이 없으면(보드 실시간 · 보정 녹화) ATE · 정답 비교 칸은 빠지고 놓침 · 튐(IMU 대비) · 겹 어긋남 · 시간만
+    // 정답이 없으면(실시간 · 보정 녹화) ATE · 정답 비교 칸은 빠지고 놓침 · 튐(IMU 대비) · 겹 어긋남 · 시간만
     let gt = Gt(arg(&a, "--gt").map(read_tum).unwrap_or_default().into_iter().filter_map(|(t, p, q)| Some((t, p, quat_m(q?)))).collect());
     let mut js: Vec<(String, String)> = vec![("tag".into(), format!("\"{tag}\""))];
     macro_rules! put {

@@ -7,11 +7,8 @@
 #[path = "../geom.rs"]
 #[allow(dead_code)]
 mod geom;
-#[path = "../horn.rs"]
-#[allow(unused_imports)]
-mod horn;
 use geom::{FastMap, eig_sym, quat_to_m};
-use horn::{M3, V3, angle_deg, apply, mm};
+use common::horn::{self, M3, V3, angle_deg, apply, mm};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};

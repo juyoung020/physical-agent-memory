@@ -140,6 +140,7 @@ impl SlamSide {
     }
 
     /// 카메라 장치 fd(루프 epoll 에 건다). 재생이면 빔
+    #[cfg(target_os = "linux")]
     pub fn fds(&self) -> Vec<i32> {
         self.camera.as_ref().map_or(vec![], |c| c.0.fds())
     }

@@ -271,7 +271,7 @@ fn xfeat_run(net: &mut slam::nnrun::Net, rgbv: &[u8], buf: &mut Vec<f32>, tm: &m
 
 #[cfg(feature = "onnx")]
 fn xfeat_e2e(vb: &str, onnx: &str) {
-    let mut net = slam::nnrun::Net::open(onnx, 8, 0).unwrap();
+    let mut net = slam::nnrun::Net::open(onnx, 8).unwrap();
     let ps = pairs(vb);
     let mut buf = Vec::new();
     let mut tm = [0f64; 3];
@@ -338,7 +338,7 @@ fn verify(vb: &str, onnx: Option<&str>) {
     let reg = slam::register::RegistrationVis::new(&params);
     let local = slam::io::optical_rotation();
     #[cfg(feature = "onnx")]
-    let mut net = onnx.map(|o| slam::nnrun::Net::open(o, 8, 0).unwrap());
+    let mut net = onnx.map(|o| slam::nnrun::Net::open(o, 8).unwrap());
     #[cfg(not(feature = "onnx"))]
     let _ = onnx;
     let mut rows: Vec<(String, u32, f64, f64)> = Vec::new();
@@ -468,7 +468,7 @@ fn verify(vb: &str, onnx: Option<&str>) {
 fn place(pl: &str, onnx: &str, head: &str) {
     use slam::place::*;
     let head = Head::load(head).unwrap();
-    let mut net = slam::nnrun::Net::open(onnx, 8, 0).unwrap();
+    let mut net = slam::nnrun::Net::open(onnx, 8).unwrap();
     // 1) 전처리: TUM 원본 → INTER_AREA → 파이썬(cv2) 결과와 바이트 비교
     let list: Vec<String> = std::fs::read_to_string(format!("{pl}/frames.txt")).unwrap().lines().map(|s| s.to_string()).collect();
     let small_py = std::fs::read(format!("{pl}/small_L0.u8")).unwrap();
@@ -550,8 +550,8 @@ fn place(pl: &str, onnx: &str, head: &str) {
     println!("place ms/장(PC): 조각 {:.2} · ONNX {:.1} · 집계+투영 {:.2}", tm[0] * 1e3 / k, tm[1] * 1e3 / k, tm[2] * 1e3 / k);
 }
 
-// ---------- 보드 확인(scripts/board_lc_check.sh 가 부름) ----------
-/// 사진 → 모델 입력 바이트: megaloc = 조각 f32, xfeat8 = u8 회색(NPU 판 · u8 ONNX)
+// ---------- 모델 파일 하나 확인 ----------
+/// 사진 → 모델 입력 바이트: megaloc = 조각 f32, xfeat8 = u8 회색(u8 판)
 fn prep_in(kind: &str, img: &str, out: &str) {
     let (im, w, h) = rgb(img);
     let bytes: Vec<u8> = match kind {
@@ -571,20 +571,20 @@ fn prep_in(kind: &str, img: &str, out: &str) {
     std::fs::write(out, bytes).unwrap();
 }
 
-#[cfg(any(feature = "onnx", feature = "dxrt"))]
+#[cfg(feature = "onnx")]
 fn read_f32(path: &str) -> Option<Vec<f32>> {
     std::fs::read(path).ok().map(|b| b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
 }
 
 /// 모델 하나를 입력 하나로: 출력마다 기준(ref_dir/<이름>.f32)과 코사인 · 최대 차, 그리고 runs 번 올리기 → 받기 평균 시간.
 /// --save 면 출력을 기준으로 저장(PC ONNX 에서). --head <MLH1> 이면 MegaLoc 기술자 코사인도
-#[cfg(any(feature = "onnx", feature = "dxrt"))]
-fn npu_check(a: &[String]) {
+#[cfg(feature = "onnx")]
+fn net_check(a: &[String]) {
     let (model, inp, refd) = (&a[2], &a[3], &a[4]);
     let save = a.iter().any(|s| s == "--save");
     let runs: usize = a.iter().position(|s| s == "--runs").map(|i| a[i + 1].parse().unwrap()).unwrap_or(50);
     let head = a.iter().position(|s| s == "--head").map(|i| slam::place::Head::load(&a[i + 1]).unwrap());
-    let mut net = slam::nnrun::Net::open(model, 4, 0).unwrap_or_else(|e| panic!("{e}"));
+    let mut net = slam::nnrun::Net::open(model, 4).unwrap_or_else(|e| panic!("{e}"));
     let input = std::fs::read(inp).unwrap();
     let mut buf = Vec::new();
     net.run(&input, &mut buf);
@@ -623,14 +623,14 @@ fn npu_check(a: &[String]) {
 }
 
 /// 여러 모델을 함께 올려 secs 초 동안 스레드마다 계속 돌림: 모델별 횟수 · 평균 ms · 오류. 인자: <초> <모델:입력> …
-#[cfg(any(feature = "onnx", feature = "dxrt"))]
-fn npu_stress(a: &[String]) {
+#[cfg(feature = "onnx")]
+fn net_stress(a: &[String]) {
     let secs: f64 = a[2].parse().unwrap();
     let specs: Vec<(String, String)> = a[3..].iter().map(|s| { let (m, i) = s.split_once(':').unwrap(); (m.to_string(), i.to_string()) }).collect();
     // 먼저 모두 연다(적재 실패를 따로 적음)
     let mut nets = Vec::new();
     for (m, i) in &specs {
-        match slam::nnrun::Net::open(m, 2, 0) {
+        match slam::nnrun::Net::open(m, 2) {
             Ok(n) => {
                 println!("적재 성공 {m}");
                 nets.push((m.clone(), n, std::fs::read(i).unwrap()));
@@ -669,10 +669,10 @@ fn main() {
     let cmd = a.get(1).map(String::as_str).unwrap_or("");
     match cmd {
         "prep-in" => prep_in(&a[2], &a[3], &a[4]),
-        #[cfg(any(feature = "onnx", feature = "dxrt"))]
-        "npu-check" => npu_check(&a),
-        #[cfg(any(feature = "onnx", feature = "dxrt"))]
-        "npu-stress" => npu_stress(&a),
+        #[cfg(feature = "onnx")]
+        "net-check" => net_check(&a),
+        #[cfg(feature = "onnx")]
+        "net-stress" => net_stress(&a),
         "xfeat-post" => xfeat_post(&a[2]),
         #[cfg(feature = "onnx")]
         "xfeat-e2e" => xfeat_e2e(&a[2], &a[3]),

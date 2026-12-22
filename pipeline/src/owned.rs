@@ -3,7 +3,7 @@
 //! 화면에 낸 물체마다 제 틀의 점 지도([`ChunkMap`], 점 지도와 같은 칸 크기 · 같은 TSDF)를 둔다. 장면의 깊이 점은 들어올 때 물체 칸 둘레
 //! (REACH)에 드는지로 임자를 정해([`Owners`]) 그 물체의 점 지도에 물체 틀로 녹이고, 나머지만 점 지도로 간다. 그래서 물체를 옮기고 놓고 맞추는 일은
 //! 자세만 바꾸고 점은 건드리지 않는다. 물체가 새로 나거나 칸이 크게 늘면 점 지도에 이미 있던 그 물체의 점도 넘겨받는다([`Bodies::claim`]).
-//! 합치기 · 옮김 잇기(되돌리기까지) · 잊기는 물체 기억이 남긴 일([`Own`])을 차례대로 따른다.
+//! 합치기 · 옮김 잇기 · 잊기는 물체 기억이 남긴 일([`Own`])을 차례대로 따른다.
 
 use crate::chunks::{ChunkMap, Frame};
 use crate::geom::*;
@@ -17,12 +17,8 @@ pub type Pose = (M3, V3);
 pub enum Own {
     /// from 의 점을 to 의 틀로
     Merge { from: u32, to: u32, from_pose: Pose, to_pose: Pose },
-    /// 새 자리에서 본 물체 new 가 옛 번호 old 를 받음. old 의 점은 이음이 굳을 때까지 따로 둔다
+    /// 새 자리에서 본 물체 new 가 옛 번호 old 를 받음. 옛 자리에서 모은 점은 버림
     Link { new: u32, old: u32 },
-    /// 이음을 되돌림: 따로 둔 점은 id 로, 지금 점은 번호 new 로
-    Unlink { id: u32, new: u32 },
-    /// 이음이 굳음: 따로 둔 점을 버림
-    Settled { id: u32 },
     /// 잊음: 물체가 아니던 것(책상 · 받침 면 조각)이면 back 자세로 점 지도에 돌려줌, 아니면 버림
     Forget { id: u32, back: Option<Pose> },
 }
@@ -152,8 +148,6 @@ pub fn decode(b: &[u8]) -> Option<Vec<(V3, [u8; 3])>> {
 /// 물체들의 점(물체 틀)
 pub struct Bodies {
     objs: HashMap<u32, Body>,
-    /// 되돌릴 수 있는 이음: 번호 → 옛 물체의 점
-    aside: HashMap<u32, Body>,
     /// 마지막으로 준 몸 판: 물체를 통틀어 하나씩 늘어(번호를 이어받은 몸이 앞 몸과 같은 판이 되지 않게), 시작은 켠 시각(초)
     ver: u32,
     vox: f64,
@@ -162,7 +156,7 @@ pub struct Bodies {
 
 impl Bodies {
     pub fn new(vox: f64, min_obs: u8) -> Bodies {
-        Bodies { objs: HashMap::new(), aside: HashMap::new(), ver: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32), vox, min_obs }
+        Bodies { objs: HashMap::new(), ver: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32), vox, min_obs }
     }
     fn body(&mut self, id: u32) -> &mut Body {
         let (vox, min_obs) = (self.vox, self.min_obs);
@@ -179,35 +173,20 @@ impl Bodies {
         for e in log {
             match e {
                 Own::Merge { from, to, from_pose, to_pose } => {
-                    let Some(mut b) = self.objs.remove(from) else { continue };
+                    let Some(b) = self.objs.remove(from) else { continue };
                     let pts: Vec<_> = b.map.points().into_iter().map(|(p, c)| (from_world(to_pose, &to_world(from_pose, &p)), c)).collect();
                     let a = self.body(*to);
                     a.map.put(&pts);
                     a.touched = true;
                 }
                 Own::Link { new, old } => {
-                    if let Some(b) = self.objs.remove(old) {
-                        self.aside.insert(*old, b);
-                    }
+                    self.objs.remove(old);
                     if let Some(b) = self.objs.remove(new) {
                         self.objs.insert(*old, b);
                     }
                 }
-                Own::Unlink { id, new } => {
-                    if let Some(b) = self.objs.remove(id) {
-                        self.objs.insert(*new, b);
-                    }
-                    if let Some(mut b) = self.aside.remove(id) {
-                        b.at = None; // 그 번호의 파일은 그사이 다른 몸
-                        self.objs.insert(*id, b);
-                    }
-                }
-                Own::Settled { id } => {
-                    self.aside.remove(id);
-                }
                 Own::Forget { id, back } => {
-                    self.aside.remove(id);
-                    if let (Some(mut b), Some(pose)) = (self.objs.remove(id), back) {
+                    if let (Some(b), Some(pose)) = (self.objs.remove(id), back) {
                         world.put(&b.map.points().into_iter().map(|(p, c)| (to_world(pose, &p), c)).collect::<Vec<_>>());
                     }
                 }
@@ -320,6 +299,7 @@ impl Bodies {
     }
 
     /// 물체 id 의 점(물체 틀)과 색
+    #[cfg(test)]
     pub fn points(&mut self, id: u32) -> Vec<(V3, [u8; 3])> {
         self.objs.get_mut(&id).map_or(vec![], |b| b.map.points())
     }
@@ -336,7 +316,6 @@ fn from_world(p: &Pose, v: &V3) -> V3 {
 mod tests {
     use super::*;
 
-    const HERE: Pose = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]);
     const K: [f64; 4] = [300.0, 300.0, 80.0, 60.0];
     const W: usize = 160;
     const H: usize = 120;
@@ -461,12 +440,7 @@ mod tests {
         // 새 물체 3 이 옛 번호 1 을 받음, 책상 조각이던 것은 점 지도로 돌아감
         b.follow(&[Own::Link { new: 3, old: 1 }], &mut m);
         assert!(b.points(3).is_empty() && b.points(1).iter().all(|x| x.1[0] == 3));
-        // 이음을 되돌리면 둘 다 제 점으로, 다시 잇고 굳으면 옛 점은 없어짐
-        b.follow(&[Own::Unlink { id: 1, new: 3 }], &mut m);
-        assert!(b.points(3).iter().all(|x| x.1[0] == 3) && b.points(1).iter().all(|x| x.1[0] < 3) && b.points(1).len() == 200);
-        b.follow(&[Own::Link { new: 3, old: 1 }, Own::Settled { id: 1 }, Own::Unlink { id: 1, new: 3 }], &mut m);
-        assert!(b.points(1).is_empty() && b.points(3).len() == 100);
-        b.follow(&[Own::Link { new: 3, old: 1 }, Own::Forget { id: 1, back: Some(p1) }], &mut m);
+        b.follow(&[Own::Forget { id: 1, back: Some(p1) }], &mut m);
         assert!(b.points(1).is_empty() && m.points().iter().all(|x| x.1[0] == 3) && m.points().len() == 100);
         put(&mut b, 4);
         b.follow(&[Own::Forget { id: 4, back: None }], &mut m);

@@ -23,16 +23,15 @@ impl Tum {
         Tum { dir: PathBuf::new(), rgb: vec![], depth: vec![], ts: vec![], ps: vec![], qs: vec![], level: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], k, depth_div: 5000.0 }
     }
 
-    /// gt: 위치 파일(TUM 형식). 없으면 폴더의 groundtruth.txt(다른 SLAM 이 낸 위치를 넣을 때 씀)
-    pub fn open(dir: &Path, gt: Option<&Path>) -> Tum {
+    /// 위치는 폴더의 groundtruth.txt(TUM 형식)
+    pub fn open(dir: &Path) -> Tum {
         if dir.join("frames.csv").is_file() && dir.join("poses.txt").is_file() {
-            return Self::open_frames(dir, gt);
+            return Self::open_frames(dir);
         }
         let rgb = common::tum::read_list(dir.join("rgb.txt")).unwrap_or_default();
         let depth = common::tum::read_list(dir.join("depth.txt")).unwrap_or_default();
         let (mut ts, mut ps, mut qs) = (vec![], vec![], vec![]);
-        let gt_path = gt.map_or_else(|| dir.join("groundtruth.txt"), |p| p.to_path_buf());
-        for v in common::tum::rows(&std::fs::read_to_string(&gt_path).expect("groundtruth.txt")) {
+        for v in common::tum::rows(&std::fs::read_to_string(dir.join("groundtruth.txt")).expect("groundtruth.txt")) {
             if v.len() == 8 {
                 ts.push(v[0]);
                 ps.push([v[1], v[2], v[3]]);
@@ -81,7 +80,7 @@ impl Tum {
     /// 장면 표 시퀀스(Dynamic Object Mapping Benchmark 형식, docs/dynamic_bench.md): frames.csv(frame,stamp_ns,rgb,depth,…)
     /// · poses.txt(TUM, 광학 카메라 → 세계) · intrinsics.json(fx fy cx cy) · 깊이 u16 mm. 세계가 이미 z 위라 수평 맞춤 없이 그 틀 그대로
     /// (지도 · map_timeline.csv 가 주어진 위치의 세계 틀).
-    fn open_frames(dir: &Path, gt: Option<&Path>) -> Tum {
+    fn open_frames(dir: &Path) -> Tum {
         let text = std::fs::read_to_string(dir.join("frames.csv")).expect("frames.csv");
         let mut lines = text.lines();
         let head: Vec<&str> = lines.next().unwrap_or_default().split(',').map(str::trim).collect();
@@ -95,8 +94,7 @@ impl Tum {
             depth.push((t, v[cd].to_string()));
         }
         let (mut ts, mut ps, mut qs) = (vec![], vec![], vec![]);
-        let gt_path = gt.map_or_else(|| dir.join("poses.txt"), |p| p.to_path_buf());
-        for v in common::tum::rows(&std::fs::read_to_string(&gt_path).expect("poses.txt")) {
+        for v in common::tum::rows(&std::fs::read_to_string(dir.join("poses.txt")).expect("poses.txt")) {
             if v.len() == 8 {
                 ts.push(v[0]);
                 ps.push([v[1], v[2], v[3]]);
@@ -145,7 +143,7 @@ mod tests {
         std::fs::write(d.join("frames.csv"), "frame,stamp_ns,rgb,depth,instance\n0,0,rgb/000000.png,depth/000000.png,i/0.png\n1,100000000,rgb/000001.png,depth/000001.png,i/1.png\n").unwrap();
         std::fs::write(d.join("poses.txt"), "# t x y z qx qy qz qw\n0.0 1 2 1.4 0 0 0 1\n0.1 1.1 2 1.4 0 0 0 1\n").unwrap();
         std::fs::write(d.join("intrinsics.json"), r#"{"width":720,"height":480,"fx":415.692,"fy":415.692,"cx":360.0,"cy":240.0}"#).unwrap();
-        let s = Tum::open(&d, None);
+        let s = Tum::open(&d);
         assert_eq!(s.rgb, vec![(0.0, "rgb/000000.png".to_string()), (0.1, "rgb/000001.png".to_string())]);
         assert_eq!(s.depth[1].1, "depth/000001.png");
         assert_eq!(s.k, [415.692, 415.692, 360.0, 240.0]);

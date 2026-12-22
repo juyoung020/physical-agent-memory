@@ -1,5 +1,5 @@
 //! 장소 인식(루프 · 재위치 후보 찾기): MegaLoc(gmberton/MegaLoc, MIT, DINOv2-B + SALAD 집계)의 신경망 앞뒤를 Rust 로.
-//! 신경망 본체(ViT-B/14 12 블록 + SALAD 의 점수 · 군집 · 토큰 MLP)는 NPU(.dxnn) 또는 PC ONNX, 여기는 그 앞뒤만.
+//! 신경망 본체(ViT-B/14 12 블록 + SALAD 의 점수 · 군집 · 토큰 MLP)는 ONNX 가 돌리고, 여기는 그 앞뒤만.
 //!
 //! 1. 전처리 [`prepare`]: RGB 640×480 → 224×168(OpenCV INTER_AREA 와 같은 계산, [`resize_area`]) → 14×14 조각 192 개
 //!    ([192, 588], 조각 안 순서 채널 · 세로 · 가로, 값 /255). 평균 · 표준편차 정규화와 조각 합성곱은 모델 첫 행렬곱에 접혀 있다.

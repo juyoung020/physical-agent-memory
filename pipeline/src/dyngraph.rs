@@ -449,7 +449,7 @@ mod tests {
         let pts: Vec<_> = (0..1000).map(|i| ([0.01 * (i % 10) as f64, 0.01 * (i / 10 % 10) as f64, 0.01 * (i / 100) as f64], [0u8; 3])).collect();
         let mut m = Memory::new(0.006, 0.04);
         for i in 0..crate::SHOW_OBS {
-            m.update("object", 0.9, &pts, 0.3, i as f64, 1, || crate::maps::Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            m.update(0.9, &pts, 0.3, i as f64, 1, || crate::maps::Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
         }
         let mut e = Events::new("desk");
         let dir = std::env::temp_dir().join(format!("pam_ev_{}", std::process::id()));

@@ -9,7 +9,6 @@ use std::path::Path;
 
 /// 완성 점 가운데 시점에서 비어 있다고 본 곳 · 책상 아래에 든 몫이 이보다 크면 버리고 관측 점만 모양으로 둔다(병합 판단용 부피는 남김).
 /// 둥근 물체(머그 · 그릇)는 회전체가 먼저 견줘져 빈 곳을 덜 채우고, 모델 깊이는 장마다 1–2 cm 어긋나 맞는 모양도 빈 곳에 30–50 % 걸친다
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 const VIOL_MAX: f32 = 0.6;
 
 /// 맡기는 일 하나
@@ -24,7 +23,9 @@ pub struct Job {
     pub prev: Option<std::sync::Arc<Vec<[f32; 3]>>>,
 }
 
-#[cfg(target_arch = "x86_64")]
+/// 완성 방향 가설 수(한 배치)
+const YAWS: usize = 4;
+
 mod imp {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -45,13 +46,13 @@ mod imp {
     static STATS: Mutex<(usize, f64, f64)> = Mutex::new((0, 0.0, 0.0));
 
     /// 모델을 올리고 작업 스레드를 띄운다. 실패하면 알리고 끈 채로 둔다
-    pub fn start(model: &Path, yaws: usize, det: bool) {
+    pub fn start(model: &Path, det: bool) {
         let (otx, orx) = channel::<Result<(), String>>();
         let (tx, rx) = channel::<Job>();
         let model = model.to_path_buf();
         let mp = model.clone();
         let spawned = std::thread::Builder::new().name("shape".into()).spawn(move || {
-            let mut c = match infer::complete::Completer::open(&mp, yaws.clamp(1, 8), crate::maps::SHAPE_DW, crate::maps::SHAPE_DH) {
+            let mut c = match infer::complete::Completer::open(&mp, YAWS, crate::maps::SHAPE_DW, crate::maps::SHAPE_DH) {
                 Ok(c) => {
                     let _ = otx.send(Ok(()));
                     c
@@ -61,7 +62,7 @@ mod imp {
                     return;
                 }
             };
-            c.opts.yaws = yaws.clamp(1, 8);
+            c.opts.yaws = YAWS;
             run(c, rx);
         });
         if let Err(e) = spawned {
@@ -70,7 +71,7 @@ mod imp {
         }
         match orx.recv() {
             Ok(Ok(())) => {
-                common::info!("모양 완성: {} (방향 가설 {yaws} 개)", model.display());
+                common::info!("모양 완성: {} (방향 가설 {YAWS} 개)", model.display());
                 *ST.lock().unwrap() = Some(St { tx, det });
             }
             Ok(Err(e)) => common::info!("모양 완성 끔: {e}"),
@@ -176,25 +177,6 @@ mod imp {
     pub fn stats() -> (usize, f64, f64) {
         let s = *STATS.lock().unwrap();
         (s.0, if s.0 > 0 { s.1 / s.0 as f64 } else { 0.0 }, s.2)
-    }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-mod imp {
-    use super::*;
-    pub fn start(_model: &Path, _yaws: usize, _det: bool) {
-        common::info!("모양 완성 끔: 이 보드에는 CUDA 가 없음");
-    }
-    pub fn on() -> bool {
-        false
-    }
-    pub fn submit(_j: Job) {}
-    pub fn take() -> Vec<(u32, Option<Shape>)> {
-        vec![]
-    }
-    pub fn drain() {}
-    pub fn stats() -> (usize, f64, f64) {
-        (0, 0.0, 0.0)
     }
 }
 
