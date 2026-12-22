@@ -1990,7 +1990,7 @@ impl Memory {
         keep
     }
 
-    /// 빈 자리 증거(가시성을 따진 자유 공간): 화면에 드는 물체마다 그 물체 칸(평균 점, 최대 CELL_MAX 개)을 사진에 비춰 그 화소 깊이와 견준다.
+    /// 빈 자리 증거(가시성을 따진 자유 공간): 화면에 드는 물체마다 그 물체 칸(평균 점, 약 CELL_MAX 개)을 사진에 비춰 그 화소 깊이와 견준다.
     /// 칸마다 셋 중 하나:
     /// - 가림: 깊이가 점보다 앞(다른 물체 · 팔 · 그 물체 자신의 앞면) → 세지 않음(안 보인 것은 없어진 증거가 아님)
     /// - 닿음: 깊이가 점 둘레 → 물체(또는 무언가)가 아직 그 자리에 있음
@@ -2058,10 +2058,11 @@ impl Memory {
             // 화면 안 칸 수 · 그 가운데 침입체 화소에 덮인 칸 수
             let (mut nv, mut nc) = (0usize, 0usize);
             // 책상 가까운 칸(깊이 오차 2 배 안): 칸 하나로는 못 가려 모아서 본다. 가리지 않은 칸 수 · 칸 너머로 더 본 깊이 합 · 책상까지 남은 깊이 합
-            let (mut low, mut low_past, mut low_gap) = (0usize, 0.0f64, 0.0f64);
-            let step = o.cells.len().div_ceil(CELL_MAX).max(1);
-            for (&ck, cv) in o.cells.iter().step_by(step) {
-                if cv.n == 0 {
+            let (mut low, mut past_um, mut gap_um) = (0usize, 0i64, 0i64);
+            // 칸이 많으면 키로 솎음(표에 든 차례와 무관)
+            let step = o.cells.len().div_ceil(CELL_MAX).max(1) as u64;
+            for (&ck, cv) in o.cells.iter() {
+                if cv.n == 0 || step > 1 && crate::geom::mix(ck) % step != 0 {
                     continue;
                 }
                 let p = [0, 1, 2].map(|j| cv.sum[j] as f64 / cv.n as f64);
@@ -2092,7 +2093,8 @@ impl Memory {
                 let gap = if p[2] - pwc[2] < -0.01 { pc[2] * (floor_z - pwc[2]) / (p[2] - pwc[2]) - pc[2] } else { f64::INFINITY };
                 if gap < 2.0 * tol {
                     if gap > 0.0 && dz >= pc[2] - (2.0 * tol).max(0.015) && inside(u, v, ABSENT_EDGE) {
-                        (low, low_past, low_gap) = (low + 1, low_past + (dz - pc[2]), low_gap + gap);
+                        // 마이크로미터 정수로 더함: 더하는 차례와 무관
+                        (low, past_um, gap_um) = (low + 1, past_um + ((dz - pc[2]) * 1e6).round() as i64, gap_um + (gap * 1e6).round() as i64);
                     }
                     continue;
                 }
@@ -2109,6 +2111,7 @@ impl Memory {
                 let behind = dz > pc[2] + (2.0 * tol).max(0.015);
                 cls.push((ck, inbox, past, behind));
             }
+            let (low_past, low_gap) = (past_um as f64 * 1e-6, gap_um as f64 * 1e-6);
             let free = cls.iter().filter(|c| c.1 && c.2).count();
             let n = cls.iter().filter(|c| c.1).count();
             // 센서 깊이로 빈 자리가 뚜렷하면 옆 물체 상자가 귀퉁이만 닿은 것은 그 물체를 본 것이 아니다(조금 옮긴 물체의 새 상자가 옛 상자와 겹침):
@@ -3637,6 +3640,35 @@ mod tests {
             (p[0] - p0[0] - b[0] + a[0]).hypot(p[1] - p0[1] - b[1] + a[1])
         }).fold(0.0, f64::max);
         assert!(worst < 0.005, "놓은 뒤 자리가 {:.0} mm 밀림", worst * 1e3);
+    }
+
+    #[test]
+    fn a_big_object_is_judged_the_same_whatever_the_cell_order() {
+        // 칸이 CELL_MAX 를 넘는 물체: 칸을 넣은 차례가 달라도 빈 자리 판정 수가 같음
+        let pts: Vec<(V3, [u8; 3])> = (0..6400).map(|i| ([0.2 + 0.0065 * (i % 80) as f64 * 0.5, -0.13 + 0.0065 * (i / 80) as f64 * 0.5, 0.03 + 0.0065 * (i % 5) as f64], [200; 3])).collect();
+        let run = |rev: bool| {
+            let mut m = Memory::new(0.003, 0.04);
+            for k in 0..5 {
+                let mut p = pts.clone();
+                if rev {
+                    p.reverse();
+                }
+                m.n_seg += 1;
+                m.update("box", 0.9, &p, 0.3, k as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            }
+            assert!(m.objs[0].cells.len() > CELL_MAX);
+            m.refresh(0);
+            // 절반만 남은 장면: 솎은 칸에 따라 빔 · 닿음 수가 갈린다
+            let d = ray_depth(&[0.3, 0.0, 0.35], &[([0.25, 0.0, 0.03], [0.1, 0.3, 0.06])], 0.0, 1);
+            m.n_seg += 1;
+            m.check_missing(&HashSet::new(), TK, &DOWN, &[0.3, 0.0, 0.35], &d, TW, TH, 0.0, None, 9.0);
+            let o = &m.objs[0];
+            let mut f: Vec<u64> = o.free.keys().copied().collect();
+            f.sort_unstable();
+            (o.vis_free, o.vis_hit, o.absent, f)
+        };
+        assert_eq!(run(false), run(true));
+        assert!(!run(false).3.is_empty());
     }
 
     #[test]

@@ -200,6 +200,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- Whether a large object's place is empty is judged on cells picked by their position, so the result is the same whatever order they were stored in.
 - `pam-arm move` corrects the arm's sag before it closes the jaws: the gripper tip was 12–15 mm from the planned grasp and is about 5 mm from it after one correction (0.3 s).
 - After setting an object down, `pam-arm move` looks at the place it put it (the whole object in the wrist picture, found in 1.5 ms) instead of always looking from one pose, from which a far place was half outside the picture; and it looks with the gripper wide open (2500 ticks), since a half-open jaw hides one eye of the depth camera (depth on 78 % of the picture at 2072 ticks, 95 % at 2500).
 - The README cover GIF is three real moves in one take, recorded as the viewer page shows it, wrist camera included: a white tube, then a white tape roll across the desk and back, each planned in 0.05 to 0.13 s and carried out in 19 to 27 s, every object keeping its id.

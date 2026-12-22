@@ -128,6 +128,12 @@ pub fn interp_pose(ts: &[f64], ps: &[V3], qs: &[[f64; 4]], t: f64) -> (V3, M3) {
     (p, quat_to_m(q))
 }
 
+/// 칸 키를 고르게 흩뜨림: 표에 든 차례와 무관하게 칸을 솎을 때(mix(키) % 간격 == 0). C++/CUDA 이식도 같은 식을 쓴다
+pub fn mix(k: u64) -> u64 {
+    let h = (k ^ (k >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^ (h >> 33)
+}
+
 /// 빠른 해시(정수 칸 열쇠용, rustc 의 Fx 방식): 기본 SipHash 는 칸 수십만 개를 장면마다 넣을 때 느리다
 #[derive(Default, Clone, Copy)]
 pub struct Fx(u64);
