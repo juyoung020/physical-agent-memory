@@ -2,6 +2,8 @@
 //! 둘이 다른 것은 서보 줄([`Bus`]) 하나뿐이다.
 //!
 //! - 상태 포트(읽기): 요청 한 줄마다 `{"pos":[틱 6], "load":[부하 6]}`(부하 0–1000). `{"cmd":"state","t":<초>}` 면 그 시각의 보간 틱(카메라가 사진 찍은 시각의 자세).
+//!   동작 요청이 `"hold_id"`(쥐려는 · 들고 있는 기억 물체 번호, `pam-arm move`)를 실었으면 그 요청이 도는 동안 두 답 모두 `"hold_id"` 를 함께 준다
+//!   (`--live` 가 쥠 신호에 실어 지도가 그 물체를 든 것으로 잡게).
 //! - 동작 포트: `{"keys":[[t 초, [틱 6]], ...], "torque_off_end": bool}` 한 줄 → 끝나면 `{"ok":..., "pos":[...]}` 한 줄.
 //!   키 사이는 최소 저크로 50 Hz 마다 목표를 옮긴다. 목표–실제 차이 > 80 틱 또는 부하 > 600 이 세 번 이어지면 그 자리에 서고 남은 키를 버린다.
 //!   집게 실행기는 `pam-arm drive` 와 같은 차례: 닫는 키에서 집게가 막혀 멈추면 23 틱 더 조이고 0.3 s 뒤 토크 상한 70 % 로 쥔다.
@@ -72,6 +74,8 @@ pub struct Arm<B: Bus> {
     grip: Mutex<(Phase, VecDeque<u16>)>,
     /// 동작 기록 폴더(없으면 기록하지 않음)와 기록 첫 줄에 넣을 서보 레지스터
     trace: Mutex<(Option<std::path::PathBuf>, Value)>,
+    /// 지금 도는 동작 요청이 실은 hold_id(쥐려는 · 들고 있는 기억 물체 번호)
+    hold_id: Mutex<Option<u64>>,
 }
 
 /// 키 사이 최소 저크 보간: 구간 안 비율 a(0–1) → 옮겨 간 비율
@@ -155,6 +159,7 @@ impl<B: Bus + 'static> Arm<B> {
             log: Mutex::new(log),
             grip: Mutex::new((Phase::Free, VecDeque::new())),
             trace: Mutex::new((None, Value::Null)),
+            hold_id: Mutex::new(None),
         })
     }
 
@@ -421,17 +426,25 @@ impl<B: Bus + 'static> Arm<B> {
         let Ok(mut w) = c.try_clone() else { return };
         for line in BufReader::new(c).lines().map_while(Result::ok) {
             let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-            let ans = match req["t"].as_f64() {
-                Some(t) => json!({"pos": self.state_at(t)}),
-                None => {
-                    let (p, load) = self.cur.lock().unwrap().unwrap_or(([2047; 6], [0; 6]));
-                    json!({"pos": p, "load": load})
-                }
-            };
-            if writeln!(w, "{ans}").is_err() {
+            if writeln!(w, "{}", self.state_answer(&req)).is_err() {
                 return;
             }
         }
+    }
+
+    /// 상태 포트 답 하나
+    fn state_answer(&self, req: &Value) -> Value {
+        let mut ans = match req["t"].as_f64() {
+            Some(t) => json!({"pos": self.state_at(t)}),
+            None => {
+                let (p, load) = self.cur.lock().unwrap().unwrap_or(([2047; 6], [0; 6]));
+                json!({"pos": p, "load": load})
+            }
+        };
+        if let Some(id) = *self.hold_id.lock().unwrap() {
+            ans["hold_id"] = json!(id);
+        }
+        ans
     }
 
     fn h_move(&self, c: TcpStream) {
@@ -462,11 +475,13 @@ impl<B: Bus + 'static> Arm<B> {
                     .collect()
             });
             let off = req["torque_off_end"].as_bool().unwrap_or(false);
+            *self.hold_id.lock().unwrap() = req["hold_id"].as_u64();
             let res = match (keys, stream) {
                 (Some(k), _) if !k.is_empty() => self.run_keys(&k, off),
                 (_, Some(s)) if s.len() >= 2 => self.run_stream(&s, req["dt"].as_f64().filter(|d| *d > 0.0).unwrap_or(0.02), off),
                 _ => json!({"ok": false, "why": "keys 또는 stream 없음"}),
             };
+            *self.hold_id.lock().unwrap() = None;
             self.log(&format!("move {res}"));
             if writeln!(w, "{res}").is_err() {
                 return;
@@ -544,6 +559,15 @@ mod tests {
         let log = std::fs::File::create(&path).unwrap();
         let fake = Fake { pos: [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0], goal: [0.0; 6], on: false, stuck, block, limits: limits.clone() };
         (Arm::new(fake, log), limits, path)
+    }
+
+    #[test]
+    fn state_carries_hold_id_while_set() {
+        let (a, ..) = arm(None, 0.0);
+        assert!(a.state_answer(&Value::Null).get("hold_id").is_none());
+        *a.hold_id.lock().unwrap() = Some(6);
+        assert_eq!(a.state_answer(&Value::Null)["hold_id"], 6);
+        assert_eq!(a.state_answer(&json!({"cmd": "state", "t": 0.0}))["hold_id"], 6);
     }
 
     #[test]

@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- A motion request can name the memory object it grasps or carries (`"hold_id"`), and the servo server's state answers carry it while that request runs; `pam-arm move` sends it on its grasp and carry requests.
 - `pam-arm live` keeps the map's log itself: a new `data/logs/live_ondevice_<unix ms>.log` each start, the newest 20 kept, so restarting the map no longer overwrites the log of the run before.
 - `sgcheck --expect` `carry` checks one carried object end to end (held, held_by, set down, moved, same id on the desk, old and new `next_to` within 2 s, nothing else changing), with twin scenes `movebench_sg` (45 mm neighbours) and `movebench_sg55`.
 - `ondevice` logs the time per keyframe of each RADIO → SAM 3 stage (RADIO backbone and adaptor heads, SAM 3 image side, point decoding, NMS and masks, names and identity) every 20 keyframes; `sam3_run` and `vit_dump` print the same split.

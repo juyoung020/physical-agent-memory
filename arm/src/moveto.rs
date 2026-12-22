@@ -298,11 +298,16 @@ fn varied<T, K: std::hash::Hash + Eq>(v: Vec<T>, key: impl Fn(&T) -> K, n: usize
     v.into_iter().take(n).map(|x| x.1).collect()
 }
 
-/// 실물로 한 구간. 서보가 서거나 회전 관절 부하가 넘으면 Err
-fn send(arm: &mut Tcp, w: &[Way], off: bool) -> Result<[f64; 6], String> {
+/// 실물로 한 구간. hold: 이 구간에 쥐거나 들고 있는 기억 물체 번호(서보 서버가 상태에 실어 지도가 그 물체를 든 것으로 잡게).
+/// 서보가 서거나 회전 관절 부하가 넘으면 Err
+fn send(arm: &mut Tcp, w: &[Way], off: bool, hold: Option<u64>) -> Result<[f64; 6], String> {
     let s = arm.state()?;
     let keys: Vec<Value> = timed(&s, w).iter().map(|(t, q)| json!([t, q])).collect();
-    let v = arm.request(&json!({"keys": keys, "torque_off_end": off}))?;
+    let mut req = json!({"keys": keys, "torque_off_end": off});
+    if let Some(id) = hold {
+        req["hold_id"] = json!(id);
+    }
+    let v = arm.request(&req)?;
     if v["ok"] != true {
         return Err(format!("the servo server stopped the arm: {}", v["why"]));
     }
@@ -634,26 +639,26 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
     let stop = |s: &str, e: String| fail(s, e, "the arm stands where it stopped with torque on; look at the photo, then pam-arm rest");
     let k = |n: &str| w.iter().position(|x| x.0 == n).unwrap();
     let f = full(w);
-    send(&mut arm, &f[..f.len() - w.len() + k("down") + 1], false).map_err(|e| stop("approach", e))?;
-    send(&mut arm, &w[k("close")..=k("hold")], false).map_err(|e| stop("grasp", e))?;
+    send(&mut arm, &f[..f.len() - w.len() + k("down") + 1], false, None).map_err(|e| stop("approach", e))?;
+    send(&mut arm, &w[k("close")..=k("hold")], false, Some(o.id)).map_err(|e| stop("grasp", e))?;
     let (ok, g0, load) = held(&mut arm).map_err(|e| stop("grasp", e))?;
     if !ok {
         let mut b = vec![("open", w[k("down")].1), ("pre", w[k("pre")].1)];
         b.extend(home_ways());
-        send(&mut arm, &b, true).map_err(|e| stop("home", e))?;
+        send(&mut arm, &b, true, None).map_err(|e| stop("home", e))?;
         return Err(fail("grasp", format!("the jaws closed on nothing (tick {g0:.0}, load {load:.0}); the arm is back at rest"), "let the camera see the object again (its place on the map may be off), then retry"));
     }
-    send(&mut arm, &w[k("lift")..=k("lift")], false).map_err(|e| stop("carry", e))?;
+    send(&mut arm, &w[k("lift")..=k("lift")], false, Some(o.id)).map_err(|e| stop("carry", e))?;
     // 든 뒤 집게가 더 닫혔으면 미끄러져 놓친 것
     let g1 = arm.state().map_err(|e| stop("carry", e))?[5];
     if g1 < g0 - 8.0 {
         return Err(stop("carry", format!("the object slipped while lifting (gripper tick {g0:.0} → {g1:.0})")));
     }
-    send(&mut arm, &w[k("above")..], false).map_err(|e| stop("carry", e))?;
+    send(&mut arm, &w[k("above")..], false, Some(o.id)).map_err(|e| stop("carry", e))?;
     // 새 자리를 내려다보며 머문 뒤 쉬러 감
     let mut b = home_ways();
     b.insert(1, ("look", HOVER));
-    send(&mut arm, &b, true).map_err(|e| stop("home", e))?;
+    send(&mut arm, &b, true, None).map_err(|e| stop("home", e))?;
     out["held"] = json!({"tick": g0, "load": load});
     out["map"] = on_map(&mem, o, to);
     out["total_s"] = json!((t0.elapsed().as_secs_f64() * 10.0).round() / 10.0);
@@ -684,7 +689,7 @@ pub fn rest(v: &[String]) -> Result<(), String> {
     let s = arm.state()?;
     // 이미 쉬는 자세 둘레면 위로 돌아가지 않고 바로
     let w = if (0..5).all(|k| (s[k] - REST[k]).abs() < 60.0) { home_ways()[2..].to_vec() } else { home_ways() };
-    let p = send(&mut arm, &w, true)?;
+    let p = send(&mut arm, &w, true, None)?;
     println!("{}", json!({"ok": true, "ticks": p, "torque": "off"}));
     Ok(())
 }
