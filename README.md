@@ -20,7 +20,7 @@ The real arm moves a tape roll, seen in the viewer (3× speed, a recorded run fe
 ## Features
 
 - **Pose from kinematics.** The base is fixed, so the camera pose is FK(joint angles) × the calibrated wrist camera (`kin/`, from the SO-101 MJCF in `kin/so101/`).
-- **Depth from one photo.** MoGe-2 ViT-B depth fitted to the desk plane known from FK, then corrected by plane-sweep stereo against earlier wrist photos. On photoreal renders: objects median error 8–9 mm, coverage 99.9 %.
+- **Depth.** The real arm uses the wrist D435's own depth. The simulation estimates depth from the photos: Depth Anything 3 over up to 8 wrist photos with their FK camera poses, fitted to the desk plane known from FK. On photoreal renders: objects median error 4 mm, coverage 97 %.
 - **Object memory and viewer.** The [ondevice](https://github.com/juyoung020/ondevice-scene-memory) object memory (`pipeline/`): C-RADIOv4 → SAM 3 class-agnostic segmentation (own CUDA), names from the same C-RADIOv4 pass (its SigLIP2-g head) and text search, a 2 mm point map, a scene graph. The 3D viewer runs on port 8092 and draws the arm at each frame's joint angles.
 - **Simulated desk.** Google Scanned Objects on a desk, wrist-camera sweeps that keep the camera at least 6 cm from every object, and true depth for every frame.
 - **Scores against the truth.** Depth benchmark on photoreal renders, objects found, and map vs true surface (accuracy, completeness, F-score), shown on a card in the viewer.
@@ -83,9 +83,9 @@ Depth benchmark on held-out photoreal scenes (default `da3`): objects median 4 m
 
 | Path | What |
 |---|---|
-| `arm/` | `pam-arm`: wrist camera + joints → scene stream; depth providers and multi-view stereo; simulated desk, scans, depth benchmark, checks; agent commands |
+| `arm/` | `pam-arm`: wrist camera + joints → scene stream; depth providers; simulated desk, scans, depth benchmark, checks; agent commands |
 | `kin/` | the SO-101 MJCF with the wrist D435 (`kin/so101/`), its kinematics, wrist camera model, IK |
-| `gpu/` | own CUDA kernels: MoGe-2 depth and multi-view stereo, one CUDA graph per frame each (`docs/gpu.md`) |
+| `gpu/` | own CUDA kernels: C-RADIOv4, Depth Anything 3 depth and its desk-plane fit, the sim renderer (`docs/gpu.md`) |
 | `pipeline/` | `ondevice`: object memory, point map, scene graph, viewer server |
 | `slam/`, `common/`, `viewer/sgview/` | stream format, shared pieces, viewer pages |
 | `arm/scenes/` | simulated desks (`desk`, `ring`, `mix1`, `mix2`) |

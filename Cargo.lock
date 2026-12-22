@@ -1152,7 +1152,6 @@ dependencies = [
  "half",
  "hmac-sha256",
  "image",
- "ort",
  "pam-gpu",
  "pam-infer",
  "pam-kin",

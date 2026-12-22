@@ -51,8 +51,7 @@ Planning items rate impact for a real-arm run of the plan; the executor runs out
 
 ## Depth and map
 
-- Plane preference and snap flatten low objects (`stereo.cu:216-224, 526-529`). (M–H, S) Measured: plane preference only within 3 % of the plane moved objects p90 58 → 65 mm; a 3 mm absolute snap moved desk p90 1 → 15 mm, the relative snap without the model-depth clause 1 → 15 mm. The current rule gives the best numbers.
-- Truncation band narrower than model-depth error; stereo confidence discarded (`chunks.rs:39-40`). (H, M)
+- Truncation band narrower than model-depth error (`chunks.rs:39-40`). (H, M)
 - Edge and flying-pixel thresholds are room-scale (`main.rs:145-147, 3260`). → One σ(z, source). (H, S) Measured with σ = 3 mm + 0.4 % · z² (the `smooth_depth` noise) for both: 5σ gave gate found 28 → 27, 3σ 28 → 26, maps unchanged.
 - Chunk splitting gives layered surfaces under FK poses (`chunks.rs:13-20`). → One chunk with absolute poses. (M, S)
 - Chunks keep up to three copies of one surface (`DUP_RATIO` 1.5, `DUP_MIN` 6 in `chunks.rs`): with exact depth 52–64 % of the points have a point of another chunk within half a voxel, with model depth the copies lie up to 7.7 mm (desk) and 11.5 mm (ring) apart (p90). → Integrate a revisit into the chunk it overlaps, or drop a point by its nearest neighbour. (M, M)
@@ -61,6 +60,7 @@ Planning items rate impact for a real-arm run of the plan; the executor runs out
 
 ## Perception
 
+- Board photo encoder: the crop is the raw box stretched to a square with background (`embed.rs` `preprocess_into`). → Pad to square, grey out outside the mask. (H, M)
 - Flat objects lose their points to the desk filter (`main.rs:2825`). (H, M)
 - Thin masks erode to nothing (3 px, `main.rs:2789`). (M–H, S)
 
@@ -72,9 +72,7 @@ Planning items rate impact for a real-arm run of the plan; the executor runs out
 
 ## GPU host code
 
-- `cudaMalloc` results unchecked in `chain.cu` (`:343-347`), `stereo.cu` (`:644-646` and more) and `raster.cu`: an out-of-memory on a shared GPU puts null pointers into the graph. → Check macro, destroy on failure (as `seg.cu` does), `catch (...)` at every `extern "C"`. (H, S)
-- `Depth::observe(rgb, slot)` passes `slot` unchecked (`gpu/src/lib.rs:155-161`, ring of `HIST` = 60). → `slot < HIST`. (M, S)
-- MoGe and seg weight lengths are not checked against their dims before upload. (H, S)
+- `cudaMalloc` results unchecked in `chain.cu` and `raster.cu`: an out-of-memory on a shared GPU puts null pointers into the graph. → Check macro, destroy on failure, `catch (...)` at every `extern "C"`. (H, S)
 - The default member `pipeline` depends on `pam-gpu` on every x86_64 build (`pipeline/Cargo.toml:23-25`) and `gpu/build.rs` panics without nvcc; one `sm_` target, no PTX. → `cuda` feature, arch list + PTX. (M, S)
 
 ## Viewer
@@ -97,5 +95,5 @@ Planning items rate impact for a real-arm run of the plan; the executor runs out
 - Tests that pass without checking: slam reference-dump tests return early without `~/slamref` / `SLAM_GTSAM_REF` (`slam/src/loopclose/refdump.rs`, `graph.rs`); the kin round trip needs the MJCF in `~/skillarm`. → `#[ignore]` with a reason, or a fixture in the repository. (M–H, S)
 - Physics checks not wired to ctest; `pam-arm` has 2 unit tests, `gpu` none. → `add_test(pp_check …)`; `final_status(plan, phys)` as a pure function with an invariant test; GPU kernels against CPU references. (M–H, M)
 - `arm/gate.sh` has no "merged" column. (M, S)
-- `CLAUDE.md` says models run without ONNX Runtime; `ort` is a default feature of `pipeline` and `pam-arm` (`arm/Cargo.toml:27-29`), pinned `=2.0.0-rc.15` there and `2.0.0-rc.15` in `pipeline`. → One `[workspace.dependencies]` pin; remove it with the SigLIP2 port. (M–H, L)
+- ONNX Runtime is still linked for the viewer's SigLIP2-base text encoder (`viewer/sgview`, `search-onnx`) and the loop-closure networks (`slam`, `onnx`); neither runs in the default pipeline. (M, M)
 - `pose.json` written to disk every frame (`out.rs:85-87`). (M, S)

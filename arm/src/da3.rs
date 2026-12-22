@@ -11,8 +11,6 @@
 //!      0.45 m 안에서는 사진 칸(40 화소)마다 잰 책상 비와 2 % 안인 화소만 넓힌다(가까운 물체 옆면으로 번지지 않게).
 //!    - 처리 크기(504 × 378)에서 3×3 이웃 최대/최소 깊이 비가 1.03 을 넘는 화소(물체 가장자리에 걸친 점)와,
 //!      믿음 로짓이 그 장 책상 화소의 중앙값보다 3 + 8 × (책상 중앙 깊이보다 먼 m) 넘게 낮은 화소(책상 너머 빈 곳 · 하늘)는 지운다.
-//! 5. `+mvf`(다시점 일치 거르기): 지난 출력 6 장(2 장 간격)에 다시 투영해 2 장 이상과 깊이가 2 % 안에서 맞는 화소만 남긴다
-//!    (책상 평면과 2 % 안인 화소는 늘 남김).
 use std::collections::VecDeque;
 
 /// 링 칸 수(지난 사진)
@@ -39,12 +37,6 @@ const GROW_TILE_TOL: f64 = 0.02;
 /// 칸별 책상 비: 칸 크기(화소) · 깊이 구간 수
 const TILE: usize = 40;
 const BINS: usize = 8;
-/// 다시점 일치 거르기: 이웃 수 · 간격(장) · 깊이 일치 · 필요한 일치 수 · 평면 남김
-const MVF_NB: usize = 6;
-const MVF_GAP: usize = 2;
-const MVF_TAU: f64 = 0.02;
-const MVF_M: usize = 2;
-const MVF_DESK: f64 = 0.02;
 
 type M4 = [[f64; 4]; 4];
 
@@ -275,27 +267,18 @@ struct Shot {
     cam: kin::Pose,
 }
 
-/// 지난 출력(다시점 일치 거르기용): 깊이 mm(거르기 전) · 카메라 · 내부 값
-struct Out {
-    d: Vec<u16>,
-    cam: kin::Pose,
-    intr: kin::Intr,
-}
-
 pub struct Da3Net {
     m: gpu::Da3,
     hist: VecDeque<Shot>,
     next: usize,
-    mvf: bool,
-    outs: VecDeque<Out>,
     /// 마지막 깊이의 불연속 표시 · 믿음 로짓
     edge: Vec<u8>,
     conf: Vec<f32>,
 }
 
 impl Da3Net {
-    pub fn open(path: &str, w: usize, h: usize, mvf: bool) -> Result<Da3Net, String> {
-        Ok(Da3Net { m: gpu::Da3::open(path, w, h, SLOTS)?, hist: VecDeque::new(), next: 0, mvf, outs: VecDeque::new(), edge: vec![], conf: vec![] })
+    pub fn open(path: &str, w: usize, h: usize) -> Result<Da3Net, String> {
+        Ok(Da3Net { m: gpu::Da3::open(path, w, h, SLOTS)?, hist: VecDeque::new(), next: 0, edge: vec![], conf: vec![] })
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -373,7 +356,7 @@ impl Da3Net {
         Some(z.iter().map(|&v| (v * 1000.0).round().clamp(0.0, 65535.0) as u16).collect())
     }
 
-    /// 책상에 맞춘 깊이(mm)에 평면 자르기 · 붙이기 · 책상 넓히기 · 불연속 · 낮은 믿음 지우기(+ 다시점 일치 거르기)
+    /// 책상에 맞춘 깊이(mm)에 평면 자르기 · 붙이기 · 책상 넓히기 · 불연속 · 낮은 믿음 지우기
     pub fn post(&mut self, d: &mut [u16], cam: &kin::Pose, intr: &kin::Intr) {
         let (w, h) = self.m.size();
         let pl = plane(cam, intr, w, h);
@@ -426,49 +409,6 @@ impl Da3Net {
                 }
             }
         }
-        if !self.mvf {
-            return;
-        }
-        let raw = d.to_vec();
-        let nb: Vec<&Out> = self.outs.iter().rev().step_by(MVF_GAP).take(MVF_NB).collect();
-        if nb.len() >= MVF_M {
-            for v in 0..h {
-                for u in 0..w {
-                    let i = v * w + u;
-                    if d[i] == 0 || (pl[i] > 0.0 && (d[i] as f64 / 1000.0 / pl[i] - 1.0).abs() < MVF_DESK) {
-                        continue;
-                    }
-                    let z = d[i] as f64 / 1000.0;
-                    let c = [(u as f64 + 0.5 - intr.cx) / intr.f * z, -(v as f64 + 0.5 - intr.cy) / intr.fy * z, -z];
-                    let x: [f64; 3] = std::array::from_fn(|k| cam.p[k] + cam.r[k][0] * c[0] + cam.r[k][1] * c[1] + cam.r[k][2] * c[2]);
-                    let mut ok = 0;
-                    for o in &nb {
-                        let q: [f64; 3] = std::array::from_fn(|k| x[k] - o.cam.p[k]);
-                        let xc: [f64; 3] = std::array::from_fn(|k| o.cam.r[0][k] * q[0] + o.cam.r[1][k] * q[1] + o.cam.r[2][k] * q[2]);
-                        let zf = -xc[2];
-                        if zf <= 0.05 {
-                            continue;
-                        }
-                        let un = o.intr.f * xc[0] / zf + o.intr.cx;
-                        let vn = -o.intr.fy * xc[1] / zf + o.intr.cy;
-                        if un < 0.0 || vn < 0.0 || un >= w as f64 || vn >= h as f64 {
-                            continue;
-                        }
-                        let dz = o.d[vn as usize * w + un as usize];
-                        if dz > 0 && (dz as f64 / 1000.0 / zf - 1.0).abs() < MVF_TAU {
-                            ok += 1;
-                        }
-                    }
-                    if ok < MVF_M {
-                        d[i] = 0;
-                    }
-                }
-            }
-        }
-        if self.outs.len() >= MVF_NB * MVF_GAP + 1 {
-            self.outs.pop_front();
-        }
-        self.outs.push_back(Out { d: raw, cam: cam.clone(), intr: intr.clone() });
     }
 }
 
