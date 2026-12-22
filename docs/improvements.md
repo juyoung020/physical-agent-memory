@@ -19,7 +19,6 @@ Planning items rate impact for a real-arm run of the plan; the executor runs out
 
 ## Object memory (merge, held)
 
-- Association is greedy per detection: two masks of one frame attach to one object (`maps.rs:553-627`). → One-to-one assignment per frame. (H, M)
 - Free-cell test counts most see-through rays as hits; one hit resets votes (`maps.rs:1205-1262`). → Per-ray occluded / hit / free with log-odds. (H, M)
 - `solid_thr` absolute (`maps.rs:320`). → hits ÷ unoccluded views ≥ 0.5, ≥ 3 views. (H, M)
 - No pixel ownership between masks; ±5 cm depth band (`main.rs:2842`). → Smallest mask owns the pixel, band 1 cm + 2 %·z. (H, M)

@@ -29,6 +29,7 @@ mod npu_test;
 mod out;
 mod owned;
 mod restore;
+mod same;
 mod rooms;
 mod seg;
 mod segsim;
@@ -3815,6 +3816,15 @@ fn fresh_outputs(run_id: &mut u64, vox: f64, pw: Option<&PtsWorker>) -> serde_js
     sj
 }
 
+/// 두 마스크가 겹친 화소 수 · 작은 쪽 화소 수
+fn mask_share(p: &seg::Det, q: &seg::Det) -> (usize, usize) {
+    let area = |d: &seg::Det| d.mask.iter().filter(|&&b| b).count();
+    let (x0, y0, x1, y1) = (p.box_[0].max(q.box_[0]), p.box_[1].max(q.box_[1]), p.box_[2].min(q.box_[2]), p.box_[3].min(q.box_[3]));
+    let at = |d: &seg::Det, x: i32, y: i32| d.mask[((y - d.box_[1]) * (d.box_[2] - d.box_[0]) + x - d.box_[0]) as usize];
+    let inter = (y0..y1).map(|y| (x0..x1).filter(|&x| at(p, x, y) && at(q, x, y)).count()).sum();
+    (inter, area(p).min(area(q)))
+}
+
 /// 한 장면을 지도(점유 격자)·물체·지나온 길에 넣는다. 실시간 장면과 루프 클로저 뒤 다시 쌓기가 같이 쓴다.
 /// r, pwc: 카메라 → 지도(바닥 높이 맞춘 뒤), floor_z: 이 장면의 바닥 높이. 돌려줌: (지도 끝, 물체 끝) 시각
 #[allow(clippy::too_many_arguments)]
@@ -3892,6 +3902,8 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
     let lift = Lift { k, r, p: pwc, floor_z, min_depth: a.min_depth, depth, own, cover: cover.as_deref(), w, h };
     let ds = dets.as_deref().unwrap_or(&[]);
     let mut lifted: Vec<Option<Lifted>> = common::rt::each(ds.len(), 1, |i| (map_ok && seg::indoor(ds[i].cls) && !intr.get(i).copied().unwrap_or(false)).then(|| lift.run(&ds[i], rgb)));
+    // 물체에 넣을 검출만 남김
+    let mut ready: Vec<Option<(Vec<bool>, f64, Vec<(V3, [u8; 3])>, maps::Obs)>> = (0..ids.len()).map(|_| None).collect();
     for (di, d) in dets.iter().flatten().enumerate() {
         let wt = watched(d);
         let Some(l) = lifted[di].take() else {
@@ -3900,9 +3912,6 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
             }
             continue;
         };
-        let name = seg::det_name(d.cls);
-        let [x1, y1, x2, y2] = d.box_.map(|v| v as usize);
-        let (bw, bh) = (x2 - x1, y2 - y1);
         let LiftPts { mask: m, med, mut pts, blobs, mut obs, mut bad } = match l {
             Lifted::Few(cnt) => {
                 if wt {
@@ -3945,30 +3954,6 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
             continue;
         }
         let obs = obs.unwrap();
-        let m = &m;
-        // 사진은 그 물체의 지금 사진보다 클 때만 만든다(장면마다 모든 검출을 복사하지 않게)
-        let crop = || {
-            let mut crgb = Vec::with_capacity(bw * bh * 3);
-            let mut cdep = Vec::with_capacity(bw * bh);
-            for yy in 0..bh {
-                let o = ((y1 + yy) * w + x1) * 3;
-                crgb.extend_from_slice(&rgb[o..o + bw * 3]);
-                // 로봇(집게) 화소는 물체 사진에서 회색으로(사진 벡터 · 이름이 늘 보이는 턱을 보지 않게)
-                if !own.is_empty() {
-                    let row = crgb.len() - bw * 3;
-                    for xx in 0..bw {
-                        if slam::stream::self_px(own, (y1 + yy) * w + x1 + xx) {
-                            crgb[row + xx * 3..row + xx * 3 + 3].copy_from_slice(&[114, 114, 114]);
-                        }
-                    }
-                }
-                depth.extend_mm_trunc((y1 + yy) * w + x1, bw, &mut cdep);
-            }
-            common::prof::copy(common::prof::C::Crop, bw * bh * (3 + 2 + 1));
-            Crop { w: bw as u32, h: bh as u32, rgb: crgb.into(), mask: std::sync::Arc::new(m.iter().map(|&b| if b { 255 } else { 0 }).collect()), depth: cdep.into() }
-        };
-        let on_main = std::thread::current().name() == Some("main"); // 다시 쌓기 스레드가 같은 함수를 부를 때는 빼고
-        let c_up = Instant::now();
         // 막 놓은 물체를 제대로 본 장면이면 옮긴 모습을 먼저 맞춘 뒤 관측을 더함. 보일 자리: 화면 안, 집게 · 손 화소에서 8 화소 넘게, 앞에 다른 것이 없음
         if mem.settling() {
             let hid = |u: i64, v: i64| {
@@ -3992,8 +3977,50 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
                 }
             });
         }
-        // 카메라 위치를 넘김: 같은 물체를 다시 볼 때 시선 방향(깊이) 오차는 거리의 25 % 까지 봐줌(앞뒤로 밀려 새 물체로 갈라지지 않게)
-        let id = mem.update_obs(name, d.score, &pts, &obs, med as f32, t, crop_score(rgb, w, h, x1, y1, bw, bh, m), crop, Some(pwc), looks.get(di));
+        ready[di] = Some((m, med, pts, obs));
+    }
+    // 어느 기록에 넣을지: 검출마다 제게 가장 맞는 기록, 여럿이 고른 기록은 그중 가장 맞는 검출이 받음. 나머지는 차례에서 다시 찾음
+    let item = |di: usize| ready[di].as_ref().map(|(_, med, pts, obs)| maps::Det { pts, obs, dist: *med, look: looks.get(di) });
+    let kept = mem.assign(&(0..ds.len()).map(item).collect::<Vec<_>>());
+    for (di, d) in ds.iter().enumerate() {
+        let Some((m, med, pts, obs)) = &ready[di] else { continue };
+        let wt = watched(d);
+        let name = seg::det_name(d.cls);
+        let [x1, y1, x2, y2] = d.box_.map(|v| v as usize);
+        let (bw, bh) = (x2 - x1, y2 - y1);
+        // 사진은 그 물체의 지금 사진보다 클 때만 만든다(장면마다 모든 검출을 복사하지 않게)
+        let crop = || {
+            let mut crgb = Vec::with_capacity(bw * bh * 3);
+            let mut cdep = Vec::with_capacity(bw * bh);
+            for yy in 0..bh {
+                let o = ((y1 + yy) * w + x1) * 3;
+                crgb.extend_from_slice(&rgb[o..o + bw * 3]);
+                // 로봇(집게) 화소는 물체 사진에서 회색으로(사진 벡터 · 이름이 늘 보이는 턱을 보지 않게)
+                if !own.is_empty() {
+                    let row = crgb.len() - bw * 3;
+                    for xx in 0..bw {
+                        if slam::stream::self_px(own, (y1 + yy) * w + x1 + xx) {
+                            crgb[row + xx * 3..row + xx * 3 + 3].copy_from_slice(&[114, 114, 114]);
+                        }
+                    }
+                }
+                depth.extend_mm_trunc((y1 + yy) * w + x1, bw, &mut cdep);
+            }
+            common::prof::copy(common::prof::C::Crop, bw * bh * (3 + 2 + 1));
+            Crop { w: bw as u32, h: bh as u32, rgb: crgb.into(), mask: std::sync::Arc::new(m.iter().map(|&b| if b { 255 } else { 0 }).collect()), depth: cdep.into() }
+        };
+        let on_main = std::thread::current().name() == Some("main"); // 다시 쌓기 스레드가 같은 함수를 부를 때는 빼고
+        let c_up = Instant::now();
+        // 이미 받은 기록이면 그 검출(가장 많이 겹친 것)과 마스크가 겹친 몫을 함께 봄
+        let to = kept[di].or_else(|| {
+            mem.record_of(&item(di)?, &|id| {
+                (0..ds.len()).filter(|&e| e != di && (ids[e] == Some(id) || (e > di && kept[e] == Some(id)))).map(|e| mask_share(d, &ds[e])).max_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1))).map(|(h, n)| {
+                    let k = n.min(maps::ATTACH_PTS);
+                    ((h * k / n.max(1)) as u32, k as u32)
+                })
+            })
+        });
+        let id = mem.update_obs(to, name, d.score, pts, obs, *med as f32, t, crop_score(rgb, w, h, x1, y1, bw, bh, m), crop, Some(pwc), looks.get(di));
         ids[di] = Some(id);
         if wt {
             let n = pts.len().max(1) as f64;
@@ -4030,26 +4057,14 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
     // 한 장면에서 서로 겹친 마스크 짝(작은 쪽 화소의 MASK_NEST 이상이 큰 쪽): 점 격자 분할이 물체 전체와 그 부분(장난감 차의 바퀴 · 지붕)을 함께 낸 것.
     // 그 장면은 두 물체가 '따로 보인' 장면으로 세지 않는다(나란히 놓인 같은 머그 셋의 마스크는 서로 겹치지 않음)
     if let Some(ds) = dets {
-        let area: Vec<usize> = ds.iter().map(|d| d.mask.iter().filter(|&&b| b).count()).collect();
         for i in 0..ds.len() {
             for j in i + 1..ds.len() {
                 let (Some(a), Some(b)) = (ids[i], ids[j]) else { continue };
                 if a == b {
                     continue;
                 }
-                let (p, q) = (&ds[i], &ds[j]);
-                let (x0, y0, x1, y1) = (p.box_[0].max(q.box_[0]), p.box_[1].max(q.box_[1]), p.box_[2].min(q.box_[2]), p.box_[3].min(q.box_[3]));
-                if x1 <= x0 || y1 <= y0 {
-                    continue;
-                }
-                let at = |d: &seg::Det, x: i32, y: i32| d.mask[((y - d.box_[1]) * (d.box_[2] - d.box_[0]) + x - d.box_[0]) as usize];
-                let mut inter = 0;
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        inter += (at(p, x, y) && at(q, x, y)) as usize;
-                    }
-                }
-                if inter as f32 >= maps::MASK_NEST * area[i].min(area[j]).max(1) as f32 {
+                let (inter, small) = mask_share(&ds[i], &ds[j]);
+                if inter > 0 && inter as f32 >= maps::MASK_NEST * small.max(1) as f32 {
                     mem.mark_nested(a, b);
                 }
             }

@@ -20,7 +20,11 @@ another place a minute or two later. Solving it lets the map tell four changes a
 
 ### 1. While it is in view, the tracker follows it
 
-Objects of the last frame are paired with the masks of this one by overlap and DINOv3 similarity.
+Masks of the last frame are paired with the masks of this one by overlap and DINOv3 similarity.
+
+**Which object a mask belongs to** is one comparison of probabilities: how well its points lie on the object's surface, how much of that
+surface it covers, and the two appearance vectors. Every mask picks the object that fits it best; when several pick the same one, the best has
+it, and a further mask joins only as a part of it. If every object is less likely than a new one, it is new ([identity.md](identity.md#which-record-a-detection-belongs-to)).
 
 ### 2. Every object keeps vector pairs per viewing pose
 
@@ -71,7 +75,8 @@ follows at once; the arm says which object it holds, so no appearance is needed 
 
 | part | state |
 |---|---|
-| 1. DINOv3 tracker | in use |
+| 1. DINOv3 tracker | runs; the map decides without it, because it added nothing to surface and appearance on held-out objects |
+| 1. which object a mask belongs to | in use |
 | 2. pairs per viewing pose | being built; today the map keeps up to 6 pairs per object, chosen for looking different |
 | 3. empty place | in use; the immediate rule for a moving camera is being built |
 | 3. place taken by another object | being built |

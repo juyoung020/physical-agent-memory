@@ -212,6 +212,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- The live map decides which object a detection belongs to by one comparison of learned probabilities (surface both ways, appearance, mask overlap); a further mask of the same frame joins an object only as a part of it. This replaces the overlap, distance and track-hint limits ([docs/identity.md](docs/identity.md#which-record-a-detection-belongs-to)).
 - An object is one body with one pose from the first view on: the viewer gets its points once and then only its pose, so a carried object moves with the gripper and nothing is left at its old place.
 - An object the arm moves is one body with a pose: carrying, setting down and the set-down fit move its points, mesh, completed shape and listed place together.
 - `pam-arm live` keeps the point map at 1 mm instead of 2 mm (about three times the points), drawn as 1.5 mm discs: the desk shows no gaps and finer detail.

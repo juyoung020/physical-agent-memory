@@ -46,7 +46,6 @@ On true depth the two mugs on the desk scan lose: the blue mug keeps the cell su
 The volume of a shape is its points voxelised at 1 cm, with each column filled from the lowest to the highest point. A point is inside if it lies within one cell of that volume.
 
 - **Pieces.** When at least 80 % of the smaller object's points lie inside the larger object's volume and the merged box fits one desk object (0.40 × 0.30 × 0.30 m), they are one object (`merge(shape)`). If the two were detected separately in one frame, 90 % must lie inside (a box split at its label band into an upper and a lower piece).
-- **Attach.** A detection joins an object that has a shape only if more than 30 % of its points fall over that volume's footprint (any height, within one cell), unless its coarse-cell overlap with the object is above 0.6. The footprint test keeps the lower part of a box whose model-depth completion came out short from turning into a separate object.
 - **Halo.** When one object has at most a quarter of the other's observations, was detected in the same frame as the other in at least 80 % of its own observations, and its shape holds at least 70 % of the other's points, it is a mask that covered the other object with a wide margin, and the two join (`merge(halo)`).
 - Otherwise the cell rules (vote, shared piece, cap, crumb) and the photo rules decide. The two-masks rule (`split`) does not join objects detected together in four or more frames whose colour histograms differ (cosine below 0.8).
 
@@ -95,7 +94,7 @@ Kernel check: with TF32 off in the PyTorch reference, the CUDA output matches it
 | `view.json` | `shape` (completion points file, fit, time) and `mesh` (surface file) per object |
 | `objects/O<id>_shape.ply` | the completion, 4,096 points, seen grey and filled-in sky blue |
 | `objects/O<id>_mesh.ply` | the closed surface built from completion + well-seen points |
-| merge rules | the shape volume (1 cm columns): `merge(shape)`, attach by footprint, `merge(halo)`, apart |
+| merge rules | the shape volume (1 cm columns): `merge(shape)`, `merge(halo)`, apart |
 | `pam-arm objects`, `plan pick` | object centre, axis, width and top from the mesh; arm path checked against those boxes |
 | point map (`scene_points`) | measured points only; the viewer hides map points inside an object's box (from 1.5 cm above its bottom) while its surface is drawn, so the desk under the object stays |
 
@@ -148,7 +147,7 @@ A detection's points are now split into parts linked through 1 cm cells. A part 
 ## Model depth
 
 - **Noise outside objects.** Model depth smears object edges into the space behind them. Points that another view saw through are left out of the completion input, and the empty-space check allows for 5 % depth error. On pick with model depth this takes the memory CD from 17.3 to 10.0 mm on the same stream; true-depth results stay within 0.2 mm.
-- **Extra objects.** The lower part of the cereal box used to become its own object: its model-depth completion was too short, and the next detections of the lower part fell outside the shape volume. Attaching by footprint fixed that. A mug-sized patch of model-depth bleed behind the mug on pick was marked gone and then brought back by a one-frame piece found in the same place; gone objects now stay gone unless the new piece covers 30 % of their cells.
+- **Extra objects.** A mug-sized patch of model-depth bleed behind the mug on pick was marked gone and then brought back by a one-frame piece found in the same place; gone objects now stay gone unless the new piece covers 30 % of their cells.
 - **Side by side.** In live desk scans the pencil case and the blue mug, which touch, were detected together in more than 50 frames, shared cells and were then joined by the two-masks rule. Their colours differ (histogram cosine 0.4–0.5), so that rule now leaves them apart.
 - **Shape above the object.** On mix1 the mouse was completed from points that included model-depth noise up to 6 cm above it. Cell clearing later removed the noise, but the shape was not redone because the object had not grown. A change of the point top by more than 2 cm now asks for a new completion: mix1 with model depth goes from 26.4 to 20.4 mm (measured only 23.3 mm).
 - **Triceratops.** On pick with model depth it was found and then marked gone. It sits at the picture's edge in the last frames, where model depth fills the cut-off object with the depth of the desk behind it, so the free-space beams counted it as empty. The gone test now counts only cells more than 12 % inside the picture edge.
