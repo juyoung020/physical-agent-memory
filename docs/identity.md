@@ -136,13 +136,13 @@ several pick the same one, the best of them has it. The others are weighed again
 record (`Memory::record_of`): a handle inside the whole cup's mask joins the cup, a neighbour with a separate mask goes to another record or
 becomes a new object.
 
-**What the look model was fitted on.** `vocab/identity/same.bin` was fitted on lap 1 of the Meridian dynamic2 sequence (objects that never change, seen at least twice; no frame of lap 2, no object after a move) and on stored views of the simulated desk scenes desk, ring, mix1, mix2 and clutter. The desk scores on these scenes are therefore not independent of the fit; the office objects are known from lap 1, their lap 2 views are not. The real recordings are not in it.
+**What the look model was fitted on.** `vocab/identity/same.bin` was fitted on lap 1 of the Meridian dynamic2 sequence only: 189 objects that never change, each seen at least twice, 2289 views; no frame of lap 2, no object after a move, no desk scene, no real recording. The lap 2 views of the office objects are new to it, the objects themselves are known from lap 1. On objects left out of the fit it separates same from different with an area under the curve of 0.992 between two halves of lap 1, 0.967 between views more than 30° apart and 0.949 on the simulated desk scenes, which it has never seen.
 
 **Where the values come from.** The distributions and the weight of each evidence are in `vocab/identity/attach.json`, fitted on the live records
-of the Meridian static sequence, lap 1 (nothing moves there): 3229 detection-record pairs, each pair of objects counted once however often it
+of the Meridian static sequence, lap 1 (nothing moves there): 4182 detection-record pairs, each pair of objects counted once however often it
 was seen. Pairs count as "same" when the record is mostly that object and as "other" when it never held it. Held out by object: a known object
-goes to its record in 96.8 % of the detections, to another in 0.3 %, and starts a new record in 2.9 %; an object seen for the first time
-beside a record joins it in 9 of 28 cases. Counting every repeated view instead gave 19 of 28. All of this is one office.
+goes to its record in 96.1 % of the detections, to another in 0.4 %, and starts a new record in 3.5 %; an object seen for the first time
+beside a record joins it in 20 of 45 cases. All of this is one office.
 
 An object moved by hand in view of the camera is found at its new place as a new object and joined by the moved-object relink below.
 
