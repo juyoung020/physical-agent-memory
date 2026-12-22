@@ -1,46 +1,46 @@
 {
- "fitted_on": "Meridian v2 static, lap 1 (camera frames 0-1418), 3229 detection-record pairs of a live run, each pair of objects counted once, frames assigned jointly",
+ "fitted_on": "Meridian v2 static, lap 1 (camera frames 0-1418), 4182 detection-record pairs of a live run, each pair of objects counted once, frames assigned jointly",
  "on_surface": {
   "same": [
-   0.995189,
-   0.0586558
+   0.591437,
+   0.0620701
   ],
   "other": [
-   0.343325,
-   0.335597
+   0.319071,
+   0.37601
   ]
  },
  "covered": {
   "same": [
-   0.806188,
-   0.205726
+   0.665384,
+   0.201749
   ],
   "other": [
-   0.463667,
-   1.03979
+   0.440356,
+   1.68584
   ]
  },
  "inside": {
   "same": [
-   0.641663,
-   0.16713
+   0.542611,
+   0.158311
   ],
   "other": [
-   0.0798858,
-   0.219468
+   0.0757622,
+   0.293716
   ]
  },
  "taken": [
-  0.337859,
-  -0.847639
+  0.547697,
+  -1.06172
  ],
  "weights": {
-  "on_surface": 0.734808,
-  "dinov3": 0.0680494,
-  "siglip2": 0.28926,
-  "covered": 0.512838,
-  "taken": 0.124065,
-  "inside": 0.130247,
-  "prior": 0.347406
+  "on_surface": 0.4606,
+  "dinov3": 0.133378,
+  "siglip2": 0.201311,
+  "covered": 0.417939,
+  "taken": 0.466434,
+  "inside": 0.399282,
+  "prior": -0.0307456
  }
 }
