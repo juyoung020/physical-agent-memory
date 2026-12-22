@@ -388,6 +388,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- `map_timeline.csv` lists an object from its 3rd observation on (was the 5th), so an object glimpsed on the first lap is no longer reported as added on the second.
 - `map_timeline.csv` marks an object carried by a person as moving while it is carried in view: its surface is where the depth camera saw empty space a moment ago. Still objects the camera passes stay still.
 - The viewer moves a gripped object with the gripper from the moment the jaws close: it waited for the map to process a frame (about 2 s), and a quick carry was over by then, so the object jumped after it had been set down. The object the arm names (`GRASP_MEM_ID`) is now drawn in the jaws at once, its points at the old place are hidden, and after the release it stays where it was let go until the map has it there.
 - A set-down object is still fitted to what the camera sees when a small leftover piece of it merges into it first.

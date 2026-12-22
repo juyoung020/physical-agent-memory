@@ -14,7 +14,8 @@ Both write `map_timeline.csv` (`frame,obj_id,x,y,z,moving`) into the memory fold
 ## Output: `map_timeline.csv`
 
 `ondevice` writes `<out>/map_timeline.csv` on every run (`pipeline/src/timeline.rs`). After each processed frame it takes the
-current map — objects seen at least 5 times (`SHOW_OBS`, the viewer's rule), not `gone` or `carried`, not a wall, floor or
+current map — objects seen at least 3 times (`KNOWN_OBS`; the viewer waits for 5, so an object glimpsed on the first lap
+is already known when the second lap sees it better), not `gone` or `carried`, not a wall, floor or
 ceiling piece (`--structural`) — and writes it whole when it changed (an object added or dropped, or one moved by 5 mm or
 more), or an object's `moving` flag changed. The scorer holds each snapshot until the next one. Positions are the object
 centres in the map frame, metres. `moving` is 1 for an object held by the gripper, and for whatever moves in

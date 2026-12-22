@@ -77,7 +77,27 @@ impl Timeline {
     }
 }
 
-/// 지도에 있는 물체: 화면에 내는 물체(SHOW_OBS 번 이상 봄) 가운데 사라짐 · 들고 감이 아니고, 벽 · 바닥 · 천장 면이 아닌 것
+/// 아는 물체로 치는 관측 수. 화면(SHOW_OBS)보다 이르다: 첫 바퀴에 서너 번 스쳐 본 물체가 다음 바퀴에 화면에 나온다고 "새로 놓인 물체"는 아니다
+const KNOWN_OBS: u32 = 3;
+
+/// 지도에 있는 물체: KNOWN_OBS 번 이상 본 것 가운데 사라짐 · 들고 감이 아니고, 벽 · 바닥 · 천장 면이 아닌 것
 fn shown(o: &crate::maps::Obj) -> bool {
-    o.n_obs >= crate::SHOW_OBS && !o.off_desk() && crate::embed::structure(o.id).is_none()
+    o.n_obs >= KNOWN_OBS && !o.off_desk() && crate::embed::structure(o.id).is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::maps::{Crop, Memory};
+
+    /// 세 번째 관측부터 시간표에 있음: 다음 바퀴에 더 봐도 이미 알던 물체
+    #[test]
+    fn an_object_is_known_from_its_third_observation() {
+        let pts: Vec<_> = (0..1000).map(|i| ([0.01 * (i % 10) as f64, 0.01 * (i / 10 % 10) as f64, 0.01 * (i / 100) as f64], [0u8; 3])).collect();
+        let mut m = Memory::new(0.006, 0.04);
+        let known: Vec<bool> = (0..4).map(|i| {
+            m.update("object", 0.9, &pts, 0.3, i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            super::shown(&m.objs[0])
+        }).collect();
+        assert_eq!(known, [false, false, true, true]);
+    }
 }
