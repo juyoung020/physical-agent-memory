@@ -921,8 +921,6 @@ pub struct Memory {
     fast_gone: FastSet<u32>,
     /// 물체가 떠난 자리(시각, 중심, 크기): 옮겨짐 잇기의 옛 자리 · 집게가 쥐어 든 자리. 그 뒤 그 자리에 처음 보인 납작한 조각은 드러난 받침 면([`exposed_support`])
     vacated: Vec<(f64, V3, V3)>,
-    /// 깊이 잡음의 분산(m²): 장면 맞춤이 잰 값, 재기 전에는 깊이 한 단(1 mm)
-    pub depth_noise: f64,
     /// 지금 처리하는 장면의 시각(자세가 바뀐 때)
     pub clock: f64,
     /// 놓은 물체를 본 자리에 맞춘 일이 있었나(뷰어 판을 바로 내게)
@@ -941,7 +939,7 @@ pub struct Memory {
 
 impl Memory {
     pub fn new(vox: f64, sup: f64) -> Memory {
-        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), fast_gone: FastSet::default(), vacated: vec![], depth_noise: 1e-6, clock: 0.0, settled: false, owns: vec![], now: 0.0, intr_bg: None, desk: None, hold_seq: 0 }
+        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), fast_gone: FastSet::default(), vacated: vec![], clock: 0.0, settled: false, owns: vec![], now: 0.0, intr_bg: None, desk: None, hold_seq: 0 }
     }
 
     /// objs 자리가 바뀐 뒤(지우기) id → 자리 표를 다시
@@ -1151,7 +1149,7 @@ impl Memory {
         if self.objs[i].held_seq > 0 && self.objs[i].settle.is_none() && self.objs[i].carry.is_none() && self.objs[i].body.is_some() {
             let o = &self.objs[i];
             let body: Vec<V3> = o.body.iter().flat_map(|b| b.cells.values()).filter(|v| v.n > 0).map(|v| apply(&o.pose, &mean(v))).collect();
-            let j = crate::align::join(&body, &pts.iter().map(|p| p.0).collect::<Vec<_>>(), self.vox, self.depth_noise);
+            let j = crate::align::join(&body, &pts.iter().map(|p| p.0).collect::<Vec<_>>(), self.vox).ok();
             if let Some(j) = j.as_ref().filter(|j| j.moved) {
                 let to = compose(&(j.r, j.t), &o.pose);
                 self.place(i, to);
@@ -1557,43 +1555,6 @@ impl Memory {
         self.moved(i);
     }
 
-    /// 지도 전체를 x → r x + t 로(장면 맞춤이 지도를 관절값 자세들의 평균 자리로 옮길 때, 몇 mm). 쥔 물체는 집게를 따라가므로 둔다
-    pub fn shift_all(&mut self, r: &crate::geom::M3, t: &V3) {
-        let (vox, sup) = (self.vox, self.sup);
-        for i in 0..self.objs.len() {
-            if self.objs[i].carry.is_some() {
-                continue;
-            }
-            self.own_frame(i);
-            // 몸에서 바로 새 자리로(세계 칸을 거듭 옮기면 칸이 성겨짐). 맞추기를 기다리는 물체만 새 자리에서 본 세계 칸을 옮긴다
-            if self.objs[i].settle.is_none() {
-                let to = compose(&(*r, *t), &self.objs[i].pose);
-                self.place(i, to);
-                continue;
-            }
-            let Memory { objs, index, clock, .. } = self;
-            let o = &mut objs[i];
-            for k in o.support.keys() {
-                index.remove(*k, o.id);
-            }
-            let (cells, support) = regrid(&o.cells, &o.support, &(*r, *t), vox, sup);
-            for k in support.keys() {
-                index.add(*k, o.id);
-            }
-            o.shape = o.shape.as_ref().map(|s| s.moved(r, t));
-            (o.cells, o.support) = (std::sync::Arc::new(cells), support);
-            o.pose = compose(&(*r, *t), &o.pose);
-            o.pose_ver += 1;
-            o.pose_t = *clock;
-            o.free.clear();
-            o.free_cam = None;
-            o.dirty = true;
-            o.changed();
-            self.refresh(i);
-            self.moved(i);
-        }
-    }
-
     /// 같은 물건의 조각 drop 을 keep 에 합친다(쥔 자리가 둘 다의 상자 안 등 부르는 쪽이 같은 물건이라 판단): 칸 · 이름 투표 · 관측 · 사진을 합치고
     /// drop 은 지운다. 자리 · 크기 · 이름은 합친 칸으로 다시 잰다(이름 = 합친 투표 1 위)
     pub fn join(&mut self, keep: u32, drop: u32) -> bool {
@@ -1703,7 +1664,7 @@ impl Memory {
     pub fn settle(&mut self, pts: &[(V3, [u8; 3])], look: Option<&crate::ident::Look>, t: f64, vis: impl Fn(&V3) -> crate::settle::See) {
         use crate::geom::*;
         self.now = t;
-        let (vox, noise) = (self.vox, self.depth_noise);
+        let vox = self.vox;
         let obs: Vec<V3> = pts.iter().map(|p| p.0).collect();
         let n = obs.len().max(1) as f64;
         let c: V3 = [0, 1, 2].map(|k| obs.iter().map(|p| p[k]).sum::<f64>() / n);
@@ -1740,9 +1701,12 @@ impl Memory {
                 }
                 crate::settle::Fit::Stay => {
                     // 거칠게 맞은 몸을 본 면에 붙인 뒤에야 새로 본 점을 받는다. 잡음보다 어긋나면 자세를 모르는 것: 더 기다림
-                    let Some(j) = crate::align::join(&car.iter().map(|x| x.0).collect::<Vec<_>>(), &obs, vox, noise) else {
-                        common::info!("{head} 거의 맞지만 면이 어긋남, 더 기다림 | {tried}");
-                        continue;
+                    let j = match crate::align::join(&car.iter().map(|x| x.0).collect::<Vec<_>>(), &obs, vox) {
+                        Ok(j) => j,
+                        Err((off, max, chi)) => {
+                            common::info!("{head} 거의 맞지만 면이 어긋남({:.1} mm > {:.1}, χ² {chi:.1}), 더 기다림 | {tried}", off * 1e3, max * 1e3);
+                            continue;
+                        }
                     };
                     common::info!("{head} 이미 맞음, 끝냄(면에 {:.1} mm 붙임) | {tried}", j.shift * 1e3);
                     o.settle = None;
