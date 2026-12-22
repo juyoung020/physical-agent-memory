@@ -75,6 +75,9 @@ const PAN_STILL: f64 = 100.0;
 const PAN_SETTLE: f64 = 0.15;
 /// 쥠: 닫고 멈춘 집게 부하(held.rs 와 같은 값) 또는 빈손 닫힘보다 벌어진 틱
 const HOLD_LOAD: f64 = 150.0;
+/// 둘레 물체와 먼저 두려는 여유(m): 지도의 자리는 10 mm 쯤 틀린다. 실물 2026-12-22: 벌린 턱이 지도 속 치약에서 몇 mm 옆을 지났고,
+/// 치약은 80 mm 밀려나 있었다. 이 여유로 되는 길이 없으면 여유 없이 다시 찾는다
+const ROOM: f64 = 0.010;
 /// 물체 자리 오차 검사(m): 지도와 실제의 차이(실물 흰 테이프 5 mm)
 const JITTER: f64 = 0.007;
 /// 들어 올리는 높이 · 놓을 때 띄우는 높이(mm)
@@ -198,7 +201,7 @@ fn trimmed(a: &Rect, b: Rect, gap: f64) -> Option<Rect> {
 }
 
 /// 장면 줄: 물체(at 에 놓인 것) + 둘레 물체. 물체와 겹치는 둘레 상자는 겹친 끝만 자르고, 반 넘게 겹치는 것(밑에 깔린 종이 · 잘못 합쳐진 상자)은 빼고 그 번호를 돌려준다
-fn scene(o: &Obj, shape: &str, at: [f64; 2], objs: &[Obj]) -> (String, Vec<String>) {
+fn scene(o: &Obj, shape: &str, at: [f64; 2], objs: &[Obj], pad: f64) -> (String, Vec<String>) {
     let h = (o.top - kin::DESK_Z).max(0.008);
     let r = 0.5 * o.len.max(o.wid);
     let mut s = match shape {
@@ -212,10 +215,11 @@ fn scene(o: &Obj, shape: &str, at: [f64; 2], objs: &[Obj]) -> (String, Vec<Strin
         // 겹친다고 통째로 빼면, 옮기며 쳐도 모른다(실물 2026-12-22: 튜브가 옆의 면도기 · 테이프를 두 번 밀고 감). 단단한 두 물체는
         // 겹칠 수 없으니 겹친 끝만 잘라 남기고, 반 넘게 잘리는 것(밑에 깔린 종이 · 잘못 합쳐진 상자)만 뺀다
         let me = (at, o.yaw, if shape == "ring" { [2.0 * r, 2.0 * r] } else { [o.len, o.wid] });
-        let Some((c, _, [len, wid])) = trimmed(&me, (b.c, b.yaw, [b.len.max(0.005), b.wid.max(0.005)]), JITTER + 0.002) else {
+        let Some(cut) = trimmed(&me, (b.c, b.yaw, [b.len.max(0.005), b.wid.max(0.005)]), JITTER + 0.002) else {
             skipped.push(format!("O{} {}", b.id, b.name));
             continue;
         };
+        let (c, _, [len, wid]) = trimmed(&me, (cut.0, cut.1, cut.2.map(|x| x + 2.0 * pad)), JITTER + 0.002).unwrap_or(cut);
         s += &format!("box {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} 128 128 128 0 other{}\n", c[0], c[1], b.yaw, len, wid, (b.top - kin::DESK_Z).max(0.005), b.id);
     }
     (s, skipped)
@@ -625,7 +629,8 @@ struct After {
 }
 
 /// via_hover: 이미 위에 있어도 HOVER 를 거쳐 감(바로 가는 길이 모두 막혔을 때)
-fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, via_hover: bool) -> Result<Value, Value> {
+/// pad: 둘레 물체를 이만큼(m) 부풀려 검사함(ROOM 으로 먼저, 모두 막히면 0 으로)
+fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, via_hover: bool, pad: f64) -> Result<Value, Value> {
     let t0 = Instant::now();
     let mut laps = Laps { t: t0, ms: Default::default() };
     let opt = |k: &str| v.iter().position(|a| a == k).map(|i| i + 1);
@@ -657,7 +662,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, via_hover: bool
     laps.lap("load");
 
     // 장면: drive 장면 글과 같은 줄(재현용으로 scene.txt 에 남긴다)
-    let (sc, skipped) = scene(o, shape, from, &objs);
+    let (sc, skipped) = scene(o, shape, from, &objs, pad);
     let q_hover = model_q(&robot, &HOVER);
     let scene_txt = dir.join("scene.txt");
     std::fs::write(&scene_txt, format!("q {}\n{sc}", q_hover.map(|x| format!("{x:.6}")).join(" "))).map_err(|e| fail("plan", e.to_string(), "run it from the repository folder"))?;
@@ -814,7 +819,10 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, via_hover: bool
     let chosen = pass.iter().copied().find(|&i| shaken[i] >= 3);
     let Some(i) = chosen else {
         if direct {
-            return job(v, robot_xml, dir, after, true);
+            return job(v, robot_xml, dir, after, true, pad);
+        }
+        if pad > 0.0 {
+            return job(v, robot_xml, dir, after, false, 0.0);
         }
         // 앞 계획부터 처음 걸린 까닭
         let why = (0..plans.len())
@@ -852,7 +860,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, via_hover: bool
     .last()
     .map_or(0.0, |x| x.0);
     let mut out = json!({"ok": true, "object": format!("O{} {}", o.id, o.name), "shape": shape, "from_mm": from.map(|x| (x * 1e3).round()), "to_mm": to.map(|x| (x * 1e3).round()), "grasp": grasp,
-        "clearance_mm": (r.min_clearance * 1e4).round() / 10.0, "closest": format!("{} / {} on {}", r.arm_part, pl.name(r.who), paths[i].1.get(r.segment.max(0) as usize).map_or("", |s| s.as_str())), "shaken_ok": format!("{}/4 (geometric)", shaken[i]), "plans_checked": plans.len(), "start_touching": r.start_overlap, "ignored_neighbours": skipped,
+        "clearance_mm": (r.min_clearance * 1e4).round() / 10.0, "closest": format!("{} / {} on {}", r.arm_part, pl.name(r.who), paths[i].1.get(r.segment.max(0) as usize).map_or("", |s| s.as_str())), "shaken_ok": format!("{}/4 (geometric)", shaken[i]), "plans_checked": plans.len(), "start_touching": r.start_overlap, "ignored_neighbours": skipped, "room_mm": pad * 1e3,
         "start": start_from, "motion_s": (total * 10.0).round() / 10.0, "plan_s": (plan_ms / 100.0).round() / 10.0, "plan_ms": plan_ms, "stages_ms": Value::Object(laps.ms)});
     if !go {
         out["note"] = json!("planned only; add --go to move the real arm");
@@ -1009,7 +1017,7 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> i32 {
             }
             // 다음 작업의 물체를 자리로 주었으면 같은 물체인지 모르니 다시 본 지도를 기다린다
             let after = After { stay: go && next.is_some(), fresh: next.is_some_and(|t| t.get(1) == list[n].get(1) || t.get(1).is_some_and(|x| x.parse::<f64>().is_ok())), again: missed + 1 < tries };
-            let mut r = job(&task, &robot_xml, &dir, after, false).unwrap_or_else(|e| e);
+            let mut r = job(&task, &robot_xml, &dir, after, false, ROOM).unwrap_or_else(|e| e);
             // 계획까지의 실패는 계획 시간, 팔을 움직인 뒤의 실패는 걸린 시간
             if r.get("plan_ms").is_none() {
                 let s = t1.elapsed().as_secs_f64();
@@ -1198,7 +1206,7 @@ mod tests {
     #[test]
     fn scene_drops_what_lies_under_the_target() {
         let o = [obj(1, "tape", [0.37, 0.16], 0.08, 0.08), obj(2, "paper", [0.36, 0.13], 0.1, 0.1), obj(3, "book", [0.15, 0.2], 0.1, 0.1)];
-        let (s, skip) = scene(&o[0], shape_of(&o[0]), o[0].c, &o);
+        let (s, skip) = scene(&o[0], shape_of(&o[0]), o[0].c, &o, 0.0);
         assert_eq!(skip, ["O2 paper"]);
         assert!(s.starts_with("cup 0.3700 0.1600 0.0890") && s.contains("other3") && !s.contains("other2"), "{s}");
     }
@@ -1207,9 +1215,14 @@ mod tests {
     #[test]
     fn scene_keeps_neighbours_beside_a_long_object() {
         let o = [obj(6, "tube", [0.21, 0.085], 0.20, 0.022), obj(12, "razor", [0.21, 0.165], 0.03, 0.08), obj(4, "sheet", [0.28, 0.09], 0.05, 0.05)];
-        let (s, skip) = scene(&o[0], "box", o[0].c, &o);
+        let (s, skip) = scene(&o[0], "box", o[0].c, &o, 0.0);
         assert_eq!(skip, ["O4 sheet"]);
         assert!(s.contains("other12"), "{s}");
+        // 여유를 두면 이웃만 커지고 빠지는 것은 같다
+        let (p, skip) = scene(&o[0], "box", o[0].c, &o, ROOM);
+        assert_eq!(skip, ["O4 sheet"]);
+        let area = |s: &str| s.lines().find(|l| l.ends_with("other12")).map(|l| l.split(' ').collect::<Vec<_>>()).map(|w| w[4].parse::<f64>().unwrap() * w[5].parse::<f64>().unwrap()).unwrap();
+        assert!(area(&p) > 1.3 * area(&s), "{p}");
         assert!((rects_gap(&([0.0, 0.0], 0.0, [0.2, 0.02]), &([0.0, 0.05], 1.5707963, [0.04, 0.1])) - 0.02).abs() < 1e-6);
         // 두 번째로 민 때의 값: 튜브 네모와 끝이 겹친 면도기도 거의 그대로 남는다
         let tube = ([0.2211, 0.0813], 0.3135, [0.2260, 0.0397]);
