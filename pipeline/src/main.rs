@@ -20,6 +20,7 @@ mod ident;
 mod chunks;
 mod kfstore;
 mod maps;
+mod motion;
 #[cfg(feature = "dxrt")]
 mod npu_test;
 mod out;
@@ -479,10 +480,10 @@ struct Clock {
 }
 
 /// 본 스레드 장면 단계(가장 긴 장면이 어디서 오는지 보기)
-const PART_NAMES: [&str; 11] = ["graph", "install", "rb_start", "vo", "map", "obj", "pts", "scene_write", "view_write", "merge", "prune"];
+const PART_NAMES: [&str; 12] = ["graph", "install", "rb_start", "vo", "map", "obj", "motion", "pts", "scene_write", "view_write", "merge", "prune"];
 const NPART: usize = PART_NAMES.len();
 #[derive(Clone, Copy)]
-enum P { Graph, Install, RbStart, Vo, Map, Obj, Pts, Scene, View, Merge, Prune }
+enum P { Graph, Install, RbStart, Vo, Map, Obj, Motion, Pts, Scene, View, Merge, Prune }
 
 impl Clock {
     fn add(&mut self, p: P, c: Instant) {
@@ -1555,6 +1556,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut rb_job: Option<Pending<Rebuilt>> = None;
     let mut rb_cache: Option<std::sync::Arc<RbCache>> = None; // 지난 다시 쌓기의 중간 상태
     let mut lat: Vec<[f32; 4]> = vec![]; // 장면 지연(ms): 받음→분할 끝, 분할 끝→본 스레드가 받음, 본 스레드 처리, 받음→본 스레드 끝
+    let mut motion = motion::Motion::default(); // 움직이는 것(사람이 옮기는 물체)
     let mut carry: Option<Carry> = None; // 집게가 쥔 물체(팔 입력)
     let mut grip: Option<Unmatched> = None; // 쥐었는데 아직 기억에 없는 물체
     // 물체 정체(등뼈 특징 · 트랙): 스트림은 첫 장면 크기로 바로(정체 스레드가 첫 장면부터 특징을 냄), TUM 은 첫 장면에서
@@ -1911,6 +1913,15 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 (write_late, scene_late) = (true, true);
             }
             idn.bind(&looks, &ids, t);
+            // 움직이는 것: 조금 전 빈 곳으로 본 자리에 온 표면(집게 · 손 화소는 빼고)
+            let c_m = Instant::now();
+            if map_ok && w > 0 {
+                motion.frame(t, seq.k, &pwc, &r, (w, h), |i| depth.at(i), |i| cover.as_ref().is_some_and(|c| c[i]) || (!own.is_empty() && slam::stream::self_px(&own, i)),
+                             dets.as_deref().unwrap_or(&[]), &ids);
+            } else {
+                motion.reset();
+            }
+            clock.add(P::Motion, c_m);
             #[cfg(target_arch = "x86_64")]
             if let (true, Some(ds), Some((d, per_m))) = (map_ok && follow::on(), dets.as_deref(), depth.raw_mm()) {
                 follow::key(follow::Shot { t, rgb: rgb.to_vec(), depth: d.to_vec(), per_m, w, h, k: seq.k, r, p: pwc }, ds, &ids, mem.objs.iter().filter(|o| !o.off_desk() && o.carry.is_none() && o.n_obs >= SHOW_OBS).map(|o| (o.id, o.pos)));
@@ -2015,7 +2026,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 bare_saved = mem.bare_len();
                 out::write_owned(&a.out.join("bare.bin"), mem.bare_bytes());
             }
-            timeline.step(&mem, t);
+            timeline.step(&mem, motion.movers(), t);
             let c5 = Instant::now();
             clock.vo += (c2 - c_vo).as_secs_f64();
             clock.map += (c3 - c2).as_secs_f64();
