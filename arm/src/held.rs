@@ -28,7 +28,8 @@ const REAL_WINDOW_S: f64 = 1.5;
 const REAL_STILL: f64 = 0.01;
 /// 쥐는 동안 팔이 서 있음: 닫는 창(REAL_WINDOW_S) 안 팔 관절 5 개가 지금 값에서 이만큼(rad) 안.
 /// 팔이 움직이며 집게를 닫는 것(쉬는 자세로 돌아가며 집게를 쉬는 틱까지 닫음)은 물체에 막힌 것이 아니다
-const REAL_ARM_STILL: f64 = 0.02;
+/// 물체를 물며 팔이 눌리는 만큼은 넘어야 함(실물 2026-12-22, 치약: 팔꿈치 0.025 rad. 0.02 였을 때 이 쥠을 놓쳐 지도가 옛 자리를 내줌)
+const REAL_ARM_STILL: f64 = 0.06;
 /// 쥔 뒤(턱 틈, m): 쥔 틈보다 이만큼 더 좁아지면 놓침(조임 2.5 mm + 1.5 mm), 이만큼 더 넓어지면 놓음
 const REAL_DROP: f64 = 0.004;
 const REAL_OPEN: f64 = 0.008;
@@ -254,6 +255,20 @@ mod tests {
         // 쥠 → 들고 가는 동안 유지 → 미끄러져 빈손 틈(1341)이 되면 끝
         assert_eq!(run(&[1855.0, 1600.0, 1360.0, 1360.0, 1359.0, 1361.0, 1341.0], 216.0), [false, false, false, true, true, true, false]);
         assert!(run(&[1855.0, 1600.0, 1341.0, 1341.0, 1341.0], 72.0).iter().all(|h| !h));
+    }
+
+    /// 치약(실물 2026-12-22): 물며 팔꿈치가 16 틱 눌려도 쥠, 팔이 크게 움직이며 닫는 것은 쥠이 아님
+    #[test]
+    fn arm_pressed_by_the_grasp_still_holds() {
+        let (c, tcp) = (cam(), Pose { r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], p: [0.1, 0.0, 0.05] });
+        let rad = |t: f64| kin::GRIP_RAD0 + (t - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0;
+        let pads: Vec<(f64, f64)> = (0..=40).map(|k| kin::GRIP_RAD0 + 0.05 * k as f64).map(|a| (a, (a - kin::GRIP_RAD0).to_degrees() * 0.0012)).collect();
+        let run = |elbow: f64| {
+            let mut tr = RealTracker::new(pads.clone());
+            [2482.0, 2122.0, 1591.0, 1360.0, 1359.0, 1359.0].iter().enumerate().any(|(k, t)| tr.update(k as f64 * 0.2, &[0.0, 0.0, elbow * k as f64 / 5.0, 0.0, 0.0, rad(*t)], Some(192.0), &c, &tcp).is_some())
+        };
+        assert!(run(0.025));
+        assert!(!run(0.5));
     }
 
     /// 무른 튜브(실물 2026-12-22): 1383 틱에 쥐고 들리며 1350 까지 눌려도 쥔 것, 빈손 자리 1341 까지 닫히면 놓침

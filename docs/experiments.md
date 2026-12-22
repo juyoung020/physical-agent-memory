@@ -33,7 +33,9 @@ sequence: 7 moved, 7 removed, 6 added, 1 swapped. In `dynamic2` the moves happen
 | moved / removed / added / swapped, found | n/a | 2/7 · 4/7 · 5/6 · 0/1 | 2/7 · 4/7 · 6/6 · 0/1 |
 | moved / removed / added / swapped, false | n/a | 1 · 7 · 14 · 0 | 1 · 8 · 14 · 0 |
 | false changes | 4 | n/a | n/a |
-| moving objects P / R / F1 | n/a | n/a | 0.792 / 0.720 / 0.754 (175, 46, 68) |
+| one id per object: IDF1 | 0.649 | 0.614 | 0.615 |
+| one id per object: HOTA (DetA / AssA) | 0.559 (0.396 / 0.814) | 0.530 (0.382 / 0.758) | 0.532 (0.383 / 0.762) |
+| id switches | 28 | 49 | 49 |
 | moving false alarms (frames) | 6 | 12 | n/a |
 | class check: static F1 · change F1 (names must match too) | 0.290 · n/a | 0.236 · 0.211 | 0.243 · 0.205 |
 | reaction time, median of the found changes | n/a | 20.8 s | 17.1 s |
@@ -47,7 +49,37 @@ All three sequences together: static F1 0.831, change F1 0.418 (P 0.338, R 0.548
   static precision (0.904 → 0.843, mostly objects where there is none).
 - Reaction time counts from the first frame in which any part of the change is visible, also far away.
 - Class check uses our own names without a list of synonyms.
+- IDF1, HOTA and id switches come from the submitted files alone. In every frame the map held at that moment is compared with the
+  scored objects visible in it. A map object matches by its reported centre, at similarity 0.5 where the scorer stops accepting a
+  pair; map objects at an object that is out of view are not judged, and a second map object on one object is an error. The numbers
+  equal those of TrackEval on the same matches. All three sequences together, by what happened to the object:
+
+  | | all | unchanged | moved | swapped | removed | added |
+  |---|---|---|---|---|---|---|
+  | IDF1 | 0.625 | 0.640 | 0.532 | 0.391 | 0.741 | 0.789 |
+  | HOTA | 0.540 | 0.546 | 0.540 | 0.426 | 0.662 | 0.712 |
+  | AssA | 0.778 | 0.806 | 0.436 | 0.357 | 0.794 | 0.849 |
+  | id switches | 126 | 94 | 27 | 4 | 0 | 1 |
 - The constants of the moving rule and the "known from the 3rd observation" rule were picked on release v1, which is the same office.
+
+### What the present masks allow
+
+Every stored mask that lies at least half on one true object is given to that object, masks on the background are dropped, and the
+official scorer judges the resulting map, all three sequences together. So this is build 06964b8 with perfect assignment.
+
+| perfect assignment of | known after | static F1 | change P / R / F1 | moved | removed | added | swapped | false on static |
+|---|---|---|---|---|---|---|---|---|
+| the masks the map used | 3 frames | 0.865 | 0.571 / 0.857 / 0.686 | 12/14 | 10/14 | 12/12 | 2/2 | 7 |
+| the masks the map used | 1 frame | 0.880 | 0.750 / 0.857 / 0.800 | 12/14 | 10/14 | 12/12 | 2/2 | 0 |
+| all masks within 4 m | 3 frames | 0.865 | 0.526 / 0.952 / 0.678 | 14/14 | 12/14 | 12/12 | 2/2 | 11 |
+| all masks within 4 m | 1 frame | 0.857 | 0.702 / 0.952 / 0.808 | 14/14 | 12/14 | 12/12 | 2/2 | 0 |
+| all masks, any distance | 1 frame | 0.789 | 0.452 / 0.667 / 0.538 | 9/14 | 8/14 | 9/12 | 2/2 | 0 |
+
+- This is not a strict upper bound: an object's place is the plain centre of its points, and a better one could gain a little.
+- Masks within 4 m allow 40 of the 42 changes. The other two are one removed box, in both sequences.
+- Waiting for three frames before an object counts as known costs 0.11 of change F1 with the used masks. Counting it from the first
+  frame is free here only because background masks were dropped with the ground truth.
+- The false "added" that remain are all unchanged objects without a usable mask in the first lap.
 
 ### Where the changes are lost (v2)
 
@@ -114,12 +146,12 @@ Object ids were matched to the ground truth partly through a reconstructed log.
 
 Rule: a surface that appears where depth saw empty space within the last 1.5 s is moving. It uses no masks and no ids.
 
-| | P | R | F1 | false alarms on `static` |
-|---|---|---|---|---|
-| chaining detections by place (v1) | 0.058 | 0.046 | 0.051 | 165 |
-| surface in space seen empty (v1) | 0.907 | 0.670 | 0.771 | 0 |
-| the same rule and constants on v2 | 0.803 | 0.720 | 0.759 | 6 |
-| the same with masks: movers named by map object | 0.792 | 0.720 | 0.754 | 6 |
+| | P | R | false alarms on `static` |
+|---|---|---|---|
+| chaining detections by place (v1) | 0.058 | 0.046 | 165 |
+| surface in space seen empty (v1) | 0.907 | 0.670 | 0 |
+| the same rule and constants on v2 | 0.803 | 0.720 | 6 |
+| the same with masks: movers named by map object | 0.792 | 0.720 | 6 |
 
 - Real desk, recordings with the D435 on the moving arm: 1.0 % of 6430 frames carry a false mark, most of them depth errors below
   the desk. A tube carried by the gripper is not marked, because depth is missing between the jaws; the gripper state covers that case.

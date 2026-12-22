@@ -101,7 +101,7 @@ fn relations_gap(objs: &[Node], next_gap: f64) -> Vec<Rel> {
         out.push((o.id, "held_by", GRIPPER.to_string()));
     }
     // 받침: 그릇 안(in) > 다른 물체 위(on, 윗면이 가장 높은 것) > 받침면 위
-    let mut parent: HashMap<u32, String> = HashMap::new();
+    let mut parent: HashMap<u32, u32> = HashMap::new();
     for a in &on_desk {
         let mut best: Option<(&'static str, f64, u32)> = None;
         for b in &on_desk {
@@ -126,12 +126,11 @@ fn relations_gap(objs: &[Node], next_gap: f64) -> Vec<Rel> {
         match best {
             Some((k, _, b)) => {
                 out.push((a.id, k, obj_node(b)));
-                parent.insert(a.id, obj_node(b));
+                parent.insert(a.id, b);
             }
             // 밑에 받칠 물체가 없으면 받침면 위(물체는 뜨지 않는다: 집게 · 손 뒤로 윗부분만 보여 밑이 떠 보이는 물체도)
             None => {
                 out.push((a.id, "on", SURFACE.to_string()));
-                parent.insert(a.id, SURFACE.to_string());
             }
         }
     }
@@ -140,8 +139,8 @@ fn relations_gap(objs: &[Node], next_gap: f64) -> Vec<Rel> {
     let mut pairs = vec![];
     for (i, a) in on_desk.iter().enumerate() {
         for b in &on_desk[i + 1..] {
-            let holds = |x: &Node, y: &Node| parent.get(&x.id) == Some(&obj_node(y.id));
-            if !holds(a, b) && !holds(b, a) && a.gap(b) <= next_gap {
+            let holds = |x: &Node, y: &Node| parent.get(&x.id) == Some(&y.id);
+            if a.gap(b) <= next_gap && !holds(a, b) && !holds(b, a) {
                 pairs.push((a.gap(b), a.id.min(b.id), a.id.max(b.id)));
             }
         }

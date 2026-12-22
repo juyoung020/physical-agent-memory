@@ -99,8 +99,9 @@ const HOVER: [f64; 6] = [1871.0, 1507.0, 2053.0, 3109.0, 1004.0, GRIP_CLEAR];
 const GRIP_SPEED: f64 = 600.0;
 /// 쥐기 · 놓기 구간에서 두 턱 패드가 책상에 들어가도 되는 깊이(m): 턱은 책상 2 mm 위에서 닫고, 닫는 턱이 원호로 책상을 스친다
 const PAD_DESK: f64 = 0.003;
-/// 후보: 기울기(도), 기울기마다 수
-const TILTS: [f64; 2] = [35.0, 15.0];
+/// 후보: 기울기(도), 기울기마다 수. 관절이 5 개라 기울일수록 집게를 돌릴 수 있는 방향이 줄어든다(닫는 축이 팔 방향에 묶임):
+/// 비스듬히 놓인 납작한 것(치약, 48°)은 곧게 내려가야만 짧은 쪽을 쥔다
+const TILTS: [f64; 5] = [35.0, 25.0, 15.0, 7.0, 0.0];
 const N_CAND: usize = 40;
 
 /// 같은 이름의 두 물체 중심이 이보다 가까우면(m) 한 물건
@@ -274,7 +275,10 @@ fn ways(robot: &Robot, cand: &Value, from: [f64; 2], to: [f64; 2], turn: f64) ->
     let rz: M3 = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
     let r2 = kin::mm(&rz, &base.r);
     let rel = kin::mv(&rz, [base.p[0] - from[0], base.p[1] - from[1], 0.0]);
-    let at = [to[0] + rel[0], to[1] + rel[1], base.p[2]];
+    // 닫는 턱은 물체를 고정 턱에 닿을 때까지 민다: 쥔 물체는 계획한 자리보다 닫는 축(고정 → 움직이는 턱) 반대로 턱 여유만큼 가 있다.
+    // 그만큼 더 가서 놓는다(실물 2026-12-22, 33 번: 놓인 자리가 닫는 축으로 10–20 mm 치우치고 옆으로는 몇 mm)
+    let slid = slide(cand).map_or([0.0; 3], |d| kin::mv(&rz, d));
+    let at = [to[0] + rel[0] + slid[0], to[1] + rel[1] + slid[1], base.p[2]];
     // 턱이 책상을 긁지 않게 2 mm 위에서 닫는다
     let (down, e0) = ik(robot, up(base.p, 2.0), &base.r, &g0);
     let (lift, e1) = ik(robot, up(base.p, 2.0 + LIFT), &base.r, &down);
@@ -514,9 +518,17 @@ fn segment(dest: &str, phase: u8) -> ([i32; 2], f64, i32) {
         (1, "lift" | "lower") => ([0, 1], PAD_DESK, 0),
         (1, "above") => ([0, 1], 0.0, 0),
         (1, _) => ([0, 1], PAD_DESK, -1),
-        (_, "back") => ([0, -1], PAD_DESK, -1),
+        // 놓은 물체에는 고정 턱이 붙어 있다: 곧게 위로 물러나는 동안은 뺀다
+        (_, "back") => ([0, 1], PAD_DESK, -1),
         _ => ([0, -1], 0.0, -1),
     }
+}
+
+/// 닫을 때 물체가 고정 턱 쪽으로 밀리는 만큼을 되돌리는 옮김(m, 책상 위 방향): 닫는 축 × 턱 여유
+fn slide(cand: &Value) -> Option<V3> {
+    let u = cand["close_dir"].as_array().filter(|a| a.len() == 3)?;
+    let m = cand["margin_mm"].as_f64()? / 1e3;
+    Some([u[0].as_f64()? * m, u[1].as_f64()? * m, 0.0])
 }
 
 /// 경유점 목록 → 스윕 경로(모델 관절각)와 구간 이름
@@ -808,28 +820,38 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, via_hover: bool
     let held_at = |n: &'static str, x: &[f64; 6]| -> Way { (n, [x[0], x[1], x[2], x[3], x[4], w[k(n)].1[5]]) };
     send(&mut arm, &[held_at("close", &down), held_at("hold", &down)], false, Some(o.id)).map_err(|e| stop("grasp", e))?;
     let (ok, g0, load) = held(&mut arm).map_err(|e| stop("grasp", e))?;
-    if !ok {
-        // 빈손으로 닫힌 것: 그 틱이 오늘의 빈손 닫힘
-        crate::held::save_grip_empty(g0, "pam-arm move closed on nothing");
-        let mut b = vec![("open", w[k("down")].1), ("pre", w[k("pre")].1)];
+    // 놓침(빈 곳을 쥠 · 들다 미끄러짐): 벌리고 물러나, 더 해 볼 수 있으면 그 자리를 바라보고 아니면 쉬러 간다
+    let missed = |arm: &mut Tcp, at: &str, why: String| -> Value {
+        let mut open = w[k(at)].1;
+        open[5] = w[k("pre")].1[5];
+        let mut b = vec![("open", open), ("pre", w[k("pre")].1)];
         if after.again {
             // 밀렸을 수 있으니 둘레까지 보이게
             let q = look_at(&robot, from, o.len.max(o.wid) / 2.0 + 0.02);
             b.extend([("look", q), ("look", q)]);
-            send(&mut arm, &b, false, None).map_err(|e| stop("home", e))?;
-            let mut e = fail("grasp", format!("the jaws closed on nothing (tick {g0:.0}, load {load:.0})"), "");
-            e["looking"] = json!({"id": o.id, "name": o.name, "from": from, "since": crate::source::now() - LOOK_SEEN});
-            return Err(e);
+        } else {
+            b.extend(home_ways());
         }
-        b.extend(home_ways());
-        send(&mut arm, &b, true, None).map_err(|e| stop("home", e))?;
-        return Err(fail("grasp", format!("the jaws closed on nothing (tick {g0:.0}, load {load:.0}); the arm is back at rest"), "let the camera see the object again (its place on the map may be off), then retry"));
+        if let Err(e) = send(arm, &b, !after.again, None) {
+            return stop("home", e);
+        }
+        if after.again {
+            let mut e = fail("grasp", why, "");
+            e["looking"] = json!({"id": o.id, "name": o.name, "from": from, "since": crate::source::now() - LOOK_SEEN});
+            return e;
+        }
+        fail("grasp", format!("{why}; the arm is back at rest"), "let the camera see the object again (its place on the map may be off), then retry")
+    };
+    if !ok {
+        // 빈손으로 닫힌 것: 그 틱이 오늘의 빈손 닫힘
+        crate::held::save_grip_empty(g0, "pam-arm move closed on nothing");
+        return Err(missed(&mut arm, "down", format!("the jaws closed on nothing (tick {g0:.0}, load {load:.0})")));
     }
     send(&mut arm, &w[k("lift")..=k("lift")], false, Some(o.id)).map_err(|e| stop("carry", e))?;
     // 든 뒤 집게가 빈손 닫힘까지 닫혔으면 미끄러져 놓친 것. 조금 더 닫힌 것은 무른 물체가 눌린 것(튜브: 1358 → 1349 로 쥔 채 들림, 손목 사진)
     let g1 = arm.state().map_err(|e| stop("carry", e))?[5];
     if g1 < g0 - 8.0 && g1 <= crate::held::grip_empty_tick() + crate::held::DROP_OVER_EMPTY {
-        return Err(stop("carry", format!("the object slipped while lifting (gripper tick {g0:.0} → {g1:.0})")));
+        return Err(missed(&mut arm, "lift", format!("the object slipped while lifting (gripper tick {g0:.0} → {g1:.0})")));
     }
     // 놓을 때는 처짐을 바로잡지 않는다: 물체가 책상에 닿아 있어 나아지지 않았다(실물: 6 → 6, 8 → 11 mm)
     send(&mut arm, &w[k("above")..], false, Some(o.id)).map_err(|e| stop("carry", e))?;
@@ -1162,6 +1184,13 @@ mod tests {
     }
 
     #[test]
+    fn slide_is_the_jaw_margin_along_the_closing_axis() {
+        let d = slide(&json!({"close_dir": [0.0, -1.0, 0.0], "margin_mm": 15.0})).unwrap();
+        assert!((d[1] + 0.015).abs() < 1e-9 && d[0] == 0.0 && d[2] == 0.0);
+        assert!(slide(&json!({"margin_mm": 15.0})).is_none());
+    }
+
+    #[test]
     fn times_keep_the_joint_speed() {
         let w: Vec<Way> = vec![("pre", [2387.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0]), ("close", [2387.0, 1300.0, 2800.0, 2810.0, 2072.0, 1333.0])];
         let t = timed(&[2047.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0], &w);
@@ -1179,12 +1208,12 @@ mod tests {
         let w: Vec<Way> = names.iter().map(|n| (*n, UP)).collect();
         let (p, seg) = sweep_path(&robot, &w, -1);
         assert_eq!(seg[3], "pre → down");
-        // 잡기 전: 놓인 대상(1)만 뺌, 쥔 동안: 둘 다 빼고 들 때 대상(0)을 집게에 매닮, 놓은 뒤: 옛 자리 대상(0)만 뺌
+        // 잡기 전: 놓인 대상(1)만 뺌, 쥔 동안: 둘 다 빼고 들 때 대상(0)을 집게에 매닮, 놓고 곧게 물러나는 동안 둘 다, 그 뒤: 옛 자리 대상(0)만 뺌
         assert_eq!((p.skip[3], p.carry[3], p.pad_desk[3]), ([1, -1], -1, PAD_DESK));
         assert_eq!((p.skip[6], p.carry[6]), ([0, 1], 0));
         assert_eq!((p.skip[7], p.carry[7], p.pad_desk[7]), ([0, 1], 0, 0.0));
         assert_eq!((p.skip[9], p.carry[9]), ([0, 1], -1));
-        assert_eq!((p.skip[10], p.skip[13]), ([0, -1], [0, -1]));
+        assert_eq!((p.skip[10], p.skip[13]), ([0, 1], [0, -1]));
         // 쉬는 자세를 떠나고 돌아오는 구간은 턱이 책상에 얹혀도 된다
         assert_eq!((p.pad_desk[0], p.pad_desk[1], p.pad_desk[13]), (PAD_DESK, 0.0, PAD_DESK));
     }
