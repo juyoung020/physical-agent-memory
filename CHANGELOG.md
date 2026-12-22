@@ -208,6 +208,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Changed
 - `pam-arm live` keeps the point map at 1 mm instead of 2 mm (about three times the points), drawn as 1.5 mm discs: the desk shows no gaps and finer detail.
 - Whether a large object's place is empty is judged on cells picked by their position, so the result is the same whatever order they were stored in.
+- Replays of room-size recordings run more than twice as fast (Office, 946 frames: 131 → 58 s) with the same result: masks are lifted side by side, and relations, tracks, moving surfaces and merges no longer repeat work.
 - Linking moved objects takes half the time: appearance vectors are compared 32 numbers at a time.
 - The object step on room-size scenes is about 16 times faster (Office, first 150 frames: 588 → 36 ms a frame), with the same map.
 - `pam-arm move` corrects the arm's sag before it closes the jaws: the gripper tip was 12–15 mm from the planned grasp and is about 5 mm from it after one correction (0.3 s).

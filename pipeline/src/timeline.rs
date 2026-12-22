@@ -62,6 +62,11 @@ impl Timeline {
         self.n_in += 1;
     }
 
+    /// 시각 t 장면의 번호
+    pub fn frame_no(&self, t: f64) -> usize {
+        if self.times.is_empty() { self.n_in.saturating_sub(1) } else { self.times.partition_point(|&x| x < t - 1e-6) }
+    }
+
     /// 시각 t 장면을 처리한 뒤의 지도: 바뀌었으면 적는다. moving = 1: 집게가 쥔 물체, 그리고 움직이는 것(motion.rs)을 지금 자리에
     /// (지도에 아직 없거나 안 낸 것도)
     pub fn step(&mut self, mem: &Memory, movers: &[crate::motion::Mover], t: f64) {
@@ -74,7 +79,7 @@ impl Timeline {
         if same || (self.last.is_none() && cur.is_empty()) {
             return;
         }
-        let frame = if self.times.is_empty() { self.n_in.saturating_sub(1) } else { self.times.partition_point(|&x| x < t - 1e-6) };
+        let frame = self.frame_no(t);
         if cur.is_empty() {
             writeln!(self.out, "{frame},,,,,,").unwrap();
         }

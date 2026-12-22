@@ -4,6 +4,7 @@
 //! 바로 앞 장면에서도 같은 자리에 표면이 있었으면 이미 멈춘 것. 가려져 있었거나 화면 밖이던 자리는 모르는 자리라 움직임으로 치지 않는다.
 //! 카메라가 지나가며 물체의 한쪽만 보여도(보이는 중심이 흘러도) 표면은 세계에서 제자리이므로 걸리지 않고, 분할 마스크 · 물체 번호 · 트랙에 기대지 않는다.
 use crate::geom::{M3, V3, norm, sub};
+use rayon::prelude::*;
 use std::collections::VecDeque;
 
 /// 견주는 앞 장면: 이 시간(s) 안
@@ -79,7 +80,7 @@ impl Motion {
 
     /// 장면 하나: k = (fx, fy, cx, cy), r = 카메라 → 세계, skip = 보지 않을 화소(집게 · 손), dets · ids = 이 장면 마스크와 그 관측이 들어간 지도 물체
     #[allow(clippy::too_many_arguments)]
-    pub fn frame(&mut self, t: f64, k: [f64; 4], p: &V3, r: &M3, (w, h): (usize, usize), depth: impl Fn(usize) -> f32, skip: impl Fn(usize) -> bool,
+    pub fn frame(&mut self, t: f64, k: [f64; 4], p: &V3, r: &M3, (w, h): (usize, usize), depth: impl Fn(usize) -> f32 + Sync, skip: impl Fn(usize) -> bool + Sync,
                  dets: &[crate::seg::Det], ids: &[Option<u32>]) {
         if self.wh != (w, h) || self.shots.back().is_some_and(|s| s.t > t) {
             self.reset();
@@ -88,7 +89,7 @@ impl Motion {
         while self.shots.front().is_some_and(|s| t - s.t > WINDOW_S + 1e-6) {
             self.shots.pop_front();
         }
-        let z: Vec<f32> = (0..w * h).map(&depth).collect();
+        let z: Vec<f32> = (0..w * h).into_par_iter().with_min_len(w).map(&depth).collect();
         let blobs = self.blobs(t, k, p, r, &z, skip);
         self.name(t, blobs, &z, dets, ids);
         if self.shots.back().is_none_or(|s| t - s.t >= GAP_S - 1e-6) {
@@ -97,7 +98,7 @@ impl Motion {
     }
 
     /// 움직이는 화소 덩어리(3×3 열기, 8 이웃): 화소 자리와 세계 점 중앙값
-    fn blobs(&self, t: f64, k: [f64; 4], p: &V3, r: &M3, z: &[f32], skip: impl Fn(usize) -> bool) -> Vec<(Vec<u32>, V3)> {
+    fn blobs(&self, t: f64, k: [f64; 4], p: &V3, r: &M3, z: &[f32], skip: impl Fn(usize) -> bool + Sync) -> Vec<(Vec<u32>, V3)> {
         let (w, h) = self.wh;
         // 지금 카메라 → 앞 장면 카메라(새 장면부터): 회전 · 자리
         let refs: Vec<(&Shot, [[f32; 3]; 3], [f32; 3])> = self.shots.iter().rev().filter(|s| t - s.t >= GAP_S - 1e-6).map(|s| {
@@ -106,10 +107,9 @@ impl Motion {
             (s, a, std::array::from_fn(|i| (0..3).map(|n| s.r[n][i] * d[n]).sum::<f64>() as f32))
         }).collect();
         let [fx, fy, cx, cy] = k.map(|v| v as f32);
-        let mut on = vec![false; w * h];
-        for (i, &z) in z.iter().enumerate() {
+        let on: Vec<bool> = z.par_iter().with_min_len(w).enumerate().map(|(i, &z)| {
             if z <= 0.0 || z > FAR {
-                continue;
+                return false;
             }
             let c = [((i % w) as f32 - cx) / fx * z, ((i / w) as f32 - cy) / fy * z, z];
             let reach = POSE_M * fx / z;
@@ -138,11 +138,11 @@ impl Motion {
                     break;
                 }
             }
-            on[i] = empty && !skip(i);
-        }
+            empty && !skip(i)
+        }).collect();
         let (all, any) = (|m: &[bool], i: usize| near(i, w, h).is_some_and(|mut n| n.all(|j| m[j])), |m: &[bool], i: usize| near(i, w, h).is_some_and(|mut n| n.any(|j| m[j])));
-        let core: Vec<bool> = (0..w * h).map(|i| on[i] && all(&on, i)).collect();
-        let mut open: Vec<bool> = (0..w * h).map(|i| on[i] && any(&core, i)).collect();
+        let core: Vec<bool> = (0..w * h).into_par_iter().with_min_len(w).map(|i| on[i] && all(&on, i)).collect();
+        let mut open: Vec<bool> = (0..w * h).into_par_iter().with_min_len(w).map(|i| on[i] && any(&core, i)).collect();
         let mut out = vec![];
         for i in 0..w * h {
             if !std::mem::take(&mut open[i]) {
@@ -221,15 +221,15 @@ fn near(i: usize, w: usize, h: usize) -> Option<impl Iterator<Item = usize>> {
 
 /// RADII 마다 (2r+1)² 창 안에서 가장 가까운 깊이. 바로 이웃에 빈 화소가 있거나 가장자리면 0 = 모름(스테레오 깊이는 빈 곳 둘레에서 틀림)
 fn nearest(z: &[f32], w: usize, h: usize) -> Vec<Vec<f32>> {
-    let known: Vec<bool> = (0..w * h).map(|i| near(i, w, h).is_some_and(|mut n| n.all(|j| z[j] > 0.0))).collect();
+    let known: Vec<bool> = (0..w * h).into_par_iter().with_min_len(w).map(|i| near(i, w, h).is_some_and(|mut n| n.all(|j| z[j] > 0.0))).collect();
     let mut m: Vec<f32> = z.iter().map(|&z| if z > 0.0 { z } else { f32::INFINITY }).collect();
     let mut a = 0; // m 의 창 반지름
     RADII.iter().map(|&r| {
         // 반지름 a 창 네(처음은 아홉) 개를 겹쳐 반지름 r 창
         let off: &[isize] = if a == 0 { &[-1, 0, 1] } else { &[-(a as isize), a as isize] };
         let at = |v: usize, d: isize, n: usize| (v as isize + d).clamp(0, n as isize - 1) as usize;
-        let row: Vec<f32> = (0..w * h).map(|i| off.iter().map(|&d| m[i / w * w + at(i % w, d, w)]).fold(f32::INFINITY, f32::min)).collect();
-        m = (0..w * h).map(|i| off.iter().map(|&d| row[at(i / w, d, h) * w + i % w]).fold(f32::INFINITY, f32::min)).collect();
+        let row: Vec<f32> = (0..w * h).into_par_iter().with_min_len(w).map(|i| off.iter().map(|&d| m[i / w * w + at(i % w, d, w)]).fold(f32::INFINITY, f32::min)).collect();
+        m = (0..w * h).into_par_iter().with_min_len(w).map(|i| off.iter().map(|&d| row[at(i / w, d, h) * w + i % w]).fold(f32::INFINITY, f32::min)).collect();
         a = r;
         m.iter().zip(&known).map(|(&z, &k)| if k { z } else { 0.0 }).collect()
     }).collect()
