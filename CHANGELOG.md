@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm move` checks every neighbour that does not overlap the object. A long object was taken as a circle of its length, so things beside it were left out of the collision check: carrying a 200 mm tube pushed a razor and a tape roll about 70 mm aside.
 - New arm calibration (joint zeros, and the height of the base over the desk as `base_z_m`): the same point seen from different poses lands 2.8 to 3.0 mm apart instead of 4.8 to 5.9 mm. The arm model of the collision checks and the viewer's arm stand at the calibrated height too.
 - `pam-arm move` sets objects down where asked: the closing jaw pushes the object against the fixed one by the 15 mm clearance, and that slide is now added to the goal. A toothpaste sachet moved to the same five places landed 1 to 8 mm off by the map, before 12 to 19 mm.
 - `pam-arm move` tries five approach tilts from 35° to straight down instead of two, so a flat object lying askew (a toothpaste sachet) can be grasped across its narrow side; an object that slips while being lifted is grasped once more like a missed one, and the arm no longer stays standing with torque on. A grasp that presses the arm a little is now reported as held, so the map moves the object with it.
