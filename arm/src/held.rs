@@ -35,6 +35,8 @@ const REAL_OPEN: f64 = 0.008;
 const REAL_DROP_FRAC: f64 = 0.5;
 /// 놓침 · 미끄러짐: 빈손 닫힘(grip_empty_tick) + 이만큼(틱) 안까지 닫힘. 빈손 닫힘 흩어짐 1339–1342(2026-12-22)
 pub const DROP_OVER_EMPTY: f64 = 4.0;
+/// 쥔 각에서 이만큼(rad, 98 틱) 넘게 더 닫히면 다른 쥠. 실물 2026-12-22: 무른 튜브가 눌린 것 33 틱, 허공에서 오므린 뒤 테이프를 쥔 것 491 틱
+const RECLOSE: f64 = 0.15;
 
 /// kin 카메라 자세(MuJoCo 틀: x 오른쪽, y 위, z 뒤) → OpenCV 틀(x 오른쪽, y 아래, z 앞) 회전
 pub fn cv_rot(c: &Pose) -> M3 {
@@ -136,8 +138,8 @@ pub fn save_grip_empty(tick: f64, how: &str) -> bool {
 pub struct RealTracker {
     /// 최근 집게 각 · 팔 관절(시각, rad)
     hist: std::collections::VecDeque<(f64, f64, [f64; 5])>,
-    /// 쥔 자리(물체 → 카메라)와 쥔 때 턱 틈(m)
-    held: Option<(Grasp, f64)>,
+    /// 쥔 자리(물체 → 카메라), 쥔 때 턱 틈(m)과 집게 각(rad)
+    held: Option<(Grasp, f64, f64)>,
     /// 집게 각(rad) → 두 패드 틈(m) 표(drive::pad_gaps, 팔 메쉬에서 잰 것), 각 오름차순
     pads: Vec<(f64, f64)>,
     /// 서보 서버가 실은 hold_id(`pam-arm move` 가 쥐는 기억 물체 번호): 쥐는 순간 있으면 그 번호를 Grasp.id 로(받는 쪽은 GRASP_MEM_ID 비트로 안다)
@@ -175,9 +177,10 @@ impl RealTracker {
         let gap = self.gap(g);
         let at = |tick: f64| kin::GRIP_RAD0 + (tick - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0;
         // 놓침: 틈이 쥔 때보다 줄고, 빈손 닫힘 자리까지 닫혔을 때만. 무른 물체는 쥔 채 눌려 틈이 준다(튜브 1383 → 1350 틱, 빈손 1341)
-        let dropped = |w0: f64| gap < w0 - REAL_DROP.min((w0 - self.gap(kin::GRIP_RAD0)) * REAL_DROP_FRAC) && g <= at(self.empty_tick + DROP_OVER_EMPTY);
+        // 쥔 각보다 RECLOSE 넘게 더 닫힌 것은 눌린 것이 아니라 새로 닫는 것(허공에서 오므린 것을 쥠으로 본 뒤 진짜로 쥠): 풀고 다시 본다
+        let dropped = |w0: f64, g0: f64| g < g0 - RECLOSE || gap < w0 - REAL_DROP.min((w0 - self.gap(kin::GRIP_RAD0)) * REAL_DROP_FRAC) && g <= at(self.empty_tick + DROP_OVER_EMPTY);
         match self.held {
-            Some((_, w0)) if dropped(w0) || gap > w0 + REAL_OPEN => self.held = None,
+            Some((_, w0, g0)) if dropped(w0, g0) || gap > w0 + REAL_OPEN => self.held = None,
             Some(_) => {}
             None => {
                 let top = self.hist.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
@@ -189,11 +192,11 @@ impl RealTracker {
                     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
                     let mut gr = in_camera(cam, &i3, tcp.p);
                     gr.id = self.hold_id.and_then(|x| u32::try_from(x).ok()).filter(|&x| x != GRASP_ANY).unwrap_or(GRASP_ANY);
-                    self.held = Some((gr, gap));
+                    self.held = Some((gr, gap, g));
                 }
             }
         }
-        self.held.map(|(grasp, _)| Held { grasp, half: REAL_HALF })
+        self.held.map(|(grasp, ..)| Held { grasp, half: REAL_HALF })
     }
 }
 
@@ -273,6 +276,30 @@ mod tests {
             assert!(step(k, 144.0), "{k}");
         }
         assert!(!step(1341.0, 60.0));
+    }
+
+    /// 위에서 출발하며 허공에서 집게를 오므린 것(2064 → 1849)을 쥠으로 보았어도, 그 뒤 진짜로 쥔 테이프(1358)는 그 번호로 새로 쥠
+    #[test]
+    fn real_grasp_replaces_a_partial_close_in_the_air() {
+        let (c, tcp) = (cam(), Pose { r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], p: [0.1, 0.0, 0.05] });
+        let rad = |t: f64| kin::GRIP_RAD0 + (t - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0;
+        let pads: Vec<(f64, f64)> = (0..=40).map(|k| -0.1745 + 0.05 * k as f64).map(|a| (a, ((a + 0.1745).to_degrees() * 0.0012).max(0.0))).collect();
+        let mut tr = RealTracker::new(pads);
+        tr.empty_tick = 1341.0;
+        let mut t = 0.0;
+        let mut feed = |tr: &mut RealTracker, tick: f64, load: f64| {
+            t += 0.1;
+            tr.update(t, &[0.0, 0.0, 0.0, 0.0, 0.0, rad(tick)], Some(load), &c, &tcp).map(|h| h.grasp.id)
+        };
+        for k in [2064.0, 1950.0, 1849.0, 1849.0, 1849.0] {
+            feed(&mut tr, k, 56.0);
+        }
+        tr.hold_id = Some(19);
+        let mut last = None;
+        for k in [1849.0, 1700.0, 1500.0, 1358.0, 1358.0, 1358.0] {
+            last = feed(&mut tr, k, 208.0);
+        }
+        assert_eq!(last, Some(19));
     }
 
     #[test]

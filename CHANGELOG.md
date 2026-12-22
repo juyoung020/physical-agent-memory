@@ -371,6 +371,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Fixed
 - The live map keeps a soft object in the gripper while it is squeezed flatter (a tube, 1383 → 1350 ticks): it was taken for dropped, and the moved tube stayed on the map at its old place as well. Dropped now means the jaws closed to the measured empty stop.
 - Objects nobody touched are no longer taken as carried away after the robot's own gripper passed in front of them.
+- The live map keeps a soft object in the gripper while it is squeezed flatter (a tube, 1383 → 1350 ticks): it was taken for dropped, and the moved tube stayed on the map at its old place as well. Dropped now means the jaws closed to the measured empty stop. A gripper that then closes much further (more than 98 ticks) is a new grasp, so half-closing it in the air no longer hides the real grasp that follows.
 - A quick carry by the real arm moves the held object in the live map even when no map frame falls between the grasp and the release.
 - Holding an object lifts only that object's points from the point map; the neighbours and desk around it no longer vanish into a hole.
 - The live map holds the object `pam-arm move` was told to move (frame flag `GRASP_MEM_ID` with its memory id) instead of the object nearest the gripper tip: moving a tube was recorded as moving the tape roll beside it.
