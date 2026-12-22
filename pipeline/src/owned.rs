@@ -3,7 +3,7 @@
 //! 화면에 낸 물체마다 제 틀의 점 지도([`ChunkMap`], 점 지도와 같은 칸 크기 · 같은 TSDF)를 둔다. 장면의 깊이 점은 들어올 때 물체 칸 둘레
 //! (REACH)에 드는지로 임자를 정해([`Owners`]) 그 물체의 점 지도에 물체 틀로 녹이고, 나머지만 점 지도로 간다. 그래서 물체를 옮기고 놓고 맞추는 일은
 //! 자세만 바꾸고 점은 건드리지 않는다. 물체가 새로 나거나 칸이 크게 늘면 점 지도에 이미 있던 그 물체의 점도 넘겨받는다([`Bodies::claim`]).
-//! 합치기 · 번호 바뀜 · 잊기는 물체 기억이 남긴 일([`Own`])을 차례대로 따른다.
+//! 합치기 · 옮김 잇기(되돌리기까지) · 잊기는 물체 기억이 남긴 일([`Own`])을 차례대로 따른다.
 
 use crate::chunks::{ChunkMap, Frame};
 use crate::geom::*;
@@ -17,8 +17,12 @@ pub type Pose = (M3, V3);
 pub enum Own {
     /// from 의 점을 to 의 틀로
     Merge { from: u32, to: u32, from_pose: Pose, to_pose: Pose },
-    /// 새 자리에서 본 물체 from 이 옛 번호 to 를 받음(to 의 옛 점은 버림)
-    Rename { from: u32, to: u32 },
+    /// 새 자리에서 본 물체 new 가 옛 번호 old 를 받음. old 의 점은 이음이 굳을 때까지 따로 둔다
+    Link { new: u32, old: u32 },
+    /// 이음을 되돌림: 따로 둔 점은 id 로, 지금 점은 번호 new 로
+    Unlink { id: u32, new: u32 },
+    /// 이음이 굳음: 따로 둔 점을 버림
+    Settled { id: u32 },
     /// 잊음: 물체가 아니던 것(책상 · 받침 면 조각)이면 back 자세로 점 지도에 돌려줌, 아니면 버림
     Forget { id: u32, back: Option<Pose> },
 }
@@ -40,16 +44,16 @@ fn cell(p: &V3) -> u64 {
 pub struct Owners {
     /// 칸 → (물체, 물체 칸이 바로 든 칸인가)
     at: FastMap<u64, (u32, bool)>,
-    /// 물체 → (자세, 물체 칸 수)
-    pub objs: HashMap<u32, (Pose, usize)>,
+    /// 물체 → (자세, 물체 칸 수, 물체 틀 번호)
+    pub objs: HashMap<u32, (Pose, usize, u32)>,
     floor_z: f64,
 }
 
 impl Owners {
-    /// objs: (번호, 자세, 세계 칸 점들). 두 물체가 맞닿은 칸은 물체 칸이 바로 든 쪽, 둘 다면 앞의 것
-    pub fn new<I: Iterator<Item = V3>>(objs: impl Iterator<Item = (u32, Pose, I)>, floor_z: f64) -> Owners {
+    /// objs: (번호, 자세, 물체 틀 번호, 세계 칸 점들). 두 물체가 맞닿은 칸은 물체 칸이 바로 든 쪽, 둘 다면 앞의 것
+    pub fn new<I: Iterator<Item = V3>>(objs: impl Iterator<Item = (u32, Pose, u32, I)>, floor_z: f64) -> Owners {
         let mut o = Owners { at: FastMap::default(), objs: HashMap::new(), floor_z };
-        for (id, pose, pts) in objs {
+        for (id, pose, frame, pts) in objs {
             let mut n = 0;
             for p in pts {
                 n += 1;
@@ -63,7 +67,7 @@ impl Owners {
                     *e = (id, true);
                 }
             }
-            o.objs.insert(id, (pose, n));
+            o.objs.insert(id, (pose, n, frame));
         }
         o
     }
@@ -80,22 +84,71 @@ struct Body {
     map: ChunkMap,
     /// 마지막으로 점 지도에서 넘겨받은 때의 물체 칸 수
     claimed: usize,
+    /// 물체 틀 번호(처음 난 때의 물체 번호): 번호를 이어받아도 몸을 따라간다
+    frame: u32,
+    /// 마지막 기록 뒤 점이 더해졌나 · 쓴 판과 그때의 점 수 · 메시 판 · 모양 판
+    touched: bool,
+    ver: u32,
+    wrote: (usize, u32, u32),
+    /// 마지막으로 쓴 파일의 물체 번호(번호가 바뀌면 다시 씀)
+    at: Option<u32>,
+}
+
+/// 몸 기록에 넣는 물체의 나머지(물체 틀)
+pub struct Part {
+    pub id: u32,
+    pub mesh: std::sync::Arc<std::sync::Mutex<infer::mesh::Hist>>,
+    pub shape: Option<std::sync::Arc<Vec<[f32; 3]>>>,
+    pub shape_ver: u32,
+    /// 물체 칸(완성 모양의 어느 점이 본 겉면인가)
+    pub cells: std::sync::Arc<FastMap<u64, crate::maps::OV>>,
+    pub ctr: V3,
+    pub size: V3,
+}
+
+/// 몸의 점이 이 몫 넘게 바뀌면 새 판(매 장면 조금씩 느는 것으로 통째로 다시 보내지 않게)
+const REWRITE: f64 = 0.05;
+
+/// 몸 하나 → 바이트(/bstream 칸 10 의 물체 몫, viewer/sgview/src/delta.rs)
+pub fn encode(ctr: &V3, size: &V3, pts: &[(V3, [u8; 3])], mesh: Option<&infer::mesh::Mesh>, shape: &[([f32; 3], bool)]) -> Vec<u8> {
+    let far = pts.iter().flat_map(|p| p.0).map(f64::abs).chain(mesh.iter().flat_map(|m| m.v.iter().flatten().map(|x| x.abs() as f64))).chain(shape.iter().flat_map(|p| p.0).map(|x| x.abs() as f64)).fold(0.0, f64::max);
+    // 0.1 mm, 물체 틀에서 3.2 m 넘게 먼 점이 있으면 그만큼 성기게
+    let unit = (far / 32000.0).max(1e-4);
+    let mut b = Vec::with_capacity(48 + pts.len() * 9 + mesh.map_or(0, |m| m.v.len() * 9 + m.t.len() * 12) + shape.len() * 7);
+    let q = |b: &mut Vec<u8>, p: [f64; 3]| p.iter().for_each(|x| b.extend(((x / unit).round() as i16).to_le_bytes()));
+    b.extend((unit as f32).to_le_bytes());
+    ctr.iter().chain(size).for_each(|x| b.extend((*x as f32).to_le_bytes()));
+    b.extend((pts.len() as u32).to_le_bytes());
+    pts.iter().for_each(|p| q(&mut b, p.0));
+    pts.iter().for_each(|p| b.extend(p.1));
+    let (v, c, t) = mesh.map_or((&[][..], &[][..], &[][..]), |m| (&m.v[..], &m.c[..], &m.t[..]));
+    b.extend((v.len() as u32).to_le_bytes());
+    v.iter().for_each(|p| q(&mut b, p.map(|x| x as f64)));
+    (0..v.len()).for_each(|i| b.extend(c.get(i).copied().unwrap_or([160; 3])));
+    b.extend((t.len() as u32).to_le_bytes());
+    t.iter().for_each(|f| f.iter().for_each(|i| b.extend(i.to_le_bytes())));
+    b.extend((shape.len() as u32).to_le_bytes());
+    shape.iter().for_each(|p| q(&mut b, p.0.map(|x| x as f64)));
+    shape.iter().for_each(|p| b.push(p.1 as u8));
+    b
 }
 
 /// 물체들의 점(물체 틀)
 pub struct Bodies {
     objs: HashMap<u32, Body>,
+    /// 되돌릴 수 있는 이음: 번호 → 옛 물체의 점
+    aside: HashMap<u32, Body>,
     vox: f64,
     min_obs: u8,
 }
 
 impl Bodies {
     pub fn new(vox: f64, min_obs: u8) -> Bodies {
-        Bodies { objs: HashMap::new(), vox, min_obs }
+        Bodies { objs: HashMap::new(), aside: HashMap::new(), vox, min_obs }
     }
     fn body(&mut self, id: u32) -> &mut Body {
         let (vox, min_obs) = (self.vox, self.min_obs);
-        self.objs.entry(id).or_insert_with(|| Body { map: ChunkMap::new(vox, min_obs), claimed: 0 })
+        self.objs.entry(id).or_insert_with(|| Body { map: ChunkMap::new(vox, min_obs), claimed: 0, frame: id, touched: true, ver: 0, wrote: (0, 0, 0), at: None })
     }
 
     /// 물체 기억에서 일어난 일을 따름. 점 지도로 돌려줄 점은 world 에 넣는다
@@ -107,14 +160,30 @@ impl Bodies {
                     let pts: Vec<_> = b.map.points().into_iter().map(|(p, c)| (from_world(to_pose, &to_world(from_pose, &p)), c)).collect();
                     let a = self.body(*to);
                     a.map.put(&pts);
+                    a.touched = true;
                 }
-                Own::Rename { from, to } => {
-                    self.objs.remove(to);
-                    if let Some(b) = self.objs.remove(from) {
-                        self.objs.insert(*to, b);
+                Own::Link { new, old } => {
+                    if let Some(b) = self.objs.remove(old) {
+                        self.aside.insert(*old, b);
+                    }
+                    if let Some(b) = self.objs.remove(new) {
+                        self.objs.insert(*old, b);
                     }
                 }
+                Own::Unlink { id, new } => {
+                    if let Some(b) = self.objs.remove(id) {
+                        self.objs.insert(*new, b);
+                    }
+                    if let Some(mut b) = self.aside.remove(id) {
+                        b.at = None; // 그 번호의 파일은 그사이 다른 몸
+                        self.objs.insert(*id, b);
+                    }
+                }
+                Own::Settled { id } => {
+                    self.aside.remove(id);
+                }
                 Own::Forget { id, back } => {
+                    self.aside.remove(id);
                     if let (Some(mut b), Some(pose)) = (self.objs.remove(id), back) {
                         world.put(&b.map.points().into_iter().map(|(p, c)| (to_world(pose, &p), c)).collect::<Vec<_>>());
                     }
@@ -125,7 +194,7 @@ impl Bodies {
 
     /// 새로 난 물체 · 칸이 크게 는 물체가 있으면 점 지도에 든 그 점들을 넘겨받음: 넘겨받은 점 수
     pub fn claim(&mut self, own: &Owners, world: &mut ChunkMap) -> usize {
-        let due: std::collections::HashSet<u32> = own.objs.iter().filter(|(id, (_, n))| self.objs.get(id).is_none_or(|b| *n as f64 > b.claimed as f64 * (1.0 + GROW))).map(|x| *x.0).collect();
+        let due: std::collections::HashSet<u32> = own.objs.iter().filter(|(id, (_, n, _))| self.objs.get(id).is_none_or(|b| *n as f64 > b.claimed as f64 * (1.0 + GROW))).map(|x| *x.0).collect();
         if due.is_empty() {
             return 0;
         }
@@ -135,9 +204,9 @@ impl Bodies {
         }
         let mut n = 0;
         for id in due {
-            let cells = own.objs[&id].1;
+            let (_, cells, frame) = own.objs[&id];
             let b = self.body(id);
-            b.claimed = cells;
+            (b.claimed, b.frame, b.touched) = (cells, frame, true);
             if let Some(pts) = got.remove(&id) {
                 n += pts.len();
                 b.map.put(&pts);
@@ -181,8 +250,47 @@ impl Bodies {
             let rt = transpose(&pose.0);
             let b = self.body(id);
             b.map.carve_at = carve_at;
+            b.touched = true;
             b.map.add(None, &mm(&rt, r), &from_world(&pose, pwc), &Frame { k: f.k, step: f.step, off: [f.off[0] + x0 * f.step, f.off[1] + y0 * f.step], gw: w, gh: h, d: &cut, rgb: &rgb, free: &free });
         }
+    }
+
+    /// 바뀐 몸을 dir/bodies/<run>/b<번호>.bin 으로 쓰고 목록을 돌려줌: {"dir", "list": [[번호, 판, 틀 번호]]}.
+    /// 청크 목록과 같은 기록에 실려, 점이 점 지도에서 빠진 것과 물체의 몸이 한 판으로 간다
+    pub fn write(&mut self, dir: &std::path::Path, run: u64, parts: &[Part]) -> serde_json::Value {
+        let sub = format!("bodies/{run}");
+        let mut list = vec![];
+        for p in parts {
+            let Some(b) = self.objs.get_mut(&p.id) else { continue };
+            let h = p.mesh.lock().unwrap();
+            let looks = (h.n, p.shape_ver);
+            let mut pts = None;
+            if b.touched {
+                let v = b.map.points();
+                let was = b.wrote.0 as f64;
+                if b.ver == 0 || (v.len() as f64 - was).abs() > REWRITE * was {
+                    pts = Some(v);
+                } else {
+                    b.touched = false;
+                }
+            }
+            if pts.is_some() || (b.wrote.1, b.wrote.2) != looks || b.at != Some(p.id) {
+                let v = pts.unwrap_or_else(|| b.map.points());
+                let near = |q: &[f32; 3]| (0..27).any(|i| p.cells.contains_key(&crate::maps::cell_key(&std::array::from_fn(|k| q[k] as f64 + 0.006 * ((i / 3i32.pow(k as u32)) % 3 - 1) as f64))));
+                let shape: Vec<_> = p.shape.iter().flat_map(|s| s.iter()).map(|q| (*q, near(q))).collect();
+                let bytes = encode(&p.ctr, &p.size, &v, h.last.as_ref(), &shape);
+                (b.ver, b.wrote, b.at, b.touched) = (b.ver + 1, (v.len(), looks.0, looks.1), Some(p.id), false);
+                let dst = dir.join(format!("{sub}/b{}.bin", p.id));
+                // 청크 조각과 같은 길로(목록이 먼저 나가고 몸이 늦지 않게)
+                if crate::out::memory_only() {
+                    crate::out::write_direct(&dst, bytes);
+                } else {
+                    crate::out::write_owned(&dst, bytes);
+                }
+            }
+            list.push(serde_json::json!([p.id, b.ver, b.frame]));
+        }
+        serde_json::json!({"dir": sub, "list": list})
     }
 
     /// 물체 id 의 점(물체 틀)과 색
@@ -232,7 +340,7 @@ mod tests {
         (0..11 * 8).map(|i| [-0.03 + 0.006 * (i % 11) as f64, -0.02 + 0.0057 * (i / 11) as f64, 0.05]).map(|p| to_world(pose, &p)).collect()
     }
     fn owners(id: u32, pose: &Pose) -> Owners {
-        Owners::new([(id, *pose, cells(pose).into_iter())].into_iter(), 0.0)
+        Owners::new([(id, *pose, id, cells(pose).into_iter())].into_iter(), 0.0)
     }
     fn at(x: f64, y: f64, yaw: f64) -> Pose {
         let (s, c) = yaw.to_radians().sin_cos();
@@ -291,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn points_follow_merge_rename_and_forget() {
+    fn points_follow_merge_link_and_forget() {
         let (mut b, mut m) = (Bodies::new(0.002, 1), ChunkMap::new(0.002, 1));
         let (p1, p2) = (at(0.3, 0.0, 0.0), at(0.3, 0.1, 90.0));
         let put = |b: &mut Bodies, id: u32| b.body(id).map.put(&(0..100).map(|i| ([0.0005 * i as f64, 0.0, 0.02], [id as u8, 0, 0])).collect::<Vec<_>>());
@@ -306,7 +414,14 @@ mod tests {
         assert_eq!(got.len(), w2.len());
         assert!(got.iter().zip(&w2).all(|(a, b)| norm(&sub(a, b)) < 0.0015));
         // 새 물체 3 이 옛 번호 1 을 받음, 책상 조각이던 것은 점 지도로 돌아감
-        b.follow(&[Own::Rename { from: 3, to: 1 }, Own::Forget { id: 1, back: Some(p1) }], &mut m);
+        b.follow(&[Own::Link { new: 3, old: 1 }], &mut m);
+        assert!(b.points(3).is_empty() && b.points(1).iter().all(|x| x.1[0] == 3));
+        // 이음을 되돌리면 둘 다 제 점으로, 다시 잇고 굳으면 옛 점은 없어짐
+        b.follow(&[Own::Unlink { id: 1, new: 3 }], &mut m);
+        assert!(b.points(3).iter().all(|x| x.1[0] == 3) && b.points(1).iter().all(|x| x.1[0] < 3) && b.points(1).len() == 200);
+        b.follow(&[Own::Link { new: 3, old: 1 }, Own::Settled { id: 1 }, Own::Unlink { id: 1, new: 3 }], &mut m);
+        assert!(b.points(1).is_empty() && b.points(3).len() == 100);
+        b.follow(&[Own::Link { new: 3, old: 1 }, Own::Forget { id: 1, back: Some(p1) }], &mut m);
         assert!(b.points(1).is_empty() && m.points().iter().all(|x| x.1[0] == 3) && m.points().len() == 100);
         put(&mut b, 4);
         b.follow(&[Own::Forget { id: 4, back: None }], &mut m);

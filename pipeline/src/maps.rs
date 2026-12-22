@@ -284,6 +284,11 @@ pub struct Body {
 /// 움직인 적 없는 물체의 자세: 물체 틀 = 세계 틀
 pub const HERE: (crate::geom::M3, V3) = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]);
 
+/// 물체 칸(6 mm)의 키
+pub fn cell_key(p: &V3) -> u64 {
+    key(p, 0.006)
+}
+
 /// 자세의 역: 세계 → 물체 틀
 fn inverse(p: &(crate::geom::M3, V3)) -> (crate::geom::M3, V3) {
     let r = crate::geom::transpose(&p.0);
@@ -651,6 +656,13 @@ pub struct Obj {
     pub body: Option<Box<Body>>,
     /// 자세 판 번호(자세가 바뀔 때마다 +1) · 메시 파일을 쓴 자세 판
     pub pose_ver: u32,
+    /// 자세가 마지막으로 바뀐 장면 시각
+    pub pose_t: f64,
+    /// 물체 틀 번호(처음 난 때의 물체 번호): 옮김 잇기로 번호를 이어받아도 그대로
+    pub frame: u32,
+    /// 물체 틀의 상자: 가운데 · 크기(점의 5–95 %)
+    pub ctr: V3,
+    pub size: V3,
     pub pose_saved: u32,
     /// 완성 모양을 맡긴 때의 자세(결과는 그 자세의 세계 좌표로 옴)
     pub shape_pose: (crate::geom::M3, V3),
@@ -899,7 +911,7 @@ pub struct Memory {
     vacated: Vec<(f64, V3, V3)>,
     /// 놓은 물체를 본 자리에 맞춘 일이 있었나(뷰어 판을 바로 내게)
     pub settled: bool,
-    /// 점의 임자가 바뀐 일(합침 · 번호 바뀜 · 잊음, 일어난 차례): 점 지도 줄이 따른다
+    /// 점의 임자가 바뀐 일(합침 · 옮김 잇기 · 잊음, 일어난 차례): 점 지도 줄이 따른다
     pub owns: Vec<crate::owned::Own>,
     /// 마지막 빈 자리 판정 장면 시각(들고 간 물체의 CARRY_S 재기)
     pub now: f64,
@@ -1083,7 +1095,7 @@ impl Memory {
                 let g = gcell(&c);
                 self.objs.push(Obj {
                     id, name: name.into(), votes: FastMap::default(), score: 0.0, n_obs: 0, first_pos: c, pos: c,
-                    extent: ext, last_seen: stamp, first_t: stamp, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_by: "", known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
+                    extent: ext, last_seen: stamp, first_t: stamp, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_by: "", known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
                     crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![], nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
                     mdirty: true, solid: Default::default(), emb: None, gallery: vec![], gcell: g, look_seg: 0, seen_c: c, seen_t: stamp,
                     views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), restored: None,
@@ -1330,7 +1342,7 @@ impl Memory {
         votes.insert(name.to_string(), score.max(0.01));
         let state = if state == "seen" { "seen" } else { "gone" };
         self.objs.push(Obj {
-            id, name: name.into(), votes, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
+            id, name: name.into(), votes, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
             crop: None, crop_area: 0, crop_name: name.into(), crop_ver: 0, dirty: true, stamp: 1, n_pts: pts.len(), crop_saved: 0, cells_saved: pts.len(), saved_t: 0.0, last_seg: RESTORED_SEGS[APART_N - 1], segs: RESTORED_SEGS.to_vec(), nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
             mdirty: false, solid: Default::default(), emb, gallery, gcell: g, look_seg: RESTORED_SEGS[APART_N - 1], seen_c: pos, seen_t: 0.0,
             views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), restored: Some(std::sync::Arc::new(saved)),
@@ -1463,7 +1475,7 @@ impl Memory {
     fn place(&mut self, i: usize, pose: (crate::geom::M3, V3)) {
         self.own_frame(i);
         let (vox, sup) = (self.vox, self.sup);
-        let Memory { objs, index, .. } = self;
+        let Memory { objs, index, now, .. } = self;
         let o = &mut objs[i];
         for k in o.support.keys() {
             index.remove(*k, o.id);
@@ -1477,6 +1489,7 @@ impl Memory {
         (o.cells, o.support) = (std::sync::Arc::new(cells), support);
         o.pose = pose;
         o.pose_ver += 1;
+        o.pose_t = *now;
         // 칸마다 센 빔은 옛 자리의 것
         o.free.clear();
         o.free_cam = None;
@@ -2022,14 +2035,16 @@ impl Memory {
             // 자리 = 상자(축마다 5–95 %) 가운데: 상자가 점에 맞게 놓이고, 손잡이 · 한쪽 면에 점이 몰린 물체도 몸 전체 가운데를 가리킴
             o.extent = [0, 1, 2].map(|k| (pct(&keep, k, 0.95) - pct(&keep, k, 0.05)).max(MIN_EXT));
             let mid = |keep: &[([f32; 3], [u8; 3])]| [0, 1, 2].map(|k| 0.5 * (pct(keep, k, 0.95) + pct(keep, k, 0.05)));
-            // 움직인 물체의 자리 = 몸 상자 가운데 × 자세: 돌아도 몸의 같은 자리를 가리킴
-            o.pos = if o.body.is_some() {
+            // 물체 틀의 상자. 움직인 물체의 자리 = 그 가운데 × 자세: 돌아도 몸의 같은 자리를 가리킴
+            if o.body.is_some() {
                 let inv = inverse(&o.pose);
                 let own: Vec<_> = keep.iter().map(|(p, c)| (apply(&inv, &p.map(|x| x as f64)).map(|x| x as f32), *c)).collect();
-                apply(&o.pose, &mid(&own))
+                (o.ctr, o.size) = (mid(&own), [0, 1, 2].map(|k| (pct(&own, k, 0.95) - pct(&own, k, 0.05)).max(MIN_EXT)));
+                o.pos = apply(&o.pose, &o.ctr);
             } else {
-                mid(&keep)
-            };
+                o.pos = mid(&keep);
+                (o.ctr, o.size) = (o.pos, o.extent);
+            }
         }
         let name = o.votes.iter().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|x| x.0.clone()).unwrap_or_default();
         // 위치 · 크기 · 이름은 병합 규칙이 보는 값: 바뀌면 다음 병합에서 이웃과 다시 견줌
@@ -2456,7 +2471,7 @@ impl Memory {
             let vers = (old.stamp, old.crop_ver, old.shape_stamp, old.mesh_ver, old.n_obs);
             let (old_segs, old_hit, old_gal) = (old.segs.clone(), old.vis_hit, old.gallery.clone());
             crate::embed::merge_ids(aid, new.id);
-            self.owns.push(crate::owned::Own::Rename { from: self.objs[j].id, to: aid });
+            self.owns.extend([crate::owned::Own::Link { new: self.objs[j].id, old: aid }, crate::owned::Own::Settled { id: aid }]);
             let b = &mut self.objs[j];
             b.id = aid;
             // 새 자리에서 본 기록(새 시점)은 이은 물체의 기록에 더함

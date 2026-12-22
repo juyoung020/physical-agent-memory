@@ -19,6 +19,7 @@ mod help;
 mod ident;
 mod chunks;
 mod kfstore;
+mod link;
 mod maps;
 #[cfg(feature = "dxrt")]
 mod npu_test;
@@ -1908,10 +1909,11 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             // 점의 임자: 고운 지도(손목 카메라 책상)에서 화면에 낸 물체. 쥔 물체는 그 둘레 깊이를 이미 지웠으니 놓을 때까지 빠진다
             if a.scene_vox <= FINE_VOX && map_ok && (had_dets || put || owners.is_none()) {
                 owners = Some(std::sync::Arc::new(owned::Owners::new(
-                    mem.objs.iter().filter(|o| !o.off_desk() && o.carry.is_none() && o.n_obs >= SHOW_OBS).map(|o| (o.id, o.pose, o.cells.values().filter(|v| v.n > 0).map(|v| v.sum.map(|x| x as f64 / v.n as f64)))),
+                    mem.objs.iter().filter(|o| !o.off_desk() && o.carry.is_none() && o.n_obs >= SHOW_OBS).map(|o| (o.id, o.pose, o.frame, o.cells.values().filter(|v| v.n > 0).map(|v| v.sum.map(|x| x as f64 / v.n as f64)))),
                     floor_z,
                 )));
             }
+            *SHOWN.lock().unwrap() = Some(std::sync::Arc::new(mem.objs.iter().filter(|o| !o.off_desk() && o.n_obs >= SHOW_OBS).map(|o| (o.id, (o.pose, o.frame))).collect()));
             idn.bind(&looks, &ids, t);
             #[cfg(target_arch = "x86_64")]
             if let (true, Some(ds), Some((d, per_m))) = (map_ok && follow::on(), dets.as_deref(), depth.raw_mm()) {
@@ -1979,7 +1981,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                     // 새로 확정된 칸만 조각 파일로: 뷰어는 아직 안 받은 조각만 받는다(원격 접속에서 지도 전체를 매번 받지 않게)
                     scene_json = json!({"run": run_id, "voxel": a.scene_vox});
                     if let Some(p) = pw.as_mut() {
-                        p.write();
+                        p.write(body_parts(a, &mem));
                         if put {
                             p.lane.wait_idle();
                         }
@@ -2104,7 +2106,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     // 점 지도: 남은 노드를 모두 쓰고 점 작업 스레드를 끝냄
     let (n_pts, scene_mb, pts_dropped) = match pw.as_mut() {
         Some(p) => {
-            let (n, mb, j) = p.finish();
+            let (n, mb, j) = p.finish(body_parts(a, &mem));
             scene_json["submap"] = j;
             (n, mb, (p.dropped, p.skipped))
         }
@@ -2526,6 +2528,22 @@ fn take_up(mem: &mut Memory, w: &Unmatched) -> Option<(u32, Vec<u32>)> {
     Some((id, parts))
 }
 
+/// 몸을 가진 물체(고운 점 지도에서 화면에 낸 것)의 몸 재료
+fn body_parts(a: &Args, mem: &Memory) -> Vec<owned::Part> {
+    if a.scene_vox > FINE_VOX {
+        return vec![];
+    }
+    mem.objs.iter().filter(|o| !o.off_desk() && o.n_obs >= SHOW_OBS).map(|o| owned::Part {
+        id: o.id,
+        mesh: o.mesh_hist.clone(),
+        shape: o.body.as_ref().map_or(o.shape.as_ref(), |b| b.shape.as_ref()).filter(|s| s.filled).map(|s| s.pts.clone()),
+        shape_ver: o.shape_stamp,
+        cells: o.body.as_ref().map_or(&o.cells, |b| &b.cells).clone(),
+        ctr: o.ctr,
+        size: o.size,
+    }).collect()
+}
+
 /// 이보다 고운 점 지도(m)는 가까이서 보는 책상: 센서 깊이면 빈 곳 문턱을 좁게(chunks::CARVE_FINE)
 const FINE_VOX: f64 = 0.005;
 
@@ -2537,8 +2555,44 @@ struct HoldSeen {
     open: bool,
     first: (M3, V3),
     last: (M3, V3),
+    /// 쥔 첫 · 마지막 장면의 집게 링크 자세(세계)
+    link: Option<((M3, V3), (M3, V3))>,
 }
 static HOLD_SEEN: std::sync::Mutex<Option<HoldSeen>> = std::sync::Mutex::new(None);
+/// 화면에 낸 물체의 자세와 틀 번호(처리한 장면마다)
+type Shown = HashMap<u32, ((M3, V3), u32)>;
+static SHOWN: std::sync::Mutex<Option<std::sync::Arc<Shown>>> = std::sync::Mutex::new(None);
+/// 뷰어에 바로 보내는 물체 자세 하나: 쥐는 순간 집게 링크에 대한 자세(flags 1), 놓는 순간 세계 자세(0)
+#[derive(Clone, Copy)]
+struct Quick {
+    n: u64,
+    id: u32,
+    frame: u32,
+    flags: u32,
+    t: f64,
+    pose: (M3, V3),
+}
+static QUICK: std::sync::Mutex<Option<Quick>> = std::sync::Mutex::new(None);
+
+/// 쥠이 실린 장면을 받자마자(분할 · 처리를 기다리지 않고) 쥔 물체의 자세를 정한다. id: 처리한 쥠의 물체, 없으면 장면에 실려 온 기억 번호.
+/// 쥔 물체는 쥔 첫 장면까지 제자리에 있었으니 상대 자세 = 그 장면의 링크⁻¹ × 기억의 자세
+fn quick_pose(h: &HoldSeen, shown: &Shown, id: Option<u32>, t: f64, last: Option<Quick>) -> Option<Quick> {
+    let (first, now) = h.link?;
+    let back = |l: &(M3, V3), p: &(M3, V3)| (mm(&transpose(&l.0), &p.0), mv(&transpose(&l.0), &sub(&p.1, &l.1)));
+    if h.open {
+        let id = id?;
+        if last.is_some_and(|q| q.n == h.n && q.id == id) {
+            return last;
+        }
+        let (pose, frame) = shown.get(&id)?;
+        return Some(Quick { n: h.n, id, frame: *frame, flags: 1, t, pose: back(&first, pose) });
+    }
+    let q = last.filter(|q| q.n == h.n)?;
+    if q.flags == 0 {
+        return Some(q);
+    }
+    Some(Quick { flags: 0, t, pose: (mm(&now.0, &q.pose.0), add(&mv(&now.0, &q.pose.1), &now.1)), ..q })
+}
 
 /// 받은 장면 하나의 쥔 물체(없으면 그 쥠을 닫음)를 [`HOLD_SEEN`] 에: 처리 루프와 같은 좌표(POSE_FIX, z0v)
 fn track_hold(sf: &stream::StreamFrame) {
@@ -2548,9 +2602,13 @@ fn track_hold(sf: &stream::StreamFrame) {
         Some(g) if !sf.lost() => {
             let (r, p) = (mm(&fix, &sf.r), mv(&fix, &sf.p));
             let gp = grasp_pose(&r, &[p[0], p[1], p[2] - z0v], g);
+            let link = link::gripper(&sf.joints).map(|(lr, lp)| (mm(&fix, &lr), sub(&mv(&fix, &lp), &[0.0, 0.0, z0v])));
             match h.as_mut() {
-                Some(t) if t.open => t.last = gp,
-                _ => *h = Some(HoldSeen { n: h.map_or(0, |t| t.n) + 1, open: true, first: gp, last: gp }),
+                Some(t) if t.open => {
+                    t.last = gp;
+                    t.link = t.link.zip(link).map(|(a, b)| (a.0, b));
+                }
+                _ => *h = Some(HoldSeen { n: h.map_or(0, |t| t.n) + 1, open: true, first: gp, last: gp, link: link.map(|l| (l, l)) }),
             }
         }
         None => {
@@ -2640,11 +2698,6 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
     put
 }
 
-/// 화면에 쥔 것으로 보일 물체: 처리한 쥠, 없으면 장면에 실려 온 기억 id(모르면 None)
-fn shown_held(done: Option<u32>, want: u32) -> Option<u32> {
-    done.or(Some(want).filter(|&w| w != slam::stream::GRASP_ANY))
-}
-
 fn early_pose(pp: &Path, sf: &stream::StreamFrame) -> Option<(M3, [f64; 3])> {
     let (rc, rs) = rate_tick();
     let (fix, z0v) = (*POSE_FIX.lock().unwrap())?;
@@ -2672,16 +2725,15 @@ fn early_pose(pp: &Path, sf: &stream::StreamFrame) -> Option<(M3, [f64; 3])> {
     } else if !sf.joints.is_empty() {
         j["arm"] = json!({"q": sf.joints, "R": fix, "pos": [0.0, 0.0, -z0v], "t": sf.t});
     }
-    // 쥔 물체: 기억의 물체 id 와 지금 물체 틀 자세(뷰어는 view.json 의 carry 자세로 쓴 점 · 상자를 지금 자세로 옮겨 그림)
-    // 처리(분할)는 장면당 2 초 안팎이라 실물의 빠른 옮김(2 초)이 끝난 뒤에야 쥠을 안다: 쥔 물체 번호가 장면에 실려 오면(GRASP_MEM_ID)
-    // 처리를 기다리지 않고 그 번호와 쥔 첫 자세(from)를 바로 보낸다. 처리한 쥠(HELD_VIEW)이 생기면 그 번호가 이긴다
-    if let (Some(g), Some((r, p))) = (&sf.grasp, rp) {
-        if let Some(id) = shown_held(*HELD_VIEW.lock().unwrap(), mem_grasp(*g, sf.flags).id) {
-            let (orr, op) = grasp_pose(&r, &p, g);
-            j["grasp"] = json!({"id": id, "R": orr, "p": op});
-            if let Some(h) = HOLD_SEEN.lock().unwrap().filter(|h| h.open) {
-                j["grasp"]["from"] = json!({"R": h.first.0, "p": h.first.1});
-            }
+    // 쥔 물체의 자세: 칸 11 로 나감(놓은 뒤에는 처리한 자세가 더 새로우면 그것이 이긴다)
+    if let Some(h) = *HOLD_SEEN.lock().unwrap() {
+        let id = HELD_VIEW.lock().unwrap().or_else(|| sf.grasp.map(|g| mem_grasp(g, sf.flags).id).filter(|&w| w != slam::stream::GRASP_ANY));
+        let mut q = QUICK.lock().unwrap();
+        if let Some(shown) = SHOWN.lock().unwrap().clone() {
+            *q = quick_pose(&h, &shown, id, sf.t, *q);
+        }
+        if let Some(q) = &*q {
+            j["opose"] = json!({"id": q.id, "frame": q.frame, "flags": q.flags, "t": q.t, "R": q.pose.0, "p": q.pose.1});
         }
     }
     out::write_direct(pp, out::json_bytes(&j));
@@ -3399,10 +3451,14 @@ impl PtsWorker {
         self.lane.pending() <= 1
     }
     /// 청크 파일 쓰기 요청(기다리는 모드면 다 쓸 때까지 기다려 바로 뒤 json() 이 이번 판)
-    fn write(&mut self) {
+    fn write(&mut self, parts: Vec<owned::Part>) {
         self.lane.push(move |s: &mut PtsSt| {
             let c0 = Instant::now();
-            let j = s.chunks.write(&s.a.out);
+            let mut j = s.chunks.write(&s.a.out);
+            // 물체의 몸도 같은 목록에: 점 지도에서 빠진 점과 물체의 몸이 한 판으로 나감
+            if !parts.is_empty() {
+                j["bodies"] = s.bodies.write(&s.a.out, s.chunks.run, &parts);
+            }
             out::slow(c0);
             s.t_write += c0.elapsed().as_secs_f64();
             let _ = s.json_tx.send(j);
@@ -3420,8 +3476,8 @@ impl PtsWorker {
         cur.clone()
     }
     /// 남은 청크를 모두 쓰고 끝냄: (점 수, 지도 MB, 청크 목록)
-    fn finish(&mut self) -> (usize, f64, serde_json::Value) {
-        self.write();
+    fn finish(&mut self, parts: Vec<owned::Part>) -> (usize, f64, serde_json::Value) {
+        self.write(parts);
         let (n, mb) = self.lane.with(|s| {
             let cm = &s.chunks;
             common::info!("점 지도: 청크 {} 개 · 점 {} · {:.1} MB(쌓는 청크 TSDF 가장 클 때 {:.1} MB), 앞 청크 점과 겹쳐 뺀 표면 점 {}, 자세 고침 {} 번 합 {:.1} ms, 녹인 장면 {} 개 장면당 {:.1} ms, 빈 곳으로 보여 지운 점 {} 개(지우기 합 {:.1} ms)", cm.write_count(), cm.n_points(), cm.bytes() as f64 / 1048576.0, cm.tsdf_peak as f64 / 1048576.0, cm.n_dup(), cm.n_repose, cm.t_repose * 1e3, cm.n_add, cm.t_add * 1e3 / cm.n_add.max(1) as f64, cm.n_carved, cm.t_carve * 1e3);
@@ -4039,8 +4095,9 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
             e["moved_from"] = json!({"pos": p});
         }
         // 쥔 물체: 이 점 파일 · 자리를 쓴 때의 물체 틀 자세(뷰어가 pose.json 의 지금 자세와 견줘 옮겨 그림)
-        if let Some((r, p)) = o.carry {
-            e["carry"] = json!({"R": r, "p": p});
+        // 물체 틀 → 세계(칸 11 로 나감). 쥔 물체는 집게에 대한 자세가 pose.json 으로 감
+        if o.carry.is_none() {
+            e["pose"] = json!({"R": o.pose.0, "p": o.pose.1, "t": o.pose_t, "frame": o.frame});
         }
         // 완성 모양: 뒷면 · 가려진 면까지 채운 점(관측 점과 겹치는 점은 회색, 채운 점은 하늘색)
         if let Some(s) = o.shape.as_ref().filter(|s| s.filled) {
@@ -4585,15 +4642,7 @@ fn catch_up(a: &Args, k: [f64; 4], rb: &mut Rebuilt, newer: Snap) {
 
 #[cfg(test)]
 mod surface_tests {
-    use super::{Instant, seg_rate, shown_held};
-
-    #[test]
-    fn a_named_grasp_shows_before_it_is_processed() {
-        let any = slam::stream::GRASP_ANY;
-        assert_eq!(shown_held(None, 6), Some(6));
-        assert_eq!(shown_held(Some(9), 6), Some(9));
-        assert_eq!((shown_held(None, any), shown_held(Some(9), any)), (None, Some(9)));
-    }
+    use super::{Instant, seg_rate};
 
     #[test]
     fn seg_rate_counts_finished_in_the_window() {
@@ -5109,7 +5158,7 @@ mod grab_tests {
         let g = slam::stream::Grasp { id: tape, t: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.1] };
         let cam0 = [o[0], o[1], o[2] - 0.1];
         let to = [o[0] + 0.058, o[1] - 0.050, o[2]];
-        let s0 = HoldSeen { n: 1, open: true, first: (i3, o), last: (i3, [o[0] + 0.01, o[1], o[2]]) };
+        let s0 = HoldSeen { n: 1, open: true, first: (i3, o), last: (i3, [o[0] + 0.01, o[1], o[2]]), link: None };
         let (mut carry, mut grip, mut depth) = (None, None, Depth::default());
         hold_frame(&mut carry, &mut grip, Some(&g), Some(s0), &i3, &cam0, &mut m, &mut depth, [1.0, 1.0, 0.0, 0.0], 1);
         assert_eq!(carry.as_ref().map(|c| c.id), Some(tape));

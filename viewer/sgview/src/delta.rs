@@ -14,6 +14,12 @@
 //!   9 PTS   u32 k × (u32 id, u32 점 판, u32 길이 + 청크 점 파일 바이트(u32 n + n × i16 xyz + n × u8 rgb)): 칸 8 로 알린 청크 중
 //!           이 페이지가 아직 그 판의 점을 못 받은 것, 한 번도 못 받은 청크 먼저(새 청크부터) · 받은 청크의 새 판은 그 뒤. 한 덩어리에 PTS_BUDGET 바이트까지, 페이지 쪽 보낼 바이트가 쌓여 있으면
 //!           줄여서(느린 링크에서 밀린 바이트가 끝없이 늘지 않게) — 남은 것은 다음 덩어리로. 점은 페이지마다 파일 요청 없이 이 연결로만 간다
+//!  10 BODY  u32 k × (u32 id, u32 판, u32 길이 + 몸): 물체 틀의 몸 하나를 통째로 바꿈. 몸 = f32 단위(m), f32×3 가운데, f32×3 크기,
+//!           u32 np + np × i16 xyz + np × u8 rgb(점), u32 nv + nv × i16 xyz + nv × u8 rgb(메시 꼭짓점), u32 nt + nt × u32 × 3(삼각형),
+//!           u32 ns + ns × i16 xyz + ns × u8(완성 모양 점, 1 = 본 겉면 0 = 메운 곳). 점 예산은 칸 9 와 함께 쓰고 몸이 먼저:
+//!           못 보낸 몸이 남으면 이미 받은 청크의 새 판을 미룬다(점 지도에서 빠진 점이 몸보다 먼저 사라지지 않게)
+//!  11 OPOSE u32 k × (u32 id, u32 flags, f64 t, f32 × 12 자세(r 행 차례 + p)): 움직인 물체만. flags 비트 0 = 0 이면 물체 틀 → 세계,
+//!           1 이면 쥔 물체, 물체 틀 → 집게 링크(robot.json 의 "gripper", 페이지가 관절값으로 구함). 몸을 받은 물체의 것만 간다
 //! 빈 덩어리(길이 0)는 살아 있음 알림.
 use crate::live::View;
 use serde_json::Value;
@@ -31,6 +37,37 @@ pub struct Parts {
     wall: f64,
     oct: Option<(u64, String, i64)>, // (run, octree.json 경로, 판)
     sub: Option<(u64, String, Vec<SubChunk>)>, // 청크 점 지도(판, 점 파일 폴더, 청크 목록): 머리에서는 뺀다
+    bodies: Option<(String, Vec<BodyRef>)>,    // 물체 몸(파일 폴더, 목록): 머리에서는 뺀다
+    poses: Vec<(u32, Pose)>,                   // 쥐지 않은 물체의 자세(세계): 물체 칸에서는 뺀다
+    stamp: f64,
+}
+
+/// 물체 몸 하나: 물체 id, 판, 틀 번호(번호를 이어받아 몸이 바뀌면 다름)
+#[derive(Clone, PartialEq)]
+pub struct BodyRef {
+    id: u32,
+    ver: u32,
+    frame: u32,
+}
+
+/// 물체 자세 하나(칸 11)
+#[derive(Clone, Copy, PartialEq)]
+struct Pose {
+    frame: u32,
+    flags: u32,
+    t: f64,
+    m: [f32; 12],
+}
+
+impl Pose {
+    /// {"R", "p", "t", "frame"[, "flags"]}
+    fn of(j: &Value) -> Option<Pose> {
+        let mut m = [0f32; 12];
+        for (i, q) in m.iter_mut().enumerate() {
+            *q = if i < 9 { &j["R"][i / 3][i % 3] } else { &j["p"][i - 9] }.as_f64()? as f32;
+        }
+        Some(Pose { frame: j["frame"].as_u64()? as u32, flags: j["flags"].as_u64().unwrap_or(0) as u32, t: j["t"].as_f64()?, m })
+    }
 }
 
 /// 청크 하나: id, 점 판, 점 수, 자세(r 행 차례 9 + p 3)
@@ -66,6 +103,11 @@ pub struct Client {
     /// 아직 못 보낸 청크 점이 있음(보낼 바이트가 줄면 다시 짬)
     pub pts_pending: bool,
     pose_v: String,
+    /// 보낸 몸(물체 → 판 · 틀)과 자세, 마지막으로 본 판의 자세 목록과 시각
+    body: HashMap<u32, (u32, u32)>,
+    opose: HashMap<u32, Pose>,
+    poses: HashMap<u32, Pose>,
+    stamp: f64,
 }
 
 /// 한 덩어리에 담는 청크 점 바이트 상한(Tailscale 중계 약 1 MB/s 에서 0.25 초 몫)
@@ -96,13 +138,21 @@ pub fn parts(cache: &Mutex<Option<Arc<Parts>>>, v: &View) -> Option<Arc<Parts>> 
     let mut head = Vec::new();
     let mut order = Vec::new();
     let mut objs = Vec::new();
-    let mut sub = None;
+    let (mut sub, mut bodies, mut poses) = (None, None, vec![]);
     for (k, x) in m {
         match k.as_str() {
             "objects" => {
                 for (i, o) in x.as_array().map(|a| a.as_slice()).unwrap_or(&[]).iter().enumerate() {
                     let id = o["id"].as_u64().unwrap_or(i as u64) as u32;
-                    let b = serde_json::to_vec(o).unwrap_or_default();
+                    let b = if o["pose"].is_object() {
+                        poses.extend(Pose::of(&o["pose"]).map(|p| (id, p)));
+                        let mut o = o.clone();
+                        o.as_object_mut().unwrap().remove("pose");
+                        serde_json::to_vec(&o)
+                    } else {
+                        serde_json::to_vec(o)
+                    }
+                    .unwrap_or_default();
                     order.push(id);
                     objs.push((id, fnv(&b), b));
                 }
@@ -121,9 +171,17 @@ pub fn parts(cache: &Mutex<Option<Arc<Parts>>>, v: &View) -> Option<Arc<Parts>> 
                     Some(SubChunk { id: g(0)? as u32, ver: g(1)? as u32, n: g(2)? as u32, pose })
                 }).collect();
                 sub = Some((s["run"].as_u64().unwrap_or(0), s["dir"].as_str().unwrap_or("").to_string(), list));
+                bodies = s["bodies"]["list"].as_array().map(|l| {
+                    let n = |e: &Value, i: usize| e[i].as_u64().map(|v| v as u32);
+                    (s["bodies"]["dir"].as_str().unwrap_or("").to_string(),
+                     l.iter().filter_map(|e| Some(BodyRef { id: n(e, 0)?, ver: n(e, 1)?, frame: n(e, 2)? })).collect())
+                });
                 let mut y = x.clone();
                 if let Some(o) = y["submap"].as_object_mut() {
                     o.remove("list");
+                    if bodies.is_some() {
+                        o.insert("bodies".into(), true.into()); // 이 지도에는 물체 점이 없음
+                    }
                 }
                 let b = serde_json::to_vec(&y).unwrap_or_default();
                 head.push((k.clone(), fnv(&b), b));
@@ -147,7 +205,7 @@ pub fn parts(cache: &Mutex<Option<Arc<Parts>>>, v: &View) -> Option<Arc<Parts>> 
     let wall = doc["wall"].as_f64().unwrap_or(0.0);
     let o = &doc["scene_points"]["octree"];
     let oct = o["path"].as_str().map(|p| (o["run"].as_u64().unwrap_or(0), p.to_string(), o["ver"].as_i64().unwrap_or(0)));
-    let p = Arc::new(Parts { ver: v.ver.clone(), head, order, objs, wall, oct, sub });
+    let p = Arc::new(Parts { ver: v.ver.clone(), head, order, objs, wall, oct, sub, bodies, poses, stamp: doc["stamp"].as_f64().unwrap_or(0.0) });
     *cache.lock().unwrap() = Some(p.clone());
     Some(p)
 }
@@ -230,9 +288,93 @@ pub fn pose_frame(c: &mut Client, pose: &Option<(String, Arc<Vec<u8>>)>) -> Opti
     w.0.extend_from_slice(b);
     w.close(at);
     c.pose_v = v.clone();
+    oposes(c, &mut w, pose);
     let n = (w.0.len() - 4) as u32;
     w.0[..4].copy_from_slice(&n.to_le_bytes());
     Some(w.0)
+}
+
+/// 몸 파일이 통째로 있나(쓰는 중이면 길이가 안 맞음)
+fn whole(b: &[u8]) -> bool {
+    let mut o = 28;
+    for per in [9, 9, 12, 7] {
+        let Some(n) = b.get(o..o + 4) else { return false };
+        o += 4 + u32::from_le_bytes([n[0], n[1], n[2], n[3]]) as usize * per;
+    }
+    o == b.len()
+}
+
+/// 칸 10: 이 페이지가 아직 못 받은 몸(예산까지, 적어도 하나). 답: (보낸 바이트, 남은 몸이 있나)
+fn bodies(c: &mut Client, w: &mut W, now: &Now, p: &Parts) -> (usize, bool) {
+    let Some((dir, list)) = &p.bodies else { return (0, false) };
+    let (mut sent, mut left, mut k, mut at) = (0usize, false, 0u32, None);
+    for b in list.iter().filter(|b| c.objs.contains_key(&b.id)) {
+        if c.body.get(&b.id) == Some(&(b.ver, b.frame)) {
+            continue;
+        }
+        if sent >= now.pts_budget {
+            (left, c.pts_pending) = (true, true);
+            break;
+        }
+        let Some(d) = crate::read_file(&now.root.join(dir).join(format!("b{}.bin", b.id))).filter(|d| whole(d)) else {
+            left = true;
+            continue;
+        };
+        if at.is_none() {
+            at = Some(w.open(10));
+            w.u32(0);
+        }
+        w.u32(b.id);
+        w.u32(b.ver);
+        w.u32(d.len() as u32);
+        w.0.extend_from_slice(&d);
+        // 틀이 바뀐 몸은 앞 자세로 그릴 수 없으니 자세도 다시
+        if c.body.insert(b.id, (b.ver, b.frame)).is_none_or(|(_, f)| f != b.frame) {
+            c.opose.remove(&b.id);
+        }
+        sent += d.len();
+        k += 1;
+    }
+    if let Some(a) = at {
+        w.0[a..a + 4].copy_from_slice(&k.to_le_bytes());
+        w.close(a);
+    }
+    (sent, left)
+}
+
+/// 처리한 판이 놓은 장면을 이만큼(s) 지나고도 물체가 그대로면, 받는 쪽이 바로 정한 자세를 버림(처리에서 쥠이 아니었음)
+const QUICK_KEEP: f64 = 1.0;
+
+/// 칸 11: 몸을 받은 물체 가운데 자세가 바뀐 것. pose.json 의 "opose"(쥐고 놓는 순간 바로 정한 자세)가 처리한 판보다 새로우면 그것
+fn oposes(c: &mut Client, w: &mut W, pose: &Option<(String, Arc<Vec<u8>>)>) {
+    if c.body.is_empty() {
+        return;
+    }
+    let quick = pose.as_ref().and_then(|(_, b)| serde_json::from_slice::<Value>(b).ok()).and_then(|j| Some((j["opose"]["id"].as_u64()? as u32, Pose::of(&j["opose"])?)));
+    let mut out: Vec<(u32, Pose)> = vec![];
+    for (id, (_, frame)) in &c.body {
+        let done = c.poses.get(id).filter(|p| p.frame == *frame);
+        let q = quick.filter(|(i, q)| i == id && q.frame == *frame).map(|x| x.1);
+        let q = q.filter(|q| q.flags & 1 == 1 || done.is_none_or(|p| p.t < q.t && c.stamp < q.t + QUICK_KEEP));
+        let Some(p) = q.or(done.copied()) else { continue };
+        if c.opose.get(id).is_none_or(|o| (o.flags, o.m) != (p.flags, p.m)) {
+            out.push((*id, p));
+        }
+    }
+    if out.is_empty() {
+        return;
+    }
+    out.sort_unstable_by_key(|x| x.0);
+    let at = w.open(11);
+    w.u32(out.len() as u32);
+    for (id, p) in out {
+        w.u32(id);
+        w.u32(p.flags);
+        w.f64(p.t);
+        p.m.iter().for_each(|q| w.0.extend_from_slice(&q.to_le_bytes()));
+        c.opose.insert(id, p);
+    }
+    w.close(at);
 }
 
 /// 이 페이지가 아직 못 받은 것만 담은 덩어리(없으면 None)
@@ -285,7 +427,12 @@ pub fn frame(c: &mut Client, now: &Now) -> Option<Vec<u8>> {
                 w.close(at);
                 c.objs = p.objs.iter().map(|(id, h, _)| (*id, *h)).collect();
                 c.order_h = oh;
+                // 칸 3 에서 빠진 물체는 페이지가 몸도 버린다
+                c.body.retain(|id, _| c.objs.contains_key(id));
+                c.opose.retain(|id, _| c.objs.contains_key(id));
             }
+            c.poses = p.poses.iter().copied().collect();
+            c.stamp = p.stamp;
             let (id, n, _) = v.traj_from(usize::MAX);
             let same = id != 0 && id == c.traj.0 && c.traj.1 <= n;
             if !same || n != c.traj.1 {
@@ -309,6 +456,8 @@ pub fn frame(c: &mut Client, now: &Now) -> Option<Vec<u8>> {
                 if reset {
                     c.sub.clear();
                     c.sub_pts.clear();
+                    c.body.clear();
+                    c.opose.clear();
                 }
                 let ch: Vec<&SubChunk> = list.iter().filter(|s| c.sub.get(&s.id) != Some(s)).collect();
                 let gone: Vec<u32> = c.sub.keys().filter(|id| !list.iter().any(|s| s.id == **id)).copied().collect();
@@ -395,11 +544,12 @@ pub fn frame(c: &mut Client, now: &Now) -> Option<Vec<u8>> {
     // 쌓는 중인 마지막 청크는 장면마다 판이 바뀌어 새 청크부터만 고르면 늘 그 청크가 예산을 다 써 다른 청크가 밀렸다
     c.pts_pending = false;
     if let Some((_, p)) = &now.view {
+        let (body_bytes, bodies_left) = bodies(c, &mut w, now, p);
         if let Some((_, dir, list)) = &p.sub {
-            let mut want: Vec<&SubChunk> = list.iter().filter(|s| (s.n > 0 || c.sub_pts.contains_key(&s.id)) && c.sub.contains_key(&s.id) && c.sub_pts.get(&s.id) != Some(&s.ver)).collect();
+            let mut want: Vec<&SubChunk> = list.iter().filter(|s| !(bodies_left && c.sub_pts.contains_key(&s.id)) && (s.n > 0 || c.sub_pts.contains_key(&s.id)) && c.sub.contains_key(&s.id) && c.sub_pts.get(&s.id) != Some(&s.ver)).collect();
             want.sort_unstable_by_key(|s| (c.sub_pts.contains_key(&s.id), std::cmp::Reverse(s.id)));
             if !want.is_empty() {
-                let mut sent = 0usize;
+                let mut sent = body_bytes;
                 let mut at = None;
                 let mut k = 0u32;
                 for s in want {
@@ -440,6 +590,7 @@ pub fn frame(c: &mut Client, now: &Now) -> Option<Vec<u8>> {
             c.pose_v = v.clone();
         }
     }
+    oposes(c, &mut w, &now.pose);
     if w.0.len() == 4 {
         return None;
     }
@@ -542,6 +693,77 @@ mod tests {
         let p2 = parts(&cache, &v2).unwrap();
         let f2 = frame(&mut c, &Now { view: Some((v2, p2)), map: None, map_hist: &[], oct: None, pose: None, root: &root, pts_budget: 1 << 20 }).unwrap();
         assert_eq!(pts9(&f2), vec![0]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn sections(f: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let (mut o, mut out) = (4, vec![]);
+        while o + 5 <= f.len() {
+            let len = u32::from_le_bytes(f[o + 1..o + 5].try_into().unwrap()) as usize;
+            out.push((f[o], f[o + 5..o + 5 + len].to_vec()));
+            o += 5 + len;
+        }
+        out
+    }
+
+    #[test]
+    fn a_body_comes_with_its_pose_and_before_the_map_loses_its_points() {
+        let root = std::env::temp_dir().join(format!("sgview_body_{}", std::process::id()));
+        std::fs::create_dir_all(root.join("chunks/9")).unwrap();
+        std::fs::create_dir_all(root.join("bodies/9")).unwrap();
+        let chunk = |n: u32| [&n.to_le_bytes()[..], &vec![0u8; n as usize * 9]].concat();
+        // 점 n 개뿐인 몸
+        let body = |n: u32| [&[0u8; 28][..], &n.to_le_bytes(), &vec![0u8; n as usize * 9], &[0u8; 12]].concat();
+        let pose = |x: f64, t: f64, frame: u32| serde_json::json!({"R": [[1, 0, 0], [0, 1, 0], [0, 0, 1]], "p": [x, 0, 0], "t": t, "frame": frame});
+        let mk = |ver: u64, stamp: f64, objs: Value, cver: u32, bodies: Value| {
+            let head = serde_json::json!({"stamp": stamp, "objects": objs, "graph": {"edges": []},
+                "scene_points": {"run": 1, "submap": {"run": 9, "dir": "chunks/9", "list": [[0, cver, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]], "bodies": {"dir": "bodies/9", "list": bodies}}}});
+            Arc::new(View::live(ver, head, crate::live::TrajLog::new(), 0))
+        };
+        let cache = Mutex::new(None);
+        let mut c = Client::default();
+        let mut go = |c: &mut Client, v: &Arc<View>, quick: Option<Value>, n: u32, budget: usize| {
+            let p = parts(&cache, v).unwrap();
+            let pose = quick.map(|q| (format!("p{n}"), Arc::new(serde_json::to_vec(&serde_json::json!({"opose": q})).unwrap())));
+            sections(&frame(c, &Now { view: Some((v.clone(), p)), map: None, map_hist: &[], oct: None, pose, root: &root, pts_budget: budget }).unwrap_or(vec![0; 4]))
+        };
+        let tags = |s: &[(u8, Vec<u8>)]| s.iter().map(|x| x.0).filter(|t| *t >= 9).collect::<Vec<_>>();
+        std::fs::write(root.join("chunks/9/c0.bin"), chunk(1)).unwrap();
+        let v = mk(1, 1.0, serde_json::json!([]), 1, serde_json::json!([]));
+        assert_eq!(tags(&go(&mut c, &v, None, 0, 1000)), [9]);
+        // 물체 둘이 생기고 지도에서 그 점이 빠짐: 몸이 다 갈 때까지 청크의 새 판은 기다림
+        for id in [3, 4] {
+            std::fs::write(root.join(format!("bodies/9/b{id}.bin")), body(100)).unwrap();
+        }
+        let objs = |x: f64, t: f64, frame: u32| serde_json::json!([{"id": 3, "pose": pose(x, t, frame)}, {"id": 4, "pose": pose(0.0, 0.0, 4)}]);
+        let two = |ver: u32, frame: u32| serde_json::json!([[3, ver, frame], [4, 1, 4]]);
+        let v = mk(2, 2.0, objs(0.0, 0.0, 3), 2, two(1, 3));
+        assert_eq!(tags(&go(&mut c, &v, None, 0, 500)), [10, 11]);
+        assert!(c.pts_pending);
+        assert_eq!(tags(&go(&mut c, &v, None, 0, 5000)), [10, 9, 11]);
+        assert!(!c.pts_pending && tags(&go(&mut c, &v, None, 0, 5000)).is_empty());
+        // 쥐는 순간: 집게에 대한 자세 하나, 쥔 동안은 다시 안 감
+        let held = |flags: u32, x: f64, t: f64| { let mut q = pose(x, t, 3); q["id"] = 3.into(); q["flags"] = flags.into(); q };
+        let s = go(&mut c, &v, Some(held(1, 0.5, 2.1)), 1, 5000);
+        assert_eq!(tags(&s), [11]);
+        let b = &s.last().unwrap().1;
+        assert_eq!((b.len(), b[0], b[4], b[8]), (4 + 16 + 48, 1, 3, 1));
+        assert!(tags(&go(&mut c, &v, Some(held(1, 0.5, 2.1)), 2, 5000)).is_empty());
+        // 놓는 순간 세계 자세, 처리한 판이 그 뒤의 자세를 내면 그것
+        assert_eq!(tags(&go(&mut c, &v, Some(held(0, 0.2, 3.0)), 3, 5000)), [11]);
+        assert!((c.opose[&3].m[9] - 0.2).abs() < 1e-6);
+        let v = mk(3, 3.1, objs(0.21, 3.1, 3), 2, two(1, 3));
+        assert_eq!(tags(&go(&mut c, &v, Some(held(0, 0.2, 3.0)), 4, 5000)), [11]);
+        assert!((c.opose[&3].m[9] - 0.21).abs() < 1e-6);
+        // 번호를 이어받아 몸 · 틀이 바뀜: 새 몸과 새 자세가 한 덩어리, 몸이 없으면 자세만 먼저 가지 않음
+        let v = mk(4, 4.0, objs(0.9, 4.0, 7), 2, two(1, 3));
+        assert!(tags(&go(&mut c, &v, None, 0, 5000)).is_empty());
+        let v = mk(5, 4.1, objs(0.9, 4.0, 7), 2, two(1, 7));
+        assert_eq!(tags(&go(&mut c, &v, None, 0, 5000)), [10, 11]);
+        // 없어진 물체
+        let v = mk(6, 5.0, serde_json::json!([]), 2, serde_json::json!([]));
+        go(&mut c, &v, None, 0, 5000);
+        assert!(c.body.is_empty() && c.opose.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
