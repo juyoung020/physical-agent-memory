@@ -81,6 +81,32 @@ official scorer judges the resulting map, all three sequences together. So this 
   frame is free here only because background masks were dropped with the ground truth.
 - The false "added" that remain are all unchanged objects without a usable mask in the first lap.
 
+### One change at a time
+
+All three sequences together, official scorer, points submitted. A number in brackets counts the false claims of that type. The last
+columns give `static` · `dynamic1` · `dynamic2`, or the two dynamic sequences.
+
+| build | static P / R / F1 | change P / R / F1 | moved | removed | added | swapped | false on static | IDF1 | HOTA (DetA / AssA) | id switches | moved keeping their id | records with two objects | typed limits left |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| F: 06964b8, the reference | 0.843 / 0.818 / 0.831 | 0.338 / 0.548 / 0.418 | 4/14 (2) | 8/14 (15) | 11/12 (28) | 0/2 (0) | 4 | 0.625 | 0.540 (0.386 / 0.778) | 126 | 1/7 · 2/7 | 9 · 10 · 10 | 50 |
+
+Tried, not kept:
+
+| change to F | static P / R / F1 | change P / R / F1 | moved | removed | added | swapped | false on static | IDF1 | HOTA (DetA / AssA) | id switches | moved keeping their id | records with two objects | typed limits left |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 tracker's answer also taken for large objects (0.40 × 0.30 × 0.30 m limit removed there) | 0.837 / 0.816 / 0.826 | 0.312 / 0.476 / 0.377 | 3/14 (3) | 6/14 (12) | 11/12 (29) | 0/2 (0) | 6 | 0.627 | 0.540 (0.388 / 0.776) | 120 | 1/7 · 1/7 | 11 · 13 · 13 | 50 |
+| 2 records with separate masks in half of their shared frames stay apart | 0.844 / 0.821 / 0.832 | 0.348 / 0.548 / 0.426 | 4/14 (2) | 8/14 (15) | 11/12 (26) | 0/2 (0) | 4 | 0.626 | 0.541 (0.388 / 0.777) | 127 | 1/7 · 2/7 | 9 · 10 · 10 | 51 |
+| 3 number 2, pieces of furniture joined under one mask, and known after 3 frames instead of 3 masks | 0.887 / 0.795 / 0.839 | 0.297 / 0.452 / 0.358 | 3/14 (2) | 7/14 (19) | 9/12 (24) | 0/2 (0) | 10 | 0.665 | 0.567 (0.432 / 0.767) | 128 | 1/7 · 1/7 | 10 · 13 · 13 | 54 |
+
+- 1: a sliver between two computers joined them by touching surface, so the removed one stayed in the map as its neighbour; a moved
+  trash can stayed on its new record and was never linked to the old one.
+- 2 scores slightly higher, but it is one more typed limit, and 3 adds more of them. 3 is three changes at once. It has the best
+  IDF1 and the worst change F1: whole pieces of furniture keep one id, while more changes are claimed wrongly.
+- The removals of computer 1207 and box 1231 are not credited in any row.
+- "Typed limits left" counts the named constants that decide which object a mask belongs to, which records are joined or linked, and
+  when an object counts as known. It is a count by hand; numbers written directly into the code are not in it.
+- None of the rows has been run on the desk scenes yet.
+
 ### Where the changes are lost (v2)
 
 One stage repaired alone, the others as they are, of 21 changes each:
