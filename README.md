@@ -11,9 +11,7 @@ Everything can run against a simulated desk first; the same stream format comes 
 
 ## Demo
 
-![Viewer at 4x speed, as the page shows it with the wrist camera: the real SO-101 arm does three moves in a row (a white tape roll across the desk and back, then a white tube), each planned in 0.1 s or less and carried out in 24 to 28 s, and the desk map moves each object with the gripper and keeps its id](docs/results/real_three_moves.gif)
-
-<sub>In this recording the header's "NPU seg 14.9/s" is wrong: it counted camera frames. The PC here (RTX 3060) segments about 0.5 frames a second while recording. The viewer now shows the true rate; the picture will be replaced.</sub>
+![Viewer at 4x speed, as the page shows it with the wrist camera: the real SO-101 arm does three moves in a row (a white tube, then a white tape roll across the desk and back), each planned in 0.05 to 0.13 s and carried out in 19 to 27 s, and the desk map moves each object with the gripper, fits it to where the camera sees it and keeps its id](docs/results/real_moves.gif)
 
 The real arm moves a tape roll, seen in the viewer (3× speed, a recorded run fed to the map at its real rate): the wrist camera sweeps the desk and builds the map, the arm grips the roll by its rim, and the map carries that same object with the gripper to its new place, where it stays when the jaws open. The gripper's load tells the map that something is held. `pam-arm move <object> --to <x> <y> --go` does the whole move, from planning to the check on the map ([docs/real-arm.md](docs/real-arm.md#move-an-object)). The wrist camera is in the lower right.
 
