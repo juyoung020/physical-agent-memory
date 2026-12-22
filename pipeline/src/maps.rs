@@ -1551,7 +1551,6 @@ impl Memory {
         let n = obs.len().max(1) as f64;
         let c: V3 = [0, 1, 2].map(|k| obs.iter().map(|p| p[k]).sum::<f64>() / n);
         for i in 0..self.objs.len() {
-            let sup = self.sup;
             let o = &mut self.objs[i];
             if o.settle.is_some() && (o.settle.as_ref().is_some_and(|s| s.until < self.now) || o.off_desk()) {
                 common::info!("놓은 물체 O{} 맞춤 그만: {}", o.id, if o.off_desk() { "책상 위에 없음" } else { "제대로 본 장면 없이 60 초 지남" });
@@ -1570,16 +1569,8 @@ impl Memory {
                 common::info!("{head} 거절, 다른 물체로 보임(생김새 < {HINT_COS})");
                 continue;
             }
-            // 쥔 순간의 굳은 칸(적으면 모두)을 놓은 자리로
-            let thr = o.solid_thr();
-            let cells = || s.g0.cells.values().map(|v| [0, 1, 2].map(|k| v.sum[k] as f64 / v.n as f64));
-            let mut car: Vec<V3> = cells().filter(|p| s.g0.support.get(&key(p, sup)).copied().unwrap_or(0) >= thr).collect();
-            if car.len() < 60 {
-                car = cells().collect();
-            }
-            for p in car.iter_mut() {
-                *p = add(&mv(&s.put.0, p), &s.put.1);
-            }
+            // 쥔 순간의 칸을 놓은 자리로, 받은 점 수와 함께
+            let car: Vec<(V3, f64)> = s.g0.cells.values().filter(|v| v.n > 0).map(|v| (add(&mv(&s.put.0, &[0, 1, 2].map(|k| v.sum[k] as f64 / v.n as f64)), &s.put.1), v.n as f64)).collect();
             let (fit, tried) = crate::settle::fit(&car, &obs, &vis);
             let (r, t, yaw) = match fit {
                 crate::settle::Fit::Poor => {
