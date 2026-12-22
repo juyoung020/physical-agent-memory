@@ -1066,8 +1066,6 @@ dependencies = [
  "image",
  "lz4_flex",
  "mimalloc",
- "ndarray",
- "ort",
  "pam-gpu",
  "pam-infer",
  "rayon",

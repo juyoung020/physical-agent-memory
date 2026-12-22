@@ -77,7 +77,7 @@ struct Args {
     stream: Option<String>, // --stream <파일|->: 녹화·파이프로 받는 장면 스트림(위치·컬러·깊이). --slam 이면 "--slam"
     slam: Option<slam::app::Args>, // --slam "<위치 인자>": 같은 프로세스에서 위치 프로그램을 돌림(장면은 메모리 큐로)
     rebuild_every: f64,     // --rebuild-every S: 지도 노드가 움직이면(루프 클로저) S 초에 한 번까지 보관한 장면을 고친 위치로 다시 쌓음(0 = 끝에만)
-    embed: Option<String>,  // --embed <vision_model.onnx | .dxnn>: 물체 사진마다 검색용 벡터(SigLIP2 영상 인코더)를 남김
+    embed: Option<String>,  // --embed radio | <.dxnn>(보드): 물체마다 이름 · 검색용 벡터를 남김
     vocab: Option<String>,  // --vocab <글 벡터 파일>: 물체 사진이 가장 닮은 이름을 물체 이름으로 씀(--embed 와 함께, 파일은 sgview --encode-vocab 이 만듦)
     structural: Option<String>, // --structural <글 벡터 파일>: 벽 · 바닥 · 천장 판정 표(기본 vocab/structural.voc, 사진 벡터가 있어야)
     kf_store_mb: usize,     // --kf-store-mb: 다시 쌓기용 장면 보관 예산(넘으면 하나 걸러 버림)
@@ -108,7 +108,13 @@ fn args(v: &common::cli::Argv) -> Args {
     if let Some(f) = get("--follow") {
         follow::set_size(&f).unwrap_or_else(|e| panic!("{e}"));
     }
-    let radio = get("--embed").map_or(radio_seg, |e| e == "radio");
+    // 이름 · 검색 벡터: RADIO → SAM 3 분할이면 같은 RADIO 의 siglip2-g 머리(radio), 보드면 SigLIP2 사진 인코더(NPU), 분할이 없으면 끔
+    let embed = match get("--embed") {
+        None if radio_seg => Some("radio".into()),
+        None if cfg!(feature = "dxrt") => Some(models::embed()),
+        e => e.filter(|e| e != "off" && e != "none"),
+    };
+    let radio = embed.as_deref() == Some("radio");
     Args {
         tum: get("--tum").unwrap_or_default().into(),
         out: get("--out").unwrap_or_else(|| {
@@ -116,10 +122,9 @@ fn args(v: &common::cli::Argv) -> Args {
             std::process::exit(2)
         }).into(),
         seg,
-        // 사진 벡터: RADIO → SAM 3 분할이면 같은 RADIO 의 siglip2-g 머리(radio), 아니면 SigLIP2 사진 인코더
-        embed: models::opt(get("--embed"), if radio_seg { models::radio } else { models::embed }),
-        vocab: models::opt(get("--vocab"), if radio { models::radio_vocab } else { models::vocab }).filter(|_| get("--embed").is_none_or(|e| e != "off" && e != "none")), // 이름은 사진 벡터가 있어야
-        structural: models::opt(get("--structural"), if radio { models::radio_structural } else { models::structural }).filter(|_| get("--embed").is_none_or(|e| e != "off" && e != "none")),
+        vocab: models::opt(get("--vocab"), if radio { models::radio_vocab } else { models::vocab }).filter(|_| embed.is_some()), // 이름은 사진 벡터가 있어야
+        structural: models::opt(get("--structural"), if radio { models::radio_structural } else { models::structural }).filter(|_| embed.is_some()),
+        embed,
         every: get("--every").map_or(0, |s| s.parse::<usize>().unwrap().max(1)),
         conf: get("--conf").map_or(0.35, |s| s.parse().unwrap()),
         live: get("--live").map_or(0.0, |s| s.parse().unwrap()),
@@ -140,8 +145,8 @@ fn args(v: &common::cli::Argv) -> Args {
             let mut c = sgview::Config::parse([out, "--port".into(), port].into_iter().chain(it).collect());
             // 위치 추적(--slam) 재생은 방 · 건물 기억: 뷰어를 책상 보기로 시작하지 않음
             c.room |= v.group("--slam").is_some();
-            // 글 검색: 따로 주지 않으면 사진 벡터와 같은 공간의 글 벡터. --embed radio 면 미리 만든 SigLIP2-giant 이름 · 구절 표(글 탑 없이),
-            // 아니면 모델 폴더의 SigLIP2-base 글 모델
+            // 글 검색: 따로 주지 않으면 물체 벡터와 같은 공간의 글 벡터. --embed radio 면 미리 만든 SigLIP2-giant 이름 · 구절 표(글 탑 없이),
+            // 아니면(보드) 모델 폴더의 SigLIP2-base 글 모델
             if radio && c.search_model.is_none() && c.vocab.is_none() {
                 c.vocab = Some(format!("{},{}", models::radio_vocab(), models::radio_phrases()));
             } else if c.search_model.is_none() {
@@ -584,19 +589,15 @@ mod models {
             find("sam3/model.safetensors").parent().unwrap().to_string_lossy().into_owned()
         }
     }
-    /// 분할이 RADIO → SAM 3 이고 SigLIP2-giant 풀링 머리 · 이름 글 벡터가 있으면 사진 벡터를 그 RADIO 의 siglip2-g 머리에서
+    /// 분할이 RADIO → SAM 3 이면 이름 · 검색 벡터를 그 RADIO 의 siglip2-g 머리에서(풀링 머리가 없으면 받는 명령을 알리고 끝낸다)
     pub fn radio_names(seg: &str) -> bool {
         if cfg!(feature = "dxrt") || !std::path::Path::new(seg).join("vocab.json").exists() {
             return false;
         }
-        // RADIO → SAM 3 분할인데 SigLIP2-giant 풀링 머리가 없고 SigLIP2-base 사진 인코더도 없으면 이름을 붙일 수 없으니 받는 명령을 알리고 끝낸다
-        if !radio_head().exists() && !std::path::Path::new(&embed()).exists() {
+        if !radio_head().exists() {
             common::models::missing("siglip2-g/vision_head.safetensors");
         }
-        radio_head().exists() && std::path::Path::new(&radio_vocab()).exists()
-    }
-    pub fn radio() -> String {
-        "radio".into()
+        true
     }
     /// SigLIP2-giant 글 벡터(저장소 vocab/siglip2-g/, 없으면 모델 폴더의 siglip2-g/)
     pub fn radio_vocab() -> String {
@@ -613,9 +614,9 @@ mod models {
     pub fn radio_head() -> PathBuf {
         find("siglip2-g/vision_head.safetensors")
     }
+    /// 보드의 사진 인코더(NPU)
     pub fn embed() -> String {
-        let onnx = find("siglip2-base-patch32-256/vision_model.onnx");
-        if cfg!(feature = "dxrt") { first(vec![find("siglip2-vision_npu.dxnn"), onnx]) } else { first(vec![onnx]) }
+        first(vec![find("siglip2-vision_npu.dxnn")])
     }
     /// 저장소 vocab/ 의 글 벡터 파일(작업 폴더 · 모델 폴더 · 실행 파일 옆 · 실행 파일 위 저장소 순)
     fn voc(file: &str) -> String {

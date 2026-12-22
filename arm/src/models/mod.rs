@@ -31,7 +31,7 @@ enum Base {
 enum Group {
     /// 기본 파이프라인(RADIO → SAM 3 마스크 · RADIO DINOv3 정체 · RADIO SigLIP2-g 이름 · DA3 깊이 · AdaPoinTr 모양) + 팔 + 시뮬
     Default,
-    /// 기본이 아닌 길(SigLIP2-base 사진 인코더 · 뷰어 글 검색)
+    /// 기본이 아닌 길(뷰어의 SigLIP2-base 글 탑)
     Optional,
 }
 
@@ -191,8 +191,7 @@ fn items() -> Vec<Item> {
         Item { rel: "vocab/siglip2-g/structural.voc".into(), base: Repo, group: Default, size: 49225, sha256: "504ec5098fa9eabf0ed32499a555cd51a925312b1a7b3cb11d7efff1dc7acc7d", how: How::InRepo, what: "structure names encoded by the SigLIP2-giant text tower" },
         Item { rel: "depth/da3_large.safetensors".into(), base: Models, group: Default, size: 1643843860, sha256: "739905c423cf0d6ccaf9e61a8401d82ba1ac32d7f4d3ee6dca8f92b377633f64", how: How::Url(hf(DA3.0, DA3.1, "model.safetensors")), what: "Depth Anything 3 (sim depth; the real arm uses the D435 depth)" },
         Item { rel: "complete/adapointr_pcn.safetensors".into(), base: Models, group: Default, size: 130025908, sha256: "e37d5319052b0efbf7c3f2a04e2cb4bd667164a63fe444d1007d9dac466efc19", how: How::Torch(ADAPOINTR_URL.into(), ADAPOINTR), what: "AdaPoinTr PCN shape completion (from AdaPoinTr_PCN.pth)" },
-        Item { rel: "siglip2-base-patch32-256/vision_model.onnx".into(), base: Models, group: Optional, size: 378478689, sha256: "0ddb7507cfcb54c2cd503029949add9dc6586de67164bb69c2c09588cdcc9719", how: How::Url(hf(SIGLIP2B.0, SIGLIP2B.1, "onnx/vision_model.onnx")), what: "SigLIP2-base photo encoder (names with --seg FastSAM)" },
-        Item { rel: "siglip2-base-patch32-256/text_model_fp16.onnx".into(), base: Models, group: Optional, size: 564862230, sha256: "3f8149272095410332433ca84f2c99611ed4679429eff43fbf3983ea15664ef3", how: How::Url(hf(SIGLIP2B.0, SIGLIP2B.1, "onnx/text_model_fp16.onnx")), what: "SigLIP2-base text tower (viewer text search)" },
+        Item { rel: "siglip2-base-patch32-256/text_model_fp16.onnx".into(), base: Models, group: Optional, size: 564862230, sha256: "3f8149272095410332433ca84f2c99611ed4679429eff43fbf3983ea15664ef3", how: How::Url(hf(SIGLIP2B.0, SIGLIP2B.1, "onnx/text_model_fp16.onnx")), what: "SigLIP2-base text tower (viewer text search of memories made on the board)" },
         Item { rel: "siglip2-base-patch32-256/tokenizer.json".into(), base: Models, group: Optional, size: 34363039, sha256: "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322", how: How::Url(hf(SIGLIP2B.0, SIGLIP2B.1, "tokenizer.json")), what: "SigLIP2 tokenizer (viewer text search)" },
     ];
     // 리눅스만: 윈도우는 ONNX Runtime 이 실행 파일에 들어 있다

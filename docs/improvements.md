@@ -61,10 +61,8 @@ Planning items rate impact for a real-arm run of the plan; the executor runs out
 
 ## Perception
 
-- Embedder crop is the raw box stretched to a square with background (`main.rs:2862-2871`, `embed.rs:20-56`). → Pad to square, grey out outside the mask. (H, M)
 - Flat objects lose their points to the desk filter (`main.rs:2825`). (H, M)
 - Thin masks erode to nothing (3 px, `main.rs:2789`). (M–H, S)
-- SigLIP2 runs on ONNX Runtime on CPU, one image at a time (`embed.rs:414-489`) — also against the no-ORT rule. → CUDA port, batched. (H, L)
 
 ## Persistence
 

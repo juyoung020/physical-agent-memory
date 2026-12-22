@@ -12,7 +12,7 @@ ondevice — 물체 기억 · 점 지도 · 뷰어(pipeline/, 8092)
   C-RADIOv4 → SAM 3 분할(RADIO 등뼈 sam3 머리 → SAM 3 점 격자 자동 마스크, 이름 없는 물체 마스크 + 장면 안 마스크 번호, 직접 짠 CUDA, 보드는 ObjectSAM): 일꾼이 한가한 장면마다(실시간은 밀리면 건너뜀, 재생 --no-drop 은 모든 장면)
   침입체 가리기: 가만히 선 카메라 앞에 화면 가장자리에서 새로 들어와 책상 위에 뜬 깊이 덩어리(손 · 팔)와 그것이 쥔 것은 물체로 넣지 않고 그 화소 깊이를 지움
   마스크 → 세계 점(책상 번짐 · 뜬 깊이 빼기) → 물체 기억에 더함(같은 물체 찾기 · 관측 때 합치기, pipeline/src/maps.rs)
-  이름 · 검색 벡터: RADIO → SAM 3 이면 같은 RADIO 의 siglip2-g 머리를 마스크마다 SigLIP2-giant 풀링 머리로(분할 단계) → 이름 표(models/siglip2-g/indoor.voc) · 구조물 표(models/siglip2-g/structural.voc: 벽 · 바닥 · 천장), 다른 분할기면 SigLIP2 사진 벡터(비동기 일꾼) → vocab/indoor.voc · vocab/structural.voc
+  이름 · 검색 벡터: 같은 RADIO 의 siglip2-g 머리를 마스크마다 SigLIP2-giant 풀링 머리로(분할 단계) → 이름 표(vocab/siglip2-g/indoor.voc) · 구조물 표(vocab/siglip2-g/structural.voc: 벽 · 바닥 · 천장). 보드는 SigLIP2-base 사진 인코더(NPU) → vocab/indoor.voc · vocab/structural.voc
         ▼ 물체 기억
   빈 자리 증거 · 사람이 들고 감 · 옮겨짐 잇기 → 아래 "물체 지우기 · 옮김"
   중복 합치기 · 헛것 지우기(15 장마다)
