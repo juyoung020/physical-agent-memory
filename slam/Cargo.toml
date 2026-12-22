@@ -13,13 +13,8 @@ rayon = "1"
 # 루프 · 재위치 신경망(PC): ONNX Runtime(common 과 같은 판)
 ort = { version = "=2.0.0-rc.15", optional = true }
 
-[build-dependencies]
-cc = "1"
-
 [features]
 default = []
 # 루프 · 재위치 신경망 실행기(nnrun): PC = ONNX Runtime, 보드 = DXRT
 onnx = ["dep:ort", "common/onnx"]
 dxrt = ["common/dxrt"]
-# 위치 추적 = 원본 RTAB-Map 0.24.2(C++, cpp/rtab.cc): RTABMAP_DIR(기본 ~/opt/rtabmap_a76) · OPENCV_DIR(기본 ~/opt/opencv)에 설치한 것을 링크
-rtabmap = []

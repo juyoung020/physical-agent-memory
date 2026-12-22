@@ -39,13 +39,8 @@ impl SlamBackend for crate::app::Runner {
     }
 }
 
-/// 같은 프로세스 처리 루프용 백엔드와 장면 입력(원래 입력, 미리 할 일)을 연다. `rtabmap` 기능이면 원본 RTAB-Map(C++), 아니면 포팅판
+/// 같은 프로세스 처리 루프용 백엔드와 장면 입력(원래 입력, 미리 할 일)을 연다
 pub fn open(a: crate::app::Args) -> Result<(Box<dyn SlamBackend>, Box<dyn FrameSource>, Option<Prep>), String> {
-    #[cfg(feature = "rtabmap")]
-    return crate::rtab::open(a);
-    #[cfg(not(feature = "rtabmap"))]
-    {
-        let (r, src, prep) = crate::app::Runner::new(a, true, None)?;
-        Ok((Box::new(r), src, prep))
-    }
+    let (r, src, prep) = crate::app::Runner::new(a, true, None)?;
+    Ok((Box::new(r), src, prep))
 }

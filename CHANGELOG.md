@@ -368,6 +368,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **호환 변경:** embeddings are PE-Core (1024-d) instead of SigLIP2 (768-d); stored memories need a rebuild.
 
 ### Removed
+- The optional link to the original RTAB-Map C++ program (`rtabmap` feature); the Rust SLAM in `slam/` is unchanged.
 - The `MEMMAP_PARTS`, `MEMMAP_PTS_LOG` and `MEMMAP_CKPT_EVERY` debug switches of `ondevice`.
 - Three stale programs of the `ondevice` crate: `bench` (it called the former `memmap`), `objcmp` and `rgbd2tum`.
 - **호환 변경:** The unused depth providers of `pam-arm --depth`: `metric3d`, `moge`, `unidepth`, `da3m`, `dav2` and `da3file`, the multi-view corrections `+mvs` and `+mvf` and the fits `#affine` and `#affine_inv`. What stays is `gt`, `cam`, `da3:<safetensors>` with `#raw` or `#scale`, and `none`; `pam-arm` no longer links ONNX Runtime.

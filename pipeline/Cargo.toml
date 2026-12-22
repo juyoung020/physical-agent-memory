@@ -28,8 +28,6 @@ default = ["onnx"]
 # ONNX Runtime 으로 도는 뷰어 글 인코더 · 루프 클로저 특징 모델
 onnx = ["sgview/search-onnx", "slam/onnx"]
 dxrt = ["common/dxrt", "sgview/dxrt", "slam/dxrt"]
-# 위치 추적 = 원본 RTAB-Map(C++, 보드 ~/opt/rtabmap_a76)
-rtabmap = ["slam/rtabmap"]
 mimalloc = ["dep:mimalloc"]
 
 # 한 프로그램: ondevice [run] … = 물체 기억(memmap), ondevice slam … = 위치 프로그램, ondevice view … = 뷰어 서버
