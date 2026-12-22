@@ -449,7 +449,7 @@ Missed:
 - `ring.txt`, both maps: the toaster, the pan, the backpack and the bowl. The model-depth map also misses the teapot.
 
 The extra objects are mostly second pieces of a found object (a mug handle side, a box top) and pieces of the pan.
-All four scenes and both depths are in `arm/gate.sh` (`docs/map_audit.md`).
+These scenes and both depths are in `arm/gate.sh` (`docs/gate.md`).
 
 ## Map quality against the true scene
 

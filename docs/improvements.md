@@ -55,7 +55,7 @@ Planning items rate impact for a real-arm run of the plan; the executor runs out
 - Truncation band narrower than model-depth error; stereo confidence discarded (`chunks.rs:39-40`). (H, M)
 - Edge and flying-pixel thresholds are room-scale (`main.rs:145-147, 3260`). → One σ(z, source). (H, S) Measured with σ = 3 mm + 0.4 % · z² (the `smooth_depth` noise) for both: 5σ gave gate found 28 → 27, 3σ 28 → 26, maps unchanged.
 - Chunk splitting gives layered surfaces under FK poses (`chunks.rs:13-20`). → One chunk with absolute poses. (M, S)
-- Carving inactive at desk distances (`chunks.rs:25-31, 411-453`). (M, M)
+- Chunks keep up to three copies of one surface (`DUP_RATIO` 1.5, `DUP_MIN` 6 in `chunks.rs`): with exact depth 52–64 % of the points have a point of another chunk within half a voxel, with model depth the copies lie up to 7.7 mm (desk) and 11.5 mm (ring) apart (p90). → Integrate a revisit into the chunk it overlaps, or drop a point by its nearest neighbour. (M, M)
 - An arm stream without `--floor-z` collects no floor samples (the wrist camera is 0.18–0.3 m above the desk) and falls back to a 1.4 m camera height (`pipeline/src/main.rs:1710`): the whole map floats. `pam-arm scan` passes `--floor-z`. → Refuse to start when frames carry joints and `--floor-z` is missing. (H, S)
 - One 0.23 s joint lag for replay (paired by skillarm) and live (polled arrival times) (`kin/src/lib.rs:18-19`, `source.rs`); intrinsics scale by width only from a fixed 640 calibration (`kin/src/lib.rs`). → Lag and calibration size from the calib JSON. (M, S–M)
 

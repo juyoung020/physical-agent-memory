@@ -1,7 +1,7 @@
 # Object-memory benchmark
 
 `pam-arm bench` scores one object memory against the true objects of the simulated scene it was built from.
-It is separate from the regression gate (`arm/gate.sh`, `docs/map_audit.md`): it has its own command, script and result files, and the gate rows and baseline stay as they are.
+It is separate from the regression gate (`arm/gate.sh`, `docs/gate.md`): it has its own command, script and result files, and the gate rows and baseline stay as they are.
 
 ```bash
 # one memory
