@@ -237,6 +237,8 @@ pub struct Settle {
 }
 /// 놓은 물체를 본 장면에 맞추는 기간(초)
 const SETTLE_S: f64 = 60.0;
+/// 맞추기를 기다리는 물체에 합쳐져도 되는 조각의 점 수(쥔 순간 모습의 점 수에 대한 몫)
+const SETTLE_JOIN: f64 = 0.25;
 
 /// 화소를 가린 것(빈 자리 판정): 없음 · 침입체(손 · 손에 든 것) · 로봇 자기 몸(집게 · 팔)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1349,9 +1351,23 @@ impl Memory {
     pub fn hold(&mut self, id: u32, pose: (crate::geom::M3, V3)) -> bool {
         let Some(&i) = self.at.get(&id) else { return false };
         self.hold_seq += 1;
-        let seq = self.hold_seq;
-        let o = &mut self.objs[i as usize];
-        self.vacated.push((self.now, o.pos, o.extent));
+        let (seq, sup) = (self.hold_seq, self.sup);
+        let Memory { objs, index, vacated, now, .. } = &mut *self;
+        let o = &mut objs[i as usize];
+        // 굳은 칸만 들고 간다: 몇 장면에만 붙은 옆 조각은 굵은 칸(4 cm)을 새 자리에서 다시 나눌 때 몸통과 한 칸이 되어 굳은 칸 행세를 하고,
+        // 놓은 물체의 자리 · 크기를 끌었다(실물 테이프 33 mm, 메시는 제자리)
+        let thr = o.solid_thr();
+        let solid = |v: &OV| v.n > 0 && o.support.get(&key(&[0, 1, 2].map(|k| v.sum[k] as f64 / v.n as f64), sup)).copied().unwrap_or(0) >= thr;
+        let cells: FastMap<u64, OV> = o.cells.iter().filter(|(_, v)| solid(v)).map(|(k, v)| (*k, v.clone())).collect();
+        if cells.len() >= 20 && cells.len() < o.cells.len() {
+            o.cells = std::sync::Arc::new(cells);
+            for k in o.support.iter().filter(|(_, n)| **n < thr).map(|(k, _)| *k).collect::<Vec<_>>() {
+                o.support.remove(&k);
+                index.remove(k, o.id);
+            }
+            o.changed();
+        }
+        vacated.push((*now, o.pos, o.extent));
         o.state = "held";
         o.held_seq = seq;
         o.settle = None;
@@ -1593,6 +1609,9 @@ impl Memory {
             self.carry_to(id, (mm(&s.put.0, &g.0), add(&mv(&s.put.0, &g.1), &s.put.1)));
             let o = &mut self.objs[i];
             (o.carry, s.g0) = (None, o.carry0.take().unwrap());
+            // 어긋나 있던 동안 빈 곳으로 센 칸은 새 자리의 칸이 아님
+            o.free.clear();
+            o.free_cam = None;
             let f = |m: &M3, v: &V3| (m.map(|row| row.map(|x| x as f32)), v.map(|x| x as f32));
             if let Some(sh) = &s.g0.shape {
                 o.shape = Some(sh.moved(&s.put.0, &s.put.1));
@@ -1829,8 +1848,15 @@ impl Memory {
             let (l, r) = objs.split_at_mut(keep);
             (&mut r[0], &mut l[drop])
         };
-        // 다른 조각이 섞이면 쥔 순간 모습만으로 다시 옮길 수 없음
-        a.settle = None;
+        // 맞추기는 쥔 순간 모습에서 다시 옮기므로 그 뒤 합친 칸은 새로 보아야 한다: 작은 조각(놓은 물체 자신의 옛 조각 · 새 조각)이면 이어 가고,
+        // 큰 물체가 합쳐지면 그만둔다
+        if let Some(s) = &a.settle {
+            let pts = |c: &FastMap<u64, OV>| c.values().map(|v| v.n as f64).sum::<f64>();
+            if pts(&b.cells) > SETTLE_JOIN * pts(&s.g0.cells) {
+                common::info!("놓은 물체 O{} 맞춤 그만: 큰 물체 O{} 와 합침", a.id, b.id);
+                a.settle = None;
+            }
+        }
         centers.remove(b.gcell, b.id);
         // 사라진 물체에 작은 조각(칸 GONE_REVIVE 몫 아래)이 붙으면 되살리지 않는다: 옛 자리에 다시 잡힌 번짐 조각
         let revive = !a.off_desk() || b.support.len() as f32 >= GONE_REVIVE * a.support.len() as f32;
@@ -1973,7 +1999,7 @@ impl Memory {
         keep
     }
 
-    /// 빈 자리 증거(가시성을 따진 자유 공간): 화면에 드는 물체마다 그 물체 칸(평균 점, 최대 CELL_MAX 개)을 사진에 비춰 그 화소 깊이와 견준다.
+    /// 빈 자리 증거(가시성을 따진 자유 공간): 화면에 드는 물체마다 그 물체 칸(평균 점, 약 CELL_MAX 개)을 사진에 비춰 그 화소 깊이와 견준다.
     /// 칸마다 셋 중 하나:
     /// - 가림: 깊이가 점보다 앞(다른 물체 · 팔 · 그 물체 자신의 앞면) → 세지 않음(안 보인 것은 없어진 증거가 아님)
     /// - 닿음: 깊이가 점 둘레 → 물체(또는 무언가)가 아직 그 자리에 있음
@@ -2041,10 +2067,11 @@ impl Memory {
             // 화면 안 칸 수 · 그 가운데 침입체 화소에 덮인 칸 수
             let (mut nv, mut nc) = (0usize, 0usize);
             // 책상 가까운 칸(깊이 오차 2 배 안): 칸 하나로는 못 가려 모아서 본다. 가리지 않은 칸 수 · 칸 너머로 더 본 깊이 합 · 책상까지 남은 깊이 합
-            let (mut low, mut low_past, mut low_gap) = (0usize, 0.0f64, 0.0f64);
-            let step = o.cells.len().div_ceil(CELL_MAX).max(1);
-            for (&ck, cv) in o.cells.iter().step_by(step) {
-                if cv.n == 0 {
+            let (mut low, mut past_um, mut gap_um) = (0usize, 0i64, 0i64);
+            // 칸이 많으면 키로 솎음(표에 든 차례와 무관)
+            let step = o.cells.len().div_ceil(CELL_MAX).max(1) as u64;
+            for (&ck, cv) in o.cells.iter() {
+                if cv.n == 0 || step > 1 && crate::geom::mix(ck) % step != 0 {
                     continue;
                 }
                 let p = [0, 1, 2].map(|j| cv.sum[j] as f64 / cv.n as f64);
@@ -2075,7 +2102,8 @@ impl Memory {
                 let gap = if p[2] - pwc[2] < -0.01 { pc[2] * (floor_z - pwc[2]) / (p[2] - pwc[2]) - pc[2] } else { f64::INFINITY };
                 if gap < 2.0 * tol {
                     if gap > 0.0 && dz >= pc[2] - (2.0 * tol).max(0.015) && inside(u, v, ABSENT_EDGE) {
-                        (low, low_past, low_gap) = (low + 1, low_past + (dz - pc[2]), low_gap + gap);
+                        // 마이크로미터 정수로 더함: 더하는 차례와 무관
+                        (low, past_um, gap_um) = (low + 1, past_um + ((dz - pc[2]) * 1e6).round() as i64, gap_um + (gap * 1e6).round() as i64);
                     }
                     continue;
                 }
@@ -2092,6 +2120,7 @@ impl Memory {
                 let behind = dz > pc[2] + (2.0 * tol).max(0.015);
                 cls.push((ck, inbox, past, behind));
             }
+            let (low_past, low_gap) = (past_um as f64 * 1e-6, gap_um as f64 * 1e-6);
             let free = cls.iter().filter(|c| c.1 && c.2).count();
             let n = cls.iter().filter(|c| c.1).count();
             // 센서 깊이로 빈 자리가 뚜렷하면 옆 물체 상자가 귀퉁이만 닿은 것은 그 물체를 본 것이 아니다(조금 옮긴 물체의 새 상자가 옛 상자와 겹침):
@@ -3556,9 +3585,114 @@ mod tests {
             assert_eq!(m.update("tube", 0.9, &obs, 0.3, 10.0 + i as f64, 1, crop, None, None), id);
         }
         assert_eq!((off(&m), m.settling(), m.objs[0].state), (0, false, "seen"));
+        // 놓은 뒤 작은 조각이 합쳐져도 맞춤은 이어지고, 큰 물체가 합쳐지면 그만둠
+        for (n, goes_on) in [(1, true), (6, false)] {
+            let mut m = m.clone();
+            carried(&mut m);
+            let c = m.objs[0].pos;
+            for i in 0..n {
+                m.n_seg += 1;
+                let part: Vec<_> = at(29.5, [c[0], c[1] + 0.2, c[2]], 0.003).into_iter().filter(|p| !goes_on || p.0[0] < c[0] - 0.05).collect();
+                m.update("tube", 0.9, &part, 0.3, 20.0 + i as f64, 1, crop, None, None);
+            }
+            assert_eq!(m.objs.len(), 2);
+            let other = m.objs.iter().find(|o| o.id != id).unwrap().id;
+            assert!(m.join(id, other));
+            assert_eq!(m.settling(), goes_on, "조각 {n} 회");
+        }
         // 다시 쥐면 새로 시작
         m.hold(id, (turn(0.0), truth));
         assert!(!m.settling());
+    }
+
+    #[test]
+    fn a_carried_object_leaves_its_faint_cells_behind() {
+        // 실물 2026-12-22 13:05: 놓은 테이프의 자리(pos)만 33 mm 밀리고 메시는 제자리였다. 처음 몇 장에 붙은 옆 조각(굳은 칸 문턱 아래라 자리 계산에서
+        // 빠져 있던 것)이, 옮기며 굵은 칸을 다시 나눌 때 몸통과 한 칸이 되어 문턱을 넘고 자리를 끌었다
+        let ring = |c: V3| -> Vec<(V3, V3)> {
+            [(0.0, 0.042, 0.090, 0.006), (0.0, -0.042, 0.090, 0.006), (0.042, 0.0, 0.006, 0.078), (-0.042, 0.0, 0.006, 0.078)].map(|(x, y, sx, sy)| ([c[0] + x, c[1] + y, 0.025], [sx, sy, 0.05])).to_vec()
+        };
+        // 깊이에서 책상 위 8 mm 넘는 화소 = 마스크 점
+        let mask = |cam: &V3, d: &crate::depth::Depth| -> Vec<(V3, [u8; 3])> {
+            (0..TW * TH).step_by(2).filter_map(|i| {
+                let z = d.at(i) as f64;
+                let p = crate::geom::add(cam, &crate::geom::mv(&DOWN, &[((i % TW) as f64 - TK[2]) / TK[0] * z, ((i / TW) as f64 - TK[3]) / TK[1] * z, z]));
+                (z > 0.0 && p[2] > 0.008).then_some((p, [200; 3]))
+            }).collect()
+        };
+        let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
+        let see = |m: &mut Memory, at: V3, cam: V3, seed: u64, t: f64| {
+            let d = ray_depth(&cam, &ring(at), 0.002, seed);
+            m.n_seg += 1;
+            let pts = mask(&cam, &d);
+            m.settle(&pts, None, t, |_| crate::settle::See::Yes);
+            let id = m.update("tape", 0.9, &pts, 0.3, t, 1, crop, Some(cam), None);
+            m.check_missing(&HashSet::from([id]), TK, &DOWN, &cam, &d, TW, TH, 0.0, None, t);
+            if m.objs[0].cells.len() * 20 > m.objs[0].cells_saved * 21 {
+                m.refresh(0);
+                m.objs[0].cells_saved = m.objs[0].cells.len();
+            }
+            id
+        };
+        let a = [0.30, 0.0, 0.0];
+        let mut m = Memory::new(0.006, 0.04);
+        // 첫 장에만 옆 조각이 한 마스크로
+        let junk: Vec<(V3, [u8; 3])> = (0..900).map(|i| ([a[0] - 0.03 + 0.002 * (i % 30) as f64, a[1] + 0.047 + 0.0012 * (i / 30) as f64, 0.012 + 0.001 * (i % 7) as f64], [90; 3])).collect();
+        for i in 0..14u64 {
+            let cam = [0.28 + 0.01 * (i % 5) as f64, -0.02 + 0.01 * (i / 5) as f64, 0.35];
+            if i == 0 {
+                let mut p = mask(&cam, &ray_depth(&cam, &ring(a), 0.002, 1));
+                p.extend(&junk);
+                m.n_seg += 1;
+                m.update("tape", 0.9, &p, 0.3, 0.0, 1, crop, Some(cam), None);
+                continue;
+            }
+            see(&mut m, a, cam, i + 1, i as f64);
+        }
+        m.refresh(0);
+        let (id, p0) = (m.objs[0].id, m.objs[0].pos);
+        assert_eq!(m.objs.len(), 1);
+        const I: crate::geom::M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let worst = [0.0, 0.007, 0.013, 0.02, 0.027, 0.033].iter().map(|dy| {
+            let mut m = m.clone();
+            let b = [a[0] + 0.043, a[1] + 0.12 + dy, a[2]];
+            m.hold(id, (I, a));
+            m.carry_to(id, (I, b));
+            m.release(id);
+            m.refresh(0);
+            let p = m.objs[0].pos;
+            (p[0] - p0[0] - b[0] + a[0]).hypot(p[1] - p0[1] - b[1] + a[1])
+        }).fold(0.0, f64::max);
+        assert!(worst < 0.005, "놓은 뒤 자리가 {:.0} mm 밀림", worst * 1e3);
+    }
+
+    #[test]
+    fn a_big_object_is_judged_the_same_whatever_the_cell_order() {
+        // 칸이 CELL_MAX 를 넘는 물체: 칸을 넣은 차례가 달라도 빈 자리 판정 수가 같음
+        let pts: Vec<(V3, [u8; 3])> = (0..6400).map(|i| ([0.2 + 0.0065 * (i % 80) as f64 * 0.5, -0.13 + 0.0065 * (i / 80) as f64 * 0.5, 0.03 + 0.0065 * (i % 5) as f64], [200; 3])).collect();
+        let run = |rev: bool| {
+            let mut m = Memory::new(0.003, 0.04);
+            for k in 0..5 {
+                let mut p = pts.clone();
+                if rev {
+                    p.reverse();
+                }
+                m.n_seg += 1;
+                m.update("box", 0.9, &p, 0.3, k as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            }
+            assert!(m.objs[0].cells.len() > CELL_MAX);
+            m.refresh(0);
+            // 절반만 남은 장면: 솎은 칸에 따라 빔 · 닿음 수가 갈린다
+            let d = ray_depth(&[0.3, 0.0, 0.35], &[([0.25, 0.0, 0.03], [0.1, 0.3, 0.06])], 0.0, 1);
+            m.n_seg += 1;
+            m.check_missing(&HashSet::new(), TK, &DOWN, &[0.3, 0.0, 0.35], &d, TW, TH, 0.0, None, 9.0);
+            let o = &m.objs[0];
+            let mut f: Vec<u64> = o.free.keys().copied().collect();
+            f.sort_unstable();
+            (o.vis_free, o.vis_hit, o.absent, f)
+        };
+        assert_eq!(run(false), run(true));
+        assert!(!run(false).3.is_empty());
     }
 
     #[test]
