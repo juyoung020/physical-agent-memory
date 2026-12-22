@@ -59,7 +59,7 @@ MODELS (found in $ONDEVICE_MODELS or the repository's models/; `pam-arm models` 
   --complete-yaws N      completion yaw hypotheses (default 4, 1-8)
 
 THREADS AND TIMING
-  --pool N               worker pool size (default 3)
+  --pool N               worker pool size (default 3, 8 with --tum)
   --threads <auto|none|role=nice[:core],...>  thread priority and cores (default auto)
   --rt <roles>           SCHED_FIFO roles (Linux, needs permission)
   --mlock                lock the loaded memory
