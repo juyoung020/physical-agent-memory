@@ -41,6 +41,59 @@ pub enum Fit {
     Move { r: M3, t: V3, yaw: f64 },
 }
 
+/// 옮긴 모습의 한 자리가 이 장면에서 보이나, 아니면 왜 안 보이나
+#[derive(Clone, Copy, PartialEq)]
+pub enum See {
+    Yes,
+    /// 화면 밖
+    Out,
+    /// 집게 · 손 화소(둘레 포함)
+    Grip,
+    /// 깊이 없음
+    Blank,
+    /// 앞에 다른 것
+    Behind,
+}
+impl From<bool> for See {
+    fn from(b: bool) -> See {
+        if b { See::Yes } else { See::Grip }
+    }
+}
+
+/// 한 번 맞춰 본 값들(기록 줄용)
+#[derive(Default)]
+pub struct Tried {
+    /// 거절한 까닭(Poor 일 때만)
+    pub why: &'static str,
+    /// 점 수: 옮긴 것 · 관측
+    pub n: [usize; 2],
+    /// 보일 자리의 몫
+    pub vis: f64,
+    /// 안 보이는 몫: 화면 밖 · 집게 손 · 깊이 없음 · 앞에 가림
+    pub hid: [f64; 4],
+    /// 길쭉함: 옮긴 것 · 관측
+    pub elong: [f64; 2],
+    /// 평균 거리(m): 그대로 · 자리만 · 돌림, 그리고 그 돌린 각(도)
+    pub cost: [f64; 3],
+    pub yaw: f64,
+    /// 맞춘 뒤 서로 IN_M 안인 몫: 옮긴 것 · 관측
+    pub hit: [f64; 2],
+}
+
+impl std::fmt::Display for Tried {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "점 {} · {}, 보임 {:.2}(≥ {VIS_MIN})", self.n[0], self.n[1], self.vis)?;
+        if self.vis < 1.0 {
+            write!(f, " 안 보임 화면 밖 {:.2} 집게 · 손 {:.2} 깊이 없음 {:.2} 앞에 가림 {:.2}", self.hid[0], self.hid[1], self.hid[2], self.hid[3])?;
+        }
+        if self.cost[0] > 0.0 {
+            write!(f, ", 거리 그대로 {:.1} · 자리만 {:.1} · 돌림 {:.1} mm({:.0}°), 길쭉함 {:.1} · {:.1}(≥ {ELONG}), 맞음 {:.2}(≥ {}) · {:.2}(≥ {})", self.cost[0] * 1e3, self.cost[1] * 1e3, self.cost[2] * 1e3, self.yaw,
+                self.elong[0], self.elong[1], self.hit[0], IN_MIN[1], self.hit[1], IN_MIN[0])?;
+        }
+        Ok(())
+    }
+}
+
 /// 점 집합의 xy 거리 칸(가장 가까운 점까지, CAP 에서 자름)
 struct Field {
     lo: [f64; 2],
@@ -94,20 +147,27 @@ fn elong(p: &[[f64; 2]]) -> f64 {
 }
 
 /// 옮긴 모습 car(물체 칸 점, 세계)을 관측 obs(마스크 점, 세계)에. vis: 그 자리가 이 장면에서 보일 자리인가
-pub fn fit(car: &[V3], obs: &[V3], vis: impl Fn(&V3) -> bool) -> Fit {
+pub fn fit<S: Into<See>>(car: &[V3], obs: &[V3], vis: impl Fn(&V3) -> S) -> (Fit, Tried) {
+    let mut tr = Tried { n: [car.len(), obs.len()], ..Default::default() };
     if car.len() < N_MIN || obs.len() < N_MIN {
-        return Fit::Poor;
+        tr.why = "점이 모자람";
+        return (Fit::Poor, tr);
     }
     let c: V3 = [0, 1, 2].map(|k| car.iter().map(|p| p[k]).sum::<f64>() / car.len() as f64);
     let xy = |p: &V3| [p[0] - c[0], p[1] - c[1]];
     let car_n = thin(car);
-    let seen: Vec<[f64; 2]> = car_n.iter().filter(|p| vis(p)).map(xy).collect();
-    if (seen.len() as f64) < VIS_MIN * car_n.len() as f64 {
-        return Fit::Poor;
+    let look: Vec<See> = car_n.iter().map(|p| vis(p).into()).collect();
+    let seen: Vec<[f64; 2]> = car_n.iter().zip(&look).filter(|(_, s)| **s == See::Yes).map(|(p, _)| xy(p)).collect();
+    tr.hid = [See::Out, See::Grip, See::Blank, See::Behind].map(|w| look.iter().filter(|s| **s == w).count() as f64 / look.len() as f64);
+    tr.vis = seen.len() as f64 / car_n.len() as f64;
+    if tr.vis < VIS_MIN {
+        tr.why = "옮긴 모습이 덜 보임";
+        return (Fit::Poor, tr);
     }
     let obs_n: Vec<[f64; 2]> = thin(obs).iter().map(xy).collect();
     let (fc, fo) = (Field::new(&car.iter().map(xy).collect::<Vec<_>>()), Field::new(&obs.iter().map(xy).collect::<Vec<_>>()));
-    let long = elong(&seen).min(elong(&obs_n)) >= ELONG;
+    tr.elong = [elong(&seen), elong(&obs_n)];
+    let long = tr.elong[0].min(tr.elong[1]) >= ELONG;
     // 자세(각 rad, 옮김)마다 양쪽 거리
     let each = |yaw: f64, d: [f64; 2], f: &mut dyn FnMut(bool, f32)| {
         let (s, k) = yaw.sin_cos();
@@ -154,12 +214,15 @@ pub fn fit(car: &[V3], obs: &[V3], vis: impl Fn(&V3) -> bool) -> Fit {
     let turned = (-3..=3).map(|i| coarse.1 + (i as f64).to_radians()).map(|y| (fine(y, coarse.0.1), y)).min_by(|a, b| a.0.0.total_cmp(&b.0.0)).unwrap();
     let better = |from: f64, to: f64, g: (f64, f64)| from - to > g.0.max(g.1 * from);
     let (j, d, yaw) = if long && better(still.0, turned.0.0, TURN) { (turned.0.0, turned.0.1, turned.1) } else { (still.0, still.1, 0.0) };
-    let (j, d, yaw) = if better(j0, j, SLIDE) { (j, d, yaw) } else { (j0, [0.0; 2], 0.0) };
+    let (d, yaw) = if better(j0, j, SLIDE) { (d, yaw) } else { ([0.0; 2], 0.0) };
     // 좋은 장면인가: 맞춘 자세에서 양쪽이 서로를 덮음
     let mut hit = [0usize; 2];
     each(yaw, d, &mut |car, v| hit[car as usize] += (v <= IN_M) as usize);
-    if (hit[1] as f64) < IN_MIN[1] * seen.len() as f64 || (hit[0] as f64) < IN_MIN[0] * obs_n.len() as f64 {
-        return Fit::Poor;
+    (tr.cost, tr.yaw) = ([j0, still.0, turned.0.0], turned.1.to_degrees());
+    tr.hit = [hit[1] as f64 / seen.len() as f64, hit[0] as f64 / obs_n.len() as f64];
+    if tr.hit[0] < IN_MIN[1] || tr.hit[1] < IN_MIN[0] {
+        tr.why = if tr.hit[0] < IN_MIN[1] { "옮긴 모습을 관측이 다 덮지 않음" } else { "관측이 옮긴 모습보다 훨씬 큼" };
+        return (Fit::Poor, tr);
     }
     // 높이: 맞춘 자리에서 겹친 점끼리 높이 차의 중앙값
     let (s, k) = yaw.sin_cos();
@@ -175,16 +238,12 @@ pub fn fit(car: &[V3], obs: &[V3], vis: impl Fn(&V3) -> bool) -> Fit {
         .collect();
     dz.sort_by(f64::total_cmp);
     let z = dz.get(dz.len() / 2).copied().unwrap_or(0.0).clamp(-DZ, DZ);
-    if std::env::var_os("PAM_SETTLEDBG").is_some() {
-        common::info!("settledbg 처음 {:.2} 자리만 {:.2} 돌림 {:.2}({:.0}°) → {:.2} mm, 높이 {:.1}, 보임 {:.2}, 맞음 {:.2} {:.2}", j0 * 1e3, still.0 * 1e3, turned.0.0 * 1e3, turned.1.to_degrees(), j * 1e3, z * 1e3,
-            seen.len() as f64 / car_n.len() as f64, hit[1] as f64 / seen.len() as f64, hit[0] as f64 / obs_n.len() as f64);
-    }
     if yaw == 0.0 && d == [0.0; 2] {
-        return Fit::Stay;
+        return (Fit::Stay, tr);
     }
     let r: M3 = [[k, -s, 0.0], [s, k, 0.0], [0.0, 0.0, 1.0]];
     let t = [c[0] + d[0] - (k * c[0] - s * c[1]), c[1] + d[1] - (s * c[0] + k * c[1]), z];
-    Fit::Move { r, t, yaw: yaw.to_degrees() }
+    (Fit::Move { r, t, yaw: yaw.to_degrees() }, tr)
 }
 
 #[cfg(test)]
@@ -231,7 +290,7 @@ mod tests {
             let car = place(&tube(&mut g, 400, 0.0), 32.0, [0.281, 0.059, 0.0]);
             let truth = place(&[[0.079, 0.0, 0.012], [-0.079, 0.0, 0.012]], 50.0, [0.269, 0.066, 0.003]);
             let obs = place(&tube(&mut g, 1500, 0.002), 50.0, [0.269, 0.066, 0.003]);
-            let Fit::Move { r, t, yaw } = fit(&car, &obs, |_| true) else { panic!("씨 {seed}: 안 맞춤") };
+            let Fit::Move { r, t, yaw } = fit(&car, &obs, |_| true).0 else { panic!("씨 {seed}: 안 맞춤") };
             assert!((yaw - 18.0).abs() <= 2.0, "씨 {seed}: {yaw}");
             for (e, q) in place(&[[0.079, 0.0, 0.012], [-0.079, 0.0, 0.012]], 32.0, [0.281, 0.059, 0.0]).iter().zip(&truth) {
                 let p = crate::geom::add(&crate::geom::mv(&r, e), &t);
@@ -246,7 +305,7 @@ mod tests {
             let mut g = Rng(seed);
             let car = place(&roll(&mut g, 400, 0.0), 0.0, [0.317, 0.217, 0.0]);
             let obs = place(&roll(&mut g, 1500, 0.002), 70.0, [0.327, 0.212, 0.0]);
-            let Fit::Move { t, yaw, .. } = fit(&car, &obs, |_| true) else { panic!("씨 {seed}: 자리를 안 고침") };
+            let Fit::Move { t, yaw, .. } = fit(&car, &obs, |_| true).0 else { panic!("씨 {seed}: 자리를 안 고침") };
             assert_eq!(yaw, 0.0, "씨 {seed}");
             assert!((t[0] - 0.010).abs() < 0.003 && (t[1] + 0.005).abs() < 0.003, "씨 {seed}: {t:?}");
         }
@@ -260,7 +319,7 @@ mod tests {
                 let mut g = Rng(seed * 31 + 9);
                 let cut = |v: Vec<V3>, a: f64| -> Vec<V3> { v.into_iter().filter(|p| (p[1].atan2(p[0]).to_degrees() - a).rem_euclid(360.0) > gap * 360.0).collect() };
                 let (car, obs) = (cut(roll(&mut g, 500, 0.0), 0.0), cut(roll(&mut g, 1500, 0.002), off));
-                if let Fit::Move { yaw, .. } = fit(&car, &obs, |_| true) {
+                if let Fit::Move { yaw, .. } = fit(&car, &obs, |_| true).0 {
                     assert_eq!(yaw, 0.0, "빈 몫 {gap} 각 {off} 씨 {seed}");
                 }
             }
@@ -274,7 +333,7 @@ mod tests {
             let mut g = Rng(seed);
             let car = place(&top(&mut g, 400, 0.09, 0.012, 0.0015, |x, y| x.abs() < 0.066 && y.abs() < 0.013), 31.5, [0.277, 0.064, 0.0]);
             let obs = place(&top(&mut g, 1500, 0.09, 0.012, 0.0015, |x, y| x.abs() < 0.082 && y.abs() < 0.016), 32.0, [0.274, 0.077, 0.0]);
-            let Fit::Move { r, t, yaw } = fit(&car, &obs, |_| true) else { panic!("씨 {seed}: 안 맞춤") };
+            let Fit::Move { r, t, yaw } = fit(&car, &obs, |_| true).0 else { panic!("씨 {seed}: 안 맞춤") };
             let p = crate::geom::add(&crate::geom::mv(&r, &[0.277, 0.064, 0.0]), &t);
             // 옆으로 어긋난 몫(길이 방향은 못 본 끝만큼 모호)
             let (s, k) = 32.0f64.to_radians().sin_cos();
@@ -289,14 +348,19 @@ mod tests {
         let car = place(&tube(&mut g, 400, 0.0), 32.0, [0.281, 0.059, 0.0]);
         let obs = place(&tube(&mut g, 1500, 0.002), 50.0, [0.269, 0.066, 0.003]);
         // 집게가 물체의 30 % 를 가림
-        assert_eq!(fit(&car, &obs, |p| p[0] < 0.31), Fit::Poor);
+        let no = |obs: &[V3], vis: &dyn Fn(&V3) -> bool| {
+            let (f, tr) = fit(&car, obs, vis);
+            assert_eq!(f, Fit::Poor);
+            tr.why
+        };
+        assert_eq!(no(&obs, &|p| p[0] < 0.31), "옮긴 모습이 덜 보임");
         // 옆의 다른 물건(5 cm 상자) · 튜브의 한 조각
         let other = place(&top(&mut g, 1500, 0.03, 0.05, 0.0015, |x, y| x.abs().max(y.abs()) < 0.025), 0.0, [0.28, 0.06, 0.0]);
-        assert_eq!(fit(&car, &other, |_| true), Fit::Poor);
+        assert_eq!(no(&other, &|_| true), "옮긴 모습을 관측이 다 덮지 않음");
         let piece: Vec<V3> = obs.iter().filter(|p| p[0] < 0.26).copied().collect();
-        assert_eq!(fit(&car, &piece, |_| true), Fit::Poor);
+        assert_eq!(no(&piece, &|_| true), "옮긴 모습을 관측이 다 덮지 않음");
         // 이미 맞은 장면
         let same = place(&tube(&mut g, 1500, 0.002), 32.0, [0.281, 0.059, 0.0]);
-        assert_eq!(fit(&car, &same, |_| true), Fit::Stay);
+        assert_eq!(fit(&car, &same, |_| true).0, Fit::Stay);
     }
 }

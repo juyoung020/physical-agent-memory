@@ -1544,20 +1544,30 @@ impl Memory {
     /// 이번 관측(마스크 점)이 막 놓은 물체를 제대로 본 것이면 옮긴 모습(칸 · 완성 모양 · 메시)을 그 자리에 맞춘다([`crate::settle::fit`]).
     /// 집게에 물린 물체는 턱 사이에서 돌거나 밀려 집게 자세만으로는 어긋난다. 늘 쥔 순간 모습에서 다시 옮기므로 놓은 뒤 덜 본 장면이 쌓은 점은 새로 받는다.
     /// 점 지도가 따라 옮길 몫은 [`Memory::settled`] 에. vis: 그 자리가 이 장면에서 보일 자리인가
-    pub fn settle(&mut self, pts: &[(V3, [u8; 3])], look: Option<&crate::ident::Look>, vis: impl Fn(&V3) -> bool) {
+    pub fn settle(&mut self, pts: &[(V3, [u8; 3])], look: Option<&crate::ident::Look>, t: f64, vis: impl Fn(&V3) -> crate::settle::See) {
         use crate::geom::*;
+        self.now = t;
         let obs: Vec<V3> = pts.iter().map(|p| p.0).collect();
         let n = obs.len().max(1) as f64;
         let c: V3 = [0, 1, 2].map(|k| obs.iter().map(|p| p[k]).sum::<f64>() / n);
         for i in 0..self.objs.len() {
             let sup = self.sup;
             let o = &mut self.objs[i];
-            if o.settle.as_ref().is_some_and(|s| s.until < self.now) || o.off_desk() {
+            if o.settle.is_some() && (o.settle.as_ref().is_some_and(|s| s.until < self.now) || o.off_desk()) {
+                common::info!("놓은 물체 O{} 맞춤 그만: {}", o.id, if o.off_desk() { "책상 위에 없음" } else { "제대로 본 장면 없이 60 초 지남" });
                 o.settle = None;
             }
             let Some(s) = &o.settle else { continue };
             // 다른 물체의 관측: 멀거나 생김새가 어긋남
-            if (c[0] - o.pos[0]).hypot(c[1] - o.pos[1]) > 0.5 * o.extent[0].hypot(o.extent[1]) || look.and_then(|l| l.proto.as_deref()).and_then(|p| gallery_cos(o, p)).is_some_and(|c| c < HINT_COS) {
+            let away = (c[0] - o.pos[0]).hypot(c[1] - o.pos[1]);
+            if away > 0.5 * o.extent[0].hypot(o.extent[1]) {
+                continue;
+            }
+            let cos = look.and_then(|l| l.proto.as_deref()).and_then(|p| gallery_cos(o, p));
+            // 맞춰 볼 때마다 한 줄: 끝내 못 맞춘 물체의 까닭을 기록만으로 알 수 있게
+            let head = format!("놓은 물체 O{} 맞춤 시도(t {:.1}, 관측 가운데 {:.0} mm 떨어짐, 생김새 {}, 집게 몫 {}):", o.id, self.now, away * 1e3, cos.map_or("-".into(), |c| format!("{c:.2}")), look.map_or("-".into(), |l| format!("{:.2}", l.jaw)));
+            if cos.is_some_and(|c| c < HINT_COS) {
+                common::info!("{head} 거절, 다른 물체로 보임(생김새 < {HINT_COS})");
                 continue;
             }
             // 쥔 순간의 굳은 칸(적으면 모두)을 놓은 자리로
@@ -1570,9 +1580,14 @@ impl Memory {
             for p in car.iter_mut() {
                 *p = add(&mv(&s.put.0, p), &s.put.1);
             }
-            let (r, t, yaw) = match crate::settle::fit(&car, &obs, &vis) {
-                crate::settle::Fit::Poor => continue,
+            let (fit, tried) = crate::settle::fit(&car, &obs, &vis);
+            let (r, t, yaw) = match fit {
+                crate::settle::Fit::Poor => {
+                    common::info!("{head} 거절, {} | {tried}", tried.why);
+                    continue;
+                }
                 crate::settle::Fit::Stay => {
+                    common::info!("{head} 이미 맞음, 끝냄 | {tried}");
                     o.settle = None;
                     continue;
                 }
@@ -1595,7 +1610,7 @@ impl Memory {
                 o.mesh_put = Some(if o.mesh_put.is_some() { f(&s.put.0, &s.put.1) } else { f(&r, &t) });
             }
             let q = add(&mv(&r, &mid), &t);
-            common::info!("놓은 물체 O{id} 를 본 자리에 맞춤: {:.0}° · {:.0} mm · 높이 {:+.0} mm", yaw, (q[0] - mid[0]).hypot(q[1] - mid[1]) * 1e3, t[2] * 1e3);
+            common::info!("{head} 맞춤 {:.0}° · {:.0} mm · 높이 {:+.0} mm | {tried}", yaw, (q[0] - mid[0]).hypot(q[1] - mid[1]) * 1e3, t[2] * 1e3);
             o.settle = Some(s);
             self.settled.push((id, r, t));
         }
@@ -3535,10 +3550,10 @@ mod tests {
         // 집게가 절반을 가린 장면: 옮긴 모습 그대로
         let before = m.objs[0].pos;
         let half: Vec<_> = obs.iter().filter(|p| p.0[0] < 0.27).copied().collect();
-        m.settle(&half, None, |p| p[0] < 0.27);
+        m.settle(&half, None, 8.0, |p| (p[0] < 0.27).into());
         assert!(m.settled.is_empty() && m.settling() && m.objs[0].pos == before);
         // 다 보인 장면: 칸과 점 지도 몫이 함께 옮겨지고, 다음 장면에서 맞음을 확인해 끝냄
-        m.settle(&obs, None, |_| true);
+        m.settle(&obs, None, 9.0, |_| true.into());
         assert_eq!(m.settled.len(), 1);
         let (_, r, t) = m.settled[0];
         let tip = crate::geom::add(&crate::geom::mv(&r, &crate::geom::add(&crate::geom::mv(&turn(32.0), &[0.079, 0.0, 0.0]), &[0.281, 0.059, 0.012])), &t);
@@ -3546,7 +3561,7 @@ mod tests {
         assert!(crate::geom::norm(&crate::geom::sub(&tip, &want)) < 0.005, "점 지도 끝 {tip:?} 기대 {want:?}");
         for i in 0..3 {
             m.n_seg += 1;
-            m.settle(&obs, None, |_| true);
+            m.settle(&obs, None, 10.0 + i as f64, |_| true.into());
             assert_eq!(m.update("tube", 0.9, &obs, 0.3, 10.0 + i as f64, 1, crop, None, None), id);
         }
         assert_eq!((off(&m), m.settling(), m.objs[0].state), (0, false, "seen"));

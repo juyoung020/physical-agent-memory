@@ -3817,15 +3817,21 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
                 let o = v.clamp(0, h as i64 - 1) as usize * w + u.clamp(0, w as i64 - 1) as usize;
                 slam::stream::self_px(own, o) || cover.as_ref().is_some_and(|c| c[o])
             };
-            mem.settle(&pts, looks.get(di), |p| {
+            mem.settle(&pts, looks.get(di), t, |p| {
+                use settle::See;
                 let q = sub(p, &pwc);
                 let pc = [0, 1, 2].map(|k| r[0][k] * q[0] + r[1][k] * q[1] + r[2][k] * q[2]);
                 let (u, v) = ((fx * pc[0] / pc[2] + cx) as i64, (fy * pc[1] / pc[2] + cy) as i64);
                 if pc[2] < a.min_depth || u < 3 || v < 3 || u + 3 >= w as i64 || v + 3 >= h as i64 {
-                    return false;
+                    return See::Out;
                 }
                 let z = depth.at(v as usize * w + u as usize) as f64;
-                z > pc[2] - 0.02 && ![(0, 0), (-8, 0), (8, 0), (0, -8), (0, 8)].iter().any(|d| hid(u + d.0, v + d.1))
+                match () {
+                    _ if [(0, 0), (-8, 0), (8, 0), (0, -8), (0, 8)].iter().any(|d| hid(u + d.0, v + d.1)) => See::Grip,
+                    _ if z <= 0.0 => See::Blank,
+                    _ if z <= pc[2] - 0.02 => See::Behind,
+                    _ => See::Yes,
+                }
             });
         }
         // 카메라 위치를 넘김: 같은 물체를 다시 볼 때 시선 방향(깊이) 오차는 거리의 25 % 까지 봐줌(앞뒤로 밀려 새 물체로 갈라지지 않게)
