@@ -1037,8 +1037,7 @@ impl Memory {
     /// 한 장면의 검출 가운데 기록마다 그 기록을 받는 검출 하나: 검출마다 제게 가장 맞는 기록을 고르고, 같은 기록을 고른 검출끼리는 로그 확률비가
     /// 가장 큰 것이 받는다. 돌려줌: 검출마다 받은 기록 id. 나머지 검출은 [`Memory::record_of`] 로 넣는다(그 물체의 조각 · 다른 기록 · 새 물체)
     pub fn assign(&self, dets: &[Option<Det>]) -> Vec<Option<u32>> {
-        use rayon::prelude::*;
-        let best: Vec<Option<(u32, f64)>> = dets.par_iter().map(|d| self.best_record(d.as_ref()?, &|_| None)).collect();
+        let best: Vec<Option<(u32, f64)>> = common::rt::each(dets.len(), 1, |i| self.best_record(dets[i].as_ref()?, &|_| None));
         (0..dets.len()).map(|j| {
             let (id, s) = best[j]?;
             let first = (0..dets.len()).filter(|&e| best[e].is_some_and(|b| b.0 == id)).max_by(|&a, &b| best[a].unwrap().1.total_cmp(&best[b].unwrap().1).then(b.cmp(&a)));
