@@ -27,6 +27,7 @@ Claude Code 같은 에이전트는 JSON 으로 묻고, 물체 목록과 충돌 �
 - **시뮬 책상.** 책상 위에 Google Scanned Objects 를 둡니다. 손목 카메라 훑기는 카메라를 모든 물체에서 6 cm 넘게 띄우고, 모든 장면에 정답 깊이가 있습니다.
 - **정답과 견준 점수.** 사실 렌더 깊이 평가, 찾은 물체 수, 지도 vs 진짜 표면(정확도 · 완성도 · F-점수)을 냅니다. 뷰어 카드에도 보입니다.
 - **실제 녹화 vs LiDAR.** `realbench` 가 실제 연구실 녹화로 만든 카메라 경로 · 점 지도 · 물체를 LiDAR 정답과 견줍니다([docs/realbench.md](docs/realbench.md)).
+- **동적 물체.** Meridian 동적 물체 지도 벤치마크(옮김 · 치움 · 새로 놓임 · 바꿔치기 · 움직이는 물체), 물체 정체, 실물 팔 점수를 조건 · 아직 모르는 것과 함께 정리했습니다([docs/experiments.ko.md](docs/experiments.ko.md)).
 - **에이전트 명령.** `pam-arm objects` · `pam-arm plan pick` 이 JSON 을 냅니다.
   - 물체 점에서 잰 크기와, 턱 메쉬에서 잰 집게 벌림
   - 바로 위에서, 안 되면 기울여 푼 집기 경로. 걸음마다 책상 · 물체와 닿는지 검사

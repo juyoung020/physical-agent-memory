@@ -23,6 +23,7 @@ The real arm moves a tape roll, seen in the viewer (3× speed, a recorded run fe
 - **Simulated desk.** Google Scanned Objects on a desk, wrist-camera sweeps that keep the camera at least 6 cm from every object, and true depth for every frame.
 - **Scores against the truth.** Depth benchmark on photoreal renders, objects found, and map vs true surface (accuracy, completeness, F-score), shown on a card in the viewer.
 - **Real recording vs LiDAR.** `realbench` scores the camera path, point map and objects built from a real lab recording against a LiDAR reference ([docs/realbench.md](docs/realbench.md)).
+- **Dynamic objects.** Scores on the Meridian dynamic object mapping benchmark (moved, removed, added, swapped, moving), identity, and the real arm, with their conditions and what is still open ([docs/experiments.md](docs/experiments.md)).
 - **Agent commands.** `pam-arm objects` and `pam-arm plan pick` give JSON:
   - object sizes from their points and the gripper opening measured from the jaw meshes;
   - pick paths tried straight down, then tilted, with every step checked against the desk and the objects;

@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `docs/experiments.md`: what has been measured on dynamic objects (benchmark metrics, identity, empty places, real arm), with its conditions and open points.
 - `ondevice --score` replays a benchmark sequence without viewer files and point map, more than three times as fast with the same timeline ([docs/dynamic_bench.md](docs/dynamic_bench.md#repeat-runs-without-a-gpu)).
 - `ondevice --seg-cache <dir>` keeps the object identity features with the masks and works with `--tum`: a sequence is segmented once and replayed with other map rules without a GPU ([docs/dynamic_bench.md](docs/dynamic_bench.md#repeat-runs-without-a-gpu)).
 - The live map logs every try to fit a set-down object to what the camera sees, with the reason when a view is refused.
