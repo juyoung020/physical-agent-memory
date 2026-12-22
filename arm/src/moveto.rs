@@ -106,6 +106,9 @@ const PAD_DESK: f64 = 0.003;
 /// 비스듬히 놓인 납작한 것(치약, 48°)은 곧게 내려가야만 짧은 쪽을 쥔다
 const TILTS: [f64; 5] = [35.0, 25.0, 15.0, 7.0, 0.0];
 const N_CAND: usize = 40;
+/// 놓을 때 물체를 돌려 보는 각(도, 작은 것이 먼저: 30° 에 1 초로 침). ±30° 까지만 보면 긴 물체는 이웃에 걸려 못 놓거나,
+/// 놓을 수 있는 방향에 맞추려 비스듬히 쥐어 물체가 손 안에서 돈다
+const TURNS: [f64; 7] = [0.0, 30.0, -30.0, 60.0, -60.0, 90.0, -90.0];
 
 /// 같은 이름의 두 물체 중심이 이보다 가까우면(m) 한 물건
 const TWIN: f64 = 0.03;
@@ -373,21 +376,6 @@ fn many<T: Sync, R: Send>(v: &[T], n: usize, f: impl Fn(usize, &T) -> R + Sync) 
     let mut o = out.into_inner().unwrap();
     o.sort_by_key(|x| x.0);
     o.into_iter().map(|x| x.1).collect()
-}
-
-/// 앞에서부터 n 개: 같은 열쇠(집기)는 한 번씩 돌아가며 고른다(짧은 것 하나가 놓는 방향만 바꿔 자리를 다 차지하지 않게)
-fn varied<T, K: std::hash::Hash + Eq>(v: Vec<T>, key: impl Fn(&T) -> K, n: usize) -> Vec<T> {
-    let mut seen = std::collections::HashMap::new();
-    let mut v: Vec<(usize, T)> = v
-        .into_iter()
-        .map(|x| {
-            let c = seen.entry(key(&x)).or_insert(0usize);
-            *c += 1;
-            (*c, x)
-        })
-        .collect();
-    v.sort_by_key(|x| x.0);
-    v.into_iter().take(n).map(|x| x.1).collect()
 }
 
 /// 동작 기록(jsonl)에서 회전 관절이 거의 서 있는 동안(PAN_STILL 틱/s 안)의 가장 큰 부하: 무엇을 밀거나 케이블이 당기는 것.
@@ -685,7 +673,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, via_hover: bool
     let unreached = unreached - cands.len();
     laps.lap("candidates");
     let ncpu = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs: Vec<(&Value, f64)> = cands.iter().flat_map(|c| [0.0, 30.0, -30.0].map(|t| (c, t))).collect();
+    let jobs: Vec<(&Value, f64)> = cands.iter().flat_map(|c| TURNS.map(|t| (c, t))).collect();
     let got = many(&jobs, ncpu, |_, (c, turn)| ways(&robot, c, from, to, *turn));
     let mut plans: Vec<(f64, Value, Vec<Way>)> = vec![];
     for ((c, turn), w) in jobs.iter().zip(got) {
@@ -707,8 +695,6 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, via_hover: bool
             ), "another --to, or --shape ring|box|cyl if the shape was guessed wrong"));
     }
     plans.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let n_plans = plans.len();
-    let plans = varied(plans, |p| (p.1["tilt_deg"].to_string(), p.1["id"].to_string()), n_plans);
     laps.lap("ways");
 
     // 검사 장면: 0 = 대상(지금 자리), 1 = 놓인 대상(회전마다 옮김), 2.. = 둘레 물체
@@ -772,7 +758,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, via_hover: bool
     // 길 전체: 놓인 대상의 자리가 회전마다 달라 회전끼리 묶어 쓴다
     let mut res: Vec<Option<pp::Sweep>> = vec![None; plans.len()];
     let mut place_ok = std::collections::HashMap::new();
-    for turn in [0.0, 30.0, -30.0] {
+    for turn in TURNS {
         let idx: Vec<usize> = (0..plans.len()).filter(|&i| plans[i].1["turn_deg"].as_f64() == Some(turn)).collect();
         if idx.is_empty() {
             continue;
@@ -816,6 +802,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, via_hover: bool
         pl.set_pose(0, c0, 0.0);
     }
     laps.lap("shake");
+    // 모두 검사했으니 통과한 것 중 가장 좋은 것(plans 는 좋은 차례)
     let chosen = pass.iter().copied().find(|&i| shaken[i] >= 3);
     let Some(i) = chosen else {
         if direct {
@@ -1247,12 +1234,6 @@ mod tests {
         assert_eq!(now_id(&known, &near, 17), 9);
         assert_eq!(now_id(&known, &[obj(17, "tape", [0.1, 0.1], 0.08, 0.08), obj(9, "tape", [0.297, 0.225], 0.08, 0.08)], 17), 17);
         assert_eq!(now_id(&known, &[obj(9, "tape", [0.1, 0.1], 0.08, 0.08)], 17), 17, "멀면 잇지 않음");
-    }
-
-    #[test]
-    fn plans_try_different_grasps_first() {
-        let v = varied(vec!["a1", "a2", "a3", "b1", "c1", "b2"], |x| x.as_bytes()[0], 4);
-        assert_eq!(v, ["a1", "b1", "c1", "a2"]);
     }
 
     #[test]

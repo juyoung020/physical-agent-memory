@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm move` may turn the object up to 90° to set it down (30° before) and takes the best of the plans that pass, not the first in a mixed order: over 20 goals planned on one real map, 12 instead of 8 had a plan, and the sachet is grasped 3° askew where it was 21 to 43°. Planning takes about 40 ms longer.
 - Viewer: on arm runs the wrist camera's path and its start and length labels are off at first (Settings, Agent trajectory): they covered the arm and the desk.
 - `pam-arm move` first looks for a path that keeps 10 mm to the things around, and only without one plans as before (`room_mm` in the answer): the map can be 10 mm off, and a path a few millimetres beside a toothpaste sachet most likely pushed it 80 mm.
 - `pam-arm move` prefers grasps square across a long object's narrow side and near its middle (`askew_deg`, `off_center_mm` in the answer). It took the quickest path before, and a sachet pinched 40 to 58° askew and 30 mm off its middle turned in the jaws and landed 16 to 36 mm off.
