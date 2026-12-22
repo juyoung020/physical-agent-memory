@@ -82,7 +82,7 @@ struct Args {
     vocab: Option<String>,  // --vocab <글 벡터 파일>: 물체 사진이 가장 닮은 이름을 물체 이름으로 씀(--embed 와 함께, 파일은 sgview --encode-vocab 이 만듦)
     structural: Option<String>, // --structural <글 벡터 파일>: 벽 · 바닥 · 천장 판정 표(기본 vocab/structural.voc, 사진 벡터가 있어야)
     kf_store_mb: usize,     // --kf-store-mb: 다시 쌓기용 장면 보관 예산(넘으면 하나 걸러 버림)
-    pool: usize,            // --pool N: 작업 풀 일꾼 수(기본 3, 펼치기 · 줄 일이 모두 여기서)
+    pool: usize,            // --pool N: 작업 풀 일꾼 수(기본 3, --tum 은 8, 펼치기 · 줄 일이 모두 여기서)
     complete: Option<String>, // --complete <safetensors>: 물체 모양 완성(AdaPoinTr, 기본 models/complete/adapointr_pcn.safetensors, off 로 끔, 파일이 없으면 끔)
     complete_yaws: usize,     // --complete-yaws N: 완성 방향 가설 수(기본 4, 1–8, 한 배치)
     vit: Option<String>,      // --vit <safetensors>: 물체 정체 등뼈(생김새 · 트랙, 기본 models/radio/C-RADIOv4-SO400M/model.safetensors, `<등뼈>+<적응 머리>` 면 적응 머리 출력, off 로 끔)
@@ -176,7 +176,8 @@ fn args(v: &common::cli::Argv) -> Args {
         }),
         rebuild_every: get("--rebuild-every").map_or(5.0, |s| s.parse::<f64>().unwrap().max(0.0)),
         kf_store_mb: get("--kf-store-mb").map_or_else(kf_store_default_mb, |s| s.parse().unwrap()),
-        pool: get("--pool").map_or(3, |s| s.parse().unwrap()),
+        // 시퀀스 재생(--tum)은 실시간 몫을 남길 일이 없어 넓게(장면 안을 나눠 도는 일이 여덟 줄까지 빨라짐)
+        pool: get("--pool").map_or(if get("--tum").is_some() { 8 } else { 3 }, |s| s.parse().unwrap()),
         complete: models::opt(get("--complete"), models::complete),
         complete_yaws: get("--complete-yaws").map_or(4, |s| s.parse().unwrap()),
         vit: models::opt(get("--vit"), ident::model),
@@ -1562,14 +1563,26 @@ impl Driver {
 
     /// TUM 입력(--tum, 위치 = 정답 · --gt): 영상 · 깊이 읽기와 분할을 루프에서 차례로(--live 면 찍은 속도에 맞춤)
     fn run_tum(&mut self, a: &Args, seq: &tum::Tum, body: &mut (dyn FnMut(Option<Frame>) + Send)) {
-        let (mut t_start, mut w_start) = (None::<f64>, Instant::now());
-        for (fi, (t, rel)) in seq.rgb.iter().enumerate() {
-            if fi % a.every != 0 {
-                continue;
-            }
-            let t = *t;
-            let Some((p, r)) = seq.pose(t) else { continue };
-            if a.live > 0.0 {
+        let every = seq.rgb.iter().enumerate().filter(|(i, _)| i % a.every == 0).filter_map(|(_, (t, rel))| Some((*t, rel, seq.pose(*t)?)));
+        let seg_ = self.seg.as_mut();
+        // 장면 하나: 사진 · 깊이 풀기와 분할(또는 저장해 둔 분할)
+        let mut load = |(t, rel, (p, r)): (f64, &String, (V3, M3))| -> Option<Frame> {
+            let c0 = Instant::now();
+            let img = image::open(seq.dir.join(rel)).expect("rgb").into_rgb8();
+            let (w, h) = (img.width() as usize, img.height() as usize);
+            let rgb = img.into_raw();
+            let (dw, dh, depth) = seq.sensor_depth(t)?;
+            assert_eq!((dw as usize, dh as usize), (w, h));
+            let c1 = Instant::now();
+            let (dets, look) = seg_frame(seg_, &rgb, w, h, a.conf);
+            let dets = Some(dets);
+            let c2 = Instant::now();
+            Some(Frame { t, p, r, rgb, w, h, depth, dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, grasp: None, own: vec![], look })
+        };
+        if a.live > 0.0 {
+            let (mut t_start, mut w_start) = (None::<f64>, Instant::now());
+            for f in every {
+                let t = f.0;
                 match t_start {
                     None => {
                         t_start = Some(t);
@@ -1585,19 +1598,18 @@ impl Driver {
                         }
                     }
                 }
+                if let Some(f) = load(f) {
+                    body(Some(f));
+                }
             }
-            let c0 = Instant::now();
-            let img = image::open(seq.dir.join(rel)).expect("rgb").into_rgb8();
-            let (w, h) = (img.width() as usize, img.height() as usize);
-            let rgb = img.into_raw();
-            let Some((dw, dh, depth)) = seq.sensor_depth(t) else { continue };
-            assert_eq!((dw as usize, dh as usize), (w, h));
-            let c1 = Instant::now();
-            let (dets, look) = seg_frame(self.seg.as_mut(), &rgb, w, h, a.conf);
-            let dets = Some(dets);
-            let c2 = Instant::now();
-            body(Some(Frame { t, p, r, rgb, w, h, depth, dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, grasp: None, own: vec![], look }));
+            return;
         }
+        // 시각에 맞추지 않는 재생: 읽기 스레드가 몇 장 앞서 풀어 둠(차례는 그대로)
+        std::thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(TUM_AHEAD);
+            s.spawn(move || every.filter_map(load).all(|f| tx.send(f).is_ok()));
+            rx.into_iter().for_each(|f| body(Some(f)));
+        });
     }
 }
 
@@ -3109,6 +3121,8 @@ fn lag_of(pace0: Instant, pace_t0: f64, t: f64, rate: f64) -> f64 {
     pace0.elapsed().as_secs_f64() - (t - pace_t0) / rate - f64::from_bits(LAG_OFF.load(std::sync::atomic::Ordering::Relaxed))
 }
 /// view.json 한 번에 점 파일을 다시 만들 물체 수 상한(다시 쌓은 뒤 물체가 모두 바뀌어도 한 장면에 몰리지 않게, 나머지는 다음 기록에)
+/// --tum 재생이 미리 풀어 두는 장면 수
+const TUM_AHEAD: usize = 4;
 const VIEW_REFRESH: usize = 8;
 /// 점 작업 스레드에 밀린 장면이 이만큼이면 스트림 장면은 점 지도를 건너뜀(본 스레드는 기다리지 않음)
 const PTS_QUEUE: usize = 6;
