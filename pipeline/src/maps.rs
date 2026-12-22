@@ -518,10 +518,6 @@ pub const MERGE_OBS: u32 = 3;
 pub const HINT_COS: f32 = 0.4;
 /// 트랙 힌트 물체가 관측과 떨어져도 되는 거리(m, 두 크기 대각선 절반 너머): 키프레임 사이 손이 옮기는 만큼
 pub const HINT_REACH: f64 = 0.08;
-/// 트랙 힌트 물체가 마지막 관측 뒤 움직일 수 있는 빠르기(m/s, 사람이 들고 걷는 정도)와 그 시간 상한(s): 지난 관측 중심(seen_c)에서 이만큼 더 멀어도 같은 트랙이면 같은 물체.
-/// 분할 장면이 띄엄띄엄이면(Office --every 3: 0.3 초에 0.2 m) 고정 8 cm 로는 움직이는 물체가 장면마다 새 조각이 됨
-pub const HINT_SPEED: f64 = 1.0;
-pub const HINT_GAP_S: f64 = 0.5;
 pub const FIND_COS: f32 = 0.45;
 /// 옮겨짐 잇기: 새 물체 생김새와 옛 물체 기록의 가장 높은 코사인(본 방향이 비슷하면 조금 더 쳐 줌) · SigLIP2 확인 코사인
 pub const MOVE_COS: f32 = 0.7;
@@ -614,8 +610,6 @@ pub struct Obj {
     /// 마지막 관측의 마스크 점 중심과 그 장면 시각: 움직이는 물체의 지금 자리(쌓인 칸 중심은 지나온 길만큼 뒤처짐)
     pub seen_c: V3,
     pub seen_t: f64,
-    /// 마지막 관측의 크기(10–90 % 폭)
-    pub seen_e: V3,
     /// 이 물체로 검출이 붙은 장면(Memory::n_seg, 오름차순 · 겹침 없음): 한 장면에서 따로 검출된 두 물체는 합치지 않는다([`seen_together`])
     segs: Vec<u32>,
     /// (장면, 다른 물체 id), 오름차순: 그 장면에서 이 물체 마스크와 다른 물체 마스크가 겹쳤다(분할이 낸 물체 전체와 그 부분). 그 장면은 따로 보인 장면으로 세지 않는다
@@ -995,29 +989,14 @@ impl Memory {
         // (2D 트랙이 옆 마스크로 옮겨 붙어도 먼 물체에 점을 붙여 키우지 않게)
         let hinted = look.and_then(|l| l.hint).and_then(|id| self.at.get(&id).map(|&i| i as usize)).filter(|&i| {
             let o = &self.objs[i];
-            // 마지막 관측 뒤 움직였을 수 있는 거리
-            let walk = HINT_SPEED * (stamp - o.seen_t).clamp(0.0, HINT_GAP_S);
             let near = cnt.get(&o.id).is_some_and(|&n| n > 0)
-                || crate::geom::norm(&crate::geom::sub(&o.seen_c, &c)) <= 0.5 * (crate::geom::norm(&o.extent) + crate::geom::norm(&ext)) + HINT_REACH + walk;
-            // 납작한 판은 안에 든 조각만 받음([`flat_takes`]): 움직이는 판은 마지막 관측 자리에서 walk 만큼 넓혀
-            let flat_ok = flat_takes(o, &c) || (walk > 0.0 && (0..2).all(|k| (c[k] - o.seen_c[k]).abs() <= ext[k] / 2.0 + FLAT_REACH + walk));
+                || crate::geom::norm(&crate::geom::sub(&o.pos, &c)) <= 0.5 * (crate::geom::norm(&o.extent) + crate::geom::norm(&ext)) + HINT_REACH;
             let fits = {
-                // 마지막 관측 자리(seen_c)에 이 관측 크기 상자를 둔 것과 합친 크기: 움직이는 물체는 쌓인 칸(pos · extent)이 지나온 길로 번짐
-                let mut e = [0, 1, 2].map(|k| (o.seen_c[k] + ext[k] / 2.0).max(c[k] + ext[k] / 2.0) - (o.seen_c[k] - ext[k] / 2.0).min(c[k] - ext[k] / 2.0));
+                let mut e = [0, 1, 2].map(|k| (o.pos[k] + o.extent[k] / 2.0).max(c[k] + ext[k] / 2.0) - (o.pos[k] - o.extent[k] / 2.0).min(c[k] - ext[k] / 2.0));
                 e.sort_by(|x, y| y.total_cmp(x));
                 within(&e, PIECE_MAX)
             };
-            // 움직였을 수 있는 물체(walk > 0): 합친 상자 대신 이 관측이 그 물체를 마지막으로 본 크기와 닮았나(정렬한 축마다 1/2–2 배, 방 크기 물체 · 지나온 길이 합쳐져 커지는 것과 무관)
-            let alike = walk > 0.0 && {
-                let srt = |v: V3| {
-                    let mut x = v;
-                    x.sort_by(|p, q| q.total_cmp(p));
-                    x
-                };
-                let (a, b) = (srt(o.seen_e), srt(ext));
-                (0..3).all(|k| b[k] <= 2.0 * a[k].max(MIN_EXT) && a[k] <= 2.0 * b[k].max(MIN_EXT))
-            };
-            near && (fits || alike) && !o.off_desk() && o.carry.is_none() && flat_ok && attach_ok(o, &Det { pts, c: &c, ext: &ext, look }, self.vox) && match proto {
+            near && fits && !o.off_desk() && o.carry.is_none() && flat_takes(o, &c) && attach_ok(o, &Det { pts, c: &c, ext: &ext, look }, self.vox) && match proto {
                 Some(p) => gallery_cos(o, p).is_none_or(|c| c >= HINT_COS),
                 None => true,
             }
@@ -1031,7 +1010,7 @@ impl Memory {
                     id, name: name.into(), votes: FastMap::default(), score: 0.0, n_obs: 0, first_pos: c, pos: c,
                     extent: ext, last_seen: stamp, first_t: stamp, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_by: "", carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
                     crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![], nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
-                    mdirty: true, solid: Default::default(), emb: None, gallery: vec![], gcell: g, look_seg: 0, seen_c: c, seen_t: stamp, seen_e: ext,
+                    mdirty: true, solid: Default::default(), emb: None, gallery: vec![], gcell: g, look_seg: 0, seen_c: c, seen_t: stamp,
                     views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), mesh_put: None, restored: None,
                 });
                 self.centers.add(g, id);
@@ -1085,7 +1064,7 @@ impl Memory {
         o.n_obs += 1;
         o.score = o.score.max(score);
         o.last_seen = stamp;
-        (o.seen_c, o.seen_t, o.seen_e) = (c, stamp, ext);
+        (o.seen_c, o.seen_t) = (c, stamp);
         o.last_seg = ns;
         if look.and_then(|l| l.proto.as_deref()).is_none_or(|p| gallery_cos(o, p).is_none_or(|c| c >= LOOK_SAME_COS)) {
             o.look_seg = ns;
@@ -1262,7 +1241,7 @@ impl Memory {
         self.objs.push(Obj {
             id, name: name.into(), votes, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", carry: None, carry0: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
             crop: None, crop_area: 0, crop_name: name.into(), crop_ver: 0, dirty: true, stamp: 1, n_pts: pts.len(), crop_saved: 0, cells_saved: pts.len(), saved_t: 0.0, last_seg: RESTORED_SEGS[APART_N - 1], segs: RESTORED_SEGS.to_vec(), nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
-            mdirty: false, solid: Default::default(), emb, gallery, gcell: g, look_seg: RESTORED_SEGS[APART_N - 1], seen_c: pos, seen_t: 0.0, seen_e: extent,
+            mdirty: false, solid: Default::default(), emb, gallery, gcell: g, look_seg: RESTORED_SEGS[APART_N - 1], seen_c: pos, seen_t: 0.0,
             views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), mesh_put: None, restored: Some(std::sync::Arc::new(saved)),
         });
         for k in support.keys() {
@@ -1796,7 +1775,7 @@ impl Memory {
             a.last_seen = b.last_seen;
             a.last_seg = a.last_seg.max(b.last_seg);
             a.look_seg = a.look_seg.max(b.look_seg);
-            (a.seen_c, a.seen_t, a.seen_e) = (b.seen_c, b.seen_t, b.seen_e);
+            (a.seen_c, a.seen_t) = (b.seen_c, b.seen_t);
             (a.absent, a.absent_cam, a.absent_spread, a.absent_run, a.present_cam) = (b.absent, b.absent_cam, b.absent_spread, b.absent_run, b.present_cam.or(a.present_cam));
             (a.covered_t, a.off_t) = (a.covered_t.max(b.covered_t), b.off_t);
             a.state = b.state;
@@ -4118,25 +4097,6 @@ mod tests {
         m.now = 12.0;
         m.prune(12.0);
         assert!(m.objs.iter().all(|o| o.id != hole), "기억에서 지움");
-    }
-
-    #[test]
-    fn tracked_object_carried_across_the_room_stays_one_object() {
-        // 분할 장면 0.3 초마다 0.2 m 씩 옮겨지는 물체(Office dynamic2, 사람이 들고 감): 같은 트랙 힌트면 같은 물체로, 관측 중심이 따라감
-        let mut m = Memory::new(0.006, 0.04);
-        let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
-        let first = m.update("object", 0.9, &box_surface([0.0, 0.0, 0.3], [0.25, 0.25, 0.3]), 0.3, 0.0, 1, crop, None, None);
-        for k in 1..8 {
-            m.n_seg += 1;
-            let l = crate::ident::Look { track: 7, hint: Some(first), proto: None, jaw: 0.0, px: 4000, sig: None };
-            let id = m.update("object", 0.9, &box_surface([0.2 * k as f64, 0.0, 0.3], [0.25, 0.25, 0.3]), 0.3, 0.3 * k as f64, 1, crop, None, Some(&l));
-            assert_eq!(id, first, "걸음 {k}");
-        }
-        let o = &m.objs[m.at[&first] as usize];
-        assert!((o.seen_c[0] - 1.4).abs() < 0.02 && (o.seen_t - 2.1).abs() < 1e-9);
-        // 트랙 없이 그만큼 떨어진 관측은 새 물체
-        m.n_seg += 1;
-        assert_ne!(m.update("object", 0.9, &box_surface([2.4, 0.0, 0.3], [0.25, 0.25, 0.3]), 0.3, 2.4, 1, crop, None, None), first);
     }
 
     #[test]
