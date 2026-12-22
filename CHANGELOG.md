@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm move` first looks for a path that keeps 10 mm to the things around, and only without one plans as before (`room_mm` in the answer): the map can be 10 mm off, and a path a few millimetres beside a toothpaste sachet most likely pushed it 80 mm.
 - `pam-arm move` prefers grasps square across a long object's narrow side and near its middle (`askew_deg`, `off_center_mm` in the answer). It took the quickest path before, and a sachet pinched 40 to 58° askew and 30 mm off its middle turned in the jaws and landed 16 to 36 mm off.
 - `pam-arm move` no longer leaves out the things beside the object. A neighbour whose box overlapped the object's (for a long object: anything within its length) was dropped from the collision check, and a 200 mm tube pushed a razor and a tape roll aside twice. Now only the overlapping end of the neighbour's box is cut off; it is left out when more than half would go (paper under the object).
 - New arm calibration (joint zeros, and the height of the base over the desk as `base_z_m`): the same point seen from different poses lands 2.8 to 3.0 mm apart instead of 4.8 to 5.9 mm. The arm model of the collision checks and the viewer's arm stand at the calibrated height too.
@@ -217,6 +218,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm live` keeps the point map at 1 mm instead of 2 mm (about three times the points), drawn as 1.5 mm discs: the desk shows no gaps and finer detail.
 - Whether a large object's place is empty is judged on cells picked by their position, so the result is the same whatever order they were stored in.
 - `ondevice --tum A,B,C --score` replays several sequences at once and computes a common beginning only once (the three Office sequences: 39 s together).
+- Live runs no longer wait for busy pool threads inside a frame: looking for moving surfaces takes 19 ms per frame instead of 32–37 (recorded arm stream, 3 pool threads), with the same results.
 - Replays of room-size recordings run three to four times as fast (Office, 946 frames: 131 → 31–41 s) with the same result: frames are read ahead, masks and empty places are measured side by side, and relations, tracks, moving surfaces and merges no longer repeat work.
 - Linking moved objects takes half the time: appearance vectors are compared 32 numbers at a time.
 - The object step on room-size scenes is about 16 times faster (Office, first 150 frames: 588 → 36 ms a frame), with the same map.

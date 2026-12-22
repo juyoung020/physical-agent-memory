@@ -2,7 +2,6 @@
 //! 파일로 쓸 때는 칸을 한 번 훑기만 한다 — 지금까지 쌓인 점을 다시 정렬하지 않는다.
 use crate::geom::V3;
 use crate::geom::{FastMap, FastSet};
-use rayon::prelude::*;
 
 /// 칸 좌표 → 키(축마다 21 비트, ±1 백만 칸)
 #[inline]
@@ -1411,7 +1410,10 @@ impl Memory {
         let bare_top = |o: &Obj| exposed_support(o, &left);
         let objs = &self.objs;
         // 값싼 것부터 보고, 물체끼리 나란히(그릇 바닥 판정은 칸을 다 훑는다)
-        let del: Vec<bool> = objs.par_iter().map(|o| o.carry.is_none() && (ghost(o) || desk_patch(o) || (old(o) && ns.saturating_sub(o.last_seg) >= 8 && weak(o)) || bare_top(o) || container_floor(o, objs))).collect();
+        let del: Vec<bool> = common::rt::each(objs.len(), 1, |i| {
+            let o = &objs[i];
+            o.carry.is_none() && (ghost(o) || desk_patch(o) || (old(o) && ns.saturating_sub(o.last_seg) >= 8 && weak(o)) || bare_top(o) || container_floor(o, objs))
+        });
         if !del.contains(&true) {
             return 0;
         }
@@ -1844,9 +1846,8 @@ impl Memory {
             }
             // 짝마다의 판정은 서로 상관없어 나란히
             let this = &*self;
-            let mut pairs: Vec<(usize, usize)> = dirty
-                .par_iter()
-                .flat_map_iter(|&i| {
+            let mut pairs: Vec<(usize, usize)> = common::rt::each(dirty.len(), 1, |q| {
+                    let i = dirty[q];
                     let a = &this.objs[i];
                     let mut cnt: FastMap<u32, u32> = FastMap::default();
                     for k in a.support.keys() {
@@ -1879,6 +1880,8 @@ impl Memory {
                     }
                     out
                 })
+                .into_iter()
+                .flatten()
                 .collect();
             if pairs.is_empty() {
                 break;
@@ -2215,7 +2218,7 @@ impl Memory {
             let (low_past, low_gap) = (past_um as f64 * 1e-6, gap_um as f64 * 1e-6);
             Some(Gaze { cls, nv, nc, low, low_past, low_gap })
         };
-        let gazes: Vec<Option<Gaze>> = objs.par_iter().map(gaze).collect();
+        let gazes: Vec<Option<Gaze>> = common::rt::each(objs.len(), 1, |i| gaze(&objs[i]));
         // 이 장면에 빈 자리 증거가 늘어난 물체(빠른 사라짐 후보)
         let mut emptied: Vec<usize> = vec![];
         for (oi, (o, g)) in objs.iter_mut().zip(gazes).enumerate() {
