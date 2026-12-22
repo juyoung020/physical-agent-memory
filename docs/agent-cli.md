@@ -87,7 +87,7 @@ Each entry of `tasks` is the answer of one move. The first that fails ends the c
 | `map.left_at_old_place` | objects with the same id or name still on the map near the old place: a leftover, or a short move whose two places overlap |
 | `tip_off_mm` | with `--go`: how far the gripper tip was from the planned grasp, before and after the sag correction |
 | `clearance_mm`, `closest` | smallest distance on the path and what it is to |
-| `ignored_neighbours` | things that overlap the object on the map (paper under it) and were not checked |
+| `ignored_neighbours` | things that lie mostly under the object on the map (paper) and were not checked: the arm may push them |
 | `tries` | how many grasps it took |
 | `dir` | folder with the scene and the answer |
 
