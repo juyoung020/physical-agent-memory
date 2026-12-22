@@ -363,6 +363,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **호환 변경:** embeddings are PE-Core (1024-d) instead of SigLIP2 (768-d); stored memories need a rebuild.
 
 ### Removed
+- Pages and files of the former `pam` process: `docs/map.md`, `docs/validation.md`, `docs/skillarm.md`, `integration/` (a client for `/api/query` and `/api/brief`), `include/pam_grasp.h`, and the pictures and tables in `docs/results/` that no page shows.
 - `physics/archive/rust`, the first Rust port of the physics engine; the C++/CUDA engine in `physics/` is the only one.
 - **호환 변경:** The layered merge rules (names, colour histogram, photo-vector box/twin/slid/inside, vote, shared piece, cap, crumb, handle, completed-shape merge) are gone; merging uses shared 3D surface and appearance only.
 - The viewer's smooth object surfaces ("Object surfaces", "Points under surfaces"): objects are always drawn as their measured points.

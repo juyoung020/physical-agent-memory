@@ -99,6 +99,5 @@ Planning items rate impact for a real-arm run of the plan; the executor runs out
 - Tests that pass without checking: slam reference-dump tests return early without `~/slamref` / `SLAM_GTSAM_REF` (`slam/src/loopclose/refdump.rs`, `graph.rs`); the kin round trip needs the MJCF in `~/skillarm`. → `#[ignore]` with a reason, or a fixture in the repository. (M–H, S)
 - Physics checks not wired to ctest; `pam-arm` has 2 unit tests, `gpu` none. → `add_test(pp_check …)`; `final_status(plan, phys)` as a pure function with an invariant test; GPU kernels against CPU references. (M–H, M)
 - `arm/gate.sh` has no "merged" column. (M, S)
-- Docs that describe the removed `pam` process: `docs/architecture.md` (lines 1–44), `docs/map.md` (`pam mapeval`, `pam view`), `docs/validation.md` (`tools/validate.sh`), `docs/skillarm.md` and `integration/` (`/api/query`, `/api/brief`); `slam/README.md` uses a missing `docs/rtabmap_pi.ini`. → Rewrite to `ondevice` / `pam-arm`, or delete. (H, M)
 - `CLAUDE.md` says models run without ONNX Runtime; `ort` is a default feature of `pipeline` and `pam-arm` (`arm/Cargo.toml:27-29`), pinned `=2.0.0-rc.15` there and `2.0.0-rc.15` in `pipeline`. → One `[workspace.dependencies]` pin; remove it with the SigLIP2 port. (M–H, L)
 - `pose.json` written to disk every frame (`out.rs:85-87`). (M, S)

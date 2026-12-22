@@ -16,21 +16,11 @@ ondevice — 물체 기억 · 점 지도 · 뷰어(pipeline/, 8092)
         ▼ 물체 기억
   빈 자리 증거 · 사람이 들고 감 · 옮겨짐 잇기 → 아래 "물체 지우기 · 옮김"
   중복 합치기 · 헛것 지우기(15 장마다)
-  3D 점 지도: 깊이 → 2 mm 청크 TSDF(docs/map.md), 지나간 것의 점 지우기
+  3D 점 지도: 깊이 → 2 mm 청크 TSDF(`pipeline/src/chunks.rs`), 지나간 것의 점 지우기
         ▼
   기억 폴더: view.json · pose.json · objects/O<id>_* · events.jsonl(물체 사건) — --serve 면 메모리에 두고 10 초마다 · 끝에 디스크로(--save-every)
         ▼ 뷰어 · 질의 서버(sgview)
 ```
-
-## 원본에서 가져온 것 · 바꾼 것
-
-| 원본 ondevice-scene-memory | PAM |
-|---|---|
-| `viewer/sgview`(Rust 서버 + three.js 페이지, bstream · 검색 · 물체 정보) | 통째로 가져옴. 바꾼 곳: 더한 끝점 걸이(`set_extra`), ORT 를 작업 공간 설정으로, 페이지에 팔 상태 줄 · 그리퍼 경로 · 누르기(상세 · 집기/옮기기 요청) · 따라가기 · 책상 시점 · 폰 툴바, 로봇 모델은 MJCF 에서 만든 SO-101(`pam robot-assets`) |
-| `common`(PLY · 명령줄 등) | 통째로 가져옴 |
-| `pipeline/`(물체 기억 · 점 지도 · 장면 그래프) | 그대로 쓰고 더함: 분할은 C-RADIOv4 → SAM 3 점 격자(직접 짠 CUDA, --seg 로 FastSAM-x, 보드는 ObjectSAM), 이름은 RADIO 의 siglip2-g 머리(SigLIP2-giant 공간, 분할기가 FastSAM · ObjectSAM 이면 SigLIP2 사진 인코더) + 실내 이름 표, 쥔 물체 · 침입체 가리기 · 사람이 들고 감 · 완성 모양 · 메시 |
-| `slam/`(RTAB-Map 이식), 수평 · 바닥 추정 | `kin`: MJCF FK + 보정된 손목 카메라, 책상 z = −0.015 고정 |
-| `rsdriver/`, `tools/`(D435 · 깊이 정렬), 점유 격자 · 방 나누기 · 옥트리 · kfstore | 입력이 RGB 한 장이라 빼고, 점 지도는 책상 높이 지도 PLY 로 |
 
 ## 물체 지우기 · 옮김 · 지나간 것의 점
 
@@ -76,22 +66,14 @@ ondevice — 물체 기억 · 점 지도 · 뷰어(pipeline/, 8092)
 
 물체 외곽선(위에서 본 볼록 다각형)에서 닫는 방향을 10° 씩 돌려 그 방향 폭과 턱 방향 길이 · 단면 고르기를 재고, 폭이 7.5 cm(집게 9 cm − 여유) 안인 것을 점수로 고릅니다(`memory::geom::grasp_candidates`). 상위 3 개가 `grasp_candidates`, 1 위가 `grasp`(추천 개도 = 폭 + 1.5 cm). 지우개처럼 길쭉하면 짧은 축이 1 위가 됩니다.
 
-## 스레드
-
-| 스레드 | 하는 일 |
-|---|---|
-| main | 장면 처리(풀기 → FK → 분할 → 발자국 → 사진 벡터 → 기억 → 점 지도), 저장 |
-| live-state · live-camera | 7755 상태 고리(33 ms), 7756 가장 새 사진(66 ms) |
-| sgview-http ×8 · sgview-stream | 원본 뷰어 서버(view.json 이 바뀌면 바뀐 몫을 밀어 줌) |
-
 ## 폴더
 
 | 폴더 | 내용 |
 |---|---|
-| `kin/` | MJCF 몸체 사슬, FK, 투영 · 역투영, 깊이 공급자(trait), 자기 마스크(STL 그리기), 확인 자세 IK, 뷰어 로봇 모델 내보내기 |
-| `vision/` | SAM 3 분할, PE-Core 사진 · 글, DINOv3 특징, 이름 표(.voc) |
-| `memory/` | 물체 기억 본체, 발자국 · 외곽선 · 잡기 후보(`geom`), 저장(`store`), 질의(`query`) |
-| `pam/` | 실행 파일: 입력(`source`), 장면 처리(`pipe`), 점 지도(`pointmap`), 단안 깊이(`depth`), 뷰어 파일(`viewer`), 끝점(`srv`), 검증(`eval`) |
-| `viewer/sgview/`, `common/` | 원본에서 가져온 뷰어 · 공통 조각 |
-| `integration/` | skillarm 연결(C++ 클라이언트 헤더, api 패치 제안, 스킬 md) |
-| `tools/` | `validate.sh`. FK 확인은 `kin` 예제 `fk`(MuJoCo 와 2,995 자세에서 1e-15 일치, 2026-11-24) |
+| `arm/` | `pam-arm`: 손목 카메라 · 관절값 → 장면 스트림, 깊이 공급자, 시뮬 책상 · 훑기 · 깊이 벤치 · 검사, 에이전트 명령, 실물 팔 |
+| `kin/` | MJCF 몸체 사슬, FK · IK, 손목 카메라 모델, 자기 마스크 |
+| `gpu/` · `infer/` | 직접 짠 CUDA: C-RADIOv4 · DA3 · 시뮬 렌더러(`gpu/`), SAM 3 · 모양 완성(`infer/`) |
+| `pipeline/` | `ondevice`: 물체 기억, 점 지도, 장면 그래프, 기억 폴더 |
+| `slam/` | 위치 추적, 장면 스트림 형식 |
+| `physics/` | 물리 엔진 · 경로 계획(C++/CUDA) |
+| `viewer/sgview/` · `common/` | 뷰어 서버 · 페이지, 공통 조각 |
