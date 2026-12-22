@@ -328,10 +328,9 @@ fn bodies(c: &mut Client, w: &mut W, now: &Now, p: &Parts) -> (usize, bool) {
         w.u32(b.ver);
         w.u32(d.len() as u32);
         w.0.extend_from_slice(&d);
-        // 틀이 바뀐 몸은 앞 자세로 그릴 수 없으니 자세도 다시
-        if c.body.insert(b.id, (b.ver, b.frame)).is_none_or(|(_, f)| f != b.frame) {
-            c.opose.remove(&b.id);
-        }
+        // 몸을 보낼 때마다 자세도 한 번 같이(페이지는 몸 없는 자세를 버림, 번호를 이어받은 몸은 틀이 다름)
+        c.body.insert(b.id, (b.ver, b.frame));
+        c.opose.remove(&b.id);
         sent += d.len();
         k += 1;
     }

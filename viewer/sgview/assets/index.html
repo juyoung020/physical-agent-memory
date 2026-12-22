@@ -578,7 +578,7 @@ function pointMat({ size, color = 0xffffff, vertexColors = false, rim = 0, opaci
   // Coverage is analytic and symmetric around the true radius (the point quad is padded by 1.5 px), so the outline is smooth
   // at any size instead of being cut at the quad edge.
   return new THREE.ShaderMaterial({
-    uniforms:{ uSize:{ value:size }, uColor:{ value:new THREE.Color(color) }, uRim:{ value:rim }, uOpacity:{ value:opacity }, uScale:pointUniforms.scale, ...(mono ? monoUniforms() : { ...liveUniforms(), uHeld:{ value:0 } }) },   // object points are never hidden by the held object's old place
+    uniforms:{ uSize:{ value:size }, uColor:{ value:new THREE.Color(color) }, uRim:{ value:rim }, uOpacity:{ value:opacity }, uScale:pointUniforms.scale, ...(mono ? monoUniforms() : liveUniforms()) },
     vertexShader:`attribute vec3 color; uniform float uSize; uniform float uScale; varying vec3 vC; varying float vPx; varying float vPad; ${mono ? MONO_GLSL : LIVE_GLSL}
       void main(){ vC = color;
         ${mono ? `{ vec3 wp = (modelMatrix * vec4(position, 1.0)).xyz;

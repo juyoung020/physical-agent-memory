@@ -132,13 +132,15 @@ pub struct Bodies {
     objs: HashMap<u32, Body>,
     /// 되돌릴 수 있는 이음: 번호 → 옛 물체의 점
     aside: HashMap<u32, Body>,
+    /// 마지막으로 준 몸 판: 물체를 통틀어 하나씩 늘어(번호를 이어받은 몸이 앞 몸과 같은 판이 되지 않게), 시작은 켠 시각(초)
+    ver: u32,
     vox: f64,
     min_obs: u8,
 }
 
 impl Bodies {
     pub fn new(vox: f64, min_obs: u8) -> Bodies {
-        Bodies { objs: HashMap::new(), aside: HashMap::new(), vox, min_obs }
+        Bodies { objs: HashMap::new(), aside: HashMap::new(), ver: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32), vox, min_obs }
     }
     fn body(&mut self, id: u32) -> &mut Body {
         let (vox, min_obs) = (self.vox, self.min_obs);
@@ -271,7 +273,8 @@ impl Bodies {
                 let near = |q: &[f32; 3]| (0..27).any(|i| p.cells.contains_key(&crate::maps::cell_key(&std::array::from_fn(|k| q[k] as f64 + 0.006 * ((i / 3i32.pow(k as u32)) % 3 - 1) as f64))));
                 let shape: Vec<_> = p.shape.iter().flat_map(|s| s.iter()).map(|q| (*q, near(q))).collect();
                 let bytes = encode(&p.ctr, &p.size, &v, &shape);
-                (b.ver, b.wrote, b.at, b.touched) = (b.ver + 1, (v.len(), p.shape_ver), Some(p.id), false);
+                self.ver += 1;
+                (b.ver, b.wrote, b.at, b.touched) = (self.ver, (v.len(), p.shape_ver), Some(p.id), false);
                 let dst = dir.join(format!("{sub}/b{}.bin", p.id));
                 // 청크 조각과 같은 길로(목록이 먼저 나가고 몸이 늦지 않게)
                 if crate::out::memory_only() {
