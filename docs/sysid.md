@@ -36,7 +36,7 @@ Servo law each step, per joint: goal g = the newest goal sent at least `latency_
 
 ## Recording
 
-`pam-arm servo` and `pam-arm twin` write one trace per motion request (`data/servo_trace/` and `data/twin_trace/<unix ms>.jsonl`, the path comes back as `"trace"` in the answer; recorder in `arm/src/motion.rs`, format in [real-arm.md](real-arm.md)): every goal sent with its send time and the six ticks read right after it, the servo registers, and the gripper executor state. `fit` and `check` read both, so a `pick-real` run on the real arm and the same run on the twin compare directly.
+`pam-arm servo` and `pam-arm twin` write one trace per motion request (`data/servo_trace/` and `data/twin_trace/<unix ms>.jsonl`, the path comes back as `"trace"` in the answer; recorder in `arm/src/motion.rs`, format in [real-arm.md](real-arm.md)): every goal sent with its send time and the six ticks read right after it, the servo registers, and the gripper executor state. `fit` and `check` read both, so a run on the real arm and the same run on the twin compare directly.
 
 ## Excitation program
 

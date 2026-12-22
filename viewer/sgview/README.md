@@ -25,7 +25,6 @@ target/release/ondevice view <memory_dir> [--port 8080] [--bind 127.0.0.1] [--se
 - `?legacy=1` · `?poll=1`(headless 스크린샷 도구)은 JSON 경로(`/stream` SSE 알림 + `/api/view` · `/api/map`)를 쓴다.
 - 뷰 판은 물체 기억의 뷰 스레드가 `common::slot::Latest` 칸으로 넘긴다(가장 새 판만, 넣는 쪽은 기다리지 않음).
 - `ondevice --serve` 는 빈 지도부터 키프레임마다 view 판 · 점 지도 조각을, 받은 장면마다 카메라 위치를 낸다(`--live` 와 같은 간격).
-- 물체 점 · 사진 파일은 `/api/files?p=a,b,…`(파일 여러 개를 한 응답에)로 묶어 받는다. 풀기는 Web Worker.
 - `?metrics=1`: 2 초마다 그린 프레임 수 · 그리기 ms · 위치→화면 · 지도→화면 지연(p50 · p95) · 받기 · 적용 ms · 장면이 바뀌는 동안 프레임 사이 최대 간격 · 긴 작업(50 ms 넘음) 수와 최대 · JS 힙 · 서버의 MemAvailable 을 서버 로그(`viewer:` 줄)에, 판이 바뀔 때(`viewer event:` 줄) JS 힙 · MemAvailable 을 남긴다.
 
 ## 팔(SO-101)

@@ -49,11 +49,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm camera --check` opens the D435 and prints its USB type and the size of one colour and depth frame.
 - The SigLIP2-giant name vectors are in the repository (`vocab/siglip2-g/`).
 - `sgcheck --expect <file>`: scripted scene-graph expectations (removed, held, kept, relation, moved, no moves) with the time each happened, and relation changes per object per minute; expectations for `moved_carry`, `moved_away` and `clutter` in `arm/scenes/expect/`.
-- `pick-real` looks at the pick spot before descending and at the place spot after setting down, so the live map and its scene graph see the object at both places even where no sweep looked.
-- `pick-real --mem <memory folder>`: the memory's other objects go into the pick and place plans' physics and the carry check.
 - Scene graph results on the twin arm: a picked and placed cap keeps its id through held, moved by the gripper and back on the desk, with a viewer GIF ([docs/scene_graph.md](docs/scene_graph.md#results-2026-12-21)).
 - Name `bottle cap` in the name table (`vocab/indoor.txt`, size 2–6 cm).
-- `pam-arm pick-real --place <x mm> <y mm>` carries the picked object to another spot and sets it down there.
 - Dynamic desk scene graph: objects, the desk and the gripper as nodes, `on` · `in` · `next_to` · `held_by` relations kept current, and every change (object added, moved by the gripper or a hand, removed, relation gained or lost) logged with its time ([docs/scene_graph.md](docs/scene_graph.md)).
 - Viewer `Scene graph` card: what stands on what, next-to pairs and the newest changes; relation lines and the moved object's old place in the map.
 - `sgcheck`: the change story and final graph of a memory folder, checked against a scene or one pick-and-place.
@@ -65,19 +62,15 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-infer` runs SAM 3 detection and masks from a given backbone feature map (`infer::sam3`, `segment_feat`): the slot for C-RADIOv4's `sam3` adaptor, matching the official sam3-radio reference ([docs/sam3.md](docs/sam3.md)).
 - `pam-infer` SAM 3 makes masks without a prompt (`everything`: point grid on the tracker's mask decoder, SAM 2 automatic mask generator defaults).
 - Arm streams carry the gripper's own pixels (self mask block after the depth, flag `SELF_MASK`).
-- `pam-arm pick-check --offset <mm>` moves the object up to that far from the belief; `pam-arm locate --wide` runs the wide search.
 - `pam-arm sysid`: a safe excitation program for the real arm (checked in the physics), a fitter that replays real servo traces in the physics and fits each joint's servo gain, damping, friction, rotor inertia, latency, deadband, creep and load-dependent friction, and a sim-vs-real joint error check ([docs/sysid.md](docs/sysid.md)).
 - The servo server and the twin record every motion request (`keys` and `stream`) command by command (sent goals, read ticks, loads, gripper state) to `servo_trace/` / `twin_trace/` and return the trace path in their answer.
-- `pam-arm pick-check <scene.txt>`: runs `pick-real`'s whole pick against a simulated arm with the object moved up to ±15 mm / ±15°, shadows, camera error and D435 depth, and reports picks and localisation error ([docs/real-arm.md](docs/real-arm.md#pick-check-in-the-sim)).
-- `pam-arm locate`: finds an object of known shape and size in a saved wrist photo.
 - Servo server (and twin) `stream` requests: a 50 Hz command stream played as given, without interpolation.
 - `pam-arm twin <scene.txt>`: a twin arm that serves the real arm's servo state, camera and motion protocols from the physics and the sim renderer (127.0.0.1:17755–17757), running the same servo-side motion code as `pam-arm servo` ([docs/real-arm.md](docs/real-arm.md#twin-arm)).
-- `--arm <host:port>` points `pam-arm pick-real`, `pam-arm calib --live` and `pam-arm --live` at a real or twin arm (state on that port, camera +1, motion +2).
+- `--arm <host:port>` points `pam-arm move`, `pam-arm calib --live` and `pam-arm --live` at a real or twin arm (state on that port, camera +1, motion +2).
 - Scene lines `desk_color` and `arm_color`: a plain desk and arm parts of a measured colour; `real_cap.txt` and `real_foam.txt` use the real white desk and grey arm.
-- `pam-arm plan score <scene> <plan.json> [--exec open-loop|relook]`: judges a plan already made (its `physics.program`) on a scene in the nominal world and all 32 perturbed worlds.
+- `pam-arm plan score <scene> <plan.json>`: judges a plan already made (its `physics.program`) on a scene in the nominal world and all 32 perturbed worlds.
 - `pp_world_copy_scaled` in the physics world C ABI: a world copy with body mass, friction, servo gain, joint friction or force range scaled.
 - `pam-arm camera`: the wrist D435 camera server in Rust on librealsense's C API ([docs/real-arm.md](docs/real-arm.md)).
-- `pam-arm pick-real`: plans a pick in the sim and carries it out on the real arm, measuring the object again in the wrist photo above it and before closing.
 - `pam-arm servo <port>`: the real arm's servo server (joint states on 7755, motions on 7757 with collision stop and the same gripper executor as the sim), in Rust ([docs/real-arm.md](docs/real-arm.md)).
 - Scene line `cup`: an upright hollow cylinder open at the top (an upturned bottle cap, a cup) with a hollow physics shape.
 - `arm/scenes/real_cap.txt`: the real pick test desk with an upturned 34 mm bottle cap.
@@ -183,7 +176,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - RADIO copies its backbone patch tokens to the host only when they are asked for (24 MB less per frame).
 - RADIO runs about 25 % faster: its tensor cores accumulate in fp16, with the same head outputs (per-patch cosine ≥ 0.9999).
 - The viewer draws two pixels per screen pixel at high quality on ordinary monitors too, and an open page reloads itself when the viewer was rebuilt.
-- `pick-real` and `plan pick` plan in about 1–2 s next to a crowded memory (were 10–30 s): the physics includes only the objects near the candidate paths, with the same plans and verdicts ([docs/real-arm.md](docs/real-arm.md#real-pick)).
+- `plan pick` plans in about 1–2 s next to a crowded memory (were 10–30 s): the physics includes only the objects near the candidate paths, with the same plans and verdicts.
 - The setup guide covers Linux (Ubuntu 22.04) next to Windows, with no environment variables to set ([docs/setup.md](docs/setup.md)).
 - `pam-arm camera` asks each librealsense it finds for its version and loads the first 2.59+ one, also on Linux (`~/opt` source builds, `/usr/local/lib`, `/usr/lib`, ROS); with only an older one it names it and says what to do ([docs/setup.md](docs/setup.md#software)).
 - The build finds the CUDA Toolkit (`CUDA_PATH`, `nvcc` on `PATH`, the default install folders) and builds the kernels for the GPUs `nvidia-smi` reports; a missing MuJoCo 4.0.1 is downloaded into `models/mujoco-4.0.1` ([docs/setup.md](docs/setup.md#1-what-the-pc-needs)).
@@ -215,16 +208,12 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - With RADIO → SAM 3 masks, object identity uses the same RADIO pass (DINOv3-7B head on the 72 × 72 grid of the 1152² run): one RADIO a frame instead of two.
 - Identity features come from the RADIO DINOv3-7B adaptor head by default; a part the segmenter gives together with its whole object (handle, inside, lid) joins it when it looks the same.
 - **호환 변경:** Objects merge only on shared or touching 3D surface plus matching appearance, and a moved object is re-linked by its appearance gallery instead of the photo vector alone.
-- `pick-real` takes a gripper stopped more than 15 ticks (was 30) past the empty stop as held, so a squeezed sponge is not taken for an empty close.
 - The perturbation gate starts each perturbed world just before the descent, so `plan pick` spends less time on it.
-- `pam-arm pick-real` goes looking for an object that is not where it was believed (20–40 mm off, on the photo's edge or out of it): a wide search of the look photos, then of a photo from the higher `open` pose, moves the camera onto it and measures again instead of stopping; when no plan passes at the believed spot it plans 10–30 mm around it to get there.
 - `arm/calib/so101_dyn.json` is fitted to a 186 s real excitation trace (joint RMSE: wrist flex 2.3 → 1.0 ticks, wrist roll 5.3 → 0.5); the gripper keeps its earlier values until a squeeze trace measures grip force.
 - The simulated servos follow the fitted servo model `arm/calib/so101_dyn.json` every physics step (command latency, firmware deadband, friction creep and load-dependent friction) in `plan pick`, `drive`, scans and the twin arm; its first fit, from the real arm's hold poses, cuts the held-out elbow error from 8 to 2 ticks.
 - **호환 변경:** `plan pick` goes down to the grasp in a straight line along the approach axis and lifts straight up (waypoints every 5 / 10 mm, a `look` waypoint on the descent), and times every motion as one smooth minimum-jerk move; `physics.trajectory` also gives each command's waypoint (`wp`, `waypoints`).
-- `pam-arm pick-real` plays exactly the 50 Hz command stream the physics verified, finds the object by fitting its 3D model to the wrist photo (at a look point on the descent and again before closing), replans from where the arm is, and returns along its own path; it takes `--shape cyl`, `--yaw` and `--name` ([docs/real-arm.md](docs/real-arm.md#real-pick)).
 - **호환 변경:** `pam-arm --live` and `pam-arm calib --live` take the arm servers as `--arm <host:port>` (default 127.0.0.1:7755) instead of two addresses.
-- `pick-real` closes only when the object found at grasp height is within 2.5 mm of the plan, the position error the plan's perturbation gate was checked against with `relook`.
-- **호환 변경:** `plan pick` sends a grasp to the real arm only when it holds in at least 90 % of 32 perturbed worlds (object position, mass, friction, grip force, servo gain and friction, joint zero offsets), with the position error left at closing set by `--exec open-loop` (default) or `relook` (`pick-real`); otherwise the status is `not_robust`. Each candidate reports its pass rate.
+- **호환 변경:** `plan pick` answers `ok` only for a grasp that holds in at least 90 % of 32 perturbed worlds (object position, mass, friction, grip force, servo gain and friction, joint zero offsets); otherwise the status is `not_robust`. Each candidate reports its pass rate.
 - **호환 변경:** gripper ticks map 1:1 to the jaw angle (4096 ticks a turn, 1333 = −10.94°) instead of 1435 ticks for 110°; the gripper range is −10.94° to 115°.
 - The wrist camera pose comes from the jaw outlines in real wrist photos, and the sim servos use the gain and static friction measured per joint; sag compensation counts the friction in the direction of motion.
 - `plan pick` puts the fixed jaw 5 mm outside the object's edge instead of centring the object in the opening, measures the width along the closing axis from the object's points, and keeps the wrist camera up on round objects.
@@ -423,21 +412,15 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - An object moved and set down half behind the gripper or a hand is one object at its new place: the piece on the other side joins the relinked object.
 - `ondevice --slam … --serve` opens the viewer at room scale (it opened in desk view because the build carries the arm model; `sgview --room` does the same), and at room scale the scene graph layers stack above the top of the map instead of at a fixed height.
 - `--floor-z` on a `--slam` run keeps map points down to 10 cm below the floor (the 2 cm desk margin cut the floor seen 2.5–3.5 m away).
-- The `pick-real --place` carry is collision-checked like every planned path (arm and held object against the desk and the other objects), rises over what it would touch, and the pick is refused when no carry is clear.
-- `pick-real` keeps the jaws open on the way home once they opened: closing them at the pre-grasp pose with the arm still looked like a grasp, and the map carried off the object just set down.
 - The name size prior (`vocab/sizes.txt`) also applies with the SigLIP2-giant name table: a 3 cm bottle cap was named `plate` and a keypad `monitor`.
-- `pick-real --place` carries the object with a smooth start and stop: the constant-speed carry tripped the servo collision stop on its first commands (shoulder load 672).
-- The physics holds light thin-walled objects through the gate's shake (friction cone `impratio` 15): the bottle cap passes the gate at 31–32 of 32 worlds from 180 to 285 mm instead of 27–29, and `pick-check` on the cap scene picks 20 of 20.
+- The physics holds light thin-walled objects through the gate's shake (friction cone `impratio` 15): the bottle cap passes the gate at 31–32 of 32 worlds from 180 to 285 mm instead of 27–29.
 - The live map from the real wrist camera places the desk and objects where they are while the arm moves: the camera server stamps each frame 0.13 s before it hands it over, so `pos_at_frame` is the arm pose at capture instead of at hand-over.
 - A pick whose straight lift could not reach the planned lift height drops to a lower one instead of losing every straight-down candidate (the real cap at 258 mm had no plan).
 - The live arm stream counts a grasp only when the arm stood still while the gripper closed: closing to the rest tick on the way home made the map carry a nearby object off with the gripper.
-- `pick-real --place` plans and gates the place before the pick and refuses to pick when the place fails, instead of carrying the object home.
-- `pick-real` going home after a failed step with the object lifted no longer opens the jaws at lift height first (it dropped the object from about 7 cm): the way back starts from the nearest command with the gripper counted.
 - The scan sweep leaves the rest pose again when the wrist camera starts inside an object's clearance: `arm/scenes/mix1.txt` gave 0 frames.
-- `plan pick` no longer passes a grasp that the real gripper reads as an empty close: the physics counts a hold only when the jaws stop more than 15 ticks past the empty stop, the test `pick-real` applies, so tilted grasps that pinched a bottle cap's thin wall are rejected instead of closing empty on the arm.
+- `plan pick` no longer passes a grasp that the real gripper reads as an empty close: the physics counts a hold only when the jaws stop more than 15 ticks past the empty stop, so tilted grasps that pinched a bottle cap's thin wall are rejected instead of closing empty on the arm.
 - The real arm no longer reports a grasp when the gripper closes on nothing (the taped pads stop a little open), and the map only takes objects narrower than 9 cm as held, so a false grasp cannot lift a desk-sized object out of the map.
 - The real-arm map no longer merges the things beside the gripper jaws into one object that follows the arm, and no longer names jaw photos "stapler": segmentation masks drawn on the jaws are dropped ([docs/objects.md](docs/objects.md#the-robots-own-pixels)).
-- `pam-arm pick-real` no longer knocks the object away on the way down (the open jaw swept it on a joint-interpolated descent) and no longer takes the jaw's shadow for the object.
 - `plan pick` puts the middle of the jaw gap on the object at any opening; with the gripper open wider than about 66° the middle was taken as 0, so the fixed jaw came down on the object's centre.
 - `plan pick` reads a rotated scene box with its own long axis and width instead of its axis-aligned bounds.
 - The real arm's map no longer collects points under the desk: wrist depth camera frames drop isolated pixels and frames closer than the camera's range, and points 2 cm under a known desk are left out.
