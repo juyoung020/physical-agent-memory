@@ -718,11 +718,23 @@ impl ChunkMap {
     }
 
     /// 세계 점들을 닫은 청크 하나로 넣는다(놓은 물체: 카메라가 다시 보기 전에도 지도에 있게). 뒤 장면에서 빈 곳으로 보이면 다른 점처럼 지워진다
-    pub fn put(&mut self, pts: &[(V3, [u8; 3])]) {
-        let Some((o, _)) = pts.first() else { return };
+    /// 답: 그 청크 번호([`ChunkMap::shift`])
+    pub fn put(&mut self, pts: &[(V3, [u8; 3])]) -> Option<u32> {
+        let (o, _) = pts.first()?;
         self.close_last();
         let q: Vec<[i16; 3]> = pts.iter().map(|(w, _)| sub(w, o).map(|x| (x * 1e3).round().clamp(-LIM_MM, LIM_MM) as i16)).collect();
-        self.restore(self.next_id, I3, *o, q, pts.iter().map(|x| x.1).collect());
+        let id = self.next_id;
+        self.restore(id, I3, *o, q, pts.iter().map(|x| x.1).collect());
+        Some(id)
+    }
+
+    /// 청크 하나를 세계에서 p → R p + t 로(놓은 물체를 본 자리에 맞춤): 점 파일은 그대로, 자세만 바뀐다
+    pub fn shift(&mut self, id: u32, r: &M3, t: &V3) {
+        self.close_last();
+        let Some(c) = self.chunks.iter_mut().find(|c| c.id == id) else { return };
+        (c.r, c.p) = (mm(r, &c.r), add(&mv(r, &c.p), t));
+        c.pose_ver += 1;
+        self.dedupe();
     }
 
     /// 앞 청크 점과 겹쳐 뺀 표면 점 수(지금 자세 기준)
@@ -965,6 +977,12 @@ mod tests {
         let w = world(&m, 1);
         assert_eq!(w.len(), up.len());
         assert!(w.iter().zip(&up).all(|(a, (b, _))| (a[0] - b[0] - 2.0).abs() < 0.001 && (a[2] - b[2]).abs() < 0.001));
+        // 본 자리에 맞춤: 그 청크 점만 90° 돌고 옮겨짐
+        let before = world(&m, 0);
+        let id = m.chunks[1].id;
+        m.shift(id, &[[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], &[0.1, 0.0, 0.0]);
+        assert!(world(&m, 1).iter().zip(&w).all(|(a, b)| (a[0] + b[1] - 0.1).abs() < 0.002 && (a[1] - b[0]).abs() < 0.002));
+        assert_eq!(world(&m, 0).len(), before.len());
         m.add(Some(3), &I, &[0.0; 3], &frame(&g));
         assert_eq!(m.chunks.len(), 3);
         assert!(m.chunks[2].tsdf.is_some());
