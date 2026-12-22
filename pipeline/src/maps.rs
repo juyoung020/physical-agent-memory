@@ -1016,35 +1016,38 @@ impl Memory {
     /// 마스크가 겹친 몫(작은 쪽 화소 가운데 큰 쪽 안, [`mask_share`])
     fn attach_evidence(&self, d: &Det, beside: &dyn Fn(u32) -> Option<(u32, u32)>) -> Vec<(usize, crate::same::AttachEv)> {
         let tol = SURF_TOL.0 + SURF_TOL.1 * d.dist;
-        let sample: Vec<&V3> = d.pts.iter().step_by(d.pts.len().div_ceil(ATTACH_PTS).max(1)).map(|p| &p.0).collect();
         // 허용 거리 안의 칸(가운데까지 tol + 칸 반)
         let m = (tol / self.sup).ceil() as i64;
         let lim = (tol / self.sup + 0.5).powi(2);
         let mut near: Vec<[i64; 3]> = (-m..=m).flat_map(|x| (-m..=m).flat_map(move |y| (-m..=m).map(move |z| [x, y, z]))).filter(|d| ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) as f64) <= lim).collect();
         near.sort_by_key(|d| d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
         let q = d.look.and_then(|l| Some(Rec { proto: l.proto.clone()?, sig: l.sig.clone(), dir: [0.0; 3], jaw: l.jaw, px: l.px, z: Default::default() }));
-        // 기록마다 그 면에 놓인 점의 수: 점마다 허용 거리 안의 칸을 칸 색인에서 찾으므로 후보는 닿은 기록뿐
-        let mut hits: FastMap<u32, u32> = FastMap::default();
+        // 기록마다 (그 면에 놓인 점의 수, 이 검출이 덮은 면 칸 수): 칸 색인으로 모든 점 · 모든 칸을 셈. 점이 닿는 기록은 점이 든 칸이 정하므로 칸마다 한 번
+        let mut in_cell: FastMap<u64, u32> = FastMap::default();
+        d.pts.iter().for_each(|p| *in_cell.entry(key(&p.0, self.sup)).or_insert(0) += 1);
+        let mut hits: FastMap<u32, (u32, u32)> = FastMap::default();
         let mut on: Vec<u32> = vec![];
-        for p in &sample {
-            let k = key(p, self.sup);
+        let mut seen: FastSet<u64> = FastSet::default();
+        for (&k, &n) in &in_cell {
             on.clear();
-            near.iter().for_each(|d| self.index.each(nbr(k, *d), |id| if !on.contains(&id) { on.push(id) }));
-            on.iter().for_each(|id| *hits.entry(*id).or_insert(0) += 1);
+            for q in near.iter().map(|d| nbr(k, *d)) {
+                let fresh = seen.insert(q);
+                self.index.each(q, |id| {
+                    if !on.contains(&id) {
+                        on.push(id);
+                    }
+                    hits.entry(id).or_insert((0, 0)).1 += fresh as u32;
+                });
+            }
+            on.iter().for_each(|id| hits.get_mut(id).unwrap().0 += n);
         }
-        let mut hits: Vec<(usize, u32)> = hits.into_iter().map(|(id, n)| (self.at[&id] as usize, n)).collect();
+        let mut hits: Vec<(usize, (u32, u32))> = hits.into_iter().map(|(id, n)| (self.at[&id] as usize, n)).collect();
         hits.sort_unstable();
         let mut out = vec![];
-        for (i, hit) in hits {
+        for (i, (hit, cover)) in hits {
             let o = &self.objs[i];
             if o.off_desk() || o.carry.is_some() {
                 continue;
-            }
-            let step = o.support.len().div_ceil(ATTACH_PTS).max(1);
-            let (mut cover, mut cells) = (0, 0);
-            for k in o.support.keys().step_by(step) {
-                cells += 1;
-                cover += near.iter().any(|q| d.obs.keys.contains(&nbr(*k, *q))) as u32;
             }
             // 가장 잘 맞는 저장된 시점(둘 중 하나라도 생김새가 없으면 그 증거는 없음)
             let look = q.as_ref().and_then(|q| {
@@ -1053,7 +1056,7 @@ impl Memory {
                     Some([d, r.z(1).zip(q.z(1)).map_or(d, |(x, y)| crate::same::log_odds(1, x, y))])
                 }).max_by(|x, y| (x[0] + x[1]).total_cmp(&(y[0] + y[1])))
             });
-            out.push((i, crate::same::AttachEv { hit, n: sample.len() as u32, cover, cells, look, beside: beside(o.id) }));
+            out.push((i, crate::same::AttachEv { hit, n: d.pts.len() as u32, cover, cells: o.support.len() as u32, look, beside: beside(o.id) }));
         }
         out
     }
@@ -1085,7 +1088,7 @@ impl Memory {
     pub fn update(&mut self, name: &str, score: f32, pts: &[(V3, [u8; 3])], dist: f32, stamp: f64,
                   crop_area: u32, crop: impl FnOnce() -> Crop, cam: Option<V3>, look: Option<&crate::ident::Look>) -> u32 {
         let obs = Obs::new(pts, self.sup);
-        let to = self.record_of(&Det { pts, obs: &obs, dist: dist as f64, look }, &|id| (self.objs[self.at[&id] as usize].segs.last() == Some(&self.n_seg)).then_some((0, ATTACH_PTS as u32)));
+        let to = self.record_of(&Det { pts, obs: &obs, dist: dist as f64, look }, &|id| (self.objs[self.at[&id] as usize].segs.last() == Some(&self.n_seg)).then_some((0, crate::same::SHARE_N)));
         self.update_obs(to, name, score, pts, &obs, dist, stamp, crop_area, crop, cam, look)
     }
 
@@ -3018,9 +3021,8 @@ fn within(e: &[f64; 3], lim: [f64; 3]) -> bool {
     (0..3).all(|k| e[k] <= lim[k])
 }
 
-/// 기록의 면에 놓였다고 보는 거리 = 깊이 오차(m, 카메라 거리에 비례하는 몫; 빈 자리 판정과 같은 값) · 견주는 관측 점 수
+/// 기록의 면에 놓였다고 보는 거리 = 깊이 오차(m, 카메라 거리에 비례하는 몫; 빈 자리 판정과 같은 값)
 const SURF_TOL: (f64, f64) = (0.004, 0.01);
-pub const ATTACH_PTS: usize = 64;
 
 /// 한 장면에서 기억에 넣을 검출 하나: 마스크 안 점 · 색, 그 모양, 카메라 거리(m), 생김새
 pub struct Det<'a> {

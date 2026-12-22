@@ -124,11 +124,19 @@ fn fit() -> &'static AttachFit {
     })
 }
 
+/// 몫(면에 놓인 점 · 덮은 칸 · 겹친 화소)을 몇 번 본 것으로 세나
+pub const SHARE_N: u32 = 64;
+
 /// 관측이 그 기록의 것일 로그 확률비. 면 · 마스크 겹침의 몫은 베타-이항(같은 물체 대 다른 물체), 증거마다의 무게는 함께 틀리는 만큼을 셈해
 /// 맞춘 것. 값과 맞춘 자료는 vocab/identity/attach.json
 pub fn attach(e: &AttachEv) -> f64 {
     let p = fit();
-    let ratio = |q: &Two, h: u32, n: u32| beta_binomial(h, n, q[0]) - beta_binomial(h, n, q[1]);
+    // 이웃한 점 · 칸은 함께 맞고 함께 틀리므로 몫 하나를 SHARE_N 번 본 것으로 셈(맞출 때와 같은 수)
+    let ratio = |q: &Two, h: u32, n: u32| {
+        let m = n.min(SHARE_N) as f64;
+        let h = m * h as f64 / n.max(1) as f64;
+        beta_binomial(h, m, q[0]) - beta_binomial(h, m, q[1])
+    };
     // 맞춘 곡선은 사전 1:9 를 품고 있어 빼고 씀(생김새가 없으면 0)
     let look = e.look.map_or([0.0; 2], |l| l.map(|x| x as f64 + 9f64.ln()));
     let x = [
@@ -144,9 +152,9 @@ pub fn attach(e: &AttachEv) -> f64 {
 }
 
 /// n 가운데 h 의 로그 확률(조합 수는 뺀 것): 물체마다 제 비율이 Beta(a, b) 에서 나옴
-fn beta_binomial(h: u32, n: u32, [a, b]: [f64; 2]) -> f64 {
+fn beta_binomial(h: f64, n: f64, [a, b]: [f64; 2]) -> f64 {
     let ln_beta = |x: f64, y: f64| ln_gamma(x) + ln_gamma(y) - ln_gamma(x + y);
-    ln_beta(h as f64 + a, (n - h) as f64 + b) - ln_beta(a, b)
+    ln_beta(h + a, n - h + b) - ln_beta(a, b)
 }
 
 /// 로그 감마(란초스 근사, x > 0)
