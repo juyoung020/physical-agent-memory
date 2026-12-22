@@ -287,12 +287,12 @@ fn main() {
     }
     // pam-arm pick-real <x mm> <y mm> [모양 인자] [--arm host:port] [--go]: 시뮬이 검증한 집기 흐름을 실물로(real.rs)
     if v.first().map(String::as_str) == Some("pick-real") {
-        real::run(&v, kin::robot_xml()).unwrap_or_else(|e| fail(&e));
+        real::run(&v, calib::real_xml()).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm move <물체> --to <x mm> <y mm> [--go] · pam-arm rest: 지도의 물체를 다른 자리로(moveto.rs)
     if v.first().map(String::as_str) == Some("move") {
-        std::process::exit(moveto::run(&v, kin::robot_xml()));
+        std::process::exit(moveto::run(&v, calib::real_xml()));
     }
     if v.first().map(String::as_str) == Some("rest") {
         moveto::rest(&v).unwrap_or_else(|e| fail(&e));
@@ -305,12 +305,12 @@ fn main() {
     }
     // pam-arm twin <장면> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>]: 쌍둥이 팔 서버(twin.rs)
     if v.first().map(String::as_str) == Some("twin") {
-        twin::run(&v, kin::robot_xml()).unwrap_or_else(|e| fail(&e));
+        twin::run(&v, calib::real_xml()).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm pick-check <장면.txt> [--trials N] [--seed S]: pick-real 의 집기를 시뮬 팔(물리 + 손목 사진)로 끝까지(pickcheck.rs)
     if v.first().map(String::as_str) == Some("pick-check") {
-        pickcheck::run(&v, kin::robot_xml()).unwrap_or_else(|e| fail(&e));
+        pickcheck::run(&v, calib::real_xml()).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm locate <사진.png> <x mm> <y mm> [모양 인자] --ticks …: 손목 사진에서 물체 찾기(locate.rs)
