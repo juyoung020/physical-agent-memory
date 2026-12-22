@@ -394,6 +394,16 @@ pub struct Rec {
     pub dir: V3,
     pub jaw: f32,
     pub px: u32,
+    /// 잡음 축으로 옮긴 두 벡터([`crate::same::project`]): 처음 견줄 때 한 번
+    pub z: [std::sync::OnceLock<Vec<f32>>; 2],
+}
+
+impl Rec {
+    /// 센서 s(0 DINOv3, 1 SigLIP2)의 옮긴 벡터(SigLIP2 가 아직 없으면 None)
+    fn z(&self, s: usize) -> Option<&[f32]> {
+        let v = if s == 0 { &self.proto } else { self.sig.as_ref()? };
+        Some(self.z[s].get_or_init(|| crate::same::project(s, v)))
+    }
 }
 
 /// 생김새 기록 → 바이트(기억 폴더 objects/O<id>_gallery.bin): 기록 수 u32, 기록마다 등뼈 차원 u32 · f32 들, SigLIP2 차원 u32(0 = 없음) · f32 들,
@@ -440,7 +450,7 @@ pub fn gallery_from(b: &[u8]) -> Vec<Rec> {
             let dir: V3 = std::array::from_fn(|k| f64::from_le_bytes(d[8 * k..8 * k + 8].try_into().unwrap()));
             let jaw = f32::from_le_bytes(c.take(4)?.try_into().ok()?);
             let px = c.u32()?;
-            Some(Rec { proto: proto.into(), sig: (!sig.is_empty()).then(|| sig.into()), dir, jaw, px })
+            Some(Rec { proto: proto.into(), sig: (!sig.is_empty()).then(|| sig.into()), dir, jaw, px, z: Default::default() })
         })();
         match rec {
             Some(r) if !r.proto.is_empty() => out.push(r),
@@ -849,6 +859,8 @@ pub struct Memory {
     fast_gone: FastSet<u32>,
     /// 물체가 떠난 자리(시각, 중심, 크기): 옮겨짐 잇기의 옛 자리 · 집게가 쥐어 든 자리. 그 뒤 그 자리에 처음 보인 납작한 조각은 드러난 받침 면([`exposed_support`])
     vacated: Vec<(f64, V3, V3)>,
+    /// 지금 넣는 검출의 차례(기록용)
+    pub cur_det: usize,
     /// 이 장면에 본 자리로 맞춘 놓은 물체(id, R, t): 점 지도가 그 물체 점을 같이 옮기고 비운다
     pub settled: Vec<(u32, crate::geom::M3, V3)>,
     /// 마지막 빈 자리 판정 장면 시각(들고 간 물체의 CARRY_S 재기)
@@ -863,7 +875,7 @@ pub struct Memory {
 
 impl Memory {
     pub fn new(vox: f64, sup: f64) -> Memory {
-        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), fast_gone: FastSet::default(), vacated: vec![], settled: vec![], now: 0.0, intr_bg: None, desk: None, hold_seq: 0 }
+        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), fast_gone: FastSet::default(), vacated: vec![], cur_det: 0, settled: vec![], now: 0.0, intr_bg: None, desk: None, hold_seq: 0 }
     }
 
     /// objs 자리가 바뀐 뒤(지우기) id → 자리 표를 다시
@@ -1002,6 +1014,43 @@ impl Memory {
         best
     }
 
+    /// 이 관측이 어느 기록의 것일 수 있나: 면이 닿는 기록마다 증거(관측 점 가운데 그 기록의 면에 놓인 수 · 센서마다 생김새 로그비)
+    fn attach_evidence(&self, pts: &[(V3, [u8; 3])], c: &V3, ext: &V3, dist: f64, look: Option<&crate::ident::Look>) -> Vec<(usize, crate::same::AttachEv)> {
+        let tol = SURF_TOL.0 + SURF_TOL.1 * dist;
+        let sample: Vec<&V3> = pts.iter().step_by(pts.len().div_ceil(ATTACH_PTS).max(1)).map(|p| &p.0).collect();
+        // 허용 거리 안의 칸(가운데까지 tol + 칸 반)
+        let m = (tol / self.sup).ceil() as i64;
+        let lim = (tol / self.sup + 0.5).powi(2);
+        let mut near: Vec<[i64; 3]> = (-m..=m).flat_map(|x| (-m..=m).flat_map(move |y| (-m..=m).map(move |z| [x, y, z]))).filter(|d| ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) as f64) <= lim).collect();
+        near.sort_by_key(|d| d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        let q = look.and_then(|l| Some(Rec { proto: l.proto.clone()?, sig: l.sig.clone(), dir: [0.0; 3], jaw: l.jaw, px: l.px, z: Default::default() }));
+        let mine: FastSet<u64> = pts.iter().map(|p| key(&p.0, self.sup)).collect();
+        let mut out = vec![];
+        for (i, o) in self.objs.iter().enumerate() {
+            if o.off_desk() || o.carry.is_some() || (0..3).any(|k| (o.pos[k] - c[k]).abs() > 0.5 * (o.extent[k] + ext[k]) + tol + 0.05) {
+                continue;
+            }
+            let hit = sample.iter().filter(|p| { let k = key(p, self.sup); near.iter().any(|d| o.support.contains_key(&nbr(k, *d))) }).count();
+            if hit == 0 {
+                continue;
+            }
+            let step = o.support.len().div_ceil(ATTACH_PTS).max(1);
+            let (mut cover, mut cells) = (0, 0);
+            for k in o.support.keys().step_by(step) {
+                cells += 1;
+                cover += near.iter().any(|d| mine.contains(&nbr(*k, *d))) as u32;
+            }
+            let look = q.as_ref().map_or([0.0; 2], |q| {
+                o.gallery.iter().filter_map(|r| {
+                    let d = crate::same::log_odds(0, r.z(0)?, q.z(0)?);
+                    Some([d, r.z(1).zip(q.z(1)).map_or(d, |(x, y)| crate::same::log_odds(1, x, y))])
+                }).max_by(|x, y| (x[0] + x[1]).total_cmp(&(y[0] + y[1]))).unwrap_or([0.0; 2])
+            });
+            out.push((i, crate::same::AttachEv { hit: hit as u32, n: sample.len() as u32, cover, cells, look, taken: o.segs.last() == Some(&self.n_seg) }));
+        }
+        out
+    }
+
     /// 한 관측(마스크 안 세계 점·색, 카메라 거리)을 기억에 더한다. 사진(crop)은 넓이(crop_area)가 지금 사진보다 클 때만 만든다. 반환: 물체 번호
     #[allow(clippy::too_many_arguments)]
     pub fn update(&mut self, name: &str, score: f32, pts: &[(V3, [u8; 3])], dist: f32, stamp: f64,
@@ -1009,24 +1058,9 @@ impl Memory {
         let (c, ext, ckeys) = summarize(pts, self.sup);
         let cnt = self.overlaps(&ckeys);
         let proto = look.and_then(|l| l.proto.as_deref());
-        // 트랙 힌트: 앞 키프레임에서 같은 트랙(2D 이음 + 생김새)이 들어간 물체가 책상 위에 살아 있고 생김새가 어긋나지 않으면 그 물체
-        // 3D 로도 맞아야: 칸이 겹치거나 중심이 가까움(두 크기 대각선 절반 + HINT_REACH 안), 합친 상자가 책상 물체 하나(PIECE_MAX) 안
-        // (2D 트랙이 옆 마스크로 옮겨 붙어도 먼 물체에 점을 붙여 키우지 않게)
-        let hinted = look.and_then(|l| l.hint).and_then(|id| self.at.get(&id).map(|&i| i as usize)).filter(|&i| {
-            let o = &self.objs[i];
-            let near = cnt.get(&o.id).is_some_and(|&n| n > 0)
-                || crate::geom::norm(&crate::geom::sub(&o.pos, &c)) <= 0.5 * (crate::geom::norm(&o.extent) + crate::geom::norm(&ext)) + HINT_REACH;
-            let fits = {
-                let mut e = [0, 1, 2].map(|k| (o.pos[k] + o.extent[k] / 2.0).max(c[k] + ext[k] / 2.0) - (o.pos[k] - o.extent[k] / 2.0).min(c[k] - ext[k] / 2.0));
-                e.sort_by(|x, y| y.total_cmp(x));
-                within(&e, PIECE_MAX)
-            };
-            near && fits && !o.off_desk() && o.carry.is_none() && flat_takes(o, &c) && attach_ok(o, &Det { pts, c: &c, ext: &ext, look }, self.vox) && match proto {
-                Some(p) => gallery_cos(o, p).is_none_or(|c| c >= HINT_COS),
-                None => true,
-            }
-        });
-        let i = match hinted.or_else(|| self.find(name, &c, &ext, &ckeys, &cnt, cam.as_ref(), pts, look)) {
+        // 이 관측은 어느 기록의 것인가: 면이 닿는 기록마다 "이 기록의 것" 대 "다른(새) 물체"의 로그 확률비, 가장 큰 것이 0 을 넘으면 그 기록
+        let picked = self.attach_evidence(pts, &c, &ext, dist as f64, look).into_iter().map(|(i, e)| (i, crate::same::attach(&e))).filter(|x| x.1 > 0.0).max_by(|x, y| x.1.total_cmp(&y.1)).map(|x| x.0);
+        let i = match picked {
             Some(i) => i,
             None => {
                 let id = self.next;
@@ -1113,7 +1147,7 @@ impl Memory {
             && (l.px >= GALLERY_MIN_PX || o.gallery.is_empty())
         {
             let dir = cam.map_or([0.0; 3], |cp| view_dir(&cp, &c));
-            add_recs(&mut o.gallery, vec![Rec { proto: p.clone(), sig: l.sig.clone(), dir, jaw: l.jaw, px: l.px }]);
+            add_recs(&mut o.gallery, vec![Rec { proto: p.clone(), sig: l.sig.clone(), dir, jaw: l.jaw, px: l.px, z: Default::default() }]);
         }
         // 이름 · 검색 벡터(`--embed radio`): 집게가 많이 가리지 않은 마스크마다 그 SigLIP2-g 벡터를 화소 수 무게로 물체 평균에
         if let Some(l) = look
@@ -1737,7 +1771,7 @@ impl Memory {
         for o in self.objs.iter_mut() {
             let v = look(o.id);
             if v.as_deref() != o.gallery.first().map(|r| &r.proto[..]) {
-                o.gallery = v.map(|v| vec![Rec { proto: v.into(), sig: None, dir: [0.0; 3], jaw: 0.0, px: GALLERY_MIN_PX }]).unwrap_or_default();
+                o.gallery = v.map(|v| vec![Rec { proto: v.into(), sig: None, dir: [0.0; 3], jaw: 0.0, px: GALLERY_MIN_PX, z: Default::default() }]).unwrap_or_default();
                 o.mdirty = true;
             }
         }
@@ -2850,6 +2884,10 @@ fn within(e: &[f64; 3], lim: [f64; 3]) -> bool {
     (0..3).all(|k| e[k] <= lim[k])
 }
 
+/// 기록의 면에 놓였다고 보는 거리 = 깊이 오차(m, 카메라 거리에 비례하는 몫; 빈 자리 판정과 같은 값) · 견주는 관측 점 수
+const SURF_TOL: (f64, f64) = (0.004, 0.01);
+const ATTACH_PTS: usize = 64;
+
 /// 검출을 있는 물체에 붙이는 날 점 거리(m): 검출 점 하나라도 물체 날 점 칸에서 이만큼 안이어야(4.5 cm 떨어진 같은 색 상자가 병뚜껑에 붙어 자라던 것)
 const ATTACH_GAP: f64 = 0.03;
 
@@ -3895,7 +3933,7 @@ mod tests {
         let new: (V3, V3) = ([0.3, 0.16, 0.05], MUG.1);
         let mut m = mem_with(MUG.0, MUG.1);
         let old = m.objs[0].id;
-        m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 }];
+        m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() }];
         let mut look = |m: &mut Memory, b: &[(V3, V3)], seen: &[u32], i: usize| {
             let crate::depth::Depth::M(d) = ray_depth(&cam, b, 0.002, i as u64 + 1) else { unreachable!() };
             let d = crate::depth::Depth::Raw { d: d.iter().map(|z| (z * 1000.0) as u16).collect::<Vec<_>>().into(), per_m: 1000.0, model: false };
@@ -4039,7 +4077,7 @@ mod tests {
     /// 물체마다 생김새 기록 하나(옮겨짐 잇기는 생김새 기록으로)
     fn look_as(m: &mut Memory, v: &dyn Fn(u32) -> Vec<f32>) {
         for o in m.objs.iter_mut() {
-            o.gallery = vec![Rec { proto: v(o.id).into(), sig: None, dir: [0.0; 3], jaw: 0.0, px: GALLERY_MIN_PX }];
+            o.gallery = vec![Rec { proto: v(o.id).into(), sig: None, dir: [0.0; 3], jaw: 0.0, px: GALLERY_MIN_PX, z: Default::default() }];
         }
     }
 
@@ -4321,8 +4359,8 @@ mod tests {
         let old = m.objs[0].id;
         // 옛 물체의 기록: 앞에서 본 것 둘(서로 다른 시점)
         m.objs[0].gallery = vec![
-            Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 },
-            Rec { proto: vec![0.0, 1.0].into(), sig: None, dir: [0.0, 1.0, 0.0], jaw: 0.0, px: 4000 },
+            Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() },
+            Rec { proto: vec![0.0, 1.0].into(), sig: None, dir: [0.0, 1.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() },
         ];
         let at = [0.15, 0.12, 0.05];
         let pts = box_surface(at, MUG.1);
@@ -4352,7 +4390,7 @@ mod tests {
         relook(&mut m, [0.28, 0.0, 0.35], &[], 0.0, 4);
         m.objs[0].vis_free = 6;
         let old = m.objs[0].id;
-        m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 }];
+        m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() }];
         let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.95).into()), jaw: 0.0, px: 4000, sig: None };
         for i in 0..5 {
             m.n_seg += 1;
@@ -4370,7 +4408,7 @@ mod tests {
         relook(&mut m, [0.28, 0.0, 0.35], &[], 0.0, 4);
         assert_eq!(m.objs[0].state, "gone");
         let old = m.objs[0].id;
-        m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 }];
+        m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() }];
         let pts = box_surface([0.15, 0.12, 0.05], [0.08, 0.02, 0.1]);
         let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(cos).into()), jaw: 0.0, px: 4000, sig: None };
         for i in 0..5 {
@@ -4394,7 +4432,7 @@ mod tests {
     fn other_object_at_the_old_place_does_not_count_as_seeing_it() {
         // 생김새가 다른 관측(자리를 맞바꾼 다른 물체)이 붙어도 look_seg 는 그대로, 같은 생김새 관측은 올림
         let mut m = mem_with(MUG.0, MUG.1);
-        m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 }];
+        m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() }];
         let pts = box_surface(MUG.0, MUG.1);
         let other = crate::ident::Look { track: 3, hint: None, proto: Some(vec![0.0, 1.0].into()), jaw: 0.0, px: 4000, sig: None };
         let before = m.objs[0].look_seg;
@@ -4467,7 +4505,7 @@ mod tests {
     fn restored_objects_do_not_relink_to_each_other() {
         // 지도를 끈 사이 옮긴 물체: 이어받은 물체끼리는 서로의 '나중에 처음 보인 새 물체'가 아님(늦게 본 다른 물체로 id 가 옮겨 가던 것)
         let mut m = Memory::new(0.006, 0.04);
-        let rec = || vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 }];
+        let rec = || vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() }];
         let pts = |c: V3| box_surface(c, MUG.1).iter().map(|(p, col)| ([p[0] as f32, p[1] as f32, p[2] as f32], *col)).collect::<Vec<_>>();
         m.restore(1, "object", "seen", MUG.0, MUG.1, 20, 0.9, None, &pts(MUG.0), None, rec(), serde_json::json!({}));
         m.restore(3, "object", "seen", [0.15, 0.12, 0.05], MUG.1, 20, 0.9, None, &pts([0.15, 0.12, 0.05]), None, rec(), serde_json::json!({}));
@@ -4484,8 +4522,8 @@ mod tests {
     #[test]
     fn gallery_and_bare_survive_a_restart() {
         let g = vec![
-            Rec { proto: vec![0.6, 0.8].into(), sig: Some(vec![1.0, 0.0, 0.0].into()), dir: [0.0, 1.0, 0.0], jaw: 0.1, px: 900 },
-            Rec { proto: vec![1.0, 0.0].into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 },
+            Rec { proto: vec![0.6, 0.8].into(), sig: Some(vec![1.0, 0.0, 0.0].into()), dir: [0.0, 1.0, 0.0], jaw: 0.1, px: 900, z: Default::default() },
+            Rec { proto: vec![1.0, 0.0].into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() },
         ];
         let back = gallery_from(&gallery_bytes(&g));
         assert_eq!(back.len(), 2);
@@ -4509,7 +4547,7 @@ mod tests {
         let mut m = mem_with(MUG.0, MUG.1);
         relook(&mut m, [0.28, 0.0, 0.35], &[], 0.0, 4);
         let old = m.objs[0].id;
-        m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 }];
+        m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() }];
         let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.8).into()), jaw: 0.0, px: 4000, sig: None };
         let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
         let other = box_surface([0.1, -0.4, 0.05], MUG.1);

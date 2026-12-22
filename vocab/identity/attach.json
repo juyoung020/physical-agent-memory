@@ -1,0 +1,35 @@
+{
+ "fitted_on": "Meridian v2 static, lap 1 (camera frames 0-1418), live records of build 06964b8, 4238 detection-record pairs",
+ "on_surface": {
+  "same": [
+   0.529006,
+   0.078347
+  ],
+  "other": [
+   0.328484,
+   0.178234
+  ]
+ },
+ "covered": {
+  "same": [
+   0.74443,
+   0.266954
+  ],
+  "other": [
+   0.561914,
+   0.863109
+  ]
+ },
+ "taken": [
+  0.0544045,
+  -0.160085
+ ],
+ "weights": {
+  "on_surface": 0.348841,
+  "dinov3": 0.134193,
+  "siglip2": 0.1188,
+  "covered": 0.526542,
+  "taken": 2.69091,
+  "prior": 1.35709
+ }
+}

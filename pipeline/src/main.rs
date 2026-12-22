@@ -25,6 +25,7 @@ mod motion;
 mod npu_test;
 mod out;
 mod restore;
+mod same;
 mod rooms;
 mod seg;
 mod segsim;
@@ -3775,6 +3776,7 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
             });
         }
         // 카메라 위치를 넘김: 같은 물체를 다시 볼 때 시선 방향(깊이) 오차는 거리의 25 % 까지 봐줌(앞뒤로 밀려 새 물체로 갈라지지 않게)
+        mem.cur_det = di;
         let id = mem.update(name, d.score, &pts, med as f32, t, crop_score(rgb, w, h, x1, y1, bw, bh, m), crop, Some(pwc), looks.get(di));
         ids[di] = Some(id);
         if wt {
