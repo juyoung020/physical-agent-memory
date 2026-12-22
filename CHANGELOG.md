@@ -14,7 +14,6 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - New arm calibration (joint zeros, and the height of the base over the desk as `base_z_m`): the same point seen from different poses lands 2.8 to 3.0 mm apart instead of 4.8 to 5.9 mm. The arm model of the collision checks and the viewer's arm stand at the calibrated height too.
 - `pam-arm move` sets objects down where asked: the closing jaw pushes the object against the fixed one by the 15 mm clearance, and that slide is now added to the goal. A toothpaste sachet moved to the same five places landed 1 to 8 mm off by the map, before 12 to 19 mm.
 - `pam-arm move` tries five approach tilts from 35° to straight down instead of two, so a flat object lying askew (a toothpaste sachet) can be grasped across its narrow side; an object that slips while being lifted is grasped once more like a missed one, and the arm no longer stays standing with torque on. A grasp that presses the arm a little is now reported as held, so the map moves the object with it.
-- Viewer: objects can be drawn as one rigid lump each (`/bstream` sections 10 BODY and 11 OPOSE): moving an object changes one matrix, a held one rides on the drawn gripper, and a new pose is faded in instead of jumping. The map does not send these sections yet, so nothing changes on screen for now.
 - `pam-arm move … --then … --then … --go` does several moves in one call: after setting an object down the arm looks at it, plans the next move from there and goes on without resting. When the jaws close on nothing it looks again and grasps once more (`--tries`, default 2).
 - `pam-arm move` reads the map from the running live viewer instead of the folder it is saved to every few seconds: the wait between chained moves fell from about 6 s to under 0.5 s in most cases. A later `--then` move also follows an object whose id was merged into another meanwhile.
 - The scene graph says which object a person is carrying: `events.jsonl` gets `moving` and `still`, and `view.json` its present place while it moves.
@@ -40,13 +39,13 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The viewer's text search finds RADIO-named objects by picture with SigLIP2-giant name and phrase vectors made ahead of time (English and Korean), without a text tower ([docs/identity.md](docs/identity.md#names-from-the-same-radio-pass)).
 - On Linux the programs find ONNX Runtime 1.31+ by themselves (model folders, `~/opt`, `/usr/lib`, ROS) or name the one that is too old, and `pam-arm models fetch --only onnxruntime` fetches it; the viewer text search falls back to its built-in encoder without it.
 - `pam-arm live`: the live desk map from the real arm in one command (servo and camera servers in, memory `data/memory/desk` and viewer on 8092 out), the same in cmd, PowerShell and bash.
-- `map_timeline.csv` marks moving objects (`moving` column: held by the gripper or moving faster than 0.2 m/s) for the benchmark's dynamic-objects row ([docs/dynamic_bench.md](docs/dynamic_bench.md#output-map_timelinecsv)).
+- `map_timeline.csv` marks moving objects (`moving` column) for the benchmark's dynamic-objects row ([docs/dynamic_bench.md](docs/dynamic_bench.md#output-map_timelinecsv)).
 - Every run writes `map_timeline.csv`, the submission of the Dynamic Object Mapping Benchmark; `ondevice --tum` reads the benchmark's sequence layout (frames.csv, poses.txt, intrinsics.json) with the given poses, and `deskbench` turns a hand-written desk ground truth into the benchmark's format ([docs/dynamic_bench.md](docs/dynamic_bench.md)).
 - `pam-arm sweep-keys` prints one fixed desk sweep as a 7757 keys request (from the rest pose and back), the same route for every lap of the desk change benchmark ([docs/dynamic_bench.md](docs/dynamic_bench.md#recording)).
 - Sim scenes can carry several objects in turn (swap two objects, bring a new one in), and the moved-object table reports crossed ids and newly added objects.
 - The lab1126 trolley replay levels its map with the recording's IMU and puts the floor at the trolley's camera height ([docs/realbench.md](docs/realbench.md#gravity-and-floor-height-datareallab1126-not-in-git)).
 - One setup guide from a fresh clone on Windows to the sim demo and the real arm's live map ([docs/setup.md](docs/setup.md)).
-- `pam-arm models` lists the model files, arm meshes and sim objects the default pipeline and the simulation need and where each was found; `pam-arm models fetch` downloads the missing ones from their official sources, checks size and SHA-256, and converts the RADIO adaptor heads, the SigLIP2-giant pooling head, AdaPoinTr and FastSAM-x from their checkpoints.
+- `pam-arm models` lists the model files, arm meshes and sim objects the default pipeline and the simulation need and where each was found; `pam-arm models fetch` downloads the missing ones from their official sources, checks size and SHA-256, and converts the RADIO adaptor heads, the SigLIP2-giant pooling head and AdaPoinTr from their checkpoints.
 - `pam-arm camera --check` opens the D435 and prints its USB type and the size of one colour and depth frame.
 - The SigLIP2-giant name vectors are in the repository (`vocab/siglip2-g/`).
 - `sgcheck --expect <file>`: scripted scene-graph expectations (removed, held, kept, relation, moved, no moves) with the time each happened, and relation changes per object per minute; expectations for `moved_carry`, `moved_away` and `clutter` in `arm/scenes/expect/`.
@@ -110,14 +109,12 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - A person's hand or forearm reaching into a still wrist camera's view, and what it holds, is masked out of the object memory and the point map instead of becoming an object.
 - The memory writes `events.jsonl` (object appeared, state change, relinked, moved, forgotten, with time).
 - `pam-arm scan` scenes can hold the camera still (`path still x y`, `hold`, `--hold`), move objects (`move`) and show a person's hand that carries an object (`hand`, `carry`, `person`); `moved.json` reports seconds to clear the old place and relink at the new one, ghosts, hand objects and false removals (`arm/scenes/moved_*.txt`).
-- README opens with one continuous demo: from an empty memory the arm maps the desk, the objects register one by one, then it pours water from one mug into another and sets the mug down.
 - Water in `pam-arm drive`: a scene line `liquid <object> <particles>` fills a cup with small spheres that the physics moves along with the arm; `goal.pour_into` reports how much ended in the target and how much spilled.
 - `arm/scenes/pour.txt` and `arm/drive/pour_water.json`: pour from the filled mug into the other mug and set it down beside it.
 - The viewer draws the water of a `pam-arm drive --view` session.
 - `physics`: convex decomposition C ABI (`pamphys/decomp.h`) that splits a concave mesh into convex pieces.
 - `arm/drive/blue_mug_behind.json`: the blue mug in `pick.txt` carried by its rim from the front to behind the base, written from `pam-arm drive` data alone.
 - `pam-arm drive` closes the fix loop inside the tool: `draft` builds and checks a whole pick-and-place or pour program from data (target, place point, vessel to pour into), `solve` runs an agent's program and applies the fixes itself on the keys it may move, trying variants on every core.
-- README shows the arm moving the front cup behind its base, driven from `pam-arm drive` data alone (`arm/drive/cup_front_to_back.json`).
 - `pam-arm drive` hands over object geometry as data: `shape` (true body centre against the bounding box, sections, wall and opening of a cup, rim height, handle and its hole, centre of mass, the sim collision model next to the true mesh), `grasps` (ranked pinches across the body, on a rim or a handle that fit the jaws, with tip, closing direction, gripper angles, joints, contact parts, slip risk and clearance), `probe` (surfaces along a ray) and `reach` (closing directions and tilt possible at a point); `--memory <dir>` does the same for the memory's object meshes.
 - Drive reports name the part of the object that is touched (rim top, outer or inner wall, handle, base, places the collision model fills), show the closing direction, and measure against a declared `goal.grasp`.
 - `arm/scenes/pick_cup.txt` and `arm/drive/mug_behind.json`: a mug carried by its handle from the front to behind the base.
@@ -126,10 +123,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Object names take the measured size into account (`vocab/sizes.txt`), so a mug is no longer a bucket and a box front no longer a book or envelope; the name list gained general everyday names (mug, cereal box, figurine, …).
 - `pam-arm check` scores names against `arm/scenes/names.txt`.
 - `depth-bench`, `--sim` and `scan` report the object scale wobble between neighbouring frames (median, p95, maximum; `wobble` in the JSON).
-- Each remembered object gets a smooth closed surface built from its completed shape and its well-seen points (`objects/O<id>_mesh.ply`, `view.json` `mesh`); the viewer draws it by default with the photo colour where a camera saw it and a soft tint where none did, hides the object's smeared points ("Points under surfaces" brings them back) and moves a held object's surface with the gripper.
+- Each remembered object gets a smooth closed surface built from its completed shape and its well-seen points (`objects/O<id>_mesh.ply`, `view.json` `mesh`); the planner measures objects from it.
 - `pam-arm check` reports how well the measured points, the points plus completion and the mesh cover the true surface (accuracy, completeness, F@5mm) and the mesh's hidden-part distance.
 - Depth Anything 3 any-view (ViT-L, `DA3-LARGE-1.1`) on hand-written CUDA kernels (`gpu/cuda/da3.cu`): the depth of each wrist photo comes from it, up to 7 earlier photos and their FK camera poses (`--depth da3:<safetensors>`), then desk-plane clamp and snap and removal of edge-smeared and low-confidence pixels.
-- `+mvf` for `da3`: keeps only pixels that at least 2 of 6 earlier depth maps confirm within 2 %.
 - `pam-arm view <scene> [--pick <id>]`: maps a sim scene and plays the pick into the viewer on port 8092 with one command.
 - Objects in the memory get a completed shape with the hidden sides and back filled in (AdaPoinTr on hand-written CUDA kernels in `infer/`, laid over the measured points), saved as `objects/O<id>_shape.ply` and `view.json` `shape`, and drawn see-through in the viewer (toggle "Completed shape").
 - `pam-arm check` and `scan` report the hidden-part chamfer distance of each object, measured only and completed, and the completion time.
@@ -145,73 +141,24 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm scan --then <scene>` and `--pass <mesh>`: a second sweep over a changed desk and an object passing through view, with a forget table (`forget.json`) and a ghost count (`ghosts.json`).
 - `pam-arm scan --pass-line x0,y0:x1,y1`: the passing object crosses the desk on a straight line at constant speed, independent of where the camera looks.
 - Viewer live camera layer: every processed frame's colour and depth is streamed to the page and drawn as a surface at the camera pose over the map, so moving things show where they are now (toggle "Live camera").
-- `arm/gate.sh` map and object regression gate over the four sim scenes with true and model depth, and an audit of the point map and object memory with baseline numbers (`docs/map_audit.md`).
+- `arm/gate.sh` map and object regression gate over the four sim scenes with true and model depth (`docs/gate.md`).
 - Physics world C ABI (`pamphys/sim.h`): step one MJCF scene (arm, desk, scanned objects as free convex meshes) on the CPU, bit-identical to MuJoCo; a static library `pamcpu` for linking from Rust.
 - The physics engine builds on Windows (MSVC + CUDA) with the official MuJoCo 4.0.1 release.
 - `pam-arm objects` and `pam-arm plan pick`: JSON object lists and collision-checked pick plans from a scan memory or a sim scene, with wrist-camera shots per waypoint, for agents such as Claude Code.
 - Claude Code project skill `pam-sim` for the sim-first loop.
 - Desk simulation without the real arm: `pam-arm --sim` renders the wrist camera over 10 scanned objects with ground-truth depth (`docs/sim.md`).
-- Metric3D v2 depth from the wrist photo (`--depth metric3d:<onnx>`), rescaled per frame to the desk plane known from FK.
 - `pam-arm depth-bench` scores model depth against the true depth on photoreal sweep renders and keeps a leaderboard; `pam-arm sim-export` writes a sweep for the Blender renderer.
-- More depth models through ONNX Runtime (MoGe-2, UniDepth, Depth Anything 3 Metric, Depth Anything V2 Metric) and desk-plane fits with scale and shift (`<model>:<onnx>#affine`).
-- Multi-view depth correction (`+mvs`): plane-sweep stereo against earlier wrist photos with known FK poses fixes the model depth of nearby objects.
 - `--sim` compares model depth with the ground truth per frame; `pam-arm check` scores the memory against the scene objects.
 - Viewer desk mode (`?desk`) sized for the arm's workspace.
 - `pam-arm scan <scene>`: one command renders the sweep, builds the true-depth and model-depth maps with their viewers, and compares depth, map surface and objects with the scene.
 - Full-turn sweep (`path ring`): the shoulder pans from −105° to +105° on three circles with the camera high enough to pass over large objects; `arm/scenes/ring.txt` adds a toaster, a frying pan, a flower pot, a teapot, a shoe and a backpack.
 - `pam-arm quality` scores the point map against the true scene surface (accuracy, completeness, F-score per object); the viewer shows the scores in a card and can overlay the true surface and colour the map by error.
 - `ondevice --min-depth` sets the nearest depth put into the point map (default 0.2 m); the wrist camera uses 0.1 m so object tops are kept.
-- Joint zero offsets, focal length and desk height of the new arm are solved from the recordings alone (`data/calib/ba.json` via `PAM_CALIB`); held-out photos now line up with the map.
-- `pam mapeval rebuild` can build a map from alternate stops (`PAM_REBUILD_HALF=odd|even`) to compare it with photos it did not see.
 - Physics engine contacts: collision detection for planes, primitives, boxes and convex meshes feeds the contact solver, bit-identical to MuJoCo on the CPU (arm, desk, cube and can scenarios).
-- Survey: when an object is moved or long unseen, the agent's `look` offers a real-arm card that sweeps view poses over the reachable desk (30 % overlap, 1.5 s each) and stops once PAM re-identifies it (`/api/arm/dry?id=&survey=1`).
-- `/api/revert?id=&since=` undoes a wrong match: the object's places after that time are dropped and it is marked moved.
-- Push planning through the physics planner (`pp_push`, `/api/twin/push`): the arm's push follows the planner's collision-checked joint path and tilts the gripper forward (15–60°) when a vertical push is unreachable; point-map obstacles (a cleaned 5 mm height grid without object footprints) are opt-in (`PAM_TWIN_PMAP=1`).
-- `/api/state` reports `live_gate` (frame sync, arm motion, memory pose gate and the last keyframe's detections, matches and new objects); `PAM_TRACE=<file>` logs every keyframe detection and why memory kept or dropped it.
-- `pam mapeval livebuild` replays a live recording through the map path to tune the depth and pose thresholds; `pam mapeval trials` reads real-arm grasp records.
-- `bench/` (`pam-bench`): memory ablation on the recorded arm data (no memory vs PAM vs PAM without persistence, LLM agent cost), protocol and results in `bench/README.md`.
-- `pam-bench run` classifies every PAM failure by cause and reports what-if rows for the proposed fixes; the real-arm protocol resets itself by placing the eraser at random spots.
-- `pam-bench real` reviews the real-arm trial records: cause from the recorded numbers or a photo review, owner and fix per cause, success before and after each fix (`docs/results/real_failure_review.md`).
-- Surface map: TSDF fusion with Surface Nets meshes per 64 mm region (ported from the webcam-depth ondevice), coloured from the sharp point map and drawn under the points.
-- `pam mapeval rebuild` rebuilds the map from a recording and a depth file without models (no GPU).
-- `slam` crate (RTAB-Map path ported to Rust, copied from ondevice) and `pam mapeval slamdiag`: keyframe visual registration vs FK and an FK-prior pose graph.
-- `PAM_DA3FILE` selects the precomputed DA3 depth file for replays (multi-view da3mv output).
-- `pam mapeval` (map height statistics, multi-view stereo check, stereo self-calibration, photo vs map overlay) and `pam view` (viewer without models).
-- `PAM_CALIB` reads the ChArUco solution (intrinsics with distortion, joint offsets, wrist camera delta); off by default.
+- `slam` crate (RTAB-Map path ported to Rust, copied from ondevice).
 - Long-term desk object memory for the SO-101 from the wrist camera and joint states (FK camera pose, 0.23 s camera-lag compensation).
-- Re-identification across days and places (appearance, colour, size; never-co-visible look-alikes merge as one moved object).
-- Negative evidence, occlusion, held/released, confidence decay and habitual places.
-- Gripper self-mask rendered from the MJCF meshes, including the C270 wrist mount.
-- Grasp candidates from the object's own points: two jaw contacts, approach, width, score.
-- Query API (`/api/query`, `/api/brief`, `/api/object`, `/api/intent`, `/api/twin/scene`), `desk.md` for LLMs, `objects.json` (schema pam/objects v1), `history.jsonl`.
-- 3D desk map of 2 mm surfels from calibrated monocular depth and multi-view plane-sweep stereo, with ghost clearing and chunked streaming to the viewer.
-- Viewer on the original sgview page: SO-101 posed by server FK, point map, labels, gripper path, arm status line, tap-to-request pick/place.
-- Read-only live input, recorded replay with `--realtime` demos, and the replay validation suite (`tools/validate.sh`).
 - pam-infer: an in-house C++/CUDA inference library (tensor-core GEMM, flash attention, fused kernels, CUDA graphs, device-resident frames).
-- PE-Core L14-336 image/text embeddings (pam-infer) for naming and text search.
-- DINOv3 ViT-B/16 features (pam-infer) for re-identification.
-- SAM 3 segmentation (pam-infer `sam3`) on keyframes (≤ 4 Hz) in an async worker; the object stage runs on each keyframe with its own pose and time, frames in between update only the map. Eight fixed text prompts (`vocab/sam3_prompts.txt`) plus up to four from queries (`/api/prompts`); duplicate masks across prompts are merged by mask IoU.
-- Object meshes from SAM 3D Objects for every confirmed object (async, ≤ 2000 faces): stored in memory with measured/estimated faces, drawn in the viewer (measured opaque, estimated translucent), grasp candidates from the mesh surface.
-- Gripper-relative grasps: `/api/grasp` and the shared-memory stream `/dev/shm/pam_grasp` (`include/pam_grasp.h`), measured in the wrist camera when the object is visible, from memory otherwise.
-- SAM 3 prompt names vote for object names; Korean queries in the validation go through the same alias translation as the API.
-- `pam e2e`: one end-to-end check (model calls, replay, API, metrics, viewer capture) printed as a table.
-- Physics grasp planner C ABI (libpamplan.so), served as `/api/twin/plan`.
-- LLM agent chat in the server and the viewer (`/api/chat`, agent crate in the workspace).
-- Agent: local-first router (common commands without a model), haiku → sonnet cascade, answer count check, look-alike check in grasp plans, and a per-model eval (`docs/agent.md`).
-- Real-arm execution is off in the repository config; turn it on per machine with `PAM_AGENT_EXECUTE=1` or `agent/config.local.toml`.
-- Agent leaves a Confirm card per real-arm step (place covers pick + place, push intents for arm.rs) and recovers from real-arm failure codes (re-look and retry, push blockers, stop after two failures).
-- Agent acts on vague requests without asking (most plausible reading, one line on how it read it); place can shift an object in a direction and clears blockers by pushing them; action requests use Sonnet.
-- Agent primitives look, pick, place, push, move_to and gripper: each pre-checks (clearance, IK, physics planner), executes in a simulated scene, post-checks, and returns numbers and a code; the model plans, retries and asks with them.
-- Agent: one-object moves by place words ("10 cm to the right", "closer to the robot", "middle of the desk") are planned without a model; a move or pick answer without a plan is escalated to Sonnet; unknown names say "look around first"; physics planner calls time out after 3 s.
-- Agent grasp and move plans use the physics planner verdict ("ok (tilt 30°)", "닿지 않음(거리 X mm)") and suggest how far closer to move an unreachable object; confirmed intents carry the approach used.
-- Memory skill rule: a same-name detection more than 5 cm from the remembered place is a look-alike unless size and DINOv3 re-identification agree.
-- Live input from skillarm shared memory (`/dev/shm/skillarm_state`, `skillarm_frames`) when it is running, sockets otherwise.
-- Query synonyms (`vocab/synonyms.txt`) and typical sizes per name (`vocab/sizes.txt`); a query with no candidate says so and adds the word to the detector prompts.
-- `--no-seg` (map only) and per-prompt SAM 3 thresholds (`name @0.5`); a keyframe as soon as the arm stops.
-- Real arm execution of confirmed plans (`pam/src/arm.rs`, off unless `--arm-exec` and `[execute] enabled`), with a dry run at `/api/arm/dry`, contact stop, grasp check, servo thermal guard and the hottest servo temperature in the viewer.
-- CUDA watchdog: a broken device context ends the server with code 75 and `tools/serve.sh` starts it again.
-- pam-infer core v2.3–v2.5: depth input and face labels for `pam_object_mesh`, streaming depth `pam_depth_step` / `pam_depth_config`, FA2 attention and cp.async GEMM in core ops.
-- One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
+- Physics grasp planner C ABI (libpamplan.so).
 
 ### Changed
 - Which object a detection belongs to is decided from all of its points instead of 64 picked ones: the map no longer changes with the choice of points.
@@ -250,9 +197,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - With `--embed radio` names are not locked: early small pieces locked wrong names (sim gate `desk` names 7/10 → 10/10).
 - The name size prior uses the longest side and the flat ratio only; measured thickness no longer pushes papers and cables to other names.
 - **호환 변경:** `view.json` object relations are `on` · `in` · `next_to` · `held_by` (`next_to` replaces `near`); `graph` also carries `places` and `events`.
-- **호환 변경:** with the RADIO → SAM 3 segmenter, object names and `objects/O<id>_emb.bin` are in the SigLIP2-giant space (1536 floats instead of 768); the name table is `models/siglip2-g/indoor.voc`.
+- **호환 변경:** with the RADIO → SAM 3 segmenter, object names and `objects/O<id>_emb.bin` are in the SigLIP2-giant space (1536 floats instead of 768); the name table is `vocab/siglip2-g/indoor.voc`.
 - The RADIO → SAM 3 point grid keeps masks with stability ≥ 0.9 (was 0.95): the real-desk maps find 23 real objects instead of 10 (FastSAM 16), with more objects left in two pieces.
-- **호환 변경:** `ondevice` on the PC segments with C-RADIOv4 → SAM 3 by default: RADIO's `sam3` adaptor in place of SAM 3's vision trunk, SAM 3's point task on a 32 × 32 point grid, no text prompt ([docs/sam3.md](docs/sam3.md)); `--seg models/fastsam/FastSAM-x.safetensors` selects FastSAM-x.
+- **호환 변경:** `ondevice` on the PC segments with C-RADIOv4 → SAM 3 by default: RADIO's `sam3` adaptor in place of SAM 3's vision trunk, SAM 3's point task on a 32 × 32 point grid, no text prompt ([docs/sam3.md](docs/sam3.md)).
 - `pam-arm scan` builds the ground-truth-depth map and the model-depth map one after the other, so two maps never hold the GPU at once.
 - SAM 3's point grid runs about 3–5× faster with the same masks (first-layer image projections once per image, grid tokens built once, kept masks decoded again instead of storing every candidate).
 - The desk seen between the gripper jaws is no longer mapped as an object.
@@ -267,9 +214,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Identity propagation runs on a 36 × 36 grid pooled from the shared RADIO pass.
 - With RADIO → SAM 3 masks, object identity uses the same RADIO pass (DINOv3-7B head on the 72 × 72 grid of the 1152² run): one RADIO a frame instead of two.
 - Identity features come from the RADIO DINOv3-7B adaptor head by default; a part the segmenter gives together with its whole object (handle, inside, lid) joins it when it looks the same.
-- **호환 변경:** Objects merge only on shared or touching 3D surface plus matching appearance, and a moved object is re-linked by its appearance gallery (with a SigLIP2 check) instead of the photo vector alone.
+- **호환 변경:** Objects merge only on shared or touching 3D surface plus matching appearance, and a moved object is re-linked by its appearance gallery instead of the photo vector alone.
 - `pick-real` takes a gripper stopped more than 15 ticks (was 30) past the empty stop as held, so a squeezed sponge is not taken for an empty close.
-- **호환 변경:** `ondevice` on the PC segments with FastSAM-x (YOLOv8x-seg, weights `models/fastsam/FastSAM-x.safetensors`) on PAM's own CUDA kernels instead of ObjectSAM, with TrackGraph's settings (long side 736, score 0.55, NMS IoU 0.85, masks at photo resolution); `--conf` defaults to 0.55 with FastSAM and `--seg ObjectSAM-416_640.onnx` still selects ObjectSAM.
 - The perturbation gate starts each perturbed world just before the descent, so `plan pick` spends less time on it.
 - `pam-arm pick-real` goes looking for an object that is not where it was believed (20–40 mm off, on the photo's edge or out of it): a wide search of the look photos, then of a photo from the higher `open` pose, moves the camera onto it and measures again instead of stopping; when no plan passes at the believed spot it plans 10–30 mm around it to get there.
 - `arm/calib/so101_dyn.json` is fitted to a 186 s real excitation trace (joint RMSE: wrist flex 2.3 → 1.0 ticks, wrist roll 5.3 → 0.5); the gripper keeps its earlier values until a squeeze trace measures grip force.
@@ -310,12 +256,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **호환 변경:** the real arm (`--live`, `--replay`) reads the wrist camera calibration from `arm/calib/so101.json` by default and does not start without one; the camera lag is part of that file.
 - Live frames take the joint values the camera server pairs with each frame at its capture time (`pos_at_frame`) instead of the state at receive time minus a fixed lag.
 - `path still` scenes move the arm from the rest pose to the still pose before holding it, as the real arm does.
-- Objects seen as separate masks in two or more frames are never merged, under any rule; touching identical mugs and boxes 0.5 cm apart stay separate.
-- Objects seen as separate masks in two or more frames merge only as small fragments of one another; touching identical mugs and boxes 0.5 cm apart stay separate.
 - A revisited place adds its new points to the existing point-map chunk instead of opening a new chunk, and free-space carving only looks at chunks in view, so long sessions keep real time and the map stops growing.
 - Arm streams keep no frame archive for rebuilding (poses come from the joints); `pam-arm scan` frames carry joint angles like the real arm.
 - An object name is kept once it is confident (share 0.9 over five photos) instead of changing with each new view.
-- Moved objects are relinked only by photo vector, no longer by colour histogram alone.
 - The map quality yardstick keeps only surfaces the point map's facing rule accepts, and the gate baseline is re-measured with it (all four scenes, both depths).
 - **호환 변경:** `ondevice --stream` uses every frame of an arm stream without `--every`, so the live map and objects update with every camera frame.
 - **호환 변경:** a `pam-arm --sim … --out -` pipe runs in real time and skips frames whose depth comes too late, so the sim viewer no longer falls behind; `--fps` is gone.
@@ -323,7 +266,6 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **호환 변경:** `pam-arm drive` and `drive-send` answer in one line of JSON and `drive-send` exits 1 on `ok:false`; unknown fields, joint lists that are not 6 numbers and unknown object ids are errors.
 - **호환 변경:** `plan pick` waypoints are in degrees and come with a `program` that `pam-arm drive` runs as is; `objects` and `plan pick` print one line of JSON.
 - **호환 변경:** `objects` and `plan pick` measure the gripper opening between the physics pads (67.8 mm), the same as `pam-arm drive`.
-- Every grip closes to the object's width minus 8 mm (`grip close`, `grasps`, `draft`, `plan pick`).
 - `draft`, `goal.target` and `goal.pour_into` take memory objects (`"O3"`), judged on the matched sim object.
 - `grasps` lists 3 candidates by default, counts repeated contacts, and keeps the sim truth apart for memory objects; `reach` says why a point fails and the nearest height that works.
 - The `pam-arm drive` help states that it is meant for agents, down to small local models, that design motions from report numbers alone.
@@ -336,61 +278,39 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The programs in `arm/drive/` are re-tuned for the new collision shapes.
 - **호환 변경:** a drive `run` without `level` answers with a compact report (verdict, first failure, the failing key's numbers and a ready fix, under 1 KB) and stops at the first failure; `level` 1–6 and `"full": true` give the full detail.
 - `pam-arm drive` measures `place_mm` at the object's body centre, aims the missed-grasp hint at the fixed jaw just outside the object (or at `goal.grasp`) instead of the object centre, keeps joint hints within the joint ranges, and `info` describes the gripper (68 mm pad opening, where the moving pad meets the object, the tip on the fixed pad).
-- `plan pick` picks the physics winner that still holds with less grip force and friction first, then the one disturbing least.
 - Round objects (mugs, bowls, pots) get an upright surface of revolution fitted to their measured points when the AdaPoinTr completion fills space a camera saw empty, so a mug keeps a filled shape instead of its measured points only.
 - `da3` depth is faster with the same result: about 95 ms instead of 128 ms on the GPU for 8 photos, and the CPU clean-up about 15 ms instead of 26 ms.
 - Object surfaces look like the objects: boxes are drawn as boxes with flat faces and sharp edges, mugs, bowls and tape rolls keep their open top or hole, surfaces stand on the desk, and the sizes the planner reads from them are closer to the real ones.
 - `da3` depth no longer leaves the far desk floating: the desk grows from the snapped plane into smoothly joined pixels, frames where the desk-plane fit fails get a fallback fit with a per-distance factor, and the confidence cut loosens with distance. `pick.txt` scan: F-score 2 cm 77 → 91 %, true surface covered 65 → 84 %, extra objects 2 → 1; `desk.txt` extra objects 2 → 1, `mix2.txt` F-score 91 → 99 %; the depth benchmark is unchanged (objects 4 / 15 mm).
 - `pam-arm objects` and `plan pick` size each object from its mesh when it has one (`shape_from`), so the side the camera never saw counts as part of it.
 - **호환 변경:** the default depth is `da3:models/depth/da3_large.safetensors#scale` (Depth Anything 3 with FK poses) instead of `moge:models/depth/moge2_b.onnx#affine+mvs`. Depth benchmark over all four scenes: objects median 7 → 4 mm, p90 49 → 15 mm, all p90 27 → 10 mm, coverage 100 → 96.7 %; map points off the desk area in `pick.txt` 26 → 0 %. About 130 ms of GPU time per frame instead of about 19 ms. The weights are not in the repository: put `DA3-LARGE-1.1` `model.safetensors` at `models/depth/da3_large.safetensors`.
-- **호환 변경:** `pam-arm --sim` sends model depth (`moge:models/depth/moge2_b.onnx#affine+mvs`) by default instead of none; `--depth gt` sends the true depth.
 - Model files are found without `ONDEVICE_MODELS`: each file is looked up in `$ONDEVICE_MODELS`, the repository's `models/`, then `C:/ondevice/models`.
-- Model depth on objects is closer to the truth: the desk-plane fit keeps its slope near the plain scale instead of stretching a desk-only fit onto objects.
-- Merging uses the completed shapes: pieces inside one shape join, also when seen together in one frame if 90 % of the piece lies inside, and a detection attaches to an object only if it falls over the shape's footprint.
 - Shape completion aligns its four yaw hypotheses with the object's footprint, allows for model-depth error in the empty-space check and leaves out measured points other views saw through, so far fewer completions are dropped with model depth.
 - Shape completion takes about 28 ms per object (dense nearest-point grid for the ICP).
 - An arm run opens the viewer in desk view by itself, framed once on the arm workspace (base ± 0.45 m) instead of the whole map.
 - **호환 변경:** `plan pick` with a sim scene returns `ok` when a physics candidate holds and lifts the object, with that candidate's grasp and waypoints; a failed box check is kept in `promoted_from`.
 - `plan pick` lifts 9 or 7 cm when 12 cm is out of reach.
 - `plan pick` keeps the lowest jaw vertex at least 3 mm above the desk, raising the grasp point when needed.
-- **호환 변경:** `plan pick` closes the gripper to 8 mm narrower than the width and runs one squeeze per candidate (`squeeze_mm` removed from `physics.tried`).
 - Physics candidate runs stop at the first unrecoverable contact or disturbance and are spread over threads by work stealing (physics part of a plan 0.51 → 0.38 s).
 - The viewer listens on 127.0.0.1 by default (was 0.0.0.0): every fresh build no longer raises a Windows firewall prompt. Pass `--bind <address>` to serve another interface (for example the Tailscale address).
 - Every `--sim` sweep keeps the whole arm, jaws included, clear of the objects and rises over them when needed, so the physics sweep moves no object.
 - The scene stream header can carry the frame's joint angles; streams without them keep the 176-byte header.
 - A `plan pick` that holds in no physics candidate has status `physics_fail` instead of `ok`.
 - The object layer works at desk distance: object pixels from `--min-depth` (0.1 m on the wrist camera) instead of 0.2 m, true heights and sizes, small objects kept, desk pixels left out of object masks, and pieces of one object merged; on the sim gate the desk finds 10/10 objects with true depth (was 7/10) and mix2 5/7 (was 1/7).
-- Objects are joined by the mask votes on their 2 cm cells, even when one frame showed them as two masks: pieces outvoted on shared cells, handle and lid pieces, box tops and small crumbs merge into the object they belong to, and an object position is the middle of its box.
 - Map points left by moved or passing things are cleared at desk distance (from 0.1 m, 1.5 cm + 3 % of the depth in front of the measured surface).
 - `--no-drop` replays segment every frame, so results no longer depend on GPU load.
 - `ondevice --serve` publishes the camera pose every frame and the map and objects every keyframe from an empty map, as with `--live`.
 - The in-process viewer server runs on its own thread, so requests and streams no longer stall while the pipeline is busy.
-- ObjectSAM segmentation in `ondevice` on the PC runs on PAM's own CUDA kernels with the graph and weights read from the ONNX file: about 3 ms of GPU time instead of 43–129 ms on the CPU, same objects.
 - Physics GPU batch does its float math in single precision throughout (literals such as `0.5` and `1.0 /` no longer promote expressions to double): about 2 % faster, CPU path unchanged.
 - Physics GPU batch runs about 2× faster from 16 worlds up (8192 worlds: 10.3 M steps/s instead of 4.4 M; 2048: 4.7 M instead of 2.2 M), same results bit for bit.
 - Physics GPU batch needs 34 % less memory per world (177 KB instead of 268 KB with the default 64 contacts).
-- Depth per photo runs as one CUDA graph (MoGe-2, desk-plane fit and stereo on the GPU): about 19 ms instead of 27 ms, same accuracy.
 - `pam-arm plan pick` takes about 0.1–0.3 s and `pam-arm objects` about 0.1 s, same output (49 scene and memory cases byte-identical, about 3× faster than 0.4 s): the gripper gap transforms each distinct jaw vertex once with one FK per call, the path check skips meshes whose box touches nothing, and scene, memory and meshes load in parallel.
 - The sim renderer runs on the GPU: about 5 ms instead of 60 ms per frame, same pictures.
 - `pam-arm --sim` starts and finishes faster with byte-identical output: textures decode in parallel while CUDA starts, pixels outside a triangle are rejected in f32 and drawn 32 at a time, two frames are queued on the GPU (desk 1.05 → 0.46 s, ring 1.32 → 0.46 s, first frame about 0.2 s).
-- MoGe-2 depth runs on PAM's own CUDA kernels with the weights read from the ONNX file: about 20 ms instead of 300 ms per frame, same accuracy.
-- Multi-view depth correction runs on the GPU as one CUDA graph per frame with earlier photos kept on the device: about 22 ms instead of 325 ms per frame, same results.
 - `pam-arm scan` builds its point maps at 2 mm (`--vox`), about six times the points of the 4 mm maps.
-- **호환 변경:** the default depth is MoGe-2 ViT-B with desk-plane scale and shift plus multi-view correction (`moge:models/depth/moge2_b.onnx#affine+mvs`); it passes the depth benchmark on all four scenes.
 - Sweeps keep the camera at least 6 cm from every object and looking down at the desk, trying higher views where a low one would hit an object; the ring sweep now covers the whole turn.
 - **호환 변경:** memory, perception and viewer are the latest ondevice object memory (`pipeline` · `viewer/sgview` · `slam` · `common`); the arm feeds it through `pam-arm` (photo, FK pose, depth as an MMF1 stream).
-- Live multi-view depth uses 8 views by default (was 4).
 - Real-arm runs release the torque of every servo once the arm is back in the rest pose, with a wider rest tolerance (80 ticks).
-- Map depth is trusted only when the desk fit agrees (a second-order correction field per frame), so the desk is thinner and multi-view conflicts drop from 16 % to 11 % on the replayed sweep.
-- Object memory updates positions whenever the arm is still (FK pose), independent of the depth trust.
-- Exact name matches in queries no longer tie: vote share and photo match break ties between objects with the same name.
-- Query ranking: the last seen place of a same-name object comes before habitual places, which count only for moved or occluded objects and fade by the day; objects far from the name's typical size rank lower.
-- `/api/state` and `/api/arm` answer without waiting for the frame loop.
-- The desk map is written as the original ondevice octree (1 mm cells, pixel colours from the nearest views) and drawn with the original Potree-style LOD, splat blending and EDL.
-- 3D desk map: range, edge and below-desk filtering, desk points snapped to the FK plane, multi-view keep/clear, exposure-matched colours and normals.
-- Viewer draws the desk map as lit, normal-oriented surfel discs with a desk edge and a 1 / 10 cm ruler; object labels show only confident objects and stay off on phones until tapped.
-- DA3 file depth keeps object heights (FK plane × ratio, γ = 1).
-- **호환 변경:** embeddings are PE-Core (1024-d) instead of SigLIP2 (768-d); stored memories need a rebuild.
 
 ### Removed
 - The old real-arm pick: `pam-arm pick-real`, `pick-check` and `locate`, the `relook` execution mode of `plan` (`--exec`; the answer's `exec` is now `position_mm` and `camera_bias_mm`) and the motion port's `stream` request. `pam-arm move` replaced them; `movebench` now moves objects with it.
@@ -400,16 +320,11 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **호환 변경:** The unused depth providers of `pam-arm --depth`: `metric3d`, `moge`, `unidepth`, `da3m`, `dav2` and `da3file`, the multi-view corrections `+mvs` and `+mvf` and the fits `#affine` and `#affine_inv`. What stays is `gt`, `cam`, `da3:<safetensors>` with `#raw` or `#scale`, and `none`; `pam-arm` no longer links ONNX Runtime.
 - **호환 변경:** The SigLIP2-base photo encoder on the PC (`--embed <vision_model.onnx>`) and its model list entry; `--embed` takes `radio` or `off` on the PC and a `.dxnn` file on the board.
 - **호환 변경:** The PC's other segmenters: FastSAM-x, ObjectSAM as ONNX (own CUDA or ONNX Runtime) and COCO YOLO, with `--seg-check`, the `directml` build feature and the model list entry `fastsam/FastSAM-x.safetensors`. On the PC `--seg` takes a SAM 3 model folder or `none`; the board keeps its NPU segmenters.
-- `docs/map_audit.md`, the 2026-12-16 map audit whose findings are fixed or moved to `docs/improvements.md`, and its two scenes; the gate's baseline and pass rule are in `docs/gate.md`.
-- Pages and files of the former `pam` process: `docs/map.md`, `docs/validation.md`, `docs/skillarm.md`, `integration/` (a client for `/api/query` and `/api/brief`), `include/pam_grasp.h`, and the pictures and tables in `docs/results/` that no page shows.
+- `docs/map_audit.md`, the 2026-12-16 map audit whose findings are fixed, and its two scenes; the gate's baseline and pass rule are in `docs/gate.md`.
 - `physics/archive/rust`, the first Rust port of the physics engine; the C++/CUDA engine in `physics/` is the only one.
 - **호환 변경:** The layered merge rules (names, colour histogram, photo-vector box/twin/slid/inside, vote, shared piece, cap, crumb, handle, completed-shape merge) are gone; merging uses shared 3D surface and appearance only.
 - The viewer's smooth object surfaces ("Object surfaces", "Points under surfaces"): objects are always drawn as their measured points.
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
-- The COCO `person` depth mask, which never fired with the ObjectSAM segmenter.
-- Viewer: the reset and level buttons at the bottom right.
-- **호환 변경:** ObjectSAM segmentation, the SigLIP2 viewer text encoder, Depth Anything V2 depth and the ONNX Runtime dependency; `--seg`, `--conf` and `pam depthcmp` are gone and `--ep` / `--threads` are ignored.
-- The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
 - The collision check of a path refuses joint values that are not finite numbers; it answered "no collision" for them.
@@ -425,7 +340,6 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Depth of `--tum` sequences counts as measured by a sensor, as in arm streams: a removed object's empty place is judged from 3 views (was 6), and the rules for low objects apply.
 - `map_timeline.csv` lists an object from its 3rd observation on (was the 5th), so an object glimpsed on the first lap is no longer reported as added on the second.
 - `map_timeline.csv` marks an object carried by a person as moving while it is carried in view: its surface is where the depth camera saw empty space a moment ago. Still objects the camera passes stay still.
-- `--tum` runs keep the objects of the first seconds: about 10 s after the start the whole map was replaced by an empty one.
 - The viewer moves a gripped object with the gripper from the moment the jaws close: it waited for the map to process a frame (about 2 s), and a quick carry was over by then, so the object jumped after it had been set down. The object the arm names (`GRASP_MEM_ID`) is now drawn in the jaws at once, its points at the old place are hidden (also those of a flat object 1 cm high), and after the release it stays where it was let go until the map has it there.
 - A set-down object is still fitted to what the camera sees when a small leftover piece of it merges into it first.
 - Frames taken while the arm moves are placed where they were taken: the camera server uses the driver's capture time instead of a constant delay measured on another PC, which was 50 ms off on Linux (a still object seen from the moving arm spread 5.8 mm, now 1.3 mm).
@@ -465,7 +379,6 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Two similar objects seen side by side (two cables) no longer swap ids when one is seen through or missed, and the arm passing in front of an object no longer counts as its place being empty.
 - The desk or table top uncovered by a picked, moved or removed object (also seen through a tape roll's hole) is no longer kept as a new flat object.
 - An object the arm sets down shows at its new place at once: its map points travel with it instead of waiting about 10 s for the camera to look there again. The gripped object is the whole thing, not a loose fragment of it or the paper beside it.
-- Programs built in a git worktree find the models, arm meshes and sim objects of the main checkout.
 - With model depth, objects nobody touched no longer go missing after a few frames where the depth model fills them in with the desk.
 - Gate runs started side by side no longer delete or overwrite each other's streams and memories.
 - Programs built in a git worktree find the models, arm meshes and sim objects of the main checkout, and load the arm's physics scene from there.
@@ -489,7 +402,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `--follow <w>x<h>` (off by default): objects are followed on every camera frame between masks. The segmenter's RADIO runs a second time at a small size on the same weights, and its DINOv3 patch labels carry each object's id to the new frame; a moving object moves in the viewer and the memory under the same id, and one taken away is hidden after two frames.
 - Points of low things (a tape roll, 2 cm) that left the desk are removed from the point map: with sensor depth and a fine map the see-through threshold is 5.5 mm at 0.3 m (was 24 mm).
 - The twin arm reports servo load as the real STS3215 load register, so motions the real arm finishes no longer hit the twin's collision stop ([docs/real-arm.md](docs/real-arm.md#twin-arm)).
-- A moved object seen only from one side at its new place, or whose old place another object now holds, keeps its id when its DINOv3 and SigLIP2 appearance match ([docs/identity.md](docs/identity.md)).
+- A moved object seen only from one side at its new place, or whose old place another object now holds, keeps its id when its DINOv3 appearance matches ([docs/identity.md](docs/identity.md)).
 - `--tum` runs with the RADIO → SAM 3 segmenter keep each object's DINOv3 and SigLIP2 appearance records, so moved objects can be relinked and merges compare appearance as in stream runs.
 - Room runs without `--floor-z` find the floor at its height instead of 4 cm below it, so floor patches no longer enter the map as flat objects ([docs/dynamic_bench.md](docs/dynamic_bench.md#office)).
 - The rules for low objects (bolt, chopstick) apply to sensor depth only; with a depth model they made false low objects and false disappearances.
@@ -567,14 +480,12 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Mugs keep a clean cup surface with their handle: lumps from the completion and from model-depth smear are no longer glued onto the round shape, and a mug set down keeps the surface it had in the gripper.
 - A mug set down after being carried keeps the shape it had in the gripper instead of being re-completed from the first few views of its new place.
 - A thing the memory holds as several objects (a mug body and its handle side) is carried whole when the gripper picks it up, so the put-down mug stays one object with its name, its surface keeps its shape while it rides in the jaws, and its old place is left empty.
-- Two masks from one frame no longer feed the same remembered object, and touching pieces with the same photo and colour are joined, so the ghost next to the bowl on mix2 is gone.
+- Two masks from one frame no longer feed the same remembered object, so the ghost next to the bowl on mix2 is gone.
 - Pieces the camera mostly sees through (model-depth bleed, mask slivers) and objects seen only briefly before being carved away are forgotten instead of lingering, so the tape next to the bowl is found on the desk scan with model depth.
 - An object split by the segmenter for a few frames is merged back into one, a neighbour standing next to an object is no longer swallowed by its completed shape, and short-lived pieces are dropped, so the pick scene shows its 5 objects instead of 7–8.
 - A mask that spills onto a neighbouring object no longer joins the two: its parts lying on another remembered object are cut, so the blue mug stays one object apart from the crayon box next to it.
 - Objects cut by the edge of the picture are no longer marked gone, so the Triceratops stays in the memory with model depth.
-- Two objects lying side by side and detected together in many frames (the blue mug and the pencil case) no longer merge through the two-masks rule when their colours differ.
 - A small piece found again where a gone object was no longer brings that object back.
-- A mask that covered an object with a wide margin no longer stays as a separate object next to it.
 - A desk seen from a fixed arm is one room instead of two split at the gap the arm hides.
 - The filled-in back of each completed shape shows in the default viewer: sky-blue points are drawn through the map and the object's front face, and "sky blue" now means no stored view saw that surface (with model depth almost every point used to count as measured and stayed grey).
 - The viewer header counts gone objects apart ("5 objects 2 gone") and the class legend counts only present ones, so the numbers match the labels.
@@ -592,15 +503,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Physics tools (`pp_plan_bench`, `pp_push_test`, `pp_plan_scene`, `pp_plan_repro`) find the model under the home folder on any machine.
 - `pam-arm` builds on Linux again: MSVC host flags are passed to nvcc only on Windows, and ONNX Runtime is loaded at run time there (the prebuilt static library needs glibc 2.38).
 - Desk-plane depth scaling no longer locks onto the top of a box when little desk is in view.
-- A moved object is no longer brought back by a look-alike at its old place (same spot, colour and size); it returns only when DINOv3 appearance and name also match.
-- A moved object seen only at the screen edge becomes a candidate and is moved to its new place only when name, visible sides and DINOv3 appearance all match (a similar white object no longer takes its place); its old view pose is dropped.
-- After a restart, an object that was held at shutdown keeps its last place as a query candidate, and habitual places fade relative to the object's own last sighting, so a reloaded memory ranks the same as before.
-- Queries say when a name is not in memory (`name_known: false`) instead of offering look-alikes first.
 - The viewer hides the arm and the camera frustum until it has the arm pose, reconnects by itself, and no longer draws the mobile-robot placeholder.
-- `arm/gate.sh` checks every scene and depth against `arm/gate_baseline.tsv` with the pass rule of `docs/map_audit.md` and exits 1 on a failed scan or a regression.
+- `arm/gate.sh` checks every scene and depth against `arm/gate_baseline.tsv` with the pass rule of `docs/gate.md` and exits 1 on a failed scan or a regression.
 - `pp_check` exits 1 when a CPU array differs from MuJoCo, a GPU world differs from world 0 or the GPU qpos error is above 1e-5.
 - `cargo test -p pam-kin` builds in shells without `HOME` (Windows): the robot model is found at run time from `HOME` or `USERPROFILE`.
-- `CLAUDE.md` and `docs/api.md` name the current files, binaries and viewer endpoints.
 
 ### Security
 - The viewer answers only requests addressed to this machine (loopback, the bind address, its host and Tailscale names) and from its own page: other websites can no longer reset, rebuild or save the map, run searches, or read the memory, and DNS rebinding is refused.
