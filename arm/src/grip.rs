@@ -23,11 +23,6 @@ impl Grip {
         }
     }
 
-    /// 집게 마스크((w/칸)×(h/칸), 1 = 집게)와 칸 크기(화소)
-    pub fn mask(&self, robot: &kin::Robot, grip_q: f64, intr: &kin::Intr) -> (std::sync::Arc<Vec<u8>>, usize) {
-        (self.0.mask(robot, grip_q, intr), self.0.scale)
-    }
-
     /// 집게 화소 비트(w × h 화소, 스트림 자기 화소 형식 slam::stream::SELF_MASK): 받는 쪽이 집게에 그려진 분할 마스크를 물체로 넣지 않게
     pub fn bits(&self, robot: &kin::Robot, q: &[f64; 6], intr: &kin::Intr) -> Vec<u8> {
         let m = self.0.mask(robot, q[5], intr);

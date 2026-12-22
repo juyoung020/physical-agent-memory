@@ -141,6 +141,41 @@ impl ArmAddr {
             None => ArmAddr::new(default),
         }
     }
+
+    /// 주소에 한 줄 보내고 답 한 줄(JSON)
+    fn ask(addr: &str, req: &Value, wait_s: u64) -> Result<Value, String> {
+        let mut s = TcpStream::connect(addr).map_err(|e| format!("서보 서버 {addr}: {e}"))?;
+        s.set_read_timeout(Some(Duration::from_secs(wait_s))).ok();
+        writeln!(s, "{req}").map_err(|e| e.to_string())?;
+        let mut l = String::new();
+        BufReader::new(s).read_line(&mut l).map_err(|e| e.to_string())?;
+        serde_json::from_str(&l).map_err(|e| e.to_string())
+    }
+    /// 동작 요청 → 끝나면 답(기록 경로 "trace" 포함)
+    pub fn request(&self, req: &Value) -> Result<Value, String> {
+        ArmAddr::ask(&self.motion, req, 600)
+    }
+    /// 지금 서보 틱
+    pub fn state(&self) -> Result<[f64; 6], String> {
+        let v = ArmAddr::ask(&self.state, &serde_json::json!({"cmd": "state"}), 2)?;
+        let p = v["pos"].as_array().filter(|a| a.len() == 6).ok_or("서보 상태 없음")?;
+        Ok(std::array::from_fn(|i| p[i].as_f64().unwrap_or(2047.0)))
+    }
+}
+
+/// 쉬는 자세(틱): 실물 팔이 토크 끈 채 놓이는 자세. 쌍둥이 팔도 여기서 시작한다
+pub const REST: [f64; 6] = [2045.0, 1424.0, 2962.0, 2810.0, 2072.0, 1477.0];
+
+/// 모델 관절각(rad) → 서보가 받는 정수 틱(관절 영점 보정 뺌)
+pub fn ticks(robot: &kin::Robot, q: &[f64; 6]) -> [f64; 6] {
+    let mut t = kin::ticks_from_model(&robot.joint_offset, q);
+    t[5] = t[5].clamp(kin::GRIP_TICK0, 2768.0);
+    t.map(f64::round)
+}
+
+/// 서보 틱 → 모델 관절각(ticks 의 거꿀)
+pub fn model_q(robot: &kin::Robot, t: &[f64; 6]) -> [f64; 6] {
+    kin::model_from_ticks(&robot.joint_offset, t)
 }
 
 // ------------------------------------------------------------------ 실시간(읽기만)
@@ -328,7 +363,7 @@ mod tests {
     fn arm_addr_from_base() {
         let a = ArmAddr::new(REAL_ARM).unwrap();
         assert_eq!((a.state.as_str(), a.camera.as_str(), a.motion.as_str()), ("127.0.0.1:7755", "127.0.0.1:7756", "127.0.0.1:7757"));
-        let v: Vec<String> = ["pick-real", "--arm", "127.0.0.1:17755"].iter().map(|s| s.to_string()).collect();
+        let v: Vec<String> = ["move", "--arm", "127.0.0.1:17755"].iter().map(|s| s.to_string()).collect();
         assert_eq!(ArmAddr::from_args(&v, REAL_ARM).unwrap().motion, "127.0.0.1:17757");
         assert_eq!(ArmAddr::from_args(&v[..1], REAL_ARM).unwrap(), a);
         assert!(ArmAddr::new("127.0.0.1").is_err());

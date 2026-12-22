@@ -394,6 +394,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **호환 변경:** embeddings are PE-Core (1024-d) instead of SigLIP2 (768-d); stored memories need a rebuild.
 
 ### Removed
+- The old real-arm pick: `pam-arm pick-real`, `pick-check` and `locate`, the `relook` execution mode of `plan` (`--exec`; the answer's `exec` is now `position_mm` and `camera_bias_mm`) and the motion port's `stream` request. `pam-arm move` replaced them; `movebench` now moves objects with it.
 - The optional link to the original RTAB-Map C++ program (`rtabmap` feature); the Rust SLAM in `slam/` is unchanged.
 - The `MEMMAP_PARTS`, `MEMMAP_PTS_LOG` and `MEMMAP_CKPT_EVERY` debug switches of `ondevice`.
 - Three stale programs of the `ondevice` crate: `bench` (it called the former `memmap`), `objcmp` and `rgbd2tum`.

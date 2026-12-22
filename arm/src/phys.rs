@@ -796,7 +796,6 @@ pub struct Frame {
 }
 
 /// 다시 보기 머묾(명령 수): "open"(준비 자세에서 벌린 뒤) · "look"(내리기 선의 다시 보기 자리) · "grasp"(집는 높이) 끝에서 팔이 이만큼 그대로 선다.
-/// 실물 pick-real 은 이 머묾에서 흐름을 끊고 손목 사진을 찍는다(물리도 같은 자리에서 같은 시간 선다)
 pub const RELOOK_HOLD: usize = CMD_HZ / 2;
 
 /// 50 Hz 명령 흐름: 물리 실행과 실물 서보가 똑같이 받는 위치 목표. q[0] = 경유점 0(시작 자세), 그 뒤 명령마다 하나(1/CMD_HZ 초).
@@ -1084,23 +1083,6 @@ impl<'m> PhysScene<'m> {
         self.grip_held = Some(self.arm()[5]);
     }
 
-    /// 집는 물체 번호 i 의 지금 자리(세계 m)
-    pub fn obj_pos(&self, i: usize) -> V3 {
-        self.pose(i).0
-    }
-
-    /// 물체 i 가 자리 잡은 뒤 옮겨 간 거리(m)
-    pub fn obj_moved(&self, i: usize) -> f64 {
-        self.moved(i)
-    }
-
-    /// 물체 i 의 지금 z 축 돌림(rad, 자리 잡은 자세 기준 세계 z 둘레)
-    pub fn obj_yaw(&self, i: usize) -> f64 {
-        let r = self.pose(i).1;
-        let r0 = self.rest[i].1;
-        r[1][0].atan2(r[0][0]) - r0[1][0].atan2(r0[0][0])
-    }
-
     /// 훑기: 팔 목표를 장면 사이 0.1 s 씩 옮기며 장마다 물체 변환. 끝까지 아무것도 안 움직였으면 None. from: 지금 팔 목표(new 의 q0)
     pub fn sweep(&mut self, from: &[f64; 6], path: &[[f64; 6]]) -> Option<Vec<Vec<Option<[f64; 12]>>>> {
         let mut out = vec![];
@@ -1200,7 +1182,7 @@ impl<'m> PhysScene<'m> {
         let w0 = self.warnings;
         let mut knocked = false;
         let mut stopped = None;
-        // 닫아 쥔 순간의 집게 틱. 실물 pick-real 처럼 빈손 닫힘 + 문턱(kin::grip_holds) 안이면 빈손으로 보고 거기서 멈춘다(실물은 다시 벌린다)
+        // 닫아 쥔 순간의 집게 틱. 빈손 닫힘 + 문턱(kin::grip_holds) 안이면 빈손으로 보고 거기서 멈춘다(실물은 다시 벌린다)
         let mut closed_tick = None;
         let mut closed_empty = false;
         // 닫기 전 구간(그 뒤는 물체가 집게와 함께 움직인다)
@@ -1244,7 +1226,7 @@ impl<'m> PhysScene<'m> {
         self.w.forward();
         let (pads, on_desk) = self.grip_state(target);
         let lift = self.pose(target).0[2] - z0;
-        // 쥠 = 두 패드가 물체에 닿고 물체가 책상에서 떨어졌고, 집게가 빈손 닫힘보다 벌어져 멈춤(실물 pick-real 이 든 뒤 보는 것과 같은 판정)
+        // 쥠 = 두 패드가 물체에 닿고 물체가 책상에서 떨어졌고, 집게가 빈손 닫힘보다 벌어져 멈춤(실물에서 든 뒤 보는 것과 같은 판정)
         let held = pads[0] && pads[1] && !on_desk && kin::grip_holds(self.arm()[5]);
         let lifted = lift >= LIFT_OK;
         let t_main = self.w.time() - t0;
@@ -1358,7 +1340,6 @@ pub fn batch(m: &Model, q0: &[f64; 6], cands: &[Vec<(&str, [f64; 6])>], target: 
 /// 세로축 ±5°(가로 주축 PCA) · 질량 0.5–2 배(이름 낱말 밀도) · 마찰 0.6–1.2 배 · 집게 힘 0.7–1 배 ·
 /// 서보 kp · 정지 마찰 ±20 %(관절마다 실측 맞춤의 흩어짐) · 관절 영점 ±0.5°(보정 뒤 책상 높이 MAE 0.99 mm · 턱–카메라 잔차 1–3.4 mm:
 /// 관절마다 ±0.5° 면 20 cm 뻗음에서 턱이 3 mm 안, ±1° 면 8 mm 까지 옮겨 잰 잔차보다 크다).
-/// 물체 자리 오차는 실행 방식(Exec)이 정한다
 pub const ROBUST_N: usize = 32;
 const YAW_ERR_DEG: f64 = 5.0;
 const MASS_RANGE: (f64, f64) = (0.5, 2.0);
@@ -1367,45 +1348,14 @@ const GRIP_FORCE_RANGE: (f64, f64) = (0.7, 1.0);
 const SERVO_ERR: f64 = 0.2;
 const JOINT_OFF_DEG: f64 = 0.5;
 
-/// 계획을 실물에서 어떻게 실행하나: 닫을 때 턱과 물체 사이에 남는 자리 오차가 다르다
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Exec {
-    /// 계획 명령 그대로(pam-arm drive 의 run): 기억 · 카메라로 잰 자리 오차(카메라–턱 정합 잔차 1–3.4 mm + 닫힘 밀림) ±5 mm,
-    /// 카메라 편향 ±3 mm(받침에서 물체 쪽, z_eff 2.4 mm), 관절 영점 어긋남이 턱을 옮긴 만큼도 그대로 남는다
-    OpenLoop,
-    /// pick-real: 내려가는 길의 다시 보기 자리(look)와 집는 높이에서 손목 사진으로 물체를 다시 재어 턱 기준으로 고친 뒤 닫는다. 관절 영점이
-    /// 턱을 옮긴 만큼은 함께 고쳐지고(물체가 턱을 따라 놓인 것과 같다) 다시 잰 잔차 ±2.5 mm 만 남는다(`pam-arm pick-check` 의 95 % 안;
-    /// 손으로 이끈 실물 성공 두 번은 5 mm 를 노려 고정 턱이 테두리에서 3–5 mm)
-    Relook,
-}
-
-impl Exec {
-    /// (자리 오차 ±m, 카메라 편향 ±m, 관절 영점이 옮긴 턱을 물체가 따르나)
-    pub const fn residual(self) -> (f64, f64, bool) {
-        match self {
-            Exec::OpenLoop => (0.005, 0.003, false),
-            Exec::Relook => (0.0025, 0.0, true),
-        }
-    }
-    pub fn name(self) -> &'static str {
-        match self {
-            Exec::OpenLoop => "open_loop",
-            Exec::Relook => "relook",
-        }
-    }
-    pub fn parse(s: &str) -> Option<Exec> {
-        match s {
-            "open_loop" | "open-loop" => Some(Exec::OpenLoop),
-            "relook" => Some(Exec::Relook),
-            _ => None,
-        }
-    }
-}
+/// 닫을 때 턱과 물체 사이에 남는 자리 오차(±m): 기억 · 카메라로 잰 자리 오차(카메라–턱 정합 잔차 1–3.4 mm + 닫힘 밀림)
+pub const POS_ERR: f64 = 0.005;
+/// 카메라 편향(±m, 받침에서 물체 쪽, z_eff 2.4 mm)
+pub const CAM_BIAS: f64 = 0.003;
 
 /// 섭동 세계 n 개(언제나 같은 값): 차원마다 n 칸으로 나눠 칸마다 하나씩(라틴 하이퍼큐브), 고정 씨앗.
-/// bearing = 받침에서 물체 쪽 방위(rad): 카메라 편향은 이 방향으로. 자리 오차 · 편향 범위는 exec 의 것
-pub fn perturbations(n: usize, bearing: f64, exec: Exec) -> Vec<Perturb> {
-    let (pos_err, cam_bias, _) = exec.residual();
+/// bearing = 받침에서 물체 쪽 방위(rad): 카메라 편향은 이 방향으로
+pub fn perturbations(n: usize, bearing: f64) -> Vec<Perturb> {
     // splitmix64
     let mut st: u64 = 0x5eed_0f_a11_c0de;
     let mut next = || {
@@ -1432,9 +1382,9 @@ pub fn perturbations(n: usize, bearing: f64, exec: Exec) -> Vec<Perturb> {
     let (bs, bc) = bearing.sin_cos();
     u.iter()
         .map(|x| {
-            let bias = sym(x[3], cam_bias);
+            let bias = sym(x[3], CAM_BIAS);
             Perturb {
-                dxy: [sym(x[0], pos_err) + bias * bc, sym(x[1], pos_err) + bias * bs],
+                dxy: [sym(x[0], POS_ERR) + bias * bc, sym(x[1], POS_ERR) + bias * bs],
                 yaw: sym(x[2], YAW_ERR_DEG.to_radians()),
                 // 질량은 배율이 대칭이도록 로그 고르게
                 mass: (MASS_RANGE.0.ln() + x[4] * (MASS_RANGE.1 / MASS_RANGE.0).ln()).exp(),
@@ -1469,20 +1419,19 @@ const APPROACH_BACK: f64 = 0.05;
 /// 섭동 세계는 내리기 바로 앞 open 에서 시작한다([`approach_tail`]): 들어오기 자리의 명령에 팔을 두고 그 세계의 서보(관절 영점 · kp · 정지 마찰)로
 /// 1 s 자리 잡은 뒤 open 으로 들어가 같은 명령 흐름을 따른다. 섭동은 내리기 · 닫기 · 들기 · 흔들기에서 판정을 가르고, 시작 → 준비 자세
 /// 이동은 기본 세계가 본다.
-/// place(후보 번호, 섭동) = 그 세계에서 집는 물체를 옮겨 놓을 (x · y m, 세로축 rad).
 /// 모든 세계를 통과한 후보가 나오면 멈춘다: 뒤 후보는 통과율이 더 높을 수 없다.
 /// 결과: 후보마다 세계 순서대로 판정(돌리지 않은 후보는 비었다; 그릴 장 · 명령 궤적은 비움)
-pub fn robust(m: &Model, cands: &[Vec<(&str, [f64; 6])>], target: usize, set: &[Perturb], place: &(dyn Fn(usize, &Perturb) -> ([f64; 2], f64) + Sync)) -> Result<Vec<Vec<Run>>, String> {
+pub fn robust(m: &Model, cands: &[Vec<(&str, [f64; 6])>], target: usize, set: &[Perturb]) -> Result<Vec<Vec<Run>>, String> {
     let models: Vec<Model> = set.iter().map(|p| m.perturbed(target, p)).collect::<Result<_, String>>()?;
     let mut out: Vec<Vec<Run>> = vec![];
-    for (k, c) in cands.iter().enumerate() {
+    for c in cands {
         let path = approach_tail(c);
         let start = path[0].1;
         let runs: Vec<Run> = models
             .par_iter()
             .zip(set)
             .map(|(pm, p)| {
-                let (d, yaw) = place(k, p);
+                let (d, yaw) = (p.dxy, p.yaw);
                 PhysScene::placed(pm, &start, Some((target, d, yaw))).map(|mut s| Run { frames: vec![], traj: Default::default(), ..s.execute(&path, target, 0) })
             })
             .collect::<Result<_, String>>()?;
@@ -1525,13 +1474,12 @@ mod tests {
 
     #[test]
     fn perturbations_fixed_and_in_range() {
-        let a = perturbations(ROBUST_N, 0.3, Exec::OpenLoop);
-        let b = perturbations(ROBUST_N, 0.3, Exec::OpenLoop);
+        let a = perturbations(ROBUST_N, 0.3);
+        let b = perturbations(ROBUST_N, 0.3);
         assert_eq!(a.len(), ROBUST_N);
         // 언제나 같은 세계
         assert!(a.iter().zip(&b).all(|(x, y)| x.dxy == y.dxy && x.mass == y.mass && x.joint_off == y.joint_off));
-        let (pos_err, cam_bias, _) = Exec::OpenLoop.residual();
-        let lim = pos_err + cam_bias + 1e-12;
+        let lim = POS_ERR + CAM_BIAS + 1e-12;
         for p in &a {
             assert!(p.dxy.iter().all(|d| d.abs() <= lim) && p.yaw.abs() <= YAW_ERR_DEG.to_radians());
             assert!(p.mass >= MASS_RANGE.0 && p.mass <= MASS_RANGE.1 && p.friction >= FRICTION_RANGE.0 && p.friction <= FRICTION_RANGE.1);
@@ -1539,10 +1487,6 @@ mod tests {
             assert!(p.kp.iter().chain(&p.frictionloss).all(|k| (k - 1.0).abs() <= SERVO_ERR));
             assert!(p.joint_off.iter().all(|o| o.abs() <= JOINT_OFF_DEG.to_radians()));
         }
-        // 다시 재어 닫는 실행은 자리 오차가 다시 잰 잔차(±2.5 mm)뿐이고 나머지 값은 같다
-        let r = perturbations(ROBUST_N, 0.3, Exec::Relook);
-        assert!(r.iter().all(|p| p.dxy.iter().all(|d| d.abs() <= Exec::Relook.residual().0 + 1e-12)));
-        assert!(r.iter().zip(&a).all(|(x, y)| x.mass == y.mass && x.joint_off == y.joint_off && x.yaw == y.yaw));
         // 라틴 하이퍼큐브: 집게 힘 범위를 ROBUST_N 칸으로 나누면 칸마다 하나
         let mut cell: Vec<usize> = a.iter().map(|p| ((p.grip_force - GRIP_FORCE_RANGE.0) / (GRIP_FORCE_RANGE.1 - GRIP_FORCE_RANGE.0) * ROBUST_N as f64) as usize).collect();
         cell.sort_unstable();

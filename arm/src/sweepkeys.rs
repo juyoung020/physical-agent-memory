@@ -2,9 +2,9 @@
 //!
 //! 변화 감지 벤치(docs/dynamic_bench.md)는 같은 길을 두 바퀴 돈다: 이 요청을 바퀴마다 그대로 보낸다.
 //! 길 = 시뮬 훑기와 같은 계획기(`around::safe_path`: 쉬는 자세에서 떠나 팔 · 받침 · 책상 충돌을 피함)로
-//! 책상 격자 점을 높이 0.28–0.44 m 에서 내려다보는 자세를 잇고, 같은 길을 거꾸로 되짚어 쉬는 자세(real::REST)로 돌아온다.
+//! 책상 격자 점을 높이 0.28–0.44 m 에서 내려다보는 자세를 잇고, 같은 길을 거꾸로 되짚어 쉬는 자세(source::REST)로 돌아온다.
 //! 장 사이 시간은 시뮬 훑기의 0.1 s × slow(기본 3: 관절 최대 약 15°/s).
-use crate::{around, real, sim};
+use crate::{around, sim, source};
 use kin::Robot;
 use std::path::Path;
 
@@ -32,7 +32,7 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<String, String> {
         None => sim::empty_scene(),
     };
     // 길은 실물 쉬는 자세(틱 REST 를 이 보정으로 푼 관절각)에서 떠난다
-    scene.q0 = real::model_q(&robot, &real::REST);
+    scene.q0 = source::model_q(&robot, &source::REST);
     let path = plan(&robot, &scene);
     if path.is_empty() {
         return Err("훑기 길을 못 풀었다(보기 자세 없음)".into());
@@ -58,10 +58,10 @@ fn keys_json(robot: &Robot, path: &[[f64; 6]], slow: f64) -> String {
     let mut keys: Vec<(f64, [f64; 6])> = vec![];
     let mut t = EDGE_S;
     for q in path.iter().chain(path.iter().rev().skip(1)) {
-        keys.push((t, real::ticks(robot, q)));
+        keys.push((t, source::ticks(robot, q)));
         t += DT * slow;
     }
-    keys.push((t - DT * slow + EDGE_S, real::REST));
+    keys.push((t - DT * slow + EDGE_S, source::REST));
     let ks: Vec<serde_json::Value> = keys.iter().map(|(t, k)| serde_json::json!([(t * 1000.0).round() / 1000.0, k])).collect();
     eprintln!("훑기 keys: {} 개 · {:.0} 초 (한 바퀴 = 갔다 오기)", keys.len(), t + EDGE_S);
     serde_json::json!({"keys": ks, "torque_off_end": true}).to_string()
@@ -75,16 +75,16 @@ mod tests {
     fn sweep_keys_start_and_end_at_rest() {
         let robot = kin::load(&kin::robot_xml()).unwrap();
         let mut sc = sim::empty_scene();
-        sc.q0 = real::model_q(&robot, &real::REST);
+        sc.q0 = source::model_q(&robot, &source::REST);
         let path = plan(&robot, &sc);
         assert!(path.len() > 20, "길 {}", path.len());
         let j: serde_json::Value = serde_json::from_str(&keys_json(&robot, &path, 3.0)).unwrap();
         let ks = j["keys"].as_array().unwrap();
         // 첫 key 는 쉬는 자세 바로 옆(한 장 움직임)
         let first: Vec<f64> = ks[0][1].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
-        assert!(first.iter().zip(real::REST).take(5).all(|(a, b)| (a - b).abs() < 80.0), "{first:?}");
+        assert!(first.iter().zip(source::REST).take(5).all(|(a, b)| (a - b).abs() < 80.0), "{first:?}");
         let last: Vec<f64> = ks.last().unwrap()[1].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
-        assert_eq!(last, real::REST.to_vec());
+        assert_eq!(last, source::REST.to_vec());
         // 시각은 늘고, 이웃 keys 사이 관절 틱 차는 작다(쉬는 자세로 가는 끝 key 빼고)
         let ts: Vec<f64> = ks.iter().map(|k| k[0].as_f64().unwrap()).collect();
         assert!(ts.windows(2).all(|w| w[1] > w[0]));

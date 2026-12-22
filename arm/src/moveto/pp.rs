@@ -230,8 +230,8 @@ mod tests {
         let Some(mut p) = planner() else { return };
         let robot = kin::load(&kin::robot_xml()).unwrap();
         // 집게 끝이 앞으로 내려가는 길: 그 끝자리에 상자
-        let a = crate::real::model_q(&robot, &[2048.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0]);
-        let b = crate::real::model_q(&robot, &[2048.0, 2000.0, 2100.0, 2810.0, 2072.0, 1503.0]);
+        let a = crate::source::model_q(&robot, &[2048.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0]);
+        let b = crate::source::model_q(&robot, &[2048.0, 2000.0, 2100.0, 2810.0, 2072.0, 1503.0]);
         let tip = robot.tcp(&b).p;
         p.add_box("block", [0.02, 0.02, 0.02], tip, 0.0).unwrap();
         let path = Path6 { q: vec![a, b], ..Default::default() };
@@ -250,7 +250,7 @@ mod tests {
     fn a_carried_box_hits_what_it_passes() {
         let Some(mut p) = planner() else { return };
         let robot = kin::load(&kin::robot_xml()).unwrap();
-        let a = crate::real::model_q(&robot, &[2048.0, 1700.0, 2300.0, 2810.0, 2072.0, 1503.0]);
+        let a = crate::source::model_q(&robot, &[2048.0, 1700.0, 2300.0, 2810.0, 2072.0, 1503.0]);
         let mut b = a;
         b[0] += 0.6;
         let ta = robot.tcp(&a).p;
