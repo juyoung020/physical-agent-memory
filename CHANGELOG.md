@@ -369,7 +369,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
-- The rate in the viewer header is true: it counted every camera frame handed to segmentation, also the ones dropped, and called it NPU on every machine ("NPU seg 14.9/s" on a PC that segments 0.5 frames a second). It now shows the camera frame rate and the segmentations finished per second over the last 10 s.
+- The rate in the viewer header is true: it counted every camera frame handed to segmentation, also the ones dropped, and called it NPU on every machine ("NPU seg 14.9/s" on a PC that segments 0.5 frames a second). It now shows the camera frame rate and the segmentations finished per second over the last 10 s, and the end-of-stream log line and `seg_runs` in the run summary count finished segmentations too.
 - A `held` event and the `from` of the move after it give the place where the object lay, not where the gripper had already lifted it.
 - Objects nobody touched are no longer taken as carried away after the robot's own gripper passed in front of them.
 - The live map keeps a soft object in the gripper while it is squeezed flatter (a tube, 1383 → 1350 ticks): it was taken for dropped, and the moved tube stayed on the map at its old place as well. Dropped now means the jaws closed to the measured empty stop. A gripper that then closes much further (more than 98 ticks) is a new grasp, and half-closing it in the air is no grasp at all: with the servo load known, only a load of 150 or more counts (empty closes read 56–80, real grasps 184–408).
