@@ -362,34 +362,33 @@ fn drop_spill(p: &mut Vec<(V3, [u8; 3])>, mem: &maps::Memory) {
         return;
     }
     let key = |q: &V3| [0, 1, 2].map(|k| (q[k] / BLOB_CELL).floor() as i32);
-    let mut cells: HashMap<[i32; 3], u32> = HashMap::new();
-    for q in p.iter() {
-        *cells.entry(key(&q.0)).or_default() += 1;
+    let mut cells: FastMap<[i32; 3], (u32, u32)> = FastMap::default(); // 칸 → (점 수, 덩어리 번호)
+    let at: Vec<[i32; 3]> = p.iter().map(|q| key(&q.0)).collect();
+    const NEW: u32 = u32::MAX;
+    for c in &at {
+        cells.entry(*c).or_insert((0, NEW)).0 += 1;
     }
     // 칸 단위 BFS: 칸마다 덩어리 번호
-    let mut comp: HashMap<[i32; 3], u32> = HashMap::with_capacity(cells.len());
     let mut sizes: Vec<usize> = vec![];
     let mut stack = vec![];
     // 점 차례로 시작(칸 표의 차례는 실행마다 달라, 크기가 같은 덩어리 가운데 무엇을 가장 큰 것으로 고를지 바뀜)
-    for c in p.iter().map(|q| key(&q.0)) {
-        if comp.contains_key(&c) {
+    for c in &at {
+        let e = cells.get_mut(c).unwrap();
+        if e.1 != NEW {
             continue;
         }
         let id = sizes.len() as u32;
-        let mut size = 0;
-        comp.insert(c, id);
-        stack.push(c);
+        e.1 = id;
+        let mut size = e.0 as usize;
+        stack.push(*c);
         while let Some(c) = stack.pop() {
-            size += cells[&c] as usize;
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    for dz in -1..=1 {
-                        let d = [c[0] + dx, c[1] + dy, c[2] + dz];
-                        if cells.contains_key(&d) && !comp.contains_key(&d) {
-                            comp.insert(d, id);
-                            stack.push(d);
-                        }
-                    }
+            for i in 0..27 {
+                if let Some(e) = cells.get_mut(&[c[0] + i % 3 - 1, c[1] + i / 3 % 3 - 1, c[2] + i / 9 - 1])
+                    && e.1 == NEW
+                {
+                    e.1 = id;
+                    size += e.0 as usize;
+                    stack.push([c[0] + i % 3 - 1, c[1] + i / 3 % 3 - 1, c[2] + i / 9 - 1]);
                 }
             }
         }
@@ -398,21 +397,27 @@ fn drop_spill(p: &mut Vec<(V3, [u8; 3])>, mem: &maps::Memory) {
     if sizes.len() < 2 {
         return;
     }
-    let best = (0..sizes.len()).max_by_key(|&i| sizes[i]).unwrap() as u32;
-    let part = |id: u32| -> Vec<(V3, [u8; 3])> { p.iter().filter(|q| comp[&key(&q.0)] == id).cloned().collect() };
-    let (own_big, n_big) = mem.owners(&part(best));
-    let mut drop = vec![false; sizes.len()];
-    for id in 0..sizes.len() as u32 {
-        if id == best {
-            continue;
-        }
-        let (own, n) = mem.owners(&part(id));
-        drop[id as usize] = own.iter().any(|(oid, &c)| {
-            c as f64 >= SPILL_OWN * n.max(1) as f64 && (own_big.get(oid).copied().unwrap_or(0) as f64) < SPILL_BIG * n_big.max(1) as f64
-        });
+    let best = (0..sizes.len()).max_by_key(|&i| sizes[i]).unwrap();
+    // 점을 덩어리마다 한 번에 나눠 둠(덩어리마다 모든 점을 다시 훑으면 덩어리 수 × 점 수: 방 크기 장면에서 물체 단계의 96 %)
+    let comp: Vec<usize> = at.iter().map(|c| cells[c].1 as usize).collect();
+    let mut parts: Vec<Vec<(V3, [u8; 3])>> = sizes.iter().map(|&n| Vec::with_capacity(n)).collect();
+    for (q, &c) in p.iter().zip(&comp) {
+        parts[c].push(*q);
     }
-    if drop.iter().any(|&d| d) {
-        p.retain(|q| !drop[comp[&key(&q.0)] as usize]);
+    let (own_big, n_big) = mem.owners(&parts[best]);
+    let drop: Vec<bool> = (0..sizes.len())
+        .map(|id| {
+            id != best && {
+                let (own, n) = mem.owners(&parts[id]);
+                own.iter().any(|(oid, &c)| {
+                    c as f64 >= SPILL_OWN * n.max(1) as f64 && (own_big.get(oid).copied().unwrap_or(0) as f64) < SPILL_BIG * n_big.max(1) as f64
+                })
+            }
+        })
+        .collect();
+    if drop.contains(&true) {
+        let mut it = comp.iter();
+        p.retain(|_| !drop[*it.next().unwrap()]);
     }
 }
 
@@ -4858,6 +4863,80 @@ mod seg_frame_tests {
         assert_eq!(dets.len(), 1);
         assert!(look.is_some());
         assert!(s.0.1.look.is_none(), "다시 쓰는 버퍼에 특징을 남기지 않음");
+    }
+}
+
+#[cfg(test)]
+mod spill_tests {
+    use super::*;
+
+    /// 덩어리마다 모든 점을 훑는 느린 셈: drop_spill 이 같은 점을 남기는지 견주는 기준
+    fn slow(p: &mut Vec<(V3, [u8; 3])>, mem: &Memory) {
+        let key = |q: &V3| [0, 1, 2].map(|k| (q[k] / 0.01).floor() as i32);
+        let n = p.len();
+        let mut comp: Vec<usize> = (0..n).collect();
+        loop {
+            let mut changed = false;
+            for i in 0..n {
+                for j in 0..n {
+                    let (a, b) = (key(&p[i].0), key(&p[j].0));
+                    if comp[j] < comp[i] && (0..3).all(|k| (a[k] - b[k]).abs() <= 1) {
+                        comp[i] = comp[j];
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let size = |c: usize| comp.iter().filter(|&&x| x == c).count();
+        let best = (0..n).filter(|&i| comp[i] == i).max_by_key(|&c| size(c)).unwrap();
+        let part = |c: usize| -> Vec<(V3, [u8; 3])> { (0..n).filter(|&i| comp[i] == c).map(|i| p[i]).collect() };
+        let (big, nb) = mem.owners(&part(best));
+        let drop: Vec<bool> = (0..n)
+            .map(|c| {
+                comp[c] == c && c != best && {
+                    let (own, k) = mem.owners(&part(c));
+                    own.iter().any(|(o, &x)| x as f64 >= 0.5 * k as f64 && (big.get(o).copied().unwrap_or(0) as f64) < 0.2 * nb as f64)
+                }
+            })
+            .collect();
+        let mut i = 0;
+        p.retain(|_| {
+            i += 1;
+            !drop[comp[i - 1]]
+        });
+    }
+
+    #[test]
+    fn spilled_blobs_are_dropped_like_the_plain_way() {
+        let mut seed = 7u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let (mut cut, mut kept) = (0, 0);
+        for round in 0..30 {
+            // 기억한 물체 넷, 그 둘레에 흩어진 덩어리 여럿을 한 마스크로
+            let mut m = Memory::new(OBJ_VOX, OBJ_SUP);
+            for o in 0..4 {
+                m.n_seg += 1;
+                let pts: Vec<_> = (0..300).map(|_| ([o as f64 * 0.12 + rnd() * 0.06, rnd() * 0.06, rnd() * 0.06], [9u8; 3])).collect();
+                m.update("object", 0.9, &pts, 0.3, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            }
+            let mut p = vec![];
+            for _ in 0..3 + round % 5 {
+                let (c, n) = ([rnd() * 0.45, rnd() * 0.08, rnd() * 0.06], 5 + (rnd() * 60.0) as usize);
+                p.extend((0..n).map(|_| (c.map(|x| x + rnd() * 0.03), [1u8; 3])));
+            }
+            let (mut a, mut b) = (p.clone(), p.clone());
+            drop_spill(&mut a, &m);
+            slow(&mut b, &m);
+            assert!(a == b, "{round}: {} 대 {}", a.len(), b.len());
+            if a.len() < p.len() { cut += 1 } else { kept += 1 }
+        }
+        assert!(cut > 3 && kept > 3, "{cut} · {kept}");
     }
 }
 
