@@ -375,12 +375,12 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- The viewer moves a gripped object with the gripper from the moment the jaws close: it waited for the map to process a frame (about 2 s), and a quick carry was over by then, so the object jumped after it had been set down. The object the arm names (`GRASP_MEM_ID`) is now drawn in the jaws at once, its points at the old place are hidden, and after the release it stays where it was let go until the map has it there.
 - Frames taken while the arm moves are placed where they were taken: the camera server uses the driver's capture time instead of a constant delay measured on another PC, which was 50 ms off on Linux (a still object seen from the moving arm spread 5.8 mm, now 1.3 mm).
 - Two equally large parts of one mask are told apart the same way in every run (the pick followed a random table order).
 - `pam-arm rest --help` and `grip-cal --help` print the help instead of moving the arm; `move`, `rest` and `grip-cal` refuse options they do not know. `pam-arm --help` and docs/agent-cli.md now describe the three.
 - After a failure with the arm in motion, `pam-arm move` gives the elapsed time as `total_s`, no longer as `plan_ms`.
 - A set-down tube or tape roll in full view is fitted to what the camera sees even when its remembered shape has a blurred edge or the depth camera misses parts of it.
-- The rate in the viewer header is true: it counted every camera frame handed to segmentation, also the ones dropped, and called it NPU on every machine ("NPU seg 14.9/s" on a PC that segments 0.5 frames a second). It now shows the camera frame rate and the segmentations finished per second over the last 10 s.
 - An object that turned or slid in the jaws no longer smears into two layers after it is set down: its cells, mesh and map points are fitted to the first good view.
 - The rate in the viewer header is true: it counted every camera frame handed to segmentation, also the ones dropped, and called it NPU on every machine ("NPU seg 14.9/s" on a PC that segments 0.5 frames a second). It now shows the camera frame rate and the segmentations finished per second over the last 10 s, and the end-of-stream log line and `seg_runs` in the run summary count finished segmentations too.
 - A `held` event and the `from` of the move after it give the place where the object lay, not where the gripper had already lifted it.
