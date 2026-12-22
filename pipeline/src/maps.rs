@@ -3567,6 +3567,63 @@ mod tests {
         assert!(!m.settling());
     }
 
+    /// 집게가 놓은 튜브를(놓은 자리에 맞춘 뒤 · 맞추기를 기다리는 중) 사람이 들고 가 집게 뒤로 조각만 보이는 곳에 놓음: 제 id 로 이어지고, 옛 자리에
+    /// 맞추기는 끝나며, 놓은 자리에서 맞춘 온 크기 · 처음 본 때 · 쥔 차례를 이어 받는다
+    #[test]
+    fn released_object_taken_by_a_person_links_and_drops_the_old_fit() {
+        let turn = |d: f64| {
+            let (s, k) = d.to_radians().sin_cos();
+            [[k, -s, 0.0], [s, k, 0.0], [0.0, 0.0, 1.0]]
+        };
+        let at = |yaw: f64, c: V3, len: f64| -> Vec<(V3, [u8; 3])> {
+            let (nx, ny) = ((len / 0.003) as i32, (0.035 / 0.003) as i32);
+            (0..=nx).flat_map(|i| (0..=ny).map(move |j| [-0.5 * len + i as f64 * 0.003, -0.0175 + j as f64 * 0.003, 0.0])).map(|p| (crate::geom::add(&crate::geom::mv(&turn(yaw), &p), &c), [200; 3])).collect()
+        };
+        let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
+        let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.95).into()), jaw: 0.0, px: 4000, sig: None };
+        let (c0, truth, new) = ([0.226, 0.0645, 0.012], [0.269, 0.066, 0.015], [0.1, -0.35, 0.015]);
+        for fitted in [true, false] {
+            let mut m = Memory::new(0.006, 0.02);
+            for i in 0..6 {
+                m.n_seg += 1;
+                m.update("tube", 0.9, &at(2.5, c0, 0.158), 0.3, i as f64, 1, crop, None, None);
+            }
+            m.refresh(0);
+            let id = m.objs[0].id;
+            m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 }];
+            m.hold(id, (turn(0.0), c0));
+            m.carry_to(id, (turn(29.5), [0.281, 0.059, 0.012]));
+            m.release(id).unwrap();
+            if fitted {
+                m.settle(&at(50.0, truth, 0.158), None, 9.0, |_| true.into());
+                assert_eq!(m.settled.len(), 1);
+                m.settled.clear();
+            }
+            m.refresh(0);
+            assert!(m.settling());
+            let (full, seq) = (size_of(&m.objs[0]), m.objs[0].held_seq);
+            // 사람이 들고 감 → 새 자리에 3 cm 조각만 보임
+            (m.objs[0].state, m.objs[0].off_t, m.objs[0].cover_from) = ("carried", 12.0, 11.0);
+            for i in 0..5 {
+                m.n_seg += 1;
+                let (t, pts) = (13.0 + i as f64, at(0.0, new, 0.036));
+                m.settle(&pts, Some(&l), t, |_| true.into());
+                m.update("tube", 0.9, &pts, 0.3, t, 1, crop, None, Some(&l));
+            }
+            m.now = 18.0;
+            m.merge_pass();
+            assert_eq!(m.objs.len(), 1, "맞춤 {fitted}");
+            let o = &m.objs[0];
+            assert_eq!((o.id, o.state, o.moved_by), (id, "seen", "carried"));
+            assert!(!m.settling() && m.settled.is_empty(), "옛 자리에 맞추기는 끝남");
+            assert_eq!((size_of(o), o.first_t, o.held_seq), (full, 0.0, seq), "온 크기 · 처음 본 때 · 쥔 차례");
+            // 옛 자리에 놓인 다른 것을 봐도 새 자리에서 움직이지 않음
+            let pos = o.pos;
+            m.settle(&at(50.0, truth, 0.158), None, 19.0, |_| true.into());
+            assert!(m.settled.is_empty() && m.objs[0].pos == pos && (pos[1] - new[1]).abs() < 0.01);
+        }
+    }
+
     #[test]
     fn own_gripper_passing_over_is_not_a_hand() {
         // 손목 카메라의 집게가 물체 위를 지나간 뒤 깊이 모델이 물체를 책상 깊이로 메운 5 장:
