@@ -17,8 +17,9 @@ const REAL_HALF: V3 = [0.04, 0.04, 0.05];
 /// 실물 집게는 패드 테이프 때문에 빈손으로도 끝까지 닫히지 않고 kin::GRIP_EMPTY_TICK 에서 멈춘다: 그 틈을 쥠으로 보면
 /// 허공에서 닫을 때마다 쥠이 되어, 지도가 집게 둘레 기억 물체를 떼어 들고 간다
 const REAL_OVER_EMPTY: f64 = 0.0025;
-/// 얇은 것(테이프 테두리 · 종이)은 틈이 빈손과 1 mm 도 다르지 않다: 닫다가 멈춘 집게의 부하(0–1000)가 이만큼이면 물체를 누르는 것으로 본다.
-/// 실물(2026-12-22): 빈손 72, 쥠 184–500. 옮기는 동안에는 0 까지 떨어지므로 쥐는 순간에만 쓴다
+/// 부하를 알면 틈 대신 이것으로 쥠을 본다: 닫다가 멈춘 집게의 부하(0–1000)가 이만큼이면 물체를 누르는 것. 틈만 보면 허공에서 반쯤 오므린 것
+/// (위에서 출발할 때 2064 → 1861 틱, 부하 56)도 쥠이 되고, 얇은 것(테이프 테두리 · 종이)은 틈이 빈손과 1 mm 도 다르지 않다.
+/// 실물(2026-12-22, 닫기 24 번): 빈손 56–80, 쥠 184–408. 옮기는 동안에는 0 까지 떨어지므로 쥐는 순간에만 쓴다
 const REAL_HOLD_LOAD: f64 = 150.0;
 /// 쥐기 전 닫는 움직임: 최근 REAL_WINDOW_S 초 안에 이만큼 넘게 닫혔어야 함
 const REAL_CLOSING: f64 = 0.2;
@@ -187,7 +188,7 @@ impl RealTracker {
                 let still = prev.is_some_and(|p| (g - p).abs() < REAL_STILL);
                 let arm_still = self.hist.iter().all(|x| (0..5).all(|k| (x.2[k] - arm[k]).abs() < REAL_ARM_STILL));
                 let empty = self.gap(kin::GRIP_RAD0 + (self.empty_tick - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0);
-                if still && arm_still && top - g > REAL_CLOSING && (gap > empty + REAL_OVER_EMPTY || load.is_some_and(|l| l >= REAL_HOLD_LOAD)) {
+                if still && arm_still && top - g > REAL_CLOSING && load.map_or(gap > empty + REAL_OVER_EMPTY, |l| l >= REAL_HOLD_LOAD) {
                     // 물체 틀: 원점 = 지금 집게 끝, 축 = 세계 축
                     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
                     let mut gr = in_camera(cam, &i3, tcp.p);
@@ -291,8 +292,8 @@ mod tests {
             t += 0.1;
             tr.update(t, &[0.0, 0.0, 0.0, 0.0, 0.0, rad(tick)], Some(load), &c, &tcp).map(|h| h.grasp.id)
         };
-        for k in [2064.0, 1950.0, 1849.0, 1849.0, 1849.0] {
-            feed(&mut tr, k, 56.0);
+        for k in [2064.0, 1950.0, 1861.0, 1861.0, 1861.0] {
+            assert_eq!(feed(&mut tr, k, 56.0), None, "허공에서 오므린 것은 쥠이 아님");
         }
         tr.hold_id = Some(19);
         let mut last = None;
