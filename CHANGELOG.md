@@ -365,6 +365,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- Holding an object lifts only that object's points from the point map; the neighbours and desk around it no longer vanish into a hole.
 - The live map holds the object `pam-arm move` was told to move (frame flag `GRASP_MEM_ID` with its memory id) instead of the object nearest the gripper tip: moving a tube was recorded as moving the tape roll beside it.
 - One observation no longer moves a map object sideways by more than half its size: a toothpaste tube's object was pushed 59 mm into the gap beside it, the tube came back as a second object and the gripper closed on nothing.
 - An object relinked to its new place is no longer forgotten as a ghost because its old place was seen empty (a tape put back by hand after the arm stopped mid-lift).
