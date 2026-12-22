@@ -16,11 +16,20 @@ use std::path::Path;
 pub const CHUNK_M: f64 = 0.6;
 pub const CHUNK_DEG: f64 = 25.0;
 pub const CHUNK_KF: u32 = 30;
-/// 이미 점이 있는지 보는 세계 칸 = 점 칸 × DUP_RATIO(기본 3 cm). 그 칸에 앞 청크 표면 점이 DUP_MIN 개 이상이면 겹침:
+/// 이미 점이 있는지 보는 세계 칸(m) = 점 칸 × DUP_RATIO, 적어도 DUP_M. 그 칸에 앞 청크 표면 점이 [`dup_min`] 개 이상이면 겹침:
 /// 표면 점은 청크마다 칸에 2 개쯤이라 같은 곳을 세 겹쯤 본 뒤에야 막힌다. 더 세게 막으면(둘레 칸까지 · 한 겹) 루프 보정 전후로
-/// 조금 어긋난 뒤 청크의 면이 앞 청크 자리에 막혀, 뷰어에서 그 자리(뒤에 다시 본 벽 · 책상)가 비어 보였다
+/// 조금 어긋난 뒤 청크의 면이 앞 청크 자리에 막혀, 뷰어에서 그 자리(뒤에 다시 본 벽 · 책상)가 비어 보였다.
+/// DUP_M: 겹침은 자세 · 깊이가 몇 mm 어긋난 같은 면이라, 점 칸이 1 mm 로 고와져도 보는 거리는 그대로여야 두 겹이 남지 않는다
 pub const DUP_RATIO: f64 = 1.5;
-pub const DUP_MIN: u16 = 6;
+pub const DUP_M: f64 = 0.003;
+pub const DUP_MIN: f64 = 6.0;
+fn dup_cell(vox: f64) -> f64 {
+    (DUP_RATIO * vox).max(DUP_M)
+}
+/// 겹침으로 보는 점 수: DUP_RATIO 칸에 DUP_MIN 개인 면의 빽빽함을 [`dup_cell`] 칸 넓이로
+fn dup_min(vox: f64) -> u16 {
+    (DUP_MIN * (dup_cell(vox) / (DUP_RATIO * vox)).powi(2)).round() as u16
+}
 /// 조각 칸(mm): 청크 점을 이 크기 칸으로 나눠 조각마다 파일 하나(id = 청크 id × 256 + 조각 번호). 쌓는 청크는 장면마다
 /// 표면을 다시 뽑지만 바뀌는 곳은 카메라가 본 칸뿐이라, 바뀐 조각만 뷰어로 간다(통째로 보내면 지도 크기의 13 배를 보냈다)
 const PIECE_MM: i16 = 200;
@@ -369,7 +378,7 @@ impl ChunkMap {
     /// 지난 실행 기억의 청크 하나(기준 자세 r · p, 그 좌표의 점 mm · 색)를 닫은 청크로 들인다(재시작 뒤 지도 이어받기)
     pub fn restore(&mut self, id: u32, r: M3, p: V3, pts: Vec<[i16; 3]>, col: Vec<[u8; 3]>) {
         let c = Chunk { id, seq: None, own: false, rel: (I3, [0.0; 3]), r, p, nkf: 0, tsdf: None, miss: vec![0; pts.len()], ball: ball(&pts), all: pts.clone(), all_col: col.clone(), pts, col, ver: 1, written: 0, pose_ver: 0, pieces: vec![], piece_of: HashMap::new() };
-        occ_add(&mut self.occ, &c, DUP_RATIO * self.vox);
+        occ_add(&mut self.occ, &c, dup_cell(self.vox));
         self.chunks.push(c);
         self.next_id = self.next_id.max(id + 1);
     }
@@ -493,7 +502,7 @@ impl ChunkMap {
                 let del: HashSet<[i16; 3]> = c.all.iter().zip(&c.miss).filter(|(_, k)| **k >= CARVE_N).map(|(q, _)| *q).collect();
                 // 세계 칸 점 수에서 지운 점을 뺀다(지도 전체를 다시 세지 않음)
                 for q in c.pts.iter().filter(|q| del.contains(*q)) {
-                    if let Some(e) = self.occ.get_mut(&bkey(world_cell(c, q, DUP_RATIO * self.vox))) {
+                    if let Some(e) = self.occ.get_mut(&bkey(world_cell(c, q, dup_cell(self.vox)))) {
                         *e = e.saturating_sub(1);
                     }
                 }
@@ -536,7 +545,7 @@ impl ChunkMap {
         let (mut pts, mut col) = (Vec::new(), Vec::new());
         for (q, cc) in c.all.iter().zip(&c.all_col) {
             let wz = (0..3).map(|k| c.r[2][k] * q[k] as f64 * 1e-3).sum::<f64>() + c.p[2];
-            if wz >= below && occ.get(&bkey(world_cell(c, q, DUP_RATIO * vox))).is_none_or(|&n| n < DUP_MIN) {
+            if wz >= below && occ.get(&bkey(world_cell(c, q, dup_cell(vox)))).is_none_or(|&n| n < dup_min(vox)) {
                 pts.push(*q);
                 col.push(*cc);
             }
@@ -572,7 +581,7 @@ impl ChunkMap {
             let c = &mut self.chunks[n - 1];
             c.all.shrink_to_fit();
             c.all_col.shrink_to_fit();
-            occ_add(&mut self.occ, c, DUP_RATIO * vox);
+            occ_add(&mut self.occ, c, dup_cell(vox));
             return;
         };
         let c = self.chunks.pop().unwrap();
@@ -597,7 +606,7 @@ impl ChunkMap {
             t.ball = ball(&t.all);
             t.ver += 1;
             for q in &added {
-                let e = self.occ.entry(bkey(world_cell(t, q, DUP_RATIO * vox))).or_insert(0);
+                let e = self.occ.entry(bkey(world_cell(t, q, dup_cell(vox)))).or_insert(0);
                 *e = e.saturating_add(1);
             }
         }
@@ -633,6 +642,20 @@ impl ChunkMap {
         n
     }
 
+    /// 지도 전체를 x → r x + t 로
+    pub fn shift_all(&mut self, r: &M3, t: &V3) {
+        self.close_last();
+        let to = |p: &(M3, V3)| (mm(r, &p.0), add(&mv(r, &p.1), t));
+        for c in &mut self.chunks {
+            (c.r, c.p) = to(&(c.r, c.p));
+            c.pose_ver += 1;
+        }
+        if let Some((_, kr, kp)) = &mut self.last_kf {
+            (*kr, *kp) = to(&(*kr, *kp));
+        }
+        self.dedupe();
+    }
+
     /// 자세를 고친 뒤 세계 칸을 처음부터 다시 셈(청크 id 차례): 청크마다 표면 점 전부를 앞 청크들이 찬 곳에 대어 다시 거른다.
     /// 이어지기 전 새 지도(임시 위치)로 넣은 점이 이어진 뒤 옛 점과 겹치면 한 벌만 남고, 옛 자세로 막혔던 점은 막던 청크가 옮겨 가면 되살아남
     fn dedupe(&mut self) {
@@ -643,25 +666,23 @@ impl ChunkMap {
                 continue;
             }
             Self::filter(c, &occ, vox, below);
-            occ_add(&mut occ, c, DUP_RATIO * vox);
+            occ_add(&mut occ, c, dup_cell(vox));
         }
         self.occ = occ;
     }
 
-    /// 세계 축 상자(lo–hi) 안의 점을 지도에서 뺀다(집게가 쥔 물체를 떼어 감: 그 물체는 물체 기억이 집게와 함께 옮긴다).
-    /// 닫은 청크는 점을, 쌓는 청크는 TSDF 칸을 안 본 칸으로 되돌린다. 뺀 점 · 칸 수
-    pub fn cut(&mut self, lo: &V3, hi: &V3) -> usize {
-        self.cut_where(|p| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]))
-    }
-
     /// 세계 자리가 inside 인 점 · TSDF 칸을 지운다: 지운 수
-    pub fn cut_where(&mut self, inside: impl Fn(&V3) -> bool) -> usize {
+    fn cut_where(&mut self, inside: impl Fn(&V3) -> bool) -> usize {
         let vox = self.vox;
         let mut n = 0;
         for c in &mut self.chunks {
             let (r, p0) = (c.r, c.p);
             let world = |q: &[i16; 3]| add(&mv(&r, &[q[0] as f64 * 1e-3, q[1] as f64 * 1e-3, q[2] as f64 * 1e-3]), &p0);
             if let Some(t) = c.tsdf.as_mut() {
+                // 면 뒤 잘림 띠의 칸도 그 면의 것: 이 청크의 보는 방향으로 잘림 두께까지 앞을 함께 봄
+                let deep = (vox * TRUNC_VOX as f64).max(0.35 * TRUNC_Z as f64);
+                let dir = [r[0][2], r[1][2], r[2][2]];
+                let owned = |p: &V3| [0.0, 0.5, 1.0].iter().any(|k| inside(&std::array::from_fn(|j| p[j] - k * deep * dir[j])));
                 for (k, blk) in t.blocks.iter_mut() {
                     let b = unkey(*k);
                     for z in 0..BS {
@@ -669,7 +690,7 @@ impl ChunkMap {
                             for x in 0..BS {
                                 let qc = [(b[0] * BS as i64 + x as i64) as f64, (b[1] * BS as i64 + y as i64) as f64, (b[2] * BS as i64 + z as i64) as f64].map(|v| (v + 0.5) * vox);
                                 let v = &mut blk[vi(x, y, z)];
-                                if v.w > 0.0 && inside(&add(&mv(&r, &qc), &p0)) {
+                                if v.w > 0.0 && owned(&add(&mv(&r, &qc), &p0)) {
                                     *v = Vox::default();
                                     n += 1;
                                 }
@@ -698,42 +719,34 @@ impl ChunkMap {
         n
     }
 
-    /// 상자 안 물체의 점(near)만 떼어 세계 좌표로 돌려준다: 놓을 때 [`ChunkMap::put`] 으로 새 자리에 그대로 돌려놓게.
-    /// 상자 안 다른 점(곁의 물체 · 책상)은 남긴다(쥔 물체가 잘못 짝지어졌을 때 그 둘레 지도가 통째로 비던 것)
-    pub fn lift(&mut self, lo: &V3, hi: &V3, near: impl Fn(&V3) -> bool) -> Vec<(V3, [u8; 3])> {
-        // 쌓던 청크도 표면 점으로(TSDF 칸만으로는 점을 못 꺼냄)
-        self.close_last();
+    /// 지금까지의 표면 점 모두(세계 좌표, 쌓는 청크도)
+    pub fn points(&self) -> Vec<(V3, [u8; 3])> {
         let mut out = vec![];
         for c in &self.chunks {
-            for (q, cc) in c.pts.iter().zip(&c.col) {
-                let w = add(&mv(&c.r, &q.map(|x| x as f64 * 1e-3)), &c.p);
-                if (0..3).all(|k| w[k] >= lo[k] && w[k] <= hi[k]) && near(&w) {
-                    out.push((w, *cc));
-                }
+            let world = |q: V3| add(&mv(&c.r, &q), &c.p);
+            match &c.tsdf {
+                Some(t) => out.extend(t.surface(self.vox as f32, self.min_obs).into_iter().map(|(q, cc)| (world(q.map(|x| x as f64)), cc))),
+                None => out.extend(c.pts.iter().zip(&c.col).map(|(q, cc)| (world(q.map(|x| x as f64 * 1e-3)), *cc))),
             }
         }
-        self.cut_where(|w| (0..3).all(|k| w[k] >= lo[k] && w[k] <= hi[k]) && near(w));
+        out
+    }
+
+    /// 임자(own)가 있는 점을 떼어 (세계 자리, 색, 임자)로 돌려준다: 쌓는 청크의 TSDF 칸도 함께 비운다
+    pub fn take(&mut self, own: impl Fn(&V3) -> Option<u32>) -> Vec<(V3, [u8; 3], u32)> {
+        let out: Vec<_> = self.points().into_iter().filter_map(|(p, c)| own(&p).map(|id| (p, c, id))).collect();
+        if !out.is_empty() {
+            self.cut_where(|p| own(p).is_some());
+        }
         out
     }
 
     /// 세계 점들을 닫은 청크 하나로 넣는다(놓은 물체: 카메라가 다시 보기 전에도 지도에 있게). 뒤 장면에서 빈 곳으로 보이면 다른 점처럼 지워진다
-    /// 답: 그 청크 번호([`ChunkMap::shift`])
-    pub fn put(&mut self, pts: &[(V3, [u8; 3])]) -> Option<u32> {
-        let (o, _) = pts.first()?;
+    pub fn put(&mut self, pts: &[(V3, [u8; 3])]) {
+        let Some((o, _)) = pts.first() else { return };
         self.close_last();
         let q: Vec<[i16; 3]> = pts.iter().map(|(w, _)| sub(w, o).map(|x| (x * 1e3).round().clamp(-LIM_MM, LIM_MM) as i16)).collect();
-        let id = self.next_id;
-        self.restore(id, I3, *o, q, pts.iter().map(|x| x.1).collect());
-        Some(id)
-    }
-
-    /// 청크 하나를 세계에서 p → R p + t 로(놓은 물체를 본 자리에 맞춤): 점 파일은 그대로, 자세만 바뀐다
-    pub fn shift(&mut self, id: u32, r: &M3, t: &V3) {
-        self.close_last();
-        let Some(c) = self.chunks.iter_mut().find(|c| c.id == id) else { return };
-        (c.r, c.p) = (mm(r, &c.r), add(&mv(r, &c.p), t));
-        c.pose_ver += 1;
-        self.dedupe();
+        self.restore(self.next_id, I3, *o, q, pts.iter().map(|x| x.1).collect());
     }
 
     /// 앞 청크 점과 겹쳐 뺀 표면 점 수(지금 자세 기준)
@@ -951,14 +964,32 @@ mod tests {
         let inn = |p: &V3| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]);
         let n_in = before.iter().filter(|p| inn(p)).count();
         assert!(n_in > 100);
-        assert!(m.cut(&lo, &hi) >= n_in);
+        assert!(m.cut_where(|p| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k])) >= n_in);
         let after = world(&m, 0);
         assert_eq!(after.iter().filter(|p| inn(p)).count(), 0);
         assert_eq!(after.len(), before.len() - n_in);
     }
 
     #[test]
-    fn lifted_points_come_back_where_they_are_put() {
+    fn finer_cells_drop_the_same_misplaced_layer() {
+        // 같은 면을 1.2 mm 씩 어긋난 청크 여럿으로 봄: 점 칸 2 mm 든 1 mm 든 겹쳐 남는 면의 몫이 비슷함
+        let layers = |vox: f64| {
+            let mut m = ChunkMap::new(vox, 1);
+            let n = (0.06 / vox) as i32;
+            for k in 0..8u32 {
+                let pts: Vec<[i16; 3]> = (0..n * n).map(|i| [((i % n) as f64 * vox * 1e3) as i16, ((i / n) as f64 * vox * 1e3) as i16, 0]).collect();
+                m.restore(k, I, [0.0, 0.0, 0.0012 * (k % 3) as f64], pts.clone(), vec![[9; 3]; pts.len()]);
+            }
+            m.dedupe();
+            m.n_points() as f64 / (n * n) as f64
+        };
+        let (a, b) = (layers(0.002), layers(0.001));
+        assert_eq!((dup_min(0.01), dup_min(0.002), dup_min(0.001)), (6, 6, 24));
+        assert!(b < 8.0 && b <= 1.25 * a, "겹: 2 mm 칸 {a:.1}, 1 mm 칸 {b:.1}");
+    }
+
+    #[test]
+    fn taken_points_come_back_where_they_are_put() {
         // 쌓는 중인 평면에서 물체 점(y < 0)만 들어 옮겨 놓음: 상자 안 물체 점은 비고 상자 안 다른 점(y ≥ 0)은 남음, 든 점은 새 자리에 그대로,
         // 그 뒤 장면도 계속 들어감(실물 wrong_held_1222: 잘못 쥔 테이프 둘레 상자가 통째로 비어 지도 가운데 구멍)
         let mut m = ChunkMap::new(0.02, 2);
@@ -967,21 +998,18 @@ mod tests {
             m.add(Some(s), &I, &[0.0; 3], &frame(&g));
         }
         let (lo, hi) = ([-0.3, -0.3, 1.4], [0.0, 0.3, 1.6]);
-        let up = m.lift(&lo, &hi, |p| p[1] < 0.0);
+        let up: Vec<(V3, [u8; 3])> = m.take(|p| ((0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]) && p[1] < 0.0).then_some(7)).into_iter().map(|(p, c, id)| {
+            assert_eq!(id, 7);
+            (p, c)
+        }).collect();
         assert!(up.len() > 50 && up.iter().all(|(p, _)| p[1] < 0.0 && p[0] <= 0.0), "{}", up.len());
         let inn = |p: &V3| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]);
-        assert!(!world(&m, 0).iter().any(|p| inn(p) && p[1] < 0.0));
-        assert!(world(&m, 0).iter().any(|p| inn(p) && p[1] > 0.01), "상자 안 물체 아닌 점이 남음");
+        assert!(!m.points().iter().any(|(p, _)| inn(p) && p[1] < 0.0));
+        assert!(m.points().iter().any(|(p, _)| inn(p) && p[1] > 0.01), "상자 안 물체 아닌 점이 남음");
         m.put(&up.iter().map(|(p, c)| ([p[0] + 2.0, p[1], p[2]], *c)).collect::<Vec<_>>());
         let w = world(&m, 1);
         assert_eq!(w.len(), up.len());
         assert!(w.iter().zip(&up).all(|(a, (b, _))| (a[0] - b[0] - 2.0).abs() < 0.001 && (a[2] - b[2]).abs() < 0.001));
-        // 본 자리에 맞춤: 그 청크 점만 90° 돌고 옮겨짐
-        let before = world(&m, 0);
-        let id = m.chunks[1].id;
-        m.shift(id, &[[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], &[0.1, 0.0, 0.0]);
-        assert!(world(&m, 1).iter().zip(&w).all(|(a, b)| (a[0] + b[1] - 0.1).abs() < 0.002 && (a[1] - b[0]).abs() < 0.002));
-        assert_eq!(world(&m, 0).len(), before.len());
         m.add(Some(3), &I, &[0.0; 3], &frame(&g));
         assert_eq!(m.chunks.len(), 3);
         assert!(m.chunks[2].tsdf.is_some());

@@ -1,0 +1,28 @@
+# 옮김 시험: 가만히 선 카메라 앞에서 사람 손이 공룡과 크레용 상자의 자리를 바꿈. 흰 머그는 그대로 서 있음
+# (공룡 → 빈 자리 C, 크레용 → 공룡 자리 A, 공룡 → 크레용 자리 B). 세 자리 모두 집게에 가리지 않음. pam-arm scan 판정표 moved.json
+assets ../../data/sim/gso
+q -0.0092 -1.790 1.674 1.140 0.0015 -0.164
+path still 0.50 0.08
+mesh Great_Dinos_Triceratops_Toy             0.64  0.14  0.4
+mesh Crayola_Crayons_Washable_24_crayons     0.50 -0.06  0.9
+mesh Room_Essentials_Mug_White_Yellow        0.68  0.03 -0.5
+person 0.9 0.25
+hold 270
+hand 20 0.90 0.22 0.22
+hand 35 0.64 0.14 0.13
+hand 42 0.64 0.14 0.08
+hand 60 0.60 0.08 0.16
+hand 75 0.56 0.05 0.08
+hand 85 0.54 0.00 0.17
+hand 97 0.50 -0.06 0.14
+hand 104 0.50 -0.06 0.10
+hand 122 0.58 0.06 0.18
+hand 140 0.64 0.14 0.10
+hand 150 0.60 0.09 0.17
+hand 160 0.56 0.05 0.13
+hand 166 0.56 0.05 0.08
+hand 182 0.50 -0.06 0.08
+hand 200 0.90 -0.05 0.22
+carry Great_Dinos_Triceratops_Toy 42 75 0.56 0.05 0.4
+carry Crayola_Crayons_Washable_24_crayons 104 140 0.64 0.14 0.9
+carry Great_Dinos_Triceratops_Toy 166 182 0.50 -0.06 0.4
