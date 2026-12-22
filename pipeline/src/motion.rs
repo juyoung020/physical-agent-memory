@@ -36,6 +36,7 @@ fn step(z: f32) -> f32 {
 const RADII: [usize; 5] = [1, 2, 4, 8, 16];
 
 /// 앞 장면: 반지름마다 둘레에서 가장 가까운 깊이([`nearest`])와 카메라
+#[derive(Clone)]
 struct Shot {
     t: f64,
     z: Vec<Vec<f32>>,
@@ -55,7 +56,7 @@ pub struct Mover {
     pub px: Vec<u32>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Motion {
     shots: VecDeque<Shot>,
     wh: (usize, usize),

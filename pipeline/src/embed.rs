@@ -2,6 +2,7 @@
 //! 보드는 SigLIP2-base 영상 인코더(NPU, .dxnn)의 사진 벡터(768). 길이를 1 로 맞춰 `objects/O<id>_emb.bin`(f32 리틀 엔디언)에 남기고,
 //! 뷰어의 검색이 글 벡터와 내적해 닮은 물체를 찾는다. 사진 인코더는 지도 쌓기와 따로 도는 줄 하나가 맡는다: 사진이 바뀐 물체만 받아,
 //! 밀리면 물체마다 가장 새 사진만 계산한다.
+use crate::laps::{LANES, Lanes};
 use std::path::Path;
 
 /// 인코더 입력 한 변(화소)
@@ -66,15 +67,41 @@ pub fn normalize(v: &mut [f32]) {
     }
 }
 
+/// 물체별 표 한 벌(이름 · 벡터 합 · 구조물 · 굳힌 이름): 시퀀스가 갈라질 때 다른 갈래로 옮김(laps.rs)
+#[derive(Clone)]
+pub struct Kept(Option<std::collections::HashMap<u32, Vec<f32>>>, Option<Fresh>, u64, Option<std::collections::HashMap<u32, std::sync::Arc<Vec<f32>>>>,
+                Option<std::collections::HashMap<u32, &'static str>>, Option<std::collections::HashMap<u32, (String, f32)>>,
+                Option<std::collections::HashMap<u32, Shown>>, Option<std::collections::HashMap<u32, u32>>);
+
+/// 지금 갈래의 표를 베낌
+pub fn keep() -> Kept {
+    fn get<T: Clone>(m: &std::sync::Mutex<T>) -> T {
+        m.lock().unwrap().clone()
+    }
+    Kept(get(&SUMS), get(&MEANS), GEN.load(std::sync::atomic::Ordering::Acquire), get(&NAMES), get(&STRUCTS), get(&LOCKED), get(&SHOWN), get(&NCOUNT))
+}
+
+/// 베낀 표를 지금 갈래에 놓음
+pub fn hold(k: Kept) {
+    *SUMS.lock().unwrap() = k.0;
+    *MEANS.lock().unwrap() = k.1;
+    GEN.store(k.2, std::sync::atomic::Ordering::Release);
+    *NAMES.lock().unwrap() = k.3;
+    *STRUCTS.lock().unwrap() = k.4;
+    *LOCKED.lock().unwrap() = k.5;
+    *SHOWN.lock().unwrap() = k.6;
+    *NCOUNT.lock().unwrap() = k.7;
+}
+
 /// 물체 번호 → 지금까지 계산한 사진 벡터의 합(이름 고르기용)
-static SUMS: std::sync::Mutex<Option<std::collections::HashMap<u32, Vec<f32>>>> = std::sync::Mutex::new(None);
+static SUMS: Lanes<std::sync::Mutex<Option<std::collections::HashMap<u32, Vec<f32>>>>> = Lanes([const { std::sync::Mutex::new(None) }; LANES]);
 
 /// 물체 번호 → 그 물체 사진 벡터들의 평균 방향(길이 1) · 바뀐 물체 기록((순번, 물체 번호), 순번은 차례로 늘고 리셋해도 이어 감).
 /// 계산 스레드가 채우고 물체 병합(maps::Memory::merge_pass)이 지난번 뒤에 바뀐 것만 가져간다
 type Fresh = (std::collections::HashMap<u32, std::sync::Arc<[f32]>>, Vec<(u64, u32)>);
-static MEANS: std::sync::Mutex<Option<Fresh>> = std::sync::Mutex::new(None);
+static MEANS: Lanes<std::sync::Mutex<Option<Fresh>>> = Lanes([const { std::sync::Mutex::new(None) }; LANES]);
 /// 마지막 순번(바뀐 것이 없으면 잠그지 않고 끝내려고 따로 둠)
-static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GEN: Lanes<std::sync::atomic::AtomicU64> = Lanes([const { std::sync::atomic::AtomicU64::new(0) }; LANES]);
 
 /// 순번 since 뒤에 평균 벡터가 바뀐 물체와 그 벡터(물체마다 하나, 나눠 쓰는 Arc). 반환: (지금 순번, 목록)
 pub fn fresh_since(since: u64) -> (u64, Vec<(u32, std::sync::Arc<[f32]>)>) {
@@ -117,7 +144,7 @@ static VOCAB: std::sync::OnceLock<(Vec<String>, Vec<f32>)> = std::sync::OnceLock
 /// 구조물 판정 표(`--structural`, 기본 vocab/structural.voc: floor wall ceiling baseboard object furniture window door)
 static STRUCT_VOCAB: std::sync::OnceLock<(Vec<String>, Vec<f32>)> = std::sync::OnceLock::new();
 /// 물체 번호 → 이름표 전체의 코사인(이름 고르기는 크기와 함께 [`name`] 에서)
-static NAMES: std::sync::Mutex<Option<std::collections::HashMap<u32, std::sync::Arc<Vec<f32>>>>> = std::sync::Mutex::new(None);
+static NAMES: Lanes<std::sync::Mutex<Option<std::collections::HashMap<u32, std::sync::Arc<Vec<f32>>>>>> = Lanes([const { std::sync::Mutex::new(None) }; LANES]);
 /// 이름마다 흔한 크기(vocab/sizes.txt): 가장 긴 변 [lo, hi] m, 있으면 높이 / 가로 상한
 static SIZES: std::sync::OnceLock<Vec<Option<Size>>> = std::sync::OnceLock::new();
 
@@ -203,7 +230,7 @@ pub fn load_sizes(path: &Path) {
     let _ = SIZES.set(s);
 }
 /// 물체 번호 → 구조물 낱말(벽 · 바닥 · 천장 면이면)
-static STRUCTS: std::sync::Mutex<Option<std::collections::HashMap<u32, &'static str>>> = std::sync::Mutex::new(None);
+static STRUCTS: Lanes<std::sync::Mutex<Option<std::collections::HashMap<u32, &'static str>>>> = Lanes([const { std::sync::Mutex::new(None) }; LANES]);
 
 /// 글 벡터 파일(첫 줄 `SGVOC 1 <n> <차원>`, 이름 n 줄, 이어서 f32 n·차원 개): (이름, 벡터)
 fn read_voc(path: &str, opt: &str) -> (Vec<String>, Vec<f32>) {
@@ -297,7 +324,7 @@ fn look_name(names: &[String], vecs: &[f32], e: &[f32]) -> Option<(String, f32)>
 pub const LOCK_P: f32 = 0.9;
 pub const LOCK_VIEWS: u32 = 5;
 /// 물체 번호 → 굳힌 이름과 몫
-static LOCKED: std::sync::Mutex<Option<std::collections::HashMap<u32, (String, f32)>>> = std::sync::Mutex::new(None);
+static LOCKED: Lanes<std::sync::Mutex<Option<std::collections::HashMap<u32, (String, f32)>>>> = Lanes([const { std::sync::Mutex::new(None) }; LANES]);
 
 /// 그 물체의 이름(가장 닮은 이름, 몫): 사진 코사인 − 잰 크기(ext, 세 변 m)에 맞지 않는 이름의 감점. 굳힌 이름이 있으면 그것.
 /// `--vocab` 이 없거나 벡터 계산 전이면 None
@@ -373,7 +400,7 @@ pub fn restore(id: u32, mean: &[f32], w: f32, locked: Option<(String, f32)>) {
 
 /// 화면에 낸 이름 바뀜 기록(ONDEVICE_NAME_DEBUG 끝 줄 `namechg`): 물체 → (낸 이름들(마지막이 지금), 바뀐 횟수, 앞에 낸 이름으로 되돌아간 횟수, 처음 · 마지막 시각)
 type Shown = (Vec<String>, u32, u32, f64, f64);
-static SHOWN: std::sync::Mutex<Option<std::collections::HashMap<u32, Shown>>> = std::sync::Mutex::new(None);
+static SHOWN: Lanes<std::sync::Mutex<Option<std::collections::HashMap<u32, Shown>>>> = Lanes([const { std::sync::Mutex::new(None) }; LANES]);
 
 /// 화면(view.json)에 그 물체 이름을 냄
 pub fn note_shown(id: u32, name: &str, t: f64) {
@@ -455,7 +482,7 @@ pub fn debug_name(id: u32) {
     l.sort_by(|a, b| b.0.total_cmp(&a.0));
     println!("namedbg O{id} n{n} top {}", l.iter().take(10).map(|(c, nm)| format!("{nm}:{c:.4}")).collect::<Vec<_>>().join(" "));
 }
-static NCOUNT: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> = std::sync::Mutex::new(None);
+static NCOUNT: Lanes<std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>>> = Lanes([const { std::sync::Mutex::new(None) }; LANES]);
 
 /// 벡터 파일 경로(기억 폴더 기준 상대 경로)
 pub fn rel_path(id: u32) -> String {

@@ -108,6 +108,32 @@ impl Timeline {
     }
 }
 
+/// 여기까지 적은 시간표: 시퀀스가 갈라질 때 다른 갈래가 이어 씀(laps.rs)
+#[derive(Clone)]
+pub struct Past {
+    csv: Vec<u8>,
+    n_in: usize,
+    last: Option<Vec<(u32, V3, bool)>>,
+    t0: Option<f64>,
+    pts: Vec<(u32, usize, Vec<[f32; 3]>)>,
+    shaped: std::collections::HashMap<u32, usize>,
+}
+
+impl Timeline {
+    pub fn past(&mut self) -> Past {
+        self.out.flush().expect("map_timeline.csv");
+        let csv = std::fs::read(self.npz.with_file_name("map_timeline.csv")).expect("map_timeline.csv");
+        Past { csv, n_in: self.n_in, last: self.last.clone(), t0: self.t0, pts: self.pts.clone(), shaped: self.shaped.clone() }
+    }
+    /// 다른 갈래가 적은 앞부분을 이 시간표의 앞부분으로
+    pub fn resume(&mut self, p: Past) {
+        let f = std::fs::File::create(self.npz.with_file_name("map_timeline.csv")).expect("map_timeline.csv");
+        self.out = std::io::BufWriter::new(f);
+        self.out.write_all(&p.csv).expect("map_timeline.csv");
+        (self.n_in, self.last, self.t0, self.pts, self.shaped) = (p.n_in, p.last, p.t0, p.pts, p.shaped);
+    }
+}
+
 impl Drop for Timeline {
     fn drop(&mut self) {
         if !self.pts.is_empty()

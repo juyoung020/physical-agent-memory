@@ -14,7 +14,8 @@ USAGE
 
 INPUT
   --stream <file|->      scene stream; '-' = standard input
-  --tum <folder>         TUM RGB-D sequence
+  --tum <folder>         TUM RGB-D sequence; with --score also A,B,C: sequences that begin alike are replayed together,
+                         the common part once, results in <out>/<folder name>
   --slam \"<args>\"        tracker arguments, scenes passed in memory
   --gt <file>            TUM-format poses for --tum
   --stream-rate R        replay a stream file at R x its recorded speed (0 = as fast as possible, default 0)

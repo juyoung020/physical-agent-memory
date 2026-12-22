@@ -19,6 +19,7 @@ mod help;
 mod ident;
 mod chunks;
 mod kfstore;
+mod laps;
 mod maps;
 mod motion;
 #[cfg(feature = "dxrt")]
@@ -47,6 +48,8 @@ use std::time::Instant;
 #[derive(Clone)]
 struct Args {
     tum: PathBuf,
+    /// 앞부분이 같은 시퀀스 여럿을 함께 재생할 때 갈라지는 자리(laps.rs)
+    fork: Option<std::sync::Arc<laps::Fork<LapState>>>,
     out: PathBuf,
     seg: String,
     every: usize, // --every N: N 장마다 한 장을 지도 · 물체에(0 = 정하지 않음: [`Args::every_for`])
@@ -118,6 +121,7 @@ fn args(v: &common::cli::Argv) -> Args {
     let radio = embed.as_deref() == Some("radio");
     Args {
         tum: get("--tum").unwrap_or_default().into(),
+        fork: None,
         out: get("--out").unwrap_or_else(|| {
             eprintln!("ondevice: --out <dir> is required (ondevice --help lists every option)");
             std::process::exit(2)
@@ -1563,7 +1567,9 @@ impl Driver {
 
     /// TUM 입력(--tum, 위치 = 정답 · --gt): 영상 · 깊이 읽기와 분할을 루프에서 차례로(--live 면 찍은 속도에 맞춤)
     fn run_tum(&mut self, a: &Args, seq: &tum::Tum, body: &mut (dyn FnMut(Option<Frame>) + Send)) {
-        let every = seq.rgb.iter().enumerate().filter(|(i, _)| i % a.every == 0).filter_map(|(_, (t, rel))| Some((*t, rel, seq.pose(*t)?)));
+        // 앞부분을 다른 갈래가 넣는 시퀀스는 그 마지막 장면부터(그 장면은 풀기만: 저장된 정체 특징이 앞 장면과 짝지어 있음)
+        let from = a.fork.as_ref().filter(|f| !f.first).map(|f| f.hub.at);
+        let every = seq.rgb.iter().enumerate().filter(|(i, x)| i % a.every == 0 && from.is_none_or(|f| x.0 >= f)).filter_map(|(_, (t, rel))| Some((*t, rel, seq.pose(*t)?)));
         let seg_ = self.seg.as_mut();
         // 장면 하나: 사진 · 깊이 풀기와 분할(또는 저장해 둔 분할)
         let mut load = |(t, rel, (p, r)): (f64, &String, (V3, M3))| -> Option<Frame> {
@@ -1607,7 +1613,7 @@ impl Driver {
         // 시각에 맞추지 않는 재생: 읽기 스레드가 몇 장 앞서 풀어 둠(차례는 그대로)
         std::thread::scope(|s| {
             let (tx, rx) = std::sync::mpsc::sync_channel(TUM_AHEAD);
-            s.spawn(move || every.filter_map(load).all(|f| tx.send(f).is_ok()));
+            s.spawn(move || every.filter_map(load).skip(from.is_some() as usize).all(|f| tx.send(f).is_ok()));
             rx.into_iter().for_each(|f| body(Some(f)));
         });
     }
@@ -1618,6 +1624,47 @@ thread_local! {
     static DRV_STATS: std::cell::Cell<(u32, u32, SegStages)> = std::cell::Cell::new((0, 0, SegStages { pre: 0.0, infer: 0.0, post: 0.0, sub: 0.0, npu: 0.0, n: 0, wall: 0.0, own: 0 }));
 }
 
+
+/// 채점 재생([`run`])이 장면 사이에 들고 가는 것 전부: 갈라지는 자리에서 다른 갈래가 받아 이어 감
+#[derive(Clone)]
+struct LapState {
+    mem: Memory,
+    grid: Grid,
+    traj: Vec<(f64, [f64; 3])>,
+    map_traj: Vec<(f64, V3, M3)>,
+    hist_h: Vec<f64>,
+    z0: Option<f64>,
+    z0_wait: usize,
+    events: Events,
+    timeline: timeline::Past,
+    motion: motion::Motion,
+    ident: Option<ident::Ident>,
+    names: embed::Kept,
+    intr_last: (f64, Vec<bool>),
+    counts: (u32, u32, usize),
+    due: (bool, bool, bool),
+}
+
+/// `--tum A,B,C --score`: 앞부분이 같은 시퀀스들을 한 번에(laps.rs). 결과는 시퀀스마다 `--out` 아래 제 이름 폴더에
+fn run_laps(a: &Args, argv: &common::cli::Argv, make: &(dyn Fn() -> Box<dyn seg::Segmenter + Send> + Sync)) {
+    let dirs: Vec<PathBuf> = a.tum.to_string_lossy().split(',').map(PathBuf::from).collect();
+    assert!(out::score() && a.live <= 0.0 && cfg!(not(feature = "dxrt")) && dirs.len() <= laps::LANES, "--tum 여럿은 --score 재생에서 {} 개까지(--live 없이, PC)", laps::LANES);
+    let seqs: Vec<tum::Tum> = dirs.iter().map(|d| tum::Tum::open(d, a.gt.as_deref().map(Path::new))).collect();
+    let hub = laps::shared(&seqs, a.every_for(false)).map(|t| std::sync::Arc::new(laps::Hub::new(t, dirs.len() - 1)));
+    common::info!("시퀀스 {} 개: {}", dirs.len(), hub.as_ref().map_or("같은 앞부분 없음".into(), |h| format!("시각 {:.3} 까지 한 번만", h.at)));
+    std::thread::scope(|s| {
+        for (lane, d) in dirs.iter().enumerate() {
+            let hub = hub.clone();
+            s.spawn(move || {
+                laps::enter(lane);
+                let fork = hub.map(|hub| std::sync::Arc::new(laps::Fork { hub, first: lane == 0 }));
+                let a = Args { tum: d.clone(), out: a.out.join(d.file_name().expect("--tum 폴더 이름")), fork, ..a.clone() };
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(a.pool).thread_name(move |i| format!("lane{lane}-{i}")).start_handler(move |_| laps::enter(lane)).build().expect("작업 풀");
+                pool.install(|| drop(run(&a, make(), &mut LoopIo::new(&a, argv))));
+            });
+        }
+    });
+}
 
 fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dyn seg::Segmenter + Send> {
     // 새 실행(리셋): 받는 스레드가 위치를 바로 낼 회전 · 원점과 마지막 위치를 비움(본 스레드가 첫 장면에서 다시 정함)
@@ -1765,6 +1812,15 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 view.tick();
                 return;
             };
+            // 앞부분을 다른 갈래가 넣었으면 첫 장면 앞에서 그 상태를 받음
+            if nkf == 0 && let Some(f) = a.fork.as_ref().filter(|f| !f.first) {
+                let l = f.hub.take();
+                (mem, grid, traj, map_traj, hist_h, z0, z0_wait) = (l.mem, l.grid, l.traj, l.map_traj, l.hist_h, l.z0, l.z0_wait);
+                (events, motion, ident, intr_last) = (l.events, l.motion, l.ident, l.intr_last);
+                ((nkf, last_merge, bare_saved), (view_due, write_due, scene_due)) = (l.counts, l.due);
+                timeline.resume(l.timeline);
+                embed::hold(l.names);
+            }
             timeline.frame_in(t, &p, &r);
             // 이 장면의 컬러·깊이: 어느 길로 끝나든(놓침·맡김·지도 밖) 다 쓰면 카메라 입력에 돌려줌
             let (mut rgb, mut depth) = (Recycle(rgb), Recycle(depth));
@@ -2227,6 +2283,13 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 out::write_owned(&a.out.join("bare.bin"), mem.bare_bytes());
             }
             timeline.step(&mem, motion.movers(), t);
+            if let Some(f) = a.fork.as_ref().filter(|f| f.first && f.hub.at == t) {
+                f.hub.publish(LapState {
+                    mem: mem.clone(), grid: grid.clone(), traj: traj.clone(), map_traj: map_traj.clone(), hist_h: hist_h.clone(), z0, z0_wait,
+                    events: events.clone(), timeline: timeline.past(), motion: motion.clone(), ident: ident.clone(), names: embed::keep(), intr_last: intr_last.clone(),
+                    counts: (nkf, last_merge, bare_saved), due: (view_due, write_due, scene_due),
+                });
+            }
             let c5 = Instant::now();
             clock.vo += (c2 - c_vo).as_secs_f64();
             clock.map += (c3 - c2).as_secs_f64();
@@ -4643,20 +4706,25 @@ fn main() {
     if a.live > 0.0 || a.stream.is_some() {
         out::start_writer(); // 실시간·스트림: 파일 쓰기(PLY·PNG 짜기 포함)는 기록 줄이
     }
-    let mut io = LoopIo::new(&a, &argv);
-    // 분할 모델은 추론 스레드 역할의 코어에서 만든다(실행 스레드가 만든 스레드의 코어 묶음을 물려받음)
-    out::thread_role(out::Role::Infer);
-    let mut seg = match &a.seg_cache {
+    if argv.flag("--score") {
+        out::set_score();
+    }
+    let new_seg = || match &a.seg_cache {
         Some(dir) => { let path = a.seg.clone(); Box::new(segsim::CachedSeg::new(dir, a.seg_cpu_ms, a.stream.is_some(), Box::new(move || make_seg(&path)))) as Box<dyn seg::Segmenter + Send> }
         None => make_seg(&a.seg),
     };
+    if a.tum.to_string_lossy().contains(',') {
+        run_laps(&a, &argv, &new_seg);
+        return;
+    }
+    let mut io = LoopIo::new(&a, &argv);
+    // 분할 모델은 추론 스레드 역할의 코어에서 만든다(실행 스레드가 만든 스레드의 코어 묶음을 물려받음)
+    out::thread_role(out::Role::Infer);
+    let mut seg = new_seg();
     // NPU(PC 는 분할 실행 스레드) 작업 끝 → 루프 깨움
     let ntx = io.npu_tx.clone();
     io.seg_async = seg.set_notify(std::sync::Arc::new(move |tag| ntx.send(tag)));
     out::thread_role(out::Role::Main);
-    if argv.flag("--score") {
-        out::set_score();
-    }
     // --serve: 뷰어 서버(sgview)는 제 스레드에서(처리 루프가 분할 · 지도 일로 바빠도 요청 · 스트림이 멈추지 않음).
     // 기억 폴더에 쓰는 파일은 쓴 바이트를 메모리로 넘겨받는다(디스크에서 다시 읽지 않음)
     let serving = a.serve.clone().map(|cfg| {
@@ -5238,17 +5306,14 @@ mod run_tests {
         }
     }
 
-    #[test]
-    fn a_run_without_kept_frames_keeps_its_objects_when_the_floor_is_fixed() {
-        // 장면 표 입력은 장면을 보관하지 않는다: 15 장 뒤 바닥 높이가 정해지고 다시 쌓기 때(--rebuild-every)가 와도 물체는 같은 id 로 남아야 한다
-        let d = std::env::temp_dir().join(format!("pam_run_floor_{}", std::process::id()));
-        let out = d.join("out");
+    /// 카메라가 장면마다 x_at(번호) 자리에 있는 n 장 시퀀스를 폴더 d 에
+    fn sequence(d: &Path, n: usize, x_at: impl Fn(usize) -> f64) {
         std::fs::create_dir_all(d.join("rgb")).unwrap();
         std::fs::create_dir_all(d.join("depth")).unwrap();
         let q = quat_of(&cam());
         let (mut frames, mut poses) = (String::from("frame,stamp_ns,rgb,depth,instance\n"), String::new());
-        for i in 0..40 {
-            let x = 0.01 * i as f64;
+        for i in 0..n {
+            let x = x_at(i);
             let (mut rgb, mut dep) = (vec![90u8; W * H * 3], vec![0u16; W * H]);
             for v in 0..H {
                 for u in 0..W {
@@ -5265,6 +5330,14 @@ mod run_tests {
         std::fs::write(d.join("frames.csv"), frames).unwrap();
         std::fs::write(d.join("poses.txt"), poses).unwrap();
         std::fs::write(d.join("intrinsics.json"), format!(r#"{{"width":{W},"height":{H},"fx":{FL},"fy":{FL},"cx":{},"cy":{}}}"#, W / 2, H / 2)).unwrap();
+    }
+
+    #[test]
+    fn a_run_without_kept_frames_keeps_its_objects_when_the_floor_is_fixed() {
+        // 장면 표 입력은 장면을 보관하지 않는다: 15 장 뒤 바닥 높이가 정해지고 다시 쌓기 때(--rebuild-every)가 와도 물체는 같은 id 로 남아야 한다
+        let d = std::env::temp_dir().join(format!("pam_run_floor_{}", std::process::id()));
+        let out = d.join("out");
+        sequence(&d, 40, |i| 0.01 * i as f64);
         let v = ["ondevice", "--tum", d.to_str().unwrap(), "--out", out.to_str().unwrap(), "--every", "1", "--no-drop", "--seg", "none", "--embed", "none", "--complete", "none", "--vit", "none", "--rebuild-every", "3"];
         let argv = common::cli::Argv::new(v.iter().map(|s| s.to_string()).collect());
         let a = args(&argv);
@@ -5274,6 +5347,39 @@ mod run_tests {
         assert!(rows.iter().any(|r| r[1] == "0"), "물체가 지도에: {csv}");
         assert!(rows.iter().all(|r| r[1] == "0"), "지도가 비거나 id 가 바뀜: {csv}");
         assert!(rows.last().unwrap()[0].parse::<u32>().unwrap() < 40);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sequences_replayed_together_match_each_alone() {
+        // 앞 20 장이 같고 뒤가 다른 세 시퀀스: 함께 재생한 것(앞부분은 한 번만)과 하나씩 재생한 것의 시간표 · 사건 · 점이 바이트까지 같음
+        let d = std::env::temp_dir().join(format!("pam_run_laps_{}", std::process::id()));
+        let names = ["a", "b", "c"];
+        for (s, n) in names.iter().enumerate() {
+            sequence(&d.join(n), 36, |i| 0.01 * i as f64 + if i < 20 { 0.0 } else { 0.03 * s as f64 });
+        }
+        out::set_score();
+        let replay = |tum: &str, out: &Path, laps: bool| {
+            let v = ["ondevice", "--tum", tum, "--out", out.to_str().unwrap(), "--every", "1", "--no-drop", "--seg", "none", "--embed", "none", "--complete", "none", "--vit", "none", "--pool", "2"];
+            let argv = common::cli::Argv::new(v.iter().map(|s| s.to_string()).collect());
+            let a = args(&argv);
+            if laps {
+                run_laps(&a, &argv, &|| Box::new(OneBox));
+            } else {
+                run(&a, Box::new(OneBox), &mut LoopIo::new(&a, &argv));
+            }
+        };
+        let dirs: Vec<String> = names.iter().map(|n| d.join(n).to_str().unwrap().to_string()).collect();
+        let seqs: Vec<tum::Tum> = dirs.iter().map(|p| tum::Tum::open(Path::new(p), None)).collect();
+        assert_eq!(laps::shared(&seqs, 1), Some(9.5), "20 번째 장면(0.5 초 간격)까지 같음");
+        replay(&dirs.join(","), &d.join("together"), true);
+        for (n, p) in names.iter().zip(&dirs) {
+            replay(p, &d.join("alone").join(n), false);
+            for f in ["map_timeline.csv", "events.jsonl", "map_points.npz"] {
+                let read = |w: &str| std::fs::read(d.join(w).join(n).join(f)).unwrap();
+                assert!(!read("alone").is_empty() && read("alone") == read("together"), "{n}/{f}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

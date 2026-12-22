@@ -118,11 +118,16 @@ impl Tum {
         Some((mv(&self.level, &p), mm(&self.level, &r)))
     }
 
-    /// 시각 t 에 가장 가까운 센서 깊이: 파일 값 그대로(0 = 없음)와 미터당 값. 센서로 잰 깊이라 센서 깊이 규칙이 켜진다(Depth::sensor)
-    pub fn sensor_depth(&self, t: f64) -> Option<(u32, u32, crate::depth::Depth)> {
+    /// 시각 t 에 가장 가까운 깊이 파일
+    pub fn depth_file(&self, t: f64) -> PathBuf {
         let i = self.depth.partition_point(|d| d.0 < t);
         let j = if i == 0 { 0 } else if i >= self.depth.len() { self.depth.len() - 1 } else if (self.depth[i].0 - t).abs() < (t - self.depth[i - 1].0).abs() { i } else { i - 1 };
-        let img = image::open(self.dir.join(&self.depth[j].1)).ok()?.into_luma16();
+        self.dir.join(&self.depth[j].1)
+    }
+
+    /// 시각 t 에 가장 가까운 센서 깊이: 파일 값 그대로(0 = 없음)와 미터당 값. 센서로 잰 깊이라 센서 깊이 규칙이 켜진다(Depth::sensor)
+    pub fn sensor_depth(&self, t: f64) -> Option<(u32, u32, crate::depth::Depth)> {
+        let img = image::open(self.depth_file(t)).ok()?.into_luma16();
         let (w, h) = img.dimensions();
         Some((w, h, crate::depth::Depth::Raw { d: img.into_raw().into(), per_m: self.depth_div, model: false }))
     }

@@ -93,6 +93,7 @@ pub struct Look {
     pub sig: Option<Arc<[f32]>>,
 }
 
+#[derive(Clone)]
 struct Track {
     id: u32,
     proto: Option<Vec<f32>>,
@@ -402,6 +403,7 @@ pub fn features(rgb: &[u8], w: usize, h: usize, key: bool) -> Option<Feat> {
     Some(Feat { feat, protos: None, top_i, top_s, key, ms, ms_prop: c.elapsed().as_secs_f64() * 1e3, sigs: vec![], ms_sig: 0.0, w, h, pw, ph })
 }
 
+#[derive(Clone)]
 pub struct Ident {
     on: bool,
     /// 사진 크기 등뼈(정체 쪽): 분할기 특징이 없는 장면이 처음 올 때 싣는다
