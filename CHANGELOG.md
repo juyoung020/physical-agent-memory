@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm move` is about twice as fast in a chain: five moves in a row took 48 and 60 s, before 96 to 103 s, all at the first try. It no longer looks at each object it set down and waits for the map before the next move, goes from rest to the object without the detour over the desk, and the servo server's motion curve needs a lower top speed for the same time (4/3 of the average instead of 1.875).
+- A miss no longer overwrites the measured empty-gripper stop (`grip-cal` is the only one to set it): a wrong value made a held tube count as slipped.
 - `pam-arm move` may turn the object up to 90° to set it down (30° before) and takes the best of the plans that pass, not the first in a mixed order: over 20 goals planned on one real map, 12 instead of 8 had a plan, and the sachet is grasped 3° askew where it was 21 to 43°. Planning takes about 40 ms longer.
 - Viewer: on arm runs the wrist camera's path and its start and length labels are off at first (Settings, Agent trajectory): they covered the arm and the desk.
 - `pam-arm move` first looks for a path that keeps 10 mm to the things around, and only without one plans as before (`room_mm` in the answer): the map can be 10 mm off, and a path a few millimetres beside a toothpaste sachet most likely pushed it 80 mm.

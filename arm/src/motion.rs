@@ -5,7 +5,7 @@
 //!   동작 요청이 `"hold_id"`(쥐려는 · 들고 있는 기억 물체 번호, `pam-arm move`)를 실었으면 그 요청이 도는 동안 두 답 모두 `"hold_id"` 를 함께 준다
 //!   (`--live` 가 쥠 신호에 실어 지도가 그 물체를 든 것으로 잡게).
 //! - 동작 포트: `{"keys":[[t 초, [틱 6]], ...], "torque_off_end": bool}` 한 줄 → 끝나면 `{"ok":..., "pos":[...]}` 한 줄.
-//!   키 사이는 최소 저크로 50 Hz 마다 목표를 옮긴다. 목표–실제 차이 > 80 틱 또는 부하 > 600 이 세 번 이어지면 그 자리에 서고 남은 키를 버린다.
+//!   키 사이는 [`ease`] 로 50 Hz 마다 목표를 옮긴다. 목표–실제 차이 > 80 틱 또는 부하 > 600 이 세 번 이어지면 그 자리에 서고 남은 키를 버린다.
 //!   집게 실행기는 `pam-arm drive` 와 같은 차례: 닫는 키에서 집게가 막혀 멈추면 23 틱 더 조이고 0.3 s 뒤 토크 상한 70 % 로 쥔다.
 //!   끝에 팔 관절이 0.2 s 동안 3 틱 안으로 멈출 때까지(1.5 s 까지) 기다린다. torque_off_end 면 그 뒤 토크를 끈다(쉬는 자세에서는 끈다).
 //! - 동작 기록([`Arm::trace_to`] 폴더가 있으면, `pam-arm sysid` 가 읽는다): 요청마다 `<유닉스 ms>.jsonl`, 답의 "trace". 첫 줄 = 요청(시작 틱 · keys · 레지스터),
@@ -75,18 +75,28 @@ pub struct Arm<B: Bus> {
     hold_id: Mutex<Option<u64>>,
 }
 
-/// 키 사이 최소 저크 보간: 구간 안 비율 a(0–1) → 옮겨 간 비율
-pub fn minjerk(a: f64) -> f64 {
-    a * a * a * (10.0 - 15.0 * a + 6.0 * a * a)
+/// 키 사이 보간: 구간 안 비율 a(0–1) → 옮겨 간 비율. 처음 · 끝 RAMP 만큼에서 속도를 코사인으로 올리고 내리며 가운데는 일정:
+/// 가장 빠른 때가 평균의 PEAK 배(최소 저크는 1.875 배)라, 서보가 따라오는 같은 최고 속도로 구간이 29 % 짧다
+pub fn ease(a: f64) -> f64 {
+    let up = |a: f64| PEAK * (a / 2.0 - RAMP / (2.0 * std::f64::consts::PI) * (std::f64::consts::PI * a / RAMP).sin());
+    if a < RAMP {
+        up(a)
+    } else if a > 1.0 - RAMP {
+        1.0 - up(1.0 - a)
+    } else {
+        PEAK * (a - RAMP / 2.0)
+    }
 }
+const RAMP: f64 = 0.25;
+const PEAK: f64 = 1.0 / (1.0 - RAMP);
 
-/// 키 요청의 목표(틱): 시작 틱 p0 에서 키마다 앞 키 목표 → 이 키 목표를 [앞 키 시각, 이 키 시각] 동안 최소 저크로([`Arm::run_keys`] 와 같은 식)
+/// 키 요청의 목표(틱): 시작 틱 p0 에서 키마다 앞 키 목표 → 이 키 목표를 [앞 키 시각, 이 키 시각] 동안 [`ease`] 로([`Arm::run_keys`] 와 같은 식)
 pub fn goal_at(p0: &[f64; 6], keys: &[(f64, [f64; 6])], t: f64) -> [f64; 6] {
     let (mut start, mut t_prev) = (*p0, 0.0);
     for (tk, tgt) in keys {
         if t < *tk {
             let a = if tk - t_prev > 0.0 { ((t - t_prev) / (tk - t_prev)).clamp(0.0, 1.0) } else { 1.0 };
-            let m = minjerk(a);
+            let m = ease(a);
             return std::array::from_fn(|i| start[i] + m * (tgt[i] - start[i]));
         }
         start = *tgt;
@@ -301,7 +311,7 @@ impl<B: Bus + 'static> Arm<B> {
             loop {
                 let el = t0.elapsed().as_secs_f64() - t_prev;
                 let a = if dur > 0.0 { (el / dur).clamp(0.0, 1.0) } else { 1.0 };
-                let m = minjerk(a);
+                let m = ease(a);
                 let mut g: [f64; 6] = std::array::from_fn(|i| start[i] + m * (tgt[i] - start[i]));
                 if let Some(c) = *self.cur.lock().unwrap() {
                     g[5] = self.grip_exec(g[5], c.0[5], closing, a5);
@@ -576,6 +586,14 @@ mod tests {
         assert_eq!(rows.last().unwrap()["cmd"][0], 2100);
         assert!(lines.last().unwrap()["end"]["ok"] == true);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ease_is_smooth_and_its_peak_is_known() {
+        let v = |a: f64| (ease(a + 1e-6) - ease(a - 1e-6)) / 2e-6;
+        assert!(ease(0.0).abs() < 1e-12 && (ease(1.0) - 1.0).abs() < 1e-12 && (ease(0.5) - 0.5).abs() < 1e-12);
+        assert!((1..100).all(|i| { let a = i as f64 / 100.0; v(a) >= 0.0 && v(a) <= PEAK + 1e-6 && (v(a) - v(1.0 - a)).abs() < 1e-6 }));
+        assert!((ease(RAMP) - ease(RAMP - 1e-9)).abs() < 1e-6);
     }
 
     #[test]
