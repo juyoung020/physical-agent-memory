@@ -32,11 +32,18 @@ const DOWN_S: f64 = 0.8;
 const GRIP_S: f64 = 1.0;
 const HOLD_S: f64 = 0.4;
 const LOOK_S: f64 = 1.0;
+/// 바라볼 물체 높이(m), 바라보는 자세의 집게 끝이 HOVER 보다 낮아도 되는 만큼(m), 관절이 갈 수 있는 틱
+const LOOK_H: f64 = 0.05;
+const LOOK_LOWER: f64 = 0.03;
+/// 바라보는 방향이 똑바로 아래에서 이만큼(코사인, 25°) 안: 눕혀 보면 물체 가장자리 깊이가 책상 위로 길게 끌려 지도에 번진다
+const LOOK_DOWN: f64 = 0.906;
+const LOOK_TICKS: (f64, f64) = (900.0, 3195.0);
 /// 쉬는 집게 끝 둘레(m): 가장자리(가운데 − 긴 변 절반)가 그 안인 지도 물체는 쉬는 자세를 떠나고 돌아오는 구간에서 뺀다(sweep_path).
 /// 지도 상자는 실제보다 크다(튜브 30 mm 폭이 84 × 99 mm): 가운데만 보면 쉬는 턱에 걸친 큰 상자를 놓친다
 const REST_NEAR: f64 = 0.03;
 /// 회전 관절 부하 상한(0–1000): 보통 40–130, 받침대가 돌아간 사고 때 340 넘음
 const PAN_LOAD: u64 = 220;
+const PAN_STILL: f64 = 100.0;
 /// 쥠: 닫고 멈춘 집게 부하(held.rs 와 같은 값) 또는 빈손 닫힘보다 벌어진 틱
 const HOLD_LOAD: f64 = 150.0;
 /// 물체 자리 오차 검사(m): 지도와 실제의 차이(실물 흰 테이프 5 mm)
@@ -50,7 +57,12 @@ const WALL: f64 = 0.009;
 const MAP_WAIT: f64 = 14.0;
 /// 쉬는 자세 앞 경유점, 책상 위로 든 보기 자세(틱)
 const UP: [f64; 6] = [2048.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0];
-const HOVER: [f64; 6] = [1871.0, 1507.0, 2053.0, 3109.0, 1004.0, 2072.0];
+/// 집게는 GRIP_CLEAR: 이보다 오므리면 움직이는 턱이 깊이 카메라 한쪽 눈을 가려 화면 가운데 깊이가 빈다
+/// (실물 2026-12-22, 이 자세에서 깊이가 나온 화소: 1450 틱 73 %, 1800 60 %, 2072 78 %, 2500 95 %, 2900 95 %)
+const GRIP_CLEAR: f64 = 2500.0;
+const HOVER: [f64; 6] = [1871.0, 1507.0, 2053.0, 3109.0, 1004.0, GRIP_CLEAR];
+/// 집게를 벌리고 오므리는 속도(틱/s)
+const GRIP_SPEED: f64 = 600.0;
 /// 쥐기 · 놓기 구간에서 두 턱 패드가 책상에 들어가도 되는 깊이(m): 턱은 책상 2 mm 위에서 닫고, 닫는 턱이 원호로 책상을 스친다
 const PAD_DESK: f64 = 0.003;
 /// 후보: 기울기(도), 기울기마다 수
@@ -249,7 +261,7 @@ fn timed(from: &[f64; 6], w: &[Way]) -> Vec<(f64, [f64; 6])> {
     let (mut t, mut p) = (0.0, *from);
     w.iter()
         .map(|(n, q)| {
-            let far = (0..5).map(|k| (q[k] - p[k]).abs() / SPEED[k]).fold(0.0, f64::max);
+            let far = (0..5).map(|k| (q[k] - p[k]).abs() / SPEED[k]).fold((q[5] - p[5]).abs() / GRIP_SPEED, f64::max);
             t += match *n {
                 "hold" => HOLD_S,
                 "close" | "open" => GRIP_S,
@@ -299,6 +311,24 @@ fn varied<T, K: std::hash::Hash + Eq>(v: Vec<T>, key: impl Fn(&T) -> K, n: usize
     v.into_iter().take(n).map(|x| x.1).collect()
 }
 
+/// 동작 기록(jsonl)에서 회전 관절이 거의 서 있는 동안(PAN_STILL 틱/s 안)의 가장 큰 부하: 무엇을 밀거나 케이블이 당기는 것.
+/// 빨리 도는 동안의 부하는 도는 데 드는 것이라 뺀다(실물 2026-12-22: 592 틱/s 로 돌 때 224, 걸렸을 때는 거의 선 채 316)
+fn pan_push(trace: &str) -> u64 {
+    let r: Vec<(f64, f64, u64)> = trace
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|r| Some((r["tr"].as_f64()?, r["read"][0].as_f64()?, r["load"][0].as_u64()?)))
+        .collect();
+    (0..r.len())
+        .filter(|&i| {
+            let (a, b) = (r[i.saturating_sub(3)], r[(i + 3).min(r.len() - 1)]);
+            (b.1 - a.1).abs() <= PAN_STILL * (b.0 - a.0)
+        })
+        .map(|i| r[i].2)
+        .max()
+        .unwrap_or(0)
+}
+
 /// 실물로 한 구간. hold: 이 구간에 쥐거나 들고 있는 기억 물체 번호(서보 서버가 상태에 실어 지도가 그 물체를 든 것으로 잡게).
 /// 서보가 서거나 회전 관절 부하가 넘으면 Err
 fn send(arm: &mut Tcp, w: &[Way], off: bool, hold: Option<u64>) -> Result<[f64; 6], String> {
@@ -312,11 +342,70 @@ fn send(arm: &mut Tcp, w: &[Way], off: bool, hold: Option<u64>) -> Result<[f64; 
     if v["ok"] != true {
         return Err(format!("the servo server stopped the arm: {}", v["why"]));
     }
-    let top = v["trace"].as_str().and_then(|p| std::fs::read_to_string(p).ok()).map_or(0, |t| t.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter_map(|r| r["load"][0].as_u64()).max().unwrap_or(0));
+    let top = v["trace"].as_str().and_then(|p| std::fs::read_to_string(p).ok()).map_or(0, |t| pan_push(&t));
     if top > PAN_LOAD {
         return Err(format!("the pan joint load reached {top} (limit {PAN_LOAD}): the arm pushed something or the cable is taut"));
     }
     arm.state()
+}
+
+/// 놓은 자리(가운데 c, 반지름 r)가 손목 화면에 다 들어오는 자세: HOVER 둘레에서 보이는 점이 가장 많고 가장 가까운 것.
+/// 늘 같은 HOVER 로 보면 먼 쪽에 놓은 물체는 화면 밖이라(실물 2026-12-22: 테이프 (308, 209) mm 는 50–66 % 가 화면 밖)
+/// 지도가 놓은 물체를 본 자리에 맞추지 못하고, 다음에 그 어긋난 자리로 집으러 간다
+fn look_at(robot: &Robot, c: [f64; 2], r: f64) -> [f64; 6] {
+    let (w, h) = (640, 480);
+    let intr = robot.intrinsics(w, h);
+    let pts: Vec<V3> = [0.0, LOOK_H]
+        .iter()
+        .flat_map(|&z| (0..8).map(move |k| (k as f64 * std::f64::consts::FRAC_PI_4, z)))
+        .map(|(a, z)| [c[0] + r * a.cos(), c[1] + r * a.sin(), kin::DESK_Z + z])
+        .chain([[c[0], c[1], kin::DESK_Z]])
+        .collect();
+    let low = robot.tcp(&kin::ticks_to_rad(&HOVER)).p[2] - LOOK_LOWER;
+    // 카메라가 아래를 보는 정도(1 = 똑바로 아래): 카메라 틀 −z 가 앞
+    let down = |cam: &kin::Pose| kin::col(&cam.r, 2)[2];
+    let mut best = (0usize, f64::INFINITY, HOVER);
+    for pan in (-14..=14).map(|k| k as f64 * 50.0) {
+        for lift in [-200.0, -100.0, 0.0, 100.0, 200.0] {
+            for elbow in [-200.0, -100.0, 0.0, 100.0, 200.0] {
+                for flex in [-300.0, -200.0, -100.0, 0.0, 100.0] {
+                    let d = [pan, lift, elbow, flex];
+                    let far = (0..4).map(|k| d[k].abs() / SPEED[k]).fold(0.0, f64::max);
+                    let mut q = HOVER;
+                    (0..4).for_each(|k| q[k] += d[k]);
+                    let rad = kin::ticks_to_rad(&q);
+                    if q[..5].iter().any(|t| !(LOOK_TICKS.0..=LOOK_TICKS.1).contains(t)) || robot.tcp(&rad).p[2] < low {
+                        continue;
+                    }
+                    let cam = robot.camera(&rad);
+                    if down(&cam) < LOOK_DOWN {
+                        continue;
+                    }
+                    let n = pts
+                        .iter()
+                        .filter(|p| {
+                            intr.project(&cam, **p).is_some_and(|(u, v, z)| {
+                                // 화면 왼쪽 아래는 벌린 고정 턱이 가린다
+                                (20.0..=620.0).contains(&u) && (15.0..=465.0).contains(&v) && !(u < 190.0 && v > 130.0) && (0.2..0.45).contains(&z)
+                            })
+                        })
+                        .count();
+                    if n > best.0 || (n == best.0 && far < best.1) {
+                        best = (n, far, q);
+                    }
+                }
+            }
+        }
+    }
+    best.2
+}
+
+/// 놓은 뒤: 놓은 자리를 바라보며 LOOK_S 머물고 쉬러 감
+fn after_ways(look: [f64; 6]) -> Vec<Way> {
+    let mut w = home_ways();
+    w[0] = ("look", look);
+    w.insert(1, ("look", look));
+    w
 }
 
 fn home_ways() -> Vec<Way> {
@@ -531,12 +620,14 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
         p.extend_from_slice(w);
         p
     };
+    let look = look_at(&robot, to, o.len.max(o.wid) / 2.0);
+    laps.lap("look");
     let paths: Vec<(pp::Path6, Vec<String>)> = plans
         .iter()
         .map(|p| {
             let mut f = vec![("start", start)];
             f.extend(full(&p.2));
-            f.extend(home_ways());
+            f.extend(after_ways(look));
             sweep_path(&robot, &f, rest_near)
         })
         .collect();
@@ -619,7 +710,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
     let plan_ms = (t0.elapsed().as_secs_f64() * 1e4).round() / 10.0;
     let total = timed(&start, &{
         let mut f = full(w);
-        f.extend(home_ways());
+        f.extend(after_ways(look));
         f
     })
     .last()
@@ -658,10 +749,8 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
         return Err(stop("carry", format!("the object slipped while lifting (gripper tick {g0:.0} → {g1:.0})")));
     }
     send(&mut arm, &w[k("above")..], false, Some(o.id)).map_err(|e| stop("carry", e))?;
-    // 새 자리를 내려다보며 머문 뒤 쉬러 감
-    let mut b = home_ways();
-    b.insert(1, ("look", HOVER));
-    send(&mut arm, &b, true, None).map_err(|e| stop("home", e))?;
+    // 새 자리를 바라보며 머문 뒤 쉬러 감
+    send(&mut arm, &after_ways(look), true, None).map_err(|e| stop("home", e))?;
     out["held"] = json!({"tick": g0, "load": load});
     out["map"] = on_map(&mem, o, to);
     out["total_s"] = json!((t0.elapsed().as_secs_f64() * 10.0).round() / 10.0);
@@ -719,6 +808,35 @@ mod tests {
 
     fn obj(id: u64, name: &str, c: [f64; 2], len: f64, wid: f64) -> Obj {
         Obj { id, name: name.into(), c, yaw: 0.0, len, wid, top: kin::DESK_Z + 0.05, bottom: kin::DESK_Z, state: "seen".into(), ..Default::default() }
+    }
+
+    /// 놓은 자리가 화면에 다 들어온다: HOVER 로는 반이 화면 밖이던 테이프 자리도
+    #[test]
+    fn looks_at_the_place_it_put_the_object() {
+        let mut robot = kin::load(&kin::robot_xml()).unwrap();
+        robot.apply_calib(&crate::calib::default_path()).unwrap();
+        let seen = |q: &[f64; 6], c: [f64; 2], r: f64| {
+            let (cam, intr) = (robot.camera(&kin::ticks_to_rad(q)), robot.intrinsics(640, 480));
+            (0..16).filter(|k| { let a = *k as f64 * std::f64::consts::FRAC_PI_8; intr.project(&cam, [c[0] + r * a.cos(), c[1] + r * a.sin(), kin::DESK_Z]).is_some_and(|(u, v, _)| (0.0..640.0).contains(&u) && (0.0..480.0).contains(&v)) }).count()
+        };
+        println!("HOVER 기울기 {:.0}°", kin::col(&robot.camera(&kin::ticks_to_rad(&HOVER)).r, 2)[2].acos().to_degrees());
+        assert!(seen(&HOVER, [0.308, 0.209], 0.05) < 10);
+        for (c, r) in [([0.308, 0.209], 0.05), ([0.337, 0.139], 0.05), ([0.26, 0.08], 0.085), ([0.225, 0.06], 0.085), ([0.3, -0.04], 0.05)] {
+            let q = look_at(&robot, c, r);
+            let down = kin::col(&robot.camera(&kin::ticks_to_rad(&q)).r, 2)[2];
+            println!("{c:?} {q:?} 보임 {} 기울기 {:.0}°", seen(&q, c, r), down.acos().to_degrees());
+            assert!(seen(&q, c, r) >= 14 && down >= LOOK_DOWN, "{c:?} {q:?}");
+        }
+    }
+
+    /// 빨리 도는 부하는 빼고, 선 채 미는 부하는 본다
+    #[test]
+    fn pan_push_ignores_the_load_of_turning() {
+        let row = |k: usize, pan: f64, load: u64| json!({"tc": k as f64 * 0.02, "cmd": [0], "tr": k as f64 * 0.02, "read": [pan, 0, 0, 0, 0, 0], "load": [load, 0, 0, 0, 0, 0]}).to_string();
+        let turning: Vec<String> = (0..40).map(|k| row(k, 1400.0 + 11.8 * k as f64, 224)).collect();
+        assert_eq!(pan_push(&turning.join("\n")), 0);
+        let stuck: Vec<String> = (0..40).map(|k| row(k, 1400.0 + 0.1 * k as f64, 316)).collect();
+        assert_eq!(pan_push(&stuck.join("\n")), 316);
     }
 
     #[test]
