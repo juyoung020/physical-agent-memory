@@ -269,11 +269,11 @@ pub fn flush_writer() {
     }
 }
 
-/// 스레드 역할: 우선순위(nice)·코어 묶기를 역할마다 정한다(`--threads`).
+/// 스레드 역할: 우선순위(nice)·코어 묶기를 역할마다 정한다.
 /// 한 프로세스의 풀 배치: 전역 rayon 풀(본 스레드 역할), 뒤쪽 풀(점 역할), 위치 프로그램 풀(`slam` 역할, `--slam`),
 /// ONNX Runtime 세션 스레드(추론 역할의 스레드에서 만들어 그 묶음을 물려받음)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code)] // --threads 이름표(reader · rebuild · writer · slam 은 지금 쓰는 자리가 없어 받기만 함)
+#[allow(dead_code)] // reader · rebuild · writer · slam 은 끝 요약(cpu_s)의 이름
 pub enum Role { Main, Reader, Points, Rebuild, Writer, Infer, Slam }
 pub const ROLES: usize = 7;
 pub const ROLE_NAMES: [&str; ROLES] = ["main", "reader", "pts", "rebuild", "writer", "infer", "slam"];
@@ -290,37 +290,17 @@ pub fn layout(r: Role) -> (i32, u64) {
     LAYOUT.get().copied().unwrap_or(NICE)[r as usize]
 }
 
-/// `--threads` 해석. 기본(auto): 코어 4 개 이상이면 처리 루프(main)는 마지막 코어 혼자, 작업 풀(pts 역할) · 추론은 나머지 코어(nice 0).
-/// IMU 읽기 스레드는 따로 SCHED_FIFO 50.
-/// 위치 프로그램(`slam`)은 프로세스 코어 전부(따로 된 프로세스와 같은 자리).
-/// 코어 3 개 이하는 묶지 않는다(nice 로만 나눔: 점·기록 +10, 다시 쌓기 +19). 직접 주기: `main=0:0,pts=5:2-3,rebuild=10:2-3,slam=0:2-3` (역할=nice[:코어 목록]), `none` = 모두 nice 0·묶지 않음
-pub fn set_layout(spec: &str) {
+/// 배치를 정함: 코어 4 개 이상이면 처리 루프(main)는 마지막 코어 혼자(인터럽트 기본 자리 코어 0 을 피함), 작업 풀(pts 역할) · IMU · 추론은 나머지 코어(nice 0).
+/// IMU 읽기 스레드는 따로 SCHED_FIFO 50. 위치 프로그램(`slam`)은 프로세스 코어 전부(따로 된 프로세스와 같은 자리).
+/// 코어 3 개 이하는 묶지 않는다(nice 로만 나눔: 점·기록 +10, 다시 쌓기 +19)
+pub fn set_layout() {
     use common::threads::bits;
     let cpus = allowed_cpus();
     let mut l = NICE;
-    match spec {
-        "none" => l = [(0, 0); ROLES],
-        "auto" => {
-            if cpus.len() >= 4 {
-                // 처리 루프는 마지막 코어 혼자(인터럽트 기본 자리 코어 0 을 피함), 작업 풀 · IMU · 추론은 나머지 코어
-                let n = cpus.len();
-                let (fg, bg) = (bits(&cpus[n - 1..]), bits(&cpus[..n - 1]));
-                l = [(0, fg), (0, fg), (0, bg), (10, bg), (5, bg), (0, bg), (0, 0)];
-            }
-        }
-        s => {
-            for part in s.split(',') {
-                let (name, rest) = part.split_once('=').expect("--threads: 역할=nice[:코어]");
-                let i = ROLE_NAMES.iter().position(|n| *n == name).expect("--threads: 역할 이름(main reader pts rebuild writer infer slam)");
-                let (nice, cores) = rest.split_once(':').map_or((rest, None), |(a, b)| (a, Some(b)));
-                let mut cs = vec![];
-                for r in cores.unwrap_or("").split('+').filter(|x| !x.is_empty()) {
-                    let (a, b) = r.split_once('-').map_or((r, r), |x| x);
-                    cs.extend(a.parse::<usize>().unwrap()..=b.parse::<usize>().unwrap());
-                }
-                l[i] = (nice.parse().unwrap(), bits(&cs));
-            }
-        }
+    if cpus.len() >= 4 {
+        let n = cpus.len();
+        let (fg, bg) = (bits(&cpus[n - 1..]), bits(&cpus[..n - 1]));
+        l = [(0, fg), (0, fg), (0, bg), (10, bg), (5, bg), (0, bg), (0, 0)];
     }
     let _ = LAYOUT.set(l);
     common::info!("스레드 배치(코어 {:?}): {}", cpus, ROLE_NAMES.iter().zip(&l).map(|(n, (ni, m))| format!("{n} nice {ni}{}", if *m == 0 { String::new() } else { format!(" 코어 {m:#x}") })).collect::<Vec<_>>().join(", "));

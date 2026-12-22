@@ -53,15 +53,14 @@ pub fn objects(dir: &Path, mem: &mut maps::Memory) -> Restored {
         }
         // 생김새 기록(DINOv3 프로토타입 · SigLIP2 · 본 방향): 옮겨짐 잇기 · 병합이 재시작 뒤에도 생김새로
         let gallery = std::fs::read(dir.join(format!("objects/O{id}_gallery.bin"))).map(|b| maps::gallery_from(&b)).unwrap_or_default();
-        let name = o["seg_name"].as_str().or(o["name"].as_str()).unwrap_or("object");
         let mut saved = serde_json::Map::new();
         for k in ["rgbd", "shape", "mesh", "emb"] {
             if !o[k].is_null() {
                 saved.insert(k.into(), o[k].clone());
             }
         }
-        mem.restore(id, name, o["state"].as_str().unwrap_or("seen"), pos, ext, o["n_obs"].as_u64().unwrap_or(0) as u32, o["score"].as_f64().unwrap_or(0.0) as f32,
-            v3(&o["moved_from"]["pos"]), &pts, emb, gallery, serde_json::Value::Object(saved));
+        mem.restore(id, o["state"].as_str().unwrap_or("seen"), pos, ext, o["n_obs"].as_u64().unwrap_or(0) as u32, o["score"].as_f64().unwrap_or(0.0) as f32,
+            v3(&o["moved_from"]["pos"]), &pts, gallery, serde_json::Value::Object(saved));
         if out::memory_only() {
             let pre = format!("O{id}_");
             for f in files.iter().filter(|f| f.starts_with(&pre)) {

@@ -25,7 +25,7 @@ pub struct Kf {
     z: std::sync::OnceLock<KfZ>,
     sparse: bool,
     dets: Option<Vec<DetZ>>,
-    /// 점 지도에 넣은 점(거른 뒤 --scene-step 간격 격자의 깊이 mm·색, LZ4): 점 작업 스레드가 채움 → 다시 쌓기는 온 장면 없이 이것만 읽는다
+    /// 점 지도에 넣은 점(거른 뒤 SCENE_STEP 간격 격자의 깊이 mm·색, LZ4): 점 작업 스레드가 채움 → 다시 쌓기는 온 장면 없이 이것만 읽는다
     pub pts: std::sync::OnceLock<Option<PtsZ>>,
 }
 

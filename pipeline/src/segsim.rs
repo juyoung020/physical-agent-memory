@@ -20,9 +20,6 @@ pub struct CachedSeg {
     ran: Option<u64>,
 }
 
-/// 이 폴더의 분할기가 정체 특징도 낸다는 표시: 마스크가 있어도 이 차례의 특징이 없으면 다시 돌린다
-const LOOKS: &str = "looks";
-
 impl CachedSeg {
     pub fn new(dir: &Path, all: bool, make: Make) -> CachedSeg {
         std::fs::create_dir_all(dir).expect("--seg-cache 폴더");
@@ -121,7 +118,7 @@ impl Segmenter for CachedSeg {
         let kept = std::fs::read(&path).ok().and_then(|z| unpack(&z));
         *look = std::fs::read(&look_at).ok().and_then(|b| crate::ident::Feat::unpack(&b));
         let dets = match kept {
-            Some(dets) if look.is_some() || !self.dir.join(LOOKS).exists() => {
+            Some(dets) if look.is_some() => {
                 self.hits += 1;
                 dets
             }
@@ -138,7 +135,6 @@ impl Segmenter for CachedSeg {
                     let mut b = vec![];
                     f.pack(&dets, self.all, &mut b);
                     write(&look_at, &b);
-                    write(&self.dir.join(LOOKS), &[]);
                     *look = crate::ident::Feat::unpack(&b);
                 }
                 write(&path, &pack(&dets));

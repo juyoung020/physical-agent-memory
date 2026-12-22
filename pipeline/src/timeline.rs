@@ -85,7 +85,7 @@ impl Timeline {
         }
         for (id, p, mv) in &cur {
             // 이 장면에서의 이름(없으면 빈칸): 이름만 바뀌면 새로 적지 않고 다음 기록에 실린다
-            let name = mem.objs.iter().find(|o| o.id == *id).and_then(|o| if o.name == "object" { crate::shown_name(o).map(|n| n.0) } else { Some(o.name.clone()) }).unwrap_or_default();
+            let name = mem.objs.iter().find(|o| o.id == *id).and_then(crate::shown_name).map(|n| n.0).unwrap_or_default();
             writeln!(self.out, "{frame},{id},{:.4},{:.4},{:.4},{},{}", p[0], p[1], p[2], name.replace(',', " "), *mv as u8).unwrap();
         }
         self.out.flush().unwrap();
@@ -205,7 +205,7 @@ mod tests {
         let pts: Vec<_> = (0..1000).map(|i| ([0.01 * (i % 10) as f64, 0.01 * (i / 10 % 10) as f64, 0.01 * (i / 100) as f64], [0u8; 3])).collect();
         let mut m = Memory::new(0.006, 0.04);
         let known: Vec<bool> = (0..4).map(|i| {
-            m.update("object", 0.9, &pts, 0.3, i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            m.update(0.9, &pts, 0.3, i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
             super::shown(&m.objs[0])
         }).collect();
         assert_eq!(known, [false, false, true, true]);

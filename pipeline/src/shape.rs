@@ -24,6 +24,9 @@ pub struct Job {
     pub prev: Option<std::sync::Arc<Vec<[f32; 3]>>>,
 }
 
+/// 완성 방향 가설 수(한 배치)
+const YAWS: usize = 4;
+
 mod imp {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -44,13 +47,13 @@ mod imp {
     static STATS: Mutex<(usize, f64, f64)> = Mutex::new((0, 0.0, 0.0));
 
     /// 모델을 올리고 작업 스레드를 띄운다. 실패하면 알리고 끈 채로 둔다
-    pub fn start(model: &Path, yaws: usize, det: bool) {
+    pub fn start(model: &Path, det: bool) {
         let (otx, orx) = channel::<Result<(), String>>();
         let (tx, rx) = channel::<Job>();
         let model = model.to_path_buf();
         let mp = model.clone();
         let spawned = std::thread::Builder::new().name("shape".into()).spawn(move || {
-            let mut c = match infer::complete::Completer::open(&mp, yaws.clamp(1, 8), crate::maps::SHAPE_DW, crate::maps::SHAPE_DH) {
+            let mut c = match infer::complete::Completer::open(&mp, YAWS, crate::maps::SHAPE_DW, crate::maps::SHAPE_DH) {
                 Ok(c) => {
                     let _ = otx.send(Ok(()));
                     c
@@ -60,7 +63,7 @@ mod imp {
                     return;
                 }
             };
-            c.opts.yaws = yaws.clamp(1, 8);
+            c.opts.yaws = YAWS;
             run(c, rx);
         });
         if let Err(e) = spawned {
@@ -69,7 +72,7 @@ mod imp {
         }
         match orx.recv() {
             Ok(Ok(())) => {
-                common::info!("모양 완성: {} (방향 가설 {yaws} 개)", model.display());
+                common::info!("모양 완성: {} (방향 가설 {YAWS} 개)", model.display());
                 *ST.lock().unwrap() = Some(St { tx, det });
             }
             Ok(Err(e)) => common::info!("모양 완성 끔: {e}"),

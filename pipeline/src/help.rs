@@ -16,13 +16,11 @@ INPUT
   --tum <folder>         TUM RGB-D sequence; with --score also A,B,C: sequences that begin alike are replayed together,
                          the common part once, results in <out>/<folder name>
   --slam \"<args>\"        tracker arguments, scenes passed in memory
-  --gt <file>            TUM-format poses for --tum
   --stream-rate R        replay a stream file at R x its recorded speed (0 = as fast as possible, default 0)
   --score                with --tum: write only what the benchmark scorer reads (map_timeline.csv, events.jsonl); no viewer files, no point map
   --no-drop              never drop a scene when the stream runs ahead (replays give the same result every time)
   --live R               TUM input at R x real time
   --loop                 start again when the input ends
-  --no-skip              keep near-duplicate frames
   --every N              map every N-th frame (default: every frame of an arm stream, 5 otherwise)
 
 OUTPUT
@@ -40,25 +38,17 @@ MAP
   --scene-vox m          point map cell (default 0.01; desk: 0.001 live, 0.002 sim)
   --min-depth m          nearest depth used (default 0.2; wrist camera: 0.1)
   --max-depth m          farthest depth used (default 4.0; desk: 1.2)
-  --pts-depth m          farthest depth for the point map (default 4.0)
-  --pts-obs N            frames a point-map cell must be seen in (default 2)
-  --scene-step N         pixel step of the point map (default 4)
-  --scene-every N        scene graph every N keyframes (default 10)
-  --rebuild-every S      rebuild moved map nodes at most every S seconds (default 5, 0 = only at the end)
-  --kf-store-mb MB       memory for kept keyframes
 
 MODELS (found in $ONDEVICE_MODELS or the repository's models/; `pam-arm models` lists them)
   --seg <model>          segmenter: a SAM 3 model folder (default models/sam3, behind RADIO) or none
   --embed <radio|off>    object vectors for names and search (default radio)
   --vocab <file>         name vectors (default vocab/siglip2-g/indoor.voc)
   --structural <file>    wall / floor / ceiling vectors (default vocab/siglip2-g/structural.voc)
-  --vit <safetensors|off>  identity backbone (default models/radio/C-RADIOv4-SO400M/model.safetensors)
+  --vit off              objects without appearance vectors and tracks
   --complete <safetensors|off>  shape completion (default models/complete/adapointr_pcn.safetensors)
-  --complete-yaws N      completion yaw hypotheses (default 4, 1-8)
 
 THREADS AND TIMING
   --pool N               worker pool size (default 3, 8 with --tum)
-  --threads <auto|none|role=nice[:core],...>  thread priority and cores (default auto)
   --rt <roles>           SCHED_FIFO roles (Linux, needs permission)
   --mlock                lock the loaded memory
   --seg-cache <dir>      keep segmentation results (masks, identity features) per photo, or reuse them without a GPU

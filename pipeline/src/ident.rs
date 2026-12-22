@@ -1,12 +1,11 @@
 //! 물체 정체(TrackGraph 식): C-RADIOv4-SO400M 등뼈 패치 특징으로 분할 마스크마다 생김새(프로토타입)를 내고, 장면 사이 마스크 번호(트랙)를 잇는다.
 //!
-//! - 장면마다 등뼈 한 번(gpu::vit, [`features`]: 스트림은 분할 단계 스레드에서 돌려 본 스레드를 막지 않는다). 분할한 장면(키프레임)이 아니면 앞 장면들의 패치 번호를 특징 유사도로 옮겨 온다(전파: 기준 칸 = 마지막
+//! - 등뼈는 분할기가 돌린 RADIO 하나([`from_vit`], 분할 단계 스레드): 분할한 장면(키프레임)마다 앞 장면들의 패치 번호를 특징 유사도로 옮겨 온다(전파: 기준 칸 = 마지막
 //!   키프레임 · 바로 앞 장면, 패치마다 반경 PROP_R 패치 안 위 5 개, 온도 PROP_TEMP 소프트맥스, 번호마다 무게 합).
 //! - 키프레임: 마스크마다 패치 덮인 몫(집게 화소 뺌)으로 특징 평균 → 길이 1 = 프로토타입. 전파된 트랙 마스크와
 //!   점수 = IOU_W · IoU + (1 − IOU_W) · 코사인(IoU ≥ IOU_GATE, 점수 ≥ MATCH_MIN)으로 짝짓고(점수 큰 짝부터), 짝 없는 마스크는 새 트랙.
 //!   트랙 프로토타입은 키프레임에서만 EMA(α = EMA_A, 집게가 많이 가린 마스크는 빼고).
 //! - 짝 없는 트랙은 GRACE 키프레임 동안 남는다(집게 뒤로 가려진 물체가 돌아오면 같은 트랙): 그동안 전파 번호를 이어 간다.
-//! - 트랙은 기억 물체 id 에 묶인다([`Ident::bind`]): 다음 키프레임에 같은 트랙이면 그 물체로 바로(maps::Memory::update 의 힌트).
 //!
 //! PAM_OVERLAY_DIR 이 있으면 키프레임마다 [왼쪽: 장면 안 마스크 번호 색 | 오른쪽: 기억 물체 id 색] 사진(집게 화소는 회색)을 그 폴더에 쓴다.
 use crate::seg::Det;
@@ -14,8 +13,8 @@ use gpu::vit::{Prop, TOPK, Vit};
 use rayon::prelude::*;
 use std::sync::Arc;
 
-/// 전파 반경(패치) · 온도
-const PROP_R: usize = 12;
+/// 전파 반경(모은 격자의 패치, 사진 폭의 약 1/6) · 온도
+const PROP_R: usize = 6;
 const PROP_TEMP: f32 = 0.2;
 /// 짝짓기: IoU 몫 · IoU 문턱 · 점수 문턱
 const IOU_W: f32 = 0.5;
@@ -35,8 +34,6 @@ const COVER: f32 = 0.5;
 pub struct Look {
     /// 트랙 번호(1 부터)
     pub track: u32,
-    /// 트랙이 묶인 기억 물체(앞 키프레임에서)
-    pub hint: Option<u32>,
     /// 생김새 프로토타입(길이 1), 패치가 하나도 안 덮이면 None
     pub proto: Option<Arc<[f32]>>,
     /// 마스크 화소 중 집게 화소 몫
@@ -51,14 +48,12 @@ pub struct Look {
 struct Track {
     id: u32,
     proto: Option<Vec<f32>>,
-    obj: Option<u32>,
     miss: u32,
 }
 
 /// 장면 하나를 마친 정체기 기록(오버레이 · 측정)
 #[derive(Default, Clone, Copy)]
 pub struct Stat {
-    pub ms_vit: f64,
     pub ms_prop: f64,
     /// 이름 · 검색 벡터 풀링(키프레임마다 모든 마스크)
     pub ms_sig: f64,
@@ -74,7 +69,6 @@ pub struct Feat {
     pub top_i: Vec<i32>,
     pub top_s: Vec<f32>,
     pub key: bool,
-    pub ms: f64,
     pub ms_prop: f64,
     /// 마스크마다 SigLIP2-giant 사진 벡터(`Det::id` 차례, `--embed radio`: 분할 단계가 같은 RADIO 의 siglip2-g 머리로 풀링) · 그 시간
     pub sigs: Vec<Option<Arc<[f32]>>>,
@@ -124,7 +118,7 @@ impl Feat {
         (wsum > 0.0).then(|| unit(pr))
     }
 
-    /// [`Feat::pack`] 의 반대. 이 특징을 쓰는 실행은 분할기가 특징을 내는 실행과 같다([`shared`])
+    /// [`Feat::pack`] 의 반대.
     pub fn unpack(b: &[u8]) -> Option<Feat> {
         fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
             let (x, r) = b.split_at_checked(n)?;
@@ -155,8 +149,7 @@ impl Feat {
             let v = f32s(take(b, 4 * m)?);
             sigs.push((m > 0).then(|| v.into()));
         }
-        SHARED.store(true, std::sync::atomic::Ordering::Relaxed);
-        Some(Feat { feat, protos: (n[8] > 0).then_some(protos), top_i, top_s, key: n[4] != 0, ms: 0.0, ms_prop: 0.0, sigs, ms_sig: 0.0, w: n[0], h: n[1], pw: n[2], ph: n[3] })
+        Some(Feat { feat, protos: (n[8] > 0).then_some(protos), top_i, top_s, key: n[4] != 0, ms_prop: 0.0, sigs, ms_sig: 0.0, w: n[0], h: n[1], pw: n[2], ph: n[3] })
     }
 }
 
@@ -189,22 +182,13 @@ impl Feat {
     }
     /// 시험용: 패치 1 개짜리 빈 특징
     pub fn test(w: usize, h: usize) -> Feat {
-        Feat { feat: vec![1.0], protos: None, top_i: vec![], top_s: vec![], key: true, ms: 0.0, ms_prop: 0.0, sigs: vec![], ms_sig: 0.0, w, h, pw: 1, ph: 1 }
+        Feat { feat: vec![1.0], protos: None, top_i: vec![], top_s: vec![], key: true, ms_prop: 0.0, sigs: vec![], ms_sig: 0.0, w, h, pw: 1, ph: 1 }
     }
-}
-
-/// 분할기가 돌린 RADIO(사진을 1152² 로 늘려 돌린 것, 번호 잇기 특징 = dino_v3_7b 머리)가 특징을 내고 있음: 그 장면은 이 특징을 쓰고,
-/// 정체 쪽 등뼈(사진 크기)는 싣지도 돌리지도 않는다(RADIO 한 번이 마스크 · 정체 · 이름을 함께)
-static SHARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub fn shared() -> bool {
-    SHARED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// 분할기가 막 돌린 RADIO(vit, 사진 w × h 를 늘려 돌림)의 번호 잇기 특징 → [`Feat`](분할한 장면 = 키프레임). nref = 그 RADIO 의 기준 칸 수(분할기가 들고 있음)
 /// dets = 그 장면 마스크(`--embed radio` 면 마스크마다 SigLIP2-giant 사진 벡터를 여기서, 분할 단계 스레드가 냄)
 pub fn from_vit(vit: &mut Vit, w: usize, h: usize, sh: &mut Share, dets: &[Det]) -> Option<Feat> {
-    SHARED.store(true, std::sync::atomic::Ordering::Relaxed);
     let c = std::time::Instant::now();
     // 2 × 2 로 모아 길이 1(72 × 72 → 36 × 36): 번호 잇기 · 프로토타입 모두 이 격자. 같은 반경 계산이 1/16
     let (pw, ph, dim) = (vit.pw / POOL, vit.ph / POOL, vit.dim);
@@ -233,14 +217,14 @@ pub fn from_vit(vit: &mut Vit, w: usize, h: usize, sh: &mut Share, dets: &[Det])
             slot.as_mut()?
         }
     };
-    let (top_i, top_s) = prop.step(&feat, sh.nref, PROP_R_POOL, true).unwrap_or_default();
+    let (top_i, top_s) = prop.step(&feat, sh.nref, PROP_R, true).unwrap_or_default();
     sh.nref = 2;
     let ms_prop = c.elapsed().as_secs_f64() * 1e3;
     // 이름 · 검색 벡터: siglip2-g 패치 머리(72 × 72, 모으지 않음)를 마스크마다 풀링
     let c = std::time::Instant::now();
     let sigs = sig_vectors(vit, w, h, dets);
     let ms_sig = c.elapsed().as_secs_f64() * 1e3;
-    Some(Feat { feat, protos: None, top_i, top_s, key: true, ms: 0.0, ms_prop, sigs, ms_sig, w, h, pw, ph })
+    Some(Feat { feat, protos: None, top_i, top_s, key: true, ms_prop, sigs, ms_sig, w, h, pw, ph })
 }
 
 /// RADIO 의 siglip2-g 패치 머리 → 마스크마다 SigLIP2-giant 사진 벡터(`Det::id` 차례, 풀링 머리가 없으면 빈)
@@ -288,77 +272,12 @@ pub struct Share {
     nref: usize,
 }
 
-/// 분할기 특징을 모으는 칸(한 변) · 모은 격자의 번호 잇기 반경(패치, 사진 폭의 약 1/6 = 640 격자 반경 PROP_R 과 같은 넓이)
+/// 분할기 특징을 모으는 칸(한 변)
 const POOL: usize = 2;
-const PROP_R_POOL: usize = 6;
-
-/// 등뼈 모델과 기준 칸 상태(프로세스에 하나): 특징을 내는 쪽(분할 단계 · 본 스레드)이 같은 규칙으로 기준 칸을 채운다
-struct Stage {
-    vit: Vit,
-    nref: usize,
-}
-static STAGE: std::sync::Mutex<Option<Stage>> = std::sync::Mutex::new(None);
-
-/// 등뼈를 싣는다(이미 같은 크기로 실렸으면 그대로) · 기준 칸을 비운다(새 실행). 반환: 실렸나
-pub fn open(path: &str, w: usize, h: usize) -> bool {
-    let mut g = STAGE.lock().unwrap();
-    if !g.as_ref().is_some_and(|s| s.vit.w == w && s.vit.h == h) {
-        *g = match Vit::open(path, w, h) {
-            Ok(v) => {
-                common::info!("물체 생김새 모델 {path}: 패치 {} × {} · {} 차원", v.pw, v.ph, v.dim);
-                Some(Stage { vit: v, nref: 0 })
-            }
-            Err(e) => {
-                common::info!("물체 생김새 모델 끔: {e}");
-                None
-            }
-        };
-    }
-    if let Some(s) = g.as_mut() {
-        s.nref = 0;
-    }
-    g.is_some()
-}
-
-/// 등뼈가 실렸고 이 크기 사진을 받나
-pub fn ready(w: usize, h: usize) -> bool {
-    STAGE.lock().unwrap().as_ref().is_some_and(|s| s.vit.w == w && s.vit.h == h)
-}
-
-/// 사진 한 장 → [`Feat`]. key = 분할한 장면(키프레임). 기준 칸 규칙: 이웃 위 TOPK 를 잰 뒤 키프레임이면 두 칸 모두, 아니면 앞 장면 칸(1)에 이 장면
-pub fn features(rgb: &[u8], w: usize, h: usize, key: bool) -> Option<Feat> {
-    let mut g = STAGE.lock().unwrap();
-    let s = g.as_mut().filter(|s| s.vit.w == w && s.vit.h == h)?;
-    let c = std::time::Instant::now();
-    let feat = match s.vit.run(rgb) {
-        Ok(f) => f.to_vec(),
-        Err(e) => {
-            common::info!("{e}");
-            return None;
-        }
-    };
-    let ms = c.elapsed().as_secs_f64() * 1e3;
-    let c = std::time::Instant::now();
-    let (mut top_i, mut top_s) = (vec![], vec![]);
-    if s.nref > 0
-        && let Ok((ti, ts)) = s.vit.prop(s.nref, PROP_R)
-    {
-        (top_i, top_s) = (ti.to_vec(), ts.to_vec());
-    }
-    let ok = if key { s.vit.keep(0).is_ok() && s.vit.keep(1).is_ok() } else { s.nref > 0 && s.vit.keep(1).is_ok() };
-    if ok {
-        s.nref = 2;
-    }
-    let (pw, ph) = (s.vit.pw, s.vit.ph);
-    Some(Feat { feat, protos: None, top_i, top_s, key, ms, ms_prop: c.elapsed().as_secs_f64() * 1e3, sigs: vec![], ms_sig: 0.0, w, h, pw, ph })
-}
 
 #[derive(Clone)]
 pub struct Ident {
     on: bool,
-    /// 사진 크기 등뼈(정체 쪽): 분할기 특징이 없는 장면이 처음 올 때 싣는다
-    path: Option<String>,
-    opened: bool,
     tracks: Vec<Track>,
     next: u32,
     /// 기준 칸마다 패치 번호(0 = 배경)와 믿음
@@ -372,22 +291,11 @@ pub struct Ident {
     last_kf: Option<(Vec<u8>, usize, usize, Vec<Det>, Vec<u32>, Vec<u8>)>,
 }
 
-/// 모델 기본 자리: C-RADIOv4-SO400M 등뼈 + DINOv3-7B 적응 머리(공식 선생 공간)의 패치 출력을 생김새 · 번호 잇기 특징으로
-pub fn model() -> String {
-    let d = common::models::find("radio/C-RADIOv4-SO400M");
-    format!("{}+{}@dino_v3_7b#dino_v3_7b", d.join("model.safetensors").display(), d.join("adaptors.safetensors").display())
-}
-
 impl Ident {
-    /// path = None 이면 끔(프로토타입 · 트랙 없음). 등뼈 모델은 프로세스에 하나(리셋 · 다시 실행이 다시 쓰고 기준 칸은 비움)
-    pub fn new(path: Option<&str>, _w: usize, _h: usize) -> Ident {
-        if let Some(s) = STAGE.lock().unwrap().as_mut() {
-            s.nref = 0;
-        }
+    /// on = false 면 끔(프로토타입 · 트랙 없음)
+    pub fn new(on: bool) -> Ident {
         Ident {
-            on: path.is_some(),
-            path: path.map(Into::into),
-            opened: false,
+            on,
             tracks: vec![],
             next: 1,
             lab: [vec![], vec![]],
@@ -403,31 +311,18 @@ impl Ident {
         }
     }
 
-    /// 장면 하나. f = 이 장면 특징(분할 단계가 만든 것, None 이면 여기서 [`features`]). dets 가 있으면 키프레임 마스크: 마스크마다 [`Look`](같은 차례).
+    /// 장면 하나. f = 이 장면 특징(분할 단계가 만든 것, 분할하지 않은 장면은 None). dets 가 있으면 키프레임 마스크: 마스크마다 [`Look`](같은 차례).
     /// own = 집게 자기 화소 비트(비면 없음)
     pub fn frame(&mut self, f: Option<Feat>, rgb: &[u8], w: usize, h: usize, own: &[u8], dets: Option<&[Det]>) -> Vec<Look> {
         let none = |dets: Option<&[Det]>| dets.map_or(vec![], |ds| ds.iter().map(|_| Look::default()).collect());
         if !self.on {
             return none(dets);
         }
-        // 분할기 특징이 없는 장면: 분할기가 특징을 내는 실행이면 건너뜀(다른 격자 · 공간을 섞지 않게), 아니면 사진 크기 등뼈를 처음 쓸 때 실어 돌림
-        let f = match f.filter(|f| f.w == w && f.h == h) {
-            Some(f) => Some(f),
-            None if shared() => None,
-            None => {
-                if !self.opened {
-                    self.opened = true;
-                    self.on = self.path.as_deref().is_some_and(|p| open(p, w, h));
-                }
-                if self.on { features(rgb, w, h, dets.is_some()) } else { None }
-            }
-        };
-        let Some(f) = f else {
+        let Some(f) = f.filter(|f| f.w == w && f.h == h) else {
             return none(dets);
         };
         let (pw, ph) = (f.pw, f.ph);
         let np = pw * ph;
-        self.stat.ms_vit += f.ms;
         self.stat.ms_prop += f.ms_prop;
         self.stat.frames += 1;
         // 전파: 기준 칸 패치 번호를 지금 장면으로
@@ -460,7 +355,7 @@ impl Ident {
             }
         }
         let Some(dets) = dets else {
-            // 마스크 없는 장면: 기준 칸 규칙([`features`])대로 번호를 남김(키프레임이었으면 두 칸, 아니면 앞 장면 칸)
+            // 마스크를 쓰지 않는 장면: 기준 칸 규칙대로 번호를 남김(키프레임이었으면 두 칸, 아니면 앞 장면 칸)
             if f.key {
                 self.lab = [self.cur.clone(), self.cur.clone()];
             } else if self.lab[0].len() == np {
@@ -477,7 +372,7 @@ impl Ident {
                     Some(p) => p.get(det.id as usize).cloned().flatten(),
                     None => f.pool(&cv),
                 };
-                (Look { track: 0, hint: None, proto: proto.map(Into::into), jaw: if n > 0 { jaw as f32 / n as f32 } else { 0.0 }, px: n, sig: None }, cv)
+                (Look { track: 0, proto: proto.map(Into::into), jaw: if n > 0 { jaw as f32 / n as f32 } else { 0.0 }, px: n, sig: None }, cv)
             })
             .into_iter()
             .unzip();
@@ -534,7 +429,6 @@ impl Ident {
             (used_d[i], used_t[ti]) = (true, true);
             let t = &mut self.tracks[ti];
             looks[i].track = t.id;
-            looks[i].hint = t.obj;
             t.miss = 0;
             if looks[i].jaw < JAW_MAX
                 && let Some(p) = &looks[i].proto
@@ -548,7 +442,7 @@ impl Ident {
         for (i, l) in looks.iter_mut().enumerate().filter(|(i, _)| !used_d[*i]) {
             let _ = i;
             l.track = self.next;
-            self.tracks.push(Track { id: self.next, proto: l.proto.as_ref().map(|p| p.to_vec()), obj: None, miss: 0 });
+            self.tracks.push(Track { id: self.next, proto: l.proto.as_ref().map(|p| p.to_vec()), miss: 0 });
             self.next += 1;
             used_t.push(true);
         }
@@ -579,13 +473,8 @@ impl Ident {
         looks
     }
 
-    /// 트랙 → 기억 물체 id(관측이 들어간 물체). objs[i] = dets[i] 가 들어간 물체(없으면 None), t = 장면 시각(오버레이 기록)
-    pub fn bind(&mut self, looks: &[Look], objs: &[Option<u32>], t: f64) {
-        for (l, o) in looks.iter().zip(objs) {
-            if let (Some(o), Some(t)) = (o, self.tracks.iter_mut().find(|t| t.id == l.track)) {
-                t.obj = Some(*o);
-            }
-        }
+    /// 오버레이(PAM_OVERLAY_DIR): objs[i] = 마지막 키프레임의 검출 i 가 들어간 물체(없으면 None), t = 장면 시각
+    pub fn overlay(&mut self, objs: &[Option<u32>], t: f64) {
         if let (Some(dir), Some((rgb, w, h, dets, tracks, own))) = (&self.overlay, self.last_kf.take()) {
             write_overlay(&dir.join(format!("kf_{:05}.jpg", self.n_kf)), &rgb, w, h, &dets, objs, &own);
             // 키프레임마다 한 줄: 검출 상자 · 트랙 · 물체(번호 바뀜 재기)
@@ -608,7 +497,7 @@ impl Drop for Ident {
     fn drop(&mut self) {
         let st = self.stat;
         if st.frames > 0 {
-            common::info!("물체 정체: 장면 {} (키프레임 {}) · 등뼈 평균 {:.1} ms · 번호 잇기 평균 {:.2} ms · 이름 벡터 풀링 키프레임당 {:.1} ms · 트랙 {}", st.frames, st.keyframes, st.ms_vit / st.frames as f64, st.ms_prop / st.frames as f64, st.ms_sig / st.keyframes.max(1) as f64, self.next - 1);
+            common::info!("물체 정체: 장면 {} (키프레임 {}) · 번호 잇기 평균 {:.2} ms · 이름 벡터 풀링 키프레임당 {:.1} ms · 트랙 {}", st.frames, st.keyframes, st.ms_prop / st.frames as f64, st.ms_sig / st.keyframes.max(1) as f64, self.next - 1);
         }
     }
 }
@@ -762,6 +651,5 @@ mod tests {
         let p = Feat::unpack(&b).unwrap().protos.unwrap();
         let v = p[3].as_ref().unwrap();
         assert!(p.len() == 4 && p[0].is_none() && (v[0] - 0.894427).abs() < 1e-3 && (v[1] - 0.447214).abs() < 1e-3, "{v:?}");
-        SHARED.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }

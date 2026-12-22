@@ -6,7 +6,7 @@ The 2D mask tracks and the per-object appearance gallery follow TrackGraph (NTNU
 
 ## Backbone
 
-`--vit <spec>` picks the feature model (`--vit off` turns identity off). The default is the backbone with the DINOv3-7B adaptor head, whose per-patch output (the official teacher space, 4096 wide) is the track and appearance feature: `models/radio/C-RADIOv4-SO400M/model.safetensors+…/adaptors.safetensors@dino_v3_7b#dino_v3_7b`. The spec is `<backbone>[+<adaptors>][@<teacher>,…][#<teacher>]`:
+The track and appearance feature is the per-patch output of the DINOv3-7B adaptor head on the C-RADIOv4 backbone (the official teacher space, 4096 wide), taken from the segmenter's own RADIO run ([below](#one-radio-pass-for-masks-and-identity)); `--vit off` turns identity off. `Vit::open` takes a spec `<backbone>[+<adaptors>][@<teacher>,…][#<teacher>]`:
 
 - `<backbone>`: the Hugging Face C-RADIOv4-SO400M `model.safetensors` (backbone only: ViT 1152 wide, 27 blocks, 16 heads of 72).
 - `+<adaptors>`: a safetensors file with the per-teacher adaptor heads, converted by `pam-arm models fetch` from the training checkpoint in the same Hugging Face repository (`c-radio_v4-so400m_half.pth.tar`, read by byte ranges: `state_dict._feature_projections.<teacher>` → `adaptor.<teacher>.feat.*`, `state_dict._heads.<teacher>` → `adaptor.<teacher>.head.*`, F32 → F16, `models/radio/C-RADIOv4-SO400M/adaptors.safetensors`). With it every forward pass also gives, per teacher, the per-patch projection and the summary vector: `siglip2-g` (1536, an attention head: two transformer blocks with layer scale, then an MLP), `dino_v3_7b` (4096), `sam3` (1024). The teacher order is the cls token order (0, 1, 2).
@@ -44,16 +44,13 @@ Deviations from the official usage: none in preprocessing, resolution or the ada
 
 ## One RADIO pass for masks and identity
 
-With the RADIO → SAM 3 segmenter (`seg.rs` `RadioSam3`) the segmenter's RADIO run, the photo stretched to 1152 × 1152, also gives the identity features: its spec selects the `dino_v3_7b` head (`#dino_v3_7b`), and right after the run `ident::from_vit` pools the head's 72 × 72 unit features 2 × 2 into a 36 × 36 grid (mean, unit length again) and propagates track labels on that grid (`gpu::vit::Prop`, `gpu/cuda/prop.cu`, radius 6 patches = the same share of the photo as radius 12 on the 40 × 30 grid) (`SegRaw::look` → `Frame::look`). A photo pixel (x, y) falls in patch (x · 36 / w, y · 36 / h). The identity side then loads and runs no RADIO of its own. When the masks come from a file (`--seg-cache`) identity loads its own RADIO at the photo size (640 × 480, 40 × 30 patches) on first use and runs it on the `look` thread.
+With the RADIO → SAM 3 segmenter (`seg.rs` `RadioSam3`) the segmenter's RADIO run, the photo stretched to 1152 × 1152, also gives the identity features: its spec selects the `dino_v3_7b` head (`#dino_v3_7b`), and right after the run `ident::from_vit` pools the head's 72 × 72 unit features 2 × 2 into a 36 × 36 grid (mean, unit length again) and propagates track labels on that grid (`gpu::vit::Prop`, `gpu/cuda/prop.cu`, radius 6 patches = the same share of the photo as radius 12 on the 40 × 30 grid) (`SegRaw::look` → `Frame::look`). A photo pixel (x, y) falls in patch (x · 36 / w, y · 36 / h). Frames without a segmentation carry no features and leave tracks and records as they are. A mask store (`--seg-cache`) keeps the features beside the masks; a stored frame without them is segmented again.
 
 On the four real recordings with RADIO → SAM 3 masks (stability 0.9, no mask cache):
 
 | | identity features | RADIO passes a frame | identity cost a frame | id switches / object / min (four recordings) | mean |
 |---|---|---|---|---|---|
-| shared (default) | segmenter's 1152² pass, 72 × 72 | 1 | propagation 68–70 ms (11.6–11.9 ms after pooling to 36 × 36) | 1.33 · 3.02 · 1.49 · 0.47 | 1.58 |
-| own | second RADIO at 640 × 480, 40 × 30 | 2 | RADIO 257–294 ms + propagation 16–18 ms, +1.2 GB GPU | 1.13 · 2.67 · 0.99 · 0.44 | 1.31 |
-
-The shared pass switches ids slightly more often (1.58 vs 1.31 a minute per object) and saves a second RADIO (about 270 ms a frame on the busy GPU) and 1.2 GB of GPU memory; it is the default because one RADIO pass is what the live pipeline can afford.
+| shared | segmenter's 1152² pass, 72 × 72 | 1 | propagation 68–70 ms (11.6–11.9 ms after pooling to 36 × 36) | 1.33 · 3.02 · 1.49 · 0.47 | 1.58 |
 
 ## Names from the same RADIO pass
 

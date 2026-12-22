@@ -625,8 +625,6 @@ const PIECE_GROW: f64 = 1.3;
 #[derive(Clone)]
 pub struct Obj {
     pub id: u32,
-    pub name: String,
-    pub votes: FastMap<String, f32>,
     pub score: f32,
     pub n_obs: u32,
     pub first_pos: V3,
@@ -694,9 +692,8 @@ pub struct Obj {
     /// 점 칸(OBJ_VOX). 다시 쌓기 중간 상태(Memory 복사)와 나눠 쓰고, 바꿀 때 나눠 쓰는 중이면 그때 복사(Arc::make_mut)
     pub cells: std::sync::Arc<FastMap<u64, OV>>,
     pub support: FastMap<u64, u32>, // 굵은 칸 → 본 관측 수
-    pub crop: Option<Crop>, // 이긴 이름으로 검출된 관측 중 가장 크게 본 장면
+    pub crop: Option<Crop>, // 가장 크게 본 장면
     pub crop_area: u32,
-    pub crop_name: String, // 사진을 낸 관측의 검출 이름
     pub crop_ver: u32, // 사진이 바뀔 때마다 +1(뷰어는 이게 바뀔 때만 다시 받음)
     pub dirty: bool,
     pub stamp: u32,
@@ -725,8 +722,6 @@ pub struct Obj {
     solid: std::sync::OnceLock<FastSet<u64>>,
     /// 날 점 칸이 축마다 어느 번호에 몇 개인지: 처음 쓸 때 만들고, 관측이 더한 칸은 이어 세고, 다른 까닭으로 칸이 바뀌면 비운다
     span: std::sync::OnceLock<Span>,
-    /// 사진 벡터: 그 물체 사진 벡터들의 평균 방향(길이 1). 사진 벡터 스레드가 만든 것을 나눠 씀(복사 없음)
-    emb: Option<std::sync::Arc<[f32]>>,
     /// 생김새 기록(시점마다 하나, 최대 GALLERY_MAX): 등뼈 프로토타입 + 같은 때의 SigLIP2 벡터 + 본 방향. 병합 · 옮겨짐 잇기의 생김새
     pub gallery: Vec<Rec>,
     /// 중심 칸(Memory::centers 의 키)
@@ -927,8 +922,6 @@ pub struct Memory {
     centers: CenterGrid,
     /// 물체 id → objs 자리
     at: FastMap<u32, u32>,
-    /// 사진 벡터 스레드에서 마지막으로 가져온 순번(embed::fresh_since)
-    emb_gen: u64,
     /// 바닥(책상) 칸(BARE_CELL, 가로) → 그 칸을 처음 맨바닥으로 본 장면(n_seg): 새 물체가 전에 비어 있던 자리에 나타났는지(옮겨짐 잇기)
     bare: FastMap<(i32, i32), u32>,
     /// 빠른 사라짐(옛 자리가 센서 깊이로 한두 장 비고, 다른 자리에 생김새가 맞는 새 물체가 있어 바로 gone 으로 둔 물체 id): 잇기에서 관측을 더 기다리지 않음
@@ -953,7 +946,7 @@ pub struct Memory {
 
 impl Memory {
     pub fn new(vox: f64, sup: f64) -> Memory {
-        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), fast_gone: FastSet::default(), vacated: vec![], clock: 0.0, settled: false, owns: vec![], now: 0.0, intr_bg: None, desk: None, hold_seq: 0 }
+        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), bare: FastMap::default(), fast_gone: FastSet::default(), vacated: vec![], clock: 0.0, settled: false, owns: vec![], now: 0.0, intr_bg: None, desk: None, hold_seq: 0 }
     }
 
     /// objs 자리가 바뀐 뒤(지우기) id → 자리 표를 다시
@@ -1085,16 +1078,16 @@ impl Memory {
     /// 검출 하나를 제 기록을 찾아 더함: 이 장면에 먼저 넣은 검출들과는 마스크가 겹치지 않는 것으로 봄. 반환: 물체 번호
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn update(&mut self, name: &str, score: f32, pts: &[(V3, [u8; 3])], dist: f32, stamp: f64,
+    pub fn update(&mut self, score: f32, pts: &[(V3, [u8; 3])], dist: f32, stamp: f64,
                   crop_area: u32, crop: impl FnOnce() -> Crop, cam: Option<V3>, look: Option<&crate::ident::Look>) -> u32 {
         let obs = Obs::new(pts, self.sup);
         let to = self.record_of(&Det { pts, obs: &obs, dist: dist as f64, look }, &|id| (self.objs[self.at[&id] as usize].segs.last() == Some(&self.n_seg)).then_some((0, crate::same::SHARE_N)));
-        self.update_obs(to, name, score, pts, &obs, dist, stamp, crop_area, crop, cam, look)
+        self.update_obs(to, score, pts, &obs, dist, stamp, crop_area, crop, cam, look)
     }
 
     /// 한 관측(마스크 안 세계 점·색, 카메라 거리)을 기록 `to`(없으면 새 물체)에 더한다. 사진(crop)은 넓이(crop_area)가 지금 사진보다 클 때만 만든다. 반환: 물체 번호
     #[allow(clippy::too_many_arguments)]
-    pub fn update_obs(&mut self, to: Option<u32>, name: &str, score: f32, pts: &[(V3, [u8; 3])], obs: &Obs, dist: f32, stamp: f64,
+    pub fn update_obs(&mut self, to: Option<u32>, score: f32, pts: &[(V3, [u8; 3])], obs: &Obs, dist: f32, stamp: f64,
                       crop_area: u32, crop: impl FnOnce() -> Crop, cam: Option<V3>, look: Option<&crate::ident::Look>) -> u32 {
         let Obs { c, ext, keys: ckeys } = obs;
         let (c, ext) = (*c, *ext);
@@ -1105,10 +1098,10 @@ impl Memory {
                 let id = self.next;
                 let g = gcell(&c);
                 self.objs.push(Obj {
-                    id, name: name.into(), votes: FastMap::default(), score: 0.0, n_obs: 0, first_pos: c, pos: c,
+                    id, score: 0.0, n_obs: 0, first_pos: c, pos: c,
                     extent: ext, last_seen: stamp, first_t: stamp, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_by: "", moving: None, known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
-                    crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![], nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
-                    mdirty: true, solid: Default::default(), span: Default::default(), emb: None, gallery: vec![], gcell: g, look_seg: 0, seen_c: c, seen_t: stamp,
+                    crop: None, crop_area: 0, crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![], nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
+                    mdirty: true, solid: Default::default(), span: Default::default(), gallery: vec![], gcell: g, look_seg: 0, seen_c: c, seen_t: stamp,
                     views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), restored: None,
                 });
                 self.centers.add(g, id);
@@ -1196,7 +1189,6 @@ impl Memory {
                 *b.support.entry(k).or_insert(0) += 1;
             }
         }
-        *o.votes.entry(name.into()).or_insert(0.0) += score;
         o.n_obs += 1;
         o.score = o.score.max(score);
         o.last_seen = stamp;
@@ -1241,11 +1233,10 @@ impl Memory {
             o.pos = c;
             o.extent = ext;
         }
-        // 사진: 물체 이름(투표 1 위)으로 검출된 관측이 다른 이름 관측보다 먼저, 그다음 넓이(옆 물체 검출이 들어와도 그 사진이 남지 않게)
-        if (name == o.name, crop_area) > (o.crop_name == o.name, o.crop_area) {
+        // 사진: 가장 크게 본 것
+        if o.crop.is_none() || crop_area > o.crop_area {
             o.crop_area = crop_area;
             o.crop = Some(crop());
-            o.crop_name = name.into();
             o.crop_ver += 1;
         }
         if first {
@@ -1275,11 +1266,10 @@ impl Memory {
             if !near_enough(a, b) {
                 continue;
             }
-            let it = inter(a, b);
-            if !same_thing(a, b, it, self.vox) {
+            if !same_thing(a, b, self.vox) {
                 continue;
             }
-            common::info!("merge(obs): {}#{}({} 회) + {}#{}({} 회) 겹친 칸 {it} / {} · {}, 생김새 {}", a.name, a.id, a.n_obs, b.name, b.id, b.n_obs, a.support.len(), b.support.len(),
+            common::info!("merge(obs): #{}({} 회) + #{}({} 회) 칸 {} · {}, 생김새 {}", a.id, a.n_obs, b.id, b.n_obs, a.support.len(), b.support.len(),
                 look_cos(a, b).map_or("-".into(), |c| format!("{c:.2}")));
             let (lo, hi) = (i.min(j), i.max(j));
             let (keep, drop) = if keeps_id(&self.objs[lo], &self.objs[hi]) { (lo, hi) } else { (hi, lo) };
@@ -1293,7 +1283,7 @@ impl Memory {
     }
 
     /// 잠깐 잡혔다 사라진 검출 지우기: 두 번 이하로 보였고 3 초 넘게 다시 안 보인 물체(한두 장면의 잘못된 검출이 화면을 어지럽힘)
-    /// 다시 쌓은 물체에 옛 물체의 id 를 물려준다(크기 절반 + 15 cm 안에서 같은 이름 먼저, 그다음 가장 가까운 것, 한 번씩만).
+    /// 다시 쌓은 물체에 옛 물체의 id 를 물려준다(크기 절반 + 15 cm 안에서 가장 가까운 것, 한 번씩만).
     /// 뷰어는 같은 물체를 계속 같은 것으로 보고(선택 유지), 사진이 그대로면 PNG 세 장을 다시 짜지·받지 않는다.
     /// 판 번호(stamp·crop_ver)는 옛 값에서 이어 가 뷰어가 바뀐 파일을 다시 받는다. 짝이 없는 물체는 받은 id 그대로.
     pub fn adopt_ids(&mut self, old: &Memory) -> usize {
@@ -1302,16 +1292,15 @@ impl Memory {
         let mut n = 0;
         for (oi, o) in self.objs.iter_mut().enumerate() {
             let reach = 0.5 * o.extent.iter().cloned().fold(0.0, f64::max) + 0.15;
-            // 이름은 다시 쌓으면 표가 달리 갈려 바뀌기도 한다(모니터 → 책상): 위치로 짝짓고 같은 이름을 먼저
             let best = old
                 .objs
                 .iter()
                 .enumerate()
                 .filter(|(j, _)| !taken[*j])
-                .map(|(j, p)| (j, p.name != o.name, crate::geom::norm(&crate::geom::sub(&p.pos, &o.pos))))
-                .filter(|&(_, _, d)| d < reach)
-                .min_by(|a, b| (a.1, a.2).partial_cmp(&(b.1, b.2)).unwrap());
-            let Some((j, _, _)) = best else { continue };
+                .map(|(j, p)| (j, crate::geom::norm(&crate::geom::sub(&p.pos, &o.pos))))
+                .filter(|&(_, d)| d < reach)
+                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+            let Some((j, _)) = best else { continue };
             taken[j] = true;
             adopted[oi] = true;
             let p = &old.objs[j];
@@ -1321,14 +1310,8 @@ impl Memory {
             // (fr1_desk: mouse · teddy bear → glove · pillow). 실시간 사진은 보관 장면을 포함한 모든 장면 가운데 가장 크게 본 것이라 더 작지 않다
             if p.crop.is_some() {
                 (o.crop, o.crop_area, o.crop_ver, o.crop_saved) = (p.crop.clone(), p.crop_area, p.crop_ver, p.crop_saved);
-                o.crop_name = p.crop_name.clone();
             } else {
                 (o.crop_ver, o.crop_saved) = (p.crop_ver + 1, p.crop_saved);
-            }
-            // 사진 벡터는 id 에 딸림: 옛 물체의 것을 이어받고 다음 병합에서 이웃과 다시 견줌
-            if p.emb.is_some() {
-                o.emb = p.emb.clone();
-                o.mdirty = true;
             }
             // 완성 모양: 다시 쌓은 물체에 아직 없으면 옛 것을 이어받음(점이 늘면 다시 완성). 판 번호는 이어 감
             if o.shape.is_none() && p.shape.is_some() {
@@ -1348,14 +1331,11 @@ impl Memory {
         *next = (*next).max(old.next);
         let held: FastSet<u32> = objs.iter().zip(&adopted).filter(|(_, a)| **a).map(|(o, _)| o.id).collect();
         for (o, _) in objs.iter_mut().zip(&adopted).filter(|(o, a)| !**a && held.contains(&o.id)) {
-            common::info!("id 겹침: {}#{} → #{}", o.name, o.id, *next);
+            common::info!("id 겹침: #{} → #{}", o.id, *next);
             o.id = *next;
             *next += 1;
-            o.emb = None; // 사진 벡터는 옛 id 에 딸림: 사진을 다시 쓰면 새 id 로 다시 냄
             (o.dirty, o.cells_saved, o.crop_saved) = (true, 0, o.crop_ver.wrapping_add(1));
         }
-        // 옛 기억이 마지막으로 가져온 뒤의 사진 벡터부터 이어 가져옴
-        self.emb_gen = old.emb_gen;
         self.reindex();
         n
     }
@@ -1364,7 +1344,7 @@ impl Memory {
     /// 읽어 온 물체끼리는 한 장면에 따로 검출된 것으로 적어(장면 RESTORED_SEGS) 다시 합치지 않는다(지난 실행에서 따로 남은 물체).
     /// 새 실행의 장면 번호는 그 뒤부터([`Memory::restored_done`])
     #[allow(clippy::too_many_arguments)]
-    pub fn restore(&mut self, id: u32, name: &str, state: &str, pos: V3, extent: V3, n_obs: u32, score: f32, moved_from: Option<V3>, pts: &[([f32; 3], [u8; 3])], emb: Option<std::sync::Arc<[f32]>>, gallery: Vec<Rec>, saved: serde_json::Value) {
+    pub fn restore(&mut self, id: u32, state: &str, pos: V3, extent: V3, n_obs: u32, score: f32, moved_from: Option<V3>, pts: &[([f32; 3], [u8; 3])], gallery: Vec<Rec>, saved: serde_json::Value) {
         let n_obs = n_obs.max(WEAK_OBS);
         let mut cells: FastMap<u64, OV> = FastMap::default();
         let mut support: FastMap<u64, u32> = FastMap::default();
@@ -1374,13 +1354,11 @@ impl Memory {
             support.insert(key(&q, self.sup), n_obs);
         }
         let g = gcell(&pos);
-        let mut votes = FastMap::default();
-        votes.insert(name.to_string(), score.max(0.01));
         let state = if state == "seen" { "seen" } else { "gone" };
         self.objs.push(Obj {
-            id, name: name.into(), votes, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", moving: None, known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
-            crop: None, crop_area: 0, crop_name: name.into(), crop_ver: 0, dirty: true, stamp: 1, n_pts: pts.len(), crop_saved: 0, cells_saved: pts.len(), saved_t: 0.0, last_seg: RESTORED_SEGS[APART_N - 1], segs: RESTORED_SEGS.to_vec(), nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
-            mdirty: false, solid: Default::default(), span: Default::default(), emb, gallery, gcell: g, look_seg: RESTORED_SEGS[APART_N - 1], seen_c: pos, seen_t: 0.0,
+            id, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", moving: None, known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
+            crop: None, crop_area: 0, crop_ver: 0, dirty: true, stamp: 1, n_pts: pts.len(), crop_saved: 0, cells_saved: pts.len(), saved_t: 0.0, last_seg: RESTORED_SEGS[APART_N - 1], segs: RESTORED_SEGS.to_vec(), nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
+            mdirty: true, solid: Default::default(), span: Default::default(), gallery, gcell: g, look_seg: RESTORED_SEGS[APART_N - 1], seen_c: pos, seen_t: 0.0,
             views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), restored: Some(std::sync::Arc::new(saved)),
         });
         for k in support.keys() {
@@ -1445,16 +1423,16 @@ impl Memory {
         }
         for (o, _) in self.objs.iter().zip(&del).filter(|(_, d)| **d) {
             if container_floor(o, &self.objs) {
-                common::info!("floor: {}#{} 관측 {} 높이 {:.0} mm 자리 {:?}: 더 높은 물체 안 바닥", o.name, o.id, o.n_obs, o.extent[2] * 1000.0, o.pos.map(|x| (x * 1000.0).round()));
+                common::info!("floor: #{} 관측 {} 높이 {:.0} mm 자리 {:?}: 더 높은 물체 안 바닥", o.id, o.n_obs, o.extent[2] * 1000.0, o.pos.map(|x| (x * 1000.0).round()));
             }
             if desk_patch(o) {
-                common::info!("desk: {}#{} 관측 {} 책상 생김새 {:.2} 높이 {:.0} mm 자리 {:?}", o.name, o.id, o.n_obs, o.desk_sum / o.desk_n as f32, o.extent[2] * 1000.0, o.pos.map(|x| (x * 1000.0).round()));
+                common::info!("desk: #{} 관측 {} 책상 생김새 {:.2} 높이 {:.0} mm 자리 {:?}", o.id, o.n_obs, o.desk_sum / o.desk_n as f32, o.extent[2] * 1000.0, o.pos.map(|x| (x * 1000.0).round()));
             }
             if bare_top(o) && !container_floor(o, &self.objs) {
-                common::info!("bare: {}#{} 떠난 물체 자리에 드러난 받침 면 높이 {:.0} mm 자리 {:?}", o.name, o.id, o.extent[2] * 1000.0, o.pos.map(|x| (x * 1000.0).round()));
+                common::info!("bare: #{} 떠난 물체 자리에 드러난 받침 면 높이 {:.0} mm 자리 {:?}", o.id, o.extent[2] * 1000.0, o.pos.map(|x| (x * 1000.0).round()));
             }
             if ghost(o) {
-                common::info!("ghost: {}#{} {} 관측 {} 장면 {} 빈 {} 닿음 {} 자리 {:?}", o.name, o.id, o.state, o.n_obs, o.segs.len(), o.vis_free, o.vis_hit, o.pos.map(|x| (x * 1000.0).round()));
+                common::info!("ghost: #{} {} 관측 {} 장면 {} 빈 {} 닿음 {} 자리 {:?}", o.id, o.state, o.n_obs, o.segs.len(), o.vis_free, o.vis_hit, o.pos.map(|x| (x * 1000.0).round()));
             }
             // 책상 · 받침 면 조각이었으면 점은 점 지도로 돌아가고, 헛것 · 스친 것이면 버린다
             let back = (container_floor(o, &self.objs) || desk_patch(o) || bare_top(o)).then_some(o.pose);
@@ -1791,7 +1769,6 @@ impl Memory {
     /// 바뀐 물체(mdirty: 점 추가 · 사진 벡터 도착 · 상태 · 위치 변화)와 그 이웃만 본다 — 안 바뀐 두 물체는 지난번에 안 맞았으면 지금도 안 맞는다.
     /// 합친 뒤 사라진 물체와 새로 생긴 닮은 물체를 옮겨짐으로 잇는다([`Memory::link_moved`]). 반환: 합친 수
     pub fn merge_pass(&mut self) -> usize {
-        self.sync_emb();
         let n = self.merge_dirty();
         self.link_moved();
         n
@@ -1808,23 +1785,6 @@ impl Memory {
             }
         }
         self.merge_dirty()
-    }
-
-    /// 사진 벡터 스레드가 지난번 뒤에 새로 낸 벡터(물체마다 평균 방향)를 물체에 넣는다(바뀐 물체만, 잠금 한 번).
-    /// 아직 SigLIP2 반쪽이 빈 생김새 기록에도 채운다(같은 물체를 같은 무렵 본 사진의 벡터)
-    fn sync_emb(&mut self) {
-        let (g, fresh) = crate::embed::fresh_since(self.emb_gen);
-        self.emb_gen = g;
-        for (id, v) in fresh {
-            if let Some(&i) = self.at.get(&id) {
-                let o = &mut self.objs[i as usize];
-                for r in o.gallery.iter_mut().filter(|r| r.sig.is_none()) {
-                    r.sig = Some(v.clone());
-                }
-                o.emb = Some(v);
-                o.mdirty = true;
-            }
-        }
     }
 
     /// 바뀐 물체마다 칸 색인으로 칸을 함께 지지하는 물체(겹친 칸 수까지)를, 사진 벡터나 맞닿음 규칙이 있으면 중심 칸으로 가까운 물체를
@@ -1852,11 +1812,11 @@ impl Memory {
             let mut pairs: Vec<(usize, usize)> = common::rt::each(dirty.len(), 1, |q| {
                     let i = dirty[q];
                     let a = &this.objs[i];
-                    let mut cnt: FastMap<u32, u32> = FastMap::default();
+                    let mut near: FastSet<u32> = FastSet::default();
                     for k in a.support.keys() {
                         this.index.each(*k, |id| {
                             if id != a.id {
-                                *cnt.entry(id).or_insert(0) += 1;
+                                near.insert(id);
                             }
                         });
                     }
@@ -1865,19 +1825,19 @@ impl Memory {
                         let r = crate::geom::norm(&a.extent) / 2.0 + max_en / 2.0 + 0.1;
                         this.centers.near(&a.pos, r, |id| {
                             if id != a.id {
-                                cnt.entry(id).or_insert(0);
+                                near.insert(id);
                             }
                         });
                     }
                     let mut out = vec![];
-                    for (&id, &inter) in &cnt {
+                    for &id in &near {
                         let j = this.at[&id] as usize;
                         // 둘 다 바뀐 짝은 앞 자리 쪽에서 한 번만
                         if dead[j] || (round[j] && j < i) {
                             continue;
                         }
                         let b = &this.objs[j];
-                        if near_enough(a, b) && same_thing(a, b, inter as usize, this.vox) {
+                        if near_enough(a, b) && same_thing(a, b, this.vox) {
                             out.push((i.min(j), i.max(j)));
                         }
                     }
@@ -1973,9 +1933,6 @@ impl Memory {
                 std::collections::hash_map::Entry::Occupied(mut e) => *e.get_mut() += v,
             }
         }
-        for (k, v) in std::mem::take(&mut b.votes) {
-            *a.votes.entry(k).or_insert(0.0) += v;
-        }
         a.n_obs += b.n_obs;
         (a.vis_free, a.vis_hit) = (a.vis_free.max(b.vis_free), a.vis_hit.max(b.vis_hit));
         a.segs.extend(std::mem::take(&mut b.segs));
@@ -1998,12 +1955,10 @@ impl Memory {
         if a.moved_from.is_none() {
             (a.moved_from, a.moved_by) = (b.moved_from, b.moved_by);
         }
-        // 사진: 합친 투표 1 위 이름으로 검출된 사진을 먼저, 그다음 넓이
-        let win = a.votes.iter().max_by(|x, y| x.1.partial_cmp(y.1).unwrap()).map(|x| x.0.clone()).unwrap_or_default();
-        if b.crop.is_some() && (b.crop_name == win, b.crop_area) > (a.crop.is_some() && a.crop_name == win, a.crop_area) {
+        // 사진: 더 크게 본 것
+        if b.crop.is_some() && (a.crop.is_none() || b.crop_area > a.crop_area) {
             a.crop_area = b.crop_area;
             a.crop = b.crop.take();
-            a.crop_name = std::mem::take(&mut b.crop_name);
             a.crop_ver = a.crop_ver.max(b.crop_ver) + 1;
         } else if a.crop.is_some() {
             a.crop_ver += 1; // 병합 뒤 합친 물체의 가장 큰 사진으로 사진 벡터를 한 번 더(이름을 합친 물체로 다시 고름)
@@ -2081,10 +2036,8 @@ impl Memory {
                 (o.ctr, o.size) = (o.pos, o.extent);
             }
         }
-        let name = o.votes.iter().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|x| x.0.clone()).unwrap_or_default();
-        // 위치 · 크기 · 이름은 병합 규칙이 보는 값: 바뀌면 다음 병합에서 이웃과 다시 견줌
-        if before != (o.pos, o.extent) || name != o.name {
-            o.name = name;
+        // 위치 · 크기는 병합 규칙이 보는 값: 바뀌면 다음 병합에서 이웃과 다시 견줌
+        if before != (o.pos, o.extent) {
             o.mdirty = true;
             self.moved(i);
         }
@@ -2132,9 +2085,9 @@ impl Memory {
         // 센서 깊이(RGB-D): 깊이 모델과 달리 있는 물체를 통째로 책상 깊이로 메우며 깜빡이지 않음
         let sensor = depth.sensor();
         let Memory { objs, index, .. } = self;
-        // 이 장면에 검출된 물체 상자(이름 · 중심 · 크기): 검출이 닿은 자리의 물체는 사라지지 않는다(모델 깊이가 가까이서 물체를 몇 cm 밀어
+        // 이 장면에 검출된 물체 상자(중심 · 크기): 검출이 닿은 자리의 물체는 사라지지 않는다(모델 깊이가 가까이서 물체를 몇 cm 밀어
         // 놓아 검출이 옆 조각에 붙어도, 그 자리에 물체가 보였다)
-        let det: Vec<(String, V3, V3)> = objs.iter().filter(|o| seen.contains(&o.id)).map(|o| (o.name.clone(), o.pos, o.extent)).collect();
+        let det: Vec<(V3, V3)> = objs.iter().filter(|o| seen.contains(&o.id)).map(|o| (o.pos, o.extent)).collect();
         // 재기는 물체끼리 상관없어 나란히, 판정 · 칸 지우기는 아래에서 차례대로.
         // cls: 칸마다 판정(칸 키, 상자 안, 빔이면 true · 닿음이면 false)
         struct Gaze {
@@ -2231,7 +2184,7 @@ impl Memory {
             // 센서 깊이로 빈 자리가 뚜렷하면 옆 물체 상자가 귀퉁이만 닿은 것은 그 물체를 본 것이 아니다(조금 옮긴 물체의 새 상자가 옛 상자와 겹침):
             // 중심이 검출 상자 안일 때만 닿음
             let clear = sensor && n >= ABSENT_PTS && free * 10 >= n * 7;
-            let touched = det.iter().any(|d| (0..3).all(|j| (d.1[j] - o.pos[j]).abs() <= 0.5 * (d.2[j] + if clear { 0.0 } else { o.extent[j] }) + DET_TOUCH));
+            let touched = det.iter().any(|d| (0..3).all(|j| (d.0[j] - o.pos[j]).abs() <= 0.5 * (d.1[j] + if clear { 0.0 } else { o.extent[j] }) + DET_TOUCH));
             let unseen = !seen.contains(&o.id) && !touched;
             let hit = n - free;
             if n >= ABSENT_PTS {
@@ -2265,7 +2218,7 @@ impl Memory {
                     if o.absent_run >= if covered { ABSENT_NEED as u32 } else { LOW_NEED } {
                         o.state = "carried"; // 가만히 선 카메라 앞에서 없어짐: 누가 옮김(CARRY_S 뒤 gone)
                         o.off_t = t;
-                        common::info!("{}: {}#{} 낮은 물체 빈 자리 {} 장(칸 {low}, 깊이 +{:.1} / {:.1} mm)", o.state, o.name, o.id, o.absent_run, low_past / low as f64 * 1e3, low_gap / low as f64 * 1e3);
+                        common::info!("{}: #{} 낮은 물체 빈 자리 {} 장(칸 {low}, 깊이 +{:.1} / {:.1} mm)", o.state, o.id, o.absent_run, low_past / low as f64 * 1e3, low_gap / low as f64 * 1e3);
                         o.mdirty = true;
                     }
                 }
@@ -2279,7 +2232,7 @@ impl Memory {
                     }
                     if o.absent >= LOW_NEED as f32 && o.absent_spread {
                         (o.state, o.off_t, o.mdirty) = ("gone", t, true);
-                        common::info!("gone: {}#{} 낮은 물체 빈 자리 {} 장(칸 {low}, 깊이 +{:.1} / {:.1} mm, 두 자리)", o.name, o.id, o.absent, low_past / low as f64 * 1e3, low_gap / low as f64 * 1e3);
+                        common::info!("gone: #{} 낮은 물체 빈 자리 {} 장(칸 {low}, 깊이 +{:.1} / {:.1} mm, 두 자리)", o.id, o.absent, low_past / low as f64 * 1e3, low_gap / low as f64 * 1e3);
                     }
                 }
             } else if !unseen || n < ABSENT_PTS {
@@ -2308,7 +2261,7 @@ impl Memory {
                     // 가만히 선 카메라 앞에서 없어진 것(here)도 누가 옮긴 것이므로 carried
                     o.state = if taken || here { "carried" } else { "gone" };
                     o.off_t = t;
-                    common::info!("{}: {}#{} 빈 자리 {} 장(빔 {free} / {n} 칸, {})", o.state, o.name, o.id, o.absent, if here { "같은 자리 바뀜" } else { "두 자리" });
+                    common::info!("{}: #{} 빈 자리 {} 장(빔 {free} / {n} 칸, {})", o.state, o.id, o.absent, if here { "같은 자리 바뀜" } else { "두 자리" });
                     o.mdirty = true; // 사라진 물체가 낀 짝은 규칙이 다름
                 }
             } else if hit * 2 >= n {
@@ -2345,7 +2298,7 @@ impl Memory {
                 carve_cells(o, &del, index, vox, sup, floor_z);
                 if o.off_desk() {
                     o.off_t = t;
-                    common::info!("gone: {}#{} 바닥 위 칸이 모두 빈 곳으로 보임", o.name, o.id);
+                    common::info!("gone: #{} 바닥 위 칸이 모두 빈 곳으로 보임", o.id);
                 }
             }
         }
@@ -2358,11 +2311,10 @@ impl Memory {
             let o = &mut self.objs[i];
             (o.state, o.off_t, o.mdirty) = ("gone", t, true);
             self.fast_gone.insert(o.id);
-            common::info!("gone: {}#{} 빈 자리 {} 장 + 다른 자리에 같은 물체(빠른 사라짐)", o.name, o.id, o.absent);
+            common::info!("gone: #{} 빈 자리 {} 장 + 다른 자리에 같은 물체(빠른 사라짐)", o.id, o.absent);
         }
         // 책상 위에 없는 물체가 있으면 장면마다 옮겨짐 잇기(들고 간 물체가 놓이자마자 같은 id 로)
         if self.objs.iter().any(|o| o.off_desk()) {
-            self.sync_emb();
             self.link_moved();
         }
     }
@@ -2458,7 +2410,7 @@ impl Memory {
     fn link_moved(&mut self) -> usize {
         let now = self.now;
         for o in self.objs.iter_mut().filter(|o| o.state == "carried" && now - o.off_t > CARRY_S) {
-            common::info!("gone: {}#{} 들고 간 지 {:.0} 초", o.name, o.id, now - o.off_t);
+            common::info!("gone: #{} 들고 간 지 {:.0} 초", o.id, now - o.off_t);
             o.state = "gone";
         }
         let mut pairs: Vec<(f32, usize, usize)> = vec![];
@@ -2511,14 +2463,14 @@ impl Memory {
         let mut drop: Vec<usize> = vec![];
         for &(s, i, j) in &take {
             let (old, new) = (&self.objs[i], &self.objs[j]);
-            common::info!("moved: {}#{} ← #{} 생김새 {s:.2}, {:.2} m ({})", old.name, old.id, new.id, crate::geom::norm(&crate::geom::sub(&old.pos, &new.pos)), old.state);
+            common::info!("moved: #{} ← #{} 생김새 {s:.2}, {:.2} m ({})", old.id, new.id, crate::geom::norm(&crate::geom::sub(&old.pos, &new.pos)), old.state);
             let (aid, apos, a_first, old_state) = (old.id, old.pos, old.first_pos, old.state);
             let (first_t, held_seq, known) = (old.first_t, old.held_seq, size_of(old));
             self.vacated.push((self.now, apos, old.extent));
             let vers = (old.stamp, old.crop_ver, old.shape_stamp, old.mesh_ver, old.n_obs);
             let (old_segs, old_hit, old_gal) = (old.segs.clone(), old.vis_hit, old.gallery.clone());
             crate::embed::merge_ids(aid, new.id);
-            self.owns.extend([crate::owned::Own::Link { new: self.objs[j].id, old: aid }, crate::owned::Own::Settled { id: aid }]);
+            self.owns.push(crate::owned::Own::Link { new: self.objs[j].id, old: aid });
             let b = &mut self.objs[j];
             b.id = aid;
             // 새 자리에서 본 기록(새 시점)은 이은 물체의 기록에 더함
@@ -2544,7 +2496,6 @@ impl Memory {
             b.shape_stamp = b.shape_stamp.max(vers.2) + 1;
             b.mesh_ver = b.mesh_ver.max(vers.3);
             (b.cells_saved, b.crop_saved, b.shape_saved, b.mesh_saved) = (0, b.crop_ver.wrapping_add(1), 0, 0);
-            b.emb = None; // 사진 벡터는 id 에 딸림: 합친 벡터를 다음 sync_emb 에서
             b.dirty = true;
             b.changed();
             drop.push(i);
@@ -2553,7 +2504,6 @@ impl Memory {
         for i in drop.into_iter().rev() {
             self.objs.remove(i);
         }
-        self.emb_gen = 0; // 바뀐 id 의 사진 벡터를 처음부터 다시 가져옴
         self.reindex();
         for (aid, cid) in pieces {
             if self.join(aid, cid) {
@@ -2723,12 +2673,6 @@ fn near_enough(a: &Obj, b: &Obj) -> bool {
     crate::geom::norm(&crate::geom::sub(&a.pos, &b.pos)) <= (crate::geom::norm(&a.extent) + crate::geom::norm(&b.extent)) / 2.0 + 0.5
 }
 
-/// 두 물체가 함께 지지한 굵은 칸 수
-fn inter(a: &Obj, b: &Obj) -> usize {
-    let (s, l) = if a.support.len() <= b.support.len() { (&a.support, &b.support) } else { (&b.support, &a.support) };
-    s.keys().filter(|k| l.contains_key(k)).count()
-}
-
 /// 한 장면에서 따로 검출된 장면이 이만큼 있는 두 물체는 작은 조각 규칙으로만 합친다(맞닿은 같은 머그 둘 · 컵 속 펜 · 2 cm 옆 상자는 따로)
 const APART_N: usize = 2;
 /// 몫을 셀 때 쓰는 점 수 상한(고르게 건너뜀)
@@ -2801,7 +2745,7 @@ fn move_dbg(a: &Obj, b: &Obj, why: &str) {
     if !SEEN.lock().unwrap().get_or_insert_with(FastSet::default).insert((a.id, b.id, kind)) {
         return;
     }
-    let sig = br.and_then(|(_, ra)| Some(crate::ident::dot(a.gallery[ra].sig.as_ref()?, b.emb.as_ref()?)));
+    let sig = br.and_then(|(_, ra)| Some(crate::ident::dot(a.gallery[ra].sig.as_ref()?, b.gallery.last()?.sig.as_ref()?)));
     let d = (a.pos[0] - b.pos[0]).hypot(a.pos[1] - b.pos[1]);
     let r2 = |x: f64| (x * 100.0).round() / 100.0;
     common::info!("movedbg #{} {} → #{} 거리 {:.2} m · dino {} · sig {} · 기록 {}/{} · 크기 {:?}/{:?} · 관측 {}/{}: {why}", a.id, a.state, b.id, d,
@@ -2847,7 +2791,7 @@ fn add_recs(dst: &mut Vec<Rec>, more: Vec<Rec>) {
 /// 확인용(PAM_PAIRDBG): 사라지지 않은 물체 가운데 상자가 10 cm 안인 짝마다 병합 판단에 쓰는 값
 pub fn debug_pairs(m: &Memory) {
     for o in &m.objs {
-        common::info!("objdbg #{} {} {} 관측 {} 장면 {} 첫 {} 끝 {} 빈 {} 닿음 {} 칸 {} 지지 {} 기록 {} 자리 {:?} 크기 {:?} 책상 {:.3}", o.id, o.name, o.state, o.n_obs, o.segs.len(), o.segs.first().copied().unwrap_or(0), o.last_seg,
+        common::info!("objdbg #{} {} 관측 {} 장면 {} 첫 {} 끝 {} 빈 {} 닿음 {} 칸 {} 지지 {} 기록 {} 자리 {:?} 크기 {:?} 책상 {:.3}", o.id, o.state, o.n_obs, o.segs.len(), o.segs.first().copied().unwrap_or(0), o.last_seg,
             o.vis_free, o.vis_hit, o.cells.len(), o.support.len(), o.gallery.len(), o.pos.map(|x| (x * 1000.0).round()), o.extent.map(|x| (x * 1000.0).round()), o.desk_sum / o.desk_n.max(1) as f32);
     }
     let objs: Vec<&Obj> = m.objs.iter().filter(|o| !o.off_desk()).collect();
@@ -2895,7 +2839,7 @@ fn keeps_id(a: &Obj, b: &Obj) -> bool {
 /// - 공유 표면: 작은 쪽 굳은 칸의 SURF_OVL 이상이 큰 쪽 칸과 같고 생김새 코사인 SAME_COS 이상(생김새가 없으면 지지 칸 IoU SURF_IOU 이상).
 /// - 맞닿은 표면: 작은 쪽 굳은 칸의 ADJ_OVL 이상이 큰 쪽 칸 이웃(2 cm 안)이고 생김새 코사인 ADJ_COS 이상이며 합친 상자가 책상 물체 하나(PIECE_MAX) 안.
 /// 쥔 물체는 놓을 때까지 합치지 않는다
-fn same_thing(a: &Obj, b: &Obj, _inter: usize, vox: f64) -> bool {
+fn same_thing(a: &Obj, b: &Obj, vox: f64) -> bool {
     if a.carry.is_some() || b.carry.is_some() {
         return false;
     }
@@ -3119,13 +3063,13 @@ mod tests {
     use super::*;
 
     /// x0 부터 nx 칸 × 5 × 5 칸(4 cm) 덩어리 한 번 관측(장면 하나)
-    fn block(m: &mut Memory, name: &str, x0: i32, nx: i32) -> u32 {
+    fn block(m: &mut Memory, x0: i32, nx: i32) -> u32 {
         m.n_seg += 1;
-        obs(m, name, x0, nx)
+        obs(m, x0, nx)
     }
 
     /// block 과 같은 덩어리 관측을 지금 장면에 하나 더(장면 번호를 올리지 않음 = 같은 장면의 다른 검출)
-    fn obs(m: &mut Memory, name: &str, x0: i32, nx: i32) -> u32 {
+    fn obs(m: &mut Memory, x0: i32, nx: i32) -> u32 {
         let mut pts = vec![];
         for x in x0..x0 + nx {
             for y in 0..5 {
@@ -3137,7 +3081,7 @@ mod tests {
                 }
             }
         }
-        m.update(name, 0.9, &pts, 1.0, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None)
+        m.update(0.9, &pts, 1.0, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None)
     }
 
     /// obs 와 같고 생김새(프로토타입) v 를 함께 넣음(장면 번호를 올림)
@@ -3154,8 +3098,8 @@ mod tests {
                 }
             }
         }
-        let l = crate::ident::Look { track: 0, hint: None, proto: Some(v.to_vec().into()), jaw: 0.0, px: 5000, sig: None };
-        m.update("object", 0.9, &pts, 1.0, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l))
+        let l = crate::ident::Look { track: 0, proto: Some(v.to_vec().into()), jaw: 0.0, px: 5000, sig: None };
+        m.update(0.9, &pts, 1.0, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l))
     }
 
     /// 길이 1 인 2 차원 생김새: 첫 축과의 코사인이 c
@@ -3168,7 +3112,7 @@ mod tests {
     fn held_object_moves_rigidly_and_is_released() {
         // 쥔 물체: 칸 · 자리가 쥔 자세의 바뀜(돌림 포함)만큼 통째로 옮겨지고, 그동안 관측 맞추기에서 빠지며, 놓으면 보통 물체로
         let mut m = Memory::new(0.012, 0.04);
-        let id = block(&mut m, "box", 0, 5);
+        let id = block(&mut m, 0, 5);
         let i = m.at[&id] as usize;
         let (p0, e0, n0) = (m.objs[i].pos, m.objs[i].extent, m.objs[i].cells.len());
         let eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -3189,7 +3133,7 @@ mod tests {
         assert!(o.cells.values().all(|v| v.sum[2] / v.n as f32 > up[2] as f32 - 0.2));
         // 쥔 동안 같은 자리 관측은 쥔 물체에 붙지 않는다
         let n = m.objs.len();
-        block(&mut m, "box", 0, 5);
+        block(&mut m, 0, 5);
         assert_eq!(m.objs.len(), n + 1);
         m.release(id);
         let o = &m.objs[m.at[&id] as usize];
@@ -3201,10 +3145,10 @@ mod tests {
     fn held_object_takes_its_other_piece() {
         // 한 물건이 두 물체(몸통 cup · 옆 조각 sponge)로 기억됨: 조각을 쥔 물체에 합치면 칸이 쥔 순간 틀에서 합쳐져 함께 옮겨지고, 조각은 지워진다
         let mut m = Memory::new(0.012, 0.04);
-        let body = block(&mut m, "cup", 0, 3);
-        block(&mut m, "cup", 0, 3);
-        block(&mut m, "cup", 0, 3);
-        let piece = block(&mut m, "sponge", 4, 2);
+        let body = block(&mut m, 0, 3);
+        block(&mut m, 0, 3);
+        block(&mut m, 0, 3);
+        let piece = block(&mut m, 4, 2);
         let n_body = m.objs[m.at[&body] as usize].cells.len();
         let n_piece = m.objs[m.at[&piece] as usize].cells.len();
         let eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -3217,7 +3161,6 @@ mod tests {
         assert!(!m.at.contains_key(&piece));
         let o = &m.objs[m.at[&body] as usize];
         assert_eq!(o.state, "held");
-        assert_eq!(o.name, "cup");
         assert!(o.cells.len() + 2 >= n_body + n_piece, "{} {} {}", o.cells.len(), n_body, n_piece);
         assert!(o.cells.values().all(|v| v.sum[2] / v.n as f32 > 0.25), "조각도 들려야 함");
         m.release(body);
@@ -3244,11 +3187,11 @@ mod tests {
     fn same_frame_detections_stay_apart() {
         // 한 장면의 두 검출은 굵은 칸이 조금 겹쳐도(40 %) 다른 물체: 앞 검출이 만든 물체에 뒤 검출을 붙이지 않는다(테이프 옆 그릇)
         let mut m = Memory::new(0.012, 0.04);
-        let a = block(&mut m, "object", 0, 5);
-        let b = obs(&mut m, "object", 3, 5);
+        let a = block(&mut m, 0, 5);
+        let b = obs(&mut m, 3, 5);
         assert_ne!(a, b);
         // 다음 장면의 같은 관측은 앞 물체에 붙는다
-        assert_eq!(block(&mut m, "object", 0, 5), a);
+        assert_eq!(block(&mut m, 0, 5), a);
     }
 
     #[test]
@@ -3256,7 +3199,7 @@ mod tests {
         let fresh = |n: usize| {
             let mut m = Memory::new(0.012, 0.04);
             for _ in 0..n {
-                block(&mut m, "object", 0, 5);
+                block(&mut m, 0, 5);
             }
             m
         };
@@ -3290,11 +3233,11 @@ mod tests {
         // 다시 쌓은 기억: 짝 없는 물체가 받은 id(5)를 다른 물체가 옛 기억에서 이어받으면, 짝 없는 쪽이 새 id 를 받는다
         let mut old = Memory::new(0.012, 0.04);
         old.next = 5;
-        block(&mut old, "chair", 0, 3);
+        block(&mut old, 0, 3);
         let mut m = Memory::new(0.012, 0.04);
         m.next = 5;
-        block(&mut m, "chair", 20, 3);
-        block(&mut m, "chair", 0, 3);
+        block(&mut m, 20, 3);
+        block(&mut m, 0, 3);
         assert_eq!(m.adopt_ids(&old), 1);
         let ids: FastSet<u32> = m.objs.iter().map(|o| o.id).collect();
         assert_eq!(ids.len(), 2);
@@ -3349,7 +3292,7 @@ mod tests {
     }
 
     /// 흩어진 물체 여럿을 여러 번 보고(일부는 같은 물체를 어긋나게 둘로 잡음 · 일부는 이름이 다름) 사라짐 표시도 섞은 기억
-    fn scene(seed: u64, n: usize, names: &[&str]) -> (Memory, Rng) {
+    fn scene(seed: u64, n: usize) -> (Memory, Rng) {
         let mut r = Rng(seed);
         let mut m = Memory::new(0.012, 0.04);
         let side = (n as f64).sqrt().ceil() as usize;
@@ -3365,10 +3308,9 @@ mod tests {
             // 가끔 크게 어긋난 관측(같은 물체를 따로 잡음)
             let j = if r.f() < 0.15 { 0.12 } else { 0.02 };
             let c = [c[0] + (r.f() - 0.5) * j, c[1] + (r.f() - 0.5) * j, c[2] + (r.f() - 0.5) * j];
-            let name = names[(r.f() * names.len() as f64) as usize % names.len()];
             let pts = box_pts(&mut r, c, s, 600, col);
             m.n_seg += 1;
-            m.update(name, 0.5 + r.f() as f32 * 0.5, &pts, 1.0, t as f64 * 0.1, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            m.update(0.5 + r.f() as f32 * 0.5, &pts, 1.0, t as f64 * 0.1, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
             if r.f() < 0.02 {
                 let i = (r.f() * m.objs.len() as f64) as usize % m.objs.len();
                 m.objs[i].state = "gone";
@@ -3381,7 +3323,7 @@ mod tests {
     #[test]
     fn cell_span_counts_like_the_cells() {
         // 관측 · 병합 · 칸 지우기를 섞은 뒤에도 이어 센 [`Span`] 이 칸을 처음부터 센 것과 같음
-        let (m, _) = scene(9, 20, &["object"]);
+        let (m, _) = scene(9, 20);
         for o in &m.objs {
             let mut fresh = Span::default();
             o.cells.keys().for_each(|k| fresh.add(*k));
@@ -3391,8 +3333,8 @@ mod tests {
 
     #[test]
     fn index_follows_the_objects() {
-        for (seed, names) in [(1u64, &["object"][..]), (2, &["object", "chair", "cup"][..])] {
-            let (mut m, mut r) = scene(seed, 40, names);
+        for seed in [1u64, 2] {
+            let (mut m, mut r) = scene(seed, 40);
             check_index(&m);
             // 물체를 바꾼 뒤(병합 · 지우기 · 위치 다시 재기)에도 색인이 맞음
             m.merge_pass_with(&|_| None);
@@ -3409,7 +3351,7 @@ mod tests {
     fn merge_reaches_fixpoint() {
         // 바뀐 물체만 본 병합이 끝난 뒤 모든 짝을 다 봐도 더 합칠 짝이 없음(사진 벡터 · 사라짐 · 여러 이름 섞음)
         for seed in 3..6u64 {
-            let (mut m, _) = scene(seed, 60, &["object", "chair", "bottle"]);
+            let (mut m, _) = scene(seed, 60);
             let emb = |id: u32| Some((0..8).map(|k| if k == (id as usize * 7) % 3 { 1.0 } else { 0.05 }).collect::<Vec<f32>>()).map(|mut v: Vec<f32>| {
                 crate::embed::normalize(&mut v);
                 v
@@ -3419,7 +3361,7 @@ mod tests {
             for i in 0..m.objs.len() {
                 for j in i + 1..m.objs.len() {
                     let (a, b) = (&m.objs[i], &m.objs[j]);
-                    assert!(!(near_enough(a, b) && same_thing(a, b, inter(a, b), m.vox)), "seed {seed}: O{} O{} 남음", a.id, b.id);
+                    assert!(!(near_enough(a, b) && same_thing(a, b, m.vox)), "seed {seed}: O{} O{} 남음", a.id, b.id);
                 }
             }
             // 바뀐 것이 없으면 다시 돌려도 0
@@ -3432,9 +3374,9 @@ mod tests {
         // 사라진 물체 자리에 다시 잡힌 관측은 병합으로 되살리지 않는다(그 자리에 놓인 다른 물체일 수 있음: 바꿔 놓은 머그).
         // 되살림은 생김새 기록을 견주는 옮김 잇기로만
         let mut m = Memory::new(0.012, 0.04);
-        block(&mut m, "object", 0, 10);
+        block(&mut m, 0, 10);
         (m.objs[0].state, m.objs[0].last_seen) = ("gone", -1.0);
-        block(&mut m, "object", 0, 10);
+        block(&mut m, 0, 10);
         assert_eq!(m.objs.len(), 2);
         assert_eq!(m.objs.iter().filter(|o| o.state == "gone").count(), 1);
         check_index(&m);
@@ -3504,7 +3446,7 @@ mod tests {
         let pts = box_surface(c, s);
         for i in 0..5 {
             m.n_seg += 1;
-            m.update("object", 0.9, &pts, 0.3, i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            m.update(0.9, &pts, 0.3, i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
         }
         assert_eq!(m.objs.len(), 1);
         m
@@ -3535,7 +3477,7 @@ mod tests {
             let pts = box_surface(c, e);
             for _ in 0..4 {
                 m.n_seg += 1;
-                m.update("object", 0.9, &pts, 0.3, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+                m.update(0.9, &pts, 0.3, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
             }
             let mut o = m.objs.remove(0);
             (o.id, o.pos, o.extent) = (id, c, e);
@@ -3564,7 +3506,7 @@ mod tests {
             let pts = box_surface(c, e);
             for _ in 0..4 {
                 m.n_seg += 1;
-                m.update("object", 0.9, &pts, 0.3, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+                m.update(0.9, &pts, 0.3, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
             }
             let mut o = m.objs.remove(0);
             (o.id, o.pos, o.extent) = (id, c, e);
@@ -3607,7 +3549,7 @@ mod tests {
         let mut m = Memory::new(0.006, 0.02);
         for i in 0..6 {
             m.n_seg += 1;
-            m.update("tube", 0.9, &at(2.5, c0, 0.003), 0.3, i as f64, 1, crop, None, None);
+            m.update(0.9, &at(2.5, c0, 0.003), 0.3, i as f64, 1, crop, None, None);
         }
         m.refresh(0);
         let id = m.objs[0].id;
@@ -3643,7 +3585,7 @@ mod tests {
         for i in 0..3 {
             m.n_seg += 1;
             m.settle(&obs, None, 10.0 + i as f64, |_| true.into());
-            assert_eq!(m.update("tube", 0.9, &obs, 0.3, 10.0 + i as f64, 1, crop, None, None), id);
+            assert_eq!(m.update(0.9, &obs, 0.3, 10.0 + i as f64, 1, crop, None, None), id);
         }
         assert_eq!((off(&m), m.settling(), m.objs[0].state), (0, false, "seen"));
         // 놓은 뒤 작은 조각이 합쳐져도 맞춤은 이어지고, 큰 물체가 합쳐지면 그만둠
@@ -3654,7 +3596,7 @@ mod tests {
             for i in 0..n {
                 m.n_seg += 1;
                 let part: Vec<_> = at(29.5, [c[0], c[1] + 0.2, c[2]], 0.003).into_iter().filter(|p| !goes_on || p.0[0] < c[0] - 0.05).collect();
-                m.update("tube", 0.9, &part, 0.3, 20.0 + i as f64, 1, crop, None, None);
+                m.update(0.9, &part, 0.3, 20.0 + i as f64, 1, crop, None, None);
             }
             assert_eq!(m.objs.len(), 2);
             let other = m.objs.iter().find(|o| o.id != id).unwrap().id;
@@ -3679,13 +3621,13 @@ mod tests {
             (0..=nx).flat_map(|i| (0..=ny).map(move |j| [-0.5 * len + i as f64 * 0.003, -0.0175 + j as f64 * 0.003, 0.0])).map(|p| (crate::geom::add(&crate::geom::mv(&turn(yaw), &p), &c), [200; 3])).collect()
         };
         let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
-        let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.95).into()), jaw: 0.0, px: 4000, sig: None };
+        let l = crate::ident::Look { track: 9, proto: Some(at_cos(0.95).into()), jaw: 0.0, px: 4000, sig: None };
         let (c0, truth, new) = ([0.226, 0.0645, 0.012], [0.269, 0.066, 0.015], [0.1, -0.35, 0.015]);
         for fitted in [true, false] {
             let mut m = Memory::new(0.006, 0.02);
             for i in 0..6 {
                 m.n_seg += 1;
-                m.update("tube", 0.9, &at(2.5, c0, 0.158), 0.3, i as f64, 1, crop, None, None);
+                m.update(0.9, &at(2.5, c0, 0.158), 0.3, i as f64, 1, crop, None, None);
             }
             m.refresh(0);
             let id = m.objs[0].id;
@@ -3706,7 +3648,7 @@ mod tests {
                 m.n_seg += 1;
                 let (t, pts) = (13.0 + i as f64, at(0.0, new, 0.036));
                 m.settle(&pts, Some(&l), t, |_| true.into());
-                m.update("tube", 0.9, &pts, 0.3, t, 1, crop, None, Some(&l));
+                m.update(0.9, &pts, 0.3, t, 1, crop, None, Some(&l));
             }
             m.now = 18.0;
             m.merge_pass();
@@ -3734,7 +3676,7 @@ mod tests {
                     p.reverse();
                 }
                 m.n_seg += 1;
-                m.update("box", 0.9, &p, 0.3, k as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+                m.update(0.9, &p, 0.3, k as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
             }
             assert!(m.objs[0].cells.len() > CELL_MAX);
             m.refresh(0);
@@ -3758,7 +3700,7 @@ mod tests {
         let mut m = Memory::new(0.006, 0.02);
         for k in 0..6 {
             m.n_seg += 1;
-            m.update("box", 0.9, &pts, 0.3, k as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            m.update(0.9, &pts, 0.3, k as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
         }
         m.refresh(0);
         let was = m.objs[0].extent[2];
@@ -3790,7 +3732,7 @@ mod tests {
         let mut m = Memory::new(0.006, 0.02);
         for i in 0..6 {
             m.n_seg += 1;
-            m.update("bar", 0.9, &bar(&HERE), 0.3, i as f64, 1, crop, None, None);
+            m.update(0.9, &bar(&HERE), 0.3, i as f64, 1, crop, None, None);
         }
         m.refresh(0);
         let id = m.objs[0].id;
@@ -3829,7 +3771,7 @@ mod tests {
         let n = m.objs[0].body.as_ref().unwrap().cells.len();
         for i in 0..4 {
             m.n_seg += 1;
-            assert_eq!(m.update("bar", 0.9, &bar(&total), 0.3, 20.0 + i as f64, 1, crop, None, None), id);
+            assert_eq!(m.update(0.9, &bar(&total), 0.3, 20.0 + i as f64, 1, crop, None, None), id);
         }
         let after = m.objs[0].body.as_ref().unwrap().cells.len();
         assert!(after as f64 <= 1.35 * n as f64, "{n} → {after}");
@@ -4008,7 +3950,7 @@ mod tests {
             let old = m.objs[0].id;
             for i in 0..5 {
                 m.n_seg += 1;
-                m.update("other", 0.9, &box_surface(new.0, new.1), 0.3, i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+                m.update(0.9, &box_surface(new.0, new.1), 0.3, i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
             }
             assert_eq!(m.objs.len(), 2);
             let other = m.objs.iter().find(|o| o.id != old).unwrap().id;
@@ -4043,10 +3985,10 @@ mod tests {
             m.check_missing(&seen.iter().copied().collect(), TK, &DOWN, &cam, &d, TW, TH, 0.0, None, 60.0 + i as f64);
         };
         look(&mut m, &[MUG], &[old], 0);
-        let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.95).into()), jaw: 0.0, px: 4000, sig: None };
+        let l = crate::ident::Look { track: 9, proto: Some(at_cos(0.95).into()), jaw: 0.0, px: 4000, sig: None };
         for i in 0..ABSENT_MIN_OBS {
             m.n_seg += 1;
-            m.update("object", 0.9, &box_surface(new.0, new.1), 0.3, 61.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, Some(cam), Some(&l));
+            m.update(0.9, &box_surface(new.0, new.1), 0.3, 61.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, Some(cam), Some(&l));
         }
         let fresh = m.objs.iter().find(|o| o.id != old).unwrap().id;
         let mut n = 0;
@@ -4084,7 +4026,7 @@ mod tests {
         let pts = box_surface(at, MUG.1);
         for i in 0..5 {
             m.n_seg += 1;
-            m.update("object", 0.9, &pts, 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            m.update(0.9, &pts, 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
         }
         same_look(&mut m);
         m.merge_pass();
@@ -4112,7 +4054,7 @@ mod tests {
         let pts = box_surface([0.1, 0.45, 0.05], MUG.1);
         for i in 0..5 {
             m.n_seg += 1;
-            m.update("object", 0.9, &pts, 0.3, 0.5 + 0.1 * i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            m.update(0.9, &pts, 0.3, 0.5 + 0.1 * i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
         }
         let b = m.objs.iter().find(|o| o.id != a).unwrap().id;
         still(&mut m, &[MUG], 0.0, 3, 1.0);
@@ -4150,7 +4092,7 @@ mod tests {
         pts.extend(box_surface(side.0, side.1));
         for i in 0..5 {
             m.n_seg += 1;
-            m.update("object", 0.9, &pts, 0.3, i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            m.update(0.9, &pts, 0.3, i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
         }
         assert_eq!(m.objs.len(), 1);
         // 옆 상자는 계속 검출됨(seen), 머그 자리는 빔
@@ -4191,7 +4133,7 @@ mod tests {
         let pts = box_surface(at, MUG.1);
         for i in 0..5 {
             m.n_seg += 1;
-            m.update("object", 0.9, &pts, 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            m.update(0.9, &pts, 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
         }
         same_look(&mut m);
         m.merge_pass();
@@ -4215,9 +4157,9 @@ mod tests {
         assert_eq!(m.objs.len(), 1);
         // 생김새가 없으면 칸 IoU 만으로(반 겹침 = IoU 1/3: 둘로)
         let mut m = Memory::new(0.012, 0.04);
-        block(&mut m, "object", 0, 10);
+        block(&mut m, 0, 10);
         (m.objs[0].state, m.objs[0].last_seen) = ("gone", -1.0);
-        block(&mut m, "object", 5, 10);
+        block(&mut m, 5, 10);
         m.objs[0].state = "seen";
         m.objs[0].mdirty = true;
         assert_eq!(m.merge_pass_with(&|_| None), 0);
@@ -4260,8 +4202,8 @@ mod tests {
             };
             let up = |m: &mut Memory, p: &[(V3, [u8; 3])], c: f32| {
                 m.n_seg += 1;
-                let l = crate::ident::Look { track: 0, hint: None, proto: Some(at_cos(c).into()), jaw: 0.0, px: 5000, sig: None };
-                m.update("object", 0.9, p, 1.0, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l))
+                let l = crate::ident::Look { track: 0, proto: Some(at_cos(c).into()), jaw: 0.0, px: 5000, sig: None };
+                m.update(0.9, p, 1.0, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l))
             };
             let (pa, pb) = (pts(0.0, 0.045), pts(0.045 + gap, 0.045 + gap + 0.04));
             let a = up(&mut m, &pa, 1.0);
@@ -4283,7 +4225,7 @@ mod tests {
         let b = seen_as(&mut m, 5, 2, &at_cos(1.0));
         for _ in 0..APART_N {
             m.n_seg += 1;
-            assert_eq!((obs(&mut m, "object", 0, 5), obs(&mut m, "object", 5, 2)), (a, b));
+            assert_eq!((obs(&mut m, 0, 5), obs(&mut m, 5, 2)), (a, b));
         }
         assert_eq!(m.merge_pass_with(&|_| Some(at_cos(1.0))), 0);
         assert_eq!(m.objs.len(), 2);
@@ -4297,7 +4239,7 @@ mod tests {
         let b = seen_as(&mut m, 5, 2, &at_cos(1.0));
         for _ in 0..APART_N {
             m.n_seg += 1;
-            assert_eq!((obs(&mut m, "object", 0, 5), obs(&mut m, "object", 5, 2)), (a, b));
+            assert_eq!((obs(&mut m, 0, 5), obs(&mut m, 5, 2)), (a, b));
             m.mark_nested(a, b);
         }
         let (oa, ob) = (&m.objs[m.at[&a] as usize], &m.objs[m.at[&b] as usize]);
@@ -4321,8 +4263,8 @@ mod tests {
                     }
                 }
             }
-            let l = crate::ident::Look { track: 0, hint: None, proto: Some(v.to_vec().into()), jaw: 0.0, px: 5000, sig: None };
-            m.update("object", 0.9, &pts, 1.0, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l))
+            let l = crate::ident::Look { track: 0, proto: Some(v.to_vec().into()), jaw: 0.0, px: 5000, sig: None };
+            m.update(0.9, &pts, 1.0, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l))
         };
         for (c, want) in [(0.82, 0), (0.95, 1)] {
             let mut m = Memory::new(0.012, 0.04);
@@ -4374,8 +4316,8 @@ mod tests {
                     }
                 }
             }
-            let l = crate::ident::Look { track: 0, hint: None, proto: Some(at_cos(1.0).into()), jaw: 0.0, px: 5000, sig: None };
-            m.update("object", 0.9, &pts, 1.0, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l))
+            let l = crate::ident::Look { track: 0, proto: Some(at_cos(1.0).into()), jaw: 0.0, px: 5000, sig: None };
+            m.update(0.9, &pts, 1.0, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l))
         };
         let mut m = Memory::new(0.012, 0.04);
         let paper = up(&mut m, 0.0, 0.0, 0.16, 0.01);
@@ -4391,7 +4333,7 @@ mod tests {
         // 책상과 닮은(코사인 0.9) 마스크로 세 번 본 물체: 평평하면(높이 1 cm) 책상 판으로 지우고, 높으면(20 cm) 남김. 덜 닮으면(0.6) 평평해도 남김
         for (h, c, gone) in [(0.01, 0.9, true), (0.2, 0.9, false), (0.01, 0.6, false)] {
             let mut m = Memory::new(0.012, 0.04);
-            let a = block(&mut m, "object", 0, 2);
+            let a = block(&mut m, 0, 2);
             for _ in 0..3 {
                 m.add_desk(a, c);
             }
@@ -4420,7 +4362,7 @@ mod tests {
         };
         let up = |m: &mut Memory, p: &[(V3, [u8; 3])]| {
             m.n_seg += 1;
-            m.update("object", 0.9, p, 1.0, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None)
+            m.update(0.9, p, 1.0, 0.0, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None)
         };
         let mut m = Memory::new(0.012, 0.04);
         let a = up(&mut m, &pts(&[0, 1, 2, 3, 4], 5));
@@ -4436,9 +4378,9 @@ mod tests {
         // 분할이 한 장면에 물체 전체(10 칸)와 그 안 조각(2 칸)을 함께 냄: 생김새가 아주 닮으면 한 물체, 덜 닮으면 둘
         for (c, want) in [(0.9, 1), (0.7, 0)] {
             let mut m = Memory::new(0.012, 0.04);
-            let a = block(&mut m, "object", 0, 10);
+            let a = block(&mut m, 0, 10);
             (m.objs[0].state, m.objs[0].last_seen) = ("gone", -1.0);
-            let b = block(&mut m, "object", 4, 2);
+            let b = block(&mut m, 4, 2);
             m.objs[0].state = "seen";
             // 둘 다 세 장면에서 함께 따로 검출됨
             for o in m.objs.iter_mut() {
@@ -4466,11 +4408,11 @@ mod tests {
         ];
         let at = [0.15, 0.12, 0.05];
         let pts = box_surface(at, MUG.1);
-        let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.8).into()), jaw: 0.0, px: 4000, sig: None };
+        let l = crate::ident::Look { track: 9, proto: Some(at_cos(0.8).into()), jaw: 0.0, px: 4000, sig: None };
         // 생김새 0.8(MOVE_SURE_COS 아래)은 새 물체를 MOVE_WAIT_OBS 번 볼 때까지 기다렸다 잇는다
         for i in 0..MOVE_WAIT_OBS {
             m.n_seg += 1;
-            m.update("object", 0.9, &pts, 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, Some([0.0, 0.5, 0.4]), Some(&l));
+            m.update(0.9, &pts, 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, Some([0.0, 0.5, 0.4]), Some(&l));
             m.merge_pass();
             if i + 1 == ABSENT_MIN_OBS + 1 {
                 assert!(m.objs.iter().any(|o| o.id == old && o.off_desk()), "몇 번 본 새 물체에는 아직 잇지 않음");
@@ -4493,10 +4435,10 @@ mod tests {
             let mut m = mem_with(MUG.0, MUG.1);
             let a = m.objs[0].id;
             m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() }];
-            let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.9).into()), jaw: 0.0, px: 4000, sig: None };
+            let l = crate::ident::Look { track: 9, proto: Some(at_cos(0.9).into()), jaw: 0.0, px: 4000, sig: None };
             let mut see = |m: &mut Memory, at: V3, t: f64| {
                 m.n_seg += 1;
-                m.update("object", 0.9, &box_surface(at, MUG.1), 0.3, t, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l))
+                m.update(0.9, &box_surface(at, MUG.1), 0.3, t, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l))
             };
             let other = (0..5).map(|i| see(&mut m, [0.1, -0.45, 0.05], 0.5 + 0.1 * i as f64)).last().unwrap();
             assert_ne!(other, a);
@@ -4533,14 +4475,14 @@ mod tests {
         let mut m = mem_with(MUG.0, MUG.1);
         let id = m.objs[0].id;
         m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() }];
-        let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.95).into()), jaw: 0.0, px: 4000, sig: None };
+        let l = crate::ident::Look { track: 9, proto: Some(at_cos(0.95).into()), jaw: 0.0, px: 4000, sig: None };
         for (n, (at, size)) in [([0.1, 0.45, 0.05], [0.02, 0.025, 0.1]), ([0.1, -0.45, 0.05], MUG.1)].into_iter().enumerate() {
             let t = 10.0 * (n + 1) as f64;
             let o = m.objs.iter_mut().find(|o| o.id == id).unwrap();
             (o.state, o.off_t, o.cover_from) = ("carried", t, t - 1.0);
             for i in 0..5 {
                 m.n_seg += 1;
-                m.update("object", 0.9, &box_surface(at, size), 0.3, t + 0.1 * i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l));
+                m.update(0.9, &box_surface(at, size), 0.3, t + 0.1 * i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l));
             }
             m.now = t + 1.0;
             m.merge_pass();
@@ -4557,10 +4499,10 @@ mod tests {
             let id = m.objs[0].id;
             m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() }];
             (m.objs[0].state, m.objs[0].off_t, m.objs[0].cover_from) = ("carried", 10.0, 9.0);
-            let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(cos).into()), jaw: 0.0, px: 4000, sig: None };
+            let l = crate::ident::Look { track: 9, proto: Some(at_cos(cos).into()), jaw: 0.0, px: 4000, sig: None };
             for i in 0..MOVE_WAIT_OBS {
                 m.n_seg += 1;
-                m.update("object", 0.9, &box_surface([0.1, 0.45, 0.05], size), 0.3, 10.1 + 0.1 * i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l));
+                m.update(0.9, &box_surface([0.1, 0.45, 0.05], size), 0.3, 10.1 + 0.1 * i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l));
             }
             m.now = 11.0;
             m.merge_pass();
@@ -4575,10 +4517,10 @@ mod tests {
         m.objs[0].vis_free = 6;
         let old = m.objs[0].id;
         m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() }];
-        let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.95).into()), jaw: 0.0, px: 4000, sig: None };
+        let l = crate::ident::Look { track: 9, proto: Some(at_cos(0.95).into()), jaw: 0.0, px: 4000, sig: None };
         for i in 0..5 {
             m.n_seg += 1;
-            m.update("object", 0.9, &box_surface([0.15, 0.12, 0.05], MUG.1), 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, Some([0.0, 0.5, 0.4]), Some(&l));
+            m.update(0.9, &box_surface([0.15, 0.12, 0.05], MUG.1), 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, Some([0.0, 0.5, 0.4]), Some(&l));
         }
         m.merge_pass();
         let o = m.objs.iter().find(|o| o.id == old && !o.off_desk()).expect("이음");
@@ -4594,10 +4536,10 @@ mod tests {
         let old = m.objs[0].id;
         m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() }];
         let pts = box_surface([0.15, 0.12, 0.05], [0.08, 0.02, 0.1]);
-        let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(cos).into()), jaw: 0.0, px: 4000, sig: None };
+        let l = crate::ident::Look { track: 9, proto: Some(at_cos(cos).into()), jaw: 0.0, px: 4000, sig: None };
         for i in 0..5 {
             m.n_seg += 1;
-            m.update("object", 0.9, &pts, 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, Some([0.0, 0.5, 0.4]), Some(&l));
+            m.update(0.9, &pts, 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, Some([0.0, 0.5, 0.4]), Some(&l));
         }
         m.merge_pass();
         (old, m.objs.iter().filter(|o| !o.off_desk()).map(|o| o.id).collect())
@@ -4618,23 +4560,23 @@ mod tests {
         let mut m = mem_with(MUG.0, MUG.1);
         m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() }];
         let pts = box_surface(MUG.0, MUG.1);
-        let other = crate::ident::Look { track: 3, hint: None, proto: Some(vec![0.0, 1.0].into()), jaw: 0.0, px: 4000, sig: None };
+        let other = crate::ident::Look { track: 3, proto: Some(vec![0.0, 1.0].into()), jaw: 0.0, px: 4000, sig: None };
         let before = m.objs[0].look_seg;
         let id = m.objs[0].id;
         m.n_seg += 1;
-        let b = m.update("object", 0.9, &pts, 0.3, 20.0, 0, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&other));
+        let b = m.update(0.9, &pts, 0.3, 20.0, 0, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&other));
         assert_ne!(b, id);
         assert_eq!(m.objs[0].look_seg, before);
         m.objs.pop();
         m.reindex();
         let other = crate::ident::Look { proto: Some(at_cos(0.65).into()), ..other };
         m.n_seg += 1;
-        m.update("object", 0.9, &pts, 0.3, 20.0, 0, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&other));
+        m.update(0.9, &pts, 0.3, 20.0, 0, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&other));
         assert_eq!(m.objs[0].last_seg, m.n_seg);
         assert_eq!(m.objs[0].look_seg, before);
         let same = crate::ident::Look { proto: Some(at_cos(0.9).into()), ..other };
         m.n_seg += 1;
-        m.update("object", 0.9, &pts, 0.3, 21.0, 0, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&same));
+        m.update(0.9, &pts, 0.3, 21.0, 0, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&same));
         assert_eq!(m.objs[0].look_seg, m.n_seg);
     }
 
@@ -4644,20 +4586,20 @@ mod tests {
         // 옛 물체의 최근 관측 생김새가 기록과 달라(굵은 다발) look_seg 가 앞에 머물러도, 같은 장면에 함께 검출된 물체는 그 물체가 아님
         let mut m = Memory::new(0.006, 0.04);
         let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
-        let lk = |p: Vec<f32>| crate::ident::Look { track: 1, hint: None, proto: Some(p.into()), jaw: 0.0, px: 4000, sig: None };
+        let lk = |p: Vec<f32>| crate::ident::Look { track: 1, proto: Some(p.into()), jaw: 0.0, px: 4000, sig: None };
         let (pa, pb) = (box_surface(MUG.0, MUG.1), box_surface([0.15, 0.16, 0.05], MUG.1));
         let c = |x: f64| (x / BARE_CELL).floor() as i32;
         let bare: Vec<u8> = (c(0.10)..=c(0.20)).flat_map(|x| (c(0.11)..=c(0.21)).map(move |y| (x, y))).flat_map(|(x, y): (i32, i32)| x.to_le_bytes().into_iter().chain(y.to_le_bytes())).collect();
         m.restore_bare(&bare);
         for i in 0..5 {
             m.n_seg += 1;
-            m.update("object", 0.9, &pa, 0.3, i as f64, 1, crop, None, Some(&lk(at_cos(1.0))));
+            m.update(0.9, &pa, 0.3, i as f64, 1, crop, None, Some(&lk(at_cos(1.0))));
         }
         let a = m.objs[0].id;
         for i in 0..8 {
             m.n_seg += 1;
-            m.update("object", 0.9, &pb, 0.3, 10.0 + i as f64, 1, crop, None, Some(&lk(at_cos(0.95))));
-            m.update("object", 0.9, &pa, 0.3, 10.0 + i as f64, 1, crop, None, Some(&lk(at_cos(0.65))));
+            m.update(0.9, &pb, 0.3, 10.0 + i as f64, 1, crop, None, Some(&lk(at_cos(0.95))));
+            m.update(0.9, &pa, 0.3, 10.0 + i as f64, 1, crop, None, Some(&lk(at_cos(0.65))));
         }
         let (ia, ib) = (m.objs.iter().position(|o| o.id == a).unwrap(), m.objs.iter().position(|o| o.id != a).unwrap());
         assert!(together_n(&m.objs[ia], &m.objs[ib]) >= 8);
@@ -4674,16 +4616,16 @@ mod tests {
         let mut m = Memory::new(0.006, 0.04);
         let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
         let flat = |c: [f64; 2]| -> Vec<(V3, [u8; 3])> { (0..12).flat_map(|i| (0..12).map(move |j| ([c[0] - 0.03 + 0.005 * i as f64, c[1] - 0.03 + 0.005 * j as f64, 0.005], [90, 60, 30]))).collect() };
-        let before = m.update("object", 0.9, &flat([0.5, 0.5]), 0.3, 0.0, 1, crop, None, None);
+        let before = m.update(0.9, &flat([0.5, 0.5]), 0.3, 0.0, 1, crop, None, None);
         m.vacated.push((10.0, [0.5, 0.5, 0.02], [0.06, 0.06, 0.04]));
         m.vacated.push((10.0, [0.0, 0.0, 0.02], [0.06, 0.06, 0.04]));
         m.vacated.push((10.0, [-0.5, -0.5, 0.02], [0.06, 0.06, 0.04]));
         m.n_seg += 1;
-        let hole = m.update("object", 0.9, &flat([0.01, 0.0]), 0.3, 11.0, 1, crop, None, None);
+        let hole = m.update(0.9, &flat([0.01, 0.0]), 0.3, 11.0, 1, crop, None, None);
         m.n_seg += 1;
-        let away = m.update("object", 0.9, &flat([1.0, 1.0]), 0.3, 11.0, 1, crop, None, None);
+        let away = m.update(0.9, &flat([1.0, 1.0]), 0.3, 11.0, 1, crop, None, None);
         m.n_seg += 1;
-        let late = m.update("object", 0.9, &flat([-0.5, -0.5]), 0.3, 10.0 + VACATE_S + 1.0, 1, crop, None, None);
+        let late = m.update(0.9, &flat([-0.5, -0.5]), 0.3, 10.0 + VACATE_S + 1.0, 1, crop, None, None);
         let left = m.vacated.clone();
         let get = |id: u32| m.objs.iter().find(|o| o.id == id).unwrap();
         assert!(exposed_support(get(hole), &left));
@@ -4699,8 +4641,8 @@ mod tests {
         let mut m = Memory::new(0.006, 0.04);
         let rec = || vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() }];
         let pts = |c: V3| box_surface(c, MUG.1).iter().map(|(p, col)| ([p[0] as f32, p[1] as f32, p[2] as f32], *col)).collect::<Vec<_>>();
-        m.restore(1, "object", "seen", MUG.0, MUG.1, 20, 0.9, None, &pts(MUG.0), None, rec(), serde_json::json!({}));
-        m.restore(3, "object", "seen", [0.15, 0.12, 0.05], MUG.1, 20, 0.9, None, &pts([0.15, 0.12, 0.05]), None, rec(), serde_json::json!({}));
+        m.restore(1, "seen", MUG.0, MUG.1, 20, 0.9, None, &pts(MUG.0), rec(), serde_json::json!({}));
+        m.restore(3, "seen", [0.15, 0.12, 0.05], MUG.1, 20, 0.9, None, &pts([0.15, 0.12, 0.05]), rec(), serde_json::json!({}));
         m.restored_done();
         // 두 번째 물체 자리는 전에 맨바닥으로 본 곳(지난 실행)
         let c = |x: f64| (x / BARE_CELL).floor() as i32;
@@ -4740,17 +4682,17 @@ mod tests {
         relook(&mut m, [0.28, 0.0, 0.35], &[], 0.0, 4);
         let old = m.objs[0].id;
         m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() }];
-        let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.8).into()), jaw: 0.0, px: 4000, sig: None };
+        let l = crate::ident::Look { track: 9, proto: Some(at_cos(0.8).into()), jaw: 0.0, px: 4000, sig: None };
         let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
         let other = box_surface([0.1, -0.4, 0.05], MUG.1);
         for i in 0..MOVE_WAIT_OBS {
             m.n_seg += 1;
-            m.update("object", 0.9, &other, 0.3, 5.0 + i as f64, 1, crop, Some([0.0, -0.5, 0.4]), Some(&l));
+            m.update(0.9, &other, 0.3, 5.0 + i as f64, 1, crop, Some([0.0, -0.5, 0.4]), Some(&l));
         }
         let pts = box_surface([0.15, 0.12, 0.05], MUG.1);
         for i in 0..MOVE_WAIT_OBS {
             m.n_seg += 1;
-            m.update("object", 0.9, &pts, 0.3, 10.0 + i as f64, 1, crop, Some([0.0, 0.5, 0.4]), Some(&l));
+            m.update(0.9, &pts, 0.3, 10.0 + i as f64, 1, crop, Some([0.0, 0.5, 0.4]), Some(&l));
             m.merge_pass();
         }
         assert!(m.objs.iter().any(|o| o.id == old && o.off_desk()), "옛 머그는 사라진 채");
@@ -4767,7 +4709,7 @@ mod tests {
         let pts = box_surface(at, MUG.1);
         for i in 0..5 {
             m.n_seg += 1;
-            m.update("object", 0.9, &pts, 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            m.update(0.9, &pts, 0.3, 10.0 + i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
         }
         same_look(&mut m);
         m.merge_pass();
@@ -4815,14 +4757,14 @@ mod tests {
         let mut m = Memory::new(0.006, 0.02);
         let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
         let cap = cap_pts([0.258, -0.010, 0.0065], 0.034, 0.013, [30, 120, 220]);
-        let a = m.update("object", 0.9, &cap, 0.3, 0.0, 1, crop, None, None);
-        let hint = crate::ident::Look { track: 1, hint: Some(a), proto: None, jaw: 0.0, px: 5000, sig: None };
+        let a = m.update(0.9, &cap, 0.3, 0.0, 1, crop, None, None);
+        let hint = crate::ident::Look { track: 1, proto: None, jaw: 0.0, px: 5000, sig: None };
         let bx: Vec<(V3, [u8; 3])> = box_surface([0.258, 0.092, 0.015], [0.060, 0.080, 0.030]).into_iter().map(|p| (p.0, [40, 80, 200])).collect();
-        let b = m.update("object", 0.9, &bx, 0.3, 1.0, 1, crop, None, Some(&hint));
+        let b = m.update(0.9, &bx, 0.3, 1.0, 1, crop, None, Some(&hint));
         assert_ne!(a, b, "상자가 병뚜껑 물체에 붙음");
         // 병뚜껑을 5 mm 옆에서 다시 본 검출은 같은 물체
         let cap2 = cap_pts([0.258, -0.005, 0.0065], 0.034, 0.013, [30, 120, 220]);
-        assert_eq!(m.update("object", 0.9, &cap2, 0.3, 2.0, 1, crop, None, Some(&hint)), a);
+        assert_eq!(m.update(0.9, &cap2, 0.3, 2.0, 1, crop, None, Some(&hint)), a);
     }
 
     #[test]
@@ -4833,7 +4775,7 @@ mod tests {
         let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
         let brush = box_surface([0.293, 0.117, 0.010], [0.020, 0.150, 0.015]);
         let tape = box_surface([0.348, 0.150, 0.015], [0.090, 0.090, 0.030]);
-        let a = m.update("object", 0.9, &brush, 0.3, 0.0, 1, crop, None, None);
+        let a = m.update(0.9, &brush, 0.3, 0.0, 1, crop, None, None);
         m.n_seg += 1;
         let (ob, ot) = (Obs::new(&brush, m.sup), Obs::new(&tape, m.sup));
         let (db, dt) = (|| Det { pts: &brush, obs: &ob, dist: 0.3, look: None }, || Det { pts: &tape, obs: &ot, dist: 0.3, look: None });
@@ -4843,12 +4785,12 @@ mod tests {
         let end: Vec<_> = brush.iter().filter(|p| p.0[1] > 0.14).copied().collect();
         let oe = Obs::new(&end, m.sup);
         assert_eq!(m.record_of(&Det { pts: &end, obs: &oe, dist: 0.3, look: None }, &|_| Some((64, 64))), Some(a), "조각은 같은 기록");
-        let b = m.update_obs(None, "object", 0.9, &tape, &ot, 0.3, 1.0, 1, crop, None, None);
+        let b = m.update_obs(None, 0.9, &tape, &ot, 0.3, 1.0, 1, crop, None, None);
         for i in 0..5 {
             m.n_seg += 1;
             assert_eq!(m.assign(&[Some(dt()), Some(db())]), vec![Some(b), Some(a)]);
-            m.update_obs(Some(b), "object", 0.9, &tape, &ot, 0.3, 2.0 + i as f64, 1, crop, None, None);
-            m.update_obs(Some(a), "object", 0.9, &brush, &ob, 0.3, 2.0 + i as f64, 1, crop, None, None);
+            m.update_obs(Some(b), 0.9, &tape, &ot, 0.3, 2.0 + i as f64, 1, crop, None, None);
+            m.update_obs(Some(a), 0.9, &brush, &ob, 0.3, 2.0 + i as f64, 1, crop, None, None);
             m.merge_pass();
         }
         assert_eq!(m.objs.len(), 2, "기록끼리도 합쳐지지 않음");
@@ -4861,14 +4803,14 @@ mod tests {
         let mut m = Memory::new(0.006, 0.02);
         let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
         let tube = |y: f64| box_surface([0.327, y, 0.012], [0.150, 0.040, 0.024]).into_iter().map(|p| (p.0, [230, 235, 235])).collect::<Vec<_>>();
-        let a = m.update("toothpaste", 0.9, &tube(-0.057), 0.3, 0.0, 1, crop, None, None);
-        let hint = crate::ident::Look { track: 1, hint: Some(a), proto: None, jaw: 0.0, px: 5000, sig: None };
+        let a = m.update(0.9, &tube(-0.057), 0.3, 0.0, 1, crop, None, None);
+        let hint = crate::ident::Look { track: 1, proto: None, jaw: 0.0, px: 5000, sig: None };
         let span: Vec<(V3, [u8; 3])> = box_surface([0.327, 0.002, 0.012], [0.150, 0.080, 0.024]).into_iter().map(|p| (p.0, [200, 210, 220])).collect();
-        let b = m.update("toothpaste", 0.9, &span, 0.3, 1.0, 1, crop, None, Some(&hint));
+        let b = m.update(0.9, &span, 0.3, 1.0, 1, crop, None, Some(&hint));
         assert_ne!(a, b, "치약 물체가 검출 하나로 옮겨짐");
         let o = &m.objs[m.at[&a] as usize];
         assert!((o.pos[1] + 0.057).abs() < 0.01, "치약 자리 {:?}", o.pos);
-        assert_eq!(m.update("toothpaste", 0.9, &tube(-0.052), 0.3, 2.0, 1, crop, None, Some(&hint)), a);
+        assert_eq!(m.update(0.9, &tube(-0.052), 0.3, 2.0, 1, crop, None, Some(&hint)), a);
     }
 
     #[test]
@@ -4879,7 +4821,7 @@ mod tests {
             let mut m = Memory::new(0.006, 0.02);
             for k in 0..6 {
                 m.n_seg += 1;
-                m.update("tape", 0.9, &pts, 0.3, k as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+                m.update(0.9, &pts, 0.3, k as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
             }
             m.refresh(0);
             let cells = m.objs[0].cells.len();

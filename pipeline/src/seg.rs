@@ -35,31 +35,6 @@ pub fn seg_pre(rgb: &[u8], w: usize, h: usize, inp: &mut SegIn) {
     inp.wh = (w, h);
 }
 
-/// COCO 80 종 분할 모델(YOLO26-seg)이면 true: 물체 이름을 검출 클래스로 붙임(`make_seg` 가 모델 파일 이름으로 정함)
-pub static COCO_MODEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// COCO 80 종 이름(클래스 번호 순)
-pub const COCO: [&str; 80] = [
-    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light",
-    "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow",
-    "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee",
-    "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove", "skateboard", "surfboard", "tennis racket", "bottle",
-    "wine glass", "cup", "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange",
-    "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch", "potted plant", "bed",
-    "dining table", "toilet", "tv", "laptop", "mouse", "remote", "keyboard", "cell phone", "microwave", "oven",
-    "toaster", "sink", "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush",
-];
-/// 검출의 물체 이름: COCO 모델이면 클래스 이름, 클래스 없는 모델(ObjectSAM)이면 "object"
-pub fn det_name(cls: usize) -> &'static str {
-    if COCO_MODEL.load(std::sync::atomic::Ordering::Relaxed) { COCO.get(cls).copied().unwrap_or("object") } else { "object" }
-}
-/// COCO 80 종 중 바깥 물체(차 · 동물 · 신호등 · 스키 등): 실내 기억에는 넣지 않음(트롤리 연구실 재생에서 벽 모서리가 airplane 으로 세 번 넘게 잡혀 이름표로 뜸)
-pub const OUTDOOR: [&str; 22] = ["car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light", "fire hydrant", "stop sign", "parking meter",
-    "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe", "skis", "snowboard", "kite", "surfboard"];
-/// 물체 기억에 넣을 검출인지: 바깥 물체 클래스가 아니면
-pub fn indoor(cls: usize) -> bool {
-    !OUTDOOR.contains(&det_name(cls))
-}
-
 /// 검출이 로봇 부분(자기 화소 덩어리 하나: 손목 카메라의 두 턱)과 겹친 몫이 이 이상이면 그 검출은 로봇이다.
 /// 겹친 몫 = 겹친 화소 / (마스크 · 덩어리 중 작은 쪽 화소): 턱 하나를 덮고 옆으로 번진 마스크(1 에 가까움)와 턱 일부만 잡은 마스크(1)는 로봇,
 /// 턱 가장자리에 조금 걸친 물체 마스크(작음)는 물체
