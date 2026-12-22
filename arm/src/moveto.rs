@@ -56,6 +56,8 @@ const LOOK_S: f64 = 1.0;
 /// 처짐 바로잡기(unsag): 시간(s)과 한 관절에 더하는 틱의 한계
 const UNSAG_S: f64 = 0.3;
 const UNSAG_MAX: f64 = 40.0;
+/// 회전 관절에 거는 목표가 지금 자리에서 벗어나도 되는 틱(부하 = 틱 × 8.9: 20 틱이면 178, 실물에서 28 틱에 244 로 멈춤)
+const UNSAG_PAN: f64 = 20.0;
 /// 바라볼 물체 높이(m), 바라보는 자세의 집게 끝이 HOVER 보다 낮아도 되는 만큼(m), 관절이 갈 수 있는 틱
 const LOOK_H: f64 = 0.05;
 const LOOK_LOWER: f64 = 0.03;
@@ -68,6 +70,7 @@ const REST_NEAR: f64 = 0.03;
 /// 회전 관절 부하 상한(0–1000): 보통 40–130, 받침대가 돌아간 사고 때 340 넘음
 const PAN_LOAD: u64 = 220;
 const PAN_STILL: f64 = 100.0;
+const PAN_SETTLE: f64 = 0.15;
 /// 쥠: 닫고 멈춘 집게 부하(held.rs 와 같은 값) 또는 빈손 닫힘보다 벌어진 틱
 const HOLD_LOAD: f64 = 150.0;
 /// 물체 자리 오차 검사(m): 지도와 실제의 차이(실물 흰 테이프 5 mm)
@@ -345,6 +348,8 @@ fn pan_push(trace: &str) -> u64 {
         .filter_map(|r| Some((r["tr"].as_f64()?, r["read"][0].as_f64()?, r["load"][0].as_u64()?)))
         .collect();
     (0..r.len())
+        // 처음 PAN_SETTLE 초는 앞 동작이 남긴 부하
+        .filter(|&i| r[i].0 >= PAN_SETTLE)
         .filter(|&i| {
             let (a, b) = (r[i.saturating_sub(3)], r[(i + 3).min(r.len() - 1)]);
             (b.1 - a.1).abs() <= PAN_STILL * (b.0 - a.0)
@@ -380,6 +385,8 @@ fn send(arm: &mut Tcp, w: &[Way], off: bool, hold: Option<u64>) -> Result<[f64; 
 fn unsag(arm: &mut Tcp, goal: &[f64; 6], act: &[f64; 6]) -> Result<([f64; 6], [[f64; 6]; 2]), String> {
     let mut cmd = *goal;
     (0..5).for_each(|k| cmd[k] += (goal[k] - act[k]).clamp(-UNSAG_MAX, UNSAG_MAX));
+    // 회전 관절은 중력에 처지지 않는다: 덜 간 것은 턱이 책상 · 물체에 닿은 것일 수 있어, 미는 힘이 PAN_LOAD 아래에 머물게 조금만
+    cmd[0] = cmd[0].clamp(act[0] - UNSAG_PAN, act[0] + UNSAG_PAN);
     let now = send(arm, &[("unsag", cmd)], false, None)?;
     Ok((cmd, [*act, now]))
 }
@@ -904,6 +911,9 @@ mod tests {
         assert_eq!(pan_push(&turning.join("\n")), 0);
         let stuck: Vec<String> = (0..40).map(|k| row(k, 1400.0 + 0.1 * k as f64, 316)).collect();
         assert_eq!(pan_push(&stuck.join("\n")), 316);
+        // 앞 동작이 남긴 부하는 곧 풀린다
+        let left: Vec<String> = (0..40).map(|k| row(k, 1476.0, if k < 6 { 232 } else { 60 })).collect();
+        assert_eq!(pan_push(&left.join("\n")), 60);
     }
 
     #[test]
