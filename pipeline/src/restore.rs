@@ -1,7 +1,7 @@
-//! 재시작 뒤 기억 이어받기: `--out` 기억 폴더에 지난 실행이 남긴 view.json 이 있으면 물체(점 · 사진 벡터 · 생김새 기록 · 사진 · 모양 · 메시 파일) · 맨바닥 칸 ·
+//! 재시작 뒤 기억 이어받기: `--out` 기억 폴더에 지난 실행이 남긴 view.json 이 있으면 물체(점 · 몸 · 사진 벡터 · 생김새 기록 · 사진 · 모양 · 메시 파일) · 맨바닥 칸 ·
 //! 점 지도 청크 · 사건 기록을 읽어 들여 그 위에 이어 쌓는다. 팔 자세는 관절값(FK)이라 받침이 그대로면 옛 지도 좌표가 그대로 맞는다.
 //! 읽어 온 물체는 다시 볼 때까지 확인 전(view.json `unconfirmed`), 그 물체 파일은 새로 낼 때까지 그대로 둔다.
-use crate::{chunks, embed, maps, out};
+use crate::{chunks, embed, maps, out, owned};
 use std::path::Path;
 
 /// 읽어 온 것: 물체 수 · 청크 수 · 사건 기록(이어 쓸 바이트)
@@ -117,8 +117,60 @@ pub fn chunks(dir: &Path, cm: &mut chunks::ChunkMap) -> usize {
     n
 }
 
+/// 물체의 몸(점 지도 목록의 bodies: 물체가 가진 촘촘한 점, 물체 틀)을 들임: (몸 수, 점 수). [`chunks`] 처럼 옛 판 폴더는 들인 뒤 지운다
+pub fn bodies(dir: &Path, b: &mut owned::Bodies) -> (usize, usize) {
+    let Some(v) = view(dir) else { return (0, 0) };
+    let sub = &v["scene_points"]["submap"]["bodies"];
+    let Some(d) = sub["dir"].as_str() else { return (0, 0) };
+    let mut n = (0, 0);
+    for o in v["objects"].as_array().into_iter().flatten() {
+        let (Some(id), Some(p)) = (o["id"].as_u64(), v3(&o["pose"]["p"])) else { continue };
+        let Some(r) = o["pose"]["R"].as_array().filter(|a| a.len() == 3).and_then(|a| Some([v3(&a[0])?, v3(&a[1])?, v3(&a[2])?])) else { continue };
+        let Some(pts) = std::fs::read(dir.join(d).join(format!("b{id}.bin"))).ok().and_then(|f| owned::decode(&f)) else { continue };
+        b.restore(id as u32, &(r, p), &pts);
+        n = (n.0 + 1, n.1 + pts.len());
+    }
+    out::remove_dir_all(&dir.join(d));
+    n
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+    /// 저장 → 이어받기 → 저장 → 이어받기: 몸의 점은 세계에서 그 자리 · 그 수 · 그 색 그대로(물체가 옮겨져 틀이 세계와 달라도)
+    #[test]
+    fn bodies_come_back_with_all_their_points_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("pam_resume_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (c, s) = (0.8f64, 0.6f64);
+        let moved: owned::Pose = ([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], [0.21, -0.07, 0.004]);
+        let pts: Vec<_> = (0..4000).map(|i| ([0.001 * (i % 80) as f64, 0.001 * (i / 80) as f64, 0.0003 * (i % 7) as f64], [i as u8, 7, 9])).collect();
+        let world = |pose: &owned::Pose, v: &[([f64; 3], [u8; 3])]| -> Vec<([f64; 3], [u8; 3])> {
+            v.iter().map(|(p, k)| (std::array::from_fn(|i| (0..3).map(|j| pose.0[i][j] * p[j]).sum::<f64>() + pose.1[i]), *k)).collect()
+        };
+        let want = world(&moved, &pts);
+        let (mut b, mut pose) = (owned::Bodies::new(0.001, 1), moved);
+        b.restore(3, &maps::HERE, &pts);
+        for run in 1..=2u64 {
+            let part = owned::Part { id: 3, shape: None, shape_ver: 0, cells: Default::default(), ctr: [0.0; 3], size: [0.1; 3] };
+            let list = b.write(&dir, run, &[part]);
+            out::flush_writer();
+            let v = serde_json::json!({"objects": [{"id": 3, "pose": {"R": pose.0, "p": pose.1}}, {"id": 4}], "scene_points": {"submap": {"bodies": list}}});
+            std::fs::write(dir.join("view.json"), v.to_string()).unwrap();
+            b = owned::Bodies::new(0.001, 1);
+            assert_eq!(bodies(&dir, &mut b), (1, pts.len()));
+            assert!(!dir.join(format!("bodies/{run}")).exists());
+            pose = maps::HERE;
+            let got = b.points(3);
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(&want) {
+                assert!(g.1 == w.1 && (0..3).all(|k| (g.0[k] - w.0[k]).abs() < 0.0012), "{run}: {g:?} {w:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn ids_in_the_record_are_not_given_again() {
         assert_eq!(super::next_id(b""), 0);

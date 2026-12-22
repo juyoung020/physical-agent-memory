@@ -3681,7 +3681,13 @@ impl PtsWorker {
                 common::info!("기억 이어받음: 점 지도 청크 {n} 개 · 점 {}", chunks.n_points());
             }
         }
-        let bodies = owned::Bodies::new(a.scene_vox, a.pts_obs);
+        let mut bodies = owned::Bodies::new(a.scene_vox, a.pts_obs);
+        if resume {
+            let (n, m) = restore::bodies(&a.out, &mut bodies);
+            if n > 0 {
+                common::info!("기억 이어받음: 물체의 몸 {n} 개 · 점 {m}");
+            }
+        }
         let st = PtsSt { a, k, chunks, json_tx, t_write: 0.0, bodies };
         PtsWorker { lane: common::rt::Lane::new("pts", st, 0), json_rx, json: std::cell::RefCell::new(serde_json::Value::Null), wait,
                     dropped: 0, gap: (PTS_GAP_M, PTS_GAP_DEG.to_radians()), last: None, skipped: 0 }
