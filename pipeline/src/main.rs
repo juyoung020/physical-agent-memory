@@ -959,7 +959,6 @@ struct Driver {
     cam_t: Instant, // 마지막으로 카메라 화면(cam.jpg)을 건 때
     n: usize,
     n_corr: u32,
-    n_seg: usize,
     dropped: u32,
     graph: Vec<stream::Node>,
     last_seg: Option<([f64; 3], [[f64; 3]; 3], usize)>,
@@ -1001,7 +1000,6 @@ impl Driver {
             cam_t: Instant::now(),
             n: 0,
             n_corr: 0,
-            n_seg: 0,
             dropped: 0,
             graph: vec![],
             last_seg: None,
@@ -1147,7 +1145,7 @@ impl Driver {
             let graph = std::mem::take(&mut self.graph);
             body(Some(Frame { t: 0.0, p: [0.0; 3], r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], rgb: vec![], w: 0, h: 0, depth: Depth::default(), dets: None, load: 0.0, seg: 0.0, lost: true, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph, t_in: None, t_ready: None, grasp: None, own: vec![], look: None }));
         }
-        let (n, n_corr, n_seg) = (self.n, self.n_corr, self.n_seg);
+        let (n, n_corr, n_seg) = (self.n, self.n_corr, self.stats.n); // 분할 수 = 끝난 것(밀려서 버린 장면은 세지 않음)
         common::info!("스트림 끝: 장면 {n} 개 받음, 지도 보정 바뀜 {n_corr} 번, 분할 {n_seg} 번, 집게로 뺀 검출 {}", self.stats.own);
         let st = &mut self.stats;
         st.wall = self.c_seg0.map_or(0.0, |c| c.elapsed().as_secs_f64());
@@ -1156,7 +1154,7 @@ impl Driver {
             common::info!("분할 단계({}) 평균 ms: 전처리 {:.2}, 추론 {:.1}(올리기 {:.2} · 결과 맞추기 {:.2}), 후처리 {:.2} · 분할 {:.2} 번/초", if self.seg_async { "비동기" } else { "동기" }, st.pre * m, st.infer * m, st.sub * m, st.npu * m, st.post * m,
                           st.n as f64 / st.wall.max(1e-9));
         }
-        DRV_STATS.with(|d| d.set((self.dropped, self.n_seg as u32, self.stats)));
+        DRV_STATS.with(|d| d.set((self.dropped, self.stats.n as u32, self.stats)));
         self.seg
     }
 
@@ -1364,7 +1362,6 @@ impl Driver {
         if !lost {
             if do_seg {
                 self.last_seg = Some((sf.p, sf.r, 0));
-                self.n_seg += 1;
             } else if let Some(l) = self.last_seg.as_mut() {
                 l.2 += 1;
             }
