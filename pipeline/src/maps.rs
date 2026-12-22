@@ -926,7 +926,6 @@ impl Memory {
     /// 이 검출이 어느 기록의 것일 수 있나: 면이 닿는 기록마다 (자리, 증거). `beside`(기록 id) = 이 장면에서 그 기록을 이미 받은 다른 검출과
     /// 마스크가 겹친 몫(작은 쪽 화소 가운데 큰 쪽 안, [`mask_share`])
     fn attach_evidence(&self, d: &Det, beside: &dyn Fn(u32) -> Option<(u32, u32)>) -> Vec<(usize, crate::same::AttachEv)> {
-        let (c, ext) = (&d.obs.c, &d.obs.ext);
         let tol = SURF_TOL.0 + SURF_TOL.1 * d.dist;
         let sample: Vec<&V3> = d.pts.iter().step_by(d.pts.len().div_ceil(ATTACH_PTS).max(1)).map(|p| &p.0).collect();
         // 허용 거리 안의 칸(가운데까지 tol + 칸 반)
@@ -935,13 +934,21 @@ impl Memory {
         let mut near: Vec<[i64; 3]> = (-m..=m).flat_map(|x| (-m..=m).flat_map(move |y| (-m..=m).map(move |z| [x, y, z]))).filter(|d| ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) as f64) <= lim).collect();
         near.sort_by_key(|d| d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
         let q = d.look.and_then(|l| Some(Rec { proto: l.proto.clone()?, sig: l.sig.clone(), dir: [0.0; 3], jaw: l.jaw, px: l.px, z: Default::default() }));
+        // 기록마다 그 면에 놓인 점의 수: 점마다 허용 거리 안의 칸을 칸 색인에서 찾으므로 후보는 닿은 기록뿐
+        let mut hits: FastMap<u32, u32> = FastMap::default();
+        let mut on: Vec<u32> = vec![];
+        for p in &sample {
+            let k = key(p, self.sup);
+            on.clear();
+            near.iter().for_each(|d| self.index.each(nbr(k, *d), |id| if !on.contains(&id) { on.push(id) }));
+            on.iter().for_each(|id| *hits.entry(*id).or_insert(0) += 1);
+        }
+        let mut hits: Vec<(usize, u32)> = hits.into_iter().map(|(id, n)| (self.at[&id] as usize, n)).collect();
+        hits.sort_unstable();
         let mut out = vec![];
-        for (i, o) in self.objs.iter().enumerate() {
-            if o.off_desk() || o.carry.is_some() || (0..3).any(|k| (o.pos[k] - c[k]).abs() > 0.5 * (o.extent[k] + ext[k]) + tol + 0.05) {
-                continue;
-            }
-            let hit = sample.iter().filter(|p| { let k = key(p, self.sup); near.iter().any(|d| o.support.contains_key(&nbr(k, *d))) }).count();
-            if hit == 0 {
+        for (i, hit) in hits {
+            let o = &self.objs[i];
+            if o.off_desk() || o.carry.is_some() {
                 continue;
             }
             let step = o.support.len().div_ceil(ATTACH_PTS).max(1);
@@ -957,28 +964,31 @@ impl Memory {
                     Some([d, r.z(1).zip(q.z(1)).map_or(d, |(x, y)| crate::same::log_odds(1, x, y))])
                 }).max_by(|x, y| (x[0] + x[1]).total_cmp(&(y[0] + y[1])))
             });
-            out.push((i, crate::same::AttachEv { hit: hit as u32, n: sample.len() as u32, cover, cells, look, beside: beside(o.id) }));
+            out.push((i, crate::same::AttachEv { hit, n: sample.len() as u32, cover, cells, look, beside: beside(o.id) }));
         }
         out
     }
 
-    /// 한 장면의 검출을 기록에 하나씩: 로그 확률비 합이 가장 큰 짝 묶음(검출 하나에 기록 하나, 기록 하나에 검출 하나). 돌려줌: 검출마다 기록 id.
-    /// 짝이 없는 검출은 [`Memory::place`] 로 넣는다(같은 물체의 조각이거나 새 물체)
+    /// 한 장면의 검출 가운데 기록마다 그 기록을 받는 검출 하나: 검출마다 제게 가장 맞는 기록을 고르고, 같은 기록을 고른 검출끼리는 로그 확률비가
+    /// 가장 큰 것이 받는다. 돌려줌: 검출마다 받은 기록 id. 나머지 검출은 [`Memory::place`] 로 넣는다(그 물체의 조각 · 다른 기록 · 새 물체)
     pub fn assign(&self, dets: &[Option<Det>]) -> Vec<Option<u32>> {
         use rayon::prelude::*;
-        let pairs: Vec<(f32, usize, usize)> = dets.par_iter().enumerate().flat_map_iter(|(j, d)| {
-            d.iter().flat_map(|d| self.attach_evidence(d, &|_| None)).map(move |(i, e)| (crate::same::attach(&e) as f32, i, j)).collect::<Vec<_>>()
-        }).filter(|p| p.0 > 0.0).collect();
-        let mut out = vec![None; dets.len()];
-        for (_, i, j) in best_matching(&pairs) {
-            out[j] = Some(self.objs[i].id);
-        }
-        out
+        let best: Vec<Option<(u32, f64)>> = dets.par_iter().map(|d| self.best_record(d.as_ref()?, &|_| None)).collect();
+        (0..dets.len()).map(|j| {
+            let (id, s) = best[j]?;
+            let first = (0..dets.len()).filter(|&e| best[e].is_some_and(|b| b.0 == id)).max_by(|&a, &b| best[a].unwrap().1.total_cmp(&best[b].unwrap().1).then(b.cmp(&a)));
+            (first == Some(j) && s > 0.0).then_some(id)
+        }).collect()
+    }
+
+    /// 로그 확률비가 가장 크고 0 을 넘는 기록과 그 값
+    fn best_record(&self, d: &Det, beside: &dyn Fn(u32) -> Option<(u32, u32)>) -> Option<(u32, f64)> {
+        self.attach_evidence(d, beside).into_iter().map(|(i, e)| (self.objs[i].id, crate::same::attach(&e))).filter(|x| x.1 > 0.0).max_by(|x, y| x.1.total_cmp(&y.1))
     }
 
     /// 검출 하나의 기록: 로그 확률비가 가장 크고 0 을 넘는 것(없으면 새 물체)
     pub fn place(&self, d: &Det, beside: &dyn Fn(u32) -> Option<(u32, u32)>) -> Option<u32> {
-        self.attach_evidence(d, beside).into_iter().map(|(i, e)| (i, crate::same::attach(&e))).filter(|x| x.1 > 0.0).max_by(|x, y| x.1.total_cmp(&y.1)).map(|x| self.objs[x.0].id)
+        self.best_record(d, beside).map(|x| x.0)
     }
 
     /// 검출 하나를 제 기록을 찾아 더함: 이 장면에 먼저 넣은 검출들과는 마스크가 겹치지 않는 것으로 봄. 반환: 물체 번호

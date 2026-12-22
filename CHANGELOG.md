@@ -208,7 +208,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
-- The live map decides which object a detection belongs to by one comparison of learned probabilities (surface both ways, appearance, mask overlap) and gives each object at most one detection per frame, in place of the overlap, distance and track-hint limits ([docs/identity.md](docs/identity.md#which-record-a-detection-belongs-to)).
+- The live map decides which object a detection belongs to by one comparison of learned probabilities (surface both ways, appearance, mask overlap); a further mask of the same frame joins an object only as a part of it. This replaces the overlap, distance and track-hint limits ([docs/identity.md](docs/identity.md#which-record-a-detection-belongs-to)).
 - `pam-arm live` keeps the point map at 1 mm instead of 2 mm (about three times the points), drawn as 1.5 mm discs: the desk shows no gaps and finer detail.
 - Whether a large object's place is empty is judged on cells picked by their position, so the result is the same whatever order they were stored in.
 - Replays of room-size recordings run three to four times as fast (Office, 946 frames: 131 → 31–41 s) with the same result: frames are read ahead, masks and empty places are measured side by side, and relations, tracks, moving surfaces and merges no longer repeat work.

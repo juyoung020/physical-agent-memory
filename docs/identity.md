@@ -129,10 +129,12 @@ shows that object than if it shows another one (`same::attach`). Touching means 
 | appearance: DINOv3 and SigLIP2, best stored view | two-covariance model per sensor (`same::log_odds`, `vocab/identity/same.bin`); no vector, no evidence |
 | the record already took another detection of this frame, and the share of the smaller mask inside the other | log ratio, beta-binomial |
 
-**One detection per record.** All detections of a frame are assigned together: the set of pairs with the largest sum, one detection per record
-and one record per detection (`Memory::assign`). A detection left over joins a record only when the evidence, now with its mask's overlap with
-the detection that took the record, is above zero (`Memory::place`): a handle inside the whole cup's mask joins the cup, a neighbour with a
-separate mask becomes a new object.
+Candidates are exactly the records with a surface cell within that distance of one of the detection's points, found through the cell index.
+
+**Each detection takes its own best record.** Every detection of a frame first picks the record that fits it best (`Memory::assign`). Where
+several pick the same one, the best of them has it. The others are weighed again, now with their mask's overlap with the detection that has the
+record (`Memory::place`): a handle inside the whole cup's mask joins the cup, a neighbour with a separate mask goes to another record or
+becomes a new object.
 
 **Where the values come from.** The distributions and the weight of each evidence are in `vocab/identity/attach.json`, fitted on the live records
 of the Meridian static sequence, lap 1 (nothing moves there): 3229 detection-record pairs, each pair of objects counted once however often it

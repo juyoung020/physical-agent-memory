@@ -23,8 +23,8 @@ another place a minute or two later. Solving it lets the map tell four changes a
 Masks of the last frame are paired with the masks of this one by overlap and DINOv3 similarity.
 
 **Which object a mask belongs to** is one comparison of probabilities: how well its points lie on the object's surface, how much of that
-surface it covers, and the two appearance vectors. All masks of a frame are assigned together, one per object; a further mask joins only as a
-part of the first. If every object is less likely than a new one, it is new ([identity.md](identity.md#which-record-a-detection-belongs-to)).
+surface it covers, and the two appearance vectors. Every mask picks the object that fits it best; when several pick the same one, the best has
+it, and a further mask joins only as a part of it. If every object is less likely than a new one, it is new ([identity.md](identity.md#which-record-a-detection-belongs-to)).
 
 ### 2. Every object keeps vector pairs per viewing pose
 

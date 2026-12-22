@@ -3865,7 +3865,7 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
         }
         ready[di] = Some((m, med, pts, obs));
     }
-    // 어느 기록에 넣을지: 이 장면의 검출을 함께 놓고 기록 하나에 검출 하나씩. 짝이 없는 검출은 차례에서 제 기록을 찾음
+    // 어느 기록에 넣을지: 검출마다 제게 가장 맞는 기록, 여럿이 고른 기록은 그중 가장 맞는 검출이 받음. 나머지는 차례에서 다시 찾음
     let ds = dets.as_deref().unwrap_or(&[]);
     let item = |di: usize| ready[di].as_ref().map(|(_, med, pts, obs)| maps::Det { pts, obs, dist: *med, look: looks.get(di) });
     let kept = mem.assign(&(0..ds.len()).map(item).collect::<Vec<_>>());
