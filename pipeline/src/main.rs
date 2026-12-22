@@ -1590,7 +1590,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                         rb
                     }));
                 } else {
-                let i1 = Instant::now();
                 rb_cache = Some(rb.cache.clone());
                 install(a, seq.k, rb, &kfs, &stream_fix, z0.unwrap_or(0.0), &mut grid, pw.as_mut(), &mut mem, &mut traj, &mut map_traj);
                 // 다시 쌓은 기억에서는 쥔 물체가 쥐기 전 자리에 있다: 쥔 순간 자세로 다시 쥐고 지금 자세로 옮김
@@ -1606,18 +1605,13 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                     }
                 }
                 view.traj_replaced();
-                let i2 = Instant::now();
                 (n_rebuild, last_merge) = (n_rebuild + 1, nkf);
                 // view.json 은 다음 장면(한 장면에 몰리지 않게)
                 scene_json = fresh_outputs(&mut run_id, a.scene_vox, pw.as_ref());
                 view_due = true;
-                let i3 = Instant::now();
                 mem.prune(t);
                 mem.merge_pass();
                 busy = true;
-                if std::env::var_os("MEMMAP_PARTS").is_some() {
-                    common::info!("갈아 끼우기 나눔: 지도·물체 {:.0} · 출력 {:.0} · 병합 {:.0} ms", (i2 - i1).as_secs_f64() * 1e3, (i3 - i2).as_secs_f64() * 1e3, i3.elapsed().as_secs_f64() * 1e3);
-                }
                 prune_objs = true; // 옛 id 파일은 다음 기록 때 지움(뷰어가 지금 view.json 을 받기 전 옛 것을 읽는 동안은 남겨 둠)
                 }
             }
@@ -2783,9 +2777,6 @@ fn rebuild_maps(a: &Args, k: [f64; 4], snap: &Snap, next_id: u32, moved: (f64, f
             .zip(c.keys.iter())
             .position(|((kf, r, p), (s, r0, p0))| kf.seq != *s || r != r0 || p != p0)
             .unwrap_or(snap.len().min(c.keys.len()));
-        if std::env::var_os("MEMMAP_PARTS").is_some() {
-            common::info!("다시 쌓기: 지난번과 처음 달라진 장면 {d} / {}", snap.len());
-        }
         if let Some(ck) = c.ckpts.iter().rev().find(|ck| ck.i <= d && ck.i > 0) {
             (grid, mem, traj, map_traj) = (ck.grid.clone(), ck.mem.clone(), ck.traj.clone(), ck.map_traj.clone());
             mem.next = mem.next.max(next_id); // 중간 상태의 다음 id 는 지난번 번호대: 그대로 쓰면 새 물체가 이미 있는 id 를 또 받음
@@ -2800,11 +2791,9 @@ fn rebuild_maps(a: &Args, k: [f64; 4], snap: &Snap, next_id: u32, moved: (f64, f
     // 쌓기가 차례대로라 8 장 넘게 미리 풀어도 빨라지지 않는다
     let dec_chunk = rayon::current_num_threads().clamp(1, 8);
     let mut dec: std::collections::VecDeque<(Depth, Vec<u8>, Option<Vec<seg::Det>>)> = Default::default();
-    // 시험용 MEMMAP_CKPT_EVERY(15 의 배수)
-    let ck_every = std::env::var("MEMMAP_CKPT_EVERY").ok().and_then(|v| v.parse::<usize>().ok()).filter(|v| *v > 0 && v % 15 == 0).unwrap_or(CKPT_EVERY);
     // 점 지도는 다시 쌓지 않는다(점 줄이 청크 자세만 고침): 점유 격자 · 물체만
     for (i, (kf, r, pwc)) in snap.iter().enumerate().skip(start) {
-        if i > start && i % ck_every == 0 {
+        if i > start && i % CKPT_EVERY == 0 {
             ckpts.push(std::sync::Arc::new(Ckpt { i, grid: grid.clone(), mem: mem.clone(), traj: traj.clone(), map_traj: map_traj.clone() }));
             // 쌓는 동안에도 최근 CKPT_KEEP 개만 둔다(물체 기억 복사 하나가 보관 장면 1,300 개쯤에서 330 MB)
             if ckpts.len() > CKPT_KEEP {
@@ -3274,10 +3263,7 @@ struct PtsSt {
     k: [f64; 4],
     chunks: chunks::ChunkMap,
     json_tx: std::sync::mpsc::Sender<serde_json::Value>,
-    t_grid: f64,
-    t_add: f64,
     t_write: f64,
-    nf: u32,
     /// 쥔 물체의 점(쥔 순간 세계 좌표)
     lifted: Vec<(V3, [u8; 3])>,
     /// 놓은 물체 id → 그 점을 둔 청크
@@ -3311,7 +3297,7 @@ impl PtsWorker {
                 common::info!("기억 이어받음: 점 지도 청크 {n} 개 · 점 {}", chunks.n_points());
             }
         }
-        let st = PtsSt { a, k, chunks, json_tx, t_grid: 0.0, t_add: 0.0, t_write: 0.0, nf: 0, lifted: vec![], put_in: HashMap::new() };
+        let st = PtsSt { a, k, chunks, json_tx, t_write: 0.0, lifted: vec![], put_in: HashMap::new() };
         PtsWorker { lane: common::rt::Lane::new("pts", st, 0), json_rx, json: std::cell::RefCell::new(serde_json::Value::Null), wait,
                     dropped: 0, gap: (PTS_GAP_M, PTS_GAP_DEG.to_radians()), last: None, skipped: 0 }
     }
@@ -3349,9 +3335,7 @@ impl PtsWorker {
             if let Some(z) = keep {
                 let _ = z.pts.set(Some(g.pack()));
             }
-            let c1 = Instant::now();
             chunk_points(s.k, &g, &r, &pwc, &mut s.chunks, seq);
-            (s.t_grid, s.t_add, s.nf) = (s.t_grid + (c1 - c0).as_secs_f64(), s.t_add + c1.elapsed().as_secs_f64(), s.nf + 1);
             out::slow(c0);
         });
     }
@@ -3375,10 +3359,7 @@ impl PtsWorker {
         let snap: Vec<_> = snap.iter().map(|(kf, r, p)| (kf.clone(), *r, *p)).collect();
         self.lane.push(move |s: &mut PtsSt| {
             let cm = &mut s.chunks;
-            let n = cm.repose(&poses);
-            if std::env::var("MEMMAP_PTS_LOG").is_ok() {
-                common::info!("청크 자세 고침: {n} 개 / 지금까지 {} 개 {:.1} ms", cm.n_repose, cm.t_repose * 1e3);
-            }
+            cm.repose(&poses);
             for (kf, r, p) in &snap {
                 if cm.has(kf.seq) {
                     continue;
@@ -3457,10 +3438,6 @@ impl PtsWorker {
     fn finish(&mut self) -> (usize, f64, serde_json::Value) {
         self.write();
         let (n, mb) = self.lane.with(|s| {
-            if std::env::var("MEMMAP_PTS_LOG").is_ok() {
-                let n = s.nf.max(1) as f64;
-                common::info!("점 줄: 장면 {} 개, 점 고르기 {:.1} ms/장 + 지도 넣기 {:.1} ms/장, 청크 쓰기 합 {:.2} 초", s.nf, s.t_grid / n * 1e3, s.t_add / n * 1e3, s.t_write);
-            }
             let cm = &s.chunks;
             common::info!("점 지도: 청크 {} 개 · 점 {} · {:.1} MB(쌓는 청크 TSDF 가장 클 때 {:.1} MB), 앞 청크 점과 겹쳐 뺀 표면 점 {}, 자세 고침 {} 번 합 {:.1} ms, 녹인 장면 {} 개 장면당 {:.1} ms, 빈 곳으로 보여 지운 점 {} 개(지우기 합 {:.1} ms)", cm.write_count(), cm.n_points(), cm.bytes() as f64 / 1048576.0, cm.tsdf_peak as f64 / 1048576.0, cm.n_dup(), cm.n_repose, cm.t_repose * 1e3, cm.n_add, cm.t_add * 1e3 / cm.n_add.max(1) as f64, cm.n_carved, cm.t_carve * 1e3);
             (cm.n_points(), cm.bytes() as f64 / 1048576.0)
