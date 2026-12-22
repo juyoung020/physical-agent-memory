@@ -18,9 +18,8 @@
 //! GET /file/<relative path>  any file below the memory dir (PNG crops, PLY points)
 //! GET /api/search?q=<text>   objects ranked against the text (see search.rs); optional k (20) and min score (0.2)
 //! GET /api/metric?...        the page's frame and latency numbers, logged (?metrics=1)
-//! GET /api/files?p=a,b,..   many files below the memory dir in one reply (see pack_files)
 //! GET /stream               SSE: vv (view version) / fpose (pose.json), pushed when they change
-//! GET /bstream              binary deltas per page (changed objects, new trajectory points, changed map tiles, new octree nodes, pose; see delta.rs)
+//! GET /bstream              binary deltas per page (changed objects, new trajectory points, changed map tiles, pose; see delta.rs)
 //!
 //! Every request needs a Host that names this machine (loopback, the --bind address, the machine name, its Tailscale
 //! names and addresses); an Origin, when sent, names the same host; a browser's Sec-Fetch-Site is same-origin or none.
@@ -154,7 +153,6 @@ struct State {
     maps: Mutex<MapHist>,
     streams: Mutex<Vec<StreamClient>>,    // open /stream pages (one thread pushes to all of them)
     parts: Mutex<Option<Arc<delta::Parts>>>, // the current view split into objects + head (once per version, shared by every /bstream page)
-    octidx: Mutex<Option<Arc<delta::OctIdx>>>, // octree node list of the current view (read once per version)
     /// 검색을 기다리다 닫힌 연결(페이지가 다음 글자로 앞 요청을 취소): 검색 스레드가 건너뜀
     gone: Mutex<std::collections::HashSet<u64>>,
     // --search-model (dir, --vocab): the encoder and tokenizer are loaded on the first search, so a viewer nobody searches holds neither
@@ -629,23 +627,6 @@ fn respond_static(s: &mut Vec<u8>, ctype: &str, body: &'static [u8]) {
     respond_tagged(s, ctype, &tag, || Some(std::borrow::Cow::Borrowed(body)))
 }
 
-/// `/api/files` body: per file `u32 name length, name, u32 data length (u32::MAX = missing), data` (little-endian), in request order.
-fn pack_files(root: &Path, rels: &[&str]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for r in rels {
-        out.extend_from_slice(&(r.len() as u32).to_le_bytes());
-        out.extend_from_slice(r.as_bytes());
-        match safe_join(root, r).and_then(|p| read_file(&p)) {
-            Some(b) => {
-                out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-                out.extend_from_slice(&b);
-            }
-            None => out.extend_from_slice(&u32::MAX.to_le_bytes()),
-        }
-    }
-    out
-}
-
 /// `%XX` · `+` 풀기. 바이트 단위로 보므로 여러 바이트 글자(한글 등)가 섞여도 문자열 경계에서 자르지 않는다
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
@@ -874,7 +855,7 @@ fn handle_one(s: &mut Vec<u8>, st: &Arc<State>, line: &str) {
                 eprintln!("viewer event: {}, js heap {} MB, MemAvailable {avail} MB", log_safe(e), g("jsmb"));
                 return respond(&mut s, 204, "text/plain", "", b"");
             }
-            eprintln!("viewer: {} fps (render {} ms), pose updates {}/s, pose→screen p50 {} p95 {} ms (n {}), camera→screen p50 {} p95 {} ms, map→screen p50 {} p95 {} ms (n {}), view {} × fetch {} ms + apply {} ms, {} KB, max frame gap {} ms, long tasks {} (max {} ms), points drawn {} k / loaded {} k, js heap {} MB, MemAvailable {} MB, live layer {} fps, frame→screen p50 {} p95 {} ms, {} KB/s, encode {} ms", g("fps"), g("rms"), g("np"), g("lat50"), g("lat95"), g("n"), g("clat50"), g("clat95"), g("vlat50"), g("vlat95"), g("vn"), g("nv"), g("fms"), g("ams"), g("kb"), g("gap"), g("lt"), g("ltmax"), g("pts"), g("mapk"), g("jsmb"), avail, g("lfps"), g("llat50"), g("llat95"), g("lkbs"), g("lenc"));
+            eprintln!("viewer: {} fps (render {} ms), pose updates {}/s, pose→screen p50 {} p95 {} ms (n {}), camera→screen p50 {} p95 {} ms, map→screen p50 {} p95 {} ms (n {}), view {} × fetch {} ms + apply {} ms, {} KB, max frame gap {} ms, long tasks {} (max {} ms), js heap {} MB, MemAvailable {} MB, live layer {} fps, frame→screen p50 {} p95 {} ms, {} KB/s, encode {} ms", g("fps"), g("rms"), g("np"), g("lat50"), g("lat95"), g("n"), g("clat50"), g("clat95"), g("vlat50"), g("vlat95"), g("vn"), g("nv"), g("fms"), g("ams"), g("kb"), g("gap"), g("lt"), g("ltmax"), g("jsmb"), avail, g("lfps"), g("llat50"), g("llat95"), g("lkbs"), g("lenc"));
             respond(&mut s, 204, "text/plain", "", b"")
         }
         "/api/mode" =>respond(&mut s, 200, "application/json", "", b"{\"live\":false}"),
@@ -935,14 +916,6 @@ fn handle_one(s: &mut Vec<u8>, st: &Arc<State>, line: &str) {
                 }
                 _ => respond(&mut s, 404, "text/plain", "", b"not a grey png"),
             }
-        }
-        // many files in one reply (first load: dozens of point nodes): see pack_files
-        "/api/files" => {
-            let rels: Vec<&str> = q.get("p").map(|s| s.split(',').filter(|r| !r.is_empty()).take(256).collect()).unwrap_or_default();
-            let vers: Vec<String> = rels.iter().map(|r| safe_join(&st.dir, r).and_then(|p| file_ver(&p)).unwrap_or_default()).collect();
-            let tag = format!("b{:x}", fnv(format!("{:?}{:?}", rels, vers).as_bytes()));
-            let dir = st.dir.clone();
-            respond_tagged(&mut s, "application/octet-stream", &tag, || Some(std::borrow::Cow::<[u8]>::Owned(pack_files(&dir, &rels))))
         }
         "/api/walls" => match walls_json(&st, &q) {
             Some(j) => respond(&mut s, 200, "application/json", "", j.as_bytes()),
@@ -1183,7 +1156,7 @@ impl Server {
             }
         };
         let st = Arc::new(State { dir, room, walls: Mutex::new(None), view: Mutex::new(None), maps: Mutex::new(MapHist { vers: Vec::new() }), streams: Mutex::new(Vec::new()), gone: Mutex::new(Default::default()),
-            parts: Mutex::new(None), octidx: Mutex::new(None),
+            parts: Mutex::new(None),
             #[cfg(feature = "search")]
             text_src: (search_model.is_some() || vocab.is_some()).then(|| (search_model.clone(), vocab.clone())),
             #[cfg(feature = "search")]
@@ -1556,7 +1529,7 @@ impl Server {
         });
         let pose_sse = pose_t.as_ref().and_then(|(v, b)| std::str::from_utf8(b).ok().map(|t| (v.clone(), sse("fpose", &t.replace('\n', " ")))));
         let mut any = false;
-        // binary pages: the camera pose goes out first on its own, then the view split once, the map and octree list read once, then a frame per page with only what it lacks
+        // binary pages: the camera pose goes out first on its own, then the view split once, the map read once, then a frame per page with only what it lacks
         let has_bin = cl.iter().any(|c| c.bin.is_some());
         if has_bin {
             for c in cl.iter_mut() {
@@ -1568,15 +1541,14 @@ impl Server {
         let now = has_bin.then(|| {
             let view = load_view(&st).and_then(|v| delta::parts(&st.parts, &v).map(|p| (v, p)));
             let map = current_map(&st);
-            let oct = view.as_ref().and_then(|(_, p)| p.oct_ref()).and_then(|(run, path, ver)| delta::oct_idx(&st.octidx, &st.dir, run, &path, ver));
-            (view, map, oct, pose_t.clone())
+            (view, map, pose_t.clone())
         });
         let hist = now.as_ref().map(|_| st.maps.lock().unwrap().vers.clone()).unwrap_or_default();
         for c in cl.iter_mut() {
             if let Some(b) = c.bin.as_mut() {
-                let (view, map, oct, pose) = now.as_ref().unwrap();
+                let (view, map, pose) = now.as_ref().unwrap();
                 let budget = delta::PTS_BUDGET.saturating_sub(backlog.get(&c.id).copied().unwrap_or(0));
-                let n = delta::Now { view: view.clone(), map: map.clone(), map_hist: &hist, oct: oct.clone(), pose: pose.clone(), root: &st.dir, pts_budget: budget };
+                let n = delta::Now { view: view.clone(), map: map.clone(), map_hist: &hist, pose: pose.clone(), root: &st.dir, pts_budget: budget };
                 if let Some(f) = delta::frame(b, &n).or_else(|| keepalive.then(|| vec![0u8; 4])) {
                     any = true;
                     send(c.id, &f);
@@ -1660,26 +1632,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pack_files_layout() {
-        let d = std::env::temp_dir().join(format!("sgview_pack_{}", std::process::id()));
-        fs::create_dir_all(d.join("data")).unwrap();
-        fs::write(d.join("data/a.ply"), b"abc").unwrap();
-        let b = pack_files(&d, &["data/a.ply", "data/none.ply", "../x"]);
-        let mut i = 0;
-        let mut rd = |n: usize| { let s = &b[i..i + n]; i += n; s.to_vec() };
-        let u = |v: Vec<u8>| u32::from_le_bytes([v[0], v[1], v[2], v[3]]);
-        assert_eq!(u(rd(4)), 10);
-        assert_eq!(rd(10), b"data/a.ply");
-        assert_eq!(u(rd(4)), 3);
-        assert_eq!(rd(3), b"abc");
-        assert_eq!(u(rd(4)), 13);
-        rd(13);
-        assert_eq!(u(rd(4)), u32::MAX);
-        assert_eq!(u(rd(4)), 4);
-        rd(4);
-        assert_eq!(u(rd(4)), u32::MAX);   // outside the folder: refused like a missing file
-        assert_eq!(i, b.len());
-        let _ = fs::remove_dir_all(&d);
+    fn safe_join_stays_in_the_folder() {
+        let d = std::env::temp_dir();
+        assert_eq!(safe_join(&d, "data/a.ply"), Some(d.join("data/a.ply")));
+        assert_eq!(safe_join(&d, "../x"), None);
     }
 
     #[test]

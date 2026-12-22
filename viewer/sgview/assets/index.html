@@ -186,8 +186,6 @@
       <select id="s_pcolor"><option>true colour</option><option>state colour</option><option>id colour</option></select></label>
     <label class="row"><input type="checkbox" id="c_scene" checked> 3D map points</label>
     <label class="row" title="background point map drawn without its photo colour (shade = height above the floor); only the merged objects keep RGB"><input type="checkbox" id="c_mono"> 배경 점군 색 없이 (map without RGB)</label>
-    <div class="num" title="octree point map: splat diameter as a multiple of the local point spacing">3D map point size <input type="number" id="n_octk" value="1.3" min="0.5" max="4" step="0.1"></div>
-    <div id="octinfo" class="mono"></div>
     <div class="num">3D map opacity <input type="number" id="n_sop" value="1" min="0.05" max="1" step="0.05"></div>
     <div class="num" title="splat size / voxel: 1.0 draws each point one voxel (2 cm by default) wide so floor, walls and desks read as surfaces; above 1.4 neighbouring points overlap; maps finer than 5 mm are drawn 1.5 times as large">3D map splat × voxel <input type="number" id="n_ssize" value="1.0" min="0.1" max="4" step="0.05"></div>
     <div class="num">Point size × voxel <input type="number" id="n_psize" value="1.1" min="0.2" max="5" step="0.1"></div>
@@ -281,7 +279,7 @@ if (DESK) { const z = document.getElementById("n_objz"), h = document.getElement
   // 팔 실행의 물체는 잰 점 그대로: 완성 모양은 케이블 뭉치처럼 모양 모델이 모르는 물체를 큰 덩어리로 덮음(Settings 에서 켬)
   document.getElementById("c_shape").checked = false;
 }
-// Quality: "high" = pixel ratio 2 (weak GPU: the screen's own, up to 2) and a 3 M point budget for the octree point map; "low" = pixel ratio 1 and 0.8 M points.
+// Quality: "high" = pixel ratio 2 (weak GPU: the screen's own, up to 2) and blended round splats; "low" = pixel ratio 1 and one square per point.
 // Every GPU starts at high (?quality=low or the button picks low; the choice is remembered). EDL depth shading stays on in both (one light full-screen pass).
 // The GPU is read from a throwaway context first: weak GPUs get a canvas without multisampling (the scene is drawn into the EDL target,
 // which has none, so canvas MSAA only cost a resolve per frame there, and with EDL off it doubled the point fill cost).
@@ -299,7 +297,7 @@ function pixelRatio() { return quality !== "high" ? 1 : WEAK_GPU ? Math.min(devi
 function applyQuality() {
   renderer.setPixelRatio(pixelRatio());
   const b = $("b_q"); if (b) { b.textContent = quality === "high" ? "High" : "Low"; b.title = "Rendering quality (GPU: " + (GPU_NAME || "unknown") + ")"; }
-  try { octQuality(octMat); subMat(); } catch (e) {}   // point map not set up yet
+  try { subMat(); } catch (e) {}   // point map not set up yet
   if (typeof resize === "function") { resize(); invalidate(); }
 }
 renderer.setPixelRatio(pixelRatio());
@@ -335,7 +333,6 @@ const gMap = new THREE.Group(), gObjs = new THREE.Group(), gGraph = new THREE.Gr
 // fixed-base arm: its own group under gRobot (the "Robot" toggle), placed at the streamed base pose; hidden until the first arm pose
 const armGrp = new THREE.Group(); armGrp.matrixAutoUpdate = false; armGrp.visible = false;
 scene.add(gMap, gObjs, gGraph, gWalls, gRobot); gRobot.add(armGrp);
-const gScene = new THREE.Group(); scene.add(gScene);   // 3D map chunks: kept across object redraws, new chunks are appended
 // object held by the gripper: pose.json "grasp" {id, R, p} = its object-frame pose now; view.json object "carry" {R, p} = the pose its box was
 // written at, the loaded points file remembers its own. Its points, box, class box and labels are drawn moved by (now × written⁻¹), every pose
 let grasp = null;   // last pose.json grasp (released: 놓은 뒤에도 carry 없는 view 가 올 때까지 마지막 자세를 유지)
@@ -473,7 +470,7 @@ edl.mat = new THREE.ShaderMaterial({
     float ld(float d){ if (d >= 1.0) return 0.0; float z = d * 2.0 - 1.0; return log2((2.0 * uNear * uFar) / (uFar + uNear - z * (uFar - uNear))); }
     void main(){
       vec4 c = texture2D(tColor, vUv); float l0 = ld(texture2D(tDepth, vUv).r), s = 0.0;
-      if (uBlend > 0.5) { vec4 a = texture2D(tAcc, vUv); if (a.a > 0.001) c.rgb = a.rgb / a.a; }   // blended point splats (see octMaterial)
+      if (uBlend > 0.5) { vec4 a = texture2D(tAcc, vUv); if (a.a > 0.001) c.rgb = a.rgb / a.a; }   // blended point splats (see SPLAT_FRAG)
       float st = 8.0 / float(uN);
       for (int i = 0; i < 8; i++) {
         if (i >= uN) break;
@@ -494,11 +491,11 @@ edl.scene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), edl.mat));
 // then reads as one smooth surface instead of overlapping discs. Needs float colour targets; Low skips it (one pass, Pi 5).
 const canBlend = () => !!(renderer.capabilities.isWebGL2 ? renderer.extensions.get("EXT_color_buffer_float") : renderer.extensions.get("EXT_color_buffer_half_float"));
 const subBlend = () => gSub.visible && sub.kind === "splat" && sub.map.size > 0;
-const blendOn = () => quality === "high" && opt("c_blend") && ((gOct.visible && oct.drawn > 0) || subBlend()) && canBlend();
+const blendOn = () => quality === "high" && opt("c_blend") && subBlend() && canBlend();
 const _bm = { blending:THREE.CustomBlending, blendSrc:THREE.OneFactor, blendDst:THREE.OneFactor, blendEquation:THREE.AddEquation };
 // Interaction LOD (Low, or ?lod=1): while the camera moves the scene is drawn into a target at LOD_SCALE of the canvas size and the EDL
-// pass scales it up (4 neighbours). The point scale follows that target, so the octree also refines one level coarser (about a quarter of
-// the points). ~0.2 s after the camera stops one full-quality frame is drawn.
+// pass scales it up (4 neighbours). The point scale follows that
+// target. ~0.2 s after the camera stops one full-quality frame is drawn.
 const LOD_SCALE = +(QS.get("lodscale") || 0.5);
 const lodWanted = () => QS.has("lod") ? QS.get("lod") === "1" : quality === "low";
 let lodOn = false, lastMoveT = -1e9; const _lastCam = new THREE.Matrix4();
@@ -509,7 +506,7 @@ function renderXray() {   // overlay on the finished frame (canvas), no clear
   const ac = renderer.autoClear; renderer.autoClear = false; renderer.setRenderTarget(null); renderer.render(xrayScene, camera); renderer.autoClear = ac;
 }
 function renderFrame() {
-  octUni.near.value = camera.near; octUni.far.value = camera.far;
+  splatUni.near.value = camera.near; splatUni.far.value = camera.far;
   const blend = blendOn() && !lodOn;
   if (!opt("c_edl") && !blend && !lodOn) { renderer.render(scene, camera); renderXray(); return; }
   const s = rtSize();
@@ -532,14 +529,13 @@ function renderFrame() {
   renderer.setRenderTarget(rt); renderer.render(scene, camera);
   if (blend) {
     if (!edl.acc) edl.acc = new THREE.WebGLRenderTarget(s.x, s.y, { type:THREE.HalfFloatType, depthBuffer:false, minFilter:THREE.NearestFilter, magFilter:THREE.NearestFilter });
-    const ou = octUni; ou.depth.value = edl.rt.depthTexture; ou.res.value.set(s.x, s.y); ou.near.value = camera.near; ou.far.value = camera.far; ou.pass.value = 1;
-    const ms = subBlend() ? [octMat, sub.mat] : [octMat];
-    for (const m of ms) { Object.assign(m, _bm); m.depthTest = false; m.depthWrite = false; m.transparent = true; }
+    const ou = splatUni, m = sub.mat; ou.depth.value = edl.rt.depthTexture; ou.res.value.set(s.x, s.y); ou.near.value = camera.near; ou.far.value = camera.far; ou.pass.value = 1;
+    Object.assign(m, _bm); m.depthTest = false; m.depthWrite = false; m.transparent = true;
     const cc = renderer.getClearColor(new THREE.Color()), ca = renderer.getClearAlpha();
     renderer.setRenderTarget(edl.acc); renderer.setClearColor(0x000000, 0); renderer.clear(true, false, false);
-    const keep = scene.fog; scene.fog = null; renderer.render(gOct, camera); if (subBlend()) renderer.render(gSub, camera); scene.fog = keep;
+    const keep = scene.fog; scene.fog = null; renderer.render(gSub, camera); scene.fog = keep;
     renderer.setClearColor(cc, ca);
-    for (const m of ms) { m.blending = THREE.NormalBlending; m.depthTest = true; m.depthWrite = true; m.transparent = false; }
+    m.blending = THREE.NormalBlending; m.depthTest = true; m.depthWrite = true; m.transparent = false;
     ou.pass.value = 0; ou.depth.value = null;   // unbind: pass 0 renders into edl.rt, sampling its depth there is a feedback loop (GL drops the draw)
   }
   if (lodOn) {   // EDL at the reduced size too, then one bilinear blit to the canvas (premultiplied colour, transparent background kept)
@@ -846,8 +842,7 @@ function drawAligned() {
 
 // ---------------- object point clouds ----------------
 // ---------------- file loading off the main thread ----------------
-// One Web Worker (inline, no extra file) fetches and parses: PLY → typed arrays (+ vertex normals for PLYs with faces),
-// /api/files batches → per-file parts. Arrays are transferred,
+// One Web Worker (inline, no extra file) fetches and parses: PLY → typed arrays (+ vertex normals for PLYs with faces). Arrays are transferred,
 // so the page only wraps them in BufferGeometry objects and never blocks on parsing.
 const WORKER_SRC = `
 performance.setResourceTimingBufferSize(20000);
@@ -895,18 +890,7 @@ onmessage = async e => {
   const { id, kind, url, normals } = e.data;
   if (kind === "perf") { postMessage({ id, rs:performance.getEntriesByType("resource").map(r => [r.startTime + performance.timeOrigin, r.responseEnd + performance.timeOrigin, r.transferSize || 0]) }); return; }
   try {
-    if (kind === "ply") { const g = parsePly(await get(url), normals); postMessage({ id, g }, bufs(g)); return; }
-    // batch: u32 name length, name, u32 data length (0xffffffff = missing), data
-    const buf = await get(url), dv = new DataView(buf), dec = new TextDecoder(), parts = {}, tr = [];
-    for (let o = 0; o + 8 <= buf.byteLength;) {
-      const nl = dv.getUint32(o, true), name = dec.decode(new Uint8Array(buf, o + 4, nl)); o += 4 + nl;
-      const dl = dv.getUint32(o, true); o += 4;
-      if (dl === 0xffffffff) { parts[name] = null; continue; }
-      const b = buf.slice(o, o + dl); o += dl;
-      if (name.endsWith(".ply")) { const g = parsePly(b, normals); parts[name] = g; tr.push(...bufs(g)); }
-      else { parts[name] = b; tr.push(b); }
-    }
-    postMessage({ id, parts }, tr);
+    const g = parsePly(await get(url), normals); postMessage({ id, g }, bufs(g));
   } catch (err) { postMessage({ id, err:String(err) }); }
 };`;
 // The server answers buttons, search and metrics only with this header (another site's page cannot send it)
@@ -926,8 +910,6 @@ function geomFrom(a) {
   return g;
 }
 async function loadPly(url, normals = false) { return geomFrom((await work({ kind:"ply", url, normals })).g); }
-// many files below the memory folder in one request (/api/files); value per path: parsed PLY arrays, ImageBitmap, ArrayBuffer or null
-async function loadBatch(paths, normals = false) { return (await work({ kind:"batch", url:"/api/files?p=" + paths.map(encodeURIComponent).join(","), normals })).parts; }
 // ?perf: the worker's requests in page time ([start, end, bytes]), for the load measurement
 window.__workerPerf = async () => (await work({ kind:"perf" })).rs.map(([a, b, n]) => [a - performance.timeOrigin, b - performance.timeOrigin, n]);
 function bitmapTexture(bm) {
@@ -965,45 +947,8 @@ async function ensurePly(o, src, key) {
   return entry;
 }
 
-// 3D map chunks (scene/c<i>.ply): fetched once each, in order; a new run id clears them
-const sceneChunks = { run:null, geoms:[], next:0, busy:false, merged:0 };
-// every 32 chunks become one geometry (one draw call instead of 32): a live run writes a chunk per second, ~600 in 10 minutes
-function mergeSceneChunks() {
-  const K = 32, gs = sceneChunks.geoms;
-  if (gs.length - sceneChunks.merged < K) return;
-  const part = gs.slice(sceneChunks.merged, sceneChunks.merged + K);
-  let n = 0; for (const g of part) n += g.attributes.position.count;
-  const pos = new Float32Array(n * 3), col = new Uint8Array(n * 3); let o = 0;
-  for (const g of part) { pos.set(g.attributes.position.array, o * 3); col.set(g.attributes.color.array, o * 3); o += g.attributes.position.count; }
-  const m = new THREE.BufferGeometry();
-  m.setAttribute("position", new THREE.BufferAttribute(pos, 3)); m.setAttribute("color", new THREE.BufferAttribute(col, 3, true));
-  for (const c of [...gScene.children]) if (part.includes(c.geometry)) gScene.remove(c);
-  for (const g of part) g.dispose();
-  gs.splice(sceneChunks.merged, K, m); sceneChunks.merged++;
-  addSceneChunk(m);
-}
 // splat size / voxel. A desk map (1 mm voxels) holds one thin layer of points: discs one voxel wide leave gaps between them, 1.5 voxels close them
 const splatK = sp => opt("n_ssize") * (sp && sp.voxel && sp.voxel < 0.005 ? 1.5 : 1);
-function sceneMat() { const sp = view.scene_points; return pointMat({ size:(sp.voxel || 0.02) * splatK(sp), vertexColors:true, square:true, opacity:opt("n_sop"), mono:true }); }
-function addSceneChunk(g) { if (!opt("c_scene")) return; if (!gScene.userData.mat) gScene.userData.mat = sceneMat(); const p = new THREE.Points(g, gScene.userData.mat); p.userData.shared = true; gScene.add(p); }
-// display options changed: rebuild the chunk points with the new material (geometry is reused)
-function rebuildScene() { for (const c of [...gScene.children]) gScene.remove(c); if (gScene.userData.mat) gScene.userData.mat.dispose(); gScene.userData.mat = null; if (view && view.scene_points) for (const g of sceneChunks.geoms) addSceneChunk(g); invalidate(); }
-async function loadSceneChunks(sp) {
-  if (sceneChunks.run !== sp.run) { disposeGroup(gScene); for (const g of sceneChunks.geoms) g.dispose(); Object.assign(sceneChunks, { run:sp.run, geoms:[], next:0, merged:0 }); }
-  if (sceneChunks.busy || sceneChunks.next >= sp.chunks) return;
-  sceneChunks.busy = true; pendingLoads++;
-  const run = sp.run;
-  try {
-    while (sceneChunks.run === run && sceneChunks.next < view.scene_points.chunks) {
-      let g; try { g = await loadPly("/file/" + sp.prefix + sceneChunks.next + ".ply"); } catch (e) { break; }
-      if (sceneChunks.run !== run) { g.dispose(); break; }
-      sceneChunks.geoms.push(g); sceneChunks.next++;
-      addSceneChunk(g); mergeSceneChunks(); invalidate();
-    }
-  } catch (e) {}
-  sceneChunks.busy = false; pendingLoads--; loadDone();
-}
-
 // ---------------- 3D map point chunks ----------------
 // Each chunk holds a few nearby keyframes' points in its own reference pose: int16 xyz in mm, RGB (chunks/<run>/c<id>.bin = u32 n, n × 3
 // int16, n × 3 uint8). A loop closure or leveling moves only the chunk poses: the binary stream sends the chunks whose pose or point
@@ -1011,13 +956,13 @@ async function loadSceneChunks(sp) {
 // point version grew, newest chunks first — no request per chunk, and a moved chunk keeps the points it has. File mode fetches the files.
 const gSub = new THREE.Group(); scene.add(gSub);
 const sub = { run:null, map:new Map(), mat:null, dir:null };
-// High: round splats SUB_SPLAT_K × voxel wide with paraboloid depth and the blend pass, as the octree map (octMaterial): neighbouring
+// High: round splats SUB_SPLAT_K × voxel wide with paraboloid depth and the blend pass: neighbouring
 // 1 cm points overlap into one smooth surface (first-person views of the lab replay showed a mosaic of hard-edged 1 cm squares with gaps).
 // Low (Pi 5 GPU) and see-through maps keep one square per voxel
 const SUB_SPLAT_K = 1.4;
 function subSplatMat() {
-  return octQuality(new THREE.ShaderMaterial({
-    uniforms:{ uSize:{ value:0.01 }, uScale:pointUniforms.scale, uMin:octUni.minPx, uMax:octUni.maxPx, uPass:octUni.pass, uDepth:octUni.depth, uRes:octUni.res, uNear:octUni.near, uFar:octUni.far, uBand:octUni.band, ...monoUniforms() },
+  return splatQuality(new THREE.ShaderMaterial({
+    uniforms:{ uSize:{ value:0.01 }, uScale:pointUniforms.scale, uMin:splatUni.minPx, uMax:splatUni.maxPx, uPass:splatUni.pass, uDepth:splatUni.depth, uRes:splatUni.res, uNear:splatUni.near, uFar:splatUni.far, uBand:splatUni.band, ...monoUniforms() },
     vertexShader:`attribute vec3 color; uniform float uSize; uniform float uScale; uniform float uMin; uniform float uMax; varying vec3 vC; varying float vR; varying float vZ; ${MONO_GLSL}
       void main(){ vec3 wp = (modelMatrix * vec4(position, 1.0)).xyz;
         if (wp.z > uMapCeil || wp.z < uMapFloor || (uObjCut > 0.5 && inObj(wp)) || liveCut(wp)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vR = 0.0; vZ = 0.0; return; }   // height cut · a registered object stands here
@@ -1036,7 +981,7 @@ function subMat() {
   }
   sub.size = kind === "splat" ? vox * SUB_SPLAT_K : vox;
   sub.mat.uniforms.uSize.value = sub.size * (sub.boost || 1);
-  if (kind === "splat") octQuality(sub.mat); else sub.mat.uniforms.uOpacity.value = opt("n_sop");
+  if (kind === "splat") splatQuality(sub.mat); else sub.mat.uniforms.uOpacity.value = opt("n_sop");
   return sub.mat;
 }
 // Weak GPU (Pi 5 V3D): at most SUB_BUDGET map points a frame. The V3D spends ~55 ms per million points (vertex bound: a smaller canvas
@@ -1115,98 +1060,6 @@ function subFromList(sm) {
   subApply(sm.run, false, ids, vers, ns, poses, gone, sm.dir);
 }
 
-// ---------------- 3D map point octree (Potree-style level of detail) ----------------
-// memmap writes the point map as an octree (scene/<run>/octree.json + one n<L>_<x>_<y>_<z>.bin per node). Level L keeps one point per
-// cell of spacing voxel·2^(depth−L); a node is G such cells wide and its eight children (level L+1) halve both. Each point lives in
-// exactly one node (the coarsest one whose cell was still free), so coarse nodes give the whole room sparsely and finer nodes add detail.
-// Every frame the visible nodes are chosen by screen size (largest first) until the point budget is reached; only those are fetched and
-// drawn. Node file: N × uint16 xyz (fraction of the node cube) then N × RGB, copied into the GPU pools as they are (no parsing).
-//
-// GPU pools: the map is split into spatial blocks (cubes ≥ 2.5 m); each block owns a few large preallocated BufferGeometry segments
-// (SEG_PTS points: uint16 xyz, RGB, uint16 node slot). A node is copied into a range of a segment and uploaded with updateRange
-// (bufferSubData of that range only, never the whole buffer); one draw call per segment instead of one per node. Per-node data
-// (origin, level, drawn / visible-node index) lives in a float node table texture (one texel per slot): the vertex shader places the
-// point from it and drops points of nodes that are not drawn this frame. A block is drawn only when one of its nodes was chosen (the
-// node choice already culls by the view frustum) and its draw range covers only the chosen nodes' ranges.
-// Rebuild (loop closure, leveling): the new run loads into its own pools while the old run keeps being drawn; when the new run's chosen
-// nodes are on the GPU the two swap in one frame and the old pools are freed one segment per frame (no freeze).
-const gOct = new THREE.Group(); scene.add(gOct);
-const OCT_BUDGET = +(QS.get("budget") || 0), OCT_REFINE = +(QS.get("refine") || 0);
-let octFitted = false;   // first octree framing done
-const NT_W = 4096, NT_H = 4, NT_N = NT_W * NT_H, SEG_PTS = 1 << 17, BLOCK_M = 2.5;
-const oct = { cur:null, next:null, old:[], loading:0, drawn:0, nDrawn:0, box:null, want:null, meta:null };
-// weak GPU (Pi 5 V3D): 1 M points at High — nodes are chosen largest-on-screen first, so near surfaces keep full detail and only far
-// ones get sparser as the map grows (fps stays flat instead of falling with map size)
-function octBudget() { return OCT_BUDGET || (quality === "high" ? (WEAK_GPU ? 1000000 : 3000000) : 800000); }
-// A new run (rebuild, or the replay started over) reuses the dropped run's pools: its segments and node table are recycled one per
-// frame (slots cleared, buffers kept on the GPU), so a run change allocates and frees almost nothing (no GC spike, no buffer storm)
-oct.spareSegs = []; oct.spareTabs = [];
-function octNewRun(run, meta) {
-  let table, tex;
-  const sp = oct.spareTabs.pop();
-  if (sp) { ({ table, tex } = sp); table.fill(0); tex.needsUpdate = true; }
-  else { table = new Float32Array(NT_N * 4); tex = new THREE.DataTexture(table, NT_W, NT_H, THREE.RGBAFormat, THREE.FloatType); tex.magFilter = tex.minFilter = THREE.NearestFilter; tex.generateMipmaps = false; tex.needsUpdate = true; }
-  let lb = 0; for (let l = meta.depth; l >= 0; l--) if (meta.vox * meta.g * 2 ** (meta.depth - l) >= BLOCK_M) { lb = l; break; }
-  const grp = new THREE.Group(); gOct.add(grp);
-  return { run, meta, lb, nodes:new Map(), roots:[], blocks:new Map(), table, tex, grp, free:[], nextSlot:1, tlo:NT_N, thi:-1, loadedPts:0, box:null, tick:0, want:[], sel:null, t0:performance.now() };
-}
-// slot 0 is the dead slot: its table texel stays 0 (not drawn), so freed or spare pool ranges point at it
-function octSlot(R) { return R.free.length ? R.free.pop() : R.nextSlot < NT_N ? R.nextSlot++ : -1; }
-function octTable(R, s, x, y, z, w) { const o = 4 * s, T = R.table; T[o] = x; T[o + 1] = y; T[o + 2] = z; T[o + 3] = w; if (s < R.tlo) R.tlo = s; if (s > R.thi) R.thi = s; }
-function octBlock(R, nd) {
-  const k = nd.l < R.lb ? "c" : (() => { const f = 2 ** (nd.l - R.lb); return Math.floor(nd.x / f) + "/" + Math.floor(nd.y / f) + "/" + Math.floor(nd.z / f); })();
-  let b = R.blocks.get(k); if (!b) { b = { segs:[] }; R.blocks.set(k, b); }
-  return b;
-}
-function octSeg(R, cap) {
-  if (cap <= SEG_PTS && oct.spareSegs.length) { const s = oct.spareSegs.pop(); R.grp.add(s.p); return s; }
-  const n = Math.max(SEG_PTS, cap), g = new THREE.BufferGeometry();
-  const pos = new THREE.BufferAttribute(new Uint16Array(n * 3), 3, true), col = new THREE.BufferAttribute(new Uint8Array(n * 3), 3, true), sl = new THREE.BufferAttribute(new Uint16Array(n), 1, false);
-  for (const a of [pos, col, sl]) a.setUsage(THREE.DynamicDrawUsage);
-  g.setAttribute("position", pos); g.setAttribute("color", col); g.setAttribute("slot", sl);
-  g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e4); g.setDrawRange(0, 0);
-  // drawn with an empty range until octUpdate picks its nodes: three still uploads its buffers (a run loading in the background is on
-  // the GPU before it is swapped in)
-  const p = new THREE.Points(g, octMat); p.frustumCulled = false; p.matrixAutoUpdate = false;
-  R.grp.add(p);
-  const s = { g, p, n, top:0, free:[], lo:Infinity, hi:-1, nodes:new Set(), zero:false };
-  p.userData.seg = s;
-  return s;
-}
-function octAlloc(R, nd, N) {
-  const b = octBlock(R, nd), cap = N > SEG_PTS / 2 ? N : Math.ceil(N * 1.25) + 32;   // room to grow in place (points are only added)
-  for (const s of b.segs) {
-    const i = s.free.findIndex(f => f[1] >= cap);
-    if (i >= 0) { const f = s.free[i], off = f[0]; if (f[1] === cap) s.free.splice(i, 1); else { f[0] += cap; f[1] -= cap; } return { s, off, cap }; }
-    if (s.top + cap <= s.n) { const off = s.top; s.top += cap; return { s, off, cap }; }
-  }
-  const s = octSeg(R, cap); b.segs.push(s); s.top = cap; return { s, off:0, cap };
-}
-function octRelease(R, nd) {
-  if (!nd.seg) return;
-  const s = nd.seg; s.g.attributes.slot.array.fill(0, nd.off, nd.off + nd.cap); octDirty(s, nd.off, nd.off + nd.cap);
-  s.free.push([nd.off, nd.cap]); s.nodes.delete(nd);
-  octTable(R, nd.slot, 0, 0, 0, 0); R.free.push(nd.slot);
-  R.loadedPts -= nd.loadedN; nd.seg = null; nd.slot = -1; nd.loadedN = 0; nd.loadedVer = -1; nd.tw = 0;
-}
-function octDirty(s, a, b) { if (a < s.lo) s.lo = a; if (b > s.hi) s.hi = b; }
-// node bytes → its pool range (in place when it still fits), slot attribute, table texel (not drawn until octUpdate picks it)
-function octPut(R, nd, buf, N, ver) {
-  if (!nd.seg || nd.cap < N) {
-    octRelease(R, nd);
-    const slot = octSlot(R); if (slot < 0) return;
-    const a = octAlloc(R, nd, N);
-    nd.seg = a.s; nd.off = a.off; nd.cap = a.cap; nd.slot = slot; a.s.nodes.add(nd);
-    a.s.g.attributes.slot.array.fill(0, nd.off + N, nd.off + nd.cap);
-  }
-  const s = nd.seg, at = s.g.attributes;
-  at.position.array.set(new Uint16Array(buf, 0, N * 3), nd.off * 3);
-  at.color.array.set(new Uint8Array(buf, N * 6, N * 3), nd.off * 3);
-  at.slot.array.fill(nd.slot, nd.off, nd.off + N);
-  octDirty(s, nd.off, nd.off + nd.cap);
-  octTable(R, nd.slot, nd.x * nd.size, nd.y * nd.size, nd.z * nd.size, 0); nd.tw = 0;
-  R.loadedPts += N - nd.loadedN; nd.loadedN = N; nd.loadedVer = ver;
-}
 // raw sub-uploads (three uploads a whole texture on needsUpdate): only the changed rectangle
 function texSub(tex, x, y, w, h, type, data) {
   const p = renderer.properties.get(tex);
@@ -1217,121 +1070,10 @@ function texSub(tex, x, y, w, h, type, data) {
   gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, gl.RGBA, type, data);
   return true;
 }
-// once per frame before drawing: each segment's changed range (one bufferSubData per attribute), the changed table rows
-// GPU upload budget per frame (bytes of buffer sub-uploads): a big burst (a rebuilt map, a recycled pool's slots) goes up over several
-// frames instead of stalling one frame in the driver (frame gaps of 200+ ms with no script long task)
-const FLUSH_BYTES = WEAK_GPU ? 768 * 1024 : 8 * 1024 * 1024;
-function octFlush(R) {
-  let budget = FLUSH_BYTES;
-  for (const b of R.blocks.values()) for (const s of b.segs) {
-    if ((s.hi < 0 && !s.zero) || !s.p.visible) continue;
-    const cost = (s.hi >= 0 ? (s.hi - s.lo) * 11 : 0) + (s.zero ? s.n * 2 : 0);
-    if (cost > budget && budget < FLUSH_BYTES) continue;   // next frame (one oversize range still goes alone)
-    budget -= cost;   // a hidden segment keeps its changed range until it is drawn (three keeps one range per upload)
-    const at = s.g.attributes, n = s.hi - s.lo;
-    if (s.hi >= 0) {
-      at.position.updateRange.offset = s.lo * 3; at.position.updateRange.count = n * 3; at.position.needsUpdate = true;
-      at.color.updateRange.offset = s.lo * 3; at.color.updateRange.count = n * 3; at.color.needsUpdate = true;
-    }
-    // a recycled segment: its whole slot attribute (cleared to the dead slot) goes up once
-    if (s.zero) { at.slot.updateRange.offset = 0; at.slot.updateRange.count = s.n; s.zero = false; } else { at.slot.updateRange.offset = s.lo; at.slot.updateRange.count = n; }
-    at.slot.needsUpdate = true;
-    s.lo = Infinity; s.hi = -1;
-  }
-  if (R.thi < 0) return;
-  const gl = renderer.getContext();
-  for (let row = Math.floor(R.tlo / NT_W); row <= Math.floor(R.thi / NT_W); row++) {
-    const a = row === Math.floor(R.tlo / NT_W) ? R.tlo % NT_W : 0, b = row === Math.floor(R.thi / NT_W) ? R.thi % NT_W : NT_W - 1;
-    if (!texSub(R.tex, a, row, b - a + 1, 1, gl.FLOAT, R.table.subarray(4 * (row * NT_W + a), 4 * (row * NT_W + b + 1)))) { R.tex.needsUpdate = true; break; }
-  }
-  R.tlo = NT_N; R.thi = -1;
-}
-function octFreeRun(R) { if (R) { R.grp.visible = false; oct.old.push(R); } }
-// a dropped run: its segments are freed one per frame (a big map is hundreds of MB of buffers: freeing them at once stalls the GPU)
-function octFreeStep() {
-  const R = oct.old[0]; if (!R) return;
-  R.grp.visible = false;
-  const c = R.grp.children[0];
-  if (c) {
-    R.grp.remove(c);
-    const s = c.userData.seg;
-    if (s && s.n === SEG_PTS && oct.spareSegs.length < 96) {   // kept for the next run: slots to the dead slot, nothing freed
-      s.g.attributes.slot.array.fill(0); Object.assign(s, { top:0, free:[], lo:Infinity, hi:-1, zero:true }); s.nodes.clear(); s.g.setDrawRange(0, 0);
-      oct.spareSegs.push(s);
-    } else c.geometry.dispose();
-    return;
-  }
-  gOct.remove(R.grp); R.nodes.clear(); R.blocks.clear();
-  if (oct.spareTabs.length < 2) oct.spareTabs.push({ table:R.table, tex:R.tex }); else R.tex.dispose();
-  oct.old.shift();
-}
-// node list of a run (all of it, or only the nodes that changed: binary stream): nodes are added or grow, never removed within a run
-function octIndex(run, meta, list, n) {
-  let R = oct.cur && oct.cur.run === run ? oct.cur : oct.next && oct.next.run === run ? oct.next : null;
-  if (!R) {
-    R = octNewRun(run, meta); if (oct.cur) metEvent("new map run " + run);
-    if (!oct.cur) { oct.cur = R; R.grp.visible = true; } else { octFreeRun(oct.next); oct.next = R; }
-  }
-  const m = R.meta; let added = false;
-  for (let i = 0; i < n; i++) {
-    const l = list[6 * i], x = list[6 * i + 1], y = list[6 * i + 2], z = list[6 * i + 3], key = l + "/" + x + "/" + y + "/" + z;
-    let nd = R.nodes.get(key);
-    if (!nd) {
-      const size = m.vox * m.g * 2 ** (m.depth - l);
-      nd = { key, l, x, y, z, size, spacing:m.vox * 2 ** (m.depth - l), kids:[], seg:null, off:0, cap:0, slot:-1, tw:0, loadedN:0, loadedVer:-1, loading:false, used:0,
-             box:new THREE.Box3(new THREE.Vector3(x * size, y * size, z * size), new THREE.Vector3((x + 1) * size, (y + 1) * size, (z + 1) * size)) };
-      nd.center = nd.box.getCenter(new THREE.Vector3()); nd.radius = size * 0.866;
-      R.nodes.set(key, nd); added = true;
-      if (l >= m.depth - 1) { if (!R.box) R.box = nd.box.clone(); else R.box.union(nd.box); }
-    }
-    nd.n = list[6 * i + 4]; nd.ver = list[6 * i + 5];
-  }
-  if (added) {
-    R.roots = [];
-    for (const nd of R.nodes.values()) nd.kids = [];
-    for (const nd of R.nodes.values()) {
-      const p = R.nodes.get((nd.l - 1) + "/" + Math.floor(nd.x / 2) + "/" + Math.floor(nd.y / 2) + "/" + Math.floor(nd.z / 2));
-      if (p) p.kids.push(nd); else R.roots.push(nd);
-    }
-  }
-  if (R === oct.cur) octFrame();
-  invalidate();
-}
-function octFrame() {
-  const R = oct.cur; oct.box = R ? R.box : null; oct.meta = R ? R.meta : null;
-  // floor pad and grid go under the point map: framed before the octree list came (occupancy grid box, z 0 … 2), they sat
-  // above the map's floor and the half-transparent dark pad dimmed everything below it (a white desk drew grey)
-  if (oct.box) { if (!userMoved && !QS.get("cam") && !octFitted && !deskFitted) fitView(planMode); else { const b = contentBox(); if (b) stageFor(b); } octFitted = true; }
-}
-// file mode without the binary stream: the whole node list from octree.json
-async function loadOctree(o) {
-  const R = [oct.cur, oct.next].find(r => r && r.run === o.run);
-  if (oct.busyList || (R && oct.listVer === o.ver)) return;
-  oct.busyList = true; pendingLoads++;
-  try {
-    const r = await fetch("/file/" + o.path + "?v=" + o.ver);
-    if (r.ok) {
-      const j = await r.json();
-      if (j.run === o.run) {
-        const a = new Int32Array(j.nodes.length * 6); j.nodes.forEach((nd, i) => a.set(nd, 6 * i));
-        octIndex(o.run, { vox:j.voxel, g:j.g, depth:j.depth, dir:o.dir }, a, j.nodes.length); oct.listVer = o.ver;
-      }
-    }
-  } catch (e) {}
-  oct.busyList = false; pendingLoads--; loadDone();
-}
-// Visible-node texture (Potree's adaptive point size): one texel per drawn node in breadth-first order, R = mask of drawn children
-// (bit = octant x + 2y + 4z), G·256 + B = index offset to its first drawn child (children follow in octant order). The vertex shader
-// walks down from its own node to the deepest drawn node at the point and takes that level's spacing, so a coarse point inside a
-// refined area is drawn as small as the fine points around it and the surface closes without blobs.
-const VIS_W = 4096;
-const octVis = { data:new Uint8Array(VIS_W * 4), tex:null };
-octVis.tex = new THREE.DataTexture(octVis.data, VIS_W, 1, THREE.RGBAFormat, THREE.UnsignedByteType);
-octVis.tex.magFilter = octVis.tex.minFilter = THREE.NearestFilter; octVis.tex.generateMipmaps = false;
 // splat size cap: 50 px (v0.8.0) so near surfaces stay closed on the board / PC screens; 14 px on touch screens (phones), where close-up points swelled into big discs
-const octUni = { sizeK:{ value:1.3 }, minPx:{ value:1.5 }, maxPx:{ value:matchMedia("(pointer: coarse)").matches ? 14 : 50 }, vis:{ value:octVis.tex }, nodes:{ value:null }, ceil:{ value:1e9 }, vox:{ value:0.02 }, g:{ value:32 }, depthL:{ value:5 },
+const splatUni = { minPx:{ value:1.5 }, maxPx:{ value:matchMedia("(pointer: coarse)").matches ? 14 : 50 },
                  pass:{ value:0 }, depth:{ value:null }, res:{ value:new THREE.Vector2(1, 1) }, near:{ value:0.05 }, far:{ value:500 }, band:{ value:1.5 } };
-// round splat fragment shader (octree map and High chunk map): pass 0 colour (+ paraboloid depth in High), pass 1 blended colour × weight
+// round splat fragment shader (High): pass 0 colour (+ paraboloid depth in High), pass 1 blended colour × weight
 const SPLAT_FRAG = `uniform float uPass; uniform highp sampler2D uDepth; uniform vec2 uRes; uniform float uNear; uniform float uFar; uniform float uBand; varying vec3 vC; varying float vR; varying float vZ;
       void main(){ vec2 q = gl_PointCoord * 2.0 - 1.0; float r2 = dot(q, q); if (r2 > 1.0) discard;
         if (uPass < 0.5) {
@@ -1346,169 +1088,17 @@ const SPLAT_FRAG = `uniform float uPass; uniform highp sampler2D uDepth; uniform
         float z = texture2D(uDepth, gl_FragCoord.xy / uRes).r * 2.0 - 1.0, front = 2.0 * uNear * uFar / (uFar + uNear - z * (uFar - uNear));
         if (vZ > front + max(uBand * vR, 0.006 * front)) discard;
         float w = 1.0 - r2; gl_FragColor = vec4(vC * w, w); }`;
-function octMaterial() {
-  // round splats sized by the local point spacing: neighbouring points overlap into a closed surface and EDL shades its edges;
-  // colours are drawn as stored (sRGB photo colours straight to the sRGB canvas). Pass 1 (blended splats, see renderFrame): colour ×
-  // weight (1 − r², Potree) for splats within a depth band behind the nearest surface (band × splat radius, at least 0.6 % of the depth).
-  // The point's node comes from the slot attribute: node table texel = (origin xyz, (visible index + 1)·16 + level), 0 = not drawn.
-  return octQuality(new THREE.ShaderMaterial({
-    uniforms:{ uNodes:octUni.nodes, uCeil:octUni.ceil, uVox:octUni.vox, uG:octUni.g, uDepthL:octUni.depthL, uVis:octUni.vis, uScale:pointUniforms.scale, uK:octUni.sizeK, uMin:octUni.minPx, uMax:octUni.maxPx,
-               uPass:octUni.pass, uDepth:octUni.depth, uRes:octUni.res, uNear:octUni.near, uFar:octUni.far, uBand:octUni.band, ...monoUniforms() },
-    vertexShader:`attribute vec3 color; attribute float slot; uniform sampler2D uNodes; uniform float uCeil; uniform float uVox; uniform float uG; uniform float uDepthL; uniform sampler2D uVis; uniform float uScale; uniform float uK; uniform float uMin; uniform float uMax; varying vec3 vC; varying float vR; varying float vZ; ${MONO_GLSL}
-      float bitAt(float m, float b){ return mod(floor(m / exp2(b)), 2.0); }
-      void main(){
-        vec4 nd = texture2D(uNodes, vec2((mod(slot, ${NT_W}.0) + 0.5) / ${NT_W}.0, (floor(slot / ${NT_W}.0) + 0.5) / ${NT_H}.0));
-        float vi = floor(nd.w / 16.0) - 1.0;
-        if (vi < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vR = 0.0; vZ = 0.0; return; }
-        float lv = nd.w - 16.0 * floor(nd.w / 16.0), sp = uVox * exp2(uDepthL - lv);
-        vec3 wp = nd.xyz + position * sp * uG;
-        if (wp.z > uCeil || wp.z > uMapCeil || wp.z < uMapFloor || (uObjCut > 0.5 && inObj(wp)) || liveCut(wp)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vR = 0.0; vZ = 0.0; return; }   // ceiling cut (no re-upload) · a registered object stands here
-        vC = uMono > 0.5 ? monoCol(wp.z) : color; vec4 mv = modelViewMatrix * vec4(wp, 1.0);
-        vec3 p = position; float idx = vi, d = 0.0;
-        for (int i = 0; i < 8; i++) {
-          vec4 t = texture2D(uVis, vec2((idx + 0.5) / ${VIS_W}.0, 0.5));
-          float m = floor(t.r * 255.0 + 0.5);
-          vec3 o = step(0.5, p); float oc = o.x + 2.0 * o.y + 4.0 * o.z;
-          if (bitAt(m, oc) < 0.5) break;
-          float before = 0.0;
-          for (int j = 0; j < 8; j++) { if (float(j) >= oc) break; before += bitAt(m, float(j)); }
-          idx += floor(t.g * 255.0 + 0.5) * 256.0 + floor(t.b * 255.0 + 0.5) + before;
-          p = p * 2.0 - o; d += 1.0;
-        }
-        float px = sp / exp2(d) * uK * uScale / -mv.z;
-        gl_PointSize = clamp(px, uMin, uMax); vR = 0.5 * gl_PointSize * -mv.z / uScale; vZ = -mv.z; gl_Position = projectionMatrix * mv; }`,
-    fragmentShader:SPLAT_FRAG, extensions:{ fragDepth:true } }));
-}
-// one material for every pool segment (one program and state set)
-const octMat = octMaterial();
 // High: paraboloid splat depth (gl_FragDepth turns off early depth rejection, so Low keeps flat discs for the Pi 5 GPU)
-function octQuality(m) { const on = quality === "high"; if (!!m.defines.PARA !== on) { if (on) m.defines.PARA = 1; else delete m.defines.PARA; m.needsUpdate = true; } return m; }
-// nodes come in batches (one /api/files request for up to 12 nodes or 300 k points, two batches in flight), largest on screen first
-const octFile = (R, nd) => R.meta.dir + "/n" + nd.l + "_" + nd.x + "_" + nd.y + "_" + nd.z + ".bin";
-async function octLoad(R, nds) {
-  oct.loading++;
-  const vers = nds.map(nd => nd.ver);
-  for (const nd of nds) nd.loading = true;
-  try {
-    const got = await loadBatch(nds.map(nd => octFile(R, nd)));
-    nds.forEach((nd, i) => {
-      const buf = got[octFile(R, nd)], N = buf ? Math.floor(buf.byteLength / 9) : 0;
-      if (N <= 0 || (R !== oct.cur && R !== oct.next)) return;
-      queueUpload(buf.byteLength, () => { if ((R === oct.cur || R === oct.next) && vers[i] === nd.ver) { octPut(R, nd, buf, N, vers[i]); invalidate(); } });
-    });
-  } catch (e) {}
-  for (const nd of nds) nd.loading = false;
-  oct.loading--; invalidate();
-  octPump();
-}
-function octPump() {
-  // a run being swapped in loads first; the drawn run keeps refining after it
-  for (const R of [oct.next, oct.cur]) {
-    if (!R) continue;
-    while (oct.loading < 2 && upQ.length < 24 && R.want.length) {
-      const b = []; let pts = 0;
-      while (R.want.length && b.length < 12 && pts < 300000) { const nd = R.want.shift(); if (!nd.loading && (!nd.seg || nd.loadedVer !== nd.ver)) { b.push(nd); pts += nd.n; } }
-      if (!b.length) break;
-      octLoad(R, b);
-    }
-  }
-}
-const _frus = new THREE.Frustum(), _pm = new THREE.Matrix4();
-const oc = n => (n.x & 1) | ((n.y & 1) << 1) | ((n.z & 1) << 2);   // octant of a node inside its parent
-// choose a run's nodes: largest on screen first, until the point budget; nodes beyond the middle of the fog band (drawn faded) refine
-// one step coarser (1.5× the on-screen spacing), nearer ones exactly as before; the missing ones are fetched; the least recently used
-// are freed when the loaded points exceed twice the budget
-function octSelect(R) {
-  const proj = pointUniforms.scale.value, cam = camera.position, budget = octBudget(), minPx = R.meta.g * (OCT_REFINE || (quality === "high" ? 1.0 : 2.2));   // refine while a node's point spacing on screen (2·radius / G) is above ~2 px (low: ~4 px)
-  const farD = scene.fog ? (scene.fog.near + scene.fog.far) / 2 : Infinity;
-  const pr = nd => { const d = nd.center.distanceTo(cam); return d < nd.radius ? 1e9 : nd.radius * proj / d; };
-  const heap = [];   // binary max-heap on priority
-  const push = nd => { if (!_frus.intersectsBox(nd.box)) return; const e = [pr(nd), nd]; heap.push(e); let i = heap.length - 1; while (i > 0) { const p = (i - 1) >> 1; if (heap[p][0] >= e[0]) break; heap[i] = heap[p]; i = p; } heap[i] = e; };
-  const pop = () => { const top = heap[0], last = heap.pop(); if (heap.length) { let i = 0; for (;;) { let c = 2 * i + 1; if (c >= heap.length) break; if (c + 1 < heap.length && heap[c + 1][0] > heap[c][0]) c++; if (heap[c][0] <= last[0]) break; heap[i] = heap[c]; i = c; } heap[i] = last; } return top; };
-  for (const r of R.roots) push(r);
-  const sel = new Set(), want = []; let pts = 0;
-  const tick = ++R.tick;
-  while (heap.length) {
-    const [p, nd] = pop();
-    if (nd.l > 0 && p < (nd.center.distanceTo(cam) - nd.radius > farD ? 1.5 * minPx : minPx)) continue;
-    if (pts + nd.n > budget) break;
-    sel.add(nd); pts += nd.n; nd.used = tick;
-    if (!nd.seg || nd.loadedVer !== nd.ver) want.push(nd);
-    for (const k of nd.kids) push(k);
-  }
-  R.want = want; R.sel = sel; R.selPts = pts;
-  if (R.loadedPts > 2 * budget) {
-    const old = [...R.nodes.values()].filter(n => n.seg && !sel.has(n)).sort((a, b) => a.used - b.used);
-    for (const n of old) { if (R.loadedPts <= 1.5 * budget) break; octRelease(R, n); }
-  }
-}
-function octUpdate() {
-  octFreeStep();
-  const R0 = oct.cur;
-  if (!R0 || !opt("c_scene")) { gOct.visible = false; oct.drawn = 0; return; }
-  gOct.visible = true;
-  camera.updateMatrixWorld(); _pm.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse); _frus.setFromProjectionMatrix(_pm);
-  // a rebuilt map loading in the background: swap when its chosen nodes are all on the GPU (or after 6 s), then free the old pools
-  const N = oct.next;
-  if (N) {
-    octSelect(N); octFlush(N);
-    let ready = !N.want.length; if (ready) for (const nd of N.sel) if (!nd.seg || nd.loadedVer !== nd.ver) { ready = false; break; }
-    if ((ready && N.sel.size) || performance.now() - N.t0 > 6000) { octFreeRun(oct.cur); oct.cur = N; oct.next = null; N.grp.visible = true; octFrame(); }
-  }
-  const R = oct.cur;
-  octSelect(R);
-  oct.want = R.want; octPump();
-  // drawn nodes in breadth-first order → visible-node texture (see octMaterial)
-  const sel = R.sel, isOn = nd => sel.has(nd) && nd.seg;
-  const order = [], q = R.roots.filter(isOn);
-  for (let h = 0; h < q.length && q.length < VIS_W; h++) { const nd = q[h]; nd._i = h; order.push(nd); }
-  // breadth-first: children of each node in octant order, appended after everything queued so far
-  let visChanged = false;
-  for (let h = 0; h < order.length && order.length < VIS_W; h++) {
-    const nd = order[h], kids = nd.kids.filter(isOn).sort((a, b) => oc(a) - oc(b));
-    let mask = 0; const first = order.length;
-    for (const k of kids) { if (order.length >= VIS_W) break; mask |= 1 << oc(k); k._i = order.length; order.push(k); }
-    const off = first - h, D = octVis.data, o = 4 * h, hi = (off >> 8) & 255, lo = off & 255;
-    if (D[o] !== mask || D[o + 1] !== hi || D[o + 2] !== lo) { D[o] = mask; D[o + 1] = hi; D[o + 2] = lo; D[o + 3] = 255; visChanged = true; }
-  }
-  if (visChanged) octVis.tex.needsUpdate = true;   // uploaded only when the drawn node set changed (an orbit over a loaded map uploads nothing)
-  const drawSet = new Set(order);
-  let drawn = 0, nDrawn = 0;
-  for (const b of R.blocks.values()) for (const s of b.segs) {
-    let lo = Infinity, hi = -1;
-    for (const nd of s.nodes) {
-      const on = drawSet.has(nd), w = on ? (nd._i + 1) * 16 + nd.l : 0;
-      if (w !== nd.tw) { nd.tw = w; octTable(R, nd.slot, nd.x * nd.size, nd.y * nd.size, nd.z * nd.size, w); }
-      if (on) { drawn += nd.loadedN; nDrawn++; if (nd.off < lo) lo = nd.off; if (nd.off + nd.cap > hi) hi = nd.off + nd.cap; }
-    }
-    s.p.visible = hi > lo; if (hi > lo) s.g.setDrawRange(lo, hi - lo);
-  }
-  octFlush(R);
-  octUni.ceil.value = opt("c_ceil") || !(camTop > -1e8) ? 1e9 : camTop + 1.2;   // ceiling cut: highest camera so far + 1.2 m (about the ceiling; walls reach 2.9 m in a room scanned at 1.4–1.6 m)
-  const m = R.meta; octUni.nodes.value = R.tex; octUni.vox.value = m.vox; octUni.g.value = m.g; octUni.depthL.value = m.depth;
-  oct.drawn = drawn; oct.nDrawn = nDrawn;
-  const el = $("octinfo"); if (el) { let segs = 0; for (const b of R.blocks.values()) segs += b.segs.length; el.textContent = `points ${(drawn / 1e6).toFixed(2)} M drawn (${nDrawn} nodes, ${segs} pools) · budget ${(octBudget() / 1e6).toFixed(1)} M · map ${R.nodes.size} nodes`; }
-}
+function splatQuality(m) { const on = quality === "high"; if (!!m.defines.PARA !== on) { if (on) m.defines.PARA = 1; else delete m.defines.PARA; m.needsUpdate = true; } return m; }
 
 function drawObjects() {  invalidate();
   objBoxes();   // map points give way to the registered objects
   disposeGroup(gObjs); disposeGroup(gHeldPts); disposeGroup(gHeldBox); disposeGroup(gXray); disposeGroup(gXrayHeld);
   gObjs.visible = true;
   gSub.visible = !!(view && view.scene_points && view.scene_points.submap && opt("c_scene"));
-  if (view && view.scene_points && opt("c_scene")) {   // whole-scene 3D map points (walls, desks, floor)
-    const sp = view.scene_points, mat = () => pointMat({ size:(sp.voxel || 0.02) * splatK(sp), vertexColors:true, square:true, opacity:opt("n_sop"), mono:true });
-    if (sp.octree) {   // octree map: the level-of-detail pass (octUpdate) picks and fetches nodes every frame (node list: binary stream, else octree.json)
-      if (!DELTA) loadOctree(sp.octree);
-    } else if (sp.submap) {   // pose chunks: the list comes in the binary stream (section 8), else whole from view.json
-      if (!DELTA && sp.submap.list) subFromList(sp.submap);
-      subMat(); gSub.visible = true;
-    } else if (sp.chunks != null) {   // chunked map: only chunks not yet fetched are downloaded and appended to gScene (not rebuilt here)
-      loadSceneChunks(sp);
-    } else {
-      const so = { id:"scene", points:sp };
-      ensurePoints(so); const se = plyCache.get("pscene");
-      if (se && se.geom) { const p = new THREE.Points(se.geom, mat()); p.userData.shared = true; gObjs.add(p); }
-    }
+  if (gSub.visible) {   // map chunks: the list comes in the binary stream (section 8), else whole from view.json
+    if (!DELTA && view.scene_points.submap.list) subFromList(view.scene_points.submap);
+    subMat();
   }
   for (const [id, b] of bodies) { const o = objs.get(id); disposeGroup(b.grp); b.mesh.visible = b.grp.visible = !!(b.T && o && objVisible(o)); }
   const bx = opt("c_boxes") ? [] : null;   // every visible object's box: one merged line set (one draw call), rebuilt only when objects change
@@ -1566,7 +1156,7 @@ function drawObjects() {  invalidate();
   // 다 받을 때까지(길어야 PLY_KEEP_MS) 남겨 지도가 비지 않게 한다. 다시 쌓기 밖에서 떠난 물체 · gone 으로 떠난 물체는 바로 지움
   const now = performance.now(), rb = now - rebuildT < PLY_KEEP_MS; let kept = false;
   for (const [k, e] of plyCache) {
-    if (k === "pscene" || objs.has(+k.slice(1))) { delete e.left; continue; }
+    if (objs.has(+k.slice(1))) { delete e.left; continue; }
     e.left = e.left ?? now;
     if (rb && waiting && k[0] === "p" && e.left >= rebuildT && !offDesk(e) && e.geom && opt("c_points")) {
       const pts = new THREE.Points(e.geom, pointMat({ size:(e.voxel || 0.02) * opt("n_psize"), vertexColors:opt("s_pcolor") === "true colour", color:e.st ?? 0xc83cc8, square:false, front:true }));
@@ -2296,7 +1886,7 @@ renderer.domElement.addEventListener("pointermove", e => {
 renderer.domElement.addEventListener("pointerleave", () => { if (hoverId != null) { hoverId = null; drawHighlight(); } });
 
 // toolbar: top view / fit
-// Content box: the point map when there is one, else the occupancy grid.
+// Content box: the occupancy grid.
 function contentBox() {
   // 책상 보기: 팔 받침 둘레 작업 공간(± ARM_REACH, 받침 기준 책상 면 z −0.015 ~ 0.35 m). 지도가 자라거나 다시 쌓여도 같은 틀
   if (DESK) {
@@ -2304,8 +1894,7 @@ function contentBox() {
     return new THREE.Box3(new THREE.Vector3(c.x - ARM_REACH, c.y - ARM_REACH, c.z - 0.015), new THREE.Vector3(c.x + ARM_REACH, c.y + ARM_REACH, c.z + 0.35));
   }
   const b = new THREE.Box3();
-  if (oct.box && opt("c_scene")) b.union(oct.box);
-  // the occupancy grid covers the whole map at once (the point map arrives node by node after a rebuild): fit to both
+  // the occupancy grid covers the whole map at once (the point map arrives piece by piece)
   if (view && view.grid) {
     const g = view.grid; b.union(new THREE.Box3(new THREE.Vector3(g.origin[0], g.origin[1], 0), new THREE.Vector3(g.origin[0] + g.width * g.resolution, g.origin[1] + g.height * g.resolution, 2 * SC)));
   }
@@ -2449,7 +2038,7 @@ function setChase(on) { $("c_chase").checked = on; $("c_chase").onchange(); }
 function press3D() {
   if (!planMode && !opt("c_chase") && view && view.cam) { setChase(true); return; }
   if (opt("c_chase")) setChase(false);
-  autoFit = true; if (LIVE && liveGrid && !oct.box && !DESK) fitViewTo(liveGrid); else fitView(false, false);
+  autoFit = true; if (LIVE && liveGrid && !DESK) fitViewTo(liveGrid); else fitView(false, false);
 }
 $("b_top").onclick = () => { if (opt("c_chase")) setChase(false); autoFit = false; fitView(true, false); }; $("b_fit").onclick = press3D;
 addEventListener("keydown", e => {
@@ -2516,7 +2105,7 @@ function applyView(v) {
   // Clicking an object still highlights its points.
   // a coloured point map already shows the objects: their segment points start off then. The colourless map (default) keeps them on —
   // they are the only RGB in the scene
-  if (pointsAuto && !opt("c_mono") && view.scene_points && (view.scene_points.octree || view.scene_points.submap) && $("c_points").checked) { pointsAuto = false; $("c_points").checked = false; }
+  if (pointsAuto && !opt("c_mono") && view.scene_points && view.scene_points.submap && $("c_points").checked) { pointsAuto = false; $("c_points").checked = false; }
   objs.clear(); for (const o of view.objects) objs.set(o.id, o);
   { const run = view.scene_points && view.scene_points.run; if (!first && prev.run !== undefined && run !== prev.run) rebuildT = performance.now(); }   // 다시 쌓기 시작(drawObjects 가 떠난 점을 잠깐 남김)
   releaseHeld();
@@ -2524,7 +2113,7 @@ function applyView(v) {
   if (selected != null && !objs.has(selected)) selected = null;
   // geometry-relevant signature only: n_obs / last_seen / score change every keyframe and must not rebuild anything
   let sObj = ""; for (const o of view.objects) sObj += o.id + "|" + o.state + "|" + o.pos[0] + "," + o.pos[1] + "," + o.pos[2] + "|" + o.extent[0] + "," + o.extent[1] + "," + o.extent[2] + "|" + (o.points ? o.points.stamp : "") + "|" + (o.shape ? o.shape.stamp : "") + "|" + (o.mesh ? o.mesh.stamp : "") + "|" + (o.pending ? 1 : 0) + "|" + (o.rgbd ? 1 : 0) + "|" + (o.room ?? "") + ";";
-  if (view.scene_points) sObj += "scene|" + (view.scene_points.octree ? "o" + view.scene_points.octree.run + ":" + view.scene_points.octree.ver : (view.scene_points.chunks ?? view.scene_points.stamp)) + "|" + view.scene_points.run + "|" + (view.scene_points.surface ? view.scene_points.surface.regions.map(r => r[3] * 1000 + (r[4] || 0)).reduce((a, b) => a + b, 0) : "");
+  if (view.scene_points) sObj += "scene|" + view.scene_points.run;
   // graph: edges compared as text; the trajectory (grows every keyframe in a live run) only by its length, redrawn at most once a second
   const sGraph = JSON.stringify(view.graph.edges || []), sRooms = JSON.stringify(view.rooms), sGrid = JSON.stringify(view.grid);
   const nTraj = (view.graph.nodes || []).length, nowT = performance.now();
@@ -2593,12 +2182,12 @@ let poseWall = 0, viewWall = 0, poseCam = 0;
 const met = { frames: 0, np: 0, lat: [], clat: [], vlat: [], t0: performance.now(), rms: 0, fms: 0, ams: 0, nv: 0, kb: 0, gap: 0, lastRaf: 0, lastChange: -1e9, lt: 0, ltMax: 0 };
 // freezes: longest gap between animation frames while the scene is changing (data applied within the last second), and main-thread
 // long tasks (> 50 ms, count and longest)
-// ?metrics=1: run boundaries (a new trajectory / octree run) with the page's JS heap; the server adds the board's MemAvailable
+// ?metrics=1: run boundaries (a new trajectory) with the page's JS heap; the server adds the board's MemAvailable
 function metEvent(what) { if (QS.get("metrics") === "1") fetch(`/api/metric?event=${encodeURIComponent(what)}&jsmb=${performance.memory ? (performance.memory.usedJSHeapSize / 1048576).toFixed(0) : "-"}`, { headers:PAM_HDR }).catch(() => {}); }
 try { new PerformanceObserver(l => { for (const e of l.getEntries()) { met.lt++; met.ltMax = Math.max(met.ltMax, e.duration); } }).observe({ entryTypes:["longtask"] }); } catch (e) {}
 if (QS.get("metrics") === "1") setInterval(() => {
   const dt = (performance.now() - met.t0) / 1000, qq = (a, p) => { a.sort((x, y) => x - y); return a.length ? a[Math.min(a.length - 1, Math.floor(a.length * p))].toFixed(0) : "-"; };
-  fetch(`/api/metric?fps=${(met.frames / dt).toFixed(1)}&lat50=${qq(met.lat, 0.5)}&lat95=${qq(met.lat, 0.95)}&n=${met.lat.length}&clat50=${qq(met.clat, 0.5)}&clat95=${qq(met.clat, 0.95)}&vlat50=${qq(met.vlat, 0.5)}&vlat95=${qq(met.vlat, 0.95)}&vn=${met.vlat.length}&rms=${(met.rms / Math.max(met.frames, 1)).toFixed(1)}&fms=${(met.fms / Math.max(met.nv, 1)).toFixed(1)}&ams=${(met.ams / Math.max(met.nv, 1)).toFixed(1)}&nv=${met.nv}&kb=${met.kb.toFixed(0)}&gap=${met.gap.toFixed(0)}&lt=${met.lt}&ltmax=${met.ltMax.toFixed(0)}&np=${(met.np / dt).toFixed(0)}&pts=${(oct.drawn / 1e3).toFixed(0)}&mapk=${oct.cur ? (oct.cur.loadedPts / 1e3).toFixed(0) : 0}&jsmb=${performance.memory ? (performance.memory.usedJSHeapSize / 1048576).toFixed(0) : "-"}&lfps=${(lcam.st.drawn / dt).toFixed(1)}&llat50=${qq(lcam.st.lat, 0.5)}&llat95=${qq(lcam.st.lat, 0.95)}&lkbs=${(lcam.st.kb.reduce((a, b) => a + b, 0) / dt).toFixed(0)}&lenc=${(lcam.st.enc.reduce((a, b) => a + b, 0) / Math.max(1, lcam.st.enc.length)).toFixed(2)}`, { headers:PAM_HDR }).catch(() => {});
+  fetch(`/api/metric?fps=${(met.frames / dt).toFixed(1)}&lat50=${qq(met.lat, 0.5)}&lat95=${qq(met.lat, 0.95)}&n=${met.lat.length}&clat50=${qq(met.clat, 0.5)}&clat95=${qq(met.clat, 0.95)}&vlat50=${qq(met.vlat, 0.5)}&vlat95=${qq(met.vlat, 0.95)}&vn=${met.vlat.length}&rms=${(met.rms / Math.max(met.frames, 1)).toFixed(1)}&fms=${(met.fms / Math.max(met.nv, 1)).toFixed(1)}&ams=${(met.ams / Math.max(met.nv, 1)).toFixed(1)}&nv=${met.nv}&kb=${met.kb.toFixed(0)}&gap=${met.gap.toFixed(0)}&lt=${met.lt}&ltmax=${met.ltMax.toFixed(0)}&np=${(met.np / dt).toFixed(0)}&jsmb=${performance.memory ? (performance.memory.usedJSHeapSize / 1048576).toFixed(0) : "-"}&lfps=${(lcam.st.drawn / dt).toFixed(1)}&llat50=${qq(lcam.st.lat, 0.5)}&llat95=${qq(lcam.st.lat, 0.95)}&lkbs=${(lcam.st.kb.reduce((a, b) => a + b, 0) / dt).toFixed(0)}&lenc=${(lcam.st.enc.reduce((a, b) => a + b, 0) / Math.max(1, lcam.st.enc.length)).toFixed(2)}`, { headers:PAM_HDR }).catch(() => {});
   Object.assign(lcam.st, { drawn:0, got:0, lat:[], clat:[], enc:[], kb:[] });
   met.frames = 0; met.np = 0; met.lat = []; met.clat = []; met.vlat = []; met.rms = met.fms = met.ams = met.nv = met.kb = met.gap = met.lt = met.ltMax = 0; met.t0 = performance.now();
 }, 2000);
@@ -2639,7 +2228,7 @@ function startFileEvents() {
 
 // ---------------- binary delta stream (/bstream) ----------------
 // The server remembers what this page has and sends only what is new (see viewer/sgview/src/delta.rs): changed view keys, changed
-// or new objects (+ the id order), appended trajectory points, changed 32-cell map tiles, octree nodes that grew, the camera pose.
+// or new objects (+ the id order), appended trajectory points, changed 32-cell map tiles, the camera pose.
 // A worker reads the stream, decodes each frame (JSON parse, map tiles → RGBA in texture row order, typed arrays) and transfers the
 // buffers; the main thread only applies them. The connection is retried every second; a new connection starts from nothing (full state).
 // A connection that stays open but goes silent (no bytes for STALL_MS; the server sends a keepalive every 3 s) is dropped and retried too.
@@ -2717,10 +2306,6 @@ function frame(u8) {
         tiles.push({ x:x0, y:h - y0 - th, w:tw, h:th, rgba }); tr.push(rgba.buffer);
       }
       out.map = { ver, w, h, full, tiles };
-    } else if (tag === 6) {
-      const run = dv.getFloat64(a, true), reset = u8[a + 8] === 1, k = dv.getUint32(a + 9, true), list = new Int32Array(k * 6); let p = a + 13;
-      for (let i = 0; i < k; i++, p += 21) { list[6 * i] = u8[p]; list[6 * i + 1] = dv.getInt32(p + 1, true); list[6 * i + 2] = dv.getInt32(p + 5, true); list[6 * i + 3] = dv.getInt32(p + 9, true); list[6 * i + 4] = dv.getUint32(p + 13, true); list[6 * i + 5] = dv.getUint32(p + 17, true); }
-      out.oct = { run, reset, list, n:k }; tr.push(list.buffer);
     } else if (tag === 7) out.pose = JSON.parse(dec.decode(u8.subarray(a, e)));
     else if (tag === 8) {
       const run = dv.getFloat64(a, true), reset = u8[a + 8] === 1, k = dv.getUint32(a + 9, true);
@@ -2758,7 +2343,7 @@ let camTop = -1e9;   // highest camera position seen this run (ceiling cut)
 // highest camera of the map chunks (their poses follow loop closures): the ceiling cut never drops below it, so re-sending the trajectory after a
 // loop closure does not hide the top of the map (it used to fall back to the current camera height)
 let subTop = -1e9;
-const dlt = { head:null, objs:new Map(), order:[], traj:{ id:-1, nodes:[] }, on:false, mapWait:null, octWait:[] };
+const dlt = { head:null, objs:new Map(), order:[], traj:{ id:-1, nodes:[] }, on:false, mapWait:null };
 let DELTA = false;
 function startDelta() {
   DELTA = true;
@@ -2800,7 +2385,7 @@ function applyDelta(m) {
   if (m.pose) onFilePose(m.pose);   // the camera first: it does not wait for the view / map work below
   if (m.bodies) onBodies(m.bodies);
   if (m.oposes) onBodyPoses(m.oposes);
-  if (!m.ver && !m.head && !m.objs && !m.traj && !m.map && !m.oct && !m.sub && !m.pts) { invalidate(); return; }
+  if (!m.ver && !m.head && !m.objs && !m.traj && !m.map && !m.sub && !m.pts) { invalidate(); return; }
   const t0 = performance.now();
   met.kb += m.bytes / 1024; met.lastChange = t0;
   if (m.head) { const h = Object.assign({}, dlt.head || {}, m.head); for (const k of m.head.__del || []) delete h[k]; delete h.__del; dlt.head = h; }
@@ -2824,7 +2409,7 @@ function applyDelta(m) {
     v.graph = Object.assign({ edges:[] }, dlt.head.graph || {}, { nodes:dlt.traj.nodes });
     view = v;
   }
-  // map tiles / octree nodes that came before the view keys they need (grid origin, octree meta) wait for them
+  // map tiles that came before the view key they need (grid origin) wait for it
   if (m.map) { const w = dlt.mapWait; dlt.mapWait = w && !m.map.full && w.w === m.map.w && w.h === m.map.h ? Object.assign({}, m.map, { full:w.full, tiles:w.tiles.concat(m.map.tiles) }) : m.map; }
   if (dlt.mapWait && view && view.grid) { const w = dlt.mapWait; dlt.mapWait = null; applyMapDelta(w); }
   if (changed) {
@@ -2838,14 +2423,6 @@ function applyDelta(m) {
   }
   if (m.sub) { const sm = view && view.scene_points && view.scene_points.submap, s = m.sub; subApply(s.run, s.reset, s.ids, s.vers, s.ns, s.poses, s.gone, sm ? sm.dir : "chunks/" + s.run); }
   if (m.pts) for (const q of m.pts) subPoints(q.id, q.ver, q.b);
-  if (m.oct) dlt.octWait.push(m.oct);
-  if (dlt.octWait.length) {
-    const o = view && view.scene_points && view.scene_points.octree;
-    dlt.octWait = dlt.octWait.filter(q => {
-      if (!o || o.run !== q.run) return o == null || q.run > o.run;   // an older run is dropped, a newer one waits for its keys
-      octIndex(q.run, { vox:o.voxel, g:o.g, depth:o.depth, dir:o.dir }, q.list, q.n); return false;
-    });
-  }
   if (m.ver) { met.fms += Math.max(0, performance.timeOrigin + t0 - m.t); met.ams += performance.now() - t0; met.nv++; }
   invalidate();
 }
@@ -3067,7 +2644,6 @@ $("c_blend").onchange = invalidate; $("c_edl").onchange = invalidate; $("n_edl")
 // the splat-blend pass (point map drawn a second time into a half-float target) stays off there. ?c_blend=1 / ?c_edl=0 override
 if (WEAK_GPU) { $("c_blend").checked = false; }
 for (const k of ["c_blend", "c_edl"]) if (QS.has(k)) $(k).checked = QS.get(k) === "1";
-$("n_octk").onchange = () => { octUni.sizeK.value = opt("n_octk"); invalidate(); };
 let followOff = new THREE.Vector3(-0.8, -0.8, 0.55);function stepFollow(dt) {
   if (!$("c_follow").checked || !robotGrp) return false;
   const tgt = new THREE.Vector3(robotGrp.position.x, robotGrp.position.y, 0.2);
@@ -3377,7 +2953,7 @@ function qualToggle(k) {
 // controls
 applyQuality();
 $("c_points").addEventListener("change", () => { pointsAuto = false; });
-for (const id of ["c_points", "c_shape", "n_shop", "c_scene", "n_sop", "n_ssize", "s_pcolor", "n_psize", "c_boxes", "c_cls", "c_struct", "c_gone", "c_ceil"]) $(id).onchange = () => { rebuildScene(); drawObjects(); drawGraph(); };
+for (const id of ["c_points", "c_shape", "n_shop", "c_scene", "n_sop", "n_ssize", "s_pcolor", "n_psize", "c_boxes", "c_cls", "c_struct", "c_gone", "c_ceil"]) $(id).onchange = () => { drawObjects(); drawGraph(); };
 for (const id of ["g_on", "g_objs", "g_thumbs", "g_agents", "g_rooms", "g_intra", "g_inter", "n_objz", "n_h"]) $(id).onchange = drawGraph;
 $("c_mono").onchange = () => invalidate();   // a shader uniform (set every frame): no rebuild
 // Show panel (plan slide 7): switches bound to the same settings as the panel checkboxes
@@ -3575,19 +3151,6 @@ $("c_robot").onchange = () => { gRobot.visible = $("c_robot").checked; robotEdge
 $("c_labels").onchange = invalidate; $("c_olabels").onchange = invalidate; $("c_llabels").onchange = invalidate; $("n_olmax").onchange = invalidate;
 $("n_rscale").onchange = () => { if (robotModel) robotModel.root.scale.setScalar(opt("n_rscale")); invalidate(); };
 
-// GPU uploads (new point nodes) are queued and spread over frames: at most UP_BYTES and UP_MS per frame, so a
-// burst of live map updates does not stall the orbit.
-const upQ = [], UP_BYTES = WEAK_GPU ? 1.5e6 : 16e6, UP_MS = WEAK_GPU ? 4 : 8;
-let upKick = 0;
-function queueUpload(bytes, fn) { upQ.push({ bytes, fn }); if (!upKick) upKick = setTimeout(kickUploads, 100); }
-// no animation frames (hidden tab, headless virtual-time screenshot): nothing to keep smooth, drain from a timer instead
-function kickUploads() { upKick = 0; if (performance.now() - lastCamT > 90) { if (document.hidden) while (upQ.length) upQ.shift().fn(); else drainUploads(performance.now()); invalidate(); frame(); } if (upQ.length || oct.loading) upKick = setTimeout(kickUploads, 100); }
-function drainUploads(t0) {
-  let b = 0, n = 0;
-  while (upQ.length && b < UP_BYTES && performance.now() - t0 < UP_MS) { const u = upQ.shift(); b += u.bytes; u.fn(); n++; }
-  if (n) invalidate();   // uploaded pieces must be drawn even when the camera is still
-  if (!upQ.length && oct.want && oct.want.length) octPump();
-}
 // render only when something changed (camera moved, data/options changed): an idle viewer costs nothing
 function frame() {
   controls.update();
@@ -3602,7 +3165,6 @@ function frame() {
   if (updateEE()) needsRender = true;
   if (lcamApply()) needsRender = true;
   lastCamT = nowT;
-  drainUploads(nowT);
   camera.updateMatrixWorld();
   { const a = _lastCam.elements, b = camera.matrixWorld.elements; for (let i = 0; i < 16; i++) if (Math.abs(a[i] - b[i]) > 1e-4) { lastMoveT = nowT; _lastCam.copy(camera.matrixWorld); needsRender = true; break; } }   // damping leaves sub-0.1 mm drift: not a move
   const lw = lodWanted() && nowT - lastMoveT < 200;
@@ -3621,9 +3183,9 @@ function frame() {
   }
   gMap.visible = opt("c_map") || planMode; grid.visible = !planMode && !DESK; if (planMode) floorPad.visible = false;   // plan: the 2D map is the floor (white, walls black) on the light page
   monoUni.on.value = opt("c_mono") ? 1 : 0; monoUni.cut.value = opt("c_mono") ? 1 : 0;   // map points inside an object give way to its points or its surface monoUni.zhi.value = camTop > -1e8 ? Math.max(2.0, camTop + 1.2) : 2.5;   // map shade: floor (z 0) → about the ceiling (highest camera + 1.2 m)
-  monoUni.ceil.value = planMode ? PLAN_BAND[1] : opt("c_ceil") || !(camTop > -1e8) ? 1e9 : camTop + 1.2;   // chunked map: same ceiling cut as the octree
+  monoUni.ceil.value = planMode ? PLAN_BAND[1] : opt("c_ceil") || !(camTop > -1e8) ? 1e9 : camTop + 1.2;   // ceiling cut: highest camera so far + 1.2 m
   monoUni.floor.value = planMode ? PLAN_BAND[0] : -1e9;
-  updatePointScale(); octUpdate(); subLod(); renderFrame(); flushRetired(); updateLabels();
+  updatePointScale(); subLod(); renderFrame(); flushRetired(); updateLabels();
   perf.frames++; perf.renderMs += performance.now() - tr;
   met.frames++; met.rms += performance.now() - tr;
   if (poseWall) { met.lat.push(Date.now() - poseWall); poseWall = 0; }

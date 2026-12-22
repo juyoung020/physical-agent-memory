@@ -7,7 +7,6 @@
 //!   3 OBJS  u32 n + n × u32 id(지금 차례, 없는 id 는 지움), u32 m + m × (u32 길이 + 물체 JSON)(새로 · 바뀐 것만)
 //!   4 TRAJ  f64 로그 id, u32 from(0 = 새 길), u32 n + n × (f64 t, f64 x, y, z)(덧붙은 점만)
 //!   5 MAP   u16 n + 판 글자, u32 w, h, u8 full, u32 k + k × (u32 x0, y0, tw, th + tw·th 바이트)(PGM 줄 차례, 바뀐 32 칸 조각만)
-//!   6 OCT   f64 run, u8 reset, u32 n + n × (u8 l, i32 x, y, z, u32 점 수, u32 판)(점이 늘어난 노드만; reset 이면 전부)
 //!   7 POSE  pose.json 바이트
 //!   8 SUB   f64 run, u8 reset, u32 n × (u32 id, u32 점 판, u32 점 수, f32 × 12 자세(r 행 차례 + p)), u32 m × u32 없어진 id
 //!           (청크 점 지도: 자세가 바뀌었거나 점이 는 청크만 — 루프 클로저는 자세만 오고 점은 그대로)
@@ -35,7 +34,6 @@ pub struct Parts {
     order: Vec<u32>,
     objs: Vec<(u32, u64, Vec<u8>)>,
     wall: f64,
-    oct: Option<(u64, String, i64)>, // (run, octree.json 경로, 판)
     sub: Option<(u64, String, Vec<SubChunk>)>, // 청크 점 지도(판, 점 파일 폴더, 청크 목록): 머리에서는 뺀다
     bodies: Option<(String, Vec<BodyRef>)>,    // 물체 몸(파일 폴더, 목록): 머리에서는 뺀다
     poses: Vec<(u32, Pose)>,                   // 쥐지 않은 물체의 자세(세계): 물체 칸에서는 뺀다
@@ -79,13 +77,6 @@ pub struct SubChunk {
     pose: [f32; 12],
 }
 
-/// 옥트리 노드 목록(octree.json 판마다 한 번 읽음)
-pub struct OctIdx {
-    key: String,
-    run: u64,
-    nodes: Vec<[i64; 6]>,
-}
-
 #[derive(Default)]
 pub struct Client {
     vv: String,
@@ -94,8 +85,6 @@ pub struct Client {
     order_h: u64,
     traj: (u64, usize),
     map_v: String,
-    oct_run: Option<u64>,
-    oct: HashMap<(i64, i64, i64, i64), i64>,
     sub_run: Option<u64>,
     sub: HashMap<u32, SubChunk>,
     /// 청크마다 보낸 점 판
@@ -119,12 +108,6 @@ fn fnv(b: &[u8]) -> u64 {
         h = (h ^ x as u64).wrapping_mul(0x100000001b3);
     }
     h
-}
-
-impl Parts {
-    pub fn oct_ref(&self) -> Option<(u64, String, i64)> {
-        self.oct.clone()
-    }
 }
 
 pub fn parts(cache: &Mutex<Option<Arc<Parts>>>, v: &View) -> Option<Arc<Parts>> {
@@ -203,33 +186,9 @@ pub fn parts(cache: &Mutex<Option<Arc<Parts>>>, v: &View) -> Option<Arc<Parts>> 
         }
     }
     let wall = doc["wall"].as_f64().unwrap_or(0.0);
-    let o = &doc["scene_points"]["octree"];
-    let oct = o["path"].as_str().map(|p| (o["run"].as_u64().unwrap_or(0), p.to_string(), o["ver"].as_i64().unwrap_or(0)));
-    let p = Arc::new(Parts { ver: v.ver.clone(), head, order, objs, wall, oct, sub, bodies, poses, stamp: doc["stamp"].as_f64().unwrap_or(0.0) });
+    let p = Arc::new(Parts { ver: v.ver.clone(), head, order, objs, wall, sub, bodies, poses, stamp: doc["stamp"].as_f64().unwrap_or(0.0) });
     *cache.lock().unwrap() = Some(p.clone());
     Some(p)
-}
-
-pub fn oct_idx(cache: &Mutex<Option<Arc<OctIdx>>>, dir: &std::path::Path, run: u64, path: &str, ver: i64) -> Option<Arc<OctIdx>> {
-    let key = format!("{run}|{path}|{ver}");
-    if let Some(c) = cache.lock().unwrap().as_ref() {
-        if c.key == key {
-            return Some(c.clone());
-        }
-    }
-    let b = crate::memfs::read(&dir.join(path))?;
-    let j: Value = serde_json::from_slice(&b).ok()?;
-    if j["run"].as_u64() != Some(run) {
-        return None; // 노드 목록이 아직 앞 판(다음 판에서 다시)
-    }
-    let nodes = j["nodes"].as_array()?.iter().filter_map(|n| {
-        let a = n.as_array()?;
-        let g = |i: usize| a.get(i).and_then(|x| x.as_i64());
-        Some([g(0)?, g(1)?, g(2)?, g(3)?, g(4)?, g(5)?])
-    }).collect();
-    let o = Arc::new(OctIdx { key, run, nodes });
-    *cache.lock().unwrap() = Some(o.clone());
-    Some(o)
 }
 
 struct W(Vec<u8>);
@@ -237,7 +196,6 @@ impl W {
     fn u8(&mut self, v: u8) { self.0.push(v); }
     fn u16(&mut self, v: u16) { self.0.extend_from_slice(&v.to_le_bytes()); }
     fn u32(&mut self, v: u32) { self.0.extend_from_slice(&v.to_le_bytes()); }
-    fn i32(&mut self, v: i32) { self.0.extend_from_slice(&v.to_le_bytes()); }
     fn f64(&mut self, v: f64) { self.0.extend_from_slice(&v.to_le_bytes()); }
     fn str16(&mut self, s: &str) { self.u16(s.len() as u16); self.0.extend_from_slice(s.as_bytes()); }
     /// 칸 열기: 길이 자리를 비워 두고 돌려줌
@@ -269,7 +227,6 @@ pub struct Now<'a> {
     pub view: Option<(Arc<View>, Arc<Parts>)>,
     pub map: Option<(String, Arc<crate::Pgm>)>,
     pub map_hist: &'a [(String, Arc<crate::Pgm>)],
-    pub oct: Option<Arc<OctIdx>>,
     pub pose: Option<(String, Arc<Vec<u8>>)>,
     /// 기억 폴더(청크 점 파일을 읽을 곳)
     pub root: &'a std::path::Path,
@@ -277,7 +234,7 @@ pub struct Now<'a> {
     pub pts_budget: usize,
 }
 
-/// 위치만 담은 덩어리(바뀌었을 때): 판 · 지도 · 노드를 짜기 전에 먼저 보낸다(무거운 판이 위치를 늦추지 않게)
+/// 위치만 담은 덩어리(바뀌었을 때): 판 · 지도를 짜기 전에 먼저 보낸다(무거운 판이 위치를 늦추지 않게)
 pub fn pose_frame(c: &mut Client, pose: &Option<(String, Arc<Vec<u8>>)>) -> Option<Vec<u8>> {
     let (v, b) = pose.as_ref()?;
     if *v == c.pose_v {
@@ -514,30 +471,6 @@ pub fn frame(c: &mut Client, now: &Now) -> Option<Vec<u8>> {
             c.map_v = ver.clone();
         }
     }
-    if let Some(o) = &now.oct {
-        let reset = c.oct_run != Some(o.run);
-        if reset {
-            c.oct.clear();
-        }
-        let ch: Vec<_> = o.nodes.iter().filter(|n| c.oct.get(&(n[0], n[1], n[2], n[3])) != Some(&n[5])).collect();
-        if reset || !ch.is_empty() {
-            let at = w.open(6);
-            w.f64(o.run as f64);
-            w.u8(reset as u8);
-            w.u32(ch.len() as u32);
-            for n in &ch {
-                w.u8(n[0] as u8);
-                w.i32(n[1] as i32);
-                w.i32(n[2] as i32);
-                w.i32(n[3] as i32);
-                w.u32(n[4] as u32);
-                w.u32(n[5] as u32);
-                c.oct.insert((n[0], n[1], n[2], n[3]), n[5]);
-            }
-            w.close(at);
-            c.oct_run = Some(o.run);
-        }
-    }
     // 청크 점: 이 페이지가 아는(칸 8) 청크 중 그 판의 점을 아직 못 받은 것(점이 다 지워져 0 개가 된 청크도, 앞 판을 받은 페이지에는 빈 판을 보냄).
     // 한 번도 못 받은 청크 먼저(새 청크부터), 받은 청크의 새 판은 그 뒤:
     // 쌓는 중인 마지막 청크는 장면마다 판이 바뀌어 새 청크부터만 고르면 늘 그 청크가 예산을 다 써 다른 청크가 밀렸다
@@ -611,15 +544,15 @@ mod tests {
         let mut c = Client::default();
         let v1 = mk(1, 0);
         let p1 = parts(&cache, &v1).unwrap();
-        let f1 = frame(&mut c, &Now { view: Some((v1.clone(), p1)), map: None, map_hist: &[], oct: None, pose: None, root: std::path::Path::new("."), pts_budget: 0 }).unwrap();
+        let f1 = frame(&mut c, &Now { view: Some((v1.clone(), p1)), map: None, map_hist: &[], pose: None, root: std::path::Path::new("."), pts_budget: 0 }).unwrap();
         let v2 = mk(2, 5);
         let p2 = parts(&cache, &v2).unwrap();
-        let f2 = frame(&mut c, &Now { view: Some((v2.clone(), p2.clone())), map: None, map_hist: &[], oct: None, pose: None, root: std::path::Path::new("."), pts_budget: 0 }).unwrap();
+        let f2 = frame(&mut c, &Now { view: Some((v2.clone(), p2.clone())), map: None, map_hist: &[], pose: None, root: std::path::Path::new("."), pts_budget: 0 }).unwrap();
         assert!(f2.len() < f1.len());
         // 물체 칸: 바뀐 것 하나만
         let s = String::from_utf8_lossy(&f2);
         assert!(s.contains("\"a\":5") && !s.contains("\"a\":0"));
-        assert!(frame(&mut c, &Now { view: Some((v2, p2)), map: None, map_hist: &[], oct: None, pose: None, root: std::path::Path::new("."), pts_budget: 0 }).is_none());
+        assert!(frame(&mut c, &Now { view: Some((v2, p2)), map: None, map_hist: &[], pose: None, root: std::path::Path::new("."), pts_budget: 0 }).is_none());
     }
 
     #[test]
@@ -634,12 +567,12 @@ mod tests {
         let mut c = Client::default();
         let v1 = mk(1, 0.0);
         let p1 = parts(&cache, &v1).unwrap();
-        frame(&mut c, &Now { view: Some((v1, p1)), map: None, map_hist: &[], oct: None, pose: None, root: std::path::Path::new("."), pts_budget: 0 }).unwrap();
+        frame(&mut c, &Now { view: Some((v1, p1)), map: None, map_hist: &[], pose: None, root: std::path::Path::new("."), pts_budget: 0 }).unwrap();
         assert_eq!(c.sub.len(), 2);
         // 청크 1 만 자세가 바뀜: 칸 8 에 하나, 머리(scene_points)는 그대로라 칸 2 없음
         let v2 = mk(2, 0.5);
         let p2 = parts(&cache, &v2).unwrap();
-        let f = frame(&mut c, &Now { view: Some((v2, p2)), map: None, map_hist: &[], oct: None, pose: None, root: std::path::Path::new("."), pts_budget: 0 }).unwrap();
+        let f = frame(&mut c, &Now { view: Some((v2, p2)), map: None, map_hist: &[], pose: None, root: std::path::Path::new("."), pts_budget: 0 }).unwrap();
         let mut o = 4;
         let mut tags = vec![];
         while o + 5 <= f.len() {
@@ -685,12 +618,12 @@ mod tests {
         std::fs::write(&file, &one).unwrap();
         let v1 = mk(1, 1, 1);
         let p1 = parts(&cache, &v1).unwrap();
-        let f1 = frame(&mut c, &Now { view: Some((v1, p1)), map: None, map_hist: &[], oct: None, pose: None, root: &root, pts_budget: 1 << 20 }).unwrap();
+        let f1 = frame(&mut c, &Now { view: Some((v1, p1)), map: None, map_hist: &[], pose: None, root: &root, pts_budget: 1 << 20 }).unwrap();
         assert_eq!(pts9(&f1), vec![1]);
         std::fs::write(&file, 0u32.to_le_bytes()).unwrap();
         let v2 = mk(2, 2, 0);
         let p2 = parts(&cache, &v2).unwrap();
-        let f2 = frame(&mut c, &Now { view: Some((v2, p2)), map: None, map_hist: &[], oct: None, pose: None, root: &root, pts_budget: 1 << 20 }).unwrap();
+        let f2 = frame(&mut c, &Now { view: Some((v2, p2)), map: None, map_hist: &[], pose: None, root: &root, pts_budget: 1 << 20 }).unwrap();
         assert_eq!(pts9(&f2), vec![0]);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -724,7 +657,7 @@ mod tests {
         let go = |c: &mut Client, v: &Arc<View>, quick: Option<Value>, n: u32, budget: usize| {
             let p = parts(&cache, v).unwrap();
             let pose = quick.map(|q| (format!("p{n}"), Arc::new(serde_json::to_vec(&serde_json::json!({"opose": q})).unwrap())));
-            sections(&frame(c, &Now { view: Some((v.clone(), p)), map: None, map_hist: &[], oct: None, pose, root: &root, pts_budget: budget }).unwrap_or(vec![0; 4]))
+            sections(&frame(c, &Now { view: Some((v.clone(), p)), map: None, map_hist: &[], pose, root: &root, pts_budget: budget }).unwrap_or(vec![0; 4]))
         };
         let tags = |s: &[(u8, Vec<u8>)]| s.iter().map(|x| x.0).filter(|t| *t >= 9).collect::<Vec<_>>();
         std::fs::write(root.join("chunks/9/c0.bin"), chunk(1)).unwrap();
