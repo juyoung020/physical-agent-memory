@@ -249,6 +249,7 @@ pub fn to_json(r0: &Robot, p: &[f64; NP], lag: f64, info: serde_json::Value) -> 
         "size": [640, 480],
         "cam_lag_s": lag,
         "base_z_m": r0.base_z,
+        "hand_tilt_rad": r0.hand_tilt,
         "solve": {"joint_offset_deg_lift_elbow_wflex_wroll": [p[0] * deg, p[1] * deg, p[2] * deg, p[3] * deg],
                   "focal_scale": p[4].exp(), "cam_rot_deg": [p[5] * deg, p[6] * deg, p[7] * deg], "fit": info},
     })
@@ -259,11 +260,12 @@ pub fn default_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("calib").join("so101.json")
 }
 
-/// 실물 팔의 모델 파일: 기본 보정의 받침 높이(base_z_m)에 선 것. 보정이 없거나 0 이면 원본
+/// 실물 팔의 모델 파일: 기본 보정의 받침 높이(base_z_m)에 서고 손이 hand_tilt_rad 만큼 기운 것. 보정이 없거나 0 이면 원본
 pub fn real_xml() -> PathBuf {
     let xml = kin::robot_xml();
-    let z = std::fs::read_to_string(default_path()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|j| j["base_z_m"].as_f64()).unwrap_or(0.0);
-    kin::xml_at_base(&xml, z).unwrap_or_else(|e| {
+    let j = std::fs::read_to_string(default_path()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).unwrap_or_default();
+    let tilt = std::array::from_fn(|k| j["hand_tilt_rad"][k].as_f64().unwrap_or(0.0));
+    kin::xml_at_base(&xml, j["base_z_m"].as_f64().unwrap_or(0.0), tilt).unwrap_or_else(|e| {
         eprintln!("{e}");
         xml
     })

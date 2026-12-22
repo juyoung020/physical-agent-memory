@@ -24,13 +24,15 @@ Model depth is fitted to the desk plane of the believed pose in every frame, so 
   "cam_pos": [x, y, z], "cam_xyaxes": [6 values],
   "K": [[fx, 0, cx], [0, fy, cy], [0, 0, 1]], "size": [640, 480],
   "cam_lag_s": 0.23,
-  "base_z_m": -0.0115
+  "base_z_m": -0.0115,
+  "hand_tilt_rad": [rx, ry, rz]
 }
 ```
 
 - `joint_offset_rad` is added to the joint values before FK.
 - `cam_pos` / `cam_xyaxes` replace the MJCF wrist camera (gripper body frame); left out, the MJCF camera is used.
 - `base_z_m`: how far the arm base stands above its place in the MJCF, in the world whose desk top is z = −0.015 m. Negative: the real desk is that much higher against the base than the model has it. The camera poses, the collision checks (a copy of the MJCF with the base moved, `kin/so101/*.base*mm.xml`, made when needed) and the drawn arm (`ondevice --arm-z`) all use it.
+- `hand_tilt_rad`: how far the whole hand (gripper and camera together) leans at the wrist roll joint, as a rotation vector in the gripper body frame, applied after the roll. It goes into the same copy of the MJCF as `base_z_m`, so the gripper tip, the camera and the self mask all follow. Left out, 0.
 - `K` is in OpenCV pixels for `size`. A photo whose aspect ratio differs from `size` is refused (a 16:9 mode crops the sensor, so the principal point and field of view differ); the camera server's default is 640 × 480 MJPEG (skillarm `servo/camera.cpp`).
 - `cam_lag_s`: the joint values of a photo are taken from the camera server's `pos_at_frame` (the servo state interpolated at the frame's capture time, [real-arm.md](real-arm.md#camera-server)). Only when a server does not send it, the state at receive time − `cam_lag_s` is used; recordings use it too.
 
@@ -81,7 +83,8 @@ Medians of the distance between matched points; a free rigid fit of each photo p
 - Elbow and wrist flex moved most (−5.8° and +6.0°).
 - Backlash is not the cause: the same pose reached from above and from below differs by under 1 mm in most cases.
 - Bending of the arm under its weight, link lengths and joint sensor curvature improve the unseen recording by 0.2 mm at most; they are not in the file. About 2 mm above the depth noise stays unexplained.
-- `pam-arm calib` does not solve the base height yet (it keeps the file's value). This solve was done with a separate script on recordings of `pam-arm calib`'s format.
+- **Hand tilt, same evening.** By 22:00 the hand had come to lean 2.2° at the wrist roll joint, and points seen at different roll angles no longer met. The camera did not turn on its mount: the fixed jaw is at the same place in the photo as at noon (2 pixels off; a turned camera would move it about 24). 66 still poses with the roll spread over −90 to +5°, solved on half of them and measured on the other half (four splits): 6.0–6.3 mm with the noon values, 3.4–3.5 mm with the three tilt angles alone; also freeing the joint zeros gives no more. The tilt was the same 31 minutes later (under 1 mm). It is a loose seat, not a constant of the arm: after the screws of the roll horn are tightened, record again and set it back to 0 if it is gone.
+- `pam-arm calib` does not solve the base height or the hand tilt yet (it keeps the file's values). This solve was done with a separate script on recordings of `pam-arm calib`'s format.
 
 ## Simulation check
 

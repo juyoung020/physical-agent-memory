@@ -13,9 +13,11 @@ pub type M3 = [[f64; 3]; 3];
 /// 실제 책상 평면 높이(모델 틀, m). `~/skillarm/vla/data/real_depth/*/plane.json` 과 같음
 pub const DESK_Z: f64 = -0.015;
 
-/// 받침이 z(m)에 선 모델 파일: 원본 옆에 한 번 만들어 둔다(메시 경로가 그대로 맞게). 물리 · 충돌 검사 · 그림이 보정한 받침 높이를 같이 쓰게 한다
-pub fn xml_at_base(xml: &Path, z: f64) -> Result<std::path::PathBuf, String> {
-    if z == 0.0 {
+/// 받침이 z(m)에 서고 손(집게 + 카메라)이 손목 돌림 축에서 tilt(회전 벡터 rad, 집게 몸체 틀)만큼 기운 모델 파일: 원본 옆에 한 번 만들어 둔다
+/// (메시 경로가 그대로 맞게). 물리 · 충돌 검사 · 자기 화소 · 그림이 보정한 값을 같이 쓰게 한다
+pub fn xml_at_base(xml: &Path, z: f64, tilt: V3) -> Result<std::path::PathBuf, String> {
+    let ang = norm(tilt);
+    if z == 0.0 && ang == 0.0 {
         return Ok(xml.to_path_buf());
     }
     const AT: &str = r#"<body name="base" pos="0 0 0""#;
@@ -23,8 +25,25 @@ pub fn xml_at_base(xml: &Path, z: f64) -> Result<std::path::PathBuf, String> {
     if !t.contains(AT) {
         return Err(format!("{}: base body at the origin not found", xml.display()));
     }
-    let t = t.replacen(AT, &format!(r#"<body name="base" pos="0 0 {z}""#), 1);
-    let out = xml.with_file_name(format!("{}.base{:+.1}mm.xml", xml.file_stem().unwrap_or_default().to_string_lossy(), z * 1e3));
+    let mut t = t.replacen(AT, &format!(r#"<body name="base" pos="0 0 {z}""#), 1);
+    let mut name = xml.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    if ang > 0.0 {
+        // 돌린 뒤에 기운다: 몸체 회전 뒤에 기울기를 곱하고, 돌림 축은 새 몸체 틀로 옮겨 제자리에 둔다
+        const HAND: &str = r#"quat="0.0172091 -0.0172091 0.706897 0.706897">"#;
+        const ROLL: &str = r#"<joint axis="0 0 1" name="wrist_roll""#;
+        if t.matches(HAND).count() != 1 || t.matches(ROLL).count() != 1 {
+            return Err(format!("{}: gripper body or wrist_roll joint not found", xml.display()));
+        }
+        let (a, b) = ([0.0172091, -0.0172091, 0.706897, 0.706897], (ang / 2.0).sin() / ang);
+        let (w, v) = ((ang / 2.0).cos(), scale(tilt, b));
+        let av = [a[1], a[2], a[3]];
+        let q = add(add(scale(v, a[0]), scale(av, w)), cross(av, v));
+        let axis = mv(&axis_angle(scale(tilt, -1.0 / ang), ang), [0.0, 0.0, 1.0]);
+        t = t.replacen(HAND, &format!(r#"quat="{} {} {} {}">"#, a[0] * w - dot(av, v), q[0], q[1], q[2]), 1);
+        t = t.replacen(ROLL, &format!(r#"<joint axis="{} {} {}" name="wrist_roll""#, axis[0], axis[1], axis[2]), 1);
+        name += &format!(".tilt{:+.2}{:+.2}{:+.2}", tilt[0].to_degrees(), tilt[1].to_degrees(), tilt[2].to_degrees());
+    }
+    let out = xml.with_file_name(format!("{name}.base{:+.1}mm.xml", z * 1e3));
     if std::fs::read_to_string(&out).is_ok_and(|o| o == t) {
         return Ok(out);
     }
@@ -321,6 +340,8 @@ pub struct Robot {
     pub cam_lag_s: f64,
     /// 받침이 읽은 모델(MJCF) 자리보다 위로 간 만큼(m, 보정 파일 `base_z_m`): 세계는 책상 윗면이 DESK_Z 인 틀이고, 실제 책상이 받침 기준으로 더 높으면 음수
     pub base_z: f64,
+    /// 손 전체가 손목 돌림 축에서 기운 만큼(회전 벡터 rad, 집게 몸체 틀; 보정의 hand_tilt_rad)
+    pub hand_tilt: V3,
 }
 
 /// 보정한 손목 카메라 내부 파라미터(OpenCV 화소 규칙: 첫 화소 중심 = 0, 너비 `w` 기준) + 왜곡 k1 k2 p1 p2 k3
@@ -418,7 +439,7 @@ pub fn load(path: &Path) -> Result<Robot, String> {
         }
     }
     walk(wb, None, &mut bodies, &mut cam, &mut tcp, &mut limits);
-    Ok(Robot { bodies, cam: cam.ok_or("no wrist camera")?, tcp: tcp.ok_or("no gripperframe site")?, limits, joint_offset: [0.0; 6], cam_delta: None, cam_k: None, cam_lag_s: 0.0, base_z: 0.0 })
+    Ok(Robot { bodies, cam: cam.ok_or("no wrist camera")?, tcp: tcp.ok_or("no gripperframe site")?, limits, joint_offset: [0.0; 6], cam_delta: None, cam_k: None, cam_lag_s: 0.0, base_z: 0.0, hand_tilt: [0.0; 3] })
 }
 
 /// 세계 틀 자세(위치, 회전)
@@ -481,6 +502,16 @@ impl Robot {
         if let Some(z) = j.get("base_z_m").and_then(|v| v.as_f64()) {
             // 모델 파일이 이미 그 높이에 서 있으면([`xml_at_base`]) 더하지 않는다
             self.base_z = z - self.bodies.iter().find(|b| b.parent.is_none()).map_or(0.0, |b| b.pos[2]);
+        }
+        if let Some(t) = arr("hand_tilt_rad").filter(|t| t.len() == 3) {
+            self.hand_tilt = [t[0], t[1], t[2]];
+            // 돌린 뒤에 기운다: 몸체를 기울이고 돌림 축은 제자리에 둔다. 모델 파일이 이미 기울어 있으면([`xml_at_base`]) 그대로
+            let ang = norm(self.hand_tilt);
+            if let Some(b) = self.bodies.iter_mut().find(|b| ang > 0.0 && b.joint.is_some_and(|(k, a, _)| k == 4 && a == [0.0, 0.0, 1.0])) {
+                let u = scale(self.hand_tilt, 1.0 / ang);
+                b.rot = mm(&b.rot, &axis_angle(u, ang));
+                b.joint = b.joint.map(|(k, a, p)| (k, mv(&axis_angle(u, -ang), a), p));
+            }
         }
         if let Some(l) = j.get("cam_lag_s").and_then(|v| v.as_f64()) {
             self.cam_lag_s = l;
@@ -930,6 +961,31 @@ impl DepthSource for DeskPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 손 기울기: 모델 파일에 넣은 것과 보정으로 넣은 것이 같고, 어느 돌림에서나 손이 돌림 축 끝에서 같은 만큼 기운다
+    #[test]
+    fn hand_tilt_leans_the_whole_hand_after_the_roll() {
+        let Some(xml) = robot_xml_in(&data_roots()) else { return };
+        let tilt = [-0.0229, 0.0308, 0.0069];
+        let j = std::env::temp_dir().join(format!("tilt{}.json", std::process::id()));
+        std::fs::write(&j, format!(r#"{{"hand_tilt_rad": {tilt:?}}}"#)).unwrap();
+        let (r0, mut r1) = (load(&xml).unwrap(), load(&xml).unwrap());
+        r1.apply_calib(&j).unwrap();
+        let file = xml_at_base(&xml, 0.0, tilt).unwrap();
+        let mut r2 = load(&file).unwrap();
+        r2.apply_calib(&j).unwrap(); // 두 번 기울이지 않는다
+        let _ = (std::fs::remove_file(&j), std::fs::remove_file(&file));
+        let g = r0.body_index("gripper").unwrap();
+        let lean = axis_angle(scale(tilt, 1.0 / norm(tilt)), norm(tilt));
+        for roll in [-1.6, -0.5, 0.0, 1.2] {
+            let q = [0.2, -0.6, 0.9, 0.8, roll, 0.3];
+            let (a, b, c) = (r0.bodies_world(&q)[g], r1.bodies_world(&q)[g], r2.bodies_world(&q)[g]);
+            let want = mm(&a.r, &lean);
+            for i in 0..3 {
+                assert!((a.p[i] - b.p[i]).abs() < 1e-9 && (a.p[i] - c.p[i]).abs() < 1e-9);
+                (0..3).for_each(|k| assert!((want[i][k] - b.r[i][k]).abs() < 1e-9 && (b.r[i][k] - c.r[i][k]).abs() < 1e-5));
+            }
+        }
+    }
     #[test]
     fn grip_holds_past_empty_stop() {
         // 빈손 닫힘(1354 틱) 둘레는 빈손, 15 틱 넘게 벌어져 멈춰야 쥠(벽 두께 1.5 mm 병뚜껑 벽을 거의 닫힌 턱으로 문 1355–1356 틱은 빈손)

@@ -154,6 +154,7 @@ pub fn run(r0: &Robot, grip: Option<&grip::Grip>, items: &[source::Item], out: &
         "size": [640, 480],
         "cam_lag_s": r0.cam_lag_s,
         "base_z_m": r0.base_z,
+        "hand_tilt_rad": r0.hand_tilt,
         "solve": {"joint_offset_deg_lift_elbow_wflex_wroll": [p[0] / deg, p[1] / deg, p[2] / deg, p[3] / deg], "fit": fit},
     });
     if let Some(d) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
