@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm move` sets objects down where asked: the closing jaw pushes the object against the fixed one by the 15 mm clearance, and that slide is now added to the goal. A toothpaste sachet moved to the same five places landed 1 to 8 mm off by the map, before 12 to 19 mm.
 - `pam-arm move` tries five approach tilts from 35° to straight down instead of two, so a flat object lying askew (a toothpaste sachet) can be grasped across its narrow side; an object that slips while being lifted is grasped once more like a missed one, and the arm no longer stays standing with torque on. A grasp that presses the arm a little is now reported as held, so the map moves the object with it.
 - Viewer: objects can be drawn as one rigid lump each (`/bstream` sections 10 BODY and 11 OPOSE): moving an object changes one matrix, a held one rides on the drawn gripper, and a new pose is faded in instead of jumping. The map does not send these sections yet, so nothing changes on screen for now.
 - `pam-arm move … --then … --then … --go` does several moves in one call: after setting an object down the arm looks at it, plans the next move from there and goes on without resting. When the jaws close on nothing it looks again and grasps once more (`--tries`, default 2).
