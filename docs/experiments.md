@@ -79,7 +79,10 @@ official scorer judges the resulting map, all three sequences together. So this 
 - Masks within 4 m allow 40 of the 42 changes. The other two are one removed box, in both sequences.
 - Waiting for three frames before an object counts as known costs 0.11 of change F1 with the used masks. Counting it from the first
   frame is free here only because background masks were dropped with the ground truth.
-- The false "added" that remain are all unchanged objects without a usable mask in the first lap.
+- With all masks within 4 m, known from the first frame, the map carries the true id of every object, and 12 false "added" and 5 false
+  "removed" are still counted: the scorer drops objects paired with an ignored one in each lap separately, so an object that kept its id
+  and place can be left in one lap only. Change F1 is 0.808 as published and 0.952 when an object counts as ignored only if it is in every
+  lap it appears in, as the benchmark's text says. The numbers in the table are those of the published scorer.
 
 ### One change at a time
 
