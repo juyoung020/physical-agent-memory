@@ -1,4 +1,4 @@
-//! 모델 폴더: $ONDEVICE_MODELS, 보드(dxrt) ~/models, 저장소 models/(작업 폴더 · 실행 파일 위 저장소), C:/ondevice/models
+//! 모델 폴더: $ONDEVICE_MODELS, 저장소 models/(작업 폴더 · 실행 파일 위 저장소), C:/ondevice/models
 //! (WSL 은 /mnt/c/ondevice/models) 차례. 모델 파일은 [`find`] 로 이 차례대로 그 파일이 있는 첫 폴더에서 찾는다
 //! (깊이 모델은 저장소 models/, 분할 · 사진 벡터는 C:/ondevice/models 처럼 나뉘어 있어도 된다).
 //! 분할 · 사진 벡터 · 루프 클로저 신경망 · 깊이 모델이 모두 이 규칙으로 찾는다
@@ -9,11 +9,6 @@ pub fn dirs() -> Vec<PathBuf> {
     let mut c: Vec<PathBuf> = vec![];
     if let Some(d) = std::env::var_os("ONDEVICE_MODELS") {
         c.push(d.into());
-    }
-    if cfg!(feature = "dxrt") {
-        if let Some(h) = std::env::var_os("HOME") {
-            c.push(PathBuf::from(h).join("models"));
-        }
     }
     c.push(PathBuf::from("models"));
     // 실행 파일 위 저장소(Cargo.toml 이 있는 가장 가까운 위 폴더)의 models/: 다른 폴더에서 띄워도 찾음. 그 저장소가 git worktree 면 본 저장소의 models/ 도

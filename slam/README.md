@@ -5,7 +5,6 @@ RTAB-Map 0.24.2 에서 우리 설정(`slam/rtabmap_pi.ini`)이 지나가는 경�
 - 명령줄과 출력은 C++ 원본(RTAB-Map 0.24.2 연결 프로그램)과 같았다. PC(x86)에서 같은 입력·설정이면 스트림, 보낸 위치(`--poses`), 최종 지도 위치(`--final-poses`), 장면별 판단(`--stats`)이 바이트까지 같다.
 - 속도는 원본의 약 2.2 – 2.3 배(PC WSL, fr1 책상 268 장/초, 복도 232 장/초). 본 스레드 계산이 장면당 2.8 – 3.1 ms 다.
 - 인자: `ondevice slam --help`. 스트림 형식·좌표 약속: `slam/src/stream.rs`.
-- 보드도 같은 `ondevice --slam` 으로 돈다(D435 입력은 rsdriver).
 
 ## 모듈
 

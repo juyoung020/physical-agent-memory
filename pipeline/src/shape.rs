@@ -24,7 +24,6 @@ pub struct Job {
     pub prev: Option<std::sync::Arc<Vec<[f32; 3]>>>,
 }
 
-#[cfg(target_arch = "x86_64")]
 mod imp {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -176,25 +175,6 @@ mod imp {
     pub fn stats() -> (usize, f64, f64) {
         let s = *STATS.lock().unwrap();
         (s.0, if s.0 > 0 { s.1 / s.0 as f64 } else { 0.0 }, s.2)
-    }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-mod imp {
-    use super::*;
-    pub fn start(_model: &Path, _yaws: usize, _det: bool) {
-        common::info!("모양 완성 끔: 이 보드에는 CUDA 가 없음");
-    }
-    pub fn on() -> bool {
-        false
-    }
-    pub fn submit(_j: Job) {}
-    pub fn take() -> Vec<(u32, Option<Shape>)> {
-        vec![]
-    }
-    pub fn drain() {}
-    pub fn stats() -> (usize, f64, f64) {
-        (0, 0.0, 0.0)
     }
 }
 

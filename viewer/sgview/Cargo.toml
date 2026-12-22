@@ -19,5 +19,3 @@ default = ["search-onnx"]
 search = ["dep:tokenizers"]
 # PC: 글 인코더를 ONNX Runtime 으로(Rust 인코더보다 빠름)
 search-onnx = ["search", "dep:ort", "common/onnx"]
-# 보드 빌드(ONNX Runtime 없이 Rust 글 인코더)
-dxrt = ["search"]

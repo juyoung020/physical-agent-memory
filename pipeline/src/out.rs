@@ -77,7 +77,6 @@ fn run_job(dst: &Path, job: Job, quiet: bool) {
     } else {
         publish(dst, b);
     }
-    slow(c0);
     stats::add(stats::kind(dst), n, c0.elapsed().as_nanos() as u64);
 }
 
@@ -115,7 +114,7 @@ pub fn remove_dir_all(p: &Path) {
     sgview::memfs::remove_dir(p);
 }
 
-/// `--serve`: 기억 폴더를 메모리(memfs)에만 둔다. 장면마다 디스크(보드 SD 카드)에 쓰지 않고, 끝에
+/// `--serve`: 기억 폴더를 메모리(memfs)에만 둔다. 장면마다 디스크에 쓰지 않고, 끝에
 /// (또는 `--save-every` 초마다 · 뷰어 저장 버튼) [`save`] 로 한 번에 쓴다
 static MEMORY_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -292,7 +291,7 @@ pub fn layout(r: Role) -> (i32, u64) {
 }
 
 /// `--threads` 해석. 기본(auto): 코어 4 개 이상이면 처리 루프(main)는 마지막 코어 혼자, 작업 풀(pts 역할) · 추론은 나머지 코어(nice 0).
-/// IMU 읽기 스레드는 따로 SCHED_FIFO 50. 보드 인터럽트 자리(USB · NPU)는 `scripts/board_tune.sh`.
+/// IMU 읽기 스레드는 따로 SCHED_FIFO 50.
 /// 위치 프로그램(`slam`)은 프로세스 코어 전부(따로 된 프로세스와 같은 자리).
 /// 코어 3 개 이하는 묶지 않는다(nice 로만 나눔: 점·기록 +10, 다시 쌓기 +19). 직접 주기: `main=0:0,pts=5:2-3,rebuild=10:2-3,slam=0:2-3` (역할=nice[:코어 목록]), `none` = 모두 nice 0·묶지 않음
 pub fn set_layout(spec: &str) {
@@ -303,7 +302,7 @@ pub fn set_layout(spec: &str) {
         "none" => l = [(0, 0); ROLES],
         "auto" => {
             if cpus.len() >= 4 {
-                // 처리 루프는 마지막 코어 혼자(보드 코어 3: 인터럽트 기본 자리 코어 0 을 피함), 작업 풀 · IMU · 추론 · DXRT 는 나머지 코어
+                // 처리 루프는 마지막 코어 혼자(인터럽트 기본 자리 코어 0 을 피함), 작업 풀 · IMU · 추론은 나머지 코어
                 let n = cpus.len();
                 let (fg, bg) = (bits(&cpus[n - 1..]), bits(&cpus[..n - 1]));
                 l = [(0, fg), (0, fg), (0, bg), (10, bg), (5, bg), (0, bg), (0, 0)];
@@ -350,23 +349,7 @@ pub fn par<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     f()
 }
 
-/// 보드 흉내(`--slow F`): 이 구간이 F 배 걸린 것처럼 코어를 붙잡고 기다림(잠들지 않아 코어 다툼도 그대로)
-static SLOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-pub fn set_slow(f: f32) {
-    SLOW.store(f.to_bits(), std::sync::atomic::Ordering::Relaxed);
-}
-pub fn slow(c0: std::time::Instant) {
-    let f = f32::from_bits(SLOW.load(std::sync::atomic::Ordering::Relaxed));
-    if f > 1.0 {
-        let until = c0.elapsed().mul_f32(f - 1.0);
-        let c1 = std::time::Instant::now();
-        while c1.elapsed() < until {
-            std::hint::spin_loop();
-        }
-    }
-}
-
-/// 역할별 CPU 시간: 스레드가 역할을 맡은 동안 쓴 CPU 를 역할마다 더한다(끝 요약의 `cpu_s`, `--slow` 로 붙잡은 시간 포함). 리눅스만
+/// 역할별 CPU 시간: 스레드가 역할을 맡은 동안 쓴 CPU 를 역할마다 더한다(끝 요약의 `cpu_s`). 리눅스만
 pub mod cpu {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static DONE: [AtomicU64; super::ROLES] = [const { AtomicU64::new(0) }; super::ROLES]; // 역할을 내려놓았거나 끝난 스레드 몫(ns)

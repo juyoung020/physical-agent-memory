@@ -10,53 +10,7 @@
 //!
 //! PAM_OVERLAY_DIR 이 있으면 키프레임마다 [왼쪽: 장면 안 마스크 번호 색 | 오른쪽: 기억 물체 id 색] 사진(집게 화소는 회색)을 그 폴더에 쓴다.
 use crate::seg::Det;
-#[cfg(target_arch = "x86_64")]
 use gpu::vit::{Prop, TOPK, Vit};
-#[cfg(not(target_arch = "x86_64"))]
-use nogpu::{Prop, TOPK, Vit};
-
-/// GPU(CUDA) 없는 보드: 특징 모델 없이(늘 끔)
-#[cfg(not(target_arch = "x86_64"))]
-mod nogpu {
-    pub const TOPK: usize = 5;
-    pub struct Vit {
-        pub dim: usize,
-        pub w: usize,
-        pub h: usize,
-        pub pw: usize,
-        pub ph: usize,
-    }
-    impl Vit {
-        pub fn open(_p: &str, _w: usize, _h: usize) -> Result<Vit, String> {
-            Err("CUDA 없음".into())
-        }
-        pub fn run(&mut self, _rgb: &[u8]) -> Result<&[f32], String> {
-            Err("CUDA 없음".into())
-        }
-        pub fn keep(&mut self, _s: usize) -> Result<(), String> {
-            Err("CUDA 없음".into())
-        }
-        pub fn last(&self) -> &[f32] {
-            &[]
-        }
-        pub fn prop(&mut self, _n: usize, _r: usize) -> Result<(&[i32], &[f32]), String> {
-            Err("CUDA 없음".into())
-        }
-    }
-    pub struct Prop {
-        pub pw: usize,
-        pub ph: usize,
-        pub dim: usize,
-    }
-    impl Prop {
-        pub fn new(_pw: usize, _ph: usize, _dim: usize) -> Result<Prop, String> {
-            Err("CUDA 없음".into())
-        }
-        pub fn step(&mut self, _f: &[f32], _n: usize, _r: usize, _k: bool) -> Result<(Vec<i32>, Vec<f32>), String> {
-            Err("CUDA 없음".into())
-        }
-    }
-}
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -284,16 +238,12 @@ pub fn from_vit(vit: &mut Vit, w: usize, h: usize, sh: &mut Share, dets: &[Det])
     let ms_prop = c.elapsed().as_secs_f64() * 1e3;
     // 이름 · 검색 벡터: siglip2-g 패치 머리(72 × 72, 모으지 않음)를 마스크마다 풀링
     let c = std::time::Instant::now();
-    #[cfg(not(target_arch = "x86_64"))]
-    let sigs: Vec<Option<Arc<[f32]>>> = vec![];
-    #[cfg(target_arch = "x86_64")]
     let sigs = sig_vectors(vit, w, h, dets);
     let ms_sig = c.elapsed().as_secs_f64() * 1e3;
     Some(Feat { feat, protos: None, top_i, top_s, key: true, ms: 0.0, ms_prop, sigs, ms_sig, w, h, pw, ph })
 }
 
 /// RADIO 의 siglip2-g 패치 머리 → 마스크마다 SigLIP2-giant 사진 벡터(`Det::id` 차례, 풀링 머리가 없으면 빈)
-#[cfg(target_arch = "x86_64")]
 fn sig_vectors(vit: &Vit, w: usize, h: usize, dets: &[Det]) -> Vec<Option<Arc<[f32]>>> {
     let Some(m) = crate::embed::region::get() else { return vec![] };
     let Some(f) = vit.heads().into_iter().find(|h| h.name == "siglip2-g" && h.fdim == crate::embed::region::D).and_then(|h| h.feat) else { return vec![] };
@@ -664,7 +614,6 @@ impl Drop for Ident {
 }
 
 /// 마스크가 패치 격자 pw × ph 의 칸마다 덮은 몫(패치 번호 차례). 집게가 많이 덮은 마스크는 기억 쪽이 뺀다(JAW_MAX)
-#[cfg(target_arch = "x86_64")]
 pub fn patch_cover(det: &Det, w: usize, h: usize, pw: usize, ph: usize) -> Vec<(usize, f32)> {
     mask_cover(det, w, h, pw, ph, |_| false).0
 }

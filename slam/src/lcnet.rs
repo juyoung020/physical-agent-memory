@@ -1,7 +1,7 @@
 //! 신경망 루프 클로저(낱말 루프와 함께 늘 켬): 지도 노드마다 MegaLoc 기술자로 예전 노드 후보를 찾고, XFeat 짝 + 깊이 +
 //! 중력 고정 4 자유도 검증(lcverify)으로 맞으면 그 상대 위치를 루프 링크로 지도에 넘긴다.
 //!
-//! 한 스레드("lc")가 노드를 차례로 받는다: 신경망 둘(보드 NPU `.dxnn`, PC ONNX) → 후보 상위 k → 검증 → 결과 줄.
+//! 한 스레드("lc")가 노드를 차례로 받는다: 신경망 둘(ONNX) → 후보 상위 k → 검증 → 결과 줄.
 //! 노드마다 남기는 것: MegaLoc 기술자(주성분 1,024 차원 f32) · XFeat 점 · 기술자(i8) · 점의 3D(카메라 좌표) · 위쪽 방향.
 //! 링크 변환 = 질의 노드 → 후보 노드(몸체 좌표, RTAB-Map 링크와 같은 from⁻¹·to). 최적화 · 보정 크기 검사는 지도 쪽이 원래 루프처럼 한다.
 use crate::lcverify::{self, Intr, Params as VParams, V3};
@@ -39,13 +39,12 @@ pub struct LcConfig {
 }
 
 impl LcConfig {
-    /// 모델 폴더의 기본 파일: 보드 빌드(dxrt)는 `.dxnn`, PC 는 같은 계산의 ONNX
+    /// 모델 폴더의 기본 파일
     pub fn from_dir(dir: &str) -> LcConfig {
-        let ext = if cfg!(feature = "dxrt") { "dxnn" } else { "onnx" };
         LcConfig {
-            megaloc: format!("{dir}/megaloc_168x224.{ext}"),
+            megaloc: format!("{dir}/megaloc_168x224.onnx"),
             head: format!("{dir}/megaloc_head_pca1024.bin"),
-            xfeat: format!("{dir}/xfeat_480x640.{ext}"),
+            xfeat: format!("{dir}/xfeat_480x640.onnx"),
             threads: 4,
             topk: 3,
             min_score: 0.3,
@@ -219,8 +218,8 @@ const SAME_TO_S: f64 = 30.0;
 
 impl State {
     fn open(cfg: &LcConfig) -> Result<State, String> {
-        let ml = Net::open(&cfg.megaloc, cfg.threads, 0)?;
-        let xf = Net::open(&cfg.xfeat, cfg.threads, 0)?;
+        let ml = Net::open(&cfg.megaloc, cfg.threads)?;
+        let xf = Net::open(&cfg.xfeat, cfg.threads)?;
         let head = Head::load(&cfg.head)?;
         for n in ["f", "s", "t"] {
             if !ml.has(n) {

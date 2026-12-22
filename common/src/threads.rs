@@ -1,5 +1,5 @@
 //! 스레드 배치: 프로세스가 받은 코어, 스레드 하나의 우선순위(nice)·코어 묶기, 이름 붙은 rayon 풀.
-//! 리눅스(보드 · WSL)에서만 묶고, 다른 곳에서는 그대로 둔다(실패해도 진행).
+//! 리눅스에서만 묶고, 다른 곳에서는 그대로 둔다(실패해도 진행).
 use std::sync::OnceLock;
 
 /// 처음 물었을 때 프로세스가 받은 코어(taskset 으로 준 것). 스레드를 묶은 뒤에도 "코어 전부" 는 이 값
@@ -91,8 +91,7 @@ pub fn pool(name: &'static str, nice: i32, mask: u64) -> rayon::ThreadPool {
         .expect("스레드 풀")
 }
 
-/// 위치 추적 스레드를 다른 일(분할·memmap·뷰어)보다 먼저: nice -10, 권한이 없으면 낮은 SCHED_FIFO(10). 코어는 묶지 않음
-/// (FIFO 를 추론 코어에 묶으면 DXRT 런타임 스레드를 굶긴 적이 있어 묶지 않는다). 걸었으면 무엇을 걸었는지
+/// 위치 추적 스레드를 다른 일(분할·memmap·뷰어)보다 먼저: nice -10, 권한이 없으면 낮은 SCHED_FIFO(10). 코어는 묶지 않음. 걸었으면 무엇을 걸었는지
 pub fn boost_tracking() -> &'static str {
     #[cfg(target_os = "linux")]
     unsafe {
@@ -129,9 +128,7 @@ pub fn parse_cores(s: &str) -> u64 {
 
 /// `--rt` 해석(처음 한 번). 잘못된 조각은 건너뜀
 pub fn set_rt(spec: &str) {
-    // auto: 장면 받는 스레드만 SCHED_FIFO, 코어 3(지도 쌓기 등 nice 쪽 코어)에 묶음. 추론·본 스레드는 보통 스케줄 그대로 둔다:
-    // DXRT 런타임 스레드는 추론 스레드 코어(0·1)를 물려받는데, 같은 코어의 FIFO 스레드가 그 스레드를 굶겨
-    // 보드에서 NPU 분할이 장면당 수 초로 늘었다(2026-11-15)
+    // auto: 장면 받는 스레드만 SCHED_FIFO, 코어 3(지도 쌓기 등 nice 쪽 코어)에 묶음. 추론·본 스레드는 보통 스케줄 그대로 둔다
     let spec = if spec == "auto" { "camera=50@3" } else { spec };
     let v = spec
         .split(',')

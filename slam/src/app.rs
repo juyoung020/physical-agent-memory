@@ -1632,7 +1632,7 @@ impl Runner {
         {
             let cfg = crate::lcnet::LcConfig::from_dir(&common::models::find("megaloc_head_pca1024.bin").parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
             if let Some(f) = [&cfg.megaloc, &cfg.head, &cfg.xfeat].into_iter().find(|f| !std::path::Path::new(f.as_str()).exists()) {
-                common::info!("루프 클로저: 낱말만(신경망 모델이 없음: {f}, 모델 폴더 = $ONDEVICE_MODELS · 보드 ~/models · 저장소 models/ · C:/ondevice/models)");
+                common::info!("루프 클로저: 낱말만(신경망 모델이 없음: {f}, 모델 폴더 = $ONDEVICE_MODELS · 저장소 models/ · C:/ondevice/models)");
             } else {
                 common::info!("루프 클로저: 낱말 + 신경망(MegaLoc {} · XFeat {} · 후보 {} · 내적 ≥ {} · {} 초 안 노드 뺌)", cfg.megaloc, cfg.xfeat, cfg.topk, cfg.min_score, cfg.skip_s);
                 eng.start_lc(cfg).map_err(|e| format!("루프 클로저 신경망: {e}"))?;

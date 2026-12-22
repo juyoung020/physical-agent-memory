@@ -49,8 +49,7 @@ pub fn objects(dir: &Path, mem: &mut maps::Memory) -> Restored {
             .filter(|b| !b.is_empty() && b.len() % 4 == 0)
             .map(|b| b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>().into());
         if let Some(e) = &emb {
-            let locked = (o["name_locked"].as_bool() == Some(true)).then(|| o["name"].as_str().map(|n| (n.to_string(), o["name_p"].as_f64().unwrap_or(1.0) as f32))).flatten();
-            embed::restore(id, e, o["emb_w"].as_f64().unwrap_or(1.0) as f32, locked);
+            embed::restore(id, e, o["emb_w"].as_f64().unwrap_or(1.0) as f32);
         }
         // 생김새 기록(DINOv3 프로토타입 · SigLIP2 · 본 방향): 옮겨짐 잇기 · 병합이 재시작 뒤에도 생김새로
         let gallery = std::fs::read(dir.join(format!("objects/O{id}_gallery.bin"))).map(|b| maps::gallery_from(&b)).unwrap_or_default();

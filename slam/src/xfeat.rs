@@ -1,8 +1,8 @@
 //! XFeat 희소 특징(verlab/accelerated_features, CVPR 2024, Apache-2.0)의 신경망 앞뒤를 Rust 로 옮긴 것.
-//! 신경망 본체(합성곱 백본 + 머리 셋)는 NPU(.dxnn) 또는 PC ONNX 가 돌리고, 여기는 그 앞뒤만 한다.
+//! 신경망 본체(합성곱 백본 + 머리 셋)는 ONNX 가 돌리고, 여기는 그 앞뒤만 한다.
 //!
 //! 원본 경로(`XFeat.detectAndCompute` + `XFeat.match`, top_k 1000, 문턱 0.05, min_cossim −1):
-//! 1. 입력: RGB 채널 평균 → InstanceNorm(eps 1e-5) = [`normalize_rgb`]. NPU 판은 [`quantize_input`] 로 u8 로 바꿔 넣는다
+//! 1. 입력: RGB 채널 평균 → InstanceNorm(eps 1e-5) = [`normalize_rgb`]. u8 판은 [`quantize_input`] 로 u8 로 바꿔 넣는다
 //!    (모델 첫머리에서 (q − 112) / 32 로 되돌림).
 //! 2. 신경망 출력: feats [64,60,80] · kpts 로짓 [65,60,80] · heat(신뢰도) [1,60,80] (480×640 입력).
 //! 3. [`detect`]: 로짓 softmax(65) → 쓰레기 칸 빼고 8×8 펼쳐 480×640 점 확률 → 5×5 최대 거르기(NMS, 문턱 0.05)
@@ -17,7 +17,7 @@ pub const W: usize = 640;
 pub const HC: usize = H / 8;
 pub const WC: usize = W / 8;
 pub const DIM: usize = 64;
-/// NPU 판 입력 u8 변환: q = clamp(round(x · QA + QZ), 0, 255)
+/// u8 판 입력 변환: q = clamp(round(x · QA + QZ), 0, 255)
 pub const QA: f32 = 32.0;
 pub const QZ: f32 = 112.0;
 
@@ -70,7 +70,7 @@ pub fn normalize_rgb(rgb: &[u8], out: &mut Vec<f32>) {
     }
 }
 
-/// NPU 판 입력(u8, 480×640×1)
+/// u8 판 입력( 480×640×1)
 pub fn quantize_input(x: &[f32], out: &mut Vec<u8>) {
     out.clear();
     out.extend(x.iter().map(|&v| (v * QA + QZ).round_ties_even().clamp(0.0, 255.0) as u8));

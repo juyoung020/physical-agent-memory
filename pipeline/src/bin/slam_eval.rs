@@ -285,7 +285,7 @@ fn main() {
     }
     let tag = arg(&a, "--tag").unwrap_or("-");
     let every: usize = arg(&a, "--every").map(|s| s.parse().unwrap()).unwrap_or(2);
-    // 정답이 없으면(보드 실시간 · 보정 녹화) ATE · 정답 비교 칸은 빠지고 놓침 · 튐(IMU 대비) · 겹 어긋남 · 시간만
+    // 정답이 없으면(실시간 · 보정 녹화) ATE · 정답 비교 칸은 빠지고 놓침 · 튐(IMU 대비) · 겹 어긋남 · 시간만
     let gt = Gt(arg(&a, "--gt").map(read_tum).unwrap_or_default().into_iter().filter_map(|(t, p, q)| Some((t, p, quat_m(q?)))).collect());
     let mut js: Vec<(String, String)> = vec![("tag".into(), format!("\"{tag}\""))];
     macro_rules! put {

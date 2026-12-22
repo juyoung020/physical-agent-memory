@@ -1,6 +1,6 @@
 //! 장면 한 장이 카메라 → 위치 → 분할 → 물체 기억 → 뷰어까지 가는 길의 계측(늘 켜 둠, 원자 값 더하기만).
 //! - 복사 [`copy`]: 어디서 몇 바이트를 몇 번 옮겼는지(버퍼 → 버퍼 복사, 형식 바꾸며 옮기기 포함)
-//! - 기다림 [`wait`]: 큐 · 락 · NPU 결과를 기다리며 멈춘 시간과 횟수. 락은 [`lock`] 이 먼저 바로 잡아 보고 막힐 때만 잰다
+//! - 기다림 [`wait`]: 큐 · 락을 기다리며 멈춘 시간과 횟수. 락은 [`lock`] 이 먼저 바로 잡아 보고 막힐 때만 잰다
 //! - 스레드 [`threads`]: 스레드 이름별 CPU 시간 · 깨어난 횟수(스스로 잠든 횟수 = voluntary 문맥 전환) · 밀려난 횟수.
 //!   끝난 스레드는 [`track_thread`] 를 부른 스레드만 끝날 때 몫을 남긴다(리눅스만)
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -10,33 +10,16 @@ use std::time::Instant;
 /// 복사 자리
 #[derive(Clone, Copy)]
 pub enum C {
-    /// 분할 전처리: 컬러 → NPU 입력(640×640 레터박스, u8)
-    SegLetterbox,
-    /// NPU 출력을 DXRT 안 버퍼에서 우리 버퍼로(wait 의 memcpy)
-    SegNpuOut,
-    /// 사진 벡터 전처리: 물체 사진 → 인코더 입력(f32)
-    EmbedIn,
-    /// 사진 벡터 출력을 DXRT 안 버퍼에서 우리 버퍼로
-    EmbedNpuOut,
-    /// 사진 벡터 → 파일 바이트
-    EmbedBytes,
-    /// 사진 벡터 파일을 디스크에(메모리 기억 폴더인데도 쓰던 것)
-    EmbedDisk,
     /// 물체 사진 자르기(컬러 · 깊이 mm · 마스크)
     Crop,
     /// 물체 사진 PNG 짜기에 넘김(Arc 나눠 씀: 바이트 0)
     CropShare,
-    /// 깊이 u16 → 미터 f32(본 스레드, 장면마다)
-    DepthMeters,
     /// 뷰 스레드에 넘기는 지나온 길 점
     ViewTraj,
 }
-pub const COPY_NAMES: [&str; 10] = [
-    "seg_letterbox", "seg_npu_out_memcpy", "embed_in", "embed_npu_out_memcpy", "embed_bytes", "embed_disk_write",
-    "crop", "crop_png_share", "depth_meters", "view_traj",
-];
-static CN: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
-static CB: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+pub const COPY_NAMES: [&str; 3] = ["crop", "crop_png_share", "view_traj"];
+static CN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static CB: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// 복사 한 번(bytes 바이트)
 #[inline]
@@ -48,45 +31,12 @@ pub fn copy(c: C, bytes: usize) {
 /// 기다림 자리
 #[derive(Clone, Copy)]
 pub enum W {
-    /// 읽기: 다음 장면(위치 프로그램 큐)
-    ReaderNext,
-    /// 읽기: NPU 자리(함께 올린 수가 찼음)
-    ReaderNpuSlot,
-    /// 읽기: 분할 단계에 넘기기(앞 장면이 아직)
-    ReaderHand,
-    /// 읽기: 본 스레드가 앞 장면을 받아 갈 때까지
-    ReaderTaken,
-    /// 읽기: 다음 장면 고르기를 늦춤(추론 끝 무렵에 고르기)
-    ReaderHold,
-    /// 분할 받기: 다음 일
-    SegIdle,
-    /// 분할 받기: NPU 결과
-    SegNpu,
-    /// 분할 받기: 본 스레드에 넘기기
-    SegHand,
-    /// 본 스레드: 다음 장면
-    MainFrame,
-    /// 사진 벡터: 다음 일
-    EmbedIdle,
-    /// 사진 벡터: NPU 결과
-    EmbedNpu,
     /// 락: 사진 벡터 이름표(본 스레드 · 사진 벡터 스레드)
     LockEmbed,
-    /// 락: 본 스레드가 받아 간 수
-    LockTaken,
-    /// 락: 분할 단계 시간 합
-    LockSegStats,
-    /// 락: 기록 줄
-    LockWriteQ,
-    /// 락: 깊이 버퍼 줄
-    LockDepthPool,
 }
-pub const WAIT_NAMES: [&str; 16] = [
-    "reader_next", "reader_npu_slot", "reader_hand", "reader_taken", "reader_hold", "seg_idle", "seg_npu", "seg_hand", "main_frame", "embed_idle",
-    "embed_npu", "lock_embed", "lock_taken", "lock_seg_stats", "lock_writeq", "lock_depth_pool",
-];
-static WN: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
-static WT: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+pub const WAIT_NAMES: [&str; 1] = ["lock_embed"];
+static WN: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+static WT: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
 
 /// 기다림 한 번(c0 부터 지금까지)
 #[inline]
@@ -247,7 +197,7 @@ mod tests {
         copy(C::Crop, 5);
         assert!(copies().iter().any(|c| c.0 == "crop" && c.1 >= 2 && c.2 >= 15));
         let m = Mutex::new(1);
-        *lock(&m, W::LockTaken) += 1;
+        *lock(&m, W::LockEmbed) += 1;
         assert_eq!(*m.lock().unwrap(), 2);
         assert_eq!(pct(&mut [3.0, 1.0, 2.0]), [2.0, 2.0, 3.0]);
     }

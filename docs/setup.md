@@ -104,7 +104,7 @@ Google Drive sometimes answers with a "quota exceeded" page instead of `AdaPoinT
 target\release\pam-arm models fetch --only adapointr --src %USERPROFILE%\Downloads\AdaPoinTr_PCN.pth
 ```
 
-`pam-arm models fetch --optional` also fetches the SigLIP2-base text tower, with which the viewer searches memories whose object vectors come from the board's SigLIP2-base photo encoder: files from [onnx-community/siglip2-base-patch32-256-ONNX](https://huggingface.co/onnx-community/siglip2-base-patch32-256-ONNX). `--only <text,...>` fetches only the files whose path contains one of the texts.
+`pam-arm models fetch --optional` also fetches the SigLIP2-base text tower, with which the viewer searches memories whose object vectors are SigLIP2-base (768 wide): files from [onnx-community/siglip2-base-patch32-256-ONNX](https://huggingface.co/onnx-community/siglip2-base-patch32-256-ONNX). `--only <text,...>` fetches only the files whose path contains one of the texts.
 
 On Linux the optional files include ONNX Runtime 1.31.0 (`onnxruntime/libonnxruntime.so.1.31.0`, from the [official release](https://github.com/microsoft/onnxruntime/releases/tag/v1.31.0); `pam-arm models fetch --only onnxruntime` fetches just that). The programs load the newest ONNX Runtime of 1.31 or newer from `ORT_DYLIB_PATH`, the program's folder, the model folders' `onnxruntime/`, `~/opt/onnxruntime*` and `/opt/onnxruntime*`, `/usr/local/lib`, `/usr/lib` and ROS's `/opt/ros/*/lib`. The default pipeline runs without it; the viewer's text search then uses its built-in text encoder. On Windows ONNX Runtime is part of the programs.
 

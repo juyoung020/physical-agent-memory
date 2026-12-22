@@ -7,12 +7,11 @@
 //! - [`quat`]: 사원수 → 회전 행렬(f64)
 //! - [`img`]: PNG · PLY 바이트 짜기(기억 폴더와 녹화 도구가 같은 인코더)
 //! - [`prof`]: 장면 길 계측(복사 · 기다림 · 스레드별 CPU · 깨어남)
-//! - [`models`]: 모델 폴더 규칙($ONDEVICE_MODELS · 보드 ~/models · PC models/)
+//! - [`models`]: 모델 폴더 규칙($ONDEVICE_MODELS · models/)
 //! - [`port`]: 포트를 듣는 다른 프로그램 찾기(뷰어 포트가 이미 쓰일 때)
 //! - [`sig`]: 끝내기 신호(Ctrl-C · SIGINT · SIGTERM) 받기
 //! - [`rt`]: 처리 루프 하나 + 작업 풀의 뼈대(깨우개 · epoll · 완료 줄 · 줄 · 돌려받는 버퍼)
 //! - `ort`(`onnx` 기능): 프로세스에 하나인 ONNX Runtime 환경
-//! - `dxrt`(`dxrt` 기능): DX-M1 NPU 모델 실행과 DXRT 런타임 설정
 pub mod cli;
 pub mod control;
 pub mod slot;
@@ -27,8 +26,6 @@ pub mod sig;
 pub mod threads;
 pub mod tum;
 
-#[cfg(feature = "dxrt")]
-pub mod dxrt;
 
 #[cfg(feature = "onnx")]
 pub mod ort;

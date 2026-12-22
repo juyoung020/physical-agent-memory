@@ -9,7 +9,6 @@ USAGE
   ondevice --slam \"<slam args>\" --out <dir> [options]  run the tracker in the same process (ondevice slam --help)
   ondevice view <memory dir> [viewer args]             viewer server only
   ondevice slam <slam args>                            tracker only
-  ondevice --embed-check <model> <photo dir> <vector file>  check photo vectors on the NPU (board)
   pam-arm live                                         live desk map from the real arm in one command (pam-arm live --help)
 
 INPUT
@@ -49,10 +48,8 @@ MAP
   --kf-store-mb MB       memory for kept keyframes
 
 MODELS (found in $ONDEVICE_MODELS or the repository's models/; `pam-arm models` lists them)
-  --seg <model>          segmenter: a SAM 3 model folder (default models/sam3, behind RADIO), none, or a .dxnn (board)
-  --conf X               mask score threshold of the board segmenter (default 0.35)
-  --embed <radio|off>    object vectors for names and search (default radio; the board takes a .dxnn photo encoder)
-  --embed-jobs K         photo vector jobs in flight (board, default 3)
+  --seg <model>          segmenter: a SAM 3 model folder (default models/sam3, behind RADIO) or none
+  --embed <radio|off>    object vectors for names and search (default radio)
   --vocab <file>         name vectors (default vocab/siglip2-g/indoor.voc)
   --structural <file>    wall / floor / ceiling vectors (default vocab/siglip2-g/structural.voc)
   --follow <w>x<h>       follow the objects on every camera frame between masks: the segmenter's RADIO at this small size (e.g. 320x240; off by default)
@@ -65,13 +62,8 @@ THREADS AND TIMING
   --threads <auto|none|role=nice[:core],...>  thread priority and cores (default auto)
   --rt <roles>           SCHED_FIFO roles (Linux, needs permission)
   --mlock                lock the loaded memory
-  --npu-jobs K           NPU jobs in flight (board, default 4)
-  --npu-wake <thread|callback>  NPU completion signal (board)
-  --slow F               board emulation: slow worker threads by F
   --seg-cache <dir>      keep segmentation results (masks, identity features) per photo, or reuse them without a GPU
-  --seg-cpu-ms M         board emulation: CPU time per cached segmentation
-  --no-thermal           turn the thermal guard off (board); --thermal-cpu C, --thermal-npu C,
-                         --thermal-file F, --thermal-npu-file F, --thermal-every S
+  --no-thermal           turn the CPU thermal guard off (Linux); --thermal-cpu C, --thermal-file F, --thermal-every S
 
 ENVIRONMENT
   ONDEVICE_MODELS        model folder searched first
