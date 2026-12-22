@@ -391,6 +391,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- An object is no longer taken as removed, or thinned out, when the wrist camera comes closer to it than the depth sensor can measure (0.18 m) on the way down to grasp it.
 - `--tum` runs keep the objects of the first seconds: about 10 s after the start the whole map was replaced by an empty one.
 - The viewer hides the Level button for an arm run: pressing it rebuilt the map from frames an arm run does not keep and so emptied it, and a fixed base is level anyway.
 - Depth of `--tum` sequences counts as measured by a sensor, as in arm streams: a removed object's empty place is judged from 3 views (was 6), and the rules for low objects apply.
