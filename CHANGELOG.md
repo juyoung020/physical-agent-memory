@@ -196,7 +196,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
-- The README cover GIF is a new real move recorded as the viewer page shows it, wrist camera included: the white tape planned in 0.1 s and moved in 27 s, the map smooth and the roll keeping its id.
+- The README cover GIF is three real moves in one take, recorded as the viewer page shows it, wrist camera included: a white tape roll across the desk and back, then a white tube, each planned in 0.1 s or less and carried out in 24 to 28 s, every object keeping its id.
 - `pam-arm move` plans in milliseconds instead of 18 s: grasp candidates in the same process and a geometric sweep of the whole path instead of physics runs, and the real arm moves faster (pan and wrist 350 ticks/s, shoulder and elbow 200, was 170 for all) ([docs/real-arm.md](docs/real-arm.md#move-an-object)).
 - The SAM 3 point decoder runs its layer norms and element steps as fused kernels with byte-identical masks, 7 % faster.
 - The SAM 3 point grid decodes 14 % faster with byte-identical masks: the last upscaling writes the three masks directly instead of a 288² × 32 feature map.
@@ -369,6 +369,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- A `held` event and the `from` of the move after it give the place where the object lay, not where the gripper had already lifted it.
 - Objects nobody touched are no longer taken as carried away after the robot's own gripper passed in front of them.
 - The live map keeps a soft object in the gripper while it is squeezed flatter (a tube, 1383 → 1350 ticks): it was taken for dropped, and the moved tube stayed on the map at its old place as well. Dropped now means the jaws closed to the measured empty stop. A gripper that then closes much further (more than 98 ticks) is a new grasp, and half-closing it in the air is no grasp at all: with the servo load known, only a load of 150 or more counts (empty closes read 56–80, real grasps 184–408).
 - A quick carry by the real arm moves the held object in the live map even when no map frame falls between the grasp and the release.
