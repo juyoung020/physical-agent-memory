@@ -7,7 +7,7 @@ Per frame on the desktop (RTX 5070 Ti, 640 × 480): DA3 depth over 8 photos abou
 ## Build
 
 - CUDA toolkit: `PAM_CUDA`, or `CUDA_PATH` when unset (CUDA 13.4 on the desktop).
-- GPU architecture: `PAM_CUDA_ARCH` (default `120`, RTX 50 series).
+- GPU architecture: `PAM_CUDA_ARCH`, or the GPUs `nvidia-smi` reports when unset (`120` when it reports none).
 - nvcc flags: `-O3 --fmad=false`. Multiply and add stay separate, so results follow the same arithmetic as the reference formulas. The host compiler (MSVC) gets `/Zc:preprocessor /utf-8`, which the CCCL headers need.
 
 ```sh
@@ -89,9 +89,9 @@ Visibility is one 64-bit `atomicMin` per pixel on (depth bits, triangle id), so 
 | `pam_da3_put(m, slot, rgb)` | record a photo in a ring slot |
 | `pam_da3_run(m, slots, v, pose, th)` | depth of the photo in `slots[0]` from `v` photos and their pose codes; `th` = discontinuity threshold |
 | `pam_da3_out(m)`, `pam_da3_edge(m)`, `pam_da3_conf(m)`, `pam_da3_destroy(m)` | pinned results: model depth, discontinuity flag, confidence logit; free everything |
-| `pam_raster_create(w, h, tris, n, tex, tex_bytes, tex_info, ntex)` | upload the scene triangles and textures, capture the graph |
-| `pam_raster_render(r, cam_r, cam_p, k, ns, poses, cols)` | one frame with `ns` arm link poses |
-| `pam_raster_rgb(r)`, `pam_raster_depth(r)` | pinned host buffers for RGB8 and depth (mm) |
+| `pam_raster_create(w, h, tris, n, ntex)`, `pam_raster_tex(r, i, w, h, rgb)` | upload the scene triangles and capture the graph; upload texture `i` |
+| `pam_raster_submit(r, b, cam_r, cam_p, k, ns, poses, cols)`, `pam_raster_wait(r, b)` | start one frame with `ns` arm link poses in slot `b` (0 or 1); wait for it. `pam_raster_submit_objs` also takes object motions |
+| `pam_raster_rgb(r, b)`, `pam_raster_depth(r, b)` | pinned host buffers for RGB8 and depth (mm) |
 | `pam_raster_destroy(r)` | free everything |
 
 The safe wrappers are `gpu::Da3` (`gpu/src/da3.rs`), `gpu::Depth`, `gpu::Raster` (`gpu/src/lib.rs`) and `gpu::vit::Vit` (`gpu/src/vit.rs`).

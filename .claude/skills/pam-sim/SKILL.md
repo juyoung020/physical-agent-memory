@@ -5,7 +5,7 @@ description: Plan and check SO-101 arm actions in simulation before the real arm
 
 # Sim first, then the real arm
 
-Everything here runs on the PC; nothing moves the real arm. Coordinates are the arm base frame in mm: x forward, y left, z up, desk top z = −15.
+Sections 1–4 run on the PC in simulation; the commands that move the real arm are under [Real arm](#real-arm). Coordinates are the arm base frame in mm: x forward, y left, z up, desk top z = −15.
 Build once: `cargo build --release -p pam-arm -p ondevice` (binaries in `target/release/`), then `target/release/pam-arm models fetch` for the model files, arm meshes and sim objects ([docs/setup.md](../../../docs/setup.md)). Models are found in `$ONDEVICE_MODELS`, the repo `models/`, then `C:/ondevice/models`.
 
 Watch a scene in the viewer: `pam-arm view arm/scenes/<scene>.txt [--pick <id>]` → `http://127.0.0.1:8092/` (model depth; `--depth gt` for true depth, `--port` for another port).
@@ -80,4 +80,5 @@ Details: `docs/sim.md`, `docs/agent-cli.md`.
 
 ## Real arm
 
-Moving the real arm is allowed without asking (user, 2026-12-21): announce the move, keep the planner collision check, end at the rest pose with torque off, and agree the time with any other session using the arm; see `CLAUDE.md` (팔 · 카메라 · GPU). Real inputs read the wrist camera calibration `arm/calib/so101.json` (`pam-arm calib`, docs/calibration.md).
+- `pam-arm move <O<id>|name|x y> --to <x> <y>` plans moving an object of the live map; the same line with `--go` moves the arm. `pam-arm rest` and `pam-arm grip-cal` always move it. Arguments, answer fields and what to do on a failure: [docs/agent-cli.md](../../../docs/agent-cli.md#move-an-object-real-arm).
+- Moving the real arm is allowed without asking (user, 2026-12-21): announce the move, keep the planner collision check, end at the rest pose with torque off, and agree the time with any other session using the arm; see `CLAUDE.md` (팔 · 카메라 · GPU). Real inputs read the wrist camera calibration `arm/calib/so101.json` (`pam-arm calib`, docs/calibration.md).

@@ -1,6 +1,6 @@
 # Dynamic objects: the problem and the method
 
-[한국어](dynamic_objects.ko.md) · measured results: [experiments.md](experiments.md)
+[한국어](dynamic_objects.ko.md) · more measurements: [experiments.md](experiments.md)
 
 ## The problem
 
@@ -121,7 +121,7 @@ SO-101 arm with a wrist camera, laboratory desk:
 | 2. pairs per viewing pose | the map keeps up to 6 pairs per object, chosen for looking different; a fixed set per pose is open |
 | 3. empty place | in use |
 | 3. place taken by another object | works in the regrouping map only |
-| 4. combined probability | in use for masks; for objects that moved unseen the object map still checks each vector against its own threshold |
+| 4. combined probability | in use for masks; for objects that moved unseen the object map still asks for a DINOv3 cosine of 0.7 or more and for names that agree |
 | 5. body and pose | in use |
 
 ### Open

@@ -39,7 +39,7 @@ curl -s -X POST -H 'X-PAM: 1' http://127.0.0.1:8092/api/save
   view.json            objects, rooms, the scene graph (graph.edges · places · events, docs/scene_graph.md), robot pose and grid info (everything the page needs)
   map.pgm · map.yaml   2D occupancy map
   pose.json            latest camera pose, arm joints (`arm`) and the held object (`grasp`)
-  chunks/              point map chunks (octree nodes)
+  chunks/              point map chunks in 20 cm pieces
   objects/O<id>_*      per object: points.ply, rgb.jpg, depth.png, mask.png, emb.bin, shape.ply (completed shape), mesh.ply (surface)
   check.json · quality/  sim runs: object and map scores against the true scene (`pam-arm check`)
 ```

@@ -25,44 +25,19 @@ On rec_1797748402 the 158 masks fall in two groups by the larger of (share of th
 
 The PC segments every frame with C-RADIOv4 → SAM 3 ([docs/sam3.md](sam3.md)): RADIO's `sam3` adaptor output for the photo stretched to 1152 × 1152 takes the place of SAM 3's vision trunk, and SAM 3's point task on a 32 × 32 point grid gives class-agnostic masks (SAM 2 automatic mask generator defaults with stability ≥ 0.9). Each mask keeps its number within the frame (`Det::id`, score order), stored with the keyframe, so a later step can link masks between keyframes.
 
-### C-RADIOv4 → SAM 3 against FastSAM-x (the segmenter before it) on the real recordings
-
-Replays of the four desk recordings as below (identity on, `--embed none --complete none`), map objects as extent in cm (observations). The default point grid uses stability ≥ 0.9 ([docs/sam3.md](sam3.md#prompt-choice-on-the-wrist-camera)):
-
-| recording | frames | jaw masks dropped (FastSAM / RADIO) | FastSAM-x | C-RADIOv4 → SAM 3 |
-|---|---|---|---|---|
-| rec_1797676668 | 25 | 138 / 147 | 7 × 6 × 5 (24), 7 × 7 × 5 (17), 11 × 13 × 4 (11), 9 × 6 × 4 (9), 9 × 8 × 3 (9), 13 × 6 × 5 (6) | 4 × 10 × 4 (14), 11 × 7 × 3 (14), 5 × 8 × 6 (13), 9 × 19 × 4 (13), 7 × 6 × 4 (13), 8 × 5 × 4 (10), 9 × 5 × 3 (10), 3 × 8 × 3 (8), 8 × 9 × 2 (5), 5 × 8 × 1 (5) |
-| rec_1797681090 | 29 | 166 / 192 | 6 × 11 × 10 (23), 6 × 4 × 4 (19), 4 × 6 × 4 (17), 9 × 10 × 4 (12), 13 × 7 × 8 (12), 6 × 7 × 3 (10), 13 × 12 × 9 (8), 10 × 6 × 5 (8), 4 × 12 × 14 (5), 8 × 12 × 11 (5) | 5 × 9 × 8 (37), 4 × 5 × 5 (12), 9 × 10 × 6 (11), 6 × 4 × 3 (10), 9 × 10 × 4 (10), 12 × 13 × 5 (9), 7 × 11 × 5 (8), 7 × 9 × 4 (8), 4 × 11 × 9 (7), 6 × 6 × 5 (7), 3 × 16 × 12 (7), 4 × 17 × 13 (6), 14 × 11 × 10 (5), 7 × 8 × 4 (5), 5 × 12 × 2 (5), 9 × 9 × 3 (5) |
-| rec_1797694824 | 30 | 172 / 224 | 16 × 18 × 12 (38), 3 × 6 × 5 (12), 5 × 6 × 2 (10), 5 × 6 × 3 (8), 8 × 5 × 3 (8), 3 × 2 × 4 (6), 5 × 5 × 2 (5), 4 × 5 × 3 (5) | 8 × 18 × 2 (30), 13 × 14 × 2 (25), 7 × 13 × 2 (19), 10 × 7 × 2 (15), 18 × 7 × 3 (14), 4 × 6 × 5 (12), 7 × 6 × 2 (9), 4 × 16 × 5 (7), 3 × 4 × 1 (6) |
-| rec_1797748402 | 50 | 166 / 312 | 26 × 10 × 2 (56), 8 × 7 × 3 (19), 5 × 5 × 1 (17), 3 × 3 × 3 (13), 18 × 18 × 11 (11), 5 × 12 × 2 (9), 16 × 5 × 6 (9) | 7 × 12 × 3 (54), 19 × 10 × 2 (30), 9 × 11 × 3 (29), 13 × 7 × 5 (20), 7 × 9 × 2 (19), 6 × 5 × 1 (15), 3 × 3 × 3 (14), 6 × 5 × 3 (14), 7 × 13 × 2 (9), 3 × 12 × 9 (7), 8 × 11 × 2 (6), 4 × 5 × 3 (6) |
-
-Each map object judged from its stored best view (crop and mask):
-
-| | FastSAM-x | RADIO → SAM 3, stability 0.95 | RADIO → SAM 3, stability 0.9 (default) |
-|---|---|---|---|
-| objects in the maps | 31 | 15 | 47 |
-| real desk objects found (cap, battery pack, multi-tap, junction box, boxes, calculator, pipe, packages, bag, tape, plug) | 16 | 10 | 23 |
-| merged blobs (two or more objects in one) | 1 | 0 | 1 |
-| extra pieces of an object already found | 0 | 1 | 8 |
-| background objects (paper, cables, desk area, far wall) | 14 | 4 | 15 |
-
-With stability 0.9 RADIO → SAM 3 finds the calculator, the cardboard boxes, the plastic bag and packages that the stricter grid missed, and more real objects than FastSAM, with as many background pieces as FastSAM. Its extra cost is objects that stay in two pieces (cap, multi-tap, pipe, LED device), which the merge rules would have to join. The maps were not measured against true positions (the recordings have no ground truth in 3D).
-
-`docs/results/radio_sam3_map.gif`: rec_1797748402 replayed with C-RADIOv4 → SAM 3 (stability 0.95) in the viewer.
-
 ## Fragments
 
 Model depth (DA3) smears object edges and the segmenter sometimes splits one object into two masks for a few frames. Which mask goes into which object, and which two objects are one, is decided by shared 3D surface and appearance (C-RADIOv4 galleries): [docs/identity.md](identity.md). Besides that:
 
 1. **One frame, one object per mask** (`Memory::assign`, `Memory::record_of`). Every mask of a frame picks the object that fits it best; when several pick the same one, the best has it, and a further mask joins only when the evidence, with its overlap with that mask, beats a new object ([identity.md](identity.md#which-record-a-detection-belongs-to)).
-2. **Forget what the camera sees through** (`ghost`). Each object counts, over its whole life, the in-view frames in which most of its cells were seen empty (`vis_free`, the camera's depth reached past them) and those in which the depth landed on them (`vis_hit`). An object with at least 4 empty frames (`GHOST_FREE`) and no more hit frames than empty ones is model-depth bleed or a mask sliver and is deleted. A gone object that was detected in fewer than 8 frames (`GONE_BRIEF`), or seen empty at least as often as hit, is deleted too instead of staying as a gone object; a gone object seen longer stays gone so a later move can be linked to it.
+2. **Forget what the camera sees through** (`ghost`). Each object counts, over its whole life, the in-view frames in which most of its cells were seen empty (`vis_free`, the camera's depth reached past them) and those in which the depth landed on them (`vis_hit`). An object with at least 4 empty frames (`GHOST_FREE`) and no more hit frames than empty ones is model-depth bleed or a mask sliver and is deleted. A gone object that was detected in fewer than 8 frames (`GONE_BRIEF`), or seen empty at least as often as hit and detected together, is deleted too instead of staying as a gone object; a gone object seen longer stays gone so a later move can be linked to it.
 3. **Drop desk patches** (`desk_patch`). The memory keeps a desk prototype: the exponential mean (0.1) of the DINOv3 prototypes of large masks (3,000 depth pixels or more) whose points all lie in the desk band. Every mask that joins an object adds its cosine to that prototype. An object seen at least 3 times whose mean cosine is at least 0.75 (`DESK_COS`), with at least 80 % of its masks at or above 0.75 (`DESK_FRAC`), and whose height is at most 15 mm (`DESK_H`) is a patch of desk or shadow that the point-grid segmenter outlined, and it is deleted (logged as `desk:`). Measured on the sim gate: real objects 0.50–0.69, desk patches 0.77–0.96 with 86–100 % of masks above 0.75; the real cap260 sweep: the bottle cap 0.40–0.53, the highest real object 0.733 with 52 % of masks above 0.75, a flat cable 0.723 with 9 %. On the four real desk recordings (`rec_1797694824`, `rec_1797681090`, `rec_1797676668`, `rec_1797748402`, 118 objects) the rule deletes nothing; the highest object scores 0.720. A desk-coloured object taller than 15 mm stays.
 4. **Drop container floors** (`container_floor`). A flat piece (at most 15 mm tall or a third of the other object's height, seen 3 times) with at least 80 % of its cells inside a taller object's horizontal box (1 cm margin, `FLOOR_IN`), below that object's top, and covering at least a quarter of its footprint (`FLOOR_AREA`) is the inside floor of a mug or bowl seen from above, or the desk seen through the hole of a tape roll, and is deleted (logged as `floor:`). A coin in a bowl (too small) and a coaster that sticks out from under a mug stay.
 5. **Prune weak pieces.** An object seen fewer than `WEAK_OBS` times is deleted once it has been out of view for 8 segmentations when it is tiny (under 40 cells of 2 mm, `TINY_CELLS`), or when its detection score is low and its name is not sure (name share under 0.5, `NAME_SURE`) or it was seen at most 3 times. The age test also counts a stream whose clock went back (the pick stream after the scan in `pam-arm view`).
 
 `view.json` lists an object from its 5th observation on (`SHOW_OBS`); younger objects stay in the memory and keep merging.
 
-`PAM_PAIRDBG=1` logs, at the end of a run, every object's observation, frame, in-view empty / hit counts and gallery size (`objdbg`) and every pair of objects within 10 cm with the values the merge uses (gap, shared and touching surface, coarse-cell IoU, frames together, gallery cosine). Each deleted ghost is logged as `ghost:`, and each moved-object candidate that is not linked as `movedbg` with the reason (name, size, no record, appearance, SigLIP2). `PAM_WATCH=x,y` (mm, a point on the desk) logs, per frame, which masks cover that point and where each one leaves the object layer (no depth, desk height, too few points, fragment) or which object it joins, with its track and track hint.
+`PAM_PAIRDBG=1` logs, at the end of a run, every object's observation, frame, in-view empty / hit counts and gallery size (`objdbg`) and every pair of objects within 10 cm with the values the merge uses (gap, shared and touching surface, coarse-cell IoU, frames together, gallery cosine). Each deleted ghost is logged as `ghost:`, and each moved-object candidate that is not linked as `movedbg` with the reason (for example name, size, appearance). `PAM_WATCH=x,y` (mm, a point on the desk) logs, per frame, which masks cover that point and where each one leaves the object layer (no depth, desk height, too few points, fragment) or which object it joins, with its track and track hint.
 
 ## Names
 

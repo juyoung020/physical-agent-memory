@@ -2,7 +2,7 @@
 
 How `ondevice` decides that a mask in this frame is the same thing as an object it already remembers, also after the object was moved. Code: `pipeline/src/ident.rs` (features, tracks, overlay), `pipeline/src/maps.rs` (association, merge, galleries, moved-object links), `gpu/cuda/radio.cu` · `gpu/cuda/vit.cuh` · `gpu/src/vit.rs` (the backbone).
 
-The design follows TrackGraph (NTNU ARL `instance_tracking` + `trackgraph`): 2D tracks keep a mask's id from keyframe to keyframe, the 3D memory checks that a track still lands on the same surface, and a per-object appearance gallery re-identifies an object that left its place.
+The 2D mask tracks and the per-object appearance gallery follow TrackGraph (NTNU ARL `instance_tracking` + `trackgraph`).
 
 ## Backbone
 
@@ -38,8 +38,8 @@ Deviations from the official usage: none in preprocessing, resolution or the ada
 
 | spec | forward | propagation (2 reference frames, radius 12) | GPU memory |
 |---|---|---|---|
-| backbone (default) | 26.5 ms | 5.3 ms | 1.14 GB |
-| backbone + DINOv3 adaptor as track features | 29.5 ms | 17.0 ms | 1.24 GB |
+| backbone | 26.5 ms | 5.3 ms | 1.14 GB |
+| backbone + DINOv3 adaptor as track features (default) | 29.5 ms | 17.0 ms | 1.24 GB |
 | backbone + all three adaptors | 66.7 ms | — | 1.53 GB |
 
 ## One RADIO pass for masks and identity
@@ -103,17 +103,17 @@ RADIO names the charger, cables, cardboard box, tube and papers that SigLIP2-bas
 
 ## Tracks (`ident.rs`)
 
-Every frame goes through the backbone once.
+Every segmented frame gives each mask a prototype and a track, from the RADIO pass that made the masks.
 
-- **Keyframe** (a frame the segmenter ran on): each mask's prototype is the coverage-weighted mean of the patch features under it (jaw pixels from the self mask left out), unit length. Masks are matched to live tracks by `0.5 · IoU + 0.5 · cosine` (IoU against the track's propagated patches ≥ 0.15, score ≥ 0.35), best pairs first; an unmatched mask starts a new track. A matched track's prototype follows the mask by EMA (α 0.2), not from masks the jaws cover by 30 % or more. A track that finds no mask stays for 4 keyframes (an object behind the jaws keeps its track and its colour when it comes back).
-- **Other frames**: track labels are carried over from the last keyframe and the previous frame: for every patch the 5 most similar patches within 12 patches in those two frames vote (softmax, temperature 0.2), on the GPU (`k_prop`).
+- **Matching**: each mask's prototype is the coverage-weighted mean of the patch features under it (jaw pixels from the self mask left out), unit length. Masks are matched to live tracks by `0.5 · IoU + 0.5 · cosine` (IoU against the track's propagated patches ≥ 0.15, score ≥ 0.35), best pairs first; an unmatched mask starts a new track. A matched track's prototype follows the mask by EMA (α 0.2), not from masks the jaws cover by 30 % or more. A track that finds no mask stays for 4 keyframes (an object behind the jaws keeps its track and its colour when it comes back).
+- **Propagation**: track labels are carried over from the keyframe before: for every patch the 5 most similar patches within 6 patches (36 × 36 grid) vote (softmax, temperature 0.2), on the GPU (`k_prop`).
 - With `PAM_OVERLAY_DIR` the overlay writes each mask's track beside the memory object it went into.
 
 Masks come from the segmenter interface (`seg::Segmenter`, after `seg::drop_self`), so any segmenter's keyframe masks work.
 
 ## Galleries
 
-Each object keeps up to 6 appearance records (`Rec`): the backbone prototype, the SigLIP2 photo vector of the same object (filled when the embedding thread delivers it), the viewing direction (camera → object) and the record's quality (jaw share, mask pixels). A record is added only for a mask with under 30 % jaw pixels and at least 400 pixels, and only when its cosine to every record is below 0.85 (a new view); when the gallery is full the weakest record (pixels × (1 − jaw share)) is replaced by a better one. An object with no record yet keeps its first record whatever its size (a piece seen only small still has an appearance for re-identification), and a record of the same view (cosine ≥ 0.85) is replaced when a better one (more pixels, less jaw) arrives.
+Each object keeps up to 6 appearance records (`Rec`): the DINOv3 prototype, the SigLIP2 vector of the same mask, the viewing direction (camera → object) and the record's quality (jaw share, mask pixels). A record is added only for a mask with under 30 % jaw pixels and at least 400 pixels, and only when its cosine to every record is below 0.85 (a new view); when the gallery is full the weakest record (pixels × (1 − jaw share)) is replaced by a better one. An object with no record yet keeps its first record whatever its size (a piece seen only small still has an appearance for re-identification), and a record of the same view (cosine ≥ 0.85) is replaced when a better one (more pixels, less jaw) arrives.
 
 ## Association and merge (`maps.rs`)
 
@@ -183,35 +183,6 @@ Apart from nested pieces, objects detected as separate masks in the same frame a
 ## Overlay and id switches
 
 `PAM_OVERLAY_DIR=<dir>` makes `ondevice` write, per keyframe, `kf_<n>.jpg` (left: masks coloured by their index in the frame, right: masks coloured by the memory object id they went into, jaw pixels grey) and one line of `ids.jsonl` (`kf`, `t`, per mask `i`, `box`, `track`, `obj`). The viewer draws object boxes and labels in the same id colours (`Objects as id-coloured boxes`; points in `id colour` from the point colour menu).
-
-## Numbers (real wrist recordings, 2026-12-20)
-
-Replays of the real desk recordings (`pam-arm --replay data/calib/rec_<t> --depth cam`, then `ondevice --stream … --no-drop --scene-vox 0.002 --max-depth 1.2 --min-depth 0.1 --floor-z -0.015 --embed none --complete none`), FastSAM-x masks cached once (`--seg-cache`) so both runs see the same masks. Before = master `567e760`, after = this identity layer.
-
-Id switches: the memory ids that masks went into over the run minus the objects alive at the end (each such id is a colour that appeared and vanished), per minute and per live object.
-
-| recording | minutes | masks | ids before → after | live objects before → after | id switches / object / min before → after |
-|---|---|---|---|---|---|
-| rec_1797694824 | 2.5 | 114 | 38 → 28 | 7 → 8 | 1.78 → 0.88 |
-| rec_1797681090 | 2.6 | 191 | 71 → 62 | 7 → 10 | 3.58 → 1.98 |
-| rec_1797676668 | 2.6 | 111 | 42 → 33 | 5 → 6 | 2.95 → 1.74 |
-| rec_1797748402 | 4.6 | 163 | 33 → 28 | 11 → 7 | 0.45 → 0.63 |
-| mean | | | | | 2.19 → 1.31 |
-
-Live objects at the end (extent in cm, observations):
-
-| recording | before | after |
-|---|---|---|
-| rec_1797694824 | 8 × 9 × 3 (35), 6 × 8 × 5 (19), 4 × 13 × 5 (6), 6 × 5 × 2 (5), 3 × 2 × 4 (5), 9 × 6 × 3 (5), 4 × 3 × 3 (5) | 16 × 18 × 12 (38), 3 × 6 × 5 (12), 5 × 6 × 2 (10), 5 × 6 × 3 (8), 8 × 5 × 3 (8), 3 × 2 × 4 (6), 5 × 5 × 2 (5), 4 × 5 × 3 (5) |
-| rec_1797681090 | 4 × 7 × 6 (20), 6 × 4 × 4 (17), 5 × 5 × 5 (17), 6 × 7 × 3 (9), 10 × 6 × 5 (8), 8 × 8 × 2 (6), 4 × 12 × 14 (5) | 6 × 11 × 10 (23), 6 × 4 × 4 (19), 4 × 6 × 4 (17), 9 × 10 × 4 (12), 13 × 7 × 8 (12), 6 × 7 × 3 (10), 13 × 12 × 9 (8), 10 × 6 × 5 (8), 4 × 12 × 14 (5), 8 × 12 × 11 (5) |
-| rec_1797676668 | 7 × 6 × 5 (22), 7 × 7 × 5 (17), 4 × 5 × 1 (6), 8 × 3 × 2 (5), 7 × 13 × 2 (5) | 7 × 6 × 5 (24), 7 × 7 × 5 (17), 11 × 13 × 4 (11), 9 × 6 × 4 (9), 9 × 8 × 3 (9), 13 × 6 × 5 (6) |
-| rec_1797748402 | 18 × 10 × 2 (29), 8 × 7 × 3 (18), 5 × 5 × 1 (17), 9 × 11 × 3 (15), 3 × 3 × 3 (14), 8 × 10 × 4 (9), 11 × 4 × 6 (7), 8 × 13 × 6 (6), 2 × 7 × 2 (6), 12 × 5 × 4 (6), 4 × 5 × 2 (5) | 26 × 10 × 2 (56), 8 × 7 × 3 (19), 5 × 5 × 1 (17), 3 × 3 × 3 (13), 18 × 18 × 11 (11), 5 × 12 × 2 (9), 16 × 5 × 6 (9) |
-
-Fewer short-lived ids appear on all four recordings. On rec_1797748402 the memory ends with 7 objects instead of 11: two larger objects (26 × 10 × 2 cm with 56 observations, 18 × 18 × 11 cm) hold pieces that were separate objects before; that recording's switch rate per object rises because the live count fell.
-
-Feature choice (same replays, ObjectSAM masks before the FastSAM switch): backbone patch tokens and the `dino_v3_7b` adaptor projection gave the same id churn (3.9 vs 3.8 a minute over the four recordings) and DINOv3 ViT-S+ 4.1; the backbone is the default because its propagation is 3× cheaper (5.3 vs 17.0 ms).
-
-Time in the live pipeline (one `ondevice`, FastSAM-x on the same GPU): backbone 37–40 ms a frame and propagation 6–8 ms on the `look` thread, which runs between segmentation and the memory thread (`ident::features`), so the memory thread's frame time is 13.6 ms median (2.5 ms without identity; 58 ms when the backbone ran on the memory thread).
 
 ## Moved objects in the sim (2026-12-21, RADIO → SAM 3 masks, shared identity)
 

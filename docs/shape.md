@@ -4,7 +4,7 @@ Each object in the memory carries a completed shape: its measured points plus th
 
 ## Pipeline
 
-1. **Views.** When the memory updates an object from a frame whose viewing direction differs from the views it already has, it keeps that view: camera pose, intrinsics and the frame depth shrunk to 64 × 48 (nearest depth per cell). Up to 4 views per object (`maps::SHAPE_VIEWS`).
+1. **Views.** When the memory updates an object from a frame whose viewing direction differs from the views it already has, it keeps that view: camera pose, intrinsics and the frame depth shrunk to 160 × 120 (nearest depth per cell). Up to 4 views per object (`maps::SHAPE_VIEWS`).
 2. **Request.** When an object's point file is rewritten, it is sent to the completion worker (`pipeline/src/shape.rs`) if it has at least 3 observations and 64 points, is not held, and has grown more than 20 % in cells or moved its top by more than 2 cm since the last request. The top rule redoes shapes that followed model-depth noise floating above an object once cell clearing has removed that noise.
 3. **Input clean-up.** Measured points that another stored view saw through (its depth lies beyond the point) are depth bleed from model depth and are left out of the input, unless that would remove more than half of the points.
 4. **Completion** (`infer::complete`). The points are put in a canonical frame: up from gravity (forward kinematics) and the bottom on the desk. Four yaw hypotheses, spaced evenly from the main axis of the points' footprint, go through AdaPoinTr in one batch. Each output is scored on two terms: how well it fits the measured points, and how many completed points land in space a view saw as empty or below the desk. Seen-empty space starts 8 mm plus 5 % of the measured depth in front of a view's depth, which absorbs the 1–2 cm frame-to-frame error of model depth. A one-sided ICP (measured points → completion, nearest 90 %, similarity with scale 0.7–1.4) then lays the winner over the measured points. Nearest points come from a dense CSR grid.
@@ -40,14 +40,6 @@ Replays of the `mesh_*` recordings (`ondevice --stream data/sim/mesh_<scene>/{mo
 In the second half of each run (after most objects have been seen from several sides) the kind changes go from 27 to 11 and the summed change from 999 to 825 mm. Most of the remaining change is real: an object seen from a new side or merged with another piece grows by 1–2 cm. On the pour run (`pam-arm drive arm/scenes/pour.txt --run arm/drive/pour_water.json`, sweep and program streamed into one deterministic replay) the white mug changes kind once (cells → revolution on its second surface) instead of three times (cells → revolution → cells → revolution), and is a revolution while it is carried and after it is set down, where it keeps the held surface unchanged.
 
 On true depth the two mugs on the desk scan lose: the blue mug keeps the cell surface its first completion gave (hidden CD 4.6 → 6.9 mm) and the white mug keeps an AdaPoinTr shape that fits its points better than the next completion but a later one would have turned into a revolution (6.4 → 8.3 mm). With model depth the blue mug on desk goes from 9.8 to 4.2 mm and on mix2 from 7.1 to 5.8 mm. Tried and left out: the same thresholds on each mesh's own shares without averaging (kind changes 59 → 32, true-depth F5 56.5 → 53.8 %: mugs whose first surface was cells stayed cells), choosing the kind afresh only when the points grew by 30 % or the completion moved by more than 4 mm (44–52 changes), letting cells switch to a box or revolution on the plain rule (44 changes), comparing with the old shape only while the points have grown less than 1.5 or 1.2 times (no gain), and always building the surface of revolution next to AdaPoinTr (no change).
-
-## Merge rules from the shape
-
-The volume of a shape is its points voxelised at 1 cm, with each column filled from the lowest to the highest point. A point is inside if it lies within one cell of that volume.
-
-- **Pieces.** When at least 80 % of the smaller object's points lie inside the larger object's volume and the merged box fits one desk object (0.40 × 0.30 × 0.30 m), they are one object (`merge(shape)`). If the two were detected separately in one frame, 90 % must lie inside (a box split at its label band into an upper and a lower piece).
-- **Halo.** When one object has at most a quarter of the other's observations, was detected in the same frame as the other in at least 80 % of its own observations, and its shape holds at least 70 % of the other's points, it is a mask that covered the other object with a wide margin, and the two join (`merge(halo)`).
-- Otherwise the cell rules (vote, shared piece, cap, crumb) and the photo rules decide. The two-masks rule (`split`) does not join objects detected together in four or more frames whose colour histograms differ (cosine below 0.8).
 
 ## Numbers
 
@@ -94,7 +86,7 @@ Kernel check: with TF32 off in the PyTorch reference, the CUDA output matches it
 | `view.json` | `shape` (completion points file, fit, time) and `mesh` (surface file) per object |
 | `objects/O<id>_shape.ply` | the completion, 4,096 points, seen grey and filled-in sky blue |
 | `objects/O<id>_mesh.ply` | the closed surface built from completion + well-seen points |
-| merge rules | the shape volume (1 cm columns): `merge(shape)`, `merge(halo)`, apart |
+| merging | the shape volume: 1 cm cells, each column filled from its lowest to its highest point ([identity.md](identity.md#association-and-merge-mapsrs), completed volume) |
 | `pam-arm objects`, `plan pick` | object centre, axis, width and top from the mesh; arm path checked against those boxes |
 | point map (`scene_points`) | measured points only; the viewer hides map points inside an object's box (from 1.5 cm above its bottom) while its surface is drawn, so the desk under the object stays |
 
@@ -148,7 +140,6 @@ A detection's points are now split into parts linked through 1 cm cells. A part 
 
 - **Noise outside objects.** Model depth smears object edges into the space behind them. Points that another view saw through are left out of the completion input, and the empty-space check allows for 5 % depth error. On pick with model depth this takes the memory CD from 17.3 to 10.0 mm on the same stream; true-depth results stay within 0.2 mm.
 - **Extra objects.** A mug-sized patch of model-depth bleed behind the mug on pick was marked gone and then brought back by a one-frame piece found in the same place; gone objects now stay gone unless the new piece covers 30 % of their cells.
-- **Side by side.** In live desk scans the pencil case and the blue mug, which touch, were detected together in more than 50 frames, shared cells and were then joined by the two-masks rule. Their colours differ (histogram cosine 0.4–0.5), so that rule now leaves them apart.
 - **Shape above the object.** On mix1 the mouse was completed from points that included model-depth noise up to 6 cm above it. Cell clearing later removed the noise, but the shape was not redone because the object had not grown. A change of the point top by more than 2 cm now asks for a new completion: mix1 with model depth goes from 26.4 to 20.4 mm (measured only 23.3 mm).
 - **Triceratops.** On pick with model depth it was found and then marked gone. It sits at the picture's edge in the last frames, where model depth fills the cut-off object with the depth of the desk behind it, so the free-space beams counted it as empty. The gone test now counts only cells more than 12 % inside the picture edge.
 - **Mugs.** With model depth a mug's measured points reach all round it (the arm circles the desk and model depth smears the rim), and AdaPoinTr turned its handle into a wrong orientation that filled 30–55 % seen-empty space. The surface of revolution follows the measured rim instead; on pick it takes the blue mug from 10.2 mm (measured points only) to 8.6 mm, and on mix2 from 14.8 to 6.5 mm.
