@@ -46,7 +46,7 @@ For an agent that designs arm motions from report numbers alone, down to a small
 with `ok`, and the verdict names the first failure. Units: degrees, mm, s; frame: arm base, x forward, y left, z up, desk top z = -15.
   Safe by default: keys are slowed to the speed limits, a run that misses its last key or holds a joint at its torque limit fails,
   a failed live move (move, moveto, grip, wait, traj) stops at its first failure and leaves the session as it was,
-  grip close squeezes the object between the pads to its width minus 8 mm, export writes only OK runs within the limits.
+  grip close closes until the jaws stop on something and holds it, export writes only OK runs within the limits.
   Unknown fields and malformed joint lists are errors that list what is accepted.
 
 Core: {\"cmd\":\"run\", \"keys\":[{\"label\":\"approach\",\"t\":1.5,\"q\":[pan,lift,elbow,wflex,wroll,grip]},...],

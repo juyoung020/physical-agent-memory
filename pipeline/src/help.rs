@@ -27,7 +27,7 @@ INPUT
   --every N              map every N-th frame (default: every frame of an arm stream, 5 otherwise)
 
 OUTPUT
-  --out <dir>            memory folder (required): view.json, objects.json, point map chunks
+  --out <dir>            memory folder (required): view.json, objects/, point map chunks
   --serve \"<port> [viewer args]\"  viewer in the same process (e.g. --serve 8092); viewer args: --bind <addr>,
                          --search-model <dir>, --vocab <file>
   --serve-exit           end the viewer when the input ends
@@ -38,7 +38,7 @@ MAP
   --floor-z m            desk height in the world z of the stream (arm streams: -0.015); on an arm stream the desk
                          surface is then measured from depth and the measured height is used (docs/objects.md)
   --arm-z m              the arm base stands this much above its model place (calibration base_z_m; only the drawn arm)
-  --scene-vox m          point map cell (default 0.01; desk: 0.002)
+  --scene-vox m          point map cell (default 0.01; desk: 0.001 live, 0.002 sim)
   --min-depth m          nearest depth used (default 0.2; wrist camera: 0.1)
   --max-depth m          farthest depth used (default 4.0; desk: 1.2)
   --pts-depth m          farthest depth for the point map (default 4.0)
