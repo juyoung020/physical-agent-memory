@@ -57,6 +57,9 @@ pub const NO_MAP: u32 = 128;
 pub const SELF_MASK: u32 = 256;
 /// 깊이가 센서가 잰 값이 아니라 모델이 추정한 값: 받는 쪽은 센서 깊이에만 맞는 규칙(책상과 1 cm 안쪽으로 다른 낮은 물체 · 가는 빈 곳 지우기)을 끈다
 pub const MODEL_DEPTH: u32 = 512;
+/// 쥔 물체 번호(Grasp.id)가 기억 물체 id: 실물 팔이 옮기라고 받은 물체(pam-arm move 의 hold_id). 없으면 받는 쪽은 번호를 쓰지 않고
+/// 집게 끝에서 가장 가까운 물체를 쥔 것으로 본다(시뮬 번호는 장면 물체 차례라 기억 id 가 아님)
+pub const GRASP_MEM_ID: u32 = 1024;
 /// 자기 화소 비트 바이트 수(w × h 화소)
 pub fn self_mask_bytes(w: usize, h: usize) -> usize {
     (w * h).div_ceil(8)

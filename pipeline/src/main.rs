@@ -781,7 +781,7 @@ fn seg_stage_post(mut j: SegJob, conf: f32, s: &mut SegStages) -> (Frame, (seg::
     });
     let mut sf = j.sf;
     let f = Frame { t: sf.t, p: sf.p, r: sf.r, rgb: std::mem::take(&mut sf.rgb), w, h, depth: j.depth, dets, load: j.load, seg: j.t_front + j.t[1] + j.t[2], lost, held, held_live, gravity, no_map, anchor: sf.anchor, graph: j.graph,
-        t_in: Some(j.t_in), t_ready: Some(Instant::now()), grasp: sf.grasp, own: std::mem::take(&mut sf.self_mask), look: j.bufs.1.look.take().filter(|_| j.do_seg) };
+        t_in: Some(j.t_in), t_ready: Some(Instant::now()), grasp: sf.grasp.map(|g| mem_grasp(g, sf.flags)), own: std::mem::take(&mut sf.self_mask), look: j.bufs.1.look.take().filter(|_| j.do_seg) };
     (f, j.bufs)
 }
 
@@ -1672,7 +1672,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 install(a, seq.k, rb, &kfs, &stream_fix, z0.unwrap_or(0.0), &mut grid, pw.as_mut(), &mut mem, &mut traj, &mut map_traj);
                 // 다시 쌓은 기억에서는 쥔 물체가 쥐기 전 자리에 있다: 쥔 순간 자세로 다시 쥐고 지금 자세로 옮김
                 if let Some(c) = carry.as_mut() {
-                    match grab(&mut mem, &c.o0.1) {
+                    match grab_for(&mut mem, &c.o0.1, c.want) {
                         Some((id, parts)) => {
                             mem.hold(id, c.o0);
                             mem.carry_to(id, c.now);
@@ -2434,6 +2434,8 @@ static HELD_VIEW: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
 /// 집게가 쥔 물체: 기억 id, 쥔 순간과 지금의 물체 틀 자세(세계)
 struct Carry {
     id: u32,
+    /// 옮기라고 받은 물체(GRASP_ANY = 모름): 기억을 다시 쌓은 뒤 다시 쥘 때
+    want: u32,
     o0: (M3, V3),
     now: (M3, V3),
     /// 쥔 자리 GRAB_M 안에 있던 다른 물체: 쥔 뒤 그 자리가 빈 것으로 보이면(사라짐) 같은 물건의 나머지라 쥔 물체에 합친다
@@ -2443,12 +2445,38 @@ struct Carry {
 /// 쥐었지만 그 자리 물체가 아직 기억에 없음: 분할은 몇 초 늦게 들어오므로 쥔 첫 자리와 마지막 자리를 들고 기다렸다가,
 /// 물체가 들어오면(놓은 뒤 LATE_FRAMES 장면까지) 첫 자리에서 찾아 마지막 자리로 옮긴다
 struct Unmatched {
+    want: u32,
     o0: (M3, V3),
     now: (M3, V3),
     left: u32,
 }
 /// 놓은 뒤 늦게 들어오는 물체를 기다리는 장면 수(15 fps 에서 10 초: 분할 지연 2–5 초의 두 배)
 const LATE_FRAMES: u32 = 150;
+
+/// 스트림이 GRASP_MEM_ID 를 켰을 때만 쥔 물체 번호를 기억 id 로 씀: 아니면 GRASP_ANY(집게 끝에서 가장 가까운 물체)
+fn mem_grasp(g: slam::stream::Grasp, flags: u32) -> slam::stream::Grasp {
+    if flags & slam::stream::GRASP_MEM_ID != 0 { g } else { slam::stream::Grasp { id: slam::stream::GRASP_ANY, ..g } }
+}
+
+/// 옮기라고 받은 물체(기억 id)를 쥔 것으로 볼 집게 끝 → 그 물체 상자 거리 상한(m). 넘으면 집게 끝 둘레에서 고름(grab)
+const GRAB_WANT_M: f64 = 0.10;
+
+/// 쥔 물체 정하기: want(옮기라고 받은 기억 id, GRASP_ANY = 모름)가 책상 위에 있고 집게 끝 c 에서 GRAB_WANT_M 안이면 그 물체, 아니면 [`grab`]
+fn grab_for(mem: &mut Memory, c: &V3, want: u32) -> Option<(u32, Vec<u32>)> {
+    if want != slam::stream::GRASP_ANY {
+        match mem.objs.iter().find(|o| o.id == want) {
+            Some(o) if !o.off_desk() && o.carry.is_none() => {
+                let d: f64 = (0..3).map(|k| ((c[k] - o.pos[k]).abs() - o.extent[k] / 2.0).max(0.0).powi(2)).sum::<f64>().sqrt();
+                if d <= GRAB_WANT_M {
+                    return Some((want, vec![]));
+                }
+                common::info!("쥠: 옮기라고 받은 O{want} 가 집게 끝에서 {:.0} mm(한도 {:.0} mm): 집게 끝 둘레에서 고름", d * 1e3, GRAB_WANT_M * 1e3);
+            }
+            _ => common::info!("쥠: 옮기라고 받은 O{want} 가 책상 위 기억에 없음: 집게 끝 둘레에서 고름"),
+        }
+    }
+    grab(mem, c)
+}
 
 /// 쥔 자리에서 쥔 물체로 볼 기억 물체까지의 거리 상한(m, 물체 틀 원점 → 물체 상자)
 const GRAB_M: f64 = 0.05;
@@ -2538,7 +2566,7 @@ fn grab(mem: &mut Memory, c: &V3) -> Option<(u32, Vec<u32>)> {
 
 /// 쥔 첫 자리의 물체를 쥐어 지금 자리로 옮긴다: (쥔 물체 id, 나머지 후보). 그 자리에 물체가 없으면 None
 fn take_up(mem: &mut Memory, w: &Unmatched, pw: Option<&mut PtsWorker>, floor_z: f64) -> Option<(u32, Vec<u32>)> {
-    let (id, parts) = grab(mem, &w.o0.1)?;
+    let (id, parts) = grab_for(mem, &w.o0.1, w.want)?;
     mem.hold(id, w.o0);
     let i = mem.objs.iter().position(|o| o.id == id)?;
     // 집게가 문 것은 확실히 있는 물체: 몇 번 못 봤어도 바로 화면에 내어 손과 함께 그린다(안 그러면 놓고 나서야 새 물체처럼 뜸)
@@ -2602,15 +2630,15 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
             let now = grasp_pose(r, pwc, g);
             // 다시 쥠(놓고 기다리던 것이 있었음)이면 새 첫 자리부터
             let w = match grip.take() {
-                Some(w) if w.left == LATE_FRAMES => Unmatched { now, ..w },
-                _ => Unmatched { o0: now, now, left: LATE_FRAMES },
+                Some(w) if w.left == LATE_FRAMES => Unmatched { now, want: g.id, ..w },
+                _ => Unmatched { want: g.id, o0: now, now, left: LATE_FRAMES },
             };
             let Some((id, parts)) = take_up(mem, &w, pw.as_deref_mut(), floor_z) else {
                 *grip = Some(w);
                 return false;
             };
             common::info!("쥠: 물체 O{id} (장면 물체 {}) 를 집게와 함께 옮김", g.id as i64);
-            *carry = Some(Carry { id, o0: w.o0, now, parts });
+            *carry = Some(Carry { id, want: w.want, o0: w.o0, now, parts });
             *HELD_VIEW.lock().unwrap() = Some(id);
         }
         (Some(g), Some(c)) => {
@@ -4814,6 +4842,23 @@ mod grab_tests {
         let (id, _) = grab(&mut m, &GRIP).unwrap();
         assert_eq!(id, tape);
         assert!(m.objs.iter().any(|o| o.id == book));
+    }
+
+    #[test]
+    fn the_move_target_is_held_not_the_nearest() {
+        // 실물 wrong_held_1222: move 는 치약 O6 (319, 68) 을 옮겼는데 쥔 자리 둘레에서 테이프 O8 (335, 185) 을 쥔 것으로 봄.
+        // 옮기라고 받은 id 가 오면(GRASP_MEM_ID) 그 물체(집게 끝 10 cm 안)를 쥐고, 너무 멀면 가장 가까운 것으로
+        let mut m = Memory::new(0.006, 0.04);
+        let tube = seen(&mut m, [0.319, 0.068, 0.009], [0.075, 0.030, 0.018], 14);
+        let tape = seen(&mut m, [0.335, 0.185, 0.033], [0.080, 0.080, 0.049], 14);
+        let tip = [0.300, 0.120, 0.030];
+        assert_eq!(grab_for(&mut m, &tip, tube).unwrap().0, tube);
+        assert_eq!(grab_for(&mut m, &tip, slam::stream::GRASP_ANY).unwrap().0, tape);
+        assert_eq!(grab_for(&mut m, &[0.33, 0.24, 0.03], tube).unwrap().0, tape, "10 cm 넘게 먼 지정 물체는 쓰지 않음");
+        // 표시 없는 스트림의 번호(시뮬 장면 차례)는 기억 id 로 쓰지 않음
+        let g = slam::stream::Grasp { id: 3, t: [0.0; 12] };
+        assert_eq!(mem_grasp(g, 0).id, slam::stream::GRASP_ANY);
+        assert_eq!(mem_grasp(g, slam::stream::GRASP_MEM_ID).id, 3);
     }
 
     #[test]

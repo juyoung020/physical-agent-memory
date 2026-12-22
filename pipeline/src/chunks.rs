@@ -652,7 +652,11 @@ impl ChunkMap {
     /// 세계 축 상자(lo–hi) 안의 점을 지도에서 뺀다(집게가 쥔 물체를 떼어 감: 그 물체는 물체 기억이 집게와 함께 옮긴다).
     /// 닫은 청크는 점을, 쌓는 청크는 TSDF 칸을 안 본 칸으로 되돌린다. 뺀 점 · 칸 수
     pub fn cut(&mut self, lo: &V3, hi: &V3) -> usize {
-        let inside = |p: &V3| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]);
+        self.cut_where(|p| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]))
+    }
+
+    /// 세계 자리가 inside 인 점 · TSDF 칸을 지운다: 지운 수
+    pub fn cut_where(&mut self, inside: impl Fn(&V3) -> bool) -> usize {
         let vox = self.vox;
         let mut n = 0;
         for c in &mut self.chunks {
@@ -695,7 +699,8 @@ impl ChunkMap {
         n
     }
 
-    /// 상자 안 점을 떼며, 그중 물체의 점(near)만 세계 좌표로 돌려준다: 놓을 때 [`ChunkMap::put`] 으로 새 자리에 그대로 돌려놓게
+    /// 상자 안 물체의 점(near)만 떼어 세계 좌표로 돌려준다: 놓을 때 [`ChunkMap::put`] 으로 새 자리에 그대로 돌려놓게.
+    /// 상자 안 다른 점(곁의 물체 · 책상)은 남긴다(쥔 물체가 잘못 짝지어졌을 때 그 둘레 지도가 통째로 비던 것)
     pub fn lift(&mut self, lo: &V3, hi: &V3, near: impl Fn(&V3) -> bool) -> Vec<(V3, [u8; 3])> {
         // 쌓던 청크도 표면 점으로(TSDF 칸만으로는 점을 못 꺼냄)
         self.close_last();
@@ -708,7 +713,7 @@ impl ChunkMap {
                 }
             }
         }
-        self.cut(lo, hi);
+        self.cut_where(|w| (0..3).all(|k| w[k] >= lo[k] && w[k] <= hi[k]) && near(w));
         out
     }
 
@@ -943,7 +948,8 @@ mod tests {
 
     #[test]
     fn lifted_points_come_back_where_they_are_put() {
-        // 쌓는 중인 평면에서 물체 점(y < 0)만 들어 옮겨 놓음: 상자는 비고, 든 점은 새 자리에 그대로, 그 뒤 장면도 계속 들어감
+        // 쌓는 중인 평면에서 물체 점(y < 0)만 들어 옮겨 놓음: 상자 안 물체 점은 비고 상자 안 다른 점(y ≥ 0)은 남음, 든 점은 새 자리에 그대로,
+        // 그 뒤 장면도 계속 들어감(실물 wrong_held_1222: 잘못 쥔 테이프 둘레 상자가 통째로 비어 지도 가운데 구멍)
         let mut m = ChunkMap::new(0.02, 2);
         let g = grid(|_, _| 1.503);
         for s in 0..3 {
@@ -953,7 +959,8 @@ mod tests {
         let up = m.lift(&lo, &hi, |p| p[1] < 0.0);
         assert!(up.len() > 50 && up.iter().all(|(p, _)| p[1] < 0.0 && p[0] <= 0.0), "{}", up.len());
         let inn = |p: &V3| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]);
-        assert!(!world(&m, 0).iter().any(inn));
+        assert!(!world(&m, 0).iter().any(|p| inn(p) && p[1] < 0.0));
+        assert!(world(&m, 0).iter().any(|p| inn(p) && p[1] > 0.01), "상자 안 물체 아닌 점이 남음");
         m.put(&up.iter().map(|(p, c)| ([p[0] + 2.0, p[1], p[2]], *c)).collect::<Vec<_>>());
         let w = world(&m, 1);
         assert_eq!(w.len(), up.len());
