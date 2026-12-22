@@ -206,11 +206,13 @@ impl Events {
                         now.push(o.id);
                     }
                     if p.0 != o.state {
-                        lines.push(json!({"t": t, "id": o.id, "ev": o.state, "pos": r3(&o.pos)}));
+                        // 쥠의 자리는 쥔 순간 놓여 있던 자리(carry0): 쥔 것을 처음 처리한 장면에선 이미 들려 있다(실물 튜브: 놓인 높이 10 mm, 그 장면 56 mm)
+                        let at = o.carry0.as_ref().filter(|_| o.state == "held").map_or(o.pos, |g| g.pos);
+                        lines.push(json!({"t": t, "id": o.id, "ev": o.state, "pos": r3(&at)}));
                         now.push(o.id);
                         // 쥐기 시작한 자리(공중에서 놓쳤다 다시 쥐면 처음 쥔 자리 그대로)
                         if o.state == "held" {
-                            self.held_at.entry(o.id).or_insert(o.pos);
+                            self.held_at.entry(o.id).or_insert(at);
                         }
                     }
                     // 놓음: 책상까지 내려놓았으면(밑이 SET_DZ 안) 쥐기 시작한 자리와 견줌. 공중에서 놓친 것은 다시 쥘 때까지 쥔 자리를 둠

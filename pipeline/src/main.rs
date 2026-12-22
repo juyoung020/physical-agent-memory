@@ -4943,6 +4943,31 @@ mod grab_tests {
     }
 
     #[test]
+    fn held_event_names_the_place_it_was_grasped_at() {
+        // 실물 desk_tube_smear: 튜브가 놓인 높이는 10 mm 인데 held 와 moved 의 from 이 처리한 첫 장면의 들린 자리(56 mm)였다
+        let mut m = Memory::new(0.006, 0.04);
+        let id = seen(&mut m, [0.223, 0.063, 0.011], [0.075, 0.030, 0.018], 14);
+        let i3: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let at = |m: &Memory| m.objs.iter().find(|o| o.id == id).unwrap().pos;
+        let p0 = at(&m);
+        let dir = std::env::temp_dir().join(format!("pam_held_event_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ev = Events::new("desk");
+        ev.step(&m, 1.0, &dir);
+        m.hold(id, (i3, p0));
+        m.carry_to(id, (i3, [p0[0] - 0.018, p0[1], p0[2] + 0.046]));
+        ev.step(&m, 3.0, &dir);
+        m.carry_to(id, (i3, [p0[0] + 0.058, p0[1], p0[2]]));
+        m.release(id);
+        ev.step(&m, 5.0, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let evs = ev.extra().1;
+        let find = |k: &str| evs.as_array().unwrap().iter().find(|e| e["ev"] == k).unwrap_or_else(|| panic!("{k} 없음: {evs}")).clone();
+        let near = |v: &serde_json::Value, p: &V3| (0..3).all(|k| (v[k].as_f64().unwrap() - p[k]).abs() < 0.002);
+        assert!(near(&find("held")["pos"], &p0) && near(&find("moved")["from"], &p0), "{evs}");
+    }
+
+    #[test]
     fn paper_under_the_jaws_is_never_grabbed() {
         let mut m = Memory::new(0.006, 0.04);
         seen(&mut m, [0.300, 0.193, 0.008], [0.085, 0.080, 0.010], 6);
