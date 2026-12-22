@@ -11,7 +11,7 @@ Everything can run against a simulated desk first; the same stream format comes 
 
 ## Demo
 
-![Viewer at 3x speed, as the page shows it with the wrist camera: one command makes the real SO-101 arm do three moves without resting in between (a white tape roll across the desk and back, then a white tube), 74 s in all, each planned in 0.07 to 0.16 s; each object rides in the jaws on the desk map from the moment they close, is fitted to where the camera sees it once set down, and keeps its id](docs/results/real_arm_chain.gif)
+![Viewer at 3x speed, as the page shows it with the wrist camera: one command makes the real SO-101 arm do four moves without resting in between (a toothpaste sachet and a flat white tube, twice each), 75 s in all, each planned in 0.10 to 0.23 s; each object is one body on the desk map that rides in the jaws from the moment they close, leaves the desk under it behind, and keeps its id](docs/results/real_arm_bodies.gif)
 
 The real arm moves a tape roll, seen in the viewer (3× speed, a recorded run fed to the map at its real rate): the wrist camera sweeps the desk and builds the map, the arm grips the roll by its rim, and the map carries that same object with the gripper to its new place, where it stays when the jaws open. The gripper's load tells the map that something is held. `pam-arm move <object> --to <x> <y> --go` does the whole move, from planning to the check on the map ([docs/real-arm.md](docs/real-arm.md#move-an-object)). The wrist camera is in the lower right.
 
