@@ -118,13 +118,13 @@ impl Tum {
         Some((mv(&self.level, &p), mm(&self.level, &r)))
     }
 
-    /// 시각 t 에 가장 가까운 Kinect 깊이(미터, 0 = 없음)
-    pub fn kinect_depth(&self, t: f64) -> Option<(u32, u32, Vec<f32>)> {
+    /// 시각 t 에 가장 가까운 센서 깊이: 파일 값 그대로(0 = 없음)와 미터당 값. 센서로 잰 깊이라 센서 깊이 규칙이 켜진다(Depth::sensor)
+    pub fn sensor_depth(&self, t: f64) -> Option<(u32, u32, crate::depth::Depth)> {
         let i = self.depth.partition_point(|d| d.0 < t);
         let j = if i == 0 { 0 } else if i >= self.depth.len() { self.depth.len() - 1 } else if (self.depth[i].0 - t).abs() < (t - self.depth[i - 1].0).abs() { i } else { i - 1 };
         let img = image::open(self.dir.join(&self.depth[j].1)).ok()?.into_luma16();
         let (w, h) = img.dimensions();
-        Some((w, h, img.into_raw().into_iter().map(|v| v as f32 / self.depth_div).collect()))
+        Some((w, h, crate::depth::Depth::Raw { d: img.into_raw().into(), per_m: self.depth_div, model: false }))
     }
 }
 
@@ -148,6 +148,11 @@ mod tests {
         let (p, r) = s.pose(0.05).unwrap();
         assert!((p[0] - 1.05).abs() < 1e-9 && (p[2] - 1.4).abs() < 1e-9);
         assert!((r[0][0] - 1.0).abs() < 1e-9 && (r[2][2] - 1.0).abs() < 1e-9);
+        // 깊이: 센서 깊이로, 파일 값 ÷ 1000 미터
+        std::fs::create_dir_all(d.join("depth")).unwrap();
+        image::ImageBuffer::<image::Luma<u16>, _>::from_raw(2, 1, vec![0u16, 2500]).unwrap().save(d.join("depth/000001.png")).unwrap();
+        let (w, h, z) = s.sensor_depth(0.1).unwrap();
+        assert!((w, h) == (2, 1) && z.sensor() && z.at(0) == 0.0 && (z.at(1) - 2.5).abs() < 1e-6);
         std::fs::remove_dir_all(&d).ok();
     }
 }

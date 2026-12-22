@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- The scene graph says which object a person is carrying: `events.jsonl` gets `moving` and `still`, and `view.json` its present place while it moves.
+- `ondevice` writes `map_points.npz` beside `map_timeline.csv`: the points of the listed objects, in the Dynamic Object Mapping Benchmark's format.
 - `docs/dynamic_objects.md`: the problem of moved objects and how it is solved, with the state of each part.
 - `docs/experiments.md`: what has been measured on dynamic objects (benchmark metrics, identity, empty places, real arm), with its conditions and open points.
 - `ondevice --score` replays a benchmark sequence without viewer files and point map, more than three times as fast with the same timeline ([docs/dynamic_bench.md](docs/dynamic_bench.md#repeat-runs-without-a-gpu)).
@@ -391,6 +393,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Fixed
 - `--tum` runs keep the objects of the first seconds: about 10 s after the start the whole map was replaced by an empty one.
 - The viewer hides the Level button for an arm run: pressing it rebuilt the map from frames an arm run does not keep and so emptied it, and a fixed base is level anyway.
+- Depth of `--tum` sequences counts as measured by a sensor, as in arm streams: a removed object's empty place is judged from 3 views (was 6), and the rules for low objects apply.
+- `map_timeline.csv` lists an object from its 3rd observation on (was the 5th), so an object glimpsed on the first lap is no longer reported as added on the second.
+- `map_timeline.csv` marks an object carried by a person as moving while it is carried in view: its surface is where the depth camera saw empty space a moment ago. Still objects the camera passes stay still.
+- `--tum` runs keep the objects of the first seconds: about 10 s after the start the whole map was replaced by an empty one.
 - The viewer moves a gripped object with the gripper from the moment the jaws close: it waited for the map to process a frame (about 2 s), and a quick carry was over by then, so the object jumped after it had been set down. The object the arm names (`GRASP_MEM_ID`) is now drawn in the jaws at once, its points at the old place are hidden, and after the release it stays where it was let go until the map has it there.
 - A set-down object is still fitted to what the camera sees when a small leftover piece of it merges into it first.
 - Frames taken while the arm moves are placed where they were taken: the camera server uses the driver's capture time instead of a constant delay measured on another PC, which was 50 ms off on Linux (a still object seen from the moving arm spread 5.8 mm, now 1.3 mm).
