@@ -1883,6 +1883,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             };
             // 막 놓았으면 이 장면의 판에 놓은 자리 점까지 담아 바로 낸다(뷰어는 이 판부터 쥔 물체를 따로 그리지 않음)
             let seen = *HOLD_SEEN.lock().unwrap();
+            mem.at = t;
             let put = hold_frame(&mut carry, &mut grip, grasp.as_ref(), seen, &r, &pwc, &mut mem, &mut *depth, seq.k, w);
             (write_late, scene_late) = (write_late || put, scene_late || put);
             let had_dets = dets.is_some();
@@ -2535,7 +2536,6 @@ fn body_parts(a: &Args, mem: &Memory) -> Vec<owned::Part> {
     }
     mem.objs.iter().filter(|o| !o.off_desk() && o.n_obs >= SHOW_OBS).map(|o| owned::Part {
         id: o.id,
-        mesh: o.mesh_hist.clone(),
         shape: o.body.as_ref().map_or(o.shape.as_ref(), |b| b.shape.as_ref()).filter(|s| s.filled).map(|s| s.pts.clone()),
         shape_ver: o.shape_stamp,
         cells: o.body.as_ref().map_or(&o.cells, |b| &b.cells).clone(),

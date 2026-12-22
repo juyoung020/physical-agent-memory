@@ -86,10 +86,10 @@ struct Body {
     claimed: usize,
     /// 물체 틀 번호(처음 난 때의 물체 번호): 번호를 이어받아도 몸을 따라간다
     frame: u32,
-    /// 마지막 기록 뒤 점이 더해졌나 · 쓴 판과 그때의 점 수 · 메시 판 · 모양 판
+    /// 마지막 기록 뒤 점이 더해졌나 · 쓴 판과 그때의 점 수 · 모양 판
     touched: bool,
     ver: u32,
-    wrote: (usize, u32, u32),
+    wrote: (usize, u32),
     /// 마지막으로 쓴 파일의 물체 번호(번호가 바뀌면 다시 씀)
     at: Option<u32>,
 }
@@ -97,7 +97,6 @@ struct Body {
 /// 몸 기록에 넣는 물체의 나머지(물체 틀)
 pub struct Part {
     pub id: u32,
-    pub mesh: std::sync::Arc<std::sync::Mutex<infer::mesh::Hist>>,
     pub shape: Option<std::sync::Arc<Vec<[f32; 3]>>>,
     pub shape_ver: u32,
     /// 물체 칸(완성 모양의 어느 점이 본 겉면인가)
@@ -110,23 +109,18 @@ pub struct Part {
 const REWRITE: f64 = 0.05;
 
 /// 몸 하나 → 바이트(/bstream 칸 10 의 물체 몫, viewer/sgview/src/delta.rs)
-pub fn encode(ctr: &V3, size: &V3, pts: &[(V3, [u8; 3])], mesh: Option<&infer::mesh::Mesh>, shape: &[([f32; 3], bool)]) -> Vec<u8> {
-    let far = pts.iter().flat_map(|p| p.0).map(f64::abs).chain(mesh.iter().flat_map(|m| m.v.iter().flatten().map(|x| x.abs() as f64))).chain(shape.iter().flat_map(|p| p.0).map(|x| x.abs() as f64)).fold(0.0, f64::max);
+pub fn encode(ctr: &V3, size: &V3, pts: &[(V3, [u8; 3])], shape: &[([f32; 3], bool)]) -> Vec<u8> {
+    let far = pts.iter().flat_map(|p| p.0).map(f64::abs).chain(shape.iter().flat_map(|p| p.0).map(|x| x.abs() as f64)).fold(0.0, f64::max);
     // 0.1 mm, 물체 틀에서 3.2 m 넘게 먼 점이 있으면 그만큼 성기게
     let unit = (far / 32000.0).max(1e-4);
-    let mut b = Vec::with_capacity(48 + pts.len() * 9 + mesh.map_or(0, |m| m.v.len() * 9 + m.t.len() * 12) + shape.len() * 7);
+    let mut b = Vec::with_capacity(48 + pts.len() * 9 + shape.len() * 7);
     let q = |b: &mut Vec<u8>, p: [f64; 3]| p.iter().for_each(|x| b.extend(((x / unit).round() as i16).to_le_bytes()));
     b.extend((unit as f32).to_le_bytes());
     ctr.iter().chain(size).for_each(|x| b.extend((*x as f32).to_le_bytes()));
     b.extend((pts.len() as u32).to_le_bytes());
     pts.iter().for_each(|p| q(&mut b, p.0));
     pts.iter().for_each(|p| b.extend(p.1));
-    let (v, c, t) = mesh.map_or((&[][..], &[][..], &[][..]), |m| (&m.v[..], &m.c[..], &m.t[..]));
-    b.extend((v.len() as u32).to_le_bytes());
-    v.iter().for_each(|p| q(&mut b, p.map(|x| x as f64)));
-    (0..v.len()).for_each(|i| b.extend(c.get(i).copied().unwrap_or([160; 3])));
-    b.extend((t.len() as u32).to_le_bytes());
-    t.iter().for_each(|f| f.iter().for_each(|i| b.extend(i.to_le_bytes())));
+    b.extend([0u8; 8]); // 꼭짓점 · 삼각형 0 개: 페이지는 점과 완성 모양만 그림
     b.extend((shape.len() as u32).to_le_bytes());
     shape.iter().for_each(|p| q(&mut b, p.0.map(|x| x as f64)));
     shape.iter().for_each(|p| b.push(p.1 as u8));
@@ -148,7 +142,7 @@ impl Bodies {
     }
     fn body(&mut self, id: u32) -> &mut Body {
         let (vox, min_obs) = (self.vox, self.min_obs);
-        self.objs.entry(id).or_insert_with(|| Body { map: ChunkMap::new(vox, min_obs), claimed: 0, frame: id, touched: true, ver: 0, wrote: (0, 0, 0), at: None })
+        self.objs.entry(id).or_insert_with(|| Body { map: ChunkMap::new(vox, min_obs), claimed: 0, frame: id, touched: true, ver: 0, wrote: (0, 0), at: None })
     }
 
     /// 물체 기억에서 일어난 일을 따름. 점 지도로 돌려줄 점은 world 에 넣는다
@@ -262,8 +256,6 @@ impl Bodies {
         let mut list = vec![];
         for p in parts {
             let Some(b) = self.objs.get_mut(&p.id) else { continue };
-            let h = p.mesh.lock().unwrap();
-            let looks = (h.n, p.shape_ver);
             let mut pts = None;
             if b.touched {
                 let v = b.map.points();
@@ -274,12 +266,12 @@ impl Bodies {
                     b.touched = false;
                 }
             }
-            if pts.is_some() || (b.wrote.1, b.wrote.2) != looks || b.at != Some(p.id) {
+            if pts.is_some() || b.wrote.1 != p.shape_ver || b.at != Some(p.id) {
                 let v = pts.unwrap_or_else(|| b.map.points());
                 let near = |q: &[f32; 3]| (0..27).any(|i| p.cells.contains_key(&crate::maps::cell_key(&std::array::from_fn(|k| q[k] as f64 + 0.006 * ((i / 3i32.pow(k as u32)) % 3 - 1) as f64))));
                 let shape: Vec<_> = p.shape.iter().flat_map(|s| s.iter()).map(|q| (*q, near(q))).collect();
-                let bytes = encode(&p.ctr, &p.size, &v, h.last.as_ref(), &shape);
-                (b.ver, b.wrote, b.at, b.touched) = (b.ver + 1, (v.len(), looks.0, looks.1), Some(p.id), false);
+                let bytes = encode(&p.ctr, &p.size, &v, &shape);
+                (b.ver, b.wrote, b.at, b.touched) = (b.ver + 1, (v.len(), p.shape_ver), Some(p.id), false);
                 let dst = dir.join(format!("{sub}/b{}.bin", p.id));
                 // 청크 조각과 같은 길로(목록이 먼저 나가고 몸이 늦지 않게)
                 if crate::out::memory_only() {
