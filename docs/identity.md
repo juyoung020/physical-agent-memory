@@ -107,7 +107,7 @@ Every frame goes through the backbone once.
 
 - **Keyframe** (a frame the segmenter ran on): each mask's prototype is the coverage-weighted mean of the patch features under it (jaw pixels from the self mask left out), unit length. Masks are matched to live tracks by `0.5 · IoU + 0.5 · cosine` (IoU against the track's propagated patches ≥ 0.15, score ≥ 0.35), best pairs first; an unmatched mask starts a new track. A matched track's prototype follows the mask by EMA (α 0.2), not from masks the jaws cover by 30 % or more. A track that finds no mask stays for 4 keyframes (an object behind the jaws keeps its track and its colour when it comes back).
 - **Other frames**: track labels are carried over from the last keyframe and the previous frame: for every patch the 5 most similar patches within 12 patches in those two frames vote (softmax, temperature 0.2), on the GPU (`k_prop`).
-- A track is bound to the memory object its mask went into; on the next keyframe the same track goes straight to that object (`Look::hint`) unless the object left the desk, is held, or its gallery disagrees (best cosine below `HINT_COS` 0.4).
+- With `PAM_OVERLAY_DIR` the overlay writes each mask's track beside the memory object it went into.
 
 Masks come from the segmenter interface (`seg::Segmenter`, after `seg::drop_self`), so any segmenter's keyframe masks work.
 
@@ -117,15 +117,30 @@ Each object keeps up to 6 appearance records (`Rec`): the backbone prototype, th
 
 ## Association and merge (`maps.rs`)
 
-An observation (a keyframe mask lifted to 3D) goes to:
+### Which record a detection belongs to
 
-1. the track's object (above), when it also fits in 3D: their coarse cells overlap or their centres are within half the two box diagonals + 8 cm (`HINT_REACH`), and together they fit one desk object (`PIECE_MAX`), else
-2. the best object found by shared coarse cells (2 cm) or a close centre (`find`), skipping candidates whose gallery cosine is below `FIND_COS` 0.45 unless 60 % of the cells overlap. When the candidate's centre is outside the centre gate, the shared cells count only if at least half of the observation's cells are solid cells of the candidate (`FIND_SOLID`): a mask that once covered two objects leaves faint cells (support 1–2) on the second, and a small object standing there is its own object, else
-3. a new object.
+For a keyframe mask lifted to 3D, every record whose surface it touches is weighed: the log of how much more likely the detection is if it
+shows that object than if it shows another one (`same::attach`). Touching means within the depth error, 4 mm + 1 % of the camera distance.
 
-Steps 1 and 2 attach the observation only when one of its raw points lies within 3 cm of the object's raw point cells (`ATTACH_GAP`, `attach_ok`): a 2D track can jump to a neighbouring mask, and coarse cells and centre gates reach across small gaps, so on the twin a blue box 45 mm from a blue bottle cap was added to the cap frame by frame until the cap's object was 142 mm long and covered the place the arm had to grasp.
+| evidence | distribution |
+|---|---|
+| share of the detection's points that lie on the record's surface | beta-binomial, one for the same object, one for another |
+| share of the record's surface the detection covers | beta-binomial |
+| appearance: DINOv3 and SigLIP2, best stored view | two-covariance model per sensor (`same::log_odds`, `vocab/identity/same.bin`); no vector, no evidence |
+| the record already took another detection of this frame, and the share of the smaller mask inside the other | log ratio, beta-binomial |
 
-They also attach it only when it would move the object's centre (the middle of its cells' 5–95 % box, as `refresh` computes it) by at most 2 cm (`JUMP_MIN`) or half the object's size along that direction, whichever is larger; held objects are exempt. On the real desk one observation that covered the end of a toothpaste tube and the gap beside it moved the tube's object 59 mm sideways into the empty gap, the tube was found again as a second object, and the gripper closed on nothing. A long object seen further along its length still grows. An object moved by hand in view of the camera therefore does not follow by attachment: it is found at its new place as a new object and joined by the moved-object relink below.
+**One detection per record.** All detections of a frame are assigned together: the set of pairs with the largest sum, one detection per record
+and one record per detection (`Memory::assign`). A detection left over joins a record only when the evidence, now with its mask's overlap with
+the detection that took the record, is above zero (`Memory::place`): a handle inside the whole cup's mask joins the cup, a neighbour with a
+separate mask becomes a new object.
+
+**Where the values come from.** The distributions and the weight of each evidence are in `vocab/identity/attach.json`, fitted on the live records
+of the Meridian static sequence, lap 1 (nothing moves there): 3229 detection-record pairs, each pair of objects counted once however often it
+was seen. Pairs count as "same" when the record is mostly that object and as "other" when it never held it. Held out by object: a known object
+goes to its record in 96.8 % of the detections, to another in 0.3 %, and starts a new record in 2.9 %; an object seen for the first time
+beside a record joins it in 9 of 28 cases. Counting every repeated view instead gave 19 of 28. All of this is one office.
+
+An object moved by hand in view of the camera is found at its new place as a new object and joined by the moved-object relink below.
 
 Two objects are merged on shared 3D surface and volume plus appearance. Appearance for merging is the cosine between the two galleries' mean prototypes (the best pair over two galleries is high for different objects too: 0.7–0.9 in the DINOv3-7B space); appearance merges wait until both objects were seen `MERGE_OBS` (3) times, so a one-frame mask does not snap onto its neighbour and grow an object chain.
 
@@ -136,7 +151,7 @@ Two objects are merged on shared 3D surface and volume plus appearance. Appearan
 
 Two objects where one starts at or above the other's top (its bottom at most 20 mm below that top, `RIM_LOW`) and rises more than 15 mm above it (`RIM_OUT`) stay apart unless they look nearly identical (cosine ≥ 0.9, `RIM_COS`): the part of a crayon box that sticks out of a mug stays out of the mug, and an object stacked on another stays separate. A handle or a wheel does not rise above its object's top.
 
-A flat larger object (height under a quarter of its shorter side: a sheet of paper, a notebook, a flat bag, a bolt lying down) takes a merge under any rule only at cosine ≥ 0.95 (`SHEET_COS`), and a detection joins it through `find` or a track hint only when the detection's centre lies within its horizontal box plus 2 cm (`FLAT_REACH`). On the real white desk a notebook took a white tape roll 20 cm away and the gripper then carried the whole notebook; a paper sheet took the yellow tape roll beside it.
+A flat larger object (height under a quarter of its shorter side: a sheet of paper, a notebook, a flat bag, a bolt lying down) takes a merge under any rule only at cosine ≥ 0.95 (`SHEET_COS`). On the real white desk a paper sheet took the yellow tape roll beside it.
 
 When two objects merge, the id that stays is the one of the object the gripper held most recently (`held_seq`), else the older one (`first_t`), else the one seen more often: an object carried by the arm keeps its id when it merges with a piece found at its new place.
 
