@@ -844,12 +844,13 @@ mod tests {
     #[test]
     fn carry_rises_over_an_obstacle() {
         // 병뚜껑을 258 에서 180 mm 로: 그 사이(218, −10)에 두께 1 cm · 키 6 cm 판이 있으면 곧은 옮기기는(든 병뚜껑이) 닿고, 올려 지나는 길은 안 닿는다. 키 25 cm 면 길 없음
+        // 길 찾기 규칙만 본다: 관절 영점을 이 장면을 만들 때 값(2026-12-20)으로 고정(바뀌면 곧은 옮기기의 높이도 바뀜)
         let xml = kin::robot_xml();
         if kin::load(&xml).is_err() {
             return;
         }
         let mut robot = kin::load(&xml).unwrap();
-        robot.apply_calib(&crate::calib::default_path()).unwrap();
+        robot.joint_offset = [0.0, 0.04243, -0.01287, -0.08814, 0.05018, 0.0];
         let dir = std::env::temp_dir().join("pam_carry");
         std::fs::create_dir_all(&dir).unwrap();
         let cap = |x: f64| Target { shape: Shape::Cup { d: 0.034, h: 0.013 }, c: [x, -0.01], yaw: 0.0, name: "cap".into(), others: vec![] };
@@ -877,7 +878,7 @@ mod tests {
     #[test]
     fn blocked_carry_refuses_before_moving() {
         // 집을 자리와 놓을 자리 사이에 넘을 수 없는 판(키 25 cm, 기억의 다른 물체): 팔은 한 번도 움직이지 않고 그만둔다
-        let xml = kin::robot_xml();
+        let xml = crate::calib::real_xml();
         if kin::load(&xml).is_err() {
             return;
         }
@@ -916,7 +917,7 @@ mod tests {
     fn look_at_spot_sees_the_spot() {
         // 쉬는 자세에서 놓을 자리(200, −10)를 내려다보는 자세로: 마지막 자세 사진 가장자리 10 % 안쪽에 그 점, 카메라에서 17 cm 넘게(D435 깊이).
         // 받침에 더 가까운 180 mm 는 손목 카메라가 볼 자세가 없다(그 점을 가운데로 보는 자세가 안 풀리고, 바깥 점을 보면 사진 아래 밖)
-        let xml = kin::robot_xml();
+        let xml = crate::calib::real_xml();
         if kin::load(&xml).is_err() {
             return;
         }
@@ -947,7 +948,7 @@ mod tests {
     #[test]
     fn place_is_planned_before_the_pick() {
         // 팔이 못 닿는 놓을 자리: 집으러 가기 전에 그만두고 팔은 한 번도 움직이지 않는다
-        let xml = kin::robot_xml();
+        let xml = crate::calib::real_xml();
         if kin::load(&xml).is_err() {
             return;
         }
@@ -965,7 +966,7 @@ mod tests {
     #[test]
     fn cap_at_258_is_reachable_straight_down() {
         // 실물 병뚜껑 자리(258, −10): 곧게 내려 집는 후보의 들기 선이 끝 높이(9 cm)에서 IK 오차 3.2 mm 로 안 풀려 후보가 모두 빠졌다
-        let xml = kin::robot_xml();
+        let xml = crate::calib::real_xml();
         if kin::load(&xml).is_err() {
             return;
         }
@@ -985,7 +986,7 @@ mod tests {
     #[ignore]
     fn robust_grid() {
         // 놓인 병뚜껑 자리 × 시작 자세(쉬는 자세 집게 1477 · 실물에서 읽힌 1766)로 계획: 통과 여부와 까닭
-        let xml = kin::robot_xml();
+        let xml = crate::calib::real_xml();
         let mut robot = kin::load(&xml).unwrap();
         robot.apply_calib(&crate::calib::default_path()).unwrap();
         let dir = std::env::temp_dir().join("pam_grid");

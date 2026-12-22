@@ -23,12 +23,14 @@ Model depth is fitted to the desk plane of the believed pose in every frame, so 
   "joint_offset_rad": [0, lift, elbow, wrist_flex, wrist_roll, 0],
   "cam_pos": [x, y, z], "cam_xyaxes": [6 values],
   "K": [[fx, 0, cx], [0, fy, cy], [0, 0, 1]], "size": [640, 480],
-  "cam_lag_s": 0.23
+  "cam_lag_s": 0.23,
+  "base_z_m": -0.0115
 }
 ```
 
 - `joint_offset_rad` is added to the joint values before FK.
 - `cam_pos` / `cam_xyaxes` replace the MJCF wrist camera (gripper body frame); left out, the MJCF camera is used.
+- `base_z_m`: how far the arm base stands above its place in the MJCF, in the world whose desk top is z = −0.015 m. Negative: the real desk is that much higher against the base than the model has it. The camera poses, the collision checks (a copy of the MJCF with the base moved, `kin/so101/*.base*mm.xml`, made when needed) and the drawn arm (`ondevice --arm-z`) all use it.
 - `K` is in OpenCV pixels for `size`. A photo whose aspect ratio differs from `size` is refused (a 16:9 mode crops the sensor, so the principal point and field of view differ); the camera server's default is 640 × 480 MJPEG (skillarm `servo/camera.cpp`).
 - `cam_lag_s`: the joint values of a photo are taken from the camera server's `pos_at_frame` (the servo state interpolated at the frame's capture time, [real-arm.md](real-arm.md#camera-server)). Only when a server does not send it, the state at receive time − `cam_lag_s` is used; recordings use it too.
 
@@ -60,7 +62,26 @@ With a depth camera server (`depth_bytes` in the frame header) the recording als
 3. The score is the mean distance from each point to the nearest point of another pose (cut at 20 mm) plus the mean distance of the points near the desk to the desk plane z = −0.015 m (the height where the resting gripper touches the desk). The desk stays fixed: solving its height too moves the desk instead of the joint zeros. A first pass cuts the plane distance at 50 mm, so a start several centimetres off still has a slope to follow; a second pass cuts it at 10 mm.
 4. It prints the height where most points lie (the desk as the start pose sees it) before and after.
 
-`arm/calib/so101.json` holds the D435 calibration solved on 2026-12-19 from 84 still poses over the desk (30° left to 60° right, camera 13–24 cm above the desk, 30 of them with the shoulder reaching forward, lift 0 to +45°; three recordings): desk points 9.9 → 3.2 mm from the plane, points 1.73 → 1.60 mm from another pose's points (2.63 mm on the low poses with the lens placed at the body centre). Joint zeros moved by lift +4.5°, elbow −0.4°, wrist flex −0.3°, wrist roll −4.6°; the low poses alone give nearly the same (+4.9°, −0.1°, −1.7°, −4.4°), and the forward poses alone move them by under 1.4°. The gripper mask drawn with this file covers the jaws in the photos; with the lens at the body centre it misses them and covers desk where no gripper is.
+The calibration solved this way on 2026-12-19 (replaced on 2026-12-22, next section) came from 84 still poses over the desk (30° left to 60° right, camera 13–24 cm above the desk, 30 of them with the shoulder reaching forward, lift 0 to +45°; three recordings): desk points 9.9 → 3.2 mm from the plane, points 1.73 → 1.60 mm from another pose's points (2.63 mm on the low poses with the lens placed at the body centre). Joint zeros moved by lift +4.5°, elbow −0.4°, wrist flex −0.3°, wrist roll −4.6°; the low poses alone give nearly the same (+4.9°, −0.1°, −1.7°, −4.4°), and the forward poses alone move them by under 1.4°. The gripper mask drawn with this file covers the jaws in the photos; with the lens at the body centre it misses them and covers desk where no gripper is.
+
+### Joint zeros and base height (2026-12-22)
+
+The camera mount was changed after the solve above, and the map showed objects thicker the more directions they were seen from. Measured on still poses over the desk with objects on it: SIFT matches between photos, lifted to 3D by the depth, should land on one world point.
+
+| Joint zeros | Recording A (72 poses) | Recording B (30 poses) |
+|---|---|---|
+| before | 4.80 mm | 5.85 mm |
+| solved on A only | 2.82 mm | 2.97 mm |
+| solved on B only | 2.91 mm | 2.88 mm |
+| solved on both (in use) | 2.81 mm | 2.95 mm |
+
+Medians of the distance between matched points; a free rigid fit of each photo pair leaves 0.65–0.70 mm, the noise of the depth. What was found:
+
+- The desk is 11.5 mm higher against the base than the model has it. The solver above ties the desk to z = −0.015 m with the base fixed, so it bent the joints to make up for that height. `base_z_m` is now solved too, together with the condition that the resting gripper touches the desk.
+- Elbow and wrist flex moved most (−5.8° and +6.0°).
+- Backlash is not the cause: the same pose reached from above and from below differs by under 1 mm in most cases.
+- Bending of the arm under its weight, link lengths and joint sensor curvature improve the unseen recording by 0.2 mm at most; they are not in the file. About 2 mm above the depth noise stays unexplained.
+- `pam-arm calib` does not solve the base height yet (it keeps the file's value). This solve was done with a separate script on recordings of `pam-arm calib`'s format.
 
 ## Simulation check
 

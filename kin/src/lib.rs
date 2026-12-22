@@ -13,6 +13,26 @@ pub type M3 = [[f64; 3]; 3];
 /// 실제 책상 평면 높이(모델 틀, m). `~/skillarm/vla/data/real_depth/*/plane.json` 과 같음
 pub const DESK_Z: f64 = -0.015;
 
+/// 받침이 z(m)에 선 모델 파일: 원본 옆에 한 번 만들어 둔다(메시 경로가 그대로 맞게). 물리 · 충돌 검사 · 그림이 보정한 받침 높이를 같이 쓰게 한다
+pub fn xml_at_base(xml: &Path, z: f64) -> Result<std::path::PathBuf, String> {
+    if z == 0.0 {
+        return Ok(xml.to_path_buf());
+    }
+    const AT: &str = r#"<body name="base" pos="0 0 0""#;
+    let t = std::fs::read_to_string(xml).map_err(|e| format!("{}: {e}", xml.display()))?;
+    if !t.contains(AT) {
+        return Err(format!("{}: base body at the origin not found", xml.display()));
+    }
+    let t = t.replacen(AT, &format!(r#"<body name="base" pos="0 0 {z}""#), 1);
+    let out = xml.with_file_name(format!("{}.base{:+.1}mm.xml", xml.file_stem().unwrap_or_default().to_string_lossy(), z * 1e3));
+    if std::fs::read_to_string(&out).is_ok_and(|o| o == t) {
+        return Ok(out);
+    }
+    let tmp = out.with_extension(format!("{}.{:?}.tmp", std::process::id(), std::thread::current().id()));
+    std::fs::write(&tmp, t).and_then(|_| std::fs::rename(&tmp, &out)).map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok(out)
+}
+
 /// 기본 팔 모델(MJCF): 저장소의 `kin/so101/so101_task_robot.xml`. STL 메쉬(`kin/so101/assets/`)는 git 밖이라 `pam-arm models fetch` 가 받는다.
 /// MJCF 가 부르는 메쉬가 모두 있는 첫 저장소([`data_roots`])의 것을 쓴다(git worktree 에서 띄워도 본 저장소의 메쉬).
 /// 물리 장면(MuJoCo)은 이 파일이 든 폴더를 메쉬 경로의 기준으로 읽는다
@@ -299,6 +319,8 @@ pub struct Robot {
     pub cam_k: Option<CamK>,
     /// 사진이 관절값보다 늦는 시간(s, 보정 파일 `cam_lag_s`): 카메라 서버가 사진 시각의 관절값을 함께 주지 않을 때 사진 시각 − 이만큼의 관절값을 쓴다
     pub cam_lag_s: f64,
+    /// 받침이 읽은 모델(MJCF) 자리보다 위로 간 만큼(m, 보정 파일 `base_z_m`): 세계는 책상 윗면이 DESK_Z 인 틀이고, 실제 책상이 받침 기준으로 더 높으면 음수
+    pub base_z: f64,
 }
 
 /// 보정한 손목 카메라 내부 파라미터(OpenCV 화소 규칙: 첫 화소 중심 = 0, 너비 `w` 기준) + 왜곡 k1 k2 p1 p2 k3
@@ -396,7 +418,7 @@ pub fn load(path: &Path) -> Result<Robot, String> {
         }
     }
     walk(wb, None, &mut bodies, &mut cam, &mut tcp, &mut limits);
-    Ok(Robot { bodies, cam: cam.ok_or("no wrist camera")?, tcp: tcp.ok_or("no gripperframe site")?, limits, joint_offset: [0.0; 6], cam_delta: None, cam_k: None, cam_lag_s: 0.0 })
+    Ok(Robot { bodies, cam: cam.ok_or("no wrist camera")?, tcp: tcp.ok_or("no gripperframe site")?, limits, joint_offset: [0.0; 6], cam_delta: None, cam_k: None, cam_lag_s: 0.0, base_z: 0.0 })
 }
 
 /// 세계 틀 자세(위치, 회전)
@@ -456,6 +478,10 @@ impl Robot {
             let sz = arr("size").filter(|v| v.len() == 2).unwrap_or(vec![640.0, 480.0]);
             self.cam_k = Some(CamK { fx: k[0], fy: k[4], cx: k[2], cy: k[5], w: sz[0] as usize, h: sz[1] as usize, dist: [g(0), g(1), g(2), g(3), g(4)] });
         }
+        if let Some(z) = j.get("base_z_m").and_then(|v| v.as_f64()) {
+            // 모델 파일이 이미 그 높이에 서 있으면([`xml_at_base`]) 더하지 않는다
+            self.base_z = z - self.bodies.iter().find(|b| b.parent.is_none()).map_or(0.0, |b| b.pos[2]);
+        }
         if let Some(l) = j.get("cam_lag_s").and_then(|v| v.as_f64()) {
             self.cam_lag_s = l;
         }
@@ -473,7 +499,7 @@ impl Robot {
         for b in &self.bodies {
             let (pp, pr) = match b.parent {
                 Some(i) => (out[i].p, out[i].r),
-                None => ([0.0; 3], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+                None => ([0.0, 0.0, self.base_z], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
             };
             let mut p = add(pp, mv(&pr, b.pos));
             let mut r = mm(&pr, &b.rot);

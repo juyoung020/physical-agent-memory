@@ -1079,7 +1079,7 @@ mod tests {
     /// 놓은 자리가 화면에 다 들어온다: HOVER 로는 반이 화면 밖이던 테이프 자리도
     #[test]
     fn looks_at_the_place_it_put_the_object() {
-        let mut robot = kin::load(&kin::robot_xml()).unwrap();
+        let mut robot = kin::load(&crate::calib::real_xml()).unwrap();
         robot.apply_calib(&crate::calib::default_path()).unwrap();
         let seen = |q: &[f64; 6], c: [f64; 2], r: f64| {
             let (cam, intr) = (robot.camera(&kin::ticks_to_rad(q)), robot.intrinsics(640, 480));
@@ -1175,7 +1175,7 @@ mod tests {
 
     #[test]
     fn ik_returns_the_asked_place() {
-        let Ok(robot) = kin::load(&kin::robot_xml()) else { return };
+        let Ok(robot) = kin::load(&crate::calib::real_xml()) else { return };
         let q = [1655.0, 2300.0, 1800.0, 2750.0, 1115.0, 1855.0];
         let t = robot.tcp(&model_q(&robot, &q));
         let (p, e) = ik(&robot, [t.p[0], t.p[1], t.p[2] + 0.02], &t.r, &q);
@@ -1203,7 +1203,7 @@ mod tests {
 
     #[test]
     fn sweep_segments_skip_and_carry_the_target_while_held() {
-        let Ok(robot) = kin::load(&kin::robot_xml()) else { return };
+        let Ok(robot) = kin::load(&crate::calib::real_xml()) else { return };
         let names = ["start", "up", "hover", "pre", "down", "close", "hold", "lift", "above", "lower", "open", "back", "hover", "up", "rest"];
         let w: Vec<Way> = names.iter().map(|n| (*n, UP)).collect();
         let (p, seg) = sweep_path(&robot, &w, -1);

@@ -2580,13 +2580,22 @@ static POSE_OUT: std::sync::Mutex<Option<(PathBuf, serde_json::Value)>> = std::s
 /// 이 실행에서 관절 블록(MMJ1)을 받음: 팔은 관절 블록으로만 그림(장면 머리의 관절값은 사진 시각 것이라 늦음)
 static ARM_BLOCKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 팔 받침이 모델 자리보다 위로 간 만큼(m, `--arm-z`: 팔 보정의 base_z_m). 카메라 자세에는 이미 들어 있고 뷰어의 팔 그림에만 더한다
+fn arm_z() -> f64 {
+    static Z: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *Z.get_or_init(|| {
+        let a: Vec<String> = std::env::args().collect();
+        a.iter().position(|x| x == "--arm-z").and_then(|i| a.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(0.0)
+    })
+}
+
 /// 관절 블록: 마지막 pose.json 에 팔(관절값 · 시각)만 바꿔 바로 냄(장면 · 깊이를 기다리지 않음). 첫 장면 전(받침 자세를 모름)은 버림
 pub fn early_arm(t: f64, q: &[f32]) {
     ARM_BLOCKS.store(true, std::sync::atomic::Ordering::Relaxed);
     let Some((fix, z0v)) = *POSE_FIX.lock().unwrap() else { return };
     let mut po = POSE_OUT.lock().unwrap();
     let Some((pp, j)) = po.as_mut() else { return };
-    j["arm"] = json!({"q": q, "R": fix, "pos": [0.0, 0.0, -z0v], "t": t});
+    j["arm"] = json!({"q": q, "R": fix, "pos": [0.0, 0.0, arm_z() - z0v], "t": t});
     out::write_direct(pp, out::json_bytes(j));
 }
 
@@ -2998,7 +3007,7 @@ fn early_pose(pp: &Path, sf: &stream::StreamFrame) -> Option<(M3, [f64; 3])> {
             j["arm"] = a;
         }
     } else if !sf.joints.is_empty() {
-        j["arm"] = json!({"q": sf.joints, "R": fix, "pos": [0.0, 0.0, -z0v], "t": sf.t});
+        j["arm"] = json!({"q": sf.joints, "R": fix, "pos": [0.0, 0.0, arm_z() - z0v], "t": sf.t});
     }
     // 쥔 물체: 기억의 물체 id 와 지금 물체 틀 자세(뷰어는 view.json 의 carry 자세로 쓴 점 · 상자를 지금 자세로 옮겨 그림)
     // 처리(분할)는 장면당 2 초 안팎이라 실물의 빠른 옮김(2 초)이 끝난 뒤에야 쥠을 안다: 쥔 물체 번호가 장면에 실려 오면(GRASP_MEM_ID)
