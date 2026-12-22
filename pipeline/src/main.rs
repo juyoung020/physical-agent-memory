@@ -4912,6 +4912,78 @@ mod intruder_tests {
         }
     }
 
+    /// 책상에 얹어 1 초 넘게 멈춘 손(왼쪽 가장자리)은 놓인 물체로 보여 기억에 들어온다. 그동안 옆 머그는 제 id · 자리 그대로이고,
+    /// 손이 떠나면 손 자리가 빈 것으로 보여 책상 위 물체에서 빠지며 머그는 그대로 남는다(센서 깊이)
+    #[test]
+    fn hand_resting_on_the_desk_becomes_an_object_and_clears_when_it_leaves() {
+        // 머그 옆에 얹음 · 머그를 쥔 채 얹음(맞닿음), 센서 깊이 · 모델 깊이
+        for (reach, model) in [(28usize, false), (44, false), (28, true), (44, true)] {
+            let (w, h) = (80usize, 60usize);
+            let k = [60.0, 60.0, 40.0, 30.0];
+            // 0.1 m 솟은 윗면 + 앞 옆면이 책상까지 이어진 덩어리
+            let block = |d: &mut Vec<f32>, x: std::ops::Range<usize>, y: std::ops::Range<usize>| {
+                let top = y.end - 12;
+                for yy in y {
+                    for xx in x.clone() {
+                        d[yy * w + xx] = if yy < top { 0.2 } else { 0.2 + 0.1 * (yy + 1 - top) as f32 / 13.0 };
+                    }
+                }
+            };
+            let mx = 44..64usize;
+            let (mut bg, mut mem) = (None, Memory::new(OBJ_VOX, OBJ_SUP));
+            let mut step = |hand: bool, t: f64| -> Vec<(u32, &'static str, bool)> {
+                let mut d = vec![0.3f32; w * h];
+                block(&mut d, mx.clone(), 14..44);
+                let mut dets = vec![seg::Det { cls: 0, score: 0.9, box_: [44, 14, 64, 44], mask: vec![true; 20 * 30], id: 0 }];
+                if hand {
+                    block(&mut d, 0..reach, 14..44);
+                    dets.push(seg::Det { cls: 0, score: 0.9, box_: [0, 14, reach as i32, 44], mask: vec![true; reach * 30], id: 0 });
+                }
+                let depth = Depth::Raw { d: d.iter().map(|z| (z * 10000.0).round() as u16).collect::<Vec<_>>().into(), per_m: 10000.0, model };
+                let (intr, cover) = intruders(&dets, &depth, k, &DOWN, &CAM, 0.0, w, h, 0.1, t, &mut bg);
+                mem.n_seg += 1;
+                let mut seen = HashSet::new();
+                for (det, _) in dets.iter().zip(&intr).filter(|(_, i)| !**i) {
+                    let [x1, y1, x2, y2] = det.box_.map(|v| v as usize);
+                    let pts: Vec<_> = (y1..y2).flat_map(|y| (x1..x2).map(move |x| (x, y))).filter_map(|(x, y)| {
+                        let z = depth.at(y * w + x) as f64;
+                        let q = add(&mv(&DOWN, &[(x as f64 - k[2]) / k[0] * z, (y as f64 - k[3]) / k[1] * z, z]), &CAM);
+                        (q[2] > 0.01).then_some((q, [200u8; 3]))
+                    }).collect();
+                    let crop = || maps::Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
+                    seen.insert(mem.update("thing", 0.9, &pts, 0.25, t, 1, crop, Some(CAM), None));
+                }
+                let hide: Vec<maps::Hide> = (0..w * h).map(|i| if cover.as_ref().is_some_and(|c| c[i]) { maps::Hide::Hand } else { maps::Hide::No }).collect();
+                mem.check_missing(&seen, k, &DOWN, &CAM, &depth, w, h, 0.0, Some(&hide), t);
+                mem.merge_pass();
+                mem.prune(t);
+                mem.objs.iter().map(|o| (o.id, o.state, o.pos[0] < -0.02)).collect()
+            };
+            let mug = (0..5).map(|i| step(false, i as f64 * 0.1)).last().unwrap();
+            assert_eq!(mug.len(), 1);
+            let mug = (mug[0].0, "seen", false);
+            // 막 얹은 손은 침입체: 물체가 아님
+            for i in 5..14 {
+                assert_eq!(step(true, i as f64 * 0.1), vec![mug], "장면 {i}");
+            }
+            // 1 초 넘게 멈춤: 손이 물체로 들어옴, 머그는 그대로
+            let mut on = vec![];
+            for i in 14..40 {
+                on = step(true, i as f64 * 0.1);
+                assert!(on.contains(&mug));
+            }
+            assert_eq!(on.iter().filter(|o| o.2 && o.1 == "seen").count(), 1);
+            // 손이 떠남: 센서 깊이는 1 초 안에, 모델 깊이(가만한 카메라의 빈 자리를 덜 믿음)는 얹어 둔 만큼의 시간 안에 책상 위 물체에서 빠지고 머그는 그대로
+            let clear = (40..100).find(|&i| {
+                let off = step(false, i as f64 * 0.1);
+                assert!(off.contains(&mug));
+                off.iter().all(|o| !o.2 || o.1 == "carried" || o.1 == "gone")
+            });
+            println!("손({reach} 화소, 모델 {model}) 떠난 뒤 빠짐: {clear:?}");
+            assert!(clear.is_some_and(|i| i < if model { 70 } else { 50 }), "{clear:?}");
+        }
+    }
+
     /// 손에 닿은 책상 마스크(moved_swap: 분할이 책상 전체를 한 물체로 냄)가 화면의 책상을 다 가린 것으로 만들어, 손이 물체를 들고 간 뒤에도
     /// 드러난 옛 자리가 끝까지 가림으로 세어졌다. 책상이 보이는 화소는 가린 것이 아니다: 손이 떠나지 않아도 옛 자리가 비어 들고 간 물체가 된다
     #[test]

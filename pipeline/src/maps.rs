@@ -598,6 +598,8 @@ pub struct Obj {
     pub moved_from: Option<V3>,
     /// 옮겨짐 잇기 때 옛 물체의 상태(carried = 손이 들고 감 · gone = 안 보는 새 사라짐), 잇지 않았으면 ""
     pub moved_by: &'static str,
+    /// 앞 자리들에서 잰 크기([`size_of`] 차례, 축마다 가장 큰 값): 새 자리에서 일부만 보여도 줄지 않는다. 옮긴 적이 없으면 0
+    pub known: [f64; 3],
     /// 집게가 쥐고 있음(상태 held): 물체 틀 → 세계 자세(점 · 자리는 이 자세로 옮겨 둔 것). 놓으면 None
     pub carry: Option<(crate::geom::M3, V3)>,
     /// 쥔 순간의 모습(자세 · 칸 · 굵은 칸 · 자리 · 크기): 장마다 이것을 (지금 × 쥔 순간⁻¹) 로 한 번에 옮긴다
@@ -1029,7 +1031,7 @@ impl Memory {
                 let g = gcell(&c);
                 self.objs.push(Obj {
                     id, name: name.into(), votes: FastMap::default(), score: 0.0, n_obs: 0, first_pos: c, pos: c,
-                    extent: ext, last_seen: stamp, first_t: stamp, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_by: "", carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
+                    extent: ext, last_seen: stamp, first_t: stamp, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_by: "", known: [0.0; 3], carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
                     crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![], nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
                     mdirty: true, solid: Default::default(), emb: None, gallery: vec![], gcell: g, look_seg: 0, seen_c: c, seen_t: stamp,
                     views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), mesh_put: None, restored: None,
@@ -1260,7 +1262,7 @@ impl Memory {
         votes.insert(name.to_string(), score.max(0.01));
         let state = if state == "seen" { "seen" } else { "gone" };
         self.objs.push(Obj {
-            id, name: name.into(), votes, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
+            id, name: name.into(), votes, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", known: [0.0; 3], carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
             crop: None, crop_area: 0, crop_name: name.into(), crop_ver: 0, dirty: true, stamp: 1, n_pts: pts.len(), crop_saved: 0, cells_saved: pts.len(), saved_t: 0.0, last_seg: RESTORED_SEGS[APART_N - 1], segs: RESTORED_SEGS.to_vec(), nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
             mdirty: false, solid: Default::default(), emb, gallery, gcell: g, look_seg: RESTORED_SEGS[APART_N - 1], seen_c: pos, seen_t: 0.0,
             views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), mesh_put: None, restored: Some(std::sync::Arc::new(saved)),
@@ -2276,12 +2278,7 @@ impl Memory {
             why(&format!("이름 {} ≠ {}", na.0, nb.0));
             return None;
         }
-        let sz = |o: &Obj| {
-            let mut xy = [o.extent[0], o.extent[1]];
-            xy.sort_by(|x, y| y.total_cmp(x));
-            [xy[0], xy[1], o.extent[2]]
-        };
-        let (sa, sb) = (sz(a), sz(b));
+        let (sa, sb) = (size_of(a), size_of(b));
         // 새 물체가 옛 물체보다 3 배 넘게 작은 축이 있으면 일부만 보인 조각(집게 뒤로 가려진 채 놓인 물체 · 방에서 한쪽만 본 새 자리): 생김새는 더 엄격히
         let piece = (0..3).all(|q| sb[q] <= 3.0 * sa[q]) && (0..3).any(|q| sb[q] * 3.0 < sa[q]);
         if !piece && (0..3).any(|q| { let r = sa[q] / sb[q].max(1e-3); !(1.0 / 3.0..=3.0).contains(&r) }) {
@@ -2367,12 +2364,7 @@ impl Memory {
         let mut pieces: Vec<(u32, u32)> = vec![];
         for &(_, i, j) in &take {
             let (a, b) = (&self.objs[i], &self.objs[j]);
-            let size = |o: &Obj| {
-                let mut xy = [o.extent[0], o.extent[1]];
-                xy.sort_by(|x, y| y.total_cmp(x));
-                [xy[0], xy[1], o.extent[2]]
-            };
-            let sa = size(a);
+            let sa = size_of(a);
             for (k, c) in self.objs.iter().enumerate() {
                 if k == i || k == j || used_b.contains(&k) || c.off_desk() || c.carry.is_some() || c.moved_from.is_some() || c.n_obs < ABSENT_MIN_OBS {
                     continue;
@@ -2400,7 +2392,7 @@ impl Memory {
             let (old, new) = (&self.objs[i], &self.objs[j]);
             common::info!("moved: {}#{} ← #{} 생김새 {s:.2}, {:.2} m ({})", old.name, old.id, new.id, crate::geom::norm(&crate::geom::sub(&old.pos, &new.pos)), old.state);
             let (aid, apos, a_first, old_state) = (old.id, old.pos, old.first_pos, old.state);
-            let (first_t, held_seq) = (old.first_t, old.held_seq);
+            let (first_t, held_seq, known) = (old.first_t, old.held_seq, size_of(old));
             self.vacated.push((self.now, apos, old.extent));
             let vers = (old.stamp, old.crop_ver, old.shape_stamp, old.mesh_ver, old.n_obs);
             let (old_segs, old_hit, old_gal) = (old.segs.clone(), old.vis_hit, old.gallery.clone());
@@ -2415,6 +2407,7 @@ impl Memory {
             b.first_pos = a_first;
             // 처음 본 때 · 쥔 차례도 옛 물체 것: 새 자리에 남은 조각과 합칠 때 이 id 가 남게(keeps_id)
             (b.first_t, b.held_seq) = (first_t, held_seq);
+            b.known = known;
             b.n_obs += vers.4;
             // 같은 물체의 지난 기록(본 장면 · 닿음 장면 수)도 이어 받음: 막 이은 물체가 잠깐만 보인 헛것으로 지워지지 않게.
             // 빈 장면 수는 옛 자리가 비었다는 증거(그래서 옮겨짐)라 새 자리 물체에는 넘기지 않음: 넘기면 새 자리 물체가 헛것(ghost)으로 지워짐
@@ -2447,6 +2440,13 @@ impl Memory {
         }
         take.len()
     }
+}
+
+/// 옮겨짐 잇기에서 견주는 크기: 가로 긴 변 · 짧은 변 · 높이. 앞 자리에서 더 크게 쟀으면 그 크기(집게에 가려 한쪽만 보인 자리를 거쳐도 온 크기로)
+fn size_of(o: &Obj) -> [f64; 3] {
+    let (x, y) = (o.extent[0], o.extent[1]);
+    let e = [x.max(y), x.min(y), o.extent[2]];
+    [0, 1, 2].map(|k| e[k].max(o.known[k]))
 }
 
 /// 헛것: 화면 안에서 판정한 장면 가운데 칸 대부분이 빈 곳으로 보인 장면이 GHOST_FREE 이상이고 닿은 장면 이상(깊이 번짐 조각),
@@ -4254,6 +4254,29 @@ mod tests {
             if bare {
                 assert!(keeps_id(new, &piece) && !keeps_id(&piece, new), "먼저 생긴 조각과 합쳐도 옮긴 물체 id");
             }
+        }
+    }
+    /// moved_swap: 온 모습을 본 머그가 집게에 가려 조각만 보이는 자리를 거쳐 다시 온전히 보이는 자리로 옮겨지면, 조각 크기와 3 배 넘게 다르다고
+    /// 막혀 끝까지 새 물체로 남았다. 앞 자리에서 잰 크기를 기억해 두 번 다 제 id 로 이음
+    #[test]
+    fn object_seen_only_in_part_at_one_place_keeps_its_known_size_for_the_next_link() {
+        let mut m = mem_with(MUG.0, MUG.1);
+        let id = m.objs[0].id;
+        m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 }];
+        let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.95).into()), jaw: 0.0, px: 4000, sig: None };
+        for (n, (at, size)) in [([0.1, 0.45, 0.05], [0.02, 0.025, 0.1]), ([0.1, -0.45, 0.05], MUG.1)].into_iter().enumerate() {
+            let t = 10.0 * (n + 1) as f64;
+            let o = m.objs.iter_mut().find(|o| o.id == id).unwrap();
+            (o.state, o.off_t, o.cover_from) = ("carried", t, t - 1.0);
+            for i in 0..5 {
+                m.n_seg += 1;
+                m.update("object", 0.9, &box_surface(at, size), 0.3, t + 0.1 * i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l));
+            }
+            m.now = t + 1.0;
+            m.merge_pass();
+            assert_eq!(m.objs.len(), 1, "자리 {n}");
+            assert_eq!((m.objs[0].id, m.objs[0].state), (id, "seen"), "자리 {n}");
+            assert!((m.objs[0].pos[1] - at[1]).abs() < 0.01);
         }
     }
     #[test]
