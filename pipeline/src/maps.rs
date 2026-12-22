@@ -2729,11 +2729,20 @@ pub struct Det<'a> {
     pub look: Option<&'a crate::ident::Look>,
 }
 
-/// 검출 d 를 물체 o 에 붙여도 되나(트랙 힌트 · find 둘 다 이 함수만 봄): 검출 날 점 하나라도 o 의 날 점 칸에서 ATTACH_GAP 안
+/// 검출 d 를 물체 o 에 붙여도 되나(트랙 힌트 · find 둘 다 이 함수만 봄): 검출 날 점 하나라도 o 의 날 점 칸에서 ATTACH_GAP 안이고,
+/// 붙인 뒤 o 의 가운데(날 점 칸 5–95 % 상자 가운데, refresh 와 같은 셈)가 가로로 JUMP_MIN 과 옮겨지는 방향의 o 크기 절반 가운데 큰 것보다 더 옮겨지지 않음(쥔 물체는 빼고)
 fn attach_ok(o: &Obj, d: &Det, vox: f64) -> bool {
     let pts = d.pts;
     // 점 없이 부른 것(상자만으로 찾기) · 날 점 칸이 없는 물체는 거리로 거르지 않음
     let Some((lo, hi)) = cell_bounds(o).filter(|_| !pts.is_empty()) else { return true };
+    if o.state != "held" {
+        // 옮겨지는 방향의 크기 절반까지(긴 치약을 길이 방향으로 더 본 것은 받고, 옆으로 밀리는 것은 막음)
+        let j = centre_jump(o, pts, vox);
+        let n = j[0].hypot(j[1]);
+        if n > JUMP_MIN && n > 0.5 * (j[0].abs() * o.extent[0] + j[1].abs() * o.extent[1]) / n {
+            return false;
+        }
+    }
     // 날 점: 먼저 칸 범위로 거르고(대개 여기서 끝), 걸치면 1 cm 칸으로 이웃을 찾음
     let r = (ATTACH_GAP / vox).ceil() as i64;
     let ck = |p: &V3| [0, 1, 2].map(|j| (p[j] / vox).floor() as i64 + (1 << 20));
@@ -2747,6 +2756,36 @@ fn attach_ok(o: &Obj, d: &Det, vox: f64) -> bool {
     let rg = (ATTACH_GAP / G).ceil() as i64;
     let mut seen: FastSet<[i64; 3]> = FastSet::default();
     pts.iter().map(|p| g(ck(&p.0))).filter(|q| seen.insert(*q)).any(|q| (-rg..=rg).any(|x| (-rg..=rg).any(|y| (-rg..=rg).any(|z| cells.contains(&[q[0] + x, q[1] + y, q[2] + z])))))
+}
+
+/// 검출 하나를 붙여 물체 가운데가 옮겨질 수 있는 가로 거리 하한(m). 위는 물체 크기 절반(실물: 치약 물체가 관측 하나로 59 mm 옮겨져 치약과
+/// 드라이버 사이 빈 곳에 놓이고, 다시 찾은 치약은 새 물체 · 집게는 빈 곳을 쥠)
+const JUMP_MIN: f64 = 0.02;
+
+/// 검출 점을 o 의 날 점 칸에 더하면 가운데(가로, 칸 5–95 % 상자 가운데)가 어떻게 옮겨지나(m, x · y)
+fn centre_jump(o: &Obj, pts: &[(V3, [u8; 3])], vox: f64) -> [f64; 2] {
+    let at = |k: u64| [(k >> 42) & 0x1F_FFFF, (k >> 21) & 0x1F_FFFF].map(|v| ((v as i64 - (1 << 20)) as f64 + 0.5) * vox);
+    let mut xy: Vec<[f64; 2]> = o.cells.keys().map(|&k| at(k)).collect();
+    let n0 = xy.len();
+    let mut added: FastSet<u64> = FastSet::default();
+    for p in pts {
+        let k = key(&p.0, vox);
+        if !o.cells.contains_key(&k) && added.insert(k) {
+            xy.push(at(k));
+        }
+    }
+    if n0 == 0 || xy.len() == n0 {
+        return [0.0; 2];
+    }
+    let mid = |v: &[[f64; 2]], j: usize| {
+        let mut a: Vec<f64> = v.iter().map(|p| p[j]).collect();
+        a.sort_by(|x, y| x.total_cmp(y));
+        let q = |f: f64| a[((a.len() - 1) as f64 * f) as usize];
+        0.5 * (q(0.05) + q(0.95))
+    };
+    let before = [mid(&xy[..n0], 0), mid(&xy[..n0], 1)];
+    let after = [mid(&xy, 0), mid(&xy, 1)];
+    [after[0] - before[0], after[1] - before[1]]
 }
 
 /// 맞닿은 조각을 한 물체로 합칠 때 합친 상자 상한(m, 큰 순서): 책상 물체(프라이팬 손잡이까지 · 시리얼 상자 높이)
@@ -4229,5 +4268,22 @@ mod tests {
         // 병뚜껑을 5 mm 옆에서 다시 본 검출은 같은 물체
         let cap2 = cap_pts([0.258, -0.005, 0.0065], 0.034, 0.013, [30, 120, 220]);
         assert_eq!(m.update("object", 0.9, &cap2, 0.3, 2.0, 1, crop, None, Some(&hint)), a);
+    }
+
+    #[test]
+    fn one_detection_does_not_jump_the_toothpaste() {
+        // 실물 toothpaste_jump_1222: 치약 O0 (327, −57) 이 관측 하나로 59 mm 옮겨져 (325, 2), 치약과 드라이버(327, 32) 사이 빈 곳에 놓임.
+        // 치약 끝(3 cm 안)부터 드라이버 쪽으로 걸친 큰 검출은 치약 물체에 붙지 않고(가운데가 크기 절반 넘게 옮겨짐), 치약을 다시 본 검출은 붙음
+        let mut m = Memory::new(0.006, 0.02);
+        let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
+        let tube = |y: f64| box_surface([0.327, y, 0.012], [0.150, 0.040, 0.024]).into_iter().map(|p| (p.0, [230, 235, 235])).collect::<Vec<_>>();
+        let a = m.update("toothpaste", 0.9, &tube(-0.057), 0.3, 0.0, 1, crop, None, None);
+        let hint = crate::ident::Look { track: 1, hint: Some(a), proto: None, jaw: 0.0, px: 5000, sig: None };
+        let span: Vec<(V3, [u8; 3])> = box_surface([0.327, 0.002, 0.012], [0.150, 0.080, 0.024]).into_iter().map(|p| (p.0, [200, 210, 220])).collect();
+        let b = m.update("toothpaste", 0.9, &span, 0.3, 1.0, 1, crop, None, Some(&hint));
+        assert_ne!(a, b, "치약 물체가 검출 하나로 옮겨짐");
+        let o = &m.objs[m.at[&a] as usize];
+        assert!((o.pos[1] + 0.057).abs() < 0.01, "치약 자리 {:?}", o.pos);
+        assert_eq!(m.update("toothpaste", 0.9, &tube(-0.052), 0.3, 2.0, 1, crop, None, Some(&hint)), a);
     }
 }

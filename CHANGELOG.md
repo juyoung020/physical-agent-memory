@@ -364,6 +364,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- One observation no longer moves a map object sideways by more than half its size: a toothpaste tube's object was pushed 59 mm into the gap beside it, the tube came back as a second object and the gripper closed on nothing.
 - An object relinked to its new place is no longer forgotten as a ghost because its old place was seen empty (a tape put back by hand after the arm stopped mid-lift).
 - `pam-arm move` can move the object lying beside the resting gripper itself (it was refused on the first lift).
 - `pam-arm move` no longer refuses every plan because of a map box beside the resting gripper (it is ignored while the arm leaves and returns to rest, and the gripper opens only after leaving rest), and two calls in the same millisecond no longer share a record folder.
