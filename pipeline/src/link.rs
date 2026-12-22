@@ -54,6 +54,28 @@ pub fn gripper(q: &[f32]) -> Option<(M3, V3)> {
     Some(t)
 }
 
+/// 고정 턱 패드(집게 링크 좌표, so101_task_robot.xml 의 fixed_jaw_pad 상자): 안쪽 면의 x, 가로(y) 반폭. 닫는 쪽 = 링크 +x. 높이는 보지 않음: 쥐었으니 패드 앞에 있고,
+/// 지도의 높이가 몇 mm 어긋나도 된다
+const PAD_X: f64 = -0.0079;
+const PAD_Y: f64 = 0.0086;
+/// 다 벌린 턱 사이(m)
+const OPEN: f64 = 0.068;
+/// 닫는 턱은 물체를 고정 턱에 닿을 때까지 민다. l: 쥔 순간 집게 링크 → 세계, pts: 쥐기 전 물체의 점(세계).
+/// 답: 쥐면서 옮겨진 만큼(세계). 턱 사이에 점이 없으면 None
+pub fn slide(l: &(M3, V3), pts: &[V3]) -> Option<V3> {
+    let rt = transpose(&l.0);
+    let mut x: Vec<f64> = pts
+        .iter()
+        .map(|p| mv(&rt, &sub(p, &l.1)))
+        .filter(|q| q[1].abs() <= PAD_Y && q[0] > PAD_X - OPEN / 2.0 && q[0] < PAD_X + OPEN)
+        .map(|q| q[0])
+        .collect();
+    x.sort_unstable_by(f64::total_cmp);
+    // 패드 앞에서 고정 턱 쪽 끝(5 %: 튄 점 하나가 정하지 않게)이 패드 면에 닿게
+    let d = PAD_X - x.get(x.len() / 20)?;
+    Some(mv(&l.0, &[d, 0.0, 0.0]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,5 +97,16 @@ mod tests {
             assert!(norm(&sub(&c.1, &[0.0094, 0.0384, -0.0335])) < 0.0003, "{:?}", c.1);
             assert!((0..3).all(|i| (0..3).all(|j| (c.0[i][j] - cam[0].0[i][j]).abs() < 0.001)));
         }
+    }
+
+    #[test]
+    fn a_closed_jaw_brings_the_object_to_the_fixed_pad() {
+        // 링크 = 세계(다가감 −z). 폭 3 cm 막대가 고정 턱에서 15 mm 떨어져 있음
+        let l = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]);
+        let pts: Vec<V3> = (0..31 * 121).map(|i| [PAD_X + 0.015 + 0.001 * (i % 31) as f64, -0.06 + 0.001 * (i / 31) as f64, -0.085]).collect();
+        let t = slide(&l, &pts).unwrap();
+        assert!((t[0] + 0.0165).abs() < 0.002 && t[1] == 0.0 && t[2] == 0.0, "{t:?}");
+        // 턱 사이에 없는 물체
+        assert!(slide(&l, &pts.iter().map(|p| add(p, &[0.0, 0.2, 0.0])).collect::<Vec<_>>()).is_none());
     }
 }
