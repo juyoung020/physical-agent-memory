@@ -158,9 +158,12 @@ fn shape_of(o: &Obj) -> &'static str {
     if ["tape", "cup", "mug", "bowl", "ring"].iter().any(|k| n.contains(k)) { "ring" } else { "box" }
 }
 
+/// 책상 위 네모: 가운데(m), 돌림(rad), 길이 × 폭(m)
+type Rect = ([f64; 2], f64, [f64; 2]);
+
 /// 책상 위 두 네모(가운데, 돌림, 길이 × 폭)의 틈(m): 네 변 방향으로 본 틈 중 가장 넓은 것, 겹치면 음수
-fn rects_gap(a: ([f64; 2], f64, [f64; 2]), b: ([f64; 2], f64, [f64; 2])) -> f64 {
-    let half = |r: &([f64; 2], f64, [f64; 2]), n: [f64; 2]| {
+fn rects_gap(a: &Rect, b: &Rect) -> f64 {
+    let half = |r: &Rect, n: [f64; 2]| {
         let (s, c) = r.1.sin_cos();
         0.5 * (r.2[0] * (c * n[0] + s * n[1]).abs() + r.2[1] * (-s * n[0] + c * n[1]).abs())
     };
@@ -169,12 +172,32 @@ fn rects_gap(a: ([f64; 2], f64, [f64; 2]), b: ([f64; 2], f64, [f64; 2])) -> f64 
         .iter()
         .map(|t| {
             let n = [t.cos(), t.sin()];
-            (d[0] * n[0] + d[1] * n[1]).abs() - half(&a, n) - half(&b, n)
+            (d[0] * n[0] + d[1] * n[1]).abs() - half(a, n) - half(b, n)
         })
         .fold(f64::NEG_INFINITY, f64::max)
 }
 
-/// 장면 줄: 물체(at 에 놓인 것) + 둘레 물체. 물체 자신과 겹치는 둘레 상자(밑에 깔린 종이 · 잘못 합쳐진 상자)는 빼고 그 번호를 돌려준다
+/// 네모 b 를 a 와 gap(m) 넘게 떨어지게 한쪽 끝만 잘라 낸 것(네 끝 중 가장 덜 잘리는 쪽). 반 넘게 잘라야 하면 None
+fn trimmed(a: &Rect, b: Rect, gap: f64) -> Option<Rect> {
+    if rects_gap(a, &b) >= gap {
+        return Some(b);
+    }
+    let (s, c) = b.1.sin_cos();
+    let cut = |k: usize, sign: f64, by: f64| -> Rect {
+        let n = if k == 0 { [c, s] } else { [-s, c] };
+        let mut r = b;
+        r.2[k] -= by;
+        r.0 = [b.0[0] - sign * n[0] * by / 2.0, b.0[1] - sign * n[1] * by / 2.0];
+        r
+    };
+    [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0)]
+        .into_iter()
+        .filter_map(|(k, sign)| (1..=50).map(|i| i as f64 / 100.0).find(|f| rects_gap(a, &cut(k, sign, f * b.2[k])) >= gap).map(|f| (f, cut(k, sign, f * b.2[k]))))
+        .min_by(|x, y| x.0.total_cmp(&y.0))
+        .map(|x| x.1)
+}
+
+/// 장면 줄: 물체(at 에 놓인 것) + 둘레 물체. 물체와 겹치는 둘레 상자는 겹친 끝만 자르고, 반 넘게 겹치는 것(밑에 깔린 종이 · 잘못 합쳐진 상자)은 빼고 그 번호를 돌려준다
 fn scene(o: &Obj, shape: &str, at: [f64; 2], objs: &[Obj]) -> (String, Vec<String>) {
     let h = (o.top - kin::DESK_Z).max(0.008);
     let r = 0.5 * o.len.max(o.wid);
@@ -186,13 +209,14 @@ fn scene(o: &Obj, shape: &str, at: [f64; 2], objs: &[Obj]) -> (String, Vec<Strin
     };
     let mut skipped = vec![];
     for b in objs.iter().filter(|b| b.id != o.id) {
-        // 넓이가 겹치는 것만 뺀다. 긴 물체를 그 길이만 한 원으로 보면 옆에 떨어져 있는 것까지 빠져, 돌리며 쳐도 모른다
-        // (실물 2026-12-22: 200 mm 튜브가 60 mm 옆의 면도기 · 테이프를 밀고 감)
-        if rects_gap((at, o.yaw, if shape == "ring" { [2.0 * r, 2.0 * r] } else { [o.len, o.wid] }), (b.c, b.yaw, [b.len, b.wid])) < JITTER + 0.002 {
+        // 겹친다고 통째로 빼면, 옮기며 쳐도 모른다(실물 2026-12-22: 튜브가 옆의 면도기 · 테이프를 두 번 밀고 감). 단단한 두 물체는
+        // 겹칠 수 없으니 겹친 끝만 잘라 남기고, 반 넘게 잘리는 것(밑에 깔린 종이 · 잘못 합쳐진 상자)만 뺀다
+        let me = (at, o.yaw, if shape == "ring" { [2.0 * r, 2.0 * r] } else { [o.len, o.wid] });
+        let Some((c, _, [len, wid])) = trimmed(&me, (b.c, b.yaw, [b.len.max(0.005), b.wid.max(0.005)]), JITTER + 0.002) else {
             skipped.push(format!("O{} {}", b.id, b.name));
             continue;
-        }
-        s += &format!("box {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} 128 128 128 0 other{}\n", b.c[0], b.c[1], b.yaw, b.len.max(0.005), b.wid.max(0.005), (b.top - kin::DESK_Z).max(0.005), b.id);
+        };
+        s += &format!("box {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} 128 128 128 0 other{}\n", c[0], c[1], b.yaw, len, wid, (b.top - kin::DESK_Z).max(0.005), b.id);
     }
     (s, skipped)
 }
@@ -1169,7 +1193,13 @@ mod tests {
         let (s, skip) = scene(&o[0], "box", o[0].c, &o);
         assert_eq!(skip, ["O4 sheet"]);
         assert!(s.contains("other12"), "{s}");
-        assert!((rects_gap(([0.0, 0.0], 0.0, [0.2, 0.02]), ([0.0, 0.05], 1.5707963, [0.04, 0.1])) - 0.02).abs() < 1e-6);
+        assert!((rects_gap(&([0.0, 0.0], 0.0, [0.2, 0.02]), &([0.0, 0.05], 1.5707963, [0.04, 0.1])) - 0.02).abs() < 1e-6);
+        // 두 번째로 민 때의 값: 튜브 네모와 끝이 겹친 면도기도 거의 그대로 남는다
+        let tube = ([0.2211, 0.0813], 0.3135, [0.2260, 0.0397]);
+        let razor = ([0.3034, 0.2031], 1.3073, [0.1443, 0.0491]);
+        assert!(rects_gap(&tube, &razor) < 0.009);
+        let r = trimmed(&tube, razor, 0.009).unwrap();
+        assert!(rects_gap(&tube, &r) >= 0.009 && r.2[0] * r.2[1] > 0.7 * razor.2[0] * razor.2[1], "{r:?}");
     }
 
     #[test]
