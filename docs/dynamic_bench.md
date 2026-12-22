@@ -43,6 +43,9 @@ real depth of `take5` and moved at 0.15 m/s are marked in 59 % (40 × 150 × 25 
 show them, a 12 mm flat one in 4 %. The depth is blank while the gripper holds an object, so a held object is known from the
 gripper, not from this rule. It takes about 20 ms per 640 × 480 frame on one CPU thread.
 
+- **Object points.** At the end of a run `map_points.npz` holds the points of every listed object (keys `<id>@<frame>`, metres
+  from the centre reported at that frame, at most 2000), again when its cell count changed by a quarter. The scorer needs them
+  to credit one map object that covers several true ones and to leave pieces of walls out of the errors.
 - **Frame numbers.** Frame-table and TUM inputs (`--tum`): the index of the frame's time in the input list. Stream inputs
   (`--stream`): the count of frames received; replay with `--no-drop` so that every recorded frame arrives.
 - **Stream inputs** also write `frames.csv` (`frame,stamp_ns,t`: index, time from the first frame, stream time in seconds),

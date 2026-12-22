@@ -1,6 +1,6 @@
 //! 지도 시간표(기억 폴더 `map_timeline.csv`): Dynamic Object Mapping Benchmark 의 제출 형식 `frame,obj_id,x,y,z,moving`
 //! (docs/dynamic_bench.md). 장면마다 지금 지도(책상 · 바닥 위에 있는 물체 전부)를 보고, 바뀐 장면에만 그 지도 전체를 적는다
-//! (채점기는 다음 기록까지 그대로 둔다: zero-order hold). 좌표는 지도 세계 틀(장면 표 입력 = 주어진 위치의 세계, 팔 입력 = 팔 틀), m.
+//! (채점기는 다음 기록까지 그대로 둔다: zero-order hold). 그 물체들의 점은 끝날 때 `map_points.npz` 로(열쇠 `번호@장면`, 적은 자리에서 잰 m). 좌표는 지도 세계 틀(장면 표 입력 = 주어진 위치의 세계, 팔 입력 = 팔 틀), m.
 use crate::geom::V3;
 use crate::maps::Memory;
 use std::io::Write;
@@ -19,7 +19,16 @@ pub struct Timeline {
     /// 스트림 입력: 받은 장면마다 장면 표(frames.csv: frame,stamp_ns,t) · 카메라 위치(poses.txt, TUM) — 정답 변환기(deskbench)가 읽음
     frames: Option<(std::io::BufWriter<std::fs::File>, std::io::BufWriter<std::fs::File>)>,
     t0: Option<f64>,
+    /// 물체 점: (번호, 장면, 적은 자리에서 잰 점), 끝날 때 npz 로
+    pts: Vec<(u32, usize, Vec<[f32; 3]>)>,
+    /// 물체마다 마지막으로 점을 남긴 때의 칸 수
+    shaped: std::collections::HashMap<u32, usize>,
+    npz: std::path::PathBuf,
 }
+
+/// 점을 다시 남기는 칸 수 바뀜(배) · 물체마다 남기는 점 수 상한
+const SHAPE_GROW: f64 = 1.25;
+const SHAPE_PTS: usize = 2000;
 
 impl Timeline {
     /// times: 장면 표 · TUM 입력의 장면 시각(비면 스트림 입력), k · (w, h): 카메라 내부 값(스트림 입력이면 intrinsics.json 으로 씀)
@@ -35,7 +44,7 @@ impl Timeline {
             std::fs::write(dir.join("intrinsics.json"), serde_json::to_string_pretty(&j).unwrap()).expect("intrinsics.json");
             (f, p)
         });
-        Timeline { out, times, n_in: 0, last: None, frames, t0: None }
+        Timeline { out, times, n_in: 0, last: None, frames, t0: None, pts: vec![], shaped: Default::default(), npz: dir.join("map_points.npz") }
     }
 
     /// 장면 하나를 받음(지도에 넣지 않은 장면도): 스트림 입력이면 장면 번호를 세고 시각 · 카메라 위치(지도 틀)를 적는다
@@ -73,8 +82,76 @@ impl Timeline {
             writeln!(self.out, "{frame},{id},{:.4},{:.4},{:.4},{}", p[0], p[1], p[2], *mv as u8).unwrap();
         }
         self.out.flush().unwrap();
+        // 새 물체 · 칸 수가 크게 바뀐 물체의 점
+        for (id, p, _) in &cur {
+            let Some(o) = mem.objs.iter().find(|o| o.id == *id) else { continue };
+            let n = o.cells.len();
+            if self.shaped.get(id).is_some_and(|&m| (n as f64) < m as f64 * SHAPE_GROW && (n as f64) * SHAPE_GROW > m as f64) {
+                continue;
+            }
+            self.shaped.insert(*id, n);
+            let mut c: Vec<[f32; 3]> = o.cells.values().filter(|v| v.n > 0).map(|v| std::array::from_fn(|k| (v.sum[k] as f64 / v.n as f64 - p[k]) as f32)).collect();
+            c.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap()); // 칸 표의 차례와 무관하게
+            let c: Vec<[f32; 3]> = c.iter().step_by(c.len().div_ceil(SHAPE_PTS).max(1)).copied().collect();
+            if !c.is_empty() {
+                self.pts.push((*id, frame, c));
+            }
+        }
         self.last = Some(cur);
     }
+}
+
+impl Drop for Timeline {
+    fn drop(&mut self) {
+        if !self.pts.is_empty()
+            && let Err(e) = std::fs::write(&self.npz, npz(&self.pts))
+        {
+            eprintln!("{}: {e}", self.npz.display());
+        }
+    }
+}
+
+/// numpy npz(압축 없는 zip): 항목마다 `번호@장면.npy`, float32 N × 3
+fn npz(pts: &[(u32, usize, Vec<[f32; 3]>)]) -> Vec<u8> {
+    let table: [u32; 256] = std::array::from_fn(|i| (0..8).fold(i as u32, |c, _| if c & 1 == 1 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 }));
+    let (mut out, mut dir) = (vec![], vec![]);
+    for (id, frame, p) in pts {
+        let name = format!("{id}@{frame}.npy");
+        let mut h = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({}, 3), }}", p.len());
+        // 머리(10 바이트 + 글)는 64 의 배수
+        h.push_str(&" ".repeat(63 - (10 + h.len()) % 64));
+        h.push('\n');
+        let mut b = b"\x93NUMPY\x01\x00".to_vec();
+        b.extend((h.len() as u16).to_le_bytes());
+        b.extend(h.as_bytes());
+        b.extend(p.iter().flatten().flat_map(|x| x.to_le_bytes()));
+        let crc = !b.iter().fold(!0u32, |c, &x| table[((c ^ x as u32) & 255) as usize] ^ (c >> 8));
+        // 두 머리에 똑같이 드는 칸: 판 · 깃발 · 압축 없음 · 때(1980-01-01) · 검사값 · 크기 둘 · 이름 길이 · 덧붙임 없음
+        let mut f = vec![20, 0, 0, 0, 0, 0, 0, 0, 0x21, 0];
+        for v in [crc, b.len() as u32, b.len() as u32] {
+            f.extend(v.to_le_bytes());
+        }
+        f.extend((name.len() as u16).to_le_bytes());
+        f.extend([0, 0]);
+        dir.extend(b"PK\x01\x02\x14\x00");
+        dir.extend(&f);
+        dir.extend([0u8; 10]);
+        dir.extend((out.len() as u32).to_le_bytes());
+        dir.extend(name.as_bytes());
+        out.extend(b"PK\x03\x04");
+        out.extend(&f);
+        out.extend(name.as_bytes());
+        out.extend(b);
+    }
+    let (at, len, n) = (out.len() as u32, dir.len() as u32, pts.len() as u16);
+    out.extend(dir);
+    out.extend(b"PK\x05\x06\x00\x00\x00\x00");
+    out.extend(n.to_le_bytes());
+    out.extend(n.to_le_bytes());
+    out.extend(len.to_le_bytes());
+    out.extend(at.to_le_bytes());
+    out.extend([0, 0]);
+    out
 }
 
 /// 아는 물체로 치는 관측 수. 화면(SHOW_OBS)보다 이르다: 첫 바퀴에 서너 번 스쳐 본 물체가 다음 바퀴에 화면에 나온다고 "새로 놓인 물체"는 아니다
@@ -99,5 +176,21 @@ mod tests {
             super::shown(&m.objs[0])
         }).collect();
         assert_eq!(known, [false, false, true, true]);
+    }
+
+    /// 끝 기록이 가리키는 자리에 디렉터리가, 디렉터리가 가리키는 자리에 항목이 있고, 점은 항목 끝 12 바이트씩
+    #[test]
+    fn npz_entries_are_where_the_directory_says() {
+        let z = super::npz(&[(7, 30, vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]), (8, 33, vec![[0.5; 3]])]);
+        let u = |i: usize| u32::from_le_bytes(z[i..i + 4].try_into().unwrap()) as usize;
+        let e = z.len() - 22;
+        assert_eq!((&z[e..e + 4], z[e + 10]), (&b"PK\x05\x06"[..], 2));
+        let d = u(e + 16);
+        let next = d + 46 + "7@30.npy".len();
+        assert_eq!((&z[d..d + 4], &z[next..next + 4], &z[next + 46..e]), (&b"PK\x01\x02"[..], &b"PK\x01\x02"[..], &b"8@33.npy"[..]));
+        let at = u(next + 42);
+        assert_eq!((&z[at..at + 4], &z[at + 30..at + 38]), (&b"PK\x03\x04"[..], &b"8@33.npy"[..]));
+        assert_eq!(&z[at - 4..at], &6.0f32.to_le_bytes(), "첫 항목의 마지막 점");
+        assert_eq!((u(at + 18) - 12) % 64, 0, "npy 머리는 64 바이트 단위");
     }
 }
