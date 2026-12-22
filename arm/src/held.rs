@@ -104,6 +104,32 @@ impl Held {
     }
 }
 
+/// 실물 집게 빈손 닫힘 틱을 잰 값을 두는 파일(날마다 1339–1354 로 움직인다: 패드 테이프 · 서보). 저장소 밖(data/)
+pub const GRIP_EMPTY_FILE: &str = "data/cache/grip_empty.json";
+
+/// 실물 집게 빈손 닫힘 틱: 잰 값(GRIP_EMPTY_FILE), 없거나 이상하면 kin::GRIP_EMPTY_TICK(시뮬 기준)
+pub fn grip_empty_tick() -> f64 {
+    std::fs::read_to_string(GRIP_EMPTY_FILE)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v["tick"].as_f64())
+        .filter(|t| (1300.0..=1400.0).contains(t))
+        .unwrap_or(kin::GRIP_EMPTY_TICK)
+}
+
+/// 빈손으로 닫혀 선 틱을 저장(how: 잰 방법). 범위 밖이면 버림
+pub fn save_grip_empty(tick: f64, how: &str) -> bool {
+    if !(1300.0..=1400.0).contains(&tick) {
+        return false;
+    }
+    let _ = std::fs::create_dir_all(std::path::Path::new(GRIP_EMPTY_FILE).parent().unwrap());
+    let ok = std::fs::write(GRIP_EMPTY_FILE, serde_json::json!({"tick": tick, "unix": crate::source::now(), "how": how}).to_string()).is_ok();
+    if ok {
+        eprintln!("grip: empty close at {tick:.0} ticks ({how}) → {GRIP_EMPTY_FILE}");
+    }
+    ok
+}
+
 /// 실물 팔 쥠 판정(집게 관절각 → 턱 틈). 쥔 동안 쥔 자리(물체 틀 → 집게 몸체 = 카메라)는 고정
 pub struct RealTracker {
     /// 최근 집게 각 · 팔 관절(시각, rad)
@@ -114,11 +140,13 @@ pub struct RealTracker {
     pads: Vec<(f64, f64)>,
     /// 서보 서버가 실은 hold_id(`pam-arm move` 가 쥐는 기억 물체 번호): 쥐는 순간 있으면 그 번호를 Grasp.id 로(받는 쪽은 GRASP_MEM_ID 비트로 안다)
     pub hold_id: Option<u64>,
+    /// 빈손 닫힘 틱(grip_empty_tick, 부르는 쪽이 갱신)
+    pub empty_tick: f64,
 }
 
 impl RealTracker {
     pub fn new(pads: Vec<(f64, f64)>) -> RealTracker {
-        RealTracker { hist: Default::default(), held: None, pads, hold_id: None }
+        RealTracker { hist: Default::default(), held: None, pads, hold_id: None, empty_tick: kin::GRIP_EMPTY_TICK }
     }
 
     /// 집게 각 → 턱 틈(m), 표 사이는 곧게
@@ -150,7 +178,7 @@ impl RealTracker {
                 let top = self.hist.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
                 let still = prev.is_some_and(|p| (g - p).abs() < REAL_STILL);
                 let arm_still = self.hist.iter().all(|x| (0..5).all(|k| (x.2[k] - arm[k]).abs() < REAL_ARM_STILL));
-                let empty = self.gap(kin::GRIP_RAD0 + (kin::GRIP_EMPTY_TICK - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0);
+                let empty = self.gap(kin::GRIP_RAD0 + (self.empty_tick - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0);
                 if still && arm_still && top - g > REAL_CLOSING && (gap > empty + REAL_OVER_EMPTY || load.is_some_and(|l| l >= REAL_HOLD_LOAD)) {
                     // 물체 틀: 원점 = 지금 집게 끝, 축 = 세계 축
                     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];

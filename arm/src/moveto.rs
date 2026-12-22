@@ -32,9 +32,8 @@ const DOWN_S: f64 = 0.8;
 const GRIP_S: f64 = 1.0;
 const HOLD_S: f64 = 0.4;
 const LOOK_S: f64 = 1.0;
-/// 미끄러짐 판정 틱: 빈손으로 닫힌 집게가 서는 자리 + 여유. 2026-12-22 실물에서 빈손 닫힘 네 번이 1339–1342 에 섰다
-/// (kin::GRIP_EMPTY_TICK 1354 는 12-20 패드 때 잰 값)
-const SLIP_EMPTY_TICK: f64 = 1345.0;
+/// 미끄러짐 판정: 빈손 닫힘(held::grip_empty_tick) + 이만큼(틱) 안까지 닫혀야 미끄러짐. 빈손 닫힘 흩어짐 1339–1342(2026-12-22)
+const SLIP_OVER_EMPTY: f64 = 4.0;
 /// 쉬는 집게 끝 둘레(m): 가장자리(가운데 − 긴 변 절반)가 그 안인 지도 물체는 쉬는 자세를 떠나고 돌아오는 구간에서 뺀다(sweep_path).
 /// 지도 상자는 실제보다 크다(튜브 30 mm 폭이 84 × 99 mm): 가운데만 보면 쉬는 턱에 걸친 큰 상자를 놓친다
 const REST_NEAR: f64 = 0.03;
@@ -638,7 +637,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
     let held = |arm: &mut Tcp| -> Result<(bool, f64, f64), String> {
         let load = crate::source::StateReader::connect(&state_addr).and_then(|mut r| r.state_load()).map_err(|e| e.to_string())?.1.unwrap_or(0.0);
         let g = arm.state()?[5];
-        Ok((load >= HOLD_LOAD || g > kin::GRIP_EMPTY_TICK + kin::GRIP_HELD_MARGIN, g, load))
+        Ok((load >= HOLD_LOAD || g > crate::held::grip_empty_tick() + kin::GRIP_HELD_MARGIN, g, load))
     };
     let stop = |s: &str, e: String| fail(s, e, "the arm stands where it stopped with torque on; look at the photo, then pam-arm rest");
     let k = |n: &str| w.iter().position(|x| x.0 == n).unwrap();
@@ -647,6 +646,8 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
     send(&mut arm, &w[k("close")..=k("hold")], false, Some(o.id)).map_err(|e| stop("grasp", e))?;
     let (ok, g0, load) = held(&mut arm).map_err(|e| stop("grasp", e))?;
     if !ok {
+        // 빈손으로 닫힌 것: 그 틱이 오늘의 빈손 닫힘
+        crate::held::save_grip_empty(g0, "pam-arm move closed on nothing");
         let mut b = vec![("open", w[k("down")].1), ("pre", w[k("pre")].1)];
         b.extend(home_ways());
         send(&mut arm, &b, true, None).map_err(|e| stop("home", e))?;
@@ -655,7 +656,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
     send(&mut arm, &w[k("lift")..=k("lift")], false, Some(o.id)).map_err(|e| stop("carry", e))?;
     // 든 뒤 집게가 빈손 닫힘까지 닫혔으면 미끄러져 놓친 것. 조금 더 닫힌 것은 무른 물체가 눌린 것(튜브: 1358 → 1349 로 쥔 채 들림, 손목 사진)
     let g1 = arm.state().map_err(|e| stop("carry", e))?[5];
-    if g1 < g0 - 8.0 && g1 <= SLIP_EMPTY_TICK {
+    if g1 < g0 - 8.0 && g1 <= crate::held::grip_empty_tick() + SLIP_OVER_EMPTY {
         return Err(stop("carry", format!("the object slipped while lifting (gripper tick {g0:.0} → {g1:.0})")));
     }
     send(&mut arm, &w[k("above")..], false, Some(o.id)).map_err(|e| stop("carry", e))?;
@@ -695,6 +696,22 @@ pub fn rest(v: &[String]) -> Result<(), String> {
     let w = if (0..5).all(|k| (s[k] - REST[k]).abs() < 60.0) { home_ways()[2..].to_vec() } else { home_ways() };
     let p = send(&mut arm, &w, true, None)?;
     println!("{}", json!({"ok": true, "ticks": p, "torque": "off"}));
+    Ok(())
+}
+
+/// `pam-arm grip-cal`: 위 자세에서 빈손으로 집게를 닫아 선 틱을 재고(held::GRIP_EMPTY_FILE) 쉬는 자세로(토크 끔)
+pub fn grip_cal(v: &[String]) -> Result<(), String> {
+    let a = crate::source::ArmAddr::from_args(v, crate::source::REAL_ARM)?;
+    let mut arm = Tcp { state: a.state, motion: a.motion, camera: a.camera };
+    let mut shut = UP;
+    shut[5] = kin::GRIP_TICK0;
+    send(&mut arm, &[("up", UP), ("close", shut), ("hold", shut)], false, None)?;
+    let g = arm.state()?[5];
+    let saved = crate::held::save_grip_empty(g, "pam-arm grip-cal");
+    let mut b = vec![("open", UP)];
+    b.extend(home_ways()[2..].to_vec());
+    let p = send(&mut arm, &b, true, None)?;
+    println!("{}", json!({"ok": saved, "empty_close_tick": g, "file": crate::held::GRIP_EMPTY_FILE, "ticks": p, "torque": "off"}));
     Ok(())
 }
 

@@ -297,6 +297,11 @@ fn main() {
         moveto::rest(&v).unwrap_or_else(|e| fail(&e));
         return;
     }
+    // pam-arm grip-cal: 위에서 빈손으로 집게를 닫아 빈손 닫힘 틱을 잼(held::GRIP_EMPTY_FILE)
+    if v.first().map(String::as_str) == Some("grip-cal") {
+        moveto::grip_cal(&v).unwrap_or_else(|e| fail(&e));
+        return;
+    }
     // pam-arm twin <장면> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>]: 쌍둥이 팔 서버(twin.rs)
     if v.first().map(String::as_str) == Some("twin") {
         twin::run(&v, kin::robot_xml()).unwrap_or_else(|e| fail(&e));
@@ -623,6 +628,9 @@ fn main() {
     } else if let Some(arm) = &a.live {
         let live = source::start_live(arm.state.clone(), arm.camera.clone());
         let mut hold = held::RealTracker::new(drive::pad_gaps(&a.robot).unwrap_or_else(|e| fail(&e)));
+        hold.empty_tick = held::grip_empty_tick();
+        eprintln!("grip: empty close at {:.0} ticks", hold.empty_tick);
+        let mut empty_read = std::time::Instant::now();
         let mut last = 0u64;
         let stop = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|sc| {
@@ -663,6 +671,11 @@ fn main() {
             }
             dp.give(depth.as_deref().map(|d| d.as_slice()));
             hold.hold_id = *live.hold_id.lock().unwrap();
+            // 빈손 닫힘 잰 값: 10 초마다 다시 읽음(move 가 빈손 닫힘을 보거나 grip-cal 이 재면 바뀜)
+            if empty_read.elapsed().as_secs() >= 10 {
+                hold.empty_tick = held::grip_empty_tick();
+                empty_read = std::time::Instant::now();
+            }
             match frame(&robot, grip.as_ref(), &mut hold, &mut dp, seq, t, &jpg, &format!("live/{n}"), &kin::ticks_to_rad(&ticks), *live.grip_load.lock().unwrap()) {
                 Ok(f) => {
                     if !w.push(f) {
