@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm move … --then … --then … --go` does several moves in one call: after setting an object down the arm looks at it, plans the next move from there and goes on without resting. When the jaws close on nothing it looks again and grasps once more (`--tries`, default 2).
 - The scene graph says which object a person is carrying: `events.jsonl` gets `moving` and `still`, and `view.json` its present place while it moves.
 - `ondevice` writes `map_points.npz` beside `map_timeline.csv`: the points of the listed objects, in the Dynamic Object Mapping Benchmark's format; the timeline also names each object (`label`).
 - `docs/dynamic_objects.md`: the problem of moved objects and how it is solved, with the state of each part.
@@ -209,7 +210,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The object step on room-size scenes is about 16 times faster (Office, first 150 frames: 588 → 36 ms a frame), with the same map.
 - `pam-arm move` corrects the arm's sag before it closes the jaws: the gripper tip was 12–15 mm from the planned grasp and is about 5 mm from it after one correction (0.3 s).
 - After setting an object down, `pam-arm move` looks at the place it put it (the whole object in the wrist picture, found in 1.5 ms) instead of always looking from one pose, from which a far place was half outside the picture; and it looks with the gripper wide open (2500 ticks), since a half-open jaw hides one eye of the depth camera (depth on 78 % of the picture at 2072 ticks, 95 % at 2500).
-- The README cover GIF is three real moves in one take, recorded as the viewer page shows it, wrist camera included: a white tube, then a white tape roll across the desk and back, each planned in 0.07 to 0.16 s and carried out in 19 to 27 s, every object riding in the jaws on the map and keeping its id.
+- The README cover GIF is three real moves done by one command in one take, recorded as the viewer page shows it, wrist camera included: a white tape roll across the desk and back, then a white tube, 74 s in all, each planned in 0.07 to 0.16 s, every object riding in the jaws on the map and keeping its id.
 - `pam-arm move` plans in milliseconds instead of 18 s: grasp candidates in the same process and a geometric sweep of the whole path instead of physics runs, and the real arm moves faster (pan and wrist 350 ticks/s, shoulder and elbow 200, was 170 for all) ([docs/real-arm.md](docs/real-arm.md#move-an-object)).
 - The SAM 3 point decoder runs its layer norms and element steps as fused kernels with byte-identical masks, 7 % faster.
 - The SAM 3 point grid decodes 14 % faster with byte-identical masks: the last upscaling writes the three masks directly instead of a 288² × 32 feature map.

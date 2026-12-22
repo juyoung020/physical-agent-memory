@@ -34,7 +34,8 @@ Shape from points above the desk (more than 4 mm up):
 ## Move an object (real arm)
 
 ```
-pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <memory folder>] [--arm host:port] [--go]
+pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <memory folder>] [--arm host:port] [--tries n]
+             [--then <object> --to <x> <y> …] [--go]
 pam-arm rest [--arm host:port]
 pam-arm grip-cal [--arm host:port]
 ```
@@ -50,6 +51,8 @@ Needed: the live map (`pam-arm live`) for the objects, the servo server (`pam-ar
 | `--shape` | when the shape guessed from the name is wrong: `ring` is gripped by its rim, `box` and `cyl` across |
 | `--mem` | memory folder, default `data/memory/desk` |
 | `--arm` | servo server, default `127.0.0.1:7755`; `127.0.0.1:17755` is the [twin arm](real-arm.md) |
+| `--then` | another move, with its own object, `--to` and `--shape`; as many as wanted. The arm goes from one to the next without resting |
+| `--tries` | how often to try each move when the jaws close on nothing, default 2: the arm looks at the spot again and grasps where the map then has the object |
 | `--go` | move the arm |
 
 The loop: plan without `--go`; when `ok` is true, run the same line with `--go`; read `map`. With an unchanged map a plan takes about 0.1 s, so trying several places costs nothing.
@@ -64,6 +67,15 @@ $ pam-arm move O13 --to 337 139 --go
 
 (A real run of 2026-12-22, shortened; the answer is one line.)
 
+Several moves in one call:
+
+```
+$ pam-arm move O6 --to 225 50 --then O17 --to 340 140 --then O17 --to 300 220 --go
+{"ok":true,"of":3,"total_s":67.0,"tasks":[{"ok":true,"object":"O6 paper","tries":1,…},{…},{…}]}
+```
+
+Each entry of `tasks` is the answer of one move. The first that fails ends the call: the ones after it are not done, and the arm goes to rest (`arm` says so) unless the servo server stopped it. Without `--go` every move is planned against the map as it is now, so a later move can fail only because an earlier one has not cleared its way yet; with `--go` each is planned when its turn comes.
+
 | Field | Meaning |
 |---|---|
 | `ok` | planned (without `--go`), or carried and set down (with it). It does not say that the map agrees: read `map` |
@@ -74,6 +86,7 @@ $ pam-arm move O13 --to 337 139 --go
 | `tip_off_mm` | with `--go`: how far the gripper tip was from the planned grasp, before and after the sag correction |
 | `clearance_mm`, `closest` | smallest distance on the path and what it is to |
 | `ignored_neighbours` | things that overlap the object on the map (paper under it) and were not checked |
+| `tries` | how many grasps it took |
 | `dir` | folder with the scene and the answer |
 
 On failure `ok` is false (exit code 1), `why` says what happened and `next` what to do. `stage` says where the arm is:
@@ -83,7 +96,7 @@ On failure `ok` is false (exit code 1), `why` says what happened and `next` what
 | `find` | did not move | fix the argument, or start the server that `next` names. `no O…` lists the objects on the map: ids change when the map is cleared |
 | `plan`, "none of … plans passed": … | did not move | `why` names what is in the way and on which part of the path. Another `--to`, farther from that object; or move that object first |
 | `plan`, "no grasp reaches both places": … | did not move | `why` counts the grasps out of reach and the rejected ones. `too wide`: the map holds the object wider than it is, so sweep the desk again; else a goal nearer the arm, or `--shape` |
-| `grasp`, "closed on nothing" | is back at rest, torque off, object not moved on purpose but maybe pushed | let the camera look over the desk again, then retry. The object is usually a few mm from where the map has it |
+| `grasp`, "closed on nothing" (after all `tries`) | is back at rest, torque off, object not moved on purpose but maybe pushed | let the camera look over the desk again, then retry. The object is usually a few mm from where the map has it |
 | `approach`, `grasp`, `carry`, `home` with a stop | **stands where it stopped with the torque on, maybe holding the object** | look at the wrist picture in the viewer, then `pam-arm rest`. `rest` opens the jaws on the way, so a held object falls |
 
 Do not repeat a failed call unchanged: except after a new look at the desk, it ends the same way.

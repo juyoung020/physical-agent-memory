@@ -607,7 +607,7 @@ const liveUni = { on:{ value:0 }, tex:{ value:null }, K:{ value:new THREE.Vector
   held:{ value:0 }, heldC:{ value:new THREE.Vector3() }, heldH:{ value:new THREE.Vector3() } };   // held*: old place of the object just gripped, hidden until the map lifts its points
 const liveUniforms = () => ({ uHeld:liveUni.held, uHeldC:liveUni.heldC, uHeldH:liveUni.heldH, uLive:liveUni.on, uLiveTex:liveUni.tex, uLiveK:liveUni.K, uLiveSz:liveUni.sz, uLiveView:liveUni.view });
 const LIVE_GLSL = `uniform float uHeld; uniform vec3 uHeldC; uniform vec3 uHeldH; uniform float uLive; uniform highp sampler2D uLiveTex; uniform vec4 uLiveK; uniform vec2 uLiveSz; uniform mat4 uLiveView;
-  bool heldCut(vec3 p){ vec3 d = p - uHeldC; return uHeld > 0.5 && abs(d.x) < uHeldH.x + 0.008 && abs(d.y) < uHeldH.y + 0.008 && d.z > min(0.006, 0.4 * uHeldH.z) - uHeldH.z && d.z < uHeldH.z + 0.02; }
+  bool heldCut(vec3 p){ vec3 d = p - uHeldC; return uHeld > 0.5 && abs(d.x) < uHeldH.x + 0.015 && abs(d.y) < uHeldH.y + 0.015 && d.z > min(0.006, 0.4 * uHeldH.z) - uHeldH.z && d.z < uHeldH.z + 0.02; }
   bool liveCut(vec3 p){ if (heldCut(p)) return true; if (uLive < 0.5) return false; vec3 c = (uLiveView * vec4(p, 1.0)).xyz; if (c.z < 0.05) return false;
     vec2 q = floor(vec2(uLiveK.x * c.x / c.z + uLiveK.z, uLiveK.y * c.y / c.z + uLiveK.w) + 0.5); if (q.x < 0.0 || q.y < 0.0 || q.x >= uLiveSz.x || q.y >= uLiveSz.y) return false;
     vec2 t = texture2D(uLiveTex, (q + 0.5) / uLiveSz).rg; return t.g > 0.5 && abs(t.r) > 0.05 && c.z < abs(t.r) + 0.015; }`;
