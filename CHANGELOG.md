@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm move` no longer stops a carry as slipped when a soft object (a tube) is squeezed a little flatter while lifting; only jaws closed to the empty stop (1339–1342 ticks measured today) count as slipped.
 - The live map is told which memory object the arm grasps when `pam-arm move` names it (`GRASP_MEM_ID`), so it no longer takes a nearby object as the one in the gripper (the tape taken for the tube); and `pam-arm move` ignores a mapped box whose edge, not centre, is near the resting gripper.
 - A motion request can name the memory object it grasps or carries (`"hold_id"`), and the servo server's state answers carry it while that request runs; `pam-arm move` sends it on its grasp and carry requests.
 - `pam-arm live` keeps the map's log itself: a new `data/logs/live_ondevice_<unix ms>.log` each start, the newest 20 kept, so restarting the map no longer overwrites the log of the run before.

@@ -32,6 +32,9 @@ const DOWN_S: f64 = 0.8;
 const GRIP_S: f64 = 1.0;
 const HOLD_S: f64 = 0.4;
 const LOOK_S: f64 = 1.0;
+/// 미끄러짐 판정 틱: 빈손으로 닫힌 집게가 서는 자리 + 여유. 2026-12-22 실물에서 빈손 닫힘 네 번이 1339–1342 에 섰다
+/// (kin::GRIP_EMPTY_TICK 1354 는 12-20 패드 때 잰 값)
+const SLIP_EMPTY_TICK: f64 = 1345.0;
 /// 쉬는 집게 끝 둘레(m): 가장자리(가운데 − 긴 변 절반)가 그 안인 지도 물체는 쉬는 자세를 떠나고 돌아오는 구간에서 뺀다(sweep_path).
 /// 지도 상자는 실제보다 크다(튜브 30 mm 폭이 84 × 99 mm): 가운데만 보면 쉬는 턱에 걸친 큰 상자를 놓친다
 const REST_NEAR: f64 = 0.03;
@@ -650,9 +653,9 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
         return Err(fail("grasp", format!("the jaws closed on nothing (tick {g0:.0}, load {load:.0}); the arm is back at rest"), "let the camera see the object again (its place on the map may be off), then retry"));
     }
     send(&mut arm, &w[k("lift")..=k("lift")], false, Some(o.id)).map_err(|e| stop("carry", e))?;
-    // 든 뒤 집게가 더 닫혔으면 미끄러져 놓친 것
+    // 든 뒤 집게가 빈손 닫힘까지 닫혔으면 미끄러져 놓친 것. 조금 더 닫힌 것은 무른 물체가 눌린 것(튜브: 1358 → 1349 로 쥔 채 들림, 손목 사진)
     let g1 = arm.state().map_err(|e| stop("carry", e))?[5];
-    if g1 < g0 - 8.0 {
+    if g1 < g0 - 8.0 && g1 <= SLIP_EMPTY_TICK {
         return Err(stop("carry", format!("the object slipped while lifting (gripper tick {g0:.0} → {g1:.0})")));
     }
     send(&mut arm, &w[k("above")..], false, Some(o.id)).map_err(|e| stop("carry", e))?;
