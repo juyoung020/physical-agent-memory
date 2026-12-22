@@ -333,7 +333,6 @@ const gMap = new THREE.Group(), gObjs = new THREE.Group(), gGraph = new THREE.Gr
 // fixed-base arm: its own group under gRobot (the "Robot" toggle), placed at the streamed base pose; hidden until the first arm pose
 const armGrp = new THREE.Group(); armGrp.matrixAutoUpdate = false; armGrp.visible = false;
 scene.add(gMap, gObjs, gGraph, gWalls, gRobot); gRobot.add(armGrp);
-const gScene = new THREE.Group(); scene.add(gScene);   // 3D map chunks: kept across object redraws, new chunks are appended
 // object held by the gripper: pose.json "grasp" {id, R, p} = its object-frame pose now; view.json object "carry" {R, p} = the pose its box was
 // written at, the loaded points file remembers its own. Its points, box, class box and labels are drawn moved by (now × written⁻¹), every pose
 let grasp = null;   // last pose.json grasp (released: 놓은 뒤에도 carry 없는 view 가 올 때까지 마지막 자세를 유지)
@@ -948,45 +947,8 @@ async function ensurePly(o, src, key) {
   return entry;
 }
 
-// 3D map chunks (scene/c<i>.ply): fetched once each, in order; a new run id clears them
-const sceneChunks = { run:null, geoms:[], next:0, busy:false, merged:0 };
-// every 32 chunks become one geometry (one draw call instead of 32): a live run writes a chunk per second, ~600 in 10 minutes
-function mergeSceneChunks() {
-  const K = 32, gs = sceneChunks.geoms;
-  if (gs.length - sceneChunks.merged < K) return;
-  const part = gs.slice(sceneChunks.merged, sceneChunks.merged + K);
-  let n = 0; for (const g of part) n += g.attributes.position.count;
-  const pos = new Float32Array(n * 3), col = new Uint8Array(n * 3); let o = 0;
-  for (const g of part) { pos.set(g.attributes.position.array, o * 3); col.set(g.attributes.color.array, o * 3); o += g.attributes.position.count; }
-  const m = new THREE.BufferGeometry();
-  m.setAttribute("position", new THREE.BufferAttribute(pos, 3)); m.setAttribute("color", new THREE.BufferAttribute(col, 3, true));
-  for (const c of [...gScene.children]) if (part.includes(c.geometry)) gScene.remove(c);
-  for (const g of part) g.dispose();
-  gs.splice(sceneChunks.merged, K, m); sceneChunks.merged++;
-  addSceneChunk(m);
-}
 // splat size / voxel. A desk map (1 mm voxels) holds one thin layer of points: discs one voxel wide leave gaps between them, 1.5 voxels close them
 const splatK = sp => opt("n_ssize") * (sp && sp.voxel && sp.voxel < 0.005 ? 1.5 : 1);
-function sceneMat() { const sp = view.scene_points; return pointMat({ size:(sp.voxel || 0.02) * splatK(sp), vertexColors:true, square:true, opacity:opt("n_sop"), mono:true }); }
-function addSceneChunk(g) { if (!opt("c_scene")) return; if (!gScene.userData.mat) gScene.userData.mat = sceneMat(); const p = new THREE.Points(g, gScene.userData.mat); p.userData.shared = true; gScene.add(p); }
-// display options changed: rebuild the chunk points with the new material (geometry is reused)
-function rebuildScene() { for (const c of [...gScene.children]) gScene.remove(c); if (gScene.userData.mat) gScene.userData.mat.dispose(); gScene.userData.mat = null; if (view && view.scene_points) for (const g of sceneChunks.geoms) addSceneChunk(g); invalidate(); }
-async function loadSceneChunks(sp) {
-  if (sceneChunks.run !== sp.run) { disposeGroup(gScene); for (const g of sceneChunks.geoms) g.dispose(); Object.assign(sceneChunks, { run:sp.run, geoms:[], next:0, merged:0 }); }
-  if (sceneChunks.busy || sceneChunks.next >= sp.chunks) return;
-  sceneChunks.busy = true; pendingLoads++;
-  const run = sp.run;
-  try {
-    while (sceneChunks.run === run && sceneChunks.next < view.scene_points.chunks) {
-      let g; try { g = await loadPly("/file/" + sp.prefix + sceneChunks.next + ".ply"); } catch (e) { break; }
-      if (sceneChunks.run !== run) { g.dispose(); break; }
-      sceneChunks.geoms.push(g); sceneChunks.next++;
-      addSceneChunk(g); mergeSceneChunks(); invalidate();
-    }
-  } catch (e) {}
-  sceneChunks.busy = false; pendingLoads--; loadDone();
-}
-
 // ---------------- 3D map point chunks ----------------
 // Each chunk holds a few nearby keyframes' points in its own reference pose: int16 xyz in mm, RGB (chunks/<run>/c<id>.bin = u32 n, n × 3
 // int16, n × 3 uint8). A loop closure or leveling moves only the chunk poses: the binary stream sends the chunks whose pose or point
@@ -1134,18 +1096,9 @@ function drawObjects() {  invalidate();
   disposeGroup(gObjs); disposeGroup(gHeldPts); disposeGroup(gHeldBox); disposeGroup(gXray); disposeGroup(gXrayHeld);
   gObjs.visible = true;
   gSub.visible = !!(view && view.scene_points && view.scene_points.submap && opt("c_scene"));
-  if (view && view.scene_points && opt("c_scene")) {   // whole-scene 3D map points (walls, desks, floor)
-    const sp = view.scene_points, mat = () => pointMat({ size:(sp.voxel || 0.02) * splatK(sp), vertexColors:true, square:true, opacity:opt("n_sop"), mono:true });
-    if (sp.submap) {   // pose chunks: the list comes in the binary stream (section 8), else whole from view.json
-      if (!DELTA && sp.submap.list) subFromList(sp.submap);
-      subMat(); gSub.visible = true;
-    } else if (sp.chunks != null) {   // chunked map: only chunks not yet fetched are downloaded and appended to gScene (not rebuilt here)
-      loadSceneChunks(sp);
-    } else {
-      const so = { id:"scene", points:sp };
-      ensurePoints(so); const se = plyCache.get("pscene");
-      if (se && se.geom) { const p = new THREE.Points(se.geom, mat()); p.userData.shared = true; gObjs.add(p); }
-    }
+  if (gSub.visible) {   // map chunks: the list comes in the binary stream (section 8), else whole from view.json
+    if (!DELTA && view.scene_points.submap.list) subFromList(view.scene_points.submap);
+    subMat();
   }
   for (const [id, b] of bodies) { const o = objs.get(id); disposeGroup(b.grp); b.mesh.visible = b.grp.visible = !!(b.T && o && objVisible(o)); }
   const bx = opt("c_boxes") ? [] : null;   // every visible object's box: one merged line set (one draw call), rebuilt only when objects change
@@ -1203,7 +1156,7 @@ function drawObjects() {  invalidate();
   // 다 받을 때까지(길어야 PLY_KEEP_MS) 남겨 지도가 비지 않게 한다. 다시 쌓기 밖에서 떠난 물체 · gone 으로 떠난 물체는 바로 지움
   const now = performance.now(), rb = now - rebuildT < PLY_KEEP_MS; let kept = false;
   for (const [k, e] of plyCache) {
-    if (k === "pscene" || objs.has(+k.slice(1))) { delete e.left; continue; }
+    if (objs.has(+k.slice(1))) { delete e.left; continue; }
     e.left = e.left ?? now;
     if (rb && waiting && k[0] === "p" && e.left >= rebuildT && !offDesk(e) && e.geom && opt("c_points")) {
       const pts = new THREE.Points(e.geom, pointMat({ size:(e.voxel || 0.02) * opt("n_psize"), vertexColors:opt("s_pcolor") === "true colour", color:e.st ?? 0xc83cc8, square:false, front:true }));
@@ -2160,7 +2113,7 @@ function applyView(v) {
   if (selected != null && !objs.has(selected)) selected = null;
   // geometry-relevant signature only: n_obs / last_seen / score change every keyframe and must not rebuild anything
   let sObj = ""; for (const o of view.objects) sObj += o.id + "|" + o.state + "|" + o.pos[0] + "," + o.pos[1] + "," + o.pos[2] + "|" + o.extent[0] + "," + o.extent[1] + "," + o.extent[2] + "|" + (o.points ? o.points.stamp : "") + "|" + (o.shape ? o.shape.stamp : "") + "|" + (o.mesh ? o.mesh.stamp : "") + "|" + (o.pending ? 1 : 0) + "|" + (o.rgbd ? 1 : 0) + "|" + (o.room ?? "") + ";";
-  if (view.scene_points) sObj += "scene|" + (view.scene_points.chunks ?? view.scene_points.stamp) + "|" + view.scene_points.run + "|" + (view.scene_points.surface ? view.scene_points.surface.regions.map(r => r[3] * 1000 + (r[4] || 0)).reduce((a, b) => a + b, 0) : "");
+  if (view.scene_points) sObj += "scene|" + view.scene_points.run;
   // graph: edges compared as text; the trajectory (grows every keyframe in a live run) only by its length, redrawn at most once a second
   const sGraph = JSON.stringify(view.graph.edges || []), sRooms = JSON.stringify(view.rooms), sGrid = JSON.stringify(view.grid);
   const nTraj = (view.graph.nodes || []).length, nowT = performance.now();
@@ -3000,7 +2953,7 @@ function qualToggle(k) {
 // controls
 applyQuality();
 $("c_points").addEventListener("change", () => { pointsAuto = false; });
-for (const id of ["c_points", "c_shape", "n_shop", "c_scene", "n_sop", "n_ssize", "s_pcolor", "n_psize", "c_boxes", "c_cls", "c_struct", "c_gone", "c_ceil"]) $(id).onchange = () => { rebuildScene(); drawObjects(); drawGraph(); };
+for (const id of ["c_points", "c_shape", "n_shop", "c_scene", "n_sop", "n_ssize", "s_pcolor", "n_psize", "c_boxes", "c_cls", "c_struct", "c_gone", "c_ceil"]) $(id).onchange = () => { drawObjects(); drawGraph(); };
 for (const id of ["g_on", "g_objs", "g_thumbs", "g_agents", "g_rooms", "g_intra", "g_inter", "n_objz", "n_h"]) $(id).onchange = drawGraph;
 $("c_mono").onchange = () => invalidate();   // a shader uniform (set every frame): no rebuild
 // Show panel (plan slide 7): switches bound to the same settings as the panel checkboxes
