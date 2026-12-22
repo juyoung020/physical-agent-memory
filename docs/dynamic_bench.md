@@ -8,7 +8,7 @@ unchanged ones in place. Two scenario sets use it:
 - **Office** (Isaac Sim, room scale): the published `static`, `dynamic1`, `dynamic2` sequences.
 - **Desk** (the real SO-101 wrist D435): the same three sequences recorded on our desk, with hand-written ground truth.
 
-Both write `map_timeline.csv` (`frame,obj_id,x,y,z,moving`) into the memory folder, and the benchmark's own scorer
+Both write `map_timeline.csv` (`frame,obj_id,x,y,z,label,moving`) into the memory folder, and the benchmark's own scorer
 (`dynamic-object-mapping score`, Python, installed outside this repository) judges it.
 
 ## Output: `map_timeline.csv`
@@ -18,7 +18,7 @@ current map — objects seen at least 3 times (`KNOWN_OBS`; the viewer waits for
 is already known when the second lap sees it better), not `gone` or `carried`, not a wall, floor or
 ceiling piece (`--structural`) — and writes it whole when it changed (an object added or dropped, or one moved by 5 mm or
 more), or an object's `moving` flag changed. The scorer holds each snapshot until the next one. Positions are the object
-centres in the map frame, metres. `moving` is 1 for an object held by the gripper, and for whatever moves in
+centres in the map frame, metres. `label` is the object's name at that frame (used only by `score --class-check`). `moving` is 1 for an object held by the gripper, and for whatever moves in
 view (below), written at its present place also when it is not in the map yet.
 
 **What moves in view** (`pipeline/src/motion.rs`). A surface point of the present depth frame that lies where a depth frame of
