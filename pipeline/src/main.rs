@@ -17,6 +17,7 @@ mod geom;
 mod graph;
 mod help;
 mod ident;
+mod align;
 mod chunks;
 mod kfstore;
 mod link;
@@ -1472,6 +1473,7 @@ impl Driver {
     /// 장면 하나를 받아 분할 길 일감으로(실시간이면 위치를 바로 뷰어로). --every 차례가 아니거나 늦어 버리면 None
     fn take(&mut self, a: &Args, mut sf: stream::StreamFrame) -> Option<SegJob> {
         let every = a.every;
+        track_speed(&sf);
         track_hold(&sf);
         // 실시간: 받은 장면의 카메라 위치를 분할 · 지도 일을 기다리지 않고 바로 뷰어로(건너뛰는 장면도)
         if let Some(pp) = &self.pose_out {
@@ -1745,6 +1747,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut lat: Vec<[f32; 4]> = vec![]; // 장면 지연(ms): 받음→분할 끝, 분할 끝→본 스레드가 받음, 본 스레드 처리, 받음→본 스레드 끝
     let mut motion = motion::Motion::default(); // 움직이는 것(사람이 옮기는 물체)
     let mut carry: Option<Carry> = None; // 집게가 쥔 물체(팔 입력)
+    let mut seen_faces = align::View::default(); // 고정 팔: 앞 장면들이 쌓은 면
     let mut owners: Option<std::sync::Arc<owned::Owners>> = None; // 점의 임자(고운 지도)
     let mut grip: Option<Unmatched> = None; // 쥐었는데 아직 기억에 없는 물체
     // 물체 정체(등뼈 특징 · 트랙): 스트림은 첫 장면 크기로 바로(정체 스레드가 첫 장면부터 특징을 냄), TUM 은 첫 장면에서
@@ -2069,10 +2072,25 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 pwc[2] - h_now
             };
             // 막 놓았으면 이 장면의 판에 놓은 자리 점까지 담아 바로 낸다(뷰어는 이 판부터 쥔 물체를 따로 그리지 않음)
-            let seen = *HOLD_SEEN.lock().unwrap();
+            let seen = hold_at(t, &stream_fix, z0v);
             mem.clock = t;
             let put = hold_frame(&mut carry, &mut grip, grasp.as_ref(), seen, &r, &pwc, &mut mem, &mut *depth, seq.k, w);
             (write_late, scene_late) = (write_late || put, scene_late || put);
+            // 고정 팔의 카메라 자세(관절값)는 팔 모양에 따라 몇 mm 어긋난다: 물체 · 지도에 넣기 전에 앞서 본 면에 맞춤
+            let (r, pwc) = if map_ok && a.floor_z.is_some() && a.scene_vox <= FINE_VOX && depth.sensor() {
+                let f = seen_faces.fit(&depth, seq.k, w, h, a.max_depth, &|i| !own.is_empty() && slam::stream::self_px(&own, i), &r, &pwc, cam_speed(t));
+                common::info!("장면 맞춤 t {t:.1}: {} {:.1} mm {:.2}° · 짝 {} · 잡음 {:.2} mm · χ² {:.1}{}", if f.ok { "고침" } else { "그대로" }, norm(&f.shift) * 1e3, norm(&f.turn).to_degrees(), f.n, f.noise * 1e3, f.chi, if f.kept { " · 기준" } else { "" });
+                if let Some((gr, gt)) = f.shift_all {
+                    common::info!("지도를 팔 자세들의 평균 자리로 {:.1} mm 옮김", norm(&sub(&add(&mv(&gr, &pwc), &gt), &pwc)) * 1e3);
+                    mem.shift_all(&gr, &gt);
+                    if let Some(p) = pw.as_mut() {
+                        p.lane.push(move |s: &mut PtsSt| s.chunks.shift_all(&gr, &gt));
+                    }
+                }
+                (f.r, f.p)
+            } else {
+                (r, pwc)
+            };
             let had_dets = dets.is_some();
             // 물체 정체: 장면마다 등뼈 특징(분할 없는 장면은 트랙 번호만 옮김), 분할 장면은 마스크마다 트랙 · 생김새
             let idn = ident.get_or_insert_with(|| ident::Ident::new(a.vit.as_deref(), w, h));
@@ -2751,13 +2769,27 @@ const FINE_VOX: f64 = 0.005;
 #[derive(Clone, Copy)]
 struct HoldSeen {
     n: u64,
+    /// 시작한 장면 시각
+    t0: f64,
     open: bool,
     first: (M3, V3),
     last: (M3, V3),
     /// 쥔 첫 · 마지막 장면의 집게 링크 자세(세계)
     link: Option<((M3, V3), (M3, V3))>,
 }
-static HOLD_SEEN: std::sync::Mutex<Option<HoldSeen>> = std::sync::Mutex::new(None);
+/// 최근 쥠들(시작한 차례). 처리 루프는 제 장면 시각까지 시작한 마지막 쥠을 본다([`hold_at`]): 받는 쪽이 앞서 가 있어도(재생) 뒤 쥠과 섞이지 않게
+static HOLD_SEEN: std::sync::Mutex<std::collections::VecDeque<HoldSeen>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+const HOLDS: usize = 64;
+fn hold_at(t: f64, fix: &M3, z0v: f64) -> Option<HoldSeen> {
+    HOLD_SEEN.lock().unwrap().iter().rev().find(|h| h.t0 <= t).map(|h| h.fixed(fix, z0v))
+}
+impl HoldSeen {
+    /// 받은 좌표 → 처리 루프 좌표(수평 맞춤 회전, 바닥 높이)
+    fn fixed(&self, fix: &M3, z0v: f64) -> HoldSeen {
+        let to = |q: &(M3, V3)| (mm(fix, &q.0), sub(&mv(fix, &q.1), &[0.0, 0.0, z0v]));
+        HoldSeen { first: to(&self.first), last: to(&self.last), link: self.link.map(|(a, b)| (to(&a), to(&b))), ..*self }
+    }
+}
 /// 화면에 낸 물체의 자세와 틀 번호(처리한 장면마다)
 type Shown = HashMap<u32, ((M3, V3), u32)>;
 static SHOWN: std::sync::Mutex<Option<std::sync::Arc<Shown>>> = std::sync::Mutex::new(None);
@@ -2793,25 +2825,51 @@ fn quick_pose(h: &HoldSeen, shown: &Shown, id: Option<u32>, t: f64, last: Option
     Some(Quick { flags: 0, t, pose: (mm(&now.0, &q.pose.0), add(&mv(&now.0, &q.pose.1), &now.1)), ..q })
 }
 
-/// 받은 장면 하나의 쥔 물체(없으면 그 쥠을 닫음)를 [`HOLD_SEEN`] 에: 처리 루프와 같은 좌표(POSE_FIX, z0v)
+/// 받은 장면마다의 카메라 자리(시각, 자리): 장면을 찍을 때의 빠르기를 봄
+static CAM_AT: std::sync::Mutex<std::collections::VecDeque<(f64, V3)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+/// 빠르기를 보는 앞 시간(초)
+const SPEED_S: f64 = 0.3;
+
+fn track_speed(sf: &stream::StreamFrame) {
+    let mut q = CAM_AT.lock().unwrap();
+    if q.back().is_some_and(|b| b.0 >= sf.t) {
+        q.clear();
+    }
+    q.push_back((sf.t, sf.p));
+}
+/// 시각 t 의 장면까지 SPEED_S 동안 카메라의 가장 빠른 움직임(m/s). 그보다 앞선 장면은 버린다
+fn cam_speed(t: f64) -> f64 {
+    let mut q = CAM_AT.lock().unwrap();
+    while q.front().is_some_and(|f| f.0 < t - SPEED_S) {
+        q.pop_front();
+    }
+    let Some(now) = q.iter().rev().find(|x| x.0 <= t).copied() else { return f64::INFINITY };
+    q.iter().filter(|x| x.0 < now.0).fold(0.0, |m, x| f64::max(m, norm(&sub(&x.1, &now.1)) / (now.0 - x.0)))
+}
+
+/// 받은 장면 하나의 쥔 물체(없으면 그 쥠을 닫음)를 [`HOLD_SEEN`] 에, 받은 좌표 그대로
 fn track_hold(sf: &stream::StreamFrame) {
-    let Some((fix, z0v)) = *POSE_FIX.lock().unwrap() else { return };
     let mut h = HOLD_SEEN.lock().unwrap();
     match &sf.grasp {
         Some(g) if !sf.lost() => {
-            let (r, p) = (mm(&fix, &sf.r), mv(&fix, &sf.p));
-            let gp = grasp_pose(&r, &[p[0], p[1], p[2] - z0v], g);
-            let link = link::gripper(&sf.joints).map(|(lr, lp)| (mm(&fix, &lr), sub(&mv(&fix, &lp), &[0.0, 0.0, z0v])));
-            match h.as_mut() {
+            let gp = grasp_pose(&sf.r, &sf.p, g);
+            let link = link::gripper(&sf.joints);
+            match h.back_mut() {
                 Some(t) if t.open => {
                     t.last = gp;
                     t.link = t.link.zip(link).map(|(a, b)| (a.0, b));
                 }
-                _ => *h = Some(HoldSeen { n: h.map_or(0, |t| t.n) + 1, open: true, first: gp, last: gp, link: link.map(|l| (l, l)) }),
+                _ => {
+                    let n = h.back().map_or(0, |t| t.n) + 1;
+                    if h.len() == HOLDS {
+                        h.pop_front();
+                    }
+                    h.push_back(HoldSeen { n, t0: sf.t, open: true, first: gp, last: gp, link: link.map(|l| (l, l)) });
+                }
             }
         }
         None => {
-            if let Some(t) = h.as_mut() {
+            if let Some(t) = h.back_mut() {
                 t.open = false;
             }
         }
@@ -2925,7 +2983,8 @@ fn early_pose(pp: &Path, sf: &stream::StreamFrame) -> Option<(M3, [f64; 3])> {
         j["arm"] = json!({"q": sf.joints, "R": fix, "pos": [0.0, 0.0, -z0v], "t": sf.t});
     }
     // 쥔 물체의 자세: 칸 11 로 나감(놓은 뒤에는 처리한 자세가 더 새로우면 그것이 이긴다)
-    if let Some(h) = *HOLD_SEEN.lock().unwrap() {
+    let hold = HOLD_SEEN.lock().unwrap().back().copied();
+    if let Some(h) = hold.map(|h| h.fixed(&fix, z0v)) {
         let id = HELD_VIEW.lock().unwrap().or_else(|| sf.grasp.map(|g| mem_grasp(g, sf.flags).id).filter(|&w| w != slam::stream::GRASP_ANY));
         let mut q = QUICK.lock().unwrap();
         if let Some(shown) = SHOWN.lock().unwrap().clone() {
@@ -5270,7 +5329,7 @@ mod grab_tests {
         let g = slam::stream::Grasp { id: tape, t: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.1] };
         let cam0 = [o[0], o[1], o[2] - 0.1];
         let to = [o[0] + 0.058, o[1] - 0.050, o[2]];
-        let s0 = HoldSeen { n: 1, open: true, first: (i3, o), last: (i3, [o[0] + 0.01, o[1], o[2]]), link: None };
+        let s0 = HoldSeen { n: 1, t0: 0.0, open: true, first: (i3, o), last: (i3, [o[0] + 0.01, o[1], o[2]]), link: None };
         let (mut carry, mut grip, mut depth) = (None, None, Depth::default());
         hold_frame(&mut carry, &mut grip, Some(&g), Some(s0), &i3, &cam0, &mut m, &mut depth, [1.0, 1.0, 0.0, 0.0], 1);
         assert_eq!(carry.as_ref().map(|c| c.id), Some(tape));
