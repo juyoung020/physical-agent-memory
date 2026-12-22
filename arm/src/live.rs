@@ -3,13 +3,56 @@
 //! 이 실행 파일의 `--live --arm <주소> --depth cam --out -`(서보 · 카메라 서버를 읽기만) 표준 출력을 `ondevice` 의 표준 입력에
 //! 바로 잇고(셸 파이프 없음: cmd · PowerShell · bash 어디서나 같음), ondevice 는 책상 값
 //! (`--stream - --scene-vox 0.002 --floor-z −0.015 --min-depth 0.1 --max-depth 1.2 --serve <포트>`)으로 띄운다.
+//! ondevice 의 출력(표준 출력 · 오류)은 화면에 그대로 내면서 `data/logs/live_ondevice_<unix ms>.log` 에도 적는다(누가 어떻게 띄워도
+//! 남게, 가장 최근 KEEP_LOGS 개만 둔다).
 //! 둘 중 하나가 끝나면 다른 쪽도 끝낸다. 끝내기 신호는 ondevice 에 넘겨 기억 폴더를 저장하게 한다. `--` 뒤 인자는 ondevice 에 그대로 붙인다.
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const HELP: &str = "pam-arm live [--arm host:port] [--port 8092] [--bind <addr>] [--out <memory dir>] [--depth cam] [--calib <json>] [-- <ondevice options>]
   live desk map from the real arm: reads the servo server (default 127.0.0.1:7755) and the camera server (port + 1),
-  builds the memory in data/memory/desk and serves the viewer on http://127.0.0.1:8092/ (docs/setup.md, step 5)";
+  builds the memory in data/memory/desk and serves the viewer on http://127.0.0.1:8092/ (docs/setup.md, step 5);
+  the map's output is also written to data/logs/live_ondevice_<unix ms>.log (the newest 20 kept)";
+
+/// 남길 ondevice 로그 수
+const KEEP_LOGS: usize = 20;
+const LOG_DIR: &str = "data/logs";
+
+/// 새 로그 파일을 만들고 오래된 것(가장 최근 keep 개 밖)을 지운다
+fn open_log(dir: &Path, unix_ms: u64, keep: usize) -> std::io::Result<(PathBuf, std::fs::File)> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("live_ondevice_{unix_ms}.log"));
+    let file = std::fs::File::create(&path)?;
+    let mut old: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("live_ondevice_") && n.ends_with(".log")))
+        .collect();
+    // 이름의 시각(같은 자릿수) 순 = 만든 순
+    old.sort_by_key(|p| (p.as_os_str().len(), p.clone()));
+    let n = old.len().saturating_sub(keep);
+    for p in &old[..n] {
+        let _ = std::fs::remove_file(p);
+    }
+    Ok((path, file))
+}
+
+/// 읽은 것을 화면(to)과 로그 파일에 함께 적는 스레드
+fn tee(mut from: impl Read + Send + 'static, mut to: impl Write + Send + 'static, log: std::sync::Arc<std::sync::Mutex<std::fs::File>>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = from.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let _ = to.write_all(&buf[..n]);
+            let _ = to.flush();
+            if let Ok(mut f) = log.lock() {
+                let _ = f.write_all(&buf[..n]);
+            }
+        }
+    })
+}
 
 pub struct Opt {
     pub arm: String,
@@ -88,16 +131,25 @@ pub fn run(v: &[String]) -> Result<(), String> {
     let mut src = src.stdout(Stdio::piped()).spawn().map_err(|e| format!("pam-arm --live: {e}"))?;
     let pipe = src.stdout.take().ok_or("pam-arm --live: no standard output")?;
     let args = ondevice_args(&o);
-    let mut od = match Command::new(&od_exe).args(&args).stdin(Stdio::from(pipe)).spawn() {
+    let unix_ms = (crate::source::now() * 1e3) as u64;
+    let (log_path, log) = open_log(Path::new(LOG_DIR), unix_ms, KEEP_LOGS).map_err(|e| format!("{LOG_DIR}: {e}"))?;
+    let log = std::sync::Arc::new(std::sync::Mutex::new(log));
+    let mut od = match Command::new(&od_exe).args(&args).stdin(Stdio::from(pipe)).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c,
         Err(e) => {
             let _ = src.kill();
             return Err(format!("{}: {e}", od_exe.display()));
         }
     };
+    let _out = tee(od.stdout.take().ok_or("ondevice: no standard output")?, std::io::stdout(), log.clone());
+    let _err = tee(od.stderr.take().ok_or("ondevice: no standard error")?, std::io::stderr(), log.clone());
     let host = o.bind.as_deref().unwrap_or("127.0.0.1");
     eprintln!("pam-arm live: arm {} · memory {} · viewer http://{host}:{}/ (Ctrl-C stops both)", o.arm, o.out.display(), o.port);
     eprintln!("pam-arm live: ondevice {}", args.join(" "));
+    eprintln!("pam-arm live: log {}", log_path.display());
+    if let Ok(mut f) = log.lock() {
+        let _ = writeln!(f, "pam-arm live: unix_ms {unix_ms} · ondevice {}", args.join(" "));
+    }
     // 둘 중 하나가 끝나면 다른 쪽도 끝냄. 끝내기 신호(Ctrl-C · SIGINT · SIGTERM)는 ondevice 에 넘겨 기억 폴더를 저장하게 하고 기다림
     common::sig::install();
     let mut stop_at: Option<std::time::Instant> = None;
@@ -141,5 +193,19 @@ mod tests {
         let o = parse(&v("live --port 8095 --bind 0.0.0.0 -- --embed none")).unwrap();
         assert!(ondevice_args(&o).join(" ").ends_with("--serve 8095 --bind 0.0.0.0 --embed none"));
         assert!(parse(&v("live --nope")).is_err());
+    }
+    #[test]
+    fn logs_keep_the_newest() {
+        let d = std::env::temp_dir().join(format!("pam_live_logs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("other.txt"), "x").unwrap();
+        for t in [1797000000001u64, 1797000000002, 1797000000003] {
+            open_log(&d, t, 2).unwrap();
+        }
+        let mut names: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["live_ondevice_1797000000002.log", "live_ondevice_1797000000003.log", "other.txt"]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
