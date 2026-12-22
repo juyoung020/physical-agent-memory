@@ -338,7 +338,7 @@ pub fn thread_role(r: Role) {
     common::prof::track_thread();
 }
 
-/// 작업 풀(rayon 전역 풀 하나, `--pool N` 일꾼, 기본 3): 펼치기(par_iter)와 줄 일(점 · 뷰 · 기록 · 사진 벡터 · 다시 쌓기)이 모두 여기서.
+/// 작업 풀(rayon 전역 풀 하나, `--pool N` 일꾼, 기본 3 · --tum 은 8): 펼치기(par_iter)와 줄 일(점 · 뷰 · 기록 · 사진 벡터 · 다시 쌓기)이 모두 여기서.
 /// 코어는 점 역할 묶음(기본: 처리 루프 코어를 뺀 나머지), nice 0(긴 줄 일은 그 일 동안만 낮춤). `set_layout` 뒤에 한 번 부른다
 pub fn start_pools(n: usize) {
     let (_, mask) = layout(Role::Points);

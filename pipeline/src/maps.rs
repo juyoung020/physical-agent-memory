@@ -2019,26 +2019,32 @@ impl Memory {
         // 이 장면에 검출된 물체 상자(이름 · 중심 · 크기): 검출이 닿은 자리의 물체는 사라지지 않는다(모델 깊이가 가까이서 물체를 몇 cm 밀어
         // 놓아 검출이 옆 조각에 붙어도, 그 자리에 물체가 보였다)
         let det: Vec<(String, V3, V3)> = objs.iter().filter(|o| seen.contains(&o.id)).map(|o| (o.name.clone(), o.pos, o.extent)).collect();
-        // 칸마다 판정(칸 키, 상자 안, 빔이면 true · 닿음이면 false)
-        let mut cls: Vec<(u64, bool, bool, bool)> = Vec::new();
-        // 이 장면에 빈 자리 증거가 늘어난 물체(빠른 사라짐 후보)
-        let mut emptied: Vec<usize> = vec![];
-        for (oi, o) in objs.iter_mut().enumerate() {
+        // 재기는 물체끼리 상관없어 나란히, 판정 · 칸 지우기는 아래에서 차례대로.
+        // cls: 칸마다 판정(칸 키, 상자 안, 빔이면 true · 닿음이면 false)
+        struct Gaze {
+            cls: Vec<(u64, bool, bool, bool)>,
+            nv: usize,
+            nc: usize,
+            low: usize,
+            low_past: f64,
+            low_gap: f64,
+        }
+        let gaze = |o: &Obj| -> Option<Gaze> {
             if o.off_desk() || o.carry.is_some() || o.n_obs < ABSENT_MIN_OBS {
-                continue;
+                return None;
             }
             // 중심이 카메라 앞 범위 밖이거나 상자 반지름만큼 넓힌 화면 밖이면 볼 것도 없다
             let c = to_cam(&o.pos);
             if c[2] < crate::depth::NEAR || c[2] > 4.0 {
-                continue;
+                return None;
             }
             let (cu, cv) = px(&c);
             let rad = 0.5 * crate::geom::norm(&o.extent) * k[0] / c[2];
             if cu < -rad || cu > wf + rad || cv < -rad || cv > hf + rad {
-                continue;
+                return None;
             }
             // 물체 칸(평균 점)마다 가림 · 닿음 · 빔. 상자(10–90 % 폭 + 1 cm) 안의 칸만 물체 전체 판정에 쓴다(마스크 번짐 · 튄 깊이 점 빼기)
-            cls.clear();
+            let mut cls: Vec<(u64, bool, bool, bool)> = Vec::new();
             let half = o.extent.map(|e| 0.5 * e + 0.01);
             // 화면 안 칸 수 · 그 가운데 침입체 화소에 덮인 칸 수
             let (mut nv, mut nc) = (0usize, 0usize);
@@ -2097,6 +2103,13 @@ impl Memory {
                 cls.push((ck, inbox, past, behind));
             }
             let (low_past, low_gap) = (past_um as f64 * 1e-6, gap_um as f64 * 1e-6);
+            Some(Gaze { cls, nv, nc, low, low_past, low_gap })
+        };
+        let gazes: Vec<Option<Gaze>> = objs.par_iter().map(gaze).collect();
+        // 이 장면에 빈 자리 증거가 늘어난 물체(빠른 사라짐 후보)
+        let mut emptied: Vec<usize> = vec![];
+        for (oi, (o, g)) in objs.iter_mut().zip(gazes).enumerate() {
+            let Some(Gaze { cls, nv, nc, low, low_past, low_gap }) = g else { continue };
             let free = cls.iter().filter(|c| c.1 && c.2).count();
             let n = cls.iter().filter(|c| c.1).count();
             // 센서 깊이로 빈 자리가 뚜렷하면 옆 물체 상자가 귀퉁이만 닿은 것은 그 물체를 본 것이 아니다(조금 옮긴 물체의 새 상자가 옛 상자와 겹침):

@@ -275,7 +275,10 @@ fn ways(robot: &Robot, cand: &Value, from: [f64; 2], to: [f64; 2], turn: f64) ->
     let rz: M3 = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
     let r2 = kin::mm(&rz, &base.r);
     let rel = kin::mv(&rz, [base.p[0] - from[0], base.p[1] - from[1], 0.0]);
-    let at = [to[0] + rel[0], to[1] + rel[1], base.p[2]];
+    // 닫는 턱은 물체를 고정 턱에 닿을 때까지 민다: 쥔 물체는 계획한 자리보다 닫는 축(고정 → 움직이는 턱) 반대로 턱 여유만큼 가 있다.
+    // 그만큼 더 가서 놓는다(실물 2026-12-22, 33 번: 놓인 자리가 닫는 축으로 10–20 mm 치우치고 옆으로는 몇 mm)
+    let slid = slide(cand).map_or([0.0; 3], |d| kin::mv(&rz, d));
+    let at = [to[0] + rel[0] + slid[0], to[1] + rel[1] + slid[1], base.p[2]];
     // 턱이 책상을 긁지 않게 2 mm 위에서 닫는다
     let (down, e0) = ik(robot, up(base.p, 2.0), &base.r, &g0);
     let (lift, e1) = ik(robot, up(base.p, 2.0 + LIFT), &base.r, &down);
@@ -515,9 +518,17 @@ fn segment(dest: &str, phase: u8) -> ([i32; 2], f64, i32) {
         (1, "lift" | "lower") => ([0, 1], PAD_DESK, 0),
         (1, "above") => ([0, 1], 0.0, 0),
         (1, _) => ([0, 1], PAD_DESK, -1),
-        (_, "back") => ([0, -1], PAD_DESK, -1),
+        // 놓은 물체에는 고정 턱이 붙어 있다: 곧게 위로 물러나는 동안은 뺀다
+        (_, "back") => ([0, 1], PAD_DESK, -1),
         _ => ([0, -1], 0.0, -1),
     }
+}
+
+/// 닫을 때 물체가 고정 턱 쪽으로 밀리는 만큼을 되돌리는 옮김(m, 책상 위 방향): 닫는 축 × 턱 여유
+fn slide(cand: &Value) -> Option<V3> {
+    let u = cand["close_dir"].as_array().filter(|a| a.len() == 3)?;
+    let m = cand["margin_mm"].as_f64()? / 1e3;
+    Some([u[0].as_f64()? * m, u[1].as_f64()? * m, 0.0])
 }
 
 /// 경유점 목록 → 스윕 경로(모델 관절각)와 구간 이름
@@ -1173,6 +1184,13 @@ mod tests {
     }
 
     #[test]
+    fn slide_is_the_jaw_margin_along_the_closing_axis() {
+        let d = slide(&json!({"close_dir": [0.0, -1.0, 0.0], "margin_mm": 15.0})).unwrap();
+        assert!((d[1] + 0.015).abs() < 1e-9 && d[0] == 0.0 && d[2] == 0.0);
+        assert!(slide(&json!({"margin_mm": 15.0})).is_none());
+    }
+
+    #[test]
     fn times_keep_the_joint_speed() {
         let w: Vec<Way> = vec![("pre", [2387.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0]), ("close", [2387.0, 1300.0, 2800.0, 2810.0, 2072.0, 1333.0])];
         let t = timed(&[2047.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0], &w);
@@ -1190,12 +1208,12 @@ mod tests {
         let w: Vec<Way> = names.iter().map(|n| (*n, UP)).collect();
         let (p, seg) = sweep_path(&robot, &w, -1);
         assert_eq!(seg[3], "pre → down");
-        // 잡기 전: 놓인 대상(1)만 뺌, 쥔 동안: 둘 다 빼고 들 때 대상(0)을 집게에 매닮, 놓은 뒤: 옛 자리 대상(0)만 뺌
+        // 잡기 전: 놓인 대상(1)만 뺌, 쥔 동안: 둘 다 빼고 들 때 대상(0)을 집게에 매닮, 놓고 곧게 물러나는 동안 둘 다, 그 뒤: 옛 자리 대상(0)만 뺌
         assert_eq!((p.skip[3], p.carry[3], p.pad_desk[3]), ([1, -1], -1, PAD_DESK));
         assert_eq!((p.skip[6], p.carry[6]), ([0, 1], 0));
         assert_eq!((p.skip[7], p.carry[7], p.pad_desk[7]), ([0, 1], 0, 0.0));
         assert_eq!((p.skip[9], p.carry[9]), ([0, 1], -1));
-        assert_eq!((p.skip[10], p.skip[13]), ([0, -1], [0, -1]));
+        assert_eq!((p.skip[10], p.skip[13]), ([0, 1], [0, -1]));
         // 쉬는 자세를 떠나고 돌아오는 구간은 턱이 책상에 얹혀도 된다
         assert_eq!((p.pad_desk[0], p.pad_desk[1], p.pad_desk[13]), (PAD_DESK, 0.0, PAD_DESK));
     }
