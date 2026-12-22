@@ -244,6 +244,9 @@ What changed: photos carry the camera driver's capture time (the joint angles we
 looking (half open it covered one eye of the depth camera), and the fit no longer counts depth holes and rarely seen edge points
 against a good view. Tape and tube only; one map position was 34 mm off although the object's shape was right.
 
+**Fitting every view to the ones before it** (calibration of 2026-12-22, prior 2 mm): the tape ring over a scan (`chain3`) measured 92.0 mm across with a 7.8 mm wall without the fit and 92.1 / 7.9 with it. In simulated `clutter` and `mix1` the fit alone adds 0.56 and 0.58 mm (rms) to exact poses, and poses disturbed by 2 mm per axis stay as wrong (1.08-1.78 mm before, 1.16-1.76 after, three seeds each). With a wider prior (5 mm) it lost objects in `clutter`: 16 of 18 found.
+Two limits of that test: the sweeps never stop, so moving frames were taken as exact in time; and it measures each view against the whole scene, not how well views of one spot agree. Views therefore go in at the arm's own poses.
+
 ## 7. Time to measure
 
 | all three sequences | wall time |

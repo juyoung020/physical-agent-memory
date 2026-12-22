@@ -642,20 +642,6 @@ impl ChunkMap {
         n
     }
 
-    /// 지도 전체를 x → r x + t 로
-    pub fn shift_all(&mut self, r: &M3, t: &V3) {
-        self.close_last();
-        let to = |p: &(M3, V3)| (mm(r, &p.0), add(&mv(r, &p.1), t));
-        for c in &mut self.chunks {
-            (c.r, c.p) = to(&(c.r, c.p));
-            c.pose_ver += 1;
-        }
-        if let Some((_, kr, kp)) = &mut self.last_kf {
-            (*kr, *kp) = to(&(*kr, *kp));
-        }
-        self.dedupe();
-    }
-
     /// 자세를 고친 뒤 세계 칸을 처음부터 다시 셈(청크 id 차례): 청크마다 표면 점 전부를 앞 청크들이 찬 곳에 대어 다시 거른다.
     /// 이어지기 전 새 지도(임시 위치)로 넣은 점이 이어진 뒤 옛 점과 겹치면 한 벌만 남고, 옛 자세로 막혔던 점은 막던 청크가 옮겨 가면 되살아남
     fn dedupe(&mut self) {
