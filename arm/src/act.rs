@@ -199,24 +199,88 @@ fn pct(v: &mut [f64], f: f64) -> f64 {
     *v.select_nth_unstable_by(k, |a, b| a.partial_cmp(b).unwrap()).1
 }
 
-/// 기억 폴더의 물체들(사라진 것 빼고). floor_z = ondevice `--floor-z`
+/// 실시간 지도(`pam-arm live`)가 도는 기억 폴더인가: 뷰어 주소. `live.rs` 가 폴더 옆 `<폴더>.live` 에 적고 끝날 때 지운다
+pub fn live_file(mem: &Path) -> std::path::PathBuf {
+    let mut p = mem.as_os_str().to_owned();
+    p.push(".live");
+    p.into()
+}
+
+/// 기억 폴더의 파일 하나. 실시간 지도가 돌고 있으면 그 뷰어에서(메모리의 지금 판, 0.5 ms), 아니면 디스크에서.
+/// 디스크에는 몇 초에 한 번만 저장되므로(실물: 놓은 물체가 파일에 나타나기까지 6 초), 도는 동안 파일을 읽으면 늘 늦은 지도를 본다
+struct Source<'a> {
+    mem: &'a Path,
+    addr: Option<String>,
+}
+
+impl<'a> Source<'a> {
+    fn new(mem: &'a Path) -> Source<'a> {
+        let addr = std::fs::read_to_string(live_file(mem)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["viewer"].as_str().map(String::from));
+        let mut s = Source { mem, addr };
+        // 지도가 죽으며 파일이 남았으면 디스크로
+        if s.addr.is_some() && s.http("view.json").is_none() {
+            s.addr = None;
+        }
+        s
+    }
+
+    fn http(&self, rel: &str) -> Option<Vec<u8>> {
+        use std::io::{Read, Write};
+        let t = std::time::Duration::from_secs(2);
+        let mut c = std::net::TcpStream::connect_timeout(&self.addr.as_ref()?.parse().ok()?, t).ok()?;
+        c.set_read_timeout(Some(t)).ok()?;
+        c.write_all(format!("GET /file/{rel} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", self.addr.as_ref()?).as_bytes()).ok()?;
+        let mut b = vec![];
+        c.read_to_end(&mut b).ok()?;
+        http_body(&b)
+    }
+
+    fn read(&self, rel: &str) -> Option<Vec<u8>> {
+        match self.addr {
+            Some(_) => self.http(rel),
+            None => std::fs::read(self.mem.join(rel)).ok(),
+        }
+    }
+}
+
+/// HTTP 답에서 200 의 몸(Content-Length 만큼 다 온 것만)
+fn http_body(b: &[u8]) -> Option<Vec<u8>> {
+    let h = b.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&b[..h]).ok()?;
+    if head.split_whitespace().nth(1)? != "200" {
+        return None;
+    }
+    let n = head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok()))?;
+    let body = &b[h + 4..];
+    (body.len() >= n).then(|| body[..n].to_vec())
+}
+
+/// 기억 폴더의 물체들(사라진 것 빼고). floor_z = ondevice `--floor-z`. 실시간 지도가 도는 폴더면 지금 판([`Source`])
 pub fn load(mem: &Path, floor_z: f64) -> Result<Vec<Obj>, String> {
-    let vp = mem.join("view.json");
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(&vp).map_err(|e| format!("{}: {e}", vp.display()))?).map_err(|e| e.to_string())?;
-    let mut out = vec![];
-    for o in v["objects"].as_array().ok_or("view.json 에 objects 없음")? {
+    use rayon::prelude::*;
+    let src = Source::new(mem);
+    let v: Value = match src.addr {
+        Some(_) => serde_json::from_slice(&src.read("view.json").ok_or("the live map's viewer did not answer")?),
+        None => {
+            let vp = mem.join("view.json");
+            serde_json::from_str(&std::fs::read_to_string(&vp).map_err(|e| format!("{}: {e}", vp.display()))?)
+        }
+    }
+    .map_err(|e| e.to_string())?;
+    // 물체마다 모양 파일을 읽으므로 함께
+    let got: Vec<Option<Obj>> = v["objects"].as_array().ok_or("view.json 에 objects 없음")?.par_iter().map(|o| {
         let state = o["state"].as_str().unwrap_or("").to_string();
         // 책상 위에 없는 물체(사라짐 · 사람이 들고 감)는 잡기 후보가 아님
         if state == "gone" || state == "carried" {
-            continue;
+            return None;
         }
         let f3 = |k: &str| -> Option<[f64; 3]> { let x = o[k].as_array()?; Some([x[0].as_f64()?, x[1].as_f64()?, x[2].as_f64()?]) };
-        let (Some(id), Some(pos), Some(ext)) = (o["id"].as_u64(), f3("pos"), f3("extent")) else { continue };
+        let (Some(id), Some(pos), Some(ext)) = (o["id"].as_u64(), f3("pos"), f3("extent")) else { return None };
         // 모양: 물체 메시(완성 + 믿을 만한 관측으로 짠 닫힌 면)의 꼭짓점, 없으면 관측 점(모델 깊이 번짐 포함)
         let read = |k: &str| -> Vec<V3> {
             o[k]["path"]
                 .as_str()
-                .and_then(|r| std::fs::read(mem.join(r)).ok())
+                .and_then(|r| src.read(r))
                 .map(|b| ply_points(&b).into_iter().map(|p| [p[0], p[1], p[2] + floor_z]).filter(|p| p[2] > kin::DESK_Z + 0.004).collect())
                 .unwrap_or_default()
         };
@@ -240,9 +304,9 @@ pub fn load(mem: &Path, floor_z: f64) -> Result<Vec<Obj>, String> {
             from_mesh,
             outline: vec![],
         };
-        out.push(shape(base, &pts, 30));
-    }
-    Ok(out)
+        Some(shape(base, &pts, 30))
+    }).collect();
+    Ok(got.into_iter().flatten().collect())
 }
 
 /// 시뮬 장면의 진짜 물체(메쉬 꼭짓점으로 모양을 잰다). id = 장면 파일의 물체 순서
@@ -1456,4 +1520,19 @@ pub fn carry_path(robot: &Robot, rd: &Renderer, a: [f64; 6], b: [f64; 6], objs: 
         }
     }
     Err(format!("옮기기 길이 높은 끝 위 {} mm 까지 올려도 닿음(또는 못 오름): {}", CARRY_UP[CARRY_UP.len() - 1] * 1000.0, first.unwrap_or(Value::Null)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 뷰어 답: 200 이고 다 온 것만
+    #[test]
+    fn http_answers_are_taken_whole() {
+        let b = |t: &str| http_body(t.as_bytes()).map(|x| String::from_utf8(x).unwrap());
+        assert_eq!(b("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello"), Some("hello".into()));
+        assert_eq!(b("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello"), None);
+        assert_eq!(b("HTTP/1.1 404 Not Found\r\nContent-Length: 1\r\n\r\nx"), None);
+        assert_eq!(live_file(Path::new("data/memory/desk")), Path::new("data/memory/desk.live"));
+    }
 }

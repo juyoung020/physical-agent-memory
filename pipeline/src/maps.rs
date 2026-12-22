@@ -648,6 +648,8 @@ pub struct Obj {
     pub moved_from: Option<V3>,
     /// 옮겨짐 잇기 때 옛 물체의 상태(carried = 손이 들고 감 · gone = 안 보는 새 사라짐), 잇지 않았으면 ""
     pub moved_by: &'static str,
+    /// 지금 움직이는 자리(사람이 옮기는 중, motion.rs), 가만히 있으면 None
+    pub moving: Option<V3>,
     /// 앞 자리들에서 잰 크기([`size_of`] 차례, 축마다 가장 큰 값): 새 자리에서 일부만 보여도 줄지 않는다. 옮긴 적이 없으면 0
     pub known: [f64; 3],
     /// 물체 틀 → 세계. 움직인 적이 없으면 [`HERE`]
@@ -1097,7 +1099,7 @@ impl Memory {
                 let g = gcell(&c);
                 self.objs.push(Obj {
                     id, name: name.into(), votes: FastMap::default(), score: 0.0, n_obs: 0, first_pos: c, pos: c,
-                    extent: ext, last_seen: stamp, first_t: stamp, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_by: "", known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
+                    extent: ext, last_seen: stamp, first_t: stamp, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_by: "", moving: None, known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
                     crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![], nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
                     mdirty: true, solid: Default::default(), emb: None, gallery: vec![], gcell: g, look_seg: 0, seen_c: c, seen_t: stamp,
                     views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), restored: None,
@@ -1344,7 +1346,7 @@ impl Memory {
         votes.insert(name.to_string(), score.max(0.01));
         let state = if state == "seen" { "seen" } else { "gone" };
         self.objs.push(Obj {
-            id, name: name.into(), votes, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
+            id, name: name.into(), votes, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", moving: None, known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
             crop: None, crop_area: 0, crop_name: name.into(), crop_ver: 0, dirty: true, stamp: 1, n_pts: pts.len(), crop_saved: 0, cells_saved: pts.len(), saved_t: 0.0, last_seg: RESTORED_SEGS[APART_N - 1], segs: RESTORED_SEGS.to_vec(), nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
             mdirty: false, solid: Default::default(), emb, gallery, gcell: g, look_seg: RESTORED_SEGS[APART_N - 1], seen_c: pos, seen_t: 0.0,
             views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), restored: Some(std::sync::Arc::new(saved)),
@@ -2085,7 +2087,7 @@ impl Memory {
         for v in (4..h).step_by(8) {
             for u in (4..w).step_by(8) {
                 let z = depth.at(v * w + u) as f64;
-                if !(0.1..4.0).contains(&z) {
+                if !(crate::depth::NEAR..4.0).contains(&z) {
                     continue;
                 }
                 let pc = [(u as f64 - k[2]) / k[0] * z, (v as f64 - k[3]) / k[1] * z, z];
@@ -2112,7 +2114,7 @@ impl Memory {
             }
             // 중심이 카메라 앞 범위 밖이거나 상자 반지름만큼 넓힌 화면 밖이면 볼 것도 없다
             let c = to_cam(&o.pos);
-            if c[2] < 0.1 || c[2] > 4.0 {
+            if c[2] < crate::depth::NEAR || c[2] > 4.0 {
                 continue;
             }
             let (cu, cv) = px(&c);
@@ -2135,7 +2137,7 @@ impl Memory {
                 }
                 let p = [0, 1, 2].map(|j| cv.sum[j] as f64 / cv.n as f64);
                 let pc = to_cam(&p);
-                if pc[2] < 0.1 || pc[2] > 4.0 {
+                if pc[2] < crate::depth::NEAR || pc[2] > 4.0 {
                     continue;
                 }
                 let (u, v) = px(&pc);
@@ -4812,5 +4814,30 @@ mod tests {
         let o = &m.objs[m.at[&a] as usize];
         assert!((o.pos[1] + 0.057).abs() < 0.01, "치약 자리 {:?}", o.pos);
         assert_eq!(m.update("toothpaste", 0.9, &tube(-0.052), 0.3, 2.0, 1, crop, None, Some(&hint)), a);
+    }
+
+    #[test]
+    fn an_object_nearer_than_the_sensor_measures_is_not_taken_away() {
+        // 집으러 내려가는 손목 카메라: 0.13 m 앞의 물체가 깊이에서 사라지고 책상만 보임(cover_white2_grasp 의 테이프 고리)
+        let pts: Vec<(V3, [u8; 3])> = (0..400).map(|i| ([0.27 + 0.003 * (i % 20) as f64, -0.03 + 0.003 * (i / 20) as f64, 0.03], [200; 3])).collect();
+        let run = |z: f64| {
+            let mut m = Memory::new(0.006, 0.02);
+            for k in 0..6 {
+                m.n_seg += 1;
+                m.update("tape", 0.9, &pts, 0.3, k as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            }
+            m.refresh(0);
+            let cells = m.objs[0].cells.len();
+            for i in 0..12 {
+                let cam = [0.27 + 0.02 * (i % 4) as f64, 0.0, z];
+                let crate::depth::Depth::M(d) = ray_depth(&cam, &[], 0.0, 1) else { unreachable!() };
+                let d = crate::depth::Depth::Raw { d: d.iter().map(|z| (z * 1000.0) as u16).collect::<Vec<_>>().into(), per_m: 1000.0, model: false };
+                m.n_seg += 1;
+                m.check_missing(&HashSet::new(), TK, &DOWN, &cam, &d, TW, TH, 0.0, None, 10.0 + i as f64);
+            }
+            (m.objs[0].off_desk(), m.objs[0].absent, m.objs[0].cells.len() == cells)
+        };
+        assert_eq!(run(0.16), (false, 0.0, true));
+        assert!(run(0.35).0, "잴 수 있는 거리에서 비어 보이면 치운 것");
     }
 }

@@ -22,6 +22,14 @@ const VOX: f64 = 0.001;
 const KEEP_LOGS: usize = 20;
 const LOG_DIR: &str = "data/logs";
 
+/// 도는 동안만 있는 `<기억 폴더>.live`
+struct LiveFile(PathBuf);
+impl Drop for LiveFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// 새 로그 파일을 만들고 오래된 것(가장 최근 keep 개 밖)을 지운다
 fn open_log(dir: &Path, unix_ms: u64, keep: usize) -> std::io::Result<(PathBuf, std::fs::File)> {
     std::fs::create_dir_all(dir)?;
@@ -147,6 +155,10 @@ pub fn run(v: &[String]) -> Result<(), String> {
     let _out = tee(od.stdout.take().ok_or("ondevice: no standard output")?, std::io::stdout(), log.clone());
     let _err = tee(od.stderr.take().ok_or("ondevice: no standard error")?, std::io::stderr(), log.clone());
     let host = o.bind.as_deref().unwrap_or("127.0.0.1");
+    // 옮기기 도구가 디스크가 아니라 지금 지도를 읽게 뷰어 주소를 알림(act::Source). 끝나면 지움
+    let near = if host == "0.0.0.0" { "127.0.0.1" } else { host };
+    let live = LiveFile(crate::act::live_file(&o.out));
+    let _ = std::fs::write(&live.0, serde_json::json!({"viewer": format!("{near}:{}", o.port), "pid": od.id()}).to_string());
     eprintln!("pam-arm live: arm {} · memory {} · viewer http://{host}:{}/ (Ctrl-C stops both)", o.arm, o.out.display(), o.port);
     eprintln!("pam-arm live: ondevice {}", args.join(" "));
     eprintln!("pam-arm live: log {}", log_path.display());

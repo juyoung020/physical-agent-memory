@@ -28,17 +28,51 @@ sequence: 7 moved, 7 removed, 6 added, 1 swapped. In `dynamic2` the moves happen
 
 | metric | static | dynamic1 | dynamic2 |
 |---|---|---|---|
-| static objects P / R / F1 | open | open | open |
-| change detection P / R / F1 | n/a | open | open |
-| moved / removed / added / swapped | n/a | open | open |
-| false changes | open | n/a | n/a |
-| moving objects P / R / F1 | n/a | n/a | 0.803 / 0.720 / 0.759 (TP 175, FP 43, FN 68) |
+| static objects P / R / F1 | 0.862 / 0.823 / 0.842 (TP 116, FP 18, FN 25) | 0.833 / 0.816 / 0.825 (102, 20, 23) | 0.833 / 0.816 / 0.825 (102, 20, 23) |
+| change detection P / R / F1 | n/a | 0.333 / 0.524 / 0.407 (11, 22, 10) | 0.343 / 0.571 / 0.429 (12, 23, 9) |
+| moved / removed / added / swapped, found | n/a | 2/7 · 4/7 · 5/6 · 0/1 | 2/7 · 4/7 · 6/6 · 0/1 |
+| moved / removed / added / swapped, false | n/a | 1 · 7 · 14 · 0 | 1 · 8 · 14 · 0 |
+| false changes | 4 | n/a | n/a |
+| moving objects P / R / F1 | n/a | n/a | 0.792 / 0.720 / 0.754 (175, 46, 68) |
 | moving false alarms (frames) | 6 | 12 | n/a |
-| class check (names must match too) | open | open | open |
-| reaction time per change | open | open | open |
+| class check: static F1 · change F1 (names must match too) | 0.290 · n/a | 0.236 · 0.211 | 0.243 · 0.205 |
+| reaction time, median of the found changes | n/a | 20.8 s | 17.1 s |
 
-The two moving rows come from the moving-surface rule alone, run without segmentation; its constants were chosen on release v1 and
-not changed for v2.
+All three sequences together: static F1 0.831, change F1 0.418 (P 0.338, R 0.548), overall (harmonic mean of the two) 0.556.
+
+- Build 06964b8, one run, same options for all sequences: every third frame, RADIO → SAM 3 masks from the stored segmentation,
+  sensor-depth rules on, `map_points.npz` submitted, no filter for background objects. Without the points: static F1 0.713, change
+  F1 0.393, overall 0.507.
+- With the sensor-depth rules off: static F1 0.859, change F1 0.373, moved 0/14 instead of 4/14. The rules find moves and cost
+  static precision (0.904 → 0.843, mostly objects where there is none).
+- Reaction time counts from the first frame in which any part of the change is visible, also far away.
+- Class check uses our own names without a list of synonyms.
+- The constants of the moving rule and the "known from the 3rd observation" rule were picked on release v1, which is the same office.
+
+### Where the changes are lost (v2)
+
+One stage repaired alone, the others as they are, of 21 changes each:
+
+| | dynamic1 | dynamic2 |
+|---|---|---|
+| found now | 11 | 12 |
+| 1 every object on its own in the map | 12 | 13 |
+| 2 old place judged empty | 12 | 13 |
+| 3 old record kept until the link | 12 | 13 |
+| 4 old and new linked, to the right object | 18 | 18 |
+| all | 21 | 21 |
+
+These are upper limits: they assume that a repaired stage works for every object. The stage check counts one change per sequence as
+passed that the scorer does not accept, so a stage that repairs nothing shows 12 and 13.
+
+False changes (22 in `dynamic1`, 23 in `dynamic2`, 4 in `static`), by the true object under them:
+
+| | dynamic1 | dynamic2 | static |
+|---|---|---|---|
+| one half of a real move or swap that was not linked | 9 | 9 | 0 |
+| fragment of a moved object, or a wrong link | 2 | 3 | 0 |
+| unchanged object in several pieces, or under a new id | 8 | 8 | 3 |
+| no true object there | 3 | 3 | 1 |
 
 ### Release v1 (24 changes, objects from 400 px)
 
@@ -54,10 +88,11 @@ Scores of v1 and v2 are not comparable (glass, visibility limit and changes diff
 | swapped | n/a | 0/6 | 0/6 |
 | false changes | 54 | n/a | n/a |
 
-Two conditions held these scores down and are part of every v1 number:
+Three conditions held these scores down and are part of every v1 number:
 
 - The benchmark's exact depth entered as model depth, so the rules for sensor depth were off: a removed object needed 6 empty views
   instead of 3, and the fast relink of a moved object never ran.
+- About 10 s after the start the whole map was replaced by an empty one, so objects seen only at the beginning were missing in lap 1.
 - No object points (`map_points.npz`) were submitted, which the scorer uses to credit touching objects and to set wall pieces aside.
 
 ### Where the changes are lost (v1 `dynamic2`, one by one)
@@ -84,12 +119,14 @@ Rule: a surface that appears where depth saw empty space within the last 1.5 s i
 | chaining detections by place (v1) | 0.058 | 0.046 | 0.051 | 165 |
 | surface in space seen empty (v1) | 0.907 | 0.670 | 0.771 | 0 |
 | the same rule and constants on v2 | 0.803 | 0.720 | 0.759 | 6 |
+| the same with masks: movers named by map object | 0.792 | 0.720 | 0.754 | 6 |
 
 - Real desk, recordings with the D435 on the moving arm: 1.0 % of 6430 frames carry a false mark, most of them depth errors below
   the desk. A tube carried by the gripper is not marked, because depth is missing between the jaws; the gripper state covers that case.
 - Moving boxes drawn into real depth: a 25 mm high tube is marked in 59 % of the frames that show it, a 30 mm cube in 78 %, a 12 mm
   flat object in 4 %.
-- State: on a branch, waiting for the full v2 run.
+- The 43 false marks of the rule alone on v2: 18 within 0.8 s after the object stopped, 12 from one view of a background surface
+  5.2 m away (also the source of all false alarms on still scenes), the rest second marks on one large mover and at image edges.
 
 ## 3. Noticing that an old place is empty
 

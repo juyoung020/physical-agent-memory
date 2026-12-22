@@ -8,21 +8,44 @@ unchanged ones in place. Two scenario sets use it:
 - **Office** (Isaac Sim, room scale): the published `static`, `dynamic1`, `dynamic2` sequences.
 - **Desk** (the real SO-101 wrist D435): the same three sequences recorded on our desk, with hand-written ground truth.
 
-Both write `map_timeline.csv` (`frame,obj_id,x,y,z,moving`) into the memory folder, and the benchmark's own scorer
+Both write `map_timeline.csv` (`frame,obj_id,x,y,z,label,moving`) into the memory folder, and the benchmark's own scorer
 (`dynamic-object-mapping score`, Python, installed outside this repository) judges it.
 
 ## Output: `map_timeline.csv`
 
 `ondevice` writes `<out>/map_timeline.csv` on every run (`pipeline/src/timeline.rs`). After each processed frame it takes the
-current map — objects seen at least 5 times (`SHOW_OBS`, the viewer's rule), not `gone` or `carried`, not a wall, floor or
+current map — objects seen at least 3 times (`KNOWN_OBS`; the viewer waits for 5, so an object glimpsed on the first lap
+is already known when the second lap sees it better), not `gone` or `carried`, not a wall, floor or
 ceiling piece (`--structural`) — and writes it whole when it changed (an object added or dropped, or one moved by 5 mm or
 more), or an object's `moving` flag changed. The scorer holds each snapshot until the next one. Positions are the object
-centres in the map frame, metres. `moving` is 1 for an object held by the gripper, and for one whose observed centre (the
-centre of its mask points in the frame, `Obj::seen_c`) made its last 3 steps within 1.5 s one way (each at least 0.15 m/s,
-neighbouring steps within 60° of each other) and more than its own horizontal size (at least 0.15 m) in all; a moving
-object is reported at its observed centre, because the map centre of the accumulated cells lags behind along the path. A
-jump of the centre (pieces merging) or the drift of a partly seen object's centre within its size is not motion.
+centres in the map frame, metres. `label` is the object's name at that frame (used only by `score --class-check`). `moving` is 1 for an object held by the gripper, and for whatever moves in
+view (below), written at its present place also when it is not in the map yet.
 
+**What moves in view** (`pipeline/src/motion.rs`). A surface point of the present depth frame that lies where a depth frame of
+the last 1.5 s saw empty space came there since; if the previous compared frame (at least 0.25 s earlier) already had that
+surface, it has stopped. Places that were hidden or outside the earlier view are unknown and never count, so an object the
+camera only passes, whose visible part and centre slide, stays still. The rule uses depth and camera poses only: no masks, object
+ids or tracks. Neighbouring moving pixels form one mover, placed at the median of their points. Its id is the map object whose
+mask it fills (at least 30 % of the mask's depth pixels), kept while it is carried; without one it gets its own number from
+2^30.
+
+| number | value | where it comes from |
+|---|---|---|
+| empty: seen deeper by | 1 cm + 0.011 z² (z in m) | 1 cm: two views of a still desk by the real arm agree within 7–11 mm for 99 % of points at 0.15–0.35 m (`take5`). 0.011 z²: three times the noise of the difference of two stereo depths, σ = 0.05 px · z² / (385 px · 0.05 m), the D435's focal length and baseline |
+| looked at in the earlier frame | the nearest depth within 1 cm around the point, unknown beside a hole | the same pose error, sideways; stereo depth is wrong at the rim of holes |
+| smallest mover | 20 px and 4 cm² | picked on `take5`: the wrong depth patches beside holes there stay below it |
+| compared time, farthest surface | 1.5 s, 6 m | picked on `static` and `dynamic2` |
+
+Measured on the CPU without segmentation (`--seg none --vit none`): `static` and `dynamic1` (nothing moves in view) 0 marks;
+`dynamic2`, movers laid over a stored map, precision 0.907, recall 0.670, F1 0.771. Five recordings of the real arm looking
+over a still desk: 66 of 8507 frames marked, most of them at stereo depth errors far below the desk. Boxes drawn into the
+real depth of `take5` and moved at 0.15 m/s are marked in 59 % (40 × 150 × 25 mm) and 78 % (30 mm cube) of the frames that
+show them, a 12 mm flat one in 4 %. The depth is blank while the gripper holds an object, so a held object is known from the
+gripper, not from this rule. It takes about 20 ms per 640 × 480 frame on one CPU thread.
+
+- **Object points.** At the end of a run `map_points.npz` holds the points of every listed object (keys `<id>@<frame>`, metres
+  from the centre reported at that frame, at most 2000), again when its cell count changed by a quarter. The scorer needs them
+  to credit one map object that covers several true ones and to leave pieces of walls out of the errors.
 - **Frame numbers.** Frame-table and TUM inputs (`--tum`): the index of the frame's time in the input list. Stream inputs
   (`--stream`): the count of frames received; replay with `--no-drop` so that every recorded frame arrives.
 - **Stream inputs** also write `frames.csv` (`frame,stamp_ns,t`: index, time from the first frame, stream time in seconds),

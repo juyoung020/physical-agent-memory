@@ -169,11 +169,13 @@ pub struct Events {
     surface: &'static str,
     /// 아직 관계를 안 받는 물체: id → (보이기 시작한 시각, 검출된 장면 수, 마지막 검출 시각)
     trial: HashMap<u32, (f64, u32, f64)>,
+    /// 움직이는 중인 물체 → 마지막 자리
+    moving: BTreeMap<u32, V3>,
 }
 
 impl Events {
     pub fn new(surface: &'static str) -> Self {
-        Events { prev: HashMap::new(), buf: vec![], rels: BTreeMap::new(), pend: HashMap::new(), held_at: HashMap::new(), recent: VecDeque::new(), surface, trial: HashMap::new() }
+        Events { prev: HashMap::new(), buf: vec![], rels: BTreeMap::new(), pend: HashMap::new(), held_at: HashMap::new(), recent: VecDeque::new(), surface, trial: HashMap::new(), moving: BTreeMap::new() }
     }
 
     /// 지난 기록(buf) 뒤에 이어 쓰고, 읽어 온 물체 · 관계는 이미 기록된 것으로(다시 쓰지 않음)
@@ -239,6 +241,13 @@ impl Events {
             };
             cur.insert(o.id, (o.state, o.moved_from, at));
         }
+        // 움직이기 시작 · 멈춤(또는 화면을 벗어남): 자리는 지금 · 마지막으로 본 자리
+        let moving: BTreeMap<u32, V3> = mem.objs.iter().filter(|o| cur.contains_key(&o.id)).filter_map(|o| Some((o.id, o.moving?))).collect();
+        let edge = |a: &BTreeMap<u32, V3>, b: &BTreeMap<u32, V3>, ev: &str| a.iter().filter(|(id, _)| !b.contains_key(id)).map(|(id, p)| json!({"t": t, "id": id, "ev": ev, "pos": r3(p)})).collect::<Vec<_>>();
+        lines.extend(edge(&moving, &self.moving, "moving"));
+        self.moving.retain(|id, _| cur.contains_key(id));
+        lines.extend(edge(&self.moving, &moving, "still"));
+        self.moving = moving;
         let mut gone: Vec<u32> = self.prev.keys().filter(|id| !cur.contains_key(id)).copied().collect();
         gone.sort_unstable();
         for &id in &gone {
@@ -432,5 +441,26 @@ mod tests {
         assert!(r1.iter().any(|x| x.0 == 1 && x.1 == "in" && x.2 == "O0"), "{r1:?}");
         assert!(nb(&r0).contains(&(1, "O2".into())) && nb(&r1).contains(&(1, "O2".into())), "{r0:?} {r1:?}");
         assert!(!nb(&r1).contains(&(0, "O1".into())), "{r1:?}");
+    }
+
+    /// 사람이 옮기는 동안: 움직이기 시작한 장면과 멈춘 장면에 한 번씩, 그사이에는 없음
+    #[test]
+    fn a_carried_object_is_moving_then_still() {
+        let pts: Vec<_> = (0..1000).map(|i| ([0.01 * (i % 10) as f64, 0.01 * (i / 10 % 10) as f64, 0.01 * (i / 100) as f64], [0u8; 3])).collect();
+        let mut m = Memory::new(0.006, 0.04);
+        for i in 0..crate::SHOW_OBS {
+            m.update("object", 0.9, &pts, 0.3, i as f64, 1, || crate::maps::Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+        }
+        let mut e = Events::new("desk");
+        let dir = std::env::temp_dir().join(format!("pam_ev_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (t, at) in [(10.0, None), (10.3, Some(0.1)), (10.6, Some(0.3)), (10.9, None), (11.2, None)] {
+            m.objs[0].moving = at.map(|x| [x, 0.0, 0.1]);
+            e.step(&m, t, &dir);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let l: Vec<(f64, String, f64)> = e.buf.split(|&b| b == b'\n').filter_map(|l| serde_json::from_slice::<Value>(l).ok()).filter(|v| v["ev"] == "moving" || v["ev"] == "still")
+            .map(|v| (v["t"].as_f64().unwrap(), v["ev"].as_str().unwrap().into(), v["pos"][0].as_f64().unwrap())).collect();
+        assert_eq!(l, [(10.3, "moving".into(), 0.1), (10.9, "still".into(), 0.3)]);
     }
 }
