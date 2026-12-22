@@ -363,6 +363,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **호환 변경:** embeddings are PE-Core (1024-d) instead of SigLIP2 (768-d); stored memories need a rebuild.
 
 ### Removed
+- **호환 변경:** The PC's other segmenters: FastSAM-x, ObjectSAM as ONNX (own CUDA or ONNX Runtime) and COCO YOLO, with `--seg-check`, the `directml` build feature and the model list entry `fastsam/FastSAM-x.safetensors`. On the PC `--seg` takes a SAM 3 model folder or `none`; the board keeps its NPU segmenters.
 - `docs/map_audit.md`, the 2026-12-16 map audit whose findings are fixed or moved to `docs/improvements.md`, and its two scenes; the gate's baseline and pass rule are in `docs/gate.md`.
 - Pages and files of the former `pam` process: `docs/map.md`, `docs/validation.md`, `docs/skillarm.md`, `integration/` (a client for `/api/query` and `/api/brief`), `include/pam_grasp.h`, and the pictures and tables in `docs/results/` that no page shows.
 - `physics/archive/rust`, the first Rust port of the physics engine; the C++/CUDA engine in `physics/` is the only one.

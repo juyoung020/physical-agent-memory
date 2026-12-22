@@ -28,8 +28,6 @@ infer = { package = "pam-infer", path = "../infer" }
 [features]
 default = ["onnx"]
 onnx = ["dep:ort", "dep:ndarray", "common/onnx", "sgview/search-onnx", "slam/onnx"]
-# 윈도우 PC 그래픽카드(DirectML)로 ONNX 모델 실행
-directml = ["onnx", "ort/directml"]
 dxrt = ["common/dxrt", "sgview/dxrt", "slam/dxrt"]
 # 위치 추적 = 원본 RTAB-Map(C++, 보드 ~/opt/rtabmap_a76)
 rtabmap = ["slam/rtabmap"]

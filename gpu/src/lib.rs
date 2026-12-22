@@ -7,9 +7,7 @@ use std::ffi::{CStr, CString, c_char};
 pub mod da3;
 pub mod vit;
 pub mod sigpool;
-pub mod fastsam;
 pub mod onnx;
-pub mod seg;
 pub use da3::Da3;
 
 /// GPU 링 칸 수(지난 사진)

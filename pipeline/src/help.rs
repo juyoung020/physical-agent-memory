@@ -46,8 +46,8 @@ MAP
   --kf-store-mb MB       memory for kept keyframes
 
 MODELS (found in $ONDEVICE_MODELS or the repository's models/; `pam-arm models` lists them)
-  --seg <model>          segmenter (default RADIO + SAM 3: models/sam3; also a FastSAM-x .safetensors)
-  --conf X               mask score threshold (default 0.55 FastSAM, 0.35 otherwise)
+  --seg <model>          segmenter: a SAM 3 model folder (default models/sam3, behind RADIO), none, or a .dxnn (board)
+  --conf X               mask score threshold of the board segmenter (default 0.35)
   --embed <model|radio|off>  photo vectors for names and search (default radio with RADIO + SAM 3)
   --embed-jobs K         photo vector jobs in flight
   --vocab <file>         name vectors (default vocab/siglip2-g/indoor.voc)
@@ -67,7 +67,6 @@ THREADS AND TIMING
   --slow F               board emulation: slow worker threads by F
   --seg-cache <dir>      board emulation: keep / reuse segmentation results
   --seg-cpu-ms M         board emulation: CPU time per cached segmentation
-  --seg-check N          compare segmentation pre/post-processing on N stream scenes, then exit
   --no-thermal           turn the thermal guard off (board); --thermal-cpu C, --thermal-npu C,
                          --thermal-file F, --thermal-npu-file F, --thermal-every S
 

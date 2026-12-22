@@ -1,6 +1,6 @@
 # GPU kernels (`gpu/`)
 
-`pam-gpu` holds PAM's own CUDA kernels: Depth Anything 3 depth (`gpu/cuda/da3.cu`), MoGe-2 depth (`gpu/cuda/moge.cu`, `gpu/cuda/gemm.cu`), desk-plane fit and the per-frame depth chain (`gpu/cuda/chain.cu`), multi-view stereo (`gpu/cuda/stereo.cu`), the sim renderer (`gpu/cuda/raster.cu`) and ObjectSAM segmentation (`gpu/cuda/seg.cu`). `gpu/build.rs` compiles `gpu/cuda/*.cu` with nvcc into a static library and links the static CUDA runtime.
+`pam-gpu` holds PAM's own CUDA kernels: Depth Anything 3 depth (`gpu/cuda/da3.cu`), MoGe-2 depth (`gpu/cuda/moge.cu`, `gpu/cuda/gemm.cu`), desk-plane fit and the per-frame depth chain (`gpu/cuda/chain.cu`), multi-view stereo (`gpu/cuda/stereo.cu`), the C-RADIOv4 backbone (`gpu/cuda/radio.cu`, [identity.md](identity.md)) and the sim renderer (`gpu/cuda/raster.cu`). `gpu/build.rs` compiles `gpu/cuda/*.cu` with nvcc into a static library and links the static CUDA runtime.
 
 Per frame on the desktop (RTX 5070 Ti, 640 × 480): default depth (DA3 over 8 photos) about 95 ms, MoGe-2 + desk-plane fit + stereo about 19 ms, sim render about 4.4 ms.
 
@@ -170,50 +170,6 @@ Visibility is one 64-bit `atomicMin` per pixel on (depth bits, triangle id), so 
 | CPU rasteriser | 58 (desk) · 68 (ring) |
 | GPU | 4.4 (desk) |
 
-## Segmentation (`gpu/cuda/seg.cu`)
-
-`ondevice` on an x86_64 PC segments with C-RADIOv4 → SAM 3 by default ([docs/sam3.md](sam3.md)); `--seg models/fastsam/FastSAM-x.safetensors` runs FastSAM-x (`models/fastsam/FastSAM-x.safetensors`, the YOLOv8x-seg network with one class) on these kernels. `--seg <file>.onnx` runs ObjectSAM (`ObjectSAM-416_640.onnx`, a YOLO26-seg style network with an end-to-end head) on the same kernels instead; the Pi 5 board runs ObjectSAM as `.dxnn` on the DX-M1 NPU.
-
-**FastSAM graph.** `gpu/src/fastsam.rs` writes the YOLOv8-seg layer list (backbone, neck, `Segment` head) in code and reads the weights from the safetensors file, a one-time conversion of the Ultralytics release `FastSAM-x.pt` (v8.3.0) state dict to f32. Channel counts, bottleneck counts and the DFL bin count (26) come from the tensor shapes. Each convolution and its BatchNorm (eps from the file header) become one convolution at load time. The graph is built in the same node vocabulary as an ONNX graph and goes through the same planner as ObjectSAM.
-
-**FastSAM input and output** (the settings of TrackGraph's FastSAM stage):
-- The photo goes to the GPU as it is. The first kernel resizes it so that the long side is 736 (bit-identical to OpenCV `cv::resize` INTER_LINEAR on 8-bit images, fixed-point weights included) and pads the short side with grey 114 up to a multiple of 32, centred: 640 × 480 becomes 736 × 552 inside 736 × 576.
-- `fastsam::post` follows Ultralytics' `SegmentationPredictor` with `retina_masks`: score > 0.55, box = expectation of the 26-bin distribution per side, NMS dropping boxes with IoU > 0.85, at most 300; boxes back to photo pixels; a mask is the coefficient · prototype product, bilinearly upsampled to the photo (the letterbox margin cut at integer prototype rows), > 0 inside the box.
-
-**FastSAM result.** 44.5 ms of GPU time per 640 × 480 frame (median, GPU otherwise idle), 1 ms post-processing; 468 MB of activations and 275 MB of weights on the device. Against Ultralytics 8.3.0 on 10 real wrist frames the 132 masks are pixel-identical and the scores equal ([docs/objects.md](objects.md#segmenter)).
-
-**ObjectSAM graph.** `gpu/src/seg.rs` reads the ONNX graph itself (nodes, attributes, int64 constants, outputs; `gpu/src/onnx.rs`) and turns it into an op list once at start-up:
-- It runs the network up to the nine head outputs (box distances, score logits and mask coefficients at strides 8, 16 and 32) and the prototype masks. The top-300 selection and the box decoding are the CPU code shared with the NPU head-output model (`seg::heads_to_det` in `pipeline/src/seg.rs`).
-- Conv → Sigmoid → Mul becomes one convolution with SiLU, and a residual Add that follows folds into the same convolution.
-- Channel splits are views. A tensor that feeds a channel Concat is written straight into the Concat output, so concatenation needs no copy.
-- A model with an operator outside this set runs on ONNX Runtime instead (`seg: … → ONNX Runtime` in the log).
-
-**Precision.** fp32 NCHW throughout, the same precision as ONNX Runtime.
-
-**Kernels**
-
-| Part | Kernel |
-|---|---|
-| u8 NHWC photo → f32 NCHW / 255 (resize and letterbox for FastSAM) | `k_prep` (reads the pinned input directly) |
-| convolutions (1 × 1, 3 × 3, stride 1 or 2) | `k_conv`: implicit GEMM, tile by output channels (64 × 128, 32 × 128, 16 × 256, 8 × 256 pixels), next k slice prefetched into registers, double-buffered shared memory; epilogue adds bias, SiLU and the residual |
-| small layers | the same kernel with k split so that there are at least two blocks per SM, then `k_reduce` adds the parts in a fixed order |
-| depthwise 3 × 3 | `k_dw` |
-| 2 × 2 transposed conv (prototype upsampling) | `k_convt2` |
-| attention (2 heads × 400 tokens) | `k_matmul`, `k_softmax`, strided `k_copy` for the q/k/v split and transposes |
-| SPPF max pooling, nearest upsampling, element-wise ops | `k_maxpool`, `k_resize`, `k_bin` |
-
-**Memory.** Activations live in one device buffer, weights in another. The input photo and the outputs (heads and prototypes, 4.5 MB) are in mapped pinned memory that the kernels read and write directly. One frame is one CUDA graph of 149 kernels.
-
-**Result** (sim `desk` stream, 160 frames, shared GPU)
-
-| | GPU ms per frame | segmentation in `ondevice` (submit to result) | frames/s |
-|---|---|---|---|
-| ONNX Runtime, CPU | — | 43–53 ms | 37–46 |
-| ONNX Runtime, DirectML | — | 26 ms | 76 |
-| own CUDA | 2.7 | 8–14 ms | 140–230 |
-
-Against ONNX Runtime on the CPU over all 160 frames: the same 741 detections with the same boxes, 6 of 17.0 million mask pixels differ, scores differ by at most 3.4 × 10⁻⁵. The object memory holds the same 8 objects; one of them has one more point (141 instead of 140).
-
 ## C ABI
 
 | Function | Purpose |
@@ -237,9 +193,5 @@ Against ONNX Runtime on the CPU over all 160 frames: the same 741 detections wit
 | `pam_raster_render(r, cam_r, cam_p, k, ns, poses, cols)` | one frame with `ns` arm link poses |
 | `pam_raster_rgb(r)`, `pam_raster_depth(r)` | pinned host buffers for RGB8 and depth (mm) |
 | `pam_raster_destroy(r)` | free everything |
-| `pam_seg_create(n_act, n_w, n_out, n_in)` | allocate the activation, weight, output and input buffers (elements) |
-| `pam_seg_weights(s, w)`, `pam_seg_ready(s, ops, n)` | upload the weights; take the op list, run it once op by op, capture the graph |
-| `pam_seg_in(s)`, `pam_seg_out(s)`, `pam_seg_run(s)` | pinned input (u8) and output (f32); one frame |
-| `pam_seg_error(s)`, `pam_seg_destroy(s)` | last error; free everything |
 
-The safe wrappers are `gpu::Da3` (`gpu/src/da3.rs`), `gpu::Depth` (with `gpu::Moge`) and `gpu::Raster` (`gpu/src/lib.rs`), and `gpu::seg::Seg` (`gpu/src/seg.rs`).
+The safe wrappers are `gpu::Da3` (`gpu/src/da3.rs`), `gpu::Depth` (with `gpu::Moge`), `gpu::Raster` (`gpu/src/lib.rs`) and `gpu::vit::Vit` (`gpu/src/vit.rs`).

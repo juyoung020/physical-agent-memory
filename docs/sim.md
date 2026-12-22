@@ -423,7 +423,7 @@ Pages: `http://<pc>:8092/` and `:8093`. An arm run opens in desk view by itself 
 
 Models in `ondevice`:
 
-- **C-RADIOv4 → SAM 3** (`radio/C-RADIOv4-SO400M` + `sam3/`): class-agnostic segmentation on every frame, on PAM's own CUDA kernels ([docs/sam3.md](sam3.md)). `--seg fastsam/FastSAM-x.safetensors` uses FastSAM-x, `--seg ObjectSAM-416_640.onnx` ObjectSAM.
+- **C-RADIOv4 → SAM 3** (`radio/C-RADIOv4-SO400M` + `sam3/`): class-agnostic segmentation on every frame, on PAM's own CUDA kernels ([docs/sam3.md](sam3.md)).
 - **SigLIP2** (`siglip2-base-patch32-256`): the vision model for object vectors and names (`vocab/indoor.voc`), and the text model for `/api/search` (`"semantic": true`).
 
 ## Checking the memory

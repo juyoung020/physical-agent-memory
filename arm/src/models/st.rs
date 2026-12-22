@@ -64,17 +64,10 @@ pub fn cast(t: &mut Tensor, to: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 텐서들을 safetensors 파일로(임시 파일에 쓰고 옮김). meta = 머리의 `__metadata__`(글 → 글)
-pub fn write(path: &std::path::Path, mut ts: Vec<Tensor>, meta: &[(&str, &str)]) -> Result<(), String> {
+/// 텐서들을 safetensors 파일로(임시 파일에 쓰고 옮김)
+pub fn write(path: &std::path::Path, mut ts: Vec<Tensor>) -> Result<(), String> {
     ts.sort_by(|a, b| a.name.cmp(&b.name));
     let mut h = String::from("{");
-    if !meta.is_empty() {
-        let kv: Vec<String> = meta.iter().map(|(k, v)| format!("{}:{}", serde_json::to_string(k).unwrap(), serde_json::to_string(v).unwrap())).collect();
-        h += &format!("\"__metadata__\":{{{}}}", kv.join(","));
-        if !ts.is_empty() {
-            h.push(',');
-        }
-    }
     let mut off = 0usize;
     for (i, t) in ts.iter().enumerate() {
         let n: usize = t.shape.iter().product::<usize>() * dtype_size(&t.dtype);

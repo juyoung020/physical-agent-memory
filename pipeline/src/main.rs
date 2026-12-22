@@ -1,6 +1,6 @@
 //! 손카메라 영상 + 포즈 → 점유 지도·3D 점 지도·물체 기억·씬그래프(방·엣지) → 기억 폴더(view.json, sgview 가 읽음).
 //!
-//!   ondevice --tum data/tum/<seq> --out data/memory/<name> [--seg <분할 모델>(PC 기본 RADIO → SAM 3 모델 폴더 models/sam3, FastSAM-x 파일도 됨, 보드 ObjectSAM)] [--embed <SigLIP2>] [--vocab <이름 표>] [--every 5] [--conf 0.55 FastSAM · 0.35 ObjectSAM] [--live 1] [--no-skip] [--loop]
+//!   ondevice --tum data/tum/<seq> --out data/memory/<name> [--seg <분할 모델>(PC RADIO → SAM 3 모델 폴더 models/sam3, 보드 ObjectSAM)] [--embed radio|off] [--vocab <이름 표>] [--every 5] [--conf 0.35] [--live 1] [--no-skip] [--loop]
 //!   ondevice --slam "<위치 인자>" --out <dir> [--serve "<포트> [뷰어 인자]" [--save-every S]] ...   (위치 프로그램을 같은 프로세스에서, docs/bridge.md)
 //!   ondevice --stream <파일|-> --out <dir> ...   (녹화한 장면 스트림)
 //!   ondevice slam <위치 인자> · ondevice view <기억 폴더> [뷰어 인자]
@@ -61,7 +61,6 @@ struct Args {
     seg_cache: Option<PathBuf>, // --seg-cache DIR: 보드 흉내, 장면별 분할 결과를 폴더에 남기고 있으면 읽어 씀(추론이 코어를 쓰지 않음)
     seg_cpu_ms: f64,    // --seg-cpu-ms M: --seg-cache 로 읽어 온 장면마다 읽기 스레드가 M ms 코어를 붙잡음(보드 분할의 CPU 전·후처리 몫)
     stream_rate: f64,   // --stream-rate R: 스트림을 찍은 시각대로 R 배속으로 내보냄(0 = 최대 속도), 밀림(지연) 기록
-    seg_check: usize,   // --seg-check N: 지도는 만들지 않고, 스트림 분할 장면 N 장에 전·후처리를 기준 구현과 견줌(결과 같음 여부 + 시간)
     serve: Option<sgview::Config>, // --serve "<포트> [뷰어 인자...]": 뷰어 서버를 같은 프로세스에서(기억 폴더에 쓴 파일은 메모리로)
     save_every: f64,       // --save-every S: --serve 의 메모리 기억 폴더를 S 초마다 디스크에(기본 10, 0 = 끝에만, 뷰어 저장 버튼은 언제나): 강제 종료해도 기억이 남음
     serve_exit: bool,      // --serve-exit: 입력이 끝나면 뷰어도 끝냄(측정·검증용)
@@ -104,8 +103,6 @@ impl Args {
 fn args(v: &common::cli::Argv) -> Args {
     let get = |k: &str| v.get(k);
     let seg = get("--seg").unwrap_or_else(models::seg);
-    // 점수 문턱 기본: FastSAM 0.55(TrackGraph 설정), ObjectSAM 0.35
-    let conf = if seg.ends_with(".safetensors") { 0.55 } else { 0.35 };
     let radio_seg = models::radio_names(&seg);
     #[cfg(target_arch = "x86_64")]
     if let Some(f) = get("--follow") {
@@ -114,7 +111,7 @@ fn args(v: &common::cli::Argv) -> Args {
     let radio = get("--embed").map_or(radio_seg, |e| e == "radio");
     Args {
         tum: get("--tum").unwrap_or_default().into(),
-        out: get("--out").or_else(|| get("--seg-check").map(|_| String::new())).unwrap_or_else(|| { // --seg-check 는 쓰는 파일이 없음
+        out: get("--out").unwrap_or_else(|| {
             eprintln!("ondevice: --out <dir> is required (ondevice --help lists every option)");
             std::process::exit(2)
         }).into(),
@@ -124,7 +121,7 @@ fn args(v: &common::cli::Argv) -> Args {
         vocab: models::opt(get("--vocab"), if radio { models::radio_vocab } else { models::vocab }).filter(|_| get("--embed").is_none_or(|e| e != "off" && e != "none")), // 이름은 사진 벡터가 있어야
         structural: models::opt(get("--structural"), if radio { models::radio_structural } else { models::structural }).filter(|_| get("--embed").is_none_or(|e| e != "off" && e != "none")),
         every: get("--every").map_or(0, |s| s.parse::<usize>().unwrap().max(1)),
-        conf: get("--conf").map_or(conf, |s| s.parse().unwrap()),
+        conf: get("--conf").map_or(0.35, |s| s.parse().unwrap()),
         live: get("--live").map_or(0.0, |s| s.parse().unwrap()),
         no_skip: v.flag("--no-skip"),
         looping: v.flag("--loop"),
@@ -136,7 +133,6 @@ fn args(v: &common::cli::Argv) -> Args {
         stream_rate: get("--stream-rate").map_or(0.0, |s| s.parse().unwrap()),
         seg_cache: get("--seg-cache").map(Into::into),
         seg_cpu_ms: get("--seg-cpu-ms").map_or(0.0, |s| s.parse().unwrap()),
-        seg_check: get("--seg-check").map_or(0, |s| s.parse().unwrap()),
         serve: v.group("--serve").map(|g| {
             let mut it = g.into_iter();
             let port = it.next().expect("--serve <포트>");
@@ -565,8 +561,8 @@ fn up_normal(depth: &Depth, w: usize, h: usize, k: [f64; 4], r: &M3, floor_only:
     Some(mv(r, &best_n))
 }
 
-/// 기본 모델: 분할(PC = C-RADIOv4 → SAM 3 점 격자 자동 마스크 models/sam3 + models/radio/C-RADIOv4-SO400M, `--seg models/fastsam/FastSAM-x.safetensors` 로 FastSAM,
-/// 보드 = ObjectSAM, 모두 물체만 · 이름 없음) + SigLIP2 사진 벡터 + 실내 이름 표(vocab/indoor.voc).
+/// 기본 모델: 분할(PC = C-RADIOv4 → SAM 3 점 격자 자동 마스크 models/sam3 + models/radio/C-RADIOv4-SO400M, 보드 = ObjectSAM, 모두 물체만 · 이름 없음)
+/// + SigLIP2 사진 벡터 + 실내 이름 표.
 /// 모델 파일 = common::models::find(모델 폴더들 차례). `--embed off` · `--vocab off` 로 끔.
 /// `--seg` 에 YOLO 분할 모델(파일 이름에 yolo, COCO 80 종)을 주면 물체 이름은 검출 클래스로 붙는다.
 mod models {
@@ -578,23 +574,14 @@ mod models {
     }
     pub fn seg() -> String {
         if cfg!(feature = "dxrt") {
-            first(vec![find("objectsam-416_640.dxnn"), find("ObjectSAM-416_640.onnx")])
+            first(vec![find("objectsam-416_640.dxnn")])
         } else {
-            // RADIO → SAM 3(SAM 3 모델 폴더 + C-RADIOv4 등뼈 · 적응 머리), 없으면 FastSAM, 그다음 ObjectSAM.
-            // 셋 다 없으면 기본(RADIO → SAM 3)에서 빠진 첫 파일과 받는 명령을 한 줄로 알리고 끝낸다
+            // SAM 3 모델 폴더 + C-RADIOv4 등뼈 · 적응 머리. 빠진 파일이 있으면 첫 파일과 받는 명령을 한 줄로 알리고 끝낸다
             let need = ["sam3/model.safetensors", "sam3/vocab.json", "sam3/merges.txt", "radio/C-RADIOv4-SO400M/model.safetensors", "radio/C-RADIOv4-SO400M/adaptors.safetensors"];
-            let missing: Vec<&str> = need.iter().copied().filter(|r| !find(r).exists()).collect();
-            if missing.is_empty() {
-                return find("sam3/model.safetensors").parent().unwrap().to_string_lossy().into_owned();
+            if let Some(r) = need.iter().find(|r| !find(r).exists()) {
+                common::models::missing(r);
             }
-            let alt = [find("fastsam/FastSAM-x.safetensors"), find("ObjectSAM-416_640.onnx")];
-            match alt.iter().find(|p| p.exists()) {
-                Some(p) => {
-                    common::info!("분할: RADIO → SAM 3 파일이 없음({}) → {} (pam-arm models fetch 로 받음)", missing.join(", "), p.display());
-                    p.to_string_lossy().into_owned()
-                }
-                None => common::models::missing(missing[0]),
-            }
+            find("sam3/model.safetensors").parent().unwrap().to_string_lossy().into_owned()
         }
     }
     /// 분할이 RADIO → SAM 3 이고 SigLIP2-giant 풀링 머리 · 이름 글 벡터가 있으면 사진 벡터를 그 RADIO 의 siglip2-g 머리에서
@@ -687,14 +674,10 @@ fn make_seg(path: &str) -> Box<dyn seg::Segmenter + Send> {
     if path.ends_with(".dxnn") {
         return Box::new(seg::DxSeg::new(path));
     }
-    #[cfg(feature = "onnx")]
-    {
-        return Box::new(seg::PcSeg::new(common::ort::env(), path));
-    }
-    #[allow(unreachable_code)]
-    {
-        panic!("no backend for {path}")
-    }
+    #[cfg(target_arch = "x86_64")]
+    return Box::new(seg::PcSeg::new(path));
+    #[cfg(not(target_arch = "x86_64"))]
+    panic!("no backend for {path}")
 }
 
 /// 장면 하나를 분할: 검출과, 분할기가 함께 낸 물체 정체 특징(RADIO → SAM 3 은 같은 RADIO 의 dino_v3_7b · siglip2-g 머리).
@@ -1425,66 +1408,6 @@ thread_local! {
     static DRV_STATS: std::cell::Cell<(u32, u32, SegStages)> = std::cell::Cell::new((0, 0, SegStages { pre: 0.0, infer: 0.0, post: 0.0, sub: 0.0, npu: 0.0, n: 0, wall: 0.0, own: 0 }));
 }
 
-
-/// --seg-check N: 스트림 앞쪽 분할 장면 N 장(--every 간격)에 전·후처리를 기준 구현과 지금 구현으로 각각 돌려, 결과가 같은지와 걸린 시간을 견준다.
-/// 모델은 장면마다 한 번 돌려 같은 출력을 두 후처리에 준다. 다른 장면 수(레터박스·검출)와 다른 화소 수가 모두 0 이면 같음.
-fn seg_check(a: &Args, seg: &mut dyn seg::Segmenter, n_max: usize) {
-    let mut rd = stream::StreamReader::open(a.stream.as_deref().expect("--seg-check 는 --stream 과 함께 쓴다"));
-    let (mut inp, mut raw) = (seg::SegIn::default(), seg::SegRaw::default());
-    let mut t = [0.0f64; 5]; // 기준 전처리, 지금 전처리, 추론, 기준 후처리, 지금 후처리(초 합)
-    let (mut n, mut i, mut n_det, mut px_mask, mut bad_in, mut bad_det, mut bad_px) = (0usize, 0usize, 0u64, 0u64, 0u64, 0u64, 0u64);
-    let time = |f: &mut dyn FnMut()| {
-        let c = Instant::now();
-        f();
-        c.elapsed().as_secs_f64()
-    };
-    while let Some(sf) = rd.next() {
-        i += 1;
-        if (i - 1) % a.every_for(!sf.joints.is_empty()) != 0 || sf.lost() {
-            continue;
-        }
-        let (w, h) = (sf.w, sf.h);
-        // 캐시 덕을 한쪽만 보지 않게 장면마다 순서를 바꿈
-        let (mut lb0, mut d0, mut d1) = ((vec![], seg::LbGeom::default()), vec![], vec![]);
-        let mut pre0 = || lb0 = seg::reference::letterbox(&sf.rgb, w, h, seg::SEG_S);
-        let mut pre1 = || seg::seg_pre(&sf.rgb, w, h, &mut inp);
-        if n % 2 == 0 { t[0] += time(&mut pre0); t[1] += time(&mut pre1); } else { t[1] += time(&mut pre1); t[0] += time(&mut pre0); }
-        bad_in += (lb0.0 != inp.u8 || lb0.1 != inp.geom) as u64;
-        t[2] += time(&mut || seg.infer(&inp, &mut raw));
-        let (det, proto) = (&raw.buf[raw.det.0..raw.det.0 + raw.det.1], &raw.buf[raw.proto.0..raw.proto.0 + raw.proto.1]);
-        let mut post0 = || d0 = seg::reference::decode(det, proto, raw.pc, raw.ph, raw.pw, seg::SEG_S, inp.geom, w, h, a.conf);
-        let mut post1 = || d1 = seg::seg_post(&raw, inp.geom, w, h, a.conf);
-        if n % 2 == 0 { t[3] += time(&mut post0); t[4] += time(&mut post1); } else { t[4] += time(&mut post1); t[3] += time(&mut post0); }
-        n_det += d0.len() as u64;
-        if d0.len() != d1.len() {
-            bad_det += d0.len().abs_diff(d1.len()) as u64;
-        }
-        for (p, q) in d0.iter().zip(&d1) {
-            px_mask += p.mask.len() as u64;
-            if (p.cls, p.score.to_bits(), p.box_) != (q.cls, q.score.to_bits(), q.box_) || p.mask.len() != q.mask.len() {
-                bad_det += 1;
-            } else {
-                bad_px += p.mask.iter().zip(&q.mask).filter(|(x, y)| x != y).count() as u64;
-            }
-        }
-        n += 1;
-        if n >= n_max {
-            break;
-        }
-    }
-    let m = 1e3 / n.max(1) as f64;
-    let sl = a.slow.max(1.0) as f64;
-    println!("분할 전·후처리 검사: 장면 {n} 장, 검출 {n_det} 개, 마스크 화소 {px_mask} 개");
-    println!("  다른 것: 레터박스 {bad_in} 장, 검출(클래스·점수·상자) {bad_det} 개, 마스크 화소 {bad_px} 개 → {}", if bad_in + bad_det + bad_px == 0 { "같음" } else { "다름" });
-    println!("  장면당 ms(괄호: --slow {sl} 배)   기준      지금");
-    println!("  전처리(레터박스)        {:8.3} {:8.3}   ({:.2} → {:.2})", t[0] * m, t[1] * m, t[0] * m * sl, t[1] * m * sl);
-    println!("  후처리(마스크 해독)     {:8.3} {:8.3}   ({:.2} → {:.2})", t[3] * m, t[4] * m, t[3] * m * sl, t[4] * m * sl);
-    println!("  전처리 + 후처리         {:8.3} {:8.3}   ({:.2} → {:.2})", (t[0] + t[3]) * m, (t[1] + t[4]) * m, (t[0] + t[3]) * m * sl, (t[1] + t[4]) * m * sl);
-    println!("  추론(이 실행기)         {:8.3}", t[2] * m);
-    if bad_in + bad_det + bad_px != 0 {
-        std::process::exit(1);
-    }
-}
 
 fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dyn seg::Segmenter + Send> {
     // 새 실행(리셋): 받는 스레드가 위치를 바로 낼 회전 · 원점과 마지막 위치를 비움(본 스레드가 첫 장면에서 다시 정함)
@@ -4591,13 +4514,13 @@ fn main() {
         out::start_writer(); // 실시간·스트림: 파일 쓰기(PLY·PNG 짜기 포함)는 기록 줄이
     }
     let mut io = LoopIo::new(&a, &argv);
-    // 분할 모델(ORT 스레드)은 추론 스레드 역할의 코어에서 만든다(ORT 스레드가 만든 스레드의 코어 묶음을 물려받음)
+    // 분할 모델은 추론 스레드 역할의 코어에서 만든다(실행 스레드가 만든 스레드의 코어 묶음을 물려받음)
     out::thread_role(out::Role::Infer);
     let mut seg = match &a.seg_cache {
         Some(dir) => { let path = a.seg.clone(); Box::new(segsim::CachedSeg::new(dir, a.seg_cpu_ms, Box::new(move || make_seg(&path)))) as Box<dyn seg::Segmenter + Send> }
         None => make_seg(&a.seg),
     };
-    // NPU(PC 는 ONNX 실행 스레드) 작업 끝 → 루프 깨움
+    // NPU(PC 는 분할 실행 스레드) 작업 끝 → 루프 깨움
     let ntx = io.npu_tx.clone();
     io.seg_async = seg.set_notify(std::sync::Arc::new(move |tag| ntx.send(tag)));
     out::thread_role(out::Role::Main);
@@ -4630,9 +4553,6 @@ fn main() {
     // --mlock: 모델·스레드를 다 띄운 뒤 그때 있는 메모리만 묶는다(뒤에 늘어나는 장면 보관·지도는 묶지 않음)
     if argv.flag("--mlock") && !common::threads::mlock_all() {
         common::info!("--mlock: 권한이 없어 메모리를 묶지 못함(그대로 진행)");
-    }
-    if a.seg_check > 0 {
-        return seg_check(&a, seg.as_mut(), a.seg_check);
     }
     loop {
         seg = run(&a, seg, &mut io);

@@ -4,7 +4,7 @@ How the memory keeps one entry per real object and picks its name. Code: `pipeli
 
 ## The robot's own pixels
 
-The two gripper jaws fill about a third of every wrist D435 photo, and the segmenter segments them like any object (ObjectSAM often with its highest scores, 0.7–0.9; FastSAM in several pieces per jaw). Such a mask covers a jaw and runs on into whatever lies beside it in the photo. `pam-arm` clears the jaw depth, so only the spill kept depth: the multi-tap, cables, box and calculator beside the jaw became one object that followed the arm (the live "radiator", 29 × 34 × 10 cm), and crops of the jaw itself were named "stapler".
+The two gripper jaws fill about a third of every wrist D435 photo, and the segmenter segments them like any object. Such a mask covers a jaw and runs on into whatever lies beside it in the photo. `pam-arm` clears the jaw depth, so only the spill kept depth: the multi-tap, cables, box and calculator beside the jaw became one object that followed the arm (the live "radiator", 29 × 34 × 10 cm), and crops of the jaw itself were named "stapler".
 
 `pam-arm` sends the rendered gripper pixels with each frame (the self mask, [docs/sim.md](sim.md)). Before a frame's masks reach the memory, `ondevice` splits the self mask into its connected parts (the two jaws) and drops a mask when its overlap with one part is at least half of the smaller of the two (`SELF_OVL` 0.5): a mask that covers a jaw and spills sideways, and a mask on a piece of a jaw, are the robot; an object mask that runs a few pixels onto a jaw edge stays. A mask that reaches the bottom edge of the photo with at least 80 % of its pixels between the two jaws (`BETWEEN_JAWS`; per row, between the right end of one jaw and the left end of the other) is the desk seen between the jaws and is dropped too: the point-grid segmenter outlines that wedge, and model depth lifts it a few centimetres off the desk. Jaw pixels inside an object's photo are painted grey (114) before the photo vector is computed. The `스트림 끝` log line counts the dropped masks.
 
@@ -23,9 +23,9 @@ On rec_1797748402 the 158 masks fall in two groups by the larger of (share of th
 
 ## Segmenter
 
-The PC segments every frame with C-RADIOv4 → SAM 3 ([docs/sam3.md](sam3.md)): RADIO's `sam3` adaptor output for the photo stretched to 1152 × 1152 takes the place of SAM 3's vision trunk, and SAM 3's point task on a 32 × 32 point grid gives class-agnostic masks (SAM 2 automatic mask generator defaults with stability ≥ 0.9). `--seg models/fastsam/FastSAM-x.safetensors` selects FastSAM-x (below). Each mask keeps its number within the frame (`Det::id`, score order), stored with the keyframe, so a later step can link masks between keyframes.
+The PC segments every frame with C-RADIOv4 → SAM 3 ([docs/sam3.md](sam3.md)): RADIO's `sam3` adaptor output for the photo stretched to 1152 × 1152 takes the place of SAM 3's vision trunk, and SAM 3's point task on a 32 × 32 point grid gives class-agnostic masks (SAM 2 automatic mask generator defaults with stability ≥ 0.9). Each mask keeps its number within the frame (`Det::id`, score order), stored with the keyframe, so a later step can link masks between keyframes.
 
-### C-RADIOv4 → SAM 3 against FastSAM-x on the real recordings
+### C-RADIOv4 → SAM 3 against FastSAM-x (the segmenter before it) on the real recordings
 
 Replays of the four desk recordings as below (identity on, `--embed none --complete none`), map objects as extent in cm (observations). The default point grid uses stability ≥ 0.9 ([docs/sam3.md](sam3.md#prompt-choice-on-the-wrist-camera)):
 
@@ -49,30 +49,6 @@ Each map object judged from its stored best view (crop and mask):
 With stability 0.9 RADIO → SAM 3 finds the calculator, the cardboard boxes, the plastic bag and packages that the stricter grid missed, and more real objects than FastSAM, with as many background pieces as FastSAM. Its extra cost is objects that stay in two pieces (cap, multi-tap, pipe, LED device), which the merge rules would have to join. The maps were not measured against true positions (the recordings have no ground truth in 3D).
 
 `docs/results/radio_sam3_map.gif`: rec_1797748402 replayed with C-RADIOv4 → SAM 3 (stability 0.95) in the viewer.
-
-### FastSAM-x
-
-FastSAM-x runs on PAM's own CUDA kernels ([docs/gpu.md](gpu.md#segmentation-gpucudasegcu)) with TrackGraph's settings: long side 736, score > 0.55, box NMS IoU 0.85, masks at photo resolution.
-
-Against Ultralytics 8.3.0 (`FastSAM-x.pt`, CPU, `retina_masks=True`) on 10 real wrist frames from the four recordings below: the same 132 masks, 0 of 1.47 million mask pixels differ, scores equal. Boxes are equal except where Ultralytics' FastSAM step snaps a box edge within 20 px to the photo border (boxes only; PAM uses the mask). The first kernel resizes the photo bit-exactly like OpenCV's `INTER_LINEAR`; a plain float bilinear changed 10 % of the input pixels by one level and moved scores by up to 0.03.
-
-| | FastSAM-x | ObjectSAM |
-|---|---|---|
-| GPU time per 640 × 480 frame (alone on the GPU, median of 10) | 44.5 ms (input 736 × 576) | 2.7 ms (640 × 640, sim desk stream) |
-| post-processing (CPU) | 1 ms | 1.3 ms |
-| segmentation in `ondevice` (submit to result, replay average incl. graph build) | 108 ms | 6.5 ms |
-| GPU memory | 468 MB activations + 275 MB weights | — |
-
-Replays of the real desk recordings (`pam-arm --replay data/calib/rec_<t> --depth cam | ondevice --stream - --stream-rate 0 --every 1 --no-drop --floor-z -0.015 --max-depth 1.2 --min-depth 0.1 --embed none --complete none`), self mask on in both, objects as extent in cm (observations):
-
-| recording | frames | jaw masks dropped (ObjectSAM → FastSAM) | ObjectSAM | FastSAM-x |
-|---|---|---|---|---|
-| rec_1797676668 | 25 | 29 → 138 | 6 × 4 × 3 (7), 5 × 4 × 6 (6) | 7 × 6 × 6 (21), 6 × 7 × 5 (19), 4 × 5 × 1 (6), 8 × 4 × 2 (5), 7 × 13 × 2 (5) |
-| rec_1797681090 | 29 | 26 → 166 | 6 × 3 × 4 (5), 3 × 10 × 4 (5) | 4 × 7 × 6 (20), 6 × 4 × 4 (17), 5 × 5 × 5 (17), 10 × 6 × 5 (9), 6 × 7 × 3 (9), 8 × 8 × 2 (6), 12 × 10 × 4 (5), 4 × 12 × 14 (5) |
-| rec_1797694824 | 30 | 30 → 174 | none | 8 × 9 × 3 (35), 6 × 8 × 5 (18), 4 × 13 × 5 (6), 6 × 5 × 2 (5), 3 × 2 × 4 (5), 9 × 7 × 3 (5), 4 × 3 × 3 (5) |
-| rec_1797748402 | 50 | 82 → 163 | 3 × 3 × 3 (10), 15 × 17 × 13 (9), 7 × 3 × 7 (5) | 18 × 10 × 2 (29), 10 × 7 × 3 (19), 9 × 11 × 3 (15), 3 × 3 × 3 (14), 5 × 5 × 1 (14), 8 × 10 × 4 (9), 11 × 4 × 6 (7), 8 × 13 × 6 (6), 2 × 7 × 2 (6), 12 × 5 × 4 (6), 4 × 5 × 2 (5) |
-
-FastSAM finds 31 objects where ObjectSAM found 7. No FastSAM object is taller than 14 cm, the 15 × 17 × 13 cm object of rec_1797748402 is gone, the 3 × 3 × 3 cm black cap is found in both, and rec_1797694824 (nothing with ObjectSAM) has the battery pack and the round label between the jaws. It also cuts every jaw into pieces, which the self mask removes (3.3–5.8 masks a frame). FastSAM also segments background: on rec_1797748402 the 18 × 10 × 2 object is the white desk area around the jaws, whose few points above the desk plane (paper edges) survive the desk filter.
 
 ## Fragments
 
