@@ -60,7 +60,7 @@ pub fn preprocess_into(rgb: &[u8], w: u32, h: u32, patches: bool, out: &mut Vec<
 
 /// 길이 1 로 맞춤(0 벡터는 그대로)
 pub fn normalize(v: &mut [f32]) {
-    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let n = crate::ident::dot(v, v).sqrt();
     if n > 0.0 {
         v.iter_mut().for_each(|x| *x /= n);
     }
@@ -260,7 +260,7 @@ pub fn structure(id: u32) -> Option<&'static str> {
 
 /// 이름마다 사진 코사인(글 벡터 차원 = 사진 벡터 차원)
 fn cosines(vecs: &[f32], e: &[f32]) -> Vec<f32> {
-    vecs.chunks(e.len().max(1)).map(|t| t.iter().zip(e).map(|(a, b)| a * b).sum::<f32>()).collect()
+    vecs.chunks(e.len().max(1)).map(|t| crate::ident::dot(t, e)).collect()
 }
 
 /// 가장 닮은 이름과 그 몫: 코사인에서 크기 감점(SIZE_W × ln 배율, sizes 가 있고 ext 가 주어질 때)을 뺀 값으로 고르고, 몫은 이름 전체에 대한

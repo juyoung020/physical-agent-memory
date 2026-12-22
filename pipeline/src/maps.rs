@@ -2609,7 +2609,7 @@ pub fn look_cos(a: &Obj, b: &Obj) -> Option<f32> {
                 *x += y;
             }
         }
-        let n = m.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+        let n = crate::ident::dot(&m, &m).sqrt().max(1e-12);
         Some(m.into_iter().map(|x| x / n).collect())
     };
     let (ma, mb) = (mean(a)?, mean(b)?);
