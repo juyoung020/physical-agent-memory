@@ -161,18 +161,18 @@ toolkit: in a local copy set `segmentation.py` `SEG_MARGIN_M = 0.01` (Office: 0.
 No person is needed: the arm itself moves the objects between the two sweeps and the truth is written from what it did.
 
 ```
-target/release/pam-arm movebench <plan.txt> --dry                 # plan every pick in the sim, no motion
+target/release/pam-arm movebench <plan.txt> --dry                 # print the plan, no motion
 target/release/pam-arm movebench <plan.txt> --map off             # real arm (default 127.0.0.1:7755)
 target/release/pam-arm twin arm/scenes/movebench.txt              # the same on the twin arm
 target/release/pam-arm movebench arm/scenes/movebench_plan.txt --arm 127.0.0.1:17755 --map on --sweep arm/scenes/movebench_sweep.json
 ```
 
 The run (`arm/src/movebench.rs`): a new map (`pam-arm live`, own folder and port 8095, or the next free port above it when 8095 is taken; `--port` takes exactly that one) · sweep 1 (`sweep-keys`, or `--sweep <keys.json>`)
-· with `--map off` the map is stopped and saved · `pick-real --place` for each `move` line, with the mapped objects as obstacles
+· with `--map off` the map is stopped and saved · `pam-arm move` for each `move` line, with the mapped objects as obstacles
 · the map is started again on the same memory · sweep 2 · score. With `--map on` the map keeps running while the arm carries.
 
 `plan.txt` (mm, degrees): `object <id> <class> <sx> <sy> <sz> <x> <y> <yaw> [box|cup|cyl]` and `move <id> <x> <y>`; places,
-old and new, at least 100 mm apart. An object counts as the one at a place within 50 mm. A pick that fails, or whose gripper never held the object (a plan refused at the grasp, an empty close), stops the run without a score and names that pick's `log.json`.
+old and new, at least 100 mm apart. An object counts as the one at a place within 50 mm. A move that fails (no plan, or the jaws close on nothing at every try) stops the run without a score and prints why.
 
 | score (`score.json`) | meaning |
 |---|---|

@@ -775,27 +775,6 @@ pub struct PickOpt<'a> {
     pub record: usize,
     /// 쥘 자리: 물체 가운데에서 긴 축을 따라 이만큼(m, 0 = 가운데). 긴 물체를 한쪽 끝에서 쥘 때
     pub at: f64,
-    /// 실물 실행 방식: 섭동 관문의 물체 자리 오차가 이것을 따른다(pick-real = Relook)
-    pub exec: phys::Exec,
-}
-
-/// 섭동 세계에서 집는 물체를 놓을 자리(후보 번호, 섭동 → x · y m, 세로축 rad). closes = 후보마다 닫는 명령 자세.
-/// Relook 은 다시 재어 턱 기준으로 고쳐 닫으므로 관절 영점 어긋남이 닫는 자세에서 집게 기준점을 옮긴 만큼 물체도 따라 놓는다(턱–물체 사이에는 다시 잰 잔차만)
-fn placer<'a>(robot: &'a Robot, exec: phys::Exec, closes: Vec<[f64; 6]>) -> impl Fn(usize, &phys::Perturb) -> ([f64; 2], f64) + Sync + 'a {
-    move |k: usize, p: &phys::Perturb| {
-        if !exec.residual().2 {
-            return (p.dxy, p.yaw);
-        }
-        let q = closes[k];
-        let qo: [f64; 6] = std::array::from_fn(|j| q[j] + if j < 5 { p.joint_off[j] } else { 0.0 });
-        let d = kin::sub(robot.tcp(&qo).p, robot.tcp(&q).p);
-        ([p.dxy[0] + d[0], p.dxy[1] + d[1]], p.yaw)
-    }
-}
-
-/// 경유점(명령)에서 닫는 자세
-fn close_of(w: &[(&str, [f64; 6])]) -> [f64; 6] {
-    w.iter().find(|x| x.0 == "close").map_or(w[w.len() - 1].1, |x| x.1)
 }
 
 /// 위에서 집기 계획(JSON). status: ok · not_robust · not_found · too_wide · unreachable · collision · physics_fail
@@ -1136,10 +1115,9 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                     // 섭동 관문: 기본 세계에서 성공한 후보를 섭동 세계(phys::perturbations)에서 다시 돌린다
                     let oks: Vec<usize> = (0..runs.len()).filter(|&k| runs[k].ok).collect();
                     let t_rob = std::time::Instant::now();
-                    let set = phys::perturbations(phys::ROBUST_N, bear, o.exec);
+                    let set = phys::perturbations(phys::ROBUST_N, bear);
                     let sub: Vec<_> = oks.iter().map(|&k| comp(&cands[k].wps)).collect();
-                    let place = placer(&robot, o.exec, sub.iter().map(|w| close_of(w)).collect());
-                    let rob = match phys::robust(&m, &sub, ti, &set, &place) {
+                    let rob = match phys::robust(&m, &sub, ti, &set) {
                         Ok(r) => r,
                         Err(e) => break 'phys json!({"ok": false, "error": e}),
                     };
@@ -1165,8 +1143,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
                         }
                         e
                     }).collect();
-                    let (pe, cb, fj) = o.exec.residual();
-                    let mut j = json!({"ok": best.is_some(), "exec": {"mode": o.exec.name(), "position_mm": pe * 1000.0, "camera_bias_mm": cb * 1000.0, "follows_jaw": fj},
+                    let mut j = json!({"ok": best.is_some(), "position_mm": phys::POS_ERR * 1000.0, "camera_bias_mm": phys::CAM_BIAS * 1000.0,
                         "candidates": cands.len(), "succeeded": oks.len(),
                         "gated": gate.iter().flatten().count(), "robust_passed": gate.iter().flatten().filter(|g| g.accepted()).count(), "target": scene.as_ref().unwrap().objs[ti_s].name, "physics_objects": n_phys,
                         "overlaps_ignored": m.overlaps, "chosen": best, "most_robust": top, "tried": list});
@@ -1244,10 +1221,10 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     Ok((out, frames))
 }
 
-/// 이미 낸 집기 계획(plan pick 의 physics.program: pick-real 이 실물 팔에 보내는 명령)을 시뮬 장면에서 기본 세계와 섭동 세계 ROBUST_N 개
+/// 이미 낸 집기 계획(plan pick 의 physics.program)을 시뮬 장면에서 기본 세계와 섭동 세계 ROBUST_N 개
 /// 모두에서 판정한다. 시작 = 장면의 처음 자세, 명령 키는 그대로(처짐 보상을 더하지 않음). 집는 물체 = 계획 object 가운데에
 /// 가장 가까운 장면 물체. status: ok(문턱 이상) · not_robust · physics_fail(기본 세계에서 실패)
-pub fn score(robot: &Path, scene: &Path, plan: &Path, exec: phys::Exec) -> Result<Value, String> {
+pub fn score(robot: &Path, scene: &Path, plan: &Path) -> Result<Value, String> {
     let sc = sim::load_scene(scene)?;
     let p: Value = serde_json::from_str(&std::fs::read_to_string(plan).map_err(|e| format!("{}: {e}", plan.display()))?).map_err(|e| e.to_string())?;
     let keys = p["physics"]["program"]["keys"].as_array().ok_or("계획에 physics.program 이 없음")?;
@@ -1267,15 +1244,13 @@ pub fn score(robot: &Path, scene: &Path, plan: &Path, exec: phys::Exec) -> Resul
     let t0 = std::time::Instant::now();
     let nominal = phys::batch(&m, &sc.q0, std::slice::from_ref(&w), ti)?.remove(0);
     let o = &sc.objs[ti];
-    let set = phys::perturbations(phys::ROBUST_N, o.center[1].atan2(o.center[0]), exec);
-    let kr = kin::load(robot)?;
-    let place = placer(&kr, exec, vec![close_of(&w)]);
-    let runs = phys::robust(&m, std::slice::from_ref(&w), ti, &set, &place)?.remove(0);
+    let set = phys::perturbations(phys::ROBUST_N, o.center[1].atan2(o.center[0]));
+    let runs = phys::robust(&m, std::slice::from_ref(&w), ti, &set)?.remove(0);
     let g = Gate::of(&nominal, &runs);
     let status = if !nominal.ok { "physics_fail" } else if g.accepted() { "ok" } else { "not_robust" };
-    let mut r = json!({"status": status, "exec": exec.name(), "target": o.name, "target_center_mm": [r1(o.center[0] * 1000.0), r1(o.center[1] * 1000.0)], "threshold": ROBUST_PASS,
+    let mut r = json!({"status": status, "target": o.name, "target_center_mm": [r1(o.center[0] * 1000.0), r1(o.center[1] * 1000.0)], "threshold": ROBUST_PASS,
         "nominal": nominal.json, "ms": (t0.elapsed().as_secs_f64() * 1e3).round(),
-        "worlds": runs.iter().zip(&set).map(|(r, p)| json!({"ok": r.ok, "fail": r.json["fail"], "dxy_mm": place(0, p).0.map(|x| r1(x * 1000.0)), "yaw_deg": r1(p.yaw.to_degrees()),
+        "worlds": runs.iter().zip(&set).map(|(r, p)| json!({"ok": r.ok, "fail": r.json["fail"], "dxy_mm": p.dxy.map(|x| r1(x * 1000.0)), "yaw_deg": r1(p.yaw.to_degrees()),
             "mass": (p.mass * 100.0).round() / 100.0, "friction": (p.friction * 100.0).round() / 100.0, "grip_force": (p.grip_force * 100.0).round() / 100.0,
             "joint_off_deg": p.joint_off.map(|x| (x.to_degrees() * 100.0).round() / 100.0)})).collect::<Vec<_>>()});
     g.put(&mut r);
@@ -1442,84 +1417,6 @@ fn check_path(robot: &Robot, rd: &Renderer, wps: &[(&str, [f64; 6])], objs: &[Ob
         .map(|((k, mesh, w), (n, s, p, _))| json!({"segment": format!("{}->{}", wps[k - 1].0, wps[*k].0), "mesh": mesh, "with": w, "points": n, "first_step": s, "first_at_mm": mm3(*p)}))
         .collect();
     (n_hits, list, steps)
-}
-
-/// 옮기기를 올려 지나는 높이(m): 두 끝 가운데 높은 집게 끝 높이에서 이만큼 위까지 두 끝을 곧게 올리고 그 사이를 관절 선으로
-const CARRY_UP: [f64; 4] = [0.0, 0.03, 0.06, 0.09];
-/// 든 물체가 책상 위로 지나야 하는 틈(m)
-const CARRY_DESK: f64 = 0.005;
-
-/// 든 물체(집게 끝 둘레 상자: 가로 반너비 half_xy, 집게 끝 아래 below · 위 above m)와 팔 메쉬가 경로(관절 rad, 경유점 사이는 관절 직선)에서
-/// 책상 · 물체(objs, MARGIN 여유)에 닿는 점 수와 첫 닿음
-pub fn carry_hits(robot: &Robot, rd: &Renderer, wps: &[[f64; 6]], objs: &[Obj], held: (f64, f64, f64)) -> (usize, Option<Value>) {
-    let named: Vec<(&str, [f64; 6])> = wps.iter().map(|q| ("carry", *q)).collect();
-    let (n_arm, hits, _) = check_path(robot, rd, &named, objs, u64::MAX, None, None);
-    if n_arm > 0 {
-        return (n_arm, hits.first().cloned());
-    }
-    // 든 물체 상자: 경유점 사이를 STEP_RAD 걸음으로
-    let (hxy, below, above) = held;
-    let trig: Vec<(f64, f64)> = objs.iter().map(|o| o.yaw.sin_cos()).collect();
-    for k in 1..wps.len() {
-        let (a, b) = (wps[k - 1], wps[k]);
-        let n = (((0..6).map(|j| (b[j] - a[j]).abs()).fold(0.0, f64::max) / STEP_RAD).ceil() as usize).max(1);
-        for s in 0..=n {
-            let q: [f64; 6] = std::array::from_fn(|j| a[j] + (b[j] - a[j]) * s as f64 / n as f64);
-            let p = robot.tcp(&q).p;
-            if p[2] - below < kin::DESK_Z + CARRY_DESK {
-                return (1, Some(json!({"held_object": "desk", "tcp_mm": mm3(p)})));
-            }
-            // 상자 꼭짓점 · 가운데 아래 위 점이 물체 상자(여유 MARGIN) 안이면 닿음
-            for (i, o) in objs.iter().enumerate() {
-                let (sn, cs) = trig[i];
-                for dx in [-hxy, 0.0, hxy] {
-                    for dy in [-hxy, 0.0, hxy] {
-                        for dz in [-below, 0.0, above] {
-                            if o.inside_sc(&[p[0] + dx, p[1] + dy, p[2] + dz], MARGIN, sn, cs) {
-                                return (1, Some(json!({"held_object": format!("O{}:{}", o.id, o.name), "tcp_mm": mm3(p)})));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    (0, None)
-}
-
-/// 든 자세 a → b 옮기기 길(관절 rad 경유점): 곧은 관절 선이 책상 · 물체에 안 닿으면 [a, b], 닿으면 두 끝을 같은 높이(높은 끝 + CARRY_UP)까지
-/// 곧게(접근 축을 지키고, 안 되면 축을 풀어) 올려 그 사이를 관절 선으로 [a, a 위 …, b 위 …, b](낮은 높이부터, 처음 안 닿는 것). 다 닿으면 Err(닿은 곳)
-pub fn carry_path(robot: &Robot, rd: &Renderer, a: [f64; 6], b: [f64; 6], objs: &[Obj], held: (f64, f64, f64)) -> Result<(Vec<[f64; 6]>, Value), String> {
-    let (n, first) = carry_hits(robot, rd, &[a, b], objs, held);
-    if n == 0 {
-        return Ok((vec![a, b], json!({"via_z_mm": null})));
-    }
-    let up = |q: [f64; 6], h: f64| -> Option<Vec<[f64; 6]>> {
-        if h < 0.002 {
-            return Some(vec![]);
-        }
-        let t = robot.tcp(&q);
-        let ax = kin::col(&t.r, 0);
-        let s5 = [q[0], q[1], q[2], q[3], q[4]];
-        // 접근 축을 지켜 못 오르면(팔이 닿는 끝) 축을 풀이에 맡긴 IK 로(rise_line 과 같음)
-        let top = kin::add(t.p, [0.0, 0.0, h]);
-        line(robot, t.p, top, ax, &s5, RAISE_STEP)
-            .or_else(|| line_with(t.p, top, &s5, RAISE_STEP, |p, s| robot.tcp_ik_free(p, s)))
-            .map(|l| l.iter().map(|x| [x[0], x[1], x[2], x[3], x[4], q[5]]).collect())
-    };
-    let (za, zb) = (robot.tcp(&a).p[2], robot.tcp(&b).p[2]);
-    for h in CARRY_UP {
-        let z = za.max(zb) + h;
-        let (Some(ua), Some(ub)) = (up(a, z - za), up(b, z - zb)) else { continue };
-        let mut w = vec![a];
-        w.extend(&ua);
-        w.extend(ub.iter().rev());
-        w.push(b);
-        if carry_hits(robot, rd, &w, objs, held).0 == 0 {
-            return Ok((w, json!({"via_z_mm": r1(z * 1000.0), "rise_a_mm": r1((z - za) * 1000.0), "rise_b_mm": r1((z - zb) * 1000.0), "direct_hit": first})));
-        }
-    }
-    Err(format!("옮기기 길이 높은 끝 위 {} mm 까지 올려도 닿음(또는 못 오름): {}", CARRY_UP[CARRY_UP.len() - 1] * 1000.0, first.unwrap_or(Value::Null)))
 }
 
 #[cfg(test)]

@@ -393,6 +393,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **호환 변경:** embeddings are PE-Core (1024-d) instead of SigLIP2 (768-d); stored memories need a rebuild.
 
 ### Removed
+- The old real-arm pick: `pam-arm pick-real`, `pick-check` and `locate`, the `relook` execution mode of `plan` (`--exec`; the answer's `exec` is now `position_mm` and `camera_bias_mm`) and the motion port's `stream` request. `pam-arm move` replaced them; `movebench` now moves objects with it.
 - The optional link to the original RTAB-Map C++ program (`rtabmap` feature); the Rust SLAM in `slam/` is unchanged.
 - The `MEMMAP_PARTS`, `MEMMAP_PTS_LOG` and `MEMMAP_CKPT_EVERY` debug switches of `ondevice`.
 - Three stale programs of the `ondevice` crate: `bench` (it called the former `memmap`), `objcmp` and `rgbd2tum`.
@@ -411,6 +412,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- The collision check of a path refuses joint values that are not finite numbers; it answered "no collision" for them.
+- Points of a mat no longer belong to the objects standing on it, and pieces of the mat no longer become objects.
 - The map knows a carried object's place right after its release: it goes along with the jaw that pushes it to the fixed pad while closing, and stands upright on the desk again when let go.
 - Objects that are still there are no longer taken as removed after a view was moved against the others: views go in at the arm's own poses.
 - A carried object no longer gets a second wall after it is set down: new views first correct where the object lies, then add only surface it did not have.

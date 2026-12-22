@@ -8,7 +8,7 @@ The same 50 Hz joint command should move the simulated arm and the real arm the 
 | `pam-arm sysid fit <trace.jsonl>... [--out <json>]` | replays the real traces in the physics and fits the servo model (default output `arm/calib/so101_dyn.json`) |
 | `pam-arm sysid check <trace.jsonl>... [--dyn <json>] [--csv <file>]` | joint RMSE of the robot MJCF's servo values and of the current model (or `--dyn`) against real traces |
 | `pam-arm sysid synth [<dir>]` | fitter test: simulates the excitation program with known servo values and fits them back (default `data/sysid/synth`) |
-| `pam-arm sysid send <plan.json> [--arm host:port]` | real arm (default 127.0.0.1:7755) or twin: checks the program in the physics again, checks that the arm is at rest (every joint within 40 ticks of `real::REST`), sends it to the motion port and prints the answer with its trace path |
+| `pam-arm sysid send <plan.json> [--arm host:port]` | real arm (default 127.0.0.1:7755) or twin: checks the program in the physics again, checks that the arm is at rest (every joint within 40 ticks of `source::REST`), sends it to the motion port and prints the answer with its trace path |
 
 All take `--robot <MJCF>` (default `kin/so101/so101_task_robot.xml`) and read the joint zeros from `arm/calib/so101.json`.
 
@@ -36,11 +36,11 @@ Servo law each step, per joint: goal g = the newest goal sent at least `latency_
 
 ## Recording
 
-`pam-arm servo` and `pam-arm twin` write one trace per motion request, `keys` or `stream` (`data/servo_trace/` and `data/twin_trace/<unix ms>.jsonl`, the path comes back as `"trace"` in the answer; recorder in `arm/src/motion.rs`, format in [real-arm.md](real-arm.md)): every goal sent with its send time and the six ticks read right after it, the servo registers, and the gripper executor state. `fit` and `check` read both, so a `pick-real` run on the real arm and the same run on the twin compare directly.
+`pam-arm servo` and `pam-arm twin` write one trace per motion request (`data/servo_trace/` and `data/twin_trace/<unix ms>.jsonl`, the path comes back as `"trace"` in the answer; recorder in `arm/src/motion.rs`, format in [real-arm.md](real-arm.md)): every goal sent with its send time and the six ticks read right after it, the servo registers, and the gripper executor state. `fit` and `check` read both, so a `pick-real` run on the real arm and the same run on the twin compare directly.
 
 ## Excitation program
 
-`record-plan` builds the program from the rest pose (`real::REST`) and back, 186 s, 206 keys:
+`record-plan` builds the program from the rest pose (`source::REST`) and back, 186 s, 206 keys:
 
 1. rest → the lift pose (`pickcheck::START_DEG`, 3 s);
 2. three poses with different gravity loads (model degrees, shoulder_pan … wrist_roll): folded high (0, −60, 45, 75, 0), half forward (0, −35, 15, 80, 0), reaching forward (0, −25, −5, 85, 0); in each, shoulder_lift, elbow_flex and wrist_flex step +1.2°, 0, −1.2°, 0 (0.2 s each, held 1 s), so every pose is held after an approach from above and from below;
@@ -135,4 +135,4 @@ target/release/pam-arm sysid fit data/servo_trace/<trace>.jsonl
 target/release/pam-arm sysid check data/servo_trace/<other trace>.jsonl
 ```
 
-Fit on one run and check on another (a second run of the plan, or any later motion trace such as a `pick-real` run) for a held-out number.
+Fit on one run and check on another (a second run of the plan, or any later motion trace such as a `move` run) for a held-out number.

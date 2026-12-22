@@ -230,8 +230,8 @@ mod tests {
         let Some(mut p) = planner() else { return };
         let robot = kin::load(&kin::robot_xml()).unwrap();
         // 집게 끝이 앞으로 내려가는 길: 그 끝자리에 상자
-        let a = crate::real::model_q(&robot, &[2048.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0]);
-        let b = crate::real::model_q(&robot, &[2048.0, 2000.0, 2100.0, 2810.0, 2072.0, 1503.0]);
+        let a = crate::source::model_q(&robot, &[2048.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0]);
+        let b = crate::source::model_q(&robot, &[2048.0, 2000.0, 2100.0, 2810.0, 2072.0, 1503.0]);
         let tip = robot.tcp(&b).p;
         p.add_box("block", [0.02, 0.02, 0.02], tip, 0.0).unwrap();
         let path = Path6 { q: vec![a, b], ..Default::default() };
@@ -246,11 +246,25 @@ mod tests {
         assert_eq!(p.place_blocked(0, [0.4, 0.2, kin::DESK_Z + 0.02], 0.0), None);
     }
 
+    /// 숫자가 아닌 관절값은 통과가 아니다(거리 비교가 모두 거짓이라 "충돌 없음"으로 나오던 것)
+    #[test]
+    fn a_path_that_is_not_a_number_is_refused() {
+        let Some(mut p) = planner() else { return };
+        let robot = kin::load(&kin::robot_xml()).unwrap();
+        let a = crate::source::model_q(&robot, &[2048.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0]);
+        for (k, bad) in [(1, f64::NAN), (0, f64::INFINITY), (5, f64::NAN)] {
+            let mut b = a;
+            b[k] = bad;
+            let r = p.sweep(&[Path6 { q: vec![a, b], ..Default::default() }, Path6 { q: vec![a, a], ..Default::default() }]);
+            assert!(!r[0].ok && r[1].ok, "{k} {bad}: {r:?}");
+        }
+    }
+
     #[test]
     fn a_carried_box_hits_what_it_passes() {
         let Some(mut p) = planner() else { return };
         let robot = kin::load(&kin::robot_xml()).unwrap();
-        let a = crate::real::model_q(&robot, &[2048.0, 1700.0, 2300.0, 2810.0, 2072.0, 1503.0]);
+        let a = crate::source::model_q(&robot, &[2048.0, 1700.0, 2300.0, 2810.0, 2072.0, 1503.0]);
         let mut b = a;
         b[0] += 0.6;
         let ta = robot.tcp(&a).p;

@@ -1,7 +1,7 @@
 //! `pam-arm twin <장면.txt> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>]`: 쌍둥이 팔 서버.
 //!
 //! 실물 팔 서버 셋(서보 상태 · 카메라 · 서보 동작)과 같은 프로토콜을 물리(`phys::PhysScene`)와 시뮬 렌더(`sim::Renderer`)로 낸다.
-//! 실물 클라이언트(`pick-real` · `calib --live` · `--live`)는 `--arm <이 주소>` 하나로 그대로 붙는다.
+//! 실물 클라이언트(`move` · `calib --live` · `--live`)는 `--arm <이 주소>` 하나로 그대로 붙는다.
 //! - 동작 · 상태: [`crate::motion`] 그대로(키 보간 · 집게 실행기 · 충돌 정지 · 정착 · 토크 끔이 실물 서보 서버와 같은 코드). 다른 것은 서보 줄([`TwinBus`])뿐.
 //! - 서보 줄: 물리 세계가 벽시계에 맞춰 2 ms 단계로 돈다(따로 스레드). 서보 = 시뮬 전체와 같은 서보 모델(`dynamics::ServoSim`,
 //!   arm/calib/so101_dyn.json: 지연 · 데드밴드 · 마찰)에 STS3215 의 정수 틱 목표 · 토크 상한(집게 쥘 때 70 %) · 토크 끔을 건 것.
@@ -9,7 +9,7 @@
 //! - 카메라: 초당 15 장, 그 순간 물리의 팔 · 물체 자세로 640 × 480 컬러 · 정답 깊이를 그려 D435 처럼 망가뜨린 깊이(`depth::d435_sim`)와 함께
 //!   실물 카메라가 찍고서 내놓기까지 걸리는 만큼(rscam::CAM_LAG_S) 늦게 [`crate::rscam::Frames`](실물 카메라 서버와 같은 코드)로 낸다.
 //! - 관절 영점 보정(`--calib`, 기본 arm/calib/so101.json)은 클라이언트와 같은 값을 쓴다: 틱 = 물리 참각 − 영점.
-//! - 처음 자세 = 실물 쉬는 자세(`real::REST` 틱), 토크 꺼진 채로 시작한다(실물 서보 서버처럼).
+//! - 처음 자세 = 실물 쉬는 자세(`source::REST` 틱), 토크 꺼진 채로 시작한다(실물 서보 서버처럼).
 use crate::{motion, phys, rscam, sim, source};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 pub const HELP: &str = "pam-arm twin <장면.txt> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>]
   실물 팔 서버(서보 상태 · 카메라 · 서보 동작)와 같은 프로토콜을 물리 · 시뮬 렌더로 낸다. 기본 --arm 127.0.0.1:17755
-  (상태 17755 · 카메라 17756 · 동작 17757). 실물 클라이언트는 --arm 127.0.0.1:17755 로 붙는다(예: pam-arm pick-real 169 5 --shape cup --go --arm 127.0.0.1:17755)";
+  (상태 17755 · 카메라 17756 · 동작 17757). 실물 클라이언트는 --arm 127.0.0.1:17755 로 붙는다(예: pam-arm move O3 --to 200 90 --go --arm 127.0.0.1:17755)";
 
 /// 실물 STS3215 부하 레지스터(0–1000) = |a · 오차(틱) − b · 속도(틱/s)|, 1000 에서 자름, 토크 끄면 0: 관절마다 (a, b).
 /// 실물 기록 둘(data/servo_trace/1797860231110 · 1797854707413, 같은 판의 훑기 8100 읽기)에 맞춘 값, 잔차 8–13(부하 p95 56–216).
@@ -211,7 +211,7 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     let off = robot.joint_offset;
     let sc = sim::load_scene(&scene)?;
     let model: &'static phys::Model = Box::leak(Box::new(phys::Model::new(&robot_xml, &sc)?));
-    let q0 = kin::model_from_ticks(&off, &crate::real::REST);
+    let q0 = kin::model_from_ticks(&off, &crate::source::REST);
     let ps = phys::PhysScene::new(model, &q0)?;
     let q = ps.arm();
     let ps = Arc::new(Mutex::new(ps));

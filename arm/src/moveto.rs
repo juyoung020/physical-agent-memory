@@ -14,7 +14,7 @@
 mod pp;
 
 use crate::act::Obj;
-use crate::real::{Arm, REST, Tcp, model_q, ticks};
+use crate::source::{ArmAddr, REST, model_q, ticks};
 use kin::{M3, Robot, V3};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -400,7 +400,7 @@ fn pan_push(trace: &str) -> u64 {
 
 /// 실물로 한 구간. hold: 이 구간에 쥐거나 들고 있는 기억 물체 번호(서보 서버가 상태에 실어 지도가 그 물체를 든 것으로 잡게).
 /// 서보가 서거나 회전 관절 부하가 넘으면 Err
-fn send(arm: &mut Tcp, w: &[Way], off: bool, hold: Option<u64>) -> Result<[f64; 6], String> {
+fn send(arm: &ArmAddr, w: &[Way], off: bool, hold: Option<u64>) -> Result<[f64; 6], String> {
     let s = arm.state()?;
     let keys: Vec<Value> = timed(&s, w).iter().map(|(t, q)| json!([t, q])).collect();
     let mut req = json!({"keys": keys, "torque_off_end": off});
@@ -421,7 +421,7 @@ fn send(arm: &mut Tcp, w: &[Way], off: bool, hold: Option<u64>) -> Result<[f64; 
 /// 처짐 바로잡기: 서보는 중력에 눌려 명령보다 몇 틱 덜 간 채 선다(실물 2026-12-22, 옮기기 30 번: 팔꿈치 10–26 · 손목 7–12 틱,
 /// 집게 끝으로 5–16 mm 낮고 가깝게). 물기 전에 모자란 만큼 더한 명령을 한 번 더 건다(12–15 → 5 mm).
 /// 답: 건 명령, 바로잡기 전 · 뒤 실제 틱
-fn unsag(arm: &mut Tcp, goal: &[f64; 6], act: &[f64; 6]) -> Result<([f64; 6], [[f64; 6]; 2]), String> {
+fn unsag(arm: &ArmAddr, goal: &[f64; 6], act: &[f64; 6]) -> Result<([f64; 6], [[f64; 6]; 2]), String> {
     let mut cmd = *goal;
     (0..5).for_each(|k| cmd[k] += (goal[k] - act[k]).clamp(-UNSAG_MAX, UNSAG_MAX));
     // 회전 관절은 중력에 처지지 않는다: 덜 간 것은 턱이 책상 · 물체에 닿은 것일 수 있어, 미는 힘이 PAN_LOAD 아래에 머물게 조금만
@@ -636,10 +636,8 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, via_hover: bool
     if !["ring", "box", "cyl"].contains(&shape) {
         return Err(usage(format!("--shape {shape}: ring, box or cyl")));
     }
-    let a = crate::source::ArmAddr::from_args(v, crate::source::REAL_ARM).map_err(usage)?;
-    let state_addr = a.state.clone();
-    let mut arm = Tcp { state: a.state, motion: a.motion, camera: a.camera };
-    let mut robot = kin::load(robot_xml).map_err(usage)?;
+    let arm = ArmAddr::from_args(v, crate::source::REAL_ARM).map_err(usage)?;
+        let mut robot = kin::load(robot_xml).map_err(usage)?;
     robot.apply_calib(&crate::calib::default_path()).map_err(usage)?;
     // 계획만 할 때 서보 서버가 없으면 쉬는 자세에서 시작하는 것으로 본다
     let (start, start_from) = match arm.state() {
@@ -854,22 +852,22 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, via_hover: bool
         return Ok(out);
     }
 
-    let held = |arm: &mut Tcp| -> Result<(bool, f64, f64), String> {
-        let load = crate::source::StateReader::connect(&state_addr).and_then(|mut r| r.state_load()).map_err(|e| e.to_string())?.1.unwrap_or(0.0);
+    let held = || -> Result<(bool, f64, f64), String> {
+        let load = crate::source::StateReader::connect(&arm.state).and_then(|mut r| r.state_load()).map_err(|e| e.to_string())?.1.unwrap_or(0.0);
         let g = arm.state()?[5];
         Ok((load >= HOLD_LOAD || g > crate::held::grip_empty_tick() + kin::GRIP_HELD_MARGIN, g, load))
     };
     let stop = |s: &str, e: String| fail(s, e, "the arm stands where it stopped with torque on; look at the photo, then pam-arm rest");
     let k = |n: &str| w.iter().position(|x| x.0 == n).unwrap();
     let f = full(w);
-    let act = send(&mut arm, &f[..f.len() - w.len() + k("down") + 1], false, None).map_err(|e| stop("approach", e))?;
+    let act = send(&arm, &f[..f.len() - w.len() + k("down") + 1], false, None).map_err(|e| stop("approach", e))?;
     // 처짐을 바로잡은 명령을 닫고 머무는 동안에도 그대로 건다(원래 명령으로 돌아가면 다시 처진다)
-    let (down, sag_down) = unsag(&mut arm, &w[k("down")].1, &act).map_err(|e| stop("approach", e))?;
+    let (down, sag_down) = unsag(&arm, &w[k("down")].1, &act).map_err(|e| stop("approach", e))?;
     let held_at = |n: &'static str, x: &[f64; 6]| -> Way { (n, [x[0], x[1], x[2], x[3], x[4], w[k(n)].1[5]]) };
-    send(&mut arm, &[held_at("close", &down), held_at("hold", &down)], false, Some(o.id)).map_err(|e| stop("grasp", e))?;
-    let (ok, g0, load) = held(&mut arm).map_err(|e| stop("grasp", e))?;
+    send(&arm, &[held_at("close", &down), held_at("hold", &down)], false, Some(o.id)).map_err(|e| stop("grasp", e))?;
+    let (ok, g0, load) = held().map_err(|e| stop("grasp", e))?;
     // 놓침(빈 곳을 쥠 · 들다 미끄러짐): 벌리고 물러나, 더 해 볼 수 있으면 그 자리를 바라보고 아니면 쉬러 간다
-    let missed = |arm: &mut Tcp, at: &str, why: String| -> Value {
+    let missed = |at: &str, why: String| -> Value {
         let mut open = w[k(at)].1;
         open[5] = w[k("pre")].1[5];
         let mut b = vec![("open", open), ("pre", w[k("pre")].1)];
@@ -880,7 +878,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, via_hover: bool
         } else {
             b.extend(home_ways());
         }
-        if let Err(e) = send(arm, &b, !after.again, None) {
+        if let Err(e) = send(&arm, &b, !after.again, None) {
             return stop("home", e);
         }
         if after.again {
@@ -893,22 +891,23 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, via_hover: bool
     if !ok {
         // 빈손으로 닫힌 것: 그 틱이 오늘의 빈손 닫힘
         crate::held::save_grip_empty(g0, "pam-arm move closed on nothing");
-        return Err(missed(&mut arm, "down", format!("the jaws closed on nothing (tick {g0:.0}, load {load:.0})")));
+        return Err(missed("down", format!("the jaws closed on nothing (tick {g0:.0}, load {load:.0})")));
     }
-    send(&mut arm, &w[k("lift")..=k("lift")], false, Some(o.id)).map_err(|e| stop("carry", e))?;
+    send(&arm, &w[k("lift")..=k("lift")], false, Some(o.id)).map_err(|e| stop("carry", e))?;
     // 든 뒤 집게가 빈손 닫힘까지 닫혔으면 미끄러져 놓친 것. 조금 더 닫힌 것은 무른 물체가 눌린 것(튜브: 1358 → 1349 로 쥔 채 들림, 손목 사진)
     let g1 = arm.state().map_err(|e| stop("carry", e))?[5];
     if g1 < g0 - 8.0 && g1 <= crate::held::grip_empty_tick() + crate::held::DROP_OVER_EMPTY {
-        return Err(missed(&mut arm, "lift", format!("the object slipped while lifting (gripper tick {g0:.0} → {g1:.0})")));
+        return Err(missed("lift", format!("the object slipped while lifting (gripper tick {g0:.0} → {g1:.0})")));
     }
     // 놓을 때는 처짐을 바로잡지 않는다: 물체가 책상에 닿아 있어 나아지지 않았다(실물: 6 → 6, 8 → 11 mm)
-    send(&mut arm, &w[k("above")..], false, Some(o.id)).map_err(|e| stop("carry", e))?;
+    send(&arm, &w[k("above")..], false, Some(o.id)).map_err(|e| stop("carry", e))?;
+    out["put_down_unix"] = json!(crate::source::now());
     // 새 자리를 바라보며 머문 뒤 쉬러 감
     let mut b = after_ways(look);
     if after.stay {
         b.truncate(2);
     }
-    send(&mut arm, &b, !after.stay, None).map_err(|e| stop("home", e))?;
+    send(&arm, &b, !after.stay, None).map_err(|e| stop("home", e))?;
     let since = after.fresh.then(|| crate::source::now() - LOOK_SEEN);
     out["held"] = json!({"tick": g0, "load": load});
     let tip = |t: &[f64; 6]| robot.tcp(&kin::ticks_to_rad(t)).p;
@@ -1091,27 +1090,25 @@ pub fn rest(v: &[String]) -> Result<(), String> {
 
 /// 쉬는 자세로 가서 토크를 끔
 fn rest_arm(v: &[String]) -> Result<[f64; 6], String> {
-    let a = crate::source::ArmAddr::from_args(v, crate::source::REAL_ARM)?;
-    let mut arm = Tcp { state: a.state, motion: a.motion, camera: a.camera };
+    let arm = ArmAddr::from_args(v, crate::source::REAL_ARM)?;
     let s = arm.state()?;
     // 이미 쉬는 자세 둘레면 위로 돌아가지 않고 바로
     let w = if (0..5).all(|k| (s[k] - REST[k]).abs() < 60.0) { home_ways()[2..].to_vec() } else { home_ways() };
-    send(&mut arm, &w, true, None)
+    send(&arm, &w, true, None)
 }
 
 /// `pam-arm grip-cal`: 위 자세에서 빈손으로 집게를 닫아 선 틱을 재고(held::GRIP_EMPTY_FILE) 쉬는 자세로(토크 끔)
 pub fn grip_cal(v: &[String]) -> Result<(), String> {
     only_arm(v)?;
-    let a = crate::source::ArmAddr::from_args(v, crate::source::REAL_ARM)?;
-    let mut arm = Tcp { state: a.state, motion: a.motion, camera: a.camera };
+    let arm = ArmAddr::from_args(v, crate::source::REAL_ARM)?;
     let mut shut = UP;
     shut[5] = kin::GRIP_TICK0;
-    send(&mut arm, &[("up", UP), ("close", shut), ("hold", shut)], false, None)?;
+    send(&arm, &[("up", UP), ("close", shut), ("hold", shut)], false, None)?;
     let g = arm.state()?[5];
     let saved = crate::held::save_grip_empty(g, "pam-arm grip-cal");
     let mut b = vec![("open", UP)];
     b.extend(home_ways()[2..].to_vec());
-    let p = send(&mut arm, &b, true, None)?;
+    let p = send(&arm, &b, true, None)?;
     println!("{}", json!({"ok": saved, "empty_close_tick": g, "file": crate::held::GRIP_EMPTY_FILE, "ticks": p, "torque": "off"}));
     Ok(())
 }

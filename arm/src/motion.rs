@@ -8,10 +8,7 @@
 //!   키 사이는 최소 저크로 50 Hz 마다 목표를 옮긴다. 목표–실제 차이 > 80 틱 또는 부하 > 600 이 세 번 이어지면 그 자리에 서고 남은 키를 버린다.
 //!   집게 실행기는 `pam-arm drive` 와 같은 차례: 닫는 키에서 집게가 막혀 멈추면 23 틱 더 조이고 0.3 s 뒤 토크 상한 70 % 로 쥔다.
 //!   끝에 팔 관절이 0.2 s 동안 3 틱 안으로 멈출 때까지(1.5 s 까지) 기다린다. torque_off_end 면 그 뒤 토크를 끈다(쉬는 자세에서는 끈다).
-//! - 동작 포트 흐름: `{"stream":[[틱 6], ...], "dt": 0.02, "torque_off_end": bool}` 한 줄 → 같은 답. 첫 줄 = 지금 자리(80 틱 넘게 다르면 거절),
-//!   명령 k 를 (k−1)·dt ~ k·dt 초에 그대로 건다(보간 없음: `plan pick` 물리가 받은 50 Hz 명령 그대로, `pam-arm pick-real`).
-//!   닫는 흐름(마지막 집게 명령이 시작 때 집게보다 100 틱 넘게 닫힘)에서 집게 실행기가 닿음을 본다. 충돌 정지 · 정착은 키와 같다.
-//! - 동작 기록([`Arm::trace_to`] 폴더가 있으면, `pam-arm sysid` 가 읽는다): 요청마다 `<유닉스 ms>.jsonl`, 답의 "trace". 첫 줄 = 요청(시작 틱 · keys 또는 stream · 레지스터),
+//! - 동작 기록([`Arm::trace_to`] 폴더가 있으면, `pam-arm sysid` 가 읽는다): 요청마다 `<유닉스 ms>.jsonl`, 답의 "trace". 첫 줄 = 요청(시작 틱 · keys · 레지스터),
 //!   그다음 목표를 걸 때마다 {tc 건 시각 s, cmd 건 틱 6, tr 읽은 시각 s(읽기 가운데), read 틱 6, load 부하 6(0–1000), grip 집게 실행기 상태}, 정착도 같이, 끝 줄 = 답.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -324,46 +321,6 @@ impl<B: Bus + 'static> Arm<B> {
         self.finish(keys.last().map(|k| k.1), torque_off, tr)
     }
 
-    /// 50 Hz 명령 흐름 실행(모듈 설명): qs[0] = 시작(지금 자리와 STOP_ERR 안), 명령 k 를 (k−1)·dt ~ k·dt 초 동안 그대로 건다
-    /// (`plan pick` 물리가 받은 0 차 유지 명령 그대로, 보간 없음). 닫는 흐름 = 마지막 집게 명령이 시작 때 실제 집게보다 CLOSE_KEY 넘게 닫힌 흐름
-    pub fn run_stream(&self, qs: &[[f64; 6]], dt: f64, torque_off: bool) -> Value {
-        let Some((p0, _)) = self.read() else { return json!({"ok": false, "why": "read fail"}) };
-        let p0f = p0.map(|x| x as f64);
-        let gap = (0..5).map(|i| (qs[0][i] - p0f[i]).abs()).fold(0.0, f64::max);
-        if gap > STOP_ERR {
-            return json!({"ok": false, "why": format!("stream start is {gap:.0} ticks from the current pose"), "pos": p0});
-        }
-        self.bus.lock().unwrap().enable(&p0);
-        let mut tr = self.open_trace(json!({"start": p0, "stream": qs, "dt": dt, "torque_off_end": torque_off}));
-        let (a5, n) = (p0f[5], qs.len());
-        let closing = qs[n - 1][5] < a5 - CLOSE_KEY;
-        let mut bad = 0u32;
-        let t0 = tr.t0;
-        loop {
-            let e = t0.elapsed().as_secs_f64();
-            let k = ((e / dt).floor() as usize + 1).min(n - 1);
-            let mut g = qs[k];
-            if let Some(c) = *self.cur.lock().unwrap() {
-                g[5] = self.grip_exec(g[5], c.0[5], closing, a5);
-            }
-            if let Some(stop) = self.guard(&g, &mut bad, &format!("sample {k}/{n}"), &mut tr) {
-                return tr.close(stop);
-            }
-            let next = k as f64 * dt;
-            if k == n - 1 {
-                // 마지막 명령을 제 몫(dt)만큼 건 뒤 끝
-                let rest = next - t0.elapsed().as_secs_f64();
-                if rest > 0.0 {
-                    std::thread::sleep(Duration::from_secs_f64(rest));
-                }
-                break;
-            }
-            std::thread::sleep(Duration::from_secs_f64((next - t0.elapsed().as_secs_f64()).max(0.001)));
-        }
-        self.log(&format!("stream {n} samples done {:?}", self.cur.lock().unwrap().map(|c| c.0)));
-        self.finish(Some(qs[n - 1]), torque_off, tr)
-    }
-
     /// 끝: 정착(팔 관절이 0.2 s 동안 3 틱 안, 1.5 s 까지; 쥐고 있으면 실행기가 계속 쥔다) · torque_off 면 토크 끔 · 답
     fn finish(&self, goal: Option<[f64; 6]>, torque_off: bool, mut tr: Trace) -> Value {
         let mut out = json!({"ok": true});
@@ -466,20 +423,11 @@ impl<B: Bus + 'static> Arm<B> {
                     })
                     .collect()
             });
-            let stream: Option<Vec<[f64; 6]>> = req["stream"].as_array().map(|qs| {
-                qs.iter()
-                    .filter_map(|q| {
-                        let q = q.as_array().filter(|a| a.len() == 6)?;
-                        Some(std::array::from_fn(|i| q[i].as_f64().unwrap_or(2047.0)))
-                    })
-                    .collect()
-            });
             let off = req["torque_off_end"].as_bool().unwrap_or(false);
             *self.hold_id.lock().unwrap() = req["hold_id"].as_u64();
-            let res = match (keys, stream) {
-                (Some(k), _) if !k.is_empty() => self.run_keys(&k, off),
-                (_, Some(s)) if s.len() >= 2 => self.run_stream(&s, req["dt"].as_f64().filter(|d| *d > 0.0).unwrap_or(0.02), off),
-                _ => json!({"ok": false, "why": "keys 또는 stream 없음"}),
+            let res = match keys {
+                Some(k) if !k.is_empty() => self.run_keys(&k, off),
+                _ => json!({"ok": false, "why": "keys 없음"}),
             };
             *self.hold_id.lock().unwrap() = None;
             self.log(&format!("move {res}"));
@@ -610,22 +558,6 @@ mod tests {
         for ev in ["gripper_contact", "gripper_hold", "gripper_release"] {
             assert!(log.contains(ev), "{ev} 없음:\n{log}");
         }
-    }
-
-    #[test]
-    fn stream_plays_samples_without_interpolation() {
-        // 명령 흐름: 첫 줄 = 지금 자리, 그 뒤 명령을 그대로 건다. 끝 자리 = 마지막 명령
-        let (a, _, _) = arm(None, 0.0);
-        let s0 = [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0];
-        let qs: Vec<[f64; 6]> = (0..=20).map(|k| [2047.0 + 3.0 * k as f64, 2047.0, 2047.0 - 2.0 * k as f64, 2047.0, 2047.0, 2400.0]).collect();
-        assert_eq!(qs[0], s0);
-        let r = a.run_stream(&qs, 0.02, false);
-        assert_eq!(r["ok"], true, "{r}");
-        let p: Vec<f64> = r["pos"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
-        assert!((p[0] - 2107.0).abs() <= 1.0 && (p[2] - 2007.0).abs() <= 1.0, "{p:?}");
-        // 지금 자리와 먼 흐름은 거절
-        let far: Vec<[f64; 6]> = vec![[2300.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0]; 3];
-        assert_eq!(a.run_stream(&far, 0.02, false)["ok"], false);
     }
 
     #[test]

@@ -28,7 +28,6 @@ mod forget;
 mod grip;
 mod held;
 mod live;
-mod locate;
 mod models;
 mod motion;
 mod movebench;
@@ -36,9 +35,7 @@ mod moveto;
 mod moved;
 mod objbench;
 mod phys;
-mod pickcheck;
 mod quality;
-mod real;
 mod rscam;
 mod scan;
 mod servo;
@@ -74,8 +71,8 @@ fn usage() -> ! {
     eprintln!(
         "pam-arm drive <장면> [--port N] [--stream <파일|->] [--run <프로그램>]   (관절 수준 시뮬, pam-arm drive --help)
          pam-arm objects <기억 폴더 | 장면> [--floor-z m]
-         pam-arm plan pick <기억 폴더 | 장면> <id> [--scene <장면>] [--shots <폴더>] [--at mm] [--floor-z m] [--exec open-loop|relook]
-         pam-arm plan score <장면> <계획 JSON> [--exec open-loop|relook]   (plan pick 이 낸 계획을 기본 세계 · 섭동 세계에서 다시 판정)
+         pam-arm plan pick <기억 폴더 | 장면> <id> [--scene <장면>] [--shots <폴더>] [--at mm] [--floor-z m]
+         pam-arm plan score <장면> <계획 JSON>   (plan pick 이 낸 계획을 기본 세계 · 섭동 세계에서 다시 판정)
          pam-arm check <장면> <기억 폴더> [--floor-z m]
          pam-arm bench <장면.txt> <기억 폴더> [--floor-z m]   (물체 기억 벤치: IoU · P/R/F1 · mAP · 위치 AP · 크기 %)
          pam-arm movebench <계획.txt> [--map off|on] [--dry]   (팔이 직접 물체를 옮기고 지도를 채점)
@@ -86,7 +83,6 @@ fn usage() -> ! {
          pam-arm calib <기록 폴더 | 장면.txt>... | --live [--arm host:port] [--secs 180] [--out <json>]
          pam-arm move <O번호|이름|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <기억 폴더>] [--arm host:port] [--go]   (실물: 지도의 물체를 다른 자리로. --go 없으면 계획 · 충돌 검사만. docs/agent-cli.md)
          pam-arm rest [--arm host:port]  ·  pam-arm grip-cal [--arm host:port]   (실물이 움직임: 쉬는 자세로 가서 토크 끔 · 집게 빈손 닫힘 재기. pam-arm move --help)
-         pam-arm pick-real <x mm> <y mm> [--shape cup|box] [--d mm] [--h mm] [--go] [--arm host:port]
          pam-arm models [check [--remote] | fetch [--optional] [--only <글,…>] [--to <폴더>] [--src <체크포인트>] | ls <체크포인트>]   (모델 · 팔 메쉬 · 시뮬 물체 확인 · 받기, docs/setup.md)
          pam-arm live [--arm host:port] [--port 8092] [--out <기억 폴더>] [-- <ondevice 인자>]   (실물 팔 실시간 책상 지도 + 뷰어 한 명령)
          pam-arm servo <직렬 포트> [--log <파일>]  ·  pam-arm camera [--lib <realsense2>] [--check]   (실물 팔 서버 127.0.0.1:7755 · 7756 · 7757)
@@ -285,11 +281,6 @@ fn main() {
         eprintln!("내보냄: 장면 {n} 장 → {out}");
         return;
     }
-    // pam-arm pick-real <x mm> <y mm> [모양 인자] [--arm host:port] [--go]: 시뮬이 검증한 집기 흐름을 실물로(real.rs)
-    if v.first().map(String::as_str) == Some("pick-real") {
-        real::run(&v, calib::real_xml()).unwrap_or_else(|e| fail(&e));
-        return;
-    }
     // pam-arm move <물체> --to <x mm> <y mm> [--go] · pam-arm rest: 지도의 물체를 다른 자리로(moveto.rs)
     if v.first().map(String::as_str) == Some("move") {
         std::process::exit(moveto::run(&v, calib::real_xml()));
@@ -306,16 +297,6 @@ fn main() {
     // pam-arm twin <장면> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>]: 쌍둥이 팔 서버(twin.rs)
     if v.first().map(String::as_str) == Some("twin") {
         twin::run(&v, calib::real_xml()).unwrap_or_else(|e| fail(&e));
-        return;
-    }
-    // pam-arm pick-check <장면.txt> [--trials N] [--seed S]: pick-real 의 집기를 시뮬 팔(물리 + 손목 사진)로 끝까지(pickcheck.rs)
-    if v.first().map(String::as_str) == Some("pick-check") {
-        pickcheck::run(&v, calib::real_xml()).unwrap_or_else(|e| fail(&e));
-        return;
-    }
-    // pam-arm locate <사진.png> <x mm> <y mm> [모양 인자] --ticks …: 손목 사진에서 물체 찾기(locate.rs)
-    if v.first().map(String::as_str) == Some("locate") {
-        locate::cli(&v, kin::robot_xml()).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm live [--arm host:port] [--port 8092] [--out <기억 폴더>] [-- <ondevice 인자>]: 실물 팔 실시간 책상 지도 한 명령(live.rs)
@@ -378,22 +359,17 @@ fn main() {
         let opt = |k: &str| v.iter().position(|x| x == k).and_then(|i| v.get(i + 1)).cloned();
         let fz = opt("--floor-z").and_then(|x| x.parse().ok()).unwrap_or(kin::DESK_Z);
         let robot = opt("--robot").map(PathBuf::from).unwrap_or_else(|| kin::robot_xml());
-        // 실물 실행 방식(섭동 관문의 물체 자리 오차): open-loop(계획 명령 그대로, 기본) · relook(pick-real 처럼 다시 재어 고쳐 닫음)
-        let exec = match opt("--exec") {
-            None => phys::Exec::OpenLoop,
-            Some(x) => phys::Exec::parse(&x).unwrap_or_else(|| fail("--exec 는 open-loop 또는 relook")),
-        };
         let j = if v[0] == "objects" {
             let Some(mem) = v.get(1) else { usage() };
             act::objects(Path::new(mem), fz, &robot)
         } else if v.get(1).map(String::as_str) == Some("score") {
             let (Some(scene), Some(plan)) = (v.get(2), v.get(3)) else { usage() };
-            act::score(&robot, Path::new(scene), Path::new(plan), exec)
+            act::score(&robot, Path::new(scene), Path::new(plan))
         } else {
             let (Some("pick"), Some(mem), Some(id)) = (v.get(1).map(String::as_str), v.get(2), v.get(3).and_then(|x| x.trim_start_matches('O').parse().ok())) else { usage() };
             let sc = opt("--scene").map(PathBuf::from);
             let shots = opt("--shots").map(PathBuf::from);
-            act::plan_pick(&act::PickOpt { mem: Path::new(mem), id, floor_z: fz, robot: &robot, scene: sc.as_deref(), shots: shots.as_deref(), record: 0, at: opt("--at").and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0) / 1000.0, exec })
+            act::plan_pick(&act::PickOpt { mem: Path::new(mem), id, floor_z: fz, robot: &robot, scene: sc.as_deref(), shots: shots.as_deref(), record: 0, at: opt("--at").and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0) / 1000.0 })
         };
         println!("{}", serde_json::to_string(&j.unwrap_or_else(|e| fail(&e))).unwrap());
         return;
@@ -433,7 +409,7 @@ fn main() {
         let frames: Vec<phys::Frame> = std::thread::scope(|sc| {
             sc.spawn(|| rd.prepare(&robot, &scene));
             if let Some(id) = a.pick {
-                let o = act::PickOpt { mem: sp, id, floor_z: kin::DESK_Z, robot: &a.robot, scene: None, shots: None, record: phys::STEPS_PER_S / 10, at: a.pick_at / 1000.0, exec: phys::Exec::OpenLoop };
+                let o = act::PickOpt { mem: sp, id, floor_z: kin::DESK_Z, robot: &a.robot, scene: None, shots: None, record: phys::STEPS_PER_S / 10, at: a.pick_at / 1000.0 };
                 let (j, f) = act::plan_pick_run(&o).unwrap_or_else(|e| fail(&e));
                 eprintln!("{}", serde_json::to_string_pretty(&j).unwrap());
                 if f.is_empty() {

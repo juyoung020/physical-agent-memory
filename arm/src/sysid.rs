@@ -10,12 +10,14 @@
 //! - `synth [폴더]`: 알려진 매개변수로 만든 시뮬 기록에서 매개변수를 되찾는지(맞추개 검증).
 //! - `send <plan.json> [--arm host:port]`: 들뜸 프로그램을 물리로 다시 검사하고, 팔이 쉬는 자세(관절마다 40 틱 안)일 때만 동작 포트로 보낸다(실물 · 쌍둥이). 답(기록 경로 trace 포함)을 찍는다.
 use crate::dynamics::{Dyn, JointDyn, KEYS, ServoSim};
-use crate::{motion, phys, real};
+use crate::{motion, phys, source};
 use kin::Robot;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+/// 시작 자세(모델 도, 관절 5 개): 실물 쉬는 자세에서 들어 올린 자세
+const START_DEG: [f64; 5] = [0.0, -76.94, 52.97, 85.85, 0.0];
 pub const HELP: &str = "pam-arm sysid record-plan [--out <json>]   (기본 data/sysid/plan.json: 7757 요청 한 줄)
 pam-arm sysid fit <기록.jsonl>... [--out <json>]   (기본 arm/calib/so101_dyn.json)
 pam-arm sysid check <기록.jsonl>... [--dyn <json>] [--csv <표>]   (로봇 MJCF 값 모델과 지금 모델(또는 --dyn 파일)의 RMSE, 읽은 줄마다 표)
@@ -545,10 +547,10 @@ pub fn fit(b: &Bench, trs: &[Trace], prior: &Dyn, log: bool) -> Result<Fit, Stri
 /// 가운데 자세에서 관절마다 느린 · 빠른 움직임 · 방향 바꿈, 허공에서 집게 열고 닫기 → 들기 → 쉬는 자세
 fn excitation(b: &Bench) -> Vec<(f64, [f64; 6])> {
     let d2r = |x: f64| x.to_radians();
-    let rest = b.model(&real::REST);
+    let rest = b.model(&source::REST);
     let pose = |deg: [f64; 5], g: f64| -> [f64; 6] { [d2r(deg[0]), d2r(deg[1]), d2r(deg[2]), d2r(deg[3]), d2r(deg[4]), g] };
     let g_rest = rest[5];
-    let rise = pose(crate::pickcheck::START_DEG, g_rest);
+    let rise = pose(START_DEG, g_rest);
     // 중력 짐이 다른 세 자세(모델 도): 높이 접음 · 앞으로 반쯤 · 앞으로 뻗음
     let anchors = [pose([0.0, -60.0, 45.0, 75.0, 0.0], g_rest), pose([0.0, -35.0, 15.0, 80.0, 0.0], g_rest), pose([0.0, -25.0, -5.0, 85.0, 0.0], g_rest)];
     let mut ks: Vec<(f64, [f64; 6])> = vec![(1.0, rest), (3.0, rise), (1.0, rise)];
@@ -615,7 +617,7 @@ fn to_keys(b: &Bench, prog: &[(f64, [f64; 6])]) -> Vec<(f64, [f64; 6])> {
     prog.iter()
         .map(|(dt, q)| {
             t += dt;
-            ((t * 1000.0).round() / 1000.0, real::ticks(&b.robot, q).map(|x| x.round()))
+            ((t * 1000.0).round() / 1000.0, source::ticks(&b.robot, q).map(|x| x.round()))
         })
         .collect()
 }
@@ -684,7 +686,7 @@ const MIN_CLEAR: f64 = 0.06;
 /// 프로그램을 물리로 돌려 본 검사: 책상 접촉 · 자기 충돌 · 높이 · 추종 오차 · 힘. 반환 (통과, 보고)
 fn check_plan(b: &Bench, keys: &[(f64, [f64; 6])]) -> Result<(bool, Value), String> {
     let d = b.current()?;
-    let start = real::REST;
+    let start = source::REST;
     let mut tr = Trace { name: "plan".into(), start, rows: command_rows(&start, keys, 0.02, 0.0, 0.0), dead_reg: None };
     // 읽기 칸: 명령마다 시뮬 자세(추종 오차를 재려고)
     tr.rows.iter_mut().for_each(|r| r.read = Some(r.cmd));
@@ -703,7 +705,7 @@ fn check_plan(b: &Bench, keys: &[(f64, [f64; 6])]) -> Result<(bool, Value), Stri
     }
     let poses: Vec<[f64; 6]> = keys.iter().map(|k| b.model(&k.1)).collect();
     // 쉬는 자세(처음 · 끝 키)는 접힌 자세라 원래 닿아 있는 쌍이 있을 수 있다(보고만). 검사는 그 사이 키 자세
-    let rest_pairs = self_contacts(b, &d, &[b.model(&real::REST)])?;
+    let rest_pairs = self_contacts(b, &d, &[b.model(&source::REST)])?;
     let selfc = self_contacts(b, &d, &poses[1..poses.len().saturating_sub(1)])?;
     let err_ticks = err.map(|e| e / TICK);
     // 쉬는 자세는 책상 · 자기 몸에 기대어 있다: 쉬는 자세와 잇는 구간(처음 두 키까지 · 마지막 두 키부터) 밖에서만 본다
@@ -810,7 +812,7 @@ fn check_report(b: &Bench, trs: &[Trace], dyn_file: Option<&Path>, csv: Option<&
         for (i, t) in trs.iter().enumerate() {
             for (j, row) in t.rows.iter().enumerate() {
                 let (Some(rd), Some(a), Some(c)) = (row.read, all[0][i].q[j], all[1][i].q[j]) else { continue };
-                let (ta, tc) = (real::ticks(&b.robot, &a), real::ticks(&b.robot, &c));
+                let (ta, tc) = (source::ticks(&b.robot, &a), source::ticks(&b.robot, &c));
                 let _ = write!(s, "{},{:.4}", t.name, row.tr);
                 for k in 0..6 {
                     let _ = write!(s, ",{},{},{:.2},{:.2}", row.cmd[k], rd[k], ta[k], tc[k]);
@@ -852,14 +854,14 @@ fn print_fit(prior: &Dyn, f: &Fit, truth: Option<&Dyn>) {
 /// 알려진 서보 값 truth 로 프로그램을 시뮬에서 돌린 기록: 실물 서버처럼 명령 22–28 ms 마다, 읽기는 명령 6 ms 뒤,
 /// 엔코더 잡음(읽기 다섯에 하나 ±1 틱) 뒤 틱으로 반올림
 fn synth_trace(b: &Bench, truth: &Dyn, name: &str, keys: &[(f64, [f64; 6])]) -> Result<Trace, String> {
-    let start = real::REST;
+    let start = source::REST;
     let mut tr = Trace { name: name.into(), start, rows: command_rows(&start, keys, 0.022, 0.006, 0.006), dead_reg: None };
     tr.rows.iter_mut().for_each(|r| r.read = Some(r.cmd));
     let rp = b.replay(truth, &tr)?;
     let mut rng = Lcg(11);
     for (row, q) in tr.rows.iter_mut().zip(&rp.q) {
         row.read = q.map(|q| {
-            real::ticks(&b.robot, &q).map(|x| {
+            source::ticks(&b.robot, &q).map(|x| {
                 let u = rng.next();
                 (x + if u < 0.1 { -1.0 } else if u < 0.2 { 1.0 } else { 0.0 }).round()
             })
@@ -956,17 +958,16 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<(), String> {
             let plan: Value = serde_json::from_str(&std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?).map_err(|e| format!("{}: {e}", p.display()))?;
             let keys: Vec<(f64, [f64; 6])> = plan["keys"].as_array().ok_or("keys 없음")?.iter().filter_map(|k| Some((k.get(0)?.as_f64()?, arr6(k.get(1)?)?))).collect();
             let (ok, rep) = check_plan(&b, &keys)?;
-            if !ok || keys.first().is_none_or(|k| k.1 != real::REST) || keys.last().is_none_or(|k| k.1 != real::REST) {
+            if !ok || keys.first().is_none_or(|k| k.1 != source::REST) || keys.last().is_none_or(|k| k.1 != source::REST) {
                 return Err(format!("보내지 않음: 물리 검사 · 쉬는 자세에서 시작하고 끝나는지 {rep}"));
             }
             let a = crate::source::ArmAddr::from_args(v, crate::source::REAL_ARM)?;
-            let mut arm = real::Tcp { state: a.state, motion: a.motion, camera: a.camera };
-            let now = real::Arm::state(&mut arm)?;
-            if (0..6).any(|i| (now[i] - real::REST[i]).abs() > 40.0) {
-                return Err(format!("보내지 않음: 팔이 쉬는 자세가 아님 (지금 {now:?}, 쉬는 자세 {:?})", real::REST));
+            let now = a.state()?;
+            if (0..6).any(|i| (now[i] - source::REST[i]).abs() > 40.0) {
+                return Err(format!("보내지 않음: 팔이 쉬는 자세가 아님 (지금 {now:?}, 쉬는 자세 {:?})", source::REST));
             }
-            eprintln!("sysid send: {} 키 · {:.0} s, {} 로 보냄 …", keys.len(), keys.last().map_or(0.0, |k| k.0), arm.motion);
-            println!("{}", arm.request(&json!({"keys": keys, "torque_off_end": true}))?);
+            eprintln!("sysid send: {} 키 · {:.0} s, {} 로 보냄 …", keys.len(), keys.last().map_or(0.0, |k| k.0), a.motion);
+            println!("{}", a.request(&json!({"keys": keys, "torque_off_end": true}))?);
             Ok(())
         }
         Some("check") => {
