@@ -85,6 +85,8 @@ fn usage() -> ! {
          pam-arm sim-export <장면> <폴더>
          pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--then <장면 B> [--then-part a:b]] [--pass <메쉬> [--pass-part a:b] [--pass-line x0,y0:x1,y1 [--pass-yaw rad]]] [--hold n] [--loops n] [--restart-at 장] [--exit]
          pam-arm calib <기록 폴더 | 장면.txt>... | --live [--arm host:port] [--secs 180] [--out <json>]
+         pam-arm move <O번호|이름|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <기억 폴더>] [--arm host:port] [--go]   (실물: 지도의 물체를 다른 자리로. --go 없으면 계획 · 충돌 검사만. docs/agent-cli.md)
+         pam-arm rest [--arm host:port]  ·  pam-arm grip-cal [--arm host:port]   (실물이 움직임: 쉬는 자세로 가서 토크 끔 · 집게 빈손 닫힘 재기. pam-arm move --help)
          pam-arm pick-real <x mm> <y mm> [--shape cup|box] [--d mm] [--h mm] [--go] [--arm host:port]
          pam-arm models [check [--remote] | fetch [--optional] [--only <글,…>] [--to <폴더>] [--src <체크포인트>] | ls <체크포인트>]   (모델 · 팔 메쉬 · 시뮬 물체 확인 · 받기, docs/setup.md)
          pam-arm live [--arm host:port] [--port 8092] [--out <기억 폴더>] [-- <ondevice 인자>]   (실물 팔 실시간 책상 지도 + 뷰어 한 명령)

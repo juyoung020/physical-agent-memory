@@ -7,7 +7,7 @@ Three commands connect the real SO-101 and its wrist D435 to PAM, and one stands
 | `pam-arm servo <port>` | servo server: joint states on 7755, motions on 7757 |
 | `pam-arm camera` | wrist camera server: colour and aligned depth on 7756 |
 | `pam-arm move <object> --to <x> <y> --go` | moves one object of the live map to another place: plan, collision check, grasp, carry, set down, rest, and a look at the map ([below](#move-an-object)) |
-| `pam-arm rest` | takes the arm to the rest pose at a slow speed and turns the torque off |
+| `pam-arm rest` | takes the arm to the rest pose and turns the torque off; the jaws open on the way, so a held object falls |
 | `pam-arm pick-real <x> <y> ...` | plans a pick in the sim and plays the 50 Hz command stream the physics verified on the real arm through 7757 |
 | `pam-arm twin <scene.txt>` | twin arm: the same three servers backed by the physics and the sim renderer, on 17755 · 17756 · 17757 |
 
@@ -108,7 +108,7 @@ The object is an id (`O23`), a name if only one object has it (one thing the map
 5. After setting down, the arm looks at the new place for 1 s before it goes to rest: from the poses around its usual one it takes the nearest that has the whole object in the wrist picture and looks within 25° of straight down (a flatter view drags the depth of object edges over the desk). The gripper is wide open (2500 ticks) for this: a half-open moving jaw hides one eye of the D435, and depth covered 60 % of the picture at 1800 ticks, 78 % at 2072 and 95 % at 2500. Any sweep over the desk should open it that far too.
 6. The answer's `map` says whether the live map shows the object at the new place (`seen_at_goal`, `off_goal_mm`) and what stayed at the old one.
 
-The answer is one JSON line. On failure: `ok: false`, `stage` (`find`, `plan`, `approach`, `grasp`, `carry`, `home`), `why`, and `next`, what to do then. The scene and the answer are kept in `data/real/move_<time>/`.
+The answer is one JSON line. On failure: `ok: false`, `stage` (`find`, `plan`, `approach`, `grasp`, `carry`, `home`), `why`, and `next`, what to do then ([agent-cli.md](agent-cli.md#move-an-object-real-arm) lists them). The scene and the answer are kept in `data/real/move_<time>/`.
 
 The planning model of the arm is the robot MJCF with every mesh cut down to its convex hull points, compiled once into `data/cache/plan_<hash>.mjb` (9 MB, opens in about 15 ms; the full model is 60 MB and takes 100 ms). It is kept only if its hulls match the full model's within 0.01 mm.
 

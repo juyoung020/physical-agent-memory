@@ -371,6 +371,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- `pam-arm rest --help` and `grip-cal --help` print the help instead of moving the arm; `move`, `rest` and `grip-cal` refuse options they do not know. `pam-arm --help` and docs/agent-cli.md now describe the three.
+- After a failure with the arm in motion, `pam-arm move` gives the elapsed time as `total_s`, no longer as `plan_ms`.
 - The rate in the viewer header is true: it counted every camera frame handed to segmentation, also the ones dropped, and called it NPU on every machine ("NPU seg 14.9/s" on a PC that segments 0.5 frames a second). It now shows the camera frame rate and the segmentations finished per second over the last 10 s.
 - An object that turned or slid in the jaws no longer smears into two layers after it is set down: its cells, mesh and map points are fitted to the first good view.
 - The rate in the viewer header is true: it counted every camera frame handed to segmentation, also the ones dropped, and called it NPU on every machine ("NPU seg 14.9/s" on a PC that segments 0.5 frames a second). It now shows the camera frame rate and the segmentations finished per second over the last 10 s, and the end-of-stream log line and `seg_runs` in the run summary count finished segmentations too.

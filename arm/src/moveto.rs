@@ -23,6 +23,27 @@ use std::time::{Duration, Instant};
 pub const USAGE: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <memory folder>] [--arm host:port] [--go]
 pam-arm rest [--arm host:port]";
 
+pub const HELP: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <memory folder>] [--arm host:port] [--go]
+  move one object of the live map to another place on the desk. Without --go: plan and collision check only, the arm stays still.
+  One line of JSON; ok: false comes with stage, why and next (what to do then). Exit code 0 only when ok.
+pam-arm rest [--arm host:port]
+  MOVES THE ARM to the rest pose and turns the torque off. The jaws open on the way: a held object falls.
+pam-arm grip-cal [--arm host:port]
+  MOVES THE ARM up from rest, closes the empty gripper once to measure its empty stop, and goes back to rest.
+All need the live map (pam-arm live) or the servo server (pam-arm servo); docs/agent-cli.md, Move an object.";
+
+/// 도움말을 달라고 했거나(찍고 0 으로 끝냄) 모르는 인자가 있으면 팔을 움직이지 않는다. valued: 값을 받는 인자, plain: 값 없는 인자
+fn check_args(v: &[String], valued: &[&str], plain: &[&str]) -> Result<(), String> {
+    if v.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{HELP}");
+        std::process::exit(0);
+    }
+    match v.iter().find(|a| a.starts_with("--") && !valued.contains(&a.as_str()) && !plain.contains(&a.as_str())) {
+        Some(a) => Err(format!("unknown option {a}")),
+        None => Ok(()),
+    }
+}
+
 /// 관절 속도(틱/s, 회전 · 어깨 · 팔꿈치 · 손목 굽힘 · 손목 돌림): 실물에서 잰 상한. 위쪽 자세끼리는 350 이 되지만(500 이면 충돌 정지),
 /// 중력을 받는 어깨 · 팔꿈치가 크게 움직이면(테이프 들고 600 틱, 낮은 자세에서 쉬러 860 틱) 350 에서 오차 86 · 부하 344–372 로 서보 서버가 멈춘다
 const SPEED: [f64; 5] = [350.0, 200.0, 200.0, 350.0, 350.0];
@@ -505,6 +526,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
     let mut laps = Laps { t: t0, ms: Default::default() };
     let opt = |k: &str| v.iter().position(|a| a == k).map(|i| i + 1);
     let usage = |e: String| fail("find", e, USAGE);
+    check_args(v, &["--to", "--shape", "--mem", "--arm"], &["--go"]).map_err(usage)?;
     let num = |i: usize| v.get(i).and_then(|x| x.parse::<f64>().ok()).map(|x| x / 1e3);
     let to = opt("--to").and_then(|i| Some([num(i)?, num(i + 1)?])).ok_or_else(|| usage("--to <x mm> <y mm> is missing".into()))?;
     let what: Vec<&str> = v[1..].iter().take_while(|a| !a.starts_with("--")).map(String::as_str).collect();
@@ -765,8 +787,13 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> i32 {
         return 1;
     }
     let mut r = job(v, &robot_xml, &dir).unwrap_or_else(|e| e);
+    // 계획까지의 실패는 계획 시간, 팔을 움직인 뒤의 실패는 걸린 시간
     if r.get("plan_ms").is_none() {
-        r["plan_ms"] = json!((t0.elapsed().as_secs_f64() * 1e4).round() / 10.0);
+        let s = t0.elapsed().as_secs_f64();
+        match r["stage"].as_str() {
+            Some("find" | "plan") => r["plan_ms"] = json!((s * 1e4).round() / 10.0),
+            _ => r["total_s"] = json!((s * 10.0).round() / 10.0),
+        }
     }
     r["dir"] = json!(dir);
     let _ = std::fs::write(dir.join("result.json"), r.to_string());
@@ -774,8 +801,17 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> i32 {
     (r["ok"] != true) as i32
 }
 
+/// rest · grip-cal 의 인자: --arm <host:port> 뿐(그 밖의 것이 있으면 움직이지 않음)
+fn only_arm(v: &[String]) -> Result<(), String> {
+    check_args(v, &["--arm"], &[]).and_then(|_| match v.iter().skip(1).filter(|a| !a.starts_with("--")).count() > v.iter().filter(|a| *a == "--arm").count() {
+        true => Err("unexpected argument".into()),
+        false => Ok(()),
+    }).map_err(|e| format!("{e}; the arm did not move\n{USAGE}"))
+}
+
 /// `pam-arm rest`
 pub fn rest(v: &[String]) -> Result<(), String> {
+    only_arm(v)?;
     let a = crate::source::ArmAddr::from_args(v, crate::source::REAL_ARM)?;
     let mut arm = Tcp { state: a.state, motion: a.motion, camera: a.camera };
     let s = arm.state()?;
@@ -788,6 +824,7 @@ pub fn rest(v: &[String]) -> Result<(), String> {
 
 /// `pam-arm grip-cal`: 위 자세에서 빈손으로 집게를 닫아 선 틱을 재고(held::GRIP_EMPTY_FILE) 쉬는 자세로(토크 끔)
 pub fn grip_cal(v: &[String]) -> Result<(), String> {
+    only_arm(v)?;
     let a = crate::source::ArmAddr::from_args(v, crate::source::REAL_ARM)?;
     let mut arm = Tcp { state: a.state, motion: a.motion, camera: a.camera };
     let mut shut = UP;
@@ -827,6 +864,16 @@ mod tests {
             println!("{c:?} {q:?} 보임 {} 기울기 {:.0}°", seen(&q, c, r), down.acos().to_degrees());
             assert!(seen(&q, c, r) >= 14 && down >= LOOK_DOWN, "{c:?} {q:?}");
         }
+    }
+
+    /// 모르는 인자 · 남는 인자가 있으면 팔을 움직이기 전에 거절
+    #[test]
+    fn stray_arguments_do_not_move_the_arm() {
+        let v = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert!(only_arm(&v("rest")).is_ok() && only_arm(&v("rest --arm 127.0.0.1:17755")).is_ok());
+        assert!(only_arm(&v("rest --hlep")).is_err() && only_arm(&v("rest help")).is_err() && only_arm(&v("grip-cal --dry")).is_err());
+        assert!(check_args(&v("move O1 --to 300 100 --shpae ring --go"), &["--to", "--shape", "--mem", "--arm"], &["--go"]).is_err());
+        assert!(check_args(&v("move O1 --to 300 -100 --go"), &["--to", "--shape", "--mem", "--arm"], &["--go"]).is_ok());
     }
 
     /// 빨리 도는 부하는 빼고, 선 채 미는 부하는 본다

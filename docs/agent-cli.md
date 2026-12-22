@@ -1,6 +1,6 @@
 # Agent commands
 
-JSON commands for an agent such as Claude Code: what is on the desk, and whether the arm can pick an object without touching anything. They run on the PC and never move the arm. The project skill `.claude/skills/pam-sim/SKILL.md` gives Claude Code the same loop in short.
+JSON commands for an agent such as Claude Code: what is on the desk, and whether the arm can pick an object without touching anything. They run on the PC and never move the arm, except the three under [Move an object](#move-an-object-real-arm): `move --go`, `rest` and `grip-cal`. The project skill `.claude/skills/pam-sim/SKILL.md` gives Claude Code the same loop in short.
 
 Coordinates are the arm base frame in mm: x forward, y left, z up. The desk top is at z = −15. Angles are in degrees. Every command prints one line of JSON.
 
@@ -30,6 +30,66 @@ Shape from points above the desk (more than 4 mm up):
 | `moved_from_mm` | the old place (x, y) of an object a person moved and the memory found again under the same id, else `null` |
 
 `gripper_max_open_mm` is the widest gap between the two physics pads (67.8 mm), the surfaces that touch objects; `drive` measures the same pads (`info.gripper.max_open_mm`).
+
+## Move an object (real arm)
+
+```
+pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <memory folder>] [--arm host:port] [--go]
+pam-arm rest [--arm host:port]
+pam-arm grip-cal [--arm host:port]
+```
+
+`move` takes an object of the live map to another place on the desk. **Without `--go` it only plans and checks for collisions; with `--go` the real arm moves.** `rest` and `grip-cal` always move the arm. `--help` prints the help and an unknown option is refused, both without motion.
+
+Needed: the live map (`pam-arm live`) for the objects, the servo server (`pam-arm servo <port>`) for `--go`, and the arm's reach clear of people. How it plans and what it checks: [real-arm.md](real-arm.md#move-an-object).
+
+| Argument | Meaning |
+|---|---|
+| `O<id>`, name, or `x y` | the object: its map id, its name when only one object has it, or a place in mm (nearest object within 50 mm). The ids are those of the live map; `pam-arm move O999 --to 300 100` lists them in `why` |
+| `--to x y` | where the object's centre goes, mm |
+| `--shape` | when the shape guessed from the name is wrong: `ring` is gripped by its rim, `box` and `cyl` across |
+| `--mem` | memory folder, default `data/memory/desk` |
+| `--arm` | servo server, default `127.0.0.1:7755`; `127.0.0.1:17755` is the [twin arm](real-arm.md) |
+| `--go` | move the arm |
+
+The loop: plan without `--go`; when `ok` is true, run the same line with `--go`; read `map`. With an unchanged map a plan takes about 0.1 s, so trying several places costs nothing.
+
+```
+$ pam-arm move O13 --to 337 139 --go
+{"ok":true,"object":"O13 tape","shape":"ring","from_mm":[319,214],"to_mm":[337,139],
+ "grasp":{"id":"g2","kind":"rim","tilt_deg":34.8,"turn_deg":0.0},"plan_ms":88.8,"motion_s":21.3,"total_s":23.9,
+ "held":{"load":216,"tick":1359},
+ "map":{"seen_at_goal":true,"object":"O13 tape","place_mm":[338,151],"off_goal_mm":12,"left_at_old_place":[]}, …}
+```
+
+(A real run of 2026-12-22, shortened; the answer is one line.)
+
+| Field | Meaning |
+|---|---|
+| `ok` | planned (without `--go`), or carried and set down (with it). It does not say that the map agrees: read `map` |
+| `plan_ms`, `motion_s` | planning time, planned duration of the motion |
+| `total_s` | with `--go`: the whole call |
+| `map.seen_at_goal`, `off_goal_mm` | the live map has the object within 45 mm of the goal, and how far off |
+| `map.left_at_old_place` | objects with the same id or name still on the map near the old place: a leftover, or a short move whose two places overlap |
+| `clearance_mm`, `closest` | smallest distance on the path and what it is to |
+| `ignored_neighbours` | things that overlap the object on the map (paper under it) and were not checked |
+| `dir` | folder with the scene and the answer |
+
+On failure `ok` is false (exit code 1), `why` says what happened and `next` what to do. `stage` says where the arm is:
+
+| `stage` | The arm | Do |
+|---|---|---|
+| `find` | did not move | fix the argument, or start the server that `next` names. `no O…` lists the objects on the map: ids change when the map is cleared |
+| `plan`, "none of … plans passed": … | did not move | `why` names what is in the way and on which part of the path. Another `--to`, farther from that object; or move that object first |
+| `plan`, "no grasp reaches both places": … | did not move | `why` counts the grasps out of reach and the rejected ones. `too wide`: the map holds the object wider than it is, so sweep the desk again; else a goal nearer the arm, or `--shape` |
+| `grasp`, "closed on nothing" | is back at rest, torque off, object not moved on purpose but maybe pushed | let the camera look over the desk again, then retry. The object is usually a few mm from where the map has it |
+| `approach`, `grasp`, `carry`, `home` with a stop | **stands where it stopped with the torque on, maybe holding the object** | look at the wrist picture in the viewer, then `pam-arm rest`. `rest` opens the jaws on the way, so a held object falls |
+
+Do not repeat a failed call unchanged: except after a new look at the desk, it ends the same way.
+
+How often it works: on 2026-12-22, 45 moves with `--go` (a tape roll and a flat soft tube): 34 carried and set down, 7 closed on nothing, 4 stopped while carrying. The tool changed during that day, so the numbers are of no single version.
+
+`grip-cal` measures where the empty gripper stops (it drifts from day to day; `move` tells a held object from nothing by it). Run it once a day, with nothing in the jaws.
 
 ## Pick plan
 
