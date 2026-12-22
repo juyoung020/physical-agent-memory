@@ -65,7 +65,7 @@ THREADS AND TIMING
   --npu-jobs K           NPU jobs in flight (board, default 4)
   --npu-wake <thread|callback>  NPU completion signal (board)
   --slow F               board emulation: slow worker threads by F
-  --seg-cache <dir>      board emulation: keep / reuse segmentation results
+  --seg-cache <dir>      keep segmentation results (masks, identity features) per photo, or reuse them without a GPU
   --seg-cpu-ms M         board emulation: CPU time per cached segmentation
   --seg-check N          compare segmentation pre/post-processing on N stream scenes, then exit
   --no-thermal           turn the thermal guard off (board); --thermal-cpu C, --thermal-npu C,

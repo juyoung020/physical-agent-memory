@@ -113,6 +113,8 @@ pub struct Stat {
 /// 장면 하나의 특징(분할 단계가 만들어 장면과 함께 넘김): 패치 특징(길이 1), 기준 칸들과의 이웃 위 TOPK(없으면 빈), 키프레임 여부
 pub struct Feat {
     pub feat: Vec<f32>,
+    /// 마스크마다 모은 생김새(`Det::id` 차례): 남긴 특징을 읽은 장면(분할 대역)만, 있으면 feat 대신 씀
+    protos: Option<Vec<Option<Vec<f32>>>>,
     pub top_i: Vec<i32>,
     pub top_s: Vec<f32>,
     pub key: bool,
@@ -128,11 +130,107 @@ pub struct Feat {
     ph: usize,
 }
 
+/// 파일로 남기기(분할 대역 `--seg-cache`): 특징은 반정밀도(키프레임당 약 11 MB). 읽은 특징으로 도는 재생끼리는 비트까지 같다
+impl Feat {
+    /// dets = 그 장면 마스크. own 이 없는 입력(all = false)은 패치 특징 대신 마스크마다 모은 생김새만 남긴다(약 0.4 MB):
+    /// 집게 화소를 빼고 모으는 팔 입력은 패치 특징 전부
+    pub fn pack(&self, dets: &[Det], all: bool, b: &mut Vec<u8>) {
+        let feat = if all { &self.feat[..] } else { &[] };
+        for v in [self.w, self.h, self.pw, self.ph, self.key as usize, feat.len(), self.top_i.len(), self.sigs.len(), if all { 0 } else { dets.len() + 1 }] {
+            b.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+        let half = |b: &mut Vec<u8>, v: &[f32]| v.iter().for_each(|v| b.extend_from_slice(&f32_to_f16(*v).to_le_bytes()));
+        half(b, feat);
+        for d in dets.iter().filter(|_| !all) {
+            let p = self.pool(&patch_cover(d, self.w, self.h, self.pw, self.ph)).unwrap_or_default();
+            [d.id, p.len() as u32].iter().for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
+            half(b, &p);
+        }
+        self.top_i.iter().for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
+        self.top_s.iter().for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
+        for s in &self.sigs {
+            let s = s.as_deref().unwrap_or(&[]);
+            b.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            s.iter().for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
+        }
+    }
+
+    /// 마스크가 덮은 패치(번호, 몫)로 모은 길이 1 생김새
+    fn pool(&self, cover: &[(usize, f32)]) -> Option<Vec<f32>> {
+        let dim = self.feat.len() / (self.pw * self.ph).max(1);
+        let (mut pr, mut wsum) = (vec![0f32; dim], 0.0);
+        for &(p, f) in cover {
+            for (a, b) in pr.iter_mut().zip(&self.feat[p * dim..(p + 1) * dim]) {
+                *a += f * b;
+            }
+            wsum += f;
+        }
+        (wsum > 0.0).then(|| unit(pr))
+    }
+
+    /// [`Feat::pack`] 의 반대. 이 특징을 쓰는 실행은 분할기가 특징을 내는 실행과 같다([`shared`])
+    pub fn unpack(b: &[u8]) -> Option<Feat> {
+        fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let (x, r) = b.split_at_checked(n)?;
+            *b = r;
+            Some(x)
+        }
+        let f32s = |x: &[u8]| x.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
+        let b = &mut &b[..];
+        let mut n = [0usize; 9];
+        for v in n.iter_mut() {
+            *v = u32::from_le_bytes(take(b, 4)?.try_into().ok()?) as usize;
+        }
+        let half = |x: &[u8]| x.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect::<Vec<_>>();
+        let feat = half(take(b, 2 * n[5])?);
+        let mut protos = vec![];
+        for _ in 1..n[8] {
+            let h = take(b, 8)?;
+            let (id, m) = (u32::from_le_bytes(h[..4].try_into().ok()?) as usize, u32::from_le_bytes(h[4..].try_into().ok()?) as usize);
+            let v = half(take(b, 2 * m)?);
+            protos.resize(protos.len().max(id + 1), None);
+            protos[id] = (m > 0).then_some(v);
+        }
+        let top_i = take(b, 4 * n[6])?.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+        let top_s = f32s(take(b, 4 * n[6])?);
+        let mut sigs = vec![];
+        for _ in 0..n[7] {
+            let m = u32::from_le_bytes(take(b, 4)?.try_into().ok()?) as usize;
+            let v = f32s(take(b, 4 * m)?);
+            sigs.push((m > 0).then(|| v.into()));
+        }
+        SHARED.store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(Feat { feat, protos: (n[8] > 0).then_some(protos), top_i, top_s, key: n[4] != 0, ms: 0.0, ms_prop: 0.0, sigs, ms_sig: 0.0, w: n[0], h: n[1], pw: n[2], ph: n[3] })
+    }
+}
+
+/// f32 → IEEE 반정밀도(가장 가까운 값, 같으면 짝수)
+fn f32_to_f16(v: f32) -> u16 {
+    let b = v.to_bits();
+    let (s, a) = (((b >> 16) & 0x8000) as u16, f32::from_bits(b & 0x7fff_ffff));
+    if a >= 65520.0 {
+        return s | 0x7c00;
+    }
+    // 정규 수의 끝자리(2^(지수 − 10)), 작은 수는 2^−24
+    let e = (((a.to_bits() >> 23) as i32) - 127).max(-14);
+    let q = (a * 2f32.powi(10 - e)).round_ties_even() as u32;
+    s | (((e + 14) as u32) * 1024 + q) as u16
+}
+
+fn f16_to_f32(h: u16) -> f32 {
+    let (s, e, m) = (if h >> 15 != 0 { -1.0 } else { 1.0 }, ((h >> 10) & 31) as i32, (h & 1023) as f32);
+    s * match e {
+        0 => m * 2f32.powi(-24),
+        31 => f32::INFINITY,
+        _ => (1024.0 + m) * 2f32.powi(e - 25),
+    }
+}
+
 #[cfg(test)]
 impl Feat {
     /// 시험용: 패치 1 개짜리 빈 특징
     pub fn test(w: usize, h: usize) -> Feat {
-        Feat { feat: vec![1.0], top_i: vec![], top_s: vec![], key: true, ms: 0.0, ms_prop: 0.0, sigs: vec![], ms_sig: 0.0, w, h, pw: 1, ph: 1 }
+        Feat { feat: vec![1.0], protos: None, top_i: vec![], top_s: vec![], key: true, ms: 0.0, ms_prop: 0.0, sigs: vec![], ms_sig: 0.0, w, h, pw: 1, ph: 1 }
     }
 }
 
@@ -187,7 +285,7 @@ pub fn from_vit(vit: &mut Vit, w: usize, h: usize, sh: &mut Share, dets: &[Det])
     #[cfg(target_arch = "x86_64")]
     let sigs = sig_vectors(vit, w, h, dets);
     let ms_sig = c.elapsed().as_secs_f64() * 1e3;
-    Some(Feat { feat, top_i, top_s, key: true, ms: 0.0, ms_prop, sigs, ms_sig, w, h, pw, ph })
+    Some(Feat { feat, protos: None, top_i, top_s, key: true, ms: 0.0, ms_prop, sigs, ms_sig, w, h, pw, ph })
 }
 
 /// RADIO 의 siglip2-g 패치 머리 → 마스크마다 SigLIP2-giant 사진 벡터(`Det::id` 차례, 풀링 머리가 없으면 빈)
@@ -299,7 +397,7 @@ pub fn features(rgb: &[u8], w: usize, h: usize, key: bool) -> Option<Feat> {
         s.nref = 2;
     }
     let (pw, ph) = (s.vit.pw, s.vit.ph);
-    Some(Feat { feat, top_i, top_s, key, ms, ms_prop: c.elapsed().as_secs_f64() * 1e3, sigs: vec![], ms_sig: 0.0, w, h, pw, ph })
+    Some(Feat { feat, protos: None, top_i, top_s, key, ms, ms_prop: c.elapsed().as_secs_f64() * 1e3, sigs: vec![], ms_sig: 0.0, w, h, pw, ph })
 }
 
 pub struct Ident {
@@ -375,8 +473,6 @@ impl Ident {
         };
         let (pw, ph) = (f.pw, f.ph);
         let np = pw * ph;
-        let dim = f.feat.len() / np.max(1);
-        let feat = &f.feat;
         self.stat.ms_vit += f.ms;
         self.stat.ms_prop += f.ms_prop;
         self.stat.frames += 1;
@@ -443,15 +539,10 @@ impl Ident {
             let area = (w as f32 / pw as f32) * (h as f32 / ph as f32);
             let mut cv: Vec<(usize, f32)> = cnt.into_iter().map(|(p, k)| (p, (k as f32 / area).min(1.0))).collect();
             cv.sort_unstable_by_key(|x| x.0);
-            let mut pr = vec![0f32; dim];
-            let mut wsum = 0.0;
-            for &(p, f) in &cv {
-                for (a, b) in pr.iter_mut().zip(&feat[p * dim..(p + 1) * dim]) {
-                    *a += f * b;
-                }
-                wsum += f;
-            }
-            let proto = (wsum > 0.0).then(|| unit(pr));
+            let proto = match &f.protos {
+                Some(p) => p.get(det.id as usize).cloned().flatten(),
+                None => f.pool(&cv),
+            };
             looks.push(Look { track: 0, hint: None, proto: proto.map(Into::into), jaw: if n > 0 { jaw as f32 / n as f32 } else { 0.0 }, px: n, sig: None });
             cover.push(cv);
         }
@@ -665,4 +756,33 @@ fn write_overlay(path: &std::path::Path, rgb: &[u8], w: usize, h: usize, dets: &
         }
     }
     let _ = image::save_buffer(path, &img, (w * 2) as u32, h as u32, image::ColorType::Rgb8);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_features_come_back() {
+        // 반정밀도 값은 모두 제 값으로, 묶음은 그대로
+        for h in (0..0x7c00u16).chain(0x8001..0xfc00) {
+            assert_eq!(f32_to_f16(f16_to_f32(h)), h);
+        }
+        assert_eq!((f32_to_f16(1.0 / 3.0), f32_to_f16(1e-9)), (0x3555, 0));
+        let f = Feat { feat: vec![0.5, -0.25], top_i: vec![-1, 7], top_s: vec![0.1, 0.9], sigs: vec![None, Some(vec![0.3f32, 0.4].into())], ..Feat::test(4, 3) };
+        let mut b = vec![];
+        f.pack(&[], true, &mut b);
+        let g = Feat::unpack(&b).unwrap();
+        assert_eq!((&g.feat, &g.top_i, &g.top_s, &g.sigs, g.w, g.h, g.pw, g.key), (&f.feat, &f.top_i, &f.top_s, &f.sigs, f.w, f.h, f.pw, f.key));
+        assert!(Feat::unpack(&b[..b.len() - 1]).is_none());
+        // 마스크마다 모은 것만 남겨도 같은 생김새(반정밀도 안)
+        let f = Feat { feat: vec![1.0, 0.0, 0.0, 1.0], pw: 2, ph: 1, sigs: vec![], ..Feat::test(32, 16) };
+        let d = Det { cls: 0, score: 1.0, box_: [0, 0, 24, 16], mask: vec![true; 24 * 16], id: 3 };
+        let mut b = vec![];
+        f.pack(&[d], false, &mut b);
+        let p = Feat::unpack(&b).unwrap().protos.unwrap();
+        let v = p[3].as_ref().unwrap();
+        assert!(p.len() == 4 && p[0].is_none() && (v[0] - 0.894427).abs() < 1e-3 && (v[1] - 0.447214).abs() < 1e-3, "{v:?}");
+        SHARED.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
 }

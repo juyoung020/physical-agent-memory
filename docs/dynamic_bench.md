@@ -58,6 +58,8 @@ dynamic-object-mapping check-submission data/bench/meridian/data preds
 dynamic-object-mapping score data/bench/meridian/data preds [-v]
 ```
 
+With `--seg-cache <dir>` the run keeps the masks and identity features of every segmented frame in `<dir>`; a later run with the same photos reads them and needs no GPU, so a change in the map rules is measured in a replay. Features are stored in half precision and the first run uses the stored values too, so runs on the same store see the same input. One folder per sequence.
+
 ## Desk
 
 The same three sequences on the real desk, at desk scale.

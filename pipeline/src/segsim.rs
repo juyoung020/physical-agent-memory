@@ -1,4 +1,4 @@
-//! 보드 흉내용 분할 대역(`--seg-cache <폴더>`): 장면별 분할 결과를 파일로 남겨 두고, 있으면 모델 대신 그 파일을 읽어 쓴다.
+//! 분할 대역(`--seg-cache <폴더>`): 장면별 분할 결과와 물체 정체 특징을 파일로 남겨 두고, 있으면 모델 대신 그 파일을 읽어 쓴다(GPU 없이 규칙만 바꿔 다시 재생 · 보드 흉내).
 //! 보드는 추론을 NPU 가 맡아 CPU 는 전·후처리만 쓴다. PC 의 CPU 분할(ORT)은 memmap 몫 코어를 추론에 쓰므로,
 //! 코어 2 개 흉내에서는 추론을 읽어 오기로 바꾸고 전·후처리 몫만 `--seg-cpu-ms` 만큼 읽기 스레드가 코어를 붙잡는다.
 //! 같은 장면은 늘 같은 검출이 나와 실행끼리 물체 수를 견주기도 쉽다.
@@ -12,14 +12,16 @@ pub struct CachedSeg {
     inner: Option<Box<dyn Segmenter + Send>>,
     dir: PathBuf,
     cpu_ms: f64,
+    /// 팔 입력이 올 수 있음(스트림): 패치 특징을 통째로 남김
+    all: bool,
     hits: u32,
     misses: u32,
 }
 
 impl CachedSeg {
-    pub fn new(dir: &Path, cpu_ms: f64, make: Make) -> CachedSeg {
+    pub fn new(dir: &Path, cpu_ms: f64, all: bool, make: Make) -> CachedSeg {
         std::fs::create_dir_all(dir).expect("--seg-cache 폴더");
-        CachedSeg { make: Some(make), inner: None, dir: dir.to_path_buf(), cpu_ms, hits: 0, misses: 0 }
+        CachedSeg { make: Some(make), inner: None, dir: dir.to_path_buf(), cpu_ms, all, hits: 0, misses: 0 }
     }
     /// 진짜 모델(처음 쓸 때 만든다)
     fn model(&mut self) -> &mut (dyn Segmenter + Send) {
@@ -84,20 +86,35 @@ impl Segmenter for CachedSeg {
         self.model().scratch()
     }
     fn run(&mut self, rgb: &[u8], w: usize, h: usize, conf: f32) -> Vec<Det> {
-        self.direct(rgb, w, h, conf).unwrap()
+        self.direct(rgb, w, h, conf, &mut None).unwrap()
     }
-    fn direct(&mut self, rgb: &[u8], w: usize, h: usize, conf: f32) -> Option<Vec<Det>> {
+    fn direct(&mut self, rgb: &[u8], w: usize, h: usize, conf: f32, look: &mut Option<crate::ident::Feat>) -> Option<Vec<Det>> {
         let c0 = std::time::Instant::now();
+        *look = None;
         let path = self.dir.join(format!("{:016x}.seg", key(rgb, w, h, conf)));
         if let Some(dets) = std::fs::read(&path).ok().and_then(|z| unpack(&z)) {
             self.hits += 1;
+            *look = std::fs::read(path.with_extension("look")).ok().and_then(|b| crate::ident::Feat::unpack(&b));
             // 전·후처리 몫: 잠들지 않고 코어를 붙잡음(보드 시간 그대로, --slow 와 무관)
             while c0.elapsed().as_secs_f64() * 1e3 < self.cpu_ms {
                 std::hint::spin_loop();
             }
             return Some(dets);
         }
-        let dets = self.model().run(rgb, w, h, conf);
+        let m = self.model();
+        let (mut inp, mut raw) = std::mem::take(m.scratch());
+        crate::seg::seg_pre(rgb, w, h, &mut inp);
+        m.infer(&inp, &mut raw);
+        let dets = crate::seg::seg_post(&raw, inp.geom, w, h, conf);
+        let f = raw.look.take();
+        *m.scratch() = (inp, raw);
+        if let Some(f) = f {
+            // 처음 실행도 읽어 쓰는 실행과 같은 값을 쓰게 남긴 것을 되읽음
+            let mut b = vec![];
+            f.pack(&dets, self.all, &mut b);
+            std::fs::write(path.with_extension("look"), &b).expect("--seg-cache 쓰기");
+            *look = crate::ident::Feat::unpack(&b);
+        }
         self.misses += 1;
         // 여러 실행이 같은 폴더를 써도 반쯤 쓴 파일을 읽지 않게 임시 이름으로 쓴 뒤 바꿈
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
@@ -142,7 +159,7 @@ impl Segmenter for NoSeg {
     fn scratch(&mut self) -> &mut (SegIn, SegRaw) {
         &mut self.0
     }
-    fn direct(&mut self, _rgb: &[u8], _w: usize, _h: usize, _conf: f32) -> Option<Vec<Det>> {
+    fn direct(&mut self, _rgb: &[u8], _w: usize, _h: usize, _conf: f32, _look: &mut Option<crate::ident::Feat>) -> Option<Vec<Det>> {
         Some(Vec::new())
     }
     fn run(&mut self, _rgb: &[u8], _w: usize, _h: usize, _conf: f32) -> Vec<Det> {

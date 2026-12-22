@@ -369,7 +369,8 @@ fn drop_spill(p: &mut Vec<(V3, [u8; 3])>, mem: &maps::Memory) {
     let mut comp: HashMap<[i32; 3], u32> = HashMap::with_capacity(cells.len());
     let mut sizes: Vec<usize> = vec![];
     let mut stack = vec![];
-    for (&c, _) in cells.iter() {
+    // 점 차례로 시작(칸 표의 차례는 실행마다 달라, 크기가 같은 덩어리 가운데 무엇을 가장 큰 것으로 고를지 바뀜)
+    for c in p.iter().map(|q| key(&q.0)) {
         if comp.contains_key(&c) {
             continue;
         }
@@ -701,6 +702,11 @@ fn make_seg(path: &str) -> Box<dyn seg::Segmenter + Send> {
 /// TUM · 장면 표 입력이 쓴다(스트림 입력은 분할 단계 스레드가 같은 일을 함). 특징을 버리면 정체 쪽이 공유 특징만 기다려 생김새 기록이 비고
 /// 옮겨짐 잇기 · 병합이 생김새 없이 돈다
 fn seg_frame(seg: &mut dyn seg::Segmenter, rgb: &[u8], w: usize, h: usize, conf: f32) -> (Vec<seg::Det>, Option<ident::Feat>) {
+    // 분할 대역(--seg-cache)은 남겨 둔 결과를 바로
+    let mut look = None;
+    if let Some(dets) = seg.direct(rgb, w, h, conf, &mut look) {
+        return (dets, look);
+    }
     let (mut inp, mut raw) = std::mem::take(seg.scratch());
     seg::seg_pre(rgb, w, h, &mut inp);
     seg.infer(&inp, &mut raw);
@@ -1202,7 +1208,7 @@ impl Driver {
     /// 동기 실행기(--seg-cache 분할 대역 · 올리기가 없는 실행기): 그 자리에서
     fn run_sync(seg: &mut (dyn seg::Segmenter + Send), j: &mut SegJob, conf: f32) {
         let c = Instant::now();
-        j.dets = seg.direct(&j.sf.rgb, j.sf.w, j.sf.h, conf);
+        j.dets = seg.direct(&j.sf.rgb, j.sf.w, j.sf.h, conf, &mut j.bufs.1.look);
         if j.dets.is_none() {
             seg.infer(&j.bufs.0, &mut j.bufs.1);
         }
@@ -4594,7 +4600,7 @@ fn main() {
     // 분할 모델(ORT 스레드)은 추론 스레드 역할의 코어에서 만든다(ORT 스레드가 만든 스레드의 코어 묶음을 물려받음)
     out::thread_role(out::Role::Infer);
     let mut seg = match &a.seg_cache {
-        Some(dir) => { let path = a.seg.clone(); Box::new(segsim::CachedSeg::new(dir, a.seg_cpu_ms, Box::new(move || make_seg(&path)))) as Box<dyn seg::Segmenter + Send> }
+        Some(dir) => { let path = a.seg.clone(); Box::new(segsim::CachedSeg::new(dir, a.seg_cpu_ms, a.stream.is_some(), Box::new(move || make_seg(&path)))) as Box<dyn seg::Segmenter + Send> }
         None => make_seg(&a.seg),
     };
     // NPU(PC 는 ONNX 실행 스레드) 작업 끝 → 루프 깨움

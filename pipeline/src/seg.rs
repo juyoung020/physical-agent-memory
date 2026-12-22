@@ -544,8 +544,8 @@ pub trait Segmenter: Send {
     fn infer(&mut self, inp: &SegIn, raw: &mut SegRaw);
     /// `run` 이 다시 쓰는 버퍼
     fn scratch(&mut self) -> &mut (SegIn, SegRaw);
-    /// 단계를 거치지 않고 결과를 바로 줄 수 있으면 준다(분할 대역 `--seg-cache`). 주면 `infer`·`seg_post` 는 부르지 않는다.
-    fn direct(&mut self, _rgb: &[u8], _w: usize, _h: usize, _conf: f32) -> Option<Vec<Det>> {
+    /// 단계를 거치지 않고 결과를 바로 줄 수 있으면 준다(분할 대역 `--seg-cache`, 물체 정체 특징은 look 에). 주면 `infer`·`seg_post` 는 부르지 않는다.
+    fn direct(&mut self, _rgb: &[u8], _w: usize, _h: usize, _conf: f32, _look: &mut Option<crate::ident::Feat>) -> Option<Vec<Det>> {
         None
     }
     /// 추론을 올려만 두고 바로 돌아올 수 있으면 작업 번호를 준다. 결과는 raw 에 바로 쓰이고(NPU) 끝나면 `set_notify` 로 단 함수가
