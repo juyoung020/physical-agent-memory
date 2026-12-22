@@ -37,7 +37,7 @@ One JSON line per change, `t` = frame time (seconds; the capture clock on a live
 | `ev` | meaning | extra fields |
 |---|---|---|
 | `new` | a new object is shown | `state`, `pos` |
-| `seen` · `held` · `carried` · `gone` | the object's state changed: back on the desk, grasped by the gripper, taken away by a hand (covered, then its place is empty), removed (its place is empty) | `pos` |
+| `seen` · `held` · `carried` · `gone` | the object's state changed: back on the desk, grasped by the gripper, taken away by a hand (covered, then its place is empty), removed (its place is empty) | `pos` (of `held`: where the object lay when it was grasped; the lifted place follows as `pos`) |
 | `moved` | the same object (same id) is at another place: relinked by appearance after a hand or an unseen change moved it, or set down by the gripper away from where it was grasped (more than 3 cm across the desk) | `by` (`gripper`, `hand`, `unseen`), `from`, `pos` |
 | `pos` | the object's centre moved more than 3 cm (also while held) | `pos` |
 | `forget` | the object left the memory (merged into another or pruned) | |
