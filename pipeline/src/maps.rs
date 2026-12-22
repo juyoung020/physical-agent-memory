@@ -897,8 +897,10 @@ pub struct Memory {
     fast_gone: FastSet<u32>,
     /// 물체가 떠난 자리(시각, 중심, 크기): 옮겨짐 잇기의 옛 자리 · 집게가 쥐어 든 자리. 그 뒤 그 자리에 처음 보인 납작한 조각은 드러난 받침 면([`exposed_support`])
     vacated: Vec<(f64, V3, V3)>,
-    /// 이 장면에 본 자리로 맞춘 놓은 물체(id, R, t): 점 지도가 그 물체 점을 같이 옮기고 비운다
-    pub settled: Vec<(u32, crate::geom::M3, V3)>,
+    /// 놓은 물체를 본 자리에 맞춘 일이 있었나(뷰어 판을 바로 내게)
+    pub settled: bool,
+    /// 점의 임자가 바뀐 일(합침 · 번호 바뀜 · 잊음, 일어난 차례): 점 지도 줄이 따른다
+    pub owns: Vec<crate::owned::Own>,
     /// 마지막 빈 자리 판정 장면 시각(들고 간 물체의 CARRY_S 재기)
     pub now: f64,
     /// 침입체 판정의 배경 깊이(가만히 선 카메라, [`crate::Bg`])
@@ -911,7 +913,7 @@ pub struct Memory {
 
 impl Memory {
     pub fn new(vox: f64, sup: f64) -> Memory {
-        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), fast_gone: FastSet::default(), vacated: vec![], settled: vec![], now: 0.0, intr_bg: None, desk: None, hold_seq: 0 }
+        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), fast_gone: FastSet::default(), vacated: vec![], settled: false, owns: vec![], now: 0.0, intr_bg: None, desk: None, hold_seq: 0 }
     }
 
     /// objs 자리가 바뀐 뒤(지우기) id → 자리 표를 다시
@@ -1402,6 +1404,9 @@ impl Memory {
             if ghost(o) {
                 common::info!("ghost: {}#{} {} 관측 {} 장면 {} 빈 {} 닿음 {} 자리 {:?}", o.name, o.id, o.state, o.n_obs, o.segs.len(), o.vis_free, o.vis_hit, o.pos.map(|x| (x * 1000.0).round()));
             }
+            // 책상 · 받침 면 조각이었으면 점은 점 지도로 돌아가고, 헛것 · 스친 것이면 버린다
+            let back = (container_floor(o, &self.objs) || desk_patch(o) || bare_top(o)).then_some(o.pose);
+            self.owns.push(crate::owned::Own::Forget { id: o.id, back });
             for k in o.support.keys() {
                 self.index.remove(*k, o.id);
             }
@@ -1631,13 +1636,13 @@ impl Memory {
                 }
                 crate::settle::Fit::Move { r, t, yaw } => (r, t, yaw),
             };
-            let (id, mid) = (o.id, o.pos);
+            let mid = o.pos;
             // 자세만 고침: 어긋나 있던 동안 세계 칸에 더한 관측은 몸에 없어 함께 빠지고 새로 받는다
             let to = compose(&(r, t), &o.pose);
             self.place(i, to);
             let q = add(&mv(&r, &mid), &t);
             common::info!("{head} 맞춤 {:.0}° · {:.0} mm · 높이 {:+.0} mm | {tried}", yaw, (q[0] - mid[0]).hypot(q[1] - mid[1]) * 1e3, t[2] * 1e3);
-            self.settled.push((id, r, t));
+            self.settled = true;
         }
     }
 
@@ -1862,7 +1867,7 @@ impl Memory {
     /// 물체 drop 을 keep 에 합친다(칸 · 지지 · 이름 투표 · 관측 수 · 상태 · 사진). drop 은 비고 색인 · 중심 칸에서 빠진다(자리는 부르는 쪽이 지움)
     fn absorb(&mut self, keep: usize, drop: usize) {
         let (vox, sup) = (self.vox, self.sup);
-        let Memory { objs, index, centers, .. } = self;
+        let Memory { objs, index, centers, owns, .. } = self;
         let (a, b) = if keep < drop {
             let (l, r) = objs.split_at_mut(drop);
             (&mut l[keep], &mut r[0])
@@ -1894,6 +1899,7 @@ impl Memory {
                 *body.support.entry(k).or_insert(0) += n;
             }
         }
+        owns.push(crate::owned::Own::Merge { from: b.id, to: a.id, from_pose: b.pose, to_pose: a.pose });
         centers.remove(b.gcell, b.id);
         // 사라진 물체에 작은 조각(칸 GONE_REVIVE 몫 아래)이 붙으면 되살리지 않는다: 옛 자리에 다시 잡힌 번짐 조각
         let revive = !a.off_desk() || b.support.len() as f32 >= GONE_REVIVE * a.support.len() as f32;
@@ -2450,6 +2456,7 @@ impl Memory {
             let vers = (old.stamp, old.crop_ver, old.shape_stamp, old.mesh_ver, old.n_obs);
             let (old_segs, old_hit, old_gal) = (old.segs.clone(), old.vis_hit, old.gallery.clone());
             crate::embed::merge_ids(aid, new.id);
+            self.owns.push(crate::owned::Own::Rename { from: self.objs[j].id, to: aid });
             let b = &mut self.objs[j];
             b.id = aid;
             // 새 자리에서 본 기록(새 시점)은 이은 물체의 기록에 더함
@@ -3612,14 +3619,15 @@ mod tests {
         let before = m.objs[0].pos;
         let half: Vec<_> = obs.iter().filter(|p| p.0[0] < 0.27).copied().collect();
         m.settle(&half, None, 8.0, |p| (p[0] < 0.27).into());
-        assert!(m.settled.is_empty() && m.settling() && m.objs[0].pos == before);
+        assert!(!m.settled && m.settling() && m.objs[0].pos == before);
+        let was = m.objs[0].pose;
         // 다 보인 장면: 칸과 점 지도 몫이 함께 옮겨지고, 다음 장면에서 맞음을 확인해 끝냄
         m.settle(&obs, None, 9.0, |_| true.into());
-        assert_eq!(m.settled.len(), 1);
-        let (_, r, t) = m.settled[0];
+        assert!(m.settled);
+        let (r, t) = compose(&m.objs[0].pose, &inverse(&was));
         let tip = crate::geom::add(&crate::geom::mv(&r, &crate::geom::add(&crate::geom::mv(&turn(32.0), &[0.079, 0.0, 0.0]), &[0.281, 0.059, 0.012])), &t);
         let want = crate::geom::add(&crate::geom::mv(&turn(50.0), &[0.079, 0.0, 0.0]), &truth);
-        assert!(crate::geom::norm(&crate::geom::sub(&tip, &want)) < 0.005, "점 지도 끝 {tip:?} 기대 {want:?}");
+        assert!(crate::geom::norm(&crate::geom::sub(&tip, &want)) < 0.005, "튜브 끝 {tip:?} 기대 {want:?}");
         for i in 0..3 {
             m.n_seg += 1;
             m.settle(&obs, None, 10.0 + i as f64, |_| true.into());
@@ -3675,8 +3683,7 @@ mod tests {
             m.release(id).unwrap();
             if fitted {
                 m.settle(&at(50.0, truth, 0.158), None, 9.0, |_| true.into());
-                assert_eq!(m.settled.len(), 1);
-                m.settled.clear();
+                assert!(std::mem::take(&mut m.settled));
             }
             m.refresh(0);
             assert!(m.settling());
@@ -3694,12 +3701,12 @@ mod tests {
             assert_eq!(m.objs.len(), 1, "맞춤 {fitted}");
             let o = &m.objs[0];
             assert_eq!((o.id, o.state, o.moved_by), (id, "seen", "carried"));
-            assert!(!m.settling() && m.settled.is_empty(), "옛 자리에 맞추기는 끝남");
+            assert!(!m.settling() && !m.settled, "옛 자리에 맞추기는 끝남");
             assert_eq!((size_of(o), o.first_t, o.held_seq), (full, 0.0, seq), "온 크기 · 처음 본 때 · 쥔 차례");
             // 옛 자리에 놓인 다른 것을 봐도 새 자리에서 움직이지 않음
             let pos = o.pos;
             m.settle(&at(50.0, truth, 0.158), None, 19.0, |_| true.into());
-            assert!(m.settled.is_empty() && m.objs[0].pos == pos && (pos[1] - new[1]).abs() < 0.01);
+            assert!(!m.settled && m.objs[0].pos == pos && (pos[1] - new[1]).abs() < 0.01);
         }
     }
 

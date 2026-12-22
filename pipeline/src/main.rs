@@ -23,6 +23,7 @@ mod maps;
 #[cfg(feature = "dxrt")]
 mod npu_test;
 mod out;
+mod owned;
 mod restore;
 mod rooms;
 mod seg;
@@ -1556,6 +1557,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut rb_cache: Option<std::sync::Arc<RbCache>> = None; // 지난 다시 쌓기의 중간 상태
     let mut lat: Vec<[f32; 4]> = vec![]; // 장면 지연(ms): 받음→분할 끝, 분할 끝→본 스레드가 받음, 본 스레드 처리, 받음→본 스레드 끝
     let mut carry: Option<Carry> = None; // 집게가 쥔 물체(팔 입력)
+    let mut owners: Option<std::sync::Arc<owned::Owners>> = None; // 점의 임자(고운 지도)
     let mut grip: Option<Unmatched> = None; // 쥐었는데 아직 기억에 없는 물체
     // 물체 정체(등뼈 특징 · 트랙): 스트림은 첫 장면 크기로 바로(정체 스레드가 첫 장면부터 특징을 냄), TUM 은 첫 장면에서
     let mut ident: Option<ident::Ident> = stream_first.as_ref().map(|f| ident::Ident::new(a.vit.as_deref(), f.w, f.h));
@@ -1880,7 +1882,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             };
             // 막 놓았으면 이 장면의 판에 놓은 자리 점까지 담아 바로 낸다(뷰어는 이 판부터 쥔 물체를 따로 그리지 않음)
             let seen = *HOLD_SEEN.lock().unwrap();
-            let put = hold_frame(&mut carry, &mut grip, grasp.as_ref(), seen, &r, &pwc, floor_z, &mut mem, pw.as_mut(), &mut *depth, seq.k, w);
+            let put = hold_frame(&mut carry, &mut grip, grasp.as_ref(), seen, &r, &pwc, &mut mem, &mut *depth, seq.k, w);
             (write_late, scene_late) = (write_late || put, scene_late || put);
             let had_dets = dets.is_some();
             // 물체 정체: 장면마다 등뼈 특징(분할 없는 장면은 트랙 번호만 옮김), 분할 장면은 마스크마다 트랙 · 생김새
@@ -1896,19 +1898,19 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                         follow::Now::At(_, false) => continue,
                         follow::Now::Gone => None,
                     };
-                    // 떠난 자리의 점도 점 지도에서 떼어 냄
-                    if let Some(o) = mem.objs.iter().find(|o| o.id == id && !o.off_desk() && to.is_none_or(|p| norm(&sub(&p, &o.pos)) >= 0.01)) {
-                        cut_box(pw.as_mut(), o, floor_z);
-                    }
                     mem.follow(id, to, t);
                 }
             }
             let (c3, c4, cover, ids) = map_frame(a, seq.k, t, &r, &pwc, floor_z, &depth, &rgb, &own, w, h, &dets, &looks, map_ok, &mut grid, &mut mem, &mut traj, &mut map_traj);
-            for (id, r, t) in std::mem::take(&mut mem.settled) {
-                if let Some(pw) = pw.as_mut() {
-                    pw.shift(id, r, t);
-                }
+            if std::mem::take(&mut mem.settled) {
                 (write_late, scene_late) = (true, true);
+            }
+            // 점의 임자: 고운 지도(손목 카메라 책상)에서 화면에 낸 물체. 쥔 물체는 그 둘레 깊이를 이미 지웠으니 놓을 때까지 빠진다
+            if a.scene_vox <= FINE_VOX && map_ok && (had_dets || put || owners.is_none()) {
+                owners = Some(std::sync::Arc::new(owned::Owners::new(
+                    mem.objs.iter().filter(|o| !o.off_desk() && o.carry.is_none() && o.n_obs >= SHOW_OBS).map(|o| (o.id, o.pose, o.cells.values().filter(|v| v.n > 0).map(|v| v.sum.map(|x| x as f64 / v.n as f64)))),
+                    floor_z,
+                )));
             }
             idn.bind(&looks, &ids, t);
             #[cfg(target_arch = "x86_64")]
@@ -1931,7 +1933,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             if let (Some(p), true) = (pw.as_mut(), map_ok) {
                 // 깊이·사진은 이 뒤 본 스레드가 쓰지 않으므로 복사 없이 넘김
                 let rgb_pts = std::mem::take(&mut *rgb);
-                p.frame(r, pwc, drop_px(std::mem::take(&mut *depth), person), rgb_pts, w, h, keep, behind);
+                p.frame(r, pwc, drop_px(std::mem::take(&mut *depth), person), rgb_pts, w, h, keep, behind, owners.clone(), std::mem::take(&mut mem.owns));
             } else if let Some(kf) = keep {
                 kf.fill(&rgb, &depth);
             }
@@ -2443,10 +2445,6 @@ const GRAB_PAD: f64 = 0.015;
 const GRAB_COS: f32 = 0.7;
 /// 쥔 물체 둘레 여유(m): 점 지도에서 떼어 낼 상자 · 넣지 않을 화소
 const HOLD_MARGIN: f64 = 0.01;
-/// 떼어 낼 상자를 상자 밖 물체 칸까지 넓히는 한도(m)
-const HOLD_REACH: f64 = 0.03;
-/// 떼어 낼 상자 아래 끝: 바닥(책상) 위 이만큼(책상 면 점은 남김)
-const HOLD_FLOOR_KEEP: f64 = 0.004;
 
 /// 물체 틀 → 세계: 카메라(OpenCV → 세계) × 쥔 자리(물체 틀 → 카메라)
 fn grasp_pose(r: &M3, p: &V3, g: &slam::stream::Grasp) -> (M3, V3) {
@@ -2518,60 +2516,18 @@ fn grab(mem: &mut Memory, c: &V3) -> Option<(u32, Vec<u32>)> {
 }
 
 /// 쥔 첫 자리의 물체를 쥐어 지금 자리로 옮긴다: (쥔 물체 id, 나머지 후보). 그 자리에 물체가 없으면 None
-fn take_up(mem: &mut Memory, w: &Unmatched, pw: Option<&mut PtsWorker>, floor_z: f64) -> Option<(u32, Vec<u32>)> {
+fn take_up(mem: &mut Memory, w: &Unmatched) -> Option<(u32, Vec<u32>)> {
     let (id, parts) = grab_for(mem, &w.o0.1, w.want)?;
     mem.hold(id, w.o0);
     let i = mem.objs.iter().position(|o| o.id == id)?;
     // 집게가 문 것은 확실히 있는 물체: 몇 번 못 봤어도 바로 화면에 내어 손과 함께 그린다(안 그러면 놓고 나서야 새 물체처럼 뜸)
     mem.objs[i].n_obs = mem.objs[i].n_obs.max(SHOW_OBS);
-    lift_box(pw, &mem.objs[i], floor_z, true);
     mem.carry_to(id, w.now);
     Some((id, parts))
 }
 
-/// 물체 o 의 점을 점 지도에서 뗀다: 상자(축마다 5–95 % 점)를 그 밖 칸 끝(상자에서 HOLD_REACH 안)까지 넓히고 둘레 HOLD_MARGIN,
-/// 책상 면 위 HOLD_FLOOR_KEEP 부터(가장자리 5 % 점인 컵 테두리 · 손잡이 끝도 옛 자리에 남지 않게)
 /// 이보다 고운 점 지도(m)는 가까이서 보는 책상: 센서 깊이면 빈 곳 문턱을 좁게(chunks::CARVE_FINE)
 const FINE_VOX: f64 = 0.005;
-
-fn cut_box(pw: Option<&mut PtsWorker>, o: &maps::Obj, floor_z: f64) {
-    let (lo, hi) = obj_box(o, floor_z);
-    if let Some(pw) = pw {
-        pw.cut(lo, hi);
-    }
-}
-
-/// 쥔 물체의 점: 떼되 그 물체 칸에 붙은 점은 들고 있다가 놓는 자리에 돌려놓는다. first = 새로 쥠(앞서 들던 점은 버림)
-fn lift_box(pw: Option<&mut PtsWorker>, o: &maps::Obj, floor_z: f64, first: bool) {
-    let (lo, hi) = obj_box(o, floor_z);
-    if let Some(pw) = pw {
-        pw.lift(lo, hi, o.cells.values().map(|v| lift_cell(&v.sum.map(|x| x as f64 / v.n as f64))).collect(), first);
-    }
-}
-
-/// 물체 점인지 보는 칸(m): 이웃 칸까지 = 물체 칸에서 LIFT_CELL–2 배 안
-const LIFT_CELL: f64 = 0.006;
-fn lift_cell(p: &V3) -> [i32; 3] {
-    p.map(|x| (x / LIFT_CELL).floor() as i32)
-}
-
-/// 물체 점을 뗄 상자(lo, hi)
-fn obj_box(o: &maps::Obj, floor_z: f64) -> (V3, V3) {
-    let (b0, b1): (V3, V3) = (std::array::from_fn(|i| o.pos[i] - o.extent[i] / 2.0), std::array::from_fn(|i| o.pos[i] + o.extent[i] / 2.0));
-    let (mut lo, mut hi) = (b0, b1);
-    for v in o.cells.values() {
-        let n = v.n as f64;
-        for k in 0..3 {
-            let x = v.sum[k] as f64 / n;
-            lo[k] = lo[k].min(x.max(b0[k] - HOLD_REACH));
-            hi[k] = hi[k].max(x.min(b1[k] + HOLD_REACH));
-        }
-    }
-    let mut lo: V3 = std::array::from_fn(|i| lo[i] - HOLD_MARGIN);
-    let hi: V3 = std::array::from_fn(|i| hi[i] + HOLD_MARGIN);
-    lo[2] = lo[2].max(floor_z + HOLD_FLOOR_KEEP);
-    (lo, hi)
-}
 
 /// 받은 장면마다(분할 · 지도가 건너뛰는 장면도) 본 쥔 물체 틀 자세(세계): 쥠 번호와 처음 · 마지막 자세. 처리하는 장면은 0.5 장/초라
 /// 빠른 옮김(실물 2 초)은 쥔 장면과 놓은 장면 사이에 끝난다: 쥔 장면 자세만 알면 놓은 물체가 옛 자리에 그대로였다
@@ -2609,7 +2565,7 @@ fn track_hold(sf: &stream::StreamFrame) {
 /// 쥔 물체 한 장면: 쥐기 시작(기억 물체와 짝짓고 held, 점 지도에서 그 자리 점을 떼어 냄) · 쥔 동안 물체를 집게와 함께 옮김 · 놓음(그 자리에 다시 놓인 물체로).
 /// 쥔 물체 상자 안 화소는 깊이에서 지워 지도 · 물체에 넣지 않는다. r, pwc: 이 장면 카메라 → 세계. 답: 이 장면에 놓았는가
 #[allow(clippy::too_many_arguments)]
-fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Option<&slam::stream::Grasp>, seen: Option<HoldSeen>, r: &M3, pwc: &V3, floor_z: f64, mem: &mut Memory, mut pw: Option<&mut PtsWorker>, depth: &mut Depth, k: [f64; 4], w: usize) -> bool {
+fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Option<&slam::stream::Grasp>, seen: Option<HoldSeen>, r: &M3, pwc: &V3, mem: &mut Memory, depth: &mut Depth, k: [f64; 4], w: usize) -> bool {
     let mut put = false;
     match (grasp, carry.as_mut()) {
         (Some(g), None) => {
@@ -2622,7 +2578,7 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
                 Some(w) if w.left == LATE_FRAMES => Unmatched { now, want: g.id, n, ..w },
                 _ => Unmatched { want: g.id, n, o0, now, left: LATE_FRAMES },
             };
-            let Some((id, parts)) = take_up(mem, &w, pw.as_deref_mut(), floor_z) else {
+            let Some((id, parts)) = take_up(mem, &w) else {
                 *grip = Some(w);
                 return false;
             };
@@ -2637,9 +2593,6 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
             c.parts.retain(|&p| mem.objs.iter().any(|o| o.id == p));
             let gone: Vec<u32> = c.parts.iter().copied().filter(|&p| mem.objs.iter().any(|o| o.id == p && o.off_desk())).collect();
             for p in gone {
-                if let Some(o) = mem.objs.iter().find(|o| o.id == p) {
-                    lift_box(pw.as_deref_mut(), o, floor_z, false);
-                }
                 if mem.join_held(c.id, p) {
                     common::info!("쥠: 물체 O{p} 자리가 비어 쥔 물체 O{} 에 합침", c.id);
                 }
@@ -2652,7 +2605,7 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
                 c.now = s.last;
                 mem.carry_to(c.id, c.now);
             }
-            put_down(c.id, mem.release(c.id), pw.as_deref_mut());
+            mem.release(c.id);
             put = true;
             common::info!("놓음: 물체 O{} 를 지금 자리에 다시 놓음", c.id);
             *carry = None;
@@ -2664,8 +2617,8 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
                 if let Some(s) = seen.filter(|s| s.n != 0 && s.n == w.n) {
                     w.now = s.last;
                 }
-                if let Some((id, _)) = take_up(mem, &w, pw.as_deref_mut(), floor_z) {
-                    put_down(id, mem.release(id), pw.as_deref_mut());
+                if let Some((id, _)) = take_up(mem, &w) {
+                    mem.release(id);
                     put = true;
                     common::info!("놓음: 늦게 들어온 물체 O{id} 를 집게가 놓은 자리로 옮김");
                 } else if w.left > 0 {
@@ -2685,13 +2638,6 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
         (0..3).all(|j| q[j] >= lo[j] && q[j] <= hi[j])
     });
     put
-}
-
-/// 놓음: 들고 있던 점을 놓은 자리에(카메라가 그 자리를 다시 보기 전에도 화면 · 지도에 있게)
-fn put_down(id: u32, put: Option<(M3, V3)>, pw: Option<&mut PtsWorker>) {
-    if let (Some((r, t)), Some(pw)) = (put, pw) {
-        pw.put(id, r, t);
-    }
 }
 
 /// 화면에 쥔 것으로 보일 물체: 처리한 쥠, 없으면 장면에 실려 온 기억 id(모르면 None)
@@ -3333,10 +3279,8 @@ struct PtsSt {
     chunks: chunks::ChunkMap,
     json_tx: std::sync::mpsc::Sender<serde_json::Value>,
     t_write: f64,
-    /// 쥔 물체의 점(쥔 순간 세계 좌표)
-    lifted: Vec<(V3, [u8; 3])>,
-    /// 놓은 물체 id → 그 점을 둔 청크
-    put_in: HashMap<u32, u32>,
+    /// 물체들의 점(물체 틀)
+    bodies: owned::Bodies,
 }
 
 /// 점 줄: 점 고르기·청크 넣기·청크 파일 쓰기를 작업 풀에서 차례대로(스레드 없음). 루프는 장면을 넘기기만 한다.
@@ -3366,7 +3310,8 @@ impl PtsWorker {
                 common::info!("기억 이어받음: 점 지도 청크 {n} 개 · 점 {}", chunks.n_points());
             }
         }
-        let st = PtsSt { a, k, chunks, json_tx, t_write: 0.0, lifted: vec![], put_in: HashMap::new() };
+        let bodies = owned::Bodies::new(a.scene_vox, a.pts_obs);
+        let st = PtsSt { a, k, chunks, json_tx, t_write: 0.0, bodies };
         PtsWorker { lane: common::rt::Lane::new("pts", st, 0), json_rx, json: std::cell::RefCell::new(serde_json::Value::Null), wait,
                     dropped: 0, gap: (PTS_GAP_M, PTS_GAP_DEG.to_radians()), last: None, skipped: 0 }
     }
@@ -3374,7 +3319,8 @@ impl PtsWorker {
     /// 많이 밀리면 줄이 줄 때까지 기다린다. 직전에 다 넣은 장면과 거의 같은 자리에서 본 장면도 점 격자 일부만(어긋남을 돌려 가며):
     /// 칸마다 본 횟수는 쌓이고 넣기는 1/PTS_SUB²
     #[allow(clippy::too_many_arguments)]
-    fn frame(&mut self, r: M3, pwc: V3, depth: Depth, rgb: Vec<u8>, w: usize, h: usize, keep: Option<std::sync::Arc<kfstore::Kf>>, thin: bool) {
+    fn frame(&mut self, r: M3, pwc: V3, depth: Depth, rgb: Vec<u8>, w: usize, h: usize, keep: Option<std::sync::Arc<kfstore::Kf>>, thin: bool,
+             own: Option<std::sync::Arc<owned::Owners>>, log: Vec<owned::Own>) {
         let late = !self.wait && self.lane.pending() as usize >= PTS_QUEUE;
         if late {
             self.dropped += 1; // 밀려 일부만 넣은 장면 수
@@ -3398,11 +3344,20 @@ impl PtsWorker {
             if depth.sensor() && s.a.scene_vox <= FINE_VOX {
                 s.chunks.carve_at = chunks::CARVE_FINE;
             }
-            let g = pts_grid(&s.a, s.k, &depth, &rgb, w, h, part);
+            let mut g = pts_grid(&s.a, s.k, &depth, &rgb, w, h, part);
             give_back(rgb, depth);
             let seq = keep.as_ref().map(|z| z.seq);
             if let Some(z) = keep {
                 let _ = z.pts.set(Some(g.pack()));
+            }
+            // 물체의 점은 물체로: 물체 기억에서 일어난 일을 따르고, 새 물체의 점을 넘겨받고, 이 장면의 물체 점을 떼어 녹인다
+            s.bodies.follow(&log, &mut s.chunks);
+            if let Some(own) = &own {
+                s.bodies.claim(own, &mut s.chunks);
+                let mut d = std::mem::take(&mut g.d);
+                let f = chunks::Frame { k: s.k, step: g.step, off: g.off, gw: g.gw, gh: g.gh, d: &[], rgb: &g.rgb, free: &g.free };
+                s.bodies.route(own, &f, &mut d, &r, &pwc, s.chunks.carve_at);
+                g.d = d;
             }
             chunk_points(s.k, &g, &r, &pwc, &mut s.chunks, seq);
             out::slow(c0);
@@ -3436,45 +3391,6 @@ impl PtsWorker {
                 if let Some(g) = kf.pts_wait().as_ref().map(PtsGrid::from_z) {
                     chunk_points(s.k, &g, r, p, cm, Some(kf.seq));
                 }
-            }
-        });
-    }
-    /// 세계 상자 안 점을 지도에서 뺌(쥔 물체를 떼어 감)
-    fn cut(&mut self, lo: V3, hi: V3) {
-        self.lane.push(move |s: &mut PtsSt| {
-            let n = s.chunks.cut(&lo, &hi);
-            common::info!("점 지도: 쥔 물체 자리 점 {n} 개를 뗌");
-        });
-    }
-    /// 쥔 물체의 점을 떼어 들고 있음(cells: 물체 칸, [`lift_cell`])
-    fn lift(&mut self, lo: V3, hi: V3, cells: std::collections::HashSet<[i32; 3]>, first: bool) {
-        self.lane.push(move |s: &mut PtsSt| {
-            if first {
-                s.lifted.clear();
-            }
-            let near = |p: &V3| {
-                let c = lift_cell(p);
-                (0..27).any(|i| cells.contains(&[c[0] + i % 3 - 1, c[1] + i / 3 % 3 - 1, c[2] + i / 9 - 1]))
-            };
-            s.lifted.extend(s.chunks.lift(&lo, &hi, near));
-            common::info!("점 지도: 쥔 물체 점 {} 개를 듦", s.lifted.len());
-        });
-    }
-    /// 들고 있던 점을 놓은 자리로(r, t: 쥔 순간 → 놓은 자리)
-    fn put(&mut self, id: u32, r: M3, t: V3) {
-        self.lane.push(move |s: &mut PtsSt| {
-            let p: Vec<_> = s.lifted.drain(..).map(|(p, c)| (add(&mv(&r, &p), &t), c)).collect();
-            if let Some(c) = s.chunks.put(&p) {
-                s.put_in.insert(id, c);
-            }
-            common::info!("점 지도: 놓은 물체 점 {} 개를 새 자리에 둠", p.len());
-        });
-    }
-    /// 놓은 물체 id 의 점을 본 자리에 맞춘 만큼 옮김
-    fn shift(&mut self, id: u32, r: M3, t: V3) {
-        self.lane.push(move |s: &mut PtsSt| {
-            if let Some(&c) = s.put_in.get(&id) {
-                s.chunks.shift(c, &r, &t);
             }
         });
     }
@@ -5195,11 +5111,11 @@ mod grab_tests {
         let to = [o[0] + 0.058, o[1] - 0.050, o[2]];
         let s0 = HoldSeen { n: 1, open: true, first: (i3, o), last: (i3, [o[0] + 0.01, o[1], o[2]]) };
         let (mut carry, mut grip, mut depth) = (None, None, Depth::default());
-        hold_frame(&mut carry, &mut grip, Some(&g), Some(s0), &i3, &cam0, -0.015, &mut m, None, &mut depth, [1.0, 1.0, 0.0, 0.0], 1);
+        hold_frame(&mut carry, &mut grip, Some(&g), Some(s0), &i3, &cam0, &mut m, &mut depth, [1.0, 1.0, 0.0, 0.0], 1);
         assert_eq!(carry.as_ref().map(|c| c.id), Some(tape));
         // 다음 처리 장면: 집게가 벌어져 쥔 물체 없음, 받은 장면은 그 사이 옮긴 끝 자세까지 봄
         let s1 = HoldSeen { open: false, last: (i3, to), ..s0 };
-        assert!(hold_frame(&mut carry, &mut grip, None, Some(s1), &i3, &[0.0, 0.0, 0.3], -0.015, &mut m, None, &mut depth, [1.0, 1.0, 0.0, 0.0], 1));
+        assert!(hold_frame(&mut carry, &mut grip, None, Some(s1), &i3, &[0.0, 0.0, 0.3], &mut m, &mut depth, [1.0, 1.0, 0.0, 0.0], 1));
         let p = m.objs.iter().find(|o| o.id == tape).unwrap().pos;
         assert!((p[0] - to[0]).abs() < 0.005 && (p[1] - to[1]).abs() < 0.005, "놓은 자리 {p:?}, 기대 {to:?}");
     }
