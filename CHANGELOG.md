@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm grip-cal` measures where the real gripper stops when it closes on nothing (1341 ticks on 2026-12-22, 1354 two days before); `pam-arm move` and the live map judge "held" and "slipped" from that measured tick.
 - `pam-arm move` no longer stops a carry as slipped when a soft object (a tube) is squeezed a little flatter while lifting; only jaws closed to the empty stop (1339–1342 ticks measured today) count as slipped.
 - The live map is told which memory object the arm grasps when `pam-arm move` names it (`GRASP_MEM_ID`), so it no longer takes a nearby object as the one in the gripper (the tape taken for the tube); and `pam-arm move` ignores a mapped box whose edge, not centre, is near the resting gripper.
 - A motion request can name the memory object it grasps or carries (`"hold_id"`), and the servo server's state answers carry it while that request runs; `pam-arm move` sends it on its grasp and carry requests.

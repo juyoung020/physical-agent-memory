@@ -64,7 +64,7 @@ The state and motion protocols, the key interpolation, the stream player, the gr
 
 ## Ticks
 
-Joint angle (model degrees) to ticks: `2047 + (deg − offset) × 4096 / 360` with the joint offsets of `arm/calib/so101.json`. Gripper: the servo turns the moving jaw 1:1, so 4096 ticks are a full turn as on the other joints; 1333 ticks = −10.94° (`kin::GRIP_TICK0`, `kin::GRIP_RAD0`, fitted to the jaw outlines in the wrist photos). The real gripper stops about 24 ticks (2°) short of a free goal in either direction; closed on itself (taped pads) it stops at about 1354 ticks (−9.1°).
+Joint angle (model degrees) to ticks: `2047 + (deg − offset) × 4096 / 360` with the joint offsets of `arm/calib/so101.json`. Gripper: the servo turns the moving jaw 1:1, so 4096 ticks are a full turn as on the other joints; 1333 ticks = −10.94° (`kin::GRIP_TICK0`, `kin::GRIP_RAD0`, fitted to the jaw outlines in the wrist photos). The real gripper stops about 24 ticks (2°) short of a free goal in either direction; closed on itself (taped pads) it stops at about 1354 ticks (−9.1°). That empty stop drifts from day to day (1339–1354 measured), so `pam-arm grip-cal` measures it: the arm rises from rest, closes the empty gripper once, writes the tick to `data/cache/grip_empty.json` and goes back to rest with the torque off. `pam-arm move` also writes it when its jaws close on nothing. `pam-arm move` (held, slipped) and the grasp test of `pam-arm live` use the measured tick, or `kin::GRIP_EMPTY_TICK` (1354, also the simulation's value) when there is none.
 
 # Camera server
 
