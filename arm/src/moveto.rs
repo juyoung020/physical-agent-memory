@@ -32,8 +32,9 @@ const DOWN_S: f64 = 0.8;
 const GRIP_S: f64 = 1.0;
 const HOLD_S: f64 = 0.4;
 const LOOK_S: f64 = 1.0;
-/// 쉬는 집게 끝 둘레(m): 그 안 지도 물체는 쉬는 자세를 떠나고 돌아오는 구간에서 뺀다(sweep_path)
-const REST_NEAR: f64 = 0.06;
+/// 쉬는 집게 끝 둘레(m): 가장자리(가운데 − 긴 변 절반)가 그 안인 지도 물체는 쉬는 자세를 떠나고 돌아오는 구간에서 뺀다(sweep_path).
+/// 지도 상자는 실제보다 크다(튜브 30 mm 폭이 84 × 99 mm): 가운데만 보면 쉬는 턱에 걸친 큰 상자를 놓친다
+const REST_NEAR: f64 = 0.03;
 /// 회전 관절 부하 상한(0–1000): 보통 40–130, 받침대가 돌아간 사고 때 340 넘음
 const PAN_LOAD: u64 = 220;
 /// 쥠: 닫고 멈춘 집게 부하(held.rs 와 같은 값) 또는 빈손 닫힘보다 벌어진 틱
@@ -501,11 +502,11 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
     pl.add(&format!("O{} {}", o.id, o.name), &tp, c0, 0.0).map_err(bad)?;
     pl.add(&format!("O{} {} (placed)", o.id, o.name), &tp, c0, 0.0).map_err(bad)?;
     let others: Vec<&Obj> = objs.iter().filter(|b| b.id != o.id && !skipped.contains(&format!("O{} {}", b.id, b.name))).collect();
-    // 쉬는 집게 끝에서 REST_NEAR 안에 가운데가 있는 물체 하나(가장 가까운 것, 옮길 대상 = 0 도 포함: 쉬는 집게 옆 물체를 옮길 때)
+    // 쉬는 집게 끝에서 가장자리가 REST_NEAR 안인 물체 하나(가장 가까운 것, 옮길 대상 = 0 도 포함: 쉬는 집게 옆 물체를 옮길 때)
     let rest_tip = robot.tcp(&model_q(&robot, &REST)).p;
     let rest_near = std::iter::once((0, o))
         .chain(others.iter().enumerate().map(|(k, b)| (k as i32 + 2, *b)))
-        .map(|(k, b)| (k, (b.c[0] - rest_tip[0]).hypot(b.c[1] - rest_tip[1])))
+        .map(|(k, b)| (k, (b.c[0] - rest_tip[0]).hypot(b.c[1] - rest_tip[1]) - b.len.max(b.wid) / 2.0))
         .filter(|x| x.1 < REST_NEAR)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map_or(-1, |x| x.0);

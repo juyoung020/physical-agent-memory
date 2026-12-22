@@ -163,6 +163,11 @@ impl StateReader {
     }
     /// 서보 틱 6 개와 집게 부하(0–1000, 서버가 안 주면 None)
     pub fn state_load(&mut self) -> std::io::Result<(Vec<f64>, Option<f64>)> {
+        self.state_hold().map(|x| (x.0, x.1))
+    }
+
+    /// 틱 · 집게 부하와 서보 서버가 실은 hold_id(지금 동작 요청이 쥐는 · 든 기억 물체 번호, 없으면 None)
+    pub fn state_hold(&mut self) -> std::io::Result<(Vec<f64>, Option<f64>, Option<u64>)> {
         const REQ: &[u8] = b"{\"cmd\":\"state\"}\n";
         self.w.write_all(REQ)?;
         loop {
@@ -175,7 +180,7 @@ impl StateReader {
                 continue; // 사건 알림은 건너뜀
             }
             let pos = v["pos"].as_array().ok_or_else(|| std::io::Error::other("no pos"))?;
-            return Ok((pos.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect(), v["load"][5].as_f64()));
+            return Ok((pos.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect(), v["load"][5].as_f64(), v["hold_id"].as_u64()));
         }
     }
 }
@@ -219,6 +224,8 @@ pub struct Live {
     pub frame_fps: Mutex<f64>,
     /// 가장 새 집게 부하(0–1000): 쥠 판정(held.rs)
     pub grip_load: Mutex<Option<f64>>,
+    /// 서보 서버 상태의 hold_id(move 가 쥐는 · 든 기억 물체 번호)
+    pub hold_id: Mutex<Option<u64>>,
     pub state_ok: std::sync::atomic::AtomicBool,
 }
 impl Live {
@@ -251,9 +258,10 @@ pub fn start_live(servo: String, camera: String) -> Arc<Live> {
         .spawn(move || loop {
             match StateReader::connect(&servo) {
                 Ok(mut r) => loop {
-                    match r.state_load() {
-                        Ok((p, load)) => {
+                    match r.state_hold() {
+                        Ok((p, load, hold)) => {
                             *l.grip_load.lock().unwrap() = load;
+                            *l.hold_id.lock().unwrap() = hold;
                             l.state_ok.store(true, std::sync::atomic::Ordering::Relaxed);
                             let mut q = l.states.lock().unwrap();
                             q.push_back((now(), p));

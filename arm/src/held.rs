@@ -112,11 +112,13 @@ pub struct RealTracker {
     held: Option<(Grasp, f64)>,
     /// 집게 각(rad) → 두 패드 틈(m) 표(drive::pad_gaps, 팔 메쉬에서 잰 것), 각 오름차순
     pads: Vec<(f64, f64)>,
+    /// 서보 서버가 실은 hold_id(`pam-arm move` 가 쥐는 기억 물체 번호): 쥐는 순간 있으면 그 번호를 Grasp.id 로(받는 쪽은 GRASP_MEM_ID 비트로 안다)
+    pub hold_id: Option<u64>,
 }
 
 impl RealTracker {
     pub fn new(pads: Vec<(f64, f64)>) -> RealTracker {
-        RealTracker { hist: Default::default(), held: None, pads }
+        RealTracker { hist: Default::default(), held: None, pads, hold_id: None }
     }
 
     /// 집게 각 → 턱 틈(m), 표 사이는 곧게
@@ -153,7 +155,7 @@ impl RealTracker {
                     // 물체 틀: 원점 = 지금 집게 끝, 축 = 세계 축
                     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
                     let mut gr = in_camera(cam, &i3, tcp.p);
-                    gr.id = GRASP_ANY;
+                    gr.id = self.hold_id.and_then(|x| u32::try_from(x).ok()).filter(|&x| x != GRASP_ANY).unwrap_or(GRASP_ANY);
                     self.held = Some((gr, gap));
                 }
             }
@@ -235,6 +237,13 @@ mod tests {
         assert!((h.grasp.t[11] - 0.25).abs() < 1e-6);
         // 다시 열면 놓음
         assert!(tr.update(0.7, &q(0.6), None, &c, &tcp).is_none());
+        // 서보 서버가 hold_id 를 실었으면 쥐는 순간 그 번호
+        tr.hold_id = Some(6);
+        let h = (0..6).zip([1.0, 0.8, 0.5, 0.3, 0.3, 0.3]).filter_map(|(k, g)| tr.update(1.0 + k as f64 * 0.1, &q(g), None, &c, &tcp)).last().unwrap();
+        assert_eq!(h.grasp.id, 6);
+        tr.hold_id = None;
+        assert_eq!(tr.update(1.6, &q(0.3), None, &c, &tcp).unwrap().grasp.id, 6, "쥔 동안은 쥔 순간 번호 그대로");
+        assert!(tr.update(1.7, &q(0.6), None, &c, &tcp).is_none());
         // 머그 테(조인 틈 6 mm: 예전 0.1 rad 문턱 안쪽)도 쥠으로 잡는다
         let mut tr = RealTracker::new(pads.clone());
         let rim = -0.1745 + (0.006f64 / 0.0012).to_radians();

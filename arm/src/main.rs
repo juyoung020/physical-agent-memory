@@ -205,6 +205,10 @@ fn frame(robot: &kin::Robot, grip: Option<&grip::Grip>, hold: &mut held::RealTra
         self_mask: grip.map(|g| g.bits(robot, q, &intr)).unwrap_or_default(),
         ..Default::default()
     };
+    // 쥔 물체 번호가 기억 물체 번호(hold_id)면 받는 쪽에 알림
+    if f.grasp.is_some_and(|g| g.id != slam::stream::GRASP_ANY) {
+        f.flags |= slam::stream::GRASP_MEM_ID;
+    }
     if let Some(mm) = d {
         f.flags |= dp.stream_flag();
         f.depth_per_m = 1000.0;
@@ -658,6 +662,7 @@ fn main() {
                 continue;
             }
             dp.give(depth.as_deref().map(|d| d.as_slice()));
+            hold.hold_id = *live.hold_id.lock().unwrap();
             match frame(&robot, grip.as_ref(), &mut hold, &mut dp, seq, t, &jpg, &format!("live/{n}"), &kin::ticks_to_rad(&ticks), *live.grip_load.lock().unwrap()) {
                 Ok(f) => {
                     if !w.push(f) {

@@ -44,7 +44,7 @@ One JSON line per request line:
 Two request forms, one JSON line each. Answer line when done: `{"ok":true,"pos":[...]}`, or `{"ok":false,"why":"...","pos":[...]}`.
 
 - **Keys** `{"keys":[[t, [6 ticks]], ...], "torque_off_end": true|false}` with t in seconds from the start, increasing.
-- **Held object** (optional, both kinds): `"hold_id": <memory object id>`, the object the request grasps or carries (`pam-arm move` sends it on the grasp and carry requests). While that request runs, every answer of the state port also carries `"hold_id"`, so the live map can take that object as the one in the gripper.
+- **Held object** (optional, both kinds): `"hold_id": <memory object id>`, the object the request grasps or carries (`pam-arm move` sends it on the grasp and carry requests). While that request runs, every answer of the state port also carries `"hold_id"`, and `pam-arm live` puts it in the grasp it streams when the gripper closes on something (`Grasp.id` = that memory id, frame flag `GRASP_MEM_ID`), so the map takes that object as the one in the gripper instead of guessing the nearest.
 - **Stream** `{"stream":[[6 ticks], ...], "dt": 0.02, "torque_off_end": true|false}`: a command stream as `plan pick`'s physics ran it. The first row is where the arm stands (refused when more than 80 ticks away); command k is held from (k−1)·dt to k·dt after the start, sent as it is (no interpolation, the same zero-order hold the physics applies at 50 Hz). A stream whose last gripper command is more than 100 ticks below the gripper at the start is a closing stream for the gripper executor. `pam-arm pick-real` sends only streams.
 
 For both:
