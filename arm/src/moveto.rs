@@ -885,6 +885,24 @@ fn seen_again(mem: &Path, look: &Value) -> Option<Obj> {
     }
 }
 
+/// 여러 작업에서 번호로 준 물체들: 번호 → 마지막으로 안 (지금 번호, 이름, 자리). 지도는 한 물건을 둘로 기억하다 합치기도 하므로
+/// (실물: 작업 도중 테이프 O17 이 O9 로) 처음에 준 번호가 사라져도 그 자리의 물체로 이어 간다
+type Known = std::collections::HashMap<u64, (u64, String, [f64; 2])>;
+
+fn id_word(w: &str) -> Option<u64> {
+    w.trim_start_matches(['O', 'o', '#']).parse().ok()
+}
+
+/// 번호 `id` 로 준 물체의 지금 번호. 번호가 남아 있으면 그대로, 없으면 알던 자리에서 가장 가까운 것(같은 이름 먼저)
+fn now_id(known: &Known, objs: &[Obj], id: u64) -> u64 {
+    let Some((cur, name, at)) = known.get(&id) else { return id };
+    if objs.iter().any(|o| o.id == *cur) {
+        return *cur;
+    }
+    let d = |o: &Obj| (o.c[0] - at[0]).hypot(o.c[1] - at[1]);
+    objs.iter().filter(|o| d(o) < TWIN).min_by(|a, b| (a.name != *name).cmp(&(b.name != *name)).then(d(a).total_cmp(&d(b)))).map_or(id, |o| o.id)
+}
+
 pub fn run(v: &[String], robot_xml: PathBuf) -> i32 {
     let t0 = Instant::now();
     if v.iter().any(|a| a == "--help" || a == "-h") {
@@ -897,10 +915,16 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> i32 {
     let go = v.iter().any(|a| a == "--go");
     let list = tasks(v);
     let mut done: Vec<Value> = vec![];
+    let mut known: Known = if list.len() > 1 { live(&mem).unwrap_or_default().into_iter().map(|o| (o.id, (o.id, o.name, o.c))).collect() } else { Known::new() };
     let mut raised = false; // 팔이 토크를 켠 채 위에서 바라보고 있음
     for (n, task) in list.iter().enumerate() {
         let next = list.get(n + 1);
         let mut task = task.clone();
+        // 번호 하나로 준 물체(자리 `x y` 는 두 낱말)
+        let given = task.get(1).filter(|_| task.get(2).is_some_and(|a| a.starts_with("--"))).and_then(|w| id_word(w));
+        if let Some(id) = given.filter(|_| n > 0 && go) {
+            task[1] = format!("O{}", now_id(&known, &live(&mem).unwrap_or_default(), id));
+        }
         let mut missed = 0;
         let r = loop {
             let t1 = Instant::now();
@@ -945,6 +969,14 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> i32 {
             }
         };
         let ok = r["ok"] == true;
+        // 옮긴 물체의 새 자리와 번호
+        if let (Some(id), Some(at)) = (given, r["map"]["place_mm"].as_array()) {
+            if let (Some(x), Some(y), Some((w, name))) = (at[0].as_f64(), at[1].as_f64(), r["map"]["object"].as_str().and_then(|s| s.split_once(' '))) {
+                if let Some(now) = id_word(w) {
+                    known.insert(id, (now, name.to_string(), [x / 1e3, y / 1e3]));
+                }
+            }
+        }
         done.push(r);
         if !ok && go {
             break;
@@ -1102,6 +1134,15 @@ mod tests {
         assert_eq!(arrived(&o, 23, "tape", [0.364, 0.160]).unwrap().id, 29);
         assert!(arrived(&o, 23, "tape", [0.24, 0.063]).is_none());
         assert!(arrived(&o[1..], 23, "tape", [0.364, 0.160]).is_none());
+    }
+
+    #[test]
+    fn a_later_task_follows_an_object_whose_id_was_merged() {
+        let known: Known = [(17, (17, "tape".to_string(), [0.297, 0.228]))].into();
+        let near = [obj(9, "tape", [0.297, 0.225], 0.08, 0.08), obj(3, "paper", [0.297, 0.228], 0.08, 0.08)];
+        assert_eq!(now_id(&known, &near, 17), 9);
+        assert_eq!(now_id(&known, &[obj(17, "tape", [0.1, 0.1], 0.08, 0.08), obj(9, "tape", [0.297, 0.225], 0.08, 0.08)], 17), 17);
+        assert_eq!(now_id(&known, &[obj(9, "tape", [0.1, 0.1], 0.08, 0.08)], 17), 17, "멀면 잇지 않음");
     }
 
     #[test]

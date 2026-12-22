@@ -74,6 +74,8 @@ $ pam-arm move O6 --to 225 50 --then O17 --to 340 140 --then O17 --to 300 220 --
 {"ok":true,"of":3,"total_s":67.0,"tasks":[{"ok":true,"object":"O6 paper","tries":1,…},{…},{…}]}
 ```
 
+While `pam-arm live` runs, the map is read from its viewer (`<memory folder>.live` holds the address), so a move sees the newest map, not the last saved one. If the map merges an object into another id between two moves, the later move goes on with the object at that place.
+
 Each entry of `tasks` is the answer of one move. The first that fails ends the call: the ones after it are not done, and the arm goes to rest (`arm` says so) unless the servo server stopped it. Without `--go` every move is planned against the map as it is now, so a later move can fail only because an earlier one has not cleared its way yet; with `--go` each is planned when its turn comes.
 
 | Field | Meaning |

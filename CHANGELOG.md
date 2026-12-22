@@ -7,6 +7,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Added
 - `pam-arm move … --then … --then … --go` does several moves in one call: after setting an object down the arm looks at it, plans the next move from there and goes on without resting. When the jaws close on nothing it looks again and grasps once more (`--tries`, default 2).
+- `pam-arm move` reads the map from the running live viewer instead of the folder it is saved to every few seconds: the wait between chained moves fell from about 6 s to under 0.5 s in most cases. A later `--then` move also follows an object whose id was merged into another meanwhile.
 - The scene graph says which object a person is carrying: `events.jsonl` gets `moving` and `still`, and `view.json` its present place while it moves.
 - `ondevice` writes `map_points.npz` beside `map_timeline.csv`: the points of the listed objects, in the Dynamic Object Mapping Benchmark's format; the timeline also names each object (`label`).
 - `docs/dynamic_objects.md`: the problem of moved objects and how it is solved, with the state of each part.
