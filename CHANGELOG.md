@@ -216,6 +216,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Changed
 - Which object a detection belongs to is decided from all of its points instead of 64 picked ones: the map no longer changes with the choice of points.
+- The desk map keeps up with the camera again on large scenes: a new object looks for its points only in the parts of the map it can reach.
 - The look model behind "same object" is fitted on the benchmark's unchanged first lap only; the simulated desk scenes are no longer part of it, so their scores are an independent test ([docs/identity.md](docs/identity.md#which-record-a-detection-belongs-to)).
 - The live map decides which object a detection belongs to by one comparison of learned probabilities (surface both ways, appearance, mask overlap); a further mask of the same frame joins an object only as a part of it. This replaces the overlap, distance and track-hint limits ([docs/identity.md](docs/identity.md#which-record-a-detection-belongs-to)).
 - An object is one body with one pose from the first view on: the viewer gets its points once and then only its pose, so a carried object moves with the gripper and nothing is left at its old place.
