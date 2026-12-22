@@ -53,6 +53,9 @@ const DOWN_S: f64 = 0.8;
 const GRIP_S: f64 = 1.0;
 const HOLD_S: f64 = 0.4;
 const LOOK_S: f64 = 1.0;
+/// 처짐 바로잡기(unsag): 시간(s)과 한 관절에 더하는 틱의 한계
+const UNSAG_S: f64 = 0.3;
+const UNSAG_MAX: f64 = 40.0;
 /// 바라볼 물체 높이(m), 바라보는 자세의 집게 끝이 HOVER 보다 낮아도 되는 만큼(m), 관절이 갈 수 있는 틱
 const LOOK_H: f64 = 0.05;
 const LOOK_LOWER: f64 = 0.03;
@@ -288,6 +291,7 @@ fn timed(from: &[f64; 6], w: &[Way]) -> Vec<(f64, [f64; 6])> {
                 "close" | "open" => GRIP_S,
                 "down" | "lower" => (far).max(DOWN_S),
                 "look" => (far).max(LOOK_S),
+                "unsag" => (far).max(UNSAG_S),
                 _ => (far).max(MIN_S),
             };
             p = *q;
@@ -368,6 +372,16 @@ fn send(arm: &mut Tcp, w: &[Way], off: bool, hold: Option<u64>) -> Result<[f64; 
         return Err(format!("the pan joint load reached {top} (limit {PAN_LOAD}): the arm pushed something or the cable is taut"));
     }
     arm.state()
+}
+
+/// 처짐 바로잡기: 서보는 중력에 눌려 명령보다 몇 틱 덜 간 채 선다(실물 2026-12-22, 옮기기 30 번: 팔꿈치 10–26 · 손목 7–12 틱,
+/// 집게 끝으로 5–16 mm 낮고 가깝게). 물기 전에 모자란 만큼 더한 명령을 한 번 더 건다(12–15 → 5 mm).
+/// 답: 건 명령, 바로잡기 전 · 뒤 실제 틱
+fn unsag(arm: &mut Tcp, goal: &[f64; 6], act: &[f64; 6]) -> Result<([f64; 6], [[f64; 6]; 2]), String> {
+    let mut cmd = *goal;
+    (0..5).for_each(|k| cmd[k] += (goal[k] - act[k]).clamp(-UNSAG_MAX, UNSAG_MAX));
+    let now = send(arm, &[("unsag", cmd)], false, None)?;
+    Ok((cmd, [*act, now]))
 }
 
 /// 놓은 자리(가운데 c, 반지름 r)가 손목 화면에 다 들어오는 자세: HOVER 둘레에서 보이는 점이 가장 많고 가장 가까운 것.
@@ -753,8 +767,11 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
     let stop = |s: &str, e: String| fail(s, e, "the arm stands where it stopped with torque on; look at the photo, then pam-arm rest");
     let k = |n: &str| w.iter().position(|x| x.0 == n).unwrap();
     let f = full(w);
-    send(&mut arm, &f[..f.len() - w.len() + k("down") + 1], false, None).map_err(|e| stop("approach", e))?;
-    send(&mut arm, &w[k("close")..=k("hold")], false, Some(o.id)).map_err(|e| stop("grasp", e))?;
+    let act = send(&mut arm, &f[..f.len() - w.len() + k("down") + 1], false, None).map_err(|e| stop("approach", e))?;
+    // 처짐을 바로잡은 명령을 닫고 머무는 동안에도 그대로 건다(원래 명령으로 돌아가면 다시 처진다)
+    let (down, sag_down) = unsag(&mut arm, &w[k("down")].1, &act).map_err(|e| stop("approach", e))?;
+    let held_at = |n: &'static str, x: &[f64; 6]| -> Way { (n, [x[0], x[1], x[2], x[3], x[4], w[k(n)].1[5]]) };
+    send(&mut arm, &[held_at("close", &down), held_at("hold", &down)], false, Some(o.id)).map_err(|e| stop("grasp", e))?;
     let (ok, g0, load) = held(&mut arm).map_err(|e| stop("grasp", e))?;
     if !ok {
         // 빈손으로 닫힌 것: 그 틱이 오늘의 빈손 닫힘
@@ -770,10 +787,13 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
     if g1 < g0 - 8.0 && g1 <= crate::held::grip_empty_tick() + crate::held::DROP_OVER_EMPTY {
         return Err(stop("carry", format!("the object slipped while lifting (gripper tick {g0:.0} → {g1:.0})")));
     }
+    // 놓을 때는 처짐을 바로잡지 않는다: 물체가 책상에 닿아 있어 나아지지 않았다(실물: 6 → 6, 8 → 11 mm)
     send(&mut arm, &w[k("above")..], false, Some(o.id)).map_err(|e| stop("carry", e))?;
     // 새 자리를 바라보며 머문 뒤 쉬러 감
     send(&mut arm, &after_ways(look), true, None).map_err(|e| stop("home", e))?;
     out["held"] = json!({"tick": g0, "load": load});
+    let tip = |t: &[f64; 6]| robot.tcp(&kin::ticks_to_rad(t)).p;
+    out["tip_off_mm"] = json!(sag_down.map(|a| (kin::norm(kin::sub(tip(&a), tip(&w[k("down")].1))) * 1e4).round() / 10.0));
     out["map"] = on_map(&mem, o, to);
     out["total_s"] = json!((t0.elapsed().as_secs_f64() * 10.0).round() / 10.0);
     Ok(out)

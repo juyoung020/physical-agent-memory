@@ -197,6 +197,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - One process can serve several inputs with one set of models: `pam run <input A> --and <input B>` (e.g. live 8092 + replay demo 8093).
 
 ### Changed
+- `pam-arm move` corrects the arm's sag before it closes the jaws: the gripper tip was 12–15 mm from the planned grasp and is about 5 mm from it after one correction (0.3 s).
 - After setting an object down, `pam-arm move` looks at the place it put it (the whole object in the wrist picture, found in 1.5 ms) instead of always looking from one pose, from which a far place was half outside the picture; and it looks with the gripper wide open (2500 ticks), since a half-open jaw hides one eye of the depth camera (depth on 78 % of the picture at 2072 ticks, 95 % at 2500).
 - The README cover GIF is three real moves in one take, recorded as the viewer page shows it, wrist camera included: a white tape roll across the desk and back, then a white tube, each planned in 0.1 s or less and carried out in 24 to 28 s, every object keeping its id.
 - `pam-arm move` plans in milliseconds instead of 18 s: grasp candidates in the same process and a geometric sweep of the whole path instead of physics runs, and the real arm moves faster (pan and wrist 350 ticks/s, shoulder and elbow 200, was 170 for all) ([docs/real-arm.md](docs/real-arm.md#move-an-object)).

@@ -71,6 +71,7 @@ $ pam-arm move O13 --to 337 139 --go
 | `total_s` | with `--go`: the whole call |
 | `map.seen_at_goal`, `off_goal_mm` | the live map has the object within 45 mm of the goal, and how far off |
 | `map.left_at_old_place` | objects with the same id or name still on the map near the old place: a leftover, or a short move whose two places overlap |
+| `tip_off_mm` | with `--go`: how far the gripper tip was from the planned grasp, before and after the sag correction |
 | `clearance_mm`, `closest` | smallest distance on the path and what it is to |
 | `ignored_neighbours` | things that overlap the object on the map (paper under it) and were not checked |
 | `dir` | folder with the scene and the answer |
