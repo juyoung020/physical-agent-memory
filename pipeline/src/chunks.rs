@@ -16,11 +16,20 @@ use std::path::Path;
 pub const CHUNK_M: f64 = 0.6;
 pub const CHUNK_DEG: f64 = 25.0;
 pub const CHUNK_KF: u32 = 30;
-/// 이미 점이 있는지 보는 세계 칸 = 점 칸 × DUP_RATIO(기본 3 cm). 그 칸에 앞 청크 표면 점이 DUP_MIN 개 이상이면 겹침:
+/// 이미 점이 있는지 보는 세계 칸(m) = 점 칸 × DUP_RATIO, 적어도 DUP_M. 그 칸에 앞 청크 표면 점이 [`dup_min`] 개 이상이면 겹침:
 /// 표면 점은 청크마다 칸에 2 개쯤이라 같은 곳을 세 겹쯤 본 뒤에야 막힌다. 더 세게 막으면(둘레 칸까지 · 한 겹) 루프 보정 전후로
-/// 조금 어긋난 뒤 청크의 면이 앞 청크 자리에 막혀, 뷰어에서 그 자리(뒤에 다시 본 벽 · 책상)가 비어 보였다
+/// 조금 어긋난 뒤 청크의 면이 앞 청크 자리에 막혀, 뷰어에서 그 자리(뒤에 다시 본 벽 · 책상)가 비어 보였다.
+/// DUP_M: 겹침은 자세 · 깊이가 몇 mm 어긋난 같은 면이라, 점 칸이 1 mm 로 고와져도 보는 거리는 그대로여야 두 겹이 남지 않는다
 pub const DUP_RATIO: f64 = 1.5;
-pub const DUP_MIN: u16 = 6;
+pub const DUP_M: f64 = 0.003;
+pub const DUP_MIN: f64 = 6.0;
+fn dup_cell(vox: f64) -> f64 {
+    (DUP_RATIO * vox).max(DUP_M)
+}
+/// 겹침으로 보는 점 수: DUP_RATIO 칸에 DUP_MIN 개인 면의 빽빽함을 [`dup_cell`] 칸 넓이로
+fn dup_min(vox: f64) -> u16 {
+    (DUP_MIN * (dup_cell(vox) / (DUP_RATIO * vox)).powi(2)).round() as u16
+}
 /// 조각 칸(mm): 청크 점을 이 크기 칸으로 나눠 조각마다 파일 하나(id = 청크 id × 256 + 조각 번호). 쌓는 청크는 장면마다
 /// 표면을 다시 뽑지만 바뀌는 곳은 카메라가 본 칸뿐이라, 바뀐 조각만 뷰어로 간다(통째로 보내면 지도 크기의 13 배를 보냈다)
 const PIECE_MM: i16 = 200;
@@ -370,7 +379,7 @@ impl ChunkMap {
     /// 지난 실행 기억의 청크 하나(기준 자세 r · p, 그 좌표의 점 mm · 색)를 닫은 청크로 들인다(재시작 뒤 지도 이어받기)
     pub fn restore(&mut self, id: u32, r: M3, p: V3, pts: Vec<[i16; 3]>, col: Vec<[u8; 3]>) {
         let c = Chunk { id, seq: None, own: false, rel: (I3, [0.0; 3]), r, p, nkf: 0, tsdf: None, miss: vec![0; pts.len()], ball: ball(&pts), all: pts.clone(), all_col: col.clone(), pts, col, ver: 1, written: 0, pose_ver: 0, pieces: vec![], piece_of: HashMap::new() };
-        occ_add(&mut self.occ, &c, DUP_RATIO * self.vox);
+        occ_add(&mut self.occ, &c, dup_cell(self.vox));
         self.chunks.push(c);
         self.next_id = self.next_id.max(id + 1);
     }
@@ -494,7 +503,7 @@ impl ChunkMap {
                 let del: HashSet<[i16; 3]> = c.all.iter().zip(&c.miss).filter(|(_, k)| **k >= CARVE_N).map(|(q, _)| *q).collect();
                 // 세계 칸 점 수에서 지운 점을 뺀다(지도 전체를 다시 세지 않음)
                 for q in c.pts.iter().filter(|q| del.contains(*q)) {
-                    if let Some(e) = self.occ.get_mut(&bkey(world_cell(c, q, DUP_RATIO * self.vox))) {
+                    if let Some(e) = self.occ.get_mut(&bkey(world_cell(c, q, dup_cell(self.vox)))) {
                         *e = e.saturating_sub(1);
                     }
                 }
@@ -537,7 +546,7 @@ impl ChunkMap {
         let (mut pts, mut col) = (Vec::new(), Vec::new());
         for (q, cc) in c.all.iter().zip(&c.all_col) {
             let wz = (0..3).map(|k| c.r[2][k] * q[k] as f64 * 1e-3).sum::<f64>() + c.p[2];
-            if wz >= below && occ.get(&bkey(world_cell(c, q, DUP_RATIO * vox))).is_none_or(|&n| n < DUP_MIN) {
+            if wz >= below && occ.get(&bkey(world_cell(c, q, dup_cell(vox)))).is_none_or(|&n| n < dup_min(vox)) {
                 pts.push(*q);
                 col.push(*cc);
             }
@@ -573,7 +582,7 @@ impl ChunkMap {
             let c = &mut self.chunks[n - 1];
             c.all.shrink_to_fit();
             c.all_col.shrink_to_fit();
-            occ_add(&mut self.occ, c, DUP_RATIO * vox);
+            occ_add(&mut self.occ, c, dup_cell(vox));
             return;
         };
         let c = self.chunks.pop().unwrap();
@@ -598,7 +607,7 @@ impl ChunkMap {
             t.ball = ball(&t.all);
             t.ver += 1;
             for q in &added {
-                let e = self.occ.entry(bkey(world_cell(t, q, DUP_RATIO * vox))).or_insert(0);
+                let e = self.occ.entry(bkey(world_cell(t, q, dup_cell(vox)))).or_insert(0);
                 *e = e.saturating_add(1);
             }
         }
@@ -644,7 +653,7 @@ impl ChunkMap {
                 continue;
             }
             Self::filter(c, &occ, vox, below);
-            occ_add(&mut occ, c, DUP_RATIO * vox);
+            occ_add(&mut occ, c, dup_cell(vox));
         }
         self.occ = occ;
     }
@@ -956,6 +965,24 @@ mod tests {
         let after = world(&m, 0);
         assert_eq!(after.iter().filter(|p| inn(p)).count(), 0);
         assert_eq!(after.len(), before.len() - n_in);
+    }
+
+    #[test]
+    fn finer_cells_drop_the_same_misplaced_layer() {
+        // 같은 면을 1.2 mm 씩 어긋난 청크 여럿으로 봄: 점 칸 2 mm 든 1 mm 든 겹쳐 남는 면의 몫이 비슷함
+        let layers = |vox: f64| {
+            let mut m = ChunkMap::new(vox, 1);
+            let n = (0.06 / vox) as i32;
+            for k in 0..8u32 {
+                let pts: Vec<[i16; 3]> = (0..n * n).map(|i| [((i % n) as f64 * vox * 1e3) as i16, ((i / n) as f64 * vox * 1e3) as i16, 0]).collect();
+                m.restore(k, I, [0.0, 0.0, 0.0012 * (k % 3) as f64], pts.clone(), vec![[9; 3]; pts.len()]);
+            }
+            m.dedupe();
+            m.n_points() as f64 / (n * n) as f64
+        };
+        let (a, b) = (layers(0.002), layers(0.001));
+        assert_eq!((dup_min(0.01), dup_min(0.002), dup_min(0.001)), (6, 6, 24));
+        assert!(b < 8.0 && b <= 1.25 * a, "겹: 2 mm 칸 {a:.1}, 1 mm 칸 {b:.1}");
     }
 
     #[test]

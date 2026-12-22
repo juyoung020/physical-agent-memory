@@ -390,6 +390,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- The point map drops a second, slightly misplaced layer of the same surface at 1 mm cells as it does at 2 mm: the distance it compares over stays 3 mm.
 - The viewer hides the Level button for an arm run: pressing it rebuilt the map from frames an arm run does not keep and so emptied it, and a fixed base is level anyway.
 - The viewer moves a gripped object with the gripper from the moment the jaws close: it waited for the map to process a frame (about 2 s), and a quick carry was over by then, so the object jumped after it had been set down. The object the arm names (`GRASP_MEM_ID`) is now drawn in the jaws at once, its points at the old place are hidden, and after the release it stays where it was let go until the map has it there.
 - A set-down object is still fitted to what the camera sees when a small leftover piece of it merges into it first.
