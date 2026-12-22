@@ -26,6 +26,17 @@ sequence: 7 moved, 7 removed, 6 added, 1 swapped. In `dynamic2` the moves happen
 
 ### Release v2
 
+The tables of this section were scored with the scorer before Meridian `53d31d6e`. That version dropped objects paired with an
+ignored one in each lap separately and so counted some objects that stayed as added or removed. Static F1 and the identity
+measures are the same in both. Change F1 of the builds below with the published scorer, same maps:
+
+| build | before | published |
+|---|---|---|
+| F (06964b8) | 0.418 | 0.434 |
+| tracker's answer also for large objects | 0.377 | 0.388 |
+| records with separate masks stay apart | 0.426 | 0.472 |
+| the same, furniture joined, known after 3 frames | 0.358 | 0.353 |
+
 | metric | static | dynamic1 | dynamic2 |
 |---|---|---|---|
 | static objects P / R / F1 | 0.862 / 0.823 / 0.842 (TP 116, FP 18, FN 25) | 0.833 / 0.816 / 0.825 (102, 20, 23) | 0.833 / 0.816 / 0.825 (102, 20, 23) |
@@ -79,10 +90,9 @@ official scorer judges the resulting map, all three sequences together. So this 
 - Masks within 4 m allow 40 of the 42 changes. The other two are one removed box, in both sequences.
 - Waiting for three frames before an object counts as known costs 0.11 of change F1 with the used masks. Counting it from the first
   frame is free here only because background masks were dropped with the ground truth.
-- With all masks within 4 m, known from the first frame, the map carries the true id of every object, and 12 false "added" and 5 false
-  "removed" are still counted: the scorer drops objects paired with an ignored one in each lap separately, so an object that kept its id
-  and place can be left in one lap only. Change F1 is 0.808 as published and 0.952 when an object counts as ignored only if it is in every
-  lap it appears in, as the benchmark's text says. The numbers in the table are those of the published scorer.
+- The table was scored with the scorer before `53d31d6e`, which counted false changes even on this map with its true ids. The published
+  scorer gives 0.952 for all masks within 4 m known from the first frame (2 false changes), and 0.769 when known after three frames
+  (22 false changes).
 
 ### One change at a time
 
