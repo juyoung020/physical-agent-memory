@@ -1405,13 +1405,13 @@ impl Driver {
             let img = image::open(seq.dir.join(rel)).expect("rgb").into_rgb8();
             let (w, h) = (img.width() as usize, img.height() as usize);
             let rgb = img.into_raw();
-            let Some((dw, dh, kin)) = seq.kinect_depth(t) else { continue };
+            let Some((dw, dh, depth)) = seq.sensor_depth(t) else { continue };
             assert_eq!((dw as usize, dh as usize), (w, h));
             let c1 = Instant::now();
             let (dets, look) = seg_frame(self.seg.as_mut(), &rgb, w, h, a.conf);
             let dets = Some(dets);
             let c2 = Instant::now();
-            body(Some(Frame { t, p, r, rgb, w, h, depth: Depth::M(kin), dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, grasp: None, own: vec![], look }));
+            body(Some(Frame { t, p, r, rgb, w, h, depth, dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, grasp: None, own: vec![], look }));
         }
     }
 }
