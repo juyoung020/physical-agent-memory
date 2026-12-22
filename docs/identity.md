@@ -129,6 +129,9 @@ shows that object than if it shows another one (`same::attach`). Touching means 
 | appearance: DINOv3 and SigLIP2, best stored view | two-covariance model per sensor (`same::log_odds`, `vocab/identity/same.bin`); no vector, no evidence |
 | the record already took another detection of this frame, and the share of the smaller mask inside the other | log ratio, beta-binomial |
 
+Both shares are counted over all points and all surface cells, so the result does not depend on a choice of points. Neighbouring points lie on or
+off a surface together, so a share weighs like 64 independent looks, not like thousands.
+
 Candidates are exactly the records with a surface cell within that distance of one of the detection's points, found through the cell index.
 
 **Each detection takes its own best record.** Every detection of a frame first picks the record that fits it best (`Memory::assign`). Where

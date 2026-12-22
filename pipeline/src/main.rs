@@ -4037,10 +4037,7 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
         // 이미 받은 기록이면 그 검출(가장 많이 겹친 것)과 마스크가 겹친 몫을 함께 봄
         let to = kept[di].or_else(|| {
             mem.record_of(&item(di)?, &|id| {
-                (0..ds.len()).filter(|&e| e != di && (ids[e] == Some(id) || (e > di && kept[e] == Some(id)))).map(|e| mask_share(d, &ds[e])).max_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1))).map(|(h, n)| {
-                    let k = n.min(maps::ATTACH_PTS);
-                    ((h * k / n.max(1)) as u32, k as u32)
-                })
+                (0..ds.len()).filter(|&e| e != di && (ids[e] == Some(id) || (e > di && kept[e] == Some(id)))).map(|e| mask_share(d, &ds[e])).max_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1))).map(|(h, n)| (h as u32, n as u32))
             })
         });
         let id = mem.update_obs(to, name, d.score, pts, obs, *med as f32, t, crop_score(rgb, w, h, x1, y1, bw, bh, m), crop, Some(pwc), looks.get(di));
