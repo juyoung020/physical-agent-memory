@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- Viewer: objects can be drawn as one rigid lump each (`/bstream` sections 10 BODY and 11 OPOSE): moving an object changes one matrix, a held one rides on the drawn gripper, and a new pose is faded in instead of jumping. The map does not send these sections yet, so nothing changes on screen for now.
 - `pam-arm move … --then … --then … --go` does several moves in one call: after setting an object down the arm looks at it, plans the next move from there and goes on without resting. When the jaws close on nothing it looks again and grasps once more (`--tries`, default 2).
 - `pam-arm move` reads the map from the running live viewer instead of the folder it is saved to every few seconds: the wait between chained moves fell from about 6 s to under 0.5 s in most cases. A later `--then` move also follows an object whose id was merged into another meanwhile.
 - The scene graph says which object a person is carrying: `events.jsonl` gets `moving` and `still`, and `view.json` its present place while it moves.
