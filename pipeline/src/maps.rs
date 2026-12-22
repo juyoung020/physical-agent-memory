@@ -237,6 +237,8 @@ pub struct Settle {
 }
 /// 놓은 물체를 본 장면에 맞추는 기간(초)
 const SETTLE_S: f64 = 60.0;
+/// 맞추기를 기다리는 물체에 합쳐져도 되는 조각의 점 수(쥔 순간 모습의 점 수에 대한 몫)
+const SETTLE_JOIN: f64 = 0.25;
 
 /// 화소를 가린 것(빈 자리 판정): 없음 · 침입체(손 · 손에 든 것) · 로봇 자기 몸(집게 · 팔)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1846,8 +1848,15 @@ impl Memory {
             let (l, r) = objs.split_at_mut(keep);
             (&mut r[0], &mut l[drop])
         };
-        // 다른 조각이 섞이면 쥔 순간 모습만으로 다시 옮길 수 없음
-        a.settle = None;
+        // 맞추기는 쥔 순간 모습에서 다시 옮기므로 그 뒤 합친 칸은 새로 보아야 한다: 작은 조각(놓은 물체 자신의 옛 조각 · 새 조각)이면 이어 가고,
+        // 큰 물체가 합쳐지면 그만둔다
+        if let Some(s) = &a.settle {
+            let pts = |c: &FastMap<u64, OV>| c.values().map(|v| v.n as f64).sum::<f64>();
+            if pts(&b.cells) > SETTLE_JOIN * pts(&s.g0.cells) {
+                common::info!("놓은 물체 O{} 맞춤 그만: 큰 물체 O{} 와 합침", a.id, b.id);
+                a.settle = None;
+            }
+        }
         centers.remove(b.gcell, b.id);
         // 사라진 물체에 작은 조각(칸 GONE_REVIVE 몫 아래)이 붙으면 되살리지 않는다: 옛 자리에 다시 잡힌 번짐 조각
         let revive = !a.off_desk() || b.support.len() as f32 >= GONE_REVIVE * a.support.len() as f32;
@@ -3576,6 +3585,21 @@ mod tests {
             assert_eq!(m.update("tube", 0.9, &obs, 0.3, 10.0 + i as f64, 1, crop, None, None), id);
         }
         assert_eq!((off(&m), m.settling(), m.objs[0].state), (0, false, "seen"));
+        // 놓은 뒤 작은 조각이 합쳐져도 맞춤은 이어지고, 큰 물체가 합쳐지면 그만둠
+        for (n, goes_on) in [(1, true), (6, false)] {
+            let mut m = m.clone();
+            carried(&mut m);
+            let c = m.objs[0].pos;
+            for i in 0..n {
+                m.n_seg += 1;
+                let part: Vec<_> = at(29.5, [c[0], c[1] + 0.2, c[2]], 0.003).into_iter().filter(|p| !goes_on || p.0[0] < c[0] - 0.05).collect();
+                m.update("tube", 0.9, &part, 0.3, 20.0 + i as f64, 1, crop, None, None);
+            }
+            assert_eq!(m.objs.len(), 2);
+            let other = m.objs.iter().find(|o| o.id != id).unwrap().id;
+            assert!(m.join(id, other));
+            assert_eq!(m.settling(), goes_on, "조각 {n} 회");
+        }
         // 다시 쥐면 새로 시작
         m.hold(id, (turn(0.0), truth));
         assert!(!m.settling());

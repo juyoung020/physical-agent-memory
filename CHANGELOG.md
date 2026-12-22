@@ -376,6 +376,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- A set-down object is still fitted to what the camera sees when a small leftover piece of it merges into it first.
 - The listed place of an object the arm moved stays with its mesh: pieces that had joined the object in a few views no longer pull it aside after the move.
 - Frames taken while the arm moves are placed where they were taken: the camera server uses the driver's capture time instead of a constant delay measured on another PC, which was 50 ms off on Linux (a still object seen from the moving arm spread 5.8 mm, now 1.3 mm).
 - Two equally large parts of one mask are told apart the same way in every run (the pick followed a random table order).
