@@ -6,7 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
-- `pam-arm move` checks every neighbour that does not overlap the object. A long object was taken as a circle of its length, so things beside it were left out of the collision check: carrying a 200 mm tube pushed a razor and a tape roll about 70 mm aside.
+- `pam-arm move` prefers grasps square across a long object's narrow side and near its middle (`askew_deg`, `off_center_mm` in the answer). It took the quickest path before, and a sachet pinched 40 to 58° askew and 30 mm off its middle turned in the jaws and landed 16 to 36 mm off.
+- `pam-arm move` no longer leaves out the things beside the object. A neighbour whose box overlapped the object's (for a long object: anything within its length) was dropped from the collision check, and a 200 mm tube pushed a razor and a tape roll aside twice. Now only the overlapping end of the neighbour's box is cut off; it is left out when more than half would go (paper under the object).
 - New arm calibration (joint zeros, and the height of the base over the desk as `base_z_m`): the same point seen from different poses lands 2.8 to 3.0 mm apart instead of 4.8 to 5.9 mm. The arm model of the collision checks and the viewer's arm stand at the calibrated height too.
 - `pam-arm move` sets objects down where asked: the closing jaw pushes the object against the fixed one by the 15 mm clearance, and that slide is now added to the goal. A toothpaste sachet moved to the same five places landed 1 to 8 mm off by the map, before 12 to 19 mm.
 - `pam-arm move` tries five approach tilts from 35° to straight down instead of two, so a flat object lying askew (a toothpaste sachet) can be grasped across its narrow side; an object that slips while being lifted is grasped once more like a missed one, and the arm no longer stays standing with torque on. A grasp that presses the arm a little is now reported as held, so the map moves the object with it.
@@ -403,9 +404,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- Objects that are still there are no longer taken as removed after a view was moved against the others: views go in at the arm's own poses.
 - A carried object no longer gets a second wall after it is set down: new views first correct where the object lies, then add only surface it did not have.
 - A quick grasp is followed also when no viewer is attached.
-- Objects keep their size over a scan and over arm moves: views from different arm postures are brought together before they are added.
 - The point map drops a second, slightly misplaced layer of the same surface at 1 mm cells as it does at 2 mm: the distance it compares over stays 3 mm.
 - An object is no longer taken as removed, or thinned out, when the wrist camera comes closer to it than the depth sensor can measure (0.18 m) on the way down to grasp it.
 - `--tum` runs keep the objects of the first seconds: about 10 s after the start the whole map was replaced by an empty one.

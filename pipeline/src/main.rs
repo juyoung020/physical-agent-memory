@@ -1479,7 +1479,6 @@ impl Driver {
     /// 장면 하나를 받아 분할 길 일감으로(실시간이면 위치를 바로 뷰어로). --every 차례가 아니거나 늦어 버리면 None
     fn take(&mut self, a: &Args, mut sf: stream::StreamFrame) -> Option<SegJob> {
         let every = a.every;
-        track_speed(&sf);
         track_hold(&sf);
         // 실시간: 받은 장면의 카메라 위치를 분할 · 지도 일을 기다리지 않고 바로 뷰어로(건너뛰는 장면도)
         if let Some(pp) = &self.pose_out {
@@ -1810,7 +1809,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut lat: Vec<[f32; 4]> = vec![]; // 장면 지연(ms): 받음→분할 끝, 분할 끝→본 스레드가 받음, 본 스레드 처리, 받음→본 스레드 끝
     let mut motion = motion::Motion::default(); // 움직이는 것(사람이 옮기는 물체)
     let mut carry: Option<Carry> = None; // 집게가 쥔 물체(팔 입력)
-    let mut seen_faces = align::View::default(); // 고정 팔: 앞 장면들이 쌓은 면
     let mut owners: Option<std::sync::Arc<owned::Owners>> = None; // 점의 임자(고운 지도)
     let mut grip: Option<Unmatched> = None; // 쥐었는데 아직 기억에 없는 물체
     // 물체 정체(등뼈 특징 · 트랙): 스트림은 첫 장면 크기로 바로(정체 스레드가 첫 장면부터 특징을 냄), TUM 은 첫 장면에서
@@ -2148,22 +2146,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             mem.clock = t;
             let put = hold_frame(&mut carry, &mut grip, grasp.as_ref(), seen, &r, &pwc, &mut mem, &mut *depth, seq.k, w);
             (write_late, scene_late) = (write_late || put, scene_late || put);
-            // 고정 팔의 카메라 자세(관절값)는 팔 모양에 따라 몇 mm 어긋난다: 물체 · 지도에 넣기 전에 앞서 본 면에 맞춤
-            let (r, pwc) = if map_ok && a.floor_z.is_some() && a.scene_vox <= FINE_VOX && depth.sensor() {
-                let f = seen_faces.fit(&depth, seq.k, w, h, a.max_depth, &|i| !own.is_empty() && slam::stream::self_px(&own, i), &r, &pwc, cam_speed(t));
-                common::info!("장면 맞춤 t {t:.1}: {} {:.1} mm {:.2}° · 짝 {} · 잡음 {:.2} mm · χ² {:.1}{}", if f.ok { "고침" } else { "그대로" }, norm(&f.shift) * 1e3, norm(&f.turn).to_degrees(), f.n, f.noise * 1e3, f.chi, if f.kept { " · 기준" } else { "" });
-                if let Some((gr, gt)) = f.shift_all {
-                    common::info!("지도를 팔 자세들의 평균 자리로 {:.1} mm 옮김", norm(&sub(&add(&mv(&gr, &pwc), &gt), &pwc)) * 1e3);
-                    mem.shift_all(&gr, &gt);
-                    if let Some(p) = pw.as_mut() {
-                        p.lane.push(move |s: &mut PtsSt| s.chunks.shift_all(&gr, &gt));
-                    }
-                }
-                mem.depth_noise = f.noise * f.noise;
-                (f.r, f.p)
-            } else {
-                (r, pwc)
-            };
             let had_dets = dets.is_some();
             // 물체 정체: 장면마다 등뼈 특징(분할 없는 장면은 트랙 번호만 옮김), 분할 장면은 마스크마다 트랙 · 생김새
             let idn = ident.get_or_insert_with(|| ident::Ident::new(a.vit.as_deref(), w, h));
@@ -2912,28 +2894,6 @@ fn quick_pose(h: &HoldSeen, shown: &Shown, id: Option<u32>, t: f64, last: Option
         return Some(q);
     }
     Some(Quick { flags: 0, t, pose: (mm(&now.0, &q.pose.0), add(&mv(&now.0, &q.pose.1), &now.1)), ..q })
-}
-
-/// 받은 장면마다의 카메라 자리(시각, 자리): 장면을 찍을 때의 빠르기를 봄
-static CAM_AT: std::sync::Mutex<std::collections::VecDeque<(f64, V3)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
-/// 빠르기를 보는 앞 시간(초)
-const SPEED_S: f64 = 0.3;
-
-fn track_speed(sf: &stream::StreamFrame) {
-    let mut q = CAM_AT.lock().unwrap();
-    if q.back().is_some_and(|b| b.0 >= sf.t) {
-        q.clear();
-    }
-    q.push_back((sf.t, sf.p));
-}
-/// 시각 t 의 장면까지 SPEED_S 동안 카메라의 가장 빠른 움직임(m/s). 그보다 앞선 장면은 버린다
-fn cam_speed(t: f64) -> f64 {
-    let mut q = CAM_AT.lock().unwrap();
-    while q.front().is_some_and(|f| f.0 < t - SPEED_S) {
-        q.pop_front();
-    }
-    let Some(now) = q.iter().rev().find(|x| x.0 <= t).copied() else { return f64::INFINITY };
-    q.iter().filter(|x| x.0 < now.0).fold(0.0, |m, x| f64::max(m, norm(&sub(&x.1, &now.1)) / (now.0 - x.0)))
 }
 
 /// 받은 장면 하나의 쥔 물체(없으면 그 쥠을 닫음)를 [`HOLD_SEEN`] 에, 받은 좌표 그대로
