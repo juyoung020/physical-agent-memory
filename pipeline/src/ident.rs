@@ -520,9 +520,8 @@ impl Ident {
         };
         self.stat.keyframes += 1;
         // 마스크마다 패치 덮인 몫 · 집게 몫 · 프로토타입(마스크끼리 나란히)
-        let (mut looks, cover): (Vec<Look>, Vec<Vec<(usize, f32)>>) = dets
-            .par_iter()
-            .map(|det| {
+        let (mut looks, cover): (Vec<Look>, Vec<Vec<(usize, f32)>>) = common::rt::each(dets.len(), 1, |i| {
+                let det = &dets[i];
                 let (cv, n, jaw) = mask_cover(det, w, h, pw, ph, |o| !own.is_empty() && slam::stream::self_px(own, o));
                 let proto = match &f.protos {
                     Some(p) => p.get(det.id as usize).cloned().flatten(),
@@ -530,6 +529,7 @@ impl Ident {
                 };
                 (Look { track: 0, hint: None, proto: proto.map(Into::into), jaw: if n > 0 { jaw as f32 / n as f32 } else { 0.0 }, px: n, sig: None }, cv)
             })
+            .into_iter()
             .unzip();
         // 이름 · 검색 벡터: 분할 단계가 마스크마다 낸 것(Det::id 로)
         for (l, det) in looks.iter_mut().zip(dets) {
@@ -543,10 +543,8 @@ impl Ident {
         for i in self.cur.iter().filter_map(|x| at.get(&x.0)) {
             n_cur[*i] += 1;
         }
-        let mut pairs: Vec<(f32, usize, usize)> = cover
-            .par_iter()
-            .enumerate()
-            .flat_map_iter(|(i, cv)| {
+        let mut pairs: Vec<(f32, usize, usize)> = common::rt::each(cover.len(), 1, |i| {
+                let cv = &cover[i];
                 let mut hit: Vec<(usize, usize)> = vec![]; // (트랙 자리, 겹친 패치 수)
                 let mut n = 0;
                 for &(p, _) in cv.iter().filter(|x| x.1 >= COVER) {
@@ -574,6 +572,8 @@ impl Ident {
                     })
                     .collect::<Vec<_>>()
             })
+            .into_iter()
+            .flatten()
             .collect();
         pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
         let (mut used_d, mut used_t) = (vec![false; dets.len()], vec![false; self.tracks.len()]);

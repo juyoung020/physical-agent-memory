@@ -305,6 +305,99 @@ pub fn pool_size() -> usize {
     }
 }
 
+/// 서로 상관없는 일 n 개를 차례대로 모음(min 개씩 묶어 나눔). 부른 스레드가 늘 직접 하고, 그때 노는 풀 일꾼만 거든다: 줄에 선 일을
+/// 기다리지 않아, 일꾼이 점 · 뷰 줄로 바쁜 실시간에서도 혼자 하는 것보다 느려지지 않는다. 결과는 나눔과 무관
+pub fn each<R: Send>(n: usize, min: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
+    use std::mem::MaybeUninit;
+    use std::sync::atomic::AtomicUsize;
+    /// 거드는 일꾼 수 칸의 맨 위 비트: 더 안 받음
+    const CLOSED: usize = 1 << (usize::BITS - 1);
+    struct Shared {
+        /// 다음에 할 묶음
+        next: AtomicUsize,
+        /// 지금 거들고 있는 일꾼 수(+ CLOSED)
+        busy: AtomicUsize,
+        broke: AtomicBool,
+        work: *const (dyn Fn(usize) + Sync),
+        chunks: usize,
+    }
+    unsafe impl Send for Shared {}
+    unsafe impl Sync for Shared {}
+    impl Shared {
+        fn run(&self) {
+            loop {
+                let c = self.next.fetch_add(1, Ordering::Relaxed);
+                if c >= self.chunks {
+                    return;
+                }
+                // work 가 살아 있음: 부른 쪽은 닫은 뒤 busy 가 0 이 될 때까지 나가지 않음
+                unsafe { (*self.work)(c) };
+            }
+        }
+        fn help(&self) {
+            // 닫힌 뒤에 온 일꾼은 빌린 것을 건드리지 않고 돌아감
+            if self.busy.fetch_update(Ordering::Acquire, Ordering::Relaxed, |b| (b & CLOSED == 0).then_some(b + 1)).is_err() {
+                return;
+            }
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run())).is_err() {
+                self.broke.store(true, Ordering::Relaxed);
+            }
+            self.busy.fetch_sub(1, Ordering::Release);
+        }
+        fn close(&self) {
+            self.next.store(self.chunks, Ordering::Relaxed);
+            self.busy.fetch_or(CLOSED, Ordering::AcqRel);
+            let mut spins = 0;
+            while self.busy.load(Ordering::Acquire) != CLOSED {
+                // 이미 시작한 묶음 하나씩만 남음
+                spins += 1;
+                if spins < 200 { std::hint::spin_loop() } else { std::thread::yield_now() }
+            }
+        }
+    }
+    let min = min.max(1);
+    let chunks = n.div_ceil(min);
+    if chunks < 2 {
+        return (0..n).map(f).collect();
+    }
+    let mut out: Vec<MaybeUninit<R>> = Vec::with_capacity(n);
+    unsafe { out.set_len(n) };
+    let to = out.as_mut_ptr() as usize;
+    let work = move |c: usize| {
+        for i in c * min..((c + 1) * min).min(n) {
+            // 칸마다 한 번, 한 스레드만 씀
+            unsafe { (to as *mut MaybeUninit<R>).add(i).write(MaybeUninit::new(f(i))) };
+        }
+    };
+    let work: &(dyn Fn(usize) + Sync) = &work;
+    let sh = Arc::new(Shared {
+        next: AtomicUsize::new(0),
+        busy: AtomicUsize::new(0),
+        broke: AtomicBool::new(false),
+        // 수명은 close 가 지킴
+        work: unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync), *const (dyn Fn(usize) + Sync + 'static)>(work) },
+        chunks,
+    });
+    /// 부른 쪽이 어떻게 나가든(패닉 포함) 거드는 일꾼이 다 나간 뒤에
+    struct Close(Arc<Shared>);
+    impl Drop for Close {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    for _ in 1..chunks.min(rayon::current_num_threads() + 1) {
+        let sh = sh.clone();
+        rayon::spawn(move || sh.help());
+    }
+    let guard = Close(sh.clone());
+    sh.run();
+    // run 이 끝나면 남은 묶음은 없고 거드는 쪽이 하던 것만 있음
+    drop(guard);
+    assert!(!sh.broke.load(Ordering::Relaxed), "나눠 하던 일이 패닉");
+    let mut out = std::mem::ManuallyDrop::new(out);
+    unsafe { Vec::from_raw_parts(out.as_mut_ptr() as *mut R, n, out.capacity()) }
+}
+
 /// 풀 일꾼 안에서 다른 줄 일이 채울 것을 기다릴 때: 기다리는 동안 풀의 다른 일을 대신 돌려(일꾼을 붙잡아 생기는 교착을 막음),
 /// 할 일이 없으면 잠깐 잔다. 풀 밖(루프)에서 부르면 잠깐 자며 기다린다
 pub fn wait_until(mut ready: impl FnMut() -> bool) {
@@ -591,6 +684,32 @@ impl Deadlines {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_keeps_the_order_and_never_waits_for_queued_helpers() {
+        for n in [0, 1, 7, 1000] {
+            for min in [1, 3, 64] {
+                assert_eq!(each(n, min, |i| vec![i; i % 3]), (0..n).map(|i| vec![i; i % 3]).collect::<Vec<_>>());
+            }
+        }
+        // 일꾼 둘 가운데 하나는 다른 일로 잡혀 있고 하나가 부른 쪽: 거들 일은 줄에 서 있기만 하고, 부른 스레드가 혼자 끝냄
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let hold = Arc::new(AtomicBool::new(true));
+        let h = hold.clone();
+        pool.spawn(move || while h.load(Ordering::Relaxed) { std::thread::yield_now() });
+        let (me, who) = pool.install(|| (std::thread::current().id(), each(200, 1, |_| std::thread::current().id())));
+        assert!(who.iter().all(|w| *w == me));
+        hold.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn each_passes_on_a_panic_after_the_helpers_left() {
+        for _ in 0..50 {
+            let v = vec![1u8; 4096];
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| each(400, 1, |i| if i == 200 { panic!("시험") } else { v[i % v.len()] })));
+            assert!(r.is_err());
+        }
+    }
 
     #[test]
     fn lane_runs_in_order_and_returns_state() {
