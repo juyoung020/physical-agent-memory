@@ -406,6 +406,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- The map knows a carried object's place right after its release: it goes along with the jaw that pushes it to the fixed pad while closing, and stands upright on the desk again when let go.
 - Objects that are still there are no longer taken as removed after a view was moved against the others: views go in at the arm's own poses.
 - A carried object no longer gets a second wall after it is set down: new views first correct where the object lies, then add only surface it did not have.
 - A quick grasp is followed also when no viewer is attached.

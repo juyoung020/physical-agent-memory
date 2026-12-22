@@ -216,6 +216,49 @@ from 8 simulated desk scenes, 373 same and 5284 different pairs; fits tested onl
 - Hardest pair: a white and a blue mug (mean best similarity 0.90 DINOv3, 0.93 SigLIP2).
 - Few identities; differences of one or two points mean little. Vectors stored and compared by viewing direction: open.
 
+### Surface overlap: all points or only what the other piece could see
+
+An offline study of grouping mask tracks into objects (not the live map). A piece is one mask track. The overlap of two pieces is the
+share of one's points on the other's surface, both ways, and the smaller share is used. "Visible part" leaves out points that the
+other piece's frames could not see, outside the picture or hidden. 3000 same-object and 3000 different-object pairs per recording,
+exact depth; `static` is the first lap of the Meridian office, `mix1` and `clutter` are simulated desk scans. Pairs with nothing
+visible in either direction are left out (44, 669 and 682).
+
+| recording | AUC, all points | AUC, visible part | same-object pairs with overlap below 0.5: share that reaches 0.8 on the visible part |
+|---|---|---|---|
+| `static` | 0.904 | 0.903 | 7 % |
+| `mix1` | 0.818 | 0.807 | 9 % |
+| `clutter` | 0.816 | 0.804 | 11 % |
+
+- Between two pieces the visible part separates objects no better: they mostly show different sides of the object.
+- A piece against a whole object record is a different case and is not measured here.
+
+### Why the look alone is weak after a move
+
+Log ratio (natural log) that a cluster that left and a cluster that arrived are the same object, main cluster of every moved or swapped object, `dynamic1` / `dynamic2`. "Now" takes for each view the best-matching view of the other cluster and averages both ways. "Alike poses" compares only views within 12° relative to the object, using the true turn from the ground truth, so it is an upper bound. A link needs ln N = 2.83 / 3.40, N = clusters that arrived.
+
+| object | turned by | now | alike poses only | independent alike views |
+|---|---|---|---|---|
+| monitor 1145 | 15° | 4.7 / 4.7 | 4.2 / 4.2 | 5.1 / 5.1 |
+| monitor 1144, piece 1 | 0° | 3.2 / 3.2 | 0.3 / 0.6 | 0.4 / 0.4 |
+| monitor 1144, piece 2 | 0° | 4.0 / 4.0 | 5.1 / none | 0.4 / 0 |
+| lamp 1064 | 0° | 4.3 / 4.2 | none | 0 |
+| sofa 1602 | 9° | 3.4 / 3.5 | -1.1 / -1.1 | 0.6 / 0.6 |
+| trash can 1767 | 85° | 4.2 / 4.6 | none | 0 |
+| trash can 1757 | 74° | 3.7 / 2.5 | 0.1 / 0.1 | 0.9 / 0.9 |
+| trash can 1763 | 87° | 2.6 / 2.5 | 0.0 / 0.0 | 2.4 / 2.4 |
+| trash can 1764 | 51° | 3.8 / 4.1 | none | 0 |
+| chair 859 | 85° | -0.9 / -0.9 | none | 0 |
+
+- **Few alike poses.** After the move the camera mostly sees the object from other sides; only monitor 1145 has several independent alike views. In lap 1, where alike poses exist, they separate better: the median same-object pair gets 5.1 instead of 4.1.
+- **Few independent views.** Errors of the look are correlated over about 12°, so clusters of 30–100 detections hold 0–8 independent views; in 137 of 154 lap 1 pairs fewer than 4.
+- **Spread between objects.** The score of the same object varies by 1.71 between objects and by 0.73 with the views that were taken.
+- **Few pairs to fit on.** The curves use 154 same-object and 23,562 different-object pairs of lap 1 and top out at 4.7–5.3.
+
+Trash cans 1757, 1763 and 1764 are the same product. An arm that can look at the object again from the sides it saw before the move adds exactly the views that are missing here.
+
+Setting: offline partition of tracklets (not the live map), stored masks, curves fitted on lap 1 only.
+
 ## 5. False events in still simulated scenes
 
 Nothing moves; every event is wrong. Four desk scenes (clutter, ring, mix2, desk_calib), estimated depth.

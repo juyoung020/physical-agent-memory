@@ -136,6 +136,8 @@ several pick the same one, the best of them has it. The others are weighed again
 record (`Memory::record_of`): a handle inside the whole cup's mask joins the cup, a neighbour with a separate mask goes to another record or
 becomes a new object.
 
+**What the look model was fitted on.** `vocab/identity/same.bin` was fitted on lap 1 of the Meridian dynamic2 sequence (objects that never change, seen at least twice; no frame of lap 2, no object after a move) and on stored views of the simulated desk scenes desk, ring, mix1, mix2 and clutter. The desk scores on these scenes are therefore not independent of the fit; the office objects are known from lap 1, their lap 2 views are not. The real recordings are not in it.
+
 **Where the values come from.** The distributions and the weight of each evidence are in `vocab/identity/attach.json`, fitted on the live records
 of the Meridian static sequence, lap 1 (nothing moves there): 3229 detection-record pairs, each pair of objects counted once however often it
 was seen. Pairs count as "same" when the record is mostly that object and as "other" when it never held it. Held out by object: a known object

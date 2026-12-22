@@ -291,6 +291,30 @@ pub fn cell_key(p: &V3) -> u64 {
     key(p, 0.006)
 }
 
+/// 놓은 물체가 책상에 선 자세. at: 쥐기 전(책상에 서 있던) 자세. 이미 바로 서 있거나, 넘어갈 만큼 기울었거나, 책상에서 멀면 그 몫은 그대로
+fn resting(o: &Obj, at: &(crate::geom::M3, V3)) -> Option<(crate::geom::M3, V3)> {
+    use crate::geom::{add, mm, mv, sub, transpose};
+    let body = &o.body.as_ref()?.cells;
+    let pts: Vec<V3> = body.values().filter(|v| v.n > 0).map(mean).collect();
+    let low = |pose: &(crate::geom::M3, V3)| pts.iter().map(|p| apply(pose, p)).enumerate().min_by(|a, b| a.1[2].total_cmp(&b.1[2]));
+    let (k, foot) = low(&o.pose)?;
+    let mid = pts.iter().fold([0.0; 3], |a, p| add(&a, p)).map(|x| x / pts.len() as f64);
+    // 쥐기 전 → 지금의 돎에서 기운 몫만 되돌림(가장 낮은 점 둘레)
+    let turn = mm(&o.pose.0, &transpose(&at.0));
+    let up = crate::geom::rot_between(&[turn[0][2], turn[1][2], turn[2][2]], &[0.0, 0.0, 1.0]);
+    let level = (mm(&up, &o.pose.0), add(&mv(&up, &sub(&o.pose.1, &foot)), &foot));
+    // 딛는 점에서 무게 가운데로의 쪽이 바로 섰을 때와 같으면 같은 면으로 내려앉음
+    let side = |pose: &(crate::geom::M3, V3)| { let d = sub(&apply(pose, &mid), &apply(pose, &pts[k])); [d[0], d[1]] };
+    let (a, b) = (side(&o.pose), side(&level));
+    let mut to = if a[0] * b[0] + a[1] * b[1] > 0.0 { level } else { o.pose };
+    // 쥐기 전에 선 높이
+    let dz = low(at)?.1[2] - low(&to)?.1[2];
+    if dz.abs() < SET_DOWN_DZ {
+        to.1[2] += dz;
+    }
+    Some(to)
+}
+
 /// 자세의 역: 세계 → 물체 틀
 fn inverse(p: &(crate::geom::M3, V3)) -> (crate::geom::M3, V3) {
     let r = crate::geom::transpose(&p.0);
@@ -1443,6 +1467,20 @@ impl Memory {
         n0 - self.objs.len()
     }
 
+    /// 쥐면서 옮겨진 만큼 물체를 옮김(닫는 턱이 고정 턱까지 민 몫, [`crate::link::slide`]): 옮긴 거리(m)
+    pub fn slide(&mut self, id: u32, link: &(crate::geom::M3, V3)) -> Option<f64> {
+        let i = *self.at.get(&id)? as usize;
+        let o = &self.objs[i];
+        let mut pts: Vec<V3> = o.cells.values().filter(|v| v.n > 0).map(mean).collect();
+        if let Some(s) = o.shape.as_ref().filter(|s| s.filled) {
+            pts.extend(s.pts.iter().map(|p| p.map(|x| x as f64)));
+        }
+        let t = crate::link::slide(link, &pts)?;
+        let to = (o.pose.0, crate::geom::add(&o.pose.1, &t));
+        self.place(i, to);
+        Some(crate::geom::norm(&t))
+    }
+
     /// 집게가 물체 id 를 쥠: 상태 held, 물체 틀 자세 pose(지금 기억한 점이 이 자세에 있다고 봄). 쥔 동안 관측 · 빈 자리 · 병합 · 지우기에서 빠진다
     pub fn hold(&mut self, id: u32, pose: (crate::geom::M3, V3)) -> bool {
         let Some(&i) = self.at.get(&id) else { return false };
@@ -1585,20 +1623,9 @@ impl Memory {
         let &i = self.at.get(&id)?;
         let i = i as usize;
         let g0 = self.objs[i].carry0.take()?;
-        // 놓은 물체는 책상 위에 선다: 옮긴 모양의 밑이 책상보다 SET_DOWN_DZ 안으로 떠 있으면(집게 자세가 한두 장 늦게 들어옴) 책상까지 내림
-        let o = &self.objs[i];
-        let drop_z = match (&o.shape, o.views.last()) {
-            (Some(s), Some(v)) => {
-                let mut z: Vec<f32> = s.pts.iter().map(|p| p[2]).collect();
-                z.sort_by(|a, b| a.total_cmp(b));
-                let dz = v.floor_z - z[z.len() / 100] as f64;
-                if (-SET_DOWN_DZ..0.0).contains(&dz) { dz } else { 0.0 }
-            }
-            _ => 0.0,
-        };
-        if drop_z != 0.0 {
-            let (r, p) = o.pose;
-            self.place(i, (r, [p[0], p[1], p[2] + drop_z]));
+        // 놓은 물체는 쥐기 전에 서 있던 면으로 다시 선다: 집게가 기울인 만큼 가장 낮은 점을 딛고 바로 서고, 책상 가까이면 그 높이로 내려앉는다
+        if let Some(to) = resting(&self.objs[i], &g0.at) {
+            self.place(i, to);
         }
         let o = &mut self.objs[i];
         o.state = "seen";
@@ -3746,6 +3773,31 @@ mod tests {
         };
         assert_eq!(run(false), run(true));
         assert!(!run(false).3.is_empty());
+    }
+
+    #[test]
+    fn a_released_object_stands_on_the_face_it_stood_on() {
+        // 6 × 4 × 5 cm 상자를 들어 옮기며 30° 돌고 8° 기운 채 책상에서 1 cm 위에 놓음
+        let pts: Vec<(V3, [u8; 3])> = (0..11 * 8 * 10).map(|i| ([0.27 + 0.006 * (i % 11) as f64, -0.02 + 0.0057 * (i / 11 % 8) as f64, 0.0055 * (i / 88) as f64], [200; 3])).collect();
+        let mut m = Memory::new(0.006, 0.02);
+        for k in 0..6 {
+            m.n_seg += 1;
+            m.update("box", 0.9, &pts, 0.3, k as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+        }
+        m.refresh(0);
+        let was = m.objs[0].extent[2];
+        let (s, c) = 30f64.to_radians().sin_cos();
+        let (st, ct) = 8f64.to_radians().sin_cos();
+        let yaw = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
+        let tilt = [[1.0, 0.0, 0.0], [0.0, ct, -st], [0.0, st, ct]];
+        m.hold(0, HERE);
+        m.carry_to(0, (crate::geom::mm(&tilt, &yaw), [0.05, 0.1, 0.02]));
+        m.release(0);
+        let o = &m.objs[0];
+        let r = o.pose.0;
+        assert!((r[2][2] - 1.0).abs() < 1e-9 && (r[0][0] - c).abs() < 0.01, "바로 서고 돎은 남음: {r:?}");
+        let low = o.cells.values().filter(|v| v.n > 0).map(|v| mean(v)[2]).fold(f64::MAX, f64::min);
+        assert!(low.abs() < 0.003 && (o.extent[2] - was).abs() < 0.006, "{low} {:?}", o.extent);
     }
 
     #[test]

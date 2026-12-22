@@ -2695,6 +2695,8 @@ struct Unmatched {
     o0: (M3, V3),
     now: (M3, V3),
     left: u32,
+    /// 쥔 첫 장면의 집게 링크(세계)
+    link: Option<(M3, V3)>,
 }
 /// 놓은 뒤 늦게 들어오는 물체를 기다리는 장면 수(15 fps 에서 10 초: 분할 지연 2–5 초의 두 배)
 const LATE_FRAMES: u32 = 150;
@@ -2809,6 +2811,12 @@ fn grab(mem: &mut Memory, c: &V3) -> Option<(u32, Vec<u32>)> {
 /// 쥔 첫 자리의 물체를 쥐어 지금 자리로 옮긴다: (쥔 물체 id, 나머지 후보). 그 자리에 물체가 없으면 None
 fn take_up(mem: &mut Memory, w: &Unmatched) -> Option<(u32, Vec<u32>)> {
     let (id, parts) = grab_for(mem, &w.o0.1, w.want)?;
+    // 닫는 턱이 고정 턱까지 민 자리에서 듦: 그 몫을 빼놓으면 놓은 자리가 그만큼 어긋난다
+    match w.link.as_ref().map(|l| mem.slide(id, l)) {
+        Some(Some(by)) => common::info!("쥠: 물체 O{id} 를 고정 턱에 붙임 {:.0} mm", by * 1e3),
+        Some(None) => common::info!("쥠: 물체 O{id} 의 점이 턱 사이에 없어 그 자리에서 듦"),
+        None => {} // 관절값이 없는 입력
+    }
     mem.hold(id, w.o0);
     let i = mem.objs.iter().position(|o| o.id == id)?;
     // 집게가 문 것은 확실히 있는 물체: 몇 번 못 봤어도 바로 화면에 내어 손과 함께 그린다(안 그러면 놓고 나서야 새 물체처럼 뜸)
@@ -2938,10 +2946,11 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
             // 쥔 첫 자세: 받은 장면에서 이 쥠을 처음 본 자세(처리한 첫 장면은 이미 옮기는 중일 수 있음). 받는 쪽이 처리보다 앞서므로
             // 가장 최근 쥠이 이 쥠(이미 놓아 닫혔어도)
             let (n, o0) = seen.map_or((0, now), |s| (s.n, s.first));
+            let link = seen.and_then(|s| s.link).map(|l| l.0);
             // 다시 쥠(놓고 기다리던 것이 있었음)이면 새 첫 자리부터
             let w = match grip.take() {
-                Some(w) if w.left == LATE_FRAMES => Unmatched { now, want: g.id, n, ..w },
-                _ => Unmatched { want: g.id, n, o0, now, left: LATE_FRAMES },
+                Some(w) if w.left == LATE_FRAMES => Unmatched { now, want: g.id, n, link, ..w },
+                _ => Unmatched { want: g.id, n, o0, now, left: LATE_FRAMES, link },
             };
             let Some((id, parts)) = take_up(mem, &w) else {
                 *grip = Some(w);
