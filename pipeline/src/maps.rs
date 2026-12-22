@@ -228,6 +228,13 @@ const LOW_MIN_GAP: f64 = 0.006;
 const LOW_AWAY: f64 = 0.7;
 /// 덮였던 때(covered_t)에서 이 시간(초) 안에 빈 자리가 되면 사람이 들고 간 것(carried)
 const COVER_S: f64 = 10.0;
+/// 화소를 가린 것(빈 자리 판정): 없음 · 침입체(손 · 손에 든 것) · 로봇 자기 몸(집게 · 팔)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hide {
+    No,
+    Hand,
+    Own,
+}
 /// 들고 간 물체가 이 시간(초) 안에 다른 자리에 다시 보이지 않으면 사라짐(gone)
 pub const CARRY_S: f64 = 60.0;
 /// 물체 전체 빈 자리 판정에 쓰는 칸의 화면 가장자리 여유(화면 폭 · 높이 몫)
@@ -1886,9 +1893,9 @@ impl Memory {
     /// 칸 하나(검출된 물체도): 1 cm 넘게 옮긴 카메라 자리마다 빔을 세어 CELL_CARVE_N 이면 그 칸을 뺀다([`carve_cells`]).
     /// 맨바닥으로 보인 칸도 여기서 적는다(옮겨짐 잇기). floor_z: 바닥(책상) 높이(세계 z)
     #[allow(clippy::too_many_arguments)]
-    /// cover: 침입체(손 · 팔 · 손에 든 것) 화소(깊이는 이미 지움): 그 화소에 비친 칸은 가림으로 센다. t: 장면 시각
+    /// hide: 가린 화소([`Hide`]): 그 화소에 비친 칸은 가림으로 센다. 물체가 덮였다고(covered_t) 적는 것은 침입체 화소뿐. t: 장면 시각
     pub fn check_missing(&mut self, seen: &std::collections::HashSet<u32>, k: [f64; 4], rwc: &crate::geom::M3, pwc: &V3, depth: &crate::depth::Depth, w: usize, h: usize, floor_z: f64,
-                         cover: Option<&[bool]>, t: f64) {
+                         hide: Option<&[Hide]>, t: f64) {
         self.now = t;
         let (wf, hf) = (w as f64, h as f64);
         let to_cam = |p: &V3| {
@@ -1959,10 +1966,13 @@ impl Memory {
                     continue;
                 }
                 let pix = v as usize * w + u as usize;
-                // 침입체 화소에 비친 칸: 가림(깊이는 지워 둠)
-                if cover.is_some_and(|m| m[pix]) {
-                    (nv, nc) = (nv + 1, nc + 1);
-                    continue;
+                // 침입체 · 로봇 자기 화소에 비친 칸: 가림. 손목 카메라의 집게는 훑는 동안 물체마다 위를 지나가므로 덮임(누가 가져감)으로 세지 않는다
+                match hide.map_or(Hide::No, |m| m[pix]) {
+                    Hide::No => {}
+                    by => {
+                        (nv, nc) = (nv + 1, nc + (by == Hide::Hand) as usize);
+                        continue;
+                    }
                 }
                 let dz = depth.at(pix) as f64;
                 if dz <= 0.0 {
@@ -2065,7 +2075,7 @@ impl Memory {
                 let taken = t - o.covered_t <= COVER_S;
                 // 깊이 모델은 보이는 물체를 가끔 책상 깊이로 메워(물체 칸 너머가 보임) 가만히 둔 물체가 3–5 장 빈 자리로 보였다(시뮬 모델 깊이:
                 // clutter 7 · desk 4 개가 사라짐 · 들고 감): 센서 깊이가 아니고 덮이지도 않았으면 빈 자리 장 수를 MODEL_NEED_X 배로
-                // 손 · 팔이 곧 전에 덮은 물체(taken)는 그대로: 덮였다가 비는 것이 옮김의 증거
+                // 침입체(손)가 곧 전에 덮은 물체(taken)는 그대로: 덮였다가 비는 것이 옮김의 증거
                 let need = if sensor || taken { ABSENT_NEED } else { ABSENT_NEED * MODEL_NEED_X };
                 let here = (o.absent_run as f32 >= ABSENT_NEED && taken || sensor && o.absent_run >= LOW_NEED) && o.present_cam.is_some_and(|c| crate::geom::norm(&crate::geom::sub(&c, pwc)) <= ABSENT_SPREAD);
                 if o.absent >= need && (o.absent_spread || here) {
@@ -3402,6 +3412,35 @@ mod tests {
     }
 
     #[test]
+    fn own_gripper_passing_over_is_not_a_hand() {
+        // 손목 카메라의 집게가 물체 위를 지나간 뒤 깊이 모델이 물체를 책상 깊이로 메운 5 장:
+        // 로봇 자기 화소는 가림일 뿐이라 물체가 남고, 같은 화소가 침입체(손)면 빈 자리 3 장에 carried.
+        // 센서 깊이도 같음: 집게가 지나간 것으로 LOW_NEED(5) 장이 3 장으로 줄지 않는다
+        let run = |by: Hide, sensor: bool| {
+            let mut m = mem_with(MUG.0, MUG.1);
+            still(&mut m, &[MUG], 0.0, 3, 0.0);
+            let hide = vec![by; TW * TH];
+            let empty = match ray_depth(&[0.3, 0.0, 0.35], &[], 0.0, 1) {
+                crate::depth::Depth::M(d) if sensor => crate::depth::Depth::Raw { d: d.iter().map(|z| (z * 10000.0) as u16).collect::<Vec<_>>().into(), per_m: 10000.0, model: false },
+                d => d,
+            };
+            (0..7)
+                .map(|i| {
+                    m.n_seg += 1;
+                    m.check_missing(&HashSet::new(), TK, &DOWN, &[0.3, 0.0, 0.35], &empty, TW, TH, 0.0, (i < 2).then_some(&hide[..]), 3.0 + i as f64);
+                    m.objs[0].state
+                })
+                .collect::<Vec<_>>()
+        };
+        let at = |by, sensor| run(by, sensor).iter().position(|&s| s == "carried");
+        assert_eq!(at(Hide::Own, false), None, "집게가 지나간 물체는 남음");
+        assert_eq!(at(Hide::Own, true), Some(1 + LOW_NEED as usize), "센서 깊이: 치운 물체는 덮임 없이 LOW_NEED 장");
+        for sensor in [false, true] {
+            assert_eq!(at(Hide::Hand, sensor), Some(4), "손이 덮은 뒤 빈 자리 3 장");
+        }
+    }
+
+    #[test]
     fn removed_object_goes_after_a_few_views() {
         for (what, ob) in [("머그", MUG), ("마우스", MOUSE)] {
             let mut m = mem_with(ob.0, ob.1);
@@ -3511,10 +3550,10 @@ mod tests {
     /// 머그 위를 지나는 손(머그 윗면보다 높은 넓적한 상자)
     const HAND: (V3, V3) = ([0.3, 0.0, 0.2], [0.14, 0.14, 0.04]);
     /// 장면에 손이 있으면 침입체 화소: 손 상자를 그린 화면(손 깊이가 물체보다 앞인 화소)
-    fn hand_px(boxes: &[(V3, V3)]) -> Option<Vec<bool>> {
+    fn hand_px(boxes: &[(V3, V3)]) -> Option<Vec<Hide>> {
         boxes.contains(&HAND).then(|| {
             let (crate::depth::Depth::M(a), crate::depth::Depth::M(b)) = (ray_depth(&[0.3, 0.0, 0.35], &[HAND], 0.0, 1), ray_depth(&[0.3, 0.0, 0.35], &[], 0.0, 1)) else { unreachable!() };
-            a.iter().zip(&b).map(|(h, d)| h < d).collect()
+            a.iter().zip(&b).map(|(h, d)| if h < d { Hide::Hand } else { Hide::No }).collect()
         })
     }
 
