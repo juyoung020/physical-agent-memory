@@ -81,6 +81,18 @@ pub struct Frame<'a> {
     pub free: &'a [f32],
 }
 
+/// 세계 상자 어느 하나가 공(가운데 c, 반지름 far)에 닿나(상자가 없으면 늘 참)
+fn near_zone(zone: Option<&[(V3, V3)]>, c: &V3, far: f64) -> bool {
+    zone.is_none_or(|z| z.iter().any(|(lo, hi)| (0..3).map(|k| (lo[k] - c[k]).max(c[k] - hi[k]).max(0.0).powi(2)).sum::<f64>() <= far * far))
+}
+/// TSDF 블록의 가운데(청크 좌표)와, 거기서 가장 먼 표면 점까지(모서리 칸에서 잘림 두께만큼 더)
+fn block_mid(b: [i64; 3], vox: f64) -> V3 {
+    b.map(|x| (x as f64 + 0.5) * BS as f64 * vox)
+}
+fn block_far(vox: f64) -> f64 {
+    0.5 * 3f64.sqrt() * BS as f64 * vox + (vox * TRUNC_VOX as f64).max(0.35 * TRUNC_Z as f64)
+}
+
 /// 청크 하나의 TSDF: 표면 둘레 블록만 잡는 해시(voxblox Layer · Open3D VoxelBlockGrid)
 #[derive(Default)]
 struct Tsdf {
@@ -227,8 +239,8 @@ impl Tsdf {
 
     /// 표면 칸마다 점 하나: 앞쪽(거리 ≥ 0) 칸이 여섯 이웃 가운데 뒤쪽(거리 < 0) 칸을 가지면, 칸 가운데를 거리 기울기 쪽으로 0 까지 옮긴 자리
     /// (p = c − d·∇d/|∇d|², 기울기는 이웃 중심 차분), 색은 그 칸 색
-    fn surface(&self, vox: f32, min_obs: u8) -> Vec<([f32; 3], [u8; 3])> {
-        let mut keys: Vec<u64> = self.blocks.keys().copied().collect();
+    fn surface(&self, vox: f32, min_obs: u8, want: &dyn Fn([i64; 3]) -> bool) -> Vec<([f32; 3], [u8; 3])> {
+        let mut keys: Vec<u64> = self.blocks.keys().copied().filter(|k| want(unkey(*k))).collect();
         keys.sort_unstable();
         let ok = |v: &Vox| v.n >= min_obs && v.w > 0.0;
         let mut out = Vec::new();
@@ -526,7 +538,7 @@ impl ChunkMap {
     fn extract(c: &mut Chunk, occ: &HashMap<u64, u16>, vox: f64, min_obs: u8, below: f64) {
         let Some(t) = &c.tsdf else { return };
         let (mut all, mut col) = (Vec::new(), Vec::new());
-        for (q, cc) in t.surface(vox as f32, min_obs) {
+        for (q, cc) in t.surface(vox as f32, min_obs, &|_| true) {
             let q = q.map(|x| x as f64 * 1000.0);
             if q.iter().any(|x| x.abs() > LIM_MM) {
                 continue;
@@ -658,7 +670,7 @@ impl ChunkMap {
     }
 
     /// 세계 자리가 inside 인 점 · TSDF 칸을 지운다: 지운 수
-    fn cut_where(&mut self, inside: impl Fn(&V3) -> bool) -> usize {
+    fn cut_where(&mut self, zone: Option<&[(V3, V3)]>, inside: impl Fn(&V3) -> bool) -> usize {
         let vox = self.vox;
         let mut n = 0;
         for c in &mut self.chunks {
@@ -671,6 +683,9 @@ impl ChunkMap {
                 let owned = |p: &V3| [0.0, 0.5, 1.0].iter().any(|k| inside(&std::array::from_fn(|j| p[j] - k * deep * dir[j])));
                 for (k, blk) in t.blocks.iter_mut() {
                     let b = unkey(*k);
+                    if !near_zone(zone, &add(&mv(&r, &block_mid(b, vox)), &p0), block_far(vox) + deep) {
+                        continue;
+                    }
                     for z in 0..BS {
                         for y in 0..BS {
                             for x in 0..BS {
@@ -685,7 +700,7 @@ impl ChunkMap {
                     }
                 }
             }
-            if c.all.iter().any(|q| inside(&world(q))) {
+            if near_zone(zone, &add(&mv(&r, &c.ball.0), &p0), c.ball.1) && c.all.iter().any(|q| inside(&world(q))) {
                 let keep: Vec<bool> = c.all.iter().map(|q| !inside(&world(q))).collect();
                 n += keep.iter().filter(|k| !**k).count();
                 let mut it = keep.iter();
@@ -707,11 +722,19 @@ impl ChunkMap {
 
     /// 지금까지의 표면 점 모두(세계 좌표, 쌓는 청크도)
     pub fn points(&self) -> Vec<(V3, [u8; 3])> {
+        self.points_in(None)
+    }
+
+    /// zone(세계 상자들)에 닿을 수 있는 청크 · 블록의 표면 점(없으면 모두). 상자 밖의 점도 섞여 나온다
+    fn points_in(&self, zone: Option<&[(V3, V3)]>) -> Vec<(V3, [u8; 3])> {
         let mut out = vec![];
         for c in &self.chunks {
+            if c.tsdf.is_none() && !near_zone(zone, &add(&mv(&c.r, &c.ball.0), &c.p), c.ball.1) {
+                continue;
+            }
             let world = |q: V3| add(&mv(&c.r, &q), &c.p);
             match &c.tsdf {
-                Some(t) => out.extend(t.surface(self.vox as f32, self.min_obs).into_iter().map(|(q, cc)| (world(q.map(|x| x as f64)), cc))),
+                Some(t) => out.extend(t.surface(self.vox as f32, self.min_obs, &|b| near_zone(zone, &world(block_mid(b, self.vox)), block_far(self.vox))).into_iter().map(|(q, cc)| (world(q.map(|x| x as f64)), cc))),
                 None => out.extend(c.pts.iter().zip(&c.col).map(|(q, cc)| (world(q.map(|x| x as f64 * 1e-3)), *cc))),
             }
         }
@@ -719,10 +742,11 @@ impl ChunkMap {
     }
 
     /// 임자(own)가 있는 점을 떼어 (세계 자리, 색, 임자)로 돌려준다: 쌓는 청크의 TSDF 칸도 함께 비운다
-    pub fn take<T>(&mut self, own: impl Fn(&V3) -> Option<T>) -> Vec<(V3, [u8; 3], T)> {
-        let out: Vec<_> = self.points().into_iter().filter_map(|(p, c)| own(&p).map(|id| (p, c, id))).collect();
+    /// zone: 임자들의 점이 있을 수 있는 세계 상자들(그 밖의 청크 · 블록은 보지 않음)
+    pub fn take<T>(&mut self, zone: &[(V3, V3)], own: impl Fn(&V3) -> Option<T>) -> Vec<(V3, [u8; 3], T)> {
+        let out: Vec<_> = self.points_in(Some(zone)).into_iter().filter_map(|(p, c)| own(&p).map(|id| (p, c, id))).collect();
         if !out.is_empty() {
-            self.cut_where(|p| own(p).is_some());
+            self.cut_where(Some(zone), |p| own(p).is_some());
         }
         out
     }
@@ -950,7 +974,7 @@ mod tests {
         let inn = |p: &V3| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]);
         let n_in = before.iter().filter(|p| inn(p)).count();
         assert!(n_in > 100);
-        assert!(m.cut_where(|p| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k])) >= n_in);
+        assert!(m.cut_where(None, |p| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k])) >= n_in);
         let after = world(&m, 0);
         assert_eq!(after.iter().filter(|p| inn(p)).count(), 0);
         assert_eq!(after.len(), before.len() - n_in);
@@ -984,7 +1008,7 @@ mod tests {
             m.add(Some(s), &I, &[0.0; 3], &frame(&g));
         }
         let (lo, hi) = ([-0.3, -0.3, 1.4], [0.0, 0.3, 1.6]);
-        let up: Vec<(V3, [u8; 3])> = m.take(|p| ((0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]) && p[1] < 0.0).then_some(7)).into_iter().map(|(p, c, id)| {
+        let up: Vec<(V3, [u8; 3])> = m.take(&[(lo, hi)], |p| ((0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]) && p[1] < 0.0).then_some(7)).into_iter().map(|(p, c, id)| {
             assert_eq!(id, 7);
             (p, c)
         }).collect();

@@ -48,6 +48,8 @@ pub struct One {
     pub frame: u32,
     /// 점을 녹여도 되나: 놓은 뒤 자세가 아직 맞지 않은 물체의 점은 점 지도에도 몸에도 넣지 않는다(어긋난 채 넣으면 몸이 두 겹)
     pub fuse: bool,
+    /// 이 물체의 점이 있을 수 있는 세계 상자
+    pub zone: (V3, V3),
 }
 
 /// 세계 자리 → 임자 물체
@@ -65,9 +67,12 @@ impl Owners {
     pub fn new<I: Iterator<Item = V3>>(objs: impl Iterator<Item = (u32, Pose, u32, bool, I)>, floor_z: f64, floor: std::sync::Arc<crate::floor::Filled>) -> Owners {
         let mut o = Owners { at: FastMap::default(), objs: HashMap::new(), floor_z, floor };
         for (id, pose, frame, fuse, pts) in objs {
-            let mut n = 0;
+            let (mut n, mut lo, mut hi) = (0, [f64::MAX; 3], [f64::MIN; 3]);
             for p in pts {
                 n += 1;
+                for k in 0..3 {
+                    (lo[k], hi[k]) = (lo[k].min(p[k]), hi[k].max(p[k]));
+                }
                 let own = cell(&p);
                 for i in 0..8 {
                     let q = [0, 1, 2].map(|k| p[k] + if i >> k & 1 == 0 { -REACH } else { REACH });
@@ -78,7 +83,7 @@ impl Owners {
                     *e = (id, true);
                 }
             }
-            o.objs.insert(id, One { pose, cells: n, frame, fuse });
+            o.objs.insert(id, One { pose, cells: n, frame, fuse, zone: (lo.map(|x| x - REACH - CELL), hi.map(|x| x + REACH + CELL)) });
         }
         o
     }
@@ -207,7 +212,8 @@ impl Bodies {
             return 0;
         }
         let mut got: HashMap<u32, Vec<(V3, [u8; 3])>> = HashMap::new();
-        for (p, c, id) in world.take(|p| own.of(p).filter(|x| due.contains(&x.0))) {
+        let zone: Vec<(V3, V3)> = due.iter().map(|id| own.objs[id].zone).collect();
+        for (p, c, id) in world.take(&zone, |p| own.of(p).filter(|x| due.contains(&x.0))) {
             let (id, true) = id else { continue };
             got.entry(id).or_default().push((from_world(&own.objs[&id].pose, &p), c));
         }
