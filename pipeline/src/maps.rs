@@ -2014,7 +2014,7 @@ impl Memory {
         for v in (4..h).step_by(8) {
             for u in (4..w).step_by(8) {
                 let z = depth.at(v * w + u) as f64;
-                if !(0.1..4.0).contains(&z) {
+                if !(crate::depth::NEAR..4.0).contains(&z) {
                     continue;
                 }
                 let pc = [(u as f64 - k[2]) / k[0] * z, (v as f64 - k[3]) / k[1] * z, z];
@@ -2041,7 +2041,7 @@ impl Memory {
             }
             // 중심이 카메라 앞 범위 밖이거나 상자 반지름만큼 넓힌 화면 밖이면 볼 것도 없다
             let c = to_cam(&o.pos);
-            if c[2] < 0.1 || c[2] > 4.0 {
+            if c[2] < crate::depth::NEAR || c[2] > 4.0 {
                 continue;
             }
             let (cu, cv) = px(&c);
@@ -2064,7 +2064,7 @@ impl Memory {
                 }
                 let p = [0, 1, 2].map(|j| cv.sum[j] as f64 / cv.n as f64);
                 let pc = to_cam(&p);
-                if pc[2] < 0.1 || pc[2] > 4.0 {
+                if pc[2] < crate::depth::NEAR || pc[2] > 4.0 {
                     continue;
                 }
                 let (u, v) = px(&pc);
@@ -4535,5 +4535,30 @@ mod tests {
         let o = &m.objs[m.at[&a] as usize];
         assert!((o.pos[1] + 0.057).abs() < 0.01, "치약 자리 {:?}", o.pos);
         assert_eq!(m.update("toothpaste", 0.9, &tube(-0.052), 0.3, 2.0, 1, crop, None, Some(&hint)), a);
+    }
+
+    #[test]
+    fn an_object_nearer_than_the_sensor_measures_is_not_taken_away() {
+        // 집으러 내려가는 손목 카메라: 0.13 m 앞의 물체가 깊이에서 사라지고 책상만 보임(cover_white2_grasp 의 테이프 고리)
+        let pts: Vec<(V3, [u8; 3])> = (0..400).map(|i| ([0.27 + 0.003 * (i % 20) as f64, -0.03 + 0.003 * (i / 20) as f64, 0.03], [200; 3])).collect();
+        let run = |z: f64| {
+            let mut m = Memory::new(0.006, 0.02);
+            for k in 0..6 {
+                m.n_seg += 1;
+                m.update("tape", 0.9, &pts, 0.3, k as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            }
+            m.refresh(0);
+            let cells = m.objs[0].cells.len();
+            for i in 0..12 {
+                let cam = [0.27 + 0.02 * (i % 4) as f64, 0.0, z];
+                let crate::depth::Depth::M(d) = ray_depth(&cam, &[], 0.0, 1) else { unreachable!() };
+                let d = crate::depth::Depth::Raw { d: d.iter().map(|z| (z * 1000.0) as u16).collect::<Vec<_>>().into(), per_m: 1000.0, model: false };
+                m.n_seg += 1;
+                m.check_missing(&HashSet::new(), TK, &DOWN, &cam, &d, TW, TH, 0.0, None, 10.0 + i as f64);
+            }
+            (m.objs[0].off_desk(), m.objs[0].absent, m.objs[0].cells.len() == cells)
+        };
+        assert_eq!(run(0.16), (false, 0.0, true));
+        assert!(run(0.35).0, "잴 수 있는 거리에서 비어 보이면 치운 것");
     }
 }
