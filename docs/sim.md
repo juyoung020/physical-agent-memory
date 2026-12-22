@@ -352,6 +352,8 @@ The check and the map quality use the scene as it stands at the end (`final.txt`
 | `moved_carry.txt` | the hand picks the white mug, carries it 14 cm and sets it down in view, then leaves |
 | `moved_away.txt` | the hand carries the white mug off screen |
 | `moved_swap.txt` | the hand swaps the white and the blue mug (white → empty spot, blue → white's place, white → blue's place), then brings a dino in from off screen and sets it down |
+| `moved_swap2.txt` | the hand swaps a dino and a crayon box over an empty spot; every place is clear of the gripper and a white mug stands by |
+| `moved_shift.txt` | the hand moves a toy car straight to its new place, then puts the green tape on the place the car left; a dino stands by |
 | `moved_pass.txt` | the hand crosses the view without touching anything |
 | `moved_hover.txt` | the hand covers the white mug for 5 s and leaves without it |
 | `moved_scan.txt` | `desk.txt` with a grid sweep; the white mug jumps to another place at frame 268, between the two grid rows that see it |
