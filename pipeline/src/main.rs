@@ -1921,6 +1921,9 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             } else {
                 motion.reset();
             }
+            for o in mem.objs.iter_mut() {
+                o.moving = motion.movers().iter().find(|m| m.id == o.id).map(|m| m.c);
+            }
             clock.add(P::Motion, c_m);
             #[cfg(target_arch = "x86_64")]
             if let (true, Some(ds), Some((d, per_m))) = (map_ok && follow::on(), dets.as_deref(), depth.raw_mm()) {
@@ -4095,6 +4098,10 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         // 옮겨짐: 들고 간 · 사라진 물체가 다른 자리에 다시 보여 같은 id 로 이어진 물체의 옛 자리
         if let Some(p) = o.moved_from {
             e["moved_from"] = json!({"pos": p});
+        }
+        // 사람이 옮기는 중: 지금 자리
+        if let Some(p) = o.moving {
+            e["moving"] = json!(p);
         }
         // 쥔 물체: 이 점 파일 · 자리를 쓴 때의 물체 틀 자세(뷰어가 pose.json 의 지금 자세와 견줘 옮겨 그림)
         if let Some((r, p)) = o.carry {

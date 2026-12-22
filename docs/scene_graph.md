@@ -40,6 +40,7 @@ One JSON line per change, `t` = frame time (seconds; the capture clock on a live
 | `seen` · `held` · `carried` · `gone` | the object's state changed: back on the desk, grasped by the gripper, taken away by a hand (covered, then its place is empty), removed (its place is empty) | `pos` (of `held`: where the object lay when it was grasped; the lifted place follows as `pos`) |
 | `moved` | the same object (same id) is at another place: relinked by appearance after a hand or an unseen change moved it, or set down by the gripper away from where it was grasped (more than 3 cm across the desk) | `by` (`gripper`, `hand`, `unseen`), `from`, `pos` |
 | `pos` | the object's centre moved more than 3 cm (also while held) | `pos` |
+| `moving` · `still` | a person starts carrying the object in view, and it stops or leaves the view ([dynamic_bench.md](dynamic_bench.md), what moves in view); in between, `view.json` gives its present place as `moving` | `pos` (present · last seen place) |
 | `forget` | the object left the memory (merged into another or pruned) | |
 | `rel` | a relation appeared (`op` `+`) or ended (`op` `-`) | `rel`, `to` |
 
