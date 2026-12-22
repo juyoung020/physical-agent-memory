@@ -560,6 +560,22 @@ fn segment(dest: &str, phase: u8) -> ([i32; 2], f64, i32) {
     }
 }
 
+/// 계획의 순서: 비스듬한 각(도) · 가운데에서 벗어난 거리(mm)가 이만큼이면 1 초 늦는 길과 같게 본다.
+/// 실물(2026-12-22, 치약 · 튜브 15 번): 짧은 쪽에서 40–58° 비스듬히, 가운데에서 30 mm 벗어나 쥔 넷은 16–36 mm 어긋나 놓이고 물체가 돌았다
+const ASKEW_PER_S: f64 = 5.0;
+const OFF_PER_S: f64 = 10.0;
+
+/// 길쭉한 물체를 얼마나 비스듬히(닫는 축과 짧은 쪽 사이 각, 도), 가운데에서 얼마나 떨어져(긴 쪽으로, m) 쥐는가
+fn askew(cand: &Value, o: &Obj) -> (f64, f64) {
+    let v = |k: &str| cand[k].as_array().and_then(|a| Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?]));
+    let (Some(u), Some(tip)) = (v("close_dir"), v("tip_mm")) else { return (0.0, 0.0) };
+    let (s, c) = if o.len >= o.wid { o.yaw.sin_cos() } else { (o.yaw + std::f64::consts::FRAC_PI_2).sin_cos() };
+    // 폭과 길이가 비슷하면 어느 쪽이든 짧은 쪽
+    let slim = 1.0 - o.len.min(o.wid) / o.len.max(o.wid).max(1e-6);
+    let along = (u[0] * c + u[1] * s).abs() / u[0].hypot(u[1]).max(1e-9);
+    (along.min(1.0).asin().to_degrees() * slim, ((tip[0] / 1e3 - o.c[0]) * c + (tip[1] / 1e3 - o.c[1]) * s).abs() * slim)
+}
+
 /// 닫을 때 물체가 고정 턱 쪽으로 밀리는 만큼을 되돌리는 옮김(m, 책상 위 방향): 닫는 축 × 턱 여유
 fn slide(cand: &Value) -> Option<V3> {
     let u = cand["close_dir"].as_array().filter(|a| a.len() == 3)?;
@@ -670,7 +686,8 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, via_hover: bool
     for ((c, turn), w) in jobs.iter().zip(got) {
         if let Some(w) = w {
             let t = timed(&HOVER, &w).last().unwrap().0;
-            plans.push((t + turn.abs() / 30.0, json!({"id": c["id"], "kind": c["kind"], "tilt_deg": c["tilt_deg"], "turn_deg": turn, "close_dir": c["close_dir"], "margin_mm": c["margin_mm"]}), w));
+            let (askew, off) = if shape == "box" { askew(c, o) } else { (0.0, 0.0) };
+            plans.push((t + turn.abs() / 30.0 + askew / ASKEW_PER_S + off * 1e3 / OFF_PER_S, json!({"id": c["id"], "kind": c["kind"], "tilt_deg": c["tilt_deg"], "turn_deg": turn, "askew_deg": askew.round(), "off_center_mm": (off * 1e3).round(), "close_dir": c["close_dir"], "margin_mm": c["margin_mm"]}), w));
         }
     }
     if plans.is_empty() {
@@ -1233,6 +1250,16 @@ mod tests {
         let (p, e) = ik(&robot, [t.p[0], t.p[1], t.p[2] + 0.02], &t.r, &q);
         assert!(e < 0.002, "{e}");
         assert!((robot.tcp(&model_q(&robot, &p)).p[2] - t.p[2] - 0.02).abs() < 0.002);
+    }
+
+    #[test]
+    fn askew_grasps_of_a_long_object_cost_more() {
+        let o = obj(0, "toothpaste", [0.28, -0.03], 0.15, 0.015);
+        let c = |u: [f64; 3], x: f64| json!({"close_dir": u, "tip_mm": [x, -30.0, 0.0]});
+        let (a, d) = askew(&c([0.0, 1.0, 0.0], 280.0), &o);
+        assert!(a < 1e-6 && d < 1e-9);
+        let (a, d) = askew(&c([0.7071, 0.7071, 0.0], 310.0), &o);
+        assert!((a - 40.5).abs() < 0.1 && (d - 0.027).abs() < 1e-6, "{a} {d}");
     }
 
     #[test]

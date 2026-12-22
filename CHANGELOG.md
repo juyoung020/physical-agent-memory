@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm move` prefers grasps square across a long object's narrow side and near its middle (`askew_deg`, `off_center_mm` in the answer). It took the quickest path before, and a sachet pinched 40 to 58° askew and 30 mm off its middle turned in the jaws and landed 16 to 36 mm off.
 - `pam-arm move` no longer leaves out the things beside the object. A neighbour whose box overlapped the object's (for a long object: anything within its length) was dropped from the collision check, and a 200 mm tube pushed a razor and a tape roll aside twice. Now only the overlapping end of the neighbour's box is cut off; it is left out when more than half would go (paper under the object).
 - New arm calibration (joint zeros, and the height of the base over the desk as `base_z_m`): the same point seen from different poses lands 2.8 to 3.0 mm apart instead of 4.8 to 5.9 mm. The arm model of the collision checks and the viewer's arm stand at the calibrated height too.
 - `pam-arm move` sets objects down where asked: the closing jaw pushes the object against the fixed one by the 15 mm clearance, and that slide is now added to the goal. A toothpaste sachet moved to the same five places landed 1 to 8 mm off by the map, before 12 to 19 mm.
