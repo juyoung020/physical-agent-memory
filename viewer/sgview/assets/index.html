@@ -2522,8 +2522,8 @@ function onFilePose(j) {
   // 버리면 장면이 끝난 실행(위치가 더 안 옴)에서는 팔이 끝내 안 그려졌다
   if (j.arm) placeArm(j.arm);   // 팔은 제 시각으로 차례를 가림(관절 블록은 같은 장면 위치에 팔만 바꿔 옴)
   if (!view) { if (!latestPose || j.t >= latestPose.t) latestPose = j; return; }
-  // processing rate on the board (camera scenes / s, NPU segmentation runs / s), measured over the last second
-  if (j.rate) { const h = `<b>${j.rate.cam.toFixed(1)}</b> FPS · NPU seg <b>${j.rate.seg.toFixed(1)}</b>/s`; if ($("rate")._h !== h) { $("rate")._h = h; $("rate").innerHTML = h; } }
+  // processing rate: camera frames received / s (last second) and segmentations finished / s (last 10 s)
+  if (j.rate) { const h = `<b>${j.rate.cam.toFixed(1)}</b> FPS camera · <b>${j.rate.seg.toFixed(1)}</b>/s segmented`; if ($("rate")._h !== h) { $("rate")._h = h; $("rate").innerHTML = h; } }
   if (j.wall) poseWall = j.wall;   // ?metrics=1: 손카메라 위치 → 화면 시간(같은 보드 시계)
   if (j.wall && j.t > 1e9) poseCam = (j.ts || j.t) * 1000;   // ?metrics=1: 센서 시각 → 화면(장면 위치는 카메라가 찍은 시각, 장면 사이 위치는 IMU 표본을 읽은 시각, 같은 보드 시계)
   if (j.cam && j.cam.pos && j.cam.pos[2] > camTop) { camTop = j.cam.pos[2]; invalidate(); }

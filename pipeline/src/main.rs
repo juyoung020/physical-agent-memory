@@ -776,6 +776,7 @@ fn seg_stage_post(mut j: SegJob, conf: f32, s: &mut SegStages) -> (Frame, (seg::
         s.own += seg::drop_self(&mut d, &j.sf.self_mask, w, h);
         out::slow(c);
         j.t[2] = c.elapsed().as_secs_f64();
+        SEG_DONE.lock().unwrap().push_back(Instant::now());
         (s.pre, s.infer, s.post, s.sub, s.npu, s.n) = (s.pre + j.t[0], s.infer + j.t[1], s.post + j.t[2], s.sub + j.t_sub, s.npu + j.t_npu, s.n + 1);
         d
     });
@@ -1363,7 +1364,6 @@ impl Driver {
             if do_seg {
                 self.last_seg = Some((sf.p, sf.r, 0));
                 self.n_seg += 1;
-                N_SEG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else if let Some(l) = self.last_seg.as_mut() {
                 l.2 += 1;
             }
@@ -2409,25 +2409,35 @@ fn cam_jpg(rgb: &[u8], w: usize, h: usize, f: usize) -> Vec<u8> {
     b
 }
 
-/// 뷰어 위쪽에 보이는 처리 속도: 받은 카메라 장면 수 · NPU 분할 수(지금까지)
-static N_SEG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// 1 초마다 다시 잰 (잰 때, 장면 수, 분할 수, 장면/초, 분할/초)
-static RATE: std::sync::Mutex<Option<(Instant, u64, u64, f64, f64)>> = std::sync::Mutex::new(None);
+/// 뷰어 위쪽에 보이는 처리 속도: 최근 SEG_WINDOW_S 초 안에 분할이 끝난 때들(밀려서 버린 장면은 끝나지 않으니 세지 않음)
+static SEG_DONE: std::sync::Mutex<std::collections::VecDeque<Instant>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+/// 분할 속도를 재는 창(초): 장면당 2 초 안팎인 PC 에서 1 초 창이면 0 과 1 사이를 오간다
+const SEG_WINDOW_S: f64 = 10.0;
+/// 1 초마다 다시 잰 (잰 때, 장면 수, 장면/초)
+static RATE: std::sync::Mutex<Option<(Instant, u64, f64)>> = std::sync::Mutex::new(None);
 static N_CAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// 받은 장면 하나를 세고 지금 처리 속도(장면/초, 분할/초)
+/// 분할이 끝난 때들 → 최근 창 안 분할/초(창보다 오래된 것은 지움)
+fn seg_rate(done: &mut std::collections::VecDeque<Instant>, now: Instant) -> f64 {
+    while done.front().is_some_and(|t| now.duration_since(*t).as_secs_f64() > SEG_WINDOW_S) {
+        done.pop_front();
+    }
+    done.len() as f64 / SEG_WINDOW_S
+}
+
+/// 받은 장면 하나를 세고 지금 처리 속도(받은 장면/초, 분할이 끝난 장면/초)
 fn rate_tick() -> (f64, f64) {
     use std::sync::atomic::Ordering::Relaxed;
-    let (nc, ns) = (N_CAM.fetch_add(1, Relaxed) + 1, N_SEG.load(Relaxed));
+    let nc = N_CAM.fetch_add(1, Relaxed) + 1;
     let mut r = RATE.lock().unwrap();
     let now = Instant::now();
-    let (t0, c0, s0, rc, rs) = r.get_or_insert((now, nc, ns, 0.0, 0.0));
+    let (t0, c0, rc) = r.get_or_insert((now, nc, 0.0));
     let dt = now.duration_since(*t0).as_secs_f64();
     if dt >= 1.0 {
-        (*rc, *rs) = ((nc - *c0) as f64 / dt, (ns - *s0) as f64 / dt);
-        (*t0, *c0, *s0) = (now, nc, ns);
+        *rc = (nc - *c0) as f64 / dt;
+        (*t0, *c0) = (now, nc);
     }
-    (*rc, *rs)
+    (*rc, seg_rate(&mut SEG_DONE.lock().unwrap(), now))
 }
 
 /// 뷰어가 옮겨 그릴 쥔 물체(기억 id): 본 스레드가 쥘 때 정하고 놓을 때 비움, 받는 스레드(early_pose)가 장면마다 지금 자세와 함께 냄
@@ -4650,6 +4660,19 @@ fn catch_up(a: &Args, k: [f64; 4], rb: &mut Rebuilt, newer: Snap) {
 
 #[cfg(test)]
 mod surface_tests {
+    use super::{Instant, seg_rate};
+
+    #[test]
+    fn seg_rate_counts_finished_in_the_window() {
+        let t0 = Instant::now();
+        let at = |s: f64| t0 + std::time::Duration::from_secs_f64(s);
+        // 2 초마다 하나씩 끝남 = 0.5 장/초, 멈추면 창이 지난 뒤 0
+        let mut q: std::collections::VecDeque<Instant> = (0..20).map(|i| at(2.0 * i as f64 + 1.0)).collect();
+        assert_eq!(seg_rate(&mut q, at(40.0)), 0.5);
+        assert_eq!(seg_rate(&mut q, at(60.0)), 0.0);
+        assert!(q.is_empty());
+    }
+
     #[test]
     fn floor_z_names_desk_for_arm_and_floor_for_slam() {
         assert_eq!(super::surface_name(Some(-0.015), false), "desk");
