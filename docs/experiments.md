@@ -216,6 +216,23 @@ from 8 simulated desk scenes, 373 same and 5284 different pairs; fits tested onl
 - Hardest pair: a white and a blue mug (mean best similarity 0.90 DINOv3, 0.93 SigLIP2).
 - Few identities; differences of one or two points mean little. Vectors stored and compared by viewing direction: open.
 
+### Surface overlap: all points or only what the other piece could see
+
+An offline study of grouping mask tracks into objects (not the live map). A piece is one mask track. The overlap of two pieces is the
+share of one's points on the other's surface, both ways, and the smaller share is used. "Visible part" leaves out points that the
+other piece's frames could not see, outside the picture or hidden. 3000 same-object and 3000 different-object pairs per recording,
+exact depth; `static` is the first lap of the Meridian office, `mix1` and `clutter` are simulated desk scans. Pairs with nothing
+visible in either direction are left out (44, 669 and 682).
+
+| recording | AUC, all points | AUC, visible part | same-object pairs with overlap below 0.5: share that reaches 0.8 on the visible part |
+|---|---|---|---|
+| `static` | 0.904 | 0.903 | 7 % |
+| `mix1` | 0.818 | 0.807 | 9 % |
+| `clutter` | 0.816 | 0.804 | 11 % |
+
+- Between two pieces the visible part separates objects no better: they mostly show different sides of the object.
+- A piece against a whole object record is a different case and is not measured here.
+
 ## 5. False events in still simulated scenes
 
 Nothing moves; every event is wrong. Four desk scenes (clutter, ring, mix2, desk_calib), estimated depth.
