@@ -369,6 +369,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- An object that turned or slid in the jaws no longer smears into two layers after it is set down: its cells, mesh and map points are fitted to the first good view.
 - A `held` event and the `from` of the move after it give the place where the object lay, not where the gripper had already lifted it.
 - Objects nobody touched are no longer taken as carried away after the robot's own gripper passed in front of them.
 - A quick carry by the real arm moves the held object in the live map even when no map frame falls between the grasp and the release.
