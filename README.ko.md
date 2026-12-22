@@ -71,7 +71,7 @@ target/release/pam-arm sysid fit data/servo_trace/<기록>.jsonl
 target/release/pam-arm live --arm <팔>:7755
 ```
 
-모델 파일은 git 밖에 있습니다: `pam-arm models` 가 기본 파이프라인에 필요한 파일과 각 파일을 찾은 곳(`$ONDEVICE_MODELS`, 저장소 `models/`, `C:/ondevice/models` 차례)을 보여 주고, `pam-arm models fetch` 가 없는 파일을 받아 바꿉니다([docs/setup.md](docs/setup.md#3-model-files-arm-meshes-and-sim-objects)). 시뮬 자세한 내용: [docs/sim.md](docs/sim.md). 에이전트 명령: [docs/agent-cli.md](docs/agent-cli.md). 정답 장면과 견주는 물체 기억 벤치(IoU · 정밀도/재현율/F1 · mAP · 위치 AP · 물체마다 크기 오차): [docs/bench.md](docs/bench.md).
+모델 파일은 git 밖에 있습니다: `pam-arm models` 가 기본 파이프라인에 필요한 파일과 각 파일을 찾은 곳(`$ONDEVICE_MODELS`, 저장소 `models/`, `C:/ondevice/models` 차례)을 보여 주고, `pam-arm models fetch` 가 없는 파일을 받아 바꿉니다([docs/setup.md](docs/setup.md#3-model-files-arm-meshes-and-sim-objects)). 시뮬 자세한 내용: [docs/sim.md](docs/sim.md). 에이전트 명령: [docs/agent-cli.md](docs/agent-cli.md). 뷰어 API 와 기억 폴더 파일: [docs/api.md](docs/api.md). 정답 장면과 견주는 물체 기억 벤치(IoU · 정밀도/재현율/F1 · mAP · 위치 AP · 물체마다 크기 오차): [docs/bench.md](docs/bench.md).
 
 ## 결과(시뮬)
 
@@ -90,7 +90,7 @@ target/release/pam-arm live --arm <팔>:7755
 | `kin/` | 손목 D435 가 달린 SO-101 MJCF(`kin/so101/`), 그 기구학, 손목 카메라 모델, IK |
 | `gpu/` | 직접 짠 CUDA 커널: C-RADIOv4, Depth Anything 3 깊이와 책상 평면 맞춤, 시뮬 렌더러(`docs/gpu.md`) |
 | `pipeline/` | `ondevice`: 물체 기억, 점 지도, 장면 그래프, 뷰어 서버 |
-| `slam/`, `common/`, `viewer/sgview/` | 스트림 형식, 공용 조각, 뷰어 페이지 |
+| [`slam/`](slam/README.md), `common/`, [`viewer/sgview/`](viewer/sgview/README.md) | 스트림 형식, 공용 조각, 뷰어 페이지 |
 | `arm/scenes/` | 시뮬 책상(`desk`, `ring`, `mix1`, `mix2`) |
 | `.claude/skills/pam-sim/` | 시뮬 먼저 루프용 Claude Code 스킬 |
 

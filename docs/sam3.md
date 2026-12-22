@@ -34,7 +34,6 @@ Timing (RTX 5070 Ti, 640 × 480, 9 prompts): from features 150–330 ms per fram
 
 | masks from | masks / frame | recall (cap · battery · box · calculator · multi-tap) | other masks | ms / frame |
 |---|---|---|---|---|
-| FastSAM-x (photo) | 13.2 | 18/24 (2/2 · 5/6 · 10/14 · 0/1 · 1/1) | 112 | 61 |
 | "object" | 0 | 0/24 | 0 | 34 |
 | "object", "small object", "item" | 4.8 | 4/24 (2/2 · 0 · 2/14 · 0 · 0) | 44 | 57 |
 | `vocab/sam3_prompts.txt` (9) | 0.7 | 7/24 (0 · 0 · 6/14 · 1/1 · 0) | 0 | 119 |
@@ -81,24 +80,9 @@ The point decoder projects the image side of the first layer once per image, bui
 
 GPU memory in `ondevice`: SAM 3 about 1.8 GB beside the one RADIO pass at 1152².
 
-## Sim gate, FastSAM-x and C-RADIOv4 → SAM 3
+## Sim gate by grid size
 
-`arm/gate.sh desk ring` (identity on; mix1 could not be scanned: the scan path found no reachable poses). found = true objects matched, extra = map objects that match no true object (pieces and ghosts), xy · z = mean position error, names = right names of found, acc · comp · F = map surface accuracy (median), completeness and F-score at 2 cm.
-
-| scene | depth | segmenter | found | extra | xy mm | z mm | names | acc mm | comp 2 cm | F 2 cm |
-|---|---|---|---|---|---|---|---|---|---|---|
-| desk | true | FastSAM-x | 10/10 | 2 | 10 | 8 | 9/10 | 2.0 | 0.994 | 0.997 |
-| desk | true | RADIO → SAM 3 | 8/10 | 3 | 16 | 15 | 8/8 | 2.0 | 0.994 | 0.997 |
-| desk | model | FastSAM-x | 9/10 | 4 | 28 | 22 | 7/9 | 2.2 | 0.976 | 0.964 |
-| desk | model | RADIO → SAM 3 | 10/10 | 3 | 20 | 19 | 8/10 | 2.2 | 0.975 | 0.963 |
-| ring | true | FastSAM-x | 8/10 | 8 | 32 | 9 | 4/8 | 2.1 | 0.965 | 0.982 |
-| ring | true | RADIO → SAM 3 | 8/10 | 10 | 32 | 9 | 4/8 | 2.1 | 0.969 | 0.984 |
-| ring | model | FastSAM-x | 8/10 | 9 | 36 | 22 | 4/8 | 2.5 | 0.769 | 0.816 |
-| ring | model | RADIO → SAM 3 | 7/10 | 15 | 30 | 23 | 3/7 | 2.5 | 0.774 | 0.818 |
-
-Time per frame in these runs (GPU shared with other jobs): RADIO 264–410 ms, point grid 710–1206 ms. The point grid's GPU kernels for one frame take about 360 ms (Nsight Systems, batches of 16 points).
-
-`arm/gate.sh desk clutter` with the 32 × 32 grid (fp32-accumulating RADIO) and the 16 × 16 grid (fp16-accumulating RADIO), 2026-12-22, same columns as above (the memory takes 10 frames a second, so the frames that reach the segmenter differ with its speed):
+`arm/gate.sh desk clutter` with the 32 × 32 grid (fp32-accumulating RADIO) and the 16 × 16 grid (fp16-accumulating RADIO), 2026-12-22 (the memory takes 10 frames a second, so the frames that reach the segmenter differ with its speed). found = true objects matched, extra = map objects that match no true object (pieces and ghosts), xy · z = mean position error, names = right names of found.
 
 | scene | depth | grid | found | extra | xy mm | z mm | names |
 |---|---|---|---|---|---|---|---|

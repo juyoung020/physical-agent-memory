@@ -42,7 +42,7 @@ Servo law each step, per joint: goal g = the newest goal sent at least `latency_
 
 `record-plan` builds the program from the rest pose (`source::REST`) and back, 186 s, 206 keys:
 
-1. rest → the lift pose (`pickcheck::START_DEG`, 3 s);
+1. rest → the lift pose (`START_DEG` in `arm/src/sysid.rs`, 3 s);
 2. three poses with different gravity loads (model degrees, shoulder_pan … wrist_roll): folded high (0, −60, 45, 75, 0), half forward (0, −35, 15, 80, 0), reaching forward (0, −25, −5, 85, 0); in each, shoulder_lift, elbow_flex and wrist_flex step +1.2°, 0, −1.2°, 0 (0.2 s each, held 1 s), so every pose is held after an approach from above and from below;
 3. in the half forward pose, every arm joint: the same steps (shoulder_pan, wrist_roll), a slow ±12° move (2 s, reversing through 4 s), a fast ±6° move (0.7 s), and four ±1.5° reversals of 0.8 s;
 4. in the folded pose, the gripper in the air: a 4° step, a slow open to 60° and close to 5° (the jaws do not touch), a fast 40° ↔ 5°;

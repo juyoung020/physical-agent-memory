@@ -67,7 +67,7 @@ target/release/pam-arm sysid fit data/servo_trace/<trace>.jsonl
 target/release/pam-arm live --arm <arm>:7755
 ```
 
-Model files are not in git: `pam-arm models` lists what the default pipeline needs and where each file was found (`$ONDEVICE_MODELS`, the repository's `models/`, then `C:/ondevice/models`), and `pam-arm models fetch` downloads and converts the missing ones ([docs/setup.md](docs/setup.md#3-model-files-arm-meshes-and-sim-objects)). Simulation details: [docs/sim.md](docs/sim.md). Agent commands: [docs/agent-cli.md](docs/agent-cli.md). Object-memory benchmark against the true scene (IoU, precision/recall/F1, mAP, position AP, size error per object): [docs/bench.md](docs/bench.md).
+Model files are not in git: `pam-arm models` lists what the default pipeline needs and where each file was found (`$ONDEVICE_MODELS`, the repository's `models/`, then `C:/ondevice/models`), and `pam-arm models fetch` downloads and converts the missing ones ([docs/setup.md](docs/setup.md#3-model-files-arm-meshes-and-sim-objects)). Simulation details: [docs/sim.md](docs/sim.md). Agent commands: [docs/agent-cli.md](docs/agent-cli.md). Viewer API and memory files: [docs/api.md](docs/api.md). Object-memory benchmark against the true scene (IoU, precision/recall/F1, mAP, position AP, size error per object): [docs/bench.md](docs/bench.md).
 
 ## Results (simulation)
 
@@ -86,7 +86,7 @@ Depth benchmark on held-out photoreal scenes (default `da3`): objects median 4 m
 | `kin/` | the SO-101 MJCF with the wrist D435 (`kin/so101/`), its kinematics, wrist camera model, IK |
 | `gpu/` | own CUDA kernels: C-RADIOv4, Depth Anything 3 depth and its desk-plane fit, the sim renderer (`docs/gpu.md`) |
 | `pipeline/` | `ondevice`: object memory, point map, scene graph, viewer server |
-| `slam/`, `common/`, `viewer/sgview/` | stream format, shared pieces, viewer pages |
+| [`slam/`](slam/README.md), `common/`, [`viewer/sgview/`](viewer/sgview/README.md) | stream format, shared pieces, viewer pages |
 | `arm/scenes/` | simulated desks (`desk`, `ring`, `mix1`, `mix2`) |
 | `.claude/skills/pam-sim/` | Claude Code skill for the sim-first loop |
 

@@ -64,7 +64,7 @@ Prints the change story (without `pos`) and one JSON line: relation changes per 
 
 ## Results (2026-12-21)
 
-**Twin arm, the real test end to end.** `pam-arm twin` with the real desk (the blue 34 × 13 mm cap at (258, −10) mm), the live client (`pam-arm --live --arm 127.0.0.1:17755 --depth cam`) into `ondevice --serve`, no sweep: the map starts empty. Then `pam-arm pick-real` (removed on 2026-12-22, `pam-arm move` replaced it) `258 -10 --shape cup --d 34 --h 13 --name cap --place 200 -10 --mem <live memory> --go`, which looks at the pick spot first, picks, carries, sets down, looks at the place spot and goes home (docs/real-arm.md). The change story of the cap (`sgcheck`, seconds from the first event):
+**Twin arm, the real test end to end.** `pam-arm twin` with the real desk (the blue 34 × 13 mm cap at (258, −10) mm), the live client (`pam-arm --live --arm 127.0.0.1:17755 --depth cam`) into `ondevice --serve`, no sweep: the map starts empty. Then the arm looks at the pick spot, picks the cap, carries it to (200, −10) mm, sets it down, looks at it there and goes home. The change story of the cap (`sgcheck`, seconds from the first event):
 
 | t (s) | event |
 |---|---|
