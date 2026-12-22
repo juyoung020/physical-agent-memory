@@ -38,6 +38,9 @@ void linear_res(cudaStream_t s, const __half* x, int M, int K, const __half* w, 
 void conv(cudaStream_t s, const __half* in, int B, int H, int W, int C, const __half* w, const float* b, int Co, int k, int stride, int pad,
           __half* out, int act = 0);
 // 2x2 보폭 2 역합성곱(NHWC): w [(dy*2+dx)*Co + co][C]. skip(출력 크기 NHWC) 을 더한 뒤 act
+// 2× 올림 합성곱(출력 32 채널) 결과를 쓰지 않고 하이퍼네트워크 벡터 hyper [B][4][32] 와 바로 내적: masks [B][4][(2H)·(2W)] f32 의 k0..3 번
+void deconv2_mask(cudaStream_t s, const __half* in, int B, int H, int W, int C, const __half* w, const float* b, const __half* skip, int act,
+                  bool skip_bcast, const __half* hyper, int k0, float* masks);
 void deconv2(cudaStream_t s, const __half* in, int B, int H, int W, int C, const __half* w, const float* b, int Co, __half* out,
              const __half* skip = nullptr, int act = 0, bool skip_bcast = false);
 

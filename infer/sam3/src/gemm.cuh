@@ -103,6 +103,29 @@ struct EDeconv {
   }
 };
 
+// 2× 올림 합성곱(출력 32 채널)의 결과를 쓰지 않고 바로 마스크로: 출력 화소마다 v = f16(act(acc + 편향 + skip)) 32 채널을
+// 하이퍼네트워크 벡터 hyper[z][k][32](k = k0..3)와 내적해 masks[z][k][화소](f32)에 씀. 타일 열(GBN 128) = 하위 화소 4 × 채널 32 라
+// 워프 하나가 하위 화소 하나의 32 채널을 다 들고 있고, 한 행의 32 채널은 같은 g 의 레인 4 개에 나뉘어 있어 그 넷만 더하면 됨
+struct EDeconvMask {
+  float* masks;
+  int W;
+  int64_t zm;  // masks 배치 간격
+  const float* bias;
+  const __half* skip;
+  int64_t zs;
+  int act;
+  const __half* hyper;  // [z][4][32]
+  int k0;
+};
+template <class EP>
+struct IsRowDot {
+  static constexpr bool value = false;
+};
+template <>
+struct IsRowDot<EDeconvMask> {
+  static constexpr bool value = true;
+};
+
 // ---- 커널 ----
 constexpr int GBM = 128, GBN = 128, GBK = 32, GST = 3, GPAD = 8, GLD = GBK + GPAD;
 constexpr int GSMEM = GST * (GBM + GBN) * GLD * 2;
@@ -225,17 +248,52 @@ __global__ void __launch_bounds__(256) k_gemm(int M, int N, int K, AL A, const _
       }
   }
   const int g = lane >> 2, t = lane & 3;
+  if constexpr (IsRowDot<EP>::value) {
+    // 워프 wn = 하위 화소(dy, dx), 레인 (g, t) 가 행 g · g + 8 의 채널 nt·8 + 2t + {0, 1} 을 들고 있음
+    const int dy = wn >> 1, dx = wn & 1;
+    const __half* hy = ep.hyper + int64_t(z) * 128;
+    const int64_t A = int64_t(4) * M;
 #pragma unroll
-  for (int mt = 0; mt < 4; ++mt)
+    for (int mt = 0; mt < 4; ++mt)
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-      const int n = bn + wn * 32 + nt * 8 + 2 * t;
-      if (n >= N) continue;
-      const bool two = n + 1 < N;
-      const int m0 = bm + wm * 64 + mt * 16 + g;
-      if (m0 < M) ep(z, m0, n, acc[mt][nt][0], acc[mt][nt][1], two);
-      if (m0 + 8 < M) ep(z, m0 + 8, n, acc[mt][nt][2], acc[mt][nt][3], two);
-    }
+      for (int hr = 0; hr < 2; ++hr) {
+        const int m = bm + wm * 64 + mt * 16 + g + hr * 8;
+        const int y = m / ep.W, x = m - (m / ep.W) * ep.W;
+        const int64_t px = int64_t(2 * y + dy) * (2 * ep.W) + 2 * x + dx;
+        float d[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+          for (int q = 0; q < 2; ++q) {
+            const int co = nt * 8 + 2 * t + q;
+            float v = acc[mt][nt][hr * 2 + q] + ep.bias[co];
+            if (ep.skip && m < M) v += __half2float(ep.skip[z * ep.zs + px * 32 + co]);
+            const float u = __half2float(__float2half_rn(act_apply(v, ep.act)));
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+              if (k >= ep.k0) d[k] += __half2float(hy[k * 32 + co]) * u;
+          }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          d[k] += __shfl_xor_sync(0xffffffffu, d[k], 1);
+          d[k] += __shfl_xor_sync(0xffffffffu, d[k], 2);
+        }
+        if (t == 0 && m < M)
+          for (int k = ep.k0; k < 4; ++k) ep.masks[z * ep.zm + k * A + px] = d[k];
+      }
+  } else {
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt)
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        const int n = bn + wn * 32 + nt * 8 + 2 * t;
+        if (n >= N) continue;
+        const bool two = n + 1 < N;
+        const int m0 = bm + wm * 64 + mt * 16 + g;
+        if (m0 < M) ep(z, m0, n, acc[mt][nt][0], acc[mt][nt][1], two);
+        if (m0 + 8 < M) ep(z, m0 + 8, n, acc[mt][nt][2], acc[mt][nt][3], two);
+      }
+  }
 }
 
 extern bool g_acc16;  // F16 누산 옵션(Sam3::Options::f16_accum)

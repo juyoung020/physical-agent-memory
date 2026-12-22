@@ -57,7 +57,7 @@ Timing (RTX 5070 Ti, 640 × 480, 9 prompts): from features 150–330 ms per fram
 
 Every 20 keyframes and at the end `ondevice` logs the mean time per keyframe of each stage: RADIO (backbone and adaptor heads, GPU time), SAM 3 (image side, point decoding, NMS and the kept masks at photo size), names and identity. `sam3_run` prints the SAM 3 split per frame and `vit_dump` the RADIO split.
 
-Replays of the four desk recordings (RTX 5070 Ti, nothing else on the GPU, no per-frame tracking pass): RADIO 115 ms (backbone 97, adaptor heads 18), SAM 3 350 ms (image side 8, 1024-point decoding 332, NMS and masks 10), names and identity 8 ms. With 16 × 16 points SAM 3 takes 98 ms.
+Replays of the four desk recordings (RTX 5070 Ti, nothing else on the GPU, no per-frame tracking pass): RADIO 115 ms (backbone 97, adaptor heads 18), SAM 3 310 ms (image side 9, 1024-point decoding 288, NMS and masks 13), names and identity 8 ms. With 16 × 16 points SAM 3 takes 98 ms.
 
 ### Point grid size
 
@@ -77,7 +77,7 @@ RADIO at 1152², same GPU, idle: 114 ms a frame (GPU: backbone 98 ms, the three 
 
 ### Point-grid kernels
 
-The point decoder projects the image side of the first layer once per image, builds the grid tokens once, checks stability only for masks past the IoU threshold and decodes the kept masks again instead of storing every candidate. The image tokens' layer norm, f32 residual copy and position add run as one kernel, and so do the upscaling layer norm and GELU; their output is byte-identical to the separate kernels (32 × 32, idle RTX 5070 Ti: 378 → 352 ms a frame). Batches of 32 points give the same bytes in 319 ms with 0.4 GB more GPU memory (5 % on an RTX 3060).
+The point decoder projects the image side of the first layer once per image, builds the grid tokens once, checks stability only for masks past the IoU threshold and decodes the kept masks again instead of storing every candidate. The image tokens' layer norm, f32 residual copy and position add run as one kernel, and so do the upscaling layer norm and GELU; their output is byte-identical to the separate kernels (32 × 32, idle RTX 5070 Ti: 378 → 352 ms a frame). For the grid the decoder makes only the three multimask outputs (no single-mask output, object score or object pointer), computes the hypernetwork vectors first and lets the second 2× upscaling write the masks directly: its epilogue dots each output pixel's 32 channels with the hypernetwork vectors instead of writing the 288² × 32 map (`deconv2_mask`). The masks stay byte-identical on the 10 marked frames, and the 1024-point decoding takes 282 ms instead of 327. Batches of 32 points give the same bytes in 319 ms with 0.4 GB more GPU memory (5 % on an RTX 3060).
 
 GPU memory in `ondevice`: about 4.7 GB with RADIO → SAM 3 (SAM 3 about 1.8 GB, the 1152 RADIO pass and the identity RADIO pass the rest), 1.9 GB with FastSAM-x.
 

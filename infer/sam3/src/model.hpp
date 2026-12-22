@@ -80,7 +80,8 @@ class Net {
   // SAM 마스크 디코더: emb [B,5184,256] (null = trk2 를 B 번), dense [B,5184,256] (null = no_mask)
   // tokens [B,8,256] (null = 점 없음 토큰 tok_ 를 B 번): 점 프롬프트는 point_tokens 로 만든다
   // emb_one: emb 가 사진 하나(B 개 모두 같음, dense 없음) → 첫 층의 사진 쪽 투영을 한 번만
-  DecOut sam_decode(int B, const __half* emb, const __half* dense, const __half* tokens = nullptr, bool emb_one = false);
+  // multi: 다중 마스크(토큰 1–3)만 냄(점 격자). 마스크 0 · 물체 점수 · 물체 포인터는 계산하지 않음(그 자리 값은 쓰지 않은 채)
+  DecOut sam_decode(int B, const __half* emb, const __half* dense, const __half* tokens = nullptr, bool emb_one = false, bool multi = false);
   // 점 프롬프트(양성 점 하나씩, 1008 판 화소 좌표 xy[B][2]) → 디코더 토큰 [B,8,256] f16 (장치 out)
   void point_tokens(int B, const float* xy, __half* out);
   // 점 · 상자 과제(SAM1 과제)의 사진 임베딩: trk2 + no_memory_embedding → out [5184,256]
