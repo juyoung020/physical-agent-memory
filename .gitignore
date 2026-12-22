@@ -1,8 +1,8 @@
 /target/
-/models/
-data/
+/models
+data
 memory_store/
 *.onnx
 __pycache__/
-/kin/so101/assets/
+/kin/so101/assets
 /kin/so101/*.base*mm.xml
