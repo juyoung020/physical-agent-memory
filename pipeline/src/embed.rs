@@ -109,7 +109,7 @@ pub const NAME_MARGIN: f32 = 0.003;
 pub const STRUCTURAL: [&str; 4] = ["floor", "wall", "ceiling", "baseboard"];
 /// SigLIP2 의 글 · 사진 한 쌍 확률 p = sigmoid(SCALE · cos + LOGIT_BIAS) (체크포인트 logit_bias)
 pub const LOGIT_BIAS: f32 = -16.766876;
-/// 구조물로 보는 가장 낮은 p(docs/search_direct.md "구조물 판정용 최소 단어": 바닥 · 벽 조각 0.87 맞춤, 물체 59 개 중 0 개를 구조물로)
+/// 구조물로 보는 가장 낮은 p(바닥 · 벽 조각 0.87 맞춤, 물체 59 개 중 0 개를 구조물로)
 pub const STRUCT_MIN_P: f32 = 0.003;
 
 /// 이름 목록과 그 글 벡터(`--vocab`): PC 에서 `sgview --encode-vocab` 로 한 번 만들어 둔 파일이라 글 인코더 없이 쓴다

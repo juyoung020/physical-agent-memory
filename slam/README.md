@@ -4,7 +4,7 @@ RTAB-Map 0.24.2 에서 우리 설정(`slam/rtabmap_pi.ini`)이 지나가는 경�
 
 - 명령줄과 출력은 C++ 원본(RTAB-Map 0.24.2 연결 프로그램)과 같았다. PC(x86)에서 같은 입력·설정이면 스트림, 보낸 위치(`--poses`), 최종 지도 위치(`--final-poses`), 장면별 판단(`--stats`)이 바이트까지 같다.
 - 속도는 원본의 약 2.2 – 2.3 배(PC WSL, fr1 책상 268 장/초, 복도 232 장/초). 본 스레드 계산이 장면당 2.8 – 3.1 ms 다.
-- 인자·스트림 형식·좌표 약속: [docs/bridge.md](../docs/bridge.md). 보드 설치: [docs/board_bridge.md](../docs/board_bridge.md).
+- 인자: `ondevice slam --help`. 스트림 형식·좌표 약속: `slam/src/stream.rs`.
 - 보드도 같은 `ondevice --slam` 으로 돈다(D435 입력은 rsdriver).
 
 ## 모듈
@@ -31,14 +31,6 @@ RTAB-Map 0.24.2 에서 우리 설정(`slam/rtabmap_pi.ini`)이 지나가는 경�
 난수(`rand()` · `std::random_device`)는 프로세스 하나에 하나인 `register::SharedRng` 를 모든 모듈이 원본과 같은 순서로 쓴다.
 
 ## 검증
-
-기록은 [docs/performance_log.md](../docs/performance_log.md) 의 다음 절에 있다.
-
-- "SLAM Rust 이식: 단어 사전(FLANN) · 입출력" — 단어 사전, 입출력, 특징점, 루프 클로저 단계, 그래프 최적화를 조각마다 원본과 비트 비교.
-- "SLAM Rust 이식: 위치 추적(OdometryF2F + RegistrationVis)" — 장면마다 위치 · 공분산까지 비트 비교.
-- "SLAM Rust 이식: 연결 프로그램 전체(slam_bridge ↔ rtab_bridge)" — C++ 원본과 녹화 셋 전체 스트림 바이트 비교와 시간.
-- "SLAM Rust 이식: 루프 클로저 검증 넓히기 · 속도" — 반복 · 새 지도 상황과 `getGraph`.
-- "Rust 위치 프로그램(slam_bridge) 통합 재검증 · 읽기 스레드 특징점 · kd-나무 짓기" — 18 개 입력(원래 녹화 3 개 + 장면 빠짐 · 검은 장면 · 다시 잡기 · 새 지도 · 리셋 상황 15 개)에서 기본 설정과 정확한 kNN 모두 18/18 바이트 동일.
 
 - 실제 연구실 녹화 `data/real/lab1126`(트롤리 D435 10 Hz, 608 초, 정지 150 초 뒤 3 층 연구실 방들을 돌아 처음 자리 옆으로)를 LiDAR 정답과 견줌. 정답 = 같은 녹화의 VLP-16 스캔을 2026-11-25 LiDAR 지도(3 층)에 스캔마다 맞춘 경로와 `calib_refined.yaml` 의 LiDAR → 컬러 광학 변환(`data/real/lab1126/lidar/traj.txt`, 만든 법과 지도 · 물체까지 재는 벤치는 [docs/realbench.md](../docs/realbench.md)). 찍은 속도 재생(`--rate 1`, 지도 스레드)에서 물체 기억이 쌓는 장면 위치(스트림의 기준 노드 × 최종 노드, 지도 제외 장면 뺌)를 SE(3) 로 맞춘 결과:
 

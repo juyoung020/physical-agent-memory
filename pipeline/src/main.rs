@@ -1,7 +1,7 @@
 //! 손카메라 영상 + 포즈 → 점유 지도·3D 점 지도·물체 기억·씬그래프(방·엣지) → 기억 폴더(view.json, sgview 가 읽음).
 //!
 //!   ondevice --tum data/tum/<seq> --out data/memory/<name> [--seg <분할 모델>(PC RADIO → SAM 3 모델 폴더 models/sam3, 보드 ObjectSAM)] [--embed radio|off] [--vocab <이름 표>] [--every 5] [--conf 0.35] [--live 1] [--no-skip] [--loop]
-//!   ondevice --slam "<위치 인자>" --out <dir> [--serve "<포트> [뷰어 인자]" [--save-every S]] ...   (위치 프로그램을 같은 프로세스에서, docs/bridge.md)
+//!   ondevice --slam "<위치 인자>" --out <dir> [--serve "<포트> [뷰어 인자]" [--save-every S]] ...   (위치 프로그램을 같은 프로세스에서)
 //!   ondevice --stream <파일|-> --out <dir> ...   (녹화한 장면 스트림)
 //!   ondevice slam <위치 인자> · ondevice view <기억 폴더> [뷰어 인자]
 //!

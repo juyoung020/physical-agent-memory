@@ -2,7 +2,7 @@
 //! (12 heads × 64, GELU tanh, LayerNorm eps 1e-6, no attention mask) → final LayerNorm on the last token → head (Linear).
 //! Weights are read from `text_model_fp16.onnx` on the first query (initializers; matrices stored [in, out]) and kept as f16;
 //! the 256000-row token table stays in the file and only the rows a query uses are read.
-//! Output is `pooler_output` (not normalised), matching ONNX Runtime within f32 rounding (docs/npu_models.md "글 인코더").
+//! Output is `pooler_output` (not normalised), matching ONNX Runtime within f32 rounding.
 use rayon::prelude::*;
 use std::path::Path;
 

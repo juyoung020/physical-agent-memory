@@ -1,5 +1,5 @@
 //! 루프 · 재위치 신경망 경로 확인 · 벤치(PC). 파이썬 기준 자료(저장소 밖 일회성 스크립트가 만든 .npy · .tsv)와
-//! Rust 결과를 견주고, TUM 재생으로 후보 찾기 Recall · 검증 성공률을 잰다. 만드는 법은 docs/loop_closure_npu.md.
+//! Rust 결과를 견주고, TUM 재생으로 후보 찾기 Recall · 검증 성공률을 잰다.
 //!
 //! cargo run --release -p slam --features onnx --example lc_bench -- <명령> …
 //!   xfeat-post <vb>                 원본 신경망 출력(maps/*.npy) → Rust 후처리 · 짝 = 파이썬 원본과 비교

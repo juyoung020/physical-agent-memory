@@ -1,12 +1,12 @@
 //! `ondevice --help`: 명령 · 인자 전부를 한 화면에(인자를 고치면 여기도 함께 고친다)
 
 pub const HELP: &str = "\
-ondevice: object memory, point map and viewer from a camera stream (docs/setup.md, docs/bridge.md)
+ondevice: object memory, point map and viewer from a camera stream (docs/setup.md)
 
 USAGE
   ondevice --stream <file|-> --out <dir> [options]     scene stream (MMF1) from a file or a pipe (pam-arm)
   ondevice --tum <folder> --out <dir> [options]        TUM RGB-D folder
-  ondevice --slam \"<slam args>\" --out <dir> [options]  run the tracker in the same process (docs/bridge.md)
+  ondevice --slam \"<slam args>\" --out <dir> [options]  run the tracker in the same process (ondevice slam --help)
   ondevice view <memory dir> [viewer args]             viewer server only
   ondevice slam <slam args>                            tracker only
   ondevice --embed-check <model> <photo dir> <vector file>  check photo vectors on the NPU (board)
