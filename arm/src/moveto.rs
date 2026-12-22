@@ -485,15 +485,14 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
     pl.add(&format!("O{} {}", o.id, o.name), &tp, c0, 0.0).map_err(bad)?;
     pl.add(&format!("O{} {} (placed)", o.id, o.name), &tp, c0, 0.0).map_err(bad)?;
     let others: Vec<&Obj> = objs.iter().filter(|b| b.id != o.id && !skipped.contains(&format!("O{} {}", b.id, b.name))).collect();
-    // 쉬는 집게 끝에서 REST_NEAR 안에 가운데가 있는 둘레 물체 하나(가장 가까운 것)
+    // 쉬는 집게 끝에서 REST_NEAR 안에 가운데가 있는 물체 하나(가장 가까운 것, 옮길 대상 = 0 도 포함: 쉬는 집게 옆 물체를 옮길 때)
     let rest_tip = robot.tcp(&model_q(&robot, &REST)).p;
-    let rest_near = others
-        .iter()
-        .enumerate()
+    let rest_near = std::iter::once((0, o))
+        .chain(others.iter().enumerate().map(|(k, b)| (k as i32 + 2, *b)))
         .map(|(k, b)| (k, (b.c[0] - rest_tip[0]).hypot(b.c[1] - rest_tip[1])))
         .filter(|x| x.1 < REST_NEAR)
         .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map_or(-1, |x| x.0 as i32 + 2);
+        .map_or(-1, |x| x.0);
     for (m, b) in sc.objs[1..].iter().zip(&others) {
         add(&mut pl, &format!("O{} {}", b.id, b.name), m).map_err(bad)?;
     }
