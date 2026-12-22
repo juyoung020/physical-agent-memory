@@ -1067,7 +1067,8 @@ static void sweep_one(Ctx& c, const std::vector<Object>& objs, const pp_path& P,
   r.who = -3;
   r.segment = -1;
   int nq = c.g().nq;
-  if (P.n < 1 || !P.q || nq > PP_MAXQ) {
+  // 숫자가 아닌 값은 거리 비교가 모두 거짓이라 "닿지 않음"으로 나온다
+  if (P.n < 1 || !P.q || nq > PP_MAXQ || !std::all_of(P.q, P.q + (size_t)P.n * nq, [](double x) { return std::isfinite(x); })) {
     r.status = PP_BAD_INPUT;
     snprintf(r.reason, sizeof r.reason, "잘못된 입력 (경유점 %d)", P.n);
     return;

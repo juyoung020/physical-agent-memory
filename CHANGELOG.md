@@ -413,6 +413,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- The collision check of a path refuses joint values that are not finite numbers; it answered "no collision" for them.
 - Points of a mat no longer belong to the objects standing on it, and pieces of the mat no longer become objects.
 - The map knows a carried object's place right after its release: it goes along with the jaw that pushes it to the fixed pad while closing, and stands upright on the desk again when let go.
 - Objects that are still there are no longer taken as removed after a view was moved against the others: views go in at the arm's own poses.
