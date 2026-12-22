@@ -134,8 +134,8 @@ The regrouping map misses 11 changes and makes 21 false ones in all four draws.
 - **A moved object starts a new record**: a chair and three trash cans, moved in view or not. The places can count as "removed" and "added".
 - **Alike objects side by side become one.** One mask covers parts of two equal computers, their records are joined, and one counts as gone.
 - **Parts of large furniture stand as objects.** On the arm's desk, too, this map has more second records than the object map.
-- **A removed computer, box and vase go unnoticed**: a wrong "moved" is claimed beside the computer, the box sits in its neighbour's record,
-  and the vase was only seen beyond 4 m, where detections are not used (likely cause).
+- **A removed computer, box and vase do not count as found.** The map clears the computer and the vase, but the computer's place was 0.36 m
+  off, and a second record of the plant beside the vase stands in for it. The box shares one record with the binder and the box beside it.
 - **The probabilities are too sure of themselves**: a picture seen again counts as new evidence.
 - **Every number above comes from one simulated office.**
 
