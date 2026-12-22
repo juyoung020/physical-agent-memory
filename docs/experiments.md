@@ -259,6 +259,40 @@ Trash cans 1757, 1763 and 1764 are the same product. An arm that can look at the
 
 Setting: offline partition of tracklets (not the live map), stored masks, curves fitted on lap 1 only.
 
+### How often a visible object has a mask, and what the false "added" are
+
+Share of map frames in which a visible scored object has a mask of its own (at least half of the mask on it) in what the front end hands to the map. `static`, first lap. The map takes masks up to 4 m.
+
+| visible pixels | 400–800 | –1,600 | –3,200 | –6,400 | –12,800 | –25,600 | more | all |
+|---|---|---|---|---|---|---|---|---|
+| within 4 m | 0.40 (187) | 0.69 (276) | 0.77 (471) | 0.75 (598) | 0.83 (434) | 0.87 (187) | 0.76 (102) | 0.74 |
+| any distance | 0.07 (1078) | 0.19 (1008) | 0.41 (911) | 0.62 (725) | 0.72 (508) | 0.76 (213) | 0.70 (111) | 0.37 |
+
+In brackets: visible object-frames. Within 4 m only objects under 800 pixels are found clearly less often. The low rates over all distances come mostly from the range limit.
+
+**Does the front end drop the better mask?** Counted on the same frames, 4,554 visible object-frames:
+
+| | object-frames |
+|---|---|
+| kept mask on the object, no clearly better one dropped | 1,673 |
+| kept mask on the object, a dropped one better by more than 0.1 IoU | 22 |
+| only dropped masks on it, at least one with IoU 0.5 or more | 1,365 |
+| only dropped masks on it, all below IoU 0.5 | 300 |
+| no mask mostly on it | 1,194 |
+
+Within 4 m the front end drops the only good mask in 1–2 % of the object-frames; beyond 4 m in 57–59 %. Of 609 kept masks that lie on no single object, 1 contained a good dropped mask of a scored object. Masks over several things come from the segmentation.
+
+**False "added" without a scored object** (offline partition of tracklets, run c9, 4 cases, each in both dynamic sequences), judged by photo:
+
+| first map frame | photo | ground truth under the mask |
+|---|---|---|
+| 879 | papers and a binder on a filing cabinet, loose mask with floor behind | background 48 %, appliance 24 %, binder 15 %, box 11 % |
+| 643 | one or two books in a dark shelf | shelf 20 %, books 17, 15, 14, 12 % |
+| 597 | sunlit patch of floor under a table | background 81 %, table 19 % |
+| 130 | group of books on a shelf | one book 43 %, shelf and other books |
+
+Three of the four are real things that no single scored object matches; the floor patch is an error. In the frames looked at, no other mask lay inside these masks.
+
 ## 5. False events in still simulated scenes
 
 Nothing moves; every event is wrong. Four desk scenes (clutter, ring, mix2, desk_calib), estimated depth.
