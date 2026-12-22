@@ -368,6 +368,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- A quick carry by the real arm moves the held object in the live map even when no map frame falls between the grasp and the release.
 - Holding an object lifts only that object's points from the point map; the neighbours and desk around it no longer vanish into a hole.
 - The live map holds the object `pam-arm move` was told to move (frame flag `GRASP_MEM_ID` with its memory id) instead of the object nearest the gripper tip: moving a tube was recorded as moving the tape roll beside it.
 - One observation no longer moves a map object sideways by more than half its size: a toothpaste tube's object was pushed 59 mm into the gap beside it, the tube came back as a second object and the gripper closed on nothing.
