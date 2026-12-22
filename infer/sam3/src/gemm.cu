@@ -50,6 +50,14 @@ void conv(cudaStream_t s, const __half* in, int B, int H, int W, int C, const __
   gemm_launch(s, M, Co, K, B, a, w, K, 0, e);
 }
 
+void deconv2_mask(cudaStream_t s, const __half* in, int B, int H, int W, int C, const __half* w, const float* b, const __half* skip, int act,
+                  bool skip_bcast, const __half* hyper, int k0, float* masks) {
+  count_launch();
+  ARow a{in, C, int64_t(H) * W * C};
+  EDeconvMask e{masks, W, int64_t(4) * 4 * H * W, b, skip, skip_bcast ? 0 : int64_t(4) * H * W * 32, act, hyper, k0};
+  gemm_launch(s, H * W, 4 * 32, C, B, a, w, C, 0, e);
+}
+
 void deconv2(cudaStream_t s, const __half* in, int B, int H, int W, int C, const __half* w, const float* b, int Co, __half* out,
              const __half* skip, int act, bool skip_bcast) {
   count_launch();

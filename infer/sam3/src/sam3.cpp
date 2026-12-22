@@ -617,7 +617,7 @@ void Sam3::everything(const float* feat, int w, int h, const AmgOpts& a, std::ve
   for (int p0 = 0; p0 < n_pts; p0 += B) {
     const int b = std::min(B, n_pts - p0);
     G("amg:" + std::to_string(p0) + ":" + std::to_string(b), [&] {
-      net_->sam_decode(b, amg_emb_, nullptr, grid_tok_ + size_t(p0) * 8 * 256, true);
+      net_->sam_decode(b, amg_emb_, nullptr, grid_tok_ + size_t(p0) * 8 * 256, true, true);
       amg_stats(st_.get(), net_->dec_buffers().masks, net_->dec_buffers().iou, iou_logit, b * 4, 288, 288, h, w, a.stability_offset, amg_st_);
     });
     const DecOut d = net_->dec_buffers();
@@ -656,7 +656,7 @@ void Sam3::everything(const float* feat, int w, int h, const AmgOpts& a, std::ve
     const int b = int(std::min<size_t>(B, keep.size() - i0));
     for (int j = 0; j < b; ++j)
       S3_CUDA(cudaMemcpyAsync(ptok_ + size_t(j) * 8 * 256, grid_tok_ + size_t(keep[i0 + j]->p) * 8 * 256, 8 * 256 * 2, cudaMemcpyDeviceToDevice, st_.get()));
-    G("amg-keep:" + std::to_string(b), [&] { net_->sam_decode(b, amg_emb_, nullptr, ptok_, true); });
+    G("amg-keep:" + std::to_string(b), [&] { net_->sam_decode(b, amg_emb_, nullptr, ptok_, true, true); });
     const DecOut d = net_->dec_buffers();
     for (int j = 0; j < b; ++j)
       S3_CUDA(cudaMemcpyAsync(lr_ + (i0 + j) * A, d.masks + (size_t(j) * 4 + keep[i0 + j]->k) * A, A * 4, cudaMemcpyDeviceToDevice, st_.get()));

@@ -786,7 +786,7 @@ void Net::point_tokens(int B, const float* xy, __half* out) {
 
 void Net::sam1_embed(__half* out) { add_f16(s_, trk2, no_mem_, out, int64_t(N_) * 256, 256); }
 
-DecOut Net::sam_decode(int B, const __half* emb, const __half* dense, const __half* tokens, bool emb_one) {
+DecOut Net::sam_decode(int B, const __half* emb, const __half* dense, const __half* tokens, bool emb_one, bool multi) {
   S3_CHECK(B >= 1 && B <= o_.max_objs, "sam_decode: B=%d", B);
   const size_t mk = work_.mark();
   const int N = kTok, C = 256, R = B * N;
@@ -848,29 +848,35 @@ DecOut Net::sam_decode(int B, const __half* emb, const __half* dense, const __ha
   to_f32(s_, q16, q32, int64_t(B) * 8 * C);
   tattn(X + "final_attn_token_to_image", qp, 8, kp, keys, N, B, q32, true);
   layernorm(s_, q32, q16, f(X + "layer_norm_final_attn.weight"), f(X + "layer_norm_final_attn.bias"), B * 8, C, 1e-5f);
-  // 올림 + 마스크
+  // 올림 + 마스크. 하이퍼네트워크 벡터를 먼저 만들고, 점 격자(multi)는 두 번째 올림을 쓰지 않고 바로 마스크로(deconv2_mask)
   __half* u1 = work_.get<__half>(size_t(B) * 144 * 144 * 64);
   __half* u1b = work_.get<__half>(size_t(B) * 144 * 144 * 64);
-  __half* u2 = work_.get<__half>(size_t(B) * 82944 * 32);
   __half* hyper = work_.get<__half>(size_t(B) * 4 * 32);
-  deconv2(s_, keys, B, 72, 72, C, hdeconv(M + "upscale_conv1.weight"), f(M + "upscale_conv1.bias"), 64, u1, trk_s1, ACT_NONE, true);
-  layernorm_gelu(s_, u1, u1b, f(M + "upscale_layer_norm.weight"), f(M + "upscale_layer_norm.bias"), B * 144 * 144, 64, 1e-6f);
-  deconv2(s_, u1b, B, 144, 144, 64, hdeconv(M + "upscale_conv2.weight"), f(M + "upscale_conv2.bias"), 32, u2, trk_s0, ACT_GELU, true);
-  for (int i = 0; i < 4; ++i) {
+  const int m0 = multi ? 1 : 0;
+  for (int i = m0; i < 4; ++i) {
     const std::string H = M + "output_hypernetworks_mlps." + std::to_string(i) + ".";
     mlp3(H + "proj_in|" + H + "layers.0|" + H + "proj_out", q16 + (2 + i) * C, C, 8 * C, 1, B, 32, hyper + i * 32, false, 32, 128);
   }
-  {
+  deconv2(s_, keys, B, 72, 72, C, hdeconv(M + "upscale_conv1.weight"), f(M + "upscale_conv1.bias"), 64, u1, trk_s1, ACT_NONE, true);
+  layernorm_gelu(s_, u1, u1b, f(M + "upscale_layer_norm.weight"), f(M + "upscale_layer_norm.bias"), B * 144 * 144, 64, 1e-6f);
+  if (multi) {
+    deconv2_mask(s_, u1b, B, 144, 144, 64, hdeconv(M + "upscale_conv2.weight"), f(M + "upscale_conv2.bias"), trk_s0, ACT_GELU, true, hyper, m0,
+                 dec_masks_);
+  } else {
+    __half* u2 = work_.get<__half>(size_t(B) * 82944 * 32);
+    deconv2(s_, u1b, B, 144, 144, 64, hdeconv(M + "upscale_conv2.weight"), f(M + "upscale_conv2.bias"), 32, u2, trk_s0, ACT_GELU, true);
     Gemm g{hyper, 32, 128, u2, 32, int64_t(82944) * 32, dec_masks_, 82944, int64_t(4) * 82944};
     g.c_f32 = true;
     gemm(s_, 4, 82944, 32, B, g);
   }
   mlp3(M + "iou_prediction_head.proj_in|" + M + "iou_prediction_head.layers.0|" + M + "iou_prediction_head.proj_out", q16 + C, C, 8 * C, 1, B, 4,
        dec_iou_, true, 4, 4);
-  mlp3(M + "pred_obj_score_head.proj_in|" + M + "pred_obj_score_head.layers.0|" + M + "pred_obj_score_head.proj_out", q16, C, 8 * C, 1, B, 1,
-       dec_obj_, true, 1, 1);
-  mlp3(TM + "object_pointer_proj.proj_in|" + TM + "object_pointer_proj.layers.0|" + TM + "object_pointer_proj.proj_out", q16 + 2 * C, C, 8 * C, 4,
-       B, C, dec_ptr_, true, C, 4 * C);
+  if (!multi) {
+    mlp3(M + "pred_obj_score_head.proj_in|" + M + "pred_obj_score_head.layers.0|" + M + "pred_obj_score_head.proj_out", q16, C, 8 * C, 1, B, 1,
+         dec_obj_, true, 1, 1);
+    mlp3(TM + "object_pointer_proj.proj_in|" + TM + "object_pointer_proj.layers.0|" + TM + "object_pointer_proj.proj_out", q16 + 2 * C, C, 8 * C, 4,
+         B, C, dec_ptr_, true, C, 4 * C);
+  }
   work_.reset(mk);
   return {dec_masks_, dec_iou_, dec_obj_, dec_ptr_};
 }
