@@ -935,6 +935,8 @@ pub struct Memory {
     fast_gone: FastSet<u32>,
     /// 물체가 떠난 자리(시각, 중심, 크기): 옮겨짐 잇기의 옛 자리 · 집게가 쥐어 든 자리. 그 뒤 그 자리에 처음 보인 납작한 조각은 드러난 받침 면([`exposed_support`])
     vacated: Vec<(f64, V3, V3)>,
+    /// 자리마다의 바닥 높이(고정 팔의 책상)
+    pub floor: crate::floor::Floor,
     /// 지금 처리하는 장면의 시각(자세가 바뀐 때)
     pub clock: f64,
     /// 놓은 물체를 본 자리에 맞춘 일이 있었나(뷰어 판을 바로 내게)
@@ -953,7 +955,7 @@ pub struct Memory {
 
 impl Memory {
     pub fn new(vox: f64, sup: f64) -> Memory {
-        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), fast_gone: FastSet::default(), vacated: vec![], clock: 0.0, settled: false, owns: vec![], now: 0.0, intr_bg: None, desk: None, hold_seq: 0 }
+        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), fast_gone: FastSet::default(), vacated: vec![], floor: Default::default(), clock: 0.0, settled: false, owns: vec![], now: 0.0, intr_bg: None, desk: None, hold_seq: 0 }
     }
 
     /// objs 자리가 바뀐 뒤(지우기) id → 자리 표를 다시

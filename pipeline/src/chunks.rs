@@ -719,7 +719,7 @@ impl ChunkMap {
     }
 
     /// 임자(own)가 있는 점을 떼어 (세계 자리, 색, 임자)로 돌려준다: 쌓는 청크의 TSDF 칸도 함께 비운다
-    pub fn take(&mut self, own: impl Fn(&V3) -> Option<u32>) -> Vec<(V3, [u8; 3], u32)> {
+    pub fn take<T>(&mut self, own: impl Fn(&V3) -> Option<T>) -> Vec<(V3, [u8; 3], T)> {
         let out: Vec<_> = self.points().into_iter().filter_map(|(p, c)| own(&p).map(|id| (p, c, id))).collect();
         if !out.is_empty() {
             self.cut_where(|p| own(p).is_some());
