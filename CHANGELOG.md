@@ -207,7 +207,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The object step on room-size scenes is about 16 times faster (Office, first 150 frames: 588 → 36 ms a frame), with the same map.
 - `pam-arm move` corrects the arm's sag before it closes the jaws: the gripper tip was 12–15 mm from the planned grasp and is about 5 mm from it after one correction (0.3 s).
 - After setting an object down, `pam-arm move` looks at the place it put it (the whole object in the wrist picture, found in 1.5 ms) instead of always looking from one pose, from which a far place was half outside the picture; and it looks with the gripper wide open (2500 ticks), since a half-open jaw hides one eye of the depth camera (depth on 78 % of the picture at 2072 ticks, 95 % at 2500).
-- The README cover GIF is three real moves in one take, recorded as the viewer page shows it, wrist camera included: a white tape roll across the desk and back, then a white tube, each planned in 0.11 to 0.18 s and carried out in 24 to 27 s, every object riding in the jaws on the map and keeping its id.
+- The README cover GIF is three real moves in one take, recorded as the viewer page shows it, wrist camera included: a white tube, then a white tape roll across the desk and back, each planned in 0.07 to 0.16 s and carried out in 19 to 27 s, every object riding in the jaws on the map and keeping its id.
 - `pam-arm move` plans in milliseconds instead of 18 s: grasp candidates in the same process and a geometric sweep of the whole path instead of physics runs, and the real arm moves faster (pan and wrist 350 ticks/s, shoulder and elbow 200, was 170 for all) ([docs/real-arm.md](docs/real-arm.md#move-an-object)).
 - The SAM 3 point decoder runs its layer norms and element steps as fused kernels with byte-identical masks, 7 % faster.
 - The SAM 3 point grid decodes 14 % faster with byte-identical masks: the last upscaling writes the three masks directly instead of a 288² × 32 feature map.
@@ -390,6 +390,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Fixed
 - `--tum` runs keep the objects of the first seconds: about 10 s after the start the whole map was replaced by an empty one.
+- The viewer hides the Level button for an arm run: pressing it rebuilt the map from frames an arm run does not keep and so emptied it, and a fixed base is level anyway.
 - The viewer moves a gripped object with the gripper from the moment the jaws close: it waited for the map to process a frame (about 2 s), and a quick carry was over by then, so the object jumped after it had been set down. The object the arm names (`GRASP_MEM_ID`) is now drawn in the jaws at once, its points at the old place are hidden, and after the release it stays where it was let go until the map has it there.
 - A set-down object is still fitted to what the camera sees when a small leftover piece of it merges into it first.
 - Frames taken while the arm moves are placed where they were taken: the camera server uses the driver's capture time instead of a constant delay measured on another PC, which was 50 ms off on Linux (a still object seen from the moving arm spread 5.8 mm, now 1.3 mm).

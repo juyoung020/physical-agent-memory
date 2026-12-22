@@ -2363,6 +2363,8 @@ setInterval(() => {
   b.style.background = held ? "rgba(240,160,32,.95)" : "rgba(229,72,77,.95)";
   b.style.display = "block";
 }, 250);
+// an arm run is level by its fixed base: re-levelling rebuilds the map, and an arm run keeps no frames to rebuild it from
+if (ARM_RUN) $("b_level").style.display = "none";
 $("b_level").onclick = () => { const b = $("b_level"); b.disabled = true; fetch("/api/level", PAM_POST).finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
 $("b_reset").onclick = () => { const b = $("b_reset"); b.disabled = true; fetch("/api/reset", PAM_POST).finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
 $("b_panel").onclick = () => togglePanel();
