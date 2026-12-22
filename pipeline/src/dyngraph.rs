@@ -153,6 +153,7 @@ fn relations_gap(objs: &[Node], next_gap: f64) -> Vec<Rel> {
 }
 
 /// 물체 사건 기록 + 관계 상태
+#[derive(Clone)]
 pub struct Events {
     /// 지난 장면의 보이는 물체: id → (상태, 옮겨짐 옛 자리, 기록한 자리)
     prev: HashMap<u32, (&'static str, Option<V3>, V3)>,
