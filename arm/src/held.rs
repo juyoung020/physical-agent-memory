@@ -33,6 +33,8 @@ const REAL_DROP: f64 = 0.004;
 const REAL_OPEN: f64 = 0.008;
 /// 얇은 것을 쥔 틈은 끝까지 닫힌 틈과 REAL_DROP 도 차이 나지 않는다: 그 차이의 이 몫만큼 좁아지면 놓침
 const REAL_DROP_FRAC: f64 = 0.5;
+/// 놓침 · 미끄러짐: 빈손 닫힘(grip_empty_tick) + 이만큼(틱) 안까지 닫힘. 빈손 닫힘 흩어짐 1339–1342(2026-12-22)
+pub const DROP_OVER_EMPTY: f64 = 4.0;
 
 /// kin 카메라 자세(MuJoCo 틀: x 오른쪽, y 위, z 뒤) → OpenCV 틀(x 오른쪽, y 아래, z 앞) 회전
 pub fn cv_rot(c: &Pose) -> M3 {
@@ -171,8 +173,11 @@ impl RealTracker {
             self.hist.pop_front();
         }
         let gap = self.gap(g);
+        let at = |tick: f64| kin::GRIP_RAD0 + (tick - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0;
+        // 놓침: 틈이 쥔 때보다 줄고, 빈손 닫힘 자리까지 닫혔을 때만. 무른 물체는 쥔 채 눌려 틈이 준다(튜브 1383 → 1350 틱, 빈손 1341)
+        let dropped = |w0: f64| gap < w0 - REAL_DROP.min((w0 - self.gap(kin::GRIP_RAD0)) * REAL_DROP_FRAC) && g <= at(self.empty_tick + DROP_OVER_EMPTY);
         match self.held {
-            Some((_, w0)) if gap < w0 - REAL_DROP.min((w0 - self.gap(kin::GRIP_RAD0)) * REAL_DROP_FRAC) || gap > w0 + REAL_OPEN => self.held = None,
+            Some((_, w0)) if dropped(w0) || gap > w0 + REAL_OPEN => self.held = None,
             Some(_) => {}
             None => {
                 let top = self.hist.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
@@ -245,6 +250,29 @@ mod tests {
         // 쥠 → 들고 가는 동안 유지 → 미끄러져 빈손 틈(1341)이 되면 끝
         assert_eq!(run(&[1855.0, 1600.0, 1360.0, 1360.0, 1359.0, 1361.0, 1341.0], 216.0), [false, false, false, true, true, true, false]);
         assert!(run(&[1855.0, 1600.0, 1341.0, 1341.0, 1341.0], 72.0).iter().all(|h| !h));
+    }
+
+    /// 무른 튜브(실물 2026-12-22): 1383 틱에 쥐고 들리며 1350 까지 눌려도 쥔 것, 빈손 자리 1341 까지 닫히면 놓침
+    #[test]
+    fn squeezed_soft_object_stays_held() {
+        let (c, tcp) = (cam(), Pose { r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], p: [0.1, 0.0, 0.05] });
+        let rad = |t: f64| kin::GRIP_RAD0 + (t - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0;
+        let pads: Vec<(f64, f64)> = (0..=40).map(|k| -0.1745 + 0.05 * k as f64).map(|a| (a, ((a + 0.1745).to_degrees() * 0.0012).max(0.0))).collect();
+        let mut tr = RealTracker::new(pads);
+        tr.empty_tick = 1341.0;
+        let mut t = 0.0;
+        let mut step = |tick: f64, load: f64| {
+            t += 0.1;
+            tr.update(t, &[0.0, 0.0, 0.0, 0.0, 0.0, rad(tick)], Some(load), &c, &tcp).is_some()
+        };
+        for k in [2212.0, 1939.0, 1581.0, 1383.0, 1383.0] {
+            step(k, 400.0);
+        }
+        assert!(step(1383.0, 408.0));
+        for k in [1387.0, 1365.0, 1351.0, 1350.0, 1350.0] {
+            assert!(step(k, 144.0), "{k}");
+        }
+        assert!(!step(1341.0, 60.0));
     }
 
     #[test]
