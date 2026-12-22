@@ -436,6 +436,11 @@ impl KfStore {
         &self.kfs
     }
 
+    /// 다시 쌓을 것이 있나: 보관한 장면이 있고 그 위치가 달라짐. 장면을 보관하지 않는 입력(장면 표 · TUM · 팔 스트림)은 다시 쌓을 수 없다:
+    /// 빈 보관으로 쌓으면 빈 지도가 지금까지의 지도를 덮는다
+    pub fn stale(&self) -> bool {
+        self.dirty && !self.kfs.is_empty()
+    }
     pub fn clear_dirty(&mut self) {
         self.dirty = false;
         self.moved = (0.0, 0.0);
@@ -539,6 +544,17 @@ mod tests {
     fn rz(a: f64) -> M3 {
         let (s, c) = a.sin_cos();
         [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+    }
+
+    #[test]
+    fn nothing_kept_means_nothing_to_rebuild() {
+        // 바닥 높이를 정하면 다시 쌓기를 부르지만(dirty), 장면을 보관하지 않는 입력에서는 빈 지도가 기억을 덮는다
+        let mut st = KfStore::new(100);
+        st.dirty = true;
+        assert!(!st.stale());
+        st.push(0.0, 0, rz(0.0), [0.0; 3], 1.0, 1, 1, &[0, 0, 0], &crate::depth::Depth::M(vec![1.0]), None, false);
+        st.dirty = true;
+        assert!(st.stale());
     }
 
     #[test]

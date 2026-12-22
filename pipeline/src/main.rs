@@ -1631,7 +1631,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             }
             clock.add(P::Install, c_in);
             let c_rs = Instant::now();
-            if rb_job.is_none() && !behind && kfs.dirty && z0.is_some() && a.rebuild_every > 0.0 && (force_rb || if det_rb { t - rb_t0 >= a.rebuild_every } else { last_rebuild.elapsed().as_secs_f64() >= a.rebuild_every }) {
+            if rb_job.is_none() && !behind && kfs.stale() && z0.is_some() && a.rebuild_every > 0.0 && (force_rb || if det_rb { t - rb_t0 >= a.rebuild_every } else { last_rebuild.elapsed().as_secs_f64() >= a.rebuild_every }) {
                 force_rb = false;
                 UPS.lock().unwrap().retain(|s, _| kfs.kfs().iter().any(|k| k.seq == *s));
                 let snap = snapshot(&kfs, &stream_fix, z0.unwrap_or(0.0));
@@ -2080,7 +2080,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
         (n_rebuild, installed) = (n_rebuild + 1, true);
     }
     kfs.settle(true);
-    if kfs.dirty {
+    if kfs.stale() {
         let snap = snapshot(&kfs, &stream_fix, z0.unwrap_or(0.0));
         let rb = rebuild_maps(a, seq.k, &snap, mem.next + 100_000, kfs.moved, rb_cache.clone());
         kfs.clear_dirty();
