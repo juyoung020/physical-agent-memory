@@ -11,7 +11,6 @@ mod depth;
 mod desk;
 mod dyngraph;
 mod embed;
-mod follow;
 mod geom;
 mod graph;
 mod help;
@@ -104,9 +103,6 @@ impl Args {
 fn args(v: &common::cli::Argv) -> Args {
     let get = |k: &str| v.get(k);
     let seg = get("--seg").unwrap_or_else(models::seg);
-    if let Some(f) = get("--follow") {
-        follow::set_size(&f).unwrap_or_else(|e| panic!("{e}"));
-    }
     // 이름 · 검색 벡터: 분할 RADIO 의 siglip2-g 머리에서. 분할이 없으면(--seg none) 끔
     let embed = match get("--embed").as_deref() {
         None => models::radio_names(&seg),
@@ -1446,9 +1442,6 @@ impl Driver {
             // 실시간 층(/lstream 을 보는 페이지가 있을 때): 같은 JPEG + 줄인 깊이 + 위치를 장면마다 바로(분할 · 지도를 기다리지 않음)
             let card = sgview::memfs::enabled() && self.cam_t.elapsed().as_secs_f64() >= CAM_EVERY;
             let live = cam.filter(|_| sgview::livecam::watching());
-            if let Some((r, p)) = cam.filter(|_| follow::on() && !sf.lost() && sf.depth.len() == sf.w * sf.h && sf.rgb.len() >= sf.w * sf.h * 3) {
-                follow::live(follow::Shot { t: sf.t, rgb: sf.rgb.to_vec(), depth: sf.depth.to_vec(), per_m: sf.depth_per_m, w: sf.w, h: sf.h, k: sf.k, r, p });
-            }
             if (card || live.is_some()) && sf.rgb.len() >= sf.w * sf.h * 3 {
                 let t0 = Instant::now();
                 let f = (sf.w / LIVE_W).max(1);
@@ -2105,17 +2098,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             let idn = ident.get_or_insert_with(|| ident::Ident::new(a.vit.as_deref(), w, h));
             // 정체 스레드가 특징을 낸 장면은 지도에 안 넣는 장면도 넘김(기준 칸 번호를 같은 규칙으로 이어 가게)
             let looks = if map_ok || look.is_some() { idn.frame(look, &rgb, w, h, &own, dets.as_deref().filter(|_| map_ok)) } else { vec![] };
-            // 따라가기: 이 장면 때 물체가 있던 자리로 먼저 옮긴 뒤 검출을 넣는다(새 자리의 검출이 같은 id 로 들어감)
-            if had_dets && map_ok && grasp.is_none() {
-                for &(id, now) in follow::at(t).iter().flat_map(|v| v.iter()) {
-                    let to = match now {
-                        follow::Now::At(p, true) => Some(p),
-                        follow::Now::At(_, false) => continue,
-                        follow::Now::Gone => None,
-                    };
-                    mem.follow(id, to, t);
-                }
-            }
             let (c3, c4, cover, ids) = map_frame(a, seq.k, t, &r, &pwc, floor_z, &depth, &rgb, &own, w, h, &dets, &looks, map_ok, &mut grid, &mut mem, &mut traj, &mut map_traj);
             if std::mem::take(&mut mem.settled) {
                 (write_late, scene_late) = (true, true);
@@ -2141,9 +2123,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 o.moving = motion.movers().iter().find(|m| m.id == o.id).map(|m| m.c);
             }
             clock.add(P::Motion, c_m);
-            if let (true, Some(ds), Some((d, per_m))) = (map_ok && follow::on(), dets.as_deref(), depth.raw_mm()) {
-                follow::key(follow::Shot { t, rgb: rgb.to_vec(), depth: d.to_vec(), per_m, w, h, k: seq.k, r, p: pwc }, ds, &ids, mem.objs.iter().filter(|o| !o.off_desk() && o.carry.is_none() && o.n_obs >= SHOW_OBS).map(|o| (o.id, o.pos)));
-            }
             let person = hold_intruders(&mut intr_last, t, had_dets, cover);
             clock.part[P::Vo as usize] += (c2 - c_vo).as_secs_f64();
             clock.part[P::Map as usize] += (c3 - c2).as_secs_f64();

@@ -55,14 +55,6 @@ On the four real recordings with RADIO → SAM 3 masks (stability 0.9, no mask c
 
 The shared pass switches ids slightly more often (1.58 vs 1.31 a minute per object) and saves a second RADIO (about 270 ms a frame on the busy GPU) and 1.2 GB of GPU memory; it is the default because one RADIO pass is what the live pipeline can afford.
 
-## Following objects between masks (`--follow <w>x<h>`)
-
-A keyframe takes seconds on a slow GPU, so `pipeline/src/follow.rs` runs the same label propagation on every camera frame it can keep up with. `gpu::vit::Vit::share` makes a second instance of the segmenter's RADIO on the same weights at a small size (buffers and stream of its own, only the `dino_v3_7b` patch head); its features equal those of a separately opened model. After each keyframe the patches its masks cover get their object ids; every later frame takes labels from that keyframe, the mean patch shift gives the object's shift in the photo, and depth gives its place. While the camera rests, an object whose own pixels did not change stays put. While the camera moves no new motion is given (pose error looks like object motion). A shift counts only when the object's patches moved together, are about as many as before, match well, and their new place changed; a hand over an object scatters its labels and fails this. An object is gone when no shift counts, its place changed, and nothing (a hand) came nearer to the camera around it, three frames in a row. The result goes to the viewer with the live stream and, once the place has rested for a few frames, into the memory before the next keyframe's masks.
-
-Checked on the real desk: a 30 s arm sweep moved no object (14 false moves before), and a recording of a hand moving a bolt gave no false move; the bolt itself (1-3 patches) was not followed. Following a larger object moved by hand has not been measured yet, so the option stays off by default.
-
-RTX 3060, live desk, GPU shared with the segmenter and another job: 320x240 runs 5-8 times a second (108-154 ms a frame).
-
 ## Names from the same RADIO pass
 
 `--embed radio` (the default; `off` leaves objects unnamed) names objects from the segmenter's RADIO run as well, so one RADIO pass a keyframe gives masks, identity and names.

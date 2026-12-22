@@ -305,6 +305,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Removed
 - **호환 변경:** The Raspberry Pi 5 + DX-M1 board build (feature `dxrt`) and its options (`--conf`, `--npu-jobs`, `--npu-wake`, `--slow`, `--seg-cpu-ms`, `--embed <file>.dxnn`, `--embed-jobs`, `--embed-check`, `--thermal-npu`); `view.json` no longer has `name_locked`.
+- `--follow <w>x<h>`: objects followed on every camera frame between masks, and their moving copies in the viewer.
 - The old real-arm pick: `pam-arm pick-real`, `pick-check` and `locate`, the `relook` execution mode of `plan` (`--exec`; the answer's `exec` is now `position_mm` and `camera_bias_mm`) and the motion port's `stream` request. `pam-arm move` replaced them; `movebench` now moves objects with it.
 - The optional link to the original RTAB-Map C++ program (`rtabmap` feature); the Rust SLAM in `slam/` is unchanged.
 - The `MEMMAP_PARTS`, `MEMMAP_PTS_LOG` and `MEMMAP_CKPT_EVERY` debug switches of `ondevice`.

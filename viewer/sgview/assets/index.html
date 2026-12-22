@@ -348,23 +348,6 @@ for (const g of [gHeldPts, gHeldBox, gHeldCls]) { g.matrixAutoUpdate = false; sc
 const xrayScene = new THREE.Scene(), gXray = new THREE.Group(), gXrayHeld = new THREE.Group();
 gXrayHeld.matrixAutoUpdate = false; xrayScene.add(gXray, gXrayHeld);
 const poseMat = c => new THREE.Matrix4().set(c.R[0][0], c.R[0][1], c.R[0][2], c.p[0], c.R[1][0], c.R[1][1], c.R[1][2], c.p[1], c.R[2][0], c.R[2][1], c.R[2][2], c.p[2], 0, 0, 0, 1);
-// objects followed on every camera frame (follow.rs, in the live stream): id → { st 1 moving · 2 gone, p place now, g its own group }
-const fol = new Map();
-const folGone = o => fol.get(o.id)?.st === 2;
-const folOff = o => { const f = fol.get(o.id); return f && f.st === 1 ? [f.p[0] - o.pos[0], f.p[1] - o.pos[1], f.p[2] - o.pos[2]] : [0, 0, 0]; };
-function onFollow(list) {
-  let redraw = false; const now = new Set();
-  for (const [id, st, x, y, z] of list) {
-    now.add(id); const f = fol.get(id);
-    if (!f) { const g = new THREE.Group(); scene.add(g); fol.set(id, { st, p:[x, y, z], g }); redraw = true; }
-    else { if (f.st !== st) redraw = true; f.st = st; f.p = [x, y, z]; }
-  }
-  for (const [id, f] of fol) if (!now.has(id)) { disposeGroup(f.g); scene.remove(f.g); fol.delete(id); redraw = true; }
-  if (redraw && view) drawObjects();
-  if (view && (redraw || fol.size)) drawClasses();   // the class boxes are one line set: rebuilt while something moves
-  placeFol();
-}
-function placeFol() { for (const [id, f] of fol) { const o = objs.get(id); if (o) f.g.position.set(...folOff(o)); } }
 // ---- objects as rigid bodies (stream sections 10 BODY · 11 OPOSE) ----
 // An object is one lump: its points in its own frame, sent once per version, and one pose. Moving it changes the matrix only; its points are
 // not in the map chunks, so nothing is left at the old place and nothing is drawn again. While it is held (flag bit 0) the pose is relative
@@ -436,7 +419,7 @@ function bodyBox(b, col) {   // its box, in its own frame
 const heldFrom = o => o.carry || (grasp && grasp.from) || null;
 const heldObj = o => !bodyOf(o) && !!(grasp && o && o.id === grasp.id && heldFrom(o));
 function heldMove(from) { return from ? graspCur.m.clone().multiply(poseMat(from).invert()) : new THREE.Matrix4(); }
-function heldPos(o, p) { const b = bodyOf(o); if (b) { const d = bodyOff(b, o); return p.map((v, i) => v + d[i]); } return heldObj(o) ? new THREE.Vector3(...p).applyMatrix4(heldMove(heldFrom(o))).toArray() : fol.has(o.id) ? p.map((v, i) => v + folOff(o)[i]) : p; }
+function heldPos(o, p) { const b = bodyOf(o); if (b) { const d = bodyOff(b, o); return p.map((v, i) => v + d[i]); } return heldObj(o) ? new THREE.Vector3(...p).applyMatrix4(heldMove(heldFrom(o))).toArray() : p; }
 function placeHeld() {   // the held object's groups to its pose now
   const o = grasp && objs.get(grasp.id), ent = o && plyCache.get("p" + o.id);
   gHeldPts.matrix.copy(heldObj(o) ? heldMove((ent && ent.gcarry) || (grasp && grasp.from)) : new THREE.Matrix4()); gXrayHeld.matrix.copy(gHeldPts.matrix); gXrayHeld.matrixWorldNeedsUpdate = true;
@@ -726,7 +709,6 @@ function objVisible(o) {
   if (!opt("c_struct") && o.structural) return false;
   if (!opt("c_gone") && offDesk(o)) return false;
   if (!opt("c_ceil") && /ceiling/i.test(o.name || "")) return false;
-  if (folGone(o)) return false;   // taken away in front of the camera: hidden at once, before the memory writes it
   return true;
 }
 
@@ -1511,8 +1493,6 @@ function octUpdate() {
 function drawObjects() {  invalidate();
   objBoxes();   // map points give way to the registered objects
   disposeGroup(gObjs); disposeGroup(gHeldPts); disposeGroup(gHeldBox); disposeGroup(gXray); disposeGroup(gXrayHeld);
-  for (const f of fol.values()) disposeGroup(f.g);
-  placeFol();
   gObjs.visible = true;
   gSub.visible = !!(view && view.scene_points && view.scene_points.submap && opt("c_scene"));
   if (view && view.scene_points && opt("c_scene")) {   // whole-scene 3D map points (walls, desks, floor)
@@ -1546,9 +1526,8 @@ function drawObjects() {  invalidate();
       continue;
     }
     const st = opt("s_pcolor") === "id colour" ? idCol(o.id) : STATE_COL[o.state] ?? 0xc83cc8;
-    const held = heldObj(o), fo = !held && fol.get(o.id), gO = held ? gHeldPts : fo ? fo.g : gObjs;   // held object: drawn in the groups that follow the gripper; a followed one in its own group
-    if (bx && fo) fo.g.add(boxLines([o]));
-    if (bx && !held && !fo) bx.push(o);
+    const held = heldObj(o), gO = held ? gHeldPts : gObjs;   // held object: drawn in the groups that follow the gripper
+    if (bx && !held) bx.push(o);
     if (bx && held) gHeldBox.add(boxLines([o]));
     if (o.points) ensurePoints(o);
     const ent = plyCache.get("p" + o.id);
@@ -1556,9 +1535,9 @@ function drawObjects() {  invalidate();
     if (ent) { ent.st = st; ent.state = o.state; ent.voxel = o.points.voxel; }
     const sel = selected === o.id;
     // points off: only the selected object, highlighted, and the held object in true colour (its map points are cut while it rides in the jaws)
-    if (o.points && ent && ent.geom && (opt("c_points") || sel || held || fo)) {
-      const true_ = opt("s_pcolor") === "true colour" || ((held || fo) && !opt("c_points"));
-      if (opt("c_points") || held || fo) {
+    if (o.points && ent && ent.geom && (opt("c_points") || sel || held)) {
+      const true_ = opt("s_pcolor") === "true colour" || (held && !opt("c_points"));
+      if (opt("c_points") || held) {
         const m = pointMat({ size:(o.points.voxel || 0.02) * opt("n_psize") * (sel ? 1.25 : 1), vertexColors:true_, color:st, square:false, front:true });
         const pts = new THREE.Points(ent.geom, m); pts.userData.shared = true;   // geometry belongs to plyCache
         gO.add(pts);
@@ -1577,7 +1556,7 @@ function drawObjects() {  invalidate();
         // the filled-in back and hidden sides sit behind the measured front face: drawn again through it (x-ray) so the full volume shows
         if (!offDesk(o)) {   // a gone object's old shape stays a plain see-through outline
           const xr = new THREE.Points(se.geom, pointMat({ size:size * 0.6, vertexColors:true, opacity:opt("n_shop") * 0.5, square:false, xray:true }));
-          xr.userData.shared = true; (held ? gXrayHeld : fo ? fo.g : gXray).add(xr);
+          xr.userData.shared = true; (held ? gXrayHeld : gXray).add(xr);
         }
       }
     }
@@ -1645,7 +1624,7 @@ function drawClasses() {
       if (heldObj(o) && !planMode) { hl = o; continue; }
       const bd = bodyOf(o);
       if (bd && !planMode) { if (bd.cls) { bd.grp.remove(bd.cls); bd.cls.geometry.dispose(); bd.cls.material.dispose(); } bd.cls = bodyBox(bd, col); bd.grp.add(bd.cls); continue; }
-      const f = bd ? bodyFoot(bd) : objFoot(o, th), fd = bd ? [0, 0, 0] : folOff(o); f.u0 += f.c * fd[0] + f.s * fd[1]; f.u1 += f.c * fd[0] + f.s * fd[1]; f.v0 += f.c * fd[1] - f.s * fd[0]; f.v1 += f.c * fd[1] - f.s * fd[0]; f.z0 += fd[2]; f.z1 += fd[2];
+      const f = bd ? bodyFoot(bd) : objFoot(o, th);
       const W = (u, v, z) => [f.c * u - f.s * v, f.s * u + f.c * v, z], q = [[f.u0, f.v0], [f.u1, f.v0], [f.u1, f.v1], [f.u0, f.v1]];
       if (planMode) {
         const P = q.map(([u, v]) => W(u, v, 0.05));
@@ -3465,7 +3444,6 @@ async function decode(fr) {
         bad = (a && Math.abs(a - c) > th) || (b && Math.abs(b - c) > th) || (e && Math.abs(e - c) > th) || (g && Math.abs(g - c) > th); }
       dep[i] = bad ? -Math.max(d, 1e-3) : d;
     }
-    m.fol = []; for (let o = 104 + jl + dl; o + 20 <= fr.length; o += 20) m.fol.push([dv.getUint32(o, true), dv.getUint32(o + 4, true), f(o + 8), f(o + 12), f(o + 16)]);   // followed objects: id, 1 moving · 2 gone, place
     m.dep = dep; m.chg = changed(m, v, s); tr.push(dep.buffer);
   }
   postMessage(m, tr);
@@ -3561,7 +3539,6 @@ function lcamApply() {
   me.matrix.set(R[0], R[1], R[2], P[0], R[3], R[4], R[5], P[1], R[6], R[7], R[8], P[2], 0, 0, 0, 1); me.matrixWorldNeedsUpdate = true;
   me.visible = opt("c_live") && !!m.chg;
   liveMap(m);
-  onFollow(m.fol || []);
   lcam.wallDrawn = m.wall; lcam.camDrawn = m.t > 1e9 ? m.t * 1000 : 0;
   return true;
 }

@@ -1584,32 +1584,6 @@ impl Memory {
         self.carry_to(keep, now);
         ok
     }
-    /// 따라가기(follow.rs)가 본 대로: 물체를 pos 로(돌리지 않고 통째로), None 이면 누가 가져감(carried)
-    pub fn follow(&mut self, id: u32, pos: Option<V3>, t: f64) {
-        let Some(&i) = self.at.get(&id) else { return };
-        let o = &mut self.objs[i as usize];
-        if o.carry.is_some() || o.off_desk() {
-            return;
-        }
-        let Some(p) = pos else {
-            (o.state, o.off_t, o.mdirty) = ("carried", t, true);
-            common::info!("carried: {}#{id} 따라가기에서 없어짐", o.name);
-            return;
-        };
-        let (from, d) = (o.pos, crate::geom::sub(&p, &o.pos));
-        if crate::geom::norm(&d) < 0.01 {
-            return;
-        }
-        const I: crate::geom::M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        self.hold(id, (I, [0.0; 3]));
-        self.carry_to(id, (I, d));
-        self.release(id);
-        let o = &mut self.objs[self.at[&id] as usize];
-        o.settle = None; // 본 자리로 옮긴 것이라 맞출 것이 없음
-        (o.moved_from, o.moved_by, o.present_cam, o.absent_run) = (Some(from), "carried", None, 0);
-        common::info!("moved: {}#{id} 따라감 {:.0} mm", o.name, crate::geom::norm(&d) * 1e3);
-    }
-
     /// 쥔 물체를 새 물체 틀 자세로: 칸 · 굵은 칸 · 자리 · 크기를 (새 자세 × 옛 자세⁻¹) 만큼 옮긴다
     pub fn carry_to(&mut self, id: u32, pose: (crate::geom::M3, V3)) {
         let Some(&i) = self.at.get(&id) else { return };
