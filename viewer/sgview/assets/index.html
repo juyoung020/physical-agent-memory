@@ -174,7 +174,7 @@
     <label class="row" title="High quality: overlapping point splats are blended into one smooth surface instead of the nearest disc winning (one extra pass of the point map)"><input type="checkbox" id="c_blend" checked> Blend point splats (High)</label>
     <label class="row" title="eye-dome lighting: shades edges and depth steps so the point map reads as 3D surfaces"><input type="checkbox" id="c_edl" checked> Depth shading (EDL)</label>
     <div class="num">EDL strength <input type="number" id="n_edl" value="0.4" min="0" max="3" step="0.05"></div>
-    <div class="num" title="depth steps smaller than this (log2 view depth, 0.08 ≈ 5.7 %: depth noise between neighbouring splats, and the step between overlapping layers of one surface seen at a slant) are not shaded: the small depth jitter between overlapping splats of one surface stays unshaded (at 0.025 and still at 0.05 a desk seen at a slant showed dark stripes), real edges and creases still darken">EDL tolerance <input type="number" id="n_edltol" value="0.08" min="0" max="0.1" step="0.002"></div>
+    <div class="num" title="depth steps smaller than this (log2 view depth, 0.025 ≈ 1.7 %: depth noise between neighbouring splats) are not shaded">EDL tolerance <input type="number" id="n_edltol" value="0.025" min="0" max="0.1" step="0.002"></div>
     <label class="row"><input type="checkbox" id="c_labels" checked> Labels</label>
     <label class="row"><input type="checkbox" id="c_olabels" checked> Object name labels</label>
     <div class="num" title="label at most N objects still in place, by name: the largest of every class first, then the next largest of every class (0 = every object with its id); labels that would overlap another are left out">Max object name labels <input type="number" id="n_olmax" value="12" min="0" max="200" step="1"></div>
@@ -189,7 +189,7 @@
     <div class="num" title="octree point map: splat diameter as a multiple of the local point spacing">3D map point size <input type="number" id="n_octk" value="1.3" min="0.5" max="4" step="0.1"></div>
     <div id="octinfo" class="mono"></div>
     <div class="num">3D map opacity <input type="number" id="n_sop" value="1" min="0.05" max="1" step="0.05"></div>
-    <div class="num" title="splat size / voxel: 1.0 draws each point one voxel (2 cm by default) wide so floor, walls and desks read as surfaces; above 1.4 neighbouring points overlap">3D map splat × voxel <input type="number" id="n_ssize" value="1.0" min="0.1" max="4" step="0.05"></div>
+    <div class="num" title="splat size / voxel: 1.0 draws each point one voxel (2 cm by default) wide so floor, walls and desks read as surfaces; above 1.4 neighbouring points overlap; maps finer than 5 mm are drawn 1.5 times as large">3D map splat × voxel <input type="number" id="n_ssize" value="1.0" min="0.1" max="4" step="0.05"></div>
     <div class="num">Point size × voxel <input type="number" id="n_psize" value="1.1" min="0.2" max="5" step="0.1"></div>
     <label class="row" title="plan: a footprint rectangle per object, 3D: a box, coloured by memory object id, the same colour for as long as the id lives (legend at the bottom: count per class)"><input type="checkbox" id="c_cls" checked> Objects as id-coloured boxes</label>
     <label class="row"><input type="checkbox" id="c_boxes"> Object boxes (state colour)</label>
@@ -365,12 +365,78 @@ function onFollow(list) {
   placeFol();
 }
 function placeFol() { for (const [id, f] of fol) { const o = objs.get(id); if (o) f.g.position.set(...folOff(o)); } }
+// ---- objects as rigid bodies (stream sections 10 BODY · 11 OPOSE) ----
+// An object is one lump: its points in its own frame, sent once per version, and one pose. Moving it changes the matrix only; its points are
+// not in the map chunks, so nothing is left at the old place and nothing is drawn again. While it is held (flag bit 0) the pose is relative
+// to the robot's gripper link and the body rides on the drawn gripper; when the pose or its base changes (let go, fitted to what the camera
+// sees) the difference to the drawn pose fades out over BODY_TAU instead of jumping. Bodies are drawn with the map chunks' own splats.
+const bodies = new Map();   // id → { ver, unit, c, size, mesh, grp, held, T (target pose), p, q (drawn pose), dp, dq (what still fades out) }
+const BODY_TAU = 0.07, BODY_LINK = "gripper";
+const _bs = new THREE.Vector3(1, 1, 1);
+function dropBody(id) { const b = bodies.get(id); if (!b) return; gSub.remove(b.mesh); b.mesh.geometry.dispose(); if (b.shape) b.shape.dispose(); disposeGroup(b.grp); scene.remove(b.grp); bodies.delete(id); }
+function onBodies(list) {
+  for (const n of list) {
+    let b = bodies.get(n.id);
+    if (b && b.ver === n.ver) continue;   // sent again after a reconnect
+    if (!b) {
+      b = { mesh:new THREE.Points(new THREE.BufferGeometry(), subMat()), grp:new THREE.Group(), T:null, p:new THREE.Vector3(), q:new THREE.Quaternion(), dp:new THREE.Vector3(), dq:new THREE.Quaternion(), held:false, fade:false };
+      b.mesh.matrixAutoUpdate = b.grp.matrixAutoUpdate = false; b.mesh.frustumCulled = false; b.mesh.visible = false; gSub.add(b.mesh); scene.add(b.grp); bodies.set(n.id, b);
+    }
+    const geo = (P, C) => { const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(P, 3)); g.setAttribute("color", new THREE.BufferAttribute(C, 3, true)); return g; };
+    const old = b.mesh.geometry; b.mesh.geometry = geo(n.pts, n.col); old.dispose();
+    if (b.shape) b.shape.dispose(); b.shape = n.spts.length ? geo(n.spts, n.scol) : null;
+    Object.assign(b, { ver:n.ver, unit:n.unit, c:n.c, size:n.size });
+    if (b.T) bodyMatrix(b);
+  }
+  queueObjects();
+}
+function onBodyPoses(list) {
+  for (const n of list) {
+    const b = bodies.get(n.id); if (!b) continue;
+    const R = n.m, T = new THREE.Matrix4().set(R[0], R[1], R[2], R[9], R[3], R[4], R[5], R[10], R[6], R[7], R[8], R[11], 0, 0, 0, 1), first = !b.T;
+    b.T = T; b.held = !!(n.flags & 1);
+    const w = bodyTarget(b); if (!w) continue;
+    if (first || !b.placed) { b.placed = true; b.p.copy(w.p); b.q.copy(w.q); b.fade = false; queueObjects(); }
+    else { b.dp.copy(b.p).sub(w.p); b.dq.copy(b.q).multiply(w.q.clone().invert()); b.fade = true; }
+    bodyMatrix(b);
+  }
+  invalidate();
+}
+function bodyTarget(b) {   // where the body belongs now: the drawn gripper × its pose in it, or its place in the map
+  const m = b.T.clone();
+  if (b.held) { const l = robotModel && robotModel.links[BODY_LINK]; if (!l || robotModel.root.parent !== armGrp) return null; l.updateWorldMatrix(true, false); m.premultiply(l.matrixWorld); }
+  const p = new THREE.Vector3(), q = new THREE.Quaternion(); m.decompose(p, q, new THREE.Vector3());
+  return { p, q };
+}
+function bodyMatrix(b) {
+  b.grp.matrix.compose(b.p, b.q, _bs); b.grp.matrixWorldNeedsUpdate = true;
+  b.mesh.matrix.copy(b.grp.matrix).scale(new THREE.Vector3(b.unit, b.unit, b.unit)); b.mesh.matrixWorldNeedsUpdate = true;
+}
+function stepBodies(dt, arm) {   // every frame: true if one moved
+  let moved = false; const k = Math.exp(-dt / BODY_TAU), one = new THREE.Quaternion();
+  for (const b of bodies.values()) {
+    if (!b.T || !(b.fade || !b.placed || (b.held && arm))) continue;
+    const w = bodyTarget(b); if (!w) continue;   // the robot model is still loading
+    b.placed = true;
+    if (b.fade) { b.dp.multiplyScalar(k); b.dq.slerp(one, 1 - k); if (b.dp.length() < 1e-5 && 1 - Math.abs(b.dq.w) < 1e-9) { b.dp.set(0, 0, 0); b.dq.identity(); b.fade = false; } }
+    b.p.copy(w.p).add(b.dp); b.q.copy(b.dq).multiply(w.q); bodyMatrix(b); moved = true;
+  }
+  return moved;
+}
+const bodyOf = o => { const b = o && bodies.get(o.id); return b && b.T ? b : null; };
+function bodyOff(b, o) { const c = new THREE.Vector3(...b.c).applyMatrix4(b.grp.matrix); return [c.x - o.pos[0], c.y - o.pos[1], c.z - o.pos[2]]; }   // its centre now − the place view.json has
+function bodyBox(b, col) {   // its box, in its own frame
+  const p = []; for (const i of BOX_E) p.push(b.c[0] + (i & 1 ? 0.5 : -0.5) * b.size[0], b.c[1] + (i & 2 ? 0.5 : -0.5) * b.size[1], b.c[2] + (i & 4 ? 0.5 : -0.5) * b.size[2]);
+  const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(p), 3));
+  const l = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color:col, depthWrite:false, transparent:true, fog:false })); l.renderOrder = 6; return l;
+}
+
 // the grasp is known before the map has processed it (segmentation takes ~2 s a frame, a quick carry is over by then): until view.json
 // gives the object a carry pose, grasp.from (its pose when the jaws closed) stands in for it, and its map points at the old place are hidden
 const heldFrom = o => o.carry || (grasp && grasp.from) || null;
-const heldObj = o => !!(grasp && o && o.id === grasp.id && heldFrom(o));
+const heldObj = o => !bodyOf(o) && !!(grasp && o && o.id === grasp.id && heldFrom(o));
 function heldMove(from) { return from ? graspCur.m.clone().multiply(poseMat(from).invert()) : new THREE.Matrix4(); }
-function heldPos(o, p) { return heldObj(o) ? new THREE.Vector3(...p).applyMatrix4(heldMove(heldFrom(o))).toArray() : fol.has(o.id) ? p.map((v, i) => v + folOff(o)[i]) : p; }
+function heldPos(o, p) { const b = bodyOf(o); if (b) { const d = bodyOff(b, o); return p.map((v, i) => v + d[i]); } return heldObj(o) ? new THREE.Vector3(...p).applyMatrix4(heldMove(heldFrom(o))).toArray() : fol.has(o.id) ? p.map((v, i) => v + folOff(o)[i]) : p; }
 function placeHeld() {   // the held object's groups to its pose now
   const o = grasp && objs.get(grasp.id), ent = o && plyCache.get("p" + o.id);
   gHeldPts.matrix.copy(heldObj(o) ? heldMove((ent && ent.gcarry) || (grasp && grasp.from)) : new THREE.Matrix4()); gXrayHeld.matrix.copy(gHeldPts.matrix); gXrayHeld.matrixWorldNeedsUpdate = true;
@@ -412,11 +478,15 @@ function releaseHeld() {
 // circle of `radius` pixels and sums how much farther it is than they are in log2 view depth (minus a small tolerance, see n_edltol); colour × exp(−sum/8 · 300 · strength).
 // Object outlines, steps and creases darken, so a point map reads as solid surfaces. A background pixel next to geometry gets a soft
 // dark halo (Potree adds 100 per covered neighbour there).
+// Depth read back in a shader: 24 bits, and `highp` on its sampler. A sampler without a precision is lowp in GLSL ES, and drivers may then
+// return 16-bit floats; with the near plane at 6 mm that cut the depth of a desk 0.75 m away into steps of 5 cm, drawn as wavy dark lines
+// (EDL) and bands of blended and unblended splats across flat surfaces.
+const depthTex = (w, h) => new THREE.DepthTexture(w, h, renderer.capabilities.isWebGL2 || renderer.extensions.get("WEBGL_depth_texture") ? THREE.UnsignedIntType : THREE.UnsignedShortType);
 const edl = { rt:null, acc:null, w:0, h:0, scene:new THREE.Scene(), cam:new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1) };
 edl.mat = new THREE.ShaderMaterial({
   uniforms:{ tColor:{ value:null }, tDepth:{ value:null }, tAcc:{ value:null }, uBlend:{ value:0 }, uPx:{ value:new THREE.Vector2() }, uNear:{ value:0.05 }, uFar:{ value:500 }, uStr:{ value:0.4 }, uRad:{ value:1.4 }, uTol:{ value:0.025 }, uN:{ value:8 } },
   vertexShader:`varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
-  fragmentShader:`uniform sampler2D tColor; uniform sampler2D tDepth; uniform sampler2D tAcc; uniform float uBlend; uniform vec2 uPx; uniform float uNear; uniform float uFar; uniform float uStr; uniform float uRad; uniform float uTol; uniform int uN; varying vec2 vUv;
+  fragmentShader:`uniform sampler2D tColor; uniform highp sampler2D tDepth; uniform sampler2D tAcc; uniform float uBlend; uniform vec2 uPx; uniform float uNear; uniform float uFar; uniform float uStr; uniform float uRad; uniform float uTol; uniform int uN; varying vec2 vUv;
     float ld(float d){ if (d >= 1.0) return 0.0; float z = d * 2.0 - 1.0; return log2((2.0 * uNear * uFar) / (uFar + uNear - z * (uFar - uNear))); }
     void main(){
       vec4 c = texture2D(tColor, vUv); float l0 = ld(texture2D(tDepth, vUv).r), s = 0.0;
@@ -464,14 +534,14 @@ function renderFrame() {
   if (lodOn) {
     if (!lo.rt || lo.w !== s.x || lo.h !== s.y) {
       if (lo.rt) { lo.rt.depthTexture.dispose(); lo.rt.dispose(); }
-      lo.rt = new THREE.WebGLRenderTarget(s.x, s.y); lo.rt.depthTexture = new THREE.DepthTexture(s.x, s.y); lo.w = s.x; lo.h = s.y;
+      lo.rt = new THREE.WebGLRenderTarget(s.x, s.y); lo.rt.depthTexture = depthTex(s.x, s.y); lo.w = s.x; lo.h = s.y;
     }
     rt = lo.rt;
   } else {
     if (!edl.rt || edl.w !== s.x || edl.h !== s.y) {
       if (edl.rt) { edl.rt.depthTexture.dispose(); edl.rt.dispose(); }
       if (edl.acc) { edl.acc.dispose(); edl.acc = null; }
-      edl.rt = new THREE.WebGLRenderTarget(s.x, s.y); edl.rt.depthTexture = new THREE.DepthTexture(s.x, s.y);
+      edl.rt = new THREE.WebGLRenderTarget(s.x, s.y); edl.rt.depthTexture = depthTex(s.x, s.y);
       edl.w = s.x; edl.h = s.y;
     }
     rt = edl.rt;
@@ -602,8 +672,8 @@ const monoUni = { on:{ value:1 }, cut:{ value:1 }, zlo:{ value:0 }, zhi:{ value:
 const liveUni = { on:{ value:0 }, tex:{ value:null }, K:{ value:new THREE.Vector4(1, 1, 0, 0) }, sz:{ value:new THREE.Vector2(1, 1) }, view:{ value:new THREE.Matrix4() },
   held:{ value:0 }, heldC:{ value:new THREE.Vector3() }, heldH:{ value:new THREE.Vector3() } };   // held*: old place of the object just gripped, hidden until the map lifts its points
 const liveUniforms = () => ({ uHeld:liveUni.held, uHeldC:liveUni.heldC, uHeldH:liveUni.heldH, uLive:liveUni.on, uLiveTex:liveUni.tex, uLiveK:liveUni.K, uLiveSz:liveUni.sz, uLiveView:liveUni.view });
-const LIVE_GLSL = `uniform float uHeld; uniform vec3 uHeldC; uniform vec3 uHeldH; uniform float uLive; uniform sampler2D uLiveTex; uniform vec4 uLiveK; uniform vec2 uLiveSz; uniform mat4 uLiveView;
-  bool heldCut(vec3 p){ vec3 d = p - uHeldC; return uHeld > 0.5 && abs(d.x) < uHeldH.x + 0.008 && abs(d.y) < uHeldH.y + 0.008 && d.z > 0.006 - uHeldH.z && d.z < uHeldH.z + 0.02; }
+const LIVE_GLSL = `uniform float uHeld; uniform vec3 uHeldC; uniform vec3 uHeldH; uniform float uLive; uniform highp sampler2D uLiveTex; uniform vec4 uLiveK; uniform vec2 uLiveSz; uniform mat4 uLiveView;
+  bool heldCut(vec3 p){ vec3 d = p - uHeldC; return uHeld > 0.5 && abs(d.x) < uHeldH.x + 0.015 && abs(d.y) < uHeldH.y + 0.015 && d.z > min(0.006, 0.4 * uHeldH.z) - uHeldH.z && d.z < uHeldH.z + 0.02; }
   bool liveCut(vec3 p){ if (heldCut(p)) return true; if (uLive < 0.5) return false; vec3 c = (uLiveView * vec4(p, 1.0)).xyz; if (c.z < 0.05) return false;
     vec2 q = floor(vec2(uLiveK.x * c.x / c.z + uLiveK.z, uLiveK.y * c.y / c.z + uLiveK.w) + 0.5); if (q.x < 0.0 || q.y < 0.0 || q.x >= uLiveSz.x || q.y >= uLiveSz.y) return false;
     vec2 t = texture2D(uLiveTex, (q + 0.5) / uLiveSz).rg; return t.g > 0.5 && abs(t.r) > 0.05 && c.z < abs(t.r) + 0.015; }`;
@@ -613,7 +683,7 @@ const MONO_GLSL = LIVE_GLSL + `uniform float uMono; uniform float uObjCut; unifo
 const monoUniforms = () => ({ ...liveUniforms(), uMono:monoUni.on, uObjCut:monoUni.cut, uMapCeil:monoUni.ceil, uMapFloor:monoUni.floor, uZlo:monoUni.zlo, uZhi:monoUni.zhi, uNBox:monoUni.nbox, uBoxC:monoUni.boxC, uBoxH:monoUni.boxH });
 function objBoxes() {   // registered objects (merged, with points loaded — no hole while they load) still in place, not structure, at most 2.5 m wide
   const loaded = o => (o.points && (plyCache.get("p" + o.id) || {}).geom);
-  const list = view ? view.objects.filter(o => loaded(o) && !offDesk(o) && !o.structural && Math.max(...o.extent) <= 2.5).sort((a, b) => (b.n_obs || 0) - (a.n_obs || 0)).slice(0, OBJ_BOXES) : [];
+  const list = view ? view.objects.filter(o => !bodies.has(o.id) && loaded(o) && !offDesk(o) && !o.structural && Math.max(...o.extent) <= 2.5).sort((a, b) => (b.n_obs || 0) - (a.n_obs || 0)).slice(0, OBJ_BOXES) : [];
   // 아래쪽은 물체 밑면 + OBJ_CUT_LIFT 부터: 물체가 놓인 책상 · 바닥 점은 잘라 내지 않음(자르면 물체마다 밑에 검은 네모 구멍)
   list.forEach((o, i) => { const lo = o.pos[2] - o.extent[2] / 2 + OBJ_CUT_LIFT, hi = o.pos[2] + o.extent[2] / 2 + 0.03;
     monoUni.boxC.value[i].set(o.pos[0], o.pos[1], (lo + hi) / 2, 0); monoUni.boxH.value[i].set(o.extent[0] / 2 + 0.03, o.extent[1] / 2 + 0.03, Math.max(hi - lo, 0) / 2, 0); });
@@ -930,7 +1000,9 @@ function mergeSceneChunks() {
   gs.splice(sceneChunks.merged, K, m); sceneChunks.merged++;
   addSceneChunk(m);
 }
-function sceneMat() { const sp = view.scene_points; return pointMat({ size:(sp.voxel || 0.02) * opt("n_ssize"), vertexColors:true, square:true, opacity:opt("n_sop"), mono:true }); }
+// splat size / voxel. A desk map (1 mm voxels) holds one thin layer of points: discs one voxel wide leave gaps between them, 1.5 voxels close them
+const splatK = sp => opt("n_ssize") * (sp && sp.voxel && sp.voxel < 0.005 ? 1.5 : 1);
+function sceneMat() { const sp = view.scene_points; return pointMat({ size:(sp.voxel || 0.02) * splatK(sp), vertexColors:true, square:true, opacity:opt("n_sop"), mono:true }); }
 function addSceneChunk(g) { if (!opt("c_scene")) return; if (!gScene.userData.mat) gScene.userData.mat = sceneMat(); const p = new THREE.Points(g, gScene.userData.mat); p.userData.shared = true; gScene.add(p); }
 // display options changed: rebuild the chunk points with the new material (geometry is reused)
 function rebuildScene() { for (const c of [...gScene.children]) gScene.remove(c); if (gScene.userData.mat) gScene.userData.mat.dispose(); gScene.userData.mat = null; if (view && view.scene_points) for (const g of sceneChunks.geoms) addSceneChunk(g); invalidate(); }
@@ -972,12 +1044,13 @@ function subSplatMat() {
     fragmentShader:SPLAT_FRAG, extensions:{ fragDepth:true } }));
 }
 function subMat() {
-  const sp = view && view.scene_points, vox = ((sp && sp.voxel) || 0.01) * opt("n_ssize");
+  const sp = view && view.scene_points, vox = ((sp && sp.voxel) || 0.01) * splatK(sp);
   const kind = quality === "high" && opt("n_sop") >= 1 && !WEAK_GPU ? "splat" : "square";   // weak GPU: squares (no discard, ~35 % less per point)
   if (sub.mat && sub.kind !== kind) { sub.mat.dispose(); sub.mat = null; }
   if (!sub.mat) {
     sub.kind = kind; sub.mat = kind === "splat" ? subSplatMat() : pointMat({ size:vox, vertexColors:true, square:true, opacity:opt("n_sop"), mono:true });
     for (const c of sub.map.values()) c.mesh.material = sub.mat;
+    for (const b of bodies.values()) b.mesh.material = sub.mat;
   }
   sub.size = kind === "splat" ? vox * SUB_SPLAT_K : vox;
   sub.mat.uniforms.uSize.value = sub.size * (sub.boost || 1);
@@ -1277,7 +1350,7 @@ octVis.tex.magFilter = octVis.tex.minFilter = THREE.NearestFilter; octVis.tex.ge
 const octUni = { sizeK:{ value:1.3 }, minPx:{ value:1.5 }, maxPx:{ value:matchMedia("(pointer: coarse)").matches ? 14 : 50 }, vis:{ value:octVis.tex }, nodes:{ value:null }, ceil:{ value:1e9 }, vox:{ value:0.02 }, g:{ value:32 }, depthL:{ value:5 },
                  pass:{ value:0 }, depth:{ value:null }, res:{ value:new THREE.Vector2(1, 1) }, near:{ value:0.05 }, far:{ value:500 }, band:{ value:1.5 } };
 // round splat fragment shader (octree map and High chunk map): pass 0 colour (+ paraboloid depth in High), pass 1 blended colour × weight
-const SPLAT_FRAG = `uniform float uPass; uniform sampler2D uDepth; uniform vec2 uRes; uniform float uNear; uniform float uFar; uniform float uBand; varying vec3 vC; varying float vR; varying float vZ;
+const SPLAT_FRAG = `uniform float uPass; uniform highp sampler2D uDepth; uniform vec2 uRes; uniform float uNear; uniform float uFar; uniform float uBand; varying vec3 vC; varying float vR; varying float vZ;
       void main(){ vec2 q = gl_PointCoord * 2.0 - 1.0; float r2 = dot(q, q); if (r2 > 1.0) discard;
         if (uPass < 0.5) {
           gl_FragColor = vec4(vC, 1.0);
@@ -1443,7 +1516,7 @@ function drawObjects() {  invalidate();
   gObjs.visible = true;
   gSub.visible = !!(view && view.scene_points && view.scene_points.submap && opt("c_scene"));
   if (view && view.scene_points && opt("c_scene")) {   // whole-scene 3D map points (walls, desks, floor)
-    const sp = view.scene_points, mat = () => pointMat({ size:(sp.voxel || 0.02) * opt("n_ssize"), vertexColors:true, square:true, opacity:opt("n_sop"), mono:true });
+    const sp = view.scene_points, mat = () => pointMat({ size:(sp.voxel || 0.02) * splatK(sp), vertexColors:true, square:true, opacity:opt("n_sop"), mono:true });
     if (sp.octree) {   // octree map: the level-of-detail pass (octUpdate) picks and fetches nodes every frame (node list: binary stream, else octree.json)
       if (!DELTA) loadOctree(sp.octree);
     } else if (sp.submap) {   // pose chunks: the list comes in the binary stream (section 8), else whole from view.json
@@ -1457,10 +1530,21 @@ function drawObjects() {  invalidate();
       if (se && se.geom) { const p = new THREE.Points(se.geom, mat()); p.userData.shared = true; gObjs.add(p); }
     }
   }
+  for (const [id, b] of bodies) { const o = objs.get(id); disposeGroup(b.grp); b.mesh.visible = b.grp.visible = !!(b.T && o && objVisible(o)); }
   const bx = opt("c_boxes") ? [] : null;   // every visible object's box: one merged line set (one draw call), rebuilt only when objects change
   let waiting = 0;   // shown objects whose points are still loading
   for (const o of objs.values()) {
     if (!objVisible(o)) continue;
+    const bd = bodyOf(o);
+    if (bd) {   // one lump: its splats are in gSub; here only what lies over them (box, highlight, state colour, completed shape), riding with it
+      const over = (g, m) => { const p = new THREE.Points(g, m); p.userData.shared = true; p.scale.setScalar(bd.unit); bd.grp.add(p); };
+      const vs = (o.points && o.points.voxel) || 0.004, k = opt("n_psize"), sel = selected === o.id;
+      if (bx) bd.grp.add(bodyBox(bd, STATE_COL[o.state] ?? 0xc83cc8));
+      if (opt("c_points") && opt("s_pcolor") !== "true colour") over(bd.mesh.geometry, pointMat({ size:vs * k, color:opt("s_pcolor") === "id colour" ? idCol(o.id) : STATE_COL[o.state] ?? 0xc83cc8, front:true }));
+      if (sel) over(bd.mesh.geometry, pointMat({ size:vs * k * 1.5, color:0xffe14a, opacity:0.5, square:true }));
+      if (bd.shape && opt("c_shape")) over(bd.shape, pointMat({ size:Math.max(0.003, vs) * k * 1.3, vertexColors:true, opacity:opt("n_shop") }));
+      continue;
+    }
     const st = opt("s_pcolor") === "id colour" ? idCol(o.id) : STATE_COL[o.state] ?? 0xc83cc8;
     const held = heldObj(o), fo = !held && fol.get(o.id), gO = held ? gHeldPts : fo ? fo.g : gObjs;   // held object: drawn in the groups that follow the gripper; a followed one in its own group
     if (bx && fo) fo.g.add(boxLines([o]));
@@ -1541,6 +1625,11 @@ function objFoot(o, th) {   // {c, s, u0, u1, v0, v1, z0, z1}: ranges along (cos
   const [x, y, z] = o.pos, [ex, ey, ez] = o.extent.map(v => Math.min(v, 3) / 2);
   return { c:1, s:0, u0:x - ex, u1:x + ex, v0:y - ey, v1:y + ey, z0:z - ez, z1:z + ez };
 }
+function bodyFoot(b) {   // plan footprint of a body: its box turned by its yaw
+  const e = b.grp.matrix.elements, L = Math.hypot(e[0], e[1]) || 1, c = e[0] / L, s = e[1] / L, m = new THREE.Vector3(...b.c).applyMatrix4(b.grp.matrix), h = b.size.map(v => v / 2);
+  const u = c * m.x + s * m.y, v = -s * m.x + c * m.y;
+  return { c, s, u0:u - h[0], u1:u + h[0], v0:v - h[1], v1:v + h[1], z0:m.z - h[2], z1:m.z + h[2] };
+}
 let classCount = new Map();
 function drawClasses() {
   disposeGroup(gCls); disposeGroup(gHeldCls); classCount = new Map();
@@ -1554,7 +1643,9 @@ function drawClasses() {
       if (!offDesk(o)) classCount.set(o.name, (classCount.get(o.name) || 0) + 1);   // counts match the header (gone objects are grey and listed there apart)
       col.setHex(find.ids.size ? (find.ids.has(o.id) ? 0x22e85a : 0x9ca3af) : offDesk(o) ? 0x6b7280 : objCol(o));   // a search paints its hits bright green, the rest grey
       if (heldObj(o) && !planMode) { hl = o; continue; }
-      const f = objFoot(o, th), fd = folOff(o); f.u0 += f.c * fd[0] + f.s * fd[1]; f.u1 += f.c * fd[0] + f.s * fd[1]; f.v0 += f.c * fd[1] - f.s * fd[0]; f.v1 += f.c * fd[1] - f.s * fd[0]; f.z0 += fd[2]; f.z1 += fd[2];
+      const bd = bodyOf(o);
+      if (bd && !planMode) { if (bd.cls) { bd.grp.remove(bd.cls); bd.cls.geometry.dispose(); bd.cls.material.dispose(); } bd.cls = bodyBox(bd, col); bd.grp.add(bd.cls); continue; }
+      const f = bd ? bodyFoot(bd) : objFoot(o, th), fd = bd ? [0, 0, 0] : folOff(o); f.u0 += f.c * fd[0] + f.s * fd[1]; f.u1 += f.c * fd[0] + f.s * fd[1]; f.v0 += f.c * fd[1] - f.s * fd[0]; f.v1 += f.c * fd[1] - f.s * fd[0]; f.z0 += fd[2]; f.z1 += fd[2];
       const W = (u, v, z) => [f.c * u - f.s * v, f.s * u + f.c * v, z], q = [[f.u0, f.v0], [f.u1, f.v0], [f.u1, f.v1], [f.u0, f.v1]];
       if (planMode) {
         const P = q.map(([u, v]) => W(u, v, 0.05));
@@ -2357,6 +2448,8 @@ setInterval(() => {
   b.style.background = held ? "rgba(240,160,32,.95)" : "rgba(229,72,77,.95)";
   b.style.display = "block";
 }, 250);
+// an arm run is level by its fixed base: re-levelling rebuilds the map, and an arm run keeps no frames to rebuild it from
+if (ARM_RUN) $("b_level").style.display = "none";
 $("b_level").onclick = () => { const b = $("b_level"); b.disabled = true; fetch("/api/level", PAM_POST).finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
 $("b_reset").onclick = () => { const b = $("b_reset"); b.disabled = true; fetch("/api/reset", PAM_POST).finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
 $("b_panel").onclick = () => togglePanel();
@@ -2659,6 +2752,23 @@ function frame(u8) {
       const k = dv.getUint32(a, true), pts = []; let p = a + 4;
       for (let i = 0; i < k; i++) { const id = dv.getUint32(p, true), ver = dv.getUint32(p + 4, true), l = dv.getUint32(p + 8, true); const b = u8.buffer.slice(p + 12, p + 12 + l); shuffle(b); pts.push({ id, ver, b }); tr.push(b); p += 12 + l; }
       out.pts = pts;
+    } else if (tag === 10) {   // BODY: k × { u32 id, ver, len; f32 unit; f32×3 centre, size; points i16×3, u8×3; mesh i16×3, u8×3, u32×3; shape i16×3, u8 }
+      const k = dv.getUint32(a, true), list = []; let p = a + 4;
+      for (let i = 0; i < k; i++) {
+        const id = dv.getUint32(p, true), ver = dv.getUint32(p + 4, true), end = p + 12 + dv.getUint32(p + 8, true); p += 12;
+        const f = j => dv.getFloat32(p + 4 * j, true), unit = f(0), c = [f(1), f(2), f(3)], size = [f(4), f(5), f(6)]; p += 28;
+        const n = () => { const v = dv.getUint32(p, true); p += 4; return v; }, xyz = m => { const v = new Int16Array(u8.buffer.slice(p, p + 6 * m)); p += 6 * m; return v; };
+        const np = n(), pts = xyz(np), col = u8.slice(p, p + 3 * np); p += 3 * np;
+        const nv = n(); p += 9 * nv; const nt = n(); p += 12 * nt;   // the mesh: not drawn
+        const ns = n(), spts = xyz(ns), scol = new Uint8Array(3 * ns);   // completed shape: 0 grey (seen), else sky blue (filled in)
+        for (let j = 0; j < ns; j++) scol.set(u8[p + j] ? [92, 178, 255] : [150, 156, 168], 3 * j);
+        p = end; list.push({ id, ver, unit, c, size, pts, col, spts, scol }); tr.push(pts.buffer, col.buffer, spts.buffer, scol.buffer);
+      }
+      out.bodies = list;
+    } else if (tag === 11) {   // OPOSE: k × { u32 id, flags; f64 t; f32×12 R (rows), p }
+      const k = dv.getUint32(a, true), list = []; let p = a + 4;
+      for (let i = 0; i < k; i++, p += 64) { const m = []; for (let j = 0; j < 12; j++) m.push(dv.getFloat32(p + 16 + 4 * j, true)); list.push({ id:dv.getUint32(p, true), flags:dv.getUint32(p + 4, true), t:dv.getFloat64(p + 8, true), m }); }
+      out.oposes = list;
     }
   }
   postMessage(out, tr);
@@ -2707,6 +2817,8 @@ function applyMapDelta(d) {
 }
 function applyDelta(m) {
   if (m.pose) onFilePose(m.pose);   // the camera first: it does not wait for the view / map work below
+  if (m.bodies) onBodies(m.bodies);
+  if (m.oposes) onBodyPoses(m.oposes);
   if (!m.ver && !m.head && !m.objs && !m.traj && !m.map && !m.oct && !m.sub && !m.pts) { invalidate(); return; }
   const t0 = performance.now();
   met.kb += m.bytes / 1024; met.lastChange = t0;
@@ -2714,6 +2826,7 @@ function applyDelta(m) {
   if (m.objs) {
     const keep = new Set(m.objs.order);
     for (const id of dlt.objs.keys()) if (!keep.has(id)) dlt.objs.delete(id);
+    for (const id of [...bodies.keys()]) if (!keep.has(id)) dropBody(id);
     for (const o of m.objs.set) dlt.objs.set(o.id, o);
     dlt.order = m.objs.order;
   }
@@ -2799,7 +2912,7 @@ async function loadRobotModel() {
     jg.add(motion); motion.add(groups[j.child]); groups[j.parent].add(jg);
     if (j.type !== "fixed") joints[j.name] = { motion, axis:new THREE.Vector3(...j.axis).normalize(), type:j.type };
   }
-  robotModel = { root:groups[spec.root], eeGroup:groups["omx_end_effector_link"] || null, joints, order:spec.joint_order || [], home:spec.home || {}, mount:spec.mount || "", limits:Object.fromEntries(spec.joints.filter(j => j.limit).map(j => [j.name, j.limit])) };
+  robotModel = { root:groups[spec.root], links:groups, eeGroup:groups["omx_end_effector_link"] || null, joints, order:spec.joint_order || [], home:spec.home || {}, mount:spec.mount || "", limits:Object.fromEntries(spec.joints.filter(j => j.limit).map(j => [j.name, j.limit])) };
   styleRobot(robotModel.root);
   setupEE();
   setJoints(robotModel.home);
@@ -2850,6 +2963,7 @@ function stepArm(dt) {
     const p0 = armCur.p.clone(); armCur.p.lerpVectors(A.p, B.p, u); armCur.r.slerpQuaternions(A.r, B.r, u);
     if (d + p0.distanceTo(armCur.p) > 1e-6) { applyArm(); moved = true; }
   }
+  if (bodies.size && stepBodies(dt, moved)) moved = true;
   if (grasp && graspCur.id === grasp.id && graspCur.p.distanceTo(graspTgt.p) + (1 - Math.abs(graspCur.q.dot(graspTgt.q))) > 1e-6) {
     graspCur.p.lerp(graspTgt.p, k); graspCur.q.slerp(graspTgt.q, k); graspCur.m.compose(graspCur.p, graspCur.q, new THREE.Vector3(1, 1, 1));
     placeHeld(); moved = true;
@@ -3408,7 +3522,7 @@ function lcamMesh(w, h) {
     vertexShader:`attribute float dep; uniform vec4 K; uniform vec2 sz; varying vec2 vUv; varying float vCut;
       void main(){ float d = abs(dep); vCut = dep > 0.0 ? 0.0 : 1.0; vUv = (position.xy + 0.5) / sz;
         gl_Position = projectionMatrix * modelViewMatrix * vec4((position.x - K.z) / K.x * d, (position.y - K.w) / K.y * d, d, 1.0); }`,
-    fragmentShader:`uniform sampler2D map; uniform sampler2D uLiveTex; varying vec2 vUv; varying float vCut;
+    fragmentShader:`uniform sampler2D map; uniform highp sampler2D uLiveTex; varying vec2 vUv; varying float vCut;
       void main(){ if (vCut > 0.0001 || texture2D(uLiveTex, vUv).g < 0.5) discard; gl_FragColor = vec4(texture2D(map, vUv).rgb, 1.0); }`,
     side:THREE.DoubleSide, polygonOffset:true, polygonOffsetFactor:-1, polygonOffsetUnits:-1 });
   const m = new THREE.Mesh(g, mat); m.frustumCulled = false; m.matrixAutoUpdate = false; m.visible = false;

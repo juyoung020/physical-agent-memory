@@ -6,9 +6,6 @@
 //! 로그 오즈를 더하지 않고 평균한다. 배운 차원과 다른 등뼈(시험 · 보드 모델)는 코사인으로 맞춘 곡선을 쓴다.
 use std::sync::OnceLock;
 
-/// 이 확률 이상이면 같은 물체
-pub const SAME_P: f32 = 0.5;
-
 struct Net {
     mean: Vec<f32>,
     /// r × dim, 줄마다 scale 을 곱하면 잡음이 1 인 축
@@ -84,10 +81,6 @@ pub fn log_odds(s: usize, x: &[f32], y: &[f32]) -> f32 {
     n.a * llr + n.b
 }
 
-pub fn prob(log_odds: f32) -> f32 {
-    1.0 / (1.0 + (-log_odds).exp())
-}
-
 /// 한 기록에 대한 관측 하나의 증거
 pub struct AttachEv {
     /// 관측 점 가운데 그 기록의 면에 놓인 수 · 견준 수
@@ -96,31 +89,58 @@ pub struct AttachEv {
     /// 거꿀: 기록의 면(굵은 칸) 가운데 이 관측이 덮은 수 · 견준 수
     pub cover: u32,
     pub cells: u32,
-    /// 센서마다 가장 잘 맞는 저장된 시점과의 로그 오즈([`log_odds`])
-    pub look: [f32; 2],
-    /// 이 장면에서 그 기록이 이미 다른 검출을 받았나
-    pub taken: bool,
+    /// 센서마다 가장 잘 맞는 저장된 시점과의 로그 오즈([`log_odds`]), 견줄 생김새가 없으면 None
+    pub look: Option<[f32; 2]>,
+    /// 이 장면에서 그 기록을 이미 받은 다른 검출과 마스크가 겹친 화소(작은 쪽에서 고른 것 가운데 수 · 고른 수), 아직 아무도 받지 않았으면 None
+    pub beside: Option<(u32, u32)>,
 }
 
-/// 관측이 그 기록의 것일 로그 확률비. 두 방향의 면 증거는 베타-이항(같은 물체 대 다른 물체), 다섯 증거의 무게는 함께 틀리는 만큼을 셈해 맞춘 것.
-/// 값과 맞춘 자료는 vocab/identity/attach.json
-pub fn attach(e: &AttachEv) -> f64 {
-    struct P {
-        surf: [[f64; 2]; 2],
-        cover: [[f64; 2]; 2],
-        /// 이 장면에 이미 받은 몫: [아직 아님, 이미 받음] 의 로그비
-        taken: [f64; 2],
-        w: [f64; 6],
-    }
-    static PAR: OnceLock<P> = OnceLock::new();
-    let p = PAR.get_or_init(|| {
+/// 배운 두 분포: 같은 물체일 때 · 다른 물체일 때
+type Two = [[f64; 2]; 2];
+
+struct AttachFit {
+    surf: Two,
+    cover: Two,
+    inside: Two,
+    /// [아직 아무도, 이미 받음] 의 로그비
+    taken: [f64; 2],
+    /// 면 · DINOv3 · SigLIP2 · 덮음 · 받음 · 겹침 · 사전
+    w: [f64; 7],
+}
+
+fn fit() -> &'static AttachFit {
+    static F: OnceLock<AttachFit> = OnceLock::new();
+    F.get_or_init(|| {
         let j: serde_json::Value = serde_json::from_str(include_str!("../../vocab/identity/attach.json")).expect("attach.json");
-        let two = |v: &serde_json::Value| ["same", "other"].map(|k| [0, 1].map(|i| v[k][i].as_f64().unwrap()));
-        P { taken: [0, 1].map(|i| j["taken"][i].as_f64().unwrap()), surf: two(&j["on_surface"]), cover: two(&j["covered"]), w: ["on_surface", "dinov3", "siglip2", "covered", "taken", "prior"].map(|k| j["weights"][k].as_f64().unwrap()) }
-    });
-    let ratio = |q: &[[f64; 2]; 2], h: u32, n: u32| beta_binomial(h, n, q[0]) - beta_binomial(h, n, q[1]);
-    let ln9 = 9f64.ln();
-    p.w[0] * ratio(&p.surf, e.hit, e.n) + p.w[1] * (e.look[0] as f64 + ln9) + p.w[2] * (e.look[1] as f64 + ln9) + p.w[3] * ratio(&p.cover, e.cover, e.cells) + p.w[4] * p.taken[e.taken as usize] + p.w[5]
+        let num = |v: &serde_json::Value| v.as_f64().expect("attach.json");
+        let two = |k: &str| ["same", "other"].map(|c| [0, 1].map(|i| num(&j[k][c][i])));
+        AttachFit {
+            surf: two("on_surface"),
+            cover: two("covered"),
+            inside: two("inside"),
+            taken: [0, 1].map(|i| num(&j["taken"][i])),
+            w: ["on_surface", "dinov3", "siglip2", "covered", "taken", "inside", "prior"].map(|k| num(&j["weights"][k])),
+        }
+    })
+}
+
+/// 관측이 그 기록의 것일 로그 확률비. 면 · 마스크 겹침의 몫은 베타-이항(같은 물체 대 다른 물체), 증거마다의 무게는 함께 틀리는 만큼을 셈해
+/// 맞춘 것. 값과 맞춘 자료는 vocab/identity/attach.json
+pub fn attach(e: &AttachEv) -> f64 {
+    let p = fit();
+    let ratio = |q: &Two, h: u32, n: u32| beta_binomial(h, n, q[0]) - beta_binomial(h, n, q[1]);
+    // 맞춘 곡선은 사전 1:9 를 품고 있어 빼고 씀(생김새가 없으면 0)
+    let look = e.look.map_or([0.0; 2], |l| l.map(|x| x as f64 + 9f64.ln()));
+    let x = [
+        ratio(&p.surf, e.hit, e.n),
+        look[0],
+        look[1],
+        ratio(&p.cover, e.cover, e.cells),
+        p.taken[e.beside.is_some() as usize],
+        e.beside.map_or(0.0, |(h, n)| ratio(&p.inside, h, n)),
+        1.0,
+    ];
+    x.iter().zip(&p.w).map(|(x, w)| x * w).sum()
 }
 
 /// n 가운데 h 의 로그 확률(조합 수는 뺀 것): 물체마다 제 비율이 Beta(a, b) 에서 나옴
@@ -157,7 +177,7 @@ mod tests {
     }
     #[test]
     fn attach_weighs_both_surfaces_and_the_look() {
-        let ev = |hit, cover, look| AttachEv { hit, n: 64, cover, cells: 64, look: [look; 2], taken: false };
+        let ev = |hit, cover, look| AttachEv { hit, n: 64, cover, cells: 64, look: Some([look; 2]), beside: None };
         // 로그 감마: 5! · Γ(1/2)
         assert!((ln_gamma(6.0) - 120f64.ln()).abs() < 1e-9 && (ln_gamma(0.5) - std::f64::consts::PI.sqrt().ln()).abs() < 1e-9);
         // 다시 본 물체는 붙고, 큰 기록 귀퉁이에 닿은 다르게 생긴 것은 새 물체

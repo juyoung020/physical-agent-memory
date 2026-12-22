@@ -20,11 +20,13 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const USAGE: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <memory folder>] [--arm host:port] [--go]
+pub const USAGE: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <memory folder>] [--arm host:port] [--tries n] [--then <object> --to <x> <y> …] [--go]
 pam-arm rest [--arm host:port]";
 
-pub const HELP: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <memory folder>] [--arm host:port] [--go]
+pub const HELP: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <memory folder>] [--arm host:port] [--tries n] [--then <object> --to <x> <y> …] [--go]
   move one object of the live map to another place on the desk. Without --go: plan and collision check only, the arm stays still.
+  --then adds another move: the arm goes from one to the next without resting. When the jaws close on nothing the arm looks again and
+  tries once more (--tries, default 2 in all).
   One line of JSON; ok: false comes with stage, why and next (what to do then). Exit code 0 only when ok.
 pam-arm rest [--arm host:port]
   MOVES THE ARM to the rest pose and turns the torque off. The jaws open on the way: a held object falls.
@@ -82,6 +84,11 @@ const SET: f64 = 3.0;
 const WALL: f64 = 0.009;
 /// 지도가 옮긴 물체를 싣기를 기다리는 시간(s). view.json 은 10 초마다 쓴다
 const MAP_WAIT: f64 = 14.0;
+/// 이어서 같은 물체를 집거나 놓친 물체를 다시 집기 전에, 지도가 바라본 장면을 처리하기를 기다리는 가장 긴 시간(s)
+const FRESH_WAIT: f64 = 6.0;
+/// 바라본 동작이 끝난 때부터 거꾸로 이만큼(s) 안에 찍힌 장면이면 다시 본 것: 머문 1 초 + 정착 + 자세에 거의 다 온 마지막 1 초. 지도는 2 초에 한 장을
+/// 처리하므로 머문 동안만 세면 한 장을 더 기다린다(실물: 물체가 다 보인 장면을 0.7 초 차이로 버리고 6 초를 섰다)
+const LOOK_SEEN: f64 = LOOK_S + 0.25 + 1.0;
 /// 쉬는 자세 앞 경유점, 책상 위로 든 보기 자세(틱)
 const UP: [f64; 6] = [2048.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0];
 /// 집게는 GRIP_CLEAR: 이보다 오므리면 움직이는 턱이 깊이 카메라 한쪽 눈을 가려 화면 가운데 깊이가 빈다
@@ -92,8 +99,9 @@ const HOVER: [f64; 6] = [1871.0, 1507.0, 2053.0, 3109.0, 1004.0, GRIP_CLEAR];
 const GRIP_SPEED: f64 = 600.0;
 /// 쥐기 · 놓기 구간에서 두 턱 패드가 책상에 들어가도 되는 깊이(m): 턱은 책상 2 mm 위에서 닫고, 닫는 턱이 원호로 책상을 스친다
 const PAD_DESK: f64 = 0.003;
-/// 후보: 기울기(도), 기울기마다 수
-const TILTS: [f64; 2] = [35.0, 15.0];
+/// 후보: 기울기(도), 기울기마다 수. 관절이 5 개라 기울일수록 집게를 돌릴 수 있는 방향이 줄어든다(닫는 축이 팔 방향에 묶임):
+/// 비스듬히 놓인 납작한 것(치약, 48°)은 곧게 내려가야만 짧은 쪽을 쥔다
+const TILTS: [f64; 5] = [35.0, 25.0, 15.0, 7.0, 0.0];
 const N_CAND: usize = 40;
 
 /// 같은 이름의 두 물체 중심이 이보다 가까우면(m) 한 물건
@@ -461,18 +469,18 @@ fn arrived<'a>(objs: &'a [Obj], id: u64, name: &str, to: [f64; 2]) -> Option<&'a
     objs.iter().filter(|o| d(o) < NEAR && (o.id == id || o.name == name)).min_by(|a, b| (a.id != id).cmp(&(b.id != id)).then(d(a).total_cmp(&d(b))))
 }
 
-/// 옮긴 뒤 지도: 새 자리의 그 물체, 옛 자리에 남은 같은 이름
-fn on_map(mem: &Path, o: &Obj, to: [f64; 2]) -> Value {
+/// 옮긴 뒤 지도: 새 자리의 그 물체, 옛 자리에 남은 같은 이름. since: 이 시각 뒤에 다시 본 것이어야 함(놓은 자리에 맞춘 뒤, FRESH_WAIT 까지만 기다림)
+fn on_map(mem: &Path, o: &Obj, to: [f64; 2], since: Option<f64>) -> Value {
     let t0 = Instant::now();
     loop {
         let objs = live(mem).unwrap_or_default();
-        let now = arrived(&objs, o.id, &o.name, to);
+        let now = arrived(&objs, o.id, &o.name, to).filter(|b| since.is_none_or(|t| b.last_seen >= t || t0.elapsed().as_secs_f64() > FRESH_WAIT));
         if now.is_some() || t0.elapsed().as_secs_f64() > MAP_WAIT {
             let mm = |c: [f64; 2]| c.map(|x| (x * 1e3).round());
             let left: Vec<String> = objs.iter().filter(|b| (b.id == o.id || b.name == o.name) && (b.c[0] - o.c[0]).hypot(b.c[1] - o.c[1]) < TWIN).map(|b| format!("O{} {}", b.id, b.name)).collect();
             return json!({"seen_at_goal": now.is_some(), "object": now.map(|b| format!("O{} {}", b.id, b.name)), "place_mm": now.map(|b| mm(b.c)), "off_goal_mm": now.map(|b| ((b.c[0] - to[0]).hypot(b.c[1] - to[1]) * 1e3).round()), "left_at_old_place": left});
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -542,12 +550,24 @@ fn sweep_path(robot: &Robot, w: &[Way], rest_near: i32) -> (pp::Path6, Vec<Strin
     (p, names)
 }
 
-fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
+/// 한 번 옮기기가 끝나고 팔이 할 일
+#[derive(Clone, Copy, Default)]
+struct After {
+    /// 다음 작업이 있음: 쉬러 가지 않고 놓은 자리를 바라본 채 토크를 켜고 선다
+    stay: bool,
+    /// 다음 작업이 같은 물체: 지도가 놓은 자리를 다시 본 뒤에 끝낸다
+    fresh: bool,
+    /// 빈 곳을 쥐면 다시 해 볼 것임: 쉬러 가지 않고 집으려던 자리를 바라본 채 선다(답에 "looking")
+    again: bool,
+}
+
+/// via_hover: 이미 위에 있어도 HOVER 를 거쳐 감(바로 가는 길이 모두 막혔을 때)
+fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, via_hover: bool) -> Result<Value, Value> {
     let t0 = Instant::now();
     let mut laps = Laps { t: t0, ms: Default::default() };
     let opt = |k: &str| v.iter().position(|a| a == k).map(|i| i + 1);
     let usage = |e: String| fail("find", e, USAGE);
-    check_args(v, &["--to", "--shape", "--mem", "--arm"], &["--go"]).map_err(usage)?;
+    check_args(v, &["--to", "--shape", "--mem", "--arm", "--tries"], &["--go"]).map_err(usage)?;
     let num = |i: usize| v.get(i).and_then(|x| x.parse::<f64>().ok()).map(|x| x / 1e3);
     let to = opt("--to").and_then(|i| Some([num(i)?, num(i + 1)?])).ok_or_else(|| usage("--to <x mm> <y mm> is missing".into()))?;
     let what: Vec<&str> = v[1..].iter().take_while(|a| !a.starts_with("--")).map(String::as_str).collect();
@@ -652,7 +672,13 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
     };
     laps.lap("planner");
     // 시작 자세에서 책상 위 자세를 거쳐 잡으러 가는 길
+    // 앞 작업을 마치고 위에서 바라보던 자세면 HOVER 로 돌아가지 않고 바로 간다(길은 똑같이 검사)
+    let z = |t: &[f64; 6]| robot.tcp(&kin::ticks_to_rad(t)).p[2];
+    let direct = !via_hover && z(&start) > z(&HOVER) - LOOK_LOWER - 0.01;
     let full = |w: &[Way]| -> Vec<Way> {
+        if direct {
+            return w.to_vec();
+        }
         let mut p = if (0..5).all(|k| (start[k] - REST[k]).abs() < 60.0) { vec![("up", UP), ("hover", HOVER)] } else { vec![("hover", HOVER)] };
         // 가는 동안 집게는 잡을 때의 벌림 그대로(도중에 조금이라도 닫으면 집게 실행기가 집기로 본다).
         // 다만 쉬는 자세에서 올라가는 동안은 쉴 때 벌림 그대로: 책상에 붙은 턱을 그 자리에서 벌리면 옆 물체를 친다(벌리기만 하므로 집기로 보이지 않음)
@@ -723,6 +749,9 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
     laps.lap("shake");
     let chosen = pass.iter().copied().find(|&i| shaken[i] >= 3);
     let Some(i) = chosen else {
+        if direct {
+            return job(v, robot_xml, dir, after, true);
+        }
         // 앞 계획부터 처음 걸린 까닭
         let why = (0..plans.len())
             .find_map(|i| {
@@ -780,52 +809,209 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
     let held_at = |n: &'static str, x: &[f64; 6]| -> Way { (n, [x[0], x[1], x[2], x[3], x[4], w[k(n)].1[5]]) };
     send(&mut arm, &[held_at("close", &down), held_at("hold", &down)], false, Some(o.id)).map_err(|e| stop("grasp", e))?;
     let (ok, g0, load) = held(&mut arm).map_err(|e| stop("grasp", e))?;
+    // 놓침(빈 곳을 쥠 · 들다 미끄러짐): 벌리고 물러나, 더 해 볼 수 있으면 그 자리를 바라보고 아니면 쉬러 간다
+    let missed = |arm: &mut Tcp, at: &str, why: String| -> Value {
+        let mut open = w[k(at)].1;
+        open[5] = w[k("pre")].1[5];
+        let mut b = vec![("open", open), ("pre", w[k("pre")].1)];
+        if after.again {
+            // 밀렸을 수 있으니 둘레까지 보이게
+            let q = look_at(&robot, from, o.len.max(o.wid) / 2.0 + 0.02);
+            b.extend([("look", q), ("look", q)]);
+        } else {
+            b.extend(home_ways());
+        }
+        if let Err(e) = send(arm, &b, !after.again, None) {
+            return stop("home", e);
+        }
+        if after.again {
+            let mut e = fail("grasp", why, "");
+            e["looking"] = json!({"id": o.id, "name": o.name, "from": from, "since": crate::source::now() - LOOK_SEEN});
+            return e;
+        }
+        fail("grasp", format!("{why}; the arm is back at rest"), "let the camera see the object again (its place on the map may be off), then retry")
+    };
     if !ok {
         // 빈손으로 닫힌 것: 그 틱이 오늘의 빈손 닫힘
         crate::held::save_grip_empty(g0, "pam-arm move closed on nothing");
-        let mut b = vec![("open", w[k("down")].1), ("pre", w[k("pre")].1)];
-        b.extend(home_ways());
-        send(&mut arm, &b, true, None).map_err(|e| stop("home", e))?;
-        return Err(fail("grasp", format!("the jaws closed on nothing (tick {g0:.0}, load {load:.0}); the arm is back at rest"), "let the camera see the object again (its place on the map may be off), then retry"));
+        return Err(missed(&mut arm, "down", format!("the jaws closed on nothing (tick {g0:.0}, load {load:.0})")));
     }
     send(&mut arm, &w[k("lift")..=k("lift")], false, Some(o.id)).map_err(|e| stop("carry", e))?;
     // 든 뒤 집게가 빈손 닫힘까지 닫혔으면 미끄러져 놓친 것. 조금 더 닫힌 것은 무른 물체가 눌린 것(튜브: 1358 → 1349 로 쥔 채 들림, 손목 사진)
     let g1 = arm.state().map_err(|e| stop("carry", e))?[5];
     if g1 < g0 - 8.0 && g1 <= crate::held::grip_empty_tick() + crate::held::DROP_OVER_EMPTY {
-        return Err(stop("carry", format!("the object slipped while lifting (gripper tick {g0:.0} → {g1:.0})")));
+        return Err(missed(&mut arm, "lift", format!("the object slipped while lifting (gripper tick {g0:.0} → {g1:.0})")));
     }
     // 놓을 때는 처짐을 바로잡지 않는다: 물체가 책상에 닿아 있어 나아지지 않았다(실물: 6 → 6, 8 → 11 mm)
     send(&mut arm, &w[k("above")..], false, Some(o.id)).map_err(|e| stop("carry", e))?;
     // 새 자리를 바라보며 머문 뒤 쉬러 감
-    send(&mut arm, &after_ways(look), true, None).map_err(|e| stop("home", e))?;
+    let mut b = after_ways(look);
+    if after.stay {
+        b.truncate(2);
+    }
+    send(&mut arm, &b, !after.stay, None).map_err(|e| stop("home", e))?;
+    let since = after.fresh.then(|| crate::source::now() - LOOK_SEEN);
     out["held"] = json!({"tick": g0, "load": load});
     let tip = |t: &[f64; 6]| robot.tcp(&kin::ticks_to_rad(t)).p;
     out["tip_off_mm"] = json!(sag_down.map(|a| (kin::norm(kin::sub(tip(&a), tip(&w[k("down")].1))) * 1e4).round() / 10.0));
-    out["map"] = on_map(&mem, o, to);
+    out["map"] = on_map(&mem, o, to, since);
     out["total_s"] = json!((t0.elapsed().as_secs_f64() * 10.0).round() / 10.0);
     Ok(out)
 }
 
+/// `move A --to … --then B --to … --go` → 작업마다 인자(move 부터). --go · --mem · --arm · --tries 는 어디에 있든 모두에
+fn tasks(v: &[String]) -> Vec<Vec<String>> {
+    let (mut shared, mut parts) = (vec![], vec![vec![]]);
+    let mut i = 1;
+    while i < v.len() {
+        match v[i].as_str() {
+            "--then" => parts.push(vec![]),
+            "--go" => shared.push(v[i].clone()),
+            "--mem" | "--arm" | "--tries" => {
+                shared.extend(v[i..(i + 2).min(v.len())].iter().cloned());
+                i += 1;
+            }
+            _ => parts.last_mut().unwrap().push(v[i].clone()),
+        }
+        i += 1;
+    }
+    parts.into_iter().map(|p| std::iter::once("move".to_string()).chain(p).chain(shared.iter().cloned()).collect()).collect()
+}
+
+/// 놓친 물체를 다시 본 지도에서 찾음: 같은 번호, 없으면 같은 이름 가운데 가장 가까운 것(AGAIN_NEAR 안). 바라본 뒤 처리한 장면을 기다린다
+fn seen_again(mem: &Path, look: &Value) -> Option<Obj> {
+    const AGAIN_NEAR: f64 = 0.10;
+    let (id, name, since) = (look["id"].as_u64()?, look["name"].as_str()?, look["since"].as_f64()?);
+    let at = [look["from"][0].as_f64()?, look["from"][1].as_f64()?];
+    let t0 = Instant::now();
+    loop {
+        let objs = live(mem).unwrap_or_default();
+        let d = |o: &Obj| (o.c[0] - at[0]).hypot(o.c[1] - at[1]);
+        let late = t0.elapsed().as_secs_f64() > FRESH_WAIT;
+        let o = objs.into_iter().filter(|o| d(o) < AGAIN_NEAR && (o.id == id || o.name == name) && (o.last_seen >= since || late)).min_by(|a, b| (a.id != id).cmp(&(b.id != id)).then(d(a).total_cmp(&d(b))));
+        if o.is_some() || late {
+            return o;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// 여러 작업에서 번호로 준 물체들: 번호 → 마지막으로 안 (지금 번호, 이름, 자리). 지도는 한 물건을 둘로 기억하다 합치기도 하므로
+/// (실물: 작업 도중 테이프 O17 이 O9 로) 처음에 준 번호가 사라져도 그 자리의 물체로 이어 간다
+type Known = std::collections::HashMap<u64, (u64, String, [f64; 2])>;
+
+fn id_word(w: &str) -> Option<u64> {
+    w.trim_start_matches(['O', 'o', '#']).parse().ok()
+}
+
+/// 번호 `id` 로 준 물체의 지금 번호. 번호가 남아 있으면 그대로, 없으면 알던 자리에서 가장 가까운 것(같은 이름 먼저)
+fn now_id(known: &Known, objs: &[Obj], id: u64) -> u64 {
+    let Some((cur, name, at)) = known.get(&id) else { return id };
+    if objs.iter().any(|o| o.id == *cur) {
+        return *cur;
+    }
+    let d = |o: &Obj| (o.c[0] - at[0]).hypot(o.c[1] - at[1]);
+    objs.iter().filter(|o| d(o) < TWIN).min_by(|a, b| (a.name != *name).cmp(&(b.name != *name)).then(d(a).total_cmp(&d(b)))).map_or(id, |o| o.id)
+}
+
 pub fn run(v: &[String], robot_xml: PathBuf) -> i32 {
     let t0 = Instant::now();
-    let dir = PathBuf::from("data/real").join(format!("move_{}_{}", (crate::source::now() * 1e3) as u64, std::process::id()));
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        println!("{}", fail("find", format!("{}: {e}", dir.display()), "run it from the repository folder"));
-        return 1;
+    if v.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{HELP}");
+        return 0;
     }
-    let mut r = job(v, &robot_xml, &dir).unwrap_or_else(|e| e);
-    // 계획까지의 실패는 계획 시간, 팔을 움직인 뒤의 실패는 걸린 시간
-    if r.get("plan_ms").is_none() {
-        let s = t0.elapsed().as_secs_f64();
-        match r["stage"].as_str() {
-            Some("find" | "plan") => r["plan_ms"] = json!((s * 1e4).round() / 10.0),
-            _ => r["total_s"] = json!((s * 10.0).round() / 10.0),
+    let opt = |k: &str| v.iter().position(|a| a == k).and_then(|i| v.get(i + 1));
+    let tries = opt("--tries").and_then(|x| x.parse::<usize>().ok()).unwrap_or(2).max(1);
+    let mem = opt("--mem").map_or_else(|| PathBuf::from("data/memory/desk"), PathBuf::from);
+    let go = v.iter().any(|a| a == "--go");
+    let list = tasks(v);
+    let mut done: Vec<Value> = vec![];
+    let mut known: Known = if list.len() > 1 { live(&mem).unwrap_or_default().into_iter().map(|o| (o.id, (o.id, o.name, o.c))).collect() } else { Known::new() };
+    let mut raised = false; // 팔이 토크를 켠 채 위에서 바라보고 있음
+    for (n, task) in list.iter().enumerate() {
+        let next = list.get(n + 1);
+        let mut task = task.clone();
+        // 번호 하나로 준 물체(자리 `x y` 는 두 낱말)
+        let given = task.get(1).filter(|_| task.get(2).is_some_and(|a| a.starts_with("--"))).and_then(|w| id_word(w));
+        if let Some(id) = given.filter(|_| n > 0 && go) {
+            task[1] = format!("O{}", now_id(&known, &live(&mem).unwrap_or_default(), id));
+        }
+        let mut missed = 0;
+        let r = loop {
+            let t1 = Instant::now();
+            let dir = PathBuf::from("data/real").join(format!("move_{}_{}", (crate::source::now() * 1e3) as u64, std::process::id()));
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                break fail("find", format!("{}: {e}", dir.display()), "run it from the repository folder");
+            }
+            // 다음 작업의 물체를 자리로 주었으면 같은 물체인지 모르니 다시 본 지도를 기다린다
+            let after = After { stay: go && next.is_some(), fresh: next.is_some_and(|t| t.get(1) == list[n].get(1) || t.get(1).is_some_and(|x| x.parse::<f64>().is_ok())), again: missed + 1 < tries };
+            let mut r = job(&task, &robot_xml, &dir, after, false).unwrap_or_else(|e| e);
+            // 계획까지의 실패는 계획 시간, 팔을 움직인 뒤의 실패는 걸린 시간
+            if r.get("plan_ms").is_none() {
+                let s = t1.elapsed().as_secs_f64();
+                match r["stage"].as_str() {
+                    Some("find" | "plan") => r["plan_ms"] = json!((s * 1e4).round() / 10.0),
+                    _ => r["total_s"] = json!((s * 10.0).round() / 10.0),
+                }
+            }
+            r["dir"] = json!(dir);
+            let _ = std::fs::write(dir.join("result.json"), r.to_string());
+            let look = r["looking"].take();
+            if look.is_null() {
+                r.as_object_mut().unwrap().remove("looking");
+                r["tries"] = json!(missed + 1);
+                raised = go && if r["ok"] == true { after.stay } else { raised && matches!(r["stage"].as_str(), Some("find" | "plan")) };
+                break r;
+            }
+            // 놓침: 팔은 그 자리를 바라보고 있다. 다시 본 자리로 한 번 더
+            raised = true;
+            missed += 1;
+            match seen_again(&mem, &look) {
+                Some(o) => {
+                    let to = task.iter().position(|a| a == "--to").unwrap_or(1);
+                    task.splice(1..to, [format!("O{}", o.id)]);
+                }
+                None => {
+                    r.as_object_mut().unwrap().remove("looking");
+                    r["tries"] = json!(missed);
+                    r["next"] = json!("the object is no longer seen where it was: sweep the desk (or look at it) and try again");
+                    break r;
+                }
+            }
+        };
+        let ok = r["ok"] == true;
+        // 옮긴 물체의 새 자리와 번호
+        if let (Some(id), Some(at)) = (given, r["map"]["place_mm"].as_array()) {
+            if let (Some(x), Some(y), Some((w, name))) = (at[0].as_f64(), at[1].as_f64(), r["map"]["object"].as_str().and_then(|s| s.split_once(' '))) {
+                if let Some(now) = id_word(w) {
+                    known.insert(id, (now, name.to_string(), [x / 1e3, y / 1e3]));
+                }
+            }
+        }
+        done.push(r);
+        if !ok && go {
+            break;
         }
     }
-    r["dir"] = json!(dir);
-    let _ = std::fs::write(dir.join("result.json"), r.to_string());
+    // 위에 선 채 끝났으면(다음 작업을 계획하지 못함 · 놓친 물체가 안 보임) 쉬러 간다. 서보가 멈춘 실패는 그대로 둔다
+    if raised && done.last().is_some_and(|r| r["ok"] != true) {
+        let e = rest_arm(v).err();
+        if let Some(r) = done.last_mut() {
+            r["arm"] = json!(e.map_or("back at rest, torque off".into(), |e| format!("could not go to rest: {e}")));
+        }
+    }
+    let ok = done.len() == list.len() && done.iter().all(|r| r["ok"] == true);
+    let r = if list.len() == 1 {
+        done.remove(0)
+    } else {
+        let mut r = json!({"ok": ok, "tasks": done, "of": list.len(), "total_s": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0});
+        if !go {
+            r["note"] = json!("planned only, each against the map as it is now; add --go to move the real arm");
+        }
+        r
+    };
     println!("{r}");
-    (r["ok"] != true) as i32
+    !ok as i32
 }
 
 /// rest · grip-cal 의 인자: --arm <host:port> 뿐(그 밖의 것이 있으면 움직이지 않음)
@@ -839,14 +1025,19 @@ fn only_arm(v: &[String]) -> Result<(), String> {
 /// `pam-arm rest`
 pub fn rest(v: &[String]) -> Result<(), String> {
     only_arm(v)?;
+    let p = rest_arm(v)?;
+    println!("{}", json!({"ok": true, "ticks": p, "torque": "off"}));
+    Ok(())
+}
+
+/// 쉬는 자세로 가서 토크를 끔
+fn rest_arm(v: &[String]) -> Result<[f64; 6], String> {
     let a = crate::source::ArmAddr::from_args(v, crate::source::REAL_ARM)?;
     let mut arm = Tcp { state: a.state, motion: a.motion, camera: a.camera };
     let s = arm.state()?;
     // 이미 쉬는 자세 둘레면 위로 돌아가지 않고 바로
     let w = if (0..5).all(|k| (s[k] - REST[k]).abs() < 60.0) { home_ways()[2..].to_vec() } else { home_ways() };
-    let p = send(&mut arm, &w, true, None)?;
-    println!("{}", json!({"ok": true, "ticks": p, "torque": "off"}));
-    Ok(())
+    send(&mut arm, &w, true, None)
 }
 
 /// `pam-arm grip-cal`: 위 자세에서 빈손으로 집게를 닫아 선 틱을 재고(held::GRIP_EMPTY_FILE) 쉬는 자세로(토크 끔)
@@ -903,6 +1094,16 @@ mod tests {
         assert!(check_args(&v("move O1 --to 300 -100 --go"), &["--to", "--shape", "--mem", "--arm"], &["--go"]).is_ok());
     }
 
+    /// --then 으로 나눈 작업마다 제 인자와 함께 쓰는 인자를 받는다
+    #[test]
+    fn then_splits_tasks_and_shares_options() {
+        let v = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        let j = |t: &[String]| t.join(" ");
+        let t = tasks(&v("move O3 --to 225 50 --then tape --to 340 -14 --shape ring --go --mem d --then 300 200 --to 1 2"));
+        assert_eq!(t.iter().map(|t| j(t)).collect::<Vec<_>>(), ["move O3 --to 225 50 --go --mem d", "move tape --to 340 -14 --shape ring --go --mem d", "move 300 200 --to 1 2 --go --mem d"]);
+        assert_eq!(tasks(&v("move O1 --to 3 4")).len(), 1);
+    }
+
     /// 빨리 도는 부하는 빼고, 선 채 미는 부하는 본다
     #[test]
     fn pan_push_ignores_the_load_of_turning() {
@@ -944,6 +1145,15 @@ mod tests {
         assert_eq!(arrived(&o, 23, "tape", [0.364, 0.160]).unwrap().id, 29);
         assert!(arrived(&o, 23, "tape", [0.24, 0.063]).is_none());
         assert!(arrived(&o[1..], 23, "tape", [0.364, 0.160]).is_none());
+    }
+
+    #[test]
+    fn a_later_task_follows_an_object_whose_id_was_merged() {
+        let known: Known = [(17, (17, "tape".to_string(), [0.297, 0.228]))].into();
+        let near = [obj(9, "tape", [0.297, 0.225], 0.08, 0.08), obj(3, "paper", [0.297, 0.228], 0.08, 0.08)];
+        assert_eq!(now_id(&known, &near, 17), 9);
+        assert_eq!(now_id(&known, &[obj(17, "tape", [0.1, 0.1], 0.08, 0.08), obj(9, "tape", [0.297, 0.225], 0.08, 0.08)], 17), 17);
+        assert_eq!(now_id(&known, &[obj(9, "tape", [0.1, 0.1], 0.08, 0.08)], 17), 17, "멀면 잇지 않음");
     }
 
     #[test]
