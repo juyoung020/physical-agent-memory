@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm move` checks every neighbour that does not overlap the object. A long object was taken as a circle of its length, so things beside it were left out of the collision check: carrying a 200 mm tube pushed a razor and a tape roll about 70 mm aside.
+- New arm calibration (joint zeros, and the height of the base over the desk as `base_z_m`): the same point seen from different poses lands 2.8 to 3.0 mm apart instead of 4.8 to 5.9 mm. The arm model of the collision checks and the viewer's arm stand at the calibrated height too.
 - `pam-arm move` sets objects down where asked: the closing jaw pushes the object against the fixed one by the 15 mm clearance, and that slide is now added to the goal. A toothpaste sachet moved to the same five places landed 1 to 8 mm off by the map, before 12 to 19 mm.
 - `pam-arm move` tries five approach tilts from 35° to straight down instead of two, so a flat object lying askew (a toothpaste sachet) can be grasped across its narrow side; an object that slips while being lifted is grasped once more like a missed one, and the arm no longer stays standing with torque on. A grasp that presses the arm a little is now reported as held, so the map moves the object with it.
 - Viewer: objects can be drawn as one rigid lump each (`/bstream` sections 10 BODY and 11 OPOSE): moving an object changes one matrix, a held one rides on the drawn gripper, and a new pose is faded in instead of jumping. The map does not send these sections yet, so nothing changes on screen for now.
@@ -209,8 +211,11 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Changed
 - The live map decides which object a detection belongs to by one comparison of learned probabilities (surface both ways, appearance, mask overlap); a further mask of the same frame joins an object only as a part of it. This replaces the overlap, distance and track-hint limits ([docs/identity.md](docs/identity.md#which-record-a-detection-belongs-to)).
+- An object is one body with one pose from the first view on: the viewer gets its points once and then only its pose, so a carried object moves with the gripper and nothing is left at its old place.
+- An object the arm moves is one body with a pose: carrying, setting down and the set-down fit move its points, mesh, completed shape and listed place together.
 - `pam-arm live` keeps the point map at 1 mm instead of 2 mm (about three times the points), drawn as 1.5 mm discs: the desk shows no gaps and finer detail.
 - Whether a large object's place is empty is judged on cells picked by their position, so the result is the same whatever order they were stored in.
+- `ondevice --tum A,B,C --score` replays several sequences at once and computes a common beginning only once (the three Office sequences: 39 s together).
 - Replays of room-size recordings run three to four times as fast (Office, 946 frames: 131 → 31–41 s) with the same result: frames are read ahead, masks and empty places are measured side by side, and relations, tracks, moving surfaces and merges no longer repeat work.
 - Linking moved objects takes half the time: appearance vectors are compared 32 numbers at a time.
 - The object step on room-size scenes is about 16 times faster (Office, first 150 frames: 588 → 36 ms a frame), with the same map.
@@ -398,6 +403,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- A carried object no longer gets a second wall after it is set down: new views first correct where the object lies, then add only surface it did not have.
+- A quick grasp is followed also when no viewer is attached.
+- Objects keep their size over a scan and over arm moves: views from different arm postures are brought together before they are added.
+- The point map drops a second, slightly misplaced layer of the same surface at 1 mm cells as it does at 2 mm: the distance it compares over stays 3 mm.
 - An object is no longer taken as removed, or thinned out, when the wrist camera comes closer to it than the depth sensor can measure (0.18 m) on the way down to grasp it.
 - `--tum` runs keep the objects of the first seconds: about 10 s after the start the whole map was replaced by an empty one.
 - The viewer hides the Level button for an arm run: pressing it rebuilt the map from frames an arm run does not keep and so emptied it, and a fixed base is level anyway.
@@ -414,6 +423,11 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - A set-down tube or tape roll in full view is fitted to what the camera sees even when its remembered shape has a blurred edge or the depth camera misses parts of it.
 - An object that turned or slid in the jaws no longer smears into two layers after it is set down: its cells, mesh and map points are fitted to the first good view.
 - The rate in the viewer header is true: it counted every camera frame handed to segmentation, also the ones dropped, and called it NPU on every machine ("NPU seg 14.9/s" on a PC that segments 0.5 frames a second). It now shows the camera frame rate and the segmentations finished per second over the last 10 s, and the end-of-stream log line and `seg_runs` in the run summary count finished segmentations too.
+- An object a person puts down at the edge of the picture is mapped once it stands still, instead of being taken for a hand for as long as the camera stays there.
+- An object moved by hand gets its id back at the new place right away even when a look-alike stands nearby, and keeps it when pieces at the new place merge.
+- A moved object is matched by its look alone: a similar camera direction no longer adds to the score, which had picked the wrong one of two alike chairs.
+- An object that was half hidden behind the gripper at one place keeps its id when it is moved on to a place in full view.
+- An object lifted by a hand is taken off its old place while the hand is still in view, also when one segment covers the whole desk and touches the hand.
 - A `held` event and the `from` of the move after it give the place where the object lay, not where the gripper had already lifted it.
 - Objects nobody touched are no longer taken as carried away after the robot's own gripper passed in front of them.
 - The live map keeps a soft object in the gripper while it is squeezed flatter (a tube, 1383 → 1350 ticks): it was taken for dropped, and the moved tube stayed on the map at its old place as well. Dropped now means the jaws closed to the measured empty stop. A gripper that then closes much further (more than 98 ticks) is a new grasp, and half-closing it in the air is no grasp at all: with the servo load known, only a load of 150 or more counts (empty closes read 56–80, real grasps 184–408).

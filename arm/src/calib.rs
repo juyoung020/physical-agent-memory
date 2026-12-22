@@ -248,6 +248,7 @@ pub fn to_json(r0: &Robot, p: &[f64; NP], lag: f64, info: serde_json::Value) -> 
         "K": [[i.f, 0.0, i.cx - 0.5], [0.0, i.fy, i.cy - 0.5], [0.0, 0.0, 1.0]],
         "size": [640, 480],
         "cam_lag_s": lag,
+        "base_z_m": r0.base_z,
         "solve": {"joint_offset_deg_lift_elbow_wflex_wroll": [p[0] * deg, p[1] * deg, p[2] * deg, p[3] * deg],
                   "focal_scale": p[4].exp(), "cam_rot_deg": [p[5] * deg, p[6] * deg, p[7] * deg], "fit": info},
     })
@@ -256,6 +257,16 @@ pub fn to_json(r0: &Robot, p: &[f64; NP], lag: f64, info: serde_json::Value) -> 
 /// 기본 보정 파일: 저장소 arm/calib/so101.json(빌드한 저장소 자리에서 그때그때 읽음: 다시 보정해도 다시 빌드할 필요 없음)
 pub fn default_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("calib").join("so101.json")
+}
+
+/// 실물 팔의 모델 파일: 기본 보정의 받침 높이(base_z_m)에 선 것. 보정이 없거나 0 이면 원본
+pub fn real_xml() -> PathBuf {
+    let xml = kin::robot_xml();
+    let z = std::fs::read_to_string(default_path()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|j| j["base_z_m"].as_f64()).unwrap_or(0.0);
+    kin::xml_at_base(&xml, z).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        xml
+    })
 }
 
 /// 보정 파일이 없을 때 할 일

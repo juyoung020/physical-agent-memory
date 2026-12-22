@@ -158,6 +158,22 @@ fn shape_of(o: &Obj) -> &'static str {
     if ["tape", "cup", "mug", "bowl", "ring"].iter().any(|k| n.contains(k)) { "ring" } else { "box" }
 }
 
+/// 책상 위 두 네모(가운데, 돌림, 길이 × 폭)의 틈(m): 네 변 방향으로 본 틈 중 가장 넓은 것, 겹치면 음수
+fn rects_gap(a: ([f64; 2], f64, [f64; 2]), b: ([f64; 2], f64, [f64; 2])) -> f64 {
+    let half = |r: &([f64; 2], f64, [f64; 2]), n: [f64; 2]| {
+        let (s, c) = r.1.sin_cos();
+        0.5 * (r.2[0] * (c * n[0] + s * n[1]).abs() + r.2[1] * (-s * n[0] + c * n[1]).abs())
+    };
+    let d = [b.0[0] - a.0[0], b.0[1] - a.0[1]];
+    [a.1, a.1 + std::f64::consts::FRAC_PI_2, b.1, b.1 + std::f64::consts::FRAC_PI_2]
+        .iter()
+        .map(|t| {
+            let n = [t.cos(), t.sin()];
+            (d[0] * n[0] + d[1] * n[1]).abs() - half(&a, n) - half(&b, n)
+        })
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
 /// 장면 줄: 물체(at 에 놓인 것) + 둘레 물체. 물체 자신과 겹치는 둘레 상자(밑에 깔린 종이 · 잘못 합쳐진 상자)는 빼고 그 번호를 돌려준다
 fn scene(o: &Obj, shape: &str, at: [f64; 2], objs: &[Obj]) -> (String, Vec<String>) {
     let h = (o.top - kin::DESK_Z).max(0.008);
@@ -170,13 +186,9 @@ fn scene(o: &Obj, shape: &str, at: [f64; 2], objs: &[Obj]) -> (String, Vec<Strin
     };
     let mut skipped = vec![];
     for b in objs.iter().filter(|b| b.id != o.id) {
-        // 두 자리(지금 · 옮기는 흔들림) 원과 상자의 거리
-        let gap = |c: [f64; 2]| {
-            let (d, (sn, cs)) = ([c[0] - b.c[0], c[1] - b.c[1]], b.yaw.sin_cos());
-            let (u, v) = (d[0] * cs + d[1] * sn, -d[0] * sn + d[1] * cs);
-            (u.abs() - 0.5 * b.len).max(0.0).hypot((v.abs() - 0.5 * b.wid).max(0.0)) - r
-        };
-        if gap([o.c[0], o.c[1]]) < JITTER + 0.002 || gap(at) < 0.002 {
+        // 넓이가 겹치는 것만 뺀다. 긴 물체를 그 길이만 한 원으로 보면 옆에 떨어져 있는 것까지 빠져, 돌리며 쳐도 모른다
+        // (실물 2026-12-22: 200 mm 튜브가 60 mm 옆의 면도기 · 테이프를 밀고 감)
+        if rects_gap((at, o.yaw, if shape == "ring" { [2.0 * r, 2.0 * r] } else { [o.len, o.wid] }), (b.c, b.yaw, [b.len, b.wid])) < JITTER + 0.002 {
             skipped.push(format!("O{} {}", b.id, b.name));
             continue;
         }
@@ -1079,7 +1091,7 @@ mod tests {
     /// 놓은 자리가 화면에 다 들어온다: HOVER 로는 반이 화면 밖이던 테이프 자리도
     #[test]
     fn looks_at_the_place_it_put_the_object() {
-        let mut robot = kin::load(&kin::robot_xml()).unwrap();
+        let mut robot = kin::load(&crate::calib::real_xml()).unwrap();
         robot.apply_calib(&crate::calib::default_path()).unwrap();
         let seen = |q: &[f64; 6], c: [f64; 2], r: f64| {
             let (cam, intr) = (robot.camera(&kin::ticks_to_rad(q)), robot.intrinsics(640, 480));
@@ -1150,6 +1162,16 @@ mod tests {
         assert!(s.starts_with("cup 0.3700 0.1600 0.0890") && s.contains("other3") && !s.contains("other2"), "{s}");
     }
 
+    /// 긴 튜브 옆 60 mm 에 떨어져 있는 것은 검사에 남는다(실물에서 빠져 있어 밀고 간 것)
+    #[test]
+    fn scene_keeps_neighbours_beside_a_long_object() {
+        let o = [obj(6, "tube", [0.21, 0.085], 0.20, 0.022), obj(12, "razor", [0.21, 0.165], 0.03, 0.08), obj(4, "sheet", [0.28, 0.09], 0.05, 0.05)];
+        let (s, skip) = scene(&o[0], "box", o[0].c, &o);
+        assert_eq!(skip, ["O4 sheet"]);
+        assert!(s.contains("other12"), "{s}");
+        assert!((rects_gap(([0.0, 0.0], 0.0, [0.2, 0.02]), ([0.0, 0.05], 1.5707963, [0.04, 0.1])) - 0.02).abs() < 1e-6);
+    }
+
     #[test]
     fn arrived_takes_the_same_name_when_the_id_was_merged() {
         let o = [obj(29, "tape", [0.373, 0.163], 0.08, 0.08), obj(5, "tube", [0.36, 0.16], 0.08, 0.08)];
@@ -1175,7 +1197,7 @@ mod tests {
 
     #[test]
     fn ik_returns_the_asked_place() {
-        let Ok(robot) = kin::load(&kin::robot_xml()) else { return };
+        let Ok(robot) = kin::load(&crate::calib::real_xml()) else { return };
         let q = [1655.0, 2300.0, 1800.0, 2750.0, 1115.0, 1855.0];
         let t = robot.tcp(&model_q(&robot, &q));
         let (p, e) = ik(&robot, [t.p[0], t.p[1], t.p[2] + 0.02], &t.r, &q);
@@ -1203,7 +1225,7 @@ mod tests {
 
     #[test]
     fn sweep_segments_skip_and_carry_the_target_while_held() {
-        let Ok(robot) = kin::load(&kin::robot_xml()) else { return };
+        let Ok(robot) = kin::load(&crate::calib::real_xml()) else { return };
         let names = ["start", "up", "hover", "pre", "down", "close", "hold", "lift", "above", "lower", "open", "back", "hover", "up", "rest"];
         let w: Vec<Way> = names.iter().map(|n| (*n, UP)).collect();
         let (p, seg) = sweep_path(&robot, &w, -1);

@@ -107,7 +107,7 @@ pub fn parse(v: &[String]) -> Result<Opt, String> {
 }
 
 /// ondevice 인자: 책상 값 + 기억 폴더 + 뷰어 + 덧붙인 인자
-pub fn ondevice_args(o: &Opt) -> Vec<String> {
+pub fn ondevice_args(o: &Opt, base_z: f64) -> Vec<String> {
     let serve = match &o.bind {
         Some(b) => format!("{} --bind {b}", o.port),
         None => o.port.to_string(),
@@ -117,6 +117,10 @@ pub fn ondevice_args(o: &Opt) -> Vec<String> {
         .map(|s| s.to_string())
         .collect();
     a.extend(["--out".into(), o.out.to_string_lossy().into_owned(), "--serve".into(), serve]);
+    // 뷰어의 팔도 보정한 받침 높이에
+    if base_z != 0.0 {
+        a.extend(["--arm-z".into(), base_z.to_string()]);
+    }
     a.extend(o.extra.iter().cloned());
     a
 }
@@ -141,7 +145,12 @@ pub fn run(v: &[String]) -> Result<(), String> {
     src.args(["--live", "--arm", &o.arm, "--depth", &o.depth, "--out", "-", "--calib"]).arg(&calib);
     let mut src = src.stdout(Stdio::piped()).spawn().map_err(|e| format!("pam-arm --live: {e}"))?;
     let pipe = src.stdout.take().ok_or("pam-arm --live: no standard output")?;
-    let args = ondevice_args(&o);
+    let base_z = {
+        let mut r = kin::load(&kin::robot_xml())?;
+        r.apply_calib(&calib)?;
+        r.base_z
+    };
+    let args = ondevice_args(&o, base_z);
     let unix_ms = (crate::source::now() * 1e3) as u64;
     let (log_path, log) = open_log(Path::new(LOG_DIR), unix_ms, KEEP_LOGS).map_err(|e| format!("{LOG_DIR}: {e}"))?;
     let log = std::sync::Arc::new(std::sync::Mutex::new(log));
@@ -202,11 +211,11 @@ mod tests {
     fn desk_defaults_and_passthrough() {
         let o = parse(&v("live")).unwrap();
         assert_eq!((o.arm.as_str(), o.port, o.depth.as_str()), ("127.0.0.1:7755", 8092, "cam"));
-        let a = ondevice_args(&o).join(" ");
+        let a = ondevice_args(&o, 0.0).join(" ");
         assert!(a.starts_with("--stream - --scene-vox 0.001 --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --out "), "{a}");
         assert!(a.ends_with("--serve 8092"), "{a}");
         let o = parse(&v("live --port 8095 --bind 0.0.0.0 -- --embed none")).unwrap();
-        assert!(ondevice_args(&o).join(" ").ends_with("--serve 8095 --bind 0.0.0.0 --embed none"));
+        assert!(ondevice_args(&o, 0.0).join(" ").ends_with("--serve 8095 --bind 0.0.0.0 --embed none"));
         assert!(parse(&v("live --nope")).is_err());
     }
     #[test]

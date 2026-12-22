@@ -14,6 +14,7 @@ pub const SERVICE_BUDGET: std::time::Duration = std::time::Duration::from_millis
 /// 맡아 둠 = 믿는 지도와 아직 안 이어진 새 지도의 노드(이어지면 같은 id 가 맡아 둠 없이 다시 온다)
 pub type Node = (u32, M3, V3, bool);
 
+#[derive(Default)]
 pub struct StreamFrame {
     pub flags: u32,
     pub map_id: u32,
