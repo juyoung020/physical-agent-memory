@@ -109,9 +109,8 @@ SO-101 arm with a wrist camera, laboratory desk:
 
 - In a run of four moves every object kept its id.
 - Right after each release the map had the object 4, 0, 4 and 7 mm from the target.
-- The desk is not one height: a mat lies a few millimetres above the wood. The map measures the height at every place, so that points of the
-  mat do not count as part of an object. In a dense replay of a recording this works; in a live sweep of about 25 pictures most of the mat
-  stays unmeasured, probably because masks of the mat itself count as something covering it. Open.
+- The desk counts as one height, the known one. A mat a few millimetres thick lies above it, so points of the mat can count as part of an
+  object that lies on it.
 
 ### Part by part
 

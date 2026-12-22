@@ -57,15 +57,13 @@ pub struct Owners {
     /// 칸 → (물체, 물체 칸이 바로 든 칸인가)
     at: FastMap<u64, (u32, bool)>,
     pub objs: HashMap<u32, One>,
-    /// 책상 하나의 높이(둘레에 잰 바닥이 없을 때) · 자리마다의 바닥
     floor_z: f64,
-    floor: std::sync::Arc<crate::floor::Filled>,
 }
 
 impl Owners {
     /// objs: (번호, 자세, 물체 틀 번호, 점을 녹여도 되나, 세계 칸 점들). 두 물체가 맞닿은 칸은 물체 칸이 바로 든 쪽, 둘 다면 앞의 것
-    pub fn new<I: Iterator<Item = V3>>(objs: impl Iterator<Item = (u32, Pose, u32, bool, I)>, floor_z: f64, floor: std::sync::Arc<crate::floor::Filled>) -> Owners {
-        let mut o = Owners { at: FastMap::default(), objs: HashMap::new(), floor_z, floor };
+    pub fn new<I: Iterator<Item = V3>>(objs: impl Iterator<Item = (u32, Pose, u32, bool, I)>, floor_z: f64) -> Owners {
+        let mut o = Owners { at: FastMap::default(), objs: HashMap::new(), floor_z };
         for (id, pose, frame, fuse, pts) in objs {
             let (mut n, mut lo, mut hi) = (0, [f64::MAX; 3], [f64::MIN; 3]);
             for p in pts {
@@ -87,12 +85,11 @@ impl Owners {
         }
         o
     }
-    /// 물체 둘레 점의 임자: (물체, 그 물체의 것인가). 바닥보다 뚜렷이 높으면(99.9 %) 물체의 것, 바닥 잡음 안(1 σ)이면 점 지도의 것(None),
-    /// 그 사이(false)는 어느 쪽인지 모르는 점이라 버린다: 바닥에 남기면 물체를 옮긴 뒤 옛 자리에 물체 밑동이 떠 있다
-    pub fn of(&self, p: &V3) -> Option<(u32, bool)> {
-        let id = self.at.get(&cell(p))?.0;
-        let (floor, top) = self.floor.at(p[0], p[1]).map_or((self.floor_z + FLOOR_KEEP, self.floor_z + FLOOR_KEEP), |f| (f.z + f.sd, f.top()));
-        (p[2] >= top || p[2] > floor).then_some((id, p[2] >= top))
+    pub fn of(&self, p: &V3) -> Option<u32> {
+        if p[2] < self.floor_z + FLOOR_KEEP {
+            return None;
+        }
+        self.at.get(&cell(p)).map(|x| x.0)
     }
 }
 
@@ -213,8 +210,7 @@ impl Bodies {
         }
         let mut got: HashMap<u32, Vec<(V3, [u8; 3])>> = HashMap::new();
         let zone: Vec<(V3, V3)> = due.iter().map(|id| own.objs[id].zone).collect();
-        for (p, c, id) in world.take(&zone, |p| own.of(p).filter(|x| due.contains(&x.0))) {
-            let (id, true) = id else { continue };
+        for (p, c, id) in world.take(&zone, |p| own.of(p).filter(|id| due.contains(id))) {
             got.entry(id).or_default().push((from_world(&own.objs[&id].pose, &p), c));
         }
         let mut n = 0;
@@ -244,11 +240,7 @@ impl Bodies {
                     continue;
                 }
                 let pc = [((f.off[0] + gx * f.step) as f64 - cx) / fx * z, ((f.off[1] + gy * f.step) as f64 - cy) / fy * z, z];
-                let Some((id, sure)) = own.of(&add(&mv(r, &pc), pwc)) else { continue };
-                if !sure {
-                    d[i] = 0.0;
-                    continue;
-                }
+                let Some(id) = own.of(&add(&mv(r, &pc), pwc)) else { continue };
                 let e = hit.entry(id).or_insert(([gx, gy, gx, gy], vec![]));
                 e.0 = [e.0[0].min(gx), e.0[1].min(gy), e.0[2].max(gx), e.0[3].max(gy)];
                 e.1.push(i as u32);
@@ -361,7 +353,7 @@ mod tests {
         (0..11 * 8).map(|i| [-0.03 + 0.006 * (i % 11) as f64, -0.02 + 0.0057 * (i / 11) as f64, 0.05]).map(|p| to_world(pose, &p)).collect()
     }
     fn owners(id: u32, pose: &Pose) -> Owners {
-        Owners::new([(id, *pose, id, true, cells(pose).into_iter())].into_iter(), 0.0, Default::default())
+        Owners::new([(id, *pose, id, true, cells(pose).into_iter())].into_iter(), 0.0)
     }
     fn at(x: f64, y: f64, yaw: f64) -> Pose {
         let (s, c) = yaw.to_radians().sin_cos();
@@ -429,29 +421,13 @@ mod tests {
         let n = b.points(7).len();
         // 놓은 자리의 자세가 5 mm 어긋남: 맞을 때까지 몸도 점 지도도 그 점을 받지 않음
         let bad = at(0.335, 0.03, 0.0);
-        let own = Owners::new([(7, bad, 7, false, cells(&bad).into_iter())].into_iter(), 0.0, Default::default());
+        let own = Owners::new([(7, bad, 7, false, cells(&bad).into_iter())].into_iter(), 0.0);
         for i in 0..4 {
             step(&mut b, &mut m, Some(&own), [0.33 + 0.002 * i as f64, 0.03, 0.35], [0.33, 0.03], 0.0);
         }
         assert_eq!(b.points(7).len(), n);
         // 물체 칸 둘레를 벗어난 가장자리 몇 점은 자세가 맞은 뒤 넘겨받음
         assert!(red(&m.points()) * 10 < n, "{} / {n}", red(&m.points()));
-    }
-
-    #[test]
-    fn a_point_between_floor_and_object_belongs_to_nobody() {
-        // 매트(3 mm, 퍼짐 약 0.5 mm) 위 물체 둘레: 매트의 점은 지도, 물체의 점은 물체, 그 사이는 버림. 물체에서 먼 점은 모두 지도
-        let mut f = crate::floor::Floor::default();
-        let d = crate::depth::Depth::Raw { d: vec![347u16; W * H].into(), per_m: 1000.0, model: false };
-        for _ in 0..3 {
-            f.frame(&d, K, W, H, &DOWN, &[0.3, 0.0, 0.35], 0.1, 1.2, 0.0, |_| Some(false));
-        }
-        let g = f.now().at(0.3, 0.0).unwrap();
-        let low: Vec<V3> = (0..100).map(|i| [0.28 + 0.004 * (i % 10) as f64, -0.02 + 0.004 * (i / 10) as f64, 0.008]).collect();
-        let o = Owners::new([(7, crate::maps::HERE, 7, true, low.into_iter())].into_iter(), 0.0, f.now());
-        let at = |z: f64| o.of(&[0.3, 0.0, z]);
-        assert_eq!((at(g.z), at(0.5 * (g.z + g.sd + g.top())), at(g.top() + 0.001)), (None, Some((7, false)), Some((7, true))));
-        assert_eq!(o.of(&[0.36, 0.0, 0.5 * (g.z + g.sd + g.top())]), None);
     }
 
     #[test]

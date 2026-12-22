@@ -12,7 +12,6 @@ mod desk;
 mod dyngraph;
 mod embed;
 #[cfg(target_arch = "x86_64")]
-mod floor;
 mod follow;
 mod geom;
 mod graph;
@@ -484,8 +483,6 @@ struct Lift<'a> {
     depth: &'a Depth,
     own: &'a [u8],
     cover: Option<&'a [bool]>,
-    /// 자리마다의 바닥 높이(고정 팔의 책상, [`floor`])
-    floor: std::sync::Arc<floor::Filled>,
     w: usize,
     h: usize,
 }
@@ -505,7 +502,7 @@ impl Lift<'_> {
     }
 
     fn run(&self, d: &seg::Det, rgb: &[u8]) -> Lifted {
-        let Lift { k: [fx, fy, cx, cy], r, p: pwc, floor_z, min_depth, depth, own, cover, ref floor, w, h } = *self;
+        let Lift { k: [fx, fy, cx, cy], r, p: pwc, floor_z, min_depth, depth, own, cover, w, h } = *self;
         let [x1, y1, x2, y2] = d.box_.map(|v| v as usize);
         let (bw, bh) = (x2 - x1, y2 - y1);
         // 작업 칸(침식 · 유효 화소 · 표본 · 깊이)은 스레드에 하나 두고 다시 씀
@@ -575,10 +572,7 @@ impl Lift<'_> {
                 (down < -0.2 && z > min_depth).then_some((u, v, z))
             }));
         } else {
-            pix.extend(valid.iter().step_by(step).map(sample).filter(|&(u, v, z)| {
-                let q = add(&mv(&r, &[(u as f64 - cx) / fx * z, (v as f64 - cy) / fy * z, z]), &pwc);
-                q[2] > floor.at(q[0], q[1]).map_or(floor_z + 0.005 + 0.01 * z, |f| f.top())
-            }));
+            pix.extend(valid.iter().step_by(step).map(sample).filter(|&(u, v, z)| up(u, v, z) > floor_z + 0.005 + 0.01 * z));
         }
         // 센서 깊이에서만(깊이 모델은 책상 면이 고르지 않아 없는 낮은 물체가 생긴다):
         // 낮은 물체(볼트 · 젓가락)는 그 띠 안에 다 들어 버려진다: 둘레 책상의 실제 높이를 재서 그보다 솟은 점이면 둔다
@@ -2178,7 +2172,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 owners = Some(std::sync::Arc::new(owned::Owners::new(
                     mem.objs.iter().filter(|o| !o.off_desk() && o.carry.is_none() && o.n_obs >= SHOW_OBS).map(|o| (o.id, o.pose, o.frame, o.settle.is_none(), o.cells.values().filter(|v| v.n > 0).map(|v| v.sum.map(|x| x as f64 / v.n as f64)))),
                     floor_z,
-                    mem.floor.now(),
                 )));
             }
             *SHOWN.lock().unwrap() = Some(std::sync::Arc::new(mem.objs.iter().filter(|o| !o.off_desk() && o.n_obs >= SHOW_OBS).map(|o| (o.id, (o.pose, o.frame))).collect()));
@@ -2294,10 +2287,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 clock.add(P::Prune, c_p);
             }
             events.step(&mem, t, &a.out);
-            // 바닥 지도(floor.json): 바뀌었을 때만
-            if let Some(j) = mem.floor.file(t) {
-                out::write_owned(&a.out.join("floor.json"), out::json_bytes(&j));
-            }
             // 맨바닥 칸(bare.bin): 2 % 넘게 늘었을 때만 다시 씀
             if mem.bare_len() > bare_saved + bare_saved / 50 {
                 bare_saved = mem.bare_len();
@@ -3910,19 +3899,7 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
     }
     let watched = |d: &seg::Det| watch.is_some_and(|(u, v)| u >= d.box_[0] && u < d.box_[2] && v >= d.box_[1] && v < d.box_[3] && d.mask[((v - d.box_[1]) * (d.box_[2] - d.box_[0]) + u - d.box_[0]) as usize]);
     // 지도와 무관한 셈(마스크 → 점 · 칸 · 덩어리)은 검출끼리 나란히, 물체에 넣기는 검출 차례대로
-    // 바닥 지도: 이 장면에서 어느 검출도 덮지 않은 책상 점으로(--floor-z 가 있는 팔의 센서 깊이)
-    if a.floor_z.is_some() && map_ok && depth.sensor() && dets.is_some() {
-        let mut masked = vec![false; w * h];
-        for d in dets.iter().flatten() {
-            let [x1, y1, x2, _] = d.box_.map(|v| v as usize);
-            for (i, _) in d.mask.iter().enumerate().filter(|x| *x.1) {
-                masked[(y1 + i / (x2 - x1)) * w + x1 + i % (x2 - x1)] = true;
-            }
-        }
-        let bad = |i: usize| (!own.is_empty() && slam::stream::self_px(own, i)) || cover.as_ref().is_some_and(|c| c[i]);
-        mem.floor.frame(depth, k, w, h, &r, &pwc, a.min_depth, a.max_depth, floor_z, |i| (!bad(i)).then_some(masked[i]));
-    }
-    let lift = Lift { k, r, p: pwc, floor_z, min_depth: a.min_depth, depth, own, cover: cover.as_deref(), floor: mem.floor.now(), w, h };
+    let lift = Lift { k, r, p: pwc, floor_z, min_depth: a.min_depth, depth, own, cover: cover.as_deref(), w, h };
     let ds = dets.as_deref().unwrap_or(&[]);
     let mut lifted: Vec<Option<Lifted>> = common::rt::each(ds.len(), 1, |i| (map_ok && seg::indoor(ds[i].cls) && !intr.get(i).copied().unwrap_or(false)).then(|| lift.run(&ds[i], rgb)));
     // 물체에 넣을 검출만 남김
@@ -4349,10 +4326,6 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         }
         // 쥔 물체: 이 점 파일 · 자리를 쓴 때의 물체 틀 자세(뷰어가 pose.json 의 지금 자세와 견줘 옮겨 그림)
         // 물체 틀 → 세계(칸 11 로 나감). 쥔 물체는 집게에 대한 자세가 pose.json 으로 감
-        // 선 면(바닥 지도): 물체가 덮은 자리의 높이와 퍼짐, 못 쟀으면 null. 쥔 물체는 서 있지 않음
-        let foot = o.cells.values().filter(|v| v.n > 0).map(|v| (v.sum[0] as f64 / v.n as f64, v.sum[1] as f64 / v.n as f64));
-        let under = if o.carry.is_none() { mem.floor.now().under(foot) } else { None };
-        (e["floor_z"], e["floor_sd"]) = (json!(under.map(|f| f.z)), json!(under.map(|f| f.sd)));
         if o.carry.is_none() {
             e["pose"] = json!({"R": o.pose.0, "p": o.pose.1, "t": o.pose_t, "frame": o.frame});
         }
@@ -4403,14 +4376,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
     let traj = view.traj_update(traj);
     let wall = if view.live { wall_ms() } else { 0.0 };
     let (sg_nodes, sg_events) = sg.extra();
-    // 받치는 물체(씬그래프의 on): 책상이면 null
-    let edges = sg.edges();
-    for o in objs.iter_mut() {
-        let me = format!("O{}", o["id"]);
-        let under = edges.iter().find(|e| e[0] == me.as_str() && e[2] == "on").and_then(|e| e[1].as_str()?.strip_prefix('O')?.parse::<u32>().ok());
-        o["support"] = json!(under);
-    }
-    view.send(ViewJob { gi, res: grid.res, objs, ol, traj, stamp, pose, cam: cam.clone(), scene: scene.clone(), wall, rels: edges, sg_nodes, sg_events, kept: mem.objs.iter().map(|o| o.id).collect() });
+    view.send(ViewJob { gi, res: grid.res, objs, ol, traj, stamp, pose, cam: cam.clone(), scene: scene.clone(), wall, rels: sg.edges(), sg_nodes, sg_events, kept: mem.objs.iter().map(|o| o.id).collect() });
 }
 
 /// 지나온 길 바뀐 몫: 덧붙인 점, 또는 다시 쌓기로 새로 만든 길 전체
