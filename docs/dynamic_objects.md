@@ -77,7 +77,9 @@ As of 22 December 2026. Two versions of the map are compared:
 
 - **The object map** is the code in this repository. Every mask joins the object it fits best and stays there.
 - **The regrouping map** keeps short tracks of masks and groups them into objects. The grouping can change later when new views speak
-  against it, and it links what it sees leaving to what it sees arriving. Its code is **not in this repository's master yet**.
+  against it, and it links what it sees leaving to what it sees arriving. It reports a record once that is
+  more likely an object of its own than not: today **at least two different views** (39 % at one view, counted in one office). Its code
+  is **not in this repository's master yet**.
 
 ### On the benchmark
 
@@ -89,22 +91,28 @@ random surface points (mean).
 |---|---|---|---|---|
 | moved | 3 of 14 | 2 | 8.8 of 14 | 1.3 |
 | removed | 10 of 14 | 15 | 8.0 of 14 | 6.3 |
-| added | 12 of 12 | 20 | 12 of 12 | 15.3 |
+| added | 12 of 12 | 20 | 12 of 12 | 9.0 |
 | swapped | 0 of 2 | 0 | 2 of 2 | 0 |
-| changes claimed where nothing changed | – | 1 | – | 0.5 |
+| changes claimed where nothing changed | – | 1 | – | 0.3 |
 
 | score | object map | regrouping map (mean ± spread over the draws) |
 |---|---|---|
-| changes, F1 | 0.481 | 0.644 ± 0.013 |
-| unchanged objects, F1 | 0.844 | 0.884 ± 0.004 |
-| both together (harmonic mean) | 0.613 | 0.745 ± 0.010 |
+| changes, F1 | 0.481 | 0.689 ± 0.016 |
+| unchanged objects, F1 | 0.844 | 0.869 ± 0.004 |
+| both together (harmonic mean) | 0.613 | 0.769 ± 0.012 |
+| same id kept, IDF1 | 0.632 | 0.608 ± 0.001 |
 
-Without that link the regrouping map has 0.607 ± 0.011 on changes and 0.720 ± 0.007 on both together. **The whole gain comes from one
-recording, and the rule was made there.** A new scene is in preparation.
+Waiting for a second view costs 16 of 343 correct unchanged objects (three recordings). The linking
+rule gains only on the recording it was made on.
 
-**Objects while they move** (object map, the sequence where the moves are in view): 79 % of what it marks as moving really moves, and it
-marks 72 % of the moving objects. In the two sequences where nothing moves in view it marks something 6 and 12 times. The regrouping map
-does not mark moving objects.
+**Simulated desk:** on the plain one both maps find all 8 objects, with 9 to 15 (regrouping) and 12 (object map) extra records. On the
+crowded one it is 18 of 18 with 25 or 26 against 17 with 12.
+
+**Objects while they move:** only the object map marks them. 79 % of its marks are right and it marks 72 % of the moving objects; where
+nothing moves in view it marks something 6 and 12 times.
+
+**Three things keep it out of master:** the crowded desk, the same id kept less often than in the object map (IDF1), and no marks on moving
+objects.
 
 ### On the real arm
 
@@ -129,15 +137,15 @@ SO-101 arm with a wrist camera, laboratory desk:
 
 ### Open
 
-The regrouping map misses 11 changes and makes 21 false ones in all four draws.
+The regrouping map misses 11 changes and makes 14 false ones in all four draws.
 
 - **A moved object starts a new record**: a chair and three trash cans, moved in view or not. The places can count as "removed" and "added".
 - **Alike objects side by side become one.** One mask covers parts of two equal computers, their records are joined, and one counts as gone.
-- **Parts of large furniture stand as objects.** On the arm's desk, too, this map has more second records than the object map.
-- **A removed computer, box and vase do not count as found.** The map clears the computer and the vase, but the computer's place was 0.36 m
-  off, and a second record of the plant beside the vase stands in for it. The box shares one record with the binder and the box beside it.
-- **The probabilities are too sure of themselves**: a picture seen again counts as new evidence.
-- **Every number above comes from one simulated office.**
+- **Parts of large furniture stand as objects.**
+- **A removed computer, box and vase do not count as found.** The map clears the computer, but 0.36 m off its place,
+  and the vase, but a second record of the plant beside it stands in. The box shares its neighbours' record.
+- **The probabilities are too sure of themselves.**
+- **Every office number comes from one simulated office.** A new scene is in preparation.
 
 ## Success
 
