@@ -1289,6 +1289,7 @@ impl Driver {
     /// 장면 하나를 받아 분할 길 일감으로(실시간이면 위치를 바로 뷰어로). --every 차례가 아니거나 늦어 버리면 None
     fn take(&mut self, a: &Args, mut sf: stream::StreamFrame) -> Option<SegJob> {
         let every = a.every;
+        track_hold(&sf);
         // 실시간: 받은 장면의 카메라 위치를 분할 · 지도 일을 기다리지 않고 바로 뷰어로(건너뛰는 장면도)
         if let Some(pp) = &self.pose_out {
             let wall = wall_ms();
@@ -1950,7 +1951,8 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 pwc[2] - h_now
             };
             // 막 놓았으면 이 장면의 판에 놓은 자리 점까지 담아 바로 낸다(뷰어는 이 판부터 쥔 물체를 따로 그리지 않음)
-            let put = hold_frame(&mut carry, &mut grip, grasp.as_ref(), &r, &pwc, floor_z, &mut mem, pw.as_mut(), &mut *depth, seq.k, w);
+            let seen = *HOLD_SEEN.lock().unwrap();
+            let put = hold_frame(&mut carry, &mut grip, grasp.as_ref(), seen, &r, &pwc, floor_z, &mut mem, pw.as_mut(), &mut *depth, seq.k, w);
             (write_late, scene_late) = (write_late || put, scene_late || put);
             let had_dets = dets.is_some();
             // 물체 정체: 장면마다 등뼈 특징(분할 없는 장면은 트랙 번호만 옮김), 분할 장면은 마스크마다 트랙 · 생김새
@@ -2434,6 +2436,8 @@ static HELD_VIEW: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
 /// 집게가 쥔 물체: 기억 id, 쥔 순간과 지금의 물체 틀 자세(세계)
 struct Carry {
     id: u32,
+    /// 받은 장면에서 센 쥠 번호([`HoldSeen::n`], 0 = 모름): 놓을 때 같은 쥠의 마지막 자세를 씀
+    n: u64,
     /// 옮기라고 받은 물체(GRASP_ANY = 모름): 기억을 다시 쌓은 뒤 다시 쥘 때
     want: u32,
     o0: (M3, V3),
@@ -2446,6 +2450,8 @@ struct Carry {
 /// 물체가 들어오면(놓은 뒤 LATE_FRAMES 장면까지) 첫 자리에서 찾아 마지막 자리로 옮긴다
 struct Unmatched {
     want: u32,
+    /// 받은 장면에서 센 쥠 번호([`HoldSeen::n`], 0 = 모름)
+    n: u64,
     o0: (M3, V3),
     now: (M3, V3),
     left: u32,
@@ -2620,25 +2626,61 @@ fn obj_box(o: &maps::Obj, floor_z: f64) -> (V3, V3) {
     (lo, hi)
 }
 
+/// 받은 장면마다(분할 · 지도가 건너뛰는 장면도) 본 쥔 물체 틀 자세(세계): 쥠 번호와 처음 · 마지막 자세. 처리하는 장면은 0.5 장/초라
+/// 빠른 옮김(실물 2 초)은 쥔 장면과 놓은 장면 사이에 끝난다: 쥔 장면 자세만 알면 놓은 물체가 옛 자리에 그대로였다
+#[derive(Clone, Copy)]
+struct HoldSeen {
+    n: u64,
+    open: bool,
+    first: (M3, V3),
+    last: (M3, V3),
+}
+static HOLD_SEEN: std::sync::Mutex<Option<HoldSeen>> = std::sync::Mutex::new(None);
+
+/// 받은 장면 하나의 쥔 물체(없으면 그 쥠을 닫음)를 [`HOLD_SEEN`] 에: 처리 루프와 같은 좌표(POSE_FIX, z0v)
+fn track_hold(sf: &stream::StreamFrame) {
+    let Some((fix, z0v)) = *POSE_FIX.lock().unwrap() else { return };
+    let mut h = HOLD_SEEN.lock().unwrap();
+    match &sf.grasp {
+        Some(g) if !sf.lost() => {
+            let (r, p) = (mm(&fix, &sf.r), mv(&fix, &sf.p));
+            let gp = grasp_pose(&r, &[p[0], p[1], p[2] - z0v], g);
+            match h.as_mut() {
+                Some(t) if t.open => t.last = gp,
+                _ => *h = Some(HoldSeen { n: h.map_or(0, |t| t.n) + 1, open: true, first: gp, last: gp }),
+            }
+        }
+        None => {
+            if let Some(t) = h.as_mut() {
+                t.open = false;
+            }
+        }
+        _ => {}
+    }
+}
+
 /// 쥔 물체 한 장면: 쥐기 시작(기억 물체와 짝짓고 held, 점 지도에서 그 자리 점을 떼어 냄) · 쥔 동안 물체를 집게와 함께 옮김 · 놓음(그 자리에 다시 놓인 물체로).
 /// 쥔 물체 상자 안 화소는 깊이에서 지워 지도 · 물체에 넣지 않는다. r, pwc: 이 장면 카메라 → 세계. 답: 이 장면에 놓았는가
 #[allow(clippy::too_many_arguments)]
-fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Option<&slam::stream::Grasp>, r: &M3, pwc: &V3, floor_z: f64, mem: &mut Memory, mut pw: Option<&mut PtsWorker>, depth: &mut Depth, k: [f64; 4], w: usize) -> bool {
+fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Option<&slam::stream::Grasp>, seen: Option<HoldSeen>, r: &M3, pwc: &V3, floor_z: f64, mem: &mut Memory, mut pw: Option<&mut PtsWorker>, depth: &mut Depth, k: [f64; 4], w: usize) -> bool {
     let mut put = false;
     match (grasp, carry.as_mut()) {
         (Some(g), None) => {
             let now = grasp_pose(r, pwc, g);
+            // 쥔 첫 자세: 받은 장면에서 이 쥠을 처음 본 자세(처리한 첫 장면은 이미 옮기는 중일 수 있음). 받는 쪽이 처리보다 앞서므로
+            // 가장 최근 쥠이 이 쥠(이미 놓아 닫혔어도)
+            let (n, o0) = seen.map_or((0, now), |s| (s.n, s.first));
             // 다시 쥠(놓고 기다리던 것이 있었음)이면 새 첫 자리부터
             let w = match grip.take() {
-                Some(w) if w.left == LATE_FRAMES => Unmatched { now, want: g.id, ..w },
-                _ => Unmatched { want: g.id, o0: now, now, left: LATE_FRAMES },
+                Some(w) if w.left == LATE_FRAMES => Unmatched { now, want: g.id, n, ..w },
+                _ => Unmatched { want: g.id, n, o0, now, left: LATE_FRAMES },
             };
             let Some((id, parts)) = take_up(mem, &w, pw.as_deref_mut(), floor_z) else {
                 *grip = Some(w);
                 return false;
             };
             common::info!("쥠: 물체 O{id} (장면 물체 {}) 를 집게와 함께 옮김", g.id as i64);
-            *carry = Some(Carry { id, want: w.want, o0: w.o0, now, parts });
+            *carry = Some(Carry { id, n: w.n, want: w.want, o0: w.o0, now, parts });
             *HELD_VIEW.lock().unwrap() = Some(id);
         }
         (Some(g), Some(c)) => {
@@ -2658,6 +2700,11 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
             }
         }
         (None, Some(c)) => {
+            // 놓기 전 마지막 자세: 처리한 장면 사이에 옮겨졌으면 받은 장면에서 본 이 쥠의 마지막 자세로 옮김
+            if let Some(s) = seen.filter(|s| s.n != 0 && s.n == c.n) {
+                c.now = s.last;
+                mem.carry_to(c.id, c.now);
+            }
             put_down(mem.release(c.id), pw.as_deref_mut());
             put = true;
             common::info!("놓음: 물체 O{} 를 지금 자리에 다시 놓음", c.id);
@@ -2667,6 +2714,9 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
         (None, None) => {
             if let Some(mut w) = grip.take() {
                 w.left -= 1;
+                if let Some(s) = seen.filter(|s| s.n != 0 && s.n == w.n) {
+                    w.now = s.last;
+                }
                 if let Some((id, _)) = take_up(mem, &w, pw.as_deref_mut(), floor_z) {
                     put_down(mem.release(id), pw.as_deref_mut());
                     put = true;
@@ -4859,6 +4909,29 @@ mod grab_tests {
         let g = slam::stream::Grasp { id: 3, t: [0.0; 12] };
         assert_eq!(mem_grasp(g, 0).id, slam::stream::GRASP_ANY);
         assert_eq!(mem_grasp(g, slam::stream::GRASP_MEM_ID).id, 3);
+    }
+
+    #[test]
+    fn held_object_follows_a_carry_between_processed_frames() {
+        // 실물 held_no_follow_1222: 테이프 O6 (292, 220) → (350, 170). 처리한 장면은 쥔 장면(627.12)과 놓은 장면(629.19)뿐이라 옮기는 동안의
+        // 장면이 없음: 놓을 때 받은 장면에서 본 이 쥠의 마지막 자세로 옮겨야 함
+        let mut m = Memory::new(0.006, 0.04);
+        let tape = seen(&mut m, [0.292, 0.220, 0.024], [0.080, 0.080, 0.049], 14);
+        let i3: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let o = m.objs.iter().find(|o| o.id == tape).unwrap().pos;
+        // 물체 틀 → 카메라: 물체가 카메라 앞 10 cm
+        let g = slam::stream::Grasp { id: tape, t: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.1] };
+        let cam0 = [o[0], o[1], o[2] - 0.1];
+        let to = [o[0] + 0.058, o[1] - 0.050, o[2]];
+        let s0 = HoldSeen { n: 1, open: true, first: (i3, o), last: (i3, [o[0] + 0.01, o[1], o[2]]) };
+        let (mut carry, mut grip, mut depth) = (None, None, Depth::default());
+        hold_frame(&mut carry, &mut grip, Some(&g), Some(s0), &i3, &cam0, -0.015, &mut m, None, &mut depth, [1.0, 1.0, 0.0, 0.0], 1);
+        assert_eq!(carry.as_ref().map(|c| c.id), Some(tape));
+        // 다음 처리 장면: 집게가 벌어져 쥔 물체 없음, 받은 장면은 그 사이 옮긴 끝 자세까지 봄
+        let s1 = HoldSeen { open: false, last: (i3, to), ..s0 };
+        assert!(hold_frame(&mut carry, &mut grip, None, Some(s1), &i3, &[0.0, 0.0, 0.3], -0.015, &mut m, None, &mut depth, [1.0, 1.0, 0.0, 0.0], 1));
+        let p = m.objs.iter().find(|o| o.id == tape).unwrap().pos;
+        assert!((p[0] - to[0]).abs() < 0.005 && (p[1] - to[1]).abs() < 0.005, "놓은 자리 {p:?}, 기대 {to:?}");
     }
 
     #[test]
