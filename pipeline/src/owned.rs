@@ -141,6 +141,14 @@ pub fn encode(ctr: &V3, size: &V3, pts: &[(V3, [u8; 3])], shape: &[([f32; 3], bo
     b
 }
 
+/// [`encode`] 의 점(물체 틀)과 색. 파일이 모자라면 없음
+pub fn decode(b: &[u8]) -> Option<Vec<(V3, [u8; 3])>> {
+    let unit = f32::from_le_bytes(b.get(..4)?.try_into().ok()?) as f64;
+    let n = u32::from_le_bytes(b.get(28..32)?.try_into().ok()?) as usize;
+    let (p, c) = b.get(32..32 + 9 * n)?.split_at(6 * n);
+    Some(p.chunks_exact(6).zip(c.chunks_exact(3)).map(|(q, c)| ([0, 2, 4].map(|k| i16::from_le_bytes([q[k], q[k + 1]]) as f64 * unit), [c[0], c[1], c[2]])).collect())
+}
+
 /// 물체들의 점(물체 틀)
 pub struct Bodies {
     objs: HashMap<u32, Body>,
@@ -159,6 +167,11 @@ impl Bodies {
     fn body(&mut self, id: u32) -> &mut Body {
         let (vox, min_obs) = (self.vox, self.min_obs);
         self.objs.entry(id).or_insert_with(|| Body { map: ChunkMap::new(vox, min_obs), claimed: 0, frame: id, touched: true, ver: 0, wrote: (0, 0), at: None })
+    }
+
+    /// 지난 실행의 몸 하나를 들임. pts: 물체 틀의 점, pose: 그때의 물체 자세. 이어받은 물체의 틀은 세계와 같다([`crate::maps::Memory::restore`])
+    pub fn restore(&mut self, id: u32, pose: &Pose, pts: &[(V3, [u8; 3])]) {
+        self.body(id).map.put(&pts.iter().map(|(p, c)| (to_world(pose, p), *c)).collect::<Vec<_>>());
     }
 
     /// 물체 기억에서 일어난 일을 따름. 점 지도로 돌려줄 점은 world 에 넣는다
