@@ -4072,8 +4072,8 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         // 쓴 지 OBJ_PLY_GAP 이 지났을 때만 다시 쓴다(고운 칸은 금방 늘어 장면마다 통째로 다시 쓰고 뷰어도 장면마다 다시 받던 것). 그 사이 바뀐 것은 다음 기록 때 함께.
         let grown = {
             let o = &mem.objs[i];
-            // 쥔 물체는 옮길 때마다(점이 집게를 따라 움직임)
-            o.dirty && (o.carry.is_some() || (o.cells_saved == 0 || (o.cells.len() * 20 > o.cells_saved * 21 && (stamp - o.saved_t).abs() >= OBJ_PLY_GAP)) && left > 0)
+            // 자세가 바뀌면 바로(쥔 물체는 옮길 때마다)
+            o.dirty && (o.pose_ver != o.pose_saved || (o.cells_saved == 0 || (o.cells.len() * 20 > o.cells_saved * 21 && (stamp - o.saved_t).abs() >= OBJ_PLY_GAP)) && left > 0)
         };
         left -= grown as usize;
         let pts = if grown { Some(mem.refresh(i)) } else { None };
@@ -4085,6 +4085,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         {
             let o = &mut mem.objs[i];
             o.shape_asked = o.cells.len();
+            o.shape_pose = o.pose;
             o.shape_top = top;
             let floor_z = o.views.last().map_or(0.0, |v| v.floor_z);
             let prev = o.shape.as_ref().filter(|s| s.filled).map(|s| s.pts.clone());
@@ -4093,51 +4094,40 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         // 완성 점 파일: 모양이 바뀌었거나 쥔 물체의 점 파일을 다시 쓸 때(뷰어가 점과 같은 carry 자세로 옮겨 그림)
         let shape_pts = {
             let o = &mem.objs[i];
-            if o.shape_stamp != o.shape_saved || (grown && o.carry.is_some()) { mem.shape_now(i) } else { None }
+            if o.shape_stamp != o.shape_saved || o.pose_ver != o.pose_saved { mem.shape_now(i) } else { None }
         };
-        // 메시: 모양(채운 완성 또는 관측 점만 둔 모양)이 바뀌었거나 쥔 물체를 옮겨 점을 다시 쓸 때. 짜기는 기록 줄에서
+        // 메시: 모양(채운 완성 또는 관측 점만 둔 모양)이 바뀌면 물체 틀에서 다시 짜고, 자세만 바뀌면 마지막 면을 새 자세로. 짜기는 기록 줄에서
         let mesh_src = {
             let o = &mem.objs[i];
-            // 면 밑을 책상 높이에. 쥔 물체는 강체: 쥔 순간(책상 위) 모습으로 짜고 지금 집게 자세로 옮긴다
-            let desk = o.views.last().map(|v| v.floor_z as f32);
-            (o.shape.is_some() && (o.shape_stamp != o.mesh_saved || (grown && o.carry.is_some()))).then(|| match mem.held_mesh_src(i) {
-                Some((sp, obs, r, t)) => (sp, obs, desk, Some((r, t))),
-                None => (mem.shape_now(i), mem.solid_points(i), desk, None),
-            })
+            let fresh = o.shape_stamp != o.mesh_saved;
+            // 면 밑을 책상 높이에(물체 틀: 놓인 물체는 세로축으로만 돌아 높이 차만)
+            let desk = o.views.last().map(|v| (v.floor_z - o.pose.1[2]) as f32);
+            (o.shape.is_some() && (fresh || o.pose_ver != o.pose_saved)).then(|| (mem.mesh_src(i), desk, fresh && o.carry.is_none()))
         };
         let o = &mut mem.objs[i];
-        let placed = if mesh_src.is_some() { o.mesh_put.take() } else { None };
         let base = format!("objects/O{}", o.id);
-        if let Some((sp, obs, desk, moved)) = mesh_src {
+        let mesh_wrote = mesh_src.is_some();
+        if let Some(((sp, obs, pose), desk, fresh)) = mesh_src {
             let id = o.id;
             let hist = o.mesh_hist.clone();
             out::lazy(&dir.join(format!("{base}_mesh.ply")), Box::new(move || {
                 let t0 = Instant::now();
                 // 완성 점은 MESH_SHAPE_N 개로 솎음(메시 칸보다 촘촘해 더 써도 면이 같고 짜기만 느려짐)
                 let sp = sp.map(|v| if v.len() > MESH_SHAPE_N { infer::nn::subsample(&v, MESH_SHAPE_N, id as u64) } else { v.to_vec() });
-                // 앞 판의 면 종류를 이어 가며 짬(쥔 물체는 쥔 순간 모습으로 짜서 지금 집게 자세로 옮김)
+                // 앞 판의 면 종류를 이어 가며 짬
                 let mut m = {
                     let mut h = hist.lock().unwrap();
-                    // 쥔 물체는 강체: 쥐기 전 마지막 면을 다시 짜지 않고 집게를 따라 옮기기만
-                    // 막 놓은 물체는 쥔 순간 면을 놓은 자리로 옮긴 것
-                    let kept = match (moved, placed) {
-                        (Some(_), _) => h.held_mesh(),
-                        (None, Some(p)) => {
-                            h.put = Some(p);
-                            h.held_mesh()
-                        }
-                        _ => None,
-                    };
-                    kept.or_else(|| infer::mesh::build_next(sp.as_deref(), &obs, desk, moved.is_some(), &mut h).map(|b| {
+                    let kept = if fresh { None } else { h.last.clone() };
+                    kept.or_else(|| infer::mesh::build_next(sp.as_deref(), &obs, desk, !fresh, &mut h).map(|b| {
                         let kind = ["", "상자", "회전체", "칸 채움"][b.kind as usize];
                         let churn = b.churn_mm.map_or(String::new(), |c| format!(" · 앞 판과 {c:.1} mm"));
                         common::info!("메시 #{id} 판 {}: {kind}{churn} · 종류 바뀜 {} · 증거 상자 {:.2} 회전체 {:.2} 열린 속 {:.2} 둥긂 {:.3} 무게 {:.0}", h.n, h.flips, h.vote[0], h.vote[1], h.vote[2], h.round, h.vote[3]);
                         b.mesh
                     }))
                 };
-                if let (Some(m), Some((r, t))) = (m.as_mut(), moved) {
+                if let Some(m) = m.as_mut().filter(|_| pose != maps::HERE) {
                     for v in m.v.iter_mut() {
-                        let q = add(&mv(&r, &[v[0] as f64, v[1] as f64, v[2] as f64]), &t);
+                        let q = add(&mv(&pose.0, &[v[0] as f64, v[1] as f64, v[2] as f64]), &pose.1);
                         *v = [q[0] as f32, q[1] as f32, q[2] as f32];
                     }
                 }
@@ -4158,6 +4148,9 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
             let vs: &[maps::ObjView] = if o.carry.is_some() { &[] } else { &o.views };
             out::ply(&dir.join(format!("{base}_shape.ply")), shape_ply(&sp, &o.cells, vs));
             o.shape_saved = o.shape_stamp;
+        }
+        if pts.is_some() || mesh_wrote {
+            o.pose_saved = o.pose_ver;
         }
         if let Some(pts) = pts {
             o.n_pts = pts.len();

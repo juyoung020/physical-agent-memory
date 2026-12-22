@@ -106,47 +106,11 @@ pub struct Hist {
     pub round: f32,
     /// 종류가 굳었나(LOCK_W 넘게 본 뒤 상자 · 회전체로 골랐음)
     pub locked: bool,
-    /// 앞 판에 쓴 상자 · 회전체(같은 좌표: 놓인 물체는 지도)
+    /// 앞 판에 쓴 상자 · 회전체(물체 틀)
     fit: Option<Fit>,
-    /// 놓은 물체의 쥔 순간 → 놓은 자리 변환: 다음 놓인 판에서 앞 판 점(쥔 순간 틀)을 놓은 자리로 옮긴 뒤 견줌.
-    /// 쥔 동안의 판은 쥔 순간 틀로 짜서 견주고, 짠 뒤 부른 쪽이 지금 집게 자세로 옮긴다(메시 짜기는 기록 줄에서 늦게 돌 수 있어
-    /// 놓는 순간에 점을 옮기지 않고 여기 둠)
-    pub put: Option<Rigid>,
-    /// 마지막으로 짠 면(그 판의 좌표: 놓인 물체는 지도, 쥔 물체는 쥔 순간 틀). 쥔 동안은 다시 짜지 않고 이 면을 집게 자세로 옮기기만 한다
+    /// 마지막으로 짠 면(물체 틀): 자세만 바뀌면 다시 짜지 않고 이것을 옮긴다
     pub last: Option<Mesh>,
 }
-
-impl Hist {
-    /// 놓은 뒤 밀린 옮김(put)을 앞 판 점 · 마지막 면에 적용
-    fn settle(&mut self) {
-        if let Some(m) = self.put.take() {
-            // 옛 자리의 맞춤은 놓은 자리에 맞지 않음: 다음 판이 새로 맞춤
-            self.fit = None;
-            for p in self.pts.iter_mut() {
-                *p = apply(&m, *p);
-            }
-            if let Some(l) = self.last.as_mut() {
-                for v in l.v.iter_mut() {
-                    *v = apply(&m, *v);
-                }
-            }
-        }
-    }
-
-    /// 쥔 물체의 면: 쥐기 전 마지막 면(쥔 순간 틀과 같은 좌표)을 그대로. 없으면 None(그때 한 번 짬)
-    pub fn held_mesh(&mut self) -> Option<Mesh> {
-        self.settle();
-        self.last.clone()
-    }
-}
-
-/// 강체 변환 p → R p + t
-pub type Rigid = ([[f32; 3]; 3], [f32; 3]);
-
-fn apply(m: &Rigid, p: [f32; 3]) -> [f32; 3] {
-    [0, 1, 2].map(|i| m.0[i][0] * p[0] + m.0[i][1] * p[1] + m.0[i][2] * p[2] + m.1[i])
-}
-
 
 /// 종류 증거에서 앞 판들 무게를 판마다 줄이는 배
 const VOTE_DECAY: f32 = 0.5;
@@ -175,7 +139,6 @@ pub fn build_next(shape: Option<&[[f32; 3]]>, obs: &[([f32; 3], [u8; 3])], desk:
     let pts = sample(&mesh, HIST_N);
     // 놓은 뒤 첫 판: 앞 판 점을 놓은 자리로(바뀜이 옮긴 거리가 아니라 모양 바뀜만 되게)
     if !held {
-        hist.settle();
     }
     hist.last = Some(mesh.clone());
     let churn_mm = (!hist.pts.is_empty() && !pts.is_empty()).then(|| 500.0 * (mean_nn(&pts, &hist.pts) + mean_nn(&hist.pts, &pts)));
@@ -1845,14 +1808,9 @@ mod tests {
         let b = build_next(None, &obs, Some(0.0), false, &mut h).expect("면");
         assert_eq!((b.kind, h.flips, h.n), (a.kind, 0, 2));
         assert!(b.churn_mm.unwrap() < 0.5, "{:?}", b.churn_mm);
-        // 쥔 동안(쥔 순간 틀로 짬)은 바뀜 0, 놓은 뒤 옮긴 자리의 점으로 짜도 놓은 변환을 알면 칸 격자 차이만(옮긴 거리 0.1 m 가 아니라)
+        // 쥔 동안(물체 틀로 짬)은 바뀜 0
         let c = build_next(None, &obs, Some(0.0), true, &mut h).expect("면");
         assert!(c.churn_mm.unwrap() < 0.5, "{:?}", c.churn_mm);
-        let m: Rigid = ([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], [0.1, 0.05, 0.0]);
-        h.put = Some(m);
-        let moved: Vec<_> = obs.iter().map(|(p, c)| (apply(&m, *p), *c)).collect();
-        let d = build_next(None, &moved, Some(0.0), false, &mut h).expect("면");
-        assert!(d.churn_mm.unwrap() < 5.0, "{:?}", d.churn_mm);
     }
 
     #[test]
