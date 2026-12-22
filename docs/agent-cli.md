@@ -98,7 +98,7 @@ On failure `ok` is false (exit code 1), `why` says what happened and `next` what
 | `find` | did not move | fix the argument, or start the server that `next` names. `no O…` lists the objects on the map: ids change when the map is cleared |
 | `plan`, "none of … plans passed": … | did not move | `why` names what is in the way and on which part of the path. Another `--to`, farther from that object; or move that object first |
 | `plan`, "no grasp reaches both places": … | did not move | `why` counts the grasps out of reach and the rejected ones. `too wide`: the map holds the object wider than it is, so sweep the desk again; else a goal nearer the arm, or `--shape` |
-| `grasp`, "closed on nothing" (after all `tries`) | is back at rest, torque off, object not moved on purpose but maybe pushed | let the camera look over the desk again, then retry. The object is usually a few mm from where the map has it |
+| `grasp`, "closed on nothing" or "slipped while lifting" (after all `tries`) | is back at rest, torque off, object not moved on purpose but maybe pushed | let the camera look over the desk again, then retry. The object is usually a few mm from where the map has it |
 | `approach`, `grasp`, `carry`, `home` with a stop | **stands where it stopped with the torque on, maybe holding the object** | look at the wrist picture in the viewer, then `pam-arm rest`. `rest` opens the jaws on the way, so a held object falls |
 
 Do not repeat a failed call unchanged: except after a new look at the desk, it ends the same way.

@@ -99,8 +99,9 @@ const HOVER: [f64; 6] = [1871.0, 1507.0, 2053.0, 3109.0, 1004.0, GRIP_CLEAR];
 const GRIP_SPEED: f64 = 600.0;
 /// 쥐기 · 놓기 구간에서 두 턱 패드가 책상에 들어가도 되는 깊이(m): 턱은 책상 2 mm 위에서 닫고, 닫는 턱이 원호로 책상을 스친다
 const PAD_DESK: f64 = 0.003;
-/// 후보: 기울기(도), 기울기마다 수
-const TILTS: [f64; 2] = [35.0, 15.0];
+/// 후보: 기울기(도), 기울기마다 수. 관절이 5 개라 기울일수록 집게를 돌릴 수 있는 방향이 줄어든다(닫는 축이 팔 방향에 묶임):
+/// 비스듬히 놓인 납작한 것(치약, 48°)은 곧게 내려가야만 짧은 쪽을 쥔다
+const TILTS: [f64; 5] = [35.0, 25.0, 15.0, 7.0, 0.0];
 const N_CAND: usize = 40;
 
 /// 같은 이름의 두 물체 중심이 이보다 가까우면(m) 한 물건
@@ -808,28 +809,38 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, via_hover: bool
     let held_at = |n: &'static str, x: &[f64; 6]| -> Way { (n, [x[0], x[1], x[2], x[3], x[4], w[k(n)].1[5]]) };
     send(&mut arm, &[held_at("close", &down), held_at("hold", &down)], false, Some(o.id)).map_err(|e| stop("grasp", e))?;
     let (ok, g0, load) = held(&mut arm).map_err(|e| stop("grasp", e))?;
-    if !ok {
-        // 빈손으로 닫힌 것: 그 틱이 오늘의 빈손 닫힘
-        crate::held::save_grip_empty(g0, "pam-arm move closed on nothing");
-        let mut b = vec![("open", w[k("down")].1), ("pre", w[k("pre")].1)];
+    // 놓침(빈 곳을 쥠 · 들다 미끄러짐): 벌리고 물러나, 더 해 볼 수 있으면 그 자리를 바라보고 아니면 쉬러 간다
+    let missed = |arm: &mut Tcp, at: &str, why: String| -> Value {
+        let mut open = w[k(at)].1;
+        open[5] = w[k("pre")].1[5];
+        let mut b = vec![("open", open), ("pre", w[k("pre")].1)];
         if after.again {
             // 밀렸을 수 있으니 둘레까지 보이게
             let q = look_at(&robot, from, o.len.max(o.wid) / 2.0 + 0.02);
             b.extend([("look", q), ("look", q)]);
-            send(&mut arm, &b, false, None).map_err(|e| stop("home", e))?;
-            let mut e = fail("grasp", format!("the jaws closed on nothing (tick {g0:.0}, load {load:.0})"), "");
-            e["looking"] = json!({"id": o.id, "name": o.name, "from": from, "since": crate::source::now() - LOOK_SEEN});
-            return Err(e);
+        } else {
+            b.extend(home_ways());
         }
-        b.extend(home_ways());
-        send(&mut arm, &b, true, None).map_err(|e| stop("home", e))?;
-        return Err(fail("grasp", format!("the jaws closed on nothing (tick {g0:.0}, load {load:.0}); the arm is back at rest"), "let the camera see the object again (its place on the map may be off), then retry"));
+        if let Err(e) = send(arm, &b, !after.again, None) {
+            return stop("home", e);
+        }
+        if after.again {
+            let mut e = fail("grasp", why, "");
+            e["looking"] = json!({"id": o.id, "name": o.name, "from": from, "since": crate::source::now() - LOOK_SEEN});
+            return e;
+        }
+        fail("grasp", format!("{why}; the arm is back at rest"), "let the camera see the object again (its place on the map may be off), then retry")
+    };
+    if !ok {
+        // 빈손으로 닫힌 것: 그 틱이 오늘의 빈손 닫힘
+        crate::held::save_grip_empty(g0, "pam-arm move closed on nothing");
+        return Err(missed(&mut arm, "down", format!("the jaws closed on nothing (tick {g0:.0}, load {load:.0})")));
     }
     send(&mut arm, &w[k("lift")..=k("lift")], false, Some(o.id)).map_err(|e| stop("carry", e))?;
     // 든 뒤 집게가 빈손 닫힘까지 닫혔으면 미끄러져 놓친 것. 조금 더 닫힌 것은 무른 물체가 눌린 것(튜브: 1358 → 1349 로 쥔 채 들림, 손목 사진)
     let g1 = arm.state().map_err(|e| stop("carry", e))?[5];
     if g1 < g0 - 8.0 && g1 <= crate::held::grip_empty_tick() + crate::held::DROP_OVER_EMPTY {
-        return Err(stop("carry", format!("the object slipped while lifting (gripper tick {g0:.0} → {g1:.0})")));
+        return Err(missed(&mut arm, "lift", format!("the object slipped while lifting (gripper tick {g0:.0} → {g1:.0})")));
     }
     // 놓을 때는 처짐을 바로잡지 않는다: 물체가 책상에 닿아 있어 나아지지 않았다(실물: 6 → 6, 8 → 11 mm)
     send(&mut arm, &w[k("above")..], false, Some(o.id)).map_err(|e| stop("carry", e))?;
