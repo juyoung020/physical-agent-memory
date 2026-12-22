@@ -3185,7 +3185,8 @@ pub struct Bg {
 /// 이 장면의 침입체(손 · 팔 · 손에 쥔 것): 검출마다 침입체인가, 침입체 화소(둘레 INTR_PAD 포함, 없으면 None).
 /// 카메라가 가만히 있는 동안 배경 깊이보다 앞에 새로 나타나 책상 위에 뜬 화소 가운데 화면 가장자리와 이어진 덩어리(화면 밖에서 들어온 손 · 팔과
 /// 그것이 든 것). 분할 마스크가 없어도 깊이만으로 잡는다. 그 덩어리 둘레에 닿은 분할 마스크(쥔 것 · 쥐려는 것)도 침입체: 물체로 넣지 않고,
-/// 그 화소 깊이는 물체 · 점 지도에서 뺀다. 배경은 침입체 밖 화소를 이 장면 깊이로 고치고, 카메라가 움직이면 새로 잡는다
+/// 그 화소 깊이는 물체 · 점 지도에서 뺀다. 그 마스크 안이라도 책상이 보이는 화소는 가린 것이 아니다(책상 전체 마스크가 손에 닿으면 손이 들고 간
+/// 물체의 드러난 옛 자리까지 가림이 되어 빈 자리로 세지 못함). 배경은 침입체 밖 화소를 이 장면 깊이로 고치고, 카메라가 움직이면 새로 잡는다
 #[allow(clippy::too_many_arguments)]
 fn intruders(dets: &[seg::Det], depth: &Depth, k: [f64; 4], r: &M3, pwc: &V3, floor_z: f64, w: usize, h: usize, min_depth: f64, bg: &mut Option<Bg>) -> (Vec<bool>, Option<Vec<bool>>) {
     let [fx, fy, cx, cy] = k;
@@ -3194,6 +3195,16 @@ fn intruders(dets: &[seg::Det], depth: &Depth, k: [f64; 4], r: &M3, pwc: &V3, fl
     });
     let mut intr = vec![false; dets.len()];
     let mut mask = None;
+    // 화소 o(깊이 z)의 책상 위 높이
+    let height = |o: usize, z: f64| {
+        let (x, y) = ((o % w) as f64, (o / w) as f64);
+        r[2][0] * (x - cx) / fx * z + r[2][1] * (y - cy) / fy * z + r[2][2] * z + pwc[2] - floor_z
+    };
+    // 책상이 보이는 화소: 물체 점에서 책상 번짐을 빼는 것과 같은 깊이 오차 띠
+    let desk = |o: usize| {
+        let z = depth.at(o) as f64;
+        z > min_depth && height(o, z) <= 0.005 + 0.01 * z
+    };
     if still {
         let bd = &bg.as_ref().unwrap().d;
         // 새로 들어와 뜬 화소
@@ -3203,9 +3214,7 @@ fn intruders(dets: &[seg::Det], depth: &Depth, k: [f64; 4], r: &M3, pwc: &V3, fl
                 if (z as f64) <= min_depth || bd[o] <= 0.0 || z >= bd[o] - INTR_NEW {
                     return false;
                 }
-                let (x, y) = ((o % w) as f64, (o / w) as f64);
-                let zw = r[2][0] * (x - cx) / fx * z as f64 + r[2][1] * (y - cy) / fy * z as f64 + r[2][2] * z as f64 + pwc[2];
-                zw > floor_z + INTR_DZ
+                height(o, z as f64) > INTR_DZ
             })
             .collect();
         // 화면 가장자리에서 이어진 덩어리(4 이웃)
@@ -3254,7 +3263,7 @@ fn intruders(dets: &[seg::Det], depth: &Depth, k: [f64; 4], r: &M3, pwc: &V3, fl
                 if intr[i] {
                     for (j, _) in d.mask.iter().enumerate().filter(|(_, b)| **b) {
                         let (x, y) = (x1 + j % bw, y1 + j / bw);
-                        if x < w && y < h {
+                        if x < w && y < h && !desk(y * w + x) {
                             comp[y * w + x] = true;
                         }
                     }
@@ -4840,6 +4849,56 @@ mod intruder_tests {
     fn run(boxes: &[([i32; 4], f32)], cam: &V3, bg: &mut Option<Bg>) -> (Vec<bool>, Option<Vec<bool>>) {
         let (dets, depth) = frame(boxes);
         intruders(&dets, &depth, K, &DOWN, cam, 0.0, 40, 30, 0.1, bg)
+    }
+
+    /// 손에 닿은 책상 마스크(moved_swap: 분할이 책상 전체를 한 물체로 냄)가 화면의 책상을 다 가린 것으로 만들어, 손이 물체를 들고 간 뒤에도
+    /// 드러난 옛 자리가 끝까지 가림으로 세어졌다. 책상이 보이는 화소는 가린 것이 아니다: 손이 떠나지 않아도 옛 자리가 비어 들고 간 물체가 된다
+    #[test]
+    fn desk_mask_touching_the_hand_does_not_hide_the_place_an_object_left() {
+        let (w, h) = (40usize, 30usize);
+        let mug = ([28, 11, 36, 19], 0.22f32);
+        // 책상 마스크: 손 · 머그가 아닌 모든 화소
+        let scene = |boxes: &[([i32; 4], f32)]| {
+            let (mut dets, depth) = frame(boxes);
+            let mask = (0..w * h).map(|o| depth.at(o) == 0.3).collect();
+            dets.push(seg::Det { cls: 0, score: 0.9, box_: [0, 0, w as i32, h as i32], mask, id: 0 });
+            (dets, depth)
+        };
+        let (mut bg, mut mem) = (None, Memory::new(OBJ_VOX, OBJ_SUP));
+        let mut step = |boxes: &[([i32; 4], f32)], see: bool, t: f64| {
+            let (dets, depth) = scene(boxes);
+            let (_, cover) = intruders(&dets, &depth, K, &DOWN, &CAM, 0.0, w, h, 0.1, &mut bg);
+            mem.n_seg += 1;
+            let mut seen = HashSet::new();
+            if see {
+                // 머그 윗면을 촘촘히
+                let pts: Vec<_> = (0..256).map(|i| (add(&mv(&DOWN, &[(28.0 + (i % 16) as f64 / 2.0 - K[2]) / K[0] * 0.22, (11.0 + (i / 16) as f64 / 2.0 - K[3]) / K[1] * 0.22, 0.22]), &CAM), [200u8; 3])).collect();
+                let crop = || maps::Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
+                seen.insert(mem.update("mug", 0.9, &pts, 0.22, t, 1, crop, Some(CAM), None));
+            }
+            let hide: Vec<maps::Hide> = (0..w * h).map(|i| if cover.as_ref().is_some_and(|c| c[i]) { maps::Hide::Hand } else { maps::Hide::No }).collect();
+            mem.check_missing(&seen, K, &DOWN, &CAM, &depth, w, h, 0.0, Some(&hide), t);
+            (cover, mem.objs[0].state)
+        };
+        for i in 0..6 {
+            step(&[mug], true, i as f64 * 0.1);
+        }
+        // 손이 화면에 들어와 머물고 머그는 그대로: 사라지지 않음
+        for i in 6..12 {
+            assert_eq!(step(&[HAND, mug], false, i as f64 * 0.1).1, "seen");
+        }
+        // 손이 머그 위를 덮어 쥠: 가려진 것은 없어진 것이 아님
+        for i in 12..16 {
+            assert_eq!(step(&[([0, 5, 38, 25], 0.2)], false, i as f64 * 0.1).1, "seen");
+        }
+        // 손이 머그를 들고 물러남(손은 아직 화면 안): 드러난 책상은 가림이 아니고, 옛 자리가 비어 들고 간 물체
+        let mut last = (None, "");
+        for i in 16..24 {
+            last = step(&[HAND], false, i as f64 * 0.1);
+        }
+        let m = last.0.unwrap();
+        assert!(m[15 * w + 10] && !m[15 * w + 32], "손은 가림, 드러난 옛 자리는 가림 아님");
+        assert_eq!(last.1, "carried");
     }
 
     #[test]
