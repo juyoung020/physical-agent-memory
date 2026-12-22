@@ -58,7 +58,17 @@ dynamic-object-mapping check-submission data/bench/meridian/data preds
 dynamic-object-mapping score data/bench/meridian/data preds [-v]
 ```
 
-With `--seg-cache <dir>` the run keeps the masks and identity features of every segmented frame in `<dir>`; a later run with the same photos reads them and needs no GPU, so a change in the map rules is measured in a replay. Features are stored in half precision and the first run uses the stored values too, so runs on the same store see the same input. One folder per sequence.
+### Repeat runs without a GPU
+
+```
+target/release/ondevice --tum <data>/<sequence> --every 3 --no-drop --complete none --seg-cache <store> --score --out <dir>
+```
+
+- `--seg-cache <store>` keeps the masks and identity features of every segmented frame. A frame found in the store is read instead of segmented, and a run whose frames are all there needs no GPU. File names are the hash of the photo; the identity features also carry the hash of the frame before, which they are linked to. So all sequences share one folder and equal frames are segmented once. Use a new folder after a change of the segmentation model or its settings.
+- Features are stored in half precision and the first run uses the stored values too, so all runs on one store see the same input.
+- `--score` writes only what the scorer and the change list read (`map_timeline.csv`, `frames` tables, `events.jsonl`): no viewer files and no point map. The timeline is byte-identical to that of a full run.
+
+Three sequences of 946 segmented frames in parallel, masks from the ground truth (12 a frame) in the store, 32 threads: 79 s with `--score`; four full runs in parallel took about 280 s. The scorer takes 2 s once its tables are cached.
 
 ## Desk
 

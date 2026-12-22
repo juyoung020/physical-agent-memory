@@ -228,6 +228,9 @@ fn f16_to_f32(h: u16) -> f32 {
 
 #[cfg(test)]
 impl Feat {
+    pub fn top_i(&self) -> &[i32] {
+        &self.top_i
+    }
     /// 시험용: 패치 1 개짜리 빈 특징
     pub fn test(w: usize, h: usize) -> Feat {
         Feat { feat: vec![1.0], protos: None, top_i: vec![], top_s: vec![], key: true, ms: 0.0, ms_prop: 0.0, sigs: vec![], ms_sig: 0.0, w, h, pw: 1, ph: 1 }

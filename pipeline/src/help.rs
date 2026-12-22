@@ -18,6 +18,7 @@ INPUT
   --slam \"<args>\"        tracker arguments, scenes passed in memory
   --gt <file>            TUM-format poses for --tum
   --stream-rate R        replay a stream file at R x its recorded speed (0 = as fast as possible, default 0)
+  --score                with --tum: write only what the benchmark scorer reads (map_timeline.csv, events.jsonl); no viewer files, no point map
   --no-drop              never drop a scene when the stream runs ahead (replays give the same result every time)
   --live R               TUM input at R x real time
   --loop                 start again when the input ends

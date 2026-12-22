@@ -6,7 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
-- `ondevice --seg-cache <dir>` keeps the object identity features with the masks and works with `--tum`: a sequence is segmented once and replayed with other map rules without a GPU ([docs/dynamic_bench.md](docs/dynamic_bench.md#input)).
+- `ondevice --score` replays a benchmark sequence without viewer files and point map, more than three times as fast with the same timeline ([docs/dynamic_bench.md](docs/dynamic_bench.md#repeat-runs-without-a-gpu)).
+- `ondevice --seg-cache <dir>` keeps the object identity features with the masks and works with `--tum`: a sequence is segmented once and replayed with other map rules without a GPU ([docs/dynamic_bench.md](docs/dynamic_bench.md#repeat-runs-without-a-gpu)).
 - The live map logs every try to fit a set-down object to what the camera sees, with the reason when a view is refused.
 - `pam-arm grip-cal` measures where the real gripper stops when it closes on nothing (1341 ticks on 2026-12-22, 1354 two days before); `pam-arm move` and the live map judge "held" and "slipped" from that measured tick.
 - `pam-arm move` no longer stops a carry as slipped when a soft object (a tube) is squeezed a little flatter while lifting; only jaws closed to the empty stop (1339–1342 ticks measured today) count as slipped.
