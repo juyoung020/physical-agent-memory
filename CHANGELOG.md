@@ -217,6 +217,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm live` keeps the point map at 1 mm instead of 2 mm (about three times the points), drawn as 1.5 mm discs: the desk shows no gaps and finer detail.
 - Whether a large object's place is empty is judged on cells picked by their position, so the result is the same whatever order they were stored in.
 - `ondevice --tum A,B,C --score` replays several sequences at once and computes a common beginning only once (the three Office sequences: 39 s together).
+- Live runs no longer wait for busy pool threads inside a frame: looking for moving surfaces takes 19 ms per frame instead of 32–37 (recorded arm stream, 3 pool threads), with the same results.
 - Replays of room-size recordings run three to four times as fast (Office, 946 frames: 131 → 31–41 s) with the same result: frames are read ahead, masks and empty places are measured side by side, and relations, tracks, moving surfaces and merges no longer repeat work.
 - Linking moved objects takes half the time: appearance vectors are compared 32 numbers at a time.
 - The object step on room-size scenes is about 16 times faster (Office, first 150 frames: 588 → 36 ms a frame), with the same map.

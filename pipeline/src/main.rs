@@ -3921,15 +3921,8 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
     let watched = |d: &seg::Det| watch.is_some_and(|(u, v)| u >= d.box_[0] && u < d.box_[2] && v >= d.box_[1] && v < d.box_[3] && d.mask[((v - d.box_[1]) * (d.box_[2] - d.box_[0]) + u - d.box_[0]) as usize]);
     // 지도와 무관한 셈(마스크 → 점 · 칸 · 덩어리)은 검출끼리 나란히, 물체에 넣기는 검출 차례대로
     let lift = Lift { k, r, p: pwc, floor_z, min_depth: a.min_depth, depth, own, cover: cover.as_deref(), w, h };
-    let mut lifted: Vec<Option<Lifted>> = {
-        use rayon::prelude::*;
-        dets.as_deref()
-            .unwrap_or(&[])
-            .par_iter()
-            .enumerate()
-            .map(|(i, d)| (map_ok && seg::indoor(d.cls) && !intr.get(i).copied().unwrap_or(false)).then(|| lift.run(d, rgb)))
-            .collect()
-    };
+    let ds = dets.as_deref().unwrap_or(&[]);
+    let mut lifted: Vec<Option<Lifted>> = common::rt::each(ds.len(), 1, |i| (map_ok && seg::indoor(ds[i].cls) && !intr.get(i).copied().unwrap_or(false)).then(|| lift.run(&ds[i], rgb)));
     for (di, d) in dets.iter().flatten().enumerate() {
         let wt = watched(d);
         let Some(l) = lifted[di].take() else {
