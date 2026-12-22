@@ -453,7 +453,10 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
     // 후보: drive grasps 와 같은 모델(관절 영점 보정 없음) · 같은 씨앗(장면 q = 책상 위 자세)
     let mut r0 = robot.clone();
     r0.joint_offset = [0.0; 6];
-    let cands: Vec<Value> = crate::drive::grasps_of(&sc.objs[0], &r0, &jm, &q_hover, N_CAND, &TILTS).into_iter().filter(|c| c["pre"]["q_deg"].is_array() && c["q_deg"].is_array()).collect();
+    let (all, rejected) = crate::drive::grasps_of(&sc.objs[0], &r0, &jm, &q_hover, N_CAND, &TILTS);
+    let unreached = all.len();
+    let cands: Vec<Value> = all.into_iter().filter(|c| c["pre"]["q_deg"].is_array() && c["q_deg"].is_array()).collect();
+    let unreached = unreached - cands.len();
     laps.lap("candidates");
     let ncpu = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs: Vec<(&Value, f64)> = cands.iter().flat_map(|c| [0.0, 30.0, -30.0].map(|t| (c, t))).collect();
@@ -466,7 +469,15 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path) -> Result<Value, Value> {
         }
     }
     if plans.is_empty() {
-        return Err(fail("plan", format!("no grasp reaches both places ({} candidates): O{} is {:.0} × {:.0} mm, {:.0} mm from the arm", cands.len(), o.id, o.len * 1e3, o.wid * 1e3, (from[0] - 0.0388).hypot(from[1]) * 1e3), "another --to, or --shape ring|box|cyl if the shape was guessed wrong"));
+        return Err(fail("plan", format!(
+                "no grasp reaches both places ({} candidates, {unreached} out of reach, rejected: {}): O{} is {:.0} × {:.0} mm, {:.0} mm from the arm",
+                cands.len(),
+                if rejected.is_empty() { "none".into() } else { rejected.iter().take(4).map(|(w, n)| format!("{w} ×{n}")).collect::<Vec<_>>().join(", ") },
+                o.id,
+                o.len * 1e3,
+                o.wid * 1e3,
+                (from[0] - 0.0388).hypot(from[1]) * 1e3
+            ), "another --to, or --shape ring|box|cyl if the shape was guessed wrong"));
     }
     plans.sort_by(|a, b| a.0.total_cmp(&b.0));
     let n_plans = plans.len();

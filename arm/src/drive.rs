@@ -3863,7 +3863,8 @@ pub(crate) fn jaw_cached(robot_xml: &Path, calib: &Path, cache: &Path) -> Result
 
 /// 장면 물체 하나(놓인 자리 그대로)의 잡기 후보: 기울기마다 `drive grasps`(id = 그 물체, n, tilt_deg) 의 candidates 와 같은 것을 물리 세계 없이,
 /// 기울기 차례로 이어 붙여. robot = drive 와 같은 모델(보정 없음), start = IK 씨앗(장면 q 줄). 모양은 한 번만 만든다
-pub(crate) fn grasps_of(o: &sim::MeshObj, robot: &Robot, jm: &JawModel, start: &[f64; 6], n_out: usize, tilts: &[f64]) -> Vec<Value> {
+/// 집기 후보(기울기마다 가장 나은 n_out 개)와 모든 기울기를 합친 거절 까닭(까닭, 수)
+pub(crate) fn grasps_of(o: &sim::MeshObj, robot: &Robot, jm: &JawModel, start: &[f64; 6], n_out: usize, tilts: &[f64]) -> (Vec<Value>, Vec<(String, usize)>) {
     let id3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let mesh = Geo::mesh(o.triangles().copied().collect());
     let (c, pieces) = phys::hull_pieces(o);
@@ -3871,12 +3872,12 @@ pub(crate) fn grasps_of(o: &sim::MeshObj, robot: &Robot, jm: &JawModel, start: &
     let (ms, ps) = rayon::join(|| Shape::new(&mesh), || Shape::new(&pg));
     let mass = phys::mass_of(&o.name, phys::own_extent(o));
     let cur5 = [start[0], start[1], start[2], start[3], start[4]];
-    let per: Vec<Vec<Value>> = tilts
+    let per: Vec<(Vec<Value>, Vec<(String, usize)>)> = tilts
         .par_iter()
         .map(|t| {
-            let (mut scored, ..) = score_grasps(&ms, Some((&ps, (id3, [0.0; 3]))), (id3, [0.0; 3]), Some(mass), jm, robot, cur5, Some(*t));
+            let (mut scored, why, ..) = score_grasps(&ms, Some((&ps, (id3, [0.0; 3]))), (id3, [0.0; 3]), Some(mass), jm, robot, cur5, Some(*t));
             scored.sort_by(|a, b| a.0.total_cmp(&b.0));
-            scored
+            let out = scored
                 .into_iter()
                 .take(n_out)
                 .enumerate()
@@ -3886,10 +3887,19 @@ pub(crate) fn grasps_of(o: &sim::MeshObj, robot: &Robot, jm: &JawModel, start: &
                     m.append(j.as_object_mut().unwrap());
                     Value::Object(m)
                 })
-                .collect()
+                .collect();
+            (out, why)
         })
         .collect();
-    per.into_iter().flatten().collect()
+    let mut why: Vec<(String, usize)> = vec![];
+    for (w, n) in per.iter().flat_map(|p| p.1.iter()) {
+        match why.iter_mut().find(|x| &x.0 == w) {
+            Some(x) => x.1 += n,
+            None => why.push((w.clone(), *n)),
+        }
+    }
+    why.sort_by(|a, b| b.1.cmp(&a.1));
+    (per.into_iter().flat_map(|p| p.0).collect(), why)
 }
 
 pub fn run(o: &Opt) -> Result<(), String> {
