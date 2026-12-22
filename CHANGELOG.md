@@ -316,6 +316,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- The measured desk height is fixed after its first 31 pictures; it moved by 3 to 4 mm as the arm looked at the mat or the wood.
 - After a stop and a resume from the same folder every object is drawn with all its points again, not only with those seen since.
 - The collision check of a path refuses joint values that are not finite numbers; it answered "no collision" for them.
 - Points of a mat no longer belong to the objects standing on it, and pieces of the mat no longer become objects.

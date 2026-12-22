@@ -2,7 +2,7 @@
 //!
 //! 장면마다 깊이 점(DESK_STEP 화소 간격)을 지도 높이로 바꿔, 받은 높이 ±DESK_BAND 안에서 점이 모인 높이(1 mm 칸, 3 칸 창의 봉우리)
 //! 중 점이 DESK_MIN_FRAC · DESK_MIN_N 넘는 가장 낮은 것을 그 장면의 책상 면으로 본다(물체 윗면은 책상보다 높다. 책상이 안 보이면 재지 않음).
-//! 쓰는 높이 = 최근 DESK_HIST 장면 값의 중앙값. 값이 DESK_WARM 장 넘게 모인 뒤에는 중앙값과 DESK_JUMP 넘게 다른 장면 값은 버린다
+//! 쓰는 높이 = 처음 DESK_HIST 장면 값의 중앙값, 그만큼 모이면 끝까지 그대로(따라가면 화면을 채운 것이 나무냐 매트냐에 따라 3–4 mm 오간다). 값이 DESK_WARM 장 넘게 모인 뒤에는 중앙값과 DESK_JUMP 넘게 다른 장면 값은 버린다
 //! (큰 상자 윗면만 보이는 장면). 기울기는 같은 점에 평면을 맞춰 기록만 한다(지도 높이는 평면 하나의 z).
 //! D435 로 잰 실물 매트는 −0.015 보다 약 6 mm 높다(lab PC, 2026-12-21): 고정 높이를 쓰면 책상 띠가 매트 점을 물체로 넣는다.
 use crate::depth::Depth;
@@ -15,10 +15,8 @@ const DESK_STEP: usize = 8;
 /// 한 장면에서 책상으로 볼 최소 점 비율(깊이가 있는 점 중) · 최소 점 수
 const DESK_MIN_FRAC: f64 = 0.15;
 const DESK_MIN_N: usize = 150;
-/// 중앙값을 내는 최근 장면 수
+/// 중앙값을 내는 장면 수
 const DESK_HIST: usize = 31;
-/// 쓰는 높이가 마지막 기록보다 이만큼(m) 바뀌면 다시 기록
-const DESK_LOG_DZ: f64 = 0.001;
 /// 이만큼 모인 뒤에는 중앙값에서 DESK_JUMP(m) 넘게 벗어난 장면 값을 버림
 const DESK_WARM: usize = 8;
 const DESK_JUMP: f64 = 0.004;
@@ -51,14 +49,13 @@ pub struct Desk {
     hist: Vec<f64>,
     tilt: Vec<f64>,
     z: Option<f64>,
-    logged: Option<f64>,
     /// 마지막 장면에서 책상이 보였나(처음 장면 전 None)
     view: Option<bool>,
 }
 
 impl Desk {
     pub fn new(base: f64) -> Desk {
-        Desk { base, hist: vec![], tilt: vec![], z: None, logged: None, view: None }
+        Desk { base, hist: vec![], tilt: vec![], z: None, view: None }
     }
 
     /// 쓰는 책상 높이(지도 z): 잰 값, 아직 못 쟀으면 받은 높이(0)
@@ -88,17 +85,14 @@ impl Desk {
             }
             self.view = Some(v);
         }
-        if let Some((z, tilt)) = s.0.filter(|(z, _)| self.hist.len() < DESK_WARM || (z - median(&self.hist)).abs() <= DESK_JUMP) {
+        if self.hist.len() < DESK_HIST
+            && let Some((z, tilt)) = s.0.filter(|(z, _)| self.hist.len() < DESK_WARM || (z - median(&self.hist)).abs() <= DESK_JUMP)
+        {
             self.hist.push(z);
             self.tilt.push(tilt);
-            if self.hist.len() > DESK_HIST {
-                self.hist.remove(0);
-                self.tilt.remove(0);
-            }
             let m = median(&self.hist);
             self.z = Some(m);
-            if self.logged.is_none_or(|l| (l - m).abs() >= DESK_LOG_DZ) {
-                self.logged = Some(m);
+            if self.hist.len() == DESK_HIST {
                 common::info!(
                     "desk plane measured: z {:.1} mm in the stream frame (--floor-z {:.1} mm, {:+.1} mm), tilt {:.1}°, {} points, {} frames",
                     (self.base + m) * 1e3, self.base * 1e3, m * 1e3, median(&self.tilt), s.1.n_desk, self.hist.len()
@@ -203,6 +197,12 @@ mod tests {
         let s = desk.frame(&Depth::M(d), w, h, k, &r, &pwc, 0.1, 1.2);
         assert!((desk.z() - 0.006).abs() < 0.0005, "{}", desk.z());
         assert!(s.n_desk > DESK_MIN_N && s.in_view() && desk.in_view());
+        // DESK_HIST 장이 모인 뒤에는 화면이 다른 면(3 mm 위)으로 차도 그대로
+        for i in 1..DESK_HIST + 40 {
+            let z = if i < DESK_HIST { 0.344 } else { 0.341 };
+            desk.frame(&Depth::M(vec![z; w * h]), w, h, k, &r, &pwc, 0.1, 1.2);
+        }
+        assert!((desk.z() - 0.006).abs() < 0.0005, "{}", desk.z());
         // 깊이가 없는 장면: 재지 않고 앞 값 그대로
         let s = desk.frame(&Depth::M(vec![0.0; w * h]), w, h, k, &r, &pwc, 0.1, 1.2);
         assert!(s.z.is_none() && (desk.z() - 0.006).abs() < 0.0005);
