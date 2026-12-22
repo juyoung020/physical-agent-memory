@@ -308,6 +308,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `--follow <w>x<h>`: objects followed on every camera frame between masks, and their moving copies in the viewer.
 - Options no program or script used: `--complete-yaws`, `--gt`, `--kf-store-mb`, `--no-skip`, `--pts-depth`, `--pts-obs`, `--rebuild-every`, `--scene-every`, `--scene-step`, `--threads` (their defaults are now fixed); object names from a COCO segmenter (`--seg` with a YOLO model); and the second RADIO that a stream loaded when its first frame had no masks.
 - The thread roles `reader`, `rebuild` and `writer`, always zero, from `cpu_s` in the run summary (Linux).
+- **호환 변경:** Viewer: the octree point map, which no program writes any more, its settings (`?budget=`, `?refine=`, 3D map point size) and `GET /api/files`, which only it used.
 - The old real-arm pick: `pam-arm pick-real`, `pick-check` and `locate`, the `relook` execution mode of `plan` (`--exec`; the answer's `exec` is now `position_mm` and `camera_bias_mm`) and the motion port's `stream` request. `pam-arm move` replaced them; `movebench` now moves objects with it.
 - The optional link to the original RTAB-Map C++ program (`rtabmap` feature); the Rust SLAM in `slam/` is unchanged.
 - The `MEMMAP_PARTS`, `MEMMAP_PTS_LOG` and `MEMMAP_CKPT_EVERY` debug switches of `ondevice`.

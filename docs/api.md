@@ -16,7 +16,7 @@ It listens on 127.0.0.1 by default; Tailscale serve or `--bind` makes it reachab
 | `GET /api/map[?since=<ver>]` | 2D map pixels (`X-W` · `X-H`), with `since` only the changed rows (`X-Y0` · `X-Y1` · `X-Full`) |
 | `GET /api/walls?x=&y=&yaw=` | wall segments and the 56-float wall state around a pose |
 | `GET /api/depth?path=<rel>` | a 16-bit grey PNG below the memory folder as little-endian u16 pixels |
-| `GET /file/<rel>` · `GET /api/files?p=a,b,…` | files below the memory folder, one or many per reply |
+| `GET /file/<rel>` | files below the memory folder |
 | `GET /api/search?q=<text>[&k=20&min=0.2]` | objects ranked against the text (`viewer/sgview/src/search.rs`) |
 | `GET /api/robot` | robot name and whether this run is the arm (desk view) |
 | `GET /stream` · `/bstream` · `/lstream` | change notices (SSE), binary deltas per page, live camera layer |
