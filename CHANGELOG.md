@@ -378,6 +378,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The rate in the viewer header is true: it counted every camera frame handed to segmentation, also the ones dropped, and called it NPU on every machine ("NPU seg 14.9/s" on a PC that segments 0.5 frames a second). It now shows the camera frame rate and the segmentations finished per second over the last 10 s.
 - An object that turned or slid in the jaws no longer smears into two layers after it is set down: its cells, mesh and map points are fitted to the first good view.
 - The rate in the viewer header is true: it counted every camera frame handed to segmentation, also the ones dropped, and called it NPU on every machine ("NPU seg 14.9/s" on a PC that segments 0.5 frames a second). It now shows the camera frame rate and the segmentations finished per second over the last 10 s, and the end-of-stream log line and `seg_runs` in the run summary count finished segmentations too.
+- An object a person puts down at the edge of the picture is mapped once it stands still, instead of being taken for a hand for as long as the camera stays there.
+- An object moved by hand gets its id back at the new place right away even when a look-alike stands nearby, and keeps it when pieces at the new place merge.
 - An object lifted by a hand is taken off its old place while the hand is still in view, also when one segment covers the whole desk and touches the hand.
 - A `held` event and the `from` of the move after it give the place where the object lay, not where the gripper had already lifted it.
 - Objects nobody touched are no longer taken as carried away after the robot's own gripper passed in front of them.

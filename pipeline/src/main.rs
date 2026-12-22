@@ -3170,6 +3170,12 @@ const INTR_NEW: f32 = 0.03;
 const INTR_DZ: f64 = 0.03;
 /// 침입체로 보는 가장 작은 덩어리(화소)
 const INTR_MIN_PX: usize = 300;
+/// 놓인 물체: 화면 가장자리에 걸친 덩어리라도 이 시간(초) 동안 화소의 INTR_REST_FRAC 넘게 깊이가 그대로(INTR_NEW 안)이고 책상에서 이어져 솟았으면
+/// (둘레의 INTR_STAND 이상에서 깊이가 INTR_JOIN(m) 안으로 바깥과 이어짐) 손이 아니라 놓인 물체. 떠 있는 손은 멈춰 있어도 둘레 깊이가 끊긴다
+const INTR_REST_S: f64 = 1.0;
+const INTR_REST_FRAC: f32 = 0.9;
+const INTR_STAND: f32 = 0.1;
+const INTR_JOIN: f32 = 0.01;
 /// 배경 깊이를 이어 쓰는 카메라 움직임 한계(m, 회전 행렬 성분): 넘으면 그 장면 깊이로 배경을 새로 잡음(그 장면엔 침입체 없음)
 const BG_MOVE_M: f64 = 0.005;
 const BG_TURN: f64 = 0.01;
@@ -3180,15 +3186,17 @@ pub struct Bg {
     p: V3,
     r: M3,
     d: Vec<f32>,
+    /// 화소마다 멈춘 깊이(m)와 그 깊이가 시작된 시각: INTR_NEW 넘게 바뀌면 새로 셈
+    rest: Vec<(f32, f64)>,
 }
 
 /// 이 장면의 침입체(손 · 팔 · 손에 쥔 것): 검출마다 침입체인가, 침입체 화소(둘레 INTR_PAD 포함, 없으면 None).
 /// 카메라가 가만히 있는 동안 배경 깊이보다 앞에 새로 나타나 책상 위에 뜬 화소 가운데 화면 가장자리와 이어진 덩어리(화면 밖에서 들어온 손 · 팔과
 /// 그것이 든 것). 분할 마스크가 없어도 깊이만으로 잡는다. 그 덩어리 둘레에 닿은 분할 마스크(쥔 것 · 쥐려는 것)도 침입체: 물체로 넣지 않고,
 /// 그 화소 깊이는 물체 · 점 지도에서 뺀다. 그 마스크 안이라도 책상이 보이는 화소는 가린 것이 아니다(책상 전체 마스크가 손에 닿으면 손이 들고 간
-/// 물체의 드러난 옛 자리까지 가림이 되어 빈 자리로 세지 못함). 배경은 침입체 밖 화소를 이 장면 깊이로 고치고, 카메라가 움직이면 새로 잡는다
+/// 물체의 드러난 옛 자리까지 가림이 되어 빈 자리로 세지 못함). 멈춰서 책상에 서 있는 덩어리는 놓인 물체라 배경이 된다(INTR_REST_S). t: 장면 시각. 배경은 침입체 밖 화소를 이 장면 깊이로 고치고, 카메라가 움직이면 새로 잡는다
 #[allow(clippy::too_many_arguments)]
-fn intruders(dets: &[seg::Det], depth: &Depth, k: [f64; 4], r: &M3, pwc: &V3, floor_z: f64, w: usize, h: usize, min_depth: f64, bg: &mut Option<Bg>) -> (Vec<bool>, Option<Vec<bool>>) {
+fn intruders(dets: &[seg::Det], depth: &Depth, k: [f64; 4], r: &M3, pwc: &V3, floor_z: f64, w: usize, h: usize, min_depth: f64, t: f64, bg: &mut Option<Bg>) -> (Vec<bool>, Option<Vec<bool>>) {
     let [fx, fy, cx, cy] = k;
     let still = bg.as_ref().is_some_and(|b| {
         b.d.len() == w * h && norm(&sub(&b.p, pwc)) <= BG_MOVE_M && (0..3).all(|i| (0..3).all(|j| (b.r[i][j] - r[i][j]).abs() <= BG_TURN))
@@ -3206,7 +3214,14 @@ fn intruders(dets: &[seg::Det], depth: &Depth, k: [f64; 4], r: &M3, pwc: &V3, fl
         z > min_depth && height(o, z) <= 0.005 + 0.01 * z
     };
     if still {
-        let bd = &bg.as_ref().unwrap().d;
+        let b = bg.as_mut().unwrap();
+        for (o, v) in b.rest.iter_mut().enumerate() {
+            let z = depth.at(o);
+            if z > 0.0 && (z - v.0).abs() > INTR_NEW {
+                *v = (z, t);
+            }
+        }
+        let (bd, rest) = (&b.d, &b.rest);
         // 새로 들어와 뜬 화소
         let novel: Vec<bool> = (0..w * h)
             .map(|o| {
@@ -3234,23 +3249,43 @@ fn intruders(dets: &[seg::Det], depth: &Depth, k: [f64; 4], r: &M3, pwc: &V3, fl
             }
             None
         };
-        let mut stack: Vec<usize> = (0..w)
+        let seeds: Vec<usize> = (0..w)
             .flat_map(|x| [(x, w as isize), ((h - 1) * w + x, -(w as isize))])
             .chain((0..h).flat_map(|y| [(y * w, 1), (y * w + w - 1, -1)]))
             .filter_map(|(o, step)| inward(o, step))
             .collect();
         let mut n = 0;
-        while let Some(o) = stack.pop() {
-            if comp[o] {
+        let mut seen = vec![false; w * h];
+        for s in seeds {
+            if seen[s] {
                 continue;
             }
-            comp[o] = true;
-            n += 1;
-            let (x, y) = (o % w, o / w);
-            for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
-                if nx < w && ny < h && novel[ny * w + nx] && !comp[ny * w + nx] {
-                    stack.push(ny * w + nx);
+            // 덩어리 하나: 화소 · 멈춰 있던 화소 수 · 둘레(뜨지 않은 이웃) 수 · 그 가운데 깊이가 이어진 수
+            let (mut px, mut stack) = (vec![], vec![s]);
+            let (mut calm, mut rim, mut join) = (0usize, 0usize, 0usize);
+            seen[s] = true;
+            while let Some(o) = stack.pop() {
+                px.push(o);
+                calm += (t - rest[o].1 >= INTR_REST_S) as usize;
+                let (x, y) = (o % w, o / w);
+                for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+                    if nx >= w || ny >= h {
+                        continue;
+                    }
+                    let q = ny * w + nx;
+                    if !novel[q] {
+                        rim += 1;
+                        join += (depth.at(q) as f64 > min_depth && (depth.at(q) - depth.at(o)).abs() < INTR_JOIN) as usize;
+                    } else if !seen[q] {
+                        seen[q] = true;
+                        stack.push(q);
+                    }
                 }
+            }
+            let placed = calm as f32 > INTR_REST_FRAC * px.len() as f32 && join as f32 >= INTR_STAND * rim.max(1) as f32;
+            if !placed {
+                n += px.len();
+                px.iter().for_each(|&o| comp[o] = true);
             }
         }
         if n >= INTR_MIN_PX {
@@ -3283,7 +3318,7 @@ fn intruders(dets: &[seg::Det], depth: &Depth, k: [f64; 4], r: &M3, pwc: &V3, fl
                 }
             }
         }
-        _ => *bg = Some(Bg { p: *pwc, r: *r, d: (0..w * h).map(|o| depth.at(o)).collect() }),
+        _ => *bg = Some(Bg { p: *pwc, r: *r, d: (0..w * h).map(|o| depth.at(o)).collect(), rest: (0..w * h).map(|o| (depth.at(o), t)).collect() }),
     }
     (intr, mask)
 }
@@ -3574,7 +3609,7 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
     let [fx, fy, cx, cy] = k;
     // 침입체(손 · 팔 · 손에 든 것): 그 화소 깊이를 지운 사본으로 격자 · 물체 · 빈 자리 판정을 한다(침입체 검출은 물체로 넣지 않음)
     let (intr, cover) = match dets {
-        Some(ds) if map_ok => intruders(ds, depth, k, &r, &pwc, floor_z, w, h, a.min_depth, &mut mem.intr_bg),
+        Some(ds) if map_ok => intruders(ds, depth, k, &r, &pwc, floor_z, w, h, a.min_depth, t, &mut mem.intr_bg),
         _ => (vec![], None),
     };
     let dropped;
@@ -4848,7 +4883,33 @@ mod intruder_tests {
     const HAND: ([i32; 4], f32) = ([0, 5, 20, 25], 0.2);
     fn run(boxes: &[([i32; 4], f32)], cam: &V3, bg: &mut Option<Bg>) -> (Vec<bool>, Option<Vec<bool>>) {
         let (dets, depth) = frame(boxes);
-        intruders(&dets, &depth, K, &DOWN, cam, 0.0, 40, 30, 0.1, bg)
+        intruders(&dets, &depth, K, &DOWN, cam, 0.0, 40, 30, 0.1, 0.0, bg)
+    }
+
+    /// 화면 가장자리에 걸치게 놓인 머그(moved_swap 의 B)가 손이 떠난 뒤에도 끝까지 침입체로 남아 물체로 잡히지 않던 것: 멈춰서 책상에 서 있으면
+    /// 놓인 물체. 같은 자리에 떠서 멈춘 손은 계속 침입체(moved_hover)
+    #[test]
+    fn object_set_down_at_the_border_is_not_a_hand_but_a_hovering_hand_is() {
+        let (w, h) = (40usize, 30usize);
+        // 오른쪽 가장자리의 윗면(0.2 m) + standing 이면 앞 옆면이 책상까지 이어짐
+        let scene = |standing: bool| {
+            let mut d = vec![0.3f32; w * h];
+            for y in 2..26 {
+                for x in 12..w {
+                    d[y * w + x] = if y < 15 { 0.2 } else if standing { 0.2 + 0.1 * (y - 14) as f32 / 12.0 } else { 0.3 };
+                }
+            }
+            Depth::M(d)
+        };
+        for standing in [true, false] {
+            let mut bg = None;
+            let mut run = |d: &Depth, t: f64| intruders(&[], d, K, &DOWN, &CAM, 0.0, w, h, 0.1, t, &mut bg).1.is_some_and(|m| m[8 * w + 34]);
+            run(&frame(&[]).1, 0.0);
+            assert!(run(&scene(standing), 0.1), "막 들어온 것은 침입체");
+            assert!(run(&scene(standing), 0.6));
+            assert_eq!(run(&scene(standing), 1.2), !standing, "서 있음 {standing}");
+            assert_eq!(run(&scene(standing), 5.0), !standing);
+        }
     }
 
     /// 손에 닿은 책상 마스크(moved_swap: 분할이 책상 전체를 한 물체로 냄)가 화면의 책상을 다 가린 것으로 만들어, 손이 물체를 들고 간 뒤에도
@@ -4867,7 +4928,7 @@ mod intruder_tests {
         let (mut bg, mut mem) = (None, Memory::new(OBJ_VOX, OBJ_SUP));
         let mut step = |boxes: &[([i32; 4], f32)], see: bool, t: f64| {
             let (dets, depth) = scene(boxes);
-            let (_, cover) = intruders(&dets, &depth, K, &DOWN, &CAM, 0.0, w, h, 0.1, &mut bg);
+            let (_, cover) = intruders(&dets, &depth, K, &DOWN, &CAM, 0.0, w, h, 0.1, t, &mut bg);
             mem.n_seg += 1;
             let mut seen = HashSet::new();
             if see {
@@ -4926,7 +4987,7 @@ mod intruder_tests {
                     *z = 0.0;
                 }
             }
-            intruders(&d, &Depth::M(v), K, &DOWN, &CAM, 0.0, w, h, 0.1, bg).0
+            intruders(&d, &Depth::M(v), K, &DOWN, &CAM, 0.0, w, h, 0.1, 0.0, bg).0
         };
         let mut bg = None;
         run(&[], &CAM, &mut bg);

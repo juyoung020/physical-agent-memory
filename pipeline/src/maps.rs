@@ -2307,8 +2307,11 @@ impl Memory {
             why("관측을 더 기다림");
             return None;
         }
-        // 새 물체가 옛 물체를 다른 살아 있는 물체보다 뚜렷이 닮아야(같은 종류가 여럿인 방: 의자 · 모니터 · 노트북은 DINOv3 0.9 끼리도): 아니면 그 종류의 다른 하나일 수 있음
-        if let Some((k, c)) = self.objs.iter().enumerate().filter(|(k, c)| *k != j && *k != i && !c.off_desk() && c.n_obs >= ABSENT_MIN_OBS).filter_map(|(k, c)| Some((k, best_rec(c, b)?.0))).max_by(|x, y| x.1.total_cmp(&y.1))
+        // 새 물체가 옛 물체를 다른 살아 있는 물체보다 뚜렷이 닮아야(같은 종류가 여럿인 방: 의자 · 모니터 · 노트북은 DINOv3 0.9 끼리도): 아니면 그 종류의 다른 하나일 수 있음.
+        // 손이 들고 간 뒤 빈 것으로 보였던 자리에 생긴 물체는 늦게 눈에 든 다른 하나가 아니라 놓인 것이고, 제자리에 살아 있는 물체일 수도 없다: 닮은 물체가
+        // 곁에 있어도 바로 잇는다(moved_swap: 흰 머그가 파란 머그와 닮아 3 초 못 이어지고, 그 사이 파란 머그가 흰 머그 새 자리로 이어질 후보가 됨)
+        if !(carried && arrived(&self.bare, b))
+            && let Some((k, c)) = self.objs.iter().enumerate().filter(|(k, c)| *k != j && *k != i && !c.off_desk() && c.n_obs >= ABSENT_MIN_OBS).filter_map(|(k, c)| Some((k, best_rec(c, b)?.0))).max_by(|x, y| x.1.total_cmp(&y.1))
             && c > s - MOVE_MARGIN
         {
             why(&format!("다른 물체 #{} 도 닮음 {c:.3}", self.objs[k].id));
@@ -2397,6 +2400,7 @@ impl Memory {
             let (old, new) = (&self.objs[i], &self.objs[j]);
             common::info!("moved: {}#{} ← #{} 생김새 {s:.2}, {:.2} m ({})", old.name, old.id, new.id, crate::geom::norm(&crate::geom::sub(&old.pos, &new.pos)), old.state);
             let (aid, apos, a_first, old_state) = (old.id, old.pos, old.first_pos, old.state);
+            let (first_t, held_seq) = (old.first_t, old.held_seq);
             self.vacated.push((self.now, apos, old.extent));
             let vers = (old.stamp, old.crop_ver, old.shape_stamp, old.mesh_ver, old.n_obs);
             let (old_segs, old_hit, old_gal) = (old.segs.clone(), old.vis_hit, old.gallery.clone());
@@ -2409,6 +2413,8 @@ impl Memory {
             b.moved_from = Some(apos);
             b.moved_by = old_state;
             b.first_pos = a_first;
+            // 처음 본 때 · 쥔 차례도 옛 물체 것: 새 자리에 남은 조각과 합칠 때 이 id 가 남게(keeps_id)
+            (b.first_t, b.held_seq) = (first_t, held_seq);
             b.n_obs += vers.4;
             // 같은 물체의 지난 기록(본 장면 · 닿음 장면 수)도 이어 받음: 막 이은 물체가 잠깐만 보인 헛것으로 지워지지 않게.
             // 빈 장면 수는 옛 자리가 비었다는 증거(그래서 옮겨짐)라 새 자리 물체에는 넘기지 않음: 넘기면 새 자리 물체가 헛것(ghost)으로 지워짐
@@ -4209,6 +4215,47 @@ mod tests {
     }
 
     /// 사라진 머그(기록 cos 1.0)와 새 자리에 한쪽만 보인 조각(8 × 2 cm): 생김새가 MOVE_PIECE_COS 넘으면 잇고 아니면 잇지 않음
+    /// moved_swap: 들고 간 머그 · 곁에 살아 있는 닮은 머그. 전에 빈 것으로 보인 자리에 놓이면 바로 잇고(아니면 다른 하나일 수 있어 안 이음),
+    /// 이은 물체는 새 자리에 남은 먼저 생긴 조각과 합쳐져도 제 id 를 지킨다
+    #[test]
+    fn carried_object_put_on_a_bare_place_links_beside_a_look_alike_and_keeps_its_id() {
+        for bare in [true, false] {
+            let mut m = mem_with(MUG.0, MUG.1);
+            let a = m.objs[0].id;
+            m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 }];
+            let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(0.9).into()), jaw: 0.0, px: 4000, sig: None };
+            let mut see = |m: &mut Memory, at: V3, t: f64| {
+                m.n_seg += 1;
+                m.update("object", 0.9, &box_surface(at, MUG.1), 0.3, t, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l))
+            };
+            let other = (0..5).map(|i| see(&mut m, [0.1, -0.45, 0.05], 0.5 + 0.1 * i as f64)).last().unwrap();
+            assert_ne!(other, a);
+            still(&mut m, &[MUG], 0.0, 3, 1.0);
+            still(&mut m, &[MUG, HAND], 0.0, 2, 4.0);
+            still(&mut m, &[], 0.0, 3, 6.0);
+            assert_eq!(m.objs.iter().find(|o| o.id == a).unwrap().state, "carried");
+            m.bare.retain(|_, _| false);
+            if bare {
+                for x in 0..8 {
+                    for y in 10..20 {
+                        m.bare.insert((x, y), 1);
+                    }
+                }
+            }
+            for i in 0..5 {
+                see(&mut m, [0.1, 0.45, 0.05], 10.0 + i as f64);
+            }
+            let mut piece = m.objs.last().unwrap().clone();
+            piece.first_t = 9.5;
+            m.merge_pass();
+            let new = m.objs.iter().find(|o| !o.off_desk() && o.pos[1] > 0.3).unwrap();
+            assert_eq!(new.id == a, bare, "빈 자리 {bare}");
+            assert!(m.objs.iter().any(|o| o.id == other && o.moved_from.is_none()), "닮은 물체는 제 id 그대로");
+            if bare {
+                assert!(keeps_id(new, &piece) && !keeps_id(&piece, new), "먼저 생긴 조각과 합쳐도 옮긴 물체 id");
+            }
+        }
+    }
     #[test]
     fn relinked_object_does_not_inherit_the_empty_old_place() {
         // 실물 tape_forget_1222: 옛 자리 빈 장면 수(옮겨짐의 증거)를 새 자리 물체가 받아 헛것(ghost)으로 지워지던 것
