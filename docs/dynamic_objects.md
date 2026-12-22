@@ -73,15 +73,68 @@ follows at once; the arm says which object it holds, so no appearance is needed 
 
 ## State
 
+As of 22 December 2026. Two versions of the map are compared:
+
+- **The object map** is the code in this repository. Every mask joins the object it fits best and stays there.
+- **The regrouping map** keeps short tracks of masks and groups them into objects. The grouping can change later when new views speak
+  against it. Its code is **not in this repository's master yet**.
+
+### On the benchmark
+
+Meridian dynamic object mapping benchmark v2: a simulated office, exact depth and camera poses, the same office in two laps. Counts are
+over both sequences with changes. The object map was run once. The regrouping map draws random surface points, so the table gives the
+mean of four draws.
+
+| what changed | object map: found | wrong claims | regrouping map: found | wrong claims |
+|---|---|---|---|---|
+| moved | 3 of 14 | 2 | 7.3 of 14 | 1.8 |
+| removed | 9 of 14 | 13 | 9.0 of 14 | 10.3 |
+| added | 12 of 12 | 19 | 12 of 12 | 18.5 |
+| swapped | 0 of 2 | 0 | 2 of 2 | 0 |
+| changes claimed where nothing changed | – | 1 | – | 1.3 |
+
+| score | object map | regrouping map (mean ± spread over the draws) |
+|---|---|---|
+| changes, F1 | 0.480 | 0.590 ± 0.045 |
+| unchanged objects, F1 | 0.849 | 0.874 ± 0.007 |
+| both together (harmonic mean) | 0.613 | 0.703 ± 0.032 |
+
+**Objects while they move** (object map, the sequence where the moves are in view): 79 % of what it marks as moving really moves, and it
+marks 72 % of the moving objects. In the two sequences where nothing moves in view it marks something 6 and 12 times. The regrouping map
+does not mark moving objects.
+
+### On the real arm
+
+SO-101 arm with a wrist camera, laboratory desk:
+
+- In a run of four moves every object kept its id.
+- Right after each release the map had the object 4, 0, 4 and 7 mm from the target.
+- The desk is not one height: a mat lies a few millimetres above the wood. The map measures the height at every place, so that points of the
+  mat do not count as part of an object. In a dense replay of a recording this works; in a live sweep of about 25 pictures most of the mat
+  stays unmeasured, probably because masks of the mat itself count as something covering it. Open.
+
+### Part by part
+
 | part | state |
 |---|---|
-| 1. DINOv3 tracker | runs; the map decides without it, because it added nothing to surface and appearance on held-out objects |
+| 1. DINOv3 tracker | runs; the object map decides without it, because it added nothing to surface and appearance on held-out objects |
 | 1. which object a mask belongs to | in use |
-| 2. pairs per viewing pose | being built; today the map keeps up to 6 pairs per object, chosen for looking different |
-| 3. empty place | in use; the immediate rule for a moving camera is being built |
-| 3. place taken by another object | being built |
-| 4. combined probability | being built; today each vector must pass its own threshold |
-| 5. body and pose | being built |
+| 2. pairs per viewing pose | the map keeps up to 6 pairs per object, chosen for looking different; a fixed set per pose is open |
+| 3. empty place | in use |
+| 3. place taken by another object | works in the regrouping map only |
+| 4. combined probability | in use for masks; for objects that moved unseen the object map still checks each vector against its own threshold |
+| 5. body and pose | in use |
+
+### Open
+
+- **Six objects are never found** by the regrouping map, in any of the four draws. Two trash cans, a chair and a sofa were moved; a computer
+  and a box were removed.
+- **18 false changes** come back in all four draws, counted over both sequences: 12 added, 5 removed, 1 moved. One known
+  source is a piece of a larger object that stands in the map as an object of its own.
+- **The probabilities are too sure of themselves.** In the second lap the stated odds are more extreme than the results bear out. One
+  measured cause is that a picture seen a second time counts as new evidence. A correction exists and keeps the odds equal in a test; it is
+  not in the scores above, because the weights must be fitted again first.
+- **Every number above comes from one simulated office.** Another building, and moves by people in a real room, are not measured.
 
 ## Success
 
