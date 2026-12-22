@@ -536,9 +536,8 @@ pub const HINT_COS: f32 = 0.4;
 /// 트랙 힌트 물체가 관측과 떨어져도 되는 거리(m, 두 크기 대각선 절반 너머): 키프레임 사이 손이 옮기는 만큼
 pub const HINT_REACH: f64 = 0.08;
 pub const FIND_COS: f32 = 0.45;
-/// 옮겨짐 잇기: 새 물체 생김새와 옛 물체 기록의 가장 높은 코사인(본 방향이 비슷하면 조금 더 쳐 줌) · SigLIP2 확인 코사인
+/// 옮겨짐 잇기: 새 물체 생김새와 옛 물체 기록의 가장 높은 코사인(본 방향이 비슷하면 조금 더 쳐 줌)
 pub const MOVE_COS: f32 = 0.7;
-pub const MOVE_SIG_COS: f32 = 0.6;
 /// 들고 간 물체의 새 자리 물체: 덮이기 시작한 때보다 이만큼(초) 먼저 처음 보인 것까지(손이 들어오는 장면 사이 여유)
 const COVER_LEAD: f64 = 0.5;
 /// 옮김 잇기에서 일부만 보인 조각(어느 축이 옛 물체의 1/3 아래)이 받는 생김새 문턱: 손이 들고 간 물체가 집게 뒤로 가려진 채 놓인 것,
@@ -555,8 +554,6 @@ pub const MOVE_MARGIN: f32 = 0.03;
 pub const LOOK_SAME_COS: f32 = MOVE_COS;
 /// 옮긴 물체의 새 자리 조각들을 합친 상자가 옛 물체 크기의 몇 배까지(축마다)
 const PIECE_GROW: f64 = 1.3;
-/// 새 물체의 SigLIP2 벡터를 기다리는 시간(초): 이보다 젊고 벡터가 없으면 잇기를 미룸
-const MOVE_SIG_WAIT: f64 = 3.0;
 
 #[derive(Clone)]
 pub struct Obj {
@@ -2239,7 +2236,6 @@ impl Memory {
     /// gone 규칙(새 자리가 전에 빈 곳)을 쓰고, 관측을 더 기다리지 않는다
     fn move_pair(&self, i: usize, j: usize, fast: bool) -> Option<f32> {
         let (a, b) = (&self.objs[i], &self.objs[j]);
-        let now = self.now;
         if i == j {
             return None;
         }
@@ -2290,7 +2286,7 @@ impl Memory {
             return None;
         }
         // 생김새: 새 물체 기록과 옛 물체 기록의 가장 높은 코사인(본 방향이 비슷한 기록을 조금 더 쳐 줌). 둘 다 있을 때만
-        let Some((s, ra)) = best_rec(a, b) else {
+        let Some((s, _)) = best_rec(a, b) else {
             why(&format!("기록 없음 {} · {}", a.gallery.len(), b.gallery.len()));
             return None;
         };
@@ -2313,15 +2309,6 @@ impl Memory {
         {
             why(&format!("다른 물체 #{} 도 닮음 {c:.3}", self.objs[k].id));
             return None;
-        }
-        // SigLIP2 확인: 고른 옛 기록의 SigLIP2 와 새 물체 벡터가 분명히 다르면 잇지 않음. 새 물체 벡터가 곧 올 것이면 기다림
-        match (&a.gallery[ra].sig, &b.emb) {
-            (Some(sa), Some(sb)) if crate::ident::dot(sa, sb) < MOVE_SIG_COS => {
-                why(&format!("SigLIP2 {:.2}", crate::ident::dot(sa, sb)));
-                return None;
-            }
-            (Some(_), None) if crate::embed::on() && now - b.first_t < MOVE_SIG_WAIT => return None,
-            _ => {}
         }
         why("후보");
         Some(s)
@@ -4334,6 +4321,24 @@ mod tests {
             assert_eq!(m.objs.len(), 1, "자리 {n}");
             assert_eq!((m.objs[0].id, m.objs[0].state), (id, "seen"), "자리 {n}");
             assert!((m.objs[0].pos[1] - at[1]).abs() < 0.01);
+        }
+    }
+    /// 생김새 문턱: 온전히 보인 새 물체는 MOVE_COS, 집게 뒤로 조각만 보인 것은 더 엄격한 MOVE_PIECE_COS 아래면 들고 간 물체를 잇지 않는다
+    #[test]
+    fn carried_object_does_not_link_to_something_that_looks_different() {
+        for (size, cos, linked) in [(MUG.1, 0.6, false), (MUG.1, 0.75, true), ([0.02, 0.025, 0.1], 0.75, false), ([0.02, 0.025, 0.1], 0.85, true)] {
+            let mut m = mem_with(MUG.0, MUG.1);
+            let id = m.objs[0].id;
+            m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000 }];
+            (m.objs[0].state, m.objs[0].off_t, m.objs[0].cover_from) = ("carried", 10.0, 9.0);
+            let l = crate::ident::Look { track: 9, hint: None, proto: Some(at_cos(cos).into()), jaw: 0.0, px: 4000, sig: None };
+            for i in 0..MOVE_WAIT_OBS {
+                m.n_seg += 1;
+                m.update("object", 0.9, &box_surface([0.1, 0.45, 0.05], size), 0.3, 10.1 + 0.1 * i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l));
+            }
+            m.now = 11.0;
+            m.merge_pass();
+            assert_eq!(m.objs.iter().any(|o| o.id == id && o.moved_from.is_some()), linked, "크기 {size:?} 생김새 {cos}");
         }
     }
     #[test]
