@@ -57,6 +57,7 @@ mod nogpu {
         }
     }
 }
+use rayon::prelude::*;
 use std::sync::Arc;
 
 /// 전파 반경(패치) · 온도
@@ -255,7 +256,6 @@ pub fn from_vit(vit: &mut Vit, w: usize, h: usize, sh: &mut Share, dets: &[Det])
     let src = vit.last();
     let mut feat = vec![0f32; pw * ph * dim];
     {
-        use rayon::prelude::*;
         feat.par_chunks_mut(dim).enumerate().for_each(|(p, out)| {
             let (px, py) = (p % pw, p / pw);
             for dy in 0..POOL {
@@ -294,7 +294,6 @@ pub fn from_vit(vit: &mut Vit, w: usize, h: usize, sh: &mut Share, dets: &[Det])
 /// RADIO 의 siglip2-g 패치 머리 → 마스크마다 SigLIP2-giant 사진 벡터(`Det::id` 차례, 풀링 머리가 없으면 빈)
 #[cfg(target_arch = "x86_64")]
 fn sig_vectors(vit: &Vit, w: usize, h: usize, dets: &[Det]) -> Vec<Option<Arc<[f32]>>> {
-    use rayon::prelude::*;
     let Some(m) = crate::embed::region::get() else { return vec![] };
     let Some(f) = vit.heads().into_iter().find(|h| h.name == "siglip2-g" && h.fdim == crate::embed::region::D).and_then(|h| h.feat) else { return vec![] };
     let n = dets.iter().map(|d| d.id as usize + 1).max().unwrap_or(0);
@@ -518,64 +517,62 @@ impl Ident {
             return vec![];
         };
         self.stat.keyframes += 1;
-        // 마스크마다 패치 덮인 몫 · 집게 몫 · 프로토타입
-        let mut cover: Vec<Vec<(usize, f32)>> = Vec::with_capacity(dets.len());
-        let mut looks: Vec<Look> = Vec::with_capacity(dets.len());
-        for det in dets {
-            let [x1, y1, x2, _] = det.box_.map(|v| v.max(0) as usize);
-            let bw = x2.saturating_sub(x1).max(1);
-            let mut cnt: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
-            let (mut n, mut jaw) = (0u32, 0u32);
-            for (j, _) in det.mask.iter().enumerate().filter(|(_, b)| **b) {
-                let (x, y) = (x1 + j % bw, y1 + j / bw);
-                n += 1;
-                if !own.is_empty() && slam::stream::self_px(own, y * w + x) {
-                    jaw += 1;
-                    continue;
-                }
-                let (px, py) = (x * pw / w, y * ph / h);
-                if px < pw && py < ph {
-                    *cnt.entry(py * pw + px).or_insert(0) += 1;
-                }
-            }
-            // 패치 하나가 덮는 사진 화소 수(늘려 돌린 등뼈면 사진 화소로 w/pw × h/ph)
-            let area = (w as f32 / pw as f32) * (h as f32 / ph as f32);
-            let mut cv: Vec<(usize, f32)> = cnt.into_iter().map(|(p, k)| (p, (k as f32 / area).min(1.0))).collect();
-            cv.sort_unstable_by_key(|x| x.0);
-            let proto = match &f.protos {
-                Some(p) => p.get(det.id as usize).cloned().flatten(),
-                None => f.pool(&cv),
-            };
-            looks.push(Look { track: 0, hint: None, proto: proto.map(Into::into), jaw: if n > 0 { jaw as f32 / n as f32 } else { 0.0 }, px: n, sig: None });
-            cover.push(cv);
-        }
+        // 마스크마다 패치 덮인 몫 · 집게 몫 · 프로토타입(마스크끼리 나란히)
+        let (mut looks, cover): (Vec<Look>, Vec<Vec<(usize, f32)>>) = dets
+            .par_iter()
+            .map(|det| {
+                let (cv, n, jaw) = mask_cover(det, w, h, pw, ph, |o| !own.is_empty() && slam::stream::self_px(own, o));
+                let proto = match &f.protos {
+                    Some(p) => p.get(det.id as usize).cloned().flatten(),
+                    None => f.pool(&cv),
+                };
+                (Look { track: 0, hint: None, proto: proto.map(Into::into), jaw: if n > 0 { jaw as f32 / n as f32 } else { 0.0 }, px: n, sig: None }, cv)
+            })
+            .unzip();
         // 이름 · 검색 벡터: 분할 단계가 마스크마다 낸 것(Det::id 로)
         for (l, det) in looks.iter_mut().zip(dets) {
             l.sig = f.sigs.get(det.id as usize).cloned().flatten();
         }
         self.stat.ms_sig += f.ms_sig;
         // 짝짓기: 전파된 트랙 마스크(패치)와 IoU + 코사인
-        let mut pairs: Vec<(f32, usize, usize)> = vec![];
-        for (i, cv) in cover.iter().enumerate() {
-            let dm: Vec<usize> = cv.iter().filter(|x| x.1 >= COVER).map(|x| x.0).collect();
-            for (ti, t) in self.tracks.iter().enumerate() {
-                let inter = dm.iter().filter(|&&p| self.cur[p].0 == t.id).count();
-                let tn = self.cur.iter().filter(|x| x.0 == t.id).count();
-                let uni = dm.len() + tn - inter;
-                let iou = if uni > 0 { inter as f32 / uni as f32 } else { 0.0 };
-                if iou < IOU_GATE {
-                    continue;
-                }
-                let cos = match (&looks[i].proto, &t.proto) {
-                    (Some(a), Some(b)) => dot(a, b),
-                    _ => 0.0,
-                };
-                let s = IOU_W * iou + (1.0 - IOU_W) * cos;
-                if s >= MATCH_MIN {
-                    pairs.push((s, i, ti));
-                }
-            }
+        // 트랙마다 옮겨 온 패치 수는 한 번만 세고, 마스크는 제 패치에 있는 트랙만 봄
+        let at: std::collections::HashMap<u32, usize> = self.tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+        let mut n_cur = vec![0usize; self.tracks.len()];
+        for i in self.cur.iter().filter_map(|x| at.get(&x.0)) {
+            n_cur[*i] += 1;
         }
+        let mut pairs: Vec<(f32, usize, usize)> = cover
+            .par_iter()
+            .enumerate()
+            .flat_map_iter(|(i, cv)| {
+                let mut hit: Vec<(usize, usize)> = vec![]; // (트랙 자리, 겹친 패치 수)
+                let mut n = 0;
+                for &(p, _) in cv.iter().filter(|x| x.1 >= COVER) {
+                    n += 1;
+                    if let Some(&ti) = at.get(&self.cur[p].0) {
+                        match hit.iter_mut().find(|h| h.0 == ti) {
+                            Some(h) => h.1 += 1,
+                            None => hit.push((ti, 1)),
+                        }
+                    }
+                }
+                let look = &looks[i];
+                hit.into_iter()
+                    .filter_map(|(ti, inter)| {
+                        let iou = inter as f32 / (n + n_cur[ti] - inter) as f32;
+                        if iou < IOU_GATE {
+                            return None;
+                        }
+                        let cos = match (&look.proto, &self.tracks[ti].proto) {
+                            (Some(a), Some(b)) => dot(a, b),
+                            _ => 0.0,
+                        };
+                        let s = IOU_W * iou + (1.0 - IOU_W) * cos;
+                        (s >= MATCH_MIN).then_some((s, i, ti))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
         let (mut used_d, mut used_t) = (vec![false; dets.len()], vec![false; self.tracks.len()]);
         for (_, i, ti) in pairs {
@@ -667,25 +664,37 @@ impl Drop for Ident {
 /// 마스크가 패치 격자 pw × ph 의 칸마다 덮은 몫(패치 번호 차례). 집게가 많이 덮은 마스크는 기억 쪽이 뺀다(JAW_MAX)
 #[cfg(target_arch = "x86_64")]
 pub fn patch_cover(det: &Det, w: usize, h: usize, pw: usize, ph: usize) -> Vec<(usize, f32)> {
+    mask_cover(det, w, h, pw, ph, |_| false).0
+}
+
+/// [`patch_cover`] 에서 skip 인 화소(집게)를 뺀 것 · 마스크 화소 수 · 뺀 화소 수
+fn mask_cover(det: &Det, w: usize, h: usize, pw: usize, ph: usize, skip: impl Fn(usize) -> bool) -> (Vec<(usize, f32)>, u32, u32) {
     let [x1, y1, x2, _] = det.box_.map(|v| v.max(0) as usize);
     let bw = x2.saturating_sub(x1).max(1);
     // 상자가 걸친 패치 칸만 센다(행 우선 조각 격자)
     let (px0, py0) = (x1 * pw / w, y1 * ph / h);
     let gw = pw - px0.min(pw);
     let mut cnt = vec![0u32; gw * (ph - py0.min(ph))];
-    for (j, _) in det.mask.iter().enumerate().filter(|(_, b)| **b) {
-        let (x, y) = (x1 + j % bw, y1 + j / bw);
-        let (px, py) = (x * pw / w, y * ph / h);
-        if px < pw && py < ph {
-            cnt[(py - py0) * gw + px - px0] += 1;
+    let (mut n, mut out) = (0, 0);
+    for (y, row) in det.mask.chunks(bw).enumerate() {
+        let y = y1 + y;
+        let py = y * ph / h;
+        for (x, _) in row.iter().enumerate().filter(|(_, b)| **b) {
+            let x = x1 + x;
+            n += 1;
+            if skip(y * w + x) {
+                out += 1;
+                continue;
+            }
+            let px = x * pw / w;
+            if px < pw && py < ph {
+                cnt[(py - py0) * gw + px - px0] += 1;
+            }
         }
     }
     let area = (w as f32 / pw as f32) * (h as f32 / ph as f32);
-    cnt.iter()
-        .enumerate()
-        .filter(|(_, k)| **k > 0)
-        .map(|(i, &k)| ((py0 + i / gw) * pw + px0 + i % gw, (k as f32 / area).min(1.0)))
-        .collect()
+    let cv = cnt.iter().enumerate().filter(|(_, k)| **k > 0).map(|(i, &k)| ((py0 + i / gw) * pw + px0 + i % gw, (k as f32 / area).min(1.0))).collect();
+    (cv, n, out)
 }
 
 pub fn unit(mut v: Vec<f32>) -> Vec<f32> {
