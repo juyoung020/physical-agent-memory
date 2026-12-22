@@ -22,6 +22,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `ondevice` writes `map_points.npz` beside `map_timeline.csv`: the points of the listed objects, in the Dynamic Object Mapping Benchmark's format; the timeline also names each object (`label`).
 - `docs/dynamic_objects.md`: the problem of moved objects and how it is solved, with the state of each part.
 - `docs/experiments.md`: what has been measured on dynamic objects (benchmark metrics, identity, empty places, real arm), with its conditions and open points.
+- `docs/experiments.md`: ideas for the map as a partition of tracklets that were tried and not kept, each with its numbers and verdict, and the table of tracklets that pass from one object to another.
 - `ondevice --score` replays a benchmark sequence without viewer files and point map, more than three times as fast with the same timeline ([docs/dynamic_bench.md](docs/dynamic_bench.md#repeat-runs-without-a-gpu)).
 - `ondevice --seg-cache <dir>` keeps the object identity features with the masks and works with `--tum`: a sequence is segmented once and replayed with other map rules without a GPU ([docs/dynamic_bench.md](docs/dynamic_bench.md#repeat-runs-without-a-gpu)).
 - The live map logs every try to fit a set-down object to what the camera sees, with the reason when a view is refused.

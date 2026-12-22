@@ -120,6 +120,43 @@ Tried, not kept:
   when an object counts as known. It is a count by hand; numbers written directly into the code are not in it.
 - None of the rows has been run on the desk scenes yet.
 
+### The map as a partition of tracklets: tried, not kept
+
+Baselines: change F1 per seed 0-3 with the repaired scorer, at the state each idea was built on. "Own record" = objects of `static` with
+three or more detections that no record holds as its main object (229 objects; fitted values are judged on the half of the objects they
+were not fitted on). A line is a gate fixed before the run; an idea that missed one was not run further.
+
+| idea | result | verdict |
+|---|---|---|
+| links weighted by when the old thing can have left and the new one come | change F1 0.547 0.529 0.491 0.563, before 0.627 0.620 0.528 0.634 | worse in every seed |
+| distinct views instead of the number of tracklets in the join | objects without an own record 20-21, before 10-15 (96 / 256 points) | swallows twice as many |
+| join weights fitted on the solver's own decisions | 29-33 of about 115 held-out objects without an own record, before 11-12 | well calibrated, still swallows |
+| a mask that covers the other part speaks for joining | 16 and 18, before 16 and 17 (seeds 0, 1; line: none more) | no gain on `static`, closed |
+| the original fit repeated with 1024 points per detection | mean 17.50 over four seeds, before 16.25 (line 17.2) | the old weights are as good (loss 0.2345 against 0.2335) |
+| pairs drawn with equal sizes, the prior counted openly | own record 15.75 (passed), clutter 25.25 extras (same), change F1 0.689 0.667 0.644 0.652, before 0.705 0.697 0.667 0.689; IDF1 0.581, before 0.609 | fewer mixed records, but worse ids |
+| place evidence and shown place only from views at rest | change F1 0.604 0.604 0.604 0.598, before 0.653 0.653 0.625 0.646 | uncovers a mixed record that another error had hidden |
+| "visible earlier, never detected" as evidence for joining | 79 of 346 single objects would join a wrong neighbour (counted, not run) | says that a piece belongs to something, not to what |
+| the rate of new objects counted from the solver's own output | end depends on the start on clutter and mix1 (0.023 and 0.047, line 0.02) (counted) | its own extra records raise the rate |
+| the rate of new objects read from newly revealed surface | fully known views: 6 % of new tracklets start a new object in `static`, 0 of 402 on clutter and mix1 (counted) | no common value for office and desk |
+| holes in a mask as a sign of a separate object | 3 % of the office masks have any (counted) | masks have no holes |
+| cutting tracklets that pass to another object | see below | small limit, poorly separable |
+
+**Tracklets that pass from one object to another** (1024 points, seed 0, read from stored masks, vectors and labels; "limit" = detection
+IDF1 if every wrong part and everything mixed through it were put right, own count, not the scorer's).
+
+| recording | tracklets with 2+ labelled views | lasting switch | mixed records, through such a tracklet | IDF1 now | limit |
+|---|---|---|---|---|---|
+| `static` | 1,226 | 36 | 32, 12 | 0.848 | 0.868 |
+| `dynamic1` | 1,194 | 32 | 39, 13 | 0.837 | 0.858 |
+| `dynamic2` | 1,236 | 36 | 42, 19 | 0.828 | 0.853 |
+| clutter | 379 | 0 | 2, 2 | 0.630 | 0.645 |
+| mix1 | 165 | 0 | 0, 0 | 0.712 | 0.712 |
+
+At the step itself (71 switches, 2,970 correct steps in the office) the jump of the body in 3D separates best (median 0.30 m against
+0.03 m, AUC 0.85), mask size 0.80, DINOv3 cosine 0.79, mask overlap 0.59; all together 0.85 on held-out objects. Cutting 5 % of the correct
+steps catches 45 % of the switches. In 38 of the 71 the old object has no mask in the next view, so there is no right partner to choose.
+Verdict: closed. The cut would cost about 200 good continuations per recording for some 15 switches.
+
 ### Where the changes are lost (v2)
 
 One stage repaired alone, the others as they are, of 21 changes each:
