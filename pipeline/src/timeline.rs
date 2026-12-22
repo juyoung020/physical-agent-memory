@@ -1,4 +1,4 @@
-//! 지도 시간표(기억 폴더 `map_timeline.csv`): Dynamic Object Mapping Benchmark 의 제출 형식 `frame,obj_id,x,y,z,moving`
+//! 지도 시간표(기억 폴더 `map_timeline.csv`): Dynamic Object Mapping Benchmark 의 제출 형식 `frame,obj_id,x,y,z,label,moving`
 //! (docs/dynamic_bench.md). 장면마다 지금 지도(책상 · 바닥 위에 있는 물체 전부)를 보고, 바뀐 장면에만 그 지도 전체를 적는다
 //! (채점기는 다음 기록까지 그대로 둔다: zero-order hold). 그 물체들의 점은 끝날 때 `map_points.npz` 로(열쇠 `번호@장면`, 적은 자리에서 잰 m). 좌표는 지도 세계 틀(장면 표 입력 = 주어진 위치의 세계, 팔 입력 = 팔 틀), m.
 use crate::geom::V3;
@@ -35,7 +35,7 @@ impl Timeline {
     pub fn new(dir: &Path, times: Vec<f64>, k: [f64; 4], wh: (usize, usize)) -> Timeline {
         let create = |n: &str| std::io::BufWriter::new(std::fs::File::create(dir.join(n)).unwrap_or_else(|e| panic!("{n}: {e}")));
         let mut out = create("map_timeline.csv");
-        writeln!(out, "frame,obj_id,x,y,z,moving").unwrap();
+        writeln!(out, "frame,obj_id,x,y,z,label,moving").unwrap();
         let frames = times.is_empty().then(|| {
             let (mut f, mut p) = (create("frames.csv"), create("poses.txt"));
             writeln!(f, "frame,stamp_ns,t").unwrap();
@@ -76,10 +76,12 @@ impl Timeline {
         }
         let frame = if self.times.is_empty() { self.n_in.saturating_sub(1) } else { self.times.partition_point(|&x| x < t - 1e-6) };
         if cur.is_empty() {
-            writeln!(self.out, "{frame},,,,,").unwrap();
+            writeln!(self.out, "{frame},,,,,,").unwrap();
         }
         for (id, p, mv) in &cur {
-            writeln!(self.out, "{frame},{id},{:.4},{:.4},{:.4},{}", p[0], p[1], p[2], *mv as u8).unwrap();
+            // 이 장면에서의 이름(없으면 빈칸): 이름만 바뀌면 새로 적지 않고 다음 기록에 실린다
+            let name = mem.objs.iter().find(|o| o.id == *id).and_then(|o| if o.name == "object" { crate::shown_name(o).map(|n| n.0) } else { Some(o.name.clone()) }).unwrap_or_default();
+            writeln!(self.out, "{frame},{id},{:.4},{:.4},{:.4},{},{}", p[0], p[1], p[2], name.replace(',', " "), *mv as u8).unwrap();
         }
         self.out.flush().unwrap();
         // 새 물체 · 칸 수가 크게 바뀐 물체의 점

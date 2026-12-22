@@ -7,7 +7,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Added
 - The scene graph says which object a person is carrying: `events.jsonl` gets `moving` and `still`, and `view.json` its present place while it moves.
-- `ondevice` writes `map_points.npz` beside `map_timeline.csv`: the points of the listed objects, in the Dynamic Object Mapping Benchmark's format.
+- `ondevice` writes `map_points.npz` beside `map_timeline.csv`: the points of the listed objects, in the Dynamic Object Mapping Benchmark's format; the timeline also names each object (`label`).
 - `docs/dynamic_objects.md`: the problem of moved objects and how it is solved, with the state of each part.
 - `docs/experiments.md`: what has been measured on dynamic objects (benchmark metrics, identity, empty places, real arm), with its conditions and open points.
 - `ondevice --score` replays a benchmark sequence without viewer files and point map, more than three times as fast with the same timeline ([docs/dynamic_bench.md](docs/dynamic_bench.md#repeat-runs-without-a-gpu)).
