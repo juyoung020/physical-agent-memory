@@ -102,4 +102,3 @@ Planning items rate impact for a real-arm run of the plan; the executor runs out
 - Docs that describe the removed `pam` process: `docs/architecture.md` (lines 1–44), `docs/map.md` (`pam mapeval`, `pam view`), `docs/validation.md` (`tools/validate.sh`), `docs/skillarm.md` and `integration/` (`/api/query`, `/api/brief`); `slam/README.md` uses a missing `docs/rtabmap_pi.ini`. → Rewrite to `ondevice` / `pam-arm`, or delete. (H, M)
 - `CLAUDE.md` says models run without ONNX Runtime; `ort` is a default feature of `pipeline` and `pam-arm` (`arm/Cargo.toml:27-29`), pinned `=2.0.0-rc.15` there and `2.0.0-rc.15` in `pipeline`. → One `[workspace.dependencies]` pin; remove it with the SigLIP2 port. (M–H, L)
 - `pose.json` written to disk every frame (`out.rs:85-87`). (M, S)
-- `physics/archive/rust` (11,927 lines) still tracked. (M, S)

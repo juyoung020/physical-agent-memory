@@ -363,6 +363,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **호환 변경:** embeddings are PE-Core (1024-d) instead of SigLIP2 (768-d); stored memories need a rebuild.
 
 ### Removed
+- `physics/archive/rust`, the first Rust port of the physics engine; the C++/CUDA engine in `physics/` is the only one.
 - **호환 변경:** The layered merge rules (names, colour histogram, photo-vector box/twin/slid/inside, vote, shared piece, cap, crumb, handle, completed-shape merge) are gone; merging uses shared 3D surface and appearance only.
 - The viewer's smooth object surfaces ("Object surfaces", "Points under surfaces"): objects are always drawn as their measured points.
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
