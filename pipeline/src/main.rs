@@ -369,7 +369,8 @@ fn drop_spill(p: &mut Vec<(V3, [u8; 3])>, mem: &maps::Memory) {
     let mut comp: HashMap<[i32; 3], u32> = HashMap::with_capacity(cells.len());
     let mut sizes: Vec<usize> = vec![];
     let mut stack = vec![];
-    for (&c, _) in cells.iter() {
+    // 점 차례로 시작(칸 표의 차례는 실행마다 달라, 크기가 같은 덩어리 가운데 무엇을 가장 큰 것으로 고를지 바뀜)
+    for c in p.iter().map(|q| key(&q.0)) {
         if comp.contains_key(&c) {
             continue;
         }
@@ -701,6 +702,11 @@ fn make_seg(path: &str) -> Box<dyn seg::Segmenter + Send> {
 /// TUM · 장면 표 입력이 쓴다(스트림 입력은 분할 단계 스레드가 같은 일을 함). 특징을 버리면 정체 쪽이 공유 특징만 기다려 생김새 기록이 비고
 /// 옮겨짐 잇기 · 병합이 생김새 없이 돈다
 fn seg_frame(seg: &mut dyn seg::Segmenter, rgb: &[u8], w: usize, h: usize, conf: f32) -> (Vec<seg::Det>, Option<ident::Feat>) {
+    // 분할 대역(--seg-cache)은 남겨 둔 결과를 바로
+    let mut look = None;
+    if let Some(dets) = seg.direct(rgb, w, h, conf, &mut look) {
+        return (dets, look);
+    }
     let (mut inp, mut raw) = std::mem::take(seg.scratch());
     seg::seg_pre(rgb, w, h, &mut inp);
     seg.infer(&inp, &mut raw);
@@ -1202,7 +1208,7 @@ impl Driver {
     /// 동기 실행기(--seg-cache 분할 대역 · 올리기가 없는 실행기): 그 자리에서
     fn run_sync(seg: &mut (dyn seg::Segmenter + Send), j: &mut SegJob, conf: f32) {
         let c = Instant::now();
-        j.dets = seg.direct(&j.sf.rgb, j.sf.w, j.sf.h, conf);
+        j.dets = seg.direct(&j.sf.rgb, j.sf.w, j.sf.h, conf, &mut j.bufs.1.look);
         if j.dets.is_none() {
             seg.infer(&j.bufs.0, &mut j.bufs.1);
         }
@@ -1514,7 +1520,8 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     // 점 지도는 점 줄이(스트림은 밀리면 건너뛰고, TUM 입력·--no-drop 은 기다려 결과가 늘 같게)
     // 재시작 뒤 이어받기: 이 프로세스의 첫 실행만 기억 폴더의 지난 기억을 읽어 그 위에 쌓는다(리셋 · --loop 다시 실행은 빈 기억에서)
     let resume = RESUME.swap(false, std::sync::atomic::Ordering::AcqRel);
-    let mut pw = Some(PtsWorker::new(std::sync::Arc::new(a.clone()), seq.k, a.stream.is_none() || a.no_drop, resume)); // --no-drop: 스트림도 기다림
+    // 채점 재생은 점 지도를 쌓지 않음(물체 기억은 점 지도를 읽지 않는다)
+    let mut pw = (!out::score()).then(|| PtsWorker::new(std::sync::Arc::new(a.clone()), seq.k, a.stream.is_none() || a.no_drop, resume)); // --no-drop: 스트림도 기다림
     let mut mem = Memory::new(OBJ_VOX, OBJ_SUP);
     let restored = resume.then(|| restore::objects(&a.out, &mut mem));
     let mut view = ViewWorker::new(a.out.clone(), viewer_live(a), io.waker()); // 방 · 엣지 · view.json(방 번호를 실행 내내 잇는다)
@@ -2203,6 +2210,9 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
         prune_object_files(&a.out, &mem, true);
     }
     out::flush_writer();
+    if out::score() {
+        events.save(&a.out);
+    }
     if std::env::var("PAM_PAIRDBG").is_ok() {
         maps::debug_pairs(&mem);
     }
@@ -4010,7 +4020,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         mem.prune(stamp);
         mem.merge_pass();
     }
-    let gi = grid.image();
+    let gi = if out::score() { None } else { grid.image() };
     let mut to_embed = vec![]; // 이번 회차에 바뀐 물체 사진: 끝에 한 묶음으로 사진 벡터에
     let mut objs = vec![];
     for i in 0..mem.objs.len() {
@@ -4117,6 +4127,10 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
             o.dirty = false;
             o.stamp += 1;
         }
+        // 채점 재생: 기억을 바꾸는 일(위의 refresh)만 하고 뷰는 짜지 않음
+        if out::score() {
+            continue;
+        }
         // 사진은 더 크게 본 장면으로 바뀌었을 때만
         if o.crop_ver != o.crop_saved {
             if let Some(c) = &o.crop {
@@ -4193,6 +4207,9 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
             }
         }
         objs.push(e);
+    }
+    if out::score() {
+        return;
     }
     embed::submit(dir, to_embed);
     if embed::radio() {
@@ -4594,13 +4611,16 @@ fn main() {
     // 분할 모델(ORT 스레드)은 추론 스레드 역할의 코어에서 만든다(ORT 스레드가 만든 스레드의 코어 묶음을 물려받음)
     out::thread_role(out::Role::Infer);
     let mut seg = match &a.seg_cache {
-        Some(dir) => { let path = a.seg.clone(); Box::new(segsim::CachedSeg::new(dir, a.seg_cpu_ms, Box::new(move || make_seg(&path)))) as Box<dyn seg::Segmenter + Send> }
+        Some(dir) => { let path = a.seg.clone(); Box::new(segsim::CachedSeg::new(dir, a.seg_cpu_ms, a.stream.is_some(), Box::new(move || make_seg(&path)))) as Box<dyn seg::Segmenter + Send> }
         None => make_seg(&a.seg),
     };
     // NPU(PC 는 ONNX 실행 스레드) 작업 끝 → 루프 깨움
     let ntx = io.npu_tx.clone();
     io.seg_async = seg.set_notify(std::sync::Arc::new(move |tag| ntx.send(tag)));
     out::thread_role(out::Role::Main);
+    if argv.flag("--score") {
+        out::set_score();
+    }
     // --serve: 뷰어 서버(sgview)는 제 스레드에서(처리 루프가 분할 · 지도 일로 바빠도 요청 · 스트림이 멈추지 않음).
     // 기억 폴더에 쓰는 파일은 쓴 바이트를 메모리로 넘겨받는다(디스크에서 다시 읽지 않음)
     let serving = a.serve.clone().map(|cfg| {

@@ -47,6 +47,9 @@ pub fn lazy(dst: &Path, job: Job) {
 
 /// 바이트를 기록 줄에서 만들어 쓴다(기록 줄이 없으면 바로)
 fn write_lazy(dst: &Path, job: Job) {
+    if score() {
+        return;
+    }
     match IO.get() {
         Some(l) => {
             let p = dst.to_path_buf();
@@ -88,6 +91,9 @@ pub fn publish(dst: &Path, bytes: Vec<u8>) {
 
 /// 기록 스레드를 거치지 않고 바로 씀(그 자리에서 읽힐 작은 파일) + 서버에 걸어 둠
 pub fn write_direct(dst: &Path, bytes: Vec<u8>) {
+    if score() {
+        return;
+    }
     if memory_only() || std::fs::write(dst, &bytes).is_ok() {
         publish(dst, bytes);
     }
@@ -119,6 +125,17 @@ pub fn set_memory_only() {
 
 pub fn memory_only() -> bool {
     MEMORY_ONLY.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// `--score`: 채점이 읽는 것(map_timeline.csv · 장면 표 · 끝의 events.jsonl)만 남기고 뷰어 · 이어받기용 파일은 만들지도 쓰지도 않는다
+static SCORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_score() {
+    SCORE.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub fn score() -> bool {
+    SCORE.load(std::sync::atomic::Ordering::Acquire)
 }
 
 fn norm_path(p: &Path) -> std::path::PathBuf {

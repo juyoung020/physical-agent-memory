@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `ondevice --score` replays a benchmark sequence without viewer files and point map, more than three times as fast with the same timeline ([docs/dynamic_bench.md](docs/dynamic_bench.md#repeat-runs-without-a-gpu)).
+- `ondevice --seg-cache <dir>` keeps the object identity features with the masks and works with `--tum`: a sequence is segmented once and replayed with other map rules without a GPU ([docs/dynamic_bench.md](docs/dynamic_bench.md#repeat-runs-without-a-gpu)).
 - The live map logs every try to fit a set-down object to what the camera sees, with the reason when a view is refused.
 - `pam-arm grip-cal` measures where the real gripper stops when it closes on nothing (1341 ticks on 2026-12-22, 1354 two days before); `pam-arm move` and the live map judge "held" and "slipped" from that measured tick.
 - `pam-arm move` no longer stops a carry as slipped when a soft object (a tube) is squeezed a little flatter while lifting; only jaws closed to the empty stop (1339–1342 ticks measured today) count as slipped.
@@ -373,6 +375,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Fixed
 - Frames taken while the arm moves are placed where they were taken: the camera server uses the driver's capture time instead of a constant delay measured on another PC, which was 50 ms off on Linux (a still object seen from the moving arm spread 5.8 mm, now 1.3 mm).
+- Two equally large parts of one mask are told apart the same way in every run (the pick followed a random table order).
 - `pam-arm rest --help` and `grip-cal --help` print the help instead of moving the arm; `move`, `rest` and `grip-cal` refuse options they do not know. `pam-arm --help` and docs/agent-cli.md now describe the three.
 - After a failure with the arm in motion, `pam-arm move` gives the elapsed time as `total_s`, no longer as `plan_ms`.
 - A set-down tube or tape roll in full view is fitted to what the camera sees even when its remembered shape has a blurred edge or the depth camera misses parts of it.

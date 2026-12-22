@@ -260,7 +260,14 @@ impl Events {
             }
             self.recent.push_back(l);
         }
-        crate::out::write_direct(&dir.join("events.jsonl"), self.buf.clone());
+        // 채점 재생은 끝에 한 번([`Events::save`]): 바뀔 때마다 기록 전체를 다시 쓰지 않음
+        if !crate::out::score() {
+            crate::out::write_direct(&dir.join("events.jsonl"), self.buf.clone());
+        }
+    }
+
+    pub fn save(&self, dir: &Path) {
+        std::fs::write(dir.join("events.jsonl"), &self.buf).expect("events.jsonl");
     }
 
     /// 관계 바뀜: 지금 잰 관계와 받은 관계를 견줘 REL_HOLD_S 넘게 이어진 바뀜(상태가 바뀐 물체 · 지워진 노드는 바로)을 받는다

@@ -18,6 +18,7 @@ INPUT
   --slam \"<args>\"        tracker arguments, scenes passed in memory
   --gt <file>            TUM-format poses for --tum
   --stream-rate R        replay a stream file at R x its recorded speed (0 = as fast as possible, default 0)
+  --score                with --tum: write only what the benchmark scorer reads (map_timeline.csv, events.jsonl); no viewer files, no point map
   --no-drop              never drop a scene when the stream runs ahead (replays give the same result every time)
   --live R               TUM input at R x real time
   --loop                 start again when the input ends
@@ -65,7 +66,7 @@ THREADS AND TIMING
   --npu-jobs K           NPU jobs in flight (board, default 4)
   --npu-wake <thread|callback>  NPU completion signal (board)
   --slow F               board emulation: slow worker threads by F
-  --seg-cache <dir>      board emulation: keep / reuse segmentation results
+  --seg-cache <dir>      keep segmentation results (masks, identity features) per photo, or reuse them without a GPU
   --seg-cpu-ms M         board emulation: CPU time per cached segmentation
   --seg-check N          compare segmentation pre/post-processing on N stream scenes, then exit
   --no-thermal           turn the thermal guard off (board); --thermal-cpu C, --thermal-npu C,
