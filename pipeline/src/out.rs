@@ -270,15 +270,14 @@ pub fn flush_writer() {
 }
 
 /// 스레드 역할: 우선순위(nice)·코어 묶기를 역할마다 정한다.
-/// 한 프로세스의 풀 배치: 전역 rayon 풀(본 스레드 역할), 뒤쪽 풀(점 역할), 위치 프로그램 풀(`slam` 역할, `--slam`),
+/// 한 프로세스의 풀 배치: 전역 rayon 풀(본 스레드 역할), 뒤쪽 풀(점 역할),
 /// ONNX Runtime 세션 스레드(추론 역할의 스레드에서 만들어 그 묶음을 물려받음)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code)] // reader · rebuild · writer · slam 은 끝 요약(cpu_s)의 이름
-pub enum Role { Main, Reader, Points, Rebuild, Writer, Infer, Slam }
-pub const ROLES: usize = 7;
-pub const ROLE_NAMES: [&str; ROLES] = ["main", "reader", "pts", "rebuild", "writer", "infer", "slam"];
-/// 역할별 기본 nice(묶지 않음: 본 스레드와 같은 코어를 나눠 쓰므로 작업 스레드를 크게 낮춤). 위치 프로그램은 코어 전부
-const NICE: [(i32, u64); ROLES] = [(0, 0), (0, 0), (10, 0), (19, 0), (10, 0), (0, 0), (0, 0)];
+pub enum Role { Main, Points, Infer }
+pub const ROLES: usize = 3;
+pub const ROLE_NAMES: [&str; ROLES] = ["main", "pts", "infer"];
+/// 역할별 기본 nice(묶지 않음: 본 스레드와 같은 코어를 나눠 쓰므로 작업 스레드를 크게 낮춤)
+const NICE: [(i32, u64); ROLES] = [(0, 0), (10, 0), (0, 0)];
 
 /// 역할별 (nice, 코어 묶음 비트). 묶음 0 = 프로세스가 받은 코어 전부
 static LAYOUT: std::sync::OnceLock<[(i32, u64); ROLES]> = std::sync::OnceLock::new();
@@ -291,8 +290,8 @@ pub fn layout(r: Role) -> (i32, u64) {
 }
 
 /// 배치를 정함: 코어 4 개 이상이면 처리 루프(main)는 마지막 코어 혼자(인터럽트 기본 자리 코어 0 을 피함), 작업 풀(pts 역할) · IMU · 추론은 나머지 코어(nice 0).
-/// IMU 읽기 스레드는 따로 SCHED_FIFO 50. 위치 프로그램(`slam`)은 프로세스 코어 전부(따로 된 프로세스와 같은 자리).
-/// 코어 3 개 이하는 묶지 않는다(nice 로만 나눔: 점·기록 +10, 다시 쌓기 +19)
+/// IMU 읽기 스레드는 따로 SCHED_FIFO 50.
+/// 코어 3 개 이하는 묶지 않는다(nice 로만 나눔: 점 +10)
 pub fn set_layout() {
     use common::threads::bits;
     let cpus = allowed_cpus();
@@ -300,7 +299,7 @@ pub fn set_layout() {
     if cpus.len() >= 4 {
         let n = cpus.len();
         let (fg, bg) = (bits(&cpus[n - 1..]), bits(&cpus[..n - 1]));
-        l = [(0, fg), (0, fg), (0, bg), (10, bg), (5, bg), (0, bg), (0, 0)];
+        l = [(0, fg), (0, bg), (0, bg)];
     }
     let _ = LAYOUT.set(l);
     common::info!("스레드 배치(코어 {:?}): {}", cpus, ROLE_NAMES.iter().zip(&l).map(|(n, (ni, m))| format!("{n} nice {ni}{}", if *m == 0 { String::new() } else { format!(" 코어 {m:#x}") })).collect::<Vec<_>>().join(", "));

@@ -721,7 +721,7 @@ mod tests {
         };
         let cache = Mutex::new(None);
         let mut c = Client::default();
-        let mut go = |c: &mut Client, v: &Arc<View>, quick: Option<Value>, n: u32, budget: usize| {
+        let go = |c: &mut Client, v: &Arc<View>, quick: Option<Value>, n: u32, budget: usize| {
             let p = parts(&cache, v).unwrap();
             let pose = quick.map(|q| (format!("p{n}"), Arc::new(serde_json::to_vec(&serde_json::json!({"opose": q})).unwrap())));
             sections(&frame(c, &Now { view: Some((v.clone(), p)), map: None, map_hist: &[], oct: None, pose, root: &root, pts_budget: budget }).unwrap_or(vec![0; 4]))

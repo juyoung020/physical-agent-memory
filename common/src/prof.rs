@@ -145,6 +145,7 @@ pub fn track_thread() {
     });
 }
 
+#[cfg(target_os = "linux")]
 fn add(v: &mut Vec<ThreadStat>, s: ThreadStat) {
     match v.iter_mut().find(|e| e.name == s.name) {
         Some(e) => {
@@ -160,6 +161,7 @@ fn add(v: &mut Vec<ThreadStat>, s: ThreadStat) {
 /// 스레드 이름별 몫(살아 있는 스레드 + 끝난 스레드, 이름 숫자 꼬리는 묶음: `pts-3` → `pts-*`), 살아 있는 스레드 수
 pub fn threads() -> (Vec<ThreadStat>, usize) {
     let mut v = GONE.lock().unwrap().clone();
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut live = 0;
     #[cfg(target_os = "linux")]
     if let Ok(rd) = std::fs::read_dir("/proc/self/task") {

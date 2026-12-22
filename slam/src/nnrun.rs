@@ -12,6 +12,7 @@ enum Kind {
     #[cfg(feature = "onnx")]
     Onnx { sess: ort::session::Session, input: String, shape: Vec<i64>, u8_in: bool },
     /// 실행기 없는 빌드(시험 · 후처리만)
+    #[cfg(not(feature = "onnx"))]
     #[allow(dead_code)]
     None,
 }
@@ -63,8 +64,8 @@ impl Net {
         match &self.kind {
             #[cfg(feature = "onnx")]
             Kind::Onnx { u8_in, .. } => *u8_in,
-            #[allow(unreachable_patterns)]
-            _ => false,
+            #[cfg(not(feature = "onnx"))]
+            Kind::None => false,
         }
     }
 
@@ -107,8 +108,8 @@ impl Net {
                 }
                 Ticket::Done
             }
-            #[allow(unreachable_patterns)]
-            _ => panic!("실행기 없음"),
+            #[cfg(not(feature = "onnx"))]
+            Kind::None => panic!("실행기 없음"),
         }
     }
 

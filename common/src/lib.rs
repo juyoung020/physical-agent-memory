@@ -6,6 +6,7 @@
 //! - [`tum`]: TUM RGB-D 목록·위치 파일 읽기, 시퀀스별 카메라 보정값
 //! - [`quat`]: 사원수 → 회전 행렬(f64)
 //! - [`img`]: PNG · PLY 바이트 짜기(기억 폴더와 녹화 도구가 같은 인코더)
+//! - [`horn`]: 두 경로 맞추기(TUM 읽기 · 시각 짝 · Horn 회전 · 이동)
 //! - [`prof`]: 장면 길 계측(복사 · 기다림 · 스레드별 CPU · 깨어남)
 //! - [`models`]: 모델 폴더 규칙($ONDEVICE_MODELS · models/)
 //! - [`port`]: 포트를 듣는 다른 프로그램 찾기(뷰어 포트가 이미 쓰일 때)
@@ -14,6 +15,7 @@
 //! - `ort`(`onnx` 기능): 프로세스에 하나인 ONNX Runtime 환경
 pub mod cli;
 pub mod control;
+pub mod horn;
 pub mod slot;
 pub mod img;
 pub mod log;

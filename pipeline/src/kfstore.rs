@@ -794,7 +794,7 @@ pub fn pack_depth_m(d: &[f32], w: usize, h: usize) -> Vec<u8> {
     pack_depth_it(d.iter().map(|&v| mm16(v)), w, h)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn mm16(d: f32) -> u16 {
     (d * 1000.0).round().clamp(0.0, 65535.0) as u16
 }

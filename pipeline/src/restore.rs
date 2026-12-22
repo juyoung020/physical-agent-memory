@@ -4,10 +4,9 @@
 use crate::{chunks, embed, maps, out, owned};
 use std::path::Path;
 
-/// 읽어 온 것: 물체 수 · 청크 수 · 사건 기록(이어 쓸 바이트)
+/// 읽어 온 것: 물체 수 · 사건 기록(이어 쓸 바이트)
 pub struct Restored {
     pub objects: usize,
-    pub chunks: usize,
     pub events: Vec<u8>,
 }
 
@@ -34,7 +33,7 @@ fn read_ply(b: &[u8]) -> Vec<([f32; 3], [u8; 3])> {
 
 /// 물체들을 기억에 들이고, 그 물체 파일을 메모리 기억 폴더에도 올림(저장 때 지워지지 않고 뷰어가 바로 받게)
 pub fn objects(dir: &Path, mem: &mut maps::Memory) -> Restored {
-    let mut r = Restored { objects: 0, chunks: 0, events: std::fs::read(dir.join("events.jsonl")).unwrap_or_default() };
+    let mut r = Restored { objects: 0, events: std::fs::read(dir.join("events.jsonl")).unwrap_or_default() };
     let Some(v) = view(dir) else { return r };
     let files: Vec<String> = std::fs::read_dir(dir.join("objects")).map_or_else(|_| vec![], |d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect());
     for o in v["objects"].as_array().into_iter().flatten() {

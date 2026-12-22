@@ -71,7 +71,6 @@ pub enum Field {
 
 /// 접촉 하나(마지막 forward 기준): geom 두 개, 거리(음수 = 파고듦), 위치, 법선(geom[0] → geom[1])
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub struct Contact {
     pub geom: [usize; 2],
     pub dist: f64,

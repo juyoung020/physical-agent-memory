@@ -3,9 +3,7 @@
 //! 자세도 있으면 맞춘 뒤 카메라 자세 차이(도)의 중앙값·최대도 낸다: 카메라 축 약속(OpenCV 광학 축)이 같으면 몇 도, 다르면 90° 안팎.
 //!   ate <추정> <정답> [짝 시각 차(초, 기본 0.02)] [정렬한 추정 경로를 쓸 파일]
 //! 네 번째 인자를 주면 추정 경로를 정답 좌표계로 옮겨(위치·자세 모두) TUM 형식으로 쓴다.
-#[path = "../horn.rs"]
-mod horn;
-use horn::*;
+use common::horn::*;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();

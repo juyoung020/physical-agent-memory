@@ -1081,7 +1081,7 @@ impl Memory {
     pub fn update(&mut self, score: f32, pts: &[(V3, [u8; 3])], dist: f32, stamp: f64,
                   crop_area: u32, crop: impl FnOnce() -> Crop, cam: Option<V3>, look: Option<&crate::ident::Look>) -> u32 {
         let obs = Obs::new(pts, self.sup);
-        let to = self.record_of(&Det { pts, obs: &obs, dist: dist as f64, look }, &|id| (self.objs[self.at[&id] as usize].segs.last() == Some(&self.n_seg)).then_some((0, crate::same::SHARE_N)));
+        let to = self.record_of(&Det { pts, dist: dist as f64, look }, &|id| (self.objs[self.at[&id] as usize].segs.last() == Some(&self.n_seg)).then_some((0, crate::same::SHARE_N)));
         self.update_obs(to, score, pts, &obs, dist, stamp, crop_area, crop, cam, look)
     }
 
@@ -2430,7 +2430,7 @@ impl Memory {
         pairs.sort_by(|x, y| y.0.total_cmp(&x.0).then((x.1, x.2).cmp(&(y.1, y.2))));
         // 짝 고르기: 옛 물체 하나에 새 물체 하나, 생김새 합이 가장 큰 묶음(먼저 온 짝이 다른 옛 물체의 더 맞는 새 물체를 가로채지 않게)
         let take = best_matching(&pairs);
-        let (used_a, used_b): (FastSet<usize>, FastSet<usize>) = (take.iter().map(|t| t.1).collect(), take.iter().map(|t| t.2).collect());
+        let used_b: FastSet<usize> = take.iter().map(|t| t.2).collect();
         // 옮긴 물체의 다른 조각: 가만히 선 카메라 앞에 집게 · 손이 놓인 물체 일부를 가리면 새 자리 물체가 둘로 갈려 보인다(moved_carry: 머그 양쪽 조각).
         // 이은 새 물체 말고도, 옛 물체 뒤에 처음 보였고(이은 짝과 같은 규칙) 옛 물체 기록과 생김새가 MOVE_PIECE_COS 이상이며 이은 물체와 합친
         // 상자가 옛 물체 크기(축마다 PIECE_GROW 배) 안인 조각은 같은 물체로 합친다
@@ -2942,10 +2942,9 @@ fn within(e: &[f64; 3], lim: [f64; 3]) -> bool {
 /// 기록의 면에 놓였다고 보는 거리 = 깊이 오차(m, 카메라 거리에 비례하는 몫; 빈 자리 판정과 같은 값)
 const SURF_TOL: (f64, f64) = (0.004, 0.01);
 
-/// 한 장면에서 기억에 넣을 검출 하나: 마스크 안 점 · 색, 그 모양, 카메라 거리(m), 생김새
+/// 한 장면에서 기억에 넣을 검출 하나: 마스크 안 점 · 색, 카메라 거리(m), 생김새
 pub struct Det<'a> {
     pub pts: &'a [(V3, [u8; 3])],
-    pub obs: &'a Obs,
     pub dist: f64,
     pub look: Option<&'a crate::ident::Look>,
 }
@@ -3334,7 +3333,7 @@ mod tests {
     #[test]
     fn index_follows_the_objects() {
         for seed in [1u64, 2] {
-            let (mut m, mut r) = scene(seed, 40);
+            let (mut m, _) = scene(seed, 40);
             check_index(&m);
             // 물체를 바꾼 뒤(병합 · 지우기 · 위치 다시 재기)에도 색인이 맞음
             m.merge_pass_with(&|_| None);
@@ -3978,7 +3977,7 @@ mod tests {
         let mut m = mem_with(MUG.0, MUG.1);
         let old = m.objs[0].id;
         m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() }];
-        let mut look = |m: &mut Memory, b: &[(V3, V3)], seen: &[u32], i: usize| {
+        let look = |m: &mut Memory, b: &[(V3, V3)], seen: &[u32], i: usize| {
             let crate::depth::Depth::M(d) = ray_depth(&cam, b, 0.002, i as u64 + 1) else { unreachable!() };
             let d = crate::depth::Depth::Raw { d: d.iter().map(|z| (z * 1000.0) as u16).collect::<Vec<_>>().into(), per_m: 1000.0, model: false };
             m.n_seg += 1;
@@ -4436,7 +4435,7 @@ mod tests {
             let a = m.objs[0].id;
             m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [1.0, 0.0, 0.0], jaw: 0.0, px: 4000, z: Default::default() }];
             let l = crate::ident::Look { track: 9, proto: Some(at_cos(0.9).into()), jaw: 0.0, px: 4000, sig: None };
-            let mut see = |m: &mut Memory, at: V3, t: f64| {
+            let see = |m: &mut Memory, at: V3, t: f64| {
                 m.n_seg += 1;
                 m.update(0.9, &box_surface(at, MUG.1), 0.3, t, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, Some(&l))
             };
@@ -4778,13 +4777,12 @@ mod tests {
         let a = m.update(0.9, &brush, 0.3, 0.0, 1, crop, None, None);
         m.n_seg += 1;
         let (ob, ot) = (Obs::new(&brush, m.sup), Obs::new(&tape, m.sup));
-        let (db, dt) = (|| Det { pts: &brush, obs: &ob, dist: 0.3, look: None }, || Det { pts: &tape, obs: &ot, dist: 0.3, look: None });
+        let (db, dt) = (|| Det { pts: &brush, dist: 0.3, look: None }, || Det { pts: &tape, dist: 0.3, look: None });
         assert_eq!(m.assign(&[Some(dt()), None, Some(db())]), vec![None, None, Some(a)]);
         assert_eq!(m.record_of(&dt(), &|_| Some((0, 64))), None, "마스크가 안 겹치는 옆 물체는 새 물체");
         // 칫솔의 한쪽 끝만 덮은 마스크
         let end: Vec<_> = brush.iter().filter(|p| p.0[1] > 0.14).copied().collect();
-        let oe = Obs::new(&end, m.sup);
-        assert_eq!(m.record_of(&Det { pts: &end, obs: &oe, dist: 0.3, look: None }, &|_| Some((64, 64))), Some(a), "조각은 같은 기록");
+        assert_eq!(m.record_of(&Det { pts: &end, dist: 0.3, look: None }, &|_| Some((64, 64))), Some(a), "조각은 같은 기록");
         let b = m.update_obs(None, 0.9, &tape, &ot, 0.3, 1.0, 1, crop, None, None);
         for i in 0..5 {
             m.n_seg += 1;

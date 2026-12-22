@@ -254,7 +254,7 @@ fn pick_name(names: &[String], cos: &[f32], sizes: &[Option<Size>], ext: Option<
 }
 
 /// 사진 벡터(길이 1)가 가장 닮은 이름과 그 몫(크기 없이)
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn look_name(names: &[String], vecs: &[f32], e: &[f32]) -> Option<(String, f32)> {
     pick_name(names, &cosines(vecs, e), &[], None)
 }

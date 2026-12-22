@@ -1477,7 +1477,7 @@ impl Driver {
         Some(SegJob { sf, depth, do_seg, load: self.read_s, graph: std::mem::take(&mut self.graph), bufs, dets: None, t_front: c1.elapsed().as_secs_f64(), t, t_sub: 0.0, t_take: 0.0, t_in: self.t_got })
     }
 
-    /// TUM 입력(--tum, 위치 = 정답 · --gt): 영상 · 깊이 읽기와 분할을 루프에서 차례로(--live 면 찍은 속도에 맞춤)
+    /// TUM 입력(--tum, 위치 = 정답): 영상 · 깊이 읽기와 분할을 루프에서 차례로(--live 면 찍은 속도에 맞춤)
     fn run_tum(&mut self, a: &Args, seq: &tum::Tum, body: &mut (dyn FnMut(Option<Frame>) + Send)) {
         // 앞부분을 다른 갈래가 넣는 시퀀스는 그 마지막 장면부터(그 장면은 풀기만: 저장된 정체 특징이 앞 장면과 짝지어 있음)
         let from = a.fork.as_ref().filter(|f| !f.first).map(|f| f.hub.at);
@@ -2369,7 +2369,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     }
     let (cpu, cpu_all) = out::cpu::report();
     if cpu_all > 0.0 {
-        summary["cpu_s"] = json!({"main": cpu[0], "reader": cpu[1], "pts": cpu[2], "rebuild": cpu[3], "writer": cpu[4], "infer": cpu[5], "other": cpu_all - cpu.iter().sum::<f64>(), "total": cpu_all});
+        summary["cpu_s"] = json!({"main": cpu[0], "pts": cpu[1], "infer": cpu[2], "other": cpu_all - cpu.iter().sum::<f64>(), "total": cpu_all});
     }
     if !lat.is_empty() {
         let col = |k: usize| { let mut v: Vec<f32> = lat.iter().map(|x| x[k]).collect(); common::prof::pct(&mut v) };
@@ -3143,7 +3143,7 @@ impl PtsGrid {
     }
 }
 
-/// 장면에서 점 지도에 넣을 점을 고른다(--scene-step 간격): 깊이 경계·비스듬히 본 면을 빼고 --pts-depth 안만.
+/// 장면에서 점 지도에 넣을 점을 고른다(SCENE_STEP 간격): 깊이 경계·비스듬히 본 면을 빼고 MAX_DEPTH_M 안만.
 /// 깊이는 5×5 이웃 중 같은 면(Kinect 잡음 폭 안)의 평균으로 — 평면에서는 가운데 값과 같고
 /// 잡음은 이웃 수의 제곱근만큼 줄어 면이 얇아짐.
 /// part: Some(p) = 간격 PTS_SUB 배 격자의 p 번째 어긋남(점 1/PTS_SUB²) — 가까운 자리 장면이 돌아가며 모든 칸을 채움
@@ -3873,7 +3873,7 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
         ready[di] = Some((m, med, pts, obs));
     }
     // 어느 기록에 넣을지: 검출마다 제게 가장 맞는 기록, 여럿이 고른 기록은 그중 가장 맞는 검출이 받음. 나머지는 차례에서 다시 찾음
-    let item = |di: usize| ready[di].as_ref().map(|(_, med, pts, obs)| maps::Det { pts, obs, dist: *med, look: looks.get(di) });
+    let item = |di: usize| ready[di].as_ref().map(|(_, med, pts, _)| maps::Det { pts, dist: *med, look: looks.get(di) });
     let kept = mem.assign(&(0..ds.len()).map(item).collect::<Vec<_>>());
     for (di, d) in ds.iter().enumerate() {
         let Some((m, med, pts, obs)) = &ready[di] else { continue };

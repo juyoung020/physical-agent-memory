@@ -173,7 +173,7 @@ impl Bodies {
         for e in log {
             match e {
                 Own::Merge { from, to, from_pose, to_pose } => {
-                    let Some(mut b) = self.objs.remove(from) else { continue };
+                    let Some(b) = self.objs.remove(from) else { continue };
                     let pts: Vec<_> = b.map.points().into_iter().map(|(p, c)| (from_world(to_pose, &to_world(from_pose, &p)), c)).collect();
                     let a = self.body(*to);
                     a.map.put(&pts);
@@ -186,7 +186,7 @@ impl Bodies {
                     }
                 }
                 Own::Forget { id, back } => {
-                    if let (Some(mut b), Some(pose)) = (self.objs.remove(id), back) {
+                    if let (Some(b), Some(pose)) = (self.objs.remove(id), back) {
                         world.put(&b.map.points().into_iter().map(|(p, c)| (to_world(pose, &p), c)).collect::<Vec<_>>());
                     }
                 }
@@ -299,6 +299,7 @@ impl Bodies {
     }
 
     /// 물체 id 의 점(물체 틀)과 색
+    #[cfg(test)]
     pub fn points(&mut self, id: u32) -> Vec<(V3, [u8; 3])> {
         self.objs.get_mut(&id).map_or(vec![], |b| b.map.points())
     }
@@ -315,7 +316,6 @@ fn from_world(p: &Pose, v: &V3) -> V3 {
 mod tests {
     use super::*;
 
-    const HERE: Pose = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]);
     const K: [f64; 4] = [300.0, 300.0, 80.0, 60.0];
     const W: usize = 160;
     const H: usize = 120;
