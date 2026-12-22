@@ -401,6 +401,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The `agent/` crate and its pages (`docs/agent.md`, `docs/integration.md`, `docs/twin.md`); agents use `pam-arm objects` and `pam-arm plan pick`.
 
 ### Fixed
+- A carried object no longer gets a second wall after it is set down: new views first correct where the object lies, then add only surface it did not have.
 - A quick grasp is followed also when no viewer is attached.
 - Objects keep their size over a scan and over arm moves: views from different arm postures are brought together before they are added.
 - The point map drops a second, slightly misplaced layer of the same surface at 1 mm cells as it does at 2 mm: the distance it compares over stays 3 mm.

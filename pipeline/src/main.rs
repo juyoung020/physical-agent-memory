@@ -1673,6 +1673,9 @@ fn run_laps(a: &Args, argv: &common::cli::Argv, make: &(dyn Fn() -> Box<dyn seg:
 fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dyn seg::Segmenter + Send> {
     // 새 실행(리셋): 받는 스레드가 위치를 바로 낼 회전 · 원점과 마지막 위치를 비움(본 스레드가 첫 장면에서 다시 정함)
     (*POSE_FIX.lock().unwrap(), *POSE_LAST.lock().unwrap(), *POSE_OUT.lock().unwrap()) = (None, None, None);
+    HOLD_SEEN.lock().unwrap().clear();
+    *QUICK.lock().unwrap() = None;
+    *SHOWN.lock().unwrap() = None;
     ARM_BLOCKS.store(false, std::sync::atomic::Ordering::Relaxed);
     // 스트림 입력이면 첫 장면의 보정값, 카메라 입력이면 빈 시퀀스(보정값만), 아니면 TUM
     let mut stream_rd = a.stream.as_deref().map(stream::StreamReader::open);
@@ -2155,6 +2158,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                         p.lane.push(move |s: &mut PtsSt| s.chunks.shift_all(&gr, &gt));
                     }
                 }
+                mem.depth_noise = f.noise * f.noise;
                 (f.r, f.p)
             } else {
                 (r, pwc)
@@ -2183,7 +2187,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             // 점의 임자: 고운 지도(손목 카메라 책상)에서 화면에 낸 물체. 쥔 물체는 그 둘레 깊이를 이미 지웠으니 놓을 때까지 빠진다
             if a.scene_vox <= FINE_VOX && map_ok && (had_dets || put || owners.is_none()) {
                 owners = Some(std::sync::Arc::new(owned::Owners::new(
-                    mem.objs.iter().filter(|o| !o.off_desk() && o.carry.is_none() && o.n_obs >= SHOW_OBS).map(|o| (o.id, o.pose, o.frame, o.cells.values().filter(|v| v.n > 0).map(|v| v.sum.map(|x| x as f64 / v.n as f64)))),
+                    mem.objs.iter().filter(|o| !o.off_desk() && o.carry.is_none() && o.n_obs >= SHOW_OBS).map(|o| (o.id, o.pose, o.frame, o.settle.is_none(), o.cells.values().filter(|v| v.n > 0).map(|v| v.sum.map(|x| x as f64 / v.n as f64)))),
                     floor_z,
                 )));
             }
@@ -2937,7 +2941,8 @@ fn track_hold(sf: &stream::StreamFrame) {
     match &sf.grasp {
         Some(g) if !sf.lost() => {
             let gp = grasp_pose(&sf.r, &sf.p, g);
-            let link = link::gripper(&sf.joints);
+            // 페이지가 그리는 팔과 같은 받침 높이에서
+            let link = link::gripper(&sf.joints).map(|(r, p)| (r, add(&p, &[0.0, 0.0, arm_z()])));
             match h.back_mut() {
                 Some(t) if t.open => {
                     t.last = gp;
@@ -5406,6 +5411,25 @@ mod grab_tests {
         let g = slam::stream::Grasp { id: 3, t: [0.0; 12] };
         assert_eq!(mem_grasp(g, 0).id, slam::stream::GRASP_ANY);
         assert_eq!(mem_grasp(g, slam::stream::GRASP_MEM_ID).id, 3);
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_grasp_is_found_by_time_and_without_a_viewer() {
+        // 받는 쪽이 두 쥠을 다 지나간 뒤에 첫 쥠의 장면을 처리(빠른 재생), 자세를 내보내는 뷰어는 없음
+        use slam::stream::{GRASP_ANY, Grasp};
+        let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        HOLD_SEEN.lock().unwrap().clear();
+        let mut sf = stream::StreamFrame::default();
+        sf.r = i3;
+        for (t, x) in [(1.0, None), (2.0, Some(0.1)), (3.0, Some(0.2)), (4.0, None), (5.0, Some(0.5)), (6.0, None)] {
+            sf.t = t;
+            sf.grasp = x.map(|x: f32| Grasp { id: GRASP_ANY, t: [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.3] });
+            track_hold(&sf);
+        }
+        let at = |t: f64| hold_at(t, &i3, 0.1).map(|h| (h.n, (h.first.1[0] * 10.0).round(), (h.last.1[0] * 10.0).round(), (h.last.1[2] * 10.0).round()));
+        assert_eq!((at(1.5), at(2.5), at(4.5), at(9.0)), (None, Some((1, 1.0, 2.0, 2.0)), Some((1, 1.0, 2.0, 2.0)), Some((2, 5.0, 5.0, 2.0))));
+        HOLD_SEEN.lock().unwrap().clear();
     }
 
     #[test]

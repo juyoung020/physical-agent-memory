@@ -419,24 +419,46 @@ impl View {
     }
 }
 
-/// 놓은 물체의 몸(지금 자세의 칸 점)을 그 물체를 본 점에 맞추는 작은 움직임(x → R x + t): 새로 본 면을 더하기 전에 몸과 어긋난 몫을 없앤다.
-/// cell: 몸의 칸(m) = 앞서 맞춘 자세의 거칠기. 볼 것이 없는 방향(고리의 돎)은 그대로
-pub fn onto(body: &[V3], obs: &[V3], cell_m: f64) -> Option<(M3, V3)> {
-    let mut v = View { noise: 1e-6, ..Default::default() };
-    for p in obs {
-        let e = v.cells.entry(cell(p, VOX)).or_insert(Cell { sum: [0.0; 3], w: 0.0 });
-        e.sum = add(&e.sum, &p.map(|x| x / v.noise));
-        e.w += 1.0 / v.noise;
-    }
+/// 물체를 본 점을 그 몸에 합칠 때: 몸의 작은 움직임(x → R x + t)과 더할 점
+pub struct Join {
+    pub r: M3,
+    pub t: V3,
+    /// 몸 가운데의 움직임(m), 잡음보다 큼
+    pub shift: f64,
+    pub moved: bool,
+    /// 점마다 더하나: 몸의 면과 잡음 안에서 같은 면이거나 몸에 면이 없던 자리. 몸의 면 곁에 나란한 둘째 겹은 뺀다
+    pub add: Vec<bool>,
+}
+
+/// 옮긴 적 있는 물체의 몸(지금 자세의 칸 점)을 새로 본 점에 맞춘다. cell_m: 몸의 칸(m) = 앞 자세의 거칠기, sensor: 깊이 잡음의 분산(m²).
+/// 볼 것이 없는 방향(고리의 돎)은 그대로. 맞춘 뒤에도 잡음보다 어긋나면 자세를 모르는 것: None(아무것도 더하지 않음)
+pub fn join(body: &[V3], obs: &[V3], cell_m: f64, sensor: f64) -> Option<Join> {
     if body.is_empty() || obs.is_empty() {
         return None;
+    }
+    let mut v = View { noise: sensor, ..Default::default() };
+    for p in obs {
+        let e = v.cells.entry(cell(p, VOX)).or_insert(Cell { sum: [0.0; 3], w: 0.0 });
+        e.sum = add(&e.sum, &p.map(|x| x / sensor));
+        e.w += 1.0 / sensor;
     }
     let c = body.iter().fold([0.0; 3], |a, p| add(&a, p)).map(|x| x / body.len() as f64);
     let far = body.iter().map(|p| norm(&sub(p, &c))).fold(cell_m, f64::max);
     let prior = (cell_m * cell_m, (cell_m / far).powi(2));
-    let (r, t, dv, _, n) = v.solve(body, &c, prior);
-    let chi = dot(&t, &t) / prior.0 + dot(&dv, &dv) / prior.1;
-    (n > 0 && chi <= CHI6).then(|| (r, sub(&add(&c, &t), &mv(&r, &c))))
+    let (r, dp, dv, _, n) = v.solve(body, &c, prior);
+    let chi = dot(&dp, &dp) / prior.0 + dot(&dv, &dv) / prior.1;
+    if n == 0 || chi > CHI6 || v.noise > CONF * CONF * sensor {
+        return None;
+    }
+    let t = sub(&add(&c, &dp), &mv(&r, &c));
+    let mut near = Near::new(body.iter().map(|p| add(&mv(&r, p), &t)).collect(), vec![0.0; body.len()], PATCH);
+    let add = obs.iter().map(|x| {
+        let Some(i) = near.closest(x, PATCH) else { return true };
+        let Some((n, thick, _)) = near.normal(i) else { return true };
+        dot(&sub(x, &near.pts[i]), &n).powi(2) <= CONF * CONF * (v.noise + thick)
+    }).collect();
+    let shift = norm(&dp);
+    Some(Join { r, t, shift, moved: shift * shift > v.noise, add })
 }
 
 #[cfg(test)]

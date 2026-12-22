@@ -40,20 +40,29 @@ fn cell(p: &V3) -> u64 {
     p.iter().fold(0u64, |k, x| (k << 21) | (((x / CELL).floor() as i64 + (1 << 20)) as u64 & 0x1F_FFFF))
 }
 
+/// 점의 임자 하나
+pub struct One {
+    pub pose: Pose,
+    /// 물체 칸 수 · 물체 틀 번호
+    pub cells: usize,
+    pub frame: u32,
+    /// 점을 녹여도 되나: 놓은 뒤 자세가 아직 맞지 않은 물체의 점은 점 지도에도 몸에도 넣지 않는다(어긋난 채 넣으면 몸이 두 겹)
+    pub fuse: bool,
+}
+
 /// 세계 자리 → 임자 물체
 pub struct Owners {
     /// 칸 → (물체, 물체 칸이 바로 든 칸인가)
     at: FastMap<u64, (u32, bool)>,
-    /// 물체 → (자세, 물체 칸 수, 물체 틀 번호)
-    pub objs: HashMap<u32, (Pose, usize, u32)>,
+    pub objs: HashMap<u32, One>,
     floor_z: f64,
 }
 
 impl Owners {
-    /// objs: (번호, 자세, 물체 틀 번호, 세계 칸 점들). 두 물체가 맞닿은 칸은 물체 칸이 바로 든 쪽, 둘 다면 앞의 것
-    pub fn new<I: Iterator<Item = V3>>(objs: impl Iterator<Item = (u32, Pose, u32, I)>, floor_z: f64) -> Owners {
+    /// objs: (번호, 자세, 물체 틀 번호, 점을 녹여도 되나, 세계 칸 점들). 두 물체가 맞닿은 칸은 물체 칸이 바로 든 쪽, 둘 다면 앞의 것
+    pub fn new<I: Iterator<Item = V3>>(objs: impl Iterator<Item = (u32, Pose, u32, bool, I)>, floor_z: f64) -> Owners {
         let mut o = Owners { at: FastMap::default(), objs: HashMap::new(), floor_z };
-        for (id, pose, frame, pts) in objs {
+        for (id, pose, frame, fuse, pts) in objs {
             let mut n = 0;
             for p in pts {
                 n += 1;
@@ -67,7 +76,7 @@ impl Owners {
                     *e = (id, true);
                 }
             }
-            o.objs.insert(id, (pose, n, frame));
+            o.objs.insert(id, One { pose, cells: n, frame, fuse });
         }
         o
     }
@@ -190,17 +199,17 @@ impl Bodies {
 
     /// 새로 난 물체 · 칸이 크게 는 물체가 있으면 점 지도에 든 그 점들을 넘겨받음: 넘겨받은 점 수
     pub fn claim(&mut self, own: &Owners, world: &mut ChunkMap) -> usize {
-        let due: std::collections::HashSet<u32> = own.objs.iter().filter(|(id, (_, n, _))| self.objs.get(id).is_none_or(|b| *n as f64 > b.claimed as f64 * (1.0 + GROW))).map(|x| *x.0).collect();
+        let due: std::collections::HashSet<u32> = own.objs.iter().filter(|(id, x)| x.fuse && self.objs.get(id).is_none_or(|b| x.cells as f64 > b.claimed as f64 * (1.0 + GROW))).map(|x| *x.0).collect();
         if due.is_empty() {
             return 0;
         }
         let mut got: HashMap<u32, Vec<(V3, [u8; 3])>> = HashMap::new();
         for (p, c, id) in world.take(|p| own.of(p).filter(|id| due.contains(id))) {
-            got.entry(id).or_default().push((from_world(&own.objs[&id].0, &p), c));
+            got.entry(id).or_default().push((from_world(&own.objs[&id].pose, &p), c));
         }
         let mut n = 0;
         for id in due {
-            let (_, cells, frame) = own.objs[&id];
+            let One { cells, frame, .. } = own.objs[&id];
             let b = self.body(id);
             (b.claimed, b.frame, b.touched) = (cells, frame, true);
             if let Some(pts) = got.remove(&id) {
@@ -242,7 +251,10 @@ impl Bodies {
             let rows = |v: &[f32]| -> Vec<f32> { (y0..=y1).flat_map(|y| v[y * f.gw + x0..y * f.gw + x1 + 1].iter().copied()).collect() };
             let rgb: Vec<u8> = (y0..=y1).flat_map(|y| f.rgb[(y * f.gw + x0) * 3..(y * f.gw + x1 + 1) * 3].iter().copied()).collect();
             let free = if f.free.is_empty() { cut.clone() } else { rows(f.free) };
-            let pose = own.objs[&id].0;
+            let One { pose, fuse, .. } = own.objs[&id];
+            if !fuse {
+                continue;
+            }
             let rt = transpose(&pose.0);
             let b = self.body(id);
             b.map.carve_at = carve_at;
@@ -335,7 +347,7 @@ mod tests {
         (0..11 * 8).map(|i| [-0.03 + 0.006 * (i % 11) as f64, -0.02 + 0.0057 * (i / 11) as f64, 0.05]).map(|p| to_world(pose, &p)).collect()
     }
     fn owners(id: u32, pose: &Pose) -> Owners {
-        Owners::new([(id, *pose, id, cells(pose).into_iter())].into_iter(), 0.0)
+        Owners::new([(id, *pose, id, true, cells(pose).into_iter())].into_iter(), 0.0)
     }
     fn at(x: f64, y: f64, yaw: f64) -> Pose {
         let (s, c) = yaw.to_radians().sin_cos();
@@ -391,6 +403,25 @@ mod tests {
         assert!(p.len() as f64 <= 2.5 * n as f64, "{n} → {}", p.len());
         let out: Vec<_> = p.iter().filter(|(q, _)| !(q[0].abs() < 0.034 && q[1].abs() < 0.024 && (0.036..0.054).contains(&q[2]))).collect(); // 옆면 위쪽도 TSDF 에 잡힘
         assert!(out.len() * 100 <= p.len(), "물체 틀 밖 {} / {}: {:?}", out.len(), p.len(), &out[..out.len().min(6)]);
+    }
+
+    #[test]
+    fn a_body_takes_no_points_while_its_pose_is_unsure() {
+        let (mut b, mut m) = (Bodies::new(0.002, 1), ChunkMap::new(0.002, 1));
+        let own = owners(7, &at(0.3, 0.0, 0.0));
+        for i in 0..4 {
+            step(&mut b, &mut m, Some(&own), [0.3 + 0.002 * i as f64, 0.0, 0.35], [0.3, 0.0], 0.0);
+        }
+        let n = b.points(7).len();
+        // 놓은 자리의 자세가 5 mm 어긋남: 맞을 때까지 몸도 점 지도도 그 점을 받지 않음
+        let bad = at(0.335, 0.03, 0.0);
+        let own = Owners::new([(7, bad, 7, false, cells(&bad).into_iter())].into_iter(), 0.0);
+        for i in 0..4 {
+            step(&mut b, &mut m, Some(&own), [0.33 + 0.002 * i as f64, 0.03, 0.35], [0.33, 0.03], 0.0);
+        }
+        assert_eq!(b.points(7).len(), n);
+        // 물체 칸 둘레를 벗어난 가장자리 몇 점은 자세가 맞은 뒤 넘겨받음
+        assert!(red(&m.points()) * 10 < n, "{} / {n}", red(&m.points()));
     }
 
     #[test]

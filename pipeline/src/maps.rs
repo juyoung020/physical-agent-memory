@@ -922,6 +922,8 @@ pub struct Memory {
     fast_gone: FastSet<u32>,
     /// 물체가 떠난 자리(시각, 중심, 크기): 옮겨짐 잇기의 옛 자리 · 집게가 쥐어 든 자리. 그 뒤 그 자리에 처음 보인 납작한 조각은 드러난 받침 면([`exposed_support`])
     vacated: Vec<(f64, V3, V3)>,
+    /// 깊이 잡음의 분산(m²): 장면 맞춤이 잰 값, 재기 전에는 깊이 한 단(1 mm)
+    pub depth_noise: f64,
     /// 지금 처리하는 장면의 시각(자세가 바뀐 때)
     pub clock: f64,
     /// 놓은 물체를 본 자리에 맞춘 일이 있었나(뷰어 판을 바로 내게)
@@ -940,7 +942,7 @@ pub struct Memory {
 
 impl Memory {
     pub fn new(vox: f64, sup: f64) -> Memory {
-        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), fast_gone: FastSet::default(), vacated: vec![], clock: 0.0, settled: false, owns: vec![], now: 0.0, intr_bg: None, desk: None, hold_seq: 0 }
+        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), emb_gen: 0, bare: FastMap::default(), fast_gone: FastSet::default(), vacated: vec![], depth_noise: 1e-6, clock: 0.0, settled: false, owns: vec![], now: 0.0, intr_bg: None, desk: None, hold_seq: 0 }
     }
 
     /// objs 자리가 바뀐 뒤(지우기) id → 자리 표를 다시
@@ -1145,6 +1147,21 @@ impl Memory {
                 common::info!("sigdbg #{} {:?} 자기 {own:.3} | {}", self.objs[i].id, c.map(|x| (x * 1000.0).round()), others.join(" "));
             }
         }
+        // 옮긴 적 있는 물체: 몸을 본 면에 맞춘 뒤, 같은 면이거나 몸에 없던 면의 점만 더한다. 맞지 않으면 자세를 모르는 것이라 더하지 않음
+        let mut new: Option<Vec<(V3, [u8; 3])>> = None;
+        if self.objs[i].held_seq > 0 && self.objs[i].settle.is_none() && self.objs[i].carry.is_none() && self.objs[i].body.is_some() {
+            let o = &self.objs[i];
+            let body: Vec<V3> = o.body.iter().flat_map(|b| b.cells.values()).filter(|v| v.n > 0).map(|v| apply(&o.pose, &mean(v))).collect();
+            let j = crate::align::join(&body, &pts.iter().map(|p| p.0).collect::<Vec<_>>(), self.vox, self.depth_noise);
+            if let Some(j) = j.as_ref().filter(|j| j.moved) {
+                let to = compose(&(j.r, j.t), &o.pose);
+                self.place(i, to);
+            }
+            new = Some(j.map_or(vec![], |j| pts.iter().zip(&j.add).filter(|x| *x.1).map(|x| *x.0).collect()));
+        }
+        let pts: &[(V3, [u8; 3])] = new.as_deref().unwrap_or(pts);
+        let fresh_keys: Option<FastSet<u64>> = new.as_ref().map(|n| n.iter().map(|p| key(&p.0, self.sup)).collect());
+        let ckeys = fresh_keys.as_ref().unwrap_or(ckeys);
         let (ns, vox, sup) = (self.n_seg, self.vox, self.sup);
         let Memory { objs, index, .. } = self;
         let o = &mut objs[i];
@@ -1684,7 +1701,7 @@ impl Memory {
     pub fn settle(&mut self, pts: &[(V3, [u8; 3])], look: Option<&crate::ident::Look>, t: f64, vis: impl Fn(&V3) -> crate::settle::See) {
         use crate::geom::*;
         self.now = t;
-        let vox = self.vox;
+        let (vox, noise) = (self.vox, self.depth_noise);
         let obs: Vec<V3> = pts.iter().map(|p| p.0).collect();
         let n = obs.len().max(1) as f64;
         let c: V3 = [0, 1, 2].map(|k| obs.iter().map(|p| p[k]).sum::<f64>() / n);
@@ -1720,15 +1737,16 @@ impl Memory {
                     continue;
                 }
                 crate::settle::Fit::Stay => {
-                    // 거칠게 맞은 몸을 본 면에 붙인 뒤에야 새로 본 점을 받는다: 몇 mm 어긋난 채 더하면 몸이 겹쳐 두꺼워진다
-                    let fine = crate::align::onto(&car.iter().map(|x| x.0).collect::<Vec<_>>(), &obs, vox);
-                    let to = fine.map(|f| compose(&f, &o.pose));
-                    common::info!("{head} 이미 맞음, 끝냄(면에 {:.1} mm 붙임) | {tried}", fine.map_or(0.0, |(r, t)| crate::geom::norm(&crate::geom::sub(&apply(&(r, t), &o.pos), &o.pos)) * 1e3));
+                    // 거칠게 맞은 몸을 본 면에 붙인 뒤에야 새로 본 점을 받는다. 잡음보다 어긋나면 자세를 모르는 것: 더 기다림
+                    let Some(j) = crate::align::join(&car.iter().map(|x| x.0).collect::<Vec<_>>(), &obs, vox, noise) else {
+                        common::info!("{head} 거의 맞지만 면이 어긋남, 더 기다림 | {tried}");
+                        continue;
+                    };
+                    common::info!("{head} 이미 맞음, 끝냄(면에 {:.1} mm 붙임) | {tried}", j.shift * 1e3);
                     o.settle = None;
-                    if let Some(to) = to {
-                        self.place(i, to);
-                        self.settled = true;
-                    }
+                    let to = compose(&(j.r, j.t), &o.pose);
+                    self.place(i, to);
+                    self.settled = true;
                     continue;
                 }
                 crate::settle::Fit::Move { r, t, yaw } => (r, t, yaw),
