@@ -243,6 +243,13 @@ impl<'a> Source<'a> {
     }
 }
 
+/// 실시간 지도가 마지막으로 다 본 사진의 시각(Unix s, 아직 없으면 0). 지도가 돌고 있지 않으면 None
+pub fn last_photo(mem: &Path) -> Option<f64> {
+    let t = std::fs::read_to_string(live_file(mem)).ok()?;
+    let s = Source { mem, addr: serde_json::from_str::<Value>(&t).ok()?["viewer"].as_str().map(String::from) };
+    Some(s.http("view.json").and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["stamp"].as_f64()).unwrap_or(0.0))
+}
+
 /// HTTP 답에서 200 의 몸(Content-Length 만큼 다 온 것만)
 fn http_body(b: &[u8]) -> Option<Vec<u8>> {
     let h = b.windows(4).position(|w| w == b"\r\n\r\n")?;

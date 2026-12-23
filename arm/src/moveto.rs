@@ -1137,14 +1137,36 @@ fn rest_arm(v: &[String]) -> Result<[f64; 6], String> {
     send(&arm, &w, true, None)
 }
 
-/// 책상 훑기의 머무는 자세(틱)와 시간(s): 앞쪽 나무 · 가운데 · 왼쪽 앞 · 왼쪽 끝. 2026-12-22 실물에서 고른 자리와 시간으로,
-/// 라이브 분할(약 2 초에 한 장)이 자리마다 두세 장을 본다. 모두 손목 돌림이 같고 팔 무게가 어깨 앞에 있다(LOOK_AHEAD)
+/// 책상 훑기의 머무는 자세(틱)와 거기서 볼 사진 수: 앞쪽 나무 · 가운데 · 왼쪽 앞 · 왼쪽 끝. 2026-12-22 실물에서 고른 자리.
+/// 시간으로 정하면 GPU 를 나눠 쓸 때(한 장 3.2 초, 혼자면 1.8 초) 한 장씩만 보아 물체를 빠뜨린다(실물 2026-12-23: 8 개 가운데 3 개만). 모두 손목 돌림이 같고 팔 무게가 어깨 앞에 있다(LOOK_AHEAD)
 const SWEEP: [([f64; 5], usize); 4] = [
-    ([2150.0, 1550.0, 2100.0, 3000.0, 1004.0], 3),
-    ([1783.0, 1703.0, 1921.0, 3108.0, 1004.0], 3),
-    ([1565.0, 1982.0, 1706.0, 3002.0, 1004.0], 4),
-    ([1417.0, 2043.0, 1755.0, 2752.0, 1004.0], 6),
+    ([2150.0, 1550.0, 2100.0, 3000.0, 1004.0], 2),
+    ([1783.0, 1703.0, 1921.0, 3108.0, 1004.0], 2),
+    ([1565.0, 1982.0, 1706.0, 3002.0, 1004.0], 3),
+    ([1417.0, 2043.0, 1755.0, 2752.0, 1004.0], 3),
 ];
+
+/// 한 자리에서 지도의 사진을 기다리는 한계(s): 방금 켠 지도는 첫 사진에 10 초가 걸린다
+const PHOTO_WAIT: f64 = 20.0;
+/// 지도가 돌고 있지 않을 때(녹화만) 사진 한 장으로 치는 시간(s)
+const PHOTO_S: f64 = 1.8;
+
+/// 지금 자리에서 지도가 사진 n 장을 찍을 때까지: 한 장을 다 보면 곧바로 다음 장을 찍으므로, 여기 와서 찍은 n − 1 장을 다 보았으면 n 째는 찍힌 뒤다
+fn wait_photos(mem: &Path, n: usize) {
+    let (t, here) = (Instant::now(), crate::source::now());
+    let (mut last, mut seen) = (0.0, 0);
+    while t.elapsed().as_secs_f64() < PHOTO_WAIT {
+        match crate::act::last_photo(mem) {
+            None => return std::thread::sleep(Duration::from_secs_f64(PHOTO_S * n as f64)),
+            Some(s) if s > here && s != last => (last, seen) = (s, seen + 1),
+            _ => {}
+        }
+        if seen + 1 >= n {
+            return std::thread::sleep(Duration::from_millis(300));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
 
 fn sweep_ways(start: &[f64; 6]) -> Vec<Way> {
     let mut w = vec![];
@@ -1152,10 +1174,7 @@ fn sweep_ways(start: &[f64; 6]) -> Vec<Way> {
         // 책상에 붙은 턱을 그 자리에서 벌리면 옆 물체를 친다
         w.push(("up", { let mut u = UP; u[5] = start[5].min(UP[5]); u }));
     }
-    for (p, s) in SWEEP {
-        // 가는 데 걸리는 시간 뒤로 look 하나가 LOOK_S(1 초)씩 머묾
-        w.extend(vec![("look", [p[0], p[1], p[2], p[3], p[4], GRIP_CLEAR]); s + 1]);
-    }
+    w.extend(SWEEP.map(|(p, _)| ("stop", [p[0], p[1], p[2], p[3], p[4], GRIP_CLEAR])));
     w.extend(home_ways());
     w
 }
@@ -1208,7 +1227,14 @@ fn sweep_job(v: &[String], robot_xml: &Path, t0: Instant) -> Result<Value, Value
     let r1 = |x: f64| (x * 10.0).round() / 10.0;
     let mut r = json!({"ok": true, "plan_ms": r1(t0.elapsed().as_secs_f64() * 1e3), "motion_s": r1(timed(&start, &w).last().unwrap().0), "clearance_mm": r1(s.min_clearance * 1e3), "closest": pl.name(s.who)});
     if go {
-        send(&arm, &w, true, None).map_err(|e| fail("home", e, "look at the wrist picture in the viewer, then pam-arm rest"))?;
+        let stopped = |e: String| fail("home", e, "look at the wrist picture in the viewer, then pam-arm rest");
+        let mut from = 0;
+        for (k, (_, n)) in w.iter().enumerate().filter(|x| x.1.0 == "stop").map(|x| x.0).zip(SWEEP) {
+            send(&arm, &w[from..=k], false, None).map_err(stopped)?;
+            wait_photos(&mem, n);
+            from = k + 1;
+        }
+        send(&arm, &w[from..], true, None).map_err(stopped)?;
         let list: Vec<Value> = live(&mem).unwrap_or_default().iter().map(|o| json!({"object": format!("O{} {}", o.id, o.name), "place_mm": [(o.c[0] * 1e3).round(), (o.c[1] * 1e3).round()]})).collect();
         r["objects"] = json!(list);
         r["total_s"] = json!(r1(t0.elapsed().as_secs_f64()));
@@ -1263,18 +1289,18 @@ mod tests {
         assert!((0..40).all(|i| g(&look_at(&robot, [0.2 + 0.004 * i as f64, -0.08 + 0.007 * i as f64], 0.08)) >= LOOK_AHEAD));
     }
 
-    /// 훑기: 쉬는 자세에서 떠나 쉬는 자세로 끝나고, 머무는 자세마다 어깨 유격이 넘어가지 않으며, 30 초를 넘지 않는다
+    /// 훑기: 쉬는 자세에서 떠나 쉬는 자세로 끝나고, 머무는 자세마다 어깨 유격이 넘어가지 않으며, 움직임만 15 초를 넘지 않는다
     #[test]
     fn the_sweep_ends_at_rest_and_looks_from_good_poses() {
         let mut robot = kin::load(&crate::calib::real_xml()).unwrap();
         robot.apply_calib(&crate::calib::default_path()).unwrap();
         let w = sweep_ways(&REST);
         assert!(w[0].0 == "up" && w[0].1[5] <= REST[5] && w.last().unwrap().1[..5] == REST[..5]);
-        for (n, q) in w.iter().filter(|x| x.0 == "look") {
+        for (n, q) in w.iter().filter(|x| x.0 == "stop") {
             assert!(robot.gravity_signed(&kin::ticks_to_rad(q), &[])[1] >= LOOK_AHEAD, "{n} {q:?}");
         }
         let t = timed(&REST, &w).last().unwrap().0;
-        assert!(t < 36.0, "{t}");
+        assert!(t < 15.0, "{t}");
     }
 
     /// 모르는 인자 · 남는 인자가 있으면 팔을 움직이기 전에 거절
