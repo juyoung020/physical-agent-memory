@@ -374,6 +374,10 @@ against a good view. Tape and tube only; one map position was 34 mm off although
 **Fitting every view to the ones before it** (calibration of 2026-12-22, prior 2 mm): the tape ring over a scan (`chain3`) measured 92.0 mm across with a 7.8 mm wall without the fit and 92.1 / 7.9 with it. In simulated `clutter` and `mix1` the fit alone adds 0.56 and 0.58 mm (rms) to exact poses, and poses disturbed by 2 mm per axis stay as wrong (1.08-1.78 mm before, 1.16-1.76 after, three seeds each). With a wider prior (5 mm) it lost objects in `clutter`: 16 of 18 found.
 Two limits of that test: the sweeps never stop, so moving frames were taken as exact in time; and it measures each view against the whole scene, not how well views of one spot agree. Views therefore go in at the arm's own poses.
 
+Tried on master 5877628, not kept (sensor depth, stored masks; two real recordings of 2026-12-22, made before the hand tilt entered the calibration, and simulated `mix1` and `clutter`):
+- **Clearing an object's low cells after one depth error instead of two:** a real tube shrank from 201 to 182 mm and its place moved 15.6 mm (one picture per 2 s); no object was lost or added in any replay.
+- **A desk surface from one picture instead of two:** the seen desk filled from 85-89 to 96-97 % on the real recordings and no object changed, but points more than 6 mm below the desk rose from 290 to 6,201 per m² (one picture per 2 s), stray points above it 1.5 to 1.7 times, and the saved map grew by 10-32 %.
+
 ## 7. Time to measure
 
 | all three sequences | wall time |
