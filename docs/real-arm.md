@@ -93,9 +93,9 @@ target/release/pam-arm move O23 --to 364 160          # plan only
 target/release/pam-arm move tape --to 364 160 --go    # move the real arm
 ```
 
-The object is an id (`O23`), a name if only one object has it (one thing the map holds twice, centres within 3 cm, counts as one), or a place `<x mm> <y mm>`. It is read from the live map (`--mem`, default `data/memory/desk`). `--shape ring|box|cyl` overrides the shape guessed from the name (tape, cup, mug, bowl, ring: ring; the rest: box). The plan starts from the arm's pose on the servo server; a plan-only call without a servo server starts from the rest pose (`start` in the answer).
+The object is an id (`O23`), a name if only one object has it (one thing the map holds twice, centres within 3 cm, counts as one), or a place `<x mm> <y mm>`. It is read from the live map (`--mem`, default `data/memory/desk`). The plan starts from the arm's pose on the servo server; a plan-only call without a servo server starts from the rest pose (`start` in the answer).
 
-1. The object and its neighbours become a scene (`scene.txt`, the same lines `pam-arm drive` reads). A neighbour box that overlaps the object loses the overlapping end; one that would lose more than half (paper under it) is left out and listed in `ignored_neighbours`.
+1. The object and its neighbours are the closed meshes of the map ([agent-cli.md](agent-cli.md#move-an-object-real-arm)), split into convex pieces for the collision check. A neighbour piece that overlaps the object is cut back to 9 mm from it; a neighbour that would lose more than half (paper under it) is left out and listed in `ignored_neighbours`. The neighbours are grown by 10 mm (`room_mm`), or by nothing when no path keeps that room.
 2. The grasp candidates are those of `drive grasps` (tilts 35, 25, 15, 7 and 0°, 40 each), computed in the same process. The gripper model they need (pad gaps, jaw sizes, closing axis) is measured once in a physics scene and kept in `data/cache/jaw_<hash>.json`; the hash covers the robot MJCF with its servo parameters and the calibration file. Each candidate gets waypoints to the new place with the gripper direction kept, or turned by 30, 60 or 90° either way.
 3. Every plan is checked without simulation: the joint path from the start pose over the grasp, carry and set-down back to rest is swept with the arm's collision shapes (pam-physics `pp_sweep`: 29 points per segment, conservative advancement, GJK on convex hulls) against the desk and the scene objects.
    - Before closing, the open jaws must clear the object; while held, the object moves with the gripper and must clear the other objects; after opening, the arm must clear the object at its new place.
@@ -123,7 +123,7 @@ Plan-only times on this PC (12 cores, the desk memory of 2026-12-22, `/usr/bin/t
 | O3 cable to 300, 200 | 0.04 s | 39 | refused: the carried cable hits the tape |
 | O5 tape to 300, 250 | 0.08 s | 82 | refused: the tape set down on O14 paper |
 
-Most of a ring's time is the grasp candidates (about 40 ms: inverse kinematics for 96 candidates); a box takes about 12 ms there.
+Splitting a mesh into pieces takes up to 0.6 s the first time (kept in `data/hull`; `sweep` does it ahead), 15 ms after that.
 
 # Twin arm
 
@@ -135,7 +135,7 @@ A stand-in for the real arm and its wrist camera: the same three servers, the sa
 
 ```
 target/release/pam-arm twin arm/scenes/real_cap.txt
-target/release/pam-arm move 169 5 --to 200 -40 --shape ring --go --arm 127.0.0.1:17755
+target/release/pam-arm move 169 5 --to 200 -40 --go --arm 127.0.0.1:17755
 target/release/pam-arm calib --live --arm 127.0.0.1:17755 --calib arm/calib/so101.json --out data/twin_calib.json
 target/release/pam-arm live --arm 127.0.0.1:17755
 ```

@@ -159,9 +159,18 @@ pub struct Obj {
     pub from_mesh: bool,
     /// 가로 점(가운데 c 에서, m): 닫는 축 방향 폭을 점 투영으로 잰다(둥근 물체를 상자 대각선 폭으로 키우지 않게)
     pub outline: Vec<[f64; 2]>,
+    /// 지도의 메시 면(팔 틀, m). 메시가 아직 없으면 빈 것
+    pub tris: Vec<[V3; 3]>,
 }
 
 impl Obj {
+    /// 가운데를 to 로, 그 둘레로 turn(rad) 돌려 옮긴 것(모양째)
+    pub fn moved(&self, to: [f64; 2], turn: f64) -> Obj {
+        let ((s, c), o) = (turn.sin_cos(), self.c);
+        let spin = |x: f64, y: f64| [c * x - s * y, s * x + c * y];
+        let at = |p: V3| { let q = spin(p[0] - o[0], p[1] - o[1]); [to[0] + q[0], to[1] + q[1], p[2]] };
+        Obj { c: to, yaw: self.yaw + turn, tris: self.tris.iter().map(|t| t.map(at)).collect(), outline: self.outline.iter().map(|q| spin(q[0], q[1])).collect(), ..self.clone() }
+    }
     /// 가로 방향 d(단위, 세계 xy) 로 잰 폭(m): 가로 점 투영의 3–97 % 범위, 점이 없으면 상자 폭
     fn width_along(&self, d: [f64; 2]) -> f64 {
         if self.outline.len() < 4 {
@@ -291,6 +300,7 @@ pub fn load(mem: &Path, floor_z: f64) -> Result<Vec<Obj>, String> {
                 .map(|b| ply_points(&b).into_iter().map(|p| [p[0], p[1], p[2] + floor_z]).filter(|p| p[2] > kin::DESK_Z + 0.004).collect())
                 .unwrap_or_default()
         };
+        let tris = o["mesh"]["path"].as_str().and_then(|r| src.read(r)).and_then(|b| crate::drive::geom::read_ply_mesh(&b, floor_z).ok()).unwrap_or_default();
         let mesh = read("mesh");
         let from_mesh = mesh.len() >= 30;
         let pts = if from_mesh { mesh } else { read("points") };
@@ -310,6 +320,7 @@ pub fn load(mem: &Path, floor_z: f64) -> Result<Vec<Obj>, String> {
             n_pts: pts.len(),
             from_mesh,
             outline: vec![],
+            tris,
         };
         Some(shape(base, &pts, 30))
     }).collect();
@@ -343,6 +354,7 @@ pub fn load_scene(scene: &sim::Scene) -> Vec<Obj> {
                 n_pts: pts.len(),
                 from_mesh: false,
                 outline: vec![],
+                tris: vec![],
             };
             // 장면 메쉬 꼭짓점은 잡음이 없다: 상자 윗면 꼭짓점 4 개로도 주축 · 폭을 잰다
             shape(base, &pts, 4)

@@ -371,6 +371,11 @@ fn pieces_local(tris: &[f64], scale: f64) -> Vec<Vec<V3>> {
     out
 }
 
+/// 지도에서 온 메시(세계, m)를 볼록 조각으로(같은 메시면 캐시에서)
+pub(crate) fn mesh_pieces(t: &[[V3; 3]]) -> Vec<Vec<V3>> {
+    pieces_local(&t.iter().flatten().flatten().copied().collect::<Vec<f64>>(), 1.0)
+}
+
 /// 삼각형(xyz × 3 씩 펼친 목록)을 볼록 조각으로(캐시 없이): 조각마다 점
 pub(crate) fn decompose(tris: &[f64], voxel: f64, tol: f64) -> Vec<Vec<V3>> {
     let raw = unsafe { pp_decompose(tris.as_ptr(), (tris.len() / 9) as c_int, voxel, tol, MAX_PIECES) };

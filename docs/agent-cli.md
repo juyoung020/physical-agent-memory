@@ -50,7 +50,7 @@ $ pam-arm sweep --go
 ## Move an object (real arm)
 
 ```
-pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <memory folder>] [--arm host:port] [--tries n]
+pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--mem <memory folder>] [--arm host:port] [--tries n]
              [--then <object> --to <x> <y> …] [--go]
 pam-arm rest [--arm host:port]
 pam-arm grip-cal [--arm host:port]
@@ -64,18 +64,21 @@ Needed: the live map (`pam-arm live`) for the objects, the servo server (`pam-ar
 |---|---|
 | `O<id>`, name, or `x y` | the object: its map id, its name when only one object has it, or a place in mm (nearest object within 50 mm). The ids are those of the live map; `pam-arm move O999 --to 300 100` lists them in `why` |
 | `--to x y` | where the object's centre goes, mm |
-| `--shape` | when the shape guessed from the name is wrong: `ring` is gripped by its rim, `box` and `cyl` across |
 | `--mem` | memory folder, default `data/memory/desk` |
 | `--arm` | servo server, default `127.0.0.1:7755`; `127.0.0.1:17755` is the [twin arm](real-arm.md) |
-| `--then` | another move, with its own object, `--to` and `--shape`; as many as wanted. The arm goes from one to the next without resting |
+| `--then` | another move, with its own object and `--to`; as many as wanted. The arm goes from one to the next without resting |
 | `--tries` | how often to try each move when the jaws close on nothing, default 2: the arm looks at the spot again and grasps where the map then has the object |
 | `--go` | move the arm |
+
+**Shape.** `move` takes each object as the map's closed mesh (`objects/O<id>_mesh.ply`), never as a box and never by its name: where to grip is found on the mesh faces (a roll of tape is gripped by its rim because the mesh is hollow), and collisions are checked against the mesh split into convex pieces. An object the map has no mesh of yet (few points seen) is the convex hull of its seen points; `shape_from` says `mesh` or `points`. The hidden side of a mesh is a guess of the completion model, so a thing seen from one side only can be too thick: sweep again.
+
+**Record.** With `--go` the folder in `dir` keeps the state and the action of every try, for learning later: `O<id>.ply` for each object (arm frame, m), `state.json` (start joints, goal, waypoints with times) and `result.json` (what happened).
 
 The loop: plan without `--go`; when `ok` is true, run the same line with `--go`; read `map`. With an unchanged map a plan takes about 0.1 s, so trying several places costs nothing.
 
 ```
 $ pam-arm move O13 --to 337 139 --go
-{"ok":true,"object":"O13 tape","shape":"ring","from_mm":[319,214],"to_mm":[337,139],
+{"ok":true,"object":"O13 tape","shape_from":"mesh","from_mm":[319,214],"to_mm":[337,139],
  "grasp":{"id":"g2","kind":"rim","tilt_deg":34.8,"turn_deg":0.0},"plan_ms":88.8,"motion_s":21.3,"total_s":23.9,
  "held":{"load":216,"tick":1359},
  "map":{"seen_at_goal":true,"object":"O13 tape","place_mm":[338,151],"off_goal_mm":12,"left_at_old_place":[]}, …}
@@ -114,7 +117,7 @@ On failure `ok` is false (exit code 1), `why` says what happened and `next` what
 |---|---|---|
 | `find` | did not move | fix the argument, or start the server that `next` names. `no O…` lists the objects on the map: ids change when the map is cleared |
 | `plan`, "none of … plans passed": … | did not move | `why` names what is in the way and on which part of the path. Another `--to`, farther from that object; or move that object first |
-| `plan`, "no grasp reaches both places": … | did not move | `why` counts the grasps out of reach and the rejected ones. `too wide`: the map holds the object wider than it is, so sweep the desk again; else a goal nearer the arm, or `--shape` |
+| `plan`, "no grasp reaches both places": … | did not move | `why` counts the grasps out of reach and the rejected ones. `too wide`: the map holds the object wider than it is, so sweep the desk again; else a goal nearer the arm |
 | `grasp`, "closed on nothing" or "slipped while lifting" (after all `tries`) | is back at rest, torque off, object not moved on purpose but maybe pushed | let the camera look over the desk again, then retry. The object is usually a few mm from where the map has it |
 | `approach`, `grasp`, `carry`, `home` with a stop | **stands where it stopped with the torque on, maybe holding the object** | look at the wrist picture in the viewer, then `pam-arm rest`. `rest` opens the jaws on the way, so a held object falls |
 

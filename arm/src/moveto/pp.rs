@@ -154,6 +154,7 @@ impl Planner {
     }
 
     /// 상자(반치수)
+    #[cfg(test)]
     pub fn add_box(&mut self, name: &str, half: V3, pos: V3, yaw: f64) -> Result<i32, String> {
         let c: Vec<V3> = (0..8).map(|k| [if k & 1 != 0 { half[0] } else { -half[0] }, if k & 2 != 0 { half[1] } else { -half[1] }, if k & 4 != 0 { half[2] } else { -half[2] }]).collect();
         self.add(name, &[c], pos, yaw)

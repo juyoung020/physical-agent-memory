@@ -781,6 +781,16 @@ fn read_texture(p: &Path) -> Result<Texture, String> {
 }
 
 impl MeshObj {
+    /// 놓인 자리의 면과 볼록 조각을 그대로 준 물체(지도의 메시)
+    pub fn solid(name: &str, tris: Vec<[V3; 3]>, parts: Vec<Vec<V3>>) -> MeshObj {
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        tris.iter().flatten().for_each(|p| (0..3).for_each(|k| (lo[k], hi[k]) = (lo[k].min(p[k]), hi[k].max(p[k]))));
+        let tex = std::sync::Arc::new(std::sync::OnceLock::new());
+        let _ = tex.set(Ok(Texture { w: 1, h: 1, rgb: vec![230, 230, 225] }));
+        let tris = tris.into_iter().map(|t| (t, [[0.5f32; 2]; 3])).collect();
+        MeshObj { name: name.into(), center: std::array::from_fn(|k| 0.5 * (lo[k] + hi[k])), extent: std::array::from_fn(|k| hi[k] - lo[k]), dir: PathBuf::new(), scale: 1.0, yaw: 0.0, off: [0.0; 3], tris, tex_path: PathBuf::new(), tex, parts }
+    }
+
     fn texture(&self) -> Result<&Texture, String> {
         self.tex.get_or_init(|| read_texture(&self.tex_path)).as_ref().map_err(|e| e.clone())
     }

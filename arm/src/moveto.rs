@@ -13,19 +13,22 @@
 //! `pam-arm sweep [--go]`: 책상을 한 번 훑어보고 쉬는 자세로(지도 만들기 · 새로 보기).
 //! `pam-arm rest`: 어느 자세에서든 쉬는 자세로 가서 토크를 끈다.
 mod pp;
+mod solid;
 
 use crate::act::Obj;
+use crate::sim::MeshObj;
 use crate::source::{ArmAddr, REST, model_q, ticks};
 use kin::{M3, Robot, V3};
+use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const USAGE: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <memory folder>] [--arm host:port] [--tries n] [--then <object> --to <x> <y> …] [--go]
+pub const USAGE: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--mem <memory folder>] [--arm host:port] [--tries n] [--then <object> --to <x> <y> …] [--go]
 pam-arm sweep [--mem <memory folder>] [--arm host:port] [--go]
 pam-arm rest [--arm host:port]";
 
-pub const HELP: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <memory folder>] [--arm host:port] [--tries n] [--then <object> --to <x> <y> …] [--go]
+pub const HELP: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--mem <memory folder>] [--arm host:port] [--tries n] [--then <object> --to <x> <y> …] [--go]
   move one object of the live map to another place on the desk. Without --go: plan and collision check only, the arm stays still.
   --then adds another move: the arm goes from one to the next without resting. When the jaws close on nothing the arm looks again and
   tries once more (--tries, default 2 in all).
@@ -93,8 +96,6 @@ const JITTER: f64 = 0.007;
 /// 들어 올리는 높이 · 놓을 때 띄우는 높이(mm)
 const LIFT: f64 = 55.0;
 const SET: f64 = 3.0;
-/// 고리(테이프) 벽 두께(m)
-const WALL: f64 = 0.009;
 /// 지도가 옮긴 물체를 싣기를 기다리는 시간(s). view.json 은 10 초마다 쓴다
 const MAP_WAIT: f64 = 14.0;
 /// 놓친 물체를 다시 집기 전에, 지도가 바라본 장면을 처리하기를 기다리는 가장 긴 시간(s)
@@ -168,74 +169,25 @@ fn find<'a>(objs: &'a [Obj], what: &[&str]) -> Result<&'a Obj, String> {
     }
 }
 
-/// 이름으로 본 모양: 가운데가 빈 것은 고리
-fn shape_of(o: &Obj) -> &'static str {
-    let n = o.name.to_lowercase();
-    if ["tape", "cup", "mug", "bowl", "ring"].iter().any(|k| n.contains(k)) { "ring" } else { "box" }
-}
-
-/// 책상 위 네모: 가운데(m), 돌림(rad), 길이 × 폭(m)
-type Rect = ([f64; 2], f64, [f64; 2]);
-
-/// 책상 위 두 네모(가운데, 돌림, 길이 × 폭)의 틈(m): 네 변 방향으로 본 틈 중 가장 넓은 것, 겹치면 음수
-fn rects_gap(a: &Rect, b: &Rect) -> f64 {
-    let half = |r: &Rect, n: [f64; 2]| {
-        let (s, c) = r.1.sin_cos();
-        0.5 * (r.2[0] * (c * n[0] + s * n[1]).abs() + r.2[1] * (-s * n[0] + c * n[1]).abs())
-    };
-    let d = [b.0[0] - a.0[0], b.0[1] - a.0[1]];
-    [a.1, a.1 + std::f64::consts::FRAC_PI_2, b.1, b.1 + std::f64::consts::FRAC_PI_2]
-        .iter()
-        .map(|t| {
-            let n = [t.cos(), t.sin()];
-            (d[0] * n[0] + d[1] * n[1]).abs() - half(a, n) - half(b, n)
-        })
-        .fold(f64::NEG_INFINITY, f64::max)
-}
-
-/// 네모 b 를 a 와 gap(m) 넘게 떨어지게 한쪽 끝만 잘라 낸 것(네 끝 중 가장 덜 잘리는 쪽). 반 넘게 잘라야 하면 None
-fn trimmed(a: &Rect, b: Rect, gap: f64) -> Option<Rect> {
-    if rects_gap(a, &b) >= gap {
-        return Some(b);
-    }
-    let (s, c) = b.1.sin_cos();
-    let cut = |k: usize, sign: f64, by: f64| -> Rect {
-        let n = if k == 0 { [c, s] } else { [-s, c] };
-        let mut r = b;
-        r.2[k] -= by;
-        r.0 = [b.0[0] - sign * n[0] * by / 2.0, b.0[1] - sign * n[1] * by / 2.0];
-        r
-    };
-    [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0)]
-        .into_iter()
-        .filter_map(|(k, sign)| (1..=50).map(|i| i as f64 / 100.0).find(|f| rects_gap(a, &cut(k, sign, f * b.2[k])) >= gap).map(|f| (f, cut(k, sign, f * b.2[k]))))
-        .min_by(|x, y| x.0.total_cmp(&y.0))
-        .map(|x| x.1)
-}
-
-/// 장면 줄: 물체(at 에 놓인 것) + 둘레 물체. 물체와 겹치는 둘레 상자는 겹친 끝만 자르고, 반 넘게 겹치는 것(밑에 깔린 종이 · 잘못 합쳐진 상자)은 빼고 그 번호를 돌려준다
-fn scene(o: &Obj, shape: &str, at: [f64; 2], objs: &[Obj], pad: f64) -> (String, Vec<String>) {
-    let h = (o.top - kin::DESK_Z).max(0.008);
-    let r = 0.5 * o.len.max(o.wid);
-    let mut s = match shape {
-        // 상자는 5–95 % 점: 고리는 벽 가운데 지름에 가깝다
-        "ring" => format!("cup {:.4} {:.4} {:.4} {h:.4} {WALL} 230 230 225 0 target\n", at[0], at[1], 0.5 * (o.len + o.wid) + WALL),
-        "cyl" => format!("cyl {:.4} {:.4} {:.4} {:.4} {:.4} {h:.4} 230 230 225 0 target\n", at[0], at[1], o.yaw, o.len, o.wid),
-        _ => format!("box {:.4} {:.4} {:.4} {:.4} {:.4} {h:.4} 230 230 225 0 target\n", at[0], at[1], o.yaw, o.len, o.wid),
-    };
-    let mut skipped = vec![];
-    for b in objs.iter().filter(|b| b.id != o.id) {
-        // 겹친다고 통째로 빼면, 옮기며 쳐도 모른다(실물 2026-12-22: 튜브가 옆의 면도기 · 테이프를 두 번 밀고 감). 단단한 두 물체는
-        // 겹칠 수 없으니 겹친 끝만 잘라 남기고, 반 넘게 잘리는 것(밑에 깔린 종이 · 잘못 합쳐진 상자)만 뺀다
-        let me = (at, o.yaw, if shape == "ring" { [2.0 * r, 2.0 * r] } else { [o.len, o.wid] });
-        let Some(cut) = trimmed(&me, (b.c, b.yaw, [b.len.max(0.005), b.wid.max(0.005)]), JITTER + 0.002) else {
-            skipped.push(format!("O{} {}", b.id, b.name));
+/// 검사할 것들: 대상, 둘레 물체와 그 번호, 뺀 둘레 물체의 이름. 둘레 물체는 대상과 겹친 쪽만 잘리고, 반 넘게 잘리는 것(밑에 깔린 종이 ·
+/// 잘못 합쳐진 물체)은 뺀다. pad(m) 만큼 부풀린다
+fn scene<'a>(o: &Obj, objs: &'a [Obj], pad: f64) -> Option<(MeshObj, Vec<(&'a Obj, Vec<Vec<V3>>)>, Vec<String>)> {
+    let name = |b: &Obj| format!("O{} {}", b.id, b.name);
+    let near: Vec<&Obj> = objs.iter().filter(|b| b.id != o.id).collect();
+    let (me, them) = rayon::join(|| solid::solid(o, "target"), || near.par_iter().map(|b| solid::solid(b, "other")).collect::<Vec<_>>());
+    let me = me?;
+    let (mut keep, mut skipped) = (vec![], vec![]);
+    for (b, m) in near.into_iter().zip(them) {
+        let Some(m) = m else { continue };
+        let (p, share) = solid::trimmed(&m.parts, &me.parts, JITTER + 0.002);
+        if share < 0.5 {
+            skipped.push(name(b));
             continue;
-        };
-        let (c, _, [len, wid]) = trimmed(&me, (cut.0, cut.1, cut.2.map(|x| x + 2.0 * pad)), JITTER + 0.002).unwrap_or(cut);
-        s += &format!("box {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} 128 128 128 0 other{}\n", c[0], c[1], b.yaw, len, wid, (b.top - kin::DESK_Z).max(0.005), b.id);
+        }
+        let p = if pad > 0.0 { solid::trimmed(&p.iter().map(|q| solid::grown(q, pad)).collect::<Vec<_>>(), &me.parts, JITTER + 0.002).0 } else { p };
+        keep.push((b, p));
     }
-    (s, skipped)
+    Some((me, keep, skipped))
 }
 
 /// 집게 끝이 자리 p, 방향 r 이 되는 팔 관절(감쇠 최소제곱, 방향은 KEEP m/rad 만큼 약하게): (틱, 자리 오차 m)
@@ -530,11 +482,6 @@ fn live(mem: &Path) -> Result<Vec<Obj>, String> {
     Ok(objs.into_iter().filter(|o| !matches!(o.state.as_str(), "gone" | "carried" | "held")).collect())
 }
 
-/// 장면 물체의 (조각 가운데, 볼록 조각들(가운데 기준)): 고리는 벽 조각, 상자 · 원기둥은 꼭짓점 전체가 볼록 하나
-fn pieces(o: &crate::sim::MeshObj) -> (V3, Vec<Vec<V3>>) {
-    crate::phys::hull_pieces(o)
-}
-
 /// 단계별 걸린 시간(ms)
 struct Laps {
     t: Instant,
@@ -614,6 +561,20 @@ fn sweep_path(robot: &Robot, w: &[Way], rest_near: i32) -> (pp::Path6, Vec<Strin
     (p, names)
 }
 
+/// 옮기기 한 번의 상태와 동작을 폴더에 남긴다(학습 데이터): 물체마다 지도가 준 메시(팔 틀, m)와 자리, 시작 관절, 목표, 시각을 단 경유점.
+/// 한 일의 결과는 같은 폴더의 result.json
+fn record(dir: &Path, start: &[f64; 6], objs: &[Obj], o: &Obj, to: [f64; 2], turn: f64, w: &[Way]) {
+    let mesh = |b: &Obj| -> Value {
+        let (f, t) = (format!("O{}.ply", b.id), solid::faces(b));
+        let ok = !t.is_empty() && std::fs::write(dir.join(&f), solid::ply(&t)).is_ok();
+        json!({"id": b.id, "name": b.name, "mesh": ok.then_some(f), "shape_from": if b.tris.is_empty() { "points" } else { "mesh" }, "center_m": b.c, "photos": b.n_obs})
+    };
+    let v = json!({"format": "pam-move-1", "unix": crate::source::now(), "frame": "arm base, m; desk top at desk_z", "desk_z": kin::DESK_Z,
+        "objects": objs.iter().map(mesh).collect::<Vec<_>>(), "start_ticks": start, "target": o.id, "goal_m": to, "goal_turn_deg": turn,
+        "waypoints": timed(start, w).iter().zip(w).map(|((t, q), x)| json!({"name": x.0, "t": t, "ticks": q})).collect::<Vec<_>>()});
+    let _ = std::fs::write(dir.join("state.json"), v.to_string());
+}
+
 /// 한 번 옮기기가 끝나고 팔이 할 일
 #[derive(Clone, Copy, Default)]
 struct After {
@@ -652,7 +613,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     let mut laps = Laps { t: t0, ms: Default::default() };
     let opt = |k: &str| v.iter().position(|a| a == k).map(|i| i + 1);
     let usage = |e: String| fail("find", e, USAGE);
-    check_args(v, &["--to", "--shape", "--mem", "--arm", "--tries"], &["--go"]).map_err(usage)?;
+    check_args(v, &["--to", "--mem", "--arm", "--tries"], &["--go"]).map_err(usage)?;
     let num = |i: usize| v.get(i).and_then(|x| x.parse::<f64>().ok()).map(|x| x / 1e3);
     let to = opt("--to").and_then(|i| Some([num(i)?, num(i + 1)?])).ok_or_else(|| usage("--to <x mm> <y mm> is missing".into()))?;
     let what: Vec<&str> = v[1..].iter().take_while(|a| !a.starts_with("--")).map(String::as_str).collect();
@@ -661,12 +622,8 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     let objs = with_puts(live(&mem).map_err(|e| fail("find", e, "start the live map (pam-arm live) or give --mem <folder>"))?, puts);
     let o = find(&objs, &what).map_err(usage)?;
     let from = [o.c[0], o.c[1]];
-    let shape = opt("--shape").and_then(|i| v.get(i)).map_or_else(|| shape_of(o), String::as_str);
-    if !["ring", "box", "cyl"].contains(&shape) {
-        return Err(usage(format!("--shape {shape}: ring, box or cyl")));
-    }
     let arm = ArmAddr::from_args(v, crate::source::REAL_ARM).map_err(usage)?;
-        let mut robot = kin::load(robot_xml).map_err(usage)?;
+    let mut robot = kin::load(robot_xml).map_err(usage)?;
     robot.apply_calib(&crate::calib::default_path()).map_err(usage)?;
     // 계획만 할 때 서보 서버가 없으면 쉬는 자세에서 시작하는 것으로 본다
     let (start, start_from) = match arm.state() {
@@ -676,16 +633,8 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     };
     laps.lap("load");
 
-    // 장면: drive 장면 글과 같은 줄(재현용으로 scene.txt 에 남긴다)
-    let (sc, skipped) = scene(o, shape, from, &objs, pad);
+    let (me, others, skipped) = scene(o, &objs, pad).ok_or_else(|| fail("find", format!("O{} {} has no shape on the map yet", o.id, o.name), "let the camera see it from more places (pam-arm sweep --go), then retry"))?;
     let q_hover = model_q(&robot, &HOVER);
-    let scene_txt = dir.join("scene.txt");
-    std::fs::write(&scene_txt, format!("q {}\n{sc}", q_hover.map(|x| format!("{x:.6}")).join(" "))).map_err(|e| fail("plan", e.to_string(), "run it from the repository folder"))?;
-    let mut sc = crate::sim::load_scene(&scene_txt).map_err(|e| fail("plan", e, "check the memory objects"))?;
-    // 상자 · 원기둥은 볼록: 꼭짓점 전체를 조각 하나로(볼록 분해를 거치지 않음)
-    for m in sc.objs.iter_mut().filter(|m| m.parts.is_empty()) {
-        m.parts = vec![m.vertices().collect()];
-    }
     laps.lap("scene");
     let cache = PathBuf::from("data/cache");
     let (jm, fresh) = crate::drive::jaw_cached(robot_xml, &crate::calib::default_path(), &cache).map_err(|e| fail("plan", e, "check the robot model (kin/so101)"))?;
@@ -694,7 +643,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     // 후보: drive grasps 와 같은 모델(관절 영점 보정 없음) · 같은 씨앗(장면 q = 책상 위 자세)
     let mut r0 = robot.clone();
     r0.joint_offset = [0.0; 6];
-    let (all, rejected) = crate::drive::grasps_of(&sc.objs[0], &r0, &jm, &q_hover, N_CAND, &TILTS);
+    let (all, rejected) = crate::drive::grasps_of(&me, &r0, &jm, &q_hover, N_CAND, &TILTS);
     let unreached = all.len();
     let cands: Vec<Value> = all.into_iter().filter(|c| c["pre"]["q_deg"].is_array() && c["q_deg"].is_array()).collect();
     let unreached = unreached - cands.len();
@@ -706,7 +655,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     for ((c, turn), w) in jobs.iter().zip(got) {
         if let Some(w) = w {
             let t = timed(&HOVER, &w).last().unwrap().0;
-            let (askew, off) = if shape == "box" { askew(c, o) } else { (0.0, 0.0) };
+            let (askew, off) = askew(c, o);
             plans.push((t + turn.abs() / 30.0 + askew / ASKEW_PER_S + off * 1e3 / OFF_PER_S, json!({"id": c["id"], "kind": c["kind"], "tilt_deg": c["tilt_deg"], "turn_deg": turn, "askew_deg": askew.round(), "off_center_mm": (off * 1e3).round(), "close_dir": c["close_dir"], "margin_mm": c["margin_mm"]}), w));
         }
     }
@@ -719,7 +668,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
                 o.len * 1e3,
                 o.wid * 1e3,
                 (from[0] - 0.0388).hypot(from[1]) * 1e3
-            ), "another --to, or --shape ring|box|cyl if the shape was guessed wrong"));
+            ), "another --to, or let the camera see the object from more places (pam-arm sweep --go)"));
     }
     plans.sort_by(|a, b| a.0.total_cmp(&b.0));
     laps.lap("ways");
@@ -727,25 +676,20 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     // 검사 장면: 0 = 대상(지금 자리), 1 = 놓인 대상(회전마다 옮김), 2.. = 둘레 물체
     let model = pp::model_file(robot_xml, &cache).map_err(|e| fail("plan", e, "check the robot model (kin/so101)"))?;
     let mut pl = pp::Planner::open(&model, ncpu, kin::DESK_Z).map_err(|e| fail("plan", e, "rebuild pam-arm"))?;
-    let (c0, tp) = pieces(&sc.objs[0]);
-    let add = |pl: &mut pp::Planner, name: &str, m: &crate::sim::MeshObj| {
-        let (c, p) = pieces(m);
-        pl.add(name, &p, c, 0.0)
-    };
+    let (c0, tp) = crate::phys::hull_pieces(&me);
     let bad = |e: String| fail("plan", e, "check the memory objects");
     pl.add(&format!("O{} {}", o.id, o.name), &tp, c0, 0.0).map_err(bad)?;
     pl.add(&format!("O{} {} (placed)", o.id, o.name), &tp, c0, 0.0).map_err(bad)?;
-    let others: Vec<&Obj> = objs.iter().filter(|b| b.id != o.id && !skipped.contains(&format!("O{} {}", b.id, b.name))).collect();
     // 쉬는 집게 끝에서 가장자리가 REST_NEAR 안인 물체 하나(가장 가까운 것, 옮길 대상 = 0 도 포함: 쉬는 집게 옆 물체를 옮길 때)
     let rest_tip = robot.tcp(&model_q(&robot, &REST)).p;
     let rest_near = std::iter::once((0, o))
-        .chain(others.iter().enumerate().map(|(k, b)| (k as i32 + 2, *b)))
+        .chain(others.iter().enumerate().map(|(k, b)| (k as i32 + 2, b.0)))
         .map(|(k, b)| (k, (b.c[0] - rest_tip[0]).hypot(b.c[1] - rest_tip[1]) - b.len.max(b.wid) / 2.0))
         .filter(|x| x.1 < REST_NEAR)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map_or(-1, |x| x.0);
-    for (m, b) in sc.objs[1..].iter().zip(&others) {
-        add(&mut pl, &format!("O{} {}", b.id, b.name), m).map_err(bad)?;
+    for (b, p) in &others {
+        pl.add(&format!("O{} {}", b.id, b.name), p, [0.0; 3], 0.0).map_err(bad)?;
     }
     let placed = |turn: f64| -> V3 {
         let (s, c) = turn.to_radians().sin_cos();
@@ -878,7 +822,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     })
     .last()
     .map_or(0.0, |x| x.0);
-    let mut out = json!({"ok": true, "object": format!("O{} {}", o.id, o.name), "shape": shape, "from_mm": from.map(|x| (x * 1e3).round()), "to_mm": to.map(|x| (x * 1e3).round()), "grasp": grasp,
+    let mut out = json!({"ok": true, "object": format!("O{} {}", o.id, o.name), "shape_from": if o.tris.is_empty() { "points" } else { "mesh" }, "from_mm": from.map(|x| (x * 1e3).round()), "to_mm": to.map(|x| (x * 1e3).round()), "grasp": grasp,
         "clearance_mm": (r.min_clearance * 1e4).round() / 10.0, "closest": format!("{} / {} on {}", r.arm_part, pl.name(r.who), paths[i].1.get(r.segment.max(0) as usize).map_or("", |s| s.as_str())), "shaken_ok": format!("{}/4 (geometric)", shaken[i]), "plans_checked": plans.len(), "start_touching": r.start_overlap, "ignored_neighbours": skipped, "room_mm": pad * 1e3,
         "start": start_from, "motion_s": (total * 10.0).round() / 10.0, "plan_s": (plan_ms / 100.0).round() / 10.0, "plan_ms": plan_ms, "stages_ms": Value::Object(laps.ms)});
     if !go {
@@ -894,6 +838,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     let stop = |s: &str, e: String| fail(s, e, "the arm stands where it stopped with torque on; look at the photo, then pam-arm rest");
     let k = |n: &str| w.iter().position(|x| x.0 == n).unwrap();
     let f = full(w);
+    record(dir, &start, &objs, o, to, plans[i].1["turn_deg"].as_f64().unwrap_or(0.0), &f);
     let act = send(&arm, &f[..f.len() - w.len() + k("down") + 1], false, None).map_err(|e| stop("approach", e))?;
     // 처짐을 바로잡은 명령을 닫고 머무는 동안에도 그대로 건다(원래 명령으로 돌아가면 다시 처진다)
     let (down, sag_down) = unsag(&arm, &w[k("down")].1, &act).map_err(|e| stop("approach", e))?;
@@ -935,7 +880,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     send(&arm, &w[k("above")..], false, Some(o.id)).map_err(|e| stop("carry", e))?;
     out["put_down_unix"] = json!(crate::source::now());
     let turn = plans[i].1["turn_deg"].as_f64().unwrap_or(0.0);
-    puts.push(Put { was: o.clone(), now: Obj { c: to, yaw: o.yaw + turn.to_radians(), ..o.clone() }, t: crate::source::now(), look });
+    puts.push(Put { was: o.clone(), now: o.moved(to, turn.to_radians()), t: crate::source::now(), look });
     // 새 자리를 바라보며 머문 뒤 쉬러 감. 다음 작업이 있으면 물러난 그 자리에서 바로 이어 간다
     if !after.stay {
         send(&arm, &after_ways(look), true, None).map_err(|e| stop("home", e))?;
@@ -1209,8 +1154,8 @@ fn sweep_job(v: &[String], robot_xml: &Path, t0: Instant) -> Result<Value, Value
     let tip = robot.tcp(&model_q(&robot, &REST)).p;
     let mut near = (-1, REST_NEAR);
     for o in &objs {
-        let h = (o.top - kin::DESK_Z).max(0.002) / 2.0;
-        let k = pl.add_box(&format!("O{} {}", o.id, o.name), [o.len / 2.0, o.wid / 2.0, h], [o.c[0], o.c[1], kin::DESK_Z + h], o.yaw).map_err(bad)?;
+        let Some(m) = solid::solid(o, "other") else { continue };
+        let k = pl.add(&format!("O{} {}", o.id, o.name), &m.parts, [0.0; 3], 0.0).map_err(bad)?;
         let d = (o.c[0] - tip[0]).hypot(o.c[1] - tip[1]) - o.len.max(o.wid) / 2.0;
         if d < near.1 {
             near = (k, d);
@@ -1235,7 +1180,10 @@ fn sweep_job(v: &[String], robot_xml: &Path, t0: Instant) -> Result<Value, Value
             from = k + 1;
         }
         send(&arm, &w[from..], true, None).map_err(stopped)?;
-        let list: Vec<Value> = live(&mem).unwrap_or_default().iter().map(|o| json!({"object": format!("O{} {}", o.id, o.name), "place_mm": [(o.c[0] * 1e3).round(), (o.c[1] * 1e3).round()]})).collect();
+        let objs = live(&mem).unwrap_or_default();
+        // 메시를 미리 나눠 둔다: 바로 이어질 옮기기의 계획이 기다리지 않게
+        objs.par_iter().for_each(|o| drop(solid::solid(o, "")));
+        let list: Vec<Value> = objs.iter().map(|o| json!({"object": format!("O{} {}", o.id, o.name), "place_mm": [(o.c[0] * 1e3).round(), (o.c[1] * 1e3).round()]})).collect();
         r["objects"] = json!(list);
         r["total_s"] = json!(r1(t0.elapsed().as_secs_f64()));
     }
@@ -1309,8 +1257,8 @@ mod tests {
         let v = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
         assert!(only_arm(&v("rest")).is_ok() && only_arm(&v("rest --arm 127.0.0.1:17755")).is_ok());
         assert!(only_arm(&v("rest --hlep")).is_err() && only_arm(&v("rest help")).is_err() && only_arm(&v("grip-cal --dry")).is_err());
-        assert!(check_args(&v("move O1 --to 300 100 --shpae ring --go"), &["--to", "--shape", "--mem", "--arm"], &["--go"]).is_err());
-        assert!(check_args(&v("move O1 --to 300 -100 --go"), &["--to", "--shape", "--mem", "--arm"], &["--go"]).is_ok());
+        assert!(check_args(&v("move O1 --to 300 100 --shpae ring --go"), &["--to", "--mem", "--arm"], &["--go"]).is_err());
+        assert!(check_args(&v("move O1 --to 300 -100 --go"), &["--to", "--mem", "--arm"], &["--go"]).is_ok());
     }
 
     /// --then 으로 나눈 작업마다 제 인자와 함께 쓰는 인자를 받는다
@@ -1318,8 +1266,8 @@ mod tests {
     fn then_splits_tasks_and_shares_options() {
         let v = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
         let j = |t: &[String]| t.join(" ");
-        let t = tasks(&v("move O3 --to 225 50 --then tape --to 340 -14 --shape ring --go --mem d --then 300 200 --to 1 2"));
-        assert_eq!(t.iter().map(|t| j(t)).collect::<Vec<_>>(), ["move O3 --to 225 50 --go --mem d", "move tape --to 340 -14 --shape ring --go --mem d", "move 300 200 --to 1 2 --go --mem d"]);
+        let t = tasks(&v("move O3 --to 225 50 --then tape --to 340 -14 --go --mem d --then 300 200 --to 1 2"));
+        assert_eq!(t.iter().map(|t| j(t)).collect::<Vec<_>>(), ["move O3 --to 225 50 --go --mem d", "move tape --to 340 -14 --go --mem d", "move 300 200 --to 1 2 --go --mem d"]);
         assert_eq!(tasks(&v("move O1 --to 3 4")).len(), 1);
     }
 
@@ -1348,35 +1296,6 @@ mod tests {
         let twin = [o[0].clone(), Obj { n_obs: 9, ..obj(29, "tape", [0.375, 0.16], 0.08, 0.08) }];
         assert_eq!(find(&twin, &["tape"]).unwrap().id, 29);
         assert!(find(&o, &["cup"]).err().unwrap().contains("O23 tape"));
-    }
-
-    #[test]
-    fn scene_drops_what_lies_under_the_target() {
-        let o = [obj(1, "tape", [0.37, 0.16], 0.08, 0.08), obj(2, "paper", [0.36, 0.13], 0.1, 0.1), obj(3, "book", [0.15, 0.2], 0.1, 0.1)];
-        let (s, skip) = scene(&o[0], shape_of(&o[0]), o[0].c, &o, 0.0);
-        assert_eq!(skip, ["O2 paper"]);
-        assert!(s.starts_with("cup 0.3700 0.1600 0.0890") && s.contains("other3") && !s.contains("other2"), "{s}");
-    }
-
-    /// 긴 튜브 옆 60 mm 에 떨어져 있는 것은 검사에 남는다(실물에서 빠져 있어 밀고 간 것)
-    #[test]
-    fn scene_keeps_neighbours_beside_a_long_object() {
-        let o = [obj(6, "tube", [0.21, 0.085], 0.20, 0.022), obj(12, "razor", [0.21, 0.165], 0.03, 0.08), obj(4, "sheet", [0.28, 0.09], 0.05, 0.05)];
-        let (s, skip) = scene(&o[0], "box", o[0].c, &o, 0.0);
-        assert_eq!(skip, ["O4 sheet"]);
-        assert!(s.contains("other12"), "{s}");
-        // 여유를 두면 이웃만 커지고 빠지는 것은 같다
-        let (p, skip) = scene(&o[0], "box", o[0].c, &o, ROOM);
-        assert_eq!(skip, ["O4 sheet"]);
-        let area = |s: &str| s.lines().find(|l| l.ends_with("other12")).map(|l| l.split(' ').collect::<Vec<_>>()).map(|w| w[4].parse::<f64>().unwrap() * w[5].parse::<f64>().unwrap()).unwrap();
-        assert!(area(&p) > 1.3 * area(&s), "{p}");
-        assert!((rects_gap(&([0.0, 0.0], 0.0, [0.2, 0.02]), &([0.0, 0.05], 1.5707963, [0.04, 0.1])) - 0.02).abs() < 1e-6);
-        // 두 번째로 민 때의 값: 튜브 네모와 끝이 겹친 면도기도 거의 그대로 남는다
-        let tube = ([0.2211, 0.0813], 0.3135, [0.2260, 0.0397]);
-        let razor = ([0.3034, 0.2031], 1.3073, [0.1443, 0.0491]);
-        assert!(rects_gap(&tube, &razor) < 0.009);
-        let r = trimmed(&tube, razor, 0.009).unwrap();
-        assert!(rects_gap(&tube, &r) >= 0.009 && r.2[0] * r.2[1] > 0.7 * razor.2[0] * razor.2[1], "{r:?}");
     }
 
     #[test]

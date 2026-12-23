@@ -14,7 +14,7 @@
 //! - 입출력: 명령 한 줄(JSON 객체 또는 배열 = 차례로) → 답 한 줄(JSON). 표준 입력 또는 `--port` TCP(127.0.0.1), `pam-arm drive-send` 가 보내고 찍는다.
 //! 단위: 길이 mm, 각 deg(`config units rad`), 시간 s. 좌표 = 팔 받침(x 앞, y 왼쪽, z 위), 책상 윗면 z = −15 mm.
 mod fast;
-mod geom;
+pub(crate) mod geom;
 mod liquid;
 
 use crate::{act, grip, held, phys, sim};

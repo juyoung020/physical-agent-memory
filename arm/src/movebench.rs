@@ -166,9 +166,8 @@ impl Rig {
     fn carry(&self, o: &Obj, to: [f64; 2]) -> Result<(f64, f64), String> {
         let t0 = source::now();
         let mm = |x: f64| format!("{:.1}", x * 1e3);
-        let shape = if o.shape == "cup" { "ring" } else { &o.shape };
         let r = Command::new(&self.me)
-            .args(["move", &mm(o.xy[0]), &mm(o.xy[1]), "--to", &mm(to[0]), &mm(to[1]), "--shape", shape, "--arm", &self.base, "--go", "--mem"])
+            .args(["move", &mm(o.xy[0]), &mm(o.xy[1]), "--to", &mm(to[0]), &mm(to[1]), "--arm", &self.base, "--go", "--mem"])
             .arg(&self.mem)
             .stdin(Stdio::null())
             .stderr(Stdio::inherit())

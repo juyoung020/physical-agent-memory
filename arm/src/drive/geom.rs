@@ -154,8 +154,14 @@ fn directions(n: usize) -> Vec<V3> {
     d
 }
 
-/// 3 차원 볼록 껍질(점 하나씩 더하기): 바깥 법선 단위 면 평면 (n, h). 점이 한 평면에 몰리면 None
+/// 볼록 껍질의 바깥 법선 단위 면 평면 (n, h)
 fn hull3d(p: &[V3]) -> Option<Vec<(V3, f64)>> {
+    let f = hull_faces(p)?;
+    Some(f.iter().map(|t| { let m = kin::unit(kin::cross(kin::sub(t[1], t[0]), kin::sub(t[2], t[0]))); (m, kin::dot(m, t[0])) }).collect())
+}
+
+/// 3 차원 볼록 껍질(점 하나씩 더하기)의 면(바깥으로 감김). 점이 한 평면에 몰리면 None
+pub fn hull_faces(p: &[V3]) -> Option<Vec<[V3; 3]>> {
     let n = p.len();
     if n < 4 {
         return None;
@@ -215,15 +221,7 @@ fn hull3d(p: &[V3]) -> Option<Vec<(V3, f64)>> {
             faces.push([a, b, k]);
         }
     }
-    Some(
-        faces
-            .iter()
-            .map(|f| {
-                let m = kin::unit(kin::cross(kin::sub(p[f[1]], p[f[0]]), kin::sub(p[f[2]], p[f[0]])));
-                (m, kin::dot(m, p[f[0]]))
-            })
-            .collect(),
-    )
+    Some(faces.iter().map(|f| f.map(|i| p[i])).collect())
 }
 
 impl Piece {

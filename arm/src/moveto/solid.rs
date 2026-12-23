@@ -1,0 +1,177 @@
+//! 물체의 입체 모양: 지도의 메시를 그대로 쓴다. 집을 곳은 면에서, 충돌은 메시를 나눈 볼록 조각에서 본다.
+//! 메시가 아직 없는 물체(본 점이 적음)는 본 점과 그 책상 그림자를 감싼 볼록 껍질.
+use crate::act::Obj;
+use crate::sim::MeshObj;
+use kin::V3;
+
+/// 두 조각의 틈을 보는 가로 방향 수(반 바퀴가 아니라 한 바퀴)
+const DIRS: usize = 32;
+/// 자르거나 부풀린 조각에 남기는 점: 이만큼의 방향에서 가장 먼 점들
+const KEEP: usize = 96;
+
+/// 물체의 닫힌 면(팔 틀, m). 책상 아래로 내려간 것은 책상에 맞춘다(지도의 밑면은 몇 mm 낮다)
+pub fn faces(o: &Obj) -> Vec<[V3; 3]> {
+    if !o.tris.is_empty() {
+        return o.tris.iter().map(|t| t.map(|p| [p[0], p[1], p[2].max(kin::DESK_Z)])).collect();
+    }
+    let mut p: Vec<V3> = o.outline.iter().map(|q| [o.c[0] + q[0], o.c[1] + q[1], o.top]).collect();
+    p.extend(p.clone().iter().map(|q| [q[0], q[1], kin::DESK_Z]));
+    crate::drive::geom::hull_faces(&far(&p, KEEP)).unwrap_or_default()
+}
+
+/// 물체 하나 → 집기 · 충돌 검사에 쓸 것. 메시가 없고 점도 모자라면 None
+pub fn solid(o: &Obj, name: &str) -> Option<MeshObj> {
+    let t = faces(o);
+    if t.len() < 4 {
+        return None;
+    }
+    let parts = if o.tris.is_empty() { vec![t.iter().flatten().copied().collect()] } else { crate::phys::mesh_pieces(&t) };
+    (!parts.is_empty()).then(|| MeshObj::solid(name, t, parts))
+}
+
+/// 여러 방향에서 가장 먼 점만(볼록 껍질은 거의 그대로)
+fn far(p: &[V3], n: usize) -> Vec<V3> {
+    if p.len() <= n {
+        return p.to_vec();
+    }
+    let mut ix: Vec<usize> = (0..n)
+        .filter_map(|k| {
+            let z = 1.0 - (2.0 * k as f64 + 1.0) / n as f64;
+            let (r, a) = ((1.0 - z * z).sqrt(), 2.399963 * k as f64);
+            let d = [r * a.cos(), r * a.sin(), z];
+            (0..p.len()).max_by(|&i, &j| kin::dot(p[i], d).total_cmp(&kin::dot(p[j], d)))
+        })
+        .collect();
+    ix.sort_unstable();
+    ix.dedup();
+    ix.into_iter().map(|i| p[i]).collect()
+}
+
+fn dir(k: usize) -> [f64; 2] {
+    let a = std::f64::consts::TAU * k as f64 / DIRS as f64;
+    [a.cos(), a.sin()]
+}
+
+/// 가로 방향마다 가장 먼 거리
+fn reach(p: &[V3]) -> [f64; DIRS] {
+    std::array::from_fn(|k| {
+        let n = dir(k);
+        p.iter().map(|q| q[0] * n[0] + q[1] * n[1]).fold(f64::NEG_INFINITY, f64::max)
+    })
+}
+
+/// 둘레 물체의 조각들을 대상의 조각들에서 가로로 gap(m) 넘게 떨어지게, 겹친 쪽만 잘라 낸 것과 남은 크기의 몫.
+/// 지도의 두 물체는 가장자리가 몇 mm 겹칠 수 있다: 통째로 빼면 옮기며 쳐도 모르고(실물 2026-12-22: 튜브가 옆의 면도기 · 테이프를 두 번 밀고 감),
+/// 그대로 두면 집으러 갈 길이 없다
+pub fn trimmed(of: &[Vec<V3>], from: &[Vec<V3>], gap: f64) -> (Vec<Vec<V3>>, f64) {
+    let t: Vec<[f64; DIRS]> = from.iter().map(|p| reach(p)).collect();
+    let size = |p: &[V3]| {
+        let r = reach(p);
+        (0..DIRS / 4).map(|k| (r[k] + r[k + DIRS / 2]).max(1e-4) * (r[k + DIRS / 4] + r[k + 3 * DIRS / 4]).max(1e-4)).fold(f64::INFINITY, f64::min)
+    };
+    let (mut all, mut kept) = (0.0, 0.0);
+    let mut out = vec![];
+    for p in of {
+        let s0 = size(p);
+        all += s0;
+        let mut p = p.clone();
+        for t in &t {
+            if p.is_empty() {
+                break;
+            }
+            // 방향 n 에서의 틈 = p 의 가장 가까운 점 − t 의 가장 먼 점. 가장 넓은 방향으로 자르면 가장 덜 잘린다
+            let r = reach(&p);
+            let (k, sep) = (0..DIRS).map(|k| (k, -r[(k + DIRS / 2) % DIRS] - t[k])).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+            if sep < gap {
+                p = far(&cut(&p, dir(k), t[k] + gap), KEEP);
+            }
+        }
+        if p.len() >= 4 {
+            kept += size(&p).min(s0);
+            out.push(p);
+        }
+    }
+    (out, kept / all.max(1e-12))
+}
+
+/// 볼록 조각에서 n·x ≥ h 인 쪽(잘린 면의 점은 안팎 점을 잇는 선에서)
+fn cut(p: &[V3], n: [f64; 2], h: f64) -> Vec<V3> {
+    let d = |q: &V3| q[0] * n[0] + q[1] * n[1] - h;
+    let (inn, out): (Vec<V3>, Vec<V3>) = p.iter().copied().partition(|q| d(q) >= 0.0);
+    let mut r = inn.clone();
+    for a in &inn {
+        for b in &out {
+            let s = d(a) / (d(a) - d(b));
+            r.push(std::array::from_fn(|k| a[k] + s * (b[k] - a[k])));
+        }
+    }
+    r
+}
+
+/// 조각을 가로로 pad(m) 부풀림
+pub fn grown(p: &[V3], pad: f64) -> Vec<V3> {
+    let q: Vec<V3> = p.iter().flat_map(|q| (0..8).map(move |k| { let n = dir(k * DIRS / 8); [q[0] + pad * n[0], q[1] + pad * n[1], q[2]] })).collect();
+    far(&q, KEEP)
+}
+
+/// 메시를 PLY 글로(팔 틀, m): 옮기기 기록의 물체 상태
+pub fn ply(t: &[[V3; 3]]) -> Vec<u8> {
+    let mut b = format!("ply\nformat binary_little_endian 1.0\nelement vertex {}\nproperty float x\nproperty float y\nproperty float z\nelement face {}\nproperty list uchar int vertex_indices\nend_header\n", 3 * t.len(), t.len()).into_bytes();
+    t.iter().flatten().flatten().for_each(|x| b.extend((*x as f32).to_le_bytes()));
+    (0..t.len() as i32).for_each(|i| {
+        b.push(3);
+        (0..3).for_each(|k| b.extend((3 * i + k).to_le_bytes()));
+    });
+    b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(c: [f64; 2], l: f64, w: f64) -> Vec<V3> {
+        (0..8).map(|k| [c[0] + if k & 1 > 0 { l } else { -l } / 2.0, c[1] + if k & 2 > 0 { w } else { -w } / 2.0, if k & 4 > 0 { 0.03 } else { kin::DESK_Z }]).collect()
+    }
+
+    /// 겹친 끝만 잘리고, 떨어진 것은 그대로, 밑에 깔린 것은 거의 다 잘린다
+    #[test]
+    fn neighbours_lose_only_what_overlaps() {
+        let tube = [block([0.21, 0.085], 0.20, 0.022)];
+        let (far_, k) = trimmed(&[block([0.21, 0.165], 0.03, 0.08)], &tube, 0.009);
+        assert!(k > 0.999 && far_[0].len() == 8);
+        let (near, k) = trimmed(&[block([0.21, 0.130], 0.03, 0.08)], &tube, 0.009);
+        let y = near[0].iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        assert!((y - (0.096 + 0.009)).abs() < 1e-6 && k > 0.7 && k < 1.0, "{y} {k}");
+        let (_, k) = trimmed(&[block([0.25, 0.09], 0.05, 0.05)], &tube, 0.009);
+        assert!(k < 0.5, "{k}");
+        let g = grown(&near[0], 0.01);
+        assert!((reach(&g)[0] - reach(&near[0])[0] - 0.01).abs() < 1e-9);
+    }
+
+    /// 고리 메시는 속이 빈 채로 조각나고, 점만 있는 물체는 껍질이 된다
+    #[test]
+    fn a_ring_stays_hollow_and_points_get_a_hull() {
+        let (ro, ri, n) = (0.045, 0.034, 48);
+        let at = |r: f64, k: usize, z: f64| -> V3 { let a = std::f64::consts::TAU * (k % n) as f64 / n as f64; [0.3 + r * a.cos(), 0.1 + r * a.sin(), z] };
+        let (z0, z1) = (kin::DESK_Z, kin::DESK_Z + 0.04);
+        let mut t = vec![];
+        let mut quad = |a: V3, b: V3, c: V3, d: V3| t.extend([[a, b, c], [a, c, d]]);
+        for k in 0..n {
+            quad(at(ro, k, z0), at(ro, k + 1, z0), at(ro, k + 1, z1), at(ro, k, z1));
+            quad(at(ri, k + 1, z0), at(ri, k, z0), at(ri, k, z1), at(ri, k + 1, z1));
+            quad(at(ro, k, z1), at(ro, k + 1, z1), at(ri, k + 1, z1), at(ri, k, z1));
+            quad(at(ri, k, z0), at(ri, k + 1, z0), at(ro, k + 1, z0), at(ro, k, z0));
+        }
+        let ring = Obj { tris: t, ..Default::default() };
+        let m = solid(&ring, "O1 thing").unwrap();
+        // 가운데 1 cm 는 어느 조각에도 덮이지 않는다
+        for p in &m.parts {
+            let q: Vec<V3> = p.iter().map(|q| [q[0] - 0.3, q[1] - 0.1, q[2]]).collect();
+            assert!(reach(&q).iter().any(|r| *r < -0.01), "{q:?}");
+        }
+        let pts = Obj { c: [0.2, 0.0], top: 0.0, outline: (0..40).map(|k| [0.02 * (k as f64).cos(), 0.01 * (k as f64).sin()]).collect(), ..Default::default() };
+        let s = solid(&pts, "O2 screw").unwrap();
+        assert!(s.parts.len() == 1 && s.extent[0] > 0.035 && s.extent[2] > 0.014);
+        assert!(solid(&Obj::default(), "nothing").is_none());
+    }
+}
