@@ -13,13 +13,14 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const HELP: &str = "pam-arm rl on focus|pick <O<id>|name|x y> [--mem <memory folder>] [--arm host:port] [--weights <file>] [--secs s] [--go]
+pub const HELP: &str = "pam-arm rl on focus|pick <O<id>|name|x y> [--mem <memory folder>] [--arm host:port] [--weights <file>] [--secs s] [--tries n] [--go]
 pam-arm rl off       turn the running policy off: the arm stops where it is and keeps its torque
 pam-arm rl status    which policy runs, on what, and how the last one ended
 
   Turns a learned policy on for one object and answers in one JSON line when it is off again (reached, time over, rl off, or stopped for safety).
   focus: turns the wrist camera to the object and stops with it in the middle of the picture at a distance that fits its size. The jaws do not move.
   pick: grasps the object and lifts it 5 cm (15 to 30 cm from the base, within 49 degrees of straight ahead; the object needs a mesh). The arm keeps holding it afterwards.
+    When the jaws close on nothing the arm looks at the object again and tries again where the map then has it, 3 tries in all (--tries).
     The answer has hold, grip_ticks and max_load (the highest load of each joint, 1000 = all it can give).
   Without --go: runs the policy on the arm model only and says whether it would reach the goal and stay clear of the objects.
   With --go the real arm moves (default 127.0.0.1:7755; the twin arm is --arm 127.0.0.1:17755). After it, pam-arm rest puts the arm down.";
@@ -310,9 +311,37 @@ fn status() -> Value {
     v
 }
 
+/// 빈손으로 끝난 집기를 다시: 물체를 다시 보고(헛집을 때마다 몇 cm 밀린다) 지도가 새로 준 자리에서 켠다. 앞 시도들은 답의 tries 에
+fn again(v: &[String], mut on: impl FnMut(&[String]) -> Result<Value, String>, mut look: impl FnMut(&[String]) -> Result<Value, String>) -> Result<Value, String> {
+    let n: usize = v.iter().position(|a| a == "--tries").and_then(|i| v.get(i + 1)).map_or(Ok(3), |s| s.parse()).map_err(|_| "--tries <number>")?;
+    let mut past: Vec<Value> = vec![];
+    let mut args = v.to_vec();
+    loop {
+        let mut r = on(&args)?;
+        let empty = r["ok"] == false && r["moved"] != false && r["why"].as_str().is_some_and(|w| w.contains("closed on nothing"));
+        if !empty || past.len() + 1 >= n {
+            if !past.is_empty() {
+                r["tries"] = json!(past);
+            }
+            return Ok(r);
+        }
+        // 이름 · 자리로 불렀어도 다음부터는 번호로(밀려난 뒤에도 같은 물체)
+        let id = r["object"].as_str().and_then(|o| o.split(' ').next()).unwrap_or_default().to_string();
+        let opts = args[3..].iter().skip_while(|a| !a.starts_with("--")).cloned();
+        let rest: Vec<String> = opts.collect();
+        args = ["rl", "on", &args[2], &id].map(String::from).into_iter().chain(rest.clone()).collect();
+        let seen = look(&["look".to_string(), id].into_iter().chain(rest).collect::<Vec<_>>())?;
+        past.push(json!({"why": r["why"], "s": r["s"], "trace": r["trace"], "then_at_mm": seen["place_mm"]}));
+        if seen["ok"] != true {
+            (r["tries"], r["look"]) = (json!(past), seen["why"].clone());
+            return Ok(r);
+        }
+    }
+}
+
 pub fn run(v: &[String], robot_xml: &Path) -> i32 {
     let r = match v.get(1).map(String::as_str) {
-        Some("on") => on(v, robot_xml),
+        Some("on") => again(v, |v| on(v, robot_xml), |v| crate::look::job(v, robot_xml)),
         Some("off") => Ok(off()),
         Some("status") => Ok(status()),
         _ => {
@@ -672,6 +701,29 @@ mod tests {
     use super::*;
 
     const SIZES: [usize; 5] = [50, 128, 128, 64, 6];
+
+    #[test]
+    fn an_empty_grasp_is_tried_again_where_the_object_now_is() {
+        let v: Vec<String> = "rl on pick tape --mem m --go".split(' ').map(String::from).collect();
+        let empty = || json!({"ok": false, "why": "the jaws closed on nothing: look", "object": "O6 tape"});
+        let go = |fails: usize, sees: bool, args: &[String]| {
+            let (mut calls, mut looks) = (vec![], 0);
+            let r = again(args, |a| { calls.push(a.join(" ")); Ok(if calls.len() <= fails { empty() } else { json!({"ok": true}) }) }, |a| {
+                looks += 1;
+                assert_eq!(a.join(" "), "look O6 --mem m --go");
+                Ok(json!({"ok": sees, "place_mm": [1, 2], "why": "not seen"}))
+            }).unwrap();
+            (r, calls, looks)
+        };
+        let (r, calls, looks) = go(1, true, &v);
+        assert!(r["ok"] == true && r["tries"].as_array().unwrap().len() == 1 && looks == 1);
+        assert_eq!(calls, ["rl on pick tape --mem m --go", "rl on pick O6 --mem m --go"]);
+        // 세 번까지, 못 보면 그만, 미리 돌리기에서 끝난 것(움직이지 않음)은 다시 하지 않음
+        assert_eq!((go(9, true, &v).1.len(), go(9, false, &v).1.len()), (3, 1));
+        let mut n = 0;
+        again(&v, |_| { n += 1; Ok(json!({"ok": false, "moved": false, "why": "the jaws closed on nothing"})) }, |_| unreachable!()).unwrap();
+        assert_eq!(n, 1);
+    }
 
     /// 60 틱 계단에 실물처럼 답한다(2026-12-23 에 잰 관절마다의 끝 자리): 60 ms 까지 멈춰 있고, 280 ms 뒤 끝 자리 둘레
     #[test]

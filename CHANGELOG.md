@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `rl on pick` tries again by itself: when the jaws close on nothing the arm looks at the object again and grasps where the map then has it, three tries in all (`--tries`).
 - `pam-arm look <object> --go`: looks at one object again and answers where it is now. It stays still when the object is already in view and never turns the wrist. It says so when the map did not see the object. On the real arm 8 of 8 objects were seen, 4 to 8 s each.
 - `pam-arm rl on focus <object> --go`: a learned policy turns the wrist camera to an object. On the real arm it reached 9 of the 12 things on the desk in 1.2 to 3.0 s, 5 to 23 px from the middle (two were out of reach, one lay under a cable). It had run at 22 Hz instead of the 50 Hz it was trained at, because answers went out in pieces and waited 40 ms for the other side.
 - `pam-arm rl on pick <object> --go`: a learned policy grasps an object and lifts it 5 cm. It was trained with joints as late as the real ones and lifts 7 of 16 objects on a twin arm that is as late (`docs/rl.md`); the weights that failed on the real tape roll lift 1 of 16 there. Its check before the start lets the jaws push the object, as they do in reality. An object that slides out of the closing jaws is no longer reported as picked. It ends when the jaws close on nothing, so that the object can be looked at again before the next try.
@@ -334,6 +335,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- A pushed object is also found when its old place is out of the picture or up to 15 cm away, if it looks nearly the same (cosine 0.85). `look` turns the wrist back when there is no view with the wrist as it is, and waits up to 12 s for the map.
 - An object the empty gripper reached into is fitted again to where it is next seen, up to 8 cm away. Before, a push left the old and the new place piled up as one object and the next grasp went to the empty place. On the real arm a roll of tape pushed 2 cm by a failed grasp moved as a whole on the next look.
 - The servo server eases off when the six servos together push too hard. Three times (load sum over 2400) the power supply gave way, all six servos went off for 1.6 s and the arm sagged. It does not stop for this, and 0.03 % of the recorded motion would have been slowed.
 - `rest` checks its way home against the live map and goes round an object that stands in it.

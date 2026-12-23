@@ -49,7 +49,7 @@ fn off_range(s: &See, tight: f64) -> f64 {
 const CLEAR: [f64; 4] = [0.09, 0.14, 0.19, 0.24];
 
 /// 본 자리에서 지도가 물체를 다시 보기를 기다리는 한계(s)
-const SEE_WAIT: f64 = 6.0;
+const SEE_WAIT: f64 = 12.0;
 
 fn centred(s: &See) -> bool {
     s.inside && off_px(s) < IN_PX && off_range(s, -SLACK) == 0.0
@@ -170,7 +170,7 @@ pub fn run(v: &[String], robot_xml: &Path) -> i32 {
     i32::from(r["ok"] != true)
 }
 
-fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
+pub(crate) fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     let t0 = Instant::now();
     let what: Vec<&str> = v[1..].iter().take_while(|x| !x.starts_with("--")).map(String::as_str).collect();
     let mem = v.iter().position(|a| a == "--mem").and_then(|i| v.get(i + 1)).map_or_else(|| PathBuf::from("data/memory/desk"), PathBuf::from);
@@ -194,11 +194,14 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         // 낮은 자세면 먼저 든다. 거치는 자세에서도 손목 돌림 · 집게는 그대로
         let low = robot.tcp(&q0).p[2] < kin::DESK_Z + LIFT / 1e3;
         let up = |p: [f64; 6]| -> Way { ("up", std::array::from_fn(|i| if i >= 4 { start[i] } else { p[i] })) };
-        let lifts: &[&[[f64; 6]]] = if low { &[&[UP], &[UP, HOVER]] } else { &[&[], &[HOVER]] };
+// 마지막 둘: 손목을 그대로 두고는 볼 자세가 없거나 길이 막힐 때만(정책이 손목을 많이 돌려 놓고 끝난 뒤) 쉴 때 돌림으로 되돌려 본다
+        let mut lifts: Vec<Vec<Way>> = if low { vec![vec![up(UP)], vec![up(UP), up(HOVER)]] } else { vec![vec![], vec![up(HOVER)]] };
+        let back = |p: [f64; 6]| -> Way { let mut w = up(p); w.1[4] = UP[4]; w };
+        lifts.extend([vec![up(UP), back(HOVER)], vec![back(HOVER)]]);
         let mut check = Check::new(&robot, robot_xml, &objs)?;
         let mut why = json!({"ok": false, "why": format!("no pose has O{id} in the middle of the picture within reach")});
         for l in lifts {
-            let mut path: Vec<Way> = l.iter().map(|p| up(*p)).collect();
+            let mut path = l;
             let from = model_q(&robot, &path.last().map_or(start, |x| x.1));
             let Some(q) = aim(&robot, &from, &t, &others) else { continue };
             // 가려서 덜 보이는데 가 봐야 더 보이지 않으면 그대로 본다
@@ -208,6 +211,7 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
             }
             let mut stop = ticks(&robot, &q);
             stop[5] = if empty { GRIP_CLEAR.max(start[5]) } else { start[5] };
+            stop[4] = path.last().map_or(start, |x| x.1)[4];
             path.push(("stop", stop));
             let full: Vec<Way> = std::iter::once(("start", start)).chain(path.iter().copied()).collect();
             let r = check.path(&robot, &full, json!({"ok": true}));

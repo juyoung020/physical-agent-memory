@@ -82,7 +82,7 @@ Mesh points, nine values each (place × 10 and normal in the gripper frame, thic
 ## Switching a skill on and off
 
 ```
-pam-arm rl on focus|pick <O<id> | name | x y> [--mem DIR] [--arm URL] [--weights FILE] [--secs S] [--go]
+pam-arm rl on focus|pick <O<id> | name | x y> [--mem DIR] [--arm URL] [--weights FILE] [--secs S] [--tries N] [--go]
 pam-arm rl off
 pam-arm rl status
 ```

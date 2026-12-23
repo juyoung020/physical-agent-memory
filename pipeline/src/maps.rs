@@ -241,7 +241,11 @@ const SETTLE_S: f64 = 60.0;
 /// 가로가 이보다 큰 것(책상 덮은 종이 · 화면)은 밀리지 않는 것으로 본다(m)
 const TOUCH_REACH: f64 = 0.08;
 const TOUCH_M: f64 = 0.012;
+/// 밀린 물체를 찾는 거리(m): 닮은 정도 TOUCH_COS 가 함께 맞아야 한다
+const TOUCH_FAR: f64 = 0.15;
 const TOUCH_MAX: f64 = 0.25;
+/// 이만큼 닮으면 밀린 물체 자신으로 보고, 옛 자리에서 찾지 못할 때 본 자리에서 맞춘다
+const TOUCH_COS: f32 = 0.85;
 /// 놓은 물체로 볼 생김새 코사인 하한
 const SETTLE_COS: f32 = 0.4;
 /// 맞추기를 기다리는 물체에 합쳐져도 되는 조각의 점 수(쥔 순간 모습의 점 수에 대한 몫)
@@ -1704,7 +1708,9 @@ impl Memory {
             // 다른 물체의 관측: 멀거나 생김새가 어긋남
             let away = (c[0] - o.pos[0]).hypot(c[1] - o.pos[1]);
             let reach = o.settle.as_ref().map_or(0.0, |s| s.reach);
-            if away > (0.5 * o.extent[0].hypot(o.extent[1])).max(reach) {
+            // 닿은 물체는 다음에 볼 때까지 얼마나 갔는지 모른다: 생김새를 보고 가른다(아래)
+            let far = if reach > crate::settle::SHIFT { TOUCH_FAR } else { 0.0 };
+            if away > (0.5 * o.extent[0].hypot(o.extent[1])).max(far) {
                 continue;
             }
             // 밀렸을 수 있는 물체는 팔이 비켜 다시 볼 때부터 시간을 센다
@@ -1720,7 +1726,21 @@ impl Memory {
             }
             // 몸의 칸을 지금 자세로, 받은 점 수와 함께
             let car: Vec<(V3, f64)> = o.body.iter().flat_map(|b| b.cells.values()).filter(|v| v.n > 0).map(|v| (apply(&o.pose, &mean(v)), v.n as f64)).collect();
-            let (fit, tried) = crate::settle::fit_in(&car, &obs, &vis, reach);
+            // 밀렸을 수 있고 아주 닮았으면 지금 본 가운데에 먼저 놓고 맞춘다: 옛 자리가 화면 밖이거나 멀리 밀렸어도 이 장면이 말해 준다
+            let all: f64 = car.iter().map(|p| p.1).sum::<f64>().max(1.0);
+            let from: V3 = [0, 1].map(|k| c[k] - car.iter().map(|p| p.0[k] * p.1).sum::<f64>() / all).into_iter().chain([0.0]).collect::<Vec<_>>().try_into().unwrap();
+            let jump = reach > crate::settle::SHIFT && cos.is_some_and(|c| c >= TOUCH_COS) && from[0].hypot(from[1]) > crate::settle::SHIFT / 2.0;
+            let mut got = crate::settle::fit_in(&car, &obs, &vis, reach);
+            if jump && matches!(got.0, crate::settle::Fit::Poor) {
+                let near: Vec<(V3, f64)> = car.iter().map(|(p, n)| (add(p, &from), *n)).collect();
+                got = crate::settle::fit_in(&near, &obs, &vis, crate::settle::SHIFT);
+                got.0 = match got.0 {
+                    crate::settle::Fit::Stay => crate::settle::Fit::Move { r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], t: from, yaw: 0.0 },
+                    crate::settle::Fit::Move { r, t, yaw } => crate::settle::Fit::Move { r, t: add(&mv(&r, &from), &t), yaw },
+                    f => f,
+                };
+            }
+            let (fit, tried) = got;
             let (r, t, yaw) = match fit {
                 crate::settle::Fit::Poor => {
                     common::info!("{head} 거절, {} | {tried}", tried.why);
@@ -4337,6 +4357,31 @@ mod tests {
                 assert!((o.pos[0] - b[0]).hypot(o.pos[1] - b[1]) < 0.004 && o.extent[0] < 0.10, "{:?} {:?}", o.pos, o.extent);
                 assert!(!m.settling() && m.objs.len() == 1);
             }
+        }
+    }
+
+    /// 닿은 뒤 옛 자리가 화면 밖이어도, 아주 닮은 물체가 11 cm 옆에 보이면 그리로 옮긴다. 덜 닮으면(다른 테이프) 그대로 둔다
+    #[test]
+    fn a_pushed_object_is_found_where_only_the_new_place_is_seen() {
+        let ring = |c: [f64; 2]| -> Vec<(V3, [u8; 3])> {
+            (0..120).flat_map(|i| (0..4).flat_map(move |r| (0..6).map(move |z| {
+                let (s, k) = (i as f64 * std::f64::consts::TAU / 120.0).sin_cos();
+                let r = 0.038 + 0.003 * r as f64;
+                ([c[0] + r * k, c[1] + r * s, -0.012 + 0.009 * z as f64], [200u8; 3])
+            }))).collect()
+        };
+        for (cos, moves) in [(0.95, true), (0.6, false)] {
+            let mut m = Memory::new(0.006, 0.02);
+            let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
+            for i in 0..4 {
+                m.n_seg += 1;
+                m.update(0.9, &ring([0.194, 0.042]), 0.3, i as f64, 1, crop, None, None);
+            }
+            m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [0.0; 3], jaw: 0.0, px: GALLERY_MIN_PX, z: Default::default() }];
+            m.touched(&[[0.194, 0.042, 0.0]]);
+            let look = crate::ident::Look { proto: Some(at_cos(cos).into()), ..Default::default() };
+            m.settle(&ring([0.304, 0.042]), Some(&look), 9.0, |p| (p[0] > 0.25).into());
+            assert_eq!((m.objs[0].pos[0] - 0.304).abs() < 0.004, moves, "cos {cos}: {:?}", m.objs[0].pos);
         }
     }
 
