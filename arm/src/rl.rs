@@ -600,6 +600,10 @@ fn drive(p: &mut dyn Policy, arm: &ArmAddr, secs: f64, name: &str, label: &str, 
     let mut says = false;
     while t0.elapsed().as_secs_f64() < secs {
         let now = ask(json!({"read": true}))?;
+        // 서버가 스트림을 이미 끝냈으면(끊김 · 충돌 정지) 그 까닭을 답한다
+        if now["ok"] == false {
+            return Ok(json!({"ok": false, "why": now["why"], "view": p.view(&q_prev), "s": t0.elapsed().as_secs_f64(), "max_load": load}));
+        }
         let q = model_q(p.robot(), &read(&now)?);
         if let Some(l) = six(&now, "load") {
             load = std::array::from_fn(|i| load[i].max(l[i]));

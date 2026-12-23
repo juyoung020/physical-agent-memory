@@ -334,6 +334,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- The servo server eases off when the six servos together push too hard. Three times (load sum over 2400) the power supply gave way, all six servos went off for 1.6 s and the arm sagged. It does not stop for this, and 0.03 % of the recorded motion would have been slowed.
 - `rest` checks its way home against the live map and goes round an object that stands in it.
 - `rl on` rehearses with the measured response of the real joints (no motion for the first 60 to 80 ms, a stop short of the goal). It now foresees a grasp that fails on the real arm because the hand lifts before the jaws have closed. An empty gripper is no longer reported as `hold`.
 - The live map is written to disk every second instead of every ten, only the files that changed, so the arm tools act on what the camera has just seen.

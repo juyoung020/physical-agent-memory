@@ -79,6 +79,8 @@ pub struct Arm<B: Bus> {
     trace: Mutex<(Option<std::path::PathBuf>, Value)>,
     /// 지금 도는 동작 요청이 실은 hold_id(쥐려는 · 들고 있는 기억 물체 번호)
     hold_id: Mutex<Option<u64>>,
+    /// 지금 미는 세기 · 지난 부하 합(ease_off)
+    push: Mutex<(f64, f64)>,
 }
 
 /// 키 사이 보간: 구간 안 비율 a(0–1) → 옮겨 간 비율. 처음 · 끝 RAMP 만큼에서 속도를 코사인으로 올리고 내리며 가운데는 일정:
@@ -109,6 +111,19 @@ pub fn goal_at(p0: &[f64; 6], keys: &[(f64, [f64; 6])], t: f64) -> [f64; 6] {
         t_prev = *tk;
     }
     start
+}
+
+/// 여섯 서보의 부하 합이 이만큼 되면 덜 세게 민다. 합이 2400 을 넘은 세 번 모두 전원이 주저앉아 여섯 서보가 함께 1.6 초 꺼지고 팔이 떨어졌고,
+/// 2000 까지는 기록 2297 개에서 한 번도 없었다(실물 2026-12-24)
+const POWER: f64 = 1800.0;
+
+/// (세기 0–1, 지난 부하 합) → 다음에 밀 세기. 서보가 0.08 초(4 칸) 늦게 답하므로 지금처럼 커지면 될 합을 보고 POWER 를 넘을 만큼 미리 줄이고,
+/// 아래면 천천히(0.4 초에 처음까지) 되돌린다
+fn ease_off((k, was): (f64, f64), load: &[u16; 6]) -> (f64, f64) {
+    let sum: f64 = load.iter().map(|&l| l as f64).sum();
+    let soon = sum + 4.0 * (sum - was).clamp(0.0, 200.0);
+    let next = if sum > POWER * 0.7 && soon > POWER { (k * POWER / soon).max(0.2) } else { (k + 0.05).min(1.0) };
+    (next, sum)
 }
 
 /// 목표(틱, 소수) → 서보가 받는 정수 틱(0–4095)
@@ -178,6 +193,7 @@ impl<B: Bus + 'static> Arm<B> {
             grip: Mutex::new((Phase::Free, VecDeque::new())),
             trace: Mutex::new((None, Value::Null)),
             hold_id: Mutex::new(None),
+            push: Mutex::new((1.0, 0.0)),
         })
     }
 
@@ -284,7 +300,15 @@ impl<B: Bus + 'static> Arm<B> {
     }
 
     fn set_goal(&self, g: &[f64; 6]) {
-        self.bus.lock().unwrap().sync_goal(&goal_ticks(g));
+        // 서보의 힘은 남은 차이에 비례한다: 모든 관절의 차이를 같은 비율로 줄이면 멈추지 않고 덜 세게 민다
+        let c = *self.cur.lock().unwrap();
+        let k = {
+            let mut k = self.push.lock().unwrap();
+            *k = c.map_or((1.0, 0.0), |c| ease_off(*k, &c.1));
+            k.0
+        };
+        let g = c.map_or(*g, |c| std::array::from_fn(|i| c.0[i] as f64 + k * (g[i] - c.0[i] as f64)));
+        self.bus.lock().unwrap().sync_goal(&goal_ticks(&g));
     }
 
     /// 읽고 기록에 한 줄(목표 cmd 를 tc 에 건 뒤)
@@ -416,7 +440,9 @@ impl<B: Bus + 'static> Arm<B> {
         let mut g = goal.unwrap_or_default();
         while t1.elapsed() < Duration::from_millis(1500) {
             if matches!(self.grip.lock().unwrap().0, Phase::Hold(_)) {
-                if let (Some(c), Some(k)) = (*self.cur.lock().unwrap(), goal) {
+                // 잠금을 놓고 들어간다: set_goal 이 다시 잠근다
+                let c = *self.cur.lock().unwrap();
+                if let (Some(c), Some(k)) = (c, goal) {
                     g = k;
                     g[5] = self.grip_exec(g[5], c.0[5], false, c.0[5] as f64);
                     self.set_goal(&g);
@@ -684,6 +710,25 @@ mod tests {
         let end = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
         let goal = a.bus().goal;
         (end, t.elapsed(), goal)
+    }
+
+    #[test]
+    fn total_push_stays_within_the_power_supply() {
+        // 무엇에 막혀 세 · 네 관절이 끝까지 미는 팔. 부하는 4 칸(0.08 초) 전 세기를 따르고, 실물 기록에서 가장 빨랐던 만큼 한 칸에 170 씩 커진다
+        for full in [2500.0, 3000.0, 4000.0] {
+            let (mut k, mut past, mut top, mut end) = ((1.0, 0.0), std::collections::VecDeque::from([1.0; 4]), 0f64, vec![]);
+            for i in 0..200 {
+                let sum = (170.0 * i as f64).min(full) * past.pop_back().unwrap();
+                (top, end) = (top.max(sum), if i > 100 { [end, vec![sum]].concat() } else { end });
+                k = ease_off(k, &[(sum / 6.0) as u16; 6]);
+                past.push_front(k.0);
+            }
+            println!("막힌 힘 {full}: 가장 큰 합 {top:.0}, 뒤 평균 {:.0}", end.iter().sum::<f64>() / end.len() as f64);
+            assert!(top < 2300.0, "{full}: {top}");
+            assert!(end.iter().all(|&s| s < 2200.0), "{full}: {end:?}");
+        }
+        // 한도 아래의 평소 움직임은 줄이지 않는다
+        assert_eq!(ease_off((1.0, 1690.0), &[500, 500, 300, 200, 100, 100]).0, 1.0);
     }
 
     #[test]
