@@ -66,7 +66,7 @@ pam-arm rest [--arm host:port]
 pam-arm grip-cal [--arm host:port]
 ```
 
-`move` takes an object of the live map to another place on the desk. **Without `--go` it only plans and checks for collisions; with `--go` the real arm moves.** `rest` and `grip-cal` always move the arm. `--help` prints the help and an unknown option is refused, both without motion.
+`move` takes an object of the live map to another place on the desk. **Without `--go` it only plans and checks for collisions; with `--go` the real arm moves.** `rest` and `grip-cal` always move the arm. `rest` looks at the live map first and takes the first of six ways home that touches nothing; when all touch something it takes the usual one or the one that touches least, and says so in `touches`. `grip-cal` does not check its way: keep the place in front of the resting gripper free. `--help` prints the help and an unknown option is refused, both without motion.
 
 Needed: the live map (`pam-arm live`) for the objects, the servo server (`pam-arm servo <port>`) for `--go`, and the arm's reach clear of people. How it plans and what it checks: [real-arm.md](real-arm.md#move-an-object).
 

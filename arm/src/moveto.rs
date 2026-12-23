@@ -1140,18 +1140,62 @@ fn only_arm(v: &[String]) -> Result<(), String> {
 /// `pam-arm rest`
 pub fn rest(v: &[String]) -> Result<(), String> {
     only_arm(v)?;
-    let p = rest_arm(v)?;
-    println!("{}", json!({"ok": true, "ticks": p, "torque": "off"}));
+    let (p, mut way) = rest_arm(v)?;
+    (way["ok"], way["ticks"], way["torque"]) = (json!(true), json!(p), json!("off"));
+    println!("{way}");
     Ok(())
 }
 
 /// 쉬는 자세로 가서 토크를 끔
-fn rest_arm(v: &[String]) -> Result<[f64; 6], String> {
+fn rest_arm(v: &[String]) -> Result<([f64; 6], Value), String> {
     let arm = ArmAddr::from_args(v, crate::source::REAL_ARM)?;
     let s = arm.state()?;
     // 이미 쉬는 자세 둘레면 위로 돌아가지 않고 바로
-    let w = if (0..5).all(|k| (s[k] - REST[k]).abs() < 60.0) { home_ways()[2..].to_vec() } else { home_ways() };
-    send(&arm, &w, true, None)
+    let w = if (0..5).all(|k| (s[k] - REST[k]).abs() < 60.0) { (home_ways()[2..].to_vec(), json!({})) } else { clear_home(&s) };
+    Ok((send(&arm, &w.0, true, None)?, w.1))
+}
+
+/// 쉬러 가는 길 후보: 늘 가던 길, 바로 위로, 먼저 곧게 든 뒤, 지금 벌림 그대로 가는 것
+fn homes(s: &[f64; 6]) -> Vec<Vec<Way>> {
+    let with = |p: [f64; 6], roll: f64, grip: f64| [p[0], p[1], p[2], p[3], roll, grip];
+    let rest = home_ways()[2];
+    let keep = |w: Vec<Way>| -> Vec<Way> { w.into_iter().map(|(n, q)| (n, with(q, q[4], if n == "rest" { q[5] } else { s[5].min(q[5]) }))).collect() };
+    // 제자리에서 어깨 · 팔꿈치를 접어 든다
+    let lift = ("lift", with([s[0], UP[1], UP[2], s[3], 0.0, 0.0], s[4], s[5]));
+    let straight = vec![("up", UP), rest];
+    let first: Vec<Way> = std::iter::once(lift).chain(straight.clone()).collect();
+    vec![home_ways(), straight.clone(), first.clone(), keep(home_ways()), keep(straight), keep(first)]
+}
+
+/// 지도의 물체 · 책상에 닿지 않는 첫 길. 다 닿으면 가장 덜 닿는 길(쉬러 가는 것은 거절하지 않는다), 지도가 없으면 늘 가던 길
+/// 답: 길과, 고른 후보 번호(0 = 늘 가던 길) · 가장 좁은 사이 · 닿는 것
+fn clear_home(s: &[f64; 6]) -> (Vec<Way>, Value) {
+    let xml = crate::calib::real_xml();
+    let check = || -> Result<_, String> {
+        let mut robot = kin::load(&xml)?;
+        robot.apply_calib(&crate::calib::default_path())?;
+        let c = crate::rl::Check::new(&robot, &xml, &live(Path::new("data/memory/desk"))?)?;
+        Ok((robot, c))
+    };
+    let Ok((robot, mut check)) = check() else { return (home_ways(), json!({"way": 0, "checked": false})) };
+    pick_home(&robot, &mut check, s)
+}
+
+fn pick_home(robot: &Robot, check: &mut crate::rl::Check, s: &[f64; 6]) -> (Vec<Way>, Value) {
+    let mut best: Option<(f64, (Vec<Way>, Value))> = None;
+    for (k, w) in homes(s).into_iter().enumerate() {
+        let full: Vec<Way> = std::iter::once(("start", *s)).chain(w.iter().copied()).collect();
+        let r = check.path(robot, &full, json!({"ok": true}));
+        let say = json!({"way": k, "checked": true, "clearance_mm": r["clearance_mm"], "closest": r["closest"], "touches": r["why"]});
+        if r["ok"] == true {
+            return (w, say);
+        }
+        let c = r["clearance_mm"].as_f64().unwrap_or(f64::MIN);
+        if best.as_ref().is_none_or(|b| c > b.0) {
+            best = Some((c, (w, say)));
+        }
+    }
+    best.map_or_else(|| (home_ways(), json!({})), |b| b.1)
 }
 
 /// 책상 훑기의 머무는 자세(틱)와 거기서 볼 사진 수: 앞쪽 나무 · 가운데 · 왼쪽 앞 · 왼쪽 끝. 2026-12-22 실물에서 고른 자리.
@@ -1361,6 +1405,27 @@ mod tests {
         // 앞 동작이 남긴 부하는 곧 풀린다
         let left: Vec<String> = (0..40).map(|k| row(k, 1476.0, if k < 6 { 232 } else { 60 })).collect();
         assert_eq!(pan_push(&left.join("\n")), 60);
+    }
+
+    /// 늘 가던 길의 가운데(HOVER 의 집게 끝 둘레)에 키 큰 물체가 서면 다른 길로, 치우면 늘 가던 길로
+    #[test]
+    fn rest_goes_round_a_tall_object() {
+        let xml = kin::robot_xml();
+        let robot = kin::load(&xml).unwrap();
+        let from = [2250.0, 1500.0, 2300.0, 3000.0, 2072.0, 1509.0];
+        let run = |objs: &[Obj]| pick_home(&robot, &mut crate::rl::Check::new(&robot, &xml, objs).unwrap(), &from).1;
+        assert_eq!(run(&[])["way"], 0);
+        let mut h = HOVER;
+        h[4] = UP[4];
+        // 쉬는 자리에서는 떨어진 바깥쪽
+        let tip = kin::add(robot.tcp(&model_q(&robot, &h)).p, [0.03, 0.05, 0.0]);
+        let mut o = obj(1, "bottle", [tip[0], tip[1]], 0.03, 0.03);
+        let v = |i: usize| [tip[0] + 0.03 * (i & 1) as f64 - 0.015, tip[1] + 0.03 * (i >> 1 & 1) as f64 - 0.015, kin::DESK_Z + (tip[2] - kin::DESK_Z + 0.02) * (i >> 2) as f64];
+        let faces = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+        o.tris = faces.iter().flat_map(|f| [[v(f[0]), v(f[1]), v(f[2])], [v(f[0]), v(f[2]), v(f[3])]]).collect();
+        o.top = tip[2] + 0.02;
+        let r = run(&[o]);
+        assert!(r["way"] != 0 && r["touches"].is_null(), "{r}");
     }
 
     #[test]
