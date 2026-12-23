@@ -12,6 +12,8 @@ All success rates are from simulation. `focus.bin` reaches 82.9 % of the objects
 
 `pick.bin` and `place.bin` were trained for what differs on the real arm: the map does not change until the object is held, it can be off, and the joints answer late and slowly (a response fitted to steps measured on the real arm, varied from episode to episode; gripper closing limit 550 to 918 ticks/s). On 19 and 15 objects they had not seen (1,024 and 800 episodes) under these conditions:
 
+When the jaws stay shut on nothing for 0.16 s, `rl on pick` ends and says so. The policy knows the object only from the place it had when the policy was turned on, so look at the object again before the next try.
+
 | Map error of the object's place | 0 cm | 1 cm | 3 cm |
 |---|---|---|---|
 | `pick.bin` | 71.4 % | 70.3 % | 60.9 % |
@@ -19,7 +21,7 @@ All success rates are from simulation. `focus.bin` reaches 82.9 % of the objects
 
 With joints that follow at once, `pick.bin` reaches 77.9 % and `place.bin` 33.2 % (map error 0).
 
-On the real arm `focus` has run (2026-12-23): 9 of the 12 things on the desk reached in 1.2 to 3.0 s, 5 to 23 px from the middle, at 50 Hz (two were out of reach, one lay under a cable). `pam-arm look` does the same without a policy, faster and nearer to the middle (1.5 s and 33 px against 2.2 s and 60 px on six objects). The present `pick.bin` has not run on the real arm. An earlier one, trained without the late joints, ran twice. On toothpaste (2.2 s) the jaws closed on something and the tube was gone from its place afterwards. `place` has run on neither arm. On a roll of tape (91 mm wide, 51 mm high) it failed: in 6 s it closed five times above the rim, because it lifted before the jaws had closed. The real joints do not move for 60 to 80 ms after a goal and stop 4 to 15 ticks short of a 60 tick step; the gripper closes at about 550 ticks/s and opens at 900. The rehearsal of `rl on` moves its joints by a servo model fitted to these measurements (`SERVO` in `arm/src/rl.rs`).
+On the real arm `focus` has run (2026-12-23): 9 of the 12 things on the desk reached in 1.2 to 3.0 s, 5 to 23 px from the middle, at 50 Hz (two were out of reach, one lay under a cable). `pam-arm look` does the same without a policy, faster and nearer to the middle (1.5 s and 33 px against 2.2 s and 60 px on six objects). The present `pick.bin` ran twice (2026-12-24). It missed the roll of tape: photos put the roll 4 to 6 cm in front of its place in the map, because a try the day before had pushed it. With the roll set there, the simulation misses in the same way when it repeats the joint angles read from the real arm; with the roll within 2 cm of the map's place the jaws catch it. On toothpaste it bit a cable that was not in the map. An earlier `pick.bin`, trained without the late joints, ran twice. On toothpaste (2.2 s) the jaws closed on something and the tube was gone from its place afterwards. `place` has run on neither arm. On a roll of tape (91 mm wide, 51 mm high) it failed: in 6 s it closed five times above the rim, because it lifted before the jaws had closed. The real joints do not move for 60 to 80 ms after a goal and stop 4 to 15 ticks short of a 60 tick step; the gripper closes at about 550 ticks/s and opens at 900. The rehearsal of `rl on` moves its joints by a servo model fitted to these measurements (`SERVO` in `arm/src/rl.rs`).
 
 ## File format
 

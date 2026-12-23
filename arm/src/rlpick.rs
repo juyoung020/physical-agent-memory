@@ -20,8 +20,11 @@ const COS_REST: f64 = 0.042;
 /// 성공: 가장 낮은 점이 책상에서 이만큼(m) 위로 들린 채 이어진 칸 수
 const LIFT: f64 = 0.05;
 const LIFT_N: u32 = 15;
-/// 빈손으로 닫으면 1339–1354 틱에서 멈춘다. 펜은 1369, 면도기는 1364 부터
+/// 빈손으로 닫으면 가상 팔은 1339–1354 틱, 실물은 1359 틱에서 멈춘다. 펜은 1369, 면도기는 1364 부터
 const HELD_TICK: f64 = 1358.0;
+/// 쥐었다는 신호 없이 집게가 이 틱 아래에 이만큼(칸) 머물면 빈손으로 닫은 것이다. 정책은 물체를 켤 때 본 자리로만 알아 스스로 다시 찾지 못하므로 끝내고 다시 보게 한다
+const EMPTY_TICK: f64 = 1362.0;
+const EMPTY_N: u32 = 8;
 /// 쥔 뒤 집게가 이만큼(틱) 더 닫히면 물체가 빠져나간 것이다. 가상 팔에서 들린 판은 22 틱까지, 빠져나간 판은 144 틱부터였다
 const SLIP: f64 = 100.0;
 /// 성공으로 세는 동안(LIFT_N 칸) 집게가 이보다(틱) 더 닫히면 미끄러지는 중이라 처음부터 다시 센다
@@ -57,6 +60,8 @@ pub(crate) struct Pick {
     up_at: f64,
     /// 서버가 쥐었다고 한 순간의 집게(틱)
     pinch: Option<f64>,
+    /// 빈손으로 닫혀 있은 칸 수
+    empty: u32,
     /// 관절마다 밀어도 안 움직인 칸 수
     stuck: [u32; 5],
     skip: Vec<V3>,
@@ -73,7 +78,7 @@ impl Pick {
         }
         let others = objs.iter().filter(|o| o.id != id).filter_map(|o| shape(o, COS_REST)).collect();
         let tris = o.tris.iter().map(|f| f.map(|v| sub(v, t.p))).collect();
-        Ok(Pick { net: Net::read(net)?, robot, vol, from: (t.p, t.r), t, tris, slid: [0.0; 3], others, goal: HOME, last: [0.0; 6], rel: None, up: 0, up_at: 0.0, pinch: None, stuck: [0; 5], skip: vec![] })
+        Ok(Pick { net: Net::read(net)?, robot, vol, from: (t.p, t.r), t, tris, slid: [0.0; 3], others, goal: HOME, last: [0.0; 6], rel: None, up: 0, up_at: 0.0, pinch: None, empty: 0, stuck: [0; 5], skip: vec![] })
     }
     fn touching(&self, q: &[f64; 6]) -> Vec<V3> {
         let a = self.vol.at(&self.robot, q);
@@ -148,7 +153,7 @@ impl Policy for Pick {
         &self.robot
     }
     fn begin(&mut self, q: &[f64; 6]) {
-        (self.goal, self.last, self.rel, self.up, self.stuck, self.slid) = (*q, [0.0; 6], None, 0, [0; 5], [0.0; 3]);
+        (self.goal, self.last, self.rel, self.up, self.empty, self.stuck, self.slid) = (*q, [0.0; 6], None, 0, 0, [0; 5], [0.0; 3]);
         (self.t.p, self.t.r) = self.from;
         self.skip = self.touching(q);
     }
@@ -172,6 +177,10 @@ impl Policy for Pick {
             self.rel = None;
         }
         let grip = ticks(&self.robot, q)[5];
+        self.empty = if !hold && grip < EMPTY_TICK { self.empty + 1 } else { 0 };
+        if self.empty >= EMPTY_N {
+            return Step::Stop("the jaws closed on nothing: look at the object again, then turn pick on again".into());
+        }
         if !(hold && self.low() > LIFT) {
             self.up = 0;
         } else if self.up == 0 || grip < self.up_at - STILL {
@@ -300,6 +309,22 @@ mod tests {
         // 턱이 통째로 박힌 덩어리와 턱 밖의 벽은 쥔 것이 아니다
         assert_eq!(shut_on(-0.05, 0.10, 0.0), None);
         assert_eq!(shut_on(0.10, 0.112, 0.0), None);
+    }
+
+    /// 빈손으로 닫힌 채 머물면 다시 보라고 끝낸다. 쥐었거나 잠깐 닫힌 것은 끝내지 않는다
+    #[test]
+    fn gives_up_when_the_jaws_close_on_nothing() {
+        let mut p = pick([0.25, 0.0]).unwrap();
+        let at = |t: f64| -> [f64; 6] { std::array::from_fn(|i| if i == 5 { kin::model_from_ticks(&p.robot.joint_offset, &[t; 6])[5] } else { HOME[i] }) };
+        let (shut, pen) = (at(1359.0), at(1369.0));
+        let mut run = |q: &[f64; 6], hold: bool, n: u32| {
+            p.begin(q);
+            (0..n).find_map(|_| if let Step::Stop(why) = p.step(q, &[1.0; 6], hold) { Some(why) } else { None })
+        };
+        assert!(run(&shut, false, EMPTY_N).unwrap().contains("closed on nothing"));
+        assert_eq!(run(&shut, false, EMPTY_N - 1), None);
+        assert_eq!(run(&shut, true, 3 * EMPTY_N), None);
+        assert_eq!(run(&pen, false, 3 * EMPTY_N), None);
     }
 
     #[test]
