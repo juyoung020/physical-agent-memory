@@ -62,10 +62,13 @@ fn write_lazy(dst: &Path, job: Job) {
     }
 }
 
-/// quiet: 걸기만 하고 뷰어는 깨우지 않음(기록 스레드가 줄이 빌 때 한 번 깨움)
+/// 낼 것이 없으면(빈 바이트) 있던 파일을 그대로 둠. quiet: 걸기만 하고 뷰어는 깨우지 않음(기록 스레드가 줄이 빌 때 한 번 깨움)
 fn run_job(dst: &Path, job: Job, quiet: bool) {
     let c0 = std::time::Instant::now();
     let b = job();
+    if b.is_empty() {
+        return;
+    }
     if !memory_only() {
         write_now(dst, &b);
     }

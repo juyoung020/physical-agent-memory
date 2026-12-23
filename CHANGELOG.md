@@ -156,6 +156,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Physics grasp planner C ABI (libpamplan.so).
 
 ### Changed
+- Objects are no longer turned into upright boxes: razors, tubes and papers keep their own surface (a razor lay 4 mm off its measured points as a box, 1.5 mm without).
 - **Breaking:** `pam-arm move` takes every object as the map's mesh. The boxes, rings and cylinders made from its name and size are gone, and `--shape` with them. Each `--go` keeps the meshes, joints, waypoints and result of the try in its folder.
 - `pam-arm move` can hold a long object anywhere along it: the middle first, then every 3 cm, and `--grip <x> <y>` picks the place. Before, only the middle was tried, so a razor lying next to a tape roll could not be taken by its handle.
 - `pam-arm sweep [--go]` looks over the desk from four places and rests, after a collision check against the mapped objects. It moves on when the map has taken two or three photos at a place, not after a fixed time (28 s in all; 42 s while another job took half the GPU). It replaces `sweep-keys` (106 s, a printed request to send by hand). `movebench` uses it.
@@ -326,6 +327,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- `view.json` names an object's mesh only once there is one: no more mesh files without vertices, and after a stop and a resume the saved mesh stays until a new one is built.
 - The real arm's calibration takes the lean of the whole hand at the wrist roll joint (`hand_tilt_rad`, 2.2° measured in the evening of 2026-12-22): the same point seen from different poses is 3.4 mm apart instead of 6.2 mm, on poses not used for solving.
 - `pam-arm move` no longer looks at the object it set down from poses where the arm's weight lies behind the shoulder: the shoulder's play tilts the arm by about 1.9° there, unseen by the joint sensor, and the desk is measured 8 mm low (4 of 389 stops on 2026-12-22).
 - The measured desk height is fixed after its first 31 pictures; it moved by 3 to 4 mm as the arm looked at the mat or the wood.
