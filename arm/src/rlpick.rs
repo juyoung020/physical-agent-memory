@@ -49,8 +49,8 @@ const AWAY_N: u32 = 15;
 /// 둘 곳을 배운 범위: 받침대에서 15–34 cm, 정면에서 74° 안. 밖이면 정책이 물체를 든 자리에서 놓기도 한다
 const ONTO: (f64, f64) = (0.14, 0.35);
 const ONTO_SIDE: f64 = 1.31;
-/// 쥔 뒤 집게가 이만큼(틱) 벌어지면 서보 서버가 놓은 것으로 본다
-const OPEN: f64 = 37.0;
+/// 놓기: 집게가 정말로 이만큼(틱) 벌어져야 놓은 것이다. 서보 서버는 목표가 벌어지면 바로 놓았다고 하는데, 턱은 0.1 s 뒤에야 열리고 그 사이 손은 3 cm 내려간다
+const OPEN: f64 = 8.0;
 /// 쥠 신호는 두 턱이 물체를 문 뒤 2–3칸에 오고 그 사이 손은 이미 물체를 든다. 집게가 그 뒤로 이만큼(틱) 안에서만 움직인 첫 칸을 문 때로 본다
 const BITE: f64 = 7.0;
 const BITE_N: usize = 12;
@@ -301,6 +301,8 @@ impl Policy for Pick {
     /// 빈손으로 닫았는지도 여기서 센다. 미리 돌려 볼 때는 부르지 않는다: 그때의 쥠은 어림이라 빈손으로 치면 들 수 있는 것까지 막는다
     fn holds(&mut self, q: &[f64; 6], says: bool) -> bool {
         let t = ticks(&self.robot, q)[5];
+        let shut = self.rel.is_some() && self.onto.as_ref().is_some_and(|o| o.on && t < o.jaw + OPEN);
+        let says = says || shut;
         if !says {
             self.pinch = None;
         }
@@ -327,7 +329,7 @@ impl Policy for Pick {
     /// 물체를 두 턱 사이에 둔 채 닫으면 그 폭에서 막힌다. 쥔 뒤에는 여는 명령이 올 때까지 놓치지 않는다
     fn squeeze(&mut self, q: &[f64; 6], next: &mut [f64; 6]) -> bool {
         if let (Some(o), true) = (self.onto.as_ref().filter(|o| o.on), self.rel.is_some()) {
-            // 이어받아 쥐고 있다: 더 닫히지 않고, 서버처럼 조금 벌어진 것은 놓은 것이 아니다
+            // 이어받아 쥐고 있다: 더 닫히지 않고, 조금 벌어진 것은 놓은 것이 아니다
             next[5] = next[5].max(q[5]);
             return ticks(&self.robot, next)[5] < o.jaw + OPEN;
         }
@@ -402,7 +404,10 @@ mod tests {
             next[5] = kin::model_from_ticks(&zero, &[jaw + t; 6])[5];
             (p.squeeze(&HOME, &mut next), next[5] == HOME[5])
         };
-        assert!(held(-20.0) == (true, true) && held(20.0) == (true, false) && held(40.0) == (false, false));
+        assert!(held(-20.0) == (true, true) && held(5.0) == (true, false) && held(12.0) == (false, false));
+        // 서버가 놓았다고 해도 턱이 아직 닫혀 있으면 쥔 것이다. 턱이 열리면 놓은 것이다
+        let at = |t: f64| -> [f64; 6] { std::array::from_fn(|i| if i == 5 { kin::model_from_ticks(&zero, &[jaw + t; 6])[5] } else { HOME[i] }) };
+        assert!(p.holds(&at(0.0), false) && p.holds(&at(5.0), false) && !p.holds(&at(12.0), false));
         p.hand(false).unwrap();
         p.begin(&HOME);
         assert!(p.rel.is_none() && !p.lets_go());
