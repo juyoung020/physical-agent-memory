@@ -5,9 +5,11 @@
 //!   동작 요청이 `"hold_id"`(쥐려는 · 들고 있는 기억 물체 번호, `pam-arm move`)를 실었으면 그 요청이 도는 동안 두 답 모두 `"hold_id"` 를 함께 준다
 //!   (`--live` 가 쥠 신호에 실어 지도가 그 물체를 든 것으로 잡게).
 //! - 동작 포트: `{"keys":[[t 초, [틱 6]], ...], "torque_off_end": bool}` 한 줄 → 끝나면 `{"ok":..., "pos":[...]}` 한 줄.
-//!   키 사이는 [`ease`] 로 50 Hz 마다 목표를 옮긴다. 목표–실제 차이 > 80 틱 또는 부하 > 600 이 세 번 이어지면 그 자리에 서고 남은 키를 버린다.
+//!   키 사이는 [`ease`] 로 50 Hz 마다 목표를 옮긴다. 목표–실제 차이 · 부하가 STOP_ERR · STOP_LOAD 를 STOP_N 번 이어 넘으면 그 자리에 서고 남은 키를 버린다.
 //!   집게 실행기는 `pam-arm drive` 와 같은 차례: 닫는 키에서 집게가 막혀 멈추면 23 틱 더 조이고 0.3 s 뒤 토크 상한 70 % 로 쥔다.
 //!   끝에 팔 관절이 0.2 s 동안 3 틱 안으로 멈출 때까지(1.5 s 까지) 기다린다. torque_off_end 면 그 뒤 토크를 끈다(쉬는 자세에서는 끈다).
+//!   스트림: `{"stream": true}` → `{"ok":true,"stream":true}`, 이어서 줄마다 `{"goal":[틱 6]}` → `{"ok":true,"pos":[...],"load":[...],"hold":물었나}`(정책이 50 Hz 로 보낸다, `rl.rs`).
+//!   `{"read": true}` → 지금 관절값만. `{"end": true}` · 연결 끊김 · 0.3 s 동안 목표 없음이면 그 자리에 서고 끝난다. 한 번에 STREAM_STEP 틱보다 멀리 가지 않고 충돌 정지는 키 실행과 같다.
 //! - 동작 기록([`Arm::trace_to`] 폴더가 있으면, `pam-arm sysid` 가 읽는다): 요청마다 `<유닉스 ms>.jsonl`, 답의 "trace". 첫 줄 = 요청(시작 틱 · keys · 레지스터),
 //!   그다음 목표를 걸 때마다 {tc 건 시각 s, cmd 건 틱 6, tr 읽은 시각 s(읽기 가운데), read 틱 6, load 부하 6(0–1000), grip 집게 실행기 상태}, 정착도 같이, 끝 줄 = 답.
 use serde_json::{Value, json};
@@ -17,10 +19,11 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// 충돌 정지: 목표–실제 틱 차이 · 부하(0–1000) 문턱, 이어진 횟수
-const STOP_ERR: f64 = 80.0;
-const STOP_LOAD: u16 = 600;
-const STOP_N: u32 = 3;
+/// 충돌 정지: 목표–실제 틱 차이(22°) · 부하(0–1000) 문턱, 이어진 횟수. 80 · 600 · 3 일 때 실물에서 멈춘 20 번 가운데 18 번이 부하 200–460 의
+/// 뒤처짐뿐이었다(가볍게 스침 · 빠른 손목 돌림). 막힌 채 버티는 것은 서보의 과부하 보호가 막는다
+const STOP_ERR: f64 = 250.0;
+const STOP_LOAD: u16 = 900;
+const STOP_N: u32 = 10;
 /// 집게 실행기(틱): 닫기 키 = 실제 각보다 CLOSE_KEY 넘게 닫는 키, 이 키에서 MOVED 넘게 닫힌 뒤에만 막힘을 본다(출발 지연을 닿음으로 보지 않게),
 /// 5 번 폴링 동안 STILL 안이고 명령이 LAG 넘게 아래면 닿음 → SQUEEZE 더 조이고 0.3 s 뒤 HOLD_FRAC 토크로 쥔다(명령 = 지금 − HOLD_STEP).
 /// 쥔 각보다 RELEASE 넘게 여는 키면 놓음
@@ -32,6 +35,9 @@ const SQUEEZE: f64 = 23.0;
 const HOLD_STEP: f64 = 61.0;
 pub const HOLD_FRAC: f64 = 0.7;
 const RELEASE: f64 = 37.0;
+/// 스트림: 목표 하나가 앞 목표에서 갈 수 있는 틱, 목표 없이 기다리는 시간
+const STREAM_STEP: f64 = 60.0;
+const STREAM_WAIT: Duration = Duration::from_millis(300);
 /// 폴링 · 목표 갱신 주기(50 Hz)
 const POLL: Duration = Duration::from_millis(20);
 
@@ -157,6 +163,11 @@ impl Trace {
     }
 }
 
+/// 답 한 줄을 한 번에 보낸다: 조각내 쓰면 다음 조각이 상대의 확인을 40 ms 까지 기다린다(실물 정책이 50 Hz 대신 22 Hz 로 돌던 까닭)
+fn say(w: &mut TcpStream, v: &Value) -> std::io::Result<()> {
+    w.write_all(format!("{v}\n").as_bytes())
+}
+
 impl<B: Bus + 'static> Arm<B> {
     pub fn new(bus: B, log: std::fs::File) -> Arc<Arm<B>> {
         Arc::new(Arm {
@@ -267,6 +278,11 @@ impl<B: Bus + 'static> Arm<B> {
         }
     }
 
+    /// 집게가 물체를 물고 있나
+    fn holds(&self) -> bool {
+        matches!(self.grip.lock().unwrap().0, Phase::Squeeze(..) | Phase::Hold(_))
+    }
+
     fn set_goal(&self, g: &[f64; 6]) {
         self.bus.lock().unwrap().sync_goal(&goal_ticks(g));
     }
@@ -331,6 +347,66 @@ impl<B: Bus + 'static> Arm<B> {
         self.finish(keys.last().map(|k| k.1), torque_off, tr)
     }
 
+    /// 스트림 실행(모듈 설명): 줄마다 목표 하나. 답은 정착한 뒤의 것
+    fn run_stream(&self, r: &mut BufReader<TcpStream>, w: &mut TcpStream) -> Value {
+        let Some((p0, _)) = self.read() else { return json!({"ok": false, "why": "read fail"}) };
+        self.bus.lock().unwrap().enable(&p0);
+        let mut tr = self.open_trace(json!({"start": p0, "stream": true}));
+        let (mut g, mut bad) = (p0.map(|x| x as f64), 0u32);
+        let mut open = p0[5] as f64; // 닫기 시작한 집게 자리
+        if say(w, &json!({"ok": true, "stream": true, "pos": p0})).is_err() {
+            return self.finish(Some(g), false, tr);
+        }
+        let mut lost = true;
+        for line in r.lines() {
+            let Ok(line) = line else { break };
+            let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            if req["end"] == true {
+                lost = false;
+                break;
+            }
+            if req["read"] == true {
+                let Some((p, l)) = self.read() else { break };
+                if say(w, &json!({"ok": true, "pos": p, "load": l, "hold": self.holds()})).is_err() {
+                    break;
+                }
+                continue;
+            }
+            let t: Option<Vec<f64>> = req["goal"].as_array().filter(|a| a.len() == 6).and_then(|a| a.iter().map(Value::as_f64).collect());
+            let Some(t) = t else { break };
+            let was = g[5];
+            g = std::array::from_fn(|i| g[i] + (t[i] - g[i]).clamp(-STREAM_STEP, STREAM_STEP));
+            let mut cmd = g;
+            if let Some(c) = *self.cur.lock().unwrap() {
+                if g[5] > was {
+                    open = c.0[5] as f64;
+                }
+                cmd[5] = self.grip_exec(g[5], c.0[5], g[5] < open - CLOSE_KEY, open);
+            }
+            if let Some(stop) = self.guard(&cmd, &mut bad, "stream", &mut tr) {
+                return tr.close(stop);
+            }
+            let (p, l) = self.cur.lock().unwrap().unwrap_or((p0, [0; 6]));
+            if say(w, &json!({"ok": true, "pos": p, "load": l, "hold": self.holds()})).is_err() {
+                break;
+            }
+        }
+        // 끊긴 것: 목표를 지금 자리로 당겨 바로 선다
+        if lost {
+            if let Some((p, _)) = self.read() {
+                g = p.map(|x| x as f64);
+                self.set_goal(&g);
+            }
+            self.log("stream lost: hold here");
+        }
+        let mut out = self.finish(Some(g), false, tr);
+        if lost {
+            out["ok"] = json!(false);
+            out["why"] = json!("stream lost");
+        }
+        out
+    }
+
     /// 끝: 정착(팔 관절이 0.2 s 동안 3 틱 안, 1.5 s 까지; 쥐고 있으면 실행기가 계속 쥔다) · torque_off 면 토크 끔 · 답
     fn finish(&self, goal: Option<[f64; 6]>, torque_off: bool, mut tr: Trace) -> Value {
         let mut out = json!({"ok": true});
@@ -393,7 +469,7 @@ impl<B: Bus + 'static> Arm<B> {
         let Ok(mut w) = c.try_clone() else { return };
         for line in BufReader::new(c).lines().map_while(Result::ok) {
             let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-            if writeln!(w, "{}", self.state_answer(&req)).is_err() {
+            if say(&mut w, &self.state_answer(&req)).is_err() {
                 return;
             }
         }
@@ -416,14 +492,28 @@ impl<B: Bus + 'static> Arm<B> {
 
     fn h_move(&self, c: TcpStream) {
         let Ok(mut w) = c.try_clone() else { return };
-        for line in BufReader::new(c).lines().map_while(Result::ok) {
+        let mut r = BufReader::new(c);
+        let mut line = String::new();
+        while matches!({ line.clear(); r.read_line(&mut line) }, Ok(n) if n > 0) {
             let req: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(e) => {
-                    let _ = writeln!(w, "{}", json!({"ok": false, "why": format!("json: {e}")}));
+                    let _ = say(&mut w, &json!({"ok": false, "why": format!("json: {e}")}));
                     continue;
                 }
             };
+            if req["stream"] == true {
+                let _ = w.set_nodelay(true);
+                // 시간 제한은 읽는 소켓에 건다: Windows 에서는 try_clone 한 쪽에 걸면 듣지 않는다
+                let _ = r.get_ref().set_read_timeout(Some(STREAM_WAIT));
+                let res = self.run_stream(&mut r, &mut w);
+                let _ = r.get_ref().set_read_timeout(None);
+                self.log(&format!("stream {res}"));
+                if say(&mut w, &res).is_err() {
+                    return;
+                }
+                continue;
+            }
             let keys: Option<Vec<(f64, [f64; 6])>> = req["keys"].as_array().map(|ks| {
                 ks.iter()
                     .filter_map(|k| {
@@ -441,7 +531,7 @@ impl<B: Bus + 'static> Arm<B> {
             };
             *self.hold_id.lock().unwrap() = None;
             self.log(&format!("move {res}"));
-            if writeln!(w, "{res}").is_err() {
+            if say(&mut w, &res).is_err() {
                 return;
             }
         }
@@ -568,6 +658,77 @@ mod tests {
         for ev in ["gripper_contact", "gripper_hold", "gripper_release"] {
             assert!(log.contains(ev), "{ev} 없음:\n{log}");
         }
+    }
+
+    /// 스트림에 목표 다섯 개를 보내고 `after` 를 한 뒤 끝 답을 읽는다
+    fn stream(after: impl FnOnce(&mut TcpStream)) -> (Value, Duration, [f64; 6]) {
+        let (a, ..) = arm(None, 0.0);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (b, s) = (a.clone(), l.accept().unwrap().0);
+        std::thread::spawn(move || b.h_move(s));
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut lines = BufReader::new(c.try_clone().unwrap()).lines();
+        let mut say = |c: &mut TcpStream, v: Value| -> Value {
+            writeln!(c, "{v}").unwrap();
+            serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap()
+        };
+        assert_eq!(say(&mut c, json!({"stream": true}))["stream"], true);
+        for i in 1..=5 {
+            assert_eq!(say(&mut c, json!({"goal": [2047 + 10 * i, 2047, 2047, 2047, 2047, 2400]}))["ok"], true);
+        }
+        let t = Instant::now();
+        after(&mut c);
+        let end = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        let goal = a.bus().goal;
+        (end, t.elapsed(), goal)
+    }
+
+    #[test]
+    fn stream_grips_like_keys() {
+        // 1600 틱에서 막히는 물체를 스트림으로 닫음: 0.3 s 뒤 70 % 로 쥐고 답에 hold, 열면 놓음
+        let (a, limits, _) = arm(None, 1600.0);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (b, s) = (a.clone(), l.accept().unwrap().0);
+        std::thread::spawn(move || b.h_move(s));
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut r = BufReader::new(c.try_clone().unwrap());
+        let mut say = |v: Value| -> Value {
+            c.write_all(format!("{v}\n").as_bytes()).unwrap();
+            let mut l = String::new();
+            r.read_line(&mut l).unwrap();
+            serde_json::from_str(&l).unwrap()
+        };
+        assert_eq!(say(json!({"stream": true}))["stream"], true);
+        let mut to = |g0: f64, g1: f64, n: i32| {
+            let mut v = Value::Null;
+            for i in 0..n {
+                v = say(json!({"goal": [2047, 2047, 2047, 2047, 2047, g0 + (g1 - g0) * (i as f64 / 20.0).min(1.0)]}));
+                std::thread::sleep(POLL);
+            }
+            v
+        };
+        let v = to(2400.0, 1350.0, 60);
+        assert!(v["hold"] == true && v["ok"] == true, "{v}");
+        assert_eq!(*limits.lock().unwrap(), vec![HOLD_FRAC]);
+        let v = to(1350.0, 2300.0, 30);
+        assert!(v["hold"] == false, "{v}");
+        assert_eq!(*limits.lock().unwrap(), vec![HOLD_FRAC, 1.0]);
+    }
+
+    #[test]
+    fn stream_ends_when_told() {
+        let (end, _, goal) = stream(|c| writeln!(c, "{}", json!({"end": true})).unwrap());
+        assert_eq!(end["ok"], true, "{end}");
+        assert_eq!(goal[0], 2097.0);
+    }
+
+    #[test]
+    fn stream_stops_on_silence_while_connected() {
+        let (end, took, _) = stream(|_| {});
+        assert_eq!(end["why"], "stream lost", "{end}");
+        assert!(took >= STREAM_WAIT && took < STREAM_WAIT + Duration::from_secs(2), "{took:?}");
     }
 
     #[test]

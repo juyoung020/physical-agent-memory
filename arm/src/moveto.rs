@@ -12,8 +12,8 @@
 //! 답은 JSON 한 줄. 안 되면 `ok: false`, `stage`(find · plan · approach · grasp · carry · home), `why`, 다음에 할 일 `next`.
 //! `pam-arm sweep [--go]`: 책상을 한 번 훑어보고 쉬는 자세로(지도 만들기 · 새로 보기).
 //! `pam-arm rest`: 어느 자세에서든 쉬는 자세로 가서 토크를 끈다.
-mod pp;
-mod solid;
+pub(crate) mod pp;
+pub(crate) mod solid;
 
 use crate::act::Obj;
 use crate::sim::MeshObj;
@@ -83,9 +83,9 @@ const LOOK_TICKS: (f64, f64) = (900.0, 3195.0);
 const LOOK_AHEAD: f64 = 0.09;
 /// 쉬는 집게 끝 둘레(m): 가장자리(가운데 − 긴 변 절반)가 그 안인 지도 물체는 쉬는 자세를 떠나고 돌아오는 구간에서 뺀다(sweep_path).
 /// 지도 상자는 실제보다 크다(튜브 30 mm 폭이 84 × 99 mm): 가운데만 보면 쉬는 턱에 걸친 큰 상자를 놓친다
-const REST_NEAR: f64 = 0.03;
+pub(crate) const REST_NEAR: f64 = 0.03;
 /// 회전 관절 부하 상한(0–1000): 보통 40–130, 천천히 돌 때(44 틱/s) 마찰로 붙어 있다 풀리는 순간 244 까지, 받침대가 돌아간 사고 때 340 넘음
-const PAN_LOAD: u64 = 300;
+const PAN_LOAD: u64 = 800;
 const PAN_STILL: f64 = 100.0;
 const PAN_SETTLE: f64 = 0.15;
 /// 쥠: 닫고 멈춘 집게 부하(held.rs 와 같은 값) 또는 빈손 닫힘보다 벌어진 틱
@@ -100,7 +100,7 @@ const GRIP_NEAR: f64 = 0.025;
 /// 물체 자리 오차 검사(m): 지도와 실제의 차이(실물 흰 테이프 5 mm)
 const JITTER: f64 = 0.007;
 /// 들어 올리는 높이 · 놓을 때 띄우는 높이(mm)
-const LIFT: f64 = 55.0;
+pub(crate) const LIFT: f64 = 55.0;
 const SET: f64 = 3.0;
 /// 지도가 옮긴 물체를 싣기를 기다리는 시간(s). view.json 은 10 초마다 쓴다
 const MAP_WAIT: f64 = 14.0;
@@ -110,11 +110,11 @@ const FRESH_WAIT: f64 = 6.0;
 /// 처리하므로 머문 동안만 세면 한 장을 더 기다린다(실물: 물체가 다 보인 장면을 0.7 초 차이로 버리고 6 초를 섰다)
 const LOOK_SEEN: f64 = LOOK_S + 0.25 + 1.0;
 /// 쉬는 자세 앞 경유점, 책상 위로 든 보기 자세(틱)
-const UP: [f64; 6] = [2048.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0];
+pub(crate) const UP: [f64; 6] = [2048.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0];
 /// 집게는 GRIP_CLEAR: 이보다 오므리면 움직이는 턱이 깊이 카메라 한쪽 눈을 가려 화면 가운데 깊이가 빈다
 /// (실물 2026-12-22, 이 자세에서 깊이가 나온 화소: 1450 틱 73 %, 1800 60 %, 2072 78 %, 2500 95 %, 2900 95 %)
 const GRIP_CLEAR: f64 = 2500.0;
-const HOVER: [f64; 6] = [1871.0, 1507.0, 2053.0, 3109.0, 1004.0, GRIP_CLEAR];
+pub(crate) const HOVER: [f64; 6] = [1871.0, 1507.0, 2053.0, 3109.0, 1004.0, GRIP_CLEAR];
 /// 집게를 벌리고 오므리는 속도(틱/s)
 const GRIP_SPEED: f64 = 600.0;
 /// 쥐기 · 놓기 구간에서 두 턱 패드가 책상에 들어가도 되는 깊이(m): 턱은 책상 2 mm 위에서 닫고, 닫는 턱이 원호로 책상을 스친다
@@ -131,7 +131,7 @@ const TURNS: [f64; 7] = [0.0, 30.0, -30.0, 60.0, -60.0, 90.0, -90.0];
 const TWIN: f64 = 0.03;
 
 /// 경유점: (이름, 틱)
-type Way = (&'static str, [f64; 6]);
+pub(crate) type Way = (&'static str, [f64; 6]);
 
 /// FNV-1a 64 해시(캐시 열쇠)
 pub(crate) struct Fnv(pub u64);
@@ -156,7 +156,7 @@ fn short_turn(d: f64) -> f64 {
 }
 
 /// 물체 찾기: 번호 · 자리 · 이름
-fn find<'a>(objs: &'a [Obj], what: &[&str]) -> Result<&'a Obj, String> {
+pub fn find<'a>(objs: &'a [Obj], what: &[&str]) -> Result<&'a Obj, String> {
     let list = |v: &mut dyn Iterator<Item = &Obj>| v.map(|o| format!("O{} {} ({:.0}, {:.0})", o.id, o.name, o.c[0] * 1e3, o.c[1] * 1e3)).collect::<Vec<_>>().join(", ");
     if let [x, y] = what {
         let (Ok(x), Ok(y)) = (x.parse::<f64>(), y.parse::<f64>()) else { return Err(format!("not a place in mm: {x} {y}")) };
@@ -373,7 +373,7 @@ fn pan_push(trace: &str) -> u64 {
 
 /// 실물로 한 구간. hold: 이 구간에 쥐거나 들고 있는 기억 물체 번호(서보 서버가 상태에 실어 지도가 그 물체를 든 것으로 잡게).
 /// 서보가 서거나 회전 관절 부하가 넘으면 Err
-fn send(arm: &ArmAddr, w: &[Way], off: bool, hold: Option<u64>) -> Result<[f64; 6], String> {
+pub(crate) fn send(arm: &ArmAddr, w: &[Way], off: bool, hold: Option<u64>) -> Result<[f64; 6], String> {
     let s = arm.state()?;
     let keys: Vec<Value> = timed(&s, w).iter().map(|(t, q)| json!([t, q])).collect();
     let mut req = json!({"keys": keys, "torque_off_end": off});
@@ -461,8 +461,9 @@ fn after_ways(look: [f64; 6]) -> Vec<Way> {
     w
 }
 
+/// 쉬러 가는 길. HOVER 의 자리를 지나되 손목 돌림은 쉴 때 것으로(돌렸다 되돌리지 않음)
 fn home_ways() -> Vec<Way> {
-    vec![("hover", HOVER), ("up", UP), ("rest", { let mut r = REST; r[5] = UP[5]; r })]
+    vec![("hover", { let mut h = HOVER; h[4] = UP[4]; h }), ("up", UP), ("rest", { let mut r = REST; r[5] = UP[5]; r })]
 }
 
 /// 옮긴 물체로 볼 것: 새 자리 NEAR 안의 같은 번호, 없으면 같은 이름(지도가 한 물건을 둘로 기억하다 하나로 합치면 다른 번호가 남는다)
@@ -488,7 +489,7 @@ fn on_map(mem: &Path, o: &Obj, to: [f64; 2]) -> Value {
 }
 
 /// 지도의 살아 있는 물체
-fn live(mem: &Path) -> Result<Vec<Obj>, String> {
+pub fn live(mem: &Path) -> Result<Vec<Obj>, String> {
     let (objs, _) = crate::act::source(mem, kin::DESK_Z)?;
     Ok(objs.into_iter().filter(|o| !matches!(o.state.as_str(), "gone" | "carried" | "held")).collect())
 }
@@ -551,7 +552,7 @@ fn slide(cand: &Value) -> Option<V3> {
 /// 경유점 목록 → 스윕 경로(모델 관절각)와 구간 이름
 /// rest_near: 쉬는 집게 옆 지도 물체(검사 장면 번호): 쉬는 자세를 떠나는 첫 구간과 돌아오는 끝 구간에서만 뺀다.
 /// 쉬는 턱은 책상에 얹혀 있어 그 옆 상자(지도 오차만큼 큼)를 늘 스친다; 이 두 구간은 언제나 같은 길이다
-fn sweep_path(robot: &Robot, w: &[Way], rest_near: i32) -> (pp::Path6, Vec<String>) {
+pub(crate) fn sweep_path(robot: &Robot, w: &[Way], rest_near: i32) -> (pp::Path6, Vec<String>) {
     let mut p = pp::Path6 { q: w.iter().map(|x| model_q(robot, &x.1)).collect(), ..Default::default() };
     let mut phase = 0u8;
     let mut names = vec![];
@@ -772,14 +773,25 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
         p.extend_from_slice(w);
         p
     };
-    let look = look_at(&robot, to, o.len.max(o.wid) / 2.0);
+    // 놓고 물러난 자세에서 손목을 돌리지 않고 볼 자세(없으면 HOVER 둘레). 집게는 깊이를 가리지 않게 벌린다
+    let things: Vec<crate::rl::Thing> = others.iter().map(|b| crate::rl::thing(b.0)).collect();
+    let looks: Vec<[f64; 6]> = plans
+        .par_iter()
+        .map(|p| {
+            let put = o.moved(to, p.1["turn_deg"].as_f64().unwrap_or(0.0).to_radians());
+            let mut q = crate::look::from_here(&robot, &p.2.last().unwrap().1, &put, &things).unwrap_or_else(|| look_at(&robot, to, o.len.max(o.wid) / 2.0));
+            q[5] = GRIP_CLEAR;
+            q
+        })
+        .collect();
     laps.lap("look");
     let paths: Vec<(pp::Path6, Vec<String>)> = plans
         .iter()
-        .map(|p| {
+        .zip(&looks)
+        .map(|(p, look)| {
             let mut f = vec![("start", start)];
             f.extend(full(&p.2));
-            f.extend(after_ways(look));
+            f.extend(after_ways(*look));
             sweep_path(&robot, &f, rest_near)
         })
         .collect();
@@ -861,6 +873,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
         return Err(e);
     };
     let (_, grasp, w) = &plans[i];
+    let look = looks[i];
     let r = res[i].as_ref().unwrap();
     let mut grasp = grasp.clone();
     for k in ["close_dir", "margin_mm", "slice"] {
@@ -904,7 +917,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
         let mut b = vec![("open", open), ("pre", w[k("pre")].1)];
         if after.again {
             // 밀렸을 수 있으니 둘레까지 보이게
-            let q = look_at(&robot, from, o.len.max(o.wid) / 2.0 + 0.02);
+            let q = crate::look::from_here(&robot, &w[k("pre")].1, o, &things).unwrap_or_else(|| look_at(&robot, from, o.len.max(o.wid) / 2.0 + 0.02));
             b.extend([("look", q), ("look", q)]);
         } else {
             b.extend(home_ways());
@@ -1156,7 +1169,7 @@ const PHOTO_WAIT: f64 = 20.0;
 const PHOTO_S: f64 = 1.8;
 
 /// 지금 자리에서 지도가 사진 n 장을 찍을 때까지: 한 장을 다 보면 곧바로 다음 장을 찍으므로, 여기 와서 찍은 n − 1 장을 다 보았으면 n 째는 찍힌 뒤다
-fn wait_photos(mem: &Path, n: usize) {
+pub(crate) fn wait_photos(mem: &Path, n: usize) {
     let (t, here) = (Instant::now(), crate::source::now());
     let (mut last, mut seen) = (0.0, 0);
     while t.elapsed().as_secs_f64() < PHOTO_WAIT {

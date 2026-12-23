@@ -14,7 +14,7 @@ All numbers are from simulation (about 6,000 episodes on training objects, 800 t
 |---|---|---|---|---|
 | `pick.bin` | 81.5 % | 79.8 % | 69.6 % | 49.0 % |
 
-`pick` and `place` have not run on the real arm yet, and no command uses them. `place.bin` was not trained for a frozen map: 28 % with it.
+On the real arm `focus` has run (2026-12-23): 9 of the 12 things on the desk reached in 1.2 to 3.0 s, 5 to 23 px from the middle, at 50 Hz (two were out of reach, one lay under a cable). `pam-arm look` does the same without a policy, faster and nearer to the middle (1.5 s and 33 px against 2.2 s and 60 px on six objects). `pick` and `place` have not run on the real arm yet, and no command uses them. `place.bin` was not trained for a frozen map: 28 % with it.
 
 ## File format
 
@@ -72,3 +72,17 @@ Lengths in metres, camera frame x right, y up, z forward, every value clamped to
 | 66–77 | the three nearest other objects within 35 cm: likeness × 10, centre in the gripper frame × 8 |
 
 Mesh points, nine values each (place × 10 and normal in the gripper frame, thickness there, room between the fingers, how well it can be gripped), in five sets: 32 over the target, 24 at its thin parts, the 32 nearest to the tip, 16 on the place to put it, 8 on each near object. Until the object is held, its pose is the one in the map; from then on it moves with the gripper.
+
+## Switching a skill on and off
+
+```
+pam-arm rl on focus <O<id> | name | x y> [--mem DIR] [--arm URL] [--weights FILE] [--secs S] [--go]
+pam-arm rl off
+pam-arm rl status
+```
+
+`rl on` first runs the policy on the arm model with the current map and checks the path with the planner. Without `--go` it only prints the result. With `--go` it lifts the arm to a free pose if needed, then runs the policy at 50 Hz until the object is in the middle of the picture, the time is over or `rl off` is called. `pick` and `place` cannot be switched on yet: their grasp inputs are not built from the map.
+
+The motion goes through the servo server's stream request (`{"stream": true}`, then one `{"goal": [6 ticks]}` per step, `{"end": true}` to finish), so the servo server has to run this version. The stream stops after 0.3 s without a goal, on a lost connection (on the twin the arm stood still 0.14 s later) and on the same collision limit as other motions, and a goal may move at most 60 ticks.
+
+On the twin arm `rl on focus --go` reached the object in 7 of 8, 6 of 8 and 4 of 8 tries in three scenes; in a fourth it refused every start because the resting gripper touches a mug.

@@ -140,9 +140,15 @@
   .hit .by { font-size:10.5px; padding:1px 7px; border-radius:999px; border:1px solid var(--line); color:#c9cfdc; }
   .lbl.find { border-color:rgba(74,222,128,.6); }
   body.ui-off #b_reset, body.ui-off #b_level, body.ui-off #trk, body.ui-off #cam, body.ui-off #sgc, body.ui-off #tools, body.ui-off #panel, body.ui-off #title, body.ui-off #keys, body.ui-off #find, body.ui-off #floors, body.ui-off #show, body.ui-off #legend { display:none; }
+  /* the Show list folds to its heading (tap it); on a phone it starts folded and one button clears the whole screen */
+  #show .hd { cursor:pointer; user-select:none; -webkit-user-select:none; display:flex; align-items:center; justify-content:space-between; gap:14px; }
+  #show .hd::after { content:""; width:7px; height:7px; border-right:2px solid currentColor; border-bottom:2px solid currentColor; transform:translateY(-2px) rotate(45deg); transition:transform .15s; }
+  #show.shut { width:auto; min-width:0; } #show.shut .hd { margin:0; } #show.shut .hd::after { transform:translateY(2px) rotate(-135deg); } #show.shut label { display:none; }
+  #b_ui { position:absolute; right:14px; bottom:66px; z-index:8; width:42px; height:42px; padding:0; display:none; align-items:center; justify-content:center; background:var(--panel); border:1px solid var(--line);
+    border-radius:50%; color:#cfd5e2; cursor:pointer; }
   canvas.crop { max-width:100%; image-rendering:pixelated; border:1px solid var(--line); display:block; }
   .stats { color:var(--mute); font-size:11px; }
-  @media (max-width:700px) { #panel { left:8px; right:8px; width:auto; top:auto; height:45%; } body.panel-open #b_reset { right:14px; bottom:calc(45% + 24px); } body.panel-open #b_level { right:64px; bottom:calc(45% + 24px); } #keys, #legend, #floors, #cam, #sgc { display:none !important; } #show { bottom:14px; } #find { left:8px; right:8px; top:56px; width:auto; } #f_out { max-height:30vh; } }
+  @media (max-width:700px) { #panel { left:8px; right:8px; width:auto; top:auto; height:45%; } body.panel-open #b_reset { right:14px; bottom:calc(45% + 24px); } body.panel-open #b_level { right:64px; bottom:calc(45% + 24px); } #keys, #legend, #floors, #cam, #sgc { display:none !important; } #show { bottom:14px; left:14px; } #show .hd { min-height:28px; font-size:13px; } #title { display:none; } #tools { left:8px; right:8px; top:8px; overflow-x:auto; scrollbar-width:none; } #b_ui { display:flex; } body.ui-off #b_ui { opacity:.55; bottom:14px; } body.panel-open #b_ui { bottom:calc(45% + 76px); } #find { left:8px; right:8px; top:56px; width:auto; } #f_out { max-height:30vh; } }
 </style>
 </head>
 <body>
@@ -159,6 +165,7 @@
 <div id="keys"><b>Drag</b><span id="k_drag">pan</span><b>Wheel</b>zoom<b>Click an object</b>see its card<b>/</b>search<b>T</b>plan<b>F</b>3D (again: follow camera)<b>Esc</b>clear<b>H</b>hide UI</div>
 <div id="legend"><i class="ln" style="--c:#ff3d9a"></i>Walked path<i class="dt" style="--c:#22c55e"></i>Start</div>
 <button id="b_reset" title="Reset: re-acquire the camera pose and rebuild the map from empty" aria-label="Reset map"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg></button>
+<button id="b_ui" title="Hide or show everything over the map (H)" aria-label="Hide or show the controls"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg></button>
 <div id="trk" role="status"></div>
 <button id="b_level" title="Level: hold the camera level, then press to turn the map so the current camera pose is horizontal" aria-label="Level the map"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 12h18"/><circle cx="12" cy="12" r="3"/></svg>Level</button>
 <div id="cam"><div class="hd">Camera</div><img id="cam_img" alt="live camera"></div>
@@ -3145,6 +3152,11 @@ $("show").innerHTML = '<div class="hd">Show</div>' + SHOW.map(([t, id, inv]) => 
 for (const l of $("show").querySelectorAll("label")) l.onclick = e => { e.preventDefault(); const c = $(l.dataset.id); c.checked = !c.checked; c.dispatchEvent(new Event("change")); syncShow(); invalidate(); };
 for (const [, id] of SHOW) $(id).addEventListener("change", syncShow);
 syncShow();
+// folded or open: as last left on this device; a phone starts folded
+let shut = null; try { shut = localStorage.getItem("show-shut"); } catch (e) { /* private page */ }
+$("show").classList.toggle("shut", shut === null ? innerWidth <= 700 : shut === "1");
+$("show").firstChild.onclick = () => { const v = $("show").classList.toggle("shut"); try { localStorage.setItem("show-shut", v ? "1" : "0"); } catch (e) { /* private page */ } };
+$("b_ui").onclick = () => document.body.classList.toggle("ui-off");
 $("c_walls").onchange = () => { gWalls.visible = $("c_walls").checked; invalidate(); };
 $("c_map").onchange = () => { gMap.visible = $("c_map").checked; invalidate(); };
 $("c_robot").onchange = () => { gRobot.visible = $("c_robot").checked; robotEdges(); invalidate(); };
