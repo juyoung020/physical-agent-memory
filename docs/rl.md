@@ -87,8 +87,11 @@ Mesh points, nine values each (place × 10 and normal in the gripper frame, thic
 ```
 pam-arm rl on focus|pick <O<id> | name | x y> [--mem DIR] [--arm URL] [--weights FILE] [--secs S] [--tries N] [--go]
 pam-arm rl off
+pam-arm rl back
 pam-arm rl status
 ```
+
+`rl back` puts the object that the last `pick` holds down where it was grasped: the recorded way back, open, up. It refuses when the last run was not a pick that holds something or when the arm has moved since. On the real arm: 3 of 3 with the roll of tape.
 
 `rl on` first runs the policy on the arm model with the current map and checks the path with the planner. Without `--go` it only prints the result. With `--go` it lifts the arm to a free pose if needed, then runs the policy at 50 Hz until the skill is done (`focus`: the object is in the middle of the picture; `pick`: it is held 5 cm over the desk for 0.3 s), the time is over or `rl off` is called. `place` cannot be switched on yet.
 

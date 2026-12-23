@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm rl back`: puts the object that `rl on pick` holds down where it was grasped, back along the way it was lifted.
 - `rl on pick` tries again by itself: when the jaws close on nothing the arm looks at the object again and grasps where the map then has it, three tries in all (`--tries`).
 - `pam-arm look <object> --go`: looks at one object again and answers where it is now. It stays still when the object is already in view and never turns the wrist. It says so when the map did not see the object. On the real arm 8 of 8 objects were seen, 4 to 8 s each.
 - `pam-arm rl on focus <object> --go`: a learned policy turns the wrist camera to an object. On the real arm it reached 9 of the 12 things on the desk in 1.2 to 3.0 s, 5 to 23 px from the middle (two were out of reach, one lay under a cable). It had run at 22 Hz instead of the 50 Hz it was trained at, because answers went out in pieces and waited 40 ms for the other side.

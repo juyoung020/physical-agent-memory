@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 pub const HELP: &str = "pam-arm rl on focus|pick <O<id>|name|x y> [--mem <memory folder>] [--arm host:port] [--weights <file>] [--secs s] [--tries n] [--go]
 pam-arm rl off       turn the running policy off: the arm stops where it is and keeps its torque
+pam-arm rl back      put the object the last pick holds down where it was grasped: back along the way it was lifted, open, up again
 pam-arm rl status    which policy runs, on what, and how the last one ended
 
   Turns a learned policy on for one object and answers in one JSON line when it is off again (reached, time over, rl off, or stopped for safety).
@@ -311,6 +312,48 @@ fn status() -> Value {
     v
 }
 
+/// 집기 기록(관절 읽은 값과 집게 상태)에서 내려놓는 길: 끝에서 쥔 순간까지 거꾸로 `STEP` 줄마다, 거기서 벌리고, 어깨를 들어 물러남.
+/// grip = 지금 집게(쥔 채), 쥔 적이 없으면 None
+fn way_back(rows: &[([f64; 6], bool)], grip: f64) -> Option<Vec<Way>> {
+    const STEP: usize = 16;
+    let caught = rows.iter().position(|r| r.1)?;
+    let with = |q: [f64; 6], g: f64| [q[0], q[1], q[2], q[3], q[4], g];
+    let mut w: Vec<Way> = (caught + 1..rows.len()).rev().skip(STEP - 1).step_by(STEP).map(|i| ("back", with(rows[i].0, grip - 20.0))).collect();
+    let at = rows[caught].0;
+    w.push(("back", with(at, grip - 20.0)));
+    w.push(("open", with(at, grip + 330.0)));
+    let mut up = with(at, grip + 330.0);
+    up[1] -= 260.0;
+    w.push(("back", up));
+    Some(w)
+}
+
+/// 마지막 집기가 든 물체를 집은 자리에 내려놓는다. 물체가 있던 자리라 비어 있고, 방금 지나온 길이라 따로 검사하지 않는다
+fn back(v: &[String]) -> Result<Value, String> {
+    let last = status();
+    if last["policy"] != "pick" || last["ok"] != true || last["hold"] != true {
+        return Err("the last policy run was not a pick that holds an object".into());
+    }
+    let arm = ArmAddr::from_args(v, REAL_ARM)?;
+    let now = arm.state()?;
+    let end: Vec<f64> = last["ticks"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+    if end.len() != 6 || (0..6).any(|i| (end[i] - now[i]).abs() > 40.0) {
+        return Err("the arm is no longer where the pick ended: use pam-arm rest or pam-arm move".into());
+    }
+    let path = last["trace"].as_str().ok_or("the pick left no trace")?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let rows: Vec<([f64; 6], bool)> = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter_map(|r| {
+        let q: Vec<f64> = r["read"].as_array()?.iter().filter_map(Value::as_f64).collect();
+        Some((q.try_into().ok()?, r["grip"] != "free"))
+    }).collect();
+    let w = way_back(&rows, now[5]).ok_or("the trace has no grasp")?;
+    let id = last["object"].as_str().and_then(|o| o.trim_start_matches('O').split(' ').next()?.parse().ok());
+    let at = crate::moveto::send(&arm, &w, false, id)?;
+    let r = json!({"ok": true, "policy": "back", "object": last["object"], "on": false, "ticks": at, "at": crate::source::now()});
+    put_status(&r);
+    Ok(r)
+}
+
 /// 빈손으로 끝난 집기를 다시: 물체를 다시 보고(헛집을 때마다 몇 cm 밀린다) 지도가 새로 준 자리에서 켠다. 앞 시도들은 답의 tries 에
 fn again(v: &[String], mut on: impl FnMut(&[String]) -> Result<Value, String>, mut look: impl FnMut(&[String]) -> Result<Value, String>) -> Result<Value, String> {
     let n: usize = v.iter().position(|a| a == "--tries").and_then(|i| v.get(i + 1)).map_or(Ok(3), |s| s.parse()).map_err(|_| "--tries <number>")?;
@@ -343,6 +386,7 @@ pub fn run(v: &[String], robot_xml: &Path) -> i32 {
     let r = match v.get(1).map(String::as_str) {
         Some("on") => again(v, |v| on(v, robot_xml), |v| crate::look::job(v, robot_xml)),
         Some("off") => Ok(off()),
+        Some("back") => back(v),
         Some("status") => Ok(status()),
         _ => {
             println!("{HELP}");
@@ -701,6 +745,16 @@ mod tests {
     use super::*;
 
     const SIZES: [usize; 5] = [50, 128, 128, 64, 6];
+
+    #[test]
+    fn the_way_back_ends_where_the_object_was_caught() {
+        let rows: Vec<([f64; 6], bool)> = (0..60).map(|i| ([2000.0, 2000.0 - i as f64, 2000.0, 2000.0, 2000.0, 1369.0], i >= 20)).collect();
+        let w = way_back(&rows, 1369.0).unwrap();
+        let lift: Vec<f64> = w.iter().map(|x| x.1[1]).collect();
+        assert_eq!(lift, [1956.0, 1972.0, 1980.0, 1980.0, 1720.0]);
+        assert!(w[..3].iter().all(|x| x.1[5] < 1369.0) && w[3..].iter().all(|x| x.1[5] == 1699.0) && w[3].0 == "open");
+        assert!(way_back(&rows[..20], 1369.0).is_none());
+    }
 
     #[test]
     fn an_empty_grasp_is_tried_again_where_the_object_now_is() {
