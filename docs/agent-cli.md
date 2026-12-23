@@ -50,10 +50,12 @@ $ pam-arm sweep --go
 ## Look at one object again (real arm)
 
 ```
-pam-arm look <O<id>|name|x y> [--mem <memory folder>] [--arm host:port] [--go]
+pam-arm look <O<id>|name|x y> [--on <O<id>|name>] [--mem <memory folder>] [--arm host:port] [--go]
 ```
 
 Answers where the object is now: `place_mm`, and `moved_mm` against where the map had it before. An object already well in view is not moved to (`"moved":false`). Otherwise the arm takes the pose that needs the least motion among those that have the object above the jaws in the picture, at least 20 cm away (nearer, the depth camera measures almost nothing) and not hidden. The wrist never turns; an empty gripper opens so that it hides less. `ok` is true only when the map has seen the object again from there; otherwise `why` says that it was not seen within 12 s. Without `--go`: the pose and the collision check only. The arm stays there with its torque on; `pam-arm rest` ends it.
+
+`--on` checks a stacked object: `on_it` is true when the map has seen it again, its centre lies within the other object and its bottom is within 15 mm of the other's top; `on` gives the distance to the edge and the height difference.
 
 Real arm, 2026-12-23, dark room: 8 of 8 objects seen, 4 to 8 s each, of which 1 to 3 s are motion and the rest is the wait for the map's next photo.
 

@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm look <object> --on <other>`: also answers whether the object stands on the other one, to check a stack after it was put there. Tested on made-up objects; on the real arm only with objects that are not stacked.
 - `pam-arm rl back`: puts the object that `rl on pick` holds down where it was grasped, back along the way it was lifted.
 - `rl on pick` tries again by itself: when the jaws close on nothing the arm looks at the object again and grasps where the map then has it, three tries in all (`--tries`).
 - `pam-arm look <object> --go`: looks at one object again and answers where it is now. It stays still when the object is already in view and never turns the wrist. It says so when the map did not see the object. On the real arm 8 of 8 objects were seen, 4 to 8 s each.

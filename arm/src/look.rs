@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-pub const HELP: &str = "pam-arm look <O<id>|name|x y> [--mem <memory folder>] [--arm host:port] [--go]
+pub const HELP: &str = "pam-arm look <O<id>|name|x y> [--on <O<id>|name>] [--mem <memory folder>] [--arm host:port] [--go]
   Looks at one object of the live map again and answers where it is now (place_mm, moved_mm against where the map had it before).
+  --on: also answers whether it now stands on that other object (on_it), for checking after it was put there.
   An object already well in view is not moved to. Otherwise the arm goes straight to the nearest pose that has it in the middle of the
   picture, without turning the wrist. Without --go: the pose and the collision check only. The arm stays there with its torque on (pam-arm rest).";
 
@@ -152,6 +153,16 @@ fn solve(mut m: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
     Some(x)
 }
 
+/// 받침 위에 서 있나: 가운데가 받침의 가로 상자(긴 변 방향으로 돌린 것) 안이고, 밑이 받침 윗면에서 ON_Z 안. 답: (서 있나, 가장자리까지 남은 거리 m, 밑과 윗면의 차 m)
+fn stands_on(o: &Obj, base: &Obj) -> (bool, f64, f64) {
+    const ON_Z: f64 = 0.015;
+    let d = [o.c[0] - base.c[0], o.c[1] - base.c[1]];
+    let (s, c) = base.yaw.sin_cos();
+    let room = (base.len / 2.0 - (d[0] * c + d[1] * s).abs()).min(base.wid / 2.0 - (d[1] * c - d[0] * s).abs());
+    let gap = o.bottom - base.top;
+    (room > 0.0 && gap.abs() < ON_Z, room, gap)
+}
+
 fn split(objs: &[Obj], id: u64) -> Option<(Thing, Vec<Thing>)> {
     let (mut t, mut others) = (None, vec![]);
     for x in objs.iter().map(thing) {
@@ -181,6 +192,13 @@ pub(crate) fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     let objs = live(&mem)?;
     let o = crate::moveto::find(&objs, &what)?;
     let (id, was) = (o.id, o.c);
+    let base = match v.iter().position(|a| a == "--on") {
+        Some(i) => {
+            let b = crate::moveto::find(&objs, &[v.get(i + 1).ok_or("--on <object>")?])?;
+            Some((b.id, format!("O{} {}", b.id, b.name)))
+        }
+        None => None,
+    };
     let mm = |c: [f64; 2]| json!(c.map(|x| (x * 1e3).round()));
     let mut out = json!({"object": format!("O{} {}", o.id, o.name), "moved": false});
     let (t, others) = split(&objs, id).ok_or("no such object")?;
@@ -258,6 +276,18 @@ pub(crate) fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
                 out["ok"] = json!(false);
                 out["why"] = json!(format!("O{id} was not seen at its place in {SEE_WAIT} s: it may be gone or hidden"));
             }
+            if let Some(b) = &base {
+                match after.iter().find(|x| x.id == b.0) {
+                    Some(b) => {
+                        let (on, room, gap) = stands_on(o, b);
+                        let mm = |x: f64| (x * 1e3).round();
+                        // 다시 보지 못했으면 놓았다고 믿는 자리일 뿐이다
+                        out["on_it"] = json!(on && o.last_seen >= here);
+                        out["on"] = json!({"object": format!("O{} {}", b.id, b.name), "to_edge_mm": mm(room), "above_top_mm": mm(gap)});
+                    }
+                    None => out["on"] = json!({"object": b.1, "why": "no longer on the map"}),
+                }
+            }
             out["place_mm"] = mm(o.c);
             out["moved_mm"] = json!(((o.c[0] - was[0]).hypot(o.c[1] - was[1]) * 1e3).round());
         }
@@ -273,6 +303,16 @@ pub(crate) fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stands_on_only_when_inside_and_at_the_top() {
+        // 30° 돌아간 책 20 × 12 cm, 높이 3 cm
+        let book = Obj { id: 1, c: [0.25, 0.0], yaw: 30f64.to_radians(), len: 0.20, wid: 0.12, bottom: 0.0, top: 0.03, ..Default::default() };
+        let at = |c: [f64; 2], z: f64| stands_on(&Obj { id: 2, c, bottom: z, top: z + 0.05, len: 0.05, wid: 0.05, ..Default::default() }, &book).0;
+        assert!(at([0.25, 0.0], 0.031) && at([0.25 + 0.08 * 0.866, 0.08 * 0.5], 0.028));
+        // 짧은 변 쪽으로 나감, 책상에 떨어짐, 떠 있음
+        assert!(!at([0.25 - 0.08 * 0.5, 0.08 * 0.866], 0.03) && !at([0.25, 0.0], 0.0) && !at([0.25, 0.0], 0.06));
+    }
 
     /// 책상 여러 곳의 물체를 가운데에 놓되 손목은 돌리지 않고, 이미 보이면 자세를 바꿀 까닭이 없다
     #[test]
