@@ -1,0 +1,44 @@
+# Learned skills (`rl/`)
+
+`rl/` holds one weight file per skill. They were trained with PPO in a GPU port of the MuJoCo engine, on object meshes taken from maps of this system. No camera picture goes into a policy: it sees joint angles and the map's object meshes.
+
+| File | Skill | Success, objects it was trained on | Success, objects it had not seen |
+|---|---|---|---|
+| `focus.bin` | turn the wrist camera to an object and stop with it in the middle of the picture | 82.9 % | 77.6 % |
+| `pick.bin` | grasp an object and lift it 5 cm | 89.0 % | 70.5 % |
+| `place.bin` | pick an object up and set it down on another one | 72.5 % | 57.6 % |
+
+All numbers are from simulation (about 6,000 episodes on training objects, 800 to 1,024 on 15 or more unseen ones). Unseen objects up to 12 cm are picked at 93 to 94 %, those over 15 cm at 34 to 38 %. None of the policies has run on the real arm yet. `pick.bin` and `place.bin` are the same network at present: the input `act` chooses (0 = pick, 1 = pick and place).
+
+## File format
+
+Little endian, no padding:
+
+1. `i32 × 4`: `0x4b534544`, inputs D, number of policy weights, number of value weights
+2. `f32 × D` mean and `f32 × D` standard deviation of the inputs. The network gets `clamp((x − mean) / sd, −6, 6)`
+3. `f32 × 6`: log standard deviation of the actions (only for training)
+4. policy weights, then value weights (`f32`). Dense layers first, each stored column by column as outputs × (inputs + 1), the last input being the constant 1; ELU between layers. After them the point encoder 7 → 48 → 64
+
+| | D | Dense layers |
+|---|---|---|
+| focus | 50 | 50 → 128 → 128 → 64 → 6 (the point encoder is stored but unused) |
+| pick, place | 613 | 613 + 3 × 64 encoder features → 512 → 256 → 128 → 6 |
+
+The six outputs are clamped to ±1, scaled by 0.05 rad (wrist roll and gripper 0.08) and added to the joint goals at 50 Hz. A goal stays within 0.2 rad of the measured joint.
+
+## Inputs of `focus`
+
+Lengths in metres, camera frame x right, y up, z forward, every value clamped to ±5.
+
+| Index | Value |
+|---|---|
+| 0–5 | joint angles (rad) |
+| 6–11 | (goal − angle) × 5 |
+| 12–17 | joint speeds × 0.2 |
+| 18–19 | object centre in the picture, ±1 at the edge |
+| 20 | (depth − wanted depth) × 10; wanted = radius / 0.33 within 0.17–0.32 |
+| 21–22 | inside the picture (0/1), share of its surface points in view |
+| 23–25 | object centre in the camera frame × 5 |
+| 26–30 | wanted depth × 5, radius × 10, half height × 10, (x − 0.2) × 5, y × 5 |
+| 31–34 | viewing direction, camera height over the desk × 5 |
+| 35–49 | the three nearest objects within 30 cm: centre in the camera frame × 5, radius × 10, half height × 10 |
