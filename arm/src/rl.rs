@@ -159,15 +159,16 @@ fn see(robot: &Robot, q: &[f64; 6], t: &Thing, others: &[Thing]) -> See {
     let (u, v) = ((r[0] / (z * TAN_V * ASPECT)).clamp(-3.0, 3.0), (r[1] / (z * TAN_V)).clamp(-3.0, 3.0));
     let want = (t.rad / 0.33).clamp(0.17, 0.32);
     // 보이는 점의 비율: 화면 밖이거나 다른 물체의 점이 1.5 cm 안에서 앞을 가리면 안 보임
-    let cover: Vec<V3> = others.iter().flat_map(|o| o.pts.iter().map(|p| of(*p))).filter(|o| o[2] >= 0.03).collect();
-    let mine: Vec<V3> = t.pts.iter().step_by(2).map(|p| of(*p)).collect();
-    let ok = mine.iter().filter(|p| {
+    // 카메라가 위에 있으면 시선은 물체 점에서 위로만 가므로 그보다 낮은 점(밑에 깔린 종이)은 가리지 못한다
+    let cover: Vec<(V3, f64)> = others.iter().flat_map(|o| o.pts.iter().map(|p| (of(*p), p[2]))).filter(|o| o.0[2] >= 0.03).collect();
+    let mine: Vec<(V3, f64)> = t.pts.iter().step_by(2).map(|p| (of(*p), p[2])).collect();
+    let ok = mine.iter().filter(|(p, h)| {
         let w = p[2];
         if w < 0.03 {
             return false;
         }
         let (a, b) = (p[0] / w, p[1] / w);
-        a.abs() <= TAN_V * ASPECT && b.abs() <= TAN_V && !cover.iter().any(|o| o[2] <= w - 0.01 && (o[0] - a * o[2]).hypot(o[1] - b * o[2]) < 0.015)
+        a.abs() <= TAN_V * ASPECT && b.abs() <= TAN_V && !cover.iter().any(|(o, z)| (*z > h + 0.003 || c.p[2] <= *h) && o[2] <= w - 0.01 && (o[0] - a * o[2]).hypot(o[1] - b * o[2]) < 0.015)
     });
     let vis = ok.count() as f64 / mine.len().max(1) as f64;
     See { r, u, v, err: (u * ASPECT).hypot(v), dz: r[2] - want, want, vis, inside: r[2] > 0.05 && u.abs() < 1.0 && v.abs() < 1.0, cam: c.p, f, x, y }
@@ -527,6 +528,25 @@ mod tests {
     use super::*;
 
     const SIZES: [usize; 5] = [50, 128, 128, 64, 6];
+
+    /// 밑에 깔린 종이는 펜을 가리지 않고, 앞에 선 상자는 가린다(실물 O15 펜이 보임 0.56 으로 거절되던 것)
+    #[test]
+    fn paper_underneath_does_not_hide_the_pen() {
+        let robot = kin::load(&kin::robot_xml()).unwrap();
+        let bx = |id, c, len, wid, lo: f64, hi: f64| thing(&Obj { id, c, len, wid, bottom: kin::DESK_Z + lo, top: kin::DESK_Z + hi, ..Default::default() });
+        let q = [0.0, -0.9, 0.6, 1.3, 0.0, 0.6];
+        let c = robot.camera(&q);
+        let f = scale(kin::col(&c.r, 2), -1.0);
+        let k = (kin::DESK_Z + 0.02 - c.p[2]) / f[2];
+        let at = [c.p[0] + f[0] * k, c.p[1] + f[1] * k];
+        let mut pen = bx(1, at, 0.12, 0.01, 0.012, 0.022);
+        pen.pts = (0..32).map(|i| [at[0] - 0.05 + 0.1 * i as f64 / 31.0, at[1], kin::DESK_Z + 0.018]).collect();
+        let mut paper = bx(2, at, 0.2, 0.2, 0.0, 0.012);
+        paper.pts = (0..400).map(|i| [at[0] - 0.1 + 0.01 * (i % 20) as f64, at[1] - 0.1 + 0.01 * (i / 20) as f64, kin::DESK_Z + 0.012]).collect();
+        assert!(see(&robot, &q, &pen, std::slice::from_ref(&paper)).vis > 0.95);
+        paper.pts.iter_mut().for_each(|p| *p = add(scale(*p, 0.5), scale(c.p, 0.5)));
+        assert!(see(&robot, &q, &pen, &[paper]).vis < 0.2);
+    }
 
     /// 저장소의 focus 가중치가 읽히고, 관측 수가 입력 수와 같고, 답이 유한하다. 잘린 파일은 거절한다
     #[test]

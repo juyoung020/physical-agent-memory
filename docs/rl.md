@@ -8,7 +8,7 @@
 | `pick.bin` | grasp an object and lift it 5 cm | 89.0 % | 70.5 % |
 | `place.bin` | pick an object up and set it down on another one | 72.5 % | 57.6 % |
 
-All numbers are from simulation (about 6,000 episodes on training objects, 800 to 1,024 on 15 or more unseen ones). Unseen objects up to 12 cm are picked at 93 to 94 %, those over 15 cm at 34 to 38 %. On the real arm `focus` has run (2026-12-23): 6 of 6 reached in 1.4 to 2.4 s, 6 to 24 px from the middle, at 50 Hz. `pick` and `place` have not. `pick.bin` and `place.bin` are the same network at present: the input `act` chooses (0 = pick, 1 = pick and place).
+All numbers are from simulation (about 6,000 episodes on training objects, 800 to 1,024 on 15 or more unseen ones). Unseen objects up to 12 cm are picked at 93 to 94 %, those over 15 cm at 34 to 38 %. On the real arm `focus` has run (2026-12-23): 9 of the 12 things on the desk reached in 1.2 to 3.0 s, 5 to 23 px from the middle, at 50 Hz (two were out of reach, one lay under a cable). `pick` and `place` have not. `pick.bin` and `place.bin` are the same network at present: the input `act` chooses (0 = pick, 1 = pick and place).
 
 ## File format
 

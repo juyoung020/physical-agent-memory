@@ -8,7 +8,7 @@
 //!   키 사이는 [`ease`] 로 50 Hz 마다 목표를 옮긴다. 목표–실제 차이 · 부하가 STOP_ERR · STOP_LOAD 를 STOP_N 번 이어 넘으면 그 자리에 서고 남은 키를 버린다.
 //!   집게 실행기는 `pam-arm drive` 와 같은 차례: 닫는 키에서 집게가 막혀 멈추면 23 틱 더 조이고 0.3 s 뒤 토크 상한 70 % 로 쥔다.
 //!   끝에 팔 관절이 0.2 s 동안 3 틱 안으로 멈출 때까지(1.5 s 까지) 기다린다. torque_off_end 면 그 뒤 토크를 끈다(쉬는 자세에서는 끈다).
-//!   스트림: `{"stream": true}` → `{"ok":true,"stream":true}`, 이어서 줄마다 `{"goal":[틱 6]}` → `{"ok":true,"pos":[...],"load":[...]}`(정책이 50 Hz 로 보낸다, `rl.rs`).
+//!   스트림: `{"stream": true}` → `{"ok":true,"stream":true}`, 이어서 줄마다 `{"goal":[틱 6]}` → `{"ok":true,"pos":[...],"load":[...],"hold":물었나}`(정책이 50 Hz 로 보낸다, `rl.rs`).
 //!   `{"read": true}` → 지금 관절값만. `{"end": true}` · 연결 끊김 · 0.3 s 동안 목표 없음이면 그 자리에 서고 끝난다. 한 번에 STREAM_STEP 틱보다 멀리 가지 않고 충돌 정지는 키 실행과 같다.
 //! - 동작 기록([`Arm::trace_to`] 폴더가 있으면, `pam-arm sysid` 가 읽는다): 요청마다 `<유닉스 ms>.jsonl`, 답의 "trace". 첫 줄 = 요청(시작 틱 · keys · 레지스터),
 //!   그다음 목표를 걸 때마다 {tc 건 시각 s, cmd 건 틱 6, tr 읽은 시각 s(읽기 가운데), read 틱 6, load 부하 6(0–1000), grip 집게 실행기 상태}, 정착도 같이, 끝 줄 = 답.
@@ -278,6 +278,11 @@ impl<B: Bus + 'static> Arm<B> {
         }
     }
 
+    /// 집게가 물체를 물고 있나
+    fn holds(&self) -> bool {
+        matches!(self.grip.lock().unwrap().0, Phase::Squeeze(..) | Phase::Hold(_))
+    }
+
     fn set_goal(&self, g: &[f64; 6]) {
         self.bus.lock().unwrap().sync_goal(&goal_ticks(g));
     }
@@ -348,6 +353,7 @@ impl<B: Bus + 'static> Arm<B> {
         self.bus.lock().unwrap().enable(&p0);
         let mut tr = self.open_trace(json!({"start": p0, "stream": true}));
         let (mut g, mut bad) = (p0.map(|x| x as f64), 0u32);
+        let mut open = p0[5] as f64; // 닫기 시작한 집게 자리
         if say(w, &json!({"ok": true, "stream": true, "pos": p0})).is_err() {
             return self.finish(Some(g), false, tr);
         }
@@ -361,19 +367,27 @@ impl<B: Bus + 'static> Arm<B> {
             }
             if req["read"] == true {
                 let Some((p, l)) = self.read() else { break };
-                if say(w, &json!({"ok": true, "pos": p, "load": l})).is_err() {
+                if say(w, &json!({"ok": true, "pos": p, "load": l, "hold": self.holds()})).is_err() {
                     break;
                 }
                 continue;
             }
             let t: Option<Vec<f64>> = req["goal"].as_array().filter(|a| a.len() == 6).and_then(|a| a.iter().map(Value::as_f64).collect());
             let Some(t) = t else { break };
+            let was = g[5];
             g = std::array::from_fn(|i| g[i] + (t[i] - g[i]).clamp(-STREAM_STEP, STREAM_STEP));
-            if let Some(stop) = self.guard(&g, &mut bad, "stream", &mut tr) {
+            let mut cmd = g;
+            if let Some(c) = *self.cur.lock().unwrap() {
+                if g[5] > was {
+                    open = c.0[5] as f64;
+                }
+                cmd[5] = self.grip_exec(g[5], c.0[5], g[5] < open - CLOSE_KEY, open);
+            }
+            if let Some(stop) = self.guard(&cmd, &mut bad, "stream", &mut tr) {
                 return tr.close(stop);
             }
             let (p, l) = self.cur.lock().unwrap().unwrap_or((p0, [0; 6]));
-            if say(w, &json!({"ok": true, "pos": p, "load": l})).is_err() {
+            if say(w, &json!({"ok": true, "pos": p, "load": l, "hold": self.holds()})).is_err() {
                 break;
             }
         }
@@ -668,6 +682,39 @@ mod tests {
         let end = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
         let goal = a.bus().goal;
         (end, t.elapsed(), goal)
+    }
+
+    #[test]
+    fn stream_grips_like_keys() {
+        // 1600 틱에서 막히는 물체를 스트림으로 닫음: 0.3 s 뒤 70 % 로 쥐고 답에 hold, 열면 놓음
+        let (a, limits, _) = arm(None, 1600.0);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (b, s) = (a.clone(), l.accept().unwrap().0);
+        std::thread::spawn(move || b.h_move(s));
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut r = BufReader::new(c.try_clone().unwrap());
+        let mut say = |v: Value| -> Value {
+            c.write_all(format!("{v}\n").as_bytes()).unwrap();
+            let mut l = String::new();
+            r.read_line(&mut l).unwrap();
+            serde_json::from_str(&l).unwrap()
+        };
+        assert_eq!(say(json!({"stream": true}))["stream"], true);
+        let mut to = |g0: f64, g1: f64, n: i32| {
+            let mut v = Value::Null;
+            for i in 0..n {
+                v = say(json!({"goal": [2047, 2047, 2047, 2047, 2047, g0 + (g1 - g0) * (i as f64 / 20.0).min(1.0)]}));
+                std::thread::sleep(POLL);
+            }
+            v
+        };
+        let v = to(2400.0, 1350.0, 60);
+        assert!(v["hold"] == true && v["ok"] == true, "{v}");
+        assert_eq!(*limits.lock().unwrap(), vec![HOLD_FRAC]);
+        let v = to(1350.0, 2300.0, 30);
+        assert!(v["hold"] == false, "{v}");
+        assert_eq!(*limits.lock().unwrap(), vec![HOLD_FRAC, 1.0]);
     }
 
     #[test]
