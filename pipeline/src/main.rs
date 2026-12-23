@@ -4053,6 +4053,38 @@ fn seen_surface(p: &[f32; 3], v: &maps::ObjView) -> bool {
     z > 0.0 && cz <= z + SHAPE_SEEN_M + SHAPE_SEEN_REL * z
 }
 
+/// 물체의 메시 파일: 새 모양(fresh)이면 짜고, 아직 짤 수 없으면(본 점이 모자라거나 면이 안 나옴) 앞 면을 지금 자세로. 면이 한 번도 없었으면 빈 바이트(파일을 쓰지 않음)
+fn mesh_file(id: u32, sp: Option<std::sync::Arc<Vec<[f32; 3]>>>, obs: &[([f32; 3], [u8; 3])], desk: Option<f32>, pose: &(M3, V3), fresh: bool, hist: &std::sync::Mutex<infer::mesh::Hist>) -> Vec<u8> {
+    let t0 = Instant::now();
+    // 완성 점은 MESH_SHAPE_N 개로 솎음(메시 칸보다 촘촘해 더 써도 면이 같고 짜기만 느려짐)
+    let sp = sp.map(|v| if v.len() > MESH_SHAPE_N { infer::nn::subsample(&v, MESH_SHAPE_N, id as u64) } else { v.to_vec() });
+    // 앞 판의 면 종류를 이어 가며 짬
+    let mut m = {
+        let mut h = hist.lock().unwrap();
+        let kept = if fresh { None } else { h.last.clone() };
+        kept.or_else(|| infer::mesh::build_next(sp.as_deref(), obs, desk, !fresh, &mut h).map(|b| {
+            let kind = ["", "상자", "회전체", "칸 채움"][b.kind as usize];
+            let churn = b.churn_mm.map_or(String::new(), |c| format!(" · 앞 판과 {c:.1} mm"));
+            common::info!("메시 #{id} 판 {}: {kind}{churn} · 종류 바뀜 {} · 증거 상자 {:.2} 회전체 {:.2} 열린 속 {:.2} 둥긂 {:.3} 무게 {:.0}", h.n, h.flips, h.vote[0], h.vote[1], h.vote[2], h.round, h.vote[3]);
+            b.mesh
+        })).or_else(|| h.last.clone())
+    };
+    if let Some(m) = m.as_mut().filter(|_| *pose != maps::HERE) {
+        for v in m.v.iter_mut() {
+            let q = add(&mv(&pose.0, &[v[0] as f64, v[1] as f64, v[2] as f64]), &pose.1);
+            *v = [q[0] as f32, q[1] as f32, q[2] as f32];
+        }
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    match m {
+        Some(m) => {
+            common::info!("메시 #{id}: 꼭짓점 {} · 삼각형 {} · {ms:.1} ms{}", m.v.len(), m.t.len(), if sp.is_some() { "" } else { " · 관측 점만" });
+            infer::mesh::ply(&m)
+        }
+        None => vec![],
+    }
+}
+
 /// 보인 겉면으로 치는 잰 깊이 뒤 여유(m) · 깊이 비율
 const SHAPE_SEEN_M: f32 = 0.01;
 const SHAPE_SEEN_REL: f32 = 0.03;
@@ -4113,36 +4145,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         if let Some(((sp, obs, pose), desk, fresh)) = mesh_src {
             let id = o.id;
             let hist = o.mesh_hist.clone();
-            out::lazy(&dir.join(format!("{base}_mesh.ply")), Box::new(move || {
-                let t0 = Instant::now();
-                // 완성 점은 MESH_SHAPE_N 개로 솎음(메시 칸보다 촘촘해 더 써도 면이 같고 짜기만 느려짐)
-                let sp = sp.map(|v| if v.len() > MESH_SHAPE_N { infer::nn::subsample(&v, MESH_SHAPE_N, id as u64) } else { v.to_vec() });
-                // 앞 판의 면 종류를 이어 가며 짬
-                let mut m = {
-                    let mut h = hist.lock().unwrap();
-                    let kept = if fresh { None } else { h.last.clone() };
-                    kept.or_else(|| infer::mesh::build_next(sp.as_deref(), &obs, desk, !fresh, &mut h).map(|b| {
-                        let kind = ["", "상자", "회전체", "칸 채움"][b.kind as usize];
-                        let churn = b.churn_mm.map_or(String::new(), |c| format!(" · 앞 판과 {c:.1} mm"));
-                        common::info!("메시 #{id} 판 {}: {kind}{churn} · 종류 바뀜 {} · 증거 상자 {:.2} 회전체 {:.2} 열린 속 {:.2} 둥긂 {:.3} 무게 {:.0}", h.n, h.flips, h.vote[0], h.vote[1], h.vote[2], h.round, h.vote[3]);
-                        b.mesh
-                    }))
-                };
-                if let Some(m) = m.as_mut().filter(|_| pose != maps::HERE) {
-                    for v in m.v.iter_mut() {
-                        let q = add(&mv(&pose.0, &[v[0] as f64, v[1] as f64, v[2] as f64]), &pose.1);
-                        *v = [q[0] as f32, q[1] as f32, q[2] as f32];
-                    }
-                }
-                let ms = t0.elapsed().as_secs_f64() * 1e3;
-                match m {
-                    Some(m) => {
-                        common::info!("메시 #{id}: 꼭짓점 {} · 삼각형 {} · {ms:.1} ms{}", m.v.len(), m.t.len(), if sp.is_some() { "" } else { " · 관측 점만" });
-                        infer::mesh::ply(&m)
-                    }
-                    None => infer::mesh::ply(&infer::mesh::Mesh { v: vec![], c: vec![], t: vec![] }),
-                }
-            }));
+            out::lazy(&dir.join(format!("{base}_mesh.ply")), Box::new(move || mesh_file(id, sp, &obs, desk, &pose, fresh, &hist)));
             o.mesh_saved = o.shape_stamp;
             o.mesh_ver += 1;
         }
@@ -4220,11 +4223,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
             e["shape"] = json!({"path": format!("{base}_shape.ply"), "stamp": o.shape_saved, "n": s.pts.len().div_ceil(SHAPE_PLY_STEP), "fit_mm": (s.fit_mm as f64 * 10.0).round() / 10.0, "ms": (s.ms as f64 * 10.0).round() / 10.0});
         }
         // 메시: 완성 점 + 믿을 만한 관측 점으로 짠 닫힌 면(관측 색, 못 본 쪽은 옅은 색). 뷰어 기본 그림 · 계획기 물체 모양
-        // 면을 짜는 동안(모양 완성이 켜져 있음) 아직 첫 면이 없는 물체: 뷰어는 첫 면이 나올 때까지 그리지 않는다(구겨진 조각 · 점 대신)
-        if shape::on() && o.carry.is_none() && !o.off_desk() && o.restored.is_none() && o.mesh_hist.lock().unwrap().last.is_none() {
-            e["pending"] = json!(true);
-        }
-        if o.mesh_ver > 0 {
+        if o.mesh_hist.lock().unwrap().last.is_some() {
             e["mesh"] = json!({"path": format!("{base}_mesh.ply"), "stamp": o.mesh_ver, "filled": o.shape.as_ref().is_some_and(|s| s.filled)});
         }
         if o.crop.is_some() {

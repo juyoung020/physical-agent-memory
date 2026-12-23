@@ -60,6 +60,10 @@ pub fn objects(dir: &Path, mem: &mut maps::Memory) -> Restored {
         }
         mem.restore(id, o["state"].as_str().unwrap_or("seen"), pos, ext, o["n_obs"].as_u64().unwrap_or(0) as u32, o["score"].as_f64().unwrap_or(0.0) as f32,
             v3(&o["moved_from"]["pos"]), &pts, gallery, serde_json::Value::Object(saved));
+        // 앞 실행의 면: 새 면을 짤 만큼 다시 볼 때까지 이 물체의 면
+        if let Some(m) = std::fs::read(dir.join(format!("objects/O{id}_mesh.ply"))).ok().and_then(|b| infer::mesh::read_ply(&b)).filter(|m| !m.t.is_empty()) {
+            mem.objs.last().unwrap().mesh_hist.lock().unwrap().last = Some(m);
+        }
         if out::memory_only() {
             let pre = format!("O{id}_");
             for f in files.iter().filter(|f| f.starts_with(&pre)) {
@@ -134,6 +138,29 @@ pub fn bodies(dir: &Path, b: &mut owned::Bodies) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 이어받은 물체의 새 모양이 면을 짤 만큼 본 점(300)이 되기 전: 앞 실행의 면이 그대로. 면이 없던 물체는 파일을 쓰지 않아 있던 파일이 남음
+    #[test]
+    fn the_saved_mesh_stays_until_a_new_one_can_be_built() {
+        let dir = std::env::temp_dir().join(format!("pam_mesh_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("objects")).unwrap();
+        let few: Vec<([f32; 3], [u8; 3])> = (0..80).map(|i| ([0.3 + 0.004 * (i % 10) as f32, 0.004 * (i / 10) as f32, 0.02], [200, 9, 9])).collect();
+        let old = infer::mesh::ply(&infer::mesh::Mesh { v: vec![[0.3, 0.0, 0.0], [0.34, 0.0, 0.0], [0.3, 0.03, 0.0], [0.3, 0.0, 0.02]], c: vec![[1; 3]; 4], t: vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]] });
+        let file = dir.join("objects/O3_mesh.ply");
+        std::fs::write(dir.join("objects/O3_points.ply"), common::img::ply(&few)).unwrap();
+        std::fs::write(&file, &old).unwrap();
+        std::fs::write(dir.join("view.json"), r#"{"objects": [{"id": 3, "pos": [0.32, 0.015, 0.02], "extent": [0.04, 0.03, 0.01], "state": "seen", "n_obs": 9}]}"#).unwrap();
+        let mut mem = maps::Memory::new(0.006, 0.02);
+        assert_eq!(objects(&dir, &mut mem).objects, 1);
+        let build = |h: &std::sync::Mutex<infer::mesh::Hist>| crate::mesh_file(3, None, &few, Some(0.0), &maps::HERE, true, h);
+        assert_eq!(build(&mem.objs[0].mesh_hist), old);
+        let none = build(&Default::default());
+        assert!(none.is_empty());
+        out::lazy(&file, Box::new(move || none));
+        assert_eq!(std::fs::read(&file).unwrap(), old);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 저장 → 이어받기 → 저장 → 이어받기: 몸의 점은 세계에서 그 자리 · 그 수 · 그 색 그대로(물체가 옮겨져 틀이 세계와 달라도)
     #[test]
     fn bodies_come_back_with_all_their_points_after_a_restart() {
