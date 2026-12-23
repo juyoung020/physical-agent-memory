@@ -225,7 +225,7 @@ fn camera(ps: Arc<Mutex<phys::PhysScene<'static>>>, robot: kin::Robot, robot_xml
             .map_err(|e| e.to_string())?;
     }
     let mut next = source::now();
-    let mut t_up = next;
+    let (mut t_up, mut was_up) = (next, false);
     loop {
         let (t, q, objs) = {
             let mut w = ps.lock().unwrap();
@@ -235,10 +235,18 @@ fn camera(ps: Arc<Mutex<phys::PhysScene<'static>>>, robot: kin::Robot, robot_xml
         // 0.5 s 마다 기록: 1 cm 넘게 들린 물체(장면 번호, 처음보다 높아진 mm). 정책이 정말 들었는지 이것으로 본다
         if t - t_up >= 0.5 {
             t_up = t;
-            let up: Vec<_> = sc.objs.iter().zip(&objs).enumerate().map(|(i, (o, d))| (i, d.map_or(0.0, |d| ((d[6] * o.center[0] + d[7] * o.center[1] + d[8] * o.center[2] + d[11] - o.center[2]) * 1e3).round()))).filter(|x| x.1 > 10.0).collect();
-            if !up.is_empty() {
+            // 뒤의 둘은 지금 가운데의 x, y(mm). 놓은 뒤 어디에 얹혀 있는지 본다
+            let up: Vec<_> = sc.objs.iter().zip(&objs).enumerate().filter_map(|(i, (o, d))| {
+                let (d, c) = ((*d)?, o.center);
+                let at = |r: usize| ((d[r * 3] * c[0] + d[r * 3 + 1] * c[1] + d[r * 3 + 2] * c[2] + d[9 + r]) * 1e3).round();
+                let up = (at(2) - c[2] * 1e3).round();
+                (up > 10.0).then(|| (i, up, at(0), at(1)))
+            }).collect();
+            // 다 내려온 때도 한 번 적는다
+            if !up.is_empty() || was_up {
                 arm.log(&format!("lifted_mm {up:?}"));
             }
+            was_up = !up.is_empty();
         }
         // 그리는 각 = 서보 틱으로 읽히는 각(FK 가 영점 보정을 더한다)
         let qr: [f64; 6] = std::array::from_fn(|i| q[i] - robot.joint_offset[i]);

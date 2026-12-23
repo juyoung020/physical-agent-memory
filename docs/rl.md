@@ -24,7 +24,7 @@ It was also trained not to push the object before the first grasp. On a model of
 
 `place.bin` on 15 objects it had not seen (800 episodes, same conditions): 38.8 % with the map right, 36.5 % at 1 cm, 33.9 % at 1 cm with meshes drawn 3 mm too thick on each side and 16.0 % at 3 cm with the same thick meshes. A motor is over 80 % of its limit for 4 % of the time.
 
-On the real arm `focus` has run (2026-12-23): 9 of the 12 things on the desk reached in 1.2 to 3.0 s, 5 to 23 px from the middle, at 50 Hz (two were out of reach, one lay under a cable). `pam-arm look` does the same without a policy, faster and nearer to the middle (1.5 s and 33 px against 2.2 s and 60 px on six objects). On the real arm the present `pick.bin` lifted a roll of white tape in 6 of 6 tries, as did the one before it, switched on in turn (2026-12-24); other objects have not been tried. The one before it ran on the roll of tape through the night of 2026-12-24. Until the servo server reported a catch sooner, 2 of 9 tries at a right map place lifted it; in at least five of the failed ones the wall was in the jaws and the policy opened them 0.02 s before the signal came. With that signal and the map fixes of the same night it lifted the roll in 13 of 14 tries, 1.5 to 1.7 s each, from the live map as it was, at 269 to 299 mm from the base (one object, one evening; `--tries 1`). The highest joint load was 460 with the present weights and 488 with those before. Before that: With the roll of tape at its true place, measured in a wrist photo and corrected by hand in a copy of the map, it lifted the roll at the first try in 1.8 s. The two first runs failed. It missed the roll of tape: photos put the roll 4 to 6 cm in front of its place in the map, because a try the day before had pushed it. With the roll set there, the simulation misses in the same way when it repeats the joint angles read from the real arm; with the roll within 2 cm of the map's place the jaws catch it. On toothpaste it bit a cable that was not in the map. An earlier `pick.bin`, trained without the late joints, ran twice. On toothpaste (2.2 s) the jaws closed on something and the tube was gone from its place afterwards. `place` has run on neither arm. On a roll of tape (91 mm wide, 51 mm high) it failed: in 6 s it closed five times above the rim, because it lifted before the jaws had closed. The real joints do not move for 60 to 80 ms after a goal and stop 4 to 15 ticks short of a 60 tick step; the gripper closes at about 550 ticks/s and opens at 900. The rehearsal of `rl on` moves its joints by a servo model fitted to these measurements (`SERVO` in `arm/src/rl.rs`).
+On the real arm `focus` has run (2026-12-23): 9 of the 12 things on the desk reached in 1.2 to 3.0 s, 5 to 23 px from the middle, at 50 Hz (two were out of reach, one lay under a cable). `pam-arm look` does the same without a policy, faster and nearer to the middle (1.5 s and 33 px against 2.2 s and 60 px on six objects). On the real arm the present `pick.bin` lifted a roll of white tape in 6 of 6 tries, as did the one before it, switched on in turn (2026-12-24); other objects have not been tried. The one before it ran on the roll of tape through the night of 2026-12-24. Until the servo server reported a catch sooner, 2 of 9 tries at a right map place lifted it; in at least five of the failed ones the wall was in the jaws and the policy opened them 0.02 s before the signal came. With that signal and the map fixes of the same night it lifted the roll in 13 of 14 tries, 1.5 to 1.7 s each, from the live map as it was, at 269 to 299 mm from the base (one object, one evening; `--tries 1`). The highest joint load was 460 with the present weights and 488 with those before. Before that: With the roll of tape at its true place, measured in a wrist photo and corrected by hand in a copy of the map, it lifted the roll at the first try in 1.8 s. The two first runs failed. It missed the roll of tape: photos put the roll 4 to 6 cm in front of its place in the map, because a try the day before had pushed it. With the roll set there, the simulation misses in the same way when it repeats the joint angles read from the real arm; with the roll within 2 cm of the map's place the jaws catch it. On toothpaste it bit a cable that was not in the map. An earlier `pick.bin`, trained without the late joints, ran twice. On toothpaste (2.2 s) the jaws closed on something and the tube was gone from its place afterwards. `place` has not run on the real arm. On a roll of tape (91 mm wide, 51 mm high) it failed: in 6 s it closed five times above the rim, because it lifted before the jaws had closed. The real joints do not move for 60 to 80 ms after a goal and stop 4 to 15 ticks short of a 60 tick step; the gripper closes at about 550 ticks/s and opens at 900. The rehearsal of `rl on` moves its joints by a servo model fitted to these measurements (`SERVO` in `arm/src/rl.rs`).
 
 ## File format
 
@@ -86,6 +86,7 @@ Mesh points, nine values each (place × 10 and normal in the gripper frame, thic
 
 ```
 pam-arm rl on focus|pick <O<id> | name | x y> [--mem DIR] [--arm URL] [--weights FILE] [--secs S] [--tries N] [--go]
+pam-arm rl on place <O<id> | name | x y> --on <O<id> | name> [same options]
 pam-arm rl off
 pam-arm rl back
 pam-arm rl status
@@ -93,7 +94,30 @@ pam-arm rl status
 
 `rl back` puts the object that the last `pick` holds down where it was grasped: the recorded way back, open, up. It refuses when the last run was not a pick that holds something or when the arm has moved since. On the real arm: 3 of 3 with the roll of tape.
 
-`rl on` first runs the policy on the arm model with the current map and checks the path with the planner. Without `--go` it only prints the result. With `--go` it lifts the arm to a free pose if needed, then runs the policy at 50 Hz until the skill is done (`focus`: the object is in the middle of the picture; `pick`: it is held 5 cm over the desk for 0.3 s), the time is over or `rl off` is called. `place` cannot be switched on yet.
+`rl on` first runs the policy on the arm model with the current map and checks the path with the planner. Without `--go` it only prints the result. With `--go` it lifts the arm to a free pose if needed, then runs the policy at 50 Hz until the skill is done (`focus`: the object is in the middle of the picture; `pick`: it is held 5 cm over the desk for 0.3 s), the time is over or `rl off` is called.
+
+`rl on place` picks the object with `pick.bin` and sets it down on the object given by `--on` with `place.bin`. `pick` ends as usual, with the arm standing still and the object held. From there the second policy is run on the arm model and its path is checked, then it takes over in a new stream. When that check fails the object goes back to where it was grasped, as with `rl back`. The policy is done when the object was let go within 45 mm of the middle of the other one and the finger tips have been 3 cm away from it for 0.3 s. That says where it let go, not where the object came to rest: `pam-arm look <object> --on <other> --go` answers that. The check does not see the held object itself. An object to put it on that stands nearer than 14 cm or farther than 35 cm from the base, or more than 75° to the side, is refused before the pick.
+
+`pick.bin` then `place.bin` in simulation, share of the episodes that end with the object at rest on the other one, by the object under it (800 episodes, map 1 cm off, meshes 3 mm too thick, only episodes in which the pick held the object):
+
+| Height | 2–4 cm | 4–6 cm | 6–9 cm |
+|---|---|---|---|
+| | 61 % | 46 % | 31 % |
+
+| Radius | 5.5–7 cm | 7–9 cm | over 9 cm |
+|---|---|---|---|
+| | 14 % | 33 % | 62 % |
+
+The distance from the base makes no clear difference (46 to 56 %). So start with something wide and low.
+
+On the twin arm, 22 pairs in three scenes, one try each, mostly small and tall things to put it on (mugs, toys, boxes). Judged by the twin's own object poses:
+
+| Twin arm | Picked | Policy says placed | Still on it afterwards |
+|---|---|---|---|
+| `twin --slow` | 10 | 8 | 4 |
+| `twin` | 15 | 13 | 5 |
+
+The place of the object in the hand comes from the map and from the pose of the hand when the jaws closed on it: the first step from which the gripper stayed within 7 ticks. The catch is reported two or three steps later, when the hand is already 8 to 12 mm higher (three lifts of the roll of tape on the real arm). In simulation `place.bin` does as well with this place 10 mm off along each axis, or turned by 45°, as with the exact one.
 
 `pick` starts from the pose it was trained from and refuses an object without a mesh, nearer than 13 cm or farther than 33 cm from the base, or more than 54° to the side. It also stops when the arm comes to another object, and when a joint pushes at its limit for 0.2 s without moving. Its goals stay within 0.17 rad of the joints, not the 0.2 of the training: at 0.2 a joint gives 955 of 1000 and the servo server takes that for a collision after 0.2 s. It counts as done only while the jaws stand still, and as lost when they close 100 ticks further than where they first held, so an object that slides out is not reported as picked. The answer has `hold`, `grip_ticks` and the highest load of each joint, `max_load`.
 

@@ -1,4 +1,5 @@
 //! `pam-arm rl on pick <물체>`: 집기 정책(`rl/pick.bin`)이 물체로 가서 쥐고 5 cm 든다. 켜기 · 끄기 · 스트림은 [`crate::rl`] 이 한다.
+//! `pam-arm rl on place <물체> --on <물체>`: 집기가 든 뒤 같은 물체를 놓기 정책(`rl/place.bin`)이 이어받아 다른 물체 위에 놓는다.
 //!
 //! 물체의 자리와 메시는 켤 때 지도에서 읽고 쥘 때까지 그대로 둔다(학습도 그렇게 했다). 쥔 뒤에는 집게와 함께 움직인다고 본다.
 use crate::act::Obj;
@@ -41,6 +42,30 @@ const PUSH: f64 = 0.17;
 /// 한계의 80 % 넘게 미는데 이보다 느린(rad/s) 관절이 이만큼 이어지면 무엇에 막힌 것이다. 힘을 줄여 서버의 부하 정지가 걸리지 않으므로 여기서 멈춘다
 const STUCK_V: f64 = 0.1;
 const STUCK_N: u32 = 10;
+/// 놓기: 놓은 물체의 가운데가 둘 곳 가운데에서 이 안(m)이고, 손끝이 물체에서 이만큼(m) 떨어진 채 이만큼(칸) 이어지면 끝난 것이다. 학습의 성공과 같다
+const PLACE_R: f64 = 0.045;
+const AWAY: f64 = 0.03;
+const AWAY_N: u32 = 15;
+/// 둘 곳을 배운 범위: 받침대에서 15–34 cm, 정면에서 74° 안. 밖이면 정책이 물체를 든 자리에서 놓기도 한다
+const ONTO: (f64, f64) = (0.14, 0.35);
+const ONTO_SIDE: f64 = 1.31;
+/// 쥔 뒤 집게가 이만큼(틱) 벌어지면 서보 서버가 놓은 것으로 본다
+const OPEN: f64 = 37.0;
+/// 쥠 신호는 두 턱이 물체를 문 뒤 2–3칸에 오고 그 사이 손은 이미 물체를 든다. 집게가 그 뒤로 이만큼(틱) 안에서만 움직인 첫 칸을 문 때로 본다
+const BITE: f64 = 7.0;
+const BITE_N: usize = 12;
+
+/// 이어서 놓을 곳
+struct Onto {
+    net: Net,
+    /// `Pick::others` 안의 번호
+    at: usize,
+    /// 놓기 정책이 맡았나
+    on: bool,
+    away: u32,
+    /// 이어받을 때의 집게(틱)
+    jaw: f64,
+}
 
 pub(crate) struct Pick {
     net: Net,
@@ -58,6 +83,10 @@ pub(crate) struct Pick {
     last: [f64; 6],
     /// 쥔 순간 집게 틀에서 본 물체의 자세
     rel: Option<(V3, M3)>,
+    /// 지난 자세(새것이 뒤), 많아야 `BITE_N`
+    was: std::collections::VecDeque<[f64; 6]>,
+    /// 놓기로 넘길 때의 `rel`
+    kept: Option<(V3, M3)>,
     up: u32,
     /// 세기 시작한 때의 집게(틱)
     up_at: f64,
@@ -70,6 +99,7 @@ pub(crate) struct Pick {
     /// 관절마다 밀어도 안 움직인 칸 수
     stuck: [u32; 5],
     skip: Vec<V3>,
+    onto: Option<Onto>,
 }
 
 impl Pick {
@@ -83,11 +113,47 @@ impl Pick {
         }
         let others = objs.iter().filter(|o| o.id != id).filter_map(|o| shape(o, COS_REST)).collect();
         let tris = o.tris.iter().map(|f| f.map(|v| sub(v, t.p))).collect();
-        Ok(Pick { net: Net::read(net)?, robot, vol, from: (t.p, t.r), t, tris, slid: [0.0; 3], others, goal: HOME, last: [0.0; 6], rel: None, up: 0, up_at: 0.0, pinch: None, empty: 0, low_grip: f64::MAX, stuck: [0; 5], skip: vec![] })
+        Ok(Pick { net: Net::read(net)?, robot, vol, from: (t.p, t.r), t, tris, slid: [0.0; 3], others, goal: HOME, last: [0.0; 6], rel: None, was: Default::default(), kept: None, up: 0, up_at: 0.0, pinch: None, empty: 0, low_grip: f64::MAX, stuck: [0; 5], skip: vec![], onto: None })
+    }
+    /// 든 뒤 물체 `on` 위에 놓을 것이다
+    pub(crate) fn then_place(&mut self, net: &[u8], objs: &[Obj], id: u64, on: u64) -> Result<(), String> {
+        let o = objs.iter().find(|o| o.id == on).filter(|_| on != id).ok_or("place needs another object to put it on")?;
+        let w = Shape::from_tris(&o.tris, COS_REST).ok_or("the map has no mesh of the object to put it on yet: look at it once more")?;
+        let (r, a) = (w.p[0].hypot(w.p[1]), w.p[1].atan2(w.p[0]));
+        if r < ONTO.0 || r > ONTO.1 || a.abs() > ONTO_SIDE {
+            return Err(format!("the object to put it on is {:.0} mm away at {:.0}°; place was trained for {:.0} to {:.0} mm within {:.0}°", r * 1e3, a.to_degrees(), ONTO.0 * 1e3, ONTO.1 * 1e3, ONTO_SIDE.to_degrees()));
+        }
+        let at = self.others.iter().position(|s| s.p == w.p && s.zlo == w.zlo).ok_or("no such object to put it on")?;
+        self.onto = Some(Onto { net: Net::read(net)?, at, on: false, away: 0, jaw: 0.0 });
+        Ok(())
+    }
+    /// 두 턱이 물체를 문 때의 손
+    fn bite(&self) -> Option<Hand> {
+        let jaw = |q: &[f64; 6]| ticks(&self.robot, q)[5];
+        let end = jaw(self.was.back()?);
+        let q = self.was.iter().rev().take_while(|q| (jaw(q) - end).abs() <= BITE).last()?;
+        Some(Hand::of(&self.robot, q))
+    }
+    fn placing(&self) -> Option<usize> {
+        self.onto.as_ref().filter(|o| o.on).map(|o| o.at)
+    }
+    /// 놓기 정책이 맡은 동안의 끝: 아직이면 None
+    fn placed(&mut self, tip: V3, hold: bool) -> Option<Step> {
+        let w = self.placing()?;
+        let far = self.points().map(|p| norm(sub(p, tip))).fold(f64::MAX, f64::min) > AWAY;
+        let o = self.onto.as_mut()?;
+        o.away = if !hold && far { o.away + 1 } else { 0 };
+        if o.away < AWAY_N {
+            return None;
+        }
+        let d = sub(self.t.p, self.others[w].p);
+        let d = d[0].hypot(d[1]);
+        Some(if d < PLACE_R { Step::Done } else { Step::Stop(format!("the object was let go {:.0} mm beside the middle of the other one", d * 1e3)) })
     }
     fn touching(&self, q: &[f64; 6]) -> Vec<V3> {
         let a = self.vol.at(&self.robot, q);
-        self.others.iter().flat_map(|o| o.far.iter().map(move |g| add(o.p, mv(&o.r, [g.0[0], g.0[1], g.0[2]])))).filter(|p| a.contains(*p)).collect()
+        let on = self.placing();
+        self.others.iter().enumerate().filter(|(i, _)| Some(*i) != on).flat_map(|(_, o)| o.far.iter().map(move |g| add(o.p, mv(&o.r, [g.0[0], g.0[1], g.0[2]])))).filter(|p| a.contains(*p)).collect()
     }
     fn points(&self) -> impl Iterator<Item = V3> + '_ {
         self.t.far.iter().map(|g| add(self.t.p, mv(&self.t.r, [g.0[0], g.0[1], g.0[2]])))
@@ -158,8 +224,14 @@ impl Policy for Pick {
         &self.robot
     }
     fn begin(&mut self, q: &[f64; 6]) {
-        (self.goal, self.last, self.rel, self.up, self.empty, self.low_grip, self.stuck, self.slid) = (*q, [0.0; 6], None, 0, 0, f64::MAX, [0; 5], [0.0; 3]);
-        (self.t.p, self.t.r) = self.from;
+        (self.goal, self.last, self.up, self.empty, self.low_grip, self.stuck) = (*q, [0.0; 6], 0, 0, f64::MAX, [0; 5]);
+        if let Some(o) = self.onto.as_mut().filter(|o| o.on) {
+            // 미리 돌려 볼 때 놓은 것을 되돌린다
+            (o.away, o.jaw, self.rel) = (0, ticks(&self.robot, q)[5], self.kept);
+        } else {
+            (self.rel, self.slid, (self.t.p, self.t.r)) = (None, [0.0; 3], self.from);
+        }
+        self.was.clear();
         self.skip = self.touching(q);
     }
     fn step(&mut self, q: &[f64; 6], qd: &[f64; 6], hold: bool) -> Step {
@@ -167,22 +239,26 @@ impl Policy for Pick {
             return Step::Stop(format!("the arm came to an object at ({:.0}, {:.0}) mm", p[0] * 1e3, p[1] * 1e3));
         }
         let hand = Hand::of(&self.robot, q);
-        let back = |v: V3| mtv(&hand.grip, v);
-        let turn = |r: &M3| -> M3 {
-            let c: [V3; 3] = std::array::from_fn(|j| back(col(r, j)));
-            std::array::from_fn(|i| std::array::from_fn(|j| c[j][i]))
-        };
+        if self.was.len() == BITE_N {
+            self.was.pop_front();
+        }
+        self.was.push_back(*q);
         // 쥐면 집게를 따라가고, 놓치면 놓친 자리에 있다고 본다
         if let Some((p, r)) = &self.rel {
             (self.t.p, self.t.r) = (add(hand.tip, mv(&hand.grip, *p)), mm(&hand.grip, r));
-        } else if hold {
-            self.rel = Some((back(sub(self.t.p, hand.tip)), turn(&self.t.r)));
+        } else if let Some(h) = self.bite().filter(|_| hold) {
+            let c: [V3; 3] = std::array::from_fn(|j| mtv(&h.grip, col(&self.t.r, j)));
+            self.rel = Some((mtv(&h.grip, sub(self.t.p, h.tip)), std::array::from_fn(|i| std::array::from_fn(|j| c[j][i]))));
         }
         if !hold {
             self.rel = None;
         }
         let grip = ticks(&self.robot, q)[5];
-        if self.empty >= EMPTY_N || self.low_grip < SHUT_TICK && grip > self.low_grip + REOPEN {
+        if let Some(end) = self.placed(hand.tip, hold) {
+            return end;
+        }
+        let on = self.placing();
+        if on.is_none() && (self.empty >= EMPTY_N || self.low_grip < SHUT_TICK && grip > self.low_grip + REOPEN) {
             return Step::Stop("the jaws closed on nothing: look at the object again, then turn pick on again".into());
         }
         if !(hold && self.low() > LIFT) {
@@ -192,11 +268,13 @@ impl Policy for Pick {
         } else {
             self.up += 1;
         }
-        if self.up >= LIFT_N {
+        if on.is_none() && self.up >= LIFT_N {
             return Step::Done;
         }
-        let b = Body { q: *q, qd: *qd, goal: self.goal, last: self.last, hand, desk: kin::DESK_Z, held: hold, act: COS_ACT };
-        let a = self.net.run(&observe(&b, &self.t, None, &self.others.iter().collect::<Vec<_>>()));
+        let b = Body { q: *q, qd: *qd, goal: self.goal, last: self.last, hand, desk: kin::DESK_Z, held: hold, act: if on.is_some() { [COS_ACT[1], COS_ACT[0]] } else { COS_ACT } };
+        let others: Vec<&Shape> = self.others.iter().enumerate().filter(|(i, _)| Some(*i) != on).map(|(_, o)| o).collect();
+        let net = self.onto.as_ref().filter(|o| o.on).map_or(&self.net, |o| &o.net);
+        let a = net.run(&observe(&b, &self.t, on.map(|i| (&self.others[i], COS)), &others));
         self.last = a.map(|x| x.clamp(-1.0, 1.0));
         for i in 0..6 {
             let (lo, hi) = self.robot.limits.get(i).copied().unwrap_or(JAW);
@@ -234,8 +312,25 @@ impl Policy for Pick {
     fn grips(&self) -> bool {
         true
     }
+    fn lets_go(&self) -> bool {
+        self.placing().is_some()
+    }
+    /// 손 안의 자세는 쥔 순간의 것을 잇는다
+    fn hand(&mut self, place: bool) -> Result<(), String> {
+        if place && self.rel.is_none() {
+            return Err("nothing is held to place".into());
+        }
+        self.kept = self.rel;
+        self.onto.as_mut().ok_or("no object to put it on")?.on = place;
+        Ok(())
+    }
     /// 물체를 두 턱 사이에 둔 채 닫으면 그 폭에서 막힌다. 쥔 뒤에는 여는 명령이 올 때까지 놓치지 않는다
     fn squeeze(&mut self, q: &[f64; 6], next: &mut [f64; 6]) -> bool {
+        if let (Some(o), true) = (self.onto.as_ref().filter(|o| o.on), self.rel.is_some()) {
+            // 이어받아 쥐고 있다: 더 닫히지 않고, 서버처럼 조금 벌어진 것은 놓은 것이 아니다
+            next[5] = next[5].max(q[5]);
+            return ticks(&self.robot, next)[5] < o.jaw + OPEN;
+        }
         let (a, b) = (Hand::of(&self.robot, q), Hand::of(&self.robot, next));
         let (w, wall) = (self.between(&a), self.rel.is_none() && self.shove(&a, &b));
         let shut = next[5] <= q[5] && (self.rel.is_some() || wall || w > 0.002 && b.gap < w + 0.001);
@@ -250,16 +345,86 @@ impl Policy for Pick {
 mod tests {
     use super::*;
 
-    /// 자리 at 에 선 가로세로 4 cm, 높이 6 cm 상자를 집는 정책
-    fn pick(at: [f64; 2]) -> Result<Pick, String> {
+    /// 자리 at 에 선 가로세로 w, 높이 h(m) 상자
+    fn block(id: u64, at: [f64; 2], w: f64, h: f64) -> Obj {
+        let v = |i: usize| [at[0] + w * ((i & 1) as f64 - 0.5), at[1] + w * ((i >> 1 & 1) as f64 - 0.5), kin::DESK_Z + h * (i >> 2) as f64];
+        let faces = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+        let tris = faces.iter().flat_map(|f| [[v(f[0]), v(f[1]), v(f[2])], [v(f[0]), v(f[2]), v(f[3])]]).collect();
+        Obj { id, name: "box".into(), state: String::new(), last_seen: 0.0, n_obs: 0, moved_from: None, c: at, yaw: 0.0, len: w, wid: w, top: kin::DESK_Z + h, bottom: kin::DESK_Z, n_pts: 0, from_mesh: true, outline: vec![], tris }
+    }
+    fn weights(name: &str) -> Vec<u8> {
+        std::fs::read(kin::find_data(format!("rl/{name}.bin")).unwrap()).unwrap()
+    }
+    fn pick_of(objs: &[Obj]) -> Result<Pick, String> {
         let xml = kin::robot_xml();
         let robot = kin::load(&xml).unwrap();
         let vol = robot.arm_volume(&xml.parent().unwrap().join("assets"), -0.012, &["base"]).unwrap();
-        let v = |i: usize| [at[0] + 0.04 * (i & 1) as f64 - 0.02, at[1] + 0.04 * (i >> 1 & 1) as f64 - 0.02, kin::DESK_Z + 0.06 * (i >> 2) as f64];
-        let faces = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
-        let tris = faces.iter().flat_map(|f| [[v(f[0]), v(f[1]), v(f[2])], [v(f[0]), v(f[2]), v(f[3])]]).collect();
-        let o = Obj { id: 7, name: "box".into(), state: String::new(), last_seen: 0.0, n_obs: 0, moved_from: None, c: at, yaw: 0.0, len: 0.04, wid: 0.04, top: kin::DESK_Z + 0.06, bottom: kin::DESK_Z, n_pts: 0, from_mesh: true, outline: vec![], tris };
-        Pick::new(&std::fs::read(kin::find_data("rl/pick.bin").unwrap()).unwrap(), robot, vol, &[o], 7)
+        Pick::new(&weights("pick"), robot, vol, objs, 7)
+    }
+    /// 자리 at 에 선 가로세로 4 cm, 높이 6 cm 상자를 집는 정책
+    fn pick(at: [f64; 2]) -> Result<Pick, String> {
+        pick_of(&[block(7, at, 0.04, 0.06)])
+    }
+
+    /// 집기가 끝난 자리에서 놓기가 이어받는다: 손 안의 자세를 잇고, 놓고 물러난 뒤 가운데에서 어긋난 거리로 끝을 가른다
+    #[test]
+    fn hands_the_held_object_over_to_place() {
+        let objs = [block(7, [0.25, 0.0], 0.04, 0.06), block(3, [0.22, 0.12], 0.10, 0.02), block(9, [0.22, -0.12], 0.05, 0.05), block(5, [0.0, 0.25], 0.10, 0.02), block(6, [0.40, 0.0], 0.10, 0.02)];
+        let mut p = pick_of(&objs).unwrap();
+        assert!(p.hand(true).is_err());
+        assert!(p.then_place(&weights("place"), &objs, 7, 7).is_err() && p.then_place(&weights("place"), &objs, 7, 4).is_err());
+        for far in [5, 6] {
+            assert!(p.then_place(&weights("place"), &objs, 7, far).unwrap_err().contains("trained for"));
+        }
+        p.then_place(&weights("place"), &objs, 7, 3).unwrap();
+        assert!(p.hand(true).is_err() && !p.lets_go());
+        let rel = ([0.01, 0.02, 0.03], p.t.r);
+        p.rel = Some(rel);
+        p.hand(true).unwrap();
+        assert_eq!(p.others[p.placing().unwrap()].p, Shape::from_tris(&objs[1].tris, COS_REST).unwrap().p);
+        for (off, good) in [(0.03, true), (0.06, false)] {
+            p.rel = None;
+            p.begin(&HOME);
+            assert!(p.lets_go() && p.rel.is_some_and(|r| r.0 == rel.0));
+            p.t.p = [0.22 + off, 0.12, 0.05];
+            let away = [0.22, 0.12, 0.30];
+            // 쥔 동안과 손끝이 가까운 동안은 끝이 아니다
+            assert!((0..2 * AWAY_N).all(|_| p.placed(away, true).is_none() && p.placed(p.t.p, false).is_none()));
+            let end = (0..AWAY_N).find_map(|_| p.placed(away, false));
+            assert!(matches!((&end, good), (Some(Step::Done), true) | (Some(Step::Stop(_)), false)), "{off}");
+        }
+        // 조금 벌어진 것은 놓은 것이 아니고, 닫는 명령에는 물체에 막혀 선다
+        p.begin(&HOME);
+        let zero = p.robot.joint_offset.clone();
+        let jaw = ticks(&p.robot, &HOME)[5];
+        let mut held = |t: f64| {
+            let mut next = HOME;
+            next[5] = kin::model_from_ticks(&zero, &[jaw + t; 6])[5];
+            (p.squeeze(&HOME, &mut next), next[5] == HOME[5])
+        };
+        assert!(held(-20.0) == (true, true) && held(20.0) == (true, false) && held(40.0) == (false, false));
+        p.hand(false).unwrap();
+        p.begin(&HOME);
+        assert!(p.rel.is_none() && !p.lets_go());
+    }
+
+    /// 신호가 올 때까지 손이 올라간 만큼은 손 안의 자세에 들어가지 않는다
+    #[test]
+    fn remembers_the_object_where_the_jaws_closed_on_it() {
+        let mut p = pick([0.25, 0.0]).unwrap();
+        let zero = p.robot.joint_offset.clone();
+        // 닫히다가 1375 틱에서 막히고, 그 뒤 두 칸은 손목이 움직인다
+        let at = |jaw: f64, up: f64| -> [f64; 6] { std::array::from_fn(|i| if i == 5 { kin::model_from_ticks(&zero, &[jaw; 6])[5] } else if i == 1 { HOME[1] - up } else { HOME[i] }) };
+        let (bite, end) = (at(1377.0, 0.02), at(1373.0, 0.06));
+        p.begin(&HOME);
+        for q in [at(1420.0, 0.0), at(1398.0, 0.01), bite, at(1374.0, 0.04)] {
+            p.step(&q, &[1.0; 6], false);
+        }
+        let from = p.t.p;
+        p.step(&end, &[1.0; 6], true);
+        let (h, rel) = (Hand::of(&p.robot, &bite), p.rel.unwrap().0);
+        assert!(norm(sub(add(h.tip, mv(&h.grip, rel)), from)) < 1e-9);
+        assert!(norm(sub(Hand::of(&p.robot, &end).tip, h.tip)) > 0.003);
     }
 
     #[test]
