@@ -156,6 +156,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Physics grasp planner C ABI (libpamplan.so).
 
 ### Changed
+- Objects are no longer turned into upright boxes: razors, tubes and papers keep their own surface (a razor lay 4 mm off its measured points as a box, 1.5 mm without).
 - **Breaking:** `pam-arm move` takes every object as the map's mesh. The boxes, rings and cylinders made from its name and size are gone, and `--shape` with them. Each `--go` keeps the meshes, joints, waypoints and result of the try in its folder.
 - `pam-arm sweep [--go]` looks over the desk from four places and rests, after a collision check against the mapped objects. It moves on when the map has taken two or three photos at a place, not after a fixed time (28 s in all; 42 s while another job took half the GPU). It replaces `sweep-keys` (106 s, a printed request to send by hand). `movebench` uses it.
 - Which object a detection belongs to is decided from all of its points instead of 64 picked ones: the map no longer changes with the choice of points.

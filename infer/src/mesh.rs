@@ -2,11 +2,11 @@
 //!
 //! 1. 칸 채움 속: 완성 점과 그 6 mm 안의 관측 점(밖은 모델 깊이 번짐)을 칸(물체 가장 긴 변 / 50, 2.5–8 mm)에 찍고, 위에서 본 발자국(구멍 메움)을
 //!    밑(책상이 가까우면 책상)부터 맨 아래 점 층까지 깐다. 두 칸 부풀려 바깥에서 채워 들어가 닿지 않은 칸 = 속, 부풀린 만큼 깎는다.
-//! 2. 기본 모양 맞춤: 완성 점 + 가로로 가까운 관측 점에 세운 상자(돌림 · 면 자리)와 회전체(축 · 높이별 반지름)를 맞추고, 윗면 높이와
-//!    위가 열린 속(안쪽 칸 꼭대기가 테두리보다 낮음)을 잰다. 면에서 4 mm 안 점 몫으로 고른다: 상자가 뚜렷이 나으면 상자, 열린 속이 있고
-//!    회전체가 나으면 회전체(관측 점에서 밖으로 좁게 뻗은 손잡이 · 주둥이는 칸 채움 면으로 더함). 물체마다 앞 판들의 점 몫을 이어 쌓아 고르고 앞 종류를
-//!    문턱 띠 안에서 이어 간다([`Hist`], 판마다 뒤집히지 않게). 고른 모양은 쌍대 등고(QEF)로 날카로운 모서리 그대로 뽑는다.
-//! 3. 맞는 모양이 없으면 칸 채움 속에서 열린 속을 파내고(관측 꼭대기가 낮은 안쪽 덩어리), 1-2-1 로 두 번 흐려 0.6 등면을 surface nets 로
+//! 2. 기본 모양 맞춤: 완성 점 + 가로로 가까운 관측 점에 회전체(축 · 높이별 반지름)를 맞추고, 윗면 높이와
+//!    위가 열린 속(안쪽 칸 꼭대기가 테두리보다 낮음)을 잰다. 열린 속이 있고 둥글며 점 몫(면에서 4 mm 안)이 충분하면
+//!    회전체(관측 점에서 밖으로 좁게 뻗은 손잡이 · 주둥이는 칸 채움 면으로 더함). 물체마다 앞 판들의 점 몫을 이어 쌓아
+//!    고른다([`Hist`], 판마다 뒤집히지 않게). 회전체는 쌍대 등고(QEF)로 날카로운 모서리 그대로 뽑는다.
+//! 3. 회전체가 아니면 칸 채움 속에서 열린 속을 파내고(관측 꼭대기가 낮은 안쪽 덩어리), 1-2-1 로 두 번 흐려 0.6 등면을 surface nets 로
 //!    뽑아 Taubin 으로 다듬는다(줄지 않게).
 //! 4. 꺾인 모서리(40° 넘게)의 꼭짓점은 면마다 따로(뷰어의 꼭짓점 법선이 모서리를 뭉개지 않게).
 //! 5. 꼭짓점 색 = 가까운 관측 점 색(거리 가중), 관측이 없는 곳(못 본 뒷면 · 밑면)은 물체 평균 색을 회색 쪽으로 옅게.
@@ -49,9 +49,8 @@ pub struct Opts {
     pub iso: f32,
     /// 관측 점을 완성 점에서 가로로 이만큼(m) 안이면 기본 모양 맞춤 · 윗면 높이 · 열린 속 재기에 씀
     pub near_xy: f32,
-    /// 상자 · 회전체 맞춤과 열린 속 파내기. 처음 상자 크기의 가장자리 백분위, 윗면 높이 백분위
+    /// 회전체 맞춤과 열린 속 파내기. 윗면 높이 백분위
     pub prim: bool,
-    pub pq: f32,
     pub ztop: f32,
     /// 열린 속: 벽에서 cav_m(m) 안쪽 칸의 cav_frac 넘게 윗면보다 cav_d(m, 높이 20 % 와 큰 쪽) 낮으면. 벽 두께 하한 wall(m)
     pub cav_m: f32,
@@ -61,21 +60,16 @@ pub struct Opts {
     /// 열린 속의 테두리가 높아야 할 방향 수(여덟 가운데): 맞춘 모양 · 칸 채움 파내기
     pub rim_fit: usize,
     pub rim_carve: usize,
-    /// 상자 면 자리: 면에 붙은 점 좌표의 바깥쪽 백분위
-    pub fq: f32,
-    /// 맞음 잣대: 면에서 tau(m, 칸 크기와 큰 쪽) 안 점 몫. 상자는 box_s 넘고 회전체의 box_k 배 넘으면, 회전체는 rev_s · rev_k
+    /// 맞음 잣대: 면에서 tau(m, 칸 크기와 큰 쪽) 안 점 몫이 rev_s 를 넘어야 회전체
     pub tau: f32,
-    pub box_s: f32,
-    pub box_k: f32,
     pub rev_s: f32,
-    pub rev_k: f32,
     /// 꺾인 모서리 각(도): 이보다 꺾이면 꼭짓점을 나눔. 0 = 안 나눔
     pub crease: f32,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { div: 50.0, vmin: 0.0025, vmax: 0.008, dilate: 2, obs_near: 0.006, blur: 2, taubin: 4, sdf: false, sdf_r: 2.5, knn: 12, trim: 0.0, ds: 1.0, sigma: 1.0, iso: 0.6, near_xy: 0.008, prim: true, pq: 0.01, ztop: 0.98, cav_m: 0.008, cav_d: 0.015, cav_frac: 0.6, wall: 0.005, rim_fit: 5, rim_carve: 6, fq: 0.7, tau: 0.004, box_s: 0.5, box_k: 1.6, rev_s: 0.4, rev_k: 1.1, crease: 40.0 }
+        Opts { div: 50.0, vmin: 0.0025, vmax: 0.008, dilate: 2, obs_near: 0.006, blur: 2, taubin: 4, sdf: false, sdf_r: 2.5, knn: 12, trim: 0.0, ds: 1.0, sigma: 1.0, iso: 0.6, near_xy: 0.008, prim: true, ztop: 0.98, cav_m: 0.008, cav_d: 0.015, cav_frac: 0.6, wall: 0.005, rim_fit: 5, rim_carve: 6, tau: 0.004, rev_s: 0.4, crease: 40.0 }
     }
 }
 /// 꼭짓점 색을 가져올 관측 점 반경(m, 칸 크기의 배수와 큰 쪽)
@@ -84,14 +78,13 @@ const COL_R: f32 = 0.008;
 const UNSEEN: [f32; 3] = [175.0, 180.0, 190.0];
 
 
-/// 고른 면 종류: 아직 없음 · 상자 · 회전체 · 칸 채움 면
+/// 고른 면 종류: 아직 없음 · 회전체 · 칸 채움 면
 pub const KIND_NONE: u8 = 0;
-pub const KIND_BOX: u8 = 1;
-pub const KIND_REV: u8 = 2;
-pub const KIND_CELLS: u8 = 3;
+pub const KIND_REV: u8 = 1;
+pub const KIND_CELLS: u8 = 2;
 
 /// 물체 하나의 메시 이력: 앞 판이 고른 면 종류와 그 면 위 점(앞 판과의 바뀜을 잼). 같은 물체의 다음 판은 앞 종류를 이어 간다
-/// (점 몫이 문턱 근처인 물체가 판마다 상자 · 회전체 · 칸 채움으로 뒤집히지 않게)
+/// (점 몫이 문턱 근처인 물체가 판마다 회전체 · 칸 채움으로 뒤집히지 않게)
 #[derive(Default, Clone)]
 pub struct Hist {
     pub kind: u8,
@@ -99,14 +92,14 @@ pub struct Hist {
     /// 지금까지 낸 판 수 · 종류가 바뀐 수
     pub n: u32,
     pub flips: u32,
-    /// 종류 고르기 증거: 판마다 상자 점 몫 · 회전체 점 몫 · 열린 속(0/1)을 맞춘 관측 점 수로 무게 매겨 앞 판들 무게를 VOTE_DECAY 배로 줄여
-    /// 쌓은 평균과 그 무게 합(sb, sr, cav, w). 한 판의 문턱 근처 흔들림이 아니라 여러 판에 걸친 증거로 고름
-    pub vote: [f32; 4],
+    /// 종류 고르기 증거: 판마다 회전체 점 몫 · 열린 속(0/1)을 맞춘 관측 점 수로 무게 매겨 앞 판들 무게를 VOTE_DECAY 배로 줄여
+    /// 쌓은 평균과 그 무게 합(sr, cav, w). 한 판의 문턱 근처 흔들림이 아니라 여러 판에 걸친 증거로 고름
+    pub vote: [f32; 3],
     /// 둥근 정도(방위별 바깥 반지름의 표준 편차 ÷ 평균, vote 와 같은 무게 평균). ROUND_DEV 이하면 열린 그릇은 회전체
     pub round: f32,
-    /// 종류가 굳었나(LOCK_W 넘게 본 뒤 상자 · 회전체로 골랐음)
+    /// 종류가 굳었나(LOCK_W 넘게 본 뒤 회전체로 골랐음)
     pub locked: bool,
-    /// 앞 판에 쓴 상자 · 회전체(물체 틀)
+    /// 앞 판에 쓴 회전체(물체 틀)
     fit: Option<Fit>,
     /// 마지막으로 짠 면(물체 틀): 자세만 바뀌면 다시 짜지 않고 이것을 옮긴다
     pub last: Option<Mesh>,
@@ -115,7 +108,7 @@ pub struct Hist {
 /// 종류 증거에서 앞 판들 무게를 판마다 줄이는 배
 const VOTE_DECAY: f32 = 0.5;
 
-/// 종류를 굳히는 증거 무게: 이만큼 본 뒤 고른 상자 · 회전체는 바꾸지 않는다
+/// 종류를 굳히는 증거 무게: 이만큼 본 뒤 고른 회전체는 바꾸지 않는다
 const LOCK_W: f32 = 2000.0;
 
 /// 처음 면을 내는 종류 증거 무게(맞춘 관측 점 수, 앞 판들은 VOTE_DECAY 배로 줄여 더함)
@@ -236,7 +229,7 @@ fn build_core(shape: Option<&[[f32; 3]]>, obs: &[([f32; 3], [u8; 3])], desk: Opt
         solid = erode(&g, &solid);
     }
     // 처음 면은 관측 점이 SHOW_W 만큼 받칠 때부터(종류 증거는 그 전에도 쌓음): 한두 장 스친 조각의 구겨진 면을 내지 않는다
-    let pending = memo.as_ref().is_some_and(|m| m.kind == KIND_NONE && VOTE_DECAY * m.vote[3] + (hp.iter().filter(|q| q.1).count() as f32) < SHOW_W);
+    let pending = memo.as_ref().is_some_and(|m| m.kind == KIND_NONE && VOTE_DECAY * m.vote[2] + (hp.iter().filter(|q| q.1).count() as f32) < SHOW_W);
     // 회전체 원은 물체의 관측 점 전부로(완성에서 먼 관측 점도: 완성이 옆에 그려지면 그쪽 관측 점이 hp 에서 빠진다)
     let obs_body: Vec<[f32; 3]> = obs.iter().map(|q| q.0).filter(|p| p[2] > zb).collect();
     let fit = if op.prim { fit_prim(&hp, &obs_body, zb, h, op, memo) } else { None };
@@ -244,15 +237,7 @@ fn build_core(shape: Option<&[[f32; 3]]>, obs: &[([f32; 3], [u8; 3])], desk: Opt
         return None;
     }
     if let Some(fit) = fit {
-        let kind = match fit.prim {
-            Prim::Box { .. } => KIND_BOX,
-            Prim::Rev { .. } => KIND_REV,
-        };
-        // 회전체 밖으로 크게 삐져나온 속 덩어리(손잡이 · 주둥이)는 칸 채움 면으로 더함
-        let extra = match fit.prim {
-            Prim::Rev { .. } => outgrowth(obs, h, &fit, plo + h, op),
-            Prim::Box { .. } => None,
-        };
+        let extra = outgrowth(obs, h, &fit, plo + h, op);
         let (mut v, mut t) = match &extra {
             Some((f, eo, en, a, b)) => {
                 let eg = Grid { n: *en };
@@ -265,7 +250,7 @@ fn build_core(shape: Option<&[[f32; 3]]>, obs: &[([f32; 3], [u8; 3])], desk: Opt
             if op.crease > 0.0 {
                 split_creases(&mut v, &mut t, op.crease);
             }
-            return Some((paint(v, t, obs, h), kind));
+            return Some((paint(v, t, obs, h), KIND_REV));
         }
     }
     if op.prim {
@@ -901,7 +886,7 @@ impl Hash {
     }
 }
 
-// ---------------- 기본 모양 맞춤(상자 · 회전체) + 쌍대 등고 ----------------
+// ---------------- 기본 모양 맞춤(회전체) + 쌍대 등고 ----------------
 
 /// 3×3 대칭 행렬 고유 분해(야코비): (고유값, 열 = 고유 벡터)
 fn eig3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
@@ -947,18 +932,13 @@ const ROUND_MIN_SEC: usize = 12;
 const REV_OBS_N: usize = 64;
 const REV_OBS_SEC: usize = 10;
 
-/// 맞춘 기본 모양(세운 것: 밑 zb · 윗면 zt)
-#[derive(Clone)]
-enum Prim {
-    /// 직사각 기둥: 가운데, (cos, sin) 축, 반 폭
-    Box { c: [f32; 2], cs: [f32; 2], half: [f32; 2] },
-    /// 회전체: 축, 높이 칸(zb 부터 h 마다)별 반지름
-    Rev { c: [f32; 2], r: Vec<f32> },
-}
-
+/// 맞춘 회전체(세운 것: 밑 zb · 윗면 zt)
 #[derive(Clone)]
 struct Fit {
-    prim: Prim,
+    /// 축
+    c: [f32; 2],
+    /// 높이 칸(zb 부터 h 마다)별 반지름
+    r: Vec<f32>,
     zb: f32,
     zt: f32,
     h: f32,
@@ -974,10 +954,7 @@ impl Fit {
             Some((w, _)) => self.h.min(0.5 * w),
             None => self.h,
         };
-        let (c, rr) = match &self.prim {
-            Prim::Box { c, half, .. } => (*c, half[0].hypot(half[1])),
-            Prim::Rev { c, r } => (*c, r.iter().fold(0f32, |a, &b| a.max(b))),
-        };
+        let (c, rr) = (self.c, self.wide());
         let (mut lo, mut hi) = ([c[0] - rr, c[1] - rr, self.zb.min(self.cav.map_or(self.zb, |x| x.1))], [c[0] + rr, c[1] + rr, self.zt]);
         if let Some((_, a, b)) = extra {
             for k in 0..3 {
@@ -1015,28 +992,20 @@ impl Fit {
     }
     /// 가로 부호 거리(속 양수, m): 높이 z 에서 바깥 면까지
     fn dxy(&self, x: f32, y: f32, z: f32) -> f32 {
-        match &self.prim {
-            Prim::Box { c, cs, half } => {
-                let (dx, dy) = (x - c[0], y - c[1]);
-                let (u, v) = (cs[0] * dx + cs[1] * dy, -cs[1] * dx + cs[0] * dy);
-                let q = [u.abs() - half[0], v.abs() - half[1]];
-                -(q[0].max(0.0).hypot(q[1].max(0.0)) + q[0].max(q[1]).min(0.0))
-            }
-            Prim::Rev { c, r } => {
-                let f = ((z - self.zb) / self.h).clamp(0.0, (r.len() - 1) as f32);
-                let i = (f.floor() as usize).min(r.len() - 1);
-                let j = (i + 1).min(r.len() - 1);
-                let rz = r[i] + (f - i as f32) * (r[j] - r[i]);
-                rz - (x - c[0]).hypot(y - c[1])
-            }
-        }
+        let (c, r) = (&self.c, &self.r);
+        let f = ((z - self.zb) / self.h).clamp(0.0, (r.len() - 1) as f32);
+        let i = (f.floor() as usize).min(r.len() - 1);
+        let j = (i + 1).min(r.len() - 1);
+        let rz = r[i] + (f - i as f32) * (r[j] - r[i]);
+        rz - (x - c[0]).hypot(y - c[1])
     }
-    /// 위에서 본 발자국 부호 거리(회전체는 가장 큰 반지름)
+    /// 가장 큰 반지름
+    fn wide(&self) -> f32 {
+        self.r.iter().fold(0f32, |a, &b| a.max(b))
+    }
+    /// 위에서 본 발자국 부호 거리(가장 큰 반지름)
     fn foot(&self, x: f32, y: f32) -> f32 {
-        match &self.prim {
-            Prim::Box { .. } => self.dxy(x, y, self.zb),
-            Prim::Rev { c, r } => r.iter().fold(0f32, |a, &b| a.max(b)) - (x - c[0]).hypot(y - c[1]),
-        }
+        self.wide() - (x - self.c[0]).hypot(y - self.c[1])
     }
     /// 장(속 양수): 바깥 기둥에서 열린 속을 뺀 것
     fn field(&self, p: [f32; 3]) -> f32 {
@@ -1049,8 +1018,7 @@ impl Fit {
     }
 }
 
-/// 상자 · 회전체를 높이 점 hp(점, 관측 점인가: 완성 점 + 가로로 가까운 관측 점)에 맞춘다. 면에서 tau 안 점 몫으로 고르고
-/// (상자 box_s · box_k, 회전체는 열린 속이 있을 때 rev_s · rev_k), 윗면 높이 · 열린 속도 hp 로 잰다
+/// 회전체를 높이 점 hp(점, 관측 점인가: 완성 점 + 가로로 가까운 관측 점)에 맞춘다. 윗면 높이 · 열린 속도 hp 로 재고, 회전체가 아니면([`choose`]) 없음
 fn fit_prim(hp: &[([f32; 3], bool)], obs: &[[f32; 3]], zb: f32, h: f32, op: &Opts, memo: Option<&mut Hist>) -> Option<Fit> {
     let pts: Vec<[f32; 3]> = hp.iter().map(|q| q.0).collect();
     let pts = &pts[..];
@@ -1064,44 +1032,6 @@ fn fit_prim(hp: &[([f32; 3], bool)], obs: &[[f32; 3]], zb: f32, h: f32, op: &Opt
     let tau = op.tau.max(h);
     let score = |f: &Fit| pts.iter().filter(|p| f.field(**p).abs() < tau).count() as f32 / pts.len() as f32;
     let zt0 = pct(&mut pts.iter().map(|p| p[2]).collect(), 0.99);
-    // 상자: 2° 마다 돌려 가장 잘 맞는 것, 둘레 1° 로 다시
-    let boxat = |deg: f32| {
-        let (s, c) = deg.to_radians().sin_cos();
-        let mut us: Vec<f32> = pts.iter().map(|p| c * p[0] + s * p[1]).collect();
-        let mut vs: Vec<f32> = pts.iter().map(|p| -s * p[0] + c * p[1]).collect();
-        let (u0, u1, v0, v1) = (pct(&mut us, op.pq), pct(&mut us, 1.0 - op.pq), pct(&mut vs, op.pq), pct(&mut vs, 1.0 - op.pq));
-        let (uc, vc) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
-        Fit { prim: Prim::Box { c: [c * uc - s * vc, s * uc + c * vc], cs: [c, s], half: [0.5 * (u1 - u0), 0.5 * (v1 - v0)] }, zb, zt: zt0, h, cav: None }
-    };
-    let mut bb = (0..45).map(|i| (i * 2) as f32).map(|d| (score(&boxat(d)), d)).fold((-1.0, 0.0), |a, b| if b.0 > a.0 { b } else { a });
-    for d in [-1.0, 1.0] {
-        let s = score(&boxat(bb.1 + d));
-        if s > bb.0 {
-            bb = (s, bb.1 + d);
-        }
-    }
-    // 면 자리 다듬기: 점마다 가까운 옆면(넷) · 윗면에 붙이고 면 자리 = 붙은 점 좌표의 바깥쪽 fq 백분위(잡음 띠 가운데에서 조금 바깥, 안쪽에 찍힌 완성 점에 끌려 줄지 않게)
-    let fb = {
-        let (s, c) = bb.1.to_radians().sin_cos();
-        let uv: Vec<[f32; 3]> = pts.iter().map(|p| [c * p[0] + s * p[1], -s * p[0] + c * p[1], p[2]]).collect();
-        let (mut us, mut vs) = (uv.iter().map(|q| q[0]).collect::<Vec<_>>(), uv.iter().map(|q| q[1]).collect::<Vec<_>>());
-        let mut e = [pct(&mut us, op.pq), pct(&mut us, 1.0 - op.pq), pct(&mut vs, op.pq), pct(&mut vs, 1.0 - op.pq), zt0];
-        for _ in 0..4 {
-            let mut side: [Vec<f32>; 5] = Default::default();
-            for q in &uv {
-                let d = [(q[0] - e[0]).abs(), (q[0] - e[1]).abs(), (q[1] - e[2]).abs(), (q[1] - e[3]).abs(), (q[2] - e[4]).abs()];
-                let k = (0..5).min_by(|&a, &b| d[a].partial_cmp(&d[b]).unwrap()).unwrap();
-                side[k].push(if k < 2 { q[0] } else if k < 4 { q[1] } else { q[2] });
-            }
-            for k in 0..5 {
-                if side[k].len() >= 8 {
-                    e[k] = pct(&mut side[k], if k % 2 == 0 && k < 4 { 1.0 - op.fq } else { op.fq });
-                }
-            }
-        }
-        let (uc, vc) = (0.5 * (e[0] + e[1]), 0.5 * (e[2] + e[3]));
-        Fit { prim: Prim::Box { c: [c * uc - s * vc, s * uc + c * vc], cs: [c, s], half: [0.5 * (e[1] - e[0]).max(h), 0.5 * (e[3] - e[2]).max(h)] }, zb, zt: e[4], h, cav: None }
-    };
     // 회전체: 가로 원(Kasa), 안쪽 점(반지름 하위 30 %)과 몸통 밖 점(바깥 껍질 가운데 반지름의 SHELL_OUT 배 넘게: 손잡이 · 주둥이)을
     // 빼며 세 번 → 높이 칸별 반지름. 관측 점이 몸통을 둘러싸면(REV_OBS_N 점 이상, 방위 REV_OBS_SEC / ROUND_SEC 칸 이상) 관측 점으로만 잰다:
     // 완성 모양은 모델 깊이 머그를 8–9 mm 옆에 그리고, 관측 점은 1–2 mm 안에 있다
@@ -1170,112 +1100,86 @@ fn fit_prim(hp: &[([f32; 3], bool)], obs: &[[f32; 3]], zb: f32, h: f32, op: &Opt
         })
         .collect();
     let rz = crate::complete::smooth_profile(&rb)?;
-    let fr = Fit { prim: Prim::Rev { c: cr, r: rz }, zb, zt: zt0, h, cav: None };
-    // 윗면 · 열린 속을 정한 뒤 견줌(열린 그릇은 안쪽 벽 점도 면에 붙음)
+    let mut f = Fit { c: cr, r: rz, zb, zt: zt0, h, cav: None };
+    // 윗면 · 열린 속을 정한 뒤 점 몫을 잼(열린 그릇은 안쪽 벽 점도 면에 붙음)
     let tops = col_tops(hp, [0.0, 0.0], h);
-    let finish = |mut f: Fit| -> Fit {
-        // 윗면: 발자국 안 완성 점 · 관측 점 각각의 op.ztop 백분위 가운데 높은 쪽(완성이 짧게 나와도 본 윗면까지)
-        for ob in [false, true] {
-            let mut z: Vec<f32> = hp.iter().filter(|q| q.1 == ob && f.foot(q.0[0], q.0[1]) > -h).map(|q| q.0[2]).collect();
-            if z.len() >= 8 {
-                let zq = pct(&mut z, op.ztop);
-                f.zt = if ob { f.zt.max(zq) } else { zq };
+    // 윗면: 발자국 안 완성 점 · 관측 점 각각의 op.ztop 백분위 가운데 높은 쪽(완성이 짧게 나와도 본 윗면까지)
+    for ob in [false, true] {
+        let mut z: Vec<f32> = hp.iter().filter(|q| q.1 == ob && f.foot(q.0[0], q.0[1]) > -h).map(|q| q.0[2]).collect();
+        if z.len() >= 8 {
+            let zq = pct(&mut z, op.ztop);
+            f.zt = if ob { f.zt.max(zq) } else { zq };
+        }
+    }
+    // 열린 속: 벽에서 cav_m 안쪽 칸의 꼭대기(관측 점이 있으면 관측 점만)가 윗면보다 충분히 낮으면
+    let dmin = op.cav_d.max(0.2 * (f.zt - zb));
+    let (lo, hi) = hp.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |a, q| ([a.0[0].min(q.0[0]), a.0[1].min(q.0[1])], [a.1[0].max(q.0[0]), a.1[1].max(q.0[1])]));
+    let (mut low, mut n, mut zs) = (0usize, 0usize, vec![]);
+    for x in (lo[0] / h).floor() as i32..=(hi[0] / h).ceil() as i32 {
+        for y in (lo[1] / h).floor() as i32..=(hi[1] / h).ceil() as i32 {
+            if f.dxy(x as f32 * h, y as f32 * h, f.zt) < op.cav_m.max(2.0 * h) {
+                continue;
+            }
+            n += 1;
+            let t = tops.get(&(x, y)).copied().unwrap_or(zb);
+            if t < f.zt - dmin {
+                low += 1;
+                zs.push(t);
             }
         }
-        // 열린 속: 벽에서 cav_m 안쪽 칸의 꼭대기(관측 점이 있으면 관측 점만)가 윗면보다 충분히 낮으면
-        let dmin = op.cav_d.max(0.2 * (f.zt - zb));
-        let (lo, hi) = hp.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |a, q| ([a.0[0].min(q.0[0]), a.0[1].min(q.0[1])], [a.1[0].max(q.0[0]), a.1[1].max(q.0[1])]));
-        let (mut low, mut n, mut zs) = (0usize, 0usize, vec![]);
-        for x in (lo[0] / h).floor() as i32..=(hi[0] / h).ceil() as i32 {
-            for y in (lo[1] / h).floor() as i32..=(hi[1] / h).ceil() as i32 {
-                if f.dxy(x as f32 * h, y as f32 * h, f.zt) < op.cav_m.max(2.0 * h) {
-                    continue;
-                }
-                n += 1;
-                let t = tops.get(&(x, y)).copied().unwrap_or(zb);
-                if t < f.zt - dmin {
-                    low += 1;
-                    zs.push(t);
-                }
-            }
-        }
-        // 테두리(벽 띠)가 둘레 여러 방향(op.rim_fit 이상)에서 높아야 열린 그릇
-        let c = match &f.prim {
-            Prim::Box { c, .. } | Prim::Rev { c, .. } => *c,
-        };
-        let band = (lo[0] / h).floor() as i32..=(hi[0] / h).ceil() as i32;
-        let rim = band.flat_map(|x| ((lo[1] / h).floor() as i32..=(hi[1] / h).ceil() as i32).map(move |y| (x, y))).filter_map(|(x, y)| {
-            let d = f.dxy(x as f32 * h, y as f32 * h, f.zt);
-            (d > -h && d < op.cav_m.max(2.0 * h)).then(|| tops.get(&(x, y)).map(|&t| ([x as f32 * h, y as f32 * h], t))).flatten()
-        });
-        // 관측 점이 속이 빈 것을 보여 줌: 안쪽 관측 점(벽에서 cav_m 안쪽)의 가운데 높이가 윗면보다 충분히 낮음. 완성이 속을 채워
-        // 칸 꼭대기가 높아도(모델 깊이 머그: 안쪽 점은 36 mm 까지 내려가는데 테두리 95 mm, 메시는 25 mm 차 붓기 대상에서 빠짐) 열린 속
-        let mut zi: Vec<f32> = hp.iter().filter(|q| q.1 && f.dxy(q.0[0], q.0[1], f.zt) >= op.cav_m.max(2.0 * h)).map(|q| q.0[2]).collect();
-        let hollow = zi.len() >= 8 && pct(&mut zi, 0.5) < f.zt - dmin;
-        let lows = n >= 6 && low as f32 >= op.cav_frac * n as f32;
-        if (lows || hollow) && rim_round(rim, c, f.zt - 0.5 * dmin) >= op.rim_fit {
-            let zf = if lows { pct(&mut zs, 0.5) } else { pct(&mut zi, 0.5) };
-            let zf = if zf < zb + 1.5 * h { zb - 2.0 * h } else { zf };
-            let mut ds: Vec<f32> = hp.iter().filter(|q| q.0[2] > f.zt - 3.0 * h).map(|q| f.dxy(q.0[0], q.0[1], q.0[2])).filter(|&d| d > 0.0).collect();
-            // 벽 두께: 테두리 고리 점이 바깥 면에서 안으로 들어온 폭(75 % 분위), WALL_MAX 까지(잡음 띠가 벽을 10 mm 로 부풀리던 것)
-            let w = if ds.len() < 8 { op.wall } else { pct(&mut ds, 0.75) };
-            f.cav = Some((w.clamp(op.wall, WALL_MAX), zf));
-        }
-        f
-    };
-    let (fb, fr) = (finish(fb), finish(fr));
-    let (sb, sr) = (score(&fb), score(&fr));
+    }
+    // 테두리(벽 띠)가 둘레 여러 방향(op.rim_fit 이상)에서 높아야 열린 그릇
+    let band = (lo[0] / h).floor() as i32..=(hi[0] / h).ceil() as i32;
+    let rim = band.flat_map(|x| ((lo[1] / h).floor() as i32..=(hi[1] / h).ceil() as i32).map(move |y| (x, y))).filter_map(|(x, y)| {
+        let d = f.dxy(x as f32 * h, y as f32 * h, f.zt);
+        (d > -h && d < op.cav_m.max(2.0 * h)).then(|| tops.get(&(x, y)).map(|&t| ([x as f32 * h, y as f32 * h], t))).flatten()
+    });
+    // 관측 점이 속이 빈 것을 보여 줌: 안쪽 관측 점(벽에서 cav_m 안쪽)의 가운데 높이가 윗면보다 충분히 낮음. 완성이 속을 채워
+    // 칸 꼭대기가 높아도(모델 깊이 머그: 안쪽 점은 36 mm 까지 내려가는데 테두리 95 mm, 메시는 25 mm 차 붓기 대상에서 빠짐) 열린 속
+    let mut zi: Vec<f32> = hp.iter().filter(|q| q.1 && f.dxy(q.0[0], q.0[1], f.zt) >= op.cav_m.max(2.0 * h)).map(|q| q.0[2]).collect();
+    let hollow = zi.len() >= 8 && pct(&mut zi, 0.5) < f.zt - dmin;
+    let lows = n >= 6 && low as f32 >= op.cav_frac * n as f32;
+    if (lows || hollow) && rim_round(rim, f.c, f.zt - 0.5 * dmin) >= op.rim_fit {
+        let zf = if lows { pct(&mut zs, 0.5) } else { pct(&mut zi, 0.5) };
+        let zf = if zf < zb + 1.5 * h { zb - 2.0 * h } else { zf };
+        let mut ds: Vec<f32> = hp.iter().filter(|q| q.0[2] > f.zt - 3.0 * h).map(|q| f.dxy(q.0[0], q.0[1], q.0[2])).filter(|&d| d > 0.0).collect();
+        // 벽 두께: 테두리 고리 점이 바깥 면에서 안으로 들어온 폭(75 % 분위), WALL_MAX 까지(잡음 띠가 벽을 10 mm 로 부풀리던 것)
+        let w = if ds.len() < 8 { op.wall } else { pct(&mut ds, 0.75) };
+        f.cav = Some((w.clamp(op.wall, WALL_MAX), zf));
+    }
+    let sr = score(&f);
     let Some(m) = memo else {
-        return match choose(sb, sr, fr.cav.is_some(), circ, op) {
-            KIND_BOX => Some(fb),
-            KIND_REV => Some(fr),
-            _ => None,
-        };
+        return choose(sr, f.cav.is_some(), circ, op).then_some(f);
     };
     // 종류는 물체마다 한 번: 앞 판들 증거의 무게 평균(무게 = 맞춘 관측 점 수, 앞 판들은 VOTE_DECAY 배)으로 고르고, 증거 무게가
-    // LOCK_W 를 넘은 뒤 고른 것이 상자 · 회전체면 그 뒤로는 그대로 둔다
+    // LOCK_W 를 넘은 뒤 고른 것이 회전체면 그 뒤로는 그대로 둔다
     let v = &mut m.vote;
-    let (w0, w) = (VOTE_DECAY * v[3], hp.iter().filter(|q| q.1).count().max(1) as f32);
+    let (w0, w) = (VOTE_DECAY * v[2], hp.iter().filter(|q| q.1).count().max(1) as f32);
     let avg = |a: f32, b: f32| (w0 * a + w * b) / (w0 + w);
     let circ = circ.min(1.0);
     m.round = avg(if w0 > 0.0 { m.round } else { circ }, circ);
-    *v = [avg(v[0], sb), avg(v[1], sr), avg(v[2], fr.cav.is_some() as u8 as f32), w0 + w];
-    let kind = if m.locked {
-        m.kind
-    } else {
-        let k = choose(v[0], v[1], v[2] > 0.5, m.round, op);
-        m.locked = (k == KIND_BOX || k == KIND_REV) && v[3] >= LOCK_W;
-        k
-    };
-    let new = match kind {
-        KIND_BOX => fb,
-        KIND_REV => fr,
-        _ => {
+    *v = [avg(v[0], sr), avg(v[1], f.cav.is_some() as u8 as f32), w0 + w];
+    if !m.locked {
+        if !choose(v[0], v[1] > 0.5, m.round, op) {
             m.fit = None;
             return None;
         }
-    };
+        m.locked = v[2] >= LOCK_W;
+    }
     // 굳은 모양은 다시 짜지 않고 다듬기만: 앞 판 모양이 지금 관측 점을 새 모양만큼(면에서 tau 안 관측 점 수) 받치면 앞 판 모양 그대로
-    // (완성이 한 번 크게 틀어져도 상자 · 컵이 그 틀린 완성을 따라 바뀌지 않게)
+    // (완성이 한 번 크게 틀어져도 컵이 그 틀린 완성을 따라 바뀌지 않게)
     let meas = |f: &Fit| hp.iter().filter(|q| q.1 && f.field(q.0).abs() < tau).count();
     let fit = match m.fit.take() {
-        Some(old) if m.locked && std::mem::discriminant(&old.prim) == std::mem::discriminant(&new.prim) && meas(&old) >= meas(&new) => old,
-        _ => new,
+        Some(old) if m.locked && meas(&old) >= meas(&f) => old,
+        _ => f,
     };
     m.fit = Some(fit.clone());
     Some(fit)
 }
 
-/// 면 종류 고르기(상자 점 몫 sb · 회전체 점 몫 sr · 회전체에 열린 속이 있나): 상자가 뚜렷이 나으면 상자, 열린 속이 있고 회전체가
-/// 나으면 회전체(닫힌 둥근 물체는 칸 채움 면이 더 닮음), 아니면 칸 채움
-fn choose(sb: f32, sr: f32, cav: bool, circ: f32, op: &Opts) -> u8 {
-    if sb >= op.box_s && sb >= op.box_k * sr {
-        KIND_BOX
-    } else if cav && sr >= op.rev_s && (sr >= op.rev_k * sb || circ <= ROUND_DEV) {
-        KIND_REV
-    } else {
-        KIND_CELLS
-    }
+/// 회전체인가(점 몫 sr · 열린 속 · 둥근 정도 circ). 닫힌 둥근 물체와 네모난 그릇은 칸 채움 면이 더 닮음
+fn choose(sr: f32, cav: bool, circ: f32, op: &Opts) -> bool {
+    cav && sr >= op.rev_s && circ <= ROUND_DEV
 }
 
 /// 칸마다 꼭대기 높이: 관측 점이 있는 칸은 관측 점만(완성 점이 입구를 덮어도 본 속 바닥을 믿음). 키 = 칸 (x, y)
@@ -1448,10 +1352,7 @@ fn outgrowth(obs: &[([f32; 3], [u8; 3])], h: f32, fit: &Fit, zmin: f32, op: &Opt
     let pos = |c: [i32; 3]| [o[0] + c[0] as f32 * h, o[1] + c[1] as f32 * h, o[2] + c[2] as f32 * h];
     // 밑 발자국 판(맨 아래 점 아래)은 빼고
     let out: Vec<bool> = (0..g.len()).map(|i| solid[i] && pos(g.coord(i))[2] > zmin && fit.field(pos(g.coord(i))) < -2.0 * h).collect();
-    let (c0, r0) = match &fit.prim {
-        Prim::Rev { c, r } => (*c, r.iter().fold(0f32, |a, &b| a.max(b))),
-        Prim::Box { .. } => return None,
-    };
+    let (c0, r0) = (fit.c, fit.wide());
     let mut lab = vec![false; g.len()];
     let mut keep = vec![false; g.len()];
     let nb = [(0, -1), (0, 1), (1, -1), (1, 1), (2, -1), (2, 1)];
@@ -1769,19 +1670,12 @@ fn split_creases(v: &mut Vec<[f32; 3]>, t: &mut [[u32; 3]], deg: f32) {
 mod tests {
     use super::*;
 
-    /// 상자 겉면 점(한쪽 면만 본 관측 + 완성 점) → 닫힌 메시, 상자 크기 그대로
     #[test]
-    fn kind_by_shares() {
+    fn only_round_open_vessels_are_revolved() {
         let op = Opts::default();
-        // 문턱(회전체 0.4 · 상자의 1.1 배, 상자 0.5 · 회전체의 1.6 배), 회전체는 열린 속이 있을 때만
-        assert_eq!(choose(0.36, 0.38, true, 1.0, &op), KIND_CELLS);
-        assert_eq!(choose(0.36, 0.45, true, 1.0, &op), KIND_REV);
-        assert_eq!(choose(0.36, 0.45, false, 1.0, &op), KIND_CELLS);
-        assert_eq!(choose(0.7, 0.3, true, 1.0, &op), KIND_BOX);
-        // 둥근 열린 그릇: 상자 몫이 회전체 몫과 비슷해도 회전체, 네모난 것은 그대로 칸 채움
-        assert_eq!(choose(0.57, 0.55, true, 0.03, &op), KIND_REV);
-        assert_eq!(choose(0.57, 0.55, true, 0.10, &op), KIND_CELLS);
-        assert_eq!(choose(0.57, 0.55, false, 0.03, &op), KIND_CELLS);
+        assert!(choose(0.55, true, 0.03, &op));
+        // 네모난 것 · 속이 막힌 것 · 점이 면에 덜 붙는 것
+        assert!(!choose(0.55, true, 0.10, &op) && !choose(0.55, false, 0.03, &op) && !choose(0.38, true, 0.03, &op));
     }
 
     #[test]
@@ -1813,6 +1707,7 @@ mod tests {
         assert!(c.churn_mm.unwrap() < 0.5, "{:?}", c.churn_mm);
     }
 
+    /// 상자 겉면 점(한쪽 면만 본 관측 + 완성 점) → 닫힌 메시, 상자 크기 그대로
     #[test]
     fn box_surface_makes_closed_mesh() {
         let (a, b, c) = (0.06f32, 0.10f32, 0.12f32);

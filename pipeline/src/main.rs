@@ -4063,9 +4063,9 @@ fn mesh_file(id: u32, sp: Option<std::sync::Arc<Vec<[f32; 3]>>>, obs: &[([f32; 3
         let mut h = hist.lock().unwrap();
         let kept = if fresh { None } else { h.last.clone() };
         kept.or_else(|| infer::mesh::build_next(sp.as_deref(), obs, desk, !fresh, &mut h).map(|b| {
-            let kind = ["", "상자", "회전체", "칸 채움"][b.kind as usize];
+            let kind = ["", "회전체", "칸 채움"][b.kind as usize];
             let churn = b.churn_mm.map_or(String::new(), |c| format!(" · 앞 판과 {c:.1} mm"));
-            common::info!("메시 #{id} 판 {}: {kind}{churn} · 종류 바뀜 {} · 증거 상자 {:.2} 회전체 {:.2} 열린 속 {:.2} 둥긂 {:.3} 무게 {:.0}", h.n, h.flips, h.vote[0], h.vote[1], h.vote[2], h.round, h.vote[3]);
+            common::info!("메시 #{id} 판 {}: {kind}{churn} · 종류 바뀜 {} · 증거 회전체 {:.2} 열린 속 {:.2} 둥긂 {:.3} 무게 {:.0}", h.n, h.flips, h.vote[0], h.vote[1], h.round, h.vote[2]);
             b.mesh
         })).or_else(|| h.last.clone())
     };
