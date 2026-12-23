@@ -86,6 +86,12 @@ pub struct Tried {
     pub hit: [f64; 2],
 }
 
+impl Tried {
+    /// 견줄 만큼 잘 본 장면인가(화면 밖 · 집게에 가린 몫이 작고 보인 몫이 넉넉함)
+    pub fn clear(&self) -> bool {
+        self.vis >= VIS_MIN && self.hid[0] + self.hid[1] <= HID_MAX
+    }
+}
 impl std::fmt::Display for Tried {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "점 {} · {}, 보임 {:.2}(≥ {VIS_MIN}), 화면 밖 + 집게 {:.2}(≤ {HID_MAX})", self.n[0], self.n[1], self.vis, self.hid[0] + self.hid[1])?;

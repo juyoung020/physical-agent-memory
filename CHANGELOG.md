@@ -335,6 +335,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- `rl on pick` lifts a roll of tape in 13 of 14 tries on the real arm (2 of 9 the night before). A catch is judged only after the jaws have been told to close for 0.12 s, so slow starting jaws no longer count as blocked. The map no longer mixes the old and the new place of a pushed object: what looks different at its old place is another object, nothing is taken in when the time runs out, and a remembered shape that fails three good views in a row is built again from what is seen.
 - Two records of one object at the same place are merged even when they look different or were once seen apart: 92 % of the smaller one's points lie within 5 mm of the larger one's. In five simulated scenes with exact depth the extra objects fall from 8, 13, 11, 12 and 11 to 5, 7, 8, 8 and 9 and no real object is lost.
 - A policy is told 0.04 s sooner that the jaws have caught something (three readings instead of five, only on the stream). On the real arm five grasps of a roll of tape had been let go while the roll was already in the jaws; the first try with this lifted it.
 - A pushed object is also found when its old place is out of the picture or up to 15 cm away, if it looks nearly the same (cosine 0.85). `look` turns the wrist back when there is no view with the wrist as it is, and waits up to 12 s for the map.

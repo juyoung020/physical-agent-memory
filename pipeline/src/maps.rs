@@ -234,6 +234,8 @@ pub struct Settle {
     until: f64,
     /// 찾는 거리(m)
     reach: f64,
+    /// 아주 닮은 물체를 잘 보았는데도 모양이 맞지 않은 이어진 횟수
+    miss: u32,
 }
 /// 놓은 물체를 본 장면에 맞추는 기간(초)
 const SETTLE_S: f64 = 60.0;
@@ -246,6 +248,11 @@ const TOUCH_FAR: f64 = 0.15;
 const TOUCH_MAX: f64 = 0.25;
 /// 이만큼 닮으면 밀린 물체 자신으로 보고, 옛 자리에서 찾지 못할 때 본 자리에서 맞춘다
 const TOUCH_COS: f32 = 0.85;
+/// 이만큼 닮은 물체를 잘 본 장면에서 이만큼 이어서 모양이 맞지 않으면, 틀린 것은 기억한 모양이다: 지금 본 것으로 새로 쌓는다
+const REBUILD_COS: f32 = 0.95;
+const REBUILD_N: u32 = 3;
+/// 건드린 물체의 옛 자리에서 본 것을 그 물체로 치는 생김새 하한(실물: 테이프 자신 0.76–0.99, 옆 치약 0.60–0.69)
+const TOUCH_SAME: f32 = 0.72;
 /// 놓은 물체로 볼 생김새 코사인 하한
 const SETTLE_COS: f32 = 0.4;
 /// 맞추기를 기다리는 물체에 합쳐져도 되는 조각의 점 수(쥔 순간 모습의 점 수에 대한 몫)
@@ -1062,6 +1069,12 @@ impl Memory {
             if o.off_desk() || o.carry.is_some() {
                 continue;
             }
+            // 집게가 건드린 물체는 그 자리를 떠났을 수 있다: 거기 보이는 것이 닮지 않았으면 다른 물체다(실물: 끌어간 테이프의 옛 자리에 보인 치약을
+            // 테이프로 쳐서 지도가 옛 자리를 계속 '봤다'고 했다)
+            let touched = o.settle.as_ref().is_some_and(|s| s.reach > crate::settle::SHIFT);
+            if touched && d.look.and_then(|l| l.proto.as_deref()).and_then(|p| gallery_cos(o, p)).is_some_and(|c| c < TOUCH_SAME) {
+                continue;
+            }
             // 가장 잘 맞는 저장된 시점(둘 중 하나라도 생김새가 없으면 그 증거는 없음)
             let look = q.as_ref().and_then(|q| {
                 o.gallery.iter().filter_map(|r| {
@@ -1513,6 +1526,23 @@ impl Memory {
         }
     }
 
+    /// 물체 i 의 몸을 이번에 본 점만으로 바꾼다(세계 자리 그대로). 완성 모양은 다시 짜게 한다
+    fn rebuild(&mut self, i: usize, pts: &[(V3, [u8; 3])]) {
+        let (vox, sup) = (self.vox, self.sup);
+        let mut cells: FastMap<u64, OV> = FastMap::default();
+        let mut support: FastMap<u64, u32> = FastMap::default();
+        for (p, col) in pts {
+            put_cell(&mut cells, key(p, vox), &OV { sum: p.map(|x| x as f32), n: 1, col: *col, best: f32::MAX });
+            support.insert(key(p, sup), 3);
+        }
+        self.own_frame(i);
+        let o = &mut self.objs[i];
+        o.body = Some(Box::new(Body { cells: std::sync::Arc::new(cells), support, shape: None }));
+        (o.shape_asked, o.shape_top) = (0, 0.0);
+        o.views.clear();
+        self.place(i, ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]));
+    }
+
     /// 세계 칸을 지금 자세의 몸으로 받아들임(맞추기를 끝내지 못한 물체)
     fn adopt(&mut self, i: usize) {
         let (vox, sup) = (self.vox, self.sup);
@@ -1655,7 +1685,7 @@ impl Memory {
         let o = &mut self.objs[i];
         o.state = "seen";
         o.carry = None;
-        o.settle = Some(Settle { until: self.now + SETTLE_S, reach: crate::settle::SHIFT });
+        o.settle = Some(Settle { until: self.now + SETTLE_S, reach: crate::settle::SHIFT, miss: 0 });
         (o.absent, o.absent_cam, o.absent_spread) = (0.0, None, false);
         // 옛 자리에서 본 시점은 새 자리와 맞지 않음: 버리고 다시 모음
         o.views.clear();
@@ -1674,7 +1704,7 @@ impl Memory {
             if tips.iter().any(inside) {
                 common::info!("집게가 물체 O{} 자리에 들어옴: 다음에 본 자리로 다시 맞춤", o.id);
                 self.own_frame(i);
-                self.objs[i].settle = Some(Settle { until: f64::INFINITY, reach: TOUCH_REACH });
+                self.objs[i].settle = Some(Settle { until: f64::INFINITY, reach: TOUCH_REACH, miss: 0 });
             }
         }
     }
@@ -1698,8 +1728,14 @@ impl Memory {
             let o = &mut self.objs[i];
             if o.settle.is_some() && (o.settle.as_ref().is_some_and(|s| s.until < self.now) || o.off_desk()) {
                 common::info!("놓은 물체 O{} 맞춤 그만: {}", o.id, if o.off_desk() { "책상 위에 없음" } else { "제대로 본 장면 없이 60 초 지남" });
-                o.settle = None;
-                self.adopt(i);
+                let touched = o.settle.take().is_some_and(|s| s.reach > crate::settle::SHIFT);
+                if touched && !o.off_desk() {
+                    // 밀렸을 수 있는 물체는 그동안 본 것을 받아들이지 않는다: 옛 자리와 새 자리가 한 물체로 겹친다(실물 테이프 548 → 991 점)
+                    let at = o.pose;
+                    self.place(i, at);
+                } else {
+                    self.adopt(i);
+                }
                 continue;
             }
             if o.settle.is_none() {
@@ -1744,6 +1780,16 @@ impl Memory {
             let (r, t, yaw) = match fit {
                 crate::settle::Fit::Poor => {
                     common::info!("{head} 거절, {} | {tried}", tried.why);
+                    let good = reach > crate::settle::SHIFT && cos.is_some_and(|c| c >= REBUILD_COS) && tried.clear();
+                    if let Some(s) = o.settle.as_mut().filter(|_| good) {
+                        s.miss += 1;
+                        if s.miss >= REBUILD_N {
+                            common::info!("물체 O{}: 기억한 모양이 {REBUILD_N} 번 이어 맞지 않아 지금 본 것으로 새로 쌓음", o.id);
+                            o.settle = None;
+                            self.rebuild(i, pts);
+                            self.settled = true;
+                        }
+                    }
                     continue;
                 }
                 crate::settle::Fit::Stay => {
@@ -4388,6 +4434,34 @@ mod tests {
         }
     }
 
+    /// 두 고리가 겹쳐 굳은 기억: 건드린 뒤 같은 테이프를 세 번 잘 보면 옛 모양을 버리고 지금 본 고리 하나로. 못 본 채 시간이 지나도 섞이지 않는다
+    #[test]
+    fn a_wrong_remembered_shape_is_rebuilt_from_what_is_seen() {
+        let ring = |c: [f64; 2]| -> Vec<(V3, [u8; 3])> {
+            (0..120).flat_map(|i| (0..4).flat_map(move |r| (0..6).map(move |z| {
+                let (s, k) = (i as f64 * std::f64::consts::TAU / 120.0).sin_cos();
+                let r = 0.038 + 0.003 * r as f64;
+                ([c[0] + r * k, c[1] + r * s, -0.012 + 0.009 * z as f64], [200u8; 3])
+            }))).collect()
+        };
+        let both: Vec<_> = ring([0.244, 0.049]).into_iter().chain(ring([0.290, 0.049])).collect();
+        let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
+        let mut m = Memory::new(0.006, 0.02);
+        for i in 0..4 {
+            m.n_seg += 1;
+            m.update(0.9, &both, 0.3, i as f64, 1, crop, None, None);
+        }
+        m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [0.0; 3], jaw: 0.0, px: GALLERY_MIN_PX, z: Default::default() }];
+        m.touched(&[[0.244, 0.049, 0.0]]);
+        let look = crate::ident::Look { proto: Some(at_cos(0.98).into()), ..Default::default() };
+        for i in 0..3 {
+            assert!(m.objs[0].extent[0] > 0.11 && m.settling(), "{i}: {:?} {}", m.objs[0].extent, m.settling());
+            m.settle(&ring([0.300, 0.060]), Some(&look), 10.0 + i as f64, |_| true.into());
+        }
+        let o = &m.objs[0];
+        assert!(!m.settling() && o.extent[0] < 0.10 && (o.pos[0] - 0.300).abs() < 0.004 && (o.pos[1] - 0.060).abs() < 0.004, "{:?} {:?}", o.pos, o.extent);
+    }
+
     /// 닿은 뒤 옛 자리가 화면 밖이어도, 아주 닮은 물체가 11 cm 옆에 보이면 그리로 옮긴다. 덜 닮으면(다른 테이프) 그대로 둔다
     #[test]
     fn a_pushed_object_is_found_where_only_the_new_place_is_seen() {
@@ -4406,8 +4480,13 @@ mod tests {
                 m.update(0.9, &ring([0.194, 0.042]), 0.3, i as f64, 1, crop, None, None);
             }
             m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [0.0; 3], jaw: 0.0, px: GALLERY_MIN_PX, z: Default::default() }];
-            m.touched(&[[0.194, 0.042, 0.0]]);
             let look = crate::ident::Look { proto: Some(at_cos(cos).into()), ..Default::default() };
+            // 건드린 뒤에는 옛 자리에서 본 것도 닮아야 그 물체다
+            let old = ring([0.194, 0.042]);
+            let at_old = |m: &Memory| m.record_of(&Det { pts: &old, dist: 0.3, look: Some(&look) }, &|_| None).is_some();
+            assert!(at_old(&m));
+            m.touched(&[[0.194, 0.042, 0.0]]);
+            assert_eq!(at_old(&m), moves);
             m.settle(&ring([0.304, 0.042]), Some(&look), 9.0, |p| (p[0] > 0.25).into());
             assert_eq!((m.objs[0].pos[0] - 0.304).abs() < 0.004, moves, "cos {cos}: {:?}", m.objs[0].pos);
         }

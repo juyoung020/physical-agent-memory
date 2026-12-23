@@ -30,9 +30,12 @@ const STOP_N: u32 = 10;
 const CLOSE_KEY: f64 = 100.0;
 const MOVED: f64 = 20.0;
 const STILL: (usize, u16) = (5, 7);
-/// 스트림(정책)의 멈춤: 3 번 동안 6 틱 안. 5 번을 기다리면 테이프 벽을 물고 드는 중인데도 정책이 빈손으로 보고 0.02 초 먼저 벌렸다(실물 2026-12-24, 다섯 판).
+/// 스트림(정책)의 멈춤: 3 번 동안 7 틱 안. 5 번을 기다리면 테이프 벽을 물고 드는 중인데도 정책이 빈손으로 보고 0.02 초 먼저 벌렸다(실물 2026-12-24, 다섯 판).
 /// 천천히 닫는 키 동작은 물지 않고도 이만큼 느려지므로 거기서는 쓰지 않는다
-const STILL_STREAM: (usize, u16) = (3, 6);
+const STILL_STREAM: (usize, u16) = (3, 7);
+/// 스트림: 집게 목표가 이만큼(칸) 이어서 LAG 넘게 아래일 때만 막힘을 본다. 서보는 명령 뒤 0.08 초를 서 있어서, 막 닫기 시작한 집게(1800 틱)를
+/// 막힌 것으로 보고 도로 벌어진 판이 있었다(실물 2026-12-24)
+const PRESS_N: u32 = 6;
 const LAG: f64 = 13.0;
 const SQUEEZE: f64 = 23.0;
 const HOLD_STEP: f64 = 61.0;
@@ -381,6 +384,7 @@ impl<B: Bus + 'static> Arm<B> {
         let mut tr = self.open_trace(json!({"start": p0, "stream": true}));
         let (mut g, mut bad) = (p0.map(|x| x as f64), 0u32);
         let mut open = p0[5] as f64; // 닫기 시작한 집게 자리
+        let mut press = 0;
         if say(w, &json!({"ok": true, "stream": true, "pos": p0})).is_err() {
             return self.finish(Some(g), false, tr);
         }
@@ -408,7 +412,8 @@ impl<B: Bus + 'static> Arm<B> {
                 if g[5] > c.0[5] as f64 {
                     open = c.0[5] as f64;
                 }
-                cmd[5] = self.grip_exec(g[5], c.0[5], g[5] < open - CLOSE_KEY, open, STILL_STREAM);
+                press = if g[5] < c.0[5] as f64 - LAG { press + 1 } else { 0 };
+                cmd[5] = self.grip_exec(g[5], c.0[5], g[5] < open - CLOSE_KEY && press >= PRESS_N, open, STILL_STREAM);
             }
             if let Some(stop) = self.guard(&cmd, &mut bad, "stream", &mut tr) {
                 return tr.close(stop);
