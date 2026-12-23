@@ -2997,6 +2997,15 @@ fn same_thing(a: &Obj, b: &Obj, vox: f64) -> bool {
         common::info!("merge(nest): #{}({} 회) {:?} + #{}({} 회) {:?} 표면 겹침 {ovl:.2} 생김새 {c:.2} · 크기 {:?} · {:?}", a.id, a.n_obs, a.pos.map(|x| (x * 1000.0).round()), b.id, b.n_obs, b.pos.map(|x| (x * 1000.0).round()), a.extent.map(|x| (x * 1000.0).round()), b.extent.map(|x| (x * 1000.0).round()));
         return true;
     }
+    // 같은 표면: 작은 쪽 점이 거의 다 큰 쪽 점 위에 있으면 생김새 · 따로 잡힌 횟수와 상관없이 한 물체(두 물체가 같은 자리를 차지할 수 없다).
+    // 납작한 판 위의 얇은 물체(종이 위 봉지 · 케이블)도 판의 점 가까이에 있으므로 판은 거꾸로도 겹쳐야 한다
+    if a.n_obs.min(b.n_obs) >= MERGE_OBS {
+        let on = on_surface(small, big, vox);
+        if on >= SAME_ON && (!sheet || on_surface(big, small, vox) >= SAME_BACK) {
+            common::info!("merge(same place): #{}({} 회) + #{}({} 회) 표면 위 {on:.2} · 크기 {:?} · {:?}", a.id, a.n_obs, b.id, b.n_obs, a.extent.map(|x| (x * 1000.0).round()), b.extent.map(|x| (x * 1000.0).round()));
+            return true;
+        }
+    }
     if together_n(a, b) >= APART_N {
         return false;
     }
@@ -3020,6 +3029,25 @@ fn same_thing(a: &Obj, b: &Obj, vox: f64) -> bool {
         common::info!("merge: #{}({} 회) {:?} + #{}({} 회) {:?} 표면 겹침 {ovl:.2} 맞닿음 {adj:.2} IoU {iou:.2} 생김새 {} · 크기 {:?} · {:?}", a.id, a.n_obs, a.pos.map(|x| (x * 1000.0).round()), b.id, b.n_obs, b.pos.map(|x| (x * 1000.0).round()), cos.map_or("-".to_string(), |c| format!("{c:.2}")), a.extent.map(|x| (x * 1000.0).round()), b.extent.map(|x| (x * 1000.0).round()));
     }
     ok
+}
+
+/// 같은 표면으로 보는 거리(m, 깊이 잡음)와 작은 쪽 점이 큰 쪽 위에 있는 몫, 큰 쪽이 납작할 때 거꾸로의 몫.
+/// 기억 폴더 123 개: 한 물체의 두 기록(테이프 · 컵)은 0.93–1.00 · 0.49–0.55, 종이 위 건전지는 0.90 · 0.03
+const SAME_D: f64 = 0.005;
+const SAME_ON: f64 = 0.92;
+const SAME_BACK: f64 = 0.5;
+
+/// a 의 점(칸 평균) 가운데 b 의 점이 SAME_D 안에 있는 몫
+fn on_surface(a: &Obj, b: &Obj, vox: f64) -> f64 {
+    let mean = |v: &OV| -> V3 { let n = v.n.max(1) as f64; [0, 1, 2].map(|k| v.sum[k] as f64 / n) };
+    let n = (SAME_D / vox).ceil() as i64;
+    let near = |k: u64, p: V3| {
+        (-n..=n).any(|x| (-n..=n).any(|y| (-n..=n).any(|z| b.cells.get(&nbr(k, [x, y, z])).is_some_and(|v| {
+            let q = mean(v);
+            (0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f64>() < SAME_D * SAME_D
+        }))))
+    };
+    a.cells.iter().filter(|(k, v)| near(**k, mean(v))).count() as f64 / a.cells.len().max(1) as f64
 }
 
 /// b 의 점(칸 평균) 가운데 a 의 완성 부피 안(칸 하나 여유)인 몫. a 에 완성 모양이 없으면 None
@@ -4543,8 +4571,9 @@ mod tests {
 
     #[test]
     fn nested_piece_seen_together_merges_when_it_looks_the_same() {
-        // 분할이 한 장면에 물체 전체(10 칸)와 그 안 조각(2 칸)을 함께 냄: 생김새가 아주 닮으면 한 물체, 덜 닮으면 둘
-        for (c, want) in [(0.9, 1), (0.7, 0)] {
+        // 분할이 한 장면에 물체 전체(10 칸)와 그 안 조각(2 칸)을 함께 냄: 생김새가 아주 닮으면 한 물체. 덜 닮으면 면이 다를 때(컵 속 상자, 8 mm 안쪽) 둘,
+        // 같은 면 위에 있으면 한 물체의 두 기록
+        for (c, inside, want) in [(0.9, 0.008, 1), (0.7, 0.008, 0), (0.7, 0.0, 1)] {
             let mut m = Memory::new(0.012, 0.04);
             let a = block(&mut m, 0, 10);
             (m.objs[0].state, m.objs[0].last_seen) = ("gone", -1.0);
@@ -4557,6 +4586,7 @@ mod tests {
                 o.support.values_mut().for_each(|v| *v = 3);
                 o.changed();
             }
+            std::sync::Arc::make_mut(&mut m.objs[1].cells).values_mut().for_each(|v| v.sum[2] += inside * v.n as f32);
             assert_ne!(a, b);
             assert_eq!(m.merge_pass_with(&|id| Some(if id == a { at_cos(1.0) } else { at_cos(c) })), want, "cos {c}");
         }
