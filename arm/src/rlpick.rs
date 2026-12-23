@@ -22,6 +22,10 @@ const LIFT: f64 = 0.05;
 const LIFT_N: u32 = 15;
 /// 빈손으로 닫으면 1339–1354 틱에서 멈춘다. 펜은 1369, 면도기는 1364 부터
 const HELD_TICK: f64 = 1358.0;
+/// 쥔 뒤 집게가 이만큼(틱) 더 닫히면 물체가 빠져나간 것이다. 가상 팔에서 들린 판은 22 틱까지, 빠져나간 판은 144 틱부터였다
+const SLIP: f64 = 100.0;
+/// 성공으로 세는 동안(LIFT_N 칸) 집게가 이보다(틱) 더 닫히면 미끄러지는 중이라 처음부터 다시 센다
+const STILL: f64 = 20.0;
 /// 손끝의 가장 낮은 자리(책상에서, m). 손가락 끝은 손끝 점보다 12 mm 아래다. 학습에서는 책상이 막았다
 const FLOOR: f64 = 0.013;
 /// 집게 목표의 범위(모델 rad): 학습과 같다
@@ -49,6 +53,10 @@ pub(crate) struct Pick {
     /// 쥔 순간 집게 틀에서 본 물체의 자세
     rel: Option<(V3, M3)>,
     up: u32,
+    /// 세기 시작한 때의 집게(틱)
+    up_at: f64,
+    /// 서버가 쥐었다고 한 순간의 집게(틱)
+    pinch: Option<f64>,
     /// 관절마다 밀어도 안 움직인 칸 수
     stuck: [u32; 5],
     skip: Vec<V3>,
@@ -65,7 +73,7 @@ impl Pick {
         }
         let others = objs.iter().filter(|o| o.id != id).filter_map(|o| shape(o, COS_REST)).collect();
         let tris = o.tris.iter().map(|f| f.map(|v| sub(v, t.p))).collect();
-        Ok(Pick { net: Net::read(net)?, robot, vol, from: (t.p, t.r), t, tris, slid: [0.0; 3], others, goal: HOME, last: [0.0; 6], rel: None, up: 0, stuck: [0; 5], skip: vec![] })
+        Ok(Pick { net: Net::read(net)?, robot, vol, from: (t.p, t.r), t, tris, slid: [0.0; 3], others, goal: HOME, last: [0.0; 6], rel: None, up: 0, up_at: 0.0, pinch: None, stuck: [0; 5], skip: vec![] })
     }
     fn touching(&self, q: &[f64; 6]) -> Vec<V3> {
         let a = self.vol.at(&self.robot, q);
@@ -163,7 +171,14 @@ impl Policy for Pick {
         if !hold {
             self.rel = None;
         }
-        self.up = if hold && self.low() > LIFT { self.up + 1 } else { 0 };
+        let grip = ticks(&self.robot, q)[5];
+        if !(hold && self.low() > LIFT) {
+            self.up = 0;
+        } else if self.up == 0 || grip < self.up_at - STILL {
+            (self.up, self.up_at) = (1, grip);
+        } else {
+            self.up += 1;
+        }
         if self.up >= LIFT_N {
             return Step::Done;
         }
@@ -192,8 +207,13 @@ impl Policy for Pick {
         let d = self.points().map(|p| norm(sub(p, h.tip))).fold(f64::MAX, f64::min);
         json!({"tip_to_object_mm": (d * 1e3).round(), "lifted_mm": (self.low().max(0.0) * 1e3).round(), "tip_over_desk_mm": ((h.tip[2] - kin::DESK_Z) * 1e3).round(), "grip_ticks": ticks(&self.robot, q)[5].round()})
     }
-    fn holds(&self, q: &[f64; 6], says: bool) -> bool {
-        says && ticks(&self.robot, q)[5] > HELD_TICK
+    fn holds(&mut self, q: &[f64; 6], says: bool) -> bool {
+        if !says {
+            self.pinch = None;
+            return false;
+        }
+        let t = ticks(&self.robot, q)[5];
+        t > HELD_TICK && t > *self.pinch.get_or_insert(t) - SLIP
     }
     fn grips(&self) -> bool {
         true
@@ -232,6 +252,16 @@ mod tests {
         for at in [[0.40, 0.0], [0.10, 0.0], [0.05, 0.25]] {
             assert!(pick(at).err().unwrap().contains("trained for"));
         }
+    }
+
+    /// 쥔 뒤 조금 눌리는 것은 쥔 것이고, 많이 더 닫히면 빈손 자리에 못 미쳐도 빠져나간 것이다. 펴고 다시 쥐면 새로 센다
+    #[test]
+    fn jaws_that_keep_closing_have_lost_the_object() {
+        let mut p = pick([0.25, 0.0]).unwrap();
+        let at = |t: f64| std::array::from_fn(|i| if i == 5 { kin::model_from_ticks(&p.robot.joint_offset, &[t; 6])[5] } else { HOME[i] });
+        let (a, b, c) = (at(1688.0), at(1666.0), at(1446.0));
+        assert!(p.holds(&a, true) && p.holds(&b, true) && !p.holds(&c, true));
+        assert!(!p.holds(&c, false) && p.holds(&c, true));
     }
 
     /// 턱 틀에서 x 가 a 와 b 사이인 벽을 두고 HOME 에서 닫을 때 막힌 폭과 벽이 밀린 거리. turn = 한 칸에 받침을 돌리는 각(고정 턱이 벽 쪽으로 간다)

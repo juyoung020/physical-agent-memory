@@ -1,4 +1,4 @@
-//! `pam-arm twin <장면.txt> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>]`: 쌍둥이 팔 서버.
+//! `pam-arm twin <장면.txt> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>] [--slow]`: 쌍둥이 팔 서버.
 //!
 //! 실물 팔 서버 셋(서보 상태 · 카메라 · 서보 동작)과 같은 프로토콜을 물리(`phys::PhysScene`)와 시뮬 렌더(`sim::Renderer`)로 낸다.
 //! 실물 클라이언트(`move` · `calib --live` · `--live`)는 `--arm <이 주소>` 하나로 그대로 붙는다.
@@ -10,14 +10,16 @@
 //!   실물 카메라가 찍고서 내놓기까지 걸리는 만큼(rscam::CAM_LAG_S) 늦게 [`crate::rscam::Frames`](실물 카메라 서버와 같은 코드)로 낸다.
 //! - 관절 영점 보정(`--calib`, 기본 arm/calib/so101.json)은 클라이언트와 같은 값을 쓴다: 틱 = 물리 참각 − 영점.
 //! - 처음 자세 = 실물 쉬는 자세(`source::REST` 틱), 토크 꺼진 채로 시작한다(실물 서보 서버처럼).
+use crate::rl::{Servo, servo};
 use crate::{motion, phys, rscam, sim, source};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const HELP: &str = "pam-arm twin <장면.txt> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>]
+pub const HELP: &str = "pam-arm twin <장면.txt> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>] [--slow]
   실물 팔 서버(서보 상태 · 카메라 · 서보 동작)와 같은 프로토콜을 물리 · 시뮬 렌더로 낸다. 기본 --arm 127.0.0.1:17755
-  (상태 17755 · 카메라 17756 · 동작 17757). 실물 클라이언트는 --arm 127.0.0.1:17755 로 붙는다(예: pam-arm move O3 --to 200 90 --go --arm 127.0.0.1:17755)";
+  (상태 17755 · 카메라 17756 · 동작 17757). --slow = 관절이 실물만큼 늦게 따라온다. 실물 클라이언트는 --arm 127.0.0.1:17755 로 붙는다(예: pam-arm move O3 --to 200 90 --go --arm 127.0.0.1:17755)";
 
 /// 실물 STS3215 부하 레지스터(0–1000) = |a · 오차(틱) − b · 속도(틱/s)|, 1000 에서 자름, 토크 끄면 0: 관절마다 (a, b).
 /// 실물 기록 둘(data/servo_trace/1797860231110 · 1797854707413, 같은 판의 훑기 8100 읽기)에 맞춘 값, 잔차 8–13(부하 p95 56–216).
@@ -102,14 +104,49 @@ fn high_priority() {
 #[cfg(not(windows))]
 fn high_priority() {}
 
+/// `--slow`: 목표를 구동기에 주기 전에 실물에서 잰 관절의 반응(늦음 · 가속 · 속도 한계 · 못 미침)으로 거른다.
+/// 구동기와 팔의 물리가 한 번 더 늦추므로 `rl::SERVO` 와 값이 다르다: 이 쌍둥이의 60 틱 계단이 실물 곡선에 가깝게 고른 값
+struct Slow {
+    /// 5 ms 마다의 목표(틱), 앞이 최근
+    sent: VecDeque<[f64; 6]>,
+    at: [(f64, f64); 6],
+}
+const SLOW: [Servo; 6] = [
+    servo(3, 38.0, 5.0, 1000.0, 1000.0),
+    servo(3, 48.0, 2.0, 1000.0, 1000.0),
+    servo(2, 38.0, 0.0, 1000.0, 1000.0),
+    servo(3, 36.0, 0.0, 1000.0, 1000.0),
+    servo(2, 30.0, 8.0, 1000.0, 1000.0),
+    servo(3, 38.0, 6.0, 900.0, 700.0),
+];
+const TICK: f64 = std::f64::consts::TAU / 4096.0;
+impl Slow {
+    fn new(q: &[f64; 6]) -> Slow {
+        let g = q.map(|x| x / TICK);
+        Slow { sent: VecDeque::from([g; 33]), at: g.map(|x| (x, 0.0)) }
+    }
+    /// 5 ms 뒤 구동기에 줄 목표(rad)
+    fn step(&mut self, goal: &[f64; 6]) -> [f64; 6] {
+        self.sent.pop_back();
+        self.sent.push_front(goal.map(|x| x / TICK));
+        std::array::from_fn(|i| {
+            let (x, v) = self.at[i];
+            self.at[i] = SLOW[i].quarter(x, v, self.sent[4 * SLOW[i].late][i]);
+            self.at[i].0 * TICK
+        })
+    }
+}
+
 /// 물리 스레드: 벽시계에 맞춰 2 ms 단계를 밟는다(밀리면 따라잡는다). 단계마다 서보 명령을 다시 계산한다
-fn physics(ps: Arc<Mutex<phys::PhysScene<'static>>>, io: Arc<Mutex<Io>>, arm: Arc<motion::Arm<TwinBus>>) {
+fn physics(ps: Arc<Mutex<phys::PhysScene<'static>>>, io: Arc<Mutex<Io>>, arm: Arc<motion::Arm<TwinBus>>, slow: bool) {
     high_priority();
     let dt = 1.0 / phys::STEPS_PER_S as f64;
     let t0 = Instant::now();
     // 30 s 마다 기록: 단계 수, 벽시계보다 밀린 가장 긴 시간, 단계 하나 평균 · 가장 긴 계산 시간
     let (mut n, mut lag_max, mut t_rep) = (0u64, 0.0f64, 0.0f64);
     let (mut busy, mut busy_max, mut n_rep) = (0.0f64, 0.0f64, 0u64);
+    let mut lag: Option<Slow> = None;
+    let mut quarter = 0u64;
     loop {
         let el = t0.elapsed().as_secs_f64();
         let due = (el / dt) as u64;
@@ -122,9 +159,20 @@ fn physics(ps: Arc<Mutex<phys::PhysScene<'static>>>, io: Arc<Mutex<Io>>, arm: Ar
             let frac = if on { [1.0, 1.0, 1.0, 1.0, 1.0, gf] } else { [0.0; 6] };
             let mut w = ps.lock().unwrap();
             w.servo.torque(on, frac);
-            w.servo.command(&goal);
+            if !(slow && on) {
+                lag = None;
+                w.servo.command(&goal);
+            }
             while n < due {
                 let ts = Instant::now();
+                // 5 ms 마다 한 번(물리 단계는 2 ms)
+                let k = n * 200 / phys::STEPS_PER_S as u64;
+                if slow && on && k != quarter {
+                    quarter = k;
+                    let q = w.arm();
+                    let g = lag.get_or_insert_with(|| Slow::new(&q)).step(&goal);
+                    w.servo.command(&g);
+                }
                 w.run_servo(1);
                 let s = ts.elapsed().as_secs_f64();
                 (busy, busy_max) = (busy + s, busy_max.max(s));
@@ -214,6 +262,7 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     let opt = |k: &str| v.iter().position(|x| x == k).and_then(|i| v.get(i + 1)).cloned();
     let robot_xml = opt("--robot").map(PathBuf::from).unwrap_or(robot_xml);
     let addr = source::ArmAddr::from_args(v, source::TWIN_ARM)?;
+    let slow = v.iter().any(|x| x == "--slow");
     let log_path = opt("--log").unwrap_or_else(|| "data/twin.log".into());
     let mut robot = kin::load(&robot_xml)?;
     robot.apply_calib(&opt("--calib").map(PathBuf::from).unwrap_or_else(crate::calib::default_path))?;
@@ -230,7 +279,7 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     arm.trace_to(Path::new(&log_path).parent().unwrap_or(Path::new(".")).join("twin_trace"), serde_json::Value::Null);
     {
         let (ps, io, arm) = (ps.clone(), io.clone(), arm.clone());
-        std::thread::Builder::new().name("twin-physics".into()).spawn(move || physics(ps, io, arm)).map_err(|e| e.to_string())?;
+        std::thread::Builder::new().name("twin-physics".into()).spawn(move || physics(ps, io, arm, slow)).map_err(|e| e.to_string())?;
     }
     arm.read().ok_or("쌍둥이 서보를 읽지 못함")?;
     arm.serve(&addr.state, &addr.motion)?;

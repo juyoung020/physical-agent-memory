@@ -128,7 +128,7 @@ Splitting a mesh into pieces takes up to 0.6 s the first time (kept in `data/hul
 # Twin arm
 
 ```
-target/release/pam-arm twin <scene.txt> [--arm 127.0.0.1:17755] [--robot <MJCF>] [--calib arm/calib/so101.json] [--log data/twin.log]
+target/release/pam-arm twin <scene.txt> [--arm 127.0.0.1:17755] [--robot <MJCF>] [--calib arm/calib/so101.json] [--log data/twin.log] [--slow]
 ```
 
 A stand-in for the real arm and its wrist camera: the same three servers, the same protocols, backed by the physics and the sim renderer. Every real-arm client runs against it unchanged with `--arm 127.0.0.1:17755`:
@@ -139,6 +139,8 @@ target/release/pam-arm move 169 5 --to 200 -40 --go --arm 127.0.0.1:17755
 target/release/pam-arm calib --live --arm 127.0.0.1:17755 --calib arm/calib/so101.json --out data/twin_calib.json
 target/release/pam-arm live --arm 127.0.0.1:17755
 ```
+
+The joints of the twin follow a goal much faster than the real ones: 80 ms after a 60 tick step they have moved 23 to 103 % of it, the real ones 0 to 7 %. With `--slow` they answer nearly like the real arm (0 to 2 % after 80 ms, end at 82 to 107 % of the step, the real ones at 72 to 93 %); use it to test learned policies. Its planned motions can then stop at the collision limit at the wrist roll.
 
 Give `calib --live` an `--out` when it reads the twin, so the real arm's `arm/calib/so101.json` stays as it is. Stop the twin with Ctrl-C.
 

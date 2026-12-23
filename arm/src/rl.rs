@@ -233,7 +233,7 @@ pub(crate) trait Policy {
     /// 지금 어디까지 왔나(답에 싣는 값)
     fn view(&self, q: &[f64; 6]) -> Value;
     /// 서보 서버가 쥐었다고 할 때 정말 쥔 것인가: 빈손으로 닫혀도 쥐었다고 한다
-    fn holds(&self, _q: &[f64; 6], _says: bool) -> bool {
+    fn holds(&mut self, _q: &[f64; 6], _says: bool) -> bool {
         false
     }
     /// 집게를 움직이고 물체에 닿는가
@@ -487,9 +487,9 @@ impl Check {
 
 /// 실물 관절이 명령을 따르는 모습. 단위는 틱 · 초. 계단 · 경사 명령(76 초)과 실물 정책 두 번(치약 · 테이프)의 기록에 맞춤(2026-12-23).
 /// 정책 기록과의 차이는 3–30 틱으로, 한 칸에 남은 차이의 일정 몫만큼 간다고 볼 때(7–75 틱)의 절반쯤이다
-struct Servo {
+pub struct Servo {
     /// 목표가 늦게 닿는 칸 수
-    late: usize,
+    pub late: usize,
     /// 따라가는 빠르기(rad/s)
     w: f64,
     /// 이만큼 남으면 더 가지 않는다(서보의 I 이득이 0)
@@ -497,7 +497,7 @@ struct Servo {
     /// 틱이 느는 · 주는 쪽 속도 한계
     fast: (f64, f64),
 }
-const fn servo(late: usize, w: f64, dead: f64, up: f64, down: f64) -> Servo {
+pub const fn servo(late: usize, w: f64, dead: f64, up: f64, down: f64) -> Servo {
     Servo { late, w, dead, fast: (up, down) }
 }
 const SERVO: [Servo; 6] = [
@@ -510,15 +510,16 @@ const SERVO: [Servo; 6] = [
 ];
 impl Servo {
     /// 한 칸(DT) 뒤의 (자리, 속도)
-    fn step(&self, mut x: f64, mut v: f64, goal: f64) -> (f64, f64) {
+    fn step(&self, x: f64, v: f64, goal: f64) -> (f64, f64) {
+        (0..4).fold((x, v), |(x, v), _| self.quarter(x, v, goal))
+    }
+    /// 5 ms(DT 의 4 분의 1) 뒤의 (자리, 속도)
+    pub fn quarter(&self, x: f64, v: f64, goal: f64) -> (f64, f64) {
         const H: f64 = DT / 4.0;
-        for _ in 0..4 {
-            let e = goal - x;
-            let e = e.signum() * (e.abs() - self.dead).max(0.0);
-            v = ((v + H * self.w * self.w * e) / (1.0 + 2.0 * H * self.w)).clamp(-self.fast.1, self.fast.0);
-            x += H * v;
-        }
-        (x, v)
+        let e = goal - x;
+        let e = e.signum() * (e.abs() - self.dead).max(0.0);
+        let v = ((v + H * self.w * self.w * e) / (1.0 + 2.0 * H * self.w)).clamp(-self.fast.1, self.fast.0);
+        (x + H * v, v)
     }
 }
 
@@ -617,7 +618,8 @@ fn drive(p: &mut dyn Policy, arm: &ArmAddr, secs: f64, name: &str, label: &str, 
             break;
         }
         says = now["hold"] == true;
-        match p.step(&q, &qd, p.holds(&q, says)) {
+        let held = p.holds(&q, says);
+        match p.step(&q, &qd, held) {
             Step::Go(g) => {
                 let mut g = ticks(p.robot(), &g);
                 if !p.grips() {
