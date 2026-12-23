@@ -14,7 +14,7 @@ All numbers are from simulation (about 6,000 episodes on training objects, 800 t
 |---|---|---|---|---|
 | `pick.bin` | 81.5 % | 79.8 % | 69.6 % | 49.0 % |
 
-On the real arm `focus` has run (2026-12-23): 9 of the 12 things on the desk reached in 1.2 to 3.0 s, 5 to 23 px from the middle, at 50 Hz (two were out of reach, one lay under a cable). `pam-arm look` does the same without a policy, faster and nearer to the middle (1.5 s and 33 px against 2.2 s and 60 px on six objects). `pick` has run on the twin arm only and `place` on neither. `place.bin` was not trained for a frozen map: 28 % with it.
+On the real arm `focus` has run (2026-12-23): 9 of the 12 things on the desk reached in 1.2 to 3.0 s, 5 to 23 px from the middle, at 50 Hz (two were out of reach, one lay under a cable). `pam-arm look` does the same without a policy, faster and nearer to the middle (1.5 s and 33 px against 2.2 s and 60 px on six objects). `pick` has run once on the real arm (toothpaste, 2.2 s): the jaws closed on something and the tube was gone from its place afterwards. `place` has run on neither arm. `place.bin` was not trained for a frozen map: 28 % with it.
 
 ## File format
 
