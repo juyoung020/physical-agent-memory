@@ -17,10 +17,11 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// 충돌 정지: 목표–실제 틱 차이 · 부하(0–1000) 문턱, 이어진 횟수
-const STOP_ERR: f64 = 80.0;
-const STOP_LOAD: u16 = 600;
-const STOP_N: u32 = 3;
+/// 충돌 정지: 목표–실제 틱 차이(22°) · 부하(0–1000) 문턱, 이어진 횟수. 80 · 600 · 3 일 때 실물에서 멈춘 20 번 가운데 18 번이 부하 200–460 의
+/// 뒤처짐뿐이었다(가볍게 스침 · 빠른 손목 돌림). 막힌 채 버티는 것은 서보의 과부하 보호가 막는다
+const STOP_ERR: f64 = 250.0;
+const STOP_LOAD: u16 = 900;
+const STOP_N: u32 = 10;
 /// 집게 실행기(틱): 닫기 키 = 실제 각보다 CLOSE_KEY 넘게 닫는 키, 이 키에서 MOVED 넘게 닫힌 뒤에만 막힘을 본다(출발 지연을 닿음으로 보지 않게),
 /// 5 번 폴링 동안 STILL 안이고 명령이 LAG 넘게 아래면 닿음 → SQUEEZE 더 조이고 0.3 s 뒤 HOLD_FRAC 토크로 쥔다(명령 = 지금 − HOLD_STEP).
 /// 쥔 각보다 RELEASE 넘게 여는 키면 놓음
