@@ -506,7 +506,9 @@ impl<B: Bus + 'static> Arm<B> {
                 let _ = w.set_nodelay(true);
                 // 시간 제한은 읽는 소켓에 건다: Windows 에서는 try_clone 한 쪽에 걸면 듣지 않는다
                 let _ = r.get_ref().set_read_timeout(Some(STREAM_WAIT));
+                *self.hold_id.lock().unwrap() = req["hold_id"].as_u64();
                 let res = self.run_stream(&mut r, &mut w);
+                *self.hold_id.lock().unwrap() = None;
                 let _ = r.get_ref().set_read_timeout(None);
                 self.log(&format!("stream {res}"));
                 if say(&mut w, &res).is_err() {

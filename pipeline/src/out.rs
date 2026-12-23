@@ -163,12 +163,14 @@ pub fn list_dir(p: &Path) -> Vec<(String, bool)> {
     std::fs::read_dir(p).map_or_else(|_| vec![], |rd| rd.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().is_dir())).collect())
 }
 
-static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// 저장은 한 번에 하나. 담긴 것: 디스크에 마지막으로 쓴 파일마다 내용의 해시
+static SAVING: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, u64>>> = std::sync::Mutex::new(None);
 
-/// 메모리 기억 폴더를 디스크에: 걸린 파일을 모두(임시 파일 → 바꾸기) 쓰고, 같은 프로세스 뷰가 있으면 view.json 도.
+/// 메모리 기억 폴더를 디스크에: 마지막 저장 뒤 바뀐 파일만(임시 파일 → 바꾸기) 쓰고, 같은 프로세스 뷰가 있으면 view.json 도.
 /// 디스크의 scene/ · objects/ 아래 메모리에 없는 파일(지운 판 · 사라진 물체)은 지운다. 돌려줌: 쓴 파일 수
 pub fn save(dir: &Path) -> usize {
-    let _g = SAVING.lock().unwrap();
+    let mut g = SAVING.lock().unwrap();
+    let old = g.take().unwrap_or_default();
     let base = norm_path(dir);
     // cam.jpg 는 실행 중 카메라 카드용: 저장하면 저장 폴더를 다시 열 때 멈춘 옛 장면이 카드에 뜸
     let files: Vec<_> = sgview::memfs::all().into_iter().filter(|(p, _)| p.starts_with(&base) && !p.ends_with("cam.jpg")).collect();
@@ -176,10 +178,21 @@ pub fn save(dir: &Path) -> usize {
     for sub in ["scene", "objects"] {
         prune_disk(&dir.join(sub), &keep);
     }
+    let (mut now, mut n) = (std::collections::HashMap::new(), 0);
     for (p, b) in &files {
-        write_now(p, b);
+        let h = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::hash::DefaultHasher::new();
+            b[..].hash(&mut h);
+            h.finish()
+        };
+        if old.get(p) != Some(&h) || !p.exists() {
+            write_now(p, b);
+            n += 1;
+        }
+        now.insert(p.clone(), h);
     }
-    let mut n = files.len();
+    *g = Some(now);
     if let Some(v) = sgview::live::current() {
         write_now(&dir.join("view.json"), &v.bytes());
         n += 1;
@@ -399,4 +412,26 @@ pub fn json_bytes(v: &serde_json::Value) -> Vec<u8> {
     let mut b = Vec::with_capacity(512);
     serde_json::to_writer(&mut b, v).expect("json");
     b
+}
+
+#[cfg(test)]
+mod tests {
+    /// 두 번째 저장은 바뀐 파일만 쓴다. 디스크에서 지워진 것은 다시 쓴다
+    #[test]
+    fn save_writes_only_what_changed() {
+        let d = std::env::temp_dir().join(format!("pam_save_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sgview::memfs::enable();
+        let put = |n: &str, b: &[u8]| sgview::memfs::publish(&super::norm_path(&d.join(n)), std::sync::Arc::new(b.to_vec()));
+        put("a", b"1");
+        put("b", b"2");
+        let live = usize::from(sgview::live::current().is_some());
+        assert_eq!(super::save(&d) - live, 2);
+        assert_eq!(super::save(&d) - live, 0);
+        put("a", b"3");
+        std::fs::remove_file(d.join("b")).unwrap();
+        assert_eq!(super::save(&d) - live, 2);
+        assert_eq!((std::fs::read(d.join("a")).unwrap(), std::fs::read(d.join("b")).unwrap()), (b"3".to_vec(), b"2".to_vec()));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

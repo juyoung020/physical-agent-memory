@@ -139,7 +139,7 @@ pub(crate) struct See {
     pub(crate) v: f64,
     pub(crate) err: f64,
     pub(crate) dz: f64,
-    want: f64,
+    pub(crate) want: f64,
     pub(crate) vis: f64,
     pub(crate) inside: bool,
     /// 카메라 자리와 보는 쪽
@@ -423,7 +423,7 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
             put_status(&json!({"on": true, "policy": name, "object": label, "at": crate::source::now() + 10.0}));
             crate::moveto::send(&arm, &before, false, None)?;
         }
-        drive(p.as_mut(), &arm, secs, name, &label)
+        drive(p.as_mut(), &arm, secs, name, &label, id)
     })()
     .unwrap_or_else(|e: String| json!({"ok": false, "why": e}));
     r["policy"] = json!(name);
@@ -443,6 +443,8 @@ pub(crate) struct Check {
     /// 정책이 집는 물체(장면 번호): 정책 구간에서는 닿아도 되고 두 턱이 책상을 스쳐도 된다
     touch: Option<i32>,
 }
+/// 정책이 움직이는 동안 두 턱 패드가 책상에 들어가도 되는 깊이(m). 팔 모형에는 책상이 막는 힘이 없어 실제보다 깊게 나온다. 실물에서 막히면 정책이 스스로 멈춘다
+const POLICY_DESK: f64 = 0.010;
 /// 정책이 움직이는 구간의 이름
 const POLICY: &str = "policy";
 impl Check {
@@ -468,7 +470,7 @@ impl Check {
             // sweep_path 는 옮기기의 번호(0 = 대상, 1 = 놓인 대상)로 뺀다. 여기의 0 · 1 은 다른 물체다
             p.skip[k][0] = -1;
             if let (POLICY, Some(t)) = (to.0, self.touch) {
-                (p.skip[k][0], p.pad_desk[k]) = (t, crate::moveto::PAD_DESK);
+                (p.skip[k][0], p.pad_desk[k]) = (t, POLICY_DESK);
             }
         }
         let s = self.pl.sweep(&[p]).remove(0);
@@ -476,7 +478,8 @@ impl Check {
         r["closest"] = json!(self.pl.name(s.who));
         if !s.ok {
             r["ok"] = json!(false);
-            r["why"] = json!(format!("{} would hit {}", s.arm_part, self.pl.name(s.who)));
+            let k = s.segment.max(0) as usize;
+            r["why"] = json!(format!("{} would hit {} on {} ({} of {})", s.arm_part, self.pl.name(s.who), w.get(k + 1).map_or("", |x| x.0), k + 1, w.len() - 1));
         }
         r
     }
@@ -512,7 +515,7 @@ fn rehearse(p: &mut dyn Policy, q0: [f64; 6], secs: f64) -> (Value, Vec<[f64; 6]
 }
 
 /// 동작 포트의 스트림으로 실제 팔을 움직인다
-fn drive(p: &mut dyn Policy, arm: &ArmAddr, secs: f64, name: &str, label: &str) -> Result<Value, String> {
+fn drive(p: &mut dyn Policy, arm: &ArmAddr, secs: f64, name: &str, label: &str, id: u64) -> Result<Value, String> {
     let bad = |e: std::io::Error| format!("motion port: {e}");
     let mut w = TcpStream::connect(&arm.motion).map_err(bad)?;
     w.set_nodelay(true).ok();
@@ -525,7 +528,7 @@ fn drive(p: &mut dyn Policy, arm: &ArmAddr, secs: f64, name: &str, label: &str) 
         r.read_line(&mut l).map_err(bad)?;
         serde_json::from_str(&l).map_err(|e| e.to_string())
     };
-    let a = ask(json!({"stream": true}))?;
+    let a = ask(if p.grips() { json!({"stream": true, "hold_id": id}) } else { json!({"stream": true}) })?;
     if a["stream"] != true {
         return Err(format!("this servo server has no stream request, restart it with the new pam-arm: {a}"));
     }

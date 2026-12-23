@@ -89,7 +89,7 @@ const PAN_LOAD: u64 = 800;
 const PAN_STILL: f64 = 100.0;
 const PAN_SETTLE: f64 = 0.15;
 /// 쥠: 닫고 멈춘 집게 부하(held.rs 와 같은 값) 또는 빈손 닫힘보다 벌어진 틱
-const HOLD_LOAD: f64 = 150.0;
+pub(crate) const HOLD_LOAD: f64 = 150.0;
 /// 둘레 물체와 먼저 두려는 여유(m): 지도의 자리는 10 mm 쯤 틀린다. 실물 2026-12-22: 벌린 턱이 지도 속 치약에서 몇 mm 옆을 지났고,
 /// 치약은 80 mm 밀려나 있었다. 이 여유로 되는 길이 없으면 여유 없이 다시 찾는다
 const ROOM: f64 = 0.010;
@@ -102,7 +102,7 @@ const JITTER: f64 = 0.007;
 /// 들어 올리는 높이 · 놓을 때 띄우는 높이(mm)
 pub(crate) const LIFT: f64 = 55.0;
 const SET: f64 = 3.0;
-/// 지도가 옮긴 물체를 싣기를 기다리는 시간(s). view.json 은 10 초마다 쓴다
+/// 지도가 옮긴 물체를 싣기를 기다리는 시간(s). view.json 은 1 초마다 쓴다
 const MAP_WAIT: f64 = 14.0;
 /// 놓친 물체를 다시 집기 전에, 지도가 바라본 장면을 처리하기를 기다리는 가장 긴 시간(s)
 const FRESH_WAIT: f64 = 6.0;
@@ -113,7 +113,7 @@ const LOOK_SEEN: f64 = LOOK_S + 0.25 + 1.0;
 pub(crate) const UP: [f64; 6] = [2048.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0];
 /// 집게는 GRIP_CLEAR: 이보다 오므리면 움직이는 턱이 깊이 카메라 한쪽 눈을 가려 화면 가운데 깊이가 빈다
 /// (실물 2026-12-22, 이 자세에서 깊이가 나온 화소: 1450 틱 73 %, 1800 60 %, 2072 78 %, 2500 95 %, 2900 95 %)
-const GRIP_CLEAR: f64 = 2500.0;
+pub(crate) const GRIP_CLEAR: f64 = 2500.0;
 pub(crate) const HOVER: [f64; 6] = [1871.0, 1507.0, 2053.0, 3109.0, 1004.0, GRIP_CLEAR];
 /// 집게를 벌리고 오므리는 속도(틱/s)
 const GRIP_SPEED: f64 = 600.0;

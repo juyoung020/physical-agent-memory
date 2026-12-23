@@ -6,7 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
-- `pam-arm look <object> --go`: looks at one object again and answers where it is now. It stays still when the object is already in view and never turns the wrist. On the real arm 6 of 6 objects were seen, 1.3 to 3.4 s each.
+- `pam-arm look <object> --go`: looks at one object again and answers where it is now. It stays still when the object is already in view and never turns the wrist. It says so when the map did not see the object. On the real arm 8 of 8 objects were seen, 4 to 8 s each.
 - `pam-arm rl on focus <object> --go`: a learned policy turns the wrist camera to an object. On the real arm it reached 9 of the 12 things on the desk in 1.2 to 3.0 s, 5 to 23 px from the middle (two were out of reach, one lay under a cable). It had run at 22 Hz instead of the 50 Hz it was trained at, because answers went out in pieces and waited 40 ms for the other side.
 - `pam-arm rl on pick <object> --go`: a learned policy grasps an object and lifts it 5 cm. On the twin arm 11 of 12 grasps really held (`docs/rl.md`); it has not run on the real arm.
 - `rl/`: weights of three learned skills (`focus`, `pick`, `place`), one file each, trained in simulation only; format and success rates in `docs/rl.md`.
@@ -333,6 +333,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- The live map is written to disk every second instead of every ten, only the files that changed, so the arm tools act on what the camera has just seen.
+- An object grasped by the learned `pick` is reported to the map as held.
 - The servo server's stream never saw a grasp when the goal followed the measured gripper by a few ticks up and down, as a policy's does: it answered `hold: false` and kept the gripper at full force instead of 70 %.
 - `rl on` and `look` left one object out of the collision check of their path (the second on the map), whatever it was.
 - `move` and `rest` no longer turn the wrist to look at the placed object or on the way to rest.

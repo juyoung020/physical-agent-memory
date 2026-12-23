@@ -58,7 +58,7 @@ struct Args {
     seg_cache: Option<PathBuf>, // --seg-cache DIR: 장면별 분할 결과를 폴더에 남기고 있으면 읽어 씀(추론이 코어를 쓰지 않음)
     stream_rate: f64,   // --stream-rate R: 스트림을 찍은 시각대로 R 배속으로 내보냄(0 = 최대 속도), 밀림(지연) 기록
     serve: Option<sgview::Config>, // --serve "<포트> [뷰어 인자...]": 뷰어 서버를 같은 프로세스에서(기억 폴더에 쓴 파일은 메모리로)
-    save_every: f64,       // --save-every S: --serve 의 메모리 기억 폴더를 S 초마다 디스크에(기본 10, 0 = 끝에만, 뷰어 저장 버튼은 언제나): 강제 종료해도 기억이 남음
+    save_every: f64,       // --save-every S: --serve 의 메모리 기억 폴더를 S 초마다 디스크에(바뀐 파일만, 기본 1, 0 = 끝에만, 뷰어 저장 버튼은 언제나): 강제 종료해도 기억이 남음
     serve_exit: bool,      // --serve-exit: 입력이 끝나면 뷰어도 끝냄(측정·검증용)
     no_drop: bool,      // --no-drop: 스트림이 밀려도 장면을 버리지 않음(재생 결과가 늘 같게)
     scene_vox: f64,
@@ -132,7 +132,7 @@ fn args(v: &common::cli::Argv) -> Args {
             }
             c
         }),
-        save_every: get("--save-every").map_or(10.0, |s| s.parse().unwrap()),
+        save_every: get("--save-every").map_or(1.0, |s| s.parse().unwrap()),
         serve_exit: v.flag("--serve-exit"),
         no_drop: v.flag("--no-drop"),
         scene_vox: get("--scene-vox").map_or(0.01, |s| s.parse().unwrap()),
@@ -1007,7 +1007,9 @@ impl LoopIo {
             let job = move || {
                 let c = Instant::now();
                 let n = out::save(&dir);
-                common::info!("기억 폴더 저장: 파일 {n} 개, {:.2} 초", c.elapsed().as_secs_f64());
+                if c.elapsed().as_secs_f64() > 0.5 {
+                    common::info!("기억 폴더 저장이 늦음: 바뀐 파일 {n} 개, {:.2} 초", c.elapsed().as_secs_f64());
+                }
             };
             match out::io_lane() {
                 Some(l) => l.push(move |_| job()),

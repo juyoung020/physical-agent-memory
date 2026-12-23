@@ -1,10 +1,10 @@
 //! `pam-arm look <물체>`: 손목 카메라로 물체를 다시 보고 지금 자리를 답한다.
 //!
-//! 이미 잘 보이면(가운데에서 IN_PX 안, 거리 NEAR–FAR, 덜 가림) 움직이지 않는다. 아니면 손목 돌림은 그대로 두고 나머지 네 관절만, 물체가 화면
-//! 가운데에 오는 자세 가운데 지금에서 가장 조금 움직이는 것으로 곧장 간다. 길은 sweep 과 같은 계획기로 물체 메시 · 책상과의 사이를 잰다.
+//! 이미 잘 보이면(볼 자리에서 IN_PX 안, 깊이가 나오는 거리, 덜 가림) 움직이지 않는다. 아니면 손목 돌림은 그대로 두고 나머지 네 관절만, 물체가
+//! 집게 턱 위의 빈 곳에 오는 자세 가운데 지금에서 가장 조금 움직이는 것으로 곧장 간다. 빈 집게는 벌려 화면을 덜 가린다. 길은 sweep 과 같은 계획기로 물체 메시 · 책상과의 사이를 잰다.
 //! 학습한 focus 정책보다 빠르고 가운데에 더 가깝다(실물 2026-12-23, 물체 여섯: 1.5 초 · 33 화소, 정책 2.2 초 · 60 화소).
 use crate::act::Obj;
-use crate::moveto::{HOVER, LIFT, UP, Way, live, send, wait_photos};
+use crate::moveto::{GRIP_CLEAR, HOLD_LOAD, HOVER, LIFT, UP, Way, live, send, wait_photos};
 use crate::rl::{Check, See, Thing, see, thing, view_json};
 use crate::source::{ArmAddr, REAL_ARM, model_q, ticks};
 use kin::Robot;
@@ -21,11 +21,38 @@ pub const HELP: &str = "pam-arm look <O<id>|name|x y> [--mem <memory folder>] [-
 const IN_PX: f64 = 90.0;
 const SEEN: f64 = 0.7;
 const DZ: (f64, f64) = (-0.08, 0.10);
+/// 깊이 카메라가 재는 가장 가까운 거리(m). 실물 2026-12-23: 18 cm 에서 가운데 깊이가 9 % 뿐이라 지도가 물체를 보지 못했다
+const NEAR: f64 = 0.22;
+/// 거리가 이만큼(m) 벗어난 것까지는 받는다: 손목 굽힘 한계 · 처짐. 실물에서 21 cm 도 지도가 보았다
+const SLACK: f64 = 0.02;
+/// 물체를 둘 세로 자리(화면 반 높이 = 1, 위가 +): 집게 턱이 가운데와 그 아래를 가린다
+const HIGH: f64 = 0.4;
+
+/// 물체를 둘 자리(가운데에서 HIGH 까지)에서 벗어난 화소
+fn off_px(s: &See) -> f64 {
+    240.0 * (s.u * 4.0 / 3.0).hypot(s.v - s.v.clamp(0.0, HIGH + 0.1))
+}
+
+/// 답에 싣는 모습: off_px 는 볼 자리에서 벗어난 화소
+fn view(s: &See) -> Value {
+    let mut v = view_json(s);
+    v["off_px"] = json!(off_px(s).round());
+    v
+}
+
+/// 거리가 band 안이면 0, 벗어났으면 벗어난 만큼(m). tight 만큼 안쪽으로 좁힌다
+fn off_range(s: &See, tight: f64) -> f64 {
+    let d = s.dz + s.want;
+    d - d.clamp((s.want + DZ.0).max(NEAR) + tight, (s.want + DZ.1).max(NEAR + 0.08) - tight)
+}
 /// 볼 때 집게 끝이 책상에서 이만큼 위(m). 뒤의 것은 가렸을 때 더 위에서 내려다보는 후보
-const CLEAR: [f64; 3] = [0.09, 0.14, 0.19];
+const CLEAR: [f64; 4] = [0.09, 0.14, 0.19, 0.24];
+
+/// 본 자리에서 지도가 물체를 다시 보기를 기다리는 한계(s)
+const SEE_WAIT: f64 = 6.0;
 
 fn centred(s: &See) -> bool {
-    s.inside && s.err * 240.0 < IN_PX && s.dz > DZ.0 && s.dz < DZ.1
+    s.inside && off_px(s) < IN_PX && off_range(s, -SLACK) == 0.0
 }
 
 fn good(s: &See) -> bool {
@@ -48,8 +75,8 @@ fn poses(robot: &Robot, q: &[f64; 6], t: &Thing, clear: f64) -> Vec<[f64; 6]> {
         let low = (kin::DESK_Z + clear - robot.tcp(x).p[2]).max(0.0);
         let m = |i: usize| 0.1 * (x[i] - q[i]);
         // 거리는 잘 보이는 폭 안이면 된다: 꼭 맞추려고 팔을 크게 움직이지 않는다
-        let far = s.dz - s.dz.clamp(DZ.0 + 0.02, DZ.1 - 0.03);
-        [s.u * 2.0, s.v * 1.5, far * 12.0, low * 20.0, m(0), m(1), m(2), m(3)]
+        let far = off_range(&s, 0.02);
+        [s.u * 2.0, (s.v - HIGH) * 1.5, far * 12.0, low * 20.0, m(0), m(1), m(2), m(3)]
     };
     let sq = |c: &[f64; 8]| c.iter().map(|v| v * v).sum::<f64>();
     let mut out = vec![];
@@ -91,7 +118,7 @@ fn poses(robot: &Robot, q: &[f64; 6], t: &Thing, clear: f64) -> Vec<[f64; 6]> {
             }
         }
         let s = see(robot, &x, t, &[]);
-        if s.inside && s.err * 240.0 < IN_PX / 1.5 && s.dz > DZ.0 && s.dz < DZ.1 {
+        if s.inside && off_px(&s) < IN_PX * 0.9 && off_range(&s, -SLACK) == 0.0 {
             out.push(x);
         }
     }
@@ -158,6 +185,8 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     let mut out = json!({"object": format!("O{} {}", o.id, o.name), "moved": false});
     let (t, others) = split(&objs, id).ok_or("no such object")?;
     let start = arm.state()?;
+    // 물고 있으면 집게에 힘이 걸려 있다: 그때는 벌리지 않는다
+    let empty = crate::source::StateReader::connect(&arm.state).and_then(|mut r| r.state_load()).is_ok_and(|x| x.1.is_some_and(|l| l < HOLD_LOAD));
     let q0 = model_q(&robot, &start);
     let s = see(&robot, &q0, &t, &others);
     let mut w: Vec<Way> = vec![];
@@ -177,7 +206,9 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
                 (w, why) = (vec![], json!({"ok": true}));
                 break;
             }
-            path.push(("stop", ticks(&robot, &q)));
+            let mut stop = ticks(&robot, &q);
+            stop[5] = if empty { GRIP_CLEAR.max(start[5]) } else { start[5] };
+            path.push(("stop", stop));
             let full: Vec<Way> = std::iter::once(("start", start)).chain(path.iter().copied()).collect();
             let r = check.path(&robot, &full, json!({"ok": true}));
             if r["ok"] == true {
@@ -197,7 +228,7 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     }
     out["ok"] = json!(true);
     if !go {
-        out["view"] = view_json(&w.last().map_or(s, |x| see(&robot, &model_q(&robot, &x.1), &t, &others)));
+        out["view"] = view(&w.last().map_or(s, |x| see(&robot, &model_q(&robot, &x.1), &t, &others)));
         return Ok(out);
     }
     let mut now = start;
@@ -205,12 +236,24 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         now = send(&arm, &w, false, None)?;
         out["moved"] = json!(true);
     }
+    let here = crate::source::now();
     out["motion_s"] = json!((t0.elapsed().as_secs_f64() * 100.0).round() / 100.0);
     wait_photos(&mem, 1);
-    let after = live(&mem)?;
-    out["view"] = view_json(&see(&robot, &model_q(&robot, &now), &t, &others));
+    // 지도가 여기서 찍은 사진으로 물체를 다시 보았나
+    let after = loop {
+        let l = live(&mem)?;
+        if l.iter().all(|o| o.id != id || o.last_seen >= here) || crate::source::now() - here > SEE_WAIT {
+            break l;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    out["view"] = view(&see(&robot, &model_q(&robot, &now), &t, &others));
     match after.iter().find(|o| o.id == id) {
         Some(o) => {
+            if o.last_seen < here {
+                out["ok"] = json!(false);
+                out["why"] = json!(format!("O{id} was not seen at its place in {SEE_WAIT} s: it may be gone or hidden"));
+            }
             out["place_mm"] = mm(o.c);
             out["moved_mm"] = json!(((o.c[0] - was[0]).hypot(o.c[1] - was[1]) * 1e3).round());
         }
