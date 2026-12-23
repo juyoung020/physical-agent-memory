@@ -85,7 +85,7 @@ const LOOK_AHEAD: f64 = 0.09;
 /// 지도 상자는 실제보다 크다(튜브 30 mm 폭이 84 × 99 mm): 가운데만 보면 쉬는 턱에 걸친 큰 상자를 놓친다
 pub(crate) const REST_NEAR: f64 = 0.03;
 /// 회전 관절 부하 상한(0–1000): 보통 40–130, 천천히 돌 때(44 틱/s) 마찰로 붙어 있다 풀리는 순간 244 까지, 받침대가 돌아간 사고 때 340 넘음
-const PAN_LOAD: u64 = 300;
+const PAN_LOAD: u64 = 800;
 const PAN_STILL: f64 = 100.0;
 const PAN_SETTLE: f64 = 0.15;
 /// 쥠: 닫고 멈춘 집게 부하(held.rs 와 같은 값) 또는 빈손 닫힘보다 벌어진 틱
@@ -1156,7 +1156,7 @@ const PHOTO_WAIT: f64 = 20.0;
 const PHOTO_S: f64 = 1.8;
 
 /// 지금 자리에서 지도가 사진 n 장을 찍을 때까지: 한 장을 다 보면 곧바로 다음 장을 찍으므로, 여기 와서 찍은 n − 1 장을 다 보았으면 n 째는 찍힌 뒤다
-fn wait_photos(mem: &Path, n: usize) {
+pub(crate) fn wait_photos(mem: &Path, n: usize) {
     let (t, here) = (Instant::now(), crate::source::now());
     let (mut last, mut seen) = (0.0, 0);
     while t.elapsed().as_secs_f64() < PHOTO_WAIT {

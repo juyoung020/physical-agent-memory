@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm look <object> --go`: looks at one object again and answers where it is now. It stays still when the object is already in view and never turns the wrist. On the real arm 6 of 6 objects were seen, 1.3 to 3.4 s each.
 - `pam-arm rl on focus <object> --go`: a learned policy turns the wrist camera to an object. On the real arm it reached 9 of the 12 things on the desk in 1.2 to 3.0 s, 5 to 23 px from the middle (two were out of reach, one lay under a cable). It had run at 22 Hz instead of the 50 Hz it was trained at, because answers went out in pieces and waited 40 ms for the other side.
 - `rl/`: weights of three learned skills (`focus`, `pick`, `place`), one file each, trained in simulation only; format and success rates in `docs/rl.md`.
 - `pam-arm move` is about twice as fast in a chain: five moves in a row took 48 and 60 s, before 96 to 103 s, all at the first try. It no longer looks at each object it set down and waits for the map before the next move, goes from rest to the object without the detour over the desk, and the servo server's motion curve needs a lower top speed for the same time (4/3 of the average instead of 1.875).

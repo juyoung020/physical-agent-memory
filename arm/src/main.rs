@@ -36,6 +36,7 @@ mod moved;
 mod objbench;
 mod phys;
 mod quality;
+mod look;
 mod rl;
 mod rscam;
 mod scan;
@@ -82,6 +83,7 @@ fn usage() -> ! {
          pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--then <장면 B> [--then-part a:b]] [--pass <메쉬> [--pass-part a:b] [--pass-line x0,y0:x1,y1 [--pass-yaw rad]]] [--hold n] [--loops n] [--restart-at 장] [--exit]
          pam-arm calib <기록 폴더 | 장면.txt>... | --live [--arm host:port] [--secs 180] [--out <json>]
          pam-arm move <O번호|이름|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <기억 폴더>] [--arm host:port] [--go]   (실물: 지도의 물체를 다른 자리로. --go 없으면 계획 · 충돌 검사만. docs/agent-cli.md)
+         pam-arm look <O번호|이름|x y> [--mem <기억 폴더>] [--arm host:port] [--go]   (실물: 물체를 다시 보고 지금 자리를 답함. 이미 잘 보이면 안 움직임)
          pam-arm sweep [--mem <기억 폴더>] [--arm host:port] [--go]   (실물: 책상을 훑어보고 쉬는 자세로. --go 없으면 충돌 검사만)
          pam-arm rl on focus <O번호|이름|x y> [--go] | off | status   (학습한 정책을 켜고 끔: 물체를 손목 카메라 가운데로. docs/rl.md)
          pam-arm rest [--arm host:port]  ·  pam-arm grip-cal [--arm host:port]   (실물이 움직임: 쉬는 자세로 가서 토크 끔 · 집게 빈손 닫힘 재기. pam-arm move --help)
@@ -289,6 +291,10 @@ fn main() {
     if v.first().map(String::as_str) == Some("rest") {
         moveto::rest(&v).unwrap_or_else(|e| fail(&e));
         return;
+    }
+    // pam-arm look <물체> [--go]: 손목 카메라로 물체를 다시 보고 지금 자리를 답함(look.rs)
+    if v.first().map(String::as_str) == Some("look") {
+        std::process::exit(look::run(&v, &calib::real_xml()));
     }
     // pam-arm rl on <정책> <물체> [--go] | off | status: 강화학습 정책 켜고 끄기(rl.rs)
     if v.first().map(String::as_str) == Some("rl") {

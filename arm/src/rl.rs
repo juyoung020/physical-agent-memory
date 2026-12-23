@@ -92,15 +92,15 @@ impl Net {
 }
 
 /// 정책이 보는 물체: 둘레 상자의 가운데, 가로 반지름, 가운데에서 윗면까지, 고르게 떨어진 표면 점
-struct Thing {
-    id: u64,
-    p: V3,
+pub(crate) struct Thing {
+    pub(crate) id: u64,
+    pub(crate) p: V3,
     rad: f64,
     top: f64,
     pts: Vec<V3>,
 }
 
-fn thing(o: &Obj) -> Thing {
+pub(crate) fn thing(o: &Obj) -> Thing {
     let mut v: Vec<V3> = o.tris.iter().flatten().copied().collect();
     if v.len() < 12 {
         v = o.outline.iter().flat_map(|q| [o.bottom, (o.bottom + o.top) / 2.0, o.top].map(|z| [o.c[0] + q[0], o.c[1] + q[1], z])).collect();
@@ -131,15 +131,15 @@ fn thing(o: &Obj) -> Thing {
 
 /// 손목 카메라에서 본 대상
 #[derive(Clone, Copy, Debug)]
-struct See {
+pub(crate) struct See {
     r: V3,
-    u: f64,
-    v: f64,
-    err: f64,
-    dz: f64,
+    pub(crate) u: f64,
+    pub(crate) v: f64,
+    pub(crate) err: f64,
+    pub(crate) dz: f64,
     want: f64,
-    vis: f64,
-    inside: bool,
+    pub(crate) vis: f64,
+    pub(crate) inside: bool,
     /// 카메라 자리와 보는 쪽
     cam: V3,
     f: V3,
@@ -147,7 +147,7 @@ struct See {
     y: V3,
 }
 
-fn see(robot: &Robot, q: &[f64; 6], t: &Thing, others: &[Thing]) -> See {
+pub(crate) fn see(robot: &Robot, q: &[f64; 6], t: &Thing, others: &[Thing]) -> See {
     let c = robot.camera(q);
     let (x, y, f) = (kin::col(&c.r, 0), kin::col(&c.r, 1), scale(kin::col(&c.r, 2), -1.0));
     let of = |p: V3| {
@@ -252,7 +252,7 @@ impl Focus {
 }
 
 /// 화면 가운데에서 벗어난 화소(640 × 480)와 거리
-fn view_json(s: &See) -> Value {
+pub(crate) fn view_json(s: &See) -> Value {
     json!({"off_px": (s.err * 240.0).round(), "distance_mm": (s.r[2] * 1e3).round(), "want_mm": (s.want * 1e3).round(), "visible": (s.vis * 100.0).round() / 100.0})
 }
 
@@ -388,12 +388,12 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
 }
 
 /// 켜기 전 검사: 물체 메시(볼록 조각)와 팔 · 책상의 사이를 길 전체에서 잰다(`pam-arm sweep` 과 같은 계획기)
-struct Check {
+pub(crate) struct Check {
     pl: pp::Planner,
     near: i32,
 }
 impl Check {
-    fn new(robot: &Robot, robot_xml: &Path, objs: &[Obj]) -> Result<Check, String> {
+    pub(crate) fn new(robot: &Robot, robot_xml: &Path, objs: &[Obj]) -> Result<Check, String> {
         let model = pp::model_file(robot_xml, Path::new("data/cache"))?;
         let mut pl = pp::Planner::open(&model, 1, kin::DESK_Z)?;
         let tip = robot.tcp(&model_q(robot, &crate::source::REST)).p;
@@ -408,7 +408,7 @@ impl Check {
         }
         Ok(Check { pl, near: near.0 })
     }
-    fn path(&mut self, robot: &Robot, w: &[Way], mut r: Value) -> Value {
+    pub(crate) fn path(&mut self, robot: &Robot, w: &[Way], mut r: Value) -> Value {
         let (p, _) = crate::moveto::sweep_path(robot, w, self.near);
         let s = self.pl.sweep(&[p]).remove(0);
         r["clearance_mm"] = json!((s.min_clearance * 1e4).round() / 10.0);
