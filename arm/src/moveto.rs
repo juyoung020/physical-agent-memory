@@ -24,12 +24,13 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const USAGE: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--mem <memory folder>] [--arm host:port] [--tries n] [--then <object> --to <x> <y> …] [--go]
+pub const USAGE: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--grip <x mm> <y mm>] [--mem <memory folder>] [--arm host:port] [--tries n] [--then <object> --to <x> <y> …] [--go]
 pam-arm sweep [--mem <memory folder>] [--arm host:port] [--go]
 pam-arm rest [--arm host:port]";
 
-pub const HELP: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--mem <memory folder>] [--arm host:port] [--tries n] [--then <object> --to <x> <y> …] [--go]
+pub const HELP: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--grip <x mm> <y mm>] [--mem <memory folder>] [--arm host:port] [--tries n] [--then <object> --to <x> <y> …] [--go]
   move one object of the live map to another place on the desk. Without --go: plan and collision check only, the arm stays still.
+  --grip: hold the object near this place on it (its end, away from a neighbour) instead of near its middle.
   --then adds another move: the arm goes from one to the next without resting. When the jaws close on nothing the arm looks again and
   tries once more (--tries, default 2 in all).
   One line of JSON; ok: false comes with stage, why and next (what to do then). Exit code 0 only when ok.
@@ -91,6 +92,8 @@ const HOLD_LOAD: f64 = 150.0;
 /// 둘레 물체와 먼저 두려는 여유(m): 지도의 자리는 10 mm 쯤 틀린다. 실물 2026-12-22: 벌린 턱이 지도 속 치약에서 몇 mm 옆을 지났고,
 /// 치약은 80 mm 밀려나 있었다. 이 여유로 되는 길이 없으면 여유 없이 다시 찾는다
 const ROOM: f64 = 0.010;
+/// `--grip` 으로 준 자리에서 집게 끝이 이만큼(m) 안
+const GRIP_NEAR: f64 = 0.025;
 /// 물체 자리 오차 검사(m): 지도와 실제의 차이(실물 흰 테이프 5 mm)
 const JITTER: f64 = 0.007;
 /// 들어 올리는 높이 · 놓을 때 띄우는 높이(mm)
@@ -511,6 +514,10 @@ fn segment(dest: &str, phase: u8) -> ([i32; 2], f64, i32) {
 /// 계획의 순서: 비스듬한 각(도) · 가운데에서 벗어난 거리(mm)가 이만큼이면 1 초 늦는 길과 같게 본다.
 /// 실물(2026-12-22, 치약 · 튜브 15 번): 짧은 쪽에서 40–58° 비스듬히, 가운데에서 30 mm 벗어나 쥔 넷은 16–36 mm 어긋나 놓이고 물체가 돌았다
 const ASKEW_PER_S: f64 = 5.0;
+/// 길쭉한 물체를 이보다 비스듬히(도) 물면 닫힐 때 돌아간다
+const ASKEW_MAX: f64 = 45.0;
+/// 토막 하나에서 검사할 계획 수(하나에 약 1 ms)
+const SLICE_PLANS: usize = 60;
 const OFF_PER_S: f64 = 10.0;
 
 /// 길쭉한 물체를 얼마나 비스듬히(닫는 축과 짧은 쪽 사이 각, 도), 가운데에서 얼마나 떨어져(긴 쪽으로, m) 쥐는가
@@ -613,9 +620,13 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     let mut laps = Laps { t: t0, ms: Default::default() };
     let opt = |k: &str| v.iter().position(|a| a == k).map(|i| i + 1);
     let usage = |e: String| fail("find", e, USAGE);
-    check_args(v, &["--to", "--mem", "--arm", "--tries"], &["--go"]).map_err(usage)?;
+    check_args(v, &["--to", "--grip", "--mem", "--arm", "--tries"], &["--go"]).map_err(usage)?;
     let num = |i: usize| v.get(i).and_then(|x| x.parse::<f64>().ok()).map(|x| x / 1e3);
     let to = opt("--to").and_then(|i| Some([num(i)?, num(i + 1)?])).ok_or_else(|| usage("--to <x mm> <y mm> is missing".into()))?;
+    let grip = opt("--grip").and_then(|i| Some([num(i)?, num(i + 1)?]));
+    if grip.is_none() && opt("--grip").is_some() {
+        return Err(usage("--grip <x mm> <y mm>: a place on the object".into()));
+    }
     let what: Vec<&str> = v[1..].iter().take_while(|a| !a.starts_with("--")).map(String::as_str).collect();
     let mem = opt("--mem").and_then(|i| v.get(i)).map_or_else(|| PathBuf::from("data/memory/desk"), PathBuf::from);
     let go = v.iter().any(|a| a == "--go");
@@ -643,7 +654,17 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     // 후보: drive grasps 와 같은 모델(관절 영점 보정 없음) · 같은 씨앗(장면 q = 책상 위 자세)
     let mut r0 = robot.clone();
     r0.joint_offset = [0.0; 6];
-    let (all, rejected) = crate::drive::grasps_of(&me, &r0, &jm, &q_hover, N_CAND, &TILTS);
+    let near = |m: &MeshObj| grip.is_none_or(|g| (m.center[0] - g[0]).hypot(m.center[1] - g[1]) < GRIP_NEAR + 0.02);
+    // 먼저 가운데 토막만(대개 여기서 끝난다), 막히면 모든 토막
+    let mut cuts = solid::slices(o, &me);
+    if grip.is_none() && !via_hover && pad == ROOM {
+        cuts = cuts.split_off(cuts.len() / 2);
+        cuts.truncate(1);
+    }
+    let got: Vec<_> = cuts.par_iter().filter(|m| near(m)).map(|m| crate::drive::grasps_of(m, &r0, &jm, &q_hover, N_CAND, &TILTS)).collect();
+    let mut rejected: std::collections::BTreeMap<String, usize> = Default::default();
+    got.iter().flat_map(|g| &g.1).for_each(|(w, n)| *rejected.entry(w.clone()).or_default() += n);
+    let all: Vec<Value> = got.into_iter().enumerate().flat_map(|(k, g)| g.0.into_iter().map(move |mut c| { c["slice"] = json!(k); c })).collect();
     let unreached = all.len();
     let cands: Vec<Value> = all.into_iter().filter(|c| c["pre"]["q_deg"].is_array() && c["q_deg"].is_array()).collect();
     let unreached = unreached - cands.len();
@@ -655,8 +676,18 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     for ((c, turn), w) in jobs.iter().zip(got) {
         if let Some(w) = w {
             let t = timed(&HOVER, &w).last().unwrap().0;
-            let (askew, off) = askew(c, o);
-            plans.push((t + turn.abs() / 30.0 + askew / ASKEW_PER_S + off * 1e3 / OFF_PER_S, json!({"id": c["id"], "kind": c["kind"], "tilt_deg": c["tilt_deg"], "turn_deg": turn, "askew_deg": askew.round(), "off_center_mm": (off * 1e3).round(), "close_dir": c["close_dir"], "margin_mm": c["margin_mm"]}), w));
+            let (askew, mut off) = askew(c, o);
+            if askew > ASKEW_MAX {
+                continue;
+            }
+            if let (Some(g), Some(tip)) = (grip, c["tip_mm"].as_array()) {
+                // 집을 자리를 정해 주면 그 둘레만(GRIP_NEAR), 가까울수록 좋게
+                off = (tip[0].as_f64().unwrap_or(f64::NAN) / 1e3 - g[0]).hypot(tip[1].as_f64().unwrap_or(f64::NAN) / 1e3 - g[1]);
+                if !(off < GRIP_NEAR) {
+                    continue;
+                }
+            }
+            plans.push((t + turn.abs() / 30.0 + askew / ASKEW_PER_S + off * 1e3 / OFF_PER_S, json!({"id": c["id"], "kind": c["kind"], "tilt_deg": c["tilt_deg"], "turn_deg": turn, "slice": c["slice"], "askew_deg": askew.round(), "off_center_mm": (off * 1e3).round(), "close_dir": c["close_dir"], "margin_mm": c["margin_mm"]}), w));
         }
     }
     if plans.is_empty() {
@@ -671,6 +702,9 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
             ), "another --to, or let the camera see the object from more places (pam-arm sweep --go)"));
     }
     plans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // 토막마다 좋은 것부터 SLICE_PLANS 개: 가운데가 막혔을 때 끝의 것이 검사에 남게
+    let mut left = std::collections::HashMap::new();
+    plans.retain(|p| { let n = left.entry(p.1["slice"].as_u64()).or_insert(SLICE_PLANS); *n -= (*n > 0) as usize; *n > 0 });
     laps.lap("ways");
 
     // 검사 장면: 0 = 대상(지금 자리), 1 = 놓인 대상(회전마다 옮김), 2.. = 둘레 물체
@@ -785,7 +819,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
             return job(v, robot_xml, dir, after, puts, true, pad);
         }
         if pad > 0.0 {
-            return job(v, robot_xml, dir, after, puts, false, 0.0);
+            return job(v, robot_xml, dir, after, puts, false, if pad > 0.75 * ROOM { ROOM / 2.0 } else { 0.0 });
         }
         // 앞 계획부터 처음 걸린 까닭
         let why = (0..plans.len())
@@ -811,7 +845,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     let (_, grasp, w) = &plans[i];
     let r = res[i].as_ref().unwrap();
     let mut grasp = grasp.clone();
-    for k in ["close_dir", "margin_mm"] {
+    for k in ["close_dir", "margin_mm", "slice"] {
         grasp.as_object_mut().unwrap().remove(k);
     }
     let plan_ms = (t0.elapsed().as_secs_f64() * 1e4).round() / 10.0;

@@ -50,7 +50,7 @@ $ pam-arm sweep --go
 ## Move an object (real arm)
 
 ```
-pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--mem <memory folder>] [--arm host:port] [--tries n]
+pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--grip <x mm> <y mm>] [--mem <memory folder>] [--arm host:port] [--tries n]
              [--then <object> --to <x> <y> …] [--go]
 pam-arm rest [--arm host:port]
 pam-arm grip-cal [--arm host:port]
@@ -64,13 +64,14 @@ Needed: the live map (`pam-arm live`) for the objects, the servo server (`pam-ar
 |---|---|
 | `O<id>`, name, or `x y` | the object: its map id, its name when only one object has it, or a place in mm (nearest object within 50 mm). The ids are those of the live map; `pam-arm move O999 --to 300 100` lists them in `why` |
 | `--to x y` | where the object's centre goes, mm |
+| `--grip x y` | hold the object within 25 mm of this place on it, mm: its end when something stands close to its middle. Without it the middle is tried first, then every 3 cm along a long object |
 | `--mem` | memory folder, default `data/memory/desk` |
 | `--arm` | servo server, default `127.0.0.1:7755`; `127.0.0.1:17755` is the [twin arm](real-arm.md) |
 | `--then` | another move, with its own object and `--to`; as many as wanted. The arm goes from one to the next without resting |
 | `--tries` | how often to try each move when the jaws close on nothing, default 2: the arm looks at the spot again and grasps where the map then has the object |
 | `--go` | move the arm |
 
-**Shape.** `move` takes each object as the map's closed mesh (`objects/O<id>_mesh.ply`), never as a box and never by its name: where to grip is found on the mesh faces (a roll of tape is gripped by its rim because the mesh is hollow), and collisions are checked against the mesh split into convex pieces. An object the map has no mesh of yet (few points seen) is the convex hull of its seen points; `shape_from` says `mesh` or `points`. The hidden side of a mesh is a guess of the completion model, so a thing seen from one side only can be too thick: sweep again.
+**Shape.** `move` takes each object as the map's closed mesh (`objects/O<id>_mesh.ply`), never as a box and never by its name: where to grip is found on the mesh faces (a roll of tape is gripped by its rim because the mesh is hollow), and collisions are checked against the mesh split into convex pieces. An object the map has no mesh of yet (few points seen) is the convex hull of its seen points; `shape_from` says `mesh` or `points`. Old points stay on a map that has run for long: after an hour the mesh of a razor lay 20 mm beside it, and a cleared map had it within 3 mm. The hidden side of a mesh is a guess of the completion model, so a thing seen from one side only can be too thick: sweep again.
 
 **Record.** With `--go` the folder in `dir` keeps the state and the action of every try, for learning later: `O<id>.ply` for each object (arm frame, m), `state.json` (start joints, goal, waypoints with times) and `result.json` (what happened).
 
@@ -106,7 +107,7 @@ Each entry of `tasks` is the answer of one move. `map` is filled in at the end, 
 | `map.left_at_old_place` | objects with the same id or name still on the map near the old place: a leftover, or a short move whose two places overlap |
 | `tip_off_mm` | with `--go`: how far the gripper tip was from the planned grasp, before and after the sag correction |
 | `clearance_mm`, `closest` | smallest distance on the path and what it is to |
-| `room_mm` | the room kept to the things around: 10, or 0 when no path keeps it (the map can be 10 mm off, so at 0 the arm may touch them) |
+| `room_mm` | the room kept to the things around: 10, else 5, or 0 when no path keeps it (the map can be 10 mm off, so at 0 the arm may touch them) |
 | `ignored_neighbours` | things that lie mostly under the object on the map (paper) and were not checked: the arm may push them |
 | `tries` | how many grasps it took |
 | `dir` | folder with the scene and the answer |

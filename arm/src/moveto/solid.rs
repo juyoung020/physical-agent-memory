@@ -29,6 +29,26 @@ pub fn solid(o: &Obj, name: &str) -> Option<MeshObj> {
     (!parts.is_empty()).then(|| MeshObj::solid(name, t, parts))
 }
 
+/// 길쭉한 물체를 긴 축을 따라 STEP 마다 자른 토막들(굽은 물체도 토막은 그 자리에서 곧다). 짧은 물체는 그대로 하나.
+/// 집기 후보는 물체의 가운데만 보므로, 토막마다 물어야 끝도 집는다(실물 2026-12-23: 옆에 테이프가 있는 면도기의 가운데만 고집)
+pub fn slices(o: &Obj, m: &MeshObj) -> Vec<MeshObj> {
+    const STEP: f64 = 0.03;
+    let n = ((o.len / STEP).round() as usize).max(1);
+    if o.len < 2.0 * o.wid || n < 2 {
+        return vec![MeshObj::solid("target", m.triangles().copied().collect(), m.parts.clone())];
+    }
+    let (s, c) = o.yaw.sin_cos();
+    let mid = o.c[0] * c + o.c[1] * s;
+    (0..n)
+        .filter_map(|k| {
+            let a = mid + o.len * (k as f64 / n as f64 - 0.5);
+            let parts: Vec<Vec<V3>> = m.parts.iter().map(|p| far(&cut(&far(&cut(p, [c, s], a), KEEP), [-c, -s], -(a + o.len / n as f64)), KEEP)).filter(|p| p.len() >= 4).collect();
+            let t: Vec<[V3; 3]> = parts.iter().filter_map(|p| crate::drive::geom::hull_faces(p)).flatten().collect();
+            (t.len() >= 4).then(|| MeshObj::solid("target", t, parts))
+        })
+        .collect()
+}
+
 /// 여러 방향에서 가장 먼 점만(볼록 껍질은 거의 그대로)
 fn far(p: &[V3], n: usize) -> Vec<V3> {
     if p.len() <= n {
@@ -146,6 +166,23 @@ mod tests {
         assert!(k < 0.5, "{k}");
         let g = grown(&near[0], 0.01);
         assert!((reach(&g)[0] - reach(&near[0])[0] - 0.01).abs() < 1e-9);
+    }
+
+    /// 긴 물체는 토막마다 하나, 짧은 물체는 하나
+    #[test]
+    fn long_objects_are_offered_piece_by_piece() {
+        let o = |l: f64, yaw: f64| {
+            let (s, c) = yaw.sin_cos();
+            let p: Vec<V3> = block([0.0, 0.0], l, 0.02).iter().map(|q| [0.2 + c * q[0] - s * q[1], 0.1 + s * q[0] + c * q[1], q[2]]).collect();
+            Obj { c: [0.2, 0.1], yaw, len: l, wid: 0.02, top: 0.03, tris: crate::drive::geom::hull_faces(&p).unwrap(), ..Default::default() }
+        };
+        let long = o(0.15, 0.5);
+        let cuts = slices(&long, &solid(&long, "x").unwrap());
+        assert_eq!(cuts.len(), 5);
+        let d: Vec<f64> = cuts.iter().map(|m| (m.center[0] - 0.2) * 0.5f64.cos() + (m.center[1] - 0.1) * 0.5f64.sin()).collect();
+        assert!(d.windows(2).all(|w| (w[1] - w[0] - 0.03).abs() < 0.004), "{d:?}");
+        let short = o(0.035, 0.0);
+        assert_eq!(slices(&short, &solid(&short, "x").unwrap()).len(), 1);
     }
 
     /// 고리 메시는 속이 빈 채로 조각나고, 점만 있는 물체는 껍질이 된다

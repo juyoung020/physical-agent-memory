@@ -157,6 +157,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Changed
 - **Breaking:** `pam-arm move` takes every object as the map's mesh. The boxes, rings and cylinders made from its name and size are gone, and `--shape` with them. Each `--go` keeps the meshes, joints, waypoints and result of the try in its folder.
+- `pam-arm move` can hold a long object anywhere along it: the middle first, then every 3 cm, and `--grip <x> <y>` picks the place. Before, only the middle was tried, so a razor lying next to a tape roll could not be taken by its handle.
 - `pam-arm sweep [--go]` looks over the desk from four places and rests, after a collision check against the mapped objects. It moves on when the map has taken two or three photos at a place, not after a fixed time (28 s in all; 42 s while another job took half the GPU). It replaces `sweep-keys` (106 s, a printed request to send by hand). `movebench` uses it.
 - Which object a detection belongs to is decided from all of its points instead of 64 picked ones: the map no longer changes with the choice of points.
 - The desk map keeps up with the camera again on large scenes: a new object looks for its points only in the parts of the map it can reach.
