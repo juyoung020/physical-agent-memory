@@ -14,7 +14,7 @@ All numbers are from simulation (about 6,000 episodes on training objects, 800 t
 |---|---|---|---|---|
 | `pick.bin` | 81.5 % | 79.8 % | 69.6 % | 49.0 % |
 
-On the real arm `focus` has run (2026-12-23): 9 of the 12 things on the desk reached in 1.2 to 3.0 s, 5 to 23 px from the middle, at 50 Hz (two were out of reach, one lay under a cable). `pam-arm look` does the same without a policy, faster and nearer to the middle (1.5 s and 33 px against 2.2 s and 60 px on six objects). `pick` and `place` have not run on the real arm yet, and no command uses them. `place.bin` was not trained for a frozen map: 28 % with it.
+On the real arm `focus` has run (2026-12-23): 9 of the 12 things on the desk reached in 1.2 to 3.0 s, 5 to 23 px from the middle, at 50 Hz (two were out of reach, one lay under a cable). `pam-arm look` does the same without a policy, faster and nearer to the middle (1.5 s and 33 px against 2.2 s and 60 px on six objects). `pick` has run on the twin arm only and `place` on neither. `place.bin` was not trained for a frozen map: 28 % with it.
 
 ## File format
 
@@ -60,7 +60,7 @@ Lengths in metres, camera frame x right, y up, z forward, every value clamped to
 
 ## Inputs of `pick`
 
-`arm/src/rlgrasp.rs` on the branch `rl-grasp` computes them and is tested against the simulator. Gripper frame = the `gripper` body; the tip is the point between the finger tips.
+`arm/src/rlgrasp.rs` computes them and is tested against the simulator. Gripper frame = the `gripper` body; the tip is the point between the finger tips.
 
 | Index | Value |
 |---|---|
@@ -76,13 +76,17 @@ Mesh points, nine values each (place × 10 and normal in the gripper frame, thic
 ## Switching a skill on and off
 
 ```
-pam-arm rl on focus <O<id> | name | x y> [--mem DIR] [--arm URL] [--weights FILE] [--secs S] [--go]
+pam-arm rl on focus|pick <O<id> | name | x y> [--mem DIR] [--arm URL] [--weights FILE] [--secs S] [--go]
 pam-arm rl off
 pam-arm rl status
 ```
 
-`rl on` first runs the policy on the arm model with the current map and checks the path with the planner. Without `--go` it only prints the result. With `--go` it lifts the arm to a free pose if needed, then runs the policy at 50 Hz until the object is in the middle of the picture, the time is over or `rl off` is called. `pick` and `place` cannot be switched on yet: their grasp inputs are not built from the map.
+`rl on` first runs the policy on the arm model with the current map and checks the path with the planner. Without `--go` it only prints the result. With `--go` it lifts the arm to a free pose if needed, then runs the policy at 50 Hz until the skill is done (`focus`: the object is in the middle of the picture; `pick`: it is held 5 cm over the desk for 0.3 s), the time is over or `rl off` is called. `place` cannot be switched on yet.
+
+`pick` starts from the pose it was trained from and refuses an object without a mesh, nearer than 13 cm or farther than 33 cm from the base, or more than 54° to the side. It also stops when the arm comes to another object, and when a joint pushes at its limit for 0.2 s without moving. Its goals stay within 0.17 rad of the joints, not the 0.2 of the training: at 0.2 a joint gives 955 of 1000 and the servo server takes that for a collision after 0.2 s. The answer has `hold`, `grip_ticks` and the highest load of each joint, `max_load`.
 
 The motion goes through the servo server's stream request (`{"stream": true}`, then one `{"goal": [6 ticks]}` per step, `{"end": true}` to finish), so the servo server has to run this version. The stream stops after 0.3 s without a goal, on a lost connection (on the twin the arm stood still 0.14 s later) and on the same collision limit as other motions, and a goal may move at most 60 ticks.
 
 On the twin arm `rl on focus --go` reached the object in 7 of 8, 6 of 8 and 4 of 8 tries in three scenes; in a fourth it refused every start because the resting gripper touches a mug.
+
+`rl on pick` in the scenes `desk`, `mix1` and `center` on the twin arm (map = the scene's true objects): the five objects that passed the check, 12 tries in all, were each reported held, after 1.4 to 2.3 s (a mouse twice after more than 5 s). By the twin's own object poses 11 of the 12 were 12 to 18 cm up afterwards; the mouse had slipped out once without the policy noticing. No joint went over a load of 863. In five scenes 14 objects were near enough; the check on the arm model passed 5 of them. The twin writes `lifted_mm` to its log for objects more than 1 cm up.

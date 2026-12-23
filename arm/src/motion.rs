@@ -374,11 +374,11 @@ impl<B: Bus + 'static> Arm<B> {
             }
             let t: Option<Vec<f64>> = req["goal"].as_array().filter(|a| a.len() == 6).and_then(|a| a.iter().map(Value::as_f64).collect());
             let Some(t) = t else { break };
-            let was = g[5];
             g = std::array::from_fn(|i| g[i] + (t[i] - g[i]).clamp(-STREAM_STEP, STREAM_STEP));
             let mut cmd = g;
             if let Some(c) = *self.cur.lock().unwrap() {
-                if g[5] > was {
+                // 여는 중 = 목표가 지금 집게보다 위. 닫힌 채 막힌 정책의 목표는 읽은 자리를 따라 몇 틱씩 오르내린다
+                if g[5] > c.0[5] as f64 {
                     open = c.0[5] as f64;
                 }
                 cmd[5] = self.grip_exec(g[5], c.0[5], g[5] < open - CLOSE_KEY, open);
@@ -715,6 +715,15 @@ mod tests {
         let v = to(1350.0, 2300.0, 30);
         assert!(v["hold"] == false, "{v}");
         assert_eq!(*limits.lock().unwrap(), vec![HOLD_FRAC, 1.0]);
+        // 정책은 목표를 읽은 자리 130 틱 앞에 두어 막힌 뒤에는 목표가 몇 틱씩 오르내린다: 그래도 쥔 것이다
+        let mut p = 2300.0;
+        let mut v = Value::Null;
+        for i in 0..90 {
+            v = say(json!({"goal": [2047, 2047, 2047, 2047, 2047, p - 130.0 + (i % 3) as f64 * 3.0]}));
+            p = v["pos"][5].as_f64().unwrap();
+            std::thread::sleep(POLL);
+        }
+        assert!(v["hold"] == true && v["ok"] == true, "{v}");
     }
 
     #[test]

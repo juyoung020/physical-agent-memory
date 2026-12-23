@@ -176,12 +176,21 @@ fn camera(ps: Arc<Mutex<phys::PhysScene<'static>>>, robot: kin::Robot, robot_xml
             .map_err(|e| e.to_string())?;
     }
     let mut next = source::now();
+    let mut t_up = next;
     loop {
         let (t, q, objs) = {
             let mut w = ps.lock().unwrap();
             w.w.forward();
             (source::now(), w.arm(), w.deltas())
         };
+        // 0.5 s 마다 기록: 1 cm 넘게 들린 물체(장면 번호, 처음보다 높아진 mm). 정책이 정말 들었는지 이것으로 본다
+        if t - t_up >= 0.5 {
+            t_up = t;
+            let up: Vec<_> = sc.objs.iter().zip(&objs).enumerate().map(|(i, (o, d))| (i, d.map_or(0.0, |d| ((d[6] * o.center[0] + d[7] * o.center[1] + d[8] * o.center[2] + d[11] - o.center[2]) * 1e3).round()))).filter(|x| x.1 > 10.0).collect();
+            if !up.is_empty() {
+                arm.log(&format!("lifted_mm {up:?}"));
+            }
+        }
         // 그리는 각 = 서보 틱으로 읽히는 각(FK 가 영점 보정을 더한다)
         let qr: [f64; 6] = std::array::from_fn(|i| q[i] - robot.joint_offset[i]);
         rd.submit_objs(&robot, &sc, &qr, &objs);

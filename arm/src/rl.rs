@@ -13,20 +13,22 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const HELP: &str = "pam-arm rl on focus <O<id>|name|x y> [--mem <memory folder>] [--arm host:port] [--weights <file>] [--secs s] [--go]
+pub const HELP: &str = "pam-arm rl on focus|pick <O<id>|name|x y> [--mem <memory folder>] [--arm host:port] [--weights <file>] [--secs s] [--go]
 pam-arm rl off       turn the running policy off: the arm stops where it is and keeps its torque
 pam-arm rl status    which policy runs, on what, and how the last one ended
 
   Turns a learned policy on for one object and answers in one JSON line when it is off again (reached, time over, rl off, or stopped for safety).
   focus: turns the wrist camera to the object and stops with it in the middle of the picture at a distance that fits its size. The jaws do not move.
+  pick: grasps the object and lifts it 5 cm (15 to 30 cm from the base, within 49 degrees of straight ahead; the object needs a mesh). The arm keeps holding it afterwards.
+    The answer has hold, grip_ticks and max_load (the highest load of each joint, 1000 = all it can give).
   Without --go: runs the policy on the arm model only and says whether it would reach the goal and stay clear of the objects.
   With --go the real arm moves (default 127.0.0.1:7755; the twin arm is --arm 127.0.0.1:17755). After it, pam-arm rest puts the arm down.";
 
 /// 제어 주기와 학습 때의 수(시뮬 `src/task.h` · `deskfocus.h` 와 같은 값)
-const DT: f64 = 0.02;
-const ACT: [f64; 5] = [0.05, 0.05, 0.05, 0.05, 0.08];
+pub(crate) const DT: f64 = 0.02;
+pub(crate) const ACT: [f64; 6] = [0.05, 0.05, 0.05, 0.05, 0.08, 0.08];
 /// 목표가 실제 관절보다 앞서는 한계(rad), 학습과 같은 값(서보 서버의 충돌 정지 22° 안)
-const LEAD: f64 = 0.2;
+pub(crate) const LEAD: f64 = 0.2;
 const TAN_V: f64 = 0.39040;
 const ASPECT: f64 = 4.0 / 3.0;
 /// 도달: 가운데 오차(화면 반 높이 = 1, 0.15 = 36 화소), 거리 차, 이어진 칸 수. 학습은 0.10 · −3..+5 cm: 정책이 그 안으로 가려 하고, 여기서는 물체를 잘 볼 수 있으면 됐다고 본다
@@ -212,14 +214,36 @@ struct Focus {
     held: u32,
     /// 처음부터 팔 상자 안에 있던 점(쉬는 자세 둘레의 물체): 부딪침으로 보지 않는다
     skip: Vec<V3>,
-    /// 팔 모델에서 돌려 볼 때 지난 자세(틱)
-    path: Vec<[f64; 6]>,
 }
 
-enum Step {
-    Go([f64; 6], See),
-    Done(See),
-    Stop(String, See),
+pub(crate) enum Step {
+    /// 다음 목표(모델 rad)
+    Go([f64; 6]),
+    Done,
+    Stop(String),
+}
+
+/// 켤 수 있는 기술 하나
+pub(crate) trait Policy {
+    fn robot(&self) -> &Robot;
+    /// 이 자세에서 새로 시작한다
+    fn begin(&mut self, q: &[f64; 6]);
+    /// hold = 집게가 물체를 쥐고 있다
+    fn step(&mut self, q: &[f64; 6], qd: &[f64; 6], hold: bool) -> Step;
+    /// 지금 어디까지 왔나(답에 싣는 값)
+    fn view(&self, q: &[f64; 6]) -> Value;
+    /// 서보 서버가 쥐었다고 할 때 정말 쥔 것인가: 빈손으로 닫혀도 쥐었다고 한다
+    fn holds(&self, _q: &[f64; 6], _says: bool) -> bool {
+        false
+    }
+    /// 집게를 움직이고 물체에 닿는가
+    fn grips(&self) -> bool {
+        false
+    }
+    /// 팔 모델에서 돌려 볼 때: 물체에 막혀 집게가 덜 닫히게 next 를 고치고, 쥐었는지 답한다
+    fn squeeze(&self, _q: &[f64; 6], _next: &mut [f64; 6]) -> bool {
+        false
+    }
 }
 
 impl Focus {
@@ -227,17 +251,29 @@ impl Focus {
         let a = self.vol.at(&self.robot, q);
         std::iter::once(&self.t).chain(&self.others).flat_map(|o| &o.pts).filter(|p| a.contains(**p)).copied().collect()
     }
-    fn step(&mut self, q: &[f64; 6], qd: &[f64; 6]) -> Step {
+}
+
+impl Policy for Focus {
+    fn robot(&self) -> &Robot {
+        &self.robot
+    }
+    fn begin(&mut self, q: &[f64; 6]) {
+        (self.goal, self.held, self.skip) = (*q, 0, self.touching(q));
+    }
+    fn view(&self, q: &[f64; 6]) -> Value {
+        view_json(&see(&self.robot, q, &self.t, &self.others))
+    }
+    fn step(&mut self, q: &[f64; 6], qd: &[f64; 6], _: bool) -> Step {
         let s = see(&self.robot, q, &self.t, &self.others);
         // 상자로 어림한 팔을 12 mm 줄여 본다: 자세한 검사는 켜기 전에 계획기가 했고, 여기서는 크게 어긋난 것만 잡는다
         if let Some(p) = self.touching(q).into_iter().find(|p| !self.skip.contains(p)) {
-            return Step::Stop(format!("the arm came to an object at ({:.0}, {:.0}) mm", p[0] * 1e3, p[1] * 1e3), s);
+            return Step::Stop(format!("the arm came to an object at ({:.0}, {:.0}) mm", p[0] * 1e3, p[1] * 1e3));
         }
         let speed = qd[..5].iter().map(|v| v * v).sum::<f64>().sqrt();
         let ok = s.inside && s.err < SEE_R && s.dz > SEE_DZ.0 && s.dz < SEE_DZ.1 && s.vis > 0.7 && speed < 0.25;
         self.held = if ok { self.held + 1 } else { 0 };
         if self.held >= SEE_N {
-            return Step::Done(s);
+            return Step::Done;
         }
         let a = self.net.run(&observe(&s, q, &self.goal, qd, &self.t, &self.others));
         for i in 0..5 {
@@ -245,9 +281,9 @@ impl Focus {
             self.goal[i] = (self.goal[i] + ACT[i] * a[i].clamp(-1.0, 1.0)).clamp(q[i] - LEAD, q[i] + LEAD).clamp(lo, hi);
         }
         if self.robot.tcp(&self.goal).p[2] < kin::DESK_Z + 0.02 && self.robot.tcp(&self.goal).p[2] < self.robot.tcp(q).p[2] {
-            return Step::Stop("the gripper would come within 20 mm of the desk".into(), s);
+            return Step::Stop("the gripper would come within 20 mm of the desk".into());
         }
-        Step::Go(self.goal, s)
+        Step::Go(self.goal)
     }
 }
 
@@ -306,8 +342,8 @@ fn off() -> Value {
 
 fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     let name = v.get(2).filter(|x| !x.starts_with("--")).ok_or(HELP)?;
-    if name != "focus" {
-        return Err(format!("{name}: only focus runs on the arm so far (rl/pick.bin and rl/place.bin need the grasp observation, docs/rl.md)"));
+    if !["focus", "pick"].contains(&name.as_str()) {
+        return Err(format!("{name}: only focus and pick can be switched on so far (docs/rl.md)"));
     }
     let what: Vec<&str> = v[3..].iter().take_while(|x| !x.starts_with("--")).map(String::as_str).collect();
     let opt = |k: &str| v.iter().position(|a| a == k).and_then(|i| v.get(i + 1));
@@ -316,39 +352,50 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     let mem = opt("--mem").map_or_else(|| PathBuf::from("data/memory/desk"), PathBuf::from);
     let arm = ArmAddr::from_args(v, REAL_ARM)?;
     let file = opt("--weights").map_or_else(|| kin::find_data(format!("rl/{name}.bin")), |p| Ok(PathBuf::from(p)))?;
-    let net = Net::read(&std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?, &[50, 128, 128, 64, 6])?;
+    let net = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let mut robot = kin::load(robot_xml)?;
     robot.apply_calib(&crate::calib::default_path())?;
     let vol = robot.arm_volume(&robot_xml.parent().unwrap_or(Path::new(".")).join("assets"), -0.012, &["base"])?;
-    let objs = crate::moveto::live(&mem)?;
+    let mut objs = crate::moveto::live(&mem)?;
+    if mem.is_file() {
+        // 시뮬 장면은 물체의 면을 싣지 않고 온다: 정책은 면을 본다
+        for (o, m) in objs.iter_mut().zip(&crate::sim::load_scene(&mem)?.objs) {
+            o.tris = m.triangles().copied().collect();
+        }
+    }
     let o = crate::moveto::find(&objs, &what)?;
     let (id, label) = (o.id, format!("O{} {}", o.id, o.name));
-    let (mut t, mut others) = (None, vec![]);
-    for x in objs.iter().map(thing) {
-        if x.id == id { t = Some(x) } else { others.push(x) }
-    }
     let start = match arm.state() {
         Ok(s) => s,
         Err(_) if !go => crate::source::REST,
         Err(e) => return Err(e),
     };
-    let mut p = Focus { net, robot, vol, t: t.ok_or("no such object")?, others, goal: [0.0; 6], held: 0, skip: vec![], path: vec![] };
-    let mut check = Check::new(&p.robot, robot_xml, &objs)?;
+    let mut check = Check::new(&robot, robot_xml, &objs)?;
     // 쉬는 자세나 낮은 자세면 먼저 든다. 막히면 더 높은 자세를 거친다
     let lift = |w: [f64; 6]| -> Way { ("up", std::array::from_fn(|i| if i == 5 { start[5] } else { w[i] })) };
     let mut tries: Vec<Vec<Way>> = vec![vec![lift(UP)], vec![lift(UP), lift(HOVER)]];
-    if p.robot.tcp(&model_q(&p.robot, &start)).p[2] > kin::DESK_Z + LIFT / 1e3 {
+    let high = robot.tcp(&model_q(&robot, &start)).p[2] > kin::DESK_Z + LIFT / 1e3;
+    if high {
         tries.insert(0, vec![]);
     }
+    let mut p: Box<dyn Policy> = if name == "pick" {
+        // 학습이 시작한 자세에서 켠다
+        let home = ("home", ticks(&robot, &crate::rlpick::HOME));
+        tries.iter_mut().for_each(|w| w.push(home));
+        check.touch = check.ids.iter().position(|&x| x == id).map(|k| k as i32);
+        Box::new(crate::rlpick::Pick::new(&net, robot, vol, &objs, id)?)
+    } else {
+        let (mine, others): (Vec<Thing>, Vec<Thing>) = objs.iter().map(thing).partition(|x| x.id == id);
+        Box::new(Focus { net: Net::read(&net, &[50, 128, 128, 64, 6])?, robot, vol, t: mine.into_iter().next().ok_or("no such object")?, others, goal: [0.0; 6], held: 0, skip: vec![] })
+    };
     let (mut plan, mut before) = (Value::Null, vec![]);
     for w in tries {
-        let from = model_q(&p.robot, &w.last().map_or(start, |x| x.1));
-        let r = rehearse(&mut p, from, secs);
+        let from = model_q(p.robot(), &w.last().map_or(start, |x| x.1));
+        let (r, path) = rehearse(p.as_mut(), from, secs);
         let mut full: Vec<Way> = vec![("start", start)];
         full.extend(&w);
-        full.extend(p.path.iter().step_by(4).map(|q| ("stop", *q)));
-        full.extend(p.path.last().map(|q| ("stop", *q)));
-        let r = if r["ok"] == true { check.path(&p.robot, &full, r) } else { r };
+        full.extend(path.iter().step_by(4).chain(path.last()).map(|q| (POLICY, *q)));
+        let r = if r["ok"] == true { check.path(p.robot(), &full, r) } else { r };
         // 첫 까닭을 남긴다
         if plan.is_null() || r["ok"] == true {
             (plan, before) = (r, w);
@@ -376,7 +423,7 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
             put_status(&json!({"on": true, "policy": name, "object": label, "at": crate::source::now() + 10.0}));
             crate::moveto::send(&arm, &before, false, None)?;
         }
-        drive(&mut p, &arm, secs, name, &label)
+        drive(p.as_mut(), &arm, secs, name, &label)
     })()
     .unwrap_or_else(|e: String| json!({"ok": false, "why": e}));
     r["policy"] = json!(name);
@@ -391,25 +438,39 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
 pub(crate) struct Check {
     pl: pp::Planner,
     near: i32,
+    /// 검사 장면의 물체 번호 → 지도 번호
+    ids: Vec<u64>,
+    /// 정책이 집는 물체(장면 번호): 정책 구간에서는 닿아도 되고 두 턱이 책상을 스쳐도 된다
+    touch: Option<i32>,
 }
+/// 정책이 움직이는 구간의 이름
+const POLICY: &str = "policy";
 impl Check {
     pub(crate) fn new(robot: &Robot, robot_xml: &Path, objs: &[Obj]) -> Result<Check, String> {
         let model = pp::model_file(robot_xml, Path::new("data/cache"))?;
         let mut pl = pp::Planner::open(&model, 1, kin::DESK_Z)?;
         let tip = robot.tcp(&model_q(robot, &crate::source::REST)).p;
-        let mut near = (-1, REST_NEAR);
+        let (mut near, mut ids) = ((-1, REST_NEAR), vec![]);
         for o in objs {
             let Some(m) = solid::solid(o, "other") else { continue };
             let k = pl.add(&format!("O{} {}", o.id, o.name), &m.parts, [0.0; 3], 0.0)?;
+            ids.push(o.id);
             let d = (o.c[0] - tip[0]).hypot(o.c[1] - tip[1]) - o.len.max(o.wid) / 2.0;
             if d < near.1 {
                 near = (k, d);
             }
         }
-        Ok(Check { pl, near: near.0 })
+        Ok(Check { pl, near: near.0, ids, touch: None })
     }
     pub(crate) fn path(&mut self, robot: &Robot, w: &[Way], mut r: Value) -> Value {
-        let (p, _) = crate::moveto::sweep_path(robot, w, self.near);
+        let (mut p, _) = crate::moveto::sweep_path(robot, w, self.near);
+        for (k, to) in w.iter().skip(1).enumerate() {
+            // sweep_path 는 옮기기의 번호(0 = 대상, 1 = 놓인 대상)로 뺀다. 여기의 0 · 1 은 다른 물체다
+            p.skip[k][0] = -1;
+            if let (POLICY, Some(t)) = (to.0, self.touch) {
+                (p.skip[k][0], p.pad_desk[k]) = (t, crate::moveto::PAD_DESK);
+            }
+        }
         let s = self.pl.sweep(&[p]).remove(0);
         r["clearance_mm"] = json!((s.min_clearance * 1e4).round() / 10.0);
         r["closest"] = json!(self.pl.name(s.who));
@@ -421,30 +482,37 @@ impl Check {
     }
 }
 
-fn rehearse(p: &mut Focus, q0: [f64; 6], secs: f64) -> Value {
-    let (mut q, mut qd) = (q0, [0.0; 6]);
-    let n = (secs / DT) as usize;
-    (p.goal, p.held, p.skip) = (q0, 0, p.touching(&q0));
-    p.path.clear();
-    let mut last = None;
-    for k in 0..n {
-        match p.step(&q, &qd) {
-            Step::Go(g, s) => {
-                last = Some(s);
-                p.path.push(ticks(&p.robot, &q));
-                let next: [f64; 6] = std::array::from_fn(|i| q[i] + 0.35 * (g[i] - q[i]));
+/// 팔 모델에서만 돌려 본다. 답과 지난 자세(틱)
+fn rehearse(p: &mut dyn Policy, q0: [f64; 6], secs: f64) -> (Value, Vec<[f64; 6]>) {
+    let (mut q, mut qd, mut hold, mut path) = (q0, [0.0; 6], false, vec![]);
+    p.begin(&q0);
+    let mut end = json!({"ok": false, "why": format!("not reached within {secs} s")});
+    for k in 0..(secs / DT) as usize {
+        let s = (k as f64 * DT * 100.0).round() / 100.0;
+        match p.step(&q, &qd, hold) {
+            Step::Go(g) => {
+                path.push(ticks(p.robot(), &q));
+                let mut next: [f64; 6] = std::array::from_fn(|i| q[i] + 0.35 * (g[i] - q[i]));
+                hold = p.squeeze(&q, &mut next);
                 qd = std::array::from_fn(|i| (next[i] - q[i]) / DT);
                 q = next;
             }
-            Step::Done(s) => return json!({"ok": true, "s": (k as f64 * DT * 100.0).round() / 100.0, "view": view_json(&s)}),
-            Step::Stop(why, s) => return json!({"ok": false, "why": why, "s": (k as f64 * DT * 100.0).round() / 100.0, "view": view_json(&s)}),
+            Step::Done => {
+                end = json!({"ok": true, "s": s});
+                break;
+            }
+            Step::Stop(why) => {
+                end = json!({"ok": false, "why": why, "s": s});
+                break;
+            }
         }
     }
-    json!({"ok": false, "why": format!("not reached within {secs} s"), "view": last.as_ref().map(view_json)})
+    end["view"] = p.view(&q);
+    (end, path)
 }
 
 /// 동작 포트의 스트림으로 실제 팔을 움직인다
-fn drive(p: &mut Focus, arm: &ArmAddr, secs: f64, name: &str, label: &str) -> Result<Value, String> {
+fn drive(p: &mut dyn Policy, arm: &ArmAddr, secs: f64, name: &str, label: &str) -> Result<Value, String> {
     let bad = |e: std::io::Error| format!("motion port: {e}");
     let mut w = TcpStream::connect(&arm.motion).map_err(bad)?;
     w.set_nodelay(true).ok();
@@ -461,49 +529,54 @@ fn drive(p: &mut Focus, arm: &ArmAddr, secs: f64, name: &str, label: &str) -> Re
     if a["stream"] != true {
         return Err(format!("this servo server has no stream request, restart it with the new pam-arm: {a}"));
     }
+    // 관절(틱), 관절마다 부하
+    let six = |a: &Value, k: &str| -> Option<[f64; 6]> { a[k].as_array()?.iter().filter_map(Value::as_f64).collect::<Vec<_>>().try_into().ok() };
     let read = |a: &Value| -> Result<[f64; 6], String> {
-        let v: Vec<f64> = a["pos"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
-        v.try_into().map_err(|_| format!("no joint positions in {a}"))
+        six(a, "pos").ok_or_else(|| format!("no joint positions in {a}"))
     };
     let ts = read(&a)?;
-    let q0 = model_q(&p.robot, &ts);
-    p.skip = p.touching(&q0);
-    (p.goal, p.held) = (q0, 0);
+    let q0 = model_q(p.robot(), &ts);
+    p.begin(&q0);
     let grip = ts[5];
+    let mut load = [0f64; 6];
     let (mut q_prev, mut t_prev, mut qd) = (q0, Instant::now(), [0.0; 6]);
     let (t0, mut k) = (Instant::now(), 0u32);
-    let (mut why, mut done, mut view) = (None, false, Value::Null);
+    let (mut why, mut done) = (None, false);
     while t0.elapsed().as_secs_f64() < secs {
-        let ts = read(&ask(json!({"read": true}))?)?;
-        let q = model_q(&p.robot, &ts);
+        let now = ask(json!({"read": true}))?;
+        let q = model_q(p.robot(), &read(&now)?);
+        if let Some(l) = six(&now, "load") {
+            load = std::array::from_fn(|i| load[i].max(l[i]));
+        }
         let dt = t_prev.elapsed().as_secs_f64();
         if k > 0 && dt > 0.005 {
             qd = std::array::from_fn(|i| (q[i] - q_prev[i]) / dt);
         }
         (q_prev, t_prev) = (q, Instant::now());
         if k % 10 == 0 {
-            put_status(&json!({"on": true, "policy": name, "object": label, "s": t0.elapsed().as_secs_f64(), "at": crate::source::now(), "view": view}));
+            put_status(&json!({"on": true, "policy": name, "object": label, "s": t0.elapsed().as_secs_f64(), "at": crate::source::now(), "view": p.view(&q)}));
         }
         if Path::new(DIR).join("off").exists() {
             let _ = std::fs::remove_file(Path::new(DIR).join("off"));
             why = Some("turned off".to_string());
             break;
         }
-        match p.step(&q, &qd) {
-            Step::Go(g, s) => {
-                view = view_json(&s);
-                let mut g = ticks(&p.robot, &g);
-                g[5] = grip;
+        match p.step(&q, &qd, p.holds(&q, now["hold"] == true)) {
+            Step::Go(g) => {
+                let mut g = ticks(p.robot(), &g);
+                if !p.grips() {
+                    g[5] = grip;
+                }
                 let a = ask(json!({"goal": g}))?;
                 if a["ok"] == false {
-                    return Ok(json!({"ok": false, "why": a["why"], "view": view, "s": t0.elapsed().as_secs_f64()}));
+                    return Ok(json!({"ok": false, "why": a["why"], "view": p.view(&q), "s": t0.elapsed().as_secs_f64(), "max_load": load}));
                 }
             }
-            Step::Done(_) => {
+            Step::Done => {
                 done = true;
                 break;
             }
-            Step::Stop(w, _) => {
+            Step::Stop(w) => {
                 why = Some(w);
                 break;
             }
@@ -514,9 +587,18 @@ fn drive(p: &mut Focus, arm: &ArmAddr, secs: f64, name: &str, label: &str) -> Re
     }
     let took = t0.elapsed().as_secs_f64();
     let end = ask(json!({"end": true}))?;
-    // 선 뒤에 다시 잰 화면 자리
-    let s = see(&p.robot, &model_q(&p.robot, &read(&end)?), &p.t, &p.others);
-    let mut out = json!({"ok": done, "s": (took * 100.0).round() / 100.0, "hz": (k as f64 / took).round(), "view": view_json(&s), "ticks": end["pos"], "trace": end["trace"]});
+    // 선 뒤에 다시 잰 값
+    let q = model_q(p.robot(), &read(&end)?);
+    let mut out = json!({"s": (took * 100.0).round() / 100.0, "hz": (k as f64 / took).round(), "view": p.view(&q), "ticks": end["pos"], "trace": end["trace"], "max_load": load});
+    if p.grips() {
+        // 선 뒤에도 쥐고 있어야 집은 것
+        let hold = p.holds(&q, true);
+        if done && !hold {
+            (done, why) = (false, Some("the object slipped out after the lift".into()));
+        }
+        out["hold"] = json!(hold);
+    }
+    out["ok"] = json!(done);
     if !done {
         out["why"] = json!(why.unwrap_or(format!("not reached within {secs} s")));
     }

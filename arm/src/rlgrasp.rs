@@ -28,7 +28,6 @@ pub type Geo = (Pt, f64, f64);
 /// 정책이 보는 물체. 점은 물체 틀(가운데가 원점)에 있고 p · r 이 지금 자세다: 쥔 물체는 집게를 따라 옮긴다
 #[derive(Clone)]
 pub struct Shape {
-    pub id: u64,
     pub p: V3,
     pub r: M3,
     /// 고르게 떨어진 점 32 개, 앞의 것부터 성기게 덮는다
@@ -49,7 +48,7 @@ const EYE: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
 impl Shape {
     /// 팔 틀의 메시 면에서. 면이 없거나 넓이가 0 이면 None
-    pub fn from_tris(id: u64, tris: &[[V3; 3]], cos: f64) -> Option<Shape> {
+    pub fn from_tris(tris: &[[V3; 3]], cos: f64) -> Option<Shape> {
         let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
         for p in tris.iter().flatten() {
             for k in 0..3 {
@@ -59,15 +58,15 @@ impl Shape {
         let p = scale(add(lo, hi), 0.5);
         let far = spread(&sample(tris, p, 4096)?, FAR);
         // 가장 먼 점 고르기는 앞부분이 곧 더 성긴 고르기다
-        Some(Shape::new(id, p, EYE, &far[..PT], &far, 0.5 * (hi[0] - lo[0]).hypot(hi[1] - lo[1]), lo[2] - p[2], None, cos))
+        Some(Shape::new(p, EYE, &far[..PT], &far, 0.5 * (hi[0] - lo[0]).hypot(hi[1] - lo[1]), lo[2] - p[2], None, cos))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new(id: u64, p: V3, r: M3, pts: &[Pt], far: &[Pt], rad: f64, zlo: f64, top: Option<f64>, cos: f64) -> Shape {
+    fn new(p: V3, r: M3, pts: &[Pt], far: &[Pt], rad: f64, zlo: f64, top: Option<f64>, cos: f64) -> Shape {
         let far = thickness(far, rad);
         let nearest = |q: &Pt| far.iter().min_by(|a, b| norm(sub(xyz(&a.0), xyz(q))).total_cmp(&norm(sub(xyz(&b.0), xyz(q))))).unwrap();
         let pts = pts.iter().map(|q| (*q, nearest(q).1, nearest(q).2)).collect();
-        Shape { id, p, r, pts, thin: thin(&far), far, zlo, top, cos }
+        Shape { p, r, pts, thin: thin(&far), far, zlo, top, cos }
     }
 }
 
@@ -412,12 +411,12 @@ mod tests {
             let all: Vec<Shape> = (0..no)
                 .map(|i| {
                     let (w, pts, [rad, zlo, top], far) = (c.f::<7>(), c.pts(PT), c.f::<3>(), c.pts(FAR));
-                    Shape::new(i as u64, [w[0], w[1], w[2]], kin::quat_mat([w[3], w[4], w[5], w[6]]), &pts, &far, rad, zlo, (top >= 0.0).then_some(top), cos[i])
+                    Shape::new([w[0], w[1], w[2]], kin::quat_mat([w[3], w[4], w[5], w[6]]), &pts, &far, rad, zlo, (top >= 0.0).then_some(top), cos[i])
                 })
                 .collect();
             let (x, a) = (c.f::<RAW>(), c.f::<6>());
             let b = Body { q, qd, goal, last, hand: Hand::of(&robot, &q), desk, held: held == 1, act: cos_act };
-            let others: Vec<&Shape> = all.iter().filter(|o| o.id != tgt as u64 && (act == 0 || o.id != plc as u64)).collect();
+            let others: Vec<&Shape> = (0..no).filter(|&i| i != tgt && (act == 0 || i != plc)).map(|i| &all[i]).collect();
             let y = observe(&b, &all[tgt], (act == 1).then(|| (&all[plc], cos_p)), &others);
             for i in 0..RAW {
                 assert!((x[i] - y.raw[i]).abs() < 2e-3, "판 {case} 관측 {i}: 시뮬 {} 여기 {}", x[i], y.raw[i]);
@@ -435,7 +434,7 @@ mod tests {
         let v = |i: usize| [0.1 + 0.05 * (i & 1) as f64, 0.02 * (i >> 1 & 1) as f64, 0.03 * (i >> 2) as f64];
         let faces = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
         let tris: Vec<[V3; 3]> = faces.iter().flat_map(|f| [[v(f[0]), v(f[1]), v(f[2])], [v(f[0]), v(f[2]), v(f[3])]]).collect();
-        let s = Shape::from_tris(1, &tris, 0.0).unwrap();
+        let s = Shape::from_tris(&tris, 0.0).unwrap();
         assert!(norm(sub(s.p, [0.125, 0.01, 0.015])) < 1e-9);
         assert_eq!((s.pts.len(), s.thin.len(), s.far.len()), (PT, THIN, FAR));
         let half = [0.025, 0.01, 0.015];
@@ -446,6 +445,6 @@ mod tests {
         for k in 0..3 {
             assert!(s.pts.iter().any(|p| p.0[k] > 0.8 * half[k]) && s.pts.iter().any(|p| p.0[k] < -0.8 * half[k]));
         }
-        assert!(Shape::from_tris(1, &[], 0.0).is_none());
+        assert!(Shape::from_tris(&[], 0.0).is_none());
     }
 }
