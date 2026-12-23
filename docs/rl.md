@@ -6,28 +6,29 @@
 |---|---|---|---|
 | `focus.bin` | turn the wrist camera to an object and stop with it in the middle of the picture | 82.9 % | 77.6 % |
 | `pick.bin` | grasp an object and lift it 5 cm | not measured | 88.2 % |
-| `place.bin` | pick an object up and set it down on another one | 72.5 % | 57.6 % |
+| `place.bin` | pick an object up and set it down on another one | 63.3 % | 66.6 % |
 
-All numbers are from simulation (about 6,000 episodes on training objects, 800 to 1,024 on 15 or more unseen ones), with the object's present pose known at every step. On the real arm the map does not change during a grasp, and it can be off. `pick.bin` was trained for that; on the same unseen objects, with the map frozen until the object is held:
+All numbers are from simulation (about 6,000 episodes on training objects, 800 to 1,024 on 15 or more unseen ones), with the object's present pose known at every step. On the real arm the map does not change during a grasp, and it can be off. `pick.bin` and `place.bin` were trained for that; on the same unseen objects, with the map frozen until the object is held:
 
 | Map error of the object's place | 0 cm | 1 cm | 3 cm | 5 cm |
 |---|---|---|---|---|
 | `pick.bin` | 81.5 % | 79.8 % | 69.6 % | 49.0 % |
+| `place.bin` | 51.2 % | 46.6 % | 19.8 % | 6.5 % |
 
-On the real arm `focus` has run (2026-12-23): 9 of the 12 things on the desk reached in 1.2 to 3.0 s, 5 to 23 px from the middle, at 50 Hz (two were out of reach, one lay under a cable). `pam-arm look` does the same without a policy, faster and nearer to the middle (1.5 s and 33 px against 2.2 s and 60 px on six objects). `pick` has run once on the real arm (toothpaste, 2.2 s): the jaws closed on something and the tube was gone from its place afterwards. `place` has run on neither arm. A second real `pick`, on a roll of tape (91 mm wide, 51 mm high), failed: in 6 s it closed five times above the rim, because it lifts before the jaws have closed. The real joints do not move for 60 to 80 ms after a goal and stop 4 to 15 ticks short of a 60 tick step; the gripper closes at about 550 ticks/s and opens at 900. The rehearsal of `rl on` moves its joints by a servo model fitted to these measurements (`SERVO` in `arm/src/rl.rs`). `place.bin` was not trained for a frozen map: 28 % with it.
+On the real arm `focus` has run (2026-12-23): 9 of the 12 things on the desk reached in 1.2 to 3.0 s, 5 to 23 px from the middle, at 50 Hz (two were out of reach, one lay under a cable). `pam-arm look` does the same without a policy, faster and nearer to the middle (1.5 s and 33 px against 2.2 s and 60 px on six objects). `pick` has run once on the real arm (toothpaste, 2.2 s): the jaws closed on something and the tube was gone from its place afterwards. `place` has run on neither arm. A second real `pick`, on a roll of tape (91 mm wide, 51 mm high), failed: in 6 s it closed five times above the rim, because it lifts before the jaws have closed. The real joints do not move for 60 to 80 ms after a goal and stop 4 to 15 ticks short of a 60 tick step; the gripper closes at about 550 ticks/s and opens at 900. The rehearsal of `rl on` moves its joints by a servo model fitted to these measurements (`SERVO` in `arm/src/rl.rs`).
 
 ## File format
 
 Little endian, no padding:
 
-`focus.bin` and `place.bin`:
+`focus.bin`:
 
 1. `i32 × 4`: `0x4b534544`, inputs D, number of policy weights, number of value weights
 2. `f32 × D` mean and `f32 × D` standard deviation of the inputs. The network gets `clamp((x − mean) / sd, −6, 6)`
 3. `f32 × 6`: log standard deviation of the actions (only for training)
 4. policy weights, then value weights (`f32`). Dense layers first, each stored column by column as outputs × (inputs + 1), the last input being the constant 1; ELU between layers. After them the point encoder 7 → 48 → 64
 
-`pick.bin` differs in the head and in how it takes mesh points:
+`pick.bin` and `place.bin` differ in the head and in how they take mesh points:
 
 1. `i32 × 5`: `0x324b5344`, inputs 78, inputs only the value network sees 36, number of policy weights, number of value weights
 2. mean and standard deviation of the 78 inputs, then of the 36; the network gets the first two
@@ -36,8 +37,7 @@ Little endian, no padding:
 | | D | Dense layers |
 |---|---|---|
 | focus | 50 | 50 → 128 → 128 → 64 → 6 (the point encoder is stored but unused) |
-| place | 613 | 613 + 3 × 64 encoder features → 512 → 256 → 128 → 6 |
-| pick | 78 | 78 + 5 × 64 encoder features → 512 → 256 → 128 → 6 |
+| pick, place | 78 | 78 + 5 × 64 encoder features → 512 → 256 → 128 → 6 |
 
 The six outputs are clamped to ±1, scaled by 0.05 rad (wrist roll and gripper 0.08) and added to the joint goals at 50 Hz. A goal stays within 0.2 rad of the measured joint.
 
@@ -58,7 +58,7 @@ Lengths in metres, camera frame x right, y up, z forward, every value clamped to
 | 31–34 | viewing direction, camera height over the desk × 5 |
 | 35–49 | the three nearest objects within 30 cm: centre in the camera frame × 5, radius × 10, half height × 10 |
 
-## Inputs of `pick`
+## Inputs of `pick` and `place`
 
 `arm/src/rlgrasp.rs` computes them and is tested against the simulator. Gripper frame = the `gripper` body; the tip is the point between the finger tips.
 
