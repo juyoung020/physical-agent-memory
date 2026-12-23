@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm rl on focus <object> --go`: a learned policy turns the wrist camera to an object. First runs on the real arm: 6 of 6 reached in 1.4 to 2.4 s, 6 to 24 px from the middle. It had run at 22 Hz instead of the 50 Hz it was trained at, because answers went out in pieces and waited 40 ms for the other side.
 - `rl/`: weights of three learned skills (`focus`, `pick`, `place`), one file each, trained in simulation only; format and success rates in `docs/rl.md`.
 - `pam-arm move` is about twice as fast in a chain: five moves in a row took 48 and 60 s, before 96 to 103 s, all at the first try. It no longer looks at each object it set down and waits for the map before the next move, goes from rest to the object without the detour over the desk, and the servo server's motion curve needs a lower top speed for the same time (4/3 of the average instead of 1.875).
 - A miss no longer overwrites the measured empty-gripper stop (`grip-cal` is the only one to set it): a wrong value made a held tube count as slipped.

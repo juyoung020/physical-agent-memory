@@ -5,11 +5,11 @@
 //!   동작 요청이 `"hold_id"`(쥐려는 · 들고 있는 기억 물체 번호, `pam-arm move`)를 실었으면 그 요청이 도는 동안 두 답 모두 `"hold_id"` 를 함께 준다
 //!   (`--live` 가 쥠 신호에 실어 지도가 그 물체를 든 것으로 잡게).
 //! - 동작 포트: `{"keys":[[t 초, [틱 6]], ...], "torque_off_end": bool}` 한 줄 → 끝나면 `{"ok":..., "pos":[...]}` 한 줄.
-//!   키 사이는 [`ease`] 로 50 Hz 마다 목표를 옮긴다. 목표–실제 차이 > 80 틱 또는 부하 > 600 이 세 번 이어지면 그 자리에 서고 남은 키를 버린다.
+//!   키 사이는 [`ease`] 로 50 Hz 마다 목표를 옮긴다. 목표–실제 차이 · 부하가 STOP_ERR · STOP_LOAD 를 STOP_N 번 이어 넘으면 그 자리에 서고 남은 키를 버린다.
 //!   집게 실행기는 `pam-arm drive` 와 같은 차례: 닫는 키에서 집게가 막혀 멈추면 23 틱 더 조이고 0.3 s 뒤 토크 상한 70 % 로 쥔다.
 //!   끝에 팔 관절이 0.2 s 동안 3 틱 안으로 멈출 때까지(1.5 s 까지) 기다린다. torque_off_end 면 그 뒤 토크를 끈다(쉬는 자세에서는 끈다).
 //!   스트림: `{"stream": true}` → `{"ok":true,"stream":true}`, 이어서 줄마다 `{"goal":[틱 6]}` → `{"ok":true,"pos":[...],"load":[...]}`(정책이 50 Hz 로 보낸다, `rl.rs`).
-//!   `{"end": true}` · 연결 끊김 · 0.3 s 동안 목표 없음이면 그 자리에 서고 끝난다. 한 번에 STREAM_STEP 틱보다 멀리 가지 않고 충돌 정지는 키 실행과 같다.
+//!   `{"read": true}` → 지금 관절값만. `{"end": true}` · 연결 끊김 · 0.3 s 동안 목표 없음이면 그 자리에 서고 끝난다. 한 번에 STREAM_STEP 틱보다 멀리 가지 않고 충돌 정지는 키 실행과 같다.
 //! - 동작 기록([`Arm::trace_to`] 폴더가 있으면, `pam-arm sysid` 가 읽는다): 요청마다 `<유닉스 ms>.jsonl`, 답의 "trace". 첫 줄 = 요청(시작 틱 · keys · 레지스터),
 //!   그다음 목표를 걸 때마다 {tc 건 시각 s, cmd 건 틱 6, tr 읽은 시각 s(읽기 가운데), read 틱 6, load 부하 6(0–1000), grip 집게 실행기 상태}, 정착도 같이, 끝 줄 = 답.
 use serde_json::{Value, json};
@@ -161,6 +161,11 @@ impl Trace {
         }
         answer
     }
+}
+
+/// 답 한 줄을 한 번에 보낸다: 조각내 쓰면 다음 조각이 상대의 확인을 40 ms 까지 기다린다(실물 정책이 50 Hz 대신 22 Hz 로 돌던 까닭)
+fn say(w: &mut TcpStream, v: &Value) -> std::io::Result<()> {
+    w.write_all(format!("{v}\n").as_bytes())
 }
 
 impl<B: Bus + 'static> Arm<B> {
@@ -343,7 +348,7 @@ impl<B: Bus + 'static> Arm<B> {
         self.bus.lock().unwrap().enable(&p0);
         let mut tr = self.open_trace(json!({"start": p0, "stream": true}));
         let (mut g, mut bad) = (p0.map(|x| x as f64), 0u32);
-        if writeln!(w, "{}", json!({"ok": true, "stream": true, "pos": p0})).is_err() {
+        if say(w, &json!({"ok": true, "stream": true, "pos": p0})).is_err() {
             return self.finish(Some(g), false, tr);
         }
         let mut lost = true;
@@ -354,6 +359,13 @@ impl<B: Bus + 'static> Arm<B> {
                 lost = false;
                 break;
             }
+            if req["read"] == true {
+                let Some((p, l)) = self.read() else { break };
+                if say(w, &json!({"ok": true, "pos": p, "load": l})).is_err() {
+                    break;
+                }
+                continue;
+            }
             let t: Option<Vec<f64>> = req["goal"].as_array().filter(|a| a.len() == 6).and_then(|a| a.iter().map(Value::as_f64).collect());
             let Some(t) = t else { break };
             g = std::array::from_fn(|i| g[i] + (t[i] - g[i]).clamp(-STREAM_STEP, STREAM_STEP));
@@ -361,7 +373,7 @@ impl<B: Bus + 'static> Arm<B> {
                 return tr.close(stop);
             }
             let (p, l) = self.cur.lock().unwrap().unwrap_or((p0, [0; 6]));
-            if writeln!(w, "{}", json!({"ok": true, "pos": p, "load": l})).is_err() {
+            if say(w, &json!({"ok": true, "pos": p, "load": l})).is_err() {
                 break;
             }
         }
@@ -443,7 +455,7 @@ impl<B: Bus + 'static> Arm<B> {
         let Ok(mut w) = c.try_clone() else { return };
         for line in BufReader::new(c).lines().map_while(Result::ok) {
             let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-            if writeln!(w, "{}", self.state_answer(&req)).is_err() {
+            if say(&mut w, &self.state_answer(&req)).is_err() {
                 return;
             }
         }
@@ -472,7 +484,7 @@ impl<B: Bus + 'static> Arm<B> {
             let req: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(e) => {
-                    let _ = writeln!(w, "{}", json!({"ok": false, "why": format!("json: {e}")}));
+                    let _ = say(&mut w, &json!({"ok": false, "why": format!("json: {e}")}));
                     continue;
                 }
             };
@@ -483,7 +495,7 @@ impl<B: Bus + 'static> Arm<B> {
                 let res = self.run_stream(&mut r, &mut w);
                 let _ = r.get_ref().set_read_timeout(None);
                 self.log(&format!("stream {res}"));
-                if writeln!(w, "{res}").is_err() {
+                if say(&mut w, &res).is_err() {
                     return;
                 }
                 continue;
@@ -505,7 +517,7 @@ impl<B: Bus + 'static> Arm<B> {
             };
             *self.hold_id.lock().unwrap() = None;
             self.log(&format!("move {res}"));
-            if writeln!(w, "{res}").is_err() {
+            if say(&mut w, &res).is_err() {
                 return;
             }
         }

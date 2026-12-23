@@ -5,7 +5,7 @@
 //! 꺼져도 팔은 그 자리에 토크를 켠 채 선다(`pam-arm rest` 가 내려놓는다).
 use crate::act::Obj;
 use crate::moveto::{HOVER, LIFT, REST_NEAR, UP, Way, pp, solid};
-use crate::source::{ArmAddr, REAL_ARM, StateReader, model_q, ticks};
+use crate::source::{ArmAddr, REAL_ARM, model_q, ticks};
 use kin::{Robot, V3, add, dot, norm, scale, sub};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -25,8 +25,8 @@ pam-arm rl status    which policy runs, on what, and how the last one ended
 /// 제어 주기와 학습 때의 수(시뮬 `src/task.h` · `deskfocus.h` 와 같은 값)
 const DT: f64 = 0.02;
 const ACT: [f64; 5] = [0.05, 0.05, 0.05, 0.05, 0.08];
-/// 목표가 실제 관절보다 앞서는 한계(rad). 학습은 0.2 이지만 서보 서버의 충돌 정지(80 틱 · 부하 600, 어깨 돌림은 틱마다 9.3)에 걸리지 않아야 한다
-const LEAD: f64 = 0.075;
+/// 목표가 실제 관절보다 앞서는 한계(rad), 학습과 같은 값(서보 서버의 충돌 정지 22° 안)
+const LEAD: f64 = 0.2;
 const TAN_V: f64 = 0.39040;
 const ASPECT: f64 = 4.0 / 3.0;
 /// 도달: 가운데 오차(화면 반 높이 = 1, 0.15 = 36 화소), 거리 차, 이어진 칸 수. 학습은 0.10 · −3..+5 cm: 정책이 그 안으로 가려 하고, 여기서는 물체를 잘 볼 수 있으면 됐다고 본다
@@ -445,15 +445,13 @@ fn rehearse(p: &mut Focus, q0: [f64; 6], secs: f64) -> Value {
 /// 동작 포트의 스트림으로 실제 팔을 움직인다
 fn drive(p: &mut Focus, arm: &ArmAddr, secs: f64, name: &str, label: &str) -> Result<Value, String> {
     let bad = |e: std::io::Error| format!("motion port: {e}");
-    let mut state = StateReader::connect(&arm.state).map_err(|e| e.to_string())?;
-    let q0 = model_q(&p.robot, &arm.state()?);
-    p.skip = p.touching(&q0);
     let mut w = TcpStream::connect(&arm.motion).map_err(bad)?;
     w.set_nodelay(true).ok();
     w.set_read_timeout(Some(Duration::from_secs(4))).ok();
     let mut r = BufReader::new(w.try_clone().map_err(bad)?);
     let mut ask = |m: Value| -> Result<Value, String> {
-        writeln!(w, "{m}").map_err(bad)?;
+        // 한 번에 보냄: 조각내 쓰면 받는 쪽 확인을 40 ms 기다린다
+        w.write_all(format!("{m}\n").as_bytes()).map_err(bad)?;
         let mut l = String::new();
         r.read_line(&mut l).map_err(bad)?;
         serde_json::from_str(&l).map_err(|e| e.to_string())
@@ -462,14 +460,21 @@ fn drive(p: &mut Focus, arm: &ArmAddr, secs: f64, name: &str, label: &str) -> Re
     if a["stream"] != true {
         return Err(format!("this servo server has no stream request, restart it with the new pam-arm: {a}"));
     }
+    let read = |a: &Value| -> Result<[f64; 6], String> {
+        let v: Vec<f64> = a["pos"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+        v.try_into().map_err(|_| format!("no joint positions in {a}"))
+    };
+    let ts = read(&a)?;
+    let q0 = model_q(&p.robot, &ts);
+    p.skip = p.touching(&q0);
     (p.goal, p.held) = (q0, 0);
-    let grip = state.state().map_err(|e| e.to_string())?[5];
+    let grip = ts[5];
     let (mut q_prev, mut t_prev, mut qd) = (q0, Instant::now(), [0.0; 6]);
     let (t0, mut k) = (Instant::now(), 0u32);
     let (mut why, mut done, mut view) = (None, false, Value::Null);
     while t0.elapsed().as_secs_f64() < secs {
-        let ts = state.state().map_err(|e| e.to_string())?;
-        let q = model_q(&p.robot, &std::array::from_fn(|i| ts[i]));
+        let ts = read(&ask(json!({"read": true}))?)?;
+        let q = model_q(&p.robot, &ts);
         let dt = t_prev.elapsed().as_secs_f64();
         if k > 0 && dt > 0.005 {
             qd = std::array::from_fn(|i| (q[i] - q_prev[i]) / dt);
@@ -509,8 +514,7 @@ fn drive(p: &mut Focus, arm: &ArmAddr, secs: f64, name: &str, label: &str) -> Re
     let took = t0.elapsed().as_secs_f64();
     let end = ask(json!({"end": true}))?;
     // 선 뒤에 다시 잰 화면 자리
-    let ts = state.state().map_err(|e| e.to_string())?;
-    let s = see(&p.robot, &model_q(&p.robot, &std::array::from_fn(|i| ts[i])), &p.t, &p.others);
+    let s = see(&p.robot, &model_q(&p.robot, &read(&end)?), &p.t, &p.others);
     let mut out = json!({"ok": done, "s": (took * 100.0).round() / 100.0, "hz": (k as f64 / took).round(), "view": view_json(&s), "ticks": end["pos"], "trace": end["trace"]});
     if !done {
         out["why"] = json!(why.unwrap_or(format!("not reached within {secs} s")));
