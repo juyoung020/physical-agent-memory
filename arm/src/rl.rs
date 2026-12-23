@@ -241,7 +241,7 @@ pub(crate) trait Policy {
         false
     }
     /// 팔 모델에서 돌려 볼 때: 물체에 막혀 집게가 덜 닫히게 next 를 고치고, 쥐었는지 답한다
-    fn squeeze(&self, _q: &[f64; 6], _next: &mut [f64; 6]) -> bool {
+    fn squeeze(&mut self, _q: &[f64; 6], _next: &mut [f64; 6]) -> bool {
         false
     }
 }

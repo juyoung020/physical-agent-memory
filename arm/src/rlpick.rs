@@ -5,7 +5,7 @@ use crate::act::Obj;
 use crate::rl::{ACT, LEAD, Policy, Step};
 use crate::rlgrasp::{Body, Hand, Net, Shape, observe};
 use crate::source::ticks;
-use kin::{M3, Robot, V3, add, col, mm, mtv, mv, norm, sub};
+use kin::{M3, Robot, V3, add, col, dot, mm, mtv, mv, norm, scale, sub};
 use serde_json::{Value, json};
 
 /// 학습이 시작한 자세(모델 rad)
@@ -37,6 +37,10 @@ pub(crate) struct Pick {
     robot: Robot,
     vol: kin::ArmVolume,
     t: Shape,
+    /// 집을 물체의 메시(물체 틀)
+    tris: Vec<[V3; 3]>,
+    /// 미리 돌려 볼 때 턱에 밀려 지도 자리에서 벗어난 만큼. 정책은 실물에서처럼 이를 모른다
+    slid: V3,
     /// 켤 때의 자리(미리 돌려 본 뒤 되돌린다)
     from: (V3, M3),
     others: Vec<Shape>,
@@ -60,7 +64,8 @@ impl Pick {
             return Err(format!("the object is {:.0} mm away at {:.0}°; pick was trained for {:.0} to {:.0} mm within {:.0}°", r * 1e3, a.to_degrees(), REACH.0 * 1e3, REACH.1 * 1e3, SIDE.to_degrees()));
         }
         let others = objs.iter().filter(|o| o.id != id).filter_map(|o| shape(o, COS_REST)).collect();
-        Ok(Pick { net: Net::read(net)?, robot, vol, from: (t.p, t.r), t, others, goal: HOME, last: [0.0; 6], rel: None, up: 0, stuck: [0; 5], skip: vec![] })
+        let tris = o.tris.iter().map(|f| f.map(|v| sub(v, t.p))).collect();
+        Ok(Pick { net: Net::read(net)?, robot, vol, from: (t.p, t.r), t, tris, slid: [0.0; 3], others, goal: HOME, last: [0.0; 6], rel: None, up: 0, stuck: [0; 5], skip: vec![] })
     }
     fn touching(&self, q: &[f64; 6]) -> Vec<V3> {
         let a = self.vol.at(&self.robot, q);
@@ -77,13 +82,57 @@ impl Pick {
     fn between(&self, h: &Hand) -> f64 {
         let (mut lo, mut hi) = (f64::MAX, f64::MIN);
         for p in self.points() {
-            let d = mtv(&h.grip, sub(p, h.fixed));
+            let d = mtv(&h.grip, sub(add(p, self.slid), h.fixed));
             if d[0] > -0.002 && d[0] < h.gap + 0.004 && d[1].abs() < 0.012 && d[2].abs() < 0.02 {
                 (lo, hi) = (lo.min(d[0]), hi.max(d[0]));
             }
         }
         (hi - lo).max(0.0)
     }
+    /// 두 턱 패드를 지나는 줄마다, 줄이 메시 속을 지나는 구간들(고정 턱 패드에서, m)
+    fn walls(&self, h: &Hand) -> Vec<Vec<[f64; 2]>> {
+        let local = |v: V3| mtv(&self.t.r, v);
+        let (at, x, y, z) = (local(sub(h.fixed, add(self.t.p, self.slid))), local(col(&h.grip, 0)), local(col(&h.grip, 1)), local(col(&h.grip, 2)));
+        let near: Vec<[V3; 3]> = self.tris.iter().map(|f| f.map(|v| [dot(sub(v, at), x), dot(sub(v, at), y), dot(sub(v, at), z)])).filter(|f| (1..3).all(|k| f.iter().any(|v| v[k] > -0.017) && f.iter().any(|v| v[k] < 0.009))).collect();
+        let line = |y: f64, z: f64| {
+            let mut hit: Vec<f64> = near.iter().filter_map(|f| cross(f, y, z)).collect();
+            hit.sort_by(f64::total_cmp);
+            hit.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+            hit.chunks_exact(2).map(|s| [s[0], s[1]]).filter(|s| s[1] - s[0] > 0.002).collect()
+        };
+        LINES_Y.iter().flat_map(|y| LINES_Z.map(|z| (*y, z))).map(|(y, z)| line(y, z)).collect()
+    }
+    /// 손이 `a` 에서 `b` 로 갈 때 두 턱 사이에 있던 벽을 턱이 만큼 밀고, 두 턱에 다 닿았으면 참. 미는 힘에 물체가 버티거나 넘어지는 것은 보지 않는다
+    fn shove(&mut self, a: &Hand, b: &Hand) -> bool {
+        const TOUCH: f64 = 0.002;
+        let (was, now) = (self.walls(a), self.walls(b));
+        let (mut push, mut pull, mut shut) = (0f64, 0f64, false);
+        for (was, now) in was.iter().zip(&now) {
+            for w in was.iter().filter(|w| w[0] > -TOUCH && w[1] < a.gap + TOUCH) {
+                let off = |s: &&[f64; 2]| (s[0] - w[0]).abs();
+                let Some(s) = now.iter().min_by(|x, y| off(x).total_cmp(&off(y))).filter(|s| off(s) < STEP) else { continue };
+                (push, pull) = (push.max(-s[0]), pull.max(s[1] - b.gap));
+                shut |= s[1] - s[0] > b.gap - 0.001;
+            }
+        }
+        let d = scale(col(&b.grip, 0), if push > 0.0 { push } else { -pull });
+        self.slid = add(self.slid, [d[0], d[1], 0.0]);
+        shut
+    }
+}
+
+/// 한 칸에 손이 물체에 대해 움직이는 거리의 한계(m): 다음 칸에서 같은 벽을 찾는 데 쓴다
+const STEP: f64 = 0.012;
+/// 두 턱 패드를 지나는 줄들의 자리(고정 턱 패드에서, m). z 는 손끝 쪽이 음수다
+const LINES_Y: [f64; 3] = [-0.0071, 0.0003, 0.0071];
+const LINES_Z: [f64; 4] = [-0.0161, -0.0082, 0.0003, 0.0082];
+
+/// x 축과 나란한 줄 (y, z) 이 삼각형을 지나는 x
+fn cross(f: &[V3; 3], y: f64, z: f64) -> Option<f64> {
+    let side = |a: V3, b: V3| (b[1] - a[1]) * (z - a[2]) - (b[2] - a[2]) * (y - a[1]);
+    let w = [side(f[1], f[2]), side(f[2], f[0]), side(f[0], f[1])];
+    let s = w[0] + w[1] + w[2];
+    (s != 0.0 && w.iter().all(|v| v * s >= 0.0)).then(|| (0..3).map(|i| w[i] * f[i][0]).sum::<f64>() / s)
 }
 
 impl Policy for Pick {
@@ -91,7 +140,7 @@ impl Policy for Pick {
         &self.robot
     }
     fn begin(&mut self, q: &[f64; 6]) {
-        (self.goal, self.last, self.rel, self.up, self.stuck) = (*q, [0.0; 6], None, 0, [0; 5]);
+        (self.goal, self.last, self.rel, self.up, self.stuck, self.slid) = (*q, [0.0; 6], None, 0, [0; 5], [0.0; 3]);
         (self.t.p, self.t.r) = self.from;
         self.skip = self.touching(q);
     }
@@ -149,10 +198,11 @@ impl Policy for Pick {
     fn grips(&self) -> bool {
         true
     }
-    /// 물체를 두 턱 사이에 둔 채 닫으면 그 폭에서 막힌다. 미끄러짐 · 밀림은 보지 않는다
-    fn squeeze(&self, q: &[f64; 6], next: &mut [f64; 6]) -> bool {
-        let w = self.between(&Hand::of(&self.robot, q));
-        let shut = next[5] <= q[5] && w > 0.002 && Hand::of(&self.robot, next).gap < w + 0.001;
+    /// 물체를 두 턱 사이에 둔 채 닫으면 그 폭에서 막힌다. 쥔 뒤에는 여는 명령이 올 때까지 놓치지 않는다
+    fn squeeze(&mut self, q: &[f64; 6], next: &mut [f64; 6]) -> bool {
+        let (a, b) = (Hand::of(&self.robot, q), Hand::of(&self.robot, next));
+        let (w, wall) = (self.between(&a), self.rel.is_none() && self.shove(&a, &b));
+        let shut = next[5] <= q[5] && (self.rel.is_some() || wall || w > 0.002 && b.gap < w + 0.001);
         if shut {
             next[5] = q[5];
         }
@@ -182,6 +232,44 @@ mod tests {
         for at in [[0.40, 0.0], [0.10, 0.0], [0.05, 0.25]] {
             assert!(pick(at).err().unwrap().contains("trained for"));
         }
+    }
+
+    /// 턱 틀에서 x 가 a 와 b 사이인 벽을 두고 HOME 에서 닫을 때 막힌 폭과 벽이 밀린 거리. turn = 한 칸에 받침을 돌리는 각(고정 턱이 벽 쪽으로 간다)
+    fn shut_on(a: f64, b: f64, turn: f64) -> Option<(f64, f64)> {
+        let mut p = pick([0.25, 0.0]).unwrap();
+        let h = Hand::of(&p.robot, &HOME);
+        let v = |i: usize| sub(add(h.fixed, mv(&h.grip, [[a, b][i & 1], [-0.05, 0.05][i >> 1 & 1], [-0.05, 0.05][i >> 2]])), p.t.p);
+        let faces = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+        p.tris = faces.iter().flat_map(|f| [[v(f[0]), v(f[1]), v(f[2])], [v(f[0]), v(f[2]), v(f[3])]]).collect();
+        // 성긴 점(상자)은 손에서 먼 곳에 있어 재는 데 끼지 않는다
+        let mut q = HOME;
+        while q[5] > JAW.0 {
+            let mut next = q;
+            (next[0], next[5]) = (next[0] + turn, next[5] - 0.05);
+            if p.squeeze(&q, &mut next) {
+                return Some((Hand::of(&p.robot, &q).gap, norm(p.slid)));
+            }
+            q = next;
+        }
+        None
+    }
+
+    #[test]
+    fn jaws_push_a_thin_wall_until_both_touch_it() {
+        let toward = |t: f64| {
+            let p = pick([0.25, 0.0]).unwrap();
+            let (a, b) = (Hand::of(&p.robot, &HOME), Hand::of(&p.robot, &[t, HOME[1], HOME[2], HOME[3], HOME[4], HOME[5]]));
+            dot(sub(b.fixed, a.fixed), col(&a.grip, 0)) > 0.0
+        };
+        let turn = if toward(0.01) { 0.01 } else { -0.01 };
+        for (a, turn) in [(0.0, 0.0), (0.008, 0.0), (0.02, turn), (0.004, turn)] {
+            let (w, slid) = shut_on(a, a + 0.012, turn).unwrap_or_else(|| panic!("{a} {turn}: 놓침"));
+            assert!((0.010..0.018).contains(&w), "{a} {turn}: {w}");
+            assert!(a > 0.0 || slid < 0.003, "{slid}");
+        }
+        // 턱이 통째로 박힌 덩어리와 턱 밖의 벽은 쥔 것이 아니다
+        assert_eq!(shut_on(-0.05, 0.10, 0.0), None);
+        assert_eq!(shut_on(0.10, 0.112, 0.0), None);
     }
 
     #[test]
