@@ -338,7 +338,7 @@ impl<B: Bus + 'static> Arm<B> {
     }
 
     /// 스트림 실행(모듈 설명): 줄마다 목표 하나. 답은 정착한 뒤의 것
-    fn run_stream(&self, lines: &mut impl Iterator<Item = std::io::Result<String>>, w: &mut TcpStream) -> Value {
+    fn run_stream(&self, r: &mut BufReader<TcpStream>, w: &mut TcpStream) -> Value {
         let Some((p0, _)) = self.read() else { return json!({"ok": false, "why": "read fail"}) };
         self.bus.lock().unwrap().enable(&p0);
         let mut tr = self.open_trace(json!({"start": p0, "stream": true}));
@@ -347,7 +347,7 @@ impl<B: Bus + 'static> Arm<B> {
             return self.finish(Some(g), false, tr);
         }
         let mut lost = true;
-        for line in lines.by_ref() {
+        for line in r.lines() {
             let Ok(line) = line else { break };
             let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
             if req["end"] == true {
@@ -373,7 +373,12 @@ impl<B: Bus + 'static> Arm<B> {
             }
             self.log("stream lost: hold here");
         }
-        self.finish(Some(g), false, tr)
+        let mut out = self.finish(Some(g), false, tr);
+        if lost {
+            out["ok"] = json!(false);
+            out["why"] = json!("stream lost");
+        }
+        out
     }
 
     /// 끝: 정착(팔 관절이 0.2 s 동안 3 틱 안, 1.5 s 까지; 쥐고 있으면 실행기가 계속 쥔다) · torque_off 면 토크 끔 · 답
@@ -461,8 +466,9 @@ impl<B: Bus + 'static> Arm<B> {
 
     fn h_move(&self, c: TcpStream) {
         let Ok(mut w) = c.try_clone() else { return };
-        let mut lines = BufReader::new(c).lines();
-        while let Some(Ok(line)) = lines.next() {
+        let mut r = BufReader::new(c);
+        let mut line = String::new();
+        while matches!({ line.clear(); r.read_line(&mut line) }, Ok(n) if n > 0) {
             let req: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(e) => {
@@ -472,9 +478,10 @@ impl<B: Bus + 'static> Arm<B> {
             };
             if req["stream"] == true {
                 let _ = w.set_nodelay(true);
-                let _ = w.set_read_timeout(Some(STREAM_WAIT));
-                let res = self.run_stream(&mut lines, &mut w);
-                let _ = w.set_read_timeout(None);
+                // 시간 제한은 읽는 소켓에 건다: Windows 에서는 try_clone 한 쪽에 걸면 듣지 않는다
+                let _ = r.get_ref().set_read_timeout(Some(STREAM_WAIT));
+                let res = self.run_stream(&mut r, &mut w);
+                let _ = r.get_ref().set_read_timeout(None);
                 self.log(&format!("stream {res}"));
                 if writeln!(w, "{res}").is_err() {
                     return;
@@ -625,6 +632,44 @@ mod tests {
         for ev in ["gripper_contact", "gripper_hold", "gripper_release"] {
             assert!(log.contains(ev), "{ev} 없음:\n{log}");
         }
+    }
+
+    /// 스트림에 목표 다섯 개를 보내고 `after` 를 한 뒤 끝 답을 읽는다
+    fn stream(after: impl FnOnce(&mut TcpStream)) -> (Value, Duration, [f64; 6]) {
+        let (a, ..) = arm(None, 0.0);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (b, s) = (a.clone(), l.accept().unwrap().0);
+        std::thread::spawn(move || b.h_move(s));
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut lines = BufReader::new(c.try_clone().unwrap()).lines();
+        let mut say = |c: &mut TcpStream, v: Value| -> Value {
+            writeln!(c, "{v}").unwrap();
+            serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap()
+        };
+        assert_eq!(say(&mut c, json!({"stream": true}))["stream"], true);
+        for i in 1..=5 {
+            assert_eq!(say(&mut c, json!({"goal": [2047 + 10 * i, 2047, 2047, 2047, 2047, 2400]}))["ok"], true);
+        }
+        let t = Instant::now();
+        after(&mut c);
+        let end = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        let goal = a.bus().goal;
+        (end, t.elapsed(), goal)
+    }
+
+    #[test]
+    fn stream_ends_when_told() {
+        let (end, _, goal) = stream(|c| writeln!(c, "{}", json!({"end": true})).unwrap());
+        assert_eq!(end["ok"], true, "{end}");
+        assert_eq!(goal[0], 2097.0);
+    }
+
+    #[test]
+    fn stream_stops_on_silence_while_connected() {
+        let (end, took, _) = stream(|_| {});
+        assert_eq!(end["why"], "stream lost", "{end}");
+        assert!(took >= STREAM_WAIT && took < STREAM_WAIT + Duration::from_secs(2), "{took:?}");
     }
 
     #[test]
