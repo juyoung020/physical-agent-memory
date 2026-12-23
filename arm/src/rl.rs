@@ -485,14 +485,48 @@ impl Check {
     }
 }
 
-/// 실물 관절이 명령을 따르는 빠르기: 명령이 (칸)만큼 늦게 듣고, 한 칸(20 ms)에 남은 차이의 (몫)만큼 줄어든다.
-/// 실물 스트림 두 번(2026-12-23, 치약 · 테이프)의 기록에서 잼. 늦음 없이 0.35 로 보던 때는 집게가 닫히기 전에 드는 것을 알아채지 못했다
-const FOLLOW: [(usize, f64); 6] = [(4, 0.13), (4, 0.13), (4, 0.12), (2, 0.21), (3, 0.16), (5, 0.11)];
+/// 실물 관절이 명령을 따르는 모습. 단위는 틱 · 초. 계단 · 경사 명령(76 초)과 실물 정책 두 번(치약 · 테이프)의 기록에 맞춤(2026-12-23).
+/// 정책 기록과의 차이는 3–30 틱으로, 한 칸에 남은 차이의 일정 몫만큼 간다고 볼 때(7–75 틱)의 절반쯤이다
+struct Servo {
+    /// 목표가 늦게 닿는 칸 수
+    late: usize,
+    /// 따라가는 빠르기(rad/s)
+    w: f64,
+    /// 이만큼 남으면 더 가지 않는다(서보의 I 이득이 0)
+    dead: f64,
+    /// 틱이 느는 · 주는 쪽 속도 한계
+    fast: (f64, f64),
+}
+const fn servo(late: usize, w: f64, dead: f64, up: f64, down: f64) -> Servo {
+    Servo { late, w, dead, fast: (up, down) }
+}
+const SERVO: [Servo; 6] = [
+    servo(5, 51.0, 2.0, 450.0, 674.0),
+    servo(4, 53.0, 8.0, 946.0, 532.0),
+    servo(3, 60.0, 19.0, 1100.0, 617.0),
+    servo(3, 60.0, 0.0, 991.0, 450.0),
+    servo(2, 25.0, 0.0, 1062.0, 746.0),
+    servo(5, 60.0, 18.0, 906.0, 918.0),
+];
+impl Servo {
+    /// 한 칸(DT) 뒤의 (자리, 속도)
+    fn step(&self, mut x: f64, mut v: f64, goal: f64) -> (f64, f64) {
+        const H: f64 = DT / 4.0;
+        for _ in 0..4 {
+            let e = goal - x;
+            let e = e.signum() * (e.abs() - self.dead).max(0.0);
+            v = ((v + H * self.w * self.w * e) / (1.0 + 2.0 * H * self.w)).clamp(-self.fast.1, self.fast.0);
+            x += H * v;
+        }
+        (x, v)
+    }
+}
 
 /// 팔 모델에서만 돌려 본다. 답과 지난 자세(틱)
 fn rehearse(p: &mut dyn Policy, q0: [f64; 6], secs: f64) -> (Value, Vec<[f64; 6]>) {
     let (mut q, mut qd, mut hold, mut path) = (q0, [0.0; 6], false, vec![]);
-    let mut sent = std::collections::VecDeque::from([q0; 6]);
+    let mut sent = std::collections::VecDeque::from([ticks(p.robot(), &q0); 6]);
+    let mut v = [0.0; 6];
     p.begin(&q0);
     let mut end = json!({"ok": false, "why": format!("not reached within {secs} s")});
     for k in 0..(secs / DT) as usize {
@@ -500,10 +534,19 @@ fn rehearse(p: &mut dyn Policy, q0: [f64; 6], secs: f64) -> (Value, Vec<[f64; 6]
         match p.step(&q, &qd, hold) {
             Step::Go(g) => {
                 path.push(ticks(p.robot(), &q));
-                sent.push_front(g);
+                sent.push_front(ticks(p.robot(), &g));
                 sent.truncate(6);
-                let mut next: [f64; 6] = std::array::from_fn(|i| q[i] + FOLLOW[i].1 * (sent[FOLLOW[i].0][i] - q[i]));
+                // 자리는 반올림하지 않은 틱으로
+                let now = kin::ticks_from_model(&p.robot().joint_offset, &q);
+                let mut next = now;
+                for (i, s) in SERVO.iter().enumerate() {
+                    (next[i], v[i]) = s.step(now[i], v[i], sent[s.late][i]);
+                }
+                let mut next = model_q(p.robot(), &next);
                 hold = p.squeeze(&q, &mut next);
+                if hold {
+                    v[5] = 0.0;
+                }
                 qd = std::array::from_fn(|i| (next[i] - q[i]) / DT);
                 q = next;
             }
@@ -623,6 +666,19 @@ mod tests {
     use super::*;
 
     const SIZES: [usize; 5] = [50, 128, 128, 64, 6];
+
+    /// 60 틱 계단에 실물처럼 답한다(2026-12-23 에 잰 관절마다의 끝 자리): 60 ms 까지 멈춰 있고, 280 ms 뒤 끝 자리 둘레
+    #[test]
+    fn servo_model_answers_like_the_real_arm() {
+        for (i, (s, end)) in SERVO.iter().zip([53.0, 55.0, 45.0, 53.0, 56.0, 48.0]).enumerate() {
+            let (mut x, mut v, mut path) = (0.0, 0.0, vec![]);
+            for k in 0..20 {
+                path.push(x);
+                (x, v) = s.step(x, v, if k < s.late { 0.0 } else { 60.0 });
+            }
+            assert!(path[2] < 3.0 && (path[14] - end).abs() < 8.0, "관절 {i}: {path:?}");
+        }
+    }
 
     /// 밑에 깔린 종이는 펜을 가리지 않고, 앞에 선 상자는 가린다(실물 O15 펜이 보임 0.56 으로 거절되던 것)
     #[test]

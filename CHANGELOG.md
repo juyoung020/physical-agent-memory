@@ -334,7 +334,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Fixed
 - `rest` checks its way home against the live map and goes round an object that stands in it.
-- `rl on` rehearses with the measured response of the real joints (40 to 100 ms late, 11 to 21 % of the way per 20 ms step). It now foresees a grasp that fails on the real arm because the hand lifts before the jaws have closed. An empty gripper is no longer reported as `hold`.
+- `rl on` rehearses with the measured response of the real joints (no motion for the first 60 to 80 ms, a stop short of the goal). It now foresees a grasp that fails on the real arm because the hand lifts before the jaws have closed. An empty gripper is no longer reported as `hold`.
 - The live map is written to disk every second instead of every ten, only the files that changed, so the arm tools act on what the camera has just seen.
 - An object grasped by the learned `pick` is reported to the map as held.
 - The servo server's stream never saw a grasp when the goal followed the measured gripper by a few ticks up and down, as a policy's does: it answered `hold: false` and kept the gripper at full force instead of 70 %.
