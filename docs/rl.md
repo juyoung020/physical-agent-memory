@@ -4,7 +4,7 @@
 
 | File | Skill | Success, objects it was trained on | Success, objects it had not seen |
 |---|---|---|---|
-| `focus.bin` | turn the wrist camera to an object and stop with it in the middle of the picture | 86.3 % | 81.8 % |
+| `focus.bin` | turn the wrist camera to an object and stop with it in the middle of the picture | 82.9 % | 77.6 % |
 | `pick.bin` | grasp an object and lift it 5 cm | 89.0 % | 70.5 % |
 | `place.bin` | pick an object up and set it down on another one | 72.5 % | 57.6 % |
 
