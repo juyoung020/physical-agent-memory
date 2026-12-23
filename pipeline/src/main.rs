@@ -2665,6 +2665,10 @@ fn grab(mem: &mut Memory, c: &V3) -> Option<(u32, Vec<u32>)> {
         let whole = near.iter().map(|x| x.1).find(|&id| same.iter().any(|&s| of(id).zip(of(s)).is_some_and(|(a, b)| a.n_obs > b.n_obs && holds(a, b))));
         same.extend(whole);
     }
+    // 쥔 자리를 함께 품었어도 닮지 않은 것(펜 밑의 종이 0.51)은 지금 합치지 않는다: 정말 한 물건이면 든 뒤 그 자리가 비어 합쳐진다([`Carry::parts`])
+    if let Some(main) = same.iter().copied().max_by_key(|&id| (of(id).map_or(0, |o| o.n_obs), std::cmp::Reverse(id))) {
+        same.retain(|&id| id == main || of(main).zip(of(id)).and_then(|(a, b)| maps::look_cos(a, b)).is_none_or(|c| c >= GRAB_COS));
+    }
     let more: Vec<u32> = near
         .iter()
         .map(|x| x.1)
@@ -5221,6 +5225,33 @@ mod grab_tests {
         let (id, _) = grab(&mut m, &GRIP).unwrap();
         assert_eq!(id, tape);
         assert!(m.objs.iter().any(|o| o.id == book));
+    }
+
+    /// 생김새 v 로 상자를 n 번 본 물체
+    fn looks_like(m: &mut Memory, c: V3, s: V3, n: usize, v: [f32; 2]) -> u32 {
+        // 겹친 자리에 두면 한 기록으로 들어가므로 떨어진 곳에서 본 뒤 자리만 옮김(grab 은 상자만 봄)
+        let id = seen(m, [c[0] + 0.5 * m.objs.len() as f64, c[1], c[2]], s, n);
+        let o = m.objs.iter_mut().find(|o| o.id == id).unwrap();
+        o.pos = c;
+        o.gallery = vec![maps::Rec { proto: vec![v[0], v[1]].into(), sig: None, dir: [0.0; 3], jaw: 0.0, px: 1000, z: Default::default() }];
+        id
+    }
+
+    #[test]
+    fn the_paper_under_the_pen_is_not_lifted_with_it() {
+        // 실물 1223: 펜 O16(118 회)을 쥐자 밑의 종이 조각 O10(5 회, 생김새 0.51)까지 합쳐 함께 들렸고, 놓은 자리가 책상 9 cm 아래로 나옴
+        let mut m = Memory::new(0.006, 0.04);
+        let pen = looks_like(&mut m, [0.2, 0.2, 0.020], [0.120, 0.012, 0.012], 14, [1.0, 0.0]);
+        let paper = looks_like(&mut m, [0.2, 0.2, 0.012], [0.060, 0.060, 0.016], 5, [0.51, 0.86]);
+        let (id, parts) = grab(&mut m, &[0.2, 0.2, 0.018]).unwrap();
+        assert_eq!((id, parts), (pen, vec![paper]));
+        assert!(m.objs.iter().any(|o| o.id == paper), "종이는 제자리에 남음");
+        // 닮은 조각(한 물건이 둘로 기억된 것)은 그대로 함께 듦
+        let mut m = Memory::new(0.006, 0.04);
+        let mug = looks_like(&mut m, [0.2, 0.2, 0.030], [0.060, 0.060, 0.060], 14, [1.0, 0.0]);
+        looks_like(&mut m, [0.225, 0.2, 0.032], [0.030, 0.012, 0.030], 5, [0.9, 0.43]);
+        assert_eq!(grab(&mut m, &[0.225, 0.2, 0.032]).unwrap(), (mug, vec![]));
+        assert_eq!(m.objs.len(), 1);
     }
 
     #[test]
