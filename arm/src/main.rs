@@ -36,6 +36,8 @@ mod moved;
 mod objbench;
 mod phys;
 mod quality;
+#[allow(dead_code)]
+mod rlgrasp;
 mod rscam;
 mod scan;
 mod servo;
