@@ -5,24 +5,39 @@
 | File | Skill | Success, objects it was trained on | Success, objects it had not seen |
 |---|---|---|---|
 | `focus.bin` | turn the wrist camera to an object and stop with it in the middle of the picture | 82.9 % | 77.6 % |
-| `pick.bin` | grasp an object and lift it 5 cm | 89.0 % | 70.5 % |
+| `pick.bin` | grasp an object and lift it 5 cm | not measured | 88.2 % |
 | `place.bin` | pick an object up and set it down on another one | 72.5 % | 57.6 % |
 
-All numbers are from simulation (about 6,000 episodes on training objects, 800 to 1,024 on 15 or more unseen ones). Unseen objects up to 12 cm are picked at 93 to 94 %, those over 15 cm at 34 to 38 %. None of the policies has run on the real arm yet. `pick.bin` and `place.bin` are the same network at present: the input `act` chooses (0 = pick, 1 = pick and place).
+All numbers are from simulation (about 6,000 episodes on training objects, 800 to 1,024 on 15 or more unseen ones), with the object's present pose known at every step. On the real arm the map does not change during a grasp, and it can be off. `pick.bin` was trained for that; on the same unseen objects, with the map frozen until the object is held:
+
+| Map error of the object's place | 0 cm | 1 cm | 3 cm | 5 cm |
+|---|---|---|---|---|
+| `pick.bin` | 81.5 % | 79.8 % | 69.6 % | 49.0 % |
+
+`pick` and `place` have not run on the real arm yet, and no command uses them. `place.bin` was not trained for a frozen map: 28 % with it.
 
 ## File format
 
 Little endian, no padding:
+
+`focus.bin` and `place.bin`:
 
 1. `i32 × 4`: `0x4b534544`, inputs D, number of policy weights, number of value weights
 2. `f32 × D` mean and `f32 × D` standard deviation of the inputs. The network gets `clamp((x − mean) / sd, −6, 6)`
 3. `f32 × 6`: log standard deviation of the actions (only for training)
 4. policy weights, then value weights (`f32`). Dense layers first, each stored column by column as outputs × (inputs + 1), the last input being the constant 1; ELU between layers. After them the point encoder 7 → 48 → 64
 
+`pick.bin` differs in the head and in how it takes mesh points:
+
+1. `i32 × 5`: `0x324b5344`, inputs 78, inputs only the value network sees 36, number of policy weights, number of value weights
+2. mean and standard deviation of the 78 inputs, then of the 36; the network gets the first two
+3. `f32 × 6`, policy weights and value weights as above. The point encoder is 10 → 48 → 64
+
 | | D | Dense layers |
 |---|---|---|
 | focus | 50 | 50 → 128 → 128 → 64 → 6 (the point encoder is stored but unused) |
-| pick, place | 613 | 613 + 3 × 64 encoder features → 512 → 256 → 128 → 6 |
+| place | 613 | 613 + 3 × 64 encoder features → 512 → 256 → 128 → 6 |
+| pick | 78 | 78 + 5 × 64 encoder features → 512 → 256 → 128 → 6 |
 
 The six outputs are clamped to ±1, scaled by 0.05 rad (wrist roll and gripper 0.08) and added to the joint goals at 50 Hz. A goal stays within 0.2 rad of the measured joint.
 
@@ -42,3 +57,18 @@ Lengths in metres, camera frame x right, y up, z forward, every value clamped to
 | 26–30 | wanted depth × 5, radius × 10, half height × 10, (x − 0.2) × 5, y × 5 |
 | 31–34 | viewing direction, camera height over the desk × 5 |
 | 35–49 | the three nearest objects within 30 cm: centre in the camera frame × 5, radius × 10, half height × 10 |
+
+## Inputs of `pick`
+
+`arm/src/rlgrasp.rs` on the branch `rl-grasp` computes them and is tested against the simulator. Gripper frame = the `gripper` body; the tip is the point between the finger tips.
+
+| Index | Value |
+|---|---|
+| 0–23 | joint angles, (goal − angle) × 5, joint speeds × 0.2, last action |
+| 24–38 | tip place over the desk × 5, gripper x and z axes, opening × 10, moving finger in the gripper frame × 10, height of both fingers × 10 |
+| 39–43 | likeness of the command to "pick" and to "place", softmax of the two, object held (0/1) |
+| 44–52 | target: likeness × 10, centre in the gripper frame × 8, its distances, place in the arm frame × 5 |
+| 53–65 | place to put it (zeros when picking) |
+| 66–77 | the three nearest other objects within 35 cm: likeness × 10, centre in the gripper frame × 8 |
+
+Mesh points, nine values each (place × 10 and normal in the gripper frame, thickness there, room between the fingers, how well it can be gripped), in five sets: 32 over the target, 24 at its thin parts, the 32 nearest to the tip, 16 on the place to put it, 8 on each near object. Until the object is held, its pose is the one in the map; from then on it moves with the gripper.

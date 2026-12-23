@@ -1,23 +1,29 @@
-//! 집기 · 놓기 정책(`rl/pick.bin`, `rl/place.bin`)의 관측과 신경망. 시뮬(`desk.h` 의 observe_desk, `desk.cu` 의 near_k · encode_k)과 같은 값을 낸다.
+//! 집기 · 놓기 정책(`rl/pick.bin`, `rl/place.bin`)의 관측과 신경망. 시뮬(`desk.h` 의 observe_desk · pack_point, `desk.cu` 의 build_mesh_geo · near_k · encode_k)과 같은 값을 낸다.
 //!
-//! 관측 613 개: 관절, 손끝, 지시문 유사도, 쥐었나, 고른 물체와 둘 곳의 메시 점(집게 틀), 가까운 물체 셋, 손끝에서 가까운 메시 점 32 개.
-//! 메시 점은 점 인코더(7 → 48 → 64, 묶음마다 최댓값)를 거쳐 본체에 들어간다.
+//! 관측 = 수 78 개(관절, 직전 행동, 손끝과 두 턱, 지시문 유사도, 쥐었나, 고른 물체 · 둘 곳 · 가까운 물체 셋의 자리)와
+//! 메시 점 128 개(고른 물체 32, 그중 얇은 곳 24, 손끝에서 가까운 곳 32, 둘 곳 16, 가까운 물체 셋 8 씩).
+//! 점마다 9 개: 집게 틀에서 본 자리와 법선, 두께, 벌림 여유, 쥐기 좋은 정도. 점은 점 인코더(10 → 48 → 64, 묶음마다 최댓값)를 거쳐 본체에 들어간다.
 use kin::{M3, Robot, V3, add, col, dot, mtv, mv, norm, scale, sub};
 
-pub const DIM: usize = 613;
-const RAW: usize = 421;
+pub const RAW: usize = 78;
 const PT: usize = 32;
+const THIN: usize = 24;
 const PLACE_PT: usize = 16;
 const OTHER_PT: usize = 8;
 const FAR: usize = 256;
 const F: usize = 64;
 const FH: usize = 48;
-/// 점 묶음: 관측에서 시작하는 칸, 점 수 (고른 물체, 둘 곳, 손끝에서 가까운 점)
-const SETS: [(usize, usize); 3] = [(40, PT), (241, PLACE_PT), (RAW, PT)];
-const SIZES: [usize; 5] = [DIM + 3 * F, 512, 256, 128, 6];
+const P: usize = 9;
+const SIZES: [usize; 5] = [RAW + 5 * F, 512, 256, 128, 6];
+/// 가중치 파일: 표시, 관측 수, 가치망만 쓰는 관측 수, 가중치 수 둘
+const MAGIC: i32 = 0x324b_5344;
+const PRIV: usize = 36;
 
 /// 표면 점 하나: 물체 가운데에서 본 자리와 바깥 법선
 pub type Pt = [f64; 6];
+
+/// 점과 그 자리의 두께(m), 쥐기 좋은 정도(0–1)
+pub type Geo = (Pt, f64, f64);
 
 /// 정책이 보는 물체. 점은 물체 틀(가운데가 원점)에 있고 p · r 이 지금 자세다: 쥔 물체는 집게를 따라 옮긴다
 #[derive(Clone)]
@@ -26,9 +32,15 @@ pub struct Shape {
     pub p: V3,
     pub r: M3,
     /// 고르게 떨어진 점 32 개, 앞의 것부터 성기게 덮는다
-    pub pts: Vec<Pt>,
+    pub pts: Vec<Geo>,
     /// 촘촘한 점 256 개
-    pub far: Vec<Pt>,
+    pub far: Vec<Geo>,
+    /// 얇고 옆에서 쥘 만한 점 24 개
+    pub thin: Vec<Geo>,
+    /// 물체 틀에서 가장 낮은 점의 높이
+    pub zlo: f64,
+    /// 고정된 틀이면 윗면의 높이(물체 틀)
+    pub top: Option<f64>,
     /// 지시문과의 유사도
     pub cos: f64,
 }
@@ -47,8 +59,76 @@ impl Shape {
         let p = scale(add(lo, hi), 0.5);
         let far = spread(&sample(tris, p, 4096)?, FAR);
         // 가장 먼 점 고르기는 앞부분이 곧 더 성긴 고르기다
-        Some(Shape { id, p, r: EYE, pts: far[..PT].to_vec(), far, cos })
+        Some(Shape::new(id, p, EYE, &far[..PT], &far, 0.5 * (hi[0] - lo[0]).hypot(hi[1] - lo[1]), lo[2] - p[2], None, cos))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new(id: u64, p: V3, r: M3, pts: &[Pt], far: &[Pt], rad: f64, zlo: f64, top: Option<f64>, cos: f64) -> Shape {
+        let far = thickness(far, rad);
+        let nearest = |q: &Pt| far.iter().min_by(|a, b| norm(sub(xyz(&a.0), xyz(q))).total_cmp(&norm(sub(xyz(&b.0), xyz(q))))).unwrap();
+        let pts = pts.iter().map(|q| (*q, nearest(q).1, nearest(q).2)).collect();
+        Shape { id, p, r, pts, thin: thin(&far), far, zlo, top, cos }
+    }
+}
+
+/// 점마다 마주 보는 면까지의 두께와, 두 손가락이 들어가 물 수 있는 정도
+fn thickness(v: &[Pt], rad: f64) -> Vec<Geo> {
+    let v: Vec<Pt> = v
+        .iter()
+        .map(|p| {
+            let l = norm(out(p));
+            let n = if l > 1e-6 { scale(out(p), 1.0 / l) } else { [0.0, 0.0, 1.0] };
+            [p[0], p[1], p[2], n[0], n[1], n[2]]
+        })
+        .collect();
+    let lat = (0.18 * rad.max(0.02)).clamp(0.012, 0.024);
+    v.iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let (p, n) = (xyz(a), out(a));
+            let (mut w, mut face, mut far) = (0.12, 0.0, None);
+            for (j, b) in v.iter().enumerate() {
+                let opp = -dot(n, out(b));
+                let d = sub(p, xyz(b));
+                let along = dot(d, n);
+                if j == i || opp < 0.55 || along <= 0.002 || along >= w {
+                    continue;
+                }
+                if dot(d, d) - along * along < lat.max(0.25 * along).powi(2) {
+                    (w, face, far) = (along, opp, Some(xyz(b)));
+                }
+            }
+            let good = far.map_or(0.0, |q| {
+                // 손가락이 설 자리(양쪽 바깥 4–18 mm)를 물체의 다른 곳이 막는가
+                let hit = |d: V3| {
+                    let x = dot(d, n);
+                    x > 0.004 && x < 0.018 && dot(d, d) - x * x < 0.0001
+                };
+                let blocked = v.iter().any(|k| hit(sub(xyz(k), p)) || hit(sub(q, xyz(k))));
+                ((0.065 - w) / 0.025).clamp(0.0, 1.0) * ((face - 0.55) / 0.35).clamp(0.0, 1.0) * if blocked { 0.35 } else { 1.0 }
+            });
+            (*a, w, good)
+        })
+        .collect()
+}
+
+/// 얇고 옆에서 쥘 만한 곳을 먼저, 서로 떨어지게 24 개
+fn thin(v: &[Geo]) -> Vec<Geo> {
+    let side = |g: &Geo| g.2 * (1.0 - 0.8 * g.0[5].abs());
+    let slim = |g: &Geo| (0.12 - g.1).max(0.01);
+    let best = |it: &mut dyn Iterator<Item = (usize, f64)>| it.fold((0, -1.0), |a, b| if b.1 > a.1 { b } else { a }).0;
+    let mut cur = best(&mut v.iter().map(|g| side(g) + 0.05 * slim(g)).enumerate());
+    let mut d = vec![f64::MAX; v.len()];
+    let mut used = vec![false; v.len()];
+    (0..THIN)
+        .map(|_| {
+            let g = v[cur];
+            used[cur] = true;
+            d.iter_mut().zip(v).for_each(|(d, q)| *d = d.min(norm(sub(xyz(&q.0), xyz(&g.0)))));
+            cur = best(&mut (0..v.len()).filter(|&i| !used[i]).map(|i| (i, d[i] * (0.08 + side(&v[i]) + 0.2 * slim(&v[i])))));
+            g
+        })
+        .collect()
 }
 
 /// 넓이에 비례하게 고른 표면 점 n 개. 늘 같은 점이 나오게 난수 대신 황금비 수열을 쓴다
@@ -108,72 +188,129 @@ pub struct Body {
     pub q: [f64; 6],
     pub qd: [f64; 6],
     pub goal: [f64; 6],
-    /// 집게 본체의 방향과 손끝 자리
-    pub grip: M3,
-    pub tip: V3,
+    /// 직전 행동(-1 과 1 사이로 자른 것)
+    pub last: [f64; 6],
+    pub hand: Hand,
+    /// 책상 면의 높이
+    pub desk: f64,
     pub held: bool,
     /// 지시문이 집기인가 · 놓기인가의 유사도
     pub act: [f64; 2],
 }
 
-/// 집게 본체의 방향과 손끝(시뮬 `tcp`: 집게 틀의 점, 두 손가락 끝 사이) 자리
-pub fn grip_frame(robot: &Robot, q: &[f64; 6]) -> (M3, V3) {
-    let w = robot.frames(q)[robot.body_index("gripper").expect("no gripper body")];
-    (w.r, add(w.p, mv(&w.r, [0.0046, -0.0002, -0.0920])))
+/// 집게: 본체의 방향, 손끝(두 손가락 끝 사이), 두 손가락 안쪽 면의 가운데, 벌림
+#[derive(Clone, Copy)]
+pub struct Hand {
+    pub grip: M3,
+    pub tip: V3,
+    pub fixed: V3,
+    pub moving: V3,
+    pub gap: f64,
 }
 
-/// 관측 613 개. place = 둘 곳과 그 유사도(집기면 None), others = 나머지 물체
-pub fn observe(b: &Body, t: &Shape, place: Option<(&Shape, f64)>, others: &[&Shape]) -> Vec<f64> {
-    let mut o: Vec<f64> = Vec::with_capacity(DIM);
-    let see = |p: V3| mtv(&b.grip, sub(p, b.tip));
+impl Hand {
+    pub fn of(robot: &Robot, q: &[f64; 6]) -> Hand {
+        let w = robot.frames(q);
+        let at = |name: &str, p: V3| {
+            let b = w[robot.body_index(name).unwrap_or_else(|| panic!("no {name} body"))];
+            (b.r, add(b.p, mv(&b.r, p)))
+        };
+        let (grip, tip) = at("gripper", [0.0046, -0.0002, -0.0920]);
+        let fixed = at("gripper", [-0.0079, -0.0002, -0.0842]).1;
+        let moving = at("moving_jaw_so101_v1", [-0.0123, -0.0609, 0.0192]).1;
+        Hand { grip, tip, fixed, moving, gap: dot(sub(moving, fixed), col(&grip, 0)).clamp(0.0, 0.12) }
+    }
+}
+
+/// 신경망에 넣는 것
+pub struct Seen {
+    pub raw: Vec<f64>,
+    /// 점 묶음 다섯, 점마다 9 개. 빈 묶음은 0 으로 찬다
+    pub sets: [Vec<[f64; P]>; 5],
+}
+
+enum Role {
+    Target,
+    Place,
+    Other,
+}
+
+/// place = 둘 곳과 그 유사도(집기면 None), others = 나머지 물체
+pub fn observe(b: &Body, t: &Shape, place: Option<(&Shape, f64)>, others: &[&Shape]) -> Seen {
+    let h = &b.hand;
+    let mut o: Vec<f64> = Vec::with_capacity(RAW);
+    let see = |p: V3| mtv(&h.grip, sub(p, h.tip));
     let by = |v: V3, s: f64| v.map(|x| x * s);
+    let clip = |v: f64| if v.is_finite() { v.clamp(-5.0, 5.0) } else { 0.0 };
     o.extend(b.q);
     o.extend((0..6).map(|i| (b.goal[i] - b.q[i]) * 5.0));
     o.extend(b.qd.map(|v| v * 0.2));
-    o.extend(by([b.tip[0] - 0.2, b.tip[1], b.tip[2]], 5.0));
-    o.extend(col(&b.grip, 0));
-    o.extend(col(&b.grip, 2));
+    o.extend(b.last);
+    o.extend(by([h.tip[0] - 0.2, h.tip[1], h.tip[2] - b.desk], 5.0));
+    o.extend(col(&h.grip, 0));
+    o.extend(col(&h.grip, 2));
+    o.push(h.gap * 10.0);
+    o.extend(by(see(h.moving), 10.0));
+    o.extend([(h.fixed[2] - b.desk) * 10.0, (h.moving[2] - b.desk) * 10.0]);
     let s = 1.0 / (1.0 + ((b.act[1] - b.act[0]) / 0.03).exp());
     o.extend([b.act[0], b.act[1], s, 1.0 - s, f64::from(u8::from(b.held))]);
-    let thing = |o: &mut Vec<f64>, w: &Shape, cos: f64, n: usize| {
+    // 물체 하나: 유사도, 집게 틀에서 본 자리와 거리, 팔 틀 자리, 높이
+    let thing = |o: &mut Vec<f64>, w: &Shape, cos: f64, z: f64| {
         let r = see(w.p);
         o.push(cos * 10.0);
         o.extend(by(r, 8.0));
-        o.extend([r[0].hypot(r[1]) * 8.0, norm(r) * 8.0, (w.p[0] - 0.2) * 5.0, w.p[1] * 5.0]);
-        for p in &w.pts[..n] {
-            o.extend(by(see(add(w.p, mv(&w.r, xyz(p)))), 10.0));
-            o.extend(mtv(&b.grip, mv(&w.r, out(p))));
-        }
+        o.extend([r[0].hypot(r[1]) * 8.0, norm(r) * 8.0, (w.p[0] - 0.2) * 5.0, w.p[1] * 5.0, z * 5.0]);
     };
-    thing(&mut o, t, t.cos, PT);
+    thing(&mut o, t, t.cos, t.p[2] - b.desk);
     o.push(f64::from(u8::from(place.is_some())));
     match place {
-        Some((w, cos)) => thing(&mut o, w, cos, PLACE_PT),
-        None => o.resize(o.len() + 8 + 6 * PLACE_PT, 0.0),
+        Some((w, cos)) => {
+            let high = w.pts.iter().map(|p| mv(&w.r, xyz(&p.0))[2]).fold(f64::MIN, f64::max);
+            let top = w.p[2] + w.top.unwrap_or(high) - b.desk;
+            thing(&mut o, w, cos, top);
+            o.extend([(w.p[0] - t.p[0]) * 8.0, (w.p[1] - t.p[1]) * 8.0, (t.p[2] + t.zlo - b.desk - top) * 8.0]);
+        }
+        None => o.resize(o.len() + 12, 0.0),
     }
     // 손끝에서 35 cm 안의 가까운 물체 셋
-    let mut near: Vec<(f64, &&Shape)> = others.iter().map(|w| (norm(sub(w.p, b.tip)), w)).filter(|w| w.0 < 0.35).collect();
+    let mut near: Vec<(f64, &&Shape)> = others.iter().map(|w| (norm(sub(w.p, h.tip)), w)).filter(|w| w.0 < 0.35).collect();
     near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    near.truncate(3);
     for k in 0..3 {
         match near.get(k) {
             Some((_, w)) => {
                 o.push(w.cos * 10.0);
                 o.extend(by(see(w.p), 8.0));
-                w.pts[..OTHER_PT].iter().for_each(|p| o.extend(by(see(add(w.p, mv(&w.r, xyz(p)))), 8.0)));
             }
-            None => o.resize(o.len() + 4 + 3 * OTHER_PT, 0.0),
+            None => o.resize(o.len() + 4, 0.0),
         }
     }
     debug_assert_eq!(o.len(), RAW);
-    // 고른 물체의 촘촘한 점 가운데 손끝에서 가까운 것부터
-    let mut far: Vec<(f64, V3, V3)> = t.far.iter().map(|p| (see(add(t.p, mv(&t.r, xyz(p)))), p)).map(|(a, p)| (dot(a, a), a, mtv(&b.grip, mv(&t.r, out(p))))).collect();
+
+    let point = |w: &Shape, g: &Geo, role: &Role| -> [f64; P] {
+        let (at, n) = (add(w.p, mv(&w.r, xyz(&g.0))), mv(&w.r, out(&g.0)));
+        let (a, m) = (see(at), mtv(&h.grip, n));
+        let high = ((at[2] - b.desk) * 5.0).clamp(-1.0, 3.0);
+        let (x, y) = match role {
+            Role::Target => (((h.gap - g.1) / 0.05).clamp(-1.0, 1.0), g.2 * (1.0 - 0.8 * n[2].abs())),
+            Role::Place => (high, n[2].max(0.0)),
+            Role::Other => (high, (1.0 - norm(a) / 0.15).clamp(0.0, 1.0)),
+        };
+        [a[0] * 10.0, a[1] * 10.0, a[2] * 10.0, m[0], m[1], m[2], (g.1 / 0.062).clamp(0.0, 2.0), x, y].map(clip)
+    };
+    let all = |w: &Shape, v: &[Geo], role: Role| v.iter().map(|g| point(w, g, &role)).collect::<Vec<_>>();
+    let mut far: Vec<(f64, &Geo)> = t.far.iter().map(|g| (norm(see(add(t.p, mv(&t.r, xyz(&g.0))))), g)).collect();
     far.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (_, a, m) in &far[..PT] {
-        o.extend(by(*a, 10.0));
-        o.extend(m);
-    }
-    o.iter_mut().for_each(|v| *v = if v.is_finite() { v.clamp(-5.0, 5.0) } else { 0.0 });
-    o
+    let mut rest: Vec<[f64; P]> = near.iter().flat_map(|(_, w)| all(w, &w.pts[..OTHER_PT], Role::Other)).collect();
+    rest.resize(3 * OTHER_PT, [0.0; P]);
+    let sets = [
+        all(t, &t.pts, Role::Target),
+        all(t, &t.thin, Role::Target),
+        far[..PT].iter().map(|(_, g)| point(t, g, &Role::Target)).collect(),
+        place.map_or(vec![[0.0; P]; PLACE_PT], |(w, _)| all(w, &w.pts[..PLACE_PT], Role::Place)),
+        rest,
+    ];
+    Seen { raw: o.into_iter().map(clip).collect(), sets }
 }
 
 /// 정책 하나: 입력 정규화, 본체(ELU 층, 열 우선, 끝 입력은 치우침 1), 점 인코더
@@ -187,32 +324,33 @@ pub struct Net {
 impl Net {
     pub fn read(b: &[u8]) -> Result<Net, String> {
         let int = |i: usize| b.get(4 * i..4 * i + 4).map(|x| i32::from_le_bytes(x.try_into().unwrap()));
-        let (Some(0x4b53_4544), Some(dim), Some(np), Some(nv)) = (int(0), int(1), int(2), int(3)) else { return Err("정책 파일이 아님".into()) };
-        let enc = 7 * FH + (FH + 1) * F;
+        let (Some(MAGIC), Some(raw), Some(prv), Some(np), Some(nv)) = (int(0), int(1), int(2), int(3), int(4)) else { return Err("정책 파일이 아님".into()) };
+        let enc = (P + 1) * FH + (FH + 1) * F;
         let want = SIZES.windows(2).map(|w| (w[0] + 1) * w[1]).sum::<usize>() + enc;
-        if dim != DIM as i32 || np != want as i32 || nv < 0 || b.len() != 16 + 4 * (2 * DIM + 6 + want + nv as usize) {
-            return Err(format!("정책 크기가 다름: 입력 {dim} · 가중치 {np} (맞는 값 {DIM} · {want})"));
+        let skip = 2 * (RAW + PRIV) + 6;
+        if raw != RAW as i32 || prv != PRIV as i32 || np != want as i32 || nv < 0 || b.len() != 20 + 4 * (skip + want + nv as usize) {
+            return Err(format!("정책 크기가 다름: 입력 {raw} · 가중치 {np} (맞는 값 {RAW} · {want})"));
         }
-        let f: Vec<f32> = b[16..].chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect();
+        let f: Vec<f32> = b[20..].chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect();
         if f.iter().any(|x| !x.is_finite()) {
             return Err("정책에 유한하지 않은 값".into());
         }
-        let mut at = 2 * DIM + 6;
+        let mut at = skip;
         let mut take = |n: usize| {
             at += n;
             f[at - n..at].to_vec()
         };
         let layers = SIZES.windows(2).map(|w| take((w[0] + 1) * w[1])).collect();
-        Ok(Net { mu: f[..DIM].to_vec(), sd: f[DIM..2 * DIM].to_vec(), layers, enc: take(enc) })
+        Ok(Net { mu: f[..RAW].to_vec(), sd: f[RAW..2 * RAW].to_vec(), layers, enc: take(enc) })
     }
 
     /// 점 묶음 하나의 특징 64 개
-    fn encode(&self, x: &[f64], o: &mut Vec<f32>) {
-        let (a, b) = self.enc.split_at(7 * FH);
+    fn encode(&self, x: &[[f64; P]], o: &mut Vec<f32>) {
+        let (a, b) = self.enc.split_at((P + 1) * FH);
         let mut top = [f32::MIN; F];
-        for p in x.chunks_exact(6) {
+        for p in x {
             let h: [f32; FH] = std::array::from_fn(|k| {
-                let v = a[k + 6 * FH] + (0..6).map(|c| a[k + c * FH] * p[c] as f32).sum::<f32>();
+                let v = a[k + P * FH] + (0..P).map(|c| a[k + c * FH] * p[c] as f32).sum::<f32>();
                 if v < 0.0 { v.exp() - 1.0 } else { v }
             });
             for (f, t) in top.iter_mut().enumerate() {
@@ -223,10 +361,9 @@ impl Net {
     }
 
     /// 관측 → 행동 6 개(자르기 전)
-    pub fn run(&self, x: &[f64]) -> [f64; 6] {
-        // 가까운 점은 순서가 바뀌므로 인코더로만 들어간다
-        let mut a: Vec<f32> = (0..DIM).map(|i| if i < RAW { ((x[i] as f32 - self.mu[i]) / self.sd[i]).clamp(-6.0, 6.0) } else { 0.0 }).collect();
-        SETS.iter().for_each(|&(at, n)| self.encode(&x[at..at + 6 * n], &mut a));
+    pub fn run(&self, x: &Seen) -> [f64; 6] {
+        let mut a: Vec<f32> = (0..RAW).map(|i| ((x.raw[i] as f32 - self.mu[i]) / self.sd[i]).clamp(-6.0, 6.0)).collect();
+        x.sets.iter().for_each(|s| self.encode(s, &mut a));
         for (l, w) in self.layers.iter().enumerate() {
             let m = SIZES[l + 1];
             a.push(1.0);
@@ -262,30 +399,28 @@ mod tests {
         }
     }
 
-    /// 시뮬이 뽑은 여덟 판(집기 넷, 놓기 넷; 쥔 것과 안 쥔 것)의 관측과 행동이 같다
+    /// 시뮬이 뽑은 네 판(쥔 것과 안 쥔 것)의 관측과 행동이 같다
     #[test]
     fn same_as_the_simulator() {
         let robot = kin::load(&kin::robot_xml()).unwrap();
         let net = Net::read(&std::fs::read(kin::find_data("rl/pick.bin").unwrap()).unwrap()).unwrap();
         let mut c = Cut(include_bytes!("../testdata/grasp_obs.bin"));
-        let (n, dim) = (c.int(), c.int());
-        assert_eq!((n, dim), (8, DIM));
-        for case in 0..n {
-            let (no, tgt, plc, act, held) = (c.int(), c.int(), c.int(), c.int(), c.int());
-            let (q, qd, goal, cos_act, [cos_p], cos) = (c.f::<6>(), c.f::<6>(), c.f::<6>(), c.f::<2>(), c.f::<1>(), c.f::<8>());
-            let mut all: Vec<Shape> = (0..no)
+        assert_eq!((c.int(), c.int()), (4, RAW));
+        for case in 0..4 {
+            let (no, tgt, plc, act, held, [desk]) = (c.int(), c.int(), c.int(), c.int(), c.int(), c.f::<1>());
+            let (q, qd, goal, last, cos_act, [cos_p], cos) = (c.f::<6>(), c.f::<6>(), c.f::<6>(), c.f::<6>(), c.f::<2>(), c.f::<1>(), c.f::<8>());
+            let all: Vec<Shape> = (0..no)
                 .map(|i| {
-                    let w = c.f::<7>();
-                    Shape { id: i as u64, p: [w[0], w[1], w[2]], r: kin::quat_mat([w[3], w[4], w[5], w[6]]), pts: c.pts(PT), far: vec![], cos: cos[i] }
+                    let (w, pts, [rad, zlo, top], far) = (c.f::<7>(), c.pts(PT), c.f::<3>(), c.pts(FAR));
+                    Shape::new(i as u64, [w[0], w[1], w[2]], kin::quat_mat([w[3], w[4], w[5], w[6]]), &pts, &far, rad, zlo, (top >= 0.0).then_some(top), cos[i])
                 })
                 .collect();
-            all[tgt].far = c.pts(FAR);
-            let (x, a) = (c.f::<DIM>(), c.f::<6>());
-            let b = Body { q, qd, goal, grip: grip_frame(&robot, &q).0, tip: grip_frame(&robot, &q).1, held: held == 1, act: cos_act };
+            let (x, a) = (c.f::<RAW>(), c.f::<6>());
+            let b = Body { q, qd, goal, last, hand: Hand::of(&robot, &q), desk, held: held == 1, act: cos_act };
             let others: Vec<&Shape> = all.iter().filter(|o| o.id != tgt as u64 && (act == 0 || o.id != plc as u64)).collect();
             let y = observe(&b, &all[tgt], (act == 1).then(|| (&all[plc], cos_p)), &others);
-            for i in 0..DIM {
-                assert!((x[i] - y[i]).abs() < 2e-3, "판 {case} 관측 {i}: 시뮬 {} 여기 {}", x[i], y[i]);
+            for i in 0..RAW {
+                assert!((x[i] - y.raw[i]).abs() < 2e-3, "판 {case} 관측 {i}: 시뮬 {} 여기 {}", x[i], y.raw[i]);
             }
             let r = net.run(&y);
             for i in 0..6 {
@@ -302,13 +437,14 @@ mod tests {
         let tris: Vec<[V3; 3]> = faces.iter().flat_map(|f| [[v(f[0]), v(f[1]), v(f[2])], [v(f[0]), v(f[2]), v(f[3])]]).collect();
         let s = Shape::from_tris(1, &tris, 0.0).unwrap();
         assert!(norm(sub(s.p, [0.125, 0.01, 0.015])) < 1e-9);
-        assert_eq!((s.pts.len(), s.far.len()), (PT, FAR));
+        assert_eq!((s.pts.len(), s.thin.len(), s.far.len()), (PT, THIN, FAR));
         let half = [0.025, 0.01, 0.015];
-        for p in &s.far {
+        for (p, w, _) in &s.far {
+            assert!(*w > 0.019 && *w < 0.0501, "두께 {w}");
             assert!((0..3).any(|k| (p[k].abs() - half[k]).abs() < 1e-9 && p[3 + k] * p[k] > 0.0), "{p:?}");
         }
         for k in 0..3 {
-            assert!(s.pts.iter().any(|p| p[k] > 0.8 * half[k]) && s.pts.iter().any(|p| p[k] < -0.8 * half[k]));
+            assert!(s.pts.iter().any(|p| p.0[k] > 0.8 * half[k]) && s.pts.iter().any(|p| p.0[k] < -0.8 * half[k]));
         }
         assert!(Shape::from_tris(1, &[], 0.0).is_none());
     }
