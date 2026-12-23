@@ -25,6 +25,9 @@ const HELD_TICK: f64 = 1358.0;
 /// 쥐었다는 신호 없이 집게가 이 틱 아래에 이만큼(칸) 머물면 빈손으로 닫은 것이다. 정책은 물체를 켤 때 본 자리로만 알아 스스로 다시 찾지 못하므로 끝내고 다시 보게 한다
 const EMPTY_TICK: f64 = 1362.0;
 const EMPTY_N: u32 = 8;
+/// 쥐었다는 신호 없이 이 틱 아래까지 닫았다가 이만큼(틱) 다시 열어도 빈손이다. 실물에서 놓친 네 판은 모두 1359–1395 까지 닫았다가 1.4–1.6 초에 다시 열었고, 든 두 판은 한 번도 다시 열지 않았다. 가상 팔에서는 1454 에서 다시 열고 바로 든 판이 있다
+const SHUT_TICK: f64 = 1400.0;
+const REOPEN: f64 = 40.0;
 /// 쥔 뒤 집게가 이만큼(틱) 더 닫히면 물체가 빠져나간 것이다. 가상 팔에서 들린 판은 22 틱까지, 빠져나간 판은 144 틱부터였다
 const SLIP: f64 = 100.0;
 /// 성공으로 세는 동안(LIFT_N 칸) 집게가 이보다(틱) 더 닫히면 미끄러지는 중이라 처음부터 다시 센다
@@ -62,6 +65,8 @@ pub(crate) struct Pick {
     pinch: Option<f64>,
     /// 빈손으로 닫혀 있은 칸 수
     empty: u32,
+    /// 쥐지 않은 채 집게가 가장 많이 닫힌 틱
+    low_grip: f64,
     /// 관절마다 밀어도 안 움직인 칸 수
     stuck: [u32; 5],
     skip: Vec<V3>,
@@ -78,7 +83,7 @@ impl Pick {
         }
         let others = objs.iter().filter(|o| o.id != id).filter_map(|o| shape(o, COS_REST)).collect();
         let tris = o.tris.iter().map(|f| f.map(|v| sub(v, t.p))).collect();
-        Ok(Pick { net: Net::read(net)?, robot, vol, from: (t.p, t.r), t, tris, slid: [0.0; 3], others, goal: HOME, last: [0.0; 6], rel: None, up: 0, up_at: 0.0, pinch: None, empty: 0, stuck: [0; 5], skip: vec![] })
+        Ok(Pick { net: Net::read(net)?, robot, vol, from: (t.p, t.r), t, tris, slid: [0.0; 3], others, goal: HOME, last: [0.0; 6], rel: None, up: 0, up_at: 0.0, pinch: None, empty: 0, low_grip: f64::MAX, stuck: [0; 5], skip: vec![] })
     }
     fn touching(&self, q: &[f64; 6]) -> Vec<V3> {
         let a = self.vol.at(&self.robot, q);
@@ -153,7 +158,7 @@ impl Policy for Pick {
         &self.robot
     }
     fn begin(&mut self, q: &[f64; 6]) {
-        (self.goal, self.last, self.rel, self.up, self.empty, self.stuck, self.slid) = (*q, [0.0; 6], None, 0, 0, [0; 5], [0.0; 3]);
+        (self.goal, self.last, self.rel, self.up, self.empty, self.low_grip, self.stuck, self.slid) = (*q, [0.0; 6], None, 0, 0, f64::MAX, [0; 5], [0.0; 3]);
         (self.t.p, self.t.r) = self.from;
         self.skip = self.touching(q);
     }
@@ -177,8 +182,7 @@ impl Policy for Pick {
             self.rel = None;
         }
         let grip = ticks(&self.robot, q)[5];
-        self.empty = if !hold && grip < EMPTY_TICK { self.empty + 1 } else { 0 };
-        if self.empty >= EMPTY_N {
+        if self.empty >= EMPTY_N || self.low_grip < SHUT_TICK && grip > self.low_grip + REOPEN {
             return Step::Stop("the jaws closed on nothing: look at the object again, then turn pick on again".into());
         }
         if !(hold && self.low() > LIFT) {
@@ -216,13 +220,16 @@ impl Policy for Pick {
         let d = self.points().map(|p| norm(sub(p, h.tip))).fold(f64::MAX, f64::min);
         json!({"tip_to_object_mm": (d * 1e3).round(), "lifted_mm": (self.low().max(0.0) * 1e3).round(), "tip_over_desk_mm": ((h.tip[2] - kin::DESK_Z) * 1e3).round(), "grip_ticks": ticks(&self.robot, q)[5].round()})
     }
+    /// 빈손으로 닫았는지도 여기서 센다. 미리 돌려 볼 때는 부르지 않는다: 그때의 쥠은 어림이라 빈손으로 치면 들 수 있는 것까지 막는다
     fn holds(&mut self, q: &[f64; 6], says: bool) -> bool {
+        let t = ticks(&self.robot, q)[5];
         if !says {
             self.pinch = None;
-            return false;
         }
-        let t = ticks(&self.robot, q)[5];
-        t > HELD_TICK && t > *self.pinch.get_or_insert(t) - SLIP
+        let held = says && t > HELD_TICK && t > *self.pinch.get_or_insert(t) - SLIP;
+        self.empty = if !held && t < EMPTY_TICK { self.empty + 1 } else { 0 };
+        self.low_grip = if held { f64::MAX } else { self.low_grip.min(t) };
+        held
     }
     fn grips(&self) -> bool {
         true
@@ -315,16 +322,29 @@ mod tests {
     #[test]
     fn gives_up_when_the_jaws_close_on_nothing() {
         let mut p = pick([0.25, 0.0]).unwrap();
-        let at = |t: f64| -> [f64; 6] { std::array::from_fn(|i| if i == 5 { kin::model_from_ticks(&p.robot.joint_offset, &[t; 6])[5] } else { HOME[i] }) };
+        let zero = p.robot.joint_offset.clone();
+        let at = |t: f64| -> [f64; 6] { std::array::from_fn(|i| if i == 5 { kin::model_from_ticks(&zero, &[t; 6])[5] } else { HOME[i] }) };
         let (shut, pen) = (at(1359.0), at(1369.0));
         let mut run = |q: &[f64; 6], hold: bool, n: u32| {
             p.begin(q);
-            (0..n).find_map(|_| if let Step::Stop(why) = p.step(q, &[1.0; 6], hold) { Some(why) } else { None })
+            (0..n).find_map(|_| {
+                let held = p.holds(q, hold);
+                if let Step::Stop(why) = p.step(q, &[1.0; 6], held) { Some(why) } else { None }
+            })
         };
         assert!(run(&shut, false, EMPTY_N).unwrap().contains("closed on nothing"));
         assert_eq!(run(&shut, false, EMPTY_N - 1), None);
         assert_eq!(run(&shut, true, 3 * EMPTY_N), None);
         assert_eq!(run(&pen, false, 3 * EMPTY_N), None);
+        // 닫았다가 다시 연다: 쥔 적이 없으면 끝낸다. 넓게 열린 채 여닫는 것과 쥔 동안의 흔들림은 아니다
+        let mut reopen = |low: f64, high: f64, hold: bool| {
+            p.begin(&HOME);
+            p.holds(&at(low), hold);
+            let held = p.holds(&at(high), hold);
+            matches!(p.step(&at(high), &[1.0; 6], held), Step::Stop(w) if w.contains("closed on nothing"))
+        };
+        assert!(reopen(1359.0, 1410.0, false) && reopen(1395.0, 1440.0, false));
+        assert!(!reopen(1395.0, 1430.0, false) && !reopen(1454.0, 1510.0, false) && !reopen(1395.0, 1440.0, true));
     }
 
     #[test]

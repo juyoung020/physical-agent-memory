@@ -12,7 +12,7 @@ All success rates are from simulation. `focus.bin` reaches 82.9 % of the objects
 
 `pick.bin` and `place.bin` were trained for what differs on the real arm: the map does not change until the object is held, it can be off, and the joints answer late and slowly (a response fitted to steps measured on the real arm, varied from episode to episode; gripper closing limit 550 to 918 ticks/s). On 19 and 15 objects they had not seen (1,024 and 800 episodes) under these conditions:
 
-When the jaws stay shut on nothing for 0.16 s, `rl on pick` ends and says so. The policy knows the object only from the place it had when the policy was turned on, so look at the object again before the next try.
+When the jaws stay shut on nothing for 0.16 s, or close below 1400 ticks and open again without having held anything, `rl on pick` ends and says so. All four recorded misses on the real arm end this way by 1.6 s; both recorded successes do not. On the twin arm it lifts 7 of 16 objects in one call instead of 9, because two that it lifted at its second try now end at the first. The policy knows the object only from the place it had when the policy was turned on, so look at the object again before the next try.
 
 | Map error of the object's place | 0 cm | 1 cm | 3 cm |
 |---|---|---|---|
