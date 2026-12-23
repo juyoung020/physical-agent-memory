@@ -232,9 +232,16 @@ const COVER_S: f64 = 10.0;
 #[derive(Clone)]
 pub struct Settle {
     until: f64,
+    /// 찾는 거리(m)
+    reach: f64,
 }
 /// 놓은 물체를 본 장면에 맞추는 기간(초)
 const SETTLE_S: f64 = 60.0;
+/// 집게가 들어왔던 물체가 밀렸을 수 있는 거리(m; 실물에서 헛집기 한 번이 테이프를 6 cm 밀었다) · 집게 끝이 물체 상자에 든 것으로 보는 여유(m) ·
+/// 가로가 이보다 큰 것(책상 덮은 종이 · 화면)은 밀리지 않는 것으로 본다(m)
+const TOUCH_REACH: f64 = 0.08;
+const TOUCH_M: f64 = 0.012;
+const TOUCH_MAX: f64 = 0.25;
 /// 놓은 물체로 볼 생김새 코사인 하한
 const SETTLE_COS: f32 = 0.4;
 /// 맞추기를 기다리는 물체에 합쳐져도 되는 조각의 점 수(쥔 순간 모습의 점 수에 대한 몫)
@@ -1644,11 +1651,28 @@ impl Memory {
         let o = &mut self.objs[i];
         o.state = "seen";
         o.carry = None;
-        o.settle = Some(Settle { until: self.now + SETTLE_S });
+        o.settle = Some(Settle { until: self.now + SETTLE_S, reach: crate::settle::SHIFT });
         (o.absent, o.absent_cam, o.absent_spread) = (0.0, None, false);
         // 옛 자리에서 본 시점은 새 자리와 맞지 않음: 버리고 다시 모음
         o.views.clear();
         Some(carry_delta(&g0.at, &o.pose))
+    }
+
+    /// 집게 끝 자리들 tips(세계)가 물체 상자에 들어왔다: 밀렸을 수 있으니 닿기 전 모습을 몸으로 굳히고, 다음에 제대로 본 자리에 다시 맞춘다.
+    /// 그대로 두면 밀린 자리의 점이 옛 자리에 덧쌓여 두 개가 겹친 물체가 되고, 다음 집기가 빈 자리로 간다(실물 2026-12-24 테이프)
+    pub fn touched(&mut self, tips: &[V3]) {
+        for i in 0..self.objs.len() {
+            let o = &self.objs[i];
+            if o.settle.is_some() || o.carry.is_some() || o.off_desk() || o.n_obs < MERGE_OBS || o.extent[0].max(o.extent[1]) > TOUCH_MAX {
+                continue;
+            }
+            let inside = |p: &V3| (0..2).all(|k| (p[k] - o.pos[k]).abs() < o.extent[k] / 2.0 + TOUCH_M) && p[2] < o.pos[2] + o.extent[2] / 2.0 + TOUCH_M;
+            if tips.iter().any(inside) {
+                common::info!("집게가 물체 O{} 자리에 들어옴: 다음에 본 자리로 다시 맞춤", o.id);
+                self.own_frame(i);
+                self.objs[i].settle = Some(Settle { until: f64::INFINITY, reach: TOUCH_REACH });
+            }
+        }
     }
 
     /// 맞추기를 기다리는 놓은 물체가 있나
@@ -1679,8 +1703,13 @@ impl Memory {
             }
             // 다른 물체의 관측: 멀거나 생김새가 어긋남
             let away = (c[0] - o.pos[0]).hypot(c[1] - o.pos[1]);
-            if away > 0.5 * o.extent[0].hypot(o.extent[1]) {
+            let reach = o.settle.as_ref().map_or(0.0, |s| s.reach);
+            if away > (0.5 * o.extent[0].hypot(o.extent[1])).max(reach) {
                 continue;
+            }
+            // 밀렸을 수 있는 물체는 팔이 비켜 다시 볼 때부터 시간을 센다
+            if let Some(s) = o.settle.as_mut().filter(|s| s.until.is_infinite()) {
+                s.until = t + SETTLE_S;
             }
             let cos = look.and_then(|l| l.proto.as_deref()).and_then(|p| gallery_cos(o, p));
             // 맞춰 볼 때마다 한 줄: 끝내 못 맞춘 물체의 까닭을 기록만으로 알 수 있게
@@ -1691,7 +1720,7 @@ impl Memory {
             }
             // 몸의 칸을 지금 자세로, 받은 점 수와 함께
             let car: Vec<(V3, f64)> = o.body.iter().flat_map(|b| b.cells.values()).filter(|v| v.n > 0).map(|v| (apply(&o.pose, &mean(v)), v.n as f64)).collect();
-            let (fit, tried) = crate::settle::fit(&car, &obs, &vis);
+            let (fit, tried) = crate::settle::fit_in(&car, &obs, &vis, reach);
             let (r, t, yaw) = match fit {
                 crate::settle::Fit::Poor => {
                     common::info!("{head} 거절, {} | {tried}", tried.why);
@@ -4272,6 +4301,42 @@ mod tests {
                 assert_eq!(up(&mut m, &pb, 0.95), b);
             }
             assert_eq!(m.merge_pass_with(&|id| Some(if id == a { at_cos(1.0) } else { at_cos(0.95) })), want, "틈 {gap}");
+        }
+    }
+
+    /// 집게가 들어간 고리(테이프)가 6 cm 밀림: 밀린 뒤 제대로 본 장면에서 통째로 옮겨 가고 고리는 하나로 남는다. 닿지 않은 물체는 그대로
+    #[test]
+    fn an_object_the_gripper_pushed_moves_as_a_whole() {
+        let ring = |c: [f64; 2]| -> Vec<(V3, [u8; 3])> {
+            (0..120).flat_map(|i| (0..4).flat_map(move |r| (0..6).map(move |z| {
+                let (s, k) = (i as f64 * std::f64::consts::TAU / 120.0).sin_cos();
+                let r = 0.038 + 0.003 * r as f64;
+                ([c[0] + r * k, c[1] + r * s, -0.012 + 0.009 * z as f64], [200u8; 3])
+            }))).collect()
+        };
+        let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
+        let (a, b) = ([0.244, 0.049], [0.305, 0.060]);
+        for touch in [true, false] {
+            let mut m = Memory::new(0.006, 0.02);
+            let seen = |m: &mut Memory, c: [f64; 2], t: f64| {
+                m.n_seg += 1;
+                m.settle(&ring(c), None, t, |_| true.into());
+                m.update(0.9, &ring(c), 0.3, t, 1, crop, None, None)
+            };
+            let id = seen(&mut m, a, 1.0);
+            for i in 0..4 {
+                assert_eq!(seen(&mut m, a, 2.0 + i as f64), id);
+            }
+            m.touched(&[[if touch { 0.20 } else { 0.40 }, 0.049, 0.0]]);
+            assert_eq!(m.settling(), touch);
+            for i in 0..3 {
+                seen(&mut m, b, 100.0 + i as f64);
+            }
+            let o = &m.objs[m.at[&id] as usize];
+            if touch {
+                assert!((o.pos[0] - b[0]).hypot(o.pos[1] - b[1]) < 0.004 && o.extent[0] < 0.10, "{:?} {:?}", o.pos, o.extent);
+                assert!(!m.settling() && m.objs.len() == 1);
+            }
         }
     }
 

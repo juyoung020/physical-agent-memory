@@ -1394,6 +1394,7 @@ impl Driver {
     /// 장면 하나를 받아 분할 길 일감으로(실시간이면 위치를 바로 뷰어로). --every 차례가 아니거나 늦어 버리면 None
     fn take(&mut self, a: &Args, mut sf: stream::StreamFrame) -> Option<SegJob> {
         let every = a.every;
+        track_tip(&sf);
         track_hold(&sf);
         // 실시간: 받은 장면의 카메라 위치를 분할 · 지도 일을 기다리지 않고 바로 뷰어로(건너뛰는 장면도)
         if let Some(pp) = &self.pose_out {
@@ -2052,6 +2053,10 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             // 막 놓았으면 이 장면의 판에 놓은 자리 점까지 담아 바로 낸다(뷰어는 이 판부터 쥔 물체를 따로 그리지 않음)
             let seen = hold_at(t, &stream_fix, z0v);
             mem.clock = t;
+            let tips = std::mem::take(&mut *TIPS.lock().unwrap());
+            if carry.is_none() && grip.is_none() {
+                mem.touched(&tips);
+            }
             let put = hold_frame(&mut carry, &mut grip, grasp.as_ref(), seen, &r, &pwc, &mut mem, &mut *depth, seq.k, w, &mut Under { pts: pw.as_mut(), floor: floor_z });
             (write_late, scene_late) = (write_late || put, scene_late || put);
             let had_dets = dets.is_some();
@@ -2808,6 +2813,24 @@ fn quick_pose(h: &HoldSeen, shown: &Shown, id: Option<u32>, t: f64, last: Option
         return Some(q);
     }
     Some(Quick { flags: 0, t, pose: (mm(&now.0, &q.pose.0), add(&mv(&now.0, &q.pose.1), &now.1)), ..q })
+}
+
+/// 지난 처리 장면 뒤로 빈 집게 끝이 지난 자리(세계). 처리하지 않는 장면의 것도 모은다
+static TIPS: std::sync::Mutex<Vec<V3>> = std::sync::Mutex::new(vec![]);
+
+/// 받은 장면 하나의 집게 끝(gripperframe, 집게 링크 틀)을 [`TIPS`] 에
+fn track_tip(sf: &stream::StreamFrame) {
+    const TIP: V3 = [-0.0079, -0.0002, -0.0981];
+    if sf.grasp.is_none() && !sf.lost()
+        && let Some((r, p)) = link::gripper(&sf.joints)
+    {
+        let mut t = TIPS.lock().unwrap();
+        // 멈춰 있는 팔의 같은 자리는 한 번만
+        let q = add(&add(&mv(&r, &TIP), &p), &[0.0, 0.0, arm_z()]);
+        if t.last().is_none_or(|l| norm(&sub(l, &q)) > 0.002) && t.len() < 10_000 {
+            t.push(q);
+        }
+    }
 }
 
 /// 받은 장면 하나의 쥔 물체(없으면 그 쥠을 닫음)를 [`HOLD_SEEN`] 에, 받은 좌표 그대로

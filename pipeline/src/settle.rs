@@ -13,7 +13,7 @@ use crate::geom::{M3, V3};
 
 /// 찾는 범위: 세로축 회전(도) · 옮김(m)
 const YAW: f64 = 40.0;
-const SHIFT: f64 = 0.04;
+pub const SHIFT: f64 = 0.04;
 /// 거리를 자르는 값(m): 한쪽에만 있는 점(번짐 · 못 본 끝)이 자세를 끌지 않게
 const CAP: f32 = 0.012;
 /// 맞은 점으로 보는 거리(m) · 그런 점이 이 몫 이상(관측 점, 옮긴 점의 무게). 관측 쪽이 느슨한 것은 쥐기 전에 다 못 본 물체라서
@@ -148,7 +148,8 @@ fn elong(p: &[([f64; 2], f64)]) -> f64 {
 }
 
 /// 옮긴 모습 car(물체 칸 점과 그 칸이 받은 관측 점 수, 세계)을 관측 obs(마스크 점, 세계)에. vis: 그 자리가 이 장면에서 보일 자리인가
-pub fn fit<S: Into<See>>(car: &[(V3, f64)], obs: &[V3], vis: impl Fn(&V3) -> S) -> (Fit, Tried) {
+/// reach: 옮김을 찾는 거리(m)
+pub fn fit_in<S: Into<See>>(car: &[(V3, f64)], obs: &[V3], vis: impl Fn(&V3) -> S, reach: f64) -> (Fit, Tried) {
     let mut car: Vec<(V3, f64)> = car.to_vec();
     car.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0[0].total_cmp(&b.0[0])).then(a.0[1].total_cmp(&b.0[1])));
     let all: f64 = car.iter().map(|p| p.1).sum();
@@ -201,7 +202,7 @@ pub fn fit<S: Into<See>>(car: &[(V3, f64)], obs: &[V3], vis: impl Fn(&V3) -> S) 
         for i in -half..=half {
             for j in -half..=half {
                 let d = [from[0] + i as f64 * step, from[1] + j as f64 * step];
-                if d[0].hypot(d[1]) > SHIFT {
+                if d[0].hypot(d[1]) > reach {
                     continue;
                 }
                 let v = cost(yaw, d);
@@ -216,7 +217,7 @@ pub fn fit<S: Into<See>>(car: &[(V3, f64)], obs: &[V3], vis: impl Fn(&V3) -> S) 
         let b = slide(yaw, d, 2, 0.002);
         slide(yaw, b.1, 1, 0.001)
     };
-    let wide = |yaw: f64| slide(yaw, [0.0; 2], (SHIFT / 0.005) as i32, 0.005);
+    let wide = |yaw: f64| slide(yaw, [0.0; 2], (reach / 0.005) as i32, 0.005);
     let j0 = cost(0.0, [0.0; 2]);
     let still = fine(0.0, wide(0.0).1);
     // 각: 4° 간격으로 훑고 가장 좋은 곳 둘레를 1° 로 두 번(자리가 나아지면 가장 좋은 각도 옮겨 감)
@@ -263,6 +264,10 @@ pub fn fit<S: Into<See>>(car: &[(V3, f64)], obs: &[V3], vis: impl Fn(&V3) -> S) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fit<S: Into<See>>(car: &[(V3, f64)], obs: &[V3], vis: impl Fn(&V3) -> S) -> (Fit, Tried) {
+        fit_in(car, obs, vis, SHIFT)
+    }
 
     struct Rng(u64);
     impl Rng {

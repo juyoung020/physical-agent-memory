@@ -334,6 +334,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- An object the empty gripper reached into is fitted again to where it is next seen, up to 8 cm away. Before, a push left the old and the new place piled up as one object and the next grasp went to the empty place. On the real arm a roll of tape pushed 2 cm by a failed grasp moved as a whole on the next look.
 - The servo server eases off when the six servos together push too hard. Three times (load sum over 2400) the power supply gave way, all six servos went off for 1.6 s and the arm sagged. It does not stop for this, and 0.03 % of the recorded motion would have been slowed.
 - `rest` checks its way home against the live map and goes round an object that stands in it.
 - `rl on` rehearses with the measured response of the real joints (no motion for the first 60 to 80 ms, a stop short of the goal). It now foresees a grasp that fails on the real arm because the hand lifts before the jaws have closed. An empty gripper is no longer reported as `hold`.
