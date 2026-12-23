@@ -25,11 +25,14 @@ const STOP_ERR: f64 = 250.0;
 const STOP_LOAD: u16 = 900;
 const STOP_N: u32 = 10;
 /// 집게 실행기(틱): 닫기 키 = 실제 각보다 CLOSE_KEY 넘게 닫는 키, 이 키에서 MOVED 넘게 닫힌 뒤에만 막힘을 본다(출발 지연을 닿음으로 보지 않게),
-/// 5 번 폴링 동안 STILL 안이고 명령이 LAG 넘게 아래면 닿음 → SQUEEZE 더 조이고 0.3 s 뒤 HOLD_FRAC 토크로 쥔다(명령 = 지금 − HOLD_STEP).
+/// STILL(폴링 수, 틱) 안에 멈춰 있고 명령이 LAG 넘게 아래면 닿음 → SQUEEZE 더 조이고 0.3 s 뒤 HOLD_FRAC 토크로 쥔다(명령 = 지금 − HOLD_STEP).
 /// 쥔 각보다 RELEASE 넘게 여는 키면 놓음
 const CLOSE_KEY: f64 = 100.0;
 const MOVED: f64 = 20.0;
-const STILL: u16 = 7;
+const STILL: (usize, u16) = (5, 7);
+/// 스트림(정책)의 멈춤: 3 번 동안 6 틱 안. 5 번을 기다리면 테이프 벽을 물고 드는 중인데도 정책이 빈손으로 보고 0.02 초 먼저 벌렸다(실물 2026-12-24, 다섯 판).
+/// 천천히 닫는 키 동작은 물지 않고도 이만큼 느려지므로 거기서는 쓰지 않는다
+const STILL_STREAM: (usize, u16) = (3, 6);
 const LAG: f64 = 13.0;
 const SQUEEZE: f64 = 23.0;
 const HOLD_STEP: f64 = 61.0;
@@ -252,16 +255,16 @@ impl<B: Bus + 'static> Arm<B> {
     }
 
     /// 집게 명령 g5(틱)를 실행기에 거쳐 낸다. p5 = 지금 집게, closing = 닫기 키, a5 = 이 키 시작 때 실제 집게
-    fn grip_exec(&self, g5: f64, p5: u16, closing: bool, a5: f64) -> f64 {
+    fn grip_exec(&self, g5: f64, p5: u16, closing: bool, a5: f64, (n, still_in): (usize, u16)) -> f64 {
         let mut st = self.grip.lock().unwrap();
         let p = p5 as f64;
         match st.0 {
             Phase::Free => {
                 st.1.push_back(p5);
-                while st.1.len() > 5 {
+                while st.1.len() > n {
                     st.1.pop_front();
                 }
-                let still = st.1.len() == 5 && st.1.iter().max().unwrap() - st.1.iter().min().unwrap() < STILL;
+                let still = st.1.len() == n && st.1.iter().max().unwrap() - st.1.iter().min().unwrap() < still_in;
                 if closing && a5 - p > MOVED && still && g5 < p - LAG {
                     st.0 = Phase::Squeeze(p, Instant::now());
                     st.1.clear();
@@ -354,7 +357,7 @@ impl<B: Bus + 'static> Arm<B> {
                 let m = ease(a);
                 let mut g: [f64; 6] = std::array::from_fn(|i| start[i] + m * (tgt[i] - start[i]));
                 if let Some(c) = *self.cur.lock().unwrap() {
-                    g[5] = self.grip_exec(g[5], c.0[5], closing, a5);
+                    g[5] = self.grip_exec(g[5], c.0[5], closing, a5, STILL);
                 }
                 if let Some(stop) = self.guard(&g, &mut bad, &format!("key {k}"), &mut tr) {
                     return tr.close(stop);
@@ -405,7 +408,7 @@ impl<B: Bus + 'static> Arm<B> {
                 if g[5] > c.0[5] as f64 {
                     open = c.0[5] as f64;
                 }
-                cmd[5] = self.grip_exec(g[5], c.0[5], g[5] < open - CLOSE_KEY, open);
+                cmd[5] = self.grip_exec(g[5], c.0[5], g[5] < open - CLOSE_KEY, open, STILL_STREAM);
             }
             if let Some(stop) = self.guard(&cmd, &mut bad, "stream", &mut tr) {
                 return tr.close(stop);
@@ -444,7 +447,7 @@ impl<B: Bus + 'static> Arm<B> {
                 let c = *self.cur.lock().unwrap();
                 if let (Some(c), Some(k)) = (c, goal) {
                     g = k;
-                    g[5] = self.grip_exec(g[5], c.0[5], false, c.0[5] as f64);
+                    g[5] = self.grip_exec(g[5], c.0[5], false, c.0[5] as f64, STILL);
                     self.set_goal(&g);
                 }
             }

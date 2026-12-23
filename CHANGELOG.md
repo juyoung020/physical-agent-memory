@@ -335,6 +335,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- A policy is told 0.04 s sooner that the jaws have caught something (three readings instead of five, only on the stream). On the real arm five grasps of a roll of tape had been let go while the roll was already in the jaws; the first try with this lifted it.
 - A pushed object is also found when its old place is out of the picture or up to 15 cm away, if it looks nearly the same (cosine 0.85). `look` turns the wrist back when there is no view with the wrist as it is, and waits up to 12 s for the map.
 - An object the empty gripper reached into is fitted again to where it is next seen, up to 8 cm away. Before, a push left the old and the new place piled up as one object and the next grasp went to the empty place. On the real arm a roll of tape pushed 2 cm by a failed grasp moved as a whole on the next look.
 - The servo server eases off when the six servos together push too hard. Three times (load sum over 2400) the power supply gave way, all six servos went off for 1.6 s and the arm sagged. It does not stop for this, and 0.03 % of the recorded motion would have been slowed.
