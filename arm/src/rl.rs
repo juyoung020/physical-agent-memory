@@ -1,0 +1,542 @@
+//! `pam-arm rl on <정책> <물체>`: 강화학습 정책 하나를 켠다. 끝나거나(성공 · 시간 · 위험) `pam-arm rl off` 하면 꺼진다.
+//!
+//! 정책은 `rl/<이름>.bin`(가중치, 형식은 docs/rl.md). 50 Hz 로 관절값을 읽고 → 관측 → 신경망(CPU) → 목표 관절각을 동작 포트의 스트림으로 보낸다.
+//! 물체 자리는 켤 때 지도에서 읽는다. 그림은 쓰지 않는다: 물체 자리와 카메라 자세(FK)에서 화면 자리를 바로 셈한다.
+//! 꺼져도 팔은 그 자리에 토크를 켠 채 선다(`pam-arm rest` 가 내려놓는다).
+use crate::act::Obj;
+use crate::moveto::{HOVER, LIFT, REST_NEAR, UP, Way, pp, solid};
+use crate::source::{ArmAddr, REAL_ARM, StateReader, model_q, ticks};
+use kin::{Robot, V3, add, dot, norm, scale, sub};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub const HELP: &str = "pam-arm rl on focus <O<id>|name|x y> [--mem <memory folder>] [--arm host:port] [--weights <file>] [--secs s] [--go]
+pam-arm rl off       turn the running policy off: the arm stops where it is and keeps its torque
+pam-arm rl status    which policy runs, on what, and how the last one ended
+
+  Turns a learned policy on for one object and answers in one JSON line when it is off again (reached, time over, rl off, or stopped for safety).
+  focus: turns the wrist camera to the object and stops with it in the middle of the picture at a distance that fits its size. The jaws do not move.
+  Without --go: runs the policy on the arm model only and says whether it would reach the goal and stay clear of the objects.
+  With --go the real arm moves (default 127.0.0.1:7755; the twin arm is --arm 127.0.0.1:17755). After it, pam-arm rest puts the arm down.";
+
+/// 제어 주기와 학습 때의 수(시뮬 `src/task.h` · `deskfocus.h` 와 같은 값)
+const DT: f64 = 0.02;
+const ACT: [f64; 5] = [0.05, 0.05, 0.05, 0.05, 0.08];
+/// 목표가 실제 관절보다 앞서는 한계(rad). 학습은 0.2 이지만 서보 서버의 충돌 정지(80 틱 · 부하 600, 어깨 돌림은 틱마다 9.3)에 걸리지 않아야 한다
+const LEAD: f64 = 0.075;
+const TAN_V: f64 = 0.39040;
+const ASPECT: f64 = 4.0 / 3.0;
+/// 도달: 가운데 오차(화면 반 높이 = 1, 0.15 = 36 화소), 거리 차, 이어진 칸 수. 학습은 0.10 · −3..+5 cm: 정책이 그 안으로 가려 하고, 여기서는 물체를 잘 볼 수 있으면 됐다고 본다
+const SEE_R: f64 = 0.15;
+const SEE_DZ: (f64, f64) = (-0.05, 0.08);
+const SEE_N: u32 = 10;
+/// 정책 가중치 뒤에 붙는 점 인코더(7 → 48 → 64)의 크기: focus 는 쓰지 않는다
+const ENC: usize = 7 * 48 + 49 * 64;
+/// 물체 하나를 나타내는 점 수
+const PTS: usize = 32;
+/// 켜져 있는 동안 표시 · 끄기 파일
+const DIR: &str = "data/rl";
+
+/// 가중치 하나: 입력 정규화 + ELU 층(열 우선, 끝 입력은 치우침 1)
+pub struct Net {
+    mu: Vec<f32>,
+    sd: Vec<f32>,
+    layers: Vec<(usize, usize, Vec<f32>)>,
+}
+
+impl Net {
+    /// 파일: [표식, 입력 수, 정책 가중치 수, 가치 가중치 수] i32, 평균 · 표준편차, 행동 log 표준편차 6, 정책 · 가치 가중치(f32)
+    pub fn read(b: &[u8], sizes: &[usize]) -> Result<Net, String> {
+        let int = |i: usize| b.get(4 * i..4 * i + 4).map(|x| i32::from_le_bytes(x.try_into().unwrap()));
+        let (Some(0x4b53_4544), Some(dim), Some(np), Some(nv)) = (int(0), int(1), int(2), int(3)) else { return Err("정책 파일이 아님".into()) };
+        let (dim, np, nv) = (dim as usize, np as usize, nv as usize);
+        let want: usize = sizes.windows(2).map(|w| (w[0] + 1) * w[1]).sum();
+        if dim != sizes[0] || np != want + ENC || b.len() != 16 + 4 * (2 * dim + 6 + np + nv) {
+            return Err(format!("정책 크기가 다름: 입력 {dim} · 가중치 {np} (맞는 값 {} · {})", sizes[0], want + ENC));
+        }
+        let f: Vec<f32> = b[16..].chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect();
+        if f.iter().any(|x| !x.is_finite()) {
+            return Err("정책에 유한하지 않은 값".into());
+        }
+        let mut at = 2 * dim + 6;
+        let layers = sizes
+            .windows(2)
+            .map(|w| {
+                let n = (w[0] + 1) * w[1];
+                at += n;
+                (w[0], w[1], f[at - n..at].to_vec())
+            })
+            .collect();
+        Ok(Net { mu: f[..dim].to_vec(), sd: f[dim..2 * dim].to_vec(), layers })
+    }
+    pub fn run(&self, x: &[f64]) -> Vec<f64> {
+        let mut a: Vec<f32> = x.iter().zip(self.mu.iter().zip(&self.sd)).map(|(&x, (m, s))| ((x as f32 - m) / s).clamp(-6.0, 6.0)).collect();
+        for (l, (n, m, w)) in self.layers.iter().enumerate() {
+            a.push(1.0);
+            let mut y = vec![0f32; *m];
+            for j in 0..=*n {
+                for i in 0..*m {
+                    y[i] += w[j * m + i] * a[j];
+                }
+            }
+            if l + 1 < self.layers.len() {
+                y.iter_mut().for_each(|v| if *v < 0.0 { *v = v.exp() - 1.0 });
+            }
+            a = y;
+        }
+        a.into_iter().map(f64::from).collect()
+    }
+}
+
+/// 정책이 보는 물체: 둘레 상자의 가운데, 가로 반지름, 가운데에서 윗면까지, 고르게 떨어진 표면 점
+struct Thing {
+    id: u64,
+    p: V3,
+    rad: f64,
+    top: f64,
+    pts: Vec<V3>,
+}
+
+fn thing(o: &Obj) -> Thing {
+    let mut v: Vec<V3> = o.tris.iter().flatten().copied().collect();
+    if v.len() < 12 {
+        v = o.outline.iter().flat_map(|q| [o.bottom, (o.bottom + o.top) / 2.0, o.top].map(|z| [o.c[0] + q[0], o.c[1] + q[1], z])).collect();
+    }
+    if v.is_empty() {
+        let (s, c) = o.yaw.sin_cos();
+        for (a, b) in [(-0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (0.5, 0.5)] {
+            let (u, w) = (a * o.len, b * o.wid);
+            v.extend([o.bottom, o.top].map(|z| [o.c[0] + c * u - s * w, o.c[1] + s * u + c * w, z]));
+        }
+    }
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for p in &v {
+        for k in 0..3 {
+            (lo[k], hi[k]) = (lo[k].min(p[k]), hi[k].max(p[k]));
+        }
+    }
+    // 가장 먼 점 고르기
+    let mut d = vec![f64::MAX; v.len()];
+    let mut pts = vec![v[0]];
+    while pts.len() < PTS.min(v.len()) {
+        let last = *pts.last().unwrap();
+        d.iter_mut().zip(&v).for_each(|(d, p)| *d = d.min(norm(sub(*p, last))));
+        pts.push(v[(0..v.len()).max_by(|&a, &b| d[a].total_cmp(&d[b])).unwrap()]);
+    }
+    Thing { id: o.id, p: scale(add(lo, hi), 0.5), rad: 0.5 * (hi[0] - lo[0]).hypot(hi[1] - lo[1]), top: (hi[2] - lo[2]) / 2.0, pts }
+}
+
+/// 손목 카메라에서 본 대상
+#[derive(Clone, Copy, Debug)]
+struct See {
+    r: V3,
+    u: f64,
+    v: f64,
+    err: f64,
+    dz: f64,
+    want: f64,
+    vis: f64,
+    inside: bool,
+    /// 카메라 자리와 보는 쪽
+    cam: V3,
+    f: V3,
+    x: V3,
+    y: V3,
+}
+
+fn see(robot: &Robot, q: &[f64; 6], t: &Thing, others: &[Thing]) -> See {
+    let c = robot.camera(q);
+    let (x, y, f) = (kin::col(&c.r, 0), kin::col(&c.r, 1), scale(kin::col(&c.r, 2), -1.0));
+    let of = |p: V3| {
+        let d = sub(p, c.p);
+        [dot(d, x), dot(d, y), dot(d, f)]
+    };
+    let r = of(t.p);
+    let z = r[2].max(0.02);
+    let (u, v) = ((r[0] / (z * TAN_V * ASPECT)).clamp(-3.0, 3.0), (r[1] / (z * TAN_V)).clamp(-3.0, 3.0));
+    let want = (t.rad / 0.33).clamp(0.17, 0.32);
+    // 보이는 점의 비율: 화면 밖이거나 다른 물체의 점이 1.5 cm 안에서 앞을 가리면 안 보임
+    let cover: Vec<V3> = others.iter().flat_map(|o| o.pts.iter().map(|p| of(*p))).filter(|o| o[2] >= 0.03).collect();
+    let mine: Vec<V3> = t.pts.iter().step_by(2).map(|p| of(*p)).collect();
+    let ok = mine.iter().filter(|p| {
+        let w = p[2];
+        if w < 0.03 {
+            return false;
+        }
+        let (a, b) = (p[0] / w, p[1] / w);
+        a.abs() <= TAN_V * ASPECT && b.abs() <= TAN_V && !cover.iter().any(|o| o[2] <= w - 0.01 && (o[0] - a * o[2]).hypot(o[1] - b * o[2]) < 0.015)
+    });
+    let vis = ok.count() as f64 / mine.len().max(1) as f64;
+    See { r, u, v, err: (u * ASPECT).hypot(v), dz: r[2] - want, want, vis, inside: r[2] > 0.05 && u.abs() < 1.0 && v.abs() < 1.0, cam: c.p, f, x, y }
+}
+
+/// 관측 50 개(시뮬 `observe_focus` 와 같은 차례)
+fn observe(s: &See, q: &[f64; 6], goal: &[f64; 6], qd: &[f64; 6], t: &Thing, others: &[Thing]) -> Vec<f64> {
+    let mut o = Vec::with_capacity(50);
+    o.extend(q);
+    o.extend((0..6).map(|i| (goal[i] - q[i]) * 5.0));
+    o.extend(qd.map(|v| v * 0.2));
+    o.extend([s.u, s.v, s.dz * 10.0, f64::from(u8::from(s.inside)), s.vis]);
+    o.extend(s.r.map(|v| v * 5.0));
+    o.extend([s.want * 5.0, t.rad * 10.0, t.top * 10.0, (t.p[0] - 0.2) * 5.0, t.p[1] * 5.0]);
+    o.extend(s.f);
+    o.push((s.cam[2] - kin::DESK_Z) * 5.0);
+    // 대상에서 30 cm 안의 가까운 물체 셋
+    let mut near: Vec<(f64, &Thing)> = others.iter().map(|b| (norm(sub(b.p, t.p)), b)).filter(|b| b.0 < 0.3).collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for k in 0..3 {
+        match near.get(k) {
+            Some((_, b)) => {
+                let d = sub(b.p, s.cam);
+                o.extend([dot(d, s.x) * 5.0, dot(d, s.y) * 5.0, dot(d, s.f) * 5.0, b.rad * 10.0, b.top * 10.0]);
+            }
+            None => o.extend([0.0; 5]),
+        }
+    }
+    o.iter_mut().for_each(|v| *v = v.clamp(-5.0, 5.0));
+    o
+}
+
+/// 켠 정책 하나의 판단: 관절값을 받아 다음 목표를 낸다
+struct Focus {
+    net: Net,
+    robot: Robot,
+    vol: kin::ArmVolume,
+    t: Thing,
+    others: Vec<Thing>,
+    goal: [f64; 6],
+    held: u32,
+    /// 처음부터 팔 상자 안에 있던 점(쉬는 자세 둘레의 물체): 부딪침으로 보지 않는다
+    skip: Vec<V3>,
+    /// 팔 모델에서 돌려 볼 때 지난 자세(틱)
+    path: Vec<[f64; 6]>,
+}
+
+enum Step {
+    Go([f64; 6], See),
+    Done(See),
+    Stop(String, See),
+}
+
+impl Focus {
+    fn touching(&self, q: &[f64; 6]) -> Vec<V3> {
+        let a = self.vol.at(&self.robot, q);
+        std::iter::once(&self.t).chain(&self.others).flat_map(|o| &o.pts).filter(|p| a.contains(**p)).copied().collect()
+    }
+    fn step(&mut self, q: &[f64; 6], qd: &[f64; 6]) -> Step {
+        let s = see(&self.robot, q, &self.t, &self.others);
+        // 상자로 어림한 팔을 12 mm 줄여 본다: 자세한 검사는 켜기 전에 계획기가 했고, 여기서는 크게 어긋난 것만 잡는다
+        if let Some(p) = self.touching(q).into_iter().find(|p| !self.skip.contains(p)) {
+            return Step::Stop(format!("the arm came to an object at ({:.0}, {:.0}) mm", p[0] * 1e3, p[1] * 1e3), s);
+        }
+        let speed = qd[..5].iter().map(|v| v * v).sum::<f64>().sqrt();
+        let ok = s.inside && s.err < SEE_R && s.dz > SEE_DZ.0 && s.dz < SEE_DZ.1 && s.vis > 0.7 && speed < 0.25;
+        self.held = if ok { self.held + 1 } else { 0 };
+        if self.held >= SEE_N {
+            return Step::Done(s);
+        }
+        let a = self.net.run(&observe(&s, q, &self.goal, qd, &self.t, &self.others));
+        for i in 0..5 {
+            let (lo, hi) = self.robot.limits[i];
+            self.goal[i] = (self.goal[i] + ACT[i] * a[i].clamp(-1.0, 1.0)).clamp(q[i] - LEAD, q[i] + LEAD).clamp(lo, hi);
+        }
+        if self.robot.tcp(&self.goal).p[2] < kin::DESK_Z + 0.02 && self.robot.tcp(&self.goal).p[2] < self.robot.tcp(q).p[2] {
+            return Step::Stop("the gripper would come within 20 mm of the desk".into(), s);
+        }
+        Step::Go(self.goal, s)
+    }
+}
+
+/// 화면 가운데에서 벗어난 화소(640 × 480)와 거리
+fn view_json(s: &See) -> Value {
+    json!({"off_px": (s.err * 240.0).round(), "distance_mm": (s.r[2] * 1e3).round(), "want_mm": (s.want * 1e3).round(), "visible": (s.vis * 100.0).round() / 100.0})
+}
+
+fn put_status(v: &Value) {
+    let p = Path::new(DIR);
+    let _ = std::fs::create_dir_all(p);
+    // 읽는 쪽이 쓰다 만 파일을 보지 않게
+    if std::fs::write(p.join("status.tmp"), v.to_string()).is_ok() {
+        let _ = std::fs::rename(p.join("status.tmp"), p.join("status.json"));
+    }
+}
+fn status() -> Value {
+    let mut v: Value = std::fs::read_to_string(Path::new(DIR).join("status.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({"on": false}));
+    // 1.5 초 넘게 소식이 없으면 돌던 프로그램이 죽은 것
+    if v["on"] == true && crate::source::now() - v["at"].as_f64().unwrap_or(0.0) > 1.5 {
+        v["on"] = json!(false);
+        v["why"] = json!("the program that ran it is gone");
+    }
+    v
+}
+
+pub fn run(v: &[String], robot_xml: &Path) -> i32 {
+    let r = match v.get(1).map(String::as_str) {
+        Some("on") => on(v, robot_xml),
+        Some("off") => Ok(off()),
+        Some("status") => Ok(status()),
+        _ => {
+            println!("{HELP}");
+            return if v.iter().any(|a| a == "--help" || a == "-h") { 0 } else { 2 };
+        }
+    };
+    let r = r.unwrap_or_else(|e| json!({"ok": false, "why": e}));
+    println!("{r}");
+    i32::from(r["ok"] == false)
+}
+
+fn off() -> Value {
+    if status()["on"] != true {
+        return json!({"ok": true, "on": false});
+    }
+    let _ = std::fs::write(Path::new(DIR).join("off"), "");
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(4) {
+        if status()["on"] != true {
+            return json!({"ok": true, "on": false});
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    json!({"ok": false, "why": "the policy did not turn off within 4 s"})
+}
+
+fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
+    let name = v.get(2).filter(|x| !x.starts_with("--")).ok_or(HELP)?;
+    if name != "focus" {
+        return Err(format!("{name}: only focus runs on the arm so far (rl/pick.bin and rl/place.bin need the grasp observation, docs/rl.md)"));
+    }
+    let what: Vec<&str> = v[3..].iter().take_while(|x| !x.starts_with("--")).map(String::as_str).collect();
+    let opt = |k: &str| v.iter().position(|a| a == k).and_then(|i| v.get(i + 1));
+    let go = v.iter().any(|a| a == "--go");
+    let secs = opt("--secs").and_then(|s| s.parse::<f64>().ok()).unwrap_or(6.0).clamp(0.5, 30.0);
+    let mem = opt("--mem").map_or_else(|| PathBuf::from("data/memory/desk"), PathBuf::from);
+    let arm = ArmAddr::from_args(v, REAL_ARM)?;
+    let file = opt("--weights").map_or_else(|| kin::find_data(format!("rl/{name}.bin")), |p| Ok(PathBuf::from(p)))?;
+    let net = Net::read(&std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?, &[50, 128, 128, 64, 6])?;
+    let mut robot = kin::load(robot_xml)?;
+    robot.apply_calib(&crate::calib::default_path())?;
+    let vol = robot.arm_volume(&robot_xml.parent().unwrap_or(Path::new(".")).join("assets"), -0.012, &["base"])?;
+    let objs = crate::moveto::live(&mem)?;
+    let o = crate::moveto::find(&objs, &what)?;
+    let (id, label) = (o.id, format!("O{} {}", o.id, o.name));
+    let (mut t, mut others) = (None, vec![]);
+    for x in objs.iter().map(thing) {
+        if x.id == id { t = Some(x) } else { others.push(x) }
+    }
+    let start = match arm.state() {
+        Ok(s) => s,
+        Err(_) if !go => crate::source::REST,
+        Err(e) => return Err(e),
+    };
+    let mut p = Focus { net, robot, vol, t: t.ok_or("no such object")?, others, goal: [0.0; 6], held: 0, skip: vec![], path: vec![] };
+    let mut check = Check::new(&p.robot, robot_xml, &objs)?;
+    // 쉬는 자세나 낮은 자세면 먼저 든다. 막히면 더 높은 자세를 거친다
+    let lift = |w: [f64; 6]| -> Way { ("up", std::array::from_fn(|i| if i == 5 { start[5] } else { w[i] })) };
+    let mut tries: Vec<Vec<Way>> = vec![vec![lift(UP)], vec![lift(UP), lift(HOVER)]];
+    if p.robot.tcp(&model_q(&p.robot, &start)).p[2] > kin::DESK_Z + LIFT / 1e3 {
+        tries.insert(0, vec![]);
+    }
+    let (mut plan, mut before) = (Value::Null, vec![]);
+    for w in tries {
+        let from = model_q(&p.robot, &w.last().map_or(start, |x| x.1));
+        let r = rehearse(&mut p, from, secs);
+        let mut full: Vec<Way> = vec![("start", start)];
+        full.extend(&w);
+        full.extend(p.path.iter().step_by(4).map(|q| ("stop", *q)));
+        full.extend(p.path.last().map(|q| ("stop", *q)));
+        let r = if r["ok"] == true { check.path(&p.robot, &full, r) } else { r };
+        // 첫 까닭을 남긴다
+        if plan.is_null() || r["ok"] == true {
+            (plan, before) = (r, w);
+        }
+        if plan["ok"] == true {
+            break;
+        }
+    }
+    let head = json!({"policy": name, "object": label, "plan": plan});
+    if !go || plan["ok"] != true {
+        let mut r = head;
+        r["ok"] = plan["ok"].clone();
+        if plan["ok"] != true {
+            r["why"] = plan["why"].clone();
+        }
+        r["moved"] = json!(false);
+        return Ok(r);
+    }
+    if status()["on"] == true {
+        return Err("a policy is already on: pam-arm rl off".into());
+    }
+    let _ = std::fs::remove_file(Path::new(DIR).join("off"));
+    let mut r = (|| {
+        if !before.is_empty() {
+            put_status(&json!({"on": true, "policy": name, "object": label, "at": crate::source::now() + 10.0}));
+            crate::moveto::send(&arm, &before, false, None)?;
+        }
+        drive(&mut p, &arm, secs, name, &label)
+    })()
+    .unwrap_or_else(|e: String| json!({"ok": false, "why": e}));
+    r["policy"] = json!(name);
+    r["object"] = json!(label);
+    r["on"] = json!(false);
+    r["at"] = json!(crate::source::now());
+    put_status(&r);
+    Ok(r)
+}
+
+/// 켜기 전 검사: 물체 메시(볼록 조각)와 팔 · 책상의 사이를 길 전체에서 잰다(`pam-arm sweep` 과 같은 계획기)
+struct Check {
+    pl: pp::Planner,
+    near: i32,
+}
+impl Check {
+    fn new(robot: &Robot, robot_xml: &Path, objs: &[Obj]) -> Result<Check, String> {
+        let model = pp::model_file(robot_xml, Path::new("data/cache"))?;
+        let mut pl = pp::Planner::open(&model, 1, kin::DESK_Z)?;
+        let tip = robot.tcp(&model_q(robot, &crate::source::REST)).p;
+        let mut near = (-1, REST_NEAR);
+        for o in objs {
+            let Some(m) = solid::solid(o, "other") else { continue };
+            let k = pl.add(&format!("O{} {}", o.id, o.name), &m.parts, [0.0; 3], 0.0)?;
+            let d = (o.c[0] - tip[0]).hypot(o.c[1] - tip[1]) - o.len.max(o.wid) / 2.0;
+            if d < near.1 {
+                near = (k, d);
+            }
+        }
+        Ok(Check { pl, near: near.0 })
+    }
+    fn path(&mut self, robot: &Robot, w: &[Way], mut r: Value) -> Value {
+        let (p, _) = crate::moveto::sweep_path(robot, w, self.near);
+        let s = self.pl.sweep(&[p]).remove(0);
+        r["clearance_mm"] = json!((s.min_clearance * 1e4).round() / 10.0);
+        r["closest"] = json!(self.pl.name(s.who));
+        if !s.ok {
+            r["ok"] = json!(false);
+            r["why"] = json!(format!("{} would hit {}", s.arm_part, self.pl.name(s.who)));
+        }
+        r
+    }
+}
+
+fn rehearse(p: &mut Focus, q0: [f64; 6], secs: f64) -> Value {
+    let (mut q, mut qd) = (q0, [0.0; 6]);
+    let n = (secs / DT) as usize;
+    (p.goal, p.held, p.skip) = (q0, 0, p.touching(&q0));
+    p.path.clear();
+    let mut last = None;
+    for k in 0..n {
+        match p.step(&q, &qd) {
+            Step::Go(g, s) => {
+                last = Some(s);
+                p.path.push(ticks(&p.robot, &q));
+                let next: [f64; 6] = std::array::from_fn(|i| q[i] + 0.35 * (g[i] - q[i]));
+                qd = std::array::from_fn(|i| (next[i] - q[i]) / DT);
+                q = next;
+            }
+            Step::Done(s) => return json!({"ok": true, "s": (k as f64 * DT * 100.0).round() / 100.0, "view": view_json(&s)}),
+            Step::Stop(why, s) => return json!({"ok": false, "why": why, "s": (k as f64 * DT * 100.0).round() / 100.0, "view": view_json(&s)}),
+        }
+    }
+    json!({"ok": false, "why": format!("not reached within {secs} s"), "view": last.as_ref().map(view_json)})
+}
+
+/// 동작 포트의 스트림으로 실제 팔을 움직인다
+fn drive(p: &mut Focus, arm: &ArmAddr, secs: f64, name: &str, label: &str) -> Result<Value, String> {
+    let bad = |e: std::io::Error| format!("motion port: {e}");
+    let mut state = StateReader::connect(&arm.state).map_err(|e| e.to_string())?;
+    let q0 = model_q(&p.robot, &arm.state()?);
+    p.skip = p.touching(&q0);
+    let mut w = TcpStream::connect(&arm.motion).map_err(bad)?;
+    w.set_nodelay(true).ok();
+    w.set_read_timeout(Some(Duration::from_secs(4))).ok();
+    let mut r = BufReader::new(w.try_clone().map_err(bad)?);
+    let mut ask = |m: Value| -> Result<Value, String> {
+        writeln!(w, "{m}").map_err(bad)?;
+        let mut l = String::new();
+        r.read_line(&mut l).map_err(bad)?;
+        serde_json::from_str(&l).map_err(|e| e.to_string())
+    };
+    let a = ask(json!({"stream": true}))?;
+    if a["stream"] != true {
+        return Err(format!("this servo server has no stream request, restart it with the new pam-arm: {a}"));
+    }
+    (p.goal, p.held) = (q0, 0);
+    let grip = state.state().map_err(|e| e.to_string())?[5];
+    let (mut q_prev, mut t_prev, mut qd) = (q0, Instant::now(), [0.0; 6]);
+    let (t0, mut k) = (Instant::now(), 0u32);
+    let (mut why, mut done, mut view) = (None, false, Value::Null);
+    while t0.elapsed().as_secs_f64() < secs {
+        let ts = state.state().map_err(|e| e.to_string())?;
+        let q = model_q(&p.robot, &std::array::from_fn(|i| ts[i]));
+        let dt = t_prev.elapsed().as_secs_f64();
+        if k > 0 && dt > 0.005 {
+            qd = std::array::from_fn(|i| (q[i] - q_prev[i]) / dt);
+        }
+        (q_prev, t_prev) = (q, Instant::now());
+        if k % 10 == 0 {
+            put_status(&json!({"on": true, "policy": name, "object": label, "s": t0.elapsed().as_secs_f64(), "at": crate::source::now(), "view": view}));
+        }
+        if Path::new(DIR).join("off").exists() {
+            let _ = std::fs::remove_file(Path::new(DIR).join("off"));
+            why = Some("turned off".to_string());
+            break;
+        }
+        match p.step(&q, &qd) {
+            Step::Go(g, s) => {
+                view = view_json(&s);
+                let mut g = ticks(&p.robot, &g);
+                g[5] = grip;
+                let a = ask(json!({"goal": g}))?;
+                if a["ok"] == false {
+                    return Ok(json!({"ok": false, "why": a["why"], "view": view, "s": t0.elapsed().as_secs_f64()}));
+                }
+            }
+            Step::Done(_) => {
+                done = true;
+                break;
+            }
+            Step::Stop(w, _) => {
+                why = Some(w);
+                break;
+            }
+        }
+        k += 1;
+        let next = Duration::from_secs_f64(k as f64 * DT);
+        std::thread::sleep(next.saturating_sub(t0.elapsed()));
+    }
+    let took = t0.elapsed().as_secs_f64();
+    let end = ask(json!({"end": true}))?;
+    // 선 뒤에 다시 잰 화면 자리
+    let ts = state.state().map_err(|e| e.to_string())?;
+    let s = see(&p.robot, &model_q(&p.robot, &std::array::from_fn(|i| ts[i])), &p.t, &p.others);
+    let mut out = json!({"ok": done, "s": (took * 100.0).round() / 100.0, "hz": (k as f64 / took).round(), "view": view_json(&s), "ticks": end["pos"], "trace": end["trace"]});
+    if !done {
+        out["why"] = json!(why.unwrap_or(format!("not reached within {secs} s")));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZES: [usize; 5] = [50, 128, 128, 64, 6];
+
+    /// 저장소의 focus 가중치가 읽히고, 관측 수가 입력 수와 같고, 답이 유한하다. 잘린 파일은 거절한다
+    #[test]
+    fn focus_weights_fit_the_observation() {
+        let b = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../rl/focus.bin")).unwrap();
+        let net = Net::read(&b, &SIZES).unwrap();
+        assert!(Net::read(&b[..b.len() - 4], &SIZES).is_err() && Net::read(b"x", &SIZES).is_err());
+        let t = thing(&Obj { c: [0.25, 0.05], len: 0.08, wid: 0.05, top: kin::DESK_Z + 0.06, bottom: kin::DESK_Z, ..Default::default() });
+        assert!((t.rad - 0.0472).abs() < 1e-3 && (t.top - 0.03).abs() < 1e-9 && t.pts.len() == 8);
+        let robot = kin::load(&kin::robot_xml()).unwrap();
+        let q = [0.0, -0.9, 0.6, 1.3, 0.0, 0.6];
+        let s = see(&robot, &q, &t, &[]);
+        let o = observe(&s, &q, &q, &[0.0; 6], &t, &[]);
+        let a = net.run(&o);
+        assert!(o.len() == SIZES[0] && a.len() == 6 && a.iter().all(|x| x.is_finite()));
+    }
+}

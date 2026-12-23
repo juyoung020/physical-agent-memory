@@ -42,3 +42,17 @@ Lengths in metres, camera frame x right, y up, z forward, every value clamped to
 | 26–30 | wanted depth × 5, radius × 10, half height × 10, (x − 0.2) × 5, y × 5 |
 | 31–34 | viewing direction, camera height over the desk × 5 |
 | 35–49 | the three nearest objects within 30 cm: centre in the camera frame × 5, radius × 10, half height × 10 |
+
+## Switching a skill on and off
+
+```
+pam-arm rl on focus <O<id> | name | x y> [--mem DIR] [--arm URL] [--weights FILE] [--secs S] [--go]
+pam-arm rl off
+pam-arm rl status
+```
+
+`rl on` first runs the policy on the arm model with the current map and checks the path with the planner. Without `--go` it only prints the result. With `--go` it lifts the arm to a free pose if needed, then runs the policy at 50 Hz until the object is in the middle of the picture, the time is over or `rl off` is called. `pick` and `place` cannot be switched on yet: their grasp inputs are not built from the map.
+
+The motion goes through the servo server's stream request (`{"stream": true}`, then one `{"goal": [6 ticks]}` per step, `{"end": true}` to finish), so the servo server has to run this version. The stream stops after 0.3 s without a goal, on a lost connection and on the same collision limit as other motions, and a goal may move at most 60 ticks. The stop on a lost connection has not been tested yet.
+
+On the twin arm `rl on focus --go` reached the object in 7 of 8, 6 of 8 and 4 of 8 tries in three scenes; in a fourth it refused every start because the resting gripper touches a mug.
