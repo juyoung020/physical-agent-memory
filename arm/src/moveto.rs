@@ -461,8 +461,9 @@ fn after_ways(look: [f64; 6]) -> Vec<Way> {
     w
 }
 
+/// 쉬러 가는 길. HOVER 의 자리를 지나되 손목 돌림은 쉴 때 것으로(돌렸다 되돌리지 않음)
 fn home_ways() -> Vec<Way> {
-    vec![("hover", HOVER), ("up", UP), ("rest", { let mut r = REST; r[5] = UP[5]; r })]
+    vec![("hover", { let mut h = HOVER; h[4] = UP[4]; h }), ("up", UP), ("rest", { let mut r = REST; r[5] = UP[5]; r })]
 }
 
 /// 옮긴 물체로 볼 것: 새 자리 NEAR 안의 같은 번호, 없으면 같은 이름(지도가 한 물건을 둘로 기억하다 하나로 합치면 다른 번호가 남는다)
@@ -772,14 +773,25 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
         p.extend_from_slice(w);
         p
     };
-    let look = look_at(&robot, to, o.len.max(o.wid) / 2.0);
+    // 놓고 물러난 자세에서 손목을 돌리지 않고 볼 자세(없으면 HOVER 둘레). 집게는 깊이를 가리지 않게 벌린다
+    let things: Vec<crate::rl::Thing> = others.iter().map(|b| crate::rl::thing(b.0)).collect();
+    let looks: Vec<[f64; 6]> = plans
+        .par_iter()
+        .map(|p| {
+            let put = o.moved(to, p.1["turn_deg"].as_f64().unwrap_or(0.0).to_radians());
+            let mut q = crate::look::from_here(&robot, &p.2.last().unwrap().1, &put, &things).unwrap_or_else(|| look_at(&robot, to, o.len.max(o.wid) / 2.0));
+            q[5] = GRIP_CLEAR;
+            q
+        })
+        .collect();
     laps.lap("look");
     let paths: Vec<(pp::Path6, Vec<String>)> = plans
         .iter()
-        .map(|p| {
+        .zip(&looks)
+        .map(|(p, look)| {
             let mut f = vec![("start", start)];
             f.extend(full(&p.2));
-            f.extend(after_ways(look));
+            f.extend(after_ways(*look));
             sweep_path(&robot, &f, rest_near)
         })
         .collect();
@@ -861,6 +873,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
         return Err(e);
     };
     let (_, grasp, w) = &plans[i];
+    let look = looks[i];
     let r = res[i].as_ref().unwrap();
     let mut grasp = grasp.clone();
     for k in ["close_dir", "margin_mm", "slice"] {
@@ -904,7 +917,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
         let mut b = vec![("open", open), ("pre", w[k("pre")].1)];
         if after.again {
             // 밀렸을 수 있으니 둘레까지 보이게
-            let q = look_at(&robot, from, o.len.max(o.wid) / 2.0 + 0.02);
+            let q = crate::look::from_here(&robot, &w[k("pre")].1, o, &things).unwrap_or_else(|| look_at(&robot, from, o.len.max(o.wid) / 2.0 + 0.02));
             b.extend([("look", q), ("look", q)]);
         } else {
             b.extend(home_ways());

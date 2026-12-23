@@ -98,6 +98,11 @@ fn poses(robot: &Robot, q: &[f64; 6], t: &Thing, clear: f64) -> Vec<[f64; 6]> {
     out
 }
 
+/// 틱 자세 from 에서 물체 o 를 보러 갈 틱 자세(손목 돌림 · 집게는 from 그대로)
+pub(crate) fn from_here(robot: &Robot, from: &[f64; 6], o: &Obj, others: &[Thing]) -> Option<[f64; 6]> {
+    aim(robot, &model_q(robot, from), &thing(o), others).map(|q| ticks(robot, &q)).map(|t| std::array::from_fn(|i| if i >= 4 { from[i] } else { t[i] }))
+}
+
 /// 4 × 4 가우스 소거(부분 피벗)
 fn solve(mut m: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
     for i in 0..4 {

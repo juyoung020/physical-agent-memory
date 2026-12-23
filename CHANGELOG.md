@@ -332,6 +332,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- `move` and `rest` no longer turn the wrist to look at the placed object or on the way to rest.
 - A thing the gripper sets down lands on what is under it in the map: a razor put on a book stands on the book and one taken from the book to the desk on the desk (it was always put at the height it had stood at before, 16 mm inside the book).
 - The real arm's collision stop is much looser (22° behind, load 900 of 1000, ten readings): 18 of 20 stops had been a joint lagging behind, not a collision.
 - Viewer on a phone: the Show list folds to its heading and starts folded, an eye button hides everything over the map, and the title no longer lies under the buttons.
