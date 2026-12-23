@@ -1,6 +1,6 @@
 # Agent commands
 
-JSON commands for an agent such as Claude Code: what is on the desk, and whether the arm can pick an object without touching anything. They run on the PC and never move the arm, except the three under [Move an object](#move-an-object-real-arm): `move --go`, `rest` and `grip-cal`. The project skill `.claude/skills/pam-sim/SKILL.md` gives Claude Code the same loop in short.
+JSON commands for an agent such as Claude Code: what is on the desk, and whether the arm can pick an object without touching anything. They run on the PC and never move the arm, except the four for the real arm: `sweep --go`, `move --go`, `rest` and `grip-cal`. The project skill `.claude/skills/pam-sim/SKILL.md` gives Claude Code the same loop in short.
 
 Coordinates are the arm base frame in mm: x forward, y left, z up. The desk top is at z = −15. Angles are in degrees. Every command prints one line of JSON.
 
@@ -30,6 +30,22 @@ Shape from points above the desk (more than 4 mm up):
 | `moved_from_mm` | the old place (x, y) of an object a person moved and the memory found again under the same id, else `null` |
 
 `gripper_max_open_mm` is the widest gap between the two physics pads (67.8 mm), the surfaces that touch objects; `drive` measures the same pads (`info.gripper.max_open_mm`).
+
+## Sweep the desk (real arm)
+
+```
+pam-arm sweep [--mem <memory folder>] [--arm host:port] [--go]
+```
+
+The arm looks over the desk from four fixed places and goes back to rest with the torque off. Use it after the map was cleared, or when things were moved by hand. **Without `--go` it only checks the way for collisions** against the desk and the objects on the map (on an empty map, against the desk alone).
+
+```
+$ pam-arm sweep --go
+{"ok":true,"plan_ms":55.6,"motion_s":28.0,"total_s":28.3,"clearance_mm":0.8,"closest":"desk",
+ "objects":[{"object":"O0 toothpaste","place_mm":[275,-61]},{"object":"O4 tube","place_mm":[300,102]}, …]}
+```
+
+`objects` is the live map after the sweep. A failure has `stage`, `why` and `next`, as with `move`. The four places cover the desk within the arm's reach from the wood in front (y −120) to the far left (y 330); what lies outside is not looked at.
 
 ## Move an object (real arm)
 

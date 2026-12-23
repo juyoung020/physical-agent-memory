@@ -1,6 +1,6 @@
 //! `pam-arm movebench <계획.txt>`: 사람 손 없이 팔이 책상 물체를 직접 옮기고, 그 뒤의 지도를 채점한다(실물 · 쌍둥이 팔 같은 길).
 //!
-//! 새 기억 폴더로 `pam-arm live` 를 켬 → 책상 훑기 한 바퀴(`sweep-keys`) → (`--map off`: 지도를 끔) → `move` 로 하나씩 옮김
+//! 새 기억 폴더로 `pam-arm live` 를 켬 → 책상 훑기 한 바퀴(`pam-arm sweep`) → (`--map off`: 지도를 끔) → `move` 로 하나씩 옮김
 //! → (지도를 다시 켬: 같은 기억 폴더를 이어받음) → 훑기 한 바퀴 → 끄고 채점.
 //! 정답은 계획의 물체 자리와 팔이 놓은 자리 · 시각이다. 채점은 기억 폴더의 사건 기록(events.jsonl)만 본다:
 //! - 나타남: 첫 바퀴 뒤 정답 자리 NEAR 안에 살아 있는 물체가 있나, 훑기를 시작한 뒤 몇 초
@@ -143,8 +143,12 @@ impl Rig {
         Err(format!("the live map did not start in 120 s, see {}", self.log.display()))
     }
 
-    /// 7757 keys 요청 한 줄을 보내고 끝날 때까지 기다린다
-    fn sweep(&self, keys: &str) -> Result<(), String> {
+    /// 책상을 훑고 끝날 때까지 기다린다: `pam-arm sweep`, 또는 --sweep 으로 준 7757 keys 요청 한 줄
+    fn sweep(&self, keys: Option<&str>) -> Result<(), String> {
+        let Some(keys) = keys else {
+            let r = Command::new(&self.me).args(["sweep", "--go", "--arm", &self.base, "--mem"]).arg(&self.mem).stdin(Stdio::null()).stderr(Stdio::inherit()).output().map_err(|e| format!("sweep: {e}"))?;
+            return if r.status.success() { Ok(()) } else { Err(format!("sweep: {}", String::from_utf8_lossy(&r.stdout).trim())) };
+        };
         let v: Value = serde_json::from_str(keys).map_err(|e| format!("sweep keys: {e}"))?;
         let end = v["keys"].as_array().and_then(|k| k.last()).and_then(|k| k[0].as_f64()).ok_or("sweep keys: no keys")?;
         let mut s = TcpStream::connect(&self.arm.motion).map_err(|e| format!("motion server {}: {e}", self.arm.motion))?;
@@ -285,7 +289,7 @@ fn gt_text(p: &Plan, done: &[Done], lap1: f64) -> String {
     t
 }
 
-pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
+pub fn run(v: &[String]) -> Result<(), String> {
     let file = v.get(1).filter(|a| !a.starts_with('-')).ok_or(HELP)?;
     let opt = |k: &str| v.iter().position(|a| a == k).and_then(|i| v.get(i + 1)).cloned();
     let has = |k: &str| v.iter().any(|a| a == k);
@@ -309,8 +313,8 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     }
     let rig = Rig { me: std::env::current_exe().map_err(|e| e.to_string())?, arm: ArmAddr::new(&base)?, base, port, log: out.join("live.log"), mem };
     let keys = match opt("--sweep") {
-        Some(f) => std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?,
-        None => crate::sweepkeys::run(&["sweep-keys".to_string()], &robot_xml)?,
+        Some(f) => Some(std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?),
+        None => None,
     };
     if has("--dry") {
         for (i, to) in &p.moves {
@@ -329,7 +333,7 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
         .transpose().map_err(|e| format!("--record: {e}"))?;
     let start = source::now();
     eprintln!("movebench: 훑기 1");
-    rig.sweep(&keys)?;
+    rig.sweep(keys.as_deref())?;
     std::thread::sleep(Duration::from_secs(SETTLE_S));
     stop()?;
     let lap1 = source::now();
@@ -352,7 +356,7 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     }
     stop()?;
     eprintln!("movebench: 훑기 2");
-    rig.sweep(&keys)?;
+    rig.sweep(keys.as_deref())?;
     std::thread::sleep(Duration::from_secs(SETTLE_S));
     live.stop();
     if let Some(r) = &mut rec {

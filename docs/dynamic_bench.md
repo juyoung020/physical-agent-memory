@@ -106,16 +106,12 @@ The same three sequences on the real desk, at desk scale.
 ### Recording
 
 1. Start the servers (`pam-arm servo <port>`, `pam-arm camera`) with a current `arm/calib/so101.json`.
-2. Make the sweep once and keep it for every lap of every sequence:
-   `target/release/pam-arm sweep-keys > data/bench/desk/sweep_keys.json`.
-   It is a 7757 keys request (`arm/src/sweepkeys.rs`): from the real rest pose, a zigzag over a 3 × 5 grid of desk points
-   (x 0.22–0.46 m, y −0.30–0.30 m) looked at from 0.28–0.44 m up, planned with the sim sweep planner (`around::safe_path`:
-   arm, base and desk clearance), back along the same path to rest, `torque_off_end: true`. Joint speed is the sim sweep's
-   step every 0.1 s × `--slow` (default 3). A scene file as the first argument adds its objects as obstacles. Try it on the
-   twin first (`pam-arm twin <scene>`, then send the same request to port 17757).
+2. Every lap of every sequence is `target/release/pam-arm sweep --go`: from rest, four fixed places to look from, back to rest
+   ([agent-cli.md](agent-cli.md#sweep-the-desk-real-arm)). The recordings made before 2026-12-23 used an older route
+   (a 3 × 5 grid there and back, 106 s); compare laps of one route only.
 3. Record the stream of each sequence to a file:
    `target/release/pam-arm --live --arm 127.0.0.1:7755 --depth cam --out data/bench/desk/<seq>.mmf`.
-   Start it before lap 1, send the sweep request (lap 1), make the between-lap changes while the arm rests, send it again
+   Start it before lap 1, sweep (lap 1), make the between-lap changes while the arm rests, sweep again
    (lap 2), then stop the recording.
 4. Objects: 8–12 rigid objects of at least 3 cm, apart from each other. Each moved object goes more than 0.2 m; swapped
    objects are more than 0.2 m apart.
@@ -167,7 +163,7 @@ target/release/pam-arm twin arm/scenes/movebench.txt              # the same on 
 target/release/pam-arm movebench arm/scenes/movebench_plan.txt --arm 127.0.0.1:17755 --map on --sweep arm/scenes/movebench_sweep.json
 ```
 
-The run (`arm/src/movebench.rs`): a new map (`pam-arm live`, own folder and port 8095, or the next free port above it when 8095 is taken; `--port` takes exactly that one) · sweep 1 (`sweep-keys`, or `--sweep <keys.json>`)
+The run (`arm/src/movebench.rs`): a new map (`pam-arm live`, own folder and port 8095, or the next free port above it when 8095 is taken; `--port` takes exactly that one) · sweep 1 (`pam-arm sweep`, or `--sweep <keys.json>`)
 · with `--map off` the map is stopped and saved · `pam-arm move` for each `move` line, with the mapped objects as obstacles
 · the map is started again on the same memory · sweep 2 · score. With `--map on` the map keeps running while the arm carries.
 

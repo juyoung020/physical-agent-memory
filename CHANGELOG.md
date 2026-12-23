@@ -44,7 +44,6 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm live`: the live desk map from the real arm in one command (servo and camera servers in, memory `data/memory/desk` and viewer on 8092 out), the same in cmd, PowerShell and bash.
 - `map_timeline.csv` marks moving objects (`moving` column) for the benchmark's dynamic-objects row ([docs/dynamic_bench.md](docs/dynamic_bench.md#output-map_timelinecsv)).
 - Every run writes `map_timeline.csv`, the submission of the Dynamic Object Mapping Benchmark; `ondevice --tum` reads the benchmark's sequence layout (frames.csv, poses.txt, intrinsics.json) with the given poses, and `deskbench` turns a hand-written desk ground truth into the benchmark's format ([docs/dynamic_bench.md](docs/dynamic_bench.md)).
-- `pam-arm sweep-keys` prints one fixed desk sweep as a 7757 keys request (from the rest pose and back), the same route for every lap of the desk change benchmark ([docs/dynamic_bench.md](docs/dynamic_bench.md#recording)).
 - Sim scenes can carry several objects in turn (swap two objects, bring a new one in), and the moved-object table reports crossed ids and newly added objects.
 - The lab1126 trolley replay levels its map with the recording's IMU and puts the floor at the trolley's camera height ([docs/realbench.md](docs/realbench.md#gravity-and-floor-height-datareallab1126-not-in-git)).
 - One setup guide from a fresh clone on Windows to the sim demo and the real arm's live map ([docs/setup.md](docs/setup.md)).
@@ -157,6 +156,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Physics grasp planner C ABI (libpamplan.so).
 
 ### Changed
+- `pam-arm sweep [--go]` looks over the desk from four places and rests, 28 s in all, after a collision check against the mapped objects; it replaces `sweep-keys` (106 s, a printed request to send by hand). `movebench` uses it.
 - Which object a detection belongs to is decided from all of its points instead of 64 picked ones: the map no longer changes with the choice of points.
 - The desk map keeps up with the camera again on large scenes: a new object looks for its points only in the parts of the map it can reach.
 - The look model behind "same object" is fitted on the benchmark's unchanged first lap only; the simulated desk scenes are no longer part of it, so their scores are an independent test ([docs/identity.md](docs/identity.md#which-record-a-detection-belongs-to)).

@@ -10,6 +10,7 @@
 //! 5. 지도에서 그 물체가 새 자리에 있는지 읽어 답에 싣는다.
 //!
 //! 답은 JSON 한 줄. 안 되면 `ok: false`, `stage`(find · plan · approach · grasp · carry · home), `why`, 다음에 할 일 `next`.
+//! `pam-arm sweep [--go]`: 책상을 한 번 훑어보고 쉬는 자세로(지도 만들기 · 새로 보기).
 //! `pam-arm rest`: 어느 자세에서든 쉬는 자세로 가서 토크를 끈다.
 mod pp;
 
@@ -21,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const USAGE: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <memory folder>] [--arm host:port] [--tries n] [--then <object> --to <x> <y> …] [--go]
+pam-arm sweep [--mem <memory folder>] [--arm host:port] [--go]
 pam-arm rest [--arm host:port]";
 
 pub const HELP: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <memory folder>] [--arm host:port] [--tries n] [--then <object> --to <x> <y> …] [--go]
@@ -28,6 +30,8 @@ pub const HELP: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--shap
   --then adds another move: the arm goes from one to the next without resting. When the jaws close on nothing the arm looks again and
   tries once more (--tries, default 2 in all).
   One line of JSON; ok: false comes with stage, why and next (what to do then). Exit code 0 only when ok.
+pam-arm sweep [--mem <memory folder>] [--arm host:port] [--go]
+  the arm looks over the desk from four places and rests again; answers with the objects on the map. Without --go: collision check only.
 pam-arm rest [--arm host:port]
   MOVES THE ARM to the rest pose and turns the torque off. The jaws open on the way: a held object falls.
 pam-arm grip-cal [--arm host:port]
@@ -1133,6 +1137,85 @@ fn rest_arm(v: &[String]) -> Result<[f64; 6], String> {
     send(&arm, &w, true, None)
 }
 
+/// 책상 훑기의 머무는 자세(틱)와 시간(s): 앞쪽 나무 · 가운데 · 왼쪽 앞 · 왼쪽 끝. 2026-12-22 실물에서 고른 자리와 시간으로,
+/// 라이브 분할(약 2 초에 한 장)이 자리마다 두세 장을 본다. 모두 손목 돌림이 같고 팔 무게가 어깨 앞에 있다(LOOK_AHEAD)
+const SWEEP: [([f64; 5], usize); 4] = [
+    ([2150.0, 1550.0, 2100.0, 3000.0, 1004.0], 3),
+    ([1783.0, 1703.0, 1921.0, 3108.0, 1004.0], 3),
+    ([1565.0, 1982.0, 1706.0, 3002.0, 1004.0], 4),
+    ([1417.0, 2043.0, 1755.0, 2752.0, 1004.0], 6),
+];
+
+fn sweep_ways(start: &[f64; 6]) -> Vec<Way> {
+    let mut w = vec![];
+    if (0..5).all(|k| (start[k] - REST[k]).abs() < 60.0) {
+        // 책상에 붙은 턱을 그 자리에서 벌리면 옆 물체를 친다
+        w.push(("up", { let mut u = UP; u[5] = start[5].min(UP[5]); u }));
+    }
+    for (p, s) in SWEEP {
+        // 가는 데 걸리는 시간 뒤로 look 하나가 LOOK_S(1 초)씩 머묾
+        w.extend(vec![("look", [p[0], p[1], p[2], p[3], p[4], GRIP_CLEAR]); s + 1]);
+    }
+    w.extend(home_ways());
+    w
+}
+
+/// `pam-arm sweep [--go]`: 책상을 훑어보고 쉬는 자세로(토크 끔). 종료 코드 0 = 됨
+pub fn sweep(v: &[String], robot_xml: &Path) -> i32 {
+    let t0 = Instant::now();
+    let r = sweep_job(v, robot_xml, t0).unwrap_or_else(|e| e);
+    println!("{r}");
+    (r["ok"] != true) as i32
+}
+
+fn sweep_job(v: &[String], robot_xml: &Path, t0: Instant) -> Result<Value, Value> {
+    let usage = |e: String| fail("find", e, USAGE);
+    check_args(v, &["--mem", "--arm"], &["--go"]).map_err(usage)?;
+    let mem = v.iter().position(|a| a == "--mem").and_then(|i| v.get(i + 1)).map_or_else(|| PathBuf::from("data/memory/desk"), PathBuf::from);
+    let go = v.iter().any(|a| a == "--go");
+    let arm = ArmAddr::from_args(v, crate::source::REAL_ARM).map_err(usage)?;
+    let mut robot = kin::load(robot_xml).map_err(usage)?;
+    robot.apply_calib(&crate::calib::default_path()).map_err(usage)?;
+    let start = match arm.state() {
+        Ok(s) => s,
+        Err(_) if !go => REST,
+        Err(e) => return Err(fail("find", e, "start the servo server: pam-arm servo <port>")),
+    };
+    // 지도가 없거나 비었으면 책상하고만 견준다
+    let objs = live(&mem).unwrap_or_default();
+    let w = sweep_ways(&start);
+    let bad = |e: String| fail("plan", e, "rebuild pam-arm, or check the robot model (kin/so101)");
+    let model = pp::model_file(robot_xml, Path::new("data/cache")).map_err(bad)?;
+    let mut pl = pp::Planner::open(&model, 1, kin::DESK_Z).map_err(bad)?;
+    let tip = robot.tcp(&model_q(&robot, &REST)).p;
+    let mut near = (-1, REST_NEAR);
+    for o in &objs {
+        let h = (o.top - kin::DESK_Z).max(0.002) / 2.0;
+        let k = pl.add_box(&format!("O{} {}", o.id, o.name), [o.len / 2.0, o.wid / 2.0, h], [o.c[0], o.c[1], kin::DESK_Z + h], o.yaw).map_err(bad)?;
+        let d = (o.c[0] - tip[0]).hypot(o.c[1] - tip[1]) - o.len.max(o.wid) / 2.0;
+        if d < near.1 {
+            near = (k, d);
+        }
+    }
+    let mut full = vec![("start", start)];
+    full.extend(w.iter().copied());
+    let (p, names) = sweep_path(&robot, &full, near.0);
+    let s = pl.sweep(&[p]).remove(0);
+    if !s.ok {
+        let seg = names.get(s.segment.max(0) as usize).cloned().unwrap_or_default();
+        return Err(fail("plan", format!("{} hits {} on {seg} ({:.1} mm)", s.arm_part, pl.name(s.who), s.min_clearance * 1e3), "move that object with pam-arm move, or take it away"));
+    }
+    let r1 = |x: f64| (x * 10.0).round() / 10.0;
+    let mut r = json!({"ok": true, "plan_ms": r1(t0.elapsed().as_secs_f64() * 1e3), "motion_s": r1(timed(&start, &w).last().unwrap().0), "clearance_mm": r1(s.min_clearance * 1e3), "closest": pl.name(s.who)});
+    if go {
+        send(&arm, &w, true, None).map_err(|e| fail("home", e, "look at the wrist picture in the viewer, then pam-arm rest"))?;
+        let list: Vec<Value> = live(&mem).unwrap_or_default().iter().map(|o| json!({"object": format!("O{} {}", o.id, o.name), "place_mm": [(o.c[0] * 1e3).round(), (o.c[1] * 1e3).round()]})).collect();
+        r["objects"] = json!(list);
+        r["total_s"] = json!(r1(t0.elapsed().as_secs_f64()));
+    }
+    Ok(r)
+}
+
 /// `pam-arm grip-cal`: 위 자세에서 빈손으로 집게를 닫아 선 틱을 재고(held::GRIP_EMPTY_FILE) 쉬는 자세로(토크 끔)
 pub fn grip_cal(v: &[String]) -> Result<(), String> {
     only_arm(v)?;
@@ -1178,6 +1261,20 @@ mod tests {
         let g = |q: &[f64; 6]| robot.gravity_signed(&kin::ticks_to_rad(q), &[])[1];
         assert!(g(&[2150.0, 1300.0, 2150.0, 3020.0, 1004.0, 2500.0]) < LOOK_AHEAD && g(&[2200.0, 1400.0, 2000.0, 3080.0, 1004.0, 2500.0]) < LOOK_AHEAD);
         assert!((0..40).all(|i| g(&look_at(&robot, [0.2 + 0.004 * i as f64, -0.08 + 0.007 * i as f64], 0.08)) >= LOOK_AHEAD));
+    }
+
+    /// 훑기: 쉬는 자세에서 떠나 쉬는 자세로 끝나고, 머무는 자세마다 어깨 유격이 넘어가지 않으며, 30 초를 넘지 않는다
+    #[test]
+    fn the_sweep_ends_at_rest_and_looks_from_good_poses() {
+        let mut robot = kin::load(&crate::calib::real_xml()).unwrap();
+        robot.apply_calib(&crate::calib::default_path()).unwrap();
+        let w = sweep_ways(&REST);
+        assert!(w[0].0 == "up" && w[0].1[5] <= REST[5] && w.last().unwrap().1[..5] == REST[..5]);
+        for (n, q) in w.iter().filter(|x| x.0 == "look") {
+            assert!(robot.gravity_signed(&kin::ticks_to_rad(q), &[])[1] >= LOOK_AHEAD, "{n} {q:?}");
+        }
+        let t = timed(&REST, &w).last().unwrap().0;
+        assert!(t < 36.0, "{t}");
     }
 
     /// 모르는 인자 · 남는 인자가 있으면 팔을 움직이기 전에 거절

@@ -40,7 +40,6 @@ mod rscam;
 mod scan;
 mod servo;
 mod shapecheck;
-mod sweepkeys;
 mod sysid;
 mod twin;
 mod view;
@@ -82,6 +81,7 @@ fn usage() -> ! {
          pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--then <장면 B> [--then-part a:b]] [--pass <메쉬> [--pass-part a:b] [--pass-line x0,y0:x1,y1 [--pass-yaw rad]]] [--hold n] [--loops n] [--restart-at 장] [--exit]
          pam-arm calib <기록 폴더 | 장면.txt>... | --live [--arm host:port] [--secs 180] [--out <json>]
          pam-arm move <O번호|이름|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <기억 폴더>] [--arm host:port] [--go]   (실물: 지도의 물체를 다른 자리로. --go 없으면 계획 · 충돌 검사만. docs/agent-cli.md)
+         pam-arm sweep [--mem <기억 폴더>] [--arm host:port] [--go]   (실물: 책상을 훑어보고 쉬는 자세로. --go 없으면 충돌 검사만)
          pam-arm rest [--arm host:port]  ·  pam-arm grip-cal [--arm host:port]   (실물이 움직임: 쉬는 자세로 가서 토크 끔 · 집게 빈손 닫힘 재기. pam-arm move --help)
          pam-arm models [check [--remote] | fetch [--optional] [--only <글,…>] [--to <폴더>] [--src <체크포인트>] | ls <체크포인트>]   (모델 · 팔 메쉬 · 시뮬 물체 확인 · 받기, docs/setup.md)
          pam-arm live [--arm host:port] [--port 8092] [--out <기억 폴더>] [-- <ondevice 인자>]   (실물 팔 실시간 책상 지도 + 뷰어 한 명령)
@@ -258,7 +258,7 @@ fn main() {
     }
     // pam-arm movebench <계획.txt> [--map off|on]: 팔이 직접 물체를 옮기고 그 앞뒤 지도를 채점(movebench.rs)
     if v.first().map(String::as_str) == Some("movebench") {
-        movebench::run(&v, kin::robot_xml()).unwrap_or_else(|e| fail(&e));
+        movebench::run(&v).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm depth-bench <폴더>... [--depth <공급자>] [--every N] [--note 글]
@@ -269,11 +269,6 @@ fn main() {
         return;
     }
     // pam-arm sim-export <장면> <폴더> [--robot <MJCF>]
-    // pam-arm sweep-keys [<장면>] [--slow k] [--calib json]: 벤치 바퀴마다 같은 책상 훑기(7757 keys 요청 한 줄)
-    if v.first().map(String::as_str) == Some("sweep-keys") {
-        println!("{}", sweepkeys::run(&v, &kin::robot_xml()).unwrap_or_else(|e| fail(&e)));
-        return;
-    }
     if v.first().map(String::as_str) == Some("sim-export") {
         let (Some(sc), Some(out)) = (v.get(1), v.get(2)) else { usage() };
         let robot = v.iter().position(|x| x == "--robot").and_then(|i| v.get(i + 1)).map(PathBuf::from).unwrap_or_else(|| kin::robot_xml());
@@ -284,6 +279,10 @@ fn main() {
     // pam-arm move <물체> --to <x mm> <y mm> [--go] · pam-arm rest: 지도의 물체를 다른 자리로(moveto.rs)
     if v.first().map(String::as_str) == Some("move") {
         std::process::exit(moveto::run(&v, calib::real_xml()));
+    }
+    // pam-arm sweep [--go]: 책상을 한 번 훑어보고 쉬는 자세로
+    if v.first().map(String::as_str) == Some("sweep") {
+        std::process::exit(moveto::sweep(&v, &calib::real_xml()));
     }
     if v.first().map(String::as_str) == Some("rest") {
         moveto::rest(&v).unwrap_or_else(|e| fail(&e));
