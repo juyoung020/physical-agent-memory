@@ -485,9 +485,14 @@ impl Check {
     }
 }
 
+/// 실물 관절이 명령을 따르는 빠르기: 명령이 (칸)만큼 늦게 듣고, 한 칸(20 ms)에 남은 차이의 (몫)만큼 줄어든다.
+/// 실물 스트림 두 번(2026-12-23, 치약 · 테이프)의 기록에서 잼. 늦음 없이 0.35 로 보던 때는 집게가 닫히기 전에 드는 것을 알아채지 못했다
+const FOLLOW: [(usize, f64); 6] = [(4, 0.13), (4, 0.13), (4, 0.12), (2, 0.21), (3, 0.16), (5, 0.11)];
+
 /// 팔 모델에서만 돌려 본다. 답과 지난 자세(틱)
 fn rehearse(p: &mut dyn Policy, q0: [f64; 6], secs: f64) -> (Value, Vec<[f64; 6]>) {
     let (mut q, mut qd, mut hold, mut path) = (q0, [0.0; 6], false, vec![]);
+    let mut sent = std::collections::VecDeque::from([q0; 6]);
     p.begin(&q0);
     let mut end = json!({"ok": false, "why": format!("not reached within {secs} s")});
     for k in 0..(secs / DT) as usize {
@@ -495,7 +500,9 @@ fn rehearse(p: &mut dyn Policy, q0: [f64; 6], secs: f64) -> (Value, Vec<[f64; 6]
         match p.step(&q, &qd, hold) {
             Step::Go(g) => {
                 path.push(ticks(p.robot(), &q));
-                let mut next: [f64; 6] = std::array::from_fn(|i| q[i] + 0.35 * (g[i] - q[i]));
+                sent.push_front(g);
+                sent.truncate(6);
+                let mut next: [f64; 6] = std::array::from_fn(|i| q[i] + FOLLOW[i].1 * (sent[FOLLOW[i].0][i] - q[i]));
                 hold = p.squeeze(&q, &mut next);
                 qd = std::array::from_fn(|i| (next[i] - q[i]) / DT);
                 q = next;
@@ -545,6 +552,8 @@ fn drive(p: &mut dyn Policy, arm: &ArmAddr, secs: f64, name: &str, label: &str, 
     let (mut q_prev, mut t_prev, mut qd) = (q0, Instant::now(), [0.0; 6]);
     let (t0, mut k) = (Instant::now(), 0u32);
     let (mut why, mut done) = (None, false);
+    // 서버가 마지막으로 답한 쥠
+    let mut says = false;
     while t0.elapsed().as_secs_f64() < secs {
         let now = ask(json!({"read": true}))?;
         let q = model_q(p.robot(), &read(&now)?);
@@ -564,7 +573,8 @@ fn drive(p: &mut dyn Policy, arm: &ArmAddr, secs: f64, name: &str, label: &str, 
             why = Some("turned off".to_string());
             break;
         }
-        match p.step(&q, &qd, p.holds(&q, now["hold"] == true)) {
+        says = now["hold"] == true;
+        match p.step(&q, &qd, p.holds(&q, says)) {
             Step::Go(g) => {
                 let mut g = ticks(p.robot(), &g);
                 if !p.grips() {
@@ -595,7 +605,7 @@ fn drive(p: &mut dyn Policy, arm: &ArmAddr, secs: f64, name: &str, label: &str, 
     let mut out = json!({"s": (took * 100.0).round() / 100.0, "hz": (k as f64 / took).round(), "view": p.view(&q), "ticks": end["pos"], "trace": end["trace"], "max_load": load});
     if p.grips() {
         // 선 뒤에도 쥐고 있어야 집은 것
-        let hold = p.holds(&q, true);
+        let hold = p.holds(&q, says);
         if done && !hold {
             (done, why) = (false, Some("the object slipped out after the lift".into()));
         }
