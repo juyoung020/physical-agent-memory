@@ -335,6 +335,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- New `place.bin`: in simulation it sets down 38.8 % of the objects it had not seen, the one before 28.5 % under the same conditions, with a third of the time near the motors' limit. `rl on` cannot switch it on yet.
 - New `pick.bin`: it lifts 10 of 16 objects on the slow twin arm where the one before lifted 5, and keeps the jaws shut on walls that are thinner than the map draws them. On the real arm both lifted a roll of white tape in 6 of 6 tries.
 - `twin --slow` was far slower than the real arm and stopped when given the real arm's goals; it now follows all six recorded grasps to the end.
 - `rl on pick` lifts a roll of tape in 13 of 14 tries on the real arm (2 of 9 the night before). A catch is judged only after the jaws have been told to close for 0.12 s, so slow starting jaws no longer count as blocked. The map no longer mixes the old and the new place of a pushed object: what looks different at its old place is another object, nothing is taken in when the time runs out, and a remembered shape that fails three good views in a row is built again from what is seen.
