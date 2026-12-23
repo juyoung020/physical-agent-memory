@@ -2050,7 +2050,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             // 막 놓았으면 이 장면의 판에 놓은 자리 점까지 담아 바로 낸다(뷰어는 이 판부터 쥔 물체를 따로 그리지 않음)
             let seen = hold_at(t, &stream_fix, z0v);
             mem.clock = t;
-            let put = hold_frame(&mut carry, &mut grip, grasp.as_ref(), seen, &r, &pwc, &mut mem, &mut *depth, seq.k, w);
+            let put = hold_frame(&mut carry, &mut grip, grasp.as_ref(), seen, &r, &pwc, &mut mem, &mut *depth, seq.k, w, &mut Under { pts: pw.as_mut(), floor: floor_z });
             (write_late, scene_late) = (write_late || put, scene_late || put);
             let had_dets = dets.is_some();
             // 물체 정체: 분할 장면은 마스크마다 트랙 · 생김새
@@ -2696,8 +2696,22 @@ fn grab(mem: &mut Memory, c: &V3) -> Option<(u32, Vec<u32>)> {
     Some((keep, parts))
 }
 
+/// 물체 밑의 장면 점(이름 없는 책 · 상자 윗면까지)을 점 지도에서 꺼내는 길과 책상 높이
+struct Under<'a> {
+    pts: Option<&'a mut PtsWorker>,
+    floor: f64,
+}
+impl Under<'_> {
+    fn points(&mut self, mem: &Memory, id: u32) -> Vec<V3> {
+        let (Some(pw), Some(o)) = (self.pts.as_mut(), mem.objs.iter().find(|o| o.id == id)) else { return vec![] };
+        let zone = [([0, 1, 2].map(|k| o.pos[k] - o.extent[k] / 2.0 - 0.03), [0, 1, 2].map(|k| o.pos[k] + o.extent[k] / 2.0 + 0.03))];
+        let zone = [([zone[0].0[0], zone[0].0[1], -1.0], zone[0].1)];
+        pw.lane.with(|s| s.chunks.points_in(Some(&zone)).into_iter().map(|p| p.0).filter(|p| (0..2).all(|k| p[k] >= zone[0].0[k] && p[k] <= zone[0].1[k])).collect())
+    }
+}
+
 /// 쥔 첫 자리의 물체를 쥐어 지금 자리로 옮긴다: (쥔 물체 id, 나머지 후보). 그 자리에 물체가 없으면 None
-fn take_up(mem: &mut Memory, w: &Unmatched) -> Option<(u32, Vec<u32>)> {
+fn take_up(mem: &mut Memory, w: &Unmatched, under: &mut Under) -> Option<(u32, Vec<u32>)> {
     let (id, parts) = grab_for(mem, &w.o0.1, w.want)?;
     // 닫는 턱이 고정 턱까지 민 자리에서 듦: 그 몫을 빼놓으면 놓은 자리가 그만큼 어긋난다
     match w.link.as_ref().map(|l| mem.slide(id, l)) {
@@ -2706,6 +2720,8 @@ fn take_up(mem: &mut Memory, w: &Unmatched) -> Option<(u32, Vec<u32>)> {
         None => {} // 관절값이 없는 입력
     }
     mem.hold(id, w.o0);
+    let pts = under.points(mem, id);
+    mem.stood(id, &pts, under.floor);
     let i = mem.objs.iter().position(|o| o.id == id)?;
     // 집게가 문 것은 확실히 있는 물체: 몇 번 못 봤어도 바로 화면에 내어 손과 함께 그린다(안 그러면 놓고 나서야 새 물체처럼 뜸)
     mem.objs[i].n_obs = mem.objs[i].n_obs.max(SHOW_OBS);
@@ -2826,7 +2842,7 @@ fn track_hold(sf: &stream::StreamFrame) {
 /// 쥔 물체 한 장면: 쥐기 시작(기억 물체와 짝짓고 held, 점 지도에서 그 자리 점을 떼어 냄) · 쥔 동안 물체를 집게와 함께 옮김 · 놓음(그 자리에 다시 놓인 물체로).
 /// 쥔 물체 상자 안 화소는 깊이에서 지워 지도 · 물체에 넣지 않는다. r, pwc: 이 장면 카메라 → 세계. 답: 이 장면에 놓았는가
 #[allow(clippy::too_many_arguments)]
-fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Option<&slam::stream::Grasp>, seen: Option<HoldSeen>, r: &M3, pwc: &V3, mem: &mut Memory, depth: &mut Depth, k: [f64; 4], w: usize) -> bool {
+fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Option<&slam::stream::Grasp>, seen: Option<HoldSeen>, r: &M3, pwc: &V3, mem: &mut Memory, depth: &mut Depth, k: [f64; 4], w: usize, under: &mut Under) -> bool {
     let mut put = false;
     match (grasp, carry.as_mut()) {
         (Some(g), None) => {
@@ -2840,7 +2856,7 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
                 Some(w) if w.left == LATE_FRAMES => Unmatched { now, want: g.id, n, link, ..w },
                 _ => Unmatched { want: g.id, n, o0, now, left: LATE_FRAMES, link },
             };
-            let Some((id, parts)) = take_up(mem, &w) else {
+            let Some((id, parts)) = take_up(mem, &w, under) else {
                 *grip = Some(w);
                 return false;
             };
@@ -2867,7 +2883,8 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
                 c.now = s.last;
                 mem.carry_to(c.id, c.now);
             }
-            mem.release(c.id);
+            let pts = under.points(mem, c.id);
+            mem.release_on(c.id, &pts, under.floor);
             put = true;
             common::info!("놓음: 물체 O{} 를 지금 자리에 다시 놓음", c.id);
             *carry = None;
@@ -2879,8 +2896,9 @@ fn hold_frame(carry: &mut Option<Carry>, grip: &mut Option<Unmatched>, grasp: Op
                 if let Some(s) = seen.filter(|s| s.n != 0 && s.n == w.n) {
                     w.now = s.last;
                 }
-                if let Some((id, _)) = take_up(mem, &w) {
-                    mem.release(id);
+                if let Some((id, _)) = take_up(mem, &w, under) {
+                    let pts = under.points(mem, id);
+                    mem.release_on(id, &pts, under.floor);
                     put = true;
                     common::info!("놓음: 늦게 들어온 물체 O{id} 를 집게가 놓은 자리로 옮김");
                 } else if w.left > 0 {
@@ -5254,6 +5272,43 @@ mod grab_tests {
         assert_eq!(m.objs.len(), 1);
     }
 
+    /// 넓이 s 의 면(높이 z) 점
+    fn plane(c: [f64; 2], s: [f64; 2], z: f64) -> Vec<V3> {
+        let k = |x: f64| (x / 0.003) as i32;
+        (0..k(s[0])).flat_map(|i| (0..k(s[1])).map(move |j| [c[0] - s[0] / 2.0 + i as f64 * 0.003, c[1] - s[1] / 2.0 + j as f64 * 0.003, z])).collect()
+    }
+
+    #[test]
+    fn a_thing_put_on_a_book_stands_on_the_book() {
+        // 실물 1223: 책상의 면도기를 책(이름 없는 점, 높이 20 mm) 위에 놓자 지도는 책상 높이에 놓아 책에 파묻힘. 책 → 책상, 고리 안도
+        let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let scene: Vec<V3> = plane([0.2, 0.0], [0.5, 0.2], 0.0).into_iter().chain(plane([0.2, 0.2], [0.2, 0.16], 0.020)).collect();
+        let put = |from: [f64; 2], z: f64, to: [f64; 2], up: f64| {
+            let mut m = Memory::new(0.006, 0.04);
+            let id = seen(&mut m, [from[0], from[1], z + 0.010], [0.120, 0.024, 0.012], 14);
+            assert!(m.hold(id, (i3, [from[0], from[1], z])));
+            m.stood(id, &scene, 0.0);
+            // 집게는 팔이 처지거나 덜 내려가 up 만큼 다른 높이에서 놓음
+            m.carry_to(id, (i3, [to[0], to[1], up]));
+            m.release_on(id, &scene, 0.0);
+            let o = m.objs.iter().find(|o| o.id == id).unwrap();
+            (o.pos, o.pos[2] - 0.010)
+        };
+        for up in [0.012, 0.020, 0.040] {
+            let (p, z) = put([0.2, 0.0], 0.0, [0.2, 0.2], up);
+            assert!((z - 0.020).abs() < 0.003 && (p[1] - 0.2).abs() < 0.003, "책상 → 책(놓은 높이 {up}): {z}");
+        }
+        for up in [-0.008, 0.004, 0.030] {
+            let (_, z) = put([0.2, 0.2], 0.020, [0.2, 0.0], up);
+            assert!(z.abs() < 0.003, "책 → 책상(놓은 높이 {up}): {z}");
+        }
+        let (_, z) = put([0.1, 0.0], 0.0, [0.3, 0.02], 0.006);
+        assert!(z.abs() < 0.003, "책상 → 책상: {z}");
+        // 책 옆에 붙여 놓아도 책 높이로 튀어 오르지 않음
+        let (_, z) = put([0.2, 0.0], 0.0, [0.2, 0.105], 0.002);
+        assert!(z.abs() < 0.003, "책 옆: {z}");
+    }
+
     #[test]
     fn the_move_target_is_held_not_the_nearest() {
         // 실물 wrong_held_1222: move 는 치약 O6 (319, 68) 을 옮겼는데 쥔 자리 둘레에서 테이프 O8 (335, 185) 을 쥔 것으로 봄.
@@ -5304,11 +5359,11 @@ mod grab_tests {
         let to = [o[0] + 0.058, o[1] - 0.050, o[2]];
         let s0 = HoldSeen { n: 1, t0: 0.0, open: true, first: (i3, o), last: (i3, [o[0] + 0.01, o[1], o[2]]), link: None };
         let (mut carry, mut grip, mut depth) = (None, None, Depth::default());
-        hold_frame(&mut carry, &mut grip, Some(&g), Some(s0), &i3, &cam0, &mut m, &mut depth, [1.0, 1.0, 0.0, 0.0], 1);
+        hold_frame(&mut carry, &mut grip, Some(&g), Some(s0), &i3, &cam0, &mut m, &mut depth, [1.0, 1.0, 0.0, 0.0], 1, &mut Under { pts: None, floor: 0.0 });
         assert_eq!(carry.as_ref().map(|c| c.id), Some(tape));
         // 다음 처리 장면: 집게가 벌어져 쥔 물체 없음, 받은 장면은 그 사이 옮긴 끝 자세까지 봄
         let s1 = HoldSeen { open: false, last: (i3, to), ..s0 };
-        assert!(hold_frame(&mut carry, &mut grip, None, Some(s1), &i3, &[0.0, 0.0, 0.3], &mut m, &mut depth, [1.0, 1.0, 0.0, 0.0], 1));
+        assert!(hold_frame(&mut carry, &mut grip, None, Some(s1), &i3, &[0.0, 0.0, 0.3], &mut m, &mut depth, [1.0, 1.0, 0.0, 0.0], 1, &mut Under { pts: None, floor: 0.0 }));
         let p = m.objs.iter().find(|o| o.id == tape).unwrap().pos;
         assert!((p[0] - to[0]).abs() < 0.005 && (p[1] - to[1]).abs() < 0.005, "놓은 자리 {p:?}, 기대 {to:?}");
     }

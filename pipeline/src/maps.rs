@@ -253,6 +253,13 @@ pub const CARRY_S: f64 = 60.0;
 const ABSENT_EDGE: f64 = 0.12;
 /// 검출 상자가 물체 상자에 이만큼(m) 안으로 닿으면 그 장면에 물체가 보인 것으로 본다(사라짐 판정)
 const DET_TOUCH: f64 = 0.01;
+/// 놓은 물체가 딛는 면 찾기([`Memory::ground`]): 물체 둘레로 보는 폭(m, 밑은 가려 못 봤을 수 있음) · 칸 한 변 · 바닥에서 위로 볼 폭(잰 관절값 · 점 잡음) ·
+/// 면으로 볼 칸의 몫 · 최소 칸 수
+const UNDER_M: f64 = 0.012;
+const UNDER_CELL: f64 = 0.006;
+const UNDER_UP: f64 = 0.012;
+const UNDER_SHARE: f64 = 0.15;
+const UNDER_MIN: usize = 10;
 /// 놓을 때 옮긴 모양의 밑을 책상까지 내리는 높이 상한(m)
 const SET_DOWN_DZ: f64 = 0.06;
 /// 맨바닥 칸 크기(m)
@@ -273,6 +280,8 @@ pub struct Grip0 {
     pub pose: (crate::geom::M3, V3),
     pub at: (crate::geom::M3, V3),
     pub pos: V3,
+    /// 쥐기 전 가장 낮은 점이 딛고 있던 면에서 떨어진 높이(위에서만 봐 바닥까지는 못 본 몫): 놓을 때 새 면에서 같은 높이로 세움
+    pub gap: Option<f64>,
 }
 
 /// 물체의 몸: 물체 틀의 칸 · 굵은 칸(본 횟수) · 완성 모양. 세계의 것은 모두 몸 × 자세([`Obj::pose`])에서 낸다.
@@ -292,7 +301,7 @@ pub fn cell_key(p: &V3) -> u64 {
 }
 
 /// 놓은 물체가 책상에 선 자세. at: 쥐기 전(책상에 서 있던) 자세. 이미 바로 서 있거나, 넘어갈 만큼 기울었거나, 책상에서 멀면 그 몫은 그대로
-fn resting(o: &Obj, at: &(crate::geom::M3, V3)) -> Option<(crate::geom::M3, V3)> {
+fn resting(o: &Obj, at: &(crate::geom::M3, V3), low_to: Option<f64>) -> Option<(crate::geom::M3, V3)> {
     use crate::geom::{add, mm, mv, sub, transpose};
     let body = &o.body.as_ref()?.cells;
     let pts: Vec<V3> = body.values().filter(|v| v.n > 0).map(mean).collect();
@@ -307,8 +316,8 @@ fn resting(o: &Obj, at: &(crate::geom::M3, V3)) -> Option<(crate::geom::M3, V3)>
     let side = |pose: &(crate::geom::M3, V3)| { let d = sub(&apply(pose, &mid), &apply(pose, &pts[k])); [d[0], d[1]] };
     let (a, b) = (side(&o.pose), side(&level));
     let mut to = if a[0] * b[0] + a[1] * b[1] > 0.0 { level } else { o.pose };
-    // 쥐기 전에 선 높이
-    let dz = low(at)?.1[2] - low(&to)?.1[2];
+    // 놓은 자리의 면 위(모르면 쥐기 전에 선 높이)
+    let dz = low_to.or(low(at).map(|p| p.1[2]))? - low(&to)?.1[2];
     if dz.abs() < SET_DOWN_DZ {
         to.1[2] += dz;
     }
@@ -1478,7 +1487,7 @@ impl Memory {
         o.state = "held";
         o.held_seq = seq;
         o.carry = Some(pose);
-        o.carry0 = Some(Box::new(Grip0 { pose, at: o.pose, pos: o.pos }));
+        o.carry0 = Some(Box::new(Grip0 { pose, at: o.pose, pos: o.pos, gap: None }));
         (o.absent, o.absent_cam, o.absent_spread, o.free_cam) = (0.0, None, false, None);
         o.free.clear();
         o.dirty = true;
@@ -1572,14 +1581,64 @@ impl Memory {
         self.place(i, to);
     }
 
+    /// 물체 id 가 지금 자리에서 딛는 면의 높이: 물체 밑과 둘레(UNDER_M)에 있는 장면 점(scene, 이름 없는 책 · 상자 윗면 포함)과 다른 물체의 칸 가운데
+    /// 물체 바닥 높이 low 에서 올라올 수 있는 만큼(UNDER_UP) 안의 가장 높은 면(칸의 UNDER_SHARE 가 그 높이 위). 본 점이 없으면 책상 floor
+    fn ground(&self, id: u32, low: f64, scene: &[V3], floor: f64) -> f64 {
+        let Some(&i) = self.at.get(&id) else { return floor };
+        let cell = |p: &V3| [(p[0] / UNDER_CELL).floor() as i32, (p[1] / UNDER_CELL).floor() as i32];
+        let r = (UNDER_M / UNDER_CELL).ceil() as i32;
+        let mut foot: FastMap<[i32; 2], f64> = FastMap::default();
+        for v in self.objs[i as usize].cells.values().filter(|v| v.n > 0) {
+            let c = cell(&mean(v));
+            (-r..=r).for_each(|x| (-r..=r).for_each(|y| { foot.insert([c[0] + x, c[1] + y], f64::MIN); }));
+        }
+        let others = self.objs.iter().filter(|o| o.id != id && o.carry.is_none() && !o.off_desk()).flat_map(|o| o.cells.values()).filter(|v| v.n > 0).map(mean);
+        for p in scene.iter().copied().chain(others).filter(|p| p[2] <= low + UNDER_UP) {
+            if let Some(z) = foot.get_mut(&cell(&p)) {
+                *z = z.max(p[2]);
+            }
+        }
+        let mut z: Vec<f64> = foot.into_values().filter(|z| *z > f64::MIN).collect();
+        if z.len() < UNDER_MIN {
+            return floor;
+        }
+        z.sort_by(|a, b| b.total_cmp(a));
+        z[(z.len() as f64 * UNDER_SHARE) as usize].max(floor)
+    }
+
+    /// 물체의 가장 낮은 점(세계 z)
+    fn low(&self, id: u32) -> Option<f64> {
+        self.objs[*self.at.get(&id)? as usize].cells.values().filter(|v| v.n > 0).map(|v| mean(v)[2]).reduce(f64::min)
+    }
+
+    /// 쥔 물체가 쥐기 전에 딛고 있던 면을 재 둠(아직 옮기기 전에 부름): 놓을 때 새 면에 같은 높이로 섬
+    pub fn stood(&mut self, id: u32, scene: &[V3], floor: f64) {
+        let Some(low) = self.low(id) else { return };
+        let g = self.ground(id, low, scene, floor);
+        if let Some(c) = self.at.get(&id).and_then(|&i| self.objs[i as usize].carry0.as_mut()) {
+            c.gap = Some((low - g).max(0.0));
+        }
+    }
+
+    /// [`Memory::release`] 와 같고, 놓은 자리 밑에 있는 면(책 위 · 책상) 위에 세움
+    pub fn release_on(&mut self, id: u32, scene: &[V3], floor: f64) -> Option<(crate::geom::M3, V3)> {
+        let gap = self.objs[*self.at.get(&id)? as usize].carry0.as_ref()?.gap;
+        let to = gap.zip(self.low(id)).map(|(gap, low)| self.ground(id, low - gap, scene, floor) + gap);
+        self.set_down(id, to)
+    }
+
     /// 놓음: 지금 자리에 다시 놓인 보통 물체로(상태 seen, 빈 자리 증거는 새로 셈)
     /// 답: 쥔 순간 → 놓은 자리 변환(R, t). 든 적이 없으면 None
     pub fn release(&mut self, id: u32) -> Option<(crate::geom::M3, V3)> {
+        self.set_down(id, None)
+    }
+
+    fn set_down(&mut self, id: u32, low_to: Option<f64>) -> Option<(crate::geom::M3, V3)> {
         let &i = self.at.get(&id)?;
         let i = i as usize;
         let g0 = self.objs[i].carry0.take()?;
         // 놓은 물체는 쥐기 전에 서 있던 면으로 다시 선다: 집게가 기울인 만큼 가장 낮은 점을 딛고 바로 서고, 책상 가까이면 그 높이로 내려앉는다
-        if let Some(to) = resting(&self.objs[i], &g0.at) {
+        if let Some(to) = resting(&self.objs[i], &g0.at, low_to) {
             self.place(i, to);
         }
         let o = &mut self.objs[i];

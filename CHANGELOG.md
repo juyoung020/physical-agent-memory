@@ -330,6 +330,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- A thing the gripper sets down lands on what is under it in the map: a razor put on a book stands on the book and one taken from the book to the desk on the desk (it was always put at the height it had stood at before, 16 mm inside the book).
+- The real arm's collision stop is much looser (22° behind, load 900 of 1000, ten readings): 18 of 20 stops had been a joint lagging behind, not a collision.
+- Viewer on a phone: the Show list folds to its heading and starts folded, an eye button hides everything over the map, and the title no longer lies under the buttons.
 - The paper or desk under a thing no longer goes up with it: gripping a pen used to merge the paper patch under it into the pen (look 0.51), and the pen ended 9 cm below the desk. Only pieces that look alike are merged at the grasp; the others join only if their place turns out empty.
 - `view.json` names an object's mesh only once there is one: no more mesh files without vertices, and after a stop and a resume the saved mesh stays until a new one is built.
 - The real arm's calibration takes the lean of the whole hand at the wrist roll joint (`hand_tilt_rad`, 2.2° measured in the evening of 2026-12-22): the same point seen from different poses is 3.4 mm apart instead of 6.2 mm, on poses not used for solving.

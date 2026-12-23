@@ -726,7 +726,7 @@ impl ChunkMap {
     }
 
     /// zone(세계 상자들)에 닿을 수 있는 청크 · 블록의 표면 점(없으면 모두). 상자 밖의 점도 섞여 나온다
-    fn points_in(&self, zone: Option<&[(V3, V3)]>) -> Vec<(V3, [u8; 3])> {
+    pub fn points_in(&self, zone: Option<&[(V3, V3)]>) -> Vec<(V3, [u8; 3])> {
         let mut out = vec![];
         for c in &self.chunks {
             if c.tsdf.is_none() && !near_zone(zone, &add(&mv(&c.r, &c.ball.0), &c.p), c.ball.1) {
