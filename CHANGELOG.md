@@ -156,7 +156,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Physics grasp planner C ABI (libpamplan.so).
 
 ### Changed
-- `pam-arm sweep [--go]` looks over the desk from four places and rests, after a collision check against the mapped objects. It moves on when the map has taken two or three photos at a place, not after a fixed time (11 s of motion; 42 s in all while another job took half the GPU). It replaces `sweep-keys` (106 s, a printed request to send by hand). `movebench` uses it.
+- `pam-arm sweep [--go]` looks over the desk from four places and rests, after a collision check against the mapped objects. It moves on when the map has taken two or three photos at a place, not after a fixed time (28 s in all; 42 s while another job took half the GPU). It replaces `sweep-keys` (106 s, a printed request to send by hand). `movebench` uses it.
 - Which object a detection belongs to is decided from all of its points instead of 64 picked ones: the map no longer changes with the choice of points.
 - The desk map keeps up with the camera again on large scenes: a new object looks for its points only in the parts of the map it can reach.
 - The look model behind "same object" is fitted on the benchmark's unchanged first lap only; the simulated desk scenes are no longer part of it, so their scores are an independent test ([docs/identity.md](docs/identity.md#which-record-a-detection-belongs-to)).

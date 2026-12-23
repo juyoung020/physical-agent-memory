@@ -45,7 +45,7 @@ $ pam-arm sweep --go
  "objects":[{"object":"O0 toothpaste","place_mm":[274,-60]},{"object":"O7 tube","place_mm":[280,97]}, …]}
 ```
 
-`objects` is the live map after the sweep. The arm stays at each place until the map has taken two or three photos there, so a slow or just started map makes the sweep longer, not poorer (this run: 42 s with another job on the GPU, 3.2 s a photo). An object is on the map only after several photos: far things such as the white tape at (341, 311) can need a second sweep. A failure has `stage`, `why` and `next`, as with `move`. The four places cover the desk within the arm's reach from the wood in front (y −120) to the far left (y 330); what lies outside is not looked at.
+`objects` is the live map after the sweep. The arm stays at each place until the map has taken two or three photos there, so a slow or just started map makes the sweep longer, not poorer (28 s with the GPU to itself, 1.8 s a photo; this run: 42 s with another job on the GPU, 3.2 s a photo). An object is on the map only after several photos: far things such as the white tape at (341, 311) can need a second sweep. A failure has `stage`, `why` and `next`, as with `move`. The four places cover the desk within the arm's reach from the wood in front (y −120) to the far left (y 330); what lies outside is not looked at.
 
 ## Move an object (real arm)
 
