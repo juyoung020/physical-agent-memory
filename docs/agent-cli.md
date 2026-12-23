@@ -50,7 +50,7 @@ $ pam-arm sweep --go
 ## Move an object (real arm)
 
 ```
-pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--grip <x mm> <y mm>] [--mem <memory folder>] [--arm host:port] [--tries n]
+pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--yaw <deg>] [--grip <x mm> <y mm>] [--mem <memory folder>] [--arm host:port] [--tries n]
              [--then <object> --to <x> <y> …] [--go]
 pam-arm rest [--arm host:port]
 pam-arm grip-cal [--arm host:port]
@@ -64,7 +64,8 @@ Needed: the live map (`pam-arm live`) for the objects, the servo server (`pam-ar
 |---|---|
 | `O<id>`, name, or `x y` | the object: its map id, its name when only one object has it, or a place in mm (nearest object within 50 mm). The ids are those of the live map; `pam-arm move O999 --to 300 100` lists them in `why` |
 | `--to x y` | where the object's centre goes, mm |
-| `--grip x y` | hold the object within 25 mm of this place on it, mm: its end when something stands close to its middle. Without it the middle is tried first, then every 3 cm along a long object |
+| `--yaw deg` | the direction the long side ends up in, 0 = away from the base, 90 = to the left (180° is the same). The arm takes the shorter turn, 90° at most. Without it the arm turns the object as suits it |
+| `--grip x y` | hold the object within 25 mm of this place on it, mm: its end when something stands close to its middle. Without it the middle is tried first, then up to 30 mm from it along a long object |
 | `--mem` | memory folder, default `data/memory/desk` |
 | `--arm` | servo server, default `127.0.0.1:7755`; `127.0.0.1:17755` is the [twin arm](real-arm.md) |
 | `--then` | another move, with its own object and `--to`; as many as wanted. The arm goes from one to the next without resting |
@@ -100,7 +101,7 @@ Each entry of `tasks` is the answer of one move. `map` is filled in at the end, 
 
 | Field | Meaning |
 |---|---|
-| `ok` | planned (without `--go`), or carried and set down (with it). It does not say that the map agrees: read `map` |
+| `ok` | planned (without `--go`), or carried, set down and seen at the goal by the map (with it; in a chain only the last move of each object is looked up) |
 | `plan_ms`, `motion_s` | planning time, planned duration of the motion |
 | `total_s` | with `--go`: the whole call |
 | `map.seen_at_goal`, `off_goal_mm` | the live map has the object within 45 mm of the goal, and how far off |
@@ -120,6 +121,7 @@ On failure `ok` is false (exit code 1), `why` says what happened and `next` what
 | `plan`, "none of … plans passed": … | did not move | `why` names what is in the way and on which part of the path. Another `--to`, farther from that object; or move that object first |
 | `plan`, "no grasp reaches both places": … | did not move | `why` counts the grasps out of reach and the rejected ones. `too wide`: the map holds the object wider than it is, so sweep the desk again; else a goal nearer the arm |
 | `grasp`, "closed on nothing" or "slipped while lifting" (after all `tries`) | is back at rest, torque off, object not moved on purpose but maybe pushed | let the camera look over the desk again, then retry. The object is usually a few mm from where the map has it |
+| `check` | is back at rest | the motion ran to its end but the map does not see the object at the goal: it slipped out, or the map is late. `pam-arm sweep --go`, then look where it is |
 | `approach`, `grasp`, `carry`, `home` with a stop | **stands where it stopped with the torque on, maybe holding the object** | look at the wrist picture in the viewer, then `pam-arm rest`. `rest` opens the jaws on the way, so a held object falls |
 
 Do not repeat a failed call unchanged: except after a new look at the desk, it ends the same way.
