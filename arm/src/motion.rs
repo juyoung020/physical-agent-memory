@@ -665,19 +665,17 @@ impl<B: Bus + 'static> Arm<B> {
                 continue;
             }
             let keys: Option<Vec<(f64, [f64; 6])>> = req["keys"].as_array().map(|ks| {
+                // 하나라도 틀리면 통째로 거절한다: 건너뛰거나 채운 키의 길은 아무도 검사하지 않았다(유한하지 않은 수는 JSON 에서 null 이 된다)
                 ks.iter()
-                    .filter_map(|k| {
-                        let t = k.get(0)?.as_f64()?;
-                        let q = k.get(1)?.as_array()?;
-                        (q.len() == 6).then(|| (t, std::array::from_fn(|i| q[i].as_f64().unwrap_or(2047.0))))
-                    })
-                    .collect()
+                    .map(|k| Some((k.get(0)?.as_f64()?, k.get(1)?.as_array()?.iter().map(Value::as_f64).collect::<Option<Vec<_>>>()?.try_into().ok()?)))
+                    .collect::<Option<_>>()
+                    .unwrap_or_default()
             });
             let off = req["torque_off_end"].as_bool().unwrap_or(false);
             self.carry(req["hold_id"].as_u64());
             let res = match keys {
                 Some(k) if !k.is_empty() => self.run_keys(&k, off),
-                _ => json!({"ok": false, "why": "keys 없음"}),
+                _ => json!({"ok": false, "why": "no keys, or a key that is not [seconds, [6 ticks]]; the arm did not move"}),
             };
             self.carry(None);
             self.log(&format!("move {res}"));
@@ -991,6 +989,23 @@ mod tests {
         let first = first.join().unwrap();
         assert!(first["ok"] == true && first["pos"][0] == 2147, "{first}");
         assert_eq!(go(2047.0)["ok"], true);
+    }
+
+    /// 틱 하나가 수가 아니면 그 관절을 가운데로 보내지 않고 거절한다
+    #[test]
+    fn a_key_with_a_hole_does_not_move_the_arm() {
+        let (a, ..) = arm(None, 0.0);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (b, s) = (a.clone(), l.accept().unwrap().0);
+        std::thread::spawn(move || b.h_move(s));
+        let mut r = BufReader::new(c.try_clone().unwrap());
+        for bad in [json!([[0.1, [f64::NAN, 2047, 2047, 2047, 2047, 2400]]]), json!([[0.1, [2100, 2047, 2047, 2047, 2047, 2400]], [0.2, [2100, 2047]]])] {
+            writeln!(c, "{}", json!({"keys": bad})).unwrap();
+            let mut l = String::new();
+            r.read_line(&mut l).unwrap();
+            assert!(l.contains("did not move") && !a.bus().on, "{l}");
+        }
     }
 
     #[test]
