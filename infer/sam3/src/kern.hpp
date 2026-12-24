@@ -38,9 +38,6 @@ void linear_res(cudaStream_t s, const __half* x, int M, int K, const __half* w, 
 void conv(cudaStream_t s, const __half* in, int B, int H, int W, int C, const __half* w, const float* b, int Co, int k, int stride, int pad,
           __half* out, int act = 0);
 // 2x2 보폭 2 역합성곱(NHWC): w [(dy*2+dx)*Co + co][C]. skip(출력 크기 NHWC) 을 더한 뒤 act
-// 2× 올림 합성곱(출력 32 채널) 결과를 쓰지 않고 하이퍼네트워크 벡터 hyper [B][4][32] 와 바로 내적: masks [B][4][(2H)·(2W)] f32 의 k0..3 번
-void deconv2_mask(cudaStream_t s, const __half* in, int B, int H, int W, int C, const __half* w, const float* b, const __half* skip, int act,
-                  bool skip_bcast, const __half* hyper, int k0, float* masks);
 void deconv2(cudaStream_t s, const __half* in, int B, int H, int W, int C, const __half* w, const float* b, int Co, __half* out,
              const __half* skip = nullptr, int act = 0, bool skip_bcast = false);
 
@@ -118,10 +115,6 @@ void patch_rows_pix(cudaStream_t s, const float* pix, __half* out);
 void resize_bilinear(cudaStream_t s, const float* in, int B, int hi, int wi, float* out, int ho, int wo);
 // 마스크 로짓 [B,hi,wi] → 시그모이드 → 쌍선형 → > 0.5 → u8 [B,ho,wo]
 void mask_out(cudaStream_t s, const float* logits, int B, int hi, int wi, uint8_t* out, int ho, int wo);
-// 자동 마스크 판정용(SAM 자동 마스크 생성기): 로짓 [B, hi·wi] 를 사진 ho × wo 로 쌍선형(align_corners 거짓)으로 키운 값에서
-// 마스크마다 st[6] = (> +off 화소 수, > −off 화소 수, > 0 인 화소의 x0, y0, x1, y1 반열림). st 는 이 함수가 채움
-// iou [B] 예측 IoU 로짓: 4 개 묶음의 0 번(단일 마스크)과 로짓이 iou_logit 이하인 마스크는 건너뜀(st 는 0)
-void amg_stats(cudaStream_t s, const float* logits, const float* iou, float iou_logit, int B, int hi, int wi, int ho, int wo, float off, int* st);
 // 메모리 인코더 입력: mode 0 = sigmoid(x)*20-10, mode 1 = (x>0 ? 10 : -10), mode 2 = (x>0.5 ? 10 : -10)
 void mem_mask_prep(cudaStream_t s, float* x, int64_t n, int mode);
 // x[b][r][c] += v[c] (flag[b] 일 때만, flag 는 장치)
@@ -143,5 +136,32 @@ void box_refine(cudaStream_t s, float* box, const float* delta, int n);
 void masked_mean(cudaStream_t s, const __half* x, const float* valid, __half* out, int B, int T, int C);
 // 행렬 행 복제(붙이기): dst[i] = src (bytes), n 번
 void repeat_rows(cudaStream_t s, const void* src, int64_t bytes, void* dst, int n);
+
+// ---- 점 격자 전용(points.cu) ---- 행 h·8 + j = 머리 h · 토큰 j, 표 T [5184][128] = 위치의 투영 + 편향
+constexpr int kLookSeg = 9;  // 토큰 → 사진 주의를 화소 구간 몇 개로 나눠 돌림
+constexpr int64_t kLookTmp = int64_t(kLookSeg) * 64 * (256 + 2);  // pt_look 작업 판(점 하나, float 수)
+// 토큰 투영 q [B·8][128] → [B][64][W ? 384 : 128]: 앞 256 칸 = Wᵀ·q_h(W [128][256]), 뒤 128 칸 = 머리 h 자리에만 q_h
+void pt_lift(cudaStream_t s, const __half* q, const __half* W, int B, __half* out);
+// 토큰 값 v [B·8][128] → VO [B][256][64] = Wo · v_h
+void pt_lift_v(cudaStream_t s, const __half* v, const __half* Wo, int B, __half* out);
+// 사진 → 토큰 주의 확률 P [B][5184][64]. shared: 사진 쪽 질의 q [5184][128] 가 모든 점에 같음(첫 층)
+void pt_prob_shared(cudaStream_t s, const __half* q, const __half* k, int B, __half* P);
+void pt_prob(cudaStream_t s, const __half* x, const __half* T, const __half* k, int B, __half* P);
+// y [B][5184][256] = LN(P · VO + bias + res). shared: res 가 모든 점에 같음. y == res 여도 됨
+template <class R>
+void pt_prob_out(cudaStream_t s, const __half* P, const __half* VO, const float* bias, const R* res, bool shared, const float* lg, const float* lb,
+                 float eps, int B, __half* y);
+// 토큰 → 사진 주의(q = pt_lift 결과) → 값 투영까지: out [B·8][128]. tmp = kLookTmp · B
+void pt_look(cudaStream_t s, const __half* x, const __half* T, const __half* q, const __half* Wv, const float* bv, int B, float* tmp, __half* out);
+// 예측 IoU 로짓이 thr 를 넘는 다중 마스크가 있는 점: sel[0..n) = 점 번호, sel[B] = n
+void pt_gate(cudaStream_t s, const float* iou, float thr, int B, int* sel);
+// sel 의 점만: 첫 올림 + skip + LN + GELU → [칸][144²][64], 두 번째 올림 → 마스크 1–3 [칸][4][288²]
+void pt_up1(cudaStream_t s, const __half* x, const int* sel, int B, const __half* W, const float* bias, const __half* skip, const float* lg,
+            const float* lb, float eps, __half* y);
+void pt_up2_mask(cudaStream_t s, const __half* x, const int* sel, int B, const __half* W, const float* bias, const __half* skip, const __half* hyper,
+                 float* masks);
+// 자동 마스크 판정(SAM 자동 마스크 생성기), sel 의 점만: 로짓을 사진 ho × wo 로 쌍선형(align_corners 거짓)으로 키운 값에서
+// st[점][마스크][6] = (> +off 화소 수, > −off 화소 수, > 0 인 화소의 x0, y0, x1, y1 반열림). 예측 IoU 로짓이 iou_logit 이하면 0
+void pt_stats(cudaStream_t s, const float* masks, const float* iou, const int* sel, float iou_logit, int B, int ho, int wo, float off, int* st);
 
 }  // namespace sam3

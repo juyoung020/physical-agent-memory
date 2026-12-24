@@ -245,9 +245,11 @@ Net::Net(const std::string& dir, const NetOpts& o, pam::Stream& s) : o_(o), s_(s
 
   // --- 오래 사는 버퍼 ---
   work_.init((o.work_mb ? o.work_mb : size_t(std::max(300 + 60 * o.max_prompts, 120 + 80 * o.max_objs))) << 20, s);
-  det0 = work_.get<__half>(size_t(S0_) * S0_ * 256);
-  det1 = work_.get<__half>(size_t(S1_) * S1_ * 256);
-  det2 = work_.get<__half>(size_t(N_) * 256);
+  // 검출 목 · 픽셀 디코더 자리는 글 프롬프트가 있을 때만(점 격자는 추적 목만 씀)
+  const size_t det = o.max_prompts > 0;
+  det0 = work_.get<__half>(det * S0_ * S0_ * 256);
+  det1 = work_.get<__half>(det * S1_ * S1_ * 256);
+  det2 = work_.get<__half>(det * N_ * 256);
   trk_s0 = work_.get<__half>(size_t(288 * 288) * 32);
   trk_s1 = work_.get<__half>(size_t(144 * 144) * 64);
   trk2 = work_.get<__half>(size_t(kTok) * 256);
@@ -256,12 +258,14 @@ Net::Net(const std::string& dir, const NetOpts& o, pam::Stream& s) : o_(o), s_(s
   dpres_ = work_.get<float>(NP);
   dbox_ = work_.get<float>(NP * 800);
   dmembed_ = work_.get<__half>(size_t(NP) * 200 * 256);
-  dinst_ = work_.get<__half>(size_t(S0_) * S0_ * 256);
+  dinst_ = work_.get<__half>(det * S0_ * S0_ * 256);
   denc_ = work_.get<float>(size_t(NP) * N_ * 256);
   dec_masks_ = work_.get<float>(size_t(OB) * 4 * 82944);
   dec_iou_ = work_.get<float>(OB * 4);
   dec_obj_ = work_.get<float>(OB);
   dec_ptr_ = work_.get<float>(OB * 4 * 256);
+  pt_x0_ = work_.get<float>(size_t(kTok) * 256);
+  for (__half** t : {&pt_k0_, &pt_v0_, &pt_q0_, &pt_tk1_, &pt_tq1_, &pt_tkf_}) *t = work_.get<__half>(size_t(kTok) * 128);
   S3_CUDA(cudaStreamSynchronize(s_));
 }
 Net::~Net() = default;
@@ -786,7 +790,15 @@ void Net::point_tokens(int B, const float* xy, __half* out) {
 
 void Net::sam1_embed(__half* out) { add_f16(s_, trk2, no_mem_, out, int64_t(N_) * 256, 256); }
 
-DecOut Net::sam_decode(int B, const __half* emb, const __half* dense, const __half* tokens, bool emb_one, bool multi) {
+// 하이퍼네트워크: 마스크 토큰 m0..3 → [B][4][32]
+void Net::hypernet(const __half* q16, int B, int m0, __half* hyper) {
+  for (int i = m0; i < 4; ++i) {
+    const std::string H = TM + "mask_decoder.output_hypernetworks_mlps." + std::to_string(i) + ".";
+    mlp3(H + "proj_in|" + H + "layers.0|" + H + "proj_out", q16 + (2 + i) * 256, 256, 8 * 256, 1, B, 32, hyper + i * 32, false, 32, 128);
+  }
+}
+
+DecOut Net::sam_decode(int B, const __half* emb, const __half* dense, const __half* tokens, bool emb_one) {
   S3_CHECK(B >= 1 && B <= o_.max_objs, "sam_decode: B=%d", B);
   const size_t mk = work_.mark();
   const int N = kTok, C = 256, R = B * N;
@@ -848,37 +860,132 @@ DecOut Net::sam_decode(int B, const __half* emb, const __half* dense, const __ha
   to_f32(s_, q16, q32, int64_t(B) * 8 * C);
   tattn(X + "final_attn_token_to_image", qp, 8, kp, keys, N, B, q32, true);
   layernorm(s_, q32, q16, f(X + "layer_norm_final_attn.weight"), f(X + "layer_norm_final_attn.bias"), B * 8, C, 1e-5f);
-  // 올림 + 마스크. 하이퍼네트워크 벡터를 먼저 만들고, 점 격자(multi)는 두 번째 올림을 쓰지 않고 바로 마스크로(deconv2_mask)
+  // 올림 + 마스크
   __half* u1 = work_.get<__half>(size_t(B) * 144 * 144 * 64);
   __half* u1b = work_.get<__half>(size_t(B) * 144 * 144 * 64);
+  __half* u2 = work_.get<__half>(size_t(B) * 82944 * 32);
   __half* hyper = work_.get<__half>(size_t(B) * 4 * 32);
-  const int m0 = multi ? 1 : 0;
-  for (int i = m0; i < 4; ++i) {
-    const std::string H = M + "output_hypernetworks_mlps." + std::to_string(i) + ".";
-    mlp3(H + "proj_in|" + H + "layers.0|" + H + "proj_out", q16 + (2 + i) * C, C, 8 * C, 1, B, 32, hyper + i * 32, false, 32, 128);
-  }
+  hypernet(q16, B, 0, hyper);
   deconv2(s_, keys, B, 72, 72, C, hdeconv(M + "upscale_conv1.weight"), f(M + "upscale_conv1.bias"), 64, u1, trk_s1, ACT_NONE, true);
   layernorm_gelu(s_, u1, u1b, f(M + "upscale_layer_norm.weight"), f(M + "upscale_layer_norm.bias"), B * 144 * 144, 64, 1e-6f);
-  if (multi) {
-    deconv2_mask(s_, u1b, B, 144, 144, 64, hdeconv(M + "upscale_conv2.weight"), f(M + "upscale_conv2.bias"), trk_s0, ACT_GELU, true, hyper, m0,
-                 dec_masks_);
-  } else {
-    __half* u2 = work_.get<__half>(size_t(B) * 82944 * 32);
-    deconv2(s_, u1b, B, 144, 144, 64, hdeconv(M + "upscale_conv2.weight"), f(M + "upscale_conv2.bias"), 32, u2, trk_s0, ACT_GELU, true);
-    Gemm g{hyper, 32, 128, u2, 32, int64_t(82944) * 32, dec_masks_, 82944, int64_t(4) * 82944};
-    g.c_f32 = true;
-    gemm(s_, 4, 82944, 32, B, g);
-  }
+  deconv2(s_, u1b, B, 144, 144, 64, hdeconv(M + "upscale_conv2.weight"), f(M + "upscale_conv2.bias"), 32, u2, trk_s0, ACT_GELU, true);
+  Gemm g{hyper, 32, 128, u2, 32, int64_t(82944) * 32, dec_masks_, 82944, int64_t(4) * 82944};
+  g.c_f32 = true;
+  gemm(s_, 4, 82944, 32, B, g);
   mlp3(M + "iou_prediction_head.proj_in|" + M + "iou_prediction_head.layers.0|" + M + "iou_prediction_head.proj_out", q16 + C, C, 8 * C, 1, B, 4,
        dec_iou_, true, 4, 4);
-  if (!multi) {
-    mlp3(M + "pred_obj_score_head.proj_in|" + M + "pred_obj_score_head.layers.0|" + M + "pred_obj_score_head.proj_out", q16, C, 8 * C, 1, B, 1,
-         dec_obj_, true, 1, 1);
-    mlp3(TM + "object_pointer_proj.proj_in|" + TM + "object_pointer_proj.layers.0|" + TM + "object_pointer_proj.proj_out", q16 + 2 * C, C, 8 * C, 4,
-         B, C, dec_ptr_, true, C, 4 * C);
-  }
+  mlp3(M + "pred_obj_score_head.proj_in|" + M + "pred_obj_score_head.layers.0|" + M + "pred_obj_score_head.proj_out", q16, C, 8 * C, 1, B, 1,
+       dec_obj_, true, 1, 1);
+  mlp3(TM + "object_pointer_proj.proj_in|" + TM + "object_pointer_proj.layers.0|" + TM + "object_pointer_proj.proj_out", q16 + 2 * C, C, 8 * C, 4,
+       B, C, dec_ptr_, true, C, 4 * C);
   work_.reset(mk);
   return {dec_masks_, dec_iou_, dec_obj_, dec_ptr_};
+}
+
+void Net::points_image(const __half* emb) {
+  const int N = kTok, C = 256, D = 128;
+  const std::string X = TM + "mask_decoder.transformer.", T0 = X + "layers.0.cross_attn_token_to_image.", I0 = X + "layers.0.cross_attn_image_to_token.";
+  const size_t mk = work_.mark();
+  if (!pt_tab_) {
+    auto tab = [&](const std::string& p, __half* t) { linear(s_, img_pe_, N, C, h(p + ".weight"), f(p + ".bias"), D, t); };
+    tab(X + "layers.1.cross_attn_token_to_image.k_proj", pt_tk1_);
+    tab(X + "layers.1.cross_attn_image_to_token.q_proj", pt_tq1_);
+    tab(X + "final_attn_token_to_image.k_proj", pt_tkf_);
+    pt_tab_ = true;
+  }
+  __half* x = work_.get<__half>(size_t(N) * C);
+  __half* xp = work_.get<__half>(size_t(N) * C);
+  to_f32(s_, emb, pt_x0_, int64_t(N) * C, no_mask_, C);
+  to_f16(s_, pt_x0_, x, int64_t(N) * C);
+  add_f16(s_, x, img_pe_, xp, int64_t(N) * C);
+  linear(s_, xp, N, C, h(T0 + "k_proj.weight"), f(T0 + "k_proj.bias"), D, pt_k0_);
+  linear(s_, x, N, C, h(T0 + "v_proj.weight"), f(T0 + "v_proj.bias"), D, pt_v0_);
+  linear(s_, xp, N, C, h(I0 + "q_proj.weight"), f(I0 + "q_proj.bias"), D, pt_q0_);
+  work_.reset(mk);
+}
+
+// sam_decode 와 같은 식을 points.cu 의 순서로(사진 토큰의 투영을 쓰지 않음): 결과는 반올림 차이까지 같음
+DecOut Net::points_decode(int B, const __half* tq, float iou_logit, int* sel) {
+  S3_CHECK(B >= 1 && B <= o_.max_objs, "points_decode: B=%d", B);
+  const size_t mk = work_.mark();
+  const int N = kTok, C = 256, D = 128, Q = B * 8;
+  const std::string M = TM + "mask_decoder.", X = M + "transformer.";
+  __half* x = work_.get<__half>(size_t(B) * N * C);    // 사진 토큰
+  __half* P = work_.get<__half>(size_t(B) * N * 64);   // 사진 → 토큰 확률
+  __half* VO = work_.get<__half>(size_t(B) * C * 64);
+  __half* QL = work_.get<__half>(size_t(B) * 64 * (C + D));
+  float* look = work_.get<float>(size_t(B) * kLookTmp);
+  float* q32 = work_.get<float>(size_t(Q) * C);
+  __half* q16 = work_.get<__half>(size_t(Q) * C);
+  __half* qp = work_.get<__half>(size_t(Q) * C);
+  __half* m16 = work_.get<__half>(size_t(Q) * 2048);
+  __half* pa = work_.get<__half>(size_t(Q) * D);
+  __half* pb = work_.get<__half>(size_t(Q) * D);
+  auto proj = [&](const std::string& p, const __half* in, __half* out) { linear(s_, in, Q, C, h(p + ".weight"), f(p + ".bias"), D, out); };
+  auto norm = [&](const std::string& p) { layernorm(s_, q32, q16, f(p + ".weight"), f(p + ".bias"), Q, C, 1e-5f); };
+  auto look1 = [&](const std::string& p, const __half* T) {  // 토큰 → 사진(x), 잔차 q32 에 더함
+    proj(p + ".q_proj", qp, pa);
+    pt_lift(s_, pa, h(p + ".k_proj.weight"), B, QL);
+    pt_look(s_, x, T, QL, h(p + ".v_proj.weight"), f(p + ".v_proj.bias"), B, look, pb);
+    linear_res(s_, pb, Q, D, h(p + ".o_proj.weight"), f(p + ".o_proj.bias"), C, q32);
+  };
+  S3_CUDA(cudaMemcpyAsync(q16, tq, size_t(Q) * C * 2, cudaMemcpyDeviceToDevice, s_));
+  for (int l = 0; l < 2; ++l) {
+    const std::string L = X + "layers." + std::to_string(l) + ".", T2I = L + "cross_attn_token_to_image", I2T = L + "cross_attn_image_to_token";
+    if (l == 0) {
+      tattn(L + "self_attn", q16, 8, q16, q16, 8, B, q32, false);
+    } else {
+      add_f16(s_, q16, tq, qp, int64_t(Q) * C);
+      to_f32(s_, q16, q32, int64_t(Q) * C);
+      tattn(L + "self_attn", qp, 8, qp, q16, 8, B, q32, true);
+    }
+    norm(L + "layer_norm1");
+    add_f16(s_, q16, tq, qp, int64_t(Q) * C);
+    to_f32(s_, q16, q32, int64_t(Q) * C);
+    if (l == 0) {
+      // 키 · 값이 모든 점에 같음: 점 B 개의 토큰을 질의 8·B 개로 이어 한 번에
+      proj(T2I + ".q_proj", qp, pa);
+      attention(attn_tok(pa, D, 0, pt_k0_, D, 0, pt_v0_, D, 0, pb, D, 0, 16, Q, N, 0.25f), 1, 8, 16, s_);
+      linear_res(s_, pb, Q, D, h(T2I + ".o_proj.weight"), f(T2I + ".o_proj.bias"), C, q32);
+    } else {
+      look1(T2I, pt_tk1_);
+    }
+    norm(L + "layer_norm2");
+    linear(s_, q16, Q, C, h(L + "mlp.proj_in.weight"), f(L + "mlp.proj_in.bias"), 2048, m16, ACT_RELU);
+    to_f32(s_, q16, q32, int64_t(Q) * C);
+    linear_res(s_, m16, Q, 2048, h(L + "mlp.proj_out.weight"), f(L + "mlp.proj_out.bias"), C, q32);
+    norm(L + "layer_norm3");
+    add_f16(s_, q16, tq, qp, int64_t(Q) * C);
+    proj(I2T + ".k_proj", qp, pa);
+    proj(I2T + ".v_proj", q16, pb);
+    pt_lift_v(s_, pb, h(I2T + ".o_proj.weight"), B, VO);
+    const float *bo = f(I2T + ".o_proj.bias"), *lg = f(L + "layer_norm4.weight"), *lb = f(L + "layer_norm4.bias");
+    if (l == 0) {
+      pt_lift(s_, pa, nullptr, B, QL);
+      pt_prob_shared(s_, pt_q0_, QL, B, P);
+      pt_prob_out(s_, P, VO, bo, pt_x0_, true, lg, lb, 1e-5f, B, x);
+    } else {
+      pt_lift(s_, pa, h(I2T + ".q_proj.weight"), B, QL);
+      pt_prob(s_, x, pt_tq1_, QL, B, P);
+      pt_prob_out(s_, P, VO, bo, static_cast<const __half*>(x), false, lg, lb, 1e-5f, B, x);
+    }
+  }
+  add_f16(s_, q16, tq, qp, int64_t(Q) * C);
+  to_f32(s_, q16, q32, int64_t(Q) * C);
+  look1(X + "final_attn_token_to_image", pt_tkf_);
+  norm(X + "layer_norm_final_attn");
+  // 예측 IoU 는 토큰만으로 나옴: 문턱을 넘는 점만 올림 · 마스크를 만듦
+  mlp3(M + "iou_prediction_head.proj_in|" + M + "iou_prediction_head.layers.0|" + M + "iou_prediction_head.proj_out", q16 + C, C, 8 * C, 1, B, 4,
+       dec_iou_, true, 4, 4);
+  pt_gate(s_, dec_iou_, iou_logit, B, sel);
+  __half* hyper = work_.get<__half>(size_t(B) * 4 * 32);
+  hypernet(q16, B, 1, hyper);
+  __half* u1 = work_.get<__half>(size_t(B) * 144 * 144 * 64);
+  pt_up1(s_, x, sel, B, hdeconv(M + "upscale_conv1.weight"), f(M + "upscale_conv1.bias"), trk_s1, f(M + "upscale_layer_norm.weight"),
+         f(M + "upscale_layer_norm.bias"), 1e-6f, u1);
+  pt_up2_mask(s_, u1, sel, B, hdeconv(M + "upscale_conv2.weight"), f(M + "upscale_conv2.bias"), trk_s0, hyper, dec_masks_);
+  work_.reset(mk);
+  return {dec_masks_, dec_iou_, nullptr, nullptr};
 }
 
 void Net::mask_prompt(int B, const float* m1008, __half* dense) {

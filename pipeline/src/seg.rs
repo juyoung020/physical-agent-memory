@@ -1,7 +1,7 @@
 //! 물체 분할(클래스 없는 물체 1 클래스). 이름은 분할이 아니라 SigLIP2 사진 벡터(embed.rs)가 붙인다.
 //! C-RADIOv4 → SAM 3(RadioSam3): RADIO 등뼈를 사진을 1152² 로 늘려 돌린 sam3 적응 머리 출력을 SAM 3 등뼈 자리에, SAM 3 점 · 상자 과제를
 //! 32 × 32 점 격자로(SAM 2 자동 마스크 생성기 기본값) 돌려 글 없이 모든 물체 마스크(infer::sam3::Sam3::everything). `--seg` 에 SAM 3 모델 폴더(models/sam3)
-
+use infer::sam3::{RADIO_AMG as RADIO_SAM3_AMG, RADIO_BATCH as RADIO_SAM3_BATCH, RADIO_IN as RADIO_SAM3_IN};
 
 #[derive(Clone)]
 pub struct Det {
@@ -223,12 +223,6 @@ impl Drop for RadioSam3 {
     }
 }
 
-/// RADIO → SAM 3 의 RADIO 입력 한 변(공식 DEFAULT_RADIO_RESOLUTION = 1008 · 16 / 14)
-pub const RADIO_SAM3_IN: usize = 1152;
-/// RADIO → SAM 3 의 점 격자 마스크 디코더 묶음(점 수)
-pub const RADIO_SAM3_BATCH: usize = 16;
-/// RADIO → SAM 3 의 점 격자 설정: SAM 2 자동 마스크 생성기 기본값에서 안정성 문턱 0.95 → 0.9(손목 사진 10 장 · 표시한 책상 물체 24 개에서 찾음 14 → 20)
-pub const RADIO_SAM3_AMG: infer::sam3::Amg = infer::sam3::Amg { points_per_side: 32, pred_iou_thresh: 0.8, stability_thresh: 0.9, box_nms_thresh: 0.7 };
 type Pools = std::sync::Arc<std::sync::Mutex<(Vec<Vec<u8>>, Vec<SegRaw>)>>;
 
 /// 분할 실행기: RADIO → SAM 3 을 직접 짠 CUDA 로 돌린다.

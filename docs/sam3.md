@@ -30,7 +30,7 @@ Timing (RTX 5070 Ti, 640 × 480, 9 prompts): from features 150–330 ms per fram
 
 ## Prompt choice on the wrist camera
 
-10 wrist frames from `data/calib/rec_*`, C-RADIOv4 `sam3` features from the official reference, score threshold 0.5 for text prompts. Desk objects marked by hand as boxes (24: 2 caps, 6 battery packs, 14 boxes, 1 calculator, 1 multi-tap); a hit is a mask whose box has IoU ≥ 0.4 with a marked box. "Other" masks lie on none of them (jaws, paper, cables, background). Time per frame from the backbone features (the RADIO backbone itself not included), GPU shared with another job.
+10 wrist frames from `data/calib/rec_*`, C-RADIOv4 `sam3` features from the official reference, score threshold 0.5 for text prompts. Desk objects marked by hand as boxes (24: 2 caps, 6 battery packs, 14 boxes, 1 calculator, 1 multi-tap); a hit is a mask whose box has IoU ≥ 0.4 with a marked box. "Other" masks lie on none of them (jaws, paper, cables, background). Time per frame from the backbone features (the RADIO backbone itself not included), GPU shared with another job; the `everything` rows were timed with the tracker's general decoder.
 
 | masks from | masks / frame | recall (cap · battery · box · calculator · multi-tap) | other masks | ms / frame |
 |---|---|---|---|---|
@@ -52,23 +52,23 @@ Timing (RTX 5070 Ti, 640 × 480, 9 prompts): from features 150–330 ms per fram
 
 ## In the live map (default segmenter)
 
-`ondevice` on the PC segments with C-RADIOv4 → SAM 3 (`pipeline/src/seg.rs`, `RadioSam3`): the RADIO backbone (`gpu::vit::Vit::open_at(…, 1152, 1152)`, the photo stretched like the official SAM 3 processor) gives the `sam3` adaptor output, and `Sam3::everything` runs a 32 × 32 point grid on it in batches of 16 points, with stability ≥ 0.9 instead of 0.95 (`RADIO_SAM3_AMG`). Only SAM 3's tracker neck and mask decoder are loaded (`Opts::everything`, no text prompts).
+`ondevice` on the PC segments with C-RADIOv4 → SAM 3 (`pipeline/src/seg.rs`, `RadioSam3`): the RADIO backbone (`gpu::vit::Vit::open_at(…, 1152, 1152)`, the photo stretched like the official SAM 3 processor) gives the `sam3` adaptor output, and `Sam3::everything` runs a 32 × 32 point grid on it in batches of 64 points, with stability ≥ 0.9 instead of 0.95 (`RADIO_SAM3_AMG`). Only SAM 3's tracker neck and mask decoder are loaded (`Opts::everything`, no text prompts).
 
 Every 20 keyframes and at the end `ondevice` logs the mean time per keyframe of each stage: RADIO (backbone and adaptor heads, GPU time), SAM 3 (image side, point decoding, NMS and the kept masks at photo size), names and identity. `sam3_run` prints the SAM 3 split per frame and `vit_dump` the RADIO split.
 
-Replays of the four desk recordings (RTX 5070 Ti, nothing else on the GPU, no per-frame tracking pass): RADIO 115 ms (backbone 97, adaptor heads 18), SAM 3 310 ms (image side 9, 1024-point decoding 288, NMS and masks 13), names and identity 8 ms. With 16 × 16 points SAM 3 takes 98 ms.
+Time per photo on an RTX 3060 (640 × 480, 3 photos of `sms2`, 5 runs each, medians of two sittings), measured while the live server segments on the same GPU, which about doubles every number: RADIO 1021 ms (backbone 873, adaptor heads 150), SAM 3 746 ms (image side 40, 1024-point decoding 689, NMS and masks 14). Without interruption the GPU work of SAM 3 adds up to about 0.3 s (the shortest run of every kernel, from an `nsys` trace).
 
 ### Point grid size
 
-The 10 marked wrist frames above, C-RADIOv4 `sam3` features from PAM's own RADIO port (identical results to the official reference features at 32 × 32: 22.6 masks per frame, 20/24), stability ≥ 0.9. RTX 5070 Ti with nothing else on the GPU, median of the 10 frames; "points" is the point decoding, "total" adds the image side (6 ms) and NMS with the kept masks (8–16 ms). Best IoU = mean over the 24 marked objects of the best mask box IoU.
+The 10 marked wrist frames above, C-RADIOv4 `sam3` features from PAM's own RADIO port (identical results to the official reference features at 32 × 32: 22.6 masks per frame, 20/24), stability ≥ 0.9. The point decoding time grows with the number of points. Best IoU = mean over the 24 marked objects of the best mask box IoU.
 
-| grid | points | masks / frame | recall | other masks | best IoU | points ms | total ms |
-|---|---|---|---|---|---|---|---|
-| 12 × 12 | 144 | 13.3 | 18/24 | 111 | 0.655 | 47 | 61 |
-| 16 × 16 | 256 | 16.9 | **20/24** | 145 | 0.726 | 83 | 100 |
-| 20 × 20 | 400 | 17.7 | 19/24 | 153 | 0.723 | 127 | 145 |
-| 24 × 24 | 576 | 19.3 | 21/24 | 167 | 0.743 | 183 | 202 |
-| **32 × 32 (default)** | 1024 | 22.6 | 20/24 | 201 | 0.723 | 331 | 352 |
+| grid | points | masks / frame | recall | other masks | best IoU |
+|---|---|---|---|---|---|
+| 12 × 12 | 144 | 13.3 | 18/24 | 111 | 0.655 |
+| 16 × 16 | 256 | 16.9 | **20/24** | 145 | 0.726 |
+| 20 × 20 | 400 | 17.7 | 19/24 | 153 | 0.723 |
+| 24 × 24 | 576 | 19.3 | 21/24 | 167 | 0.743 |
+| **32 × 32 (default)** | 1024 | 22.6 | 20/24 | 201 | 0.723 |
 
 On the marked frames 16 × 16 finds the same objects as 32 × 32 and drops background pieces; on the four desk recordings it loses three real objects (a second battery pack, a small LED device, and the calculator, which joins the notebook next to it). A second pass at 32 × 32 spacing inside the masks whose box is longer than 35 % of the photo width adds 180–550 points and 60–180 ms a keyframe and keeps the calculator joined; the full second pass (also inside low-score masks and outside every mask, 1276 points, 430 ms) separates it. Two other ways to spend fewer points, measured on the official reference features, match a uniform grid of the same size at extra cost, so the grid stays uniform: skipping grid points inside an already kept mask (32 × 32 processed coarse to fine: 489 points, 20/24, best IoU 0.691) and points at the centres of SLIC clusters of the SAM 3 image embedding (256 points: 20/24, best IoU 0.709; 529 points: 20/24, 0.722).
 
@@ -76,9 +76,28 @@ RADIO at 1152², same GPU, idle: 114 ms a frame (GPU: backbone 98 ms, the three 
 
 ### Point-grid kernels
 
-The point decoder projects the image side of the first layer once per image, builds the grid tokens once, checks stability only for masks past the IoU threshold and decodes the kept masks again instead of storing every candidate. The image tokens' layer norm, f32 residual copy and position add run as one kernel, and so do the upscaling layer norm and GELU; their output is byte-identical to the separate kernels (32 × 32, idle RTX 5070 Ti: 378 → 352 ms a frame). For the grid the decoder makes only the three multimask outputs (no single-mask output, object score or object pointer), computes the hypernetwork vectors first and lets the second 2× upscaling write the masks directly: its epilogue dots each output pixel's 32 channels with the hypernetwork vectors instead of writing the 288² × 32 map (`deconv2_mask`). The masks stay byte-identical on the 10 marked frames, and the 1024-point decoding takes 282 ms instead of 327. Batches of 32 points give the same bytes in 319 ms with 0.4 GB more GPU memory (5 % on an RTX 3060).
+The grid has its own decoder, `Net::points_image` (once per photo) and `Net::points_decode` (64 points at a time), with the kernels in `infer/sam3/src/points.cu`. The network and its weights are the ones of SAM 3's mask decoder (`Net::sam_decode`, used by the tracker); the order of the multiplications differs. Every point has its own copy of the 72 × 72 × 256 image tokens, and reading and writing those copies is what takes the time, so the kernels keep the number of passes over them low:
 
-GPU memory in `ondevice`: SAM 3 about 1.8 GB beside the one RADIO pass at 1152².
+- **Attention without projecting the image tokens.** A point has 8 tokens and 8 heads, 64 rows. For token → image attention the score q · (Wk (x + pos) + bk) is computed as (Wkᵀ q) · x + q · T, where T = Wk pos + bk is a table made once per model, and the values as Wv (Σ p · x) + bv (`k_look`, `k_look_out`). Image → token attention is one product with 64 columns and a softmax over 8 (`k_prob`), then a product with Wo · v whose epilogue adds bias and residual and does the LayerNorm (`k_prob_out`). No projected copy of the image tokens is written.
+- **First layer.** The image side is the same for all points: its projections are made once per photo, and the queries of 64 points run as one attention.
+- **Masks only where they can be kept.** The predicted IoU comes from the tokens alone, before the upscaling. `k_gate` lists the points with a mask above the IoU threshold on the GPU, and only those are upscaled (766–919 of 1024 on 18 desk photos).
+- **Upscaling in two kernels.** The first 2× step does skip, LayerNorm and GELU in its epilogue (`k_up1`); the second dots each output pixel's 32 channels with the hypernetwork vectors and writes the three masks (`k_up2_mask`).
+- **One wait per photo.** All batches are queued; predicted IoU and stability counts come to the host once. The kept masks are decoded again instead of storing every candidate.
+- Blocks that read a table shared by all points (T, first-layer input, skip features) run next to each other, so the table comes from the L2 cache. All these kernels except `k_look` accumulate products in fp16 over 32 terms and add those sums in fp32; GeForce tensor cores do that at twice the fp32-accumulate rate.
+
+### Comparing two versions
+
+`segbench` (`pipeline/src/bin/segbench.rs`) runs photos of recordings through RADIO → SAM 3 with the map's settings and compares two result folders mask by mask:
+
+```
+target/release/segbench run <dir> data/bench/desk/{sms2,body3,chain1}.mmf --every 150 --max 6 --feat   # masks (.seg), features, median ms
+target/release/segbench run <dir2> <the same recordings and steps> --from <dir>                        # SAM 3 only, on the kept features
+target/release/segbench cmp <dir> <dir2>                                                                # matched IoU, missed, extra
+```
+
+The point-grid decoder against `Net::sam_decode` with the same features, 48 photos of eight desk recordings (`sms2 body3 chain1 take5 cover_final fine1 recal1222n vanish`, `--every 150 --max 6`): of 636 masks 634 match at IoU ≥ 0.9, mean IoU 0.9998, lowest 0.983, largest score difference 0.004. Two masks are missing and two others appear, all within rounding of a threshold: a second mask of a 21 × 13 pixel screw hole on the gripper jaw, and three masks of which the other side keeps a near copy (IoU 0.97–0.99).
+
+GPU memory in `ondevice`: SAM 3 1.7 GB beside the one RADIO pass at 1152².
 
 ## Sim gate by grid size
 

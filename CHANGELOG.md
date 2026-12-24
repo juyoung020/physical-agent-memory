@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `segbench`: runs recorded photos through the segmenter and compares two versions mask by mask (`docs/sam3.md`).
 - `pam-arm seq` looks for every placed object on the live map while the arm goes on, and stops when it is more than 30 mm from its goal; `seen` in the answer says how far off each one is. Tried with recorded map states and a stand-in map only.
 - `pam-arm sysid response` fits how the servos follow a goal to recorded motions, and `sysid check --slow` compares `twin --slow` with the real arm, split into still, slow and fast (`docs/sysid.md`).
 - `pam-arm seq "pick O3; place on O7; press button; rest" --go`: several things in one call, without the agent in between; it stops at the first step that fails. New hand steps: `grab`, `go`, `go by`, `push`, `press`. Places in words: `place on`, `beside`, `edge of`, `free`. Tried on the twin arm only.
@@ -177,6 +178,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Physics grasp planner C ABI (libpamplan.so).
 
 ### Changed
+- Finding the objects in a photo is about 3.5 times as fast in its slowest step (SAM 3 point decoding, 2.3–2.6 s to 0.64–0.74 s on a shared RTX 3060); 634 of 636 masks on 48 desk photos stay the same (`docs/sam3.md`).
 - `pam-arm seq` takes 25 to 40 % less time: one motion from a placed object to the next pick or to rest, no standing still around the policy, planning of a `grab` in 0.1 s instead of 1 s and more. The servo server has to be restarted with this version for all of it.
 - `pam-arm twin --slow` and `rl bench` follow goals as the real servos do, with a fixed acceleration: in grasps not used for fitting the fingertips are 3.3 mm from the real ones in fast motion, before 6.3 mm. Their load readings follow the real ones too, and the hand gives when it is pressed on the desk.
 - `rl on pick` also tries again when the time runs out or the object slips, not only after an empty close.

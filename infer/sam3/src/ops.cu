@@ -495,10 +495,13 @@ __global__ void k_amg_init(int* st, int B, int ho, int wo) {
   int* s = st + b * 6;
   s[0] = 0, s[1] = 0, s[2] = wo, s[3] = ho, s[4] = 0, s[5] = 0;
 }
-__global__ void k_amg_stats(const float* lg, const float* iou, float iou_logit, int hi, int wi, int ho, int wo, float off, int* st) {
-  const int b = blockIdx.y;
-  if (b % 4 == 0 || !(iou[b] > iou_logit)) return;  // 블록 전체가 같은 마스크: 함께 빠짐
-  const float* m = lg + int64_t(b) * hi * wi;
+// 마스크 lg[칸·4 + k] 의 판정을 st[점·4 + k] 에: 점 = sel[칸](칸 ≥ sel[B] 이면 끝)
+__global__ void k_amg_stats(const float* lg, const float* iou, const int* sel, int B, float iou_logit, int hi, int wi, int ho, int wo, float off, int* st) {
+  const int slot = blockIdx.y >> 2, k = blockIdx.y & 3;
+  if (k == 0 || slot >= sel[B]) return;  // 블록 전체가 같은 마스크: 함께 빠짐
+  const int b = sel[slot] * 4 + k;
+  if (!(iou[b] > iou_logit)) return;
+  const float* m = lg + int64_t(slot * 4 + k) * hi * wi;
   int nh = 0, nl = 0, x0 = wo, y0 = ho, x1 = 0, y1 = 0;
   for (int64_t i = blockIdx.x * int64_t(blockDim.x) + threadIdx.x; i < int64_t(ho) * wo; i += int64_t(gridDim.x) * blockDim.x) {
     const int x = int(i % wo), y = int(i / wo);
@@ -517,11 +520,10 @@ __global__ void k_amg_stats(const float* lg, const float* iou, float iou_logit, 
     atomicAdd(&s[0], nh), atomicAdd(&s[1], nl), atomicMin(&s[2], x0), atomicMin(&s[3], y0), atomicMax(&s[4], x1), atomicMax(&s[5], y1);
   }
 }
-void amg_stats(cudaStream_t s, const float* logits, const float* iou, float iou_logit, int B, int hi, int wi, int ho, int wo, float off, int* st) {
-  count_launch();
-  k_amg_init<<<(B + 255) / 256, 256, 0, s>>>(st, B, ho, wo);
-  count_launch();
-  k_amg_stats<<<dim3(64, B), 256, 0, s>>>(logits, iou, iou_logit, hi, wi, ho, wo, off, st);
+void pt_stats(cudaStream_t s, const float* masks, const float* iou, const int* sel, float iou_logit, int B, int ho, int wo, float off, int* st) {
+  count_launch(2);
+  k_amg_init<<<(B * 4 + 255) / 256, 256, 0, s>>>(st, B * 4, ho, wo);
+  k_amg_stats<<<dim3(64, B * 4), 256, 0, s>>>(masks, iou, sel, B, iou_logit, 288, 288, ho, wo, off, st);
 }
 __global__ void k_memprep(float* x, int64_t n, int mode) {
   const int64_t i = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;

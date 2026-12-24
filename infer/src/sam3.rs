@@ -35,10 +35,10 @@ impl Default for Opts {
     }
 }
 impl Opts {
-    /// 글 없이 모두 분할(`Sam3::everything`)용: 마스크 디코더를 점 batch 개씩 묶어 돌림. 작업 판은 160 MB(목) + 묶음 점 하나당 약 26 MB
+    /// 글 없이 모두 분할(`Sam3::everything`)용: 마스크 디코더를 점 batch 개씩 묶어 돌림. 작업 판은 40 MB(사진 특징) + 묶음 점 하나당 약 8 MB, 목을 돌리는 데 200 MB
     pub fn everything(batch: usize) -> Opts {
         // 글 프롬프트 없음(max_prompts 0): SAM 3 비전 등뼈 · 글 인코더 · 검출기 가중치를 GPU 에 올리지 않음
-        Opts { max_prompts: 0, max_objs: batch as c_int, work_mb: 160 + 26 * batch, ..Opts::default() }
+        Opts { max_prompts: 0, max_objs: batch as c_int, work_mb: (40 + 8 * batch).max(200), ..Opts::default() }
     }
 }
 #[repr(C)]
@@ -208,3 +208,10 @@ impl Default for Amg {
         Amg { points_per_side: 32, pred_iou_thresh: 0.8, stability_thresh: 0.95, box_nms_thresh: 0.7 }
     }
 }
+
+/// RADIO → SAM 3 의 RADIO 입력 한 변(공식 DEFAULT_RADIO_RESOLUTION = 1008 · 16 / 14)
+pub const RADIO_IN: usize = 1152;
+/// RADIO → SAM 3 의 점 격자 마스크 디코더 묶음(점 수)
+pub const RADIO_BATCH: usize = 64;
+/// RADIO → SAM 3 의 점 격자 설정: SAM 2 자동 마스크 생성기 기본값에서 안정성 문턱 0.95 → 0.9(손목 사진 10 장 · 표시한 책상 물체 24 개에서 찾음 14 → 20)
+pub const RADIO_AMG: Amg = Amg { points_per_side: 32, pred_iou_thresh: 0.8, stability_thresh: 0.9, box_nms_thresh: 0.7 };

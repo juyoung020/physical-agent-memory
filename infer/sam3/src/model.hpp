@@ -80,8 +80,12 @@ class Net {
   // SAM 마스크 디코더: emb [B,5184,256] (null = trk2 를 B 번), dense [B,5184,256] (null = no_mask)
   // tokens [B,8,256] (null = 점 없음 토큰 tok_ 를 B 번): 점 프롬프트는 point_tokens 로 만든다
   // emb_one: emb 가 사진 하나(B 개 모두 같음, dense 없음) → 첫 층의 사진 쪽 투영을 한 번만
-  // multi: 다중 마스크(토큰 1–3)만 냄(점 격자). 마스크 0 · 물체 점수 · 물체 포인터는 계산하지 않음(그 자리 값은 쓰지 않은 채)
-  DecOut sam_decode(int B, const __half* emb, const __half* dense, const __half* tokens = nullptr, bool emb_one = false, bool multi = false);
+  DecOut sam_decode(int B, const __half* emb, const __half* dense, const __half* tokens = nullptr, bool emb_one = false);
+  // 점 격자(사진 하나에 점 여럿, 다중 마스크 1–3 만). points_image: 사진마다 한 번, 점과 무관한 첫 층의 사진 쪽 투영.
+  // points_decode: tokens [B,8,256] → iou [B,4](로짓), 그 가운데 iou_logit 을 넘는 마스크가 있는 점만 앞으로 모아(sel[B + 1], pt_gate)
+  // 마스크를 만듦: masks [칸,4,288²]
+  void points_image(const __half* emb);
+  DecOut points_decode(int B, const __half* tokens, float iou_logit, int* sel);
   // 점 프롬프트(양성 점 하나씩, 1008 판 화소 좌표 xy[B][2]) → 디코더 토큰 [B,8,256] f16 (장치 out)
   void point_tokens(int B, const float* xy, __half* out);
   // 점 · 상자 과제(SAM1 과제)의 사진 임베딩: trk2 + no_memory_embedding → out [5184,256]
@@ -125,6 +129,8 @@ class Net {
   void tattn(const std::string& p, const __half* q, int Nq, const __half* k, const __half* v, int Nk, int B, float* res, bool add_res,
              bool shared_q = false, bool shared_kv = false);
 
+  void hypernet(const __half* q16, int B, int m0, __half* hyper);
+
   NetOpts o_;
   int IMG_ = 1008, G_ = 72, N_ = 5184, S1_ = 144, S0_ = 288;  // 입력 · 격자 · 토큰 · 목 크기
   cudaStream_t s_;
@@ -144,6 +150,10 @@ class Net {
   float *dlogits_ = nullptr, *dpres_ = nullptr, *dbox_ = nullptr;
   __half *dmembed_ = nullptr, *dinst_ = nullptr;
   float* denc_ = nullptr;  // 인코더 출력 [NP,5184,256] f32
+  // 점 격자: 사진마다(첫 층 사진 토큰 f32 · 토큰 → 사진 키 · 값 · 사진 → 토큰 질의), 모델마다(위치의 투영 표 [5184,128])
+  float* pt_x0_ = nullptr;
+  __half *pt_k0_ = nullptr, *pt_v0_ = nullptr, *pt_q0_ = nullptr, *pt_tk1_ = nullptr, *pt_tq1_ = nullptr, *pt_tkf_ = nullptr;
+  bool pt_tab_ = false;
   float *dec_masks_ = nullptr, *dec_iou_ = nullptr, *dec_obj_ = nullptr, *dec_ptr_ = nullptr;
 };
 
