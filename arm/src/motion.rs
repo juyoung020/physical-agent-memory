@@ -409,7 +409,8 @@ impl<B: Bus + 'static> Arm<B> {
         matches!(self.grip.lock().unwrap().0, Phase::Squeeze(..) | Phase::Hold(_))
     }
 
-    pub(crate) fn set_goal(&self, g: &[f64; 6]) {
+    /// 답: 정말 보낸 틱(부하에 따라 당긴 것)
+    pub(crate) fn set_goal(&self, g: &[f64; 6]) -> [u16; 6] {
         // 서보의 힘은 남은 차이에 비례한다: 모든 관절의 차이를 같은 비율로 줄이면 멈추지 않고 덜 세게 민다
         let c = *self.cur.lock().unwrap();
         let k = {
@@ -418,14 +419,16 @@ impl<B: Bus + 'static> Arm<B> {
             k.0
         };
         let g = c.map_or(*g, |c| std::array::from_fn(|i| c.0[i] as f64 + k * (g[i] - c.0[i] as f64)));
-        self.bus.lock().unwrap().sync_goal(&goal_ticks(&g));
+        let g = goal_ticks(&g);
+        self.bus.lock().unwrap().sync_goal(&g);
+        g
     }
 
     /// 읽고 기록에 한 줄(목표 cmd 를 tc 에 건 뒤)
-    fn read_traced(&self, tr: &mut Trace, tc: f64, cmd: &[f64; 6]) -> Option<([u16; 6], [u16; 6])> {
+    fn read_traced(&self, tr: &mut Trace, tc: f64, cmd: &[u16; 6]) -> Option<([u16; 6], [u16; 6])> {
         let r0 = tr.t();
         let r = self.read()?;
-        tr.row(tc, &goal_ticks(cmd), 0.5 * (r0 + tr.t()), &r, self.grip.lock().unwrap().0, self.bus.lock().unwrap().volt());
+        tr.row(tc, cmd, 0.5 * (r0 + tr.t()), &r, self.grip.lock().unwrap().0, self.bus.lock().unwrap().volt());
         Some(r)
     }
 
@@ -437,10 +440,8 @@ impl<B: Bus + 'static> Arm<B> {
     fn guard(&self, g: &[f64; 6], watch: &mut Watch, at: &str, tr: &mut Trace) -> Option<Value> {
         let tc = tr.t();
         // 답이 없는 동안에는 목표를 더 밀고 가지 않는다
-        if watch.seen.is_none_or(|t| clock() - t < SILENT) {
-            self.set_goal(g);
-        }
-        let r = self.read_traced(tr, tc, g);
+        let sent = if watch.seen.is_none_or(|t| clock() - t < SILENT) { self.set_goal(g) } else { goal_ticks(g) };
+        let r = self.read_traced(tr, tc, &sent);
         if let Some(why) = self.silence(&mut watch.seen, r.map(|r| r.0)) {
             return Some(json!({"ok": false, "why": format!("{why} ({at})"), "pos": self.cur.lock().unwrap().map(|c| c.0)}));
         }
@@ -601,19 +602,18 @@ impl<B: Bus + 'static> Arm<B> {
         let t1 = Instant::now();
         let (mut last, mut still0): (Option<[u16; 6]>, Option<Instant>) = (None, None);
         // 기록용: 지금 걸린 목표(쥐고 있으면 실행기가 바꾼 것)
-        let mut g = goal.unwrap_or_default();
+        let mut sent = goal_ticks(&goal.unwrap_or_default());
         while t1.elapsed() < Duration::from_millis(1500) || seen.is_some_and(|t| clock() - t >= SILENT) {
             if matches!(self.grip.lock().unwrap().0, Phase::Hold(_)) {
                 // 잠금을 놓고 들어간다: set_goal 이 다시 잠근다
                 let c = *self.cur.lock().unwrap();
-                if let (Some(c), Some(k)) = (c, goal) {
-                    g = k;
+                if let (Some(c), Some(mut g)) = (c, goal) {
                     g[5] = self.grip_exec(g[5], c.0[5], false, c.0[5] as f64, STILL);
-                    self.set_goal(&g);
+                    sent = self.set_goal(&g);
                 }
             }
             let tc = tr.t();
-            let r = self.read_traced(&mut tr, tc, &g);
+            let r = self.read_traced(&mut tr, tc, &sent);
             if let Some(why) = self.silence(&mut seen, r.map(|r| r.0)) {
                 (out["ok"], out["why"]) = (json!(false), json!(why));
                 break;
@@ -1148,6 +1148,23 @@ mod tests {
         let (end, took, _) = stream(|_| {});
         assert_eq!(end["why"], "stream lost", "{end}");
         assert!(took >= STREAM_WAIT && took < STREAM_WAIT + Duration::from_secs(2), "{took:?}");
+    }
+
+    /// 전원 한도에 걸려 목표를 당겼으면 기록에도 당긴 틱이 남는다(sysid 가 이것으로 서보를 맞춘다)
+    #[test]
+    fn the_trace_has_the_ticks_that_were_sent() {
+        let (a, _, path) = arm(None, 0.0);
+        let dir = path.with_extension("eased");
+        let mut tr = Trace::open(Some(&dir), json!({}));
+        let file = tr.path.clone();
+        *a.cur.lock().unwrap() = Some(([2047, 2047, 2047, 2047, 2047, 2400], [500; 6]));
+        *a.push.lock().unwrap() = (1.0, 3000.0);
+        a.guard(&[2147.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0], &mut Watch::default(), "", &mut tr);
+        tr.close(json!({}));
+        let sent = a.bus().goal[0];
+        let row: Value = std::fs::read_to_string(file).unwrap().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|r| r["cmd"].is_array()).unwrap();
+        assert!(sent < 2147.0 && row["cmd"][0] == sent as u16, "{sent} {row}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
