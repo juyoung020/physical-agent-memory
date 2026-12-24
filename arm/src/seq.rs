@@ -3,6 +3,7 @@
 //! 단계(자리는 mm, 높이는 책상에서):
 //! - `pick <물체>`: 학습한 정책으로 집는다(rl.rs). 빈손이면 다시 보고 집고, 그래도 안 되면 `grab` 으로 집는다.
 //! - `place <x> <y>` · `place on <물체>`: 쥔 물체의 바닥 가운데를 그 자리에(그 물체 위에) 놓고 물러난다.
+//! - `place beside <물체> [left|right|near|far]` · `place edge of <물체> [방향]` · `place free`: 지도에서 그런 자리를 골라([`spots`]) 놓는다.
 //! - `go <x> <y> <z>`: 손끝을 그 점으로. 쥔 채면 곧은 길로 끌고 간다(서랍 당기기).
 //! - `press <물체>`: 오므린 손끝으로 윗면 가운데를 누르고 뗀다(단추).
 //! - `go by <dx> <dy> <dz>`: 지금 자리에서 그만큼 곧게(쥔 채면 당기기 · 밀기).
@@ -27,6 +28,9 @@ pub const HELP: &str = "pam-arm seq \"<step>; <step>; …\" [--mem <memory folde
     pick <O<id>|name|x y>       grasp an object (learned policy, up to 3 tries, then like grab)
     place <x> <y>               put the held object down with the middle of its bottom there
     place on <O<id>|name>       put it on another object
+    place beside <O<id>|name> [left|right|near|far]   on the desk next to it
+    place edge of <O<id>|name> [left|right|near|far]  on top of it, 20 mm inside its edge
+    place free                  on the nearest empty part of the desk
     go <x> <y> <z>              fingertips to a point; while an object or a handle is held: in a straight line, so it pulls
     go by <dx> <dy> <dz>        the same, measured from where the fingertips are now, in a straight line
     grab <O<id>|name>           close the jaws on it from straight above, across its short side (a handle)
@@ -43,6 +47,9 @@ const OVER: f64 = 0.05;
 const GAP: f64 = 0.003;
 /// 이보다(rad) 기울여 놓으면 넘어질 수 있다
 const TILT: f64 = 0.26;
+/// 옆이나 빈 자리에 놓을 때 다른 물체와의 사이, 가장자리에서 안쪽으로 남기는 거리(m)
+const ROOM: f64 = 0.012;
+const EDGE: f64 = 0.02;
 /// 놓은 뒤 집게를 벌리는 틱. 턱이 옆 물체를 치지 않게 다 벌리지 않는다
 const LET_GO: f64 = 330.0;
 /// 밀기: 첫 점의 이만큼(m) 위로 다가간다
@@ -69,6 +76,11 @@ pub enum Step {
     Grab(Vec<String>),
     Place([f64; 2]),
     PlaceOn(Vec<String>),
+    /// 옆 · 윗면 가장자리: 물체와 방향(안 주면 되는 쪽)
+    Beside(Vec<String>, Option<[f64; 2]>),
+    Edge(Vec<String>, Option<[f64; 2]>),
+    /// 책상의 빈 자리
+    Free,
     Go(V3),
     By(V3),
     Push(V3, V3),
@@ -93,6 +105,9 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
                 ("pick", o) if !o.is_empty() => Step::Pick(words(o)),
                 ("grab", o) if !o.is_empty() => Step::Grab(words(o)),
                 ("place", ["on", o @ ..]) if !o.is_empty() => Step::PlaceOn(words(o)),
+                ("place", ["free"]) => Step::Free,
+                ("place", ["beside", o @ ..]) if !o.is_empty() => { let (o, d) = side(o); Step::Beside(words(o), d) }
+                ("place", ["edge", "of", o @ ..]) if !o.is_empty() => { let (o, d) = side(o); Step::Edge(words(o), d) }
                 ("place", at @ [_, _]) => Step::Place(nums(at).ok_or_else(bad)?.try_into().unwrap()),
                 ("go", ["by", d @ ..]) if d.len() == 3 => Step::By(nums(d).ok_or_else(bad)?.try_into().unwrap()),
                 ("go", at @ [_, _, _]) => Step::Go(nums(at).ok_or_else(bad)?.try_into().unwrap()),
@@ -106,6 +121,98 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
         })
         .collect::<Result<Vec<_>, String>>()?;
     if steps.is_empty() { Err("no steps".into()) } else { Ok(steps) }
+}
+
+/// 끝 낱말이 방향이면 떼어 낸다. left = +y, near = 받침대 쪽
+fn side<'a, 'b>(o: &'a [&'b str]) -> (&'a [&'b str], Option<[f64; 2]>) {
+    let d = match o.last() {
+        Some(&"left") => [0.0, 1.0],
+        Some(&"right") => [0.0, -1.0],
+        Some(&"near") => [-1.0, 0.0],
+        Some(&"far") => [1.0, 0.0],
+        _ => return (o, None),
+    };
+    if o.len() < 2 { (o, None) } else { (&o[..o.len() - 1], Some(d)) }
+}
+
+/// 물체의 가운데에서 d 쪽으로 끝까지(m)
+fn reach_of(o: &Obj, d: [f64; 2]) -> f64 {
+    let far = o.outline.iter().map(|p| p[0] * d[0] + p[1] * d[1]).fold(0.0, f64::max);
+    if far > 0.0 {
+        return far;
+    }
+    let (s, c) = o.yaw.sin_cos();
+    0.5 * (o.len * (c * d[0] + s * d[1]).abs() + o.wid * (c * d[1] - s * d[0]).abs())
+}
+
+/// 쥔 물체(held)의 바닥 가운데가 갈 자리 후보, 좋은 것부터. 옆과 빈 자리는 책상 위이고, 다른 물체에서 물체의 둘레 + ROOM 만큼 떨어진 곳만
+fn spots(objs: &[Obj], held: u64, s: &Step) -> Result<Vec<V3>, String> {
+    let find = |w: &[String]| crate::moveto::find(objs, &w.iter().map(String::as_str).collect::<Vec<_>>());
+    let me = objs.iter().find(|o| o.id == held).ok_or("the held object is not on the map")?;
+    // 손과 함께 돌 수 있으니 둘레는 가장 먼 끝으로
+    let round = me.outline.iter().map(|p| p[0].hypot(p[1])).fold(0.0, f64::max);
+    let mine = if round > 0.0 { round } else { 0.5 * me.len.hypot(me.wid) };
+    let clear = |x: f64, y: f64| {
+        objs.iter()
+            .filter(|o| o.id != held && o.top > kin::DESK_Z + 0.004)
+            .map(|o| {
+                let v = [x - o.c[0], y - o.c[1]];
+                let l = v[0].hypot(v[1]).max(1e-6);
+                l - reach_of(o, [v[0] / l, v[1] / l]) - mine
+            })
+            .fold(f64::MAX, f64::min)
+    };
+    let around = |d: &Option<[f64; 2]>| -> Vec<[f64; 2]> {
+        match d {
+            // 시킨 쪽에서 45° 까지
+            Some(d) => [0.0f64, 0.4, -0.4, 0.78, -0.78].iter().map(|a| { let (s, c) = a.sin_cos(); [c * d[0] - s * d[1], s * d[0] + c * d[1]] }).collect(),
+            None => (0..16).map(|k| { let (s, c) = (k as f64 * std::f64::consts::PI / 8.0).sin_cos(); [c, s] }).collect(),
+        }
+    };
+    let from = me.c;
+    let near = |p: &V3| (p[0] - from[0]).hypot(p[1] - from[1]);
+    let mut v: Vec<V3> = match s {
+        Step::Place([x, y]) => return Ok(vec![[*x, *y, kin::DESK_Z]]),
+        Step::PlaceOn(w) => {
+            let o = find(w)?;
+            if o.id == held {
+                return Err("an object cannot be put on itself".into());
+            }
+            return Ok(vec![[o.c[0], o.c[1], o.top]]);
+        }
+        Step::Beside(w, d) => {
+            let o = find(w)?;
+            around(d).into_iter().flat_map(|u| [ROOM, 0.03, 0.05].map(|gap| { let l = reach_of(o, u) + mine + gap; [o.c[0] + l * u[0], o.c[1] + l * u[1], kin::DESK_Z] })).filter(|p| clear(p[0], p[1]) > ROOM - 0.003).collect()
+        }
+        Step::Edge(w, d) => {
+            let o = find(w)?;
+            // 가운데(무게중심)가 윗면 안쪽 EDGE 에 남게
+            around(d).into_iter().map(|u| { let l = (reach_of(o, u) - EDGE).max(0.0); [o.c[0] + l * u[0], o.c[1] + l * u[1], o.top] }).collect()
+        }
+        Step::Free => {
+            let mut v: Vec<V3> = vec![];
+            for i in 0..=16 {
+                for j in -18..=18 {
+                    let (r, a) = (0.15 + 0.01 * i as f64, 0.05 * j as f64);
+                    v.push([r * a.cos(), r * a.sin(), kin::DESK_Z]);
+                }
+            }
+            v.retain(|p| clear(p[0], p[1]) > 2.0 * ROOM);
+            v
+        }
+        _ => unreachable!(),
+    };
+    // 지금 자리에서 가까운 것부터. 가장자리는 방향을 시켰으면 그 차례대로
+    // 옆은 그 물체에 가까운 것이 먼저다
+    if let Step::Beside(w, d) = s {
+        let o = find(w)?;
+        let gap = |p: &V3| { let v = [p[0] - o.c[0], p[1] - o.c[1]]; let l = v[0].hypot(v[1]).max(1e-6); l - reach_of(o, [v[0] / l, v[1] / l]) };
+        let key = |p: &V3| (gap(p) * 100.0).round() * 0.05 + if d.is_some() { 0.0 } else { near(p) };
+        v.sort_by(|a, b| key(a).total_cmp(&key(b)));
+    } else if !matches!(s, Step::Edge(_, Some(_))) {
+        v.sort_by(|a, b| near(a).total_cmp(&near(b)));
+    }
+    if v.is_empty() { Err(match s { Step::Beside(..) => "there is no room beside it", _ => "there is no free place on the desk within reach" }.into()) } else { Ok(v) }
 }
 
 fn arm_q(q: &[f64; 6]) -> [f64; 5] {
@@ -268,18 +375,17 @@ impl Run {
                 }
                 w
             }
-            Step::Place(_) | Step::PlaceOn(_) => {
+            Step::Place(_) | Step::PlaceOn(_) | Step::Beside(..) | Step::Edge(..) | Step::Free => {
                 let h = self.held.clone().ok_or("place needs an object in the jaws: pick one first")?;
-                let to: V3 = match s {
-                    Step::Place([x, y]) => [*x, *y, kin::DESK_Z],
-                    Step::PlaceOn(what) => {
-                        let o = crate::moveto::find(&self.objs, &what.iter().map(String::as_str).collect::<Vec<_>>())?;
-                        if o.id == h.id {
-                            return Err("an object cannot be put on itself".into());
-                        }
-                        [o.c[0], o.c[1], o.top]
-                    }
-                    _ => unreachable!(),
+                let all = spots(&self.objs, h.id, s)?;
+                // 닿을 수 있는 자리만 세어 몇째 것
+                let to = match all[..] {
+                    [one] => one,
+                    _ => *all
+                        .iter()
+                        .filter(|p| h.put(&self.robot, add(**p, [0.0, 0.0, GAP]), &seed).is_some_and(|q| q.1 < TILT) && h.put(&self.robot, add(**p, [0.0, 0.0, OVER]), &seed).is_some())
+                        .nth(self.way_no)
+                        .ok_or_else(|| format!("{NO_WAY} to put it there"))?,
                 };
                 let far = || format!("the held object cannot be set down at ({:.0}, {:.0}) mm the way it is held", to[0] * 1e3, to[1] * 1e3);
                 // 책상에 놓인 채 문 것이면 먼저 곧게 든다
@@ -447,7 +553,7 @@ fn word(s: &Step) -> &'static str {
     match s {
         Step::Pick(_) => "pick",
         Step::Grab(_) => "grab",
-        Step::Place(_) | Step::PlaceOn(_) => "place",
+        Step::Place(_) | Step::PlaceOn(_) | Step::Beside(..) | Step::Edge(..) | Step::Free => "place",
         Step::Go(_) | Step::By(_) => "go",
         Step::Push(..) => "push",
         Step::Press(_) => "press",
@@ -474,7 +580,7 @@ fn plan(run: &mut Run, check: &mut crate::rl::Check, part: &[(usize, &Step)], he
     let mut full = vec![("start", *from)];
     full.extend(w.iter().copied());
     let under = part.iter().find_map(|(_, s)| match s {
-        Step::PlaceOn(what) => crate::moveto::find(&before, &what.iter().map(String::as_str).collect::<Vec<_>>()).ok().map(|o| o.id),
+        Step::PlaceOn(what) | Step::Edge(what, _) => crate::moveto::find(&before, &what.iter().map(String::as_str).collect::<Vec<_>>()).ok().map(|o| o.id),
         _ => None,
     });
     check.carry(held.map(|h| (h.id, model_q(&run.robot, from), h.grasp)), under, held.and_then(|h| mate(&before, h.id)), &run.robot);
@@ -621,7 +727,7 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
                 let held = run.held.clone();
                 let from = run.at;
                 let part = &list[i..i + m];
-                let grabs = part.iter().any(|x| matches!(x.1, Step::Grab(_)));
+                let grabs = part.iter().any(|x| matches!(x.1, Step::Grab(_) | Step::Beside(..) | Step::Edge(..) | Step::Free));
                 // 무는 방법이 막히면 다음 방법으로. 답은 첫 까닭
                 let (mut no, mut w) = (None, vec![]);
                 let mut of: Vec<usize> = vec![];
@@ -661,7 +767,7 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
                     h.jaw = end[5];
                 }
                 // 놓거나 민 물체의 새 자리로
-                if list[i..i + m].iter().any(|(_, s)| matches!(s, Step::Place(_) | Step::PlaceOn(_) | Step::Push(..) | Step::Open)) {
+                if list[i..i + m].iter().any(|(_, s)| matches!(s, Step::Place(_) | Step::PlaceOn(_) | Step::Beside(..) | Step::Edge(..) | Step::Free | Step::Push(..) | Step::Open)) {
                     check = crate::rl::Check::new(&run.robot, robot_xml, &run.objs)?;
                 }
                 log.push(json!({"steps": [n + 1, list[i + m - 1].0 + 1], "did": list[i..i + m].iter().map(|x| word(x.1)).collect::<Vec<_>>(), "s": secs(t.elapsed().as_secs_f64())}));
@@ -765,6 +871,20 @@ mod tests {
             assert!((p[0] - to[0]).hypot(p[1] - to[1]) < 0.005 && (p[2] - kin::DESK_Z - GAP).abs() < 0.005, "{to:?} {p:?}");
             assert!(run.held.is_none() && (run.objs[0].c[0] - to[0]).abs() < 1e-9);
         }
+    }
+
+    /// 말로 준 자리: 옆은 닿지 않게, 가장자리는 윗면 안쪽에, 빈 자리는 모두에게서 떨어져
+    #[test]
+    fn places_in_words_become_points() {
+        let book = Obj { id: 2, name: "book".into(), len: 0.18, wid: 0.12, top: kin::DESK_Z + 0.03, ..cup(2, [0.24, 0.0]) };
+        let objs = [cup(1, [0.24, 0.14]), book];
+        let at = |t: &str| spots(&objs, 1, &parse(t).unwrap()[0]).unwrap();
+        let p = at("place beside book right")[0];
+        assert!((p[0] - 0.24).abs() < 1e-9 && p[1] < -0.06 - 0.035 && p[2] == kin::DESK_Z, "{p:?}");
+        let p = at("place edge of book far")[0];
+        assert!((p[0] - (0.24 + 0.09 - EDGE)).abs() < 1e-9 && p[2] == kin::DESK_Z + 0.03, "{p:?}");
+        assert!(at("place free").iter().all(|p| (p[0] - 0.24).abs() > 0.09 + 0.035 || p[1].abs() > 0.06 + 0.035));
+        assert_eq!(parse("place beside left").unwrap()[0], Step::Beside(vec!["left".into()], None));
     }
 
     /// 벌리라고 하기 전에 빈손까지 닫혔으면 놓친 것, 벌린 뒤에 좁아지는 것은 아니다

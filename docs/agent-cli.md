@@ -158,6 +158,7 @@ One call does the whole list; the agent is asked again only when a step fails. P
 | `pick <object>` | grasps it with the learned policy, up to three tries (closed on nothing, out of time, slipped), then like `grab` when the object fits between the jaws |
 | `grab <object>` | closes the jaws on it from straight above across its short side, without the policy (a handle); when one way is blocked it tries the hand turned otherwise |
 | `place <x> <y>` · `place on <object>` | puts the held object down with the middle of its bottom there, lets go and backs off |
+| `place beside <object> [side]` · `place edge of <object> [side]` · `place free` | the arm picks the point from the map: next to it on the desk, on its top 20 mm inside the edge, or the nearest empty part of the desk; `side` is `left`, `right`, `near` (to the base) or `far`, without it any that works |
 | `go <x> <y> <z>` · `go by <dx> <dy> <dz>` | fingertips to a point, or that far from where they are; with something in the jaws in a straight line, so it pulls |
 | `push <x> <y> <z> to <x> <y> <z>` | closed fingertips push from the first point to the second |
 | `press <object>` | pushes the middle of its top down and comes back up (a button) |
