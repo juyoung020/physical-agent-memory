@@ -25,7 +25,7 @@ target/release/pam-arm servo COM12 [--log data/servo.log]      # Windows
 target/release/pam-arm servo /dev/ttyACM0 [--log data/servo.log] # Linux (sets the port with stty)
 ```
 
-It reads the six servos once (fails if any does not answer) and logs their control registers (max torque 16, P 21, D 22, I 23, deadbands 26/27, acceleration 41; this arm: P 32, D 32, I 0, deadband 1 tick, acceleration 0 = no profile, max torque 100 %), then listens on 127.0.0.1:7755 and 127.0.0.1:7757 and polls the servos at 50 Hz. Stop it with Ctrl-C; the servos keep their last state (torque stays as the last motion left it). Run a copy of the binary (for example `target/release/pam-arm-servo.exe`) when you keep rebuilding: Windows locks a running executable.
+It reads the six servos once (fails if any does not answer) and logs their control registers (max torque 16, P 21, D 22, I 23, deadbands 26/27, acceleration 41, largest acceleration 85, supply voltage 62, temperature 63, model 3; this arm: P 32, D 32, I 0, deadband 1 tick, max torque 100 %, 11.8–11.9 V, acceleration 0 with a largest acceleration of 50, in units of 100 ticks/s²: the joints speed up and slow down at about 5000 ticks/s², which is also what the motion traces show), then listens on 127.0.0.1:7755 and 127.0.0.1:7757 and polls the servos at 50 Hz. Stop it with Ctrl-C; the servos keep their last state (torque stays as the last motion left it). Run a copy of the binary (for example `target/release/pam-arm-servo.exe`) when you keep rebuilding: Windows locks a running executable.
 
 The wrist camera server on 7756 asks 7755 for the joint ticks at each photo's capture time.
 

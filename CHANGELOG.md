@@ -9,7 +9,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm rl bench`: tries a pick policy on many scenes in the physics without waiting (420 picks in about half a minute) and counts how often each refusing rule is wrong.
 - `pam-arm touch <x> <y> --go`: the closed fingertips touch the bare desk once, in one motion, and the answer has the height of the desk there. Tried on the twin arm only.
 - `pam-arm rl on pick --obs <file>` records what the policy saw and did at every step.
-- Motion traces of the real arm carry the supply voltage at the gripper servo.
+- Motion traces of the real arm carry the supply voltage at the gripper servo and, in the first line, the acceleration limits of the servos.
 - `pam-arm twin --poses <file>` writes every 20 ms how far each object has moved and which part of the arm touches it.
 - `pam-arm rl status` says after a pick whether the object is still in the jaws (`holding`).
 - First object put on another one by the learned policies on the real arm: a roll of tape on a book, one try.
