@@ -89,6 +89,10 @@ target/release/pam-arm live --arm <팔>:7755
 | `arm/` | `pam-arm`: 손목 카메라 + 관절 → 장면 스트림. 깊이 공급자, 시뮬 책상 · 훑기 · 깊이 평가 · 검사, 에이전트 명령 |
 | `kin/` | 손목 D435 가 달린 SO-101 MJCF(`kin/so101/`), 그 기구학, 손목 카메라 모델, IK |
 | `gpu/` | 직접 짠 CUDA 커널: C-RADIOv4, Depth Anything 3 깊이와 책상 평면 맞춤, 시뮬 렌더러(`docs/gpu.md`) |
+| `infer/` | 직접 짠 CUDA 추론: SAM 3 분할([docs/sam3.md](docs/sam3.md)), AdaPoinTr 모양 완성 |
+| [`physics/`](physics/README.md) | 팔 · 책상 · 물체의 물리 엔진과 경로 검사(C++/CUDA, C ABI) |
+| `rl/` | 학습한 `focus` · `pick` · `place` 정책의 가중치([docs/rl.md](docs/rl.md)) |
+| `vocab/` | 물체 · 구조물 이름과 그 글 벡터 |
 | `pipeline/` | `ondevice`: 물체 기억, 점 지도, 장면 그래프, 뷰어 서버 |
 | [`slam/`](slam/README.md), `common/`, [`viewer/sgview/`](viewer/sgview/README.md) | 스트림 형식, 공용 조각, 뷰어 페이지 |
 | `arm/scenes/` | 시뮬 책상(`desk`, `ring`, `mix1`, `mix2`) |

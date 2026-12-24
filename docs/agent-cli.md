@@ -196,11 +196,14 @@ After letting go the hand rises until the fingertips are 35 mm over the top of t
 | `press button; rest`, three springs | 9 | 9, down fully | 7.3 to 7.4 s |
 
 "Pick the first object, place it on a flat box, rest" on 95 scenes, the real object 2 to 8 mm and up to 5° off its place on the map: 82 are picked and 70 end on the box; with the policy and `grab` alone it was 57 and 42, and no scene did better that way. 64 of the scenes were not used while the choice was built: 47 on the box against 28. A run takes 9 to 21 s (10.2 s in the median on a half busy PC, as before). The choice is ready after 0.7 s in the median and the arm then does not wait; on a PC with three times as many busy threads as cores it takes 2 to 5 s. Not picked or dropped are mostly the shoe, the pencil case, the fruit basket and the mouse. With the fall foreseen, on 62 of these scenes: 53 answers were `ok` and 51 of those objects stand on the box within 30 mm of its middle, in 9.9 to 11.2 s in the median; without it 52 answers were `ok` and 41 stood there. The two it missed are a toy and a pencil case whose fall the physics did not show. With a box of 70 mm, 31 scenes: 22 of 23 answers `ok` stand. The looking was tried with a stand-in for the live map that serves the twin's true object places as photos every 2 s: right places pass, and an object shown 50 mm off stops the list.
+
 ## Pick plan
 
 ```
-pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <dir>] [--floor-z m] [--robot <MJCF>]
+pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <dir>] [--at mm] [--floor-z m] [--robot <MJCF>]
 ```
+
+`--at` moves the grasp this many mm from the object's middle along its long side (default 0), to hold a long object near one end.
 
 1. **Grasp height.** 25 mm below the object's top, or half its height when it is lower, and at least 8 mm above the desk. The lowest vertex of the two jaw meshes, open at `grasp` and closed at `close`, stays at least 3 mm above the desk: when it is lower, the grasp point is raised by the shortfall plus 1 mm and the grasp is solved again (up to four rounds, never above the object's top; otherwise the tilt fails with `jaw_floor`).
 2. **Arm configuration** (`grasp.config`). The shoulder pan turns ±110°, about a vertical axis 39 mm in front of the base origin, and positive pan turns the arm to the right. Two configurations cover every bearing:
@@ -259,7 +262,7 @@ pam-arm plan pick <memory dir | scene.txt> <id> [--scene <scene.txt>] [--shots <
 | `tried` | per candidate: `config`, `tilt_deg`, `azimuth_deg`, `depth_mm`, `pre_back_mm`, `ok`, `fail`, `lift_mm`, `slip_mm`, `sag_deg`, `disturbed_max_mm` (nominal world), `look_margin`, and for nominal passes the `robust` fields (`pass_rate` `null` when an earlier candidate already passed every world) |
 | `result` | the nominal run of `most_robust` (or of candidate 0 when none passed): `held`, `jaw_pads_touching`, `lifted`, `lift_mm`, `held_after_shake` (`null` when the shake check did not run), `slip_mm`, `sag_deg`, `tilt_deg`, `mass_kg`, `disturbed_max_mm`, `disturbed`, `arm_contacts`, `arm_desk_commands`, `duration_s`, `warnings`, `fail`, `stopped_after` |
 | `waypoints` | `most_robust`'s waypoints (`program` its commands); `trajectory` only when it passed the gate |
-| `trajectory` | the winner only: `rate_hz` (50), `joints`, `units` (rad), `q_rad` (one 6-value command per 20 ms from `start` to the end of the hold after `lift`), `wp` (for each command, the index of the waypoint it moves to or holds) and `waypoints` (their names). These are exactly the position targets physics was driven with, before the gripper executor | The gate judged exactly this stream: every perturbed world is driven by the same commands.
+| `trajectory` | the winner only: `rate_hz` (50), `joints`, `units` (rad), `q_rad` (one 6-value command per 20 ms from `start` to the end of the hold after `lift`), `wp` (for each command, the index of the waypoint it moves to or holds) and `waypoints` (their names). These are exactly the position targets physics was driven with, before the gripper executor. The gate judged exactly this stream: every perturbed world is driven by the same commands |
 | `overlaps_ignored` | object pairs that start interpenetrating in the scene and are set not to collide with each other |
 
 On `arm/scenes/desk.txt`, from the true objects:

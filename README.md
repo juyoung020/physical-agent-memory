@@ -85,6 +85,10 @@ Depth benchmark on held-out photoreal scenes (default `da3`): objects median 4 m
 | `arm/` | `pam-arm`: wrist camera + joints → scene stream; depth providers; simulated desk, scans, depth benchmark, checks; agent commands |
 | `kin/` | the SO-101 MJCF with the wrist D435 (`kin/so101/`), its kinematics, wrist camera model, IK |
 | `gpu/` | own CUDA kernels: C-RADIOv4, Depth Anything 3 depth and its desk-plane fit, the sim renderer (`docs/gpu.md`) |
+| `infer/` | own CUDA inference: SAM 3 segmentation ([docs/sam3.md](docs/sam3.md)), AdaPoinTr shape completion |
+| [`physics/`](physics/README.md) | physics engine and path checks for the arm, the desk and the objects (C++/CUDA, C ABI) |
+| `rl/` | weights of the learned `focus`, `pick` and `place` policies ([docs/rl.md](docs/rl.md)) |
+| `vocab/` | object and structure names with their text vectors |
 | `pipeline/` | `ondevice`: object memory, point map, scene graph, viewer server |
 | [`slam/`](slam/README.md), `common/`, [`viewer/sgview/`](viewer/sgview/README.md) | stream format, shared pieces, viewer pages |
 | `arm/scenes/` | simulated desks (`desk`, `ring`, `mix1`, `mix2`) |
