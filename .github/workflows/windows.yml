@@ -1,0 +1,70 @@
+# push 와 PR 마다 도는 검사(윈도우): 리눅스(check.yml)의 full 과 같은 빌드 · 시험을 MSVC 로 한다.
+# CUDA 는 설치판(3 GB) 대신 NVIDIA 가 부품마다 내는 묶음에서 빌드에 쓰는 것만 받아 한 폴더로 풀고 PAM_CUDA 로 가리킨다.
+# 판을 올릴 때: https://developer.download.nvidia.com/compute/cuda/redist/redistrib_<판>.json 의 windows-x86_64 줄(relative_path · sha256).
+name: windows
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # docs/setup.md 가 적은 가장 낮은 판
+  RUSTUP_TOOLCHAIN: 1.92.0
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  PAM_CUDA: C:\cuda
+  PAM_CUDA_ARCH: 120
+
+jobs:
+  full:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: CUDA 13.4 컴파일러(nvcc)와 정적 런타임
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $parts = [ordered]@{
+            'cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.4.59-archive.zip' = '06a4fe6ec543030c5e5a7b85493cda90612015d9fff2a54ed0227162c937ea46'
+            'cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.4.59-archive.zip' = 'f969a0e3b086a48f940563cd1b965cb5197fd9540c79cc952b1abfa479f9ede7'
+            'libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.4.59-archive.zip' = 'a7a07bcc21cc05bce83eedebcbcd9b9f5418c58316b0fa28a57cb2c548b29841'
+            'cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.4.49-archive.zip' = 'e6663f3d3e8949eedc2d5ab92c7c5b9fa3f2a222086d91c42bfc5a38bf2b0225'
+            'cccl/windows-x86_64/cccl-windows-x86_64-13.3.4.2.1-archive.zip' = 'ea3ebdd98d4d98819cc26b66bc5a0931004ed35ff18eea8b93e0bd2c8bfa5d7c'
+          }
+          New-Item -ItemType Directory -Force $env:PAM_CUDA | Out-Null
+          foreach ($p in $parts.GetEnumerator()) {
+            $zip = Join-Path $env:RUNNER_TEMP (Split-Path $p.Key -Leaf)
+            curl.exe -fsSL --retry 3 -o $zip "$base/$($p.Key)"
+            if ($LASTEXITCODE) { throw "download failed: $($p.Key)" }
+            if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $p.Value) { throw "sha256 mismatch: $($p.Key)" }
+            # 묶음 맨 위 폴더 하나를 벗기고 겹쳐 푼다
+            & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $env:PAM_CUDA --strip-components 1
+            if ($LASTEXITCODE) { throw "unpacking failed: $zip" }
+            Remove-Item $zip
+          }
+          & "$env:PAM_CUDA\bin\nvcc.exe" --version
+          if ($LASTEXITCODE) { throw 'nvcc does not run' }
+      - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            models/mujoco-4.0.1
+            kin/so101/assets
+            target
+          key: full-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'arm/build.rs', 'arm/src/models/mod.rs') }}
+      - run: cargo build --locked --profile dev-fast --workspace --all-targets
+      - name: 팔 메쉬(공개 저장소의 STL 13 개, sha256 확인)
+        run: target\dev-fast\pam-arm.exe models fetch --only kin/so101/assets
+      - run: cargo test --locked --no-fail-fast --profile dev-fast --workspace
