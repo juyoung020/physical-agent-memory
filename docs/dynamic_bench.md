@@ -206,3 +206,17 @@ target/release/pam-arm carried --sum *.json          # one table over all record
 | ghosts · second records | records born after the grasp, nearest to the old · the new place |
 
 With `--every 20` the map sees a photo every 1.3 s, about the live rate.
+
+Nine recordings of 2026-12-22 (31 moves of a tape roll, a flat 16 cm tube and a toothpaste sachet; 27 scored for the place, 12 of 13 in the four), with the same stored masks before and after the seating by the jaws, the partial views and the first pose of a grasp ([identity.md](identity.md#moved-objects)). Means of three runs each: runs differ, because the threads finish in another order. `sms4 body2 fine1 sweep_move_sweep1` were not used to choose the rules.
+
+| | nine, before | nine, now | the four, before | the four, now |
+|---|---|---|---|---|
+| first photo: within 1 cm across the desk · in height | 0.47 · 0.92 | 0.60 · 0.93 | 0.55 · 0.87 | 0.75 · 0.92 |
+| 5 s after | 0.63 · 0.91 | 0.89 · 1 | 0.69 · 0.85 | 0.97 · 1 |
+| 10 s after | 0.75 · 0.97 | 0.94 · 1 | 0.93 · 1 | 1 · 1 |
+| never within 1 cm: across · height (moves) | 8 · 2.7 | 1.7 · 0 | 2.7 · 2 | 0 · 0 |
+| share of the first 20 s within 1 cm (both) | 0.58 | 0.82 | 0.62 | 0.89 |
+| same id · same name (of 31, of 13) | 25.3 · 25 | 28.7 · 29.3 | 10.3 · 10 | 12.3 · 12.3 |
+| ghosts · second records at the end | 5.3 · 4.7 | 3 · 3 | 2.3 · 1.7 | 2 · 1 |
+
+A tape roll still lands 12 to 19 mm off in the first photo: besides being pushed to the fixed jaw it ends about 10 mm to the side, which nothing predicts yet; the next photo that shows it corrects it. The simulated scan scenes, where nothing touches the objects, score the same as before in every count of `pam-arm check`.

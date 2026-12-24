@@ -235,10 +235,21 @@ pub struct Settle {
     until: f64,
     /// 아주 닮은 물체를 잘 보았는데도 모양이 맞지 않은 이어진 횟수
     miss: u32,
+    /// 이 장면에서 그 물체로 보이지만 모습이 다 맞지는 않은 마스크 가운데 가장 잘 놓이는 것
+    cand: Option<Box<Cand>>,
+    /// 모습이 맞은 마지막 분할 장면
+    fit_seg: u32,
+}
+/// [`crate::settle::lean`] 의 답과 그 마스크
+#[derive(Clone)]
+struct Cand {
+    lean: crate::settle::Lean,
+    pts: Vec<(V3, [u8; 3])>,
+    note: String,
 }
 impl Settle {
     fn new() -> Settle {
-        Settle { until: f64::INFINITY, miss: 0 }
+        Settle { until: f64::INFINITY, miss: 0, cand: None, fit_seg: 0 }
     }
 }
 /// 본 장면에 맞추는 기간(초)
@@ -256,6 +267,16 @@ const TOUCH_COS: f32 = 0.85;
 const REBUILD_N: u32 = 3;
 /// 건드렸거나 놓은 물체의 자리에서 본 것을 그 물체로 치는 생김새 하한(실물: 테이프 자신 0.76–0.99, 옆 치약 0.60–0.69)
 const TOUCH_SAME: f32 = 0.72;
+/// 이보다(m) 적게 어긋난 것은 옮기지 않음: 일부만 본 장면은 몇 mm 를 말해 주지 못한다
+const LEAN_MIN: f64 = 0.010;
+/// 높이는 이보다(m) 다를 때만: 놓을 때 이미 제 면 위에 세웠고, 윗면은 일부만 보면 1–2 cm 낮게 보인다
+const LEAN_UP: f64 = 0.02;
+/// 옮긴 자리에서 마스크와 물체의 보일 곳이 이 몫은 서로 맞아야 함(둘레까지 함께 덮은 큰 마스크 · 고리 구멍의 책상은 아님)
+const LEAN_HIT: f64 = 0.6;
+/// 옮긴 자리에서 이만큼 보이는데도 맞지 않으면 기억한 모양이 틀린 것
+const LEAN_VIS: f64 = 0.8;
+/// 옮긴 자리에서도 이만큼은 보여야 견준 것
+const LEAN_SEEN: f64 = 0.2;
 /// 놓은 물체로 볼 생김새 코사인 하한
 const SETTLE_COS: f32 = 0.4;
 /// 맞추기를 기다리는 물체에 합쳐져도 되는 조각의 점 수(쥔 순간 모습의 점 수에 대한 몫)
@@ -339,7 +360,8 @@ fn resting(o: &Obj, at: &(crate::geom::M3, V3), low_to: Option<f64>) -> Option<(
     let mut to = if a[0] * b[0] + a[1] * b[1] > 0.0 { level } else { o.pose };
     // 놓은 자리의 면 위(모르면 쥐기 전에 선 높이)
     let dz = low_to.or(low(at).map(|p| p.1[2]))? - low(&to)?.1[2];
-    if dz.abs() < SET_DOWN_DZ {
+    // 면 밑으로 들어간 것은 얼마든 올린다: 물체는 책상 속에 있을 수 없다
+    if dz > -SET_DOWN_DZ {
         to.1[2] += dz;
     }
     Some(to)
@@ -1505,18 +1527,19 @@ impl Memory {
         n0 - self.objs.len()
     }
 
-    /// 쥐면서 옮겨진 만큼 물체를 옮김(닫는 턱이 고정 턱까지 민 몫, [`crate::link::slide`]): 옮긴 거리(m)
-    pub fn slide(&mut self, id: u32, link: &(crate::geom::M3, V3)) -> Option<f64> {
+    /// 닫는 턱이 물체를 앉힌 만큼 물체를 돌리고 옮김([`crate::link::seat`]): (돈 각 도, 옮긴 거리 m)
+    pub fn seat(&mut self, id: u32, link: &(crate::geom::M3, V3)) -> Option<(f64, f64)> {
         let i = *self.at.get(&id)? as usize;
         let o = &self.objs[i];
-        let mut pts: Vec<V3> = o.cells.values().filter(|v| v.n > 0).map(mean).collect();
+        let mut pts: Vec<(V3, f64)> = o.cells.values().filter(|v| v.n > 0).map(|v| (mean(v), v.n as f64)).collect();
         if let Some(s) = o.shape.as_ref().filter(|s| s.filled) {
-            pts.extend(s.pts.iter().map(|p| p.map(|x| x as f64)));
+            let w = pts.iter().map(|p| p.1).sum::<f64>() / pts.len().max(1) as f64;
+            pts.extend(s.pts.iter().map(|p| (p.map(|x| x as f64), w)));
         }
-        let t = crate::link::slide(link, &pts)?;
-        let to = (o.pose.0, crate::geom::add(&o.pose.1, &t));
+        let t = crate::link::seat(link, &pts)?;
+        let (from, to) = (o.pos, compose(&t, &o.pose));
         self.place(i, to);
-        Some(crate::geom::norm(&t))
+        Some((t.0[1][0].atan2(t.0[0][0]).to_degrees(), crate::geom::norm(&crate::geom::sub(&self.objs[i].pos, &from))))
     }
 
     /// 집게가 물체 id 를 쥠: 상태 held, 물체 틀 자세 pose(지금 기억한 점이 이 자세에 있다고 봄). 쥔 동안 관측 · 빈 자리 · 병합 · 지우기에서 빠진다
@@ -1756,6 +1779,11 @@ impl Memory {
         let obs: Vec<V3> = pts.iter().map(|p| p.0).collect();
         let n = obs.len().max(1) as f64;
         let c: V3 = [0, 1, 2].map(|k| obs.iter().map(|p| p[k]).sum::<f64>() / n);
+        // 이 관측이 다른 물체로 이미 설명되나: 그 물체의 칸 위에 놓이고, 맞추기를 기다리는 물체를 마지막으로 제자리에서 보기 전부터 있던 것
+        let keys: FastSet<u64> = obs.iter().map(|p| key(p, self.sup)).collect();
+        let on = self.overlaps(&keys);
+        let owned: Vec<bool> = self.objs.iter().map(|o| o.settle.is_some() && self.objs.iter().any(|b| b.id != o.id && !b.off_desk() && b.carry.is_none() && b.n_obs >= MERGE_OBS
+            && b.segs.first().is_some_and(|&s| s <= o.look_seg) && on.get(&b.id).is_some_and(|&n| n as usize * 2 >= keys.len()))).collect();
         for i in 0..self.objs.len() {
             let o = &mut self.objs[i];
             if o.settle.is_some() && (o.settle.as_ref().is_some_and(|s| s.until < self.now) || o.off_desk()) {
@@ -1791,36 +1819,30 @@ impl Memory {
             }
             // 몸의 칸을 지금 자세로, 받은 점 수와 함께
             let car: Vec<(V3, f64)> = o.body.iter().flat_map(|b| b.cells.values()).filter(|v| v.n > 0).map(|v| (apply(&o.pose, &mean(v)), v.n as f64)).collect();
-            // 아주 닮았으면 지금 본 가운데에 먼저 놓고 맞춘다: 옛 자리가 화면 밖이거나 멀리 밀렸어도 이 장면이 말해 준다
-            let all: f64 = car.iter().map(|p| p.1).sum::<f64>().max(1.0);
-            let from: V3 = [0, 1].map(|k| c[k] - car.iter().map(|p| p.0[k] * p.1).sum::<f64>() / all).into_iter().chain([0.0]).collect::<Vec<_>>().try_into().unwrap();
-            let jump = cos.is_some_and(|c| c >= TOUCH_COS) && from[0].hypot(from[1]) > crate::settle::SHIFT / 2.0;
             // 멀리까지 찾는 것은 그 물체로 보일 때만: 점이 적은 물체는 옆의 큰 것 안에 잘 들어맞는다(실물 펜을 7.5 cm 옆 치약에 맞춤, 생김새 0.58)
             let reach = if cos.is_none_or(|c| c >= TOUCH_SAME) { TOUCH_REACH } else { crate::settle::SHIFT };
-            let mut got = crate::settle::fit_in(&car, &obs, &vis, reach);
-            if jump && matches!(got.0, crate::settle::Fit::Poor) {
-                let near: Vec<(V3, f64)> = car.iter().map(|(p, n)| (add(p, &from), *n)).collect();
-                got = crate::settle::fit_in(&near, &obs, &vis, crate::settle::SHIFT);
-                got.0 = match got.0 {
-                    crate::settle::Fit::Stay => crate::settle::Fit::Move { r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], t: from, yaw: 0.0 },
-                    crate::settle::Fit::Move { r, t, yaw } => crate::settle::Fit::Move { r, t: add(&mv(&r, &from), &t), yaw },
-                    f => f,
-                };
+            let (fit, tried) = crate::settle::fit_in(&car, &obs, &vis, reach);
+            let empty = tried.gone();
+            // 닮지 않은 것(옆 물체) 위에 모습이 들어맞는다고 그리로 옮기지 않는다: 제자리 확인에만 씀
+            if matches!(fit, crate::settle::Fit::Move { .. }) && cos.is_some_and(|c| c < TOUCH_SAME) {
+                common::info!("{head} 거절, 다른 물체로 보임(생김새 < {TOUCH_SAME}) | {tried}");
+                continue;
             }
-            let (fit, tried) = got;
             let (r, t, yaw) = match fit {
+                // 그 물체인 것이 뚜렷하거나(생김새), 닮았는데 있던 자리가 비어 보임: 다 보이지 않아도 본 자리로 옮길 후보([`Memory::settle_lean`])
+                crate::settle::Fit::Poor if (cos.is_some_and(|c| c >= TOUCH_COS) || cos.is_some_and(|c| c >= TOUCH_SAME) && empty) && !owned[i] && look.is_none_or(|l| l.jaw < crate::ident::JAW_MAX) => {
+                    let (Some(l), Some(s)) = (crate::settle::lean(&car, &obs, &vis), o.settle.as_mut()) else { continue };
+                    // 생김새가 뚜렷하지 않으면 키라도 같아야: 놓은 물체는 제 면 위에 서 있으니 윗면 높이가 다르면 다른 물체다
+                    if cos.is_none_or(|c| c < TOUCH_COS) && l.d[2].abs() > LEAN_MIN {
+                        continue;
+                    }
+                    if s.cand.as_ref().is_none_or(|c| l.cost < c.lean.cost) {
+                        s.cand = Some(Box::new(Cand { lean: l, pts: pts.to_vec(), note: format!("{head} {} | {tried}", tried.why) }));
+                    }
+                    continue;
+                }
                 crate::settle::Fit::Poor => {
                     common::info!("{head} 거절, {} | {tried}", tried.why);
-                    let good = cos.is_some_and(|c| c >= TOUCH_COS) && tried.clear();
-                    if let Some(s) = o.settle.as_mut().filter(|_| good) {
-                        s.miss += 1;
-                        if s.miss >= REBUILD_N {
-                            common::info!("물체 O{}: 기억한 모양이 {REBUILD_N} 번 이어 맞지 않아 지금 본 것으로 새로 쌓음", o.id);
-                            o.settle = None;
-                            self.rebuild(i, pts);
-                            self.settled = true;
-                        }
-                    }
                     continue;
                 }
                 crate::settle::Fit::Stay => {
@@ -1842,11 +1864,43 @@ impl Memory {
                 crate::settle::Fit::Move { r, t, yaw } => (r, t, yaw),
             };
             let mid = o.pos;
+            if let Some(s) = o.settle.as_mut() {
+                (s.fit_seg, s.miss) = (self.n_seg, 0);
+            }
             // 자세만 고침: 어긋나 있던 동안 세계 칸에 더한 관측은 몸에 없어 함께 빠지고 새로 받는다
             let to = compose(&(r, t), &o.pose);
             self.place(i, to);
             let q = add(&mv(&r, &mid), &t);
             common::info!("{head} 맞춤 {:.0}° · {:.0} mm · 높이 {:+.0} mm | {tried}", yaw, (q[0] - mid[0]).hypot(q[1] - mid[1]) * 1e3, t[2] * 1e3);
+            self.settled = true;
+        }
+    }
+
+    /// 한 장면의 마스크를 다 견준 뒤([`Memory::settle`]): 모습이 맞은 마스크가 없던 물체를 가장 그럴듯한 마스크의 자리로 옮긴다. 기다림은 이어져 더 잘 본
+    /// 장면이 다듬고, 잘 본 장면에서 거듭 맞지 않으면 본 것으로 새로 쌓는다
+    pub fn settle_lean(&mut self) {
+        for i in 0..self.objs.len() {
+            let (ns, o) = (self.n_seg, &mut self.objs[i]);
+            let Some(s) = o.settle.as_mut() else { continue };
+            let Some(c) = s.cand.take().filter(|_| s.fit_seg != ns) else { continue };
+            let l = c.lean;
+            let fits = l.hit[0] >= LEAN_HIT && l.hit[1] >= LEAN_HIT && l.vis >= LEAN_SEEN;
+            s.miss = if fits { 0 } else { s.miss + (l.vis >= LEAN_VIS) as u32 };
+            if s.miss >= REBUILD_N {
+                common::info!("물체 O{}: 기억한 모양이 {REBUILD_N} 번 이어 맞지 않아 지금 본 것으로 새로 쌓음", o.id);
+                o.settle = None;
+                self.rebuild(i, &c.pts);
+                self.settled = true;
+                continue;
+            }
+            let (far, up) = (l.d[0].hypot(l.d[1]), l.d[2].abs());
+            if !fits || far < LEAN_MIN && up < LEAN_UP {
+                continue;
+            }
+            common::info!("{} → 본 자리로 옮김 {:.0} mm · 높이 {:+.0} mm(보임 {:.2}, 마스크의 {:.2} · 모습의 {:.2} 가 맞음)", c.note, far * 1e3, l.d[2] * 1e3, l.vis, l.hit[0], l.hit[1]);
+            let d = [l.d[0], l.d[1], if up < LEAN_UP { 0.0 } else { l.d[2] }];
+            let to = (o.pose.0, crate::geom::add(&o.pose.1, &d));
+            self.place(i, to);
             self.settled = true;
         }
     }
@@ -2767,7 +2821,9 @@ impl Memory {
             why(&format!("크기 {:?} 대 {:?}", sa.map(|x| (x * 100.0).round()), sb.map(|x| (x * 100.0).round())));
             return None;
         }
-        if !carried && !arrived(&self.bare, b) {
+        // 집게가 쥐었던 물체는 옮겨진 것을 안다: 놓은 자리 둘레에 생긴 것은 그 자리가 전에 비어 보였는지 묻지 않음(몇 cm 옮긴 물체의 새 자리는 옛 자리와 겹친다)
+        let handled = a.held_seq > 0 && (a.pos[0] - b.pos[0]).hypot(a.pos[1] - b.pos[1]) < TOUCH_FAR;
+        if !carried && !handled && !arrived(&self.bare, b) {
             why("새 자리가 전에 빈 곳으로 안 보임");
             return None;
         }
@@ -4724,6 +4780,7 @@ mod tests {
         for i in 0..3 {
             assert!(m.objs[0].extent[0] > 0.11 && m.settling(), "{i}: {:?} {}", m.objs[0].extent, m.settling());
             m.settle(&ring([0.300, 0.060]), Some(&look), 10.0 + i as f64, |_| true.into());
+            m.settle_lean();
         }
         let o = &m.objs[0];
         assert!(!m.settling() && o.extent[0] < 0.10 && (o.pos[0] - 0.300).abs() < 0.004 && (o.pos[1] - 0.060).abs() < 0.004, "{:?} {:?}", o.pos, o.extent);
@@ -4757,6 +4814,7 @@ mod tests {
             m.touched(&[[0.194, 0.042, 0.0]]);
             assert_eq!(at_old(&m), moves);
             m.settle(&ring([0.304, 0.042]), Some(&look), 9.0, |p| (p[0] > 0.25).into());
+            m.settle_lean();
             assert_eq!((m.objs[0].pos[0] - 0.304).abs() < 0.004, moves, "cos {cos}: {:?}", m.objs[0].pos);
         }
     }

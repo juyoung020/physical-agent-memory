@@ -1596,6 +1596,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     *SHOWN.lock().unwrap() = None;
     ARM_BLOCKS.store(false, std::sync::atomic::Ordering::Relaxed);
     // 스트림 입력이면 첫 장면의 보정값, 카메라 입력이면 빈 시퀀스(보정값만), 아니면 TUM
+    OTHER_MAP.store(a.stream.as_deref().is_some_and(|s| !s.starts_with('-')), std::sync::atomic::Ordering::Relaxed);
     let mut stream_rd = a.stream.as_deref().map(stream::StreamReader::open);
     // 리셋을 연달아 누르면 첫 장면보다 리셋 블록이 먼저 올 수 있음 → 이어 읽기로 다시 열어 첫 장면을 기다림
     let stream_first = stream_rd.as_mut().map(|r| loop {
@@ -2605,9 +2606,11 @@ struct Unmatched {
 /// 놓은 뒤 늦게 들어오는 물체를 기다리는 장면 수(15 fps 에서 10 초: 분할 지연 2–5 초의 두 배)
 const LATE_FRAMES: u32 = 150;
 
+/// 녹화 파일을 다시 붓는 중: 거기 적힌 물체 번호는 찍을 때 켜져 있던 지도의 것이라 쓰지 않는다
+static OTHER_MAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 스트림이 GRASP_MEM_ID 를 켰을 때만 쥔 물체 번호를 기억 id 로 씀: 아니면 GRASP_ANY(집게 끝에서 가장 가까운 물체)
 fn mem_grasp(g: slam::stream::Grasp, flags: u32) -> slam::stream::Grasp {
-    if flags & slam::stream::GRASP_MEM_ID != 0 { g } else { slam::stream::Grasp { id: slam::stream::GRASP_ANY, ..g } }
+    if flags & slam::stream::GRASP_MEM_ID != 0 && !OTHER_MAP.load(std::sync::atomic::Ordering::Relaxed) { g } else { slam::stream::Grasp { id: slam::stream::GRASP_ANY, ..g } }
 }
 
 /// 옮기라고 받은 물체(기억 id)를 쥔 것으로 볼 집게 끝 → 그 물체 상자 거리 상한(m). 넘으면 집게 끝 둘레에서 고름(grab)
@@ -2650,6 +2653,24 @@ fn grasp_pose(r: &M3, p: &V3, g: &slam::stream::Grasp) -> (M3, V3) {
     (mm(r, &gr), add(p, &mv(r, &[t[3], t[7], t[11]])))
 }
 
+/// 물체의 점이 쥔 자리에서 이 안에(가로, m) 있어야 상자 안에 든 것으로 침
+const GRAB_NEAR: f64 = 0.02;
+
+/// 위에서 본 가장 좁은 폭(m, 5–95 % 점): 비스듬히 놓인 긴 물체의 상자는 두 변이 다 길다(실물 16 cm 튜브가 45° 로 놓이자 못 쥐는 것으로 봐 곁의 조각을 듦)
+fn width(o: &maps::Obj) -> f64 {
+    let p: Vec<[f64; 2]> = o.cells.values().filter(|v| v.n > 0).map(|v| [0, 1].map(|k| v.sum[k] as f64 / v.n as f64)).collect();
+    if p.is_empty() {
+        return o.extent[0].min(o.extent[1]);
+    }
+    (0..12).map(|i| {
+        let (s, k) = (i as f64 * std::f64::consts::PI / 12.0).sin_cos();
+        let mut x: Vec<f64> = p.iter().map(|q| k * q[0] + s * q[1]).collect();
+        let n = x.len() - 1;
+        let hi = *x.select_nth_unstable_by(n * 95 / 100, f64::total_cmp).1;
+        hi - *x.select_nth_unstable_by(n * 5 / 100, f64::total_cmp).1
+    }).fold(o.extent[0].min(o.extent[1]), f64::min)
+}
+
 /// 쥔 자리 c 둘레의 기억 물체(사라지지 않은 것, 상자까지 GRAB_M 안)를 쥔다. 시뮬 머리의 물체 번호는 장면 차례라 기억 id 와 달라 자리로 짝짓는다.
 /// 한 물건이 여러 물체(몸통 · 손잡이 조각 등)로 기억돼 있을 수 있다: 쥔 자리가 상자 안(GRAB_IN)에 든 물체는 모두 같은 물건이라
 /// 관측이 가장 많은 것에 합쳐 그것을 쥔다(이름은 합친 투표로). 그런 물체가 없으면 가장 가까운 것.
@@ -2659,12 +2680,14 @@ fn grab(mem: &mut Memory, c: &V3) -> Option<(u32, Vec<u32>)> {
         .objs
         .iter()
         // 집게가 쥘 수 있는 것만: 가로 짧은 변이 GRAB_MAX_W 를 넘는 물체(책상 위 더미가 한 물체로 묶인 것 등)는 쥔 물체가 될 수 없다
-        .filter(|o| !o.off_desk() && o.carry.is_none() && o.extent[0].min(o.extent[1]) <= GRAB_MAX_W)
+        .filter(|o| !o.off_desk() && o.carry.is_none() && width(o) <= GRAB_MAX_W)
         // 윗면이 쥔 높이보다 낮은 것(밑 · 옆에 깔린 종이)은 집게 사이에 있을 수 없다
         .filter(|o| o.pos[2] + o.extent[2] / 2.0 >= c[2] - HOLD_MARGIN)
         .map(|o| {
             let d: f64 = (0..3).map(|k| ((c[k] - o.pos[k]).abs() - o.extent[k] / 2.0).max(0.0).powi(2)).sum::<f64>().sqrt();
-            (d, o.id, o.n_obs)
+            // 비스듬히 놓인 긴 물체의 상자는 거의 빈 곳이다: 상자 안이어도 물체의 점이 GRAB_NEAR 안에 없으면 그만큼 먼 것
+            let near = o.cells.values().filter(|v| v.n > 0).map(|v| (v.sum[0] as f64 / v.n as f64 - c[0]).hypot(v.sum[1] as f64 / v.n as f64 - c[1])).fold(f64::MAX, f64::min);
+            (if near < f64::MAX && d <= GRAB_M { d.max((near - GRAB_NEAR).min(GRAB_M)) } else { d }, o.id, o.n_obs)
         })
         // 쥔 자리를 품은 물체는 한 번만 봤어도, 곁의 물체는 세 번 넘게 본 것만
         .filter(|x| x.0 <= if x.2 > 2 { GRAB_M } else { GRAB_IN })
@@ -2733,9 +2756,9 @@ impl Under<'_> {
 /// 쥔 첫 자리의 물체를 쥐어 지금 자리로 옮긴다: (쥔 물체 id, 나머지 후보). 그 자리에 물체가 없으면 None
 fn take_up(mem: &mut Memory, w: &Unmatched, under: &mut Under) -> Option<(u32, Vec<u32>)> {
     let (id, parts) = grab_for(mem, &w.o0.1, w.want)?;
-    // 닫는 턱이 고정 턱까지 민 자리에서 듦: 그 몫을 빼놓으면 놓은 자리가 그만큼 어긋난다
-    match w.link.as_ref().map(|l| mem.slide(id, l)) {
-        Some(Some(by)) => common::info!("쥠: 물체 O{id} 를 고정 턱에 붙임 {:.0} mm", by * 1e3),
+    // 닫는 턱이 앉힌 자리에서 듦: 그 몫을 빼놓으면 놓은 자리와 방향이 그만큼 어긋난다
+    match w.link.as_ref().map(|l| mem.seat(id, l)) {
+        Some(Some((deg, by))) => common::info!("쥠: 턱이 물체 O{id} 를 앉힘 {deg:.0}° · {:.0} mm", by * 1e3),
         Some(None) => common::info!("쥠: 물체 O{id} 의 점이 턱 사이에 없어 그 자리에서 듦"),
         None => {} // 관절값이 없는 입력
     }
@@ -2849,9 +2872,26 @@ fn track_tip(sf: &stream::StreamFrame) {
     }
 }
 
+/// 쥠이 실리기 전의 받은 장면들(시각, 집게 각, 카메라 자세, 집게 링크): 실물의 쥠 신호는 문 지 0.2 초쯤 뒤에 오고 그 사이 팔은 이미 든다
+type Before = (f64, f32, (M3, V3), Option<(M3, V3)>);
+static BEFORE: std::sync::Mutex<std::collections::VecDeque<Before>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+/// 되돌아볼 시간(초) · 문 뒤 집게 각이 머무는 폭(rad, 7 틱)
+const BITE_S: f64 = 1.5;
+const BITE_NEAR: f32 = 0.0107;
+
 /// 받은 장면 하나의 쥔 물체(없으면 그 쥠을 닫음)를 [`HOLD_SEEN`] 에, 받은 좌표 그대로
 fn track_hold(sf: &stream::StreamFrame) {
     let mut h = HOLD_SEEN.lock().unwrap();
+    let mut before = BEFORE.lock().unwrap();
+    if sf.grasp.is_none() && !sf.lost()
+        && let Some(&jaw) = sf.joints.get(5)
+    {
+        before.push_back((sf.t, jaw, (sf.r, sf.p), link::gripper(&sf.joints).map(|(r, p)| (r, add(&p, &[0.0, 0.0, arm_z()])))));
+        // 시각이 거꾸로 가면(이어 부은 스트림) 앞 것은 버림
+        while before.front().is_some_and(|b| !(0.0..=BITE_S).contains(&(sf.t - b.0))) {
+            before.pop_front();
+        }
+    }
     match &sf.grasp {
         Some(g) if !sf.lost() => {
             let gp = grasp_pose(&sf.r, &sf.p, g);
@@ -2864,10 +2904,18 @@ fn track_hold(sf: &stream::StreamFrame) {
                 }
                 _ => {
                     let n = h.back().map_or(0, |t| t.n) + 1;
+                    // 물체는 턱이 문 순간까지 제자리에 있었다: 쥠의 첫 자세는 그 장면의 것(시뮬의 쥠은 물리가 낸 자세라 그대로)
+                    let real = g.id == slam::stream::GRASP_ANY || sf.flags & slam::stream::GRASP_MEM_ID != 0;
+                    let bite = sf.joints.get(5).filter(|_| real).and_then(|q| before.iter().rev().take_while(|b| (b.1 - q).abs() <= BITE_NEAR && sf.t - b.0 <= BITE_S).last());
+                    let (first, link0) = bite.map_or((gp, link), |b| (grasp_pose(&b.2.0, &b.2.1, g), b.3));
+                    if norm(&sub(&first.1, &gp.1)) > 0.005 {
+                        common::info!("쥠: 문 뒤 알기까지 집게가 {:.0} mm 움직임, 문 자리부터 셈", norm(&sub(&first.1, &gp.1)) * 1e3);
+                    }
+                    before.clear();
                     if h.len() == HOLDS {
                         h.pop_front();
                     }
-                    h.push_back(HoldSeen { n, t0: sf.t, open: true, want: mem_grasp(*g, sf.flags).id, first: gp, last: gp, link: link.map(|l| (l, l)) });
+                    h.push_back(HoldSeen { n, t0: sf.t, open: true, want: mem_grasp(*g, sf.flags).id, first, last: gp, link: link0.zip(link) });
                 }
             }
         }
@@ -3936,11 +3984,19 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
                     _ if [(0, 0), (-8, 0), (8, 0), (0, -8), (0, 8)].iter().any(|d| hid(u + d.0, v + d.1)) => See::Grip,
                     _ if z <= 0.0 => See::Blank,
                     _ if z <= pc[2] - 0.02 => See::Behind,
+                    // 옛 자리를 지나 책상 쪽 절반보다 깊이 보임: 그 자리는 비었다(책상과 깊이 오차 안인 낮은 자리는 모름)
+                    _ if p[2] < pwc[2] - 0.01 && {
+                        let gap = pc[2] * (floor_z - pwc[2]) / (p[2] - pwc[2]) - pc[2];
+                        gap > 2.0 * (0.004 + 0.01 * pc[2]) && z > pc[2] + 0.5 * gap
+                    } => See::Through,
                     _ => See::Yes,
                 }
             });
         }
         ready[di] = Some((m, med, pts, obs));
+    }
+    if mem.settling() {
+        mem.settle_lean();
     }
     // 어느 기록에 넣을지: 검출마다 제게 가장 맞는 기록, 여럿이 고른 기록은 그중 가장 맞는 검출이 받음. 나머지는 차례에서 다시 찾음
     let item = |di: usize| ready[di].as_ref().map(|(_, med, pts, _)| maps::Det { pts, dist: *med, look: looks.get(di) });
@@ -5357,6 +5413,24 @@ mod grab_tests {
         assert_eq!(m.objs.len(), 1);
     }
 
+    #[test]
+    fn a_long_thing_lying_at_an_angle_is_grabbed() {
+        // 실물 tube_settle: 45° 로 놓인 16 cm 튜브의 상자는 두 변이 다 11 cm 라 못 쥐는 것으로 보고, 11 mm 옆 종이 조각을 들었다
+        let mut m = Memory::new(0.006, 0.04);
+        let pts: Vec<(V3, [u8; 3])> = (0..81 * 11 * 3).map(|i| {
+            let (a, b, z) = (-0.08 + 0.002 * (i % 81) as f64, -0.010 + 0.002 * (i / 81 % 11) as f64, 0.004 * (i / 891) as f64);
+            let k = std::f64::consts::FRAC_1_SQRT_2;
+            ([0.25 + k * (a - b), 0.10 + k * (a + b), z], [200u8; 3])
+        }).collect();
+        for t in 0..6 {
+            m.n_seg += 1;
+            m.update(0.9, &pts, 0.3, t as f64, 1, || maps::Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+        }
+        let tube = m.objs[0].id;
+        assert!(m.objs[0].extent[0] > GRAB_MAX_W && m.objs[0].extent[1] > GRAB_MAX_W);
+        assert_eq!(grab(&mut m, &[0.27, 0.12, 0.003]).unwrap().0, tube);
+    }
+
     /// 넓이 s 의 면(높이 z) 점
     fn plane(c: [f64; 2], s: [f64; 2], z: f64) -> Vec<V3> {
         let k = |x: f64| (x / 0.003) as i32;
@@ -5383,7 +5457,8 @@ mod grab_tests {
             let (p, z) = put([0.2, 0.0], 0.0, [0.2, 0.2], up);
             assert!((z - 0.020).abs() < 0.003 && (p[1] - 0.2).abs() < 0.003, "책상 → 책(놓은 높이 {up}): {z}");
         }
-        for up in [-0.008, 0.004, 0.030] {
+        // -0.077: 실물 moved_1225, 쥔 자리를 68 mm 높게 알아 놓은 물체가 책상 속에 들어감
+        for up in [-0.077, -0.008, 0.004, 0.030] {
             let (_, z) = put([0.2, 0.2], 0.020, [0.2, 0.0], up);
             assert!(z.abs() < 0.003, "책 → 책상(놓은 높이 {up}): {z}");
         }
@@ -5427,6 +5502,21 @@ mod grab_tests {
         }
         let at = |t: f64| holds_at(t, 0, &i3, 0.1).last().map(|h| (h.n, (h.first.1[0] * 10.0).round(), (h.last.1[0] * 10.0).round(), (h.last.1[2] * 10.0).round()));
         assert_eq!((at(1.5), at(2.5), at(4.5), at(9.0)), (None, Some((1, 1.0, 2.0, 2.0)), Some((1, 1.0, 2.0, 2.0)), Some((2, 5.0, 5.0, 2.0))));
+        // 실물 moved_1225(서보 기록 1798146562586): 턱은 1.15 초에 물었고 쥠은 0.24 초 뒤, 집게가 68 mm 들린 다음에야 실린다
+        let up = [(1.09, 1402, 3.8), (1.15, 1353, 6.7), (1.21, 1353, 12.8), (1.27, 1352, 30.6), (1.33, 1352, 53.3), (1.39, 1352, 75.0), (1.45, 1352, 91.5)];
+        for (mem_id, first) in [(true, 6.7), (false, 75.0)] {
+            HOLD_SEEN.lock().unwrap().clear();
+            BEFORE.lock().unwrap().clear();
+            for (t, tick, z) in up {
+                (sf.t, sf.p[2]) = (t, z * 1e-3 + 0.3);
+                sf.joints = vec![0.0, 0.0, 0.0, 0.0, 0.0, tick as f32 * std::f32::consts::TAU / 4096.0];
+                sf.flags = if mem_id { slam::stream::GRASP_MEM_ID } else { 0 };
+                sf.grasp = (t > 1.38).then_some(Grasp { id: 3, t: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -0.3] });
+                track_hold(&sf);
+            }
+            let h = *HOLD_SEEN.lock().unwrap().back().unwrap();
+            assert!((h.first.1[2] * 1e3 - first).abs() < 0.1 && (h.last.1[2] * 1e3 - 91.5).abs() < 0.1, "{:?} {:?}", h.first.1, h.last.1);
+        }
         HOLD_SEEN.lock().unwrap().clear();
     }
 

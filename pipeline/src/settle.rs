@@ -5,9 +5,10 @@
 //! 위에서 본 자리(xy)로 견준다: 관측 점 → 옮긴 점, 옮긴 점(이 장면에서 보일 자리만) → 관측 점의 평균 거리(CAP 에서 자름).
 //! 옮긴 점은 그 칸이 받은 관측 점 수로 무게를 준다: 여러 장면이 몇 mm 씩 어긋나 쌓인 가장자리 번짐과 고리 안에 섞인 책상 조각은 가볍고 몸통은 무겁다
 //! (실물 튜브: 몸통 폭 20 mm, 쌓인 모습 45 mm. 칸을 똑같이 세면 다 보인 장면도 84 % 만 덮임).
-//! 좋은 장면인지는 맞춘 뒤의 덮임이 말한다: 화면 밖 · 집게에 가린 몫이 HID_MAX 이하이고, 양쪽 점이 IN_MIN 이상 서로 IN_M 안이어야 한다.
+//! 좋은 장면인지는 맞춘 자리에서의 덮임이 말한다(놓은 자리를 틀리게 알면 옛 자리가 어떻게 보이는지는 아무 말도 해 주지 않는다): 화면 밖 · 집게에 가린 몫이 HID_MAX 이하이고, 양쪽 점이 IN_MIN 이상 서로 IN_M 안이어야 한다.
 //! 깊이가 없거나 앞에 가린 자리(고리 구멍 둘레, 물체 자신의 뒤쪽)는 어느 장면에나 있어 장면을 탓하지 않고 셈에서만 뺀다.
 //! 각은 길쭉한 물체(ELONG)가 돌려서 뚜렷이 나아질 때만 고친다: 테이프 롤 · 컵은 옮긴 각 그대로, 자리만(그늘져 빈 쪽끼리 맞추면 돌아 버린다).
+//! 다 보이지 않아 맞출 수 없어도 그 물체인 것이 뚜렷하면 본 것을 가장 적게 움직여 설명하는 자리로 기댄다([`lean`]).
 
 use crate::geom::{M3, V3};
 
@@ -23,8 +24,13 @@ const IN_MIN: [f64; 2] = [0.75, 0.85];
 /// 각을 믿는 길쭉함: 위에서 본 점 퍼짐의 긴 쪽 / 짧은 쪽(양쪽 다). 30 % 가 빈 고리가 1.54
 const ELONG: f64 = 1.8;
 /// 옮긴 모습 가운데 화면 밖이거나 집게 · 손에 가린 몫의 상한 · 견줄 수 있는(보이는) 몫의 하한
-const HID_MAX: f64 = 0.15;
+const HID_MAX: f64 = 0.22;
 const VIS_MIN: f64 = 0.5;
+/// 비었다고 볼 몫: 물체 전체에서 · 보일 자리에서
+const EMPTY_MIN: f64 = 0.2;
+const EMPTY_SHARE: f64 = 0.6;
+/// [`lean`] 이 비긴 자리를 가리는 값: 5 cm 움직이는 것은 평균 1 mm 어긋남과 같음
+const LEAN_STAY: f64 = 0.02;
 /// 옮긴 칸은 무거운 것부터 무게 합의 이만큼만 쓴다
 const MASS: f64 = 0.98;
 /// 나아짐: 평균 거리가 이만큼(m) 그리고 이 몫 넘게 줄어야 옮긴다(SLIDE) · 돌린다(TURN)
@@ -59,6 +65,8 @@ pub enum See {
     Blank,
     /// 앞에 다른 것
     Behind,
+    /// 보일 자리인데 그 너머가 보임: 비었다
+    Through,
 }
 impl From<bool> for See {
     fn from(b: bool) -> See {
@@ -75,6 +83,8 @@ pub struct Tried {
     pub n: [usize; 2],
     /// 보일 자리의 몫
     pub vis: f64,
+    /// 비어 보이는 자리의 몫(보일 자리에 든다)
+    pub empty: f64,
     /// 안 보이는 몫: 화면 밖 · 집게 손 · 깊이 없음 · 앞에 가림
     pub hid: [f64; 4],
     /// 길쭉함: 옮긴 것 · 관측
@@ -87,14 +97,17 @@ pub struct Tried {
 }
 
 impl Tried {
-    /// 견줄 만큼 잘 본 장면인가(화면 밖 · 집게에 가린 몫이 작고 보인 몫이 넉넉함)
-    pub fn clear(&self) -> bool {
-        self.vis >= VIS_MIN && self.hid[0] + self.hid[1] <= HID_MAX
+    /// 옮긴 모습이 있을 자리가 거의 비어 보이나
+    pub fn gone(&self) -> bool {
+        self.empty >= EMPTY_MIN && self.empty >= EMPTY_SHARE * self.vis
     }
 }
 impl std::fmt::Display for Tried {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "점 {} · {}, 보임 {:.2}(≥ {VIS_MIN}), 화면 밖 + 집게 {:.2}(≤ {HID_MAX})", self.n[0], self.n[1], self.vis, self.hid[0] + self.hid[1])?;
+        if self.empty > 0.0 {
+            write!(f, " 빈 자리 {:.2}", self.empty)?;
+        }
         if self.vis < 1.0 {
             write!(f, " 안 보임 화면 밖 {:.2} 집게 · 손 {:.2} 깊이 없음 {:.2} 앞에 가림 {:.2}", self.hid[0], self.hid[1], self.hid[2], self.hid[3])?;
         }
@@ -174,14 +187,16 @@ pub fn fit_in<S: Into<See>>(car: &[(V3, f64)], obs: &[V3], vis: impl Fn(&V3) -> 
     let c: V3 = [0, 1, 2].map(|k| car.iter().map(|p| p.0[k] * p.1).sum::<f64>() / all);
     let xy = |p: &V3| [p[0] - c[0], p[1] - c[1]];
     let look: Vec<See> = car.iter().map(|p| vis(&p.0).into()).collect();
+    // 윗면끼리의 높이 차: 찾은 자리에서 보일지 따질 때만
+    let hi = |v: &mut dyn Iterator<Item = f64>| { let mut v: Vec<f64> = v.collect(); let i = (v.len() - 1) * 95 / 100; *v.select_nth_unstable_by(i, f64::total_cmp).1 };
+    let lift = hi(&mut obs.iter().map(|p| p[2])) - hi(&mut car.iter().map(|p| p.0[2]));
     let share = |w: See| car.iter().zip(&look).filter(|(_, s)| **s == w).map(|(p, _)| p.1).sum::<f64>() / all + 0.0;
-    (tr.vis, tr.hid) = (share(See::Yes), [See::Out, See::Grip, See::Blank, See::Behind].map(share));
-    if tr.vis < VIS_MIN || tr.hid[0] + tr.hid[1] > HID_MAX {
-        tr.why = "옮긴 모습이 덜 보임";
-        return (Fit::Poor, tr);
-    }
-    // 보이는 옮긴 점(무게 합 1)
-    let seen: Vec<([f64; 2], f64)> = car.iter().zip(&look).filter(|(_, s)| **s == See::Yes).map(|(p, _)| (xy(&p.0), p.1 / (tr.vis * all))).collect();
+    tr.empty = share(See::Through);
+    (tr.vis, tr.hid) = (share(See::Yes) + tr.empty, [See::Out, See::Grip, See::Blank, See::Behind].map(share));
+    // 견줄 옮긴 점(무게 합 1): 지금 자리에서 보일 것. 그 자리가 거의 안 보이면(물체가 화면 밖이나 책상 속에 있다고 잘못 안 것) 전부로 찾고, 찾은 자리에서 다시 따진다
+    let sure = tr.vis >= VIS_MIN;
+    let part = if sure { tr.vis * all } else { all };
+    let seen: Vec<([f64; 2], f64)> = car.iter().zip(&look).filter(|(_, s)| !sure || matches!(s, See::Yes | See::Through)).map(|(p, _)| (xy(&p.0), p.1 / part)).collect();
     let obs_n: Vec<[f64; 2]> = obs.iter().step_by(obs.len().div_ceil(N).max(1)).map(xy).collect();
     let (fc, fo) = (Field::new(&car.iter().map(|p| xy(&p.0)).collect::<Vec<_>>()), Field::new(&obs.iter().map(xy).collect::<Vec<_>>()));
     tr.elong = [elong(&seen), elong(&obs_n.iter().map(|q| (*q, 1.0)).collect::<Vec<_>>())];
@@ -234,8 +249,19 @@ pub fn fit_in<S: Into<See>>(car: &[(V3, f64)], obs: &[V3], vis: impl Fn(&V3) -> 
     let turned = around((near.0.1, near.1));
     let better = |from: f64, to: f64, g: (f64, f64)| from - to > g.0.max(g.1 * from);
     let (j, d, yaw) = if long && better(still.0, turned.0.0, TURN) { (turned.0.0, turned.0.1, turned.1) } else { (still.0, still.1, 0.0) };
-    let (d, yaw) = if better(j0, j, SLIDE) { (d, yaw) } else { ([0.0; 2], 0.0) };
-    // 좋은 장면인가: 맞춘 자세에서 양쪽이 서로를 덮음
+    let (d, yaw) = if better(j0, j, SLIDE) && worth(j0, j, &[d[0], d[1], 0.0]) { (d, yaw) } else { ([0.0; 2], 0.0) };
+    // 좋은 장면인가: 맞춘 자리에서 거의 다 보일 자리이고(옛 자리가 어떻게 보이는지는 상관없음), 양쪽이 서로를 덮음
+    if yaw != 0.0 || d != [0.0; 2] {
+        let (s, k) = yaw.sin_cos();
+        let look: Vec<See> = car.iter().map(|(p, _)| { let v = xy(p); vis(&[k * v[0] - s * v[1] + d[0] + c[0], s * v[0] + k * v[1] + d[1] + c[1], p[2] + lift]).into() }).collect();
+        let share = |w: See| car.iter().zip(&look).filter(|(_, s)| **s == w).map(|(p, _)| p.1).sum::<f64>() / all;
+        (tr.vis, tr.hid) = (share(See::Yes) + share(See::Through), [See::Out, See::Grip, See::Blank, See::Behind].map(share));
+    }
+    if tr.vis < VIS_MIN || tr.hid[0] + tr.hid[1] > HID_MAX {
+        (tr.cost, tr.yaw) = ([j0, still.0, turned.0.0], turned.1.to_degrees());
+        tr.why = "옮긴 모습이 덜 보임";
+        return (Fit::Poor, tr);
+    }
     let mut hit = [0.0; 2];
     each(yaw, d, &mut |car, v, w| hit[car as usize] += if v <= IN_M { w } else { 0.0 });
     (tr.cost, tr.yaw) = ([j0, still.0, turned.0.0], turned.1.to_degrees());
@@ -265,6 +291,77 @@ pub fn fit_in<S: Into<See>>(car: &[(V3, f64)], obs: &[V3], vis: impl Fn(&V3) -> 
     let r: M3 = [[k, -s, 0.0], [s, k, 0.0], [0.0, 0.0, 1.0]];
     let t = [c[0] + d[0] - (k * c[0] - s * c[1]), c[1] + d[1] - (s * c[0] + k * c[1]), z];
     (Fit::Move { r, t, yaw: yaw.to_degrees() }, tr)
+}
+
+/// [`lean`] 의 답
+#[derive(Clone, Copy, Debug)]
+pub struct Lean {
+    /// 옮길 만큼
+    pub d: V3,
+    /// 평균 어긋남(m)
+    pub cost: f64,
+    /// 옮긴 자리에서 서로 IN_M 안인 몫: 관측 · 보일 자리의 옮긴 모습
+    pub hit: [f64; 2],
+    /// 옮긴 자리에서 보일 몫
+    pub vis: f64,
+}
+
+/// 평균 거리가 from 에서 to 로 준 것이 t 만큼 옮길 값을 하나
+pub fn worth(from: f64, to: f64, t: &V3) -> bool {
+    from - to > LEAN_STAY * t[0].hypot(t[1])
+}
+
+/// 이 관측이 그 물체인 것은 아는데(생김새) 모습이 다 보이지 않거나 덜 맞을 때: 본 것을 가장 잘 설명하는 자리. 관측은 물체 위에 있어야 하고, 물체에서
+/// 그 자리라면 보였을 곳은 관측이 덮어야 한다(화면 밖 · 가린 곳은 묻지 않음). 비기면 덜 움직이는 쪽(긴 물체의 끝만 보인 장면). 각은 그대로, 높이는 윗면끼리
+pub fn lean<S: Into<See>>(car: &[(V3, f64)], obs: &[V3], vis: impl Fn(&V3) -> S) -> Option<Lean> {
+    if car.len() < 3 || obs.len() < N_MIN {
+        return None;
+    }
+    let side = |p: &mut dyn Iterator<Item = f64>, q: f64| { let mut v: Vec<f64> = p.collect(); v.sort_by(f64::total_cmp); v[((v.len() - 1) as f64 * q) as usize] };
+    let body: Vec<V3> = car.iter().map(|x| x.0).collect();
+    let mid = |p: &[V3], k: usize| 0.5 * (side(&mut p.iter().map(|x| x[k]), 0.05) + side(&mut p.iter().map(|x| x[k]), 0.95));
+    let from = [0, 1].map(|k| mid(obs, k) - mid(&body, k));
+    let top = side(&mut obs.iter().map(|p| p[2]), 0.95) - side(&mut body.iter().map(|p| p[2]), 0.95);
+    let o: Vec<[f64; 2]> = obs.iter().step_by(obs.len().div_ceil(N).max(1)).map(|p| [p[0], p[1]]).collect();
+    let b: Vec<V3> = body.iter().step_by(body.len().div_ceil(N / 2).max(1)).copied().collect();
+    let (fc, fo) = (Field::new(&body.iter().map(|p| [p[0], p[1]]).collect::<Vec<_>>()), Field::new(&obs.iter().map(|p| [p[0], p[1]]).collect::<Vec<_>>()));
+    let at = |d: [f64; 2]| {
+        let (mut a, mut c, mut hit, mut n) = (0.0, 0.0, [0.0; 2], 0);
+        for q in &o {
+            let v = fc.at(q[0] - d[0], q[1] - d[1]);
+            a += v as f64;
+            hit[0] += (v <= IN_M) as u32 as f64;
+        }
+        for p in &b {
+            let q = [p[0] + d[0], p[1] + d[1], p[2] + top];
+            if matches!(vis(&q).into(), See::Yes | See::Through) {
+                let v = fo.at(q[0], q[1]);
+                (c, n) = (c + v as f64, n + 1);
+                hit[1] += (v <= IN_M) as u32 as f64;
+            }
+        }
+        let (no, nb) = (o.len() as f64, b.len() as f64);
+        Lean { d: [d[0], d[1], top], cost: 0.5 * a / no + 0.5 * c / nb + LEAN_STAY * d[0].hypot(d[1]), hit: [hit[0] / no, hit[1] / (n as f64).max(1.0)], vis: n as f64 / nb }
+    };
+    let mut best = at([0.0; 2]);
+    for c in [[0.0; 2], from] {
+        let mut b = at(c);
+        for (step, n) in [(0.006, 7), (0.002, 2), (0.001, 1)] {
+            let m = [b.d[0], b.d[1]];
+            for i in -n..=n {
+                for j in -n..=n {
+                    let v = at([m[0] + i as f64 * step, m[1] + j as f64 * step]);
+                    if v.cost < b.cost {
+                        b = v;
+                    }
+                }
+            }
+        }
+        if b.cost < best.cost {
+            best = b;
+        }
+    }
+    Some(best)
 }
 
 #[cfg(test)]
@@ -309,6 +406,24 @@ mod tests {
     }
     fn roll(rng: &mut Rng, n: usize, edge: f64) -> Vec<V3> {
         top(rng, n, 0.045, 0.045, 0.0015, |x, y| (0.026 + edge..0.040 - edge).contains(&x.hypot(y)))
+    }
+
+    #[test]
+    fn half_a_ring_in_view_brings_the_ring_there() {
+        // 실물 moved_1225: 테이프가 지도보다 43 mm 옆 · 책상 밑에 있고, 새 자리에서는 반쪽만 보임. 상자 가운데로 옮기면 20 mm 어긋난다
+        let mut g = Rng(3);
+        let car = place(&roll(&mut g, 300, 0.0), 0.0, [0.318, 0.082, -0.075]);
+        let obs: Vec<V3> = place(&roll(&mut g, 2500, 0.0), 0.0, [0.314, 0.125, 0.0]).into_iter().filter(|p| p[1] < 0.130).collect();
+        let Lean { d: t, hit, .. } = lean(&w1(&car), &obs, |p| p[1] < 0.130).unwrap();
+        assert!((t[0] + 0.004).abs() < 0.004 && (t[1] - 0.043).abs() < 0.004 && (t[2] - 0.075).abs() < 0.004 && hit[0] > 0.9 && hit[1] > 0.9, "{t:?} {hit:?}");
+        // 긴 튜브의 반쪽만 화면에 든 장면: 가운데가 40 mm 옆이어도 제자리
+        let car = place(&tube(&mut g, 400, 0.0), 0.0, [0.25, 0.1, 0.0]);
+        let half: Vec<V3> = place(&tube(&mut g, 2500, 0.001), 0.0, [0.25, 0.1, 0.0]).into_iter().filter(|p| p[0] > 0.25).collect();
+        let t = lean(&w1(&car), &half, |p| p[0] > 0.25).unwrap();
+        assert!(t.d[0].hypot(t.d[1]) < 0.003, "{t:?}");
+        // 옛 자리가 비어 보임
+        let s = fit(&w1(&car), &obs, |p| if p[0] < 0.33 { See::Through } else { See::Behind }).1;
+        assert!(s.gone(), "{s}");
     }
 
     #[test]
@@ -382,7 +497,8 @@ mod tests {
             assert_eq!(f, Fit::Poor);
             tr.why
         };
-        assert_eq!(no(&obs, &|p| p[0] < 0.31), "옮긴 모습이 덜 보임");
+        let open: Vec<V3> = obs.iter().filter(|p| p[0] < 0.295).copied().collect();
+        assert_eq!(no(&open, &|p| p[0] < 0.295), "옮긴 모습이 덜 보임");
         // 옆의 다른 물건(5 cm 상자) · 튜브의 한 조각
         let other = place(&top(&mut g, 1500, 0.03, 0.05, 0.0015, |x, y| x.abs().max(y.abs()) < 0.025), 0.0, [0.28, 0.06, 0.0]);
         assert_eq!(no(&other, &|_| true), "옮긴 모습을 관측이 다 덮지 않음");
@@ -401,7 +517,8 @@ mod tests {
         let car: Vec<(V3, f64)> = (0..nc).map(|i| 8 + i * 9).map(|o| (at(o), u16::from_le_bytes([b[o + 6], b[o + 7]]) as f64)).collect();
         let see: Vec<See> = (0..nc).map(|i| [See::Yes, See::Out, See::Grip, See::Blank, See::Behind][b[8 + i * 9 + 8] as usize]).collect();
         let obs: Vec<V3> = (0..no).map(|i| at(8 + nc * 9 + i * 6)).collect();
-        fit(&car, &obs, |p| see[car.iter().position(|c| c.0 == *p).unwrap()])
+        // 옮겨 본 자리의 보임은 가장 가까운 칸의 것으로
+        fit(&car, &obs, |p| see[(0..nc).min_by(|&a, &b| crate::geom::norm(&crate::geom::sub(&car[a].0, p)).total_cmp(&crate::geom::norm(&crate::geom::sub(&car[b].0, p)))).unwrap()])
     }
 
     #[test]
