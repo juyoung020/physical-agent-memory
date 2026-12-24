@@ -462,7 +462,7 @@ pub fn run(o: &Opt) -> Result<(), String> {
     let mut res = vec![];
     for (i, mem) in mems.iter().enumerate() {
         let last = o.then.as_deref().or(fin.as_deref()).unwrap_or(&o.scene);
-        let c = check::run(last, mem, kin::DESK_Z)?;
+        let c = check::run(last, mem, kin::DESK_Z, None)?;
         std::fs::write(mem.join("check.json"), serde_json::to_string_pretty(&c).unwrap()).map_err(|e| e.to_string())?;
         let de = (i == 1).then(|| dir.join("depth_eval.json"));
         let q = quality::run(last, mem, kin::DESK_Z, &o.robot, de.as_deref())?;

@@ -53,6 +53,8 @@ Frames count from 0 in the first sweep; the stream time of frame k is k × 0.1 s
 | `arm/scenes/desk_calib.txt` | `desk.txt` | `grid`, with `arm_error` (joint zeros −2.1 / −0.3 / −4.8 / +7.5°, camera mount 1 / −1 / 0.5°) |
 | `arm/scenes/clutter.txt` | 18 objects: three identical blue mugs (two touching), a crayon box standing in a mug, a small dinosaur in the bowl, two touching mice, a coin-sized tape, a small mouse and a small dinosaur (about 3 cm), a tall crayon box | `grid` |
 | `arm/scenes/gaps.txt` | identical pairs at known gaps (crayon boxes 0.5 / 2 / 4 cm, white mugs 2 cm and 25 cm, tapes 1 cm) and three small objects alone | `grid` |
+| `arm/scenes/on_book.txt` | things on flat things of the same colour: a tape roll on a book, a mug on a sheet of paper, a box on a phone, a box on a box, a mug on a book | `grid` |
+| `arm/scenes/touch_a.txt` · `touch_b.txt` | 12 objects each in pairs that touch, side by side or one on the other; kept out of tuning ([gate.md](gate.md#pairs-kept-apart)) | `grid` |
 | `arm/scenes/flat.txt` | a phone (8 mm), a sheet of paper (1 mm), a pen, a coin-sized tape, a mug, a cereal box and a crayon box; the phone disappears at frame 200, frames 120–240 are dark | `grid` |
 
 | `arm/scenes/drawer_low.txt` · `_mid` · `_high` | a drawer with a handle in a cabinet, friction 0.5 · 1.5 · 3 N ([below](#drawers-and-buttons)) | `grid` |

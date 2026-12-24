@@ -32,7 +32,7 @@ pub fn read_ply(p: &Path, floor_z: f64) -> Option<Vec<[f32; 3]>> {
 }
 
 /// 메쉬 표면 점(넓이에 고르게, 정해진 씨앗)
-fn surface(o: &sim::MeshObj, n: usize) -> Vec<[f32; 3]> {
+pub fn surface(o: &sim::MeshObj, n: usize) -> Vec<[f32; 3]> {
     let tris: Vec<[[f64; 3]; 3]> = o.triangles().copied().collect();
     let area = |t: &[[f64; 3]; 3]| {
         let (a, b) = ([0, 1, 2].map(|k| t[1][k] - t[0][k]), [0, 1, 2].map(|k| t[2][k] - t[0][k]));

@@ -1,0 +1,14 @@
+# 닿은 물체 1(지도 나눔을 따로 재는 장면): 흰 책 위의 흰 테이프, 흰 머그 + 흰 그릇, 검은 마우스 + 검은 상자, 장난감 둘, 맞붙은 크레용 상자 둘, 같은 색 상자 둘
+assets ../../data/sim/gso
+box 0.42 -0.24 0.3 0.21 0.15 0.022 236 236 232
+cup 0.42 -0.24 0.092 0.029 0.007 226 226 222 0.022 tape
+mesh Room_Essentials_Mug_White_Yellow        0.35 0.300 1.2
+mesh Threshold_Bead_Cereal_Bowl_White        0.35 0.165 0.0
+mesh Razer_Abyssus_Ambidextrous_Gaming_Mouse 0.26 -0.05 0.0
+box 0.26 0.055 0.0 0.12 0.06 0.03 28 28 32
+mesh Great_Dinos_Triceratops_Toy             0.50 0.02 1.57
+mesh BABY_CAR                                0.50 0.10 1.57
+mesh Crayola_Crayons_Washable_24_crayons     0.24 -0.28 0.0
+mesh Crayola_Crayons_Washable_24_crayons     0.24 -0.249 0.0
+box 0.40 -0.07 0.0 0.08 0.05 0.04 190 150 100
+box 0.40 -0.018 0.0 0.08 0.05 0.04 190 150 100

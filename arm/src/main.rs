@@ -12,6 +12,7 @@
 //!
 //! 세계 좌표 = 팔 받침(MJCF 세계: x 앞, y 왼쪽, z 위). 위치 추적 대신 FK 라 지도 보정 · 그래프 블록은 보내지 않는다.
 mod act;
+mod apart;
 mod around;
 mod bench;
 mod calib;
@@ -78,7 +79,7 @@ fn usage() -> ! {
          pam-arm objects <기억 폴더 | 장면> [--floor-z m]
          pam-arm plan pick <기억 폴더 | 장면> <id> [--scene <장면>] [--shots <폴더>] [--at mm] [--floor-z m]
          pam-arm plan score <장면> <계획 JSON>   (plan pick 이 낸 계획을 기본 세계 · 섭동 세계에서 다시 판정)
-         pam-arm check <장면> <기억 폴더> [--floor-z m]
+         pam-arm check <장면> <기억 폴더> [--floor-z m] [--dets <검출 기록>]
          pam-arm bench <장면.txt> <기억 폴더> [--floor-z m]   (물체 기억 벤치: IoU · P/R/F1 · mAP · 위치 AP · 크기 %)
          pam-arm movebench <계획.txt> [--map off|on] [--dry]   (팔이 직접 물체를 옮기고 지도를 채점)
          pam-arm moved <대본 장면> <기억 폴더> [<끝 장면>]
@@ -238,11 +239,12 @@ fn main() {
         drive::send(&v).unwrap_or_else(|e| fail(&e));
         return;
     }
-    // pam-arm check <장면> <기억 폴더> [--floor-z m]
+    // pam-arm check <장면> <기억 폴더> [--floor-z m] [--dets <검출 기록>]
     if v.first().map(String::as_str) == Some("check") {
         let (Some(sc), Some(mem)) = (v.get(1), v.get(2)) else { usage() };
         let fz = v.iter().position(|x| x == "--floor-z").and_then(|i| v.get(i + 1)).and_then(|x| x.parse().ok()).unwrap_or(kin::DESK_Z);
-        let j = check::run(Path::new(sc), Path::new(mem), fz).unwrap_or_else(|e| fail(&e));
+        let dets = v.iter().position(|x| x == "--dets").and_then(|i| v.get(i + 1)).map(Path::new);
+        let j = check::run(Path::new(sc), Path::new(mem), fz, dets).unwrap_or_else(|e| fail(&e));
         check::print(&j);
         let _ = std::fs::write(Path::new(mem).join("check.json"), serde_json::to_string_pretty(&j).unwrap());
         return;

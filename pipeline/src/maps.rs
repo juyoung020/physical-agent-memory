@@ -2037,6 +2037,7 @@ impl Memory {
 
     /// 물체 drop 을 keep 에 합친다(칸 · 지지 · 이름 투표 · 관측 수 · 상태 · 사진). drop 은 비고 색인 · 중심 칸에서 빠진다(자리는 부르는 쪽이 지움)
     fn absorb(&mut self, keep: usize, drop: usize) {
+        crate::detlog::merge(self.n_seg, self.objs[keep].id, self.objs[drop].id);
         let (vox, sup) = (self.vox, self.sup);
         let Memory { objs, index, centers, owns, .. } = self;
         let (a, b) = if keep < drop {

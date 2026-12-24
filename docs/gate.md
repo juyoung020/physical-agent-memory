@@ -58,3 +58,20 @@ Missed objects: ring gt: toaster, backpack, bowl (out of reach); ring model: the
 "names ok" counts the found objects whose name fits the truth (`accept()` in `arm/gate.sh`, which also takes the nearest words in `vocab/indoor.txt`).
 The names vary from run to run. Two desk-gt runs gave the mouse as "mouse" and as "charger", and the crayons as "envelope" and as "paper towel".
 Allow ±1 on names.
+
+## Pairs kept apart
+
+`pam-arm check <scene> <memory>` also counts whether touching objects stayed apart (`apart` in `check.json`, `arm/src/apart.rs`). Every point of every shown record goes to the nearest true surface within 2 cm (12,000 samples per object):
+
+| value | counted as |
+|---|---|
+| touching pair | two true objects whose surfaces come within 10 mm |
+| merged pair | one record has at least half of the mapped points of both |
+| missing object | no record has most of its points on it: `merged` (inside another's record), `unseen` (fewer than 60 points in the whole map), `spread` |
+| split pieces | records beyond the first that mostly show the same object |
+| ghost | a record with most of its points near no true object |
+| mixed record | more than 10 % of its points on other objects |
+
+`found` pairs a record with any true object within 8 cm, so a second record of a neighbour can stand in for a missing object; these counts do not have that gap. With `--dets <file>` (`PAM_DETS`, [identity.md](identity.md#an-object-standing-on-a-flat-one)) each merged pair also says how its points came in: one mask over both, a mask that joined the wrong record, or a merge of two records.
+
+Scenes for this: `on_book` (things of one colour on a book, a phone, a box, a sheet of paper), `touch_a` and `touch_b` (pairs side by side and on top of each other; kept out of tuning).

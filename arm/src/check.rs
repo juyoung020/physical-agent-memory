@@ -1,5 +1,6 @@
-//! `pam-arm check <장면> <기억 폴더 | view.json> [--floor-z m]`: 물체 기억을 시뮬 장면의 진짜 물체와 맞춰 본다.
+//! `pam-arm check <장면> <기억 폴더 | view.json> [--floor-z m] [--dets <검출 기록>]`: 물체 기억을 시뮬 장면의 진짜 물체와 맞춰 본다.
 //! 진짜 물체마다 가로 거리 0.08 m 안에서 가장 가까운 기억 물체를 짝짓고(한 기억 물체는 한 번만), 위치 · 크기 오차와 붙은 이름을 낸다.
+//! 닿은 물체를 따로 두었나(합쳐진 짝 · 놓침 · 나뉨 · 유령)는 [`crate::apart`].
 //! 기억 좌표는 바닥 높이 원점(ondevice `--floor-z`)만큼 z 가 옮겨져 있어 되돌린다.
 use crate::sim;
 use std::path::Path;
@@ -20,7 +21,7 @@ pub(crate) fn name_table(scene: &Path) -> std::collections::HashMap<String, Vec<
         .collect()
 }
 
-pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<serde_json::Value, String> {
+pub fn run(scene: &Path, mem: &Path, floor_z: f64, dets: Option<&Path>) -> Result<serde_json::Value, String> {
     let sc = sim::load_scene(scene)?;
     let names = name_table(scene);
     let vp = if mem.is_dir() { mem.join("view.json") } else { mem.to_path_buf() };
@@ -132,7 +133,10 @@ pub fn run(scene: &Path, mem: &Path, floor_z: f64) -> Result<serde_json::Value, 
         })
         .collect();
     let extra: Vec<serde_json::Value> = objs.iter().zip(&oj).filter(|(_, m)| !**m).map(|(o, _)| serde_json::json!({"id": o.0, "name": o.1, "pos": o.2})).collect();
+    let recs: Vec<_> = objs.iter().map(|o| (o.0, o.2, o.3, o.4.clone())).collect();
+    let apart = crate::apart::run(&sc, &mem_dir, &recs, floor_z, dets);
     Ok(serde_json::json!({
+        "apart": apart,
         "found": n, "truth": sc.objs.len(), "extra": extra.len(), "names_right": n_right, "names_judged": n_named,
         "mean_xy_err_mm": if n > 0 { sxy / n as f64 * 1000.0 } else { 0.0 },
         "mean_abs_z_err_mm": if n > 0 { sz / n as f64 * 1000.0 } else { 0.0 },
@@ -169,4 +173,5 @@ pub fn print(j: &serde_json::Value) {
     for e in j["extra_objects"].as_array().unwrap() {
         println!("  (남음) #{} {}", e["id"], e["name"].as_str().unwrap_or(""));
     }
+    crate::apart::print(&j["apart"]);
 }

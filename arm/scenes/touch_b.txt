@@ -1,0 +1,14 @@
+# 닿은 물체 2(지도 나눔을 따로 재는 장면): 파란 머그 둘, 나란한 테이프 둘, 얇은 검은 책 위의 마우스, 흰 주전자 + 흰 그릇, 시리얼 상자 앞의 크레용 상자, 필통 + 긴 상자, 높이가 다른 회색 상자 둘
+assets ../../data/sim/gso
+mesh Cole_Hardware_Mug_Classic_Blue          0.27 -0.29 0.0
+mesh Cole_Hardware_Mug_Classic_Blue          0.27 -0.17 3.1
+mesh 3M_Vinyl_Tape_Green_1_x_36_yd           0.25 0.10 0.0 0.8
+mesh 3M_Vinyl_Tape_Green_1_x_36_yd           0.25 0.19 0.0 0.8
+box 0.42 -0.02 0.2 0.20 0.14 0.012 26 26 28
+mesh Razer_Abyssus_Ambidextrous_Gaming_Mouse 0.42 -0.02 0.4 1.0 0.012
+mesh Threshold_Porcelain_Teapot_White        0.47 0.27 0.6 0.8
+mesh Threshold_Bead_Cereal_Bowl_White        0.36 0.32 0.0 0.7
+mesh Vans_Cereal_Honey_Nut_Crunch_11_oz_box  0.53 -0.25 0.0
+mesh Crayola_Crayons_Washable_24_crayons     0.50 -0.206 0.0
+box 0.26 -0.05 1.57 0.09 0.05 0.03 120 122 125
+box 0.312 -0.05 1.57 0.09 0.05 0.06 120 122 125

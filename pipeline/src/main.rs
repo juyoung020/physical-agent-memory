@@ -8,6 +8,7 @@
 //! 지도·트래커는 누적식(maps.rs): 키프레임마다 새 점만 해시 칸에 더하고, 기록은 칸을 한 번 훑기만 한다.
 //! 깊이는 센서 실측(스트림 · TUM Kinect)을 쓴다.
 mod depth;
+mod detlog;
 mod desk;
 mod dyngraph;
 mod embed;
@@ -3978,6 +3979,7 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
         });
         let id = mem.update_obs(to, d.score, pts, obs, *med as f32, t, crop_score(rgb, w, h, x1, y1, bw, bh, m), crop, Some(pwc), looks.get(di));
         ids[di] = Some(id);
+        detlog::det(mem.n_seg, id, pts);
         if wt {
             let n = pts.len().max(1) as f64;
             let c = [0, 1, 2].map(|k| pts.iter().map(|p| p.0[k]).sum::<f64>() / n * 1000.0);
