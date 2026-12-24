@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 pub const USAGE: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--yaw <deg>] [--grip <x mm> <y mm>] [--mem <memory folder>] [--arm host:port] [--tries n] [--then <object> --to <x> <y> …] [--go]
 pam-arm sweep [--mem <memory folder>] [--arm host:port] [--go]
-pam-arm rest [--arm host:port]
+pam-arm rest [--mem <memory folder>] [--arm host:port]
 pam-arm touch <x mm> <y mm> [--mem <memory folder>] [--arm host:port] [--go]";
 
 pub const HELP: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--yaw <deg>] [--grip <x mm> <y mm>] [--mem <memory folder>] [--arm host:port] [--tries n] [--then <object> --to <x> <y> …] [--go]
@@ -38,12 +38,12 @@ pub const HELP: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--yaw 
   One line of JSON; ok: false comes with stage, why and next (what to do then). Exit code 0 only when ok.
 pam-arm sweep [--mem <memory folder>] [--arm host:port] [--go]
   the arm looks over the desk from four places and rests again; answers with the objects on the map. Without --go: collision check only.
-pam-arm rest [--arm host:port]
+pam-arm rest [--mem <memory folder>] [--arm host:port]
   MOVES THE ARM to the rest pose and turns the torque off. The jaws open on the way: a held object falls.
 pam-arm touch <x mm> <y mm> [--mem <memory folder>] [--arm host:port] [--go]
   the closed fingertips touch the bare desk there once, in one motion from where the arm is and back to rest; answers with the height
   of the desk by the joints (desk_mm). Without --go: collision check only.
-pam-arm grip-cal [--arm host:port]
+pam-arm grip-cal [--mem <memory folder>] [--arm host:port]
   MOVES THE ARM up from rest, closes the empty gripper once to measure its empty stop, and goes back to rest.
 All need the live map (pam-arm live) or the servo server (pam-arm servo); docs/agent-cli.md, Move an object.";
 
@@ -1155,9 +1155,9 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> i32 {
     !ok as i32
 }
 
-/// rest · grip-cal 의 인자: --arm <host:port> 뿐(그 밖의 것이 있으면 움직이지 않음)
+/// rest · grip-cal 의 인자: --mem <폴더> · --arm <host:port> 뿐(그 밖의 것이 있으면 움직이지 않음)
 fn only_arm(v: &[String]) -> Result<(), String> {
-    check_args(v, &["--arm"], &[]).and_then(|_| match v.iter().skip(1).filter(|a| !a.starts_with("--")).count() > v.iter().filter(|a| *a == "--arm").count() {
+    check_args(v, &["--mem", "--arm"], &[]).and_then(|_| match v.iter().skip(1).filter(|a| !a.starts_with("--")).count() > v.iter().filter(|a| a.starts_with("--")).count() {
         true => Err("unexpected argument".into()),
         false => Ok(()),
     }).map_err(|e| format!("{e}; the arm did not move\n{USAGE}"))
@@ -1206,6 +1206,11 @@ fn shrunk(o: &Obj, d: f64) -> Obj {
     Obj { len: r * o.len, wid: r * o.wid, top: o.bottom + z * tall, outline: o.outline.iter().map(|q| [r * q[0], r * q[1]]).collect(), tris: o.tris.iter().map(|t| t.map(at)).collect(), ..o.clone() }
 }
 
+/// 인자의 `--mem <폴더>`, 없으면 늘 쓰는 지도
+fn memory(v: &[String]) -> PathBuf {
+    v.iter().position(|a| a == "--mem").and_then(|i| v.get(i + 1)).map_or_else(|| PathBuf::from("data/memory/desk"), PathBuf::from)
+}
+
 /// 쉬는 자세로 가서 토크를 끔
 fn rest_arm(v: &[String]) -> Result<([f64; 6], Value), String> {
     let arm = ArmAddr::from_args(v, crate::source::REAL_ARM)?;
@@ -1215,7 +1220,7 @@ fn rest_arm(v: &[String]) -> Result<([f64; 6], Value), String> {
     }
     let s = arm.state()?;
     // 이미 쉬는 자세 둘레면 위로 돌아가지 않고 바로
-    let w = if (0..5).all(|k| (s[k] - REST[k]).abs() < 60.0) { (home_ways()[2..].to_vec(), json!({})) } else { clear_home(&s) };
+    let w = if (0..5).all(|k| (s[k] - REST[k]).abs() < 60.0) { (home_ways()[2..].to_vec(), json!({})) } else { clear_home(&s, &memory(v)) };
     Ok((send(&arm, &w.0, true, None)?, w.1))
 }
 
@@ -1242,8 +1247,8 @@ fn homes(s: &[f64; 6]) -> Vec<Vec<Way>> {
 
 /// 지도의 물체 · 책상에 닿지 않는 첫 길. 다 닿으면 가장 덜 닿는 길(쉬러 가는 것은 거절하지 않는다), 지도가 없으면 늘 가던 길
 /// 답: 길과, 고른 후보 번호(0 = 늘 가던 길) · 가장 좁은 사이 · 닿는 것
-fn clear_home(s: &[f64; 6]) -> (Vec<Way>, Value) {
-    let Ok((robot, mut check)) = desk_check(Path::new("data/memory/desk")) else { return (home_ways(), json!({"way": 0, "checked": false})) };
+fn clear_home(s: &[f64; 6], mem: &Path) -> (Vec<Way>, Value) {
+    let Ok((robot, mut check)) = desk_check(mem) else { return (home_ways(), json!({"way": 0, "checked": false})) };
     pick_home(&robot, &mut check, s)
 }
 
@@ -1400,7 +1405,7 @@ pub fn grip_cal(v: &[String]) -> Result<(), String> {
     }
     let mut shut = UP;
     shut[5] = kin::GRIP_TICK0;
-    let (robot, mut check) = desk_check(Path::new("data/memory/desk"))?;
+    let (robot, mut check) = desk_check(&memory(v))?;
     let r = check.path(&robot, &[("start", arm.state()?), ("up", UP), ("close", shut)], json!({"ok": true}));
     if r["ok"] != true {
         return Err(format!("the way up is not clear: {}", r["why"].as_str().unwrap_or("?")));
@@ -1599,7 +1604,9 @@ mod tests {
     #[test]
     fn stray_arguments_do_not_move_the_arm() {
         let v = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
-        assert!(only_arm(&v("rest")).is_ok() && only_arm(&v("rest --arm 127.0.0.1:17755")).is_ok());
+        assert!(only_arm(&v("rest")).is_ok() && only_arm(&v("rest --arm 127.0.0.1:17755")).is_ok() && only_arm(&v("rest --mem d --arm 127.0.0.1:17755")).is_ok());
+        assert!(only_arm(&v("rest d --mem")).is_ok() && only_arm(&v("rest d e --mem")).is_err());
+        assert_eq!((memory(&v("rest --mem d")), memory(&v("rest"))), (PathBuf::from("d"), PathBuf::from("data/memory/desk")));
         assert!(only_arm(&v("rest --hlep")).is_err() && only_arm(&v("rest help")).is_err() && only_arm(&v("grip-cal --dry")).is_err());
         assert!(check_args(&v("move O1 --to 300 100 --shpae ring --go"), &["--to", "--mem", "--arm"], &["--go"]).is_err());
         assert!(check_args(&v("move O1 --to 300 -100 --go"), &["--to", "--mem", "--arm"], &["--go"]).is_ok());

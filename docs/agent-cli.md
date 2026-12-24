@@ -64,8 +64,8 @@ Real arm, 2026-12-23, dark room: 8 of 8 objects seen, 4 to 8 s each, of which 1 
 ```
 pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--yaw <deg>] [--grip <x mm> <y mm>] [--mem <memory folder>] [--arm host:port] [--tries n]
              [--then <object> --to <x> <y> …] [--go]
-pam-arm rest [--arm host:port]
-pam-arm grip-cal [--arm host:port]
+pam-arm rest [--mem <memory folder>] [--arm host:port]
+pam-arm grip-cal [--mem <memory folder>] [--arm host:port]
 pam-arm touch <x mm> <y mm> [--mem <memory folder>] [--arm host:port] [--go]
 ```
 
