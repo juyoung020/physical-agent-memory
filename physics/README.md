@@ -53,7 +53,7 @@ pp_world_destroy(w);
 
 - Load: `pp_world_load(path)` or `pp_world_load_string(xml, dir)`; `dir` is the base folder for relative `include` and `meshdir` (the so101 model folder), other files are read from disk. Unsupported model features are reported in `err`.
 - Scene MJCF: `<include file="so101_task_robot.xml"/>`, the options `timestep 0.002`, `implicitfast`, `elliptic`, `impratio 15`, a desk plane at `z = -0.015`, and each scanned object as a body with a `freejoint` and a `mesh` geom (`<mesh vertex="..."/>` inline or an OBJ file; MuJoCo uses its convex hull). Arm geoms collide with the desk and objects.
-- Copy: `pp_world_copy(w)` opens another world of the same model (model copied, initial state) without parsing the XML again; worlds run on separate threads.
+- Copy: `pp_world_copy(w)` opens another world of the same model (initial state) without parsing the XML again. Copies share one read-only model, about 60 MB with the arm meshes; each has its own state, about 1 MB, and its own dof frictionloss. Worlds run on separate threads.
 - Scaled copy: `pp_world_copy_scaled(w, n, field, id, k)` opens a world whose model values are multiplied by `k[i]`: body mass (inertia with it), geom sliding friction, position-actuator kp (gain and bias), dof frictionloss, actuator force range. The constants that depend on mass (`mj_setConst`) are recomputed; with every `k` = 1 the world steps bit-identically to `pp_world_copy`. `plan pick`'s perturbation gate builds its worlds this way ([docs/sim.md](../docs/sim.md#perturbation-gate)).
 - State: `pp_world_set_state(qpos, qvel, ctrl)` (NULL keeps), `pp_world_set_applied(qfrc)` (external generalized forces, nv values, added every step until changed or reset), `pp_world_reset`, `pp_world_qpos/qvel/ctrl` (copy out, return the count), `pp_world_time`, `pp_world_size` (nq, nv, nu, nbody, ngeom, njnt), `pp_world_joint_qposadr/dofadr` (free joint: 7 qpos = position + quaternion, 6 dof).
 - Contacts of the last forward pass: `pp_world_ncon`, `pp_world_contact(i, geom[2], dist, pos, normal)`. Poses after `pp_world_step` are those of the last forward pass (before the final integration), as in MuJoCo; call `pp_world_forward` for the current state.
@@ -67,7 +67,7 @@ pp_world_destroy(w);
 ### Linking from Rust
 
 `pamcpu` is a static library with the CPU code only (`host.cpp`, `plan.cpp`, `sim.cpp`, `decomp.cpp`: planner, world and convex decomposition C ABI, no CUDA); MuJoCo stays a shared library.
-`pam-arm` links it this way: `arm/build.rs` compiles the four files with the `cc` crate and links MuJoCo from `PAM_MUJOCO` (default `%USERPROFILE%\mujoco-4.0.1` on Windows, `~/skillarm/third_party/mujoco` on Linux); `arm/src/phys.rs` is the safe wrapper ([docs/sim.md](../docs/sim.md#physics)).
+`pam-arm` links it this way: `arm/build.rs` compiles these files and `liquid.cpp` with the `cc` crate and links MuJoCo from `PAM_MUJOCO` (default `%USERPROFILE%\mujoco-4.0.1` on Windows, `~/skillarm/third_party/mujoco` on Linux); `arm/src/phys.rs` is the safe wrapper ([docs/sim.md](../docs/sim.md#physics)).
 
 ```rust
 // build.rs (PAMPHYS_LIB_DIR = .../target/physics, MUJOCO_DIR = the MuJoCo folder of the build)

@@ -1549,6 +1549,27 @@ pub fn robust(m: &Model, cands: &[Vec<(&str, [f64; 6])>], target: usize, set: &[
 mod tests {
     use super::*;
 
+    /// 한 모델을 함께 쓰는 세계들은 정지 마찰을 따로 갖는다: 하나를 바꿔도 다른 하나의 걸음은 비트까지 그대로다
+    #[test]
+    fn worlds_of_one_model_do_not_share_friction() {
+        let xml = crate::calib::real_xml();
+        let base = arm_world(&robot_text(&xml).unwrap(), &xml).unwrap();
+        let idx = ArmIdx::of(&base).unwrap();
+        let (mut a, mut b, mut c) = (base.copy().unwrap(), base.copy().unwrap(), base.copy().unwrap());
+        drop(base);
+        c.set_frictionloss(idx.v[1], 5.0);
+        let goal = vec![0.4; a.nu];
+        for w in [&mut a, &mut c, &mut b] {
+            w.step(Some(&goal), 200);
+        }
+        assert_eq!(a.qpos(), b.qpos());
+        assert_ne!(a.qpos(), c.qpos());
+        // 복사한 세계는 바뀐 마찰을 이어받는다
+        let mut d = c.copy().unwrap();
+        d.step(Some(&goal), 200);
+        assert_eq!(d.qpos(), c.qpos());
+    }
+
     /// 보정한 팔의 같은 틱에서, 배운 정책이 보는 손과 물리 속의 손이 같은 자리에 있다. 영점을 두 번 더하던 동안 정책은 손을 14 mm 높게 알고 있었다
     #[test]
     fn the_policy_sees_the_hand_where_physics_has_it() {

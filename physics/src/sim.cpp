@@ -1,4 +1,5 @@
 // 세계 C ABI (include/pamphys/sim.h): MJCF 장면 하나를 CPU 경로(FP64)로 돌린다.
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -17,24 +18,31 @@ using namespace pp::d64;
 // 접촉 용량: 팔 + 책상 + 물체 여러 개에도 넘치지 않게 넉넉히 (CPU 메모리라 부담 없음)
 static constexpr int kWorldNcon = 256;
 
+// 컴파일된 모델은 수십 MB(팔 메쉬), 세계의 상태는 1 MB 쯤이라 모델은 읽기만 하며 복사한 세계들이 함께 쓴다.
+// 세계마다 바뀌는 모델 값(dof_frictionloss)만 세계가 따로 갖는다
+using Model = std::shared_ptr<const mjModel>;
+static Model own(mjModel* m) { return Model(m, [](const mjModel* p) { mj_deleteModel(const_cast<mjModel*>(p)); }); }
+
 struct pp_world {
-  mjModel* m = nullptr;
+  Model m;
+  std::vector<double> frictionloss;
   std::unique_ptr<HostModel> hm;
   std::vector<double> buf;
   W w;
   Caps cap;
-  ~pp_world() { hm.reset(); if (m) mj_deleteModel(m); }
 };
 
 static void put_err(char* err, int errlen, const std::string& s) {
   if (err && errlen > 0) snprintf(err, (size_t)errlen, "%s", s.c_str());
 }
 
-static pp_world* make_world(mjModel* m, char* err, int errlen) {
+static pp_world* make_world(Model m, char* err, int errlen) {
   auto* w = new pp_world;
-  w->m = m;
+  w->m = std::move(m);
   try {
-    w->hm = std::make_unique<HostModel>(m);
+    w->hm = std::make_unique<HostModel>(w->m.get());
+    w->frictionloss.assign(w->m->dof_frictionloss, w->m->dof_frictionloss + w->m->nv);
+    w->hm->use_frictionloss(w->frictionloss.data());
   } catch (const std::exception& e) {
     put_err(err, errlen, e.what());
     delete w;
@@ -58,7 +66,7 @@ pp_world* pp_world_load(const char* xml_path, char* err, int errlen) {
   char e[1000] = "";
   mjModel* m = xml_path ? mj_loadXML(xml_path, nullptr, e, sizeof e) : nullptr;
   if (!m) { put_err(err, errlen, xml_path ? e : "xml_path 가 NULL"); return nullptr; }
-  return make_world(m, err, errlen);
+  return make_world(own(m), err, errlen);
 }
 
 pp_world* pp_world_load_string(const char* xml, const char* dir, char* err, int errlen) {
@@ -76,15 +84,15 @@ pp_world* pp_world_load_string(const char* xml, const char* dir, char* err, int 
   mjModel* m = mj_loadXML(name.c_str(), &vfs, e, sizeof e);
   mj_deleteVFS(&vfs);
   if (!m) { put_err(err, errlen, e); return nullptr; }
-  return make_world(m, err, errlen);
+  return make_world(own(m), err, errlen);
 }
 
-// 같은 모델의 세계를 하나 더 (XML 을 다시 읽지 않고 모델을 복사). 상태는 모델 초기 상태
+// 같은 모델의 세계를 하나 더 (모델은 함께 쓰고 정지 마찰은 src 의 지금 값). 상태는 모델 초기 상태
 pp_world* pp_world_copy(const pp_world* src, char* err, int errlen) {
   if (!src) { put_err(err, errlen, "src 가 NULL"); return nullptr; }
-  mjModel* m = mj_copyModel(nullptr, src->m);
-  if (!m) { put_err(err, errlen, "모델 복사 실패"); return nullptr; }
-  return make_world(m, err, errlen);
+  pp_world* w = make_world(src->m, err, errlen);
+  if (w) std::copy(src->frictionloss.begin(), src->frictionloss.end(), w->frictionloss.begin());
+  return w;
 }
 
 // 모델 값을 곱해 바꾼 세계 (섭동 세계): 모델 복사 → 칸마다 × k → 질량 · 관성에 딸린 상수(subtreemass · invweight0 · acc0 ·
@@ -92,8 +100,9 @@ pp_world* pp_world_copy(const pp_world* src, char* err, int errlen) {
 pp_world* pp_world_copy_scaled(const pp_world* src, int n, const int* field, const int* id, const double* k, char* err,
                                int errlen) {
   if (!src || (n > 0 && (!field || !id || !k))) { put_err(err, errlen, "인자가 NULL"); return nullptr; }
-  mjModel* m = mj_copyModel(nullptr, src->m);
+  mjModel* m = mj_copyModel(nullptr, src->m.get());
   if (!m) { put_err(err, errlen, "모델 복사 실패"); return nullptr; }
+  std::copy(src->frictionloss.begin(), src->frictionloss.end(), m->dof_frictionloss);
   for (int i = 0; i < n; i++) {
     const int f = field[i], j = id[i];
     const double s = k[i];
@@ -133,13 +142,13 @@ pp_world* pp_world_copy_scaled(const pp_world* src, int n, const int* field, con
   if (!d) { mj_deleteModel(m); put_err(err, errlen, "mjData 만들기 실패"); return nullptr; }
   mj_setConst(m, d);
   mj_deleteData(d);
-  return make_world(m, err, errlen);
+  return make_world(own(m), err, errlen);
 }
 
 void pp_world_destroy(pp_world* w) { delete w; }
 
 int pp_world_size(const pp_world* w, int which) {
-  const mjModel* m = w->m;
+  const mjModel* m = w->m.get();
   switch (which) {
     case 0: return m->nq;
     case 1: return m->nv;
@@ -154,7 +163,7 @@ int pp_world_size(const pp_world* w, int which) {
 int pp_world_id(const pp_world* w, int kind, const char* name) {
   static const int types[] = {mjOBJ_BODY, mjOBJ_JOINT, mjOBJ_GEOM, mjOBJ_ACTUATOR};
   if (kind < 0 || kind > 3 || !name) return -1;
-  return mj_name2id(w->m, types[kind], name);
+  return mj_name2id(w->m.get(), types[kind], name);
 }
 
 int pp_world_joint_qposadr(const pp_world* w, int joint) {
@@ -170,7 +179,7 @@ void pp_world_reset(pp_world* w) {
 }
 
 void pp_world_set_state(pp_world* w, const double* qpos, const double* qvel, const double* ctrl) {
-  const mjModel* m = w->m;
+  const mjModel* m = w->m.get();
   if (qpos) std::memcpy(w->w.qpos, qpos, sizeof(double) * m->nq);
   if (qvel) std::memcpy(w->w.qvel, qvel, sizeof(double) * m->nv);
   if (ctrl) std::memcpy(w->w.ctrl, ctrl, sizeof(double) * m->nu);
@@ -239,11 +248,10 @@ int pp_world_contact_force(const pp_world* w, int i, double force[3], double* no
 int pp_world_actuator_force(const pp_world* w, double* out) { return copy_out(out, w->w.actuator_force, w->m->nu); }
 
 int pp_world_set_dof_frictionloss(pp_world* w, int dof, double v) {
-  mjModel* m = w->m;
-  if (dof < 0 || dof >= m->nv || !(v > 0)) return -1;
-  // 엔진은 mjModel 배열을 그대로 가리킨다(host.cpp): 다음 단계부터 이 값. 0 이 아닌 값끼리만 바꿔 구속 행 수는 그대로
-  if (m->dof_frictionloss[dof] == 0) return -1;
-  m->dof_frictionloss[dof] = v;
+  if (dof < 0 || dof >= w->m->nv || !(v > 0)) return -1;
+  // 엔진은 이 세계의 배열을 가리킨다(make_world): 다음 단계부터 이 값. 0 이 아닌 값끼리만 바꿔 구속 행 수는 그대로
+  if (w->frictionloss[dof] == 0) return -1;
+  w->frictionloss[dof] = v;
   return 0;
 }
 
@@ -254,7 +262,7 @@ int pp_world_set_applied(pp_world* w, const double* qfrc) {
 }
 
 int pp_world_geom(const pp_world* w, int geom, double pos[3], double mat[9], double aabb[6], int* body) {
-  const mjModel* m = w->m;
+  const mjModel* m = w->m.get();
   if (geom < 0 || geom >= m->ngeom) return -1;
   if (pos) for (int k = 0; k < 3; k++) pos[k] = w->w.geom_xpos[3 * geom + k];
   if (mat) for (int k = 0; k < 9; k++) mat[k] = w->w.geom_xmat[9 * geom + k];
@@ -268,7 +276,7 @@ int pp_world_name(const pp_world* w, int kind, int id, char* buf, int len) {
   if (kind < 0 || kind > 3 || id < 0) return -1;
   const int n[] = {w->m->nbody, w->m->njnt, w->m->ngeom, w->m->nu};
   if (id >= n[kind]) return -1;
-  const char* s = mj_id2name(w->m, types[kind], id);
+  const char* s = mj_id2name(w->m.get(), types[kind], id);
   if (!s) s = "";
   if (buf && len > 0) snprintf(buf, (size_t)len, "%s", s);
   return (int)strlen(s);

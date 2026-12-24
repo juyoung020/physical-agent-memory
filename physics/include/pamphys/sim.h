@@ -17,7 +17,7 @@ int pp_sim_abi_version(void);
 pp_world* pp_world_load(const char* xml_path, char* err, int errlen);
 /* MJCF 문자열에서. dir: include · meshdir 같은 상대 경로의 기준 폴더 (so101 모델 폴더 등, NULL = 현재 폴더) */
 pp_world* pp_world_load_string(const char* xml, const char* dir, char* err, int errlen);
-/* 같은 모델의 세계를 하나 더 (XML 을 다시 읽지 않고 모델 복사, 초기 상태). 여러 세계를 스레드마다 돌릴 때 */
+/* 같은 모델의 세계를 하나 더 (모델은 읽기만 하며 함께 쓴다, 초기 상태). 여러 세계를 스레드마다 돌릴 때. src 를 먼저 없애도 된다 */
 pp_world* pp_world_copy(const pp_world* src, char* err, int errlen);
 /* 모델 값을 바꾼 세계 (섭동 세계, XML 을 다시 읽지 않음, 초기 상태): n 개 칸마다 field[i] 의 id[i] 번 값에 k[i](> 0)를 곱하고
  * 질량에 딸린 상수를 다시 계산한다(mj_setConst). field: 0 = 몸체 질량(관성 함께), 1 = geom 미끄럼 마찰, 2 = 위치 구동기 kp(gain · bias 함께),
