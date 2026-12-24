@@ -366,6 +366,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- `rl on pick` no longer stops beside another object when the jaws are already closing on the target: on the real arm it let go of a tape it had caught.
 - `rl on pick` and `seq` no longer take a thin wall (2 to 3 mm) in the jaws for an empty close: the jaws close to their end, and a grasp is told by how far they stop from there.
 - A servo server that is started again while the arm holds an object knows that it holds it, so `pam-arm rest` no longer drops it; `pam-arm seq "go by 0 0 -40; open; rest"` puts it down. Tried with simulated servos only.
 - A motion that ends with a joint blocked more than 60 ticks (5°) from its goal is answered as a failure and the arm holds where it is; before, it was answered as done.

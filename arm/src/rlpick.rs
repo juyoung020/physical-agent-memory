@@ -248,7 +248,11 @@ impl Policy for Pick {
         self.skip = self.touching(q);
     }
     fn step(&mut self, q: &[f64; 6], qd: &[f64; 6], hold: bool) -> Step {
-        if let Some(p) = self.touching(q).into_iter().find(|p| !self.skip.contains(p)) {
+        // 물려고 집게를 끝까지 닫는 동안 닿은 것은 넘긴다: 손은 이미 거기 있고 남은 것은 드는 것이다. 실물에서 테이프 벽을 문 채 옆 종이 때문에 섰다(2026-12-25)
+        let near = self.touching(q);
+        if self.rel.is_none() && self.goal[5] <= JAW.0 {
+            self.skip.extend(near);
+        } else if let Some(p) = near.into_iter().find(|p| !self.skip.contains(p)) {
             if let Some(s) = self.halt(format!("the arm came to an object at ({:.0}, {:.0}) mm", p[0] * 1e3, p[1] * 1e3)) {
                 return s;
             }
@@ -395,6 +399,19 @@ mod tests {
     /// 자리 at 에 선 가로세로 4 cm, 높이 6 cm 상자를 집는 정책
     fn pick(at: [f64; 2]) -> Result<Pick, String> {
         pick_of(&[block(7, at, 0.04, 0.06)])
+    }
+
+    /// 다가가다 옆 물체에 닿으면 서지만, 물려고 닫는 동안 닿은 것은 넘기고 든다
+    #[test]
+    fn a_neighbour_does_not_stop_a_closing_hand() {
+        let tip = Hand::of(&pick([0.25, 0.0]).unwrap().robot, &HOME).tip;
+        let mut p = pick_of(&[block(7, [0.25, 0.0], 0.04, 0.06), block(9, [tip[0], tip[1]], 0.06, tip[2] - kin::DESK_Z + 0.03)]).unwrap();
+        let mut run = |goal: f64| {
+            p.begin(&HOME);
+            (p.skip, p.goal[5]) = (vec![], goal);
+            [p.step(&HOME, &[0.0; 6], false), p.step(&HOME, &[0.0; 6], true)].iter().any(|s| matches!(s, Step::Stop(w) if w.contains("came to an object")))
+        };
+        assert!(run(1.0) && !run(JAW.0));
     }
 
     /// 집기가 끝난 자리에서 놓기가 이어받는다: 손 안의 자세를 잇고, 놓고 물러난 뒤 가운데에서 어긋난 거리로 끝을 가른다
