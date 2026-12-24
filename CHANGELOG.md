@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm servo --acc <0-254>` sets the acceleration register of the servos, and the registers in each motion trace also name the smallest and largest position a servo accepts. Not tried on the real arm yet.
 - `segbench`: runs recorded photos through the segmenter and compares two versions mask by mask (`docs/sam3.md`).
 - `pam-arm seq` looks for every placed object on the live map while the arm goes on, and stops when it is more than 30 mm from its goal; `seen` in the answer says how far off each one is. Tried with recorded map states and a stand-in map only.
 - `pam-arm sysid response` fits how the servos follow a goal to recorded motions, and `sysid check --slow` compares `twin --slow` with the real arm, split into still, slow and fast (`docs/sysid.md`).

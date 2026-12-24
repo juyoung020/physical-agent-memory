@@ -1,4 +1,4 @@
-//! `pam-arm servo <포트> [--log <파일>]`: 실물 SO-101 서보 서버(STS3215 6 개, 1 Mbps). 팔을 움직이는 명령은 이 서버 하나에서만 낸다.
+//! `pam-arm servo <포트> [--log <파일>] [--acc <0-254>]`: 실물 SO-101 서보 서버(STS3215 6 개, 1 Mbps). 팔을 움직이는 명령은 이 서버 하나에서만 낸다.
 //!
 //! 상태(7755) · 동작(7757) 프로토콜과 키 실행 · 집게 실행기 · 충돌 정지 · 정착 · 토크 끔은 [`crate::motion`] 에 있다(쌍둥이 팔 `pam-arm twin` 과 같은 코드).
 //! 이 파일은 서보 줄(직렬 Feetech SCS 꾸러미)만 맡는다.
@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 /// 서보 주소(STS3215 표): 토크 켬, 목표 위치, 속도 상한, 토크 상한, 현재 위치(위치 · 속도 · 부하 6 바이트)
 const ADDR_TORQUE: u8 = 40;
+/// 가속(100 틱/s² 씩, 0 = 정하지 않음), 이어서 목표 위치 · 목표 시간 · 속도 상한(2 바이트씩)
+const ADDR_ACC: u8 = 41;
 const ADDR_GOAL: u8 = 42;
-const ADDR_SPEED: u8 = 46;
 const ADDR_TORQUE_LIMIT: u8 = 48;
 const ADDR_POS: u8 = 56;
 const ADDR_LOCK: u8 = 55;
@@ -135,6 +136,8 @@ struct Bus {
     p: Port,
     /// 마지막으로 읽은 집게 서보의 전압(V)
     volt: Option<f64>,
+    /// 가속 레지스터(41)에 쓰는 값(`--acc`)
+    acc: u8,
 }
 
 impl Bus {
@@ -187,9 +190,9 @@ impl motion::Bus for Bus {
     }
     fn enable(&mut self, at: &[u16; 6]) {
         for id in 1..=6u8 {
-            self.write(id, ADDR_SPEED, &[0, 0]);
+            // 가속은 전원이 꺼지면 0 으로 돌아가므로 목표와 함께 다시 쓴다(가속 · 목표 · 시간 0 · 속도 상한 없음)
             let t = at[id as usize - 1];
-            self.write(id, ADDR_GOAL, &[(t & 0xFF) as u8, (t >> 8) as u8]);
+            self.write(id, ADDR_ACC, &[self.acc, (t & 0xFF) as u8, (t >> 8) as u8, 0, 0, 0, 0]);
             self.write(id, ADDR_TORQUE, &[1]);
         }
     }
@@ -231,21 +234,84 @@ mod tests {
         assert!(Bus::data(3, 6, &bad).is_none());
     }
 
-    /// 늦은 답의 나머지가 버퍼에 있어도 다음 읽기는 제 답을 받는다(가짜 터미널)
     #[cfg(target_os = "linux")]
-    #[test]
-    fn a_late_answer_does_not_shift_the_next_ones() {
+    unsafe extern "C" {
+        fn openpty(m: *mut i32, s: *mut i32, name: *mut u8, t: *const u8, w: *const u8) -> i32;
+        fn ttyname(fd: i32) -> *const std::ffi::c_char;
+    }
+    /// 가짜 터미널: 서보 쪽 끝과, 다른 끝을 연 서보 줄
+    #[cfg(target_os = "linux")]
+    fn pty() -> (std::fs::File, Bus) {
         use std::os::fd::FromRawFd;
-        unsafe extern "C" {
-            fn openpty(m: *mut i32, s: *mut i32, name: *mut u8, t: *const u8, w: *const u8) -> i32;
-            fn ttyname(fd: i32) -> *const std::ffi::c_char;
-        }
         let (mut m, mut s) = (0, 0);
         assert_eq!(unsafe { openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) }, 0);
         let name = unsafe { std::ffi::CStr::from_ptr(ttyname(s)) }.to_str().unwrap().to_string();
         assert!(std::process::Command::new("stty").args(["-F", &name, "raw", "-echo", "min", "0", "time", "1"]).status().unwrap().success());
-        let mut servo = unsafe { std::fs::File::from_raw_fd(m) };
-        let mut bus = Bus { p: Port { f: std::fs::OpenOptions::new().read(true).write(true).open(&name).unwrap() }, volt: None };
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(&name).unwrap();
+        (unsafe { std::fs::File::from_raw_fd(m) }, Bus { p: Port { f }, volt: None, acc: 0 })
+    }
+
+    /// 레지스터를 읽고 쓰는 가짜 서보 여섯. 토크가 켜진 관절은 목표에 바로 가 있고, 집게는 물체(block 틱)에 막힌다
+    #[cfg(target_os = "linux")]
+    type Regs = std::sync::Arc<std::sync::Mutex<[[u8; 96]; 7]>>;
+    #[cfg(target_os = "linux")]
+    fn servos(block: u16, torque: u8, jaw_goal: u16) -> (Regs, Bus) {
+        let (mut m, bus) = pty();
+        let mut r = [[0u8; 96]; 7];
+        for id in 1..=6 {
+            r[id][40] = torque;
+            r[id][11..13].copy_from_slice(&4095u16.to_le_bytes());
+            r[id][42..44].copy_from_slice(&(if id == 6 { jaw_goal } else { 2047 }).to_le_bytes());
+            r[id][56..58].copy_from_slice(&2047u16.to_le_bytes());
+        }
+        r[6][56..58].copy_from_slice(&jaw_goal.max(block).to_le_bytes());
+        let regs = Regs::new(std::sync::Mutex::new(r));
+        let all = regs.clone();
+        std::thread::spawn(move || loop {
+            let mut h = [0u8; 4];
+            if m.read_exact(&mut h).is_err() {
+                return;
+            }
+            let mut b = vec![0u8; h[3] as usize];
+            m.read_exact(&mut b).unwrap();
+            let mut r = all.lock().unwrap();
+            let (id, a) = (h[2] as usize, b[1] as usize);
+            match b[0] {
+                2 => { let v = r[id][a..a + b[2] as usize].to_vec(); m.write_all(&answer(id as u8, &v)).unwrap() }
+                3 => { r[id][a..a + b.len() - 3].copy_from_slice(&b[2..b.len() - 1]); m.write_all(&answer(id as u8, &[])).unwrap() }
+                _ => b[3..b.len() - 1].chunks(b[2] as usize + 1).for_each(|c| r[c[0] as usize][a..a + c.len() - 1].copy_from_slice(&c[1..])),
+            }
+            for (id, s) in r.iter_mut().enumerate().filter(|(_, s)| s[40] == 1) {
+                let g = u16::from_le_bytes([s[42], s[43]]).max(if id == 6 { block } else { 0 });
+                s[56..58].copy_from_slice(&g.to_le_bytes());
+            }
+        });
+        (regs, bus)
+    }
+    /// `--acc` 는 여섯 서보의 레지스터 41 에 가고 기록 첫 줄에 읽힌다. 전원이 꺼졌다 돌아온 뒤에도 다시 쓴다. 주지 않으면 0
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn acc_reaches_the_servos() {
+        let args = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        assert_eq!((acc_of(&args("servo X")), acc_of(&args("servo X --acc 254"))), (Ok(0), Ok(254)));
+        assert!(["servo X --acc", "servo X --acc 255", "servo X --acc fast"].iter().all(|a| acc_of(&args(a)).is_err()));
+        let (regs, mut bus) = servos(0, 0, 1900);
+        bus.acc = 200;
+        let said = start(&mut bus);
+        assert!(said.len() == 6 && said.iter().all(|s| s["acc"] == 200 && s["acc_max"] == 254 && s["pos_max"] == 4095), "{said:?}");
+        (1..=6).for_each(|id| regs.lock().unwrap()[id][41] = 0);
+        motion::Bus::enable(&mut bus, &[2100, 2047, 2047, 2047, 2047, 1900]);
+        let r = *regs.lock().unwrap();
+        assert!((1..=6).all(|id| r[id][40] == 1 && r[id][41] == 200) && u16::from_le_bytes([r[1][42], r[1][43]]) == 2100);
+        bus.acc = 0;
+        assert!(start(&mut bus).iter().all(|s| s["acc"] == 0));
+    }
+
+    /// 늦은 답의 나머지가 버퍼에 있어도 다음 읽기는 제 답을 받는다(가짜 터미널)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_late_answer_does_not_shift_the_next_ones() {
+        let (mut servo, mut bus) = pty();
         servo.write_all(&answer(1, &[])).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         let t = std::thread::spawn(move || {
@@ -262,34 +328,39 @@ mod tests {
     }
 }
 
-pub fn run(v: &[String]) -> Result<(), String> {
-    let port = v.get(1).ok_or("pam-arm servo <직렬 포트(예: COM12)> [--log <파일>]")?;
-    let log_path = v.iter().position(|x| x == "--log").and_then(|i| v.get(i + 1)).cloned().unwrap_or_else(|| "data/servo.log".into());
-    let log = motion::open_log(&log_path)?;
-    let arm = motion::Arm::new(Bus { p: Port::open(port)?, volt: None }, log);
-    arm.read().ok_or("서보 6 개를 읽지 못함(전원 · 포트 · ID 1–6 확인)")?;
-    {
-        let mut b = arm.bus();
-        for id in 1..=6u8 {
+/// 켤 때 서보에 쓰는 것(가장 큰 가속 85, 가속 41). 답: 서보마다 제어 레지스터: 최대 토크 16, P 21, D 22, I 23, 데드밴드 26 · 27, 가속 41 · 85(가장 큰 값) · 86(배수),
+/// 목표 속도 46, 모델 번호 3, 갈 수 있는 가장 작은 각 9 · 큰 각 11(틱, 서보가 목표를 이 안으로 자른다), 전압 한계 14 · 15 와 지금 전압 62(0.1 V), 온도 63(°C). 시뮬 서보 모델을 맞출 때 쓴다
+fn start(b: &mut Bus) -> Vec<Value> {
+    (1..=6u8)
+        .map(|id| {
             if b.read(id, ADDR_ACC_MAX, 1).is_some_and(|v| v[0] != ACC_MAX) {
                 b.write(id, ADDR_LOCK, &[0]);
                 b.write(id, ADDR_ACC_MAX, &[ACC_MAX]);
                 b.write(id, ADDR_LOCK, &[1]);
             }
-        }
-    }
-    // 서보마다 제어 레지스터(읽기만): 최대 토크 16, P 21, D 22, I 23, 데드밴드 26 · 27, 가속 41 · 85(가장 큰 값) · 86(배수), 목표 속도 46, 모델 번호 3,
-    // 전압 한계 14 · 15 와 지금 전압 62(0.1 V), 온도 63(°C). 시뮬 서보 모델을 맞출 때 쓴다
+            b.write(id, ADDR_ACC, &[b.acc]);
+            let mut r = |a: u8, n: u8| b.read(id, a, n).map(|v| if n == 2 { v[0] as u32 | (v[1] as u32) << 8 } else { v[0] as u32 });
+            json!({"id": id, "max_torque": r(16, 2), "p": r(21, 1), "d": r(22, 1), "i": r(23, 1), "cw_dead": r(26, 1), "ccw_dead": r(27, 1), "acc": r(ADDR_ACC, 1), "acc_max": r(ADDR_ACC_MAX, 1), "acc_unit": r(86, 1), "goal_speed": r(46, 2),
+                "model": r(3, 2), "pos_min": r(9, 2), "pos_max": r(11, 2), "volt_max": r(14, 1), "volt_min": r(15, 1), "volt": r(62, 1), "temp": r(63, 1)})
+        })
+        .collect()
+}
+
+/// `--acc` 의 값. 없으면 0
+fn acc_of(v: &[String]) -> Result<u8, String> {
+    let Some(i) = v.iter().position(|x| x == "--acc") else { return Ok(0) };
+    v.get(i + 1).and_then(|x| x.parse().ok()).filter(|x| *x <= 254).ok_or_else(|| "--acc: 0–254 의 수(100 틱/s² 씩, 0 = 정하지 않음)".into())
+}
+
+pub fn run(v: &[String]) -> Result<(), String> {
+    let port = v.get(1).ok_or("pam-arm servo <직렬 포트(예: COM12)> [--log <파일>] [--acc <0-254>]")?;
+    let acc = acc_of(v)?;
+    let log_path = v.iter().position(|x| x == "--log").and_then(|i| v.get(i + 1)).cloned().unwrap_or_else(|| "data/servo.log".into());
+    let log = motion::open_log(&log_path)?;
+    let arm = motion::Arm::new(Bus { p: Port::open(port)?, volt: None, acc }, log);
+    arm.read().ok_or("서보 6 개를 읽지 못함(전원 · 포트 · ID 1–6 확인)")?;
     {
-        let mut b = arm.bus();
-        let regs: Vec<Value> = (1..=6u8)
-            .map(|id| {
-                let mut r = |a: u8, n: u8| b.read(id, a, n).map(|v| if n == 2 { v[0] as u32 | (v[1] as u32) << 8 } else { v[0] as u32 });
-                json!({"id": id, "max_torque": r(16, 2), "p": r(21, 1), "d": r(22, 1), "i": r(23, 1), "cw_dead": r(26, 1), "ccw_dead": r(27, 1), "acc": r(41, 1), "acc_max": r(85, 1), "acc_unit": r(86, 1), "goal_speed": r(46, 2),
-                    "model": r(3, 2), "volt_max": r(14, 1), "volt_min": r(15, 1), "volt": r(62, 1), "temp": r(63, 1)})
-            })
-            .collect();
-        drop(b);
+        let regs = start(&mut arm.bus());
         arm.log(&format!("registers {}", json!(regs)));
         eprintln!("서보 레지스터: {}", json!(regs));
         // 동작마다 기록: 로그 옆 servo_trace/(docs/real-arm.md, pam-arm sysid)
