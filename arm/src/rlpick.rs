@@ -397,7 +397,7 @@ mod tests {
         }
         // 조금 벌어진 것은 놓은 것이 아니고, 닫는 명령에는 물체에 막혀 선다
         p.begin(&HOME);
-        let zero = p.robot.joint_offset.clone();
+        let zero = crate::source::zero(&p.robot);
         let jaw = ticks(&p.robot, &HOME)[5];
         let mut held = |t: f64| {
             let mut next = HOME;
@@ -417,7 +417,7 @@ mod tests {
     #[test]
     fn remembers_the_object_where_the_jaws_closed_on_it() {
         let mut p = pick([0.25, 0.0]).unwrap();
-        let zero = p.robot.joint_offset.clone();
+        let zero = crate::source::zero(&p.robot);
         // 닫히다가 1375 틱에서 막히고, 그 뒤 두 칸은 손목이 움직인다
         let at = |jaw: f64, up: f64| -> [f64; 6] { std::array::from_fn(|i| if i == 5 { kin::model_from_ticks(&zero, &[jaw; 6])[5] } else if i == 1 { HOME[1] - up } else { HOME[i] }) };
         let (bite, end) = (at(1377.0, 0.02), at(1373.0, 0.06));
@@ -444,7 +444,7 @@ mod tests {
     #[test]
     fn jaws_that_keep_closing_have_lost_the_object() {
         let mut p = pick([0.25, 0.0]).unwrap();
-        let at = |t: f64| std::array::from_fn(|i| if i == 5 { kin::model_from_ticks(&p.robot.joint_offset, &[t; 6])[5] } else { HOME[i] });
+        let at = |t: f64| std::array::from_fn(|i| if i == 5 { kin::model_from_ticks(&crate::source::zero(&p.robot), &[t; 6])[5] } else { HOME[i] });
         let (a, b, c) = (at(1688.0), at(1666.0), at(1446.0));
         assert!(p.holds(&a, true) && p.holds(&b, true) && !p.holds(&c, true));
         assert!(!p.holds(&c, false) && p.holds(&c, true));
@@ -492,7 +492,7 @@ mod tests {
     #[test]
     fn gives_up_when_the_jaws_close_on_nothing() {
         let mut p = pick([0.25, 0.0]).unwrap();
-        let zero = p.robot.joint_offset.clone();
+        let zero = crate::source::zero(&p.robot);
         let at = |t: f64| -> [f64; 6] { std::array::from_fn(|i| if i == 5 { kin::model_from_ticks(&zero, &[t; 6])[5] } else { HOME[i] }) };
         let (shut, pen) = (at(1359.0), at(1369.0));
         let mut run = |q: &[f64; 6], hold: bool, n: u32| {

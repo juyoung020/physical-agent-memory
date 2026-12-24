@@ -338,6 +338,8 @@ pub struct Robot {
     /// 보정(기본 없음): 관절 오프셋(rad, 관절값에 더함)과 손목 카메라 외부 파라미터 덧곱(집게 몸체 틀에서 위치 · 회전).
     /// ChArUco 보정이 확정되면 `apply_calib` 으로 넣는다
     pub joint_offset: [f64; 6],
+    /// 모델 각을 받는 사본([`Robot::in_model`])이 틱으로 바꿀 때 쓰는 관절 영점. FK 에는 더하지 않는다
+    pub zero: [f64; 6],
     pub cam_delta: Option<(V3, M3)>,
     /// 보정한 내부 파라미터(있으면 fovy 대신)
     pub cam_k: Option<CamK>,
@@ -444,7 +446,7 @@ pub fn load(path: &Path) -> Result<Robot, String> {
         }
     }
     walk(wb, None, &mut bodies, &mut cam, &mut tcp, &mut limits);
-    Ok(Robot { bodies, cam: cam.ok_or("no wrist camera")?, tcp: tcp.ok_or("no gripperframe site")?, limits, joint_offset: [0.0; 6], cam_delta: None, cam_k: None, cam_lag_s: 0.0, base_z: 0.0, hand_tilt: [0.0; 3] })
+    Ok(Robot { bodies, cam: cam.ok_or("no wrist camera")?, tcp: tcp.ok_or("no gripperframe site")?, limits, joint_offset: [0.0; 6], zero: [0.0; 6], cam_delta: None, cam_k: None, cam_lag_s: 0.0, base_z: 0.0, hand_tilt: [0.0; 3] })
 }
 
 /// 세계 틀 자세(위치, 회전)
@@ -522,6 +524,14 @@ impl Robot {
             self.cam_lag_s = l;
         }
         Ok(())
+    }
+    /// FK 가 모델 각(영점을 이미 더한 참각: 물리 · 계획 · 배운 정책)을 받는 사본. 보정한 로봇은 서보 각(ticks_to_rad)을 받아 안에서 영점을 더하므로,
+    /// 거기에 모델 각을 주면 영점이 두 번 들어간다(정책이 손을 14 mm 높게 알고 있었다, 2026-12-24)
+    pub fn in_model(&self) -> Robot {
+        let mut r = self.clone();
+        r.zero = std::array::from_fn(|i| self.zero[i] + self.joint_offset[i]);
+        r.joint_offset = [0.0; 6];
+        r
     }
     fn bodies_world(&self, q: &[f64; 6]) -> Vec<Pose> {
         let q = &{

@@ -189,6 +189,7 @@ pub(crate) fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     let arm = ArmAddr::from_args(v, REAL_ARM)?;
     let mut robot = kin::load(robot_xml)?;
     robot.apply_calib(&crate::calib::default_path())?;
+    let robot = robot.in_model();
     let objs = live(&mem)?;
     let o = crate::moveto::find(&objs, &what)?;
     let (id, was) = (o.id, o.c);

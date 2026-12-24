@@ -480,6 +480,7 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     let mut robot = kin::load(robot_xml)?;
     robot.limits[4] = kin::ROLL;
     robot.apply_calib(&crate::calib::default_path())?;
+    let robot = robot.in_model();
     let vol = robot.arm_volume(&robot_xml.parent().unwrap_or(Path::new(".")).join("assets"), -0.012, &["base"])?;
     let mut objs = crate::moveto::live(&mem)?;
     if mem.is_file() {
@@ -719,7 +720,7 @@ fn rehearse(p: &mut dyn Policy, q0: [f64; 6], secs: f64) -> (Value, Vec<[f64; 6]
                 sent.push_front(ticks(p.robot(), &g));
                 sent.truncate(6);
                 // 자리는 반올림하지 않은 틱으로
-                let now = kin::ticks_from_model(&p.robot().joint_offset, &q);
+                let now = kin::ticks_from_model(&crate::source::zero(p.robot()), &q);
                 let mut next = now;
                 for (i, s) in SERVO.iter().enumerate() {
                     (next[i], v[i]) = s.step(now[i], v[i], sent[s.late][i]);

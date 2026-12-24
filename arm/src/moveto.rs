@@ -415,7 +415,7 @@ fn look_at(robot: &Robot, c: [f64; 2], r: f64) -> [f64; 6] {
         .map(|(a, z)| [c[0] + r * a.cos(), c[1] + r * a.sin(), kin::DESK_Z + z])
         .chain([[c[0], c[1], kin::DESK_Z]])
         .collect();
-    let low = robot.tcp(&kin::ticks_to_rad(&HOVER)).p[2] - LOOK_LOWER;
+    let low = robot.tcp(&model_q(robot, &HOVER)).p[2] - LOOK_LOWER;
     // 카메라가 아래를 보는 정도(1 = 똑바로 아래): 카메라 틀 −z 가 앞
     let down = |cam: &kin::Pose| kin::col(&cam.r, 2)[2];
     let mut best = (0usize, f64::INFINITY, HOVER);
@@ -427,7 +427,7 @@ fn look_at(robot: &Robot, c: [f64; 2], r: f64) -> [f64; 6] {
                     let far = (0..4).map(|k| d[k].abs() / SPEED[k]).fold(0.0, f64::max);
                     let mut q = HOVER;
                     (0..4).for_each(|k| q[k] += d[k]);
-                    let rad = kin::ticks_to_rad(&q);
+                    let rad = model_q(robot, &q);
                     if q[..5].iter().any(|t| !(LOOK_TICKS.0..=LOOK_TICKS.1).contains(t)) || robot.tcp(&rad).p[2] < low || robot.gravity_signed(&rad, &[])[1] < LOOK_AHEAD {
                         continue;
                     }
@@ -653,6 +653,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     let mut robot = kin::load(robot_xml).map_err(usage)?;
     robot.limits[4].1 = robot.limits[4].1.min(kin::ROLL.1);
     robot.apply_calib(&crate::calib::default_path()).map_err(usage)?;
+    let robot = robot.in_model();
     // 계획만 할 때 서보 서버가 없으면 쉬는 자세에서 시작하는 것으로 본다
     let (start, start_from) = match arm.state() {
         Ok(s) => (s, "arm".to_string()),
@@ -669,8 +670,6 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     laps.lap(if fresh { "jaw_measured" } else { "jaw_cache" });
 
     // 후보: drive grasps 와 같은 모델(관절 영점 보정 없음) · 같은 씨앗(장면 q = 책상 위 자세)
-    let mut r0 = robot.clone();
-    r0.joint_offset = [0.0; 6];
     let near = |m: &MeshObj| grip.is_none_or(|g| (m.center[0] - g[0]).hypot(m.center[1] - g[1]) < GRIP_NEAR + 0.02);
     // 먼저 가운데 토막만(대개 여기서 끝난다), 막히면 모든 토막
     let mut cuts = solid::slices(o, &me);
@@ -678,7 +677,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
         cuts = cuts.split_off(cuts.len() / 2);
         cuts.truncate(1);
     }
-    let got: Vec<_> = cuts.par_iter().filter(|m| near(m)).map(|m| crate::drive::grasps_of(m, &r0, &jm, &q_hover, N_CAND, &TILTS)).collect();
+    let got: Vec<_> = cuts.par_iter().filter(|m| near(m)).map(|m| crate::drive::grasps_of(m, &robot, &jm, &q_hover, N_CAND, &TILTS)).collect();
     let mut rejected: std::collections::BTreeMap<String, usize> = Default::default();
     got.iter().flat_map(|g| &g.1).for_each(|(w, n)| *rejected.entry(w.clone()).or_default() += n);
     let all: Vec<Value> = got.into_iter().enumerate().flat_map(|(k, g)| g.0.into_iter().map(move |mut c| { c["slice"] = json!(k); c })).collect();
@@ -753,7 +752,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     laps.lap("planner");
     // 시작 자세에서 책상 위 자세를 거쳐 잡으러 가는 길
     // 앞 작업을 마치고 놓은 자리에서 물러나 있거나 위에서 바라보던 자세면 HOVER 로 돌아가지 않고 바로 간다(길은 똑같이 검사)
-    let z = |t: &[f64; 6]| robot.tcp(&kin::ticks_to_rad(t)).p[2];
+    let z = |t: &[f64; 6]| robot.tcp(&model_q(&robot, t)).p[2];
     let direct = !via_hover && z(&start) > kin::DESK_Z + LIFT / 1e3;
     let full = |w: &[Way]| -> Vec<Way> {
         if direct {
@@ -952,7 +951,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
         send(&arm, &after_ways(look), true, None).map_err(|e| stop("home", e))?;
     }
     out["held"] = json!({"tick": g0, "load": load});
-    let tip = |t: &[f64; 6]| robot.tcp(&kin::ticks_to_rad(t)).p;
+    let tip = |t: &[f64; 6]| robot.tcp(&model_q(&robot, t)).p;
     out["tip_off_mm"] = json!(sag_down.map(|a| (kin::norm(kin::sub(tip(&a), tip(&w[k("down")].1))) * 1e4).round() / 10.0));
     out["total_s"] = json!((t0.elapsed().as_secs_f64() * 10.0).round() / 10.0);
     Ok(out)
@@ -1187,6 +1186,7 @@ fn desk_check() -> Result<(Robot, crate::rl::Check), String> {
     let xml = crate::calib::real_xml();
     let mut robot = kin::load(&xml)?;
     robot.apply_calib(&crate::calib::default_path())?;
+    let robot = robot.in_model();
     let c = crate::rl::Check::new(&robot, &xml, &live(Path::new("data/memory/desk"))?)?;
     Ok((robot, c))
 }
@@ -1269,6 +1269,7 @@ fn sweep_job(v: &[String], robot_xml: &Path, t0: Instant) -> Result<Value, Value
     }
     let mut robot = kin::load(robot_xml).map_err(usage)?;
     robot.apply_calib(&crate::calib::default_path()).map_err(usage)?;
+    let robot = robot.in_model();
     let start = match arm.state() {
         Ok(s) => s,
         Err(_) if !go => REST,
@@ -1353,20 +1354,21 @@ mod tests {
     fn looks_at_the_place_it_put_the_object() {
         let mut robot = kin::load(&crate::calib::real_xml()).unwrap();
         robot.apply_calib(&crate::calib::default_path()).unwrap();
+        let robot = robot.in_model();
         let seen = |q: &[f64; 6], c: [f64; 2], r: f64| {
-            let (cam, intr) = (robot.camera(&kin::ticks_to_rad(q)), robot.intrinsics(640, 480));
+            let (cam, intr) = (robot.camera(&model_q(&robot, q)), robot.intrinsics(640, 480));
             (0..16).filter(|k| { let a = *k as f64 * std::f64::consts::FRAC_PI_8; intr.project(&cam, [c[0] + r * a.cos(), c[1] + r * a.sin(), kin::DESK_Z]).is_some_and(|(u, v, _)| (0.0..640.0).contains(&u) && (0.0..480.0).contains(&v)) }).count()
         };
-        println!("HOVER 기울기 {:.0}°", kin::col(&robot.camera(&kin::ticks_to_rad(&HOVER)).r, 2)[2].acos().to_degrees());
+        println!("HOVER 기울기 {:.0}°", kin::col(&robot.camera(&model_q(&robot, &HOVER)).r, 2)[2].acos().to_degrees());
         assert!(seen(&HOVER, [0.308, 0.209], 0.05) < 10);
         for (c, r) in [([0.308, 0.209], 0.05), ([0.337, 0.139], 0.05), ([0.26, 0.08], 0.085), ([0.225, 0.06], 0.085), ([0.3, -0.04], 0.05)] {
             let q = look_at(&robot, c, r);
-            let down = kin::col(&robot.camera(&kin::ticks_to_rad(&q)).r, 2)[2];
+            let down = kin::col(&robot.camera(&model_q(&robot, &q)).r, 2)[2];
             println!("{c:?} {q:?} 보임 {} 기울기 {:.0}°", seen(&q, c, r), down.acos().to_degrees());
             assert!(seen(&q, c, r) >= 14 && down >= LOOK_DOWN, "{c:?} {q:?}");
         }
         // 어깨 유격이 넘어가 책상이 8 mm 낮게 재인 두 자세는 고르지 않는다
-        let g = |q: &[f64; 6]| robot.gravity_signed(&kin::ticks_to_rad(q), &[])[1];
+        let g = |q: &[f64; 6]| robot.gravity_signed(&model_q(&robot, q), &[])[1];
         assert!(g(&[2150.0, 1300.0, 2150.0, 3020.0, 1004.0, 2500.0]) < LOOK_AHEAD && g(&[2200.0, 1400.0, 2000.0, 3080.0, 1004.0, 2500.0]) < LOOK_AHEAD);
         assert!((0..40).all(|i| g(&look_at(&robot, [0.2 + 0.004 * i as f64, -0.08 + 0.007 * i as f64], 0.08)) >= LOOK_AHEAD));
     }
@@ -1383,10 +1385,11 @@ mod tests {
     fn the_sweep_ends_at_rest_and_looks_from_good_poses() {
         let mut robot = kin::load(&crate::calib::real_xml()).unwrap();
         robot.apply_calib(&crate::calib::default_path()).unwrap();
+        let robot = robot.in_model();
         let w = sweep_ways(&REST);
         assert!(w[0].0 == "up" && w[0].1[5] <= REST[5] && w.last().unwrap().1[..5] == REST[..5]);
         for (n, q) in w.iter().filter(|x| x.0 == "stop") {
-            assert!(robot.gravity_signed(&kin::ticks_to_rad(q), &[])[1] >= LOOK_AHEAD, "{n} {q:?}");
+            assert!(robot.gravity_signed(&model_q(&robot, q), &[])[1] >= LOOK_AHEAD, "{n} {q:?}");
         }
         let t = timed(&REST, &w).last().unwrap().0;
         assert!(t < 15.0, "{t}");

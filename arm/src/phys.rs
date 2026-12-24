@@ -1471,6 +1471,31 @@ pub fn robust(m: &Model, cands: &[Vec<(&str, [f64; 6])>], target: usize, set: &[
 mod tests {
     use super::*;
 
+    /// 보정한 팔의 같은 틱에서, 배운 정책이 보는 손과 물리 속의 손이 같은 자리에 있다. 영점을 두 번 더하던 동안 정책은 손을 14 mm 높게 알고 있었다
+    #[test]
+    fn the_policy_sees_the_hand_where_physics_has_it() {
+        let xml = crate::calib::real_xml();
+        let mut robot = kin::load(&xml).unwrap();
+        robot.apply_calib(&crate::calib::default_path()).unwrap();
+        let robot = robot.in_model();
+        assert!(robot.zero.iter().any(|z| z.abs() > 0.05), "보정이 없으면 이 검사는 뜻이 없다: {:?}", robot.zero);
+        let mut w = arm_world(&robot_text(&xml).unwrap(), &xml).unwrap();
+        let idx = ArmIdx::of(&w).unwrap();
+        for t in [[2045.0, 1423.0, 2534.0, 2883.0, 2012.0, 1845.0], [1871.0, 1507.0, 2053.0, 3109.0, 1004.0, 2500.0], [2200.0, 1800.0, 2100.0, 2950.0, 2300.0, 1369.0]] {
+            let q = crate::source::model_q(&robot, &t);
+            let mut qp = w.qpos();
+            for k in 0..6 {
+                qp[idx.q[k]] = q[k];
+            }
+            w.set_state(Some(&qp), None, None);
+            w.forward();
+            let (p, r) = w.body_pose(w.id(Kind::Body, "gripper").unwrap());
+            let tip = kin::add(kin::mv(&kin::quat_mat(r), [0.0046, -0.0002, -0.0920]), p);
+            let hand = crate::rlgrasp::Hand::of(&robot, &q);
+            assert!(kin::norm(kin::sub(tip, hand.tip)) < 2e-4, "{t:?}: 물리 {tip:?} 정책 {:?}", hand.tip);
+        }
+    }
+
     #[test]
     fn stream_lines_are_one_smooth_motion() {
         // 시작 → 벌림 → 내리기 선(경유점 3) → 집는 자리: 각 움직임은 경유점에서 시작해 마지막 경유점에서 끝나고, 처음 · 끝 명령 걸음이 작다(최소 저크)

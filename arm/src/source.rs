@@ -166,16 +166,21 @@ impl ArmAddr {
 /// 쉬는 자세(틱): 실물 팔이 토크 끈 채 놓이는 자세. 쌍둥이 팔도 여기서 시작한다
 pub const REST: [f64; 6] = [2045.0, 1424.0, 2962.0, 2810.0, 2072.0, 1477.0];
 
-/// 모델 관절각(rad) → 서보가 받는 정수 틱(관절 영점 보정 뺌)
+/// 모델 관절각(rad) → 서보가 받는 정수 틱(관절 영점 보정 뺌). robot = 모델 각을 받는 사본(Robot::in_model): 같은 각을 FK 에도 주게
 pub fn ticks(robot: &kin::Robot, q: &[f64; 6]) -> [f64; 6] {
-    let mut t = kin::ticks_from_model(&robot.joint_offset, q);
+    let mut t = kin::ticks_from_model(&zero(robot), q);
     t[5] = t[5].clamp(kin::GRIP_TICK0, 2768.0);
     t.map(f64::round)
 }
 
+pub fn zero(robot: &kin::Robot) -> [f64; 6] {
+    assert!(robot.joint_offset == [0.0; 6], "모델 각은 Robot::in_model 로 만든 로봇과 쓴다");
+    robot.zero
+}
+
 /// 서보 틱 → 모델 관절각(ticks 의 거꿀)
 pub fn model_q(robot: &kin::Robot, t: &[f64; 6]) -> [f64; 6] {
-    kin::model_from_ticks(&robot.joint_offset, t)
+    kin::model_from_ticks(&zero(robot), t)
 }
 
 // ------------------------------------------------------------------ 실시간(읽기만)
