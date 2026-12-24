@@ -70,6 +70,7 @@ const SPEED_UP: [f64; 2] = [240.0, 320.0];
 const MIN_S: f64 = 0.4;
 const DOWN_S: f64 = 0.4;
 const GRIP_S: f64 = 0.7;
+const OPEN_S: f64 = 0.2;
 /// 곧은 길(seq.rs)의 2 cm 토막 하나: 빈 곳 · 쥔 채 옮기기는 200 mm/s 까지, 물체에 닿는 동안은 100 mm/s 까지
 pub(crate) const GLIDE: &str = "glide";
 const GLIDE_S: f64 = 0.1;
@@ -327,7 +328,9 @@ pub(crate) fn timed(from: &[f64; 6], w: &[Way]) -> Vec<(f64, [f64; 6])> {
             let far = (0..5).map(|k| (q[k] - p[k]).abs() / if (k == 1 || k == 2) && q[k] < p[k] { SPEED_UP[k - 1] } else { SPEED[k] }).fold((q[5] - p[5]).abs() / GRIP_SPEED, f64::max);
             t += match *n {
                 "hold" => HOLD_S,
-                "close" | "open" => GRIP_S,
+                "close" => GRIP_S,
+                // 조금만 벌리는 것은 그만큼만
+                "open" => far.clamp(OPEN_S, GRIP_S),
                 "down" | "lower" => (far).max(DOWN_S),
                 "look" => (far).max(LOOK_S),
                 "unsag" => (far).max(UNSAG_S),
@@ -386,14 +389,24 @@ fn pan_push(trace: &str) -> u64 {
 /// 실물로 한 구간. hold: 이 구간에 쥐거나 들고 있는 기억 물체 번호(서보 서버가 상태에 실어 지도가 그 물체를 든 것으로 잡게).
 /// 서보가 서거나 회전 관절 부하가 넘으면 Err
 pub(crate) fn send(arm: &ArmAddr, w: &[Way], off: bool, hold: Option<u64>) -> Result<[f64; 6], String> {
-    send_seen(arm, w, off, hold).map(|x| x.0)
+    send_as(arm, w, &json!({"torque_off_end": off}), hold).map(|x| x.pos)
 }
 
-/// [`send`] 와 같고, 동작 기록(jsonl 글)도 돌려준다
-pub(crate) fn send_seen(arm: &ArmAddr, w: &[Way], off: bool, hold: Option<u64>) -> Result<([f64; 6], String), String> {
+/// 보낸 동작이 끝난 뒤: 관절, 동작 기록(jsonl 글), 경유점마다의 시각(s), 보낸 시각(Unix s)
+pub(crate) struct Sent {
+    pub(crate) pos: [f64; 6],
+    pub(crate) text: String,
+    pub(crate) times: Vec<f64>,
+    pub(crate) at: f64,
+}
+
+/// [`send`] 와 같고, 끝나는 방법(motion::End)을 how 로 준다
+pub(crate) fn send_as(arm: &ArmAddr, w: &[Way], how: &Value, hold: Option<u64>) -> Result<Sent, String> {
     let s = arm.state()?;
-    let keys: Vec<Value> = timed(&s, w).iter().map(|(t, q)| json!([t, q])).collect();
-    let mut req = json!({"keys": keys, "torque_off_end": off});
+    let keys = timed(&s, w);
+    let mut req = how.clone();
+    req["keys"] = json!(keys);
+    let at = crate::source::now();
     if let Some(id) = hold {
         req["hold_id"] = json!(id);
     }
@@ -406,7 +419,7 @@ pub(crate) fn send_seen(arm: &ArmAddr, w: &[Way], off: bool, hold: Option<u64>) 
     if top > PAN_LOAD {
         return Err(format!("the pan joint load reached {top} (limit {PAN_LOAD}): the arm pushed something or the cable is taut"));
     }
-    Ok((arm.state()?, text))
+    Ok(Sent { pos: arm.state()?, text, times: keys.iter().map(|k| k.0).collect(), at })
 }
 
 /// 처짐 바로잡기: 서보는 중력에 눌려 명령보다 몇 틱 덜 간 채 선다(실물 2026-12-22, 옮기기 30 번: 팔꿈치 10–26 · 손목 7–12 틱,
@@ -1186,21 +1199,27 @@ pub fn rest(v: &[String]) -> Result<(), String> {
 /// 훑기와 쉬기는 집게를 벌리거나 접는다: 든 물체가 있으면 떨어진다
 pub(crate) const HOLDS: &str = "the jaws hold an object: put it down first (pam-arm rl back after a pick)";
 
-/// 다른 명령의 한 단계로 쉬러 감(seq.rs): objs 를 피하는 길로, 토크 끔. 모든 길이 닿으면 GRAZE 만큼 줄인 물체로 다시 보아,
-/// 스치는 길이면 그리로 가고 그래도 닿으면 서서 어느 물체인지 답한다
-pub(crate) fn go_home(arm: &ArmAddr, robot: &Robot, xml: &Path, objs: &[Obj]) -> Result<(), String> {
-    if crate::rl::in_jaws(arm)? {
-        return Err(HOLDS.into());
+/// 다른 명령의 한 단계로 쉬러 가는 길(seq.rs): 관절 s 에서 objs 를 피하는 길 가운데 가장 빨리 닿는 것. 모든 길이 닿으면 GRAZE 만큼 줄인 물체로 다시 보아,
+/// 스치는 길이면 그것을 주고 그래도 닿으면 어느 물체인지 답한다
+pub(crate) fn way_home(robot: &Robot, xml: &Path, check: &mut crate::rl::Check, objs: &[Obj], s: &[f64; 6]) -> Result<Vec<Way>, String> {
+    let took = |w: &[Way]| timed(s, w).last().map_or(0.0, |k| k.0);
+    let mut all = homes(s);
+    // 위를 거치지 않고 곧장. 쉬는 자리 옆 물체는 마지막 구간에서만 빼고 본다(sweep_path)
+    let rest = home_ways()[2].1;
+    for grip in [rest[5], s[5].min(kin::GRIP_EMPTY_TICK)] {
+        let end: [f64; 6] = std::array::from_fn(|i| if i < 5 { rest[i] } else { grip });
+        let left = (MIN_S / took(&[("rest", end)])).min(1.0);
+        all.push(vec![("near", std::array::from_fn(|i| end[i] + left * (s[i] - end[i]))), ("rest", end)]);
     }
-    let s = arm.state()?;
-    let (mut w, mut say) = pick_home(robot, &mut crate::rl::Check::new(robot, xml, objs)?, &s);
+    all.sort_by(|a, b| took(a).total_cmp(&took(b)));
+    let (mut w, mut say) = first_clear(robot, check, s, all.clone());
     if say["touches"].is_string() {
         let less: Vec<Obj> = objs.iter().map(|o| shrunk(o, GRAZE)).collect();
-        (w, say) = pick_home(robot, &mut crate::rl::Check::new(robot, xml, &less)?, &s);
+        (w, say) = first_clear(robot, &mut crate::rl::Check::new(robot, xml, &less)?, s, all);
     }
     match say["touches"].as_str() {
         Some(why) => Err(format!("every way to rest pushes something: {why}. The arm stays up with the torque on: move that object, or pam-arm rest to go all the same")),
-        None => send(arm, &w, true, None).map(drop),
+        None => Ok(w),
     }
 }
 
@@ -1274,8 +1293,12 @@ fn desk_check(mem: &Path) -> Result<(Robot, crate::rl::Check), String> {
 }
 
 fn pick_home(robot: &Robot, check: &mut crate::rl::Check, s: &[f64; 6]) -> (Vec<Way>, Value) {
+    first_clear(robot, check, s, homes(s))
+}
+
+fn first_clear(robot: &Robot, check: &mut crate::rl::Check, s: &[f64; 6], ways: Vec<Vec<Way>>) -> (Vec<Way>, Value) {
     let mut best: Option<(f64, (Vec<Way>, Value))> = None;
-    for (k, w) in homes(s).into_iter().enumerate() {
+    for (k, w) in ways.into_iter().enumerate() {
         let full: Vec<Way> = std::iter::once(("start", *s)).chain(w.iter().copied()).collect();
         let r = check.path(robot, &full, json!({"ok": true}));
         let say = json!({"way": k, "checked": true, "clearance_mm": r["clearance_mm"], "closest": r["closest"], "touches": r["why"]});

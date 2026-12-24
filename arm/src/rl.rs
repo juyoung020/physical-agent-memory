@@ -38,6 +38,8 @@ pam-arm rl bench <scene.txt> … [--weights <file>] … [--near <n>] [--place] [
 /// 제어 주기와 학습 때의 수(시뮬 `src/task.h` · `deskfocus.h` 와 같은 값)
 pub(crate) const DT: f64 = 0.02;
 pub(crate) const ACT: [f64; 6] = [0.05, 0.05, 0.05, 0.05, 0.08, 0.08];
+/// 정책 하나를 켜 두는 시간(s)
+const SECS: f64 = 6.0;
 /// 목표가 실제 관절보다 앞서는 한계(rad), 학습과 같은 값(서보 서버의 충돌 정지 22° 안)
 pub(crate) const LEAD: f64 = 0.2;
 const TAN_V: f64 = 0.39040;
@@ -409,6 +411,11 @@ fn back(v: &[String]) -> Result<Value, String> {
     Ok(r)
 }
 
+/// 다시 보고 집을 만한 실패인가: 빈손으로 닫았거나 시간 안에 못 들었거나 든 뒤 놓쳤다
+pub(crate) fn missed(r: &Value) -> bool {
+    r["ok"] == false && r["moved"] != false && r["why"].as_str().is_some_and(|w| ["closed on nothing", "not reached within", "slipped out"].iter().any(|k| w.contains(k)))
+}
+
 /// 빈손으로 닫았거나 시간 안에 못 들었거나 든 뒤 놓친 집기를 다시: 물체를 다시 보고(헛집을 때마다 몇 cm 밀린다) 지도가 새로 준 자리에서 켠다. 앞 시도들은 답의 tries 에
 fn again(v: &[String], mut on: impl FnMut(&[String]) -> Result<Value, String>, mut look: impl FnMut(&[String]) -> Result<Value, String>) -> Result<Value, String> {
     let n: usize = v.iter().position(|a| a == "--tries").and_then(|i| v.get(i + 1)).map_or(Ok(3), |s| s.parse()).map_err(|_| "--tries <number>")?;
@@ -416,8 +423,7 @@ fn again(v: &[String], mut on: impl FnMut(&[String]) -> Result<Value, String>, m
     let mut args = v.to_vec();
     loop {
         let mut r = on(&args)?;
-        let empty = r["ok"] == false && r["moved"] != false && r["why"].as_str().is_some_and(|w| ["closed on nothing", "not reached within", "slipped out"].iter().any(|k| w.contains(k)));
-        if !empty || past.len() + 1 >= n {
+        if !missed(&r) || past.len() + 1 >= n {
             if !past.is_empty() {
                 r["tries"] = json!(past);
             }
@@ -465,12 +471,50 @@ fn empty_jaws(v: &[String]) -> Result<(), String> {
     if picks && in_jaws(&ArmAddr::from_args(v, REAL_ARM)?)? { Err(crate::moveto::HOLDS.into()) } else { Ok(()) }
 }
 
-/// 다른 명령의 한 단계로 집기(seq.rs): `rl on pick` 과 같은 인자, 빈손이면 다시 보고 집는다
-pub(crate) fn pick(v: &[String], robot_xml: &Path) -> Result<Value, String> {
-    if let Ok(a) = ArmAddr::from_args(v, REAL_ARM) {
-        let _ = DIR.set(dir_of(&a));
+/// 다른 명령의 한 단계로 집을 때(seq.rs) 한 번만 읽어 두는 것
+pub(crate) struct Kit {
+    net: Vec<u8>,
+    robot: Robot,
+    vol: kin::ArmVolume,
+    /// 켠 정책의 상태를 쓰는 팔
+    arm: ArmAddr,
+}
+
+/// 켤 준비가 된 집기: 켜기 전까지 갈 길(`before`)과 정책
+pub(crate) struct Ready {
+    p: Box<dyn Policy>,
+    pub(crate) before: Vec<Way>,
+    id: u64,
+    label: String,
+}
+
+impl Kit {
+    pub(crate) fn new(robot: &Robot, robot_xml: &Path, arm: &ArmAddr) -> Result<Kit, String> {
+        let _ = DIR.set(dir_of(arm));
+        let file = kin::find_data("rl/pick.bin".to_string())?;
+        let net = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let vol = robot.arm_volume(&robot_xml.parent().unwrap_or(Path::new(".")).join("assets"), -0.012, &["base"])?;
+        Ok(Kit { net, robot: robot.clone(), vol, arm: arm.clone() })
     }
-    again(v, |v| on(v, robot_xml), |v| crate::look::job(v, robot_xml))
+    /// 관절 start(틱)에서 물체 o 를 집으러 가는 길을 찾고 미리 돌려 본다
+    pub(crate) fn ready(&self, objs: &[Obj], check: &mut Check, o: &Obj, start: &[f64; 6]) -> Result<Ready, String> {
+        check.touch = check.find(o.id);
+        let mut p: Box<dyn Policy> = Box::new(crate::rlpick::Pick::new(&self.net, self.robot.clone(), self.vol.clone(), objs, o.id)?);
+        let tries = to_home(check, &self.robot, start);
+        let (plan, before) = choose(p.as_mut(), check, tries, start, SECS, |_, _, _, _| Ok(()))?;
+        if plan["ok"] != true {
+            return Err(plan["why"].as_str().unwrap_or("the pick has no clear way").to_string());
+        }
+        Ok(Ready { p, before, id: o.id, label: format!("O{} {}", o.id, o.name) })
+    }
+    /// 정책을 켜서 집는다. 팔은 `before` 의 끝에 있다. 든 뒤 서기를 기다리지 않는다
+    pub(crate) fn fly(&self, mut r: Ready) -> Value {
+        let _ = std::fs::remove_file(dir().join("off"));
+        let mut a = drive(r.p.as_mut(), &self.arm, SECS, "pick", &r.label, r.id, false).unwrap_or_else(|e| json!({"ok": false, "why": e}));
+        (a["policy"], a["object"], a["on"], a["at"]) = (json!("pick"), json!(r.label), json!(false), json!(crate::source::now()));
+        put_status(&a);
+        a
+    }
 }
 
 /// 집기의 답에서, 물체를 문 순간의 관절(틱)
@@ -503,7 +547,7 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     let what: Vec<&str> = v[3..].iter().take_while(|x| !x.starts_with("--")).map(String::as_str).collect();
     let opt = |k: &str| v.iter().position(|a| a == k).and_then(|i| v.get(i + 1));
     let go = v.iter().any(|a| a == "--go");
-    let secs = opt("--secs").and_then(|s| s.parse::<f64>().ok()).unwrap_or(6.0).clamp(0.5, 30.0);
+    let secs = opt("--secs").and_then(|s| s.parse::<f64>().ok()).unwrap_or(SECS).clamp(0.5, 30.0);
     let mem = opt("--mem").map_or_else(|| PathBuf::from("data/memory/desk"), PathBuf::from);
     let arm = ArmAddr::from_args(v, REAL_ARM)?;
     let weights = |name: &str| -> Result<Vec<u8>, String> {
@@ -531,16 +575,8 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         Err(e) => return Err(e),
     };
     let mut check = Check::new(&robot, robot_xml, &objs)?;
-    // 쉬는 자세나 낮은 자세면 먼저 든다. 막히면 더 높은 자세를 거친다
-    let mut tries = climbs_clear(&mut check, &robot, &start);
-    let high = robot.tcp(&model_q(&robot, &start)).p[2] > kin::DESK_Z + LIFT / 1e3;
-    if high {
-        tries.insert(0, vec![]);
-    }
+    let tries = if name == "focus" { rises(&mut check, &robot, &start) } else { to_home(&mut check, &robot, &start) };
     let mut p: Box<dyn Policy> = if name != "focus" {
-        // 학습이 시작한 자세에서 켠다
-        let home = ("home", ticks(&robot, &crate::rlpick::HOME));
-        tries.iter_mut().for_each(|w| w.push(home));
         check.touch = check.find(id);
         let mut p = crate::rlpick::Pick::new(&net, robot, vol, &objs, id)?;
         if let Some(on) = onto {
@@ -551,34 +587,16 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         let (mine, others): (Vec<Thing>, Vec<Thing>) = objs.iter().map(thing).partition(|x| x.id == id);
         Box::new(Focus { net: Net::read(&net, &[50, 128, 128, 64, 6])?, robot, vol, t: mine.into_iter().next().ok_or("no such object")?, others, goal: [0.0; 6], held: 0, skip: vec![] })
     };
-    let (mut plan, mut before) = (Value::Null, vec![]);
-    for w in tries {
-        let from = model_q(p.robot(), &w.last().map_or(start, |x| x.1));
-        let (r, path) = rehearse(p.as_mut(), from, secs);
-        let mut full: Vec<Way> = vec![("start", start)];
-        full.extend(&w);
-        full.extend(path.iter().step_by(4).chain(path.last()).map(|q| (POLICY, *q)));
-        // 집을 수 있는지는 해 봐야 안다: 미리 돌리기에는 물리가 없어(물체가 밀리지 않고 쥠은 어림) 거기서 못 쥔 것은 막지 않고, 부딪히는지만 본다
-        let sure = r["ok"] == true;
-        let r = if sure { check.path(p.robot(), &full, r) } else if p.grips() && r["late"] == true { check.path(p.robot(), &full, json!({"ok": true, "rehearsal": "did not hold it"})) } else { r };
-        let r = if brushes(&r) { json!({"ok": true, "touches": r["why"], "rehearsal": r["rehearsal"]}) } else { r };
-        // 첫 까닭을 남긴다. 미리 돌려 쥔 시작 자세가 먼저
-        if plan.is_null() || r["ok"] == true && (sure || plan["ok"] != true) {
-            (plan, before) = (r, w);
+    let (plan, before) = choose(p.as_mut(), &mut check, tries, &start, secs, |p, check, end, plan| {
+        // 놓기까지 미리 돌려 본다. 쥔 뒤의 실제 자세에서 한 번 더 한다
+        if let Some(on) = onto {
+            let r = place_plan(p, check, *end, secs, id, on.id);
+            p.hand(false)?;
+            check.touch = check.find(id);
+            (plan["ok"], plan["why"], plan["place"]) = (r["ok"].clone(), r["why"].clone(), r);
         }
-        if sure && plan["ok"] == true {
-            // 놓기까지 미리 돌려 본다. 쥔 뒤의 실제 자세에서 한 번 더 한다
-            if let (Some(on), Some(end)) = (onto, path.last()) {
-                let r = place_plan(p.as_mut(), &mut check, *end, secs, id, on.id);
-                p.hand(false)?;
-                check.touch = check.find(id);
-                (plan["ok"], plan["why"], plan["place"]) = (r["ok"].clone(), r["why"].clone(), r);
-            }
-            if plan["ok"] == true {
-                break;
-            }
-        }
-    }
+        Ok(())
+    })?;
     let head = json!({"policy": name, "object": label, "plan": plan});
     if !go || plan["ok"] != true {
         let mut r = head;
@@ -602,7 +620,7 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
             put_status(&json!({"on": true, "policy": name, "object": label, "at": crate::source::now() + 10.0}));
             crate::moveto::send(&arm, &before, false, None)?;
         }
-        let mut r = drive(p.as_mut(), &arm, secs, if onto.is_some() { "pick" } else { name }, &label, id)?;
+        let mut r = drive(p.as_mut(), &arm, secs, if onto.is_some() { "pick" } else { name }, &label, id, true)?;
         let Some(on) = onto.filter(|_| r["ok"] == true) else { return Ok(r) };
         // 든 채 서 있다: 실제 손 안의 자세와 팔 자세에서 놓기를 다시 돌려 보고, 막히면 온 길로 되돌려 놓는다
         let plan = place_plan(p.as_mut(), &mut check, arm.state()?, secs, id, on.id);
@@ -612,7 +630,7 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
             let b = back(v).unwrap_or_else(|e| json!({"ok": false, "why": e}));
             return Ok(json!({"ok": false, "why": plan["why"], "pick": r, "plan": plan, "put_back": b}));
         }
-        let mut done = drive(p.as_mut(), &arm, secs, name, &label, id)?;
+        let mut done = drive(p.as_mut(), &arm, secs, name, &label, id, true)?;
         (done["pick"], done["placed_on"]) = (r, json!(format!("O{} {}", on.id, on.name)));
         Ok(done)
     })()
@@ -623,6 +641,62 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     r["at"] = json!(crate::source::now());
     put_status(&r);
     Ok(r)
+}
+
+/// 정책을 켤 만한 높이까지 드는 길 후보. 쉬는 자세나 낮은 자세면 먼저 든다. 막히면 더 높은 자세를 거친다
+fn rises(check: &mut Check, robot: &Robot, start: &[f64; 6]) -> Vec<Vec<Way>> {
+    let mut tries = climbs_clear(check, robot, start);
+    if robot.tcp(&model_q(robot, start)).p[2] > kin::DESK_Z + LIFT / 1e3 {
+        tries.insert(0, vec![]);
+    }
+    tries
+}
+
+/// [`rises`] 뒤에 집기 학습이 시작한 자세로
+fn to_home(check: &mut Check, robot: &Robot, start: &[f64; 6]) -> Vec<Vec<Way>> {
+    let home = ("home", ticks(robot, &crate::rlpick::HOME));
+    rises(check, robot, start).into_iter().map(|w| w.into_iter().chain([home]).collect()).collect()
+}
+
+/// 길 후보마다 끝에서 정책을 미리 돌려 보고 길 전체를 검사해 처음 되는 것. 답: 검사의 답과 고른 길.
+/// also = 되는 길을 찾은 뒤 더 볼 것(미리 돌린 끝 자세와 검사의 답을 받아 답을 고친다)
+fn choose(p: &mut dyn Policy, check: &mut Check, tries: Vec<Vec<Way>>, start: &[f64; 6], secs: f64, mut also: impl FnMut(&mut dyn Policy, &mut Check, &[f64; 6], &mut Value) -> Result<(), String>) -> Result<(Value, Vec<Way>), String> {
+    let (mut plan, mut before) = (Value::Null, vec![]);
+    // 같은 자세에서는 한 번만 돌려 본다
+    let mut done: Option<([f64; 6], (Value, Vec<[f64; 6]>))> = None;
+    for w in tries {
+        let at = w.last().map_or(*start, |x| x.1);
+        let (r, path) = match &done {
+            Some((q, x)) if *q == at => x.clone(),
+            _ => {
+                let q = model_q(p.robot(), &at);
+                let x = rehearse(p, q, secs);
+                done = Some((at, x.clone()));
+                x
+            }
+        };
+        let mut full: Vec<Way> = vec![("start", *start)];
+        full.extend(&w);
+        full.extend(path.iter().step_by(4).chain(path.last()).map(|q| (POLICY, *q)));
+        // 집을 수 있는지는 해 봐야 안다: 미리 돌리기에는 물리가 없어(물체가 밀리지 않고 쥠은 어림) 거기서 못 쥔 것은 막지 않고, 부딪히는지만 본다
+        let sure = r["ok"] == true;
+        let r = if sure { check.path(p.robot(), &full, r) } else if p.grips() && r["late"] == true { check.path(p.robot(), &full, json!({"ok": true, "rehearsal": "did not hold it"})) } else { r };
+        let r = if brushes(&r) { json!({"ok": true, "touches": r["why"], "rehearsal": r["rehearsal"]}) } else { r };
+        // 첫 까닭을 남긴다. 미리 돌려 쥔 시작 자세가 먼저
+        if plan.is_null() || r["ok"] == true && (sure || plan["ok"] != true) {
+            (plan, before) = (r, w);
+        }
+        if sure && plan["ok"] == true {
+            if let Some(end) = path.last() {
+                also(p, check, end, &mut plan)?;
+                done = None;
+            }
+            if plan["ok"] == true {
+                break;
+            }
+        }
+    }
+    Ok((plan, before))
 }
 
 /// 쥔 물체를 놓는 정책을 자세 at(틱)에서 미리 돌려 보고 길을 검사한다. 쥔 물체 자체가 둘레에 닿는지는 보지 않는다
@@ -693,6 +767,9 @@ pub(crate) struct Check {
     near: i32,
     /// 검사 장면의 물체 번호 → 지도 번호
     ids: Vec<u64>,
+    /// 장면에 넣을 때의 물체(가운데, 밑면, 방향)와 지금 자세(옮김, 돌림)
+    was: Vec<([f64; 2], f64, f64)>,
+    pose: Vec<(V3, f64)>,
     /// 정책이 집는 물체(장면 번호): 정책 구간에서는 닿아도 되고 두 턱이 책상을 스쳐도 된다
     touch: Option<i32>,
     /// 이미 쥐고 있어 그 자리에 없는 물체(장면 번호)
@@ -712,18 +789,36 @@ impl Check {
     pub(crate) fn new(robot: &Robot, robot_xml: &Path, objs: &[Obj]) -> Result<Check, String> {
         let model = pp::model_file(robot_xml, Path::new("data/cache"))?;
         let mut pl = pp::Planner::open(&model, 1, kin::DESK_Z)?;
-        let tip = robot.tcp(&model_q(robot, &crate::source::REST)).p;
-        let (mut near, mut ids) = ((-1, REST_NEAR), vec![]);
+        let (mut ids, mut was) = (vec![], vec![]);
         for o in objs {
             let Some(m) = solid::solid(o, "other") else { continue };
-            let k = pl.add(&format!("O{} {}", o.id, o.name), &m.parts, [0.0; 3], 0.0)?;
+            pl.add(&format!("O{} {}", o.id, o.name), &m.parts, [0.0; 3], 0.0)?;
             ids.push(o.id);
+            was.push((o.c, o.bottom, o.yaw));
+        }
+        let mut c = Check { pl, near: -1, pose: vec![([0.0; 3], 0.0); ids.len()], ids, was, touch: None, gone: None, carry: None, under: None, mate: None };
+        c.follow(robot, objs);
+        Ok(c)
+    }
+    /// 같은 물체들이 옮겨 간 자리(objs)로. 아무것도 쥐거나 집지 않은 상태로 되돌린다
+    pub(crate) fn follow(&mut self, robot: &Robot, objs: &[Obj]) {
+        (self.touch, self.gone, self.carry, self.under, self.mate) = (None, None, None, None, None);
+        let tip = robot.tcp(&model_q(robot, &crate::source::REST)).p;
+        let mut near = (-1, REST_NEAR);
+        for o in objs {
+            let Some(k) = self.find(o.id) else { continue };
+            let (c, bottom, yaw) = self.was[k as usize];
+            let turn = o.yaw - yaw;
+            let (sn, cs) = turn.sin_cos();
+            let to = [o.c[0] - cs * c[0] + sn * c[1], o.c[1] - sn * c[0] - cs * c[1], o.bottom - bottom];
+            self.pose[k as usize] = (to, turn);
+            self.pl.set_pose(k, to, turn);
             let d = (o.c[0] - tip[0]).hypot(o.c[1] - tip[1]) - o.len.max(o.wid) / 2.0;
             if d < near.1 {
                 near = (k, d);
             }
         }
-        Ok(Check { pl, near: near.0, ids, touch: None, gone: None, carry: None, under: None, mate: None })
+        self.near = near.0;
     }
     fn find(&self, id: u64) -> Option<i32> {
         self.ids.iter().position(|&x| x == id).map(|k| k as i32)
@@ -738,8 +833,10 @@ impl Check {
             let turn = |p: &kin::Pose| { let c = kin::col(&p.r, 1); c[1].atan2(c[0]) };
             let yaw = turn(&b) - turn(&a);
             let (s, c) = yaw.sin_cos();
-            let p = [c * a.p[0] - s * a.p[1], s * a.p[0] + c * a.p[1], a.p[2]];
-            self.pl.set_pose(k, sub(b.p, p), yaw);
+            // 물 때 물체는 pose 에 있었다
+            let (t, own) = self.pose[k as usize];
+            let d = sub(t, a.p);
+            self.pl.set_pose(k, [b.p[0] + c * d[0] - s * d[1], b.p[1] + s * d[0] + c * d[1], b.p[2] + d[2]], yaw + own);
             Some(k)
         });
     }
@@ -866,8 +963,8 @@ pub(crate) fn rehearse(p: &mut dyn Policy, q0: [f64; 6], secs: f64) -> (Value, V
     (end, path)
 }
 
-/// 동작 포트의 스트림으로 실제 팔을 움직인다
-fn drive(p: &mut dyn Policy, arm: &ArmAddr, secs: f64, name: &str, label: &str, id: u64) -> Result<Value, String> {
+/// 동작 포트의 스트림으로 실제 팔을 움직인다. settle 이면 끝에서 팔이 서기를 기다린다
+fn drive(p: &mut dyn Policy, arm: &ArmAddr, secs: f64, name: &str, label: &str, id: u64, settle: bool) -> Result<Value, String> {
     let bad = |e: std::io::Error| format!("motion port: {e}");
     let mut w = TcpStream::connect(&arm.motion).map_err(bad)?;
     w.set_nodelay(true).ok();
@@ -950,12 +1047,12 @@ fn drive(p: &mut dyn Policy, arm: &ArmAddr, secs: f64, name: &str, label: &str, 
         std::thread::sleep(next.saturating_sub(t0.elapsed()));
     }
     let took = t0.elapsed().as_secs_f64();
-    let end = ask(json!({"end": true}))?;
-    // 선 뒤에 다시 잰 값
+    let end = ask(json!({"end": true, "settle": settle}))?;
+    // 끝난 뒤에 다시 잰 값
     let q = model_q(p.robot(), &read(&end)?);
     let mut out = json!({"s": (took * 100.0).round() / 100.0, "hz": (k as f64 / took).round(), "view": p.view(&q), "ticks": end["pos"], "trace": end["trace"], "max_load": load});
     if p.grips() {
-        // 선 뒤에도 쥐고 있어야 집은 것
+        // 끝난 뒤에도 쥐고 있어야 집은 것
         let hold = p.holds(&q, says);
         if done && !hold && !p.lets_go() {
             (done, why) = (false, Some("the object slipped out after the lift".into()));

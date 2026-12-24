@@ -162,19 +162,32 @@ One call does the whole list; the agent is asked again only when a step fails. P
 | `go <x> <y> <z>` · `go by <dx> <dy> <dz>` | fingertips to a point, or that far from where they are; with something in the jaws in a straight line, so it pulls |
 | `push <x> <y> <z> to <x> <y> <z>` | closed fingertips push from the first point to the second |
 | `press <object>` | pushes the middle of its top down and comes back up (a button) |
-| `open` · `close` · `rest` | `open` with something in the jaws lets go and backs off upwards |
+| `open` · `close` · `rest` | `open` after `grab` or `pick` lets go and backs off upwards; after `close` it opens at least as wide as before it, and until then the jaws keep squeezing |
 
 ```
 pam-arm seq "pick O3; place on O7; pick cup; place 220 -60; rest" --go
 pam-arm seq "grab drawer.handle; go by -70 0 0; open; rest" --go
 ```
 
-Before anything moves every step is checked for reach; the way of each step is checked against the map before it starts, with the held object in the jaws and moved objects at their new places. Hand steps that follow each other go to the servo server as one motion, without a stop between them; before and after `pick`, `grab` and `rest` the arm stands still for a moment. `rest` in a list goes ahead when a way only grazes something (less than 8 mm deep on the map) and otherwise stays up and names the object; `pam-arm rest` goes all the same. A failure answers `step`, `did`, `why` and `holding`, and the arm stays where it is with the torque on. The map is not looked at again on the way: a step that needs to know where something ended up has to come in the next call.
+Before anything moves every step is checked for reach; the way of each step is checked against the map before it starts, with the held object in the jaws and moved objects at their new places. An object that was placed, dragged or pushed is known at its new place, so a later step can pick it again or put something on it.
 
-On the twin arm (`--slow`), one run each: drawers of three frictions opened 52 to 58 mm for 65 to 70 mm asked and stayed open, one was pushed shut again, buttons of three springs went down fully.
+**One motion.** Hand steps that follow each other, a `rest` after them, and the way to the pose where the next `pick` turns its policy on go to the servo server as one motion, without a stop between them. The arm goes on without settling before and after the policy. After `grab` the arm waits until the jaws hold (0.3 s after contact), and only then goes on. `rest` takes the quickest of the clear ways, straight to the rest pose when nothing is in between; it goes ahead when a way only grazes something (less than 8 mm deep on the map) and otherwise stays up and names the object; `pam-arm rest` goes all the same.
 
-"Pick the first object, place it on a flat box, rest" on 31 scenes with one object and the box, one run each: 21 end with the object on the box (2 to 39 mm from its middle, 10 mm in the median) after 12 to 16 s in all, from rest to rest. In eight the object was not lifted: they are wider than the jaws open, so only the policy can pinch a part of them. Twice, a bowl, it answered `ok` although the object leaned beside the box: `seq` knows a drop from the gripper, not where the object came to rest.
+**Failures.** The answer has `step`, `did`, `why` and `holding`, and the arm stays where it is with the torque on. What went wrong inside a motion (an object that slipped out before it was put down) is found when the motion ends: the arm is then at rest, or where the next pick would start.
 
+**Looking.** While the live map runs (`pam-arm live`), the map is watched during the motions. A placed object counts as reached when a photo taken after it was let go has it within 30 mm of its goal. When two photos in a row have it farther away, the list stops after the motion under way: `step` is the step that placed it, `why` says where it is. A step that needs a placed object (`pick`, `grab`, `press`, `push`, `place on` · `beside` · `edge of` it) first waits for the map to see it, and the arm looks at it when it is not in view (`pam-arm look`). `seen` in the answer lists every placed object with `off_goal_mm`, or `null` when no photo of it was processed yet: `pam-arm look <object> --go` then tells. On a scene file or a stored memory folder there is nothing to look with: the answer has no `seen`, knows a drop from the gripper only, and a missed `pick` goes straight on to `grab`.
+
+**Measured on the twin arm** (`--slow`, three twins side by side on a busy PC, from rest to rest):
+
+| list | runs | done | time |
+|---|---|---|---|
+| `pick` a tape roll, `place on` a box, `pick` a block, `place free`, `rest` | 3 | 3 | 17.2 to 17.4 s |
+| `pick`, `place`, `pick` the same block again, `place on` a box, `rest` | 3 | 3 | 17.6 to 17.9 s |
+| `grab` a block, `place on` a box, `rest` | 3 | 3 | 12.4 s |
+| `grab drawer.handle; go by -70 0 0; open; rest`, four drawers | 12 | 12, open 50 to 59 mm | 11.9 to 13.5 s |
+| `press button; rest`, three springs | 9 | 9, down fully | 7.3 to 7.4 s |
+
+"Pick the first object, place it on a flat box, rest" on 31 scenes with one object and the box, twice: 38 of 62 end with the object on the box, in 9 to 14 s (10.1 s in the median). In most of the others the object was not lifted: it is wider than the jaws open, so only the policy can pinch a part of it. A mug that leans beside the box is answered `ok` there, because a scene file gives the arm nothing to look with. The looking was tried with a stand-in for the live map that serves the twin's true object places as photos every 2 s: right places pass, and an object shown 50 mm off stops the list.
 ## Pick plan
 
 ```
