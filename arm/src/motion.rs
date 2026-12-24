@@ -8,6 +8,8 @@
 //!   키를 멈추지 않고 이어 지나는 길([`goal_at`])을 50 Hz 마다 목표로 건다. 목표–실제 차이 · 부하가 STOP_ERR · STOP_LOAD(손목 돌림 ROLL_LOAD) 를 STOP_N 번 이어 넘거나 세게 미는데 안 움직이면(JAM_LOAD) 그 자리에 서고 남은 키를 버린다.
 //!   집게 실행기는 `pam-arm drive` 와 같은 차례: 닫는 키에서 집게가 막혀 멈추면 23 틱 더 조이고 0.3 s 뒤 토크 상한 70 % 로 쥔다.
 //!   끝에 팔 관절이 0.2 s 동안 3 틱 안으로 멈출 때까지(1.5 s 까지) 기다린다. torque_off_end 면 그 뒤 토크를 끈다(쉬는 자세에서는 끈다).
+//!   `"settle": false`(키 · 스트림의 `end`) 면 길이 끝나는 대로 답한다. FLOW_S 안에 오는 다음 키 요청은 마지막 목표에서 이어 간다(뒤처진 자리로 당겼다 다시 가지 않게).
+//!   `"until_hold": true` 면 집게가 무엇을 물어 쥔 순간(빈손으로 끝까지 닫힌 것도, 들고 시작한 것은 빼고) 남은 시간을 기다리지 않고 답한다.
 //!   스트림: `{"stream": true}` → `{"ok":true,"stream":true}`, 이어서 줄마다 `{"goal":[틱 6]}` → `{"ok":true,"pos":[...],"load":[...],"hold":물었나}`(정책이 50 Hz 로 보낸다, `rl.rs`).
 //!   `{"read": true}` → 지금 관절값만. `{"end": true}` · 연결 끊김 · 0.3 s 동안 목표 없음이면 그 자리에 서고 끝난다. 한 번에 STREAM_STEP 틱보다 멀리 가지 않고 충돌 정지는 키 실행과 같다.
 //! - 동작 기록([`Arm::trace_to`] 폴더가 있으면, `pam-arm sysid` 가 읽는다): 요청마다 `<유닉스 ms>.jsonl`, 답의 "trace". 첫 줄 = 요청(시작 틱 · keys · 레지스터),
@@ -59,6 +61,8 @@ const STREAM_WAIT: Duration = Duration::from_millis(300);
 const SILENT: f64 = 0.5;
 /// 이만큼(s) 기다려도 답이 없으면 그만둔다
 const GONE: f64 = 3.0;
+/// 정착하지 않고 끝난 동작을 다음 키 요청이 이어받는 시간(s)
+const FLOW_S: f64 = 0.5;
 /// 폴링 · 목표 갱신 주기(50 Hz)
 const POLL: Duration = Duration::from_millis(20);
 
@@ -162,6 +166,23 @@ pub struct Arm<B: Bus> {
     push: Mutex<(f64, f64)>,
     /// 동작 요청 하나가 도는 동안 잠긴다: 둘이 함께 돌면 목표가 두 길 사이를 오간다
     busy: Mutex<()>,
+    /// 정착하지 않고 끝난 동작의 (끝난 시각, 마지막 목표)
+    flow: Mutex<Option<(f64, [f64; 6])>>,
+}
+
+/// 키 요청이 끝나는 방법
+#[derive(Clone, Copy)]
+pub struct End {
+    pub torque_off: bool,
+    /// 팔이 멈추기를 기다린다
+    pub settle: bool,
+    /// 집게가 쥐면 바로 끝난다
+    pub until_hold: bool,
+}
+impl End {
+    pub fn of(req: &Value) -> End {
+        End { torque_off: req["torque_off_end"] == true, settle: req["settle"] != false, until_hold: req["until_hold"] == true }
+    }
 }
 
 /// 키 사이를 곧게 잇는 길을 이만큼(s)의 창으로 고르게 섞는다: 키에서 서지 않고 지나가고, 처음과 끝에서만 부드럽게 출발하고 선다.
@@ -295,6 +316,7 @@ impl<B: Bus + 'static> Arm<B> {
             hold_id: Mutex::new(None),
             push: Mutex::new((1.0, 0.0)),
             busy: Mutex::new(()),
+            flow: Mutex::new(None),
         })
     }
 
@@ -475,7 +497,7 @@ impl<B: Bus + 'static> Arm<B> {
     }
 
     /// 키 실행(모듈 설명)
-    pub fn run_keys(&self, keys: &[(f64, [f64; 6])], torque_off: bool) -> Value {
+    pub fn run_keys(&self, keys: &[(f64, [f64; 6])], how: End) -> Value {
         // 카메라 줄이 걸리는 데까지 손목을 돌리는 명령은 움직이기 전에 거절한다(어느 도구가 보내든)
         if self.bus.lock().unwrap().has_cable() {
             if let Some((_, q)) = keys.iter().find(|(_, q)| !roll_ok(q[4])) {
@@ -483,12 +505,22 @@ impl<B: Bus + 'static> Arm<B> {
             }
         }
         let Some((p0, _)) = self.read() else { return json!({"ok": false, "why": "read fail"}) };
-        self.bus.lock().unwrap().enable(&self.stay(&p0));
-        let mut tr = self.open_trace(json!({"start": p0, "keys": keys, "torque_off_end": torque_off}));
-        let from = p0.map(|x| x as f64);
+        let mut at = self.stay(&p0);
+        // 움직이던 팔은 가던 목표에서 이어 간다
+        let mut from = p0.map(|x| x as f64);
+        if let Some((_, g)) = self.flow.lock().unwrap().take().filter(|f| clock() - f.0 < FLOW_S) {
+            for i in 0..5 {
+                from[i] = g[i].clamp(from[i] - STOP_ERR / 2.0, from[i] + STOP_ERR / 2.0);
+                at[i] = goal_ticks(&from)[i];
+            }
+        }
+        self.bus.lock().unwrap().enable(&at);
+        let mut tr = self.open_trace(json!({"start": p0, "keys": keys, "torque_off_end": how.torque_off, "settle": how.settle, "until_hold": how.until_hold}));
         let mut watch = self.watch();
         let t0 = tr.t0;
         let (mut a5, mut closing) = (from[5], false);
+        // 든 채 시작했으면 그것을 놓은 뒤에 문 것만 센다(until_hold)
+        let mut free = false;
         for (k, (tk, tgt)) in keys.iter().enumerate() {
             // 집게 목표가 앞 키와 같으면 같은 닫기가 이어지는 것: 집게는 키보다 0.1 초쯤 늦게 닿는다(실물 펜, 2026-12-24)
             if !(closing && k > 0 && tgt[5] == keys[k - 1].1[5]) {
@@ -496,7 +528,7 @@ impl<B: Bus + 'static> Arm<B> {
                 closing = tgt[5] < a5 - CLOSE_KEY && tgt[5] < SHUT;
             }
             // 이 키의 몫은 집게가 닿을 때까지(마지막 키는 길이 끝날 때까지)
-            let end = tk + if k + 1 == keys.len() { TAIL } else { BLEND };
+            let end = tk + if k + 1 == keys.len() && how.settle { TAIL } else { BLEND };
             loop {
                 let el = t0.elapsed().as_secs_f64();
                 let mut g = goal_at(&from, keys, el);
@@ -510,6 +542,11 @@ impl<B: Bus + 'static> Arm<B> {
                 if let Some(stop) = self.guard(&g, &mut watch, &format!("key {k}"), &mut tr) {
                     return tr.close(stop);
                 }
+                let grip = self.grip.lock().unwrap().0;
+                free |= grip == Phase::Free;
+                if how.until_hold && free && matches!(grip, Phase::Hold(_)) {
+                    return self.finish(Some(tgt.to_owned()), End { settle: false, ..how }, tr, watch.seen);
+                }
                 if el >= end {
                     break;
                 }
@@ -517,7 +554,7 @@ impl<B: Bus + 'static> Arm<B> {
             }
             self.log(&format!("key {k} reached {:?}", self.cur.lock().unwrap().map(|c| c.0)));
         }
-        self.finish(keys.last().map(|k| k.1), torque_off, tr, watch.seen)
+        self.finish(keys.last().map(|k| k.1), how, tr, watch.seen)
     }
 
     /// 스트림 실행(모듈 설명): 줄마다 목표 하나. 답은 정착한 뒤의 것
@@ -543,18 +580,20 @@ impl<B: Bus + 'static> Arm<B> {
 
     fn run_stream(&self, r: &mut BufReader<TcpStream>, w: &mut TcpStream) -> Value {
         let Some((p0, _)) = self.read() else { return json!({"ok": false, "why": "read fail"}) };
+        *self.flow.lock().unwrap() = None;
         self.bus.lock().unwrap().enable(&self.stay(&p0));
         let mut tr = self.open_trace(json!({"start": p0, "stream": true}));
+        let mut how = End { torque_off: false, settle: true, until_hold: false };
         let (mut flow, mut watch) = (Flow::new(&p0), self.watch());
         if say(w, &json!({"ok": true, "stream": true, "pos": p0})).is_err() {
-            return self.finish(Some(flow.g), false, tr, watch.seen);
+            return self.finish(Some(flow.g), how, tr, watch.seen);
         }
         let mut lost = true;
         for line in r.lines() {
             let Ok(line) = line else { break };
             let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
             if req["end"] == true {
-                lost = false;
+                (lost, how) = (false, End::of(&req));
                 break;
             }
             if req["read"] == true {
@@ -588,7 +627,7 @@ impl<B: Bus + 'static> Arm<B> {
             }
             self.log("stream lost: hold here");
         }
-        let mut out = self.finish(Some(flow.g), false, tr, watch.seen);
+        let mut out = self.finish(Some(flow.g), End { torque_off: false, ..how }, tr, watch.seen);
         if lost {
             out["ok"] = json!(false);
             out["why"] = json!("stream lost");
@@ -597,13 +636,17 @@ impl<B: Bus + 'static> Arm<B> {
     }
 
     /// 끝: 정착(팔 관절이 0.2 s 동안 3 틱 안, 1.5 s 까지, 답이 없던 서보는 더; 쥐고 있으면 실행기가 계속 쥔다) · torque_off 면 토크 끔 · 답
-    fn finish(&self, goal: Option<[f64; 6]>, torque_off: bool, mut tr: Trace, mut seen: Option<f64>) -> Value {
+    /// settle 이 아니면 기다리지 않고 마지막 목표를 다음 요청에 남긴다
+    fn finish(&self, goal: Option<[f64; 6]>, how: End, mut tr: Trace, mut seen: Option<f64>) -> Value {
         let mut out = json!({"ok": true});
         let t1 = Instant::now();
         let (mut last, mut still0): (Option<[u16; 6]>, Option<Instant>) = (None, None);
         // 기록용: 지금 걸린 목표(쥐고 있으면 실행기가 바꾼 것)
         let mut sent = goal_ticks(&goal.unwrap_or_default());
-        while t1.elapsed() < Duration::from_millis(1500) || seen.is_some_and(|t| clock() - t >= SILENT) {
+        if !how.settle {
+            *self.flow.lock().unwrap() = goal.map(|g| (clock(), g));
+        }
+        while how.settle && t1.elapsed() < Duration::from_millis(1500) || seen.is_some_and(|t| clock() - t >= SILENT) {
             if matches!(self.grip.lock().unwrap().0, Phase::Hold(_)) {
                 // 잠금을 놓고 들어간다: set_goal 이 다시 잠근다
                 let c = *self.cur.lock().unwrap();
@@ -631,7 +674,7 @@ impl<B: Bus + 'static> Arm<B> {
             }
             std::thread::sleep(POLL);
         }
-        if torque_off && out["ok"] == true {
+        if how.torque_off && out["ok"] == true {
             let mut b = self.bus.lock().unwrap();
             b.disable();
             b.grip_limit(1.0);
@@ -733,10 +776,9 @@ impl<B: Bus + 'static> Arm<B> {
                     .collect::<Option<_>>()
                     .unwrap_or_default()
             });
-            let off = req["torque_off_end"].as_bool().unwrap_or(false);
             self.carry(req["hold_id"].as_u64());
             let res = match keys {
-                Some(k) if !k.is_empty() => self.run_keys(&k, off),
+                Some(k) if !k.is_empty() => self.run_keys(&k, End::of(&req)),
                 _ => json!({"ok": false, "why": "no keys, or a key that is not [seconds, [6 ticks]]; the arm did not move"}),
             };
             self.carry(None);
@@ -773,6 +815,9 @@ pub fn listen(addr: &str, h: impl Fn(TcpStream) + Send + Sync + 'static) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const STAY: End = End { torque_off: false, settle: true, until_hold: false };
+    const OFF: End = End { torque_off: true, ..STAY };
 
     /// 시험용 서보 줄: 읽을 때마다 목표 쪽으로 한 번에 STEP 틱까지 간다. stuck 관절은 서 있고, 집게는 block 아래로 못 닫힌다
     struct Fake {
@@ -852,7 +897,7 @@ mod tests {
     fn keys_reach_target_and_torque_off() {
         let (a, limits, _) = arm(None, 0.0);
         let tgt = [2147.0, 1947.0, 2100.0, 2000.0, 2047.0, 2300.0];
-        let r = a.run_keys(&[(0.1, [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0]), (0.5, tgt)], true);
+        let r = a.run_keys(&[(0.1, [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0]), (0.5, tgt)], OFF);
         assert_eq!(r["ok"], true, "{r}");
         let p: Vec<f64> = r["pos"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
         for i in 0..6 {
@@ -865,7 +910,7 @@ mod tests {
     #[test]
     fn collision_stop_when_joint_does_not_follow() {
         let (a, _, _) = arm(Some(1), 0.0);
-        let r = a.run_keys(&[(1.0, [2047.0, 1647.0, 2047.0, 2047.0, 2047.0, 2400.0])], false);
+        let r = a.run_keys(&[(1.0, [2047.0, 1647.0, 2047.0, 2047.0, 2047.0, 2400.0])], STAY);
         assert_eq!(r["ok"], false, "{r}");
         assert!(r["why"].as_str().unwrap().starts_with("collision stop key 0"), "{r}");
     }
@@ -877,7 +922,7 @@ mod tests {
         let run = |dark: (f64, f64)| {
             let (a, ..) = arm(None, 0.0);
             a.bus().dark = dark;
-            let r = a.run_keys(&[(1.0, k(1647.0))], false);
+            let r = a.run_keys(&[(1.0, k(1647.0))], STAY);
             let b = a.bus();
             (r, b.on, (b.goal[1] - b.pos[1]).abs())
         };
@@ -904,11 +949,11 @@ mod tests {
     fn a_pulling_cable_stops_the_wrist() {
         let k = |r: f64| [2047.0, 2047.0, 2047.0, 2047.0, r, 2400.0];
         let (a, ..) = arm(None, 0.0);
-        assert_eq!(a.run_keys(&[(1.0, k(2500.0))], false)["ok"], true);
-        let r = a.run_keys(&[(1.5, k(2950.0))], false);
+        assert_eq!(a.run_keys(&[(1.0, k(2500.0))], STAY)["ok"], true);
+        let r = a.run_keys(&[(1.5, k(2950.0))], STAY);
         assert!(r["ok"] == false && r["pos"][4].as_f64().unwrap() < 2940.0, "{r}");
         // 줄이 걸리는 데까지 돌리라는 명령은 아예 움직이지 않는다
-        let r = a.run_keys(&[(1.5, k(3800.0))], false);
+        let r = a.run_keys(&[(1.5, k(3800.0))], STAY);
         assert!(r["ok"] == false && r["why"].as_str().unwrap().contains("did not move"), "{r}");
     }
 
@@ -918,12 +963,12 @@ mod tests {
         let (a, limits, path) = arm(None, 1600.0);
         let arm5 = [2047.0; 5];
         let k = |g: f64| [arm5[0], arm5[1], arm5[2], arm5[3], arm5[4], g];
-        let r = a.run_keys(&[(0.6, k(1350.0)), (1.4, k(1350.0))], false);
+        let r = a.run_keys(&[(0.6, k(1350.0)), (1.4, k(1350.0))], STAY);
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(*limits.lock().unwrap(), vec![HOLD_FRAC]);
         // 쥔 동안 명령은 지금 집게 − HOLD_STEP 아래로 내려가지 않는다
         assert!(a.bus().goal[5] >= 1600.0 - HOLD_STEP - 1.0, "{}", a.bus().goal[5]);
-        let r = a.run_keys(&[(0.4, k(2000.0))], false);
+        let r = a.run_keys(&[(0.4, k(2000.0))], STAY);
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(*limits.lock().unwrap(), vec![HOLD_FRAC, 1.0]);
         let log = std::fs::read_to_string(&path).unwrap();
@@ -958,10 +1003,10 @@ mod tests {
     fn a_held_object_is_squeezed_through_the_next_request() {
         let (a, _, path) = arm(None, 1600.0);
         let k = |x: f64, g: f64| [x, 2047.0, 2047.0, 2047.0, 2047.0, g];
-        assert_eq!(a.run_keys(&[(0.6, k(2047.0, 1333.0)), (1.2, k(2047.0, 1333.0))], false)["ok"], true);
+        assert_eq!(a.run_keys(&[(0.6, k(2047.0, 1333.0)), (1.2, k(2047.0, 1333.0))], STAY)["ok"], true);
         let dir = path.with_extension("held");
         a.trace_to(dir.clone(), Value::Null);
-        let r = a.run_keys(&[(0.6, k(2247.0, 1333.0))], false);
+        let r = a.run_keys(&[(0.6, k(2247.0, 1333.0))], STAY);
         let t = std::fs::read_to_string(r["trace"].as_str().unwrap()).unwrap();
         let g: Vec<f64> = t.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()?["cmd"][5].as_f64()).collect();
         assert!(a.holds() && g.len() > 20 && g.iter().all(|x| (x - 1600.0 + HOLD_STEP).abs() < 2.0), "{g:?}");
@@ -972,10 +1017,10 @@ mod tests {
     #[test]
     fn a_stop_does_not_let_go_of_the_object() {
         let k = |x: f64, g: f64| [2047.0, x, 2047.0, 2047.0, 2047.0, g];
-        let grab = |a: &Arc<Arm<Fake>>| assert!(a.run_keys(&[(0.6, k(2047.0, 1333.0)), (1.2, k(2047.0, 1333.0))], false)["ok"] == true && a.holds());
+        let grab = |a: &Arc<Arm<Fake>>| assert!(a.run_keys(&[(0.6, k(2047.0, 1333.0)), (1.2, k(2047.0, 1333.0))], STAY)["ok"] == true && a.holds());
         let (a, ..) = arm(Some(1), 1600.0);
         grab(&a);
-        let r = a.run_keys(&[(1.0, k(1547.0, 1333.0))], false);
+        let r = a.run_keys(&[(1.0, k(1547.0, 1333.0))], STAY);
         assert!(r["ok"] == false && a.holds() && a.bus().goal[5] == 1600.0 - HOLD_STEP, "{r} {}", a.bus().goal[5]);
 
         let (a, ..) = arm(None, 1600.0);
@@ -992,12 +1037,35 @@ mod tests {
         assert!(a.holds() && a.bus().goal[5] == 1600.0 - HOLD_STEP, "{}", a.bus().goal[5]);
     }
 
+    /// 정착하지 않고 끝난 동작은 다음 요청이 가던 목표에서 잇는다. 쥐면 바로 끝나는 요청은 남은 키를 기다리지 않는다
+    #[test]
+    fn unsettled_motion_goes_on_from_its_goal() {
+        let (a, _, path) = arm(None, 1600.0);
+        let k = |x: f64, g: f64| [x, 2047.0, 2047.0, 2047.0, 2047.0, g];
+        let t = Instant::now();
+        assert_eq!(a.run_keys(&[(0.4, k(2247.0, 2400.0))], End { settle: false, ..STAY })["ok"], true);
+        assert!(t.elapsed().as_secs_f64() < 0.4 + BLEND + 0.1);
+        // 서보가 목표에 못 미친 채여도 거기서 잇는다
+        a.bus().pos[0] = 2200.0;
+        let dir = path.with_extension("flow");
+        a.trace_to(dir.clone(), Value::Null);
+        let t = Instant::now();
+        let r = a.run_keys(&[(0.6, k(2247.0, 1333.0)), (3.0, k(2247.0, 1333.0))], End { until_hold: true, ..STAY });
+        assert!(r["ok"] == true && a.holds() && t.elapsed().as_secs_f64() < 1.5, "{r} {:?}", t.elapsed());
+        let text = std::fs::read_to_string(r["trace"].as_str().unwrap()).unwrap();
+        assert!(text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()?["cmd"][0].as_f64()).all(|x| x > 2240.0));
+        // 든 것을 놓고 다시 무는 요청은 놓기 전에 끝나지 않는다
+        let r = a.run_keys(&[(0.5, k(2047.0, 1333.0)), (0.9, k(2047.0, 2100.0)), (1.8, k(2147.0, 1333.0)), (4.0, k(2147.0, 1333.0))], End { until_hold: true, ..STAY });
+        assert!(r["ok"] == true && a.holds() && r["pos"][0] == 2147, "{r}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// 끝까지 닫지 않는 키는 미리 오므리는 것: 집게가 목표에 못 미쳐 서도 문 것이 아니다
     #[test]
     fn a_preshape_is_not_a_grasp() {
         let (a, limits, _) = arm(None, 1960.0);
         let k = |g: f64| [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, g];
-        let r = a.run_keys(&[(0.4, k(1940.0)), (0.8, k(1940.0))], false);
+        let r = a.run_keys(&[(0.4, k(1940.0)), (0.8, k(1940.0))], STAY);
         assert!(r["ok"] == true && !a.holds() && limits.lock().unwrap().is_empty(), "{r}");
     }
 
@@ -1006,7 +1074,7 @@ mod tests {
     fn a_late_jaw_is_caught_in_the_next_key() {
         let (a, ..) = arm(None, 1420.0);
         let k = |g: f64| [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, g];
-        let r = a.run_keys(&[(0.32, k(1350.0)), (1.0, k(1350.0))], false);
+        let r = a.run_keys(&[(0.32, k(1350.0)), (1.0, k(1350.0))], STAY);
         assert!(r["ok"] == true && a.holds(), "{r}");
     }
 
@@ -1172,7 +1240,7 @@ mod tests {
         let (a, _, path) = arm(None, 0.0);
         let dir = path.with_extension("trace");
         a.trace_to(dir.clone(), json!([{"id": 1, "cw_dead": 1}]));
-        let r = a.run_keys(&[(0.2, [2100.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0])], false);
+        let r = a.run_keys(&[(0.2, [2100.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0])], STAY);
         let f = r["trace"].as_str().expect("trace 경로");
         let lines: Vec<Value> = std::fs::read_to_string(f).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines[0]["start"][0], 2047);
