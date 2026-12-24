@@ -24,6 +24,7 @@ The jaws are empty when they stop less than 12 ticks from the fully closed goal 
 | teapot, tall cereal box | 1 of 48 | 0 of 48 |
 | `rl bench --place`, put on a flat box, 62 scenes × 4 places | 153 of 248 | 153 of 248 |
 | real arm, roll of white tape on the wooden desk, held for 5 s (2026-12-24) | 4 of 5 | 5 of 5 |
+| real arm, the same roll picked and put back four times in a row, the map following (2026-12-25) | | 4 of 4, in 1.3 s each |
 
 The five real tries of each took turns and only agree with the simulation; they are too few to tell the two apart. In two tries before them, one with each, the roll lay on a white book, the map had mixed the two up, and both closed on nothing.
 
