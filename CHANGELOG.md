@@ -7,7 +7,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Added
 - First object put on another one by the learned policies on the real arm: a roll of tape on a book, one try. The book had to be put into the map by hand; the map leaves out things wider than the camera's view.
-- New `rl/place.bin`, trained from the moments when `rl/pick.bin` had just lifted an object: both together succeed in 45 % instead of 42 % of simulated episodes with the map 1 cm off.
+- New `rl/place.bin`, trained from the moments when `rl/pick.bin` had just lifted an object, and to let go low: in a simulated copy of a real desk the jaws open at the height of the book instead of 18 mm above it. Both together succeed in 44 % of simulated episodes with the map 1 cm off.
 - `pam-arm look <object> --on <other>`: also answers whether the object stands on the other one, to check a stack after it was put there. Tested on made-up objects; on the real arm only with objects that are not stacked.
 - `pam-arm rl on place <object> --on <other> --go`: picks an object and sets it down on another one with two learned policies, and puts it back when the way there is not clear. Tried on the twin arm only (`docs/rl.md`).
 - `pam-arm rl back`: puts the object that `rl on pick` holds down where it was grasped, back along the way it was lifted.
