@@ -118,7 +118,7 @@ The servo logs of 2026-12-19/20 (`armsrv.log`) hold only the ticks at the end of
 
 Fit on all six runs (129 reads), RMSE before → after: pan 1.3 → 1.1, lift 7.7 → 4.3, elbow 7.2 → 1.6, wrist_flex 3.0 → 1.0, wrist_roll 3.4 → 2.2 ticks.
 
-`arm/calib/so101_dyn.json` is the fit on all six runs.
+`arm/calib/so101_dyn.json` is the fit on all six runs, except for wrist_roll. Those runs never turned it fast, and the fitted damping (kv 2.84) let it reach only about 500 ticks/s at full torque. On 2026-12-24 its kp, kv, friction and armature were scaled down together (kv 1.8), with the filter of `twin --slow`, on half of 94 policy runs of the real arm. On the other half the error went from 18.0 to 12.0 ticks RMS and the median of the fastest 0.1 s from 555 to 802 ticks/s (real: 782). On two keyed motions `sysid check` gives 1.25° instead of 1.58°.
 
 ## Commands for the real arm
 

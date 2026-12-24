@@ -342,6 +342,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- The wrist roll of the simulated arm can turn as fast as the real one: it stopped at about 500 ticks/s where the real one reaches 780. Its servo values are fitted again, on 94 policy runs of the real arm.
 - Learned policies, `pam-arm look` and parts of `pam-arm move` added the joint calibration twice: a policy took the hand to be 14 mm higher and 8 mm farther out than it was. With the fix three pick policies lifted the roll of tape in 15 of 15 tries on the real arm; one of them had managed 3 of 5 before.
 - `pam-arm twin` refuses a scene in which an object overlaps the resting arm or moves more than 5 mm while it settles. The object used to be pushed away at the start while the policy and the planner still took it to be where the scene file has it (`mix1` and `mix2` are such scenes).
 - `pam-arm rest` and `sweep` refuse to move while the jaws hold an object; they used to open the jaws and drop it in front of the base.
