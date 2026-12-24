@@ -284,6 +284,16 @@ fn put(id: u32, v: Vec<f32>, weight: f32) -> Vec<f32> {
     mean
 }
 
+/// 물체의 이름 벡터를 비움(두 물체가 섞인 기록을 가를 때: 덩이마다의 마스크 벡터로 다시 더한다)
+pub fn reset(id: u32) {
+    if let Some(m) = SUMS.lock().unwrap().as_mut() {
+        m.remove(&id);
+    }
+    if let Some(m) = NCOUNT.lock().unwrap().as_mut() {
+        m.remove(&id);
+    }
+}
+
 /// 물체 병합(maps::Memory::absorb): 흡수된 물체(drop)의 사진 벡터 합을 남는 물체(keep)에 더해 이름 · 구조물 · 평균을 다시 고른다
 /// (반씩 따로 잡혔다가 합쳐진 물체가 양쪽에서 본 사진 모두로 이름을 받음). 남는 물체의 검색 줄 파일은 병합 뒤 다시 계산하는 사진에서 새로 씀
 pub fn merge_ids(keep: u32, drop: u32) {

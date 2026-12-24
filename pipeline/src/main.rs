@@ -18,6 +18,7 @@ mod help;
 mod ident;
 mod align;
 mod chunks;
+mod cut;
 mod kfstore;
 mod laps;
 mod link;
@@ -3843,6 +3844,7 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
     if dets.is_some() && map_ok {
         mem.n_seg += 1;
     }
+    mem.steps = depth.sensor();
     // 이 장면의 줄인 깊이(완성 모양 시점용, 처음 필요할 때 한 번)
     let mut view_depth: Option<std::sync::Arc<Vec<f32>>> = None;
     // 진단: PAM_WATCH="x,y"(mm, 책상 위 점)이 마스크 안에 든 검출이 어느 단계에서 빠지는지 찍는다
@@ -3971,6 +3973,17 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
         };
         let on_main = std::thread::current().name() == Some("main"); // 다시 쌓기 스레드가 같은 함수를 부를 때는 빼고
         let c_up = Instant::now();
+        // 받침과 그 위의 물체를 함께 덮은 마스크: 높이로 갈라 저마다의 기록에(생김새 · 사진은 둘이 섞인 것이라 넣지 않음)
+        if let Some((top, under, step)) = mem.spans(pts) {
+            for (id, up) in [(under, false), (top, true)] {
+                let part: Vec<_> = pts.iter().filter(|p| step.above(&p.0) == up).copied().collect();
+                let id = mem.update_obs(Some(id), d.score, &part, &maps::Obs::new(&part, OBJ_SUP), *med as f32, t, 0, crop, Some(pwc), None);
+                detlog::det(mem.n_seg, id, &part);
+                ids[di] = Some(id);
+                seen.insert(id);
+            }
+            continue;
+        }
         // 이미 받은 기록이면 그 검출(가장 많이 겹친 것)과 마스크가 겹친 몫을 함께 봄
         let to = kept[di].or_else(|| {
             mem.record_of(&item(di)?, &|id| {

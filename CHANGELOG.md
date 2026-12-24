@@ -386,6 +386,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - A collision stop, a lost policy connection or the start of a policy no longer takes the squeeze off a held object: in all five such stops on the real arm the gripper load had fallen to nothing.
 - A motion request with a missing or invalid number is refused whole: that joint went to its middle before.
 - The servo server runs one motion at a time: a second request while one runs is answered `ok: false` and not started. Both ran before, the goals jumping between the two paths.
+- The map keeps an object apart from the flat thing it stands on: a roll of tape on a book of the same colour no longer becomes one large "tape" (`docs/identity.md`). Sensor depth only; with depth from a model such pairs still become one object.
 - `rl on pick` rises from rest with the jaws closed when something stands beside them: 8 of 20 blocked picks became free, without touching the neighbour.
 - Viewer: a moved object no longer stays drawn at its old place as well, after the map gave up its remembered shape and built a new one.
 - Boxes in simulated scenes had their faces inside out: the pick policies see which way a face looks and never lifted one (0 of 36, now 50 of 72).

@@ -152,6 +152,31 @@ A flat larger object (height under a quarter of its shorter side: a sheet of pap
 
 When two objects merge, the id that stays is the one of the object the gripper held most recently (`held_seq`), else the older one (`first_t`), else the one seen more often: an object carried by the arm keeps its id when it merges with a piece found at its new place.
 
+### An object standing on a flat one
+
+A roll of tape on a book of the same colour is often one mask, and once a record holds both, every later mask of either lies on that record: it does not heal by itself. The two differ in height, so with sensor depth (`Memory::steps`) records and masks are divided there (`pipeline/src/cut.rs`):
+
+- **Where to divide** (`split_at`): a height at which the points outside the upper object form a really flat face, and from which the upper object rises in a step. Seen from above in 1 cm columns, at least 80 % (`FLAT_SHARE`) of the columns outside the upper object's box have their highest point within 4 mm (`FLAT`) of that height, the flat ones cover at least 20 cm² (`FLAT_MIN`) and are at least 4 cm wide in every direction (`FACE_WIDE`; a razor's handle is not), and at least 70 % (`SHARP`) of the raised columns reach 15 mm (`STEP`) above it. A mouse or a shoe has another height in every column, the floor of a dish or pan lies inside its rim.
+- **When** (`find`): only when masks showed the upper object alone in at least 3 frames (`ALONE_N`) and in a quarter of the frames that saw the record (`ALONE_SHARE`), counted over its last 48 masks (`MARK_MAX`, 1 cm cells). This is the under-segmentation test of [MaskClustering](https://arxiv.org/abs/2401.07745) (Yan et al., CVPR 2024: a mask that masks of other views divide covers more than one object) applied to one record.
+- **The division** (`Memory::cut`): the side with more masks of its own keeps the id. Points, observation counts, galleries and name vectors of both are made again from their own masks; the fine point body goes back to the point map and both take theirs from it.
+- **Afterwards** the pair is known (`Memory::stacks`, looked for again whenever a record gained a mask). The two never merge, a mask that covers both is divided at the same height and each part goes to its own record without appearance or photo (`Memory::spans`), points that lie on the wrong side move over (`tidy`), and pieces of the lower object's face or sides that a mask had given alone join it (`join_supports`).
+
+Touching pairs that share one record ([gate.md](gate.md#pairs-kept-apart)), same masks, with the division off and on; nine scenes (`on_book`, `clutter`, `gaps`, `desk`, `mix1`, `mix2`, `ring` and the two held-out `touch_a`, `touch_b`):
+
+| depth | off | on | missing objects off → on | extra records |
+|---|---|---|---|---|
+| D435 as simulated (`depth::d435_sim` and 0.4 % noise) | 5 of 42 | 3 of 42 | 9 → 7 of 102 | unchanged (47 pieces, no ghosts) |
+| true depth | 7 of 42 | 3 of 42 | 8 → 4 of 102 | 49 → 48 pieces, no ghosts |
+| model depth | 8 of 42 | 8 of 42 | 11 of 102 | unchanged |
+
+Over the two sensor-like depths, pairs one above the other go from 6 of 18 to 1 of 18 (a crayon box standing inside a mug) and pairs side by side from 6 of 66 to 5 of 66. Boxes of one colour standing side by side a few millimetres apart, and a crayon box against a cereal box, still become one object: there is no height step between them.
+
+On saved maps of the real desk the roll of tape stood in the map as one "tape" of about 105 × 155 mm (it is 90 mm wide), because its record also held a sheet of paper; on the points of those records `split_at` finds an upper object of 85 × 92 to 86 × 96 mm.
+
+Objects that were moved (they have a body and a pose) and depth from a model are left as they are: model depth shifts by 1 to 2 cm from frame to frame, so the top of a book does not add up to one height.
+
+`PAM_DETS=<file>` writes which record every mask went into and every merge and division; `pam-arm check <scene> <memory> --dets <file>` then says for each pair in one record whether one mask covered both, a mask joined the wrong record, or two records were merged ([gate.md](gate.md#pairs-kept-apart)).
+
 Two objects whose raw point cells (6 mm) are more than 3 cm apart (`GAP_ANY`) never merge, and the surface and touching rules need a pair of raw cells within 1 cm (`GAP_TOUCH`): the coarse support cells (2 cm) of young objects reach a neighbouring cell, so a blue bottle cap and a blue box 45 mm apart looked touching (contact 1.00) and merged into one 147 mm object.
 
 A `carried` or `gone` object takes part in no merge: only the moved-object link, which checks the gallery, brings it back. A plain merge revived the carried blue mug's entry with the white mug a person had put in its place (moved_swap).

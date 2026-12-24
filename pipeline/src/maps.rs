@@ -773,9 +773,25 @@ pub struct Obj {
     pub mesh_hist: std::sync::Arc<std::sync::Mutex<infer::mesh::Hist>>,
     /// 지난 실행 기억에서 읽어 온 물체: 다시 볼 때까지 확인 전(unconfirmed). 사진 · 모양 · 메시 파일은 새로 낼 때까지 옛 것(view.json 항목)을 그대로 씀
     pub restored: Option<std::sync::Arc<serde_json::Value>>,
+    /// 최근 마스크들(칸 · 생김새, 최대 [`crate::cut::MARK_MAX`]): 두 물체가 한 기록이 됐는지 봄. 움직인 물체에는 두지 않는다
+    marks: Vec<crate::cut::Mark>,
+    /// 지난 검사 뒤 마스크가 더해짐
+    marked: bool,
 }
 
 impl Obj {
+    /// 장면 stamp(분할 장면 seg)에 카메라 cam 에서 자리 c · 크기 ext 로 처음 본 빈 물체
+    fn new(id: u32, c: V3, ext: V3, stamp: f64, seg: u32, cam: Option<V3>) -> Obj {
+        Obj {
+            id, score: 0.0, n_obs: 0, first_pos: c, pos: c,
+            extent: ext, last_seen: stamp, first_t: stamp, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_by: "", moving: None, known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
+            crop: None, crop_area: 0, crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: seg, segs: vec![], nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
+            mdirty: true, solid: Default::default(), span: Default::default(), gallery: vec![], gcell: gcell(&c), look_seg: 0, seen_c: c, seen_t: stamp,
+            views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), restored: None,
+            marks: vec![], marked: false,
+        }
+    }
+
     /// 책상 위에 없음: 사라짐(gone) 또는 사람이 들고 감(carried). 짝짓기 · 병합 · 빈 자리 판정 · 잡기 후보에서 빠진다
     pub fn off_desk(&self) -> bool {
         self.state == "gone" || self.state == "carried"
@@ -972,11 +988,15 @@ pub struct Memory {
     pub desk: Option<Vec<f32>>,
     /// 집게가 물체를 쥔 횟수(쥘 때마다 하나씩, Obj::held_seq)
     pub hold_seq: u64,
+    /// 납작한 받침에 올라선 짝: (위 id, 받침 id, 가르는 자리)
+    stacks: Vec<(u32, u32, crate::cut::Step)>,
+    /// 받침과 그 위의 물체를 높이로 가르나: 센서 깊이만. 깊이 모델은 장마다 높이가 1–2 cm 씩 달라 받침의 윗면이 한 높이로 모이지 않는다
+    pub steps: bool,
 }
 
 impl Memory {
     pub fn new(vox: f64, sup: f64) -> Memory {
-        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), bare: FastMap::default(), fast_gone: FastSet::default(), vacated: vec![], clock: 0.0, settled: false, owns: vec![], now: 0.0, intr_bg: None, desk: None, hold_seq: 0 }
+        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), bare: FastMap::default(), fast_gone: FastSet::default(), vacated: vec![], clock: 0.0, settled: false, owns: vec![], now: 0.0, intr_bg: None, desk: None, hold_seq: 0, stacks: vec![], steps: true }
     }
 
     /// objs 자리가 바뀐 뒤(지우기) id → 자리 표를 다시
@@ -1132,13 +1152,7 @@ impl Memory {
             None => {
                 let id = self.next;
                 let g = gcell(&c);
-                self.objs.push(Obj {
-                    id, score: 0.0, n_obs: 0, first_pos: c, pos: c,
-                    extent: ext, last_seen: stamp, first_t: stamp, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_by: "", moving: None, known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
-                    crop: None, crop_area: 0, crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![], nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
-                    mdirty: true, solid: Default::default(), span: Default::default(), gallery: vec![], gcell: g, look_seg: 0, seen_c: c, seen_t: stamp,
-                    views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), restored: None,
-                });
+                self.objs.push(Obj::new(id, c, ext, stamp, self.n_seg, cam));
                 self.centers.add(g, id);
                 self.at.insert(id, (self.objs.len() - 1) as u32);
                 self.next += 1;
@@ -1246,6 +1260,14 @@ impl Memory {
         if let Some(s) = span {
             let _ = o.span.set(s);
         }
+        // 마스크 남기기: 한 기록이 된 두 물체를 가르는 증거([`crate::cut`])
+        if o.body.is_none() {
+            let dir = cam.map_or([0.0; 3], |cp| view_dir(&cp, &c));
+            let rec = look.and_then(|l| Some(Rec { proto: l.proto.clone()?, sig: l.sig.clone(), dir, jaw: l.jaw, px: l.px, z: Default::default() }));
+            add_marks(o, vec![crate::cut::Mark::new(ns, pts, rec)]);
+        } else {
+            o.marks.clear();
+        }
         // 생김새 기록: 집게가 많이 가리지 않은 넉넉한 마스크이고, 지금 기록들과 다른 시점(모든 코사인 < GALLERY_NEW_COS)일 때만.
         // 기록이 하나도 없으면 작은 마스크라도 하나는 둔다(작게만 보인 물체 · 조각도 옮김 잇기 · 병합에 생김새가 있게; 나중에 나은 기록이 바꿈)
         if let Some(l) = look
@@ -1301,7 +1323,7 @@ impl Memory {
             if !near_enough(a, b) {
                 continue;
             }
-            if !same_thing(a, b, self.vox) {
+            if self.stacked(a.id, b.id) || !same_thing(a, b, self.vox) {
                 continue;
             }
             common::info!("merge(obs): #{}({} 회) + #{}({} 회) 칸 {} · {}, 생김새 {}", a.id, a.n_obs, b.id, b.n_obs, a.support.len(), b.support.len(),
@@ -1394,7 +1416,7 @@ impl Memory {
             id, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", moving: None, known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
             crop: None, crop_area: 0, crop_ver: 0, dirty: true, stamp: 1, n_pts: pts.len(), crop_saved: 0, cells_saved: pts.len(), saved_t: 0.0, last_seg: RESTORED_SEGS[APART_N - 1], segs: RESTORED_SEGS.to_vec(), nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
             mdirty: true, solid: Default::default(), span: Default::default(), gallery, gcell: g, look_seg: RESTORED_SEGS[APART_N - 1], seen_c: pos, seen_t: 0.0,
-            views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), restored: Some(std::sync::Arc::new(saved)),
+            views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), restored: Some(std::sync::Arc::new(saved)), marks: vec![], marked: false,
         });
         for k in support.keys() {
             self.index.add(*k, id);
@@ -1932,9 +1954,218 @@ impl Memory {
     /// 바뀐 물체(mdirty: 점 추가 · 사진 벡터 도착 · 상태 · 위치 변화)와 그 이웃만 본다 — 안 바뀐 두 물체는 지난번에 안 맞았으면 지금도 안 맞는다.
     /// 합친 뒤 사라진 물체와 새로 생긴 닮은 물체를 옮겨짐으로 잇는다([`Memory::link_moved`]). 반환: 합친 수
     pub fn merge_pass(&mut self) -> usize {
+        self.cut_pass();
         let n = self.merge_dirty();
         self.link_moved();
         n
+    }
+
+    /// 받침과 그 위의 물체가 한 기록이 된 것을 가르고([`crate::cut::find`]), 올라선 짝(위 id, 받침 id, 가르는 자리)을 다시 적음: 마스크가 더해진
+    /// 가만히 있는 물체마다. 반환: 새로 난 물체 수
+    fn cut_pass(&mut self) -> usize {
+        if !self.steps {
+            return 0;
+        }
+        let still = |o: &Obj| !o.off_desk() && o.body.is_none() && o.carry.is_none() && o.settle.is_none();
+        let due: Vec<usize> = (0..self.objs.len()).filter(|&i| std::mem::take(&mut self.objs[i].marked) && still(&self.objs[i])).collect();
+        if due.is_empty() {
+            return 0;
+        }
+        let this = &*self;
+        let cuts = common::rt::each(due.len(), 1, |q| crate::cut::find(&this.objs[due[q]].marks, &this.points(due[q])));
+        let mut n = 0;
+        for (i, c) in due.into_iter().zip(cuts) {
+            if let Some((step, of)) = c {
+                self.cut(i, step, &of);
+                n += 1;
+            }
+        }
+        self.stacks = self.find_stacks();
+        for (t, u, s) in self.stacks.clone() {
+            self.tidy(t, u, &s);
+        }
+        while self.join_supports() {
+            self.stacks = self.find_stacks();
+        }
+        n
+    }
+
+    /// 올라선 짝의 섞인 점을 제 기록으로: 받침 기록에 든 위의 것 점은 위로, 위 기록에 든 받침 면 아래 점은 받침으로
+    fn tidy(&mut self, t: u32, u: u32, s: &crate::cut::Step) {
+        for (from, to, up) in [(u, t, true), (t, u, false)] {
+            let (Some(&i), Some(&j)) = (self.at.get(&from), self.at.get(&to)) else { return };
+            let (i, j) = (i as usize, j as usize);
+            if self.objs[i].body.is_some() || self.objs[j].body.is_some() {
+                return;
+            }
+            let go: Vec<(u64, OV)> = self.objs[i].cells.iter().filter(|(_, v)| { let p = mean(v); if up { s.above(&p) } else { p[2] <= s.z } }).map(|(k, v)| (*k, v.clone())).collect();
+            // 몇 칸 안 되는 잡음은 그대로, 거의 다 옮기게 되면 짝을 잘못 본 것
+            if go.len() < TIDY_MIN || go.len() * 2 > self.objs[i].cells.len() {
+                continue;
+            }
+            let sup = self.sup;
+            let seen: FastMap<u64, u32> = go.iter().map(|(_, v)| key(&mean(v), sup)).map(|k| (k, self.objs[i].support.get(&k).copied().unwrap_or(1))).collect();
+            let from = &mut self.objs[i];
+            let cells = std::sync::Arc::make_mut(&mut from.cells);
+            go.iter().for_each(|(k, _)| { cells.remove(k); });
+            let left: FastSet<u64> = cells.values().map(|v| key(&mean(v), sup)).collect();
+            for k in seen.keys().filter(|k| !left.contains(k)) {
+                if from.support.remove(k).is_some() {
+                    self.index.remove(*k, from.id);
+                }
+            }
+            (from.dirty, from.cells_saved, from.shape_asked) = (true, 0, 0);
+            from.changed();
+            let to = &mut self.objs[j];
+            let cells = std::sync::Arc::make_mut(&mut to.cells);
+            go.iter().for_each(|(k, v)| put_cell(cells, *k, v));
+            for (k, n) in seen {
+                if to.support.insert(k, n.max(to.support.get(&k).copied().unwrap_or(0))).is_none() {
+                    self.index.add(k, to.id);
+                }
+            }
+            to.dirty = true;
+            to.changed();
+            self.refresh(i);
+            self.refresh(j);
+        }
+    }
+
+    /// 받침의 다른 조각을 받침에: 위의 물체가 가려 따로 잡힌 책의 윗면 조각 · 옆면. 받침에 닿고, 윗면보다 높지 않으며, 점이 윗면 높이에 있거나
+    /// 받침의 가로 상자 안에 든다. 합쳤으면 참
+    fn join_supports(&mut self) -> bool {
+        let pair = self.stacks.iter().find_map(|(t, u, s)| {
+            let a = &self.objs[*self.at.get(u)? as usize];
+            self.objs.iter().find(|x| {
+                if x.id == *t || x.id == *u || x.off_desk() || x.carry.is_some() || x.body.is_some() || a.body.is_some() || self.stacks.iter().any(|q| q.1 == *u && q.0 == x.id) || raw_gap(a, x, self.vox) > GAP_TOUCH {
+                    return false;
+                }
+                let share = |f: &dyn Fn(&V3) -> bool| x.cells.values().filter(|v| f(&mean(v))).count() as f64 / x.cells.len().max(1) as f64;
+                let inside = |p: &V3| (0..2).all(|k| (p[k] - a.pos[k]).abs() <= a.extent[k] / 2.0 + self.vox);
+                let look = look_cos(a, x);
+                // 다른 물체를 받치고 있는 것은 제 받침
+                self.stacks.iter().all(|q| q.1 != x.id || self.stacks.iter().any(|r| (r.0, r.1) == (q.0, *u)))
+                    && share(&|p| p[2] <= s.z + crate::cut::BAND) >= FACE_IN
+                    && (share(&inside) >= FACE_IN && look.is_none_or(|c| c >= SAME_COS) || share(&|p| (p[2] - s.z).abs() <= crate::cut::BAND) >= FACE_IN && (look.is_some_and(|c| c >= RIM_COS) || self.stacks.iter().any(|q| (q.0, q.1) == (*t, x.id))))
+                    && cells_within(a, x, self.vox, GAP_TOUCH)
+                    && within(&union_ext(a, x), PIECE_MAX)
+            }).map(|x| (*u, x.id))
+        });
+        let Some((a, b)) = pair else { return false };
+        let (i, j) = (self.at[&a] as usize, self.at[&b] as usize);
+        let (keep, drop) = if keeps_id(&self.objs[i], &self.objs[j]) { (i, j) } else { (j, i) };
+        common::info!("merge(support): #{} + #{}", self.objs[keep].id, self.objs[drop].id);
+        self.absorb(keep, drop);
+        self.objs.remove(drop);
+        self.reseat();
+        self.merged += 1;
+        true
+    }
+
+    /// 물체 i 의 점(칸 평균)
+    fn points(&self, i: usize) -> Vec<V3> {
+        self.objs[i].cells.values().map(mean).collect()
+    }
+
+    /// 받침이 될 만큼 넓은 물체마다 그 위에 올라선 물체
+    fn find_stacks(&self) -> Vec<(u32, u32, crate::cut::Step)> {
+        let live = |o: &Obj| !o.off_desk() && o.carry.is_none();
+        let mut out = vec![];
+        for (u, a) in self.objs.iter().enumerate().filter(|(_, o)| live(o) && o.extent[0].min(o.extent[1]) >= STACK_WIDE) {
+            for (t, b) in self.objs.iter().enumerate().filter(|(t, o)| *t != u && live(o)) {
+                let over = (0..2).all(|k| (a.pos[k] - b.pos[k]).abs() <= a.extent[k] / 2.0) && b.pos[2] + b.extent[2] / 2.0 > a.pos[2] + a.extent[2] / 2.0;
+                if over && let Some(s) = crate::cut::stands(&self.points(t), &self.points(u)) {
+                    out.push((b.id, a.id, s));
+                }
+            }
+        }
+        out
+    }
+
+    /// 하나가 다른 하나 위에 올라선 짝인가
+    fn stacked(&self, a: u32, b: u32) -> bool {
+        self.stacks.iter().any(|s| (s.0, s.1) == (a, b) || (s.0, s.1) == (b, a))
+    }
+
+    /// 마스크 하나가 받침과 그 위의 물체를 함께 덮었으면 가르는 자리: 이미 따로 아는 짝의 두 기록을 다 덮을 때만. 돌려줌: (위 id, 받침 id, 자리)
+    pub fn spans(&self, pts: &[(V3, [u8; 3])]) -> Option<(u32, u32, crate::cut::Step)> {
+        // 쥐었거나 떠난 물체는 이제 그 자리에 없다
+        let here = |id: &u32| self.at.get(id).map(|&i| &self.objs[i as usize]).is_some_and(|o| !o.off_desk() && o.carry.is_none());
+        self.stacks.iter().filter(|(t, u, _)| here(t) && here(u)).find(|(t, u, s)| {
+            let up = pts.iter().filter(|p| s.above(&p.0)).count();
+            let on = |id: &u32| self.at.get(id).map_or(0, |&i| pts.iter().filter(|p| self.objs[i as usize].support.contains_key(&key(&p.0, self.sup))).count());
+            let part = STACK_PART * pts.len() as f64;
+            up as f64 >= part && (pts.len() - up) as f64 >= part && on(t) as f64 >= part && on(u) as f64 >= part
+        }).copied()
+    }
+
+    /// 물체 i 를 둘로: 혼자 덮인 마스크가 많은 쪽이 번호를 지니고, 다른 쪽은 새 물체. 칸 · 관측 수 · 생김새 · 이름 벡터를 저마다의 마스크에서 다시 낸다
+    fn cut(&mut self, i: usize, step: crate::cut::Step, of: &[Option<bool>]) {
+        let (sup, id, t) = (self.sup, self.next, self.objs[i].last_seen);
+        self.next += 1;
+        let stay = of.iter().filter(|m| **m == Some(true)).count() >= of.iter().filter(|m| **m == Some(false)).count();
+        let o = &mut self.objs[i];
+        let mut b = Obj::new(id, o.pos, o.extent, o.first_t, self.n_seg, o.present_cam);
+        let old = std::mem::take(&mut o.cells);
+        let support = std::mem::take(&mut o.support);
+        let marks = std::mem::take(&mut o.marks);
+        for k in support.keys() {
+            self.index.remove(*k, o.id);
+        }
+        let n_obs = o.n_obs;
+        crate::embed::reset(o.id);
+        for (x, s) in [(&mut *o, stay), (&mut b, !stay)] {
+            let cells: FastMap<u64, OV> = old.iter().filter(|v| step.above(&mean(v.1)) == s).map(|(k, v)| (*k, v.clone())).collect();
+            for v in cells.values() {
+                let k = key(&mean(v), sup);
+                x.support.entry(k).or_insert_with(|| support.get(&k).copied().unwrap_or(1));
+            }
+            x.cells = std::sync::Arc::new(cells);
+            x.marks = marks.iter().zip(of).filter(|m| *m.1 == Some(s)).map(|m| m.0.clone()).collect();
+            // 혼자 덮인 마스크가 없는 쪽은 함께 덮은 마스크의 생김새로
+            let alone = x.marks.iter().any(|m| m.look.is_some());
+            let looks = marks.iter().zip(of).filter(|m| if alone { *m.1 == Some(s) } else { m.1.is_none() }).filter_map(|m| m.0.look.as_ref());
+            x.gallery.clear();
+            for r in looks.filter(|r| r.jaw < crate::ident::JAW_MAX) {
+                if r.px >= GALLERY_MIN_PX || x.gallery.is_empty() {
+                    add_recs(&mut x.gallery, vec![r.clone()]);
+                }
+                if let Some(v) = &r.sig {
+                    crate::embed::add(x.id, v, r.px as f32 * (1.0 - r.jaw));
+                }
+            }
+            // 관측 수: 이쪽을 덮은 마스크(함께 덮은 것까지)의 몫만큼
+            x.n_obs = ((n_obs as f64 * of.iter().filter(|m| **m != Some(!s)).count() as f64 / marks.len().max(1) as f64).round() as u32).max(1);
+            x.segs = x.marks.iter().map(|m| m.seg).collect();
+            x.segs.dedup();
+            x.nested.clear();
+            (x.desk_sum, x.desk_n, x.desk_hi) = (0.0, 0, 0);
+            // 사진 · 완성 모양은 둘이 함께 든 것: 다음 관측에서 새로
+            x.crop_area = 0;
+            (x.shape, x.shape_asked, x.shape_top) = (None, 0, 0.0);
+            x.shape_stamp += 1;
+            x.free.clear();
+            x.dirty = true;
+            x.cells_saved = 0;
+            x.changed();
+        }
+        (b.score, b.state, b.last_seen, b.seen_t, b.crop) = (o.score, "seen", t, t, o.crop.clone());
+        (b.last_seg, b.look_seg) = (b.segs.last().copied().unwrap_or(0), b.segs.last().copied().unwrap_or(0));
+        b.crop_ver = 1;
+        for x in [&*o, &b] {
+            x.support.keys().for_each(|k| self.index.add(*k, x.id));
+        }
+        // 몸(촘촘한 점)은 점 지도에 돌려주고 두 물체가 저마다 다시 넘겨받음
+        self.owns.push(crate::owned::Own::Forget { id: o.id, back: Some(o.pose) });
+        self.centers.add(b.gcell, id);
+        self.objs.push(b);
+        self.at.insert(id, (self.objs.len() - 1) as u32);
+        let j = self.objs.len() - 1;
+        self.refresh(i);
+        self.refresh(j);
+        let (a, b) = (&self.objs[i], &self.objs[j]);
+        crate::detlog::cut(self.n_seg, a.id, b.id, b.cells.values().map(mean));
+        common::info!("cut: #{} {:?} {:?} 에서 #{} {:?} {:?} 를 가름", a.id, a.pos.map(|x| (x * 1000.0).round()), a.extent.map(|x| (x * 1000.0).round()), b.id, b.pos.map(|x| (x * 1000.0).round()), b.extent.map(|x| (x * 1000.0).round()));
     }
 
     /// 시험용 merge_pass: look 이 물체 번호 → 생김새(등뼈 프로토타입, 길이 1). 지금 기록 하나뿐인 생김새와 다르면 바꾸고 병합 검사 대상으로
@@ -2000,7 +2231,7 @@ impl Memory {
                             continue;
                         }
                         let b = &this.objs[j];
-                        if near_enough(a, b) && same_thing(a, b, this.vox) {
+                        if near_enough(a, b) && !this.stacked(a.id, b.id) && same_thing(a, b, this.vox) {
                             out.push((i.min(j), i.max(j)));
                         }
                     }
@@ -2130,6 +2361,10 @@ impl Memory {
         // 흡수된 물체를 본 사진 벡터도 남는 물체의 이름에(따로 잡혔던 반쪽 몫까지)
         crate::embed::merge_ids(a.id, b.id);
         add_recs(&mut a.gallery, std::mem::take(&mut b.gallery));
+        if a.body.is_none() && b.body.is_none() {
+            let more = std::mem::take(&mut b.marks);
+            add_marks(a, more);
+        }
         // 시점: 방향이 다른 것만 더하고, 완성 모양은 합친 점으로 다시(그때까지는 남는 쪽 모양)
         for v in std::mem::take(&mut b.views) {
             if a.views.len() < SHAPE_VIEWS && a.views.iter().all(|w| crate::geom::dot(&w.dir, &v.dir) < SHAPE_VIEW_COS) {
@@ -2731,6 +2966,13 @@ fn carve_cells(o: &mut Obj, del: &[u64], index: &mut KeyIndex, vox: f64, sup: f6
     o.changed();
 }
 
+/// 받침으로 보는 물체의 가장 짧은 가로 폭(m) · 함께 덮은 마스크에서 두 쪽 저마다의 점 몫 하한
+const STACK_WIDE: f64 = 0.05;
+const STACK_PART: f64 = 0.1;
+/// 올라선 짝 사이에서 옮길 섞인 칸 수 하한 · 받침의 조각으로 볼 때 윗면 높이 · 가로 상자에 든 점의 몫 하한
+const TIDY_MIN: usize = 8;
+const FACE_IN: f64 = 0.8;
+
 /// 읽어 온 물체가 함께 가진 장면 번호(APART_N 개): 지난 실행에서 따로 남은 물체끼리는 다시 합치지 않는다
 const RESTORED_SEGS: [u32; APART_N] = [1, 2];
 
@@ -2930,6 +3172,15 @@ fn best_rec(a: &Obj, b: &Obj) -> Option<(f32, usize)> {
     best
 }
 
+/// 마스크 more 를 물체에 더함(장면 차례, 최근 것만 남김)
+fn add_marks(o: &mut Obj, more: Vec<crate::cut::Mark>) {
+    o.marked |= !more.is_empty();
+    o.marks.extend(more);
+    o.marks.sort_by_key(|m| m.seg);
+    let n = o.marks.len();
+    o.marks.drain(..n.saturating_sub(crate::cut::MARK_MAX));
+}
+
 /// 기록 more 를 dst 에 더함: 지금 기록들과 다른 시점(모든 코사인 < GALLERY_NEW_COS)이면 새 기록, 같은 시점이면 질이 나을 때 그 기록과 바꿈. 가득 차면 질이 가장 낮은 기록
 /// (집게에 가린 몫이 크고 마스크가 작은 것)보다 나을 때 그것과 바꿈
 fn add_recs(dst: &mut Vec<Rec>, more: Vec<Rec>) {
@@ -3114,7 +3365,7 @@ fn shape_cover(a: &Obj, b: &Obj) -> Option<f32> {
 }
 
 /// 굵은 칸 키의 이웃(칸 d 만큼 옮긴 키)
-fn nbr(k: u64, d: [i64; 3]) -> u64 {
+pub fn nbr(k: u64, d: [i64; 3]) -> u64 {
     let f = |s: u32, dv: i64| ((((k >> s) & 0x1F_FFFF) as i64 + dv) as u64) & 0x1F_FFFF;
     (f(42, d[0]) << 42) | (f(21, d[1]) << 21) | f(0, d[2])
 }
@@ -5060,6 +5311,51 @@ mod tests {
         // 병뚜껑을 5 mm 옆에서 다시 본 검출은 같은 물체
         let cap2 = cap_pts([0.258, -0.005, 0.0065], 0.034, 0.013, [30, 120, 220]);
         assert_eq!(m.update(0.9, &cap2, 0.3, 2.0, 1, crop, None, Some(&hint)), a);
+    }
+
+    /// 흰 책 위의 흰 테이프: 함께 덮은 마스크로 한 기록이 됐어도, 테이프만 덮은 마스크가 몇 장 나오면 둘로 갈리고 그 뒤의 함께 덮은 마스크도 저마다의 기록에
+    fn book_and_roll() -> (Vec<(V3, [u8; 3])>, Vec<(V3, [u8; 3])>) {
+        let book: Vec<_> = box_surface([0.30, 0.10, 0.014], [0.19, 0.18, 0.028]).into_iter().filter(|p| (p.0[0] - 0.30).hypot(p.0[1] - 0.10) > 0.046).collect();
+        let roll = (0..180).flat_map(|i| (0..26).map(move |z| { let a = i as f64 * 0.0349; ([0.30 + 0.045 * a.cos(), 0.10 + 0.045 * a.sin(), 0.028 + z as f64 * 0.002], [230u8; 3]) })).collect();
+        (book, roll)
+    }
+
+    #[test]
+    fn a_roll_and_the_book_under_it_become_two_records() {
+        let (book, roll) = book_and_roll();
+        let both: Vec<_> = book.iter().chain(&roll).copied().collect();
+        let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
+        for sensor in [true, false] {
+            let mut m = Memory::new(0.006, 0.02);
+            m.steps = sensor;
+            let mut id = None;
+            for (i, p) in [&both, &both, &both, &roll, &roll, &roll, &roll].into_iter().enumerate() {
+                m.n_seg += 1;
+                id = Some(m.update_obs(id, 0.9, p, &Obs::new(p, m.sup), 0.3, i as f64, 1, crop, None, None));
+            }
+            assert_eq!(m.objs.len(), 1);
+            m.merge_pass();
+            if !sensor {
+                assert_eq!(m.objs.len(), 1, "모델 깊이에서는 가르지 않음");
+                continue;
+            }
+            assert_eq!(m.objs.len(), 2);
+            check_index(&m);
+            let wide = |o: &Obj| o.extent[0].max(o.extent[1]);
+            assert!(m.objs[0].id == id.unwrap() && (0.07..0.10).contains(&wide(&m.objs[0])) && wide(&m.objs[1]) > 0.15, "{:?} {:?}", m.objs[0].extent, m.objs[1].extent);
+            let (t, u, s) = m.spans(&both).expect("함께 덮은 마스크를 알아봄");
+            assert_eq!((t, u), (m.objs[0].id, m.objs[1].id));
+            assert!(m.spans(&roll).is_none() && m.spans(&book).is_none());
+            for (to, up) in [(u, false), (t, true)] {
+                let part: Vec<_> = both.iter().filter(|p| s.above(&p.0) == up).copied().collect();
+                m.update_obs(Some(to), 0.9, &part, &Obs::new(&part, m.sup), 0.3, 9.0, 0, crop, None, None);
+            }
+            m.merge_pass();
+            assert_eq!(m.objs.len(), 2, "다시 합쳐지지 않음");
+            check_index(&m);
+            m.hold(t, HERE);
+            assert!(m.spans(&both).is_none(), "집게가 든 테이프는 그 자리에 없음");
+        }
     }
 
     #[test]
