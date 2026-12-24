@@ -1,6 +1,6 @@
 # Agent commands
 
-JSON commands for an agent such as Claude Code: what is on the desk, and whether the arm can pick an object without touching anything. They run on the PC and never move the arm, except the five for the real arm: `sweep --go`, `move --go`, `touch --go`, `rest` and `grip-cal`. The project skill `.claude/skills/pam-sim/SKILL.md` gives Claude Code the same loop in short.
+JSON commands for an agent such as Claude Code: what is on the desk, and whether the arm can pick an object without touching anything. They run on the PC and never move the arm, except those for the real arm: `sweep --go`, `move --go`, `seq --go`, `rl on … --go`, `look --go`, `touch --go`, `rest` and `grip-cal`. The project skill `.claude/skills/pam-sim/SKILL.md` gives Claude Code the same loop in short.
 
 Coordinates are the arm base frame in mm: x forward, y left, z up. The desk top is at z = −15. Angles are in degrees. Every command prints one line of JSON.
 
@@ -144,6 +144,35 @@ How often it works: on 2026-12-22, 45 moves with `--go` (a tape roll and a flat 
 `grip-cal` measures where the empty gripper stops (it drifts from day to day; `move` tells a held object from nothing by it). Run it once a day, with nothing in the jaws.
 
 `touch` measures the height of the bare desk at one place by the joints: the closed fingertips go down onto it, press a few millimetres and come back to rest in one motion. They go up to 15 mm below the desk of the model; `touch.touched` says whether something stopped them and `touch.desk_mm` at what height (0 = the desk of the model). On the twin arm, whose desk is exactly at 0, it reads 0.7 to 2.2 mm, so compare places with each other and with the twin rather than trusting one number.
+
+## Several things in a row
+
+```
+pam-arm seq "<step>; <step>; …" [--mem <memory folder>] [--arm host:port] [--go]
+```
+
+One call does the whole list; the agent is asked again only when a step fails. Places are millimetres from the arm's base, heights are above the desk.
+
+| step | what the arm does |
+|---|---|
+| `pick <object>` | grasps it with the learned policy, up to three tries |
+| `grab <object>` | closes the jaws on it from straight above across its short side, without the policy (a handle); when one way is blocked it tries the hand turned otherwise |
+| `place <x> <y>` · `place on <object>` | puts the held object down with the middle of its bottom there, lets go and backs off |
+| `go <x> <y> <z>` · `go by <dx> <dy> <dz>` | fingertips to a point, or that far from where they are; with something in the jaws in a straight line, so it pulls |
+| `push <x> <y> <z> to <x> <y> <z>` | closed fingertips push from the first point to the second |
+| `press <object>` | pushes the middle of its top down and comes back up (a button) |
+| `open` · `close` · `rest` | `open` with something in the jaws lets go and backs off upwards |
+
+```
+pam-arm seq "pick O3; place on O7; pick cup; place 220 -60; rest" --go
+pam-arm seq "grab drawer.handle; go by -70 0 0; open; rest" --go
+```
+
+Before anything moves every step is checked for reach; the way of each step is checked against the map before it starts, with the held object in the jaws and moved objects at their new places. Hand steps that follow each other go to the servo server as one motion, without a stop between them; before and after `pick`, `grab` and `rest` the arm stands still for a moment. A failure answers `step`, `did`, `why` and `holding`, and the arm stays where it is with the torque on. The map is not looked at again on the way: a step that needs to know where something ended up has to come in the next call.
+
+On the twin arm (`--slow`), one run each: drawers of three frictions opened 52 to 58 mm for 65 to 70 mm asked and stayed open, one was pushed shut again, buttons of three springs went down fully.
+
+"Pick the first object, place it on a flat box, rest" on 31 scenes with one object and the box, one run each: 19 end with the object on the box (3 to 41 mm from its middle, 11 mm in the median) after 12 to 14 s in all, from rest to rest. In 8 the policy did not lift the object, in one the arm was blocked while it placed, in three the arm could not rest or the object fell beside the box.
 
 ## Pick plan
 

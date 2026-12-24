@@ -71,7 +71,7 @@ fn one(j: &Job, nets: &[(String, Vec<u8>)], place: Option<&[u8]>, robot_xml: &Pa
     if r["ok"] != true {
         told.push(format!("rehearsal: {}", rule(r["why"].as_str().unwrap_or(""))));
     }
-    let mut tries = crate::rl::climbs(&start);
+    let mut tries = crate::rl::climbs_clear(&mut check, p.robot(), &start);
     tries.iter_mut().for_each(|w| w.push(home));
     let mut ways = tries[0].clone();
     let mut no = None;
@@ -117,6 +117,7 @@ fn one(j: &Job, nets: &[(String, Vec<u8>)], place: Option<&[u8]>, robot_xml: &Pa
     }
     let n = objs.len();
     let before = ps.moved(0);
+    let beside = (1..n).map(|i| ps.moved(i)).fold(0.0, f64::max);
     let (p1, _) = arm.read().ok_or("no joints")?;
     let mut q_prev = model_q(p.robot(), &p1.map(f64::from));
     p.begin(&q_prev);
@@ -185,7 +186,7 @@ fn one(j: &Job, nets: &[(String, Vec<u8>)], place: Option<&[u8]>, robot_xml: &Pa
     let mm = |x: f64| (x * 1e3).round();
     motion::CLOCK.set(None);
     Ok(json!({"scene": j.scene.file_stem().map(|s| s.to_string_lossy()), "weights": nets[j.weights].0, "near": j.near, "lifted": if onto.is_some() { put } else { ps.rise(0) > UP }, "picked": placing.is_some() || onto.is_none() && done.is_some(), "off_mm": off.map(mm), "rise_mm": mm(ps.rise(0)),
-        "s": done, "hit_mm": mm(hit), "pushed_before_mm": mm(before), "hit": hit > HIT, "rules": told}))
+        "s": done, "hit_mm": mm(hit), "pushed_before_mm": mm(before), "beside_before_mm": mm(beside), "hit": hit > HIT, "rules": told}))
 }
 
 pub fn run(v: &[String], robot_xml: &Path) -> Result<Value, String> {

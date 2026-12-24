@@ -454,6 +454,21 @@ pub fn run(v: &[String], robot_xml: &Path) -> i32 {
     i32::from(r["ok"] == false)
 }
 
+/// 다른 명령의 한 단계로 집기(seq.rs): `rl on pick` 과 같은 인자, 빈손이면 다시 보고 집는다
+pub(crate) fn pick(v: &[String], robot_xml: &Path) -> Result<Value, String> {
+    if let Ok(a) = ArmAddr::from_args(v, REAL_ARM) {
+        let _ = DIR.set(dir_of(&a));
+    }
+    again(v, |v| on(v, robot_xml), |v| crate::look::job(v, robot_xml))
+}
+
+/// 집기의 답에서, 물체를 문 순간의 관절(틱)
+pub(crate) fn bite(r: &Value) -> Option<[f64; 6]> {
+    let text = std::fs::read_to_string(r["trace"].as_str()?).ok()?;
+    let row = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|r| r["grip"].as_str().is_some_and(|g| g != "free"))?;
+    row["read"].as_array()?.iter().filter_map(Value::as_f64).collect::<Vec<_>>().try_into().ok()
+}
+
 fn off() -> Value {
     if status()["on"] != true {
         return json!({"ok": true, "on": false});
@@ -506,7 +521,7 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     };
     let mut check = Check::new(&robot, robot_xml, &objs)?;
     // 쉬는 자세나 낮은 자세면 먼저 든다. 막히면 더 높은 자세를 거친다
-    let mut tries = climbs(&start);
+    let mut tries = climbs_clear(&mut check, &robot, &start);
     let high = robot.tcp(&model_q(&robot, &start)).p[2] > kin::DESK_Z + LIFT / 1e3;
     if high {
         tries.insert(0, vec![]);
@@ -621,7 +636,26 @@ fn place_plan(p: &mut dyn Policy, check: &mut Check, at: [f64; 6], secs: f64, he
 pub(crate) fn climbs(start: &[f64; 6]) -> Vec<Vec<Way>> {
     let to = |w: [f64; 6]| -> Way { ("up", std::array::from_fn(|i| if i == 5 { start[5] } else { w[i] })) };
     let straight: Way = ("up", [start[0], UP[1], UP[2], start[3], start[4], start[5]]);
-    vec![vec![to(UP)], vec![to(UP), to(HOVER)], vec![straight, to(UP)]]
+    // 턱 옆에 물체가 붙어 있으면 그 자리에서 오므리고, 접은 채 위로 든 뒤에 편다
+    let shut = |w: [f64; 6]| -> Way { ("up", [w[0], w[1], w[2], w[3], w[4], start[5].min(kin::GRIP_EMPTY_TICK)]) };
+    let fold = [start[0], UP[1], start[2] - 40.0, start[3] - 250.0, start[4], 0.0];
+    vec![vec![to(UP)], vec![to(UP), to(HOVER)], vec![straight, to(UP)], vec![shut(*start), shut(straight.1), shut(UP)], vec![shut(*start), shut(fold), shut(UP)]]
+}
+
+/// [`climbs`] 를, 쉬는 턱 바로 옆 물체까지 피하는 것부터. 보통 검사는 그 물체를 첫 구간에서 빼는데(지도의 물체는 실제보다 커서 늘 닿는다),
+/// 그렇게 통과한 42 판 가운데 11 판이 물리에서 옆 물체를 13–25 mm 밀었다
+pub(crate) fn climbs_clear(check: &mut Check, robot: &Robot, start: &[f64; 6]) -> Vec<Vec<Way>> {
+    let near = std::mem::replace(&mut check.near, -1);
+    let mut all: Vec<(bool, Vec<Way>)> = climbs(start)
+        .into_iter()
+        .map(|w| {
+            let full: Vec<Way> = std::iter::once(("start", *start)).chain(w.iter().copied()).collect();
+            (check.path(robot, &full, json!({"ok": true}))["ok"] != true, w)
+        })
+        .collect();
+    check.near = near;
+    all.sort_by_key(|x| x.0);
+    all.into_iter().map(|x| x.1).collect()
 }
 
 /// 드는 길에 턱 패드가 집을 물체를 스칠 뿐이면 막지 않는다: 물리에서 그런 108 판의 75 % 가 그래도 들렸다(`rl bench`, 2026-12-24).
@@ -652,6 +686,12 @@ pub(crate) struct Check {
     touch: Option<i32>,
     /// 이미 쥐고 있어 그 자리에 없는 물체(장면 번호)
     gone: Option<i32>,
+    /// 쥐고 옮기는 물체(장면 번호): 벌리는 구간까지 손에 붙어 간다
+    carry: Option<i32>,
+    /// 쥔 물체를 내려놓을 받침(장면 번호): 내리고 벌리고 물러나는 동안은 닿는다
+    under: Option<i32>,
+    /// 쥔 것과 한 몸으로 움직이는 물체(장면 번호, 손잡이의 서랍)
+    mate: Option<i32>,
 }
 /// 정책이 움직이는 동안 두 턱 패드가 책상에 들어가도 되는 깊이(m). 팔 모형에는 책상이 막는 힘이 없어 실제보다 깊게 나온다. 실물에서 막히면 정책이 스스로 멈춘다
 const POLICY_DESK: f64 = 0.010;
@@ -672,10 +712,25 @@ impl Check {
                 near = (k, d);
             }
         }
-        Ok(Check { pl, near: near.0, ids, touch: None, gone: None })
+        Ok(Check { pl, near: near.0, ids, touch: None, gone: None, carry: None, under: None, mate: None })
     }
     fn find(&self, id: u64) -> Option<i32> {
         self.ids.iter().position(|&x| x == id).map(|k| k as i32)
+    }
+    /// 쥔 물체(번호, 지금 관절, 물 때의 관절; 모델 rad)를 손에 붙인다. None 이면 뗀다
+    pub(crate) fn carry(&mut self, h: Option<(u64, [f64; 6], [f64; 6])>, under: Option<u64>, mate: Option<u64>, robot: &Robot) {
+        (self.under, self.mate) = (under.and_then(|id| self.find(id)), mate.and_then(|id| self.find(id)));
+        self.carry = h.and_then(|(id, now, bite)| {
+            let k = self.find(id)?;
+            // 물 때의 손 → 지금 손의 변환에서 세로축 돌림과 옮김만(계획기의 물체 자세가 그것만 받는다)
+            let (a, b) = (robot.tcp(&bite), robot.tcp(&now));
+            let turn = |p: &kin::Pose| { let c = kin::col(&p.r, 1); c[1].atan2(c[0]) };
+            let yaw = turn(&b) - turn(&a);
+            let (s, c) = yaw.sin_cos();
+            let p = [c * a.p[0] - s * a.p[1], s * a.p[0] + c * a.p[1], a.p[2]];
+            self.pl.set_pose(k, sub(b.p, p), yaw);
+            Some(k)
+        });
     }
     /// 정책이 집는 물체
     pub(crate) fn target(&mut self, id: u64) {
@@ -689,7 +744,20 @@ impl Check {
             if let Some(g) = self.gone {
                 p.skip[k][1] = g;
             }
-            if let (POLICY, Some(t)) = (to.0, self.touch) {
+            if let Some(c) = self.carry {
+                // 손과 쥔(방금 놓은) 물체는 닿아 있다
+                p.skip[k][1] = c;
+                if !w[1..=k + 1].iter().any(|x| x.0 == "open") {
+                    p.carry[k] = c;
+                }
+                if let (Some(u), "lower" | "open" | "back" | crate::moveto::GLIDE) = (self.under, to.0) {
+                    p.skip[k][0] = u;
+                }
+                if let Some(m) = self.mate {
+                    p.skip[k][0] = m;
+                }
+            }
+            if let (POLICY | "close" | "hold", Some(t)) = (to.0, self.touch) {
                 (p.skip[k][0], p.pad_desk[k]) = (t, POLICY_DESK);
             }
         }
@@ -699,6 +767,7 @@ impl Check {
         if !s.ok {
             r["ok"] = json!(false);
             let k = s.segment.max(0) as usize;
+            r["segment"] = json!(k);
             r["target"] = json!(self.touch == Some(s.who));
             r["why"] = json!(format!("{} would hit {} on {} ({} of {})", s.arm_part, self.pl.name(s.who), w.get(k + 1).map_or("", |x| x.0), k + 1, w.len() - 1));
         }

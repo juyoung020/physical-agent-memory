@@ -48,6 +48,7 @@ mod shapecheck;
 mod sysid;
 mod twin;
 mod view;
+mod seq;
 mod sim;
 mod source;
 
@@ -88,6 +89,7 @@ fn usage() -> ! {
          pam-arm move <O번호|이름|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <기억 폴더>] [--arm host:port] [--go]   (실물: 지도의 물체를 다른 자리로. --go 없으면 계획 · 충돌 검사만. docs/agent-cli.md)
          pam-arm look <O번호|이름|x y> [--mem <기억 폴더>] [--arm host:port] [--go]   (실물: 물체를 다시 보고 지금 자리를 답함. 이미 잘 보이면 안 움직임)
          pam-arm sweep [--mem <기억 폴더>] [--arm host:port] [--go]   (실물: 책상을 훑어보고 쉬는 자세로. --go 없으면 충돌 검사만)
+         pam-arm seq \"pick O3; place 220 60; push 250 0 30 to 300 0 30\" [--mem <기억 폴더>] [--arm host:port] [--go]   (여러 동작을 한 번에 받아 이어 함)
          pam-arm rl on focus <O번호|이름|x y> [--go] | off | status   (학습한 정책을 켜고 끔: 물체를 손목 카메라 가운데로. docs/rl.md)
          pam-arm rest [--arm host:port]  ·  pam-arm grip-cal [--arm host:port]  ·  pam-arm touch <x> <y> [--go]   (실물이 움직임: 쉬는 자세로 가서 토크 끔 · 집게 빈손 닫힘 재기. pam-arm move --help)
          pam-arm models [check [--remote] | fetch [--optional] [--only <글,…>] [--to <폴더>] [--src <체크포인트>] | ls <체크포인트>]   (모델 · 팔 메쉬 · 시뮬 물체 확인 · 받기, docs/setup.md)
@@ -302,6 +304,10 @@ fn main() {
     // pam-arm rl on <정책> <물체> [--go] | off | status: 강화학습 정책 켜고 끄기(rl.rs)
     if v.first().map(String::as_str) == Some("rl") {
         std::process::exit(rl::run(&v, &calib::real_xml()));
+    }
+    // pam-arm seq "<단계>; …" [--go]: 순서를 한 번에 받아 이어 한다(seq.rs)
+    if v.first().map(String::as_str) == Some("seq") {
+        std::process::exit(seq::run(&v, &calib::real_xml()));
     }
     // pam-arm grip-cal: 위에서 빈손으로 집게를 닫아 빈손 닫힘 틱을 잼(held::GRIP_EMPTY_FILE)
     if v.first().map(String::as_str) == Some("grip-cal") {

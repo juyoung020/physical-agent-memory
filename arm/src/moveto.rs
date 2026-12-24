@@ -70,6 +70,10 @@ const SPEED_UP: [f64; 2] = [240.0, 320.0];
 const MIN_S: f64 = 0.4;
 const DOWN_S: f64 = 0.4;
 const GRIP_S: f64 = 0.7;
+/// 곧은 길(seq.rs)의 2 cm 토막 하나: 빈 곳 · 쥔 채 옮기기는 200 mm/s 까지, 물체에 닿는 동안은 100 mm/s 까지
+pub(crate) const GLIDE: &str = "glide";
+const GLIDE_S: f64 = 0.1;
+const CONTACT_S: f64 = 0.2;
 const HOLD_S: f64 = 0.4;
 const LOOK_S: f64 = 1.0;
 /// 처짐 바로잡기(unsag): 시간(s)과 한 관절에 더하는 틱의 한계
@@ -328,6 +332,8 @@ pub(crate) fn timed(from: &[f64; 6], w: &[Way]) -> Vec<(f64, [f64; 6])> {
                 "look" => (far).max(LOOK_S),
                 "unsag" => (far).max(UNSAG_S),
                 "touch" => (far).max(TOUCH_S),
+                GLIDE => (far).max(GLIDE_S),
+                crate::rl::POLICY => (far).max(CONTACT_S),
                 _ => (far).max(MIN_S),
             };
             p = *q;
@@ -1154,6 +1160,19 @@ pub fn rest(v: &[String]) -> Result<(), String> {
 
 /// 훑기와 쉬기는 집게를 벌리거나 접는다: 든 물체가 있으면 떨어진다
 const HOLDS: &str = "the jaws hold an object: put it down first (pam-arm rl back after a pick)";
+
+/// 다른 명령의 한 단계로 쉬러 감(seq.rs): check 의 물체를 피하는 길로, 토크 끔
+pub(crate) fn go_home(arm: &ArmAddr, robot: &Robot, check: &mut crate::rl::Check) -> Result<(), String> {
+    if crate::rl::in_jaws(arm)? {
+        return Err(HOLDS.into());
+    }
+    let s = arm.state()?;
+    let (w, say) = pick_home(robot, check, &s);
+    if let Some(why) = say["touches"].as_str() {
+        return Err(format!("no way to rest is clear: {why}"));
+    }
+    send(arm, &w, true, None).map(drop)
+}
 
 /// 쉬는 자세로 가서 토크를 끔
 fn rest_arm(v: &[String]) -> Result<([f64; 6], Value), String> {

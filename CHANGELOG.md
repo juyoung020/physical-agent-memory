@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm seq "pick O3; place on O7; press button; rest" --go`: several things in one call, without the agent in between; it stops at the first step that fails. New hand steps: `grab`, `go`, `go by`, `push`, `press`. Tried on the twin arm only.
 - Scenes can have drawers and push buttons: `fixed` and `slide` lines, six scenes in `arm/scenes/` (three frictions, three springs), and `pam-arm twin --poses` writes how far each has moved (`docs/sim.md`).
 - `pam-arm rl bench`: tries a pick policy on many scenes in the physics without waiting (420 picks in about half a minute) and counts how often each refusing rule is wrong; with `--place` it also sets the object on another one.
 - `pam-arm touch <x> <y> --go`: the closed fingertips touch the bare desk once, in one motion, and the answer has the height of the desk there. Tried on the twin arm only.
@@ -351,6 +352,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- `rl on pick` rises from rest with the jaws closed when something stands beside them: 8 of 20 blocked picks became free, without touching the neighbour.
 - Viewer: a moved object no longer stays drawn at its old place as well, after the map gave up its remembered shape and built a new one.
 - Boxes in simulated scenes had their faces inside out: the pick policies see which way a face looks and never lifted one (0 of 36, now 50 of 72).
 - `rl on pick` no longer refuses objects it can lift: the rehearsal without physics refused 174 of 1260 picks of which 65 work, among them seven rolls of tape that were all lifted when tried.
