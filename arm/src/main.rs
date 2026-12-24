@@ -676,7 +676,7 @@ fn main() {
                 continue;
             }
             dp.give(depth.as_deref().map(|d| d.as_slice()));
-            // 빈손 닫힘 잰 값: 10 초마다 다시 읽음(move 가 빈손 닫힘을 보거나 grip-cal 이 재면 바뀜)
+            // 빈손 닫힘 잰 값: 10 초마다 다시 읽음(grip-cal 이 재면 바뀜)
             if empty_read.elapsed().as_secs() >= 10 {
                 hold.empty_tick = held::grip_empty_tick();
                 empty_read = std::time::Instant::now();

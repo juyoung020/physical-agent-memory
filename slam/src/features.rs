@@ -192,15 +192,8 @@ fn refl(p: isize, n: usize) -> usize {
     (if p < 0 { -p } else if p >= n { 2 * n - 2 - p } else { p }) as usize
 }
 
-/// 최소 고유값 그림(cornerMinEigenVal, blockSize 3, Sobel 3)과 가리개 안 최댓값(minMaxLoc, 화소가 없으면 0).
-/// 세로 띠로 나눠 여러 코어에서(띠마다 결과 비트는 같음: 상자 세로 누적이 열마다 따로라서)
-pub fn min_eigen(gray: &[u8], w: usize, h: usize, mask: Option<&[u8]>) -> (Vec<f32>, f32) {
-    let mut eig = Vec::new();
-    let mx = min_eigen_into(gray, w, h, mask, &mut eig);
-    (eig, mx)
-}
-
-/// min_eigen 을 이미 있는 버퍼에(장면마다 1.2 MB 를 새로 받으면 쪽 나눔 비용이 계산만큼 큼)
+/// 최소 고유값 그림(cornerMinEigenVal, blockSize 3, Sobel 3)을 이미 있는 버퍼에 쓰고(장면마다 1.2 MB 를 새로 받으면 쪽 나눔 비용이 계산만큼 큼)
+/// 가리개 안 최댓값(minMaxLoc, 화소가 없으면 0)을 냄. 세로 띠로 나눠 여러 코어에서(띠마다 결과 비트는 같음: 상자 세로 누적이 열마다 따로라서)
 pub fn min_eigen_into(gray: &[u8], w: usize, h: usize, mask: Option<&[u8]>, eig: &mut Vec<f32>) -> f32 {
     eig_pass(gray, w, h, mask, eig, false, false, 0.0).0
 }

@@ -91,24 +91,6 @@ pub enum LinkType {
     Undef = 99,
 }
 
-impl LinkType {
-    pub fn from_i32(v: i32) -> LinkType {
-        use LinkType::*;
-        match v {
-            0 => Neighbor,
-            1 => GlobalClosure,
-            2 => LocalSpaceClosure,
-            3 => LocalTimeClosure,
-            4 => UserClosure,
-            5 => VirtualClosure,
-            6 => NeighborMerged,
-            7 => PosePrior,
-            8 => Landmark,
-            9 => Gravity,
-            _ => Undef,
-        }
-    }
-}
 
 /// 두 노드 사이 제약: from 에서 본 to 의 위치 + 정보 행렬
 #[derive(Clone, Debug)]
@@ -343,10 +325,6 @@ impl Dictionary {
         self.map_index_id.clear();
         self.map_id_index.clear();
         self.index.release();
-    }
-
-    pub fn indexed_count(&self) -> usize {
-        self.map_index_id.len()
     }
 
     /// VWDictionary::update: 처음에는 색인을 한 번에 짓고, 그 뒤로는 지운 단어를 빼고 새 단어를 하나씩 더한다

@@ -277,32 +277,18 @@ pub fn done<T>(waker: Arc<Waker>) -> (DoneTx<T>, DoneRx<T>) {
 
 // ------------------------------------------------------------------ 작업 풀
 
-static POOL_N: AtomicU64 = AtomicU64::new(0);
-
 /// 작업 풀(rayon 전역 풀) 시작: n 일꾼, 이름 pool-0 … , 우선순위 · 코어(mask 0 = 프로세스 코어 전부).
 /// 펼치기(par_iter)와 줄 일([`Lane`])이 모두 여기서 돈다. 한 번만(두 번째부터는 무시)
 pub fn start_pool(n: usize, nice: i32, mask: u64) {
     let n = n.max(1);
-    if rayon::ThreadPoolBuilder::new()
+    let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(n)
         .thread_name(|i| format!("pool-{i}"))
         .start_handler(move |_| {
             crate::threads::apply(nice, mask);
             crate::prof::track_thread();
         })
-        .build_global()
-        .is_ok()
-    {
-        POOL_N.store(n as u64, Ordering::Relaxed);
-    }
-}
-
-/// 작업 풀 일꾼 수(시작 전이면 rayon 기본)
-pub fn pool_size() -> usize {
-    match POOL_N.load(Ordering::Relaxed) {
-        0 => rayon::current_num_threads(),
-        n => n as usize,
-    }
+        .build_global();
 }
 
 /// 서로 상관없는 일 n 개를 차례대로 모음(min 개씩 묶어 나눔). 부른 스레드가 늘 직접 하고, 그때 노는 풀 일꾼만 거든다: 줄에 선 일을
@@ -334,6 +320,8 @@ pub fn each<R: Send>(n: usize, min: usize, f: impl Fn(usize) -> R + Sync) -> Vec
                 unsafe { (*self.work)(c) };
             }
         }
+        // 새 이름 try_update 는 docs/setup.md 의 가장 낮은 러스트(1.92)에 아직 없다
+        #[allow(deprecated)]
         fn help(&self) {
             // 닫힌 뒤에 온 일꾼은 빌린 것을 건드리지 않고 돌아감
             if self.busy.fetch_update(Ordering::Acquire, Ordering::Relaxed, |b| (b & CLOSED == 0).then_some(b + 1)).is_err() {
@@ -628,10 +616,6 @@ pub struct Pooled<T: Send + 'static> {
     back: Sender<T>,
 }
 impl<T: Send + 'static> Pooled<T> {
-    /// 돌려받지 않고 안의 값을 꺼냄
-    pub fn detach(mut self) -> T {
-        self.v.take().unwrap()
-    }
 }
 impl<T: Send + 'static> std::ops::Deref for Pooled<T> {
     type Target = T;
@@ -649,35 +633,6 @@ impl<T: Send + 'static> Drop for Pooled<T> {
         if let Some(v) = self.v.take() {
             let _ = self.back.send(v);
         }
-    }
-}
-
-/// 마감 시각 목록(타이머): 루프가 잠들 시간을 정함
-#[derive(Default)]
-pub struct Deadlines(Vec<(Instant, u64)>);
-impl Deadlines {
-    pub fn set(&mut self, token: u64, at: Instant) {
-        self.0.retain(|x| x.1 != token);
-        self.0.push((at, token));
-    }
-    pub fn cancel(&mut self, token: u64) {
-        self.0.retain(|x| x.1 != token);
-    }
-    /// 다음 마감까지 남은 시간(없으면 None)
-    pub fn timeout(&self) -> Option<Duration> {
-        self.0.iter().map(|x| x.0).min().map(|t| t.saturating_duration_since(Instant::now()))
-    }
-    /// 지난 마감의 토큰을 꺼냄
-    pub fn fired(&mut self, out: &mut Vec<u64>) {
-        let now = Instant::now();
-        self.0.retain(|x| {
-            if x.0 <= now {
-                out.push(x.1);
-                false
-            } else {
-                true
-            }
-        });
     }
 }
 

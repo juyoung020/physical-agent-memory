@@ -275,14 +275,6 @@ pub fn model_from_ticks(offset: &[f64; 6], t: &[f64]) -> [f64; 6] {
     let q = ticks_to_rad(t);
     std::array::from_fn(|i| q[i] + offset[i])
 }
-pub fn rad_to_ticks(q: &[f64; 5]) -> [i32; 5] {
-    let k = 4096.0 / (2.0 * std::f64::consts::PI);
-    let mut t = [0; 5];
-    for i in 0..5 {
-        t[i] = (q[i] * k + 2047.0).round() as i32;
-    }
-    t
-}
 /// 집게 틱 → 0(닫힘)..1(열림)
 pub fn grip_norm_from_ticks(t: f64) -> f64 {
     ((t - 1333.0) / 1435.0).clamp(0.0, 1.0)
@@ -630,9 +622,6 @@ impl Robot {
         let (p, (_, gp, gr)) = (&w[body], &self.bodies[body].meshes[k]);
         Pose { p: add(p.p, mv(&p.r, *gp)), r: mm(&p.r, gr) }
     }
-    pub fn body_names(&self) -> Vec<String> {
-        self.bodies.iter().map(|b| b.name.clone()).collect()
-    }
     /// 몸체마다 세계 자세(위치, 사원수 w x y z) — 뷰어가 메쉬를 이 변환 그대로 그림(MuJoCo xpos · xquat 와 같은 값)
     pub fn body_poses(&self, q: &[f64; 6]) -> Vec<(String, V3, [f64; 4])> {
         self.bodies_world(q).iter().zip(&self.bodies).map(|(p, b)| (b.name.clone(), p.p, mat_quat(&p.r))).collect()
@@ -647,10 +636,6 @@ impl Robot {
             }
         }
         out
-    }
-    /// 몸체 원점들의 세계 위치(뷰어에 팔 그리기: 받침 → 어깨 → … → 집게)
-    pub fn body_points(&self, q: &[f64; 6]) -> Vec<(String, V3)> {
-        self.bodies_world(q).iter().zip(&self.bodies).map(|(p, b)| (b.name.clone(), p.p)).collect()
     }
     pub fn intrinsics(&self, w: usize, h: usize) -> Intr {
         match &self.cam_k {
@@ -686,7 +671,7 @@ impl Robot {
     }
 
     /// 집게 기준점(gripperframe) 자리 IK: tcp 를 target 에, 접근 축(gripperframe x)을 approach 쪽으로(위에서 누르기 · 밀기).
-    /// view_ik 와 같은 감쇠 최소제곱. 관절 5 개(rad)와 위치 오차(m)
+    /// view_ik_at 과 같은 감쇠 최소제곱. 관절 5 개(rad)와 위치 오차(m)
     pub fn tcp_ik(&self, target: V3, approach: V3, seed: &[f64; 5]) -> Option<([f64; 5], f64)> {
         let want = unit(approach);
         let f = |q: &[f64; 5]| -> [f64; 6] {
@@ -754,12 +739,7 @@ impl Robot {
     }
 
     /// 확인용 보기 자세: 물체 o 를 카메라 광축 가운데에 두고, 물체 위 h 높이 · 베이스 쪽으로 back 만큼 물러선 카메라 위치.
-    /// 여러 (h, back) 조합을 감쇠 최소제곱(수치 자코비안)으로 풀어 오차가 가장 작은 것. 관절 5 개(rad), 오차(m, rad)
-    pub fn view_ik(&self, o: V3, seed: &[f64; 5]) -> Option<ViewSol> {
-        self.view_ik_at(o, seed, &[(0.20, 0.08), (0.18, 0.06), (0.22, 0.10), (0.16, 0.05), (0.24, 0.12), (0.20, 0.0)])
-    }
-
-    /// view_ik 를 주어진 (높이 h, 물러섬 back) 후보로(앞 것부터 시도)
+    /// 주어진 (h, back) 후보를 앞 것부터 감쇠 최소제곱(수치 자코비안)으로 풀어 오차가 가장 작은 것. 관절 5 개(rad), 오차(m, rad)
     pub fn view_ik_at(&self, o: V3, seed: &[f64; 5], hb: &[(f64, f64)]) -> Option<ViewSol> {
         let mut best: Option<ViewSol> = None;
         let horiz = unit([-o[0], -o[1], 0.0]);
@@ -1367,28 +1347,6 @@ mod dist_tests {
     }
 }
 
-impl Robot {
-    /// 메쉬 경계 상자(세계, m): 관절값 q 에서 모든 몸체의 보이는 메쉬 꼭짓점(뷰어 크기 확인용)
-    pub fn mesh_bbox(&self, meshdir: &Path, q: &[f64; 6]) -> Result<(V3, V3), String> {
-        let w = self.bodies_world(q);
-        let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
-        for (bi, b) in self.bodies.iter().enumerate() {
-            for (mesh, pos, rot) in &b.meshes {
-                for t in load_mesh(meshdir, mesh)? {
-                    for v in t {
-                        let p = add(w[bi].p, mv(&w[bi].r, add(*pos, mv(rot, v))));
-                        for k in 0..3 {
-                            lo[k] = lo[k].min(p[k]);
-                            hi[k] = hi[k].max(p[k]);
-                        }
-                    }
-                }
-            }
-        }
-        Ok((lo, hi))
-    }
-}
-
 /// 팔 자기 몸 부피: 몸체마다 메쉬 꼭짓점의 몸체 틀 AABB(+ 여유). 점 지도에서 그 장면 관절값의 팔 부피 안 점을 빼는 데 씀
 /// (자기 가면이 놓친 집게 · 고정대 · 카메라 둘레). 카메라는 메쉬가 없어 둘레 3 cm 상자를 더함
 #[derive(Clone, Debug)]
@@ -1450,20 +1408,5 @@ impl ArmPose {
             let l = mtv(&ps.r, sub(p, ps.p));
             (0..3).all(|k| l[k] >= lo[k] - m && l[k] <= hi[k] + m)
         })
-    }
-    /// 부피를 덮는 세계 AABB(빠른 거르기용)
-    pub fn world_aabb(&self) -> (V3, V3) {
-        let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
-        for (ps, a, b) in &self.boxes {
-            for i in 0..8 {
-                let c = [if i & 1 == 0 { a[0] } else { b[0] }, if i & 2 == 0 { a[1] } else { b[1] }, if i & 4 == 0 { a[2] } else { b[2] }];
-                let w = add(ps.p, mv(&ps.r, c));
-                for k in 0..3 {
-                    lo[k] = lo[k].min(w[k] - self.margin);
-                    hi[k] = hi[k].max(w[k] + self.margin);
-                }
-            }
-        }
-        (lo, hi)
     }
 }

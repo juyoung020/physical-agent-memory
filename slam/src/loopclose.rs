@@ -10,7 +10,6 @@ pub mod mem;
 pub mod nnkd;
 pub use crate::register::rtf;
 
-use crate::Pose;
 use bayes::{BayesFilter, PredictionModel};
 use mem::{eye6, inv6, umax3, Link, LinkMap, LinkType, Mat6, MemParams, Memory, NodeFeatures, Signature};
 use rtf::Tf;
@@ -263,9 +262,6 @@ impl Slam {
     }
     pub fn local_optimized_tf(&self) -> &BTreeMap<i32, Tf> {
         &self.optimized
-    }
-    pub fn local_optimized_poses(&self) -> BTreeMap<i32, Pose> {
-        self.optimized.iter().map(|(k, v)| (*k, v.to_pose())).collect()
     }
     pub fn constraints(&self) -> &LinkMap {
         &self.constraints

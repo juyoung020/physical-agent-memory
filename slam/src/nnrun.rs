@@ -81,9 +81,6 @@ impl Net {
         let (s, n) = self.span(name);
         &buf[s..s + n]
     }
-    pub fn out_len(&self) -> usize {
-        self.total
-    }
 
     /// 입력(바이트: f32 면 f32 의 바이트, u8 이면 그대로) 하나를 올림. 결과는 out(모든 출력 이어 붙임)에 바로 쓰인다
     #[cfg_attr(not(feature = "onnx"), allow(unused_variables))]

@@ -89,9 +89,9 @@ extern "C" {
 
 struct PiScore {
     int max_h, max_o, max_obs, max_v, dw, dh;
-    float *yw, *xf, *obs, *vp, *depth, *out;
-    int *nobs, *hobj, *ov;
-    uint8_t* bad;
+    float *yw = nullptr, *xf = nullptr, *obs = nullptr, *vp = nullptr, *depth = nullptr, *out = nullptr;
+    int *nobs = nullptr, *hobj = nullptr, *ov = nullptr;
+    uint8_t* bad = nullptr;
 };
 
 PiScore* pi_score_create(int max_h, int max_o, int max_obs, int max_v, int dw, int dh) {
