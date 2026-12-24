@@ -1538,6 +1538,8 @@ impl Memory {
             support.insert(key(p, sup), 3);
         }
         self.own_frame(i);
+        // 새 몸은 세계 틀이다: 옛 틀로 모은 촘촘한 점을 남기면 옛 자리에 물체가 하나 더 그려진다(실물 테이프, 2026-12-24)
+        self.owns.push(crate::owned::Own::Forget { id: self.objs[i].id, back: None });
         let o = &mut self.objs[i];
         o.body = Some(Box::new(Body { cells: std::sync::Arc::new(cells), support, shape: None }));
         (o.shape_asked, o.shape_top) = (0, 0.0);
@@ -4473,6 +4475,8 @@ mod tests {
         }
         let o = &m.objs[0];
         assert!(!m.settling() && o.extent[0] < 0.10 && (o.pos[0] - 0.300).abs() < 0.004 && (o.pos[1] - 0.060).abs() < 0.004, "{:?} {:?}", o.pos, o.extent);
+        // 화면의 촘촘한 점도 함께 버린다
+        assert_eq!(m.owns, vec![crate::owned::Own::Forget { id: o.id, back: None }]);
     }
 
     /// 닿은 뒤 옛 자리가 화면 밖이어도, 아주 닮은 물체가 11 cm 옆에 보이면 그리로 옮긴다. 덜 닮으면(다른 테이프) 그대로 둔다

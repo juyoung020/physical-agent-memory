@@ -143,7 +143,7 @@ How often it works: on 2026-12-22, 45 moves with `--go` (a tape roll and a flat 
 
 `grip-cal` measures where the empty gripper stops (it drifts from day to day; `move` tells a held object from nothing by it). Run it once a day, with nothing in the jaws.
 
-`touch` measures the height of the bare desk at one place by the joints: the closed fingertips go down onto it, press a few millimetres and come back to rest in one motion. `touch.desk_mm` is the height of the fingertips when the desk stops them (0 = the desk of the model). On the twin arm, whose desk is exactly at 0, it reads 0.7 to 2.2 mm, so compare places with each other and with the twin rather than trusting one number.
+`touch` measures the height of the bare desk at one place by the joints: the closed fingertips go down onto it, press a few millimetres and come back to rest in one motion. They go up to 15 mm below the desk of the model; `touch.touched` says whether something stopped them and `touch.desk_mm` at what height (0 = the desk of the model). On the twin arm, whose desk is exactly at 0, it reads 0.7 to 2.2 mm, so compare places with each other and with the twin rather than trusting one number.
 
 ## Pick plan
 

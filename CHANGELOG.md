@@ -173,6 +173,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Physics grasp planner C ABI (libpamplan.so).
 
 ### Changed
+- The real servos accelerate freely: `pam-arm servo` sets their largest acceleration from 50 (5000 ticks/s²) to 254 when it starts. A sweep then draws the supply down to 10.1 V for moments (11.7 V before).
+- Viewer on a phone: the camera picture shows at the bottom right (a tap makes it large), Show at the left edge, the two round buttons beside it.
 - The arm no longer stops at every waypoint: `pam-arm move` takes 17.8 s of motion instead of 18.7, with as many objects within 3 cm (49 of 56 on the twin arm, both).
 - Objects are no longer turned into upright boxes: razors, tubes and papers keep their own surface (a razor lay 4 mm off its measured points as a box, 1.5 mm without).
 - **Breaking:** `pam-arm move` takes every object as the map's mesh. The boxes, rings and cylinders made from its name and size are gone, and `--shape` with them. Each `--go` keeps the meshes, joints, waypoints and result of the try in its folder.
@@ -347,6 +349,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- Viewer: a moved object no longer stays drawn at its old place as well, after the map gave up its remembered shape and built a new one.
 - Boxes in simulated scenes had their faces inside out: the pick policies see which way a face looks and never lifted one (0 of 36, now 50 of 72).
 - `rl on pick` no longer refuses objects it can lift: the rehearsal without physics refused 174 of 1260 picks of which 65 work, among them seven rolls of tape that were all lifted when tried.
 - A policy that presses for a moment while it grasps is no longer stopped as blocked (2 s instead of 0.2 s), and `rl on pick` finds a third way up from rest past an object in front of the hand.

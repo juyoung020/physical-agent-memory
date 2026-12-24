@@ -13,6 +13,10 @@ const ADDR_GOAL: u8 = 42;
 const ADDR_SPEED: u8 = 46;
 const ADDR_TORQUE_LIMIT: u8 = 48;
 const ADDR_POS: u8 = 56;
+const ADDR_LOCK: u8 = 55;
+const ADDR_ACC_MAX: u8 = 85;
+/// 가장 큰 가속(100 틱/s² 씩, 254 = 끝까지). 나올 때 값 50 은 관절을 5000 틱/s² 로 묶는다. LeRobot 도 STS3215 를 이렇게 푼다
+const ACC_MAX: u8 = 254;
 
 /// 직렬 포트(1 Mbps 8N1, 읽기 제한 20 ms)
 struct Port {
@@ -198,6 +202,16 @@ pub fn run(v: &[String]) -> Result<(), String> {
     let log = motion::open_log(&log_path)?;
     let arm = motion::Arm::new(Bus { p: Port::open(port)?, volt: None }, log);
     arm.read().ok_or("서보 6 개를 읽지 못함(전원 · 포트 · ID 1–6 확인)")?;
+    {
+        let mut b = arm.bus();
+        for id in 1..=6u8 {
+            if b.read(id, ADDR_ACC_MAX, 1).is_some_and(|v| v[0] != ACC_MAX) {
+                b.write(id, ADDR_LOCK, &[0]);
+                b.write(id, ADDR_ACC_MAX, &[ACC_MAX]);
+                b.write(id, ADDR_LOCK, &[1]);
+            }
+        }
+    }
     // 서보마다 제어 레지스터(읽기만): 최대 토크 16, P 21, D 22, I 23, 데드밴드 26 · 27, 가속 41 · 85(가장 큰 값) · 86(배수), 목표 속도 46, 모델 번호 3,
     // 전압 한계 14 · 15 와 지금 전압 62(0.1 V), 온도 63(°C). 시뮬 서보 모델을 맞출 때 쓴다
     {

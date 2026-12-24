@@ -148,7 +148,7 @@
     border-radius:50%; color:#cfd5e2; cursor:pointer; }
   canvas.crop { max-width:100%; image-rendering:pixelated; border:1px solid var(--line); display:block; }
   .stats { color:var(--mute); font-size:11px; }
-  @media (max-width:700px) { #panel { left:8px; right:8px; width:auto; top:auto; height:45%; } body.panel-open #b_reset { right:14px; bottom:calc(45% + 24px); } body.panel-open #b_level { right:64px; bottom:calc(45% + 24px); } #keys, #legend, #floors, #cam, #sgc { display:none !important; } #show { bottom:14px; left:14px; } #show .hd { min-height:28px; font-size:13px; } #title { display:none; } #tools { left:8px; right:8px; top:8px; overflow-x:auto; scrollbar-width:none; } #b_ui { display:flex; } body.ui-off #b_ui { opacity:.55; bottom:14px; } body.panel-open #b_ui { bottom:calc(45% + 76px); } #find { left:8px; right:8px; top:56px; width:auto; } #f_out { max-height:30vh; } }
+  @media (max-width:700px) { #panel { left:8px; right:8px; width:auto; top:auto; height:45%; } #b_reset, body.panel-open #b_reset { right:auto; left:153px; } body.panel-open #b_reset, body.panel-open #b_ui, body.panel-open #show { bottom:calc(45% + 24px); } #b_level { right:14px; bottom:126px; } body.panel-open #b_level { right:14px; bottom:calc(45% + 24px); } #keys, #legend, #floors, #sgc { display:none !important; } #cam { right:14px; bottom:14px; width:134px; padding:4px; cursor:pointer; } #cam .hd { display:none; } #cam.big { left:8px; right:8px; bottom:116px; width:auto; } body.panel-open #cam { display:none; } #show { bottom:14px; left:14px; z-index:9; } #show .hd { min-height:28px; font-size:13px; } #title { display:none; } #tools { left:8px; right:8px; top:8px; overflow-x:auto; scrollbar-width:none; } #b_ui { display:flex; right:auto; left:103px; bottom:14px; } body.ui-off #b_ui { opacity:.55; left:14px; } #find { left:8px; right:8px; top:56px; width:auto; } #f_out { max-height:30vh; } }
 </style>
 </head>
 <body>
@@ -3156,6 +3156,7 @@ syncShow();
 let shut = null; try { shut = localStorage.getItem("show-shut"); } catch (e) { /* private page */ }
 $("show").classList.toggle("shut", shut === null ? innerWidth <= 700 : shut === "1");
 $("show").firstChild.onclick = () => { const v = $("show").classList.toggle("shut"); try { localStorage.setItem("show-shut", v ? "1" : "0"); } catch (e) { /* private page */ } };
+$("cam").onclick = () => $("cam").classList.toggle("big");   // phone: the small picture grows on a tap
 $("b_ui").onclick = () => document.body.classList.toggle("ui-off");
 $("c_walls").onchange = () => { gWalls.visible = $("c_walls").checked; invalidate(); };
 $("c_map").onchange = () => { gMap.visible = $("c_map").checked; invalidate(); };

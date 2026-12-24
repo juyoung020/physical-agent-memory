@@ -1347,13 +1347,15 @@ pub fn grip_cal(v: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// 책상에 닿기: 손끝(집게 기준점에서 접근 축으로 TIP)이 책상 위 TOUCH_OVER 에서 아래 TOUCH_IN 까지 TOUCH_S 에 걸쳐(약 18 mm/s) 내려간다.
-/// 책상에 막혀 남는 6 mm 는 관절 15 틱 안팎이라 부하 150 쯤으로 누른다(부하 = 틱 × 9, 충돌 정지는 900)
+/// 책상에 닿기: 손끝(집게 기준점에서 접근 축으로 TIP)이 책상 위 TOUCH_OVER 에서 아래 TOUCH_IN 까지 TOUCH_S 에 걸쳐(18 mm/s) 내려간다.
+/// 실물에서는 6 mm 로는 네 곳 모두 닿지 않았다(2026-12-24). 처음부터 막혀도 남는 15 mm 는 관절 40 틱 안팎이라 부하 350 쯤이다(충돌 정지는 900)
 const TIP: f64 = 0.006;
 const TOUCH_UP: f64 = 0.06;
 const TOUCH_OVER: f64 = 0.012;
-const TOUCH_IN: f64 = 0.006;
-const TOUCH_S: f64 = 1.0;
+const TOUCH_IN: f64 = 0.015;
+const TOUCH_S: f64 = 1.5;
+/// 손끝이 명령보다 이만큼(mm) 위에 머물면 닿은 것이다. 닿지 않은 네 번은 −1.2 – +0.9 mm 였다
+const TOUCHED: f64 = 3.0;
 
 /// 책상에 닿는 길. 앞 것은 실제로 보낼 길, 뒤 것은 검사할 길(책상 면까지만 내려감)
 fn touch_ways(robot: &Robot, at: [f64; 2], start: &[f64; 6]) -> Option<[Vec<Way>; 2]> {
@@ -1405,7 +1407,7 @@ fn touched(robot: &Robot, trace: &str) -> Option<Value> {
     let low = rows.iter().map(|r| tip(&r.0)).min_by(f64::total_cmp)?;
     let (c, r, load) = rows.iter().rfind(|r| tip(&r.0) < low + 0.3)?;
     let r1 = |x: f64| (x * 10.0).round() / 10.0;
-    Some(json!({"desk_mm": r1(tip(r)), "asked_mm": r1(tip(c)), "ticks": r, "load": load}))
+    Some(json!({"touched": tip(r) - tip(c) > TOUCHED, "desk_mm": r1(tip(r)), "asked_mm": r1(tip(c)), "ticks": r, "load": load}))
 }
 
 /// `pam-arm touch <x mm> <y mm> [--go]`: 빈 책상에 손끝을 한 번 대고 돌아와 쉰다(멈춰 서는 데 없는 한 동작)
@@ -1460,6 +1462,7 @@ mod tests {
             // 책상에 막힌 기록: 명령은 아래로, 읽기는 책상 면에서 멈춤
             let row = |c: &[f64; 6], r: &[f64; 6]| json!({"cmd": c, "read": r, "load": [0, 0, 0, 0, 0, 0]}).to_string();
             let t = [row(&w[3].1, &w[3].1), row(&w[4].1, &flat[4].1), row(&w[6].1, &w[6].1)].join("\n");
+            assert_eq!(touched(&robot, &t).unwrap()["touched"], true);
             assert!(touched(&robot, &t).unwrap()["desk_mm"].as_f64().unwrap().abs() < 1.0);
         }
     }
