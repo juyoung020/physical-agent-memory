@@ -6,11 +6,11 @@ The same 50 Hz joint command should move the simulated arm and the real arm the 
 |---|---|
 | `pam-arm sysid record-plan [--out <json>]` | writes a safe excitation program for the real arm as one 7757 request line (default `data/sysid/plan.json`), after checking it in the physics |
 | `pam-arm sysid fit <trace.jsonl>... [--out <json>]` | replays the real traces in the physics and fits the servo model (default output `arm/calib/so101_dyn.json`) |
-| `pam-arm sysid check <trace.jsonl>... [--dyn <json>] [--csv <file>]` | joint RMSE of the robot MJCF's servo values and of the current model (or `--dyn`) against real traces |
+| `pam-arm sysid check <trace.jsonl>... [--dyn <json>] [--slow] [--csv <file>]` | joint RMSE of the robot MJCF's servo values and of the current model (or `--dyn`) against real traces, with `--slow` also of the current model behind the response of `twin --slow`; `by_pace` splits the reads by how fast the goal moves within 0.1 s either way (still under 20 ticks/s, slow, fast from 300, holding while the jaws are closed: the replay has no object) and adds the fingertip error |
 | `pam-arm sysid synth [<dir>]` | fitter test: simulates the excitation program with known servo values and fits them back (default `data/sysid/synth`) |
 | `pam-arm sysid send <plan.json> [--arm host:port]` | real arm (default 127.0.0.1:7755) or twin: checks the program in the physics again, checks that the arm is at rest (every joint within 40 ticks of `source::REST`), sends it to the motion port and prints the answer with its trace path |
 
-All take `--robot <MJCF>` (default `kin/so101/so101_task_robot.xml`) and read the joint zeros from `arm/calib/so101.json`.
+All take `--robot <MJCF>` (default `kin/so101/so101_task_robot.xml` at the calibrated base height) and read the joint zeros from `arm/calib/so101.json`.
 
 ## Servo model
 

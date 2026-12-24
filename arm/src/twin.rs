@@ -111,7 +111,7 @@ fn high_priority() {}
 /// 구동기와 팔의 물리가 한 번 더 늦추므로 `rl::SERVO` 와 값이 다르다: 실물이 받은 목표(테이프 · 치약 집기 여섯 판)를 흘렸을 때
 /// 읽은 관절이 실물에 가장 가깝게 고른 값. 차이는 회전 17 · 어깨 24 · 팔꿈치 19 · 손목 9 · 돌림 37 · 집게 62 틱(RMS), 거르지 않으면 26 · 28 · 31 · 12 · 37 · 82.
 /// 돌림은 뒤에 정책 기록 94 판(2026-12-24)으로 구동기와 함께 다시 맞췄다: 맞추는 데 쓰지 않은 절반에서 RMS 18.0 → 12.0 틱, 가장 빠른 0.1 초 555 → 802 틱/s(실물 782)
-struct Slow {
+pub(crate) struct Slow {
     /// 5 ms 마다의 목표(틱), 앞이 최근
     sent: VecDeque<[f64; 6]>,
     at: [(f64, f64); 6],
@@ -126,12 +126,12 @@ const SLOW: [Servo; 6] = [
 ];
 const TICK: f64 = std::f64::consts::TAU / 4096.0;
 impl Slow {
-    fn new(q: &[f64; 6]) -> Slow {
+    pub(crate) fn new(q: &[f64; 6]) -> Slow {
         let g = q.map(|x| x / TICK);
         Slow { sent: VecDeque::from([g; 33]), at: g.map(|x| (x, 0.0)) }
     }
     /// 5 ms 뒤 구동기에 줄 목표(rad)
-    fn step(&mut self, goal: &[f64; 6]) -> [f64; 6] {
+    pub(crate) fn step(&mut self, goal: &[f64; 6]) -> [f64; 6] {
         self.sent.pop_back();
         self.sent.push_front(goal.map(|x| x / TICK));
         std::array::from_fn(|i| {

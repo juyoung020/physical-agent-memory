@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 const START_DEG: [f64; 5] = [0.0, -76.94, 52.97, 85.85, 0.0];
 pub const HELP: &str = "pam-arm sysid record-plan [--out <json>]   (기본 data/sysid/plan.json: 7757 요청 한 줄)
 pam-arm sysid fit <기록.jsonl>... [--out <json>]   (기본 arm/calib/so101_dyn.json)
-pam-arm sysid check <기록.jsonl>... [--dyn <json>] [--csv <표>]   (로봇 MJCF 값 모델과 지금 모델(또는 --dyn 파일)의 RMSE, 읽은 줄마다 표)
+pam-arm sysid check <기록.jsonl>... [--dyn <json>] [--slow] [--csv <표>]   (로봇 MJCF 값 모델과 지금 모델(또는 --dyn 파일)의 RMSE, --slow 면 쌍둥이 --slow 의 늦음을 더한 것도, 읽은 줄마다 표)
 pam-arm sysid synth [<폴더>]   (기본 data/sysid/synth: 시뮬 기록 + 되찾기 표)
 pam-arm sysid send <plan.json> [--arm host:port]   (실물 팔(기본 127.0.0.1:7755) 또는 쌍둥이: 물리 검사 · 쉬는 자세 확인 뒤 동작 포트로, 실물은 사용자 확인 뒤에만)";
 
@@ -140,6 +140,11 @@ impl Bench {
 
     /// 기록의 명령을 기록된 시각(2 ms 칸)에 서보로 보내며 돌리고, 읽은 시각마다 시뮬 관절각(앞뒤 단계 사이 보간)
     pub fn replay(&self, d: &Dyn, tr: &Trace) -> Result<Replay, String> {
+        self.replay_with(d, tr, None)
+    }
+
+    /// replay 와 같고, lag 가 있으면 쌍둥이 `--slow` 처럼 명령을 5 ms 마다 그것으로 거른 뒤 서보에 준다
+    pub(crate) fn replay_with(&self, d: &Dyn, tr: &Trace, mut lag: Option<crate::twin::Slow>) -> Result<Replay, String> {
         let mut w = phys::arm_world(&d.apply(&self.base)?, &self.robot_xml)?;
         let idx = phys::ArmIdx::of(&w)?;
         let q0 = self.model(&tr.start);
@@ -163,11 +168,21 @@ impl Bench {
         let (mut ic, mut ir) = (0usize, 0usize);
         let mut prev = idx.q(&w);
         let mut step = 0usize;
+        let (mut goal, mut quarter) = (q0, 0);
         loop {
             let t = step as f64 * phys::STEP_S;
             while ic < tr.rows.len() && tr.rows[ic].tc <= t + 1e-9 {
-                sv.command(&self.model(&tr.rows[ic].cmd));
+                goal = self.model(&tr.rows[ic].cmd);
+                if lag.is_none() {
+                    sv.command(&goal);
+                }
                 ic += 1;
+            }
+            // 쌍둥이의 Stepper 와 같은 때(5 ms 마다)
+            let k = step * 200 / phys::STEPS_PER_S;
+            if let Some(l) = lag.as_mut().filter(|_| k != quarter) {
+                quarter = k;
+                sv.command(&l.step(&goal));
             }
             sv.run(&mut w, &idx, 1);
             step += 1;
@@ -617,7 +632,7 @@ fn to_keys(b: &Bench, prog: &[(f64, [f64; 6])]) -> Vec<(f64, [f64; 6])> {
     prog.iter()
         .map(|(dt, q)| {
             t += dt;
-            ((t * 1000.0).round() / 1000.0, source::ticks(&b.robot, q).map(|x| x.round()))
+            ((t * 1000.0).round() / 1000.0, kin::ticks_from_model(&b.robot.joint_offset, q).map(|x| x.round()))
         })
         .collect()
 }
@@ -770,8 +785,54 @@ fn r2(x: f64) -> f64 {
     (x * 100.0).round() / 100.0
 }
 
-/// 두 모델(로봇 MJCF 값 · 지금 모델 또는 dyn 파일)의 관절 RMSE(틱) · 멈춤 흐름
-fn check_report(b: &Bench, trs: &[Trace], dyn_file: Option<&Path>, csv: Option<&Path>) -> Result<Value, String> {
+/// 읽은 줄의 갈래: 빈손이면 빠르기(앞뒤 0.1 s 동안 팔 관절 명령이 가장 많이 바뀐 만큼, 틱/s), 집게가 닫거나 쥔 동안은 holding(다시 돌리기에는 쥔 물체가 없다)
+const PACE: [&str; 4] = ["still", "slow", "fast", "holding"];
+fn pace(tr: &Trace, i: usize) -> usize {
+    if !tr.rows[i].grip_free {
+        return 3;
+    }
+    let t = tr.rows[i].tr;
+    let a = tr.rows[..=i].iter().rposition(|r| r.tc <= t - 0.1).unwrap_or(0);
+    let b = tr.rows[i..].iter().position(|r| r.tc >= t + 0.1).map_or(tr.rows.len() - 1, |k| i + k);
+    let v = (0..5).map(|k| (tr.rows[b].cmd[k] - tr.rows[a].cmd[k]).abs()).fold(0.0, f64::max) / (tr.rows[b].tc - tr.rows[a].tc).max(0.02);
+    if v < 20.0 { 0 } else if v < FAST { 1 } else { 2 }
+}
+/// 패드 기준점(TCP)에서 접근 축으로 손끝까지(m)
+const TIP: f64 = 0.006;
+/// 이보다 빠른 명령(틱/s)이 fast
+const FAST: f64 = 300.0;
+
+/// 빠르기 갈래마다 읽은 줄 수, 관절마다 RMSE(틱), 손끝 오차(실물 각과 시뮬 각의 FK 가 떨어진 거리)의 RMS · 가운데값(mm)
+fn by_pace(b: &Bench, trs: &[Trace], reps: &[Replay]) -> Value {
+    let mut sq = [[(0.0, 0usize); 6]; 5];
+    let mut tip: [Vec<f64>; 5] = Default::default();
+    // robot 은 영점 보정을 FK 에서 더한다: 모델 각을 그대로 받는 팔로
+    let arm = b.robot.in_model();
+    for (tr, rp) in trs.iter().zip(reps) {
+        for (i, (row, q)) in tr.rows.iter().zip(&rp.q).enumerate() {
+            let (Some(rd), Some(q)) = (row.read, q) else { continue };
+            let m = b.model(&rd);
+            let at = |q: &[f64; 6]| { let p = arm.tcp(q); std::array::from_fn(|k| p.p[k] + TIP * p.r[k][0]) };
+            let e = kin::norm(kin::sub(at(q), at(&m))) * 1e3;
+            for c in [pace(tr, i), 4] {
+                tip[c].push(e);
+                for k in (0..6).filter(|&k| k < 5 || row.grip_free) {
+                    sq[c][k].0 += ((q[k] - m[k]) / TICK).powi(2);
+                    sq[c][k].1 += 1;
+                }
+            }
+        }
+    }
+    let one = |c: usize| {
+        let mut t = tip[c].clone();
+        t.sort_by(f64::total_cmp);
+        json!({"reads": t.len(), "rmse_ticks": sq[c].map(|(s, n)| r1((s / n.max(1) as f64).sqrt())), "tip_rms_mm": r2(rms(&t)), "tip_median_mm": r2(t.get(t.len() / 2).copied().unwrap_or(0.0))})
+    };
+    json!({PACE[0]: one(0), PACE[1]: one(1), PACE[2]: one(2), PACE[3]: one(3), "all": one(4)})
+}
+
+/// 두 모델(로봇 MJCF 값 · 지금 모델 또는 dyn 파일)과, slow 면 지금 모델에 쌍둥이 `--slow` 의 늦음을 더한 것의 관절 RMSE(틱) · 멈춤 흐름
+fn check_report(b: &Bench, trs: &[Trace], dyn_file: Option<&Path>, slow: bool, csv: Option<&Path>) -> Result<Value, String> {
     let other = match dyn_file {
         Some(p) => {
             let mut d = b.mjcf();
@@ -780,11 +841,15 @@ fn check_report(b: &Bench, trs: &[Trace], dyn_file: Option<&Path>, csv: Option<&
         }
         None => b.current()?,
     };
-    let models = [("mjcf", b.mjcf()), (if dyn_file.is_some() { "dyn" } else { "current" }, other)];
+    let mut models = vec![("mjcf", b.mjcf(), false), (if dyn_file.is_some() { "dyn" } else { "current" }, other, false)];
+    if slow {
+        models.push(("slow", other, true));
+    }
     let mut out = json!({"traces": trs.iter().map(|t| json!({"name": t.name, "reads": t.n_read()})).collect::<Vec<_>>()});
     let mut all = vec![];
-    for (name, d) in models {
-        let reps: Vec<Replay> = trs.par_iter().map(|t| b.replay(&d, t)).collect::<Result<_, _>>()?;
+    for &(name, d, slow) in &models {
+        let lag = |t: &Trace| slow.then(|| crate::twin::Slow::new(&b.model(&t.start)));
+        let reps: Vec<Replay> = trs.par_iter().map(|t| b.replay_with(&d, t, lag(t))).collect::<Result<_, _>>()?;
         let r = join(trs.iter().zip(&reps).map(|(t, rp)| residuals(b, t, rp)).collect());
         let (mut cr, mut cs) = ([0.0; 6], [0.0; 6]);
         for (t, rp) in trs.iter().zip(&reps) {
@@ -798,6 +863,7 @@ fn check_report(b: &Bench, trs: &[Trace], dyn_file: Option<&Path>, csv: Option<&
             "rmse_ticks": std::array::from_fn::<f64, 6, _>(|k| r1(rms(&r[k]) / TICK)),
             "rmse_deg": std::array::from_fn::<f64, 6, _>(|k| (rms(&r[k]).to_degrees() * 1000.0).round() / 1000.0),
             "hold_creep_ticks": {"real": cr.map(r1), "sim": cs.map(r1)},
+            "by_pace": by_pace(b, trs, &reps),
         });
         all.push(reps);
     }
@@ -806,16 +872,22 @@ fn check_report(b: &Bench, trs: &[Trace], dyn_file: Option<&Path>, csv: Option<&
         use std::fmt::Write;
         let mut s = String::from("trace,tr");
         for n in kin::JOINTS {
-            let _ = write!(s, ",{n}_cmd,{n}_real,{n}_sim_{},{n}_sim_{}", models[0].0, models[1].0);
+            let _ = write!(s, ",{n}_cmd,{n}_real");
+            for m in &models {
+                let _ = write!(s, ",{n}_sim_{}", m.0);
+            }
         }
         s.push('\n');
         for (i, t) in trs.iter().enumerate() {
             for (j, row) in t.rows.iter().enumerate() {
-                let (Some(rd), Some(a), Some(c)) = (row.read, all[0][i].q[j], all[1][i].q[j]) else { continue };
-                let (ta, tc) = (source::ticks(&b.robot, &a), source::ticks(&b.robot, &c));
+                let Some(rd) = row.read else { continue };
+                let sim: Vec<[f64; 6]> = all.iter().filter_map(|r| Some(kin::ticks_from_model(&b.robot.joint_offset, &r[i].q[j]?))).collect();
                 let _ = write!(s, "{},{:.4}", t.name, row.tr);
                 for k in 0..6 {
-                    let _ = write!(s, ",{},{},{:.2},{:.2}", row.cmd[k], rd[k], ta[k], tc[k]);
+                    let _ = write!(s, ",{},{}", row.cmd[k], rd[k]);
+                    for q in &sim {
+                        let _ = write!(s, ",{:.2}", q[k]);
+                    }
                 }
                 s.push('\n');
             }
@@ -861,7 +933,7 @@ fn synth_trace(b: &Bench, truth: &Dyn, name: &str, keys: &[(f64, [f64; 6])]) -> 
     let mut rng = Lcg(11);
     for (row, q) in tr.rows.iter_mut().zip(&rp.q) {
         row.read = q.map(|q| {
-            source::ticks(&b.robot, &q).map(|x| {
+            kin::ticks_from_model(&b.robot.joint_offset, &q).map(|x| {
                 let u = rng.next();
                 (x + if u < 0.1 { -1.0 } else if u < 0.2 { 1.0 } else { 0.0 }).round()
             })
@@ -907,7 +979,7 @@ fn files(v: &[String]) -> Vec<PathBuf> {
     let mut i = 2;
     while i < v.len() {
         if v[i].starts_with("--") {
-            i += 2;
+            i += if v[i] == "--slow" { 1 } else { 2 };
             continue;
         }
         out.push(PathBuf::from(&v[i]));
@@ -924,7 +996,9 @@ fn write_json(path: &Path, v: &Value) -> Result<(), String> {
 }
 
 pub fn run(v: &[String], robot_xml: &Path) -> Result<(), String> {
-    let b = Bench::new(robot_xml)?;
+    // 기본 로봇이면 쌍둥이처럼 보정한 받침 높이의 것으로(책상에 닿는 때가 맞게)
+    let real = (robot_xml == kin::robot_xml()).then(crate::calib::real_xml);
+    let b = Bench::new(real.as_deref().unwrap_or(robot_xml))?;
     match v.get(1).map(String::as_str) {
         Some("record-plan") => {
             let out = opt(v, "--out").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("data/sysid/plan.json"));
@@ -977,7 +1051,7 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<(), String> {
             }
             let dyn_file = opt(v, "--dyn").map(PathBuf::from);
             let csv = opt(v, "--csv").map(PathBuf::from);
-            println!("{}", serde_json::to_string_pretty(&check_report(&b, &trs, dyn_file.as_deref(), csv.as_deref())?).map_err(|e| e.to_string())?);
+            println!("{}", serde_json::to_string_pretty(&check_report(&b, &trs, dyn_file.as_deref(), v.iter().any(|x| x == "--slow"), csv.as_deref())?).map_err(|e| e.to_string())?);
             Ok(())
         }
         Some("synth") => {
