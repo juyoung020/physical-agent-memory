@@ -605,11 +605,9 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
             }
             Step::Rest => {
                 // 놓고 민 물체의 새 자리까지 피해 간다
-                let mut now = crate::rl::Check::new(&run.robot, robot_xml, &run.objs)?;
-                if let Err(e) = crate::moveto::go_home(&arm, &run.robot, &mut now) {
+                if let Err(e) = crate::moveto::go_home(&arm, &run.robot, robot_xml, &run.objs) {
                     return Ok(fail(&log, n, e, &arm));
                 }
-                check = now;
                 run.at = arm.state()?;
                 log.push(json!({"step": n + 1, "did": "rest", "s": secs(t.elapsed().as_secs_f64())}));
                 i += 1;

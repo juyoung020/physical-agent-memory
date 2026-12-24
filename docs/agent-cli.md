@@ -69,7 +69,7 @@ pam-arm grip-cal [--arm host:port]
 pam-arm touch <x mm> <y mm> [--mem <memory folder>] [--arm host:port] [--go]
 ```
 
-`move` takes an object of the live map to another place on the desk. **Without `--go` it only plans and checks for collisions; with `--go` the real arm moves.** `rest` and `grip-cal` always move the arm. `rest` looks at the live map first and takes the first of 13 ways home that touches nothing (the last four rest with the arm turned aside); when all touch something it takes the usual one or the one that touches least, and says so in `touches`. `grip-cal` checks its way against the map too, and does not move when something is in it. `--help` prints the help and an unknown option is refused, both without motion.
+`move` takes an object of the live map to another place on the desk. **Without `--go` it only plans and checks for collisions; with `--go` the real arm moves.** `rest` and `grip-cal` always move the arm. `rest` looks at the live map first and takes the first of 17 ways home that touches nothing (the last eight rest with the arm turned aside); when all touch something it takes the usual one or the one that touches least, and says so in `touches`. `grip-cal` checks its way against the map too, and does not move when something is in it. `--help` prints the help and an unknown option is refused, both without motion.
 
 Needed: the live map (`pam-arm live`) for the objects, the servo server (`pam-arm servo <port>`) for `--go`, and the arm's reach clear of people. How it plans and what it checks: [real-arm.md](real-arm.md#move-an-object).
 
@@ -168,7 +168,7 @@ pam-arm seq "pick O3; place on O7; pick cup; place 220 -60; rest" --go
 pam-arm seq "grab drawer.handle; go by -70 0 0; open; rest" --go
 ```
 
-Before anything moves every step is checked for reach; the way of each step is checked against the map before it starts, with the held object in the jaws and moved objects at their new places. Hand steps that follow each other go to the servo server as one motion, without a stop between them; before and after `pick`, `grab` and `rest` the arm stands still for a moment. A failure answers `step`, `did`, `why` and `holding`, and the arm stays where it is with the torque on. The map is not looked at again on the way: a step that needs to know where something ended up has to come in the next call.
+Before anything moves every step is checked for reach; the way of each step is checked against the map before it starts, with the held object in the jaws and moved objects at their new places. Hand steps that follow each other go to the servo server as one motion, without a stop between them; before and after `pick`, `grab` and `rest` the arm stands still for a moment. `rest` in a list goes ahead when a way only grazes something (less than 8 mm deep on the map) and otherwise stays up and names the object; `pam-arm rest` goes all the same. A failure answers `step`, `did`, `why` and `holding`, and the arm stays where it is with the torque on. The map is not looked at again on the way: a step that needs to know where something ended up has to come in the next call.
 
 On the twin arm (`--slow`), one run each: drawers of three frictions opened 52 to 58 mm for 65 to 70 mm asked and stayed open, one was pushed shut again, buttons of three springs went down fully.
 

@@ -1167,15 +1167,35 @@ pub fn rest(v: &[String]) -> Result<(), String> {
 /// 훑기와 쉬기는 집게를 벌리거나 접는다: 든 물체가 있으면 떨어진다
 const HOLDS: &str = "the jaws hold an object: put it down first (pam-arm rl back after a pick)";
 
-/// 다른 명령의 한 단계로 쉬러 감(seq.rs): check 의 물체를 피하는 길로, 토크 끔
-pub(crate) fn go_home(arm: &ArmAddr, robot: &Robot, check: &mut crate::rl::Check) -> Result<(), String> {
+/// 다른 명령의 한 단계로 쉬러 감(seq.rs): objs 를 피하는 길로, 토크 끔. 모든 길이 닿으면 GRAZE 만큼 줄인 물체로 다시 보아,
+/// 스치는 길이면 그리로 가고 그래도 닿으면 서서 어느 물체인지 답한다
+pub(crate) fn go_home(arm: &ArmAddr, robot: &Robot, xml: &Path, objs: &[Obj]) -> Result<(), String> {
     if crate::rl::in_jaws(arm)? {
         return Err(HOLDS.into());
     }
     let s = arm.state()?;
-    // 닿는다는 길도 간다: 그런 여섯 번 가운데 다섯 번은 잘 쉬었고(쌍둥이), 정말 막히면 서보 서버가 선다
-    let w = pick_home(robot, check, &s).0;
-    send(arm, &w, true, None).map(drop)
+    let (mut w, mut say) = pick_home(robot, &mut crate::rl::Check::new(robot, xml, objs)?, &s);
+    if say["touches"].is_string() {
+        let less: Vec<Obj> = objs.iter().map(|o| shrunk(o, GRAZE)).collect();
+        (w, say) = pick_home(robot, &mut crate::rl::Check::new(robot, xml, &less)?, &s);
+    }
+    match say["touches"].as_str() {
+        Some(why) => Err(format!("every way to rest pushes something: {why}. The arm stays up with the torque on: move that object, or pam-arm rest to go all the same")),
+        None => send(arm, &w, true, None).map(drop),
+    }
+}
+
+/// 이만큼(m) 파고드는 것까지는 스치는 것으로 친다: 지도의 물체는 실제보다 몇 mm 크다
+const GRAZE: f64 = 0.008;
+
+/// 옆면과 윗면을 d(m)만큼 안으로 줄인 물체
+fn shrunk(o: &Obj, d: f64) -> Obj {
+    let k = |half: f64| (1.0 - d / half.max(1e-6)).max(0.05);
+    let r = k(0.5 * o.len.min(o.wid));
+    let tall = o.top - o.bottom;
+    let z = k(tall);
+    let at = |p: V3| [o.c[0] + r * (p[0] - o.c[0]), o.c[1] + r * (p[1] - o.c[1]), o.bottom + z * (p[2] - o.bottom)];
+    Obj { len: r * o.len, wid: r * o.wid, top: o.bottom + z * tall, outline: o.outline.iter().map(|q| [r * q[0], r * q[1]]).collect(), tris: o.tris.iter().map(|t| t.map(at)).collect(), ..o.clone() }
 }
 
 /// 쉬는 자세로 가서 토크를 끔
@@ -1205,7 +1225,9 @@ fn homes(s: &[f64; 6]) -> Vec<Vec<Way>> {
     let mut all = vec![home_ways(), straight.clone(), first.clone(), keep(home_ways()), keep(straight.clone()), keep(first.clone()), shut(&home_ways()), shut(&straight), shut(&first)];
     // 앞자리에 물체가 있으면(쉬는 손의 카메라가 그 위에 내려앉는다) 옆을 보고 쉰다
     for pan in [350.0, -350.0, 700.0, -700.0] {
-        all.push(first.iter().map(|&(n, q)| (n, if n == "lift" { q } else { [q[0] + pan, q[1], q[2], q[3], q[4], q[5]] })).collect());
+        for w in [&home_ways(), &first] {
+            all.push(w.iter().map(|&(n, q)| (n, if matches!(n, "lift" | "hover") { q } else { [q[0] + pan, q[1], q[2], q[3], q[4], q[5]] })).collect());
+        }
     }
     all
 }
