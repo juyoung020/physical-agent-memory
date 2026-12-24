@@ -8,6 +8,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Added
 - `pick` in `pam-arm seq` tries the policy and grasps computed from the mesh in the physics while the arm is on its way, and uses the one that works most often: 70 of 95 objects end on the box instead of 42 (twin arm).
 - `pam-arm rl bench --choose` measures that choice against the policy alone.
+- `pam-arm carried <recording> <memory>...` scores the map after every object the arm moved in a recording: place, height, ghosts, id and name, against a reference taken from the recording's own photos and depth (`docs/dynamic_bench.md`).
 - `pam-arm servo --acc <0-254>` sets the acceleration register of the servos, and the registers in each motion trace also name the smallest and largest position a servo accepts. The default is 254; on the real arm 0 moves the same and 100 is slower.
 - `segbench`: runs recorded photos through the segmenter and compares two versions mask by mask (`docs/sam3.md`).
 - `pam-arm seq` looks for every placed object on the live map while the arm goes on, and stops when it is more than 30 mm from its goal; `seen` in the answer says how far off each one is. Tried with recorded map states and a stand-in map only.

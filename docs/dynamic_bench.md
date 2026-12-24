@@ -185,3 +185,24 @@ The true new place is where the arm was told to put the object, so `error_mm` ho
 time until the sweep looks there. `gt.txt` in the folder is the `deskbench` truth file; with `--map on --record` the stream is kept as
 `stream.mmf`, to replay and score with the toolkit as above. The twin arm stops on load in the far poses of the default sweep, so its plan comes with a
 shorter one (`arm/scenes/movebench_sweep.json`, 79 s). The live map needs about 4 GB of GPU memory next to other maps.
+
+## Objects the arm moved, in a recording (`pam-arm carried`)
+
+Scores the map after every object the real arm put down in a recorded stream. The place it is compared with comes from the recording alone, not from masks or the map.
+
+```
+target/release/ondevice --stream data/bench/desk/<rec>.mmf --every 20 --scene-vox 0.002 --no-drop --max-depth 1.2 --min-depth 0.1 --floor-z -0.015 --complete off --seg-cache <store> --out <mem>
+target/release/pam-arm carried data/bench/desk/<rec>.mmf <mem> [<mem of another version> …] --json <rec>.json --shots <folder>
+target/release/pam-arm carried --sum *.json          # one table over all recordings, one column per memory folder
+```
+
+**Reference** (`arm/src/carried.rs`). All frames before the grasp and all frames after the release (15 per second, until the next grasp) give two pictures of the place from above: colour and height in 2 mm cells. The raised patch under the jaws in the first picture is searched in the second, turned and shifted. `--shots` writes both with its outline. A move counts for the place only when enough of the object was seen and the two pictures agree; for id, name, ghosts and split records every move of a known object counts. Along a long object the first 25 mm are left out: its flat ends do not show in depth, and the map often knows only one end. Height is the change since before the grasp.
+
+| value | meaning |
+|---|---|
+| first photo, 2, 5, 10 s, last | distance and height error at that time; `last` is before the next grasp |
+| never within 1 cm | not at 1 cm when the watch ended |
+| share of the first 20 s | time with both place and height within 1 cm |
+| ghosts · second records | records born after the grasp, nearest to the old · the new place |
+
+With `--every 20` the map sees a photo every 1.3 s, about the live rate.
