@@ -354,6 +354,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- The servo server runs one motion at a time: a second request while one runs is answered `ok: false` and not started. Both ran before, the goals jumping between the two paths.
 - `rl on pick` rises from rest with the jaws closed when something stands beside them: 8 of 20 blocked picks became free, without touching the neighbour.
 - Viewer: a moved object no longer stays drawn at its old place as well, after the map gave up its remembered shape and built a new one.
 - Boxes in simulated scenes had their faces inside out: the pick policies see which way a face looks and never lifted one (0 of 36, now 50 of 72).

@@ -153,6 +153,8 @@ pub struct Arm<B: Bus> {
     hold_id: Mutex<Option<u64>>,
     /// 지금 미는 세기 · 지난 부하 합(ease_off)
     push: Mutex<(f64, f64)>,
+    /// 동작 요청 하나가 도는 동안 잠긴다: 둘이 함께 돌면 목표가 두 길 사이를 오간다
+    busy: Mutex<()>,
 }
 
 /// 키 사이를 곧게 잇는 길을 이만큼(s)의 창으로 고르게 섞는다: 키에서 서지 않고 지나가고, 처음과 끝에서만 부드럽게 출발하고 선다.
@@ -276,6 +278,7 @@ impl<B: Bus + 'static> Arm<B> {
             trace: Mutex::new((None, Value::Null)),
             hold_id: Mutex::new(None),
             push: Mutex::new((1.0, 0.0)),
+            busy: Mutex::new(()),
         })
     }
 
@@ -639,6 +642,13 @@ impl<B: Bus + 'static> Arm<B> {
                     continue;
                 }
             };
+            // 기다렸다 하지 않는다: 이 요청은 지금 자세에서 계획한 것이다
+            let Ok(turn) = self.busy.try_lock() else {
+                if say(&mut w, &json!({"ok": false, "why": "another motion is running; this one was not started"})).is_err() {
+                    return;
+                }
+                continue;
+            };
             if req["stream"] == true {
                 let _ = w.set_nodelay(true);
                 // 시간 제한은 읽는 소켓에 건다: Windows 에서는 try_clone 한 쪽에 걸면 듣지 않는다
@@ -648,6 +658,7 @@ impl<B: Bus + 'static> Arm<B> {
                 self.carry(None);
                 let _ = r.get_ref().set_read_timeout(None);
                 self.log(&format!("stream {res}"));
+                drop(turn);
                 if say(&mut w, &res).is_err() {
                     return;
                 }
@@ -670,6 +681,7 @@ impl<B: Bus + 'static> Arm<B> {
             };
             self.carry(None);
             self.log(&format!("move {res}"));
+            drop(turn);
             if say(&mut w, &res).is_err() {
                 return;
             }
@@ -955,6 +967,30 @@ mod tests {
             std::thread::sleep(POLL);
         }
         assert!(v["hold"] == true && v["ok"] == true, "{v}");
+    }
+
+    /// 한 동작이 도는 동안 온 다른 연결의 요청은 시작하지 않는다. 끝난 뒤에는 받는다
+    #[test]
+    fn one_motion_at_a_time() {
+        let (a, ..) = arm(None, 0.0);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let b = a.clone();
+        std::thread::spawn(move || l.incoming().flatten().for_each(|c| { let b = b.clone(); std::thread::spawn(move || b.h_move(c)); }));
+        let go = move |pan: f64| -> Value {
+            let mut c = TcpStream::connect(at).unwrap();
+            writeln!(c, "{}", json!({"keys": [[0.6, [pan, 2047, 2047, 2047, 2047, 2400]]]})).unwrap();
+            let mut l = String::new();
+            BufReader::new(c).read_line(&mut l).unwrap();
+            serde_json::from_str(&l).unwrap()
+        };
+        let first = std::thread::spawn(move || go(2147.0));
+        std::thread::sleep(Duration::from_millis(200));
+        let second = go(1947.0);
+        assert!(second["ok"] == false && second["why"].as_str().unwrap().contains("another motion"), "{second}");
+        let first = first.join().unwrap();
+        assert!(first["ok"] == true && first["pos"][0] == 2147, "{first}");
+        assert_eq!(go(2047.0)["ok"], true);
     }
 
     #[test]

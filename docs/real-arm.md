@@ -40,7 +40,7 @@ One JSON line per request line:
 
 ## 7757 motion
 
-Two request forms, one JSON line each. Answer line when done: `{"ok":true,"pos":[...]}`, or `{"ok":false,"why":"...","pos":[...]}`.
+Two request forms, one JSON line each. Answer line when done: `{"ok":true,"pos":[...]}`, or `{"ok":false,"why":"...","pos":[...]}`. One motion runs at a time: a request that comes while another runs is answered `ok: false` at once and is not started.
 
 - **Keys** `{"keys":[[t, [6 ticks]], ...], "torque_off_end": true|false}` with t in seconds from the start, increasing.
 - **Held object** (optional): `"hold_id": <memory object id>`, the object the request grasps or carries (`pam-arm move` sends it on the grasp and carry requests). While that request runs, and after it as long as the jaws hold, every answer of the state port also carries `"hold_id"`, and `pam-arm live` puts it in the grasp it streams when the gripper closes on something (`Grasp.id` = that memory id, frame flag `GRASP_MEM_ID`), so the map takes that object as the one in the gripper instead of guessing the nearest.
