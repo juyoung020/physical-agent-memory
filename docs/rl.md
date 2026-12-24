@@ -20,19 +20,19 @@ With that squeeze, late joints and the real arm's geometry, the map 1 cm off and
 
 | Objects | `pick.bin` |
 |---|---|
-| 96 shapes made in code | 75.2 % |
-| 64 scans | 39.3 % |
-| 64 scans, 13 to 34 cm away and up to 80° to the side | 36.8 % |
-| 64 scans, drawn turned by 30° in the map | 33.8 % |
-| 19 objects from maps | 56.9 % |
+| 96 shapes made in code | 77.1 % |
+| 64 scans | 45.6 % |
+| 64 scans, 13 to 34 cm away and up to 80° to the side | 41.2 % |
+| 64 scans, drawn turned by 30° in the map | 38.0 % |
+| 19 objects from maps | 61.7 % |
 
-Of the lifted ones 88 to 98 % are still held after 5 s of shaking with 0.5 g. The median pick takes 1.9 s on the shapes. By the map's error, on the 19 objects from maps with the catch reported 0.16 s after both jaws touch (1,024 episodes each):
+Of the lifted ones 89 to 98 % are still held after 5 s of shaking with 0.5 g. The median pick takes 2.0 s on the shapes. By the map's error, on the 19 objects from maps with the catch reported 0.16 s after both jaws touch (1,024 episodes each):
 
 | Map error of the object's place | 0 cm | 1 cm | 3 cm | 5 cm |
 |---|---|---|---|---|
-| `pick.bin` | 59.2 % | 56.5 % | 50.6 % | 34.6 % |
+| `pick.bin` | 62.1 % | 60.0 % | 48.7 % | 35.3 % |
 
-It was also trained not to push the object before the first grasp. On a model of the white roll of tape with the map 1 cm off it lifts 99 %, and 95 % when the map draws the wall 3 mm too thick on each side. With the map 4 cm off this depends on the direction: 8 to 100 %.
+It was also trained not to push the object before the first grasp. A map draws thin walls too thick. On rings (85 mm across, 51 mm high) that the map shows with a 5.5 mm wall it lifts 85, 99 and 100 % when the wall is really 2, 3 and 4 mm and the map is 1 cm off, and 51 to 53 % when it is 4 cm off (256 episodes each).
 
 `place.bin` was trained to take over from `pick.bin`: 60 % of its episodes start at a moment when `pick.bin` had just lifted the object and the arm stands still for up to 0.75 s. Opening the jaws while the object is still high over the other one costs reward. With the `pick.bin` before the present one, on 15 objects neither had seen, both together pick an object up and leave it at rest on another one in 45.7 % of 4,000 episodes with the map right, and in 43.8 % with the map 1 cm off and meshes drawn 3 mm too thick on each side; at 3 cm with the same thick meshes 22.1 % of 800. `place.bin` alone, picking the object up by itself, reaches 31.8, 29.0 and 13.4 % (800 episodes each).
 
