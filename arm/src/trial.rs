@@ -1,4 +1,4 @@
-//! 팔을 움직이기 전에 물리에서 해 본다: 지도의 물체들로 된 장면에 서보 서버의 동작 코드(motion.rs)와 쌍둥이 팔(twin.rs `--slow`)을 가상 시계로 맞물려,
+//! 팔을 움직이기 전에 물리에서 해 본다: 지도의 물체들로 된 장면에 서보 서버의 동작 코드(motion.rs)와 쌍둥이 팔(twin.rs)을 가상 시계로 맞물려,
 //! 기다리지 않고 집기 하나를 끝까지 돌린다. `rl bench` 와 `seq` 의 집기 고르기가 쓴다.
 use crate::moveto::Way;
 use crate::rl::{DT, Policy, Step};
@@ -28,7 +28,7 @@ impl<'m> Trial<'m> {
         let (bus, io) = twin::TwinBus::new(ps.arm(), off);
         let arm = motion::Arm::new(bus, motion::open_log(if cfg!(windows) { "NUL" } else { "/dev/null" })?);
         motion::CLOCK.set(Some(0.0));
-        let t = Trial { ps, arm, io, phy: twin::Stepper::new(true), k: 0 };
+        let t = Trial { ps, arm, io, phy: twin::Stepper::default(), k: 0 };
         let p = t.read()?;
         motion::Bus::enable(&mut *t.arm.bus(), &p.map(|x| x as u16));
         Ok(t)

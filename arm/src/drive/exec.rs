@@ -55,6 +55,8 @@ pub(super) fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, 
     // 집게 실행기: 닿음 전(None) · 조임(닿은 각, 시작 시각, None) · 쥐고 있기(…, Some(쥐기 시작한 각)). 프로그램 명령이 쥔 각보다 열리면 놓음
     let mut grip_phase: Option<(f64, f64, Option<f64>)> = None;
     let mut grip_hist: std::collections::VecDeque<f64> = Default::default();
+    // 닫기 시작한 때의 집게 각(여는 명령이 오면 지운다)
+    let mut close_from: Option<f64> = None;
     let mut grip_checked = false;
     let prog_grip = |k: usize| p.cmds[k.min(p.cmds.len() - 1)][5];
     let mut held = false;
@@ -126,7 +128,13 @@ pub(super) fn simulate(rig: &mut Rig, robot: &Robot, start: &Snap, rest: &[(V3, 
                         grip_hist.pop_front();
                     }
                     let still = grip_hist.len() == STALL_N && grip_hist.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b)) - grip_hist.iter().fold(f64::INFINITY, |a, &b| a.min(b)) < STALL_MOVE;
-                    if still && pg < qm0[5] - STALL_LAG && pg <= prog_grip(k.saturating_sub(1)) + 1e-9 {
+                    let was = prog_grip(k.saturating_sub(1));
+                    if pg > was + 1e-9 {
+                        close_from = None;
+                    } else if pg < was - 1e-9 {
+                        close_from.get_or_insert(qm0[5]);
+                    }
+                    if still && pg < qm0[5] - STALL_LAG && close_from.is_some_and(|a| a - qm0[5] > crate::motion::MOVED * std::f64::consts::TAU / 4096.0) {
                         grip_hist.clear();
                         grip_phase = Some((qm0[5], t, None));
                         events.push((t, si, json!({"ev": "gripper_contact", "gap_mm": r1(jm.gap(qm0[5]) * 1000.0)})));

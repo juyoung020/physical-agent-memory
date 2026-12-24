@@ -98,7 +98,8 @@ pub const SQUEEZE: f64 = 0.0025;
 const SQUEEZE_S: f64 = 0.3;
 /// 쥐고 있는 동안 집게 힘: 힘 한계의 이 몫(과부하 문턱 OVERLOAD_FRAC 아래). 실물 서보에서는 토크 한계를 이 몫으로 낮추고 끝까지 닫는 것과 같다
 pub const HOLD_FRAC: f64 = 0.7;
-/// 닿음 판정(실물 팔처럼 집게 각만으로): 명령보다 이만큼(rad, 1°) 넘게 열린 채 STALL_N 명령(0.1 s) 동안 STALL_MOVE(rad, 0.5°) 안으로만 움직임
+/// 닿음 판정(실물 팔처럼 집게 각만으로): 명령보다 이만큼(rad, 1°) 넘게 열린 채 STALL_N 명령(0.1 s) 동안 STALL_MOVE(rad, 0.5°) 안으로만 움직임.
+/// 닫기 시작한 뒤 motion::MOVED 만큼은 움직였어야 한다: 막 출발하는 집게는 닿은 것이 아니다
 const STALL_LAG: f64 = 0.01745;
 const STALL_MOVE: f64 = 0.0087;
 const STALL_N: usize = 5;

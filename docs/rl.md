@@ -108,7 +108,7 @@ Mesh points, nine values each (place × 10 and normal in the gripper frame, thic
 pam-arm rl bench <scene.txt> … [--weights FILE] … [--near N] [--place] [--secs S] [--out FILE.jsonl]
 ```
 
-Runs the pick policy, the motion code of the servo server and the physics of `pam-arm twin --slow` in step on a virtual clock (`arm/src/rlbench.rs`): one pick takes about 0.15 s of CPU time, spread over all threads, instead of 25 s of waiting for each on the twin server. What is the same for every run of a scene is built once and shared by the runs: the physics model with the objects settled, and for each policy the rehearsal and the checked way up. No rule stops anything there. Each is only noted, and after the pick the object has to hang 25 mm up for one more second. The answer counts for every rule how often it said no and how often the object was lifted all the same, so a rule that refuses what works shows itself. When a scene cannot be opened the answer is `ok: false` with the number of missing runs in `why`. `--near N` adds N runs per scene with the object 5 mm and up to 5° off its place on the map. `--place` goes on with `place.bin` and puts the first object of the scene on the second; `lifted` then counts the objects that lie on it, let go, with their middle within 45 mm of its middle.
+Runs the pick policy, the motion code of the servo server and the physics of `pam-arm twin` in step on a virtual clock (`arm/src/rlbench.rs`): one pick takes about 0.15 s of CPU time, spread over all threads, instead of 25 s of waiting for each on the twin server. What is the same for every run of a scene is built once and shared by the runs: the physics model with the objects settled, and for each policy the rehearsal and the checked way up. No rule stops anything there. Each is only noted, and after the pick the object has to hang 25 mm up for one more second. The answer counts for every rule how often it said no and how often the object was lifted all the same, so a rule that refuses what works shows itself. When a scene cannot be opened the answer is `ok: false` with the number of missing runs in `why`. `--near N` adds N runs per scene with the object 5 mm and up to 5° off its place on the map. `--place` goes on with `place.bin` and puts the first object of the scene on the second; `lifted` then counts the objects that lie on it, let go, with their middle within 45 mm of its middle.
 
 2026-12-24, 70 scenes with 6 places each, 420 picks per policy:
 
@@ -132,7 +132,7 @@ To the side it stays the same up to 90° (108 of 108) and halves at 105°. A box
 
 The table adds three policies up, the 2 s row two of them. The same scenes on the twin server, without the changed places, end the same way in 141 of 166 runs.
 
-With the response of the real arm as in [sysid.md](sysid.md#response-of-twin---slow), `pick.bin` lifts 299 of the 420 (median 1.50 s) with the freed acceleration of the arm since 2026-12-25. With the acceleration it had before it lifts 307 (1.96 s): 273 are lifted with both, 26 only now and 34 only then, which is chance. Setting down (`--place`) works in 154 of 248 with the freed arm and in 159 before.
+`pick.bin` lifts 294 of the 420 (median 1.46 s), and 784 of 1120 with 16 places per scene; `--place` sets down 179 of 248. With the servo model before it was 302 (1.52 s), 799 and 164: the picks differ by chance.
 
 The ten real picks of the white tape in the night of 2026-12-24, each with the roll alone at the place and in the shape of its map, six tries per map (`--near 5`), real arm and twin both with the acceleration of that night:
 
@@ -141,7 +141,7 @@ The ten real picks of the white tape in the night of 2026-12-24, each with the r
 | `pick.bin` | 5 of 5 | 59 of 60 | 1.74 to 1.90 | 1.82 to 2.02 |
 | `pick3` (not in the repository) | 4 of 5 | 56 of 60 | 1.54 to 1.66 | 1.44 to 1.60 |
 
-The one real miss of `pick3` is not among the five of the twin. With the freed acceleration the twin lifts 59 and 58 of 60, in 1.42 to 2.42 s and 1.16 to 1.74 s.
+The one real miss of `pick3` is not among the five of the twin. With the arm as it is since 2026-12-25 the twin lifts 60 and 59 of 60, in 1.34 to 2.42 s and 1.08 to 1.18 s.
 
 ### The way `pam-arm seq` chooses
 
@@ -200,7 +200,7 @@ On the twin arm, 22 pairs in three scenes, one try each, mostly small and tall t
 
 | Twin arm | Picked | Policy says placed | Still on it afterwards |
 |---|---|---|---|
-| `twin --slow` | 10 | 7 | 3 |
+| twin | 10 | 7 | 3 |
 | `twin` | 14 | 13 | 5 |
 
 The `place.bin` before this one left 4 and 2 there in the same test; with so few tries that does not tell the two apart.
@@ -221,7 +221,7 @@ The check on the arm model has no contact forces. For `pick` it lets the jaws pu
 
 | Twin arm | Lifted | Time |
 |---|---|---|
-| `twin --slow`: joints nearly as late as the real ones | 10 of 16 | 1.5 to 2.3 s |
+| twin with joints nearly as late as the real ones | 10 of 16 | 1.5 to 2.3 s |
 | `twin`: joints faster than the real ones | 12 of 16 | 1.0 to 3.1 s |
 
-The weights before these, which lifted the real roll in 13 of 14 tries, lift 5 and 7 of the same 16. Each object was tried once, so one or two objects more or less mean nothing. Not lifted with `--slow`: in four the jaws closed on nothing (one of them a scanned roll that is lifted without `--slow`), one was not reached within 6 s, and one scanned roll was refused by the check before the start.
+The weights before these, which lifted the real roll in 13 of 14 tries, lift 5 and 7 of the same 16. Each object was tried once, so one or two objects more or less mean nothing. Not lifted on that twin: in four the jaws closed on nothing (one of them a scanned roll that is lifted without `--slow`), one was not reached within 6 s, and one scanned roll was refused by the check before the start.

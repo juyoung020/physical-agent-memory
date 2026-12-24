@@ -19,13 +19,13 @@ using namespace pp::d64;
 static constexpr int kWorldNcon = 256;
 
 // 컴파일된 모델은 수십 MB(팔 메쉬), 세계의 상태는 1 MB 쯤이라 모델은 읽기만 하며 복사한 세계들이 함께 쓴다.
-// 세계마다 바뀌는 모델 값(dof_frictionloss · actuator_forcerange)만 세계가 따로 갖는다
+// 세계마다 바뀌는 모델 값(dof_frictionloss)만 세계가 따로 갖는다
 using Model = std::shared_ptr<const mjModel>;
 static Model own(mjModel* m) { return Model(m, [](const mjModel* p) { mj_deleteModel(const_cast<mjModel*>(p)); }); }
 
 struct pp_world {
   Model m;
-  std::vector<double> frictionloss, forcerange;
+  std::vector<double> frictionloss;
   std::unique_ptr<HostModel> hm;
   std::vector<double> buf;
   W w;
@@ -43,8 +43,6 @@ static pp_world* make_world(Model m, char* err, int errlen) {
     w->hm = std::make_unique<HostModel>(w->m.get());
     w->frictionloss.assign(w->m->dof_frictionloss, w->m->dof_frictionloss + w->m->nv);
     w->hm->use_frictionloss(w->frictionloss.data());
-    w->forcerange.assign(w->m->actuator_forcerange, w->m->actuator_forcerange + 2 * w->m->nu);
-    w->hm->use_forcerange(w->forcerange.data());
   } catch (const std::exception& e) {
     put_err(err, errlen, e.what());
     delete w;
@@ -93,10 +91,7 @@ pp_world* pp_world_load_string(const char* xml, const char* dir, char* err, int 
 pp_world* pp_world_copy(const pp_world* src, char* err, int errlen) {
   if (!src) { put_err(err, errlen, "src 가 NULL"); return nullptr; }
   pp_world* w = make_world(src->m, err, errlen);
-  if (w) {
-    std::copy(src->frictionloss.begin(), src->frictionloss.end(), w->frictionloss.begin());
-    std::copy(src->forcerange.begin(), src->forcerange.end(), w->forcerange.begin());
-  }
+  if (w) std::copy(src->frictionloss.begin(), src->frictionloss.end(), w->frictionloss.begin());
   return w;
 }
 
@@ -108,7 +103,6 @@ pp_world* pp_world_copy_scaled(const pp_world* src, int n, const int* field, con
   mjModel* m = mj_copyModel(nullptr, src->m.get());
   if (!m) { put_err(err, errlen, "모델 복사 실패"); return nullptr; }
   std::copy(src->frictionloss.begin(), src->frictionloss.end(), m->dof_frictionloss);
-  std::copy(src->forcerange.begin(), src->forcerange.end(), m->actuator_forcerange);
   for (int i = 0; i < n; i++) {
     const int f = field[i], j = id[i];
     const double s = k[i];
@@ -253,18 +247,13 @@ int pp_world_contact_force(const pp_world* w, int i, double force[3], double* no
 
 int pp_world_actuator_force(const pp_world* w, double* out) { return copy_out(out, w->w.actuator_force, w->m->nu); }
 
+int pp_world_bias(const pp_world* w, double* out) { return copy_out(out, w->w.qfrc_bias, w->m->nv); }
+
 int pp_world_set_dof_frictionloss(pp_world* w, int dof, double v) {
   if (dof < 0 || dof >= w->m->nv || !(v > 0)) return -1;
   // 엔진은 이 세계의 배열을 가리킨다(make_world): 다음 단계부터 이 값. 0 이 아닌 값끼리만 바꿔 구속 행 수는 그대로
   if (w->frictionloss[dof] == 0) return -1;
   w->frictionloss[dof] = v;
-  return 0;
-}
-
-int pp_world_set_force_limit(pp_world* w, int act, double v) {
-  if (act < 0 || act >= w->m->nu || !(v > 0)) return -1;
-  w->forcerange[2 * act] = -v;
-  w->forcerange[2 * act + 1] = v;
   return 0;
 }
 

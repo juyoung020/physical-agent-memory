@@ -1,236 +1,64 @@
 {
-  "fit": {
-    "iterations": 22,
-    "joints": {
-      "elbow_flex": {
-        "rmse_ticks_after": 1.25,
-        "rmse_ticks_before": 2.64,
-        "sd_local": {
-          "armature": 0.186,
-          "backlash_rad": 0.01,
-          "creep": 1.434,
-          "deadband_rad": 0.001,
-          "friction_load": 0.06,
-          "frictionloss": 0.035,
-          "kp": 0.058,
-          "kv": 0.324,
-          "latency_s": 0.004
-        },
-        "status": {
-          "armature": "fitted",
-          "backlash_rad": "fixed",
-          "creep": "fitted",
-          "deadband_rad": "fitted",
-          "friction_load": "fitted",
-          "frictionloss": "fitted",
-          "kp": "fitted",
-          "kv": "fitted",
-          "latency_s": "fitted"
-        }
-      },
-      "gripper": {
-        "rmse_ticks_after": 4.31,
-        "rmse_ticks_before": 21.47,
-        "sd_local": {
-          "armature": 0.222,
-          "backlash_rad": 0.01,
-          "creep": 2.119,
-          "deadband_rad": 0.001,
-          "friction_load": 0.099,
-          "frictionloss": 0.168,
-          "kp": 0.19,
-          "kv": 0.626,
-          "latency_s": 0.02
-        },
-        "status": {
-          "armature": "fitted",
-          "backlash_rad": "fixed",
-          "creep": "fitted",
-          "deadband_rad": "fitted",
-          "friction_load": "fitted",
-          "frictionloss": "fitted",
-          "kp": "fitted",
-          "kv": "fitted",
-          "latency_s": "fitted"
-        }
-      },
-      "shoulder_lift": {
-        "rmse_ticks_after": 0.82,
-        "rmse_ticks_before": 2.6,
-        "sd_local": {
-          "armature": 0.168,
-          "backlash_rad": 0.01,
-          "creep": 0.323,
-          "deadband_rad": 0.0,
-          "friction_load": 0.025,
-          "frictionloss": 0.029,
-          "kp": 0.042,
-          "kv": 0.108,
-          "latency_s": 0.005
-        },
-        "status": {
-          "armature": "fitted",
-          "backlash_rad": "fixed",
-          "creep": "fitted",
-          "deadband_rad": "fitted",
-          "friction_load": "fitted",
-          "frictionloss": "fitted",
-          "kp": "fitted",
-          "kv": "fitted",
-          "latency_s": "fitted"
-        }
-      },
-      "shoulder_pan": {
-        "rmse_ticks_after": 0.33,
-        "rmse_ticks_before": 0.76,
-        "sd_local": {
-          "armature": 0.358,
-          "backlash_rad": 0.01,
-          "creep": 0.435,
-          "deadband_rad": 0.0,
-          "friction_load": 0.122,
-          "frictionloss": 0.128,
-          "kp": 0.106,
-          "kv": 0.439,
-          "latency_s": 0.007
-        },
-        "status": {
-          "armature": "fitted",
-          "backlash_rad": "fixed",
-          "creep": "fitted",
-          "deadband_rad": "fitted",
-          "friction_load": "fitted",
-          "frictionloss": "fitted",
-          "kp": "fitted",
-          "kv": "fitted",
-          "latency_s": "fitted"
-        }
-      },
-      "wrist_flex": {
-        "rmse_ticks_after": 1.0,
-        "rmse_ticks_before": 2.31,
-        "sd_local": {
-          "armature": 0.633,
-          "backlash_rad": 0.01,
-          "creep": 0.463,
-          "deadband_rad": 0.001,
-          "friction_load": 0.11,
-          "frictionloss": 0.06,
-          "kp": 0.149,
-          "kv": 1.348,
-          "latency_s": 0.003
-        },
-        "status": {
-          "armature": "fitted",
-          "backlash_rad": "fixed",
-          "creep": "fitted",
-          "deadband_rad": "fitted",
-          "friction_load": "fitted",
-          "frictionloss": "fitted",
-          "kp": "fitted",
-          "kv": "fitted",
-          "latency_s": "fitted"
-        }
-      },
-      "wrist_roll": {
-        "rmse_ticks_after": 0.5,
-        "rmse_ticks_before": 5.32,
-        "sd_local": {
-          "armature": 0.167,
-          "backlash_rad": 0.01,
-          "creep": 0.176,
-          "deadband_rad": 0.0,
-          "friction_load": 0.069,
-          "frictionloss": 0.118,
-          "kp": 0.073,
-          "kv": 0.164,
-          "latency_s": 0.004
-        },
-        "status": {
-          "armature": "fitted",
-          "backlash_rad": "fixed",
-          "creep": "fitted",
-          "deadband_rad": "fitted",
-          "friction_load": "fitted",
-          "frictionloss": "fitted",
-          "kp": "fitted",
-          "kv": "fitted",
-          "latency_s": "fitted"
-        }
-      }
-    },
-    "reads": 7636,
-    "traces": [
-      "1797762945718.jsonl"
-    ],
-    "gripper_note": "gripper keeps the earlier values: the 2026-12-20 excitation trace moves the gripper only in air (fit kp 6.35 reproduced free motion but quartered the grip force, so the real foam pick7 failed in sim); grip force needs a squeeze trace"
-  },
   "joints": {
     "elbow_flex": {
-      "armature": 0.042351437805835265,
-      "backlash_rad": 0.0,
-      "creep": 0.00010000000000000009,
-      "deadband_rad": 0.0023552669066124166,
-      "friction_load": 0.08884691531765333,
-      "frictionloss": 0.43388272483182727,
-      "kp": 31.85566679861629,
-      "kv": 0.33215909385632314,
-      "latency_s": 0.018965347537081654
+      "acc": 5181.0,
+      "armature": 0.014,
+      "creep": 0.0001,
+      "damping": 1.175,
+      "friction_load": 0.218,
+      "frictionloss": 0.28,
+      "kp": 26.74,
+      "latency_s": 0.0011
     },
     "gripper": {
-      "armature": 0.028000000000000004,
-      "backlash_rad": 0,
-      "creep": 0.11111111111111109,
-      "deadband_rad": 0.0023009711818284618,
-      "friction_load": 0,
-      "frictionloss": 0.2,
-      "kp": 24.999999999999996,
-      "kv": 0.068,
-      "latency_s": 0
+      "acc": 5413.0,
+      "armature": 0.014,
+      "creep": 0.11111,
+      "damping": 0.984,
+      "friction_load": 0.337,
+      "frictionloss": 0.373,
+      "kp": 28.49,
+      "latency_s": 0.0102
     },
     "shoulder_lift": {
-      "armature": 0.06013994276664793,
-      "backlash_rad": 0.0,
-      "creep": 0.0008358377161987793,
-      "deadband_rad": 0.0034552039498187176,
-      "friction_load": 0.3770052102577362,
-      "frictionloss": 0.19112353793781373,
-      "kp": 48.65184545447004,
-      "kv": 1.7286373823078152,
-      "latency_s": 0.0
+      "acc": 5474.0,
+      "armature": 0.014,
+      "creep": 0.00084,
+      "damping": 1.212,
+      "friction_load": 0.638,
+      "frictionloss": 0.04,
+      "kp": 31.47,
+      "latency_s": 0.0114
     },
     "shoulder_pan": {
-      "armature": 0.01897129500011546,
-      "backlash_rad": 0.0,
-      "creep": 0.03501618187462014,
-      "deadband_rad": 0.0030824530696506513,
-      "friction_load": 0.007016629144613712,
-      "frictionloss": 0.1301486750634907,
-      "kp": 25.629524712480144,
-      "kv": 0.3149690679918265,
-      "latency_s": 0.01703620257022694
+      "acc": 5339.0,
+      "armature": 0.014,
+      "creep": 0.03502,
+      "damping": 1.315,
+      "friction_load": 0.153,
+      "frictionloss": 0.3,
+      "kp": 34.32,
+      "latency_s": 0.0086
     },
     "wrist_flex": {
-      "armature": 0.00318399164836928,
-      "backlash_rad": 0.0,
-      "creep": 0.00010000000000000009,
-      "deadband_rad": 0.001196849706009953,
-      "friction_load": 0.25240469201990867,
-      "frictionloss": 0.16177194863782426,
-      "kp": 32.55420693368392,
-      "kv": 0.02371604940709218,
-      "latency_s": 0.01762884894304985
+      "acc": 5462.0,
+      "armature": 0.014,
+      "creep": 0.0001,
+      "damping": 1.191,
+      "friction_load": 0.341,
+      "frictionloss": 0.138,
+      "kp": 31.25,
+      "latency_s": 0.009
     },
     "wrist_roll": {
-      "armature": 0.12527,
-      "backlash_rad": 0.0,
-      "creep": 0.10038090799605569,
-      "deadband_rad": 0.0044800989437420585,
-      "friction_load": 0.0,
-      "frictionloss": 0.27871,
-      "kp": 74.69922,
-      "kv": 1.8,
-      "latency_s": 0.01199100675700356
+      "acc": 5547.0,
+      "armature": 0.014,
+      "creep": 0.10038,
+      "damping": 1.574,
+      "friction_load": 0.189,
+      "frictionloss": 0.121,
+      "kp": 44.63,
+      "latency_s": 0.0147
     }
   }
 }

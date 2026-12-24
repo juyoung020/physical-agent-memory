@@ -1,6 +1,6 @@
 //! `pam-arm rl bench <장면.txt> … [--weights <파일>] … [--near <n>] [--place] [--secs s] [--out <jsonl>]`: 집기(`--place` 면 이어서 둘째 물체 위에 놓기까지) 정책과 거절 · 정지 규칙이 맞는지 잰다.
 //!
-//! 정책(rlpick.rs) · 서보 서버의 동작 코드(motion.rs) · 쌍둥이의 물리(twin.rs `--slow`)를 가상 시계로 한 칸씩 맞물려, 기다리지 않고 여러 장면을 한꺼번에 돌린다.
+//! 정책(rlpick.rs) · 서보 서버의 동작 코드(motion.rs) · 쌍둥이의 물리(twin.rs)를 가상 시계로 한 칸씩 맞물려, 기다리지 않고 여러 장면을 한꺼번에 돌린다.
 //! `--choose`: 정책 대신 `seq` 가 고르는 방법을 잰다([`crate::choose::bench`]).
 //! 규칙은 하나도 막지 않고 "막았을 것"이라고 적기만 한다. 끝까지 해 본 뒤 물체가 정말 들려 있는지와 견주어, 규칙마다 막은 판 가운데 실제로는 들린 판을 센다.
 use crate::rl::{Check, Policy, Step};
@@ -145,7 +145,7 @@ fn one(c: &Common, st: &Stage, weights: usize, near: usize) -> Result<Value, Str
     let mut ps = phys::PhysScene::placed(model, &q0, shift)?;
     let (bus, io) = twin::TwinBus::new(ps.arm(), off);
     let arm = motion::Arm::new(bus, motion::open_log(if cfg!(windows) { "NUL" } else { "/dev/null" })?);
-    let mut phy = twin::Stepper::new(true);
+    let mut phy = twin::Stepper::default();
     let mut k = 0u64;
     let mut tick = |ps: &mut phys::PhysScene| {
         k += 1;

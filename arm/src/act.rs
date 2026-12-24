@@ -988,10 +988,9 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
     });
     let (robot, rd) = (robot?, rd?);
     // 서보 처짐 보상(phys::sag_comp): 물리 실행 · 내보내는 프로그램은 목표 자세가 아니라 처짐을 거스른 명령
-    let rt = phys::robot_text(o.robot)?;
-    let (kp, fric) = (phys::servo_kp(&rt), phys::servo_friction(&rt));
+    let servo = phys::robot_model(o.robot)?.1;
     let comp = |w: &[(&'static str, [f64; 6])]| -> Vec<(&'static str, [f64; 6])> {
-        w.iter().enumerate().map(|(i, (n, q))| (*n, if *n == "start" { *q } else { phys::sag_comp(&robot, &kp, &fric, &w[i.saturating_sub(1)].1, q) })).collect()
+        w.iter().enumerate().map(|(i, (n, q))| (*n, if *n == "start" { *q } else { phys::sag_comp(&robot, &servo, &w[i.saturating_sub(1)].1, q) })).collect()
     };
     let g = Gripper::new(&rd, &robot).with_pads(open?);
     let open = max_open(&g);

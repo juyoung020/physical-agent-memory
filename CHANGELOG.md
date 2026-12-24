@@ -12,7 +12,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm servo --acc <0-254>` sets the acceleration register of the servos, and the registers in each motion trace also name the smallest and largest position a servo accepts. The default is 254; on the real arm 0 moves the same and 100 is slower.
 - `segbench`: runs recorded photos through the segmenter and compares two versions mask by mask (`docs/sam3.md`).
 - `pam-arm seq` looks for every placed object on the live map while the arm goes on, and stops when it is more than 30 mm from its goal; `seen` in the answer says how far off each one is. Tried with recorded map states and a stand-in map only.
-- `pam-arm sysid response` fits how the servos follow a goal to recorded motions, and `sysid check --slow` compares `twin --slow` with the real arm, split into still, slow and fast (`docs/sysid.md`).
+- `pam-arm sysid check` splits the difference to the real arm into still, slow, fast and holding, with the fingertip error and the loads (`docs/sysid.md`).
 - `pam-arm check` counts touching pairs that ended up as one object, missing objects, split pieces and ghosts, and with `--dets` says why two objects became one (`PAM_DETS`, `docs/gate.md`). New scenes `on_book`, `touch_a`, `touch_b`.
 - `pam-arm seq "pick O3; place on O7; press button; rest" --go`: several things in one call, without the agent in between; it stops at the first step that fails. New hand steps: `grab`, `go`, `go by`, `push`, `press`. Places in words: `place on`, `beside`, `edge of`, `free`. Tried on the twin arm only.
 - Scenes can have drawers and push buttons: `fixed` and `slide` lines, seven scenes in `arm/scenes/` (three frictions, one drawer at an angle, three springs), and `pam-arm twin --poses` writes how far each has moved (`docs/sim.md`).
@@ -187,10 +187,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The picture features behind the masks and object identities take about a fifth less time (RADIO, 1089 to 857 ms on a shared RTX 3060); on 12 desk photos all 151 masks stay.
 - Finding the objects in a photo is about 3.5 times as fast in its slowest step (SAM 3 point decoding, 2.3–2.6 s to 0.64–0.74 s on a shared RTX 3060); 634 of 636 masks on 48 desk photos stay the same (`docs/sam3.md`).
 - `pam-arm seq` takes 25 to 40 % less time: one motion from a placed object to the next pick or to rest, no standing still around the policy, planning of a `grab` in 0.1 s instead of 1 s and more. The servo server has to be restarted with this version for all of it.
-- `pam-arm twin --slow` and `rl bench` follow goals as the real servos do, with a fixed acceleration: in grasps not used for fitting the fingertips are 2.6 mm from the real ones in fast motion, before 6.3 mm. Their load readings follow the real ones too, and the hand gives when it is pressed on the desk.
+- **Breaking:** the arm in every simulation (`twin`, `rl bench`, `seq`, `plan pick`, `drive`, `sysid`) has one servo model, the same as on the lab PC, all its values in `arm/calib/so101_dyn.json`: in motions of the real arm it was not fitted to, the fingertips are 0.9 mm off with an empty hand and 2.0 mm with an object, before 3.3 and 5.2 mm. `twin --slow` is the only twin now and the flag has no effect; `sysid response` is gone; `sysid check --held <g>` adds the weight of a held object.
 - `move`, `seq`, `sweep`, `rest` and `look` are faster: a sweep moves for 4.7 s, before 8.8 s, and pick, place on a box and rest takes 7.5 s on the twin arm, before 10.0 s, with as many objects put down. `PAM_PACE=0.5` brings about the old pace back.
-- `pam-arm twin --slow` and `rl bench` move as quickly as the real arm since its acceleration was freed on 2026-12-25 04:28: 4.3 mm off in fast policy motion, before 16 mm. `sysid` tells older traces by their date.
-- `pam-arm twin --slow` lifts a held object as fast as the real arm: 3.8 mm off in grasps not used for fitting, before 8.6 mm; `sysid check --held <g>` adds the weight of the object (1.8 mm).
 - `rl on pick` also tries again when the time runs out or the object slips, not only after an empty close.
 - `pam-arm rest` knows eleven more ways home: with the jaws closed, and turned aside when an object lies where the hand comes to rest.
 - **Breaking:** new `rl/pick.bin`: it lifts 71 % of 420 picks in the physics (63 % before), a computer mouse 18 times of 24 (6 before). Putting the object on another one works as often as before.
@@ -371,6 +369,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Fixed
 - The viewer draws the 3D map only when something changed: with the arm at rest it drew the whole map again for every camera frame, which kept 40 to 80 % of the GPU busy that the segmentation needs. An open viewer also loads the new page by itself after the server was updated.
+- `pam-arm drive` no longer takes jaws that are only starting to close for jaws on an object. With the new servo model its `draft` programs pass 25 of 30 trials with the object moved, before 5, and it pours.
 - `--help` after any `pam-arm` command only prints help: `servo`, `camera`, `scan` and `view` started instead.
 - After a motion that does not wait for the arm to settle, an arm that is blocked stops pushing after a second; before, nothing watched it until the next motion.
 - A policy run whose servos lost power while it ended is not answered `ok: true` any more.

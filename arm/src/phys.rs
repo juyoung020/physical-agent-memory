@@ -42,9 +42,9 @@ unsafe extern "C" {
     fn pp_world_ncon(w: *const RawWorld) -> c_int;
     fn pp_world_contact(w: *const RawWorld, i: c_int, geom: *mut c_int, dist: *mut f64, pos: *mut f64, normal: *mut f64) -> c_int;
     fn pp_world_actuator_force(w: *const RawWorld, out: *mut f64) -> c_int;
+    fn pp_world_bias(w: *const RawWorld, out: *mut f64) -> c_int;
     fn pp_world_geom(w: *const std::ffi::c_void, g: c_int, pos: *mut f64, mat: *mut f64, aabb: *mut f64, body: *mut c_int) -> c_int;
     fn pp_world_set_dof_frictionloss(w: *mut RawWorld, dof: c_int, v: f64) -> c_int;
-    fn pp_world_set_force_limit(w: *mut RawWorld, act: c_int, v: f64) -> c_int;
     fn pp_world_set_applied(w: *mut RawWorld, qfrc: *const f64) -> c_int;
 }
 
@@ -199,6 +199,13 @@ impl World {
         v
     }
 
+    /// 자유도마다 무게(와 원심력)를 버티는 데 드는 토크(nv 칸, 마지막 forward 기준)
+    pub fn bias(&self) -> Vec<f64> {
+        let mut v = vec![0.0; self.nv];
+        unsafe { pp_world_bias(self.raw, v.as_mut_ptr()) };
+        v
+    }
+
     /// 몸체 자세(전역, 마지막 forward 기준): 위치 · 쿼터니언(w x y z)
     pub fn body_pose(&self, body: usize) -> (V3, [f64; 4]) {
         let (mut p, mut q) = ([0.0; 3], [1.0, 0.0, 0.0, 0.0]);
@@ -221,11 +228,6 @@ impl World {
     /// 자유도 dof 의 정지 마찰(N·m)을 다음 단계부터 v 로(모델 값이 0 이 아니고 v > 0 일 때만)
     pub fn set_frictionloss(&mut self, dof: usize, v: f64) {
         unsafe { pp_world_set_dof_frictionloss(self.raw, dof as c_int, v) };
-    }
-
-    /// 구동기 act 의 힘 한계를 다음 단계부터 ±v 로
-    pub fn set_force_limit(&mut self, act: usize, v: f64) {
-        unsafe { pp_world_set_force_limit(self.raw, act as c_int, v) };
     }
 
     /// 다음 단계부터 자유도마다 더해지는 바깥 토크(nv 칸)
@@ -505,11 +507,6 @@ pub fn servo_kp(t: &str) -> [f64; 6] {
     crate::dynamics::Dyn::from_mjcf(t).j.map(|j| j.kp)
 }
 
-/// 로봇 MJCF 글에서 관절마다 정지 마찰 frictionloss(N·m): 관절의 값, 없으면 서보 class 의 값
-pub fn servo_friction(t: &str) -> [f64; 6] {
-    crate::dynamics::Dyn::from_mjcf(t).j.map(|j| j.frictionloss)
-}
-
 /// 로봇 MJCF 글에서 관절 구동기마다 힘 한계(N·m): 구동기의 forcerange, 없으면 그 class(기본값 position) 의 forcerange
 pub fn servo_limits(t: &str) -> [f64; 6] {
     let hi = |el: &str| el.split(" forcerange=\"").nth(1).and_then(|s| s.split('"').next()).and_then(|f| f.split_whitespace().nth(1)?.parse::<f64>().ok());
@@ -713,15 +710,15 @@ pub fn mass_of(name: &str, extent: V3) -> f64 {
 /// (s = 그 관절이 움직여 온 방향의 부호: 마찰은 움직임 반대로). 목표 q 에 서려면 그만큼 거슬러 명령한다.
 /// 실물 STS3215 도 같다(실측: 팔꿈치가 들어 올릴 때 1.93°, 내릴 때 0.14° 처짐 → 이 식이 0.01° 안으로 맞춤).
 /// prev = 앞 자세(움직임 방향). plan pick 의 물리 실행과 내보내는 프로그램이 이 명령을 쓴다. 팔 관절 5 개만, 집게는 그대로
-pub fn sag_comp(robot: &kin::Robot, kp: &[f64; 6], fric: &[f64; 6], prev: &[f64; 6], q: &[f64; 6]) -> [f64; 6] {
+pub fn sag_comp(robot: &kin::Robot, d: &crate::dynamics::Dyn, prev: &[f64; 6], q: &[f64; 6]) -> [f64; 6] {
     let t = robot.gravity_signed(q, &[]);
     std::array::from_fn(|k| {
         if k >= 5 {
             return q[k];
         }
-        let d = q[k] - prev[k];
-        let s = if d.abs() < 1e-4 { 0.0 } else { d.signum() };
-        q[k] - (t[k] - s * fric[k]) / kp[k]
+        let turn = q[k] - prev[k];
+        let s = if turn.abs() < 1e-4 { 0.0 } else { turn.signum() };
+        q[k] - (t[k] - s * d.j[k].friction(t[k])) / d.j[k].kp
     })
 }
 
@@ -1825,7 +1822,9 @@ mod tests {
                 let (mut q, mut t, mut end) = (sc.q0, vec![], false);
                 let mut see = |ps: &PhysScene| { t.extend(ps.arm_touch()); end |= ps.slid(1).unwrap().end(); };
                 let at = |h: f64| [0.24, 0.0, d + h];
-                drive_tip(&mut ps, &robot, &mut q, way.to_radians(), &[(at(0.08), -0.15, 3.0), (at(0.04), -0.15, 2.0), (at(0.04), -0.15, 0.5), (at(0.08), -0.15, 2.0)], &mut see);
+                // `seq press` 처럼 손끝(기준점 6 mm 아래)을 윗면(40 mm)에서 12 mm 아래로: 딱딱한 버튼의 4 N 은 어깨를 7 mm 쯤 처지게 한다
+                let down = 0.034;
+                drive_tip(&mut ps, &robot, &mut q, way.to_radians(), &[(at(0.08), -0.15, 3.0), (at(down), -0.15, 2.0), (at(down), -0.15, 0.5), (at(0.08), -0.15, 2.0)], &mut see);
                 assert!(end && ps.slid(1).unwrap().at < 1e-3 && t.iter().all(|t| t.0 == 1), "{n} {way}: {:?} {t:?}", ps.slid(1));
             }
         }

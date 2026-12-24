@@ -72,7 +72,7 @@ The state and motion protocols, the key interpolation, the gripper executor, the
 
 Which grasp is taken does not depend on the pace: the way of a grasp is judged by `effort`, the time it would have taken at the old pace. Judged by the present time the arm chose more upright grasps of bowls, mugs and boxes, and those did not stand when set down.
 
-"Pick O0; place on O1; rest" on 62 scenes on `twin --slow`, by turns with the pace before (533 ticks/s, shoulder 240, elbow 320, rounded over 0.2 s):
+"Pick O0; place on O1; rest" on 62 scenes on the twin, by turns with the pace before (533 ticks/s, shoulder 240, elbow 320, rounded over 0.2 s):
 
 | | before | now |
 |---|---:|---:|
@@ -164,7 +164,7 @@ Splitting a mesh into pieces takes up to 0.6 s the first time (kept in `data/hul
 # Twin arm
 
 ```
-target/release/pam-arm twin <scene.txt> [--arm 127.0.0.1:17755] [--robot <MJCF>] [--calib arm/calib/so101.json] [--log data/twin.log] [--poses <file>] [--slow]
+target/release/pam-arm twin <scene.txt> [--arm 127.0.0.1:17755] [--robot <MJCF>] [--calib arm/calib/so101.json] [--log data/twin.log] [--poses <file>]
 ```
 
 A stand-in for the real arm and its wrist camera: the same three servers, the same protocols, backed by the physics and the sim renderer. Every real-arm client runs against it unchanged with `--arm 127.0.0.1:17755`:
@@ -176,12 +176,12 @@ target/release/pam-arm calib --live --arm 127.0.0.1:17755 --calib arm/calib/so10
 target/release/pam-arm live --arm 127.0.0.1:17755
 ```
 
-The joints of the twin follow a goal faster than the real ones. With `--slow` they answer nearly like the real arm; use it to test learned policies. With the goals of 12 recorded `focus` runs of the freed arm (since 2026-12-25 04:28) the fingertips are 4.3 mm (RMS, fast motion) from the real ones. The hand also gives as the real one does when it is pressed on the desk ([docs/sysid.md](sysid.md#response-of-twin---slow)).
+The joints of the twin answer like the real ones: given the goals of 90 motions of the real arm with an empty hand (2026-12-25), the fingertips are 0.9 mm (RMS, fast motion) from the real ones. The hand also gives as the real one does when it is pressed on the desk ([docs/sysid.md](sysid.md#servo-model)).
 
 Give `calib --live` an `--out` when it reads the twin, so the real arm's `arm/calib/so101.json` stays as it is. Stop the twin with Ctrl-C.
 
 - **Motion and state (17757, 17755).** `arm/src/motion.rs`, the code `pam-arm servo` runs; only the servo bus differs. The twin's bus is the physics world (`phys::PhysScene` on the scene), stepped every 2 ms on its own thread in step with the wall clock through the same servo model as the rest of the sim (`dynamics::ServoSim` with `arm/calib/so101_dyn.json`: gains, friction, latency, deadband, load friction, [docs/sysid.md](sysid.md)). Goals arrive as whole ticks; the servo torque stays within its torque limit (100 %, the gripper's 70 % while holding, 0 with torque off: only the actuator's velocity feedback is left). A read returns the joint angles as whole ticks and the load as the actuator force over its force limit × 1000.
-- **Load.** The load the twin reads back is the real STS3215 load register (the firmware's output duty, 0–1000): |a·e − b·v| with e = last goal − read position (ticks) and v = read velocity (ticks/s, over reads at least 15 ms apart), 0 with torque off, per joint (a, b) = pan (9.31, 0.421), lift (8.51, 0.379), elbow (8.43, 0.313), wrist flex (8.81, 0.328), wrist roll and gripper (8.91, 0.443) (`twin::LOAD_LAW`), fitted to two real sweep traces (8,100 reads, residual 8–13). The same 31-key lab sweep on the real arm and the twin, max load per joint (pan, lift, elbow, wrist flex, wrist roll): real 148 / 324 / 268 / 172 / 172, twin 165 / 345 / 294 / 162 / 161 (before, as actuator force ÷ torque limit: 216 / 703 / 567 / 351 / 403, which tripped the 600 collision stop on motions the real arm finishes). `pam-arm sweep-keys` runs end to end on the twin: 4,925 reads, max load 340, max error 46 ticks, back at rest.
+- **Load.** The load the twin reads back is the share of its full output the servo model gives, 0 to 1000 ([docs/sysid.md](sysid.md#servo-model)), 0 with torque off. Given the same goals it is 15 to 44 off the real reading (RMS, per joint).
 - **Camera (17756).** `rscam::Frames`, the code `pam-arm camera` runs. 15 times a second the twin takes the arm and object poses from the physics at that instant, renders colour and true depth (`sim::Renderer`, 640 × 480, the calibrated wrist camera), turns the depth into D435 depth (`depth::d435_sim`) and hands the frame over 0.13 s later (`rscam::CAM_LAG_S`, the real camera's measured delay) with that instant as its capture time, so `pos_at_frame` comes from the twin's 17755 exactly as on the real arm.
 - **Ticks.** The joint zero offsets come from the same calibration file the clients read (`--calib`, default `arm/calib/so101.json`): ticks = physics angle − offset (`kin::ticks_from_model`).
 - **Start.** The arm is at the real rest pose (`source::REST` ticks) with torque off, as `pam-arm servo` starts.

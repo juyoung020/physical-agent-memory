@@ -1,37 +1,43 @@
-//! 서보 동역학 모델(STS3215 6 개): 관절마다 매개변수(arm/calib/so101_dyn.json)와 물리 한 단계(2 ms)마다 서보 법칙.
+//! 서보 동역학 모델(STS3215 6 개): 식은 이 파일, 값은 arm/calib/so101_dyn.json 하나. 쌍둥이 · rl bench · plan pick · drive · sysid 가 모두 이것으로 돌고,
+//! 다른 PC 의 시뮬과 식도 값도 같다.
 //!
-//! - 매개변수(관절마다): kp(N·m/rad, 위치 이득) · kv(N·m·s/rad, 서보의 속도 되먹임: 구동기 힘이라 힘 한계 안에 든다) ·
-//!   frictionloss(N·m, 정지 마찰) · armature(kg·m², 모터 쪽 회전 관성) · latency_s(명령이 서보에 닿는 지연) ·
-//!   deadband_rad(펌웨어 데드밴드: 오차가 이 안이면 P 출력 0) · backlash_rad(모터와 출력축 사이 기어 유격) ·
-//!   creep(멈춤 흐름: 정지 마찰 구속의 무름 (1 − d)/d, d = MJCF solimpfriction. 짐을 진 채 멈춘 관절이 미끄러지는 빠르기가 이에 비례) ·
-//!   friction_load(기어 마찰의 짐 몫: 정지 마찰 = frictionloss + friction_load × |서보 토크|, 이 사이 맞물림 힘에 비례하는 기어 마찰).
-//!   kp · kv · frictionloss · armature · creep 은 로봇 MJCF 에 써 넣고(구동기 kp · kv, 관절 frictionloss · armature · solimpfriction),
-//!   지연 · 데드밴드 · 유격은 [`ServoSim`] 이 ctrl 로, 짐 몫 마찰은 단계마다 관절 정지 마찰(dof_frictionloss)로 넣는다.
-//! - 파일이 없거나 값이 빠지면 로봇 MJCF 의 값(solimpfriction 이 없으면 MuJoCo 기본 d = 0.9), 지연 · 데드밴드 · 유격은 0(= 위치 서보 그대로).
-//! - 서보 법칙(물리 한 단계마다): 목표 g = 지연만큼 지난 명령, e = g − q(엔코더 = 출력축 = 관절), |e| ≤ 데드밴드면 e = 0.
-//!   힘 = kp·e − kv·q̇ 을 MuJoCo 위치 구동기(ctrl = q + e)가 내고 힘 한계로 자른다.
-//!   유격: e 의 부호가 바뀌면 모터가 유격을 무부하 속도(STS3215 12 V: 0.222 s/60°)로 건너는 동안 힘 0(ctrl = q + kv·q̇/kp).
-//!   마찰: 이 단계 서보 토크 τ 로 관절 정지 마찰 = frictionloss + friction_load·|τ|.
-//!   토크 상한 몫 frac(집게가 쥘 때 70 %): P 출력 kp·e 를 frac·힘 한계로 자른다. 토크 끔: P 출력 0(ctrl = q, 구동기 속도 되먹임만 남음).
-//!   실물 서보 서버와 같은 몫을 쌍둥이 팔(`twin.rs`)이 [`ServoSim::torque`] 로 건다.
+//! - 식(관절마다, 물리 한 단계 2 ms 마다, [`ServoSim`]):
+//!   명령이 latency_s 뒤에 닿는다. 서보는 자리 r 을 가속 a · 최고 속도 [`V_MAX`] 의 사다리꼴로 목표까지 옮기며 그것을 좇는다. a = acc × 가속 레지스터 / 50.
+//!   토크 = kp · clip(r + [`LEAD`]·ṙ − q, ±[`CLIP`]) − damping·q̇ (q = 엔코더 = 출력축). 집게는 [`GRIP_LIMIT`] 로 자른다.
+//!   정지 마찰 = frictionloss + friction_load·|팔의 무게가 이 관절을 돌리는 토크|, 회전자 관성 armature.
+//!   creep(멈춤 흐름) = 정지 마찰 구속의 무름 (1 − d)/d, d = MJCF solimpfriction: 짐을 진 채 멈춘 관절이 미끄러지는 빠르기가 이에 비례.
+//! - kp · damping · frictionloss · armature · creep · 힘 한계는 로봇 MJCF 글에 써 넣고(구동기 · 관절), 나머지는 ServoSim 이 단계마다 ctrl 과 관절 정지 마찰로 낸다.
+//! - 파일에 없는 값은 로봇 MJCF 의 값, 지연 0. acc 가 0 이면 r = 목표.
+//! - 토크 상한 몫 frac(집게가 쥘 때 70 %): P 출력을 frac·힘 한계로 자른다. 토크 끔: P 출력 0. 실물 서보 서버와 같은 몫을 쌍둥이 팔(`twin.rs`)이 [`ServoSim::torque`] 로 건다.
 use crate::phys::{ArmIdx, Kind, STEP_S, World};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
-/// 무부하 속도(rad/s): STS3215 12 V 0.222 s/60°
-const V_NOLOAD: f64 = std::f64::consts::PI / 3.0 / 0.222;
+/// 틱 → 각(rad)
+const TICK: f64 = std::f64::consts::TAU / 4096.0;
+/// 서보가 자리를 옮기는 최고 속도(rad/s): 3000 틱/s
+const V_MAX: f64 = 3000.0 * TICK;
+/// 옮기는 속도만큼 앞서 거는 시간(s)
+const LEAD: f64 = 0.012;
+/// 출력이 다 차는 오차(rad): 123 틱
+const CLIP: f64 = 123.0 * TICK;
+/// 집게의 힘 한계(N·m)
+const GRIP_LIMIT: f64 = 3.35;
+/// 지금 실물 팔의 가속 레지스터(41). 2026-12-25 04:28 앞의 실물은 [`REG_LIMITED`] 로 움직였다(85 는 41 을 한 번 써야 먹는다)
+pub const REG: f64 = 254.0;
+pub const REG_LIMITED: f64 = 50.0;
 
 /// 관절 하나의 서보 매개변수
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct JointDyn {
     pub kp: f64,
-    pub kv: f64,
+    pub damping: f64,
     pub frictionloss: f64,
     pub armature: f64,
     pub latency_s: f64,
-    pub deadband_rad: f64,
-    pub backlash_rad: f64,
+    /// 가속 레지스터가 50 일 때(틱/s²)
+    pub acc: f64,
     pub creep: f64,
     pub friction_load: f64,
 }
@@ -40,32 +46,29 @@ pub struct JointDyn {
 /// 실물은 손끝이 책상에 닿은 뒤에도 관절이 짐 없이 10 mm 넘게 더 간다(`pam-arm touch` 기록 11 개). 어깨 · 받침 가운데 무엇이 무른지는 모른다(docs/sysid.md)
 pub const TOUCH_K: [f64; 6] = [f64::INFINITY, 8.0, f64::INFINITY, 4.0, f64::INFINITY, f64::INFINITY];
 
-/// 관절 k 의 이득이 kp 일 때 실물 서보의 출력이 끝까지 차는 오차에서 내는 힘(N·m). 부하 레지스터는 오차 1 틱에 [`crate::twin::LOAD_LAW`] 의 a 씩 커져
-/// 1000 에서 차므로(100 틱 남짓) 그 앞에서는 오차에 비례해 민다. 정지 토크 2.94 N·m 로 자르면 어깨가 39 틱에서 차, 뻗은 팔을 빨리 드는 동안 실물의 부하가
-/// 460 인데도 40 – 60 틱 뒤처졌다
-fn full_force(k: usize, kp: f64) -> f64 {
-    kp * TICK * 1000.0 / crate::twin::LOAD_LAW[k].0
-}
-
 /// 매개변수 이름(파일 · 보고 순서)
-pub const KEYS: [&str; 9] = ["kp", "kv", "frictionloss", "armature", "latency_s", "deadband_rad", "backlash_rad", "creep", "friction_load"];
+pub const KEYS: [&str; 8] = ["kp", "damping", "frictionloss", "armature", "latency_s", "acc", "creep", "friction_load"];
 
 /// MuJoCo 정지 마찰 구속의 기본 임피던스 d(solimpfriction 의 dmin): creep = (1 − d)/d
 const D_DEFAULT: f64 = 0.9;
 
 impl JointDyn {
+    /// 정지 마찰(N·m): weight = 팔의 무게가 이 관절을 돌리는 토크
+    pub fn friction(&self, weight: f64) -> f64 {
+        self.frictionloss + self.friction_load * weight.abs()
+    }
     pub fn get(&self, k: usize) -> f64 {
-        [self.kp, self.kv, self.frictionloss, self.armature, self.latency_s, self.deadband_rad, self.backlash_rad, self.creep, self.friction_load][k]
+        [self.kp, self.damping, self.frictionloss, self.armature, self.latency_s, self.acc, self.creep, self.friction_load][k]
     }
     pub fn set(&mut self, k: usize, v: f64) {
-        *[&mut self.kp, &mut self.kv, &mut self.frictionloss, &mut self.armature, &mut self.latency_s, &mut self.deadband_rad, &mut self.backlash_rad, &mut self.creep, &mut self.friction_load][k] = v;
+        *[&mut self.kp, &mut self.damping, &mut self.frictionloss, &mut self.armature, &mut self.latency_s, &mut self.acc, &mut self.creep, &mut self.friction_load][k] = v;
     }
     fn to_json(self) -> Value {
         Value::Object(KEYS.iter().enumerate().map(|(k, n)| (n.to_string(), json!(self.get(k)))).collect())
     }
 }
 
-/// 팔 6 관절(kin::JOINTS 순)의 서보 매개변수와 서보 힘 한계(N·m, 로봇 MJCF 값: 파일에 쓰지 않는다)
+/// 팔 6 관절(kin::JOINTS 순)의 서보 매개변수와 서보 힘 한계(N·m, 파일에 쓰지 않는다: [`Dyn::limits`])
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Dyn {
     pub j: [JointDyn; 6],
@@ -138,7 +141,7 @@ fn set_attr(t: &mut String, tag: &str, name: &str, attr: &str, v: &str) -> Resul
 }
 
 impl Dyn {
-    /// 로봇 MJCF 글의 값(구동기 kp · kv, 관절 frictionloss · armature), 지연 · 데드밴드 · 유격 0
+    /// 로봇 MJCF 글의 값(구동기 kp · 힘 한계, 관절 damping · frictionloss · armature), 지연 0, 목표에 바로
     pub fn from_mjcf(t: &str) -> Dyn {
         Dyn {
             limit: crate::phys::servo_limits(t),
@@ -146,12 +149,11 @@ impl Dyn {
                 let n = kin::JOINTS[k];
                 JointDyn {
                     kp: mjcf_num(t, "position", n, "kp").unwrap_or(998.22),
-                    kv: mjcf_num(t, "position", n, "kv").unwrap_or(0.0),
+                    damping: mjcf_num(t, "joint", n, "damping").unwrap_or(0.0),
                     frictionloss: mjcf_num(t, "joint", n, "frictionloss").unwrap_or(0.0),
                     armature: mjcf_num(t, "joint", n, "armature").unwrap_or(0.0),
                     latency_s: 0.0,
-                    deadband_rad: 0.0,
-                    backlash_rad: 0.0,
+                    acc: 0.0,
                     creep: (1.0 - mjcf_num(t, "joint", n, "solimpfriction").unwrap_or(D_DEFAULT)) / mjcf_num(t, "joint", n, "solimpfriction").unwrap_or(D_DEFAULT),
                     friction_load: 0.0,
                 }
@@ -169,7 +171,13 @@ impl Dyn {
                 }
             }
         }
+        self.limits();
         Ok(())
+    }
+
+    /// 이 식의 힘 한계: 팔은 [`CLIP`] 에서 내는 힘, 집게는 [`GRIP_LIMIT`]
+    pub fn limits(&mut self) {
+        self.limit = std::array::from_fn(|k| if k < 5 { self.j[k].kp * CLIP } else { GRIP_LIMIT });
     }
 
     /// 지금 쓰는 값: 로봇 MJCF 위에 arm/calib/so101_dyn.json(있으면)
@@ -182,14 +190,16 @@ impl Dyn {
         Ok(d)
     }
 
-    /// 로봇 MJCF 글에 써 넣은 글(구동기 kp · kv, 관절 frictionloss · armature)
+    /// 로봇 MJCF 글에 써 넣은 글
     pub fn apply(&self, t: &str) -> Result<String, String> {
         let base = Dyn::from_mjcf(t);
         let mut x = t.to_string();
         for (k, n) in kin::JOINTS.iter().enumerate() {
             let j = &self.j[k];
             set_attr(&mut x, "position", n, "kp", &j.kp.to_string())?;
-            set_attr(&mut x, "position", n, "kv", &j.kv.to_string())?;
+            set_attr(&mut x, "position", n, "kv", "0")?;
+            set_attr(&mut x, "position", n, "forcerange", &format!("-{0} {0}", self.limit[k]))?;
+            set_attr(&mut x, "joint", n, "damping", &j.damping.to_string())?;
             set_attr(&mut x, "joint", n, "frictionloss", &j.frictionloss.to_string())?;
             set_attr(&mut x, "joint", n, "armature", &j.armature.to_string())?;
             // 정지 마찰 구속(위치 0)의 임피던스는 dmin: dmin = dmax = d 로 두 값을 같게(MJCF 값 그대로면 쓰지 않는다)
@@ -199,6 +209,11 @@ impl Dyn {
             }
         }
         Ok(x)
+    }
+
+    /// path 에 쓴다: 관절마다 값과 덧붙임(맞춘 결과 보고). 지금 파일의 나머지(속도 계획)는 그대로
+    pub fn save(&self, path: &Path, extra: Value) -> Result<(), String> {
+        update(path, |k| self.j[k].to_json(), extra)
     }
 
     /// 파일 글: 관절마다 값 + 덧붙임(맞춘 결과 보고)
@@ -213,23 +228,43 @@ impl Dyn {
         v
     }
 
-    /// 지연 · 데드밴드 · 유격 · 짐 몫 마찰이 모두 0 이면 서보는 ctrl = 목표 그대로
+    /// 지연 · 가속 · 짐 몫 마찰이 모두 0 이면 서보는 ctrl = 목표 그대로
     fn ideal(&self) -> bool {
-        self.j.iter().all(|j| j.latency_s == 0.0 && j.deadband_rad == 0.0 && j.backlash_rad == 0.0 && j.friction_load == 0.0)
+        self.j.iter().all(|j| j.latency_s == 0.0 && j.acc == 0.0 && j.friction_load == 0.0)
     }
+}
+
+/// 지금 파일(default_path)의 글에서 관절마다 joint(k) 의 칸과 맨 위의 extra 칸만 바꿔 path 에 쓴다
+pub fn update(path: &Path, joint: impl Fn(usize) -> Value, extra: Value) -> Result<(), String> {
+    fn put(to: &mut Value, v: Value) {
+        for (k, x) in v.as_object().into_iter().flatten() {
+            to[k] = x.clone();
+        }
+    }
+    let mut all: Value = std::fs::read_to_string(default_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+    kin::JOINTS.iter().enumerate().for_each(|(k, n)| put(&mut all["joints"][n], joint(k)));
+    put(&mut all, extra);
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&all).map_err(|e| e.to_string())? + "\n").map_err(|e| format!("{}: {e}", path.display()))
 }
 
 // ------------------------------------------------------------------ 물리 한 단계마다 서보 법칙
 
-/// 서보 상태: 보낸 명령(시각, 목표), 모터 쪽 유격 자리, 시각. 같은 상태 + 같은 명령 → 같은 결과
+/// 서보 상태: 보낸 명령(시각, 목표), 서보가 옮기는 자리, 시각. 같은 상태 + 같은 명령 → 같은 결과
 #[derive(Clone, Debug)]
 pub struct ServoSim {
     d: Dyn,
     ideal: bool,
     /// 보낸 명령(보낸 시각 s, 관절 6 목표 rad), 시각 순. 맨 앞은 모든 관절에 이미 닿은 마지막 명령
     sent: VecDeque<(f64, [f64; 6])>,
-    /// 모터 쪽이 출력축보다 앞선 각(유격 안, ±유격/2)
-    lash: [f64; 6],
+    /// 서보가 옮기는 자리 r 과 그 속도(rad, rad/s)
+    at: [(f64, f64); 6],
+    /// 가속 레지스터 / 50
+    pace: f64,
+    /// 출력이 다 차는 것의 몇 배로 미나(0–1): 부하 레지스터가 읽는 값
+    pub load: [f64; 6],
     t: f64,
     /// 토크 켬, 관절마다 토크 상한 몫(0–1)
     on: bool,
@@ -240,8 +275,6 @@ pub struct ServoSim {
     off: [f64; 6],
     /// 정지 마찰이 물리 모델 값과 달라 단계마다 넣어야 하나
     set_fl: bool,
-    /// 물리 모델에 써 넣은 kv 를 대신할 값(kv 와 같으면 그대로)
-    kv: [f64; 6],
     /// 책상에 닿은 동안의 무름([`ServoSim::as_real`]): 책상 geom 과 손의 geom 들
     soft: Option<(usize, Vec<usize>)>,
     touch: bool,
@@ -254,7 +287,7 @@ impl ServoSim {
     pub fn new(d: &Dyn, g0: &[f64; 6]) -> ServoSim {
         let mut sent = VecDeque::new();
         sent.push_back((f64::NEG_INFINITY, *g0));
-        ServoSim { d: *d, ideal: d.ideal(), sent, lash: [0.0; 6], t: 0.0, on: true, frac: [1.0; 6], gain: [1.0; 6], off: [0.0; 6], set_fl: false, kv: d.j.map(|j| j.kv), soft: None, touch: false, bend: [0.0; 6] }
+        ServoSim { d: *d, ideal: d.ideal(), sent, at: g0.map(|g| (g, 0.0)), pace: REG / REG_LIMITED, load: [0.0; 6], t: 0.0, on: true, frac: [1.0; 6], gain: [1.0; 6], off: [0.0; 6], set_fl: false, soft: None, touch: false, bend: [0.0; 6] }
     }
 
     /// 물리 모델(구동기 kp · 관절 정지 마찰)에 써 넣은 값이 compiled 이고 이 서보의 값(new 의 d)은 그와 다른 세계: 관절 영점 off 와 함께.
@@ -263,22 +296,22 @@ impl ServoSim {
         self.gain = std::array::from_fn(|k| self.d.j[k].kp / compiled.j[k].kp);
         self.set_fl = (0..6).any(|k| self.d.j[k].frictionloss != compiled.j[k].frictionloss);
         self.off = off;
+        (0..6).for_each(|k| self.at[k].0 += off[k]);
         self.ideal = self.ideal && self.gain == [1.0; 6] && off == [0.0; 6] && !self.set_fl;
         self
     }
 
-    /// 실물처럼(쌍둥이 `--slow`): 팔 관절의 힘 한계는 [`full_force`] 로, 속도 되먹임은 r.kv 로, 손이 책상에 닿은 동안 어깨와 손목이 [`TOUCH_K`] 만큼 무르게: 서보가 읽는 각 = 링크 각 + 서보 토크 / k. 접촉은 단단한 채다
-    pub fn as_real(&mut self, w: &mut World, r: &Response) {
+    /// 가속 레지스터의 값(지금 팔은 [`REG`])
+    pub fn register(&mut self, v: f64) {
+        self.pace = v / REG_LIMITED;
+    }
+
+    /// 실물처럼(쌍둥이 · sysid): 손이 책상에 닿은 동안 어깨와 손목이 [`TOUCH_K`] 만큼 무르게: 서보가 읽는 각 = 링크 각 + 서보 토크 / k. 접촉은 단단한 채다
+    pub fn as_real(&mut self, w: &World) {
         let (Some(desk), gb) = (w.id(Kind::Geom, "desk"), w.geom_bodies()) else { return };
         let hand: Vec<usize> = ["gripper", "moving_jaw_so101_v1"].iter().filter_map(|n| w.id(Kind::Body, n)).collect();
         self.soft = Some((desk, (0..gb.len()).filter(|&g| hand.contains(&gb[g])).collect()));
-        (self.kv, self.ideal) = (r.kv, false);
-        for (k, n) in kin::JOINTS.iter().enumerate().take(5) {
-            self.d.limit[k] = full_force(k, self.d.j[k].kp).max(self.d.limit[k]);
-            if let Some(u) = w.id(Kind::Actuator, n) {
-                w.set_force_limit(u, self.d.limit[k]);
-            }
-        }
+        self.ideal = false;
     }
     pub fn is_real(&self) -> bool {
         self.soft.is_some()
@@ -312,26 +345,37 @@ impl ServoSim {
         self.sent.iter().rev().find(|s| s.0 <= due + 1e-12).map_or(self.sent[0].1[k], |s| s.1[k]) + self.off[k]
     }
 
-    /// 관절 k 의 서보 법칙 한 단계(모듈 설명): (위치 구동기 ctrl, 서보 토크 = 구동기와 같은 식 kp·(ctrl − q) − kv·q̇ 를 힘 한계로 자른 것)
-    fn law(&mut self, k: usize, q: f64, qd: f64) -> (f64, f64) {
+    /// 서보가 옮기는 자리를 한 단계 옮긴다: 가속 acc 로 빨라졌다가 목표에 서도록 미리 줄인다. 답: 자리 + LEAD × 속도
+    fn plan(&mut self, k: usize) -> f64 {
+        let (goal, acc) = (self.goal(k), self.d.j[k].acc * self.pace * TICK);
+        if acc == 0.0 {
+            return goal;
+        }
+        let (r, v) = self.at[k];
+        let x = goal - r;
+        // 여기서부터 줄여 목표에 딱 서는 속도(단계로 쪼갠 만큼 √(2·a·x) 보다 조금 작다)
+        let h = 0.5 * acc * STEP_S;
+        let to = x.signum() * ((h * h + 2.0 * acc * x.abs()).sqrt() - h).min(V_MAX);
+        let v = to.clamp(v - acc * STEP_S, v + acc * STEP_S);
+        self.at[k] = (r + v * STEP_S, v);
+        self.at[k].0 + LEAD * v
+    }
+
+    /// 관절 k 의 서보 법칙 한 단계(모듈 설명): 위치 구동기 ctrl. 구동기의 토크는 kp·(ctrl − q)
+    fn law(&mut self, k: usize, q: f64) -> f64 {
+        if !self.on {
+            (self.at[k], self.bend[k], self.load[k]) = ((q, 0.0), 0.0, 0.0);
+            return q;
+        }
         let j = self.d.j[k];
-        let mut e = self.goal(k) - q;
+        let e = self.plan(k) - q;
         // 읽는 각 = q + τ/k 와 τ = kp·(목표 − 읽는 각) 을 함께 풀면 오차는 1/(1 + kp/k) 배
-        self.bend[k] = if self.touch && self.on { e - e / (1.0 + j.kp / TOUCH_K[k]) } else { 0.0 };
-        e -= self.bend[k];
-        let m = if self.on { self.frac[k] * self.d.limit[k] / j.kp } else { 0.0 };
-        let e = if e.abs() <= j.deadband_rad { 0.0 } else { e.clamp(-m, m) };
-        // 유격: P 출력 방향 쪽 끝에 닿을 때까지 모터가 건너는 동안 힘 0
-        let crossing = j.backlash_rad > 0.0 && e != 0.0 && {
-            let gap = e.signum() * 0.5 * j.backlash_rad - self.lash[k];
-            let cross = gap.abs() > 1e-12;
-            self.lash[k] += gap.clamp(-V_NOLOAD * STEP_S, V_NOLOAD * STEP_S);
-            cross
-        };
-        // 물리 구동기 kp = j.kp / gain: 오차를 gain 배로 넣어 이 서보 kp 의 힘을 낸다
-        let kp_model = j.kp / self.gain[k];
-        let ctrl = if crossing { q + j.kv * qd / kp_model } else { q + self.gain[k] * e + (j.kv - self.kv[k]) * qd / kp_model };
-        (ctrl, (kp_model * (ctrl - q) - j.kv * qd).clamp(-self.d.limit[k], self.d.limit[k]))
+        self.bend[k] = if self.touch { e - e / (1.0 + j.kp / TOUCH_K[k]) } else { 0.0 };
+        let e = e - self.bend[k];
+        self.load[k] = (e.abs() / CLIP).min(self.frac[k]);
+        let m = self.frac[k] * self.d.limit[k] / j.kp;
+        // 물리 구동기의 kp 는 j.kp / gain: 오차를 gain 배로 넣어 이 서보 kp 의 힘을 낸다
+        q + self.gain[k] * e.clamp(-m, m)
     }
 
     /// 물리 n 단계: 단계마다 서보 법칙으로 ctrl 을 넣는다. 반환: 늘어난 경고 수
@@ -346,16 +390,15 @@ impl ServoSim {
         }
         let mut warn = 0;
         for _ in 0..n {
-            let (qp, qv) = (w.qpos(), w.qvel());
+            let (qp, weight) = (w.qpos(), w.bias());
             if let Some((desk, hand)) = &self.soft {
                 self.touch = w.contacts().iter().any(|c| c.geom.contains(desk) && c.geom.iter().any(|g| hand.contains(g)));
             }
             for k in 0..6 {
-                let (q, qd, j) = (qp[idx.q[k]], qv[idx.v[k]], self.d.j[k]);
-                let (ctrl, tau) = self.law(k, q, qd);
-                c[idx.u[k]] = ctrl;
+                let j = self.d.j[k];
+                c[idx.u[k]] = self.law(k, qp[idx.q[k]]);
                 if j.friction_load != 0.0 || self.set_fl {
-                    w.set_frictionloss(idx.v[k], j.frictionloss + j.friction_load * tau.abs());
+                    w.set_frictionloss(idx.v[k], j.friction(weight[idx.v[k]]));
                 }
             }
             warn += w.step(Some(&c), 1);
@@ -370,108 +413,8 @@ impl ServoSim {
     }
 }
 
-// ------------------------------------------------------------------ 서보 안의 속도 계획(가속 레지스터 85)
-
-/// 서보가 목표를 좇는 모습: 목표에 바로 가지 않고, 정해진 가속으로 빨라졌다가 목표에 서도록 미리 줄이는 자리 r 을 5 ms 마다 만들어 그것을 향한다.
-/// x = (late 앞의 목표) − r, m = max(|x| − dead, 0), 속도 v 는 sign(x)·min(√(2·acc·m), m / 5 ms) 로 한 번에 acc·5 ms 까지만 바뀌고 r += v·5 ms.
-/// 구동기에 주는 목표 = r. kv 는 서보 모델의 속도 되먹임을 대신하는 값: 느린 들뜸 프로그램에서 맞춘 kv 는 빠른 움직임을 너무 붙든다. 단위는 틱 · 초, 값은 arm/calib/so101_response.json([`LIMITED`] · [`FREE`] 한 벌씩, `pam-arm sysid response` 가 맞춤)
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Response {
-    /// 목표가 늦게 닿는 5 ms 칸 수
-    pub late: [usize; 6],
-    pub acc: [f64; 6],
-    pub dead: [f64; 6],
-    pub kv: [f64; 6],
-}
-/// 가속이 묶인 팔(2026-12-25 04:28 앞의 기록)과 풀린 팔(지금). 가장 큰 가속(레지스터 85)은 254 로 써도 레지스터 41 을 한 번 써야 먹어서, 그 앞에는 50 으로 움직였다
-pub const LIMITED: &str = "limited";
-pub const FREE: &str = "free";
-/// 속도 계획의 한 칸(s)과 물리 단계로 초마다 몇 번
-pub const PLAN_S: f64 = 0.005;
-pub const PLANS_PER_S: usize = 200;
-/// 틱 → 각(rad)
-const TICK: f64 = std::f64::consts::TAU / 4096.0;
-
-pub fn response_path() -> PathBuf {
-    default_path().with_file_name("so101_response.json")
-}
-
-impl Response {
-    /// set = [`LIMITED`] · [`FREE`]
-    pub fn load(path: &Path, set: &str) -> Result<Response, String> {
-        let bad = |e: String| format!("{}: {e}", path.display());
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| bad(e.to_string()))?).map_err(|e| bad(e.to_string()))?;
-        let mut r = Response { late: [0; 6], acc: [0.0; 6], dead: [0.0; 6], kv: [0.0; 6] };
-        for (k, n) in kin::JOINTS.iter().enumerate() {
-            let at = |key: &str| v[set][n][key].as_f64().ok_or_else(|| bad(format!("{set} · {n} · {key} 없음")));
-            r.late[k] = (at("late_ms")? / 1e3 / PLAN_S).round() as usize;
-            (r.acc[k], r.dead[k], r.kv[k]) = (at("acc")?, at("dead")?, at("kv")?);
-        }
-        Ok(r)
-    }
-
-    pub fn to_json(&self) -> Value {
-        let r2 = |x: f64| (x * 100.0).round() / 100.0;
-        Value::Object(kin::JOINTS.iter().enumerate().map(|(k, n)| (n.to_string(), json!({"late_ms": self.late[k] * 5, "acc": self.acc[k].round(), "dead": r2(self.dead[k]), "kv": r2(self.kv[k])}))).collect())
-    }
-}
-
-/// 속도 계획의 상태
-#[derive(Clone)]
-pub struct Plan {
-    r: Response,
-    /// 5 ms 마다의 목표(틱), 앞이 최근
-    sent: VecDeque<[f64; 6]>,
-    /// 관절마다 (자리 틱, 속도 틱/s)
-    at: [(f64, f64); 6],
-}
-impl Plan {
-    /// 관절이 q(rad)에 멈춰 있고 목표는 g(rad)
-    pub fn new(r: Response, g: &[f64; 6]) -> Plan {
-        let g = g.map(|x| x / TICK);
-        Plan { r, sent: VecDeque::from(vec![g; 1 + r.late.into_iter().max().unwrap_or(0)]), at: g.map(|x| (x, 0.0)) }
-    }
-    /// 서보가 지금 좇는 자리(rad): 계획한 자리에, dead 때문에 서 있는 만큼을 더한 것(멈추면 목표 그대로). 서보의 출력(부하)은 이것과의 차이에서 나온다
-    pub fn aim(&self) -> [f64; 6] {
-        std::array::from_fn(|k| {
-            let (r, d) = (self.at[k].0, self.r.dead[k]);
-            (r + (self.sent[self.r.late[k]][k] - r).clamp(-d, d)) * TICK
-        })
-    }
-    /// 5 ms 뒤 구동기에 줄 목표(rad)
-    pub fn step(&mut self, goal: &[f64; 6]) -> [f64; 6] {
-        self.sent.pop_back();
-        self.sent.push_front(goal.map(|x| x / TICK));
-        std::array::from_fn(|k| {
-            let (r, v) = self.at[k];
-            let (acc, x) = (self.r.acc[k], self.sent[self.r.late[k]][k] - r);
-            let m = (x.abs() - self.r.dead[k]).max(0.0);
-            let to = x.signum() * (2.0 * acc * m).sqrt().min(m / PLAN_S);
-            let v = to.clamp(v - acc * PLAN_S, v + acc * PLAN_S);
-            self.at[k] = (r + v * PLAN_S, v);
-            self.at[k].0 * TICK
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    /// 속도 계획: 큰 계단은 정한 가속으로 오르내려 목표에서 dead 안에 서고, 1 틱 넘게 지나치지 않는다
-    #[test]
-    fn plan_accelerates_and_stops_at_the_goal() {
-        let r = Response { late: [2; 6], acc: [5000.0; 6], dead: [3.0; 6], kv: [0.0; 6] };
-        let mut p = Plan::new(r, &[0.0; 6]);
-        let (mut x, mut v, mut top) = (0.0, 0.0f64, 0.0f64);
-        for i in 0..200 {
-            let y = p.step(&[400.0 * TICK; 6])[0] / TICK;
-            let w = (y - x) / PLAN_S;
-            assert!((w - v).abs() <= 5000.0 * PLAN_S + 1e-6 && y <= 401.0, "{i} {y} {w}");
-            assert!(i > 1 || y == 0.0);
-            (x, v, top) = (y, w, top.max(w));
-        }
-        assert!((x - 400.0).abs() <= 3.0 && (1300.0..1420.0).contains(&top), "{x} {top}");
-    }
-
     use super::*;
 
     const T: &str = r#"<default class="sts3215"><joint damping="0.6" frictionloss="0.2" armature="0.028"/><position kp="25" kv="0.068" forcerange="-2.94 2.94"/></default>
@@ -499,40 +442,57 @@ mod tests {
         assert!(!d.ideal() && Dyn::from_mjcf(T).ideal());
     }
 
+    /// 자리를 옮기는 사다리꼴: 큰 계단은 정한 가속으로 오르내려 지나치지 않고 목표에 선다
     #[test]
-    fn law_deadband_torque_limit_and_off() {
+    fn plan_accelerates_and_stops_at_the_goal() {
         let mut d = Dyn::from_mjcf(T);
-        d.j.iter_mut().for_each(|j| j.deadband_rad = 0.002);
-        let mut s = ServoSim::new(&d, &[0.001; 6]);
-        // 데드밴드 안의 목표는 서지 않음(P 출력 0)
-        assert_eq!(s.law(0, 0.0, 0.0), (0.0, 0.0));
-        // 작은 목표는 그대로, 큰 목표는 P 출력을 토크 상한 몫 × 힘 한계로 자름
-        s.command(&[0.05; 6]);
-        assert!((s.law(0, 0.0, 0.0).0 - 0.05).abs() < 1e-12);
-        s.command(&[1.0; 6]);
-        s.torque(true, [1.0, 1.0, 1.0, 1.0, 1.0, 0.7]);
-        assert!((d.j[0].kp * s.law(0, 0.0, 0.0).0 - d.limit[0]).abs() < 1e-9);
-        assert!((d.j[5].kp * s.law(5, 0.0, 0.0).0 - 0.7 * d.limit[5]).abs() < 1e-9);
-        // 토크 끔: ctrl = 지금 자리
-        s.torque(false, [1.0; 6]);
-        assert_eq!(s.law(2, 0.3, 0.0).0, 0.3);
+        d.j.iter_mut().for_each(|j| j.acc = 5000.0);
+        let mut s = ServoSim::new(&d, &[0.0; 6]);
+        s.register(REG_LIMITED);
+        s.command(&[400.0 * TICK; 6]);
+        let (mut v0, mut top) = (0.0f64, 0.0f64);
+        for i in 0..400 {
+            s.plan(0);
+            let (r, v) = (s.at[0].0 / TICK, s.at[0].1 / TICK);
+            assert!((v - v0).abs() <= 5000.0 * STEP_S + 1e-6 && r <= 400.1, "{i} {r} {v}");
+            (v0, top) = (v, top.max(v));
+        }
+        assert!((s.at[0].0 / TICK - 400.0).abs() < 0.5 && (1350.0..1420.0).contains(&top), "{} {top}", s.at[0].0 / TICK);
     }
 
-    /// 실물처럼 도는 서보는 80 틱 뒤처져도 오차에 비례해 민다(실물의 부하 약 680). 정지 토크에서 자르면 39 틱에서 찬다. 집게의 한계는 그대로다
     #[test]
-    fn as_real_pushes_until_the_load_register_is_full() {
+    fn law_torque_limit_and_off() {
+        let d = Dyn::from_mjcf(T);
+        let mut s = ServoSim::new(&d, &[0.0; 6]);
+        // 작은 목표는 그대로, 큰 목표는 P 출력을 토크 상한 몫 × 힘 한계로 자름
+        s.command(&[0.05; 6]);
+        assert!((s.law(0, 0.0) - 0.05).abs() < 1e-12);
+        s.command(&[1.0; 6]);
+        s.torque(true, [1.0, 1.0, 1.0, 1.0, 1.0, 0.7]);
+        assert!((d.j[0].kp * s.law(0, 0.0) - d.limit[0]).abs() < 1e-9);
+        assert!((d.j[5].kp * s.law(5, 0.0) - 0.7 * d.limit[5]).abs() < 1e-9);
+        // 토크 끔: ctrl = 지금 자리
+        s.torque(false, [1.0; 6]);
+        assert_eq!(s.law(2, 0.3), 0.3);
+    }
+
+    /// 기어 마찰이 재는 무게 토크: 물리의 값이 팔 모형의 중력 토크와 같고, 짐이 실린 관절일수록 마찰이 크다
+    #[test]
+    fn friction_grows_with_the_weight_on_the_joint() {
         let xml = crate::calib::real_xml();
         let (text, d) = crate::phys::robot_model(&xml).unwrap();
         let mut w = crate::phys::arm_world(&text, &xml).unwrap();
         let idx = ArmIdx::of(&w).unwrap();
-        let q = idx.q(&w);
-        let mut s = ServoSim::new(&d, &q);
-        s.as_real(&mut w, &Response::load(&response_path(), FREE).unwrap());
-        s.command(&std::array::from_fn(|k| q[k] + if k == 1 { 80.0 * TICK } else { 0.0 }));
-        s.run(&mut w, &idx, 1);
-        let f = w.actuator_force()[idx.u[1]];
-        assert!((f / (d.j[1].kp * 80.0 * TICK) - 1.0).abs() < 0.02, "{f}");
-        assert_eq!(s.d.limit[5], d.limit[5]);
+        let q = [0.3, -0.4, 0.2, 1.0, 0.5, 0.3];
+        let mut qp = w.qpos();
+        (0..6).for_each(|k| qp[idx.q[k]] = q[k]);
+        w.set_state(Some(&qp), None, None);
+        w.forward();
+        let want = kin::load(&xml).unwrap().gravity_signed(&q, &[]);
+        for k in 0..5 {
+            assert!((w.bias()[idx.v[k]] + want[k]).abs() < 0.02, "{k}: {} {}", w.bias()[idx.v[k]], want[k]);
+        }
+        assert!(d.j[1].friction(want[1]) > d.j[1].friction(0.0));
     }
 
     #[test]
@@ -540,7 +500,7 @@ mod tests {
         let d = Dyn::from_mjcf(T);
         assert_eq!(d.j[0].kp, 25.0);
         assert_eq!(d.j[1].kp, 36.7);
-        assert_eq!(d.j[1].kv, 0.0998);
+        assert_eq!(d.j[1].damping, 0.6);
         assert_eq!(d.j[1].frictionloss, 0.367);
         assert_eq!(d.j[2].armature, 0.028);
         let mut e = d;

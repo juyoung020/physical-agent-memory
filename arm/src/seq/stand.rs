@@ -121,7 +121,7 @@ impl<'a> Puppet<'a> {
         let (mut bus, io) = twin::TwinBus::new(ps.arm(), zero);
         let at = kin::ticks_from_model(&zero, &ps.arm()).map(|x| x.round() as u16);
         bus.enable(&at);
-        Puppet { ps, bus, io, step: twin::Stepper::new(true), t0: 0.0 }
+        Puppet { ps, bus, io, step: twin::Stepper::default(), t0: 0.0 }
     }
     /// 쥔 채 이어서
     fn go_on(ps: phys::PhysScene<'a>, zero: [f64; 6], d: &Drive) -> Puppet<'a> {

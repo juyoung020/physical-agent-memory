@@ -185,7 +185,7 @@ After letting go the hand rises until the fingertips are 35 mm over the top of t
 
 **Looking.** While the live map runs (`pam-arm live`), the map is watched during the motions. A placed object counts as reached when a photo taken after it was let go has it within 30 mm of its goal. When two photos in a row have it farther away, the list stops after the motion under way: `step` is the step that placed it, `why` says where it is. A step that needs a placed object (`pick`, `grab`, `press`, `push`, `place on` · `beside` · `edge of` it) first waits for the map to see it, and the arm looks at it when it is not in view (`pam-arm look`). `seen` in the answer lists every placed object with `off_goal_mm`, or `null` when no photo of it was processed yet: `pam-arm look <object> --go` then tells. On a scene file or a stored memory folder there is nothing to look with: the answer has no `seen`, knows a drop from the gripper only, and after a missed `pick` the next best way is tried at the same place.
 
-**Measured on the twin arm** (`--slow`, three twins side by side on a busy PC, from rest to rest) at the pace before 2026-12-25; now they take about 70 % of the time ([pace](real-arm.md#pace)):
+**Measured on the twin arm** (three twins side by side on a busy PC, from rest to rest) at the pace before 2026-12-25; now they take about 70 % of the time ([pace](real-arm.md#pace)):
 
 | list | runs | done | time |
 |---|---|---|---|
