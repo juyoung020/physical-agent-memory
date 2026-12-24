@@ -750,7 +750,7 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
                 if let Some((n, e)) = no {
                     return Ok(fail(&log, n, e, &arm));
                 }
-                let (end, text) = match crate::moveto::send_seen(&arm, &w, false, held.as_ref().map(|h| h.id)) {
+                let (end, text) = match crate::moveto::send_seen(&arm, &w, false, in_hand(held.as_ref(), run.held.as_ref())) {
                     Ok(e) => e,
                     Err(e) => return Ok(fail(&log, n, e, &arm)),
                 };
@@ -813,6 +813,12 @@ fn pushed(objs: &[Obj], a: &V3, b: &V3) -> Option<u64> {
         })
         .min_by(|x, y| x.0.total_cmp(&y.0))
         .map(|x| x.1)
+}
+
+/// 이 요청이 쥐거나 나르는 물체의 번호(지도가 무엇을 들었는지 안다): 무는 것으로 끝나면 그것, 아니면 들고 시작한 것.
+/// 지도는 번호를 무는 순간에만 읽으므로, 앞의 것을 놓고 새로 무는 요청에는 새 번호를 싣는다
+fn in_hand(before: Option<&Held>, after: Option<&Held>) -> Option<u64> {
+    after.or(before).map(|h| h.id)
 }
 
 /// 쥔 채 시작한 동작의 기록에서, 벌리기 전에 집게가 빈손 자리까지 닫혔나
@@ -910,6 +916,13 @@ mod tests {
         assert!((p[0] - (0.24 + 0.09 - EDGE)).abs() < 1e-9 && p[2] == kin::DESK_Z + 0.03, "{p:?}");
         assert!(at("place free").iter().all(|p| (p[0] - 0.24).abs() > 0.09 + 0.035 || p[1].abs() > 0.06 + 0.035));
         assert_eq!(parse("place beside left").unwrap()[0], Step::Beside(vec!["left".into()], None));
+    }
+
+    /// 하나를 놓고 다른 것을 무는 요청은 새로 무는 것의 번호를 싣는다
+    #[test]
+    fn a_grab_tells_the_map_what_it_takes() {
+        let h = |id| Held { id, foot: [0.0; 3], grasp: [0.0; 6], jaw: 1500.0 };
+        assert_eq!([in_hand(Some(&h(0)), Some(&h(1))), in_hand(None, Some(&h(1))), in_hand(Some(&h(0)), None), in_hand(None, None)], [Some(1), Some(1), Some(0), None]);
     }
 
     /// 두 번째에 집었을 때: 지도가 든 물체를 빼도 다시 본 자리의 그 물체로 이어 가고, 놓을 자리를 찾는다
