@@ -264,7 +264,7 @@ pub(crate) fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         now = send(&arm, &w, false, None)?;
         out["moved"] = json!(true);
     }
-    let here = crate::source::now();
+    let here = crate::source::now() - crate::motion::STILL_S;
     out["motion_s"] = json!((t0.elapsed().as_secs_f64() * 100.0).round() / 100.0);
     wait_photos(&mem, 1);
     // 지도가 여기서 찍은 사진으로 물체를 다시 보았나

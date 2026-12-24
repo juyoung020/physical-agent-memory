@@ -72,6 +72,8 @@ const SILENT: f64 = 0.5;
 const GONE: f64 = 3.0;
 /// 정착하지 않고 끝난 동작을 다음 키 요청이 이어받는 시간(s)
 const FLOW_S: f64 = 0.5;
+/// 팔이 이만큼(s) 3 틱 안에 머물면 선 것
+pub(crate) const STILL_S: f64 = 0.2;
 /// 폴링 · 목표 갱신 주기(50 Hz)
 const POLL: Duration = Duration::from_millis(20);
 
@@ -703,7 +705,7 @@ impl<B: Bus + 'static> Arm<B> {
             if let Some((p, _)) = r {
                 if last.is_some_and(|l| (0..5).all(|i| (p[i] as i32 - l[i] as i32).abs() <= 3)) {
                     let (s0, p0) = *still0.get_or_insert((Instant::now(), p));
-                    if s0.elapsed() >= Duration::from_millis(200) {
+                    if s0.elapsed().as_secs_f64() >= STILL_S {
                         // 아직 멀었는데 천천히 가고 있으면 더 기다린다
                         if short(&p).is_none_or(|(j, _)| p[j].abs_diff(p0[j]) <= 3) {
                             break;

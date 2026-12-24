@@ -68,30 +68,32 @@ The state and motion protocols, the key interpolation, the gripper executor, the
 
 ## Pace
 
-`move`, `seq`, `sweep`, `rest` and `look` time their keys in one place, `timed` in `arm/src/moveto.rs`: the joint that needs longest sets the time of a segment, at up to 900 ticks/s (gripper 1200; shoulder 600 and elbow 650 where they lift), and `motion::goal_at` rounds the changes of speed. `PACE` multiplies all of it. `PAM_PACE=<0.3 to 1.5>` in the environment of a command sets another value, to go up in steps on the real arm (0.6, 0.8, 1); 0.5 is near the pace before the servos' acceleration was freed. The looks (1 s per pose) and the steps that push or touch something keep their time. The learned policies have their own pace.
+`move`, `seq`, `sweep`, `rest` and `look` time their keys in one place, `timed` in `arm/src/moveto.rs`: the joint that needs longest sets the time of a segment, at up to 900 ticks/s (gripper 1200; shoulder 600 and elbow 650 where they lift), and `motion::goal_at` rounds the changes of speed. With the jaws shut everything goes at 0.6 of that (`HELD`), so that a pinched object does not slip. `PACE` multiplies all of it; `PAM_PACE=<0.3 to 1.5>` in the environment of a command sets another value. 0.5 is near the pace before the servos' acceleration was freed. The looks and the steps that push or touch something keep their time, and the learned policies have their own pace.
+
+Which grasp is taken does not depend on the pace: the way of a grasp is judged by `effort`, the time it would have taken at the old pace. Judged by the present time the arm chose more upright grasps of bowls, mugs and boxes, and those did not stand when set down.
 
 "Pick O0; place on O1; rest" on 62 scenes on `twin --slow`, by turns with the pace before (533 ticks/s, shoulder 240, elbow 320, rounded over 0.2 s):
 
 | | before | now |
 |---|---:|---:|
-| time in the median, where both put it down (36) | 9.70 s | 6.00 s |
-| object on the box · answered `ok` | 42 · 48 | 40 · 48 |
-| off the middle of the box, median · largest | 14 · 44 mm | 13 · 42 mm |
-| largest lag of an arm joint (stop: 250) | 69 ticks | 113 ticks |
-| largest load of an arm joint (stop: 900) | 469 | 784 |
-| largest sum of the six loads (pulled back from 1800) | 1592 | 1727 |
+| time in the median, where both put it down (46) | 10.0 s | 7.5 s |
+| object on the box · answered `ok` | 49 · 50 | 50 · 53 |
+| off the middle of the box, median · largest | 6 · 20 mm | 5 · 28 mm |
+| largest lag of an arm joint, 95 of 100 motions (stop: 250) | 61 ticks | 88 ticks |
+| sum of the six loads, 95 of 100 motions (pulled back from 1800) | 1365 | 1511 |
 
-Six scenes went well only before and four only now. Those whose outcome differed, three more times each: 13 of 39 before, 17 of 39 now. At 1.3 times this pace the sum of the loads reaches 2176; the power of the real arm gave way three times above 2400.
+On the 16 scenes where objects slip most, three times each, 23 of 48 end on the box at the pace before, 19 when the held object also goes at full pace, and 28 with `HELD` 0.6.
 
 | on the twin | before | now |
 |---|---:|---:|
 | motion of a `sweep` (without the looks) | 8.8 s | 4.7 s |
-| `rest` from two poses over the desk | 6.7 · 4.5 s | 3.1 · 2.3 s |
-| `move`, five that found a grasp, object put down in all | 16.5 to 19.0 s | 11.5 to 12.9 s |
-| open a drawer (`grab`, `go by`, `open`, `rest`), 6 runs | 12.9 to 13.2 s | 7.5 to 7.6 s |
-| `press button; rest`, 6 runs | 7.3 s | 4.0 to 4.1 s |
+| `rest` from two poses over the desk, jaws open | 6.7 · 4.5 s | 3.1 · 2.3 s |
+| open a drawer (`grab`, `go by`, `open`, `rest`), 6 runs | 12.9 to 13.2 s | 9.0 to 9.1 s |
+| `press button; rest`, 3 runs | 7.3 s | 4.9 s |
 
-The recorded policies of the real arm lifted the shoulder at 600 to 800 ticks/s with a load of 462 at most (99 of 100 readings), and turned the pan at 1000 to 1300 with 448, the sum of the loads at 1663. The keys themselves have run on the twin only at this pace.
+**Real arm**, 2026-12-25, `sweep`, `look` and `rest` with an empty hand at 0.5, 0.75 and 1: no stop, the sum of the loads at most 1148, 11.7 V. Given the same goals the twin reads sums 11 % higher in the median and 1346 at most; joint by joint its loads are within 17 %. The higher sums in the table above come from the held object (the jaws alone read up to 600 on a wide one) and from motions that turn several joints at once.
+
+**Waiting between motions.** In those 62 scenes the arm waits 0.4 s in the median for the choice of the grasp, which is computed while it goes to the object, and 0.2 s after the grasp for the way and the look ahead at how the object will stand. A photo counts for `sweep` and `look` when it was taken in the 0.2 s in which the arm was found to stand still, before the answer.
 
 ## Ticks
 

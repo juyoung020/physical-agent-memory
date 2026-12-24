@@ -69,7 +69,7 @@ r += v · 0.005                          start: r = the joint, v = 0
 | | | slow | 397 | 3.84 | 2.90 | 2.64 | 2.44 |
 | | | still | 310 | 1.33 | 1.32 | 1.33 | 1.32 |
 
-On the 6 traces with register 41 at 100, where `free` is scaled to 2 × `limited`, the fast reads are 3.74 mm (policy) and 2.41 mm (keyed) off. With the arm this quick the twin without `--slow` is as near on the policy runs (3.91 mm fast, 2.84 slow).
+On the 6 traces with register 41 at 100, where `free` is scaled to 2 × `limited`, the fast reads are 3.74 mm (policy) and 2.41 mm (keyed) off. With the arm this quick the twin without `--slow` is as near on the policy runs (3.91 mm fast, 2.84 slow). On 21 keyed motions of `sweep`, `look` and `rest` at three paces (names from 1798152551865) `free` is 3.65 mm off in fast, 2.55 in slow and 1.42 in still reads, the twin without `--slow` 3.14, 1.29 and 1.96.
 
 `sysid response <trace>...` fits them: per joint a pattern search over the four values, with the Huber loss (15 ticks) averaged over policy and keyed runs × still, slow and fast reads with an empty hand, each group with the same weight. The latency of the servo model comes on top of `late`.
 
@@ -103,7 +103,7 @@ Joint RMS in ticks, fast reads (pan, lift, elbow, wrist_flex, wrist_roll, grippe
 
 In keyed motions the shoulder_lift alone is further off than without any lag (slow, 254: 3.8 ticks against 3.6).
 
-**What sets the pace is the profile inside the servo**, not its strength: while the limited arm accelerates hardest the load reads 140 to 360 of 1000 (median per joint), at most 476. The acceleration read off the encoders (parabola over five reads, goal more than 60 ticks ahead) was the same with 254 and with 50 in register 85: shoulder_pan 90 % below 6800 to 7000 and 6900 to 7200 ticks/s².
+**What sets the pace is the profile inside the servo**, not its strength: while the limited arm accelerates hardest the load reads 140 to 360 of 1000 (median per joint), at most 476. The acceleration read off the encoders (parabola over five reads, goal more than 60 ticks ahead) was the same with 254 and with 50 in register 85, shoulder_pan 90 % below 6800 to 7000 and 6900 to 7200 ticks/s², because the 254 was not in force yet.
 
 **Load.** The load register follows the distance to the planned place, not to the goal. With that distance (`LOAD_LAW` and `PLAN_LOAD_V` in `arm/src/twin.rs`) the difference to the real load in the held-out policy runs with 254 is 37, 45, 66, 26, 55 and 70 (RMS, base to gripper) instead of 226, 304, 166, 116, 228 and 345. Measured from the goal the sum of the six loads was too high, and the motion code pulled goals back that the real arm follows.
 

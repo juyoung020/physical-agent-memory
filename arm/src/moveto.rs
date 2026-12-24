@@ -72,6 +72,9 @@ fn pace() -> f64 {
 const SPEED: [f64; 5] = [900.0; 5];
 /// 어깨 · 팔꿈치가 틱이 줄어드는 쪽(중력을 거슬러 들거나 뻗음)으로 갈 때. 실물의 배운 정책은 어깨를 이쪽으로 600–800 틱/s 로 들며 부하 462 안이었다
 const SPEED_UP: [f64; 2] = [600.0, 650.0];
+/// 물체를 문 채(턱을 다문 채) 갈 때의 배율. 미끄러지기 쉬운 16 장면 세 번씩(쌍둥이): 다 빠르게 하면 놓친 것이 14 번, 놓은 것이 48 번 가운데 19 번이고,
+/// 이 배율이면 8 번 · 28 번이다(2026-12-25 앞의 빠르기에서는 15 번 · 23 번)
+const HELD: f64 = 0.6;
 /// 구간 가장 짧은 시간(s): 옮기기 · 내리기(down · lower) · 집게 닫기/벌리기 · 쥐고 머묾 · 새 자리 내려다보기
 const MIN_S: f64 = 0.2;
 const DOWN_S: f64 = 0.25;
@@ -326,24 +329,49 @@ pub(crate) fn ways(robot: &Robot, cand: &Value, from: [f64; 2], to: [f64; 2], tu
     Some(vec![("pre", g(pre, open)), ("down", g(down, open)), ("close", g(down, shut)), ("hold", g(down, shut)), ("lift", g(lift, shut)), ("above", g(above, shut)), ("lower", g(lower, shut)), ("open", g(lower, open)), ("back", g(back, open))])
 }
 
+/// 구간의 시각을 셈하는 값들(틱/s, s)
+struct Pace {
+    joint: [f64; 5],
+    up: [f64; 2],
+    grip: f64,
+    /// 턱을 다문 채 가는 구간의 배율
+    shut: f64,
+    min: f64,
+    down: f64,
+    glide: f64,
+}
+/// 길의 좋고 나쁨을 재는 잣대([`effort`]): 2026-12-25 앞의 빠르기
+const JUDGE: Pace = Pace { joint: [533.0; 5], up: [240.0, 320.0], grip: 600.0, shut: 1.0, min: 0.4, down: 0.4, glide: 0.1 };
+
 /// 경유점마다 시각(s): 가장 많이 도는 관절이 SPEED × [`pace`] 를 넘지 않게. 빨라지고 느려지는 것은 motion::goal_at 이 BLEND 동안 고르게 한다
 pub(crate) fn timed(from: &[f64; 6], w: &[Way]) -> Vec<(f64, [f64; 6])> {
-    let (mut t, mut p, pace) = (0.0, *from, pace());
+    let k = pace();
+    times(from, w, &Pace { joint: SPEED.map(|v| v * k), up: SPEED_UP.map(|v| v * k), grip: GRIP_SPEED * k, shut: HELD, min: MIN_S / k, down: DOWN_S / k, glide: GLIDE_S / k })
+}
+
+/// 길을 견주는 값(s): 집는 방법의 점수는 이것에 비뚤어짐 · 치우침을 더한 것이라, 팔의 빠르기로 재면 빠르기를 바꿀 때마다 다른 데를 문다
+/// (쌍둥이: 1.6 배 빨라지자 그릇 · 컵 · 상자를 덜 기울여 물었고, 놓을 때 서지 못했다). 그래서 빠르기와 상관없이 늘 [`JUDGE`] 로 잰다
+pub(crate) fn effort(from: &[f64; 6], w: &[Way]) -> f64 {
+    times(from, w, &JUDGE).last().map_or(0.0, |k| k.0)
+}
+
+fn times(from: &[f64; 6], w: &[Way], v: &Pace) -> Vec<(f64, [f64; 6])> {
+    let (mut t, mut p) = (0.0, *from);
     w.iter()
         .map(|(n, q)| {
-            let far = (0..5).map(|k| (q[k] - p[k]).abs() / if (k == 1 || k == 2) && q[k] < p[k] { SPEED_UP[k - 1] } else { SPEED[k] }).fold((q[5] - p[5]).abs() / GRIP_SPEED, f64::max) / pace;
+            let far = (0..5).map(|k| (q[k] - p[k]).abs() / if (k == 1 || k == 2) && q[k] < p[k] { v.up[k - 1] } else { v.joint[k] }).fold((q[5] - p[5]).abs() / v.grip, f64::max) / if q[5] < crate::motion::SHUT { v.shut } else { 1.0 };
             t += match *n {
                 "hold" => HOLD_S,
                 "close" => GRIP_S,
                 // 조금만 벌리는 것은 그만큼만
                 "open" => far.clamp(OPEN_S, GRIP_S),
-                "down" | "lower" => (far).max(DOWN_S / pace),
-                "look" => (far).max(LOOK_S),
-                "unsag" => (far).max(UNSAG_S),
-                "touch" => (far).max(TOUCH_S),
-                GLIDE => (far).max(GLIDE_S / pace),
-                crate::rl::POLICY => (far).max(CONTACT_S),
-                _ => (far).max(MIN_S / pace),
+                "down" | "lower" => far.max(v.down),
+                "look" => far.max(LOOK_S),
+                "unsag" => far.max(UNSAG_S),
+                "touch" => far.max(TOUCH_S),
+                GLIDE => far.max(v.glide),
+                crate::rl::POLICY => far.max(CONTACT_S),
+                _ => far.max(v.min),
             };
             p = *q;
             (t, *q)
@@ -749,7 +777,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     let mut plans: Vec<(f64, Value, Vec<Way>)> = vec![];
     for ((c, turn), w) in jobs.iter().zip(got) {
         if let Some(w) = w {
-            let t = timed(&HOVER, &w).last().unwrap().0;
+            let t = effort(&HOVER, &w);
             let (askew, mut off) = askew(c, o);
             if askew > ASKEW_MAX || (grip.is_none() && off > OFF_MAX) {
                 continue;
@@ -1214,7 +1242,7 @@ pub(crate) fn way_home(robot: &Robot, xml: &Path, check: &mut crate::rl::Check, 
     let rest = home_ways()[2].1;
     for grip in [rest[5], s[5].min(kin::GRIP_EMPTY_TICK)] {
         let end: [f64; 6] = std::array::from_fn(|i| if i < 5 { rest[i] } else { grip });
-        let left = (MIN_S / took(&[("rest", end)])).min(1.0);
+        let left = (MIN_S / pace() / took(&[("rest", end)])).min(1.0);
         let near = ("near", std::array::from_fn(|i| end[i] + left * (s[i] - end[i])));
         all.push(vec![near, ("rest", end)]);
         // 접고 나서 돌거나, 돌고 나서 접는 것: 가장 느린 어깨가 가는 동안 회전은 남는 시간에 하므로 곧장 가는 것만큼 빠르다
@@ -1359,7 +1387,8 @@ const PHOTO_S: f64 = 1.8;
 
 /// 지금 자리에서 지도가 사진 n 장을 찍을 때까지: 한 장을 다 보면 곧바로 다음 장을 찍으므로, 여기 와서 찍은 n − 1 장을 다 보았으면 n 째는 찍힌 뒤다
 pub(crate) fn wait_photos(mem: &Path, n: usize) {
-    let (t, here) = (Instant::now(), crate::source::now());
+    // 답이 온 때는 팔이 선 지 STILL_S 뒤다: 그사이 찍은 사진도 여기서 선 채 찍은 것이다
+    let (t, here) = (Instant::now(), crate::source::now() - crate::motion::STILL_S);
     let (mut last, mut seen) = (0.0, 0);
     while t.elapsed().as_secs_f64() < PHOTO_WAIT {
         match crate::act::last_photo(mem) {
@@ -1842,6 +1871,10 @@ mod tests {
         // 짧은 구간은 MIN_S
         let t = timed(&w[1].1, &[("lift", w[1].1)]);
         assert!((t[0].0 - MIN_S).abs() < 1e-9);
+        // 문 채로는 HELD 배로, 길을 견주는 값은 빠르기와 상관없이
+        let (a, mut b) = (w[1].1, w[1].1);
+        b[0] -= 340.0;
+        assert!((timed(&a, &[("over", b)])[0].0 - 340.0 / SPEED[0] / HELD).abs() < 1e-9 && (effort(&a, &[("over", b)]) - 340.0 / 533.0).abs() < 1e-9);
     }
 
     #[test]

@@ -266,7 +266,7 @@ fn bites(a: &Ask, o: &Obj, home: &[f64; 6], s: &Shared) -> Result<(), String> {
                 w.truncate(5);
                 let slid = crate::moveto::slide(&c).unwrap_or([0.0; 3]);
                 let (askew, off) = crate::moveto::askew(&c, o);
-                let cost = crate::moveto::timed(home, &w).last()?.0 + askew / 5.0 + off * 100.0;
+                let cost = crate::moveto::effort(home, &w) + askew / 5.0 + off * 100.0;
                 Some((cost, format!("{} {:.0}°", c["kind"].as_str().unwrap_or("bite"), c["tilt_deg"].as_f64().unwrap_or(0.0)), w, slid))
             })
             .collect();
