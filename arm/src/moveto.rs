@@ -678,6 +678,10 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
         Err(e) if !go => (REST, format!("rest (servo server not reached: {e})")),
         Err(e) => return Err(fail("find", e, "start the servo server: pam-arm servo <port>")),
     };
+    // 집으러 가며 집게를 벌린다: 든 물체가 있으면 떨어진다
+    if go && crate::rl::in_jaws(&arm).map_err(usage)? {
+        return Err(fail("find", HOLDS, "pam-arm rl back after a pick, or put the object down"));
+    }
     laps.lap("load");
 
     let (me, others, skipped) = scene(o, &objs, pad).ok_or_else(|| fail("find", format!("O{} {} has no shape on the map yet", o.id, o.name), "let the camera see it from more places (pam-arm sweep --go), then retry"))?;
@@ -1165,7 +1169,7 @@ pub fn rest(v: &[String]) -> Result<(), String> {
 }
 
 /// 훑기와 쉬기는 집게를 벌리거나 접는다: 든 물체가 있으면 떨어진다
-const HOLDS: &str = "the jaws hold an object: put it down first (pam-arm rl back after a pick)";
+pub(crate) const HOLDS: &str = "the jaws hold an object: put it down first (pam-arm rl back after a pick)";
 
 /// 다른 명령의 한 단계로 쉬러 감(seq.rs): objs 를 피하는 길로, 토크 끔. 모든 길이 닿으면 GRAZE 만큼 줄인 물체로 다시 보아,
 /// 스치는 길이면 그리로 가고 그래도 닿으면 서서 어느 물체인지 답한다
@@ -1382,6 +1386,9 @@ fn sweep_job(v: &[String], robot_xml: &Path, t0: Instant) -> Result<Value, Value
 pub fn grip_cal(v: &[String]) -> Result<(), String> {
     only_arm(v)?;
     let arm = ArmAddr::from_args(v, crate::source::REAL_ARM)?;
+    if crate::rl::in_jaws(&arm)? {
+        return Err(HOLDS.into());
+    }
     let mut shut = UP;
     shut[5] = kin::GRIP_TICK0;
     let (robot, mut check) = desk_check(Path::new("data/memory/desk"))?;

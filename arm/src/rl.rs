@@ -439,7 +439,7 @@ pub fn run(v: &[String], robot_xml: &Path) -> i32 {
         let _ = DIR.set(dir_of(&a));
     }
     let r = match v.get(1).map(String::as_str).filter(|_| !help) {
-        Some("on") => again(v, |v| on(v, robot_xml), |v| crate::look::job(v, robot_xml)),
+        Some("on") => empty_jaws(v).and_then(|_| again(v, |v| on(v, robot_xml), |v| crate::look::job(v, robot_xml))),
         Some("off") => Ok(off()),
         Some("back") => back(v),
         Some("status") => status_now(v),
@@ -452,6 +452,12 @@ pub fn run(v: &[String], robot_xml: &Path) -> i32 {
     let r = r.unwrap_or_else(|e| json!({"ok": false, "why": e}));
     println!("{r}");
     i32::from(r["ok"] == false)
+}
+
+/// 집기는 집게를 벌리며 시작한다: 든 물체가 있으면 떨어진다. 다시 집을 때(again)는 보지 않는다: 못 든 채 문 것을 놓고 새로 집는다
+fn empty_jaws(v: &[String]) -> Result<(), String> {
+    let picks = v.get(2).is_some_and(|n| n == "pick" || n == "place") && v.iter().any(|a| a == "--go");
+    if picks && in_jaws(&ArmAddr::from_args(v, REAL_ARM)?)? { Err(crate::moveto::HOLDS.into()) } else { Ok(()) }
 }
 
 /// 다른 명령의 한 단계로 집기(seq.rs): `rl on pick` 과 같은 인자, 빈손이면 다시 보고 집는다
@@ -972,6 +978,22 @@ mod tests {
         assert_eq!(lift, [1956.0, 1972.0, 1980.0, 1980.0, 1720.0]);
         assert!(w[..3].iter().all(|x| x.1[5] < 1369.0) && w[3..].iter().all(|x| x.1[5] == 1699.0) && w[3].0 == "open");
         assert!(way_back(&rows[..20], 1369.0).is_none());
+    }
+
+    /// 집게에 물체가 있으면 집기를 켜지 않는다. 초점 맞추기와 미리 돌리기는 막지 않는다
+    #[test]
+    fn a_pick_does_not_start_with_full_jaws() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                BufReader::new(c.try_clone().unwrap()).read_line(&mut String::new()).unwrap();
+                writeln!(c, "{}", json!({"pos": [2047, 1500, 2300, 2900, 2072, 1600], "load": [0, 0, 0, 0, 0, 0], "hold": true})).unwrap();
+            }
+        });
+        let ask = |s: &str| empty_jaws(&s.split(' ').map(String::from).chain(["--arm".into(), at.clone()]).collect::<Vec<_>>());
+        assert!(ask("rl on pick O1 --go").unwrap_err().contains("hold"));
+        assert!(ask("rl on place O1 --on O2 --go").is_err() && ask("rl on focus O1 --go").is_ok() && ask("rl on pick O1").is_ok());
     }
 
     #[test]

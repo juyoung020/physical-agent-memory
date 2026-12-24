@@ -69,7 +69,7 @@ pam-arm grip-cal [--arm host:port]
 pam-arm touch <x mm> <y mm> [--mem <memory folder>] [--arm host:port] [--go]
 ```
 
-`move` takes an object of the live map to another place on the desk. **Without `--go` it only plans and checks for collisions; with `--go` the real arm moves.** `rest` and `grip-cal` always move the arm. `rest` looks at the live map first and takes the first of 17 ways home that touches nothing (the last eight rest with the arm turned aside); when all touch something it takes the usual one or the one that touches least, and says so in `touches`. `grip-cal` checks its way against the map too, and does not move when something is in it. `--help` prints the help and an unknown option is refused, both without motion.
+`move` takes an object of the live map to another place on the desk. **Without `--go` it only plans and checks for collisions; with `--go` the real arm moves.** `rest` and `grip-cal` always move the arm. `rest` looks at the live map first and takes the first of 17 ways home that touches nothing (the last eight rest with the arm turned aside); when all touch something it takes the usual one or the one that touches least, and says so in `touches`. `grip-cal` checks its way against the map too, and does not move when something is in it. `move`, `rest` and `grip-cal` do not start while the jaws hold an object. `--help` prints the help and an unknown option is refused, both without motion.
 
 Needed: the live map (`pam-arm live`) for the objects, the servo server (`pam-arm servo <port>`) for `--go`, and the arm's reach clear of people. How it plans and what it checks: [real-arm.md](real-arm.md#move-an-object).
 
