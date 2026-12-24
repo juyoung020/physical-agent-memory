@@ -123,6 +123,17 @@ Moving every object by 0.001 to 0.003 mm turns 7 to 17 of the 420 picks around (
 
 The table adds three policies up, the 2 s row two of them. The same scenes on the twin server, without the changed places, end the same way in 141 of 166 runs.
 
+With the response of the real arm as in [sysid.md](sysid.md#response-of-twin---slow), `pick.bin` lifts 313 of the 420 (median 2.04 s). With the lag the twin had before it lifted 299 (1.90 s): 280 are lifted with both, 33 only now and 19 only before. The give at the desk changes nothing here (313 without it).
+
+The ten real picks of the white tape in the night of 2026-12-24, each with the roll alone at the place and in the shape of its map, six tries per map (`--near 5`):
+
+| weights | real arm | twin | real arm, seconds | twin, seconds, same maps |
+|---|---|---|---|---|
+| `pick.bin` | 5 of 5 | 60 of 60 | 1.74 to 1.90 | 1.88 to 2.08 |
+| `pick3` (not in the repository) | 4 of 5 | 55 of 60 | 1.54 to 1.66 | 1.46 to 1.56 |
+
+The one real miss of `pick3` is not among the five of the twin.
+
 ## Switching a skill on and off
 
 ```

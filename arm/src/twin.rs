@@ -10,32 +10,34 @@
 //!   실물 카메라가 찍고서 내놓기까지 걸리는 만큼(rscam::CAM_LAG_S) 늦게 [`crate::rscam::Frames`](실물 카메라 서버와 같은 코드)로 낸다.
 //! - 관절 영점 보정(`--calib`, 기본 arm/calib/so101.json)은 클라이언트와 같은 값을 쓴다: 틱 = 물리 참각 − 영점.
 //! - 처음 자세 = 실물 쉬는 자세(`source::REST` 틱), 토크 꺼진 채로 시작한다(실물 서보 서버처럼).
-use crate::rl::{Servo, servo};
+use crate::dynamics::{PLANS_PER_S, Plan, Response, response_path};
 use crate::{motion, phys, rscam, sim, source};
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const HELP: &str = "pam-arm twin <장면.txt> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>] [--poses <파일>] [--slow]
   실물 팔 서버(서보 상태 · 카메라 · 서보 동작)와 같은 프로토콜을 물리 · 시뮬 렌더로 낸다. 기본 --arm 127.0.0.1:17755
-  (상태 17755 · 카메라 17756 · 동작 17757). --slow = 관절이 실물만큼 늦게 따라온다. --poses = 물체가 옮겨 간 만큼과 닿은 팔의 자리를 20 ms 마다 적는다. 실물 클라이언트는 --arm 127.0.0.1:17755 로 붙는다(예: pam-arm move O3 --to 200 90 --go --arm 127.0.0.1:17755)";
+  (상태 17755 · 카메라 17756 · 동작 17757). --slow = 관절이 실물처럼 따라온다(속도 계획 · 책상에 닿았을 때의 무름, docs/sysid.md). --poses = 물체가 옮겨 간 만큼과 닿은 팔의 자리를 20 ms 마다 적는다. 실물 클라이언트는 --arm 127.0.0.1:17755 로 붙는다(예: pam-arm move O3 --to 200 90 --go --arm 127.0.0.1:17755)";
 
 /// 실물 STS3215 부하 레지스터(0–1000) = |a · 오차(틱) − b · 속도(틱/s)|, 1000 에서 자름, 토크 끄면 0: 관절마다 (a, b).
 /// 실물 기록 둘(data/servo_trace/1797860231110 · 1797854707413, 같은 판의 훑기 8100 읽기)에 맞춘 값, 잔차 8–13(부하 p95 56–216).
 /// 오차 = 서보가 받은 마지막 목표 − 읽은 자리, 속도 = 읽은 자리의 변화(LOAD_V_DT 넘는 간격). 구동기 힘 ÷ 힘 한계로 내면 같은 명령에서 실물의 2–3 배였다
 /// (어깨 들기 최대 703 대 324, 실물은 오차 1 틱에 8.65, 쌍둥이는 23.6)
 pub const LOAD_LAW: [(f64, f64); 6] = [(9.31, 0.421), (8.51, 0.379), (8.43, 0.313), (8.81, 0.328), (8.91, 0.443), (8.91, 0.443)];
+/// `--slow` 의 부하: 오차를 목표가 아니라 서보가 지금 좇는 자리([`Plan::aim`])에서 재고, 속도 몫 b 는 이것(실물 기록 64 개에 맞춤).
+/// 맞추는 데 쓰지 않은 정책 기록에서 실물과의 차이(RMS)가 목표에서 잰 것의 116–345 에서 21–64 로 준다. 목표에서 재면 부하 합이 부풀어
+/// 서보 서버가 목표를 당긴다(motion::POWER)
+const PLAN_LOAD_V: [f64; 6] = [0.18, 0.11, 0.23, 0.09, 0.21, 0.08];
 /// 속도를 재는 최소 간격(s): 실물 기록의 읽기 간격(20 ms 마다). 더 촘촘한 읽기는 앞 속도를 그대로(정수 틱 차를 짧은 시간으로 나누면 튐)
 const LOAD_V_DT: f64 = 0.015;
 
 /// 물체가 자리 잡으며 옮겨 가도 되는 거리(m)
 const SETTLE_MAX: f64 = 0.005;
 
-/// 부하 레지스터 값: e · v 는 틱 · 틱/s
-pub fn load_reg(k: usize, e: f64, v: f64) -> u16 {
-    let (a, b) = LOAD_LAW[k];
-    (a * e - b * v).abs().round().min(1000.0) as u16
+/// 부하 레지스터 값: e · v 는 틱 · 틱/s, b 는 속도 몫
+fn load_reg(k: usize, b: f64, e: f64, v: f64) -> u16 {
+    (LOAD_LAW[k].0 * e - b * v).abs().round().min(1000.0) as u16
 }
 
 /// 카메라 주기(s): D435 초당 15 장
@@ -47,7 +49,10 @@ pub(crate) struct Io {
     goal: [f64; 6],
     on: bool,
     grip_frac: f64,
+    /// 서보가 읽는 각
     q: [f64; 6],
+    /// `--slow`: 서보가 지금 좇는 자리(물리 참각 rad)
+    aim: Option<[f64; 6]>,
 }
 
 /// 물리 세계로 된 서보 줄
@@ -64,7 +69,7 @@ impl motion::Bus for TwinBus {
     fn read_all(&mut self) -> Option<([u16; 6], [u16; 6])> {
         let io = self.io.lock().unwrap();
         let pos = kin::ticks_from_model(&self.off, &io.q).map(|x| x.round().clamp(0.0, 4095.0));
-        let goal = kin::ticks_from_model(&self.off, &io.goal);
+        let goal = kin::ticks_from_model(&self.off, &io.aim.unwrap_or(io.goal));
         let now = motion::clock();
         match self.prev {
             Some((t0, _)) if now - t0 < LOAD_V_DT => {}
@@ -75,7 +80,7 @@ impl motion::Bus for TwinBus {
             None => self.prev = Some((now, pos)),
         }
         let v = self.vel;
-        let load = std::array::from_fn(|k| if io.on { load_reg(k, goal[k] - pos[k], v[k]) } else { 0 });
+        let load = std::array::from_fn(|k| if io.on { load_reg(k, if io.aim.is_some() { PLAN_LOAD_V[k] } else { LOAD_LAW[k].1 }, goal[k] - pos[k], v[k]) } else { 0 });
         Some((pos.map(|x| x as u16), load))
     }
     fn sync_goal(&mut self, g: &[u16; 6]) {
@@ -107,61 +112,30 @@ fn high_priority() {
 #[cfg(not(windows))]
 fn high_priority() {}
 
-/// `--slow`: 목표를 구동기에 주기 전에 실물에서 잰 관절의 반응(늦음 · 가속 · 속도 한계 · 못 미침)으로 거른다.
-/// 구동기와 팔의 물리가 한 번 더 늦추므로 `rl::SERVO` 와 값이 다르다: 실물이 받은 목표(테이프 · 치약 집기 여섯 판)를 흘렸을 때
-/// 읽은 관절이 실물에 가장 가깝게 고른 값. 차이는 회전 17 · 어깨 24 · 팔꿈치 19 · 손목 9 · 돌림 37 · 집게 62 틱(RMS), 거르지 않으면 26 · 28 · 31 · 12 · 37 · 82.
-/// 돌림은 뒤에 정책 기록 94 판(2026-12-24)으로 구동기와 함께 다시 맞췄다: 맞추는 데 쓰지 않은 절반에서 RMS 18.0 → 12.0 틱, 가장 빠른 0.1 초 555 → 802 틱/s(실물 782)
-pub(crate) struct Slow {
-    /// 5 ms 마다의 목표(틱), 앞이 최근
-    sent: VecDeque<[f64; 6]>,
-    at: [(f64, f64); 6],
-}
-const SLOW: [Servo; 6] = [
-    servo(1, 77.3, 0.3, 1728.6, 1094.1),
-    servo(0, 108.1, 2.7, 3000.0, 1856.1),
-    servo(1, 96.1, 0.0, 2922.0, 2281.7),
-    servo(1, 175.4, 0.0, 2100.8, 1054.8),
-    servo(2, 250.0, 0.0, 740.0, 740.0),
-    servo(3, 190.0, 0.3, 828.9, 1550.4),
-];
-const TICK: f64 = std::f64::consts::TAU / 4096.0;
-impl Slow {
-    pub(crate) fn new(q: &[f64; 6]) -> Slow {
-        let g = q.map(|x| x / TICK);
-        Slow { sent: VecDeque::from([g; 33]), at: g.map(|x| (x, 0.0)) }
-    }
-    /// 5 ms 뒤 구동기에 줄 목표(rad)
-    pub(crate) fn step(&mut self, goal: &[f64; 6]) -> [f64; 6] {
-        self.sent.pop_back();
-        self.sent.push_front(goal.map(|x| x / TICK));
-        std::array::from_fn(|i| {
-            let (x, v) = self.at[i];
-            self.at[i] = SLOW[i].quarter(x, v, self.sent[4 * SLOW[i].late][i]);
-            self.at[i].0 * TICK
-        })
-    }
-}
+/// 지금 실물 서보의 가속 레지스터(85) 값: `--slow` 는 이 값에서 잰 반응을 쓴다
+const ACC_REG: u32 = 254;
 
 impl TwinBus {
     /// 물리의 팔이 q 에 있고 토크가 꺼진 서보 줄. off = 관절 영점 보정
     pub(crate) fn new(q: [f64; 6], off: [f64; 6]) -> (TwinBus, Arc<Mutex<Io>>) {
-        let io = Arc::new(Mutex::new(Io { goal: q, on: false, grip_frac: 1.0, q }));
+        let io = Arc::new(Mutex::new(Io { goal: q, on: false, grip_frac: 1.0, q, aim: None }));
         (TwinBus { io: io.clone(), off, prev: None, vel: [0.0; 6] }, io)
     }
 }
 
-/// 서보 줄의 명령으로 물리를 밟는 것. slow 면 목표를 실물 관절만큼 늦춘다([`Slow`])
+/// 서보 줄의 명령으로 물리를 밟는 것. slow 면 목표를 실물 서보의 속도 계획([`Plan`])으로 거른다
 #[derive(Default)]
 pub(crate) struct Stepper {
-    slow: bool,
+    slow: Option<Response>,
     /// 지금까지 밟은 단계
     n: u64,
-    lag: Option<Slow>,
-    quarter: u64,
+    plan: Option<Plan>,
+    tick: u64,
 }
 impl Stepper {
     pub(crate) fn new(slow: bool) -> Stepper {
-        Stepper { slow, ..Default::default() }
+        // 저장소에 있는 파일이라 없으면 바로 멈춘다
+        Stepper { slow: slow.then(|| Response::load(&response_path(), ACC_REG).unwrap_or_else(|e| panic!("{e}"))), ..Default::default() }
     }
     /// due 단계까지. each = 단계 하나에 걸린 시간(s)
     pub(crate) fn to(&mut self, due: u64, w: &mut phys::PhysScene, io: &Mutex<Io>, mut each: impl FnMut(f64)) {
@@ -170,25 +144,31 @@ impl Stepper {
             (io.goal, io.on, io.grip_frac)
         };
         w.servo.torque(on, if on { [1.0, 1.0, 1.0, 1.0, 1.0, gf] } else { [0.0; 6] });
-        if !(self.slow && on) {
-            self.lag = None;
+        let slow = self.slow.filter(|_| on);
+        if let Some(r) = self.slow.as_ref().filter(|_| !w.servo.is_real()) {
+            w.servo.as_real(&w.w, r);
+        }
+        // 서보가 읽는 각
+        let read = |w: &phys::PhysScene| -> [f64; 6] { let q = w.arm(); std::array::from_fn(|k| q[k] + w.servo.bend[k]) };
+        if slow.is_none() {
+            self.plan = None;
             w.servo.command(&goal);
         }
         while self.n < due {
             let ts = Instant::now();
             // 5 ms 마다 한 번(물리 단계는 2 ms)
-            let k = self.n * 200 / phys::STEPS_PER_S as u64;
-            if self.slow && on && k != self.quarter {
-                self.quarter = k;
-                let q = w.arm();
-                let g = self.lag.get_or_insert_with(|| Slow::new(&q)).step(&goal);
+            let k = self.n * PLANS_PER_S as u64 / phys::STEPS_PER_S as u64;
+            if let Some(r) = slow.filter(|_| k != self.tick) {
+                self.tick = k;
+                let g = self.plan.get_or_insert_with(|| Plan::new(r, &read(w))).step(&goal);
                 w.servo.command(&g);
             }
             w.run_servo(1);
             each(ts.elapsed().as_secs_f64());
             self.n += 1;
         }
-        io.lock().unwrap().q = w.arm();
+        let mut io = io.lock().unwrap();
+        (io.q, io.aim) = (read(w), self.plan.as_ref().map(Plan::aim));
     }
 }
 
@@ -362,9 +342,9 @@ mod tests {
     /// 실물 기록의 부하: 어깨 들기가 목표에 40 틱 뒤처진 채 멈춰 있으면 약 340, 따라가는 중(같은 쪽으로 300 틱/s)이면 줄고, 1000 에서 자름
     #[test]
     fn load_follows_the_real_register_law() {
-        assert_eq!(super::load_reg(1, 40.0, 0.0), 340);
-        assert_eq!(super::load_reg(1, 40.0, 300.0), 227);
-        assert_eq!(super::load_reg(1, -40.0, -300.0), 227);
-        assert_eq!(super::load_reg(2, 500.0, 0.0), 1000);
+        assert_eq!(super::load_reg(1, super::LOAD_LAW[1].1, 40.0, 0.0), 340);
+        assert_eq!(super::load_reg(1, super::LOAD_LAW[1].1, 40.0, 300.0), 227);
+        assert_eq!(super::load_reg(1, super::LOAD_LAW[1].1, -40.0, -300.0), 227);
+        assert_eq!(super::load_reg(2, super::LOAD_LAW[2].1, 500.0, 0.0), 1000);
     }
 }

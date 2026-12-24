@@ -14,7 +14,7 @@
 //!   마찰: 이 단계 서보 토크 τ 로 관절 정지 마찰 = frictionloss + friction_load·|τ|.
 //!   토크 상한 몫 frac(집게가 쥘 때 70 %): P 출력 kp·e 를 frac·힘 한계로 자른다. 토크 끔: P 출력 0(ctrl = q, 구동기 속도 되먹임만 남음).
 //!   실물 서보 서버와 같은 몫을 쌍둥이 팔(`twin.rs`)이 [`ServoSim::torque`] 로 건다.
-use crate::phys::{ArmIdx, STEP_S, World};
+use crate::phys::{ArmIdx, Kind, STEP_S, World};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -35,6 +35,10 @@ pub struct JointDyn {
     pub creep: f64,
     pub friction_load: f64,
 }
+
+/// 책상에 닿은 손이 밀릴 때 읽는 각이 링크보다 앞서는 무름(N·m/rad): 어깨 들기 · 손목 굽힘만, 나머지는 단단함.
+/// 실물은 손끝이 책상에 닿은 뒤에도 관절이 짐 없이 10 mm 넘게 더 간다(`pam-arm touch` 기록 11 개). 어깨 · 받침 가운데 무엇이 무른지는 모른다(docs/sysid.md)
+pub const TOUCH_K: [f64; 6] = [f64::INFINITY, 8.0, f64::INFINITY, 4.0, f64::INFINITY, f64::INFINITY];
 
 /// 매개변수 이름(파일 · 보고 순서)
 pub const KEYS: [&str; 9] = ["kp", "kv", "frictionloss", "armature", "latency_s", "deadband_rad", "backlash_rad", "creep", "friction_load"];
@@ -229,6 +233,13 @@ pub struct ServoSim {
     off: [f64; 6],
     /// 정지 마찰이 물리 모델 값과 달라 단계마다 넣어야 하나
     set_fl: bool,
+    /// 물리 모델에 써 넣은 kv 를 대신할 값(kv 와 같으면 그대로)
+    kv: [f64; 6],
+    /// 책상에 닿은 동안의 무름([`ServoSim::as_real`]): 책상 geom 과 손의 geom 들
+    soft: Option<(usize, Vec<usize>)>,
+    touch: bool,
+    /// 서보가 읽는 각 − 링크 각(rad): 책상에 닿은 동안만 0 이 아님
+    pub bend: [f64; 6],
 }
 
 impl ServoSim {
@@ -236,7 +247,7 @@ impl ServoSim {
     pub fn new(d: &Dyn, g0: &[f64; 6]) -> ServoSim {
         let mut sent = VecDeque::new();
         sent.push_back((f64::NEG_INFINITY, *g0));
-        ServoSim { d: *d, ideal: d.ideal(), sent, lash: [0.0; 6], t: 0.0, on: true, frac: [1.0; 6], gain: [1.0; 6], off: [0.0; 6], set_fl: false }
+        ServoSim { d: *d, ideal: d.ideal(), sent, lash: [0.0; 6], t: 0.0, on: true, frac: [1.0; 6], gain: [1.0; 6], off: [0.0; 6], set_fl: false, kv: d.j.map(|j| j.kv), soft: None, touch: false, bend: [0.0; 6] }
     }
 
     /// 물리 모델(구동기 kp · 관절 정지 마찰)에 써 넣은 값이 compiled 이고 이 서보의 값(new 의 d)은 그와 다른 세계: 관절 영점 off 와 함께.
@@ -247,6 +258,17 @@ impl ServoSim {
         self.off = off;
         self.ideal = self.ideal && self.gain == [1.0; 6] && off == [0.0; 6] && !self.set_fl;
         self
+    }
+
+    /// 실물처럼(쌍둥이 `--slow`): 속도 되먹임은 r.kv 로, 손이 책상에 닿은 동안 어깨와 손목이 [`TOUCH_K`] 만큼 무르게: 서보가 읽는 각 = 링크 각 + 서보 토크 / k. 접촉은 단단한 채다
+    pub fn as_real(&mut self, w: &World, r: &Response) {
+        let (Some(desk), gb) = (w.id(Kind::Geom, "desk"), w.geom_bodies()) else { return };
+        let hand: Vec<usize> = ["gripper", "moving_jaw_so101_v1"].iter().filter_map(|n| w.id(Kind::Body, n)).collect();
+        self.soft = Some((desk, (0..gb.len()).filter(|&g| hand.contains(&gb[g])).collect()));
+        (self.kv, self.ideal) = (r.kv, false);
+    }
+    pub fn is_real(&self) -> bool {
+        self.soft.is_some()
     }
 
     /// 토크 켬 · 끔과 관절마다 토크 상한 몫(서보 레지스터의 토크 켬 · 토크 상한)
@@ -280,7 +302,10 @@ impl ServoSim {
     /// 관절 k 의 서보 법칙 한 단계(모듈 설명): (위치 구동기 ctrl, 서보 토크 = 구동기와 같은 식 kp·(ctrl − q) − kv·q̇ 를 힘 한계로 자른 것)
     fn law(&mut self, k: usize, q: f64, qd: f64) -> (f64, f64) {
         let j = self.d.j[k];
-        let e = self.goal(k) - q;
+        let mut e = self.goal(k) - q;
+        // 읽는 각 = q + τ/k 와 τ = kp·(목표 − 읽는 각) 을 함께 풀면 오차는 1/(1 + kp/k) 배
+        self.bend[k] = if self.touch && self.on { e - e / (1.0 + j.kp / TOUCH_K[k]) } else { 0.0 };
+        e -= self.bend[k];
         let m = if self.on { self.frac[k] * self.d.limit[k] / j.kp } else { 0.0 };
         let e = if e.abs() <= j.deadband_rad { 0.0 } else { e.clamp(-m, m) };
         // 유격: P 출력 방향 쪽 끝에 닿을 때까지 모터가 건너는 동안 힘 0
@@ -292,7 +317,7 @@ impl ServoSim {
         };
         // 물리 구동기 kp = j.kp / gain: 오차를 gain 배로 넣어 이 서보 kp 의 힘을 낸다
         let kp_model = j.kp / self.gain[k];
-        let ctrl = if crossing { q + j.kv * qd / kp_model } else { q + self.gain[k] * e };
+        let ctrl = if crossing { q + j.kv * qd / kp_model } else { q + self.gain[k] * e + (j.kv - self.kv[k]) * qd / kp_model };
         (ctrl, (kp_model * (ctrl - q) - j.kv * qd).clamp(-self.d.limit[k], self.d.limit[k]))
     }
 
@@ -309,6 +334,9 @@ impl ServoSim {
         let mut warn = 0;
         for _ in 0..n {
             let (qp, qv) = (w.qpos(), w.qvel());
+            if let Some((desk, hand)) = &self.soft {
+                self.touch = w.contacts().iter().any(|c| c.geom.contains(desk) && c.geom.iter().any(|g| hand.contains(g)));
+            }
             for k in 0..6 {
                 let (q, qd, j) = (qp[idx.q[k]], qv[idx.v[k]], self.d.j[k]);
                 let (ctrl, tau) = self.law(k, q, qd);
@@ -329,8 +357,104 @@ impl ServoSim {
     }
 }
 
+// ------------------------------------------------------------------ 서보 안의 속도 계획(가속 레지스터 85)
+
+/// 서보가 목표를 좇는 모습: 목표에 바로 가지 않고, 정해진 가속으로 빨라졌다가 목표에 서도록 미리 줄이는 자리 r 을 5 ms 마다 만들어 그것을 향한다.
+/// x = (late 앞의 목표) − r, m = max(|x| − dead, 0), 속도 v 는 sign(x)·min(√(2·acc·m), m / 5 ms) 로 한 번에 acc·5 ms 까지만 바뀌고 r += v·5 ms.
+/// 구동기에 주는 목표 = r. kv 는 서보 모델의 속도 되먹임을 대신하는 값: 느린 들뜸 프로그램에서 맞춘 kv 는 빠른 움직임을 너무 붙든다. 단위는 틱 · 초, 값은 arm/calib/so101_response.json(가속 레지스터 값마다 한 벌, `pam-arm sysid response` 가 맞춤)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Response {
+    /// 목표가 늦게 닿는 5 ms 칸 수
+    pub late: [usize; 6],
+    pub acc: [f64; 6],
+    pub dead: [f64; 6],
+    pub kv: [f64; 6],
+}
+/// 속도 계획의 한 칸(s)과 물리 단계로 초마다 몇 번
+pub const PLAN_S: f64 = 0.005;
+pub const PLANS_PER_S: usize = 200;
+/// 틱 → 각(rad)
+const TICK: f64 = std::f64::consts::TAU / 4096.0;
+
+pub fn response_path() -> PathBuf {
+    default_path().with_file_name("so101_response.json")
+}
+
+impl Response {
+    /// 가속 레지스터가 reg 일 때의 값
+    pub fn load(path: &Path, reg: u32) -> Result<Response, String> {
+        let bad = |e: String| format!("{}: {e}", path.display());
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| bad(e.to_string()))?).map_err(|e| bad(e.to_string()))?;
+        let mut r = Response { late: [0; 6], acc: [0.0; 6], dead: [0.0; 6], kv: [0.0; 6] };
+        for (k, n) in kin::JOINTS.iter().enumerate() {
+            let at = |key: &str| v[reg.to_string()][n][key].as_f64().ok_or_else(|| bad(format!("{reg} · {n} · {key} 없음")));
+            r.late[k] = (at("late_ms")? / 1e3 / PLAN_S).round() as usize;
+            (r.acc[k], r.dead[k], r.kv[k]) = (at("acc")?, at("dead")?, at("kv")?);
+        }
+        Ok(r)
+    }
+
+    pub fn to_json(&self) -> Value {
+        let r2 = |x: f64| (x * 100.0).round() / 100.0;
+        Value::Object(kin::JOINTS.iter().enumerate().map(|(k, n)| (n.to_string(), json!({"late_ms": self.late[k] * 5, "acc": self.acc[k].round(), "dead": r2(self.dead[k]), "kv": r2(self.kv[k])}))).collect())
+    }
+}
+
+/// 속도 계획의 상태
+pub struct Plan {
+    r: Response,
+    /// 5 ms 마다의 목표(틱), 앞이 최근
+    sent: VecDeque<[f64; 6]>,
+    /// 관절마다 (자리 틱, 속도 틱/s)
+    at: [(f64, f64); 6],
+}
+impl Plan {
+    /// 관절이 q(rad)에 멈춰 있고 목표는 g(rad)
+    pub fn new(r: Response, g: &[f64; 6]) -> Plan {
+        let g = g.map(|x| x / TICK);
+        Plan { r, sent: VecDeque::from(vec![g; 1 + r.late.into_iter().max().unwrap_or(0)]), at: g.map(|x| (x, 0.0)) }
+    }
+    /// 서보가 지금 좇는 자리(rad): 계획한 자리에, dead 때문에 서 있는 만큼을 더한 것(멈추면 목표 그대로). 서보의 출력(부하)은 이것과의 차이에서 나온다
+    pub fn aim(&self) -> [f64; 6] {
+        std::array::from_fn(|k| {
+            let (r, d) = (self.at[k].0, self.r.dead[k]);
+            (r + (self.sent[self.r.late[k]][k] - r).clamp(-d, d)) * TICK
+        })
+    }
+    /// 5 ms 뒤 구동기에 줄 목표(rad)
+    pub fn step(&mut self, goal: &[f64; 6]) -> [f64; 6] {
+        self.sent.pop_back();
+        self.sent.push_front(goal.map(|x| x / TICK));
+        std::array::from_fn(|k| {
+            let (r, v) = self.at[k];
+            let (acc, x) = (self.r.acc[k], self.sent[self.r.late[k]][k] - r);
+            let m = (x.abs() - self.r.dead[k]).max(0.0);
+            let to = x.signum() * (2.0 * acc * m).sqrt().min(m / PLAN_S);
+            let v = to.clamp(v - acc * PLAN_S, v + acc * PLAN_S);
+            self.at[k] = (r + v * PLAN_S, v);
+            self.at[k].0 * TICK
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// 속도 계획: 큰 계단은 정한 가속으로 오르내려 목표에서 dead 안에 서고, 1 틱 넘게 지나치지 않는다
+    #[test]
+    fn plan_accelerates_and_stops_at_the_goal() {
+        let r = Response { late: [2; 6], acc: [5000.0; 6], dead: [3.0; 6], kv: [0.0; 6] };
+        let mut p = Plan::new(r, &[0.0; 6]);
+        let (mut x, mut v, mut top) = (0.0, 0.0f64, 0.0f64);
+        for i in 0..200 {
+            let y = p.step(&[400.0 * TICK; 6])[0] / TICK;
+            let w = (y - x) / PLAN_S;
+            assert!((w - v).abs() <= 5000.0 * PLAN_S + 1e-6 && y <= 401.0, "{i} {y} {w}");
+            assert!(i > 1 || y == 0.0);
+            (x, v, top) = (y, w, top.max(w));
+        }
+        assert!((x - 400.0).abs() <= 3.0 && (1300.0..1420.0).contains(&top), "{x} {top}");
+    }
+
     use super::*;
 
     const T: &str = r#"<default class="sts3215"><joint damping="0.6" frictionloss="0.2" armature="0.028"/><position kp="25" kv="0.068" forcerange="-2.94 2.94"/></default>

@@ -7,6 +7,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Added
 - `pam-arm seq` looks for every placed object on the live map while the arm goes on, and stops when it is more than 30 mm from its goal; `seen` in the answer says how far off each one is. Tried with recorded map states and a stand-in map only.
+- `pam-arm sysid response` fits how the servos follow a goal to recorded motions, and `sysid check --slow` compares `twin --slow` with the real arm, split into still, slow and fast (`docs/sysid.md`).
 - `pam-arm seq "pick O3; place on O7; press button; rest" --go`: several things in one call, without the agent in between; it stops at the first step that fails. New hand steps: `grab`, `go`, `go by`, `push`, `press`. Places in words: `place on`, `beside`, `edge of`, `free`. Tried on the twin arm only.
 - Scenes can have drawers and push buttons: `fixed` and `slide` lines, seven scenes in `arm/scenes/` (three frictions, one drawer at an angle, three springs), and `pam-arm twin --poses` writes how far each has moved (`docs/sim.md`).
 - `pam-arm rl bench`: tries a pick policy on many scenes in the physics without waiting (420 picks in about a minute of CPU time, spread over all threads) and counts how often each refusing rule is wrong; with `--place` it also sets the object on another one.
@@ -177,6 +178,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Changed
 - `pam-arm seq` takes 25 to 40 % less time: one motion from a placed object to the next pick or to rest, no standing still around the policy, planning of a `grab` in 0.1 s instead of 1 s and more. The servo server has to be restarted with this version for all of it.
+- `pam-arm twin --slow` and `rl bench` follow goals as the real servos do, with a fixed acceleration: in grasps not used for fitting the fingertips are 3.3 mm from the real ones in fast motion, before 6.3 mm. Their load readings follow the real ones too, and the hand gives when it is pressed on the desk.
 - `rl on pick` also tries again when the time runs out or the object slips, not only after an empty close.
 - `pam-arm rest` knows eleven more ways home: with the jaws closed, and turned aside when an object lies where the hand comes to rest.
 - **Breaking:** new `rl/pick.bin`: it lifts 71 % of 420 picks in the physics (63 % before), a computer mouse 18 times of 24 (6 before). Putting the object on another one works as often as before.
@@ -359,6 +361,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm seq` can pick an object again that it moved in the same list: it went to the old place when the map had not seen the move.
 - `pam-arm seq`: `open` after `close` lets go of thick things too, and jaws closed by `close` keep squeezing until `open`.
 - `pam-arm move` checks its way to the look and rest poses against the map after a missed grasp: it went there unchecked.
+- `pam-arm sysid synth` and `check --csv` run again: they stopped with an error about the joint calibration.
 - `pam-arm seq` tells the live map which object `grab` takes: it sent none, or the one it had just put down.
 - `pam-arm seq` can place an object that was picked at the second or third try, and checks the way with it where it was caught.
 - `pam-arm rl back` and `seq` take the last grasp of a pick as the place where the object was caught, not an earlier touch.

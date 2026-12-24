@@ -9,7 +9,7 @@
 //! - `check <기록>...`: 로봇 MJCF 값만 쓴 모델과 지금 모델(arm/calib/so101_dyn.json)의 관절 RMSE · 멈춤 중 흐름(creep).
 //! - `synth [폴더]`: 알려진 매개변수로 만든 시뮬 기록에서 매개변수를 되찾는지(맞추개 검증).
 //! - `send <plan.json> [--arm host:port]`: 들뜸 프로그램을 물리로 다시 검사하고, 팔이 쉬는 자세(관절마다 40 틱 안)일 때만 동작 포트로 보낸다(실물 · 쌍둥이). 답(기록 경로 trace 포함)을 찍는다.
-use crate::dynamics::{Dyn, JointDyn, KEYS, ServoSim};
+use crate::dynamics::{Dyn, JointDyn, KEYS, PLANS_PER_S, Plan, Response, ServoSim, response_path};
 use crate::{motion, phys, source};
 use kin::Robot;
 use rayon::prelude::*;
@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 const START_DEG: [f64; 5] = [0.0, -76.94, 52.97, 85.85, 0.0];
 pub const HELP: &str = "pam-arm sysid record-plan [--out <json>]   (기본 data/sysid/plan.json: 7757 요청 한 줄)
 pam-arm sysid fit <기록.jsonl>... [--out <json>]   (기본 arm/calib/so101_dyn.json)
-pam-arm sysid check <기록.jsonl>... [--dyn <json>] [--slow] [--csv <표>]   (로봇 MJCF 값 모델과 지금 모델(또는 --dyn 파일)의 RMSE, --slow 면 쌍둥이 --slow 의 늦음을 더한 것도, 읽은 줄마다 표)
+pam-arm sysid check <기록.jsonl>... [--dyn <json>] [--slow [--response <json>]] [--csv <표>]   (로봇 MJCF 값 모델과 지금 모델(또는 --dyn 파일)의 RMSE, --slow 면 쌍둥이 --slow 의 늦음을 더한 것도, 읽은 줄마다 표)
+pam-arm sysid response <기록.jsonl>... [--out <json>]   (서보의 속도 계획을 맞춘다, 기록의 가속 레지스터 값 자리에. 기본 arm/calib/so101_response.json)
 pam-arm sysid synth [<폴더>]   (기본 data/sysid/synth: 시뮬 기록 + 되찾기 표)
 pam-arm sysid send <plan.json> [--arm host:port]   (실물 팔(기본 127.0.0.1:7755) 또는 쌍둥이: 물리 검사 · 쉬는 자세 확인 뒤 동작 포트로, 실물은 사용자 확인 뒤에만)";
 
@@ -47,6 +48,10 @@ pub struct Trace {
     pub rows: Vec<Row>,
     /// 서보 펌웨어 데드밴드 레지스터(틱, 첫 줄 registers 의 cw_dead)
     pub dead_reg: Option<[f64; 6]>,
+    /// 가속 레지스터(첫 줄 registers 의 acc_max). 적지 않던 때(2026-12-24 21:37 앞)는 50 이었다
+    pub acc: u32,
+    /// 정책이 이어 보낸 목표(첫 줄 stream)
+    pub stream: bool,
 }
 
 fn arr6(v: &Value) -> Option<[f64; 6]> {
@@ -64,11 +69,14 @@ impl Trace {
         let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut start = None;
         let mut dead_reg = None;
+        let (mut acc, mut stream) = (50, false);
         let mut rows = vec![];
         for (n, l) in t.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
             let v: Value = serde_json::from_str(l).map_err(|e| format!("{}:{}: {e}", path.display(), n + 1))?;
             if let Some(s) = arr6(&v["start"]) {
                 start = Some(s);
+                acc = v["registers"][0]["acc_max"].as_u64().map_or(50, |a| a as u32);
+                stream = v["stream"] == true;
                 dead_reg = v["registers"].as_array().filter(|a| a.len() == 6).and_then(|a| {
                     let d: Vec<f64> = a.iter().filter_map(|r| r["cw_dead"].as_f64()).collect();
                     (d.len() == 6).then(|| std::array::from_fn(|i| d[i]))
@@ -79,7 +87,7 @@ impl Trace {
         }
         rows.sort_by(|a, b| a.tc.total_cmp(&b.tc));
         let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        Ok(Trace { name, start: start.ok_or(format!("{}: 첫 줄에 start 없음", path.display()))?, rows, dead_reg })
+        Ok(Trace { name, start: start.ok_or(format!("{}: 첫 줄에 start 없음", path.display()))?, rows, dead_reg, acc, stream })
     }
 
     fn write(&self, path: &Path, keys: &[(f64, [f64; 6])]) -> Result<(), String> {
@@ -104,6 +112,15 @@ pub struct Bench {
     base: String,
     robot_xml: PathBuf,
     pub robot: Robot,
+}
+
+/// 여러 스레드가 함께 복사하는 세계: 복사(모델 읽기)만 한다. MJCF 읽기는 한 번에 하나씩만 돌아 느리다
+struct Shared(phys::World);
+unsafe impl Sync for Shared {}
+impl Shared {
+    fn copy(&self) -> Result<phys::World, String> {
+        self.0.copy()
+    }
 }
 
 /// 다시 돌린 결과: 줄마다 시뮬 관절각(모델 rad, 읽은 줄만 Some)과 구동기 힘 · 접촉 기록
@@ -143,9 +160,18 @@ impl Bench {
         self.replay_with(d, tr, None)
     }
 
-    /// replay 와 같고, lag 가 있으면 쌍둥이 `--slow` 처럼 명령을 5 ms 마다 그것으로 거른 뒤 서보에 준다
-    pub(crate) fn replay_with(&self, d: &Dyn, tr: &Trace, mut lag: Option<crate::twin::Slow>) -> Result<Replay, String> {
-        let mut w = phys::arm_world(&d.apply(&self.base)?, &self.robot_xml)?;
+    /// replay 와 같고, lag 가 있으면 쌍둥이 `--slow` 처럼 명령을 그 속도 계획으로 거른 뒤 서보에 준다
+    pub fn replay_with(&self, d: &Dyn, tr: &Trace, lag: Option<Response>) -> Result<Replay, String> {
+        self.replay_in(self.world(d)?.0, d, tr, lag)
+    }
+
+    /// 서보 값 d 를 써 넣은 세계(팔 + 책상)
+    fn world(&self, d: &Dyn) -> Result<Shared, String> {
+        Ok(Shared(phys::arm_world(&d.apply(&self.base)?, &self.robot_xml)?))
+    }
+
+    /// w = world(d) 또는 그 사본
+    fn replay_in(&self, mut w: phys::World, d: &Dyn, tr: &Trace, lag: Option<Response>) -> Result<Replay, String> {
         let idx = phys::ArmIdx::of(&w)?;
         let q0 = self.model(&tr.start);
         let mut qp = w.qpos();
@@ -157,6 +183,9 @@ impl Bench {
         w.set_state(Some(&qp), Some(&vec![0.0; w.nv]), Some(&c));
         let mut sv = ServoSim::new(d, &q0);
         let lim = phys::servo_limits(&d.apply(&self.base)?);
+        if let Some(r) = &lag {
+            sv.as_real(&w, r);
+        }
         // 읽은 줄(읽은 시각 순)
         let mut reads: Vec<(f64, usize)> = tr.rows.iter().enumerate().filter(|(_, r)| r.read.is_some()).map(|(i, r)| (r.tr, i)).collect();
         reads.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -168,26 +197,28 @@ impl Bench {
         let (mut ic, mut ir) = (0usize, 0usize);
         let mut prev = idx.q(&w);
         let mut step = 0usize;
-        let (mut goal, mut quarter) = (q0, 0);
+        let (mut goal, mut tick) = (q0, 0);
+        let mut plan = lag.map(|r| Plan::new(r, &q0));
         loop {
             let t = step as f64 * phys::STEP_S;
             while ic < tr.rows.len() && tr.rows[ic].tc <= t + 1e-9 {
                 goal = self.model(&tr.rows[ic].cmd);
-                if lag.is_none() {
+                if plan.is_none() {
                     sv.command(&goal);
                 }
                 ic += 1;
             }
             // 쌍둥이의 Stepper 와 같은 때(5 ms 마다)
-            let k = step * 200 / phys::STEPS_PER_S;
-            if let Some(l) = lag.as_mut().filter(|_| k != quarter) {
-                quarter = k;
-                sv.command(&l.step(&goal));
+            let k = step * PLANS_PER_S / phys::STEPS_PER_S;
+            if let Some(p) = plan.as_mut().filter(|_| k != tick) {
+                tick = k;
+                sv.command(&p.step(&goal));
             }
             sv.run(&mut w, &idx, 1);
             step += 1;
             let t1 = step as f64 * phys::STEP_S;
-            let q = idx.q(&w);
+            let link = idx.q(&w);
+            let q: [f64; 6] = std::array::from_fn(|k| link[k] + sv.bend[k]);
             while ir < reads.len() && reads[ir].0 <= t1 {
                 let a = ((reads[ir].0 - t) / phys::STEP_S).clamp(0.0, 1.0);
                 out.q[reads[ir].1] = Some(std::array::from_fn(|k| prev[k] + a * (q[k] - prev[k])));
@@ -556,6 +587,79 @@ pub fn fit(b: &Bench, trs: &[Trace], prior: &Dyn, log: bool) -> Result<Fit, Stri
     Ok(Fit { d, rmse0, rmse: std::array::from_fn(|k| rms(&rf[k])), sd, status, iters })
 }
 
+// ------------------------------------------------------------------ 속도 계획 맞추기
+
+/// 관절마다 손실: 기록 갈래(정책 · 키 동작) × 빈손의 빠르기 갈래(멈춤 · 느림 · 빠름)마다 후버 손실(틱², 문턱 HUBER)의 평균을 더한 것.
+/// 갈래마다 같은 무게라 드문 빠른 움직임도, 흔한 느린 움직임도 묻히지 않는다. 후버: 책상 · 물체에 막힌 몇 줄이 값을 끌고 가지 않게
+const HUBER: f64 = 15.0;
+fn plan_loss(b: &Bench, w: &Shared, d: &Dyn, trs: &[Trace], paces: &[Vec<usize>], r: &Response) -> Result<[f64; 6], String> {
+    let reps: Vec<Replay> = trs.par_iter().map(|t| b.replay_in(w.copy()?, d, t, Some(*r))).collect::<Result<_, _>>()?;
+    let mut sum = [[(0.0, 0usize); 6]; 6];
+    for ((tr, rp), pc) in trs.iter().zip(&reps).zip(paces) {
+        for ((row, q), p) in tr.rows.iter().zip(&rp.q).zip(pc).filter(|x| *x.1 < 3) {
+            let (Some(rd), Some(q)) = (row.read, q) else { continue };
+            let m = b.model(&rd);
+            for k in 0..6 {
+                let e = ((q[k] - m[k]) / TICK).abs();
+                let s = &mut sum[p + 3 * usize::from(tr.stream)][k];
+                *s = (s.0 + if e < HUBER { e * e } else { HUBER * (2.0 * e - HUBER) }, s.1 + 1);
+            }
+        }
+    }
+    Ok(std::array::from_fn(|k| sum.iter().map(|g| g[k].0 / g[k].1.max(1) as f64).sum()))
+}
+
+/// 속도 계획의 값을 맞춘다: 관절마다 늦음(5 ms 칸) · 가속 · dead · kv 를 한 걸음씩 옮겨 보고 나아지면 그쪽으로(모든 관절을 한 번의 다시 돌리기로 함께),
+/// 나아지지 않으면 걸음을 반으로
+fn fit_plan(b: &Bench, d: &Dyn, trs: &[Trace]) -> Result<(Response, [f64; 6]), String> {
+    let paces: Vec<Vec<usize>> = trs.iter().map(|t| (0..t.rows.len()).map(|i| pace(t, i)).collect()).collect();
+    let mut best = Response { late: [2; 6], acc: [6000.0; 6], dead: [2.0; 6], kv: [0.3; 6] };
+    let w = b.world(d)?;
+    let mut loss = plan_loss(b, &w, d, trs, &paces, &best)?;
+    // 늦음은 먼저 격자로(0–150 ms): 집게는 100 ms 넘게 늦어 한 걸음씩으로는 오래 걸린다
+    for late in (0..=30).step_by(3) {
+        let r = Response { late: [late; 6], ..best };
+        let l = plan_loss(b, &w, d, trs, &paces, &r)?;
+        for k in 0..6 {
+            if l[k] < loss[k] {
+                (best.late[k], loss[k]) = (late, l[k]);
+            }
+        }
+    }
+    let mut size = [1.0f64; 6];
+    for round in 0..40 {
+        let moved = |r: &mut Response, k: usize, c: usize, s: f64| match c {
+            0 => r.late[k] = (r.late[k] as f64 + s.signum() * (3.0 * s.abs()).ceil()).clamp(0.0, 40.0) as usize,
+            1 => r.acc[k] = (r.acc[k] * (0.4 * s).exp()).clamp(500.0, 60000.0),
+            2 => r.dead[k] = (r.dead[k] + 3.0 * s).clamp(0.0, 30.0),
+            _ => r.kv[k] = (r.kv[k] + 0.6 * s).clamp(0.0, 4.0),
+        };
+        let mut better = [false; 6];
+        for c in 0..4 {
+            for sign in [1.0, -1.0] {
+                let mut r = best;
+                (0..6).for_each(|k| moved(&mut r, k, c, sign * size[k]));
+                let l = plan_loss(b, &w, d, trs, &paces, &r)?;
+                for k in 0..6 {
+                    if l[k] >= loss[k] * 0.998 {
+                        continue;
+                    }
+                    (best.late[k], best.acc[k], best.dead[k], best.kv[k]) = (r.late[k], r.acc[k], r.dead[k], r.kv[k]);
+                    (loss[k], better[k]) = (l[k], true);
+                }
+            }
+        }
+        // 다른 관절이 함께 옮겨 간 뒤의 손실로 다시 잰다
+        loss = plan_loss(b, &w, d, trs, &paces, &best)?;
+        eprintln!("sysid response: {round} 손실 {:?} {}", loss.map(r2), best.to_json());
+        (0..6).filter(|&k| !better[k]).for_each(|k| size[k] /= 2.0);
+        if size.iter().all(|&s| s < 0.05) {
+            break;
+        }
+    }
+    Ok((best, loss))
+}
+
 // ------------------------------------------------------------------ 들뜸 프로그램
 
 /// 들뜸 프로그램(모델 각 rad, 키 = (앞 키에서 걸리는 초, 자세 6)): 쉬는 자세 → 들기 → 세 자세(중력 짐 다름)에서 계단 · 멈춤,
@@ -702,7 +806,7 @@ const MIN_CLEAR: f64 = 0.06;
 fn check_plan(b: &Bench, keys: &[(f64, [f64; 6])]) -> Result<(bool, Value), String> {
     let d = b.current()?;
     let start = source::REST;
-    let mut tr = Trace { name: "plan".into(), start, rows: command_rows(&start, keys, 0.02, 0.0, 0.0), dead_reg: None };
+    let mut tr = Trace { name: "plan".into(), start, rows: command_rows(&start, keys, 0.02, 0.0, 0.0), dead_reg: None, acc: 50, stream: false };
     // 읽기 칸: 명령마다 시뮬 자세(추종 오차를 재려고)
     tr.rows.iter_mut().for_each(|r| r.read = Some(r.cmd));
     let rp = b.replay(&d, &tr)?;
@@ -832,7 +936,7 @@ fn by_pace(b: &Bench, trs: &[Trace], reps: &[Replay]) -> Value {
 }
 
 /// 두 모델(로봇 MJCF 값 · 지금 모델 또는 dyn 파일)과, slow 면 지금 모델에 쌍둥이 `--slow` 의 늦음을 더한 것의 관절 RMSE(틱) · 멈춤 흐름
-fn check_report(b: &Bench, trs: &[Trace], dyn_file: Option<&Path>, slow: bool, csv: Option<&Path>) -> Result<Value, String> {
+fn check_report(b: &Bench, trs: &[Trace], dyn_file: Option<&Path>, slow: bool, resp: &Path, csv: Option<&Path>) -> Result<Value, String> {
     let other = match dyn_file {
         Some(p) => {
             let mut d = b.mjcf();
@@ -848,8 +952,8 @@ fn check_report(b: &Bench, trs: &[Trace], dyn_file: Option<&Path>, slow: bool, c
     let mut out = json!({"traces": trs.iter().map(|t| json!({"name": t.name, "reads": t.n_read()})).collect::<Vec<_>>()});
     let mut all = vec![];
     for &(name, d, slow) in &models {
-        let lag = |t: &Trace| slow.then(|| crate::twin::Slow::new(&b.model(&t.start)));
-        let reps: Vec<Replay> = trs.par_iter().map(|t| b.replay_with(&d, t, lag(t))).collect::<Result<_, _>>()?;
+        let w = b.world(&d)?;
+        let reps: Vec<Replay> = trs.par_iter().map(|t| b.replay_in(w.copy()?, &d, t, slow.then(|| Response::load(resp, t.acc)).transpose()?)).collect::<Result<_, _>>()?;
         let r = join(trs.iter().zip(&reps).map(|(t, rp)| residuals(b, t, rp)).collect());
         let (mut cr, mut cs) = ([0.0; 6], [0.0; 6]);
         for (t, rp) in trs.iter().zip(&reps) {
@@ -927,7 +1031,7 @@ fn print_fit(prior: &Dyn, f: &Fit, truth: Option<&Dyn>) {
 /// 엔코더 잡음(읽기 다섯에 하나 ±1 틱) 뒤 틱으로 반올림
 fn synth_trace(b: &Bench, truth: &Dyn, name: &str, keys: &[(f64, [f64; 6])]) -> Result<Trace, String> {
     let start = source::REST;
-    let mut tr = Trace { name: name.into(), start, rows: command_rows(&start, keys, 0.022, 0.006, 0.006), dead_reg: None };
+    let mut tr = Trace { name: name.into(), start, rows: command_rows(&start, keys, 0.022, 0.006, 0.006), dead_reg: None, acc: 50, stream: false };
     tr.rows.iter_mut().for_each(|r| r.read = Some(r.cmd));
     let rp = b.replay(truth, &tr)?;
     let mut rng = Lcg(11);
@@ -1027,6 +1131,20 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<(), String> {
             println!("{}", out.display());
             Ok(())
         }
+        Some("response") => {
+            let trs: Vec<Trace> = files(v).iter().map(|p| Trace::load(p)).collect::<Result<_, _>>()?;
+            let reg = trs.first().ok_or(HELP)?.acc;
+            if trs.iter().any(|t| t.acc != reg) {
+                return Err("가속 레지스터가 다른 기록이 섞여 있음".into());
+            }
+            let (r, _) = fit_plan(&b, &b.current()?, &trs)?;
+            let out = opt(v, "--out").map(PathBuf::from).unwrap_or_else(response_path);
+            let mut all: Value = std::fs::read_to_string(&out).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+            all[reg.to_string()] = r.to_json();
+            write_json(&out, &all)?;
+            println!("{}", out.display());
+            Ok(())
+        }
         Some("send") => {
             let p = v.get(2).filter(|x| !x.starts_with("--")).map(PathBuf::from).ok_or(HELP)?;
             let plan: Value = serde_json::from_str(&std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -1051,7 +1169,7 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<(), String> {
             }
             let dyn_file = opt(v, "--dyn").map(PathBuf::from);
             let csv = opt(v, "--csv").map(PathBuf::from);
-            println!("{}", serde_json::to_string_pretty(&check_report(&b, &trs, dyn_file.as_deref(), v.iter().any(|x| x == "--slow"), csv.as_deref())?).map_err(|e| e.to_string())?);
+            println!("{}", serde_json::to_string_pretty(&check_report(&b, &trs, dyn_file.as_deref(), v.iter().any(|x| x == "--slow"), &opt(v, "--response").map_or_else(response_path, PathBuf::from), csv.as_deref())?).map_err(|e| e.to_string())?);
             Ok(())
         }
         Some("synth") => {

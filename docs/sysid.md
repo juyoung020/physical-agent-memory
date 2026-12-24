@@ -6,7 +6,8 @@ The same 50 Hz joint command should move the simulated arm and the real arm the 
 |---|---|
 | `pam-arm sysid record-plan [--out <json>]` | writes a safe excitation program for the real arm as one 7757 request line (default `data/sysid/plan.json`), after checking it in the physics |
 | `pam-arm sysid fit <trace.jsonl>... [--out <json>]` | replays the real traces in the physics and fits the servo model (default output `arm/calib/so101_dyn.json`) |
-| `pam-arm sysid check <trace.jsonl>... [--dyn <json>] [--slow] [--csv <file>]` | joint RMSE of the robot MJCF's servo values and of the current model (or `--dyn`) against real traces, with `--slow` also of the current model behind the response of `twin --slow`; `by_pace` splits the reads by how fast the goal moves within 0.1 s either way (still under 20 ticks/s, slow, fast from 300, holding while the jaws are closed: the replay has no object) and adds the fingertip error |
+| `pam-arm sysid check <trace.jsonl>... [--dyn <json>] [--slow [--response <json>]] [--csv <file>]` | joint RMSE of the robot MJCF's servo values and of the current model (or `--dyn`) against real traces, with `--slow` also of the current model behind the response of `twin --slow`; `by_pace` splits the reads by how fast the goal moves within 0.1 s either way (still under 20 ticks/s, slow, fast from 300, holding while the jaws are closed: the replay has no object) and adds the fingertip error |
+| `pam-arm sysid response <trace.jsonl>... [--out <json>]` | fits the response of `twin --slow` to real traces with one setting of the acceleration register (default `arm/calib/so101_response.json`, the other settings in it stay) |
 | `pam-arm sysid synth [<dir>]` | fitter test: simulates the excitation program with known servo values and fits them back (default `data/sysid/synth`) |
 | `pam-arm sysid send <plan.json> [--arm host:port]` | real arm (default 127.0.0.1:7755) or twin: checks the program in the physics again, checks that the arm is at rest (every joint within 40 ticks of `source::REST`), sends it to the motion port and prints the answer with its trace path |
 
@@ -33,6 +34,83 @@ Per joint (`arm/calib/so101_dyn.json`, `{"joints": {"<joint>": {...}}, "fit": {.
 Values missing from the file come from the robot MJCF (`creep` 0.111 = MuJoCo's default d = 0.9), latency, deadband, backlash and load friction are then 0. The passive joint damping (back-EMF, MJCF `damping` 0.60) and the torque limit (2.94 N·m) stay as in the MJCF.
 
 Servo law each step, per joint: goal g = the newest goal sent at least `latency_s` ago; e = g − q (the STS3215 encoder sits on the output shaft, so it reads the joint); e = 0 when \|e\| ≤ `deadband_rad`; the actuator force is kp·e − kv·q̇ clipped at the torque limit (MuJoCo position actuator with control q + e).
+
+## Response of `twin --slow`
+
+The servo does not go for a goal at once: it plans its own way there with a fixed acceleration. The twin with `--slow`, `rl bench` and `sysid check --slow` run this plan in front of the servo model (`dynamics::Plan`, every 5 ms, ticks and seconds, per joint):
+
+```
+x  = goal(late ago) − r
+m  = max(|x| − dead, 0)
+to = sign(x) · min(√(2 · acc · m), m / 0.005)
+v  = clip(to, v − acc · 0.005, v + acc · 0.005)
+r += v · 0.005                          start: r = the joint, v = 0
+```
+
+`r` is the goal of the servo model, whose velocity feedback is `kv` below instead of the one in `so101_dyn.json`: that one was fitted to slow motions and holds a fast shoulder back too much. `arm/calib/so101_response.json` has one set of values per setting of the servos' acceleration limit (register 85); the twin uses 254, as on the real arm.
+
+| | acc (ticks/s²) 254 · 50 | dead (ticks) 254 · 50 | kv (N·m·s/rad) 254 · 50 | late (ms) 254 · 50 |
+|---|---|---|---|---|
+| shoulder_pan | 6000 · 5963 | 2.75 · 2.28 | 0.30 · 0.30 | 0 · 0 |
+| shoulder_lift | 5707 · 5779 | 3.88 · 6.50 | 1.17 · 0.84 | 0 · 0 |
+| elbow_flex | 10143 · 8514 | 1.91 · 1.63 | 0.69 · 0.69 | 0 · 0 |
+| wrist_flex | 5852 · 7704 | 0 · 0 | 0 · 0.22 | 0 · 0 |
+| wrist_roll | 7514 · 5164 | 3.50 · 5.19 | 1.80 · 0.94 | 0 · 0 |
+| gripper | 5636 · 5779 | 5.61 · 2.75 | 0.34 · 0.23 | 5 · 15 |
+
+`sysid response <trace>...` fits them: per joint a pattern search over the four values, with the Huber loss (15 ticks) averaged over policy and keyed runs × still, slow and fast reads with an empty hand, each group with the same weight. The latency of the servo model comes on top of `late`.
+
+**Traces.** Real arm, `data/servo_trace`, 2026-12-24 from 00:00 on. A trace is held out when (unix ms in its name / 1000, whole) % 3 = 0. 254: names 1798115986432 to 1798117642503 without the touches of the desk (1798116178724 to 1798116599073); fitted on the 7 policy runs and every fourth of 57 keyed ones. 50: everything before; fitted on every sixth of 77 policy runs and every 48th of 924 keyed ones. Held-out runs repeat the motions of the fitted ones (10 of the 12 policy runs with 254 pick the same roll of tape).
+
+**Held-out error**, fingertip RMS in mm (joint angles through the arm model). "Second-order lag" is the filter `--slow` had before, "none" the twin without `--slow`. Still: the goal moves less than 20 ticks/s, fast: from 300. The replay has no object, so reads with closed jaws are left out:
+
+| traces | reads | pace | none | second-order lag | plan |
+|---|---:|---|---:|---:|---:|
+| 254, 5 policy runs | 289 | fast | 10.87 | 6.25 | 3.34 |
+| | 45 | slow | 6.42 | 6.38 | 5.83 |
+| | 15 | still | 9.37 | 11.12 | 9.52 |
+| 254, 33 keyed | 1321 | fast | 3.27 | 2.56 | 2.19 |
+| | 1563 | slow | 1.84 | 2.09 | 1.81 |
+| | 634 | still | 1.86 | 1.83 | 1.51 |
+| 50, 32 policy runs | 1859 | fast | 13.97 | 9.22 | 4.54 |
+| | 99 | slow | 12.04 | 9.79 | 6.31 |
+| | 174 | still | 7.48 | 7.33 | 3.83 |
+| 50, 451 keyed | 15773 | fast | 4.76 | 3.63 | 3.24 |
+| | 15995 | slow | 3.11 | 2.85 | 2.71 |
+| | 6822 | still | 3.59 | 3.55 | 3.48 |
+
+Joint RMS in ticks, fast reads (pan, lift, elbow, wrist_flex, wrist_roll, gripper):
+
+| traces | second-order lag | plan |
+|---|---|---|
+| 254, policy | 16.2 · 14.5 · 8.2 · 7.5 · 12.3 · 24.3 | 3.0 · 7.3 · 5.2 · 3.1 · 12.1 · 6.6 |
+| 254, keyed | 3.8 · 5.4 · 5.6 · 3.5 · 2.5 · 4.3 | 2.6 · 5.6 · 4.7 · 2.2 · 2.5 · 3.8 |
+| 50, policy | 17.8 · 19.5 · 15.9 · 6.9 · 13.3 · 28.9 | 4.0 · 9.5 · 8.9 · 2.4 · 7.8 · 7.4 |
+| 50, keyed | 3.6 · 4.8 · 8.5 · 3.7 · 2.5 · 7.8 | 2.1 · 6.1 · 8.1 · 2.6 · 3.3 · 3.5 |
+
+In keyed motions the shoulder_lift alone is further off than without any lag (slow, 254: 4.5 ticks against 3.6).
+
+**The register at 254 does not make the arm faster.** The acceleration read off the encoders of the policy runs (parabola over five reads, goal more than 60 ticks ahead) is the same with both settings: shoulder_pan 90 % below 6800 to 7000 ticks/s² with 254 and below 6900 to 7200 with 50. With `acc` of all joints set to one value, the fast reads of the 7 fitted policy runs with 254 are 4.2 mm off at 5000, 3.9 at 5500, 3.8 at 6000, 4.4 at 7000, 7.0 at 12000 and 9.6 at 25400. The values fitted to 50 fit the held-out policy runs with 254 as well as their own (3.45 mm against 3.34). It is not the strength of the servos: while they accelerate hardest the load reads 140 to 360 of 1000 (median per joint), at most 476, and no read with 254 reaches 900. So the profile inside the servo sets the pace. Register 41 (acceleration) was 0 in all of these runs; what the arm does with 41 at 254 is not measured.
+
+**Load.** The load register follows the distance to the planned place, not to the goal. With that distance (`LOAD_LAW` and `PLAN_LOAD_V` in `arm/src/twin.rs`) the difference to the real load in the held-out policy runs with 254 is 38, 34, 64, 21, 53 and 62 (RMS, base to gripper) instead of 226, 304, 166, 116, 228 and 345. Measured from the goal the sum of the six loads was too high, and the motion code pulled goals back that the real arm follows.
+
+### Give while the hand touches the desk
+
+When the fingertips stand on the desk and the goal goes on down, the real joints keep turning, by 10 mm and more at the tips, at a low load. With `--slow` the contact stays hard and, while the hand touches the desk, shoulder_lift and wrist_flex read ahead of the link: read angle = link angle + servo torque / k, k = 8 and 4 N·m/rad (`dynamics::TOUCH_K`). The policies and the rules see the read angle.
+
+On the runs of `pam-arm touch` (goal of the tips below 4.5 mm), shoulder_lift and wrist_flex together, RMS in ticks, and the tips in mm:
+
+| runs | rigid | with give |
+|---|---|---|
+| held out: 1798116186660, 1798116210780, 1798116501227 | 19.5 · 7.1 mm | 5.1 · 3.1 mm |
+| the other 8 | 31.6 · 8.7 mm | 5.3 · 5.5 mm |
+
+- Three held-out runs at two places, (250, 50) and (300, 70) mm, are too few to settle the values, and only one of them goes deeper than 6 mm. Half or double k gives 4.5 and 5.2 ticks there where 8 and 4 give 4.5 (with a rougher response).
+- Only one soft joint is not enough: 15 ticks with the wrist alone, 9 with the shoulder alone.
+- The load says the same as the angles: from the extra tick error of the shoulder, 12 mm below the desk takes 0.5 to 0.9 N·m, a stiffness of 6 to 13 N·m/rad about the shoulder at four places.
+- It is not play in a gear: play would give nothing at first and then stop hard. Here the force is there from the first millimetres and at (250, 50) it stops growing after about 6 mm, more like a base that lifts than a spring. At (160, 0) it keeps growing.
+- At (160, 0) the model leaves the elbow 19 ticks off: the real elbow also goes on.
+- A soft shoulder and a tilting base turn the arm about almost the same axis, so joint angles and loads cannot tell them apart. One measurement can: press 15 mm down at (250, 50) and measure how far the back edge of the base rises (feeler gauge, dial gauge or a close photo from the side). A base that tilts by the 0.06 rad needed rises there by several millimetres, a soft shoulder leaves it still.
 
 ## Recording
 

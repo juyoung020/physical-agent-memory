@@ -145,7 +145,7 @@ target/release/pam-arm calib --live --arm 127.0.0.1:17755 --calib arm/calib/so10
 target/release/pam-arm live --arm 127.0.0.1:17755
 ```
 
-The joints of the twin follow a goal faster than the real ones. With `--slow` they answer nearly like the real arm; use it to test learned policies. Given the goals of six recorded grasps of the real arm, the joints read from the twin differ from the real ones by 17, 24, 19, 9, 37 and 62 ticks (RMS, base to gripper) with `--slow` and by 26, 28, 31, 12, 37 and 82 without it.
+The joints of the twin follow a goal faster than the real ones. With `--slow` they answer nearly like the real arm; use it to test learned policies. Given the goals of five recorded grasps of the real arm that were not used to fit it, the fingertips are 3.3 mm (RMS, fast motion) from the real ones with `--slow` and 10.9 mm without it. The hand also gives as the real one does when it is pressed on the desk ([docs/sysid.md](sysid.md#response-of-twin---slow)).
 
 Give `calib --live` an `--out` when it reads the twin, so the real arm's `arm/calib/so101.json` stays as it is. Stop the twin with Ctrl-C.
 
