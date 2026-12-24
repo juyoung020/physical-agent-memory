@@ -23,7 +23,7 @@ Clients take one address for all three servers, `--arm <host:port>`: state on th
 ```
 target/release/pam-arm servo COM12 [--log data/servo.log]      # Windows
 target/release/pam-arm servo /dev/ttyACM0 [--log data/servo.log] # Linux (sets the port with stty)
-target/release/pam-arm servo /dev/ttyACM0 --acc 254             # with the servos' acceleration register set
+target/release/pam-arm servo /dev/ttyACM0 --acc 100             # slower: 10000 ticks/s² at most (0, the default, and 254 move alike)
 ```
 
 It reads the six servos once (fails if any does not answer) and logs their control registers (max torque 16, P 21, D 22, I 23, deadbands 26/27, smallest and largest position 9/11 (`pos_min`, `pos_max`), acceleration 41, largest acceleration 85, supply voltage 62, temperature 63, model 3; this arm: P 32, D 32, I 0, deadband 1 tick, max torque 100 %, 11.8–11.9 V, acceleration 0. The largest acceleration was 50, in units of 100 ticks/s²; the server sets it to 254 at its start. With 50 the joints speed up and slow down at about 5000 ticks/s², which is also what the traces up to 2026-12-24 21:37 show; a trace names its value in `registers`). `--acc <0-254>` (default 0) goes to the acceleration register 41 of all six servos, in units of 100 ticks/s², at the start and again with every motion, since the servos forget it when the power dips; `acc` in `registers` is the value read back. Then it listens on 127.0.0.1:7755 and 127.0.0.1:7757 and polls the servos at 50 Hz. Stop it with Ctrl-C; the servos keep their last state (torque stays as the last motion left it). Run a copy of the binary (for example `target/release/pam-arm-servo.exe`) when you keep rebuilding: Windows locks a running executable.

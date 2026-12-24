@@ -6,7 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
-- `pam-arm servo --acc <0-254>` sets the acceleration register of the servos, and the registers in each motion trace also name the smallest and largest position a servo accepts. Not tried on the real arm yet.
+- `pam-arm servo --acc <0-254>` sets the acceleration register of the servos, and the registers in each motion trace also name the smallest and largest position a servo accepts. On the real arm 0 (the default) and 254 move alike and 100 is slower.
 - `segbench`: runs recorded photos through the segmenter and compares two versions mask by mask (`docs/sam3.md`).
 - `pam-arm seq` looks for every placed object on the live map while the arm goes on, and stops when it is more than 30 mm from its goal; `seen` in the answer says how far off each one is. Tried with recorded map states and a stand-in map only.
 - `pam-arm sysid response` fits how the servos follow a goal to recorded motions, and `sysid check --slow` compares `twin --slow` with the real arm, split into still, slow and fast (`docs/sysid.md`).
@@ -185,7 +185,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `rl on pick` also tries again when the time runs out or the object slips, not only after an empty close.
 - `pam-arm rest` knows eleven more ways home: with the jaws closed, and turned aside when an object lies where the hand comes to rest.
 - **Breaking:** new `rl/pick.bin`: it lifts 71 % of 420 picks in the physics (63 % before), a computer mouse 18 times of 24 (6 before). Putting the object on another one works as often as before.
-- The real servos accelerate freely: `pam-arm servo` sets their largest acceleration from 50 (5000 ticks/s²) to 254 when it starts. A sweep then draws the supply down to 10.1 V for moments (11.7 V before).
+- `pam-arm servo` sets the largest acceleration of the servos from 50 to 254 when it starts; the recorded motions are as fast as before.
 - Viewer on a phone: the camera picture shows at the bottom right (a tap makes it large), Show at the left edge, the two round buttons beside it.
 - The arm no longer stops at every waypoint: `pam-arm move` takes 17.8 s of motion instead of 18.7, with as many objects within 3 cm (49 of 56 on the twin arm, both).
 - Objects are no longer turned into upright boxes: razors, tubes and papers keep their own surface (a razor lay 4 mm off its measured points as a box, 1.5 mm without).
