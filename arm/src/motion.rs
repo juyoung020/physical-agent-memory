@@ -268,10 +268,19 @@ fn say(w: &mut TcpStream, v: &Value) -> std::io::Result<()> {
     w.write_all(format!("{v}\n").as_bytes())
 }
 
-/// 손목 돌림 목표(틱)가 카메라 줄이 걸리지 않는 범위(kin::ROLL)인가. 관절 0점 보정과 반올림 몫으로 20 틱 너그럽게
+/// 카메라 줄이 걸리지 않는 손목 돌림(kin::ROLL)의 양 끝(틱). 도구와 같은 관절 영점(calib::default_path)을 거친다: 영점이 38 틱이라 그것 없이는
+/// 도구가 계획한 아래 끝을 거절하고 위 끝을 38 틱 넘겨 준다
+fn roll_ends() -> (f64, f64) {
+    static ENDS: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
+    *ENDS.get_or_init(|| {
+        let zero = std::fs::read(crate::calib::default_path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["joint_offset_rad"][4].as_f64()).unwrap_or(0.0);
+        let k = |r: f64| kin::ticks_from_model(&[0.0, 0.0, 0.0, 0.0, zero, 0.0], &[0.0, 0.0, 0.0, 0.0, r, 0.0])[4];
+        (k(kin::ROLL.0), k(kin::ROLL.1))
+    })
+}
+/// 손목 돌림 목표(틱)가 그 안인가. 반올림 · 처짐 바로잡기 몫으로 20 틱 너그럽게
 fn roll_ok(t: f64) -> bool {
-    let k = |r: f64| kin::ticks_from_model(&[0.0; 6], &[0.0, 0.0, 0.0, 0.0, r, 0.0])[4];
-    (k(kin::ROLL.0) - 20.0..=k(kin::ROLL.1) + 20.0).contains(&t)
+    (roll_ends().0 - 20.0..=roll_ends().1 + 20.0).contains(&t)
 }
 
 impl<B: Bus + 'static> Arm<B> {
@@ -513,6 +522,11 @@ impl<B: Bus + 'static> Arm<B> {
     /// 스트림 실행(모듈 설명): 줄마다 목표 하나. 답은 정착한 뒤의 것
     /// 스트림의 목표 하나 → 서보에 걸 목표: 한 칸의 크기를 묶고 집게를 실행기에 거친다
     pub(crate) fn flow_goal(&self, f: &mut Flow, t: &[f64; 6]) -> [f64; 6] {
+        let mut t = *t;
+        // 키와 같은 돌림 범위. 정책의 목표는 거절하지 않고 끝에 세운다
+        if self.bus.lock().unwrap().has_cable() {
+            t[4] = t[4].clamp(roll_ends().0, roll_ends().1);
+        }
         f.g = std::array::from_fn(|i| f.g[i] + (t[i] - f.g[i]).clamp(-STREAM_STEP, STREAM_STEP));
         let mut cmd = f.g;
         if let Some(c) = *self.cur.lock().unwrap() {
@@ -921,6 +935,22 @@ mod tests {
     #[test]
     fn roll_stays_where_the_camera_cable_is_free() {
         assert!([1004.0, 2072.0, 2960.0].iter().all(|t| roll_ok(*t)) && [221.0, 900.0, 3200.0].iter().all(|t| !roll_ok(*t)));
+    }
+
+    /// 도구가 계획할 수 있는 양 끝은 받는다(도구의 틱은 관절 영점을 뺀 것). 스트림의 목표는 그 끝에서 선다
+    #[test]
+    fn the_server_and_the_tools_agree_on_the_roll_ends() {
+        let mut robot = kin::load(&crate::calib::real_xml()).unwrap();
+        robot.apply_calib(&crate::calib::default_path()).unwrap();
+        let robot = robot.in_model();
+        for r in [kin::ROLL.0, kin::ROLL.1] {
+            let t = crate::source::ticks(&robot, &[0.0, 0.0, 0.0, 0.0, r, 0.0])[4];
+            assert!(roll_ok(t) && (t - roll_ends().0).abs().min((t - roll_ends().1).abs()) < 1.0, "{t}");
+        }
+        let (a, ..) = arm(None, 0.0);
+        let mut f = Flow::new(&[2047, 2047, 2047, 2047, 2047, 2400]);
+        let g = (0..60).map(|_| a.flow_goal(&mut f, &[2047.0, 2047.0, 2047.0, 2047.0, 3800.0, 2400.0])[4]).fold(0.0, f64::max);
+        assert!((g - roll_ends().1).abs() < 1.0, "{g}");
     }
 
     /// 든 채 다음 요청으로 옮기는 동안 집게 목표는 처음부터 끝까지 물체 안쪽에 있다

@@ -669,7 +669,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     let from = [o.c[0], o.c[1]];
     let arm = ArmAddr::from_args(v, crate::source::REAL_ARM).map_err(usage)?;
     let mut robot = kin::load(robot_xml).map_err(usage)?;
-    robot.limits[4].1 = robot.limits[4].1.min(kin::ROLL.1);
+    robot.limits[4] = kin::ROLL;
     robot.apply_calib(&crate::calib::default_path()).map_err(usage)?;
     let robot = robot.in_model();
     // 계획만 할 때 서보 서버가 없으면 쉬는 자세에서 시작하는 것으로 본다

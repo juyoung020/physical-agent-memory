@@ -354,6 +354,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- The servo server and the tools agree on how far the wrist may turn: the server refused the last 18 ticks at one end, let 58 too many pass at the other and did not limit learned policies, and `pam-arm move` planned past the range.
 - When the servos lose power for a moment during a motion, the arm stops where it is and the answer is `ok: false`. Three times on the real arm it had been `ok: true`, once with the elbow 193 ticks short and limp.
 - A collision stop, a lost policy connection or the start of a policy no longer takes the squeeze off a held object: in all five such stops on the real arm the gripper load had fallen to nothing.
 - A motion request with a missing or invalid number is refused whole: that joint went to its middle before.
