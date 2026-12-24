@@ -211,7 +211,7 @@ fn one(c: &Common, st: &Stage, weights: usize, near: usize) -> Result<Value, Str
         told.push(format!("not lifted within {secs} s"));
     }
     // 스트림이 끝나면 서버는 마지막으로 건 목표에 선다
-    goal = flow.g;
+    let goal = flow.g;
     for _ in 0..(KEEP / DT) as usize {
         arm.read();
         let cmd = arm.flow_goal(&mut flow, &goal);
