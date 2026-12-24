@@ -340,8 +340,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
-- Learned policies keep the wrist within 1004 to 3300 ticks, so that the wrist camera's cable does not catch, and the servo server stops the arm when the wrist roll has to push harder than it ever does without a cable in the way.
-- `pam-arm move` turns the wrist no further than 3300 ticks: at 3862 the wrist camera's USB cable caught on the gripper and the wrist could not turn back.
+- The servo server stops the arm when a joint pushes hard and does not move (load over 650, 12 ticks or less in ten readings). It used to push on until the load passed 900.
+- `pam-arm grip-cal` checks its way against the map before it moves.
+- Learned policies keep the wrist within 966 to 2961 ticks, so that the wrist camera's cable does not catch, and the servo server stops the arm when the wrist roll has to push harder than it ever does without a cable in the way.
+- `pam-arm move` turns the wrist no further than 2961 ticks: at 3862 the wrist camera's USB cable caught on the gripper and the wrist could not turn back.
 - The servo server sees that the jaws of `pam-arm move` have grasped something also when they close a little late (211 of 211 recorded grasps, before 78), and no longer takes closing halfway for a grasp (18 times in the same recordings; one of them held with 70 % force and lost a pen).
 - Thin objects such as a pen get a mesh on the map once they were seen 8 times, so `rl on pick` can plan for them; before, their few points never reached the limit.
 - An object set down is no longer fitted onto a different thing beside it: beyond 4 cm it must look alike.

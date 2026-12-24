@@ -175,3 +175,5 @@ Seen on 2026-12-24: after the wrist had turned to 3862 ticks beside a pen, the w
 
 1. Raise the arm and bend the wrist back (wrist flex 2600). The roll then passed 3350 with a load of 32 and went back to 2072.
 2. The cable still crossed the picture. With the arm high (`[1877, 1297, 1907, 3109]`) turn the roll to 280 and back to 1004, open the jaws to 2750 and close them again: the cable slid out over the moving jaw.
+
+The recordings show that the cable had been in the way before: joints pushed with a load over 450 without moving in 15 of 163 recordings (counted per 200 ticks of wrist roll) above 3200 ticks, among them the elbow at 3377 and the wrist flex at 3327, and in 11 of some 8,000 below. `kin::ROLL` therefore ends at 2961.

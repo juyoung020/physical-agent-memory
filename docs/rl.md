@@ -50,7 +50,7 @@ Little endian, no padding:
 | focus | 50 | 50 → 128 → 128 → 64 → 6 (the point encoder is stored but unused) |
 | pick, place | 78 | 78 + 5 × 64 encoder features → 512 → 256 → 128 → 6 |
 
-The six outputs are clamped to ±1, scaled by 0.05 rad (wrist roll and gripper 0.08) and added to the joint goals at 50 Hz. A goal stays within 0.2 rad of the measured joint. The wrist roll goal also stays within −1.60 to 1.92 rad (`kin::ROLL`), clear of the camera cable; on 64 objects the pick policy had not seen (1,536 simulated episodes) that left its success at 42 %, and the joint itself went to −1.64 and 1.96.
+The six outputs are clamped to ±1, scaled by 0.05 rad (wrist roll and gripper 0.08) and added to the joint goals at 50 Hz. A goal stays within 0.2 rad of the measured joint. The wrist roll goal also stays within −1.60 to 1.46 rad (`kin::ROLL`), clear of the camera cable. An upper end of 1.92 left the success of the pick policy at 42 % on 64 objects it had not seen (1,536 simulated episodes); 1.46 has not been measured there.
 
 ## Inputs of `focus`
 

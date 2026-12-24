@@ -1171,15 +1171,17 @@ fn homes(s: &[f64; 6]) -> Vec<Vec<Way>> {
 /// 지도의 물체 · 책상에 닿지 않는 첫 길. 다 닿으면 가장 덜 닿는 길(쉬러 가는 것은 거절하지 않는다), 지도가 없으면 늘 가던 길
 /// 답: 길과, 고른 후보 번호(0 = 늘 가던 길) · 가장 좁은 사이 · 닿는 것
 fn clear_home(s: &[f64; 6]) -> (Vec<Way>, Value) {
-    let xml = crate::calib::real_xml();
-    let check = || -> Result<_, String> {
-        let mut robot = kin::load(&xml)?;
-        robot.apply_calib(&crate::calib::default_path())?;
-        let c = crate::rl::Check::new(&robot, &xml, &live(Path::new("data/memory/desk"))?)?;
-        Ok((robot, c))
-    };
-    let Ok((robot, mut check)) = check() else { return (home_ways(), json!({"way": 0, "checked": false})) };
+    let Ok((robot, mut check)) = desk_check() else { return (home_ways(), json!({"way": 0, "checked": false})) };
     pick_home(&robot, &mut check, s)
+}
+
+/// 지금 지도와 책상에 닿는지 보는 검사
+fn desk_check() -> Result<(Robot, crate::rl::Check), String> {
+    let xml = crate::calib::real_xml();
+    let mut robot = kin::load(&xml)?;
+    robot.apply_calib(&crate::calib::default_path())?;
+    let c = crate::rl::Check::new(&robot, &xml, &live(Path::new("data/memory/desk"))?)?;
+    Ok((robot, c))
 }
 
 fn pick_home(robot: &Robot, check: &mut crate::rl::Check, s: &[f64; 6]) -> (Vec<Way>, Value) {
@@ -1313,6 +1315,11 @@ pub fn grip_cal(v: &[String]) -> Result<(), String> {
     let arm = ArmAddr::from_args(v, crate::source::REAL_ARM)?;
     let mut shut = UP;
     shut[5] = kin::GRIP_TICK0;
+    let (robot, mut check) = desk_check()?;
+    let r = check.path(&robot, &[("start", arm.state()?), ("up", UP), ("close", shut)], json!({"ok": true}));
+    if r["ok"] != true {
+        return Err(format!("the way up is not clear: {}", r["why"].as_str().unwrap_or("?")));
+    }
     send(&arm, &[("up", UP), ("close", shut), ("hold", shut)], false, None)?;
     let g = arm.state()?[5];
     let saved = crate::held::save_grip_empty(g, "pam-arm grip-cal");

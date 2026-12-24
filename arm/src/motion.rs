@@ -5,7 +5,7 @@
 //!   동작 요청이 `"hold_id"`(쥐려는 · 들고 있는 기억 물체 번호, `pam-arm move`)를 실었으면 그 요청이 도는 동안과 그 뒤 물고 있는 동안 `"hold_id"` 를 함께 준다
 //!   (`--live` 가 쥠 신호에 실어 지도가 그 물체를 든 것으로 잡게).
 //! - 동작 포트: `{"keys":[[t 초, [틱 6]], ...], "torque_off_end": bool}` 한 줄 → 끝나면 `{"ok":..., "pos":[...]}` 한 줄.
-//!   키 사이는 [`ease`] 로 50 Hz 마다 목표를 옮긴다. 목표–실제 차이 · 부하가 STOP_ERR · STOP_LOAD(손목 돌림 ROLL_LOAD) 를 STOP_N 번 이어 넘으면 그 자리에 서고 남은 키를 버린다.
+//!   키 사이는 [`ease`] 로 50 Hz 마다 목표를 옮긴다. 목표–실제 차이 · 부하가 STOP_ERR · STOP_LOAD(손목 돌림 ROLL_LOAD) 를 STOP_N 번 이어 넘거나 세게 미는데 안 움직이면(JAM_LOAD) 그 자리에 서고 남은 키를 버린다.
 //!   집게 실행기는 `pam-arm drive` 와 같은 차례: 닫는 키에서 집게가 막혀 멈추면 23 틱 더 조이고 0.3 s 뒤 토크 상한 70 % 로 쥔다.
 //!   끝에 팔 관절이 0.2 s 동안 3 틱 안으로 멈출 때까지(1.5 s 까지) 기다린다. torque_off_end 면 그 뒤 토크를 끈다(쉬는 자세에서는 끈다).
 //!   스트림: `{"stream": true}` → `{"ok":true,"stream":true}`, 이어서 줄마다 `{"goal":[틱 6]}` → `{"ok":true,"pos":[...],"load":[...],"hold":물었나}`(정책이 50 Hz 로 보낸다, `rl.rs`).
@@ -27,6 +27,10 @@ const STOP_N: u32 = 10;
 /// 손목 돌림의 부하 문턱: 손목 카메라의 줄이 당기면 서서히 커진다. 기록 3,400 여 개에서 평소에는 이어서 304 까지(한 번 432)였고, 줄이 턱 사이에 끼기
 /// 직전에 644, 낀 뒤 1000 이었다(실물 2026-12-24)
 const ROLL_LOAD: u16 = 450;
+/// 막힘: 이만큼 미는데 STOP_N 번 읽는 동안 JAM_MOVE 틱도 안 움직인 팔 관절. 줄 · 물건에 걸려 힘으로만 버티는 것이다. 기록 3,429 개 가운데 16 개가
+/// 이 문턱을 넘고, 15 개는 목표에 80 틱 넘게 못 미친 채 끝났다(실물 2026-12-24: 줄에 걸린 팔꿈치를 부하 1000 으로 몇 초 밀었다)
+const JAM_LOAD: u16 = 650;
+const JAM_MOVE: u16 = 12;
 /// 집게 실행기(틱): 닫기 키 = 실제 각보다 CLOSE_KEY 넘게 닫는 키, 이 키에서 MOVED 넘게 닫힌 뒤에만 막힘을 본다(출발 지연을 닿음으로 보지 않게),
 /// STILL(폴링 수, 틱) 안에 멈춰 있고 명령이 LAG 넘게 아래면 닿음 → SQUEEZE 더 조이고 0.3 s 뒤 HOLD_FRAC 토크로 쥔다(명령 = 지금 − HOLD_STEP).
 /// 쥔 각보다 RELEASE 넘게 여는 키면 놓음
@@ -65,6 +69,30 @@ pub trait Bus: Send {
     fn disable(&mut self);
     /// 집게(6 번) 토크 상한(최대 토크의 몫)
     fn grip_limit(&mut self, frac: f64);
+}
+
+/// 충돌 정지를 재는 셈: 문턱을 이어 넘은 횟수, 최근 STOP_N 번의 (틱, 부하)
+#[derive(Default)]
+struct Watch {
+    bad: u32,
+    last: VecDeque<([u16; 6], [u16; 6])>,
+}
+
+impl Watch {
+    /// 읽은 값 하나를 더하고, 서야 하면 까닭
+    fn stop(&mut self, g: &[f64; 6], p: [u16; 6], l: [u16; 6]) -> Option<&'static str> {
+        let err = (0..5).any(|i| (g[i] - p[i] as f64).abs() > STOP_ERR);
+        self.bad = if err || l[..5].iter().any(|x| *x > STOP_LOAD) || l[4] > ROLL_LOAD { self.bad + 1 } else { 0 };
+        self.last.push_back((p, l));
+        if self.last.len() > STOP_N as usize {
+            self.last.pop_front();
+        }
+        let jam = self.last.len() == STOP_N as usize && (0..5).any(|i| {
+            let at = || self.last.iter().map(|x| x.0[i]);
+            self.last.iter().all(|x| x.1[i] > JAM_LOAD) && at().max() <= at().min().map(|m| m + JAM_MOVE)
+        });
+        if self.bad >= STOP_N { Some("collision stop") } else if jam { Some("collision stop (jammed)") } else { None }
+    }
 }
 
 /// 집게 실행기 상태
@@ -331,19 +359,15 @@ impl<B: Bus + 'static> Arm<B> {
         Some(r)
     }
 
-    /// 목표 g 를 걸고 읽어 충돌 정지를 본다(목표–실제 > STOP_ERR 또는 부하 > STOP_LOAD, 손목 돌림은 ROLL_LOAD 가 STOP_N 번 이어짐). 멈췄으면 답 JSON
-    fn guard(&self, g: &[f64; 6], bad: &mut u32, at: &str, tr: &mut Trace) -> Option<Value> {
+    /// 목표 g 를 걸고 읽어 충돌 정지를 본다([`Watch`]). 멈췄으면 답 JSON
+    fn guard(&self, g: &[f64; 6], watch: &mut Watch, at: &str, tr: &mut Trace) -> Option<Value> {
         let tc = tr.t();
         self.set_goal(g);
         let (p, l) = self.read_traced(tr, tc, g)?;
-        let err = (0..5).map(|i| (g[i] - p[i] as f64).abs()).fold(0.0, f64::max);
-        let lmax = l[..5].iter().copied().max().unwrap_or(0);
-        *bad = if err > STOP_ERR || lmax > STOP_LOAD || l[4] > ROLL_LOAD { *bad + 1 } else { 0 };
-        if *bad < STOP_N {
-            return None;
-        }
+        let stop = watch.stop(g, p, l)?;
         self.set_goal(&p.map(|x| x as f64));
-        let why = format!("collision stop {at} err {err:.0} load {lmax} per-joint err {:?} load {:?}", (0..6).map(|i| (g[i] - p[i] as f64).round() as i32).collect::<Vec<_>>(), l);
+        let err: [i32; 6] = std::array::from_fn(|i| (g[i] - p[i] as f64).round() as i32);
+        let why = format!("{stop} {at} err {} load {} per-joint err {err:?} load {l:?}", err[..5].iter().map(|e| e.abs()).max().unwrap_or(0), l[..5].iter().max().unwrap_or(&0));
         self.log(&why);
         Some(json!({"ok": false, "why": why, "pos": p}))
     }
@@ -354,7 +378,7 @@ impl<B: Bus + 'static> Arm<B> {
         self.bus.lock().unwrap().enable(&p0);
         let mut tr = self.open_trace(json!({"start": p0, "keys": keys, "torque_off_end": torque_off}));
         let mut start = p0.map(|x| x as f64);
-        let (mut t_prev, mut bad) = (0.0, 0u32);
+        let (mut t_prev, mut watch) = (0.0, Watch::default());
         let t0 = tr.t0;
         let (mut a5, mut closing) = (start[5], false);
         for (k, (tk, tgt)) in keys.iter().enumerate() {
@@ -372,7 +396,7 @@ impl<B: Bus + 'static> Arm<B> {
                 if let Some(c) = *self.cur.lock().unwrap() {
                     g[5] = self.grip_exec(g[5], c.0[5], closing, a5, STILL);
                 }
-                if let Some(stop) = self.guard(&g, &mut bad, &format!("key {k}"), &mut tr) {
+                if let Some(stop) = self.guard(&g, &mut watch, &format!("key {k}"), &mut tr) {
                     return tr.close(stop);
                 }
                 if a >= 1.0 {
@@ -392,7 +416,7 @@ impl<B: Bus + 'static> Arm<B> {
         let Some((p0, _)) = self.read() else { return json!({"ok": false, "why": "read fail"}) };
         self.bus.lock().unwrap().enable(&p0);
         let mut tr = self.open_trace(json!({"start": p0, "stream": true}));
-        let (mut g, mut bad) = (p0.map(|x| x as f64), 0u32);
+        let (mut g, mut watch) = (p0.map(|x| x as f64), Watch::default());
         let mut open = p0[5] as f64; // 닫기 시작한 집게 자리
         let mut press = 0;
         if say(w, &json!({"ok": true, "stream": true, "pos": p0})).is_err() {
@@ -425,7 +449,7 @@ impl<B: Bus + 'static> Arm<B> {
                 press = if g[5] < c.0[5] as f64 - LAG { press + 1 } else { 0 };
                 cmd[5] = self.grip_exec(g[5], c.0[5], g[5] < open - CLOSE_KEY && press >= PRESS_N, open, STILL_STREAM);
             }
-            if let Some(stop) = self.guard(&cmd, &mut bad, "stream", &mut tr) {
+            if let Some(stop) = self.guard(&cmd, &mut watch, "stream", &mut tr) {
                 return tr.close(stop);
             }
             let (p, l) = self.cur.lock().unwrap().unwrap_or((p0, [0; 6]));
@@ -700,6 +724,16 @@ mod tests {
         let r = a.run_keys(&[(1.0, [2047.0, 1647.0, 2047.0, 2047.0, 2047.0, 2400.0])], false);
         assert_eq!(r["ok"], false, "{r}");
         assert!(r["why"].as_str().unwrap().starts_with("collision stop key 0"), "{r}");
+    }
+
+    /// 세게 미는데 안 움직이면 선다. 세게 밀며 가고 있거나, 가볍게 버티는 것은 막힌 것이 아니다
+    #[test]
+    fn a_jammed_joint_is_told_from_a_working_one() {
+        let run = |load: u16, step: u16| {
+            let mut w = Watch::default();
+            (0..40u16).find_map(|k| w.stop(&[2100.0, 2000.0, 2000.0, 2000.0, 2047.0, 2400.0], [2000 + step * k, 2000, 2000, 2000, 2047, 2400], [load, 0, 0, 0, 0, 0]))
+        };
+        assert_eq!((run(800, 0), run(800, 3), run(600, 0)), (Some("collision stop (jammed)"), None, None));
     }
 
     /// 줄이 당기기 시작하면 목표를 따라가고 있어도 선다
