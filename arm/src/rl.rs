@@ -362,11 +362,16 @@ fn status_now(v: &[String]) -> Result<Value, String> {
     Ok(s)
 }
 
+/// 끝까지 이어진 쥠이 시작한 줄: 스쳐 물었다 놓은 것이 앞에 있어도 마지막에 문 때. 끝에 쥐고 있지 않으면 None
+fn last_catch(held: impl Iterator<Item = bool>) -> Option<usize> {
+    held.enumerate().fold(None, |at, (i, h)| if h { at.or(Some(i)) } else { None })
+}
+
 /// 집기 기록(관절 읽은 값과 집게 상태)에서 내려놓는 길: 끝에서 쥔 순간까지 거꾸로 `STEP` 줄마다, 거기서 벌리고, 어깨를 들어 물러남.
 /// grip = 지금 집게(쥔 채), 쥔 적이 없으면 None
 fn way_back(rows: &[([f64; 6], bool)], grip: f64) -> Option<Vec<Way>> {
     const STEP: usize = 16;
-    let caught = rows.iter().position(|r| r.1)?;
+    let caught = last_catch(rows.iter().map(|r| r.1))?;
     let with = |q: [f64; 6], g: f64| [q[0], q[1], q[2], q[3], q[4], g];
     let mut w: Vec<Way> = (caught + 1..rows.len()).rev().skip(STEP - 1).step_by(STEP).map(|i| ("back", with(rows[i].0, grip - 20.0))).collect();
     let at = rows[caught].0;
@@ -471,8 +476,8 @@ pub(crate) fn pick(v: &[String], robot_xml: &Path) -> Result<Value, String> {
 /// 집기의 답에서, 물체를 문 순간의 관절(틱)
 pub(crate) fn bite(r: &Value) -> Option<[f64; 6]> {
     let text = std::fs::read_to_string(r["trace"].as_str()?).ok()?;
-    let row = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|r| r["grip"].as_str().is_some_and(|g| g != "free"))?;
-    row["read"].as_array()?.iter().filter_map(Value::as_f64).collect::<Vec<_>>().try_into().ok()
+    let rows: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|r| r["grip"].is_string()).collect();
+    rows[last_catch(rows.iter().map(|r| r["grip"] != "free"))?]["read"].as_array()?.iter().filter_map(Value::as_f64).collect::<Vec<_>>().try_into().ok()
 }
 
 fn off() -> Value {
@@ -978,6 +983,13 @@ mod tests {
         assert_eq!(lift, [1956.0, 1972.0, 1980.0, 1980.0, 1720.0]);
         assert!(w[..3].iter().all(|x| x.1[5] < 1369.0) && w[3..].iter().all(|x| x.1[5] == 1699.0) && w[3].0 == "open");
         assert!(way_back(&rows[..20], 1369.0).is_none());
+        // 앞에서 한 번 스쳐 물었다 놓은 것은 문 자리가 아니다
+        let twice: Vec<_> = rows.iter().enumerate().map(|(i, r)| (r.0, r.1 || i == 5)).collect();
+        assert_eq!(way_back(&twice, 1369.0).unwrap()[2].1[1], 1980.0);
+        let f = std::env::temp_dir().join(format!("pam_bite_{}.jsonl", std::process::id()));
+        std::fs::write(&f, twice.iter().map(|r| json!({"read": r.0, "grip": if r.1 { "hold" } else { "free" }}).to_string() + "\n").collect::<String>()).unwrap();
+        assert_eq!(bite(&json!({"trace": f})).unwrap()[1], 1980.0);
+        let _ = std::fs::remove_file(f);
     }
 
     /// 집게에 물체가 있으면 집기를 켜지 않는다. 초점 맞추기와 미리 돌리기는 막지 않는다

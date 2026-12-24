@@ -1,6 +1,6 @@
 # Agent commands
 
-JSON commands for an agent such as Claude Code: what is on the desk, and whether the arm can pick an object without touching anything. They run on the PC and never move the arm, except those for the real arm: `sweep --go`, `move --go`, `seq --go`, `rl on … --go`, `look --go`, `touch --go`, `rest` and `grip-cal`. The project skill `.claude/skills/pam-sim/SKILL.md` gives Claude Code the same loop in short.
+JSON commands for an agent such as Claude Code: what is on the desk, and whether the arm can pick an object without touching anything. They run on the PC and never move the arm, except those for the real arm: `sweep --go`, `move --go`, `seq --go`, `rl on … --go`, `look --go`, `touch --go`, `rest`, `grip-cal` and `rl back`. The project skill `.claude/skills/pam-sim/SKILL.md` gives Claude Code the same loop in short.
 
 Coordinates are the arm base frame in mm: x forward, y left, z up. The desk top is at z = −15. Angles are in degrees. Every command prints one line of JSON.
 
