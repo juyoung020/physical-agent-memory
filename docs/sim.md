@@ -56,6 +56,7 @@ Frames count from 0 in the first sweep; the stream time of frame k is k × 0.1 s
 | `arm/scenes/flat.txt` | a phone (8 mm), a sheet of paper (1 mm), a pen, a coin-sized tape, a mug, a cereal box and a crayon box; the phone disappears at frame 200, frames 120–240 are dark | `grid` |
 
 | `arm/scenes/drawer_low.txt` · `_mid` · `_high` | a drawer with a handle in a cabinet, friction 0.5 · 1.5 · 3 N ([below](#drawers-and-buttons)) | `grid` |
+| `arm/scenes/drawer_yaw.txt` | `drawer_mid` turned by 25°: it opens along the turned axis | `grid` |
 | `arm/scenes/button_soft.txt` · `_mid` · `_stiff` | a push button, spring 100 · 300 · 800 N/m | `grid` |
 
 The objects are Google Scanned Objects (CC BY 4.0) in `data/sim/gso/<name>/` (`meshes/model.obj` and `materials/textures/texture.png`).
@@ -67,12 +68,12 @@ The arm meshes and the wrist camera come from `kin/so101/so101_task_robot.xml` a
 
 | | Drawer (`cabinet`, `drawer`, `drawer.handle`) | Button (`button_base`, `button`) |
 |---|---|---|
-| Moves | towards the arm (−x), 80 mm | down, 5 mm |
-| Grasped or pressed at | handle bar 12 × 50 × 15 mm (x, y, z), middle at (280, 0) mm, 35–50 mm above the desk, 45 mm free behind it | top 30 × 30 mm at (240, 0) mm, 40 mm above the desk; the base ends at 28 mm |
+| Moves | towards the arm (−x; in `drawer_yaw` 25° off, along (−0.906, −0.423)), 80 mm | down, 5 mm |
+| Grasped or pressed at | handle bar 12 × 50 × 15 mm (x, y, z), middle at (280, 0) mm (`drawer_yaw`: (275, 50) mm), 35–50 mm above the desk, 45 mm free behind it | top 30 × 30 mm at (240, 0) mm, 40 mm above the desk; the base ends at 28 mm |
 | Resistance | friction 0.5 · 1.5 · 3 N | friction 0.05 N, spring 100 · 300 · 800 N/m: 0.55 · 1.55 · 4.05 N at the bottom |
 | Counts as done (proposed) | open by 50 mm or more, and still so after the jaws let go | 4 mm or more at some moment of the run |
 
-- The sizes follow the gripper: it opens 67.8 mm, the fixed jaw is 19 mm thick and has to go behind the bar. The drawer clears the cabinet by 2 mm or more, so the friction number is all that resists.
+- The sizes follow the gripper: it opens 67.8 mm, so it takes the 50 mm bar at its two ends with 9 mm to spare on either side. That way the jaws close across the pull and the 17 mm wide pads reach only about 3 mm behind the bar. Closing across the 12 mm thickness puts the 17 mm moving jaw behind the bar, where it hits the drawer unless it opens no more than 0.3 to 0.4 rad. The drawer clears the cabinet by 2 mm or more, so the friction number is all that resists.
 - Friction and spring values are estimates, not measurements. 0.5 · 1.5 · 3 N is what 0.17 · 0.5 · 1 kg on plastic rails with a friction coefficient of 0.3 needs. The springs span a keyboard key (about 0.5 N) to a stiff push button (about 4 N). The drawer weighs 0.14 kg by the density rule for unnamed objects.
 - 50 mm lets the closed jaws (36 mm) into the drawer and is five times what `rl bench` calls hitting an object. 4 of 5 mm leaves room for a switch that closes before its stop.
 - `PhysScene::slid(object)` gives the distance moved and the range (m), and `Slid::end()` whether it is within 0.5 mm of the stop. `pam-arm twin --poses` writes both for every object as `slid_mm` and `slid_end` (null for an object without a slide), only in scenes that have one. A button springs back, so take the largest value of the run.
@@ -80,7 +81,7 @@ The arm meshes and the wrist camera come from `kin/so101/so101_task_robot.xml` a
 - The solver's friction gives way slowly even below its limit. With MuJoCo's defaults a 1.5 N drawer pulled with 1.35 N opened all 80 mm in 10 s; the slide's own solver values bring that below 0.1 mm.
 - A target that is fixed or slides cannot be put off its place: `rl bench --near` and the perturbation gate answer with an error, `robust` of `pam-arm drive` with the reason.
 
-Checked on 2026-12-24 (`cargo test -p pam-arm`): a push of 0.2 N more than the friction moves the drawer 29.4 mm in 0.2 s, as calculated by hand; a button sinks by (force + weight − friction) / spring within 0.1 mm; untouched, all six stay where they are for 10 s; the simulated arm opens every drawer by more than 50 mm and presses every button to the stop. MuJoCo 4.0.1 gives the same joint positions to the last bit in all six scenes, with a force on the slide and with the arm pulling or pressing.
+Checked on 2026-12-24 (`cargo test -p pam-arm`): a push of 0.2 N more than the friction moves the drawer 29.4 mm in 0.2 s, as calculated by hand; a button sinks by (force + weight − friction) / spring within 0.1 mm; untouched, all seven stay where they are for 10 s. The simulated arm opens every drawer by more than 50 mm with the hand up to 4 mm off along the bar, and presses every button to the stop with the hand turned three ways; the wrist roll stays inside what the camera cable allows (`kin::ROLL`, a pose outside fails the test), and only the two pads touch, only the handle or the button. MuJoCo 4.0.1 gives the same joint positions to the last bit in the six scenes that are not turned, with a force on the slide and with the arm pulling or pressing.
 
 ## Rendering
 

@@ -1664,59 +1664,7 @@ mod tests {
         (sc, m)
     }
 
-    /// 집게 끝을 길목마다 곧게 옮긴다: (집게 끝 m, 집게 rad, 걸리는 s). 손목 돌림은 roll 로 둔다
-    fn drive_tip(ps: &mut PhysScene, robot: &kin::Robot, q: &mut [f64; 6], roll: f64, path: &[(V3, f64, f64)], see: &mut dyn FnMut(&PhysScene)) {
-        for &(to, grip, secs) in path {
-            let seed = if q[1] == crate::sim::REST_Q[1] { let s = robot.reach_seeds(to, crate::sim::IK_SEED)[0].1; [s[0], s[1], s[2], s[3], roll] } else { [q[0], q[1], q[2], q[3], roll] };
-            let (g, e) = robot.tcp_ik_free(to, &seed).unwrap_or_else(|| panic!("닿지 않음 {to:?}"));
-            assert!(e < 0.001, "{to:?} {e}");
-            let b = [g[0], g[1], g[2], g[3], g[4], grip];
-            ps.segment(q, &b, (secs * STEPS_PER_S as f64) as usize, &mut |ps, _| see(ps));
-            *q = b;
-        }
-    }
-
-    #[test]
-    fn dbg2() {
-        let robot = kin::load(&kin::robot_xml()).unwrap();
-        let d = kin::DESK_Z;
-        for n in ["drawer_low", "drawer_mid", "drawer_high"] {
-            let (sc, m) = open(n);
-            for (roll, x) in [(0.0f64, 0.265), (0.0, 0.270), (-2.7, 0.292), (2.7, 0.292), (3.0, 0.292)] {
-                let r = std::panic::catch_unwind(|| {
-                    let mut ps = PhysScene::new(&m, &sc.q0).unwrap();
-                    let mut q = sc.q0;
-                    let mut t = vec![];
-                    let mut see = |ps: &PhysScene| t.extend(ps.arm_touch());
-                    drive_tip(&mut ps, &robot, &mut q, roll, &[([x, 0.0, d + 0.11], 0.6, 3.0), ([x, 0.0, d + 0.038], 0.6, 2.0), ([x, 0.0, d + 0.038], -0.1, 1.5)], &mut see);
-                    ps.hold_grip();
-                    let a = ps.slid(1).unwrap().at;
-                    drive_tip(&mut ps, &robot, &mut q, roll, &[([x - 0.075, 0.0, d + 0.038], -0.1, 3.0)], &mut see);
-                    let b = ps.slid(1).unwrap().at;
-                    ps.grip_held = None;
-                    drive_tip(&mut ps, &robot, &mut q, roll, &[([x - 0.075, 0.0, d + 0.038], 0.6, 1.0), ([x - 0.075, 0.0, d + 0.10], 0.6, 2.0)], &mut see);
-                    t.sort(); t.dedup();
-                    println!("{n} roll {roll} x {x}: closed {a:.4} pulled {b:.4} left {:.4} touch {t:?}", ps.slid(2).unwrap().at);
-                });
-                if r.is_err() { println!("{n} {roll} {x} fail") }
-            }
-        }
-        for n in ["button_soft", "button_mid", "button_stiff"] {
-            let (sc, m) = open(n);
-            for low in [0.040, 0.034, 0.028] {
-                let mut ps = PhysScene::new(&m, &sc.q0).unwrap();
-                let mut q = sc.q0;
-                let (mut top, mut t) = (0.0f64, vec![]);
-                let mut see = |ps: &PhysScene| { t.extend(ps.arm_touch()); top = top.max(ps.slid(1).unwrap().at); };
-                let g = -0.15;
-                drive_tip(&mut ps, &robot, &mut q, 0.0, &[([0.24, 0.0, d + 0.08], g, 3.0), ([0.24, 0.0, d + low + 0.0063], g, 2.0), ([0.24, 0.0, d + low + 0.0063], g, 0.5), ([0.24, 0.0, d + 0.08], g, 2.0)], &mut see);
-                t.sort(); t.dedup();
-                println!("{n} low {low}: deepest {top:.5} back {:.5} touch {t:?}", ps.slid(1).unwrap().at);
-            }
-        }
-    }
-
-    const DRAWERS: [&str; 3] = ["drawer_low", "drawer_mid", "drawer_high"];
+    const DRAWERS: [&str; 4] = ["drawer_low", "drawer_mid", "drawer_high", "drawer_yaw"];
     const BUTTONS: [&str; 3] = ["button_soft", "button_mid", "button_stiff"];
 
     fn slide_of(sc: &Scene, i: usize) -> crate::sim::Slide {
@@ -1761,7 +1709,7 @@ mod tests {
             assert!(s.end() && (s.at - j.range).abs() < 1e-3 && ps.slid(2) == Some(s), "{n}: {s:?}");
             // 마지막 변환은 세 물체 가운데 서랍과 손잡이만, 축을 따라 그만큼
             let d = ps.deltas();
-            assert!(d[0].is_none() && [1, 2].iter().all(|&i| { let t = d[i].unwrap(); (t[9] + s.at).abs() < 1e-6 && t[10].abs() + t[11].abs() < 1e-6 }), "{n}: {d:?}");
+            assert!(d[0].is_none() && [1, 2].iter().all(|&i| { let t = d[i].unwrap(); (0..3).all(|k| (t[9 + k] - s.at * j.axis[k]).abs() < 1e-6) }), "{n}: {d:?}");
         }
     }
 
@@ -1783,35 +1731,69 @@ mod tests {
         }
     }
 
-    /// 가상 팔이 정말 할 수 있는 일인가: 고정 턱을 막대 뒤에 넣어 손잡이를 쥐고 끌면 50 mm 넘게 열려 손을 떼도 그대로이고,
-    /// 닫은 집게로 누르면 버튼이 끝까지 눌린다. 그동안 팔은 손잡이 · 버튼에만 닿는다
+    /// 집게 끝을 길목마다 곧게 옮긴다: (집게 끝 m, 집게 rad, 걸리는 s). 고정 턱에서 움직이는 턱 쪽이 세계에서 way(rad)를 보게 손목을 돌린다.
+    /// 실물에서 카메라 줄이 걸리지 않는 돌림(kin::ROLL)을 벗어나면 실패다
+    fn drive_tip(ps: &mut PhysScene, robot: &kin::Robot, q: &mut [f64; 6], way: f64, path: &[(V3, f64, f64)], see: &mut dyn FnMut(&PhysScene)) {
+        for &(to, grip, secs) in path {
+            let mut g = if q[1] == crate::sim::REST_Q[1] { robot.reach_seeds(to, crate::sim::IK_SEED)[0].1 } else { std::array::from_fn(|k| q[k]) };
+            for _ in 0..8 {
+                let z = kin::col(&robot.tcp(&[g[0], g[1], g[2], g[3], g[4], 0.0]).r, 2);
+                let off = (way - z[1].atan2(z[0]) + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+                // 위에서 내려다보는 손: 돌림이 커지면 닫는 축도 세계에서 그만큼 돈다
+                g[4] += off;
+                g = robot.tcp_ik_free(to, &g).unwrap_or_else(|| panic!("닿지 않음 {to:?}")).0;
+            }
+            let t = robot.tcp(&[g[0], g[1], g[2], g[3], g[4], 0.0]);
+            let z = kin::col(&t.r, 2);
+            assert!(kin::norm(kin::sub(t.p, to)) < 0.001 && (z[1].atan2(z[0]) - way).cos() > 0.999, "{to:?} {:?} {z:?}", t.p);
+            assert!((kin::ROLL.0..=kin::ROLL.1).contains(&g[4]), "손목 돌림 {} rad 는 실물이 못 간다", g[4]);
+            let b = [g[0], g[1], g[2], g[3], g[4], grip];
+            ps.segment(q, &b, (secs * STEPS_PER_S as f64) as usize, &mut |ps, _| see(ps));
+            *q = b;
+        }
+    }
+
+    /// 가상 팔이 정말 할 수 있는 일인가, 실물 손목이 도는 범위 안에서: 손잡이 막대를 길이 쪽(50 mm)으로 양 끝에서 쥐고 끌면 50 mm 넘게 열려
+    /// 손을 떼도 그대로이고, 닫은 집게로 누르면 버튼이 끝까지 눌린다. 그동안 팔은 손잡이(두 패드로만) · 버튼에만 닿는다
     #[test]
     fn the_arm_can_pull_and_press_them() {
         let robot = kin::load(&kin::robot_xml()).unwrap();
         let d = kin::DESK_Z;
         for n in DRAWERS {
             let (sc, m) = open(n);
-            let mut ps = PhysScene::new(&m, &sc.q0).unwrap();
-            let (mut q, mut t) = (sc.q0, vec![]);
-            let mut see = |ps: &PhysScene| t.extend(ps.arm_touch());
-            let (x, z) = (0.292, d + 0.038);
-            drive_tip(&mut ps, &robot, &mut q, -2.7, &[([x, 0.0, d + 0.11], 0.6, 3.0), ([x, 0.0, z], 0.6, 2.0), ([x, 0.0, z], -0.1, 1.5)], &mut see);
-            ps.hold_grip();
-            drive_tip(&mut ps, &robot, &mut q, -2.7, &[([x - 0.075, 0.0, z], -0.1, 3.0)], &mut see);
-            ps.grip_held = None;
-            drive_tip(&mut ps, &robot, &mut q, -2.7, &[([x - 0.075, 0.0, z], 0.6, 1.0), ([x - 0.075, 0.0, d + 0.1], 0.6, 2.0)], &mut see);
-            let s = ps.slid(1).unwrap();
-            assert!(s.at > 0.05 && ps.arm_touch().is_empty(), "{n}: {s:?}");
-            assert!(t.iter().all(|t| t.0 == 2 && t.1 < 2), "{n}: 손잡이 말고도 닿음 {t:?}");
+            let a = slide_of(&sc, 1).axis;
+            let bar = &sc.objs[2].parts[0];
+            let bar = kin::scale(bar.iter().copied().fold([0.0; 3], kin::add), 1.0 / bar.len() as f64);
+            // 막대 길이 방향에서 10° 비낀 두 쪽: 똑바로면 돌림이 범위 끝(±90° 안팎)에 걸린다. 장면마다 손목이 갈 수 있는 쪽
+            let way = (-a[1]).atan2(-a[0]) - 80f64.to_radians();
+            let u = [way.cos(), way.sin(), 0.0];
+            // 고정 턱과 막대 끝 사이 8 mm 에서 ±4 mm 틀려도 된다
+            for room in [0.004, 0.008, 0.012] {
+                let mut ps = PhysScene::new(&m, &sc.q0).unwrap();
+                let (mut q, mut t) = (sc.q0, vec![]);
+                let mut see = |ps: &PhysScene| t.extend(ps.arm_touch());
+                let at = |pull: f64, h: f64| { let p = kin::add(bar, kin::add(kin::scale(a, pull), kin::scale(u, -0.0257 - room))); [p[0], p[1], d + h] };
+                let (h, wide, shut) = (0.040, 1.58, -0.15);
+                drive_tip(&mut ps, &robot, &mut q, way, &[(at(0.0, 0.11), wide, 3.0), (at(0.0, h), wide, 2.0), (at(0.0, h), shut, 1.5)], &mut see);
+                ps.hold_grip();
+                drive_tip(&mut ps, &robot, &mut q, way, &[(at(0.07, h), shut, 3.0)], &mut see);
+                ps.grip_held = None;
+                drive_tip(&mut ps, &robot, &mut q, way, &[(at(0.07, h), wide, 1.0), (at(0.07, 0.10), wide, 2.0)], &mut see);
+                let s = ps.slid(1).unwrap();
+                assert!(s.at > 0.05 && ps.arm_touch().is_empty(), "{n} {room}: {s:?}");
+                assert!(t.iter().all(|t| t.0 == 2 && t.1 < 2), "{n} {room}: 손잡이 말고도 닿음 {:?}", t.iter().collect::<std::collections::BTreeSet<_>>());
+            }
         }
         for n in BUTTONS {
             let (sc, m) = open(n);
-            let mut ps = PhysScene::new(&m, &sc.q0).unwrap();
-            let (mut q, mut t, mut end) = (sc.q0, vec![], false);
-            let mut see = |ps: &PhysScene| { t.extend(ps.arm_touch()); end |= ps.slid(1).unwrap().end(); };
-            let at = |h: f64| [0.24, 0.0, d + h];
-            drive_tip(&mut ps, &robot, &mut q, 0.0, &[(at(0.08), -0.15, 3.0), (at(0.04), -0.15, 2.0), (at(0.04), -0.15, 0.5), (at(0.08), -0.15, 2.0)], &mut see);
-            assert!(end && ps.slid(1).unwrap().at < 1e-3 && t.iter().all(|t| t.0 == 1), "{n}: {:?} {t:?}", ps.slid(1));
+            for way in [-75.0f64, 0.0, 75.0] {
+                let mut ps = PhysScene::new(&m, &sc.q0).unwrap();
+                let (mut q, mut t, mut end) = (sc.q0, vec![], false);
+                let mut see = |ps: &PhysScene| { t.extend(ps.arm_touch()); end |= ps.slid(1).unwrap().end(); };
+                let at = |h: f64| [0.24, 0.0, d + h];
+                drive_tip(&mut ps, &robot, &mut q, way.to_radians(), &[(at(0.08), -0.15, 3.0), (at(0.04), -0.15, 2.0), (at(0.04), -0.15, 0.5), (at(0.08), -0.15, 2.0)], &mut see);
+                assert!(end && ps.slid(1).unwrap().at < 1e-3 && t.iter().all(|t| t.0 == 1), "{n} {way}: {:?} {t:?}", ps.slid(1));
+            }
         }
     }
 
