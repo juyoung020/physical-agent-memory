@@ -69,7 +69,7 @@ pam-arm grip-cal [--arm host:port]
 pam-arm touch <x mm> <y mm> [--mem <memory folder>] [--arm host:port] [--go]
 ```
 
-`move` takes an object of the live map to another place on the desk. **Without `--go` it only plans and checks for collisions; with `--go` the real arm moves.** `rest` and `grip-cal` always move the arm. `rest` looks at the live map first and takes the first of six ways home that touches nothing; when all touch something it takes the usual one or the one that touches least, and says so in `touches`. `grip-cal` checks its way against the map too, and does not move when something is in it. `--help` prints the help and an unknown option is refused, both without motion.
+`move` takes an object of the live map to another place on the desk. **Without `--go` it only plans and checks for collisions; with `--go` the real arm moves.** `rest` and `grip-cal` always move the arm. `rest` looks at the live map first and takes the first of 13 ways home that touches nothing (the last four rest with the arm turned aside); when all touch something it takes the usual one or the one that touches least, and says so in `touches`. `grip-cal` checks its way against the map too, and does not move when something is in it. `--help` prints the help and an unknown option is refused, both without motion.
 
 Needed: the live map (`pam-arm live`) for the objects, the servo server (`pam-arm servo <port>`) for `--go`, and the arm's reach clear of people. How it plans and what it checks: [real-arm.md](real-arm.md#move-an-object).
 
@@ -155,7 +155,7 @@ One call does the whole list; the agent is asked again only when a step fails. P
 
 | step | what the arm does |
 |---|---|
-| `pick <object>` | grasps it with the learned policy, up to three tries |
+| `pick <object>` | grasps it with the learned policy, up to three tries (closed on nothing, out of time, slipped), then like `grab` when the object fits between the jaws |
 | `grab <object>` | closes the jaws on it from straight above across its short side, without the policy (a handle); when one way is blocked it tries the hand turned otherwise |
 | `place <x> <y>` · `place on <object>` | puts the held object down with the middle of its bottom there, lets go and backs off |
 | `go <x> <y> <z>` · `go by <dx> <dy> <dz>` | fingertips to a point, or that far from where they are; with something in the jaws in a straight line, so it pulls |
@@ -172,7 +172,7 @@ Before anything moves every step is checked for reach; the way of each step is c
 
 On the twin arm (`--slow`), one run each: drawers of three frictions opened 52 to 58 mm for 65 to 70 mm asked and stayed open, one was pushed shut again, buttons of three springs went down fully.
 
-"Pick the first object, place it on a flat box, rest" on 31 scenes with one object and the box, one run each: 19 end with the object on the box (3 to 41 mm from its middle, 11 mm in the median) after 12 to 14 s in all, from rest to rest. In 8 the policy did not lift the object, in one the arm was blocked while it placed, in three the arm could not rest or the object fell beside the box.
+"Pick the first object, place it on a flat box, rest" on 31 scenes with one object and the box, one run each: 21 end with the object on the box (2 to 39 mm from its middle, 10 mm in the median) after 12 to 16 s in all, from rest to rest. In eight the object was not lifted: they are wider than the jaws open, so only the policy can pinch a part of them. Twice, a bowl, it answered `ok` although the object leaned beside the box: `seq` knows a drop from the gripper, not where the object came to rest.
 
 ## Pick plan
 

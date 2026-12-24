@@ -26,7 +26,7 @@ pam-arm rl bench <scene.txt> … [--weights <file>] … [--near <n>] [--place] [
   Turns a learned policy on for one object and answers in one JSON line when it is off again (reached, time over, rl off, or stopped for safety).
   focus: turns the wrist camera to the object and stops with it in the middle of the picture at a distance that fits its size. The jaws do not move.
   pick: grasps the object and lifts it 5 cm (15 to 30 cm from the base, within 49 degrees of straight ahead; the object needs a mesh). The arm keeps holding it afterwards.
-    When the jaws close on nothing the arm looks at the object again and tries again where the map then has it, 3 tries in all (--tries).
+    When the jaws close on nothing, the time runs out or the object slips, the arm looks at the object again and tries again where the map then has it, 3 tries in all (--tries).
     The answer has hold, grip_ticks and max_load (the highest load of each joint, 1000 = all it can give).
   place: picks the object as above, then a second policy sets it down on the object given by --on. Between the two the arm stands still and the way from there is checked;
     when that check fails the object goes back to where it was grasped. Look at the object afterwards: the answer says where the policy let go, not where the object came to rest.
@@ -404,14 +404,14 @@ fn back(v: &[String]) -> Result<Value, String> {
     Ok(r)
 }
 
-/// 빈손으로 끝난 집기를 다시: 물체를 다시 보고(헛집을 때마다 몇 cm 밀린다) 지도가 새로 준 자리에서 켠다. 앞 시도들은 답의 tries 에
+/// 빈손으로 닫았거나 시간 안에 못 들었거나 든 뒤 놓친 집기를 다시: 물체를 다시 보고(헛집을 때마다 몇 cm 밀린다) 지도가 새로 준 자리에서 켠다. 앞 시도들은 답의 tries 에
 fn again(v: &[String], mut on: impl FnMut(&[String]) -> Result<Value, String>, mut look: impl FnMut(&[String]) -> Result<Value, String>) -> Result<Value, String> {
     let n: usize = v.iter().position(|a| a == "--tries").and_then(|i| v.get(i + 1)).map_or(Ok(3), |s| s.parse()).map_err(|_| "--tries <number>")?;
     let mut past: Vec<Value> = vec![];
     let mut args = v.to_vec();
     loop {
         let mut r = on(&args)?;
-        let empty = r["ok"] == false && r["moved"] != false && r["why"].as_str().is_some_and(|w| w.contains("closed on nothing"));
+        let empty = r["ok"] == false && r["moved"] != false && r["why"].as_str().is_some_and(|w| ["closed on nothing", "not reached within", "slipped out"].iter().any(|k| w.contains(k)));
         if !empty || past.len() + 1 >= n {
             if !past.is_empty() {
                 r["tries"] = json!(past);

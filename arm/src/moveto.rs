@@ -386,6 +386,11 @@ fn pan_push(trace: &str) -> u64 {
 /// 실물로 한 구간. hold: 이 구간에 쥐거나 들고 있는 기억 물체 번호(서보 서버가 상태에 실어 지도가 그 물체를 든 것으로 잡게).
 /// 서보가 서거나 회전 관절 부하가 넘으면 Err
 pub(crate) fn send(arm: &ArmAddr, w: &[Way], off: bool, hold: Option<u64>) -> Result<[f64; 6], String> {
+    send_seen(arm, w, off, hold).map(|x| x.0)
+}
+
+/// [`send`] 와 같고, 동작 기록(jsonl 글)도 돌려준다
+pub(crate) fn send_seen(arm: &ArmAddr, w: &[Way], off: bool, hold: Option<u64>) -> Result<([f64; 6], String), String> {
     let s = arm.state()?;
     let keys: Vec<Value> = timed(&s, w).iter().map(|(t, q)| json!([t, q])).collect();
     let mut req = json!({"keys": keys, "torque_off_end": off});
@@ -396,11 +401,12 @@ pub(crate) fn send(arm: &ArmAddr, w: &[Way], off: bool, hold: Option<u64>) -> Re
     if v["ok"] != true {
         return Err(format!("the servo server stopped the arm: {}", v["why"]));
     }
-    let top = v["trace"].as_str().and_then(|p| std::fs::read_to_string(p).ok()).map_or(0, |t| pan_push(&t));
+    let text = v["trace"].as_str().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    let top = pan_push(&text);
     if top > PAN_LOAD {
         return Err(format!("the pan joint load reached {top} (limit {PAN_LOAD}): the arm pushed something or the cable is taut"));
     }
-    arm.state()
+    Ok((arm.state()?, text))
 }
 
 /// 처짐 바로잡기: 서보는 중력에 눌려 명령보다 몇 틱 덜 간 채 선다(실물 2026-12-22, 옮기기 30 번: 팔꿈치 10–26 · 손목 7–12 틱,
@@ -1167,10 +1173,8 @@ pub(crate) fn go_home(arm: &ArmAddr, robot: &Robot, check: &mut crate::rl::Check
         return Err(HOLDS.into());
     }
     let s = arm.state()?;
-    let (w, say) = pick_home(robot, check, &s);
-    if let Some(why) = say["touches"].as_str() {
-        return Err(format!("no way to rest is clear: {why}"));
-    }
+    // 닿는다는 길도 간다: 그런 여섯 번 가운데 다섯 번은 잘 쉬었고(쌍둥이), 정말 막히면 서보 서버가 선다
+    let w = pick_home(robot, check, &s).0;
     send(arm, &w, true, None).map(drop)
 }
 
@@ -1196,7 +1200,14 @@ fn homes(s: &[f64; 6]) -> Vec<Vec<Way>> {
     let lift = ("lift", with([s[0], UP[1], UP[2], s[3], 0.0, 0.0], s[4], s[5]));
     let straight = vec![("up", UP), rest];
     let first: Vec<Way> = std::iter::once(lift).chain(straight.clone()).collect();
-    vec![home_ways(), straight.clone(), first.clone(), keep(home_ways()), keep(straight), keep(first)]
+    // 턱을 오므리고: 쉬는 자리 옆에 물체가 있어도 좁게 내려앉는다
+    let shut = |w: &[Way]| -> Vec<Way> { w.iter().map(|&(n, q)| (n, with(q, q[4], s[5].min(kin::GRIP_EMPTY_TICK)))).collect() };
+    let mut all = vec![home_ways(), straight.clone(), first.clone(), keep(home_ways()), keep(straight.clone()), keep(first.clone()), shut(&home_ways()), shut(&straight), shut(&first)];
+    // 앞자리에 물체가 있으면(쉬는 손의 카메라가 그 위에 내려앉는다) 옆을 보고 쉰다
+    for pan in [350.0, -350.0, 700.0, -700.0] {
+        all.push(first.iter().map(|&(n, q)| (n, if n == "lift" { q } else { [q[0] + pan, q[1], q[2], q[3], q[4], q[5]] })).collect());
+    }
+    all
 }
 
 /// 지도의 물체 · 책상에 닿지 않는 첫 길. 다 닿으면 가장 덜 닿는 길(쉬러 가는 것은 거절하지 않는다), 지도가 없으면 늘 가던 길

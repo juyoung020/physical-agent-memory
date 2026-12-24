@@ -175,6 +175,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Physics grasp planner C ABI (libpamplan.so).
 
 ### Changed
+- `rl on pick` also tries again when the time runs out or the object slips, not only after an empty close.
+- `pam-arm rest` knows seven more ways home: with the jaws closed, and turned aside when an object lies where the hand comes to rest.
 - **Breaking:** new `rl/pick.bin`: it lifts 71 % of 420 picks in the physics (63 % before), a computer mouse 18 times of 24 (6 before). Putting the object on another one works as often as before.
 - The real servos accelerate freely: `pam-arm servo` sets their largest acceleration from 50 (5000 ticks/s²) to 254 when it starts. A sweep then draws the supply down to 10.1 V for moments (11.7 V before).
 - Viewer on a phone: the camera picture shows at the bottom right (a tap makes it large), Show at the left edge, the two round buttons beside it.

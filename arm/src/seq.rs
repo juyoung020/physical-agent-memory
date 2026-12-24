@@ -1,7 +1,7 @@
 //! `pam-arm seq "<단계>; <단계>; …" [--go]`: 순서를 한 번에 받아 끝까지 이어 한다. 실패한 단계에서만 멈추고 까닭을 답한다.
 //!
 //! 단계(자리는 mm, 높이는 책상에서):
-//! - `pick <물체>`: 학습한 정책으로 집는다(rl.rs). 빈손이면 다시 보고 집는다.
+//! - `pick <물체>`: 학습한 정책으로 집는다(rl.rs). 빈손이면 다시 보고 집고, 그래도 안 되면 `grab` 으로 집는다.
 //! - `place <x> <y>` · `place on <물체>`: 쥔 물체의 바닥 가운데를 그 자리에(그 물체 위에) 놓고 물러난다.
 //! - `go <x> <y> <z>`: 손끝을 그 점으로. 쥔 채면 곧은 길로 끌고 간다(서랍 당기기).
 //! - `press <물체>`: 오므린 손끝으로 윗면 가운데를 누르고 뗀다(단추).
@@ -24,7 +24,7 @@ pub const HELP: &str = "pam-arm seq \"<step>; <step>; …\" [--mem <memory folde
   does several things in a row without asking in between, and stops at the first step that fails. One line of JSON: ok, and for a failure
   step (its number, from 1), did, why, and holding (whether an object is still in the jaws). The arm stays where it stopped.
   Places are millimetres from the arm's base (x ahead, y left), heights are above the desk.
-    pick <O<id>|name|x y>       grasp an object (learned policy, up to 3 tries)
+    pick <O<id>|name|x y>       grasp an object (learned policy, up to 3 tries, then like grab)
     place <x> <y>               put the held object down with the middle of its bottom there
     place on <O<id>|name>       put it on another object
     go <x> <y> <z>              fingertips to a point; while an object or a handle is held: in a straight line, so it pulls
@@ -306,7 +306,7 @@ impl Run {
                 let to2 = [to[0], to[1]];
                 if let Some(o) = self.objs.iter_mut().find(|o| o.id == h.id) {
                     let dz = to[2] - o.bottom;
-                    *o = o.moved(to2, 0.0);
+                    *o = o.moved(to2, turn_of(&self.robot, &h.grasp, &with(&down)));
                     (o.top, o.bottom) = (o.top + dz, o.bottom + dz);
                     o.tris.iter_mut().flatten().for_each(|v| v[2] += dz);
                 }
@@ -339,9 +339,10 @@ impl Run {
                     let foot = h.over(&self.robot, &q0);
                     if let Some(k) = self.objs.iter().position(|o| o.id == h.id) {
                         let d = [foot[0] - self.objs[k].c[0], foot[1] - self.objs[k].c[1]];
+                        let turn = if mate(&self.objs, h.id).is_some() { 0.0 } else { turn_of(&self.robot, &h.grasp, &q0) };
                         let mate = mate(&self.objs, h.id);
                         for o in self.objs.iter_mut().filter(|o| o.id == h.id || Some(o.id) == mate) {
-                            *o = o.moved([o.c[0] + d[0], o.c[1] + d[1]], 0.0);
+                            *o = o.moved([o.c[0] + d[0], o.c[1] + d[1]], turn);
                         }
                     }
                     let p = tip(&self.robot, &q0);
@@ -355,6 +356,12 @@ impl Run {
         self.at = w.last().unwrap().1;
         Ok(w)
     }
+}
+
+/// 손이 자세 a 에서 b 로 가는 동안 세로축으로 돈 각: 쥔 물체도 그만큼 돈다
+fn turn_of(robot: &Robot, a: &[f64; 6], b: &[f64; 6]) -> f64 {
+    let yaw = |q: &[f64; 6]| { let c = col(&robot.tcp(q).r, 1); c[1].atan2(c[0]) };
+    yaw(b) - yaw(a)
 }
 
 /// 손잡이(`서랍.손잡이`)가 달린 물체: 이름의 점 앞이 같은 것
@@ -554,7 +561,10 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     let mut check = crate::rl::Check::new(&run.robot, robot_xml, &run.objs)?;
     let mut log: Vec<Value> = vec![];
     let fail = |log: &[Value], n: usize, why: String, arm: &ArmAddr| json!({"ok": false, "step": n + 1, "did": word(&steps[n]), "why": why, "holding": crate::rl::in_jaws(arm).unwrap_or(false), "done": log, "total_s": secs(t0.elapsed().as_secs_f64())});
-    let list: Vec<(usize, &Step)> = steps.iter().enumerate().collect();
+    let steps2 = steps.clone();
+    let mut list: Vec<(usize, &Step)> = steps2.iter().enumerate().collect();
+    // 정책이 못 집은 단계는 같은 물체를 grab 으로
+    let grabs: Vec<Step> = steps.iter().map(|s| if let Step::Pick(w) = s { Step::Grab(w.clone()) } else { Step::Open }).collect();
     let mut i = 0;
     while i < list.len() {
         let t = Instant::now();
@@ -570,6 +580,15 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
                     a.extend(opt(k).into_iter().flat_map(|x| [k.to_string(), x.clone()]));
                 }
                 let r = crate::rl::pick(&a, robot_xml).unwrap_or_else(|e| json!({"ok": false, "why": e}));
+                if r["ok"] != true && r["moved"] != false && !crate::rl::in_jaws(&arm)? && grab_poses(&run.robot, &o, &arm_q(&model_q(&run.robot, &UP))).is_ok() {
+                    // 밀렸을 수 있으니 지도가 지금 아는 자리로
+                    run.objs = crate::rl::map(&mem)?;
+                    check = crate::rl::Check::new(&run.robot, robot_xml, &run.objs)?;
+                    run.at = arm.state()?;
+                    log.push(json!({"step": n + 1, "did": "pick", "ok": false, "why": r["why"], "s": secs(t.elapsed().as_secs_f64()), "then": "grab"}));
+                    list[i].1 = &grabs[n];
+                    continue;
+                }
                 if r["ok"] != true {
                     return Ok(fail(&log, n, r["why"].as_str().unwrap_or("the pick failed").to_string(), &arm));
                 }
@@ -622,11 +641,15 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
                 if let Some((n, e)) = no {
                     return Ok(fail(&log, n, e, &arm));
                 }
-                let end = match crate::moveto::send(&arm, &w, false, held.as_ref().map(|h| h.id)) {
+                let (end, text) = match crate::moveto::send_seen(&arm, &w, false, held.as_ref().map(|h| h.id)) {
                     Ok(e) => e,
                     Err(e) => return Ok(fail(&log, n, e, &arm)),
                 };
                 let last = w.last().unwrap().1;
+                if held.is_some() && lost(&text, crate::held::grip_empty_tick()) {
+                    run.held = None;
+                    return Ok(fail(&log, n, "the object slipped out of the jaws before it was put down".into(), &arm));
+                }
                 // 마지막 자리에 못 갔으면 막힌 것
                 if let Some(j) = (0..5).find(|&j| (end[j] - last[j]).abs() > SHORT) {
                     return Ok(fail(&log, of[of.len() - 1], format!("joint {} stopped {:.0} ticks short: something is in the way", j + 1, (end[j] - last[j]).abs()), &arm));
@@ -668,6 +691,16 @@ fn pushed(objs: &[Obj], a: &V3, b: &V3) -> Option<u64> {
         })
         .min_by(|x, y| x.0.total_cmp(&y.0))
         .map(|x| x.1)
+}
+
+/// 쥔 채 시작한 동작의 기록에서, 벌리기 전에 집게가 빈손 자리까지 닫혔나
+fn lost(trace: &str, empty: f64) -> bool {
+    trace
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|r| Some((r["cmd"][5].as_f64()?, r["read"][5].as_f64()?)))
+        .take_while(|(cmd, read)| cmd < &(read + 30.0))
+        .any(|(_, read)| read <= empty + crate::held::DROP_OVER_EMPTY)
 }
 
 /// 손이 책상 가까이(쉬는 자세처럼) 있나
@@ -734,6 +767,14 @@ mod tests {
             assert!((p[0] - to[0]).hypot(p[1] - to[1]) < 0.005 && (p[2] - kin::DESK_Z - GAP).abs() < 0.005, "{to:?} {p:?}");
             assert!(run.held.is_none() && (run.objs[0].c[0] - to[0]).abs() < 1e-9);
         }
+    }
+
+    /// 벌리라고 하기 전에 빈손까지 닫혔으면 놓친 것, 벌린 뒤에 좁아지는 것은 아니다
+    #[test]
+    fn a_drop_on_the_way_is_noticed() {
+        let t = |v: &[(f64, f64)]| v.iter().map(|(c, r)| json!({"cmd": [0, 0, 0, 0, 0, c], "read": [0, 0, 0, 0, 0, r]}).to_string()).collect::<Vec<_>>().join("\n");
+        assert!(!lost(&t(&[(1540.0, 1600.0), (1541.0, 1601.0), (1930.0, 1610.0), (1930.0, 1340.0)]), 1340.0));
+        assert!(lost(&t(&[(1540.0, 1600.0), (1333.0, 1450.0), (1333.0, 1341.0), (1930.0, 1345.0)]), 1340.0));
     }
 
     /// 밀기와 쥔 채 가기는 손끝이 곧은 길을 간다
