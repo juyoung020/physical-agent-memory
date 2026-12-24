@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 const START_DEG: [f64; 5] = [0.0, -76.94, 52.97, 85.85, 0.0];
 pub const HELP: &str = "pam-arm sysid record-plan [--out <json>]   (기본 data/sysid/plan.json: 7757 요청 한 줄)
 pam-arm sysid fit <기록.jsonl>... [--out <json>]   (기본 arm/calib/so101_dyn.json)
-pam-arm sysid check <기록.jsonl>... [--dyn <json>] [--slow [--response <json>]] [--csv <표>]   (로봇 MJCF 값 모델과 지금 모델(또는 --dyn 파일)의 RMSE, --slow 면 쌍둥이 --slow 의 늦음을 더한 것도, 읽은 줄마다 표)
+pam-arm sysid check <기록.jsonl>... [--dyn <json>] [--slow [--response <json>]] [--held <g>] [--csv <표>]   (로봇 MJCF 값 모델과 지금 모델(또는 --dyn 파일)의 RMSE, --slow 면 쌍둥이 --slow 의 늦음을 더한 것도, 읽은 줄마다 표. --held = 쥔 물체의 무게, 집게가 닫거나 쥔 동안 실린다)
 pam-arm sysid response <기록.jsonl>... [--out <json>]   (서보의 속도 계획을 맞춘다, 기록의 가속 레지스터 값 자리에. 기본 arm/calib/so101_response.json)
 pam-arm sysid synth [<폴더>]   (기본 data/sysid/synth: 시뮬 기록 + 되찾기 표)
 pam-arm sysid send <plan.json> [--arm host:port]   (실물 팔(기본 127.0.0.1:7755) 또는 쌍둥이: 물리 검사 · 쉬는 자세 확인 뒤 동작 포트로, 실물은 사용자 확인 뒤에만)";
@@ -112,6 +112,8 @@ pub struct Bench {
     base: String,
     robot_xml: PathBuf,
     pub robot: Robot,
+    /// 집게가 닫거나 쥔 동안 패드 사이에 실리는 무게(kg)
+    pub held: f64,
 }
 
 /// 여러 스레드가 함께 복사하는 세계: 복사(모델 읽기)만 한다. MJCF 읽기는 한 번에 하나씩만 돌아 느리다
@@ -138,7 +140,7 @@ impl Bench {
     pub fn new(robot_xml: &Path) -> Result<Bench, String> {
         let mut robot = kin::load(robot_xml)?;
         robot.apply_calib(&crate::calib::default_path())?;
-        Ok(Bench { base: phys::robot_base(robot_xml)?, robot_xml: robot_xml.to_path_buf(), robot })
+        Ok(Bench { base: phys::robot_base(robot_xml)?, robot_xml: robot_xml.to_path_buf(), robot, held: 0.0 })
     }
 
     /// 지금 모델: 로봇 MJCF + arm/calib/so101_dyn.json
@@ -184,7 +186,7 @@ impl Bench {
         let mut sv = ServoSim::new(d, &q0);
         let lim = phys::servo_limits(&d.apply(&self.base)?);
         if let Some(r) = &lag {
-            sv.as_real(&w, r);
+            sv.as_real(&mut w, r);
         }
         // 읽은 줄(읽은 시각 순)
         let mut reads: Vec<(f64, usize)> = tr.rows.iter().enumerate().filter(|(_, r)| r.read.is_some()).map(|(i, r)| (r.tr, i)).collect();
@@ -195,6 +197,7 @@ impl Bench {
         let bodies: Vec<usize> = ["upper_arm", "lower_arm", "wrist", "gripper", "d435", "moving_jaw_so101_v1"].iter().filter_map(|n| w.id(phys::Kind::Body, n)).collect();
         let mut out = Replay { q: vec![None; tr.rows.len()], force_frac: [0.0; 6], force_t: [0.0; 6], desk_hit: vec![], min_clear: f64::INFINITY };
         let (mut ic, mut ir) = (0usize, 0usize);
+        let arm = self.robot.in_model();
         let mut prev = idx.q(&w);
         let mut step = 0usize;
         let (mut goal, mut tick) = (q0, 0);
@@ -213,6 +216,15 @@ impl Bench {
             if let Some(p) = plan.as_mut().filter(|_| k != tick) {
                 tick = k;
                 sv.command(&p.step(&goal));
+            }
+            if self.held > 0.0 {
+                let mut f = vec![0.0; w.nv];
+                if ic > 0 && !tr.rows[ic - 1].grip_free {
+                    let q = idx.q(&w);
+                    let (with, without) = (arm.gravity_signed(&q, &[(self.held, arm.tcp(&q).p)]), arm.gravity_signed(&q, &[]));
+                    (0..5).for_each(|k| f[idx.v[k]] = with[k] - without[k]);
+                }
+                w.set_applied(&f);
             }
             sv.run(&mut w, &idx, 1);
             step += 1;
@@ -889,7 +901,7 @@ fn r2(x: f64) -> f64 {
     (x * 100.0).round() / 100.0
 }
 
-/// 읽은 줄의 갈래: 빈손이면 빠르기(앞뒤 0.1 s 동안 팔 관절 명령이 가장 많이 바뀐 만큼, 틱/s), 집게가 닫거나 쥔 동안은 holding(다시 돌리기에는 쥔 물체가 없다)
+/// 읽은 줄의 갈래: 빈손이면 빠르기(앞뒤 0.1 s 동안 팔 관절 명령이 가장 많이 바뀐 만큼, 틱/s), 집게가 닫거나 쥔 동안은 holding(다시 돌리기에는 물체가 없고, 무게만 --held 로 준다)
 const PACE: [&str; 4] = ["still", "slow", "fast", "holding"];
 fn pace(tr: &Trace, i: usize) -> usize {
     if !tr.rows[i].grip_free {
@@ -1102,7 +1114,10 @@ fn write_json(path: &Path, v: &Value) -> Result<(), String> {
 pub fn run(v: &[String], robot_xml: &Path) -> Result<(), String> {
     // 기본 로봇이면 쌍둥이처럼 보정한 받침 높이의 것으로(책상에 닿는 때가 맞게)
     let real = (robot_xml == kin::robot_xml()).then(crate::calib::real_xml);
-    let b = Bench::new(real.as_deref().unwrap_or(robot_xml))?;
+    let mut b = Bench::new(real.as_deref().unwrap_or(robot_xml))?;
+    if let Some(g) = opt(v, "--held") {
+        b.held = g.parse::<f64>().ok().filter(|g| (0.0..=1000.0).contains(g)).ok_or("--held <g>: 쥔 물체의 무게(0–1000 g)")? / 1000.0;
+    }
     match v.get(1).map(String::as_str) {
         Some("record-plan") => {
             let out = opt(v, "--out").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("data/sysid/plan.json"));

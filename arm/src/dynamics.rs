@@ -40,6 +40,13 @@ pub struct JointDyn {
 /// 실물은 손끝이 책상에 닿은 뒤에도 관절이 짐 없이 10 mm 넘게 더 간다(`pam-arm touch` 기록 11 개). 어깨 · 받침 가운데 무엇이 무른지는 모른다(docs/sysid.md)
 pub const TOUCH_K: [f64; 6] = [f64::INFINITY, 8.0, f64::INFINITY, 4.0, f64::INFINITY, f64::INFINITY];
 
+/// 관절 k 의 이득이 kp 일 때 실물 서보의 출력이 끝까지 차는 오차에서 내는 힘(N·m). 부하 레지스터는 오차 1 틱에 [`crate::twin::LOAD_LAW`] 의 a 씩 커져
+/// 1000 에서 차므로(100 틱 남짓) 그 앞에서는 오차에 비례해 민다. 정지 토크 2.94 N·m 로 자르면 어깨가 39 틱에서 차, 뻗은 팔을 빨리 드는 동안 실물의 부하가
+/// 460 인데도 40 – 60 틱 뒤처졌다
+fn full_force(k: usize, kp: f64) -> f64 {
+    kp * TICK * 1000.0 / crate::twin::LOAD_LAW[k].0
+}
+
 /// 매개변수 이름(파일 · 보고 순서)
 pub const KEYS: [&str; 9] = ["kp", "kv", "frictionloss", "armature", "latency_s", "deadband_rad", "backlash_rad", "creep", "friction_load"];
 
@@ -260,12 +267,18 @@ impl ServoSim {
         self
     }
 
-    /// 실물처럼(쌍둥이 `--slow`): 속도 되먹임은 r.kv 로, 손이 책상에 닿은 동안 어깨와 손목이 [`TOUCH_K`] 만큼 무르게: 서보가 읽는 각 = 링크 각 + 서보 토크 / k. 접촉은 단단한 채다
-    pub fn as_real(&mut self, w: &World, r: &Response) {
+    /// 실물처럼(쌍둥이 `--slow`): 팔 관절의 힘 한계는 [`full_force`] 로, 속도 되먹임은 r.kv 로, 손이 책상에 닿은 동안 어깨와 손목이 [`TOUCH_K`] 만큼 무르게: 서보가 읽는 각 = 링크 각 + 서보 토크 / k. 접촉은 단단한 채다
+    pub fn as_real(&mut self, w: &mut World, r: &Response) {
         let (Some(desk), gb) = (w.id(Kind::Geom, "desk"), w.geom_bodies()) else { return };
         let hand: Vec<usize> = ["gripper", "moving_jaw_so101_v1"].iter().filter_map(|n| w.id(Kind::Body, n)).collect();
         self.soft = Some((desk, (0..gb.len()).filter(|&g| hand.contains(&gb[g])).collect()));
         (self.kv, self.ideal) = (r.kv, false);
+        for (k, n) in kin::JOINTS.iter().enumerate().take(5) {
+            self.d.limit[k] = full_force(k, self.d.j[k].kp).max(self.d.limit[k]);
+            if let Some(u) = w.id(Kind::Actuator, n) {
+                w.set_force_limit(u, self.d.limit[k]);
+            }
+        }
     }
     pub fn is_real(&self) -> bool {
         self.soft.is_some()
@@ -499,6 +512,23 @@ mod tests {
         // 토크 끔: ctrl = 지금 자리
         s.torque(false, [1.0; 6]);
         assert_eq!(s.law(2, 0.3, 0.0).0, 0.3);
+    }
+
+    /// 실물처럼 도는 서보는 80 틱 뒤처져도 오차에 비례해 민다(실물의 부하 약 680). 정지 토크에서 자르면 39 틱에서 찬다. 집게의 한계는 그대로다
+    #[test]
+    fn as_real_pushes_until_the_load_register_is_full() {
+        let xml = crate::calib::real_xml();
+        let (text, d) = crate::phys::robot_model(&xml).unwrap();
+        let mut w = crate::phys::arm_world(&text, &xml).unwrap();
+        let idx = ArmIdx::of(&w).unwrap();
+        let q = idx.q(&w);
+        let mut s = ServoSim::new(&d, &q);
+        s.as_real(&mut w, &Response::load(&response_path(), 254).unwrap());
+        s.command(&std::array::from_fn(|k| q[k] + if k == 1 { 80.0 * TICK } else { 0.0 }));
+        s.run(&mut w, &idx, 1);
+        let f = w.actuator_force()[idx.u[1]];
+        assert!((f / (d.j[1].kp * 80.0 * TICK) - 1.0).abs() < 0.02, "{f}");
+        assert_eq!(s.d.limit[5], d.limit[5]);
     }
 
     #[test]

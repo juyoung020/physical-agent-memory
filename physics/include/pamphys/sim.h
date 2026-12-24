@@ -63,6 +63,8 @@ int pp_world_actuator_force(const pp_world* w, double* out);
 int pp_world_set_applied(pp_world* w, const double* qfrc);
 /* 자유도 하나의 정지 마찰(dof_frictionloss, N·m)을 바꾼다: 다음 step 부터. 모델 값이 0 이 아니고 v > 0 일 때만(구속 행 수가 그대로), 아니면 -1 */
 int pp_world_set_dof_frictionloss(pp_world* w, int dof, double v);
+/* 구동기 하나의 힘 한계(forcerange)를 ±v 로 바꾼다: 다음 step 부터. 번호가 틀리거나 v > 0 이 아니면 -1 */
+int pp_world_set_force_limit(pp_world* w, int act, double v);
 /* geom 하나의 전역 자세(마지막 forward 기준), 제 틀의 경계 상자(가운데 3 + 반 크기 3, mjModel geom_aabb)와 몸체 번호. 번호가 틀리면 -1 */
 int pp_world_geom(const pp_world* w, int geom, double pos[3], double mat[9], double aabb[6], int* body);
 /* 번호 → 이름 (kind 는 pp_world_id 와 같음). 이름 없으면 빈 문자열. 반환: 이름 길이, 번호가 틀리면 -1 */

@@ -33,7 +33,6 @@ use std::time::Instant;
 // sim.h 가운데 phys::World 가 감싸지 않은 것
 unsafe extern "C" {
     fn pp_world_contact_force(w: *const c_void, i: c_int, force: *mut f64, normal: *mut f64) -> c_int;
-    fn pp_world_set_applied(w: *mut c_void, qfrc: *const f64) -> c_int;
     fn pp_world_geom(w: *const c_void, g: c_int, pos: *mut f64, mat: *mut f64, aabb: *mut f64, body: *mut c_int) -> c_int;
     fn pp_world_name(w: *const c_void, kind: c_int, id: c_int, buf: *mut c_char, len: c_int) -> c_int;
 }
@@ -546,7 +545,7 @@ impl<'m> Rig<'m> {
             qf[v..v + 3].copy_from_slice(&f);
             qf[v + 3..v + 6].copy_from_slice(&tb);
         }
-        unsafe { pp_world_set_applied(self.ps.w.ptr(), qf.as_ptr()) };
+        self.ps.w.set_applied(&qf);
     }
     /// 물 한 단계(물리 한 단계와 같은 길이): 물체 자세를 넘긴다
     fn liquid_step(&mut self) {

@@ -26,9 +26,9 @@ pub const HELP: &str = "pam-arm twin <장면.txt> [--arm host:port] [--robot <MJ
 /// (어깨 들기 최대 703 대 324, 실물은 오차 1 틱에 8.65, 쌍둥이는 23.6)
 pub const LOAD_LAW: [(f64, f64); 6] = [(9.31, 0.421), (8.51, 0.379), (8.43, 0.313), (8.81, 0.328), (8.91, 0.443), (8.91, 0.443)];
 /// `--slow` 의 부하: 오차를 목표가 아니라 서보가 지금 좇는 자리([`Plan::aim`])에서 재고, 속도 몫 b 는 이것(실물 기록 64 개에 맞춤).
-/// 맞추는 데 쓰지 않은 정책 기록에서 실물과의 차이(RMS)가 목표에서 잰 것의 116–345 에서 21–64 로 준다. 목표에서 재면 부하 합이 부풀어
+/// 맞추는 데 쓰지 않은 정책 기록에서 실물과의 차이(RMS)가 목표에서 잰 것의 116–345 에서 21–63 으로 준다. 목표에서 재면 부하 합이 부풀어
 /// 서보 서버가 목표를 당긴다(motion::POWER)
-const PLAN_LOAD_V: [f64; 6] = [0.18, 0.11, 0.23, 0.09, 0.21, 0.08];
+const PLAN_LOAD_V: [f64; 6] = [0.18, 0.19, 0.23, 0.09, 0.21, 0.08];
 /// 속도를 재는 최소 간격(s): 실물 기록의 읽기 간격(20 ms 마다). 더 촘촘한 읽기는 앞 속도를 그대로(정수 틱 차를 짧은 시간으로 나누면 튐)
 const LOAD_V_DT: f64 = 0.015;
 
@@ -146,7 +146,7 @@ impl Stepper {
         w.servo.torque(on, if on { [1.0, 1.0, 1.0, 1.0, 1.0, gf] } else { [0.0; 6] });
         let slow = self.slow.filter(|_| on);
         if let Some(r) = self.slow.as_ref().filter(|_| !w.servo.is_real()) {
-            w.servo.as_real(&w.w, r);
+            w.servo.as_real(&mut w.w, r);
         }
         // 서보가 읽는 각
         let read = |w: &phys::PhysScene| -> [f64; 6] { let q = w.arm(); std::array::from_fn(|k| q[k] + w.servo.bend[k]) };

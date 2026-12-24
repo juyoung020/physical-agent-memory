@@ -44,6 +44,8 @@ unsafe extern "C" {
     fn pp_world_actuator_force(w: *const RawWorld, out: *mut f64) -> c_int;
     fn pp_world_geom(w: *const std::ffi::c_void, g: c_int, pos: *mut f64, mat: *mut f64, aabb: *mut f64, body: *mut c_int) -> c_int;
     fn pp_world_set_dof_frictionloss(w: *mut RawWorld, dof: c_int, v: f64) -> c_int;
+    fn pp_world_set_force_limit(w: *mut RawWorld, act: c_int, v: f64) -> c_int;
+    fn pp_world_set_applied(w: *mut RawWorld, qfrc: *const f64) -> c_int;
 }
 
 /// sim.h 의 PP_SIM_ABI_VERSION
@@ -219,6 +221,17 @@ impl World {
     /// 자유도 dof 의 정지 마찰(N·m)을 다음 단계부터 v 로(모델 값이 0 이 아니고 v > 0 일 때만)
     pub fn set_frictionloss(&mut self, dof: usize, v: f64) {
         unsafe { pp_world_set_dof_frictionloss(self.raw, dof as c_int, v) };
+    }
+
+    /// 구동기 act 의 힘 한계를 다음 단계부터 ±v 로
+    pub fn set_force_limit(&mut self, act: usize, v: f64) {
+        unsafe { pp_world_set_force_limit(self.raw, act as c_int, v) };
+    }
+
+    /// 다음 단계부터 자유도마다 더해지는 바깥 토크(nv 칸)
+    pub fn set_applied(&mut self, qfrc: &[f64]) {
+        assert_eq!(qfrc.len(), self.nv);
+        unsafe { pp_world_set_applied(self.raw, qfrc.as_ptr()) };
     }
 
     /// 접촉 전부(마지막 forward 기준)

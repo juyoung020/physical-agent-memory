@@ -181,7 +181,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Changed
 - Finding the objects in a photo is about 3.5 times as fast in its slowest step (SAM 3 point decoding, 2.3–2.6 s to 0.64–0.74 s on a shared RTX 3060); 634 of 636 masks on 48 desk photos stay the same (`docs/sam3.md`).
 - `pam-arm seq` takes 25 to 40 % less time: one motion from a placed object to the next pick or to rest, no standing still around the policy, planning of a `grab` in 0.1 s instead of 1 s and more. The servo server has to be restarted with this version for all of it.
-- `pam-arm twin --slow` and `rl bench` follow goals as the real servos do, with a fixed acceleration: in grasps not used for fitting the fingertips are 3.3 mm from the real ones in fast motion, before 6.3 mm. Their load readings follow the real ones too, and the hand gives when it is pressed on the desk.
+- `pam-arm twin --slow` and `rl bench` follow goals as the real servos do, with a fixed acceleration: in grasps not used for fitting the fingertips are 2.6 mm from the real ones in fast motion, before 6.3 mm. Their load readings follow the real ones too, and the hand gives when it is pressed on the desk.
+- `pam-arm twin --slow` lifts a held object as fast as the real arm: 3.8 mm off in grasps not used for fitting, before 8.6 mm; `sysid check --held <g>` adds the weight of the object (1.8 mm).
 - `rl on pick` also tries again when the time runs out or the object slips, not only after an empty close.
 - `pam-arm rest` knows eleven more ways home: with the jaws closed, and turned aside when an object lies where the hand comes to rest.
 - **Breaking:** new `rl/pick.bin`: it lifts 71 % of 420 picks in the physics (63 % before), a computer mouse 18 times of 24 (6 before). Putting the object on another one works as often as before.
