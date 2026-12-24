@@ -323,7 +323,13 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         let rules: BTreeMap<&str, Value> = rules.into_iter().map(|(k, (n, ok))| (k, json!({"said_no": n, "but_lifted": ok}))).collect();
         (n.as_str(), json!({"tried": mine.len(), "picked": mine.iter().filter(|r| r["picked"] == true).count(), "lifted": up, "rules": rules}))
     }).collect();
-    Ok(json!({"ok": true, "wall_s": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0, "policies": per, "errors": errors}))
+    let mut r = json!({"ok": errors.is_empty(), "wall_s": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0, "policies": per, "errors": errors});
+    // 돌지 못한 판이 있으면 수를 다른 결과와 견줄 수 없다
+    if !errors.is_empty() {
+        let n: usize = errors.values().sum();
+        r["why"] = json!(format!("{n} of {} runs could not start (errors); the counts are only of the others", n + good.len()));
+    }
+    Ok(r)
 }
 
 #[cfg(test)]
