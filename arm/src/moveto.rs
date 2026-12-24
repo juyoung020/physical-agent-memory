@@ -59,21 +59,27 @@ pub(crate) fn check_args(v: &[String], valued: &[&str], plain: &[&str]) -> Resul
     }
 }
 
+/// 모든 키 동작(move · seq · sweep · rest · look)의 빠르기 배율: 아래 속도에 곱하고 구간의 가장 짧은 시간을 나눈다. 환경 변수 PAM_PACE(0.3–1.5)로 바꿔
+/// 단계마다 올려 볼 수 있다. 0.5 면 2026-12-25 앞(가속이 묶여 있을 때)의 빠르기쯤
+const PACE: f64 = 1.0;
+fn pace() -> f64 {
+    static P: std::sync::LazyLock<f64> = std::sync::LazyLock::new(|| std::env::var("PAM_PACE").ok().and_then(|x| x.parse().ok()).filter(|x| (0.3..=1.5).contains(x)).unwrap_or(PACE));
+    *P
+}
 /// 관절 속도(틱/s, 회전 · 어깨 · 팔꿈치 · 손목 굽힘 · 손목 돌림). 키 사이에서 이보다 빨라지지 않는다(motion::goal_at).
-/// 서보는 명령에 속도 × 0.1 s 만큼 뒤처지고 부하는 뒤처진 틱 × 9 쯤이다: 100 틱이면 충돌 정지의 부하 900 에 닿는다(650 틱/s 로 올리자 쌍둥이의
-/// 옮기기 21 번 가운데 7 번이 섰다). 실물 기록(2026-12-22)의 99 % 뒤처짐이 620 틱/s 에서 56–71 틱
-const SPEED: [f64; 5] = [533.0; 5];
-/// 어깨 · 팔꿈치가 틱이 줄어드는 쪽(중력을 거슬러 들거나 뻗음)으로 갈 때. 반대쪽보다 두 배 뒤처진다. 어깨는 멀리 뻗은 팔의 무게까지 들어
-/// 320 으로는 앞 32 cm 에서 돌아올 때 125 틱 뒤처져 섰다(쌍둥이)
-const SPEED_UP: [f64; 2] = [240.0, 320.0];
+/// 서보는 명령에 속도 × 0.07–0.1 s 만큼 뒤처지고, 부하는 뒤처진 틱에 비례한다. 쌍둥이의 옮기기 62 번에서 이 속도로 뒤처짐 113 틱(충돌 정지 250), 부하 784(900),
+/// 여섯 부하의 합 1727 까지. 1.3 배면 합이 2176 으로 서버가 목표를 당기는 1800(motion::POWER)을 넘는다
+const SPEED: [f64; 5] = [900.0; 5];
+/// 어깨 · 팔꿈치가 틱이 줄어드는 쪽(중력을 거슬러 들거나 뻗음)으로 갈 때. 실물의 배운 정책은 어깨를 이쪽으로 600–800 틱/s 로 들며 부하 462 안이었다
+const SPEED_UP: [f64; 2] = [600.0, 650.0];
 /// 구간 가장 짧은 시간(s): 옮기기 · 내리기(down · lower) · 집게 닫기/벌리기 · 쥐고 머묾 · 새 자리 내려다보기
-const MIN_S: f64 = 0.4;
-const DOWN_S: f64 = 0.4;
+const MIN_S: f64 = 0.2;
+const DOWN_S: f64 = 0.25;
 const GRIP_S: f64 = 0.7;
 const OPEN_S: f64 = 0.2;
-/// 곧은 길(seq.rs)의 2 cm 토막 하나: 빈 곳 · 쥔 채 옮기기는 200 mm/s 까지, 물체에 닿는 동안은 100 mm/s 까지
+/// 곧은 길(seq.rs)의 2 cm 토막 하나: 빈 곳 · 쥔 채 옮기기는 330 mm/s 까지, 물체에 닿는 동안은 100 mm/s 까지
 pub(crate) const GLIDE: &str = "glide";
-const GLIDE_S: f64 = 0.1;
+const GLIDE_S: f64 = 0.06;
 const CONTACT_S: f64 = 0.2;
 const HOLD_S: f64 = 0.4;
 const LOOK_S: f64 = 1.0;
@@ -126,7 +132,7 @@ pub(crate) const UP: [f64; 6] = [2048.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0]
 pub(crate) const GRIP_CLEAR: f64 = 2500.0;
 pub(crate) const HOVER: [f64; 6] = [1871.0, 1507.0, 2053.0, 3109.0, 1004.0, GRIP_CLEAR];
 /// 집게를 벌리고 오므리는 속도(틱/s)
-const GRIP_SPEED: f64 = 600.0;
+const GRIP_SPEED: f64 = 1200.0;
 /// 쥐기 · 놓기 구간에서 두 턱 패드가 책상에 들어가도 되는 깊이(m): 턱은 책상 2 mm 위에서 닫고, 닫는 턱이 원호로 책상을 스친다
 pub(crate) const PAD_DESK: f64 = 0.003;
 /// 후보: 기울기(도), 기울기마다 수. 관절이 5 개라 기울일수록 집게를 돌릴 수 있는 방향이 줄어든다(닫는 축이 팔 방향에 묶임):
@@ -320,24 +326,24 @@ pub(crate) fn ways(robot: &Robot, cand: &Value, from: [f64; 2], to: [f64; 2], tu
     Some(vec![("pre", g(pre, open)), ("down", g(down, open)), ("close", g(down, shut)), ("hold", g(down, shut)), ("lift", g(lift, shut)), ("above", g(above, shut)), ("lower", g(lower, shut)), ("open", g(lower, open)), ("back", g(back, open))])
 }
 
-/// 경유점마다 시각(s): 가장 많이 도는 관절이 SPEED 를 넘지 않게
+/// 경유점마다 시각(s): 가장 많이 도는 관절이 SPEED × [`pace`] 를 넘지 않게. 빨라지고 느려지는 것은 motion::goal_at 이 BLEND 동안 고르게 한다
 pub(crate) fn timed(from: &[f64; 6], w: &[Way]) -> Vec<(f64, [f64; 6])> {
-    let (mut t, mut p) = (0.0, *from);
+    let (mut t, mut p, pace) = (0.0, *from, pace());
     w.iter()
         .map(|(n, q)| {
-            let far = (0..5).map(|k| (q[k] - p[k]).abs() / if (k == 1 || k == 2) && q[k] < p[k] { SPEED_UP[k - 1] } else { SPEED[k] }).fold((q[5] - p[5]).abs() / GRIP_SPEED, f64::max);
+            let far = (0..5).map(|k| (q[k] - p[k]).abs() / if (k == 1 || k == 2) && q[k] < p[k] { SPEED_UP[k - 1] } else { SPEED[k] }).fold((q[5] - p[5]).abs() / GRIP_SPEED, f64::max) / pace;
             t += match *n {
                 "hold" => HOLD_S,
                 "close" => GRIP_S,
                 // 조금만 벌리는 것은 그만큼만
                 "open" => far.clamp(OPEN_S, GRIP_S),
-                "down" | "lower" => (far).max(DOWN_S),
+                "down" | "lower" => (far).max(DOWN_S / pace),
                 "look" => (far).max(LOOK_S),
                 "unsag" => (far).max(UNSAG_S),
                 "touch" => (far).max(TOUCH_S),
-                GLIDE => (far).max(GLIDE_S),
+                GLIDE => (far).max(GLIDE_S / pace),
                 crate::rl::POLICY => (far).max(CONTACT_S),
-                _ => (far).max(MIN_S),
+                _ => (far).max(MIN_S / pace),
             };
             p = *q;
             (t, *q)

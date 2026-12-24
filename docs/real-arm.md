@@ -48,7 +48,7 @@ Two request forms, one JSON line each. Answer line when done: `{"ok":true,"pos":
 
 
 - Before the first key every servo's speed limit is lifted, its goal set to where it is, and torque switched on.
-- Keys: the goal follows the straight line from key to key, averaged over 0.2 s (`motion::goal_at`), so the arm turns the corner at a key without stopping there. It is sent to all six servos at once (sync write) every 20 ms.
+- Keys: the goal follows the straight line from key to key, averaged over 0.12 s (`motion::goal_at`), so the arm turns the corner at a key without stopping there; a change of 900 ticks/s then takes at most 15,000 ticks/s², the servos give 25,400. It is sent to all six servos at once (sync write) every 20 ms.
 - **Collision stop.** If any arm joint is more than 250 ticks (22°) behind its goal or loaded over 900 (of 1000) on ten readings in a row (80, 600 and three until 2026-12-23: 18 of 20 stops were only a joint lagging at a load of 200 to 460), the goal is set to where the arm is and the rest of the keys are dropped (`ok: false`, the joint errors and loads in `why`). Torque stays on.
 - **Camera cable.** On the real arm a request with a key outside the wrist-roll range `kin::ROLL` (966 to 2961 ticks with the joint zeros of `arm/calib/so101.json`; the camera cable catches beyond it) is refused before anything moves; the goals of a stream are held at its ends.
 - **Power dip.** When the servos have not answered for 0.5 s, the goal waits; when they answer again the torque is switched on where the arm is then and the request ends with `ok: false`. After 3 s without an answer it ends too.
@@ -56,7 +56,7 @@ Two request forms, one JSON line each. Answer line when done: `{"ok":true,"pos":
 - **Gripper executor**, the same sequence as `pam-arm drive`: a key that closes the gripper more than 100 ticks below where it actually is at the key's start is a closing key. In it, once the gripper has closed more than 20 ticks and has stayed within 7 ticks over 5 readings while its goal is more than 13 ticks further closed, the jaws are on something: the goal goes 23 ticks past that angle, and after 0.3 s the gripper's torque limit drops to 70 % and its goal follows 61 ticks inside the current angle (holding). A key that opens more than 37 ticks past the held angle releases (torque limit 100 %). A held object stays squeezed from one request to the next.
 - **Settling.** After the last key it waits until the arm joints stay within 3 ticks for 0.2 s (at most 1.5 s).
 - **Arriving.** A keys request that has settled with an arm joint more than 60 ticks from its last key answers `ok: false` with `stopped short of the goal: joint 3 is 74 ticks from it (load 600)`, holds where it is and leaves the torque on, also with `torque_off_end`. In 3,703 real motions that had been answered `ok: true`, joints that nothing blocked stopped at most 43 ticks short (the shoulder of a stretched arm). The 18 beyond 60 (63 to 336) all stood still against something at a load of 450 to 1000, or had lost their power, so none of them was a success; the collision stop alone would let 6 of them pass. A motion that is blocked on the way and comes back (`touch`, `push`, `press`, setting down on the desk) is judged by its last key only. Requests with `"settle": false`, `until_hold` that ended with a grasp, and streams are not judged: the arm is still moving there.
-- `"settle": false` (keys, or the stream's `{"end": true, "settle": false}`) answers as soon as the last goal is given, 0.2 s after the last key. A keys request that arrives within 0.5 s goes on from that goal, not from where the lagging arm is read. `pam-arm seq` uses it before and after a learned policy.
+- `"settle": false` (keys, or the stream's `{"end": true, "settle": false}`) answers as soon as the last goal is given, 0.12 s after the last key. A keys request that arrives within 0.5 s goes on from that goal, not from where the lagging arm is read. `pam-arm seq` uses it before and after a learned policy.
 - `"until_hold": true` ends the motion as soon as the jaws hold something they closed on in this request (or are fully shut on nothing), 0.3 s after contact, instead of waiting for the remaining keys.
 - `torque_off_end: true` switches all torque off after settling, and the gripper's torque limit back to 100 %. Send it with a motion that ends at the rest pose: the arm rests on its own there and should not hold against the motors.
 
@@ -65,6 +65,33 @@ Every key reached, contact, hold, release, collision stop and answer is appended
 The state and motion protocols, the key interpolation, the gripper executor, the collision stop, settling and torque off are one module, `arm/src/motion.rs`, behind a servo bus with five operations (read positions and loads, sync-write goals, enable at a pose, torque off, gripper torque limit). `pam-arm servo` gives it the serial bus; `pam-arm twin` gives it the physics. Both run literally the same code for every motion.
 
 **Motion trace.** Each motion request is also recorded command by command in `servo_trace/<unix ms>.jsonl` next to the log (default `data/servo_trace/`; the twin writes `twin_trace/` next to its log), and the answer carries its path as `"trace"` (`arm/src/motion.rs`, shared by the servo server and the twin). First line: the request (`start` ticks, `keys` or `stream` and `dt`, `torque_off_end`, `unix`, the servo `registers`). Then one line per goal sent (every 20 ms plus the bus time): `tc` send time and `cmd` the six goal ticks sent, `tr` the read time (middle of the read) with `read` the six ticks and `load` the six loads (0–1000), and `grip` the gripper executor state (`free`, `squeeze`, `hold`), and `volt` the supply voltage at the gripper servo (real arm only); times are seconds from the request's start. Settling is recorded the same way. Last line: `{"end": <answer>}`. `pam-arm sysid` replays these traces in the physics ([docs/sysid.md](sysid.md)).
+
+## Pace
+
+`move`, `seq`, `sweep`, `rest` and `look` time their keys in one place, `timed` in `arm/src/moveto.rs`: the joint that needs longest sets the time of a segment, at up to 900 ticks/s (gripper 1200; shoulder 600 and elbow 650 where they lift), and `motion::goal_at` rounds the changes of speed. `PACE` multiplies all of it. `PAM_PACE=<0.3 to 1.5>` in the environment of a command sets another value, to go up in steps on the real arm (0.6, 0.8, 1); 0.5 is near the pace before the servos' acceleration was freed. The looks (1 s per pose) and the steps that push or touch something keep their time. The learned policies have their own pace.
+
+"Pick O0; place on O1; rest" on 62 scenes on `twin --slow`, by turns with the pace before (533 ticks/s, shoulder 240, elbow 320, rounded over 0.2 s):
+
+| | before | now |
+|---|---:|---:|
+| time in the median, where both put it down (36) | 9.70 s | 6.00 s |
+| object on the box · answered `ok` | 42 · 48 | 40 · 48 |
+| off the middle of the box, median · largest | 14 · 44 mm | 13 · 42 mm |
+| largest lag of an arm joint (stop: 250) | 69 ticks | 113 ticks |
+| largest load of an arm joint (stop: 900) | 469 | 784 |
+| largest sum of the six loads (pulled back from 1800) | 1592 | 1727 |
+
+Six scenes went well only before and four only now. Those whose outcome differed, three more times each: 13 of 39 before, 17 of 39 now. At 1.3 times this pace the sum of the loads reaches 2176; the power of the real arm gave way three times above 2400.
+
+| on the twin | before | now |
+|---|---:|---:|
+| motion of a `sweep` (without the looks) | 8.8 s | 4.7 s |
+| `rest` from two poses over the desk | 6.7 · 4.5 s | 3.1 · 2.3 s |
+| `move`, five that found a grasp, object put down in all | 16.5 to 19.0 s | 11.5 to 12.9 s |
+| open a drawer (`grab`, `go by`, `open`, `rest`), 6 runs | 12.9 to 13.2 s | 7.5 to 7.6 s |
+| `press button; rest`, 6 runs | 7.3 s | 4.0 to 4.1 s |
+
+The recorded policies of the real arm lifted the shoulder at 600 to 800 ticks/s with a load of 462 at most (99 of 100 readings), and turned the pan at 1000 to 1300 with 448, the sum of the loads at 1663. The keys themselves have run on the twin only at this pace.
 
 ## Ticks
 
@@ -110,7 +137,7 @@ The object is an id (`O23`), a name if only one object has it (one thing the map
    - The object set down must not overlap another object.
    - Robustness: with the object 7 mm off in ±x and ±y, the approach must still clear it and the shift along the closing axis must stay inside the jaw margin, in at least 3 of 4 (`shaken_ok`).
    - Of the plans that pass, the best is taken: a short motion, little turning, jaws square across the object and near its middle. The answer gives its smallest clearance (`clearance_mm`, `closest`), the check time `plan_ms` and its stages `stages_ms`.
-4. With `--go` every joint moves at up to 533 ticks/s, and against gravity the shoulder at 240 and the elbow at 320. The servos trail the command by about 0.1 s times the speed, and 100 ticks behind is a load of about 900, where the servo server stops. Before closing, the arm corrects its sag once (0.3 s): the servos stop a few ticks short under gravity, which left the gripper tip 5–16 mm low in 30 moves and about 5 mm after the correction (`tip_off_mm`: before, after). After closing, the gripper load or opening must show a held object; when the jaws are empty, or the object slips while it is lifted, they open and retreat, the arm looks at the spot and grasps once more where the map now has the object (`--tries`, default 2), then rests. A servo stop, or a pan load over 300 while the pan stands nearly still, ends the move with the torque on.
+4. With `--go` every joint moves at up to 900 ticks/s, and against gravity the shoulder at 600 and the elbow at 650 ([pace](#pace)). Before closing, the arm corrects its sag once (0.3 s): the servos stop a few ticks short under gravity, which left the gripper tip 5–16 mm low in 30 moves and about 5 mm after the correction (`tip_off_mm`: before, after). After closing, the gripper load or opening must show a held object; when the jaws are empty, or the object slips while it is lifted, they open and retreat, the arm looks at the spot and grasps once more where the map now has the object (`--tries`, default 2), then rests. A servo stop, or a pan load over 300 while the pan stands nearly still, ends the move with the torque on.
 5. In a chain (`--then`) the next move is planned as soon as the jaws have backed off, from there and without waiting for the map: the map takes 2 to 4 s to show an object at its new place, so until it has seen it again the tool plans with the object where it was set down.
 6. After the last move the arm looks at the new place for 1 s before it goes to rest, with the gripper wide open (2500 ticks) so the jaw does not cover the depth camera. The pose is the nearest to its usual one that has the whole object in the wrist picture and looks within 25° of straight down (a flatter view drags the depth of object edges over the desk). Then `map` tells, once per object, where the map has it.
 
