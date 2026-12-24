@@ -1305,6 +1305,12 @@ pub(crate) fn wait_photos(mem: &Path, n: usize) {
     }
 }
 
+/// 지도의 물체들. 아직 지도가 없으면 빈 것(책상하고만 견준다), 있는데 못 읽으면(뷰어가 바빠 답이 없음 · 쓰다 만 파일) 까닭: 빈 책상으로 보면 검사가 헛것이 된다
+fn desk_map(mem: &Path) -> Result<Vec<Obj>, String> {
+    let none = !mem.join("view.json").exists() && !mem.is_file() && !crate::act::live_file(mem).exists();
+    if none { Ok(vec![]) } else { live(mem) }
+}
+
 fn sweep_ways(start: &[f64; 6]) -> Vec<Way> {
     let mut w = vec![];
     if (0..5).all(|k| (start[k] - REST[k]).abs() < 60.0) {
@@ -1341,8 +1347,7 @@ fn sweep_job(v: &[String], robot_xml: &Path, t0: Instant) -> Result<Value, Value
         Err(_) if !go => REST,
         Err(e) => return Err(fail("find", e, "start the servo server: pam-arm servo <port>")),
     };
-    // 지도가 없거나 비었으면 책상하고만 견준다
-    let objs = live(&mem).unwrap_or_default();
+    let objs = desk_map(&mem).map_err(|e| fail("find", format!("the map is there but could not be read: {e}"), "try again; without it the way would be checked against the desk only"))?;
     let w = sweep_ways(&start);
     let bad = |e: String| fail("plan", e, "rebuild pam-arm, or check the robot model (kin/so101)");
     let model = pp::model_file(robot_xml, Path::new("data/cache")).map_err(bad)?;
@@ -1578,6 +1583,16 @@ mod tests {
         }
         let t = timed(&REST, &w).last().unwrap().0;
         assert!(t < 15.0, "{t}");
+    }
+
+    #[test]
+    fn an_unreadable_map_is_not_an_empty_desk() {
+        let d = std::env::temp_dir().join(format!("pam_known_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(desk_map(&d).unwrap().is_empty());
+        std::fs::write(d.join("view.json"), r#"{"objects": [{"id": 3, "#).unwrap();
+        assert!(desk_map(&d).is_err());
+        let _ = std::fs::remove_dir_all(d);
     }
 
     /// 모르는 인자 · 남는 인자가 있으면 팔을 움직이기 전에 거절

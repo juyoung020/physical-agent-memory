@@ -354,6 +354,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- `pam-arm sweep` stops with a reason when the map is there but cannot be read: it checked its way against an empty desk before.
 - `pam-arm move` over less than 45 mm no longer reports the object as seen at the goal while it still lies at its old place.
 - `pam-arm move`, `rl on pick`, `rl on place` and `grip-cal` do not start while the jaws hold an object: they opened the jaws and dropped it.
 - `pam-arm look` and `rl on focus` keep a held object in the jaws: `look` opened them when the gripper load was low.
