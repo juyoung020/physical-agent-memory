@@ -699,11 +699,15 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
                 if r["ok"] != true {
                     return Ok(fail(&log, n, r["why"].as_str().unwrap_or("the pick failed").to_string(), &arm));
                 }
-                // 다시 보고 집었으면 지도가 새로 준 자리로
-                if r["tries"].is_array() {
-                    run.objs = crate::rl::map(&mem)?;
-                }
-                let o = run.objs.iter().find(|x| x.id == o.id).cloned().unwrap_or(o);
+                // 다시 보고 집었으면 지도가 새로 준 자리로. 검사 장면도: 쥔 물체를 옛 자리에서 손에 붙이면 밀린 만큼 어긋난 채 옮긴다
+                let o = if r["tries"].is_array() {
+                    let (objs, o) = after_tries(crate::rl::map(&mem)?, o, &r);
+                    check = crate::rl::Check::new(&run.robot, robot_xml, &objs)?;
+                    run.objs = objs;
+                    o
+                } else {
+                    o
+                };
                 let bite = crate::rl::bite(&r).ok_or("the pick left no trace of the grasp")?;
                 run.at = arm.state()?;
                 run.held = Some(Held::new(&run.robot, &o, model_q(&run.robot, &bite), run.at[5]));
@@ -777,6 +781,19 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         }
     }
     Ok(json!({"ok": true, "done": log, "holding": run.held.is_some(), "total_s": secs(t0.elapsed().as_secs_f64())}))
+}
+
+/// 다시 보고 집은 뒤의 지도와 집은 물체. 자리는 마지막으로 다시 본 곳(답의 then_at_mm)이다: 지도는 든 물체를 책상에서 빼거나 손을 따라 옮긴다
+fn after_tries(mut objs: Vec<Obj>, was: Obj, r: &Value) -> (Vec<Obj>, Obj) {
+    let i = objs.iter().position(|x| x.id == was.id);
+    let o = i.map_or(was, |i| objs.remove(i));
+    let mm = &r["tries"].as_array().and_then(|t| t.last()).unwrap_or(&Value::Null)["then_at_mm"];
+    let o = match (mm[0].as_f64(), mm[1].as_f64()) {
+        (Some(x), Some(y)) if (o.c[0] - x / 1e3).hypot(o.c[1] - y / 1e3) > 0.002 => o.moved([x / 1e3, y / 1e3], 0.0),
+        _ => o,
+    };
+    objs.push(o.clone());
+    (objs, o)
 }
 
 /// 미는 길(책상 위 두 점)에 걸리는 물체 가운데 첫 점에서 가장 가까운 것: 이것과는 닿아야 한다
@@ -893,6 +910,17 @@ mod tests {
         assert!((p[0] - (0.24 + 0.09 - EDGE)).abs() < 1e-9 && p[2] == kin::DESK_Z + 0.03, "{p:?}");
         assert!(at("place free").iter().all(|p| (p[0] - 0.24).abs() > 0.09 + 0.035 || p[1].abs() > 0.06 + 0.035));
         assert_eq!(parse("place beside left").unwrap()[0], Step::Beside(vec!["left".into()], None));
+    }
+
+    /// 두 번째에 집었을 때: 지도가 든 물체를 빼도 다시 본 자리의 그 물체로 이어 가고, 놓을 자리를 찾는다
+    #[test]
+    fn a_second_try_knows_where_the_object_was_caught() {
+        let r = json!({"ok": true, "tries": [{"then_at_mm": [250, 40]}, {"then_at_mm": [270, 60]}]});
+        for map in [vec![cup(2, [0.2, -0.1])], vec![cup(1, [0.271, 0.061]), cup(2, [0.2, -0.1])]] {
+            let (objs, o) = after_tries(map, cup(1, [0.24, 0.05]), &r);
+            assert!(o.id == 1 && (o.c[0] - 0.27).hypot(o.c[1] - 0.06) < 0.002, "{:?}", o.c);
+            assert!(objs.len() == 2 && spots(&objs, 1, &Step::Place([0.2, 0.0])).is_ok());
+        }
     }
 
     /// 벌리라고 하기 전에 빈손까지 닫혔으면 놓친 것, 벌린 뒤에 좁아지는 것은 아니다
