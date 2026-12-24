@@ -354,6 +354,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- `pam-arm grip-cal` on the twin arm no longer overwrites the empty stop measured on the real one.
 - `pam-arm rest` and `grip-cal` take `--mem`, and `move --mem` checks its way to rest against that map instead of the default one.
 - `pam-arm sweep` stops with a reason when the map is there but cannot be read: it checked its way against an empty desk before.
 - `pam-arm move` over less than 45 mm no longer reports the object as seen at the goal while it still lies at its old place.

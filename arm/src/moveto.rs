@@ -1412,12 +1412,20 @@ pub fn grip_cal(v: &[String]) -> Result<(), String> {
     }
     send(&arm, &[("up", UP), ("close", shut), ("hold", shut)], false, None)?;
     let g = arm.state()?[5];
-    let saved = crate::held::save_grip_empty(g, "pam-arm grip-cal");
+    // 잰 값은 실물의 것이다: 가상 팔에서 잰 것이 덮으면 실물의 쥠 판정이 틀어진다
+    let real = arm == ArmAddr::new(crate::source::REAL_ARM)?;
+    let (ok, saved) = empty_stop(g, real, |g| crate::held::save_grip_empty(g, "pam-arm grip-cal"));
     let mut b = vec![("open", UP)];
     b.extend(home_ways()[2..].to_vec());
     let p = send(&arm, &b, true, None)?;
-    println!("{}", json!({"ok": saved, "empty_close_tick": g, "file": crate::held::GRIP_EMPTY_FILE, "ticks": p, "torque": "off"}));
+    println!("{}", json!({"ok": ok, "empty_close_tick": g, "file": saved.then_some(crate::held::GRIP_EMPTY_FILE), "ticks": p, "torque": "off"}));
     Ok(())
+}
+
+/// 빈손 닫힘을 잰 것: (쓸 만한 값인가, 파일에 적었나)
+fn empty_stop(g: f64, real: bool, save: impl FnOnce(f64) -> bool) -> (bool, bool) {
+    let saved = real && save(g);
+    (saved || !real && (1300.0..=1400.0).contains(&g), saved)
 }
 
 /// 책상에 닿기: 손끝(집게 기준점에서 접근 축으로 TIP)이 책상 위 TOUCH_OVER 에서 아래 TOUCH_IN 까지 TOUCH_S 에 걸쳐(18 mm/s) 내려간다.
@@ -1598,6 +1606,13 @@ mod tests {
         std::fs::write(d.join("view.json"), r#"{"objects": [{"id": 3, "#).unwrap();
         assert!(desk_map(&d).is_err());
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// 가상 팔에서 잰 빈손 닫힘은 실물이 쓰는 파일에 적지 않는다
+    #[test]
+    fn the_twin_does_not_overwrite_the_measured_empty_stop() {
+        assert_eq!(empty_stop(1345.0, false, |_| panic!("적었다")), (true, false));
+        assert_eq!((empty_stop(1345.0, true, |_| true), empty_stop(1500.0, true, |_| false)), ((true, true), (false, false)));
     }
 
     /// 모르는 인자 · 남는 인자가 있으면 팔을 움직이기 전에 거절
