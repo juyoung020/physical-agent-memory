@@ -94,7 +94,12 @@ fn main() {
         // CMake Release 와 같은 옵션(/MD 런타임은 cc 기본)
         b.flag("/std:c++17").flag("/utf-8").flag("/fp:precise").flag("/O2").flag("/Ob2").define("_USE_MATH_DEFINES", None).define("NDEBUG", None);
     } else {
-        b.flag("-std=c++17").flag("-O2").flag("-ffp-contract=off").define("NDEBUG", None);
+        // -O3 의 벡터화도 셈의 차례를 바꾸지 않고 -ffp-contract=off 는 곱셈과 덧셈을 합치지 않아 결과는 비트까지 같다
+        b.flag("-std=c++17").flag("-O3").flag("-ffp-contract=off").define("NDEBUG", None);
+        // x86-64 의 MuJoCo 가 이미 AVX 를 쓴다
+        if std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "x86_64") {
+            b.flag("-mavx");
+        }
     }
     b.warnings(false).compile("pamcpu");
     println!("cargo:rustc-link-search=native={}", mj.join("lib").display());

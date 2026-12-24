@@ -344,38 +344,81 @@ impl Net {
     }
 
     /// 점 묶음 하나의 특징 64 개
+    #[inline(always)]
     fn encode(&self, x: &[[f64; P]], o: &mut Vec<f32>) {
         let (a, b) = self.enc.split_at((P + 1) * FH);
         let mut top = [f32::MIN; F];
+        let mut last = None;
         for p in x {
-            let h: [f32; FH] = std::array::from_fn(|k| {
-                let v = a[k + P * FH] + (0..P).map(|c| a[k + c * FH] * p[c] as f32).sum::<f32>();
-                if v < 0.0 { v.exp() - 1.0 } else { v }
-            });
-            for (f, t) in top.iter_mut().enumerate() {
-                *t = t.max(b[f + FH * F] + (0..FH).map(|k| b[f + k * F] * h[k]).sum::<f32>());
+            // 빈 묶음은 같은 점(0)의 되풀이다: 최댓값이라 한 번이면 된다
+            let bits = p.map(f64::to_bits);
+            if last == Some(bits) {
+                continue;
             }
+            last = Some(bits);
+            let mut h = [-0.0f32; FH];
+            layer(&mut h, a, &p.map(|v| v as f32));
+            h.iter_mut().zip(&a[P * FH..]).for_each(|(h, c)| *h = elu(c + *h));
+            let mut y = [-0.0f32; F];
+            layer(&mut y, b, &h);
+            top.iter_mut().zip(&y).zip(&b[FH * F..]).for_each(|((t, y), c)| *t = t.max(c + y));
         }
         o.extend(top);
     }
 
-    /// 관측 → 행동 6 개(자르기 전)
-    pub fn run(&self, x: &Seen) -> [f64; 6] {
+    #[inline(always)]
+    fn eval(&self, x: &Seen) -> [f64; 6] {
         let mut a: Vec<f32> = (0..RAW).map(|i| ((x.raw[i] as f32 - self.mu[i]) / self.sd[i]).clamp(-6.0, 6.0)).collect();
         x.sets.iter().for_each(|s| self.encode(s, &mut a));
         for (l, w) in self.layers.iter().enumerate() {
-            let m = SIZES[l + 1];
             a.push(1.0);
-            let mut y = vec![0f32; m];
-            for (v, c) in a.iter().zip(w.chunks_exact(m)) {
-                y.iter_mut().zip(c).for_each(|(y, w)| *y += w * v);
-            }
+            let mut y = vec![0f32; SIZES[l + 1]];
+            layer(&mut y, w, &a);
             if l + 1 < self.layers.len() {
-                y.iter_mut().for_each(|v| if *v < 0.0 { *v = v.exp() - 1.0 });
+                y.iter_mut().for_each(|v| *v = elu(*v));
             }
             a = y;
         }
         std::array::from_fn(|i| f64::from(a[i]))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn eval_avx2(&self, x: &Seen) -> [f64; 6] {
+        self.eval(x)
+    }
+
+    /// 관측 → 행동 6 개(자르기 전). 넓은 레지스터를 써도 더하는 차례가 같고 곱셈과 덧셈을 합치지 않아 값은 비트까지 같다
+    pub fn run(&self, x: &Seen) -> [f64; 6] {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: 바로 위에서 AVX2 를 확인했다
+            return unsafe { self.eval_avx2(x) };
+        }
+        self.eval(x)
+    }
+}
+
+#[inline(always)]
+fn elu(v: f32) -> f32 {
+    if v < 0.0 { v.exp() - 1.0 } else { v }
+}
+
+/// y += w · x (w 는 열 우선). 열을 넷씩 묶어 y 를 덜 오가되 더하는 차례는 열 차례 그대로다
+#[inline(always)]
+fn layer(y: &mut [f32], w: &[f32], x: &[f32]) {
+    let m = y.len();
+    let four = x.len() / 4 * 4;
+    for (x, w) in x[..four].chunks_exact(4).zip(w.chunks_exact(4 * m)) {
+        let (w0, w) = w.split_at(m);
+        let (w1, w) = w.split_at(m);
+        let (w2, w3) = w.split_at(m);
+        for ((((y, a), b), c), d) in y.iter_mut().zip(w0).zip(w1).zip(w2).zip(w3) {
+            *y = *y + a * x[0] + b * x[1] + c * x[2] + d * x[3];
+        }
+    }
+    for (x, w) in x[four..].iter().zip(w[four * m..].chunks_exact(m)) {
+        y.iter_mut().zip(w).for_each(|(y, w)| *y += w * x);
     }
 }
 
@@ -422,6 +465,8 @@ mod tests {
                 assert!((x[i] - y.raw[i]).abs() < 2e-3, "판 {case} 관측 {i}: 시뮬 {} 여기 {}", x[i], y.raw[i]);
             }
             let r = net.run(&y);
+            // 넓은 레지스터를 쓰든 안 쓰든 비트까지 같다
+            assert_eq!(r, net.eval(&y));
             for i in 0..6 {
                 assert!((a[i] - r[i]).abs() < 0.02, "판 {case} 행동 {i}: 시뮬 {} 여기 {}", a[i], r[i]);
             }

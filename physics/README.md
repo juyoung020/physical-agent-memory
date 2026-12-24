@@ -67,7 +67,7 @@ pp_world_destroy(w);
 ### Linking from Rust
 
 `pamcpu` is a static library with the CPU code only (`host.cpp`, `plan.cpp`, `sim.cpp`, `decomp.cpp`: planner, world and convex decomposition C ABI, no CUDA); MuJoCo stays a shared library.
-`pam-arm` links it this way: `arm/build.rs` compiles these files and `liquid.cpp` with the `cc` crate and links MuJoCo from `PAM_MUJOCO` (default `%USERPROFILE%\mujoco-4.0.1` on Windows, `~/skillarm/third_party/mujoco` on Linux); `arm/src/phys.rs` is the safe wrapper ([docs/sim.md](../docs/sim.md#physics)).
+`pam-arm` links it this way: `arm/build.rs` compiles these files and `liquid.cpp` with the `cc` crate (`-O3 -mavx -ffp-contract=off` on x86-64 Linux: vectorized, with the same order of operations and so the same bits) and links MuJoCo from `PAM_MUJOCO` (default `%USERPROFILE%\mujoco-4.0.1` on Windows, `~/skillarm/third_party/mujoco` on Linux); `arm/src/phys.rs` is the safe wrapper ([docs/sim.md](../docs/sim.md#physics)).
 
 ```rust
 // build.rs (PAMPHYS_LIB_DIR = .../target/physics, MUJOCO_DIR = the MuJoCo folder of the build)
