@@ -39,9 +39,10 @@ const FLOOR: f64 = 0.013;
 const JAW: (f64, f64) = (-0.16094, 1.97);
 /// 서보에 보내는 목표가 관절을 앞서는 한계(rad, 111 틱). 부하가 앞섬에 비례해(130 틱이면 955) 이보다 크면 서보 서버가 충돌로 보고 멈춘다(900)
 const PUSH: f64 = 0.17;
-/// 한계의 80 % 넘게 미는데 이보다 느린(rad/s) 관절이 이만큼 이어지면 무엇에 막힌 것이다. 힘을 줄여 서버의 부하 정지가 걸리지 않으므로 여기서 멈춘다
+/// 한계의 80 % 넘게 미는데 이보다 느린(rad/s) 관절이 이만큼(칸) 이어지면 무엇에 막힌 것이다. 힘을 줄여 서버의 부하 정지가 걸리지 않으므로 여기서 멈춘다.
+/// 2 s 인 까닭: 물체를 물며 책상이나 물체를 잠깐 누르는 것은 흔하다. 0.2 s 면 막힌 37 판 가운데 28 판이, 2 s 면 8 판 가운데 1 판이 물리에서는 들렸다(`rl bench`)
 const STUCK_V: f64 = 0.1;
-const STUCK_N: u32 = 10;
+const STUCK_N: u32 = 100;
 /// 놓기: 놓은 물체의 가운데가 둘 곳 가운데에서 이 안(m)이고, 손끝이 물체에서 이만큼(m) 떨어진 채 이만큼(칸) 이어지면 끝난 것이다. 학습의 성공과 같다
 const PLACE_R: f64 = 0.045;
 const AWAY: f64 = 0.03;
@@ -100,9 +101,22 @@ pub(crate) struct Pick {
     stuck: [u32; 5],
     skip: Vec<V3>,
     onto: Option<Onto>,
+    /// 칸마다 신경망이 받은 것과 낸 것을 적을 곳(`rl on --obs`)
+    log: Option<std::fs::File>,
+    /// Some 이면 멈추는 규칙이 멈추지 않고 까닭만 여기 적는다(규칙이 맞는지 재는 `rl bench`)
+    pub(crate) told: Option<Vec<String>>,
 }
 
 impl Pick {
+    fn halt(&mut self, why: String) -> Option<Step> {
+        match &mut self.told {
+            Some(v) => {
+                v.push(why);
+                None
+            }
+            None => Some(Step::Stop(why)),
+        }
+    }
     pub(crate) fn new(net: &[u8], robot: Robot, vol: kin::ArmVolume, objs: &[Obj], id: u64) -> Result<Pick, String> {
         let shape = |o: &Obj, cos| Shape::from_tris(&o.tris, cos);
         let o = objs.iter().find(|o| o.id == id).ok_or("no such object")?;
@@ -113,7 +127,7 @@ impl Pick {
         }
         let others = objs.iter().filter(|o| o.id != id).filter_map(|o| shape(o, COS_REST)).collect();
         let tris = o.tris.iter().map(|f| f.map(|v| sub(v, t.p))).collect();
-        Ok(Pick { net: Net::read(net)?, robot, vol, from: (t.p, t.r), t, tris, slid: [0.0; 3], others, goal: HOME, last: [0.0; 6], rel: None, was: Default::default(), kept: None, up: 0, up_at: 0.0, pinch: None, empty: 0, low_grip: f64::MAX, stuck: [0; 5], skip: vec![], onto: None })
+        Ok(Pick { net: Net::read(net)?, robot, vol, from: (t.p, t.r), t, tris, slid: [0.0; 3], others, goal: HOME, last: [0.0; 6], rel: None, was: Default::default(), kept: None, up: 0, up_at: 0.0, pinch: None, empty: 0, low_grip: f64::MAX, stuck: [0; 5], skip: vec![], onto: None, log: None, told: None })
     }
     /// 든 뒤 물체 `on` 위에 놓을 것이다
     pub(crate) fn then_place(&mut self, net: &[u8], objs: &[Obj], id: u64, on: u64) -> Result<(), String> {
@@ -236,7 +250,9 @@ impl Policy for Pick {
     }
     fn step(&mut self, q: &[f64; 6], qd: &[f64; 6], hold: bool) -> Step {
         if let Some(p) = self.touching(q).into_iter().find(|p| !self.skip.contains(p)) {
-            return Step::Stop(format!("the arm came to an object at ({:.0}, {:.0}) mm", p[0] * 1e3, p[1] * 1e3));
+            if let Some(s) = self.halt(format!("the arm came to an object at ({:.0}, {:.0}) mm", p[0] * 1e3, p[1] * 1e3)) {
+                return s;
+            }
         }
         let hand = Hand::of(&self.robot, q);
         if self.was.len() == BITE_N {
@@ -259,7 +275,9 @@ impl Policy for Pick {
         }
         let on = self.placing();
         if on.is_none() && (self.empty >= EMPTY_N || self.low_grip < SHUT_TICK && grip > self.low_grip + REOPEN) {
-            return Step::Stop("the jaws closed on nothing: look at the object again, then turn pick on again".into());
+            if let Some(s) = self.halt("the jaws closed on nothing: look at the object again, then turn pick on again".into()) {
+                return s;
+            }
         }
         if !(hold && self.low() > LIFT) {
             self.up = 0;
@@ -274,7 +292,12 @@ impl Policy for Pick {
         let b = Body { q: *q, qd: *qd, goal: self.goal, last: self.last, hand, desk: kin::DESK_Z, held: hold, act: if on.is_some() { [COS_ACT[1], COS_ACT[0]] } else { COS_ACT } };
         let others: Vec<&Shape> = self.others.iter().enumerate().filter(|(i, _)| Some(*i) != on).map(|(_, o)| o).collect();
         let net = self.onto.as_ref().filter(|o| o.on).map_or(&self.net, |o| &o.net);
-        let a = net.run(&observe(&b, &self.t, on.map(|i| (&self.others[i], COS)), &others));
+        let seen = observe(&b, &self.t, on.map(|i| (&self.others[i], COS)), &others);
+        let a = net.run(&seen);
+        if let Some(f) = self.log.as_mut() {
+            let line = json!({"t": crate::source::now(), "q": q, "qd": qd, "hold": hold, "goal": self.goal, "raw": seen.raw, "sets": seen.sets, "act": a});
+            let _ = std::io::Write::write_all(f, format!("{line}\n").as_bytes());
+        }
         self.last = a.map(|x| x.clamp(-1.0, 1.0));
         for i in 0..6 {
             let (lo, hi) = self.robot.limits.get(i).copied().unwrap_or(JAW);
@@ -288,10 +311,15 @@ impl Policy for Pick {
         for i in 0..5 {
             self.stuck[i] = if (go[i] - q[i]).abs() > 0.8 * PUSH && qd[i].abs() < STUCK_V { self.stuck[i] + 1 } else { 0 };
             if self.stuck[i] >= STUCK_N {
-                return Step::Stop(format!("joint {} pushes but does not move: something is in the way", i + 1));
+                if let Some(s) = self.halt(format!("joint {} pushes but does not move: something is in the way", i + 1)) {
+                    return s;
+                }
             }
         }
         Step::Go(go)
+    }
+    fn record(&mut self, to: std::fs::File) {
+        self.log = Some(to);
     }
     fn view(&self, q: &[f64; 6]) -> Value {
         let h = Hand::of(&self.robot, q);

@@ -86,10 +86,30 @@ Lengths in metres, camera frame x right, y up, z forward, every value clamped to
 
 Mesh points, nine values each (place × 10 and normal in the gripper frame, thickness there, room between the fingers, how well it can be gripped), in five sets: 32 over the target, 24 at its thin parts, the 32 nearest to the tip, 16 on the place to put it, 8 on each near object. Until the object is held, its pose is the one in the map; from then on it moves with the gripper.
 
+## Measuring a policy and its rules
+
+```
+pam-arm rl bench <scene.txt> … [--weights FILE] … [--near N] [--secs S] [--out FILE.jsonl]
+```
+
+Runs the pick policy, the motion code of the servo server and the physics of `pam-arm twin --slow` in step on a virtual clock (`arm/src/rlbench.rs`): one pick takes about 0.1 s of wall time on 12 threads instead of 25 s on the twin server. No rule stops anything there. Each is only noted, and after the pick the object has to hang 25 mm up for one more second. The answer counts for every rule how often it said no and how often the object was lifted all the same, so a rule that refuses what works shows itself. `--near N` adds N runs per scene with the object 5 mm and up to 5° off its place on the map.
+
+2026-12-24, 70 scenes with 6 places each, 420 picks per policy:
+
+| rule | said no | lifted all the same | now |
+|---|---|---|---|
+| the rehearsal without physics did not hold the object | 174 | 65 | never refuses |
+| a joint pushes for 0.2 s and does not move | 44 | 29 | 2 s: 8 and 1 |
+| on the way up the moving jaw's pad touches the target | 108 | 81 | goes up another way, or brushes past |
+| on the way up the hand or the camera touches the target | 54 | 1 | refuses |
+| the jaws closed on nothing | 300 | 8 | stops |
+
+The table adds three policies up, the 2 s row two of them. The same scenes on the twin server, without the changed places, end the same way in 141 of 166 runs.
+
 ## Switching a skill on and off
 
 ```
-pam-arm rl on focus|pick <O<id> | name | x y> [--mem DIR] [--arm URL] [--weights FILE] [--secs S] [--tries N] [--go]
+pam-arm rl on focus|pick <O<id> | name | x y> [--mem DIR] [--arm URL] [--weights FILE] [--secs S] [--tries N] [--obs FILE] [--go]
 pam-arm rl on place <O<id> | name | x y> --on <O<id> | name> [same options]
 pam-arm rl off
 pam-arm rl back

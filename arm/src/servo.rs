@@ -119,6 +119,8 @@ impl Port {
 /// 서보 줄(Feetech SCS 꾸러미: FF FF id 길이 명령 인자 체크섬)
 struct Bus {
     p: Port,
+    /// 마지막으로 읽은 집게 서보의 전압(V)
+    volt: Option<f64>,
 }
 
 impl Bus {
@@ -149,7 +151,9 @@ impl motion::Bus for Bus {
     fn read_all(&mut self) -> Option<([u16; 6], [u16; 6])> {
         let (mut pos, mut load) = ([0u16; 6], [0u16; 6]);
         for id in 1..=6u8 {
-            let r = self.read(id, ADDR_POS, 6)?;
+            // 집게는 바로 뒤의 전압(62)까지: 쥐는 힘은 전압에 비례한다
+            let r = self.read(id, ADDR_POS, if id == 6 { 7 } else { 6 })?;
+            self.volt = r.get(6).map(|v| *v as f64 / 10.0).or(self.volt);
             pos[id as usize - 1] = r[0] as u16 | (r[1] as u16) << 8;
             load[id as usize - 1] = (r[4] as u16 | (r[5] as u16) << 8) & 0x3FF;
         }
@@ -176,6 +180,9 @@ impl motion::Bus for Bus {
             self.write(id, ADDR_TORQUE, &[0]);
         }
     }
+    fn volt(&self) -> Option<f64> {
+        self.volt
+    }
     fn has_cable(&self) -> bool {
         true
     }
@@ -189,15 +196,17 @@ pub fn run(v: &[String]) -> Result<(), String> {
     let port = v.get(1).ok_or("pam-arm servo <직렬 포트(예: COM12)> [--log <파일>]")?;
     let log_path = v.iter().position(|x| x == "--log").and_then(|i| v.get(i + 1)).cloned().unwrap_or_else(|| "data/servo.log".into());
     let log = motion::open_log(&log_path)?;
-    let arm = motion::Arm::new(Bus { p: Port::open(port)? }, log);
+    let arm = motion::Arm::new(Bus { p: Port::open(port)?, volt: None }, log);
     arm.read().ok_or("서보 6 개를 읽지 못함(전원 · 포트 · ID 1–6 확인)")?;
-    // 서보마다 제어 레지스터(읽기만): 최대 토크 16, P 21, D 22, I 23, 데드밴드 26 · 27, 가속 41. 시뮬 서보 모델을 맞출 때 쓴다
+    // 서보마다 제어 레지스터(읽기만): 최대 토크 16, P 21, D 22, I 23, 데드밴드 26 · 27, 가속 41, 모델 번호 3,
+    // 전압 한계 14 · 15 와 지금 전압 62(0.1 V), 온도 63(°C). 시뮬 서보 모델을 맞출 때 쓴다
     {
         let mut b = arm.bus();
         let regs: Vec<Value> = (1..=6u8)
             .map(|id| {
                 let mut r = |a: u8, n: u8| b.read(id, a, n).map(|v| if n == 2 { v[0] as u32 | (v[1] as u32) << 8 } else { v[0] as u32 });
-                json!({"id": id, "max_torque": r(16, 2), "p": r(21, 1), "d": r(22, 1), "i": r(23, 1), "cw_dead": r(26, 1), "ccw_dead": r(27, 1), "acc": r(41, 1)})
+                json!({"id": id, "max_torque": r(16, 2), "p": r(21, 1), "d": r(22, 1), "i": r(23, 1), "cw_dead": r(26, 1), "ccw_dead": r(27, 1), "acc": r(41, 1),
+                    "model": r(3, 2), "volt_max": r(14, 1), "volt_min": r(15, 1), "volt": r(62, 1), "temp": r(63, 1)})
             })
             .collect();
         drop(b);

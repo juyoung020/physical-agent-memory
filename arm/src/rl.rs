@@ -13,11 +13,15 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const HELP: &str = "pam-arm rl on focus|pick <O<id>|name|x y> [--mem <memory folder>] [--arm host:port] [--weights <file>] [--secs s] [--tries n] [--go]
+pub const HELP: &str = "pam-arm rl on focus|pick <O<id>|name|x y> [--mem <memory folder>] [--arm host:port] [--weights <file>] [--secs s] [--tries n] [--obs <file>] [--go]
 pam-arm rl on place <O<id>|name|x y> --on <O<id>|name> [same options]
 pam-arm rl off       turn the running policy off: the arm stops where it is and keeps its torque
 pam-arm rl back      put the object the last pick holds down where it was grasped: back along the way it was lifted, open, up again
 pam-arm rl status    which policy runs, on what, and how the last one ended; after a pick also whether the object is still in the jaws (holding)
+
+pam-arm rl bench <scene.txt> … [--weights <file>] … [--near <n>] [--secs s] [--out <jsonl>]
+    no arm: picks the first object of every scene in the physics, many at once and without waiting, and counts for every refusing or stopping rule
+    how often it said no and how often the object was lifted all the same (docs/rl.md, Measuring a policy and its rules)
 
   Turns a learned policy on for one object and answers in one JSON line when it is off again (reached, time over, rl off, or stopped for safety).
   focus: turns the wrist camera to the object and stops with it in the middle of the picture at a distance that fits its size. The jaws do not move.
@@ -26,7 +30,9 @@ pam-arm rl status    which policy runs, on what, and how the last one ended; aft
     The answer has hold, grip_ticks and max_load (the highest load of each joint, 1000 = all it can give).
   place: picks the object as above, then a second policy sets it down on the object given by --on. Between the two the arm stands still and the way from there is checked;
     when that check fails the object goes back to where it was grasped. Look at the object afterwards: the answer says where the policy let go, not where the object came to rest.
-  Without --go: runs the policy on the arm model only and says whether it would reach the goal and stay clear of the objects.
+  --obs writes what the network got and gave at every step (pick and place, 50 lines a second, JSON).
+  Without --go: runs the policy on the arm model only and says whether it would stay clear of the objects. rehearsal: did not hold it = the model without
+    physics did not close on the object; that is no reason to refuse and --go tries it.
   With --go the real arm moves (default 127.0.0.1:7755; the twin arm is --arm 127.0.0.1:17755). After it, pam-arm rest puts the arm down.";
 
 /// 제어 주기와 학습 때의 수(시뮬 `src/task.h` · `deskfocus.h` 와 같은 값)
@@ -246,6 +252,8 @@ pub(crate) trait Policy {
     fn begin(&mut self, q: &[f64; 6]);
     /// hold = 집게가 물체를 쥐고 있다
     fn step(&mut self, q: &[f64; 6], qd: &[f64; 6], hold: bool) -> Step;
+    /// 이제부터 칸마다 신경망이 받은 것과 낸 것을 적는다
+    fn record(&mut self, _to: std::fs::File) {}
     /// 지금 어디까지 왔나(답에 싣는 값)
     fn view(&self, q: &[f64; 6]) -> Value;
     /// 서보 서버가 쥐었다고 할 때 정말 쥔 것인가: 빈손으로 닫혀도 쥐었다고 한다
@@ -435,6 +443,7 @@ pub fn run(v: &[String], robot_xml: &Path) -> i32 {
         Some("off") => Ok(off()),
         Some("back") => back(v),
         Some("status") => status_now(v),
+        Some("bench") => crate::rlbench::run(v, robot_xml),
         _ => {
             println!("{HELP}");
             return if help { 0 } else { 2 };
@@ -482,13 +491,7 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     robot.apply_calib(&crate::calib::default_path())?;
     let robot = robot.in_model();
     let vol = robot.arm_volume(&robot_xml.parent().unwrap_or(Path::new(".")).join("assets"), -0.012, &["base"])?;
-    let mut objs = crate::moveto::live(&mem)?;
-    if mem.is_file() {
-        // 시뮬 장면은 물체의 면을 싣지 않고 온다: 정책은 면을 본다
-        for (o, m) in objs.iter_mut().zip(&crate::sim::load_scene(&mem)?.objs) {
-            o.tris = m.triangles().copied().collect();
-        }
-    }
+    let objs = map(&mem)?;
     let o = crate::moveto::find(&objs, &what)?;
     let (id, label) = (o.id, format!("O{} {}", o.id, o.name));
     let onto = match opt("--on") {
@@ -503,8 +506,7 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     };
     let mut check = Check::new(&robot, robot_xml, &objs)?;
     // 쉬는 자세나 낮은 자세면 먼저 든다. 막히면 더 높은 자세를 거친다
-    let lift = |w: [f64; 6]| -> Way { ("up", std::array::from_fn(|i| if i == 5 { start[5] } else { w[i] })) };
-    let mut tries: Vec<Vec<Way>> = vec![vec![lift(UP)], vec![lift(UP), lift(HOVER)]];
+    let mut tries = climbs(&start);
     let high = robot.tcp(&model_q(&robot, &start)).p[2] > kin::DESK_Z + LIFT / 1e3;
     if high {
         tries.insert(0, vec![]);
@@ -530,12 +532,15 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         let mut full: Vec<Way> = vec![("start", start)];
         full.extend(&w);
         full.extend(path.iter().step_by(4).chain(path.last()).map(|q| (POLICY, *q)));
-        let r = if r["ok"] == true { check.path(p.robot(), &full, r) } else { r };
-        // 첫 까닭을 남긴다
-        if plan.is_null() || r["ok"] == true {
+        // 집을 수 있는지는 해 봐야 안다: 미리 돌리기에는 물리가 없어(물체가 밀리지 않고 쥠은 어림) 거기서 못 쥔 것은 막지 않고, 부딪히는지만 본다
+        let sure = r["ok"] == true;
+        let r = if sure { check.path(p.robot(), &full, r) } else if p.grips() && r["late"] == true { check.path(p.robot(), &full, json!({"ok": true, "rehearsal": "did not hold it"})) } else { r };
+        let r = if brushes(&r) { json!({"ok": true, "touches": r["why"], "rehearsal": r["rehearsal"]}) } else { r };
+        // 첫 까닭을 남긴다. 미리 돌려 쥔 시작 자세가 먼저
+        if plan.is_null() || r["ok"] == true && (sure || plan["ok"] != true) {
             (plan, before) = (r, w);
         }
-        if plan["ok"] == true {
+        if sure && plan["ok"] == true {
             // 놓기까지 미리 돌려 본다. 쥔 뒤의 실제 자세에서 한 번 더 한다
             if let (Some(on), Some(end)) = (onto, path.last()) {
                 let r = place_plan(p.as_mut(), &mut check, *end, secs, id, on.id);
@@ -562,6 +567,10 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         return Err("a policy is already on: pam-arm rl off".into());
     }
     let _ = std::fs::remove_file(dir().join("off"));
+    // 미리 돌리기는 적지 않는다
+    if let Some(f) = opt("--obs") {
+        p.record(std::fs::File::create(&f).map_err(|e| format!("{f}: {e}"))?);
+    }
     let mut r = (|| {
         if !before.is_empty() {
             put_status(&json!({"on": true, "policy": name, "object": label, "at": crate::source::now() + 10.0}));
@@ -608,6 +617,31 @@ fn place_plan(p: &mut dyn Policy, check: &mut Check, at: [f64; 6], secs: f64, he
     r
 }
 
+/// 쉬는 자세(start)에서 드는 길 후보: 바로, 더 높은 자세를 거쳐, 손목을 둔 채 곧게 든 뒤(앞에 물체가 있을 때)
+pub(crate) fn climbs(start: &[f64; 6]) -> Vec<Vec<Way>> {
+    let to = |w: [f64; 6]| -> Way { ("up", std::array::from_fn(|i| if i == 5 { start[5] } else { w[i] })) };
+    let straight: Way = ("up", [start[0], UP[1], UP[2], start[3], start[4], start[5]]);
+    vec![vec![to(UP)], vec![to(UP), to(HOVER)], vec![straight, to(UP)]]
+}
+
+/// 드는 길에 턱 패드가 집을 물체를 스칠 뿐이면 막지 않는다: 물리에서 그런 108 판의 75 % 가 그래도 들렸다(`rl bench`, 2026-12-24).
+/// 손이나 카메라가 닿는 54 판은 하나만 들렸다
+pub(crate) fn brushes(r: &Value) -> bool {
+    r["ok"] != true && r["target"] == true && r["why"].as_str().is_some_and(|w| w.starts_with("moving_jaw_pad"))
+}
+
+/// 지도의 물체들(면까지)
+pub(crate) fn map(mem: &Path) -> Result<Vec<Obj>, String> {
+    let mut objs = crate::moveto::live(mem)?;
+    if mem.is_file() {
+        // 시뮬 장면은 물체의 면을 싣지 않고 온다: 정책은 면을 본다
+        for (o, m) in objs.iter_mut().zip(&crate::sim::load_scene(mem)?.objs) {
+            o.tris = m.triangles().copied().collect();
+        }
+    }
+    Ok(objs)
+}
+
 /// 켜기 전 검사: 물체 메시(볼록 조각)와 팔 · 책상의 사이를 길 전체에서 잰다(`pam-arm sweep` 과 같은 계획기)
 pub(crate) struct Check {
     pl: pp::Planner,
@@ -622,7 +656,7 @@ pub(crate) struct Check {
 /// 정책이 움직이는 동안 두 턱 패드가 책상에 들어가도 되는 깊이(m). 팔 모형에는 책상이 막는 힘이 없어 실제보다 깊게 나온다. 실물에서 막히면 정책이 스스로 멈춘다
 const POLICY_DESK: f64 = 0.010;
 /// 정책이 움직이는 구간의 이름
-const POLICY: &str = "policy";
+pub(crate) const POLICY: &str = "policy";
 impl Check {
     pub(crate) fn new(robot: &Robot, robot_xml: &Path, objs: &[Obj]) -> Result<Check, String> {
         let model = pp::model_file(robot_xml, Path::new("data/cache"))?;
@@ -643,6 +677,10 @@ impl Check {
     fn find(&self, id: u64) -> Option<i32> {
         self.ids.iter().position(|&x| x == id).map(|k| k as i32)
     }
+    /// 정책이 집는 물체
+    pub(crate) fn target(&mut self, id: u64) {
+        self.touch = self.find(id);
+    }
     pub(crate) fn path(&mut self, robot: &Robot, w: &[Way], mut r: Value) -> Value {
         let (mut p, _) = crate::moveto::sweep_path(robot, w, self.near);
         for (k, to) in w.iter().skip(1).enumerate() {
@@ -661,6 +699,7 @@ impl Check {
         if !s.ok {
             r["ok"] = json!(false);
             let k = s.segment.max(0) as usize;
+            r["target"] = json!(self.touch == Some(s.who));
             r["why"] = json!(format!("{} would hit {} on {} ({} of {})", s.arm_part, self.pl.name(s.who), w.get(k + 1).map_or("", |x| x.0), k + 1, w.len() - 1));
         }
         r
@@ -706,12 +745,12 @@ impl Servo {
 }
 
 /// 팔 모델에서만 돌려 본다. 답과 지난 자세(틱)
-fn rehearse(p: &mut dyn Policy, q0: [f64; 6], secs: f64) -> (Value, Vec<[f64; 6]>) {
+pub(crate) fn rehearse(p: &mut dyn Policy, q0: [f64; 6], secs: f64) -> (Value, Vec<[f64; 6]>) {
     let (mut q, mut qd, mut hold, mut path) = (q0, [0.0; 6], p.lets_go(), vec![]);
     let mut sent = std::collections::VecDeque::from([ticks(p.robot(), &q0); 6]);
     let mut v = [0.0; 6];
     p.begin(&q0);
-    let mut end = json!({"ok": false, "why": format!("not reached within {secs} s")});
+    let mut end = json!({"ok": false, "why": format!("not reached within {secs} s"), "late": true});
     for k in 0..(secs / DT) as usize {
         let s = (k as f64 * DT * 100.0).round() / 100.0;
         match p.step(&q, &qd, hold) {

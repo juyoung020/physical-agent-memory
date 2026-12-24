@@ -38,6 +38,7 @@ mod phys;
 mod quality;
 mod look;
 mod rl;
+mod rlbench;
 mod rlgrasp;
 mod rlpick;
 mod rscam;
@@ -88,7 +89,7 @@ fn usage() -> ! {
          pam-arm look <O번호|이름|x y> [--mem <기억 폴더>] [--arm host:port] [--go]   (실물: 물체를 다시 보고 지금 자리를 답함. 이미 잘 보이면 안 움직임)
          pam-arm sweep [--mem <기억 폴더>] [--arm host:port] [--go]   (실물: 책상을 훑어보고 쉬는 자세로. --go 없으면 충돌 검사만)
          pam-arm rl on focus <O번호|이름|x y> [--go] | off | status   (학습한 정책을 켜고 끔: 물체를 손목 카메라 가운데로. docs/rl.md)
-         pam-arm rest [--arm host:port]  ·  pam-arm grip-cal [--arm host:port]   (실물이 움직임: 쉬는 자세로 가서 토크 끔 · 집게 빈손 닫힘 재기. pam-arm move --help)
+         pam-arm rest [--arm host:port]  ·  pam-arm grip-cal [--arm host:port]  ·  pam-arm touch <x> <y> [--go]   (실물이 움직임: 쉬는 자세로 가서 토크 끔 · 집게 빈손 닫힘 재기. pam-arm move --help)
          pam-arm models [check [--remote] | fetch [--optional] [--only <글,…>] [--to <폴더>] [--src <체크포인트>] | ls <체크포인트>]   (모델 · 팔 메쉬 · 시뮬 물체 확인 · 받기, docs/setup.md)
          pam-arm live [--arm host:port] [--port 8092] [--out <기억 폴더>] [-- <ondevice 인자>]   (실물 팔 실시간 책상 지도 + 뷰어 한 명령)
          pam-arm servo <직렬 포트> [--log <파일>]  ·  pam-arm camera [--lib <realsense2>] [--check]   (실물 팔 서버 127.0.0.1:7755 · 7756 · 7757)
@@ -305,6 +306,11 @@ fn main() {
     // pam-arm grip-cal: 위에서 빈손으로 집게를 닫아 빈손 닫힘 틱을 잼(held::GRIP_EMPTY_FILE)
     if v.first().map(String::as_str) == Some("grip-cal") {
         moveto::grip_cal(&v).unwrap_or_else(|e| fail(&e));
+        return;
+    }
+    // pam-arm touch <x mm> <y mm> [--go]: 빈 책상에 손끝을 한 번 대어 높이를 잼
+    if v.first().map(String::as_str) == Some("touch") {
+        moveto::touch(&v).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm twin <장면> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>]: 쌍둥이 팔 서버(twin.rs)

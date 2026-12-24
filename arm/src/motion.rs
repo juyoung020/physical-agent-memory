@@ -5,13 +5,13 @@
 //!   동작 요청이 `"hold_id"`(쥐려는 · 들고 있는 기억 물체 번호, `pam-arm move`)를 실었으면 그 요청이 도는 동안과 그 뒤 물고 있는 동안 `"hold_id"` 를 함께 준다
 //!   (`--live` 가 쥠 신호에 실어 지도가 그 물체를 든 것으로 잡게).
 //! - 동작 포트: `{"keys":[[t 초, [틱 6]], ...], "torque_off_end": bool}` 한 줄 → 끝나면 `{"ok":..., "pos":[...]}` 한 줄.
-//!   키 사이는 [`ease`] 로 50 Hz 마다 목표를 옮긴다. 목표–실제 차이 · 부하가 STOP_ERR · STOP_LOAD(손목 돌림 ROLL_LOAD) 를 STOP_N 번 이어 넘거나 세게 미는데 안 움직이면(JAM_LOAD) 그 자리에 서고 남은 키를 버린다.
+//!   키를 멈추지 않고 이어 지나는 길([`goal_at`])을 50 Hz 마다 목표로 건다. 목표–실제 차이 · 부하가 STOP_ERR · STOP_LOAD(손목 돌림 ROLL_LOAD) 를 STOP_N 번 이어 넘거나 세게 미는데 안 움직이면(JAM_LOAD) 그 자리에 서고 남은 키를 버린다.
 //!   집게 실행기는 `pam-arm drive` 와 같은 차례: 닫는 키에서 집게가 막혀 멈추면 23 틱 더 조이고 0.3 s 뒤 토크 상한 70 % 로 쥔다.
 //!   끝에 팔 관절이 0.2 s 동안 3 틱 안으로 멈출 때까지(1.5 s 까지) 기다린다. torque_off_end 면 그 뒤 토크를 끈다(쉬는 자세에서는 끈다).
 //!   스트림: `{"stream": true}` → `{"ok":true,"stream":true}`, 이어서 줄마다 `{"goal":[틱 6]}` → `{"ok":true,"pos":[...],"load":[...],"hold":물었나}`(정책이 50 Hz 로 보낸다, `rl.rs`).
 //!   `{"read": true}` → 지금 관절값만. `{"end": true}` · 연결 끊김 · 0.3 s 동안 목표 없음이면 그 자리에 서고 끝난다. 한 번에 STREAM_STEP 틱보다 멀리 가지 않고 충돌 정지는 키 실행과 같다.
 //! - 동작 기록([`Arm::trace_to`] 폴더가 있으면, `pam-arm sysid` 가 읽는다): 요청마다 `<유닉스 ms>.jsonl`, 답의 "trace". 첫 줄 = 요청(시작 틱 · keys · 레지스터),
-//!   그다음 목표를 걸 때마다 {tc 건 시각 s, cmd 건 틱 6, tr 읽은 시각 s(읽기 가운데), read 틱 6, load 부하 6(0–1000), grip 집게 실행기 상태}, 정착도 같이, 끝 줄 = 답.
+//!   그다음 목표를 걸 때마다 {tc 건 시각 s, cmd 건 틱 6, tr 읽은 시각 s(읽기 가운데), read 틱 6, load 부하 6(0–1000), grip 집게 실행기 상태, volt 집게 서보의 전압 V(실물)}, 정착도 같이, 끝 줄 = 답.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -69,6 +69,10 @@ pub trait Bus: Send {
     fn disable(&mut self);
     /// 집게(6 번) 토크 상한(최대 토크의 몫)
     fn grip_limit(&mut self, frac: f64);
+    /// 집게 서보의 전압(V), 모르면 None
+    fn volt(&self) -> Option<f64> {
+        None
+    }
     /// 손목 카메라의 줄이 달린 팔인가: 손목 돌림의 부하 문턱(ROLL_LOAD)은 실물에서 잰 값이라 거기서만 본다(쌍둥이 팔은 같은 동작에서 두 배쯤 나온다)
     fn has_cable(&self) -> bool {
         false
@@ -77,7 +81,7 @@ pub trait Bus: Send {
 
 /// 충돌 정지를 재는 셈: 문턱을 이어 넘은 횟수, 최근 STOP_N 번의 (틱, 부하)
 #[derive(Default)]
-struct Watch {
+pub(crate) struct Watch {
     cable: bool,
     bad: u32,
     last: VecDeque<([u16; 6], [u16; 6])>,
@@ -85,7 +89,7 @@ struct Watch {
 
 impl Watch {
     /// 읽은 값 하나를 더하고, 서야 하면 까닭
-    fn stop(&mut self, g: &[f64; 6], p: [u16; 6], l: [u16; 6]) -> Option<&'static str> {
+    pub(crate) fn stop(&mut self, g: &[f64; 6], p: [u16; 6], l: [u16; 6]) -> Option<&'static str> {
         let err = (0..5).any(|i| (g[i] - p[i] as f64).abs() > STOP_ERR);
         self.bad = if err || l[..5].iter().any(|x| *x > STOP_LOAD) || self.cable && l[4] > ROLL_LOAD { self.bad + 1 } else { 0 };
         self.last.push_back((p, l));
@@ -100,12 +104,35 @@ impl Watch {
     }
 }
 
+/// 스트림이 이어 가는 것: 지금 목표, 닫기 시작한 집게 자리, 세게 닫으라고 한 칸 수
+pub(crate) struct Flow {
+    pub(crate) g: [f64; 6],
+    open: f64,
+    press: u32,
+}
+impl Flow {
+    pub(crate) fn new(p: &[u16; 6]) -> Flow {
+        Flow { g: p.map(|x| x as f64), open: p[5] as f64, press: 0 }
+    }
+}
+
 /// 집게 실행기 상태
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Phase {
     Free,
-    Squeeze(f64, Instant),
+    /// 닿은 각과 그 시각([`clock`])
+    Squeeze(f64, f64),
     Hold(f64),
+}
+
+thread_local! {
+    /// 이 스레드의 가상 시계(s): 기다림 없이 물리와 맞물려 돌릴 때(rlbench.rs)만 Some
+    pub static CLOCK: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+/// 흐른 시간을 재는 시계(s): 가상 시계가 있으면 그것, 없으면 벽시계
+pub fn clock() -> f64 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    CLOCK.get().unwrap_or_else(|| T0.get_or_init(Instant::now).elapsed().as_secs_f64())
 }
 
 pub fn now() -> f64 {
@@ -128,34 +155,38 @@ pub struct Arm<B: Bus> {
     push: Mutex<(f64, f64)>,
 }
 
-/// 키 사이 보간: 구간 안 비율 a(0–1) → 옮겨 간 비율. 처음 · 끝 RAMP 만큼에서 속도를 코사인으로 올리고 내리며 가운데는 일정:
-/// 가장 빠른 때가 평균의 PEAK 배(최소 저크는 1.875 배)라, 서보가 따라오는 같은 최고 속도로 구간이 29 % 짧다
-pub fn ease(a: f64) -> f64 {
-    let up = |a: f64| PEAK * (a / 2.0 - RAMP / (2.0 * std::f64::consts::PI) * (std::f64::consts::PI * a / RAMP).sin());
-    if a < RAMP {
-        up(a)
-    } else if a > 1.0 - RAMP {
-        1.0 - up(1.0 - a)
-    } else {
-        PEAK * (a - RAMP / 2.0)
-    }
-}
-const RAMP: f64 = 0.25;
-const PEAK: f64 = 1.0 / (1.0 - RAMP);
+/// 키 사이를 곧게 잇는 길을 이만큼(s)의 창으로 고르게 섞는다: 키에서 서지 않고 지나가고, 처음과 끝에서만 부드럽게 출발하고 선다.
+/// 빠르기는 키 사이 평균을 넘지 않는다. 방향이 바뀌는 키는 BLEND × 속도 변화 × 0.074 만큼 안쪽으로 돈다(400 틱/s 가 멈출 때 6 틱, 되돌아갈 때 12 틱).
+pub const BLEND: f64 = 0.2;
+/// 마지막 키의 시각 뒤로 길이 끝날 때까지(s). 집게는 팔보다 BLEND / 2 늦게: 팔이 거의 선 뒤에 닫거나 벌리기 시작한다
+pub const TAIL: f64 = 1.5 * BLEND;
 
-/// 키 요청의 목표(틱): 시작 틱 p0 에서 키마다 앞 키 목표 → 이 키 목표를 [앞 키 시각, 이 키 시각] 동안 [`ease`] 로([`Arm::run_keys`] 와 같은 식)
-pub fn goal_at(p0: &[f64; 6], keys: &[(f64, [f64; 6])], t: f64) -> [f64; 6] {
+/// 시작 틱 p0 에서 키를 곧게 이은 길의 시각 t 자리
+fn line(p0: &[f64; 6], keys: &[(f64, [f64; 6])], t: f64) -> [f64; 6] {
     let (mut start, mut t_prev) = (*p0, 0.0);
     for (tk, tgt) in keys {
         if t < *tk {
-            let a = if tk - t_prev > 0.0 { ((t - t_prev) / (tk - t_prev)).clamp(0.0, 1.0) } else { 1.0 };
-            let m = ease(a);
-            return std::array::from_fn(|i| start[i] + m * (tgt[i] - start[i]));
+            let a = ((t - t_prev) / (tk - t_prev)).clamp(0.0, 1.0);
+            return std::array::from_fn(|i| start[i] + a * (tgt[i] - start[i]));
         }
         start = *tgt;
         t_prev = *tk;
     }
     start
+}
+
+/// 키 요청의 시각 t 목표(틱): 곧은 길을 창(1 − cos)으로 섞은 것([`Arm::run_keys`] 가 거는 값)
+pub fn goal_at(p0: &[f64; 6], keys: &[(f64, [f64; 6])], t: f64) -> [f64; 6] {
+    const N: usize = 16;
+    let (mut g, mut all) = ([0.0; 6], 0.0);
+    for i in 0..N {
+        let a = (i as f64 + 0.5) / N as f64;
+        let w = 1.0 - (std::f64::consts::TAU * a).cos();
+        let (arm, jaw) = (line(p0, keys, t - a * BLEND), line(p0, keys, t - (a + 0.5) * BLEND));
+        (0..6).for_each(|k| g[k] += w * if k < 5 { arm[k] } else { jaw[k] });
+        all += w;
+    }
+    g.map(|x| x / all)
 }
 
 /// 여섯 서보의 부하 합이 이만큼 되면 덜 세게 민다. 합이 2400 을 넘은 세 번 모두 전원이 주저앉아 여섯 서보가 함께 1.6 초 꺼지고 팔이 떨어졌고,
@@ -200,7 +231,7 @@ impl Trace {
         self.t0.elapsed().as_secs_f64()
     }
     /// 목표 한 번: 건 시각 · 틱, 읽은 시각(읽기 가운데) · 틱 · 부하, 집게 실행기 상태
-    fn row(&mut self, tc: f64, cmd: &[u16; 6], tr: f64, read: &([u16; 6], [u16; 6]), grip: Phase) {
+    fn row(&mut self, tc: f64, cmd: &[u16; 6], tr: f64, read: &([u16; 6], [u16; 6]), grip: Phase, volt: Option<f64>) {
         if self.w.is_none() {
             return;
         }
@@ -209,7 +240,7 @@ impl Trace {
             Phase::Squeeze(..) => "squeeze",
             Phase::Hold(_) => "hold",
         };
-        self.line(&json!({"tc": (tc * 1e4).round() / 1e4, "cmd": cmd, "tr": (tr * 1e4).round() / 1e4, "read": read.0, "load": read.1, "grip": g}));
+        self.line(&json!({"tc": (tc * 1e4).round() / 1e4, "cmd": cmd, "tr": (tr * 1e4).round() / 1e4, "read": read.0, "load": read.1, "grip": g, "volt": volt}));
     }
     /// 끝 줄(답)을 쓰고 닫아 답에 경로를 단다
     fn close(mut self, mut answer: Value) -> Value {
@@ -226,6 +257,12 @@ impl Trace {
 /// 답 한 줄을 한 번에 보낸다: 조각내 쓰면 다음 조각이 상대의 확인을 40 ms 까지 기다린다(실물 정책이 50 Hz 대신 22 Hz 로 돌던 까닭)
 fn say(w: &mut TcpStream, v: &Value) -> std::io::Result<()> {
     w.write_all(format!("{v}\n").as_bytes())
+}
+
+/// 손목 돌림 목표(틱)가 카메라 줄이 걸리지 않는 범위(kin::ROLL)인가. 관절 0점 보정과 반올림 몫으로 20 틱 너그럽게
+fn roll_ok(t: f64) -> bool {
+    let k = |r: f64| kin::ticks_from_model(&[0.0; 6], &[0.0, 0.0, 0.0, 0.0, r, 0.0])[4];
+    (k(kin::ROLL.0) - 20.0..=k(kin::ROLL.1) + 20.0).contains(&t)
 }
 
 impl<B: Bus + 'static> Arm<B> {
@@ -308,7 +345,7 @@ impl<B: Bus + 'static> Arm<B> {
                 }
                 let still = st.1.len() == n && st.1.iter().max().unwrap() - st.1.iter().min().unwrap() < still_in;
                 if closing && a5 - p > MOVED && still && g5 < p - LAG {
-                    st.0 = Phase::Squeeze(p, Instant::now());
+                    st.0 = Phase::Squeeze(p, clock());
                     st.1.clear();
                     drop(st);
                     self.log(&format!("gripper_contact {p5}"));
@@ -327,7 +364,7 @@ impl<B: Bus + 'static> Arm<B> {
                 g5
             }
             Phase::Squeeze(ac, t0) => {
-                if t0.elapsed() >= Duration::from_millis(300) {
+                if clock() - t0 >= 0.3 {
                     st.0 = Phase::Hold(ac);
                     drop(st);
                     self.bus.lock().unwrap().grip_limit(HOLD_FRAC);
@@ -340,11 +377,11 @@ impl<B: Bus + 'static> Arm<B> {
     }
 
     /// 집게가 물체를 물고 있나
-    fn holds(&self) -> bool {
+    pub(crate) fn holds(&self) -> bool {
         matches!(self.grip.lock().unwrap().0, Phase::Squeeze(..) | Phase::Hold(_))
     }
 
-    fn set_goal(&self, g: &[f64; 6]) {
+    pub(crate) fn set_goal(&self, g: &[f64; 6]) {
         // 서보의 힘은 남은 차이에 비례한다: 모든 관절의 차이를 같은 비율로 줄이면 멈추지 않고 덜 세게 민다
         let c = *self.cur.lock().unwrap();
         let k = {
@@ -360,11 +397,11 @@ impl<B: Bus + 'static> Arm<B> {
     fn read_traced(&self, tr: &mut Trace, tc: f64, cmd: &[f64; 6]) -> Option<([u16; 6], [u16; 6])> {
         let r0 = tr.t();
         let r = self.read()?;
-        tr.row(tc, &goal_ticks(cmd), 0.5 * (r0 + tr.t()), &r, self.grip.lock().unwrap().0);
+        tr.row(tc, &goal_ticks(cmd), 0.5 * (r0 + tr.t()), &r, self.grip.lock().unwrap().0, self.bus.lock().unwrap().volt());
         Some(r)
     }
 
-    fn watch(&self) -> Watch {
+    pub(crate) fn watch(&self) -> Watch {
         Watch { cable: self.bus.lock().unwrap().has_cable(), ..Default::default() }
     }
 
@@ -383,53 +420,78 @@ impl<B: Bus + 'static> Arm<B> {
 
     /// 키 실행(모듈 설명)
     pub fn run_keys(&self, keys: &[(f64, [f64; 6])], torque_off: bool) -> Value {
+        // 카메라 줄이 걸리는 데까지 손목을 돌리는 명령은 움직이기 전에 거절한다(어느 도구가 보내든)
+        if self.bus.lock().unwrap().has_cable() {
+            if let Some((_, q)) = keys.iter().find(|(_, q)| !roll_ok(q[4])) {
+                return json!({"ok": false, "why": format!("wrist roll {} would catch the camera cable; the arm did not move", q[4])});
+            }
+        }
         let Some((p0, _)) = self.read() else { return json!({"ok": false, "why": "read fail"}) };
-        self.bus.lock().unwrap().enable(&p0);
+        // 든 채로 시작하면 집게는 계속 조인다: 지금 자리를 목표로 걸면 쥐는 힘이 0 이 된다
+        let mut at = p0;
+        if matches!(self.grip.lock().unwrap().0, Phase::Hold(_)) {
+            at[5] = p0[5].saturating_sub(HOLD_STEP as u16);
+        }
+        self.bus.lock().unwrap().enable(&at);
         let mut tr = self.open_trace(json!({"start": p0, "keys": keys, "torque_off_end": torque_off}));
-        let mut start = p0.map(|x| x as f64);
-        let (mut t_prev, mut watch) = (0.0, self.watch());
+        let from = p0.map(|x| x as f64);
+        let mut watch = self.watch();
         let t0 = tr.t0;
-        let (mut a5, mut closing) = (start[5], false);
+        let (mut a5, mut closing) = (from[5], false);
         for (k, (tk, tgt)) in keys.iter().enumerate() {
-            let dur = tk - t_prev;
             // 집게 목표가 앞 키와 같으면 같은 닫기가 이어지는 것: 집게는 키보다 0.1 초쯤 늦게 닿는다(실물 펜, 2026-12-24)
             if !(closing && k > 0 && tgt[5] == keys[k - 1].1[5]) {
-                a5 = self.cur.lock().unwrap().map_or(start[5], |c| c.0[5] as f64);
+                a5 = self.cur.lock().unwrap().map_or(from[5], |c| c.0[5] as f64);
                 closing = tgt[5] < a5 - CLOSE_KEY && tgt[5] < SHUT;
             }
+            // 이 키의 몫은 집게가 닿을 때까지(마지막 키는 길이 끝날 때까지)
+            let end = tk + if k + 1 == keys.len() { TAIL } else { BLEND };
             loop {
-                let el = t0.elapsed().as_secs_f64() - t_prev;
-                let a = if dur > 0.0 { (el / dur).clamp(0.0, 1.0) } else { 1.0 };
-                let m = ease(a);
-                let mut g: [f64; 6] = std::array::from_fn(|i| start[i] + m * (tgt[i] - start[i]));
+                let el = t0.elapsed().as_secs_f64();
+                let mut g = goal_at(&from, keys, el);
                 if let Some(c) = *self.cur.lock().unwrap() {
+                    // 든 물체는 여는 키가 올 때까지 같은 힘으로: 키의 집게 목표는 지금 자리에서 천천히 내려오므로 그것을 따르면 옮기는 처음에 힘이 빠진다(실물 270 번: 부하 192 → 20, 되돌아오기까지 0.7 초)
+                    if tgt[5] < SHUT && matches!(self.grip.lock().unwrap().0, Phase::Hold(_)) {
+                        g[5] = tgt[5];
+                    }
                     g[5] = self.grip_exec(g[5], c.0[5], closing, a5, STILL);
                 }
                 if let Some(stop) = self.guard(&g, &mut watch, &format!("key {k}"), &mut tr) {
                     return tr.close(stop);
                 }
-                if a >= 1.0 {
+                if el >= end {
                     break;
                 }
                 std::thread::sleep(POLL);
             }
-            start = *tgt;
-            t_prev = *tk;
             self.log(&format!("key {k} reached {:?}", self.cur.lock().unwrap().map(|c| c.0)));
         }
         self.finish(keys.last().map(|k| k.1), torque_off, tr)
     }
 
     /// 스트림 실행(모듈 설명): 줄마다 목표 하나. 답은 정착한 뒤의 것
+    /// 스트림의 목표 하나 → 서보에 걸 목표: 한 칸의 크기를 묶고 집게를 실행기에 거친다
+    pub(crate) fn flow_goal(&self, f: &mut Flow, t: &[f64; 6]) -> [f64; 6] {
+        f.g = std::array::from_fn(|i| f.g[i] + (t[i] - f.g[i]).clamp(-STREAM_STEP, STREAM_STEP));
+        let mut cmd = f.g;
+        if let Some(c) = *self.cur.lock().unwrap() {
+            // 여는 중 = 목표가 지금 집게보다 위. 닫힌 채 막힌 정책의 목표는 읽은 자리를 따라 몇 틱씩 오르내린다
+            if cmd[5] > c.0[5] as f64 {
+                f.open = c.0[5] as f64;
+            }
+            f.press = if cmd[5] < c.0[5] as f64 - LAG { f.press + 1 } else { 0 };
+            cmd[5] = self.grip_exec(cmd[5], c.0[5], cmd[5] < f.open - CLOSE_KEY && f.press >= PRESS_N, f.open, STILL_STREAM);
+        }
+        cmd
+    }
+
     fn run_stream(&self, r: &mut BufReader<TcpStream>, w: &mut TcpStream) -> Value {
         let Some((p0, _)) = self.read() else { return json!({"ok": false, "why": "read fail"}) };
         self.bus.lock().unwrap().enable(&p0);
         let mut tr = self.open_trace(json!({"start": p0, "stream": true}));
-        let (mut g, mut watch) = (p0.map(|x| x as f64), self.watch());
-        let mut open = p0[5] as f64; // 닫기 시작한 집게 자리
-        let mut press = 0;
+        let (mut flow, mut watch) = (Flow::new(&p0), self.watch());
         if say(w, &json!({"ok": true, "stream": true, "pos": p0})).is_err() {
-            return self.finish(Some(g), false, tr);
+            return self.finish(Some(flow.g), false, tr);
         }
         let mut lost = true;
         for line in r.lines() {
@@ -447,17 +509,8 @@ impl<B: Bus + 'static> Arm<B> {
                 continue;
             }
             let t: Option<Vec<f64>> = req["goal"].as_array().filter(|a| a.len() == 6).and_then(|a| a.iter().map(Value::as_f64).collect());
-            let Some(t) = t else { break };
-            g = std::array::from_fn(|i| g[i] + (t[i] - g[i]).clamp(-STREAM_STEP, STREAM_STEP));
-            let mut cmd = g;
-            if let Some(c) = *self.cur.lock().unwrap() {
-                // 여는 중 = 목표가 지금 집게보다 위. 닫힌 채 막힌 정책의 목표는 읽은 자리를 따라 몇 틱씩 오르내린다
-                if g[5] > c.0[5] as f64 {
-                    open = c.0[5] as f64;
-                }
-                press = if g[5] < c.0[5] as f64 - LAG { press + 1 } else { 0 };
-                cmd[5] = self.grip_exec(g[5], c.0[5], g[5] < open - CLOSE_KEY && press >= PRESS_N, open, STILL_STREAM);
-            }
+            let Some(t) = t.and_then(|t| t.try_into().ok()) else { break };
+            let cmd = self.flow_goal(&mut flow, &t);
             if let Some(stop) = self.guard(&cmd, &mut watch, "stream", &mut tr) {
                 return tr.close(stop);
             }
@@ -469,12 +522,12 @@ impl<B: Bus + 'static> Arm<B> {
         // 끊긴 것: 목표를 지금 자리로 당겨 바로 선다
         if lost {
             if let Some((p, _)) = self.read() {
-                g = p.map(|x| x as f64);
-                self.set_goal(&g);
+                flow.g = p.map(|x| x as f64);
+                self.set_goal(&flow.g);
             }
             self.log("stream lost: hold here");
         }
-        let mut out = self.finish(Some(g), false, tr);
+        let mut out = self.finish(Some(flow.g), false, tr);
         if lost {
             out["ok"] = json!(false);
             out["why"] = json!("stream lost");
@@ -696,7 +749,7 @@ mod tests {
         let limits = Arc::new(Mutex::new(vec![]));
         let path = std::env::temp_dir().join(format!("pam_motion_{}_{:?}.log", std::process::id(), std::thread::current().id()));
         let log = std::fs::File::create(&path).unwrap();
-        let fake = Fake { pos: [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0], goal: [0.0; 6], on: false, stuck, block, cable: 3000.0, limits: limits.clone() };
+        let fake = Fake { pos: [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0], goal: [0.0; 6], on: false, stuck, block, cable: 2600.0, limits: limits.clone() };
         (Arm::new(fake, log), limits, path)
     }
 
@@ -753,9 +806,12 @@ mod tests {
     fn a_pulling_cable_stops_the_wrist() {
         let k = |r: f64| [2047.0, 2047.0, 2047.0, 2047.0, r, 2400.0];
         let (a, ..) = arm(None, 0.0);
-        assert_eq!(a.run_keys(&[(1.0, k(2900.0))], false)["ok"], true);
+        assert_eq!(a.run_keys(&[(1.0, k(2500.0))], false)["ok"], true);
+        let r = a.run_keys(&[(1.5, k(2950.0))], false);
+        assert!(r["ok"] == false && r["pos"][4].as_f64().unwrap() < 2940.0, "{r}");
+        // 줄이 걸리는 데까지 돌리라는 명령은 아예 움직이지 않는다
         let r = a.run_keys(&[(1.5, k(3800.0))], false);
-        assert!(r["ok"] == false && r["pos"][4].as_f64().unwrap() < 3600.0, "{r}");
+        assert!(r["ok"] == false && r["why"].as_str().unwrap().contains("did not move"), "{r}");
     }
 
     #[test]
@@ -776,6 +832,26 @@ mod tests {
         for ev in ["gripper_contact", "gripper_hold", "gripper_release"] {
             assert!(log.contains(ev), "{ev} 없음:\n{log}");
         }
+    }
+
+    #[test]
+    fn roll_stays_where_the_camera_cable_is_free() {
+        assert!([1004.0, 2072.0, 2960.0].iter().all(|t| roll_ok(*t)) && [221.0, 900.0, 3200.0].iter().all(|t| !roll_ok(*t)));
+    }
+
+    /// 든 채 다음 요청으로 옮기는 동안 집게 목표는 처음부터 끝까지 물체 안쪽에 있다
+    #[test]
+    fn a_held_object_is_squeezed_through_the_next_request() {
+        let (a, _, path) = arm(None, 1600.0);
+        let k = |x: f64, g: f64| [x, 2047.0, 2047.0, 2047.0, 2047.0, g];
+        assert_eq!(a.run_keys(&[(0.6, k(2047.0, 1333.0)), (1.2, k(2047.0, 1333.0))], false)["ok"], true);
+        let dir = path.with_extension("held");
+        a.trace_to(dir.clone(), Value::Null);
+        let r = a.run_keys(&[(0.6, k(2247.0, 1333.0))], false);
+        let t = std::fs::read_to_string(r["trace"].as_str().unwrap()).unwrap();
+        let g: Vec<f64> = t.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()?["cmd"][5].as_f64()).collect();
+        assert!(a.holds() && g.len() > 20 && g.iter().all(|x| (x - 1600.0 + HOLD_STEP).abs() < 2.0), "{g:?}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// 끝까지 닫지 않는 키는 미리 오므리는 것: 집게가 목표에 못 미쳐 서도 문 것이 아니다
@@ -913,21 +989,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// 같은 방향의 키 셋은 한 번에 지나가고, 처음과 끝에서만 선다. 꺾이는 키는 조금만 안쪽으로 돈다
     #[test]
-    fn ease_is_smooth_and_its_peak_is_known() {
-        let v = |a: f64| (ease(a + 1e-6) - ease(a - 1e-6)) / 2e-6;
-        assert!(ease(0.0).abs() < 1e-12 && (ease(1.0) - 1.0).abs() < 1e-12 && (ease(0.5) - 0.5).abs() < 1e-12);
-        assert!((1..100).all(|i| { let a = i as f64 / 100.0; v(a) >= 0.0 && v(a) <= PEAK + 1e-6 && (v(a) - v(1.0 - a)).abs() < 1e-6 }));
-        assert!((ease(RAMP) - ease(RAMP - 1e-9)).abs() < 1e-6);
+    fn keys_on_the_way_are_passed_without_stopping() {
+        let q = |x: f64, y: f64| [x, y, 0.0, 0.0, 0.0, 0.0];
+        let v = |k: &[(f64, [f64; 6])], t: f64| (goal_at(&[0.0; 6], k, t + 1e-4)[0] - goal_at(&[0.0; 6], k, t - 1e-4)[0]) / 2e-4;
+        let k = [(0.5, q(200.0, 0.0)), (1.0, q(400.0, 0.0)), (1.5, q(600.0, 0.0))];
+        assert!((25..=150).all(|i| (v(&k, i as f64 / 100.0) - 400.0).abs() < 1.0));
+        assert!(v(&k, 0.001) < 5.0 && v(&k, 1.5 + BLEND - 0.001) < 5.0 && (0..200).all(|i| v(&k, i as f64 / 100.0) < 400.1));
+        // 직각으로 꺾임: 모서리에서 가장 가까운 때의 거리
+        let k = [(1.0, q(400.0, 0.0)), (2.0, q(400.0, 400.0))];
+        let near = (80..150).map(|i| { let g = goal_at(&[0.0; 6], &k, i as f64 / 100.0); (g[0] - 400.0).hypot(g[1]) }).fold(f64::MAX, f64::min);
+        assert!(near > 4.0 && near < 10.0, "{near}");
     }
 
     #[test]
     fn goal_at_follows_keys() {
         let keys = [(1.0, [100.0; 6]), (2.0, [50.0; 6])];
         assert_eq!(goal_at(&[0.0; 6], &keys, 0.0), [0.0; 6]);
-        assert!((goal_at(&[0.0; 6], &keys, 0.5)[0] - 50.0).abs() < 1e-9);
-        assert_eq!(goal_at(&[0.0; 6], &keys, 1.0), [100.0; 6]);
-        assert_eq!(goal_at(&[0.0; 6], &keys, 5.0), [50.0; 6]);
+        let g = goal_at(&[0.0; 6], &keys, 0.5 + BLEND / 2.0);
+        assert!((0..5).all(|i| (g[i] - 50.0).abs() < 1e-6) && (g[5] - 50.0 + 100.0 * BLEND / 2.0).abs() < 1e-6, "{g:?}");
+        assert!(goal_at(&[0.0; 6], &keys, 2.0 + TAIL).iter().all(|x| (x - 50.0).abs() < 1e-9));
     }
 
     #[test]

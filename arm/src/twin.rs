@@ -42,7 +42,7 @@ pub fn load_reg(k: usize, e: f64, v: f64) -> u16 {
 const FRAME_S: f64 = 1.0 / rscam::FPS as f64;
 
 /// 서보 줄과 물리 스레드가 나누는 값: 명령(목표 · 토크 · 집게 상한)과 마지막 단계의 관절각
-struct Io {
+pub(crate) struct Io {
     /// 목표(물리 참각 rad)
     goal: [f64; 6],
     on: bool,
@@ -56,7 +56,7 @@ pub struct TwinBus {
     /// 관절 영점 보정(rad): 틱 = 참각 − 이것
     off: [f64; 6],
     /// 속도를 잰 앞 읽기(시각, 틱)와 그 속도(틱/s): 부하 레지스터의 속도
-    prev: Option<(Instant, [f64; 6])>,
+    prev: Option<(f64, [f64; 6])>,
     vel: [f64; 6],
 }
 
@@ -65,11 +65,11 @@ impl motion::Bus for TwinBus {
         let io = self.io.lock().unwrap();
         let pos = kin::ticks_from_model(&self.off, &io.q).map(|x| x.round().clamp(0.0, 4095.0));
         let goal = kin::ticks_from_model(&self.off, &io.goal);
-        let now = Instant::now();
+        let now = motion::clock();
         match self.prev {
-            Some((t0, _)) if (now - t0).as_secs_f64() < LOAD_V_DT => {}
+            Some((t0, _)) if now - t0 < LOAD_V_DT => {}
             Some((t0, p0)) => {
-                self.vel = std::array::from_fn(|k| (pos[k] - p0[k]) / (now - t0).as_secs_f64());
+                self.vel = std::array::from_fn(|k| (pos[k] - p0[k]) / (now - t0));
                 self.prev = Some((now, pos));
             }
             None => self.prev = Some((now, pos)),
@@ -142,6 +142,56 @@ impl Slow {
     }
 }
 
+impl TwinBus {
+    /// 물리의 팔이 q 에 있고 토크가 꺼진 서보 줄. off = 관절 영점 보정
+    pub(crate) fn new(q: [f64; 6], off: [f64; 6]) -> (TwinBus, Arc<Mutex<Io>>) {
+        let io = Arc::new(Mutex::new(Io { goal: q, on: false, grip_frac: 1.0, q }));
+        (TwinBus { io: io.clone(), off, prev: None, vel: [0.0; 6] }, io)
+    }
+}
+
+/// 서보 줄의 명령으로 물리를 밟는 것. slow 면 목표를 실물 관절만큼 늦춘다([`Slow`])
+#[derive(Default)]
+pub(crate) struct Stepper {
+    slow: bool,
+    /// 지금까지 밟은 단계
+    n: u64,
+    lag: Option<Slow>,
+    quarter: u64,
+}
+impl Stepper {
+    pub(crate) fn new(slow: bool) -> Stepper {
+        Stepper { slow, ..Default::default() }
+    }
+    /// due 단계까지. each = 단계 하나에 걸린 시간(s)
+    pub(crate) fn to(&mut self, due: u64, w: &mut phys::PhysScene, io: &Mutex<Io>, mut each: impl FnMut(f64)) {
+        let (goal, on, gf) = {
+            let io = io.lock().unwrap();
+            (io.goal, io.on, io.grip_frac)
+        };
+        w.servo.torque(on, if on { [1.0, 1.0, 1.0, 1.0, 1.0, gf] } else { [0.0; 6] });
+        if !(self.slow && on) {
+            self.lag = None;
+            w.servo.command(&goal);
+        }
+        while self.n < due {
+            let ts = Instant::now();
+            // 5 ms 마다 한 번(물리 단계는 2 ms)
+            let k = self.n * 200 / phys::STEPS_PER_S as u64;
+            if self.slow && on && k != self.quarter {
+                self.quarter = k;
+                let q = w.arm();
+                let g = self.lag.get_or_insert_with(|| Slow::new(&q)).step(&goal);
+                w.servo.command(&g);
+            }
+            w.run_servo(1);
+            each(ts.elapsed().as_secs_f64());
+            self.n += 1;
+        }
+        io.lock().unwrap().q = w.arm();
+    }
+}
+
 /// 물리 스레드: 벽시계에 맞춰 2 ms 단계를 밟는다(밀리면 따라잡는다). 단계마다 서보 명령을 다시 계산한다
 fn physics(ps: Arc<Mutex<phys::PhysScene<'static>>>, io: Arc<Mutex<Io>>, arm: Arc<motion::Arm<TwinBus>>, slow: bool, mut poses: Option<std::fs::File>) {
     high_priority();
@@ -150,48 +200,22 @@ fn physics(ps: Arc<Mutex<phys::PhysScene<'static>>>, io: Arc<Mutex<Io>>, arm: Ar
     // 30 s 마다 기록: 단계 수, 벽시계보다 밀린 가장 긴 시간, 단계 하나 평균 · 가장 긴 계산 시간
     let (mut n, mut lag_max, mut t_rep) = (0u64, 0.0f64, 0.0f64);
     let (mut busy, mut busy_max, mut n_rep) = (0.0f64, 0.0f64, 0u64);
-    let mut lag: Option<Slow> = None;
-    let (mut quarter, mut seen) = (0u64, u64::MAX);
+    let mut step = Stepper::new(slow);
+    let mut seen = u64::MAX;
     loop {
         let el = t0.elapsed().as_secs_f64();
         let due = (el / dt) as u64;
         if n < due {
             lag_max = lag_max.max((due - n) as f64 * dt);
-            let (goal, on, gf) = {
-                let io = io.lock().unwrap();
-                (io.goal, io.on, io.grip_frac)
-            };
-            let frac = if on { [1.0, 1.0, 1.0, 1.0, 1.0, gf] } else { [0.0; 6] };
             let mut w = ps.lock().unwrap();
-            w.servo.torque(on, frac);
-            if !(slow && on) {
-                lag = None;
-                w.servo.command(&goal);
-            }
-            while n < due {
-                let ts = Instant::now();
-                // 5 ms 마다 한 번(물리 단계는 2 ms)
-                let k = n * 200 / phys::STEPS_PER_S as u64;
-                if slow && on && k != quarter {
-                    quarter = k;
-                    let q = w.arm();
-                    let g = lag.get_or_insert_with(|| Slow::new(&q)).step(&goal);
-                    w.servo.command(&g);
-                }
-                w.run_servo(1);
-                let s = ts.elapsed().as_secs_f64();
-                (busy, busy_max) = (busy + s, busy_max.max(s));
-                n += 1;
-            }
-            let q = w.arm();
+            step.to(due, &mut w, &io, |s| (busy, busy_max) = (busy + s, busy_max.max(s)));
+            n = due;
             // 20 ms 마다: 물체가 놓인 자리에서 옮겨 간 변환(R 9 · t 3)과 물체에 닿은 팔의 자리
             if let Some(f) = poses.as_mut().filter(|_| n / 10 != seen) {
                 seen = n / 10;
                 let line = serde_json::json!({"t": source::now(), "moved": w.deltas(), "touch": w.arm_touch()});
                 let _ = std::io::Write::write_all(f, format!("{line}\n").as_bytes());
             }
-            drop(w);
-            io.lock().unwrap().q = q;
         }
         if el - t_rep >= 30.0 {
             let k = (n - n_rep).max(1) as f64;
@@ -297,8 +321,8 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     }
     let q = ps.arm();
     let ps = Arc::new(Mutex::new(ps));
-    let io = Arc::new(Mutex::new(Io { goal: q, on: false, grip_frac: 1.0, q }));
-    let arm = motion::Arm::new(TwinBus { io: io.clone(), off, prev: None, vel: [0.0; 6] }, motion::open_log(&log_path)?);
+    let (bus, io) = TwinBus::new(q, off);
+    let arm = motion::Arm::new(bus, motion::open_log(&log_path)?);
     // 동작마다 기록: 로그 옆 twin_trace/(실물 servo_trace 와 같은 형식, pam-arm sysid check 로 실물과 견준다)
     let poses = opt("--poses").map(|p| motion::open_log(&p)).transpose()?;
     arm.trace_to(Path::new(&log_path).parent().unwrap_or(Path::new(".")).join("twin_trace"), serde_json::Value::Null);

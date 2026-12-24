@@ -26,7 +26,8 @@ use std::time::{Duration, Instant};
 
 pub const USAGE: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--yaw <deg>] [--grip <x mm> <y mm>] [--mem <memory folder>] [--arm host:port] [--tries n] [--then <object> --to <x> <y> …] [--go]
 pam-arm sweep [--mem <memory folder>] [--arm host:port] [--go]
-pam-arm rest [--arm host:port]";
+pam-arm rest [--arm host:port]
+pam-arm touch <x mm> <y mm> [--mem <memory folder>] [--arm host:port] [--go]";
 
 pub const HELP: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--yaw <deg>] [--grip <x mm> <y mm>] [--mem <memory folder>] [--arm host:port] [--tries n] [--then <object> --to <x> <y> …] [--go]
   move one object of the live map to another place on the desk. Without --go: plan and collision check only, the arm stays still.
@@ -39,6 +40,9 @@ pam-arm sweep [--mem <memory folder>] [--arm host:port] [--go]
   the arm looks over the desk from four places and rests again; answers with the objects on the map. Without --go: collision check only.
 pam-arm rest [--arm host:port]
   MOVES THE ARM to the rest pose and turns the torque off. The jaws open on the way: a held object falls.
+pam-arm touch <x mm> <y mm> [--mem <memory folder>] [--arm host:port] [--go]
+  the closed fingertips touch the bare desk there once, in one motion from where the arm is and back to rest; answers with the height
+  of the desk by the joints (desk_mm). Without --go: collision check only.
 pam-arm grip-cal [--arm host:port]
   MOVES THE ARM up from rest, closes the empty gripper once to measure its empty stop, and goes back to rest.
 All need the live map (pam-arm live) or the servo server (pam-arm servo); docs/agent-cli.md, Move an object.";
@@ -55,15 +59,16 @@ fn check_args(v: &[String], valued: &[&str], plain: &[&str]) -> Result<(), Strin
     }
 }
 
-/// 관절 평균 속도(틱/s, 회전 · 어깨 · 팔꿈치 · 손목 굽힘 · 손목 돌림). 서보는 명령에 속도 × 0.1 s 만큼 뒤처지고 80 틱이면 충돌로 보고 선다:
-/// 실물 기록(2026-12-22)의 99 % 뒤처짐이 가장 빠른 때 620 틱/s 에서 56–71 틱, 중력을 받는 어깨 · 팔꿈치는 400 틱/s 에서 60–64.
-/// 가장 빠른 때 = 평균 × motion::PEAK(4/3) 를 그 안에 둔다(회전 · 손목 450, 어깨 · 팔꿈치 280 에서는 69–78 틱이 나왔다)
-const SPEED: [f64; 5] = [400.0; 5];
-/// 어깨 · 팔꿈치가 틱이 줄어드는 쪽(중력을 거슬러 들거나 뻗음)으로 갈 때. 반대쪽은 같은 속도에서 절반만 뒤처진다(400 틱/s 에서 28–30)
-const SPEED_UP: f64 = 240.0;
+/// 관절 속도(틱/s, 회전 · 어깨 · 팔꿈치 · 손목 굽힘 · 손목 돌림). 키 사이에서 이보다 빨라지지 않는다(motion::goal_at).
+/// 서보는 명령에 속도 × 0.1 s 만큼 뒤처지고 부하는 뒤처진 틱 × 9 쯤이다: 100 틱이면 충돌 정지의 부하 900 에 닿는다(650 틱/s 로 올리자 쌍둥이의
+/// 옮기기 21 번 가운데 7 번이 섰다). 실물 기록(2026-12-22)의 99 % 뒤처짐이 620 틱/s 에서 56–71 틱
+const SPEED: [f64; 5] = [533.0; 5];
+/// 어깨 · 팔꿈치가 틱이 줄어드는 쪽(중력을 거슬러 들거나 뻗음)으로 갈 때. 반대쪽보다 두 배 뒤처진다. 어깨는 멀리 뻗은 팔의 무게까지 들어
+/// 320 으로는 앞 32 cm 에서 돌아올 때 125 틱 뒤처져 섰다(쌍둥이)
+const SPEED_UP: [f64; 2] = [240.0, 320.0];
 /// 구간 가장 짧은 시간(s): 옮기기 · 내리기(down · lower) · 집게 닫기/벌리기 · 쥐고 머묾 · 새 자리 내려다보기
-const MIN_S: f64 = 0.5;
-const DOWN_S: f64 = 0.5;
+const MIN_S: f64 = 0.4;
+const DOWN_S: f64 = 0.4;
 const GRIP_S: f64 = 0.7;
 const HOLD_S: f64 = 0.4;
 const LOOK_S: f64 = 1.0;
@@ -311,17 +316,18 @@ fn ways(robot: &Robot, cand: &Value, from: [f64; 2], to: [f64; 2], turn: f64) ->
 }
 
 /// 경유점마다 시각(s): 가장 많이 도는 관절이 SPEED 를 넘지 않게
-fn timed(from: &[f64; 6], w: &[Way]) -> Vec<(f64, [f64; 6])> {
+pub(crate) fn timed(from: &[f64; 6], w: &[Way]) -> Vec<(f64, [f64; 6])> {
     let (mut t, mut p) = (0.0, *from);
     w.iter()
         .map(|(n, q)| {
-            let far = (0..5).map(|k| (q[k] - p[k]).abs() / if (k == 1 || k == 2) && q[k] < p[k] { SPEED_UP } else { SPEED[k] }).fold((q[5] - p[5]).abs() / GRIP_SPEED, f64::max);
+            let far = (0..5).map(|k| (q[k] - p[k]).abs() / if (k == 1 || k == 2) && q[k] < p[k] { SPEED_UP[k - 1] } else { SPEED[k] }).fold((q[5] - p[5]).abs() / GRIP_SPEED, f64::max);
             t += match *n {
                 "hold" => HOLD_S,
                 "close" | "open" => GRIP_S,
                 "down" | "lower" => (far).max(DOWN_S),
                 "look" => (far).max(LOOK_S),
                 "unsag" => (far).max(UNSAG_S),
+                "touch" => (far).max(TOUCH_S),
                 _ => (far).max(MIN_S),
             };
             p = *q;
@@ -509,7 +515,7 @@ impl Laps {
 /// 구간(끝 경유점 이름 · 단계)마다 검사 설정: (뺄 물체 둘, 턱 패드 책상 여유, 든 물체). 물체 0 = 지금 자리의 대상, 1 = 놓인 대상
 fn segment(dest: &str, phase: u8) -> ([i32; 2], f64, i32) {
     match (phase, dest) {
-        (0, "down") => ([1, -1], PAD_DESK, -1),
+        (0, "down" | "touch" | "hold" | "back") => ([1, -1], PAD_DESK, -1),
         (0, _) => ([1, -1], 0.0, -1),
         (1, "lift" | "lower") => ([0, 1], PAD_DESK, 0),
         (1, "above") => ([0, 1], 0.0, 0),
@@ -1177,17 +1183,17 @@ fn homes(s: &[f64; 6]) -> Vec<Vec<Way>> {
 /// 지도의 물체 · 책상에 닿지 않는 첫 길. 다 닿으면 가장 덜 닿는 길(쉬러 가는 것은 거절하지 않는다), 지도가 없으면 늘 가던 길
 /// 답: 길과, 고른 후보 번호(0 = 늘 가던 길) · 가장 좁은 사이 · 닿는 것
 fn clear_home(s: &[f64; 6]) -> (Vec<Way>, Value) {
-    let Ok((robot, mut check)) = desk_check() else { return (home_ways(), json!({"way": 0, "checked": false})) };
+    let Ok((robot, mut check)) = desk_check(Path::new("data/memory/desk")) else { return (home_ways(), json!({"way": 0, "checked": false})) };
     pick_home(&robot, &mut check, s)
 }
 
-/// 지금 지도와 책상에 닿는지 보는 검사
-fn desk_check() -> Result<(Robot, crate::rl::Check), String> {
+/// 지도(mem)와 책상에 닿는지 보는 검사
+fn desk_check(mem: &Path) -> Result<(Robot, crate::rl::Check), String> {
     let xml = crate::calib::real_xml();
     let mut robot = kin::load(&xml)?;
     robot.apply_calib(&crate::calib::default_path())?;
     let robot = robot.in_model();
-    let c = crate::rl::Check::new(&robot, &xml, &live(Path::new("data/memory/desk"))?)?;
+    let c = crate::rl::Check::new(&robot, &xml, &live(mem)?)?;
     Ok((robot, c))
 }
 
@@ -1326,7 +1332,7 @@ pub fn grip_cal(v: &[String]) -> Result<(), String> {
     let arm = ArmAddr::from_args(v, crate::source::REAL_ARM)?;
     let mut shut = UP;
     shut[5] = kin::GRIP_TICK0;
-    let (robot, mut check) = desk_check()?;
+    let (robot, mut check) = desk_check(Path::new("data/memory/desk"))?;
     let r = check.path(&robot, &[("start", arm.state()?), ("up", UP), ("close", shut)], json!({"ok": true}));
     if r["ok"] != true {
         return Err(format!("the way up is not clear: {}", r["why"].as_str().unwrap_or("?")));
@@ -1341,9 +1347,122 @@ pub fn grip_cal(v: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// 책상에 닿기: 손끝(집게 기준점에서 접근 축으로 TIP)이 책상 위 TOUCH_OVER 에서 아래 TOUCH_IN 까지 TOUCH_S 에 걸쳐(약 18 mm/s) 내려간다.
+/// 책상에 막혀 남는 6 mm 는 관절 15 틱 안팎이라 부하 150 쯤으로 누른다(부하 = 틱 × 9, 충돌 정지는 900)
+const TIP: f64 = 0.006;
+const TOUCH_UP: f64 = 0.06;
+const TOUCH_OVER: f64 = 0.012;
+const TOUCH_IN: f64 = 0.006;
+const TOUCH_S: f64 = 1.0;
+
+/// 책상에 닿는 길. 앞 것은 실제로 보낼 길, 뒤 것은 검사할 길(책상 면까지만 내려감)
+fn touch_ways(robot: &Robot, at: [f64; 2], start: &[f64; 6]) -> Option<[Vec<Way>; 2]> {
+    let mut up = UP;
+    up[5] = kin::GRIP_TICK0;
+    let mut seed: [f64; 5] = model_q(robot, &home_ways()[0].1)[..5].try_into().unwrap();
+    let roll = seed[4];
+    seed[0] = at[1].atan2(at[0]);
+    let mut key = |h: f64| {
+        // 되도록 곧게, 먼 자리는 손이 비스듬한 채로: 손끝이 at 에 오게 기준점을 접근 축만큼 뒤로. 손목은 돌리지 않는다(카메라 줄)
+        let tip = [at[0], at[1], kin::DESK_Z + h];
+        let (mut q, mut ax) = (seed, [0.0, 0.0, -1.0]);
+        for _ in 0..4 {
+            q = robot.tcp_ik_free(std::array::from_fn(|k| tip[k] - TIP * ax[k]), &[q[0], q[1], q[2], q[3], roll])?.0;
+            let r = robot.tcp(&[q[0], q[1], q[2], q[3], q[4], 0.0]).r;
+            ax = [r[0][0], r[1][0], r[2][0]];
+        }
+        if (q[4] - roll).abs() > 0.1 {
+            return None;
+        }
+        seed = q;
+        let mut t = crate::source::ticks(robot, &[q[0], q[1], q[2], q[3], q[4], 0.0]);
+        t[5] = kin::GRIP_TICK0;
+        Some(t)
+    };
+    let (above, over, desk, deep) = (key(TOUCH_UP)?, key(TOUCH_OVER)?, key(0.0)?, key(-TOUCH_IN)?);
+    let mut hover = home_ways()[0].1;
+    hover[5] = up[5];
+    let way = |low: [f64; 6]| {
+        let mut w: Vec<Way> = vec![("start", *start), ("up", up), ("above", above), ("down", over), ("touch", low), ("hold", low), ("back", above), ("hover", hover)];
+        w.extend(home_ways()[1..].iter().copied());
+        w
+    };
+    Some([way(deep), way(desk)])
+}
+
+/// 동작 기록에서 손끝이 멈춰 선 높이(책상 z = 0 으로 본 mm)와 그때의 명령 높이 · 틱 · 부하: 명령이 가장 낮은 동안의 마지막 읽기
+fn touched(robot: &Robot, trace: &str) -> Option<Value> {
+    let tip = |t: &[f64; 6]| {
+        let p = robot.tcp(&model_q(robot, t));
+        (p.p[2] + TIP * p.r[2][0] - kin::DESK_Z) * 1e3
+    };
+    let six = |v: &Value| -> Option<[f64; 6]> { v.as_array()?.iter().filter_map(Value::as_f64).collect::<Vec<_>>().try_into().ok() };
+    let rows: Vec<([f64; 6], [f64; 6], Value)> = trace
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|r| Some((six(&r["cmd"])?, six(&r["read"])?, r["load"].clone())))
+        .collect();
+    let low = rows.iter().map(|r| tip(&r.0)).min_by(f64::total_cmp)?;
+    let (c, r, load) = rows.iter().rfind(|r| tip(&r.0) < low + 0.3)?;
+    let r1 = |x: f64| (x * 10.0).round() / 10.0;
+    Some(json!({"desk_mm": r1(tip(r)), "asked_mm": r1(tip(c)), "ticks": r, "load": load}))
+}
+
+/// `pam-arm touch <x mm> <y mm> [--go]`: 빈 책상에 손끝을 한 번 대고 돌아와 쉰다(멈춰 서는 데 없는 한 동작)
+pub fn touch(v: &[String]) -> Result<(), String> {
+    let usage = |e: String| format!("{e}; the arm did not move\n{USAGE}");
+    check_args(v, &["--mem", "--arm"], &["--go"]).map_err(usage)?;
+    let at: Vec<f64> = v.iter().skip(1).take(2).filter_map(|a| a.parse::<f64>().ok()).map(|x| x / 1e3).collect();
+    let at: [f64; 2] = at.try_into().map_err(|_| usage("touch needs a place: <x mm> <y mm>".into()))?;
+    let mem = v.iter().position(|a| a == "--mem").and_then(|i| v.get(i + 1)).map_or("data/memory/desk", String::as_str);
+    let arm = ArmAddr::from_args(v, crate::source::REAL_ARM)?;
+    if crate::rl::in_jaws(&arm)? {
+        return Err(HOLDS.into());
+    }
+    let (robot, mut check) = desk_check(Path::new(mem))?;
+    let start = arm.state()?;
+    let [w, flat] = touch_ways(&robot, at, &start).ok_or("the fingertips do not reach the desk there")?;
+    let mut r = check.path(&robot, &flat, json!({"ok": true}));
+    if r["ok"] != true {
+        return Err(format!("the way is not clear: {}", r["why"].as_str().unwrap_or("?")));
+    }
+    if v.iter().any(|a| a == "--go") {
+        let keys: Vec<Value> = timed(&start, &w[1..]).iter().map(|(t, q)| json!([t, q])).collect();
+        let a = arm.request(&json!({"keys": keys, "torque_off_end": true}))?;
+        if a["ok"] != true {
+            return Err(format!("the servo server stopped the arm: {}", a["why"]));
+        }
+        r["trace"] = a["trace"].clone();
+        let t = a["trace"].as_str().and_then(|p| std::fs::read_to_string(p).ok()).ok_or("no trace of the motion")?;
+        r["touch"] = touched(&robot, &t).ok_or("the trace is empty")?;
+    }
+    println!("{r}");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 닿는 길은 손끝을 곧게 책상 위에서 아래로 내리고, 기록에서 막힌 높이를 되찾는다
+    #[test]
+    fn touch_goes_straight_down_and_reads_the_desk() {
+        let mut robot = kin::load(&crate::calib::real_xml()).unwrap();
+        robot.apply_calib(&crate::calib::default_path()).unwrap();
+        let robot = robot.in_model();
+        for at in [[0.18, 0.0], [0.25, 0.12], [0.25, -0.12], [0.25, 0.0], [0.32, 0.0], [0.32, 0.08], [0.3, -0.1]] {
+            let [w, flat] = touch_ways(&robot, at, &REST).unwrap();
+            let tip = |t: &[f64; 6]| { let p = robot.tcp(&model_q(&robot, t)); [0, 1, 2].map(|k| p.p[k] + TIP * p.r[k][0]) };
+            let (low, desk) = (tip(&w[4].1), tip(&flat[4].1));
+            assert!((desk[2] - kin::DESK_Z).abs() < 1e-3 && (low[2] - kin::DESK_Z + TOUCH_IN).abs() < 1e-3, "{at:?} {low:?}");
+            assert!((low[0] - at[0]).hypot(low[1] - at[1]) < 2e-3, "{at:?} {low:?}");
+            assert!(w.iter().all(|x| (x.1[4] - UP[4]).abs() < 80.0), "손목이 돌아간다: {at:?} {w:?}");
+            // 책상에 막힌 기록: 명령은 아래로, 읽기는 책상 면에서 멈춤
+            let row = |c: &[f64; 6], r: &[f64; 6]| json!({"cmd": c, "read": r, "load": [0, 0, 0, 0, 0, 0]}).to_string();
+            let t = [row(&w[3].1, &w[3].1), row(&w[4].1, &flat[4].1), row(&w[6].1, &w[6].1)].join("\n");
+            assert!(touched(&robot, &t).unwrap()["desk_mm"].as_f64().unwrap().abs() < 1.0);
+        }
+    }
 
     fn obj(id: u64, name: &str, c: [f64; 2], len: f64, wid: f64) -> Obj {
         Obj { id, name: name.into(), c, yaw: 0.0, len, wid, top: kin::DESK_Z + 0.05, bottom: kin::DESK_Z, state: "seen".into(), ..Default::default() }

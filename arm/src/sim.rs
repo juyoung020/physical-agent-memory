@@ -331,8 +331,8 @@ fn box_mesh([x, y, yaw, lx, ly, lz, z]: [f64; 7], col: [u8; 3], name: &str) -> M
         let (a, b, h) = (if i & 1 == 0 { -0.5 } else { 0.5 } * lx, if i & 2 == 0 { -0.5 } else { 0.5 } * ly, if i & 4 == 0 { 0.0 } else { lz });
         [x + c * a - s * b, y + s * a + c * b, z0 + h]
     };
-    // 면마다 두 삼각형(꼭짓점 번호: 비트 0 = x, 1 = y, 2 = z)
-    const FACES: [[usize; 4]; 6] = [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]];
+    // 면마다 두 삼각형, 바깥이 앞(정책은 면의 방향을 본다). 꼭짓점 번호: 비트 0 = x, 1 = y, 2 = z
+    const FACES: [[usize; 4]; 6] = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
     let tris = FACES.iter().flat_map(|f| [([v(f[0]), v(f[1]), v(f[2])], [[0.5f32; 2]; 3]), ([v(f[0]), v(f[2]), v(f[3])], [[0.5f32; 2]; 3])]).collect();
     let tex = std::sync::Arc::new(std::sync::OnceLock::new());
     let _ = tex.set(Ok(Texture { w: 1, h: 1, rgb: col.to_vec() }));

@@ -997,7 +997,7 @@ impl<'m> PhysScene<'m> {
     }
 
     /// 자리 잡은 뒤 물체 i 가 옮겨 간 거리(m)
-    fn moved(&self, i: usize) -> f64 {
+    pub fn moved(&self, i: usize) -> f64 {
         kin::norm(kin::sub(self.pose(i).0, self.rest[i].0))
     }
 
@@ -1039,6 +1039,11 @@ impl<'m> PhysScene<'m> {
     pub fn settled_off(&self, i: usize, at: V3) -> f64 {
         let p = self.rest[i].0;
         (p[0] - at[0]).hypot(p[1] - at[1])
+    }
+
+    /// 자리 잡은 뒤 물체 i 가 올라간 높이(m)
+    pub fn rise(&self, i: usize) -> f64 {
+        self.pose(i).0[2] - self.rest[i].0[2]
     }
 
     /// 물체에 닿은 팔의 자리: (물체, 고정 패드 0 · 움직이는 패드 1 · 다른 데 2)

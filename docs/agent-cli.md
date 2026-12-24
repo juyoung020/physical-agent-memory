@@ -1,6 +1,6 @@
 # Agent commands
 
-JSON commands for an agent such as Claude Code: what is on the desk, and whether the arm can pick an object without touching anything. They run on the PC and never move the arm, except the four for the real arm: `sweep --go`, `move --go`, `rest` and `grip-cal`. The project skill `.claude/skills/pam-sim/SKILL.md` gives Claude Code the same loop in short.
+JSON commands for an agent such as Claude Code: what is on the desk, and whether the arm can pick an object without touching anything. They run on the PC and never move the arm, except the five for the real arm: `sweep --go`, `move --go`, `touch --go`, `rest` and `grip-cal`. The project skill `.claude/skills/pam-sim/SKILL.md` gives Claude Code the same loop in short.
 
 Coordinates are the arm base frame in mm: x forward, y left, z up. The desk top is at z = −15. Angles are in degrees. Every command prints one line of JSON.
 
@@ -66,9 +66,10 @@ pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--yaw <deg>] [--grip <x mm> <y
              [--then <object> --to <x> <y> …] [--go]
 pam-arm rest [--arm host:port]
 pam-arm grip-cal [--arm host:port]
+pam-arm touch <x mm> <y mm> [--mem <memory folder>] [--arm host:port] [--go]
 ```
 
-`move` takes an object of the live map to another place on the desk. **Without `--go` it only plans and checks for collisions; with `--go` the real arm moves.** `rest` and `grip-cal` always move the arm. `rest` looks at the live map first and takes the first of six ways home that touches nothing; when all touch something it takes the usual one or the one that touches least, and says so in `touches`. `grip-cal` does not check its way: keep the place in front of the resting gripper free. `--help` prints the help and an unknown option is refused, both without motion.
+`move` takes an object of the live map to another place on the desk. **Without `--go` it only plans and checks for collisions; with `--go` the real arm moves.** `rest` and `grip-cal` always move the arm. `rest` looks at the live map first and takes the first of six ways home that touches nothing; when all touch something it takes the usual one or the one that touches least, and says so in `touches`. `grip-cal` checks its way against the map too, and does not move when something is in it. `--help` prints the help and an unknown option is refused, both without motion.
 
 Needed: the live map (`pam-arm live`) for the objects, the servo server (`pam-arm servo <port>`) for `--go`, and the arm's reach clear of people. How it plans and what it checks: [real-arm.md](real-arm.md#move-an-object).
 
@@ -141,6 +142,8 @@ Do not repeat a failed call unchanged: except after a new look at the desk, it e
 How often it works: on 2026-12-22, 45 moves with `--go` (a tape roll and a flat soft tube): 34 carried and set down, 7 closed on nothing, 4 stopped while carrying. The tool changed during that day, so the numbers are of no single version.
 
 `grip-cal` measures where the empty gripper stops (it drifts from day to day; `move` tells a held object from nothing by it). Run it once a day, with nothing in the jaws.
+
+`touch` measures the height of the bare desk at one place by the joints: the closed fingertips go down onto it, press a few millimetres and come back to rest in one motion. `touch.desk_mm` is the height of the fingertips when the desk stops them (0 = the desk of the model). On the twin arm, whose desk is exactly at 0, it reads 0.7 to 2.2 mm, so compare places with each other and with the twin rather than trusting one number.
 
 ## Pick plan
 

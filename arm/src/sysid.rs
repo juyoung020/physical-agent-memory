@@ -633,7 +633,7 @@ impl Lcg {
 
 /// 서버가 키를 돌리듯 명령 줄(주기 period + 0–jitter s, 명령 뒤 read_lag s 에 읽음)과 끝 정착 1 s. read 는 비움
 fn command_rows(start: &[f64; 6], keys: &[(f64, [f64; 6])], period: f64, jitter: f64, read_lag: f64) -> Vec<Row> {
-    let t_end = keys.last().map_or(0.0, |k| k.0) + 1.0;
+    let t_end = keys.last().map_or(0.0, |k| k.0) + motion::TAIL + 1.0;
     let mut rng = Lcg(7);
     let mut rows = vec![];
     let mut tc = 0.0;
@@ -1044,15 +1044,5 @@ mod tests {
         let a = [4.0, 1.0, 1.0, 3.0];
         let x = solve_spd(&a, &[1.0, 2.0], 2).unwrap();
         assert!((4.0 * x[0] + x[1] - 1.0).abs() < 1e-12 && (x[0] + 3.0 * x[1] - 2.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn goal_follows_keys() {
-        let p0 = [0.0; 6];
-        let keys = [(1.0, [100.0; 6]), (2.0, [50.0; 6])];
-        assert_eq!(motion::goal_at(&p0, &keys, 0.0), [0.0; 6]);
-        assert!((motion::goal_at(&p0, &keys, 0.5)[0] - 50.0).abs() < 1e-9);
-        assert_eq!(motion::goal_at(&p0, &keys, 1.0), [100.0; 6]);
-        assert_eq!(motion::goal_at(&p0, &keys, 5.0), [50.0; 6]);
     }
 }

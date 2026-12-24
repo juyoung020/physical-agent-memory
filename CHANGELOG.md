@@ -6,6 +6,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm rl bench`: tries a pick policy on many scenes in the physics without waiting (420 picks in about half a minute) and counts how often each refusing rule is wrong.
+- `pam-arm touch <x> <y> --go`: the closed fingertips touch the bare desk once, in one motion, and the answer has the height of the desk there. Tried on the twin arm only.
+- `pam-arm rl on pick --obs <file>` records what the policy saw and did at every step.
+- Motion traces of the real arm carry the supply voltage at the gripper servo.
 - `pam-arm twin --poses <file>` writes every 20 ms how far each object has moved and which part of the arm touches it.
 - `pam-arm rl status` says after a pick whether the object is still in the jaws (`holding`).
 - First object put on another one by the learned policies on the real arm: a roll of tape on a book, one try.
@@ -169,6 +173,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Physics grasp planner C ABI (libpamplan.so).
 
 ### Changed
+- The arm no longer stops at every waypoint: `pam-arm move` takes 17.8 s of motion instead of 18.7, with as many objects within 3 cm (49 of 56 on the twin arm, both).
 - Objects are no longer turned into upright boxes: razors, tubes and papers keep their own surface (a razor lay 4 mm off its measured points as a box, 1.5 mm without).
 - **Breaking:** `pam-arm move` takes every object as the map's mesh. The boxes, rings and cylinders made from its name and size are gone, and `--shape` with them. Each `--go` keeps the meshes, joints, waypoints and result of the try in its folder.
 - `pam-arm move` can hold a long object anywhere along it: the middle first, then up to 30 mm from it, and `--grip <x> <y>` picks the place. Before, only the middle was tried, so a razor lying next to a tape roll could not be taken by its handle.
@@ -342,6 +347,11 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- Boxes in simulated scenes had their faces inside out: the pick policies see which way a face looks and never lifted one (0 of 36, now 50 of 72).
+- `rl on pick` no longer refuses objects it can lift: the rehearsal without physics refused 174 of 1260 picks of which 65 work, among them seven rolls of tape that were all lifted when tried.
+- A policy that presses for a moment while it grasps is no longer stopped as blocked (2 s instead of 0.2 s), and `rl on pick` finds a third way up from rest past an object in front of the hand.
+- A held object is squeezed from one motion to the next: at the start of every motion the jaws let go for up to 0.7 s (load 192 down to 20, 270 motions of the real arm), and a box fell out on the twin arm.
+- The servo server refuses motions that turn the wrist where the camera cable catches.
 - The wrist roll of the simulated arm can turn as fast as the real one: it stopped at about 500 ticks/s where the real one reaches 780. Its servo values are fitted again, on 94 policy runs of the real arm.
 - Learned policies, `pam-arm look` and parts of `pam-arm move` added the joint calibration twice: a policy took the hand to be 14 mm higher and 8 mm farther out than it was. With the fix three pick policies lifted the roll of tape in 15 of 15 tries on the real arm; one of them had managed 3 of 5 before.
 - `pam-arm twin` refuses a scene in which an object overlaps the resting arm or moves more than 5 mm while it settles. The object used to be pushed away at the start while the policy and the planner still took it to be where the scene file has it (`mix1` and `mix2` are such scenes).
