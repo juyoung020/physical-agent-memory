@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 
 /// 서보 주소(STS3215 표): 토크 켬, 목표 위치, 속도 상한, 토크 상한, 현재 위치(위치 · 속도 · 부하 6 바이트)
 const ADDR_TORQUE: u8 = 40;
-/// 가속(100 틱/s² 씩, 0 = 정하지 않음), 이어서 목표 위치 · 목표 시간 · 속도 상한(2 바이트씩)
+/// 가속(100 틱/s² 씩, 0 = 끝까지), 이어서 목표 위치 · 목표 시간 · 속도 상한(2 바이트씩)
 const ADDR_ACC: u8 = 41;
 const ADDR_GOAL: u8 = 42;
 const ADDR_TORQUE_LIMIT: u8 = 48;
 const ADDR_POS: u8 = 56;
 const ADDR_LOCK: u8 = 55;
 const ADDR_ACC_MAX: u8 = 85;
-/// 가장 큰 가속(100 틱/s² 씩, 254 = 끝까지). 나올 때 값 50 은 관절을 5000 틱/s² 로 묶는다. LeRobot 도 STS3215 를 이렇게 푼다
+/// 가장 큰 가속(100 틱/s² 씩, 254 = 끝까지). 나올 때 값 50 은 관절을 5000 틱/s² 로 묶고, 바꾼 값은 41 을 쓴 뒤에야 적용된다(실물 2026-12-25). LeRobot 도 둘 다 254 로 쓴다
 const ACC_MAX: u8 = 254;
 
 /// 직렬 포트(1 Mbps 8N1, 읽기 제한 20 ms)
@@ -318,12 +318,12 @@ mod tests {
         }
     }
 
-    /// `--acc` 는 여섯 서보의 레지스터 41 에 가고 기록 첫 줄에 읽힌다. 전원이 꺼졌다 돌아온 뒤에도 다시 쓴다. 주지 않으면 0
+    /// `--acc` 는 여섯 서보의 레지스터 41 에 가고 기록 첫 줄에 읽힌다. 전원이 꺼졌다 돌아온 뒤에도 다시 쓴다. 주지 않으면 254
     #[cfg(target_os = "linux")]
     #[test]
     fn acc_reaches_the_servos() {
         let args = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
-        assert_eq!((acc_of(&args("servo X")), acc_of(&args("servo X --acc 254"))), (Ok(0), Ok(254)));
+        assert_eq!((acc_of(&args("servo X")), acc_of(&args("servo X --acc 100"))), (Ok(254), Ok(100)));
         assert!(["servo X --acc", "servo X --acc 255", "servo X --acc fast"].iter().all(|a| acc_of(&args(a)).is_err()));
         let (regs, mut bus) = servos(0, 0, 1900);
         bus.acc = 200;
@@ -376,10 +376,10 @@ fn start(b: &mut Bus) -> Vec<Value> {
         .collect()
 }
 
-/// `--acc` 의 값. 없으면 0
+/// `--acc` 의 값. 없으면 끝까지 푼 것
 fn acc_of(v: &[String]) -> Result<u8, String> {
-    let Some(i) = v.iter().position(|x| x == "--acc") else { return Ok(0) };
-    v.get(i + 1).and_then(|x| x.parse().ok()).filter(|x| *x <= 254).ok_or_else(|| "--acc: 0–254 의 수(100 틱/s² 씩, 0 = 정하지 않음)".into())
+    let Some(i) = v.iter().position(|x| x == "--acc") else { return Ok(ACC_MAX) };
+    v.get(i + 1).and_then(|x| x.parse().ok()).filter(|x| *x <= ACC_MAX).ok_or_else(|| "--acc: 0–254 의 수(100 틱/s² 씩, 0 과 254 = 끝까지)".into())
 }
 
 pub fn run(v: &[String]) -> Result<(), String> {
