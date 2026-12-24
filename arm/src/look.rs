@@ -4,7 +4,7 @@
 //! 집게 턱 위의 빈 곳에 오는 자세 가운데 지금에서 가장 조금 움직이는 것으로 곧장 간다. 빈 집게는 벌려 화면을 덜 가린다. 길은 sweep 과 같은 계획기로 물체 메시 · 책상과의 사이를 잰다.
 //! 학습한 focus 정책보다 빠르고 가운데에 더 가깝다(실물 2026-12-23, 물체 여섯: 1.5 초 · 33 화소, 정책 2.2 초 · 60 화소).
 use crate::act::Obj;
-use crate::moveto::{GRIP_CLEAR, HOLD_LOAD, HOVER, LIFT, UP, Way, live, send, wait_photos};
+use crate::moveto::{GRIP_CLEAR, HOVER, LIFT, UP, Way, live, send, wait_photos};
 use crate::rl::{Check, See, Thing, see, thing, view_json};
 use crate::source::{ArmAddr, REAL_ARM, model_q, ticks};
 use kin::Robot;
@@ -163,6 +163,11 @@ fn stands_on(o: &Obj, base: &Obj) -> (bool, f64, f64) {
     (room > 0.0 && gap.abs() < ON_Z, room, gap)
 }
 
+/// 집게 목표(틱): 가는 동안과 볼 자리에서. 물고 있으면 벌리지 않고 계속 조인다(지금 자리를 목표로 걸면 힘이 0 이 된다)
+fn jaws(held: bool, now: f64) -> (f64, f64) {
+    if held { (kin::GRIP_TICK0, kin::GRIP_TICK0) } else { (now, GRIP_CLEAR.max(now)) }
+}
+
 fn split(objs: &[Obj], id: u64) -> Option<(Thing, Vec<Thing>)> {
     let (mut t, mut others) = (None, vec![]);
     for x in objs.iter().map(thing) {
@@ -204,15 +209,15 @@ pub(crate) fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     let mut out = json!({"object": format!("O{} {}", o.id, o.name), "moved": false});
     let (t, others) = split(&objs, id).ok_or("no such object")?;
     let start = arm.state()?;
-    // 물고 있으면 집게에 힘이 걸려 있다: 그때는 벌리지 않는다
-    let empty = crate::source::StateReader::connect(&arm.state).and_then(|mut r| r.state_load()).is_ok_and(|x| x.1.is_some_and(|l| l < HOLD_LOAD));
+    let held = crate::rl::in_jaws(&arm)?;
     let q0 = model_q(&robot, &start);
     let s = see(&robot, &q0, &t, &others);
     let mut w: Vec<Way> = vec![];
     if !good(&s) {
         // 낮은 자세면 먼저 든다. 거치는 자세에서도 손목 돌림 · 집게는 그대로
         let low = robot.tcp(&q0).p[2] < kin::DESK_Z + LIFT / 1e3;
-        let up = |p: [f64; 6]| -> Way { ("up", std::array::from_fn(|i| if i >= 4 { start[i] } else { p[i] })) };
+        let (keep, stop_at) = jaws(held, start[5]);
+        let up = |p: [f64; 6]| -> Way { ("up", std::array::from_fn(|i| if i == 5 { keep } else if i == 4 { start[4] } else { p[i] })) };
 // 마지막 둘: 손목을 그대로 두고는 볼 자세가 없거나 길이 막힐 때만(정책이 손목을 많이 돌려 놓고 끝난 뒤) 쉴 때 돌림으로 되돌려 본다
         let mut lifts: Vec<Vec<Way>> = if low { vec![vec![up(UP)], vec![up(UP), up(HOVER)]] } else { vec![vec![], vec![up(HOVER)]] };
         let back = |p: [f64; 6]| -> Way { let mut w = up(p); w.1[4] = UP[4]; w };
@@ -229,7 +234,7 @@ pub(crate) fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
                 break;
             }
             let mut stop = ticks(&robot, &q);
-            stop[5] = if empty { GRIP_CLEAR.max(start[5]) } else { start[5] };
+            stop[5] = stop_at;
             stop[4] = path.last().map_or(start, |x| x.1)[4];
             path.push(("stop", stop));
             let full: Vec<Way> = std::iter::once(("start", start)).chain(path.iter().copied()).collect();
@@ -313,6 +318,22 @@ mod tests {
         assert!(at([0.25, 0.0], 0.031) && at([0.25 + 0.08 * 0.866, 0.08 * 0.5], 0.028));
         // 짧은 변 쪽으로 나감, 책상에 떨어짐, 떠 있음
         assert!(!at([0.25 - 0.08 * 0.5, 0.08 * 0.866], 0.03) && !at([0.25, 0.0], 0.0) && !at([0.25, 0.0], 0.06));
+    }
+
+    /// 든 채 보러 갈 때는 가는 내내 조인다. 부하는 옮기는 동안 0 까지 떨어지므로(실물) 물었는지는 서버의 쥠과 틱으로 본다
+    #[test]
+    fn looking_does_not_let_go_of_a_held_object() {
+        assert_eq!(jaws(true, 1369.0), (kin::GRIP_TICK0, kin::GRIP_TICK0));
+        assert_eq!((jaws(false, 1477.0), jaws(false, 2700.0)), ((1477.0, GRIP_CLEAR), (2700.0, 2700.0)));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let arm = ArmAddr::new(&l.local_addr().unwrap().to_string()).unwrap();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, Write};
+            let mut c = l.accept().unwrap().0;
+            std::io::BufReader::new(c.try_clone().unwrap()).read_line(&mut String::new()).unwrap();
+            writeln!(c, "{}", json!({"pos": [2047, 1500, 2300, 2900, 2072, 1600], "load": [0, 0, 0, 0, 0, 20], "hold": true})).unwrap();
+        });
+        assert!(crate::rl::in_jaws(&arm).unwrap());
     }
 
     /// 책상 여러 곳의 물체를 가운데에 놓되 손목은 돌리지 않고, 이미 보이면 자세를 바꿀 까닭이 없다

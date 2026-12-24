@@ -881,7 +881,8 @@ fn drive(p: &mut dyn Policy, arm: &ArmAddr, secs: f64, name: &str, label: &str, 
     let ts = read(&a)?;
     let q0 = model_q(p.robot(), &ts);
     p.begin(&q0);
-    let grip = ts[5];
+    // 집게를 안 쓰는 정책은 그대로 두되, 든 물체가 있으면 계속 조인다
+    let grip = if in_jaws(arm)? { kin::GRIP_TICK0 } else { ts[5] };
     let mut load = [0f64; 6];
     let (mut q_prev, mut t_prev, mut qd) = (q0, Instant::now(), [0.0; 6]);
     let (t0, mut k) = (Instant::now(), 0u32);
