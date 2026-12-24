@@ -48,7 +48,7 @@ pam-arm grip-cal [--arm host:port]
 All need the live map (pam-arm live) or the servo server (pam-arm servo); docs/agent-cli.md, Move an object.";
 
 /// 도움말을 달라고 했거나(찍고 0 으로 끝냄) 모르는 인자가 있으면 팔을 움직이지 않는다. valued: 값을 받는 인자, plain: 값 없는 인자
-fn check_args(v: &[String], valued: &[&str], plain: &[&str]) -> Result<(), String> {
+pub(crate) fn check_args(v: &[String], valued: &[&str], plain: &[&str]) -> Result<(), String> {
     if v.iter().any(|a| a == "--help" || a == "-h") {
         println!("{HELP}");
         std::process::exit(0);

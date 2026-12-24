@@ -136,6 +136,10 @@ impl ArmAddr {
     }
     /// 인자의 `--arm <host:port>`, 없으면 default
     pub fn from_args(v: &[String], default: &str) -> Result<ArmAddr, String> {
+        // `--arm=…` · `--arms …` 을 못 본 척하면 가상 팔에 갈 명령이 실물로 간다
+        if let Some(a) = v.iter().find(|a| a.starts_with("--arm") && *a != "--arm") {
+            return Err(format!("{a}: write --arm <host:port>"));
+        }
         match v.iter().position(|x| x == "--arm") {
             Some(i) => ArmAddr::new(v.get(i + 1).ok_or("--arm <host:port>")?),
             None => ArmAddr::new(default),
@@ -380,6 +384,10 @@ mod tests {
         assert_eq!(ArmAddr::from_args(&v, REAL_ARM).unwrap().motion, "127.0.0.1:17757");
         assert_eq!(ArmAddr::from_args(&v[..1], REAL_ARM).unwrap(), a);
         assert!(ArmAddr::new("127.0.0.1").is_err());
+        // 잘못 쓴 주소가 실물(기본값)이 되지 않는다
+        for bad in ["--arm=127.0.0.1:17755", "--arms"] {
+            assert!(ArmAddr::from_args(&["seq".into(), bad.into(), "127.0.0.1:17755".into()], REAL_ARM).is_err(), "{bad}");
+        }
         assert!(ArmAddr::new("h:65535").is_err());
     }
 }

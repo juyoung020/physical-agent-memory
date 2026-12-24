@@ -624,6 +624,7 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     let t0 = Instant::now();
     let opt = |k: &str| v.iter().position(|a| a == k).and_then(|i| v.get(i + 1));
     let go = v.iter().any(|a| a == "--go");
+    crate::moveto::check_args(v, &["--mem", "--arm"], &["--go"])?;
     let steps = parse(&v[1])?;
     let mem = opt("--mem").map_or_else(|| PathBuf::from("data/memory/desk"), PathBuf::from);
     let arm = ArmAddr::from_args(v, crate::source::REAL_ARM)?;
@@ -853,6 +854,13 @@ mod tests {
         for bad in ["", "place 1", "go 1 2", "push 1 2 3", "jump", "pick", "push 1 2 to 3 4 5"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    /// 모르는 인자를 못 본 척하고 움직이지 않는다: 잘못 쓴 --mem 이면 다른 지도로 검사한다
+    #[test]
+    fn a_misspelt_option_does_not_move_the_arm() {
+        let v: Vec<String> = ["seq", "close", "--mme", "m", "--arm", "127.0.0.1:1"].map(String::from).to_vec();
+        assert!(job(&v, Path::new("none")).unwrap_err().contains("--mme"));
     }
 
     /// 놓을 때 쥔 물체의 바닥 가운데가 시킨 자리에 온다. 빈손으로 놓으라거나 쥔 채 밀라면 거절한다

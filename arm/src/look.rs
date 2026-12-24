@@ -176,7 +176,7 @@ pub fn run(v: &[String], robot_xml: &Path) -> i32 {
         println!("{HELP}");
         return if v.len() < 2 { 2 } else { 0 };
     }
-    let r = job(v, robot_xml).unwrap_or_else(|e| json!({"ok": false, "why": e}));
+    let r = crate::moveto::check_args(v, &["--on", "--mem", "--arm"], &["--go"]).and_then(|_| job(v, robot_xml)).unwrap_or_else(|e| json!({"ok": false, "why": e}));
     println!("{r}");
     i32::from(r["ok"] != true)
 }

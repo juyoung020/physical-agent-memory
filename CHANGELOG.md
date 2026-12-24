@@ -354,6 +354,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- A misspelt address (`--arm=…`) or option is refused by every real-arm command: it was ignored, and a motion meant for the twin arm went to the real one.
 - On Linux a late answer of a servo no longer shifts all later ones, and an answer with a wrong header or checksum is not taken as a joint position.
 - Motion traces hold the goals that were sent, also when the load limit had pulled them back.
 - The servo server and the tools agree on how far the wrist may turn: the server refused the last 18 ticks at one end, let 58 too many pass at the other and did not limit learned policies, and `pam-arm move` planned past the range.
