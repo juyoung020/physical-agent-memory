@@ -35,7 +35,7 @@ One JSON line per request line:
 
 | Request | Answer |
 |---|---|
-| any line (`{"cmd":"state"}`) | `{"pos":[6 ticks], "load":[6 loads, 0–1000]}`, the last reading. The gripper load tells a thin rim in the jaws (184–500) from an empty close (72); the live map takes it as the grasp |
+| any line (`{"cmd":"state"}`) | `{"pos":[6 ticks], "load":[6 loads, 0–1000], "hold":true or false}`, the last reading. `hold`: the jaws are blocked by something, also when they closed on nothing. The gripper load tells a thin rim in the jaws (184–500) from an empty close (72); the live map takes it as the grasp |
 | `{"cmd":"state","t":<unix s>}` | `{"pos":[6 ticks]}` interpolated at time t from the last 4 s of readings (the pose when a photo was taken) |
 
 ## 7757 motion
@@ -43,7 +43,7 @@ One JSON line per request line:
 Two request forms, one JSON line each. Answer line when done: `{"ok":true,"pos":[...]}`, or `{"ok":false,"why":"...","pos":[...]}`.
 
 - **Keys** `{"keys":[[t, [6 ticks]], ...], "torque_off_end": true|false}` with t in seconds from the start, increasing.
-- **Held object** (optional): `"hold_id": <memory object id>`, the object the request grasps or carries (`pam-arm move` sends it on the grasp and carry requests). While that request runs, every answer of the state port also carries `"hold_id"`, and `pam-arm live` puts it in the grasp it streams when the gripper closes on something (`Grasp.id` = that memory id, frame flag `GRASP_MEM_ID`), so the map takes that object as the one in the gripper instead of guessing the nearest.
+- **Held object** (optional): `"hold_id": <memory object id>`, the object the request grasps or carries (`pam-arm move` sends it on the grasp and carry requests). While that request runs, and after it as long as the jaws hold, every answer of the state port also carries `"hold_id"`, and `pam-arm live` puts it in the grasp it streams when the gripper closes on something (`Grasp.id` = that memory id, frame flag `GRASP_MEM_ID`), so the map takes that object as the one in the gripper instead of guessing the nearest.
 
 
 - Before the first key every servo's speed limit is lifted, its goal set to where it is, and torque switched on.

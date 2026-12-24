@@ -228,30 +228,33 @@ const LOW_MIN_GAP: f64 = 0.006;
 const LOW_AWAY: f64 = 0.7;
 /// 덮였던 때(covered_t)에서 이 시간(초) 안에 빈 자리가 되면 사람이 들고 간 것(carried)
 const COVER_S: f64 = 10.0;
-/// 막 놓은 물체: 놓인 물체를 제대로 본 장면이 자세를 확인할 때까지([`Memory::settle`]). 그동안 관측은 세계 칸에만 더하고 몸은 쥔 순간 그대로 둔다
+/// 막 놓았거나 집게가 건드린 물체(둘 다 얼마나 어긋났는지 모른다): 제대로 본 장면이 자세를 확인할 때까지([`Memory::settle`]). 그동안 관측은 세계 칸에만 더하고 몸은 쥔 순간 그대로 둔다
 #[derive(Clone)]
 pub struct Settle {
+    /// 이때까지 기다린다. 처음 가까이서 본 것이 있을 때부터 세고 그 전에는 무한대(팔이 아직 비키지 않았거나 다른 곳을 본다)
     until: f64,
-    /// 찾는 거리(m)
-    reach: f64,
     /// 아주 닮은 물체를 잘 보았는데도 모양이 맞지 않은 이어진 횟수
     miss: u32,
 }
-/// 놓은 물체를 본 장면에 맞추는 기간(초)
+impl Settle {
+    fn new() -> Settle {
+        Settle { until: f64::INFINITY, miss: 0 }
+    }
+}
+/// 본 장면에 맞추는 기간(초)
 const SETTLE_S: f64 = 60.0;
-/// 집게가 들어왔던 물체가 밀렸을 수 있는 거리(m; 실물에서 헛집기 한 번이 테이프를 6 cm 밀었다) · 집게 끝이 물체 상자에 든 것으로 보는 여유(m) ·
+/// 어긋났을 수 있는 거리(m; 실물에서 헛집기 한 번이 테이프를 6 cm 밀었고, 옮겨 놓은 테이프가 추정보다 4 cm 옆에 있었다) · 집게 끝이 물체 상자에 든 것으로 보는 여유(m) ·
 /// 가로가 이보다 큰 것(책상 덮은 종이 · 화면)은 밀리지 않는 것으로 본다(m)
 const TOUCH_REACH: f64 = 0.08;
 const TOUCH_M: f64 = 0.012;
-/// 밀린 물체를 찾는 거리(m): 닮은 정도 TOUCH_COS 가 함께 맞아야 한다
+/// 어긋난 물체를 찾는 거리(m): 닮은 정도 TOUCH_COS 가 함께 맞아야 한다
 const TOUCH_FAR: f64 = 0.15;
 const TOUCH_MAX: f64 = 0.25;
-/// 이만큼 닮으면 밀린 물체 자신으로 보고, 옛 자리에서 찾지 못할 때 본 자리에서 맞춘다
+/// 이만큼 닮으면 그 물체 자신으로 보고, 옛 자리에서 찾지 못할 때 본 자리에서 맞춘다
 const TOUCH_COS: f32 = 0.85;
-/// 이만큼 닮은 물체를 잘 본 장면에서 이만큼 이어서 모양이 맞지 않으면, 틀린 것은 기억한 모양이다: 지금 본 것으로 새로 쌓는다
-const REBUILD_COS: f32 = 0.95;
+/// 그만큼 닮은 물체를 잘 본 장면에서 이만큼 이어서 모양이 맞지 않으면, 틀린 것은 기억한 모양이다(일부만 본 채 옮긴 것): 지금 본 것으로 새로 쌓는다
 const REBUILD_N: u32 = 3;
-/// 건드린 물체의 옛 자리에서 본 것을 그 물체로 치는 생김새 하한(실물: 테이프 자신 0.76–0.99, 옆 치약 0.60–0.69)
+/// 건드렸거나 놓은 물체의 자리에서 본 것을 그 물체로 치는 생김새 하한(실물: 테이프 자신 0.76–0.99, 옆 치약 0.60–0.69)
 const TOUCH_SAME: f32 = 0.72;
 /// 놓은 물체로 볼 생김새 코사인 하한
 const SETTLE_COS: f32 = 0.4;
@@ -1069,10 +1072,9 @@ impl Memory {
             if o.off_desk() || o.carry.is_some() {
                 continue;
             }
-            // 집게가 건드린 물체는 그 자리를 떠났을 수 있다: 거기 보이는 것이 닮지 않았으면 다른 물체다(실물: 끌어간 테이프의 옛 자리에 보인 치약을
+            // 집게가 건드렸거나 막 놓은 물체는 그 자리에 없을 수 있다: 거기 보이는 것이 닮지 않았으면 다른 물체다(실물: 끌어간 테이프의 옛 자리에 보인 치약을
             // 테이프로 쳐서 지도가 옛 자리를 계속 '봤다'고 했다)
-            let touched = o.settle.as_ref().is_some_and(|s| s.reach > crate::settle::SHIFT);
-            if touched && d.look.and_then(|l| l.proto.as_deref()).and_then(|p| gallery_cos(o, p)).is_some_and(|c| c < TOUCH_SAME) {
+            if o.settle.is_some() && d.look.and_then(|l| l.proto.as_deref()).and_then(|p| gallery_cos(o, p)).is_some_and(|c| c < TOUCH_SAME) {
                 continue;
             }
             // 가장 잘 맞는 저장된 시점(둘 중 하나라도 생김새가 없으면 그 증거는 없음)
@@ -1647,6 +1649,12 @@ impl Memory {
         z[(z.len() as f64 * UNDER_SHARE) as usize].max(floor)
     }
 
+    /// 물체 id 가 지금 딛고 선 면의 높이(세계 z): 밑에 있는 다른 물체의 윗면, 없으면 책상 floor. 메시와 완성 모양은 여기까지만 내려온다
+    /// (책상까지 내리면 책 위 5 cm 테이프가 8 cm 로 기억돼, 옮긴 뒤 본 것과 맞지 않는다)
+    pub fn stands_at(&self, id: u32, floor: f64) -> f64 {
+        self.low(id).map_or(floor, |low| self.ground(id, low, &[], floor))
+    }
+
     /// 물체의 가장 낮은 점(세계 z)
     fn low(&self, id: u32) -> Option<f64> {
         self.objs[*self.at.get(&id)? as usize].cells.values().filter(|v| v.n > 0).map(|v| mean(v)[2]).reduce(f64::min)
@@ -1685,7 +1693,7 @@ impl Memory {
         let o = &mut self.objs[i];
         o.state = "seen";
         o.carry = None;
-        o.settle = Some(Settle { until: self.now + SETTLE_S, reach: crate::settle::SHIFT, miss: 0 });
+        o.settle = Some(Settle::new());
         (o.absent, o.absent_cam, o.absent_spread) = (0.0, None, false);
         // 옛 자리에서 본 시점은 새 자리와 맞지 않음: 버리고 다시 모음
         o.views.clear();
@@ -1704,7 +1712,7 @@ impl Memory {
             if tips.iter().any(inside) {
                 common::info!("집게가 물체 O{} 자리에 들어옴: 다음에 본 자리로 다시 맞춤", o.id);
                 self.own_frame(i);
-                self.objs[i].settle = Some(Settle { until: f64::INFINITY, reach: TOUCH_REACH, miss: 0 });
+                self.objs[i].settle = Some(Settle::new());
             }
         }
     }
@@ -1728,9 +1736,9 @@ impl Memory {
             let o = &mut self.objs[i];
             if o.settle.is_some() && (o.settle.as_ref().is_some_and(|s| s.until < self.now) || o.off_desk()) {
                 common::info!("놓은 물체 O{} 맞춤 그만: {}", o.id, if o.off_desk() { "책상 위에 없음" } else { "제대로 본 장면 없이 60 초 지남" });
-                let touched = o.settle.take().is_some_and(|s| s.reach > crate::settle::SHIFT);
-                if touched && !o.off_desk() {
-                    // 밀렸을 수 있는 물체는 그동안 본 것을 받아들이지 않는다: 옛 자리와 새 자리가 한 물체로 겹친다(실물 테이프 548 → 991 점)
+                o.settle = None;
+                if !o.off_desk() {
+                    // 자리를 모르는 물체는 그동안 본 것을 받아들이지 않는다: 옛 자리와 새 자리가 한 물체로 겹친다(실물 테이프 548 → 991 점)
                     let at = o.pose;
                     self.place(i, at);
                 } else {
@@ -1743,13 +1751,10 @@ impl Memory {
             }
             // 다른 물체의 관측: 멀거나 생김새가 어긋남
             let away = (c[0] - o.pos[0]).hypot(c[1] - o.pos[1]);
-            let reach = o.settle.as_ref().map_or(0.0, |s| s.reach);
-            // 닿은 물체는 다음에 볼 때까지 얼마나 갔는지 모른다: 생김새를 보고 가른다(아래)
-            let far = if reach > crate::settle::SHIFT { TOUCH_FAR } else { 0.0 };
-            if away > (0.5 * o.extent[0].hypot(o.extent[1])).max(far) {
+            if away > (0.5 * o.extent[0].hypot(o.extent[1])).max(TOUCH_FAR) {
                 continue;
             }
-            // 밀렸을 수 있는 물체는 팔이 비켜 다시 볼 때부터 시간을 센다
+            // 팔이 비켜 다시 볼 때부터 시간을 센다
             if let Some(s) = o.settle.as_mut().filter(|s| s.until.is_infinite()) {
                 s.until = t + SETTLE_S;
             }
@@ -1762,11 +1767,11 @@ impl Memory {
             }
             // 몸의 칸을 지금 자세로, 받은 점 수와 함께
             let car: Vec<(V3, f64)> = o.body.iter().flat_map(|b| b.cells.values()).filter(|v| v.n > 0).map(|v| (apply(&o.pose, &mean(v)), v.n as f64)).collect();
-            // 밀렸을 수 있고 아주 닮았으면 지금 본 가운데에 먼저 놓고 맞춘다: 옛 자리가 화면 밖이거나 멀리 밀렸어도 이 장면이 말해 준다
+            // 아주 닮았으면 지금 본 가운데에 먼저 놓고 맞춘다: 옛 자리가 화면 밖이거나 멀리 밀렸어도 이 장면이 말해 준다
             let all: f64 = car.iter().map(|p| p.1).sum::<f64>().max(1.0);
             let from: V3 = [0, 1].map(|k| c[k] - car.iter().map(|p| p.0[k] * p.1).sum::<f64>() / all).into_iter().chain([0.0]).collect::<Vec<_>>().try_into().unwrap();
-            let jump = reach > crate::settle::SHIFT && cos.is_some_and(|c| c >= TOUCH_COS) && from[0].hypot(from[1]) > crate::settle::SHIFT / 2.0;
-            let mut got = crate::settle::fit_in(&car, &obs, &vis, reach);
+            let jump = cos.is_some_and(|c| c >= TOUCH_COS) && from[0].hypot(from[1]) > crate::settle::SHIFT / 2.0;
+            let mut got = crate::settle::fit_in(&car, &obs, &vis, TOUCH_REACH);
             if jump && matches!(got.0, crate::settle::Fit::Poor) {
                 let near: Vec<(V3, f64)> = car.iter().map(|(p, n)| (add(p, &from), *n)).collect();
                 got = crate::settle::fit_in(&near, &obs, &vis, crate::settle::SHIFT);
@@ -1780,7 +1785,7 @@ impl Memory {
             let (r, t, yaw) = match fit {
                 crate::settle::Fit::Poor => {
                     common::info!("{head} 거절, {} | {tried}", tried.why);
-                    let good = reach > crate::settle::SHIFT && cos.is_some_and(|c| c >= REBUILD_COS) && tried.clear();
+                    let good = cos.is_some_and(|c| c >= TOUCH_COS) && tried.clear();
                     if let Some(s) = o.settle.as_mut().filter(|_| good) {
                         s.miss += 1;
                         if s.miss >= REBUILD_N {
@@ -4398,9 +4403,9 @@ mod tests {
         }
     }
 
-    /// 집게가 들어간 고리(테이프)가 6 cm 밀림: 밀린 뒤 제대로 본 장면에서 통째로 옮겨 가고 고리는 하나로 남는다. 닿지 않은 물체는 그대로
+    /// 집게가 들어간 고리(테이프)가 6 cm 밀리거나, 놓은 고리가 추정보다 6 cm 옆에 있음: 그 뒤 제대로 본 장면에서 통째로 옮겨 가고 고리는 하나로 남는다. 닿지 않은 물체는 그대로
     #[test]
-    fn an_object_the_gripper_pushed_moves_as_a_whole() {
+    fn an_object_pushed_or_put_down_elsewhere_moves_as_a_whole() {
         let ring = |c: [f64; 2]| -> Vec<(V3, [u8; 3])> {
             (0..120).flat_map(|i| (0..4).flat_map(move |r| (0..6).map(move |z| {
                 let (s, k) = (i as f64 * std::f64::consts::TAU / 120.0).sin_cos();
@@ -4410,7 +4415,7 @@ mod tests {
         };
         let crop = || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() };
         let (a, b) = ([0.244, 0.049], [0.305, 0.060]);
-        for touch in [true, false] {
+        for (touch, put) in [(true, false), (false, true), (false, false)] {
             let mut m = Memory::new(0.006, 0.02);
             let seen = |m: &mut Memory, c: [f64; 2], t: f64| {
                 m.n_seg += 1;
@@ -4422,12 +4427,18 @@ mod tests {
                 assert_eq!(seen(&mut m, a, 2.0 + i as f64), id);
             }
             m.touched(&[[if touch { 0.20 } else { 0.40 }, 0.049, 0.0]]);
-            assert_eq!(m.settling(), touch);
+            if put {
+                let at = m.objs[m.at[&id] as usize].pose;
+                m.hold(id, at);
+                m.carry_to(id, at);
+                m.release(id).unwrap();
+            }
+            assert_eq!(m.settling(), touch || put);
             for i in 0..3 {
                 seen(&mut m, b, 100.0 + i as f64);
             }
             let o = &m.objs[m.at[&id] as usize];
-            if touch {
+            if touch || put {
                 assert!((o.pos[0] - b[0]).hypot(o.pos[1] - b[1]) < 0.004 && o.extent[0] < 0.10, "{:?} {:?}", o.pos, o.extent);
                 assert!(!m.settling() && m.objs.len() == 1);
             }

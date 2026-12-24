@@ -394,14 +394,16 @@ fn again(v: &[String], mut on: impl FnMut(&[String]) -> Result<Value, String>, m
 }
 
 pub fn run(v: &[String], robot_xml: &Path) -> i32 {
-    let r = match v.get(1).map(String::as_str) {
+    // 도움말을 물었으면 어느 명령이든 움직이지 않는다
+    let help = v.iter().any(|a| a == "--help" || a == "-h");
+    let r = match v.get(1).map(String::as_str).filter(|_| !help) {
         Some("on") => again(v, |v| on(v, robot_xml), |v| crate::look::job(v, robot_xml)),
         Some("off") => Ok(off()),
         Some("back") => back(v),
         Some("status") => Ok(status()),
         _ => {
             println!("{HELP}");
-            return if v.iter().any(|a| a == "--help" || a == "-h") { 0 } else { 2 };
+            return if help { 0 } else { 2 };
         }
     };
     let r = r.unwrap_or_else(|e| json!({"ok": false, "why": e}));

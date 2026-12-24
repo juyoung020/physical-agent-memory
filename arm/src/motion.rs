@@ -1,8 +1,8 @@
 //! 서보 쪽 동작 실행기 한 곳: 실물 서보 서버(`servo.rs`, 직렬 STS3215)와 쌍둥이 팔(`twin.rs`, 물리)이 같은 코드를 탄다.
 //! 둘이 다른 것은 서보 줄([`Bus`]) 하나뿐이다.
 //!
-//! - 상태 포트(읽기): 요청 한 줄마다 `{"pos":[틱 6], "load":[부하 6]}`(부하 0–1000). `{"cmd":"state","t":<초>}` 면 그 시각의 보간 틱(카메라가 사진 찍은 시각의 자세).
-//!   동작 요청이 `"hold_id"`(쥐려는 · 들고 있는 기억 물체 번호, `pam-arm move`)를 실었으면 그 요청이 도는 동안 두 답 모두 `"hold_id"` 를 함께 준다
+//! - 상태 포트(읽기): 요청 한 줄마다 `{"pos":[틱 6], "load":[부하 6], "hold":집게가 무엇에 막혀 물었나}`(부하 0–1000, 빈손으로 끝까지 닫힌 것도 hold). `{"cmd":"state","t":<초>}` 면 그 시각의 보간 틱(카메라가 사진 찍은 시각의 자세).
+//!   동작 요청이 `"hold_id"`(쥐려는 · 들고 있는 기억 물체 번호, `pam-arm move`)를 실었으면 그 요청이 도는 동안과 그 뒤 물고 있는 동안 `"hold_id"` 를 함께 준다
 //!   (`--live` 가 쥠 신호에 실어 지도가 그 물체를 든 것으로 잡게).
 //! - 동작 포트: `{"keys":[[t 초, [틱 6]], ...], "torque_off_end": bool}` 한 줄 → 끝나면 `{"ok":..., "pos":[...]}` 한 줄.
 //!   키 사이는 [`ease`] 로 50 Hz 마다 목표를 옮긴다. 목표–실제 차이 · 부하가 STOP_ERR · STOP_LOAD 를 STOP_N 번 이어 넘으면 그 자리에 서고 남은 키를 버린다.
@@ -83,7 +83,7 @@ pub struct Arm<B: Bus> {
     grip: Mutex<(Phase, VecDeque<u16>)>,
     /// 동작 기록 폴더(없으면 기록하지 않음)와 기록 첫 줄에 넣을 서보 레지스터
     trace: Mutex<(Option<std::path::PathBuf>, Value)>,
-    /// 지금 도는 동작 요청이 실은 hold_id(쥐려는 · 들고 있는 기억 물체 번호)
+    /// 지금 도는 동작 요청이나 아직 문 채 끝난 요청이 실은 hold_id(쥐려는 · 들고 있는 기억 물체 번호)
     hold_id: Mutex<Option<u64>>,
     /// 지금 미는 세기 · 지난 부하 합(ease_off)
     push: Mutex<(f64, f64)>,
@@ -499,6 +499,13 @@ impl<B: Bus + 'static> Arm<B> {
         }
     }
 
+    /// 이제 쥐는 물체의 번호. 번호 없는 요청과 요청이 끝난 뒤에도 물고 있으면 문 것의 번호가 남는다
+    fn carry(&self, id: Option<u64>) {
+        let keep = self.holds();
+        let mut h = self.hold_id.lock().unwrap();
+        *h = id.or(h.filter(|_| keep));
+    }
+
     fn h_state(&self, c: TcpStream) {
         let Ok(mut w) = c.try_clone() else { return };
         for line in BufReader::new(c).lines().map_while(Result::ok) {
@@ -515,7 +522,7 @@ impl<B: Bus + 'static> Arm<B> {
             Some(t) => json!({"pos": self.state_at(t)}),
             None => {
                 let (p, load) = self.cur.lock().unwrap().unwrap_or(([2047; 6], [0; 6]));
-                json!({"pos": p, "load": load})
+                json!({"pos": p, "load": load, "hold": self.holds()})
             }
         };
         if let Some(id) = *self.hold_id.lock().unwrap() {
@@ -540,9 +547,9 @@ impl<B: Bus + 'static> Arm<B> {
                 let _ = w.set_nodelay(true);
                 // 시간 제한은 읽는 소켓에 건다: Windows 에서는 try_clone 한 쪽에 걸면 듣지 않는다
                 let _ = r.get_ref().set_read_timeout(Some(STREAM_WAIT));
-                *self.hold_id.lock().unwrap() = req["hold_id"].as_u64();
+                self.carry(req["hold_id"].as_u64());
                 let res = self.run_stream(&mut r, &mut w);
-                *self.hold_id.lock().unwrap() = None;
+                self.carry(None);
                 let _ = r.get_ref().set_read_timeout(None);
                 self.log(&format!("stream {res}"));
                 if say(&mut w, &res).is_err() {
@@ -560,12 +567,12 @@ impl<B: Bus + 'static> Arm<B> {
                     .collect()
             });
             let off = req["torque_off_end"].as_bool().unwrap_or(false);
-            *self.hold_id.lock().unwrap() = req["hold_id"].as_u64();
+            self.carry(req["hold_id"].as_u64());
             let res = match keys {
                 Some(k) if !k.is_empty() => self.run_keys(&k, off),
                 _ => json!({"ok": false, "why": "keys 없음"}),
             };
-            *self.hold_id.lock().unwrap() = None;
+            self.carry(None);
             self.log(&format!("move {res}"));
             if say(&mut w, &res).is_err() {
                 return;
@@ -652,6 +659,13 @@ mod tests {
         *a.hold_id.lock().unwrap() = Some(6);
         assert_eq!(a.state_answer(&Value::Null)["hold_id"], 6);
         assert_eq!(a.state_answer(&json!({"cmd": "state", "t": 0.0}))["hold_id"], 6);
+        // 요청이 끝나도 물고 있으면 남고, 놓으면 없어진다
+        a.grip.lock().unwrap().0 = Phase::Hold(1400.0);
+        a.carry(None);
+        assert_eq!(a.state_answer(&Value::Null), json!({"pos": vec![2047; 6], "load": vec![0; 6], "hold": true, "hold_id": 6}));
+        a.grip.lock().unwrap().0 = Phase::Free;
+        a.carry(None);
+        assert_eq!(a.state_answer(&Value::Null), json!({"pos": vec![2047; 6], "load": vec![0; 6], "hold": false}));
     }
 
     #[test]

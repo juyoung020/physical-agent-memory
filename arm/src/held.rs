@@ -7,6 +7,7 @@
 //! - 실물 팔: 물체 자세를 모르니 집게가 닫히다 물체에 막혀 멈춘 순간 쥔 자리를 고정한다(물체 중심 = 그때 집게 끝, 축 = 세계 축).
 //!   그 뒤 물체 자세 = 카메라 FK × 쥔 자리. 집게가 더 닫히면(놓침) · 다시 열리면(놓음) 쥠 끝.
 use kin::{M3, Pose, V3};
+use crate::source::Jaw;
 use slam::stream::{GRASP_ANY, Grasp};
 
 /// 지울 상자 여유(m): 물체 상자보다 이만큼 넓게(깊이 모델의 물체 가장자리 번짐 · 물리 접촉 파고듦)
@@ -21,6 +22,11 @@ const REAL_OVER_EMPTY: f64 = 0.0025;
 /// (위에서 출발할 때 2064 → 1861 틱, 부하 56)도 쥠이 되고, 얇은 것(테이프 테두리 · 종이)은 틈이 빈손과 1 mm 도 다르지 않다.
 /// 실물(2026-12-22, 닫기 24 번): 빈손 56–80, 쥠 184–408. 옮기는 동안에는 0 까지 떨어지므로 쥐는 순간에만 쓴다
 const REAL_HOLD_LOAD: f64 = 150.0;
+/// 서보 서버가 물었다고 하면 팔이 움직이는 중이어도 이 부하로 쥠을 본다(배운 정책은 멈추지 않고 집는다). 물고 0.2 초 뒤의 부하는 두 무리로 갈린다:
+/// 실물 기록 150 번 가운데 19 번은 100 까지, 131 번은 112–192 (2026-12-24)
+const BITE_LOAD: f64 = 105.0;
+/// 문 순간: 집게가 지금 각에서 이만큼(rad, 7 틱) 안에 처음 든 때. 신호와 부하는 그 뒤 0.2 초쯤에 오고 그 사이 팔은 이미 든다
+const BITE_NEAR: f64 = 0.0107;
 /// 쥐기 전 닫는 움직임: 최근 REAL_WINDOW_S 초 안에 이만큼 넘게 닫혔어야 함
 const REAL_CLOSING: f64 = 0.2;
 const REAL_WINDOW_S: f64 = 1.5;
@@ -138,21 +144,19 @@ pub fn save_grip_empty(tick: f64, how: &str) -> bool {
 
 /// 실물 팔 쥠 판정(집게 관절각 → 턱 틈). 쥔 동안 쥔 자리(물체 틀 → 집게 몸체 = 카메라)는 고정
 pub struct RealTracker {
-    /// 최근 집게 각 · 팔 관절(시각, rad)
-    hist: std::collections::VecDeque<(f64, f64, [f64; 5])>,
+    /// 최근 집게 각 · 팔 관절(시각, rad) · 그때 카메라와 집게 끝
+    hist: std::collections::VecDeque<(f64, f64, [f64; 5], Pose, Pose)>,
     /// 쥔 자리(물체 → 카메라), 쥔 때 턱 틈(m)과 집게 각(rad)
     held: Option<(Grasp, f64, f64)>,
     /// 집게 각(rad) → 두 패드 틈(m) 표(drive::pad_gaps, 팔 메쉬에서 잰 것), 각 오름차순
     pads: Vec<(f64, f64)>,
-    /// 서보 서버가 실은 hold_id(`pam-arm move` 가 쥐는 기억 물체 번호): 쥐는 순간 있으면 그 번호를 Grasp.id 로(받는 쪽은 GRASP_MEM_ID 비트로 안다)
-    pub hold_id: Option<u64>,
     /// 빈손 닫힘 틱(grip_empty_tick, 부르는 쪽이 갱신)
     pub empty_tick: f64,
 }
 
 impl RealTracker {
     pub fn new(pads: Vec<(f64, f64)>) -> RealTracker {
-        RealTracker { hist: Default::default(), held: None, pads, hold_id: None, empty_tick: kin::GRIP_EMPTY_TICK }
+        RealTracker { hist: Default::default(), held: None, pads, empty_tick: kin::GRIP_EMPTY_TICK }
     }
 
     /// 집게 각 → 턱 틈(m), 표 사이는 곧게
@@ -167,12 +171,12 @@ impl RealTracker {
     }
 
     /// 장면 하나: 시각 t, 관절값 q(rad), 그때 카메라 · 집게 끝 자세. 쥐고 있으면 쥔 물체
-    /// load: 집게 부하(0–1000, 모르면 None)
-    pub fn update(&mut self, t: f64, q: &[f64; 6], load: Option<f64>, cam: &Pose, tcp: &Pose) -> Option<Held> {
+    /// jaw: 서보 서버가 말한 집게. 쥐는 순간 번호가 있으면 Grasp.id 로(받는 쪽은 GRASP_MEM_ID 비트로 안다)
+    pub fn update(&mut self, t: f64, q: &[f64; 6], jaw: &Jaw, cam: &Pose, tcp: &Pose) -> Option<Held> {
         let g = q[5];
         let prev = self.hist.back().map(|x| x.1);
         let arm = [q[0], q[1], q[2], q[3], q[4]];
-        self.hist.push_back((t, g, arm));
+        self.hist.push_back((t, g, arm, *cam, *tcp));
         while self.hist.front().is_some_and(|x| t - x.0 > REAL_WINDOW_S) {
             self.hist.pop_front();
         }
@@ -182,18 +186,20 @@ impl RealTracker {
         // 쥔 각보다 RECLOSE 넘게 더 닫힌 것은 눌린 것이 아니라 새로 닫는 것(허공에서 오므린 것을 쥠으로 본 뒤 진짜로 쥠): 풀고 다시 본다
         let dropped = |w0: f64, g0: f64| g < g0 - RECLOSE || gap < w0 - REAL_DROP.min((w0 - self.gap(kin::GRIP_RAD0)) * REAL_DROP_FRAC) && g <= at(self.empty_tick + DROP_OVER_EMPTY);
         match self.held {
-            Some((_, w0, g0)) if dropped(w0, g0) || gap > w0 + REAL_OPEN => self.held = None,
+            Some((_, w0, g0)) if jaw.bites == Some(false) || dropped(w0, g0) || gap > w0 + REAL_OPEN => self.held = None,
             Some(_) => {}
             None => {
                 let top = self.hist.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
                 let still = prev.is_some_and(|p| (g - p).abs() < REAL_STILL);
                 let arm_still = self.hist.iter().all(|x| (0..5).all(|k| (x.2[k] - arm[k]).abs() < REAL_ARM_STILL));
                 let empty = self.gap(kin::GRIP_RAD0 + (self.empty_tick - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0);
-                if still && arm_still && top - g > REAL_CLOSING && load.map_or(gap > empty + REAL_OVER_EMPTY, |l| l >= REAL_HOLD_LOAD) {
-                    // 물체 틀: 원점 = 지금 집게 끝, 축 = 세계 축
+                let closed = still && arm_still && top - g > REAL_CLOSING && jaw.load.map_or(gap > empty + REAL_OVER_EMPTY, |l| l >= REAL_HOLD_LOAD);
+                if jaw.bites.map_or(closed, |b| b && jaw.load.is_none_or(|l| l >= BITE_LOAD)) {
+                    // 물체 틀: 원점 = 문 순간의 집게 끝, 축 = 세계 축
+                    let (.., cam, tcp) = self.hist.iter().rev().take_while(|x| (x.1 - g).abs() <= BITE_NEAR).last().unwrap();
                     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
                     let mut gr = in_camera(cam, &i3, tcp.p);
-                    gr.id = self.hold_id.and_then(|x| u32::try_from(x).ok()).filter(|&x| x != GRASP_ANY).unwrap_or(GRASP_ANY);
+                    gr.id = jaw.id.and_then(|x| u32::try_from(x).ok()).filter(|&x| x != GRASP_ANY).unwrap_or(GRASP_ANY);
                     self.held = Some((gr, gap, g));
                 }
             }
@@ -238,7 +244,7 @@ mod tests {
         let q = |g: f64| [0.0, 0.0, 0.0, 0.0, 0.0, g];
         let empty = kin::GRIP_RAD0 + (kin::GRIP_EMPTY_TICK - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0;
         for (k, g) in [1.0, 0.5, empty, empty, empty].iter().enumerate() {
-            assert!(tr.update(k as f64 * 0.1, &q(*g), None, &c, &tcp).is_none());
+            assert!(tr.update(k as f64 * 0.1, &q(*g), &Jaw::default(), &c, &tcp).is_none());
         }
     }
 
@@ -250,7 +256,7 @@ mod tests {
         let rad = |tick: f64| kin::GRIP_RAD0 + (tick - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0;
         let run = |ticks: &[f64], load: f64| {
             let mut tr = RealTracker::new(pads.clone());
-            ticks.iter().enumerate().map(|(k, t)| tr.update(k as f64 * 0.1, &[0.0, 0.0, 0.0, 0.0, 0.0, rad(*t)], Some(load), &c, &tcp).is_some()).collect::<Vec<_>>()
+            ticks.iter().enumerate().map(|(k, t)| tr.update(k as f64 * 0.1, &[0.0, 0.0, 0.0, 0.0, 0.0, rad(*t)], &Jaw { load: Some(load), ..Default::default() }, &c, &tcp).is_some()).collect::<Vec<_>>()
         };
         // 쥠 → 들고 가는 동안 유지 → 미끄러져 빈손 틈(1341)이 되면 끝
         assert_eq!(run(&[1855.0, 1600.0, 1360.0, 1360.0, 1359.0, 1361.0, 1341.0], 216.0), [false, false, false, true, true, true, false]);
@@ -265,7 +271,7 @@ mod tests {
         let pads: Vec<(f64, f64)> = (0..=40).map(|k| kin::GRIP_RAD0 + 0.05 * k as f64).map(|a| (a, (a - kin::GRIP_RAD0).to_degrees() * 0.0012)).collect();
         let run = |elbow: f64| {
             let mut tr = RealTracker::new(pads.clone());
-            [2482.0, 2122.0, 1591.0, 1360.0, 1359.0, 1359.0].iter().enumerate().any(|(k, t)| tr.update(k as f64 * 0.2, &[0.0, 0.0, elbow * k as f64 / 5.0, 0.0, 0.0, rad(*t)], Some(192.0), &c, &tcp).is_some())
+            [2482.0, 2122.0, 1591.0, 1360.0, 1359.0, 1359.0].iter().enumerate().any(|(k, t)| tr.update(k as f64 * 0.2, &[0.0, 0.0, elbow * k as f64 / 5.0, 0.0, 0.0, rad(*t)], &Jaw { load: Some(192.0), ..Default::default() }, &c, &tcp).is_some())
         };
         assert!(run(0.025));
         assert!(!run(0.5));
@@ -282,7 +288,7 @@ mod tests {
         let mut t = 0.0;
         let mut step = |tick: f64, load: f64| {
             t += 0.1;
-            tr.update(t, &[0.0, 0.0, 0.0, 0.0, 0.0, rad(tick)], Some(load), &c, &tcp).is_some()
+            tr.update(t, &[0.0, 0.0, 0.0, 0.0, 0.0, rad(tick)], &Jaw { load: Some(load), ..Default::default() }, &c, &tcp).is_some()
         };
         for k in [2212.0, 1939.0, 1581.0, 1383.0, 1383.0] {
             step(k, 400.0);
@@ -294,6 +300,29 @@ mod tests {
         assert!(!step(1341.0, 60.0));
     }
 
+    /// 배운 정책은 팔을 멈추지 않고 집는다(실물 rl on pick 2026-12-24: 90 초 들고 있어도 지도는 몰랐다): 서버가 물었다고 하고 부하가 있으면 쥠,
+    /// 쥔 자리는 문 순간의 것. 빈손으로 닫힌 것은 부하가 작고, 서버가 놓았다고 하면 끝난다
+    #[test]
+    fn a_grasp_on_the_move_is_held_when_the_server_says_so() {
+        let rad = |t: f64| kin::GRIP_RAD0 + (t - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0;
+        let pads: Vec<(f64, f64)> = (0..=40).map(|k| kin::GRIP_RAD0 + 0.05 * k as f64).map(|a| (a, (a - kin::GRIP_RAD0).to_degrees() * 0.0012)).collect();
+        // (집게 틱, 물었나): 닫는 동안에도 문 뒤에도 팔이 돌고, 문 뒤 한 장면에 1 cm 씩 든다
+        let rows = [(2100.0, false), (1700.0, false), (1371.0, false), (1368.0, true), (1368.0, true), (1368.0, true), (1500.0, false)];
+        let run = |load: f64| {
+            let mut tr = RealTracker::new(pads.clone());
+            rows.iter().enumerate().map(|(k, (tick, bites))| {
+                let up = 0.01 * k.saturating_sub(2) as f64;
+                let (mut c, mut tcp) = (cam(), Pose { r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], p: [0.1, 0.0, 0.05] });
+                (c.p[2], tcp.p[2]) = (c.p[2] + up, tcp.p[2] + up);
+                let a = 0.1 * k as f64;
+                tr.update(a, &[a, a, a, 0.0, 0.0, rad(*tick)], &Jaw { load: Some(load), bites: Some(*bites), id: Some(2) }, &c, &tcp).map(|h| (h.grasp.id, (h.grasp.t[11] * 1e3).round()))
+            }).collect::<Vec<_>>()
+        };
+        let on = Some((2, 250.0));
+        assert_eq!(run(128.0), [None, None, None, on, on, on, None]);
+        assert!(run(80.0).iter().all(|h| h.is_none()));
+    }
+
     /// 위에서 출발하며 허공에서 집게를 오므린 것(2064 → 1849)을 쥠으로 보았어도, 그 뒤 진짜로 쥔 테이프(1358)는 그 번호로 새로 쥠
     #[test]
     fn real_grasp_replaces_a_partial_close_in_the_air() {
@@ -303,17 +332,16 @@ mod tests {
         let mut tr = RealTracker::new(pads);
         tr.empty_tick = 1341.0;
         let mut t = 0.0;
-        let mut feed = |tr: &mut RealTracker, tick: f64, load: f64| {
+        let mut feed = |id: Option<u64>, tick: f64, load: f64| {
             t += 0.1;
-            tr.update(t, &[0.0, 0.0, 0.0, 0.0, 0.0, rad(tick)], Some(load), &c, &tcp).map(|h| h.grasp.id)
+            tr.update(t, &[0.0, 0.0, 0.0, 0.0, 0.0, rad(tick)], &Jaw { load: Some(load), id, bites: None }, &c, &tcp).map(|h| h.grasp.id)
         };
         for k in [2064.0, 1950.0, 1861.0, 1861.0, 1861.0] {
-            assert_eq!(feed(&mut tr, k, 56.0), None, "허공에서 오므린 것은 쥠이 아님");
+            assert_eq!(feed(None, k, 56.0), None, "허공에서 오므린 것은 쥠이 아님");
         }
-        tr.hold_id = Some(19);
         let mut last = None;
         for k in [1849.0, 1700.0, 1500.0, 1358.0, 1358.0, 1358.0] {
-            last = feed(&mut tr, k, 208.0);
+            last = feed(Some(19), k, 208.0);
         }
         assert_eq!(last, Some(19));
     }
@@ -328,39 +356,38 @@ mod tests {
         // 열림 → 닫힘(물체에 막혀 0.3 rad 에서 멈춤) → 쥠
         let mut got = vec![];
         for (k, g) in [1.0, 0.8, 0.5, 0.3, 0.3, 0.3].iter().enumerate() {
-            got.push(tr.update(k as f64 * 0.1, &q(*g), None, &c, &tcp).is_some());
+            got.push(tr.update(k as f64 * 0.1, &q(*g), &Jaw::default(), &c, &tcp).is_some());
         }
         assert_eq!(got, [false, false, false, false, true, true]);
-        let h = tr.update(0.6, &q(0.3), None, &c, &tcp).unwrap();
+        let h = tr.update(0.6, &q(0.3), &Jaw::default(), &c, &tcp).unwrap();
         assert_eq!(h.grasp.id, GRASP_ANY);
         assert!((h.grasp.t[11] - 0.25).abs() < 1e-6);
         // 다시 열면 놓음
-        assert!(tr.update(0.7, &q(0.6), None, &c, &tcp).is_none());
-        // 서보 서버가 hold_id 를 실었으면 쥐는 순간 그 번호
-        tr.hold_id = Some(6);
-        let h = (0..6).zip([1.0, 0.8, 0.5, 0.3, 0.3, 0.3]).filter_map(|(k, g)| tr.update(1.0 + k as f64 * 0.1, &q(g), None, &c, &tcp)).last().unwrap();
+        assert!(tr.update(0.7, &q(0.6), &Jaw::default(), &c, &tcp).is_none());
+        // 서보 서버가 번호를 실었으면 쥐는 순간 그 번호
+        let six = Jaw { id: Some(6), ..Default::default() };
+        let h = (0..6).zip([1.0, 0.8, 0.5, 0.3, 0.3, 0.3]).filter_map(|(k, g)| tr.update(1.0 + k as f64 * 0.1, &q(g), &six, &c, &tcp)).last().unwrap();
         assert_eq!(h.grasp.id, 6);
-        tr.hold_id = None;
-        assert_eq!(tr.update(1.6, &q(0.3), None, &c, &tcp).unwrap().grasp.id, 6, "쥔 동안은 쥔 순간 번호 그대로");
-        assert!(tr.update(1.7, &q(0.6), None, &c, &tcp).is_none());
+        assert_eq!(tr.update(1.6, &q(0.3), &Jaw::default(), &c, &tcp).unwrap().grasp.id, 6, "쥔 동안은 쥔 순간 번호 그대로");
+        assert!(tr.update(1.7, &q(0.6), &Jaw::default(), &c, &tcp).is_none());
         // 머그 테(조인 틈 6 mm: 예전 0.1 rad 문턱 안쪽)도 쥠으로 잡는다
         let mut tr = RealTracker::new(pads.clone());
         let rim = -0.1745 + (0.006f64 / 0.0012).to_radians();
         let mut got = false;
         for (k, g) in [1.0, 0.5, rim, rim, rim].iter().enumerate() {
-            got = tr.update(k as f64 * 0.1, &q(*g), None, &c, &tcp).is_some();
+            got = tr.update(k as f64 * 0.1, &q(*g), &Jaw::default(), &c, &tcp).is_some();
         }
         assert!(got && rim < -0.1745 + 0.10);
         // 쉬는 자세로 돌아가며(팔이 움직이는 동안) 집게를 쉬는 틱까지 닫음 → 쥐지 않음(쌍둥이 팔: 들었다 놓친 뒤 집으로 가며 다시 쥠으로 봄)
         let mut tr = RealTracker::new(pads.clone());
         for (k, g) in [1.0, 0.8, 0.5, 0.3, 0.3, 0.3, 0.3].iter().enumerate() {
             let q = [0.05 * k.min(4) as f64, -0.04 * k.min(4) as f64, 0.0, 0.0, 0.0, *g];
-            assert!(tr.update(k as f64 * 0.1, &q, None, &c, &tcp).is_none());
+            assert!(tr.update(k as f64 * 0.1, &q, &Jaw::default(), &c, &tcp).is_none());
         }
         // 빈손으로 끝까지 닫음 → 쥐지 않음
         let mut tr = RealTracker::new(pads);
         for (k, g) in [1.0, 0.5, -0.17, -0.17, -0.17].iter().enumerate() {
-            assert!(tr.update(k as f64 * 0.1, &q(*g), None, &c, &tcp).is_none());
+            assert!(tr.update(k as f64 * 0.1, &q(*g), &Jaw::default(), &c, &tcp).is_none());
         }
     }
 }

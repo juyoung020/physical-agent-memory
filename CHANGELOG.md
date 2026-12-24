@@ -6,7 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
-- First object put on another one by the learned policies on the real arm: a roll of tape on a book, one try. The book had to be put into the map by hand; the map leaves out things wider than the camera's view.
+- First object put on another one by the learned policies on the real arm: a roll of tape on a book, one try.
 - New `rl/place.bin`, trained from the moments when `rl/pick.bin` had just lifted an object, and to let go low: in a simulated copy of a real desk the jaws open at the height of the book instead of 18 mm above it. Both together succeed in 44 % of simulated episodes with the map 1 cm off.
 - `pam-arm look <object> --on <other>`: also answers whether the object stands on the other one, to check a stack after it was put there. Tested on made-up objects; on the real arm only with objects that are not stacked.
 - `pam-arm rl on place <object> --on <other> --go`: picks an object and sets it down on another one with two learned policies, and puts it back when the way there is not clear. Tried on the twin arm only (`docs/rl.md`).
@@ -340,6 +340,11 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- An object grasped by `rl on pick` is held on the map too. The map took it for lying on the desk, because it waited for the arm to stand still while the jaws close; it now takes the word of the servo server.
+- A book or another low, wide thing on the desk gets on the map: a mask cut by three picture borders is kept when it is a flat face 1.5 to 10 cm above the desk.
+- An object set down is found when it lies up to 8 cm from where the hand left it (4 cm before), and is rebuilt when it was carried before the map had seen all of it.
+- The mesh of an object that stands on another one ends at that one's top, not at the desk (a 5 cm roll of tape on a book was 7 cm high).
+- `pam-arm rl … --help` prints the help; `rl back --help` moved the arm.
 - New `place.bin`: in simulation it sets down 38.8 % of the objects it had not seen, the one before 28.5 % under the same conditions, with a third of the time near the motors' limit. `rl on` cannot switch it on yet.
 - New `pick.bin`: it lifts 10 of 16 objects on the slow twin arm where the one before lifted 5, and keeps the jaws shut on walls that are thinner than the map draws them. On the real arm both lifted a roll of white tape in 6 of 6 tries.
 - `twin --slow` was far slower than the real arm and stopped when given the real arm's goals; it now follows all six recorded grasps to the end.

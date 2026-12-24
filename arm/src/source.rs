@@ -198,11 +198,11 @@ impl StateReader {
     }
     /// 서보 틱 6 개와 집게 부하(0–1000, 서버가 안 주면 None)
     pub fn state_load(&mut self) -> std::io::Result<(Vec<f64>, Option<f64>)> {
-        self.state_hold().map(|x| (x.0, x.1))
+        self.state_hold().map(|x| (x.0, x.1.load))
     }
 
-    /// 틱 · 집게 부하와 서보 서버가 실은 hold_id(지금 동작 요청이 쥐는 · 든 기억 물체 번호, 없으면 None)
-    pub fn state_hold(&mut self) -> std::io::Result<(Vec<f64>, Option<f64>, Option<u64>)> {
+    /// 틱과 집게
+    pub fn state_hold(&mut self) -> std::io::Result<(Vec<f64>, Jaw)> {
         const REQ: &[u8] = b"{\"cmd\":\"state\"}\n";
         self.w.write_all(REQ)?;
         loop {
@@ -215,7 +215,7 @@ impl StateReader {
                 continue; // 사건 알림은 건너뜀
             }
             let pos = v["pos"].as_array().ok_or_else(|| std::io::Error::other("no pos"))?;
-            return Ok((pos.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect(), v["load"][5].as_f64(), v["hold_id"].as_u64()));
+            return Ok((pos.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect(), Jaw { load: v["load"][5].as_f64(), bites: v["hold"].as_bool(), id: v["hold_id"].as_u64() }));
         }
     }
 }
@@ -249,6 +249,17 @@ pub fn grab_frame(addr: &str) -> std::io::Result<Grab> {
     Ok((b, pos, depth))
 }
 
+/// 서보 서버가 말한 집게(서버가 주지 않은 값은 None)
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Jaw {
+    /// 부하(0–1000)
+    pub load: Option<f64>,
+    /// 무엇에 막혀 물었나(빈손으로 끝까지 닫힌 것도 참)
+    pub bites: Option<bool>,
+    /// 쥐려는 · 든 기억 물체 번호
+    pub id: Option<u64>,
+}
+
 /// 실시간 입력 상태: 관절값 고리(시각, 틱) + 가장 새 사진(시각, jpg, 번호)
 #[derive(Default)]
 pub struct Live {
@@ -257,10 +268,8 @@ pub struct Live {
     #[allow(clippy::type_complexity)]
     pub frame: Mutex<Option<(f64, Arc<Vec<u8>>, u64, Option<Vec<f64>>, Option<Arc<Vec<u16>>>)>>,
     pub frame_fps: Mutex<f64>,
-    /// 가장 새 집게 부하(0–1000): 쥠 판정(held.rs)
-    pub grip_load: Mutex<Option<f64>>,
-    /// 서보 서버 상태의 hold_id(move 가 쥐는 · 든 기억 물체 번호)
-    pub hold_id: Mutex<Option<u64>>,
+    /// 가장 새 집게: 쥠 판정(held.rs)
+    pub jaw: Mutex<Jaw>,
     pub state_ok: std::sync::atomic::AtomicBool,
 }
 impl Live {
@@ -294,9 +303,8 @@ pub fn start_live(servo: String, camera: String) -> Arc<Live> {
             match StateReader::connect(&servo) {
                 Ok(mut r) => loop {
                     match r.state_hold() {
-                        Ok((p, load, hold)) => {
-                            *l.grip_load.lock().unwrap() = load;
-                            *l.hold_id.lock().unwrap() = hold;
+                        Ok((p, jaw)) => {
+                            *l.jaw.lock().unwrap() = jaw;
                             l.state_ok.store(true, std::sync::atomic::Ordering::Relaxed);
                             let mut q = l.states.lock().unwrap();
                             q.push_back((now(), p));

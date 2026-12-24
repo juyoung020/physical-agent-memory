@@ -383,8 +383,14 @@ fn shape(base: Obj, pts: &[V3], min_pts: usize) -> Obj {
         let mut zs: Vec<f64> = pts.iter().map(|p| p[2]).collect();
         let (u0, u1, v0, v1) = (pct(&mut us, 0.03), pct(&mut us, 0.97), pct(&mut vs, 0.03), pct(&mut vs, 0.97));
         let (uc, vc) = ((u0 + u1) / 2.0, (v0 + v1) / 2.0);
-        // 밑면: 집게가 쥔 물체만 점으로(놓인 물체는 책상)
-        let bottom = if base.state == "held" { pct(&mut zs, 0.05) } else { base.bottom };
+        // 밑면: 쥔 물체는 점으로, 놓인 물체는 메시 밑(지도가 책 위 물체는 책 윗면까지만 짠다. 책상에서 REST_Z 안이면 책상)
+        const REST_Z: f64 = 0.010;
+        let low = base.tris.iter().flatten().map(|p| p[2]).fold(f64::MAX, f64::min);
+        let bottom = match () {
+            _ if base.state == "held" => pct(&mut zs, 0.05),
+            _ if low < f64::MAX && low > kin::DESK_Z + REST_Z => low,
+            _ => base.bottom,
+        };
         let cx = [c * uc - s * vc, s * uc + c * vc];
         let step = (pts.len() / 512).max(1);
         let outline = pts.iter().step_by(step).map(|p| [p[0] - cx[0], p[1] - cx[1]]).collect();
