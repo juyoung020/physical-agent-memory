@@ -56,9 +56,9 @@ const STILL_STREAM: (usize, u16) = (3, 7);
 const PRESS_N: u32 = 6;
 const LAG: f64 = 13.0;
 const SQUEEZE: f64 = 23.0;
-const HOLD_STEP: f64 = 61.0;
+pub(crate) const HOLD_STEP: f64 = 61.0;
 pub const HOLD_FRAC: f64 = 0.7;
-const RELEASE: f64 = 37.0;
+pub(crate) const RELEASE: f64 = 37.0;
 /// 켜질 때, 읽은 집게 − 목표(서보는 GRIP_TICK0 아래의 목표를 거기로 자른다)가 이만큼(틱)을 넘으면 물체를 문 것. 이 차이 × 8 이 부하다.
 /// 실물 기록: 빈손 6–11, 쥠은 하나 빼고 모두 14 위(2026-12-24 의 897 개)
 const ADOPT: f64 = crate::held::SHUT_EMPTY;

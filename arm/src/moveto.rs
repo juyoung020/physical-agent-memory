@@ -1199,7 +1199,7 @@ pub fn rest(v: &[String]) -> Result<(), String> {
 /// 훑기와 쉬기는 집게를 벌리거나 접는다: 든 물체가 있으면 떨어진다
 pub(crate) const HOLDS: &str = "the jaws hold an object: put it down first (pam-arm rl back after a pick)";
 
-/// 다른 명령의 한 단계로 쉬러 가는 길(seq.rs): 관절 s 에서 objs 를 피하는 길 가운데 가장 빨리 닿는 것. 모든 길이 닿으면 GRAZE 만큼 줄인 물체로 다시 보아,
+/// 다른 명령의 한 단계로 쉬러 가는 길(seq.rs): 관절 s 에서 objs 를 HOME_ROOM 만큼 비켜 가는 길 가운데 가장 빨리 닿는 것, 없으면 가장 멀리 비켜 가는 것. 모든 길이 닿으면 GRAZE 만큼 줄인 물체로 다시 보아,
 /// 스치는 길이면 그것을 주고 그래도 닿으면 어느 물체인지 답한다
 pub(crate) fn way_home(robot: &Robot, xml: &Path, check: &mut crate::rl::Check, objs: &[Obj], s: &[f64; 6]) -> Result<Vec<Way>, String> {
     let took = |w: &[Way]| timed(s, w).last().map_or(0.0, |k| k.0);
@@ -1209,9 +1209,31 @@ pub(crate) fn way_home(robot: &Robot, xml: &Path, check: &mut crate::rl::Check, 
     for grip in [rest[5], s[5].min(kin::GRIP_EMPTY_TICK)] {
         let end: [f64; 6] = std::array::from_fn(|i| if i < 5 { rest[i] } else { grip });
         let left = (MIN_S / took(&[("rest", end)])).min(1.0);
-        all.push(vec![("near", std::array::from_fn(|i| end[i] + left * (s[i] - end[i]))), ("rest", end)]);
+        let near = ("near", std::array::from_fn(|i| end[i] + left * (s[i] - end[i])));
+        all.push(vec![near, ("rest", end)]);
+        // 접고 나서 돌거나, 돌고 나서 접는 것: 가장 느린 어깨가 가는 동안 회전은 남는 시간에 하므로 곧장 가는 것만큼 빠르다
+        for f in [0.3, 0.6] {
+            for first in [0.0, 1.0] {
+                all.push(vec![("near", std::array::from_fn(|i| s[i] + if i == 0 { first * (1.0 - left) } else { f * (1.0 - left) } * (end[i] - s[i]))), near, ("rest", end)]);
+            }
+        }
     }
     all.sort_by(|a, b| took(a).total_cmp(&took(b)));
+    // 사이(mm)는 마지막 구간 앞까지만 잰다: 거기서는 책상과 쉬는 자리로 내려앉는다
+    let mut far: Option<(f64, &Vec<Way>)> = None;
+    for w in &all {
+        let full: Vec<Way> = std::iter::once(("start", *s)).chain(w.iter().copied()).collect();
+        let room = check.path(robot, &full[..w.len()], json!({"ok": true}))["clearance_mm"].as_f64().unwrap_or(0.0);
+        if far.is_none_or(|f| room > f.0) && check.path(robot, &full, json!({"ok": true}))["ok"] == true {
+            far = Some((room, w));
+            if room > 1e3 * HOME_ROOM {
+                break;
+            }
+        }
+    }
+    if let Some((_, w)) = far {
+        return Ok(w.clone());
+    }
     let (mut w, mut say) = first_clear(robot, check, s, all.clone());
     if say["touches"].is_string() {
         let less: Vec<Obj> = objs.iter().map(|o| shrunk(o, GRAZE)).collect();
@@ -1225,6 +1247,8 @@ pub(crate) fn way_home(robot: &Robot, xml: &Path, check: &mut crate::rl::Check, 
 
 /// 이만큼(m) 파고드는 것까지는 스치는 것으로 친다: 지도의 물체는 실제보다 몇 mm 크다
 const GRAZE: f64 = 0.008;
+/// 쉬러 가며 물체에서 이만큼(m) 떨어져 간다: 뻗은 팔은 무게로 처져 계획보다 15 mm 쯤 낮게 지난다. 딱 닿지 않는 길로 접던 턱이 방금 놓은 컵을 넘어뜨렸다(가상 팔 8 판에 6 판)
+const HOME_ROOM: f64 = 0.015;
 
 /// 옆면과 윗면을 d(m)만큼 안으로 줄인 물체
 fn shrunk(o: &Obj, d: f64) -> Obj {
@@ -1584,6 +1608,25 @@ mod tests {
 
     fn obj(id: u64, name: &str, c: [f64; 2], len: f64, wid: f64) -> Obj {
         Obj { id, name: name.into(), c, yaw: 0.0, len, wid, top: kin::DESK_Z + 0.05, bottom: kin::DESK_Z, state: "seen".into(), ..Default::default() }
+    }
+
+    /// 놓은 컵 바로 위에서 쉬러 갈 때, 닿지만 않는 길이 아니라 비켜 가는 길을 고른다(곧장 가는 길은 접던 턱이 컵을 친다)
+    #[test]
+    fn the_way_home_keeps_clear_of_a_cup() {
+        let xml = crate::calib::real_xml();
+        let mut r = kin::load(&xml).unwrap();
+        r.apply_calib(&crate::calib::default_path()).unwrap();
+        let r = r.in_model();
+        let ring: Vec<[f64; 2]> = (0..16).map(|k| { let (s, c) = (k as f64 * 0.3927).sin_cos(); [0.045 * c, 0.045 * s] }).collect();
+        let cup = Obj { outline: ring, top: kin::DESK_Z + 0.136, ..obj(1, "cup", [0.237, 0.143], 0.09, 0.09) };
+        let s = [1591.0, 1946.0, 1785.0, 3117.0, 1730.0, 1725.0];
+        let objs = [cup];
+        let mut check = crate::rl::Check::new(&r, &xml, &objs).unwrap();
+        let w = way_home(&r, &xml, &mut check, &objs, &s).unwrap();
+        let room = |w: &[Way], check: &mut crate::rl::Check| { let f: Vec<Way> = std::iter::once(("start", s)).chain(w[..w.len() - 1].iter().copied()).collect(); check.path(&r, &f, json!({"ok": true}))["clearance_mm"].as_f64().unwrap() };
+        let straight = [("rest", REST), ("rest", REST)];
+        let (kept, direct) = (room(&w, &mut check), room(&straight, &mut check));
+        assert!(kept > 1e3 * HOME_ROOM - 0.5 && direct < kept, "{kept} {direct}");
     }
 
     /// 놓은 자리가 화면에 다 들어온다: HOVER 로는 반이 화면 밖이던 테이프 자리도

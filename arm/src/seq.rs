@@ -14,14 +14,17 @@
 //! 이어진 손 단계(go · push · open · close · place)와 그 뒤의 `rest`, 다음 `pick` 이 정책을 켤 자세까지 가는 길은 서보 서버에 한 요청으로 보내 사이에 서지 않는다.
 //! 정책(스트림)과 만나는 곳에서는 팔이 멈추기를 기다리지 않는다. `grab` 뒤에는 쥐었는지 보고 간다.
 //! 옮긴 물체의 새 자리는 여기([`Run::objs`])가 알고 다음 단계에 넘긴다. 지도가 돌고 있으면 놓은 물체를 지도에서도 확인한다([`eyes`]).
+//! 놓기 전에 놓은 뒤를 물리로 돌려 보고, 서지 못할 자리면 옆의 설 수 있는 자리를 고른다([`stand`]).
 //! 단계마다 [`Step`] 하나라, 뒤에 `place` 나 `go` 를 정책으로 바꿔 끼울 때 이 파일의 [`Run::keys`] 만 고치면 된다.
 mod eyes;
+mod stand;
 
 use crate::act::Obj;
 use crate::choose::{Choosing, How};
 use crate::moveto::{UP, Way};
 use crate::motion::{SHORT, SHORT_WHY};
 use eyes::{Eyes, Goal, NEAR, Seen};
+use stand::{Hand, Lab, Rest};
 use crate::source::{ArmAddr, REST, model_q, ticks};
 use kin::{Robot, V3, add, col, mtv, mv, norm, scale, sub};
 use serde_json::{Value, json};
@@ -58,11 +61,24 @@ const TIP: f64 = 0.006;
 /// 놓을 자리 위로 이만큼(m) 떨어져 다가가고, 바닥이 이만큼 떠 있을 때 놓는다
 const OVER: f64 = 0.05;
 const GAP: f64 = 0.003;
-/// 이보다(rad) 기울여 놓으면 넘어질 수 있다
+/// 이보다(rad) 기울여 놓으면 넘어질 수 있다. 손 안의 자세를 알면(물리로 미리 본다, stand.rs) 더 기운 것도 해 본다
 const TILT: f64 = 0.26;
+const TILT_SEEN: f64 = 0.8;
 /// 옆이나 빈 자리에 놓을 때 다른 물체와의 사이, 가장자리에서 안쪽으로 남기는 거리(m)
 const ROOM: f64 = 0.012;
 const EDGE: f64 = 0.02;
+/// 놓은 물체의 윗면 위로 손끝이 이만큼(m) 나온 뒤에 옆으로 간다: 뻗은 어깨는 오르며 12 mm 쯤 처지고, 턱에 기댄 컵의 입은 8 mm 쯤 더 높다
+const CLEAR_TOP: f64 = 0.035;
+/// 시킨 자리에 놓으면 넘어질 때 대신 볼 자리(m): 놓인 것으로 치는 거리(eyes::NEAR) 안에서
+const NUDGE: [V3; 16] = {
+    let (a, b, c, d) = (0.014, 0.01, 0.025, 0.018);
+    [
+        [a, 0.0, 0.0], [-a, 0.0, 0.0], [0.0, a, 0.0], [0.0, -a, 0.0], [b, b, 0.0], [-b, -b, 0.0], [b, -b, 0.0], [-b, b, 0.0],
+        [c, 0.0, 0.0], [-c, 0.0, 0.0], [0.0, c, 0.0], [0.0, -c, 0.0], [d, d, 0.0], [-d, -d, 0.0], [d, -d, 0.0], [-d, d, 0.0],
+    ]
+};
+/// 한꺼번에 돌려 볼 다른 자리의 수
+const OTHERS: usize = 8;
 /// 놓은 뒤 집게를 벌리는 틱. 턱이 옆 물체를 치지 않게 다 벌리지 않는다
 const LET_GO: f64 = 330.0;
 /// 이만큼(틱) 벌어지면 물체에서 떨어진 것이라 물러나기 시작하고, 나머지는 물러나며 벌린다
@@ -267,19 +283,57 @@ pub struct Held {
     grasp: [f64; 6],
     /// 물었을 때의 집게(틱): 놓을 때는 여기서부터 벌린다
     jaw: f64,
+    /// 자세 at 에서, 물체가 똑바로 서 있다면 손의 접근 축이 향할 곳(세계)과, 물체가 지도의 자리에서 돈 각
+    at: [f64; 6],
+    lean: V3,
+    turn: f64,
+    /// 물체의 꼭짓점들(집게 틀). 손 안에서 기운 것을 알 때만([`Held::seen`])
+    pts: Vec<V3>,
 }
 
 impl Held {
     /// 물체 o 를 자세 q(모델 rad)에서 물었다
     fn new(robot: &Robot, o: &Obj, q: [f64; 6], jaw: f64) -> Held {
         let h = robot.tcp(&q);
-        Held { id: o.id, foot: mtv(&h.r, sub([o.c[0], o.c[1], o.bottom], h.p)), grasp: q, jaw }
+        Held { id: o.id, foot: mtv(&h.r, sub([o.c[0], o.c[1], o.bottom], h.p)), grasp: q, jaw, at: q, lean: col(&h.r, 0), turn: 0.0, pts: vec![] }
+    }
+
+    /// 물리로 되풀이해 안, 손 안의 진짜 자세로 고친다
+    fn seen(&mut self, robot: &Robot, h: &Hand) {
+        let g = robot.tcp(&h.q);
+        let mine = |p: V3| mtv(&g.r, sub(p, g.p));
+        // 물체를 똑바로 세우는 가장 작은 돌림
+        let up = col(&h.r, 2);
+        let axis = kin::cross(up, [0.0, 0.0, 1.0]);
+        let l = norm(axis);
+        let right = if l < 1e-6 { [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] } else { kin::axis_angle(scale(axis, 1.0 / l), up[2].clamp(-1.0, 1.0).acos()) };
+        let stood = kin::mm(&right, &h.r);
+        (self.foot, self.at, self.lean) = (mine(h.foot()), h.q, mv(&right, col(&g.r, 0)));
+        (self.turn, self.pts) = (stood[1][0].atan2(stood[0][0]), h.points().into_iter().map(mine).collect());
+    }
+
+    fn tilt(&self) -> f64 {
+        if self.pts.is_empty() { TILT } else { TILT_SEEN }
+    }
+
+    /// 손이 자세 q 에 있을 때 물체의 가장 낮은 점(m)
+    fn lowest(&self, robot: &Robot, q: &[f64; 5]) -> Option<f64> {
+        let h = robot.tcp(&[q[0], q[1], q[2], q[3], q[4], self.at[5]]);
+        self.pts.iter().map(|p| h.p[2] + kin::dot(h.r[2], *p)).min_by(f64::total_cmp)
+    }
+
+    /// 바닥 가운데를 at 에. 손 안에서 기운 물체는 가장 낮은 점이 at 의 높이에 오게 그만큼 든다: 가운데로 맞추면 가장자리가 받침을 누른다
+    fn put(&self, robot: &Robot, at: V3, seed: &[f64; 5]) -> Option<([f64; 5], f64)> {
+        let r = self.put_foot(robot, at, seed)?;
+        match self.lowest(robot, &r.0).map(|z| at[2] - z).filter(|d| *d > 0.002) {
+            Some(d) => self.put_foot(robot, add(at, [0.0, 0.0, d]), &r.0),
+            None => Some(r),
+        }
     }
 
     /// 바닥 가운데를 at(세계)에 두는 팔 자세. 손의 기울기는 되도록 물 때와 같게(물체가 선 채로 내려오게), 손목은 그대로. 답: 자세와 물 때보다 더 기운 각(rad)
-    fn put(&self, robot: &Robot, at: V3, seed: &[f64; 5]) -> Option<([f64; 5], f64)> {
-        let g = self.grasp;
-        let lean = col(&robot.tcp(&g).r, 0);
+    fn put_foot(&self, robot: &Robot, at: V3, seed: &[f64; 5]) -> Option<([f64; 5], f64)> {
+        let (g, lean) = (self.at, self.lean);
         // 회전 관절은 모델에서 왼쪽이 −
         let was = self.over(robot, &g);
         let pan = g[0] + was[1].atan2(was[0]) - at[1].atan2(at[0]);
@@ -321,7 +375,7 @@ struct Run {
     held: Option<Held>,
     /// `close` 로 닫은 채인가: 무엇을 물었는지는 모르지만 `open` 까지 놓지 않는다. 닫기 전의 집게(틱)
     shut: Option<f64>,
-    /// grab 의 몇째 방법(손목 돌림)으로 물까
+    /// grab 의 몇째 방법(손목 돌림)으로 물까 · 놓을 자리의 몇째 것
     way_no: usize,
     /// 마지막으로 푼 grab 의 방법들: 막히면 다음 방법으로 다시 계획할 때 또 풀지 않는다
     bites: Rc<RefCell<Option<(Asked, Bites)>>>,
@@ -366,6 +420,21 @@ impl Run {
             w.push(self.way(name, &q, grip));
         }
         Ok(w)
+    }
+
+    /// 놓은 물체에서 곧게 위로: 손끝이 물체의 윗면(top) 위로 나올 때까지. 덜 오르면 컵 안의 턱이 쉬러 가는 길에 컵을 끌고 간다
+    /// 끝까지 닿지 못하면 닿는 데까지, 늘 오르던 만큼도 못 오르면 Err
+    fn clear_up(&self, from: V3, top: f64, seed: &[f64; 5], grip: f64) -> Result<Vec<Way>, String> {
+        let up = |d: f64| self.line(crate::moveto::GLIDE, from, add(from, [0.0, 0.0, d]), seed, grip);
+        let least = OVER + 0.02;
+        let mut d = (top + CLEAR_TOP - from[2]).max(least);
+        while d > least {
+            if let Ok(w) = up(d) {
+                return Ok(w);
+            }
+            d -= LINE;
+        }
+        up(least)
     }
 
     /// 손 단계 하나의 경유점. 지금 자세(self.at)에서 시작해 끝 자세로 옮겨 놓는다
@@ -429,10 +498,13 @@ impl Run {
                 let all = spots(&self.objs, h.id, s)?;
                 // 닿을 수 있는 자리만 세어 몇째 것
                 let to = match all[..] {
-                    [one] => one,
+                    [one] => match self.way_no {
+                        0 => one,
+                        k => add(one, *NUDGE.get(k - 1).ok_or_else(|| format!("{NO_WAY} to put it there"))?),
+                    },
                     _ => *all
                         .iter()
-                        .filter(|p| h.put(&self.robot, add(**p, [0.0, 0.0, GAP]), &seed).is_some_and(|q| q.1 < TILT) && h.put(&self.robot, add(**p, [0.0, 0.0, OVER]), &seed).is_some())
+                        .filter(|p| h.put(&self.robot, add(**p, [0.0, 0.0, GAP]), &seed).is_some_and(|q| q.1 < h.tilt()) && h.put(&self.robot, add(**p, [0.0, 0.0, OVER]), &seed).is_some())
                         .nth(self.way_no)
                         .ok_or_else(|| format!("{NO_WAY} to put it there"))?,
                 };
@@ -443,26 +515,29 @@ impl Run {
                 let mut seed = seed;
                 if rise > 0.01 {
                     let p = tip(&self.robot, &q0);
-                    w = self.line(crate::moveto::GLIDE, p, add(p, [0.0, 0.0, rise]), &seed, hold)?;
-                    seed = arm_q(&model_q(&self.robot, &w.last().unwrap().1));
+                    // 이미 높이 들어 더 곧게는 못 오르면 오르는 데까지만: 나머지 길은 검사가 본다
+                    w = (0..).map(|k| rise - k as f64 * LINE).take_while(|d| *d > 0.01).find_map(|d| self.line(crate::moveto::GLIDE, p, add(p, [0.0, 0.0, d]), &seed, hold).ok()).unwrap_or_default();
+                    seed = w.last().map_or(seed, |x| arm_q(&model_q(&self.robot, &x.1)));
                 }
                 let over = h.put(&self.robot, add(to, [0.0, 0.0, OVER]), &seed).ok_or_else(far)?.0;
                 let (down, tilt) = h.put(&self.robot, add(to, [0.0, 0.0, GAP]), &over).ok_or_else(far)?;
-                if tilt > TILT {
+                if tilt > h.tilt() {
                     return Err(format!("{}: it would lean by {:.0} degrees", far(), tilt.to_degrees()));
                 }
                 let (open, free) = (h.jaw + LET_GO, h.jaw + LET_FREE);
                 let snug = (h.jaw - READY).max(kin::GRIP_TICK0);
                 let up = arm_q(&model_q(&self.robot, &self.way("", &over, open).1));
                 // 고정 턱은 물체에 붙어 있다: 곧게 위로 빠진다
-                let lift = self.line(crate::moveto::GLIDE, tip(&self.robot, &with(&down)), add(tip(&self.robot, &with(&down)), [0.0, 0.0, OVER + 0.02]), &down, open).unwrap_or_else(|_| vec![self.way("back", &up, open)]);
+                let low = tip(&self.robot, &with(&down));
+                let tall = self.objs.iter().find(|o| o.id == h.id).map_or(0.0, |o| o.top - o.bottom);
+                let lift = self.clear_up(low, to[2] + tall, &down, open).unwrap_or_else(|_| vec![self.way("back", &up, open)]);
                 w.extend([self.way("over", &over, hold), self.way("lower", &down, snug), self.way("open", &down, free)]);
                 w.extend(lift);
                 // 놓은 물체는 이제 거기 있다
                 let to2 = [to[0], to[1]];
                 if let Some(o) = self.objs.iter_mut().find(|o| o.id == h.id) {
                     let dz = to[2] - o.bottom;
-                    *o = o.moved(to2, turn_of(&self.robot, &h.grasp, &with(&down)));
+                    *o = o.moved(to2, h.turn + turn_of(&self.robot, &h.at, &with(&down)));
                     (o.top, o.bottom) = (o.top + dz, o.bottom + dz);
                     o.tris.iter_mut().flatten().for_each(|v| v[2] += dz);
                 }
@@ -497,7 +572,7 @@ impl Run {
                     let foot = h.over(&self.robot, &q0);
                     if let Some(k) = self.objs.iter().position(|o| o.id == h.id) {
                         let d = [foot[0] - self.objs[k].c[0], foot[1] - self.objs[k].c[1]];
-                        let turn = if mate(&self.objs, h.id).is_some() { 0.0 } else { turn_of(&self.robot, &h.grasp, &q0) };
+                        let turn = if mate(&self.objs, h.id).is_some() { 0.0 } else { h.turn + turn_of(&self.robot, &h.at, &q0) };
                         let mate = mate(&self.objs, h.id);
                         for o in self.objs.iter_mut().filter(|o| o.id == h.id || Some(o.id) == mate) {
                             *o = o.moved([o.c[0] + d[0], o.c[1] + d[1]], turn);
@@ -692,6 +767,10 @@ struct Go<'a> {
     check: crate::rl::Check,
     kit: Option<crate::rl::Kit>,
     eyes: Option<Eyes>,
+    /// 물리로 되풀이한, 물체를 든 손([`stand`])
+    hand: Option<Hand>,
+    /// 셈한 물기([`Go::bite`])의 동작 기록들
+    took: Vec<String>,
     /// 여기서 옮긴 물체: 이 시각(Unix s) 뒤에 본 지도만 믿는다
     moved: HashMap<u64, f64>,
     log: Vec<Value>,
@@ -766,6 +845,37 @@ impl Go<'_> {
         r
     }
 
+    /// 물체 id 를 집는 동안 뒤에서 지을 물리. 손잡이는 서랍에 달려 있어 물리에서 따로 들 수 없다
+    fn lab(&self, id: u64, from: [f64; 6]) -> std::thread::JoinHandle<Option<Lab>> {
+        let (robot, xml, objs) = (self.run.robot.clone(), self.xml.to_path_buf(), self.run.objs.clone());
+        std::thread::spawn(move || mate(&objs, id).is_none().then(|| Lab::new(&robot, &xml, &objs, id, &from))?)
+    }
+
+    /// 물체를 문 동작의 기록에서 손 안의 자세를 안다. 답: 지도의 자리로 어림한 것과의 차이(mm), 모르면 None
+    fn feel(&mut self, lab: std::thread::JoinHandle<Option<Lab>>, traces: &[String]) -> Option<f64> {
+        self.hand = lab.join().ok().flatten().and_then(|l| l.replay(traces));
+        let (h, held) = (self.hand.as_ref()?, self.run.held.as_mut()?);
+        let was = held.foot;
+        held.seen(&self.run.robot, h);
+        Some((norm(sub(held.foot, was)) * 1e3).round())
+    }
+
+    /// 물체 id 를 놓는 길들(놓은 뒤의 물체들, 경유점)을 물리로 끝까지. 답: 놓은 물체와 놓으려던 자리. 손 안의 자세를 모르면 None
+    fn fate(&self, id: u64, from: &[f64; 6], ways: &[(&[Obj], &[Way])]) -> Vec<Option<(Rest, V3)>> {
+        let hand = self.hand.as_ref().filter(|h| {
+            let was = ticks(&self.run.robot, &h.q);
+            (0..5).all(|j| (was[j] - from[j]).abs() <= SHORT)
+        });
+        let robot = &self.run.robot;
+        ways.par_iter()
+            .map(|(objs, w)| {
+                let o = objs.iter().find(|o| o.id == id)?;
+                let keys = crate::moveto::timed(from, w);
+                Some((hand?.drop(robot, from, &keys, keys.last()?.0 + crate::motion::TAIL)?, [o.c[0], o.c[1], o.bottom]))
+            })
+            .collect()
+    }
+
     /// 집는다. ready = 이미 집기 시작할 자세로 보내 둔 것
     fn pick(&mut self, n: usize, what: &[String], ready: Option<Pickup>) -> Result<(), Stop> {
         let t = Instant::now();
@@ -777,6 +887,8 @@ impl Go<'_> {
         }
         // 이 자리에서 놓친 방법
         let (mut past, mut ready, mut used): (Vec<Value>, _, Vec<String>) = (vec![], ready, vec![]);
+        // 그 집기의 물체를 물리에 지은 것
+        let mut lab;
         let (o, r, held) = loop {
             let o = self.run.find(&name).map_err(bad)?.clone();
             let go = match ready.take() {
@@ -793,6 +905,7 @@ impl Go<'_> {
                 let why = past.last().and_then(|p| p["why"].as_str()).map(str::to_string);
                 return Err(bad(why.or(go.ready.p.err()).unwrap_or("no way to grasp it was found".into())));
             };
+            lab = self.lab(o.id, go.ready.before.last().map_or(self.run.at, |w| w.1));
             let (mut r, held) = match &way.how {
                 How::Policy => (self.kit.as_ref().unwrap().fly(go.ready), None),
                 How::Bite(w, slid) => self.bite(&pulled(&o, *slid), w).unwrap_or_else(|e| (json!({"ok": false, "why": e}), None)),
@@ -832,7 +945,14 @@ impl Go<'_> {
         if let Some(e) = &self.eyes {
             e.forget(o.id);
         }
-        let mut l = json!({"step": n + 1, "did": "pick", "by": r["by"], "s": secs(t.elapsed().as_secs_f64()), "motion_s": r["s"], "choice": r["choice"]});
+        let texts = match r["trace"].as_str() {
+            Some(p) => std::fs::read_to_string(p).into_iter().collect(),
+            None => std::mem::take(&mut self.took),
+        };
+        let felt = self.feel(lab, &texts);
+        // 그사이 팔은 마지막 목표까지 마저 갔다
+        self.run.at = self.arm.state().map_err(bad)?;
+        let mut l = json!({"step": n + 1, "did": "pick", "by": r["by"], "s": secs(t.elapsed().as_secs_f64()), "motion_s": r["s"], "choice": r["choice"], "shifted_in_hand_mm": felt});
         if !past.is_empty() {
             l["tries"] = json!(past);
         }
@@ -845,14 +965,16 @@ impl Go<'_> {
         let t = Instant::now();
         let end = |why: &str| Ok((json!({"ok": why.is_empty(), "why": why, "s": secs(t.elapsed().as_secs_f64())}), None));
         let (shut, lift) = w.split_at(w.len() - 1);
-        let at = crate::moveto::send_as(&self.arm, shut, &json!({"until_hold": true}), Some(o.id))?.pos;
+        let s = crate::moveto::send_as(&self.arm, shut, &json!({"until_hold": true}), Some(o.id))?;
+        let at = s.pos;
         if crate::held::shut_empty(at[5]) || !crate::rl::in_jaws(&self.arm)? {
             // 온 길로 물러난다
             let open = w[0].1[5];
             crate::moveto::send_as(&self.arm, &[("open", with5(at, open)), ("back", w[w.len() - 5].1)], &json!({"settle": false}), None)?;
             return end("the jaws closed on nothing");
         }
-        crate::moveto::send_as(&self.arm, lift, &json!({"settle": false}), Some(o.id))?;
+        let up = crate::moveto::send_as(&self.arm, lift, &json!({"settle": false}), Some(o.id))?;
+        self.took = vec![s.text, up.text];
         if !crate::rl::in_jaws(&self.arm)? {
             return end("the object slipped out after the lift");
         }
@@ -868,6 +990,7 @@ impl Go<'_> {
         let before: HashMap<u64, [f64; 2]> = self.run.objs.iter().map(|o| (o.id, o.c)).collect();
         // 무는 방법 · 놓을 자리가 막히면 다음 것으로. 답은 첫 까닭
         let many = part.iter().any(|x| matches!(x.1, Step::Grab(_) | Step::Beside(..) | Step::Edge(..) | Step::Free));
+        let before_run = self.run.clone();
         let (mut no, mut w, mut of) = (None, vec![], vec![]);
         for k in 0..if many { 24 } else { 1 } {
             let mut next = Run { way_no: k, ..self.run.clone() };
@@ -882,6 +1005,36 @@ impl Go<'_> {
         }
         if let Some(e) = no {
             return Err(e);
+        }
+        // 놓은 뒤를 미리 본다. 넘어지면 다른 자리들을 한꺼번에 보고 그 가운데 서는 첫 것으로
+        let mut fate = Value::Null;
+        if let (Some(p), Some(h)) = (part.iter().find(|x| puts(x.1)), &held) {
+            let t = Instant::now();
+            let say = |(r, to): &(Rest, V3)| json!({"stands": r.stands(*to), "lean_deg": r.lean.to_degrees().round(), "off_mm": (r.off(*to) * 1e3).round()});
+            if let Some(first) = self.fate(h.id, &from, &[(&self.run.objs, &w)])[0] {
+                fate = say(&first);
+                if !first.0.stands(first.1) {
+                    let mut others = vec![];
+                    for k in self.run.way_no + 1..=NUDGE.len() {
+                        let mut next = Run { way_no: k, ..before_run.clone() };
+                        if let Ok((w, of)) = plan(&mut next, &mut self.check, part, held.as_ref(), &from) {
+                            others.push((next, w, of));
+                        }
+                        if others.len() == OTHERS {
+                            break;
+                        }
+                    }
+                    let ends: Vec<Option<(Rest, V3)>> = self.fate(h.id, &from, &others.iter().map(|x| (&x.0.objs[..], &x.1[..])).collect::<Vec<_>>());
+                    // 자리를 하나로 시켰으면 거기서 NEAR 안에 서야 한다
+                    let exact = matches!(p.1, Step::Place(_) | Step::PlaceOn(_));
+                    let Some((x, end)) = others.into_iter().zip(ends).find_map(|(x, e)| e.filter(|e| e.0.stands(e.1) && !(exact && e.0.off(first.1) > NEAR)).map(|e| (x, e))) else {
+                        return Err((p.0, format!("the held object would not stand there: it ends up leaning by {:.0} degrees, {:.0} mm away, and so it does around it", first.0.lean.to_degrees(), first.0.off(first.1) * 1e3)));
+                    };
+                    (self.run, w, of) = x;
+                    fate = json!({"asked": fate, "taken": say(&end)});
+                }
+                fate["ms"] = json!((t.elapsed().as_secs_f64() * 1e3).round());
+            }
         }
         let grab = matches!(part[part.len() - 1].1, Step::Grab(_));
         let (hand, last) = (w.len(), w[w.len() - 1].1);
@@ -905,10 +1058,13 @@ impl Go<'_> {
             }
             _ => {}
         }
+        let lab = self.run.held.as_ref().filter(|_| grab).map(|h| self.lab(h.id, from));
         let s = crate::moveto::send_as(&self.arm, &w, &how, in_hand(held.as_ref(), self.run.held.as_ref()))
             // 끝에 못 간 것은 마지막 단계의 일이다
             .map_err(|e| (if e.contains(SHORT_WHY) { n + took - 1 } else { n }, e))?;
-        if held.is_some() && lost(&s.text, crate::held::grip_empty_tick()) {
+        // 놓을 곳에 닿은 물체는 턱에서 밀려 올라가기도 한다: 내리기 전까지만 오므라든 것을 본다
+        let low = w[..hand].iter().position(|x| x.0 == "lower").filter(|k| *k > 0).map_or(f64::MAX, |k| s.times[k - 1]);
+        if held.is_some() && lost(&s.text, crate::held::grip_empty_tick(), low) {
             self.run.held = None;
             return Err((n, "the object slipped out of the jaws before it was put down".into()));
         }
@@ -924,6 +1080,11 @@ impl Go<'_> {
         self.run.at = s.pos;
         if let Some(h) = &mut self.run.held {
             h.jaw = s.pos[5];
+        } else {
+            self.hand = None;
+        }
+        if let Some(lab) = lab {
+            self.feel(lab, &[s.text]);
         }
         // 옮겨진 물체. 놓은 것은 지도에서 찾는다
         let let_go = (0..hand).rev().find(|&k| w[k].0 == "open").map_or(s.times[hand - 1], |k| s.times[k]);
@@ -941,7 +1102,11 @@ impl Go<'_> {
         }
         let mut did: Vec<&str> = part.iter().map(|x| word(x.1)).collect();
         did.extend((took > part.len()).then_some("rest"));
-        self.log.push(json!({"steps": [n + 1, n + took], "did": did, "s": secs(t.elapsed().as_secs_f64())}));
+        let mut l = json!({"steps": [n + 1, n + took], "did": did, "s": secs(t.elapsed().as_secs_f64())});
+        if part.iter().any(|x| puts(x.1)) {
+            l["foreseen"] = fate;
+        }
+        self.log.push(l);
         Ok((took, ready))
     }
 
@@ -1097,7 +1262,7 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     }
 
     let check = crate::rl::Check::new(&run.robot, robot_xml, &run.objs)?;
-    let mut g = Go { run, arm, xml: robot_xml, eyes: Eyes::open(&mem), mem, check, kit: None, moved: HashMap::new(), log: vec![], steps: steps.clone() };
+    let mut g = Go { run, arm, xml: robot_xml, eyes: Eyes::open(&mem), hand: None, took: vec![], mem, check, kit: None, moved: HashMap::new(), log: vec![], steps: steps.clone() };
     let r = g.all(&steps);
     let mut out = match r {
         Ok(()) => json!({"ok": true, "holding": g.run.held.is_some()}),
@@ -1146,14 +1311,19 @@ fn in_hand(before: Option<&Held>, after: Option<&Held>) -> Option<u64> {
     after.or(before).map(|h| h.id)
 }
 
-/// 쥔 채 시작한 동작의 기록에서, 벌리기 전에 집게가 빈손 자리까지 닫혔나
-fn lost(trace: &str, empty: f64) -> bool {
+/// 쥔 물체는 이만큼(틱)까지 눌린다. 더 오므라든 집게는 물체가 빠져 빈손으로 닫히는 중이다: 크게 벌려 문 것은 옮기는 동안 빈손 자리까지 다 닫히지 못한다
+/// (가상 팔 100 여 판: 쥔 채로는 111 까지, 빠진 것은 355 부터)
+const SQUASH: f64 = 200.0;
+
+/// 쥔 채 시작한 동작의 기록에서, 벌리기 전에 집게가 빈손 자리까지 닫혔거나, 시각 low 전에 SQUASH 넘게 오므라들었나
+fn lost(trace: &str, empty: f64, low: f64) -> bool {
+    let mut first = None;
     trace
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter_map(|r| Some((r["cmd"][5].as_f64()?, r["read"][5].as_f64()?)))
-        .take_while(|(cmd, read)| cmd < &(read + 30.0))
-        .any(|(_, read)| read <= empty + crate::held::DROP_OVER_EMPTY)
+        .filter_map(|r| Some((r["cmd"][5].as_f64()?, r["read"][5].as_f64()?, r["tr"].as_f64().unwrap_or(0.0))))
+        .take_while(|(cmd, read, _)| cmd < &(read + 30.0))
+        .any(|(_, read, t)| read <= empty + crate::held::DROP_OVER_EMPTY || t < low && read < *first.get_or_insert(read) - SQUASH)
 }
 
 /// 손이 책상 가까이(쉬는 자세처럼) 있나
@@ -1235,6 +1405,62 @@ mod tests {
         assert!(ok("open; rest") && ok("go by 0 0 -40; open; pick O1") && !ok("rest") && !ok("pick O1; open") && !ok("go 200 0 90"));
     }
 
+    /// 놓은 컵에서 손끝이 컵 위로 다 나온 뒤에 옆으로 간다. 낮은 물체에서는 늘 오르던 만큼
+    #[test]
+    fn the_hand_leaves_a_tall_object_before_turning() {
+        for (tall, least) in [(0.03, OVER + 0.02), (0.106, 0.106 + CLEAR_TOP)] {
+            let mut run = Run::new(robot(), vec![Obj { top: kin::DESK_Z + tall, ..cup(1, [0.2, 0.05]) }], UP);
+            pick_like(&mut run, &["O1".into()]).unwrap();
+            // 바닥 가까이를 문 것
+            run.held.as_mut().unwrap().foot = { let h = run.held.as_ref().unwrap(); let g = run.robot.tcp(&h.grasp); mtv(&g.r, sub([0.2, 0.05, tip(&run.robot, &h.grasp)[2] - 0.02], g.p)) };
+            let w = run.keys(&Step::Place([0.2, -0.05])).unwrap();
+            let z = |w: &Way| tip(&run.robot, &model_q(&run.robot, &w.1))[2] - kin::DESK_Z;
+            let (low, end) = (z(w.iter().find(|x| x.0 == "open").unwrap()), z(w.last().unwrap()));
+            assert!(end > least - 0.005 && end - low > OVER + 0.015, "{tall}: {low} {end}");
+        }
+    }
+
+    /// 문 동작을 되풀이해 손 안의 자세를 알고, 상자 가운데에 놓으면 서고 가장자리 밖에 걸치면 넘어지는 것을 미리 안다
+    #[test]
+    fn a_fall_is_foreseen() {
+        let slab = |id, name: &str, c, a: f64, b: f64, tall| Obj { len: a, wid: b, top: kin::DESK_Z + tall, outline: vec![[a / 2.0, b / 2.0], [-a / 2.0, b / 2.0], [-a / 2.0, -b / 2.0], [a / 2.0, -b / 2.0]], ..Obj { name: name.into(), ..cup(id, c) } };
+        let objs = vec![slab(1, "block", [0.22, 0.05], 0.05, 0.03, 0.07), slab(2, "box", [0.22, -0.12], 0.14, 0.14, 0.03)];
+        let mut run = Run::new(robot(), objs.clone(), UP);
+        let mut w = run.keys(&Step::Grab(vec!["O1".into()])).unwrap();
+        w.extend(run.keys(&Step::By([0.0, 0.0, 0.06])).unwrap());
+        // 기록: 집게는 물체의 폭에서 선다
+        let gap = |t: f64| crate::rlgrasp::Hand::of(&run.robot, &model_q(&run.robot, &[2047.0, 2047.0, 2047.0, 2047.0, 2047.0, t])).gap;
+        let jaw = (1333..2700).map(f64::from).find(|&t| gap(t) > 0.03).unwrap();
+        let keys = crate::moveto::timed(&UP, &w);
+        let shut = keys[w.iter().position(|x| x.0 == "close").unwrap()].0;
+        let mut text = json!({"start": UP}).to_string();
+        for i in 0..((keys.last().unwrap().0 + 0.5) / 0.02) as usize {
+            let t = i as f64 * 0.02;
+            let mut g = crate::motion::goal_at(&UP, &keys, t).map(f64::round);
+            let hold = t > shut;
+            if hold {
+                g[5] = g[5].max(jaw - 61.0);
+            }
+            text += &format!("\n{}", json!({"tc": t, "cmd": g, "read": with5(g, g[5].max(jaw)), "grip": if hold { "hold" } else { "free" }}));
+        }
+        let h = Lab::new(&run.robot, &crate::calib::real_xml(), &objs, 1, &UP).unwrap().replay(&[text]).expect("the block is held");
+        let mut held = run.held.clone().unwrap();
+        let was = held.foot;
+        held.seen(&run.robot, &h);
+        assert!(norm(sub(held.foot, was)) < 0.01, "{was:?} {:?}", held.foot);
+        run.held = Some(held);
+        let ends = [[0.22, -0.12], [0.22, -0.12 + 0.07 + 0.012]].map(|c| {
+            let mut run = run.clone();
+            run.objs[1].c = c;
+            let w = run.keys(&Step::PlaceOn(vec!["O2".into()])).unwrap();
+            let keys = crate::moveto::timed(&UP, &w);
+            let o = &run.objs[0];
+            let r = h.drop(&run.robot, &with5(ticks(&run.robot, &h.q), jaw), &keys, keys.last().unwrap().0 + 0.3).unwrap();
+            (r, r.stands([o.c[0], o.c[1], o.bottom]))
+        });
+        assert!(ends[0].1 && !ends[1].1, "{ends:?}");
+    }
+
     /// 말로 준 자리: 옆은 닿지 않게, 가장자리는 윗면 안쪽에, 빈 자리는 모두에게서 떨어져
     #[test]
     fn places_in_words_become_points() {
@@ -1252,7 +1478,8 @@ mod tests {
     /// 하나를 놓고 다른 것을 무는 요청은 새로 무는 것의 번호를 싣는다
     #[test]
     fn a_grab_tells_the_map_what_it_takes() {
-        let h = |id| Held { id, foot: [0.0; 3], grasp: [0.0; 6], jaw: 1500.0 };
+        let r = robot();
+        let h = |id| Held::new(&r, &cup(id, [0.2, 0.0]), [0.0; 6], 1500.0);
         assert_eq!([in_hand(Some(&h(0)), Some(&h(1))), in_hand(None, Some(&h(1))), in_hand(Some(&h(0)), None), in_hand(None, None)], [Some(1), Some(1), Some(0), None]);
     }
 
@@ -1260,8 +1487,12 @@ mod tests {
     #[test]
     fn a_drop_on_the_way_is_noticed() {
         let t = |v: &[(f64, f64)]| v.iter().map(|(c, r)| json!({"cmd": [0, 0, 0, 0, 0, c], "read": [0, 0, 0, 0, 0, r]}).to_string()).collect::<Vec<_>>().join("\n");
-        assert!(!lost(&t(&[(1540.0, 1600.0), (1541.0, 1601.0), (1930.0, 1610.0), (1930.0, 1340.0)]), 1340.0));
-        assert!(lost(&t(&[(1540.0, 1600.0), (1333.0, 1450.0), (1333.0, 1341.0), (1930.0, 1345.0)]), 1340.0));
+        assert!(!lost(&t(&[(1540.0, 1600.0), (1541.0, 1601.0), (1930.0, 1610.0), (1930.0, 1340.0)]), 1340.0, 9.0));
+        assert!(lost(&t(&[(1540.0, 1600.0), (1333.0, 1450.0), (1333.0, 1341.0), (1930.0, 1345.0)]), 1340.0, 9.0));
+        // 크게 벌려 문 것: 빈손 자리까지 닫히기 전에 놓을 때가 와도, 많이 오므라들었으면 빠진 것이다. 눌린 것은 아니다
+        assert!(lost(&t(&[(1939.0, 2000.0), (1649.0, 1710.0), (1930.0, 1710.0)]), 1340.0, 9.0) && !lost(&t(&[(1939.0, 2000.0), (1829.0, 1890.0), (2100.0, 1890.0)]), 1340.0, 9.0));
+        // 다 내려온 뒤에 오므라든 것은 빠뜨린 것이 아니다
+        assert!(!lost(&t(&[(1939.0, 2000.0), (1649.0, 1710.0)]), 1340.0, 0.0));
     }
 
     /// 옮긴 물체는 지도가 옮긴 뒤의 사진으로 다시 볼 때까지 여기서 아는 자리에 있고, 쥔 물체는 지도에 없어도 남는다. 나머지는 지도를 따른다

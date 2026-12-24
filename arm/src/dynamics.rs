@@ -417,6 +417,7 @@ impl Response {
 }
 
 /// 속도 계획의 상태
+#[derive(Clone)]
 pub struct Plan {
     r: Response,
     /// 5 ms 마다의 목표(틱), 앞이 최근

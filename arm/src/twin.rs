@@ -121,7 +121,7 @@ impl TwinBus {
 }
 
 /// 서보 줄의 명령으로 물리를 밟는 것. slow 면 목표를 실물 서보의 속도 계획([`Plan`])으로 거른다
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Stepper {
     slow: Option<Response>,
     /// 지금까지 밟은 단계

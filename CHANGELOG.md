@@ -366,6 +366,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- `pam-arm seq` no longer says `ok` for objects that fell while it set them down: it works out how the object hangs in the hand, tries the set-down in the physics first and takes a place beside when the object would tip over. On the twin arm 51 of 53 objects reported as placed stand where they should, before 41 of 52. Not tried on the real arm yet.
+- After setting down a cup the hand rises clear of it and keeps 15 mm away on the way to rest; before, the jaw could drag it along.
+- `pam-arm seq` notices an object that slipped out of wide open jaws on the way; before, it noticed only when the jaws had closed all the way.
 - `rl on pick` no longer stops beside another object when the jaws are already closing on the target: on the real arm it let go of a tape it had caught.
 - `rl on pick` and `seq` no longer take a thin wall (2 to 3 mm) in the jaws for an empty close: the jaws close to their end, and a grasp is told by how far they stop from there.
 - A servo server that is started again while the arm holds an object knows that it holds it, so `pam-arm rest` no longer drops it; `pam-arm seq "go by 0 0 -40; open; rest"` puts it down. When the gripper servo cannot be read the server does not start. Tried with simulated servos only.
