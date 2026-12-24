@@ -171,7 +171,7 @@ Timing on the desktop while a run plans: 500 physics steps per second of wall ti
 
 ## When the wrist camera's cable catches
 
-Seen on 2026-12-24: after the wrist had turned to 3862 ticks beside a pen, the white USB cable of the camera ran between the jaws and the wrist stopped at 3590 to 3620 on the way back, at every arm pose and jaw opening, the roll load rising evenly from 200 to 1000. What freed it, in steps of 45 to 60 ticks with a look at all six loads after each one:
+Seen on 2026-12-24: after the wrist had turned to 3862 ticks beside a pen, the white USB cable of the camera ran between the jaws and the wrist stopped at 3590 to 3620 on the way back, at every arm pose and jaw opening, the roll load rising evenly from 200 to 1000. The server now stops the arm when that load stays over 450 for ten readings (without a cable in the way it stayed below 432 in some 3,400 recordings; on the way in it had already been at 644). What freed it, in steps of 45 to 60 ticks with a look at all six loads after each one:
 
 1. Raise the arm and bend the wrist back (wrist flex 2600). The roll then passed 3350 with a load of 32 and went back to 2072.
 2. The cable still crossed the picture. With the arm high (`[1877, 1297, 1907, 3109]`) turn the roll to 280 and back to 1004, open the jaws to 2750 and close them again: the cable slid out over the moving jaw.

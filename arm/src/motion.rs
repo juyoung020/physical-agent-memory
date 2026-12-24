@@ -5,7 +5,7 @@
 //!   동작 요청이 `"hold_id"`(쥐려는 · 들고 있는 기억 물체 번호, `pam-arm move`)를 실었으면 그 요청이 도는 동안과 그 뒤 물고 있는 동안 `"hold_id"` 를 함께 준다
 //!   (`--live` 가 쥠 신호에 실어 지도가 그 물체를 든 것으로 잡게).
 //! - 동작 포트: `{"keys":[[t 초, [틱 6]], ...], "torque_off_end": bool}` 한 줄 → 끝나면 `{"ok":..., "pos":[...]}` 한 줄.
-//!   키 사이는 [`ease`] 로 50 Hz 마다 목표를 옮긴다. 목표–실제 차이 · 부하가 STOP_ERR · STOP_LOAD 를 STOP_N 번 이어 넘으면 그 자리에 서고 남은 키를 버린다.
+//!   키 사이는 [`ease`] 로 50 Hz 마다 목표를 옮긴다. 목표–실제 차이 · 부하가 STOP_ERR · STOP_LOAD(손목 돌림 ROLL_LOAD) 를 STOP_N 번 이어 넘으면 그 자리에 서고 남은 키를 버린다.
 //!   집게 실행기는 `pam-arm drive` 와 같은 차례: 닫는 키에서 집게가 막혀 멈추면 23 틱 더 조이고 0.3 s 뒤 토크 상한 70 % 로 쥔다.
 //!   끝에 팔 관절이 0.2 s 동안 3 틱 안으로 멈출 때까지(1.5 s 까지) 기다린다. torque_off_end 면 그 뒤 토크를 끈다(쉬는 자세에서는 끈다).
 //!   스트림: `{"stream": true}` → `{"ok":true,"stream":true}`, 이어서 줄마다 `{"goal":[틱 6]}` → `{"ok":true,"pos":[...],"load":[...],"hold":물었나}`(정책이 50 Hz 로 보낸다, `rl.rs`).
@@ -24,6 +24,9 @@ use std::time::{Duration, Instant};
 const STOP_ERR: f64 = 250.0;
 const STOP_LOAD: u16 = 900;
 const STOP_N: u32 = 10;
+/// 손목 돌림의 부하 문턱: 손목 카메라의 줄이 당기면 서서히 커진다. 기록 3,400 여 개에서 평소에는 이어서 304 까지(한 번 432)였고, 줄이 턱 사이에 끼기
+/// 직전에 644, 낀 뒤 1000 이었다(실물 2026-12-24)
+const ROLL_LOAD: u16 = 450;
 /// 집게 실행기(틱): 닫기 키 = 실제 각보다 CLOSE_KEY 넘게 닫는 키, 이 키에서 MOVED 넘게 닫힌 뒤에만 막힘을 본다(출발 지연을 닿음으로 보지 않게),
 /// STILL(폴링 수, 틱) 안에 멈춰 있고 명령이 LAG 넘게 아래면 닿음 → SQUEEZE 더 조이고 0.3 s 뒤 HOLD_FRAC 토크로 쥔다(명령 = 지금 − HOLD_STEP).
 /// 쥔 각보다 RELEASE 넘게 여는 키면 놓음
@@ -328,14 +331,14 @@ impl<B: Bus + 'static> Arm<B> {
         Some(r)
     }
 
-    /// 목표 g 를 걸고 읽어 충돌 정지를 본다(목표–실제 > STOP_ERR 또는 부하 > STOP_LOAD 가 STOP_N 번 이어짐). 멈췄으면 답 JSON
+    /// 목표 g 를 걸고 읽어 충돌 정지를 본다(목표–실제 > STOP_ERR 또는 부하 > STOP_LOAD, 손목 돌림은 ROLL_LOAD 가 STOP_N 번 이어짐). 멈췄으면 답 JSON
     fn guard(&self, g: &[f64; 6], bad: &mut u32, at: &str, tr: &mut Trace) -> Option<Value> {
         let tc = tr.t();
         self.set_goal(g);
         let (p, l) = self.read_traced(tr, tc, g)?;
         let err = (0..5).map(|i| (g[i] - p[i] as f64).abs()).fold(0.0, f64::max);
         let lmax = l[..5].iter().copied().max().unwrap_or(0);
-        *bad = if err > STOP_ERR || lmax > STOP_LOAD { *bad + 1 } else { 0 };
+        *bad = if err > STOP_ERR || lmax > STOP_LOAD || l[4] > ROLL_LOAD { *bad + 1 } else { 0 };
         if *bad < STOP_N {
             return None;
         }
@@ -620,6 +623,8 @@ mod tests {
         on: bool,
         stuck: Option<usize>,
         block: f64,
+        /// 손목 돌림이 이 틱을 넘으면 줄이 당긴다(부하 600)
+        cable: f64,
         limits: Arc<Mutex<Vec<f64>>>,
     }
     const STEP: f64 = 60.0;
@@ -634,7 +639,7 @@ mod tests {
                 }
                 self.pos[5] = self.pos[5].max(self.block);
             }
-            Some((self.pos.map(|x| x.round() as u16), [0; 6]))
+            Some((self.pos.map(|x| x.round() as u16), [0, 0, 0, 0, if self.pos[4] > self.cable { 600 } else { 0 }, 0]))
         }
         fn sync_goal(&mut self, g: &[u16; 6]) {
             self.goal = g.map(|x| x as f64);
@@ -655,7 +660,7 @@ mod tests {
         let limits = Arc::new(Mutex::new(vec![]));
         let path = std::env::temp_dir().join(format!("pam_motion_{}_{:?}.log", std::process::id(), std::thread::current().id()));
         let log = std::fs::File::create(&path).unwrap();
-        let fake = Fake { pos: [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0], goal: [0.0; 6], on: false, stuck, block, limits: limits.clone() };
+        let fake = Fake { pos: [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0], goal: [0.0; 6], on: false, stuck, block, cable: 3000.0, limits: limits.clone() };
         (Arm::new(fake, log), limits, path)
     }
 
@@ -695,6 +700,16 @@ mod tests {
         let r = a.run_keys(&[(1.0, [2047.0, 1647.0, 2047.0, 2047.0, 2047.0, 2400.0])], false);
         assert_eq!(r["ok"], false, "{r}");
         assert!(r["why"].as_str().unwrap().starts_with("collision stop key 0"), "{r}");
+    }
+
+    /// 줄이 당기기 시작하면 목표를 따라가고 있어도 선다
+    #[test]
+    fn a_pulling_cable_stops_the_wrist() {
+        let k = |r: f64| [2047.0, 2047.0, 2047.0, 2047.0, r, 2400.0];
+        let (a, ..) = arm(None, 0.0);
+        assert_eq!(a.run_keys(&[(1.0, k(2900.0))], false)["ok"], true);
+        let r = a.run_keys(&[(1.5, k(3800.0))], false);
+        assert!(r["ok"] == false && r["pos"][4].as_f64().unwrap() < 3600.0, "{r}");
     }
 
     #[test]

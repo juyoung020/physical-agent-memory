@@ -444,6 +444,7 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     // 놓기는 집기로 시작한다
     let net = weights(if name == "place" { "pick" } else { name })?;
     let mut robot = kin::load(robot_xml)?;
+    robot.limits[4] = kin::ROLL;
     robot.apply_calib(&crate::calib::default_path())?;
     let vol = robot.arm_volume(&robot_xml.parent().unwrap_or(Path::new(".")).join("assets"), -0.012, &["base"])?;
     let mut objs = crate::moveto::live(&mem)?;

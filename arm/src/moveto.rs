@@ -28,10 +28,6 @@ pub const USAGE: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--yaw
 pam-arm sweep [--mem <memory folder>] [--arm host:port] [--go]
 pam-arm rest [--arm host:port]";
 
-/// 손목을 이보다 더 돌리지 않는다(rad, 3300 틱): 3862 틱까지 돌린 뒤 손목 카메라의 USB 줄이 집게에 걸려 3590 에서 되돌아오지 못했다(실물 2026-12-24).
-/// 집게를 반 바퀴 돌려 문 것이 같은 집기라 잃는 것이 적다(지난 키 요청 2,931 번 가운데 34 번이 넘었다)
-const ROLL_MAX: f64 = 1.92;
-
 pub const HELP: &str = "pam-arm move <O<id>|name|x y> --to <x mm> <y mm> [--yaw <deg>] [--grip <x mm> <y mm>] [--mem <memory folder>] [--arm host:port] [--tries n] [--then <object> --to <x> <y> …] [--go]
   move one object of the live map to another place on the desk. Without --go: plan and collision check only, the arm stays still.
   --yaw: the direction its long side ends up in (0 = away from the base, 90 = to the left); without it any turn will do.
@@ -655,7 +651,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     let from = [o.c[0], o.c[1]];
     let arm = ArmAddr::from_args(v, crate::source::REAL_ARM).map_err(usage)?;
     let mut robot = kin::load(robot_xml).map_err(usage)?;
-    robot.limits[4].1 = robot.limits[4].1.min(ROLL_MAX);
+    robot.limits[4].1 = robot.limits[4].1.min(kin::ROLL.1);
     robot.apply_calib(&crate::calib::default_path()).map_err(usage)?;
     // 계획만 할 때 서보 서버가 없으면 쉬는 자세에서 시작하는 것으로 본다
     let (start, start_from) = match arm.state() {
