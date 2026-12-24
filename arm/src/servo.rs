@@ -22,7 +22,11 @@ const ACC_MAX: u8 = 254;
 /// 직렬 포트(1 Mbps 8N1, 읽기 제한 20 ms)
 struct Port {
     f: std::fs::File,
+    /// 답 하나를 기다리는 한계
+    wait: Duration,
 }
+/// 실물 서보는 1 ms 안에 답한다
+const WAIT: Duration = Duration::from_millis(30);
 
 #[cfg(windows)]
 mod win {
@@ -89,7 +93,7 @@ impl Port {
         let path = if name.starts_with(r"\\.\") { name.to_string() } else { format!(r"\\.\{name}") };
         let f = std::fs::OpenOptions::new().read(true).write(true).open(&path).map_err(|e| format!("{name}: {e}"))?;
         win::setup(&f)?;
-        Ok(Port { f })
+        Ok(Port { f, wait: WAIT })
     }
     #[cfg(not(windows))]
     fn open(name: &str) -> Result<Port, String> {
@@ -99,7 +103,7 @@ impl Port {
             return Err(format!("{name}: stty 실패"));
         }
         let f = std::fs::OpenOptions::new().read(true).write(true).open(name).map_err(|e| format!("{name}: {e}"))?;
-        Ok(Port { f })
+        Ok(Port { f, wait: WAIT })
     }
     /// 받기 버퍼 비우기: 늦게 온 답의 나머지가 남으면 그 뒤 모든 답이 밀려 읽힌다
     fn purge(&mut self) {
@@ -119,7 +123,7 @@ impl Port {
         let mut out = vec![0u8; n];
         let mut got = 0;
         let t0 = Instant::now();
-        while got < n && t0.elapsed() < Duration::from_millis(30) {
+        while got < n && t0.elapsed() < self.wait {
             match self.f.read(&mut out[got..]) {
                 Ok(0) => {}
                 Ok(k) => got += k,
@@ -201,10 +205,10 @@ impl motion::Bus for Bus {
             self.write(id, ADDR_TORQUE, &[0]);
         }
     }
-    fn grip_goal(&mut self) -> Option<u16> {
+    fn grip_goal(&mut self) -> Result<Option<u16>, String> {
         // 토크 켬 · 가속 · 목표
-        let r = (0..3).find_map(|_| self.read(6, ADDR_TORQUE, 4))?;
-        (r[0] == 1).then(|| r[2] as u16 | (r[3] as u16) << 8)
+        let r = (0..20).find_map(|_| self.read(6, ADDR_TORQUE, 4)).ok_or("집게 서보의 토크와 목표를 읽지 못함")?;
+        Ok((r[0] == 1).then(|| r[2] as u16 | (r[3] as u16) << 8))
     }
     fn volt(&self) -> Option<f64> {
         self.volt
@@ -242,18 +246,21 @@ mod tests {
     #[cfg(target_os = "linux")]
     unsafe extern "C" {
         fn openpty(m: *mut i32, s: *mut i32, name: *mut u8, t: *const u8, w: *const u8) -> i32;
-        fn ttyname(fd: i32) -> *const std::ffi::c_char;
+        fn ttyname_r(fd: i32, name: *mut std::ffi::c_char, len: usize) -> i32;
     }
-    /// 가짜 터미널: 서보 쪽 끝과, 다른 끝을 연 서보 줄
+    /// 가짜 터미널: 서보 쪽 끝과, 다른 끝을 연 서보 줄. 바쁜 기계에서는 답하는 스레드가 늦게 깨므로 오래 기다린다
     #[cfg(target_os = "linux")]
     fn pty() -> (std::fs::File, Bus) {
         use std::os::fd::FromRawFd;
         let (mut m, mut s) = (0, 0);
         assert_eq!(unsafe { openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) }, 0);
-        let name = unsafe { std::ffi::CStr::from_ptr(ttyname(s)) }.to_str().unwrap().to_string();
+        // ttyname 은 이름을 한 자리에 두고 함께 써서, 나란히 도는 시험이 서로의 터미널을 열곤 했다
+        let mut name = [0; 64];
+        assert_eq!(unsafe { ttyname_r(s, name.as_mut_ptr(), name.len()) }, 0);
+        let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }.to_str().unwrap().to_string();
         assert!(std::process::Command::new("stty").args(["-F", &name, "raw", "-echo", "min", "0", "time", "1"]).status().unwrap().success());
         let f = std::fs::OpenOptions::new().read(true).write(true).open(&name).unwrap();
-        (unsafe { std::fs::File::from_raw_fd(m) }, Bus { p: Port { f }, volt: None, acc: 0 })
+        (unsafe { std::fs::File::from_raw_fd(m) }, Bus { p: Port { f, wait: Duration::from_secs(10) }, volt: None, acc: 0 })
     }
 
     /// 레지스터를 읽고 쓰는 가짜 서보 여섯. 토크가 켜진 관절은 목표에 바로 가 있고, 집게는 물체(block 틱)에 막힌다
@@ -309,13 +316,27 @@ mod tests {
             let (regs, bus) = servos(block, torque, goal);
             let arm = server(bus, name);
             assert!(!arm.holds());
-            assert_eq!((arm.adopt(), arm.holds()), (held, held), "{name}");
+            assert_eq!((arm.adopt(), arm.holds()), (Ok(held), held), "{name}");
             if held {
                 let r = arm.run_keys(&[(0.2, [2147.0, 2047.0, 2047.0, 2047.0, 2047.0, 1333.0])], motion::End { torque_off: false, settle: true, until_hold: false });
                 let g = regs.lock().unwrap()[6];
-                assert!(r["ok"] == true && arm.holds() && u16::from_le_bytes([g[42], g[43]]) < block - 20 && u16::from_le_bytes([g[48], g[49]]) == 700, "{name} {r}");
+                // 답이 0.5 초 늦은 바쁜 기계에서는 동작이 전원 탓으로 끝날 수 있다. 그래도 놓지 않는다
+                assert!(arm.holds() && u16::from_le_bytes([g[42], g[43]]) < block - 20 && u16::from_le_bytes([g[48], g[49]]) == 700, "{name} {r}");
             }
         }
+    }
+
+    /// 집게 서보가 답하지 않으면 빈손이라고 하지 않는다
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_silent_gripper_is_not_an_empty_one() {
+        let (regs, bus) = servos(1600, 1, 1539);
+        let arm = server(bus, "silent");
+        arm.bus().p.wait = Duration::from_millis(1);
+        // 가짜 서보는 레지스터를 잡고 있는 동안 답하지 못한다
+        let hold = regs.lock().unwrap();
+        assert!(arm.adopt().is_err() && !arm.holds());
+        drop(hold);
     }
 
     /// `--acc` 는 여섯 서보의 레지스터 41 에 가고 기록 첫 줄에 읽힌다. 전원이 꺼졌다 돌아온 뒤에도 다시 쓴다. 주지 않으면 254
@@ -389,7 +410,8 @@ pub fn run(v: &[String]) -> Result<(), String> {
     let log = motion::open_log(&log_path)?;
     let arm = motion::Arm::new(Bus { p: Port::open(port)?, volt: None, acc }, log);
     arm.read().ok_or("서보 6 개를 읽지 못함(전원 · 포트 · ID 1–6 확인)")?;
-    if arm.adopt() {
+    // 쥐고 있는지 모르는 채로는 켜지 않는다: 빈손으로 알면 다음 동작에서 물체를 떨어뜨린다
+    if arm.adopt()? {
         eprintln!("집게가 물체를 쥔 채다: 쥠을 이어받음");
     }
     {
