@@ -27,6 +27,16 @@ When the jaws stay shut on nothing for 0.16 s, or close below 1400 ticks and ope
 
 The five real tries of each took turns and only agree with the simulation; they are too few to tell the two apart. In two tries before them, one with each, the roll lay on a white book, the map had mixed the two up, and both closed on nothing.
 
+How much a wrong map costs it, in the simulation it was trained in (2026-12-24, a version with new gripper shapes and servos that is not merged yet; scenes with several objects it had not seen; one grasp, held for 5 s):
+
+| Map | lifted |
+|---|---|
+| right | 79.2 % |
+| place 1 cm off, meshes 3 mm too thick | 77.1 % |
+| place 3 cm off | 56.2 % |
+
+When the map takes two touching objects for one, it lifts 25.3 %. That was measured on other scenes with the gripper shapes before, so it does not compare with the table.
+
 `place.bin` was trained to take over from the `pick.bin` before the present one: 60 % of its episodes start at a moment when that policy had just lifted the object and the arm stands still for up to 0.75 s. Opening the jaws while the object is still high over the other one costs reward. On 15 objects neither had seen, both together pick an object up and leave it at rest on another one in 45.7 % of 4,000 episodes with the map right, and in 43.8 % with the map 1 cm off and meshes drawn 3 mm too thick on each side; at 3 cm with the same thick meshes 22.1 % of 800. `place.bin` alone, picking the object up by itself, reaches 31.8, 29.0 and 13.4 % (800 episodes each).
 
 It can still let go too high. In a simulated copy of a real desk (roll of tape onto a book, toothpaste beside it) half of 512 releases are at the height of the book or lower, but when `rl on` rehearses on the map of that same desk the jaws open 38 mm above it. With three other things around at random places it is 4 to 17 mm. Why the two differ is not known.
