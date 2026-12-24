@@ -484,11 +484,15 @@ fn home_ways() -> Vec<Way> {
     vec![("hover", { let mut h = HOVER; h[4] = UP[4]; h }), ("up", UP), ("rest", { let mut r = REST; r[5] = UP[5]; r })]
 }
 
-/// 옮긴 물체로 볼 것: 새 자리 NEAR 안의 같은 번호, 없으면 같은 이름(지도가 한 물건을 둘로 기억하다 하나로 합치면 다른 번호가 남는다)
-fn arrived<'a>(objs: &'a [Obj], id: u64, name: &str, to: [f64; 2]) -> Option<&'a Obj> {
+/// 옮긴 물체로 볼 것: 새 자리 NEAR 안의 같은 번호, 없으면 같은 이름(지도가 한 물건을 둘로 기억하다 하나로 합치면 다른 번호가 남는다).
+/// 옛 자리(was)에 그대로인 것은 아니다: 45 mm 안으로 옮기면 놓친 물체도, 지도가 아직 새로 보지 못한 것도 새 자리 NEAR 안에 있다
+fn arrived<'a>(objs: &'a [Obj], id: u64, name: &str, was: [f64; 2], to: [f64; 2]) -> Option<&'a Obj> {
     const NEAR: f64 = 0.045;
+    /// 지도의 자리가 틀리는 만큼(ROOM 과 같은 까닭)
+    const SAME: f64 = 0.010;
+    let left = |o: &Obj| (o.c[0] - was[0]).hypot(o.c[1] - was[1]);
     let d = |o: &Obj| (o.c[0] - to[0]).hypot(o.c[1] - to[1]);
-    objs.iter().filter(|o| d(o) < NEAR && (o.id == id || o.name == name)).min_by(|a, b| (a.id != id).cmp(&(b.id != id)).then(d(a).total_cmp(&d(b))))
+    objs.iter().filter(|o| d(o) < NEAR && d(o) < left(o) + SAME && (o.id == id || o.name == name)).min_by(|a, b| (a.id != id).cmp(&(b.id != id)).then(d(a).total_cmp(&d(b))))
 }
 
 /// 옮긴 뒤 지도: 새 자리의 그 물체, 옛 자리에 남은 같은 이름
@@ -496,7 +500,7 @@ fn on_map(mem: &Path, o: &Obj, to: [f64; 2]) -> Value {
     let t0 = Instant::now();
     loop {
         let objs = live(mem).unwrap_or_default();
-        let now = arrived(&objs, o.id, &o.name, to);
+        let now = arrived(&objs, o.id, &o.name, o.c, to);
         if now.is_some() || t0.elapsed().as_secs_f64() > MAP_WAIT {
             let mm = |c: [f64; 2]| c.map(|x| (x * 1e3).round());
             let left: Vec<String> = objs.iter().filter(|b| (b.id == o.id || b.name == o.name) && (b.c[0] - o.c[0]).hypot(b.c[1] - o.c[1]) < TWIN).map(|b| format!("O{} {}", b.id, b.name)).collect();
@@ -1647,9 +1651,12 @@ mod tests {
     #[test]
     fn arrived_takes_the_same_name_when_the_id_was_merged() {
         let o = [obj(29, "tape", [0.373, 0.163], 0.08, 0.08), obj(5, "tube", [0.36, 0.16], 0.08, 0.08)];
-        assert_eq!(arrived(&o, 23, "tape", [0.364, 0.160]).unwrap().id, 29);
-        assert!(arrived(&o, 23, "tape", [0.24, 0.063]).is_none());
-        assert!(arrived(&o[1..], 23, "tape", [0.364, 0.160]).is_none());
+        assert_eq!(arrived(&o, 23, "tape", [0.2, 0.0], [0.364, 0.160]).unwrap().id, 29);
+        assert!(arrived(&o, 23, "tape", [0.2, 0.0], [0.24, 0.063]).is_none());
+        assert!(arrived(&o[1..], 23, "tape", [0.2, 0.0], [0.364, 0.160]).is_none());
+        // 30 mm 옮기기: 옛 자리에 그대로면 간 것이 아니고, 새 자리 둘레면 간 것이다. 제자리에서 돌리기는 자리가 같다
+        let at = |x: f64, to: f64| arrived(&[obj(23, "tape", [x, 0.0], 0.08, 0.08)], 23, "tape", [0.25, 0.0], [to, 0.0]).is_some();
+        assert!(!at(0.25, 0.28) && !at(0.255, 0.28) && at(0.272, 0.28) && at(0.29, 0.28) && at(0.253, 0.25));
     }
 
     #[test]
