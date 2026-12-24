@@ -354,6 +354,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- `pam-arm move` checks its way to the look and rest poses against the map after a missed grasp: it went there unchecked.
 - `pam-arm seq` tells the live map which object `grab` takes: it sent none, or the one it had just put down.
 - `pam-arm seq` can place an object that was picked at the second or third try, and checks the way with it where it was caught.
 - `pam-arm rl back` and `seq` take the last grasp of a pick as the place where the object was caught, not an earlier touch.

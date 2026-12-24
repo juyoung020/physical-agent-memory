@@ -479,6 +479,16 @@ fn after_ways(look: [f64; 6]) -> Vec<Way> {
     w
 }
 
+/// 자세 pre 에서 볼 자세 q 로 가서 머무는 길: 곧장, 막히면 HOVER 를 거쳐. 둘 다 닿으면 None
+fn look_ways(robot: &Robot, check: &mut crate::rl::Check, pre: &[f64; 6], q: [f64; 6]) -> Option<Vec<Way>> {
+    let mut high = HOVER;
+    (high[4], high[5]) = (pre[4], pre[5]);
+    [vec![], vec![("hover", high)]].into_iter().map(|w| w.into_iter().chain([("look", q), ("look", q)]).collect::<Vec<Way>>()).find(|w| {
+        let full: Vec<Way> = std::iter::once(("start", *pre)).chain(w.iter().copied()).collect();
+        check.path(robot, &full, json!({"ok": true}))["ok"] == true
+    })
+}
+
 /// 쉬러 가는 길. HOVER 의 자리를 지나되 손목 돌림은 쉴 때 것으로(돌렸다 되돌리지 않음)
 fn home_ways() -> Vec<Way> {
     vec![("hover", { let mut h = HOVER; h[4] = UP[4]; h }), ("up", UP), ("rest", { let mut r = REST; r[5] = UP[5]; r })]
@@ -940,18 +950,19 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     let missed = |at: &str, why: String| -> Value {
         let mut open = w[k(at)].1;
         open[5] = w[k("pre")].1[5];
-        let mut b = vec![("open", open), ("pre", w[k("pre")].1)];
-        if after.again {
+        let pre = w[k("pre")].1;
+        // 볼 자세까지의 길은 계획에 없었다: 지도의 물체들과 견주어 본다. 막히면 보지 않고 쉬러 간다
+        let see = after.again.then(|| {
             // 밀렸을 수 있으니 둘레까지 보이게
-            let q = crate::look::from_here(&robot, &w[k("pre")].1, o, &things).unwrap_or_else(|| look_at(&robot, from, o.len.max(o.wid) / 2.0 + 0.02));
-            b.extend([("look", q), ("look", q)]);
-        } else {
-            b.extend(home_ways());
-        }
-        if let Err(e) = send(&arm, &b, !after.again, None) {
+            let q = crate::look::from_here(&robot, &pre, o, &things).unwrap_or_else(|| look_at(&robot, from, o.len.max(o.wid) / 2.0 + 0.02));
+            crate::rl::Check::new(&robot, robot_xml, &objs).ok().and_then(|mut c| look_ways(&robot, &mut c, &pre, q))
+        }).flatten();
+        let again = see.is_some();
+        let b: Vec<Way> = [("open", open), ("pre", pre)].into_iter().chain(see.into_iter().flatten()).collect();
+        if let Err(e) = send(&arm, &b, false, None).and_then(|_| if again { Ok(()) } else { rest_arm(v).map(drop) }) {
             return stop("home", e);
         }
-        if after.again {
+        if again {
             let mut e = fail("grasp", why, "");
             e["looking"] = json!({"id": o.id, "name": o.name, "from": from, "since": crate::source::now() - LOOK_SEEN});
             return e;
@@ -1669,6 +1680,24 @@ mod tests {
         o.top = tip[2] + 0.02;
         let r = run(&[o]);
         assert!(r["way"] != 0 && r["touches"].is_null(), "{r}");
+    }
+
+    /// 헛집은 뒤 볼 자세로 가는 길에 물체가 서 있으면 돌아가거나(HOVER) 가지 않는다
+    #[test]
+    fn a_look_after_a_miss_does_not_go_through_things() {
+        let xml = kin::robot_xml();
+        let robot = kin::load(&xml).unwrap();
+        // 받침대에서 같은 높이로 옆으로 돈다
+        let (pre, q) = ([1700.0, 1900.0, 2100.0, 3000.0, 2072.0, 2100.0], [2400.0, 1900.0, 2100.0, 3000.0, 2072.0, 2100.0]);
+        let mid = robot.tcp(&model_q(&robot, &std::array::from_fn(|i| 0.5 * (pre[i] + q[i])))).p;
+        let post = |tall: f64| {
+            let v = |i: usize| [mid[0] + 0.03 * (i & 1) as f64 - 0.015, mid[1] + 0.03 * (i >> 1 & 1) as f64 - 0.015, kin::DESK_Z + tall * (i >> 2) as f64];
+            let faces = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+            Obj { top: kin::DESK_Z + tall, tris: faces.iter().flat_map(|f| [[v(f[0]), v(f[1]), v(f[2])], [v(f[0]), v(f[2]), v(f[3])]]).collect(), ..obj(1, "post", [mid[0], mid[1]], 0.03, 0.03) }
+        };
+        let go = |objs: &[Obj]| look_ways(&robot, &mut crate::rl::Check::new(&robot, &xml, objs).unwrap(), &pre, q).map(|w| w.len());
+        let level = mid[2] - kin::DESK_Z;
+        assert_eq!((go(&[]), go(&[post(level + 0.01)]), go(&[post(0.40)])), (Some(2), Some(3), None));
     }
 
     #[test]
