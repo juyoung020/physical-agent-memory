@@ -19,6 +19,7 @@ mod eyes;
 
 use crate::act::Obj;
 use crate::moveto::{UP, Way};
+use crate::motion::{SHORT, SHORT_WHY};
 use eyes::{Eyes, Goal, NEAR, Seen};
 use crate::source::{ArmAddr, REST, model_q, ticks};
 use kin::{Robot, V3, add, col, mtv, mv, norm, scale, sub};
@@ -82,8 +83,6 @@ const GRAB_NEAR: f64 = 0.005;
 const NO_WAY: &str = "there is no other way";
 /// 곧은 길의 토막(m)
 const LINE: f64 = 0.02;
-/// 관절이 서보에서 이만큼(틱) 넘게 모자라면 무엇에 막혀 못 간 것
-const SHORT: f64 = 60.0;
 /// 지나가는 경유점은 그 시각부터 이만큼(s) 안에 가장 가까웠던 때로 본다: 길을 섞는 창 + 서보의 늦음
 const PASS: f64 = 0.5;
 /// 놓는 키가 끝난 뒤 이만큼(s)부터 찍힌 사진으로 놓은 자리를 확인한다: 턱은 키보다 늦게 열린다
@@ -862,7 +861,9 @@ impl Go<'_> {
             }
             _ => {}
         }
-        let s = crate::moveto::send_as(&self.arm, &w, &how, in_hand(held.as_ref(), self.run.held.as_ref())).map_err(|e| (n, e))?;
+        let s = crate::moveto::send_as(&self.arm, &w, &how, in_hand(held.as_ref(), self.run.held.as_ref()))
+            // 끝에 못 간 것은 마지막 단계의 일이다
+            .map_err(|e| (if e.contains(SHORT_WHY) { n + took - 1 } else { n }, e))?;
         if held.is_some() && lost(&s.text, crate::held::grip_empty_tick()) {
             self.run.held = None;
             return Err((n, "the object slipped out of the jaws before it was put down".into()));
