@@ -1,10 +1,10 @@
-// 텐서 코어 GEMM · 3×3 conv(암묵 GEMM). 블록 타일 BM × BN × 32, 8 워프, cp.async 4 단 파이프라인, ldmatrix + mma.sync.
+// 텐서 코어 GEMM · 3×3 conv(암묵 GEMM). 블록 타일 BM × BN × 32, 8 워프, cp.async 3 단 파이프라인, ldmatrix + mma.sync.
 #include "gemm.cuh"
 
 namespace pam {
 namespace {
 
-constexpr int BK = 32, LDS = BK + 8, STAGES = 4, NT = 256;
+constexpr int BK = 32, LDS = BK + 8, STAGES = 3, NT = 256;
 
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return uint32_t(__cvta_generic_to_shared(p)); }
 __device__ __forceinline__ void cp_async16(void* s, const void* g, bool pred) {
@@ -218,7 +218,6 @@ __global__ void __launch_bounds__(NT) k_gemm(LoadA la, const half* __restrict__ 
             }
 }
 
-int g_sms = 0;
 template <int BM, int BN, bool CONV, bool A16>
 void launch2(const LoadA& la, const half* W, int ldw, int N, const Epi& e, cudaStream_t st) {
     static bool attr = false;
@@ -237,20 +236,11 @@ void launch(const LoadA& la, const half* W, int ldw, int N, const Epi& e, cudaSt
     else
         launch2<BM, BN, CONV, false>(la, W, ldw, N, e, st);
 }
+// 타일 128 × 64: 레지스터 · 공유 메모리(46 KB)가 SM 마다 블록 둘이 들어가는 크기라, 한 블록이 읽기 · 장벽을 기다릴 때 다른 블록이 곱한다
 template <bool CONV>
 void dispatch(const LoadA& la, const half* W, int ldw, int N, const Epi& e, cudaStream_t st) {
-    if (!g_sms) {
-        int dev = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&g_sms, cudaDevAttrMultiProcessorCount, dev);
-    }
     if (N <= 32) return launch<128, 32, CONV>(la, W, ldw, N, e, st);
-    if (N <= 64) return launch<128, 64, CONV>(la, W, ldw, N, e, st);
-    const int64_t blocks128 = int64_t(cdiv(N, 128)) * cdiv(la.M, 128);
-    if (blocks128 >= 2 * g_sms)
-        launch<128, 128, CONV>(la, W, ldw, N, e, st);
-    else
-        launch<64, 128, CONV>(la, W, ldw, N, e, st);
+    launch<128, 64, CONV>(la, W, ldw, N, e, st);
 }
 
 }  // namespace

@@ -56,7 +56,7 @@ Timing (RTX 5070 Ti, 640 × 480, 9 prompts): from features 150–330 ms per fram
 
 Every 20 keyframes and at the end `ondevice` logs the mean time per keyframe of each stage: RADIO (backbone and adaptor heads, GPU time), SAM 3 (image side, point decoding, NMS and the kept masks at photo size), names and identity. `sam3_run` prints the SAM 3 split per frame and `vit_dump` the RADIO split.
 
-Time per photo on an RTX 3060 (640 × 480, 3 photos of `sms2`, 5 runs each, medians of two sittings), measured while the live server segments on the same GPU, which about doubles every number: RADIO 1021 ms (backbone 873, adaptor heads 150), SAM 3 746 ms (image side 40, 1024-point decoding 689, NMS and masks 14). Without interruption the GPU work of SAM 3 adds up to about 0.3 s (the shortest run of every kernel, from an `nsys` trace).
+Time per photo on an RTX 3060 (640 × 480, 3 photos of `sms2`, 5 runs each, median), measured while the live server segments on the same GPU, which about doubles every number: RADIO 857 ms (backbone 763, adaptor heads 101), SAM 3 715 ms (image side 43, 1024-point decoding 664, NMS and masks 14). Without interruption the GPU work of SAM 3 adds up to about 0.3 s (the shortest run of every kernel, from an `nsys` trace).
 
 ### Point grid size
 
@@ -72,7 +72,7 @@ The 10 marked wrist frames above, C-RADIOv4 `sam3` features from PAM's own RADIO
 
 On the marked frames 16 × 16 finds the same objects as 32 × 32 and drops background pieces; on the four desk recordings it loses three real objects (a second battery pack, a small LED device, and the calculator, which joins the notebook next to it). A second pass at 32 × 32 spacing inside the masks whose box is longer than 35 % of the photo width adds 180–550 points and 60–180 ms a keyframe and keeps the calculator joined; the full second pass (also inside low-score masks and outside every mask, 1276 points, 430 ms) separates it. Two other ways to spend fewer points, measured on the official reference features, match a uniform grid of the same size at extra cost, so the grid stays uniform: skipping grid points inside an already kept mask (32 × 32 processed coarse to fine: 489 points, 20/24, best IoU 0.691) and points at the centres of SLIC clusters of the SAM 3 image embedding (256 points: 20/24, best IoU 0.709; 529 points: 20/24, 0.722).
 
-RADIO at 1152², same GPU, idle: 114 ms a frame (GPU: backbone 98 ms, the three adaptor heads and their copies to the host 16 ms; fp16 accumulation, [docs/identity.md](identity.md)). RADIO at 1024² or 896² with the `sam3` features resized to 72 × 72 is faster (115 · 83 ms with fp32 accumulation) but finds 16/24 and 15/24 marked objects. The backbone patch tokens (24 MB) go to the host only when `Vit::raw` asks for them.
+RADIO at 1024² or 896² with the `sam3` features resized to 72 × 72 is faster (the time falls with the number of patches) but finds 16/24 and 15/24 marked objects.
 
 ### Point-grid kernels
 
@@ -83,7 +83,7 @@ The grid has its own decoder, `Net::points_image` (once per photo) and `Net::poi
 - **Masks only where they can be kept.** The predicted IoU comes from the tokens alone, before the upscaling. `k_gate` lists the points with a mask above the IoU threshold on the GPU, and only those are upscaled (766–919 of 1024 on 18 desk photos).
 - **Upscaling in two kernels.** The first 2× step does skip, LayerNorm and GELU in its epilogue (`k_up1`); the second dots each output pixel's 32 channels with the hypernetwork vectors and writes the three masks (`k_up2_mask`).
 - **One wait per photo.** All batches are queued; predicted IoU and stability counts come to the host once. The kept masks are decoded again instead of storing every candidate.
-- Blocks that read a table shared by all points (T, first-layer input, skip features) run next to each other, so the table comes from the L2 cache. All these kernels except `k_look` accumulate products in fp16 over 32 terms and add those sums in fp32; GeForce tensor cores do that at twice the fp32-accumulate rate.
+- Blocks that read a table shared by all points (T, first-layer input, skip features) run next to each other, so the table comes from the L2 cache. The tiles are small enough for two blocks per SM. All these kernels except `k_look` accumulate products in fp16 over 32 terms and add those sums in fp32; GeForce tensor cores do that at twice the fp32-accumulate rate.
 
 ### Comparing two versions
 

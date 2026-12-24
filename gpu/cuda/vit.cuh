@@ -9,12 +9,13 @@ namespace vit {
 
 using half = __half;
 
-// ---- 융합 주의(FA2 식, mma.sync): 블록 = 128 질의 × 머리 하나. 토큰 N 개가 서로 다 본다.
-// Q · K · V [머리][N][D](D = 16 의 배수, 모델 머리 차원보다 큰 자리는 0), 출력 O 의 행 간격 ldo · 머리 자리 h · hd(앞 hd 차원만 씀)
-constexpr int FQ = 128, FKV = 64, FW = 8;
+// ---- 융합 주의(FA2 식, mma.sync): 블록 = 96 질의(워프 6) × 머리 하나, 레지스터 · 공유 메모리가 SM 마다 블록 둘이 들어가는 크기. 토큰 N 개가 서로 다 본다.
+// QKV [N][3 · ldo](행마다 Q · K · V 를 이어 놓은 투영 결과, 머리 h = 각각의 h · hd 칸부터 hd 칸, hd 는 8 의 배수)를 바로 읽고, 공유 메모리에서만
+// D(16 의 배수)로 0 채움. 출력 O [N][ldo] 의 머리 자리 h · hd
+constexpr int FQ = 96, FKV = 64, FW = 6;
 template <int D>
 constexpr int fsm() {
-    return (FQ + 4 * FKV) * (D + 8) * int(sizeof(half));
+    return 4 * FKV * (D + 8) * int(sizeof(half));
 }
 __device__ __forceinline__ uint32_t s_u32(const void* p) { return uint32_t(__cvta_generic_to_shared(p)); }
 __device__ __forceinline__ void cpa16(void* s, const void* g, bool pred) {
@@ -39,38 +40,45 @@ __device__ __forceinline__ uint32_t pack2(float a, float b) {
 }
 
 // 곱 누적은 f16(GeForce 텐서 코어에서 f32 누적의 두 배 속도): Q·Kᵀ 는 f16 로 누적해 f32 로, P·V 는 키 묶음(64)마다 f16 로 누적해 f32 출력에 더함
-template <int D>
-__global__ void __launch_bounds__(FW * 32) k_flash(const half* __restrict__ Q, const half* __restrict__ K, const half* __restrict__ V, half* __restrict__ O, int N, int ldo, int hd, float sl2) {
-    constexpr int LD = D + 8, KD = D / 16, ND = D / 8, CH = D / 8;
+template <int D, int HDIM>
+__global__ void __launch_bounds__(FW * 32) k_flash(const half* __restrict__ QKV, half* __restrict__ O, int N, int ldo, float sl2) {
+    constexpr int LD = D + 8, KD = D / 16, ND = D / 8, hd = HDIM, CH = hd / 8;
     extern __shared__ __align__(16) unsigned char smraw[];
     half* sQ = reinterpret_cast<half*>(smraw);
-    half* sK = sQ + FQ * LD;
+    half* sK = sQ;  // Q 는 레지스터로 옮긴 뒤 K 자리를 비워 줌
     half* sV = sK + 2 * FKV * LD;
     const int h = blockIdx.y, q0 = blockIdx.x * FQ;
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    const half* Qb = Q + int64_t(h) * N * D;
-    const half* Kb = K + int64_t(h) * N * D;
-    const half* Vb = V + int64_t(h) * N * D;
+    const int64_t ld = 3 * int64_t(ldo);
+    const half* Qb = QKV + h * hd;
+    const half* Kb = Qb + ldo;
+    const half* Vb = Kb + ldo;
+    // 0 채움 칸(hd .. D)은 한 번만: 뒤의 타일 읽기가 건드리지 않음
+    for (int i = tid; i < 4 * FKV * (D - hd); i += FW * 32) sQ[i / (D - hd) * LD + hd + i % (D - hd)] = __float2half_rn(0.f);
     for (int i = tid; i < FQ * CH; i += FW * 32) {
         const int r = i / CH, c = (i % CH) * 8;
         const bool ok = q0 + r < N;
-        cpa16(sQ + r * LD + c, ok ? Qb + int64_t(q0 + r) * D + c : Qb, ok);
+        cpa16(sQ + r * LD + c, ok ? Qb + (q0 + r) * ld + c : Qb, ok);
     }
     auto load_kv = [&](int buf, int k0) {
         for (int i = tid; i < FKV * CH; i += FW * 32) {
             const int r = i / CH, c = (i % CH) * 8;
             const bool ok = k0 + r < N;
-            cpa16(sK + (buf * FKV + r) * LD + c, ok ? Kb + int64_t(k0 + r) * D + c : Kb, ok);
-            cpa16(sV + (buf * FKV + r) * LD + c, ok ? Vb + int64_t(k0 + r) * D + c : Vb, ok);
+            cpa16(sK + (buf * FKV + r) * LD + c, ok ? Kb + (k0 + r) * ld + c : Kb, ok);
+            cpa16(sV + (buf * FKV + r) * LD + c, ok ? Vb + (k0 + r) * ld + c : Vb, ok);
         }
     };
-    load_kv(0, 0);
     asm volatile("cp.async.commit_group;\n" ::);
     asm volatile("cp.async.wait_group 0;\n" ::);
     __syncthreads();
     uint32_t qf[KD][4];
 #pragma unroll
     for (int kk = 0; kk < KD; ++kk) ldsm4(qf[kk], sQ + (w * 16 + (lane & 15)) * LD + kk * 16 + (lane >> 4) * 8);
+    __syncthreads();
+    load_kv(0, 0);
+    asm volatile("cp.async.commit_group;\n" ::);
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
     float o[ND][4];
 #pragma unroll
     for (int j = 0; j < ND; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;

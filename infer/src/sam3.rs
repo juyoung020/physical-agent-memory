@@ -151,9 +151,13 @@ impl Sam3 {
     /// 글 없이 모두 분할(공식 SAM1 과제 + SAM 2 자동 마스크 생성기의 점 격자): 등뼈 특징([`FEAT`] 개) → 마스크(`score` = 예측 IoU, `prompt` = 0)
     pub fn everything(&mut self, feat: &[f32], w: usize, h: usize, a: &Amg) -> Result<Vec<Instance>, String> {
         assert_eq!(feat.len(), FEAT);
+        self.everything_dev(feat.as_ptr(), w, h, a)
+    }
+    /// [`Sam3::everything`] 과 같고 특징이 GPU 에 있음(`gpu::vit::Vit::head_dev("sam3")`, [`FEAT`] 개): 호스트를 거치지 않음
+    pub fn everything_dev(&mut self, feat: *const f32, w: usize, h: usize, a: &Amg) -> Result<Vec<Instance>, String> {
         let (mut out, mut n) = (std::ptr::null_mut(), 0);
         let r = unsafe {
-            sam3_everything(self.c, feat.as_ptr(), w as c_int, h as c_int, a.points_per_side as c_int, a.pred_iou_thresh, a.stability_thresh, a.box_nms_thresh, &mut out, &mut n)
+            sam3_everything(self.c, feat, w as c_int, h as c_int, a.points_per_side as c_int, a.pred_iou_thresh, a.stability_thresh, a.box_nms_thresh, &mut out, &mut n)
         };
         self.collect(r, out, n)
     }

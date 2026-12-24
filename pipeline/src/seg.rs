@@ -178,9 +178,9 @@ impl RadioSam3 {
         let vit = self.vit.as_mut().unwrap();
         let c = std::time::Instant::now();
         vit.run(nhwc).unwrap_or_else(|e| panic!("{e}"));
-        let feat = vit.heads().into_iter().find(|h| h.name == "sam3").and_then(|h| h.feat).expect("RADIO 적응 머리 sam3");
+        let (feat, _) = vit.head_dev("sam3").filter(|f| f.1 * vit.patches() == infer::sam3::FEAT).expect("RADIO 적응 머리 sam3");
         let c2 = std::time::Instant::now();
-        let inst = self.sam.everything(feat, w, h, &self.amg).unwrap_or_else(|e| panic!("{e}"));
+        let inst = self.sam.everything_dev(feat, w, h, &self.amg).unwrap_or_else(|e| panic!("{e}"));
         let c3 = std::time::Instant::now();
         let dets: Vec<Det> = inst
             .into_iter()

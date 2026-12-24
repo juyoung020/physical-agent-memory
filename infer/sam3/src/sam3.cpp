@@ -584,8 +584,7 @@ void Sam3::everything(const float* feat, int w, int h, const AmgOpts& a, std::ve
   out.clear();
   S3_CHECK(net_->grid() == 72, "everything needs the 72 x 72 grid (1008 input)");
   const double t0 = now_ms();
-  S3_CUDA(cudaMemcpyAsync(feat_, feat, size_t(kTok) * 1024 * 4, cudaMemcpyHostToDevice, st_.get()));
-  pam::prof().h2d(size_t(kTok) * 1024 * 4);
+  S3_CUDA(cudaMemcpyAsync(feat_, feat, size_t(kTok) * 1024 * 4, cudaMemcpyDefault, st_.get()));  // 호스트 또는 장치 주소
   const int B = o_.max_objs;
   G("amg-neck", [&] {
     net_->neck_from_f32(feat_, false, true);

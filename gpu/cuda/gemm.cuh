@@ -1,4 +1,4 @@
-// 텐서 코어 GEMM(mma.sync m16n8k16, fp16 입력 · fp32 누적, cp.async 4 단) + 3×3 conv(암묵 GEMM, NHWC).
+// 텐서 코어 GEMM(mma.sync m16n8k16, fp16 입력 · fp32 누적, cp.async 3 단) + 3×3 conv(암묵 GEMM, NHWC).
 // Y[M,N] = epi(A[M,K] · W[N,K]ᵀ). K · 행 간격은 8 의 배수(16 B 정렬).
 #pragma once
 #include <cuda_fp16.h>

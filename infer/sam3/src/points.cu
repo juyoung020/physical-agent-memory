@@ -29,6 +29,7 @@ __device__ __forceinline__ void add_h(float* c, const unsigned* h) {
   c[0] += a.x, c[1] += a.y, c[2] += b.x, c[3] += b.y;
 }
 
+// 타일은 레지스터 · 공유 메모리가 SM 마다 블록 둘이 들어가는 크기로 고른다(한 블록이 읽기 · 장벽을 기다릴 때 다른 블록이 곱함).
 // 텐서 코어 곱(블록 BM 행 × BN 열, 8 워프, K 32 칸씩 NS 단): 워프가 맡은 행 = wm·(BM/WM) + mt·16 + {g, g + 8}, 열 = wn·32 + nt·8 + 2t + {0, 1}
 template <int BM, int BN>
 struct Tile {
@@ -147,21 +148,21 @@ __device__ __forceinline__ float row_total(const float* sh) {
   return s;
 }
 
-// 사진 → 토큰 주의의 뒷부분을 한 번에: y = LN(P · VO + bo + 잔차). VO [점][256][64] = Wo · v. 블록 = 화소 64 행 × 256 열 전부
+// 사진 → 토큰 주의의 뒷부분을 한 번에: y = LN(P · VO + bo + 잔차). VO [점][256][64] = Wo · v. 블록 = 화소 32 행 × 256 열 전부
 template <class R>
 __global__ void __launch_bounds__(256) k_prob_out(const __half* P, const __half* VO, const float* bias, const R* res, int64_t zr, const float* lg,
                                                   const float* lb, float eps, __half* y) {
   extern __shared__ __align__(16) unsigned char sm[];
-  __shared__ float sh[64][8];
-  const int z = blockIdx.x, bm = blockIdx.y * 64;
-  float acc[4][4][4];
-  tile_acc<64, 256, 2>(acc, reinterpret_cast<__half*>(sm), ARow{P, HJ, int64_t(NP) * HJ}, z, bm, NP, VO + int64_t(z) * C * HJ, HJ, 0, C, HJ);
+  __shared__ float sh[32][8];
+  const int z = blockIdx.x, bm = blockIdx.y * 32;
+  float acc[2][4][4];
+  tile_acc<32, 256, 2>(acc, reinterpret_cast<__half*>(sm), ARow{P, HJ, int64_t(NP) * HJ}, z, bm, NP, VO + int64_t(z) * C * HJ, HJ, 0, C, HJ);
   const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
   const R* rz = res + z * zr;
   __half* yz = y + int64_t(z) * NP * C;
-  float mean[4][2];
+  float mean[2][2];
 #pragma unroll
-  for (int mt = 0; mt < 4; ++mt)
+  for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
     for (int hr = 0; hr < 2; ++hr) {
       const int r = mt * 16 + g + hr * 8;
@@ -187,12 +188,12 @@ __global__ void __launch_bounds__(256) k_prob_out(const __half* P, const __half*
     }
   __syncthreads();
 #pragma unroll
-  for (int mt = 0; mt < 4; ++mt)
+  for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
     for (int hr = 0; hr < 2; ++hr) mean[mt][hr] = row_total<8>(sh[mt * 16 + g + hr * 8]) / C;
   __syncthreads();
 #pragma unroll
-  for (int mt = 0; mt < 4; ++mt)
+  for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
     for (int hr = 0; hr < 2; ++hr) {
       float s = 0.f;
@@ -207,7 +208,7 @@ __global__ void __launch_bounds__(256) k_prob_out(const __half* P, const __half*
     }
   __syncthreads();
 #pragma unroll
-  for (int mt = 0; mt < 4; ++mt)
+  for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
     for (int hr = 0; hr < 2; ++hr) {
       const int r = mt * 16 + g + hr * 8;
@@ -400,22 +401,22 @@ __global__ void k_gate(const float* iou, float thr, int B, int* sel) {
 __global__ void __launch_bounds__(256) k_up1(const __half* x, const int* sel, int B, const __half* W, const float* bias, const __half* skip,
                                              const float* lg, const float* lb, float eps, __half* y) {
   extern __shared__ __align__(16) unsigned char sm[];
-  __shared__ float sh[2][128][2];
+  __shared__ float sh[2][64][2];
   const int slot = blockIdx.x;
   if (slot >= sel[B]) return;
-  const int z = sel[slot], bm = blockIdx.y * 128, bn = blockIdx.z * 128;
-  float acc[4][4][4];
-  tile_acc<128, 128, 3>(acc, reinterpret_cast<__half*>(sm), ARow{x, C, int64_t(NP) * C}, z, bm, NP, W, C, bn, C, C);
+  const int z = sel[slot], bm = blockIdx.y * 64, bn = blockIdx.z * 128;
+  float acc[2][4][4];
+  tile_acc<64, 128, 3>(acc, reinterpret_cast<__half*>(sm), ARow{x, C, int64_t(NP) * C}, z, bm, NP, W, C, bn, C, C);
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3, wm = warp >> 2, wn = warp & 3;
   const int tap = (bn + wn * 32) / 64, dy = tap >> 1, dx = tap & 1, half = wn & 1, c0 = half * 32 + 2 * t;
   __half* yz = y + int64_t(slot) * 4 * NP * 64;
   auto px = [&](int m) { return (int64_t(2 * (m / 72) + dy) * 144 + 2 * (m % 72) + dx) * 64; };
-  float mean[4][2];
+  float mean[2][2];
 #pragma unroll
-  for (int mt = 0; mt < 4; ++mt)
+  for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
     for (int hr = 0; hr < 2; ++hr) {
-      const int r = wm * 64 + mt * 16 + g + hr * 8, m = bm + r;
+      const int r = wm * 32 + mt * 16 + g + hr * 8, m = bm + r;
       float s = 0.f;
       if (m < NP) {
         const int64_t o = px(m) + c0;
@@ -434,12 +435,12 @@ __global__ void __launch_bounds__(256) k_up1(const __half* x, const int* sel, in
     }
   __syncthreads();
 #pragma unroll
-  for (int mt = 0; mt < 4; ++mt)
+  for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
-    for (int hr = 0; hr < 2; ++hr) mean[mt][hr] = row_total<2>(sh[wn >> 1][wm * 64 + mt * 16 + g + hr * 8]) / 64.f;
+    for (int hr = 0; hr < 2; ++hr) mean[mt][hr] = row_total<2>(sh[wn >> 1][wm * 32 + mt * 16 + g + hr * 8]) / 64.f;
   __syncthreads();
 #pragma unroll
-  for (int mt = 0; mt < 4; ++mt)
+  for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
     for (int hr = 0; hr < 2; ++hr) {
       float s = 0.f;
@@ -450,14 +451,14 @@ __global__ void __launch_bounds__(256) k_up1(const __half* x, const int* sel, in
       }
       s += __shfl_xor_sync(0xffffffffu, s, 1);
       s += __shfl_xor_sync(0xffffffffu, s, 2);
-      if (t == 0) sh[wn >> 1][wm * 64 + mt * 16 + g + hr * 8][half] = s;
+      if (t == 0) sh[wn >> 1][wm * 32 + mt * 16 + g + hr * 8][half] = s;
     }
   __syncthreads();
 #pragma unroll
-  for (int mt = 0; mt < 4; ++mt)
+  for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
     for (int hr = 0; hr < 2; ++hr) {
-      const int r = wm * 64 + mt * 16 + g + hr * 8, m = bm + r;
+      const int r = wm * 32 + mt * 16 + g + hr * 8, m = bm + r;
       if (m >= NP) continue;
       const float inv = rsqrtf(row_total<2>(sh[wn >> 1][r]) / 64.f + eps);
       const int64_t o = px(m) + c0;
@@ -479,10 +480,10 @@ __global__ void __launch_bounds__(256) k_up2_mask(const __half* x, const int* se
   constexpr int M = 4 * NP;
   const int slot = blockIdx.x;
   if (slot >= sel[B]) return;
-  const int bm = blockIdx.y * 128;
+  const int bm = blockIdx.y * 64;
   const __half* hy = hyper + int64_t(sel[slot]) * 128;
-  float acc[4][4][4];
-  tile_acc<128, 128, 3>(acc, reinterpret_cast<__half*>(sm), ARow{x, 64, int64_t(M) * 64}, slot, bm, M, W, 64, 0, 128, 64);
+  float acc[2][4][4];
+  tile_acc<64, 128, 3>(acc, reinterpret_cast<__half*>(sm), ARow{x, 64, int64_t(M) * 64}, slot, bm, M, W, 64, 0, 128, 64);
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3, wm = warp >> 2, dy = (warp & 3) >> 1, dx = warp & 1;
   float hk[3][4][2], bi[4][2];
 #pragma unroll
@@ -494,10 +495,10 @@ __global__ void __launch_bounds__(256) k_up2_mask(const __half* x, const int* se
       for (int k = 0; k < 3; ++k) hk[k][nt][q] = __half2float(hy[(k + 1) * 32 + nt * 8 + 2 * t + q]);
     }
 #pragma unroll
-  for (int mt = 0; mt < 4; ++mt)
+  for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
     for (int hr = 0; hr < 2; ++hr) {
-      const int m = bm + wm * 64 + mt * 16 + g + hr * 8;
+      const int m = bm + wm * 32 + mt * 16 + g + hr * 8;
       const int64_t px = int64_t(2 * (m / 144) + dy) * 288 + 2 * (m % 144) + dx;
       float d[3] = {0.f, 0.f, 0.f};
       if (m < M) {
@@ -558,10 +559,10 @@ void pt_prob(cudaStream_t s, const __half* x, const __half* T, const __half* k, 
 template <class R>
 void pt_prob_out(cudaStream_t s, const __half* P, const __half* VO, const float* bias, const R* res, bool shared, const float* lg, const float* lb,
                  float eps, int B, __half* y) {
-  constexpr int sm = tile_smem<64, 256>(2);
+  constexpr int sm = tile_smem<32, 256>(2);
   smem_once(k_prob_out<R>, sm);
   count_launch();
-  k_prob_out<R><<<dim3(B, NP / 64), 256, sm, s>>>(P, VO, bias, res, shared ? 0 : int64_t(NP) * C, lg, lb, eps, y);
+  k_prob_out<R><<<dim3(B, NP / 32), 256, sm, s>>>(P, VO, bias, res, shared ? 0 : int64_t(NP) * C, lg, lb, eps, y);
 }
 template void pt_prob_out<float>(cudaStream_t, const __half*, const __half*, const float*, const float*, bool, const float*, const float*, float, int, __half*);
 template void pt_prob_out<__half>(cudaStream_t, const __half*, const __half*, const float*, const __half*, bool, const float*, const float*, float, int, __half*);
@@ -578,17 +579,17 @@ void pt_gate(cudaStream_t s, const float* iou, float thr, int B, int* sel) {
 }
 void pt_up1(cudaStream_t s, const __half* x, const int* sel, int B, const __half* W, const float* bias, const __half* skip, const float* lg,
             const float* lb, float eps, __half* y) {
-  constexpr int sm = tile_smem<128, 128>(3);
+  constexpr int sm = tile_smem<64, 128>(3);
   smem_once(k_up1, sm);
   count_launch();
-  k_up1<<<dim3(B, kRows, 2), 256, sm, s>>>(x, sel, B, W, bias, skip, lg, lb, eps, y);
+  k_up1<<<dim3(B, NP / 64, 2), 256, sm, s>>>(x, sel, B, W, bias, skip, lg, lb, eps, y);
 }
 void pt_up2_mask(cudaStream_t s, const __half* x, const int* sel, int B, const __half* W, const float* bias, const __half* skip, const __half* hyper,
                  float* masks) {
-  constexpr int sm = tile_smem<128, 128>(3);
+  constexpr int sm = tile_smem<64, 128>(3);
   smem_once(k_up2_mask, sm);
   count_launch();
-  k_up2_mask<<<dim3(B, 4 * NP / 128), 256, sm, s>>>(x, sel, B, W, bias, skip, hyper, masks);
+  k_up2_mask<<<dim3(B, 4 * NP / 64), 256, sm, s>>>(x, sel, B, W, bias, skip, hyper, masks);
 }
 
 }  // namespace sam3

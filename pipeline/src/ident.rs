@@ -190,25 +190,9 @@ impl Feat {
 /// dets = 그 장면 마스크(`--embed radio` 면 마스크마다 SigLIP2-giant 사진 벡터를 여기서, 분할 단계 스레드가 냄)
 pub fn from_vit(vit: &mut Vit, w: usize, h: usize, sh: &mut Share, dets: &[Det]) -> Option<Feat> {
     let c = std::time::Instant::now();
-    // 2 × 2 로 모아 길이 1(72 × 72 → 36 × 36): 번호 잇기 · 프로토타입 모두 이 격자. 같은 반경 계산이 1/16
+    // 2 × 2 로 모아 길이 1(72 × 72 → 36 × 36): 번호 잇기 · 프로토타입 모두 이 격자. 같은 반경 계산이 1/16. GPU 가 모아 내려받는 양도 1/4
     let (pw, ph, dim) = (vit.pw / POOL, vit.ph / POOL, vit.dim);
-    let src = vit.last();
-    let mut feat = vec![0f32; pw * ph * dim];
-    {
-        feat.par_chunks_mut(dim).enumerate().for_each(|(p, out)| {
-            let (px, py) = (p % pw, p / pw);
-            for dy in 0..POOL {
-                for dx in 0..POOL {
-                    let q = (py * POOL + dy) * vit.pw + px * POOL + dx;
-                    for (o, v) in out.iter_mut().zip(&src[q * dim..(q + 1) * dim]) {
-                        *o += v;
-                    }
-                }
-            }
-            let n = out.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
-            out.iter_mut().for_each(|x| *x /= n);
-        });
-    }
+    let feat = vit.pooled()?.to_vec();
     let prop = match &mut sh.prop {
         Some(p) if p.pw == pw && p.ph == ph && p.dim == dim => p,
         slot => {
@@ -230,16 +214,17 @@ pub fn from_vit(vit: &mut Vit, w: usize, h: usize, sh: &mut Share, dets: &[Det])
 /// RADIO 의 siglip2-g 패치 머리 → 마스크마다 SigLIP2-giant 사진 벡터(`Det::id` 차례, 풀링 머리가 없으면 빈)
 fn sig_vectors(vit: &Vit, w: usize, h: usize, dets: &[Det]) -> Vec<Option<Arc<[f32]>>> {
     let Some(m) = crate::embed::region::get() else { return vec![] };
-    let Some(f) = vit.heads().into_iter().find(|h| h.name == "siglip2-g" && h.fdim == crate::embed::region::D).and_then(|h| h.feat) else { return vec![] };
+    let Some((x, _)) = vit.head_dev("siglip2-g").filter(|h| h.1 == crate::embed::region::D) else { return vec![] };
     let n = dets.iter().map(|d| d.id as usize + 1).max().unwrap_or(0);
     let (pw, ph) = (vit.pw, vit.ph);
     let covers: Vec<Vec<(usize, f32)>> = dets.par_iter().map(|d| patch_cover(d, w, h, pw, ph)).collect();
     // GPU 판이 있으면 RADIO 출력을 장치에서 바로, 없으면 CPU(같은 값)
-    let dev = vit.head_dev("siglip2-g").and_then(|(x, _)| crate::embed::region::pool_dev(x, pw * ph, &covers));
+    let dev = crate::embed::region::pool_dev(x, pw * ph, &covers);
     let dbg = std::env::var_os("PAM_SIGDBG").is_some();
     let pooled = match dev {
         Some(g) if !dbg => g,
         dev => {
+            let Some(f) = vit.head_feat("siglip2-g") else { return vec![] };
             let logits = m.logits(f);
             let cpu = m.pool_many(f, &logits, &covers);
             // 확인(PAM_SIGDBG): 모든 패치 풀링 · RADIO 의 siglip2-g 요약(공식 영샷 벡터) 코사인, GPU 판 · CPU 판 가장 낮은 코사인

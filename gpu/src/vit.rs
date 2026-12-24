@@ -18,7 +18,8 @@ unsafe extern "C" {
     fn pam_radio_error(m: *mut Raw) -> *const c_char;
     fn pam_radio_run(m: *mut Raw, rgb: *const u8) -> i32;
     fn pam_radio_timing(m: *mut Raw, ms2: *mut f32);
-    fn pam_radio_feat(m: *mut Raw) -> *mut f32;
+    fn pam_radio_feat(m: *mut Raw) -> *const f32;
+    fn pam_radio_feat_pool(m: *mut Raw) -> *const f32;
     fn pam_radio_dim(m: *mut Raw) -> i32;
     fn pam_radio_select(m: *mut Raw, name: *const c_char);
     fn pam_radio_raw(m: *mut Raw) -> *mut f32;
@@ -26,7 +27,7 @@ unsafe extern "C" {
     fn pam_radio_adaptor_name(m: *mut Raw, i: i32) -> *const c_char;
     fn pam_radio_adaptor_fdim(m: *mut Raw, i: i32) -> i32;
     fn pam_radio_adaptor_sdim(m: *mut Raw, i: i32) -> i32;
-    fn pam_radio_adaptor_feat(m: *mut Raw, i: i32) -> *mut f32;
+    fn pam_radio_adaptor_feat(m: *mut Raw, i: i32) -> *const f32;
     fn pam_radio_adaptor_feat_dev(m: *mut Raw, i: i32) -> *mut f32;
     fn pam_radio_adaptor_summary(m: *mut Raw, i: i32) -> *mut f32;
     fn pam_radio_keep(m: *mut Raw, slot: i32) -> i32;
@@ -89,10 +90,9 @@ fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
-/// 선생 하나의 적응 머리 출력(마지막 run, raw): 패치 [ph · pw][fdim] · 요약 [sdim]
+/// 선생 하나의 적응 머리(마지막 run): 패치 출력 차원 fdim(값은 [`Vit::head_feat`] · [`Vit::head_dev`]) · 요약 raw [sdim]
 pub struct Head<'a> {
     pub name: String,
-    pub feat: Option<&'a [f32]>,
     pub fdim: usize,
     pub summary: Option<&'a [f32]>,
     pub sdim: usize,
@@ -110,7 +110,7 @@ struct Api {
     ready: unsafe extern "C" fn(*mut Raw) -> i32,
     error: unsafe extern "C" fn(*mut Raw) -> *const c_char,
     run: unsafe extern "C" fn(*mut Raw, *const u8) -> i32,
-    feat: unsafe extern "C" fn(*mut Raw) -> *mut f32,
+    feat: unsafe extern "C" fn(*mut Raw) -> *const f32,
     keep: unsafe extern "C" fn(*mut Raw, i32) -> i32,
     prop: unsafe extern "C" fn(*mut Raw, i32, i32) -> i32,
     top_i: unsafe extern "C" fn(*mut Raw) -> *mut i32,
@@ -192,16 +192,22 @@ impl Vit {
         self.pw * self.ph
     }
 
-    /// 사진(RGB8 w × h) → 패치 특징(길이 1, 행 우선 [ph · pw][dim]). 다음 run 까지 유효
-    pub fn run(&mut self, rgb: &[u8]) -> Result<&[f32], String> {
+    /// 사진(RGB8 w × h) 한 장을 돌린다. 결과는 GPU 에 남고 [`Vit::last`] · [`Vit::pooled`] · [`Vit::head_feat`] 가 부를 때 내려받는다
+    pub fn run(&mut self, rgb: &[u8]) -> Result<(), String> {
         assert!(rgb.len() >= self.w * self.h * 3);
         if unsafe { (self.api.run)(self.raw, rgb.as_ptr()) } != 0 {
             return Err(self.error());
         }
-        Ok(unsafe { std::slice::from_raw_parts((self.api.feat)(self.raw), self.patches() * self.dim) })
+        Ok(())
     }
 
-    /// 마지막 run 의 번호 잇기 · 생김새 특징(길이 1, [`Vit::run`] 이 준 것과 같음)
+    /// 마지막 run 의 번호 잇기 · 생김새 특징을 2 × 2 패치로 모아 길이 1 로 한 것 [ph / 2 · pw / 2][dim](GPU 가 모음, 격자 한 변이 홀수면 None)
+    pub fn pooled(&self) -> Option<&[f32]> {
+        let p = unsafe { pam_radio_feat_pool(self.raw) };
+        (!p.is_null()).then(|| unsafe { std::slice::from_raw_parts(p, self.patches() / 4 * self.dim) })
+    }
+
+    /// 마지막 run 의 번호 잇기 · 생김새 특징(길이 1, 행 우선 [ph · pw][dim])
     pub fn last(&self) -> &[f32] {
         unsafe { std::slice::from_raw_parts((self.api.feat)(self.raw), self.patches() * self.dim) }
     }
@@ -211,22 +217,28 @@ impl Vit {
         unsafe { std::slice::from_raw_parts(pam_radio_raw(self.raw), self.patches() * 1152) }
     }
 
-    /// 마지막 run 의 적응 머리 출력(선생마다 패치 · 요약, raw). 적응 머리 파일을 안 줬으면 비어 있음
+    /// 마지막 run 의 적응 머리(선생마다 이름 · 차원 · 요약 출력). 적응 머리 파일을 안 줬으면 비어 있음
     pub fn heads(&self) -> Vec<Head<'_>> {
         let n = unsafe { pam_radio_adaptors(self.raw) };
         (0..n)
             .map(|i| unsafe {
                 let (fd, sd) = (pam_radio_adaptor_fdim(self.raw, i) as usize, pam_radio_adaptor_sdim(self.raw, i) as usize);
-                let (fp, sp) = (pam_radio_adaptor_feat(self.raw, i), pam_radio_adaptor_summary(self.raw, i));
+                let sp = pam_radio_adaptor_summary(self.raw, i);
                 Head {
                     name: CStr::from_ptr(pam_radio_adaptor_name(self.raw, i)).to_string_lossy().into_owned(),
-                    feat: (!fp.is_null() && fd > 0).then(|| std::slice::from_raw_parts(fp, self.patches() * fd)),
                     fdim: fd,
                     summary: (!sp.is_null() && sd > 0).then(|| std::slice::from_raw_parts(sp, sd)),
                     sdim: sd,
                 }
             })
             .collect()
+    }
+
+    /// 마지막 run 의 선생 name 패치 머리 출력(raw [ph · pw][fdim])을 내려받은 것
+    pub fn head_feat(&self, name: &str) -> Option<&[f32]> {
+        let i = self.heads().iter().position(|h| h.name == name && h.fdim > 0)? as i32;
+        let (p, d) = unsafe { (pam_radio_adaptor_feat(self.raw, i), pam_radio_adaptor_fdim(self.raw, i) as usize) };
+        (!p.is_null()).then(|| unsafe { std::slice::from_raw_parts(p, self.patches() * d) })
     }
 
     /// 마지막 run 의 선생 name 패치 머리 출력의 장치 주소([ph · pw][fdim], 다음 run 까지 유효): 장치에서 바로 읽는 연산(gpu::sigpool)에 넘김
@@ -239,7 +251,7 @@ impl Vit {
         })
     }
 
-    /// 마지막 run 의 단계 GPU 시간(ms): (사진 늘리기 · 패치 · 등뼈 27 층, 적응 머리 · 특징 내려받기)
+    /// 마지막 run 의 단계 GPU 시간(ms): (사진 늘리기 · 패치 · 등뼈 27 층, 적응 머리)
     pub fn timing(&self) -> (f32, f32) {
         let mut m = [0f32; 2];
         unsafe { pam_radio_timing(self.raw, m.as_mut_ptr()) };

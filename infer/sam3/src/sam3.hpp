@@ -67,7 +67,7 @@ class Sam3 {
   void segment_feat(const float* feat, int w, int h, const std::vector<const char*>& prompts, float thr, std::vector<Instance>& out);
   // SAM 3 자기 등뼈 출력(호스트 f32 [72·72][1024]): segment_feat 에 넣으면 segment_rgb 와 같아야 함
   void trunk(const uint8_t* rgb_dev, int w, int h, float* feat);
-  // 글 없이 모두 분할(공식 SAM1 과제 + 점 격자 자동 마스크): 등뼈 특징(호스트 f32 [72·72][1024]) → 추적기 목 →
+  // 글 없이 모두 분할(공식 SAM1 과제 + 점 격자 자동 마스크): 등뼈 특징(호스트 또는 장치 f32 [72·72][1024]) → 추적기 목 →
   // 점마다 마스크 디코더 다중 마스크 3 개 → 예측 IoU · 안정성 문턱 → 상자 NMS. score = 예측 IoU, prompt = 0
   void everything(const float* feat, int w, int h, const AmgOpts& a, std::vector<Instance>& out);
   // 추적기만(일치 확인용): 288 이진 마스크로 씨앗 · 한 프레임 전파(288 로짓)

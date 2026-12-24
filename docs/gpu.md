@@ -35,7 +35,7 @@ The default depth model: Depth Anything 3 any-view ViT-L (`DA3-LARGE-1.1`, `mode
 
 **Time** (RTX 5070 Ti, steady state: the new photo runs all 24 layers, earlier photos start at layer 8): 50 ms with 4 photos, 61 ms with 5, 73 ms with 6, 86 ms with 7, 95 ms with 8 (each extra photo about 11.5 ms; GEMM 63 %, attention 20 %, DPT head 8 %). About 1.7 GB of device memory (with the CUDA context).
 
-**Kernels.** From `gemm.cuh`: `gemm` (tensor-core `mma.sync` m16n8k16, fp16 in, fp32 accumulate, 4-stage `cp.async`; the epilogue adds bias, GELU / ReLU, LayerScale residual and a skip tensor) and `conv3x3` (the same GEMM with an implicit-im2col loader). In `da3.cu`: `k_patches` (resample, normalise, patches), `k_qkv` (split heads, QK LayerNorm, RoPE), `k_flash` (FlashAttention-2 style; local attention runs one batch per photo), `k_catln` (head input: local output, backbone norm of the global output, head LayerNorm), `k_shuffle` (transposed conv taps), `k_up_ac` (bilinear, align corners), `k_out` (resize to the photo, discontinuity flag, confidence).
+**Kernels.** From `gemm.cuh`: `gemm` (tensor-core `mma.sync` m16n8k16, fp16 in, fp32 accumulate, 3-stage `cp.async`; the epilogue adds bias, GELU / ReLU, LayerScale residual and a skip tensor) and `conv3x3` (the same GEMM with an implicit-im2col loader). In `da3.cu`: `k_patches` (resample, normalise, patches), `k_qkv` (split heads, QK LayerNorm, RoPE), `k_flash` (FlashAttention-2 style; local attention runs one batch per photo), `k_catln` (head input: local output, backbone norm of the global output, head LayerNorm), `k_shuffle` (transposed conv taps), `k_up_ac` (bilinear, align corners), `k_out` (resize to the photo, discontinuity flag, confidence).
 
 ## Desk-plane fit (`gpu/cuda/chain.cu`)
 

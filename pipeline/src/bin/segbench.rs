@@ -80,9 +80,12 @@ fn run(a: &[String]) {
                 if let Some(v) = &mut vit {
                     v.run(&rgb).unwrap_or_else(|e| panic!("{e}"));
                 }
-                let f = vit.as_ref().map_or(&kept[..], |v| v.heads().into_iter().find(|h| h.name == "sam3").and_then(|h| h.feat).unwrap());
                 let c1 = std::time::Instant::now();
-                let inst = sam.everything(f, w, h, &RADIO_AMG).unwrap_or_else(|e| panic!("{e}"));
+                let inst = match &vit {
+                    Some(v) => sam.everything_dev(v.head_dev("sam3").unwrap().0, w, h, &RADIO_AMG),
+                    None => sam.everything(&kept, w, h, &RADIO_AMG),
+                }
+                .unwrap_or_else(|e| panic!("{e}"));
                 let ms = c1.elapsed().as_secs_f64() * 1e3;
                 let (bb, ada) = vit.as_ref().map_or((0.0, 0.0), |v| v.timing());
                 let s = sam.timing();
@@ -103,7 +106,7 @@ fn run(a: &[String]) {
                 std::fs::write(out.join(format!("{name}.seg")), b).unwrap();
                 if let Some(v) = vit.as_ref().filter(|_| feat) {
                     let le = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-                    std::fs::write(out.join(format!("{name}.sam3")), le(f)).unwrap();
+                    std::fs::write(out.join(format!("{name}.sam3")), le(v.head_feat("sam3").unwrap())).unwrap();
                     std::fs::write(out.join(format!("{name}.look")), le(v.last())).unwrap();
                 }
             }
