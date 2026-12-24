@@ -46,6 +46,14 @@ const REAL_OPEN: f64 = 0.008;
 const REAL_DROP_FRAC: f64 = 0.5;
 /// 놓침 · 미끄러짐: 빈손 닫힘(grip_empty_tick) + 이만큼(틱) 안까지 닫힘. 빈손 닫힘 흩어짐 1339–1342(2026-12-22)
 pub const DROP_OVER_EMPTY: f64 = 4.0;
+/// 끝까지 닫으라는 목표(kin::GRIP_TICK0)에서 집게가 이만큼(틱) 안에 섰으면 빈손이고, 물체를 물면 그보다 멀리 선다.
+/// 실물 기록 전체에서 읽은 틱 − 목표는 빈손 6–11(36 번), 쥠 13 위였다(2026-12-24). 가상 팔의 빈손은 1–9.
+/// 절대 틱이 아니라 목표와의 차이다: 목표를 1353 까지만 내리면 빈손도 1359 에 선다
+pub const SHUT_EMPTY: f64 = 12.0;
+/// 끝까지 닫으라고 한 집게가 이 틱에 서 있으면 빈손인가
+pub fn shut_empty(tick: f64) -> bool {
+    tick < kin::GRIP_TICK0 + SHUT_EMPTY
+}
 /// 쥔 각에서 이만큼(rad, 98 틱) 넘게 더 닫히면 다른 쥠. 실물 2026-12-22: 무른 튜브가 눌린 것 33 틱, 허공에서 오므린 뒤 테이프를 쥔 것 491 틱
 const RECLOSE: f64 = 0.15;
 
@@ -214,6 +222,12 @@ impl RealTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 실물에서 끝까지 닫은 빈손은 1339–1344 틱에 섰다. 얇은 벽은 거기 닿기 전에 선다
+    #[test]
+    fn a_thin_wall_is_not_an_empty_close() {
+        assert!(shut_empty(1339.0) && shut_empty(1344.0) && !shut_empty(1346.0) && !shut_empty(1359.0));
+    }
 
     fn cam() -> Pose {
         // 세계 (0.1, 0, 0.3) 에서 아래(−z)를 보는 카메라: MuJoCo 틀 z 축(뒤) = 세계 +z

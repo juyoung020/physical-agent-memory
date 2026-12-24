@@ -1,6 +1,7 @@
 //! `pam-arm rl bench <장면.txt> … [--weights <파일>] … [--near <n>] [--place] [--secs s] [--out <jsonl>]`: 집기(`--place` 면 이어서 둘째 물체 위에 놓기까지) 정책과 거절 · 정지 규칙이 맞는지 잰다.
 //!
 //! 정책(rlpick.rs) · 서보 서버의 동작 코드(motion.rs) · 쌍둥이의 물리(twin.rs `--slow`)를 가상 시계로 한 칸씩 맞물려, 기다리지 않고 여러 장면을 한꺼번에 돌린다.
+//! `--choose`: 정책 대신 `seq` 가 고르는 방법을 잰다([`crate::choose::bench`]).
 //! 규칙은 하나도 막지 않고 "막았을 것"이라고 적기만 한다. 끝까지 해 본 뒤 물체가 정말 들려 있는지와 견주어, 규칙마다 막은 판 가운데 실제로는 들린 판을 센다.
 use crate::rl::{Check, Policy, Step};
 use crate::source::{model_q, ticks};
@@ -261,6 +262,9 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     scenes.sort();
     if scenes.is_empty() {
         return Err("rl bench needs scene files (arm/scenes/*.txt)".into());
+    }
+    if v.iter().any(|a| a == "--choose") {
+        return crate::choose::bench(&scenes, &nets[0].1, robot_xml, near.max(1), val("--out").first().copied());
     }
     let t0 = std::time::Instant::now();
     let c = Common::new(&nets, place, robot_xml, secs)?;

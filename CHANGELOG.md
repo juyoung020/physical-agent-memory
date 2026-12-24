@@ -6,6 +6,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pick` in `pam-arm seq` tries the policy and grasps computed from the mesh in the physics while the arm is on its way, and uses the one that works most often: 70 of 95 objects end on the box instead of 42 (twin arm).
+- `pam-arm rl bench --choose` measures that choice against the policy alone.
 - `pam-arm servo --acc <0-254>` sets the acceleration register of the servos, and the registers in each motion trace also name the smallest and largest position a servo accepts. The default is 254; on the real arm 0 moves the same and 100 is slower.
 - `segbench`: runs recorded photos through the segmenter and compares two versions mask by mask (`docs/sam3.md`).
 - `pam-arm seq` looks for every placed object on the live map while the arm goes on, and stops when it is more than 30 mm from its goal; `seen` in the answer says how far off each one is. Tried with recorded map states and a stand-in map only.
@@ -364,6 +366,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- `rl on pick` and `seq` no longer take a thin wall (2 to 3 mm) in the jaws for an empty close: the jaws close to their end, and a grasp is told by how far they stop from there.
 - A servo server that is started again while the arm holds an object knows that it holds it, so `pam-arm rest` no longer drops it; `pam-arm seq "go by 0 0 -40; open; rest"` puts it down. Tried with simulated servos only.
 - A motion that ends with a joint blocked more than 60 ticks (5°) from its goal is answered as a failure and the arm holds where it is; before, it was answered as done.
 - `pam-arm seq` can pick an object again that it moved in the same list: it went to the old place when the map had not seen the move.

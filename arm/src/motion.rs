@@ -42,12 +42,12 @@ pub(crate) const SHORT_WHY: &str = "stopped short of the goal";
 /// 집게 실행기(틱): 닫기 키 = 실제 각보다 CLOSE_KEY 넘게 닫는 키, 이 키에서 MOVED 넘게 닫힌 뒤에만 막힘을 본다(출발 지연을 닿음으로 보지 않게),
 /// STILL(폴링 수, 틱) 안에 멈춰 있고 명령이 LAG 넘게 아래면 닿음 → SQUEEZE 더 조이고 0.3 s 뒤 HOLD_FRAC 토크로 쥔다(명령 = 지금 − HOLD_STEP).
 /// 쥔 각보다 RELEASE 넘게 여는 키면 놓음
-const CLOSE_KEY: f64 = 100.0;
+pub(crate) const CLOSE_KEY: f64 = 100.0;
 /// 쥐려는 키는 끝까지 닫는다(1333). 이보다 덜 닫는 키는 미리 오므리는 것이라 물었는지 보지 않는다: 천천히 오므리는 집게는 명령보다 늘 13 틱 넘게
 /// 뒤처져 막힌 것처럼 보인다(실물 기록에서 잘못 물었다고 한 18 번이 모두 목표 1477 이상이었고, 그중 하나는 70 % 힘으로 쥐다 펜을 놓쳤다, 2026-12-24)
-const SHUT: f64 = 1400.0;
+pub(crate) const SHUT: f64 = 1400.0;
 const MOVED: f64 = 20.0;
-const STILL: (usize, u16) = (5, 7);
+pub(crate) const STILL: (usize, u16) = (5, 7);
 /// 스트림(정책)의 멈춤: 3 번 동안 7 틱 안. 5 번을 기다리면 테이프 벽을 물고 드는 중인데도 정책이 빈손으로 보고 0.02 초 먼저 벌렸다(실물 2026-12-24, 다섯 판).
 /// 천천히 닫는 키 동작은 물지 않고도 이만큼 느려지므로 거기서는 쓰지 않는다
 const STILL_STREAM: (usize, u16) = (3, 7);
@@ -61,7 +61,7 @@ pub const HOLD_FRAC: f64 = 0.7;
 const RELEASE: f64 = 37.0;
 /// 켜질 때, 읽은 집게 − 목표(서보는 GRIP_TICK0 아래의 목표를 거기로 자른다)가 이만큼(틱)을 넘으면 물체를 문 것. 이 차이 × 8 이 부하다.
 /// 실물 기록: 빈손 6–11, 쥠은 하나 빼고 모두 14 위(2026-12-24 의 897 개)
-const ADOPT: f64 = 12.0;
+const ADOPT: f64 = crate::held::SHUT_EMPTY;
 /// 스트림: 목표 하나가 앞 목표에서 갈 수 있는 틱, 목표 없이 기다리는 시간
 const STREAM_STEP: f64 = 60.0;
 const STREAM_WAIT: Duration = Duration::from_millis(300);
@@ -388,7 +388,7 @@ impl<B: Bus + 'static> Arm<B> {
     }
 
     /// 집게 명령 g5(틱)를 실행기에 거쳐 낸다. p5 = 지금 집게, closing = 닫기 키, a5 = 이 키 시작 때 실제 집게
-    fn grip_exec(&self, g5: f64, p5: u16, closing: bool, a5: f64, (n, still_in): (usize, u16)) -> f64 {
+    pub(crate) fn grip_exec(&self, g5: f64, p5: u16, closing: bool, a5: f64, (n, still_in): (usize, u16)) -> f64 {
         let mut st = self.grip.lock().unwrap();
         let p = p5 as f64;
         match st.0 {
@@ -456,6 +456,11 @@ impl<B: Bus + 'static> Arm<B> {
             return true;
         }
         false
+    }
+
+    /// 조이기를 마치고 쥔 채인가
+    pub(crate) fn gripped(&self) -> bool {
+        matches!(self.grip.lock().unwrap().0, Phase::Hold(_))
     }
 
     /// 답: 정말 보낸 틱(부하에 따라 당긴 것)

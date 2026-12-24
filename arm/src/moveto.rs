@@ -287,7 +287,7 @@ fn solve(mut a: [[f64; 6]; 5]) -> [f64; 5] {
 }
 
 /// 잡는 후보 하나와 놓을 때 회전(도) → 경유점. IK 가 5 mm 넘게 어긋나면 None
-fn ways(robot: &Robot, cand: &Value, from: [f64; 2], to: [f64; 2], turn: f64) -> Option<Vec<Way>> {
+pub(crate) fn ways(robot: &Robot, cand: &Value, from: [f64; 2], to: [f64; 2], turn: f64) -> Option<Vec<Way>> {
     let q = |v: &Value| -> Option<[f64; 6]> {
         let a = v.as_array().filter(|a| a.len() == 6)?;
         Some(ticks(robot, &std::array::from_fn(|i| a[i].as_f64().unwrap_or(0.0).to_radians())))
@@ -577,7 +577,7 @@ const SLICE_PLANS: usize = 60;
 const OFF_PER_S: f64 = 10.0;
 
 /// 길쭉한 물체를 얼마나 비스듬히(닫는 축과 짧은 쪽 사이 각, 도), 가운데에서 얼마나 떨어져(긴 쪽으로, m) 쥐는가
-fn askew(cand: &Value, o: &Obj) -> (f64, f64) {
+pub(crate) fn askew(cand: &Value, o: &Obj) -> (f64, f64) {
     let v = |k: &str| cand[k].as_array().and_then(|a| Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?]));
     let (Some(u), Some(tip)) = (v("close_dir"), v("tip_mm")) else { return (0.0, 0.0) };
     let (s, c) = if o.len >= o.wid { o.yaw.sin_cos() } else { (o.yaw + std::f64::consts::FRAC_PI_2).sin_cos() };
@@ -588,7 +588,7 @@ fn askew(cand: &Value, o: &Obj) -> (f64, f64) {
 }
 
 /// 닫을 때 물체가 고정 턱 쪽으로 밀리는 만큼을 되돌리는 옮김(m, 책상 위 방향): 닫는 축 × 턱 여유
-fn slide(cand: &Value) -> Option<V3> {
+pub(crate) fn slide(cand: &Value) -> Option<V3> {
     let u = cand["close_dir"].as_array().filter(|a| a.len() == 3)?;
     let m = cand["margin_mm"].as_f64()? / 1e3;
     Some([u[0].as_f64()? * m, u[1].as_f64()? * m, 0.0])

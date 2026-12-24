@@ -12,7 +12,7 @@ All success rates are from simulation. `focus.bin` reaches 82.9 % of the objects
 
 `pick.bin` and `place.bin` were trained for what differs on the real arm: the map does not change until the object is held, it can be off, and the joints answer late and slowly (a response fitted to motions recorded on the real arm, varied from episode to episode).
 
-When the jaws stay shut on nothing for 0.16 s, or close below 1400 ticks and open again without having held anything, `rl on pick` ends and says so. All four recorded misses on the real arm end this way by 1.6 s; both recorded successes do not. The policy knows the object only from the place it had when the policy was turned on, so look at the object again before the next try.
+The jaws are empty when they stop less than 12 ticks from the fully closed goal (1333): on the recordings of the real arm an empty close ends 6 to 11 ticks from its goal, a grasp 13 or more. When they stay shut on nothing for 0.16 s, or close below 1400 ticks and open again without having held anything, `rl on pick` ends and says so. All four recorded misses on the real arm end this way by 1.6 s; both recorded successes do not. The policy knows the object only from the place it had when the policy was turned on, so look at the object again before the next try.
 
 `pick.bin` (sha256 fd78cfb0e042) learned from the start with the catch rule of the servo server and the speed limits of the real joints. Against the weights before it (f11bb2d19a9b):
 
@@ -133,6 +133,29 @@ The ten real picks of the white tape in the night of 2026-12-24, each with the r
 | `pick3` (not in the repository) | 4 of 5 | 56 of 60 | 1.54 to 1.66 | 1.44 to 1.60 |
 
 The one real miss of `pick3` is not among the five of the twin. With the freed acceleration the twin lifts 59 and 58 of 60, in 1.42 to 2.42 s and 1.16 to 1.74 s.
+
+### The way `pam-arm seq` chooses
+
+```
+pam-arm rl bench <scene.txt> … --choose [--near N] [--out FILE.jsonl]
+```
+
+Chooses the grasp of the first object as `pick` in [`pam-arm seq`](agent-cli.md#several-things-in-a-row) does (`arm/src/choose.rs`), then lifts and swings it that way and with the policy alone in N other worlds: place up to 8 mm and 5° off, mass × 0.5 to 2, friction × 0.6 to 1.2, gripper force × 0.7 to 1, servos 20 % and joint zeros 0.5° off.
+
+2026-12-25, 71 scenes with one object and a box, 6 worlds each: the policy alone lifts 316 of 426, the chosen way 359.
+
+| object | policy | chosen |
+|---|---|---|
+| toy car | 5 of 24 | 18 |
+| fruit basket | 4 of 24 | 13 |
+| toy dinosaur | 14 of 24 | 24 |
+| box of crayons | 19 of 24 | 24 |
+| mug (blue) | 22 of 24 | 24 |
+| rings with walls of 2 to 4 mm | 160 of 162 | 162 |
+| tape, white mug, bowl | 68 of 72 | 69 |
+| shoe, computer mouse, pencil case | 24 of 72 | 25 |
+
+The last three are wider than the jaws open nearly everywhere: there is no computed grasp that works, or none at all. The physics that chooses is also the one that judges here; on the real arm the choice has not been tried.
 
 ## Switching a skill on and off
 

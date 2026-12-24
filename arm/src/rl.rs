@@ -22,6 +22,7 @@ pam-arm rl status    which policy runs, on what, and how the last one ended; aft
 pam-arm rl bench <scene.txt> … [--weights <file>] … [--near <n>] [--place] [--secs s] [--out <jsonl>]
     no arm: picks the first object of every scene in the physics, many at once and without waiting, and counts for every refusing or stopping rule
     how often it said no and how often the object was lifted all the same (docs/rl.md, Measuring a policy and its rules)
+    --choose: how often `pam-arm seq` lifts the object the way it chooses, against the policy alone, in --near <n> worlds it did not choose in
 
   Turns a learned policy on for one object and answers in one JSON line when it is off again (reached, time over, rl off, or stopped for safety).
   focus: turns the wrist camera to the object and stops with it in the middle of the picture at a distance that fits its size. The jaws do not move.
@@ -480,9 +481,9 @@ pub(crate) struct Kit {
     arm: ArmAddr,
 }
 
-/// 켤 준비가 된 집기: 켜기 전까지 갈 길(`before`)과 정책
+/// 켤 준비가 된 집기: 켜기 전까지 갈 길(`before`)과 정책. 정책이 배운 자리 밖이거나 그 길이 막히면 정책 대신 까닭
 pub(crate) struct Ready {
-    p: Box<dyn Policy>,
+    pub(crate) p: Result<Box<crate::rlpick::Pick>, String>,
     pub(crate) before: Vec<Way>,
     id: u64,
     label: String,
@@ -496,21 +497,32 @@ impl Kit {
         let vol = robot.arm_volume(&robot_xml.parent().unwrap_or(Path::new(".")).join("assets"), -0.012, &["base"])?;
         Ok(Kit { net, robot: robot.clone(), vol, arm: arm.clone() })
     }
-    /// 관절 start(틱)에서 물체 o 를 집으러 가는 길을 찾고 미리 돌려 본다
+    /// 관절 start(틱)에서 물체 o 를 집으러 가는 길을 찾고 정책을 미리 돌려 본다
     pub(crate) fn ready(&self, objs: &[Obj], check: &mut Check, o: &Obj, start: &[f64; 6]) -> Result<Ready, String> {
         check.touch = check.find(o.id);
-        let mut p: Box<dyn Policy> = Box::new(crate::rlpick::Pick::new(&self.net, self.robot.clone(), self.vol.clone(), objs, o.id)?);
         let tries = to_home(check, &self.robot, start);
-        let (plan, before) = choose(p.as_mut(), check, tries, start, SECS, |_, _, _, _| Ok(()))?;
-        if plan["ok"] != true {
-            return Err(plan["why"].as_str().unwrap_or("the pick has no clear way").to_string());
-        }
+        let mut plan = || {
+            let mut p = Box::new(crate::rlpick::Pick::new(&self.net, self.robot.clone(), self.vol.clone(), objs, o.id)?);
+            let (plan, before) = choose(p.as_mut(), check, tries.clone(), start, SECS, |_, _, _, _| Ok(()))?;
+            if plan["ok"] == true { Ok((p, before)) } else { Err(plan["why"].as_str().unwrap_or("the pick has no clear way").to_string()) }
+        };
+        let (p, before) = match plan() {
+            Ok((p, before)) => (Ok(p), before),
+            Err(why) => {
+                let mut free = |w: &Vec<Way>| {
+                    let r = check.path(&self.robot, &[&[("start", *start)], &w[..]].concat(), json!({"ok": true}));
+                    r["ok"] == true || brushes(&r)
+                };
+                let before = tries.into_iter().find(|w| free(w)).ok_or(why.clone())?;
+                (Err(why), before)
+            }
+        };
         Ok(Ready { p, before, id: o.id, label: format!("O{} {}", o.id, o.name) })
     }
     /// 정책을 켜서 집는다. 팔은 `before` 의 끝에 있다. 든 뒤 서기를 기다리지 않는다
-    pub(crate) fn fly(&self, mut r: Ready) -> Value {
+    pub(crate) fn fly(&self, r: Ready) -> Value {
         let _ = std::fs::remove_file(dir().join("off"));
-        let mut a = drive(r.p.as_mut(), &self.arm, SECS, "pick", &r.label, r.id, false).unwrap_or_else(|e| json!({"ok": false, "why": e}));
+        let mut a = r.p.and_then(|mut p| drive(p.as_mut(), &self.arm, SECS, "pick", &r.label, r.id, false)).unwrap_or_else(|e| json!({"ok": false, "why": e}));
         (a["policy"], a["object"], a["on"], a["at"]) = (json!("pick"), json!(r.label), json!(false), json!(crate::source::now()));
         put_status(&a);
         a

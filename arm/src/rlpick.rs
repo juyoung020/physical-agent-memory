@@ -21,10 +21,7 @@ const COS_REST: f64 = 0.042;
 /// 성공: 가장 낮은 점이 책상에서 이만큼(m) 위로 들린 채 이어진 칸 수
 const LIFT: f64 = 0.05;
 const LIFT_N: u32 = 15;
-/// 빈손으로 닫으면 가상 팔은 1339–1354 틱, 실물은 1359 틱에서 멈춘다. 펜은 1369, 면도기는 1364 부터
-const HELD_TICK: f64 = 1358.0;
-/// 쥐었다는 신호 없이 집게가 이 틱 아래에 이만큼(칸) 머물면 빈손으로 닫은 것이다. 정책은 물체를 켤 때 본 자리로만 알아 스스로 다시 찾지 못하므로 끝내고 다시 보게 한다
-const EMPTY_TICK: f64 = 1362.0;
+/// 쥐었다는 신호 없이 집게가 빈손 자리(held::shut_empty)에 이만큼(칸) 머물면 빈손으로 닫은 것이다. 정책은 물체를 켤 때 본 자리로만 알아 스스로 다시 찾지 못하므로 끝내고 다시 보게 한다
 const EMPTY_N: u32 = 8;
 /// 쥐었다는 신호 없이 이 틱 아래까지 닫았다가 이만큼(틱) 다시 열어도 빈손이다. 실물에서 놓친 네 판은 모두 1359–1395 까지 닫았다가 1.4–1.6 초에 다시 열었고, 든 두 판은 한 번도 다시 열지 않았다. 가상 팔에서는 1454 에서 다시 열고 바로 든 판이 있다
 const SHUT_TICK: f64 = 1400.0;
@@ -305,8 +302,10 @@ impl Policy for Pick {
             let (lo, hi) = self.robot.limits.get(i).copied().unwrap_or(JAW);
             self.goal[i] = (self.goal[i] + ACT[i] * self.last[i]).clamp(q[i] - LEAD, q[i] + LEAD).clamp(lo, hi);
         }
+        // 정책이 가장 닫은 목표는 실물 틱으로 1353 이라 거기 걸면 얇은 벽과 빈손이 몇 틱 차이로 선다: 서보의 끝까지 닫게 한다. 정책이 보는 목표는 그대로다
+        let shut = if self.goal[5] <= JAW.0 { kin::model_from_ticks(&crate::source::zero(&self.robot), &[kin::GRIP_TICK0; 6])[5] } else { self.goal[5] };
         // 목표가 책상 밑이면 책상에 닿는 데까지만 보낸다. 정책이 보는 목표는 그대로 둔다
-        let part = |k: f64| -> [f64; 6] { std::array::from_fn(|i| if i < 5 { q[i] + k * (self.goal[i] - q[i]).clamp(-PUSH, PUSH) } else { self.goal[5] }) };
+        let part = |k: f64| -> [f64; 6] { std::array::from_fn(|i| if i < 5 { q[i] + k * (self.goal[i] - q[i]).clamp(-PUSH, PUSH) } else { shut }) };
         let deep = |g: &[f64; 6]| Hand::of(&self.robot, g).tip[2] - kin::DESK_Z < FLOOR.min(hand.tip[2] - kin::DESK_Z);
         let k = (0..=8).rev().map(|k| k as f64 / 8.0).find(|&k| !deep(&part(k))).unwrap_or(0.0);
         let go = part(k);
@@ -336,8 +335,8 @@ impl Policy for Pick {
         if !says {
             self.pinch = None;
         }
-        let held = says && t > HELD_TICK && t > *self.pinch.get_or_insert(t) - SLIP;
-        self.empty = if !held && t < EMPTY_TICK { self.empty + 1 } else { 0 };
+        let held = says && !crate::held::shut_empty(t) && t > *self.pinch.get_or_insert(t) - SLIP;
+        self.empty = if !held && crate::held::shut_empty(t) { self.empty + 1 } else { 0 };
         self.low_grip = if held { f64::MAX } else { self.low_grip.min(t) };
         held
     }
@@ -524,7 +523,7 @@ mod tests {
         let mut p = pick([0.25, 0.0]).unwrap();
         let zero = crate::source::zero(&p.robot);
         let at = |t: f64| -> [f64; 6] { std::array::from_fn(|i| if i == 5 { kin::model_from_ticks(&zero, &[t; 6])[5] } else { HOME[i] }) };
-        let (shut, pen) = (at(1359.0), at(1369.0));
+        let (shut, wall) = (at(1343.0), at(1359.0));
         let mut run = |q: &[f64; 6], hold: bool, n: u32| {
             p.begin(q);
             (0..n).find_map(|_| {
@@ -532,10 +531,11 @@ mod tests {
                 if let Step::Stop(why) = p.step(q, &[1.0; 6], held) { Some(why) } else { None }
             })
         };
+        // 얇은 벽은 1359 틱에 선다
         assert!(run(&shut, false, EMPTY_N).unwrap().contains("closed on nothing"));
         assert_eq!(run(&shut, false, EMPTY_N - 1), None);
-        assert_eq!(run(&shut, true, 3 * EMPTY_N), None);
-        assert_eq!(run(&pen, false, 3 * EMPTY_N), None);
+        assert_eq!(run(&wall, true, 3 * EMPTY_N), None);
+        assert_eq!(run(&wall, false, 3 * EMPTY_N), None);
         // 닫았다가 다시 연다: 쥔 적이 없으면 끝낸다. 넓게 열린 채 여닫는 것과 쥔 동안의 흔들림은 아니다
         let mut reopen = |low: f64, high: f64, hold: bool| {
             p.begin(&HOME);
