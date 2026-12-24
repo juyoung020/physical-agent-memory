@@ -54,6 +54,11 @@ const RELEASE: f64 = 37.0;
 /// 스트림: 목표 하나가 앞 목표에서 갈 수 있는 틱, 목표 없이 기다리는 시간
 const STREAM_STEP: f64 = 60.0;
 const STREAM_WAIT: Duration = Duration::from_millis(300);
+/// 서보가 이만큼(s) 답이 없었으면 전원이 꺼졌던 것이라 그 자리에 다시 선다. 실물에서 세 번 1.6 초 꺼졌고, 그사이 목표는 앞서 가고 팔은 떨어졌는데
+/// 답은 셋 다 됨이었다(한 번은 팔꿈치가 193 틱 모자란 채 토크가 풀려 있었다). 평소 읽기 사이는 0.045 초까지다
+const SILENT: f64 = 0.5;
+/// 이만큼(s) 기다려도 답이 없으면 그만둔다
+const GONE: f64 = 3.0;
 /// 폴링 · 목표 갱신 주기(50 Hz)
 const POLL: Duration = Duration::from_millis(20);
 
@@ -84,6 +89,8 @@ pub trait Bus: Send {
 pub(crate) struct Watch {
     cable: bool,
     bad: u32,
+    /// 마지막으로 읽힌 때([`clock`])
+    seen: Option<f64>,
     last: VecDeque<([u16; 6], [u16; 6])>,
 }
 
@@ -420,14 +427,41 @@ impl<B: Bus + 'static> Arm<B> {
     /// 목표 g 를 걸고 읽어 충돌 정지를 본다([`Watch`]). 멈췄으면 답 JSON
     fn guard(&self, g: &[f64; 6], watch: &mut Watch, at: &str, tr: &mut Trace) -> Option<Value> {
         let tc = tr.t();
-        self.set_goal(g);
-        let (p, l) = self.read_traced(tr, tc, g)?;
+        // 답이 없는 동안에는 목표를 더 밀고 가지 않는다
+        if watch.seen.is_none_or(|t| clock() - t < SILENT) {
+            self.set_goal(g);
+        }
+        let r = self.read_traced(tr, tc, g);
+        if let Some(why) = self.silence(&mut watch.seen, r.map(|r| r.0)) {
+            return Some(json!({"ok": false, "why": format!("{why} ({at})"), "pos": self.cur.lock().unwrap().map(|c| c.0)}));
+        }
+        let (p, l) = r?;
         let stop = watch.stop(g, p, l)?;
         self.set_goal(&self.stay(&p).map(|x| x as f64));
         let err: [i32; 6] = std::array::from_fn(|i| (g[i] - p[i] as f64).round() as i32);
         let why = format!("{stop} {at} err {} load {} per-joint err {err:?} load {l:?}", err[..5].iter().map(|e| e.abs()).max().unwrap_or(0), l[..5].iter().max().unwrap_or(&0));
         self.log(&why);
         Some(json!({"ok": false, "why": why, "pos": p}))
+    }
+
+    /// 서보의 침묵을 잰다. 오래 답이 없다가 읽혔으면 그 자리에 토크를 켜고(전원이 꺼지면 토크도 풀린다) 까닭, 아주 답이 없어도 까닭
+    fn silence(&self, seen: &mut Option<f64>, p: Option<[u16; 6]>) -> Option<String> {
+        let now = clock();
+        let quiet = now - *seen.get_or_insert(now);
+        let why = match p {
+            Some(p) => {
+                *seen = Some(now);
+                if quiet < SILENT {
+                    return None;
+                }
+                self.bus.lock().unwrap().enable(&self.stay(&p));
+                format!("the servos did not answer for {quiet:.1} s (the power dipped?); the arm holds where it is now")
+            }
+            None if quiet < GONE => return None,
+            None => format!("the servos have not answered for {quiet:.1} s: check their power and cable"),
+        };
+        self.log(&why);
+        Some(why)
     }
 
     /// 키 실행(모듈 설명)
@@ -473,7 +507,7 @@ impl<B: Bus + 'static> Arm<B> {
             }
             self.log(&format!("key {k} reached {:?}", self.cur.lock().unwrap().map(|c| c.0)));
         }
-        self.finish(keys.last().map(|k| k.1), torque_off, tr)
+        self.finish(keys.last().map(|k| k.1), torque_off, tr, watch.seen)
     }
 
     /// 스트림 실행(모듈 설명): 줄마다 목표 하나. 답은 정착한 뒤의 것
@@ -498,7 +532,7 @@ impl<B: Bus + 'static> Arm<B> {
         let mut tr = self.open_trace(json!({"start": p0, "stream": true}));
         let (mut flow, mut watch) = (Flow::new(&p0), self.watch());
         if say(w, &json!({"ok": true, "stream": true, "pos": p0})).is_err() {
-            return self.finish(Some(flow.g), false, tr);
+            return self.finish(Some(flow.g), false, tr, watch.seen);
         }
         let mut lost = true;
         for line in r.lines() {
@@ -509,7 +543,12 @@ impl<B: Bus + 'static> Arm<B> {
                 break;
             }
             if req["read"] == true {
-                let Some((p, l)) = self.read() else { break };
+                // 한 번 못 읽은 것은 마지막 값으로 답한다
+                let r = self.read();
+                if let Some(why) = self.silence(&mut watch.seen, r.map(|r| r.0)) {
+                    return tr.close(json!({"ok": false, "why": why, "pos": self.cur.lock().unwrap().map(|c| c.0)}));
+                }
+                let Some((p, l)) = r.or(*self.cur.lock().unwrap()) else { break };
                 if say(w, &json!({"ok": true, "pos": p, "load": l, "hold": self.holds()})).is_err() {
                     break;
                 }
@@ -534,7 +573,7 @@ impl<B: Bus + 'static> Arm<B> {
             }
             self.log("stream lost: hold here");
         }
-        let mut out = self.finish(Some(flow.g), false, tr);
+        let mut out = self.finish(Some(flow.g), false, tr, watch.seen);
         if lost {
             out["ok"] = json!(false);
             out["why"] = json!("stream lost");
@@ -542,14 +581,14 @@ impl<B: Bus + 'static> Arm<B> {
         out
     }
 
-    /// 끝: 정착(팔 관절이 0.2 s 동안 3 틱 안, 1.5 s 까지; 쥐고 있으면 실행기가 계속 쥔다) · torque_off 면 토크 끔 · 답
-    fn finish(&self, goal: Option<[f64; 6]>, torque_off: bool, mut tr: Trace) -> Value {
+    /// 끝: 정착(팔 관절이 0.2 s 동안 3 틱 안, 1.5 s 까지, 답이 없던 서보는 더; 쥐고 있으면 실행기가 계속 쥔다) · torque_off 면 토크 끔 · 답
+    fn finish(&self, goal: Option<[f64; 6]>, torque_off: bool, mut tr: Trace, mut seen: Option<f64>) -> Value {
         let mut out = json!({"ok": true});
         let t1 = Instant::now();
         let (mut last, mut still0): (Option<[u16; 6]>, Option<Instant>) = (None, None);
         // 기록용: 지금 걸린 목표(쥐고 있으면 실행기가 바꾼 것)
         let mut g = goal.unwrap_or_default();
-        while t1.elapsed() < Duration::from_millis(1500) {
+        while t1.elapsed() < Duration::from_millis(1500) || seen.is_some_and(|t| clock() - t >= SILENT) {
             if matches!(self.grip.lock().unwrap().0, Phase::Hold(_)) {
                 // 잠금을 놓고 들어간다: set_goal 이 다시 잠근다
                 let c = *self.cur.lock().unwrap();
@@ -560,7 +599,12 @@ impl<B: Bus + 'static> Arm<B> {
                 }
             }
             let tc = tr.t();
-            if let Some((p, _)) = self.read_traced(&mut tr, tc, &g) {
+            let r = self.read_traced(&mut tr, tc, &g);
+            if let Some(why) = self.silence(&mut seen, r.map(|r| r.0)) {
+                (out["ok"], out["why"]) = (json!(false), json!(why));
+                break;
+            }
+            if let Some((p, _)) = r {
                 if last.is_some_and(|l| (0..5).all(|i| (p[i] as i32 - l[i] as i32).abs() <= 3)) {
                     let s0 = *still0.get_or_insert_with(Instant::now);
                     if s0.elapsed() >= Duration::from_millis(200) {
@@ -573,7 +617,7 @@ impl<B: Bus + 'static> Arm<B> {
             }
             std::thread::sleep(POLL);
         }
-        if torque_off {
+        if torque_off && out["ok"] == true {
             let mut b = self.bus.lock().unwrap();
             b.disable();
             b.grip_limit(1.0);
@@ -725,11 +769,18 @@ mod tests {
         block: f64,
         /// 손목 돌림이 이 틱을 넘으면 줄이 당긴다(부하 600)
         cable: f64,
+        /// 이 사이(만든 뒤 s)에는 전원이 꺼져 답이 없고, 토크도 풀린다
+        dark: (f64, f64),
+        t0: Instant,
         limits: Arc<Mutex<Vec<f64>>>,
     }
     const STEP: f64 = 60.0;
     impl Bus for Fake {
         fn read_all(&mut self) -> Option<([u16; 6], [u16; 6])> {
+            if (self.dark.0..self.dark.1).contains(&self.t0.elapsed().as_secs_f64()) {
+                self.on = false;
+                return None;
+            }
             if self.on {
                 for i in 0..6 {
                     if Some(i) == self.stuck {
@@ -763,7 +814,7 @@ mod tests {
         let limits = Arc::new(Mutex::new(vec![]));
         let path = std::env::temp_dir().join(format!("pam_motion_{}_{:?}.log", std::process::id(), std::thread::current().id()));
         let log = std::fs::File::create(&path).unwrap();
-        let fake = Fake { pos: [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0], goal: [0.0; 6], on: false, stuck, block, cable: 2600.0, limits: limits.clone() };
+        let fake = Fake { pos: [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0], goal: [0.0; 6], on: false, stuck, block, cable: 2600.0, dark: (0.0, 0.0), t0: Instant::now(), limits: limits.clone() };
         (Arm::new(fake, log), limits, path)
     }
 
@@ -803,6 +854,25 @@ mod tests {
         let r = a.run_keys(&[(1.0, [2047.0, 1647.0, 2047.0, 2047.0, 2047.0, 2400.0])], false);
         assert_eq!(r["ok"], false, "{r}");
         assert!(r["why"].as_str().unwrap().starts_with("collision stop key 0"), "{r}");
+    }
+
+    /// 전원이 꺼졌다 돌아오면(동작 중 · 끝나고 정착하는 중) 됨이라고 하지 않고, 돌아온 자리에 토크를 켜고 선다. 한두 번 못 읽은 것은 그대로 간다
+    #[test]
+    fn a_power_dip_is_not_a_success() {
+        let k = |x: f64| [2047.0, x, 2047.0, 2047.0, 2047.0, 2400.0];
+        let run = |dark: (f64, f64)| {
+            let (a, ..) = arm(None, 0.0);
+            a.bus().dark = dark;
+            let r = a.run_keys(&[(1.0, k(1647.0))], false);
+            let b = a.bus();
+            (r, b.on, (b.goal[1] - b.pos[1]).abs())
+        };
+        for dark in [(0.5, 1.4), (1.35, 2.2)] {
+            let (r, on, off) = run(dark);
+            assert!(r["ok"] == false && r["why"].as_str().unwrap().contains("did not answer") && on && off < 1.0, "{dark:?} {r} {on} {off}");
+        }
+        let (r, ..) = run((0.5, 9.0));
+        assert!(r["ok"] == false && r["why"].as_str().unwrap().contains("have not answered"), "{r}");
     }
 
     /// 세게 미는데 안 움직이면 선다. 세게 밀며 가고 있거나, 가볍게 버티는 것은 막힌 것이 아니다
