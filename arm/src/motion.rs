@@ -379,6 +379,15 @@ impl<B: Bus + 'static> Arm<B> {
         }
     }
 
+    /// 지금 자리 p 에 서는 목표. 물고 있으면 집게는 계속 조인다: 지금 자리를 목표로 걸면 쥐는 힘이 0 이 되어 물체가 빠진다
+    fn stay(&self, p: &[u16; 6]) -> [u16; 6] {
+        let mut g = *p;
+        if self.holds() {
+            g[5] = p[5].saturating_sub(HOLD_STEP as u16);
+        }
+        g
+    }
+
     /// 집게가 물체를 물고 있나
     pub(crate) fn holds(&self) -> bool {
         matches!(self.grip.lock().unwrap().0, Phase::Squeeze(..) | Phase::Hold(_))
@@ -414,7 +423,7 @@ impl<B: Bus + 'static> Arm<B> {
         self.set_goal(g);
         let (p, l) = self.read_traced(tr, tc, g)?;
         let stop = watch.stop(g, p, l)?;
-        self.set_goal(&p.map(|x| x as f64));
+        self.set_goal(&self.stay(&p).map(|x| x as f64));
         let err: [i32; 6] = std::array::from_fn(|i| (g[i] - p[i] as f64).round() as i32);
         let why = format!("{stop} {at} err {} load {} per-joint err {err:?} load {l:?}", err[..5].iter().map(|e| e.abs()).max().unwrap_or(0), l[..5].iter().max().unwrap_or(&0));
         self.log(&why);
@@ -430,12 +439,7 @@ impl<B: Bus + 'static> Arm<B> {
             }
         }
         let Some((p0, _)) = self.read() else { return json!({"ok": false, "why": "read fail"}) };
-        // 든 채로 시작하면 집게는 계속 조인다: 지금 자리를 목표로 걸면 쥐는 힘이 0 이 된다
-        let mut at = p0;
-        if matches!(self.grip.lock().unwrap().0, Phase::Hold(_)) {
-            at[5] = p0[5].saturating_sub(HOLD_STEP as u16);
-        }
-        self.bus.lock().unwrap().enable(&at);
+        self.bus.lock().unwrap().enable(&self.stay(&p0));
         let mut tr = self.open_trace(json!({"start": p0, "keys": keys, "torque_off_end": torque_off}));
         let from = p0.map(|x| x as f64);
         let mut watch = self.watch();
@@ -490,7 +494,7 @@ impl<B: Bus + 'static> Arm<B> {
 
     fn run_stream(&self, r: &mut BufReader<TcpStream>, w: &mut TcpStream) -> Value {
         let Some((p0, _)) = self.read() else { return json!({"ok": false, "why": "read fail"}) };
-        self.bus.lock().unwrap().enable(&p0);
+        self.bus.lock().unwrap().enable(&self.stay(&p0));
         let mut tr = self.open_trace(json!({"start": p0, "stream": true}));
         let (mut flow, mut watch) = (Flow::new(&p0), self.watch());
         if say(w, &json!({"ok": true, "stream": true, "pos": p0})).is_err() {
@@ -525,7 +529,7 @@ impl<B: Bus + 'static> Arm<B> {
         // 끊긴 것: 목표를 지금 자리로 당겨 바로 선다
         if lost {
             if let Some((p, _)) = self.read() {
-                flow.g = p.map(|x| x as f64);
+                flow.g = self.stay(&p).map(|x| x as f64);
                 self.set_goal(&flow.g);
             }
             self.log("stream lost: hold here");
@@ -862,6 +866,30 @@ mod tests {
         let g: Vec<f64> = t.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()?["cmd"][5].as_f64()).collect();
         assert!(a.holds() && g.len() > 20 && g.iter().all(|x| (x - 1600.0 + HOLD_STEP).abs() < 2.0), "{g:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 든 채 충돌로 서거나 스트림이 끊겨도 집게는 계속 조인다(실물: 든 채 선 다섯 번 모두 집게 부하가 0–48 로 빠졌다)
+    #[test]
+    fn a_stop_does_not_let_go_of_the_object() {
+        let k = |x: f64, g: f64| [2047.0, x, 2047.0, 2047.0, 2047.0, g];
+        let grab = |a: &Arc<Arm<Fake>>| assert!(a.run_keys(&[(0.6, k(2047.0, 1333.0)), (1.2, k(2047.0, 1333.0))], false)["ok"] == true && a.holds());
+        let (a, ..) = arm(Some(1), 1600.0);
+        grab(&a);
+        let r = a.run_keys(&[(1.0, k(1547.0, 1333.0))], false);
+        assert!(r["ok"] == false && a.holds() && a.bus().goal[5] == 1600.0 - HOLD_STEP, "{r} {}", a.bus().goal[5]);
+
+        let (a, ..) = arm(None, 1600.0);
+        grab(&a);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (b, s) = (a.clone(), l.accept().unwrap().0);
+        let t = std::thread::spawn(move || b.h_move(s));
+        writeln!(c, "{}", json!({"stream": true})).unwrap();
+        BufReader::new(c.try_clone().unwrap()).read_line(&mut String::new()).unwrap();
+        assert_eq!(a.bus().goal[5], 1600.0 - HOLD_STEP);
+        drop(c);
+        t.join().unwrap();
+        assert!(a.holds() && a.bus().goal[5] == 1600.0 - HOLD_STEP, "{}", a.bus().goal[5]);
     }
 
     /// 끝까지 닫지 않는 키는 미리 오므리는 것: 집게가 목표에 못 미쳐 서도 문 것이 아니다
