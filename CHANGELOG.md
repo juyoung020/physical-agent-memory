@@ -169,7 +169,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Physics grasp planner C ABI (libpamplan.so).
 
 ### Changed
-- New `rl/pick.bin`, trained on 1,585 objects with the squeeze of the real servo server: in simulation it lifts 77 % instead of 66 % of shapes and 46 % instead of 35 % of scanned objects it had not seen, 41 % instead of 25 % of the scans when they lie far to the side, and 85 % instead of 27 % of rings with a 2 mm wall. Not tried on the real arm.
+- New `rl/pick.bin`, trained on 1,585 objects with the squeeze of the real servo server: in simulation it lifts 77 % instead of 66 % of shapes and 46 % instead of 35 % of scanned objects it had not seen, 41 % instead of 25 % of the scans when they lie far to the side, and 85 % instead of 27 % of rings with a 2 mm wall. On the real arm it lifted a roll of white tape in 5 of 5 tries, as did the one before it.
 - Objects are no longer turned into upright boxes: razors, tubes and papers keep their own surface (a razor lay 4 mm off its measured points as a box, 1.5 mm without).
 - **Breaking:** `pam-arm move` takes every object as the map's mesh. The boxes, rings and cylinders made from its name and size are gone, and `--shape` with them. Each `--go` keeps the meshes, joints, waypoints and result of the try in its folder.
 - `pam-arm move` can hold a long object anywhere along it: the middle first, then up to 30 mm from it, and `--grip <x> <y>` picks the place. Before, only the middle was tried, so a razor lying next to a tape roll could not be taken by its handle.
