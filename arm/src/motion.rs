@@ -69,11 +69,16 @@ pub trait Bus: Send {
     fn disable(&mut self);
     /// 집게(6 번) 토크 상한(최대 토크의 몫)
     fn grip_limit(&mut self, frac: f64);
+    /// 손목 카메라의 줄이 달린 팔인가: 손목 돌림의 부하 문턱(ROLL_LOAD)은 실물에서 잰 값이라 거기서만 본다(쌍둥이 팔은 같은 동작에서 두 배쯤 나온다)
+    fn has_cable(&self) -> bool {
+        false
+    }
 }
 
 /// 충돌 정지를 재는 셈: 문턱을 이어 넘은 횟수, 최근 STOP_N 번의 (틱, 부하)
 #[derive(Default)]
 struct Watch {
+    cable: bool,
     bad: u32,
     last: VecDeque<([u16; 6], [u16; 6])>,
 }
@@ -82,7 +87,7 @@ impl Watch {
     /// 읽은 값 하나를 더하고, 서야 하면 까닭
     fn stop(&mut self, g: &[f64; 6], p: [u16; 6], l: [u16; 6]) -> Option<&'static str> {
         let err = (0..5).any(|i| (g[i] - p[i] as f64).abs() > STOP_ERR);
-        self.bad = if err || l[..5].iter().any(|x| *x > STOP_LOAD) || l[4] > ROLL_LOAD { self.bad + 1 } else { 0 };
+        self.bad = if err || l[..5].iter().any(|x| *x > STOP_LOAD) || self.cable && l[4] > ROLL_LOAD { self.bad + 1 } else { 0 };
         self.last.push_back((p, l));
         if self.last.len() > STOP_N as usize {
             self.last.pop_front();
@@ -359,6 +364,10 @@ impl<B: Bus + 'static> Arm<B> {
         Some(r)
     }
 
+    fn watch(&self) -> Watch {
+        Watch { cable: self.bus.lock().unwrap().has_cable(), ..Default::default() }
+    }
+
     /// 목표 g 를 걸고 읽어 충돌 정지를 본다([`Watch`]). 멈췄으면 답 JSON
     fn guard(&self, g: &[f64; 6], watch: &mut Watch, at: &str, tr: &mut Trace) -> Option<Value> {
         let tc = tr.t();
@@ -378,7 +387,7 @@ impl<B: Bus + 'static> Arm<B> {
         self.bus.lock().unwrap().enable(&p0);
         let mut tr = self.open_trace(json!({"start": p0, "keys": keys, "torque_off_end": torque_off}));
         let mut start = p0.map(|x| x as f64);
-        let (mut t_prev, mut watch) = (0.0, Watch::default());
+        let (mut t_prev, mut watch) = (0.0, self.watch());
         let t0 = tr.t0;
         let (mut a5, mut closing) = (start[5], false);
         for (k, (tk, tgt)) in keys.iter().enumerate() {
@@ -416,7 +425,7 @@ impl<B: Bus + 'static> Arm<B> {
         let Some((p0, _)) = self.read() else { return json!({"ok": false, "why": "read fail"}) };
         self.bus.lock().unwrap().enable(&p0);
         let mut tr = self.open_trace(json!({"start": p0, "stream": true}));
-        let (mut g, mut watch) = (p0.map(|x| x as f64), Watch::default());
+        let (mut g, mut watch) = (p0.map(|x| x as f64), self.watch());
         let mut open = p0[5] as f64; // 닫기 시작한 집게 자리
         let mut press = 0;
         if say(w, &json!({"ok": true, "stream": true, "pos": p0})).is_err() {
@@ -677,6 +686,9 @@ mod tests {
         }
         fn grip_limit(&mut self, frac: f64) {
             self.limits.lock().unwrap().push(frac);
+        }
+        fn has_cable(&self) -> bool {
+            true
         }
     }
 

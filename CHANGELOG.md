@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm rl status` says after a pick whether the object is still in the jaws (`holding`).
 - First object put on another one by the learned policies on the real arm: a roll of tape on a book, one try.
 - New `rl/place.bin`, trained from the moments when `rl/pick.bin` had just lifted an object, and to let go low: in a simulated copy of a real desk the jaws open at the height of the book instead of 18 mm above it. Both together succeed in 44 % of simulated episodes with the map 1 cm off.
 - `pam-arm look <object> --on <other>`: also answers whether the object stands on the other one, to check a stack after it was put there. Tested on made-up objects; on the real arm only with objects that are not stacked.
@@ -340,6 +341,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- `pam-arm rest` and `sweep` refuse to move while the jaws hold an object; they used to open the jaws and drop it in front of the base.
+- The twin arm keeps its own record of the last policy run. A run on it used to overwrite the one of the real arm, and `rl back` then refused to put the held object down.
 - The servo server stops the arm when a joint pushes hard and does not move (load over 650, 12 ticks or less in ten readings). It used to push on until the load passed 900.
 - `pam-arm grip-cal` checks its way against the map before it moves.
 - Learned policies keep the wrist within 966 to 2961 ticks, so that the wrist camera's cable does not catch, and the servo server stops the arm when the wrist roll has to push harder than it ever does without a cable in the way.

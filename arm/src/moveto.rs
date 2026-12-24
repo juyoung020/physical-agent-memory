@@ -1147,9 +1147,16 @@ pub fn rest(v: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// 훑기와 쉬기는 집게를 벌리거나 접는다: 든 물체가 있으면 떨어진다
+const HOLDS: &str = "the jaws hold an object: put it down first (pam-arm rl back after a pick)";
+
 /// 쉬는 자세로 가서 토크를 끔
 fn rest_arm(v: &[String]) -> Result<([f64; 6], Value), String> {
     let arm = ArmAddr::from_args(v, crate::source::REAL_ARM)?;
+    // 든 채로 쉬러 가면 물체를 받침 앞에 떨어뜨리고 집게가 그 안에 내려앉는다(실물 테이프, 2026-12-24)
+    if crate::rl::in_jaws(&arm)? {
+        return Err(HOLDS.into());
+    }
     let s = arm.state()?;
     // 이미 쉬는 자세 둘레면 위로 돌아가지 않고 바로
     let w = if (0..5).all(|k| (s[k] - REST[k]).abs() < 60.0) { (home_ways()[2..].to_vec(), json!({})) } else { clear_home(&s) };
@@ -1257,6 +1264,9 @@ fn sweep_job(v: &[String], robot_xml: &Path, t0: Instant) -> Result<Value, Value
     let mem = v.iter().position(|a| a == "--mem").and_then(|i| v.get(i + 1)).map_or_else(|| PathBuf::from("data/memory/desk"), PathBuf::from);
     let go = v.iter().any(|a| a == "--go");
     let arm = ArmAddr::from_args(v, crate::source::REAL_ARM).map_err(usage)?;
+    if go && crate::rl::in_jaws(&arm).map_err(usage)? {
+        return Err(usage(HOLDS.into()));
+    }
     let mut robot = kin::load(robot_xml).map_err(usage)?;
     robot.apply_calib(&crate::calib::default_path()).map_err(usage)?;
     let start = match arm.state() {

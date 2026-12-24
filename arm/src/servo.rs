@@ -176,6 +176,9 @@ impl motion::Bus for Bus {
             self.write(id, ADDR_TORQUE, &[0]);
         }
     }
+    fn has_cable(&self) -> bool {
+        true
+    }
     fn grip_limit(&mut self, frac: f64) {
         let v = (1000.0 * frac) as u16;
         self.write(6, ADDR_TORQUE_LIMIT, &[(v & 0xFF) as u8, (v >> 8) as u8]);

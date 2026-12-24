@@ -143,7 +143,7 @@ impl ArmAddr {
     }
 
     /// 주소에 한 줄 보내고 답 한 줄(JSON)
-    fn ask(addr: &str, req: &Value, wait_s: u64) -> Result<Value, String> {
+    pub(crate) fn ask(addr: &str, req: &Value, wait_s: u64) -> Result<Value, String> {
         let mut s = TcpStream::connect(addr).map_err(|e| format!("서보 서버 {addr}: {e}"))?;
         s.set_read_timeout(Some(Duration::from_secs(wait_s))).ok();
         writeln!(s, "{req}").map_err(|e| e.to_string())?;

@@ -17,7 +17,7 @@ pub const HELP: &str = "pam-arm rl on focus|pick <O<id>|name|x y> [--mem <memory
 pam-arm rl on place <O<id>|name|x y> --on <O<id>|name> [same options]
 pam-arm rl off       turn the running policy off: the arm stops where it is and keeps its torque
 pam-arm rl back      put the object the last pick holds down where it was grasped: back along the way it was lifted, open, up again
-pam-arm rl status    which policy runs, on what, and how the last one ended
+pam-arm rl status    which policy runs, on what, and how the last one ended; after a pick also whether the object is still in the jaws (holding)
 
   Turns a learned policy on for one object and answers in one JSON line when it is off again (reached, time over, rl off, or stopped for safety).
   focus: turns the wrist camera to the object and stops with it in the middle of the picture at a distance that fits its size. The jaws do not move.
@@ -45,7 +45,18 @@ const ENC: usize = 7 * 48 + 49 * 64;
 /// 물체 하나를 나타내는 점 수
 const PTS: usize = 32;
 /// 켜져 있는 동안 표시 · 끄기 파일
-const DIR: &str = "data/rl";
+/// 켠 정책의 상태를 두는 폴더: 실물은 data/rl, 다른 팔(쌍둥이)은 그 안의 포트 이름 폴더. 하나를 같이 쓰면 가상 팔 시험이 실물의 마지막 집기를 덮어써
+/// 든 물체를 내려놓지 못한다(2026-12-24)
+static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn dir() -> &'static Path {
+    DIR.get_or_init(|| "data/rl".into())
+}
+
+fn dir_of(arm: &ArmAddr) -> PathBuf {
+    let port = arm.state.rsplit(':').next().unwrap_or_default();
+    if REAL_ARM.ends_with(port) { "data/rl".into() } else { Path::new("data/rl").join(port) }
+}
 
 /// 가중치 하나: 입력 정규화 + ELU 층(열 우선, 끝 입력은 치우침 1)
 pub struct Net {
@@ -306,7 +317,7 @@ pub(crate) fn view_json(s: &See) -> Value {
 }
 
 fn put_status(v: &Value) {
-    let p = Path::new(DIR);
+    let p = dir();
     let _ = std::fs::create_dir_all(p);
     // 읽는 쪽이 쓰다 만 파일을 보지 않게
     if std::fs::write(p.join("status.tmp"), v.to_string()).is_ok() {
@@ -314,13 +325,33 @@ fn put_status(v: &Value) {
     }
 }
 fn status() -> Value {
-    let mut v: Value = std::fs::read_to_string(Path::new(DIR).join("status.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({"on": false}));
+    let mut v: Value = std::fs::read_to_string(dir().join("status.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({"on": false}));
     // 1.5 초 넘게 소식이 없으면 돌던 프로그램이 죽은 것
     if v["on"] == true && crate::source::now() - v["at"].as_f64().unwrap_or(0.0) > 1.5 {
         v["on"] = json!(false);
         v["why"] = json!("the program that ran it is gone");
     }
     v
+}
+
+/// 마지막으로 든 물체가 아직 손에 있나: 서버가 문 것이 없다고 하거나 집게가 빈손 자리까지 닫혔으면 놓친 것(지도의 쥠과 같은 기준, held.rs)
+fn holding(hold: bool, grip: f64, empty: f64) -> bool {
+    hold && grip > empty + crate::held::DROP_OVER_EMPTY
+}
+
+/// 지금 이 팔의 집게에 물체가 있나
+pub(crate) fn in_jaws(arm: &ArmAddr) -> Result<bool, String> {
+    let q = ArmAddr::ask(&arm.state, &json!({"cmd": "state"}), 2)?;
+    Ok(holding(q["hold"] == true, q["pos"][5].as_f64().ok_or("no gripper reading")?, crate::held::grip_empty_tick()))
+}
+
+/// [`status`] 에, 물체를 든 채 끝난 집기면 지금도 들고 있는지("holding")를 더한다. 정책이 끝난 뒤에는 아무도 보고 있지 않다
+fn status_now(v: &[String]) -> Result<Value, String> {
+    let mut s = status();
+    if s["on"] != true && s["policy"] == "pick" && s["hold"] == true {
+        s["holding"] = json!(in_jaws(&ArmAddr::from_args(v, REAL_ARM)?)?);
+    }
+    Ok(s)
 }
 
 /// 집기 기록(관절 읽은 값과 집게 상태)에서 내려놓는 길: 끝에서 쥔 순간까지 거꾸로 `STEP` 줄마다, 거기서 벌리고, 어깨를 들어 물러남.
@@ -396,11 +427,14 @@ fn again(v: &[String], mut on: impl FnMut(&[String]) -> Result<Value, String>, m
 pub fn run(v: &[String], robot_xml: &Path) -> i32 {
     // 도움말을 물었으면 어느 명령이든 움직이지 않는다
     let help = v.iter().any(|a| a == "--help" || a == "-h");
+    if let Ok(a) = ArmAddr::from_args(v, REAL_ARM) {
+        let _ = DIR.set(dir_of(&a));
+    }
     let r = match v.get(1).map(String::as_str).filter(|_| !help) {
         Some("on") => again(v, |v| on(v, robot_xml), |v| crate::look::job(v, robot_xml)),
         Some("off") => Ok(off()),
         Some("back") => back(v),
-        Some("status") => Ok(status()),
+        Some("status") => status_now(v),
         _ => {
             println!("{HELP}");
             return if help { 0 } else { 2 };
@@ -415,7 +449,7 @@ fn off() -> Value {
     if status()["on"] != true {
         return json!({"ok": true, "on": false});
     }
-    let _ = std::fs::write(Path::new(DIR).join("off"), "");
+    let _ = std::fs::write(dir().join("off"), "");
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(4) {
         if status()["on"] != true {
@@ -526,7 +560,7 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     if status()["on"] == true {
         return Err("a policy is already on: pam-arm rl off".into());
     }
-    let _ = std::fs::remove_file(Path::new(DIR).join("off"));
+    let _ = std::fs::remove_file(dir().join("off"));
     let mut r = (|| {
         if !before.is_empty() {
             put_status(&json!({"on": true, "policy": name, "object": label, "at": crate::source::now() + 10.0}));
@@ -763,8 +797,8 @@ fn drive(p: &mut dyn Policy, arm: &ArmAddr, secs: f64, name: &str, label: &str, 
         if k % 10 == 0 {
             put_status(&json!({"on": true, "policy": name, "object": label, "s": t0.elapsed().as_secs_f64(), "at": crate::source::now(), "view": p.view(&q)}));
         }
-        if Path::new(DIR).join("off").exists() {
-            let _ = std::fs::remove_file(Path::new(DIR).join("off"));
+        if dir().join("off").exists() {
+            let _ = std::fs::remove_file(dir().join("off"));
             why = Some("turned off".to_string());
             break;
         }
@@ -828,6 +862,18 @@ mod tests {
         assert_eq!(lift, [1956.0, 1972.0, 1980.0, 1980.0, 1720.0]);
         assert!(w[..3].iter().all(|x| x.1[5] < 1369.0) && w[3..].iter().all(|x| x.1[5] == 1699.0) && w[3].0 == "open");
         assert!(way_back(&rows[..20], 1369.0).is_none());
+    }
+
+    #[test]
+    fn each_arm_has_its_own_record() {
+        let of = |a: &str| dir_of(&ArmAddr::new(a).unwrap());
+        assert_eq!((of(REAL_ARM), of("127.0.0.1:17755")), (PathBuf::from("data/rl"), PathBuf::from("data/rl/17755")));
+    }
+
+    /// 실물 틱: 빈손 1341, 든 테이프 벽 1369, 빈손으로 끝까지 닫힌 것 1344
+    #[test]
+    fn a_dropped_object_is_noticed_after_the_pick() {
+        assert_eq!([(true, 1369.0), (true, 1350.0), (true, 1344.0), (false, 1700.0)].map(|(h, g)| holding(h, g, 1341.0)), [true, true, false, false]);
     }
 
     #[test]

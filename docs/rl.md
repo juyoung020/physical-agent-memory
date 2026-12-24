@@ -50,7 +50,7 @@ Little endian, no padding:
 | focus | 50 | 50 → 128 → 128 → 64 → 6 (the point encoder is stored but unused) |
 | pick, place | 78 | 78 + 5 × 64 encoder features → 512 → 256 → 128 → 6 |
 
-The six outputs are clamped to ±1, scaled by 0.05 rad (wrist roll and gripper 0.08) and added to the joint goals at 50 Hz. A goal stays within 0.2 rad of the measured joint. The wrist roll goal also stays within −1.60 to 1.46 rad (`kin::ROLL`), clear of the camera cable. An upper end of 1.92 left the success of the pick policy at 42 % on 64 objects it had not seen (1,536 simulated episodes); 1.46 has not been measured there.
+The six outputs are clamped to ±1, scaled by 0.05 rad (wrist roll and gripper 0.08) and added to the joint goals at 50 Hz. A goal stays within 0.2 rad of the measured joint. The wrist roll goal also stays within −1.60 to 1.46 rad (`kin::ROLL`), clear of the camera cable. An upper end of 1.92 left the success of the pick policy at 42 % on 64 objects it had not seen (1,536 simulated episodes); with 1.46 it was 42.3 % against 42.2 %.
 
 ## Inputs of `focus`
 
@@ -93,6 +93,8 @@ pam-arm rl off
 pam-arm rl back
 pam-arm rl status
 ```
+
+After a pick nothing watches the jaws; `rl status` asks the servo server and answers `holding`: true while the jaws are blocked by something and are open further than an empty close.
 
 `rl back` puts the object that the last `pick` holds down where it was grasped: the recorded way back, open, up. It refuses when the last run was not a pick that holds something or when the arm has moved since. On the real arm: 3 of 3 with the roll of tape.
 
