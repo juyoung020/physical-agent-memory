@@ -983,6 +983,11 @@ fn puts(s: &Step) -> bool {
     matches!(s, Step::Place(_) | Step::PlaceOn(_) | Step::Beside(..) | Step::Edge(..) | Step::Free)
 }
 
+/// 무엇을 든 채 시작해도 되는 차례: 다른 일 앞에 놓는다
+fn lets_go(steps: &[Step]) -> bool {
+    steps.iter().find(|s| !matches!(s, Step::Go(_) | Step::By(_))) == Some(&Step::Open)
+}
+
 /// 이 단계가 자리를 알아야 하는 물체들
 fn needs(objs: &[Obj], s: &Step) -> Vec<u64> {
     match s {
@@ -1018,10 +1023,13 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         Err(_) if !go => REST,
         Err(e) => return Err(e),
     };
-    if go && crate::rl::in_jaws(&arm)? {
-        return Err("the jaws already hold an object: put it down first (pam-arm rl back after a pick)".into());
+    let full = go && crate::rl::in_jaws(&arm)?;
+    if full && !lets_go(&steps) {
+        return Err("the jaws already hold an object: put it down first (pam-arm rl back after a pick, or a list that begins with open, or with go steps and then open)".into());
     }
-    let run = Run::new(robot, crate::rl::map(&mem)?, start);
+    let mut run = Run::new(robot, crate::rl::map(&mem)?, start);
+    // 무엇인지는 모르지만 `open` 까지 놓지 않는다
+    run.shut = full.then_some(start[5]);
 
     // 움직이기 전: 단계마다 닿는지 끝까지 셈해 본다. 집은 뒤의 손 자세는 물체 위에서 곧게 문 것으로 어림
     let mut dry = Run { at: if low(&run.robot, &start) { UP } else { start }, ..run.clone() };
@@ -1173,6 +1181,12 @@ mod tests {
             assert!((p[0] - to[0]).hypot(p[1] - to[1]) < 0.005 && (p[2] - kin::DESK_Z - GAP).abs() < 0.005, "{to:?} {p:?}");
             assert!(run.held.is_none() && (run.objs[0].c[0] - to[0]).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn a_full_hand_must_let_go_first() {
+        let ok = |s: &str| lets_go(&parse(s).unwrap());
+        assert!(ok("open; rest") && ok("go by 0 0 -40; open; pick O1") && !ok("rest") && !ok("pick O1; open") && !ok("go 200 0 90"));
     }
 
     /// 말로 준 자리: 옆은 닿지 않게, 가장자리는 윗면 안쪽에, 빈 자리는 모두에게서 떨어져

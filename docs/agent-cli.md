@@ -169,6 +169,8 @@ pam-arm seq "pick O3; place on O7; pick cup; place 220 -60; rest" --go
 pam-arm seq "grab drawer.handle; go by -70 0 0; open; rest" --go
 ```
 
+With an object already in the jaws (a list that stopped with `holding`, a servo server started again while the arm held something) a list starts only when it lets go first: `open`, or `go` steps and then `open`.
+
 Before anything moves every step is checked for reach; the way of each step is checked against the map before it starts, with the held object in the jaws and moved objects at their new places. An object that was placed, dragged or pushed is known at its new place, so a later step can pick it again or put something on it.
 
 **One motion.** Hand steps that follow each other, a `rest` after them, and the way to the pose where the next `pick` turns its policy on go to the servo server as one motion, without a stop between them. The arm goes on without settling before and after the policy. After `grab` the arm waits until the jaws hold (0.3 s after contact), and only then goes on. `rest` takes the quickest of the clear ways, straight to the rest pose when nothing is in between; it goes ahead when a way only grazes something (less than 8 mm deep on the map) and otherwise stays up and names the object; `pam-arm rest` goes all the same.

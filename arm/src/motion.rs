@@ -59,6 +59,9 @@ const SQUEEZE: f64 = 23.0;
 const HOLD_STEP: f64 = 61.0;
 pub const HOLD_FRAC: f64 = 0.7;
 const RELEASE: f64 = 37.0;
+/// 켜질 때, 읽은 집게 − 목표(서보는 GRIP_TICK0 아래의 목표를 거기로 자른다)가 이만큼(틱)을 넘으면 물체를 문 것. 이 차이 × 8 이 부하다.
+/// 실물 기록: 빈손 6–11, 쥠은 하나 빼고 모두 14 위(2026-12-24 의 897 개)
+const ADOPT: f64 = 12.0;
 /// 스트림: 목표 하나가 앞 목표에서 갈 수 있는 틱, 목표 없이 기다리는 시간
 const STREAM_STEP: f64 = 60.0;
 const STREAM_WAIT: Duration = Duration::from_millis(300);
@@ -84,6 +87,10 @@ pub trait Bus: Send {
     fn disable(&mut self);
     /// 집게(6 번) 토크 상한(최대 토크의 몫)
     fn grip_limit(&mut self, frac: f64);
+    /// 토크가 켜져 있으면 집게 서보에 지금 걸려 있는 목표(틱)
+    fn grip_goal(&mut self) -> Option<u16> {
+        None
+    }
     /// 집게 서보의 전압(V), 모르면 None
     fn volt(&self) -> Option<f64> {
         None
@@ -435,6 +442,20 @@ impl<B: Bus + 'static> Arm<B> {
     /// 집게가 물체를 물고 있나
     pub(crate) fn holds(&self) -> bool {
         matches!(self.grip.lock().unwrap().0, Phase::Squeeze(..) | Phase::Hold(_))
+    }
+
+    /// 서버가 켜질 때 한 번(읽은 뒤): 앞의 서버가 쥔 채 끝났으면 서보는 아직 그 목표로 조이고 있다. 그 쥠을 이어받지 않으면 빈손으로 알고
+    /// 쉬러 가며 벌려 떨어뜨린다
+    pub fn adopt(&self) -> bool {
+        let goal = self.bus.lock().unwrap().grip_goal();
+        let (Some(goal), Some((p, load))) = (goal, *self.cur.lock().unwrap()) else { return false };
+        if p[5] as f64 - (goal as f64).max(kin::GRIP_TICK0) > ADOPT {
+            self.grip.lock().unwrap().0 = Phase::Hold(p[5] as f64);
+            self.bus.lock().unwrap().grip_limit(HOLD_FRAC);
+            self.log(&format!("gripper_hold {} taken over (goal {goal}, load {})", p[5], load[5]));
+            return true;
+        }
+        false
     }
 
     /// 답: 정말 보낸 틱(부하에 따라 당긴 것)

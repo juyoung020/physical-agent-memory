@@ -201,6 +201,11 @@ impl motion::Bus for Bus {
             self.write(id, ADDR_TORQUE, &[0]);
         }
     }
+    fn grip_goal(&mut self) -> Option<u16> {
+        // 토크 켬 · 가속 · 목표
+        let r = (0..3).find_map(|_| self.read(6, ADDR_TORQUE, 4))?;
+        (r[0] == 1).then(|| r[2] as u16 | (r[3] as u16) << 8)
+    }
     fn volt(&self) -> Option<f64> {
         self.volt
     }
@@ -288,6 +293,31 @@ mod tests {
         });
         (regs, bus)
     }
+    #[cfg(target_os = "linux")]
+    fn server(bus: Bus, name: &str) -> std::sync::Arc<motion::Arm<Bus>> {
+        let log = std::env::temp_dir().join(format!("pam_servo_{}_{name}.log", std::process::id()));
+        let arm = motion::Arm::new(bus, std::fs::File::create(log).unwrap());
+        arm.read().unwrap();
+        arm
+    }
+
+    /// 물체를 든 팔 옆에서 서버를 다시 켜면 쥠을 이어받아, 다음 동작 내내 조이고 있다. 토크가 꺼졌거나 막힌 데가 없으면 빈손이다
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restarted_server_knows_what_it_holds() {
+        for (name, block, torque, goal, held) in [("held", 1600, 1, 1539, true), ("thin", 1362, 1, 1333, true), ("off", 1600, 0, 1539, false), ("open", 0, 1, 1900, false), ("empty", 1343, 1, 1230, false)] {
+            let (regs, bus) = servos(block, torque, goal);
+            let arm = server(bus, name);
+            assert!(!arm.holds());
+            assert_eq!((arm.adopt(), arm.holds()), (held, held), "{name}");
+            if held {
+                let r = arm.run_keys(&[(0.2, [2147.0, 2047.0, 2047.0, 2047.0, 2047.0, 1333.0])], motion::End { torque_off: false, settle: true, until_hold: false });
+                let g = regs.lock().unwrap()[6];
+                assert!(r["ok"] == true && arm.holds() && u16::from_le_bytes([g[42], g[43]]) < block - 20 && u16::from_le_bytes([g[48], g[49]]) == 700, "{name} {r}");
+            }
+        }
+    }
+
     /// `--acc` 는 여섯 서보의 레지스터 41 에 가고 기록 첫 줄에 읽힌다. 전원이 꺼졌다 돌아온 뒤에도 다시 쓴다. 주지 않으면 0
     #[cfg(target_os = "linux")]
     #[test]
@@ -359,6 +389,9 @@ pub fn run(v: &[String]) -> Result<(), String> {
     let log = motion::open_log(&log_path)?;
     let arm = motion::Arm::new(Bus { p: Port::open(port)?, volt: None, acc }, log);
     arm.read().ok_or("서보 6 개를 읽지 못함(전원 · 포트 · ID 1–6 확인)")?;
+    if arm.adopt() {
+        eprintln!("집게가 물체를 쥔 채다: 쥠을 이어받음");
+    }
     {
         let regs = start(&mut arm.bus());
         arm.log(&format!("registers {}", json!(regs)));
