@@ -57,8 +57,9 @@ const BITE: f64 = 7.0;
 const BITE_N: usize = 12;
 
 /// 이어서 놓을 곳
+#[derive(Clone)]
 struct Onto {
-    net: Net,
+    net: std::sync::Arc<Net>,
     /// `Pick::others` 안의 번호
     at: usize,
     /// 놓기 정책이 맡았나
@@ -68,8 +69,9 @@ struct Onto {
     jaw: f64,
 }
 
+#[derive(Clone)]
 pub(crate) struct Pick {
-    net: Net,
+    net: std::sync::Arc<Net>,
     robot: Robot,
     vol: kin::ArmVolume,
     t: Shape,
@@ -102,7 +104,7 @@ pub(crate) struct Pick {
     skip: Vec<V3>,
     onto: Option<Onto>,
     /// 칸마다 신경망이 받은 것과 낸 것을 적을 곳(`rl on --obs`)
-    log: Option<std::fs::File>,
+    log: Option<std::sync::Arc<std::fs::File>>,
     /// Some 이면 멈추는 규칙이 멈추지 않고 까닭만 여기 적는다(규칙이 맞는지 재는 `rl bench`)
     pub(crate) told: Option<Vec<String>>,
 }
@@ -127,7 +129,7 @@ impl Pick {
         }
         let others = objs.iter().filter(|o| o.id != id).filter_map(|o| shape(o, COS_REST)).collect();
         let tris = o.tris.iter().map(|f| f.map(|v| sub(v, t.p))).collect();
-        Ok(Pick { net: Net::read(net)?, robot, vol, from: (t.p, t.r), t, tris, slid: [0.0; 3], others, goal: HOME, last: [0.0; 6], rel: None, was: Default::default(), kept: None, up: 0, up_at: 0.0, pinch: None, empty: 0, low_grip: f64::MAX, stuck: [0; 5], skip: vec![], onto: None, log: None, told: None })
+        Ok(Pick { net: Net::read(net)?.into(), robot, vol, from: (t.p, t.r), t, tris, slid: [0.0; 3], others, goal: HOME, last: [0.0; 6], rel: None, was: Default::default(), kept: None, up: 0, up_at: 0.0, pinch: None, empty: 0, low_grip: f64::MAX, stuck: [0; 5], skip: vec![], onto: None, log: None, told: None })
     }
     /// 든 뒤 물체 `on` 위에 놓을 것이다
     pub(crate) fn then_place(&mut self, net: &[u8], objs: &[Obj], id: u64, on: u64) -> Result<(), String> {
@@ -138,7 +140,7 @@ impl Pick {
             return Err(format!("the object to put it on is {:.0} mm away at {:.0}°; place was trained for {:.0} to {:.0} mm within {:.0}°", r * 1e3, a.to_degrees(), ONTO.0 * 1e3, ONTO.1 * 1e3, ONTO_SIDE.to_degrees()));
         }
         let at = self.others.iter().position(|s| s.p == w.p && s.zlo == w.zlo).ok_or("no such object to put it on")?;
-        self.onto = Some(Onto { net: Net::read(net)?, at, on: false, away: 0, jaw: 0.0 });
+        self.onto = Some(Onto { net: Net::read(net)?.into(), at, on: false, away: 0, jaw: 0.0 });
         Ok(())
     }
     /// 두 턱이 물체를 문 때의 손
@@ -294,9 +296,9 @@ impl Policy for Pick {
         let net = self.onto.as_ref().filter(|o| o.on).map_or(&self.net, |o| &o.net);
         let seen = observe(&b, &self.t, on.map(|i| (&self.others[i], COS)), &others);
         let a = net.run(&seen);
-        if let Some(f) = self.log.as_mut() {
+        if let Some(f) = &self.log {
             let line = json!({"t": crate::source::now(), "q": q, "qd": qd, "hold": hold, "goal": self.goal, "raw": seen.raw, "sets": seen.sets, "act": a});
-            let _ = std::io::Write::write_all(f, format!("{line}\n").as_bytes());
+            let _ = std::io::Write::write_all(&mut &**f, format!("{line}\n").as_bytes());
         }
         self.last = a.map(|x| x.clamp(-1.0, 1.0));
         for i in 0..6 {
@@ -319,7 +321,7 @@ impl Policy for Pick {
         Step::Go(go)
     }
     fn record(&mut self, to: std::fs::File) {
-        self.log = Some(to);
+        self.log = Some(to.into());
     }
     fn view(&self, q: &[f64; 6]) -> Value {
         let h = Hand::of(&self.robot, q);

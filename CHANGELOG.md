@@ -8,7 +8,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Added
 - `pam-arm seq "pick O3; place on O7; press button; rest" --go`: several things in one call, without the agent in between; it stops at the first step that fails. New hand steps: `grab`, `go`, `go by`, `push`, `press`. Places in words: `place on`, `beside`, `edge of`, `free`. Tried on the twin arm only.
 - Scenes can have drawers and push buttons: `fixed` and `slide` lines, seven scenes in `arm/scenes/` (three frictions, one drawer at an angle, three springs), and `pam-arm twin --poses` writes how far each has moved (`docs/sim.md`).
-- `pam-arm rl bench`: tries a pick policy on many scenes in the physics without waiting (420 picks in about half a minute) and counts how often each refusing rule is wrong; with `--place` it also sets the object on another one.
+- `pam-arm rl bench`: tries a pick policy on many scenes in the physics without waiting (420 picks in about ten seconds on 12 threads) and counts how often each refusing rule is wrong; with `--place` it also sets the object on another one.
 - `pam-arm touch <x> <y> --go`: the closed fingertips touch the bare desk once, in one motion, and the answer has the height of the desk there. Tried on the twin arm only.
 - `pam-arm rl on pick --obs <file>` records what the policy saw and did at every step.
 - Motion traces of the real arm carry the supply voltage at the gripper servo and, in the first line, the acceleration limits of the servos.

@@ -6,8 +6,9 @@ use crate::rl::{Check, Policy, Step};
 use crate::source::{model_q, ticks};
 use crate::{motion, phys, sim, twin};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// 정책의 한 칸(s)
 const DT: f64 = 0.02;
@@ -20,10 +21,46 @@ const HIT: f64 = 0.01;
 const OFF: f64 = 0.005;
 const TURN: f64 = 0.09;
 
-struct Job {
-    scene: PathBuf,
-    weights: usize,
-    near: usize,
+/// 모든 장면이 함께 쓰는 것
+struct Common<'a> {
+    nets: &'a [(String, Vec<u8>)],
+    place: Option<&'a [u8]>,
+    robot_xml: &'a Path,
+    robot: kin::Robot,
+    /// 관절 영점 보정(rad)
+    off: [f64; 6],
+    vol: kin::ArmVolume,
+    secs: f64,
+}
+impl Common<'_> {
+    fn new<'a>(nets: &'a [(String, Vec<u8>)], place: Option<&'a [u8]>, robot_xml: &'a Path, secs: f64) -> Result<Common<'a>, String> {
+        let mut robot = kin::load(robot_xml)?;
+        robot.limits[4] = kin::ROLL;
+        robot.apply_calib(&crate::calib::default_path())?;
+        let off = robot.joint_offset;
+        let robot = robot.in_model();
+        let vol = robot.arm_volume(&robot_xml.parent().unwrap_or(Path::new(".")).join("assets"), -0.012, &["base"])?;
+        Ok(Common { nets, place, robot_xml, robot, off, vol, secs })
+    }
+}
+
+/// 장면 하나에서 판마다 같은 것: 물리 모델(물체가 자리 잡은 상태까지)과 정책마다 켜기 전 규칙의 답
+struct Stage {
+    name: Option<String>,
+    sc: sim::Scene,
+    model: Result<phys::Model, String>,
+    ready: Vec<Result<Ready, String>>,
+}
+
+/// 켜기 전 규칙을 다 거친 정책 하나
+#[derive(Clone)]
+struct Ready {
+    p: crate::rlpick::Pick,
+    /// 정책을 켜기 전에 가는 길
+    ways: Vec<crate::moveto::Way>,
+    told: Vec<String>,
+    /// 놓을 물체(장면 번호)
+    onto: Option<usize>,
 }
 
 /// 까닭에서 자리 · 이름을 뺀 규칙 이름
@@ -39,35 +76,41 @@ fn rule(why: &str) -> String {
     out.join(" ")
 }
 
-fn one(j: &Job, nets: &[(String, Vec<u8>)], place: Option<&[u8]>, robot_xml: &Path, secs: f64) -> Result<Value, String> {
-    let mut robot = kin::load(robot_xml)?;
-    robot.limits[4] = kin::ROLL;
-    robot.apply_calib(&crate::calib::default_path())?;
-    let off = robot.joint_offset;
-    let robot = robot.in_model();
-    let vol = robot.arm_volume(&robot_xml.parent().unwrap_or(Path::new(".")).join("assets"), -0.012, &["base"])?;
-    let objs = crate::rl::map(&j.scene)?;
+fn stage(c: &Common, scene: &Path) -> Result<Stage, String> {
+    let objs = crate::rl::map(scene)?;
+    let ready: Vec<_> = c.nets.iter().map(|n| ready(c, &n.1, &objs)).collect();
+    let sc = sim::load_scene(scene)?;
+    // 물체가 자리 잡은 상태는 모델에 남는다: 판마다 다시 재지 않게 여기서 한 번
+    let model = if ready.iter().any(Result::is_ok) {
+        phys::Model::new(c.robot_xml, &sc).and_then(|m| phys::PhysScene::new(&m, &kin::model_from_ticks(&c.off, &crate::source::REST)).map(drop).map(|_| m))
+    } else {
+        Err(String::new())
+    };
+    Ok(Stage { name: scene.file_stem().map(|s| s.to_string_lossy().into_owned()), sc, model, ready })
+}
+
+fn ready(c: &Common, net: &[u8], objs: &[crate::act::Obj]) -> Result<Ready, String> {
     let id = objs.first().ok_or("no object in the scene")?.id;
     let mut told: Vec<String> = vec![];
-    let mut p = crate::rlpick::Pick::new(&nets[j.weights].1, robot, vol, &objs, id)?;
+    let mut p = crate::rlpick::Pick::new(net, c.robot.clone(), c.vol.clone(), objs, id)?;
 
     // 놓기: 장면의 둘째 물체 위에
-    let onto = match place {
+    let onto = match c.place {
         Some(net) => {
             let on = objs.get(1).ok_or("--place needs a second object to put it on")?.id;
-            p.then_place(net, &objs, id, on)?;
+            p.then_place(net, objs, id, on)?;
             Some(1)
         }
         None => None,
     };
 
     // 켜기 전 규칙: `rl on` 과 같은 두 길을 미리 돌려 보고 길을 검사한다
-    let mut check = Check::new(p.robot(), robot_xml, &objs)?;
+    let mut check = Check::new(p.robot(), c.robot_xml, objs)?;
     check.target(id);
     let start = crate::source::REST;
     let home = ("home", ticks(p.robot(), &crate::rlpick::HOME));
     let from = model_q(p.robot(), &home.1);
-    let (r, path) = crate::rl::rehearse(&mut p, from, secs);
+    let (r, path) = crate::rl::rehearse(&mut p, from, c.secs);
     if r["ok"] != true {
         told.push(format!("rehearsal: {}", rule(r["why"].as_str().unwrap_or(""))));
     }
@@ -87,14 +130,18 @@ fn one(j: &Job, nets: &[(String, Vec<u8>)], place: Option<&[u8]>, robot_xml: &Pa
         no.get_or_insert(rule(c["why"].as_str().unwrap_or("")));
     }
     told.extend(no);
+    Ok(Ready { p, ways, told, onto })
+}
 
-    // 물리: 쉬는 자세에서 집기 시작 자세로, 이어서 정책
-    let sc = sim::load_scene(&j.scene)?;
-    let model = phys::Model::new(robot_xml, &sc)?;
-    let q0 = kin::model_from_ticks(&off, &start);
-    let a = j.near as f64 * 2.4;
-    let shift = (j.near > 0).then(|| (0, [OFF * a.cos(), OFF * a.sin()], TURN * (a * 1.7).sin()));
-    let mut ps = phys::PhysScene::placed(&model, &q0, shift)?;
+/// 한 판: 물리의 팔이 쉬는 자세에서 집기 시작 자세로, 이어서 정책
+fn one(c: &Common, st: &Stage, weights: usize, near: usize) -> Result<Value, String> {
+    let Ready { mut p, ways, mut told, onto } = st.ready[weights].clone()?;
+    let (sc, secs, off) = (&st.sc, c.secs, c.off);
+    let model = st.model.as_ref().map_err(Clone::clone)?;
+    let q0 = kin::model_from_ticks(&off, &crate::source::REST);
+    let a = near as f64 * 2.4;
+    let shift = (near > 0).then(|| (0, [OFF * a.cos(), OFF * a.sin()], TURN * (a * 1.7).sin()));
+    let mut ps = phys::PhysScene::placed(model, &q0, shift)?;
     let (bus, io) = twin::TwinBus::new(ps.arm(), off);
     let arm = motion::Arm::new(bus, motion::open_log(if cfg!(windows) { "NUL" } else { "/dev/null" })?);
     let mut phy = twin::Stepper::new(true);
@@ -115,7 +162,7 @@ fn one(j: &Job, nets: &[(String, Vec<u8>)], place: Option<&[u8]>, robot_xml: &Pa
         tick(&mut ps);
         arm.read();
     }
-    let n = objs.len();
+    let n = sc.objs.len();
     let before = ps.moved(0);
     let beside = (1..n).map(|i| ps.moved(i)).fold(0.0, f64::max);
     let (p1, _) = arm.read().ok_or("no joints")?;
@@ -185,8 +232,18 @@ fn one(j: &Job, nets: &[(String, Vec<u8>)], place: Option<&[u8]>, robot_xml: &Pa
     let hit = (1..n).filter(|i| Some(*i) != onto).map(|i| ps.moved(i)).fold(0.0, f64::max);
     let mm = |x: f64| (x * 1e3).round();
     motion::CLOCK.set(None);
-    Ok(json!({"scene": j.scene.file_stem().map(|s| s.to_string_lossy()), "weights": nets[j.weights].0, "near": j.near, "lifted": if onto.is_some() { put } else { ps.rise(0) > UP }, "picked": placing.is_some() || onto.is_none() && done.is_some(), "off_mm": off.map(mm), "rise_mm": mm(ps.rise(0)),
+    Ok(json!({"scene": st.name, "weights": c.nets[weights].0, "near": near, "lifted": if onto.is_some() { put } else { ps.rise(0) > UP }, "picked": placing.is_some() || onto.is_none() && done.is_some(), "off_mm": off.map(mm), "rise_mm": mm(ps.rise(0)),
         "s": done, "hit_mm": mm(hit), "pushed_before_mm": mm(before), "beside_before_mm": mm(beside), "hit": hit > HIT, "rules": told}))
+}
+
+/// 할 일: 차린 장면의 판이 먼저고, 없으면 다음 장면을 차린다(한꺼번에 차려 둔 장면이 스레드 수를 넘지 않는다)
+struct Runs {
+    /// 아직 차리지 않은 장면
+    left: VecDeque<usize>,
+    /// 지금 차리는 장면 수
+    busy: usize,
+    /// (장면, 차린 것, 정책, 자리)
+    ready: VecDeque<(usize, Arc<Result<Stage, String>>, usize, usize)>,
 }
 
 pub fn run(v: &[String], robot_xml: &Path) -> Result<Value, String> {
@@ -205,21 +262,37 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     if scenes.is_empty() {
         return Err("rl bench needs scene files (arm/scenes/*.txt)".into());
     }
-    // 모델 파일 · 볼록 조각은 디스크에 남는다: 여러 스레드가 한꺼번에 만들지 않게 먼저 한 번
-    let jobs: Vec<Job> = scenes.iter().flat_map(|s| (0..nets.len()).flat_map(move |w| (0..=near).map(move |n| Job { scene: s.clone(), weights: w, near: n }))).collect();
     let t0 = std::time::Instant::now();
-    let first = one(&jobs[0], &nets, place, robot_xml, secs);
-    let next = std::sync::atomic::AtomicUsize::new(1);
-    let out = std::sync::Mutex::new(vec![(0, first)]);
+    let c = Common::new(&nets, place, robot_xml, secs)?;
+    // 모델 파일은 디스크에 남는다: 여러 스레드가 한꺼번에 만들지 않게 먼저 한 번
+    crate::moveto::pp::model_file(robot_xml, Path::new("data/cache"))?;
+    let out = Mutex::new(vec![]);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).max(1);
+    let (runs, wake) = (Mutex::new(Runs { left: (0..scenes.len()).collect(), busy: 0, ready: VecDeque::new() }), Condvar::new());
     std::thread::scope(|s| {
-        for _ in 0..cores.min(jobs.len()) {
+        for _ in 0..cores.min(scenes.len() * nets.len() * (near + 1)) {
             s.spawn(|| {
+                let mut q = runs.lock().unwrap();
                 loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(j) = jobs.get(i) else { break };
-                    let r = one(j, &nets, place, robot_xml, secs);
-                    out.lock().unwrap().push((i, r));
+                    if let Some((k, st, w, n)) = q.ready.pop_front() {
+                        drop(q);
+                        let r = (*st).as_ref().map_err(Clone::clone).and_then(|st| one(&c, st, w, n));
+                        drop(st);
+                        out.lock().unwrap().push(((k, w, n), r));
+                        q = runs.lock().unwrap();
+                    } else if let Some(k) = q.left.pop_front() {
+                        q.busy += 1;
+                        drop(q);
+                        let st = Arc::new(stage(&c, &scenes[k]));
+                        q = runs.lock().unwrap();
+                        q.busy -= 1;
+                        q.ready.extend((0..nets.len()).flat_map(|w| (0..=near).map(move |n| (w, n))).map(|(w, n)| (k, st.clone(), w, n)));
+                        wake.notify_all();
+                    } else if q.busy > 0 {
+                        q = wake.wait(q).unwrap();
+                    } else {
+                        break;
+                    }
                 }
             });
         }
@@ -275,11 +348,14 @@ mod tests {
         let vol: f64 = crate::rl::map(&scene).unwrap()[0].tris.iter().map(|t| kin::dot(t[0], kin::cross(t[1], t[2])) / 6.0).sum();
         assert!((vol - 0.04 * 0.04 * 0.06).abs() < 1e-9, "{vol}");
         let nets = [("pick".to_string(), std::fs::read(kin::find_data("rl/pick.bin").unwrap()).unwrap())];
-        let j = Job { scene, weights: 0, near: 1 };
-        let go = || one(&j, &nets, None, &crate::calib::real_xml(), 6.0).unwrap();
-        let r = go();
+        let xml = crate::calib::real_xml();
+        let c = Common::new(&nets, None, &xml, 6.0).unwrap();
+        let st = stage(&c, &scene).unwrap();
+        let r = one(&c, &st, 0, 1).unwrap();
         assert_eq!(r["lifted"], true, "{r}");
-        assert_eq!(r, go());
+        // 같은 장면을 함께 쓰는 판도, 새로 차린 판도 같다
+        assert_eq!(r, one(&c, &st, 0, 1).unwrap());
+        assert_eq!(r, one(&c, &stage(&c, &scene).unwrap(), 0, 1).unwrap());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
