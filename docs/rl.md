@@ -123,16 +123,16 @@ Moving every object by 0.001 to 0.003 mm turns 7 to 17 of the 420 picks around (
 
 The table adds three policies up, the 2 s row two of them. The same scenes on the twin server, without the changed places, end the same way in 141 of 166 runs.
 
-With the response of the real arm as in [sysid.md](sysid.md#response-of-twin---slow), `pick.bin` lifts 307 of the 420 (median 1.96 s). With the arm joints cut off at the stall torque it lifts 313 (2.04 s): 293 are lifted with both, 14 only now and 20 only then, which is chance.
+With the response of the real arm as in [sysid.md](sysid.md#response-of-twin---slow), `pick.bin` lifts 299 of the 420 (median 1.50 s) with the freed acceleration of the arm since 2026-12-25. With the acceleration it had before it lifts 307 (1.96 s): 273 are lifted with both, 26 only now and 34 only then, which is chance. Setting down (`--place`) works in 154 of 248 with the freed arm and in 159 before.
 
-The ten real picks of the white tape in the night of 2026-12-24, each with the roll alone at the place and in the shape of its map, six tries per map (`--near 5`):
+The ten real picks of the white tape in the night of 2026-12-24, each with the roll alone at the place and in the shape of its map, six tries per map (`--near 5`), real arm and twin both with the acceleration of that night:
 
 | weights | real arm | twin | real arm, seconds | twin, seconds, same maps |
 |---|---|---|---|---|
 | `pick.bin` | 5 of 5 | 59 of 60 | 1.74 to 1.90 | 1.82 to 2.02 |
 | `pick3` (not in the repository) | 4 of 5 | 56 of 60 | 1.54 to 1.66 | 1.44 to 1.60 |
 
-The one real miss of `pick3` is not among the five of the twin.
+The one real miss of `pick3` is not among the five of the twin. With the freed acceleration the twin lifts 59 and 58 of 60, in 1.42 to 2.42 s and 1.16 to 1.74 s.
 
 ## Switching a skill on and off
 

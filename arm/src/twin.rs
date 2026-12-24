@@ -10,7 +10,7 @@
 //!   실물 카메라가 찍고서 내놓기까지 걸리는 만큼(rscam::CAM_LAG_S) 늦게 [`crate::rscam::Frames`](실물 카메라 서버와 같은 코드)로 낸다.
 //! - 관절 영점 보정(`--calib`, 기본 arm/calib/so101.json)은 클라이언트와 같은 값을 쓴다: 틱 = 물리 참각 − 영점.
 //! - 처음 자세 = 실물 쉬는 자세(`source::REST` 틱), 토크 꺼진 채로 시작한다(실물 서보 서버처럼).
-use crate::dynamics::{PLANS_PER_S, Plan, Response, response_path};
+use crate::dynamics::{FREE, PLANS_PER_S, Plan, Response, response_path};
 use crate::{motion, phys, rscam, sim, source};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -112,9 +112,6 @@ fn high_priority() {
 #[cfg(not(windows))]
 fn high_priority() {}
 
-/// 지금 실물 서보의 가속 레지스터(85) 값: `--slow` 는 이 값에서 잰 반응을 쓴다
-const ACC_REG: u32 = 254;
-
 impl TwinBus {
     /// 물리의 팔이 q 에 있고 토크가 꺼진 서보 줄. off = 관절 영점 보정
     pub(crate) fn new(q: [f64; 6], off: [f64; 6]) -> (TwinBus, Arc<Mutex<Io>>) {
@@ -135,7 +132,7 @@ pub(crate) struct Stepper {
 impl Stepper {
     pub(crate) fn new(slow: bool) -> Stepper {
         // 저장소에 있는 파일이라 없으면 바로 멈춘다
-        Stepper { slow: slow.then(|| Response::load(&response_path(), ACC_REG).unwrap_or_else(|e| panic!("{e}"))), ..Default::default() }
+        Stepper { slow: slow.then(|| Response::load(&response_path(), FREE).unwrap_or_else(|e| panic!("{e}"))), ..Default::default() }
     }
     /// due 단계까지. each = 단계 하나에 걸린 시간(s)
     pub(crate) fn to(&mut self, due: u64, w: &mut phys::PhysScene, io: &Mutex<Io>, mut each: impl FnMut(f64)) {

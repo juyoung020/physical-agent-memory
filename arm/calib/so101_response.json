@@ -1,71 +1,71 @@
 {
-  "254": {
+  "free": {
     "elbow_flex": {
-      "acc": 9648.0,
-      "dead": 0.13,
-      "kv": 0.79,
+      "acc": 41661.0,
+      "dead": 2.0,
+      "kv": 0.62,
       "late_ms": 0
     },
     "gripper": {
-      "acc": 5636.0,
-      "dead": 5.61,
-      "kv": 0.34,
-      "late_ms": 5
-    },
-    "shoulder_lift": {
-      "acc": 6308.0,
-      "dead": 1.34,
-      "kv": 1.82,
-      "late_ms": 0
-    },
-    "shoulder_pan": {
-      "acc": 6000.0,
-      "dead": 2.75,
-      "kv": 0.3,
-      "late_ms": 0
-    },
-    "wrist_flex": {
-      "acc": 5916.0,
-      "dead": 0.0,
-      "kv": 0.02,
-      "late_ms": 0
-    },
-    "wrist_roll": {
-      "acc": 7421.0,
-      "dead": 0.73,
-      "kv": 3.08,
-      "late_ms": 0
-    }
-  },
-  "50": {
-    "elbow_flex": {
-      "acc": 8730.0,
-      "dead": 0.5,
-      "kv": 0.79,
-      "late_ms": 0
-    },
-    "gripper": {
-      "acc": 5743.0,
-      "dead": 2.75,
-      "kv": 0.22,
+      "acc": 29728.0,
+      "dead": 3.69,
+      "kv": 0.23,
       "late_ms": 15
     },
     "shoulder_lift": {
-      "acc": 6308.0,
-      "dead": 0.88,
-      "kv": 1.84,
+      "acc": 32446.0,
+      "dead": 0.78,
+      "kv": 1.86,
       "late_ms": 0
     },
     "shoulder_pan": {
-      "acc": 5981.0,
-      "dead": 2.19,
-      "kv": 0.32,
+      "acc": 29540.0,
+      "dead": 3.31,
+      "kv": 0.23,
       "late_ms": 0
     },
     "wrist_flex": {
-      "acc": 7704.0,
+      "acc": 36307.0,
       "dead": 0.0,
-      "kv": 0.21,
+      "kv": 0.15,
+      "late_ms": 0
+    },
+    "wrist_roll": {
+      "acc": 30480.0,
+      "dead": 3.5,
+      "kv": 1.95,
+      "late_ms": 0
+    }
+  },
+  "limited": {
+    "elbow_flex": {
+      "acc": 8201.0,
+      "dead": 2.0,
+      "kv": 0.62,
+      "late_ms": 0
+    },
+    "gripper": {
+      "acc": 5852.0,
+      "dead": 3.69,
+      "kv": 0.23,
+      "late_ms": 15
+    },
+    "shoulder_lift": {
+      "acc": 6387.0,
+      "dead": 0.78,
+      "kv": 1.86,
+      "late_ms": 0
+    },
+    "shoulder_pan": {
+      "acc": 5815.0,
+      "dead": 3.31,
+      "kv": 0.23,
+      "late_ms": 0
+    },
+    "wrist_flex": {
+      "acc": 7147.0,
+      "dead": 0.0,
+      "kv": 0.15,
       "late_ms": 0
     },
     "wrist_roll": {

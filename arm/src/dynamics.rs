@@ -374,7 +374,7 @@ impl ServoSim {
 
 /// 서보가 목표를 좇는 모습: 목표에 바로 가지 않고, 정해진 가속으로 빨라졌다가 목표에 서도록 미리 줄이는 자리 r 을 5 ms 마다 만들어 그것을 향한다.
 /// x = (late 앞의 목표) − r, m = max(|x| − dead, 0), 속도 v 는 sign(x)·min(√(2·acc·m), m / 5 ms) 로 한 번에 acc·5 ms 까지만 바뀌고 r += v·5 ms.
-/// 구동기에 주는 목표 = r. kv 는 서보 모델의 속도 되먹임을 대신하는 값: 느린 들뜸 프로그램에서 맞춘 kv 는 빠른 움직임을 너무 붙든다. 단위는 틱 · 초, 값은 arm/calib/so101_response.json(가속 레지스터 값마다 한 벌, `pam-arm sysid response` 가 맞춤)
+/// 구동기에 주는 목표 = r. kv 는 서보 모델의 속도 되먹임을 대신하는 값: 느린 들뜸 프로그램에서 맞춘 kv 는 빠른 움직임을 너무 붙든다. 단위는 틱 · 초, 값은 arm/calib/so101_response.json([`LIMITED`] · [`FREE`] 한 벌씩, `pam-arm sysid response` 가 맞춤)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Response {
     /// 목표가 늦게 닿는 5 ms 칸 수
@@ -383,6 +383,9 @@ pub struct Response {
     pub dead: [f64; 6],
     pub kv: [f64; 6],
 }
+/// 가속이 묶인 팔(2026-12-25 04:28 앞의 기록)과 풀린 팔(지금). 가장 큰 가속(레지스터 85)은 254 로 써도 레지스터 41 을 한 번 써야 먹어서, 그 앞에는 50 으로 움직였다
+pub const LIMITED: &str = "limited";
+pub const FREE: &str = "free";
 /// 속도 계획의 한 칸(s)과 물리 단계로 초마다 몇 번
 pub const PLAN_S: f64 = 0.005;
 pub const PLANS_PER_S: usize = 200;
@@ -394,13 +397,13 @@ pub fn response_path() -> PathBuf {
 }
 
 impl Response {
-    /// 가속 레지스터가 reg 일 때의 값
-    pub fn load(path: &Path, reg: u32) -> Result<Response, String> {
+    /// set = [`LIMITED`] · [`FREE`]
+    pub fn load(path: &Path, set: &str) -> Result<Response, String> {
         let bad = |e: String| format!("{}: {e}", path.display());
         let v: Value = serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| bad(e.to_string()))?).map_err(|e| bad(e.to_string()))?;
         let mut r = Response { late: [0; 6], acc: [0.0; 6], dead: [0.0; 6], kv: [0.0; 6] };
         for (k, n) in kin::JOINTS.iter().enumerate() {
-            let at = |key: &str| v[reg.to_string()][n][key].as_f64().ok_or_else(|| bad(format!("{reg} · {n} · {key} 없음")));
+            let at = |key: &str| v[set][n][key].as_f64().ok_or_else(|| bad(format!("{set} · {n} · {key} 없음")));
             r.late[k] = (at("late_ms")? / 1e3 / PLAN_S).round() as usize;
             (r.acc[k], r.dead[k], r.kv[k]) = (at("acc")?, at("dead")?, at("kv")?);
         }
@@ -523,7 +526,7 @@ mod tests {
         let idx = ArmIdx::of(&w).unwrap();
         let q = idx.q(&w);
         let mut s = ServoSim::new(&d, &q);
-        s.as_real(&mut w, &Response::load(&response_path(), 254).unwrap());
+        s.as_real(&mut w, &Response::load(&response_path(), FREE).unwrap());
         s.command(&std::array::from_fn(|k| q[k] + if k == 1 { 80.0 * TICK } else { 0.0 }));
         s.run(&mut w, &idx, 1);
         let f = w.actuator_force()[idx.u[1]];
