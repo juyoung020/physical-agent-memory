@@ -28,7 +28,7 @@ Run it with the GPU otherwise idle: with the GPU shared, the object numbers move
 
 ## Baseline (`arm/gate_baseline.tsv`)
 
-Measured on master `567e760` with the segmenter used before RADIO → SAM 3, 2026-12-21, GPU shared with another `ondevice`; a new baseline with the present segmenter is open.
+Measured 2026-12-25 with the RADIO → SAM 3 segmenter: the gate's streams replayed with its `ondevice` arguments (shape completion on) from stored masks (`--seg-cache`), then `pam-arm check` and `pam-arm quality`. The two `desk_calib` rows are from the segmenter before it: on the present `desk_calib` render the calibration solver ends at a focal scale of 0.37, and the map from that camera finds 1 of 10 (gt) and 6 of 10 (model), so that scene fails the gate.
 
 Yardstick: map completeness and F against the true surface the sweep saw within 0.1–1.2 m, keeping only surfaces that pass the point map's facing rule (`slam::stream::facing`).
 The scan photos look like the C270 and the joint values carry up to ± 15 ms of timing error (docs/sim.md, One-command scan); `still` holds the camera still and `desk_calib` is an arm whose joint zeros and camera mount differ from the MJCF, calibrated from its own sweep (docs/calibration.md).
@@ -36,24 +36,24 @@ On `desk`, without the C270 look and the timing error the rows are the earlier o
 
 | scene | depth | found | extra | xy err mm | height err mm | names ok | map acc. median mm | map completeness 2 cm | map F 2 cm | map points |
 |---|---|---|---|---|---|---|---|---|---|---|
-| desk | gt | 10/10 | 0 | 10 | 8 | 9/10 | 2.0 | 0.996 | 0.998 | 485,745 |
-| desk | model | 10/10 | 0 | 15 | 16 | 6/10 | 2.3 | 0.980 | 0.971 | 510,106 |
-| ring | gt | 9/10 | 7 | 33 | 16 | 4/9 | 2.1 | 0.966 | 0.983 | 582,204 |
-| ring | model | 8/10 | 6 | 40 | 15 | 3/8 | 2.5 | 0.768 | 0.816 | 567,505 |
-| mix1 | gt | 7/8 | 1 | 8 | 5 | 5/7 | 2.0 | 0.999 | 1.000 | 485,387 |
-| mix1 | model | 7/8 | 3 | 9 | 11 | 5/7 | 2.3 | 0.977 | 0.958 | 496,856 |
-| mix2 | gt | 6/7 | 2 | 22 | 7 | 2/6 | 2.0 | 0.996 | 0.998 | 585,573 |
-| mix2 | model | 7/7 | 4 | 21 | 15 | 4/7 | 2.5 | 0.983 | 0.958 | 663,553 |
-| still | gt | 3/4 | 0 | 11 | 8 | 3/3 | 1.9 | 0.998 | 0.999 | 203,868 |
-| still | model | 2/4 | 0 | 22 | 27 | 2/2 | 2.1 | 0.922 | 0.931 | 176,390 |
+| desk | gt | 10/10 | 5 | 9 | 8 | 10/10 | 2.0 | 0.997 | 0.999 | 411,455 |
+| desk | model | 10/10 | 13 | 12 | 15 | 10/10 | 2.1 | 0.977 | 0.977 | 397,196 |
+| ring | gt | 8/10 | 9 | 33 | 12 | 4/8 | 2.2 | 0.952 | 0.976 | 406,204 |
+| ring | model | 8/10 | 11 | 28 | 22 | 4/8 | 2.2 | 0.752 | 0.804 | 406,498 |
+| mix1 | gt | 8/8 | 8 | 12 | 15 | 6/8 | 2.0 | 0.991 | 0.996 | 365,554 |
+| mix1 | model | 8/8 | 10 | 19 | 15 | 7/8 | 2.0 | 0.939 | 0.963 | 367,631 |
+| mix2 | gt | 7/7 | 8 | 23 | 11 | 5/7 | 1.9 | 0.995 | 0.997 | 374,088 |
+| mix2 | model | 7/7 | 12 | 22 | 25 | 5/7 | 2.2 | 0.950 | 0.881 | 504,831 |
+| still | gt | 3/4 | 1 | 11 | 8 | 3/3 | 1.9 | 0.998 | 0.999 | 172,888 |
+| still | model | 2/4 | 2 | 13 | 21 | 1/2 | 2.0 | 0.919 | 0.945 | 154,081 |
 | desk_calib | gt | 9/10 | 6 | 12 | 10 | 8/9 | 6.1 | 0.941 | 0.969 | 506,712 |
 | desk_calib | model | 10/10 | 4 | 13 | 13 | 5/10 | 2.3 | 0.956 | 0.957 | 550,838 |
-| clutter | gt | 14/18 | 0 | 19 | 11 | 9/14 | 2.1 | 0.909 | 0.952 | 644,692 |
-| clutter | model | 10/18 | 3 | 30 | 23 | 6/10 | 2.3 | 0.861 | 0.890 | 699,727 |
-| gaps | gt | 10/15 | 1 | 13 | 9 | 7/10 | 2.0 | 0.902 | 0.949 | 667,737 |
-| gaps | model | 11/15 | 0 | 24 | 20 | 6/11 | 2.1 | 0.873 | 0.923 | 707,061 |
+| clutter | gt | 17/18 | 7 | 9 | 9 | 14/17 | 2.1 | 0.905 | 0.950 | 464,677 |
+| clutter | model | 18/18 | 12 | 17 | 18 | 15/18 | 2.1 | 0.867 | 0.896 | 548,166 |
+| gaps | gt | 15/15 | 2 | 7 | 8 | 15/15 | 2.1 | 0.905 | 0.950 | 604,687 |
+| gaps | model | 14/15 | 7 | 12 | 12 | 14/14 | 2.0 | 0.879 | 0.928 | 622,855 |
 
-Missed objects: ring gt: toaster, backpack, bowl (out of reach); ring model: the same plus the pan. mix1 model: the pan. still model: the tape. desk_calib model: the crayons.
+Missed objects: ring gt: toaster, backpack; ring model: backpack, bowl. still gt: the triceratops; still model: the same plus the tape. clutter gt: the small mouse. gaps model: the small triceratops. Most extra objects are further pieces of an object that was found ([Pairs kept apart](#pairs-kept-apart)).
 
 "names ok" counts the found objects whose name fits the truth (`accept()` in `arm/gate.sh`, which also takes the nearest words in `vocab/indoor.txt`).
 The names vary from run to run. Two desk-gt runs gave the mouse as "mouse" and as "charger", and the crayons as "envelope" and as "paper towel".
