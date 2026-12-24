@@ -170,7 +170,7 @@ fn one(c: &Common, st: &Stage, weights: usize, near: usize) -> Result<Value, Str
     p.begin(&q_prev);
     p.told = Some(vec![]);
     let (mut flow, mut watch) = (motion::Flow::new(&p1), arm.watch());
-    let (mut goal, mut done) = (p1.map(f64::from), None);
+    let mut done = None;
     // 놓기로 넘어간 칸
     let mut placing = None;
     for i in 0..(if onto.is_some() { 2.0 } else { 1.0 } * secs / DT) as usize {
@@ -179,8 +179,8 @@ fn one(c: &Common, st: &Stage, weights: usize, near: usize) -> Result<Value, Str
         let qd = std::array::from_fn(|a| (q[a] - q_prev[a]) / DT);
         q_prev = q;
         let held = p.holds(&q, arm.holds());
-        match p.step(&q, &qd, held) {
-            Step::Go(g) => goal = ticks(p.robot(), &g),
+        let goal = match p.step(&q, &qd, held) {
+            Step::Go(g) => ticks(p.robot(), &g),
             // 든 채 이어서 놓기 정책으로
             Step::Done if onto.is_some() && placing.is_none() => {
                 placing = Some(i);
@@ -188,7 +188,7 @@ fn one(c: &Common, st: &Stage, weights: usize, near: usize) -> Result<Value, Str
                 p.hand(true)?;
                 p.begin(&q);
                 p.told = Some(vec![]);
-                goal = flow.g;
+                flow.g
             }
             Step::Done => {
                 done = Some(i as f64 * DT);
@@ -198,7 +198,7 @@ fn one(c: &Common, st: &Stage, weights: usize, near: usize) -> Result<Value, Str
                 told.push(rule(&w));
                 break;
             }
-        }
+        };
         let cmd = arm.flow_goal(&mut flow, &goal);
         arm.set_goal(&cmd);
         let (t, l) = arm.read().ok_or("no joints")?;
