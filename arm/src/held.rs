@@ -25,6 +25,9 @@ const REAL_HOLD_LOAD: f64 = 150.0;
 /// 서보 서버가 물었다고 하면 팔이 움직이는 중이어도 이 부하로 쥠을 본다(배운 정책은 멈추지 않고 집는다). 물고 0.2 초 뒤의 부하는 두 무리로 갈린다:
 /// 실물 기록 150 번 가운데 19 번은 100 까지, 131 번은 112–192 (2026-12-24)
 const BITE_LOAD: f64 = 105.0;
+/// 그보다 REAL_HOLD_LOAD 아래에서는 빈손 닫힘에서 이만큼(틱) 넘게 벌어져 있어야 한다: 빈손도 끝에서 더 조이면 1349 틱(빈손 1340)에 부하 136 이 된다.
+/// 정책이 문 테이프 벽은 1367–1371 틱에 부하 112–144
+const BITE_OVER_EMPTY: f64 = 14.0;
 /// 문 순간: 집게가 지금 각에서 이만큼(rad, 7 틱) 안에 처음 든 때. 신호와 부하는 그 뒤 0.2 초쯤에 오고 그 사이 팔은 이미 든다
 const BITE_NEAR: f64 = 0.0107;
 /// 쥐기 전 닫는 움직임: 최근 REAL_WINDOW_S 초 안에 이만큼 넘게 닫혔어야 함
@@ -194,7 +197,7 @@ impl RealTracker {
                 let arm_still = self.hist.iter().all(|x| (0..5).all(|k| (x.2[k] - arm[k]).abs() < REAL_ARM_STILL));
                 let empty = self.gap(kin::GRIP_RAD0 + (self.empty_tick - kin::GRIP_TICK0) * 2.0 * std::f64::consts::PI / 4096.0);
                 let closed = still && arm_still && top - g > REAL_CLOSING && jaw.load.map_or(gap > empty + REAL_OVER_EMPTY, |l| l >= REAL_HOLD_LOAD);
-                if jaw.bites.map_or(closed, |b| b && jaw.load.is_none_or(|l| l >= BITE_LOAD)) {
+                if jaw.bites.map_or(closed, |b| b && jaw.load.is_none_or(|l| l >= REAL_HOLD_LOAD || l >= BITE_LOAD && g > at(self.empty_tick + BITE_OVER_EMPTY))) {
                     // 물체 틀: 원점 = 문 순간의 집게 끝, 축 = 세계 축
                     let (.., cam, tcp) = self.hist.iter().rev().take_while(|x| (x.1 - g).abs() <= BITE_NEAR).last().unwrap();
                     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -310,6 +313,7 @@ mod tests {
         let rows = [(2100.0, false), (1700.0, false), (1371.0, false), (1368.0, true), (1368.0, true), (1368.0, true), (1500.0, false)];
         let run = |load: f64| {
             let mut tr = RealTracker::new(pads.clone());
+            tr.empty_tick = 1340.0;
             rows.iter().enumerate().map(|(k, (tick, bites))| {
                 let up = 0.01 * k.saturating_sub(2) as f64;
                 let (mut c, mut tcp) = (cam(), Pose { r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], p: [0.1, 0.0, 0.05] });
@@ -321,6 +325,13 @@ mod tests {
         let on = Some((2, 250.0));
         assert_eq!(run(128.0), [None, None, None, on, on, on, None]);
         assert!(run(80.0).iter().all(|h| h.is_none()));
+        // 빈손으로 끝까지 닫혀 더 조인 것(실물 1349 틱, 부하 136)
+        let mut tr = RealTracker::new(pads.clone());
+        tr.empty_tick = 1340.0;
+        let (c, tcp) = (cam(), Pose { r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], p: [0.1, 0.0, 0.05] });
+        for (k, (tick, bites)) in [(1846.0, false), (1500.0, false), (1350.0, true), (1349.0, true)].iter().enumerate() {
+            assert!(tr.update(0.1 * k as f64, &[0.0, 0.0, 0.0, 0.0, 0.0, rad(*tick)], &Jaw { load: Some(136.0), bites: Some(*bites), id: Some(2) }, &c, &tcp).is_none());
+        }
     }
 
     /// 위에서 출발하며 허공에서 집게를 오므린 것(2064 → 1849)을 쥠으로 보았어도, 그 뒤 진짜로 쥔 테이프(1358)는 그 번호로 새로 쥠

@@ -4156,6 +4156,9 @@ fn mesh_file(id: u32, sp: Option<std::sync::Arc<Vec<[f32; 3]>>>, obs: &[([f32; 3
 const SHAPE_SEEN_M: f32 = 0.01;
 const SHAPE_SEEN_REL: f32 = 0.03;
 
+/// 이만큼 본 물체는 점이 적어도 메시를 낸다(가는 물체: 펜 · 케이블)
+const MESH_SURE: u32 = 8;
+
 fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, traj: &[(f64, [f64; 3])], stamp: f64, pose: [f64; 3],
               cam: &serde_json::Value, scene: &serde_json::Value, sg: &Events, merge: bool, refresh: usize) {
     // 완성 모양: 작업 스레드가 낸 결과를 병합 앞에 넣음(병합 규칙이 새 부피를 봄)
@@ -4201,7 +4204,12 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         // 메시: 모양(채운 완성 또는 관측 점만 둔 모양)이 바뀌면 물체 틀에서 다시 짜고, 자세만 바뀌면 마지막 면을 새 자세로. 짜기는 기록 줄에서
         let mesh_src = {
             let o = &mem.objs[i];
-            let fresh = o.shape_stamp != o.mesh_saved;
+            // 점이 적어 면을 미뤄 온 물체는 MESH_SURE 번 본 때 한 번 짠다
+            let sure = o.n_obs >= MESH_SURE && o.carry.is_none() && {
+                let mut h = o.mesh_hist.lock().unwrap();
+                !std::mem::replace(&mut h.sure, true) && h.last.is_none()
+            };
+            let fresh = sure || o.shape_stamp != o.mesh_saved;
             // 면 밑을 딛고 선 높이에(물체 틀: 놓인 물체는 세로축으로만 돌아 높이 차만)
             let desk = o.views.last().map(|v| (mem.stands_at(o.id, v.floor_z) - o.pose.1[2]) as f32);
             (o.shape.is_some() && (fresh || o.pose_ver != o.pose_saved)).then(|| (mem.mesh_src(i), desk, fresh && o.carry.is_none()))

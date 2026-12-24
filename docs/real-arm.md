@@ -168,3 +168,10 @@ Timing on the desktop while a run plans: 500 physics steps per second of wall ti
 - **Camera.** Rendered photos (no shadows, no exposure, blur or noise, no jaw tape texture), true-depth-based D435 depth, a fixed 0.13 s capture-to-hand-over delay, longer when the GPU is busy.
 - **Calibration.** The twin is exactly the calibrated camera and joint zeros; the real arm's error after calibration (a few mm on the desk) is not in it.
 - **Objects.** The scene's objects are where the scene file puts them; the cap is a rigid 4 g hollow cylinder (the real one is 3 g and flexes).
+
+## When the wrist camera's cable catches
+
+Seen on 2026-12-24: after the wrist had turned to 3862 ticks beside a pen, the white USB cable of the camera ran between the jaws and the wrist stopped at 3590 to 3620 on the way back, at every arm pose and jaw opening, the roll load rising evenly from 200 to 1000. What freed it, in steps of 45 to 60 ticks with a look at all six loads after each one:
+
+1. Raise the arm and bend the wrist back (wrist flex 2600). The roll then passed 3350 with a load of 32 and went back to 2072.
+2. The cable still crossed the picture. With the arm high (`[1877, 1297, 1907, 3109]`) turn the roll to 280 and back to 1004, open the jaws to 2750 and close them again: the cable slid out over the moving jaw.

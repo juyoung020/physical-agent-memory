@@ -1771,7 +1771,9 @@ impl Memory {
             let all: f64 = car.iter().map(|p| p.1).sum::<f64>().max(1.0);
             let from: V3 = [0, 1].map(|k| c[k] - car.iter().map(|p| p.0[k] * p.1).sum::<f64>() / all).into_iter().chain([0.0]).collect::<Vec<_>>().try_into().unwrap();
             let jump = cos.is_some_and(|c| c >= TOUCH_COS) && from[0].hypot(from[1]) > crate::settle::SHIFT / 2.0;
-            let mut got = crate::settle::fit_in(&car, &obs, &vis, TOUCH_REACH);
+            // 멀리까지 찾는 것은 그 물체로 보일 때만: 점이 적은 물체는 옆의 큰 것 안에 잘 들어맞는다(실물 펜을 7.5 cm 옆 치약에 맞춤, 생김새 0.58)
+            let reach = if cos.is_none_or(|c| c >= TOUCH_SAME) { TOUCH_REACH } else { crate::settle::SHIFT };
+            let mut got = crate::settle::fit_in(&car, &obs, &vis, reach);
             if jump && matches!(got.0, crate::settle::Fit::Poor) {
                 let near: Vec<(V3, f64)> = car.iter().map(|(p, n)| (add(p, &from), *n)).collect();
                 got = crate::settle::fit_in(&near, &obs, &vis, crate::settle::SHIFT);

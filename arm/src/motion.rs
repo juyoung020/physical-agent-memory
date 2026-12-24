@@ -28,6 +28,9 @@ const STOP_N: u32 = 10;
 /// STILL(폴링 수, 틱) 안에 멈춰 있고 명령이 LAG 넘게 아래면 닿음 → SQUEEZE 더 조이고 0.3 s 뒤 HOLD_FRAC 토크로 쥔다(명령 = 지금 − HOLD_STEP).
 /// 쥔 각보다 RELEASE 넘게 여는 키면 놓음
 const CLOSE_KEY: f64 = 100.0;
+/// 쥐려는 키는 끝까지 닫는다(1333). 이보다 덜 닫는 키는 미리 오므리는 것이라 물었는지 보지 않는다: 천천히 오므리는 집게는 명령보다 늘 13 틱 넘게
+/// 뒤처져 막힌 것처럼 보인다(실물 기록에서 잘못 물었다고 한 18 번이 모두 목표 1477 이상이었고, 그중 하나는 70 % 힘으로 쥐다 펜을 놓쳤다, 2026-12-24)
+const SHUT: f64 = 1400.0;
 const MOVED: f64 = 20.0;
 const STILL: (usize, u16) = (5, 7);
 /// 스트림(정책)의 멈춤: 3 번 동안 7 틱 안. 5 번을 기다리면 테이프 벽을 물고 드는 중인데도 정책이 빈손으로 보고 0.02 초 먼저 벌렸다(실물 2026-12-24, 다섯 판).
@@ -350,10 +353,14 @@ impl<B: Bus + 'static> Arm<B> {
         let mut start = p0.map(|x| x as f64);
         let (mut t_prev, mut bad) = (0.0, 0u32);
         let t0 = tr.t0;
+        let (mut a5, mut closing) = (start[5], false);
         for (k, (tk, tgt)) in keys.iter().enumerate() {
             let dur = tk - t_prev;
-            let a5 = self.cur.lock().unwrap().map_or(start[5], |c| c.0[5] as f64);
-            let closing = tgt[5] < a5 - CLOSE_KEY;
+            // 집게 목표가 앞 키와 같으면 같은 닫기가 이어지는 것: 집게는 키보다 0.1 초쯤 늦게 닿는다(실물 펜, 2026-12-24)
+            if !(closing && k > 0 && tgt[5] == keys[k - 1].1[5]) {
+                a5 = self.cur.lock().unwrap().map_or(start[5], |c| c.0[5] as f64);
+                closing = tgt[5] < a5 - CLOSE_KEY && tgt[5] < SHUT;
+            }
             loop {
                 let el = t0.elapsed().as_secs_f64() - t_prev;
                 let a = if dur > 0.0 { (el / dur).clamp(0.0, 1.0) } else { 1.0 };
@@ -708,6 +715,24 @@ mod tests {
         for ev in ["gripper_contact", "gripper_hold", "gripper_release"] {
             assert!(log.contains(ev), "{ev} 없음:\n{log}");
         }
+    }
+
+    /// 끝까지 닫지 않는 키는 미리 오므리는 것: 집게가 목표에 못 미쳐 서도 문 것이 아니다
+    #[test]
+    fn a_preshape_is_not_a_grasp() {
+        let (a, limits, _) = arm(None, 1960.0);
+        let k = |g: f64| [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, g];
+        let r = a.run_keys(&[(0.4, k(1940.0)), (0.8, k(1940.0))], false);
+        assert!(r["ok"] == true && !a.holds() && limits.lock().unwrap().is_empty(), "{r}");
+    }
+
+    /// 닫는 키가 끝난 뒤에야 물체에 닿아도(집게가 늦음) 같은 목표를 지키는 다음 키에서 물었다고 본다
+    #[test]
+    fn a_late_jaw_is_caught_in_the_next_key() {
+        let (a, ..) = arm(None, 1420.0);
+        let k = |g: f64| [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, g];
+        let r = a.run_keys(&[(0.32, k(1350.0)), (1.0, k(1350.0))], false);
+        assert!(r["ok"] == true && a.holds(), "{r}");
     }
 
     /// 스트림에 목표 다섯 개를 보내고 `after` 를 한 뒤 끝 답을 읽는다

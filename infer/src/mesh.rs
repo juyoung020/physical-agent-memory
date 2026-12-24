@@ -99,6 +99,8 @@ pub struct Hist {
     pub round: f32,
     /// 종류가 굳었나(LOCK_W 넘게 본 뒤 회전체로 골랐음)
     pub locked: bool,
+    /// 여러 번 본 물체라 관측 점이 SHOW_W 보다 적어도 첫 면을 냄(펜은 다 보여도 100 점 남짓)
+    pub sure: bool,
     /// 앞 판에 쓴 회전체(물체 틀)
     fit: Option<Fit>,
     /// 마지막으로 짠 면(물체 틀): 자세만 바뀌면 다시 짜지 않고 이것을 옮긴다
@@ -228,8 +230,8 @@ fn build_core(shape: Option<&[[f32; 3]]>, obs: &[([f32; 3], [u8; 3])], desk: Opt
     for _ in 0..dil {
         solid = erode(&g, &solid);
     }
-    // 처음 면은 관측 점이 SHOW_W 만큼 받칠 때부터(종류 증거는 그 전에도 쌓음): 한두 장 스친 조각의 구겨진 면을 내지 않는다
-    let pending = memo.as_ref().is_some_and(|m| m.kind == KIND_NONE && VOTE_DECAY * m.vote[2] + (hp.iter().filter(|q| q.1).count() as f32) < SHOW_W);
+    // 처음 면은 관측 점이 SHOW_W 만큼 받칠 때부터(종류 증거는 그 전에도 쌓음): 한두 장 스친 조각의 구겨진 면을 내지 않는다. 여러 번 본 물체(sure)는 점이 적어도 낸다
+    let pending = memo.as_ref().is_some_and(|m| m.kind == KIND_NONE && !m.sure && VOTE_DECAY * m.vote[2] + (hp.iter().filter(|q| q.1).count() as f32) < SHOW_W);
     // 회전체 원은 물체의 관측 점 전부로(완성에서 먼 관측 점도: 완성이 옆에 그려지면 그쪽 관측 점이 hp 에서 빠진다)
     let obs_body: Vec<[f32; 3]> = obs.iter().map(|q| q.0).filter(|p| p[2] > zb).collect();
     let fit = if op.prim { fit_prim(&hp, &obs_body, zb, h, op, memo) } else { None };

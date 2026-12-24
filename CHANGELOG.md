@@ -340,6 +340,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- `pam-arm move` turns the wrist no further than 3300 ticks: at 3862 the wrist camera's USB cable caught on the gripper and the wrist could not turn back.
+- The servo server sees that the jaws of `pam-arm move` have grasped something also when they close a little late (211 of 211 recorded grasps, before 78), and no longer takes closing halfway for a grasp (18 times in the same recordings; one of them held with 70 % force and lost a pen).
+- Thin objects such as a pen get a mesh on the map once they were seen 8 times, so `rl on pick` can plan for them; before, their few points never reached the limit.
+- An object set down is no longer fitted onto a different thing beside it: beyond 4 cm it must look alike.
 - An object grasped by `rl on pick` is held on the map too. The map took it for lying on the desk, because it waited for the arm to stand still while the jaws close; it now takes the word of the servo server.
 - A book or another low, wide thing on the desk gets on the map: a mask cut by three picture borders is kept when it is a flat face 1.5 to 10 cm above the desk.
 - An object set down is found when it lies up to 8 cm from where the hand left it (4 cm before), and is rebuilt when it was carried before the map had seen all of it.
