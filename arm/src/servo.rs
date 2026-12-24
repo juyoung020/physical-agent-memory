@@ -100,9 +100,19 @@ impl Port {
         let f = std::fs::OpenOptions::new().read(true).write(true).open(name).map_err(|e| format!("{name}: {e}"))?;
         Ok(Port { f })
     }
+    /// 받기 버퍼 비우기: 늦게 온 답의 나머지가 남으면 그 뒤 모든 답이 밀려 읽힌다
     fn purge(&mut self) {
         #[cfg(windows)]
         win::purge(&self.f);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            unsafe extern "C" {
+                fn tcflush(fd: i32, queue: i32) -> i32;
+            }
+            // 0 = TCIFLUSH(받은 것)
+            unsafe { tcflush(self.f.as_raw_fd(), 0) };
+        }
     }
     fn read_n(&mut self, n: usize) -> Vec<u8> {
         let mut out = vec![0u8; n];
@@ -138,8 +148,12 @@ impl Bus {
     fn read(&mut self, id: u8, addr: u8, n: u8) -> Option<Vec<u8>> {
         self.p.purge();
         self.p.f.write_all(&Self::pkt(id, 0x02, &[addr, n])).ok()?;
-        let r = self.p.read_n(6 + n as usize);
-        (r.len() == 6 + n as usize && r[2] == id).then(|| r[5..5 + n as usize].to_vec())
+        Self::data(id, n, &self.p.read_n(6 + n as usize))
+    }
+    /// 답 꾸러미(FF FF id 길이 상태 값… 체크섬)의 값. 앞머리 · 길이 · 체크섬까지 맞아야 한다: 밀린 답을 관절값으로 읽지 않게
+    fn data(id: u8, n: u8, r: &[u8]) -> Option<Vec<u8>> {
+        let ok = r.len() == 6 + n as usize && r[..4] == [0xFF, 0xFF, id, n + 2] && r[2..].iter().fold(0u8, |a, x| a.wrapping_add(*x)) == 0xFF;
+        ok.then(|| r[5..5 + n as usize].to_vec())
     }
     fn write(&mut self, id: u8, addr: u8, data: &[u8]) {
         self.p.purge();
@@ -193,6 +207,58 @@ impl motion::Bus for Bus {
     fn grip_limit(&mut self, frac: f64) {
         let v = (1000.0 * frac) as u16;
         self.write(6, ADDR_TORQUE_LIMIT, &[(v & 0xFF) as u8, (v >> 8) as u8]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 상태 답 하나(값 앞뒤 꾸러미)
+    fn answer(id: u8, v: &[u8]) -> Vec<u8> {
+        Bus::pkt(id, 0, v)
+    }
+
+    #[test]
+    fn a_shifted_answer_is_not_a_position() {
+        let a = answer(3, &[0x10, 0x08, 0, 0, 0, 0]);
+        assert_eq!(Bus::data(3, 6, &a).unwrap()[..2], [0x10, 0x08]);
+        // 앞선 쓰기의 늦은 답(6 바이트) 뒤에 붙어 온 것: 번호 자리는 맞는다
+        let late = [answer(3, &[]), a.clone()].concat();
+        assert!(late[2] == 3 && Bus::data(3, 6, &late[..12]).is_none());
+        let mut bad = a;
+        bad[5] ^= 0x40;
+        assert!(Bus::data(3, 6, &bad).is_none());
+    }
+
+    /// 늦은 답의 나머지가 버퍼에 있어도 다음 읽기는 제 답을 받는다(가짜 터미널)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_late_answer_does_not_shift_the_next_ones() {
+        use std::os::fd::FromRawFd;
+        unsafe extern "C" {
+            fn openpty(m: *mut i32, s: *mut i32, name: *mut u8, t: *const u8, w: *const u8) -> i32;
+            fn ttyname(fd: i32) -> *const std::ffi::c_char;
+        }
+        let (mut m, mut s) = (0, 0);
+        assert_eq!(unsafe { openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) }, 0);
+        let name = unsafe { std::ffi::CStr::from_ptr(ttyname(s)) }.to_str().unwrap().to_string();
+        assert!(std::process::Command::new("stty").args(["-F", &name, "raw", "-echo", "min", "0", "time", "1"]).status().unwrap().success());
+        let mut servo = unsafe { std::fs::File::from_raw_fd(m) };
+        let mut bus = Bus { p: Port { f: std::fs::OpenOptions::new().read(true).write(true).open(&name).unwrap() }, volt: None };
+        servo.write_all(&answer(1, &[])).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let t = std::thread::spawn(move || {
+            for id in 1..=3u8 {
+                let mut q = [0; 8];
+                servo.read_exact(&mut q).unwrap();
+                servo.write_all(&answer(id, &[id, 8, 0, 0, 0, 0])).unwrap();
+            }
+            servo
+        });
+        let got: Vec<_> = (1..=3u8).map(|id| bus.read(id, ADDR_POS, 6).map(|v| v[0])).collect();
+        assert_eq!(got, [Some(1), Some(2), Some(3)]);
+        drop(t.join());
     }
 }
 
