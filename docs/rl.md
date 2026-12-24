@@ -119,6 +119,8 @@ Runs the pick policy, the motion code of the servo server and the physics of `pa
 | on the way up the hand or the camera touches the target | 54 | 1 | refuses |
 | the jaws closed on nothing | 300 | 8 | stops |
 
+Moving every object by 0.001 to 0.003 mm turns 7 to 17 of the 420 picks around (293 to 299 lifted), and so does Linux against Windows (17: 299 against 300): they are the objects the policy only just lifts. A difference of ten picks or less between two policies says nothing; use a larger `--near`.
+
 The table adds three policies up, the 2 s row two of them. The same scenes on the twin server, without the changed places, end the same way in 141 of 166 runs.
 
 ## Switching a skill on and off
