@@ -1,5 +1,5 @@
 //! 물리: pam-physics 세계 C ABI(`physics/include/pamphys/sim.h`, CPU FP64, MuJoCo `mj_step` 과 비트 단위로 같음)의 안전한 감싸기,
-//! 시뮬 장면 → 물리 장면(팔 + 책상 + 물체마다 freejoint 볼록 몸체), 집기 실행과 훑기 중 물체 자세.
+//! 시뮬 장면 → 물리 장면(팔 + 책상 + 물체마다 볼록 몸체: 자유 · 붙박이 · 미닫이), 집기 실행과 훑기 중 물체 자세.
 //!
 //! - 물체 모양: 메쉬를 볼록 조각(physics/src/decomp.cpp, 오목 허용 4 mm, 64 개까지)으로 나눠 조각마다 mesh geom 하나(MuJoCo 가 볼록 껍질로 만든다).
 //!   컵 속 · 손잡이 구멍은 비어 있다. 조각은 메쉬마다 한 번 계산해 data/hull 에 둔다.
@@ -8,7 +8,7 @@
 //! - 판정: 쥐고 들었나에 더해 쥔 뒤 미끄럼(쥔 자리에서 물체가 옮겨 간 거리) · 처짐(집게 틀에서 물체가 돈 각)과 들고 흔든 뒤에도 쥐고 있나.
 //!   섭동 관문은 집는 물체 자리 · 질량 · 마찰 · 집게 힘 · 서보 값 · 관절 영점을 바꾼 섭동 세계(Model::perturbed, perturbations)에서 같은 후보를 다시 돌린다.
 //! - 그리기: 물체가 자리 잡은 자세에서 1 mm 또는 1° 넘게 움직였을 때만 그 변환을 렌더러에 넘긴다(가만히 있으면 장면 그대로).
-use crate::sim::{MeshObj, Scene};
+use crate::sim::{Joint, MeshObj, Scene};
 use kin::V3;
 use rayon::prelude::*;
 use serde_json::{Value, json};
@@ -513,8 +513,9 @@ pub fn servo_limits(t: &str) -> [f64; 6] {
 }
 
 /// 물체마다 (몸체 원점, 볼록 조각 점들, 질량) → MJCF. 조각마다 mesh geom 하나, 질량은 조각 상자 부피 비율로 나눈다.
+/// joints: 물체마다 움직이는 법(짧으면 나머지는 자유 물체). 함께 움직이는 미닫이 물체는 첫 물체의 몸체에 붙은 몸체다(관절은 첫 물체에 하나).
 /// robot: 로봇 MJCF include 줄 또는 본문. excl: 서로 닿지 않게 할 물체 쌍(장면에서 처음부터 겹쳐 놓인 것)
-fn scene_xml(robot: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], names: &[String], excl: &[(usize, usize)]) -> String {
+fn scene_xml(robot: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], names: &[String], joints: &[Joint], excl: &[(usize, usize)]) -> String {
     use std::fmt::Write;
     let mut s = String::new();
     let _ = writeln!(s, "<mujoco model=\"pam_sim\">\n  {robot}");
@@ -534,14 +535,32 @@ fn scene_xml(robot: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], names: &[String], ex
     let bvol = |pts: &[V3]| -> f64 {
         (0..3).map(|k| pts.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max) - pts.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min)).product::<f64>().max(1e-9)
     };
-    for (i, (c, pieces, m)) in objs.iter().enumerate() {
-        let _ = writeln!(s, "    <body name=\"o{i}\" pos=\"{:.6} {:.6} {:.6}\">\n      <freejoint name=\"o{i}\"/>", c[0], c[1], c[2]);
+    let free = Joint::Free;
+    let joint = |i: usize| joints.get(i).unwrap_or(&free);
+    let body = |s: &mut String, i: usize, at: V3| {
+        let (_, pieces, m) = &objs[i];
+        let _ = writeln!(s, "    <body name=\"o{i}\" pos=\"{:.6} {:.6} {:.6}\">", at[0], at[1], at[2]);
+        match joint(i) {
+            Joint::Free => { let _ = writeln!(s, "      <freejoint name=\"o{i}\"/>"); }
+            Joint::Slide(j) if lead(joints, i) == i => {
+                let [x, y, z] = j.axis;
+                let _ = writeln!(s, "      <joint name=\"o{i}\" type=\"slide\" axis=\"{x:.9} {y:.9} {z:.9}\" limited=\"true\" range=\"0 {}\" frictionloss=\"{}\" stiffness=\"{}\" springref=\"0\" damping=\"0\" armature=\"0\" {SLIDE_SOL}/>", j.range, j.friction, j.spring);
+            }
+            _ => {}
+        }
         let tot: f64 = pieces.iter().map(|p| bvol(p)).sum();
         let name = names.get(i).map_or("", |n| n.as_str());
         let contact = soft(name).unwrap_or(HARD);
         let mu = if soft(name).is_some() { SOFT_MU } else { HARD_MU };
         for (k, pts) in pieces.iter().enumerate() {
             let _ = writeln!(s, "      <geom name=\"o{i}_{k}\" type=\"mesh\" mesh=\"o{i}_{k}\" mass=\"{:.5}\" condim=\"6\" friction=\"{mu} 0.01 0.002\" {contact}/>", m * bvol(pts) / tot);
+        }
+    };
+    for i in (0..objs.len()).filter(|&i| lead(joints, i) == i) {
+        body(&mut s, i, objs[i].0);
+        for k in (i + 1..objs.len()).filter(|&k| lead(joints, k) == i) {
+            body(&mut s, k, kin::sub(objs[k].0, objs[i].0));
+            s += "    </body>\n";
         }
         s += "    </body>\n";
     }
@@ -557,12 +576,18 @@ fn scene_xml(robot: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], names: &[String], ex
     s
 }
 
+/// 물체 i 와 함께 움직이는 물체 가운데 첫째(미닫이 관절이 달린 몸체). 미닫이가 아니면 i
+fn lead(joints: &[Joint], i: usize) -> usize {
+    let body = |k: usize| match joints.get(k) { Some(Joint::Slide(s)) => Some(&s.body), _ => None };
+    body(i).and_then(|b| (0..i).find(|&k| body(k) == Some(b))).unwrap_or(i)
+}
+
 /// 자리 잡은 상태: (q0, qpos, qvel, ctrl, 서보)
 type Settled = ([f64; 6], Vec<f64>, Vec<f64>, Vec<f64>, crate::dynamics::ServoSim);
 
 /// 팔 + 책상만 있는 세계(물체 없음): robot = 로봇 MJCF 글(robot_text · dynamics::Dyn::apply), robot_xml = 메쉬 경로의 기준
 pub fn arm_world(robot: &str, robot_xml: &Path) -> Result<World, String> {
-    World::load_str(&scene_xml(&mujoco_body(robot)?, &[], &[], &[]), robot_xml.parent().unwrap_or(Path::new(".")))
+    World::load_str(&scene_xml(&mujoco_body(robot)?, &[], &[], &[], &[]), robot_xml.parent().unwrap_or(Path::new(".")))
 }
 
 /// 복사 원본 세계: 복사(모델 읽기)만 하므로 여러 스레드가 함께 써도 된다
@@ -578,6 +603,7 @@ pub struct Model {
     /// 자리 잡은 상태 (q0, qpos, qvel, ctrl): 처음 잰 세계가 남기고 나머지 세계는 그대로 쓴다
     settled: std::sync::OnceLock<Settled>,
     names: Vec<String>,
+    joints: Vec<Joint>,
     npiece: Vec<usize>,
     pub mass: Vec<f64>,
     /// 장면에서 처음부터 1 mm 넘게 겹쳐 놓여 서로 닿지 않게 한 물체 쌍(이름)
@@ -654,6 +680,10 @@ pub fn soft(name: &str) -> Option<&'static str> {
 const HARD: &str = "solref=\"0.005 1\" solimp=\"0.97 0.995 0.001\"";
 /// 미끄럼 마찰(MuJoCo 는 두 geom 가운데 큰 값): 책상 · 플라스틱 물체 0.35, 폼 0.7. 집게 패드(테이프) 는 로봇 MJCF 에서 0.6
 const DESK_MU: f64 = 0.35;
+/// 미닫이의 마찰과 끝 멈춤의 굳기. MuJoCo 기본값의 마찰은 힘이 모자라도 흐른다(1.5 N 서랍을 1.35 N 으로 당기면 10 s 에 80 mm 다 열림): 이 값으로 0.1 mm 아래.
+/// 끝 멈춤은 굳은 물체 접촉(HARD)과 같게
+const SLIDE_SOL: &str = "solreffriction=\"0.004 1\" solimpfriction=\"0.9999 0.9999 0.001\" solreflimit=\"0.005 1\" solimplimit=\"0.97 0.995 0.001\"";
+
 const HARD_MU: f64 = 0.35;
 const SOFT_MU: f64 = 0.7;
 const SOFT: &str = "solref=\"0.01 1\" solimp=\"0.6 0.95 0.005\"";
@@ -706,6 +736,7 @@ impl Model {
             edits: ed,
             settled: Default::default(),
             names: self.names.clone(),
+            joints: self.joints.clone(),
             npiece: self.npiece.clone(),
             mass,
             overlaps: self.overlaps.clone(),
@@ -731,12 +762,13 @@ impl Model {
         let idx: Vec<usize> = keep.map_or_else(|| (0..scene.objs.len()).collect(), <[usize]>::to_vec);
         let names: Vec<String> = idx.iter().map(|&i| scene.objs[i].name.clone()).collect();
         let objs: Vec<(V3, Vec<Vec<V3>>, f64)> = idx.iter().map(|&i| hulls.0[i].clone()).collect();
+        let joints: Vec<Joint> = idx.iter().map(|&i| scene.objs[i].joint.clone()).collect();
         let dir = robot_xml.parent().unwrap_or(Path::new(".")).to_path_buf();
         // 장면에서 처음부터 1 mm 넘게 겹쳐 놓인 물체 쌍은 서로 닿지 않게 한다(겹침을 풀며 튕겨 나가지 않게)
         let (rt, dynp) = robot_model(robot_xml)?;
         let inc = mujoco_body(&rt)?;
         let hold_step = crate::drive::HOLD_FRAC * servo_limits(&rt)[5] / servo_kp(&rt)[5];
-        let mut w = World::load_str(&scene_xml(&inc, &objs, &names, &[]), &dir)?;
+        let mut w = World::load_str(&scene_xml(&inc, &objs, &names, &joints, &[]), &dir)?;
         w.forward();
         let mut gobj = HashMap::new();
         for (i, o) in objs.iter().enumerate() {
@@ -756,7 +788,7 @@ impl Model {
         excl.sort_unstable();
         excl.dedup();
         if !excl.is_empty() {
-            w = World::load_str(&scene_xml(&inc, &objs, &names, &excl), &dir)?;
+            w = World::load_str(&scene_xml(&inc, &objs, &names, &joints, &excl), &dir)?;
         }
         let overlaps = excl.iter().map(|&(a, b)| (names[a].clone(), names[b].clone())).collect();
         Ok(Model {
@@ -764,6 +796,7 @@ impl Model {
             edits: vec![],
             settled: Default::default(),
             names,
+            joints,
             npiece: objs.iter().map(|o| o.1.len()).collect(),
             mass: objs.iter().map(|o| o.2).collect(),
             overlaps,
@@ -872,6 +905,19 @@ pub struct Run {
     pub disturb: f64,
 }
 
+/// 미닫이가 놓인 자리에서 움직인 거리와 움직일 수 있는 거리(m)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slid {
+    pub at: f64,
+    pub range: f64,
+}
+impl Slid {
+    /// 끝까지 갔나(0.5 mm 안): 버튼이 다 눌림 · 서랍이 다 열림
+    pub fn end(&self) -> bool {
+        self.at >= self.range - 5e-4
+    }
+}
+
 /// 물리 세계 하나: 물체 몸체 · 팔 관절 · 집게 패드 번호와 자리 잡은 자세
 pub struct PhysScene<'m> {
     pub w: World,
@@ -880,8 +926,8 @@ pub struct PhysScene<'m> {
     /// 팔 서보(명령 → 물리 단계마다 ctrl)
     pub servo: crate::dynamics::ServoSim,
     obj_body: Vec<usize>,
-    /// 물체 freejoint 의 qpos 시작 칸
-    obj_q: Vec<usize>,
+    /// 물체 관절의 qpos 시작 칸: 자유 물체는 7 칸(위치 3 + 쿼터니언 4), 미닫이는 1 칸(m, 함께 움직이는 물체는 같은 칸), 붙은 물체는 None
+    obj_q: Vec<Option<usize>>,
     geom_obj: HashMap<usize, usize>,
     desk: usize,
     pads: [usize; 2],
@@ -906,6 +952,9 @@ impl<'m> PhysScene<'m> {
 
     /// new 와 같고, 자리 잡은 물체 shift.0 을 x · y 로 옮기고 세로축으로 돌려 놓는다(restart 마다)
     pub fn placed(m: &'m Model, q0: &[f64; 6], shift: Option<(usize, [f64; 2], f64)>) -> Result<PhysScene<'m>, String> {
+        if let Some((i, ..)) = shift.filter(|s| m.joints[s.0] != Joint::Free) {
+            return Err(format!("{} 은 책상에 붙어 있어 옮겨 놓을 수 없음", m.names[i]));
+        }
         let w = if m.edits.is_empty() { m.base.0.copy()? } else { m.base.0.copy_scaled(&m.edits)? };
         let idx = ArmIdx::of(&w)?;
         let mut obj_body = vec![];
@@ -913,7 +962,10 @@ impl<'m> PhysScene<'m> {
         let mut geom_obj = HashMap::new();
         for (i, &ns) in m.npiece.iter().enumerate() {
             obj_body.push(w.id(Kind::Body, &format!("o{i}")).ok_or("물체 몸체")?);
-            obj_q.push(w.qposadr(w.id(Kind::Joint, &format!("o{i}")).ok_or("물체 freejoint")?));
+            obj_q.push(match m.joints[i] {
+                Joint::Fixed => None,
+                _ => Some(w.qposadr(w.id(Kind::Joint, &format!("o{}", lead(&m.joints, i))).ok_or("물체 관절")?)),
+            });
             for k in 0..ns {
                 geom_obj.insert(w.id(Kind::Geom, &format!("o{i}_{k}")).ok_or("물체 geom")?, i);
             }
@@ -936,8 +988,7 @@ impl<'m> PhysScene<'m> {
             Some((_, mut qp, qv, c, sv)) => {
                 // 놓인 자리 옮기기: 자리 잡은 물체를 책상 위에서 x · y 로 밀고 세로축으로 돌린다(freejoint 위치 3 + 쿼터니언 4).
                 // 평평한 책상 위라 그 자리에서 자리 잡은 것과 같다(자리 잡기는 모델마다 한 번)
-                if let Some((i, d, yaw)) = self.shift {
-                    let a = self.obj_q[i];
+                if let Some((a, d, yaw)) = self.shift.and_then(|(i, d, yaw)| Some((self.obj_q[i]?, d, yaw))) {
                     qp[a] += d[0];
                     qp[a + 1] += d[1];
                     let (s, c) = (yaw / 2.0).sin_cos();
@@ -1053,6 +1104,19 @@ impl<'m> PhysScene<'m> {
     /// 자리 잡은 뒤 물체 i 가 올라간 높이(m)
     pub fn rise(&self, i: usize) -> f64 {
         self.pose(i).0[2] - self.rest[i].0[2]
+    }
+
+    /// 장면 물체 수
+    pub fn objects(&self) -> usize {
+        self.obj_body.len()
+    }
+
+    /// 미닫이 물체 i(서랍 · 버튼 · 그 손잡이)가 지금 얼마나 움직였나. 미닫이가 아니면 None
+    pub fn slid(&self, i: usize) -> Option<Slid> {
+        match &self.m.joints[i] {
+            Joint::Slide(s) => Some(Slid { at: self.w.qpos()[self.obj_q[i]?], range: s.range }),
+            _ => None,
+        }
     }
 
     /// 물체에 닿은 팔의 자리: (물체, 고정 패드 0 · 움직이는 패드 1 · 다른 데 2)
@@ -1574,6 +1638,192 @@ mod tests {
         assert!(kin::robot_xml_in(std::slice::from_ref(&t)).is_none());
         assert_eq!(kin::robot_xml_in(&[t.clone(), robot.parent().unwrap().parent().unwrap().parent().unwrap().to_path_buf()]), Some(robot.clone()));
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    unsafe extern "C" {
+        fn pp_world_set_applied(w: *mut std::ffi::c_void, qfrc: *const f64) -> c_int;
+    }
+
+    /// 미닫이 하나를 f(시각 s) N 으로 secs 동안 민 자취(m, 단계마다). 팔은 쉬는 자세
+    fn push(ps: &mut PhysScene, i: usize, secs: f64, f: impl Fn(f64) -> f64) -> Vec<f64> {
+        let v = ps.w.dofadr(ps.w.id(Kind::Joint, &format!("o{i}")).unwrap());
+        (0..(secs / STEP_S).round() as usize)
+            .map(|k| {
+                let mut q = vec![0.0; ps.w.nv];
+                q[v] = f(k as f64 * STEP_S);
+                unsafe { pp_world_set_applied(ps.w.ptr(), q.as_ptr()) };
+                ps.run_servo(1);
+                ps.slid(i).unwrap().at
+            })
+            .collect()
+    }
+
+    fn open(name: &str) -> (Scene, Model) {
+        let sc = crate::sim::load_scene(Path::new(&format!("scenes/{name}.txt"))).unwrap();
+        let m = Model::new(&kin::robot_xml(), &sc).unwrap();
+        (sc, m)
+    }
+
+    /// 집게 끝을 길목마다 곧게 옮긴다: (집게 끝 m, 집게 rad, 걸리는 s). 손목 돌림은 roll 로 둔다
+    fn drive_tip(ps: &mut PhysScene, robot: &kin::Robot, q: &mut [f64; 6], roll: f64, path: &[(V3, f64, f64)], see: &mut dyn FnMut(&PhysScene)) {
+        for &(to, grip, secs) in path {
+            let seed = if q[1] == crate::sim::REST_Q[1] { let s = robot.reach_seeds(to, crate::sim::IK_SEED)[0].1; [s[0], s[1], s[2], s[3], roll] } else { [q[0], q[1], q[2], q[3], roll] };
+            let (g, e) = robot.tcp_ik_free(to, &seed).unwrap_or_else(|| panic!("닿지 않음 {to:?}"));
+            assert!(e < 0.001, "{to:?} {e}");
+            let b = [g[0], g[1], g[2], g[3], g[4], grip];
+            ps.segment(q, &b, (secs * STEPS_PER_S as f64) as usize, &mut |ps, _| see(ps));
+            *q = b;
+        }
+    }
+
+    #[test]
+    fn dbg2() {
+        let robot = kin::load(&kin::robot_xml()).unwrap();
+        let d = kin::DESK_Z;
+        for n in ["drawer_low", "drawer_mid", "drawer_high"] {
+            let (sc, m) = open(n);
+            for (roll, x) in [(0.0f64, 0.265), (0.0, 0.270), (-2.7, 0.292), (2.7, 0.292), (3.0, 0.292)] {
+                let r = std::panic::catch_unwind(|| {
+                    let mut ps = PhysScene::new(&m, &sc.q0).unwrap();
+                    let mut q = sc.q0;
+                    let mut t = vec![];
+                    let mut see = |ps: &PhysScene| t.extend(ps.arm_touch());
+                    drive_tip(&mut ps, &robot, &mut q, roll, &[([x, 0.0, d + 0.11], 0.6, 3.0), ([x, 0.0, d + 0.038], 0.6, 2.0), ([x, 0.0, d + 0.038], -0.1, 1.5)], &mut see);
+                    ps.hold_grip();
+                    let a = ps.slid(1).unwrap().at;
+                    drive_tip(&mut ps, &robot, &mut q, roll, &[([x - 0.075, 0.0, d + 0.038], -0.1, 3.0)], &mut see);
+                    let b = ps.slid(1).unwrap().at;
+                    ps.grip_held = None;
+                    drive_tip(&mut ps, &robot, &mut q, roll, &[([x - 0.075, 0.0, d + 0.038], 0.6, 1.0), ([x - 0.075, 0.0, d + 0.10], 0.6, 2.0)], &mut see);
+                    t.sort(); t.dedup();
+                    println!("{n} roll {roll} x {x}: closed {a:.4} pulled {b:.4} left {:.4} touch {t:?}", ps.slid(2).unwrap().at);
+                });
+                if r.is_err() { println!("{n} {roll} {x} fail") }
+            }
+        }
+        for n in ["button_soft", "button_mid", "button_stiff"] {
+            let (sc, m) = open(n);
+            for low in [0.040, 0.034, 0.028] {
+                let mut ps = PhysScene::new(&m, &sc.q0).unwrap();
+                let mut q = sc.q0;
+                let (mut top, mut t) = (0.0f64, vec![]);
+                let mut see = |ps: &PhysScene| { t.extend(ps.arm_touch()); top = top.max(ps.slid(1).unwrap().at); };
+                let g = -0.15;
+                drive_tip(&mut ps, &robot, &mut q, 0.0, &[([0.24, 0.0, d + 0.08], g, 3.0), ([0.24, 0.0, d + low + 0.0063], g, 2.0), ([0.24, 0.0, d + low + 0.0063], g, 0.5), ([0.24, 0.0, d + 0.08], g, 2.0)], &mut see);
+                t.sort(); t.dedup();
+                println!("{n} low {low}: deepest {top:.5} back {:.5} touch {t:?}", ps.slid(1).unwrap().at);
+            }
+        }
+    }
+
+    const DRAWERS: [&str; 3] = ["drawer_low", "drawer_mid", "drawer_high"];
+    const BUTTONS: [&str; 3] = ["button_soft", "button_mid", "button_stiff"];
+
+    fn slide_of(sc: &Scene, i: usize) -> crate::sim::Slide {
+        match &sc.objs[i].joint { Joint::Slide(s) => s.clone(), j => panic!("{j:?}") }
+    }
+
+    /// 건드리지 않으면 10 s 동안 그대로이고, 쌍둥이가 장면을 거절하지 않는다(쉬는 팔과 닿지 않고 자리 잡으며 움직이지 않음)
+    #[test]
+    fn slides_stay_put() {
+        for n in DRAWERS.iter().chain(&BUTTONS) {
+            let (sc, m) = open(n);
+            let mut ps = PhysScene::new(&m, &sc.q0).unwrap();
+            assert!(ps.arm_touch().is_empty(), "{n}: {:?}", ps.arm_touch());
+            assert!((0..sc.objs.len()).all(|i| ps.settled_off(i, sc.objs[i].center) < 1e-6), "{n}");
+            assert!(ps.slid(0).is_none() && ps.slid(1).unwrap().at.abs() < 1e-5, "{n}: {:?}", ps.slid(1));
+            let x = push(&mut ps, 1, 10.0, |_| 0.0);
+            ps.w.forward();
+            assert!(x.iter().all(|x| x.abs() < 1e-4) && ps.deltas().iter().all(Option::is_none), "{n}: {:?}", x.last());
+        }
+    }
+
+    /// 서랍을 정한 힘 f 로 끈다: 마찰보다 작으면 서 있고, 크면 x = (f − 마찰) / 질량 · dt² · n(n + 1) / 2(단계마다 속도 먼저), 끝에서 멈춘다.
+    /// 손잡이는 서랍과 함께 간다
+    #[test]
+    fn drawer_moves_as_far_as_the_hand_calculation() {
+        for n in DRAWERS {
+            let (sc, m) = open(n);
+            let (j, mass) = (slide_of(&sc, 1), m.mass[1] + m.mass[2]);
+            let mut ps = PhysScene::new(&m, &sc.q0).unwrap();
+            let x = *push(&mut ps, 1, 10.0, |_| 0.9 * j.friction).last().unwrap();
+            assert!(x < 1e-4, "{n}: 마찰의 90 % 에 {x} m");
+            ps.restart(&sc.q0);
+            let x = push(&mut ps, 1, 0.2, |_| j.friction + 0.2);
+            for k in [50usize, 100] {
+                let hand = 0.2 / mass * STEP_S * STEP_S * (k * (k + 1) / 2) as f64;
+                assert!((x[k - 1] - hand).abs() < 1e-5, "{n}: {k} 단계 {} 손셈 {hand}", x[k - 1]);
+            }
+            assert!(!ps.slid(1).unwrap().end());
+            push(&mut ps, 1, 2.0, |_| j.friction + 0.2);
+            ps.w.forward();
+            let s = ps.slid(1).unwrap();
+            assert!(s.end() && (s.at - j.range).abs() < 1e-3 && ps.slid(2) == Some(s), "{n}: {s:?}");
+            // 마지막 변환은 세 물체 가운데 서랍과 손잡이만, 축을 따라 그만큼
+            let d = ps.deltas();
+            assert!(d[0].is_none() && [1, 2].iter().all(|&i| { let t = d[i].unwrap(); (t[9] + s.at).abs() < 1e-6 && t[10].abs() + t[11].abs() < 1e-6 }), "{n}: {d:?}");
+        }
+    }
+
+    /// 버튼을 천천히 누르면 x = (힘 + 무게 − 마찰) / 용수철, 끝까지 누르면 다 눌림, 놓으면 마찰이 남기는 (마찰 + 무게) / 용수철 안으로 돌아온다
+    #[test]
+    fn button_sinks_as_far_as_the_hand_calculation() {
+        for n in BUTTONS {
+            let (sc, m) = open(n);
+            let (j, w) = (slide_of(&sc, 1), m.mass[1] * 9.81);
+            let mut ps = PhysScene::new(&m, &sc.q0).unwrap();
+            let f = 0.003 * j.spring + j.friction - w;
+            let x = *push(&mut ps, 1, 1.5, |t| f * t.min(1.0)).last().unwrap();
+            assert!((x - 0.003).abs() < 1e-4 && !ps.slid(1).unwrap().end(), "{n}: {x}");
+            push(&mut ps, 1, 1.0, |t| f * (1.0 + t));
+            let s = ps.slid(1).unwrap();
+            assert!(s.end() && s.at < s.range + 2e-4, "{n}: {s:?}");
+            let x = *push(&mut ps, 1, 0.5, |_| 0.0).last().unwrap();
+            assert!(x.abs() < (j.friction + w) / j.spring + 1e-5, "{n}: {x}");
+        }
+    }
+
+    /// 가상 팔이 정말 할 수 있는 일인가: 고정 턱을 막대 뒤에 넣어 손잡이를 쥐고 끌면 50 mm 넘게 열려 손을 떼도 그대로이고,
+    /// 닫은 집게로 누르면 버튼이 끝까지 눌린다. 그동안 팔은 손잡이 · 버튼에만 닿는다
+    #[test]
+    fn the_arm_can_pull_and_press_them() {
+        let robot = kin::load(&kin::robot_xml()).unwrap();
+        let d = kin::DESK_Z;
+        for n in DRAWERS {
+            let (sc, m) = open(n);
+            let mut ps = PhysScene::new(&m, &sc.q0).unwrap();
+            let (mut q, mut t) = (sc.q0, vec![]);
+            let mut see = |ps: &PhysScene| t.extend(ps.arm_touch());
+            let (x, z) = (0.292, d + 0.038);
+            drive_tip(&mut ps, &robot, &mut q, -2.7, &[([x, 0.0, d + 0.11], 0.6, 3.0), ([x, 0.0, z], 0.6, 2.0), ([x, 0.0, z], -0.1, 1.5)], &mut see);
+            ps.hold_grip();
+            drive_tip(&mut ps, &robot, &mut q, -2.7, &[([x - 0.075, 0.0, z], -0.1, 3.0)], &mut see);
+            ps.grip_held = None;
+            drive_tip(&mut ps, &robot, &mut q, -2.7, &[([x - 0.075, 0.0, z], 0.6, 1.0), ([x - 0.075, 0.0, d + 0.1], 0.6, 2.0)], &mut see);
+            let s = ps.slid(1).unwrap();
+            assert!(s.at > 0.05 && ps.arm_touch().is_empty(), "{n}: {s:?}");
+            assert!(t.iter().all(|t| t.0 == 2 && t.1 < 2), "{n}: 손잡이 말고도 닿음 {t:?}");
+        }
+        for n in BUTTONS {
+            let (sc, m) = open(n);
+            let mut ps = PhysScene::new(&m, &sc.q0).unwrap();
+            let (mut q, mut t, mut end) = (sc.q0, vec![], false);
+            let mut see = |ps: &PhysScene| { t.extend(ps.arm_touch()); end |= ps.slid(1).unwrap().end(); };
+            let at = |h: f64| [0.24, 0.0, d + h];
+            drive_tip(&mut ps, &robot, &mut q, 0.0, &[(at(0.08), -0.15, 3.0), (at(0.04), -0.15, 2.0), (at(0.04), -0.15, 0.5), (at(0.08), -0.15, 2.0)], &mut see);
+            assert!(end && ps.slid(1).unwrap().at < 1e-3 && t.iter().all(|t| t.0 == 1), "{n}: {:?} {t:?}", ps.slid(1));
+        }
+    }
+
+    /// 물리에 손잡이만 넣어도(집는 물체 둘레만 남길 때) 미닫이는 그대로다
+    #[test]
+    fn a_handle_alone_still_slides() {
+        let sc = crate::sim::load_scene(Path::new("scenes/drawer_low.txt")).unwrap();
+        let m = Model::from_hulls(&kin::robot_xml(), &sc, &hulls(&sc), Some(&[2])).unwrap();
+        let mut ps = PhysScene::new(&m, &sc.q0).unwrap();
+        push(&mut ps, 0, 1.0, |_| 1.0);
+        assert!(ps.slid(0).unwrap().end());
+        assert!(PhysScene::placed(&m, &sc.q0, Some((0, [0.01, 0.0], 0.0))).is_err());
     }
 
     #[test]

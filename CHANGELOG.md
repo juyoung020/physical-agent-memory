@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- Scenes can have drawers and push buttons: `fixed` and `slide` lines, six scenes in `arm/scenes/` (three frictions, three springs), and `pam-arm twin --poses` writes how far each has moved (`docs/sim.md`).
 - `pam-arm rl bench`: tries a pick policy on many scenes in the physics without waiting (420 picks in about half a minute) and counts how often each refusing rule is wrong; with `--place` it also sets the object on another one.
 - `pam-arm touch <x> <y> --go`: the closed fingertips touch the bare desk once, in one motion, and the answer has the height of the desk there. Tried on the twin arm only.
 - `pam-arm rl on pick --obs <file>` records what the policy saw and did at every step.

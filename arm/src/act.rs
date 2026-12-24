@@ -354,7 +354,8 @@ pub fn load_scene(scene: &sim::Scene) -> Vec<Obj> {
                 n_pts: pts.len(),
                 from_mesh: false,
                 outline: vec![],
-                tris: vec![],
+                // 서랍 틀 · 서랍 · 손잡이는 속과 사이가 비어 있다: 책상까지 내린 껍질이 아니라 면 그대로
+                tris: if m.joint == sim::Joint::Free { vec![] } else { m.triangles().copied().collect() },
             };
             // 장면 메쉬 꼭짓점은 잡음이 없다: 상자 윗면 꼭짓점 4 개로도 주축 · 폭을 잰다
             shape(base, &pts, 4)
@@ -967,7 +968,9 @@ fn near_paths(robot: &Robot, scene: &sim::Scene, ti: usize, paths: &[Vec<(&'stat
             near[i] = true;
         }
     }
-    (0..objs.len()).filter(|&i| near[i]).collect()
+    // 함께 움직이는 미닫이 물체는 하나가 들면 모두
+    let body = |i: usize| match &objs[i].joint { sim::Joint::Slide(s) => Some(&s.body), _ => None };
+    (0..objs.len()).filter(|&i| near[i] || body(i).is_some_and(|b| (0..objs.len()).any(|k| near[k] && body(k) == Some(b)))).collect()
 }
 
 pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {

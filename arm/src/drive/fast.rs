@@ -691,7 +691,7 @@ impl<'m> Sess<'m> {
     /// 시작 상태에서 물체 ti 를 (dx, dy) 옮기고 몸체 원점 둘레로 yaw 돌린 것(그 그릇의 물도 같이)
     fn jittered(&self, start: &Snap, ti: usize, d: [f64; 3]) -> Snap {
         let mut s = start.clone();
-        let a = self.info.obj_adr[ti].0;
+        let Some((a, _)) = self.info.obj_adr[ti] else { return s };
         let o = [s.qpos[a], s.qpos[a + 1], s.qpos[a + 2]];
         let (h, c) = (0.5 * d[2]).sin_cos();
         let q = [s.qpos[a + 3], s.qpos[a + 4], s.qpos[a + 5], s.qpos[a + 6]];
@@ -715,6 +715,9 @@ impl<'m> Sess<'m> {
         let Some(ti) = goal.target.filter(|&i| i < self.info.obj_body.len()) else {
             return json!({"why": "no goal.target"});
         };
+        if self.info.obj_adr[ti].is_none() {
+            return json!({"why": "goal.target is fixed to the desk or slides: it has no jitter"});
+        }
         let (model, info, robot, rest, q0) = (self.model, self.info, &self.robot, &self.rest, self.scene.q0);
         let o = RunOpt { level: 1, trace: None, until: None, full: false };
         let (vmax, amax) = (self.vmax, self.amax);

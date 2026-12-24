@@ -205,8 +205,8 @@ struct Info {
     /// 거리 재는 팔 geom(받침 몸체 빼고)과 제 틀 경계 상자
     arm_geoms: Vec<(usize, [f64; 6])>,
     obj_body: Vec<usize>,
-    /// 물체 freejoint 의 qpos · qvel 시작 칸(재우기)
-    obj_adr: Vec<(usize, usize)>,
+    /// 자유 물체의 qpos · qvel 시작 칸(재우기 · 흔들기). 붙은 물체 · 미닫이는 None: 재우지도 흔들지도 않는다
+    obj_adr: Vec<Option<(usize, usize)>>,
     pads: [usize; 2],
     /// 물체 몸체의 처음(놓인) 위치 = 장면 상자 가운데, 회전 없음
     placed: Vec<V3>,
@@ -284,8 +284,11 @@ impl Info {
         let p = w.ptr();
         let phys::ArmIdx { q: jq, v: jv, u: ju } = phys::ArmIdx::of(w)?;
         let obj_body: Vec<usize> = (0..scene.objs.len()).map(|i| w.id(phys::Kind::Body, &format!("o{i}")).ok_or("물체 몸체")).collect::<Result<_, _>>()?;
-        let obj_adr: Vec<(usize, usize)> = (0..scene.objs.len())
-            .map(|i| w.id(phys::Kind::Joint, &format!("o{i}")).map(|j| (w.qposadr(j), w.dofadr(j))).ok_or("물체 freejoint"))
+        let obj_adr = scene.objs.iter().enumerate()
+            .map(|(i, o)| match o.joint {
+                sim::Joint::Free => w.id(phys::Kind::Joint, &format!("o{i}")).map(|j| Some((w.qposadr(j), w.dofadr(j)))).ok_or("물체 freejoint"),
+                _ => Ok(None),
+            })
             .collect::<Result<_, _>>()?;
         let desk = w.id(phys::Kind::Geom, "desk").ok_or("책상 geom")?;
         let pads = [w.id(phys::Kind::Geom, "fixed_jaw_pad").ok_or("fixed_jaw_pad")?, w.id(phys::Kind::Geom, "moving_jaw_pad").ok_or("moving_jaw_pad")?];
@@ -437,7 +440,7 @@ impl<'m> Rig<'m> {
         let qp = self.ps.w.qpos();
         for &i in ids {
             let (p, r) = self.obj_pose(i);
-            let a = self.info.obj_adr[i].0;
+            let Some((a, _)) = self.info.obj_adr[i] else { continue };
             self.parked[i] = Some((p, r, std::array::from_fn(|k| qp[a + k])));
         }
         self.hold_parked();
@@ -450,8 +453,7 @@ impl<'m> Rig<'m> {
         }
         let (mut qp, mut qv) = (self.ps.w.qpos(), self.ps.w.qvel());
         for (i, p) in self.parked.iter().enumerate() {
-            if p.is_some() {
-                let (a, v) = self.info.obj_adr[i];
+            if let (Some(_), Some((a, v))) = (p, self.info.obj_adr[i]) {
                 qp[a..a + 7].copy_from_slice(&[1000.0 + 5.0 * i as f64, 1000.0, 1000.0, 1.0, 0.0, 0.0, 0.0]);
                 qv[v..v + 6].fill(0.0);
             }
@@ -461,8 +463,7 @@ impl<'m> Rig<'m> {
     fn snap(&self, target: [f64; 6]) -> Snap {
         let (mut qpos, mut qvel) = (self.ps.w.qpos(), self.ps.w.qvel());
         for (i, p) in self.parked.iter().enumerate() {
-            if let Some((_, _, q7)) = p {
-                let (a, v) = self.info.obj_adr[i];
+            if let (Some((_, _, q7)), Some((a, v))) = (p, self.info.obj_adr[i]) {
                 qpos[a..a + 7].copy_from_slice(q7);
                 qvel[v..v + 6].fill(0.0);
             }
@@ -524,6 +525,7 @@ impl<'m> Rig<'m> {
         let info = self.info;
         let mut qf = vec![0.0; self.ps.w.qvel().len()];
         for i in (0..info.obj_body.len()).filter(|&i| info.geo[i].ms.hollow.is_some() && self.parked[i].is_none()) {
+            let Some((_, v)) = info.obj_adr[i] else { continue };
             let (mut n, mut c) = (0usize, [0.0; 3]);
             for p in self.liq.chunks(6) {
                 let w = [p[0], p[1], p[2]];
@@ -541,7 +543,6 @@ impl<'m> Rig<'m> {
             let (o, r) = self.obj_pose(i);
             let tw = kin::cross(kin::sub(c, o), f);
             let tb = kin::mtv(&r, tw);
-            let v = info.obj_adr[i].1;
             qf[v..v + 3].copy_from_slice(&f);
             qf[v + 3..v + 6].copy_from_slice(&tb);
         }

@@ -11,6 +11,11 @@
 //! q <관절 6 개 rad>                   시작 자세(훑기 씨앗)
 //! mesh <폴더 이름> x y yaw [배율] [z]  물체: 바닥을 책상(위로 z m, 쌓기 · 컵 속)에 놓고 xy(m) · z 축 회전(rad)
 //! box x y yaw lx ly lz r g b [z]       한 색 직육면체(폰 · 종이 · 펜, 크기 m, 색 0–255), 이름 box
+//! fixed x y yaw lx ly lz r g b [z] [이름]   책상에 붙어 움직이지 않는 상자(인자는 box 와 같음, 이름 fixed): 서랍 틀 · 버튼 받침
+//! slide x y yaw lx ly lz r g b z 이름  ax ay az 범위 마찰 용수철
+//!                                     미닫이 상자: 놓인 자리 0 에서 축(팔 틀)을 따라 범위(m)까지만 움직인다. 마찰(N) · 용수철(N/m, 놓인 자리로 되돌림).
+//!                                     이름이 같은 fixed · slide 줄은 한 물체로 합친다(틀의 다섯 판, 손잡이의 막대와 다리).
+//!                                     이름의 첫 점 앞이 같은 slide 물체는 함께 움직인다(drawer 와 drawer.handle: 따로 보이는 물체 둘, 미닫이 하나)
 //! desk x0 x1 y0 y1                    책상 사각형(m, 기본 DESK_RECT: 팔 뒤 0.6 m · 앞 1.1 m)
 //! path grid | ring | around | still [x y]  훑기 경로(기본 grid): grid = 앞 책상 격자, ring = 어깨 회전 끝에서 끝까지 한 바퀴,
 //!                                      around = 받침 둘레 360°(뒤쪽은 팔을 받침 위로 넘겨, `crate::around`), still = 책상 점 (x, y)를 내려다보는 자세 한 곳(없으면 시작 자세)
@@ -49,6 +54,34 @@ pub struct MeshObj {
     tex: std::sync::Arc<std::sync::OnceLock<Result<Texture, String>>>,
     /// 물리 충돌 모양을 직접 준 볼록 조각(세계, m). 비면 메쉬를 볼록 분해한다(phys::hull_pieces)
     pub parts: Vec<Vec<V3>>,
+    /// 책상 위에서 어떻게 움직이나
+    pub joint: Joint,
+}
+
+/// 물체가 움직이는 법
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Joint {
+    /// 책상에 놓여 어디로든(mesh · box · cyl · cup)
+    #[default]
+    Free,
+    /// 책상에 붙음(fixed)
+    Fixed,
+    /// 곧은 길 하나(slide)
+    Slide(Slide),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slide {
+    /// 함께 움직이는 몸체 이름: 물체 이름의 첫 점 앞
+    pub body: String,
+    /// 움직이는 방향(세계, 길이 1)
+    pub axis: V3,
+    /// 놓인 자리에서 이만큼까지(m)
+    pub range: f64,
+    /// 마찰(N)
+    pub friction: f64,
+    /// 용수철(N/m): 놓인 자리로 되돌린다
+    pub spring: f64,
 }
 
 struct Texture {
@@ -219,6 +252,32 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
                 let name = w.get(11).map_or("box", |v| v).to_string();
                 todo.push(Todo::Box([num(1)?, num(2)?, num(3)?, num(4)?, num(5)?, num(6)?, z], [c(7)?, c(8)?, c(9)?], name));
             }
+            Some(kind @ ("fixed" | "slide")) => {
+                let c = |i: usize| num(i).map(|v| v.clamp(0.0, 255.0) as u8);
+                let bad = |why: &str| format!("{}: {why}: {line}", path.display());
+                let (z, name, joint) = if kind == "fixed" {
+                    (if w.len() > 10 { num(10)? } else { 0.0 }, w.get(11).map_or("fixed", |v| v).to_string(), Joint::Fixed)
+                } else {
+                    let name = w.get(11).ok_or(bad("slide 에 이름 없음"))?.to_string();
+                    let (axis, range, friction, spring) = ([num(12)?, num(13)?, num(14)?], num(15)?, num(16)?, num(17)?);
+                    if !(kin::norm(axis) > 1e-9 && range > 0.0 && friction >= 0.0 && spring >= 0.0) {
+                        return Err(bad("slide 의 축 · 범위는 0 보다 크고 마찰 · 용수철은 0 이상"));
+                    }
+                    let body = name.split('.').next().unwrap_or(&name).to_string();
+                    (num(10)?, name, Joint::Slide(Slide { body, axis: kin::unit(axis), range, friction, spring }))
+                };
+                let b = ([num(1)?, num(2)?, num(3)?, num(4)?, num(5)?, num(6)?, z], [c(7)?, c(8)?, c(9)?]);
+                // 함께 움직이는 것은 미닫이 값이 같아야 한다
+                if let Joint::Slide(s) = &joint {
+                    if todo.iter().any(|t| matches!(t, Todo::Boxes(_, _, Joint::Slide(o)) if o.body == s.body && o != s)) {
+                        return Err(bad("함께 움직이는 slide 줄의 축 · 범위 · 마찰 · 용수철이 다름"));
+                    }
+                }
+                match todo.iter_mut().find_map(|t| match t { Todo::Boxes(v, n, j) if *n == name && *j == joint => Some(v), _ => None }) {
+                    Some(v) => v.push(b),
+                    None => todo.push(Todo::Boxes(vec![b], name, joint)),
+                }
+            }
             _ => {}
         }
     }
@@ -230,6 +289,7 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
                 sc.spawn(move || match t {
                     Todo::Mesh(d, n, [x, y, yaw, k, z]) => load_mesh(d, n, *x, *y, *yaw, *k, *z),
                     Todo::Box(g, col, name) => Ok(box_mesh(*g, *col, name)),
+                    Todo::Boxes(b, name, joint) => Ok(boxes_mesh(b, name, joint)),
                     Todo::Cyl(g, col, name) => Ok(cyl_mesh(*g, *col, name)),
                     Todo::Cup(g, col, name) => Ok(cup_mesh(*g, *col, name)),
                 })
@@ -254,6 +314,8 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
 enum Todo {
     Mesh(PathBuf, String, [f64; 5]),
     Box([f64; 7], [u8; 3], String),
+    /// fixed · slide: 이름이 같은 줄의 상자들
+    Boxes(Vec<([f64; 7], [u8; 3])>, String, Joint),
     Cyl([f64; 7], [u8; 3], String),
     Cup([f64; 6], [u8; 3], String),
 }
@@ -286,7 +348,7 @@ fn cup_mesh([x, y, d, hei, wall, z]: [f64; 6], col: [u8; 3], name: &str) -> Mesh
     parts.push((0..N).flat_map(|k| [at(ri, k, 0.0), at(ri, k, wall)]).collect());
     let tex = std::sync::Arc::new(std::sync::OnceLock::new());
     let _ = tex.set(Ok(Texture { w: 1, h: 1, rgb: col.to_vec() }));
-    MeshObj { name: name.into(), center: [x, y, z0 + 0.5 * hei], extent: [d, d, hei], dir: PathBuf::new(), scale: 1.0, yaw: 0.0, off: [x, y, z0], tris, tex_path: PathBuf::new(), tex, parts }
+    MeshObj { name: name.into(), center: [x, y, z0 + 0.5 * hei], extent: [d, d, hei], dir: PathBuf::new(), scale: 1.0, yaw: 0.0, off: [x, y, z0], tris, tex_path: PathBuf::new(), tex, parts, joint: Joint::Free }
 }
 
 /// 한 색 누운 타원 원통(축 = 가로 yaw 방향, 길이 len, 단면 폭 wid · 높이 hei, 바닥을 책상 위 z 에): 누운 폼 원통 · 캔
@@ -320,7 +382,7 @@ fn cyl_mesh([x, y, yaw, len, wid, hei, z]: [f64; 7], col: [u8; 3], name: &str) -
     let tex = std::sync::Arc::new(std::sync::OnceLock::new());
     let _ = tex.set(Ok(Texture { w: 1, h: 1, rgb: col.to_vec() }));
     let ex = [len * c.abs() + wid * s.abs(), len * s.abs() + wid * c.abs(), hei];
-    MeshObj { name: name.into(), center: [x, y, zc], extent: ex, dir: PathBuf::new(), scale: 1.0, yaw, off: [x, y, z0], tris, tex_path: PathBuf::new(), tex, parts: vec![] }
+    MeshObj { name: name.into(), center: [x, y, zc], extent: ex, dir: PathBuf::new(), scale: 1.0, yaw, off: [x, y, z0], tris, tex_path: PathBuf::new(), tex, parts: vec![], joint: Joint::Free }
 }
 
 /// 한 색 직육면체(바닥을 책상 위 z 에, 가로 중심 (x, y), z 축 회전 yaw): 폰 · 종이 · 펜처럼 납작하거나 가는 물체
@@ -337,7 +399,19 @@ fn box_mesh([x, y, yaw, lx, ly, lz, z]: [f64; 7], col: [u8; 3], name: &str) -> M
     let tex = std::sync::Arc::new(std::sync::OnceLock::new());
     let _ = tex.set(Ok(Texture { w: 1, h: 1, rgb: col.to_vec() }));
     let ex = [lx * c.abs() + ly * s.abs(), lx * s.abs() + ly * c.abs(), lz];
-    MeshObj { name: name.into(), center: [x, y, z0 + 0.5 * lz], extent: ex, dir: PathBuf::new(), scale: 1.0, yaw, off: [x, y, z0], tris, tex_path: PathBuf::new(), tex, parts: vec![] }
+    MeshObj { name: name.into(), center: [x, y, z0 + 0.5 * lz], extent: ex, dir: PathBuf::new(), scale: 1.0, yaw, off: [x, y, z0], tris, tex_path: PathBuf::new(), tex, parts: vec![], joint: Joint::Free }
+}
+
+/// 상자 여럿을 한 물체로(fixed · slide): 물리 조각은 상자 그대로(볼록 분해의 2 mm 칸은 좁은 틈을 메운다), 색은 상자마다 텍스처 한 칸
+fn boxes_mesh(boxes: &[([f64; 7], [u8; 3])], name: &str, joint: &Joint) -> MeshObj {
+    let one: Vec<MeshObj> = boxes.iter().map(|(g, col)| box_mesh(*g, *col, name)).collect();
+    let n = one.len();
+    let parts = one.iter().map(|o| { let mut p: Vec<V3> = o.vertices().collect(); p.sort_by(|a, b| a.partial_cmp(b).unwrap()); p.dedup(); p }).collect();
+    let tris = one.iter().enumerate().flat_map(|(k, o)| o.triangles().map(move |t| (*t, [[(k as f32 + 0.5) / n as f32, 0.5]; 3]))).collect();
+    let (lo, hi): (V3, V3) = (std::array::from_fn(|k| one.iter().map(|o| o.center[k] - 0.5 * o.extent[k]).fold(f64::INFINITY, f64::min)), std::array::from_fn(|k| one.iter().map(|o| o.center[k] + 0.5 * o.extent[k]).fold(f64::NEG_INFINITY, f64::max)));
+    let tex = std::sync::Arc::new(std::sync::OnceLock::new());
+    let _ = tex.set(Ok(Texture { w: n, h: 1, rgb: boxes.iter().flat_map(|b| b.1).collect() }));
+    MeshObj { center: kin::scale(kin::add(lo, hi), 0.5), extent: kin::sub(hi, lo), tris, tex, parts, joint: joint.clone(), ..box_mesh(boxes[0].0, boxes[0].1, name) }
 }
 
 fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64, z: f64) -> Result<MeshObj, String> {
@@ -420,7 +494,7 @@ fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64, z: f6
         .collect();
     let center = [x, y, kin::DESK_Z + z + 0.5 * (hi[2] - lo[2])];
     let extent = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-    Ok(MeshObj { name: name.to_string(), center, extent, dir: dir.to_path_buf(), scale, yaw, off, tris, tex_path: texp, tex: Default::default(), parts: vec![] })
+    Ok(MeshObj { name: name.to_string(), center, extent, dir: dir.to_path_buf(), scale, yaw, off, tris, tex_path: texp, tex: Default::default(), parts: vec![], joint: Joint::Free })
 }
 
 /// 이진 STL → 삼각형(꼭짓점 3 개씩, m)
@@ -664,7 +738,7 @@ pub fn hand_mesh() -> MeshObj {
         .collect();
     let tex = std::sync::Arc::new(std::sync::OnceLock::new());
     let _ = tex.set(Ok(Texture { w, h, rgb }));
-    MeshObj { name: "hand".into(), center: [0.2, 0.0, 0.09], extent: [0.41, 0.09, 0.18], dir: PathBuf::new(), scale: 1.0, yaw: 0.0, off: [0.0; 3], tris, tex_path: PathBuf::new(), tex, parts: vec![] }
+    MeshObj { name: "hand".into(), center: [0.2, 0.0, 0.09], extent: [0.41, 0.09, 0.18], dir: PathBuf::new(), scale: 1.0, yaw: 0.0, off: [0.0; 3], tris, tex_path: PathBuf::new(), tex, parts: vec![], joint: Joint::Free }
 }
 
 /// 손 메쉬 놓기(그리기 변환, R 9 · p 3): 손바닥 끝을 tip 에, 팔뚝을 사람 쪽(person)으로. None 이면 책상 아래(안 보임)
@@ -788,7 +862,7 @@ impl MeshObj {
         let tex = std::sync::Arc::new(std::sync::OnceLock::new());
         let _ = tex.set(Ok(Texture { w: 1, h: 1, rgb: vec![230, 230, 225] }));
         let tris = tris.into_iter().map(|t| (t, [[0.5f32; 2]; 3])).collect();
-        MeshObj { name: name.into(), center: std::array::from_fn(|k| 0.5 * (lo[k] + hi[k])), extent: std::array::from_fn(|k| hi[k] - lo[k]), dir: PathBuf::new(), scale: 1.0, yaw: 0.0, off: [0.0; 3], tris, tex_path: PathBuf::new(), tex, parts }
+        MeshObj { name: name.into(), center: std::array::from_fn(|k| 0.5 * (lo[k] + hi[k])), extent: std::array::from_fn(|k| hi[k] - lo[k]), dir: PathBuf::new(), scale: 1.0, yaw: 0.0, off: [0.0; 3], tris, tex_path: PathBuf::new(), tex, parts, joint: Joint::Free }
     }
 
     fn texture(&self) -> Result<&Texture, String> {
@@ -837,5 +911,51 @@ impl Renderer {
                 Some((k.as_str(), pose, tris.as_slice(), self.bounds[k]))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(t: &str) -> Result<Scene, String> {
+        let p = std::env::temp_dir().join(format!("pam_slide_{}_{:x}.txt", std::process::id(), t.len()));
+        std::fs::write(&p, t).unwrap();
+        let s = load_scene(&p);
+        let _ = std::fs::remove_file(&p);
+        s
+    }
+
+    /// 틀 · 서랍 · 손잡이가 따로 보이고, 면은 바깥이 앞이고, 계획기가 보는 틀의 속은 비어 있다
+    #[test]
+    fn a_drawer_is_three_objects() {
+        let sc = load_scene(Path::new("scenes/drawer_mid.txt")).unwrap();
+        let names: Vec<&str> = sc.objs.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["cabinet", "drawer", "drawer.handle"]);
+        assert_eq!(sc.objs[0].joint, Joint::Fixed);
+        assert!(sc.objs[1].joint != Joint::Free && sc.objs[1].joint == sc.objs[2].joint);
+        // 상자들의 부피 합 = 면이 바깥을 볼 때의 부피
+        let vol = |o: &MeshObj| -> f64 { o.triangles().map(|t| kin::dot(t[0], kin::cross(t[1], t[2])) / 6.0).sum() };
+        assert!((vol(&sc.objs[2]) - (0.012 * 0.050 * 0.015 + 2.0 * 0.045 * 0.008 * 0.015)).abs() < 1e-9);
+        assert_eq!(sc.objs[2].parts.len(), 3);
+        let map = crate::act::load_scene(&sc);
+        let inside = [0.386, 0.0, kin::DESK_Z + 0.045];
+        for p in &crate::moveto::solid::solid(&map[0], "cabinet").unwrap().parts {
+            let hit = (0..3).all(|k| p.iter().any(|v| v[k] < inside[k]) && p.iter().any(|v| v[k] > inside[k]));
+            assert!(!hit, "틀의 속을 메운 조각 {p:?}");
+        }
+        assert!((map[2].bottom - kin::DESK_Z - 0.035).abs() < 1e-6, "{}", map[2].bottom);
+    }
+
+    #[test]
+    fn slide_lines_that_move_together_must_agree() {
+        let a = "slide 0.3 0 0 0.1 0.1 0.05 9 9 9 0 d";
+        assert_eq!(text(&format!("{a} -2 0 0 0.05 1 0\nslide 0.2 0 0 0.02 0.02 0.02 9 9 9 0 d.knob -1 0 0 0.05 1 0\n")).unwrap().objs.len(), 2);
+        for bad in [" -1 0 0 0.05 1", " 0 0 0 0.05 1 0", " -1 0 0 0 1 0", " -1 0 0 0.05 -1 0"] {
+            assert!(text(&format!("{a}{bad}\n")).is_err(), "{bad}");
+        }
+        assert!(text(&format!("{a} -1 0 0 0.05 1 0\nslide 0.2 0 0 0.02 0.02 0.02 9 9 9 0 d.knob -1 0 0 0.05 2 0\n")).is_err());
+        // box 줄은 이름이 같아도 따로다
+        assert_eq!(text("box 0.2 0 0 0.02 0.02 0.02 9 9 9 0 a\nbox 0.3 0 0 0.02 0.02 0.02 9 9 9 0 a\n").unwrap().objs.len(), 2);
     }
 }

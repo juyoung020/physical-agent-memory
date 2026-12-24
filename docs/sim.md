@@ -14,6 +14,12 @@ mesh <folder> x y yaw [scale] [z]
 box x y yaw lx ly lz r g b [z] [name]   a one-colour box (phone, paper, pen), size in m, colour 0–255, name `box` unless given
 cyl x y yaw len w h r g b [z] [name]    a one-colour lying elliptic cylinder (axis along yaw, cross-section w × h), name `cylinder` unless given
 cup x y d h wall r g b [z] [name]       a one-colour upright hollow cylinder open at the top (outer diameter d, wall and bottom `wall` thick): an upturned bottle cap, a cup; name `cup` unless given. Its physics shape is 24 wall pieces and a bottom disc given directly (the 2 mm decomposition grid would fill a thin wall)
+fixed x y yaw lx ly lz r g b [z] [name] a box that is part of the desk and never moves (a cabinet, a button's base), name `fixed` unless given
+slide x y yaw lx ly lz r g b z name  ax ay az range friction spring
+                               a box on a straight slide (a drawer, a button): from where it is drawn it moves along the axis (arm frame) by at
+                               most `range` (m), against `friction` (N) and a `spring` (N/m) that pulls it back. `fixed` or `slide` lines with one
+                               name are one object; `slide` objects with the same name up to the first dot (`drawer`, `drawer.handle`) are
+                               separate objects on one slide, and their six slide numbers must be the same
 desk x0 x1 y0 y1               desk rectangle (m, default -0.6 1.1 -1.0 1.0)
 desk_color r g b               a plain desk of that colour (0–255) instead of the wood grain (the real white desk: 170 173 172)
 arm_color r g b                the printed arm parts in that colour (0–255) instead of yellow; the servos stay black
@@ -49,10 +55,32 @@ Frames count from 0 in the first sweep; the stream time of frame k is k × 0.1 s
 | `arm/scenes/gaps.txt` | identical pairs at known gaps (crayon boxes 0.5 / 2 / 4 cm, white mugs 2 cm and 25 cm, tapes 1 cm) and three small objects alone | `grid` |
 | `arm/scenes/flat.txt` | a phone (8 mm), a sheet of paper (1 mm), a pen, a coin-sized tape, a mug, a cereal box and a crayon box; the phone disappears at frame 200, frames 120–240 are dark | `grid` |
 
+| `arm/scenes/drawer_low.txt` · `_mid` · `_high` | a drawer with a handle in a cabinet, friction 0.5 · 1.5 · 3 N ([below](#drawers-and-buttons)) | `grid` |
+| `arm/scenes/button_soft.txt` · `_mid` · `_stiff` | a push button, spring 100 · 300 · 800 N/m | `grid` |
+
 The objects are Google Scanned Objects (CC BY 4.0) in `data/sim/gso/<name>/` (`meshes/model.obj` and `materials/textures/texture.png`).
 `pam-arm models fetch` downloads every object the scenes in `arm/scenes/` name, from `https://fuel.gazebosim.org/1.0/GoogleResearch/models/<name>.zip` ([setup.md](setup.md)).
 
 The arm meshes and the wrist camera come from `kin/so101/so101_task_robot.xml` and its `assets/` STL files (the SO-ARM100 meshes, also fetched by `pam-arm models fetch`).
+
+### Drawers and buttons
+
+| | Drawer (`cabinet`, `drawer`, `drawer.handle`) | Button (`button_base`, `button`) |
+|---|---|---|
+| Moves | towards the arm (−x), 80 mm | down, 5 mm |
+| Grasped or pressed at | handle bar 12 × 50 × 15 mm (x, y, z), middle at (280, 0) mm, 35–50 mm above the desk, 45 mm free behind it | top 30 × 30 mm at (240, 0) mm, 40 mm above the desk; the base ends at 28 mm |
+| Resistance | friction 0.5 · 1.5 · 3 N | friction 0.05 N, spring 100 · 300 · 800 N/m: 0.55 · 1.55 · 4.05 N at the bottom |
+| Counts as done (proposed) | open by 50 mm or more, and still so after the jaws let go | 4 mm or more at some moment of the run |
+
+- The sizes follow the gripper: it opens 67.8 mm, the fixed jaw is 19 mm thick and has to go behind the bar. The drawer clears the cabinet by 2 mm or more, so the friction number is all that resists.
+- Friction and spring values are estimates, not measurements. 0.5 · 1.5 · 3 N is what 0.17 · 0.5 · 1 kg on plastic rails with a friction coefficient of 0.3 needs. The springs span a keyboard key (about 0.5 N) to a stiff push button (about 4 N). The drawer weighs 0.14 kg by the density rule for unnamed objects.
+- 50 mm lets the closed jaws (36 mm) into the drawer and is five times what `rl bench` calls hitting an object. 4 of 5 mm leaves room for a switch that closes before its stop.
+- `PhysScene::slid(object)` gives the distance moved and the range (m), and `Slid::end()` whether it is within 0.5 mm of the stop. `pam-arm twin --poses` writes both for every object as `slid_mm` and `slid_end` (null for an object without a slide), only in scenes that have one. A button springs back, so take the largest value of the run.
+- There is no damping: friction alone brings a released button to rest within 0.1 s.
+- The solver's friction gives way slowly even below its limit. With MuJoCo's defaults a 1.5 N drawer pulled with 1.35 N opened all 80 mm in 10 s; the slide's own solver values bring that below 0.1 mm.
+- A target that is fixed or slides cannot be put off its place: `rl bench --near` and the perturbation gate answer with an error, `robust` of `pam-arm drive` with the reason.
+
+Checked on 2026-12-24 (`cargo test -p pam-arm`): a push of 0.2 N more than the friction moves the drawer 29.4 mm in 0.2 s, as calculated by hand; a button sinks by (force + weight − friction) / spring within 0.1 mm; untouched, all six stay where they are for 10 s; the simulated arm opens every drawer by more than 50 mm and presses every button to the stop. MuJoCo 4.0.1 gives the same joint positions to the last bit in all six scenes, with a force on the slide and with the arm pulling or pressing.
 
 ## Rendering
 

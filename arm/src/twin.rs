@@ -213,7 +213,13 @@ fn physics(ps: Arc<Mutex<phys::PhysScene<'static>>>, io: Arc<Mutex<Io>>, arm: Ar
             // 20 ms 마다: 물체가 놓인 자리에서 옮겨 간 변환(R 9 · t 3)과 물체에 닿은 팔의 자리
             if let Some(f) = poses.as_mut().filter(|_| n / 10 != seen) {
                 seen = n / 10;
-                let line = serde_json::json!({"t": source::now(), "moved": w.deltas(), "touch": w.arm_touch()});
+                let mut line = serde_json::json!({"t": source::now(), "moved": w.deltas(), "touch": w.arm_touch()});
+                // 미닫이가 있으면 물체마다 움직인 mm 와 끝까지 갔나(미닫이가 아니면 null)
+                let slid: Vec<Option<f64>> = (0..w.objects()).map(|i| w.slid(i).map(|s| (s.at * 1e4).round() / 10.0)).collect();
+                if slid.iter().any(Option::is_some) {
+                    line["slid_mm"] = serde_json::json!(slid);
+                    line["slid_end"] = serde_json::json!((0..w.objects()).map(|i| w.slid(i).map(|s| s.end())).collect::<Vec<_>>());
+                }
                 let _ = std::io::Write::write_all(f, format!("{line}\n").as_bytes());
             }
         }
