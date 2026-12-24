@@ -1035,6 +1035,24 @@ impl<'m> PhysScene<'m> {
         ([on(self.pads[0]), on(self.pads[1])], on(self.desk))
     }
 
+    /// 자리 잡으며 장면에 적힌 자리(가운데 at)에서 가로로 옮겨 간 거리(m)
+    pub fn settled_off(&self, i: usize, at: V3) -> f64 {
+        let p = self.rest[i].0;
+        (p[0] - at[0]).hypot(p[1] - at[1])
+    }
+
+    /// 물체에 닿은 팔의 자리: (물체, 고정 패드 0 · 움직이는 패드 1 · 다른 데 2)
+    pub fn arm_touch(&self) -> Vec<(usize, usize)> {
+        let mut v: Vec<(usize, usize)> = self.w.contacts().iter().filter_map(|c| {
+            let [a, b] = c.geom;
+            let (o, g) = match (self.geom_obj.get(&a), self.geom_obj.get(&b)) { (Some(o), None) => (*o, b), (None, Some(o)) => (*o, a), _ => return None };
+            (g != self.desk).then(|| (o, self.pads.iter().position(|p| *p == g).unwrap_or(2)))
+        }).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
     /// 물체마다 자리 잡은 자세 → 지금 자세 변환(세계 → 세계, R 9 · p 3). 1 mm · 1° 안이면 None
     pub fn deltas(&self) -> Vec<Option<[f64; 12]>> {
         (0..self.obj_body.len())

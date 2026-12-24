@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `pam-arm twin --poses <file>` writes every 20 ms how far each object has moved and which part of the arm touches it.
 - `pam-arm rl status` says after a pick whether the object is still in the jaws (`holding`).
 - First object put on another one by the learned policies on the real arm: a roll of tape on a book, one try.
 - New `rl/place.bin`, trained from the moments when `rl/pick.bin` had just lifted an object, and to let go low: in a simulated copy of a real desk the jaws open at the height of the book instead of 18 mm above it. Both together succeed in 44 % of simulated episodes with the map 1 cm off.
@@ -341,6 +342,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- `pam-arm twin` refuses a scene in which an object overlaps the resting arm or moves more than 5 mm while it settles. The object used to be pushed away at the start while the policy and the planner still took it to be where the scene file has it (`mix1` and `mix2` are such scenes).
 - `pam-arm rest` and `sweep` refuse to move while the jaws hold an object; they used to open the jaws and drop it in front of the base.
 - The twin arm keeps its own record of the last policy run. A run on it used to overwrite the one of the real arm, and `rl back` then refused to put the held object down.
 - The servo server stops the arm when a joint pushes hard and does not move (load over 650, 12 ticks or less in ten readings). It used to push on until the load passed 900.

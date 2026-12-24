@@ -17,9 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const HELP: &str = "pam-arm twin <장면.txt> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>] [--slow]
+pub const HELP: &str = "pam-arm twin <장면.txt> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>] [--poses <파일>] [--slow]
   실물 팔 서버(서보 상태 · 카메라 · 서보 동작)와 같은 프로토콜을 물리 · 시뮬 렌더로 낸다. 기본 --arm 127.0.0.1:17755
-  (상태 17755 · 카메라 17756 · 동작 17757). --slow = 관절이 실물만큼 늦게 따라온다. 실물 클라이언트는 --arm 127.0.0.1:17755 로 붙는다(예: pam-arm move O3 --to 200 90 --go --arm 127.0.0.1:17755)";
+  (상태 17755 · 카메라 17756 · 동작 17757). --slow = 관절이 실물만큼 늦게 따라온다. --poses = 물체가 옮겨 간 만큼과 닿은 팔의 자리를 20 ms 마다 적는다. 실물 클라이언트는 --arm 127.0.0.1:17755 로 붙는다(예: pam-arm move O3 --to 200 90 --go --arm 127.0.0.1:17755)";
 
 /// 실물 STS3215 부하 레지스터(0–1000) = |a · 오차(틱) − b · 속도(틱/s)|, 1000 에서 자름, 토크 끄면 0: 관절마다 (a, b).
 /// 실물 기록 둘(data/servo_trace/1797860231110 · 1797854707413, 같은 판의 훑기 8100 읽기)에 맞춘 값, 잔차 8–13(부하 p95 56–216).
@@ -28,6 +28,9 @@ pub const HELP: &str = "pam-arm twin <장면.txt> [--arm host:port] [--robot <MJ
 pub const LOAD_LAW: [(f64, f64); 6] = [(9.31, 0.421), (8.51, 0.379), (8.43, 0.313), (8.81, 0.328), (8.91, 0.443), (8.91, 0.443)];
 /// 속도를 재는 최소 간격(s): 실물 기록의 읽기 간격(20 ms 마다). 더 촘촘한 읽기는 앞 속도를 그대로(정수 틱 차를 짧은 시간으로 나누면 튐)
 const LOAD_V_DT: f64 = 0.015;
+
+/// 물체가 자리 잡으며 옮겨 가도 되는 거리(m)
+const SETTLE_MAX: f64 = 0.005;
 
 /// 부하 레지스터 값: e · v 는 틱 · 틱/s
 pub fn load_reg(k: usize, e: f64, v: f64) -> u16 {
@@ -139,7 +142,7 @@ impl Slow {
 }
 
 /// 물리 스레드: 벽시계에 맞춰 2 ms 단계를 밟는다(밀리면 따라잡는다). 단계마다 서보 명령을 다시 계산한다
-fn physics(ps: Arc<Mutex<phys::PhysScene<'static>>>, io: Arc<Mutex<Io>>, arm: Arc<motion::Arm<TwinBus>>, slow: bool) {
+fn physics(ps: Arc<Mutex<phys::PhysScene<'static>>>, io: Arc<Mutex<Io>>, arm: Arc<motion::Arm<TwinBus>>, slow: bool, mut poses: Option<std::fs::File>) {
     high_priority();
     let dt = 1.0 / phys::STEPS_PER_S as f64;
     let t0 = Instant::now();
@@ -147,7 +150,7 @@ fn physics(ps: Arc<Mutex<phys::PhysScene<'static>>>, io: Arc<Mutex<Io>>, arm: Ar
     let (mut n, mut lag_max, mut t_rep) = (0u64, 0.0f64, 0.0f64);
     let (mut busy, mut busy_max, mut n_rep) = (0.0f64, 0.0f64, 0u64);
     let mut lag: Option<Slow> = None;
-    let mut quarter = 0u64;
+    let (mut quarter, mut seen) = (0u64, u64::MAX);
     loop {
         let el = t0.elapsed().as_secs_f64();
         let due = (el / dt) as u64;
@@ -180,6 +183,12 @@ fn physics(ps: Arc<Mutex<phys::PhysScene<'static>>>, io: Arc<Mutex<Io>>, arm: Ar
                 n += 1;
             }
             let q = w.arm();
+            // 20 ms 마다: 물체가 놓인 자리에서 옮겨 간 변환(R 9 · t 3)과 물체에 닿은 팔의 자리
+            if let Some(f) = poses.as_mut().filter(|_| n / 10 != seen) {
+                seen = n / 10;
+                let line = serde_json::json!({"t": source::now(), "moved": w.deltas(), "touch": w.arm_touch()});
+                let _ = std::io::Write::write_all(f, format!("{line}\n").as_bytes());
+            }
             drop(w);
             io.lock().unwrap().q = q;
         }
@@ -280,15 +289,21 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     let model: &'static phys::Model = Box::leak(Box::new(phys::Model::new(&robot_xml, &sc)?));
     let q0 = kin::model_from_ticks(&off, &crate::source::REST);
     let ps = phys::PhysScene::new(model, &q0)?;
+    // 쉬는 팔과 겹쳐 놓인 물체는 시작하며 밀려난다: 장면을 아는 쪽(정책 · 계획)은 빈 자리를 집게 된다(무작위로 놓은 51 장면의 절반이 그랬다, 2026-12-24)
+    let hit = ps.arm_touch();
+    if let Some((i, o)) = sc.objs.iter().enumerate().find(|(i, o)| ps.settled_off(*i, o.center) > SETTLE_MAX || hit.iter().any(|h| h.0 == *i)) {
+        return Err(format!("{}: O{i} {} 가 쉬는 팔과 겹치거나 서지 못함(자리 잡으며 {:.0} mm 옮겨짐)", scene.display(), o.name, ps.settled_off(i, o.center) * 1e3));
+    }
     let q = ps.arm();
     let ps = Arc::new(Mutex::new(ps));
     let io = Arc::new(Mutex::new(Io { goal: q, on: false, grip_frac: 1.0, q }));
     let arm = motion::Arm::new(TwinBus { io: io.clone(), off, prev: None, vel: [0.0; 6] }, motion::open_log(&log_path)?);
     // 동작마다 기록: 로그 옆 twin_trace/(실물 servo_trace 와 같은 형식, pam-arm sysid check 로 실물과 견준다)
+    let poses = opt("--poses").map(|p| motion::open_log(&p)).transpose()?;
     arm.trace_to(Path::new(&log_path).parent().unwrap_or(Path::new(".")).join("twin_trace"), serde_json::Value::Null);
     {
         let (ps, io, arm) = (ps.clone(), io.clone(), arm.clone());
-        std::thread::Builder::new().name("twin-physics".into()).spawn(move || physics(ps, io, arm, slow)).map_err(|e| e.to_string())?;
+        std::thread::Builder::new().name("twin-physics".into()).spawn(move || physics(ps, io, arm, slow, poses)).map_err(|e| e.to_string())?;
     }
     arm.read().ok_or("쌍둥이 서보를 읽지 못함")?;
     arm.serve(&addr.state, &addr.motion)?;

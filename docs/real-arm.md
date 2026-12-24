@@ -129,7 +129,7 @@ Splitting a mesh into pieces takes up to 0.6 s the first time (kept in `data/hul
 # Twin arm
 
 ```
-target/release/pam-arm twin <scene.txt> [--arm 127.0.0.1:17755] [--robot <MJCF>] [--calib arm/calib/so101.json] [--log data/twin.log] [--slow]
+target/release/pam-arm twin <scene.txt> [--arm 127.0.0.1:17755] [--robot <MJCF>] [--calib arm/calib/so101.json] [--log data/twin.log] [--poses <file>] [--slow]
 ```
 
 A stand-in for the real arm and its wrist camera: the same three servers, the same protocols, backed by the physics and the sim renderer. Every real-arm client runs against it unchanged with `--arm 127.0.0.1:17755`:
