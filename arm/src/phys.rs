@@ -1041,6 +1041,15 @@ impl<'m> PhysScene<'m> {
         (p[0] - at[0]).hypot(p[1] - at[1])
     }
 
+    /// 자리 잡은 때 세계 점 at 에 있던 물체 i 의 점이 지금 있는 곳
+    pub fn where_is(&self, i: usize, at: V3) -> V3 {
+        let ((p, r), (ps, rs)) = (self.pose(i), &self.rest[i]);
+        let l = kin::sub(at, *ps);
+        let l: V3 = std::array::from_fn(|k| (0..3).map(|a| rs[a][k] * l[a]).sum());
+        let w = kin::mv(&r, l);
+        std::array::from_fn(|k| p[k] + w[k])
+    }
+
     /// 자리 잡은 뒤 물체 i 가 올라간 높이(m)
     pub fn rise(&self, i: usize) -> f64 {
         self.pose(i).0[2] - self.rest[i].0[2]

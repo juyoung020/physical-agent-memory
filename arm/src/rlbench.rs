@@ -1,4 +1,4 @@
-//! `pam-arm rl bench <장면.txt> … [--weights <파일>] … [--near <n>] [--secs s] [--out <jsonl>]`: 집기 정책과 거절 · 정지 규칙이 맞는지 잰다.
+//! `pam-arm rl bench <장면.txt> … [--weights <파일>] … [--near <n>] [--place] [--secs s] [--out <jsonl>]`: 집기(`--place` 면 이어서 둘째 물체 위에 놓기까지) 정책과 거절 · 정지 규칙이 맞는지 잰다.
 //!
 //! 정책(rlpick.rs) · 서보 서버의 동작 코드(motion.rs) · 쌍둥이의 물리(twin.rs `--slow`)를 가상 시계로 한 칸씩 맞물려, 기다리지 않고 여러 장면을 한꺼번에 돌린다.
 //! 규칙은 하나도 막지 않고 "막았을 것"이라고 적기만 한다. 끝까지 해 본 뒤 물체가 정말 들려 있는지와 견주어, 규칙마다 막은 판 가운데 실제로는 들린 판을 센다.
@@ -39,7 +39,7 @@ fn rule(why: &str) -> String {
     out.join(" ")
 }
 
-fn one(j: &Job, nets: &[(String, Vec<u8>)], robot_xml: &Path, secs: f64) -> Result<Value, String> {
+fn one(j: &Job, nets: &[(String, Vec<u8>)], place: Option<&[u8]>, robot_xml: &Path, secs: f64) -> Result<Value, String> {
     let mut robot = kin::load(robot_xml)?;
     robot.limits[4] = kin::ROLL;
     robot.apply_calib(&crate::calib::default_path())?;
@@ -50,6 +50,16 @@ fn one(j: &Job, nets: &[(String, Vec<u8>)], robot_xml: &Path, secs: f64) -> Resu
     let id = objs.first().ok_or("no object in the scene")?.id;
     let mut told: Vec<String> = vec![];
     let mut p = crate::rlpick::Pick::new(&nets[j.weights].1, robot, vol, &objs, id)?;
+
+    // 놓기: 장면의 둘째 물체 위에
+    let onto = match place {
+        Some(net) => {
+            let on = objs.get(1).ok_or("--place needs a second object to put it on")?.id;
+            p.then_place(net, &objs, id, on)?;
+            Some(1)
+        }
+        None => None,
+    };
 
     // 켜기 전 규칙: `rl on` 과 같은 두 길을 미리 돌려 보고 길을 검사한다
     let mut check = Check::new(p.robot(), robot_xml, &objs)?;
@@ -113,7 +123,9 @@ fn one(j: &Job, nets: &[(String, Vec<u8>)], robot_xml: &Path, secs: f64) -> Resu
     p.told = Some(vec![]);
     let (mut flow, mut watch) = (motion::Flow::new(&p1), arm.watch());
     let (mut goal, mut done) = (p1.map(f64::from), None);
-    for i in 0..(secs / DT) as usize {
+    // 놓기로 넘어간 칸
+    let mut placing = None;
+    for i in 0..(if onto.is_some() { 2.0 } else { 1.0 } * secs / DT) as usize {
         let (t, _) = arm.read().ok_or("no joints")?;
         let q = model_q(p.robot(), &t.map(f64::from));
         let qd = std::array::from_fn(|a| (q[a] - q_prev[a]) / DT);
@@ -121,6 +133,15 @@ fn one(j: &Job, nets: &[(String, Vec<u8>)], robot_xml: &Path, secs: f64) -> Resu
         let held = p.holds(&q, arm.holds());
         match p.step(&q, &qd, held) {
             Step::Go(g) => goal = ticks(p.robot(), &g),
+            // 든 채 이어서 놓기 정책으로
+            Step::Done if onto.is_some() && placing.is_none() => {
+                placing = Some(i);
+                p.told = None;
+                p.hand(true)?;
+                p.begin(&q);
+                p.told = Some(vec![]);
+                goal = flow.g;
+            }
             Step::Done => {
                 done = Some(i as f64 * DT);
                 break;
@@ -150,16 +171,20 @@ fn one(j: &Job, nets: &[(String, Vec<u8>)], robot_xml: &Path, secs: f64) -> Resu
         tick(&mut ps);
     }
     let (t, _) = arm.read().ok_or("no joints")?;
-    if done.is_some() && !p.holds(&model_q(p.robot(), &t.map(f64::from)), arm.holds()) {
+    if onto.is_none() && done.is_some() && !p.holds(&model_q(p.robot(), &t.map(f64::from)), arm.holds()) {
         told.push("the object slipped out after the lift".into());
     }
     told.extend(p.told.take().into_iter().flatten().map(|w| rule(&w)));
     told.sort();
     told.dedup();
-    let hit = (1..n).map(|i| ps.moved(i)).fold(0.0, f64::max);
+    // 놓은 물체의 가운데가 둘 곳 가운데에서 떨어진 거리
+    let at = |k: usize| { let c = sc.objs[k].center; ps.where_is(k, c) };
+    let off = onto.map(|k| { let (a, b) = (at(0), at(k)); (a[0] - b[0]).hypot(a[1] - b[1]) });
+    let put = off.is_some_and(|d| d < crate::rlpick::PLACE_R) && ps.rise(0) > 0.5 * onto.map_or(0.0, |k| sc.objs[k].extent[2]) && !arm.holds();
+    let hit = (1..n).filter(|i| Some(*i) != onto).map(|i| ps.moved(i)).fold(0.0, f64::max);
     let mm = |x: f64| (x * 1e3).round();
     motion::CLOCK.set(None);
-    Ok(json!({"scene": j.scene.file_stem().map(|s| s.to_string_lossy()), "weights": nets[j.weights].0, "near": j.near, "lifted": ps.rise(0) > UP, "rise_mm": mm(ps.rise(0)),
+    Ok(json!({"scene": j.scene.file_stem().map(|s| s.to_string_lossy()), "weights": nets[j.weights].0, "near": j.near, "lifted": if onto.is_some() { put } else { ps.rise(0) > UP }, "picked": placing.is_some() || onto.is_none() && done.is_some(), "off_mm": off.map(mm), "rise_mm": mm(ps.rise(0)),
         "s": done, "hit_mm": mm(hit), "pushed_before_mm": mm(before), "hit": hit > HIT, "rules": told}))
 }
 
@@ -172,6 +197,8 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         files.push(kin::find_data("rl/pick.bin")?);
     }
     let nets = files.iter().map(|f| Ok((f.file_stem().unwrap_or_default().to_string_lossy().into_owned(), std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?))).collect::<Result<Vec<_>, String>>()?;
+    let place = if v.iter().any(|a| a == "--place") { Some(std::fs::read(kin::find_data("rl/place.bin")?).map_err(|e| e.to_string())?) } else { None };
+    let place = place.as_deref();
     let mut scenes: Vec<PathBuf> = v[2..].iter().filter(|a| a.ends_with(".txt")).map(PathBuf::from).collect();
     scenes.sort();
     if scenes.is_empty() {
@@ -180,7 +207,7 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     // 모델 파일 · 볼록 조각은 디스크에 남는다: 여러 스레드가 한꺼번에 만들지 않게 먼저 한 번
     let jobs: Vec<Job> = scenes.iter().flat_map(|s| (0..nets.len()).flat_map(move |w| (0..=near).map(move |n| Job { scene: s.clone(), weights: w, near: n }))).collect();
     let t0 = std::time::Instant::now();
-    let first = one(&jobs[0], &nets, robot_xml, secs);
+    let first = one(&jobs[0], &nets, place, robot_xml, secs);
     let next = std::sync::atomic::AtomicUsize::new(1);
     let out = std::sync::Mutex::new(vec![(0, first)]);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).max(1);
@@ -190,7 +217,7 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<Value, String> {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(j) = jobs.get(i) else { break };
-                    let r = one(j, &nets, robot_xml, secs);
+                    let r = one(j, &nets, place, robot_xml, secs);
                     out.lock().unwrap().push((i, r));
                 }
             });
@@ -220,7 +247,7 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<Value, String> {
             }
         }
         let rules: BTreeMap<&str, Value> = rules.into_iter().map(|(k, (n, ok))| (k, json!({"said_no": n, "but_lifted": ok}))).collect();
-        (n.as_str(), json!({"tried": mine.len(), "lifted": up, "rules": rules}))
+        (n.as_str(), json!({"tried": mine.len(), "picked": mine.iter().filter(|r| r["picked"] == true).count(), "lifted": up, "rules": rules}))
     }).collect();
     Ok(json!({"ok": true, "wall_s": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0, "policies": per, "errors": errors}))
 }
@@ -248,7 +275,7 @@ mod tests {
         assert!((vol - 0.04 * 0.04 * 0.06).abs() < 1e-9, "{vol}");
         let nets = [("pick".to_string(), std::fs::read(kin::find_data("rl/pick.bin").unwrap()).unwrap())];
         let j = Job { scene, weights: 0, near: 1 };
-        let go = || one(&j, &nets, &crate::calib::real_xml(), 6.0).unwrap();
+        let go = || one(&j, &nets, None, &crate::calib::real_xml(), 6.0).unwrap();
         let r = go();
         assert_eq!(r["lifted"], true, "{r}");
         assert_eq!(r, go());

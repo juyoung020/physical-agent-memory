@@ -89,10 +89,10 @@ Mesh points, nine values each (place × 10 and normal in the gripper frame, thic
 ## Measuring a policy and its rules
 
 ```
-pam-arm rl bench <scene.txt> … [--weights FILE] … [--near N] [--secs S] [--out FILE.jsonl]
+pam-arm rl bench <scene.txt> … [--weights FILE] … [--near N] [--place] [--secs S] [--out FILE.jsonl]
 ```
 
-Runs the pick policy, the motion code of the servo server and the physics of `pam-arm twin --slow` in step on a virtual clock (`arm/src/rlbench.rs`): one pick takes about 0.1 s of wall time on 12 threads instead of 25 s on the twin server. No rule stops anything there. Each is only noted, and after the pick the object has to hang 25 mm up for one more second. The answer counts for every rule how often it said no and how often the object was lifted all the same, so a rule that refuses what works shows itself. `--near N` adds N runs per scene with the object 5 mm and up to 5° off its place on the map.
+Runs the pick policy, the motion code of the servo server and the physics of `pam-arm twin --slow` in step on a virtual clock (`arm/src/rlbench.rs`): one pick takes about 0.1 s of wall time on 12 threads instead of 25 s on the twin server. No rule stops anything there. Each is only noted, and after the pick the object has to hang 25 mm up for one more second. The answer counts for every rule how often it said no and how often the object was lifted all the same, so a rule that refuses what works shows itself. `--near N` adds N runs per scene with the object 5 mm and up to 5° off its place on the map. `--place` goes on with `place.bin` and puts the first object of the scene on the second; `lifted` then counts the objects that lie on it, let go, with their middle within 45 mm of its middle.
 
 2026-12-24, 70 scenes with 6 places each, 420 picks per policy:
 

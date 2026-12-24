@@ -6,7 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
-- `pam-arm rl bench`: tries a pick policy on many scenes in the physics without waiting (420 picks in about half a minute) and counts how often each refusing rule is wrong.
+- `pam-arm rl bench`: tries a pick policy on many scenes in the physics without waiting (420 picks in about half a minute) and counts how often each refusing rule is wrong; with `--place` it also sets the object on another one.
 - `pam-arm touch <x> <y> --go`: the closed fingertips touch the bare desk once, in one motion, and the answer has the height of the desk there. Tried on the twin arm only.
 - `pam-arm rl on pick --obs <file>` records what the policy saw and did at every step.
 - Motion traces of the real arm carry the supply voltage at the gripper servo and, in the first line, the acceleration limits of the servos.

@@ -44,7 +44,7 @@ const PUSH: f64 = 0.17;
 const STUCK_V: f64 = 0.1;
 const STUCK_N: u32 = 100;
 /// 놓기: 놓은 물체의 가운데가 둘 곳 가운데에서 이 안(m)이고, 손끝이 물체에서 이만큼(m) 떨어진 채 이만큼(칸) 이어지면 끝난 것이다. 학습의 성공과 같다
-const PLACE_R: f64 = 0.045;
+pub(crate) const PLACE_R: f64 = 0.045;
 const AWAY: f64 = 0.03;
 const AWAY_N: u32 = 15;
 /// 둘 곳을 배운 범위: 받침대에서 15–34 cm, 정면에서 74° 안. 밖이면 정책이 물체를 든 자리에서 놓기도 한다

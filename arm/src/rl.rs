@@ -19,7 +19,7 @@ pam-arm rl off       turn the running policy off: the arm stops where it is and 
 pam-arm rl back      put the object the last pick holds down where it was grasped: back along the way it was lifted, open, up again
 pam-arm rl status    which policy runs, on what, and how the last one ended; after a pick also whether the object is still in the jaws (holding)
 
-pam-arm rl bench <scene.txt> … [--weights <file>] … [--near <n>] [--secs s] [--out <jsonl>]
+pam-arm rl bench <scene.txt> … [--weights <file>] … [--near <n>] [--place] [--secs s] [--out <jsonl>]
     no arm: picks the first object of every scene in the physics, many at once and without waiting, and counts for every refusing or stopping rule
     how often it said no and how often the object was lifted all the same (docs/rl.md, Measuring a policy and its rules)
 
