@@ -74,6 +74,8 @@ const GONE: f64 = 3.0;
 const FLOW_S: f64 = 0.5;
 /// 팔이 이만큼(s) 3 틱 안에 머물면 선 것
 pub(crate) const STILL_S: f64 = 0.2;
+/// 이어받은 동작 없이 이만큼(s) 지났는데 마지막 목표에 SHORT 넘게 모자란 채 서 있으면 막힌 것이다([`Arm::idle`])
+const IDLE_S: f64 = 1.0;
 /// 폴링 · 목표 갱신 주기(50 Hz)
 const POLL: Duration = Duration::from_millis(20);
 
@@ -748,10 +750,27 @@ impl<B: Bus + 'static> Arm<B> {
         listen(motion, move |c| sh.h_move(c))
     }
 
+    /// 정착하지 않고 끝난 동작의 뒤: 이어 오는 동작이 없으면 충돌 정지를 보는 이가 없어, 막힌 팔은 마지막 목표로 끝없이 민다. 막혀 섰으면 그 자리에 선다
+    fn idle(&self) {
+        // 새 동작은 시작하며 이 잠금을 거쳐 flow 를 비운다: 그 목표를 여기서 덮어쓰지 않는다
+        let mut flow = self.flow.lock().unwrap();
+        let Some((t, g)) = flow.filter(|f| clock() - f.0 > IDLE_S) else { return };
+        let (Some((p, l)), Some(was)) = (*self.cur.lock().unwrap(), self.state_at(now() - STILL_S)) else { return };
+        if (0..5).any(|i| (p[i] as f64 - was[i]).abs() > 3.0) && clock() - t < 3.0 * IDLE_S {
+            return;
+        }
+        *flow = None;
+        if let Some(j) = (0..5).find(|&j| (g[j] - p[j] as f64).abs() > SHORT) {
+            self.set_goal(&self.stay(&p).map(|x| x as f64));
+            self.log(&format!("{SHORT_WHY} after the motion ended: joint {} is {:.0} ticks from it (load {}); the arm holds here", j + 1, (g[j] - p[j] as f64).abs(), l[j]));
+        }
+    }
+
     /// 50 Hz 폴링(동작 중에는 run_keys 가 읽는다: 잠금으로 줄 하나를 나눠 씀)
     pub fn poll_forever(&self) -> ! {
         loop {
             self.read();
+            self.idle();
             std::thread::sleep(POLL);
         }
     }
@@ -982,6 +1001,29 @@ mod tests {
         assert_eq!(a.run_keys(&[(0.4, k(1947.0)), (0.8, k(2047.0))], STAY)["ok"], true);
         // 멈추기를 기다리지 않는 동작은 아직 가는 중이다
         assert_eq!(a.run_keys(&[(0.4, k(1947.0))], End { settle: false, ..STAY })["ok"], true);
+    }
+
+    /// 정착을 기다리지 않는 동작이 막힌 채 끝나고 이어 오는 동작이 없으면 끝없이 밀지 않고 그 자리에 선다. 이어 오면 건드리지 않는다
+    #[test]
+    fn a_blocked_arm_does_not_push_after_an_unsettled_motion() {
+        let k = |x: f64| [2047.0, x, 2047.0, 2047.0, 2047.0, 2400.0];
+        let flow = End { settle: false, ..STAY };
+        let wait = |a: &Arc<Arm<Fake>>, s: f64| {
+            let t = Instant::now();
+            while t.elapsed().as_secs_f64() < s {
+                a.read();
+                a.idle();
+                std::thread::sleep(POLL);
+            }
+        };
+        for (stuck, end) in [(Some(1), 2047.0), (None, 1897.0)] {
+            let (a, ..) = arm(stuck, 0.0);
+            assert_eq!(a.run_keys(&[(0.4, k(1897.0))], flow)["ok"], true);
+            wait(&a, 0.6);
+            assert_eq!(a.bus().goal[1], 1897.0);
+            wait(&a, 0.8);
+            assert!(a.bus().goal[1] == end && a.bus().on, "{stuck:?} {}", a.bus().goal[1]);
+        }
     }
 
     /// 전원이 꺼졌다 돌아오면(동작 중 · 끝나고 정착하는 중) 됨이라고 하지 않고, 돌아온 자리에 토크를 켜고 선다. 한두 번 못 읽은 것은 그대로 간다
