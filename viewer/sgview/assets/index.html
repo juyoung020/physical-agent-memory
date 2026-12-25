@@ -2210,15 +2210,24 @@ function onFilePose(j) {
   if (j.wall) poseWall = j.wall;   // ?metrics=1: 손카메라 위치 → 화면 시간(같은 보드 시계)
   if (j.wall && j.t > 1e9) poseCam = (j.ts || j.t) * 1000;   // ?metrics=1: 센서 시각 → 화면(장면 위치는 카메라가 찍은 시각, 장면 사이 위치는 IMU 표본을 읽은 시각, 같은 보드 시계)
   if (j.cam && j.cam.pos && j.cam.pos[2] > camTop) { camTop = j.cam.pos[2]; invalidate(); }
-  if (!latestPose || j.t > latestPose.t || j.t < latestPose.t - 5) { latestPose = j; hhLost = j.ok === false ? (j.held ? "held" : "lost") : ""; view.cam = j.cam; view.pose = j.pose; onGrasp(j.grasp); drawRobot(); invalidate(); }
+  if (!latestPose || j.t > latestPose.t || j.t < latestPose.t - 5) { latestPose = j; hhLost = j.ok === false ? (j.held ? "held" : "lost") : ""; view.cam = j.cam; view.pose = j.pose; onGrasp(j.grasp);
+    if (sameCam(j)) return;   // a camera that rests: the picture on the screen is right already
+    drawRobot(); invalidate(); }
 }
+// is this pose within 0.5 mm and 0.002 of the one that was drawn last?
+let drawnCam = null;
+function sameCam(j) {
+  const v = [...j.cam.pos, ...(j.cam.R || []).flat(), j.ok === false ? 1 : 0, j.grasp ? j.grasp.id + 1 : 0];
+  if (drawnCam && drawnCam.length === v.length && v.every((x, i) => Math.abs(x - drawnCam[i]) < (i < 3 ? 5e-4 : 2e-3))) return true;
+  drawnCam = v; return false;
+}
+// the server came back with another page (a new build): load it, so that no open tab keeps an old viewer
+let pageTag = null;
+async function checkPage() { try { const t = (await fetch("/", { cache:"no-store" })).headers.get("ETag"); if (pageTag && t && t !== pageTag) location.reload(); pageTag = pageTag || t; } catch (e) {} }
 function startFileEvents() {
   let up = false;
   // ?poll=1: no event stream (headless screenshot tools wait for open connections and would never finish)
   const es = QS.get("poll") === "1" ? { addEventListener() {} } : new EventSource("/stream");
-  // the server came back with another page (a new build): load it, so that no open tab keeps an old viewer
-  let pageTag = null;
-  const checkPage = async () => { try { const t = (await fetch("/", { cache:"no-store" })).headers.get("ETag"); if (pageTag && t && t !== pageTag) location.reload(); pageTag = pageTag || t; } catch (e) {} };
   es.onopen = () => { up = true; checkPage(); };
   es.onerror = () => { up = false; };   // EventSource reconnects by itself; the slow poll covers the gap
   es.addEventListener("vv", e => { up = true; if (JSON.parse(e.data) !== viewVer) fetchView(); });
@@ -2355,7 +2364,7 @@ let DELTA = false;
 function startDelta() {
   DELTA = true;
   const w = new Worker(URL.createObjectURL(new Blob([DELTA_SRC], { type:"text/javascript" })));
-  w.onmessage = e => { const m = e.data; if ("open" in m) { dlt.on = m.open; return; } try { applyDelta(m); } catch (err) { console.error(err); } };
+  w.onmessage = e => { const m = e.data; if ("open" in m) { dlt.on = m.open; if (m.open) checkPage(); return; } try { applyDelta(m); } catch (err) { console.error(err); } };
   w.postMessage({ url:new URL("/bstream", location.href).href });
 }
 // occupancy map: tiles copied into the page's RGBA (the aligned redraw reads it) and uploaded as sub-rectangles
@@ -2392,7 +2401,7 @@ function applyDelta(m) {
   if (m.pose) onFilePose(m.pose);   // the camera first: it does not wait for the view / map work below
   if (m.bodies) onBodies(m.bodies);
   if (m.oposes) onBodyPoses(m.oposes);
-  if (!m.ver && !m.head && !m.objs && !m.traj && !m.map && !m.sub && !m.pts) { invalidate(); return; }
+  if (!m.ver && !m.head && !m.objs && !m.traj && !m.map && !m.sub && !m.pts) { if (m.bodies || m.oposes) invalidate(); return; }   // the pose alone redraws only when it moved (onFilePose)
   const t0 = performance.now();
   met.kb += m.bytes / 1024; met.lastChange = t0;
   if (m.head) { const h = Object.assign({}, dlt.head || {}, m.head); for (const k of m.head.__del || []) delete h[k]; delete h.__del; dlt.head = h; }
@@ -2523,10 +2532,11 @@ function stepArm(dt) {
     const sd = (performance.now() - armOff) / 1000 - Math.min(0.25, armGap + 0.02);
     let i = armBuf.length - 1; while (i > 0 && armBuf[i].s > sd) i--;
     const A = armBuf[i], B = armBuf[Math.min(i + 1, armBuf.length - 1)], u = B === A ? 0 : Math.min(1, Math.max(0, (sd - A.s) / (B.s - A.s)));
-    let d = 0;
-    for (let j = 0; j < armCur.q.length; j++) { const v = A.q[j] + (B.q[j] - A.q[j]) * u; d += Math.abs(v - armCur.q[j]); armCur.q[j] = v; }
-    const p0 = armCur.p.clone(); armCur.p.lerpVectors(A.p, B.p, u); armCur.r.slerpQuaternions(A.r, B.r, u);
-    if (d + p0.distanceTo(armCur.p) > 1e-6) { applyArm(); moved = true; }
+    const q = armCur.q.map((_, j) => A.q[j] + (B.q[j] - A.q[j]) * u), p = new THREE.Vector3().lerpVectors(A.p, B.p, u);
+    // a resting servo reads one tick (0.0015 rad) more or less: not a motion
+    if (q.reduce((d, v, j) => d + Math.abs(v - armCur.q[j]), 0) > 0.003 || p.distanceTo(armCur.p) > 5e-4) {
+      armCur.q = q; armCur.p.copy(p); armCur.r.slerpQuaternions(A.r, B.r, u); applyArm(); moved = true;
+    }
   }
   if (bodies.size && stepBodies(dt, moved)) moved = true;
   if (grasp && graspCur.id === grasp.id && graspCur.p.distanceTo(graspTgt.p) + (1 - Math.abs(graspCur.q.dot(graspTgt.q))) > 1e-6) {
@@ -3001,6 +3011,7 @@ function changed(m, v, s) {
   for (let y = 2; y < h - 2; y++) for (let x = 2; x < w - 2; x++) { const i = y * w + x; if (!raw[i]) continue;
     if (raw[i - 1] + raw[i + 1] + raw[i - w] + raw[i + w] + raw[i - w - 1] + raw[i - w + 1] + raw[i + w - 1] + raw[i + w + 1] < 6) continue;
     for (let a = -2; a <= 2; a++) for (let b = -2; b <= 2; b++) out[i + a * w + b] = 1; }
+  m.cnt = 0; m.df = 0; for (let i = 0; i < n; i++) { m.cnt += out[i]; m.df += out[i] ^ bg.was[i]; }   // changed pixels, and how many differ from the frame before
   bg.was = out;
   return out;
 }
@@ -3112,6 +3123,10 @@ function lcamApply() {
   const m = lcam.next; if (!m) return false;
   lcam.next = null;
   if (!m.dep) { m.bmp.close(); return false; }
+  // nothing to see that is not on the screen already: drawing the whole map again for every camera frame took 40-80 % of the GPU the segmentation needs
+  const now = performance.now(), n = opt("c_live") && m.chg ? m.cnt : 0;
+  if (n === 0 ? !lcam.shown : lcam.shown && m.df * 300 < m.w * m.h && now - lcam.at < 1000) { m.bmp.close(); return false; }
+  lcam.shown = n > 0; lcam.at = now;
   if (!lcam.mesh || lcam.w !== m.w || lcam.h !== m.h) lcamMesh(m.w, m.h);
   const me = lcam.mesh, a = me.geometry.attributes.dep;
   a.array.set(m.dep); a.needsUpdate = true;
@@ -3136,7 +3151,6 @@ function lcamStart() {
       if (lcam.next) { lcam.next.bmp.close(); s.dropped++; }
       lcam.next = m; lcam.last = Date.now();
       if (window.__camLive) window.__camLive(m.jpg);
-      invalidate();
     };
   }
   lcam.worker.postMessage({ url:new URL("/lstream", location.href).href });
