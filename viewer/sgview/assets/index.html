@@ -105,7 +105,20 @@
   #b_level { position:absolute; right:64px; bottom:14px; z-index:7; height:42px; padding:0 14px; display:flex; align-items:center; gap:6px;
     background:var(--panel); border:1px solid var(--line); border-radius:21px; color:#cfd5e2; cursor:pointer; font-size:13px; }
   body.panel-open #b_level { right:398px; }
-  #trk { position:absolute; top:16px; left:50%; transform:translateX(-50%); z-index:7; padding:8px 16px; border-radius:18px; color:#111; font-size:13px; font-weight:600; display:none; box-shadow:0 2px 10px rgba(0,0,0,.25); }
+  /* notices over the map, one under the other: connection · tracking · what the arm moved */
+  #note { position:absolute; top:64px; left:50%; transform:translateX(-50%); z-index:7; display:flex; flex-direction:column; align-items:center; gap:6px; width:max-content; max-width:min(560px, calc(100vw - 16px)); pointer-events:none; }
+  #note > * { display:none; box-sizing:border-box; max-width:100%; padding:6px 14px; border-radius:16px; font-size:13px; box-shadow:0 2px 10px rgba(0,0,0,.25); }
+  #net { background:rgba(200,48,56,.95); color:#fff; font-weight:600; } #net.soft { background:rgba(90,100,120,.95); }
+  #trk { color:#111; font-weight:600; }
+  #note #chip { background:var(--panel); border:1px solid var(--line); color:var(--ink); pointer-events:auto; cursor:pointer; }
+  #chip i { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:7px; vertical-align:1px; }
+  body.stale #view { opacity:.45; }
+  /* reset asks once, away from the finger that pressed the button */
+  #ask { position:absolute; right:14px; bottom:64px; z-index:10; width:250px; box-sizing:border-box; padding:12px 14px; background:#1a1f2b; border:1px solid rgba(255,120,120,.45); border-radius:14px; box-shadow:0 10px 40px rgba(0,0,0,.5); display:none; }
+  #ask p { margin:0 0 10px; } #ask div { display:flex; gap:8px; } #ask button { flex:1; min-height:38px; } #ask .go { background:#b3363e; border-color:transparent; color:#fff; }
+  body.panel-open #ask { right:348px; }
+  .lbl.mark { border-color:var(--c); background:rgba(16,19,27,.86); z-index:3; }
+  #cam.old img { filter:grayscale(1) brightness(.6); }
   #b_level:hover { background:rgba(120,180,255,.16); color:#fff; border-color:rgba(120,180,255,.45); }
   #b_level:disabled { opacity:.45; cursor:default; }
   @keyframes rspin { to { transform:rotate(360deg); } }
@@ -122,7 +135,7 @@
     font-size:12px; line-height:1.45; color:var(--ink); display:none; scrollbar-width:thin; }
   #sgc.on { display:block; }
   #sgc .hd { color:var(--mute); font-size:11px; margin-bottom:4px; }
-  body.panel-open #sgc { right:348px; }
+  body.panel-open #sgc { right:348px; } body.has-card #sgc { display:none; }
   #find { position:absolute; left:18px; top:64px; width:330px; z-index:8; }   /* left column: the middle of the map stays free for the match the camera flies to */
   #f_q { width:100%; box-sizing:border-box; padding:8px 30px 8px 14px; background:var(--panel); color:var(--ink); border:1px solid var(--line); border-radius:12px; font:inherit; font-size:13px;
     outline:none; backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); box-shadow:0 6px 24px rgba(0,0,0,.35); }
@@ -139,7 +152,7 @@
   .hit .pc { font-variant-numeric:tabular-nums; font-weight:600; width:38px; text-align:right; }
   .hit .by { font-size:10.5px; padding:1px 7px; border-radius:999px; border:1px solid var(--line); color:#c9cfdc; }
   .lbl.find { border-color:rgba(74,222,128,.6); }
-  body.ui-off #b_reset, body.ui-off #b_level, body.ui-off #trk, body.ui-off #cam, body.ui-off #sgc, body.ui-off #tools, body.ui-off #panel, body.ui-off #title, body.ui-off #keys, body.ui-off #find, body.ui-off #floors, body.ui-off #show, body.ui-off #legend { display:none; }
+  body.ui-off #b_reset, body.ui-off #b_level, body.ui-off #chip, body.ui-off #trk, body.ui-off #ask, body.ui-off #qual, body.ui-off #cam, body.ui-off #sgc, body.ui-off #tools, body.ui-off #panel, body.ui-off #title, body.ui-off #keys, body.ui-off #find, body.ui-off #floors, body.ui-off #show, body.ui-off #legend { display:none; }
   /* the Show list folds to its heading (tap it); on a phone it starts folded and one button clears the whole screen */
   #show .hd { cursor:pointer; user-select:none; -webkit-user-select:none; display:flex; align-items:center; justify-content:space-between; gap:14px; }
   #show .hd::after { content:""; width:7px; height:7px; border-right:2px solid currentColor; border-bottom:2px solid currentColor; transform:translateY(-2px) rotate(45deg); transition:transform .15s; }
@@ -148,7 +161,29 @@
     border-radius:50%; color:#cfd5e2; cursor:pointer; }
   canvas.crop { max-width:100%; image-rendering:pixelated; border:1px solid var(--line); display:block; }
   .stats { color:var(--mute); font-size:11px; }
-  @media (max-width:700px) { #panel { left:8px; right:8px; width:auto; top:auto; height:45%; } #b_reset, body.panel-open #b_reset { right:auto; left:153px; } body.panel-open #b_reset, body.panel-open #b_ui, body.panel-open #show { bottom:calc(45% + 24px); } #b_level { right:14px; bottom:126px; } body.panel-open #b_level { right:14px; bottom:calc(45% + 24px); } #keys, #legend, #floors, #sgc { display:none !important; } #cam { right:14px; bottom:14px; width:134px; padding:4px; cursor:pointer; } #cam .hd { display:none; } #cam.big { left:8px; right:8px; bottom:116px; width:auto; } body.panel-open #cam { display:none; } #show { bottom:14px; left:14px; z-index:9; } #show .hd { min-height:28px; font-size:13px; } #title { display:none; } #tools { left:8px; right:8px; top:8px; overflow-x:auto; scrollbar-width:none; } #b_ui { display:flex; right:auto; left:103px; bottom:14px; } body.ui-off #b_ui { opacity:.55; left:14px; } #find { left:8px; right:8px; top:56px; width:auto; } #f_out { max-height:30vh; } }
+  /* phone, upright or on its side */
+  @media (max-width:700px), (max-height:500px) {
+    #panel { left:8px; right:8px; width:auto; top:auto; height:45%; }
+    #show { bottom:14px; left:14px; z-index:9; } #show .hd { min-height:28px; font-size:13px; } #show:not(.shut) { max-height:calc(100vh - 110px); overflow-y:auto; }
+    #b_ui { display:flex; right:auto; left:103px; bottom:14px; } body.ui-off #b_ui { opacity:.55; left:14px; }
+    #b_reset, body.panel-open #b_reset { right:auto; left:153px; }
+    #ask, body.panel-open #ask { right:auto; left:14px; bottom:66px; }
+    body.panel-open #b_reset, body.panel-open #b_ui, body.panel-open #show { bottom:calc(45% + 24px); } body.panel-open #ask { bottom:calc(45% + 76px); }
+    #b_level { right:14px; bottom:126px; } body.panel-open #b_level { right:14px; bottom:calc(45% + 24px); }
+    #title, #keys, #legend, #floors, #sgc { display:none !important; }
+    #cam { right:14px; bottom:14px; width:134px; padding:4px; cursor:pointer; } #cam .hd { display:none; } #cam.old .hd { display:block; }
+    #cam.big { left:8px; right:8px; bottom:116px; width:auto; } body.panel-open #cam { display:none; }
+    #tools { left:8px; right:8px; top:8px; overflow-x:auto; scrollbar-width:none; }
+    #find { left:8px; right:8px; top:56px; width:auto; } #f_q { font-size:16px; } #f_out { max-height:30vh; }
+    #note { top:104px; }
+    #qual { left:8px; right:8px; width:auto; bottom:66px; max-height:40vh; }
+    /* the object's card: a sheet over the row of buttons, photo beside the numbers */
+    #card, body.panel-open #card { top:auto; left:8px; right:8px; bottom:66px; width:auto; min-height:104px; padding:8px 12px 10px; } body.panel-open #card { display:none !important; } body.has-card #cam { display:none; }
+    #card .hd { margin-bottom:4px; } #card .hd button { font-size:20px; min-width:44px; min-height:36px; margin:-4px -8px -4px 0; }
+    #card img.ph { float:left; width:96px; height:96px; margin:0 10px 0 0; } #card .bt { clear:both; margin-top:8px; padding-top:6px; } #card .bt button { flex:1; min-height:36px; }
+    #card table { width:auto; } #card table td { padding:1px 4px; } #card tr.lo { display:none; }
+  }
+  @media (max-height:500px) { #find { right:auto; width:300px; } #note { top:56px; left:auto; right:8px; transform:none; max-width:calc(100vw - 330px); align-items:flex-end; } #card, body.panel-open #card { left:auto; width:340px; bottom:14px; } }
 </style>
 </head>
 <body>
@@ -166,7 +201,8 @@
 <div id="legend"><i class="ln" style="--c:#ff3d9a"></i>Walked path<i class="dt" style="--c:#22c55e"></i>Start</div>
 <button id="b_reset" title="Reset: re-acquire the camera pose and rebuild the map from empty" aria-label="Reset map"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg></button>
 <button id="b_ui" title="Hide or show everything over the map (H)" aria-label="Hide or show the controls"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg></button>
-<div id="trk" role="status"></div>
+<div id="note"><div id="net" role="status"></div><div id="trk" role="status"></div><div id="chip"></div></div>
+<div id="ask" role="dialog" aria-label="Reset map"><p>지도를 지우고 처음부터 다시 쌓을까요?</p><div><button class="no">취소</button><button class="go">지우기</button></div></div>
 <button id="b_level" title="Level: hold the camera level, then press to turn the map so the current camera pose is horizontal" aria-label="Level the map"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 12h18"/><circle cx="12" cy="12" r="3"/></svg>Level</button>
 <div id="cam"><div class="hd">Camera</div><img id="cam_img" alt="live camera"></div>
 <div id="sgc"><div class="hd">Scene graph</div><div id="sgdesk"></div></div>
@@ -340,125 +376,216 @@ const gMap = new THREE.Group(), gObjs = new THREE.Group(), gGraph = new THREE.Gr
 // fixed-base arm: its own group under gRobot (the "Robot" toggle), placed at the streamed base pose; hidden until the first arm pose
 const armGrp = new THREE.Group(); armGrp.matrixAutoUpdate = false; armGrp.visible = false;
 scene.add(gMap, gObjs, gGraph, gWalls, gRobot); gRobot.add(armGrp);
-// object held by the gripper: pose.json "grasp" {id, R, p} = its object-frame pose now; view.json object "carry" {R, p} = the pose its box was
-// written at, the loaded points file remembers its own. Its points, box, class box and labels are drawn moved by (now × written⁻¹), every pose
-let grasp = null;   // last pose.json grasp (released: 놓은 뒤에도 carry 없는 view 가 올 때까지 마지막 자세를 유지)
-// 집은 물체 자세는 자세 사이에도 매끄럽게: graspCur 가 grasp 쪽으로 팔 관절과 같은 시간 상수로 다가감(stepArm)
-const graspCur = { p:new THREE.Vector3(), q:new THREE.Quaternion(), m:new THREE.Matrix4(), id:null }, graspTgt = { p:new THREE.Vector3(), q:new THREE.Quaternion() };
-const gHeldPts = new THREE.Group(), gHeldBox = new THREE.Group(), gHeldCls = new THREE.Group();
-for (const g of [gHeldPts, gHeldBox, gHeldCls]) { g.matrixAutoUpdate = false; scene.add(g); }
 // completed shapes' filled-in points drawn through everything after the frame (renderFrame end): the point-map blend and EDL passes
 // would otherwise paint the map over them, and they lie behind each object's measured front face anyway
-const xrayScene = new THREE.Scene(), gXray = new THREE.Group(), gXrayHeld = new THREE.Group();
-gXrayHeld.matrixAutoUpdate = false; xrayScene.add(gXray, gXrayHeld);
-const poseMat = c => new THREE.Matrix4().set(c.R[0][0], c.R[0][1], c.R[0][2], c.p[0], c.R[1][0], c.R[1][1], c.R[1][2], c.p[1], c.R[2][0], c.R[2][1], c.R[2][2], c.p[2], 0, 0, 0, 1);
+const xrayScene = new THREE.Scene(), gXray = new THREE.Group();
+xrayScene.add(gXray);
 // ---- objects as rigid bodies (stream sections 10 BODY · 11 OPOSE) ----
-// An object is one lump: its points in its own frame, sent once per version, and one pose. Moving it changes the matrix only; its points are
-// not in the map chunks, so nothing is left at the old place and nothing is drawn again. While it is held (flag bit 0) the pose is relative
-// to the robot's gripper link and the body rides on the drawn gripper; when the pose or its base changes (let go, fitted to what the camera
-// sees) the difference to the drawn pose fades out over BODY_TAU instead of jumping. Bodies are drawn with the map chunks' own splats.
-const bodies = new Map();   // id → { ver, unit, c, size, mesh, grp, held, T (target pose), p, q (drawn pose), dp, dq (what still fades out) }
-const BODY_TAU = 0.07, BODY_LINK = "gripper";
-const _bs = new THREE.Vector3(1, 1, 1);
-function dropBody(id) { const b = bodies.get(id); if (!b) return; gSub.remove(b.mesh); b.mesh.geometry.dispose(); if (b.shape) b.shape.dispose(); disposeGroup(b.grp); scene.remove(b.grp); bodies.delete(id); }
+// An object is one lump: its points in its own frame, sent once per version, and its poses. Moving it changes the matrix only; its points are
+// not in the map chunks, so nothing is left at the old place and nothing is drawn again. Bodies are drawn with the map chunks' own splats.
+// flags of a pose: 1 = relative to the robot's gripper link (the body rides on the drawn gripper), 2 = where physics says it is (no camera has
+// confirmed it), 4 = fitted to what the camera saw, 8 = physics came to rest.
+// Poses that carry the clock of the arm's joint blocks (2; without 2 and 4: a pose no more than LATE_MAX behind the arm) queue up in b.buf and
+// are drawn at the arm's own playback time, between the two poses around it: the body's CENTRE goes straight, its turn as a quaternion (the
+// frame's origin may be 30 cm off the object: a straight line of that point swings a rolling object by a centimetre). Every other pose holds from when it arrives. Whatever step an arriving pose
+// makes at that moment (late, a new base, the camera's correction) goes into b.dc / b.dq and fades out: 0.07 s, a correction 0.1 s.
+const bodies = new Map();   // id → { ver, unit, c, size, mesh, grp, shape, cls, buf:[{ t, held, p, q }], play, dc, dq, tau, fade, w (drawn centre, turn), placed, mark }
+const BODY_TAU = 0.07, FIT_TAU = 0.1, BODY_LINK = "gripper", LATE_MAX = 0.5;
+const _one = new THREE.Vector3(1, 1, 1), _qi = new THREE.Quaternion();
+const LABEL_UP = DESK ? 0.02 : 0.08;   // labels: this far over an object's top
+function dropBody(id) { const b = bodies.get(id); if (!b) return; clearMark(b); gSub.remove(b.mesh); b.mesh.geometry.dispose(); if (b.shape) b.shape.dispose(); disposeGroup(b.grp); scene.remove(b.grp); bodies.delete(id); }
 function onBodies(list) {
   for (const n of list) {
     let b = bodies.get(n.id);
     if (b && b.ver === n.ver) continue;   // sent again after a reconnect
     if (!b) {
-      b = { mesh:new THREE.Points(new THREE.BufferGeometry(), subMat()), grp:new THREE.Group(), T:null, p:new THREE.Vector3(), q:new THREE.Quaternion(), dp:new THREE.Vector3(), dq:new THREE.Quaternion(), held:false, fade:false };
-      b.mesh.matrixAutoUpdate = b.grp.matrixAutoUpdate = false; b.mesh.frustumCulled = false; b.mesh.visible = false; gSub.add(b.mesh); scene.add(b.grp); bodies.set(n.id, b);
+      b = { mesh:new THREE.Points(new THREE.BufferGeometry(), subMat()), grp:new THREE.Group(), buf:[], play:false, dc:new THREE.Vector3(), dq:new THREE.Quaternion(), tau:BODY_TAU, fade:false,
+        w:{ c:new THREE.Vector3(), q:new THREE.Quaternion() }, placed:false, mark:null, cls:null };
+      b.mesh.matrixAutoUpdate = b.grp.matrixAutoUpdate = false; b.mesh.frustumCulled = false; b.mesh.visible = b.grp.visible = false; gSub.add(b.mesh); scene.add(b.grp); bodies.set(n.id, b);
     }
     const geo = (P, C) => { const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(P, 3)); g.setAttribute("color", new THREE.BufferAttribute(C, 3, true)); return g; };
     const old = b.mesh.geometry; b.mesh.geometry = geo(n.pts, n.col); old.dispose();
     if (b.shape) b.shape.dispose(); b.shape = n.spts.length ? geo(n.spts, n.scol) : null;
+    if (b.placed) b.w.c.add(new THREE.Vector3(...n.c).sub(new THREE.Vector3(...b.c)).applyQuaternion(b.w.q));   // another centre in the same frame: the body stays where it is
     Object.assign(b, { ver:n.ver, unit:n.unit, c:n.c, size:n.size });
-    if (b.T) bodyMatrix(b);
+    if (b.placed) bodyMatrix(b);
   }
   queueObjects();
 }
 function onBodyPoses(list) {
   for (const n of list) {
     const b = bodies.get(n.id); if (!b) continue;
-    const R = n.m, T = new THREE.Matrix4().set(R[0], R[1], R[2], R[9], R[3], R[4], R[5], R[10], R[6], R[7], R[8], R[11], 0, 0, 0, 1), first = !b.T;
-    b.T = T; b.held = !!(n.flags & 1);
-    const w = bodyTarget(b); if (!w) continue;
-    if (first || !b.placed) { b.placed = true; b.p.copy(w.p); b.q.copy(w.q); b.fade = false; queueObjects(); }
-    else { b.dp.copy(b.p).sub(w.p); b.dq.copy(b.q).multiply(w.q.clone().invert()); b.fade = true; }
-    bodyMatrix(b);
+    const R = n.m, late = armOff == null ? null : (performance.now() - armOff) / 1000 - n.t, phys = !!(n.flags & 2) || (!(n.flags & 4) && late != null && late > -1 && late < LATE_MAX), e = { t:n.t, held:!!(n.flags & 1), p:new THREE.Vector3(R[9], R[10], R[11]),
+      q:new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().set(R[0], R[1], R[2], 0, R[3], R[4], R[5], 0, R[6], R[7], R[8], 0, 0, 0, 0, 1)).normalize() };
+    const sd = playAt(), was = b.placed ? bodyAt(b, sd) : null, last = b.buf[b.buf.length - 1];
+    const same = last && last.held === e.held && last.p.distanceTo(e.p) < 1e-6 && Math.abs(last.q.dot(e.q)) > 1 - 1e-9;   // sent again (reconnect, only the flags changed)
+    markPose(b, n, last);
+    if (same && b.play === phys) continue;
+    if (phys) {
+      const h = play.phys, now = performance.now(), dt = last && b.play ? e.t - last.t : 0;
+      if (late != null && late < 1) { if (now - h.at > 1000) { h.m = Math.max(0, late); h.v = 0; h.n = 0; } else lateness(h, late); h.at = now; }
+      if (dt > 0 && dt < 0.4) h.gap += (dt - h.gap) * Math.max(0.2, 1 / ++h.n);
+      if (!last || last.t - e.t > 1) b.buf = [e];   // the first pose, or a clock that started over
+      else if (!b.play) b.buf = [{ ...last, t:e.t - h.gap }, e];   // physics takes over from the place drawn until now
+      else {
+        e.t = Math.max(e.t, last.t + 1e-3);
+        if (dt > Math.max(0.15, Math.min(0.4, 2.5 * h.gap))) b.buf.push({ ...last, t:e.t - h.gap });   // nothing came because nothing moved: it starts to move now
+        b.buf.push(e); if (b.buf.length > 200) b.buf.shift();
+      }
+    } else b.buf = [e];
+    b.play = phys;
+    const to = bodyAt(b, sd); if (!to) continue;   // the robot model is still loading: placed by stepBodies
+    if (!b.placed) { place(b, to); continue; }
+    // what this pose changes at the drawn moment fades out
+    if (was && (was.c.distanceTo(to.c) > 1e-5 || Math.abs(was.q.dot(to.q)) < 1 - 1e-8)) {
+      b.dc.add(was.c).sub(to.c); b.dq.multiply(was.q).multiply(to.q.clone().invert()).normalize(); b.fade = true; b.tau = n.flags & 4 ? FIT_TAU : BODY_TAU;
+    }
   }
   invalidate();
 }
-function bodyTarget(b) {   // where the body belongs now: the drawn gripper × its pose in it, or its place in the map
-  const m = b.T.clone();
-  if (b.held) { const l = robotModel && robotModel.links[BODY_LINK]; if (!l || robotModel.root.parent !== armGrp) return null; l.updateWorldMatrix(true, false); m.premultiply(l.matrixWorld); }
-  const p = new THREE.Vector3(), q = new THREE.Quaternion(); m.decompose(p, q, new THREE.Vector3());
-  return { p, q };
+function linkPose() {   // the drawn gripper in the map, null while there is none
+  const l = robotModel && robotModel.links[BODY_LINK]; if (!l || robotModel.root.parent !== armGrp) return null;
+  l.updateWorldMatrix(true, false); const p = new THREE.Vector3(), q = new THREE.Quaternion(); l.matrixWorld.decompose(p, q, new THREE.Vector3()); return { p, q };
 }
+function bodyAt(b, sd) {   // centre and turn in the map at playback time sd (null: the newest pose); null: held, but no gripper to hang it on yet
+  const B = b.buf; let i = B.length - 1; if (i < 0) return null;
+  if (sd != null && b.play) while (i > 0 && B[i].t > sd) i--;
+  const own = e => ({ c:new THREE.Vector3(...b.c).applyQuaternion(e.q).add(e.p), q:e.q.clone() });
+  const map = (w, held) => { if (!held) return w; const l = linkPose(); if (!l) return null; w.c.applyQuaternion(l.q).add(l.p); w.q.premultiply(l.q); return w; };
+  const mix = (a, z, u) => { a.c.lerp(z.c, u); a.q.slerp(z.q, u); return a; };
+  const A = B[i], Z = B[i + 1]; if (!Z || sd <= A.t) return map(own(A), A.held);
+  const u = Math.min(1, (sd - A.t) / (Z.t - A.t));
+  if (A.held === Z.held) return map(mix(own(A), own(Z), u), A.held);
+  const a = map(own(A), A.held), z = map(own(Z), Z.held); return a && z ? mix(a, z, u) : null;   // grasped or let go between the two
+}
+function place(b, w) { b.w = w; b.placed = true; b.fade = false; b.dc.set(0, 0, 0); b.dq.identity(); bodyMatrix(b); queueObjects(); }
 function bodyMatrix(b) {
-  b.grp.matrix.compose(b.p, b.q, _bs); b.grp.matrixWorldNeedsUpdate = true;
+  const p = new THREE.Vector3(...b.c).applyQuaternion(b.w.q).negate().add(b.w.c);
+  b.grp.matrix.compose(p, b.w.q, _one); b.grp.matrixWorldNeedsUpdate = true;
   b.mesh.matrix.copy(b.grp.matrix).scale(new THREE.Vector3(b.unit, b.unit, b.unit)); b.mesh.matrixWorldNeedsUpdate = true;
+  for (const l of gHi.children) if (l.userData.body === b) l.matrixWorldNeedsUpdate = true;
 }
-function stepBodies(dt, arm) {   // every frame: true if one moved
-  let moved = false; const k = Math.exp(-dt / BODY_TAU), one = new THREE.Quaternion();
+function stepBodies(dt, arm) {   // every frame, after the arm: true if one moved
+  const sd = playAt(); let moved = false;
   for (const b of bodies.values()) {
-    if (!b.T || !(b.fade || !b.placed || (b.held && arm))) continue;
-    const w = bodyTarget(b); if (!w) continue;   // the robot model is still loading
-    b.placed = true;
-    if (b.fade) { b.dp.multiplyScalar(k); b.dq.slerp(one, 1 - k); if (b.dp.length() < 1e-5 && 1 - Math.abs(b.dq.w) < 1e-9) { b.dp.set(0, 0, 0); b.dq.identity(); b.fade = false; } }
-    b.p.copy(w.p).add(b.dp); b.q.copy(b.dq).multiply(w.q); bodyMatrix(b); moved = true;
+    const B = b.buf; if (!B.length) continue;
+    if (!(b.fade || !b.placed || (b.play && B.length > 1) || (arm && B[0].held))) continue;   // at rest
+    const w = bodyAt(b, sd); if (!w) continue;
+    while (B.length > 1 && (!b.play || sd == null || B[1].t <= sd)) B.shift();
+    if (!b.placed) { place(b, w); moved = true; continue; }
+    if (b.fade) {
+      const k = Math.exp(-dt / b.tau); b.dc.multiplyScalar(k); b.dq.slerp(_qi, 1 - k);
+      if (b.dc.length() < 1e-4 && Math.abs(b.dq.w) > 1 - 1e-7) { b.dc.set(0, 0, 0); b.dq.identity(); b.fade = false; }
+      w.c.add(b.dc); w.q.premultiply(b.dq);
+    }
+    if (w.c.distanceTo(b.w.c) < 2e-5 && Math.abs(w.q.dot(b.w.q)) > 1 - 1e-8) continue;   // not a pixel
+    b.w = w; bodyMatrix(b); moved = true; if (b.mark) markTrail(b);
   }
   return moved;
 }
-const bodyOf = o => { const b = o && bodies.get(o.id); return b && b.T ? b : null; };
-function bodyOff(b, o) { const c = new THREE.Vector3(...b.c).applyMatrix4(b.grp.matrix); return [c.x - o.pos[0], c.y - o.pos[1], c.z - o.pos[2]]; }   // its centre now − the place view.json has
-function bodyBox(b, col) {   // its box, in its own frame
+const bodyOf = o => { const b = o && bodies.get(o.id); return b && b.placed ? b : null; };
+const hereOf = o => { const b = bodyOf(o); return b ? b.w.c.toArray() : o.pos; };   // where its centre is drawn now
+function topOf(o, up) {   // over the middle of its top as it lies now
+  const b = bodyOf(o); if (!b) return [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + up];
+  const e = b.grp.matrix.elements; return [b.w.c.x, b.w.c.y, b.w.c.z + (Math.abs(e[2]) * b.size[0] + Math.abs(e[6]) * b.size[1] + Math.abs(e[10]) * b.size[2]) / 2 + up];
+}
+function bodyBox(b, col, depth = true) {   // its box, in its own frame
   const p = []; for (const i of BOX_E) p.push(b.c[0] + (i & 1 ? 0.5 : -0.5) * b.size[0], b.c[1] + (i & 2 ? 0.5 : -0.5) * b.size[1], b.c[2] + (i & 4 ? 0.5 : -0.5) * b.size[2]);
   const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(p), 3));
-  const l = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color:col, depthWrite:false, transparent:true, fog:false })); l.renderOrder = 6; return l;
+  const l = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color:col, depthTest:depth, depthWrite:false, transparent:true, fog:false })); l.renderOrder = 6; return l;
 }
-
-// the grasp is known before the map has processed it (segmentation takes ~2 s a frame, a quick carry is over by then): until view.json
-// gives the object a carry pose, grasp.from (its pose when the jaws closed) stands in for it, and its map points at the old place are hidden
-const heldFrom = o => o.carry || (grasp && grasp.from) || null;
-const heldObj = o => !bodyOf(o) && !!(grasp && o && o.id === grasp.id && heldFrom(o));
-function heldMove(from) { return from ? graspCur.m.clone().multiply(poseMat(from).invert()) : new THREE.Matrix4(); }
-function heldPos(o, p) { const b = bodyOf(o); if (b) { const d = bodyOff(b, o); return p.map((v, i) => v + d[i]); } return heldObj(o) ? new THREE.Vector3(...p).applyMatrix4(heldMove(heldFrom(o))).toArray() : p; }
-function placeHeld() {   // the held object's groups to its pose now
-  const o = grasp && objs.get(grasp.id), ent = o && plyCache.get("p" + o.id);
-  gHeldPts.matrix.copy(heldObj(o) ? heldMove((ent && ent.gcarry) || (grasp && grasp.from)) : new THREE.Matrix4()); gXrayHeld.matrix.copy(gHeldPts.matrix); gXrayHeld.matrixWorldNeedsUpdate = true;
-  const mb = heldObj(o) ? heldMove(heldFrom(o)) : new THREE.Matrix4();
-  liveUni.held.value = heldObj(o) && grasp.at ? 1 : 0;   // until it is let go: the map chunks without its points come a little after its carry pose
-  if (liveUni.held.value) { liveUni.heldC.value.set(...grasp.at); liveUni.heldH.value.set(...grasp.ext).multiplyScalar(0.5); }
-  gHeldBox.matrix.copy(mb); gHeldCls.matrix.copy(mb);
-  for (const g of [gHeldPts, gHeldBox, gHeldCls]) g.matrixWorldNeedsUpdate = true;
+// ---- what physics moved, and what the camera confirmed ----
+// WebGL lines are one pixel wide whatever the screen: the boxes below are thin bars, so that dashes read on a phone.
+//   orange dashes = physics says it is here · green, 2.5 s = the camera saw it here, with physics' last place in dashes and the distance between
+// From the place it left: a grey box and a dotted path, for objects that went MARK_FAR or more, gone 5 s after the camera confirmed
+// (or 20 s after it came to rest without a look). The dashes stay as long as no camera has looked.
+const MARK_U = SC / 0.12, MARK_FAR = 0.01 * MARK_U, MARK_OK = 0.005 * MARK_U, TRAIL_N = 200;
+const MARK_CSS = { move:"#ffa033", still:"#ffa033", ok:"#34d399", done:"#34d399" };
+const gMark = new THREE.Group(); scene.add(gMark);
+function barBox(c, size, col, dashed, op = 1) {
+  const h = size.map(v => v / 2 + 0.002 * MARK_U), w = 0.0009 * MARK_U, D = 0.009 * MARK_U, P = [], I = [];
+  const bar = (m, e) => { const n = P.length / 3; for (let i = 0; i < 8; i++) P.push(m[0] + (i & 1 ? e[0] : -e[0]), m[1] + (i & 2 ? e[1] : -e[1]), m[2] + (i & 4 ? e[2] : -e[2]));
+    for (const i of [0,2,3, 0,3,1, 4,5,7, 4,7,6, 0,1,5, 0,5,4, 2,6,7, 2,7,3, 0,4,6, 0,6,2, 1,3,7, 1,7,5]) I.push(n + i); };
+  for (let ax = 0; ax < 3; ax++) for (const s of [-1, 1]) for (const t of [-1, 1]) {
+    const a = (ax + 1) % 3, b = (ax + 2) % 3, L = 2 * h[ax], n = dashed ? Math.max(2, Math.round(L / (1.7 * D))) : 1, d = dashed ? L / (n * 1.7 - 0.7) : L;   // a dash at both ends: the corners stay closed
+    for (let k = 0; k < n; k++) { const m = [...c], e = [w, w, w]; m[a] += s * h[a]; m[b] += t * h[b]; m[ax] += -h[ax] + d * (1.7 * k + 0.5); e[ax] = d / 2; bar(m, e); }
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(P), 3)); g.setIndex(I);
+  const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color:col, transparent:true, opacity:op, depthTest:!planMode, depthWrite:false, fog:false })); m.renderOrder = 6; return m;
 }
-const EARLY_KEEP_MS = 8000;
-function onGrasp(g) {
-  const was = grasp ? grasp.id : null;
-  // 놓음: view 의 그 물체가 아직 carry(들고 있을 때 쓴 자세)를 가지면 마지막 집은 자세를 그대로 둔다 — 지우면 물체가 carry 자리로 되돌아갔다가
-  // 새 view 에서 놓은 자리로 다시 뛴다. carry 없는 view 가 오면 applyView 가 지움
-  // carry 가 아직 없던 이른 쥠도 같다: 지도가 옮긴 자리를 담은 view 가 올 때까지(길어도 EARLY_KEEP_MS) 놓은 자세를 둔다
-  if (!g && grasp) { const o = objs.get(grasp.id); if (o && heldFrom(o)) { if (!grasp.released) { grasp.released = performance.now(); } releaseHeld(); return; } }
-  const kept = g && grasp && !grasp.released && grasp.id === g.id ? grasp : null;
-  grasp = g || null;
-  if (grasp) { const o = objs.get(grasp.id); [grasp.at, grasp.ext] = kept ? [kept.at, kept.ext] : o && !o.carry ? [[...o.pos], [...o.extent]] : [null, null]; grasp.done = !!(kept && kept.done) || !!(o && o.carry); }
-  if (grasp) {
-    const m = poseMat(grasp), p = new THREE.Vector3(), q = new THREE.Quaternion(), s = new THREE.Vector3(); m.decompose(p, q, s);
-    graspTgt.p.copy(p); graspTgt.q.copy(q);
-    if (graspCur.id !== grasp.id) { graspCur.p.copy(p); graspCur.q.copy(q); graspCur.m.copy(m); graspCur.id = grasp.id; }   // 새로 집음: 바로 그 자세에서 시작
-  } else graspCur.id = null;
-  if ((grasp ? grasp.id : null) !== was) queueObjects();
-  placeHeld();
+function bodyClass(b, col) {   // the box that rides with a body: its id colour, or what its place is worth
+  const g = b.cls = new THREE.Group(), m = b.mark, s = m && m.state;
+  g.add(s === "move" || s === "still" ? barBox(b.c, b.size, 0xffa033, true) : s === "ok" ? barBox(b.c, b.size, 0x34d399, false) : bodyBox(b, col, !planMode));
+  if (planMode) { const f = new THREE.Mesh(new THREE.PlaneGeometry(b.size[0], b.size[1]), new THREE.MeshBasicMaterial({ color:col, transparent:true, opacity:0.3, depthTest:false, depthWrite:false, side:THREE.DoubleSide, fog:false })); f.position.set(...b.c); f.renderOrder = 5; g.add(f); }
+  b.grp.add(g);
 }
-// 놓은 뒤 남겨 둔 집은 자세: 그 물체가 carry 없이(놓은 자리로) 온 view 에서 지움
-function releaseHeld() {
-  if (!grasp || !grasp.released) return;
-  const o = objs.get(grasp.id); if (o && o.carry) { grasp.done = true; return; }
-  // 이른 쥠: 지도가 이 옮김을 아직 처리하지 않았으면(carry 를 본 적 없고 자리도 그대로) 기다림
-  if (o && !grasp.done && grasp.at && Math.hypot(...o.pos.map((v, i) => v - grasp.at[i])) < 0.01 && performance.now() - grasp.released < EARLY_KEEP_MS) return;
-  grasp = null; graspCur.id = null; queueObjects(); placeHeld();
+function markPose(b, n, last) {   // before the pose is taken in
+  const f = n.flags; let m = b.mark;
+  if (f & 2) {
+    if (!m || m.state === "ok" || m.state === "done") {
+      clearMark(b);
+      m = b.mark = { state:"", held:false, rides:false, far:false, d:0, from:b.placed ? b.w.c.clone() : null, grp:new THREE.Group(), n:0, step:0.003 * MARK_U, was:performance.now() };
+      m.grp.visible = false; gMark.add(m.grp);
+      if (m.from) {
+        const s = bodyBox(b, 0xaab2c2); s.material.opacity = 0.7; s.matrixAutoUpdate = false; s.matrix.copy(b.grp.matrix); m.grp.add(s);
+        m.pts = new Float32Array(3 * TRAIL_N); const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(m.pts, 3).setUsage(THREE.DynamicDrawUsage)); g.setDrawRange(0, 0);
+        m.trail = new THREE.Points(g, pointMat({ size:0.0022 * MARK_U, color:0xffc48a })); m.trail.frustumCulled = false; m.grp.add(m.trail);
+      }
+    }
+    const s = f & 8 ? "still" : "move", rides = !!(f & 1);
+    if (rides) m.held = true;
+    if (s !== m.state || rides !== m.rides) {
+      m.state = s; m.rides = rides; m.was = performance.now(); marksChanged();
+      if (s === "still") { const w = m.was; setTimeout(() => { if (b.mark === m && m.was === w) { m.grp.visible = false; m.quiet = true; marksChanged(); } }, 20000); }
+    }
+  } else if (!m || m.state === "ok" || m.state === "done") return;
+  else if (f & 4) {   // the camera saw it: how far physics was off
+    const old = b.buf.length ? bodyAt({ ...b, play:false }, null) : null, R = n.m;
+    const c = new THREE.Vector3(...b.c).applyMatrix3(new THREE.Matrix3().set(...R.slice(0, 9))).add(new THREE.Vector3(R[9], R[10], R[11]));
+    m.state = "ok"; m.rides = false; m.off = old ? old.c.distanceTo(c) : 0; m.was = m.okT = performance.now();
+    if (old && m.off > MARK_OK) {
+      const g = m.jump = new THREE.Group(), s = barBox(b.c, b.size, 0xffa033, true, 0.75); g.matrixAutoUpdate = false;
+      s.matrixAutoUpdate = false; s.matrix.compose(new THREE.Vector3(...b.c).applyQuaternion(old.q).negate().add(old.c), old.q, _one);
+      const v = c.clone().sub(old.c), r = new THREE.Mesh(new THREE.BoxGeometry(v.length(), 0.002 * MARK_U, 0.002 * MARK_U), new THREE.MeshBasicMaterial({ color:0xffffff, depthTest:false, depthWrite:false, transparent:true, fog:false }));
+      r.position.copy(old.c).addScaledVector(v, 0.5); r.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), v.normalize()); r.renderOrder = 9;
+      g.add(s, r); gMark.add(g);
+    }
+    setTimeout(() => { if (b.mark === m) { m.state = "done"; dropJump(m); marksChanged(); } }, 2500);
+    setTimeout(() => { if (b.mark === m) { clearMark(b); marksChanged(); } }, 5000);
+    marksChanged();
+  } else { clearMark(b); marksChanged(); }   // physics has nothing to say any more
 }
+function dropJump(m) { if (m.jump) { disposeGroup(m.jump); gMark.remove(m.jump); m.jump = null; } }
+function clearMark(b) { const m = b.mark; if (!m) return; dropJump(m); disposeGroup(m.grp); gMark.remove(m.grp); b.mark = null; }
+function markTrail(b) {   // the way it went, a dot every step (full: every second dot goes, the step doubles)
+  const m = b.mark, c = b.w.c; if (!m.from || m.state === "ok" || m.state === "done" || m.quiet) return;
+  m.d = Math.max(m.d, c.distanceTo(m.from));
+  if (!m.far && m.d > MARK_FAR) { m.far = true; m.grp.visible = true; marksChanged(); }
+  const P = m.pts, k = 3 * (m.n - 1); if (m.n && Math.hypot(P[k] - c.x, P[k + 1] - c.y, P[k + 2] - c.z) < m.step) return;
+  if (m.n === TRAIL_N) { m.n = TRAIL_N / 2; m.step *= 2; for (let i = 0; i < m.n; i++) P.copyWithin(3 * i, 6 * i, 6 * i + 3); }
+  P.set([c.x, c.y, c.z], 3 * m.n++); const g = m.trail.geometry; g.setDrawRange(0, m.n); g.attributes.position.needsUpdate = true;
+}
+const markMm = m => m.off > MARK_OK ? `${Math.round(m.off * 1000)} mm 차이` : "맞음";
+function markText(b) {   // beside the object's name; nothing for a neighbour that only shifted a little
+  const m = b.mark; if (!(m.held || m.far || !m.from)) return "";
+  return m.rides ? "쥠 (물리)" : m.state === "move" ? (m.held ? "놓는 중 (물리)" : "밀림 (물리)") : m.state === "still" ? "물리 자리 · 확인 전" : m.state === "ok" ? "카메라 확인 · " + markMm(m) : "";
+}
+let chipT = 0;
+function marksChanged() { queueObjects(); queueGraph(); drawChip(); if (selected != null) renderInfoSoon(); }
+// one line over the map: the object the arm moved (else the one pushed farthest), how sure its place is, how many others were pushed. Tap: go there
+function drawChip() {
+  clearTimeout(chipT);
+  const e = $("chip"), now = performance.now(), L = [...bodies].filter(([id, b]) => b.mark && objs.has(id) && (b.mark.held || b.mark.far) && now - b.mark.was < 30000).sort(([, a], [, b]) => b.mark.held - a.mark.held || b.mark.was - a.mark.was);
+  // the confirmed line stays its 8 s unless something moves again
+  if (!L.length || (chipKeep.t > now && !L.some(([id, b]) => id === chipKeep.id || b.mark.state === "move" || b.mark.state === "still"))) { if (chipKeep.t > now) chipT = setTimeout(drawChip, chipKeep.t - now + 20); else e.style.display = "none"; return; }
+  const [id, b] = L[0], m = b.mark, more = L.length - 1;
+  const t = m.rides ? "쥐고 옮기는 중" : m.state === "move" ? (m.held ? "놓는 중" : "밀리는 중") : (m.held ? "옮김" : "밀림") + (m.state === "still" ? " · 물리 자리, 확인 전" : " · 카메라 확인, " + markMm(m));
+  e.innerHTML = `<i style="background:${MARK_CSS[m.state]}"></i><b>${htmlEsc(objs.get(id).name)}</b> ${t}${more ? ` · 옆 ${more}개 밀림` : ""}`;
+  e.onclick = () => { const o = objs.get(id); if (o) { select(id); flyTo(o); } };
+  e.style.display = "block"; if (m.state === "ok" || m.state === "done") Object.assign(chipKeep, { t:m.okT + 8000, id }); else chipKeep.t = 0;
+  chipT = setTimeout(drawChip, 1000);
+}
+const chipKeep = { t:0, id:null };   // a confirmed move stays readable for 8 s
 
 // ---------------- EDL (eye-dome lighting) ----------------
 // Screen-space shading from the depth buffer, as in Potree (edl.fs, from CloudCompare qEDL): each pixel looks at 8 neighbours on a
@@ -509,7 +636,7 @@ let lodOn = false, lastMoveT = -1e9; const _lastCam = new THREE.Matrix4();
 const lo = { rt:null, w:0, h:0 };
 function rtSize() { const s = renderer.getDrawingBufferSize(new THREE.Vector2()); if (lodOn) s.set(Math.max(1, Math.round(s.x * LOD_SCALE)), Math.max(1, Math.round(s.y * LOD_SCALE))); return s; }
 function renderXray() {   // overlay on the finished frame (canvas), no clear
-  if (!gXray.children.length && !gXrayHeld.children.length) return;
+  if (!gXray.children.length) return;
   const ac = renderer.autoClear; renderer.autoClear = false; renderer.setRenderTarget(null); renderer.render(xrayScene, camera); renderer.autoClear = ac;
 }
 function renderFrame() {
@@ -568,6 +695,7 @@ function resize() {
 }
 addEventListener("resize", () => { resize(); invalidate(); }); resize();
 controls.addEventListener("change", invalidate);
+renderer.domElement.addEventListener("webglcontextrestored", () => { for (const id of [0, 300]) setTimeout(invalidate, id); });   // a phone may drop the context in the background: nothing else would draw the page again
 
 // Materials are disposed after the next drawn frame: three deletes a shader program when its last material is disposed, so the scene
 // graph redraw (every view update: all its lines, cubes and pills rebuilt) recompiled the same 4–5 programs each time — on the Pi 5
@@ -655,12 +783,10 @@ const monoUni = { on:{ value:1 }, cut:{ value:1 }, zlo:{ value:0 }, zhi:{ value:
                   boxC:{ value:Array.from({ length:OBJ_BOXES }, () => new THREE.Vector4()) }, boxH:{ value:Array.from({ length:OBJ_BOXES }, () => new THREE.Vector4()) } };
 // Live map: only where something changed since the camera came to rest (the worker's changed pixels: a hand, an object that came, went or moved)
 // the live surface replaces the map; everywhere else the map stays as it is. uLiveTex: R = depth (m), G = changed.
-const liveUni = { on:{ value:0 }, tex:{ value:null }, K:{ value:new THREE.Vector4(1, 1, 0, 0) }, sz:{ value:new THREE.Vector2(1, 1) }, view:{ value:new THREE.Matrix4() },
-  held:{ value:0 }, heldC:{ value:new THREE.Vector3() }, heldH:{ value:new THREE.Vector3() } };   // held*: old place of the object just gripped, hidden until the map lifts its points
-const liveUniforms = () => ({ uHeld:liveUni.held, uHeldC:liveUni.heldC, uHeldH:liveUni.heldH, uLive:liveUni.on, uLiveTex:liveUni.tex, uLiveK:liveUni.K, uLiveSz:liveUni.sz, uLiveView:liveUni.view });
-const LIVE_GLSL = `uniform float uHeld; uniform vec3 uHeldC; uniform vec3 uHeldH; uniform float uLive; uniform highp sampler2D uLiveTex; uniform vec4 uLiveK; uniform vec2 uLiveSz; uniform mat4 uLiveView;
-  bool heldCut(vec3 p){ vec3 d = p - uHeldC; return uHeld > 0.5 && abs(d.x) < uHeldH.x + 0.015 && abs(d.y) < uHeldH.y + 0.015 && d.z > min(0.006, 0.4 * uHeldH.z) - uHeldH.z && d.z < uHeldH.z + 0.02; }
-  bool liveCut(vec3 p){ if (heldCut(p)) return true; if (uLive < 0.5) return false; vec3 c = (uLiveView * vec4(p, 1.0)).xyz; if (c.z < 0.05) return false;
+const liveUni = { on:{ value:0 }, tex:{ value:null }, K:{ value:new THREE.Vector4(1, 1, 0, 0) }, sz:{ value:new THREE.Vector2(1, 1) }, view:{ value:new THREE.Matrix4() } };
+const liveUniforms = () => ({ uLive:liveUni.on, uLiveTex:liveUni.tex, uLiveK:liveUni.K, uLiveSz:liveUni.sz, uLiveView:liveUni.view });
+const LIVE_GLSL = `uniform float uLive; uniform highp sampler2D uLiveTex; uniform vec4 uLiveK; uniform vec2 uLiveSz; uniform mat4 uLiveView;
+  bool liveCut(vec3 p){ if (uLive < 0.5) return false; vec3 c = (uLiveView * vec4(p, 1.0)).xyz; if (c.z < 0.05) return false;
     vec2 q = floor(vec2(uLiveK.x * c.x / c.z + uLiveK.z, uLiveK.y * c.y / c.z + uLiveK.w) + 0.5); if (q.x < 0.0 || q.y < 0.0 || q.x >= uLiveSz.x || q.y >= uLiveSz.y) return false;
     vec2 t = texture2D(uLiveTex, (q + 0.5) / uLiveSz).rg; return t.g > 0.5 && abs(t.r) > 0.05 && c.z < abs(t.r) + 0.015; }`;
 const MONO_GLSL = LIVE_GLSL + `uniform float uMono; uniform float uObjCut; uniform float uMapCeil; uniform float uMapFloor; uniform float uZlo; uniform float uZhi; uniform float uNBox; uniform vec4 uBoxC[${OBJ_BOXES}]; uniform vec4 uBoxH[${OBJ_BOXES}];
@@ -940,13 +1066,12 @@ async function ensurePly(o, src, key) {
   if (c && c.stamp === src.stamp && !(c.failedAt && performance.now() - c.failedAt > 1500)) return c;
   if (c && c.loading != null) return c;
   if (plyBusy >= PLY_MAX) return c || null;
-  const entry = { stamp:src.stamp, loading:src.stamp, geom:c ? c.geom : null, gcarry:c ? c.gcarry : null, failedAt:0 };
-  const carry = o.carry || null;   // held object: the pose this points file was written at
+  const entry = { stamp:src.stamp, loading:src.stamp, geom:c ? c.geom : null, failedAt:0 };
   plyCache.set(key, entry); pendingLoads++; plyBusy++;
   try {
     const g = await loadPly("/file/" + src.path + "?v=" + src.stamp, key[0] === "m");   // meshes: vertex normals for shading
     if (entry.geom) entry.geom.dispose();
-    entry.geom = g; entry.gcarry = carry; delete entry.loading;
+    entry.geom = g; delete entry.loading;
   } catch (e) { entry.loading = null; entry.failedAt = performance.now(); }
   plyBusy--; pendingLoads--;
   queueObjects();   // the next object waiting for a slot (and this one, if a newer version came meanwhile)
@@ -1100,14 +1225,14 @@ function splatQuality(m) { const on = quality === "high"; if (!!m.defines.PARA !
 
 function drawObjects() {  invalidate();
   objBoxes();   // map points give way to the registered objects
-  disposeGroup(gObjs); disposeGroup(gHeldPts); disposeGroup(gHeldBox); disposeGroup(gXray); disposeGroup(gXrayHeld);
+  disposeGroup(gObjs); disposeGroup(gXray);
   gObjs.visible = true;
   gSub.visible = !!(view && view.scene_points && view.scene_points.submap && opt("c_scene"));
   if (gSub.visible) {   // map chunks: the list comes in the binary stream (section 8), else whole from view.json
     if (!DELTA && view.scene_points.submap.list) subFromList(view.scene_points.submap);
     subMat();
   }
-  for (const [id, b] of bodies) { const o = objs.get(id); disposeGroup(b.grp); b.mesh.visible = b.grp.visible = !!(b.T && o && objVisible(o)); }
+  for (const [id, b] of bodies) { const o = objs.get(id); disposeGroup(b.grp); b.mesh.visible = b.grp.visible = !!(b.placed && o && objVisible(o)); }
   const bx = opt("c_boxes") ? [] : null;   // every visible object's box: one merged line set (one draw call), rebuilt only when objects change
   let waiting = 0;   // shown objects whose points are still loading
   for (const o of objs.values()) {
@@ -1123,23 +1248,20 @@ function drawObjects() {  invalidate();
       continue;
     }
     const st = opt("s_pcolor") === "id colour" ? idCol(o.id) : STATE_COL[o.state] ?? 0xc83cc8;
-    const held = heldObj(o), gO = held ? gHeldPts : gObjs;   // held object: drawn in the groups that follow the gripper
-    if (bx && !held) bx.push(o);
-    if (bx && held) gHeldBox.add(boxLines([o]));
+    if (bx) bx.push(o);
     if (o.points) ensurePoints(o);
     const ent = plyCache.get("p" + o.id);
     if (o.points && !(ent && (ent.geom || ent.failedAt))) waiting++;
     if (ent) { ent.st = st; ent.state = o.state; ent.voxel = o.points.voxel; }
     const sel = selected === o.id;
-    // points off: only the selected object, highlighted, and the held object in true colour (its map points are cut while it rides in the jaws)
-    if (o.points && ent && ent.geom && (opt("c_points") || sel || held)) {
-      const true_ = opt("s_pcolor") === "true colour" || (held && !opt("c_points"));
-      if (opt("c_points") || held) {
+    if (o.points && ent && ent.geom && (opt("c_points") || sel)) {   // points off: only the selected object, highlighted
+      const true_ = opt("s_pcolor") === "true colour";
+      if (opt("c_points")) {
         const m = pointMat({ size:(o.points.voxel || 0.02) * opt("n_psize") * (sel ? 1.25 : 1), vertexColors:true_, color:st, square:false, front:true });
         const pts = new THREE.Points(ent.geom, m); pts.userData.shared = true;   // geometry belongs to plyCache
-        gO.add(pts);
+        gObjs.add(pts);
       }
-      if (sel) { const y = new THREE.Points(ent.geom, pointMat({ size:(o.points.voxel || 0.02) * opt("n_psize") * 1.5, color:0xffe14a, opacity:0.5, square:true })); y.userData.shared = true; gO.add(y); }
+      if (sel) { const y = new THREE.Points(ent.geom, pointMat({ size:(o.points.voxel || 0.02) * opt("n_psize") * 1.5, color:0xffe14a, opacity:0.5, square:true })); y.userData.shared = true; gObjs.add(y); }
     }
     // completed shape: the hidden side and back filled by shape completion, see-through so the measured points stay in front
     // (grey = overlaps the measured points, sky blue = filled in)
@@ -1149,11 +1271,11 @@ function drawObjects() {  invalidate();
       if (se && se.geom) {
         const size = Math.max(0.003, (o.points && o.points.voxel) || 0.004) * opt("n_psize") * 1.3;
         const sp = new THREE.Points(se.geom, pointMat({ size, vertexColors:true, opacity:opt("n_shop"), square:false }));
-        sp.userData.shared = true; gO.add(sp);
+        sp.userData.shared = true; gObjs.add(sp);
         // the filled-in back and hidden sides sit behind the measured front face: drawn again through it (x-ray) so the full volume shows
         if (!offDesk(o)) {   // a gone object's old shape stays a plain see-through outline
           const xr = new THREE.Points(se.geom, pointMat({ size:size * 0.6, vertexColors:true, opacity:opt("n_shop") * 0.5, square:false, xray:true }));
-          xr.userData.shared = true; (held ? gXrayHeld : gXray).add(xr);
+          xr.userData.shared = true; gXray.add(xr);
         }
       }
     }
@@ -1172,8 +1294,7 @@ function drawObjects() {  invalidate();
   }
   if (kept) setTimeout(queueObjects, rebuildT + PLY_KEEP_MS - now + 50);
   if (!waiting) rebuildT = -1e9;   // 지금 물체 점을 다 받음: 다시 쌓기 끝
-  placeHeld();
-  drawClasses();
+  drawClasses(); drawHighlight();
 }
 // ---------------- objects by class ----------------
 // One colour per class (fixed for the common ones, else from the name). Plan: a footprint rectangle per object; 3D: a box. Both are
@@ -1201,15 +1322,10 @@ function objFoot(o, th) {   // {c, s, u0, u1, v0, v1, z0, z1}: ranges along (cos
   const [x, y, z] = o.pos, [ex, ey, ez] = o.extent.map(v => Math.min(v, 3) / 2);
   return { c:1, s:0, u0:x - ex, u1:x + ex, v0:y - ey, v1:y + ey, z0:z - ez, z1:z + ez };
 }
-function bodyFoot(b) {   // plan footprint of a body: its box turned by its yaw
-  const e = b.grp.matrix.elements, L = Math.hypot(e[0], e[1]) || 1, c = e[0] / L, s = e[1] / L, m = new THREE.Vector3(...b.c).applyMatrix4(b.grp.matrix), h = b.size.map(v => v / 2);
-  const u = c * m.x + s * m.y, v = -s * m.x + c * m.y;
-  return { c, s, u0:u - h[0], u1:u + h[0], v0:v - h[1], v1:v + h[1], z0:m.z - h[2], z1:m.z + h[2] };
-}
 let classCount = new Map();
 function drawClasses() {
-  disposeGroup(gCls); disposeGroup(gHeldCls); classCount = new Map();
-  let hl = null;   // the held object's class box: its own lines in gHeldCls
+  disposeGroup(gCls); classCount = new Map();
+  for (const b of bodies.values()) if (b.cls) { b.grp.remove(b.cls); disposeGroup(b.cls); b.cls = null; }
   if (view && opt("c_cls")) {
     if (planTheta == null && mapState) planTheta = mapTheta();
     const th = planTheta ?? 0, fill = [], fcol = [], line = [], lcol = [], col = new THREE.Color();
@@ -1218,10 +1334,9 @@ function drawClasses() {
       if (!objVisible(o) || o.structural) continue;
       if (!offDesk(o)) classCount.set(o.name, (classCount.get(o.name) || 0) + 1);   // counts match the header (gone objects are grey and listed there apart)
       col.setHex(find.ids.size ? (find.ids.has(o.id) ? 0x22e85a : 0x9ca3af) : offDesk(o) ? 0x6b7280 : objCol(o));   // a search paints its hits bright green, the rest grey
-      if (heldObj(o) && !planMode) { hl = o; continue; }
       const bd = bodyOf(o);
-      if (bd && !planMode) { if (bd.cls) { bd.grp.remove(bd.cls); bd.cls.geometry.dispose(); bd.cls.material.dispose(); } bd.cls = bodyBox(bd, col); bd.grp.add(bd.cls); continue; }
-      const f = bd ? bodyFoot(bd) : objFoot(o, th);
+      if (bd) { bodyClass(bd, col); continue; }   // a body's box rides with it, in both views
+      const f = objFoot(o, th);
       const W = (u, v, z) => [f.c * u - f.s * v, f.s * u + f.c * v, z], q = [[f.u0, f.v0], [f.u1, f.v0], [f.u1, f.v1], [f.u0, f.v1]];
       if (planMode) {
         const P = q.map(([u, v]) => W(u, v, 0.05));
@@ -1235,11 +1350,6 @@ function drawClasses() {
     const geo = (p, c) => { const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(p), 3)); g.setAttribute("color", new THREE.BufferAttribute(new Float32Array(c), 3)); return g; };
     if (fill.length) { const m = new THREE.Mesh(geo(fill, fcol), new THREE.MeshBasicMaterial({ vertexColors:true, transparent:true, opacity:0.3, depthTest:false, depthWrite:false, side:THREE.DoubleSide, fog:false })); m.renderOrder = 5; gCls.add(m); }
     if (line.length) { const l = new THREE.LineSegments(geo(line, lcol), new THREE.LineBasicMaterial({ vertexColors:true, depthTest:!planMode, depthWrite:false, transparent:true, fog:false })); l.renderOrder = 6; gCls.add(l); }
-    if (hl) {   // held object: its box at the pose view.json wrote it at, moved with the gripper by gHeldCls
-      const h = hl.extent.map(v => Math.min(v, 3) / 2), c = new THREE.Color(find.ids.size ? (find.ids.has(hl.id) ? 0x22e85a : 0x9ca3af) : objCol(hl)), p = [], cc = [];
-      for (const i of BOX_E) { p.push(hl.pos[0] + (i & 1 ? h[0] : -h[0]), hl.pos[1] + (i & 2 ? h[1] : -h[1]), hl.pos[2] + (i & 4 ? h[2] : -h[2])); cc.push(c.r, c.g, c.b); }
-      const l = new THREE.LineSegments(geo(p, cc), new THREE.LineBasicMaterial({ vertexColors:true, depthWrite:false, transparent:true, fog:false })); l.renderOrder = 6; gHeldCls.add(l);
-    }
   }
   classLegend();
 }
@@ -1356,8 +1466,8 @@ function drawGraph() {
   disposeGroup(gGraph); classLegend();
   graphNodes = []; graphFloor = null; trajInfo = null;
   // 지나온 길: 그래프 층과 따로 늘 바닥에(Agent trajectory 로 끄고 켬). 시간 차례 띠(처음 옅은 분홍 → 지금 진한 분홍), 시작 초록 점, 지금 분홍 점, 끝에 길이
-  const ag = ((view && view.graph && view.graph.nodes) || []).filter(n => n.kind === "agent").sort((a, b) => a.t - b.t);
-  if (ag.length > 1 && opt("g_agents")) {
+  const ag = opt("g_agents") ? ((view && view.graph && view.graph.nodes) || []).filter(n => n.kind === "agent").sort((a, b) => a.t - b.t) : [];
+  if (ag.length > 1) {
     let len = 0; for (let i = 1; i < ag.length; i++) { const d = Math.hypot(ag[i].pos[0] - ag[i-1].pos[0], ag[i].pos[1] - ag[i-1].pos[1]); if (d < 1.0) len += d; }
     // a 7 cm wide band, light pink at the start → strong pink now, drawn over the map (depth test off) so it stays readable in the plan
     const W2 = 0.035 * SC, P = [], C = [], I = [], c0 = new THREE.Color(0xffc4e1), c1 = new THREE.Color(0xff3d9a), cc = new THREE.Color();
@@ -1401,7 +1511,7 @@ function drawGraph() {
   // Moved objects: a dashed line from the old place (on the desk) to the object
   if (view && opt("g_intra")) {
     const P = [], C = [], D = [], c = new THREE.Color();
-    const top = id => { const o = objs.get(id); return o && objVisible(o) && o.state !== "gone" && o.state !== "carried" ? [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2] : null; };
+    const top = id => { const o = objs.get(id), b = bodyOf(o); return o && objVisible(o) && !offDesk(o) && !(b && b.mark) ? topOf(o, 0) : null; };   // an object physics is moving: its relations are of the old place
     for (const [a, b, kind] of shownEdges((view.graph && view.graph.edges) || [])) {
       if (!(kind === "on" || kind === "in" || kind === "next_to") || b[0] !== "O") continue;
       const qa = top(+a.slice(1)), qb = top(+b.slice(1));
@@ -1494,7 +1604,7 @@ function drawRobot() {
 let wallKey = "", lastWalls = null, wallSegKey = "", wallTextT = 0, wallBusy = false, wallAgain = false;
 // one request at a time: the pose changes every frame, and unanswered requests piled up until the browser ran out of connections (object photos failed too)
 async function updateWalls() {
-  if (!view || !view.pose) return;
+  if (!view || !view.pose || (DESK && !opt("c_walls"))) return;   // a desk has no walls to speak of: only when asked for
   if (wallBusy) { wallAgain = true; return; }
   const [x, y, yaw] = view.pose;
   const key = [mapVer, x.toFixed(3), y.toFixed(3), yaw.toFixed(3)].join("|");
@@ -1581,14 +1691,18 @@ function updateLabels() {
       labelAt(e, L, T);
       boxes.push({ left:L - lw, right:L, top:T - lh / 2, bottom:T + lh / 2 });
     };
+    for (const [id, b] of bodies) if (b.mark && b.grp.visible && markText(b)) {   // moved by physics: what the place is worth, before any other label
+      put("m" + id, `${objs.get(id).name} · ${markText(b)}`, topOf(objs.get(id), LABEL_UP), "obj mark"); const e = labelEls.get("m" + id); if (e) e.style.setProperty("--c", MARK_CSS[b.mark.state]);
+    }
+    const marked = id => { const b = bodies.get(id); return !!(b && b.mark && b.grp.visible && markText(b)); };
     for (const id of new Set([selected, hoverId])) {   // hovered / selected object: one pill with the state dot
-      const o = id != null && objs.get(id); if (!o) continue;
-      put("h" + o.id, `${o.name} · ${o.state}`, heldPos(o, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + 0.08]), "obj hot");
+      const o = id != null && objs.get(id); if (!o || marked(id)) continue;
+      put("h" + o.id, `${o.name} · ${o.state}`, topOf(o, LABEL_UP), "obj hot");
       const e = labelEls.get("h" + o.id); if (e) e.style.setProperty("--c", "#" + new THREE.Color(STATE_COL[o.state] ?? 0xc83cc8).getHexString());
     }
     for (const h of find.hits) {   // search matches: name and score
-      const o = objs.get(h.id); if (!o || o.id === selected || o.id === hoverId) continue;
-      put("f" + o.id, `${o.name} · ${Math.round(h.score * 100)}%`, heldPos(o, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + 0.08]), "obj find");
+      const o = objs.get(h.id); if (!o || o.id === selected || o.id === hoverId || marked(o.id)) continue;
+      put("f" + o.id, `${o.name} · ${Math.round(h.score * 100)}%`, topOf(o, LABEL_UP), "obj find");
       const e = labelEls.get("f" + o.id); if (e) e.style.setProperty("--c", "#4ade80");
     }
     const gObj = opt("g_on") && opt("g_objs");   // scene-graph object pills (photo · #id · name) take the place of the plain name labels
@@ -1614,7 +1728,7 @@ function updateLabels() {
       if (opt("g_on")) for (const [kind, text] of [["floor", "층"], ["room", "방"], ["object", "물체"]]) putLayer("L" + kind, text, graphNodes.filter(n => n.kind === kind).map(n => [n.x, n.y, n.z]));
     }
     const nMax = opt("n_olmax");
-    let olist = view.objects.filter(o => objVisible(o) && !o.structural && o.id !== selected && o.id !== hoverId && !find.ids.has(o.id) && (nMax <= 0 || !offDesk(o)));
+    let olist = view.objects.filter(o => objVisible(o) && !o.structural && o.id !== selected && o.id !== hoverId && !find.ids.has(o.id) && !marked(o.id) && (nMax <= 0 || !offDesk(o)));
     if (nMax > 0) {   // the largest object of every class first, then the next largest of every class, … (every class gets a label)
       const by = new Map();
       for (const o of olist.sort((a, b) => b.extent[0] * b.extent[1] * b.extent[2] - a.extent[0] * a.extent[1] * a.extent[2])) { if (!by.has(o.name)) by.set(o.name, []); by.get(o.name).push(o); }
@@ -1622,7 +1736,7 @@ function updateLabels() {
       for (let i = 0, more = true; more && olist.length < nMax; i++) { more = false; for (const l of by.values()) if (i < l.length && olist.length < nMax) { olist.push(l[i]); more = true; } }
     }
     if (opt("c_olabels") && !gObj) for (const o of olist) {
-      put("o" + o.id, nMax > 0 ? o.name : `${o.name}#${o.id}`, heldPos(o, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + 0.1]), "obj", true);
+      put("o" + o.id, nMax > 0 ? o.name : `${o.name}#${o.id}`, topOf(o, LABEL_UP), "obj", true);
       const e = labelEls.get("o" + o.id); if (e) e.style.setProperty("--c", "#" + new THREE.Color(offDesk(o) ? 0x6b7280 : opt("c_cls") ? objCol(o) : STATE_COL[o.state] ?? 0xc83cc8).getHexString());
     }
   }
@@ -1681,7 +1795,7 @@ function renderInfo() {
 let cardFor = "";
 function renderCard(o) {
   const el = $("card");
-  if (!o) { cardFor = ""; el.style.display = "none"; return; }
+  if (!o) { cardFor = ""; el.style.display = "none"; document.body.classList.remove("has-card"); return; }
   const room = roomOfObj(o.id), v = o.rgbd ? (o.rgbd.v ?? 0) : -1, sig = o.id + "|" + v;
   if (sig !== cardFor) {   // structure (and photo) only when another object or a new photo: the values below update in place
     cardFor = sig;
@@ -1693,12 +1807,12 @@ function renderCard(o) {
   const when = t => t > 1e9 ? new Date(t * 1000).toLocaleString([], { month:"short", day:"numeric", hour:"2-digit", minute:"2-digit", second:"2-digit" }) : `${t.toFixed(1)} s`;
   el.querySelector(".hd b").textContent = `${o.name} #${o.id}`;
   el.querySelector(".hd span").textContent = `F1 · ${room ? room.name : "no room"}`;
-  const rows = [["State", `<span class="st" style="--c:#${new THREE.Color(STATE_COL[o.state] ?? 0xc83cc8).getHexString()}">${htmlEsc(o.state)}</span>`],
-    ["Size", o.extent.map(x => x.toFixed(2)).join(" × ") + " m"], ["Floor", "F1"], ["Room", room ? `${htmlEsc(room.name)} (R${room.id})` : "-"],
+  const rows = [["State", `<span class="st" style="--c:#${new THREE.Color(STATE_COL[o.state] ?? 0xc83cc8).getHexString()}">${htmlEsc(o.state)}</span>${(b => b && b.mark ? { move:" · 물리 자리", still:" · 물리 자리, 확인 전" }[b.mark.state] || " · 카메라 확인" : "")(bodyOf(o))}`],
+    ["Size", o.extent.map(x => x.toFixed(2)).join(" × ") + " m"], ["Floor", "F1", 1], ["Room", room ? `${htmlEsc(room.name)} (R${room.id})` : "-", 1],
     ["Observations", String(o.n_obs ?? "-")], ["Last seen", when(o.last_seen)]];
-  const t = el.querySelector("table"), html = rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join("");
+  const t = el.querySelector("table"), html = rows.map(r => `<tr${r[2] ? ' class="lo"' : ""}><td>${r[0]}</td><td>${r[1]}</td></tr>`).join("");
   if (t._h !== html) { t._h = html; t.innerHTML = html; }
-  el.style.display = "block";
+  el.style.display = "block"; document.body.classList.add("has-card");
 }
 // RGB crop with the segment shown (outside dimmed, yellow outline) and the depth crop as grey (near bright), stats from the mask.
 function loadImg(url) { return new Promise(res => { const i = new Image(); i.onload = () => res(i); i.onerror = () => res(null); i.src = url; }); }
@@ -1790,10 +1904,11 @@ function pickAt(mx, my, px) {
   let bt = Infinity;
   for (const o of objs.values()) {
     if (!objVisible(o) || o.structural) continue;
-    const pad = 0.03, hb = o.extent.map(v => v / 2 + pad);
-    const box = new THREE.Box3(new THREE.Vector3(o.pos[0] - hb[0], o.pos[1] - hb[1], o.pos[2] - hb[2]), new THREE.Vector3(o.pos[0] + hb[0], o.pos[1] + hb[1], o.pos[2] + hb[2]));
-    const hit = ray.ray.intersectBox(box, new THREE.Vector3());
-    if (hit) { const t = hit.distanceTo(ray.ray.origin) + Math.max(...o.extent) * 0.5; if (t < bt) { bt = t; best = o.id; } }   // smaller objects win when nested
+    const pad = DESK ? 0.008 : 0.03, bd = bodyOf(o), r = ray.ray.clone(), c = bd ? bd.c : o.pos, hb = (bd ? bd.size : o.extent).map(v => v / 2 + pad);
+    if (bd) r.applyMatrix4(bd.grp.matrix.clone().invert());   // the box of a body turns with it: the ray in its frame
+    const box = new THREE.Box3(new THREE.Vector3(...c.map((v, i) => v - hb[i])), new THREE.Vector3(...c.map((v, i) => v + hb[i])));
+    const hit = r.intersectBox(box, new THREE.Vector3());
+    if (hit) { const t = hit.distanceTo(r.origin) + Math.max(...(bd ? bd.size : o.extent)) * 0.5; if (t < bt) { bt = t; best = o.id; } }   // smaller objects win when nested
   }
   return best;
 }
@@ -1802,23 +1917,26 @@ let hoverId = null;
 const gHi = new THREE.Group(); scene.add(gHi);
 let hiKey = "";
 function drawHighlight() {
-  const key = hoverId + "|" + selected + "|" + find.key; if (key === hiKey) return; hiKey = key;
+  const marks = [...find.hits.filter(h => h.id !== selected && h.id !== hoverId).map(h => [h.id, 0x4ade80, 0.35 + 0.6 * h.score]),   // search matches: green, stronger with the score
+    [selected, 0xffd166, 0.95], [hoverId !== selected ? hoverId : null, 0x6aa8ff, 0.85]].filter(m => m[0] != null && objs.has(m[0]));
+  // the outline of a body hangs on its pose (it follows by itself); one without a body is drawn again when its place in the map changes
+  const key = marks.map(([id, , op]) => { const o = objs.get(id), b = bodyOf(o); return [id, op, b ? b.ver : [...o.pos, ...o.extent].map(v => v.toFixed(3))].join(); }).join("|") + "|" + selected; if (key === hiKey) return; hiKey = key;
   disposeGroup(gHi);
-  const marks = find.hits.filter(h => h.id !== selected && h.id !== hoverId).map(h => [h.id, 0x4ade80, 0.35 + 0.6 * h.score]);   // search matches: green, stronger with the score
-  for (const [id, col, op] of [...marks, [selected, 0xffd166, 0.95], [hoverId !== selected ? hoverId : null, 0x6aa8ff, 0.85]]) {
-    const o = id != null && objs.get(id); if (!o) continue;
-    const b = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(...o.extent.map(v => Math.max(v, 0.05 * SC) + 0.04 * SC))), new THREE.LineBasicMaterial({ color:col, transparent:true, opacity:op, depthTest:false, fog:false }));
-    b.position.set(...o.pos); b.renderOrder = 10; gHi.add(b);
+  for (const [id, col, op] of marks) {
+    const o = objs.get(id), bd = bodyOf(o), pos = bd ? bd.c : o.pos;
+    const b = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(...(bd ? bd.size : o.extent).map(v => Math.max(v, 0.05 * SC) + 0.04 * SC)).translate(...pos)), new THREE.LineBasicMaterial({ color:col, transparent:true, opacity:op, depthTest:false, fog:false }));
+    if (bd) { b.matrixAutoUpdate = false; b.matrix = bd.grp.matrix; b.matrixWorldNeedsUpdate = true; b.userData.body = bd; b.frustumCulled = false; }
+    b.renderOrder = 10; gHi.add(b);
   }
   invalidate();
 }
 // ---------------- search ----------------
 // The box asks /api/search (query vector × object pictures, see sgview search.rs); matches get a green outline and a label on the map.
-function flyTo(o) {   // keep the compass direction, look down from at least 40°, stay far enough to see what stands around the object
-  if (planMode) { const off = camera.position.clone().sub(controls.target), target = new THREE.Vector3(o.pos[0], o.pos[1], 0); autoFit = false; camGoal = { pos:target.clone().add(off), target }; invalidate(); return; }   // plan: slide over, same height
+function flyTo(o) {   const at = hereOf(o);   // keep the compass direction, look down from at least 40°, stay far enough to see what stands around the object
+  if (planMode) { const off = camera.position.clone().sub(controls.target), target = new THREE.Vector3(at[0], at[1], 0); autoFit = false; camGoal = { pos:target.clone().add(off), target }; invalidate(); return; }   // plan: slide over, same height
   const dir = camera.position.clone().sub(controls.target).normalize(), d = Math.max(2.5 * SC, Math.max(...o.extent) * 5);
   if (dir.z < 0.64) { const h = Math.hypot(dir.x, dir.y) || 1; dir.set(dir.x / h * 0.77, dir.y / h * 0.77, 0.64); }
-  const target = new THREE.Vector3(...o.pos);
+  const target = new THREE.Vector3(...at);
   autoFit = false; camGoal = { pos:target.clone().addScaledVector(dir, d), target }; invalidate();
 }
 function findShow(r, partial) {   // r.results: letter matches first (score 1, by "name"), then pictures by cosine (score = p = sigmoid(111.83·cos − 16.77), by "look"); none over the threshold: the 3 closest pictures (by "near")
@@ -1871,10 +1989,13 @@ $("f_q").addEventListener("keydown", async e => {
 $("f_x").onclick = () => { findClear(); $("f_q").focus(); };
 $("f_list").addEventListener("click", e => { const row = e.target.closest(".hit"); if (!row) return; const o = objs.get(+row.dataset.id); if (o) { select(o.id); flyTo(o); } });
 function findRefresh() { if (find.q && performance.now() - find.last > 2000) findRun(); }   // the memory changed: ask again, at most every 2 s
-let down = null;
-renderer.domElement.addEventListener("pointerdown", e => { down = [e.clientX, e.clientY]; });
+// a tap selects: within 4 px for a mouse, 12 px for a finger (it rolls); a second finger (pinch) is never a tap
+let down = null; const fingers = new Set();
+renderer.domElement.addEventListener("pointerdown", e => { fingers.add(e.pointerId); down = fingers.size === 1 ? [e.clientX, e.clientY] : null; });
+addEventListener("pointercancel", e => { fingers.delete(e.pointerId); down = null; });
+addEventListener("pointerup", e => { fingers.delete(e.pointerId); });
 renderer.domElement.addEventListener("pointerup", e => {
-  if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) { down = null; return; }
+  if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > (e.pointerType === "touch" ? 12 : 4)) { down = null; return; }
   down = null;
   const rc = renderer.domElement.getBoundingClientRect();
   const best = pickAt(e.clientX - rc.left, e.clientY - rc.top, 12);
@@ -1883,6 +2004,7 @@ renderer.domElement.addEventListener("pointerup", e => {
 // hover: pill label at the object + outline, pointer cursor
 let hoverT = 0;
 renderer.domElement.addEventListener("pointermove", e => {
+  if (e.pointerType === "touch") return;
   if (e.buttons) { if (hoverId != null) { hoverId = null; drawHighlight(); } return; }
   const now = performance.now(); if (now - hoverT < 40) return; hoverT = now;
   const rc = renderer.domElement.getBoundingClientRect();
@@ -1972,36 +2094,26 @@ let deskFitted = false;   // 책상 보기: 작업 공간에 한 번 맞춘 뒤�
 function setDemo(on) { controls.autoRotate = on; $("b_demo").classList.toggle("on", on); invalidate(); }
 function togglePanel(on) { document.body.classList.toggle("panel-open", on); $("b_panel").classList.toggle("on", document.body.classList.contains("panel-open")); }
 $("b_demo").onclick = () => { if (planMode && !controls.autoRotate) fitView(false); setDemo(!controls.autoRotate); };
-// live camera card: the pipeline publishes cam.jpg (half-size colour) for every received frame (15 Hz) while it runs live; next request 30 ms after the last one loads.
-// Each frame loads into a fresh <img> and replaces the shown one only when it has loaded, so a failed request keeps the last frame;
+// live camera card: the pipeline publishes cam.jpg (half-size colour) for every received frame (15 Hz) while it runs live; next request 30 ms after a new one.
+// A failed request keeps the last frame;
 // a request with no answer in 3 s is dropped (one stuck request stalled the loop for good); the card hides only after 5 failures in a row
 (function camLoop() {
   const box = $("cam"), hd = box.querySelector(".hd");
-  let fails = 0, last = 0, url = null;
+  let fails = 0, last = 0, url = null, tag = null;
+  const show = blob => { if (url) URL.revokeObjectURL(url); url = URL.createObjectURL(blob); $("cam_img").src = url; box.classList.add("on"); };
   // live layer frames carry the same JPEG: shown here as they come, the cam.jpg poll waits while they do
-  window.__camLive = jpg => { if (url) URL.revokeObjectURL(url); url = URL.createObjectURL(new Blob([jpg], { type:"image/jpeg" })); $("cam_img").src = url; last = Date.now(); box.classList.add("on"); };
-  function next() {
-    if (window.__lcam && Date.now() - window.__lcam.last < 1000) { setTimeout(next, 500); return; }
-    const n = new Image();
-    let done = false;
-    const fin = ok => {
-      if (done) return;
-      done = true;
-      clearTimeout(dog);
-      if (ok) {
-        n.id = "cam_img"; n.alt = "live camera"; $("cam_img").replaceWith(n);
-        fails = 0; last = Date.now(); box.classList.add("on"); setTimeout(next, 30);
-      } else {
-        if (++fails >= 5) box.classList.remove("on");
-        setTimeout(next, fails >= 5 ? 2000 : 500);
-      }
-    };
-    const dog = setTimeout(() => { fin(false); n.src = ""; }, 3000);
-    n.onload = () => fin(true);
-    n.onerror = () => fin(false);
-    n.src = "/file/cam.jpg?t=" + Date.now();
+  window.__camLive = jpg => { last = Date.now(); if (!document.hidden) show(new Blob([jpg], { type:"image/jpeg" })); };
+  async function next() {
+    if (document.hidden || (window.__lcam && Date.now() - window.__lcam.last < 1000)) { setTimeout(next, 500); return; }
+    let wait = 1500;   // the same picture again is no news: asked for slowly, and its age keeps counting
+    try {
+      const r = await fetch("/file/cam.jpg", { cache:"no-cache", signal:AbortSignal.timeout(3000) }); if (!r.ok) throw 0;
+      const t = r.headers.get("ETag"); fails = 0;
+      if (t === null || t !== tag) { show(await r.blob()); if (tag !== null) { last = Date.now(); wait = 30; } tag = t; }
+    } catch (e) { if (++fails >= 5) box.classList.remove("on"); wait = fails >= 5 ? 2000 : 500; }
+    setTimeout(next, wait);
   }
-  setInterval(() => { const s = last ? (Date.now() - last) / 1000 : 0; hd.textContent = s > 1.5 ? `Camera · ${Math.round(s)} s ago` : "Camera"; }, 500);
+  setInterval(() => { const s = last ? (Date.now() - last) / 1000 : 0; const t = s > 1.5 ? `Camera · ${Math.round(s)} s ago` : "Camera"; if (hd.textContent !== t) hd.textContent = t; box.classList.toggle("old", s > 5); }, 500);
   next();
 })();
 // tracking banner: the handheld pose has been lost or held (new map not joined, nothing is mapped) for over 1 s — tell the operator what to do
@@ -2028,7 +2140,12 @@ if (ARM_RUN) $("b_level").style.display = "none";
 // the wrist camera's path over a desk covers the arm and the objects: off until asked for (Settings, Agent trajectory)
 if (ARM_RUN) { $("g_agents").checked = false; $("legend").textContent = ""; }
 $("b_level").onclick = () => { const b = $("b_level"); b.disabled = true; fetch("/api/level", PAM_POST).finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
-$("b_reset").onclick = () => { const b = $("b_reset"); b.disabled = true; fetch("/api/reset", PAM_POST).finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
+let askT = 0;
+function ask(on) { clearTimeout(askT); $("ask").style.display = on ? "block" : "none"; if (on) askT = setTimeout(() => ask(false), 8000); }   // unanswered: gone after 8 s
+$("b_reset").onclick = () => ask($("ask").style.display !== "block");
+$("ask").querySelector(".no").onclick = () => ask(false);
+$("ask").querySelector(".go").onclick = () => { ask(false); const b = $("b_reset"); b.disabled = true; fetch("/api/reset", PAM_POST).finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
+addEventListener("pointerdown", e => { if (!e.target.closest || !e.target.closest("#ask, #b_reset")) ask(false); });
 $("b_panel").onclick = () => togglePanel();
 $("b_q").onclick = () => { quality = quality === "high" ? "low" : "high"; applyQuality(); };
 if (QS.get("ui") === "0") document.body.classList.add("ui-off");
@@ -2055,7 +2172,7 @@ addEventListener("keydown", e => {
   if (k === "r") { if (planMode && !controls.autoRotate) fitView(false); setDemo(!controls.autoRotate); }
   if (k === "g") togglePanel();
   if (k === "h") document.body.classList.toggle("ui-off");
-  if (k === "escape") select(null);
+  if (k === "escape") { ask(false); select(null); }
   if (k === "/") { e.preventDefault(); $("f_q").focus(); $("f_q").select(); }
 });
 
@@ -2115,7 +2232,6 @@ function applyView(v) {
   if (pointsAuto && !opt("c_mono") && view.scene_points && view.scene_points.submap && $("c_points").checked) { pointsAuto = false; $("c_points").checked = false; }
   objs.clear(); for (const o of view.objects) objs.set(o.id, o);
   { const run = view.scene_points && view.scene_points.run; if (!first && prev.run !== undefined && run !== prev.run) rebuildT = performance.now(); }   // 다시 쌓기 시작(drawObjects 가 떠난 점을 잠깐 남김)
-  releaseHeld();
   photoView();
   if (selected != null && !objs.has(selected)) selected = null;
   // geometry-relevant signature only: n_obs / last_seen / score change every keyframe and must not rebuild anything
@@ -2173,7 +2289,7 @@ async function fetchView() {
       const t1 = performance.now(); met.fms += t1 - t0; met.nv++;
       if (j.view.wall) viewWall = j.view.wall;   // ?metrics=1: 지도 판을 낸 장면 → 화면
       applyView(j.view);
-      if (latestPose && latestPose.t >= (view.stamp ?? 0)) { view.cam = latestPose.cam; view.pose = latestPose.pose; onGrasp(latestPose.grasp); drawRobot(); }   // keep the newer fast pose (and its grasp)
+      if (latestPose && latestPose.t >= (view.stamp ?? 0)) { view.cam = latestPose.cam; view.pose = latestPose.pose; drawRobot(); }   // keep the newer fast pose
       updateWalls();
       met.ams += performance.now() - t1;
     }
@@ -2199,7 +2315,7 @@ if (QS.get("metrics") === "1") setInterval(() => {
   met.frames = 0; met.np = 0; met.lat = []; met.clat = []; met.vlat = []; met.rms = met.fms = met.ams = met.nv = met.kb = met.gap = met.lt = met.ltMax = 0; met.t0 = performance.now();
 }, 2000);
 function onFilePose(j) {
-  met.np++;
+  met.np++; poseN++; poseAt = Date.now();
   if (LIVE || !j.cam) return;
   // 서버는 연결 직후 위치를 view 보다 먼저 보낸다: view 가 없어도 버리지 않고 남겨 두고 팔은 바로 놓는다(view 가 오면 applyView 가 이 위치를 씀).
   // 버리면 장면이 끝난 실행(위치가 더 안 옴)에서는 팔이 끝내 안 그려졌다
@@ -2210,20 +2326,20 @@ function onFilePose(j) {
   if (j.wall) poseWall = j.wall;   // ?metrics=1: 손카메라 위치 → 화면 시간(같은 보드 시계)
   if (j.wall && j.t > 1e9) poseCam = (j.ts || j.t) * 1000;   // ?metrics=1: 센서 시각 → 화면(장면 위치는 카메라가 찍은 시각, 장면 사이 위치는 IMU 표본을 읽은 시각, 같은 보드 시계)
   if (j.cam && j.cam.pos && j.cam.pos[2] > camTop) { camTop = j.cam.pos[2]; invalidate(); }
-  if (!latestPose || j.t > latestPose.t || j.t < latestPose.t - 5) { latestPose = j; hhLost = j.ok === false ? (j.held ? "held" : "lost") : ""; view.cam = j.cam; view.pose = j.pose; onGrasp(j.grasp);
+  if (!latestPose || j.t > latestPose.t || j.t < latestPose.t - 5) { latestPose = j; hhLost = j.ok === false ? (j.held ? "held" : "lost") : ""; view.cam = j.cam; view.pose = j.pose;
     if (sameCam(j)) return;   // a camera that rests: the picture on the screen is right already
     drawRobot(); invalidate(); }
 }
 // is this pose within 0.5 mm and 0.002 of the one that was drawn last?
 let drawnCam = null;
 function sameCam(j) {
-  const v = [...j.cam.pos, ...(j.cam.R || []).flat(), j.ok === false ? 1 : 0, j.grasp ? j.grasp.id + 1 : 0];
+  const v = [...j.cam.pos, ...(j.cam.R || []).flat(), j.ok === false ? 1 : 0];
   if (drawnCam && drawnCam.length === v.length && v.every((x, i) => Math.abs(x - drawnCam[i]) < (i < 3 ? 5e-4 : 2e-3))) return true;
   drawnCam = v; return false;
 }
 // the server came back with another page (a new build): load it, so that no open tab keeps an old viewer
 let pageTag = null;
-async function checkPage() { try { const t = (await fetch("/", { cache:"no-store" })).headers.get("ETag"); if (pageTag && t && t !== pageTag) location.reload(); pageTag = pageTag || t; } catch (e) {} }
+async function checkPage() { try { const t = (await fetch("/", { cache:"no-cache" })).headers.get("ETag"); if (pageTag && t && t !== pageTag) location.reload(); pageTag = pageTag || t; } catch (e) {} }
 function startFileEvents() {
   let up = false;
   // ?poll=1: no event stream (headless screenshot tools wait for open connections and would never finish)
@@ -2255,7 +2371,7 @@ onmessage = e => run(e.data.url);
 async function run(url) {
   for (;;) {
     const ac = new AbortController();
-    let last = Date.now();
+    let last = Date.now(), told = 0;
     const dog = setInterval(() => { if (Date.now() - last > STALL_MS) ac.abort(); }, 1000);
     try {
       const r = await fetch(url, { cache:"no-store", signal:ac.signal });
@@ -2265,7 +2381,7 @@ async function run(url) {
       for (;;) {
         const { value, done } = await rd.read();
         if (done) break;
-        last = Date.now();
+        last = Date.now(); if (last - told > 1000) { told = last; postMessage({ alive:true }); }   // bytes came, a keepalive too
         if (n + value.length > buf.length) { const b = new Uint8Array(Math.max(buf.length * 2, n + value.length)); b.set(buf.subarray(0, n)); buf = b; }
         buf.set(value, n); n += value.length;
         let o = 0;
@@ -2359,14 +2475,27 @@ let camTop = -1e9;   // highest camera position seen this run (ceiling cut)
 // highest camera of the map chunks (their poses follow loop closures): the ceiling cut never drops below it, so re-sending the trajectory after a
 // loop closure does not hide the top of the map (it used to fall back to the current camera height)
 let subTop = -1e9;
-const dlt = { head:null, objs:new Map(), order:[], traj:{ id:-1, nodes:[] }, on:false, mapWait:null };
+const dlt = { last:Date.now(), head:null, objs:new Map(), order:[], traj:{ id:-1, nodes:[] }, on:false, mapWait:null };
 let DELTA = false;
 function startDelta() {
   DELTA = true;
   const w = new Worker(URL.createObjectURL(new Blob([DELTA_SRC], { type:"text/javascript" })));
-  w.onmessage = e => { const m = e.data; if ("open" in m) { dlt.on = m.open; if (m.open) checkPage(); return; } try { applyDelta(m); } catch (err) { console.error(err); } };
+  w.onmessage = e => { const m = e.data; if (!("open" in m) || m.open) dlt.last = Date.now(); if (m.alive) return; if ("open" in m) { dlt.on = m.open; if (m.open) checkPage(); return; } try { applyDelta(m); } catch (err) { console.error(err); } };
   w.postMessage({ url:new URL("/bstream", location.href).href });
 }
+// what is on the screen may be old: say so. No connection for 2 s, or an open one without a byte for 6.5 s (the server sends a keepalive every
+// 3 s): the map is dimmed. Poses that came and then stopped for 3 s: the camera (or the arm) stands still in the picture, not in the world
+let netWake = 0, poseN = 0, poseAt = 0;
+document.addEventListener("visibilitychange", () => { netWake = Date.now(); });
+setInterval(() => {
+  if (!DELTA || document.hidden || Date.now() - netWake < 2500) return;
+  const now = Date.now(), quiet = now - dlt.last, down = quiet > (dlt.on ? 6500 : 2000), still = !down && poseN > 5 && now - poseAt > 3000, e = $("net");
+  const ago = ms => { const s = Math.round(ms / 1000); return s < 60 ? s + "초" : Math.floor(s / 60) + "분"; };
+  document.body.classList.toggle("stale", down && !!view);
+  const t = down ? (view ? `연결 끊김 · ${ago(quiet)} 전 화면 · 다시 연결하는 중` : "서버에 연결하는 중") : still ? `카메라 · 팔 소식이 ${ago(now - poseAt)}째 없음` : "";
+  if (e.textContent !== t) e.textContent = t;
+  e.classList.toggle("soft", !down); e.style.display = t ? "block" : "none";
+}, 500);
 // occupancy map: tiles copied into the page's RGBA (the aligned redraw reads it) and uploaded as sub-rectangles
 function applyMapDelta(d) {
   const g = view && view.grid; if (!g) return;
@@ -2433,7 +2562,7 @@ function applyDelta(m) {
     if (view.cam && view.cam.pos && view.cam.pos[2] > camTop) camTop = view.cam.pos[2];
     if (m.wall) viewWall = m.wall;   // ?metrics=1: 지도 판을 낸 장면 → 화면
     applyView(view);
-    if (latestPose && latestPose.t >= (view.stamp ?? 0)) { view.cam = latestPose.cam; view.pose = latestPose.pose; onGrasp(latestPose.grasp); drawRobot(); }   // keep the newer fast pose (and its grasp)
+    if (latestPose && latestPose.t >= (view.stamp ?? 0)) { view.cam = latestPose.cam; view.pose = latestPose.pose; drawRobot(); }   // keep the newer fast pose
     updateWalls();
     bootDone("first");
   }
@@ -2501,7 +2630,6 @@ let armLast = null;
 const armTgt = { q:null, p:new THREE.Vector3(), r:new THREE.Quaternion() }, armCur = { q:null, p:new THREE.Vector3(), r:new THREE.Quaternion() };
 const armBuf = [];   // {s, q, p, r}, 시각 차례, 최근 1 초
 let armOff = null, armGap = 0.1;   // 페이지 ms − 보낸 쪽 ms(최솟값, 천천히 따라 올라감), 자세 사이 초(EMA)
-const GRASP_TAU = 0.07;   // 쥔 물체가 새 위치(장면마다)를 따라가는 시간 상수(초)
 function placeArm(a) {
   armLast = a;
   if (!robotModel || robotModel.mount !== "fixed" || !a.q || !a.R) return;
@@ -2515,6 +2643,7 @@ function placeArm(a) {
   while (armBuf.length > 2 && armBuf[1].s < s - 1) armBuf.shift();
   const off = now - s * 1000;
   armOff = armOff == null || off < armOff ? off : armOff + (off - armOff) * 0.01;
+  lateness(play.arm, (off - armOff) / 1000);
   armTgt.q = e.q; armTgt.p.copy(e.p); armTgt.r.copy(e.r);
   if (!armCur.q || armCur.q.length !== e.q.length) { armCur.q = e.q.slice(); armCur.p.copy(e.p); armCur.r.copy(e.r); applyArm(); }   // 처음: 바로 그 자세
   armGrp.visible = true;
@@ -2524,12 +2653,23 @@ function applyArm() {
   const vals = {}; robotModel.order.forEach((n, i) => { if (i < armCur.q.length) vals[n] = armCur.q[i]; });
   setJoints(vals);
 }
-// 화면 주기마다: 팔 관절 · 받침 자세 · 집은 물체 자세를 목표 쪽으로. 움직였으면 true
+// 재생 시각: 팔과 물체를 한 시계로 그린다. 늦춤 = 자세 간격 + 온 때의 흔들림(평균 + 2 × 평균 편차, 적어도 20 ms). 물리 자세가 팔보다 늦게 오는 동안은
+// 그만큼 더 늦추고, 늦춤은 초마다 0.25 초까지만 바꿔 재생이 건너뛰거나 멈추지 않는다
+const play = { d:null, arm:{ m:0, v:0 }, phys:{ m:0, v:0, gap:0.04, n:0, at:-1e9 } };
+function lateness(k, s) { s = Math.min(0.5, Math.max(0, s)); k.v += (Math.abs(s - k.m) - k.v) * 0.1; k.m += (s - k.m) * 0.1; }
+function playAt() { return armOff == null || play.d == null ? null : (performance.now() - armOff) / 1000 - play.d; }
+function stepPlay(dt) {
+  if (armOff == null) return;
+  const { arm:a, phys:h } = play, moving = performance.now() - h.at < 1000 || (h.at > 0 && [...bodies.values()].some(b => b.play && b.buf[b.buf.length - 1].held));   // held: still, but its let-go comes as late
+  const want = Math.min(0.35, Math.max(Math.min(0.25, armGap + Math.max(0.02, a.m + 2 * a.v)), moving ? h.m + 2 * h.v + h.gap + 0.01 : 0));
+  play.d = play.d == null ? want : play.d + Math.max(-0.25 * dt, Math.min(0.25 * dt, want - play.d));
+}
+// 화면 주기마다: 팔 관절 · 받침 자세와 물체 자세를 재생 시각의 값으로. 움직였으면 true
 function stepArm(dt) {
-  const k = 1 - Math.exp(-dt / GRASP_TAU);
   let moved = false;
+  stepPlay(dt);
   if (armCur.q && armBuf.length && robotModel && robotModel.root.parent === armGrp) {
-    const sd = (performance.now() - armOff) / 1000 - Math.min(0.25, armGap + 0.02);
+    const sd = playAt();
     let i = armBuf.length - 1; while (i > 0 && armBuf[i].s > sd) i--;
     const A = armBuf[i], B = armBuf[Math.min(i + 1, armBuf.length - 1)], u = B === A ? 0 : Math.min(1, Math.max(0, (sd - A.s) / (B.s - A.s)));
     const q = armCur.q.map((_, j) => A.q[j] + (B.q[j] - A.q[j]) * u), p = new THREE.Vector3().lerpVectors(A.p, B.p, u);
@@ -2539,10 +2679,6 @@ function stepArm(dt) {
     }
   }
   if (bodies.size && stepBodies(dt, moved)) moved = true;
-  if (grasp && graspCur.id === grasp.id && graspCur.p.distanceTo(graspTgt.p) + (1 - Math.abs(graspCur.q.dot(graspTgt.q))) > 1e-6) {
-    graspCur.p.lerp(graspTgt.p, k); graspCur.q.slerp(graspTgt.q, k); graspCur.m.compose(graspCur.p, graspCur.q, new THREE.Vector3(1, 1, 1));
-    placeHeld(); moved = true;
-  }
   return moved;
 }
 // The LIMO shell is white, like the map floor: tint it light blue-grey and draw dark edges so the silhouette reads on a white map.
@@ -2569,12 +2705,13 @@ function robotEdges() {
     if (robotEdge.todo.length) idle(step); else robotEdge.busy = false;
   });
 }
-const JOINT_SLIDERS = ["omx_joint1", "omx_joint2", "omx_joint3", "omx_joint4", "omx_joint5", "omx_gripper_joint_1", "omx_gripper_joint_2"];
+const OMX_JOINTS = ["omx_joint1", "omx_joint2", "omx_joint3", "omx_joint4", "omx_joint5", "omx_gripper_joint_1", "omx_gripper_joint_2"];
+let jointRows = [];   // joints with a slider
 const jointVal = {};   // current arm values (rad), what the sliders show
 function buildJointPanel() {
   const panel = $("jpanel"); panel.innerHTML = "";
-  for (const n of JOINT_SLIDERS) {
-    if (!robotModel.joints[n]) continue;
+  jointRows = [...new Set([...OMX_JOINTS, ...(robotModel.mount === "fixed" ? robotModel.order : [])])].filter(n => robotModel.joints[n]);
+  for (const n of jointRows) {
     const lim = robotModel.limits[n] || [-3.14, 3.14];
     const row = document.createElement("div"); row.className = "num";
     row.innerHTML = `<span>${n.replace("omx_", "")}</span><input type="range" id="js_${n}" min="${lim[0]}" max="${lim[1]}" step="0.01" value="${jointVal[n] ?? 0}" style="width:120px"><span id="jv_${n}" class="mono" style="width:44px;text-align:right"></span>`;
@@ -2587,7 +2724,7 @@ function buildJointPanel() {
 // 관절 칸은 펼쳐 있을 때만 맞춘다(팔이 화면 주기마다 움직이므로): 접혀 있다가 펼치면 그때 한 번
 function syncJointPanel() {
   const d = $("jdetails"); if (!d || !d.open || d.style.display === "none") return;
-  for (const n of JOINT_SLIDERS) { const e = $("js_" + n); if (e) { e.value = jointVal[n] ?? 0; $("jv_" + n).textContent = (jointVal[n] ?? 0).toFixed(2); } }
+  for (const n of jointRows) { const e = $("js_" + n); if (e) { e.value = jointVal[n] ?? 0; $("jv_" + n).textContent = (jointVal[n] ?? 0).toFixed(2); } }
 }
 // wheel angles from the base motion: left/right wheel travel = forward distance ∓ yaw × half track, divided by the (scaled) wheel radius
 const wheel = { prev:null, aL:0, aR:0 };
@@ -2684,7 +2821,7 @@ function attachRobotModel() {
 }
 function setJoints(vals) {
   if (!robotModel) return;
-  for (const [n, v] of Object.entries(vals)) { const j = robotModel.joints[n]; if (j) { j.motion.quaternion.setFromAxisAngle(j.axis, v); if (JOINT_SLIDERS.includes(n)) jointVal[n] = v; } }
+  for (const [n, v] of Object.entries(vals)) { const j = robotModel.joints[n]; if (j) { j.motion.quaternion.setFromAxisAngle(j.axis, v); if (jointRows.includes(n)) jointVal[n] = v; } }
   eeDirty = true; syncJointPanel(); invalidate();
 }
 window.setJoints = setJoints;
@@ -3049,12 +3186,12 @@ async function pump() {
 }
 async function run(url, my) {
   while (my === gen) {
+    const ac = ctl = new AbortController(); let dog = 0;   // this connection's own: a timer left over must never cut the next one
+    const pet = () => { clearTimeout(dog); dog = setTimeout(() => ac.abort(), 8000); };   // the server sends a keepalive every 3 s
     try {
-      ctl = new AbortController();
-      const r = await fetch(url, { signal:ctl.signal, cache:"no-store" }), rd = r.body.getReader();
-      let buf = new Uint8Array(0), dog = 0;
-      const pet = () => { clearTimeout(dog); dog = setTimeout(() => ctl.abort(), 8000); };   // the server sends a keepalive every 3 s
       pet();
+      const r = await fetch(url, { signal:ac.signal, cache:"no-store" }), rd = r.body.getReader();
+      let buf = new Uint8Array(0);
       for (;;) {
         const { value, done } = await rd.read();
         if (done) break;
@@ -3070,8 +3207,8 @@ async function run(url, my) {
         buf = buf.slice(o);
         if (want && !busy) pump();
       }
-      clearTimeout(dog);
     } catch (e) {}
+    clearTimeout(dog); ac.abort();
     if (my !== gen) return;
     await new Promise(r => setTimeout(r, 1000));
   }
@@ -3168,11 +3305,11 @@ for (const [, id] of SHOW) $(id).addEventListener("change", syncShow);
 syncShow();
 // folded or open: as last left on this device; a phone starts folded
 let shut = null; try { shut = localStorage.getItem("show-shut"); } catch (e) { /* private page */ }
-$("show").classList.toggle("shut", shut === null ? innerWidth <= 700 : shut === "1");
+$("show").classList.toggle("shut", shut === null ? innerWidth <= 700 || innerHeight <= 500 : shut === "1");
 $("show").firstChild.onclick = () => { const v = $("show").classList.toggle("shut"); try { localStorage.setItem("show-shut", v ? "1" : "0"); } catch (e) { /* private page */ } };
 $("cam").onclick = () => $("cam").classList.toggle("big");   // phone: the small picture grows on a tap
 $("b_ui").onclick = () => document.body.classList.toggle("ui-off");
-$("c_walls").onchange = () => { gWalls.visible = $("c_walls").checked; invalidate(); };
+$("c_walls").onchange = () => { gWalls.visible = $("c_walls").checked; updateWalls(); invalidate(); };
 $("c_map").onchange = () => { gMap.visible = $("c_map").checked; invalidate(); };
 $("c_robot").onchange = () => { gRobot.visible = $("c_robot").checked; robotEdges(); invalidate(); };
 $("c_labels").onchange = invalidate; $("c_olabels").onchange = invalidate; $("c_llabels").onchange = invalidate; $("n_olmax").onchange = invalidate;
@@ -3209,7 +3346,8 @@ function frame() {
     }
   }
   gMap.visible = opt("c_map") || planMode; grid.visible = !planMode && !DESK; if (planMode) floorPad.visible = false;   // plan: the 2D map is the floor (white, walls black) on the light page
-  monoUni.on.value = opt("c_mono") ? 1 : 0; monoUni.cut.value = opt("c_mono") ? 1 : 0;   // map points inside an object give way to its points or its surface monoUni.zhi.value = camTop > -1e8 ? Math.max(2.0, camTop + 1.2) : 2.5;   // map shade: floor (z 0) → about the ceiling (highest camera + 1.2 m)
+  monoUni.on.value = opt("c_mono") ? 1 : 0; monoUni.cut.value = opt("c_mono") ? 1 : 0;   // map points inside an object give way to its points or its surface
+  monoUni.zhi.value = DESK ? 0.4 : camTop > -1e8 ? Math.max(2.0, camTop + 1.2) : 2.5;   // map shade: floor (z 0) → about the ceiling (highest camera + 1.2 m); a desk: its working height
   monoUni.ceil.value = planMode ? PLAN_BAND[1] : opt("c_ceil") || !(camTop > -1e8) ? 1e9 : camTop + 1.2;   // ceiling cut: highest camera so far + 1.2 m
   monoUni.floor.value = planMode ? PLAN_BAND[0] : -1e9;
   updatePointScale(); subLod(); renderFrame(); flushRetired(); updateLabels();
@@ -3246,7 +3384,7 @@ function drawLiquid(j) {
 }
 async function pollLiquid() {
   let wait = 1000;
-  try {
+  if (!document.hidden) try {
     const r = await fetch("/file/liquid.json?t=" + Date.now(), { cache:"no-store" });
     if (r.ok) { const j = await r.json(); wait = 120; if (j.t !== liquid.t || !liquid.mesh) drawLiquid(j); }
   } catch (e) {}
