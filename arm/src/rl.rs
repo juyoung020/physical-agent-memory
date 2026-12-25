@@ -371,14 +371,14 @@ fn last_catch(held: impl Iterator<Item = bool>) -> Option<usize> {
 }
 
 /// 집기 기록(관절 읽은 값과 집게 상태)에서 내려놓는 길: 끝에서 쥔 순간까지 거꾸로 `STEP` 줄마다, 거기서 벌리고, 어깨를 들어 물러남.
-/// grip = 지금 집게(쥔 채), 쥔 적이 없으면 None
+/// 벌릴 때까지는 끝까지 닫으라고 한다: 서보 서버가 그만큼 쥐는 힘을 다 낸다. grip = 지금 집게(쥔 채), 쥔 적이 없으면 None
 fn way_back(rows: &[([f64; 6], bool)], grip: f64) -> Option<Vec<Way>> {
     const STEP: usize = 16;
     let caught = last_catch(rows.iter().map(|r| r.1))?;
     let with = |q: [f64; 6], g: f64| [q[0], q[1], q[2], q[3], q[4], g];
-    let mut w: Vec<Way> = (caught + 1..rows.len()).rev().skip(STEP - 1).step_by(STEP).map(|i| ("back", with(rows[i].0, grip - 20.0))).collect();
+    let mut w: Vec<Way> = (caught + 1..rows.len()).rev().skip(STEP - 1).step_by(STEP).map(|i| ("back", with(rows[i].0, kin::GRIP_TICK0))).collect();
     let at = rows[caught].0;
-    w.push(("back", with(at, grip - 20.0)));
+    w.push(("back", with(at, kin::GRIP_TICK0)));
     w.push(("open", with(at, grip + 330.0)));
     let mut up = with(at, grip + 330.0);
     up[1] -= 260.0;
@@ -1090,7 +1090,7 @@ mod tests {
         let w = way_back(&rows, 1369.0).unwrap();
         let lift: Vec<f64> = w.iter().map(|x| x.1[1]).collect();
         assert_eq!(lift, [1956.0, 1972.0, 1980.0, 1980.0, 1720.0]);
-        assert!(w[..3].iter().all(|x| x.1[5] < 1369.0) && w[3..].iter().all(|x| x.1[5] == 1699.0) && w[3].0 == "open");
+        assert!(w[..3].iter().all(|x| x.1[5] == kin::GRIP_TICK0) && w[3..].iter().all(|x| x.1[5] == 1699.0) && w[3].0 == "open");
         assert!(way_back(&rows[..20], 1369.0).is_none());
         // 앞에서 한 번 스쳐 물었다 놓은 것은 문 자리가 아니다
         let twice: Vec<_> = rows.iter().enumerate().map(|(i, r)| (r.0, r.1 || i == 5)).collect();
