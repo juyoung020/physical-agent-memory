@@ -2712,7 +2712,6 @@ fn fast_rides(block: bool, t: f64, q: &[f32], moved: &[slam::stream::Moved], fix
     let held = hold.filter(|h| h.open).map(|h| HELD_VIEW.lock().unwrap().unwrap_or(h.want));
     let link = link::gripper(q).map(|(r, p)| (mm(fix, &r), sub(&mv(fix, &add(&p, &[0.0, 0.0, arm_z()])), &[0.0, 0.0, z0v])));
     let list = f.step(t, moved, *BASE_FROM.lock().unwrap(), fix, z0v, link.as_ref(), held, hold.map_or(f64::NEG_INFINITY, |h| h.t0));
-    if !moved.is_empty() || !list.is_empty() { eprintln!("DBG {block} {t:.3} held {held:?} hold {:?} mv {:?} out {:?}", hold.map(|h| (h.n, h.t0, h.open)), moved.iter().map(|m| (m.id, m.base_t, m.still, m.t, m.r)).collect::<Vec<_>>(), list.iter().map(|q| (q.id, q.flags, q.pose.1, match link.as_ref().filter(|_| q.flags & 1 == 1) { Some(l) => add(&mv(&l.0, &q.pose.1), &l.1), None => q.pose.1 })).collect::<Vec<_>>()); }
     Some((!list.is_empty()).then(|| list.iter().map(|q| json!({"id": q.id, "frame": q.frame, "flags": q.flags, "t": q.t, "R": q.pose.0, "p": q.pose.1})).collect()))
 }
 
