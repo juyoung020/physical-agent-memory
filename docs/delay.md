@@ -54,6 +54,9 @@ target/release/ondevice --stream <file.mmf> --stream-rate 1 --seg sim:900 --embe
 # without a GPU but with real masks: keep them once, then replay with the same --every
 target/release/ondevice --stream <file.mmf> --every 3 --no-drop --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --seg-cache <store> --out <dir>
 target/release/ondevice --stream <file.mmf> --stream-rate 1 --every 3 --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --seg sim:900:<store> --embed off --complete off --serve 18092 --out <dir> --delay-log <log>
+
+# every photo in turn and without waiting: the same store with --no-drop gives the same map each time, on the CPU, for any --every that is a multiple of the store's
+target/release/ondevice --stream <file.mmf> --every 6 --no-drop --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --seg sim:0:<store> --embed off --complete off --out <dir>
 ```
 
 `delaybench` finds the stops in the joint values of the recording and prints, per stop, the time from the stop until a map made from a photo of that pose is in the viewer, split into waiting for the photo, queue, segmentation, map and view. The log also has a line whenever an object appears in the viewer, changes its state or leaves (`obj:<id>:<state>:<x,y,z mm>`).

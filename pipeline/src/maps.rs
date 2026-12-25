@@ -735,7 +735,7 @@ pub struct Obj {
     pub cover_from: f64,
     /// carried · gone 이 된 장면 시각
     pub off_t: f64,
-    /// 화면 안에서 판정한 장면 수(쌓임, 검출돼도 안 지움): 칸 대부분이 빈 곳으로 보임 · 닿음
+    /// 화면 안에서 판정한 사진 수(쌓임): 검출 없이 칸 대부분이 빈 곳으로 보임 · 검출됐거나 칸 대부분에 닿음
     pub vis_free: u32,
     pub vis_hit: u32,
     pub state: &'static str,
@@ -2714,10 +2714,12 @@ impl Memory {
             let unseen = !seen.contains(&o.id) && !touched;
             let hit = n - free;
             if n >= ABSENT_PTS {
-                if free * 10 >= n * 7 {
-                    o.vis_free += 1;
-                } else if hit * 2 >= n {
+                // 이 사진에서 검출된 물체는 있는 것: 낮게 옆에서 본 첫 사진 때문에 칸이 2–3 cm 어긋났거나 속이 빈 물체(테이프 롤)는 위에서 보면
+                // 칸 너머로 책상이 보여, 볼 때마다 검출되면서도 헛것으로 지워졌다
+                if seen.contains(&o.id) || hit * 2 >= n {
                     o.vis_hit += 1;
+                } else if free * 10 >= n * 7 {
+                    o.vis_free += 1;
                 }
             }
             if nv >= ABSENT_PTS && nc * 2 >= nv {
@@ -3049,7 +3051,7 @@ fn size_of(o: &Obj) -> [f64; 3] {
     [0, 1, 2].map(|k| e[k].max(o.known[k]))
 }
 
-/// 헛것: 화면 안에서 판정한 장면 가운데 칸 대부분이 빈 곳으로 보인 장면이 GHOST_FREE 이상이고 닿은 장면 이상(깊이 번짐 조각),
+/// 헛것: 화면 안에서 판정한 장면 가운데 검출 없이 칸 대부분이 빈 곳으로 보인 장면이 GHOST_FREE 이상이고 검출됐거나 닿은 장면 이상(깊이 번짐 조각),
 /// 또는 사라짐이 된 물체 가운데 잠깐만 보인 것(검출 장면 GONE_BRIEF 아래이거나, 닿은 장면 + 검출 장면보다 빈 장면이 많음).
 /// 검출 장면도 세는 까닭: 납작한 물체(젓가락 봉지 · 종이)는 칸이 책상 깊이 오차 안이라 닿음이 거의 세어지지 않아, 오래 본 물체도 치우자마자 헛것으로 잊혀
 /// 새 자리와 잇지 못했다
@@ -5206,6 +5208,21 @@ mod tests {
             m.now = 11.0;
             m.merge_pass();
             assert_eq!(m.objs.iter().any(|o| o.id == id && o.moved_from.is_some()), linked, "크기 {size:?} 생김새 {cos}");
+        }
+    }
+    #[test]
+    fn object_detected_in_every_photo_is_not_a_ghost() {
+        // 실물 sweep_1225: 첫 자리가 어긋난 흰 테이프가 볼 때마다 검출되는데도 칸 너머로 책상이 보여 헛것으로 지워지던 것
+        for detected in [true, false] {
+            let mut m = mem_with(MUG.0, MUG.1);
+            let id = m.objs[0].id;
+            let cam = [0.3, 0.0, 0.35];
+            let bare = ray_depth(&cam, &[], 0.0, 7);
+            let seen: HashSet<u32> = detected.then_some(id).into_iter().collect();
+            for i in 0..GHOST_FREE {
+                m.check_missing(&seen, TK, &DOWN, &cam, &bare, TW, TH, 0.0, None, 10.0 + i as f64);
+            }
+            assert_eq!(ghost(&m.objs[0]), !detected, "빈 {} 닿음 {}", m.objs[0].vis_free, m.objs[0].vis_hit);
         }
     }
     #[test]

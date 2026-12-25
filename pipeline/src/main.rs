@@ -823,9 +823,9 @@ fn shown_name(o: &maps::Obj) -> Option<(String, f32)> {
 /// 이름이 아직 없는 물체
 const NAMELESS: &str = "object";
 
-fn make_seg(path: &str) -> Box<dyn seg::Segmenter + Send> {
+fn make_seg(path: &str, whole: bool) -> Box<dyn seg::Segmenter + Send> {
     if let Some(x) = path.strip_prefix("sim:") {
-        return Box::new(segsim::Timed::new(x));
+        return Box::new(segsim::Timed::new(x, whole));
     }
     if path == "none" {
         return Box::<segsim::NoSeg>::default();
@@ -4937,8 +4937,8 @@ fn main() {
         out::set_score();
     }
     let new_seg = || match &a.seg_cache {
-        Some(dir) => { let path = a.seg.clone(); Box::new(segsim::CachedSeg::new(dir, a.stream.is_some(), Box::new(move || make_seg(&path)))) as Box<dyn seg::Segmenter + Send> }
-        None => make_seg(&a.seg),
+        Some(dir) => { let (path, whole) = (a.seg.clone(), a.no_drop); Box::new(segsim::CachedSeg::new(dir, a.stream.is_some(), Box::new(move || make_seg(&path, whole)))) as Box<dyn seg::Segmenter + Send> }
+        None => make_seg(&a.seg, a.no_drop),
     };
     if a.tum.to_string_lossy().contains(',') {
         run_laps(&a, &argv, &new_seg);
