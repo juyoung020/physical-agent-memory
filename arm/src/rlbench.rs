@@ -1,10 +1,13 @@
-//! `pam-arm rl bench <장면.txt> … [--weights <파일>] … [--near <n>] [--place] [--secs s] [--out <jsonl>]`: 집기(`--place` 면 이어서 둘째 물체 위에 놓기까지) 정책과 거절 · 정지 규칙이 맞는지 잰다.
+//! `pam-arm rl bench <장면.txt | 지도 폴더> … [--weights <파일>] … [--near <n>] [--place] [--secs s] [--out <jsonl>]`: 집기(`--place` 면 이어서 둘째 물체 위에 놓기까지) 정책과 거절 · 정지 규칙이 맞는지 잰다.
 //!
 //! 정책(rlpick.rs) · 서보 서버의 동작 코드(motion.rs) · 쌍둥이의 물리(twin.rs)를 가상 시계로 한 칸씩 맞물려, 기다리지 않고 여러 장면을 한꺼번에 돌린다.
 //! `--choose`: 정책 대신 `seq` 가 고르는 방법을 잰다([`crate::choose::bench`]).
+//! 지도 폴더(`view.json`)를 주면 지도의 물체 메시가 그대로 물리 장면이 되고, 집을 만한 물체마다 한 장면이다. `--move` 는 정책 대신 `pam-arm move` 를 잰다([`moves`]).
 //! 규칙은 하나도 막지 않고 "막았을 것"이라고 적기만 한다. 끝까지 해 본 뒤 물체가 정말 들려 있는지와 견주어, 규칙마다 막은 판 가운데 실제로는 들린 판을 센다.
+use crate::act::Obj;
 use crate::rl::{Check, Policy, Step};
 use crate::source::{model_q, ticks};
+use crate::trial::{self, HIT, UP, struck};
 use crate::{motion, phys, sim, twin};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -13,11 +16,8 @@ use std::sync::{Arc, Condvar, Mutex};
 
 /// 정책의 한 칸(s)
 const DT: f64 = 0.02;
-/// 든 뒤 이만큼(s) 더 들고 있어 보고, 이만큼(m) 넘게 떠 있으면 든 것이다
+/// 든 뒤 이만큼(s) 더 들고 있어 본다
 const KEEP: f64 = 1.0;
-const UP: f64 = 0.025;
-/// 다른 물체가 이만큼(m) 넘게 움직였으면 친 것이다
-const HIT: f64 = 0.01;
 /// `--near`: 지도와 실제 자리의 차이(m, rad)
 const OFF: f64 = 0.005;
 const TURN: f64 = 0.09;
@@ -47,10 +47,44 @@ impl Common<'_> {
 
 /// 장면 하나에서 판마다 같은 것: 물리 모델(물체가 자리 잡은 상태까지)과 정책마다 켜기 전 규칙의 답
 struct Stage {
-    name: Option<String>,
+    name: String,
+    /// 지도의 물체 이름
+    object: Option<String>,
     sc: sim::Scene,
     model: Result<phys::Model, String>,
     ready: Vec<Result<Ready, String>>,
+}
+
+/// 잴 것 하나: 장면 파일(첫 물체를 집는다) 또는 지도의 물체 하나
+struct Job {
+    file: PathBuf,
+    id: Option<u64>,
+}
+impl Job {
+    /// 집을 물체가 맨 앞인 물체들과 그 물리 장면
+    fn load(&self) -> Result<(Vec<Obj>, sim::Scene), String> {
+        let mut objs = crate::rl::map(&self.file)?;
+        let Some(id) = self.id else { return Ok((objs, sim::load_scene(&self.file)?)) };
+        objs.sort_by_key(|o| o.id != id);
+        let sc = trial::world(&objs, id)?;
+        Ok((objs, sc))
+    }
+    fn name(&self) -> String {
+        // 지도 폴더는 흔히 <기록>/map 이다
+        let f = if self.file.ends_with("map") { self.file.parent().unwrap_or(&self.file) } else { &self.file };
+        f.file_stem().map_or(String::new(), |s| s.to_string_lossy().into_owned())
+    }
+}
+/// 지도에서 집을 만한 물체: 메시가 있고 집게에 들어가는 폭, 책상 위로 이만큼(m) 넘게 솟았고 정책이나 옮기기가 닿을 거리
+const TALL: f64 = 0.012;
+const WIDE: f64 = 0.060;
+const NEAR: (f64, f64) = (0.10, 0.45);
+fn jobs(file: &Path) -> Result<Vec<Job>, String> {
+    if file.is_file() {
+        return Ok(vec![Job { file: file.into(), id: None }]);
+    }
+    let ok = |o: &Obj| !o.tris.is_empty() && o.wid < WIDE && o.top - kin::DESK_Z > TALL && (NEAR.0..NEAR.1).contains(&o.c[0].hypot(o.c[1]));
+    Ok(crate::rl::map(file)?.iter().filter(|o| ok(o)).map(|o| Job { file: file.into(), id: Some(o.id) }).collect())
 }
 
 /// 켜기 전 규칙을 다 거친 정책 하나
@@ -60,8 +94,18 @@ struct Ready {
     /// 정책을 켜기 전에 가는 길
     ways: Vec<crate::moveto::Way>,
     told: Vec<String>,
+    /// `rl on` 이 켜기 전에 거절하는 까닭
+    refused: Option<String>,
     /// 놓을 물체(장면 번호)
     onto: Option<usize>,
+}
+
+/// 집을 물체에 닿는다는 까닭의 물체 이름을 `O0 ` 으로([`rule`] 이 대상으로 읽는다). 지도에서는 옆 물체의 번호가 0 일 수도 있다
+fn mark(why: &str) -> String {
+    match why.split_once(" would hit ") {
+        Some((part, rest)) => format!("{part} would hit O0 target on{}", rest.rsplit_once(" on").map_or("", |x| x.1)),
+        None => why.into(),
+    }
 }
 
 /// 까닭에서 자리 · 이름을 뺀 규칙 이름
@@ -77,23 +121,24 @@ fn rule(why: &str) -> String {
     out.join(" ")
 }
 
-fn stage(c: &Common, scene: &Path) -> Result<Stage, String> {
-    let objs = crate::rl::map(scene)?;
+fn stage(c: &Common, job: &Job) -> Result<Stage, String> {
+    let (objs, sc) = job.load()?;
     let ready: Vec<_> = c.nets.iter().map(|n| ready(c, &n.1, &objs)).collect();
-    let sc = sim::load_scene(scene)?;
     // 물체가 자리 잡은 상태는 모델에 남는다: 판마다 다시 재지 않게 여기서 한 번
     let model = if ready.iter().any(Result::is_ok) {
         phys::Model::new(c.robot_xml, &sc).and_then(|m| phys::PhysScene::new(&m, &kin::model_from_ticks(&c.off, &crate::source::REST)).map(drop).map(|_| m))
     } else {
         Err(String::new())
     };
-    Ok(Stage { name: scene.file_stem().map(|s| s.to_string_lossy().into_owned()), sc, model, ready })
+    let object = job.id.and_then(|_| objs.first()).map(|o| format!("O{} {}", o.id, o.name));
+    Ok(Stage { name: job.name(), object, sc, model, ready })
 }
 
 fn ready(c: &Common, net: &[u8], objs: &[crate::act::Obj]) -> Result<Ready, String> {
     let id = objs.first().ok_or("no object in the scene")?.id;
     let mut told: Vec<String> = vec![];
-    let mut p = crate::rlpick::Pick::new(net, c.robot.clone(), c.vol.clone(), objs, id)?;
+    let new = if c.place.is_some() { crate::rlpick::Pick::new } else { crate::rlpick::Pick::wide };
+    let mut p = new(net, c.robot.clone(), c.vol.clone(), objs, id)?;
 
     // 놓기: 장면의 둘째 물체 위에
     let onto = match c.place {
@@ -105,38 +150,30 @@ fn ready(c: &Common, net: &[u8], objs: &[crate::act::Obj]) -> Result<Ready, Stri
         None => None,
     };
 
-    // 켜기 전 규칙: `rl on` 과 같은 두 길을 미리 돌려 보고 길을 검사한다
+    // 켜기 전 규칙: `rl on` 과 같은 코드가 길을 고른다
     let mut check = Check::new(p.robot(), c.robot_xml, objs)?;
     check.target(id);
     let start = crate::source::REST;
-    let home = ("home", ticks(p.robot(), &crate::rlpick::HOME));
-    let from = model_q(p.robot(), &home.1);
-    let (r, path) = crate::rl::rehearse(&mut p, from, c.secs);
-    if r["ok"] != true {
-        told.push(format!("rehearsal: {}", rule(r["why"].as_str().unwrap_or(""))));
+    let robot = p.robot().clone();
+    let tries = crate::rl::to_home(&mut check, &robot, &start);
+    let (plan, ways) = crate::rl::choose(&mut p, &mut check, tries, &start, c.secs, |_, _, _, _| Ok(()))?;
+    let (plan, ways) = if onto.is_none() { crate::rl::ask_physics(&mut p, &mut check, c.robot_xml, objs, id, &start, c.secs, (plan, ways)) } else { (plan, ways) };
+    let on_target = plan["target"] == true;
+    let why = |k: &str| plan[k].as_str().map(|w| rule(&if on_target { mark(w) } else { w.replace(" hit O0 ", " hit O ") }));
+    if plan["rehearsal"].is_string() {
+        told.push("rehearsal: did not hold it".into());
     }
-    let mut tries = crate::rl::climbs_clear(&mut check, p.robot(), &start);
-    tries.iter_mut().for_each(|w| w.push(home));
-    let mut ways = tries[0].clone();
-    let mut no = None;
-    for w in tries {
-        let mut full = vec![("start", start)];
-        full.extend(&w);
-        full.extend(path.iter().step_by(4).chain(path.last()).map(|q| (crate::rl::POLICY, *q)));
-        let c = check.path(p.robot(), &full, json!({"ok": true}));
-        if c["ok"] == true {
-            (ways, no) = (w, None);
-            break;
-        }
-        no.get_or_insert(rule(c["why"].as_str().unwrap_or("")));
+    if let Some(w) = plan["touches"].as_str() {
+        told.push(format!("{} (goes on)", rule(&if plan["physics"].is_null() { mark(w) } else { w.replace(" hit O0 ", " hit O ") })));
     }
-    told.extend(no);
-    Ok(Ready { p, ways, told, onto })
+    let refused = if plan["ok"] == true { None } else { why("why") };
+    told.extend(refused.clone());
+    Ok(Ready { p, ways, told, refused, onto })
 }
 
 /// 한 판: 물리의 팔이 쉬는 자세에서 집기 시작 자세로, 이어서 정책
 fn one(c: &Common, st: &Stage, weights: usize, near: usize) -> Result<Value, String> {
-    let Ready { mut p, ways, mut told, onto } = st.ready[weights].clone()?;
+    let Ready { mut p, ways, mut told, refused, onto } = st.ready[weights].clone()?;
     let (sc, secs, off) = (&st.sc, c.secs, c.off);
     let model = st.model.as_ref().map_err(Clone::clone)?;
     let q0 = kin::model_from_ticks(&off, &crate::source::REST);
@@ -230,11 +267,11 @@ fn one(c: &Common, st: &Stage, weights: usize, near: usize) -> Result<Value, Str
     let at = |k: usize| { let c = sc.objs[k].center; ps.where_is(k, c) };
     let off = onto.map(|k| { let (a, b) = (at(0), at(k)); (a[0] - b[0]).hypot(a[1] - b[1]) });
     let put = off.is_some_and(|d| d < crate::rlpick::PLACE_R) && ps.rise(0) > 0.5 * onto.map_or(0.0, |k| sc.objs[k].extent[2]) && !arm.holds();
-    let hit = (1..n).filter(|i| Some(*i) != onto).map(|i| ps.moved(i)).fold(0.0, f64::max);
+    let (hit, who) = struck(&ps, sc, onto);
     let mm = |x: f64| (x * 1e3).round();
     motion::CLOCK.set(None);
-    Ok(json!({"scene": st.name, "weights": c.nets[weights].0, "near": near, "lifted": if onto.is_some() { put } else { ps.rise(0) > UP }, "picked": placing.is_some() || onto.is_none() && done.is_some(), "off_mm": off.map(mm), "rise_mm": mm(ps.rise(0)),
-        "s": done, "hit_mm": mm(hit), "pushed_before_mm": mm(before), "beside_before_mm": mm(beside), "hit": hit > HIT, "rules": told}))
+    Ok(json!({"scene": st.name, "object": st.object, "refused": refused, "weights": c.nets[weights].0, "near": near, "lifted": if onto.is_some() { put } else { ps.rise(0) > UP }, "picked": placing.is_some() || onto.is_none() && done.is_some(), "off_mm": off.map(mm), "rise_mm": mm(ps.rise(0)),
+        "s": done, "hit_mm": mm(hit), "pushed_before_mm": mm(before), "beside_before_mm": mm(beside), "hit": hit > HIT, "hit_object": who, "rules": told}))
 }
 
 /// 할 일: 차린 장면의 판이 먼저고, 없으면 다음 장면을 차린다(한꺼번에 차려 둔 장면이 스레드 수를 넘지 않는다)
@@ -258,15 +295,19 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     let nets = files.iter().map(|f| Ok((f.file_stem().unwrap_or_default().to_string_lossy().into_owned(), std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?))).collect::<Result<Vec<_>, String>>()?;
     let place = if v.iter().any(|a| a == "--place") { Some(std::fs::read(kin::find_data("rl/place.bin")?).map_err(|e| e.to_string())?) } else { None };
     let place = place.as_deref();
-    let mut scenes: Vec<PathBuf> = v[2..].iter().filter(|a| a.ends_with(".txt")).map(PathBuf::from).collect();
+    let mut scenes: Vec<PathBuf> = v[2..].iter().map(PathBuf::from).filter(|a| a.extension().is_some_and(|e| e == "txt") || a.join("view.json").is_file()).collect();
     scenes.sort();
     if scenes.is_empty() {
-        return Err("rl bench needs scene files (arm/scenes/*.txt)".into());
+        return Err("rl bench needs scene files (arm/scenes/*.txt) or map folders (data/memory/*)".into());
     }
     if v.iter().any(|a| a == "--choose") {
         return crate::choose::bench(&scenes, &nets[0].1, robot_xml, near.max(1), val("--out").first().copied());
     }
     let t0 = std::time::Instant::now();
+    let scenes: Vec<Job> = scenes.iter().map(|s| jobs(s)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect();
+    if v.iter().any(|a| a == "--move") {
+        return moves(&scenes, robot_xml, val("--out").first().copied());
+    }
     let c = Common::new(&nets, place, robot_xml, secs)?;
     // 모델 파일은 디스크에 남는다: 여러 스레드가 한꺼번에 만들지 않게 먼저 한 번
     crate::moveto::pp::model_file(robot_xml, Path::new("data/cache"))?;
@@ -325,7 +366,7 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<Value, String> {
             }
         }
         let rules: BTreeMap<&str, Value> = rules.into_iter().map(|(k, (n, ok))| (k, json!({"said_no": n, "but_lifted": ok}))).collect();
-        (n.as_str(), json!({"tried": mine.len(), "picked": mine.iter().filter(|r| r["picked"] == true).count(), "lifted": up, "rules": rules}))
+        (n.as_str(), json!({"tried": mine.len(), "refused": tally(&mine), "picked": mine.iter().filter(|r| r["picked"] == true).count(), "lifted": up, "rules": rules}))
     }).collect();
     let mut r = json!({"ok": errors.is_empty(), "wall_s": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0, "policies": per, "errors": errors});
     // 돌지 못한 판이 있으면 수를 다른 결과와 견줄 수 없다
@@ -334,6 +375,71 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         r["why"] = json!(format!("{n} of {} runs could not start (errors); the counts are only of the others", n + good.len()));
     }
     Ok(r)
+}
+
+/// 거절한 까닭마다: 거절한 판, 그 가운데 물리에서는 옆 물체를 치지 않고 된 판
+fn tally(rows: &[&Value]) -> Value {
+    let mut t: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for r in rows {
+        if let Some(w) = r["refused"].as_str() {
+            let e = t.entry(w).or_default();
+            (e.0, e.1) = (e.0 + 1, e.1 + usize::from(r["lifted"] == true && r["hit"] != true));
+        }
+    }
+    json!(t.into_iter().map(|(k, (n, ok))| (k, json!({"said_no": n, "but_worked": ok}))).collect::<BTreeMap<_, _>>())
+}
+
+/// 옮길 곳: 물체가 제 크기로 들어가는 빈 자리 가운데 고르게 몇 군데
+const GOALS: usize = 2;
+fn goals(objs: &[Obj]) -> Vec<[f64; 2]> {
+    let half = |o: &Obj| o.len.hypot(o.wid) / 2.0;
+    let mut free = vec![];
+    for a in (-75..=75).step_by(15) {
+        for r in [0.18, 0.22, 0.26, 0.30] {
+            let (s, c) = f64::from(a).to_radians().sin_cos();
+            let p = [r * c, r * s];
+            // 둘레 물체의 점마다 잰다: 지도의 종이띠나 줄은 상자로 보면 책상을 다 덮는다
+            let near = |b: &Obj| b.tris.iter().flatten().any(|q| (q[0] - p[0]).hypot(q[1] - p[1]) < half(&objs[0]) + 0.015);
+            if (objs[0].c[0] - p[0]).hypot(objs[0].c[1] - p[1]) > 0.06 && !objs[1..].iter().any(near) {
+                free.push(p);
+            }
+        }
+    }
+    (0..GOALS.min(free.len())).map(|k| free[(2 * k + 1) * free.len() / (2 * GOALS.min(free.len()))]).collect()
+}
+
+/// `--move`: 지도의 물체마다 빈 자리로 `pam-arm move` 를 계획하고, 거절했어도 가장 나은 계획을 물리에서 끝까지 해 본다.
+/// 된 것 = 놓을 자리 3 cm 안에 놓였고 옆 물체가 [`HIT`] 넘게 움직이지 않았다
+fn moves(list: &[Job], robot_xml: &Path, out: Option<&String>) -> Result<Value, String> {
+    let mut robot = kin::load(robot_xml)?;
+    robot.apply_calib(&crate::calib::default_path())?;
+    let off = robot.joint_offset;
+    let mm = |x: f64| (x * 1e3).round();
+    let rows: Vec<Vec<Value>> = {
+        use rayon::prelude::*;
+        list.par_iter().map(|job| -> Result<Vec<Value>, String> {
+            let (objs, sc) = job.load()?;
+            let id = job.id.unwrap_or(objs.first().ok_or("no object in the scene")?.id);
+            let model = phys::Model::new(robot_xml, &sc)?;
+            goals(&objs).into_iter().map(|to| {
+                let (why, ways) = crate::moveto::try_plan(&job.file, id, to, robot_xml);
+                let mut r = json!({"scene": job.name(), "object": format!("O{} {}", id, objs[0].name), "weights": "move", "to_mm": to.map(mm), "refused": why.as_deref().map(rule), "why": why, "lifted": false});
+                let Some(w) = ways else { return Ok(r) };
+                let t = trial::carry(&model, &sc, &crate::source::REST, off, [0.0; 2], &w, objs[0].c, to)?;
+                (r["stopped"], r["off_mm"], r["hit_mm"], r["hit"]) = (json!(t.stopped), json!(mm(t.off)), json!(mm(t.hit.0)), json!(t.hit.0 > HIT));
+                (r["hit_object"], r["lifted"]) = (json!(t.hit.1), json!(t.there()));
+                Ok(r)
+            }).collect()
+        }).collect::<Result<Vec<_>, _>>()?
+    };
+    let rows: Vec<Value> = rows.into_iter().flatten().collect();
+    if let Some(f) = out {
+        std::fs::write(f, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).map_err(|e| format!("{f}: {e}"))?;
+    }
+    let all: Vec<&Value> = rows.iter().collect();
+    let good = |r: &&&Value| r["lifted"] == true && r["hit"] != true;
+    let said: Vec<&Value> = rows.iter().filter(|r| r["refused"].is_null()).collect();
+    Ok(json!({"ok": true, "tried": rows.len(), "worked": all.iter().filter(good).count(), "planned": said.len(), "planned_and_worked": said.iter().filter(good).count(), "refused": tally(&all)}))
 }
 
 #[cfg(test)]
@@ -357,15 +463,28 @@ mod tests {
         // 면은 바깥이 앞이다: 뒤집히면 정책이 두께를 못 보고 물체를 피한다
         let vol: f64 = crate::rl::map(&scene).unwrap()[0].tris.iter().map(|t| kin::dot(t[0], kin::cross(t[1], t[2])) / 6.0).sum();
         assert!((vol - 0.04 * 0.04 * 0.06).abs() < 1e-9, "{vol}");
+        let job = Job { file: scene.clone(), id: None };
         let nets = [("pick".to_string(), std::fs::read(kin::find_data("rl/pick.bin").unwrap()).unwrap())];
         let xml = crate::calib::real_xml();
         let c = Common::new(&nets, None, &xml, 6.0).unwrap();
-        let st = stage(&c, &scene).unwrap();
+        let st = stage(&c, &job).unwrap();
         let r = one(&c, &st, 0, 1).unwrap();
         assert_eq!(r["lifted"], true, "{r}");
         // 같은 장면을 함께 쓰는 판도, 새로 차린 판도 같다
         assert_eq!(r, one(&c, &st, 0, 1).unwrap());
-        assert_eq!(r, one(&c, &stage(&c, &scene).unwrap(), 0, 1).unwrap());
+        assert_eq!(r, one(&c, &stage(&c, &job).unwrap(), 0, 1).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `--move` 는 계획한 길을 물리에서 끝까지 해 본다: 빈 책상의 상자는 두 자리 모두로 옮겨진다
+    #[test]
+    fn moves_a_box_to_free_places() {
+        let dir = std::env::temp_dir().join(format!("pam_rlmove_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene = dir.join("box.txt");
+        std::fs::write(&scene, "box 0.24 0.0 0.0 0.04 0.03 0.05 200 40 40\n").unwrap();
+        let r = moves(&[Job { file: scene, id: None }], &crate::calib::real_xml(), None).unwrap();
+        assert!(r["tried"] == GOALS && r["planned"] == GOALS && r["planned_and_worked"] == GOALS, "{r}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

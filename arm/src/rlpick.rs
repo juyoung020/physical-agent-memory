@@ -15,6 +15,9 @@ pub(crate) const HOME: [f64; 6] = [0.0, -0.9, 0.6, 1.3, 0.0, 0.6];
 /// 학습은 15–30 cm, 앞 ±49° 에서만 했지만 거기서 끊으면 되는 것을 거절한다(실물 2026-12-25: 331 mm 의 테이프)
 const REACH: (f64, f64) = (0.12, 0.42);
 const SIDE: f64 = 1.66;
+/// 그 밖이라도 이 안이면 물리에서 해 보고 정할 수 있다([`Pick::wide`]). 더 먼 것은 손이 닿지 않는다
+const WIDE: (f64, f64) = (0.08, 0.47);
+const WIDE_SIDE: f64 = 2.1;
 /// 지시문의 유사도: 학습 범위의 가운데 값(집기 · 놓기, 고른 물체, 나머지)
 const COS_ACT: [f64; 2] = [0.94, 0.84];
 const COS: f64 = 0.095;
@@ -100,6 +103,12 @@ pub(crate) struct Pick {
     /// 관절마다 밀어도 안 움직인 칸 수
     stuck: [u32; 5],
     skip: Vec<V3>,
+    /// 닿은 둘레 물체(`others` 번호, `told` 가 Some 일 때만 모은다)
+    pub(crate) met: Vec<usize>,
+    /// 지도의 자리에 들어가도 밀지 않는다고 물리가 본 둘레 물체(`others` 번호): 닿아도 서지 않는다
+    pub(crate) pass: Vec<usize>,
+    /// 물체가 잰 범위 밖이라는 까닭
+    pub(crate) far: Option<String>,
     onto: Option<Onto>,
     /// 칸마다 신경망이 받은 것과 낸 것을 적을 곳(`rl on --obs`)
     log: Option<std::sync::Arc<std::fs::File>>,
@@ -118,16 +127,26 @@ impl Pick {
         }
     }
     pub(crate) fn new(net: &[u8], robot: Robot, vol: kin::ArmVolume, objs: &[Obj], id: u64) -> Result<Pick, String> {
+        let p = Pick::wide(net, robot, vol, objs, id)?;
+        match p.far.clone() {
+            Some(why) => Err(why),
+            None => Ok(p),
+        }
+    }
+    /// 잰 범위 밖의 물체도 받는다: 그때는 `far` 에 까닭이 남고, 켜기 전에 물리에서 해 봐야 한다
+    pub(crate) fn wide(net: &[u8], robot: Robot, vol: kin::ArmVolume, objs: &[Obj], id: u64) -> Result<Pick, String> {
         let shape = |o: &Obj, cos| Shape::from_tris(&o.tris, cos);
         let o = objs.iter().find(|o| o.id == id).ok_or("no such object")?;
         let t = shape(o, COS).ok_or("the map has no mesh of this object yet: look at it once more")?;
         let (r, a) = (t.p[0].hypot(t.p[1]), t.p[1].atan2(t.p[0]));
-        if r < REACH.0 || r > REACH.1 || a.abs() > SIDE {
-            return Err(format!("the object is {:.0} mm away at {:.0}°; pick reaches {:.0} to {:.0} mm within {:.0}°", r * 1e3, a.to_degrees(), REACH.0 * 1e3, REACH.1 * 1e3, SIDE.to_degrees()));
+        let out = |(lo, hi): (f64, f64), side: f64| r < lo || r > hi || a.abs() > side;
+        let far = out(REACH, SIDE).then(|| format!("the object is {:.0} mm away at {:.0}°; pick reaches {:.0} to {:.0} mm within {:.0}°", r * 1e3, a.to_degrees(), REACH.0 * 1e3, REACH.1 * 1e3, SIDE.to_degrees()));
+        if let Some(why) = far.as_ref().filter(|_| out(WIDE, WIDE_SIDE)) {
+            return Err(why.clone());
         }
         let others = objs.iter().filter(|o| o.id != id).filter_map(|o| shape(o, COS_REST)).collect();
         let tris = o.tris.iter().map(|f| f.map(|v| sub(v, t.p))).collect();
-        Ok(Pick { net: Net::read(net)?.into(), robot, vol, from: (t.p, t.r), t, tris, slid: [0.0; 3], others, goal: HOME, last: [0.0; 6], rel: None, was: Default::default(), kept: None, up: 0, up_at: 0.0, pinch: None, empty: 0, low_grip: f64::MAX, stuck: [0; 5], skip: vec![], onto: None, log: None, told: None })
+        Ok(Pick { net: Net::read(net)?.into(), robot, vol, from: (t.p, t.r), t, tris, slid: [0.0; 3], others, goal: HOME, last: [0.0; 6], rel: None, was: Default::default(), kept: None, up: 0, up_at: 0.0, pinch: None, empty: 0, low_grip: f64::MAX, stuck: [0; 5], skip: vec![], met: vec![], pass: vec![], far, onto: None, log: None, told: None })
     }
     /// 든 뒤 물체 `on` 위에 놓을 것이다
     pub(crate) fn then_place(&mut self, net: &[u8], objs: &[Obj], id: u64, on: u64) -> Result<(), String> {
@@ -164,10 +183,11 @@ impl Pick {
         let d = d[0].hypot(d[1]);
         Some(if d < PLACE_R { Step::Done } else { Step::Stop(format!("the object was let go {:.0} mm beside the middle of the other one", d * 1e3)) })
     }
-    fn touching(&self, q: &[f64; 6]) -> Vec<V3> {
+    /// 팔이 들어간 둘레 물체의 점들(번호와 함께)
+    fn touching(&self, q: &[f64; 6]) -> Vec<(usize, V3)> {
         let a = self.vol.at(&self.robot, q);
         let on = self.placing();
-        self.others.iter().enumerate().filter(|(i, _)| Some(*i) != on).flat_map(|(_, o)| o.far.iter().map(move |g| add(o.p, mv(&o.r, [g.0[0], g.0[1], g.0[2]])))).filter(|p| a.contains(*p)).collect()
+        self.others.iter().enumerate().filter(|(i, _)| Some(*i) != on && !self.pass.contains(i)).flat_map(|(i, o)| o.far.iter().map(move |g| (i, add(o.p, mv(&o.r, [g.0[0], g.0[1], g.0[2]]))))).filter(|p| a.contains(p.1)).collect()
     }
     fn points(&self) -> impl Iterator<Item = V3> + '_ {
         self.t.far.iter().map(|g| add(self.t.p, mv(&self.t.r, [g.0[0], g.0[1], g.0[2]])))
@@ -246,14 +266,17 @@ impl Policy for Pick {
             (self.rel, self.slid, (self.t.p, self.t.r)) = (None, [0.0; 3], self.from);
         }
         self.was.clear();
-        self.skip = self.touching(q);
+        self.skip = self.touching(q).into_iter().map(|p| p.1).collect();
     }
     fn step(&mut self, q: &[f64; 6], qd: &[f64; 6], hold: bool) -> Step {
         // 물려고 집게를 끝까지 닫는 동안 닿은 것은 넘긴다: 손은 이미 거기 있고 남은 것은 드는 것이다. 실물에서 테이프 벽을 문 채 옆 종이 때문에 섰다(2026-12-25)
         let near = self.touching(q);
         if self.rel.is_none() && self.goal[5] <= JAW.0 {
-            self.skip.extend(near);
-        } else if let Some(p) = near.into_iter().find(|p| !self.skip.contains(p)) {
+            self.skip.extend(near.into_iter().map(|p| p.1));
+        } else if let Some((i, p)) = near.into_iter().find(|p| !self.skip.contains(&p.1)) {
+            if self.told.is_some() {
+                self.met.push(i);
+            }
             if let Some(s) = self.halt(format!("the arm came to an object at ({:.0}, {:.0}) mm", p[0] * 1e3, p[1] * 1e3)) {
                 return s;
             }

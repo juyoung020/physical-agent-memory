@@ -951,6 +951,8 @@ pub struct PhysScene<'m> {
     geom_obj: HashMap<usize, usize>,
     desk: usize,
     pads: [usize; 2],
+    /// 손목 카메라
+    camera: Option<usize>,
     /// 집게 몸체(고정 턱): 미끄럼은 이 틀에서 본 물체 자세로 잰다
     grip_body: usize,
     /// 자리 잡은 자세(위치 · 회전 행렬)
@@ -991,9 +993,10 @@ impl<'m> PhysScene<'m> {
             }
         }
         let desk = w.id(Kind::Geom, "desk").ok_or("책상 geom")?;
+        let camera = w.id(Kind::Geom, "d435_box");
         let pads = [w.id(Kind::Geom, "fixed_jaw_pad").ok_or("fixed_jaw_pad 없음")?, w.id(Kind::Geom, "moving_jaw_pad").ok_or("moving_jaw_pad 없음")?];
         let grip_body = w.id(Kind::Body, "gripper").ok_or("gripper 몸체 없음")?;
-        let mut ps = PhysScene { servo: m.servo(q0), w, m, idx, obj_body, obj_q, geom_obj, desk, pads, grip_body, rest: vec![], warnings: 0, settled: None, grip_held: None, shift };
+        let mut ps = PhysScene { servo: m.servo(q0), w, m, idx, obj_body, obj_q, geom_obj, desk, pads, camera, grip_body, rest: vec![], warnings: 0, settled: None, grip_held: None, shift };
         ps.restart(q0);
         Ok(ps)
     }
@@ -1137,6 +1140,15 @@ impl<'m> PhysScene<'m> {
             Joint::Slide(s) => Some(Slid { at: self.w.qpos()[self.obj_q[i]?], range: s.range }),
             _ => None,
         }
+    }
+
+    /// 지금 손목 카메라가 닿은 옆 물체, 또는 팔 어디든 닿은 옆 물체 가운데 `keep` 에 있는 것. 집는 물체(0 번)는 보지 않는다
+    pub fn bumps(&self, keep: &[usize]) -> Option<usize> {
+        self.w.contacts().iter().find_map(|c| {
+            let [a, b] = c.geom;
+            let (o, g) = match (self.geom_obj.get(&a), self.geom_obj.get(&b)) { (Some(o), None) => (*o, b), (None, Some(o)) => (*o, a), _ => return None };
+            (o != 0 && g != self.desk && (Some(g) == self.camera || keep.contains(&o))).then_some(o)
+        })
     }
 
     /// 물체에 닿은 팔의 자리: (물체, 고정 패드 0 · 움직이는 패드 1 · 다른 데 2)

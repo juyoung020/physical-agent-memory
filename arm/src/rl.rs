@@ -19,14 +19,15 @@ pam-arm rl off       turn the running policy off: the arm stops where it is and 
 pam-arm rl back      put the object the last pick holds down where it was grasped: back along the way it was lifted, open, up again
 pam-arm rl status    which policy runs, on what, and how the last one ended; after a pick also whether the object is still in the jaws (holding)
 
-pam-arm rl bench <scene.txt> … [--weights <file>] … [--near <n>] [--place] [--secs s] [--out <jsonl>]
+pam-arm rl bench <scene.txt | map folder> … [--weights <file>] … [--near <n>] [--place] [--secs s] [--out <jsonl>]
     no arm: picks the first object of every scene in the physics, many at once and without waiting, and counts for every refusing or stopping rule
     how often it said no and how often the object was lifted all the same (docs/rl.md, Measuring a policy and its rules)
+    a map folder: every object of the map that could be picked, with the map's meshes as the physics. --move: the same for pam-arm move, to two free places per object
     --choose: how often `pam-arm seq` lifts the object the way it chooses, against the policy alone, in --near <n> worlds it did not choose in
 
   Turns a learned policy on for one object and answers in one JSON line when it is off again (reached, time over, rl off, or stopped for safety).
   focus: turns the wrist camera to the object and stops with it in the middle of the picture at a distance that fits its size. The jaws do not move.
-  pick: grasps the object and lifts it 5 cm (15 to 30 cm from the base, within 49 degrees of straight ahead; the object needs a mesh). The arm keeps holding it afterwards.
+  pick: grasps the object and lifts it 5 cm (12 to 42 cm from the base, within 95 degrees of straight ahead; the object needs a mesh). The arm keeps holding it afterwards.
     When the jaws close on nothing, the time runs out or the object slips, the arm looks at the object again and tries again where the map then has it, 3 tries in all (--tries).
     The answer has hold, grip_ticks and max_load (the highest load of each joint, 1000 = all it can give).
   place: picks the object as above, then a second policy sets it down on the object given by --on. Between the two the arm stands still and the way from there is checked;
@@ -34,6 +35,8 @@ pam-arm rl bench <scene.txt> … [--weights <file>] … [--near <n>] [--place] [
   --obs writes what the network got and gave at every step (pick and place, 50 lines a second, JSON).
   Without --go: runs the policy on the arm model only and says whether it would stay clear of the objects. rehearsal: did not hold it = the model without
     physics did not close on the object; that is no reason to refuse and --go tries it.
+    pick: when the arm would touch something or the object is outside those distances, the pick is run four times in the physics and refused only if fewer than three lift it
+    without moving anything else (plan.physics).
   With --go the real arm moves (default 127.0.0.1:7755; the twin arm is --arm 127.0.0.1:17755). After it, pam-arm rest puts the arm down.";
 
 /// 제어 주기와 학습 때의 수(시뮬 `src/task.h` · `deskfocus.h` 와 같은 값)
@@ -590,11 +593,15 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     };
     let mut check = Check::new(&robot, robot_xml, &objs)?;
     let tries = if name == "focus" { rises(&mut check, &robot, &start) } else { to_home(&mut check, &robot, &start) };
+    let mut picked = None;
     let mut p: Box<dyn Policy> = if name != "focus" {
         check.touch = check.find(id);
-        let mut p = crate::rlpick::Pick::new(&net, robot, vol, &objs, id)?;
+        let new = if onto.is_some() { crate::rlpick::Pick::new } else { crate::rlpick::Pick::wide };
+        let mut p = new(&net, robot, vol, &objs, id)?;
         if let Some(on) = onto {
             p.then_place(&weights("place")?, &objs, id, on.id)?;
+        } else {
+            picked = Some(p.clone());
         }
         Box::new(p)
     } else {
@@ -611,6 +618,14 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         }
         Ok(())
     })?;
+    let (plan, before) = match picked {
+        Some(mut one) => {
+            let r = ask_physics(&mut one, &mut check, robot_xml, &objs, id, &start, secs, (plan, before));
+            p = Box::new(one);
+            r
+        }
+        None => (plan, before),
+    };
     let head = json!({"policy": name, "object": label, "plan": plan});
     if !go || plan["ok"] != true {
         let mut r = head;
@@ -667,14 +682,14 @@ fn rises(check: &mut Check, robot: &Robot, start: &[f64; 6]) -> Vec<Vec<Way>> {
 }
 
 /// [`rises`] 뒤에 집기 학습이 시작한 자세로
-fn to_home(check: &mut Check, robot: &Robot, start: &[f64; 6]) -> Vec<Vec<Way>> {
+pub(crate) fn to_home(check: &mut Check, robot: &Robot, start: &[f64; 6]) -> Vec<Vec<Way>> {
     let home = ("home", ticks(robot, &crate::rlpick::HOME));
     rises(check, robot, start).into_iter().map(|w| w.into_iter().chain([home]).collect()).collect()
 }
 
 /// 길 후보마다 끝에서 정책을 미리 돌려 보고 길 전체를 검사해 처음 되는 것. 답: 검사의 답과 고른 길.
 /// also = 되는 길을 찾은 뒤 더 볼 것(미리 돌린 끝 자세와 검사의 답을 받아 답을 고친다)
-fn choose(p: &mut dyn Policy, check: &mut Check, tries: Vec<Vec<Way>>, start: &[f64; 6], secs: f64, mut also: impl FnMut(&mut dyn Policy, &mut Check, &[f64; 6], &mut Value) -> Result<(), String>) -> Result<(Value, Vec<Way>), String> {
+pub(crate) fn choose(p: &mut dyn Policy, check: &mut Check, tries: Vec<Vec<Way>>, start: &[f64; 6], secs: f64, mut also: impl FnMut(&mut dyn Policy, &mut Check, &[f64; 6], &mut Value) -> Result<(), String>) -> Result<(Value, Vec<Way>), String> {
     let (mut plan, mut before) = (Value::Null, vec![]);
     // 같은 자세에서는 한 번만 돌려 본다
     let mut done: Option<([f64; 6], (Value, Vec<[f64; 6]>))> = None;
@@ -711,6 +726,40 @@ fn choose(p: &mut dyn Policy, check: &mut Check, tries: Vec<Vec<Way>>, start: &[
         }
     }
     Ok((plan, before))
+}
+
+/// 정책이 움직이는 동안 닿는다고 막힌 집기는 물리에서 해 보고 정한다. 지도의 물체는 실제보다 크고 서로 겹치며 미리 돌리기에는 막는 힘이 없어,
+/// 닿는다고 나와도 아무것도 밀지 않고 드는 것이 있다. 잰 범위 밖의 물체(`Pick::far`)도 그렇게 정한다. 네 판 가운데 셋이 그러면 켠다. 켜기 전의 길이 막힌 것은 그대로 거절한다
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ask_physics(p: &mut crate::rlpick::Pick, check: &mut Check, robot_xml: &Path, objs: &[Obj], id: u64, start: &[f64; 6], secs: f64, (mut plan, before): (Value, Vec<Way>)) -> (Value, Vec<Way>) {
+    if let Some(far) = p.far.clone().filter(|_| plan["ok"] == true) {
+        plan = json!({"ok": false, "why": far});
+    }
+    let why = plan["why"].as_str().unwrap_or("").to_string();
+    // 미리 돌리기가 스스로 섰거나("segment" 없음), 막힌 구간이 정책의 것
+    if plan["ok"] == true || !(plan["segment"].is_null() || why.contains(&format!(" on {POLICY} ("))) {
+        return (plan, before);
+    }
+    let robot = p.robot().clone();
+    let free = to_home(check, &robot, start).into_iter().find(|w| {
+        let r = check.path(&robot, &[&[("start", *start)], &w[..]].concat(), json!({"ok": true}));
+        r["ok"] == true || brushes(&r)
+    });
+    let Some(way) = free else { return (plan, before) };
+    match crate::trial::tries(p, objs, id, start, &way, robot_xml, secs) {
+        Ok(t) if 4 * t.ok >= 3 * t.of => {
+            p.pass = t.met;
+            (json!({"ok": true, "touches": why, "physics": format!("lifted without moving anything else in {} of {} tries", t.ok, t.of)}), way)
+        }
+        Ok(t) => {
+            plan["physics"] = json!(format!("{} of {} tries worked: {}", t.ok, t.of, t.why.unwrap_or_default()));
+            (plan, before)
+        }
+        Err(e) => {
+            plan["physics"] = json!(e);
+            (plan, before)
+        }
+    }
 }
 
 /// 쥔 물체를 놓는 정책을 자세 at(틱)에서 미리 돌려 보고 길을 검사한다. 쥔 물체 자체가 둘레에 닿는지는 보지 않는다

@@ -684,6 +684,22 @@ struct After {
     stay: bool,
     /// 빈 곳을 쥐면 다시 해 볼 것임: 쉬러 가지 않고 집으려던 자리를 바라본 채 선다(답에 "looking")
     again: bool,
+    /// `rl bench --move`: 계획만 하고 답에 길("ways")을 싣는다. 거절해도 가장 덜 부딪히는 것을
+    ways: bool,
+}
+
+/// 쉬는 자세에서 지도 mem 의 물체 id 를 to(m) 로 옮기는 계획: 거절하면 까닭, 그리고 (거절했어도) 가장 나은 길
+pub(crate) fn try_plan(mem: &Path, id: u64, to: [f64; 2], robot_xml: &Path) -> (Option<String>, Option<Vec<Way>>) {
+    let s = |x: f64| format!("{:.1}", x * 1e3);
+    // 듣는 팔이 없는 주소: 쉬는 자세에서 시작한다
+    let v: Vec<String> = ["move", &format!("O{id}"), "--to", &s(to[0]), &s(to[1]), "--mem", &mem.to_string_lossy(), "--arm", "127.0.0.1:1"].map(String::from).into();
+    let (why, r) = match job(&v, robot_xml, Path::new("."), After { ways: true, ..Default::default() }, &mut vec![], false, 0) {
+        Ok(r) => (None, r),
+        Err(e) => (Some(e["why"].as_str().unwrap_or("").to_string()), e),
+    };
+    let name = |n: &str| ["up", "hover", "pre", "down", "close", "hold", "lift", "above", "lower", "open", "back"].into_iter().find(|x| *x == n).unwrap_or("go");
+    let ways = r["ways"].as_array().map(|a| a.iter().map(|w| (name(w[0].as_str().unwrap_or("")), std::array::from_fn(|k| w[1][k].as_f64().unwrap_or(0.0)))).collect());
+    (why, ways)
 }
 
 /// 이 명령이 옮긴 물체. 지도는 놓은 장면을 2–4 초 뒤에 싣는다: 그 전에는 놓은 자리의 이것으로 계획한다(기다리지 않게)
@@ -958,6 +974,14 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
         laps.lap("why");
         e["plan_ms"] = json!((t0.elapsed().as_secs_f64() * 1e4).round() / 10.0);
         e["stages_ms"] = Value::Object(laps.ms);
+        if after.ways {
+            // 놓을 자리가 빈 것 가운데 가장 덜 부딪히는 것
+            let bad = |i: usize| place_ok.get(&(plans[i].1["turn_deg"].as_f64().unwrap_or(0.0) as i64)).is_some_and(Option::is_some);
+            let room = |i: usize| res[i].as_ref().map_or(f64::MIN, |r| if r.ok { 0.0 } else { r.min_clearance.min(0.0) - 1e-6 }) - if bad(i) { 1.0 } else { 0.0 };
+            if let Some(i) = (0..plans.len()).max_by(|&a, &b| room(a).total_cmp(&room(b)).then(b.cmp(&a))) {
+                e["ways"] = json!(full(&plans[i].2));
+            }
+        }
         return Err(e);
     };
     let (_, grasp, w) = &plans[i];
@@ -978,6 +1002,9 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     let mut out = json!({"ok": true, "object": format!("O{} {}", o.id, o.name), "shape_from": if o.tris.is_empty() { "points" } else { "mesh" }, "from_mm": from.map(|x| (x * 1e3).round()), "to_mm": to.map(|x| (x * 1e3).round()), "grasp": grasp,
         "clearance_mm": (r.min_clearance * 1e4).round() / 10.0, "closest": format!("{} / {} on {}", r.arm_part, pl.name(r.who), paths[i].1.get(r.segment.max(0) as usize).map_or("", |s| s.as_str())), "shaken_ok": format!("{}/4 (geometric)", shaken[i]), "plans_checked": plans.len(), "start_touching": r.start_overlap, "ignored_neighbours": skipped, "room_mm": pad * 1e3,
         "start": start_from, "motion_s": (total * 10.0).round() / 10.0, "plan_s": (plan_ms / 100.0).round() / 10.0, "plan_ms": plan_ms, "stages_ms": Value::Object(laps.ms)});
+    if after.ways {
+        out["ways"] = json!(full(w));
+    }
     if !go {
         out["note"] = json!("planned only; add --go to move the real arm");
         return Ok(out);
@@ -1132,7 +1159,7 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> i32 {
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 break fail("find", format!("{}: {e}", dir.display()), "run it from the repository folder");
             }
-            let after = After { stay: go && next.is_some(), again: missed + 1 < tries };
+            let after = After { stay: go && next.is_some(), again: missed + 1 < tries, ways: false };
             let mut r = job(&task, &robot_xml, &dir, after, &mut puts, false, 0).unwrap_or_else(|e| e);
             // 계획까지의 실패는 계획 시간, 팔을 움직인 뒤의 실패는 걸린 시간
             if r.get("plan_ms").is_none() {

@@ -105,7 +105,8 @@ Mesh points, nine values each (place × 10 and normal in the gripper frame, thic
 ## Measuring a policy and its rules
 
 ```
-pam-arm rl bench <scene.txt> … [--weights FILE] … [--near N] [--place] [--secs S] [--out FILE.jsonl]
+pam-arm rl bench <scene.txt | map folder> … [--weights FILE] … [--near N] [--place] [--secs S] [--out FILE.jsonl]
+pam-arm rl bench <map folder> … --move [--out FILE.jsonl]
 ```
 
 Runs the pick policy, the motion code of the servo server and the physics of `pam-arm twin` in step on a virtual clock (`arm/src/rlbench.rs`): one pick takes about 0.15 s of CPU time, spread over all threads, instead of 25 s of waiting for each on the twin server. What is the same for every run of a scene is built once and shared by the runs: the physics model with the objects settled, and for each policy the rehearsal and the checked way up. No rule stops anything there. Each is only noted, and after the pick the object has to hang 25 mm up for one more second. The answer counts for every rule how often it said no and how often the object was lifted all the same, so a rule that refuses what works shows itself. When a scene cannot be opened the answer is `ok: false` with the number of missing runs in `why`. `--near N` adds N runs per scene with the object 5 mm and up to 5° off its place on the map. `--place` goes on with `place.bin` and puts the first object of the scene on the second; `lifted` then counts the objects that lie on it, let go, with their middle within 45 mm of its middle.
@@ -128,11 +129,32 @@ How far away and how far to the side the present policies work, 30 picks (24 for
 |---|---|---|---|---|---|---|---|---|
 | lifted, tape · ring · block | 11 · 12 · 22 | 13 · 20 · 24 | 29 · 30 · 28 | 30 · 30 · 24 | 30 · 30 · 24 | 30 · 28 · 15 | 28 · 16 · 6 | 22 · 2 · 0 |
 
-To the side it stays the same up to 90° (108 of 108) and halves at 105°. A box to put the object on may be 14 to 42 cm away and up to 95° to the side. `rl on` refuses only outside 12 to 42 cm and 95° (100° for the box).
+To the side it stays the same up to 90° (108 of 108) and halves at 105°. A box to put the object on may be 14 to 42 cm away and up to 95° to the side. Outside 12 to 42 cm and 95° `rl on pick` first tries the pick in the physics (below), and beyond 47 cm it refuses; the box for `place` has to be within 42 cm and 100°.
 
 The table adds three policies up, the 2 s row two of them. The same scenes on the twin server, without the changed places, end the same way in 141 of 166 runs.
 
 `pick.bin` lifts 294 of the 420 (median 1.46 s), and 784 of 1120 with 16 places per scene; `--place` sets down 179 of 248. With the servo model before it was 302 (1.52 s), 799 and 164: the picks differ by chance.
+
+### Real desks: what is refused and what would work
+
+A map folder (one with a `view.json`) instead of a scene file: the meshes of the map are the physics, and every object with a mesh, narrower than 60 mm, taller than 12 mm and 10 to 45 cm away is one scene. Objects drawn into each other on the map are cut apart first, and one that lies more than half inside the target is left out; otherwise the physics drags both along as one. `refused` in the answer counts for every reason before the start how often `rl on` says no, and how often the pick then works all the same without moving anything else by more than 10 mm (`but_worked`). `--move` does the same for `pam-arm move`, to two free places per object; of a refused move it runs the plan with the least contact.
+
+`rl on pick`, 34 saved maps of the real desk (2026-12-22 to 25), 169 objects, `--near 3` (676 runs). Before is without the physics described below:
+
+| `rl on pick` says no because | before: said no | but worked | now: said no | but worked |
+|---|---|---|---|---|
+| the hand comes to another object in the rehearsal | 316 | 22 | 368 | 3 |
+| a finger pad would hit another object | 128 | 12 | 104 | 3 |
+| the wrist camera would hit another object | 4 | 0 | 8 | 0 |
+| a finger pad would hit the desk | 4 | 0 | 12 | 0 |
+| outside 12 to 42 cm or 95° | 76 | not tried | 8 | 0 |
+| all | 528 | 34 of the 452 tried | 500 | 6 |
+
+The 76 runs outside the distances are spread over the other rows now, and none of them works. Of what `rl on pick` accepts, 65 of 148 worked before and 92 of 176 do now.
+
+What touches on the arm model alone often does not in the physics: objects on the map are larger than they are and overlap, and the model has nothing that stops the arm. So the model's word for a contact while the policy is at work is not enough. `rl on pick` runs the pick from where the arm stands four times in the physics, the object 5 mm off its place to four sides, and goes on when three lift it without moving anything else (`physics` in the answer; the objects it came to in those runs do not stop it on the way). In these runs the wrist camera may touch nothing but the target, and nothing may touch an object that stands more than 15 cm over the desk (a monitor, a lamp), moved or not. A contact on the way up, before the policy, still refuses.
+
+The desk rule (a finger pad more than 10 mm inside the desk on the arm model) said no to one object of these maps, a cable that the policy does not lift in the physics either. The bottom of a map mesh 20 to 40 cm away is 5 to 6 mm above the desk (median; more than 10 mm for a quarter of the objects). That does not trigger the rule: the target itself may be touched, and a mesh that floats keeps the hand higher. The physics has one flat desk, so a desk that is lower far away is not in these numbers.
 
 The ten real picks of the white tape in the night of 2026-12-24, each with the roll alone at the place and in the shape of its map, six tries per map (`--near 5`), real arm and twin both with the acceleration of that night:
 
@@ -209,7 +231,7 @@ While placing, the object counts as held until the measured gripper has opened b
 
 The place of the object in the hand comes from the map and from the pose of the hand when the jaws closed on it: the first step from which the gripper stayed within 7 ticks. The catch is reported two or three steps later, when the hand is already 8 to 12 mm higher (three lifts of the roll of tape on the real arm). In simulation `place.bin` does as well with this place 10 mm off along each axis, or turned by 45°, as with the exact one.
 
-`pick` starts from the pose it was trained from and refuses an object without a mesh, nearer than 13 cm or farther than 33 cm from the base, or more than 54° to the side. It also stops when the arm comes to another object, and when a joint pushes at its limit for 0.2 s without moving. Its goals stay within 0.17 rad of the joints, not the 0.2 of the training: at 0.2 a joint gives 955 of 1000 and the servo server takes that for a collision after 0.2 s. It counts as done only while the jaws stand still, and as lost when they close 100 ticks further than where they first held, so an object that slides out is not reported as picked. The answer has `hold`, `grip_ticks` and the highest load of each joint, `max_load`.
+`pick` starts from the pose it was trained from and refuses an object without a mesh or farther than 47 cm from the base. It also stops when the arm comes to another object (except one that the physics saw it pass without moving it), and when a joint pushes at its limit for 2 s without moving. Its goals stay within 0.17 rad of the joints, not the 0.2 of the training: at 0.2 a joint gives 955 of 1000 and the servo server takes that for a collision after 0.2 s. It counts as done only while the jaws stand still, and as lost when they close 100 ticks further than where they first held, so an object that slides out is not reported as picked. The answer has `hold`, `grip_ticks` and the highest load of each joint, `max_load`.
 
 The motion goes through the servo server's stream request (`{"stream": true}`, then one `{"goal": [6 ticks]}` per step, `{"end": true}` to finish), so the servo server has to run this version. The stream stops after 0.3 s without a goal, on a lost connection (on the twin the arm stood still 0.14 s later) and on the same collision limit as other motions, and a goal may move at most 60 ticks.
 

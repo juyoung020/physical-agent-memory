@@ -18,6 +18,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm check` counts touching pairs that ended up as one object, missing objects, split pieces and ghosts, and with `--dets` says why two objects became one (`PAM_DETS`, `docs/gate.md`). New scenes `on_book`, `touch_a`, `touch_b`.
 - `pam-arm seq "pick O3; place on O7; press button; rest" --go`: several things in one call, without the agent in between; it stops at the first step that fails. New hand steps: `grab`, `go`, `go by`, `push`, `press`. Places in words: `place on`, `beside`, `edge of`, `free`. Tried on the twin arm only.
 - Scenes can have drawers and push buttons: `fixed` and `slide` lines, seven scenes in `arm/scenes/` (three frictions, one drawer at an angle, three springs), and `pam-arm twin --poses` writes how far each has moved (`docs/sim.md`).
+- `pam-arm rl bench` takes map folders: every object of a real desk is tried in the physics of its own map, and `--move` does the same for `pam-arm move` (`docs/rl.md`).
 - `pam-arm rl bench`: tries a pick policy on many scenes in the physics without waiting (420 picks in about a minute of CPU time, spread over all threads) and counts how often each refusing rule is wrong; with `--place` it also sets the object on another one.
 - `pam-arm touch <x> <y> --go`: the closed fingertips touch the bare desk once, in one motion, and the answer has the height of the desk there. Tried on the twin arm only.
 - `pam-arm rl on pick --obs <file>` records what the policy saw and did at every step.
@@ -186,6 +187,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Changed
 - `pam-arm seq` works better on a cluttered desk: a grasp is chosen by trying it with the objects around it up to the point where the object stands at its goal, and a blocked way is taken higher or with the arm folded in.
+- `pam-arm rl on pick` asks the physics before it refuses because of a contact or the distance, and picks when nothing else gets moved.
 - `rl on pick` and `rl on place` take objects from 12 to 42 cm away and up to 95° to the side, as far as they work in the physics; before they refused beyond 33 cm and 54°.
 - An object taken away in front of the resting camera leaves the map after about 2 s instead of 5 (0.9 s a photo, simulated desk).
 - The live map looks at the photo taken after the arm stops first, and gives up a photo from the motion for it. In replays of the desk nine of ten stops are on the map within 1.3 s, before 1.7 s.
