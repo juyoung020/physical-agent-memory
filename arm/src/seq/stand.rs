@@ -27,6 +27,8 @@ const NEAR_BY: [([f64; 2], f64); 12] = {
 const FOLLOW: f64 = 60.0;
 /// 집은 동작이 끝난 뒤 팔이 마지막 목표에 이르는 시간(s)
 const SETTLE: f64 = 0.3;
+/// 요청 사이에 팔이 서 있던 시간은 이만큼(s)만 되풀이한다
+const STILL: f64 = 1.0;
 /// 놓은 뒤 지켜보는 시간(s)
 const AFTER: f64 = 0.7;
 /// 이보다 기울었거나(rad) 바닥이 놓을 면에서 이만큼(m) 떨어져 있으면 선 것이 아니다
@@ -42,7 +44,7 @@ const SHOVE: f64 = 0.015;
 const DT: f64 = 0.02;
 
 /// 지도의 물체들로 된 물리
-pub(super) struct Lab {
+pub(crate) struct Lab {
     model: phys::Model,
     /// 무겁고 미끄러운 같은 장면([`SLICK`])
     slick: phys::Model,
@@ -57,60 +59,90 @@ pub(super) struct Lab {
 }
 
 /// 기록 한 줄: 건 시각, 건 틱, 읽은 틱, 쥐는 힘으로 줄였나
-struct Row {
-    t: f64,
-    cmd: [u16; 6],
-    read: [f64; 6],
+#[derive(Clone)]
+pub(crate) struct Row {
+    pub(crate) t: f64,
+    pub(crate) cmd: [u16; 6],
+    pub(crate) read: [f64; 6],
     hold: bool,
 }
 
-/// 한 번 되풀이한 끝. off = 집게가 실제와 다르게 있던 틱(평균)
+/// 이어진 기록들(jsonl 글, 요청마다 하나) → 시작 틱과 줄들. 요청 사이 서 있던 시간은 많아야 STILL
+pub(crate) fn rows(traces: &[String]) -> Option<([f64; 6], Vec<Row>)> {
+    let (mut start, mut base, mut rows) = (None, 0.0, Vec::<Row>::new());
+    for text in traces {
+        let mut lines = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok());
+        let head = lines.next()?;
+        let unix = head["unix"].as_f64().unwrap_or(0.0);
+        if start.is_none() {
+            (start, base) = (Some(six(&head["start"])?), unix);
+        } else if let Some(l) = rows.last() {
+            base = base.max(unix - l.t - STILL);
+        }
+        rows.extend(lines.filter_map(|r| Some(Row { t: unix - base + r["tc"].as_f64()?, cmd: six(&r["cmd"])?.map(|x| x as u16), read: six(&r["read"])?, hold: r["grip"] == "hold" })));
+    }
+    Some((start?, rows))
+}
+
+/// 한 번 되풀이한 끝
 struct Grasp {
+    /// 물체를 옮겨 놓은 만큼(m, rad)
+    shift: ([f64; 2], f64),
+    /// 들려서 팔에 닿아 있나
+    held: bool,
+    /// 끝에 집게가 실제보다 더 벌어져 있는 틱, 되풀이하는 동안 실제와 다르게 있던 틱(평균)
+    jaw: f64,
+    off: f64,
     state: (Vec<f64>, Vec<f64>),
     drive: Drive,
     q: [f64; 6],
     r: M3,
     t: V3,
-    off: f64,
+}
+
+impl Grasp {
+    /// 실제와 같이 들었나
+    fn real(&self) -> bool {
+        self.held && (-SAME_JAW..THICK).contains(&self.jaw)
+    }
 }
 
 /// 되풀이해 얻은, 물체를 든 손
-pub(super) struct Hand {
+pub(crate) struct Hand {
     lab: Lab,
-    state: (Vec<f64>, Vec<f64>),
-    drive: Drive,
+    g: Grasp,
     /// 팔(모델 rad)과, 지도의 자리에서 지금 자리로 물체가 간 변환
-    pub(super) q: [f64; 6],
-    pub(super) r: M3,
-    pub(super) t: V3,
+    pub(crate) q: [f64; 6],
+    pub(crate) r: M3,
+    pub(crate) t: V3,
 }
 
 /// 놓은 뒤
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Rest {
+pub(crate) struct Rest {
     /// 선 자세에서 기운 각(rad)
-    pub(super) lean: f64,
+    pub(crate) lean: f64,
     /// 바닥 가운데
-    pub(super) foot: V3,
+    pub(crate) foot: V3,
     /// 벌리기 전까지 손 안에서 미끄러진 가장 큰 거리(m)
-    pub(super) slid: f64,
+    pub(crate) slid: f64,
     /// 이 길이 민 다른 물체 가운데 가장 많이 밀린 거리(m)
-    pub(super) shove: f64,
+    pub(crate) shove: f64,
 }
 
 impl Rest {
     /// to 에 놓으려던 것이 거기 서 있나
-    pub(super) fn stands(&self, to: V3) -> bool {
+    pub(crate) fn stands(&self, to: V3) -> bool {
         self.lean < LEAN && (self.foot[2] - to[2]).abs() < OFF_Z && self.off(to) < super::NEAR
     }
     /// 옆 물체를 치지 않고 서나
-    pub(super) fn clean(&self, to: V3) -> bool {
+    pub(crate) fn clean(&self, to: V3) -> bool {
         self.stands(to) && !self.shoves()
     }
-    pub(super) fn shoves(&self) -> bool {
+    pub(crate) fn shoves(&self) -> bool {
         self.shove > SHOVE
     }
-    pub(super) fn off(&self, to: V3) -> f64 {
+    pub(crate) fn off(&self, to: V3) -> f64 {
         (self.foot[0] - to[0]).hypot(self.foot[1] - to[1])
     }
 }
@@ -154,6 +186,12 @@ impl<'a> Puppet<'a> {
     fn to(&mut self, t: f64) {
         self.step.to(((self.t0 + t) * phys::STEPS_PER_S as f64).round() as u64, &mut self.ps, &self.io, |_| {});
     }
+    /// 기록의 한 줄을 건다. 실제 팔이 지나간 자리를 따라가게: 서보 모형과의 차이만큼 더 건다. 집게는 힘이라 건 그대로
+    fn follow(&mut self, r: &Row, zero: &[f64; 6]) {
+        self.bus.grip_limit(if r.hold { motion::HOLD_FRAC } else { 1.0 });
+        let s = kin::ticks_from_model(zero, &self.ps.arm());
+        self.bus.sync_goal(&std::array::from_fn(|k| if k < 5 { (r.cmd[k] as f64 + (r.read[k] - s[k]).clamp(-FOLLOW, FOLLOW)).round() as u16 } else { r.cmd[k] }));
+    }
     fn jaw(&self, zero: &[f64; 6]) -> f64 {
         kin::ticks_from_model(zero, &self.ps.arm())[5]
     }
@@ -172,7 +210,7 @@ fn six(v: &Value) -> Option<[f64; 6]> {
 
 impl Lab {
     /// 물체 id 를 집을 물리. 팔은 from(틱) 둘레에서 시작한다
-    pub(super) fn new(robot: &Robot, xml: &Path, objs: &[Obj], id: u64, from: &[f64; 6]) -> Option<Lab> {
+    pub(crate) fn new(robot: &Robot, xml: &Path, objs: &[Obj], id: u64, from: &[f64; 6]) -> Option<Lab> {
         let (mut sc, mut who) = (sim::empty_scene(), None);
         for o in objs {
             if let Some(m) = crate::moveto::solid::solid(o, &o.name) {
@@ -194,21 +232,32 @@ impl Lab {
     }
 
     /// 집은 동작의 기록들(jsonl 글, 이어진 요청마다 하나)을 되풀이한다. 물체를 실제와 같이 들지 못하면 None
-    pub(super) fn replay(self, traces: &[String]) -> Option<Hand> {
-        let (mut start, mut t0, mut rows) = (None, 0.0, vec![]);
-        for text in traces {
-            let mut lines = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok());
-            let head = lines.next()?;
-            let unix = head["unix"].as_f64().unwrap_or(0.0);
-            if start.is_none() {
-                (start, t0) = (Some(kin::model_from_ticks(&self.zero, &six(&head["start"])?)), unix);
-            }
-            rows.extend(lines.filter_map(|r| Some(Row { t: unix - t0 + r["tc"].as_f64()?, cmd: six(&r["cmd"])?.map(|x| x as u16), read: six(&r["read"])?, hold: r["grip"] == "hold" })));
-        }
-        let start = start?;
+    pub(crate) fn replay(self, traces: &[String]) -> Option<Hand> {
+        let (start, rows) = rows(traces)?;
+        let start = kin::model_from_ticks(&self.zero, &start);
         // 지도 그대로가 먼저. 안 들리면 둘레에서, 집게가 실제와 가장 비슷하게 닫힌 것
-        let g = self.grasp(&start, &rows, None).or_else(|| NEAR_BY.par_iter().filter_map(|s| self.grasp(&start, &rows, Some(*s))).min_by(|a, b| a.off.total_cmp(&b.off)))?;
-        Some(Hand { state: g.state, drive: g.drive, q: g.q, r: g.r, t: g.t, lab: self })
+        let g = self.grasp(&start, &rows, None).filter(Grasp::real).or_else(|| NEAR_BY.par_iter().filter_map(|s| self.grasp(&start, &rows, Some(*s)).filter(Grasp::real)).min_by(|a, b| a.off.total_cmp(&b.off)))?;
+        Some(self.hand(g))
+    }
+
+    fn hand(self, g: Grasp) -> Hand {
+        Hand { q: g.q, r: g.r, t: g.t, g, lab: self }
+    }
+
+    /// 든 뒤의 기록(rows: 놓을 때까지)을 마저 되풀이한다. 답: 물체가 지도의 자리에서 선 자리로 간 변환
+    fn ride(&self, g: &Grasp, rows: &[Row]) -> Option<(M3, V3)> {
+        let zero = &self.zero;
+        let mut ps = phys::PhysScene::new(&self.model, &self.q0).ok()?;
+        ps.w.set_state(Some(&g.state.0), Some(&g.state.1), None);
+        ps.w.forward();
+        let mut p = Puppet::go_on(ps, *zero, &g.drive);
+        let t0 = rows.first()?.t;
+        for r in rows {
+            p.to(r.t - t0);
+            p.follow(r, zero);
+        }
+        p.to(rows.last()?.t - t0 + AFTER);
+        Some(p.went(self.who))
     }
 
     /// 물체를 shift(옮김, 돌림)만큼 옮겨 놓고 한 번
@@ -223,16 +272,14 @@ impl Lab {
         for r in rows {
             p.to(r.t);
             off += (p.jaw(&self.zero) - r.read[5]).abs() / rows.len() as f64;
-            p.bus.grip_limit(if r.hold { motion::HOLD_FRAC } else { 1.0 });
-            // 실제 팔이 지나간 자리를 따라가게: 서보 모형과의 차이만큼 더 건다. 집게는 힘이라 건 그대로
-            let s = kin::ticks_from_model(&self.zero, &p.ps.arm());
-            p.bus.sync_goal(&std::array::from_fn(|k| if k < 5 { (r.cmd[k] as f64 + (r.read[k] - s[k]).clamp(-FOLLOW, FOLLOW)).round() as u16 } else { r.cmd[k] }));
+            p.follow(r, &self.zero);
         }
         // 스트림이 끝난 뒤 팔은 마지막 목표까지 마저 간다
         let last = rows.last()?;
         let end = last.t + SETTLE;
         p.to(end);
-        let ok = p.ps.rise(self.who) > UP && p.ps.arm_touch().iter().any(|t| t.0 == self.who) && (-SAME_JAW..THICK).contains(&(p.jaw(&self.zero) - last.read[5]));
+        let held = p.ps.rise(self.who) > UP && p.ps.arm_touch().iter().any(|t| t.0 == self.who);
+        let jaw = p.jaw(&self.zero) - last.read[5];
         let (r, t) = p.went(self.who);
         // 옮겨 놓은 것까지가 지도의 자리에서 간 변환
         let (r, t) = match shift {
@@ -245,28 +292,35 @@ impl Lab {
             }
             None => (r, t),
         };
-        ok.then(|| Grasp { state: (p.ps.w.qpos(), p.ps.w.qvel()), drive: Drive { servo: p.ps.servo.clone(), step: p.step.clone(), t: (end * phys::STEPS_PER_S as f64).round() / phys::STEPS_PER_S as f64, cmd: last.cmd }, q: p.ps.arm(), r, t, off })
+        Some(Grasp { shift: shift.unwrap_or_default(), held, jaw, off, state: (p.ps.w.qpos(), p.ps.w.qvel()), drive: Drive { servo: p.ps.servo.clone(), step: p.step.clone(), t: (end * phys::STEPS_PER_S as f64).round() / phys::STEPS_PER_S as f64, cmd: last.cmd }, q: p.ps.arm(), r, t })
     }
 }
 
 impl Hand {
+    /// 어떻게 알았나(채점 표에)
+    pub(crate) fn how(&self) -> Value {
+        serde_json::json!({"jaw_off": self.g.off.round(), "jaw": self.g.jaw.round(), "shift_mm": self.g.shift.0.map(|x| (x * 1e3).round()), "turn_deg": self.g.shift.1.to_degrees().round()})
+    }
+    pub(crate) fn ride(&self, rows: &[Row]) -> Option<(M3, V3)> {
+        self.lab.ride(&self.g, rows)
+    }
     /// 물체의 바닥 가운데가 지금 있는 곳
-    pub(super) fn foot(&self) -> V3 {
+    pub(crate) fn foot(&self) -> V3 {
         let o = &self.lab.o;
         kin::add(kin::mv(&self.r, [o.c[0], o.c[1], o.bottom]), self.t)
     }
     /// 물체의 꼭짓점들이 지금 있는 곳
-    pub(super) fn points(&self) -> Vec<V3> {
+    pub(crate) fn points(&self) -> Vec<V3> {
         crate::moveto::solid::faces(&self.lab.o).iter().flatten().map(|p| kin::add(kin::mv(&self.r, *p), self.t)).collect()
     }
 
     /// 자세 from(틱)에서 키를 따라가 시각 end 까지, 그 뒤 AFTER 동안. slick 이면 무겁고 미끄러운 물체로. 벌리기 전에 물체가 빠지면(어림이 실제와 다르다) None
-    pub(super) fn drop(&self, robot: &Robot, from: &[f64; 6], keys: &[(f64, [f64; 6])], end: f64, slick: bool) -> Option<Rest> {
+    pub(crate) fn drop(&self, robot: &Robot, from: &[f64; 6], keys: &[(f64, [f64; 6])], end: f64, slick: bool) -> Option<Rest> {
         let zero = &self.lab.zero;
         let mut ps = phys::PhysScene::new(if slick { &self.lab.slick } else { &self.lab.model }, &self.lab.q0).ok()?;
-        ps.w.set_state(Some(&self.state.0), Some(&self.state.1), None);
+        ps.w.set_state(Some(&self.g.state.0), Some(&self.g.state.1), None);
         ps.w.forward();
-        let mut p = Puppet::go_on(ps, *zero, &self.drive);
+        let mut p = Puppet::go_on(ps, *zero, &self.g.drive);
         let mut hold = Some(p.jaw(zero));
         // 손에서 본 바닥 가운데
         let o = &self.lab.o;

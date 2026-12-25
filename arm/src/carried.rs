@@ -4,12 +4,16 @@
 //! 모습이 놓은 뒤 사진의 어디에 어느 각으로 맞는지 찾는다. 지도가 쓰는 분할 · 기억 · 맞추기는 보지 않는다. 덜 보였거나 맞지 않으면
 //! 그 옮김의 자리는 채점하지 않는다(번호 · 이름 · 유령은 센다).
 //! 지도 쪽은 `ondevice --stream <녹화> --no-drop` 이 쓴 `map_timeline.csv` · `frames.csv` 만 읽는다.
+mod puts;
+
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub const HELP: &str = "pam-arm carried <recording.mmf> <memory folder>... [--json <file>] [--shots <folder>]
 pam-arm carried --sum <json>...
+pam-arm carried --find <motion traces folder> <saved map folder>...      list of put-downs with the place before and after, one JSON line each
+pam-arm carried --puts <list> [--with <name>=<json>]... [--json <file>]   where each way of moving the object along says it stands, against the camera
   scores the map after each object the arm put down in a recording (docs/dynamic_bench.md): place, height, ghosts, split records, id, name
   memory folder: written by  ondevice --stream <recording.mmf> --no-drop --floor-z -0.015 ... --out <folder>
   --shots: pictures of each object before and after, as the reference sees them
@@ -68,6 +72,8 @@ struct Hold {
     long: f64,
     /// 그 긴 변의 방향(도, 위에서 본 x 축에서)
     along: f64,
+    /// 자리를 채점하지 않은 까닭. 넘어진 것(tipped)이 여기 숨지 않게 따로 센다
+    skip: Option<&'static str>,
 }
 
 /// 위에서 본 사진: 칸마다 본 점 수 · 색 합 · 높이 합
@@ -221,7 +227,7 @@ fn truth(stream: &Path, shots: Option<&Path>) -> Result<Vec<Hold>, String> {
                 let g = g.t.map(|x| x as f64);
                 let p = world(&f.pose, &[g[3], g[7], g[11]]);
                 if !open_hold {
-                    holds.push(Hold { t0: f.t, t1: f.t, from: p, to: p, turn: 0.0, old: None, new: None, fit: [1.0, 0.0, 0.0], cut: 0.0, long: 1.0, along: 0.0 });
+                    holds.push(Hold { t0: f.t, t1: f.t, from: p, to: p, turn: 0.0, old: None, new: None, fit: [1.0, 0.0, 0.0], cut: 0.0, long: 1.0, along: 0.0, skip: Some("not seen before the grasp") });
                     open_hold = true;
                 }
                 let h = holds.last_mut().unwrap();
@@ -294,6 +300,17 @@ fn truth(stream: &Path, shots: Option<&Path>) -> Result<Vec<Hold>, String> {
             Some(new.see(new.at([k * v[0] - s * v[1] + at.0[0], s * v[0] + k * v[1] + at.0[1]])?)?.1 - old.see(i)?.1)
         }).collect();
         dz.sort_by(f64::total_cmp);
+        // 놓은 자리의 덩어리 높이가 쥐기 전과 다르면 넘어졌거나 섰다
+        let tall = |t: &Top, b: &[usize]| { let mut z: Vec<f64> = b.iter().filter_map(|&i| t.see(i)).map(|c| c.1 - desk).collect(); z.sort_by(f64::total_cmp); z.get(z.len() * 9 / 10).copied() };
+        let (was, now) = (tall(old, &blob), tall(new, &new.blob(&h.to, desk)));
+        let whole = h.cut <= if before.is_some() || h.long < LONG { CUT_OFF } else { 0.5 * CUT_OFF };
+        h.skip = match (was, now) {
+            _ if !whole => Some("only part of it was seen before"),
+            _ if seen < FIT_SEEN => Some("not seen after"),
+            (Some(a), Some(b)) if miss > FIT_MAX && (b / a.max(1e-3) - 1.0).abs() > 0.3 => Some("tipped"),
+            _ if miss > FIT_MAX => Some("its look before was not found after"),
+            _ => None,
+        };
         if h.cut <= if before.is_some() || h.long < LONG { CUT_OFF } else { 0.5 * CUT_OFF } && miss <= FIT_MAX && seen >= FIT_SEEN && !dz.is_empty() {
             let v = [c0[0] - c[0], c0[1] - c[1]];
             h.new = Some(([k * v[0] - s * v[1] + at.0[0], s * v[0] + k * v[1] + at.0[1]], dz[dz.len() / 2]));
@@ -385,6 +402,7 @@ fn xy(a: &V3, b: &V3) -> f64 {
 
 fn score(holds: &[Hold], tl: &[Snap], end: f64) -> Vec<Value> {
     let at = |t: f64| tl.iter().rev().find(|s| s.0 <= t).map_or(&[][..], |s| &s.1);
+    let d1 = |x: f64| (x * 1e4).round() / 10.0;
     let first: HashMap<u32, f64> = tl.iter().rev().flat_map(|s| s.1.iter().map(|r| (r.id, s.0))).collect();
     let mut rows = vec![];
     for (k, h) in holds.iter().enumerate() {
@@ -410,20 +428,28 @@ fn score(holds: &[Hold], tl: &[Snap], end: f64) -> Vec<Value> {
             let (a, b) = (d[0] * c + d[1] * s, d[1] * c - d[0] * s);
             ((a.abs() - DEFN).max(0.0).hypot(b), Some([a, b].map(|x| (x * 1e4).round() / 10.0)))
         };
-        let err = |t: f64| Some((id?, new?)).and_then(|(id, n)| at(t).iter().find(|r| r.id == id).map(|r| (off(&r.p, n.0).0, z0.map_or(0.0, |z| r.p[2] - z[2] - n.1))));
+        let err = |t: f64| Some((id?, new?)).and_then(|(id, n)| at(t).iter().find(|r| r.id == id).map(|r| (off(&r.p, n.0).0, z0.map(|z| r.p[2] - z[2] - n.1))));
+        // 봐주는 것 없이 가로 거리. 가운데의 정의가 지도와 정답에서 다른 만큼은 쥐기 전의 차이를 함께 돌려 뺀다
+        let goal2 = z0.zip(new).map(|(z, n)| { let ((s, c), d) = (h.fit[2].to_radians().sin_cos(), [z[0] - old[0], z[1] - old[1]]); [n.0[0] + c * d[0] - s * d[1], n.0[1] + s * d[0] + c * d[1]] });
+        let full = |t: f64| Some((id?, goal2?)).and_then(|(id, g)| at(t).iter().find(|r| r.id == id).map(|r| d1((r.p[0] - g[0]).hypot(r.p[1] - g[1]))));
+        // 볼 시간이 있었는데 그 번호가 지도에 없으면 잃은 것
+        let gone = |t: f64| id.is_some_and(|id| t <= stop && at(t).iter().all(|r| r.id != id));
+        // 튀는 거리: 놓은 직후 지도의 자리 → 마지막 자리. 시간표가 축마다 5 mm 안의 바뀜은 적지 않는다
+        let just = tl.iter().filter(|s| s.0 > h.t1 && s.0 < stop).find_map(|s| s.1.iter().find(|r| Some(r.id) == id && !r.moving)).map(|r| r.p);
+        let jump = just.and_then(|a| at(stop).iter().find(|r| Some(r.id) == id).map(|r| [d1(xy(&r.p, &a)), d1(r.p[2] - a[2])]));
         let split = |t: f64| Some((id?, new?)).and_then(|(id, n)| at(t).iter().find(|r| r.id == id).and_then(|r| off(&r.p, n.0).1));
         // 놓은 뒤 지도가 바뀐 때마다: (때, 자리 오차, 높이 오차)
         let mut ts: Vec<f64> = vec![h.t1 + 0.1];
         ts.extend(tl.iter().map(|s| s.0).filter(|&t| t > h.t1 + 0.1 && t < stop));
-        let hist: Vec<(f64, Option<(f64, f64)>)> = ts.iter().map(|&t| (t, err(t))).collect();
-        let since = |ok: &dyn Fn(&(f64, f64)) -> bool| {
+        let hist: Vec<(f64, Option<(f64, Option<f64>)>)> = ts.iter().map(|&t| (t, err(t))).collect();
+        let since = |ok: &dyn Fn(&(f64, Option<f64>)) -> bool| {
             let bad = hist.iter().rposition(|x| !x.1.as_ref().is_some_and(ok));
             new.and_then(|_| match bad { None => Some(0.0), Some(i) => hist.get(i + 1).map(|x| x.0 - h.t1) })
         };
         let span = SPAN.min(stop - h.t1);
         let good = hist.iter().enumerate().map(|(i, x)| {
             let b = hist.get(i + 1).map_or(stop, |y| y.0).min(h.t1 + span);
-            if x.1.is_some_and(|e| e.0 <= OK && e.1.abs() <= OK) { (b - x.0).max(0.0) } else { 0.0 }
+            if x.1.is_some_and(|e| e.0 <= OK && e.1.is_some_and(|z| z.abs() <= OK)) { (b - x.0).max(0.0) } else { 0.0 }
         }).sum::<f64>() / span;
         let last = at(stop);
         let goal = new.map_or(h.to, |p| flat(p.0));
@@ -435,13 +461,14 @@ fn score(holds: &[Hold], tl: &[Snap], end: f64) -> Vec<Value> {
         let n0 = name(h.t0 - 1e-3);
         let there = id.is_some_and(|id| last.iter().any(|r| r.id == id && xy(&r.p, &goal) < 0.05));
         let parts = [h.t1 + AT[0], h.t1 + AT[1], stop].map(|t| if t <= stop { split(t) } else { None });
-        let mm = |e: Option<(f64, f64)>| e.map(|e| [e.0, e.1].map(|x| (x * 1e4).round() / 10.0));
+        let mm = |e: Option<(f64, Option<f64>)>| e.map(|e| json!([d1(e.0), e.1.map(d1)]));
         rows.push(json!({
             "t0": h.t0, "t1": h.t1, "watched_s": stop - h.t1, "id": id, "held_id": held, "name": n0, "name_end": name(stop),
             "old": h.old.map(|p| p.0), "old_mm": z0.map(|z| (xy(&z, &old) * 1e4).round() / 10.0), "new": new.map(|p| p.0), "rise_mm": new.map(|p| (p.1 * 1e4).round() / 10.0), "fit": h.fit, "cut_off": h.cut, "long": h.long, "along_deg": h.along, "scored": new.is_some() && id.is_some(),
             "put_mm": mm(tl.iter().map(|s| s.0).find(|&t| t > h.t1 + 0.03).filter(|&t| t < stop).and_then(err)), "at_mm": AT.map(|a| mm(if h.t1 + a < stop { err(h.t1 + a) } else { None })), "end_mm": mm(err(stop)),
-            "along_across_mm": parts,
-            "xy_s": since(&|e| e.0 <= OK), "z_s": since(&|e| e.1.abs() <= OK), "good": good,
+            "along_across_mm": parts, "skip": h.skip, "jump_mm": jump, "full_mm": {"put": just.zip(goal2).map(|(p, g)| d1((p[0] - g[0]).hypot(p[1] - g[1]))), "at": AT.map(|a| if h.t1 + a < stop { full(h.t1 + a) } else { None }), "end": full(stop)},
+            "lost": {"at": AT.map(|a| h.t1 + a < stop && gone(h.t1 + a)), "end": gone(stop)},
+            "xy_s": since(&|e| e.0 <= OK), "z_s": since(&|e| e.1.is_some_and(|z| z.abs() <= OK)), "good": good,
             "same_id": there, "ghosts": extra(last, &old, &goal, r0), "ghosts_most": most(&old, &goal, r0),
             "splits": extra(last, &goal, &old, r0), "splits_most": most(&goal, &old, r0),
             "same_name": n0.is_some() && n0 == name(stop)}));
@@ -459,23 +486,36 @@ pub fn sum(rows: &[&Value]) -> Value {
     let abs = |v: Vec<f64>| v.into_iter().map(f64::abs).collect::<Vec<_>>();
     let yes = |k: &str| known.iter().filter(|r| r[k] == json!(true)).count();
     let tot = |k: &str| known.iter().filter_map(|r| r[k].as_u64()).sum::<u64>();
-    let line = |f: &dyn Fn(&Value) -> Value| json!({"xy_mm": med(col(&|r| f(r)[0].as_f64())), "z_mm": med(abs(col(&|r| f(r)[1].as_f64()))), "xy_ok": share(col(&|r| f(r)[0].as_f64())), "z_ok": share(col(&|r| f(r)[1].as_f64()))});
-    json!({"moves": rows.len(), "known": known.len(), "scored": sc.len(),
-           "put": line(&|r| r["put_mm"].clone()), "s2": line(&|r| r["at_mm"][0].clone()), "s5": line(&|r| r["at_mm"][1].clone()), "s10": line(&|r| r["at_mm"][2].clone()), "end": line(&|r| r["end_mm"].clone()),
+    // 잃은 물체의 오차는 끝없이 큰 것으로: 잃을수록 수치가 좋아지면 안 된다
+    let bad = |lost: &Value, v: &Value| if lost == &json!(true) { Some(f64::INFINITY) } else { v.as_f64() };
+    let line = |f: &dyn Fn(&Value) -> [Value; 3]| { let c = |k: usize| col(&|r| { let v = f(r); bad(&v[2], if k == 2 { &v[1] } else { &v[0][k] }) }); json!({"xy_mm": med(c(0)), "z_mm": med(abs(c(1))), "xy_ok": share(c(0)), "z_ok": share(c(1)), "full_mm": med(c(2)), "full_ok": share(c(2)), "n": c(0).len()}) };
+    let at = |i: usize| move |r: &Value| [r["at_mm"][i].clone(), r["full_mm"]["at"][i].clone(), r["lost"]["at"][i].clone()];
+    let jump = |k: usize| known.iter().filter_map(|r| r["jump_mm"][k].as_f64()).map(f64::abs).collect::<Vec<_>>();
+    let mut skipped: std::collections::BTreeMap<String, usize> = Default::default();
+    rows.iter().filter(|r| r["scored"] != json!(true)).for_each(|r| *skipped.entry(r["skip"].as_str().unwrap_or("the map did not know it").into()).or_default() += 1);
+    let mut out = json!({"moves": rows.len(), "known": known.len(), "scored": sc.len(),
+           "put": line(&|r| [r["put_mm"].clone(), r["full_mm"]["put"].clone(), json!(false)]), "s2": line(&at(0)), "s5": line(&at(1)), "s10": line(&at(2)), "end": line(&|r| [r["end_mm"].clone(), r["full_mm"]["end"].clone(), r["lost"]["end"].clone()]),
            "xy_s": med(col(&|r| Some(r["xy_s"].as_f64().unwrap_or(f64::INFINITY)))), "xy_never": sc.iter().filter(|r| r["xy_s"].is_null()).count(),
            "z_s": med(col(&|r| Some(r["z_s"].as_f64().unwrap_or(f64::INFINITY)))), "z_never": sc.iter().filter(|r| r["z_s"].is_null()).count(),
            "good": col(&|r| r["good"].as_f64()).iter().sum::<f64>() / sc.len().max(1) as f64,
-           "same_id": yes("same_id"), "same_name": yes("same_name"), "ghosts": tot("ghosts"), "ghosts_most": tot("ghosts_most"), "splits": tot("splits"), "splits_most": tot("splits_most")})
+           "same_id": yes("same_id"), "same_name": yes("same_name"), "ghosts": tot("ghosts"), "ghosts_most": tot("ghosts_most"), "splits": tot("splits"), "splits_most": tot("splits_most")});
+    let mut far = jump(0);
+    far.sort_by(f64::total_cmp);
+    let lost = known.iter().filter(|r| r["lost"]["end"] == json!(true)).count();
+    (out["lost"], out["skipped"], out["jump_n"]) = (json!(lost), json!(skipped), json!(far.len()));
+    (out["jump_mm"], out["jump_90_mm"], out["jump_z_mm"]) = (json!(med(jump(0))), json!(far.get((far.len().max(1) - 1) * 9 / 10)), json!(med(jump(1))));
+    out
 }
 
 fn print(rows: &[Value]) {
-    let e = |v: &Value| v.as_array().map_or("     -     ".into(), |a| format!("{:5.1}/{:+5.1}", a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0)));
+    let e = |v: &Value| v.as_array().map_or("     -     ".into(), |a| format!("{:5.1}/{}", a[0].as_f64().unwrap_or(0.0), a[1].as_f64().map_or("    -".into(), |z| format!("{z:+5.1}"))));
     let s = |v: &Value| v.as_f64().map_or("  -".into(), |t| format!("{t:4.1}"));
     for r in rows {
-        println!("  {} O{} {} → {} | 쥐기 전 {} mm | 자리/높이 mm 놓음 {} 2초 {} 5초 {} 10초 {} 끝 {} ({:.0} 초 봄) | 1 cm 안 {} · {} 초, 몫 {:.2} | 번호 {} 유령 {}({}) 갈림 {}({}){}{}",
+        println!("  {} O{} {} → {} | 쥐기 전 {} mm | 자리/높이 mm 놓음 {} 2초 {} 5초 {} 10초 {} 끝 {} ({:.0} 초 봄) | 1 cm 안 {} · {} 초, 몫 {:.2} | 번호 {} 유령 {}({}) 갈림 {}({}){}{}{}",
             if r["scored"] == json!(true) { " " } else { "?" }, r["id"], r["name"].as_str().unwrap_or("-"), r["name_end"].as_str().unwrap_or("-"), s(&r["old_mm"]), e(&r["put_mm"]), e(&r["at_mm"][0]), e(&r["at_mm"][1]), e(&r["at_mm"][2]), e(&r["end_mm"]),
             r["watched_s"].as_f64().unwrap_or(0.0), s(&r["xy_s"]), s(&r["z_s"]), r["good"].as_f64().unwrap_or(0.0), r["same_id"], r["ghosts"], r["ghosts_most"], r["splits"], r["splits_most"],
             if r["held_id"] != r["id"] { format!(" 쥔 것 {}", r["held_id"]) } else { String::new() },
+            format!(" | 튐 {} mm, 봐주지 않은 끝 자리 {} mm{}{}", r["jump_mm"][0], r["full_mm"]["end"], if r["lost"]["end"] == json!(true) { ", 잃음" } else { "" }, r["skip"].as_str().map_or(String::new(), |k| format!(", 채점 안 함: {k}"))),
             if r["along_across_mm"][0].is_array() { format!(" | 길이 · 옆 {}", r["along_across_mm"]) } else { String::new() });
     }
 }
@@ -488,8 +528,17 @@ fn total(files: &[String]) -> Result<(), String> {
     let one = |v: &Value| v.as_f64().map_or("-".into(), |x| if x.fract() == 0.0 { format!("{x:.0}") } else { format!("{x:.2}") });
     let row = |name: &str, f: &dyn Fn(&Value) -> String| println!("| {name} | {} |", sums.iter().map(f).collect::<Vec<_>>().join(" | "));
     row("moves (known to the map, place scored)", &|s| format!("{} ({}, {})", s["moves"], s["known"], s["scored"]));
+    row("not scored, by reason", &|s| s["skipped"].as_object().into_iter().flatten().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", "));
+    row("lost after the release (counted as infinitely far off)", &|s| one(&s["lost"]));
+    row("jump, first place after the release to the last: moves, median · 90 % xy mm, z mm", &|s| format!("{}, {} · {}, {}", s["jump_n"], one(&s["jump_mm"]), one(&s["jump_90_mm"]), one(&s["jump_z_mm"])));
     for (k, name) in [("put", "first photo after the release"), ("s2", "2 s after"), ("s5", "5 s after"), ("s10", "10 s after"), ("end", "last")] {
         row(&format!("{name}: median xy mm · z mm, share within 1 cm xy · z"), &|s| format!("{} · {}, {} · {}", one(&s[k]["xy_mm"]), one(&s[k]["z_mm"]), one(&s[k]["xy_ok"]), one(&s[k]["z_ok"])));
+    }
+    for (k, name) in [("put", "first photo"), ("s2", "2 s"), ("s5", "5 s"), ("s10", "10 s"), ("end", "last")] {
+        row(&format!("{name}, along a long object too: moves, median xy mm, share within 1 cm"), &|s| format!("{}, {}, {}", s[k]["n"], one(&s[k]["full_mm"]), one(&s[k]["full_ok"])));
+    }
+    if sums.iter().any(|s| s["known"] != sums[0]["known"] || s["scored"] != sums[0]["scored"]) {
+        println!("(the columns are over different moves: compare the counts first)");
     }
     row("never within 1 cm: xy · z", &|s| format!("{} · {}", s["xy_never"], s["z_never"]));
     row("share of the first 20 s within 1 cm (xy and z)", &|s| one(&s["good"]));
@@ -502,6 +551,9 @@ fn total(files: &[String]) -> Result<(), String> {
 pub fn run(v: &[String]) -> Result<(), String> {
     if v.get(1).map(String::as_str) == Some("--sum") {
         return total(&v[2..]);
+    }
+    if let Some(r) = puts::run(&v[1..]) {
+        return r;
     }
     let opt = |k: &str| v.iter().position(|a| a == k).and_then(|i| v.get(i + 1));
     let (js, shots) = (opt("--json"), opt("--shots"));
@@ -556,7 +608,7 @@ mod tests {
     #[test]
     fn place_id_and_name_are_scored_after_the_release() {
         let rec = |id: u32, x: f64, name: &str, moving: bool| Rec { id, p: [x, 0.0, 0.0], name: name.into(), moving };
-        let hold = Hold { t0: 10.0, t1: 12.0, from: [0.2, 0.0, 0.0], to: [0.3, 0.0, 0.0], turn: 0.0, old: Some(([0.2, 0.0], 0.03)), new: Some(([0.3, 0.0], 0.0)), fit: [0.1, 1.0, 0.0], cut: 0.0, long: 1.0, along: 0.0 };
+        let hold = Hold { t0: 10.0, t1: 12.0, from: [0.2, 0.0, 0.0], to: [0.3, 0.0, 0.0], turn: 0.0, old: Some(([0.2, 0.0], 0.03)), new: Some(([0.3, 0.0], 0.0)), fit: [0.1, 1.0, 0.0], cut: 0.0, long: 1.0, along: 0.0, skip: None };
         let tl: Vec<Snap> = vec![
             (5.0, vec![rec(1, 0.2, "tape", false)]),
             (11.0, vec![rec(1, 0.25, "tape", true)]),

@@ -203,6 +203,9 @@ target/release/pam-arm carried --sum *.json          # one table over all record
 | first photo, 2, 5, 10 s, last | distance and height error at that time; `last` is before the next grasp |
 | never within 1 cm | not at 1 cm when the watch ended |
 | share of the first 20 s | time with both place and height within 1 cm |
+| along a long object too | the same distances with nothing left out; the offset between the two ideas of the middle is taken from before the grasp |
+| jump | from the first place the map has after the release to its last one, nothing left out. The map writes a place down when it changes by more than 5 mm along an axis, so smaller jumps read as 0 |
+| lost · not scored | objects the map no longer has (counted as infinitely far off) · moves without a reference, by reason, `tipped` among them |
 | ghosts · second records | records born after the grasp, nearest to the old · the new place |
 
 With `--every 20` the map sees a photo every 1.3 s, about the live rate.
@@ -220,3 +223,14 @@ Eleven recordings of 2026-12-22 (37 moves of a tape roll, a flat 16 cm tube and 
 | ghosts · second records at the end | 4 · 7 | 2 · 4 |
 
 A tape roll lands 11 to 20 mm off in the first photo: besides being pushed to the fixed jaw it ends about 10 mm to the side, which nothing predicts yet; the next photo that shows it corrects it.
+
+## Where a put-down object stands, from the motion record (`pam-arm carried --find`, `--puts`)
+
+Compares ways of moving an object along with the arm: each gets the map before the grasp and the recorded joints, and says where the object stands after the release. The answer is held against the place the map has once the camera saw the object again.
+
+```
+target/release/pam-arm carried --find data/servo_trace <saved map folder>... <data/real/move_…>... > puts.jsonl
+target/release/pam-arm carried --puts puts.jsonl [--with shadow=<answers.json>] [--json <file>]
+```
+
+`--find` looks through the motion records for a grasp and its release and keeps those with the place before and after known; the others are counted by reason. `knows` is `pose` (whole pose, from two saved maps or the same mesh in both) or `place` (the middle only; no lean, no turn). `--puts` compares `rigid` (fixed to the jaws from the moment they close, then set upright, as the map does) and `replay` (the motion played again in the physics, `arm/src/seq/stand.rs`). `--with` adds answers from elsewhere: a list, or one per line, of `{"put", "id", "r": [9], "t": [3]}`, world to world from the place on the map before the grasp, row by row. For round objects no turn is given. The camera's place itself differs by up to 1 cm with the direction it looks from.

@@ -19,7 +19,7 @@
 mod eyes;
 #[cfg(test)]
 mod hand_tests;
-mod stand;
+pub(crate) mod stand;
 
 use crate::act::Obj;
 use crate::choose::{Choosing, How};
@@ -66,6 +66,8 @@ const GAP: f64 = 0.003;
 /// 옮기는 길이 막히면 이만큼(m) 더 높이 들고 가 본다: 정책은 물체를 5 cm 만 들어, 옆에 선 컵이나 상자에 걸린다
 /// 그래도 막히면 팔을 접어(물체를 받침대에서 이만큼(m) 안으로) 돈다: 시리얼 상자처럼 높은 것은 손목 카메라가 넘지 못한다
 const HIGHER: [(f64, Option<f64>); 6] = [(0.0, None), (0.03, None), (0.06, None), (0.1, None), (0.06, Some(0.16)), (0.1, Some(0.19))];
+/// 지도의 윗면은 이만큼(m) 틀린다: 쥔 물체의 가장 낮은 점이 이만큼 밑에 있어도 그 위에 있는 것
+const UNDER: f64 = 0.01;
 /// 이보다(rad) 기울여 놓으면 넘어질 수 있다. 손 안의 자세를 알면(물리로 미리 본다, stand.rs) 더 기운 것도 해 본다
 const TILT: f64 = 0.26;
 const TILT_SEEN: f64 = 0.8;
@@ -388,6 +390,8 @@ struct Run {
     way_no: usize,
     /// 놓으러 갈 때 더 드는 높이와 접는 거리([`HIGHER`])
     high: (f64, Option<f64>),
+    /// `open` 이 든 것을 받치는 면까지 내리지 않고 그 자리에서 놓는다: 내리는 길이 막혔을 때
+    drop: bool,
     /// 마지막으로 푼 grab 의 방법들: 막히면 다음 방법으로 다시 계획할 때 또 풀지 않는다
     bites: Rc<RefCell<Option<(Asked, Bites)>>>,
 }
@@ -398,7 +402,7 @@ type Bites = Result<Vec<([f64; 5], f64)>, String>;
 
 impl Run {
     fn new(robot: Robot, objs: Vec<Obj>, at: [f64; 6]) -> Run {
-        Run { robot, objs, at, held: None, shut: None, full: false, way_no: 0, high: (0.0, None), bites: Default::default() }
+        Run { robot, objs, at, held: None, shut: None, full: false, way_no: 0, high: (0.0, None), drop: false, bites: Default::default() }
     }
 
     fn find(&self, what: &[String]) -> Result<&Obj, String> {
@@ -446,6 +450,28 @@ impl Run {
             d -= LINE;
         }
         up(least)
+    }
+
+    /// 손이 자세 q 에 있을 때, 쥔 물체의 가장 낮은 점이 그 밑의 면(책상이나 다른 물체의 윗면) 위로 떠 있는 높이(m). 손잡이는 서랍에 달려 있어 None
+    fn hangs(&self, q: &[f64; 6]) -> Option<f64> {
+        let h = self.held.as_ref().filter(|h| mate(&self.objs, h.id).is_none())?;
+        let foot = h.over(&self.robot, q);
+        let low = h.lowest(&self.robot, &arm_q(q)).unwrap_or(foot[2]);
+        let under = self.objs.iter().filter(|o| {
+            let d = [foot[0] - o.c[0], foot[1] - o.c[1]];
+            let l = d[0].hypot(d[1]).max(1e-6);
+            o.id != h.id && l < reach_of(o, [d[0] / l, d[1] / l]) && o.top < low + UNDER
+        });
+        Some(low - under.map(|o| o.top).fold(kin::DESK_Z, f64::max))
+    }
+
+    /// 자세 q 에서 쥔 물체를 받치는 면까지 곧게 내리는 길. 이미 닿아 있거나, 그 길을 쓰지 않기로 했거나, 손이 거기 닿지 않으면 None
+    fn set_down(&self, q: &[f64; 6], hold: f64) -> Option<Vec<Way>> {
+        let d = self.hangs(q).filter(|d| !self.drop && *d > 2.0 * GAP)? - GAP;
+        let p = tip(&self.robot, q);
+        let mut w = self.line(crate::moveto::GLIDE, p, sub(p, [0.0, 0.0, d]), &arm_q(q), hold).ok()?;
+        w.last_mut()?.0 = "lower";
+        Some(w)
     }
 
     /// 손 단계 하나의 경유점. 지금 자세(self.at)에서 시작해 끝 자세로 옮겨 놓는다
@@ -591,7 +617,13 @@ impl Run {
                 // 닫고 문 것은 얼마나 두꺼운지 모른다: 적어도 닫기 전만큼 벌린다
                 let (was, full) = (self.shut.take().unwrap_or(0.0), std::mem::take(&mut self.full));
                 let open = (self.held.as_ref().map_or(grip, |h| h.jaw) + LET_GO).max(was);
-                let mut w = vec![("open", with5(self.at, open))];
+                // 든 것은 떨어뜨리지 않고 받치는 면까지 곧게 내려 놓는다
+                let down = self.set_down(&q0, hold).unwrap_or_default();
+                self.at = down.last().map_or(self.at, |x| x.1);
+                let q0 = model_q(&self.robot, &self.at);
+                let seed = arm_q(&q0);
+                let mut w = down;
+                w.push(("open", with5(self.at, open)));
                 let held = self.held.take();
                 if let Some(h) = &held {
                     // 끌어온 것은 지금 손이 있는 데에 있다(손잡이면 서랍도 함께)
@@ -798,6 +830,14 @@ fn plan_high(run: &mut Run, check: &mut crate::rl::Check, part: &[(usize, &Step)
                 return Ok(x);
             }
             Err(e) => no = no.or(Some(e)),
+        }
+        // `open` 앞에 내리는 길이 막힌 것이면 그 자리에서 놓는다
+        if !run.drop && held.is_some() && part.iter().any(|x| *x.1 == Step::Open) {
+            let mut next = Run { drop: true, ..run.clone() };
+            if let Ok(x) = plan(&mut next, check, part, held, from) {
+                *run = Run { drop: false, ..next };
+                return Ok(x);
+            }
         }
         if held.is_none() || !part.iter().any(|x| puts(x.1)) {
             break;
@@ -1527,6 +1567,23 @@ mod tests {
     fn a_full_hand_must_let_go_first() {
         let ok = |s: &str| lets_go(&parse(s).unwrap());
         assert!(ok("open; rest") && ok("go by 0 0 -40; open; pick O1") && !ok("rest") && !ok("pick O1; open") && !ok("go 200 0 90"));
+    }
+
+    /// 든 채 `open` 이면 받치는 면(책상 · 밑의 상자)까지 내려가서 놓는다. 내리지 않기로 하면 그 자리에서
+    #[test]
+    fn open_sets_the_object_down_first() {
+        let flat = Obj { top: kin::DESK_Z + 0.04, len: 0.14, wid: 0.14, ..cup(2, [0.24, -0.05]) };
+        for (to, under) in [([0.24, 0.05], 0.0), ([0.24, -0.05], 0.04)] {
+            let mut run = Run::new(robot(), vec![cup(1, [0.24, 0.05]), flat.clone()], UP);
+            pick_like(&mut run, &["O1".into()]).unwrap();
+            let z = tip(&run.robot, &model_q(&run.robot, &run.at))[2] - kin::DESK_Z;
+            run.keys(&Step::Go([to[0], to[1], z])).unwrap();
+            let (h, was) = (run.held.clone().unwrap(), run.clone());
+            let w = run.keys(&Step::Open).unwrap();
+            let p = h.over(&run.robot, &model_q(&run.robot, &w.iter().find(|x| x.0 == "open").unwrap().1));
+            assert!((p[2] - kin::DESK_Z - under - GAP).abs() < 0.005 && w[0].1[5] == kin::GRIP_TICK0, "{under}: {p:?}");
+            assert_eq!(Run { drop: true, ..was }.keys(&Step::Open).unwrap()[0].0, "open");
+        }
     }
 
     /// 놓은 컵에서 손끝이 컵 위로 다 나온 뒤에 옆으로 간다. 낮은 물체에서는 늘 오르던 만큼
