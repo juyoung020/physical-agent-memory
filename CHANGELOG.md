@@ -369,6 +369,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- `--help` after any `pam-arm` command only prints help: `servo`, `camera`, `scan` and `view` started instead.
 - After a motion that does not wait for the arm to settle, an arm that is blocked stops pushing after a second; before, nothing watched it until the next motion.
 - A policy run whose servos lost power while it ended is not answered `ok: true` any more.
 - `rl on place` that runs out of time with the object in the jaws ends there and keeps holding it; before, it opened the jaws in the air to pick again.

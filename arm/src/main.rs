@@ -76,6 +76,13 @@ struct Args {
     every: usize,
 }
 
+/// 제 도움말이 따로 있는 명령
+const HELPS: [&str; 10] = ["drive", "move", "rest", "sweep", "touch", "grip-cal", "look", "rl", "seq", "live"];
+/// 도움말만 물었나: 제 도움말이 없는 명령에 --help 를 붙이면 servo 는 그것을 포트로 받고 camera · scan · view 는 그대로 켜졌다
+fn asks_help(v: &[String]) -> bool {
+    v.iter().any(|a| a == "--help" || a == "-h") && !v.first().is_some_and(|c| HELPS.contains(&c.as_str()))
+}
+
 fn usage() -> ! {
     eprintln!(
         "pam-arm drive <장면> [--port N] [--stream <파일|->] [--run <프로그램>]   (관절 수준 시뮬, pam-arm drive --help)
@@ -99,7 +106,7 @@ fn usage() -> ! {
          pam-arm rest [--arm host:port]  ·  pam-arm grip-cal [--arm host:port]  ·  pam-arm touch <x> <y> [--go]   (실물이 움직임: 쉬는 자세로 가서 토크 끔 · 집게 빈손 닫힘 재기. pam-arm move --help)
          pam-arm models [check [--remote] | fetch [--optional] [--only <글,…>] [--to <폴더>] [--src <체크포인트>] | ls <체크포인트>]   (모델 · 팔 메쉬 · 시뮬 물체 확인 · 받기, docs/setup.md)
          pam-arm live [--arm host:port] [--port 8092] [--out <기억 폴더>] [-- <ondevice 인자>]   (실물 팔 실시간 책상 지도 + 뷰어 한 명령)
-         pam-arm servo <직렬 포트> [--log <파일>]  ·  pam-arm camera [--lib <realsense2>] [--check]   (실물 팔 서버 127.0.0.1:7755 · 7756 · 7757)
+         pam-arm servo <직렬 포트> [--log <파일>] [--acc <0-254>]  ·  pam-arm camera [--lib <realsense2>] [--check]   (실물 팔 서버 127.0.0.1:7755 · 7756 · 7757)
          pam-arm twin <장면.txt> [--arm host:port] [--robot <MJCF>] [--calib <json>] [--log <파일>]   (쌍둥이 팔 서버, 기본 127.0.0.1:17755 · 17756 · 17757)
          pam-arm sysid record-plan | send | fit <기록>... | check <기록>... | synth   (서보 모델 맞추기, docs/sysid.md)
          pam-arm quality <장면> <기억 폴더> [--floor-z m] [--robot <MJCF>] [--depth-eval <json>]
@@ -230,6 +237,12 @@ fn frame(robot: &kin::Robot, grip: Option<&grip::Grip>, hold: &mut held::RealTra
 
 fn main() {
     let v: Vec<String> = std::env::args().skip(1).collect();
+    match v.first().map(String::as_str) {
+        _ if !asks_help(&v) => {}
+        Some("twin") => return println!("{}", twin::HELP),
+        Some("sysid") => return println!("{}", sysid::HELP),
+        _ => usage(),
+    }
     // pam-arm drive <장면> … · pam-arm drive-send <port> …: 관절 수준 시뮬 세션(drive.rs)
     if v.first().map(String::as_str) == Some("drive") {
         let o = drive::parse(&v, kin::robot_xml()).unwrap_or_else(|| {
@@ -720,4 +733,14 @@ fn stdout_file(out: &str) -> Option<std::fs::File> {
 fn fail(e: &str) -> ! {
     eprintln!("pam-arm: {e}");
     std::process::exit(1)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn help_does_not_start_anything() {
+        let ask = |s: &str| super::asks_help(&s.split(' ').map(String::from).collect::<Vec<_>>());
+        assert!(["servo --help", "camera -h", "scan --help", "view --help", "sysid synth --help", "--help"].iter().all(|s| ask(s)));
+        assert!(!ask("move --help") && !ask("servo /dev/ttyACM0"));
+    }
 }
