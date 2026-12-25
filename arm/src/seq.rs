@@ -104,6 +104,8 @@ const LINE: f64 = 0.02;
 const PASS: f64 = 0.5;
 /// 놓는 키가 끝난 뒤 이만큼(s)부터 찍힌 사진으로 놓은 자리를 확인한다: 턱은 키보다 늦게 열린다
 const LET_S: f64 = 0.5;
+/// 다 빠르게 옮길 때 손 안에서 이만큼(m)까지만 더 미끄러지면 그렇게 간다
+const BRISK: f64 = 0.003;
 /// 집기를 시작할 자세에 와서 고르기를 많아야 이만큼 더 기다린다. 대개 가는 동안 끝나 있고, 다른 일로 바쁜 PC 에서만 기다린다: 헛집고 다시 집는 데는 6 초가 든다
 const CHOOSE: Duration = Duration::from_secs(5);
 /// 한 물체를 집어 보는 횟수
@@ -887,18 +889,18 @@ impl Go<'_> {
         Some((norm(sub(held.foot, was)) * 1e3).round())
     }
 
-    /// 물체 id 를 놓는 길들(놓은 뒤의 물체들, 경유점)을 물리로 끝까지. 답: 놓은 물체와 놓으려던 자리. 손 안의 자세를 모르면 None
-    fn fate(&self, id: u64, from: &[f64; 6], ways: &[(&[Obj], &[Way])]) -> Vec<Option<(Rest, V3)>> {
+    /// 물체 id 를 놓는 길들(놓은 뒤의 물체들, 경유점)을 물리로 끝까지. brisk 면 든 채로도 다 빠르게 가며, 물체는 어림보다 무겁고 미끄럽게. 답: 놓은 물체와 놓으려던 자리. 손 안의 자세를 모르면 None
+    fn fate(&self, id: u64, from: &[f64; 6], ways: &[(&[Obj], &[Way], bool)]) -> Vec<Option<(Rest, V3)>> {
         let hand = self.hand.as_ref().filter(|h| {
             let was = ticks(&self.run.robot, &h.q);
             (0..5).all(|j| (was[j] - from[j]).abs() <= SHORT)
         });
         let robot = &self.run.robot;
         ways.par_iter()
-            .map(|(objs, w)| {
+            .map(|(objs, w, brisk)| {
                 let o = objs.iter().find(|o| o.id == id)?;
-                let keys = crate::moveto::timed(from, w);
-                Some((hand?.drop(robot, from, &keys, keys.last()?.0 + crate::motion::TAIL)?, [o.c[0], o.c[1], o.bottom]))
+                let keys = crate::moveto::timed_held(from, w, if *brisk { 1.0 } else { crate::moveto::HELD });
+                Some((hand?.drop(robot, from, &keys, keys.last()?.0 + crate::motion::TAIL, *brisk)?, [o.c[0], o.c[1], o.bottom]))
             })
             .collect()
     }
@@ -1034,12 +1036,16 @@ impl Go<'_> {
             return Err(e);
         }
         // 놓은 뒤를 미리 본다. 넘어지면 다른 자리들을 한꺼번에 보고 그 가운데 서는 첫 것으로
-        let mut fate = Value::Null;
+        let (mut fate, mut brisk) = (Value::Null, false);
         if let (Some(p), Some(h)) = (part.iter().find(|x| puts(x.1)), &held) {
             let t = Instant::now();
             let say = |(r, to): &(Rest, V3)| json!({"stands": r.stands(*to), "lean_deg": r.lean.to_degrees().round(), "off_mm": (r.off(*to) * 1e3).round()});
-            if let Some(first) = self.fate(h.id, &from, &[(&self.run.objs, &w)])[0] {
+            let both = self.fate(h.id, &from, &[(&self.run.objs, &w, false), (&self.run.objs, &w, true)]);
+            if let Some(first) = both[0] {
                 fate = say(&first);
+                // 다 빠르게 가도 손 안에서 미끄러지지 않고 같은 데 서면 그렇게 간다
+                brisk = both[1].is_some_and(|b| b.0.stands(b.1) && b.0.slid < first.0.slid + BRISK);
+                (fate["brisk"], fate["slid_mm"]) = (json!(brisk), json!(both.iter().map(|b| b.map(|b| (b.0.slid * 1e4).round() / 10.0)).collect::<Vec<_>>()));
                 if !first.0.stands(first.1) {
                     let mut others = vec![];
                     for k in self.run.way_no + 1..=NUDGE.len() {
@@ -1051,13 +1057,14 @@ impl Go<'_> {
                             break;
                         }
                     }
-                    let ends: Vec<Option<(Rest, V3)>> = self.fate(h.id, &from, &others.iter().map(|x| (&x.0.objs[..], &x.1[..])).collect::<Vec<_>>());
+                    let ends: Vec<Option<(Rest, V3)>> = self.fate(h.id, &from, &others.iter().map(|x| (&x.0.objs[..], &x.1[..], false)).collect::<Vec<_>>());
                     // 자리를 하나로 시켰으면 거기서 NEAR 안에 서야 한다
                     let exact = matches!(p.1, Step::Place(_) | Step::PlaceOn(_));
                     let Some((x, end)) = others.into_iter().zip(ends).find_map(|(x, e)| e.filter(|e| e.0.stands(e.1) && !(exact && e.0.off(first.1) > NEAR)).map(|e| (x, e))) else {
                         return Err((p.0, format!("the held object would not stand there: it ends up leaning by {:.0} degrees, {:.0} mm away, and so it does around it", first.0.lean.to_degrees(), first.0.off(first.1) * 1e3)));
                     };
                     (self.run, w, of) = x;
+                    brisk = false;
                     fate = json!({"asked": fate, "taken": say(&end)});
                 }
                 fate["ms"] = json!((t.elapsed().as_secs_f64() * 1e3).round());
@@ -1086,6 +1093,9 @@ impl Go<'_> {
             _ => {}
         }
         let lab = self.run.held.as_ref().filter(|_| grab).map(|h| self.lab(h.id, from));
+        if brisk {
+            how["held"] = json!(1.0);
+        }
         let s = crate::moveto::send_as(&self.arm, &w, &how, in_hand(held.as_ref(), self.run.held.as_ref()))
             // 끝에 못 간 것은 마지막 단계의 일이다
             .map_err(|e| (if e.contains(SHORT_WHY) { n + took - 1 } else { n }, e))?;
@@ -1487,7 +1497,7 @@ mod tests {
             let w = run.keys(&Step::PlaceOn(vec!["O2".into()])).unwrap();
             let keys = crate::moveto::timed(&UP, &w);
             let o = &run.objs[0];
-            let r = h.drop(&run.robot, &with5(ticks(&run.robot, &h.q), jaw), &keys, keys.last().unwrap().0 + 0.3).unwrap();
+            let r = h.drop(&run.robot, &with5(ticks(&run.robot, &h.q), jaw), &keys, keys.last().unwrap().0 + 0.3, false).unwrap();
             (r, r.stands([o.c[0], o.c[1], o.bottom]))
         });
         assert!(ends[0].1 && !ends[1].1, "{ends:?}");

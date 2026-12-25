@@ -648,6 +648,10 @@ pub struct Perturb {
     /// 팔 관절 다섯 영점 어긋남(rad): 실물 관절 = 명령 + 이것
     pub joint_off: [f64; 5],
 }
+impl Perturb {
+    /// 어긋남 없음
+    pub const NONE: Perturb = Perturb { dxy: [0.0; 2], yaw: 0.0, mass: 1.0, friction: 1.0, grip_force: 1.0, kp: [1.0; 6], frictionloss: [1.0; 6], joint_off: [0.0; 5] };
+}
 
 /// 물체 제 틀(놓을 때 돌린 yaw 를 되돌린) 상자 크기(m): 돌려 놓아도 질량이 같게
 pub(crate) fn own_extent(o: &crate::sim::MeshObj) -> V3 {
@@ -1850,7 +1854,7 @@ mod tests {
         }
         let sc = crate::sim::load_scene(Path::new("scenes/real_foam.txt")).unwrap();
         let m = Model::new(&robot, &sc).unwrap();
-        let one = Perturb { dxy: [0.0; 2], yaw: 0.0, mass: 1.0, friction: 1.0, grip_force: 1.0, kp: [1.0; 6], frictionloss: [1.0; 6], joint_off: [0.0; 5] };
+        let one = Perturb::NONE;
         // 물체 위로 갔다 내려와 닫고 드는 짧은 길(맞고 틀림은 상관없이 두 세계가 같아야 한다)
         let up = [0.0, -0.6, 0.6, 1.2, 0.0, 1.5];
         let wps = vec![("start", sc.q0), ("pre", up), ("grasp", [0.0, -0.3, 0.8, 0.9, 0.0, 1.5]), ("close", [0.0, -0.3, 0.8, 0.9, 0.0, -0.19]), ("lift", [0.0, -0.6, 0.6, 1.2, 0.0, -0.19])];

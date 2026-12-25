@@ -74,7 +74,7 @@ const SPEED: [f64; 5] = [900.0; 5];
 const SPEED_UP: [f64; 2] = [600.0, 650.0];
 /// 물체를 문 채(턱을 다문 채) 갈 때의 배율. 미끄러지기 쉬운 16 장면 세 번씩(쌍둥이): 다 빠르게 하면 놓친 것이 14 번, 놓은 것이 48 번 가운데 19 번이고,
 /// 이 배율이면 8 번 · 28 번이다(2026-12-25 앞의 빠르기에서는 15 번 · 23 번)
-const HELD: f64 = 0.6;
+pub(crate) const HELD: f64 = 0.6;
 /// 구간 가장 짧은 시간(s): 옮기기 · 내리기(down · lower) · 집게 닫기/벌리기 · 쥐고 머묾 · 새 자리 내려다보기
 const MIN_S: f64 = 0.2;
 const DOWN_S: f64 = 0.25;
@@ -345,8 +345,13 @@ const JUDGE: Pace = Pace { joint: [533.0; 5], up: [240.0, 320.0], grip: 600.0, s
 
 /// 경유점마다 시각(s): 가장 많이 도는 관절이 SPEED × [`pace`] 를 넘지 않게. 빨라지고 느려지는 것은 motion::goal_at 이 BLEND 동안 고르게 한다
 pub(crate) fn timed(from: &[f64; 6], w: &[Way]) -> Vec<(f64, [f64; 6])> {
+    timed_held(from, w, HELD)
+}
+
+/// [`timed`] 와 같고, 턱을 다문 채 가는 구간의 배율을 held 로
+pub(crate) fn timed_held(from: &[f64; 6], w: &[Way], held: f64) -> Vec<(f64, [f64; 6])> {
     let k = pace();
-    times(from, w, &Pace { joint: SPEED.map(|v| v * k), up: SPEED_UP.map(|v| v * k), grip: GRIP_SPEED * k, shut: HELD, min: MIN_S / k, down: DOWN_S / k, glide: GLIDE_S / k })
+    times(from, w, &Pace { joint: SPEED.map(|v| v * k), up: SPEED_UP.map(|v| v * k), grip: GRIP_SPEED * k, shut: held, min: MIN_S / k, down: DOWN_S / k, glide: GLIDE_S / k })
 }
 
 /// 길을 견주는 값(s): 집는 방법의 점수는 이것에 비뚤어짐 · 치우침을 더한 것이라, 팔의 빠르기로 재면 빠르기를 바꿀 때마다 다른 데를 문다
@@ -434,10 +439,10 @@ pub(crate) struct Sent {
     pub(crate) at: f64,
 }
 
-/// [`send`] 와 같고, 끝나는 방법(motion::End)을 how 로 준다
+/// [`send`] 와 같고, 끝나는 방법(motion::End)을 how 로 준다. how 의 held = 턱을 다문 채 갈 때의 배율(기본 [`HELD`])
 pub(crate) fn send_as(arm: &ArmAddr, w: &[Way], how: &Value, hold: Option<u64>) -> Result<Sent, String> {
     let s = arm.state()?;
-    let keys = timed(&s, w);
+    let keys = timed_held(&s, w, how["held"].as_f64().unwrap_or(HELD));
     let mut req = how.clone();
     req["keys"] = json!(keys);
     let at = crate::source::now();

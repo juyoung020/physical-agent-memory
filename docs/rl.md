@@ -224,4 +224,4 @@ The check on the arm model has no contact forces. For `pick` it lets the jaws pu
 | twin with joints nearly as late as the real ones | 10 of 16 | 1.5 to 2.3 s |
 | `twin`: joints faster than the real ones | 12 of 16 | 1.0 to 3.1 s |
 
-The weights before these, which lifted the real roll in 13 of 14 tries, lift 5 and 7 of the same 16. Each object was tried once, so one or two objects more or less mean nothing. Not lifted on that twin: in four the jaws closed on nothing (one of them a scanned roll that is lifted without `--slow`), one was not reached within 6 s, and one scanned roll was refused by the check before the start.
+The weights before these, which lifted the real roll in 13 of 14 tries, lift 5 and 7 of the same 16. Each object was tried once, so one or two objects more or less mean nothing. Not lifted on that twin: in four the jaws closed on nothing (one of them a scanned roll that is lifted when the joints follow at once), one was not reached within 6 s, and one scanned roll was refused by the check before the start.

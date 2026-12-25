@@ -32,12 +32,16 @@ const LEAN: f64 = 0.17;
 const OFF_Z: f64 = 0.012;
 /// 벌리기 전에 물체가 손에서 이만큼(m) 넘게 빠졌으면 놓친 것
 const SLIP: f64 = 0.03;
+/// 빠르게 옮겨도 되는지는 지도의 어림보다 무겁고 미끄러운 물체로 본다: 질량 · 마찰의 배
+const SLICK: (f64, f64) = (1.3, 0.8);
 /// 명령 간격(s)
 const DT: f64 = 0.02;
 
 /// 지도의 물체들로 된 물리
 pub(super) struct Lab {
     model: phys::Model,
+    /// 무겁고 미끄러운 같은 장면([`SLICK`])
+    slick: phys::Model,
     zero: [f64; 6],
     /// 물체들이 자리 잡을 때의 팔
     q0: [f64; 6],
@@ -84,6 +88,8 @@ pub(super) struct Rest {
     pub(super) lean: f64,
     /// 바닥 가운데
     pub(super) foot: V3,
+    /// 벌리기 전까지 손 안에서 미끄러진 가장 큰 거리(m)
+    pub(super) slid: f64,
 }
 
 impl Rest {
@@ -165,9 +171,12 @@ impl Lab {
         }
         let (who, o, mid) = who?;
         let zero = crate::source::zero(robot);
-        let l = Lab { model: phys::Model::new(xml, &sc).ok()?, zero, q0: kin::model_from_ticks(&zero, from), who, o, mid };
+        let model = phys::Model::new(xml, &sc).ok()?;
+        let slick = model.perturbed(who, &phys::Perturb { mass: SLICK.0, friction: SLICK.1, ..phys::Perturb::NONE }).ok()?;
+        let l = Lab { model, slick, zero, q0: kin::model_from_ticks(&zero, from), who, o, mid };
         // 자리 잡은 상태가 모델에 남는다
         phys::PhysScene::new(&l.model, &l.q0).ok()?;
+        phys::PhysScene::new(&l.slick, &l.q0).ok()?;
         Some(l)
     }
 
@@ -238,10 +247,10 @@ impl Hand {
         crate::moveto::solid::faces(&self.lab.o).iter().flatten().map(|p| kin::add(kin::mv(&self.r, *p), self.t)).collect()
     }
 
-    /// 자세 from(틱)에서 키를 따라가 시각 end 까지, 그 뒤 AFTER 동안. 벌리기 전에 물체가 빠지면(어림이 실제와 다르다) None
-    pub(super) fn drop(&self, robot: &Robot, from: &[f64; 6], keys: &[(f64, [f64; 6])], end: f64) -> Option<Rest> {
+    /// 자세 from(틱)에서 키를 따라가 시각 end 까지, 그 뒤 AFTER 동안. slick 이면 무겁고 미끄러운 물체로. 벌리기 전에 물체가 빠지면(어림이 실제와 다르다) None
+    pub(super) fn drop(&self, robot: &Robot, from: &[f64; 6], keys: &[(f64, [f64; 6])], end: f64, slick: bool) -> Option<Rest> {
         let zero = &self.lab.zero;
-        let mut ps = phys::PhysScene::new(&self.lab.model, &self.lab.q0).ok()?;
+        let mut ps = phys::PhysScene::new(if slick { &self.lab.slick } else { &self.lab.model }, &self.lab.q0).ok()?;
         ps.w.set_state(Some(&self.state.0), Some(&self.state.1), None);
         ps.w.forward();
         let mut p = Puppet::go_on(ps, *zero, &self.drive);
@@ -252,14 +261,15 @@ impl Hand {
             let ((r, t), h) = (p.went(self.lab.who), robot.tcp(&p.ps.arm()));
             kin::mtv(&h.r, kin::sub(kin::add(kin::mv(&r, [o.c[0], o.c[1], o.bottom]), t), h.p))
         };
-        let at0 = in_hand(&p);
+        let (at0, mut slid) = (in_hand(&p), 0.0f64);
         for i in 0..((end + AFTER) / DT) as usize {
             let t = i as f64 * DT;
             p.to(t);
             let mut g = motion::goal_at(from, keys, t.min(end));
             if let Some(at) = hold {
+                slid = slid.max(kin::norm(kin::sub(in_hand(&p), at0)));
                 if g[5] > at + motion::RELEASE {
-                    if kin::norm(kin::sub(in_hand(&p), at0)) > SLIP {
+                    if slid > SLIP {
                         return None;
                     }
                     hold = None;
@@ -271,6 +281,6 @@ impl Hand {
             p.bus.sync_goal(&g.map(|x| x.round().clamp(0.0, 4095.0) as u16));
         }
         let (r, t) = p.went(self.lab.who);
-        Some(Rest { lean: r[2][2].clamp(-1.0, 1.0).acos(), foot: kin::add(kin::mv(&r, [o.c[0], o.c[1], o.bottom]), t) })
+        Some(Rest { lean: r[2][2].clamp(-1.0, 1.0).acos(), foot: kin::add(kin::mv(&r, [o.c[0], o.c[1], o.bottom]), t), slid })
     }
 }
