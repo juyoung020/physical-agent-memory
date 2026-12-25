@@ -277,6 +277,9 @@ const LEAN_HIT: f64 = 0.6;
 const LEAN_VIS: f64 = 0.8;
 /// 옮긴 자리에서도 이만큼은 보여야 견준 것
 const LEAN_SEEN: f64 = 0.2;
+/// 기다리는 물체의 한쪽으로 볼 거리(물체 반지름에 더해, m) · 생김새([`Memory::piece_of_waiting`])
+const PIECE_BY: f64 = 0.03;
+const PIECE_COS: f32 = 0.8;
 /// 놓은 물체로 볼 생김새 코사인 하한
 const SETTLE_COS: f32 = 0.4;
 /// 맞추기를 기다리는 물체에 합쳐져도 되는 조각의 점 수(쥔 순간 모습의 점 수에 대한 몫)
@@ -737,6 +740,8 @@ pub struct Obj {
     pub carry0: Option<Box<Grip0>>,
     /// 놓은 뒤 처음 제대로 본 장면에 맞추기를 기다림
     pub settle: Option<Settle>,
+    /// 딛는 면의 높이(물체 틀 z): 본 자리에서 처음 쥘 때 잰 것. 다시 볼 때까지 그대로 쓴다: 쥘 때마다 다시 재면 잘못 뜬 만큼이 제 높이가 된다
+    foot: Option<f64>,
     /// 칸(점 칸 키) → 잇달아 빈 곳으로 보인 장면 수(닿으면 지움): CELL_CARVE_N 이면 그 칸을 뺌
     pub free: FastMap<u64, u8>,
     /// 칸 빔을 마지막으로 센 카메라 자리: 1 cm 넘게 움직여야 다시 셈(가만히 선 카메라의 같은 깊이 오차를 여러 번 세지 않게)
@@ -806,7 +811,7 @@ impl Obj {
     fn new(id: u32, c: V3, ext: V3, stamp: f64, seg: u32, cam: Option<V3>) -> Obj {
         Obj {
             id, score: 0.0, n_obs: 0, first_pos: c, pos: c,
-            extent: ext, last_seen: stamp, first_t: stamp, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_by: "", moving: None, known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
+            extent: ext, last_seen: stamp, first_t: stamp, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state: "seen", moved_from: None, moved_by: "", moving: None, known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, foot: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
             crop: None, crop_area: 0, crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: seg, segs: vec![], nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
             mdirty: true, solid: Default::default(), span: Default::default(), gallery: vec![], gcell: gcell(&c), look_seg: 0, seen_c: c, seen_t: stamp,
             views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), restored: None,
@@ -1435,7 +1440,7 @@ impl Memory {
         let g = gcell(&pos);
         let state = if state == "seen" { "seen" } else { "gone" };
         self.objs.push(Obj {
-            id, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", moving: None, known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
+            id, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, state, moved_from, moved_by: "", moving: None, known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, foot: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
             crop: None, crop_area: 0, crop_ver: 0, dirty: true, stamp: 1, n_pts: pts.len(), crop_saved: 0, cells_saved: pts.len(), saved_t: 0.0, last_seg: RESTORED_SEGS[APART_N - 1], segs: RESTORED_SEGS.to_vec(), nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
             mdirty: true, solid: Default::default(), span: Default::default(), gallery, gcell: g, look_seg: RESTORED_SEGS[APART_N - 1], seen_c: pos, seen_t: 0.0,
             views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), restored: Some(std::sync::Arc::new(saved)), marks: vec![], marked: false,
@@ -1546,9 +1551,10 @@ impl Memory {
     pub fn hold(&mut self, id: u32, pose: (crate::geom::M3, V3)) -> bool {
         let Some(&i) = self.at.get(&id) else { return false };
         let i = i as usize;
-        // 맞추지 못한 채 다시 쥠: 놓은 뒤 본 것까지가 몸
+        // 맞추지 못한 채 다시 쥠: 그동안 본 것은 어긋난 자리에 쌓인 것이라 버리고 몸 그대로
         if self.objs[i].settle.take().is_some() {
-            self.adopt(i);
+            let at = self.objs[i].pose;
+            self.place(i, at);
         }
         self.own_frame(i);
         self.hold_seq += 1;
@@ -1588,6 +1594,7 @@ impl Memory {
         let o = &mut self.objs[i];
         o.body = Some(Box::new(Body { cells: std::sync::Arc::new(cells), support, shape: None }));
         (o.shape_asked, o.shape_top) = (0, 0.0);
+        o.foot = None;
         o.views.clear();
         self.place(i, ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]));
     }
@@ -1672,9 +1679,10 @@ impl Memory {
     }
 
     /// 물체 id 가 지금 자리에서 딛는 면의 높이: 물체 밑과 둘레(UNDER_M)에 있는 장면 점(scene, 이름 없는 책 · 상자 윗면 포함)과 다른 물체의 칸 가운데
-    /// 물체 바닥 높이 low 에서 올라올 수 있는 만큼(UNDER_UP) 안의 가장 높은 면(칸의 UNDER_SHARE 가 그 높이 위). 본 점이 없으면 책상 floor
-    fn ground(&self, id: u32, low: f64, scene: &[V3], floor: f64) -> f64 {
-        let Some(&i) = self.at.get(&id) else { return floor };
+    /// 물체 바닥 높이 low 에서 올라올 수 있는 만큼(UNDER_UP) 안의 가장 높은 면(칸의 UNDER_SHARE 가 그 높이 위). 그보다 높이 솟은 칸은 받침이 아니라
+    /// 서 있는 것의 옆면이다(집었다 제자리에 놓은 물체가 제 옛 벽을 딛고 놓을 때마다 1 cm 넘게 떠올랐다). 본 면이 없으면 None
+    fn surface(&self, id: u32, low: f64, scene: &[V3]) -> Option<f64> {
+        let &i = self.at.get(&id)?;
         let cell = |p: &V3| [(p[0] / UNDER_CELL).floor() as i32, (p[1] / UNDER_CELL).floor() as i32];
         let r = (UNDER_M / UNDER_CELL).ceil() as i32;
         let mut foot: FastMap<[i32; 2], f64> = FastMap::default();
@@ -1683,17 +1691,21 @@ impl Memory {
             (-r..=r).for_each(|x| (-r..=r).for_each(|y| { foot.insert([c[0] + x, c[1] + y], f64::MIN); }));
         }
         let others = self.objs.iter().filter(|o| o.id != id && o.carry.is_none() && !o.off_desk()).flat_map(|o| o.cells.values()).filter(|v| v.n > 0).map(mean);
-        for p in scene.iter().copied().chain(others).filter(|p| p[2] <= low + UNDER_UP) {
+        for p in scene.iter().copied().chain(others) {
             if let Some(z) = foot.get_mut(&cell(&p)) {
                 *z = z.max(p[2]);
             }
         }
-        let mut z: Vec<f64> = foot.into_values().filter(|z| *z > f64::MIN).collect();
+        let mut z: Vec<f64> = foot.into_values().filter(|z| *z > f64::MIN && *z <= low + UNDER_UP).collect();
         if z.len() < UNDER_MIN {
-            return floor;
+            return None;
         }
         z.sort_by(|a, b| b.total_cmp(a));
-        z[(z.len() as f64 * UNDER_SHARE) as usize].max(floor)
+        Some(z[(z.len() as f64 * UNDER_SHARE) as usize])
+    }
+
+    fn ground(&self, id: u32, low: f64, scene: &[V3], floor: f64) -> f64 {
+        self.surface(id, low, scene).map_or(floor, |z| z.max(floor))
     }
 
     /// 물체 id 가 지금 딛고 선 면의 높이(세계 z): 밑에 있는 다른 물체의 윗면, 없으면 책상 floor. 메시와 완성 모양은 여기까지만 내려온다
@@ -1711,15 +1723,21 @@ impl Memory {
     pub fn stood(&mut self, id: u32, scene: &[V3], floor: f64) {
         let Some(low) = self.low(id) else { return };
         let g = self.ground(id, low, scene, floor);
-        if let Some(c) = self.at.get(&id).and_then(|&i| self.objs[i as usize].carry0.as_mut()) {
-            c.gap = Some((low - g).max(0.0));
+        let Some(&i) = self.at.get(&id) else { return };
+        let o = &mut self.objs[i as usize];
+        let foot = *o.foot.get_or_insert(g - o.pose.1[2]);
+        if let Some(c) = o.carry0.as_mut() {
+            c.gap = Some((low - foot - o.pose.1[2]).max(0.0));
         }
     }
 
-    /// [`Memory::release`] 와 같고, 놓은 자리 밑에 있는 면(책 위 · 책상) 위에 세움
+    /// [`Memory::release`] 와 같고, 놓은 자리 밑에 있는 면(책 위 · 책상) 위에 세움. 면이 안 보이면 거의 제자리일 때 쥐기 전 면, 아니면 책상
     pub fn release_on(&mut self, id: u32, scene: &[V3], floor: f64) -> Option<(crate::geom::M3, V3)> {
-        let gap = self.objs[*self.at.get(&id)? as usize].carry0.as_ref()?.gap;
-        let to = gap.zip(self.low(id)).map(|(gap, low)| self.ground(id, low - gap, scene, floor) + gap);
+        let o = &self.objs[*self.at.get(&id)? as usize];
+        let g0 = o.carry0.as_ref()?;
+        let back = (o.pos[0] - g0.pos[0]).hypot(o.pos[1] - g0.pos[1]) < 0.5 * o.size[0].min(o.size[1]);
+        let before = o.foot.filter(|_| back).map_or(floor, |f| (f + g0.at.1[2]).max(floor));
+        let to = g0.gap.zip(self.low(id)).map(|(gap, low)| self.surface(id, low - gap, scene).map_or(before, |z| z.max(floor)) + gap);
         self.set_down(id, to)
     }
 
@@ -1762,6 +1780,17 @@ impl Memory {
                 self.objs[i].settle = Some(Settle::new());
             }
         }
+    }
+
+    /// 어느 기록에도 안 드는 검출이 자리를 아직 모르는 물체의 한쪽으로 보이나: 그 둘레에 있고, 그 물체를 닮았고, 그보다 크지 않음. 집게 옆으로 일부만 보인
+    /// 놓은 물체가 새 물체로 하나 더 생겼다가 다음 장면에 합쳐지지 않게(실물 2026-12-25 테이프). 답: 그 물체
+    pub fn piece_of_waiting(&self, ext: &V3, c: &V3, look: Option<&crate::ident::Look>) -> Option<u32> {
+        let p = look?.proto.as_deref()?;
+        self.objs.iter().find(|o| {
+            let half = 0.5 * o.extent[0].hypot(o.extent[1]);
+            o.settle.is_some() && !o.off_desk() && (c[0] - o.pos[0]).hypot(c[1] - o.pos[1]) < half + PIECE_BY
+                && ext[0].hypot(ext[1]) <= PIECE_GROW * 2.0 * half && gallery_cos(o, p).is_some_and(|x| x >= PIECE_COS)
+        }).map(|o| o.id)
     }
 
     /// 맞추기를 기다리는 놓은 물체가 있나
@@ -1856,6 +1885,8 @@ impl Memory {
                     };
                     common::info!("{head} 이미 맞음, 끝냄(면에 {:.1} mm 붙임) | {tried}", j.shift * 1e3);
                     o.settle = None;
+                    // 본 자리가 확인됐다: 다음에 쥘 때 딛는 면을 새로 잼
+                    o.foot = None;
                     let to = compose(&(j.r, j.t), &o.pose);
                     self.place(i, to);
                     self.settled = true;
@@ -4786,6 +4817,28 @@ mod tests {
         assert!(!m.settling() && o.extent[0] < 0.10 && (o.pos[0] - 0.300).abs() < 0.004 && (o.pos[1] - 0.060).abs() < 0.004, "{:?} {:?}", o.pos, o.extent);
         // 화면의 촘촘한 점도 함께 버린다
         assert_eq!(m.owns, vec![crate::owned::Own::Forget { id: o.id, back: None }]);
+    }
+
+    /// 놓은 뒤 아직 자리를 모르는 고리 곁에 같은 테이프의 한쪽이 보임: 새 물체가 아니다. 닮지 않았거나, 멀거나, 기다리는 물체가 없으면 새 물체
+    #[test]
+    fn a_piece_beside_an_object_waiting_for_a_view_is_not_new() {
+        let ring = |c: [f64; 2], part: usize| -> Vec<(V3, [u8; 3])> {
+            (0..part).flat_map(|i| (0..6).map(move |z| { let (s, k) = (i as f64 * std::f64::consts::TAU / 120.0).sin_cos(); ([c[0] + 0.041 * k, c[1] + 0.041 * s, 0.008 * z as f64], [200u8; 3]) })).collect()
+        };
+        let mut m = Memory::new(0.006, 0.02);
+        for i in 0..4 {
+            m.n_seg += 1;
+            m.update(0.9, &ring([0.258, 0.062], 120), 0.3, i as f64, 1, || Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+        }
+        m.objs[0].gallery = vec![Rec { proto: at_cos(1.0).into(), sig: None, dir: [0.0; 3], jaw: 0.0, px: GALLERY_MIN_PX, z: Default::default() }];
+        let ask = |m: &Memory, c: [f64; 2], cos: f32| {
+            let o = Obs::new(&ring(c, 40), 0.02);
+            m.piece_of_waiting(&o.ext, &o.c, Some(&crate::ident::Look { proto: Some(at_cos(cos).into()), ..Default::default() }))
+        };
+        assert_eq!(ask(&m, [0.282, 0.062], 0.9), None, "기다리지 않음");
+        m.touched(&[[0.258, 0.062, 0.0]]);
+        assert_eq!(ask(&m, [0.282, 0.062], 0.9), Some(m.objs[0].id));
+        assert_eq!((ask(&m, [0.282, 0.062], 0.6), ask(&m, [0.40, 0.062], 0.9)), (None, None));
     }
 
     /// 닿은 뒤 옛 자리가 화면 밖이어도, 아주 닮은 물체가 11 cm 옆에 보이면 그리로 옮긴다. 덜 닮으면(다른 테이프) 그대로 둔다

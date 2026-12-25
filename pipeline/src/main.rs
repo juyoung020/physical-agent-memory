@@ -4046,6 +4046,14 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
                 (0..ds.len()).filter(|&e| e != di && (ids[e] == Some(id) || (e > di && kept[e] == Some(id)))).map(|e| mask_share(d, &ds[e])).max_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1))).map(|(h, n)| (h as u32, n as u32))
             })
         });
+        if to.is_none()
+            && let Some(id) = mem.piece_of_waiting(&obs.ext, &obs.c, looks.get(di))
+        {
+            if wt {
+                common::info!("watch: 검출 {di} 는 자리를 기다리는 O{id} 의 한쪽으로 봄");
+            }
+            continue;
+        }
         let id = mem.update_obs(to, d.score, pts, obs, *med as f32, t, crop_score(rgb, w, h, x1, y1, bw, bh, m), crop, Some(pwc), looks.get(di));
         ids[di] = Some(id);
         detlog::det(mem.n_seg, id, pts);
@@ -5464,6 +5472,21 @@ mod grab_tests {
         }
         let (_, z) = put([0.1, 0.0], 0.0, [0.3, 0.02], 0.006);
         assert!(z.abs() < 0.003, "책상 → 책상: {z}");
+        // 집었다 제자리에 놓기를 되풀이해도 떠오르지 않는다: 점 지도에 제 옛 벽이 남아 있어도(실물 2026-12-25, 놓을 때마다 11–17 mm 떠오름)
+        for (base, at) in [(0.0, [0.2, 0.0]), (0.020, [0.2, 0.2])] {
+            let mut m = Memory::new(0.006, 0.04);
+            let id = seen(&mut m, [at[0], at[1], base + 0.022], [0.080, 0.080, 0.044], 14);
+            let own: Vec<V3> = m.objs[0].cells.values().map(|v| v.sum.map(|x| x as f64 / v.n as f64)).chain(scene.iter().copied()).collect();
+            let z0 = m.objs[0].pos[2];
+            for k in 0..4 {
+                assert!(m.hold(id, (i3, [at[0], at[1], base])));
+                m.stood(id, &own, 0.0);
+                m.carry_to(id, (i3, [at[0], at[1], base + 0.1]));
+                m.carry_to(id, (i3, [at[0] - 0.002, at[1], base + 0.006]));
+                m.release_on(id, &own, 0.0);
+                assert!((m.objs[0].pos[2] - z0).abs() < 0.003, "{base} {k}: {} {z0}", m.objs[0].pos[2]);
+            }
+        }
         // 책 옆에 붙여 놓아도 책 높이로 튀어 오르지 않음
         let (_, z) = put([0.2, 0.0], 0.0, [0.2, 0.105], 0.002);
         assert!(z.abs() < 0.003, "책 옆: {z}");

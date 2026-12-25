@@ -32,6 +32,8 @@ const BEFORE: f64 = 2.5;
 /// 옛 모습이 새 자리에서 맞은 것으로 보는 평균 어긋남(색 · 높이, 0–1)의 상한 · 새 사진에 보인 몫의 하한
 const FIT_MAX: f64 = 0.52;
 const FIT_SEEN: f64 = 0.4;
+/// 쥔 기록이 쥐기 전 물체 둘레에 있었다고 볼 거리(m)
+const REACH: f64 = 0.05;
 /// 놓은 자리와 다음에 쥔 자리가 이 안이면(m) 같은 물체를 다시 쥔 것
 const SAME_THING: f64 = 0.07;
 /// 길쭉한 물체(긴 변 / 짧은 변)와, 그 가운데가 정의에 따라 다를 수 있는 거리(m)
@@ -392,7 +394,9 @@ fn score(holds: &[Hold], tl: &[Snap], end: f64) -> Vec<Value> {
         let near = |s: &[Rec], c: &V3| s.iter().filter(|r| xy(&r.p, c) < 0.05).min_by(|a, b| xy(&a.p, c).total_cmp(&xy(&b.p, c))).map(|r| r.id);
         let flat = |p: [f64; 2]| [p[0], p[1], 0.0];
         let old = h.old.map_or(h.from, |p| flat(p.0));
-        let id = near(at(h.t0 - 1e-3), &old).or(held);
+        // 조각이 겹쳐 있으면 가장 가까운 것이 곧 합쳐져 없어질 조각일 수 있다: 쥐었다고 한 것이 그 자리에 있었으면 그것
+        let there = held.filter(|i| at(h.t0 - 1e-3).iter().any(|r| r.id == *i && xy(&r.p, &old) < REACH));
+        let id = there.or(near(at(h.t0 - 1e-3), &old)).or(held);
         // 높이는 지도의 쥐기 전 높이에서 진짜로 오른 만큼(물체 가운데 높이는 옆면을 얼마나 보았나에 달려 정답을 정할 수 없다)
         let z0 = id.and_then(|id| at(h.t0 - 1e-3).iter().find(|r| r.id == id).map(|r| r.p));
         let new = h.new;

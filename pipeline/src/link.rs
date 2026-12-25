@@ -60,8 +60,9 @@ const PAD_X: f64 = -0.0079;
 const PAD_Y: f64 = 0.0086;
 /// 다 벌린 턱 사이(m)
 const OPEN: f64 = 0.068;
-/// 턱 사이의 점이 이만큼(m) 끊기면 다른 벽
-const WALL: f64 = 0.008;
+/// 닫는 축을 따라 무게를 모으는 칸(m) · 벽으로 보는 두께(가장 두꺼운 곳의 몫)
+const BIN: f64 = 0.002;
+const WALL_SHARE: f64 = 0.35;
 /// 물린 자리(집게 끝, 링크 좌표)
 const TIP: V3 = [PAD_X, -0.0002, -0.0981];
 /// 길쭉한 물체: 위에서 본 점 퍼짐의 긴 쪽 / 짧은 쪽이 이만큼 넘으면 긴 변이 턱을 따라 돈다 · 돌 수 있는 각(도; 더 어긋난 것은 끝을 문 것)
@@ -84,7 +85,7 @@ pub fn seat(l: &(M3, V3), pts: &[(V3, f64)]) -> Option<(M3, V3)> {
             to = (r, sub(&tip, &mv(&r, &tip)));
         }
     }
-    let there: Vec<V3> = pts.iter().map(|p| add(&mv(&to.0, &p.0), &to.1)).collect();
+    let there: Vec<(V3, f64)> = pts.iter().map(|p| (add(&mv(&to.0, &p.0), &to.1), p.1)).collect();
     let t = slide(l, &there)?;
     Some((to.0, add(&to.1, &t)))
 }
@@ -103,21 +104,29 @@ fn spread(pts: &[(V3, f64)]) -> Option<(f64, f64)> {
 }
 
 /// [`seat`] 의 미는 몫
-fn slide(l: &(M3, V3), pts: &[V3]) -> Option<V3> {
+fn slide(l: &(M3, V3), pts: &[(V3, f64)]) -> Option<V3> {
     let rt = transpose(&l.0);
-    let mut x: Vec<f64> = pts
-        .iter()
-        .map(|p| mv(&rt, &sub(p, &l.1)))
-        .filter(|q| q[1].abs() <= PAD_Y && q[0] > PAD_X - OPEN / 2.0 && q[0] < PAD_X + OPEN)
-        .map(|q| q[0])
-        .collect();
-    x.sort_unstable_by(f64::total_cmp);
-    // 고정 턱 쪽 끝(5 %: 튄 점 하나가 정하지 않게)이 패드 면에 닿게. 고리 · 컵은 벽이 둘이고 문 것은 하나다: 패드 앞에 있는 벽 가운데 가까운 것.
-    // 닫는 턱은 고정 턱 쪽으로만 민다: 기억이 고정 턱과 겹쳐 있으면 그것은 밀린 것이 아니라 어긋난 것이다. 실물에서 진짜로 밀린 몫은 늘 이쪽이다([`seat`])
-    let mut walls: Vec<&[f64]> = x.chunk_by(|a, b| b - a < WALL).collect();
-    walls.retain(|w| w.len() * 10 >= x.len());
-    let near = walls.iter().map(|w| PAD_X - w[w.len() / 20]).filter(|d| *d <= 0.0).max_by(f64::total_cmp);
-    let d = near.or((!walls.is_empty()).then_some(0.0))?;
+    // 패드 앞 띠의 무게를 닫는 축을 따라 모음
+    let n = ((1.5 * OPEN) / BIN) as usize;
+    let mut bin = vec![0.0; n];
+    for (p, w) in pts {
+        let q = mv(&rt, &sub(p, &l.1));
+        let k = ((q[0] - PAD_X + OPEN / 2.0) / BIN).floor();
+        if q[1].abs() <= PAD_Y && k >= 0.0 && (k as usize) < n {
+            bin[k as usize] += w;
+        }
+    }
+    let near = |k: usize| (k.saturating_sub(1)..(k + 2).min(n)).map(|i| bin[i]).sum::<f64>() / 3.0;
+    let thick: Vec<f64> = (0..n).map(near).collect();
+    let most = thick.iter().copied().fold(0.0, f64::max);
+    if most <= 0.0 {
+        return None;
+    }
+    // 고정 턱 쪽 면이 패드에 닿게. 면 = 무게가 가장 두꺼운 곳의 WALL_SHARE 를 넘는 곳의 끝(고리 안쪽에 얇게 번진 점은 벽이 아니다). 고리 · 컵은 벽이 둘이고
+    // 문 것은 하나다: 덜 움직이는 벽. 거의 늘 닫는 턱이 고정 턱 쪽으로 밀지만([`seat`]), 기억이 고정 턱과 겹쳐 있으면 반대로 옮긴다: 다 닫힌 집게가 문 벽은
+    // 패드 앞에 있다(실물에서 테이프를 네 번 집었다 놓는 동안 지도가 패드 뒤 27 mm 에 남아 있었다)
+    let solid = |k: usize| thick[k] >= WALL_SHARE * most;
+    let d = (0..n).filter(|&k| solid(k) && (k == 0 || !solid(k - 1))).map(|k| OPEN / 2.0 - (k as f64 + 0.5) * BIN).min_by(|a, b| a.abs().total_cmp(&b.abs()))?;
     // 책상 위에서 밀린다: 기운 턱이라도 가로로만
     let a = mv(&l.0, &[1.0, 0.0, 0.0]);
     let flat = a[0].hypot(a[1]);
@@ -171,23 +180,28 @@ mod tests {
     fn a_ring_bitten_at_its_wall_stays() {
         // 고리(안 지름 50, 벽 6 mm)의 벽을 물고 고정 턱은 고리 안: 맞은편 벽이 턱 뒤에 있어도 문 벽이 패드에 닿은 채 그대로. 턱이 기울어도 뜨지 않음
         let c = PAD_X + 0.001 - 0.025;
-        let ring: Vec<V3> = (0..2000).map(|i| { let (a, r) = (i as f64 * 0.7, 0.025 + 0.006 * (i % 7) as f64 / 6.0); [c + r * a.cos(), r * a.sin(), -0.085] }).collect();
+        let ring: Vec<(V3, f64)> = (0..2000).map(|i| { let (a, r) = (i as f64 * 0.7, 0.025 + 0.006 * (i % 7) as f64 / 6.0); ([c + r * a.cos(), r * a.sin(), -0.085], 10.0) })
+            // 안쪽에 얇게 번진 점
+            .chain((0..400).map(|i| ([c - 0.024 + 0.048 * (i % 20) as f64 / 19.0, -0.01 + 0.001 * (i / 20) as f64, -0.09], 1.0))).collect();
         let l = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]);
         assert!(norm(&slide(&l, &ring).unwrap()) < 0.003);
         let tilt = (turn(&[0.0, 1.0, 0.0], 0.3), [0.0; 3]);
-        let pts: Vec<V3> = ring.iter().map(|p| mv(&tilt.0, &add(p, &[0.01, 0.0, 0.0]))).collect();
+        let pts: Vec<(V3, f64)> = ring.iter().map(|p| (mv(&tilt.0, &add(&p.0, &[0.01, 0.0, 0.0])), p.1)).collect();
         let t = slide(&tilt, &pts).unwrap();
         assert!(t[2] == 0.0 && (t[0].abs() - 0.01).abs() < 0.004, "{t:?}");
+        // 테이프(바깥 지름 92, 벽 9 mm)를 지도가 패드 뒤 27 mm 에 두고 있음(실물 2026-12-25): 문 벽이 패드 앞으로 오게
+        let tape: Vec<(V3, f64)> = (0..3000).map(|i| { let (a, r) = (i as f64 * 0.7, 0.037 + 0.009 * (i % 7) as f64 / 6.0); ([PAD_X - 0.027 + 0.046 + r * a.cos(), r * a.sin(), -0.085], 10.0) }).collect();
+        assert!((slide(&l, &tape).unwrap()[0] - 0.027).abs() < 0.004, "{:?}", slide(&l, &tape));
     }
 
     #[test]
     fn a_closed_jaw_brings_the_object_to_the_fixed_pad() {
         // 링크 = 세계(다가감 −z). 폭 3 cm 막대가 고정 턱에서 15 mm 떨어져 있음
         let l = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]);
-        let pts: Vec<V3> = (0..31 * 121).map(|i| [PAD_X + 0.015 + 0.001 * (i % 31) as f64, -0.06 + 0.001 * (i / 31) as f64, -0.085]).collect();
+        let pts: Vec<(V3, f64)> = (0..31 * 121).map(|i| ([PAD_X + 0.015 + 0.001 * (i % 31) as f64, -0.06 + 0.001 * (i / 31) as f64, -0.085], 1.0)).collect();
         let t = slide(&l, &pts).unwrap();
         assert!((t[0] + 0.0165).abs() < 0.002 && t[1] == 0.0 && t[2] == 0.0, "{t:?}");
         // 턱 사이에 없는 물체
-        assert!(slide(&l, &pts.iter().map(|p| add(p, &[0.0, 0.2, 0.0])).collect::<Vec<_>>()).is_none());
+        assert!(slide(&l, &pts.iter().map(|p| (add(&p.0, &[0.0, 0.2, 0.0]), p.1)).collect::<Vec<_>>()).is_none());
     }
 }
