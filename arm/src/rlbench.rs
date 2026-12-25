@@ -56,20 +56,27 @@ struct Stage {
 }
 
 /// 잴 것 하나: 장면 파일(첫 물체를 집는다) 또는 지도의 물체 하나
-struct Job {
+pub(crate) struct Job {
     file: PathBuf,
     id: Option<u64>,
 }
 impl Job {
+    /// 집을 물체가 맨 앞인 물체들
+    pub(crate) fn objs(&self) -> Result<Vec<Obj>, String> {
+        let mut objs = crate::rl::map(&self.file)?;
+        if let Some(id) = self.id {
+            objs.sort_by_key(|o| o.id != id);
+        }
+        Ok(objs)
+    }
     /// 집을 물체가 맨 앞인 물체들과 그 물리 장면
     fn load(&self) -> Result<(Vec<Obj>, sim::Scene), String> {
-        let mut objs = crate::rl::map(&self.file)?;
+        let objs = self.objs()?;
         let Some(id) = self.id else { return Ok((objs, sim::load_scene(&self.file)?)) };
-        objs.sort_by_key(|o| o.id != id);
         let sc = trial::world(&objs, id)?;
         Ok((objs, sc))
     }
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         // 지도 폴더는 흔히 <기록>/map 이다
         let f = if self.file.ends_with("map") { self.file.parent().unwrap_or(&self.file) } else { &self.file };
         f.file_stem().map_or(String::new(), |s| s.to_string_lossy().into_owned())
@@ -340,7 +347,8 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         if nets.len() > 1 || place.is_some() || has("--move") {
             return Err("--choose takes one --weights and neither --place nor --move".into());
         }
-        return crate::choose::bench(&scenes, &nets[0].1, robot_xml, near.max(1), val("--then").first().map(|s| s.as_str()), val("--out").first().copied());
+        let list: Vec<Job> = scenes.iter().map(|s| jobs(s)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect();
+        return crate::choose::bench(&list, &nets[0].1, robot_xml, near.max(1), val("--then").first().map(|s| s.as_str()), val("--out").first().copied());
     }
     let t0 = std::time::Instant::now();
     let all: Vec<Vec<Job>> = scenes.iter().map(|s| jobs(s)).collect::<Result<_, _>>()?;

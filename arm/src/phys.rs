@@ -531,6 +531,8 @@ fn scene_xml(robot: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], names: &[String], jo
     let _ = writeln!(s, "<mujoco model=\"pam_sim\">\n  {robot}");
     // impratio(마찰 대 수직 임피던스 비) 15: 10 에서는 가벼운 얇은 벽 물체(병뚜껑 2–3 g)가 쥔 채 흔들기에서 무른 마찰로 기어 나와 빠졌다
     // (섭동 관문 질량 ×0.55 에서 16/32, ×2 는 32/32: 실물과 거꾸로). 15 에서 ×0.55 31/32, 병뚜껑 x 180–285 mm 31–32/32
+    // 보이기만 하는 geom 과 그 메시는 물리에 싣지 않는다: 모델이 작아져 읽기와 세계 복사가 빠르다
+    s += "  <compiler discardvisual=\"true\"/>\n";
     s += "  <option timestep=\"0.002\" integrator=\"implicitfast\" cone=\"elliptic\" impratio=\"15\"/>\n  <asset>\n";
     for (i, (_, pieces, _)) in objs.iter().enumerate() {
         for (k, pts) in pieces.iter().enumerate() {
@@ -619,6 +621,10 @@ pub struct Model {
     base: std::sync::Arc<Base>,
     /// 섭동 모델: 세계를 열 때 곱해 바꾸는 모델 칸(비면 그대로 복사)
     edits: Vec<(Field, usize, f64)>,
+    /// 칸을 바꾼 세계: 처음 여는 판이 만들고 나머지는 이것을 복사한다. 판마다 모델(60 MB)을 베끼면 물체 하나인 장면에서 걸음보다 오래 걸린다
+    made: std::sync::OnceLock<Result<Base, String>>,
+    /// 자리 잡기는 모델마다 한 스레드만
+    settling: std::sync::Mutex<()>,
     /// 자리 잡은 상태 (q0, qpos, qvel, ctrl): 처음 잰 세계가 남기고 나머지 세계는 그대로 쓴다
     settled: std::sync::OnceLock<Settled>,
     names: Vec<String>,
@@ -773,6 +779,8 @@ impl Model {
         Ok(Model {
             base: self.base.clone(),
             edits: ed,
+            made: Default::default(),
+            settling: Default::default(),
             settled: Default::default(),
             names: self.names.clone(),
             joints: self.joints.clone(),
@@ -833,6 +841,8 @@ impl Model {
         Ok(Model {
             base: std::sync::Arc::new(Base(w)),
             edits: vec![],
+            made: Default::default(),
+            settling: Default::default(),
             settled: Default::default(),
             names,
             joints,
@@ -1008,7 +1018,7 @@ impl<'m> PhysScene<'m> {
         if let Some((i, ..)) = shift.filter(|s| m.joints[s.0] != Joint::Free) {
             return Err(format!("{} 은 책상에 붙어 있어 옮겨 놓을 수 없음", m.names[i]));
         }
-        let w = if m.edits.is_empty() { m.base.0.copy()? } else { m.base.0.copy_scaled(&m.edits)? };
+        let w = if m.edits.is_empty() { m.base.0.copy()? } else { m.made.get_or_init(|| m.base.0.copy_scaled(&m.edits).map(Base)).as_ref().map_err(Clone::clone)?.0.copy()? };
         let idx = ArmIdx::of(&w)?;
         let mut obj_body = vec![];
         let mut obj_q = vec![];
@@ -1056,6 +1066,12 @@ impl<'m> PhysScene<'m> {
                 self.warnings = 0;
             }
             _ => {
+                let m = self.m;
+                let _one = m.settling.lock().unwrap_or_else(|e| e.into_inner());
+                if m.settled.get().is_some_and(|st| st.0 == *q0) {
+                    drop(_one);
+                    return self.restart(q0);
+                }
                 let mut qp = self.w.qpos();
                 for k in 0..6 {
                     qp[self.idx.q[k]] = q0[k] + self.m.joint_off[k];
@@ -1072,6 +1088,7 @@ impl<'m> PhysScene<'m> {
                     let _ = self.m.settled.set(st.clone());
                 }
                 self.settled = Some(st);
+                drop(_one);
                 // 저장한 상태에서 다시 시작(언제나 같은 처음 상태: 초기화 + 상태 쓰기)
                 return self.restart(q0);
             }

@@ -529,7 +529,8 @@ impl<'m> Sess<'m> {
         let (scored, why, ph_idx, name, src, mass, mass_used, com_w) = {
         let (sh, _, tf, ph, mass, name, src) = self.target_geo(&tg);
         let cur5 = [self.cur.target[0], self.cur.target[1], self.cur.target[2], self.cur.target[3], self.cur.target[4]];
-        let (scored, why, mass_used, com_w) = score_grasps(sh, ph.as_ref().map(|p| (p.0, p.2)), tf, mass, &jm, &self.robot, cur5, want_tilt);
+        let (cands, why) = sh.candidates(&jm.jaw);
+        let (scored, mass_used, com_w) = score_grasps(sh, &cands, ph.as_ref().map(|p| (p.0, p.2)), tf, mass, &jm, &self.robot, cur5, want_tilt);
         (scored, why, ph.as_ref().map(|p| p.3), name, src, mass, mass_used, com_w)
         };
         let mut scored = scored;

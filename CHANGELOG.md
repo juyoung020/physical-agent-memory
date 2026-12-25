@@ -204,6 +204,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Physics grasp planner C ABI (libpamplan.so).
 
 ### Changed
+- `pick` in `pam-arm seq` chooses its grasp faster: nine of ten choices are ready within 0.7 s instead of 1.4 s and the slowest of 70 scenes after 1.7 s instead of 5.2 s; a way that failed one try is no longer taken before the others were tried, which lifts 308 to 312 of 420 instead of 306 (`docs/rl.md`).
 - `pam-arm seq` puts things down on a thin, wide sheet also when the map gave it another name than paper.
 - `pam-arm objects` answers in a few hundredths of a second instead of about two: it reads the gripper opening from the cache and no longer loads the arm meshes.
 - The physics of every simulation is stepped by the original MuJoCo `mj_step` instead of the ported engine. `rl bench` gives the same result in every run; a step is slower with few objects (1.26 times with one) and faster from about 13 on (half the time with 40). A MuJoCo error resets that one world instead of ending the program (`physics/README.md`).

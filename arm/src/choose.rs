@@ -142,6 +142,13 @@ impl Board {
         let top = self.rows.iter().filter(|r| r.of == WORLDS).map(|r| r.ok).max().unwrap_or(0);
         self.begun[h] < WORLDS && WORLDS + self.rows[h].ok > top + self.rows[h].of
     }
+    /// 더 기다리지 않아도 되나: SURE 판을 모두 된 방법이 있거나, 여섯에 다섯은 된 방법이 있고 그보다 나을 만한 것이 없다.
+    /// 놓친 적 없는 것이 아직 도는데 여섯에 다섯으로 답하면, 정책이 물기 후보를 셈하는 것보다 먼저 끝날 때마다 덜 되는 것을 고른다
+    fn sure(&self) -> bool {
+        let up = |r: &Tried| r.ok + r.stuck();
+        let hope = self.loading || (0..self.rows.len()).any(|h| self.rows[h].of < SURE && up(&self.rows[h]) == self.rows[h].of && (self.open(h) || self.begun[h] > self.rows[h].of));
+        self.rows.iter().any(|r| r.of >= SURE && (up(r) == r.of || !hope && 6 * up(r) >= 5 * r.of))
+    }
     /// 도는 판도 더 볼 것도 없나
     fn idle(&self) -> bool {
         !self.loading && (0..self.rows.len()).all(|h| !self.open(h) && self.rows[h].of == self.begun[h])
@@ -210,7 +217,7 @@ impl Choosing {
     pub(crate) fn wait(&self, wait: Duration) -> (Vec<Tried>, Value) {
         // 놓을 자리가 막혀 있으면 어떤 방법도 끝까지는 안 된다: 잘 쥐는 것이 나오면 더 기다리지 않는다
         let good = |b: &Board| b.rows.iter().any(Tried::works);
-        let sure = |b: &Board| b.rows.iter().any(|r| r.of >= SURE && 6 * (r.ok + r.stuck()) >= 5 * r.of);
+        let sure = Board::sure;
         let b = self.0.0.lock().unwrap();
         let (b, _) = self.0.1.wait_timeout_while(b, wait, |b| !b.over && !sure(b)).unwrap();
         let (b, _) = self.0.1.wait_timeout_while(b, wait, |b| !b.over && !good(b)).unwrap();
@@ -321,7 +328,10 @@ pub(crate) fn one(m: &phys::Model, home: &[f64; 6], off: [f64; 6], shift: Option
             t.keys(shut, true)?;
             let at = t.read()?;
             let ok = t.arm.gripped();
-            t.keys(lift, false)?;
+            // 헛물었으면 들어 볼 것도 없다
+            if ok {
+                t.keys(lift, false)?;
+            }
             (ok.then_some(at), *slid)
         }
     };
@@ -364,7 +374,7 @@ pub(crate) fn one(m: &phys::Model, home: &[f64; 6], off: [f64; 6], shift: Option
 fn bites(a: &Ask, o: &Obj, home: &[f64; 6], s: &Shared) -> Result<(), String> {
     let (jm, _) = crate::drive::jaw_cached(&a.xml, &crate::calib::default_path(), Path::new("data/cache"))?;
     let me = solid::solid(o, "target").ok_or("the map has no shape of this object yet")?;
-    let mut check = crate::rl::Check::new(&a.robot, &a.xml, &a.objs)?;
+    let mut check = crate::rl::Check::wide(&a.robot, &a.xml, &a.objs, THREADS)?;
     check.target(a.id);
     let seed = model_q(&a.robot, &crate::moveto::HOVER);
     // 긴 물체는 가운데 토막부터, 거기서 못 물면 나머지
@@ -387,22 +397,29 @@ fn bites(a: &Ask, o: &Obj, home: &[f64; 6], s: &Shared) -> Result<(), String> {
             .collect();
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut far: Vec<(String, Vec<Way>, V3)> = vec![];
-        for (_, name, w, slid) in out {
-            // 비슷한 손 자세는 하나만
-            let near = |v: &Vec<Way>| (0..5).all(|j| (v[v.len() - 4].1[j] - w[1].1[j]).abs() < 90.0);
-            if far.len() == BITES || far.is_empty() && stuck.len() >= BITES || far.iter().chain(&stuck).any(|y| near(&y.1)) {
-                continue;
+        // 비슷한 손 자세는 하나만
+        let near = |w: &[Way], v: &[Way]| (0..5).all(|j| (v[v.len() - 4].1[j] - w[1].1[j]).abs() < 90.0);
+        // 길 검사는 하나에 16 ms 라 몇 후보씩 한꺼번에 한다. 고르는 차례는 하나씩 볼 때와 같다
+        for some in out.chunks(THREADS) {
+            if far.len() == BITES || far.is_empty() && stuck.len() >= BITES {
+                break;
             }
-            // 바로 가는 길이 물체를 치면 손을 든 채 돌린 뒤 내려간다
-            let p = w[0].1;
-            let over = ("over", [p[0], crate::moveto::UP[1], crate::moveto::UP[2], crate::moveto::UP[3], p[4], p[5]]);
-            let clear = [vec![], vec![over]].into_iter().map(|v| [v, w.clone()].concat()).find(|w| {
-                let f: Vec<Way> = std::iter::once(("start", *home)).chain(w[..w.len() - 3].iter().copied()).collect();
-                check.path(&a.robot, &f, json!({"ok": true}))["ok"] == true
-            });
-            let fits = |w: &Vec<Way>| a.carry.as_ref().is_none_or(|f| f(&w[w.len() - 2].1, &w[w.len() - 1].1, slid).is_some());
-            let Some(w) = clear else { continue };
-            if fits(&w) { &mut far } else { &mut stuck }.push((name, w, slid));
+            let some: Vec<_> = some.iter().filter(|(_, _, w, _)| !far.iter().chain(&stuck).any(|y| near(w, &y.1))).collect();
+            // 바로 가는 길, 그 길이 물체를 치면 손을 든 채 돌린 뒤 내려가는 길
+            let ways: Vec<Vec<Way>> = some.iter().flat_map(|(_, _, w, _)| {
+                let p = w[0].1;
+                let over = ("over", [p[0], crate::moveto::UP[1], crate::moveto::UP[2], crate::moveto::UP[3], p[4], p[5]]);
+                [w.clone(), [vec![over], w.clone()].concat()]
+            }).collect();
+            let ok = check.clear(&a.robot, &ways.iter().map(|w| std::iter::once(("start", *home)).chain(w[..w.len() - 3].iter().copied()).collect()).collect::<Vec<_>>());
+            for (k, (_, name, w, slid)) in some.into_iter().enumerate() {
+                if far.len() == BITES || far.is_empty() && stuck.len() >= BITES || far.iter().chain(&stuck).any(|y| near(w, &y.1)) {
+                    continue;
+                }
+                let Some(w) = (2 * k..2 * k + 2).find(|&i| ok[i]).map(|i| ways[i].clone()) else { continue };
+                let fits = a.carry.as_ref().is_none_or(|f| f(&w[w.len() - 2].1, &w[w.len() - 1].1, *slid).is_some());
+                if fits { &mut far } else { &mut stuck }.push((name.clone(), w, *slid));
+            }
         }
         // 어떻게 쥐어도 놓으러 갈 길이 없으면 놓을 자리가 막힌 것이다: 그래도 잘 쥐는 것을 고른다
         if last && far.is_empty() && s.0.lock().unwrap().rows.iter().all(|r| matches!(r.how, How::Policy)) {
@@ -439,7 +456,7 @@ fn unseen(n: usize, bearing: f64) -> Vec<phys::Perturb> {
 }
 
 /// `rl bench --choose`: 장면마다 고른 방법과 정책만을, 고를 때와 다른 세계들에서 견준다
-pub(crate) fn bench(scenes: &[PathBuf], net: &[u8], xml: &Path, near: usize, then: Option<&str>, out: Option<&String>) -> Result<Value, String> {
+pub(crate) fn bench(scenes: &[crate::rlbench::Job], net: &[u8], xml: &Path, near: usize, then: Option<&str>, out: Option<&String>) -> Result<Value, String> {
     let mut robot = kin::load(xml)?;
     robot.limits[4] = kin::ROLL;
     robot.apply_calib(&crate::calib::default_path())?;
@@ -449,7 +466,7 @@ pub(crate) fn bench(scenes: &[PathBuf], net: &[u8], xml: &Path, near: usize, the
     let home = ticks(&robot, &HOME);
     let (mut rows, mut sum, mut ms) = (vec![], [0usize; 3], vec![]);
     for s in scenes {
-        let objs = crate::rl::map(s)?;
+        let objs = s.objs()?;
         let o = objs.first().ok_or("no object in the scene")?;
         let pick = Pick::new(net, robot.clone(), vol.clone(), &objs, o.id).ok();
         let ask = || -> Result<Ask, String> {
@@ -470,7 +487,7 @@ pub(crate) fn bench(scenes: &[PathBuf], net: &[u8], xml: &Path, near: usize, the
         let count = |how: &How| -> Result<usize, String> {
             let run = |(m, p): &(phys::Model, phys::Perturb)| {
                 let shift = Some((0, p.dxy, p.yaw));
-                Trial::new(m, &home, off, shift).map_err(|e| format!("{}: {e}", s.display()))?;
+                Trial::new(m, &home, off, shift).map_err(|e| format!("{}: {e}", s.name()))?;
                 Ok(usize::from(one(m, &home, off, shift, how, &a).unwrap_or_default().ok))
             };
             worlds.par_iter().map(run).sum()
@@ -478,13 +495,13 @@ pub(crate) fn bench(scenes: &[PathBuf], net: &[u8], xml: &Path, near: usize, the
         let old = if pick.is_some() { count(&How::Policy)? } else { 0 };
         let new = v.first().map_or(Ok(0), |x| if matches!(x.how, How::Policy) { Ok(old) } else { count(&x.how) })?;
         sum = [sum[0] + near, sum[1] + old, sum[2] + new];
-        rows.push(json!({"scene": s.file_stem().map(|x| x.to_string_lossy().into_owned()), "policy": old, "chosen": new, "how": v.first().map(|x| x.name.clone()), "note": note}));
+        rows.push(json!({"scene": s.name(), "object": format!("O{} {}", o.id, o.name), "wait_ms": ms.last(), "policy": old, "chosen": new, "how": v.first().map(|x| x.name.clone()), "note": note}));
     }
     ms.sort_by(f64::total_cmp);
     if let Some(f) = out {
         std::fs::write(f, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).map_err(|e| format!("{f}: {e}"))?;
     }
-    Ok(json!({"ok": true, "tried": sum[0], "policy": sum[1], "chosen": sum[2], "choose_ms": {"median": ms.get(ms.len() / 2), "max": ms.last()}}))
+    Ok(json!({"ok": true, "tried": sum[0], "policy": sum[1], "chosen": sum[2], "choose_ms": {"median": ms.get(ms.len() / 2), "p90": ms.get(ms.len() * 9 / 10), "max": ms.last()}}))
 }
 
 #[cfg(test)]
@@ -568,6 +585,20 @@ mod tests {
         let v = b.best();
         // 다 된 것, 해 보지 못한 것, 놓친 것
         assert_eq!(v.iter().map(|r| (r.ok, r.of)).collect::<Vec<_>>(), [(WORLDS, WORLDS), (0, 0), (0, 1)]);
+    }
+
+    /// 한 번 놓친 정책은 물기 후보를 보고 나서 답하고, 한 번도 안 놓친 것은 바로 답한다
+    #[test]
+    fn a_way_that_missed_once_waits_for_the_others() {
+        let row = |ok: usize, of: usize| Tried { ok, of, ..Tried::new(String::new(), How::Policy) };
+        let mut b = Board { rows: vec![row(5, 6)], begun: vec![6], loading: true, ..Default::default() };
+        assert!(!b.sure());
+        (b.loading, b.rows, b.begun) = (false, vec![row(5, 6), row(1, 1)], vec![6, 2]);
+        assert!(!b.sure());
+        b.rows[1] = row(1, 2);
+        assert!(b.sure());
+        (b.loading, b.rows[0]) = (true, row(4, 4));
+        assert!(b.sure());
     }
 
     /// 놓을 자리가 막혔으면 기다리지 않고 잘 쥐는 것을 고르며, 안 된 까닭을 적는다

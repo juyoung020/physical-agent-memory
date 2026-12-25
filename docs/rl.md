@@ -185,21 +185,32 @@ pam-arm rl bench <scene.txt | map folder> … --choose [--near N] [--wide MM] [-
 
 Chooses the grasp of the first object as `pick` in [`pam-arm seq`](agent-cli.md#several-things-in-a-row) does (`arm/src/choose.rs`), then lifts and swings it that way and with the policy alone in N other worlds: place up to 8 mm and 5° off, mass × 0.5 to 2, friction × 0.6 to 1.2, gripper force × 0.7 to 1, servos 20 % and joint zeros 0.5° off. With `--then` a place step follows, and a try counts when the object ends up standing at its goal.
 
-2026-12-25, 70 scenes with one object each, 6 worlds each: the policy alone lifts 254 of 420, the chosen way 296.
+A map folder gives one choice for every object of the map that could be picked.
+
+2026-12-25, 70 scenes with one object each, 6 worlds each: the policy alone lifts 264 of 420, the chosen way 310 in each of three runs.
 
 | object | policy | chosen |
 |---|---|---|
-| toy car | 7 of 24 | 23 |
-| fruit basket | 5 of 24 | 9 |
-| toy dinosaur | 16 of 24 | 19 |
-| box of crayons | 12 of 24 | 12 |
-| mugs | 44 of 48 | 46 |
-| rings with walls of 2 to 4 mm | 106 of 108 | 108 |
+| toy car | 9 of 24 | 23 |
+| fruit basket | 6 of 24 | 9 |
+| toy dinosaur | 19 of 24 | 24 |
+| box of crayons | 15 of 24 | 18 |
+| mugs | 43 of 48 | 46 |
+| rings with walls of 2 to 4 mm | 106 of 108 | 106 |
 | tape, bowl | 42 of 48 | 48 |
-| computer mouse | 13 of 24 | 18 |
-| shoe | 8 of 24 | 12 |
-| pencil case | 1 of 24 | 1 |
+| computer mouse | 13 of 24 | 20 |
+| shoe | 9 of 24 | 14 |
+| pencil case | 2 of 24 | 2 |
 | teapot, tall cereal box | 0 of 48 | 0 |
+
+Time until the answer, eight threads of a Ryzen 5 5600X:
+
+| | median | 90 % | slowest |
+|---|---|---|---|
+| 70 scenes with one object | 0.31 s | 0.73 s | 1.6 s |
+| 38 objects on seven maps of the real desk, 5 to 12 objects in the world | 0.70 s | 1.4 s | 1.6 s |
+
+A try is 1500 to 2600 physics steps of 30 µs (one object) to 140 µs (twelve). The six worlds are built once and every try starts from a copy. The slowest scenes are the ones where most computed grasps would hit the object on the way and many paths have to be checked.
 
 The gap between the jaws depends on how high the object reaches between them: at their narrowest place, 7 cm above the tips, they open 68 mm, but for something 15 mm high 74 mm, for 25 mm 83 mm and for 40 mm 97 mm. Computed grasps use the gap for the height of the object. The gripper angle this takes is at most 1.3 rad of its 2.0.
 

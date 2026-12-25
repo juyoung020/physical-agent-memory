@@ -107,12 +107,11 @@ pub(super) fn ik_pinch(robot: &Robot, c_tcp: V3, p: V3, u: V3, seeds: &[[f64; 5]
 /// 잡기 후보와 순위(grasps 의 몸통, 물리 세계 없이): 진짜 모양 sh(변환 r, t), 물리 모양 ph(있으면 그 모양 · 변환), 질량, 집게, 시작 관절(IK 씨앗).
 /// 답: (점수 · 후보 JSON · IK 자세와 선언, 못 쓴 쥠 까닭, 쓴 질량, 무게 가운데)
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-pub(super) fn score_grasps(sh: &Shape, ph: Option<(&Shape, (M3, V3))>, (r, t): (M3, V3), mass: Option<f64>, jm: &JawModel, robot: &Robot, cur5: [f64; 5], want_tilt: Option<f64>) -> (Vec<(f64, Value, Option<([f64; 6], Decl)>)>, Vec<(String, usize)>, f64, V3) {
+pub(super) fn score_grasps(sh: &Shape, cands: &[geom::Pinch], ph: Option<(&Shape, (M3, V3))>, (r, t): (M3, V3), mass: Option<f64>, jm: &JawModel, robot: &Robot, cur5: [f64; 5], want_tilt: Option<f64>) -> (Vec<(f64, Value, Option<([f64; 6], Decl)>)>, f64, V3) {
         let jm = *jm;
         let jaw = jm.jaw;
         let w = |p: V3| kin::add(kin::mv(&r, p), t);
         let wv = |u: [f64; 2]| kin::mv(&r, [u[0], u[1], 0.0]);
-        let (cands, why) = sh.candidates(&jaw);
         let mass_used = mass.unwrap_or(0.2);
         let com_w = match &ph {
             Some((ps, (pr, pt))) => kin::add(kin::mv(pr, ps.com), *pt),
@@ -222,7 +221,7 @@ pub(super) fn score_grasps(sh: &Shape, ph: Option<(&Shape, (M3, V3))>, (r, t): (
                 (score, j, decl)
             })
             .collect();
-        (scored, why, mass_used, com_w)
+        (scored, mass_used, com_w)
 }
 
 /// 집게 각마다 두 물리 패드 사이 틈(rad, m): 집게 모델([`jaw_cached`])의 벌림 표. objects · plan pick · 쥠 판정이 쓴다
@@ -308,10 +307,12 @@ pub(crate) fn grasps_of(o: &sim::MeshObj, robot: &Robot, jm: &JawModel, start: &
     let (ms, ps) = rayon::join(|| Shape::new(&mesh), || Shape::new(&pg));
     let mass = phys::mass_of(&o.name, phys::own_extent(o));
     let cur5 = [start[0], start[1], start[2], start[3], start[4]];
-    let per: Vec<(Vec<Value>, Vec<(String, usize)>)> = tilts
+    // 물 수 있는 자리는 손의 기울기와 상관없다: 한 번만 셈한다
+    let (cands, mut why) = ms.candidates(&jm.jaw);
+    let per: Vec<Vec<Value>> = tilts
         .par_iter()
         .map(|t| {
-            let (mut scored, why, ..) = score_grasps(&ms, Some((&ps, (id3, [0.0; 3]))), (id3, [0.0; 3]), Some(mass), jm, robot, cur5, Some(*t));
+            let (mut scored, ..) = score_grasps(&ms, &cands, Some((&ps, (id3, [0.0; 3]))), (id3, [0.0; 3]), Some(mass), jm, robot, cur5, Some(*t));
             scored.sort_by(|a, b| a.0.total_cmp(&b.0));
             let out = scored
                 .into_iter()
@@ -323,19 +324,13 @@ pub(crate) fn grasps_of(o: &sim::MeshObj, robot: &Robot, jm: &JawModel, start: &
                     m.append(j.as_object_mut().unwrap());
                     Value::Object(m)
                 })
-                .collect();
-            (out, why)
+                .collect::<Vec<Value>>();
+            out
         })
         .collect();
-    let mut why: Vec<(String, usize)> = vec![];
-    for (w, n) in per.iter().flat_map(|p| p.1.iter()) {
-        match why.iter_mut().find(|x| &x.0 == w) {
-            Some(x) => x.1 += n,
-            None => why.push((w.clone(), *n)),
-        }
-    }
+    why.iter_mut().for_each(|x| x.1 *= tilts.len());
     why.sort_by(|a, b| b.1.cmp(&a.1));
-    (per.into_iter().flat_map(|p| p.0).collect(), why)
+    (per.into_iter().flatten().collect(), why)
 }
 
 #[cfg(test)]

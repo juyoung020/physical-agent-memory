@@ -874,8 +874,12 @@ const AWAY: V3 = [10.0, 0.0, 0.0];
 pub(crate) const POLICY: &str = "policy";
 impl Check {
     pub(crate) fn new(robot: &Robot, robot_xml: &Path, objs: &[Obj]) -> Result<Check, String> {
+        Check::wide(robot, robot_xml, objs, 1)
+    }
+    /// 길 여럿을 스레드 threads 개로 한꺼번에 보는 검사([`clear`](Self::clear))
+    pub(crate) fn wide(robot: &Robot, robot_xml: &Path, objs: &[Obj], threads: usize) -> Result<Check, String> {
         let model = pp::model_file(robot_xml, Path::new("data/cache"))?;
-        let mut pl = pp::Planner::open(&model, 1, kin::DESK_Z)?;
+        let mut pl = pp::Planner::open(&model, threads, kin::DESK_Z)?;
         let (mut ids, mut was, mut sheet) = (vec![], vec![], vec![]);
         for o in objs.iter().filter(|o| !solid::bends(o)) {
             let Some(m) = solid::solid(o, "other") else { continue };
@@ -971,7 +975,13 @@ impl Check {
     pub(crate) fn target(&mut self, id: u64) {
         self.touch = self.find(id);
     }
-    pub(crate) fn path(&mut self, robot: &Robot, w: &[Way], mut r: Value) -> Value {
+    /// 길마다 아무것도 치지 않나
+    pub(crate) fn clear(&mut self, robot: &Robot, ways: &[Vec<Way>]) -> Vec<bool> {
+        let p: Vec<pp::Path6> = ways.iter().map(|w| self.swept(robot, w)).collect();
+        self.pl.sweep(&p).iter().map(|s| s.ok).collect()
+    }
+    /// 계획기에 넣을 길: 구간마다 닿아도 되는 것
+    fn swept(&self, robot: &Robot, w: &[Way]) -> pp::Path6 {
         let (mut p, _) = crate::moveto::sweep_path(robot, w, self.near);
         for (k, to) in w.iter().skip(1).enumerate() {
             // sweep_path 는 옮기기의 번호(0 = 대상, 1 = 놓인 대상)로 뺀다. 여기의 0 · 1 은 다른 물체다
@@ -996,6 +1006,10 @@ impl Check {
                 (p.skip[k][0], p.pad_desk[k]) = (t, POLICY_DESK);
             }
         }
+        p
+    }
+    pub(crate) fn path(&mut self, robot: &Robot, w: &[Way], mut r: Value) -> Value {
+        let p = self.swept(robot, w);
         let s = self.pl.sweep(&[p]).remove(0);
         r["clearance_mm"] = json!((s.min_clearance * 1e4).round() / 10.0);
         r["closest"] = json!(self.pl.name(s.who));
