@@ -211,11 +211,6 @@ impl Dyn {
         Ok(x)
     }
 
-    /// path 에 쓴다: 관절마다 값과 덧붙임(맞춘 결과 보고). 지금 파일의 나머지(속도 계획)는 그대로
-    pub fn save(&self, path: &Path, extra: Value) -> Result<(), String> {
-        update(path, |k| self.j[k].to_json(), extra)
-    }
-
     /// 파일 글: 관절마다 값 + 덧붙임(맞춘 결과 보고)
     pub fn to_json(&self, extra: Value) -> Value {
         let joints: serde_json::Map<String, Value> = kin::JOINTS.iter().enumerate().map(|(k, n)| (n.to_string(), self.j[k].to_json())).collect();
@@ -232,22 +227,6 @@ impl Dyn {
     fn ideal(&self) -> bool {
         self.j.iter().all(|j| j.latency_s == 0.0 && j.acc == 0.0 && j.friction_load == 0.0)
     }
-}
-
-/// 지금 파일(default_path)의 글에서 관절마다 joint(k) 의 칸과 맨 위의 extra 칸만 바꿔 path 에 쓴다
-pub fn update(path: &Path, joint: impl Fn(usize) -> Value, extra: Value) -> Result<(), String> {
-    fn put(to: &mut Value, v: Value) {
-        for (k, x) in v.as_object().into_iter().flatten() {
-            to[k] = x.clone();
-        }
-    }
-    let mut all: Value = std::fs::read_to_string(default_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
-    kin::JOINTS.iter().enumerate().for_each(|(k, n)| put(&mut all["joints"][n], joint(k)));
-    put(&mut all, extra);
-    if let Some(d) = path.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    std::fs::write(path, serde_json::to_string_pretty(&all).map_err(|e| e.to_string())? + "\n").map_err(|e| format!("{}: {e}", path.display()))
 }
 
 // ------------------------------------------------------------------ 물리 한 단계마다 서보 법칙

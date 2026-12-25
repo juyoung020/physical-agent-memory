@@ -52,8 +52,6 @@ pub struct Trace {
     pub rows: Vec<Row>,
     /// 그때 먹던 가속 레지스터(41)
     pub reg: f64,
-    /// 정책이 이어 보낸 목표(첫 줄 stream)
-    pub stream: bool,
 }
 
 fn arr6(v: &Value) -> Option<[f64; 6]> {
@@ -70,7 +68,7 @@ impl Trace {
     pub fn load(path: &Path) -> Result<Trace, String> {
         let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut start = None;
-        let (mut reg, mut stream) = (REG, false);
+        let mut reg = REG;
         let mut rows = vec![];
         for (n, l) in t.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
             let v: Value = serde_json::from_str(l).map_err(|e| format!("{}:{}: {e}", path.display(), n + 1))?;
@@ -79,14 +77,13 @@ impl Trace {
                 // 0 은 254 와 같다. 풀리기 앞은 적힌 값과 상관없이 50
                 let free = v["unix"].as_f64().is_none_or(|t| t * 1e3 >= FREE_MS);
                 reg = if free { v["registers"][0]["acc"].as_f64().filter(|a| *a > 0.0).unwrap_or(REG) } else { REG_LIMITED };
-                stream = v["stream"] == true;
             } else if let (Some(tc), Some(cmd)) = (v["tc"].as_f64(), arr6(&v["cmd"])) {
                 rows.push(Row { tc, cmd, tr: v["tr"].as_f64().unwrap_or(tc), read: arr6(&v["read"]), grip_free: v["grip"].as_str().is_none_or(|g| g == "free"), load: arr6(&v["load"]) });
             }
         }
         rows.sort_by(|a, b| a.tc.total_cmp(&b.tc));
         let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        Ok(Trace { name, start: start.ok_or(format!("{}: 첫 줄에 start 없음", path.display()))?, rows, reg, stream })
+        Ok(Trace { name, start: start.ok_or(format!("{}: 첫 줄에 start 없음", path.display()))?, rows, reg })
     }
 
     fn write(&self, path: &Path, keys: &[(f64, [f64; 6])]) -> Result<(), String> {
@@ -715,7 +712,7 @@ const MIN_CLEAR: f64 = 0.06;
 fn check_plan(b: &Bench, keys: &[(f64, [f64; 6])]) -> Result<(bool, Value), String> {
     let d = b.current()?;
     let start = source::REST;
-    let mut tr = Trace { name: "plan".into(), start, rows: command_rows(&start, keys, 0.02, 0.0, 0.0), reg: REG, stream: false };
+    let mut tr = Trace { name: "plan".into(), start, rows: command_rows(&start, keys, 0.02, 0.0, 0.0), reg: REG };
     // 읽기 칸: 명령마다 시뮬 자세(추종 오차를 재려고)
     tr.rows.iter_mut().for_each(|r| r.read = Some(r.cmd));
     let rp = b.replay(&d, &tr)?;
@@ -941,7 +938,7 @@ fn print_fit(prior: &Dyn, f: &Fit, truth: Option<&Dyn>) {
 /// 엔코더 잡음(읽기 다섯에 하나 ±1 틱) 뒤 틱으로 반올림
 fn synth_trace(b: &Bench, truth: &Dyn, name: &str, keys: &[(f64, [f64; 6])]) -> Result<Trace, String> {
     let start = source::REST;
-    let mut tr = Trace { name: name.into(), start, rows: command_rows(&start, keys, 0.022, 0.006, 0.006), reg: REG_LIMITED, stream: false };
+    let mut tr = Trace { name: name.into(), start, rows: command_rows(&start, keys, 0.022, 0.006, 0.006), reg: REG_LIMITED };
     tr.rows.iter_mut().for_each(|r| r.read = Some(r.cmd));
     let rp = b.replay(truth, &tr)?;
     let mut rng = Lcg(11);

@@ -21,7 +21,6 @@ pub struct Net {
     kind: Kind,
     /// 이름, f32 시작, 길이
     outs: Vec<(String, usize, usize)>,
-    total: usize,
 }
 
 impl Net {
@@ -53,7 +52,7 @@ impl Net {
                 off += n;
             }
             let input = inp.name().to_string();
-            return Ok(Net { kind: Kind::Onnx { sess, input, shape, u8_in }, outs, total: off });
+            return Ok(Net { kind: Kind::Onnx { sess, input, shape, u8_in }, outs });
         }
         #[allow(unreachable_code)]
         Err(format!("{path}: 이 빌드에는 실행기가 없다(--features onnx)"))
@@ -98,7 +97,7 @@ impl Net {
                     let v = ort::value::TensorRef::from_array_view((shape, f)).expect("입력");
                     sess.run(ort::inputs![name.as_str() => v]).expect("onnx run")
                 };
-                out.resize(self.total, 0.0);
+                out.resize(self.outs.last().map_or(0, |o| o.1 + o.2), 0.0);
                 for (n, s, len) in &self.outs {
                     let (_, d) = outs[n.as_str()].try_extract_tensor::<f32>().expect("출력");
                     out[*s..*s + len].copy_from_slice(&d[..*len]);
