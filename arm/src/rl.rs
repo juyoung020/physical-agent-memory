@@ -751,7 +751,7 @@ pub(crate) fn ask_physics(p: &mut crate::rlpick::Pick, check: &mut Check, robot_
     let Some(way) = free else { return (plan, before) };
     match crate::trial::tries(p, objs, id, start, &way, robot_xml, secs) {
         Ok(t) if 4 * t.ok >= 3 * t.of => {
-            p.pass = t.met;
+            p.pass.extend(t.met);
             (json!({"ok": true, "touches": why, "physics": format!("lifted without moving anything else in {} of {} tries", t.ok, t.of)}), way)
         }
         Ok(t) => {
@@ -869,7 +869,7 @@ impl Check {
         let model = pp::model_file(robot_xml, Path::new("data/cache"))?;
         let mut pl = pp::Planner::open(&model, 1, kin::DESK_Z)?;
         let (mut ids, mut was) = (vec![], vec![]);
-        for o in objs {
+        for o in objs.iter().filter(|o| !solid::bends(o)) {
             let Some(m) = solid::solid(o, "other") else { continue };
             pl.add(&format!("O{} {}", o.id, o.name), &m.parts, [0.0; 3], 0.0)?;
             ids.push(o.id);

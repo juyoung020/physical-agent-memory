@@ -144,9 +144,10 @@ impl Pick {
         if let Some(why) = far.as_ref().filter(|_| out(WIDE, WIDE_SIDE)) {
             return Err(why.clone());
         }
-        let others = objs.iter().filter(|o| o.id != id).filter_map(|o| shape(o, COS_REST)).collect();
+        let (others, soft): (Vec<Shape>, Vec<bool>) = objs.iter().filter(|o| o.id != id).filter_map(|o| Some((shape(o, COS_REST)?, crate::moveto::solid::bends(o)))).unzip();
+        let pass = soft.iter().enumerate().filter(|x| *x.1).map(|x| x.0).collect();
         let tris = o.tris.iter().map(|f| f.map(|v| sub(v, t.p))).collect();
-        Ok(Pick { net: Net::read(net)?.into(), robot, vol, from: (t.p, t.r), t, tris, slid: [0.0; 3], others, goal: HOME, last: [0.0; 6], rel: None, was: Default::default(), kept: None, up: 0, up_at: 0.0, pinch: None, empty: 0, low_grip: f64::MAX, stuck: [0; 5], skip: vec![], met: vec![], pass: vec![], far, onto: None, log: None, told: None })
+        Ok(Pick { net: Net::read(net)?.into(), robot, vol, from: (t.p, t.r), t, tris, slid: [0.0; 3], others, goal: HOME, last: [0.0; 6], rel: None, was: Default::default(), kept: None, up: 0, up_at: 0.0, pinch: None, empty: 0, low_grip: f64::MAX, stuck: [0; 5], skip: vec![], met: vec![], pass, far, onto: None, log: None, told: None })
     }
     /// 든 뒤 물체 `on` 위에 놓을 것이다
     pub(crate) fn then_place(&mut self, net: &[u8], objs: &[Obj], id: u64, on: u64) -> Result<(), String> {
@@ -423,6 +424,20 @@ mod tests {
     /// 자리 at 에 선 가로세로 4 cm, 높이 6 cm 상자를 집는 정책
     fn pick(at: [f64; 2]) -> Result<Pick, String> {
         pick_of(&[block(7, at, 0.04, 0.06)])
+    }
+
+    /// 손끝 앞에 있는 것이 전선이면 서지 않는다
+    #[test]
+    fn a_cable_does_not_stop_the_hand() {
+        let tip = Hand::of(&pick([0.25, 0.0]).unwrap().robot, &HOME).tip;
+        let stops = |name: &str| {
+            let other = Obj { name: name.into(), ..block(9, [tip[0], tip[1]], 0.06, tip[2] - kin::DESK_Z + 0.03) };
+            let mut p = pick_of(&[block(7, [0.25, 0.0], 0.04, 0.06), other]).unwrap();
+            p.begin(&HOME);
+            p.skip = vec![];
+            matches!(p.step(&HOME, &[0.0; 6], false), Step::Stop(w) if w.contains("came to an object"))
+        };
+        assert!(stops("box") && !stops("cable"));
     }
 
     /// 다가가다 옆 물체에 닿으면 서지만, 물려고 닫는 동안 닿은 것은 넘기고 든다

@@ -138,7 +138,7 @@ pub(crate) fn world(objs: &[Obj], id: u64) -> Result<sim::Scene, String> {
     let me = objs.iter().find(|o| o.id == id).and_then(shape).ok_or("the map has no shape of this object yet")?;
     let rest: Vec<sim::MeshObj> = objs
         .par_iter()
-        .filter(|o| o.id != id)
+        .filter(|o| o.id != id && !solid::bends(o))
         .filter_map(|o| {
             let mut m = shape(o)?;
             let (parts, share) = solid::trimmed(&m.parts, &me.parts, 0.001);

@@ -9,6 +9,11 @@ const DIRS: usize = 32;
 /// 자르거나 부풀린 조각에 남기는 점: 이만큼의 방향에서 가장 먼 점들
 const KEEP: usize = 96;
 
+/// 휘는 것(전선): 팔에 밀리면 비키고 놓으면 돌아온다. 단단한 물체처럼 길을 막지 않고, 물리에도 넣지 않는다
+pub fn bends(o: &Obj) -> bool {
+    o.name.split_whitespace().any(|w| w.eq_ignore_ascii_case("cable"))
+}
+
 /// 물체의 닫힌 면(팔 틀, m). 책상 아래로 내려간 것은 책상에 맞춘다(지도의 밑면은 몇 mm 낮다)
 pub fn faces(o: &Obj) -> Vec<[V3; 3]> {
     if !o.tris.is_empty() {
