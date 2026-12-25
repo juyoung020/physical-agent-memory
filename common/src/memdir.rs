@@ -122,7 +122,8 @@ mod tests {
         assert!(user(&mem).is_none());
         let a = lock(&mem).unwrap();
         let e = lock(&mem).unwrap_err();
-        assert!(e.contains(&format!("PID {}", std::process::id())) && user(&mem).is_some(), "{e}");
+        // 윈도우는 잠긴 파일을 다른 손잡이로 읽지 못한다: 막기는 하지만 누구인지는 모른다
+        assert!((cfg!(windows) || e.contains(&format!("PID {}", std::process::id()))) && user(&mem).is_some(), "{e}");
         // 폴더가 생긴 뒤 다른 길로 적어도 같은 자물쇠, 다른 폴더는 따로
         std::fs::create_dir_all(&mem).unwrap();
         assert!(lock(&d.join("./desk/")).is_err());

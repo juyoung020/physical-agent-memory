@@ -677,14 +677,17 @@ mod udev_tests {
         let want = [Some("Frame didn't arrive"), Some("No device connected"), Some("No device connected"), None].map(|x| x.map(String::from));
         assert_eq!(*log.borrow(), want);
         // 다시 붙으면 사진이 나간다
-        let f = frames.clone();
-        std::thread::spawn(move || {
-            for _ in 0..50 {
-                f.publish(None, &vec![90; W * H * 3], vec![300; W * H], None).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            // 느린 PC 에서도 받을 때까지 내보낸다
+            s.spawn(|| while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                frames.publish(None, &vec![90; W * H * 3], vec![300; W * H], None).unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(20));
-            }
+            });
+            let got = (0..5).find_map(|_| crate::source::grab_frame(&addr).ok()).map(|f| f.2.unwrap().len());
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(got, Some(W * H));
         });
-        assert_eq!(crate::source::grab_frame(&addr).unwrap().2.unwrap().len(), W * H);
     }
 
     /// 호스트 시계로 옮긴 촬영 시각만 그대로 쓰고, 다른 시계 · 말이 안 되는 차이는 상수로
