@@ -283,6 +283,31 @@ pub fn goal_at(p0: &[f64; 6], keys: &[(f64, [f64; 6])], t: f64) -> [f64; 6] {
     g.map(|x| x / all)
 }
 
+/// 쉬러 가는 동작의 마지막 이만큼(틱)은 고르게 줄여 멈추며 내려앉는다. 가속을 푼 뒤 책상까지 다 빠르게 가서 내려찍었다
+/// (끝 60 틱에 드는 속도: 2026-12-24 초당 428 틱, 12-25 816 틱)
+const LAND: f64 = 200.0;
+
+/// 쉬러 가는 키의 끝을 부드럽게: 마지막 구간의 끝 [`LAND`] 틱에서 속도를 0 까지 줄인다. 목표는 그대로이고 LAND ÷ 속도만큼 늦게 닿는다
+fn land(p0: &[f64; 6], keys: &[(f64, [f64; 6])]) -> Vec<(f64, [f64; 6])> {
+    let mut out = keys.to_vec();
+    let Some((t1, end)) = out.pop() else { return out };
+    let (t0, from) = out.last().copied().unwrap_or((0.0, *p0));
+    let far = (0..5).map(|j| (end[j] - from[j]).abs()).fold(0.0, f64::max);
+    if far < 1.0 || t1 <= t0 {
+        return keys.to_vec();
+    }
+    // 마지막 구간에서 그대로 가는 몫, 줄이는 데 걸리는 시간
+    let part = 1.0 - LAND.min(far) / far;
+    let (cut, slow) = (t0 + (t1 - t0) * part, 2.0 * (t1 - t0) * (1.0 - part));
+    const N: usize = 8;
+    out.extend((0..=N).filter(|&i| i > 0 || part > 0.0).map(|i| {
+        let u = i as f64 / N as f64;
+        let k = part + (1.0 - part) * (1.0 - (1.0 - u).powi(2));
+        (cut + u * slow, std::array::from_fn(|j| from[j] + k * (end[j] - from[j])))
+    }));
+    out
+}
+
 /// 여섯 서보의 부하 합이 이만큼 되면 덜 세게 민다. 합이 2400 을 넘은 세 번 모두 전원이 주저앉아 여섯 서보가 함께 1.6 초 꺼지고 팔이 떨어졌고,
 /// 2000 까지는 기록 2297 개에서 한 번도 없었다(실물 2026-12-24)
 const POWER: f64 = 1800.0;
@@ -725,6 +750,8 @@ impl<B: Bus + 'static> Arm<B> {
                 at[i] = goal_ticks(&from)[i];
             }
         }
+        let soft = if how.torque_off { land(&from, keys) } else { keys.to_vec() };
+        let keys = &soft[..];
         self.bus.lock().unwrap().enable(&at);
         let mut tr = self.open_trace(json!({"start": p0, "keys": keys, "torque_off_end": how.torque_off, "settle": how.settle, "until_hold": how.until_hold}));
         let mut watch = self.watch();
@@ -1908,6 +1935,22 @@ mod tests {
         let k = [(1.0, q(400.0, 0.0)), (2.0, q(400.0, 400.0))];
         let near = (80..150).map(|i| { let g = goal_at(&[0.0; 6], &k, i as f64 / 100.0); (g[0] - 400.0).hypot(g[1]) }).fold(f64::MAX, f64::min);
         assert!(near > 4.0 && near < 10.0, "{near}");
+    }
+
+    /// 쉬러 가는 동작은 같은 자리에 속도 0 으로 내려앉고, 그 앞은 그대로다
+    #[test]
+    fn a_motion_to_rest_lands_softly() {
+        let (p0, keys) = ([2000.0; 6], [(0.5, [1600.0; 6]), (1.5, [2400.0; 6])]);
+        let soft = land(&p0, &keys);
+        let end = soft.last().unwrap();
+        assert!((end.0 - 1.75).abs() < 1e-9 && end.1 == [2400.0; 6], "{end:?}");
+        assert!((0..=12).all(|i| goal_at(&p0, &keys, 0.1 * i as f64) == goal_at(&p0, &soft, 0.1 * i as f64)));
+        let v = |k: &[(f64, [f64; 6])], left: f64| {
+            let t = (0..4000).map(|i| i as f64 * 1e-3).find(|t| goal_at(&p0, k, *t)[1] > 2400.0 - left).unwrap();
+            (goal_at(&p0, k, t + 0.005)[1] - goal_at(&p0, k, t - 0.005)[1]) / 0.01
+        };
+        assert!(v(&keys, 20.0) > 500.0 && v(&soft, 20.0) < 300.0 && v(&soft, 5.0) < 160.0, "{} {} {}", v(&keys, 20.0), v(&soft, 20.0), v(&soft, 5.0));
+        assert_eq!(land(&p0, &[(1.0, p0)]), [(1.0, p0)]);
     }
 
     #[test]

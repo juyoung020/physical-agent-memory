@@ -381,6 +381,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- The arm sets itself down gently at rest instead of hitting the desk at full speed: it brakes over the last 200 ticks, which takes about 0.2 s longer.
 - When the camera cable holds the pan back, the real arm stops about 0.3 s earlier, before the supply sags, and backs off the way it came until the cable is loose, without letting go of a held object.
 - A running motion can be stopped with `{"stop": true}` on the motion port, and it stops by itself, smoothly and without letting go, when the program that asked for it is gone (Ctrl-C); a motion to rest goes on and turns the torque off.
 - A motion planned from a pose the arm has left in the meantime (another session moved it, or it sagged without power) is refused instead of driven along a way nobody checked.
