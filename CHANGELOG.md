@@ -186,7 +186,6 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Viewer live camera layer: every processed frame's colour and depth is streamed to the page and drawn as a surface at the camera pose over the map, so moving things show where they are now (toggle "Live camera").
 - `arm/gate.sh` map and object regression gate over the four sim scenes with true and model depth (`docs/gate.md`).
 - Physics world C ABI (`pamphys/sim.h`): step one MJCF scene (arm, desk, scanned objects as free convex meshes) on the CPU, bit-identical to MuJoCo; a static library `pamcpu` for linking from Rust.
-- The physics engine builds on Windows (MSVC + CUDA) with the official MuJoCo 4.0.1 release.
 - `pam-arm objects` and `pam-arm plan pick`: JSON object lists and collision-checked pick plans from a scan memory or a sim scene, with wrist-camera shots per waypoint, for agents such as Claude Code.
 - Claude Code project skill `pam-sim` for the sim-first loop.
 - Desk simulation without the real arm: `pam-arm --sim` renders the wrist camera over 10 scanned objects with ground-truth depth (`docs/sim.md`).
@@ -197,17 +196,16 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Full-turn sweep (`path ring`): the shoulder pans from −105° to +105° on three circles with the camera high enough to pass over large objects; `arm/scenes/ring.txt` adds a toaster, a frying pan, a flower pot, a teapot, a shoe and a backpack.
 - `pam-arm quality` scores the point map against the true scene surface (accuracy, completeness, F-score per object); the viewer shows the scores in a card and can overlay the true surface and colour the map by error.
 - `ondevice --min-depth` sets the nearest depth put into the point map (default 0.2 m); the wrist camera uses 0.1 m so object tops are kept.
-- Physics engine contacts: collision detection for planes, primitives, boxes and convex meshes feeds the contact solver, bit-identical to MuJoCo on the CPU (arm, desk, cube and can scenarios).
 - `slam` crate (RTAB-Map path ported to Rust, copied from ondevice).
 - Long-term desk object memory for the SO-101 from the wrist camera and joint states (FK camera pose, 0.23 s camera-lag compensation).
 - pam-infer: an in-house C++/CUDA inference library (tensor-core GEMM, flash attention, fused kernels, CUDA graphs, device-resident frames).
-- Physics grasp planner C ABI (libpamplan.so).
 
 ### Changed
 - `pick` in `pam-arm seq` chooses its grasp faster: nine of ten choices are ready within 0.7 s instead of 1.4 s and the slowest of 70 scenes after 1.7 s instead of 5.2 s; a way that failed one try is no longer taken before the others were tried, which lifts 308 to 312 of 420 instead of 306 (`docs/rl.md`).
+- The collision check of a path takes a third less time, with the same answers (`physics/README.md`).
 - `pam-arm seq` puts things down on a thin, wide sheet also when the map gave it another name than paper.
 - `pam-arm objects` answers in a few hundredths of a second instead of about two: it reads the gripper opening from the cache and no longer loads the arm meshes.
-- The physics of every simulation is stepped by the original MuJoCo `mj_step` instead of the ported engine. `rl bench` gives the same result in every run; a step is slower with few objects (1.26 times with one) and faster from about 13 on (half the time with 40). A MuJoCo error resets that one world instead of ending the program (`physics/README.md`).
+- Every simulation runs on MuJoCo 4.0.1 itself. A MuJoCo error resets that one world instead of ending the program (`physics/README.md`).
 - **호환 변경:** `pam-arm movebench` and `pam-arm sysid send` move the real arm only with `--go`, and refuse options they do not know.
 - **호환 변경:** `pam-arm calib` starts from the calibration in use when `--calib` is not given (`--calib none`: from the bare model), and keeps the file it replaces.
 - `pam-arm seq` works better on a cluttered desk: a grasp is chosen by trying it with the objects around it up to the point where the object stands at its goal, and a blocked way is taken higher or with the arm folded in.
@@ -397,7 +395,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **호환 변경:** The SigLIP2-base photo encoder on the PC (`--embed <vision_model.onnx>`) and its model list entry; `--embed` takes `radio` or `off` on the PC and a `.dxnn` file on the board.
 - **호환 변경:** The PC's other segmenters: FastSAM-x, ObjectSAM as ONNX (own CUDA or ONNX Runtime) and COCO YOLO, with `--seg-check`, the `directml` build feature and the model list entry `fastsam/FastSAM-x.safetensors`. On the PC `--seg` takes a SAM 3 model folder or `none`; the board keeps its NPU segmenters.
 - `docs/map_audit.md`, the 2026-12-16 map audit whose findings are fixed, and its two scenes; the gate's baseline and pass rule are in `docs/gate.md`.
-- `physics/archive/rust`, the first Rust port of the physics engine; the C++/CUDA engine in `physics/` is the only one.
+- The hand-written C++/CUDA port of MuJoCo in `physics/` and its first Rust version, the grasp and push planners `pp_plan` and `pp_push`, and their tools: physics and arm poses come from MuJoCo, and `libpamplan` is now `libpamphys`.
 - **호환 변경:** The layered merge rules (names, colour histogram, photo-vector box/twin/slid/inside, vote, shared piece, cap, crumb, handle, completed-shape merge) are gone; merging uses shared 3D surface and appearance only.
 - The viewer's smooth object surfaces ("Object surfaces", "Points under surfaces"): objects are always drawn as their measured points.
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
@@ -718,12 +716,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Live input that arrives slower than its timestamps (model depth) no longer gets every frame dropped as late, so the map and objects keep updating.
 - The gripper seen by the wrist camera no longer enters the point map or the object memory: `pam-arm` clears its pixels from the depth it streams.
 - A scene stream with frames without depth (`pam-arm --sim` without `--depth`) no longer breaks `ondevice --stream`: such frames carry a zero depth block as the format requires.
-- Physics tools (`pp_plan_bench`, `pp_push_test`, `pp_plan_scene`, `pp_plan_repro`) find the model under the home folder on any machine.
 - `pam-arm` builds on Linux again: MSVC host flags are passed to nvcc only on Windows, and ONNX Runtime is loaded at run time there (the prebuilt static library needs glibc 2.38).
 - Desk-plane depth scaling no longer locks onto the top of a box when little desk is in view.
 - The viewer hides the arm and the camera frustum until it has the arm pose, reconnects by itself, and no longer draws the mobile-robot placeholder.
 - `arm/gate.sh` checks every scene and depth against `arm/gate_baseline.tsv` with the pass rule of `docs/gate.md` and exits 1 on a failed scan or a regression.
-- `pp_check` exits 1 when a CPU array differs from MuJoCo, a GPU world differs from world 0 or the GPU qpos error is above 1e-5.
 - `cargo test -p pam-kin` builds in shells without `HOME` (Windows): the robot model is found at run time from `HOME` or `USERPROFILE`.
 
 ### Security

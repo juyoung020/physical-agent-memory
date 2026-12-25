@@ -1,10 +1,10 @@
-//! pam-physics 계획기(physics/include/pamphys/plan.h)의 경로 스윕 감싸기: 장면(볼록 물체) + 관절 경로 → 최소 간격 · 부딪는 것 · 구간.
-//! 물리 시뮬 없이 기구학 + GJK 만 쓴다. 로봇 모델은 처음 한 번 MJCF 를 컴파일해 data/cache/*.mjb 로 두고 다음부터는 그것을 연다.
+//! 경로 검사(physics/include/pamphys/sweep.h)의 감싸기: 장면(볼록 물체) + 관절 경로 → 최소 간격 · 부딪는 것 · 구간.
+//! 물리 시뮬 없이 MuJoCo 의 자세 셈 + GJK 만 쓴다. 로봇 모델은 처음 한 번 MJCF 를 컴파일해 data/cache/*.mjb 로 두고 다음부터는 그것을 연다.
 use kin::V3;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 
-const ABI: c_int = 7;
+const ABI: c_int = 8;
 
 #[repr(C)]
 struct RawPath {
@@ -19,15 +19,11 @@ struct RawPath {
 #[repr(C)]
 struct RawSweep {
     status: c_int,
-    detail: c_int,
     who: c_int,
     segment: c_int,
-    t: f64,
-    min_clearance: f64,
     start_overlap: c_int,
+    min_clearance: f64,
     arm_part: [c_char; 48],
-    reason: [c_char; 128],
-    time_us: f64,
 }
 
 unsafe extern "C" {
@@ -36,7 +32,7 @@ unsafe extern "C" {
     fn pp_planner_create(xml: *const c_char, nthread: c_int, err: *mut c_char, errlen: c_int) -> *mut c_void;
     fn pp_planner_destroy(p: *mut c_void);
     fn pp_planner_set_desk_z(p: *mut c_void, z: f64);
-    fn pp_scene_add_convex(p: *mut c_void, name: *const c_char, verts: *const f32, piece_nvert: *const c_int, npiece: c_int, pos: *const f64, quat: *const f64) -> c_int;
+    fn pp_scene_add_convex(p: *mut c_void, verts: *const f32, piece_nvert: *const c_int, npiece: c_int, pos: *const f64, quat: *const f64) -> c_int;
     fn pp_scene_set_pose(p: *mut c_void, object: c_int, pos: *const f64, quat: *const f64) -> c_int;
     fn pp_sweep(p: *mut c_void, paths: *const RawPath, n: c_int, out: *mut RawSweep) -> c_int;
     fn pp_place_blocked(p: *mut c_void, object: c_int, pos: *const f64, quat: *const f64) -> c_int;
@@ -57,7 +53,7 @@ pub struct Path6 {
 #[derive(Clone, Debug)]
 pub struct Sweep {
     pub ok: bool,
-    /// 가장 가까웠던 것: 물체 번호, -1 책상, -2 점 지도
+    /// 가장 가까웠던 것: 물체 번호, -1 책상
     pub who: i32,
     pub segment: i32,
     pub min_clearance: f64,
@@ -125,8 +121,8 @@ impl Planner {
     /// model: 로봇 MJCF 또는 .mjb. 책상 높이 desk_z
     pub fn open(model: &Path, nthread: usize, desk_z: f64) -> Result<Planner, String> {
         unsafe {
-            if pp_abi_version() != ABI || pp_sizeof(3) as usize != std::mem::size_of::<RawPath>() || pp_sizeof(4) as usize != std::mem::size_of::<RawSweep>() {
-                return Err(format!("pamphys plan ABI {} (want {ABI}) or struct sizes differ: rebuild", pp_abi_version()));
+            if pp_abi_version() != ABI || pp_sizeof(0) as usize != std::mem::size_of::<RawPath>() || pp_sizeof(1) as usize != std::mem::size_of::<RawSweep>() {
+                return Err(format!("pamphys sweep ABI {} (want {ABI}) or struct sizes differ: rebuild", pp_abi_version()));
             }
         }
         let x = CString::new(model.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
@@ -143,9 +139,8 @@ impl Planner {
     pub fn add(&mut self, name: &str, pieces: &[Vec<V3>], pos: V3, yaw: f64) -> Result<i32, String> {
         let verts: Vec<f32> = pieces.iter().flatten().flat_map(|p| p.map(|x| x as f32)).collect();
         let nv: Vec<c_int> = pieces.iter().map(|p| p.len() as c_int).collect();
-        let n = CString::new(name).map_err(|e| e.to_string())?;
         let q = quat_z(yaw);
-        let i = unsafe { pp_scene_add_convex(self.p, n.as_ptr(), verts.as_ptr(), nv.as_ptr(), nv.len() as c_int, pos.as_ptr(), q.as_ptr()) };
+        let i = unsafe { pp_scene_add_convex(self.p, verts.as_ptr(), nv.as_ptr(), nv.len() as c_int, pos.as_ptr(), q.as_ptr()) };
         if i < 0 {
             return Err(format!("{name}: no convex pieces"));
         }
@@ -168,7 +163,6 @@ impl Planner {
     pub fn name(&self, who: i32) -> String {
         match who {
             -1 => "desk".into(),
-            -2 => "point map".into(),
             w if w >= 0 => self.names.get(w as usize).cloned().unwrap_or_default(),
             _ => String::new(),
         }
@@ -195,7 +189,7 @@ impl Planner {
         out.iter().map(|r| Sweep { ok: r.status == 0, who: r.who, segment: r.segment, min_clearance: r.min_clearance, start_overlap: r.start_overlap, arm_part: cstr(&r.arm_part) }).collect()
     }
 
-    /// 물체 obj 를 pos · yaw 에 놓으면 겹치는 물체(점 지도 = -2), 비었으면 None
+    /// 물체 obj 를 pos · yaw 에 놓으면 겹치는 물체, 비었으면 None
     pub fn place_blocked(&mut self, obj: i32, pos: V3, yaw: f64) -> Option<i32> {
         let q = quat_z(yaw);
         let r = unsafe { pp_place_blocked(self.p, obj, pos.as_ptr(), q.as_ptr()) };

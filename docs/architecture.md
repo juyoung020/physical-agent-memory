@@ -72,5 +72,5 @@ The object memory (`Memory::check_missing`, `link_moved` in `pipeline/src/maps.r
 | `gpu/` · `infer/` | own CUDA: C-RADIOv4, DA3, sim renderer (`gpu/`); SAM 3, shape completion (`infer/`) |
 | `pipeline/` | `ondevice`: object memory, point map, scene graph, memory folder |
 | `slam/` | tracking, scene stream format |
-| `physics/` | physics engine, path planning (C++/CUDA) |
+| `physics/` | physics on MuJoCo, path checks (C++) |
 | `viewer/sgview/` · `common/` | viewer server and page, shared pieces |

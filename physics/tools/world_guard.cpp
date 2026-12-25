@@ -1,13 +1,17 @@
-// 세계 C ABI 가 곤란할 때 어떻게 하나: 작업 메모리 부족, 깨진 상태, 스레드마다 다른 관절 마찰.
+// 세계 C ABI 가 곤란할 때 어떻게 하나: 작업 메모리 부족, 깨진 상태, 스레드마다 다른 관절 마찰. 이 ABI 가 mj_step 에 아무것도 보태지 않나.
+// 그리고 경로 검사(sweep.h)의 거리가 MuJoCo 의 mj_geomDistance 와 같나.
 //   pp_world_guard        (모델 파일이 필요 없다)
 #include <mujoco/mujoco.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
 #include "pamphys/sim.h"
+#include "pamphys/sweep.h"
 
 // 관절 하나 + 서로 겹친 상자 n 개. memory = 작업 메모리 크기
 static std::string scene(int n, const char* memory) {
@@ -42,8 +46,99 @@ static void check(const char* what, bool ok) {
   g_bad += !ok;
 }
 
+// 관절 하나인 손(상자 패드 둘과 볼록 메쉬) 옆의 무작위 볼록 덩어리: 경로 검사가 낸 간격 = 한 모델에 담아 mj_geomDistance 로 잰 것
+static void distances() {
+  std::mt19937 rng(1);
+  auto u = [&](double a, double b) { return a + (b - a) * (rng() / 4294967296.0); };
+  auto cloud = [&](double r) {
+    std::vector<float> v;
+    for (int i = 0; i < 72; i++) v.push_back((float)u(-r, r));
+    return v;
+  };
+  auto text = [](const std::vector<float>& v) {
+    std::string s;
+    for (float x : v) { char b[32]; snprintf(b, sizeof b, "%.9g ", x); s += b; }
+    return s;
+  };
+  const char *file = "pp_guard_hand.xml", *hand[] = {"fixed_jaw_pad", "moving_jaw_pad", "palm"};
+  double worst = 0;
+  int apart = 0, near = 0, wrong = 0;
+  for (int k = 0; k < 300; k++) {
+    const auto palm = cloud(0.05), thing = cloud(0.04);
+    double pos[3] = {u(-0.15, 0.15), u(-0.15, 0.15), u(-0.1, 0.1)}, quat[4] = {u(-1, 1), u(-1, 1), u(-1, 1), u(-1, 1)}, q[2];
+    q[0] = q[1] = u(-1, 1);
+    mju_normalize4(quat);
+    char at[200];
+    snprintf(at, sizeof at, "pos=\"%.17g %.17g %.17g\" quat=\"%.17g %.17g %.17g %.17g\"", pos[0], pos[1], pos[2], quat[0], quat[1], quat[2], quat[3]);
+    const std::string xml =
+        "<mujoco><asset><mesh name=\"h\" vertex=\"" + text(palm) + "\"/><mesh name=\"t\" vertex=\"" + text(thing) +
+        "\"/></asset><worldbody><body><joint axis=\"0 0 1\"/><inertial pos=\"0 0 0\" mass=\"1\" diaginertia=\"1 1 1\"/><site name=\"gripperframe\"/>"
+        "<geom name=\"fixed_jaw_pad\" type=\"box\" size=\".01 .02 .03\" pos=\".08 0 0\"/><geom name=\"moving_jaw_pad\" type=\"box\" size=\".01 .02 .03\" pos=\".12 0 0\"/>"
+        "<geom name=\"palm\" type=\"mesh\" mesh=\"h\"/></body><geom name=\"thing\" type=\"mesh\" mesh=\"t\" " + at + "/></worldbody></mujoco>";
+    FILE* f = fopen(file, "w");
+    if (f) { fputs(xml.c_str(), f); fclose(f); }
+    char e[500] = "";
+    pp_planner* p = pp_planner_create(file, 1, e, sizeof e);  // 손만 본다: 월드에 붙은 thing 은 팔이 아니다
+    mjModel* m = mj_loadXML(file, nullptr, e, sizeof e);
+    remove(file);
+    if (!p || !m) { fprintf(stderr, "%s\n", e); check("손 모델 열기", false); return; }
+    const int n = (int)thing.size() / 3;
+    pp_planner_set_desk_z(p, -10);
+    pp_scene_add_convex(p, thing.data(), &n, 1, pos, quat);
+    // 같은 자세 둘로 된 길은 그 자세의 간격을 낸다. 5 mm 안에서 시작한 물체는 빼고 그 수를 센다
+    const pp_path path{2, q, nullptr, nullptr, nullptr, 0};
+    pp_sweep_result r;
+    pp_sweep(p, &path, 1, &r);
+    mjData* d = mj_makeData(m);
+    d->qpos[0] = q[0];
+    mj_kinematics(m, d);
+    double want = 1;
+    for (const char* g : hand) want = std::min(want, (double)mj_geomDistance(m, d, mj_name2id(m, mjOBJ_GEOM, g), mj_name2id(m, mjOBJ_GEOM, "thing"), 1, nullptr));
+    if (r.start_overlap != (want <= 0.005)) wrong++;
+    else if (r.start_overlap) near++;
+    else { apart++; worst = std::max(worst, std::fabs(want - r.min_clearance)); }
+    mj_deleteData(d);
+    mj_deleteModel(m);
+    pp_planner_destroy(p);
+  }
+  printf("  떨어진 %d · 가까운 %d 자세, 가장 큰 차이 %.1e mm\n", apart, near, worst * 1e3);
+  check("경로 검사의 거리 = mj_geomDistance", wrong == 0 && worst < 1e-7 && apart > 50 && near > 50);
+}
+
 int main() {
   remove("MUJOCO_LOG.TXT");
+  distances();
+  {
+    // 같은 장면을 mj_step 으로 곧바로 돌린 것과 상태 · 접촉이 비트까지 같다
+    const std::string xml = scene(9, "10M");
+    pp_world* w = open(xml);
+    mjVFS vfs;
+    mj_defaultVFS(&vfs);
+    mj_addBufferVFS(&vfs, "scene.xml", xml.data(), (int)xml.size());
+    mjModel* m = mj_loadXML("scene.xml", &vfs, nullptr, 0);
+    mj_deleteVFS(&vfs);
+    mjData* d = mj_makeData(m);
+    bool same = true;
+    for (int i = 0; i < 500; i++) {
+      const double ctrl = std::sin(0.01 * i);
+      d->ctrl[0] = ctrl;
+      mj_step(m, d);
+      same = same && pp_world_step(w, &ctrl, 1) == 0 && pp_world_ncon(w) == d->ncon;
+      std::vector<double> x(d->qpos, d->qpos + m->nq);
+      x.insert(x.end(), d->qvel, d->qvel + m->nv);
+      same = same && state(w) == x;
+      for (int c = 0; same && c < d->ncon; c++) {
+        int g[2];
+        double dist, pos[3], nrm[3];
+        pp_world_contact(w, c, g, &dist, pos, nrm);
+        same = g[0] == d->contact[c].geom[0] && g[1] == d->contact[c].geom[1] && dist == d->contact[c].dist && !memcmp(pos, d->contact[c].pos, 24);
+      }
+    }
+    check("세계 = mj_step 을 곧바로 부른 것", same && d->ncon > 0);
+    pp_world_destroy(w);
+    mj_deleteData(d);
+    mj_deleteModel(m);
+  }
   {
     // 작업 메모리가 모자라면 늘려서 같은 걸음을 다시 한다: 처음부터 넉넉한 세계와 비트까지 같고 경고가 없다
     pp_world *a = open(scene(27, "300K")), *b = open(scene(27, "200M"));

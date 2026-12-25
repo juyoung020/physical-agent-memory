@@ -1,4 +1,4 @@
-//! 물리: pam-physics 세계 C ABI(`physics/include/pamphys/sim.h`, CPU FP64, MuJoCo `mj_step` 과 비트 단위로 같음)의 안전한 감싸기,
+//! 물리: pam-physics 세계 C ABI(`physics/include/pamphys/sim.h`, CPU FP64, MuJoCo `mj_step`)의 안전한 감싸기,
 //! 시뮬 장면 → 물리 장면(팔 + 책상 + 물체마다 볼록 몸체: 자유 · 붙박이 · 미닫이), 집기 실행과 훑기 중 물체 자세.
 //!
 //! - 물체 모양: 메쉬를 볼록 조각(physics/src/decomp.cpp, 오목 허용 4 mm, 64 개까지)으로 나눠 조각마다 mesh geom 하나(MuJoCo 가 볼록 껍질로 만든다).
