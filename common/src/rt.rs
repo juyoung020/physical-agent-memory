@@ -4,10 +4,9 @@
 //! - [`Poll`]: 루프가 잠드는 곳(리눅스 epoll: 깨우개 · 카메라 · 소켓 fd 를 함께 건다)
 //! - [`done`]: 완료 줄(락 없는 채널 + 깨우개). 어느 스레드에서 넣어도 루프가 깬다
 //! - [`Lane`] · [`SharedLane`]: 스레드 하나가 하던 "차례 있는 일"을 스레드 없이: 일이 오면 풀 일꾼 하나가 상태를 쥐고 밀린 일을 차례대로 돈다
-//! - [`Recycler`] · [`Pooled`]: 놓으면 저절로 돌아가는 버퍼 손잡이
 //! - [`start_pool`]: 작업 풀(rayon 전역 풀 하나, 기본 3 일꾼). 펼치기(par_iter)와 줄 일이 모두 여기서 돈다
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -579,63 +578,6 @@ impl<S: Send + 'static> SharedLane<S> {
     }
 }
 
-/// 버퍼 돌려받기 줄: [`Pooled`] 손잡이를 놓으면(어느 스레드에서든) 여기로 돌아온다
-pub struct Recycler<T> {
-    tx: Sender<T>,
-    rx: Receiver<T>,
-    /// 새로 만든 수(계측)
-    pub made: u64,
-}
-impl<T: Send + 'static> Default for Recycler<T> {
-    fn default() -> Self {
-        let (tx, rx) = std::sync::mpsc::channel();
-        Recycler { tx, rx, made: 0 }
-    }
-}
-impl<T: Send + 'static> Recycler<T> {
-    /// 돌아온 것 하나(없으면 make 로 새로)
-    pub fn take(&mut self, make: impl FnOnce() -> T) -> Pooled<T> {
-        let v = match self.rx.try_recv() {
-            Ok(v) => v,
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
-                self.made += 1;
-                make()
-            }
-        };
-        Pooled { v: Some(v), back: self.tx.clone() }
-    }
-    /// 감싸기(돌려받을 곳만 붙임)
-    pub fn wrap(&self, v: T) -> Pooled<T> {
-        Pooled { v: Some(v), back: self.tx.clone() }
-    }
-}
-
-/// 놓으면 저절로 [`Recycler`] 로 돌아가는 손잡이
-pub struct Pooled<T: Send + 'static> {
-    v: Option<T>,
-    back: Sender<T>,
-}
-impl<T: Send + 'static> Pooled<T> {
-}
-impl<T: Send + 'static> std::ops::Deref for Pooled<T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        self.v.as_ref().unwrap()
-    }
-}
-impl<T: Send + 'static> std::ops::DerefMut for Pooled<T> {
-    fn deref_mut(&mut self) -> &mut T {
-        self.v.as_mut().unwrap()
-    }
-}
-impl<T: Send + 'static> Drop for Pooled<T> {
-    fn drop(&mut self) {
-        if let Some(v) = self.v.take() {
-            let _ = self.back.send(v);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,17 +630,5 @@ mod tests {
             p.wait(&mut out, Some(Duration::from_secs(5)));
             assert!(c.elapsed() < Duration::from_secs(5));
         }
-    }
-
-    #[test]
-    fn pooled_returns() {
-        let mut r: Recycler<Vec<u8>> = Recycler::default();
-        {
-            let a = r.take(|| vec![1, 2, 3]);
-            assert_eq!(a.len(), 3);
-        }
-        let b = r.take(Vec::new);
-        assert_eq!(b.len(), 3);
-        assert_eq!(r.made, 1);
     }
 }

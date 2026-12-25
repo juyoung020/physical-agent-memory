@@ -79,17 +79,11 @@ impl OdometryF2F {
         self.reg.set_rng(rng);
     }
 
-    pub fn pose(&self) -> Pose {
-        self.pose.to_pose()
-    }
     pub fn pose_tf(&self) -> Tf {
         self.pose
     }
 
     /// Odometry::reset + OdometryF2F::reset
-    pub fn reset(&mut self, pose: Pose) {
-        self.reset_tf(Tf::from_pose(&pose));
-    }
     pub fn reset_tf(&mut self, pose: Tf) {
         self.velocity = Tf::NULL;
         self.reset_current_count = 0;

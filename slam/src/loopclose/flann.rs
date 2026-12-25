@@ -395,10 +395,6 @@ impl KdTreeIndex {
         self.pts.len() - self.removed_count
     }
 
-    pub fn removed_count(&self) -> usize {
-        self.removed_count
-    }
-
     /// FlannIndex::release: 처음 상태로(rand·씨앗 상태는 그대로)
     pub fn release(&mut self) {
         self.pts.clear();

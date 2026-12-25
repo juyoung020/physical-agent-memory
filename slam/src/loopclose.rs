@@ -263,9 +263,6 @@ impl Slam {
     pub fn local_optimized_tf(&self) -> &BTreeMap<i32, Tf> {
         &self.optimized
     }
-    pub fn constraints(&self) -> &LinkMap {
-        &self.constraints
-    }
 
     /// triggerNewMap
     pub fn trigger_new_map(&mut self) -> i32 {

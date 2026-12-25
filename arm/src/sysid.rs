@@ -9,6 +9,7 @@
 //! - `check <기록>...`: 로봇 MJCF 값만 쓴 모델과 지금 모델(arm/calib/so101_dyn.json)의 관절 RMSE · 멈춤 중 흐름(creep).
 //! - `synth [폴더]`: 알려진 매개변수로 만든 시뮬 기록에서 매개변수를 되찾는지(맞추개 검증).
 //! - `send <plan.json> [--arm host:port]`: 들뜸 프로그램을 물리로 다시 검사하고, 팔이 쉬는 자세(관절마다 40 틱 안)일 때만 동작 포트로 보낸다(실물 · 쌍둥이). 답(기록 경로 trace 포함)을 찍는다.
+use crate::drive::{r1, r2};
 use crate::dynamics::{Dyn, JointDyn, KEYS, REG, REG_LIMITED, ServoSim};
 use crate::{motion, phys, source};
 use kin::Robot;
@@ -785,14 +786,6 @@ fn creep(b: &Bench, tr: &Trace, rp: &Replay) -> ([f64; 6], [f64; 6]) {
         i = j + 1;
     }
     (std::array::from_fn(|k| real_c[k] / n[k].max(1) as f64), std::array::from_fn(|k| sim_c[k] / n[k].max(1) as f64))
-}
-
-fn r1(x: f64) -> f64 {
-    (x * 10.0).round() / 10.0
-}
-
-fn r2(x: f64) -> f64 {
-    (x * 100.0).round() / 100.0
 }
 
 /// 읽은 줄의 갈래: 빈손이면 빠르기(앞뒤 0.1 s 동안 팔 관절 명령이 가장 많이 바뀐 만큼, 틱/s), 집게가 닫거나 쥔 동안은 holding(다시 돌리기에는 물체가 없고, 무게만 --held 로 준다)

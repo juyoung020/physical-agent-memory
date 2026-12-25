@@ -224,16 +224,9 @@ pub(super) fn score_grasps(sh: &Shape, ph: Option<(&Shape, (M3, V3))>, (r, t): (
         (scored, why, mass_used, com_w)
 }
 
-/// 집게 각마다 두 물리 패드 사이 틈(rad, m): 물체 없는 장면의 쉬는 자세에서 잰다(팔 자세와 무관). objects · plan pick 이 쓴다
+/// 집게 각마다 두 물리 패드 사이 틈(rad, m): 집게 모델([`jaw_cached`])의 벌림 표. objects · plan pick · 쥠 판정이 쓴다
 pub fn pad_gaps(robot_xml: &Path) -> Result<Vec<(f64, f64)>, String> {
-    let robot = kin::load(robot_xml)?;
-    let scene = sim::Scene { q0: sim::REST_Q, objs: vec![], path: "grid".into(), desk: sim::DESK_RECT, look: None, hold: 1, script: Default::default(), desk_rgb: None, arm_rgb: None };
-    let model = phys::Model::new(robot_xml, &scene)?;
-    let tmp = phys::PhysScene::new(&model, &scene.q0)?;
-    let info = Info::new(&tmp.w, &robot, robot_xml, &scene, &model)?;
-    drop(tmp);
-    let mut r = Rig::new(&model, &info, &scene.q0)?;
-    let jm = jaw_model(&mut r, &robot, &scene.q0, robot_xml);
+    let (jm, _) = jaw_cached(robot_xml, &crate::calib::default_path(), Path::new("data/cache"))?;
     Ok(jm.table[..jm.n].to_vec())
 }
 
@@ -274,15 +267,11 @@ impl JawModel {
 /// 집게 모델(jaw_model: 물리 장면에서 잰 턱 크기 · 벌림 표 · 닫는 축)을 cache/jaw_<해시>.json 에서. 해시 = 로봇 MJCF · 서보 매개변수를 넣은
 /// 시뮬 로봇 글 · 보정 파일. 없거나 입력이 바뀌었으면 물체 없는 물리 장면을 한 번 열어 재고 써 둔다. 답: (집게 모델, 새로 쟀나)
 pub(crate) fn jaw_cached(robot_xml: &Path, calib: &Path, cache: &Path) -> Result<(JawModel, bool), String> {
-    let mut h: u64 = 0xcbf29ce484222325;
-    let mut eat = |b: &[u8]| {
-        for x in b {
-            h = (h ^ *x as u64).wrapping_mul(0x100000001b3);
-        }
-    };
-    eat(&JAW_CACHE_VER.to_le_bytes());
-    eat(phys::robot_text(robot_xml)?.as_bytes());
-    eat(&std::fs::read(calib).unwrap_or_default());
+    let mut h = crate::moveto::Fnv::new();
+    h.eat(&JAW_CACHE_VER.to_le_bytes());
+    h.eat(phys::robot_text(robot_xml)?.as_bytes());
+    h.eat(&std::fs::read(calib).unwrap_or_default());
+    let h = h.0;
     let file = cache.join(format!("jaw_{h:016x}.json"));
     if let Some(jm) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Vec<f64>>(&t).ok()).and_then(|v| JawModel::from_vec(&v)) {
         return Ok((jm, false));
@@ -295,9 +284,11 @@ pub(crate) fn jaw_cached(robot_xml: &Path, calib: &Path, cache: &Path) -> Result
     drop(tmp);
     let mut r = Rig::new(&model, &info, &scene.q0)?;
     let jm = jaw_model(&mut r, &robot, &scene.q0, robot_xml);
-    std::fs::create_dir_all(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
+    // 못 써도(읽기만 되는 폴더) 잰 값은 그대로 쓴다: 다음에 다시 잴 뿐이다
     let part = cache.join(format!("jaw_{h:016x}.{}.part", std::process::id()));
-    std::fs::write(&part, json!(jm.to_vec()).to_string()).and_then(|_| std::fs::rename(&part, &file)).map_err(|e| format!("{}: {e}", file.display()))?;
+    if let Err(e) = std::fs::create_dir_all(cache).and_then(|_| std::fs::write(&part, json!(jm.to_vec()).to_string())).and_then(|_| std::fs::rename(&part, &file)) {
+        eprintln!("{}: {e}", file.display());
+    }
     Ok((jm, true))
 }
 

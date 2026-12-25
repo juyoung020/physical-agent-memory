@@ -10,6 +10,7 @@
 //!
 //! 를 낸다. 결과는 화면 표와 `<기억 폴더>/bench.json`.
 use crate::act::{self, Obj};
+use crate::drive::{r1, r3};
 use crate::{check, sim};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -280,12 +281,6 @@ pub fn voxel_cmp(a: &[[[f64; 3]; 3]], b: &[[[f64; 3]; 3]]) -> Option<(f64, f64, 
     (uni > 0).then(|| (inter as f64 / uni as f64, c, s))
 }
 
-fn r1(x: f64) -> f64 {
-    (x * 10.0).round() / 10.0
-}
-fn r3(x: f64) -> f64 {
-    (x * 1000.0).round() / 1000.0
-}
 fn opt3(x: Option<f64>) -> Value {
     x.map_or(Value::Null, |v| json!(r3(v)))
 }

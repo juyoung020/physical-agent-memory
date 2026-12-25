@@ -175,16 +175,16 @@ pub fn parse(v: &[String], robot: PathBuf) -> Option<Opt> {
     })
 }
 
-fn r1(x: f64) -> f64 {
+pub(crate) fn r1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
 }
-fn r2(x: f64) -> f64 {
+pub(crate) fn r2(x: f64) -> f64 {
     (x * 100.0).round() / 100.0
 }
-fn r3(x: f64) -> f64 {
+pub(crate) fn r3(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
 }
-fn mm3(p: V3) -> [f64; 3] {
+pub(crate) fn mm3(p: V3) -> [f64; 3] {
     p.map(|x| r1(x * 1000.0))
 }
 fn d1(x: f64) -> f64 {

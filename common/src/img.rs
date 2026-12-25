@@ -10,10 +10,6 @@ pub fn png(w: u32, h: u32, ct: ExtendedColorType, px: &[u8]) -> Vec<u8> {
     v
 }
 
-pub fn png_rgb(w: u32, h: u32, px: &[u8]) -> Vec<u8> {
-    png(w, h, ExtendedColorType::Rgb8, &px[..(w * h * 3) as usize])
-}
-
 pub fn png_gray(w: u32, h: u32, px: &[u8]) -> Vec<u8> {
     png(w, h, ExtendedColorType::L8, &px[..(w * h) as usize])
 }
@@ -45,11 +41,7 @@ mod tests {
     #[test]
     fn png_same_as_image_buffer() {
         let (w, h) = (17u32, 9u32);
-        let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 7 % 251) as u8).collect();
         let d: Vec<u16> = (0..w * h).map(|i| (i * 977 % 65521) as u16).collect();
-        let mut a = vec![];
-        image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(w, h, rgb.clone()).unwrap().write_to(&mut std::io::Cursor::new(&mut a), image::ImageFormat::Png).unwrap();
-        assert_eq!(png_rgb(w, h, &rgb), a);
         let mut b = vec![];
         image::ImageBuffer::<image::Luma<u16>, _>::from_raw(w, h, d.clone()).unwrap().write_to(&mut std::io::Cursor::new(&mut b), image::ImageFormat::Png).unwrap();
         assert_eq!(png_u16(w, h, &d), b);

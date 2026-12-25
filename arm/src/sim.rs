@@ -497,25 +497,6 @@ fn load_mesh(dir: &Path, name: &str, x: f64, y: f64, yaw: f64, scale: f64, z: f6
     Ok(MeshObj { name: name.to_string(), center, extent, dir: dir.to_path_buf(), scale, yaw, off, tris, tex_path: texp, tex: Default::default(), parts: vec![], joint: Joint::Free })
 }
 
-/// 이진 STL → 삼각형(꼭짓점 3 개씩, m)
-fn load_stl(path: &Path) -> Result<Vec<[[f32; 3]; 3]>, String> {
-    let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if b.len() < 84 {
-        return Err(format!("{}: STL 이 짧음", path.display()));
-    }
-    let n = u32::from_le_bytes([b[80], b[81], b[82], b[83]]) as usize;
-    if b.len() < 84 + 50 * n {
-        return Err(format!("{}: 이진 STL 이 아님", path.display()));
-    }
-    let f = |o: usize| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
-    Ok((0..n)
-        .map(|i| {
-            let o = 84 + 50 * i + 12;
-            [[f(o), f(o + 4), f(o + 8)], [f(o + 12), f(o + 16), f(o + 20)], [f(o + 24), f(o + 28), f(o + 32)]]
-        })
-        .collect())
-}
-
 /// 기본 책상 사각형 [x0, x1, y0, y1](m), 높이 kin::DESK_Z(장면 `desk` 줄이 바꾼다)
 /// 쉬는 자세(rad): 관절 범위 안, 패드가 책상 위로 떠 있는 접힌 자세. 장면 파일의 `q` 줄이 없을 때와 기억만으로 계획할 때
 pub const REST_Q: [f64; 6] = [0.0, -1.72, 1.60, 1.20, 0.0, -0.164];
@@ -556,7 +537,7 @@ impl Renderer {
         }
         // STL 은 파일마다 스레드 하나로 읽는다
         let got: Vec<Result<Vec<[[f32; 3]; 3]>, String>> = std::thread::scope(|sc| {
-            let hs: Vec<_> = files.iter().map(|p| sc.spawn(move || load_stl(p))).collect();
+            let hs: Vec<_> = files.iter().map(|p| sc.spawn(move || kin::read_stl(p))).collect();
             hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("STL 읽기 실패".into()))).collect()
         });
         let (mut meshes, mut bounds) = (HashMap::new(), HashMap::new());

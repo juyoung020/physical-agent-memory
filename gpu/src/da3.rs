@@ -25,9 +25,6 @@ unsafe extern "C" {
 
 /// 한 번에 넣는 장 수 상한
 pub const MAXV: usize = 8;
-/// 처리 크기(DA3 기본: 긴 변 504)
-pub const IW: usize = 504;
-pub const IH: usize = 378;
 
 /// 깊이 한 번의 결과(사진 크기 w × h)
 pub struct Out {

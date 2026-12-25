@@ -925,34 +925,6 @@ impl Intr {
     }
 }
 
-/// 깊이 공급자: 화소 광선이 장면과 만나는 세계 점. 지금은 책상 평면(+ 물체 높이), 나중에 학습한 깊이망으로 갈아 끼운다.
-pub trait DepthSource: Send + Sync {
-    /// 화소 (u, v) 의 세계 점. `h` = 그 화소가 놓인 면의 책상 위 높이 추정(m, 모르면 0)
-    fn point(&self, cam: &Pose, intr: &Intr, u: f64, v: f64, h: f64) -> Option<V3>;
-    fn name(&self) -> &'static str;
-}
-
-/// 책상 평면 z = DESK_Z + h 와 광선의 교점
-pub struct DeskPlane {
-    pub desk_z: f64,
-}
-impl DepthSource for DeskPlane {
-    fn point(&self, cam: &Pose, intr: &Intr, u: f64, v: f64, h: f64) -> Option<V3> {
-        let d = intr.ray(cam, u, v);
-        if d[2] > -0.05 {
-            return None; // 수평에 가깝거나 위를 봄
-        }
-        let t = (self.desk_z + h - cam.p[2]) / d[2];
-        if !(0.02..=1.5).contains(&t) {
-            return None;
-        }
-        Some(add(cam.p, scale(d, t)))
-    }
-    fn name(&self) -> &'static str {
-        "desk-plane"
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1012,8 +984,9 @@ mod tests {
         let q = [0.1, -0.2, 0.3, 1.2, -0.4, 0.5];
         let cam = r.camera(&q);
         let intr = r.intrinsics(640, 480);
-        let dp = DeskPlane { desk_z: DESK_Z };
-        let p = dp.point(&cam, &intr, 300.0, 200.0, 0.0).unwrap();
+        // 화소 광선이 책상 평면과 만나는 점
+        let d = intr.ray(&cam, 300.0, 200.0);
+        let p = add(cam.p, scale(d, (DESK_Z - cam.p[2]) / d[2]));
         let (u, v, _) = intr.project(&cam, p).unwrap();
         assert!((u - 300.0).abs() < 1e-6 && (v - 200.0).abs() < 1e-6);
         assert!((p[2] - DESK_Z).abs() < 1e-9);
@@ -1032,7 +1005,8 @@ pub struct SelfMask {
     pub scale: usize,
 }
 
-fn read_stl(p: &Path) -> Result<Vec<[V3; 3]>, String> {
+/// 이진 STL → 삼각형(꼭짓점 3 개씩, 파일의 단위 그대로)
+pub fn read_stl(p: &Path) -> Result<Vec<[[f32; 3]; 3]>, String> {
     let b = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
     if b.len() < 84 {
         return Err(format!("{}: short stl", p.display()));
@@ -1041,7 +1015,7 @@ fn read_stl(p: &Path) -> Result<Vec<[V3; 3]>, String> {
     if b.len() < 84 + n * 50 {
         return Err(format!("{}: ascii stl unsupported", p.display()));
     }
-    let f = |o: usize| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as f64;
+    let f = |o: usize| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
     Ok((0..n)
         .map(|i| {
             let o = 84 + i * 50 + 12;
@@ -1052,10 +1026,11 @@ fn read_stl(p: &Path) -> Result<Vec<[V3; 3]>, String> {
 
 /// 메쉬 읽기: 이름이 `mm:` 로 시작하면 mm 단위 STL(× 0.001), 아니면 MJCF meshdir 의 `<이름>.stl`(m)
 fn load_mesh(meshdir: &Path, name: &str) -> Result<Vec<[V3; 3]>, String> {
-    match name.strip_prefix("mm:") {
-        Some(rel) => Ok(read_stl(&meshdir.join(format!("{rel}.stl")))?.into_iter().map(|t| t.map(|v| scale(v, 0.001))).collect()),
-        None => read_stl(&meshdir.join(format!("{name}.stl"))),
-    }
+    let (file, k) = match name.strip_prefix("mm:") {
+        Some(rel) => (rel, 0.001),
+        None => (name, 1.0),
+    };
+    Ok(read_stl(&meshdir.join(format!("{file}.stl")))?.into_iter().map(|t| t.map(|v| scale(v.map(f64::from), k))).collect())
 }
 
 impl Robot {

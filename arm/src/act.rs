@@ -6,7 +6,7 @@
 //!
 //! 물체 모양은 기억의 물체 점(`objects/O<id>_points.ply`)에서 잰다: 바닥 위 점의 가로 주축(PCA) · 3–97 % 폭 · 95 % 높이.
 //! 집게 벌림은 팔 메쉬에서 잰다: 집게 기준점 둘레 두 턱 꼭짓점의 닫는 축 방향 틈.
-use crate::drive::{GRIP_MARGIN, margin_for};
+use crate::drive::{GRIP_MARGIN, margin_for, mm3, r1};
 use crate::phys;
 use crate::sim::{self, Renderer};
 use kin::{V3, Robot};
@@ -588,29 +588,15 @@ impl<'a> Gripper<'a> {
         let side = self.gap(&[q[0], q[1], q[2], q[3], q[4], 0.35]).1.signum();
         side * self.pad_gap(q[5]) / 2.0
     }
-    /// 패드가 벌어지는 가장 큰 틈(m)
-    fn pad_max(&self) -> f64 {
-        self.pads.iter().map(|x| x.1).fold(0.0, f64::max)
-    }
 }
 
-fn r1(x: f64) -> f64 {
-    (x * 10.0).round() / 10.0
-}
-fn mm3(p: V3) -> [f64; 3] {
-    p.map(|x| r1(x * 1000.0))
-}
-
-/// 집게 최대 벌림(m): 두 패드 사이(물리에서 물체에 닿는 면)
-fn max_open(g: &Gripper) -> f64 {
-    g.pad_max()
+/// 집게 최대 벌림(m): 두 패드 사이(물리에서 물체에 닿는 면) 틈 표에서 가장 큰 것
+fn max_open(pads: &[(f64, f64)]) -> f64 {
+    pads.iter().map(|x| x.1).fold(0.0, f64::max)
 }
 
 pub fn objects(mem: &Path, floor_z: f64, robot_xml: &Path) -> Result<Value, String> {
-    let robot = kin::load(robot_xml)?;
-    let rd = Renderer::new(robot_xml, 4, 4)?;
-    let g = Gripper::new(&rd, &robot).with_pads(crate::drive::pad_gaps(robot_xml)?);
-    let open = max_open(&g);
+    let open = max_open(&crate::drive::pad_gaps(robot_xml)?);
     let (objs, _) = source(mem, floor_z)?;
     let list: Vec<Value> = objs
         .iter()
@@ -993,7 +979,7 @@ pub fn plan_pick_run(o: &PickOpt) -> Result<(Value, Vec<phys::Frame>), String> {
         w.iter().enumerate().map(|(i, (n, q))| (*n, if *n == "start" { *q } else { phys::sag_comp(&robot, &servo, &w[i.saturating_sub(1)].1, q) })).collect()
     };
     let g = Gripper::new(&rd, &robot).with_pads(open?);
-    let open = max_open(&g);
+    let open = max_open(&g.pads);
     let (objs, src_scene) = src?;
     let Some(t) = objs.iter().find(|x| x.id == o.id) else {
         return Ok((json!({"status": "not_found", "id": o.id, "ids": objs.iter().map(|x| x.id).collect::<Vec<_>>()}), vec![]));

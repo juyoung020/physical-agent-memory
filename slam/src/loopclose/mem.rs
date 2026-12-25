@@ -114,23 +114,6 @@ impl Link {
             Link::new(self.to, self.from, self.ty, self.t.inverse(), self.inf)
         }
     }
-    /// Link::merge(link, outputType) (NeighborMerged 아님: 정보 행렬은 x 정보가 작은 쪽)
-    pub fn merge(&self, l: &Link, ty: LinkType) -> Link {
-        if self.t.is_null() {
-            return Link::new(self.from, l.to, ty, Tf::NULL, eye6(1.0));
-        }
-        if ty == LinkType::NeighborMerged {
-            let a = inv6(&self.inf);
-            let b = inv6(&l.inf);
-            let mut s = [0.0; 36];
-            for i in 0..36 {
-                s[i] = a[i] + b[i];
-            }
-            return Link::new(self.from, l.to, ty, self.t.mul(&l.t), inv6(&s));
-        }
-        let inf = if self.inf[0] < l.inf[0] { self.inf } else { l.inf };
-        Link::new(self.from, l.to, ty, self.t.mul(&l.t), inf)
-    }
     pub fn is_valid(&self) -> bool {
         self.from != 0 && self.to != 0 && !self.t.is_null() && self.ty != LinkType::Undef
     }

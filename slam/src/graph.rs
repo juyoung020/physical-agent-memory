@@ -24,13 +24,6 @@ pub type Tf = [f32; 12];
 pub mod link_type {
     pub const NEIGHBOR: i32 = 0;
     pub const GLOBAL_CLOSURE: i32 = 1;
-    pub const LOCAL_SPACE_CLOSURE: i32 = 2;
-    pub const LOCAL_TIME_CLOSURE: i32 = 3;
-    pub const USER_CLOSURE: i32 = 4;
-    pub const VIRTUAL_CLOSURE: i32 = 5;
-    pub const NEIGHBOR_MERGED: i32 = 6;
-    pub const POSE_PRIOR: i32 = 7;
-    pub const LANDMARK: i32 = 8;
     pub const GRAVITY: i32 = 9;
 }
 
