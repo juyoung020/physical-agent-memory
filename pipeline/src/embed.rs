@@ -15,14 +15,14 @@ pub fn normalize(v: &mut [f32]) {
 #[derive(Clone)]
 pub struct Kept(Option<std::collections::HashMap<u32, Vec<f32>>>, Option<Fresh>, u64, Option<std::collections::HashMap<u32, std::sync::Arc<Vec<f32>>>>,
                 Option<std::collections::HashMap<u32, &'static str>>,
-                Option<std::collections::HashMap<u32, Shown>>, Option<std::collections::HashMap<u32, u32>>);
+                Option<std::collections::HashMap<u32, Shown>>, Option<std::collections::HashMap<u32, u32>>, Option<std::collections::HashMap<u32, usize>>);
 
 /// 지금 갈래의 표를 베낌
 pub fn keep() -> Kept {
     fn get<T: Clone>(m: &std::sync::Mutex<T>) -> T {
         m.lock().unwrap().clone()
     }
-    Kept(get(&SUMS), get(&MEANS), GEN.load(std::sync::atomic::Ordering::Acquire), get(&NAMES), get(&STRUCTS), get(&SHOWN), get(&NCOUNT))
+    Kept(get(&SUMS), get(&MEANS), GEN.load(std::sync::atomic::Ordering::Acquire), get(&NAMES), get(&STRUCTS), get(&SHOWN), get(&NCOUNT), get(&GIVEN))
 }
 
 /// 베낀 표를 지금 갈래에 놓음
@@ -34,6 +34,7 @@ pub fn hold(k: Kept) {
     *STRUCTS.lock().unwrap() = k.4;
     *SHOWN.lock().unwrap() = k.5;
     *NCOUNT.lock().unwrap() = k.6;
+    *GIVEN.lock().unwrap() = k.7;
 }
 
 /// 물체 번호 → 지금까지 계산한 사진 벡터의 합(이름 고르기용)
@@ -73,6 +74,8 @@ fn bias() -> f32 {
 /// 1 등 이름과 2 등 이름의 코사인 차가 이보다 작으면 이름을 붙이지 않는다. fr1_desk 물체 23 개(사람이 이름을 단 것)에서
 /// 몫 0.15 만 쓸 때 맞은 이름 비율 0.52, 차 0.003 을 더하면 0.67(이름 붙은 물체 15 개)
 pub const NAME_MARGIN: f32 = 0.003;
+/// 사진 한 장의 1 등 · 2 등 이름 코사인 차가 흩어진 정도(표준편차): 실물 녹화 11 개에서 8 장 넘게 본 물체들의 가운뎃값
+const VIEW_SD: f32 = 0.011;
 
 /// 구조물 낱말(가장 닮은 구조물 표 낱말이 이 넷 중 하나면 벽 · 바닥 · 천장 면)
 pub const STRUCTURAL: [&str; 4] = ["floor", "wall", "ceiling", "baseboard"];
@@ -109,19 +112,22 @@ pub const SIZE_LO_MAX: f32 = 0.2;
 pub const SIZE_LO_SLACK: f32 = 1.25;
 
 impl Size {
-    /// 잰 상자 크기(m, x · y · z)에 대한 감점(ln 배율, 맞으면 0)
-    pub fn penalty(&self, ext: &[f64; 3]) -> f32 {
+    /// 잰 상자 크기(m, x · y · z)에 대한 감점(ln 배율, 맞으면 0). tall: 물체 키의 위쪽 한도(책상에서 꼭대기까지, m). 상자의 높이는 본 점의 두께라 키의 아래쪽
+    /// 한도일 뿐이다: 위에서만 본 테이프 롤은 윗테 1 cm 만 남아 `h>` 로 테이프가 아닌 것이 되고 이름이 paper 로 뒤집혔다(실물 2026-12-25, 사진 점수는
+    /// tape 0.113 · paper 0.033). 너무 납작하다는 감점은 키가 아무리 커도 납작할 때만
+    pub fn penalty(&self, ext: &[f64; 3], tall: f64) -> f32 {
         let mut d = 0.0;
-        let r = ext[2] as f32 / (ext[0].max(ext[1]) as f32).max(1e-3);
+        let wide = (ext[0].max(ext[1]) as f32).max(1e-3);
+        let (r, most) = (ext[2] as f32 / wide, ext[2].max(tall) as f32 / wide);
         if let Some(f) = self.flat
             && r > f
         {
             d += (r / f).ln();
         }
         if let Some(t) = self.tall
-            && r < t
+            && most < t
         {
-            d += (t / r.max(1e-3)).ln();
+            d += (t / most.max(1e-3)).ln();
         }
         let mut e = ext.map(|x| x as f32);
         e.sort_by(f32::total_cmp);
@@ -233,38 +239,56 @@ fn cosines(vecs: &[f32], e: &[f32]) -> Vec<f32> {
 }
 
 /// 가장 닮은 이름과 그 몫: 코사인에서 크기 감점(SIZE_W × ln 배율, sizes 가 있고 ext 가 주어질 때)을 뺀 값으로 고르고, 몫은 이름 전체에 대한
-/// softmax(SCALE · 그 값). 1 등과 2 등의 차가 NAME_MARGIN 보다 작으면(두 이름 사이에서 갈팡질팡) 몫을 0 으로
-fn pick_name(names: &[String], cos: &[f32], sizes: &[Option<Size>], ext: Option<&[f64; 3]>) -> Option<(String, f32)> {
+/// softmax(SCALE · 그 값). 1 등과 2 등의 차가 NAME_MARGIN 보다 작으면(두 이름 사이에서 갈팡질팡) 몫을 0 으로.
+/// was: 지금 붙어 있는 이름(차례)과 바꾸는 데 드는 코사인 차. ext: 잰 상자와 키의 위쪽 한도([`Size::penalty`]). 답: (이름 차례, 몫)
+fn pick_name(cos: &[f32], sizes: &[Option<Size>], ext: Option<(&[f64; 3], f64)>, was: Option<(usize, f32)>) -> Option<(usize, f32)> {
     let l: Vec<f32> = cos
         .iter()
         .enumerate()
         .map(|(i, c)| {
             let pen = match (ext, sizes.get(i).copied().flatten()) {
-                (Some(e), Some(s)) => SIZE_W * s.penalty(e),
+                (Some((e, tall)), Some(s)) => SIZE_W * s.penalty(e, tall),
                 _ => 0.0,
             };
             scale() * (c - pen)
         })
         .collect();
-    let (i, m) = l.iter().cloned().enumerate().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let (top, m) = l.iter().cloned().enumerate().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let i = was.filter(|&(w, lead)| w < l.len() && (m - l[w]) / scale() < lead).map_or(top, |w| w.0);
     let second = l.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, x)| *x).fold(f32::NEG_INFINITY, f32::max);
     let z: f32 = l.iter().map(|x| (x - m).exp()).sum();
-    let share = if (m - second) / scale() >= NAME_MARGIN { 1.0 / z } else { 0.0 };
-    Some((names[i].clone(), share))
+    let share = if (l[i] - second) / scale() >= NAME_MARGIN { 1.0 / z } else { 0.0 };
+    Some((i, share))
 }
 
 /// 사진 벡터(길이 1)가 가장 닮은 이름과 그 몫(크기 없이)
 #[cfg(test)]
 fn look_name(names: &[String], vecs: &[f32], e: &[f32]) -> Option<(String, f32)> {
-    pick_name(names, &cosines(vecs, e), &[], None)
+    pick_name(&cosines(vecs, e), &[], None, None).map(|(i, p)| (names[i].clone(), p))
 }
 
-/// 그 물체의 이름(가장 닮은 이름, 몫): 사진 코사인 − 잰 크기(ext, 세 변 m)에 맞지 않는 이름의 감점.
-/// `--vocab` 이 없거나 벡터 계산 전이면 None
-pub fn name(id: u32, ext: &[f64; 3]) -> Option<(String, f32)> {
+/// 물체 번호 → 지금 붙어 있는 이름(이름표 차례)
+static GIVEN: Lanes<std::sync::Mutex<Option<std::collections::HashMap<u32, usize>>>> = Lanes([const { std::sync::Mutex::new(None) }; LANES]);
+
+/// 물체들이 놓인 책상 높이(세계 z, f64 비트). 모르면 NaN
+static DESK: Lanes<std::sync::atomic::AtomicU64> = Lanes([const { std::sync::atomic::AtomicU64::new(f64::NAN.to_bits()) }; LANES]);
+pub fn set_desk(z: f64) {
+    DESK.store(z.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 그 물체의 이름(가장 닮은 이름, 몫): 사진 코사인 − 잰 크기(ext, 세 변 m, 꼭대기 높이 top)에 맞지 않는 이름의 감점. 한 번 붙은 이름은 다른 이름이
+/// 사진 수에서 나오는 흔들림(VIEW_SD / √사진 수) 넘게 앞설 때만 바뀐다. `--vocab` 이 없거나 벡터 계산 전이면 None
+pub fn name(id: u32, ext: &[f64; 3], top: f64) -> Option<(String, f32)> {
     let (names, _) = VOCAB.get()?;
     let cos = common::prof::lock(&NAMES, common::prof::W::LockEmbed).as_ref()?.get(&id).cloned()?; // 기준 없이 가장 닮은 이름을 늘 붙임(사용자 결정 26-11-15)
-    pick_name(names, &cos, SIZES.get().map_or(&[], |v| v.as_slice()), Some(ext))
+    // 책상을 모르면 NaN: 키의 위쪽 한도는 잰 두께
+    let tall = top - f64::from_bits(DESK.load(std::sync::atomic::Ordering::Relaxed));
+    let n = NCOUNT.lock().unwrap().as_ref().and_then(|c| c.get(&id).copied()).unwrap_or(1).max(1);
+    let mut given = GIVEN.lock().unwrap();
+    let given = given.get_or_insert_with(Default::default);
+    let (i, p) = pick_name(&cos, SIZES.get().map_or(&[], |v| v.as_slice()), Some((ext, tall)), given.get(&id).map(|&i| (i, VIEW_SD / (n as f32).sqrt())))?;
+    given.insert(id, i);
+    Some((names[i].clone(), p))
 }
 
 /// 벡터 하나를 그 물체에 더함(weight: 그 사진의 화소 수 — 크게 · 온전히 본 사진일수록 이름에 크게, 반쯤 본 작은 사진은 작게).
@@ -292,6 +316,9 @@ pub fn reset(id: u32) {
     if let Some(m) = NCOUNT.lock().unwrap().as_mut() {
         m.remove(&id);
     }
+    if let Some(m) = GIVEN.lock().unwrap().as_mut() {
+        m.remove(&id);
+    }
 }
 
 /// 물체 병합(maps::Memory::absorb): 흡수된 물체(drop)의 사진 벡터 합을 남는 물체(keep)에 더해 이름 · 구조물 · 평균을 다시 고른다
@@ -312,6 +339,9 @@ pub fn merge_ids(keep: u32, drop: u32) {
         *c.entry(keep).or_insert(0) += n;
     }
     if let Some(m) = common::prof::lock(&NAMES, common::prof::W::LockEmbed).as_mut() {
+        m.remove(&drop);
+    }
+    if let Some(m) = GIVEN.lock().unwrap().as_mut() {
         m.remove(&drop);
     }
     if let Some(m) = common::prof::lock(&STRUCTS, common::prof::W::LockEmbed).as_mut() {
@@ -393,6 +423,7 @@ pub fn clear() {
     *NAMES.lock().unwrap() = None;
     *STRUCTS.lock().unwrap() = None;
     *NCOUNT.lock().unwrap() = None;
+    *GIVEN.lock().unwrap() = None;
 }
 
 /// 이름 고르기 확인(ONDEVICE_NAME_DEBUG): 그 물체의 평균 벡터에서 상위 4 이름 · 코사인 · 사진 수
@@ -847,13 +878,13 @@ mod tests {
         // 머그(12 × 11 × 9 cm): 사진은 양동이 · 그릇 쪽이어도 크기로 컵
         let mug = [0.12, 0.11, 0.09];
         let cos = [0.12, 0.10, 0.115, 0.0, 0.0];
-        assert_eq!(pick_name(&names, &cos, &sizes, Some(&mug)).unwrap().0, "cup");
-        assert_eq!(pick_name(&names, &cos, &sizes, None).unwrap().0, "bucket");
+        assert_eq!(names[pick_name(&cos, &sizes, Some((&mug, 0.0)), None).unwrap().0], "cup");
+        assert_eq!(names[pick_name(&cos, &sizes, None, None).unwrap().0], "bucket");
         // 긴 변 4 cm 짜리: 봉투(10 cm 이상)가 아니라 상자
         let cos = [0.0, 0.0, 0.0, 0.095, 0.085];
-        assert_eq!(pick_name(&names, &cos, &sizes, Some(&[0.03, 0.02, 0.04])).unwrap().0, "box");
+        assert_eq!(names[pick_name(&cos, &sizes, Some((&[0.03, 0.02, 0.04], 0.0)), None).unwrap().0], "box");
         // 맞는 크기면 감점 없음
-        assert_eq!(sizes[1].unwrap().penalty(&[0.1, 0.08, 0.1]), 0.0);
+        assert_eq!(sizes[1].unwrap().penalty(&[0.1, 0.08, 0.1], 0.0), 0.0);
     }
 
     #[test]
@@ -864,9 +895,23 @@ mod tests {
         let sizes = parse_sizes("tape 0.04 0.16 h>0.25\npaper 0.03 0.5\n", &names);
         assert_eq!(sizes[0].unwrap().tall, Some(0.25));
         let cos = [0.102, 0.044];
-        assert_eq!(pick_name(&names, &cos, &sizes, Some(&[0.058, 0.065, 0.010])).unwrap().0, "paper");
-        assert_eq!(pick_name(&names, &cos, &sizes, Some(&[0.078, 0.079, 0.048])).unwrap().0, "tape");
-        assert_eq!(pick_name(&names, &cos, &sizes, Some(&[0.033, 0.033, 0.008])).unwrap().0, "tape");
+        assert_eq!(names[pick_name(&cos, &sizes, Some((&[0.058, 0.065, 0.010], 0.0)), None).unwrap().0], "paper");
+        assert_eq!(names[pick_name(&cos, &sizes, Some((&[0.078, 0.079, 0.048], 0.0)), None).unwrap().0], "tape");
+        assert_eq!(names[pick_name(&cos, &sizes, Some((&[0.033, 0.033, 0.008], 0.0)), None).unwrap().0], "tape");
+        // 실물 name_1225 O2: 위에서만 본 롤은 본 점이 윗테 1 cm 뿐(60 × 92 × 10)이지만 꼭대기는 책상 위 48 mm. 종이의 꼭대기는 책상 가까이
+        assert_eq!(names[pick_name(&[0.113, 0.033], &sizes, Some((&[0.060, 0.092, 0.010], 0.048)), None).unwrap().0], "tape");
+        assert_eq!(names[pick_name(&cos, &sizes, Some((&[0.058, 0.065, 0.010], 0.011)), None).unwrap().0], "paper");
+        assert_eq!(names[pick_name(&cos, &sizes, Some((&[0.058, 0.065, 0.010], f64::NAN)), None).unwrap().0], "paper");
+    }
+
+    /// 붙은 이름은 새 이름이 드는 차(사진이 많을수록 작다)보다 앞서야 바뀐다. 뚜렷이 틀렸으면 바로 바뀐다
+    #[test]
+    fn a_given_name_changes_only_for_a_clear_lead() {
+        let ask = |b: f32, lead: f32| pick_name(&[0.100, b, 0.0], &[], None, Some((0, lead))).unwrap();
+        assert_eq!(ask(0.102, 0.003), (0, 0.0));
+        assert_eq!(ask(0.102, 0.001).0, 1);
+        let (i, p) = ask(0.140, 0.011);
+        assert!(i == 1 && p > 0.9);
     }
 
     /// 이어받은 기억: 이름표를 읽기 전에 들어온 벡터(restore)도 표를 읽으면 이름이 생기고, 새 벡터 없이(쉬는 자세 · 책상 안 보임) 몇 번을
@@ -885,7 +930,7 @@ mod tests {
         restore(9001, &mean, 3.0);
         load_vocab(p.to_str().unwrap());
         for _ in 0..5 {
-            assert_eq!(name(9001, &[0.02, 0.02, 0.01]).map(|n| n.0).as_deref(), Some("bolt"));
+            assert_eq!(name(9001, &[0.02, 0.02, 0.01], 0.01).map(|n| n.0).as_deref(), Some("bolt"));
         }
         let _ = std::fs::remove_dir_all(dir);
     }

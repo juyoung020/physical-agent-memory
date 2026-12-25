@@ -835,6 +835,10 @@ pub struct Obj {
 }
 
 impl Obj {
+    /// 지금 이름과 몫([`crate::embed::name`])
+    pub fn name(&self) -> Option<(String, f32)> {
+        crate::embed::name(self.id, &self.extent, self.pos[2] + 0.5 * self.extent[2])
+    }
     /// 장면 stamp(분할 장면 seg)에 카메라 cam 에서 자리 c · 크기 ext 로 처음 본 빈 물체
     fn new(id: u32, c: V3, ext: V3, stamp: f64, seg: u32, cam: Option<V3>) -> Obj {
         Obj {
@@ -1512,7 +1516,7 @@ impl Memory {
         // 몇 번 안 보였고 분할 점수도 낮은 물체(책상 모서리 · 뭉개진 조각: 이름을 붙여도 대개 틀림)도 같은 때 지움
         // 이름이 붙은 물체(사진으로 확실한 이름)는 지우지 않음: 몇 번만 본 진짜 물체(로봇 등)를 기억에서 잃지 않게
         // 이름은 늘 붙으므로(가장 닮은 이름) 확실한 이름(몫 NAME_SURE 이상)만 지키고, 아주 작은 조각(굳은 칸 TINY_CELLS 미만)도 몇 번 안 보였으면 지움
-        let sure = |o: &Obj| crate::embed::name(o.id, &o.extent).is_some_and(|n| n.1 >= NAME_SURE);
+        let sure = |o: &Obj| o.name().is_some_and(|n| n.1 >= NAME_SURE);
         let weak = |o: &Obj| {
             o.n_obs <= 2 || (o.n_obs < WEAK_OBS && ((o.score < WEAK_SCORE && (!sure(o) || o.n_obs <= 3)) || o.cells.len() < TINY_CELLS))
         };
@@ -2875,7 +2879,7 @@ impl Memory {
             return None;
         }
         // SigLIP2 이름이 둘 다 확실하면(몫 NAME_SURE 이상) 같아야. 집게 뒤로 일부만 보인 조각의 이름(머그 → 판지 · 장난감)은 확실하지 않아 막지 않는다
-        if let (Some(na), Some(nb)) = (crate::embed::name(a.id, &a.extent), crate::embed::name(b.id, &b.extent))
+        if let (Some(na), Some(nb)) = (a.name(), b.name())
             && na.1 >= NAME_SURE
             && nb.1 >= NAME_SURE
             && na.0 != nb.0

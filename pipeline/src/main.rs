@@ -817,7 +817,7 @@ fn top_p95(p: &[([f32; 3], [u8; 3])]) -> f32 {
 
 /// 보이는 이름: 물체 벡터로 고른 실내 낱말(아직 없으면 None)
 fn shown_name(o: &maps::Obj) -> Option<(String, f32)> {
-    embed::name(o.id, &o.extent)
+    o.name()
 }
 
 /// 이름이 아직 없는 물체
@@ -2199,6 +2199,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 if map_ok {
                     desk.frame(&depth, w, h, seq.k, &r, &pwc, a.min_depth, a.max_depth);
                 }
+                embed::set_desk(desk.z());
                 desk.z()
             } else {
                 pwc[2] - h_now
