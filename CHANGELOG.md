@@ -8,6 +8,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Added
 - The viewer shows how sure an object's place is: orange dashes while only the physics says so, green with the distance in mm once the camera has looked, and one line at the top about what the arm moved.
 - The viewer says when the connection is lost or the camera stopped, and dims the old map.
+- The simulated mass of toothpaste, scissors, pens, markers and five other things follows measured objects (`docs/sim.md`).
 - `--seg sim:<ms>:<store>` also works with `--no-drop`: a recording's kept masks go through the map again on the CPU, with the same result each time (`docs/delay.md`).
 - `ondevice --delay-log` and `delaybench` measure how long after a stop of the arm its picture is on the map, and `--seg sim:<ms>` replays a recording in real time without a GPU (`docs/delay.md`).
 - `pick` in `pam-arm seq` tries the policy and grasps computed from the mesh in the physics while the arm is on its way, and uses the one that works most often: 70 of 95 objects end on the box instead of 42 (twin arm).
@@ -394,6 +395,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - A moving object in the viewer is drawn at the same moment as the arm: it stays in the jaws, and falls and rolls without jerks, several objects at once.
 - The live layer of the viewer no longer drops every 8 s after one broken connection.
 - On a phone the object card no longer hides behind the search box, the reset button asks first, and the outline of the chosen object follows it.
+- Hollow objects such as cups have their centre of mass where it belongs in the simulation, whichever way they are turned.
 - Cables on the map no longer stop `pam-arm rl on pick` and `pam-arm seq`: they bend out of the way, so they are left out of the collision check and of the physics that chooses a grasp.
 - `push` in `pam-arm seq` may touch everything that lies in its way, not only the nearest object, so a tube with a cable over it can be pushed aside.
 - `pam-arm seq` knows how a thin-walled object such as a roll of tape hangs in the jaws even when the map draws its wall too thick, and no longer refuses free places because it would lean.

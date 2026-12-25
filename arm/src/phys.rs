@@ -542,9 +542,6 @@ fn scene_xml(robot: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], names: &[String], jo
         }
     }
     let _ = writeln!(s, "  </asset>\n  <worldbody>\n    <geom name=\"desk\" type=\"plane\" pos=\"0 0 {}\" size=\"0 0 0.05\" friction=\"{DESK_MU} 0.005 0.0001\" solref=\"0.005 1\"/>", kin::DESK_Z);
-    let bvol = |pts: &[V3]| -> f64 {
-        (0..3).map(|k| pts.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max) - pts.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min)).product::<f64>().max(1e-9)
-    };
     let free = Joint::Free;
     let joint = |i: usize| joints.get(i).unwrap_or(&free);
     let body = |s: &mut String, i: usize, at: V3| {
@@ -558,12 +555,12 @@ fn scene_xml(robot: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], names: &[String], jo
             }
             _ => {}
         }
-        let tot: f64 = pieces.iter().map(|p| bvol(p)).sum();
+        let share = shares(pieces);
         let name = names.get(i).map_or("", |n| n.as_str());
         let contact = soft(name).unwrap_or(HARD);
         let mu = if soft(name).is_some() { SOFT_MU } else { HARD_MU };
-        for (k, pts) in pieces.iter().enumerate() {
-            let _ = writeln!(s, "      <geom name=\"o{i}_{k}\" type=\"mesh\" mesh=\"o{i}_{k}\" mass=\"{:.5}\" condim=\"6\" friction=\"{mu} 0.01 0.002\" {contact}/>", m * bvol(pts) / tot);
+        for k in 0..pieces.len() {
+            let _ = writeln!(s, "      <geom name=\"o{i}_{k}\" type=\"mesh\" mesh=\"o{i}_{k}\" mass=\"{:.5}\" condim=\"6\" friction=\"{mu} 0.01 0.002\" {contact}/>", m * share[k]);
         }
     };
     for i in (0..objs.len()).filter(|&i| lead(joints, i) == i) {
@@ -584,6 +581,18 @@ fn scene_xml(robot: &str, objs: &[(V3, Vec<Vec<V3>>, f64)], names: &[String], jo
     }
     s += "</mujoco>\n";
     s
+}
+
+/// 조각마다 질량 몫(합 1): 볼록 껍질의 부피 비율. 축에 나란한 상자로 나누면 비스듬히 선 얇은 벽이 몇 배 무거워져
+/// 같은 컵도 놓인 방향에 따라 무게중심이 달라진다
+fn shares(pieces: &[Vec<V3>]) -> Vec<f64> {
+    let v: Vec<f64> = pieces.iter().map(|p| hull_volume(p).max(1e-12)).collect();
+    let tot: f64 = v.iter().sum();
+    v.iter().map(|x| x / tot).collect()
+}
+/// 볼록 껍질의 부피(m³). 점이 한 평면에 몰리면 0
+fn hull_volume(p: &[V3]) -> f64 {
+    crate::drive::geom::hull_faces(p).map_or(0.0, |f| f.iter().map(|t| kin::dot(kin::sub(t[0], p[0]), kin::cross(kin::sub(t[1], p[0]), kin::sub(t[2], p[0]))) / 6.0).sum())
 }
 
 /// 물체 i 와 함께 움직이는 물체 가운데 첫째(미닫이 관절이 달린 몸체). 미닫이가 아니면 i
@@ -682,7 +691,23 @@ const DENSITY: &[(&[&str], f64)] = &[
     (&["shoe", "sneaker"], 100.0),
     (&["backpack", "bag"], 50.0),
     (&["foam", "sponge"], 150.0),
+    // 아래는 잰 질량 ÷ 상자 부피. M = Matheus · Dollar IROS 2010 표 III, Y = Calli 외 RAM 2015 표 1(YCB)
+    // 치약: M 새것 191.4 g / 30 × 30 × 210 mm 는 1010. 실물 책상의 쓰던 것은 팔에 걸린 짐이 40 g 쯤(지도 상자 41 × 141 × 15 mm)이라 480
+    (&["toothpaste"], 500.0),
+    (&["toothbrush"], 860.0),    // M 16.4 g / 190 × 10 × 10
+    (&["scissors"], 400.0),      // M 89.7 g / 220 × 90 × 10 = 453, Y 82 g / 87 × 200 × 14 = 337
+    (&["marker"], 600.0),        // M 10.2 g / ⌀10 × 140 = 730, Y 15.8 g / ⌀18 × 121 = 400 · 8.2 g / ⌀8 × 135 = 950
+    (&["pen"], 300.0),           // M 4.6 g / ⌀10 × 150
+    (&["remote"], 370.0),        // M 149.7 g / 170 × 60 × 40
+    (&["stapler"], 1300.0),      // M 423.1 g / 180 × 30 × 60
+    (&["glasses", "eyeglasses"], 200.0), // M 24.9 g / 140 × 30 × 30
+    (&["glass"], 330.0),         // M 402.3 g / ⌀90 × 150
 ];
+
+/// 이름에 낱말 k 가 있나. 세 글자까지는 낱말 하나가 통째로 같아야 한다(open 은 pen 이 아니다)
+fn has_word(name: &str, k: &str) -> bool {
+    if k.len() > 3 { name.contains(k) } else { name.split(|c: char| !c.is_alphanumeric()).any(|w| w == k || w.strip_suffix('s') == Some(k)) }
+}
 
 /// 무른 재질(이름에 든 낱말) → 접촉 무름: 폼은 집게에 눌려 들어간다(실물 폼 덩어리는 31 mm 가 쥐면 약 6 mm).
 /// 굳은 물체는 solref 0.005
@@ -706,7 +731,7 @@ const SOFT: &str = "solref=\"0.01 1\" solimp=\"0.6 0.95 0.005\"";
 /// 시뮬 물리와 기억 물체의 쥐기 계산(실물 팔이 아는 것)이 같은 규칙을 쓴다
 pub fn mass_of(name: &str, extent: V3) -> f64 {
     let n = name.to_lowercase();
-    let rho = DENSITY.iter().find(|(ks, _)| ks.iter().any(|k| n.contains(k))).map_or(150.0, |x| x.1);
+    let rho = DENSITY.iter().find(|(ks, _)| ks.iter().any(|k| has_word(&n, k))).map_or(150.0, |x| x.1);
     (extent[0] * extent[1] * extent[2] * rho).clamp(0.004, 3.0)
 }
 
@@ -1897,5 +1922,130 @@ mod tests {
         assert_eq!((&a.traj.q, &a.traj.wp), (&b.traj.q, &b.traj.wp));
         let (p0, p1) = (PhysScene::new(&m, &sc.q0).unwrap().pose(0).0, PhysScene::placed(&m, &sc.q0, Some((0, [0.004, -0.003], 0.0))).unwrap().pose(0).0);
         assert!((p1[0] - p0[0] - 0.004).abs() < 5e-4 && (p1[1] - p0[1] + 0.003).abs() < 5e-4);
+    }
+
+    /// 물체만 있는 세계(팔 없음). 책상을 deg 만큼 기울인 것과 같게 중력을 +x 로 기울인다
+    fn toys(objs: Vec<Toy>, names: &[&str], deg: f64) -> World {
+        let (s, c) = deg.to_radians().sin_cos();
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        let robot = format!("<option gravity=\"{} 0 {}\"/>", 9.81 * s, -9.81 * c);
+        let mut w = World::load_str(&scene_xml(&robot, &objs, &names, &[], &[]), Path::new(".")).unwrap();
+        w.forward();
+        w
+    }
+    type Toy = (V3, Vec<Vec<V3>>, f64);
+    /// 몸체 틀의 점들을 돌린다(y 축으로 deg)
+    fn lean(ps: Vec<Vec<V3>>, deg: f64) -> Vec<Vec<V3>> {
+        let (s, c) = deg.to_radians().sin_cos();
+        ps.into_iter().map(|p| p.into_iter().map(|[x, y, z]| [c * x + s * z, y, -s * x + c * z]).collect()).collect()
+    }
+    /// 가장 낮은 점이 책상에서 gap 위에 오게 놓는다
+    fn above(ps: Vec<Vec<V3>>, gap: f64, m: f64) -> Toy {
+        let lo = ps.iter().flatten().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+        ([0.0, 0.0, kin::DESK_Z + gap - lo], ps, m)
+    }
+    fn block(x: f64, y: f64, z: f64) -> Vec<Vec<V3>> {
+        vec![(0..8).map(|i| [if i & 1 == 0 { -0.5 } else { 0.5 } * x, if i & 2 == 0 { -0.5 } else { 0.5 } * y, if i & 4 == 0 { -0.5 } else { 0.5 } * z]).collect()]
+    }
+    /// 축이 z 인 고리(테이프 롤): 바깥 · 안 반지름, 폭. n 조각
+    fn ring(ro: f64, ri: f64, wid: f64, n: usize) -> Vec<Vec<V3>> {
+        let at = |r: f64, k: usize, z: f64| { let t = std::f64::consts::TAU * k as f64 / n as f64; [r * t.cos(), r * t.sin(), z] };
+        (0..n).map(|k| [ro, ri].iter().flat_map(|&r| [k, k + 1].into_iter().flat_map(move |j| [at(r, j, -wid / 2.0), at(r, j, wid / 2.0)])).collect()).collect()
+    }
+    /// 축이 y 인 꽉 찬 원통(n 각기둥)
+    fn rod(r: f64, len: f64, n: usize) -> Vec<Vec<V3>> {
+        vec![(0..n).flat_map(|k| { let t = std::f64::consts::TAU * (k as f64 + 0.5) / n as f64; [[r * t.sin(), -len / 2.0, -r * t.cos()], [r * t.sin(), len / 2.0, -r * t.cos()]] }).collect()]
+    }
+    /// 물체 i 의 몸체 원점과 세운 축(몸체 z)의 기울기(도)
+    fn at(w: &World, i: usize) -> (V3, f64) {
+        let (p, q) = w.body_pose(w.id(Kind::Body, &format!("o{i}")).unwrap());
+        (p, kin::quat_mat(q)[2][2].clamp(-1.0, 1.0).acos().to_degrees())
+    }
+
+    /// 비탈: 놓인 물체는 atan(마찰) 가까이에서 미끄러지기 시작한다
+    #[test]
+    fn a_block_slides_at_the_friction_angle() {
+        let slid = |name: &str, deg: f64| {
+            let mut w = toys(vec![above(block(0.05, 0.05, 0.02), 0.0, 0.05)], &[name], deg);
+            w.step(None, STEPS_PER_S);
+            let a = at(&w, 0).0[0];
+            w.step(None, STEPS_PER_S);
+            at(&w, 0).0[0] - a
+        };
+        for (n, mu) in [("block", HARD_MU), ("foam", SOFT_MU)] {
+            let a = mu.atan().to_degrees();
+            println!("{n}: {:.2}° | {:?} mm", a, [-3.0, -1.0, 1.0, 3.0].map(|d| slid(n, a + d) * 1e3));
+            assert!(slid(n, a - 1.0) < 0.001 && slid(n, a + 1.0) > 0.03, "{n}");
+        }
+    }
+
+    /// 5 mm 위에서 놓기: 튀는 높이와 멈춰 서는 데 걸린 시간
+    #[test]
+    fn a_dropped_thing_does_not_bounce() {
+        let things: Vec<(&str, Vec<Vec<V3>>, f64)> = vec![
+            ("block", block(0.05, 0.05, 0.03), 0.05),
+            ("tape", ring(0.045, 0.038, 0.044, 24), 0.1),
+            ("tape", lean(ring(0.045, 0.038, 0.044, 24), 90.0), 0.1),
+            ("pen", rod(0.005, 0.14, 24), 0.005),
+            ("toothpaste", block(0.04, 0.14, 0.015), 0.08),
+            ("cap", ring(0.015, 0.0135, 0.012, 24), 0.004),
+            ("foam", block(0.05, 0.05, 0.05), 0.02),
+        ];
+        for (n, ps, m) in things {
+            let mut w = toys(vec![above(ps, 0.005, m)], &[n], 0.0);
+            let z0 = at(&w, 0).0[2] - 0.005;
+            let (mut hit, mut up) = (None, 0.0f64);
+            let mut way = vec![];
+            for k in 0..2 * STEPS_PER_S {
+                w.step(None, 1);
+                let z = at(&w, 0).0[2] - z0;
+                if z < 1e-4 && hit.is_none() { hit = Some(k); }
+                if hit.is_some() { up = up.max(z); }
+                way.push(at(&w, 0));
+            }
+            // 끝 자리에서 0.1 mm · 0.5° 안에 든 채로 남는 때. 속도로 보면 안 된다: 접촉이 많은 가벼운 것은 한 단계짜리 0.02 m/s 떨림(0.03 mm)이 남는다
+            let end = way[way.len() - 1];
+            let last = way.iter().rposition(|p| kin::norm(kin::sub(p.0, end.0)) > 1e-4 || (p.1 - end.1).abs() > 0.5).unwrap_or(0);
+            let t = (last as f64 - hit.unwrap() as f64).max(0.0) * STEP_S;
+            println!("{n}: 튄 높이 {:.2} mm, 닿은 뒤 {:.3} s 에 섬, 끝 높이 {:.2} mm", up * 1e3, t, (at(&w, 0).0[2] - z0) * 1e3);
+            assert!(up < 0.001 && t < 0.3, "{n}: {up} {t}");
+        }
+    }
+
+    /// 쌓은 것과 조금 겹쳐 놓인 것: 튕겨 나가지 않는다
+    #[test]
+    fn stacked_things_stay() {
+        for lap in [0.0, 0.0009, 0.003] {
+            let h = 0.03;
+            let mut objs = vec![above(block(0.06, 0.06, h), 0.0, 0.1)];
+            objs.push(above(ring(0.03, 0.025, 0.02, 24), h - lap, 0.03));
+            objs.push(above(block(0.05, 0.05, 0.02), h + 0.02 - 2.0 * lap, 0.02));
+            let start: Vec<V3> = objs.iter().map(|o| o.0).collect();
+            let mut w = toys(objs, &["block", "tape", "box"], 0.0);
+            let mut fast = 0.0f64;
+            for _ in 0..STEPS_PER_S {
+                w.step(None, 1);
+                fast = fast.max(w.qvel().chunks(6).map(|v| kin::norm([v[0], v[1], v[2]])).fold(0.0, f64::max));
+            }
+            let off = (0..3).map(|i| kin::norm(kin::sub(at(&w, i).0, start[i]))).fold(0.0, f64::max);
+            println!("겹침 {:.1} mm: 가장 빠를 때 {fast:.3} m/s, 1 s 뒤 {:.2} mm", lap * 1e3, off * 1e3);
+            assert!(fast < 0.5 && off < 0.002 + 2.0 * lap, "{lap}: {fast} {off}");
+        }
+    }
+
+    /// 볼록 조각으로 나눈 것의 무게중심 · 관성이 손으로 셈한 값과 맞나: 책상에 놓고 힘을 주지 않은 채 MuJoCo 가 센 값
+    #[test]
+    fn hollow_things_weigh_like_hollow_things() {
+        // 컵: 바깥 지름 70, 높이 60, 벽 · 바닥 3 mm(sim::cup_mesh 와 같은 조각)
+        let (ro, ri, h, t) = (0.035, 0.032, 0.06, 0.003);
+        let mut cup: Vec<Vec<V3>> = ring(ro, ri, h, 24);
+        cup.push(ring(ri, ri * 0.999, t, 24).concat().into_iter().map(|p| [p[0], p[1], p[2] - h / 2.0 + t / 2.0]).collect());
+        let k = (std::f64::consts::TAU / 24.0).sin() / (std::f64::consts::TAU / 24.0);
+        let (wall, base) = (k * (ro * ro - ri * ri) * h, k * ri * ri * t);
+        let com = base * (-h / 2.0 + t / 2.0) / (wall + base);
+        let ws = shares(&cup);
+        let got = ws.iter().zip(&cup).map(|(w, p)| w * p.iter().map(|q| q[2]).sum::<f64>() / p.len() as f64).sum::<f64>();
+        println!("컵 무게중심 높이: 셈 {:.2} mm, 조각 {:.2} mm", (com + h / 2.0) * 1e3, (got + h / 2.0) * 1e3);
+        assert!((got - com).abs() < 0.0005);
     }
 }
