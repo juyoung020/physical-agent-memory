@@ -369,6 +369,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- An object in the jaws at the start of a `pam-arm seq` stays squeezed while the arm rises from a low pose; before, the jaws were sent to where they stood and the grip force went to zero.
 - `pam-arm seq` that starts with an object in the jaws lets it go at `open` also after `go`: a wide object (a 45 mm box on the twin arm) was dragged along to the rest pose and pressed on the desk. The hand then rises off it.
 - `pam-arm seq` no longer says `ok` for objects that fell while it set them down: it works out how the object hangs in the hand, tries the set-down in the physics first and takes a place beside when the object would tip over. On the twin arm 51 of 53 objects reported as placed stand where they should, before 41 of 52. Not tried on the real arm yet.
 - After setting down a cup the hand rises clear of it and keeps 15 mm away on the way to rest; before, the jaw could drag it along.

@@ -710,7 +710,8 @@ fn plan(run: &mut Run, check: &mut crate::rl::Check, part: &[(usize, &Step)], he
     // 낮은 데서 시작하면 먼저 든다
     let (mut w, mut of): (Vec<Way>, Vec<usize>) = (vec![], vec![]);
     if held.is_none() && low(&run.robot, from) {
-        run.at = with5(UP, from[5]);
+        // 무엇을 문 채면 계속 조인다: 지금 자리를 목표로 걸면 힘이 0 이 된다
+        run.at = with5(UP, if run.shut.is_some() { kin::GRIP_TICK0 } else { from[5] });
         w.push(("up", run.at));
         of.push(n);
     }
@@ -1587,7 +1588,7 @@ mod tests {
         assert_eq!(run.at[5], 1950.0);
     }
 
-    /// 무엇인지 모르는 것을 문 채 시작한 차례: 여는 단계는 앞에 go 가 있어도 문 자리에서 놓일 만큼 벌리고 위로 물러난다
+    /// 무엇인지 모르는 것을 문 채 시작한 차례: 낮은 데서 드는 동안에도 조이고, 여는 단계는 앞에 go 가 있어도 문 자리에서 놓일 만큼 벌리고 위로 물러난다
     #[test]
     fn what_the_jaws_hold_at_the_start_is_let_go_where_asked() {
         let r = robot();
@@ -1603,7 +1604,7 @@ mod tests {
         let mut check = crate::rl::Check::new(&r, &crate::calib::real_xml(), &[]).unwrap();
         let (w, _) = plan(&mut run, &mut check, &list, None, &start).unwrap();
         let k = w.iter().position(|x| x.0 == "open").unwrap();
-        assert!(w[0].0 == "up" && w[1..k].iter().all(|x| x.1[5] == kin::GRIP_TICK0), "{w:?}");
+        assert!(w[0].0 == "up" && w[..k].iter().all(|x| x.1[5] == kin::GRIP_TICK0), "{w:?}");
         // 서보 서버는 문 자리에서 37 틱 넘게 벌리는 키에서 놓는다
         assert!(w[k..].iter().all(|x| x.1[5] >= 1700.0 + LET_FREE) && w.len() > k + 1 && !run.full && run.shut.is_none(), "{w:?}");
     }
