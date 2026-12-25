@@ -379,6 +379,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- `rl back` lets go where the jaws closed on the object, not 1 to 2 cm higher where the grasp was reported.
 - On a desk with many cups or bowls the physics ran out of contacts, and objects fell through the desk.
 - A tape roll seen only from above keeps its name instead of turning into `paper`, and names change less often: only when another name leads by more than the photos waver.
 - An object put down beside a paper strip or a cable no longer floats about 1 cm above the desk: only a surface that holds its middle counts as what it stands on.

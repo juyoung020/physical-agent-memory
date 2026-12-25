@@ -368,16 +368,18 @@ fn status_now(v: &[String]) -> Result<Value, String> {
     Ok(s)
 }
 
-/// 끝까지 이어진 쥠이 시작한 줄: 스쳐 물었다 놓은 것이 앞에 있어도 마지막에 문 때. 끝에 쥐고 있지 않으면 None
-fn last_catch(held: impl Iterator<Item = bool>) -> Option<usize> {
-    held.enumerate().fold(None, |at, (i, h)| if h { at.or(Some(i)) } else { None })
+/// 끝까지 이어진 쥠에서 턱이 물체에 닿아 선 줄. rows = 줄마다 (집게 틱, 쥐었나). 스쳐 물었다 놓은 것이 앞에 있어도 마지막에 문 때, 끝에 쥐고 있지 않으면 None.
+/// 쥐었다는 신호는 턱이 서고 두세 줄 뒤에 오고 그사이 손은 1–2 cm 올라간다: 그 자리에서 놓으면 물체가 그 높이에서 떨어진다(실물 2026-12-25: 어깨 13–34 틱)
+fn last_catch(rows: &[(f64, bool)]) -> Option<usize> {
+    let sign = rows.iter().enumerate().fold(None, |at, (i, r)| if r.1 { at.or(Some(i)) } else { None })?;
+    Some((0..sign).rev().take_while(|&i| (rows[i].0 - rows[sign].0).abs() <= 7.0).last().unwrap_or(sign))
 }
 
 /// 집기 기록(관절 읽은 값과 집게 상태)에서 내려놓는 길: 끝에서 쥔 순간까지 거꾸로 `STEP` 줄마다, 거기서 벌리고, 어깨를 들어 물러남.
 /// 벌릴 때까지는 끝까지 닫으라고 한다: 서보 서버가 그만큼 쥐는 힘을 다 낸다. grip = 지금 집게(쥔 채), 쥔 적이 없으면 None
 fn way_back(rows: &[([f64; 6], bool)], grip: f64) -> Option<Vec<Way>> {
     const STEP: usize = 16;
-    let caught = last_catch(rows.iter().map(|r| r.1))?;
+    let caught = last_catch(&rows.iter().map(|r| (r.0[5], r.1)).collect::<Vec<_>>())?;
     let with = |q: [f64; 6], g: f64| [q[0], q[1], q[2], q[3], q[4], g];
     let mut w: Vec<Way> = (caught + 1..rows.len()).rev().skip(STEP - 1).step_by(STEP).map(|i| ("back", with(rows[i].0, kin::GRIP_TICK0))).collect();
     let at = rows[caught].0;
@@ -538,7 +540,8 @@ impl Kit {
 pub(crate) fn bite(r: &Value) -> Option<[f64; 6]> {
     let text = std::fs::read_to_string(r["trace"].as_str()?).ok()?;
     let rows: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|r| r["grip"].is_string()).collect();
-    rows[last_catch(rows.iter().map(|r| r["grip"] != "free"))?]["read"].as_array()?.iter().filter_map(Value::as_f64).collect::<Vec<_>>().try_into().ok()
+    let jaw: Vec<(f64, bool)> = rows.iter().map(|r| (r["read"][5].as_f64().unwrap_or(0.0), r["grip"] != "free")).collect();
+    rows[last_catch(&jaw)?]["read"].as_array()?.iter().filter_map(Value::as_f64).collect::<Vec<_>>().try_into().ok()
 }
 
 fn off() -> Value {
@@ -1162,18 +1165,19 @@ mod tests {
 
     #[test]
     fn the_way_back_ends_where_the_object_was_caught() {
-        let rows: Vec<([f64; 6], bool)> = (0..60).map(|i| ([2000.0, 2000.0 - i as f64, 2000.0, 2000.0, 2000.0, 1369.0], i >= 20)).collect();
+        let rows: Vec<([f64; 6], bool)> = (0..60).map(|i| ([2000.0, 2000.0 - i as f64, 2000.0, 2000.0, 2000.0, 1369.0 + 30.0 * (17.0 - i as f64).max(0.0)], i >= 20)).collect();
+        // 턱은 17 줄에 섰고 쥐었다는 신호는 20 줄에 왔다
         let w = way_back(&rows, 1369.0).unwrap();
         let lift: Vec<f64> = w.iter().map(|x| x.1[1]).collect();
-        assert_eq!(lift, [1956.0, 1972.0, 1980.0, 1980.0, 1720.0]);
+        assert_eq!(lift, [1956.0, 1972.0, 1983.0, 1983.0, 1723.0]);
         assert!(w[..3].iter().all(|x| x.1[5] == kin::GRIP_TICK0) && w[3..].iter().all(|x| x.1[5] == 1699.0) && w[3].0 == "open");
         assert!(way_back(&rows[..20], 1369.0).is_none());
         // 앞에서 한 번 스쳐 물었다 놓은 것은 문 자리가 아니다
         let twice: Vec<_> = rows.iter().enumerate().map(|(i, r)| (r.0, r.1 || i == 5)).collect();
-        assert_eq!(way_back(&twice, 1369.0).unwrap()[2].1[1], 1980.0);
+        assert_eq!(way_back(&twice, 1369.0).unwrap()[2].1[1], 1983.0);
         let f = std::env::temp_dir().join(format!("pam_bite_{}.jsonl", std::process::id()));
         std::fs::write(&f, twice.iter().map(|r| json!({"read": r.0, "grip": if r.1 { "hold" } else { "free" }}).to_string() + "\n").collect::<String>()).unwrap();
-        assert_eq!(bite(&json!({"trace": f})).unwrap()[1], 1980.0);
+        assert_eq!(bite(&json!({"trace": f})).unwrap()[1], 1983.0);
         let _ = std::fs::remove_file(f);
     }
 
