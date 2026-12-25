@@ -1073,6 +1073,10 @@ fn drive(p: &mut dyn Policy, arm: &ArmAddr, secs: f64, name: &str, label: &str, 
         }
         out["hold"] = json!(hold);
     }
+    // 끝내는 동안 서버가 알린 것(전원이 꺼졌다 켜짐)
+    if end["ok"] == false {
+        (done, why) = (false, end["why"].as_str().map(String::from).or(why));
+    }
     out["ok"] = json!(done);
     if !done {
         out["why"] = json!(why.unwrap_or(format!("not reached within {secs} s")));
@@ -1152,6 +1156,40 @@ mod tests {
         let mut n = 0;
         again(&v, |_| { n += 1; Ok(json!({"ok": false, "moved": false, "why": "the jaws closed on nothing"})) }, |_| unreachable!()).unwrap();
         assert_eq!(n, 1);
+    }
+
+    /// 정책이 다 됐다고 한 뒤 서버가 끝내다가 알린 실패(전원이 꺼졌다 켜짐)는 됨이 아니다
+    #[test]
+    fn a_power_dip_at_the_end_is_not_a_success() {
+        struct Now(Robot);
+        impl Policy for Now {
+            fn robot(&self) -> &Robot {
+                &self.0
+            }
+            fn begin(&mut self, _: &[f64; 6]) {}
+            fn step(&mut self, _: &[f64; 6], _: &[f64; 6], _: bool) -> Step {
+                Step::Done
+            }
+            fn view(&self, _: &[f64; 6]) -> Value {
+                Value::Null
+            }
+        }
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                std::thread::spawn(move || {
+                    for line in BufReader::new(c.try_clone().unwrap()).lines().map_while(Result::ok) {
+                        let end = line.contains("\"end\"");
+                        let a = json!({"ok": !end, "why": "the servos did not answer for 1.6 s", "stream": true, "pos": [2047, 1500, 2300, 2900, 2072, 1600], "load": [0, 0, 0, 0, 0, 0], "hold": false});
+                        writeln!(c, "{a}").unwrap();
+                    }
+                });
+            }
+        });
+        let arm = ArmAddr { state: at.clone(), camera: at.clone(), motion: at };
+        let r = drive(&mut Now(kin::load(&kin::robot_xml()).unwrap()), &arm, 1.0, "test", "O1", 1, true).unwrap();
+        assert!(r["ok"] == false && r["why"].as_str().unwrap().contains("did not answer"), "{r}");
     }
 
     /// 놓기 정책이 시간 안에 놓지 못하면 물체는 아직 손에 있다: 다시 집으러 가며 떨어뜨리지 않는다. 놓았거나 놓친 뒤면 다시 집는다
