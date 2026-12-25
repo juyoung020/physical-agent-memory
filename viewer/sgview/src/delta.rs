@@ -301,16 +301,18 @@ fn bodies(c: &mut Client, w: &mut W, now: &Now, p: &Parts) -> (usize, bool) {
 /// 처리한 판이 놓은 장면을 이만큼(s) 지나고도 물체가 그대로면, 받는 쪽이 바로 정한 자세를 버림(처리에서 쥠이 아니었음)
 const QUICK_KEEP: f64 = 1.0;
 
-/// 칸 11: 몸을 받은 물체 가운데 자세가 바뀐 것. pose.json 의 "opose"(쥐고 놓는 순간 바로 정한 자세)가 처리한 판보다 새로우면 그것
+/// 칸 11: 몸을 받은 물체 가운데 자세가 바뀐 것. pose.json 의 "oposes"(물리가 움직이는 물체들) · "opose"(쥐고 놓는 순간 바로 정한 자세)가 처리한 판보다 새로우면 그것
 fn oposes(c: &mut Client, w: &mut W, pose: &Option<(String, Arc<Vec<u8>>)>) {
     if c.body.is_empty() {
         return;
     }
-    let quick = pose.as_ref().and_then(|(_, b)| serde_json::from_slice::<Value>(b).ok()).and_then(|j| Some((j["opose"]["id"].as_u64()? as u32, Pose::of(&j["opose"])?)));
+    let j = pose.as_ref().and_then(|(_, b)| serde_json::from_slice::<Value>(b).ok()).unwrap_or_default();
+    // 앞에 있는 것이 이긴다
+    let quick: Vec<(u32, Pose)> = j["oposes"].as_array().into_iter().flatten().chain([&j["opose"]]).filter_map(|q| Some((q["id"].as_u64()? as u32, Pose::of(q)?))).collect();
     let mut out: Vec<(u32, Pose)> = vec![];
     for (id, (_, frame)) in &c.body {
         let done = c.poses.get(id).filter(|p| p.frame == *frame);
-        let q = quick.filter(|(i, q)| i == id && q.frame == *frame).map(|x| x.1);
+        let q = quick.iter().find(|(i, q)| i == id && q.frame == *frame).map(|x| x.1);
         let q = q.filter(|q| q.flags & 1 == 1 || done.is_none_or(|p| p.t < q.t && c.stamp < q.t + QUICK_KEEP));
         let Some(p) = q.or(done.copied()) else { continue };
         if c.opose.get(id).is_none_or(|o| (o.flags, o.m) != (p.flags, p.m)) {

@@ -19,6 +19,8 @@ INPUT
   --stream-rate R        replay a stream file at R x its recorded speed (0 = as fast as possible, default 0)
   --score                with --tum: write only what the benchmark scorer reads (map_timeline.csv, events.jsonl); no viewer files, no point map
   --no-drop              never drop a scene when the stream runs ahead (replays give the same result every time)
+  --same-map             the object numbers in a recorded stream (held object, moves told by the physics) are those of the
+                         memory in --out: put a copy of the memory it was recorded with there first
   --live R               TUM input at R x real time
   --loop                 start again when the input ends
   --every N              map every N-th frame (default: every frame of an arm stream, 5 otherwise)

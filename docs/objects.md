@@ -69,4 +69,19 @@ A frame with depth on less than 10 % of its sampled pixels is `desk not in view`
 | sim `gate_desk`, DA3 depth | −14.7 mm, tilt 0.6° |
 | real `cap260` (D435) | −15.5 … −12.7 mm over the recording, tilt 0.2–0.6° |
 
+## Objects the physics moves
+
+A frame of the arm stream can carry `moved` (`slam::stream::Moved`, `pipeline/src/ride.rs`): for each object that a physics engine running beside the arm says has moved, its number in the memory, the rigid transform (world frame, row-major `r` and `t`) from its place on the map at `base_t` (when the physics read the map, Unix seconds) to the time of the frame, and `still` once it has come to rest. An object leaves the list when its motion is over. The arm block (`MMJ1`) takes the same list. Streams and recordings without it read as before.
+
+The map puts the object at that pose: the held object instead of a body fixed to the gripper, and a pushed neighbour as well. After the jaws let go it follows until `still`, and that pose, toppled or leaning, is where the object was put. Then the next good photo fits it (`settle`), as after every release.
+
+- While an object moves it takes no observation, is not judged missing and joins no other record. The depth inside its box at the start and along the last five poses (1 cm margin) is dropped, so no second object appears there.
+- Only the change since the last frame is applied to the pose the map has now, so a correction by the camera in between stays. A held object starts from its pose at `base_t`: where it sits in the hand is what the physics says.
+- A new `base_t` counts from where the object is now. After Reset, moves counted from an older map are ignored. A number that was joined to another record goes to the one that stayed.
+- When the list ends while the object is in the hand, it goes on as a body fixed to the gripper from its last pose. When it ends after the release and before `still`, the object is stood on the surface under it.
+
+The viewer gets the poses at once, before segmentation: `pose.json` `oposes`, a list of `{id, frame, flags, t, R, p}`. `flags`: 1 = relative to the gripper link, 2 = said by the physics, 4 = confirmed by the camera, 8 = at rest. `view.json` objects have the same `flags` in `pose` when it is not 0.
+
+In a recorded stream the numbers belong to the memory it was recorded with: put a copy of that memory in `--out` and add `--same-map`, otherwise they are ignored.
+
 Found, extra and rightly named objects per sim scene: [gate.md](gate.md#baseline-armgate_baselinetsv).

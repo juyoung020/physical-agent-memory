@@ -36,6 +36,21 @@ pub struct Grasp {
     pub id: u32,
     pub t: [f32; 12],
 }
+/// 물리가 움직인 물체 하나: 기억 물체 번호와, 그림자 물리가 지도를 읽은 때(base_t, 유닉스 초)의 자리에서 이 장면 시각까지의 강체 변환
+/// (세계, p' = r p + t, r 은 행 우선). 세계를 새로 지으면 base_t 가 바뀌고 변환은 새 자리에서 다시 센다.
+/// 쥔 물체와 밀려난 옆 물체를 같은 꼴로 싣는다. still = 멈춰 섰다. 목록에서 빠지면 그 물체의 움직임은 끝난 것으로 본다
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Moved {
+    pub id: u32,
+    pub r: [f64; 9],
+    pub t: [f64; 3],
+    pub still: bool,
+    pub base_t: f64,
+}
+/// 움직인 물체 하나의 바이트: 번호 u32 + 멈춤 u32 + f64 × 13(r, t, base_t)
+pub const MOVED_BYTES: usize = 8 + 104;
+/// 한 장면에 싣는 움직인 물체 수의 상한
+pub const MAX_MOVED: usize = 64;
 /// 위치 놓침: 위치 칸은 의미 없음
 pub const LOST: u32 = 1;
 /// 이 장면에서 새 지도를 시작함
@@ -60,6 +75,8 @@ pub const MODEL_DEPTH: u32 = 512;
 /// 쥔 물체 번호(Grasp.id)가 기억 물체 id: 실물 팔이 옮기라고 받은 물체(pam-arm move 의 hold_id). 없으면 받는 쪽은 번호를 쓰지 않고
 /// 집게 끝에서 가장 가까운 물체를 쥔 것으로 본다(시뮬 번호는 장면 물체 차례라 기억 id 가 아님)
 pub const GRASP_MEM_ID: u32 = 1024;
+/// 물리가 움직인 물체가 실려 있음: 머리 맨 뒤에 MOVED_BYTES 마다 + 그 수 u32. 쓰기는 moved 가 있으면 이 표시를 켠다
+pub const MOVED: u32 = 2048;
 /// 자기 화소 비트 바이트 수(w × h 화소)
 pub fn self_mask_bytes(w: usize, h: usize) -> usize {
     (w * h).div_ceil(8)
@@ -110,6 +127,8 @@ pub struct OutFrame {
     pub joints: Vec<f32>,
     /// 집게가 쥔 물체(없으면 머리에 덧붙이지 않음)
     pub grasp: Option<Grasp>,
+    /// 물리가 움직인 물체, 시각 t 의 것(비면 덧붙이지 않음). 장면에 싣고, 관절 블록에도 실으면 뷰어가 관절 블록 주기로 그린다
+    pub moved: Vec<Moved>,
     /// 로봇 자기 화소 비트(비면 없음, [`SELF_MASK`]): 깊이 뒤에 붙여 씀
     pub self_mask: Vec<u8>,
     /// 관절 블록(MMJ1): 장면 없이 시각 t 의 팔 관절값만(장면 사이 팔을 실시간으로 그림). 큐가 차도 버리거나 기다리지 않음
@@ -139,6 +158,7 @@ impl Default for OutFrame {
             reset: false,
             joints: vec![],
             grasp: None,
+            moved: vec![],
             self_mask: vec![],
             arm_only: false,
         }
@@ -156,9 +176,11 @@ impl OutFrame {
 }
 
 /// 관절 블록(MMJ1) 바이트: 표시 4 + 블록 크기 4 + 시각 f64 + 관절 수 u32 + f32 rad 마다(장면 머리의 관절값과 같은 차례)
-pub fn encode_arm(t: f64, joints: &[f32]) -> Vec<u8> {
+/// + (움직인 물체가 있으면) 장면 머리와 같은 MOVED_BYTES 마다 + u32 개수
+pub fn encode_arm(t: f64, joints: &[f32], moved: &[Moved]) -> Vec<u8> {
     let n = joints.len().min(MAX_JOINTS);
-    let len = ARM_HEADER_BYTES + 4 * n;
+    let moved = encode_moved(moved);
+    let len = ARM_HEADER_BYTES + 4 * n + moved.len();
     let mut b = Vec::with_capacity(len);
     b.extend_from_slice(ARM_MAGIC);
     b.extend_from_slice(&(len as u32).to_le_bytes());
@@ -166,6 +188,22 @@ pub fn encode_arm(t: f64, joints: &[f32]) -> Vec<u8> {
     b.extend_from_slice(&(n as u32).to_le_bytes());
     for q in &joints[..n] {
         b.extend_from_slice(&q.to_le_bytes());
+    }
+    b.extend(moved);
+    b
+}
+
+/// 움직인 물체들(MAX_MOVED 까지) 바이트. 없으면 빔
+fn encode_moved(moved: &[Moved]) -> Vec<u8> {
+    let moved = &moved[..moved.len().min(MAX_MOVED)];
+    let mut b = Vec::with_capacity(moved.len() * MOVED_BYTES + 4);
+    for m in moved {
+        b.extend(m.id.to_le_bytes());
+        b.extend((m.still as u32).to_le_bytes());
+        m.r.iter().chain(&m.t).chain([&m.base_t]).for_each(|v| b.extend(v.to_le_bytes()));
+    }
+    if !moved.is_empty() {
+        b.extend((moved.len() as u32).to_le_bytes());
     }
     b
 }
@@ -188,15 +226,17 @@ pub fn encode_graph(nodes: &[GraphNode], reset: bool) -> Vec<u8> {
 }
 
 /// 머리: 고정 176 바이트 + (관절값이나 쥔 물체가 있으면) u32 개수 + f32 마다 + (쥔 물체가 있으면) GRASP_BYTES
+/// + (움직인 물체가 있으면) MOVED_BYTES 마다 + u32 개수
 pub fn encode_header(f: &OutFrame) -> Vec<u8> {
     let nj = f.joints.len().min(MAX_JOINTS);
     let ext = nj > 0 || f.grasp.is_some();
     let len = HEADER_BYTES + if ext { 4 + 4 * nj } else { 0 } + if f.grasp.is_some() { GRASP_BYTES } else { 0 };
+    let moved = encode_moved(&f.moved);
     let mut o = vec![0u8; len];
     let mut put = |off: usize, b: &[u8]| o[off..off + b.len()].copy_from_slice(b);
     put(0, b"MMF1");
-    put(4, &(len as u32).to_le_bytes());
-    put(8, &(f.flags | if f.self_mask.is_empty() { 0 } else { SELF_MASK }).to_le_bytes());
+    put(4, &((len + moved.len()) as u32).to_le_bytes());
+    put(8, &(f.flags | if f.self_mask.is_empty() { 0 } else { SELF_MASK } | if moved.is_empty() { 0 } else { MOVED }).to_le_bytes());
     put(12, &f.map_id.to_le_bytes());
     put(16, &f.seq.to_le_bytes());
     put(24, &f.t.to_le_bytes());
@@ -224,7 +264,18 @@ pub fn encode_header(f: &OutFrame) -> Vec<u8> {
             put(off + 4 + 4 * i, &v.to_le_bytes());
         }
     }
+    o.extend(moved);
     o
+}
+
+/// 머리 뒤 덧붙인 바이트 → 움직인 물체들과 그 앞(관절값 · 쥔 물체)의 길이. 머리에 [`MOVED`] 표시가 있을 때만 부른다
+pub fn decode_moved(ext: &[u8]) -> Option<(Vec<Moved>, usize)> {
+    let end = ext.len().checked_sub(4)?;
+    let n = u32::from_le_bytes(ext[end..].try_into().unwrap()) as usize;
+    let at = end.checked_sub(n.checked_mul(MOVED_BYTES)?)?;
+    let f = |b: &[u8], i: usize| f64::from_le_bytes(b[8 + 8 * i..16 + 8 * i].try_into().unwrap());
+    let u = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    Some((ext[at..end].chunks_exact(MOVED_BYTES).map(|b| Moved { id: u(b, 0), still: u(b, 4) != 0, r: std::array::from_fn(|i| f(b, i)), t: std::array::from_fn(|i| f(b, 9 + i)), base_t: f(b, 12) }).collect(), at))
 }
 
 /// 머리 뒤 덧붙인 바이트(머리 크기 − 176) → 관절값
@@ -359,7 +410,7 @@ fn run(sh: Arc<(Mutex<Q>, Condvar)>, mut file: std::fs::File) {
             f
         };
         if f.is_graph() || f.arm_only {
-            let b = if f.arm_only { encode_arm(f.t, &f.joints) } else { encode_graph(&f.graph, f.reset) };
+            let b = if f.arm_only { encode_arm(f.t, &f.joints, &f.moved) } else { encode_graph(&f.graph, f.reset) };
             if file.write_all(&b).is_err() {
                 m.lock().unwrap().broken = true;
                 cv.notify_all();
@@ -526,6 +577,7 @@ mod tests {
                         reset: false,
                         joints: vec![],
                         grasp: None,
+                        moved: vec![],
                         self_mask: vec![],
                         arm_only: false,
                     });
@@ -625,11 +677,12 @@ impl<R: std::io::Read> Reader<R> {
                     self.r.read_exact(&mut h).ok()?;
                     let len = u32::from_le_bytes(h[0..4].try_into().unwrap()) as usize;
                     let n = u32::from_le_bytes(h[12..16].try_into().unwrap()) as usize;
-                    assert!(n <= MAX_JOINTS && len == ARM_HEADER_BYTES + 4 * n, "모르는 관절 블록 크기 {len}");
-                    let mut b = vec![0u8; 4 * n];
+                    let more = len.checked_sub(ARM_HEADER_BYTES + 4 * n).filter(|m| n <= MAX_JOINTS && *m <= MAX_MOVED * MOVED_BYTES + 4).unwrap_or_else(|| panic!("모르는 관절 블록 크기 {len}"));
+                    let mut b = vec![0u8; 4 * n + more];
                     self.r.read_exact(&mut b).ok()?;
                     let t = f64::from_le_bytes(h[4..12].try_into().unwrap());
-                    return Some(OutFrame::arm(t, b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()));
+                    let moved = if more > 0 { decode_moved(&b).expect("움직인 물체 칸이 관절 블록보다 큼").0 } else { vec![] };
+                    return Some(OutFrame { moved, ..OutFrame::arm(t, b[..4 * n].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()) });
                 }
                 _ => panic!("스트림 형식이 아님(머리 {m:?})"),
             }
@@ -641,11 +694,16 @@ impl<R: std::io::Read> Reader<R> {
         h[0..4].copy_from_slice(FRAME_MAGIC);
         self.r.read_exact(&mut h[4..]).ok()?;
         let hl = u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize;
-        assert!((HEADER_BYTES..=HEADER_BYTES + 4 + 4 * MAX_JOINTS + GRASP_BYTES).contains(&hl), "모르는 머리 크기 {hl}");
+        assert!((HEADER_BYTES..=HEADER_BYTES + 4 + 4 * MAX_JOINTS + GRASP_BYTES + MAX_MOVED * MOVED_BYTES + 4).contains(&hl), "모르는 머리 크기 {hl}");
         let mut f = decode_header(&h);
         if hl > HEADER_BYTES {
             let mut ext = vec![0u8; hl - HEADER_BYTES];
             self.r.read_exact(&mut ext).ok()?;
+            if f.flags & MOVED != 0 {
+                let (moved, at) = decode_moved(&ext).expect("움직인 물체 칸이 머리보다 큼");
+                (f.moved, f.flags) = (moved, f.flags & !MOVED);
+                ext.truncate(at);
+            }
             f.joints = decode_joints(&ext);
             f.grasp = decode_grasp(&ext);
         }
@@ -696,7 +754,7 @@ mod reader_tests {
         let fs = OutFrame { self_mask: vec![0b10], ..fj.clone() };
         bytes.extend(encode_header(&fs));
         bytes.extend([1u8, 2, 3, 4, 5, 6, 7, 0, 8, 0, 0b10]);
-        bytes.extend(encode_arm(2.5, &[0.25, -0.5, 1.0]));
+        bytes.extend(encode_arm(2.5, &[0.25, -0.5, 1.0], &[]));
         bytes.extend(encode_graph(&[], true));
         let mut r = Reader::new(&bytes[..]);
         assert_eq!(r.recv().unwrap().graph, nodes);
@@ -715,5 +773,64 @@ mod reader_tests {
         assert_eq!((fa.arm_only, fa.t, fa.joints, fa.width), (true, 2.5, vec![0.25, -0.5, 1.0], 0));
         assert!(r.recv().unwrap().reset);
         assert!(r.recv().is_none());
+    }
+
+    /// 움직인 물체를 싣는 새 머리와, 싣지 않던 때의 바이트(그때 쓴 것을 그대로 적어 둠)
+    #[test]
+    fn moved_objects_ride_in_the_header_and_old_streams_still_read() {
+        let base = OutFrame { seq: 5, t: 2.0, width: 1, height: 1, fx: 1.0, fy: 1.0, joints: vec![0.5, -0.5], ..Default::default() };
+        let px = [1u8, 2, 3, 9, 0];
+        let grasp = Some(Grasp { id: 7, t: [0.25; 12] });
+        let moved = vec![
+            Moved { id: 7, r: std::array::from_fn(|i| i as f64 * 0.1), t: [1e-7, -0.2, 0.3], still: false, base_t: 1798179395.648 },
+            Moved { id: 2, r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], t: [0.0, 0.003, 0.0], still: true, base_t: 1.5 },
+        ];
+        // 관절값 · 쥔 물체가 있거나 없거나 섞여도 저마다 제 것만 나온다
+        let mut bytes = vec![];
+        let mut want = vec![];
+        for (j, g, m) in [(true, true, true), (false, false, true), (false, true, true), (true, false, true), (true, true, false)] {
+            let f = OutFrame { joints: if j { base.joints.clone() } else { vec![] }, grasp: grasp.filter(|_| g), moved: if m { moved.clone() } else { vec![] }, ..base.clone() };
+            bytes.extend(encode_header(&f));
+            bytes.extend(px);
+            want.push((f.joints, f.grasp, f.moved));
+        }
+        // 관절 블록에도: 있는 것과 없는 것이 섞여도 다음 블록 자리가 맞는다
+        bytes.extend(encode_arm(2.5, &[0.25, -0.5], &moved));
+        bytes.extend(encode_arm(2.6, &[0.5], &[]));
+        assert_eq!(encode_arm(2.6, &[0.5], &[]).len(), ARM_HEADER_BYTES + 4);
+        let mut r = Reader::new(&bytes[..]);
+        for w in want {
+            let f = r.recv().unwrap();
+            assert_eq!((f.flags, &f.color, (*f.depth).clone()), (0, &vec![1, 2, 3], vec![9]));
+            assert_eq!((f.joints, f.grasp, f.moved), w);
+        }
+        let f = r.recv().unwrap();
+        assert_eq!((f.arm_only, f.t, f.joints, f.moved), (true, 2.5, vec![0.25, -0.5], moved.clone()));
+        let f = r.recv().unwrap();
+        assert_eq!((f.arm_only, f.t, f.joints, f.moved), (true, 2.6, vec![0.5], vec![]));
+        assert!(r.recv().is_none());
+        // 옛 머리(관절 2 + 쥔 물체): 필드 자리를 손으로 채운 것. 지금 쓰기와 바이트까지 같고, 읽으면 moved 가 빈다
+        let mut old = vec![0u8; 176 + 4 + 8 + 52];
+        let n = old.len() as u32;
+        let mut put = |o: usize, b: &[u8]| old[o..o + b.len()].copy_from_slice(b);
+        put(0, b"MMF1");
+        put(4, &n.to_le_bytes());
+        put(16, &5u64.to_le_bytes());
+        put(24, &2f64.to_le_bytes());
+        [0, 5, 10].iter().for_each(|i| put(32 + 8 * i, &1f64.to_le_bytes()));
+        put(128, &1f64.to_le_bytes());
+        put(136, &1f64.to_le_bytes());
+        put(160, &1u32.to_le_bytes());
+        put(164, &1u32.to_le_bytes());
+        put(168, &1000f32.to_le_bytes());
+        put(176, &2u32.to_le_bytes());
+        put(180, &0.5f32.to_le_bytes());
+        put(184, &(-0.5f32).to_le_bytes());
+        put(188, &7u32.to_le_bytes());
+        (0..12).for_each(|i| put(192 + 4 * i, &0.25f32.to_le_bytes()));
+        assert_eq!(encode_header(&OutFrame { grasp, ..base.clone() }), old);
+        old.extend(px);
+        let f = Reader::new(&old[..]).recv().unwrap();
+        assert_eq!((f.joints, f.grasp, f.moved), (vec![0.5, -0.5], grasp, vec![]));
     }
 }

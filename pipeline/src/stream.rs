@@ -38,6 +38,9 @@ pub struct StreamFrame {
     pub joints: Vec<f32>,
     /// 집게가 쥔 물체(팔 카메라 입력만): 물체 틀 → 이 장면 카메라
     pub grasp: Option<slam::stream::Grasp>,
+    /// 물리가 움직인 물체(팔 카메라 입력만)와, 받은 장면마다 이어 본 그 움직임들([`crate::ride::Track`])
+    pub moved: Vec<slam::stream::Moved>,
+    pub rides: Vec<crate::ride::Ride>,
     /// 로봇 자기 화소 비트(팔 카메라 입력만, 비면 없음: slam::stream::SELF_MASK): 이 화소에 그려진 분할 마스크는 로봇
     pub self_mask: Vec<u8>,
 }
@@ -371,7 +374,7 @@ impl StreamReader {
                 let mut rd = slam::stream::Reader::new(r);
                 while let Some(f) = rd.recv() {
                     if f.arm_only {
-                        crate::early_arm(f.t, &f.joints);
+                        crate::early_arm(f.t, &f.joints, &f.moved);
                     } else if tx.send(f).is_err() {
                         return;
                     }
@@ -479,6 +482,8 @@ impl StreamReader {
                 graph: std::mem::take(&mut self.graph),
                 joints: std::mem::take(&mut f.joints),
                 grasp: f.grasp,
+                moved: std::mem::take(&mut f.moved),
+                rides: vec![],
                 self_mask: std::mem::take(&mut f.self_mask),
             });
         }

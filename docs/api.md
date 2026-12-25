@@ -38,7 +38,7 @@ curl -s -X POST -H 'X-PAM: 1' http://127.0.0.1:8092/api/save
 <memory dir>/
   view.json            objects, rooms, the scene graph (graph.edges · places · events, docs/scene_graph.md), robot pose and grid info (everything the page needs)
   map.pgm · map.yaml   2D occupancy map
-  pose.json            latest camera pose (`cam`), arm joints (`arm`) and the pose of the object that is or was just held (`opose`)
+  pose.json            latest camera pose (`cam`), arm joints (`arm`) the object that is or was just held (`opose`) and the objects the physics moves (`oposes`, [objects.md](objects.md#objects-the-physics-moves))
   events.jsonl         every change to an object or a relation, one JSON line each (docs/scene_graph.md)
   map_timeline.csv     the map over time (docs/dynamic_bench.md), with frames.csv, poses.txt and intrinsics.json on a stream
   chunks/              point map chunks in 20 cm pieces
