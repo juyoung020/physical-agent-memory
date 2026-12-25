@@ -1675,6 +1675,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&t);
     }
 
+    /// 조각이 많은 물체로 찬 책상에서도 모두 책상 위에 선다(접촉 수가 모자라면 뒤의 것이 책상을 뚫고 떨어진다)
+    #[test]
+    fn a_full_desk_holds_every_object() {
+        let f = std::env::temp_dir().join(format!("pam_full_{}.txt", std::process::id()));
+        let cups: String = (0..15).map(|i| format!("cup {:.3} {:.3} 0.06 0.07 0.003 240 240 240\n", 0.24 + 0.1 * (i / 5) as f64, -0.24 + 0.12 * (i % 5) as f64)).collect();
+        std::fs::write(&f, cups + "box 0.55 0.0 0 0.05 0.05 0.05 200 40 40\n").unwrap();
+        let sc = crate::sim::load_scene(&f).unwrap();
+        let _ = std::fs::remove_file(f);
+        let m = Model::new(&crate::calib::real_xml(), &sc).unwrap();
+        let ps = PhysScene::new(&m, &kin::model_from_ticks(&[0.0; 6], &crate::source::REST)).unwrap();
+        let off: Vec<f64> = sc.objs.iter().enumerate().map(|(i, o)| ps.settled_off(i, o.center)).collect();
+        let n = ps.w.contacts().len();
+        assert!(n > 256 && off.iter().all(|d| *d < 0.005), "{n} {off:?}");
+    }
+
     unsafe extern "C" {
         fn pp_world_set_applied(w: *mut std::ffi::c_void, qfrc: *const f64) -> c_int;
     }

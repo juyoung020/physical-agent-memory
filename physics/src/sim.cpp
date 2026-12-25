@@ -17,6 +17,8 @@ using namespace pp::d64;
 
 // 접촉 용량: 팔 + 책상 + 물체 여러 개에도 넘치지 않게 넉넉히 (CPU 메모리라 부담 없음)
 static constexpr int kWorldNcon = 256;
+// 볼록 조각 하나가 책상과 닿는 점은 많아야 4: 오목한 물체(조각 수십 개) 여럿이 선 책상에서는 256 이 모자라 뒤에 온 물체가 책상을 뚫고 떨어졌다
+static constexpr int kGeomNcon = 4;
 
 // 컴파일된 모델은 수십 MB(팔 메쉬), 세계의 상태는 1 MB 쯤이라 모델은 읽기만 하며 복사한 세계들이 함께 쓴다.
 // 세계마다 바뀌는 모델 값(dof_frictionloss)만 세계가 따로 갖는다
@@ -49,8 +51,8 @@ static pp_world* make_world(Model m, char* err, int errlen) {
     return nullptr;
   }
   const GModel& g = w->hm->g();
-  w->cap.ncon = kWorldNcon;
-  w->cap.nefc = g.nv + 2 * g.njnt + 6 * kWorldNcon;
+  w->cap.ncon = std::max(kWorldNcon, kGeomNcon * (int)g.ngeom);
+  w->cap.nefc = g.nv + 2 * g.njnt + 6 * w->cap.ncon;
   size_t n = bind(w->w, nullptr, g, w->cap);
   w->buf.assign(n / 8 + 1, 0.0);
   bind(w->w, (char*)w->buf.data(), g, w->cap);
