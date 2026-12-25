@@ -21,12 +21,19 @@ const SHEET_TOP: f64 = 0.037;
 const SHEET_THICK: f64 = 0.027;
 const SHEET_LEN: f64 = 0.06;
 const SHEET_LONG: f64 = 3.0;
+/// 이름과 상관없이 종이로 볼 모양: 그려진 두께의 한계(m)와, 짧은 쪽이 두께의 몇 배 넘게 넓어야 하나. 이렇게 납작하지만 단단한 물건의 이름
+const THIN: f64 = 0.017;
+const THIN_WIDE: f64 = 5.0;
+const FLAT: [&str; 17] = ["board", "phone", "smartphone", "tablet", "book", "notebook", "keyboard", "keypad", "calculator", "remote", "wallet", "coaster", "plate", "ruler", "laptop", "card", "bank"];
 
 /// 책상에 깔린 종이: 지도는 두께 10–25 mm 로 그리지만(깊이의 치우침) 실제로는 1 mm 도 안 된다. 손과 든 물체의 길을 막지 않고, 그 위에 놓는 것은 책상에 놓는 것이다.
 /// 이름과 모양이 다 맞아야 한다: 종이로 읽힌 상자(높이 93 mm) · 구긴 종이와, 납작해도 이름이 책 · 전화기인 것은 단단한 물체로 남는다
 pub fn sheet(o: &Obj) -> bool {
     let (thick, long) = (o.top - o.bottom, o.len.max(o.wid));
-    o.name.split_whitespace().any(|w| SHEET.iter().any(|s| w.eq_ignore_ascii_case(s))) && o.top - kin::DESK_Z <= SHEET_TOP && thick <= SHEET_THICK && long >= SHEET_LEN.max(SHEET_LONG * thick)
+    let named = |list: &[&str]| o.name.split_whitespace().any(|w| list.iter().any(|s| w.eq_ignore_ascii_case(s)));
+    // 이름은 틀리기도 한다(실물 2026-12-25: 종이를 camera 라 부름). 얇고 넓은데 단단하고 납작한 물건의 이름이 아니면 종이다
+    let thin = thick <= THIN && o.len.min(o.wid) >= THIN_WIDE * thick && !named(&FLAT);
+    (named(&SHEET) && long >= SHEET_LEN.max(SHEET_LONG * thick) || thin) && o.top - kin::DESK_Z <= SHEET_TOP && thick <= SHEET_THICK
 }
 
 /// 종이 위의 물체는 밑면이 종이의 윗면에서 이만큼(m) 안에 그려져 있다
@@ -251,6 +258,14 @@ mod tests {
         let s = solid(&pts, "O2 screw").unwrap();
         assert!(s.parts.len() == 1 && s.extent[0] > 0.035 && s.extent[2] > 0.014);
         assert!(solid(&Obj::default(), "nothing").is_none());
+    }
+
+    /// 이름이 틀려도 얇고 넓으면 종이다. 휴대폰 · 상자 · 두꺼운 것은 아니다
+    #[test]
+    fn a_misnamed_thin_sheet_is_still_paper() {
+        let o = |name: &str, wid: f64, thick: f64| Obj { name: name.into(), len: 0.106, wid, bottom: kin::DESK_Z, top: kin::DESK_Z + thick, ..Default::default() };
+        assert!(sheet(&o("camera", 0.087, 0.0147)) && sheet(&o("paper", 0.03, 0.025)));
+        assert!(!sheet(&o("smartphone", 0.087, 0.0147)) && !sheet(&o("camera", 0.087, 0.025)) && !sheet(&o("razor", 0.026, 0.0147)));
     }
 
     /// 종이 위에 떠 있게 그려진 물체는 책상까지 늘고 윗면은 그대로다. 책 위의 것은 그대로 둔다

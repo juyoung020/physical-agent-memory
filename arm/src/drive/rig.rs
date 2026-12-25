@@ -327,6 +327,7 @@ pub(super) fn jaw_model(rig: &mut Rig, robot: &Robot, q0: &[f64; 6], xml: &Path)
     // 움직이는 패드가 닿는 높이: 집게 각마다 패드 상자(9×9×9 격자 점)에서 닫는 축으로 고정 패드에 가장 가까운 점의 (닫는 축 거리, 접근 축 자리).
     // 벌릴수록 움직이는 패드는 경첩 쪽(기준점 위)으로 올라가므로, 넓은 물체는 고정 패드보다 높은 곳에서 닿는다
     let pm_k = info.arm_geoms.iter().find(|x| x.0 == info.pads[1]).map(|x| x.1).unwrap_or([0.0; 6]);
+    let pf_k = info.arm_geoms.iter().find(|x| x.0 == info.pads[0]).map(|x| x.1).unwrap_or([0.0; 6]);
     let mut mov = vec![];
     for k in 0..n {
         let mut q = *q0;
@@ -340,6 +341,11 @@ pub(super) fn jaw_model(rig: &mut Rig, robot: &Robot, q0: &[f64; 6], xml: &Path)
             ax = kin::scale(ax, -1.0);
         }
         let a = kin::col(&tcp.r, 0);
+        // 고정 패드의 안쪽 면(닫는 축)과 손끝(접근 축), 기준점에서
+        let hf: V3 = [pf_k[3], pf_k[4], pf_k[5]];
+        let cf: V3 = std::array::from_fn(|i| pf[i] + (0..3).map(|j| mf[3 * i + j] * pf_k[j]).sum::<f64>());
+        let ext = |d: V3| (0..3).map(|k| (d[0] * mf[k] + d[1] * mf[3 + k] + d[2] * mf[6 + k]).abs() * hf[k]).sum::<f64>();
+        let (face, tip_a) = (kin::dot(kin::sub(cf, tcp.p), ax) + ext(ax), kin::dot(kin::sub(cf, tcp.p), a) + ext(a));
         let mut pts = vec![];
         for i in 0..=8 {
             for j in 0..=8 {
@@ -351,6 +357,31 @@ pub(super) fn jaw_model(rig: &mut Rig, robot: &Robot, q0: &[f64; 6], xml: &Path)
                 }
             }
         }
+        // 손끝에서 높이 h 까지의 가장 좁은 틈. 진짜 턱 메시는 상자보다 안쪽으로 1–3 mm 나온 데가 있어 그만큼 뺀다
+        const MESH: f64 = 0.003;
+        let mut low = [f64::INFINITY; geom::LOW_N];
+        for l in 0..=64 {
+            for s in [-1.0, 1.0] {
+                for t in [-1.0, 1.0] {
+                    // 가장 긴 변을 따라 네 모서리
+                    let long = (3..6).max_by(|&i, &j| pm_k[i].total_cmp(&pm_k[j])).unwrap_or(4) - 3;
+                    let u = [l as f64 / 32.0 - 1.0, s, t];
+                    let loc: V3 = std::array::from_fn(|c| pm_k[c] + pm_k[3 + c] * u[(c + 3 - long) % 3]);
+                    let w: V3 = std::array::from_fn(|r| pm[r] + (0..3).map(|c| mm[3 * r + c] * loc[c]).sum::<f64>());
+                    let d = kin::sub(w, tcp.p);
+                    let h = ((tip_a - kin::dot(d, a)).max(0.0) / geom::LOW_STEP).ceil() as usize;
+                    if let Some(x) = low.get_mut(h) {
+                        *x = x.min(kin::dot(d, ax) - face - MESH);
+                    }
+                }
+            }
+        }
+        // 손끝에서 위로 쌓는다. 움직이는 턱이 아직 없는 높이는 NO_JAW
+        (0..geom::LOW_N).fold(geom::NO_JAW, |m, h| {
+            low[h] = low[h].min(m);
+            low[h]
+        });
+        jm.jaw.low[k] = low;
         // 닿는 띠: 가장 가까운 면에서 2 mm 안 점들의 접근 축 자리 평균(거의 나란한 패드는 패드 가운데, 기운 패드는 가까운 끝)
         let cmin = pts.iter().map(|x| x.0).fold(f64::INFINITY, f64::min);
         let band: Vec<f64> = pts.iter().filter(|x| x.0 <= cmin + 0.002).map(|x| x.1).collect();

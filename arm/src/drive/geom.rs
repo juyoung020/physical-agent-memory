@@ -892,9 +892,38 @@ pub struct Jaw {
     pub max_open: f64,
     /// 움직이는 패드: 집게 각 차례로 (고정 패드 면에서 닫는 축 거리, 그 가장 가까운 점의 접근 축 자리 — 양수 = 기준점보다 손끝 쪽)
     pub mov: [[f64; 2]; 16],
+    /// 집게 각([`Jaw::angle`])마다, 손끝에서 [`LOW_STEP`] × 칸 높이까지만 볼 때의 가장 좁은 틈(m). 턱은 손끝으로 갈수록 벌어져서 낮은 물체는 max_open 보다 넓어도 들어간다
+    pub low: [[f64; LOW_N]; 64],
 }
+/// `Jaw::low` 의 높이 칸(m)과 칸 수(60 mm 까지: 그 위는 max_open)
+pub const LOW_STEP: f64 = 0.0025;
+pub const LOW_N: usize = 25;
+/// `Jaw::low`: 움직이는 턱이 이 높이보다 위에만 있다(m)
+pub const NO_JAW: f64 = 1.0;
 
 impl Jaw {
+    /// `low` 의 k 째 집게 각(rad)
+    pub fn angle(k: usize) -> f64 {
+        super::GRIP_RANGE.0 + (super::GRIP_RANGE.1 - super::GRIP_RANGE.0) * k as f64 / 63.0
+    }
+    /// 재료의 (손끝 위 높이, 고정 턱 면에서 움직이는 턱 쪽 끝까지)들이 집게 각마다 턱 안에 드는 남는 틈(m, 두 턱을 합쳐)과 가장 먼저 닿는 높이
+    fn spare(&self, k: usize, prof: &[(f64, f64)]) -> (f64, f64) {
+        let at = |h: f64| self.low[k].get((h.max(0.0) / LOW_STEP).ceil() as usize).copied();
+        // 너무 벌리면 움직이는 턱이 물체보다 높이 올라가, 닫을 때 옆이 아니라 위를 누른다
+        let top = prof.iter().map(|p| p.0).fold(0.0, f64::max);
+        if at(top).is_none_or(|g| g >= NO_JAW) {
+            return (f64::NEG_INFINITY, top);
+        }
+        prof.iter().map(|&(h, w)| (at(h).map_or(f64::NEG_INFINITY, |g| g - w), h)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((f64::NEG_INFINITY, 0.0))
+    }
+    /// 높이마다의 폭 prof 를 쥘 때 턱마다 여유(m)와 벌릴 집게 각(rad), 닫을 때 움직이는 턱이 닿는 손끝 위 높이(m). 못 쥐면 None
+    fn low_open(&self, prof: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
+        let s: Vec<(f64, f64)> = (0..64).map(|k| self.spare(k, prof)).collect();
+        let want = s.iter().map(|x| x.0).fold(f64::NEG_INFINITY, f64::max).min(2.0 * GRIP_MARGIN);
+        let k = s.iter().position(|x| x.0 >= want)?;
+        let hit = s[..k].iter().rev().find(|x| x.0 <= 0.0).map_or(0.0, |x| x.1);
+        (0.5 * want >= GRIP_MARGIN / 4.0).then_some((0.5 * want, Jaw::angle(k), hit))
+    }
     /// 폭 w 를 쥘 때 움직이는 패드가 닿는 점의 기준점 위 높이(위에서 내려올 때, m)
     pub fn moving_above_tip(&self, w: f64) -> f64 {
         let m = &self.mov;
@@ -920,6 +949,8 @@ pub struct Pinch {
     pub moving_pt: V3,
     pub patch_f: [f64; 2],
     pub patch_m: [f64; 2],
+    /// 벌릴 집게 각(rad): 가장 좁은 틈(max_open)으로는 모자라 낮은 물체로 보고 정한 것. None 이면 폭 + 여유로
+    pub open: Option<f64>,
 }
 
 impl Pinch {
@@ -969,11 +1000,16 @@ impl Shape {
         if !a.is_finite() {
             return Err("no material between the jaws at the pad height".into());
         }
-        if margin_for(b - a, jaw.max_open).is_none() {
-            return Err(format!("too wide: {:.0} mm + clearance > max opening {:.0} mm", (b - a) * 1000.0, jaw.max_open * 1000.0));
-        }
+        // 여유가 max_open 으로 다 나오지 않으면 높이마다의 폭으로 다시 본다
+        let prof = |a: f64| -> Vec<(f64, f64)> { rows.iter().filter_map(|(z, _, e, _)| Some((z - zf, e.as_ref()?.1 - a))).collect() };
+        let too_wide = |a: f64, b: f64| format!("too wide: {:.0} mm + clearance > max opening {:.0} mm", (b - a) * 1000.0, jaw.max_open * 1000.0);
+        let wide = b - a > jaw.max_open;
         let mut zm = z_tip;
-        for _ in 0..2 {
+        if margin_for(b - a, jaw.max_open).is_none() {
+            let Some((_, _, h)) = jaw.low_open(&prof(a)) else { return Err(too_wide(a, b)) };
+            zm = zf + h;
+        }
+        for _ in 0..if wide { 0 } else { 2 } {
             zm = z_tip + jaw.moving_above_tip(b - a);
             let mut nb = f64::NEG_INFINITY;
             for (z, _, e, _) in &rows {
@@ -1028,8 +1064,13 @@ impl Shape {
         if room_m.0 < floor {
             return Err(format!("moving-jaw side blocked by material {:.0} mm above the base", room_m.1));
         }
-        let Some(open_c) = margin_for(b - a, jaw.max_open) else {
-            return Err(format!("too wide: {:.0} mm + clearance > max opening {:.0} mm", (b - a) * 1000.0, jaw.max_open * 1000.0));
+        let (open_c, open) = match margin_for(b - a, jaw.max_open).filter(|c| *c >= GRIP_MARGIN) {
+            Some(c) => (c, None),
+            None => match (jaw.low_open(&prof(a)), margin_for(b - a, jaw.max_open)) {
+                (Some((c, g, _)), m) if m.is_none_or(|m| c > m) => (c, Some(g)),
+                (_, Some(m)) => (m, None),
+                _ => return Err(too_wide(a, b)),
+            },
         };
         let clear = open_c.min(room_f.0).min(room_m.0);
         // 닿는 곳: 끝에서 1.5 mm 안의 (높이, 옆) 범위
@@ -1049,7 +1090,7 @@ impl Shape {
         };
         let (fp, pf) = patch(true);
         let (mp, pm) = patch(false);
-        Ok(Pinch { clear, kind, z_tip, m, u, a, b, fixed_pt: fp, moving_pt: mp, patch_f: pf, patch_m: pm })
+        Ok(Pinch { clear, kind, z_tip, m, u, a, b, fixed_pt: fp, moving_pt: mp, patch_f: pf, patch_m: pm, open })
     }
 
     /// 쥘 자리 후보 전부(물체 틀): across(몸통 가로질러, 방향 10° 마다 · 두 턱 바꿔), rim(열린 그릇의 벽, 방위 15° 마다), handle(손잡이 막대를 옆으로 · 구멍으로).
@@ -1225,7 +1266,7 @@ mod tests {
         assert_eq!(s.part([0.0, 0.0405, 0.04], None), "outer wall");
         assert_eq!(s.part([0.0, 0.0348, 0.04], None), "inner wall");
         assert_eq!(s.part([0.058, 0.0, 0.04], None), "handle");
-        let jaw = Jaw { thick_f: 0.019, thick_m: 0.017, half_w: 0.0085, below: 0.006, len: 0.034, max_open: 0.068, mov: std::array::from_fn(|k| [k as f64 * 0.005, -(0.005 + 0.002 * k as f64)]) };
+        let jaw = Jaw { thick_f: 0.019, thick_m: 0.017, half_w: 0.0085, below: 0.006, len: 0.034, max_open: 0.068, mov: std::array::from_fn(|k| [k as f64 * 0.005, -(0.005 + 0.002 * k as f64)]), low: [[0.0; LOW_N]; 64] };
         let (ok, why) = s.candidates(&jaw);
         assert!(why.iter().any(|w| w.0.starts_with("across: too wide")), "80 mm body is wider than 68 mm: {why:?}");
         let rim = ok.iter().find(|p| p.kind == "rim").unwrap_or_else(|| panic!("rim pinch: {why:?}"));
@@ -1258,7 +1299,7 @@ mod tests {
             t.push([p(f[0]), p(f[2]), p(f[3])]);
         }
         let s = Shape::new(&Geo::mesh(t));
-        let jaw = Jaw { thick_f: 0.019, thick_m: 0.017, half_w: 0.0085, below: 0.006, len: 0.034, max_open: 0.068, mov: std::array::from_fn(|k| [k as f64 * 0.005, -(0.005 + 0.002 * k as f64)]) };
+        let jaw = Jaw { thick_f: 0.019, thick_m: 0.017, half_w: 0.0085, below: 0.006, len: 0.034, max_open: 0.068, mov: std::array::from_fn(|k| [k as f64 * 0.005, -(0.005 + 0.002 * k as f64)]), low: [[0.0; LOW_N]; 64] };
         let (ok, why) = s.candidates(&jaw);
         let narrow: Vec<&Pinch> = ok.iter().filter(|p| p.kind == "across" && (p.width() - 0.028).abs() < 0.003).collect();
         assert!(!narrow.is_empty(), "a pinch across the 28 mm side: {why:?}");

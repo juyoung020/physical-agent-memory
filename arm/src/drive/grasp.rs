@@ -145,10 +145,11 @@ pub(super) fn score_grasps(sh: &Shape, ph: Option<(&Shape, (M3, V3))>, (r, t): (
                 // 시뮬 충돌 모양이 메운 면(손잡이 구멍 · 오목한 곳)에 턱이 닿는 쥠은 실물에서 빈 곳을 쥔다: 버린다
                 let filled = [fw, mw].iter().any(|&x| part(x).contains("filled in physics"));
                 let phys_ok = phys_ok && !filled;
-                let gopen = jm.open_for(width + 2.0 * p.clear).unwrap_or(GRIP_RANGE.1);
+                let gopen = p.open.or_else(|| jm.open_for(width + 2.0 * p.clear)).unwrap_or(GRIP_RANGE.1);
                 // 닫는 명령은 끝까지: 실행기가 닿은 각에서 SQUEEZE 만큼 조인 뒤 HOLD_FRAC 힘으로 쥔다(기억 폭이 틀려도 닿는 데서 멈춤)
                 let gclose = GRIP_RANGE.0;
-                let force = HOLD_FRAC * jm.force(jm.angle_for(width));
+                // 넓은 물체는 턱 끝쪽에서 닿는다: 경첩에서 닿는 데까지 약 60 mm
+                let force = HOLD_FRAC * if width > jaw.max_open { jm.tau / 0.06 } else { jm.force(jm.angle_for(width)) };
                 // 미끄러짐 추정: 무게 가운데가 두 닿는 점 가운데에서 떨어진 만큼의 무게 비틀림 ↔ 쥔 힘이 버티는 비틀림
                 let midp = kin::scale(kin::add(fw, mw), 0.5);
                 let wt = mass_used * 9.81;
@@ -231,7 +232,7 @@ pub fn pad_gaps(robot_xml: &Path) -> Result<Vec<(f64, f64)>, String> {
 }
 
 /// 집게 모델 캐시 판: 저장 형식이나 jaw_model 이 바뀌면 올린다
-const JAW_CACHE_VER: u64 = 1;
+const JAW_CACHE_VER: u64 = 3;
 
 impl JawModel {
     pub(super) fn to_vec(&self) -> Vec<f64> {
@@ -242,10 +243,11 @@ impl JawModel {
         v.push(self.n as f64);
         v.extend(self.c_tcp);
         v.extend([self.mu, self.mu_t, self.tau]);
+        v.extend(j.low.iter().flatten());
         v
     }
     fn from_vec(v: &[f64]) -> Option<JawModel> {
-        if v.len() != 6 + 32 + 128 + 1 + 3 + 3 {
+        if v.len() != 6 + 32 + 128 + 1 + 3 + 3 + 64 * geom::LOW_N {
             return None;
         }
         let mut jm = JawModel::default();
@@ -256,6 +258,9 @@ impl JawModel {
         }
         for k in 0..64 {
             jm.table[k] = (v[38 + 2 * k], v[39 + 2 * k]);
+        }
+        for (x, y) in j.low.iter_mut().flatten().zip(&v[173..]) {
+            *x = *y;
         }
         jm.n = v[166] as usize;
         jm.c_tcp = [v[167], v[168], v[169]];
@@ -331,4 +336,25 @@ pub(crate) fn grasps_of(o: &sim::MeshObj, robot: &Robot, jm: &JawModel, start: &
     }
     why.sort_by(|a, b| b.1.cmp(&a.1));
     (per.into_iter().flat_map(|p| p.0).collect(), why)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 턱은 손끝으로 갈수록 벌어진다: 낮은 물체일수록 좁아지고, 가장 좁은 틈(max_open)보다는 늘 넓으며, 그때의 집게 각은 실물의 한계 안이다
+    #[test]
+    fn the_jaws_open_wider_for_low_things() {
+        let (jm, _) = jaw_cached(&crate::calib::real_xml(), &crate::calib::default_path(), Path::new("data/cache")).unwrap();
+        let widest = |mm: f64| {
+            let h = (mm / 1e3 / geom::LOW_STEP).round() as usize;
+            (0..64).map(|k| (jm.jaw.low[k][h], Jaw::angle(k))).filter(|x| x.0 < geom::NO_JAW).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap()
+        };
+        let w: Vec<(f64, f64)> = [15.0, 20.0, 25.0, 30.0, 40.0].map(widest).to_vec();
+        eprintln!("{:?} max_open {:.4}", w, jm.jaw.max_open);
+        // 턱 상자의 모서리를 손으로 셈한 것(78 · 84 · 89 · 93 · 98 mm)에서 메시 몫 3 mm 를 뺀 것
+        for (w, want) in w.iter().zip([0.075, 0.081, 0.086, 0.090, 0.095]) {
+            assert!((w.0 - want).abs() < 0.004 && w.1 < 1.5, "{w:?} {want}");
+        }
+    }
 }

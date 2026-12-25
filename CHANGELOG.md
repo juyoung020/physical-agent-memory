@@ -20,6 +20,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm carried --find` and `--puts` score, on records of the real arm, where a put-down object stands against the camera: fixed to the jaws, replayed in the physics, or any other answer (`docs/dynamic_bench.md`).
 - `pam-arm carried` also gives how far an object jumps on the map after the release, the error along a long object, lost objects and the reasons moves are not scored.
 - `open` in `pam-arm seq` sets a held object down on what is under it instead of dropping it.
+- Computed grasps use how far the jaws really open for the height of the object, so low things up to about 9 cm wide, like a computer mouse, can be grasped (simulation, `docs/rl.md`).
+- `pam-arm rl bench --choose` takes map folders and `--wide <mm>`, judges in other worlds than the ones it chose in, and says why tries failed.
 - `confirmed` in the answer of `pam-arm seq` says whether the map saw the placed objects at their goals, and `unconfirmed` why not; `choice.worlds` says why tries of a grasp failed, how high it lifted and what it pushed.
 - `pam-arm rl bench --choose --then "place 220 60"` measures the chosen grasp up to the object standing at its goal.
 - `--seg sim:<ms>:<store>` also works with `--no-drop`: a recording's kept masks go through the map again on the CPU, with the same result each time (`docs/delay.md`).
@@ -202,6 +204,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Physics grasp planner C ABI (libpamplan.so).
 
 ### Changed
+- `pam-arm seq` puts things down on a thin, wide sheet also when the map gave it another name than paper.
 - `pam-arm objects` answers in a few hundredths of a second instead of about two: it reads the gripper opening from the cache and no longer loads the arm meshes.
 - The physics of every simulation is stepped by the original MuJoCo `mj_step` instead of the ported engine. `rl bench` gives the same result in every run; a step is slower with few objects (1.26 times with one) and faster from about 13 on (half the time with 40). A MuJoCo error resets that one world instead of ending the program (`physics/README.md`).
 - **호환 변경:** `pam-arm movebench` and `pam-arm sysid send` move the real arm only with `--go`, and refuse options they do not know.

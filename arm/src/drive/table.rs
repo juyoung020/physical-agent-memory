@@ -74,7 +74,7 @@ pub(crate) struct JawModel {
 
 impl Default for JawModel {
     fn default() -> Self {
-        JawModel { jaw: Jaw { thick_f: 0.019, thick_m: 0.018, half_w: 0.0085, below: 0.006, len: 0.034, max_open: 0.0935, mov: [[0.0, 0.0]; 16] }, table: [(0.0, 0.0); 64], n: 0, c_tcp: [0.0, 0.0, 1.0], mu: 1.5, mu_t: 0.02, tau: 2.94 }
+        JawModel { jaw: Jaw { thick_f: 0.019, thick_m: 0.018, half_w: 0.0085, below: 0.006, len: 0.034, max_open: 0.0935, mov: [[0.0, 0.0]; 16], low: [[0.0; geom::LOW_N]; 64] }, table: [(0.0, 0.0); 64], n: 0, c_tcp: [0.0, 0.0, 1.0], mu: 1.5, mu_t: 0.02, tau: 2.94 }
     }
 }
 

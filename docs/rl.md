@@ -180,25 +180,30 @@ The one real miss of `pick3` is not among the five of the twin. With the acceler
 ### The way `pam-arm seq` chooses
 
 ```
-pam-arm rl bench <scene.txt> … --choose [--near N] [--then "place 220 60"] [--out FILE.jsonl]
+pam-arm rl bench <scene.txt | map folder> … --choose [--near N] [--wide MM] [--then "place 220 60"] [--out FILE.jsonl]
 ```
 
 Chooses the grasp of the first object as `pick` in [`pam-arm seq`](agent-cli.md#several-things-in-a-row) does (`arm/src/choose.rs`), then lifts and swings it that way and with the policy alone in N other worlds: place up to 8 mm and 5° off, mass × 0.5 to 2, friction × 0.6 to 1.2, gripper force × 0.7 to 1, servos 20 % and joint zeros 0.5° off. With `--then` a place step follows, and a try counts when the object ends up standing at its goal.
 
-The judging worlds are drawn apart from the six the choice was made in. 2026-12-25, 28 scenes with one object and a box (two per object), 6 unseen worlds each: the policy alone lifts 109 of 168, the chosen way 128. Judged in the very worlds of the choice the same scenes give 105 and 132: about a third of that gain was luck of the draw. The choice takes 4.8 s (median, on a PC busy with other work).
+2026-12-25, 70 scenes with one object each, 6 worlds each: the policy alone lifts 254 of 420, the chosen way 296.
 
 | object | policy | chosen |
 |---|---|---|
-| toy car | 2 of 12 | 8 |
-| fruit basket | 3 of 12 | 5 |
-| toy dinosaur | 6 of 12 | 12 |
-| box of crayons | 9 of 12 | 9 |
-| mug (blue) | 12 of 12 | 12 |
-| rings with walls of 2 to 4 mm | 36 of 36 | 36 |
-| tape, white mug, bowl | 32 of 36 | 35 |
-| shoe, computer mouse, pencil case | 9 of 36 | 11 |
+| toy car | 7 of 24 | 23 |
+| fruit basket | 5 of 24 | 9 |
+| toy dinosaur | 16 of 24 | 19 |
+| box of crayons | 12 of 24 | 12 |
+| mugs | 44 of 48 | 46 |
+| rings with walls of 2 to 4 mm | 106 of 108 | 108 |
+| tape, bowl | 42 of 48 | 48 |
+| computer mouse | 13 of 24 | 18 |
+| shoe | 8 of 24 | 12 |
+| pencil case | 1 of 24 | 1 |
+| teapot, tall cereal box | 0 of 48 | 0 |
 
-The last three are wider than the jaws open nearly everywhere: there is no computed grasp that works, or none at all. The physics that chooses is also the one that judges here.
+The gap between the jaws depends on how high the object reaches between them: at their narrowest place, 7 cm above the tips, they open 68 mm, but for something 15 mm high 74 mm, for 25 mm 83 mm and for 40 mm 97 mm. Computed grasps use the gap for the height of the object. The gripper angle this takes is at most 1.3 rad of its 2.0.
+
+The physics that chooses is also the one that judges here; on the real arm the choice has not been tried.
 
 ## Switching a skill on and off
 
