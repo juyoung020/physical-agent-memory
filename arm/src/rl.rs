@@ -927,6 +927,12 @@ impl Check {
         let (s, co) = turn.sin_cos();
         self.pl.set_pose(k, [foot[0] - co * c[0] + s * c[1], foot[1] - s * c[0] - co * c[1], foot[2] - bottom], turn);
     }
+    /// 닿아도 되는 물체들(미는 길에 있는 것)을 장면 밖으로 치운다. 다음 [`follow`](Self::follow) 가 되돌린다
+    pub(crate) fn ignore(&mut self, ids: &[u64]) {
+        for k in ids.iter().filter_map(|id| self.find(*id)).collect::<Vec<_>>() {
+            self.pl.set_pose(k, [10.0, 0.0, 0.0], 0.0);
+        }
+    }
     /// 정책이 집는 물체
     pub(crate) fn target(&mut self, id: u64) {
         self.touch = self.find(id);

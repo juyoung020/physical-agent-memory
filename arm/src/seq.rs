@@ -747,7 +747,10 @@ fn plan(run: &mut Run, check: &mut crate::rl::Check, part: &[(usize, &Step)], he
         Step::PlaceOn(what) | Step::Edge(what, _) => crate::moveto::find(&before, &what.iter().map(String::as_str).collect::<Vec<_>>()).ok().map(|o| o.id),
         _ => None,
     });
+    // 미는 길에 있는 것에는 모두 닿아도 된다: 선이 얹힌 치약처럼 겹쳐 있으면 하나만 골라 닿을 수 없다
+    let soft: Vec<u64> = part.iter().filter_map(|(_, s)| if let Step::Push(a, b) = s { Some(in_way(&before, a, b)) } else { None }).flatten().map(|x| x.1).collect();
     check.follow(&run.robot, &before);
+    check.ignore(&soft);
     check.carry(held.map(|h| (h.id, model_q(&run.robot, from), h.grasp)), under, held.and_then(|h| mate(&before, h.id)), &run.robot);
     // 정책은 물체를 몇 cm 밀며 문다: 알면 진짜 자리로
     if let Some(h) = held.filter(|h| !h.pts.is_empty()) {
@@ -772,6 +775,7 @@ fn plan(run: &mut Run, check: &mut crate::rl::Check, part: &[(usize, &Step)], he
     // 위에서는 든 것과 손이 닿는 것을 끝까지 넘긴다: 놓은 뒤의 길은 그것이 놓인 자리와 다시 견준다
     if let Some((at, objs)) = put.filter(|p| p.0 < w.len()) {
         check.follow(&run.robot, &objs);
+        check.ignore(&soft);
         check.target(touch.unwrap_or(u64::MAX));
         let r = check.path(&run.robot, &full[at..], json!({"ok": true}));
         if r["ok"] != true {
@@ -1400,14 +1404,19 @@ fn passed(trace: &str, t: f64, goal: &[f64; 6]) -> Option<[f64; 6]> {
         .min_by(|a, b| far(a).total_cmp(&far(b)))
 }
 
-/// 미는 길(책상 위 두 점)에 걸리는 물체 가운데 첫 점에서 가장 가까운 것: 이것과는 닿아야 한다
+/// 미는 길(책상 위 두 점)에 걸리는 물체 가운데 첫 점에서 가장 가까운 것: 이것이 밀려 간다
 fn pushed(objs: &[Obj], a: &V3, b: &V3) -> Option<u64> {
-    let d = [b[0] - a[0], b[1] - a[1]];
-    let l = d[0].hypot(d[1]).max(1e-6);
     // 아래로 누르기: 그 점 밑에 있는 가장 높은 것
-    if l < 0.005 {
+    if (b[0] - a[0]).hypot(b[1] - a[1]) < 0.005 {
         return objs.iter().filter(|o| (o.c[0] - a[0]).hypot(o.c[1] - a[1]) < 0.5 * o.len.max(o.wid) && o.top > b[2] + kin::DESK_Z - 0.01).max_by(|x, y| x.top.total_cmp(&y.top)).map(|o| o.id);
     }
+    in_way(objs, a, b).into_iter().min_by(|x, y| x.0.total_cmp(&y.0)).map(|x| x.1)
+}
+
+/// 미는 길에 걸리는 물체 모두: 첫 점에서 물체까지의 거리(m)와 번호
+fn in_way(objs: &[Obj], a: &V3, b: &V3) -> Vec<(f64, u64)> {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let l = d[0].hypot(d[1]).max(1e-6);
     objs.iter()
         .filter_map(|o| {
             let v = [o.c[0] - a[0], o.c[1] - a[1]];
@@ -1415,8 +1424,7 @@ fn pushed(objs: &[Obj], a: &V3, b: &V3) -> Option<u64> {
             let r = 0.5 * o.len.max(o.wid);
             (along > 0.0 && along - r < l + 0.01 && side < r + 0.01 && o.bottom < a[2] + kin::DESK_Z && o.top > a[2] + kin::DESK_Z - 0.01).then_some((along - r, o.id))
         })
-        .min_by(|x, y| x.0.total_cmp(&y.0))
-        .map(|x| x.1)
+        .collect()
 }
 
 /// 이 요청이 쥐거나 나르는 물체의 번호(지도가 무엇을 들었는지 안다): 무는 것으로 끝나면 그것, 아니면 들고 시작한 것.
@@ -1751,6 +1759,17 @@ mod tests {
         assert!(plan(&mut run.clone(), &mut check, &part, Some(&held), &from).is_err());
         let w = plan_high(&mut run, &mut check, &part, Some(&held), &from).unwrap().0;
         assert!(run.high != HIGHER[0] && w.iter().any(|x| x.0 == "lower"));
+    }
+
+    /// 미는 길에 겹쳐 놓인 둘은 다 닿아도 되고, 길 밖의 것은 아니다
+    #[test]
+    fn everything_in_the_way_of_a_push_may_be_touched() {
+        let at = |id: u64, c: [f64; 2]| Obj { id, name: "box".into(), c, len: 0.04, wid: 0.04, top: kin::DESK_Z + 0.04, bottom: kin::DESK_Z, ..Default::default() };
+        let objs = [at(1, [0.25, 0.0]), at(2, [0.25, 0.02]), at(3, [0.35, 0.0])];
+        let mut ids: Vec<u64> = in_way(&objs, &[0.25, -0.06, 0.03], &[0.25, 0.06, 0.03]).into_iter().map(|x| x.1).collect();
+        ids.sort();
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(pushed(&objs, &[0.25, -0.06, 0.03], &[0.25, 0.06, 0.03]), Some(1));
     }
 
     /// 밀기와 쥔 채 가기는 손끝이 곧은 길을 간다
