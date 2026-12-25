@@ -285,7 +285,7 @@ pub fn goal_at(p0: &[f64; 6], keys: &[(f64, [f64; 6])], t: f64) -> [f64; 6] {
 
 /// 쉬러 가는 동작의 마지막 이만큼(틱)은 고르게 줄여 멈추며 내려앉는다. 가속을 푼 뒤 책상까지 다 빠르게 가서 내려찍었다
 /// (끝 60 틱에 드는 속도: 2026-12-24 초당 428 틱, 12-25 816 틱)
-const LAND: f64 = 200.0;
+const LAND: f64 = 400.0;
 
 /// 쉬러 가는 키의 끝을 부드럽게: 마지막 구간의 끝 [`LAND`] 틱에서 속도를 0 까지 줄인다. 목표는 그대로이고 LAND ÷ 속도만큼 늦게 닿는다
 fn land(p0: &[f64; 6], keys: &[(f64, [f64; 6])]) -> Vec<(f64, [f64; 6])> {
@@ -1943,8 +1943,8 @@ mod tests {
         let (p0, keys) = ([2000.0; 6], [(0.5, [1600.0; 6]), (1.5, [2400.0; 6])]);
         let soft = land(&p0, &keys);
         let end = soft.last().unwrap();
-        assert!((end.0 - 1.75).abs() < 1e-9 && end.1 == [2400.0; 6], "{end:?}");
-        assert!((0..=12).all(|i| goal_at(&p0, &keys, 0.1 * i as f64) == goal_at(&p0, &soft, 0.1 * i as f64)));
+        assert!((end.0 - 2.0).abs() < 1e-9 && end.1 == [2400.0; 6], "{end:?}");
+        assert!((0..=10).all(|i| goal_at(&p0, &keys, 0.1 * i as f64) == goal_at(&p0, &soft, 0.1 * i as f64)));
         let v = |k: &[(f64, [f64; 6])], left: f64| {
             let t = (0..4000).map(|i| i as f64 * 1e-3).find(|t| goal_at(&p0, k, *t)[1] > 2400.0 - left).unwrap();
             (goal_at(&p0, k, t + 0.005)[1] - goal_at(&p0, k, t - 0.005)[1]) / 0.01
