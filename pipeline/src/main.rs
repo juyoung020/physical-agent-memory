@@ -2712,6 +2712,7 @@ fn fast_rides(block: bool, t: f64, q: &[f32], moved: &[slam::stream::Moved], fix
     let held = hold.filter(|h| h.open).map(|h| HELD_VIEW.lock().unwrap().unwrap_or(h.want));
     let link = link::gripper(q).map(|(r, p)| (mm(fix, &r), sub(&mv(fix, &add(&p, &[0.0, 0.0, arm_z()])), &[0.0, 0.0, z0v])));
     let list = f.step(t, moved, *BASE_FROM.lock().unwrap(), fix, z0v, link.as_ref(), held, hold.map_or(f64::NEG_INFINITY, |h| h.t0));
+    if !moved.is_empty() || !list.is_empty() { eprintln!("DBG {block} {t:.3} held {held:?} hold {:?} mv {:?} out {:?}", hold.map(|h| (h.n, h.t0, h.open)), moved.iter().map(|m| (m.id, m.base_t, m.still, m.t, m.r)).collect::<Vec<_>>(), list.iter().map(|q| (q.id, q.flags, q.pose.1, match link.as_ref().filter(|_| q.flags & 1 == 1) { Some(l) => add(&mv(&l.0, &q.pose.1), &l.1), None => q.pose.1 })).collect::<Vec<_>>()); }
     Some((!list.is_empty()).then(|| list.iter().map(|q| json!({"id": q.id, "frame": q.frame, "flags": q.flags, "t": q.t, "R": q.pose.0, "p": q.pose.1})).collect()))
 }
 
@@ -6181,6 +6182,24 @@ mod grab_tests {
         assert!(d.at(id).state == "held");
         d.frame(8.0, None, &[]);
         assert!(d.at(id).state == "seen" && d.at(id).carry.is_none() && (d.spot(id, c)[2] - 0.015).abs() < 3e-3, "{:?}", d.spot(id, c));
+    }
+
+    /// 카메라가 아직 못 본 물체를 또 밀면 물리는 옛 기준에서 이어 센다: 앞서 옮긴 만큼을 두 번 더하지 않는다
+    #[test]
+    fn a_second_push_before_the_camera_looks_is_not_added_twice() {
+        let _g = HOLD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let c = [0.20, 0.0, 0.015];
+        let mut m = Memory::new(0.006, 0.04);
+        let id = block(&mut m, 0.20, 0.0);
+        let mut d = Desk::new(m);
+        d.frame(1.0, None, &[(id, slide(0.12), true)]);
+        // 앞 움직임이 잊힌(KEEP_S) 뒤여도
+        for (t, x) in [(3.0, 0.15), (60.0, 0.18)] {
+            d.frame(t - 1.0, None, &[]);
+            let (_, q) = d.frame(t, None, &[(id, slide(x), true)]);
+            assert!(close(&d.spot(id, c), &[0.20 + x, 0.0, 0.015], 1e-9), "{t}: {:?}", d.spot(id, c));
+            assert!(close(&Desk::drawn(&q, id, c, [0.0; 3]).unwrap().1, &d.spot(id, c), 1e-9), "뷰어도");
+        }
     }
 
     #[test]

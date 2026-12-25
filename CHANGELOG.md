@@ -401,6 +401,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- An object moved twice before the camera saw it again no longer lands too far on the map, and a round object no longer flies off in the viewer for a moment when the jaws close on it.
 - The physics beside the live map no longer hangs when the arm picks a round, smooth object such as a can.
 - Objects the physics moves follow the arm smoothly in the viewer: they are sent with every joint reading, not only with camera photos.
 - An object pushed with closed fingertips no longer jumps into the gripper on the map when the closing jaws catch on its edge.

@@ -908,10 +908,10 @@ impl<'w> Episode<'w> {
         self.note(json!({"id": id, "cost": (win.cost * 100.0).round() / 100.0, "jaw_miss_ticks": (win.miss * 651.9).round(), "holding": win.bit, "spread_mm": mm(win.spread), "thinned": win.thin.is_some(), "from_rigid_mm": mm(far)}));
     }
 
-    /// 보일 자세: 후보를 찾는 동안은 집게에 붙은 채, 바꾼 뒤에는 이어서
+    /// 보일 자세: 문 순간부터 후보를 찾는 동안은 집게에 붙은 채(그사이 물리에서는 지도보다 좁게 다문 턱이 둥근 물체를 튕겨 낸다), 바꾼 뒤에는 이어서
     fn shown(&self, i: usize) -> At {
         let grip = self.arm.ps.grip();
-        let at = match self.grasp.as_ref().filter(|g| g.who == i && g.state == Grip::Asked) {
+        let at = match self.grasp.as_ref().filter(|g| g.who == i && matches!(g.state, Grip::Fresh | Grip::Asked)) {
             Some(g) => out_of(&grip, &g.good.unwrap_or(g.rigid)),
             None => self.arm.ps.pose(i),
         };

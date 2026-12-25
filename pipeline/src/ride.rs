@@ -49,6 +49,8 @@ pub struct Ride {
     t_last: f64,
     /// 시작 자리 → 지금(받은 좌표)
     pub now: Pose,
+    /// 같은 기준(base_t)에서 센 앞 움직임이 끝난 변환. 카메라가 아직 못 본 물체를 또 움직이면 물리는 옛 기준에서 이어 세므로, 이만큼은 이미 옮긴 것이다
+    since: Pose,
     /// 마지막으로 실려 온 장면의 집게 틀 자세(받은 좌표, 쥐고 있었으면): 물리가 끊기면 물체는 그때의 집게에 붙는다
     grip: Option<Pose>,
     /// 최근 자세들(지금 것까지)
@@ -66,6 +68,8 @@ fn near(a: &Pose, b: &Pose, at: &V3, lim: (f64, f64)) -> bool {
 #[derive(Default)]
 pub struct Track {
     rides: Vec<Ride>,
+    /// 물체마다 마지막으로 실려 온 기준 시각과 변환
+    ends: HashMap<u32, (f64, Pose)>,
     n: u64,
 }
 
@@ -83,7 +87,7 @@ impl Track {
             let now: Pose = (std::array::from_fn(|i| std::array::from_fn(|j| m.r[3 * i + j])), m.t);
             let i = self.rides.iter().position(|r| r.open && r.id == m.id).unwrap_or_else(|| {
                 self.n += 1;
-                self.rides.push(Ride { n: self.n, id: m.id, base_t: m.base_t, open: true, still: false, halts: 0, t_turn: t, t_last: t, now, grip, trail: VecDeque::new() });
+                self.rides.push(Ride { n: self.n, id: m.id, base_t: m.base_t, open: true, still: false, halts: 0, t_turn: t, t_last: t, now, since: self.ends.get(&m.id).filter(|e| e.0 == m.base_t).map_or(HERE, |e| e.1), grip, trail: VecDeque::new() });
                 self.rides.len() - 1
             });
             let r = &mut self.rides[i];
@@ -96,6 +100,7 @@ impl Track {
                 r.trail.pop_front();
             }
             r.trail.push_back(now);
+            self.ends.insert(m.id, (m.base_t, now));
         }
         self.rides.clone()
     }
@@ -234,12 +239,14 @@ impl Riders {
             // 같은 물체의 새 움직임이 뒤에 있음(물리가 세계를 새로 지음): 앞의 것은 자리에 두지 않고 넘겨준다
             let next = rides.iter().any(|q| q.n > r.n && mem.survivor(q.id) == id);
             // 쥔 물체의 시작 자리: 물리가 지도를 읽은 때의 자세, 모르면 턱이 앉히기 전 자리. 밀린 물체는 지금 자리에서
-            let from = o.carry0.as_ref().map_or(o.pose, |g| at_base(&self.past, id, o.mold(), r.base_t).filter(|_| new).unwrap_or(g.start));
+            let base = o.carry0.as_ref().and_then(|_| at_base(&self.past, id, o.mold(), r.base_t)).filter(|_| new);
+            let from = base.or(o.carry0.as_ref().map(|g| g.start)).unwrap_or(o.pose);
+            let since = if base.is_some() { HERE } else { to_map(&r.since, fix, z0) };
             // 처음 보는데 이미 끊긴 움직임이고, 집게가 그 사이 놓은 물체: 물리 없이 놓은 자리(release_on)가 말한다
             if new && !r.open && !r.still && o.carry.is_none() && (r.grip.is_some() || o.pose_by == 0 && o.settle.is_some() && o.pose_t == mem.clock) {
                 continue;
             }
-            let on = self.on.entry(r.n).or_insert(On { id, last: HERE, pose: from, start: from, up: false, halts: 0 });
+            let on = self.on.entry(r.n).or_insert(On { id, last: since, pose: from, start: from, up: false, halts: 0 });
             // 물리가 끊겨 그 사이 굳은 몸으로 놓였음
             if on.up && o.carry.is_none() {
                 (on.up, on.halts) = (false, r.halts);
@@ -372,14 +379,18 @@ impl Quicks {
             let first = q.n != r.n;
             let again = if r.still { q.halts != r.halts } else { !near(&now, &q.last, &REACH, AGAIN) };
             if first || q.still && again {
+                let mut since = to_map(&r.since, fix, z0);
                 if seen.t >= q.t {
                     // 본 스레드(Riders)와 같은 시작 자리
                     let read = at_base(&seen.past, id, o.mold, r.base_t).filter(|_| first && (held == Some(id) || o.start.is_some()));
+                    if read.is_some() {
+                        since = HERE;
+                    }
                     q.world = read.or(o.start).unwrap_or(o.pose);
                 }
                 q.frame = o.frame;
                 if first {
-                    (q.n, q.last) = (r.n, HERE);
+                    (q.n, q.last) = (r.n, since);
                 }
             } else if q.still {
                 continue;
@@ -412,7 +423,7 @@ pub struct Fast {
     /// 관절 블록에 실려 온 적이 있음: 그 뒤로 (늦게 오는) 장면의 것은 뷰어에 쓰지 않는다
     blocks: bool,
 }
-pub static FAST: std::sync::Mutex<Fast> = std::sync::Mutex::new(Fast { track: Track { rides: vec![], n: 0 }, quicks: Quicks { at: vec![] }, blocks: false });
+pub static FAST: std::sync::LazyLock<std::sync::Mutex<Fast>> = std::sync::LazyLock::new(Default::default);
 
 impl Fast {
     /// 이 입력(관절 블록인가)이 뷰어 자세를 맡나
