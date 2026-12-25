@@ -37,7 +37,9 @@ Real-time replays of desk recordings:
 | `tour_1221` | 18 | 0.9 s (timed only) | 1.19 · 1.34 · 1.41 s |
 | `chain1` | 17 | 0.9 s (timed only) | 1.20 · 1.29 · 1.43 s |
 | `fastsweep2` | 6 | 0.9 s (timed only) | 1.19 · 1.23 · 1.23 s |
-| `tour_1221` | 18 | on the GPU, shared with the live server and other work, 3.5 s | 4.39 · 5.07 · 5.64 s, 1 stop never mapped |
+| `tour_1221` | 18 | on the GPU, shared with the live server and other work, 3.5 s | 4.4 to 5.1 s · 5.1 to 5.6 s · never (1 stop never mapped) |
+
+A stop whose pose never reached the map counts as slower than every other one ("never"). Every row is one replay: a difference of 0.1 s says nothing.
 
 About 0.2 s of it is the arm still settling, measured from the moment the joints slow below 0.05 rad/s. The rest is one segmentation.
 
@@ -59,4 +61,4 @@ target/release/ondevice --stream <file.mmf> --stream-rate 1 --every 3 --floor-z 
 target/release/ondevice --stream <file.mmf> --every 6 --no-drop --floor-z -0.015 --min-depth 0.1 --max-depth 1.2 --seg sim:0:<store> --embed off --complete off --out <dir>
 ```
 
-`delaybench` finds the stops in the joint values of the recording and prints, per stop, the time from the stop until a map made from a photo of that pose is in the viewer, split into waiting for the photo, queue, segmentation, map and view. The log also has a line whenever an object appears in the viewer, changes its state or leaves (`obj:<id>:<state>:<x,y,z mm>`).
+`delaybench` finds the stops in the joint values of the recording and prints, per stop, the time from the stop until a map made from a photo of that pose is in the viewer, split into waiting for the photo, queue, segmentation, map and view. Its median, 90 % and longest are over all stops, those that never reached the map included; the mean and the shares are of the mapped ones. The log also has a line whenever an object appears in the viewer, changes its state or leaves (`obj:<id>:<state>:<x,y,z mm>`).

@@ -284,8 +284,42 @@ struct Runs {
     ready: VecDeque<(usize, Arc<Result<Stage, String>>, usize, usize)>,
 }
 
+/// 명령 줄을 장면들과 옵션의 값들로. 장면이 아닌 것 · 모르는 옵션 · 읽히지 않는 수를 빼고 돌면 답의 수가 무엇에서 나온 것인지 모른다: 거절한다
+fn args(v: &[String]) -> Result<(Vec<PathBuf>, BTreeMap<&str, Vec<&String>>), String> {
+    let (mut scenes, mut opts, mut i) = (vec![], BTreeMap::<&str, Vec<&String>>::new(), 2);
+    while let Some(a) = v.get(i) {
+        i += 1;
+        match a.as_str() {
+            "--place" | "--move" | "--choose" => drop(opts.entry(a).or_default()),
+            "--weights" | "--near" | "--secs" | "--out" | "--then" | "--wide" => {
+                let x = v.get(i).filter(|x| !x.starts_with("--")).ok_or(format!("{a} needs a value"))?;
+                if matches!(a.as_str(), "--near" | "--secs" | "--wide") && !x.parse::<f64>().is_ok_and(|n| n >= 0.0 && (a != "--near" || n.fract() == 0.0)) {
+                    return Err(format!("{a} {x}: not a number of {}", match a.as_str() { "--near" => "runs", "--secs" => "seconds", _ => "mm" }));
+                }
+                opts.entry(a).or_default().push(x);
+                i += 1;
+            }
+            _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
+            _ => {
+                let p = PathBuf::from(a);
+                if !(p.extension().is_some_and(|e| e == "txt") && p.is_file() || p.join("view.json").is_file()) {
+                    return Err(format!("{a} is neither a scene file (.txt) nor a map folder (with a view.json)"));
+                }
+                scenes.push(p);
+            }
+        }
+    }
+    scenes.sort();
+    if let Some(w) = scenes.windows(2).find(|w| w[0] == w[1]) {
+        return Err(format!("{} is given twice", w[0].display()));
+    }
+    Ok((scenes, opts))
+}
+
 pub fn run(v: &[String], robot_xml: &Path) -> Result<Value, String> {
-    let val = |k: &str| v.iter().enumerate().filter(|(_, a)| *a == k).filter_map(|(i, _)| v.get(i + 1)).collect::<Vec<_>>();
+    let (scenes, opts) = args(v)?;
+    let has = |k: &str| opts.contains_key(k);
+    let val = |k: &str| opts.get(k).cloned().unwrap_or_default();
     let num = |k: &str, d: f64| val(k).first().and_then(|s| s.parse::<f64>().ok()).unwrap_or(d);
     let (near, secs) = (num("--near", 0.0) as usize, num("--secs", 6.0).clamp(0.5, 30.0));
     let mut files: Vec<PathBuf> = val("--weights").into_iter().map(PathBuf::from).collect();
@@ -293,20 +327,33 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         files.push(kin::find_data("rl/pick.bin")?);
     }
     let nets = files.iter().map(|f| Ok((f.file_stem().unwrap_or_default().to_string_lossy().into_owned(), std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?))).collect::<Result<Vec<_>, String>>()?;
-    let place = if v.iter().any(|a| a == "--place") { Some(std::fs::read(kin::find_data("rl/place.bin")?).map_err(|e| e.to_string())?) } else { None };
+    // 결과는 정책 이름으로 모은다: 같은 이름 둘은 한 줄로 더해진다
+    if let Some(n) = (1..nets.len()).find(|&i| nets[..i].iter().any(|x| x.0 == nets[i].0)) {
+        return Err(format!("two weights files are called {}: rename one", nets[n].0));
+    }
+    let place = if has("--place") { Some(std::fs::read(kin::find_data("rl/place.bin")?).map_err(|e| e.to_string())?) } else { None };
     let place = place.as_deref();
-    let mut scenes: Vec<PathBuf> = v[2..].iter().map(PathBuf::from).filter(|a| a.extension().is_some_and(|e| e == "txt") || a.join("view.json").is_file()).collect();
-    scenes.sort();
     if scenes.is_empty() {
         return Err("rl bench needs scene files (arm/scenes/*.txt) or map folders (data/memory/*)".into());
     }
-    if v.iter().any(|a| a == "--choose") {
+    if has("--choose") {
+        if nets.len() > 1 || place.is_some() || has("--move") {
+            return Err("--choose takes one --weights and neither --place nor --move".into());
+        }
         return crate::choose::bench(&scenes, &nets[0].1, robot_xml, near.max(1), val("--out").first().copied());
     }
     let t0 = std::time::Instant::now();
-    let scenes: Vec<Job> = scenes.iter().map(|s| jobs(s)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect();
-    if v.iter().any(|a| a == "--move") {
-        return moves(&scenes, robot_xml, val("--out").first().copied());
+    let all: Vec<Vec<Job>> = scenes.iter().map(|s| jobs(s)).collect::<Result<_, _>>()?;
+    // 집을 만한 물체가 없는 지도도 말없이 빠지지 않는다
+    let none: Vec<String> = scenes.iter().zip(&all).filter(|x| x.1.is_empty()).map(|x| x.0.display().to_string()).collect();
+    let scenes: Vec<Job> = all.into_iter().flatten().collect();
+    if scenes.is_empty() {
+        return Err("no object to grasp on any of these maps".into());
+    }
+    if has("--move") {
+        let mut r = moves(&scenes, robot_xml, val("--out").first().copied())?;
+        r["nothing_to_grasp"] = json!(none);
+        return Ok(r);
     }
     let c = Common::new(&nets, place, robot_xml, secs)?;
     // 모델 파일은 디스크에 남는다: 여러 스레드가 한꺼번에 만들지 않게 먼저 한 번
@@ -368,7 +415,7 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         let rules: BTreeMap<&str, Value> = rules.into_iter().map(|(k, (n, ok))| (k, json!({"said_no": n, "but_lifted": ok}))).collect();
         (n.as_str(), json!({"tried": mine.len(), "refused": tally(&mine), "picked": mine.iter().filter(|r| r["picked"] == true).count(), "lifted": up, "rules": rules}))
     }).collect();
-    let mut r = json!({"ok": errors.is_empty(), "wall_s": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0, "policies": per, "errors": errors});
+    let mut r = json!({"ok": errors.is_empty(), "wall_s": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0, "policies": per, "errors": errors, "nothing_to_grasp": none});
     // 돌지 못한 판이 있으면 수를 다른 결과와 견줄 수 없다
     if !errors.is_empty() {
         let n: usize = errors.values().sum();
@@ -451,6 +498,32 @@ mod tests {
         assert_eq!(rule("moving_jaw_pad would hit O0 ring3.0 on up (1 of 40)"), "plan: moving_jaw_pad would hit the target on up");
         assert_eq!(rule("fixed_jaw_pad would hit desk on policy (4 of 9)"), "plan: fixed_jaw_pad would hit the desk on policy");
         assert_eq!(rule("the arm came to an object at (200, -20) mm"), "the arm came to an object at");
+    }
+
+    /// 빠뜨린 장면 · 모르는 옵션 · 겹친 정책 이름은 돌기 전에 거절한다
+    #[test]
+    fn nothing_is_left_out_in_silence() {
+        let dir = std::env::temp_dir().join(format!("pam_rlargs_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        for f in ["s.txt", "pick.bin", "b/pick.bin"] {
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        let (s, w, w2, no) = (path("s.txt"), path("pick.bin"), path("b/pick.bin"), path("no"));
+        let ask = |a: &[&str]| run(&[&["rl", "bench"], a].concat().iter().map(|x| x.to_string()).collect::<Vec<_>>(), Path::new("none")).unwrap_err();
+        for (a, why) in [
+            (vec![s.as_str(), &no], "neither a scene file"),
+            (vec![&s, &path("typo.txt")], "neither a scene file"),
+            (vec![&s, "--naer", "3"], "unknown option --naer"),
+            (vec![&s, "--near", "x"], "not a number"),
+            (vec![&s, "--wide", "x"], "not a number of mm"),
+            (vec![&s, "--then"], "needs a value"),
+            (vec![&s, &s], "given twice"),
+            (vec![&s, "--weights", &w, "--weights", &w2], "two weights files are called pick"),
+        ] {
+            assert!(ask(&a).contains(why), "{a:?}: {}", ask(&a));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// 상자 하나를 기다림 없이 집고, 같은 판은 늘 같은 답이다

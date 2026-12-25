@@ -257,7 +257,8 @@ impl Frames {
             let mut l = String::new();
             BufReader::new(s).read_line(&mut l).ok()?;
             let v: Value = serde_json::from_str(&l).ok()?;
-            Some(v["pos"].clone())
+            // 서보가 답하지 않는 동안의 자세는 이 사진의 것이 아니다
+            v["age"].as_f64().is_none_or(|s| s <= crate::source::OLD_S).then(|| v["pos"].clone())
         };
         ask().unwrap_or(Value::Null)
     }

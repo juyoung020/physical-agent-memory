@@ -17,6 +17,8 @@
 //! 놓기 전에 놓은 뒤를 물리로 돌려 보고, 서지 못할 자리면 옆의 설 수 있는 자리를 고른다([`stand`]).
 //! 단계마다 [`Step`] 하나라, 뒤에 `place` 나 `go` 를 정책으로 바꿔 끼울 때 이 파일의 [`Run::keys`] 만 고치면 된다.
 mod eyes;
+#[cfg(test)]
+mod hand_tests;
 mod stand;
 
 use crate::act::Obj;

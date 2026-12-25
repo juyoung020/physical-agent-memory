@@ -364,6 +364,14 @@ const TILTS: [f64; 5] = [50.0, 35.0, 22.0, 10.0, 0.0];
 /// 기울기마다 볼 물기 후보
 const PER_TILT: usize = 12;
 
+/// 고른 것을 재는 세계 n 개: 고를 때의 세계([`WORLDS`] 개)와 하나도 같지 않다. 같은 판에서 고르고 재면 운 좋게 된 방법이 실력으로 보인다.
+/// `perturbations` 는 씨앗이 하나라 개수가 같으면 같은 세계를 낸다: 늘 다른 개수로 뽑은 것의 앞쪽을 쓴다
+fn unseen(n: usize, bearing: f64) -> Vec<phys::Perturb> {
+    let mut v = phys::perturbations(n + 10 * WORLDS, bearing);
+    v.truncate(n);
+    v
+}
+
 /// `rl bench --choose`: 장면마다 고른 방법과 정책만을, 고를 때와 다른 세계들에서 견준다
 pub(crate) fn bench(scenes: &[PathBuf], net: &[u8], xml: &Path, near: usize, out: Option<&String>) -> Result<Value, String> {
     let mut robot = kin::load(xml)?;
@@ -379,17 +387,28 @@ pub(crate) fn bench(scenes: &[PathBuf], net: &[u8], xml: &Path, near: usize, out
         let o = objs.first().ok_or("no object in the scene")?;
         let pick = Pick::new(net, robot.clone(), vol.clone(), &objs, o.id).ok();
         let ask = || Ask { from: home, robot: robot.clone(), xml: xml.into(), objs: objs.clone(), id: o.id, pick: pick.clone(), onto: vec![], carry: None };
-        let (c, a) = (Choosing::start(ask()), ask());
+        let a = ask();
+        let t0 = Instant::now();
+        let c = Choosing::start(ask());
         let (v, note) = c.wait(Duration::from_secs(60));
+        // note 의 ms 는 판을 다 돈 때만 있다: 답이 나온 때까지를 잰다
+        ms.push((t0.elapsed().as_secs_f64() * 1e3).round());
         let mut sc = sim::empty_scene();
         sc.objs = objs.iter().filter_map(|b| solid::solid(b, &b.name)).collect();
         let model = phys::Model::new(xml, &sc)?;
-        let set = phys::perturbations(near, o.c[1].atan2(o.c[0]));
-        let count = |how: &How| set.par_iter().filter(|p| model.perturbed(0, p).and_then(|m| one(&m, &home, off, Some((0, p.dxy, p.yaw)), how, &a)).unwrap_or_default().1).count();
-        let old = if pick.is_some() { count(&How::Policy) } else { 0 };
-        let new = v.first().map_or(0, |x| if matches!(x.how, How::Policy) { old } else { count(&x.how) });
+        let worlds = unseen(near, o.c[1].atan2(o.c[0])).into_iter().map(|p| Ok((model.perturbed(0, &p)?, p))).collect::<Result<Vec<_>, String>>()?;
+        // 차리지 못한 세계는 오류고, 돌다가 선 판(서보가 막힘)은 못 든 판이다
+        let count = |how: &How| -> Result<usize, String> {
+            let run = |(m, p): &(phys::Model, phys::Perturb)| {
+                let shift = Some((0, p.dxy, p.yaw));
+                Trial::new(m, &home, off, shift).map_err(|e| format!("{}: {e}", s.display()))?;
+                Ok(usize::from(one(m, &home, off, shift, how, &a).unwrap_or_default().1))
+            };
+            worlds.par_iter().map(run).sum()
+        };
+        let old = if pick.is_some() { count(&How::Policy)? } else { 0 };
+        let new = v.first().map_or(Ok(0), |x| if matches!(x.how, How::Policy) { Ok(old) } else { count(&x.how) })?;
         sum = [sum[0] + near, sum[1] + old, sum[2] + new];
-        ms.push(note["ms"].as_f64().unwrap_or(0.0));
         rows.push(json!({"scene": s.file_stem().map(|x| x.to_string_lossy().into_owned()), "policy": old, "chosen": new, "how": v.first().map(|x| x.name.clone()), "note": note}));
     }
     ms.sort_by(f64::total_cmp);
@@ -402,6 +421,67 @@ pub(crate) fn bench(scenes: &[PathBuf], net: &[u8], xml: &Path, near: usize, out
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 고를 때 본 세계로 재지 않는다
+    #[test]
+    fn the_judging_worlds_are_not_the_choosing_ones() {
+        let key = |p: &phys::Perturb| [p.dxy[0], p.dxy[1], p.yaw, p.mass, p.friction, p.grip_force].map(f64::to_bits);
+        let seen: Vec<_> = phys::perturbations(WORLDS, 0.3).iter().map(key).collect();
+        for n in [1, WORLDS, 12, 32] {
+            let u: Vec<_> = unseen(n, 0.3).iter().map(key).collect();
+            assert!(u.len() == n && (0..6).all(|d| u.iter().all(|x| seen.iter().all(|y| x[d] != y[d]))), "{n}");
+        }
+        assert_eq!(unseen(6, 0.3).iter().map(key).collect::<Vec<_>>(), unseen(6, 0.3).iter().map(key).collect::<Vec<_>>());
+    }
+
+    /// 섭동의 배율 하나하나가 정말 물리에 걸린다: 책상을 누르는 무게, 옆으로 미는 힘에 밀리나, 밖에서 벌리는 힘에 버티는 집게, 팔이 가는 자취, 관절이 서는 자리
+    #[test]
+    fn every_perturbation_reaches_the_physics() {
+        use phys::{Kind, Perturb, PhysScene};
+        let f = std::env::temp_dir().join(format!("pam_perturb_{}.txt", std::process::id()));
+        std::fs::write(&f, "box 0.24 0.0 0 0.03 0.05 0.05 200 40 40\n").unwrap();
+        let sc = sim::load_scene(&f).unwrap();
+        let _ = std::fs::remove_file(f);
+        let model = phys::Model::new(&crate::calib::real_xml(), &sc).unwrap();
+        let q0 = kin::model_from_ticks(&[0.0; 6], &crate::source::REST);
+        // [무게(N), 무게의 0.3 배로 0.4 s 민 물체가 간 거리(m), 힘 한계의 0.7 배로 벌린 집게가 밀린 각], 어깨를 움직인 지 0.2 s 의 관절, 서 있는 관절
+        let see = |p: Perturb| {
+            let m = model.perturbed(0, &p).unwrap();
+            let mut ps = PhysScene::new(&m, &q0).unwrap();
+            let (v, stood) = (ps.w.dofadr(ps.w.id(Kind::Joint, "o0").unwrap()), ps.arm());
+            let weight = ps.w.bias()[v + 2].abs();
+            let mut push = vec![0.0; ps.w.nv];
+            push[v] = 0.3 * weight;
+            ps.w.set_applied(&push);
+            ps.run_servo(200);
+            let slid = ps.moved(0);
+            let mut pry = vec![0.0; ps.w.nv];
+            pry[ps.idx.v[5]] = 0.7 * ps.servo_params().limit[5] / p.grip_force;
+            ps.w.set_applied(&pry);
+            ps.run_servo(200);
+            let open = ps.arm()[5] - stood[5];
+            ps.w.set_applied(&vec![0.0; ps.w.nv]);
+            ps.servo.command(&std::array::from_fn(|k| if k == 1 { q0[1] - 0.3 } else { q0[k] }));
+            ps.run_servo(100);
+            ([weight, slid, open], ps.arm(), stood)
+        };
+        let one = Perturb::NONE;
+        let (n, way, stood) = see(one);
+        assert!(n[0] > 0.01 && n[1] < 1e-3 && n[2] < 0.3, "{n:?}");
+        let near = |a: f64, b: f64| (a / b - 1.0).abs() < 0.02;
+        let (m, _, _) = see(Perturb { mass: 2.0, ..one });
+        assert!(near(m[0], 2.0 * n[0]), "무게 {m:?} {n:?}");
+        let (m, _, _) = see(Perturb { friction: 0.05, ..one });
+        assert!(m[1] > 0.02 && near(m[0], n[0]), "마찰 {m:?} {n:?}");
+        let (m, _, _) = see(Perturb { grip_force: 0.1, ..one });
+        assert!(m[2] > 2.0 * n[2], "집게 힘 {m:?} {n:?}");
+        for (what, p) in [("kp", Perturb { kp: [0.5; 6], ..one }), ("정지 마찰", Perturb { frictionloss: [3.0; 6], ..one })] {
+            let (_, w, _) = see(p);
+            assert!((w[1] - way[1]).abs() > 2e-3, "{what} {w:?} {way:?}");
+        }
+        let (_, _, s) = see(Perturb { joint_off: [0.02, 0.0, 0.0, 0.0, 0.0], ..one });
+        assert!((s[0] - stood[0] - 0.02).abs() < 2e-3, "영점 {s:?} {stood:?}");
+    }
 
     /// 하나가 모두 되면 거기서 끝나고, 놓친 것은 뒤로 간다
     #[test]

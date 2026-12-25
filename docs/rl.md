@@ -111,7 +111,7 @@ pam-arm rl bench <scene.txt | map folder> … [--weights FILE] … [--near N] [-
 pam-arm rl bench <map folder> … --move [--out FILE.jsonl]
 ```
 
-Runs the pick policy, the motion code of the servo server and the physics of `pam-arm twin` in step on a virtual clock (`arm/src/rlbench.rs`): one pick takes about 0.15 s of CPU time, spread over all threads, instead of 25 s of waiting for each on the twin server. What is the same for every run of a scene is built once and shared by the runs: the physics model with the objects settled, and for each policy the rehearsal and the checked way up. No rule stops anything there. Each is only noted, and after the pick the object has to hang 25 mm up for one more second. The answer counts for every rule how often it said no and how often the object was lifted all the same, so a rule that refuses what works shows itself. When a scene cannot be opened the answer is `ok: false` with the number of missing runs in `why`. `--near N` adds N runs per scene with the object 5 mm and up to 5° off its place on the map. `--place` goes on with `place.bin` and puts the first object of the scene on the second; `lifted` then counts the objects that lie on it, let go, with their middle within 45 mm of its middle.
+Runs the pick policy, the motion code of the servo server and the physics of `pam-arm twin` in step on a virtual clock (`arm/src/rlbench.rs`): one pick takes about 0.15 s of CPU time, spread over all threads, instead of 25 s of waiting for each on the twin server. What is the same for every run of a scene is built once and shared by the runs: the physics model with the objects settled, and for each policy the rehearsal and the checked way up. No rule stops anything there. Each is only noted, and after the pick the object has to hang 25 mm up for one more second. The answer counts for every rule how often it said no and how often the object was lifted all the same, so a rule that refuses what works shows itself. When a scene cannot be opened the answer is `ok: false` with the number of missing runs in `why`. A path that is neither a scene nor a map folder, an unknown option or two weights files of one name are refused; maps without anything to grasp are listed in `nothing_to_grasp`. `--near N` adds N runs per scene with the object 5 mm and up to 5° off its place on the map. `--place` goes on with `place.bin` and puts the first object of the scene on the second; `lifted` then counts the objects that lie on it, let go, with their middle within 45 mm of its middle.
 
 2026-12-24, 70 scenes with 6 places each, 420 picks per policy:
 
@@ -185,18 +185,18 @@ pam-arm rl bench <scene.txt> … --choose [--near N] [--out FILE.jsonl]
 
 Chooses the grasp of the first object as `pick` in [`pam-arm seq`](agent-cli.md#several-things-in-a-row) does (`arm/src/choose.rs`), then lifts and swings it that way and with the policy alone in N other worlds: place up to 8 mm and 5° off, mass × 0.5 to 2, friction × 0.6 to 1.2, gripper force × 0.7 to 1, servos 20 % and joint zeros 0.5° off.
 
-2026-12-25, 71 scenes with one object and a box, 6 worlds each: the policy alone lifts 316 of 426, the chosen way 359.
+The judging worlds are drawn apart from the six the choice was made in. 2026-12-25, 28 scenes with one object and a box (two per object), 6 unseen worlds each: the policy alone lifts 109 of 168, the chosen way 128. Judged in the very worlds of the choice the same scenes give 105 and 132: about a third of that gain was luck of the draw. The choice takes 4.8 s (median, on a PC busy with other work).
 
 | object | policy | chosen |
 |---|---|---|
-| toy car | 5 of 24 | 18 |
-| fruit basket | 4 of 24 | 13 |
-| toy dinosaur | 14 of 24 | 24 |
-| box of crayons | 19 of 24 | 24 |
-| mug (blue) | 22 of 24 | 24 |
-| rings with walls of 2 to 4 mm | 160 of 162 | 162 |
-| tape, white mug, bowl | 68 of 72 | 69 |
-| shoe, computer mouse, pencil case | 24 of 72 | 25 |
+| toy car | 2 of 12 | 8 |
+| fruit basket | 3 of 12 | 5 |
+| toy dinosaur | 6 of 12 | 12 |
+| box of crayons | 9 of 12 | 9 |
+| mug (blue) | 12 of 12 | 12 |
+| rings with walls of 2 to 4 mm | 36 of 36 | 36 |
+| tape, white mug, bowl | 32 of 36 | 35 |
+| shoe, computer mouse, pencil case | 9 of 36 | 11 |
 
 The last three are wider than the jaws open nearly everywhere: there is no computed grasp that works, or none at all. The physics that chooses is also the one that judges here.
 

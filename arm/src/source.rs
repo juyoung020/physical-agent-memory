@@ -232,6 +232,10 @@ impl StateReader {
             if v.get("ev").is_some() {
                 continue; // 사건 알림은 건너뜀
             }
+            // 서보가 답하지 않는 동안 서버가 가진 것은 옛 자세다: 그 값을 읽은 지(s)를 함께 준다
+            if let Some(s) = v["age"].as_f64().filter(|s| *s > OLD_S) {
+                return Err(std::io::Error::other(format!("the servos have not answered for {s:.1} s")));
+            }
             let pos = v["pos"].as_array().ok_or_else(|| std::io::Error::other("no pos"))?;
             return Ok((pos.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect(), Jaw { load: v["load"][5].as_f64(), bites: v["hold"].as_bool(), id: v["hold_id"].as_u64() }));
         }
@@ -295,23 +299,55 @@ pub struct Live {
     pub state_ok: std::sync::atomic::AtomicBool,
 }
 impl Live {
-    /// 시각 t 의 관절 틱(앞뒤 두 값 사이 선형)
+    /// 시각 t 의 관절 틱(앞뒤 두 값 사이 선형). 둘레 [`OLD_S`] 안에 받은 값이 없으면 None: 끊긴 동안의 사진을 옛 자세로 지도에 넣지 않는다
     pub fn state_at(&self, t: f64) -> Option<Vec<f64>> {
         let q = self.states.lock().unwrap();
-        let mut prev: Option<&(f64, Vec<f64>)> = None;
-        for s in q.iter() {
-            if s.0 >= t {
-                return Some(match prev {
-                    Some(p) if s.0 > p.0 => {
-                        let a = (t - p.0) / (s.0 - p.0);
-                        p.1.iter().zip(&s.1).map(|(x, y)| x + a * (y - x)).collect()
-                    }
-                    _ => s.1.clone(),
-                });
-            }
-            prev = Some(s);
+        let k = q.iter().position(|s| s.0 >= t).unwrap_or(q.len());
+        let (p, n) = (k.checked_sub(1).and_then(|k| q.get(k)), q.get(k));
+        if let (Some(p), Some(n)) = (p, n)
+            && n.0 - p.0 <= OLD_S
+        {
+            let a = (t - p.0) / (n.0 - p.0);
+            return Some(p.1.iter().zip(&n.1).map(|(x, y)| x + a * (y - x)).collect());
         }
-        prev.map(|p| p.1.clone())
+        p.into_iter().chain(n).min_by(|a, b| (a.0 - t).abs().total_cmp(&(b.0 - t).abs())).filter(|s| (s.0 - t).abs() <= OLD_S).map(|s| s.1.clone())
+    }
+}
+
+/// 이보다(s) 오래된 관절값은 지금 자세가 아니다. 상태는 30 Hz 로 온다
+pub const OLD_S: f64 = 0.3;
+/// 끊긴 서보 서버에 다시 붙어 보는 간격
+const AGAIN: Duration = Duration::from_millis(500);
+
+/// 서보 상태를 끝없이 받는다. 끊기면 한 번 알리고, 집게를 모르는 것으로 두고 이어질 때까지 다시 붙는다
+fn read_states(l: &Live, servo: &str) -> ! {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut lost: Option<f64> = None;
+    loop {
+        let end = StateReader::connect(servo).and_then(|mut r| -> std::io::Result<()> {
+            loop {
+                let (p, jaw) = r.state_hold()?;
+                if let Some(t) = lost.take() {
+                    eprintln!("state {servo}: back after {:.1} s", now() - t);
+                }
+                *l.jaw.lock().unwrap() = jaw;
+                l.state_ok.store(true, Relaxed);
+                let mut q = l.states.lock().unwrap();
+                q.push_back((now(), p));
+                while q.len() > 300 {
+                    q.pop_front();
+                }
+                drop(q);
+                std::thread::sleep(Duration::from_millis(33));
+            }
+        });
+        if let (Err(e), None) = (end, lost) {
+            eprintln!("state {servo}: lost ({e}); photos without joint values stay off the map until it is back");
+            lost = Some(now());
+        }
+        l.state_ok.store(false, Relaxed);
+        *l.jaw.lock().unwrap() = Jaw::default();
+        std::thread::sleep(AGAIN);
     }
 }
 
@@ -321,33 +357,7 @@ pub fn start_live(servo: String, camera: String) -> Arc<Live> {
     let l = live.clone();
     std::thread::Builder::new()
         .name("live-state".into())
-        .spawn(move || loop {
-            match StateReader::connect(&servo) {
-                Ok(mut r) => loop {
-                    match r.state_hold() {
-                        Ok((p, jaw)) => {
-                            *l.jaw.lock().unwrap() = jaw;
-                            l.state_ok.store(true, std::sync::atomic::Ordering::Relaxed);
-                            let mut q = l.states.lock().unwrap();
-                            q.push_back((now(), p));
-                            while q.len() > 300 {
-                                q.pop_front();
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("state: {e}");
-                            break;
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(33));
-                },
-                Err(e) => {
-                    l.state_ok.store(false, std::sync::atomic::Ordering::Relaxed);
-                    eprintln!("state connect {servo}: {e}");
-                    std::thread::sleep(Duration::from_secs(2));
-                }
-            }
-        })
+        .spawn(move || read_states(&l, &servo))
         .unwrap();
     let l = live.clone();
     std::thread::Builder::new()
@@ -403,5 +413,62 @@ mod tests {
         }
         assert!(ArmAddr::new("h:65535").is_err());
         assert!(a.real() && ArmAddr::new("192.168.0.9:7755").unwrap().real() && !ArmAddr::new(TWIN_ARM).unwrap().real());
+    }
+
+    /// 서보 서버가 끊기거나 옛 값만 내면 관절값과 쥠을 모른다고 하고, 살아나면 이어진다
+    #[test]
+    fn old_joints_are_not_the_pose_of_a_new_photo() {
+        use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap().to_string();
+        // 0 = 답함, 1 = 붙자마자 끊음, 2 = 서보가 답하지 않아 옛 값을 냄
+        let how = Arc::new(AtomicU8::new(0));
+        let h = how.clone();
+        std::thread::spawn(move || {
+            for c in srv.incoming().map_while(Result::ok) {
+                let (mut w, mut l) = (c.try_clone().unwrap(), String::new());
+                let mut r = BufReader::new(c);
+                while h.load(SeqCst) != 1 && matches!(r.read_line(&mut l), Ok(n) if n > 0) {
+                    let ans = match h.load(SeqCst) {
+                        0 => serde_json::json!({"pos": [1000, 1, 2, 3, 4, 5], "load": [0, 0, 0, 0, 0, 200], "hold": true, "hold_id": 7, "age": 0.02}),
+                        1 => break,
+                        _ => serde_json::json!({"pos": [1000, 1, 2, 3, 4, 5], "hold": true, "age": 1.5}),
+                    };
+                    writeln!(w, "{ans}").unwrap();
+                    l.clear();
+                }
+            }
+        });
+        let live = Arc::new(Live::default());
+        let l = live.clone();
+        std::thread::spawn(move || read_states(&l, &addr));
+        let sees = |up: bool| {
+            let t = std::time::Instant::now();
+            let ok = || {
+                let (q, j) = (live.state_at(now()), *live.jaw.lock().unwrap());
+                live.state_ok.load(SeqCst) == up && if up { q.is_some_and(|q| q[0] == 1000.0) && j.id == Some(7) } else { q.is_none() && j.bites.is_none() && j.id.is_none() }
+            };
+            while !ok() && t.elapsed().as_secs() < 20 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            ok()
+        };
+        assert!(sees(true));
+        for down in [1, 2] {
+            how.store(down, SeqCst);
+            assert!(sees(false), "{down}: 옛 관절값 {:?} {:?}", live.state_at(now()), live.jaw.lock().unwrap());
+            how.store(0, SeqCst);
+            assert!(sees(true), "{down}: 다시 이어지지 않음");
+        }
+    }
+
+    /// 관절값은 받은 두 값 사이에서만 보간하고, 끊긴 틈과 끝에서 먼 때는 모른다
+    #[test]
+    fn joints_are_known_only_near_a_reading() {
+        let l = Live::default();
+        l.states.lock().unwrap().extend([(10.0, vec![0.0]), (10.1, vec![10.0]), (12.0, vec![50.0])]);
+        let at = |t: f64| l.state_at(t).map(|q| q[0].round());
+        assert_eq!([9.8, 10.05, 10.1, 12.0, 12.2].map(at), [Some(0.0), Some(5.0), Some(10.0), Some(50.0), Some(50.0)]);
+        assert_eq!([9.0, 11.0, 12.5].map(at), [None; 3]);
     }
 }

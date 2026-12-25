@@ -7,6 +7,16 @@ use std::collections::BTreeMap;
 /// 이보다 느리면 멈춘 것(가장 빠른 관절, rad/s)
 const MOVE: f64 = 0.05;
 
+/// 모든 멈춤의 지연에서 분위수 p. 끝내 지도에 못 들어간 멈춤은 끝없이 늦은 것이다: 빼면 느린 판이 빨라 보인다
+fn quantile(seen: impl Iterator<Item = f64>, missed: usize, p: f64) -> f64 {
+    let mut v: Vec<f64> = seen.chain(std::iter::repeat_n(f64::INFINITY, missed)).collect();
+    v.sort_by(f64::total_cmp);
+    v.get(((v.len() as f64 - 1.0) * p).round() as usize).copied().unwrap_or(f64::NAN)
+}
+fn secs(x: f64) -> String {
+    if x.is_infinite() { "never".into() } else { format!("{x:.2} s") }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 3 {
@@ -77,12 +87,24 @@ fn main() {
             println!("  stop {:7.2} s, {:4.1} s long: {:.2} s (photo {:.2}, queue {:.2}, segmentation {:.2}, before map {:.2}, map and view {:.2})", s - js[0].0, e - s, rows.last().unwrap()[0], rows.last().unwrap()[1], rows.last().unwrap()[2], rows.last().unwrap()[3], rows.last().unwrap()[4], rows.last().unwrap()[5]);
         }
     }
-    let q = |k: usize, p: f64| {
-        let mut v: Vec<f64> = rows.iter().map(|r| r[k]).collect();
-        v.sort_by(f64::total_cmp);
-        v.get(((v.len() as f64 - 1.0) * p).round() as usize).copied().unwrap_or(f64::NAN)
-    };
+    let q = |p: f64| secs(quantile(rows.iter().map(|r| r[0]), missed, p));
     let mean = |k: usize| rows.iter().map(|r| r[k]).sum::<f64>() / rows.len().max(1) as f64;
-    println!("{} stops of {still} s and more, {missed} without a map; stop to viewer: median {:.2} s, 90 % {:.2}, longest {:.2}, mean {:.2}", rows.len() + missed, q(0, 0.5), q(0, 0.9), q(0, 1.0), mean(0));
-    println!("mean shares: photo after the stop {:.2} s, queue {:.2}, segmentation {:.2}, before the map {:.2}, map and view {:.2}; photos segmented {}", mean(1), mean(2), mean(3), mean(4), mean(5), log.get("seg").map_or(0, Vec::len));
+    println!("{} stops of {still} s and more, {missed} without a map; stop to viewer over all of them: median {}, 90 % {}, longest {}", rows.len() + missed, q(0.5), q(0.9), q(1.0));
+    println!("the {} that were mapped: longest {}, mean {:.2} s", rows.len(), secs(quantile(rows.iter().map(|r| r[0]), 0, 1.0)), mean(0));
+    println!("mean shares of these: photo after the stop {:.2} s, queue {:.2}, segmentation {:.2}, before the map {:.2}, map and view {:.2}; photos segmented {}", mean(1), mean(2), mean(3), mean(4), mean(5), log.get("seg").map_or(0, Vec::len));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 지도에 못 들어간 멈춤이 늘면 분위수는 늦어진다. 빼고 세면 가장 느린 것을 놓친 판이 더 빨라 보인다
+    #[test]
+    fn a_stop_that_never_reached_the_map_counts_as_the_slowest() {
+        let seen = || [4.0, 1.0, 3.0, 2.0].into_iter();
+        assert_eq!([0.5, 1.0].map(|p| quantile(seen(), 0, p)), [3.0, 4.0]);
+        assert_eq!([0.5, 0.75, 0.9].map(|p| quantile(seen(), 3, p)), [4.0, f64::INFINITY, f64::INFINITY]);
+        assert_eq!((secs(quantile(seen(), 3, 1.0)), secs(1.0)), ("never".into(), "1.00 s".into()));
+        assert!(quantile(std::iter::empty(), 0, 0.5).is_nan());
+    }
 }

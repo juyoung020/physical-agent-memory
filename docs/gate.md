@@ -13,7 +13,7 @@ ONDEVICE_MODELS=C:/ondevice/models BIN=<build>/release arm/gate.sh desk
 Run it with the GPU otherwise idle: with the GPU shared, the object numbers move.
 
 **Pass rule** (compared with the baseline table below, per scene and depth). The baseline numbers are in `arm/gate_baseline.tsv` (`BASE=` picks another file).
-`arm/gate.sh` prints one `REGRESSED` line per row that breaks a rule and one `FAIL` line per scan or depth without results, and then exits 1; with every row passing it exits 0:
+`arm/gate.sh` prints one `REGRESSED` line per row that breaks a rule one `FAIL` line per scan or depth without results and one `NO BASELINE` line per row the baseline table does not have, and then exits 1; with every row passing it exits 0:
 
 | check | requirement |
 |---|---|
@@ -74,4 +74,4 @@ Allow ±1 on names.
 
 `found` pairs a record with any true object within 8 cm, so a second record of a neighbour can stand in for a missing object; these counts do not have that gap. With `--dets <file>` (`PAM_DETS`, [identity.md](identity.md#an-object-standing-on-a-flat-one)) each merged pair also says how its points came in: one mask over both, a mask that joined the wrong record, or a merge of two records.
 
-Scenes for this: `on_book` (things of one colour on a book, a phone, a box, a sheet of paper), `touch_a` and `touch_b` (pairs side by side and on top of each other; kept out of tuning).
+Scenes for this: `on_book` (things of one colour on a book, a phone, a box, a sheet of paper), `touch_a` and `touch_b` (pairs side by side and on top of each other; kept out of tuning). They have no row in the baseline table: read their numbers from the printed table, the gate itself ends with `NO BASELINE` for them.

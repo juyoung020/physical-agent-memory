@@ -406,6 +406,11 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm live` lets the map save before it stops when the arm or camera reader ends.
 - `pam-arm view --out` no longer erases a folder it did not make.
 - `pam-arm camera` takes the camera back after it was unplugged instead of ending. Tried with a stand-in camera only.
+- When the servo server is cut off or the servos stop answering, the live map no longer places new photos with the last known joints or keeps the grasp; it says so and connects again by itself (`docs/real-arm.md`).
+- `pam-arm rl bench` refuses scene paths that do not exist, unknown options and two weights files of one name, which it left out or added up without a word, and names the maps without anything to grasp.
+- `pam-arm rl bench --choose` judges the chosen grasp in worlds that did not take part in the choice (`docs/rl.md`).
+- `delaybench` counts a stop that never reached the map as the slowest one; it was left out, so a slower run could look faster (`docs/delay.md`).
+- `arm/gate.sh` fails a scene that has no baseline; it used to pass (`docs/gate.md`).
 - Cables on the map no longer stop `pam-arm rl on pick` and `pam-arm seq`: they bend out of the way, so they are left out of the collision check and of the physics that chooses a grasp.
 - `push` in `pam-arm seq` may touch everything that lies in its way, not only the nearest object, so a tube with a cable over it can be pushed aside.
 - `pam-arm seq` knows how a thin-walled object such as a roll of tape hangs in the jaws even when the map draws its wall too thick, and no longer refuses free places because it would lean.

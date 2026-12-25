@@ -1741,6 +1741,38 @@ mod tests {
         assert!(kept > 1e3 * HOME_ROOM - 0.5 && direct < kept, "{kept} {direct}");
     }
 
+    /// 계획 여럿을 물리에서 해 보면 되는 첫 것이 뽑히고, 옆 물체를 미는 것과 놓을 자리가 틀린 것은 까닭과 함께 떨어진다
+    #[test]
+    fn physics_picks_the_first_plan_that_carries_cleanly() {
+        let xml = crate::calib::real_xml();
+        let dir = std::env::temp_dir().join(format!("pam_carries_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene = |n: &str, more: &str| {
+            let f = dir.join(n);
+            std::fs::write(&f, format!("box 0.24 0.0 0.0 0.04 0.03 0.05 200 40 40\n{more}")).unwrap();
+            (crate::rl::map(&f).unwrap(), f)
+        };
+        let (alone, file) = scene("alone.txt", "");
+        let id = alone[0].id;
+        let (to, wrong) = ([0.24, 0.12], [0.24, -0.12]);
+        let plan = |to| { let (why, w) = try_plan(&file, id, to, &xml); assert!(why.is_none(), "{why:?}"); w.unwrap() };
+        let (good, bad) = (plan(to), plan(wrong));
+        let ask = |ways: &[Vec<Way>], objs: &[Obj]| crate::trial::first_that_carries(ways, objs, id, &REST, to, &xml);
+        assert_eq!(ask(&[bad.clone(), good.clone(), good.clone()], &alone), Ok(1));
+        let e = ask(&[bad], &alone).unwrap_err();
+        assert!(e.contains("beside the goal"), "{e}");
+        // 놓을 자리에 다른 물체가 서 있다: 계획은 모르지만 물리는 밀린 것을 본다
+        let (two, _) = scene("two.txt", "box 0.24 0.12 0.0 0.04 0.04 0.05 40 40 200\n");
+        let e = ask(&[good], &two).unwrap_err();
+        assert!(e.contains("it pushes O"), "{e}");
+        // 양옆에 10 mm 떨어져 선 낮은 판자: 모든 계획이 팔 모형으로는 닿지만 물리에서는 아무것도 밀지 않는 길이 있다. `move` 가 그것을 고른다
+        let (_, tight) = scene("tight.txt", "box 0.24 0.04 0 0.20 0.03 0.03 40 40 200\nbox 0.24 -0.04 0 0.20 0.03 0.03 40 200 40\n");
+        let v: Vec<String> = ["move", &format!("O{id}"), "--to", "240", "120", "--mem", &tight.to_string_lossy(), "--arm", "127.0.0.1:1"].map(String::from).into();
+        let r = job(&v, &xml, Path::new("."), After { ways: true, ..Default::default() }, &mut vec![], false, 0).unwrap_or_else(|e| panic!("{e}"));
+        assert!(r["physics"].as_str().is_some_and(|p| p.contains("without pushing")), "{r}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// 놓은 자리가 화면에 다 들어온다: HOVER 로는 반이 화면 밖이던 테이프 자리도
     #[test]
     fn looks_at_the_place_it_put_the_object() {
