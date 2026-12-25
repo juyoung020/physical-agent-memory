@@ -1,9 +1,16 @@
 # pam-physics
 
-A batch physics engine for the SO-101 digital twin: a hand-written C++/CUDA port of the parts of MuJoCo 4.0.1 that the arm, the desk and convex objects need, plus path checks with a C ABI.
+Physics for the SO-101 digital twin, with a C ABI:
+
+- **World simulation** (`src/sim.cpp`): one scene stepped by the original MuJoCo 4.0.1 `mj_step`. Everything in `pam-arm` that needs physics uses this.
+- **Ported engine** (`src/engine*.h`): a hand-written C++/CUDA port of the parts of MuJoCo that the arm, the desk and convex objects need. It runs the GPU batch and, on the CPU, the kinematics and the short rollout of the planner (`src/plan.cpp`). In this repository only `pp_check` and `pp_bench` run the GPU batch.
+- **Path checks, water particles, convex decomposition**: sections below.
+
+## Ported engine
 
 - Model: compiled on the host by MuJoCo C (`mj_loadXML`, the same `~/skillarm/third_party/mujoco` as skillarm); the engine reads the `mjModel` arrays as they are (`src/host.cpp`).
-- Engine: one source (`src/engine*.h`) built at two precisions — the CPU reference (`CpuWorld`, FP64, bit-identical to MuJoCo) and the GPU batch (`Batch`, FP32, N steps in one kernel launch).
+- Engine: one source (`src/engine*.h`) built at two precisions — the CPU reference (`CpuWorld`, FP64, bit-identical to MuJoCo with its dense Jacobian, which MuJoCo picks by itself below 60 degrees of freedom: up to 8 free objects with the arm) and the GPU batch (`Batch`, FP32, N steps in one kernel launch).
+- Models it cannot run are refused when they are loaded. More than 256 candidate piece pairs between two bodies, or more contacts than the capacity, are dropped and counted (`C_OVERFLOW`).
 - Supported: kinematics, CRB, RNE, joint damping/springs, position actuators (kp/kv/ctrlrange/forcerange), dof friction loss, joint limits, islands, Newton (dense Jacobian, pyramidal/elliptic cones), Euler and implicitfast.
 - Collision and contact (stage C2, `src/engine_collision.h`): broad phase (SAP), body and geom filters, contact parameters, and the narrow phase for every pair of plane, sphere, capsule, ellipsoid, cylinder, box and convex mesh — primitives and boxes in `src/collide_prim.h`, convex pairs by GJK, EPA and multi-contact face clipping in `src/collide_convex.h` / `src/collide_gjk.h`. On the CPU the contact scenarios `tests/scen/c2_*.txt` (dropped and tumbling cube, arm pressing the desk, arm pushing a cube and a can; 500-1600 steps) match MuJoCo bit for bit. CPU step with the cube resting on the desk: 6.5 µs (MuJoCo C 7.1 µs, `pp_bench`). The GPU batch runs the same code in FP32 and reports the same contact counts in these scenarios.
 
@@ -39,7 +46,7 @@ The header also has a pick planner (`pp_plan`) and a push planner (`pp_push`), w
 
 ## World simulation (C ABI)
 
-Header `include/pamphys/sim.h`: one MJCF scene stepped on the CPU path (FP64), bit-identical to MuJoCo `mj_step`. Exported by `libpamplan.so` / `pamplan.dll` and the static library `pamcpu`.
+Header `include/pamphys/sim.h`: one MJCF scene stepped by MuJoCo `mj_step` (FP64). Exported by `libpamplan.so` / `pamplan.dll` and the static library `pamcpu`.
 
 ```c
 char err[1000];
@@ -51,18 +58,46 @@ pp_world_body_pose(w, mug, pos, quat);                           // quat = w x y
 pp_world_destroy(w);
 ```
 
-- Load: `pp_world_load(path)` or `pp_world_load_string(xml, dir)`; `dir` is the base folder for relative `include` and `meshdir` (the so101 model folder), other files are read from disk. Unsupported model features are reported in `err`.
+- Load: `pp_world_load(path)` or `pp_world_load_string(xml, dir)`; `dir` is the base folder for relative `include` and `meshdir` (the so101 model folder), other files are read from disk. Models with state that `pp_world_set_state` cannot restore (actuator activations, mocap, plugins, delays, flex, sleep) are refused, with the reason in `err`.
 - Scene MJCF: `<include file="so101_task_robot.xml"/>`, the options `timestep 0.002`, `implicitfast`, `elliptic`, `impratio 15`, a desk plane at `z = -0.015`, and each scanned object as a body with a `freejoint` and a `mesh` geom (`<mesh vertex="..."/>` inline or an OBJ file; MuJoCo uses its convex hull). Arm geoms collide with the desk and objects.
-- Copy: `pp_world_copy(w)` opens another world of the same model (initial state) without parsing the XML again. Copies share one read-only model, about 60 MB with the arm meshes; each has its own state, about 1 MB, and its own dof frictionloss. Worlds run on separate threads.
+- Copy: `pp_world_copy(w)` opens another world of the same model (initial state) without parsing the XML again. Copies share one read-only model, about 60 MB with the arm meshes; each has its own `mjData` (about 1 MB) and its own dof frictionloss (a shallow copy of the `mjModel` struct with that one pointer changed). Worlds run on separate threads.
 - Scaled copy: `pp_world_copy_scaled(w, n, field, id, k)` opens a world whose model values are multiplied by `k[i]`: body mass (inertia with it), geom sliding friction, position-actuator kp (gain and bias), dof frictionloss, actuator force range. The constants that depend on mass (`mj_setConst`) are recomputed; with every `k` = 1 the world steps bit-identically to `pp_world_copy`. `plan pick`'s perturbation gate builds its worlds this way ([docs/sim.md](../docs/sim.md#perturbation-gate)).
 - State: `pp_world_set_state(qpos, qvel, ctrl)` (NULL keeps), `pp_world_set_applied(qfrc)` (external generalized forces, nv values, added every step until changed or reset), `pp_world_reset`, `pp_world_qpos/qvel/ctrl` (copy out, return the count), `pp_world_time`, `pp_world_size` (nq, nv, nu, nbody, ngeom, njnt), `pp_world_joint_qposadr/dofadr` (free joint: 7 qpos = position + quaternion, 6 dof).
 - Contacts of the last forward pass: `pp_world_ncon`, `pp_world_contact(i, geom[2], dist, pos, normal)`. Poses after `pp_world_step` are those of the last forward pass (before the final integration), as in MuJoCo; call `pp_world_forward` for the current state.
-- Capacity: 4 contacts per geom, at least 256; an overflow counts as a warning in the `pp_world_step` return value.
-- Check: `pp_world_check <so101 dir> [out dir]` builds arm + desk + a mug-like convex mesh (cup with a handle) as an MJCF string, plans a top grasp with `pp_plan`, drives the arm through start → above → down → close → lift with the waypoints as position targets, and compares `qpos`, `qvel`, every body pose and every contact with `mj_step` bit for bit after every 10 steps. With an out dir it also writes `mug.xml` / `mug.txt` for `pp_check` (all arrays, CPU and GPU).
+- Memory: contacts and constraints live in MuJoCo's arena. When a step runs out of it (many concave objects inside each other), the world gets a four times larger one, up to 1 GB, and repeats the step from the same state.
+- Errors: a MuJoCo error does not end the process. That world goes back to its initial state and the next `pp_world_step` returns more than 0, as it does when the state becomes NaN; throw such a run away. The first 20 messages go to stderr and nothing is written to `MUJOCO_LOG.TXT`. The error handler is installed for the whole process; MuJoCo calls made elsewhere still reach the handler that was there before.
+- `pp_world_guard` checks the memory growth, the NaN report and eight threads with different frictionloss.
+- Check: `pp_world_check <so101 dir> [out dir]` builds arm + desk + a mug-like convex mesh (cup with a handle) as an MJCF string, plans a top grasp with `pp_plan`, drives the arm through start → above → down → close → lift with the waypoints as position targets, and compares `qpos`, `qvel`, every body pose and every contact with a plain `mj_step` loop bit for bit after every 10 steps (the C ABI adds nothing to the result). With an out dir it also writes `mug.xml` / `mug.txt` for `pp_check` (all arrays, CPU and GPU).
 
 | scene | steps | mug lifted | vs `mj_step` (205 checkpoints) | `pp_check` CPU, all arrays | GPU FP32 max qpos error |
 |---|---|---|---|---|---|
 | arm + desk + mug, grasp and lift | 2050 | 47.9 mm | bit-identical | 0 | 3.5e-7 |
+
+### `mj_step` and the ported engine
+
+The world simulation ran on the ported engine until 2026-12-25. Same inputs to both (CPU, FP64, Ryzen 5 5600X):
+
+| | result |
+|---|---|
+| Collision, 59 694 touching random poses of box and mesh pairs from three scenes | 0 differences |
+| 5 objects still, thrown, stacked, piled, 2500 steps each | bit-identical |
+| 25 recorded picks in maps of the real desk, 9–21 objects | last bits differ from step 1; after 2 s at most 0.002 mm, at the end more than 1 mm in 4 runs (at most 11.6 mm) |
+| the same 25 against `mj_step` with `jacobian="dense"` | the same differences: the port equals MuJoCo's dense path, and MuJoCo itself switches to the sparse path at 60 degrees of freedom |
+| `rl bench`, 70 scenes × 6 | 294 of 420 with both, every run the same |
+
+CPU time per step with the objects at rest, both engines in turn, median (the computer was busy with other work, so only the ratio counts):
+
+| objects | port | `mj_step` | median ratio | world copy, port / `mj_step` | memory per world, port / `mj_step` |
+|---|---|---|---|---|---|
+| 0 | 7.5 µs | 11.2 µs | 1.48 | 0.12 / 0.10 ms | 0.8 / 0.8 MB |
+| 1 | 17.7 µs | 22.6 µs | 1.26 | 0.14 / 0.10 ms | 0.9 / 0.9 MB |
+| 5 | 70.7 µs | 87.5 µs | 1.23 | 0.30 / 0.09 ms | 1.9 / 1.0 MB |
+| 9 | 139 µs | 159 µs | 1.15 | 0.56 / 0.10 ms | 3.9 / 1.0 MB |
+| 13 | 205 µs | 209 µs | 1.02 | 1.0 / 0.08 ms | 5.7 / 1.1 MB |
+| 20 | 494 µs | 390 µs | 0.79 | 1.8 / 0.10 ms | 11.6 / 1.3 MB |
+| 40 | 1569 µs | 778 µs | 0.47 | 25 / 0.13 ms | 38.7 / 1.7 MB |
+
+With eight worlds on eight threads the ratio is 1.83, 1.25, 1.36, 1.22, 0.99, 0.72 and 0.43. The objects come from one map of the real desk (18 objects); 20 and 40 repeat them beside it.
 
 ### Linking from Rust
 
@@ -115,7 +150,7 @@ pp_pieces_free(p);
 - Points of a piece: the mesh triangles clipped to its surface voxels plus the corners of its inside voxels, reduced to the support points in 102 directions. MuJoCo builds the hull.
 - PAM (`arm/src/phys.rs`): voxel 2 mm (or the long side / 128), allowance 4 mm, at most 64 pieces, in the mesh's own frame before placement; cached in `data/hull/<hash>.bin` (hash of the mesh and the settings). `arm/scenes/pick.txt`: crayon box 2 pieces, cereal box 9, triceratops 11, tape roll 8, blue mug 43; the five take 2.4 s on first use.
 
-Check on that scene (`pp_check`, arm + desk + the five objects, rim grasp of the mug and lift, objects dropped from 2 mm, 3700 steps, GPU state re-seeded at each of 8 checkpoints) and speed (`pp_bench`, 1000 steps, GPU shared with another job):
+Check on that scene (`pp_check`, arm + desk + the five objects, rim grasp of the mug and lift, objects dropped from 2 mm, 3700 steps, GPU state re-seeded at each of 8 checkpoints) and speed (`pp_bench`, 1000 steps, ported engine, GPU shared with another job):
 
 | | value |
 |---|---|

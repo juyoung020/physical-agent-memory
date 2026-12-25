@@ -16,13 +16,10 @@ class HostModel {
   explicit HostModel(const mjModel* m);
   const GModelT<double>& g() const { return g_; }
   const mjModel* mj() const { return m_; }
-  // 자유도 정지 마찰을 mjModel 대신 v (nv 칸)에서 읽는다: 모델을 함께 쓰는 세계마다 다른 값
-  void use_frictionloss(const double* v) { g_.dof_frictionloss = v; }
 
  private:
   const mjModel* m_;
   GModelT<double> g_{};
-  std::vector<int> exclude_;
 };
 
 struct BatchOptions {

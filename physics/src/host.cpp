@@ -29,7 +29,18 @@ HostModel::HostModel(const mjModel* m) : m_(m) {
   if (m->opt.noslip_iterations) throw std::runtime_error("noslip 미지원");
   if (m->neq || m->ntendon || m->nflex || m->npair || m->na || m->nmocap)
     throw std::runtime_error("equality/tendon/flex/pair/act/mocap 미지원");
-  if (m->opt.enableflags & (mjENBL_SLEEP | mjENBL_OVERRIDE)) throw std::runtime_error("sleep/override 미지원");
+  if (m->opt.enableflags & (mjENBL_SLEEP | mjENBL_OVERRIDE | mjENBL_DIAGEXACT | mjENBL_SPECULATIVE))
+    throw std::runtime_error("sleep/override/diagexact/speculative 미지원");
+  if (m->opt.disableflags & mjDSBL_NATIVECCD) throw std::runtime_error("nativeccd 끄기 미지원");
+  if (m->opt.disableactuator) throw std::runtime_error("구동기 묶음 끄기 미지원");
+  if (m->flg_surfacevel || m->nhistory) throw std::runtime_error("surfacevel/delay 미지원");
+  for (int i = 0; i < m->ngeom; i++) {
+    if (m->geom_adhesion[i]) throw std::runtime_error("adhesion 미지원");
+    if ((m->geom_type[i] == mjGEOM_HFIELD || m->geom_type[i] == mjGEOM_SDF) && (m->geom_contype[i] || m->geom_conaffinity[i]))
+      throw std::runtime_error("hfield/sdf 충돌 미지원");
+  }
+  for (int i = 0; i < m->nv * mjNPOLY; i++)
+    if (m->dof_dampingpoly[i]) throw std::runtime_error("dampingpoly 미지원");
   if (m->opt.density || m->opt.viscosity) throw std::runtime_error("유체 힘 미지원");
   for (int i = 0; i < m->nu; i++) {
     if (m->actuator_trntype[i] != mjTRN_JOINT || m->actuator_dyntype[i] != mjDYN_NONE ||
@@ -39,6 +50,9 @@ HostModel::HostModel(const mjModel* m) : m_(m) {
     if (m->jnt_type[j] != mjJNT_HINGE && m->jnt_type[j] != mjJNT_SLIDE) throw std::runtime_error("구동기 관절: hinge/slide 만");
     if (m->actuator_damping[i] || m->actuator_armature[i]) throw std::runtime_error("구동기 damping/armature 미지원");
   }
+  for (int j = 0; j < m->njnt; j++)
+    if (m->jnt_actfrclimited[j] || m->jnt_springyield[j] || m->jnt_stiffnesspoly[mjNPOLY * j] || m->jnt_stiffnesspoly[mjNPOLY * j + 1])
+      throw std::runtime_error("actuatorfrcrange/springyield/stiffnesspoly 미지원");
   for (int j = 0; j < m->njnt; j++)
     if (m->jnt_type[j] == mjJNT_BALL || (m->jnt_type[j] == mjJNT_FREE && m->jnt_stiffness[j]))
       throw std::runtime_error("ball 관절 · free 스프링 미지원");

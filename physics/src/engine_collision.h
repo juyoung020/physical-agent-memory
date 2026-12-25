@@ -474,7 +474,9 @@ PP_HD void collision(const GModel& m, W& d, int cap) {
                              gmat(d, g2), margin + gap))
               continue;
           }
-          if (keep_pair(m, d, g1, g2) && nc < kColCand) { cand[2 * nc] = g1; cand[2 * nc + 1] = g2; nc++; }
+          if (!keep_pair(m, d, g1, g2)) continue;
+          if (nc >= kColCand) { d.cnt[C_OVERFLOW]++; continue; }
+          cand[2 * nc] = g1; cand[2 * nc + 1] = g2; nc++;
         }
       }
     }

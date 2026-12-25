@@ -1,4 +1,4 @@
-/* pam-physics 세계 C ABI: MJCF 장면 하나를 CPU 경로(FP64, MuJoCo mj_step 과 비트 단위로 같음)로 돌린다.
+/* pam-physics 세계 C ABI: MJCF 장면 하나를 원본 MuJoCo 의 mj_step 으로 돌린다(FP64).
  * 순서: pp_world_load / pp_world_load_string → (pp_world_set_* · pp_world_step · 읽기) 반복 → pp_world_destroy.
  * 장면: 팔(so101_task_robot.xml 을 include) + 책상 평면 + 물체마다 freejoint 몸체와 mesh geom (MuJoCo 가 볼록 껍질로 만든다).
  * 단위: m, rad, s. 쿼터니언은 (w x y z). 스레드: 세계 하나는 한 스레드에서 (세계끼리는 따로 돌려도 된다). */
@@ -37,7 +37,8 @@ int pp_world_joint_dofadr(const pp_world* w, int joint);
 void pp_world_reset(pp_world* w);
 /* 상태 쓰기 (NULL 이면 그대로). qpos nq 칸, qvel nv 칸, ctrl nu 칸 */
 void pp_world_set_state(pp_world* w, const double* qpos, const double* qvel, const double* ctrl);
-/* ctrl(NULL 이면 그대로)을 넣고 nstep 단계 (mj_step 과 같음). 반환: 그동안 늘어난 경고 수 (0 = 정상) */
+/* ctrl(NULL 이면 그대로)을 넣고 nstep 단계 (mj_step 과 같음). 반환: 그동안(그 앞의 forward 포함) 난 MuJoCo 경고 수 (0 = 정상).
+ * 상태가 깨지거나 오류가 나면 이 세계는 처음 상태로 돌아가고 0 이 아닌 값을 준다: 그 판은 버릴 것 */
 int pp_world_step(pp_world* w, const double* ctrl, int nstep);
 /* 현재 상태로 위치 · 접촉 · 힘을 다시 계산 (mj_forward 와 같음). step 뒤 자세는 적분 전 값이므로 최신 자세가 필요하면 부른다 */
 void pp_world_forward(pp_world* w);

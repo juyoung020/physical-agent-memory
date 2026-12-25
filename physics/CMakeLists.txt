@@ -86,6 +86,8 @@ add_executable(pp_push_test tools/push_test.cpp)
 target_link_libraries(pp_push_test pamplan)
 add_executable(pp_world_check tools/world_check.cpp)
 target_link_libraries(pp_world_check pamcpu)
+add_executable(pp_world_guard tools/world_guard.cpp)
+target_link_libraries(pp_world_guard pamcpu)
 
 # 윈도우: mujoco.dll 을 실행 파일 옆에 둔다
 if(WIN32)

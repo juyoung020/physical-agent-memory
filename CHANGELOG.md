@@ -189,6 +189,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Changed
 - `pam-arm objects` answers in a few hundredths of a second instead of about two: it reads the gripper opening from the cache and no longer loads the arm meshes.
+- The physics of every simulation is stepped by the original MuJoCo `mj_step` instead of the ported engine. `rl bench` gives the same result in every run; a step is slower with few objects (1.26 times with one) and faster from about 13 on (half the time with 40). A MuJoCo error resets that one world instead of ending the program (`physics/README.md`).
 - `pam-arm seq` works better on a cluttered desk: a grasp is chosen by trying it with the objects around it up to the point where the object stands at its goal, and a blocked way is taken higher or with the arm folded in.
 - `pam-arm rl on pick` asks the physics before it refuses because of a contact or the distance, and picks when nothing else gets moved.
 - `pam-arm move` runs its best plans in the physics when all of them touch something on the map, and takes one that pushes nothing.
