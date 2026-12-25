@@ -8,7 +8,7 @@
 //!   (사전값 = 지금 모델, 사후 최대(MAP) 레벤버그–마쿼트, 처음에 지연 격자). 데이터로 정해지지 않는 방향은 사전값에 머문다.
 //! - `check <기록>...`: 로봇 MJCF 값만 쓴 모델과 지금 모델(arm/calib/so101_dyn.json)의 관절 RMSE · 멈춤 중 흐름(creep).
 //! - `synth [폴더]`: 알려진 매개변수로 만든 시뮬 기록에서 매개변수를 되찾는지(맞추개 검증).
-//! - `send <plan.json> [--arm host:port]`: 들뜸 프로그램을 물리로 다시 검사하고, 팔이 쉬는 자세(관절마다 40 틱 안)일 때만 동작 포트로 보낸다(실물 · 쌍둥이). 답(기록 경로 trace 포함)을 찍는다.
+//! - `send <plan.json> [--arm host:port]`: 들뜸 프로그램을 물리로 다시 검사하고, 팔이 쉬는 자세(관절마다 40 틱 안)일 때만 동작 포트로 보낸다(쌍둥이, 실물은 `--go` 가 있을 때만). 답(기록 경로 trace 포함)을 찍는다.
 use crate::drive::{r1, r2};
 use crate::dynamics::{Dyn, JointDyn, KEYS, REG, REG_LIMITED, ServoSim};
 use crate::{motion, phys, source};
@@ -23,7 +23,7 @@ pub const HELP: &str = "pam-arm sysid record-plan [--out <json>]   (기본 data/
 pam-arm sysid fit <기록.jsonl>... [--out <json>]   (기본 arm/calib/so101_dyn.json)
 pam-arm sysid check <기록.jsonl>... [--dyn <json>] [--held <g>] [--csv <표>]   (로봇 MJCF 값 모델과 지금 모델(또는 --dyn 파일)의 RMSE, 읽은 줄마다 표. --held = 쥔 물체의 무게, 집게가 닫거나 쥔 동안 실린다)
 pam-arm sysid synth [<폴더>]   (기본 data/sysid/synth: 시뮬 기록 + 되찾기 표)
-pam-arm sysid send <plan.json> [--arm host:port]   (실물 팔(기본 127.0.0.1:7755) 또는 쌍둥이: 물리 검사 · 쉬는 자세 확인 뒤 동작 포트로, 실물은 사용자 확인 뒤에만)";
+pam-arm sysid send <plan.json> [--arm host:port] [--go]   (실물 팔(기본 127.0.0.1:7755) 또는 쌍둥이: 물리 검사 · 쉬는 자세 확인 뒤 동작 포트로. 실물은 --go 없으면 검사만. 책상 위 물체는 보지 않으니 치우고 보낸다)";
 
 /// 틱 → 각(rad)
 const TICK: f64 = std::f64::consts::TAU / 4096.0;
@@ -709,6 +709,36 @@ const STOP_LOAD_FRAC: f64 = 0.45;
 /// 팔 몸체 원점의 책상 위 높이 하한(m)
 const MIN_CLEAR: f64 = 0.06;
 
+/// 쉬는 자세 가까이(관절마다 틱): 집게가 책상에 놓여 있는 쉬는 자세를 떠나고 닿는 동안의 책상 접촉은 부딪힘이 아니다
+const NEAR_REST: f64 = 60.0;
+
+/// 쉬는 자세 밖에서 책상에 닿은 시각(s). 키 번호가 아니라 그때의 팔 자세로 가른다: 키가 셋뿐인 프로그램도 가운데가 책상을 누르면 걸린다
+fn desk_hits(b: &Bench, tr: &Trace, rp: &Replay) -> Vec<f64> {
+    let rest = b.model(&source::REST);
+    let at_rest = |t: f64| {
+        let i = tr.rows.partition_point(|r| r.tr < t).min(tr.rows.len() - 1);
+        rp.q[i].is_some_and(|q| (0..5).all(|k| (q[k] - rest[k]).abs() < NEAR_REST * TICK))
+    };
+    rp.desk_hit.iter().copied().filter(|&t| !at_rest(t)).collect()
+}
+
+/// 프로그램의 키들 [[초, [틱 6]], …]. 못 읽는 키 · 늘지 않는 시각은 오류(빼고 보내면 검사하지 않은 다른 길이 된다)
+fn plan_keys(plan: &Value) -> Result<Vec<(f64, [f64; 6])>, String> {
+    let ks = plan["keys"].as_array().ok_or("no keys")?;
+    let keys: Vec<(f64, [f64; 6])> = ks
+        .iter()
+        .enumerate()
+        .map(|(i, k)| k.get(0).and_then(Value::as_f64).zip(k.get(1).and_then(arr6)).ok_or_else(|| format!("key {i} is not [seconds, [6 ticks]]: {k}")))
+        .collect::<Result<_, _>>()?;
+    if let Some(i) = (0..keys.len()).find(|&i| keys[i].0 <= if i == 0 { 0.0 } else { keys[i - 1].0 }) {
+        return Err(format!("key {i}: its time {} s is not after the one before", keys[i].0));
+    }
+    if keys.len() < 2 || keys[0].1 != source::REST || keys[keys.len() - 1].1 != source::REST {
+        return Err(format!("the plan must start and end at the rest pose {:?}", source::REST));
+    }
+    Ok(keys)
+}
+
 /// 프로그램을 물리로 돌려 본 검사: 책상 접촉 · 자기 충돌 · 높이 · 추종 오차 · 힘. 반환 (통과, 보고)
 fn check_plan(b: &Bench, keys: &[(f64, [f64; 6])]) -> Result<(bool, Value), String> {
     let d = b.current()?;
@@ -734,9 +764,7 @@ fn check_plan(b: &Bench, keys: &[(f64, [f64; 6])]) -> Result<(bool, Value), Stri
     let rest_pairs = self_contacts(b, &d, &[b.model(&source::REST)])?;
     let selfc = self_contacts(b, &d, &poses[1..poses.len().saturating_sub(1)])?;
     let err_ticks = err.map(|e| e / TICK);
-    // 쉬는 자세는 책상 · 자기 몸에 기대어 있다: 쉬는 자세와 잇는 구간(처음 두 키까지 · 마지막 두 키부터) 밖에서만 본다
-    let (t_a, t_b) = (keys.get(1).map_or(0.0, |k| k.0), keys.get(keys.len().saturating_sub(2)).map_or(0.0, |k| k.0));
-    let desk: Vec<f64> = rp.desk_hit.iter().copied().filter(|&t| t > t_a && t < t_b).collect();
+    let desk = desk_hits(b, &tr, &rp);
     let ok = desk.is_empty() && selfc.is_empty() && rp.min_clear >= MIN_CLEAR && err_ticks[..5].iter().all(|&e| e < 0.75 * STOP_ERR_TICKS) && rp.force_frac[..5].iter().all(|&f| f < STOP_LOAD_FRAC);
     let rep = json!({
         "ok": ok,
@@ -1030,14 +1058,20 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<(), String> {
             Ok(())
         }
         Some("send") => {
+            crate::moveto::check_args(v, &["--arm", "--robot"], &["--go"])?;
+            let a = source::ArmAddr::from_args(v, source::REAL_ARM)?;
             let p = v.get(2).filter(|x| !x.starts_with("--")).map(PathBuf::from).ok_or(HELP)?;
             let plan: Value = serde_json::from_str(&std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?).map_err(|e| format!("{}: {e}", p.display()))?;
-            let keys: Vec<(f64, [f64; 6])> = plan["keys"].as_array().ok_or("keys 없음")?.iter().filter_map(|k| Some((k.get(0)?.as_f64()?, arr6(k.get(1)?)?))).collect();
+            let keys = plan_keys(&plan).map_err(|e| format!("not sent, {}: {e}", p.display()))?;
             let (ok, rep) = check_plan(&b, &keys)?;
-            if !ok || keys.first().is_none_or(|k| k.1 != source::REST) || keys.last().is_none_or(|k| k.1 != source::REST) {
-                return Err(format!("보내지 않음: 물리 검사 · 쉬는 자세에서 시작하고 끝나는지 {rep}"));
+            if !ok {
+                return Err(format!("not sent, the physics check failed: {rep}"));
             }
-            let a = crate::source::ArmAddr::from_args(v, crate::source::REAL_ARM)?;
+            if !a.may_move(v) {
+                println!("{rep}");
+                eprintln!("sysid send: checked only, the real arm ({}) moves only with --go. Clear the desk first: the check does not know the objects on it", a.motion);
+                return Ok(());
+            }
             let now = a.state()?;
             if (0..6).any(|i| (now[i] - source::REST[i]).abs() > 40.0) {
                 return Err(format!("보내지 않음: 팔이 쉬는 자세가 아님 (지금 {now:?}, 쉬는 자세 {:?})", source::REST));
@@ -1107,6 +1141,32 @@ mod tests {
         let mut z = to_z(&d);
         clamp_z(&mut z);
         assert!((from_z(&z).j[0].kp - SPACE[0].1).abs() < 1e-9);
+    }
+
+    /// 쉬는 자세 → 책상을 누르는 자세 → 쉬는 자세, 키 셋: 거절. 못 읽는 키 · 뒤로 가는 시각도 거절
+    #[test]
+    fn a_short_plan_that_presses_the_desk_is_refused() {
+        let b = Bench::new(&crate::calib::real_xml()).unwrap();
+        let rest = source::REST;
+        // 어깨를 숙이고 팔꿈치를 펴 손끝이 책상 아래로 가는 자세
+        let mut down = rest;
+        (down[1], down[2], down[3]) = (2350.0, 2250.0, 2600.0);
+        let hits = |keys: &[(f64, [f64; 6])]| check_plan(&b, keys).unwrap().1;
+        let v = hits(&[(1.0, rest), (4.0, down), (7.0, rest)]);
+        assert!(!v["desk_contact_s"].as_array().unwrap().is_empty(), "{v}");
+        let k = |t: f64, q: [f64; 6]| json!([t, q]);
+        assert!(plan_keys(&json!({"keys": [k(1.0, rest), k(4.0, down), k(7.0, rest)]})).is_ok());
+        for bad in [json!([k(1.0, rest), [4.0, [1, 2, 3]], k(7.0, rest)]), json!([k(1.0, rest), k(1.0, down), k(7.0, rest)]), json!([k(1.0, rest), k(4.0, down)]), json!([])] {
+            assert!(plan_keys(&json!({"keys": bad})).is_err(), "{bad}");
+        }
+    }
+
+    /// record-plan 이 만드는 프로그램은 그대로 통과한다(쉬는 자세를 떠나고 닿는 동안의 접촉은 부딪힘이 아님)
+    #[test]
+    fn the_excitation_program_passes_the_check() {
+        let b = Bench::new(&crate::calib::real_xml()).unwrap();
+        let (ok, rep) = check_plan(&b, &to_keys(&b, &excitation(&b))).unwrap();
+        assert!(ok, "{rep}");
     }
 
     #[test]

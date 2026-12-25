@@ -58,6 +58,12 @@ struct Rs {
     supports_device_info: unsafe extern "C" fn(P, c_int, *mut Err) -> c_int,
     get_device_info: unsafe extern "C" fn(P, c_int, *mut Err) -> *const c_char,
     pipeline_stop: unsafe extern "C" fn(P, *mut Err),
+    delete_context: unsafe extern "C" fn(P),
+    delete_pipeline: unsafe extern "C" fn(P),
+    delete_config: unsafe extern "C" fn(P),
+    delete_pipeline_profile: unsafe extern "C" fn(P),
+    delete_processing_block: unsafe extern "C" fn(P),
+    delete_frame_queue: unsafe extern "C" fn(P),
     get_error_message: unsafe extern "C" fn(Err) -> *const c_char,
     free_error: unsafe extern "C" fn(Err),
 }
@@ -139,6 +145,12 @@ impl Rs {
             supports_device_info: f!("rs2_supports_device_info"),
             get_device_info: f!("rs2_get_device_info"),
             pipeline_stop: f!("rs2_pipeline_stop"),
+            delete_context: f!("rs2_delete_context"),
+            delete_pipeline: f!("rs2_delete_pipeline"),
+            delete_config: f!("rs2_delete_config"),
+            delete_pipeline_profile: f!("rs2_delete_pipeline_profile"),
+            delete_processing_block: f!("rs2_delete_processing_block"),
+            delete_frame_queue: f!("rs2_delete_frame_queue"),
             get_error_message: f!("rs2_get_error_message"),
             free_error: f!("rs2_free_error"),
         })
@@ -174,6 +186,8 @@ pub struct Frames {
     cv: Condvar,
     /// 찍은 시각의 관절 틱을 물을 서보 상태 주소
     state: String,
+    /// 카메라가 끊긴 동안의 까닭: 사진 대신 이것을 답한다
+    down: Mutex<Option<String>>,
 }
 
 /// 마지막 사진: (찍은 시각 unix s, 받은 시각, JPEG, 깊이 mm)
@@ -210,7 +224,7 @@ fn captured(hand: f64, s: Option<Stamp>) -> f64 {
 impl Frames {
     /// addr 에서 요청을 받기 시작한다. state = 서보 상태 주소(pos_at_frame)
     pub fn serve(addr: &str, state: &str) -> Result<Arc<Frames>, String> {
-        let sh = Arc::new(Frames { last: Mutex::new(None), cv: Condvar::new(), state: state.into() });
+        let sh = Arc::new(Frames { last: Mutex::new(None), cv: Condvar::new(), state: state.into(), down: Mutex::new(None) });
         let s = sh.clone();
         crate::motion::listen(addr, move |c| s.h_frame(c))?;
         Ok(sh)
@@ -225,6 +239,13 @@ impl Frames {
         *self.last.lock().unwrap() = Some((t.unwrap_or_else(|| captured(now, stamp)), now, Arc::new(jpg), Arc::new(depth), stamp));
         self.cv.notify_all();
         Ok(())
+    }
+
+    /// 카메라가 끊김(까닭) · 다시 붙음(None). 기다리던 요청에도 바로 알린다
+    fn set_down(&self, why: Option<&str>) {
+        let _g = self.last.lock().unwrap();
+        *self.down.lock().unwrap() = why.map(String::from);
+        self.cv.notify_all();
     }
 
     /// 서보 서버에 시각 t 의 관절 틱을 묻는다
@@ -251,6 +272,10 @@ impl Frames {
         let t_req = crate::source::now();
         let mut g = self.last.lock().unwrap();
         while g.as_ref().is_none_or(|s| s.1 <= t_req) {
+            if let Some(why) = self.down.lock().unwrap().clone() {
+                let _ = writeln!(w, "{}", json!({"error": why}));
+                return;
+            }
             let (ng, to) = self.cv.wait_timeout(g, Duration::from_secs(2)).unwrap();
             g = ng;
             if to.timed_out() {
@@ -386,34 +411,104 @@ fn lib_path(v: &[String]) -> Result<String, String> {
     })
 }
 
-/// 카메라 시작: 컬러 · 깊이 W × H · FPS, 깊이를 컬러에 맞추는 처리 줄. (pipeline, (align, queue))
-fn start(rs: &Rs) -> Result<(P, (P, P)), String> {
+/// 켠 카메라 하나. 놓으면 멈추고 다 돌려준다(다시 붙을 때마다 새로 만들므로 남기지 않게)
+struct Cam<'a> {
+    rs: &'a Rs,
+    ctx: P,
+    pipe: P,
+    cfg: P,
+    prof: P,
+    align: P,
+    queue: P,
+}
+
+impl Drop for Cam<'_> {
+    fn drop(&mut self) {
+        let mut e: Err = std::ptr::null_mut();
+        let free = |p: P, f: unsafe extern "C" fn(P)| if !p.is_null() { unsafe { f(p) } };
+        if !self.prof.is_null() {
+            unsafe { (self.rs.pipeline_stop)(self.pipe, &mut e) };
+            let _ = self.rs.check(e, "rs2_pipeline_stop"); // 이미 끊긴 카메라면 오류가 난다: 풀어 주기만
+        }
+        free(self.align, self.rs.delete_processing_block);
+        free(self.queue, self.rs.delete_frame_queue);
+        free(self.prof, self.rs.delete_pipeline_profile);
+        free(self.cfg, self.rs.delete_config);
+        free(self.pipe, self.rs.delete_pipeline);
+        free(self.ctx, self.rs.delete_context);
+    }
+}
+
+/// 카메라 시작: 컬러 · 깊이 W × H · FPS, 깊이를 컬러에 맞추는 처리 줄
+fn start(rs: &Rs) -> Result<Cam<'_>, String> {
     let mut e: Err = std::ptr::null_mut();
+    let no: P = std::ptr::null_mut();
+    let mut c = Cam { rs, ctx: no, pipe: no, cfg: no, prof: no, align: no, queue: no };
     unsafe {
-        let ctx = (rs.create_context)(API_VERSION, &mut e);
+        c.ctx = (rs.create_context)(API_VERSION, &mut e);
         rs.check(e, "rs2_create_context")?;
-        let pipe = (rs.create_pipeline)(ctx, &mut e);
+        c.pipe = (rs.create_pipeline)(c.ctx, &mut e);
         rs.check(e, "rs2_create_pipeline")?;
-        let cfg = (rs.create_config)(&mut e);
+        c.cfg = (rs.create_config)(&mut e);
         rs.check(e, "rs2_create_config")?;
+        let (pipe, cfg) = (c.pipe, c.cfg);
         (rs.config_enable_stream)(cfg, STREAM_DEPTH, -1, W as c_int, H as c_int, FORMAT_Z16, FPS, &mut e);
         rs.check(e, "깊이 스트림")?;
         (rs.config_enable_stream)(cfg, STREAM_COLOR, -1, W as c_int, H as c_int, FORMAT_RGB8, FPS, &mut e);
         rs.check(e, "컬러 스트림")?;
-        (rs.pipeline_start_with_config)(pipe, cfg, &mut e);
+        c.prof = (rs.pipeline_start_with_config)(pipe, cfg, &mut e);
         rs.check(e, "camera start (is the D435 plugged in and not used by another program?)")?;
-        let align = (rs.create_align)(STREAM_COLOR, &mut e);
+        c.align = (rs.create_align)(STREAM_COLOR, &mut e);
         rs.check(e, "rs2_create_align")?;
-        let queue = (rs.create_frame_queue)(1, &mut e);
+        c.queue = (rs.create_frame_queue)(1, &mut e);
         rs.check(e, "rs2_create_frame_queue")?;
-        (rs.start_processing_queue)(align, queue, &mut e);
+        (rs.start_processing_queue)(c.align, c.queue, &mut e);
         rs.check(e, "rs2_start_processing_queue")?;
-        Ok((pipe, (align, queue)))
+        Ok(c)
+    }
+}
+
+/// 끊긴 뒤 다시 붙기까지 쉬는 시간, 맞춘 사진이 이만큼 안 오면 끊긴 것으로 봄
+const RETRY: Duration = Duration::from_secs(2);
+const STALL: Duration = Duration::from_secs(5);
+
+/// 사진을 끝없이 받아 got 에 넘긴다. 받기가 실패하면 카메라를 놓고 pause 마다 다시 켠다(붙을 때까지).
+/// 끊김 · 다시 붙음은 status 로 알린다. got 의 오류만 끝낸다
+fn keep<C, F>(first: C, open: impl Fn() -> Result<C, String>, mut grab: impl FnMut(&C) -> Result<Option<F>, String>, mut got: impl FnMut(F) -> Result<(), String>, status: impl Fn(Option<&str>), pause: Duration) -> Result<(), String> {
+    let mut cam = Some(first);
+    let mut last = std::time::Instant::now();
+    let mut down = false;
+    loop {
+        let r = match &cam {
+            Some(c) => grab(c).and_then(|f| if f.is_none() && last.elapsed() > STALL { Err(format!("no colour + depth pair for {} s", STALL.as_secs())) } else { Ok(f) }),
+            None => open().map(|c| {
+                cam = Some(c);
+                last = std::time::Instant::now();
+                None
+            }),
+        };
+        match r {
+            Ok(None) => {}
+            Ok(Some(f)) => {
+                last = std::time::Instant::now();
+                if std::mem::take(&mut down) {
+                    status(None);
+                }
+                got(f)?;
+            }
+            Err(e) => {
+                cam = None;
+                down = true;
+                status(Some(&e));
+                std::thread::sleep(pause);
+            }
+        }
     }
 }
 
 /// 맞춘 한 장: (컬러 RGB8, 깊이 mm). 둘 중 하나라도 없으면 None
-fn grab(rs: &Rs, pipe: P, queue: (P, P)) -> Result<Option<(Vec<u8>, Vec<u16>, Stamp)>, String> {
+fn grab(cam: &Cam) -> Result<Option<(Vec<u8>, Vec<u16>, Stamp)>, String> {
+    let (rs, pipe, queue) = (cam.rs, cam.pipe, (cam.align, cam.queue));
     let mut e: Err = std::ptr::null_mut();
     unsafe {
         let fs = (rs.pipeline_wait_for_frames)(pipe, 5000, &mut e);
@@ -491,15 +586,15 @@ fn check(rs: &Rs, lib: &str) -> Result<(), String> {
         let usb = info(9);
         println!("camera: {} · serial {} · firmware {} · USB {usb}", info(0), info(1), info(2));
     }
-    let (pipe, queue) = start(rs)?;
+    let cam = start(rs)?;
     let mut got = None;
     for _ in 0..30 {
-        if let Some(f) = grab(rs, pipe, queue)? {
+        if let Some(f) = grab(&cam)? {
             got = Some(f);
             break;
         }
     }
-    unsafe { (rs.pipeline_stop)(pipe, &mut e) };
+    drop(cam);
     let (rgb, depth, _) = got.ok_or("no aligned colour + depth frame in 30 tries")?;
     let valid = depth.iter().filter(|&&d| d > 0).count();
     println!("frame: colour {W}x{H} RGB8 ({} bytes), depth {W}x{H} Z16 aligned to colour ({:.0} % pixels with depth), {FPS} fps", rgb.len(), 100.0 * valid as f64 / depth.len() as f64);
@@ -513,23 +608,84 @@ pub fn run(v: &[String]) -> Result<(), String> {
     if v.iter().any(|x| x == "--check") {
         return check(&rs, &lib);
     }
-    let (pipe, queue) = start(&rs)?;
+    let cam = start(&rs)?;
     let a = crate::source::ArmAddr::new(crate::source::REAL_ARM)?;
     let frames = Frames::serve(&a.camera, &a.state)?;
     eprintln!("카메라 서버: D435 컬러 · 깊이 {W}×{H} {FPS} fps · {} · {lib}", a.camera);
     let mut told = false;
-    loop {
-        let Some((rgb, depth, stamp)) = grab(&rs, pipe, queue)? else { continue };
+    let since = std::cell::Cell::new(None::<(std::time::Instant, u64)>);
+    let status = |why: Option<&str>| match why {
+        Some(e) => {
+            let (t, n) = since.get().unwrap_or((std::time::Instant::now(), 0));
+            since.set(Some((t, n + 1)));
+            // 처음과 그 뒤 30 초마다만 적는다
+            if n % 15 == 0 {
+                eprintln!("camera lost for {:.0} s, trying again every {} s: {e}", t.elapsed().as_secs_f64(), RETRY.as_secs());
+            }
+            frames.set_down(Some(&format!("the camera is disconnected, the camera server is trying again: {e}")));
+        }
+        None => {
+            frames.set_down(None);
+            if let Some((t, _)) = since.take() {
+                eprintln!("camera back after {:.0} s", t.elapsed().as_secs_f64());
+            }
+        }
+    };
+    keep(cam, || start(&rs), grab, |(rgb, depth, stamp)| {
         if !std::mem::replace(&mut told, true) {
             let now = crate::source::now();
             eprintln!("capture time: {}", if captured(now, Some(stamp)) == stamp.color { format!("from the driver (global time, {:.0} ms before hand-over)", (now - stamp.color) * 1e3) } else { format!("hand-over − {CAM_LAG_S} s (the driver gives no global time, domain {}); check it on this PC", stamp.domain) });
         }
-        frames.publish(None, &rgb, depth, Some(stamp))?;
-    }
+        frames.publish(None, &rgb, depth, Some(stamp))
+    }, status, RETRY)
 }
 
 #[cfg(test)]
 mod udev_tests {
+    /// 사진이 끊기면 카메라를 놓고 붙을 때까지 다시 켠다. 그동안 묻는 쪽은 까닭을 받는다
+    #[test]
+    fn the_server_reconnects_and_says_why_it_has_no_photo() {
+        use super::{Frames, H, W, keep};
+        use std::cell::RefCell;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        drop(l);
+        let frames = Frames::serve(&addr, "127.0.0.1:1").unwrap();
+        let log = RefCell::new(vec![]);
+        // 켠 차례: 0 은 두 장 뒤 끊김, 1 · 2 는 못 켬, 3 은 한 장 뒤 끝(got 의 오류)
+        let (opened, shots) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let open = || {
+            opened.set(opened.get() + 1);
+            if opened.get() < 3 { Err("No device connected".to_string()) } else { Ok(opened.get()) }
+        };
+        let grab = |c: &i32| {
+            shots.set(shots.get() + 1);
+            if *c == 0 && shots.get() > 2 { Err("Frame didn't arrive".to_string()) } else { Ok(Some(*c)) }
+        };
+        let status = |w: Option<&str>| {
+            frames.set_down(w);
+            log.borrow_mut().push(w.map(String::from));
+            if w == Some("No device connected") {
+                let e = crate::source::grab_frame(&addr).unwrap_err().to_string();
+                assert!(e.contains("No device connected"), "{e}");
+            }
+        };
+        let end = keep(0, open, grab, |c| if c == 3 { Err("end".into()) } else { Ok(()) }, status, std::time::Duration::from_millis(1));
+        assert_eq!(end, Err("end".into()));
+        assert_eq!((opened.get(), shots.get()), (3, 4));
+        let want = [Some("Frame didn't arrive"), Some("No device connected"), Some("No device connected"), None].map(|x| x.map(String::from));
+        assert_eq!(*log.borrow(), want);
+        // 다시 붙으면 사진이 나간다
+        let f = frames.clone();
+        std::thread::spawn(move || {
+            for _ in 0..50 {
+                f.publish(None, &vec![90; W * H * 3], vec![300; W * H], None).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        assert_eq!(crate::source::grab_frame(&addr).unwrap().2.unwrap().len(), W * H);
+    }
+
     /// 호스트 시계로 옮긴 촬영 시각만 그대로 쓰고, 다른 시계 · 말이 안 되는 차이는 상수로
     #[test]
     fn capture_time_comes_from_the_driver_when_it_can() {

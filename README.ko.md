@@ -63,7 +63,7 @@ target/release/pam-arm servo COM12
 
 # 시뮬 서보 모델을 실물 팔에 맞추기: 들뜸 프로그램 → 보내기 → 그 기록으로 맞추기 (docs/sysid.md)
 target/release/pam-arm sysid record-plan
-target/release/pam-arm sysid send data/sysid/plan.json
+target/release/pam-arm sysid send data/sysid/plan.json --go
 target/release/pam-arm sysid fit data/servo_trace/<기록>.jsonl
 
 # 실물 팔, 읽기만: 관절값(7755) · 손목 사진(7756) → 기억 · 뷰어

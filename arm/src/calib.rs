@@ -271,18 +271,19 @@ pub fn real_xml() -> PathBuf {
     })
 }
 
-/// 보정 파일이 없을 때 할 일
-pub const NEXT: &str = "팔을 책상 위 여러 자세(높이 · 방향을 바꿔 20 곳 이상, 자세마다 1 초 멈춤)로 옮기는 동안 \
-`pam-arm calib --live` 로 손목 사진과 관절값을 읽어(읽기만) 풀고 arm/calib/so101.json 에 쓴다. \
-이미 있는 기록이면 `pam-arm calib <기록 폴더>...`. 절차: docs/calibration.md";
+/// 보정 파일이 없거나 자세가 모자랄 때 할 일
+pub const NEXT: &str = "보정 파일이 없으면 먼저 되돌린다: 저장소의 것(`git checkout -- arm/calib/so101.json`)이나 앞 판(so101.json.bak_*). \
+다시 풀려면 팔을 책상 위 여러 자세(높이 · 방향을 바꿔 20 곳 이상, 자세마다 1 초 멈춤)로 옮기는 동안 `pam-arm calib --live`(읽기만), \
+이미 있는 기록이면 `pam-arm calib <기록 폴더>...`. 지금 보정에서 시작해 풀고, 앞 파일은 so101.json.bak_<시각> 으로 남긴다. 절차: docs/calibration.md";
 
-pub const HELP: &str = "pam-arm calib <기록 폴더 | 장면.txt>... [--out <json>] [--robot <MJCF>] [--calib <시작 보정 json>]
+pub const HELP: &str = "pam-arm calib <기록 폴더 | 장면.txt>... [--out <json>] [--robot <MJCF>] [--calib <시작 보정 json> | none]
 pam-arm calib --live [--arm host:port] [--secs 180] [--out <json>]
   손목 사진의 책상 무늬가 사진끼리 맞도록 관절 영점(들기 · 팔꿈치 · 손목 굽힘 · 돌림) · 초점 · 카메라 장착 회전을 푼다.
   --live: 팔 서버(--arm 바탕 주소의 상태 · 카메라, 기본 실물 127.0.0.1:7755 · 7756, 쌍둥이 팔은 127.0.0.1:17755)에서 팔이 멈춘 사진(앞 사진과 관절 2 틱 안)만,
   앞에 고른 자세에서 2 cm 또는 5° 넘게 옮긴 자세마다 한 장씩 data/calib/rec_<시각>/ 에 기록(읽기만).
   30 Hz 데모 에피소드가 있으면 지연(cam_lag_s)도 0–0.4 s 에서 고른다. 장면(.txt)은 시뮬 확인용(장면의 arm_error 를 되찾는지).
-  기본 --out: 실물 = arm/calib/so101.json, 장면 = data/sim/calib_<장면>.json";
+  실물 기록은 --calib(기본 arm/calib/so101.json, none = 보정 없는 MJCF)에서 시작한다: 받침 높이 · 손 기울기 · 깊이 카메라의 K 와 자리는 풀지 않고 그 값을 그대로 쓴다.
+  기본 --out: 실물 = arm/calib/so101.json(앞 파일은 so101.json.bak_<시각> 으로 남김), 장면 = data/sim/calib_<장면>.json";
 
 use std::path::PathBuf;
 
@@ -316,14 +317,27 @@ fn rec_shots(robot: &Robot, grip: Option<&grip::Grip>, items: &[source::Item], s
         .collect()
 }
 
+/// 시작 보정: --calib 으로 준 것, `none` 이면 없음(MJCF 그대로), 안 줬으면 지금 보정 파일. 시뮬 장면은 MJCF 가 정답 팔이라 안 주면 없음.
+/// 실물인데 지금 보정도 없으면 오류: 푸는 값은 몇 개뿐이라 받침 높이 0 · MJCF 화각이 그대로 새 보정에 들어간다
+fn start_from(given: Option<&str>, scene: bool, now: PathBuf) -> Result<Option<PathBuf>, String> {
+    match given {
+        Some("none") => Ok(None),
+        Some(c) => Ok(Some(c.into())),
+        None if scene => Ok(None),
+        None if now.is_file() => Ok(Some(now)),
+        None => Err(format!("no calibration to start from ({}): restore it, or give --calib <json> (or --calib none for the bare MJCF)\nnext: {NEXT}", now.display())),
+    }
+}
+
 /// `pam-arm calib …`
 pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     let opt = |k: &str| v.iter().position(|x| x == k).and_then(|i| v.get(i + 1)).cloned();
     let robot_xml = opt("--robot").map(PathBuf::from).unwrap_or(robot_xml);
     let mut r0 = kin::load(&robot_xml)?;
-    // --calib: 이 보정에서 시작(깊이 카메라의 공장 내부 값 · 고정대 도면의 카메라 자리)
-    if let Some(c) = opt("--calib") {
-        r0.apply_calib(Path::new(&c))?;
+    // 푸는 값 밖의 것(깊이 카메라의 공장 내부 값 · 고정대 도면의 카메라 자리 · 받침 높이 · 손 기울기)은 시작 보정의 것이 그대로 남는다
+    if let Some(c) = start_from(opt("--calib").as_deref(), v.iter().any(|a| a.ends_with(".txt")), default_path())? {
+        r0.apply_calib(&c)?;
+        eprintln!("시작 보정: {}", c.display());
     }
     let grip = grip::Grip::open(&r0, &robot_xml);
     let mut inputs: Vec<PathBuf> = vec![];
@@ -415,11 +429,19 @@ pub fn run(v: &[String], robot_xml: PathBuf) -> Result<(), String> {
     write(&out, &to_json(&r0, &p, lag, info))
 }
 
-fn write(out: &Path, j: &serde_json::Value) -> Result<(), String> {
+/// 보정 파일을 쓴다. 있던 파일은 `<이름>.bak_<유닉스 ms>` 로 남기고, 임시 파일에 다 쓴 뒤 바꾼다
+pub fn write(out: &Path, j: &serde_json::Value) -> Result<(), String> {
     if let Some(d) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    std::fs::write(out, serde_json::to_string_pretty(j).unwrap()).map_err(|e| format!("{}: {e}", out.display()))?;
+    let near = |tail: String| PathBuf::from(format!("{}{tail}", out.display()));
+    if out.exists() {
+        let bak = near(format!(".bak_{}", (source::now() * 1e3) as u64));
+        std::fs::copy(out, &bak).map_err(|e| format!("{}: {e}", bak.display()))?;
+        eprintln!("앞 보정: {}", bak.display());
+    }
+    let tmp = near(".tmp".into());
+    std::fs::write(&tmp, serde_json::to_string_pretty(j).unwrap()).and_then(|_| std::fs::rename(&tmp, out)).map_err(|e| format!("{}: {e}", out.display()))?;
     eprintln!("보정 파일: {} · {}", out.display(), j["solve"]);
     Ok(())
 }
@@ -493,4 +515,34 @@ fn robust_z(x: &mut [f32]) -> Vec<f32> {
     }
     let mad = (*t.select_nth_unstable_by(m, |a, b| a.total_cmp(b)).1 * 1.4826).max(1.0);
     x.iter().map(|v| (v - med) / mad).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// 실물은 지금 보정에서 시작하고(풀지 않는 받침 높이 · K 가 그대로 남게), 쓰기 전의 파일이 남는다
+    #[test]
+    fn a_new_calibration_starts_from_the_old_one_and_keeps_it() {
+        let d = std::env::temp_dir().join(format!("pam_calib_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let now = d.join("so101.json");
+        assert!(start_from(None, false, now.clone()).is_err());
+        assert_eq!(start_from(Some("none"), false, now.clone()), Ok(None));
+        std::fs::write(&now, "앞").unwrap();
+        assert_eq!(start_from(None, false, now.clone()), Ok(Some(now.clone())));
+        assert_eq!(start_from(Some("x.json"), false, now.clone()), Ok(Some("x.json".into())));
+        assert_eq!(start_from(None, true, now.clone()), Ok(None));
+
+        let mut r = kin::load(&kin::robot_xml()).unwrap();
+        r.apply_calib(&default_path()).unwrap();
+        let j = to_json(&r, &[0.0; NP], r.cam_lag_s, serde_json::json!({}));
+        assert!(r.base_z != 0.0 && j["base_z_m"] == serde_json::json!(r.base_z) && j["hand_tilt_rad"] == serde_json::json!(r.hand_tilt));
+        write(&now, &j).unwrap();
+        assert!(std::fs::read_to_string(&now).unwrap().contains("base_z_m"));
+        let names: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path()).filter(|p| *p != now).collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert_eq!(std::fs::read_to_string(&names[0]).unwrap(), "앞");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

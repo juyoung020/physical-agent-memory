@@ -37,12 +37,33 @@ pub fn parse(v: &[String], robot: PathBuf) -> Option<Opt> {
     })
 }
 
-/// 뷰어(ondevice)를 팔 스트림 값으로 띄운다: (프로세스, 표준 입력, 로그 파일, 로그 경로). 기억 폴더 out 은 비우고 시작
-pub fn viewer(port: u16, out: &Path) -> Result<(Child, ChildStdin, File, PathBuf), String> {
-    let _ = std::fs::remove_dir_all(out);
-    if let Some(p) = out.parent() {
-        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+/// 이 명령이 만든 기억 폴더라는 표시
+const MADE: &str = ".pam_view";
+
+/// 기억 폴더를 비운다. 지우는 것은 이 명령이 만든 것(표시가 있거나, 기본 자리 data/memory/view_* · drive_*)과 빈 폴더뿐:
+/// `--out data/memory/desk` 나 `--out .` 이 실물 지도나 저장소를 지우지 않게
+fn clear(out: &Path) -> Result<(), String> {
+    if let Some(e) = common::memdir::user(out) {
+        return Err(e);
     }
+    let name = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let default = out.parent() == Some(Path::new("data/memory")) && (name.starts_with("view_") || name.starts_with("drive_"));
+    let empty = std::fs::read_dir(out).map_or(!out.exists(), |mut d| d.next().is_none());
+    if !(empty || default || out.join(MADE).is_file()) {
+        return Err(format!("{} was not made by this command and would be erased: give a new --out", out.display()));
+    }
+    if out.exists() {
+        std::fs::remove_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    }
+    std::fs::create_dir_all(out).and_then(|_| std::fs::write(out.join(MADE), "")).map_err(|e| format!("{}: {e}", out.display()))
+}
+
+/// 뷰어(ondevice)를 팔 스트림 값으로 띄운다: (프로세스, 표준 입력, 로그 파일, 로그 경로). 기억 폴더 out 은 비우고 시작([`clear`])
+pub fn viewer(port: u16, out: &Path) -> Result<(Child, ChildStdin, File, PathBuf), String> {
+    if let Some(e) = common::port::busy("127.0.0.1", port) {
+        return Err(e);
+    }
+    clear(out)?;
     let log_path = PathBuf::from(format!("{}.log", out.to_string_lossy()));
     let log = File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
     let mut od = Command::new(crate::scan::ondevice_exe());
@@ -103,4 +124,31 @@ pub fn run(o: &Opt) -> Result<(), String> {
     eprintln!("입력 끝: 뷰어 http://127.0.0.1:{}/ 는 떠 있음(Ctrl-C 로 끝냄)", o.port);
     let st = od.wait().map_err(|e| e.to_string())?;
     if st.success() { Ok(()) } else { Err(format!("ondevice 가 끝남({st}), 로그 {}", log_path.display())) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_its_own_folder_is_erased() {
+        let d = std::env::temp_dir().join(format!("pam_view_out_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let map = d.join("desk");
+        std::fs::create_dir_all(&map).unwrap();
+        std::fs::write(map.join("view.json"), "{}").unwrap();
+        assert!(clear(&map).is_err());
+        assert!(map.join("view.json").exists());
+        // 새 폴더 · 빈 폴더 · 앞서 이 명령이 만든 폴더는 비운다
+        let own = d.join("sim");
+        clear(&own).unwrap();
+        std::fs::write(own.join("view.json"), "{}").unwrap();
+        clear(&own).unwrap();
+        assert!(own.is_dir() && !own.join("view.json").exists());
+        std::fs::create_dir_all(d.join("empty")).unwrap();
+        clear(&d.join("empty")).unwrap();
+        // 도는 지도의 폴더는 제 것이라도
+        let _held = common::memdir::lock(&own).unwrap();
+        assert!(clear(&own).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

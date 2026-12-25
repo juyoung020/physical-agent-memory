@@ -2,14 +2,14 @@
 use std::path::Path;
 use std::sync::Arc;
 
-pub fn replace(tmp: &Path, dst: &Path) {
-    for _ in 0..100 {
+pub fn replace(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    for _ in 0..if cfg!(windows) { 100 } else { 0 } {
         if std::fs::rename(tmp, dst).is_ok() {
-            return;
+            return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    std::fs::rename(tmp, dst).expect("replace");
+    std::fs::rename(tmp, dst)
 }
 
 /// 기록할 내용: 바로 쓸 바이트, 또는 기록 줄에서 만들 바이트(PLY 짜기·PNG 압축 등 무거운 것)
@@ -70,7 +70,9 @@ fn run_job(dst: &Path, job: Job, quiet: bool) {
         return;
     }
     if !memory_only() {
-        write_now(dst, &b);
+        if let Err(e) = write_now(dst, &b) {
+            common::info!("{} 쓰지 못함: {e}", dst.display());
+        }
     }
     let n = b.len();
     if quiet {
@@ -164,21 +166,67 @@ pub fn list_dir(p: &Path) -> Vec<(String, bool)> {
 }
 
 /// 저장은 한 번에 하나. 담긴 것: 디스크에 마지막으로 쓴 파일마다 내용의 해시
-static SAVING: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, u64>>> = std::sync::Mutex::new(None);
+static SAVING: std::sync::Mutex<Option<Saved>> = std::sync::Mutex::new(None);
+type Saved = std::collections::HashMap<std::path::PathBuf, u64>;
 
-/// 메모리 기억 폴더를 디스크에: 마지막 저장 뒤 바뀐 파일만(임시 파일 → 바꾸기) 쓰고, 같은 프로세스 뷰가 있으면 view.json 도.
-/// 디스크의 scene/ · objects/ 아래 메모리에 없는 파일(지운 판 · 사라진 물체)은 지운다. 돌려줌: 쓴 파일 수
-pub fn save(dir: &Path) -> usize {
+/// 리셋한 때의 앞 지도 판: 새 지도가 첫 판을 내기 전에 앞 판이 새 폴더에 저장되지 않게
+static BEFORE_RESET: std::sync::Mutex<Option<Arc<sgview::live::View>>> = std::sync::Mutex::new(None);
+
+/// 저장할 지금 판. 저장을 **맡길 때** 부른다: 이 판이 가리키는 파일은 모두 그 앞에 기록 줄에 들어가 있어, 줄에서 저장할 차례면 다 걸려 있다
+pub fn view_now() -> Option<Arc<sgview::live::View>> {
+    let v = sgview::live::current()?;
+    BEFORE_RESET.lock().unwrap().as_ref().is_none_or(|b| !Arc::ptr_eq(b, &v)).then_some(v)
+}
+
+/// 리셋: 메모리에 걸린 앞 지도의 파일을 내린다
+pub fn forget(dir: &Path) {
+    *BEFORE_RESET.lock().unwrap() = sgview::live::current();
+    sgview::memfs::remove_dir(dir);
+}
+
+/// 메모리 기억 폴더를 디스크에: 마지막 저장 뒤 바뀐 파일과 view.json(view = [`view_now`])을 쓰고, scene/ · objects/ 의 메모리에 없는 파일(지운 판 · 사라진 물체)은 지운다.
+/// 한 판이 통째로 바뀐다: 새 파일을 `.save.tmp/` 에 다 쓴 뒤 그 폴더를 `.save/` 로 이름 바꾸고(여기서 정해짐) 제자리로 옮긴다.
+/// 앞에서 죽으면 옛 판, 뒤에서 죽으면 다음에 켤 때 [`finish_save`] 가 마저 옮겨 새 판이다. 못 쓰면(디스크가 참) 알리고 다음 저장에서 다시. 돌려줌: 쓴 파일 수
+pub fn save(dir: &Path, view: Option<Arc<sgview::live::View>>) -> usize {
     let mut g = SAVING.lock().unwrap();
     let old = g.take().unwrap_or_default();
+    let r = stage(dir, view, &old).and_then(|(n, now)| finish_save(dir).map(|_| (n, now)));
+    match r {
+        Ok((n, now)) => {
+            *g = Some(now);
+            n
+        }
+        Err(e) => {
+            common::info!("기억 폴더 {} 저장 실패, 다음 저장에서 다시: {e}", dir.display());
+            let _ = std::fs::remove_dir_all(dir.join(STAGE));
+            0
+        }
+    }
+}
+
+/// 쓰는 중인 판 · 다 쓴 판(그 안의 files/ = 새 파일, gone = 지울 파일 줄)
+const STAGE: &str = ".save.tmp";
+const READY: &str = ".save";
+
+/// 새 판을 옆에 다 써 두고 정한다: (바뀐 파일 수, 파일마다 해시)
+fn stage(dir: &Path, view: Option<Arc<sgview::live::View>>, old: &Saved) -> std::io::Result<(usize, Saved)> {
     let base = norm_path(dir);
     // cam.jpg 는 실행 중 카메라 카드용: 저장하면 저장 폴더를 다시 열 때 멈춘 옛 장면이 카드에 뜸
-    let files: Vec<_> = sgview::memfs::all().into_iter().filter(|(p, _)| p.starts_with(&base) && !p.ends_with("cam.jpg")).collect();
-    let keep: std::collections::HashSet<std::path::PathBuf> = files.iter().map(|(p, _)| p.clone()).collect();
-    for sub in ["scene", "objects"] {
-        prune_disk(&dir.join(sub), &keep);
+    let mut files: Vec<_> = sgview::memfs::all().into_iter().filter(|(p, _)| p.starts_with(&base) && !p.ends_with("cam.jpg")).collect();
+    let view_file = base.join("view.json");
+    match view {
+        Some(v) => {
+            files.retain(|(p, _)| *p != view_file);
+            files.push((view_file, v.bytes()));
+        }
+        // 아직 낸 판이 없음(막 켬): 디스크의 앞 판을 그대로 둔다
+        None if view_file.exists() && !files.iter().any(|(p, _)| *p == view_file) => return Ok((0, old.clone())),
+        None => {}
     }
-    let (mut now, mut n) = (std::collections::HashMap::new(), 0);
+    // 앞서 정한 판이 남아 있으면(제자리로 못 옮김) 그것부터
+    finish_save(dir)?;
+    let mut now = Saved::new();
+    let mut changed = vec![];
     for (p, b) in &files {
         let h = {
             use std::hash::{Hash, Hasher};
@@ -187,40 +235,78 @@ pub fn save(dir: &Path) -> usize {
             h.finish()
         };
         if old.get(p) != Some(&h) || !p.exists() {
-            write_now(p, b);
-            n += 1;
+            changed.push((p.strip_prefix(&base).unwrap(), b));
         }
         now.insert(p.clone(), h);
     }
-    *g = Some(now);
-    if let Some(v) = sgview::live::current() {
-        write_now(&dir.join("view.json"), &v.bytes());
-        n += 1;
+    let mut gone = vec![];
+    for sub in ["scene", "objects"] {
+        stale(&base.join(sub), &now, &mut gone);
     }
-    n
+    if changed.is_empty() && gone.is_empty() {
+        return Ok((0, now));
+    }
+    let tmp = dir.join(STAGE);
+    if tmp.exists() {
+        std::fs::remove_dir_all(&tmp)?;
+    }
+    std::fs::create_dir_all(tmp.join("files"))?;
+    for (rel, b) in &changed {
+        let to = tmp.join("files").join(rel);
+        std::fs::create_dir_all(to.parent().unwrap())?;
+        std::fs::write(to, &b[..])?;
+    }
+    let gone: Vec<String> = gone.iter().filter_map(|p| p.strip_prefix(&base).ok()).map(|p| p.to_string_lossy().into_owned()).collect();
+    std::fs::write(tmp.join("gone"), gone.join("\n"))?;
+    std::fs::rename(&tmp, dir.join(READY))?;
+    Ok((changed.len(), now))
 }
 
-fn prune_disk(d: &Path, keep: &std::collections::HashSet<std::path::PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(d) else { return };
-    for e in rd.flatten() {
+/// 정해진 판(`.save/`)을 제자리로 옮긴다. 몇 번 하다 끊겨도 다시 하면 같은 끝. 켤 때 기억을 읽기 전에도 부른다
+pub fn finish_save(dir: &Path) -> std::io::Result<()> {
+    let ready = dir.join(READY);
+    if !ready.exists() {
+        return Ok(());
+    }
+    fn put(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for e in std::fs::read_dir(from)?.flatten() {
+            let (a, b) = (e.path(), to.join(e.file_name()));
+            if a.is_dir() { put(&a, &b)? } else { replace(&a, &b)? }
+        }
+        Ok(())
+    }
+    if ready.join("files").exists() {
+        put(&ready.join("files"), dir)?;
+    }
+    for rel in std::fs::read_to_string(ready.join("gone")).unwrap_or_default().lines() {
+        let p = dir.join(rel);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_dir(p.parent().unwrap()); // 빈 폴더만 지워짐
+    }
+    std::fs::remove_dir_all(&ready)
+}
+
+/// d 아래 keep 에 없는 파일들
+fn stale(d: &Path, keep: &Saved, out: &mut Vec<std::path::PathBuf>) {
+    for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
         let p = e.path();
         if p.is_dir() {
-            prune_disk(&p, keep);
-            let _ = std::fs::remove_dir(&p); // 빈 폴더만 지워짐
-        } else if !keep.contains(&norm_path(&p)) {
-            let _ = std::fs::remove_file(&p);
+            stale(&p, keep, out);
+        } else if !keep.contains_key(&norm_path(&p)) {
+            out.push(p);
         }
     }
 }
 
-fn write_now(dst: &Path, bytes: &[u8]) {
+fn write_now(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = dst.with_extension("tmp");
     if std::fs::write(&tmp, bytes).is_err() {
         // 폴더가 지워졌으면(지도를 새로 쌓아 옛 판 폴더를 지움) 다시 만들어 씀
         let _ = std::fs::create_dir_all(dst.parent().unwrap());
-        std::fs::write(&tmp, bytes).expect("write");
+        std::fs::write(&tmp, bytes)?;
     }
-    replace(&tmp, dst);
+    replace(&tmp, dst)
 }
 
 /// 점 PLY: 바이트는 쓰는 쪽(실시간이면 기록 스레드)에서 짠다
@@ -425,13 +511,51 @@ mod tests {
         let put = |n: &str, b: &[u8]| sgview::memfs::publish(&super::norm_path(&d.join(n)), std::sync::Arc::new(b.to_vec()));
         put("a", b"1");
         put("b", b"2");
-        let live = usize::from(sgview::live::current().is_some());
-        assert_eq!(super::save(&d) - live, 2);
-        assert_eq!(super::save(&d) - live, 0);
+        assert_eq!(super::save(&d, None), 2);
+        assert_eq!(super::save(&d, None), 0);
         put("a", b"3");
         std::fs::remove_file(d.join("b")).unwrap();
-        assert_eq!(super::save(&d) - live, 2);
+        assert_eq!(super::save(&d, None), 2);
         assert_eq!((std::fs::read(d.join("a")).unwrap(), std::fs::read(d.join("b")).unwrap()), (b"3".to_vec(), b"2".to_vec()));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 저장 중에 죽어도 디스크는 옛 판이거나 새 판이다: 새 파일을 쓰다 죽으면 옛 판 그대로, 제자리로 옮기다 죽으면 다음에 켤 때 새 판으로 마침
+    #[test]
+    fn a_save_cut_short_leaves_one_version() {
+        let d = std::env::temp_dir().join(format!("pam_save_cut_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        sgview::memfs::enable();
+        let put = |n: &str, b: &str| sgview::memfs::publish(&super::norm_path(&d.join(n)), std::sync::Arc::new(b.as_bytes().to_vec()));
+        let disk = || ["view.json", "objects/O1", "objects/O2", "objects/O3"].map(|n| std::fs::read_to_string(d.join(n)).unwrap_or_default());
+        for (n, b) in [("view.json", "v1"), ("objects/O1", "a1"), ("objects/O2", "b1")] {
+            put(n, b);
+        }
+        super::stage(&d, None, &Default::default()).unwrap();
+        super::finish_save(&d).unwrap();
+        assert_eq!(disk(), ["v1", "a1", "b1", ""]);
+        // 둘째 판: 1 이 바뀌고 2 가 사라지고 3 이 생김
+        put("view.json", "v2");
+        put("objects/O1", "a2");
+        put("objects/O3", "c2");
+        sgview::memfs::remove(&d.join("objects/O2"));
+        super::stage(&d, None, &Default::default()).unwrap();
+        assert_eq!(disk(), ["v1", "a1", "b1", ""], "정하기만 하고 아직 옮기지 않음");
+        // 옮기다 죽음: 하나만 옮겨진 채
+        std::fs::rename(d.join(".save/files/objects/O1"), d.join("objects/O1")).unwrap();
+        super::finish_save(&d).unwrap();
+        assert_eq!(disk(), ["v2", "a2", "", "c2"]);
+        // 쓰다 죽음: 남은 .save.tmp 는 판이 아니다
+        std::fs::create_dir_all(d.join(".save.tmp/files/objects")).unwrap();
+        std::fs::write(d.join(".save.tmp/files/objects/O1"), "반").unwrap();
+        super::finish_save(&d).unwrap();
+        assert_eq!(disk(), ["v2", "a2", "", "c2"]);
+        put("objects/O1", "a3");
+        super::stage(&d, None, &Default::default()).unwrap();
+        super::finish_save(&d).unwrap();
+        assert_eq!(disk(), ["v2", "a3", "", "c2"]);
+        assert!(!d.join(".save").exists() && !d.join(".save.tmp").exists());
+        sgview::memfs::remove_dir(&d);
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

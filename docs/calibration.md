@@ -39,9 +39,11 @@ Model depth is fitted to the desk plane of the believed pose in every frame, so 
 ## Solving it (`pam-arm calib`)
 
 ```
-pam-arm calib --live [--arm host:port] [--secs 180] [--out arm/calib/so101.json]
-pam-arm calib <recording>... [--out arm/calib/so101.json]
+pam-arm calib --live [--arm host:port] [--secs 180] [--calib <start.json>] [--out arm/calib/so101.json]
+pam-arm calib <recording>... [--calib <start.json>] [--out arm/calib/so101.json]
 ```
+
+It starts from `arm/calib/so101.json`, or from the file given with `--calib` (`--calib none`: the bare MJCF). What it does not solve, the base height, the hand tilt, and with a depth camera `K` and the camera pose, keeps the start file's values. The file it replaces stays next to it as `so101.json.bak_<unix ms>`.
 
 1. Move the arm (by hand or teleoperation) to 20 or more poses over the textured desk: different heights, distances and directions, wrist turned both ways; hold each pose for about a second. `--live` only reads (`{"cmd":"state"}` and `frame`); it keeps a photo when the joints did not move since the previous photo (2 ticks) and the camera is more than 2 cm or 5° from the last kept pose, and writes them to `data/calib/rec_<time>/` (`steps.jsonl` + `f_<n>.jpg`).
 2. The solver projects desk pixels of one photo (160 × 120 grey, every third pixel) through the desk plane (z = −0.015 m) into up to three neighbouring photos (camera 3–15 cm apart, view directions within 35°) and maximises the agreement of the desk texture, by coordinate descent over eight values: four joint zeros (lift, elbow, wrist flex, wrist roll; the shoulder pan zero turns the whole desk and cannot be seen), focal scale and three camera mount rotations (a small principal point shift makes almost the same photos as a mount rotation, so the principal point stays). The score is the sum over all sample pairs of a brightness agreement (each pair's brightness and contrast matched by median and median absolute deviation, differences cut at 2), so objects off the plane, which never agree, cannot pull the solution, and a value that pushes samples out of the overlap cannot win by raising the mean. Gripper pixels are left out.
@@ -53,13 +55,13 @@ Check: replay a recording with the new file and compare objects against the phot
 ## Depth camera (D435)
 
 ```
-pam-arm calib --live [--arm host:port] --calib arm/calib/so101.json [--secs 180] [--out arm/calib/so101.json]
-pam-arm calib <recording> --calib <start.json> [--out <json>]
+pam-arm calib --live [--arm host:port] [--secs 180]
+pam-arm calib <recording> [--calib <start.json>] [--out <json>]
 ```
 
 With a depth camera server (`depth_bytes` in the frame header) the recording also keeps each photo's depth (`d_<n>.u16`, u16 mm aligned to the photo), and `pam-arm calib` solves from depth, so a plain white desk works:
 
-1. `--calib` gives the camera: the factory `K` and the camera pose in the gripper frame from the mount drawing plus the camera's lens position (the D435 colour lens sits 32.2 mm to the camera's left of the body centre: left imager 17.5 mm, colour 14.7 mm beyond it, 4.2 mm behind the front glass). The camera pose stays as given.
+1. The start file gives the camera: the factory `K` and the camera pose in the gripper frame from the mount drawing plus the camera's lens position (the D435 colour lens sits 32.2 mm to the camera's left of the body centre: left imager 17.5 mm, colour 14.7 mm beyond it, 4.2 mm behind the front glass). The camera pose stays as given.
 2. Every 8th depth pixel between 0.1 and 0.6 m (gripper pixels left out) becomes a camera-frame point. The four joint zeros (lift, elbow, wrist flex, wrist roll) are solved by coordinate descent. The camera mount is not solved: its rotation about the optical axis trades against the wrist roll and its tilt against the wrist flex, and its sideways position slides without end under this score, so solving them gives photos that agree while the gripper (TCP) and the gripper mask turn away (wrist roll +14° against optical-axis roll −20°, the jaws left unmasked and registered as an object).
 3. The score is the mean distance from each point to the nearest point of another pose (cut at 20 mm) plus the mean distance of the points near the desk to the desk plane z = −0.015 m (the height where the resting gripper touches the desk). The desk stays fixed: solving its height too moves the desk instead of the joint zeros. A first pass cuts the plane distance at 50 mm, so a start several centimetres off still has a slope to follow; a second pass cuts it at 10 mm.
 4. It prints the height where most points lie (the desk as the start pose sees it) before and after.

@@ -10,9 +10,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub const HELP: &str = "pam-arm live [--arm host:port] [--port 8092] [--bind <addr>] [--out <memory dir>] [--depth cam] [--calib <json>] [-- <ondevice options>]
+pub const HELP: &str = "pam-arm live [--arm host:port] [--port 8092] [--bind <addr>] [--out <memory dir>] [--depth cam] [--calib <json>] [--undo-reset] [-- <ondevice options>]
   live desk map from the real arm: reads the servo server (default 127.0.0.1:7755) and the camera server (port + 1),
   builds the memory in data/memory/desk and serves the viewer on http://127.0.0.1:8092/ (docs/setup.md, step 5);
+  --undo-reset: put back the memory from before the last Reset, then start (the current one is kept the same way; the last 5 stay);
   the map's output is also written to data/logs/live_ondevice_<unix ms>.log (the newest 20 kept)";
 
 /// 점 지도 칸(m): 책상 0.3 m 위 D435 의 화소 간격이 0.5 mm 라 2 mm 칸(시뮬 훑기 scan::VOX)은 본 것을 버린다. 점이 3 배쯤 늘고 결이 산다
@@ -74,6 +75,8 @@ pub struct Opt {
     pub out: PathBuf,
     pub depth: String,
     pub calib: Option<String>,
+    /// 마지막 리셋 앞의 기억을 되돌리고 시작
+    pub undo_reset: bool,
     /// `--` 뒤: ondevice 에 더 붙일 인자
     pub extra: Vec<String>,
 }
@@ -83,7 +86,7 @@ pub fn parse(v: &[String]) -> Result<Opt, String> {
         Some(i) => (&v[1..i], v[i + 1..].to_vec()),
         None => (&v[1..], vec![]),
     };
-    let mut o = Opt { arm: crate::source::REAL_ARM.into(), port: 8092, port_set: false, bind: None, out: PathBuf::from("data/memory/desk"), depth: "cam".into(), calib: None, extra };
+    let mut o = Opt { arm: crate::source::REAL_ARM.into(), port: 8092, port_set: false, bind: None, out: PathBuf::from("data/memory/desk"), depth: "cam".into(), calib: None, undo_reset: false, extra };
     let mut i = 0;
     while i < own.len() {
         let val = || own.get(i + 1).cloned().ok_or_else(|| format!("{} needs a value\n{HELP}", own[i]));
@@ -97,6 +100,11 @@ pub fn parse(v: &[String]) -> Result<Opt, String> {
             "--out" => o.out = val()?.into(),
             "--depth" => o.depth = val()?,
             "--calib" => o.calib = Some(val()?),
+            "--undo-reset" => {
+                o.undo_reset = true;
+                i += 1;
+                continue;
+            }
             "-h" | "--help" => return Err(HELP.into()),
             x => return Err(format!("unknown option {x}\n{HELP}")),
         }
@@ -133,9 +141,17 @@ pub fn run(v: &[String]) -> Result<(), String> {
         return Err(format!("calibration file missing: {}\nnext: {}", calib.display(), crate::calib::NEXT));
     }
     o.port = common::port::pick(o.bind.as_deref().unwrap_or("127.0.0.1"), o.port, o.port_set, &[]).map_err(|m| format!("viewer {m} (--port)"))?;
+    // 다른 지도가 쓰는 폴더면 그 지도의 주소 파일(`.live`)을 덮기 전에 끝낸다
+    if let Some(e) = common::memdir::user(&o.out) {
+        return Err(format!("--out: {e}"));
+    }
     let od_exe = crate::scan::ondevice_exe();
     if !od_exe.is_file() {
         return Err(format!("{} not found: build both programs with `cargo build --release -p pam-arm -p ondevice`", od_exe.display()));
+    }
+    if o.undo_reset {
+        let from = common::memdir::undo_reset(&o.out)?;
+        eprintln!("pam-arm live: {} is back in {}", from.display(), o.out.display());
     }
     if let Some(p) = o.out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -192,7 +208,12 @@ pub fn run(v: &[String]) -> Result<(), String> {
             return if st.success() || stop_at.is_some() { Ok(()) } else { Err(format!("ondevice ended ({st})")) };
         }
         if let Some(st) = src.try_wait().map_err(|e| e.to_string())?.filter(|_| stop_at.is_none()) {
-            // 입력이 끝나도 ondevice 는 뷰어를 띄운 채 남는다: 팔 쪽 오류를 알리고 끝냄
+            // 입력이 끝나도 ondevice 는 뷰어를 띄운 채 남는다: 기억을 저장하고 끝내게 한 뒤 팔 쪽 오류를 알림
+            common::sig::interrupt(od.id());
+            let t = std::time::Instant::now();
+            while t.elapsed().as_secs() < 60 && matches!(od.try_wait(), Ok(None)) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
             let _ = od.kill();
             let _ = od.wait();
             return Err(format!("pam-arm --live ended ({st}); check that `pam-arm servo` and `pam-arm camera` are running"));
@@ -217,6 +238,8 @@ mod tests {
         let o = parse(&v("live --port 8095 --bind 0.0.0.0 -- --embed none")).unwrap();
         assert!(ondevice_args(&o, 0.0).join(" ").ends_with("--serve 8095 --bind 0.0.0.0 --embed none"));
         assert!(parse(&v("live --nope")).is_err());
+        let o = parse(&v("live --undo-reset --port 8095")).unwrap();
+        assert!(o.undo_reset && o.port == 8095);
     }
     #[test]
     fn logs_keep_the_newest() {

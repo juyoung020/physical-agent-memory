@@ -316,7 +316,7 @@ Reruns a saved `plan pick` answer's `physics.program` on a scene, from the scene
 pam-arm view <scene.txt> [--pick <id> [--pick-at mm]] [--depth gt] [--port 8092] [--out <memory dir>]
 ```
 
-Maps the scene with the `--sim` sweep (model depth unless `--depth gt`), then with `--pick` plays the pick, all into one `ondevice` with its viewer on `http://127.0.0.1:8092/`. The memory folder (default `data/memory/view_<scene>`) works with `objects` and `plan pick` above. Details: [sim.md](sim.md#viewer-in-one-command).
+Maps the scene with the `--sim` sweep (model depth unless `--depth gt`), then with `--pick` plays the pick, all into one `ondevice` with its viewer on `http://127.0.0.1:8092/`. The memory folder (default `data/memory/view_<scene>`) is emptied first, so `--out` takes a new folder, an empty one or one this command made. It works with `objects` and `plan pick` above. Details: [sim.md](sim.md#viewer-in-one-command).
 
 ## Joint-level drive
 

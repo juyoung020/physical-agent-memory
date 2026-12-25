@@ -16,10 +16,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub const HELP: &str = "pam-arm movebench <plan.txt> [--map off|on] [--arm host:port] [--port 8095] [--out <dir>] [--sweep <keys.json>] [--record] [--dry]
+pub const HELP: &str = "pam-arm movebench <plan.txt> [--map off|on] [--arm host:port] [--port 8095] [--out <dir>] [--sweep <keys.json>] [--record] [--dry] [--go]
   the arm moves desk objects itself between two sweeps, with the map off or on meanwhile, and the map is scored (docs/dynamic_bench.md)
   plan.txt (mm, degrees):  object <id> <class> <sx> <sy> <sz> <x> <y> <yaw> [box|cup|cyl]  ·  move <id> <x> <y>
-  --dry: print the plan, no motion · --record: also keep the stream (<dir>/stream.mmf, about 23 MB/s, --map on only)";
+  the real arm (default 127.0.0.1:7755) moves only with --go; without it, or with --dry, the plan is printed
+  --record: also keep the stream (<dir>/stream.mmf, about 23 MB/s, --map on only)";
 
 /// 정답 자리와 같은 자리로 보는 가로 거리(m). 물체 사이는 이 두 배 넘게 떨어뜨려 놓는다
 const NEAR: f64 = 0.05;
@@ -288,7 +289,16 @@ fn gt_text(p: &Plan, done: &[Done], lap1: f64) -> String {
     t
 }
 
+/// 갈 팔과 정말 움직일지: 실물은 --go 가 있을 때만. 모르는 인자는 거절한다(잘못 쓴 --arm · --dry 가 실물을 움직이지 않게)
+fn target(v: &[String]) -> Result<(ArmAddr, bool), String> {
+    crate::moveto::check_args(v, &["--map", "--arm", "--port", "--out", "--sweep"], &["--record", "--dry", "--go"])?;
+    let arm = ArmAddr::from_args(v, source::REAL_ARM)?;
+    let moves = arm.may_move(v) && !v.iter().any(|a| a == "--dry");
+    Ok((arm, moves))
+}
+
 pub fn run(v: &[String]) -> Result<(), String> {
+    let (arm, moves) = target(v)?;
     let file = v.get(1).filter(|a| !a.starts_with('-')).ok_or(HELP)?;
     let opt = |k: &str| v.iter().position(|a| a == k).and_then(|i| v.get(i + 1)).cloned();
     let has = |k: &str| v.iter().any(|a| a == k);
@@ -310,16 +320,17 @@ pub fn run(v: &[String]) -> Result<(), String> {
     if mem.exists() {
         return Err(format!("{} exists: the bench starts from an empty map, give a new --out", mem.display()));
     }
-    let rig = Rig { me: std::env::current_exe().map_err(|e| e.to_string())?, arm: ArmAddr::new(&base)?, base, port, log: out.join("live.log"), mem };
+    let rig = Rig { me: std::env::current_exe().map_err(|e| e.to_string())?, arm, base, port, log: out.join("live.log"), mem };
     let keys = match opt("--sweep") {
         Some(f) => Some(std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?),
         None => None,
     };
-    if has("--dry") {
+    if !moves {
         for (i, to) in &p.moves {
             let o = &p.objs[*i];
             println!("{} {}: ({:.0}, {:.0}) → ({:.0}, {:.0}) mm", o.id, o.class, o.xy[0] * 1e3, o.xy[1] * 1e3, to[0] * 1e3, to[1] * 1e3);
         }
+        eprintln!("movebench: nothing moved{}", if has("--dry") { "" } else { ": the real arm moves only with --go" });
         return Ok(());
     }
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -382,6 +393,18 @@ mod tests {
         assert_eq!((p.objs.len(), p.objs[0].shape.as_str(), p.moves[0]), (2, "cup", (0, [0.2, -0.15])));
         assert!(parse("object a cap 34 34 13 200 0 0\nmove a 240 0").unwrap_err().contains("apart"));
         assert!(parse("move a 1 2").is_err() && parse("object a cap 1 1 1 0 0 0").is_err());
+    }
+
+    /// run 은 부르지 않는다: 고침이 빠졌을 때 이 시험이 실물을 움직이지 않게
+    #[test]
+    fn the_real_arm_moves_only_when_told() {
+        let t = |s: &str| target(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+        for (s, moves) in [("", false), ("--go", true), ("--go --dry", false), ("--arm 127.0.0.1:7755", false), ("--arm 127.0.0.1:17755", true), ("--arm 127.0.0.1:17755 --dry", false)] {
+            assert_eq!(t(&format!("movebench plan.txt {s}")).unwrap().1, moves, "{s}");
+        }
+        for s in ["--dryrun", "--dry-run", "--arm=127.0.0.1:17755", "--arms 127.0.0.1:17755", "--go --recrod"] {
+            assert!(t(&format!("movebench plan.txt {s}")).is_err(), "{s}");
+        }
     }
 
     fn scored(events: &str, name: &str) -> Value {

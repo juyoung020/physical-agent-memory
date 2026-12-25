@@ -20,7 +20,7 @@ It listens on 127.0.0.1 by default; Tailscale serve or `--bind` makes it reachab
 | `GET /api/search?q=<text>[&k=<n>&min=<p>]` | the `k` (20) best objects for the text whose picture probability is at least `min`; without `min` the threshold fits the vector width and the script of the query (`default_min` in `viewer/sgview/src/search.rs`) |
 | `GET /api/robot` | robot name and whether this run is the arm (desk view) |
 | `GET /stream` · `/bstream` · `/lstream` | change notices (SSE), binary deltas per page, live camera layer |
-| `POST /api/reset` · `/api/level` · `/api/save` | start over, take the current camera pose as level, write the in-memory folder to disk |
+| `POST /api/reset` · `/api/level` · `/api/save` | start over (the memory before it is kept as `<memory folder>_before_reset_<unix ms>`, the last 5; `pam-arm live --undo-reset` puts the newest back), take the current camera pose as level, write the in-memory folder to disk |
 | `GET /api/metric?…` | the page's frame and latency numbers (`?metrics=1`), logged by the server |
 
 Every request needs a `Host` that names this machine: loopback, the `--bind` address, the machine name, its outgoing address, or its Tailscale names and addresses (read at start from `tailscale status --json`).

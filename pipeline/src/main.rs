@@ -1043,10 +1043,10 @@ impl LoopIo {
         let due = self.save_every > 0.0 && self.last_save.elapsed().as_secs_f64() >= self.save_every;
         if common::control::take_save() || due {
             self.last_save = Instant::now();
-            let dir = self.out.clone();
+            let (dir, view) = (self.out.clone(), out::view_now());
             let job = move || {
                 let c = Instant::now();
-                let n = out::save(&dir);
+                let n = out::save(&dir, view);
                 if c.elapsed().as_secs_f64() > 0.5 {
                     common::info!("기억 폴더 저장이 늦음: 바뀐 파일 {n} 개, {:.2} 초", c.elapsed().as_secs_f64());
                 }
@@ -4902,14 +4902,33 @@ fn main() {
         eprintln!("ondevice: --serve: {m}");
         std::process::exit(1);
     }
+    // 기억 폴더는 한 번에 한 프로세스만(끝날 때까지 쥠)
+    let _lock = common::memdir::lock(&a.out).unwrap_or_else(|e| {
+        eprintln!("ondevice: --out: {e}");
+        std::process::exit(1)
+    });
+    // 지난 실행이 저장하다 끊겼으면 마저 옮긴다
+    if let Err(e) = out::finish_save(&a.out) {
+        eprintln!("ondevice: --out {}: cannot finish the last save: {e}", a.out.display());
+        std::process::exit(1);
+    }
+    match restore::set_aside_unreadable(&a.out) {
+        Ok(None) => {}
+        Ok(Some(to)) => eprintln!("ondevice: the memory in {} could not be read (view.json is broken or missing). It was moved to {} and the map starts empty", a.out.display(), to.display()),
+        Err(e) => {
+            eprintln!("ondevice: --out: the memory could not be read and could not be moved aside: {e}");
+            std::process::exit(1);
+        }
+    }
     // Ctrl-C · SIGINT · SIGTERM(백그라운드로 띄운 경우 포함): 기억 폴더를 저장하고 끝냄(두 번째 신호는 바로 끝냄)
     {
         let (out, mem) = (a.out.clone(), a.serve.is_some());
         common::sig::on_stop(move || {
             common::info!("stop signal: saving the memory folder {}", out.display());
+            let view = out::view_now();
             out::flush_writer();
             if mem {
-                let n = out::save(&out);
+                let n = out::save(&out, view);
                 common::info!("기억 폴더 저장: 파일 {n} 개");
             }
             std::process::exit(0);
@@ -4986,6 +5005,7 @@ fn main() {
         seg = run(&a, seg, &mut io);
         // 리셋 블록으로 끝났으면 같은 스트림을 이어 읽어 빈 지도에서 다시 시작
         if stream::reset_pending() {
+            keep_before_reset(&a);
             common::info!("리셋: 지도를 비우고 다시 시작");
             continue;
         }
@@ -4996,9 +5016,10 @@ fn main() {
     }
     // 입력이 끝나도 뷰어는 계속 띄워 둠(Ctrl-C 로 끝냄, 저장 버튼 · --save-every 는 루프가 받음). --serve-exit 이면 바로 끝냄(측정·검증용)
     if serving.is_some() {
+        let view = out::view_now();
         out::flush_writer();
         let c = Instant::now();
-        let n = out::save(&a.out);
+        let n = out::save(&a.out, view);
         common::info!("기억 폴더 저장: 파일 {n} 개, {:.2} 초", c.elapsed().as_secs_f64());
         if !a.serve_exit {
             common::info!("입력 끝: 뷰어는 계속 띄워 둠(Ctrl-C 로 끝냄)");
@@ -5008,6 +5029,24 @@ fn main() {
             }
         }
     }
+}
+
+/// 리셋으로 지우기 전에: 지금 기억을 디스크에 쓰고 폴더를 옆으로 옮겨 둔다(`pam-arm live --undo-reset` 으로 되돌림)
+fn keep_before_reset(a: &Args) {
+    if out::score() {
+        return;
+    }
+    let view = out::view_now();
+    out::flush_writer();
+    if out::memory_only() {
+        out::save(&a.out, view);
+    }
+    match restore::set_aside_reset(&a.out) {
+        Ok(Some(to)) => common::info!("리셋: 지우기 전의 기억을 {} 에 옮겨 둠(되돌리기: 지도를 끄고 pam-arm live --undo-reset)", to.display()),
+        Ok(None) => {}
+        Err(e) => common::info!("리셋: 지우기 전의 기억을 옮겨 두지 못함: {e}"),
+    }
+    out::forget(&a.out);
 }
 
 /// 뷰어 수평 버튼: 한 프로그램(--serve)이면 공유 신호, 따로 띄운 뷰어면 기억 폴더의 level.req

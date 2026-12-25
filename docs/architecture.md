@@ -45,6 +45,7 @@ The object memory (`Memory::check_missing`, `link_moved` in `pipeline/src/maps.r
 - **Seeing a place again (point map).** A chunk that closes within 0.6 m and 25° of an earlier one gives that chunk only the points it does not have yet and disappears, so sweeping the same desk again does not add chunks and points each time.
 - **Arm streams (frames with joint values).** The poses come from FK and are never corrected, so no frames are kept for rebuilding the map.
 - **Scene graph and event log** (`pipeline/src/dyngraph.rs`, `events.jsonl`): [scene_graph.md](scene_graph.md). `pam-arm scan` measures from it how many seconds the map takes to follow a move (`moved.json`, [sim.md](sim.md)).
+- **Saving** (`pipeline/src/out.rs`). Changed files are written to `.save.tmp/`, renamed to `.save/` and moved into place, so a crash leaves the old or the new version; a move that was cut short is finished at the next start. One map at a time writes a folder (`<folder>.lock`, freed when the process ends). A memory that cannot be read is moved to `<folder>_unreadable_<ms>`, and the viewer's reset moves the memory to `<folder>_before_reset_<ms>` (the last five are kept; `pam-arm live --undo-reset` brings the latest back).
 
 ### Taking over the memory after a restart
 

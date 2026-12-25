@@ -20,6 +20,24 @@ fn view(dir: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(dir.join("view.json")).ok()?).ok()
 }
 
+/// 기억을 읽기 전에: 물체 파일이나 view.json 이 있는데 view.json 을 못 읽으면(깨짐 · 없음) 폴더를 옆으로 옮기고 그 자리를 돌려줌.
+/// 그대로 두면 빈 기억에서 시작한 첫 저장이 물체 파일을 모두 지운다
+pub fn set_aside_unreadable(dir: &Path) -> Result<Option<std::path::PathBuf>, String> {
+    let points = std::fs::read_dir(dir.join("objects")).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().ends_with("_points.ply"));
+    if view(dir).is_some_and(|v| v["objects"].is_array()) || !(points || dir.join("view.json").exists()) {
+        return Ok(None);
+    }
+    common::memdir::set_aside(dir, common::memdir::UNREADABLE).map(Some)
+}
+
+/// 리셋: 물체가 든 기억이면 폴더를 옆으로 옮겨 두고 그 자리를 돌려줌(빈 지도를 거듭 지운 것이 앞의 기억을 밀어내지 않게)
+pub fn set_aside_reset(dir: &Path) -> Result<Option<std::path::PathBuf>, String> {
+    if !view(dir).is_some_and(|v| v["objects"].as_array().is_some_and(|o| !o.is_empty())) {
+        return Ok(None);
+    }
+    common::memdir::set_aside(dir, common::memdir::BEFORE_RESET).map(Some)
+}
+
 fn v3(v: &serde_json::Value) -> Option<[f64; 3]> {
     let a = v.as_array()?;
     Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?])
@@ -193,6 +211,38 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 깨진 view.json: 폴더를 그대로 옮겨 둔다. 멀쩡한 기억 · 빈 폴더는 그대로
+    #[test]
+    fn an_unreadable_memory_is_moved_not_overwritten() {
+        let top = std::env::temp_dir().join(format!("pam_unreadable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let dir = top.join("desk");
+        let fill = |view: Option<&str>| {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("objects")).unwrap();
+            std::fs::write(dir.join("objects/O3_points.ply"), "점").unwrap();
+            if let Some(v) = view {
+                std::fs::write(dir.join("view.json"), v).unwrap();
+            }
+        };
+        for bad in [Some("{\"objects\": [{\"id\": 3, "), Some(""), Some("{}"), None] {
+            fill(bad);
+            let to = set_aside_unreadable(&dir).unwrap().expect("옮겨 둠");
+            assert!(!dir.exists());
+            assert_eq!(std::fs::read_to_string(to.join("objects/O3_points.ply")).unwrap(), "점");
+            assert_eq!(std::fs::read_to_string(to.join("view.json")).ok().as_deref(), bad);
+        }
+        fill(Some("{\"objects\": []}"));
+        assert!(set_aside_unreadable(&dir).unwrap().is_none() && set_aside_reset(&dir).unwrap().is_none());
+        fill(Some("{\"objects\": [{\"id\": 3}]}"));
+        assert!(set_aside_unreadable(&dir).unwrap().is_none());
+        let to = set_aside_reset(&dir).unwrap().expect("리셋 앞의 기억을 옮겨 둠");
+        assert!(!dir.exists() && to.join("objects/O3_points.ply").exists());
+        std::fs::create_dir_all(dir.join("objects")).unwrap();
+        assert!(set_aside_unreadable(&dir).unwrap().is_none());
+        std::fs::remove_dir_all(&top).unwrap();
     }
 
     #[test]

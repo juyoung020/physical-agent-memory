@@ -9,6 +9,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The viewer shows how sure an object's place is: orange dashes while only the physics says so, green with the distance in mm once the camera has looked, and one line at the top about what the arm moved.
 - The viewer says when the connection is lost or the camera stopped, and dims the old map.
 - The simulated mass of toothpaste, scissors, pens, markers and five other things follows measured objects (`docs/sim.md`).
+- `pam-arm live --undo-reset` puts back the memory from before the last Reset; the last five are kept next to the memory folder.
 - `--seg sim:<ms>:<store>` also works with `--no-drop`: a recording's kept masks go through the map again on the CPU, with the same result each time (`docs/delay.md`).
 - `ondevice --delay-log` and `delaybench` measure how long after a stop of the arm its picture is on the map, and `--seg sim:<ms>` replays a recording in real time without a GPU (`docs/delay.md`).
 - `pick` in `pam-arm seq` tries the policy and grasps computed from the mesh in the physics while the arm is on its way, and uses the one that works most often: 70 of 95 objects end on the box instead of 42 (twin arm).
@@ -191,6 +192,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ### Changed
 - `pam-arm objects` answers in a few hundredths of a second instead of about two: it reads the gripper opening from the cache and no longer loads the arm meshes.
 - The physics of every simulation is stepped by the original MuJoCo `mj_step` instead of the ported engine. `rl bench` gives the same result in every run; a step is slower with few objects (1.26 times with one) and faster from about 13 on (half the time with 40). A MuJoCo error resets that one world instead of ending the program (`physics/README.md`).
+- **호환 변경:** `pam-arm movebench` and `pam-arm sysid send` move the real arm only with `--go`, and refuse options they do not know.
+- **호환 변경:** `pam-arm calib` starts from the calibration in use when `--calib` is not given (`--calib none`: from the bare model), and keeps the file it replaces.
 - `pam-arm seq` works better on a cluttered desk: a grasp is chosen by trying it with the objects around it up to the point where the object stands at its goal, and a blocked way is taken higher or with the arm folded in.
 - `pam-arm rl on pick` asks the physics before it refuses because of a contact or the distance, and picks when nothing else gets moved.
 - `pam-arm move` runs its best plans in the physics when all of them touch something on the map, and takes one that pushes nothing.
@@ -396,6 +399,13 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The live layer of the viewer no longer drops every 8 s after one broken connection.
 - On a phone the object card no longer hides behind the search box, the reset button asks first, and the outline of the chosen object follows it.
 - Hollow objects such as cups have their centre of mass where it belongs in the simulation, whichever way they are turned.
+- `pam-arm sysid send` refuses a short plan that presses on the desk, and a plan with a key it cannot read.
+- Two maps can no longer write into the same memory folder and delete each other's objects.
+- A memory whose `view.json` cannot be read is moved aside instead of being erased by the first save.
+- A map stopped in the middle of a save leaves the old or the new version on disk, not a mix, and a full disk no longer ends it.
+- `pam-arm live` lets the map save before it stops when the arm or camera reader ends.
+- `pam-arm view --out` no longer erases a folder it did not make.
+- `pam-arm camera` takes the camera back after it was unplugged instead of ending. Tried with a stand-in camera only.
 - Cables on the map no longer stop `pam-arm rl on pick` and `pam-arm seq`: they bend out of the way, so they are left out of the collision check and of the physics that chooses a grasp.
 - `push` in `pam-arm seq` may touch everything that lies in its way, not only the nearest object, so a tube with a cable over it can be pushed aside.
 - `pam-arm seq` knows how a thin-walled object such as a roll of tape hangs in the jaws even when the map draws its wall too thick, and no longer refuses free places because it would lean.

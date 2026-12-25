@@ -157,12 +157,7 @@ pub fn run(r0: &Robot, grip: Option<&grip::Grip>, items: &[source::Item], out: &
         "hand_tilt_rad": r0.hand_tilt,
         "solve": {"joint_offset_deg_lift_elbow_wflex_wroll": [p[0] / deg, p[1] / deg, p[2] / deg, p[3] / deg], "fit": fit},
     });
-    if let Some(d) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(out, serde_json::to_string_pretty(&j).unwrap()).map_err(|e| format!("{}: {e}", out.display()))?;
-    eprintln!("보정 파일: {} · {}", out.display(), j["solve"]);
-    Ok(())
+    crate::calib::write(out, &j)
 }
 
 /// 좌표 하강(값마다 ± 한 걸음, 나아지면 그 방향으로 계속, 한 바퀴 안 나아지면 걸음 반)

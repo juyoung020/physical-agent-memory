@@ -158,7 +158,7 @@ No person is needed: the arm itself moves the objects between the two sweeps and
 
 ```
 target/release/pam-arm movebench <plan.txt> --dry                 # print the plan, no motion
-target/release/pam-arm movebench <plan.txt> --map off             # real arm (default 127.0.0.1:7755)
+target/release/pam-arm movebench <plan.txt> --map off --go        # real arm (default 127.0.0.1:7755); without --go the plan is only printed
 target/release/pam-arm twin arm/scenes/movebench.txt              # the same on the twin arm
 target/release/pam-arm movebench arm/scenes/movebench_plan.txt --arm 127.0.0.1:17755 --map on --sweep arm/scenes/movebench_sweep.json
 ```

@@ -9,6 +9,7 @@
 //! - [`horn`]: 두 경로 맞추기(TUM 읽기 · 시각 짝 · Horn 회전 · 이동)
 //! - [`prof`]: 장면 길 계측(복사 · 기다림 · 스레드별 CPU · 깨어남)
 //! - [`models`]: 모델 폴더 규칙($ONDEVICE_MODELS · models/)
+//! - [`memdir`]: 기억 폴더의 자물쇠
 //! - [`port`]: 포트를 듣는 다른 프로그램 찾기(뷰어 포트가 이미 쓰일 때)
 //! - [`sig`]: 끝내기 신호(Ctrl-C · SIGINT · SIGTERM) 받기
 //! - [`rt`]: 처리 루프 하나 + 작업 풀의 뼈대(깨우개 · epoll · 완료 줄 · 줄 · 돌려받는 버퍼)
@@ -20,6 +21,7 @@ pub mod slot;
 pub mod img;
 pub mod log;
 pub mod models;
+pub mod memdir;
 pub mod port;
 pub mod prof;
 pub mod quat;

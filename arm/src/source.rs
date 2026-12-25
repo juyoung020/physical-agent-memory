@@ -146,6 +146,15 @@ impl ArmAddr {
         }
     }
 
+    /// 실물 서보 · 카메라 서버의 포트(7755–7757)로 가나. 어느 컴퓨터든(다른 PC 의 실물도), 쌍둥이는 다른 포트다
+    pub fn real(&self) -> bool {
+        [&self.state, &self.camera, &self.motion].iter().any(|a| a.rsplit_once(':').and_then(|x| x.1.parse::<u16>().ok()).is_some_and(|p| (7755..=7757).contains(&p)))
+    }
+    /// 움직여도 되나: 쌍둥이는 늘, 실물은 인자에 `--go` 가 있을 때만
+    pub fn may_move(&self, v: &[String]) -> bool {
+        !self.real() || v.iter().any(|a| a == "--go")
+    }
+
     /// 주소에 한 줄 보내고 답 한 줄(JSON)
     pub(crate) fn ask(addr: &str, req: &Value, wait_s: u64) -> Result<Value, String> {
         let mut s = TcpStream::connect(addr).map_err(|e| format!("서보 서버 {addr}: {e}"))?;
@@ -243,6 +252,10 @@ pub fn grab_frame(addr: &str) -> std::io::Result<Grab> {
     let mut head = String::new();
     r.read_line(&mut head)?;
     let h: Value = serde_json::from_str(&head).map_err(|e| std::io::Error::other(e.to_string()))?;
+    // 카메라가 끊긴 동안 서버는 사진 대신 까닭을 답한다
+    if let Some(e) = h["error"].as_str() {
+        return Err(std::io::Error::other(e));
+    }
     let n = h["bytes"].as_u64().ok_or_else(|| std::io::Error::other("no bytes"))? as usize;
     let mut b = vec![0u8; n];
     r.read_exact(&mut b)?;
@@ -389,5 +402,6 @@ mod tests {
             assert!(ArmAddr::from_args(&["seq".into(), bad.into(), "127.0.0.1:17755".into()], REAL_ARM).is_err(), "{bad}");
         }
         assert!(ArmAddr::new("h:65535").is_err());
+        assert!(a.real() && ArmAddr::new("192.168.0.9:7755").unwrap().real() && !ArmAddr::new(TWIN_ARM).unwrap().real());
     }
 }

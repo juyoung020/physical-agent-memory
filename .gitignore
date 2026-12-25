@@ -6,3 +6,4 @@ memory_store/
 __pycache__/
 /kin/so101/assets
 /kin/so101/*.base*mm.xml
+/arm/calib/*.bak_*

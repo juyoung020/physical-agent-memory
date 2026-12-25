@@ -59,7 +59,7 @@ target/release/pam-arm servo COM12
 
 # fit the sim servo model to the real arm: excitation program, send it, fit its trace (docs/sysid.md)
 target/release/pam-arm sysid record-plan
-target/release/pam-arm sysid send data/sysid/plan.json
+target/release/pam-arm sysid send data/sysid/plan.json --go
 target/release/pam-arm sysid fit data/servo_trace/<trace>.jsonl
 
 # real arm, read-only: joint states (7755) and wrist frames (7756) into the memory and viewer

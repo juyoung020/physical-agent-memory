@@ -167,9 +167,9 @@ Each server runs in its own window; stop them with Ctrl-C.
    `--check` prints the camera's name, serial number, firmware and USB type and the size of one colour and depth frame (640 × 480), then exits. The server serves colour + aligned depth on 127.0.0.1:7756.
 4. **Calibrate the joint zeros** once per arm (window 3): with the servo torque off so the joints turn by hand, move the arm to 20 or more still poses over the desk, 1–2 s each, for about three minutes:
    ```
-   target\release\pam-arm calib --live --calib arm\calib\so101.json --out arm\calib\so101.json
+   target\release\pam-arm calib --live
    ```
-   It solves the joint zeros from the D435 depth and writes `arm\calib\so101.json` ([calibration.md](calibration.md#depth-camera-d435)).
+   It solves the joint zeros from the D435 depth starting from `arm\calib\so101.json`, and writes that file, keeping the one before as `so101.json.bak_<time>` ([calibration.md](calibration.md#depth-camera-d435)).
 5. **Live map** (window 3):
    ```
    target\release\pam-arm live
@@ -195,4 +195,7 @@ Moving the arm from PAM (`pam-arm move`) is described in [real-arm.md](real-arm.
 | `cannot load librealsense: <path>` | Install the RealSense SDK or pass `--lib`. |
 | `127.0.0.1:8092 is already in use by PID <n> (<program>) on <address>` | Stop that program (`taskkill /PID <n>`, Linux `kill <n>`) or use another port (`--port`, `--serve <port>`). |
 | `rs2_create_device: failed to set power state; your user cannot open the D435: install the RealSense udev rules ...` (Linux) | Run `sudo ./scripts/setup_udev_rules.sh` in the librealsense source folder (it writes `/etc/udev/rules.d/99-realsense-libusb.rules`), then unplug and replug the D435 (section 5). |
+| `camera lost for <n> s, trying again every 2 s: ...` | The camera server keeps running and takes the camera back when it answers again (`camera back after <n> s`). If it does not, check the USB cable. |
+| `<folder> is in use by another map (PID <n>)` | One map writes a memory folder at a time. Stop that program, or give another `--out`. |
+| `the memory in <folder> could not be read ... It was moved to <folder>_unreadable_<time>` | The map started empty; the old files are in the folder it names (the last 5 are kept). |
 | `no RealSense camera found` | Check the USB cable; close other programs that use the camera (RealSense Viewer). |
