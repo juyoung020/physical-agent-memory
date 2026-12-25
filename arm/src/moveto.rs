@@ -130,6 +130,18 @@ const FRESH_WAIT: f64 = 6.0;
 const LOOK_SEEN: f64 = LOOK_S + 0.25 + 1.0;
 /// 쉬는 자세 앞 경유점, 책상 위로 든 보기 자세(틱)
 pub(crate) const UP: [f64; 6] = [2048.0, 1300.0, 2800.0, 2810.0, 2072.0, 1503.0];
+/// 쉬는 자세에서 일어난 자세. 앞자리에 물체가 있어 옆을 보고 쉬었으면([`homes`]) 돌지 않고 제자리에서 일어난다: 돌며 일어나면 그 물체를 쓸고 간다
+pub(crate) fn up_from(s: &[f64; 6]) -> [f64; 6] {
+    let mut u = UP;
+    if (s[0] - UP[0]).abs() > 60.0 {
+        u[0] = s[0];
+    }
+    u
+}
+/// 쉬는 자세인가(옆을 보고 쉬는 것도)
+fn resting(s: &[f64; 6]) -> bool {
+    (1..5).all(|k| (s[k] - REST[k]).abs() < 60.0)
+}
 /// 집게는 GRIP_CLEAR: 이보다 오므리면 움직이는 턱이 깊이 카메라 한쪽 눈을 가려 화면 가운데 깊이가 빈다
 /// (실물 2026-12-22, 이 자세에서 깊이가 나온 화소: 1450 틱 73 %, 1800 60 %, 2072 78 %, 2500 95 %, 2900 95 %)
 pub(crate) const GRIP_CLEAR: f64 = 2500.0;
@@ -872,10 +884,9 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
         if direct {
             return w.to_vec();
         }
-        let resting = (0..5).all(|k| (start[k] - REST[k]).abs() < 60.0);
-        let mut p = match (resting, via_hover) {
-            (true, false) => vec![("up", UP)],
-            (true, true) => vec![("up", UP), ("hover", HOVER)],
+        let mut p = match (resting(&start), via_hover) {
+            (true, false) => vec![("up", up_from(&start))],
+            (true, true) => vec![("up", up_from(&start)), ("hover", HOVER)],
             (false, _) => vec![("hover", HOVER)],
         };
         // 가는 동안 집게는 잡을 때의 벌림 그대로(도중에 조금이라도 닫으면 집게 실행기가 집기로 본다).
@@ -1491,12 +1502,11 @@ fn desk_map(mem: &Path) -> Result<Vec<Obj>, String> {
 
 fn sweep_ways(start: &[f64; 6]) -> Vec<Way> {
     let mut w = vec![];
-    if (0..5).all(|k| (start[k] - REST[k]).abs() < 60.0) {
+    if resting(start) {
         // 책상에 붙은 턱을 그 자리에서 벌리면 옆 물체를 친다
-        w.push(("up", { let mut u = UP; u[5] = start[5].min(UP[5]); u }));
+        w.push(("up", { let mut u = up_from(start); u[5] = start[5].min(UP[5]); u }));
     }
     w.extend(SWEEP.map(|(p, _)| ("stop", [p[0], p[1], p[2], p[3], p[4], GRIP_CLEAR])));
-    w.extend(home_ways());
     w
 }
 
@@ -1526,7 +1536,7 @@ fn sweep_job(v: &[String], robot_xml: &Path, t0: Instant) -> Result<Value, Value
         Err(e) => return Err(fail("find", e, "start the servo server: pam-arm servo <port>")),
     };
     let objs = desk_map(&mem).map_err(|e| fail("find", format!("the map is there but could not be read: {e}"), "try again; without it the way would be checked against the desk only"))?;
-    let w = sweep_ways(&start);
+    let mut w = sweep_ways(&start);
     let bad = |e: String| fail("plan", e, "rebuild pam-arm, or check the robot model (kin/so101)");
     let model = pp::model_file(robot_xml, Path::new("data/cache")).map_err(bad)?;
     let mut pl = pp::Planner::open(&model, 1, kin::DESK_Z).map_err(bad)?;
@@ -1542,6 +1552,8 @@ fn sweep_job(v: &[String], robot_xml: &Path, t0: Instant) -> Result<Value, Value
     }
     let mut full = vec![("start", start)];
     full.extend(w.iter().copied());
+    // 쉬는 자리에 물체가 있으면 옆에서 쉰다: 그것 때문에 훑기를 거절하지 않는다
+    w.extend(clear_home(&full[full.len() - 1].1, &mem).0);
     let (p, names) = sweep_path(&robot, &full, near.0);
     let s = pl.sweep(&[p]).remove(0);
     if !s.ok {
@@ -1807,13 +1819,22 @@ mod tests {
         assert!((-720..720).all(|d| short_turn(d as f64).abs() <= 90.0));
     }
 
+    /// 옆을 보고 쉬던 팔은 제자리에서 일어난다
+    #[test]
+    fn an_arm_resting_aside_gets_up_where_it_is() {
+        let aside = [REST[0] + 700.0, REST[1], REST[2], REST[3], REST[4], REST[5]];
+        assert!(resting(&aside) && up_from(&aside)[0] == aside[0] && up_from(&aside)[1..] == UP[1..] && up_from(&REST) == UP);
+        let w = sweep_ways(&aside);
+        assert!(w[0].0 == "up" && w[0].1[0] == aside[0]);
+    }
+
     /// 훑기: 쉬는 자세에서 떠나 쉬는 자세로 끝나고, 머무는 자세마다 어깨 유격이 넘어가지 않으며, 움직임만 15 초를 넘지 않는다
     #[test]
     fn the_sweep_ends_at_rest_and_looks_from_good_poses() {
         let mut robot = kin::load(&crate::calib::real_xml()).unwrap();
         robot.apply_calib(&crate::calib::default_path()).unwrap();
         let robot = robot.in_model();
-        let w = sweep_ways(&REST);
+        let w: Vec<Way> = sweep_ways(&REST).into_iter().chain(home_ways()).collect();
         assert!(w[0].0 == "up" && w[0].1[5] <= REST[5] && w.last().unwrap().1[..5] == REST[..5]);
         for (n, q) in w.iter().filter(|x| x.0 == "stop") {
             assert!(robot.gravity_signed(&model_q(&robot, q), &[])[1] >= LOOK_AHEAD, "{n} {q:?}");

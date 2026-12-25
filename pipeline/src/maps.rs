@@ -232,6 +232,9 @@ const LOOKED: f64 = 0.5;
 const AROUND: f64 = 0.05;
 const AROUND_SEEN: f64 = 0.7;
 const AROUND_CELL: f64 = 0.01;
+/// 비어 보여 지운 칸을 뺀 나머지가 이 몫 아래면 물체가 없는 것: 남은 칸은 판정할 수(ABSENT_PTS)가 모자라 헛것으로 영영 남았다
+/// (실물 2026-12-25: 5 cm 틀리게 놓였다고 안 테이프가 9 칸만 남긴 채 온전한 메시로 그려짐)
+const HOLLOW: f64 = 0.1;
 /// 덮였던 때(covered_t)에서 이 시간(초) 안에 빈 자리가 되면 사람이 들고 간 것(carried)
 const COVER_S: f64 = 10.0;
 /// 막 놓았거나 집게가 건드린 물체(둘 다 얼마나 어긋났는지 모른다): 제대로 본 장면이 자세를 확인할 때까지([`Memory::settle`]). 그동안 관측은 세계 칸에만 더하고 몸은 쥔 순간 그대로 둔다
@@ -746,6 +749,8 @@ pub struct Obj {
     around: FastSet<(i32, i32)>,
     /// 집게 끝이 마지막으로 이 물체 자리에 들어온 장면 시각
     pub nudge_t: f64,
+    /// 칸을 지우기 시작한 뒤로 가장 많았던 칸 수([`HOLLOW`])
+    peak: usize,
     /// 이 물체가 그 자리에 있다고 마지막으로 본 카메라 자리(검출 · 검출 상자 닿음 · 칸 절반 이상 닿음)
     pub present_cam: Option<V3>,
     /// 검출되지 않은 채 빔으로 판정한 장면이 잇달아 몇 장(닿음 · 검출이면 0)
@@ -872,7 +877,7 @@ impl Obj {
     fn new(id: u32, c: V3, ext: V3, stamp: f64, seg: u32, cam: Option<V3>) -> Obj {
         Obj {
             id, score: 0.0, n_obs: 0, first_pos: c, pos: c,
-            extent: ext, last_seen: stamp, first_t: stamp, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, void: FastSet::default(), around: FastSet::default(), nudge_t: f64::NEG_INFINITY, past: 0, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, hit_cam: None, state: "seen", moved_from: None, moved_by: "", moving: None, known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, pose_by: 0, remade: 0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, foot: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
+            extent: ext, last_seen: stamp, first_t: stamp, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, void: FastSet::default(), around: FastSet::default(), nudge_t: f64::NEG_INFINITY, peak: 0, past: 0, present_cam: cam, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, hit_cam: None, state: "seen", moved_from: None, moved_by: "", moving: None, known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, pose_by: 0, remade: 0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, foot: None, free: FastMap::default(), free_cam: None, cells: Default::default(), support: FastMap::default(),
             crop: None, crop_area: 0, crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: seg, segs: vec![], nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
             mdirty: true, solid: Default::default(), span: Default::default(), gallery: vec![], gcell: gcell(&c), look_seg: 0, seen_c: c, seen_t: stamp,
             views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), restored: None,
@@ -1519,7 +1524,7 @@ impl Memory {
         let g = gcell(&pos);
         let state = if state == "seen" { "seen" } else { "gone" };
         self.objs.push(Obj {
-            id, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, void: FastSet::default(), around: FastSet::default(), nudge_t: f64::NEG_INFINITY, past: seen_before, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, hit_cam: None, state, moved_from, moved_by: "", moving: None, known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, pose_by: 0, remade: 0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, foot: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
+            id, score, n_obs, first_pos: pos, pos, extent, last_seen: 0.0, first_t: 0.0, held_seq: 0, absent: 0.0, absent_cam: None, absent_spread: false, void: FastSet::default(), around: FastSet::default(), nudge_t: f64::NEG_INFINITY, peak: 0, past: seen_before, present_cam: None, absent_run: 0, covered_t: f64::NEG_INFINITY, cover_from: f64::NEG_INFINITY, off_t: 0.0, vis_free: 0, vis_hit: 0, hit_cam: None, state, moved_from, moved_by: "", moving: None, known: [0.0; 3], pose: HERE, body: None, pose_ver: 0, pose_t: 0.0, pose_by: 0, remade: 0, frame: id, ctr: [0.0; 3], size: [0.0; 3], pose_saved: 0, shape_pose: HERE, carry: None, carry0: None, settle: None, foot: None, free: FastMap::default(), free_cam: None, cells: std::sync::Arc::new(cells), support: support.clone(),
             crop: None, crop_area: 0, crop_ver: 0, dirty: true, stamp: 1, n_pts: pts.len(), crop_saved: 0, cells_saved: pts.len(), saved_t: 0.0, last_seg: RESTORED_SEGS[APART_N - 1], segs: RESTORED_SEGS.to_vec(), nested: vec![], desk_sum: 0.0, desk_n: 0, desk_hi: 0,
             mdirty: true, solid: Default::default(), span: Default::default(), gallery, gcell: g, look_seg: RESTORED_SEGS[APART_N - 1], seen_c: pos, seen_t: 0.0,
             views: vec![], shape: None, shape_asked: 0, shape_top: 0.0, shape_stamp: 0, shape_saved: 0, mesh_saved: 0, mesh_ver: 0, mesh_hist: Default::default(), restored: Some(std::sync::Arc::new(saved)), marks: vec![], marked: false,
@@ -2974,6 +2979,11 @@ impl Memory {
                 continue;
             }
             // 칸 지우기: 빔이 CELL_CARVE_N 장 쌓인 칸(그 사이 닿으면 0 부터)은 물체에서 뺀다. 이웃과 한 물체로 합쳐진 것 · 일부만 옮겨진 것도 빈 쪽만 줄어듦
+            if o.settle.is_none() && !seen.contains(&o.id) && (o.cells.len() as f64) < HOLLOW * o.peak as f64 {
+                (o.state, o.off_t, o.mdirty) = ("gone", t, true);
+                common::info!("gone: #{} 칸 {} 가운데 {} 만 남음", o.id, o.peak, o.cells.len());
+                continue;
+            }
             let vote = o.free_cam.is_none_or(|c0| crate::geom::norm(&crate::geom::sub(&c0, pwc)) > 0.008);
             if vote && cls.iter().any(|c| c.3) {
                 o.free_cam = Some(*pwc);
@@ -3253,6 +3263,7 @@ fn carve_cells(o: &mut Obj, del: &[u64], index: &mut KeyIndex, vox: f64, sup: f6
         let keep: FastSet<u64> = b.cells.values().map(|v| key(&mean(v), sup)).collect();
         b.support.retain(|k, _| keep.contains(k));
     }
+    o.peak = o.peak.max(o.cells.len());
     let cells = std::sync::Arc::make_mut(&mut o.cells);
     for k in del {
         cells.remove(k);
@@ -4691,6 +4702,23 @@ mod tests {
         }).collect();
         assert_eq!(gone(&pen_run([0.3, 0.0, 0.28], &[], Some(&hide), true, true)), None, "둘레를 못 봄");
         assert_eq!(gone(&pen_run([0.3, 0.0, 0.28], &[], Some(&hide), true, false)), Some(LOW_NEED as usize - 1), "건드린 적이 없으면 그 자리만");
+    }
+
+    /// 칸이 거의 다 비어 보여 지워진 물체는 없는 것이다: 옆 물체의 상자가 닿아 있어도, 남은 칸이 판정하기에 모자라도
+    #[test]
+    fn a_hollow_record_goes() {
+        let run = |left: usize| {
+            let mut m = mem_with(MUG.0, MUG.1);
+            let o = &mut m.objs[0];
+            o.peak = o.cells.len();
+            let cut: Vec<u64> = o.cells.keys().copied().skip(left).collect();
+            cut.iter().for_each(|k| drop(std::sync::Arc::make_mut(&mut o.cells).remove(k)));
+            m.n_seg += 1;
+            let cam = [0.3, 0.0, 0.45];
+            m.check_missing(&HashSet::new(), TK, &DOWN, &cam, &ray_depth(&cam, &[MUG], 0.001, 2), TW, TH, 0.0, None, 6.0);
+            m.objs[0].state
+        };
+        assert_eq!((run(7), run(usize::MAX)), ("gone", "seen"));
     }
 
     /// 옆 물체의 검출 상자가 닿은 것은 낮은 물체를 본 것이 아니다: 그 카메라 자리에서 펜을 본 적이 없으면 '있다가 없어짐'이 아님

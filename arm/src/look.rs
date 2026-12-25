@@ -219,7 +219,7 @@ pub(crate) fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         let (keep, stop_at) = jaws(held, start[5]);
         let up = |p: [f64; 6]| -> Way { ("up", std::array::from_fn(|i| if i == 5 { keep } else if i == 4 { start[4] } else { p[i] })) };
 // 마지막 둘: 손목을 그대로 두고는 볼 자세가 없거나 길이 막힐 때만(정책이 손목을 많이 돌려 놓고 끝난 뒤) 쉴 때 돌림으로 되돌려 본다
-        let mut lifts: Vec<Vec<Way>> = if low { vec![vec![up(UP)], vec![up(UP), up(HOVER)]] } else { vec![vec![], vec![up(HOVER)]] };
+        let mut lifts: Vec<Vec<Way>> = if low { let u = crate::moveto::up_from(&start); vec![vec![up(u)], vec![up(u), up(HOVER)]] } else { vec![vec![], vec![up(HOVER)]] };
         let back = |p: [f64; 6]| -> Way { let mut w = up(p); w.1[4] = UP[4]; w };
         lifts.extend([vec![up(UP), back(HOVER)], vec![back(HOVER)]]);
         let mut check = Check::new(&robot, robot_xml, &objs)?;

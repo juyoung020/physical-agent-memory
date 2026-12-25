@@ -790,7 +790,7 @@ fn plan(run: &mut Run, check: &mut crate::rl::Check, part: &[(usize, &Step)], he
     let (mut w, mut of): (Vec<Way>, Vec<usize>) = (vec![], vec![]);
     if held.is_none() && low(&run.robot, from) {
         // 무엇을 문 채면 계속 조인다: 지금 자리를 목표로 걸면 힘이 0 이 된다
-        run.at = with5(UP, if run.shut.is_some() { kin::GRIP_TICK0 } else { from[5] });
+        run.at = with5(crate::moveto::up_from(from), if run.shut.is_some() { kin::GRIP_TICK0 } else { from[5] });
         w.push(("up", run.at));
         of.push(n);
     }
@@ -1268,7 +1268,11 @@ impl Go<'_> {
                         }
                         // 어느 길로도 치면 처음 길로 간다: 놓기는 된다
                         None if stands => {}
-                        None => return Err((p.0, format!("the held object would not stand there: it ends up leaning by {:.0} degrees, {:.0} mm away and {:.0} mm over it, and so it does around it", first.0.lean.to_degrees(), first.0.off(first.1) * 1e3, (first.0.foot[2] - first.1[2]) * 1e3))),
+                        None => {
+                            // 놓지 않았다: 아직 들고 있다
+                            self.run = before_run;
+                            return Err((p.0, format!("the held object would not stand there: it ends up leaning by {:.0} degrees, {:.0} mm away and {:.0} mm over it, and so it does around it", first.0.lean.to_degrees(), first.0.off(first.1) * 1e3, (first.0.foot[2] - first.1[2]) * 1e3)));
+                        }
                     }
                 }
                 fate["ms"] = json!((t.elapsed().as_secs_f64() * 1e3).round());
@@ -1305,8 +1309,11 @@ impl Go<'_> {
             how["held"] = json!(1.0);
         }
         let s = crate::moveto::send_as(&self.arm, Some(&from), &w, &how, in_hand(held.as_ref(), self.run.held.as_ref()))
-            // 끝에 못 간 것은 마지막 단계의 일이다
-            .map_err(|e| (if e.contains(SHORT_WHY) { n + took - 1 } else { n }, e))?;
+            // 끝에 못 간 것은 마지막 단계의 일이다. 가다 선 팔은 아직 들고 있을 수 있다
+            .map_err(|e| {
+                self.run.held = held.clone();
+                (if e.contains(SHORT_WHY) { n + took - 1 } else { n }, e)
+            })?;
         // 놓을 곳에 닿은 물체는 턱에서 밀려 올라가기도 한다: 내리기 전까지만 오므라든 것을 본다
         let low = w[..hand].iter().position(|x| x.0 == "lower").filter(|k| *k > 0).map_or(f64::MAX, |k| s.times[k - 1]);
         if held.is_some() && lost(&s.text, crate::held::grip_empty_tick(), low) {
@@ -1560,7 +1567,7 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
 
     // 움직이기 전: 단계마다 닿는지, 시킨 자리가 다른 물체와 겹치는지 끝까지 셈해 본다. 집은 뒤의 손 자세는 물체 위에서 곧게 문 것으로 어림
     let mut check = crate::rl::Check::new(&run.robot, robot_xml, &run.objs)?;
-    let mut dry = Run { at: if low(&run.robot, &start) { UP } else { start }, ..run.clone() };
+    let mut dry = Run { at: if low(&run.robot, &start) { crate::moveto::up_from(&start) } else { start }, ..run.clone() };
     // 손이 물체를 밀거나 끌고 나면 옆 물체들이 어디 있을지 미리 알 수 없다: 자리가 비었는지는 그때 지도로 본다
     let mut stirred = false;
     for (n, s) in steps.iter().enumerate() {
