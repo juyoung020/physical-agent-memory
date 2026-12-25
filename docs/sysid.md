@@ -42,18 +42,18 @@ The rotor inertia (`armature`) is 0.014 kg·m² for every joint. `creep` is the 
 
 Traces of `data/servo_trace`. A trace from before the 25th is held out when (unix ms in its name / 1000, whole) % 3 = 0; the lab PC's fit used recordings with 50, perhaps some of these. Nothing was fitted to those of 2026-12-25 (names from 1798140518687). Blocks are stretches of runs less than a minute apart. Fingertip RMS in mm through the arm model, still · slow · fast · holding, without the weight of the held object:
 
-| traces | runs · blocks | model before | now |
-|---|---|---|---|
-| 2026-12-25, keyed, empty hand | 90 · 10 | 1.28 · 2.13 · 3.34 · – | 1.16 · 1.14 · 0.87 · – |
-| 2026-12-25, keyed, holding | 13 · 4 | 2.10 · 1.98 · 3.30 · 5.17 | 1.56 · 1.58 · 1.29 · 2.00 |
-| 2026-12-25, policy, empty hand | 18 · 4 | 5.35 · 3.30 · 4.11 · – | 3.67 · 1.87 · 1.87 · – |
-| 2026-12-25, policy, holding | 7 · 3 | – · 2.98 · 3.32 · 4.38 | – · 1.25 · 1.49 · 2.32 |
-| before, 254, policy | 5 · 3 | 4.76 · 3.05 · 2.72 · 3.43 | 2.13 · 1.22 · 2.13 · 2.77 |
-| before, 254, keyed | 33 · 3 | 1.37 · 1.74 · 2.30 · 3.13 | 1.25 · 1.16 · 0.93 · 1.75 |
-| before, 50, policy | 32 · 20 | 2.73 · 3.28 · 3.97 · 3.11 | 1.21 · 1.71 · 2.74 · 2.71 |
-| before, 50, keyed | 451 · 54 | 3.37 · 2.63 · 3.17 · 4.21 | 3.37 · 2.44 · 2.63 · 3.41 |
+| traces | runs · blocks | tips off, mm |
+|---|---|---|
+| 2026-12-25, keyed, empty hand | 90 · 10 | 1.16 · 1.14 · 0.87 · – |
+| 2026-12-25, keyed, holding | 13 · 4 | 1.56 · 1.58 · 1.29 · 2.00 |
+| 2026-12-25, policy, empty hand | 18 · 4 | 3.67 · 1.87 · 1.87 · – |
+| 2026-12-25, policy, holding | 7 · 3 | – · 1.25 · 1.49 · 2.32 |
+| before the 25th, 254, policy | 5 · 3 | 2.13 · 1.22 · 2.13 · 2.77 |
+| before the 25th, 254, keyed | 33 · 3 | 1.25 · 1.16 · 0.93 · 1.75 |
+| before the 25th, 50, policy | 32 · 20 | 1.21 · 1.71 · 2.74 · 2.71 |
+| before the 25th, 50, keyed | 451 · 54 | 3.37 · 2.44 · 2.63 · 3.41 |
 
-"Model before" had its own gains (kp up to 75), a friction that grew with the servo's own torque, and an acceleration per joint. The 451 keyed runs are led by a few in which the arm was stopped by something.
+The 451 keyed runs are led by a few in which the arm was stopped by something.
 
 The loads were not used to fit anything here. In the fast reads of the policy runs with 254 they are 23, 38, 55, 23, 25 and 29 off the real ones (RMS, base to gripper).
 
@@ -100,8 +100,8 @@ Before writing, the program runs in the physics (arm + desk, current servo model
 | arm geoms touching the desk (outside the moves that leave and reach rest) | none | none |
 | self-contact of arm collision geoms at every key pose | none | none (at rest the gripper rests against the shoulder) |
 | lowest arm body origin above the desk | ≥ 60 mm | 77 mm |
-| joint tracking error of the arm joints (server collision stop: 80 ticks) | < 60 ticks | ≤ 31 ticks |
-| actuator force / torque limit of the arm joints (server collision stop: load 600/1000; load is PWM duty, which also rises with speed) | < 0.45 | ≤ 0.42 |
+| joint tracking error of the arm joints (server collision stop: 250 ticks) | < 60 ticks | ≤ 31 ticks |
+| actuator force / torque limit of the arm joints (server collision stop: load 900/1000; load is PWM duty, which also rises with speed) | < 0.45 | ≤ 0.42 |
 
 A program that fails is written to `<out>.rejected.json` with the report and nothing is sent.
 

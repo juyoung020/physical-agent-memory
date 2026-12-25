@@ -19,17 +19,18 @@ The real arm moves a toothpaste sachet and a flat white tube, seen in the viewer
 
 - **Pose from kinematics.** The base is fixed, so the camera pose is FK(joint angles) × the calibrated wrist camera (`kin/`, from the SO-101 MJCF in `kin/so101/`).
 - **Depth.** The real arm uses the wrist D435's own depth. The simulation estimates depth from the photos: Depth Anything 3 over up to 8 wrist photos with their FK camera poses, fitted to the desk plane known from FK. On photoreal renders: objects median error 4 mm, coverage 97 %.
-- **Object memory and viewer.** The [ondevice](https://github.com/juyoung020/ondevice-scene-memory) object memory (`pipeline/`): C-RADIOv4 → SAM 3 class-agnostic segmentation (own CUDA), names from the same C-RADIOv4 pass (its SigLIP2-g head) and text search, a 2 mm point map, a scene graph. The 3D viewer runs on port 8092 and draws the arm at each frame's joint angles.
+- **Object memory and viewer.** The [ondevice](https://github.com/juyoung020/ondevice-scene-memory) object memory (`pipeline/`): C-RADIOv4 → SAM 3 class-agnostic segmentation (own CUDA), names from the same C-RADIOv4 pass (its SigLIP2-g head) and text search, a point map (1 mm cells on the real arm, 2 mm in the simulation), a scene graph. The 3D viewer runs on port 8092 and draws the arm at each frame's joint angles.
 - **Simulated desk.** Google Scanned Objects on a desk, wrist-camera sweeps that keep the camera at least 6 cm from every object, and true depth for every frame.
 - **Scores against the truth.** Depth benchmark on photoreal renders, objects found, and map vs true surface (accuracy, completeness, F-score), shown on a card in the viewer.
 - **Real recording vs LiDAR.** `realbench` scores the camera path, point map and objects built from a real lab recording against a LiDAR reference ([docs/realbench.md](docs/realbench.md)).
 - **Dynamic objects.** Scores on the Meridian dynamic object mapping benchmark (moved, removed, added, swapped, moving), identity, and the real arm, with their conditions and what is still open ([docs/experiments.md](docs/experiments.md)); the problem and the method: [docs/dynamic_objects.md](docs/dynamic_objects.md).
 - **Agent commands.** `pam-arm objects` and `pam-arm plan pick` give JSON:
-  - object sizes from their points and the gripper opening measured from the jaw meshes;
+  - object sizes from their meshes and the gripper opening measured from the jaw meshes;
   - pick paths tried straight down, then tilted, with every step checked against the desk and the objects;
   - wrist-camera shots per waypoint.
 
   A Claude Code project skill (`.claude/skills/pam-sim`) walks through the loop.
+- **Moving things.** On the real arm or its twin in physics, `pam-arm move` carries an object to a place, `pam-arm seq` does a whole list (pick, place on, push, press, rest) in one call, and `pam-arm rl on` runs learned picking and placing ([docs/agent-cli.md](docs/agent-cli.md#several-things-in-a-row), [docs/rl.md](docs/rl.md)).
 - **Joint-level drive.** `pam-arm drive` runs a whole joint sequence written by the agent (all six joints, keyframes and timing) in physics at once and reports contacts, grasp, slip, release, object poses, limit violations and joint fixes, with wrist-camera shots and the viewer on request.
 
 ## Quick start
@@ -73,8 +74,10 @@ Model files are not in git: `pam-arm models` lists what the default pipeline nee
 
 | Scene | Depth error (median, objects) | Map → true surface (median) | True surface covered (2 cm) | F-score 2 cm |
 |---|---|---|---|---|
-| `desk.txt` | 6 mm | 2 mm | 98 % | 97 % |
-| `ring.txt` | 12 mm | 3 mm | 94 % | 90 % |
+| `desk.txt` | 6 mm | 2 mm | 98 % | 98 % |
+| `ring.txt` | 12 mm | 2 mm | 75 % | 80 % |
+
+Model depth; every scene, with the objects found: [docs/gate.md](docs/gate.md).
 
 Depth benchmark on held-out photoreal scenes (default `da3`): objects median 4 mm, p90 16 mm, all p90 12 mm, coverage 97 %.
 
@@ -91,7 +94,7 @@ Depth benchmark on held-out photoreal scenes (default `da3`): objects median 4 m
 | `vocab/` | object and structure names with their text vectors |
 | `pipeline/` | `ondevice`: object memory, point map, scene graph, viewer server |
 | [`slam/`](slam/README.md), `common/`, [`viewer/sgview/`](viewer/sgview/README.md) | stream format, shared pieces, viewer pages |
-| `arm/scenes/` | simulated desks (`desk`, `ring`, `mix1`, `mix2`) |
+| `arm/scenes/` | simulated desks: mapping (`desk`, `ring`, `mix1`, …), picking, clutter, things a person moves, drawers and buttons ([docs/sim.md](docs/sim.md#scene)) |
 | `.claude/skills/pam-sim/` | Claude Code skill for the sim-first loop |
 
 ## License

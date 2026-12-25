@@ -49,7 +49,7 @@ Per-object rows include every Hungarian pair with IoU above 0, so a memory objec
 
 ## Results (2026-12-19, master 6847bea)
 
-`arm/bench.sh`, all ten scenes, exact depth (`gt`) and the default model depth (`model`).
+`arm/bench.sh`, all ten scenes, exact depth (`gt`) and the default model depth (`model`). The segmenter and the merge rules have changed since; the objects found by the present ones are in [gate.md](gate.md), and `arm/bench.sh` gives this table again.
 
 | scene | depth | truth | memory | P / R / F1 @0.25 | P / R / F1 @0.5 | mAP | pos AP 2 cm / 1 cm | mean IoU | cover / spill | voxel IoU | voxel cover / spill | mean \|size\| % | xy mm | \|z\| mm | names |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|

@@ -246,8 +246,7 @@ v2 `dynamic2`, ground-truth masks, moving camera. The camera of this benchmark i
 | median time after the first empty view | 2.7 s | 0.2 s |
 | wrong removals on `static` | – | 0 |
 
-The left column was measured with the sensor-depth rules off (see v1 above), so the gain will be smaller once they are on.
-State: in development; real masks open.
+The left column was measured with the sensor-depth rules off (see v1 above), so the gain is smaller with them on. With real masks: open.
 
 ## 4. Is it the same object?
 

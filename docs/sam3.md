@@ -38,7 +38,7 @@ Timing (RTX 5070 Ti, 640 × 480, 9 prompts): from features 150–330 ms per fram
 | "object", "small object", "item" | 4.8 | 4/24 (2/2 · 0 · 2/14 · 0 · 0) | 44 | 57 |
 | `vocab/sam3_prompts.txt` (9) | 0.7 | 7/24 (0 · 0 · 6/14 · 1/1 · 0) | 0 | 119 |
 | 12 desk nouns | 0.8 | 7/24 (0 · 0 · 6/14 · 1/1 · 0) | 0 | 160 |
-| `vocab/indoor.txt` names (131) | 9.0 | 10/24 (0 · 2/6 · 7/14 · 1/1 · 0) | 69 | 2446 |
+| `vocab/indoor.txt` names (the 131 it had on 2026-12-21) | 9.0 | 10/24 (0 · 2/6 · 7/14 · 1/1 · 0) | 69 | 2446 |
 | `everything`, 16 × 16 points | 5.9 | 11/24 (2/2 · 3/6 · 5/14 · 0 · 1/1) | 46 | 370 |
 | `everything`, 32 × 32 points | 7.8 | 14/24 (2/2 · 5/6 · 6/14 · 0 · 1/1) | 62 | 1500 |
 | `everything`, 48 × 48 points | 9.2 | 13/24 | 76 | 1450 |

@@ -4,22 +4,11 @@ How the memory keeps one entry per real object and picks its name. Code: `pipeli
 
 ## The robot's own pixels
 
-The two gripper jaws fill about a third of every wrist D435 photo, and the segmenter segments them like any object. Such a mask covers a jaw and runs on into whatever lies beside it in the photo. `pam-arm` clears the jaw depth, so only the spill kept depth: the multi-tap, cables, box and calculator beside the jaw became one object that followed the arm (the live "radiator", 29 × 34 × 10 cm), and crops of the jaw itself were named "stapler".
+The two gripper jaws fill about a third of every wrist D435 photo, and the segmenter segments them like any object. Such a mask covers a jaw and runs on into whatever lies beside it in the photo. `pam-arm` clears the jaw depth, so only the spill keeps depth, and left in the memory it joins what lies beside the jaw into one object that follows the arm.
 
 `pam-arm` sends the rendered gripper pixels with each frame (the self mask, [docs/sim.md](sim.md)). Before a frame's masks reach the memory, `ondevice` splits the self mask into its connected parts (the two jaws) and drops a mask when its overlap with one part is at least half of the smaller of the two (`SELF_OVL` 0.5): a mask that covers a jaw and spills sideways, and a mask on a piece of a jaw, are the robot; an object mask that runs a few pixels onto a jaw edge stays. A mask that reaches the bottom edge of the photo with at least 80 % of its pixels between the two jaws (`BETWEEN_JAWS`; per row, between the right end of one jaw and the left end of the other) is the desk seen between the jaws and is dropped too: the point-grid segmenter outlines that wedge, and model depth lifts it a few centimetres off the desk. Jaw pixels inside an object's photo are painted grey (114) before the photo vector is computed. The `스트림 끝` log line counts the dropped masks.
 
-Replays of the real desk recordings (`pam-arm --replay data/calib/rec_<t> --depth cam | ondevice … --embed none --complete none`, the same cached masks both times), objects as extent in cm (observations):
-
-| recording | frames | masks dropped | before | after |
-|---|---|---|---|---|
-| rec_1797676668 | 25 | 29 | 17 × 7 × 5 (19) | 6 × 4 × 3 (7), 5 × 4 × 6 (6) |
-| rec_1797681090 | 29 | 26 | 16 × 19 × 11 (12), 6 × 3 × 4 (5) | 6 × 3 × 4 (5), 3 × 10 × 4 (5) |
-| rec_1797694824 | 30 | 30 | 13 × 10 × 7 (12) | none |
-| rec_1797748402 | 50 | 82 of 158 | 16 × 20 × 12 (35), 11 × 18 × 10 (11), 7 × 6 × 7 (7), 3 × 3 × 3 (10) | 15 × 17 × 13 (9, the black box), 7 × 3 × 7 (5), 3 × 3 × 3 (10) |
-
-On rec_1797748402 the 158 masks fall in two groups by the larger of (share of the mask on the gripper, share of a jaw the mask covers): 0–0.2 holds 63 masks (objects), 0.7–1.0 holds 76 (jaws and jaw spill), 0.2–0.7 holds 19.
-
-`data/real/arm_wide1` (2026-12-19) was taken with another camera mount: the jaws rendered from today's calibration do not line up with that video, so it cannot be replayed with the self mask.
+In the real desk recording rec_1797748402 the 158 masks fall in two groups by the larger of (share of the mask on the gripper, share of a jaw the mask covers): 0–0.2 holds 63 masks (objects), 0.7–1.0 holds 76 (jaws and jaw spill), 0.2–0.7 holds 19.
 
 ## Segmenter
 
@@ -41,20 +30,20 @@ Model depth (DA3) smears object edges and the segmenter sometimes splits one obj
 
 ## Names
 
-The object embedding is compared with every name in the name table (142 names, `vocab/indoor.txt`). The embedding is SigLIP2-giant: each mask of each keyframe gets a vector from the same RADIO pass ([identity.md](identity.md#names-from-the-same-radio-pass)), the table is `vocab/siglip2-g/indoor.voc`, and the object embedding is the mean of its mask vectors (weight = mask pixels off the jaw). A photo does not know size: a mug seen from above looks like a bucket or bowl, the front of a box like a book, envelope or poster. Each name has a usual size in `vocab/sizes.txt`: the longest side range and, for flat things (`h<`), the highest height-to-width ratio, and for some names (`h>`) the lowest: a tape roll is at least a quarter as tall as it is wide (`tape … h>0.25`), so a flat piece of paper next to a roll, whose mask vector sees the roll, is not named tape. What was seen of an object may be thinner than the object: of a roll seen from above, often only the top rim, 1 cm thick, is in the map. "Too flat" (`h>`) therefore compares the height of its top above the measured desk, the most its height can be, and "too tall" (`h<`) the thickness that was seen, the least it can be. The too-small penalty stops at 0.04 (`SIZE_LO_MAX`): the wrist camera sees large things in pieces, and 2–5 cm pieces of a keyboard (cosine 0.13–0.15 for keyboard, 0.07–0.10 for keys and keypad) otherwise lost keyboard to the 28 cm lower bound. Things the wrist camera usually sees in pieces have low lower bounds (cable 2 cm, paper 3 cm, toothpaste 5 cm): on the real desk a cable plug or a strip of paper was otherwise named `charger` or `box`. Measured thickness is not used: on the real recordings papers and cable bundles measure 2–6 cm thick (piles, depth noise), and a thinnest-side range turned 7 of 23 right names into box, cardboard, can or charger ([identity.md](identity.md#names-from-the-same-radio-pass)). A name whose range does not fit the measured box loses `SIZE_W` (0.2) × ln(how far it is off) from its cosine. The lower end is loosened by 1.25 because model depth measures objects about 0.8 of their true size.
+The object embedding is compared with every name in the name table (141 names, `vocab/indoor.txt`). The embedding is SigLIP2-giant: each mask of each keyframe gets a vector from the same RADIO pass ([identity.md](identity.md#names-from-the-same-radio-pass)), the table is `vocab/siglip2-g/indoor.voc`, and the object embedding is the mean of its mask vectors (weight = mask pixels off the jaw). A photo does not know size: a mug seen from above looks like a bucket or bowl, the front of a box like a book, envelope or poster. Each name has a usual size in `vocab/sizes.txt`: the longest side range and, for flat things (`h<`), the highest height-to-width ratio, and for some names (`h>`) the lowest: a tape roll is at least a quarter as tall as it is wide (`tape … h>0.25`), so a flat piece of paper next to a roll, whose mask vector sees the roll, is not named tape. What was seen of an object may be thinner than the object: of a roll seen from above, often only the top rim, 1 cm thick, is in the map. "Too flat" (`h>`) therefore compares the height of its top above the measured desk, the most its height can be, and "too tall" (`h<`) the thickness that was seen, the least it can be. The too-small penalty takes at most 0.04 off the cosine (`SIZE_LO_MAX` 0.2 × `SIZE_W`): the wrist camera sees large things in pieces, and 2–5 cm pieces of a keyboard (cosine 0.13–0.15 for keyboard, 0.07–0.10 for keys and keypad) otherwise lost keyboard to the 28 cm lower bound. Things the wrist camera usually sees in pieces have low lower bounds (cable 2 cm, paper 3 cm, toothpaste 5 cm): on the real desk a cable plug or a strip of paper was otherwise named `charger` or `box`. Measured thickness is not used: on the real recordings papers and cable bundles measure 2–6 cm thick (piles, depth noise), and a thinnest-side range turned 7 of 23 right names into box, cardboard, can or charger ([identity.md](identity.md#names-from-the-same-radio-pass)). A name whose range does not fit the measured box loses `SIZE_W` (0.2) × ln(how far it is off) from its cosine. The lower end is loosened by 1.25 because model depth measures objects about 0.8 of their true size.
 
 `vocab/indoor.txt` also holds desk and tool names seen on the real desk (bolt, screw, nut, keypad, toothpaste, tube, chopsticks, eraser, usb stick) and general names (mug, cereal box, crayon box, smartphone, figurine, toy car, jar, vase, …) so a common object has a name that fits it.
 
 Objects carried over from the last run (restored, not yet seen again) get their names from their stored vectors as soon as the name table is read. The mean over all masks settles on its own. Names change as an object grows and merges, never back to a name shown before: on the four real recordings 0.2 changes per object-minute, in a 30 s sim gate scan about one change per object (desk: 16 changes over 14 objects, 0 back). A shown name changes only when another name leads it, after the size prior, by more than the mean of that many masks wavers: `VIEW_SD` / √(number of masks), where 0.011 is the spread (standard deviation) of the cosine difference between the best two names from one mask to the next, the median over the objects of the eleven recordings below. A name that is clearly wrong is replaced as soon as the mean vector says so. `ONDEVICE_NAME_DEBUG=1` logs per object the changes, the returns to an earlier name and the time shown (`namechg`).
 
-Names in the eleven recordings of [dynamic_bench.md](dynamic_bench.md#objects-the-arm-moved-in-a-recording-pam-arm-carried), where the arm picks things up and puts them down, replayed with the same stored masks. The right names of 121 objects were set by eye from their photos (razors, the desk mat and holes seen through a roll have no name in the table and are left out). "Before" takes the best name at every photo and the seen thickness as the height:
+Names in the eleven recordings of [dynamic_bench.md](dynamic_bench.md#objects-the-arm-moved-in-a-recording-pam-arm-carried), where the arm picks things up and puts them down, replayed with the same stored masks. The right names of 121 objects were set by eye from their photos (razors, the desk mat and holes seen through a roll have no name in the table and are left out):
 
-| | before | now |
-|---|---|---|
-| right name at the end | 110 of 121 | 111 of 121 |
-| share of the time with a right name | 0.909 | 0.919 |
-| name changes, the 121 objects · all 198 | 41 · 73 | 31 · 55 |
-| changes from a right to a wrong name | 7 | 4 |
+| | |
+|---|---|
+| right name at the end | 111 of 121 |
+| share of the time with a right name | 0.919 |
+| name changes, the 121 objects · all 198 | 31 · 55 |
+| changes from a right to a wrong name | 4 |
 
 The remaining wrong names are glossy bags read as `paper` and pieces of a large box. How well one mask alone names its object (2824 masks): 71 % right over all; 73 % without jaw pixels, 55 % with 20 to 30 % of them; 78 % when the mask shows at least 90 % of the object, 62 % when it shows less than half. Weighing masks by either, or leaving more of them out, does not give more right names than weighing by pixels: the mean already takes care of them.
 
@@ -76,21 +65,4 @@ A frame with depth on less than 10 % of its sampled pixels is `desk not in view`
 | sim `gate_desk`, DA3 depth | −14.7 mm, tilt 0.6° |
 | real `cap260` (D435) | −15.5 … −12.7 mm over the recording, tilt 0.2–0.6° |
 
-## Numbers (2026-12-17, DA3 recordings, `pam-arm check`)
-
-Names right / judged, extra objects. `pv` is the `pam-arm view pick --pick 0` stream (scan + pick).
-
-| scene | depth | names before | names after | extra before | extra after |
-|---|---|---|---|---|---|
-| pick | gt | 3/5 | 5/5 | 0 | 0 |
-| pick | model | 3/5 | 5/5 | 2 | 0 |
-| desk | gt | 8/10 | 9/10 | 0 | 0 |
-| desk | model | 6/9 | 7/9 | 1 | 0 |
-| mix1 | gt | 6/8 | 7/8 | 0 | 0 |
-| mix1 | model | 6/8 | 7/8 | 0 | 0 |
-| mix2 | gt | 2/6 | 4/6 | 1 | 1 |
-| mix2 | model | 3/7 | 5/7 | 3 | 3 |
-| pv | model | 3/5 | 5/5 | 3 | 0 |
-
-Total names 40/63 → 54/63, extra objects 10 → 4. Found objects, position error and hidden-part chamfer distance are unchanged. Live `pam-arm view arm/scenes/pick.txt --pick 0`: 7 → 5 objects, names 2/5 → 5/5, the same in three playbacks at live rate.
-
+Found, extra and rightly named objects per sim scene: [gate.md](gate.md#baseline-armgate_baselinetsv).

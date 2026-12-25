@@ -28,7 +28,7 @@ OUTPUT
   --serve \"<port> [viewer args]\"  viewer in the same process (e.g. --serve 8092); viewer args: --bind <addr>,
                          --search-model <dir>, --vocab <file>
   --serve-exit           end the viewer when the input ends
-  --save-every S         with --serve, write the memory folder every S seconds (default 10, 0 = only at the end)
+  --save-every S         with --serve, write the memory folder every S seconds (changed files only, default 1, 0 = only at the end)
   --quiet                fewer log lines
 
 MAP

@@ -28,11 +28,11 @@ Run it with the GPU otherwise idle: with the GPU shared, the object numbers move
 
 ## Baseline (`arm/gate_baseline.tsv`)
 
-Measured 2026-12-25 with the RADIO → SAM 3 segmenter: the gate's streams replayed with its `ondevice` arguments (shape completion on) from stored masks (`--seg-cache`), then `pam-arm check` and `pam-arm quality`. The two `desk_calib` rows are from the segmenter before it: on the present `desk_calib` render the calibration solver ends at a focal scale of 0.37, and the map from that camera finds 1 of 10 (gt) and 6 of 10 (model), so that scene fails the gate.
+Measured 2026-12-25 with the RADIO → SAM 3 segmenter: the gate's streams replayed with its `ondevice` arguments (shape completion on) from stored masks (`--seg-cache`), then `pam-arm check` and `pam-arm quality`. The two `desk_calib` rows are older (another segmenter): on the present `desk_calib` render the calibration solver ends at a focal scale of 0.37, and the map from that camera finds 1 of 10 (gt) and 6 of 10 (model), so that scene fails the gate.
 
 Yardstick: map completeness and F against the true surface the sweep saw within 0.1–1.2 m, keeping only surfaces that pass the point map's facing rule (`slam::stream::facing`).
 The scan photos look like the C270 and the joint values carry up to ± 15 ms of timing error (docs/sim.md, One-command scan); `still` holds the camera still and `desk_calib` is an arm whose joint zeros and camera mount differ from the MJCF, calibrated from its own sweep (docs/calibration.md).
-On `desk`, without the C270 look and the timing error the rows are the earlier ones (gt 9/10 · 12 mm · F 0.998, model 10/10 · 12 mm · F 0.980); the timing error alone takes gt completeness to 0.95, the C270 look alone takes model F to 0.94 and points off the desk area from 1 % to 5 %.
+On `desk`, the timing error alone takes gt completeness to 0.95, the C270 look alone takes model F to 0.94 and points off the desk area from 1 % to 5 %.
 
 | scene | depth | found | extra | xy err mm | height err mm | names ok | map acc. median mm | map completeness 2 cm | map F 2 cm | map points |
 |---|---|---|---|---|---|---|---|---|---|---|

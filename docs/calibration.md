@@ -1,6 +1,6 @@
 # Wrist camera calibration
 
-The camera pose of every wrist photo is FK of the joint values times the wrist camera in the MJCF. A real arm differs from the MJCF: joint zero offsets of a few degrees, the 3D-printed camera mount, the C270's focal length and principal point, and the time between the photo and the joint values. `arm/calib/so101.json` holds these values and `pam-arm` reads it for every real input (`--live`, `--replay`); `--calib <json>` reads another file. `--live` and `--replay` do not start without a calibration file. The simulator uses the MJCF as it is (it is the true arm there).
+The camera pose of every wrist photo is FK of the joint values times the wrist camera in the MJCF. A real arm differs from the MJCF: joint zero offsets of a few degrees, the 3D-printed camera mount, the camera's focal length and principal point, and the time between the photo and the joint values. `arm/calib/so101.json` holds these values and `pam-arm` reads it for every real input (`--live`, `--replay`); `--calib <json>` reads another file. `--live` and `--replay` do not start without a calibration file. The simulator uses the MJCF as it is (it is the true arm there).
 
 ## What an uncalibrated arm costs
 
@@ -33,7 +33,7 @@ Model depth is fitted to the desk plane of the believed pose in every frame, so 
 - `cam_pos` / `cam_xyaxes` replace the MJCF wrist camera (gripper body frame); left out, the MJCF camera is used.
 - `base_z_m`: how far the arm base stands above its place in the MJCF, in the world whose desk top is z = −0.015 m. Negative: the real desk is that much higher against the base than the model has it. The camera poses, the collision checks (a copy of the MJCF with the base moved, `kin/so101/*.base*mm.xml`, made when needed) and the drawn arm (`ondevice --arm-z`) all use it.
 - `hand_tilt_rad`: how far the whole hand (gripper and camera together) leans at the wrist roll joint, as a rotation vector in the gripper body frame, applied after the roll. It goes into the same copy of the MJCF as `base_z_m`, so the gripper tip, the camera and the self mask all follow. Left out, 0.
-- `K` is in OpenCV pixels for `size`. A photo whose aspect ratio differs from `size` is refused (a 16:9 mode crops the sensor, so the principal point and field of view differ); the camera server's default is 640 × 480 MJPEG (skillarm `servo/camera.cpp`).
+- `K` is in OpenCV pixels for `size`. A photo whose aspect ratio differs from `size` is refused (a 16:9 mode crops the sensor, so the principal point and field of view differ); the camera server (`pam-arm camera`) sends 640 × 480.
 - `cam_lag_s`: the joint values of a photo are taken from the camera server's `pos_at_frame` (the servo state interpolated at the frame's capture time, [real-arm.md](real-arm.md#camera-server)). Only when a server does not send it, the state at receive time − `cam_lag_s` is used; recordings use it too.
 
 ## Solving it (`pam-arm calib`)
@@ -64,35 +64,32 @@ With a depth camera server (`depth_bytes` in the frame header) the recording als
 3. The score is the mean distance from each point to the nearest point of another pose (cut at 20 mm) plus the mean distance of the points near the desk to the desk plane z = −0.015 m (the height where the resting gripper touches the desk). The desk stays fixed: solving its height too moves the desk instead of the joint zeros. A first pass cuts the plane distance at 50 mm, so a start several centimetres off still has a slope to follow; a second pass cuts it at 10 mm.
 4. It prints the height where most points lie (the desk as the start pose sees it) before and after.
 
-The calibration solved this way on 2026-12-19 (replaced on 2026-12-22, next section) came from 84 still poses over the desk (30° left to 60° right, camera 13–24 cm above the desk, 30 of them with the shoulder reaching forward, lift 0 to +45°; three recordings): desk points 9.9 → 3.2 mm from the plane, points 1.73 → 1.60 mm from another pose's points (2.63 mm on the low poses with the lens placed at the body centre). Joint zeros moved by lift +4.5°, elbow −0.4°, wrist flex −0.3°, wrist roll −4.6°; the low poses alone give nearly the same (+4.9°, −0.1°, −1.7°, −4.4°), and the forward poses alone move them by under 1.4°. The gripper mask drawn with this file covers the jaws in the photos; with the lens at the body centre it misses them and covers desk where no gripper is.
-
 ### Joint zeros and base height (2026-12-22)
 
-The camera mount was changed after the solve above, and the map showed objects thicker the more directions they were seen from. Measured on still poses over the desk with objects on it: SIFT matches between photos, lifted to 3D by the depth, should land on one world point.
+How `arm/calib/so101.json` was made. Still poses over the desk with objects on it: SIFT matches between photos, lifted to 3D by the depth, should land on one world point.
 
 | Joint zeros | Recording A (72 poses) | Recording B (30 poses) |
 |---|---|---|
-| before | 4.80 mm | 5.85 mm |
+| from `pam-arm calib` alone (base height fixed) | 4.80 mm | 5.85 mm |
 | solved on A only | 2.82 mm | 2.97 mm |
 | solved on B only | 2.91 mm | 2.88 mm |
 | solved on both (in use) | 2.81 mm | 2.95 mm |
 
 Medians of the distance between matched points; a free rigid fit of each photo pair leaves 0.65–0.70 mm, the noise of the depth. What was found:
 
-- The desk is 11.5 mm higher against the base than the model has it. The solver above ties the desk to z = −0.015 m with the base fixed, so it bent the joints to make up for that height. `base_z_m` is now solved too, together with the condition that the resting gripper touches the desk.
-- Elbow and wrist flex moved most (−5.8° and +6.0°).
+- The desk is 11.5 mm higher against the base than the model has it. The solver above ties the desk to z = −0.015 m with the base fixed, so it bends the joints to make up for that height. Here `base_z_m` is solved too, together with the condition that the resting gripper touches the desk.
 - Backlash is not the cause: the same pose reached from above and from below differs by under 1 mm in most cases.
 - Bending of the arm under its weight, link lengths and joint sensor curvature improve the unseen recording by 0.2 mm at most; they are not in the file. About 2 mm above the depth noise stays unexplained.
 - **Hand tilt, same evening.** By 22:00 the hand had come to lean 2.2° at the wrist roll joint, and points seen at different roll angles no longer met. The camera did not turn on its mount: the fixed jaw is at the same place in the photo as at noon (2 pixels off; a turned camera would move it about 24). 66 still poses with the roll spread over −90 to +5°, solved on half of them and measured on the other half (four splits): 6.0–6.3 mm with the noon values, 3.4–3.5 mm with the three tilt angles alone; also freeing the joint zeros gives no more. The tilt was the same 31 minutes later (under 1 mm). It is a loose seat, not a constant of the arm: after the screws of the roll horn are tightened, record again and set it back to 0 if it is gone.
-- `pam-arm calib` does not solve the base height or the hand tilt yet (it keeps the file's values). This solve was done with a separate script on recordings of `pam-arm calib`'s format.
+- `pam-arm calib` keeps the file's base height and hand tilt. This solve was done with a separate script on recordings of `pam-arm calib`'s format.
 
 ## Simulation check
 
-A scene line `arm_error <lift> <elbow> <wrist flex> <wrist roll> <cam rx> <ry> <rz>` (degrees) makes the drawn arm differ from the MJCF. `pam-arm calib <scene.txt>` solves it from the scene's sweep; `pam-arm scan` of such a scene solves it from its own sweep first and streams with the solved values (`<stream folder>/calib.json`), as the real procedure would. `arm/scenes/desk_calib.txt` (the old arm's joint zeros plus a 1° camera mount error) is a gate row.
+A scene line `arm_error <lift> <elbow> <wrist flex> <wrist roll> <cam rx> <ry> <rz>` (degrees) makes the drawn arm differ from the MJCF. `pam-arm calib <scene.txt>` solves it from the scene's sweep; `pam-arm scan` of such a scene solves it from its own sweep first and streams with the solved values (`<stream folder>/calib.json`), as the real procedure would. `arm/scenes/desk_calib.txt` (joint zeros −2.1 / −0.3 / −4.8 / +7.5° plus a 1° camera mount error) is a gate row.
 
 Where the believed and the true camera put the desk points under the photo centre and corners (`pam-arm calib <scene>` prints it):
 
-| Scene | Before | After |
+| Scene | Before solving | After |
 |---|---|---|
 | `desk_calib.txt` | median 63.6 mm, p90 321.6 mm | median 7.6 mm, p90 25.3 mm |
 | `desk.txt` (no error) | 0 | median 4.7 mm, p90 21.2 mm |

@@ -701,9 +701,9 @@ fn body_name(w: &phys::World, b: usize) -> String {
     crate::drive::name_of(w.ptr(), 0, b)
 }
 
-/// 서버 충돌 정지 문턱(servo.rs): 목표–실제 80 틱, 부하 600/1000
+/// 들뜸 프로그램의 추종 오차 기준(틱): 서버의 충돌 정지(motion.rs, 250 틱)보다 훨씬 안쪽에서 끝나게 한다
 const STOP_ERR_TICKS: f64 = 80.0;
-/// 시뮬 힘 / 힘 한계의 상한: 서버 부하 문턱 0.6 에서 움직일 때의 역기전력 몫(부하 = PWM 듀티)을 남긴다
+/// 시뮬 힘 / 힘 한계의 상한: 서버 부하 문턱(motion.rs, 900/1000)까지 움직일 때의 역기전력 몫(부하 = PWM 듀티)을 넉넉히 남긴다
 const STOP_LOAD_FRAC: f64 = 0.45;
 /// 팔 몸체 원점의 책상 위 높이 하한(m)
 const MIN_CLEAR: f64 = 0.06;

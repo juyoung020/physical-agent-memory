@@ -22,18 +22,19 @@ Claude Code 같은 에이전트는 JSON 으로 묻고, 물체 목록과 충돌 �
 - **물체 기억과 뷰어.** [ondevice](https://github.com/juyoung020/ondevice-scene-memory) 물체 기억(`pipeline/`)을 씁니다. 구성은 아래와 같고, 3D 뷰어는 8092 포트입니다. 뷰어는 팔도 장면마다 그때 관절값 자세로 그립니다.
   - C-RADIOv4 → SAM 3 분할(글 없이 점 격자, 직접 짠 CUDA)
   - 같은 C-RADIOv4 한 번(SigLIP2-g 머리)에서 이름 · 글 검색
-  - 2 mm 점 지도
+  - 점 지도(실물 팔 1 mm 칸, 시뮬 2 mm)
   - 장면 그래프
 - **시뮬 책상.** 책상 위에 Google Scanned Objects 를 둡니다. 손목 카메라 훑기는 카메라를 모든 물체에서 6 cm 넘게 띄우고, 모든 장면에 정답 깊이가 있습니다.
 - **정답과 견준 점수.** 사실 렌더 깊이 평가, 찾은 물체 수, 지도 vs 진짜 표면(정확도 · 완성도 · F-점수)을 냅니다. 뷰어 카드에도 보입니다.
 - **실제 녹화 vs LiDAR.** `realbench` 가 실제 연구실 녹화로 만든 카메라 경로 · 점 지도 · 물체를 LiDAR 정답과 견줍니다([docs/realbench.md](docs/realbench.md)).
 - **동적 물체.** Meridian 동적 물체 지도 벤치마크(옮김 · 치움 · 새로 놓임 · 바꿔치기 · 움직이는 물체), 물체 정체, 실물 팔 점수를 조건 · 아직 모르는 것과 함께 정리했습니다([docs/experiments.ko.md](docs/experiments.ko.md)). 무엇을 어떻게 푸는지는 [docs/dynamic_objects.ko.md](docs/dynamic_objects.ko.md).
 - **에이전트 명령.** `pam-arm objects` · `pam-arm plan pick` 이 JSON 을 냅니다.
-  - 물체 점에서 잰 크기와, 턱 메쉬에서 잰 집게 벌림
+  - 물체 메쉬에서 잰 크기와, 턱 메쉬에서 잰 집게 벌림
   - 바로 위에서, 안 되면 기울여 푼 집기 경로. 걸음마다 책상 · 물체와 닿는지 검사
   - 웨이포인트마다 손목 카메라 사진
 
   Claude Code 프로젝트 스킬(`.claude/skills/pam-sim`)이 이 순서를 안내합니다.
+- **물체 옮기기.** 실물 팔이나 물리로 된 쌍둥이 팔에서 `pam-arm move` 는 물체 하나를 정한 자리로 옮기고, `pam-arm seq` 는 목록 전체(집기 · 위에 놓기 · 밀기 · 누르기 · 쉬기)를 한 번에 하고, `pam-arm rl on` 은 학습한 집기 · 놓기를 켭니다([docs/agent-cli.md](docs/agent-cli.md#several-things-in-a-row), [docs/rl.md](docs/rl.md)).
 - **관절 수준 구동.** `pam-arm drive` 는 에이전트가 직접 쓴 관절 동작 전체(관절 6 개, 키프레임 · 시간)를 한 번에 물리로 돌리고, 접촉 · 쥠 · 미끄러짐 · 놓음 · 물체 자세 · 한계 넘음 · 관절 고침을 보고합니다. 요청하면 손목 카메라 사진과 뷰어도.
 
 ## 빠른 시작
@@ -77,8 +78,10 @@ target/release/pam-arm live --arm <팔>:7755
 
 | 장면 | 깊이 오차(물체 중앙) | 지도 → 진짜 표면(중앙) | 진짜 표면 덮음(2 cm) | F-점수 2 cm |
 |---|---|---|---|---|
-| `desk.txt` | 6 mm | 2 mm | 98 % | 97 % |
-| `ring.txt` | 12 mm | 3 mm | 94 % | 90 % |
+| `desk.txt` | 6 mm | 2 mm | 98 % | 98 % |
+| `ring.txt` | 12 mm | 2 mm | 75 % | 80 % |
+
+모델 깊이. 모든 장면과 찾은 물체 수: [docs/gate.md](docs/gate.md).
 
 보류해 둔 사실 렌더 장면의 깊이 평가(기본 `da3`): 물체 중앙 4 mm · p90 16 mm, 전체 p90 12 mm, 덮음 97 %.
 
@@ -95,7 +98,7 @@ target/release/pam-arm live --arm <팔>:7755
 | `vocab/` | 물체 · 구조물 이름과 그 글 벡터 |
 | `pipeline/` | `ondevice`: 물체 기억, 점 지도, 장면 그래프, 뷰어 서버 |
 | [`slam/`](slam/README.md), `common/`, [`viewer/sgview/`](viewer/sgview/README.md) | 스트림 형식, 공용 조각, 뷰어 페이지 |
-| `arm/scenes/` | 시뮬 책상(`desk`, `ring`, `mix1`, `mix2`) |
+| `arm/scenes/` | 시뮬 책상: 지도(`desk`, `ring`, `mix1`, …) · 집기 · 붐비는 책상 · 사람이 옮기는 것 · 서랍과 단추([docs/sim.md](docs/sim.md#scene)) |
 | `.claude/skills/pam-sim/` | 시뮬 먼저 루프용 Claude Code 스킬 |
 
 ## 라이선스

@@ -207,18 +207,16 @@ target/release/pam-arm carried --sum *.json          # one table over all record
 
 With `--every 20` the map sees a photo every 1.3 s, about the live rate.
 
-Eleven recordings of 2026-12-22 (37 moves of a tape roll, a flat 16 cm tube and a toothpaste sachet; 33 scored for the place), with the same stored masks before and after the rules of [identity.md](identity.md#moved-objects). Means of three runs each: runs differ, because the threads finish in another order. `sms4 body2 fine1 sweep_move_sweep1 cover_final follow4` (19 moves, 18 scored) were not looked into while the rules for the turn in the jaws and for partial views were made; the later choice of the wall in the jaws was checked on all eleven.
+Eleven recordings of 2026-12-22 (37 moves of a tape roll, a flat 16 cm tube and a toothpaste sachet; 33 scored for the place), replayed from stored masks with the rules of [identity.md](identity.md#moved-objects). Means of three runs: runs differ, because the threads finish in another order. "The six" (`sms4 body2 fine1 sweep_move_sweep1 cover_final follow4`, 19 moves, 18 scored) were not looked into while the rules for the turn in the jaws and for partial views were made.
 
-| | eleven, before | eleven, now | the six, before | the six, now |
-|---|---|---|---|---|
-| first photo: within 1 cm across the desk · in height | 0.40 · 0.94 | 0.58 · 0.94 | 0.38 · 0.92 | 0.59 · 0.94 |
-| 5 s after | 0.65 · 0.93 | 0.85 · 1 | 0.70 · 0.91 | 0.89 · 1 |
-| 10 s after | 0.77 · 0.98 | 0.91 · 1 | 0.90 · 1 | 1 · 1 |
-| never within 1 cm: across · height (moves) | 8 · 1.7 | 2.7 · 0 | 2.7 · 1 | 0 · 0 |
-| share of the first 20 s within 1 cm (both) | 0.62 | 0.81 | 0.68 | 0.85 |
-| same id · same name (of 37, of 19) | 32.3 · 32 | 35.7 · 36 | 17.3 · 17 | 19 · 19 |
-| ghosts · second records at the end | 5.3 · 7.7 | 4 · 7 | 2.3 · 4.7 | 2 · 4 |
+| | all eleven | the six |
+|---|---|---|
+| first photo: within 1 cm across the desk · in height | 0.58 · 0.94 | 0.59 · 0.94 |
+| 5 s after | 0.85 · 1 | 0.89 · 1 |
+| 10 s after | 0.91 · 1 | 1 · 1 |
+| never within 1 cm: across · height (moves) | 2.7 · 0 | 0 · 0 |
+| share of the first 20 s within 1 cm (both) | 0.81 | 0.85 |
+| same id · same name (of 37, of 19) | 35.7 · 36 | 19 · 19 |
+| ghosts · second records at the end | 4 · 7 | 2 · 4 |
 
-A twelfth, `sms2` (4 moves), was run once at the end: the places are the same before and after (all three scored within 1 cm at 5 s), the names kept go from 2 to 4.
-
-A tape roll still lands 11 to 20 mm off in the first photo: besides being pushed to the fixed jaw it ends about 10 mm to the side, which nothing predicts yet; the next photo that shows it corrects it. The simulated scan scenes, where nothing touches the objects, score the same as before in every count of `pam-arm check`.
+A tape roll lands 11 to 20 mm off in the first photo: besides being pushed to the fixed jaw it ends about 10 mm to the side, which nothing predicts yet; the next photo that shows it corrects it.

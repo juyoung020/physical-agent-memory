@@ -6,7 +6,7 @@ Per frame on the desktop (RTX 5070 Ti, 640 × 480): DA3 depth over 8 photos abou
 
 ## Build
 
-- CUDA toolkit: `PAM_CUDA`, or `CUDA_PATH` when unset (CUDA 13.4 on the desktop).
+- CUDA toolkit: the first of `PAM_CUDA`, `CUDA_PATH`, `CUDA_HOME`, the folder of `nvcc` on `PATH` and the default install folder ([setup.md](setup.md#1-what-the-pc-needs); CUDA 13.4 on the desktop).
 - GPU architecture: `PAM_CUDA_ARCH`, or the GPUs `nvidia-smi` reports when unset (`120` when it reports none).
 - nvcc flags: `-O3 --fmad=false`. Multiply and add stay separate, so results follow the same arithmetic as the reference formulas. The host compiler (MSVC) gets `/Zc:preprocessor /utf-8`, which the CCCL headers need.
 
@@ -54,7 +54,7 @@ The model depth, the parameter block and the result live in pinned host memory t
 
 ## Sim renderer (`gpu/cuda/raster.cu`)
 
-`pam-arm --sim` and `pam-arm scan` draw the wrist camera with this renderer (`arm/src/sim.rs`). The output is bit-identical to the earlier CPU rasteriser (RGB and depth checked on every 8th frame of `desk` and `ring`).
+`pam-arm --sim` and `pam-arm scan` draw the wrist camera with this renderer (`arm/src/sim.rs`). A frame of `desk` takes 4.4 ms (640 × 480).
 
 **Data on the device**
 - All triangles (desk, objects, arm meshes) and the object textures are uploaded once per scene. Each triangle carries its material: desk, object texture, or arm slot.
@@ -69,12 +69,7 @@ The model depth, the parameter block and the result live in pinned host memory t
 | big triangles, split into 32 × 32 tiles | `k_big` | one block per tile |
 | colour from the visible triangle (desk wood, texture, arm) | `k_resolve` | one per pixel |
 
-Visibility is one 64-bit `atomicMin` per pixel on (depth bits, triangle id), so the nearest triangle wins and ties go to the earlier one, as in the CPU version. Edge functions and depth use f64 for the same reason.
-
-| | ms per frame (640 × 480) |
-|---|---|
-| CPU rasteriser | 58 (desk) · 68 (ring) |
-| GPU | 4.4 (desk) |
+Visibility is one 64-bit `atomicMin` per pixel on (depth bits, triangle id), so the nearest triangle wins and ties go to the earlier one. Edge functions and depth use f64.
 
 ## C ABI
 

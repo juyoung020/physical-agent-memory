@@ -98,11 +98,11 @@ fn usage() -> ! {
          pam-arm sim-export <장면> <폴더>
          pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--then <장면 B> [--then-part a:b]] [--pass <메쉬> [--pass-part a:b] [--pass-line x0,y0:x1,y1 [--pass-yaw rad]]] [--hold n] [--loops n] [--restart-at 장] [--exit]
          pam-arm calib <기록 폴더 | 장면.txt>... | --live [--arm host:port] [--secs 180] [--out <json>]
-         pam-arm move <O번호|이름|x y> --to <x mm> <y mm> [--shape ring|box|cyl] [--mem <기억 폴더>] [--arm host:port] [--go]   (실물: 지도의 물체를 다른 자리로. --go 없으면 계획 · 충돌 검사만. docs/agent-cli.md)
-         pam-arm look <O번호|이름|x y> [--mem <기억 폴더>] [--arm host:port] [--go]   (실물: 물체를 다시 보고 지금 자리를 답함. 이미 잘 보이면 안 움직임)
+         pam-arm move <O번호|이름|x y> --to <x mm> <y mm> [--yaw <도>] [--grip <x> <y>] [--tries n] [--then …] [--mem <기억 폴더>] [--arm host:port] [--go]   (실물: 지도의 물체를 다른 자리로. --go 없으면 계획 · 충돌 검사만. docs/agent-cli.md)
+         pam-arm look <O번호|이름|x y> [--on <물체>] [--mem <기억 폴더>] [--arm host:port] [--go]   (실물: 물체를 다시 보고 지금 자리를 답함. 이미 잘 보이면 안 움직임)
          pam-arm sweep [--mem <기억 폴더>] [--arm host:port] [--go]   (실물: 책상을 훑어보고 쉬는 자세로. --go 없으면 충돌 검사만)
          pam-arm seq \"pick O3; place 220 60; push 250 0 30 to 300 0 30\" [--mem <기억 폴더>] [--arm host:port] [--go]   (여러 동작을 한 번에 받아 이어 함)
-         pam-arm rl on focus <O번호|이름|x y> [--go] | off | status   (학습한 정책을 켜고 끔: 물체를 손목 카메라 가운데로. docs/rl.md)
+         pam-arm rl on focus|pick|place <O번호|이름|x y> [--on <물체>] [--go] | off | back | status | bench   (학습한 정책을 켜고 끔: 보기 · 집기 · 다른 물체 위에 놓기. docs/rl.md)
          pam-arm rest [--arm host:port]  ·  pam-arm grip-cal [--arm host:port]  ·  pam-arm touch <x> <y> [--go]   (실물이 움직임: 쉬는 자세로 가서 토크 끔 · 집게 빈손 닫힘 재기. pam-arm move --help)
          pam-arm models [check [--remote] | fetch [--optional] [--only <글,…>] [--to <폴더>] [--src <체크포인트>] | ls <체크포인트>]   (모델 · 팔 메쉬 · 시뮬 물체 확인 · 받기, docs/setup.md)
          pam-arm live [--arm host:port] [--port 8092] [--out <기억 폴더>] [-- <ondevice 인자>]   (실물 팔 실시간 책상 지도 + 뷰어 한 명령)

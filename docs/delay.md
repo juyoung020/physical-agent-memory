@@ -16,7 +16,7 @@ Segmentation takes almost all of the time (0.9–1 s a photo on an RTX 3060 used
 
 An object appears in the viewer after five detections, and disappears after its place was seen empty in five photos (three when a hand covered it). With one photo a second that is far longer than one segmentation.
 
-Photos that arrive during a segmentation and show the same scene are used for the second count only (`Again::Twin`, at most two per segmentation): their depth is a new measurement of whether the place is empty, so a removed object goes after two segmentations. They do not count as detections: the masks of the same photo are no new evidence. Counting them as detections was measured and rejected (last row below).
+Photos that arrive during a segmentation and show the same scene are used for the second count only (`Again::Twin`, at most two per segmentation): their depth is a new measurement of whether the place is empty, so a removed object goes after two segmentations. They do not count as detections: the masks of the same photo are no new evidence. Counting them as detections erases more true objects (last row below).
 
 Real-time replays with recorded masks and 0.9 s a photo. *Changes*: the simulated `clutter` desk in front of a still camera, ten times objects are taken away and put back. *Sweep*: 67 stops of 3 s over `clutter` (18 objects) and over the same desk with four objects taken away, one moved and one added. "Wrong" counts viewer objects that match no true object or repeat one (mostly parts of an object).
 
@@ -26,18 +26,18 @@ Real-time replays with recorded masks and 0.9 s a photo. *Changes*: the simulate
 | **as above (4 sweeps)** | **1.9 s · 2.0 s** | **1.8 s · 2.8 s** | 40 | 19–23 | 2–3 | 15 of 18 |
 | same photos also counted as detections (1 sweep) | 2.8 s · 7.4 s | 1.0 s · 5.6 s | 39 | 34 | 5 | 16 of 18 |
 
-The number of wrong objects varies by a few from run to run, since a real-time run picks different photos each time. In *Changes* the new rule shows a few more wrong records for about the same time (2905 against 2810 object seconds): what is taken away and comes back within seconds gets a new record more often.
+The number of wrong objects varies by a few from run to run, since a real-time run picks different photos each time. In *Changes* the rule in use shows a few more wrong records than segmenting every photo in turn, for about the same time (2905 against 2810 object seconds): what is taken away and comes back within seconds gets a new record more often.
 
 ## Delay after the arm stops
 
-Real-time replays of desk recordings, "before" = every stop waits for the photo that is being segmented.
+Real-time replays of desk recordings:
 
-| recording | stops | segmentation | before: median · 90 % · longest | now |
-|---|---|---|---|---|
-| `tour_1221` | 18 | 0.9 s (timed only) | 1.29 · 1.68 · 1.71 s | 1.19 · 1.34 · 1.41 s |
-| `chain1` | 17 | 0.9 s (timed only) | 1.29 · 1.73 · 1.77 s | 1.20 · 1.29 · 1.43 s |
-| `fastsweep2` | 6 | 0.9 s (timed only) | 1.18 · 1.41 · 1.41 s | 1.19 · 1.23 · 1.23 s |
-| `tour_1221` | 18 | on the GPU, shared with the live server and other work, 3.5 s | 4.50 · 6.02 · 7.30 s, 5 stops never mapped | 4.39 · 5.07 · 5.64 s, 1 stop never mapped |
+| recording | stops | segmentation | median · 90 % · longest |
+|---|---|---|---|
+| `tour_1221` | 18 | 0.9 s (timed only) | 1.19 · 1.34 · 1.41 s |
+| `chain1` | 17 | 0.9 s (timed only) | 1.20 · 1.29 · 1.43 s |
+| `fastsweep2` | 6 | 0.9 s (timed only) | 1.19 · 1.23 · 1.23 s |
+| `tour_1221` | 18 | on the GPU, shared with the live server and other work, 3.5 s | 4.39 · 5.07 · 5.64 s, 1 stop never mapped |
 
 About 0.2 s of it is the arm still settling, measured from the moment the joints slow below 0.05 rad/s. The rest is one segmentation.
 

@@ -17,7 +17,7 @@ It listens on 127.0.0.1 by default; Tailscale serve or `--bind` makes it reachab
 | `GET /api/walls?x=&y=&yaw=` | wall segments and the 56-float wall state around a pose |
 | `GET /api/depth?path=<rel>` | a 16-bit grey PNG below the memory folder as little-endian u16 pixels |
 | `GET /file/<rel>` | files below the memory folder |
-| `GET /api/search?q=<text>[&k=20&min=0.2]` | objects ranked against the text (`viewer/sgview/src/search.rs`) |
+| `GET /api/search?q=<text>[&k=<n>&min=<p>]` | the `k` (20) best objects for the text whose picture probability is at least `min`; without `min` the threshold fits the vector width and the script of the query (`default_min` in `viewer/sgview/src/search.rs`) |
 | `GET /api/robot` | robot name and whether this run is the arm (desk view) |
 | `GET /stream` · `/bstream` · `/lstream` | change notices (SSE), binary deltas per page, live camera layer |
 | `POST /api/reset` · `/api/level` · `/api/save` | start over, take the current camera pose as level, write the in-memory folder to disk |
@@ -38,9 +38,13 @@ curl -s -X POST -H 'X-PAM: 1' http://127.0.0.1:8092/api/save
 <memory dir>/
   view.json            objects, rooms, the scene graph (graph.edges · places · events, docs/scene_graph.md), robot pose and grid info (everything the page needs)
   map.pgm · map.yaml   2D occupancy map
-  pose.json            latest camera pose, arm joints (`arm`) and the held object (`grasp`)
+  pose.json            latest camera pose (`cam`), arm joints (`arm`) and the pose of the object that is or was just held (`opose`)
+  events.jsonl         every change to an object or a relation, one JSON line each (docs/scene_graph.md)
+  map_timeline.csv     the map over time (docs/dynamic_bench.md), with frames.csv, poses.txt and intrinsics.json on a stream
   chunks/              point map chunks in 20 cm pieces
-  objects/O<id>_*      per object: points.ply, rgb.jpg, depth.png, mask.png, emb.bin, shape.ply (completed shape), mesh.ply (surface)
+  bodies/              per object: its own fine points, in the object's frame
+  objects/O<id>_*      per object: points.ply, rgb.jpg, depth.png, mask.png, emb.bin (name vector), gallery.bin (appearance records), shape.ply (completed shape), mesh.ply (surface)
+  bare.bin             desk cells seen bare (docs/identity.md, across restarts)
   check.json · quality/  sim runs: object and map scores against the true scene (`pam-arm check`)
 ```
 

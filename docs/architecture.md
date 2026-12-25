@@ -1,73 +1,75 @@
-# 동작 원리
+# How it works
 
-## 처리 흐름
+## Data flow
 
 ```
-pam-arm — 입력 · 자세 · 깊이(실시간 7755 관절 상태 · 7756 사진 읽기만, 기록 재생, 시뮬 장면)
-  자세: 카메라 서버가 사진 찍은 시각에 맞춰 준 관절값(pos_at_frame, 없으면 받은 시각 − 보정 지연) → 보정(arm/calib/so101.json) · FK → 손목 카메라 자세 · 집게 끝(kin)
-  자기 마스크: 집게 몸체 · 고정 턱 · 움직이는 턱 화소의 깊이를 지움(arm/src/grip.rs)
-  깊이 공급자: DA3 any-view(지난 사진 8 장 + FK 자세, 책상 평면 배율, 기본) · 책상 평면 · 정답(시뮬)
-        ▼ 스트림(사진 + 깊이 + 자세)
-ondevice — 물체 기억 · 점 지도 · 뷰어(pipeline/, 8092)
-  C-RADIOv4 → SAM 3 분할(RADIO 등뼈 sam3 머리 → SAM 3 점 격자 자동 마스크, 이름 없는 물체 마스크 + 장면 안 마스크 번호, 직접 짠 CUDA): 일꾼이 한가한 장면마다(실시간은 밀리면 건너뜀, 재생 --no-drop 은 모든 장면)
-  침입체 가리기: 가만히 선 카메라 앞에 화면 가장자리에서 새로 들어와 책상 위에 뜬 깊이 덩어리(손 · 팔)와 그것이 쥔 것은 물체로 넣지 않고 그 화소 깊이를 지움
-  마스크 → 세계 점(책상 번짐 · 뜬 깊이 빼기) → 물체 기억에 더함(같은 물체 찾기 · 관측 때 합치기, pipeline/src/maps.rs)
-  이름 · 검색 벡터: 같은 RADIO 의 siglip2-g 머리를 마스크마다 SigLIP2-giant 풀링 머리로(분할 단계) → 이름 표(vocab/siglip2-g/indoor.voc) · 구조물 표(vocab/siglip2-g/structural.voc: 벽 · 바닥 · 천장)
-        ▼ 물체 기억
-  빈 자리 증거 · 사람이 들고 감 · 옮겨짐 잇기 → 아래 "물체 지우기 · 옮김"
-  중복 합치기 · 헛것 지우기(15 장마다)
-  3D 점 지도: 깊이 → 2 mm 청크 TSDF(`pipeline/src/chunks.rs`), 지나간 것의 점 지우기
+pam-arm: input, camera pose, depth (live: reads joint states on 7755 and photos on 7756; or a recording; or a sim scene)
+  pose: joint values at the photo's capture time (pos_at_frame; without it, receive time − calibrated lag)
+        → calibration (arm/calib/so101.json), FK → wrist camera pose, gripper tip (kin)
+  self mask: depth on the pixels of the gripper body, fixed jaw and moving jaw is cleared (arm/src/grip.rs)
+  depth provider: the D435's own depth (real arm) · DA3 any-view (sim default: up to 8 photos + FK poses, scaled to the desk plane) · truth (sim)
+        ▼ stream (photo + depth + pose + joints)
+ondevice: object memory, point map, viewer (pipeline/, 8092)
+  C-RADIOv4 → SAM 3 masks (point grid, no prompt): when the segmenter is free, live streams skip photos (docs/delay.md); a --no-drop replay segments all
+  intruders: a hand or arm that enters a still view, and what it holds, is not taken as an object and its depth is cleared
+  masks → points in the arm frame (desk bleed and flying depth left out) → added to the object memory (pipeline/src/maps.rs)
+  names, search vectors: the siglip2-g head of the same RADIO pass, pooled per mask → name table (vocab/siglip2-g/indoor.voc), structure table (structural.voc)
+        ▼ object memory
+  empty places, taken by a person, moved-object links → "Removing and moving objects" below
+  joining duplicates, forgetting ghosts (every 15 frames)
+  point map: depth → chunked TSDF (pipeline/src/chunks.rs), 1 mm cells on the real arm, 2 mm in the sim; every shown object has its own fine points (owned.rs)
         ▼
-  기억 폴더: view.json · pose.json · objects/O<id>_* · events.jsonl(물체 사건) — --serve 면 메모리에 두고 1 초마다(바뀐 파일만) · 끝에 디스크로(--save-every)
-        ▼ 뷰어 · 질의 서버(sgview)
+  memory folder (docs/api.md): with --serve kept in memory and written to disk every second (changed files) and at the end (--save-every)
+        ▼ viewer and query server (sgview)
 ```
 
-## 물체 지우기 · 옮김 · 지나간 것의 점
+## Removing and moving objects, and points of what passed by
 
-물체 기억(`pipeline/src/maps.rs` `Memory::check_missing` · `link_moved`)과 점 지도(`pipeline/src/chunks.rs` 빈 곳 지우기)가 같은 원리로 지운다: **그 자리를 가리지 않고 보았고, 시선이 그 자리를 지나 뒤(책상)까지 닿았을 때만** 지운다. 안 본 것 · 가려진 것 · 센서가 재지 못하는 가까운 것(카메라에서 0.18 m 안쪽, `depth::NEAR`)은 증거가 아니다.
+The object memory (`Memory::check_missing`, `link_moved` in `pipeline/src/maps.rs`) and the point map (`pipeline/src/chunks.rs`) remove things by one principle: **only when the place was seen unhidden and the line of sight went through it to what is behind (the desk)**. What was not looked at, what is hidden, and what is nearer than the sensor can measure (0.18 m, `depth::NEAR`) is no evidence.
 
-- **빈 자리 증거(분할한 장면마다, 화면에 드는 물체마다):** 물체 칸(6 mm 칸 평균 점, 최대 2,000 개)을 사진에 비춰 그 화소 깊이와 견준다. 깊이가 점보다 앞이면 가림(세지 않음), 점 둘레면 닿음, 점과 그 시선의 책상 사이 절반보다 멀면 빔(물체 전체 판정). 칸 하나는 잰 면이 그 칸보다 깊이 오차 두 배(1.5 cm 이상) 넘게 뒤면 빔(칸 지우기: 책상이 통째로 밀려 새 면이 2–3 cm 뒤에 보이는 옛 앞면 칸). 책상에서 깊이 오차 두 배(0.3 m 에서 1.4 cm) 안의 칸은 빠져도 깊이가 거의 같아 세지 않는다. 물체 전체 판정은 이번에 검출되지 않은 물체의 상자 안 칸이 8 개 이상인 장면만 센다.
-- **칸 지우기(검출된 물체도):** 1 cm 넘게 옮긴 카메라 자리마다 빔을 세어 잇달아 세 번 빈 칸은 물체에서 뺀다(닿으면 다시 0). 이웃과 한 물체로 합쳐진 덩어리 · 일부만 치운 물체 · 밀린 물체의 옛 자리도 빈 쪽만 줄고, 책상 위 min(2 cm, 물체 높이의 3/4) 넘는 칸이 하나도 안 남으면 사라짐(2 cm 보다 낮은 폰 · 종이 · 납작한 테이프가 칸 하나만 깎여도 사라지던 것).
-- **사라짐:** 빔이 70 % 이상인 장면마다 +1, 닿음이 절반 이상이면 −1, 검출되면 0. 이 장면의 검출 상자가 물체 상자에 1 cm 안으로 닿으면 검출된 것으로 본다(가까이서 모델 깊이가 물체를 몇 cm 밀어 놓아 검출이 옆 조각에 붙어도 그 자리에 물체가 보였다). 3 이상이고 다음 둘 중 하나면 책상에서 뺀다.
-  - 두 자리: 3 cm 넘게 떨어진 두 카메라 자리에서 빔을 봄.
-  - 같은 자리 바뀜: 이 카메라 자리(3 cm 안)에서 물체가 있다고 본(검출 · 검출 상자 닿음 · 칸 절반 이상 닿음) 뒤, 10 초 안에 위가 덮였고(아래 "사람이 들고 감") 검출 없이 잇달아 세 장 빔. 가만히 선 카메라 앞에서 물체는 손이 덮지 않고는 없어지지 않으므로, 덮임 없는 깜빡임(깊이 모델이 같은 자리에서 흔들림)으로는 지우지 않는다.
+- **Empty-place evidence** (every segmented frame, every object in view). The object's cells (mean points of 6 mm cells, at most 2,000) are projected into the photo and compared with the depth there. Depth in front of the point is hidden (not counted), around it a hit, and beyond half of the way from the point to the desk along that line of sight free (for the whole object). A single cell is free when the measured surface lies behind it by more than twice the depth error (at least 1.5 cm), so the old front of an object that was pushed back a few centimetres is cleared too. Cells within twice the depth error of the desk (1.4 cm at 0.3 m) are not counted one by one, because the depth hardly changes when they are gone. The whole-object test needs an object that was not detected in this frame and at least 8 of its cells.
+- **Clearing cells** (detected objects too). Free is counted once per camera place (moved by about 1 cm); a cell free three times in a row leaves the object, a hit starts again at 0. A lump joined with its neighbour, an object of which a part was taken, or the old place of a pushed object thus shrink on the empty side only. An object with no cell left higher than min(2 cm, ¾ of its height) above the desk is gone.
+- **Gone.** +1 for a frame in which at least 70 % of the cells are free, −1 when at least half are hit, 0 when it is detected. A detection whose box touches the object's box within 1 cm counts as seen. At 3 or more the object leaves the desk when one of these holds:
+  - two places: seen empty from two camera places more than 3 cm apart;
+  - changed in front of one place: from the camera place (within 3 cm) where the object was seen, three empty frames in a row without a detection within 10 s after something covered it. With sensor depth five empty frames in a row do without the cover.
 
-  사라진 물체에 그 칸의 30 % 아래인 조각이 합쳐져도 되살리지 않는다(옛 자리에 다시 잡힌 번짐 조각). 네 번 이상 본 물체만 판정한다(서너 번 스친 조각은 깊이 오차로 엉뚱한 자리에 있기도 함). 물체 전체 판정은 화면 가장자리 12 % 밖의 칸으로만 센다(가장자리에 걸친 물체는 검출되지 않기 쉽고, 모델 깊이는 잘린 물체 자리를 뒤 깊이로 메운다).
-- **깊이 모델로 본 빈 자리:** 깊이 모델은 보이는 물체를 가끔 책상 깊이로 메워 칸 너머가 보이므로, 센서 깊이가 아니고 손 · 팔이 곧 전에 덮지도 않았으면 빈 자리 장 수를 두 배(6 장, `MODEL_NEED_X`) 모아야 사라짐 · 들고 감.
-- **가만히 선 카메라(센서 깊이):** 있다고 본 바로 그 카메라 자리에서 검출 없이 5 장 잇달아 비면, 손이 덮는 것을 못 봤어도 `carried`. 책상과 깊이 차가 오차 안인 낮은 물체는 칸 너머로 더 본 깊이의 평균이 책상까지의 절반을 넘는지로 본다.
-- **깊이가 빈 물체(검은 볼트 · 광택):** 마스크 안 깊이가 절반이 안 되고 둘레가 책상이면, 둘레 책상 높이 위에 마스크를 내려놓아 자리를 잡는다(`desk_around`).
-- **사람이 들고 감(`carried`):** 화면 안 칸의 절반 이상이 침입체(손 · 팔 · 쥔 것) 화소에 비친 장면을 덮임으로 적는다. 덮인 뒤 10 초 안에 빈 자리가 되면 `state = "carried"`(아니면 `"gone"`). carried 는 책상 위 물체가 아니어서 잡기 후보 · 짝짓기 · 병합에서 빠지고, 60 초(`CARRY_S`) 안에 다른 자리에 다시 보이지 않으면 `gone`.
-- **가림 · 안 봄:** 다른 물체가 위를 덮었거나(토스터 아래 마우스) 화면 밖 · 너무 가까움 · 먼 자리는 아무 증거도 쌓지 않아 그대로 남는다.
-- **옮겨짐 잇기:** carried · gone 물체와 그 뒤에 처음 생긴 물체를 잇는 규칙은 [identity.md](identity.md#moved-objects). 이으면 새 물체가 옛 id 와 생김새 기록을 받고(뷰어 선택 · 사진 · 질의가 그대로 이어짐) 옛 자리를 `moved_from {pos}` 로 든다(`view.json`, `pam-arm objects` 의 `moved_from_mm`).
-- **침입체(손 · 팔):** 카메라가 가만히 있는 동안(5 mm · 회전 성분 0.01 안) 배경 깊이(침입체가 없던 화소의 직전 깊이)보다 3 cm 넘게 앞에 새로 나타나 책상 위 3 cm 보다 뜬 화소 가운데, 화면 가장자리와 이어진 덩어리(300 화소 이상: 화면 밖에서 들어온 손 · 팔과 그것이 든 것). 분할 마스크 없이 깊이만으로 잡는다. 그 둘레 8 화소에 닿은 분할 마스크(쥔 것 · 쥐려는 것)도 침입체다. 처음부터 있던 물체 · 훑으며 처음 보는 물체는 배경과 깊이가 같거나 배경이 없어(카메라가 움직이면 배경을 새로 잡음) 들지 않는다. 침입체는 물체로 넣지 않고, 그 화소와 둘레 8 화소의 깊이를 물체 단계 · 점 지도 모두에서 지운다(분할을 건너뛴 장면은 0.3 초 안의 침입체 화소를 씀). 빈 자리 판정은 침입체 화소에 비친 칸을 가림으로 센다.
-- **지나간 것의 점(점 지도):** 닫은 청크 점이 지금 장면의 잰 깊이보다 1.5 cm + 깊이의 3 %(0.3 m 에서 2.4 cm) 넘게 카메라 쪽에 떠 있으면 한 번 세고, 세 번 세면 지운다(3 장면마다, 카메라에서 0.1–3.5 m 이고 화면에 드는 청크만). 쌓는 중인 청크는 TSDF 가 지나 본 칸을 빈 곳으로 고친다.
-- **다시 본 자리(점 지도):** 청크를 닫을 때 기준 자세가 0.6 m · 25° 안인 앞 청크가 있으면 앞 청크 점과 겹치지 않은 새 점만 그 청크로 옮기고 새 청크는 없앤다. 같은 책상을 몇 번 훑어도 청크 · 점 수가 훑은 횟수만큼 늘지 않는다. 지운 점은 세계 칸 점 수에서 바로 빼 지도 전체를 다시 세지 않는다.
-- **팔 스트림(장면에 관절값):** 자세가 관절값(FK)이라 고칠 일이 없어 다시 쌓기용 장면 보관을 하지 않는다.
-- **책상 동적 씬그래프 · 사건 기록(`pipeline/src/dyngraph.rs` · `events.jsonl`, docs/scene_graph.md):** 노드 = 물체 · 받침면(S0) · 집게(G0), 관계 = on · in · next_to · held_by(장면마다 물체 상자로 재고 1 초 이어진 바뀜만, 상태가 바뀐 물체는 바로). 보이는 물체의 생김 · 상태 바뀜(seen · carried · gone · held) · 옮겨짐(moved, by gripper · hand · unseen, from = 옛 자리) · 3 cm 넘는 자리 바뀜 · 지워짐 · 관계 생김/없어짐을 장면 시각과 함께 한 줄씩 남긴다. `pam-arm scan` 의 옮김 판정표(`moved.json`, docs/sim.md)가 이것으로 몇 초 만에 따라갔는지 잰다.
-- **재시작 뒤 이어받기(`pipeline/src/restore.rs`):** `ondevice` 는 시작할 때 `--out` 기억 폴더에 지난 실행의 `view.json` 이 있으면 물체(점 파일 · 몸의 촘촘한 점 · 사진 벡터와 그 무게 · 굳힌 이름 · 사진 · 모양 · 메시 파일) · 점 지도 청크 · `events.jsonl` 을 읽어 그 위에 이어 쌓는다(번호 그대로, 사건은 지난 기록 뒤에 이어 씀). 팔 자세는 관절값(FK)이라 받침이 그대로면 옛 지도 좌표가 그대로 맞는다. 읽어 온 물체는 다시 볼 때까지 `unconfirmed` 이고 그 물체 파일은 새로 낼 때까지 그대로 둔다. 읽어 온 물체끼리는 다시 합치지 않는다(지난 실행에서 따로 남은 물체). 리셋 · `--loop` 다시 실행은 빈 기억에서.
+  Only objects seen at least four times are judged, and only on cells more than 12 % inside the picture edge. A piece that covers less than 30 % of a gone object's cells does not bring it back.
+- **Empty places with model depth.** A depth model sometimes fills a visible object with the depth of the desk, so without sensor depth and without a hand that covered the object shortly before it takes twice as many empty frames (6, `MODEL_NEED_X`).
+- **Low objects** (sensor depth). Objects whose cells all lie near the desk are judged by the mean extra depth beyond their cells: over half of the way to the desk from the place where the object was seen, over 70 % from other places, in five frames.
+- **Objects without depth** (a black bolt, gloss). When less than half of a mask has depth and it is surrounded by desk, the mask is laid on the height of that desk (`desk_around`).
+- **Taken by a person (`carried`).** Frames in which at least half of the object's cells in view fall on intruder pixels (hand, arm, what they hold) count as covered. An object whose place becomes empty within 10 s of that, or in front of a still camera, gets `state = "carried"`, otherwise `"gone"`. A carried object is not on the desk: it takes no part in grasping, matching and merging, and becomes `gone` when it does not appear elsewhere within 60 s (`CARRY_S`).
+- **Hidden or not looked at.** An object with another one over it, out of the picture, too near or too far collects no evidence and stays.
+- **Moved-object links.** How a carried or gone object is linked to one that appeared later: [identity.md](identity.md#moved-objects). The new object takes the old id and appearance records, and keeps the old place as `moved_from {pos}` (`view.json`; `moved_from_mm` in `pam-arm objects`).
+- **Intruders (hand, arm).** While the camera stands still (5 mm, 0.01 in the rotation entries), pixels that newly lie more than 3 cm in front of the background depth and more than 3 cm above the desk, in a blob of at least 300 pixels connected to the picture edge. Depth alone finds them, without masks. A mask that touches the 8 pixels around them (what the hand holds or reaches for) belongs to them. Objects that were there from the start equal the background, and a moving camera takes a new background, so neither counts. Intruders do not become objects, and their depth with 8 pixels around is cleared for the object memory and the point map (a frame without segmentation uses intruder pixels up to 0.3 s old).
+- **Points of what passed by (point map).** A point of a closed chunk that floats in front of the present depth is counted, and removed at three counts (every third frame, 0.18–3.5 m from the camera). The margin is 1.5 cm + 3 % of the depth, and 4 mm + 0.5 % on a fine map with sensor depth (`CARVE_FINE`). In the chunk being built the TSDF turns cells it looks through into free space.
+- **Seeing a place again (point map).** A chunk that closes within 0.6 m and 25° of an earlier one gives that chunk only the points it does not have yet and disappears, so sweeping the same desk again does not add chunks and points each time.
+- **Arm streams (frames with joint values).** The poses come from FK and are never corrected, so no frames are kept for rebuilding the map.
+- **Scene graph and event log** (`pipeline/src/dyngraph.rs`, `events.jsonl`): [scene_graph.md](scene_graph.md). `pam-arm scan` measures from it how many seconds the map takes to follow a move (`moved.json`, [sim.md](sim.md)).
 
-## 물체 층(책상 규모, `pipeline/src/main.rs` `map_frame` · `pipeline/src/maps.rs`)
+### Taking over the memory after a restart
 
-- **집게 지우기:** `pam-arm` 이 스트림에 보내는 깊이에서 집게(몸체 · 고정 턱 · 움직이는 턱, `kin::SelfMask`, 4 화소 칸, 사진의 약 10 %) 화소를 0 으로 지운다(`arm/src/grip.rs`). 점 지도 · 물체 기억에 카메라를 따라 움직이는 점 · 책상 위 0.2 m 의 가짜 물체가 생기지 않는다. 표면 품질의 진짜 표면도 같은 마스크로 뺀다.
-- **가까운 깊이:** 물체 마스크 화소 · 점유 격자 · 수평 · 바닥 추정이 점 지도와 같은 `--min-depth`(손목 카메라 0.1 m)부터 쓴다. 손목 카메라는 물체 윗면을 0.1–0.2 m 에서 본다.
-- **책상 번짐 빼기:** 마스크 화소 중 책상에서 5 mm + 거리의 1 % 안이거나 아래인 점은 물체에 넣지 않는다.
-- **옆 물체로 번진 마스크 덜어내기:** 마스크 점을 1 cm 칸 26 이웃으로 이은 덩어리로 나눈다. 가장 큰 덩어리 말고 다른 덩어리가 이미 기억한 다른 물체의 굵은 칸에 절반 넘게 들고, 그 물체가 가장 큰 덩어리 칸과는 20 % 아래로만 겹치면 그 덩어리를 뺀다(머그 마스크가 3 cm 옆 크레용 상자 옆면을 함께 덮어 두 물체가 한 물체가 되던 것). 한 물체가 깊이 표본 틈으로 여러 덩어리로 끊긴 경우는 그대로 둔다.
-- **크기 · 자리:** 물체 크기는 굳은 칸 점의 축마다 5–95 % 범위(1 cm 이상), 자리는 그 상자의 가운데(손잡이 · 한쪽 면에 점이 몰린 물체도 몸 전체 가운데). 가장 긴 축 2 cm 안의 조각만 버린다.
-- **물체 정체 · 붙이기 · 병합(`pipeline/src/ident.rs` · `same.rs` · `maps.rs`):** 분할과 같은 RADIO 한 번에서 마스크마다 생김새(DINOv3 · SigLIP2)를 내고, 면 · 생김새 · 마스크 겹침을 합친 확률로 검출이 들어갈 물체를 정한다. 규칙과 문턱은 [identity.md](identity.md#association-and-merge-mapsrs).
-- **짝짓기 칸:** 같은 물체 찾기 · 병합의 지지 칸은 2 cm(책상 물체는 10–15 cm 떨어져 있어 4 cm 칸이면 이웃이 칸을 같이 써 한 물체로 붙었다).
-- **재생은 모든 장면 분할:** `--no-drop` 재생은 밀려도 분할을 건너뛰지 않는다(결과가 GPU 부하에 따라 바뀌지 않게). 실시간만 밀릴 때 건너뜀.
-- **완성 모양(`pipeline/src/shape.rs`, `infer::complete`):** 물체 점 파일을 다시 쓸 때(관측 3 번 · 점 64 개 이상, 칸이 맡긴 때보다 20 % 넘게 늘거나 점 꼭대기가 2 cm 넘게 바뀌면: 위에 뜬 번짐 점이 칸 지우기로 빠진 뒤 그 점을 따라 솟은 모양을 다시) 관측 점과 그 물체를 다른 방향에서 본 시점(줄인 깊이, 최대 4 개)을 작업 스레드에 맡긴다. 다른 시점이 그 너머를 본 관측 점(깊이 번짐)은 완성 입력에서 뺀다. AdaPoinTr(PCN, safetensors 를 직접 짠 CUDA 커널로)가 발자국 주축에 맞춘 방향 가설 4 개를 한 배치로 채우고, 관측 맞음 + 본 빈 곳 · 책상 아래 침범(여유 8 mm + 잰 깊이의 5 %)으로 고른 뒤 관측 → 완성 한쪽 ICP(닮음 변환)로 관측 점에 겹친다. 침범 몫이 0.6 을 넘으면 완성을 버리고 관측 점만 모양으로 둔다(병합 판단용 부피, 내보내지 않음). 완성 점은 맡길 때의 관측 꼭대기 + 5 mm 까지만 둔다(손목 카메라는 위에서 봐 꼭대기는 늘 관측된다: 테이프 고리가 컵처럼 위로 부풀던 것). 결과는 `objects/O<id>_shape.ply`(4,096 점, 어느 시점이 본 겉면은 회색 · 채운 곳은 하늘색)와 `view.json` `shape` 이다. 쥔 물체의 모양은 집게와 같이 옮긴다.
-- **물체 메시(`infer::mesh`, 기록 줄):** 모양이 바뀔 때마다 완성 점 4,096 개 + 그 6 mm 안의 굳은 관측 점을 칸(긴 변 / 50)에 찍어 바닥 발자국으로 밑을 막고, 부풀려 바깥을 채운 나머지(속)를 흐려 surface nets · Taubin 으로 닫힌 면을 짠다(물체 하나 중앙 약 10 ms). 꼭짓점 색은 가까운 관측 점 색, 못 본 쪽은 옅은 물체 색. `objects/O<id>_mesh.ply` · `view.json` `mesh`. `pam-arm objects` · `plan pick` 은 메시 꼭짓점으로 물체 크기 · 방향 · 윗면을 잰다.
-- **방 하나(카메라가 한 자리 근처):** 지나온 카메라 자리의 가로 펼침이 1.5 m 안이면(받침 고정 팔 · 제자리 훑기) 보이는 바닥을 모두 한 방으로 둔다. 팔 둘레를 돌아 본 책상은 팔 몸통이 가린 좁은 틈을 문으로 읽어 방 둘로 나뉘었다(`pipeline/src/rooms.rs` `ONE_ROOM_SPAN`).
+`ondevice` reads the `--out` folder of the last run at its start (`pipeline/src/restore.rs`): objects (points, fine points, name vectors with their weight, appearance records, photos, shape, mesh), desk cells seen bare, point-map chunks and `events.jsonl`, and goes on from there with the same ids. The poses come from the joint values, so the old map stays right as long as the arm's base stays where it was. An object read this way is `unconfirmed` until it is seen again, and its files stay until new ones are written. Objects the last run kept apart are not merged with each other. A reset and a `--loop` replay start with an empty memory.
 
-## 폴더
+## Object layer at desk scale (`map_frame` in `pipeline/src/main.rs`, `pipeline/src/maps.rs`)
 
-| 폴더 | 내용 |
+- **Gripper pixels.** `pam-arm` clears the gripper's pixels (`kin::SelfMask`, 4-pixel cells, about 10 % of the photo in the sim) from the depth and sends them as the self mask, so no points travel with the camera. The true surface of the quality score leaves them out as well.
+- **Near depth.** Object masks, occupancy grid, level and floor use depth from `--min-depth` on (0.1 m for the wrist camera, which sees object tops at 0.1–0.2 m).
+- **Desk bleed.** Mask points below the desk or within 5 mm + 1 % of the distance above it stay out of the object.
+- **Masks that spill onto a neighbour.** The points of a mask are split into parts linked through 1 cm cells. A part other than the largest is dropped when at least half of it lies in the coarse cells of another remembered object that shares less than 20 % of the largest part's cells: a mug's mask that also covers the side of a box 3 cm away does not make them one object. An object broken into parts by gaps in the depth keeps them all.
+- **Size and place.** The size is the 5–95 % extent of the solid cells per axis (at least 1 cm), the place the middle of that box.
+- **Identity, association, merging** (`ident.rs`, `same.rs`, `maps.rs`): [identity.md](identity.md#association-and-merge-mapsrs). The coarse cells they compare are 2 cm, because desk objects stand 10–15 cm apart.
+- **Replays segment every frame.** With `--no-drop` nothing is skipped, so the result does not depend on the GPU's load.
+- **Completed shape and mesh:** [shape.md](shape.md).
+- **One room.** When the camera's path spans at most 1.5 m (a fixed arm), all floor in view is one room (`ONE_ROOM_SPAN` in `pipeline/src/rooms.rs`): otherwise the narrow gap hidden behind the arm's column reads as a door.
+
+## Folders
+
+| Folder | Content |
 |---|---|
-| `arm/` | `pam-arm`: 손목 카메라 · 관절값 → 장면 스트림, 깊이 공급자, 시뮬 책상 · 훑기 · 깊이 벤치 · 검사, 에이전트 명령, 실물 팔 |
-| `kin/` | MJCF 몸체 사슬, FK · IK, 손목 카메라 모델, 자기 마스크 |
-| `gpu/` · `infer/` | 직접 짠 CUDA: C-RADIOv4 · DA3 · 시뮬 렌더러(`gpu/`), SAM 3 · 모양 완성(`infer/`) |
-| `pipeline/` | `ondevice`: 물체 기억, 점 지도, 장면 그래프, 기억 폴더 |
-| `slam/` | 위치 추적, 장면 스트림 형식 |
-| `physics/` | 물리 엔진 · 경로 계획(C++/CUDA) |
-| `viewer/sgview/` · `common/` | 뷰어 서버 · 페이지, 공통 조각 |
+| `arm/` | `pam-arm`: wrist camera and joint values → scene stream, depth providers, simulated desk, scans, depth benchmark, checks, agent commands, real arm |
+| `kin/` | MJCF body chain, FK and IK, wrist camera model, self mask |
+| `gpu/` · `infer/` | own CUDA: C-RADIOv4, DA3, sim renderer (`gpu/`); SAM 3, shape completion (`infer/`) |
+| `pipeline/` | `ondevice`: object memory, point map, scene graph, memory folder |
+| `slam/` | tracking, scene stream format |
+| `physics/` | physics engine, path planning (C++/CUDA) |
+| `viewer/sgview/` · `common/` | viewer server and page, shared pieces |

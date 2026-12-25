@@ -118,8 +118,6 @@ The flips of rec_1797694824 are one frame (120 s) where a large "paper" object g
 
 **Dense real stream (cap260).** `ondevice --stream data/calib/cap260/stream.bin --no-drop` replays 2591 frames over 155 s of a cluttered desk where a hand moves several objects. 47 objects are kept a minute or more; relation changes per object per minute are 3.7 (median). Flicker is 60 events, at most 2.81 a minute for one object; flips are 0.47 (median) and 5.73 (max) per object per minute. Fragments that live 3–5 s get their first relations 3 s after they appear, so most leave none. Each `next_to` pair depends only on its own two boxes, so a support switch or a new close neighbour changes no other pair; on this desk an object has up to 12 neighbours within 5 cm (3.8 on average).
 
-When the carry stopped on a servo collision stop (a run before the smooth carry), the arm went back along its way with the cap and set it down where it was picked; the graph read `held` → `seen` 3 mm from the grasp spot, with no `moved`.
-
 **Hand-moved mug (sim, `moved_carry`, true depth, replay of the kept stream).** The white mug keeps its id across the move: `moved` (by `unseen`: the hand covered the mug and its old place went empty in the same frame) 11.2 s into the stream, from (516, 181) to (455, 29) mm. Beside the parked gripper the mug at the new place is mapped as two pieces (docs/identity.md); both stand `on S0`.
 
 **Real desk, wrist camera at the rest pose (50 s, no sweep).** Three objects, all `on S0`, `next_to` between each pair (a can and two small key-sized pieces 2–5 cm apart); one fragment appeared and was forgotten 2.3 s later, its relations leaving in the same frame. Relation changes: 14 a minute in the first 50 s while objects were still appearing.
