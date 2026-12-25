@@ -6,10 +6,12 @@
 //! - [`complete::Completer`]: 물체 하나의 관측 점 → 가설 채점 · 정합까지 마친 완성 점(세계 좌표).
 //! - [`sam3::Sam3`]: SAM 3 글 프롬프트 분할(지도의 물체 마스크).
 //! - [`mesh`]: 완성 점 + 믿을 만한 관측 점 → 매끈한 닫힌 면(칸 채움 · surface nets · Taubin, CPU).
+//! - [`gauge`]: 면의 벽 두께 · 속 지름 · 높이.
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 
 pub mod complete;
+pub mod gauge;
 pub mod mesh;
 pub mod nn;
 pub mod sam3;

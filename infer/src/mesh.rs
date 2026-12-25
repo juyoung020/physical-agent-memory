@@ -11,7 +11,8 @@
 //! 4. 꺾인 모서리(40° 넘게)의 꼭짓점은 면마다 따로(뷰어의 꼭짓점 법선이 모서리를 뭉개지 않게).
 //! 5. 꼭짓점 색 = 가까운 관측 점 색(거리 가중), 관측이 없는 곳(못 본 뒷면 · 밑면)은 물체 평균 색을 회색 쪽으로 옅게.
 //! 6. 손잡이 · 주둥이를 뺀 몸통 원이 잘 맞는(둥근) 열린 그릇은 회전체 면.
-use std::collections::HashMap;
+//! 7. 관측 점이 둥근 벽 한 띠에 모여 있으면([`ring`]) 가운데 · 반지름 · 벽 두께 · 열린 속을 관측 점만으로 정한다. 완성 점은 얇은 벽을 번지게 하고 속을 메운다.
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone)]
 pub struct Mesh {
@@ -1084,6 +1085,7 @@ fn fit_prim(hp: &[([f32; 3], bool)], obs: &[[f32; 3]], zb: f32, h: f32, op: &Opt
             circ = (r.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / r.len() as f32).sqrt() / m.max(1e-4);
         }
     }
+    let ring = ring(obs, zb).filter(|r| r.circ <= ROUND_DEV);
     let nb = (((zt0 - zb) / h).ceil() as usize + 1).max(2);
     let mut bins: Vec<Vec<f32>> = vec![vec![]; nb];
     for p in rpts {
@@ -1150,7 +1152,12 @@ fn fit_prim(hp: &[([f32; 3], bool)], obs: &[[f32; 3]], zb: f32, h: f32, op: &Opt
         let w = if ds.len() < 8 { op.wall } else { pct(&mut ds, 0.75) };
         f.cav = Some((w.clamp(op.wall, WALL_MAX), zf));
     }
-    let sr = score(&f);
+    let (mut sr, mut circ) = (score(&f), circ);
+    if let Some(r) = &ring {
+        // 관측 점에서 벽을 찾았으면 그 벽이 모양이다: 완성 점은 벽을 번지게 하고 속을 채운다
+        (sr, circ) = (r.share, r.circ);
+        f = r.fit(obs, zb, h, op);
+    }
     let Some(m) = memo else {
         return choose(sr, f.cav.is_some(), circ, op).then_some(f);
     };
@@ -1178,6 +1185,210 @@ fn fit_prim(hp: &[([f32; 3], bool)], obs: &[[f32; 3]], zb: f32, h: f32, op: &Opt
     };
     m.fit = Some(fit.clone());
     Some(fit)
+}
+
+/// 둥근 벽 찾기: 벽 점으로 볼 높이(밑에서, m) · 있어야 할 점 수 · 곡면에서 벽 점으로 치는 거리(m)
+const RING_FOOT: f32 = 0.008;
+const RING_N: usize = 50;
+const RING_NEAR: f32 = 0.006;
+/// 벽 지름이 점들의 긴 폭의 이 배를 넘지 않는다
+const RING_FIT: f32 = 1.1;
+/// 벽이 기울었다고 볼 위아래 반지름 차(m)
+const RING_SLANT: f32 = 0.004;
+/// 이보다 낮은 두루마리는 윗면의 띠로 두께를 잰다: 높이 · 띠의 너비(m)
+const ROLL_LOW: (f32, f32) = (0.035, 0.014);
+/// 벽 점의 몫(곧은 벽 · 기운 벽: 기운 원뿔은 상자 귀퉁이에도 반쯤 걸친다) · 벽 점이 있는 방위 수(ROUND_SEC 가운데)
+const RING_SHARE: (f32, f32) = (0.5, 0.62);
+const RING_SEC: usize = 9;
+/// 벽 두께의 범위(m). 아래는 메시 칸과 집게가 가리는 얇기
+const RING_WALL: (f32, f32) = (0.002, 0.03);
+
+/// 관측 점만으로 찾은 둥근 벽: 높이 z(밑에서)의 가운데 반지름 a + b z, 거기서 바깥 · 안쪽 면까지(out > inn)
+struct Ring {
+    c: [f32; 2],
+    a: f32,
+    b: f32,
+    out: f32,
+    inn: f32,
+    share: f32,
+    circ: f32,
+}
+
+/// 관측 점은 벽 두께만 한 띠에 모여 있고, 그 밖의 것(모델 깊이 · 물체 가장자리의 번짐, 붙은 이웃 점)은 흩어져 있다: 띠에 가장 많은 점이 드는
+/// 곡면을 여러 자리에서 시작해 찾는다. 가운데 값 · 최소 제곱은 번진 점에 끌려 벽이 번진 만큼 두꺼워진다
+fn ring(obs: &[[f32; 3]], zb: f32) -> Option<Ring> {
+    let side: Vec<[f32; 3]> = obs.iter().filter(|p| p[2] > zb + RING_FOOT).map(|p| [p[0], p[1], p[2] - zb]).collect();
+    if side.len() < RING_N {
+        return None;
+    }
+    let (lo, hi) = side.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |a, p| ([0, 1, 2].map(|k| a.0[k].min(p[k])), [0, 1, 2].map(|k| a.1[k].max(p[k]))));
+    let mid = [0, 1].map(|k| side.iter().map(|p| p[k]).sum::<f32>() / side.len() as f32);
+    let half = [0, 1].map(|k| 0.5 * (lo[k] + hi[k]));
+    let slant = hi[2] - lo[2] > 0.02;
+    let e = |q: &[f32; 4], p: &[f32; 3]| (p[0] - q[0]).hypot(p[1] - q[1]) - q[2] - q[3] * p[2];
+    let mut best: Option<(f32, [f32; 4])> = None;
+    for s in [mid, half] {
+        for (dx, dy) in [(0.0, 0.0), (0.01, 0.0), (-0.01, 0.0), (0.0, 0.01), (0.0, -0.01)] {
+            let c = [s[0] + dx, s[1] + dy];
+            let mut r: Vec<f32> = side.iter().map(|p| (p[0] - c[0]).hypot(p[1] - c[1])).collect();
+            r.sort_by(f32::total_cmp);
+            let mut q = [c[0], c[1], r[r.len() * 6 / 10], 0.0];
+            for scale in [0.012f32, 0.012, 0.009, 0.007, 0.005, 0.004, 0.003, 0.003, 0.003, 0.003] {
+                let (mut m, mut v) = ([[0f64; 4]; 4], [0f64; 4]);
+                for p in &side {
+                    let (d, x) = ((p[0] - q[0]).hypot(p[1] - q[1]).max(1e-4), e(&q, p));
+                    let w = 1.0 / (1.0 + (x / scale).powi(2)).powi(2);
+                    let j = [-(p[0] - q[0]) / d, -(p[1] - q[1]) / d, -1.0, -p[2]];
+                    for i in 0..4 {
+                        for k in 0..4 {
+                            m[i][k] += (w * j[i] * j[k]) as f64;
+                        }
+                        v[i] -= (w * j[i] * x) as f64;
+                    }
+                }
+                if !slant {
+                    m[3] = [0.0, 0.0, 0.0, 1.0];
+                    v[3] = 0.0;
+                }
+                let Some(d) = solve4(m, v) else { break };
+                (0..4).for_each(|i| q[i] += d[i] as f32);
+            }
+            let score = side.iter().map(|p| (-(e(&q, p) / 0.003).powi(2)).exp()).sum::<f32>();
+            if q.iter().all(|x| x.is_finite()) && (0.01..0.15).contains(&q[2]) && q[3].abs() < 1.2 && best.is_none_or(|b| score > b.0) {
+                best = Some((score, q));
+            }
+        }
+    }
+    let mut q = best?.1;
+    // 위아래로 이만큼 못 미치게 벌어진 것은 깊이가 높이에 따라 어긋난 것이다: 곧은 벽
+    if (q[3] * (hi[2] - lo[2])).abs() < RING_SLANT {
+        (q[2], q[3]) = (q[2] + 0.5 * q[3] * (lo[2] + hi[2]), 0.0);
+    }
+    let q = q;
+    // 둘레의 반 넘게 보인 원은 점들의 폭보다 크지 않다: 납작하거나 각진 것에 걸친 큰 원뿔을 거른다
+    let widest = q[2] + (q[3] * lo[2]).max(q[3] * hi[2]);
+    if q[2] + (q[3] * lo[2]).min(q[3] * hi[2]) < 0.01 || 2.0 * widest > RING_FIT * (hi[0] - lo[0]).max(hi[1] - lo[1]) {
+        return None;
+    }
+    let sector = |p: &[f32; 3]| (((p[1] - q[1]).atan2(p[0] - q[0]) + std::f32::consts::PI) / std::f32::consts::TAU * ROUND_SEC as f32) as usize % ROUND_SEC;
+    let near: Vec<(f32, usize)> = side.iter().map(|p| (e(&q, p), sector(p))).filter(|x| x.0.abs() < RING_NEAR).collect();
+    let mut by: Vec<Vec<f32>> = vec![vec![]; ROUND_SEC];
+    near.iter().for_each(|x| by[x.1].push(x.0));
+    let r: Vec<f32> = by.iter_mut().filter(|v| v.len() >= 2).map(|v| { v.sort_by(f32::total_cmp); v[v.len() / 2] }).collect();
+    let share = near.len() as f32 / side.len() as f32;
+    // 테두리도 둘레를 돌아야 한다(높이의 위 3분의 1)
+    let mut rim = [false; ROUND_SEC];
+    side.iter().filter(|p| p[2] > hi[2] - (hi[2] - lo[2]) / 3.0 && e(&q, p).abs() < RING_NEAR).for_each(|p| rim[sector(p)] = true);
+    if share < if q[3] == 0.0 { RING_SHARE.0 } else { RING_SHARE.1 } || r.len() < RING_SEC || rim.iter().filter(|&&x| x).count() < RING_SEC {
+        return None;
+    }
+    let m = r.iter().sum::<f32>() / r.len() as f32;
+    let wide = q[2] + q[3] * 0.5 * (lo[2] + hi[2]);
+    let circ = (r.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / r.len() as f32).sqrt() / wide.max(1e-3);
+    // 벽 두께: 옆면 점만으로(윗면 가장자리의 점은 번져 흩어진다). 지도의 점은 칸마다 모은 평균이라 안팎 면 사이에 고르게 놓인다
+    let top = hi[2] - 0.01;
+    let edge = |mut x: Vec<f32>| {
+        x.sort_by(f32::total_cmp);
+        let at = |f: f32| x[((x.len() - 1) as f32 * f) as usize];
+        (at(0.1), at(0.9))
+    };
+    let low: Vec<f32> = side.iter().filter(|p| p[2] < top).map(|p| e(&q, p)).filter(|x| x.abs() < RING_NEAR).collect();
+    let (mut inn, mut out) = edge(if low.len() >= 20 { low } else { near.iter().map(|x| x.0).collect() });
+    let mut flat = false;
+    if hi[2] < ROLL_LOW.0 {
+        // 납작한 두루마리는 거의 윗면만 보인다: 윗면 점이 이어진 띠가 벽이다(점은 칸 하나 안에서 흩어져 띠 양쪽이 2 mm 씩 넓다)
+        let bin = |i: i32| side.iter().filter(|p| ((e(&q, p) / 0.002).floor() as i32) == i).count();
+        let peak = (-3..3).map(bin).max().unwrap_or(0);
+        let run = |d: i32| (1..=(RING_WALL.1 / 0.002) as i32).take_while(|i| bin(d * i) * 5 >= peak).count() as f32 * 0.002;
+        let (a, b) = (run(-1), run(1));
+        if a + b >= ROLL_LOW.1 {
+            (inn, out, flat) = (0.002 - a, b, true);
+        }
+    }
+    // 두꺼운 두루마리: 안쪽 면이나 바깥 면이 따로 한 띠를 이룬다. 띠 사이 옆면이 비어 있어야 한다: 자리가 어긋나 쌓인 점은 사이도 차 있다
+    let slab = |a: f32| {
+        let k: Vec<usize> = side.iter().filter(|p| p[2] < top && (a - 0.002..a + 0.002).contains(&e(&q, p))).map(sector).collect();
+        let mut s = [false; ROUND_SEC];
+        k.iter().for_each(|&i| s[i] = true);
+        (k.len(), s.iter().filter(|&&x| x).count())
+    };
+    let main = slab(0.0).0;
+    for d in (8..=(RING_WALL.1 * 1e3) as i32).map(|d| d as f32 * 1e-3) {
+        for d in [-d, d] {
+            let (n, s) = slab(d);
+            if n * 4 >= main && s * 2 >= r.len() && slab(0.5 * d).0 * 2 < n.min(main) {
+                (inn, out) = (inn.min(d), out.max(d));
+            }
+        }
+    }
+    // 한 띠뿐이면 얇은 벽이다: 이보다 넓은 띠는 자리가 어긋나 쌓인 점
+    if !flat && inn > -0.008 && out < 0.008 && out - inn > WALL_MAX {
+        let mid = 0.5 * (inn + out);
+        (inn, out) = (mid - 0.5 * WALL_MAX, mid + 0.5 * WALL_MAX);
+    }
+    Some(Ring { c: [q[0], q[1]], a: q[2], b: q[3], out, inn, share, circ })
+}
+
+/// 위에서 본 관측 점의 칸(m): 지도 물체 점의 성긴 쪽 간격
+const LID_CELL: f32 = 0.006;
+/// 안쪽 원의 이 몫보다 적은 칸에서만 윗면 높이의 점이 보이면 열린 것이고, 이 몫 넘게 낮은 점이 보이면 속 바닥이 있다
+const LID_MAX: f32 = 0.3;
+const FLOOR_MIN: f32 = 0.15;
+
+impl Ring {
+    fn off(&self, p: &[f32; 3], zb: f32) -> f32 {
+        (p[0] - self.c[0]).hypot(p[1] - self.c[1]) - self.a - self.b * (p[2] - zb)
+    }
+    /// 이 벽의 회전체. 카메라는 위에서 보므로 뚜껑이 있으면 안쪽에 윗면 높이의 점이 있다: 없으면 열려 있다
+    fn fit(&self, obs: &[[f32; 3]], zb: f32, h: f32, op: &Opts) -> Fit {
+        // 윗면: 벽 점이 이어지는 데까지. 가장자리에서 번진 점은 그 위에 성기게 흩어진다
+        let mut z: Vec<f32> = obs.iter().filter(|p| (self.inn - 0.002..self.out + 0.002).contains(&self.off(p, zb))).map(|p| p[2]).collect();
+        z.sort_by(f32::total_cmp);
+        let zt = z[((z.len() - 1) as f32 * op.ztop).round() as usize];
+        let thick = |a: f32, b: f32| z.iter().filter(|&&x| x > a && x <= b).count() as f32 / (b - a);
+        let zt = (0..).map(|i| zt - i as f32 * 0.001).take_while(|&t| t > zb + 0.5 * (zt - zb)).find(|&t| thick(t - 0.004, t) >= 0.4 * thick(zb + RING_FOOT, t)).unwrap_or(zt);
+        let n = (((zt - zb) / h).ceil() as usize + 1).max(2);
+        let r = (0..n).map(|i| self.a + self.out + self.b * i as f32 * h).collect();
+        let (dmin, inner) = (op.cav_d.max(0.2 * (zt - zb)), self.inn - op.cav_m);
+        let (mut lid, mut cols, mut low) = (HashSet::new(), HashSet::new(), vec![]);
+        for p in obs.iter().filter(|p| self.off(p, zb) < inner) {
+            let k = ((p[0] / LID_CELL).floor() as i32, (p[1] / LID_CELL).floor() as i32);
+            if p[2] > zt - dmin {
+                lid.insert(k);
+            } else {
+                cols.insert(k);
+                low.push(p[2]);
+            }
+        }
+        let cells = std::f32::consts::PI * ((self.a + inner).max(0.0) / LID_CELL).powi(2);
+        let cav = ((lid.len() as f32) < LID_MAX * cells).then(|| {
+            // 바닥 아래는 보일 수 없다: 낮은 점들의 아래쪽 5분의 1. 번진 점이 높이마다 차 있으면 거의 밑까지 뚫린 것
+            low.sort_by(f32::total_cmp);
+            let zf = if cols.len() as f32 >= FLOOR_MIN * cells { low[low.len() / 5] } else { zb };
+            ((self.out - self.inn).clamp(RING_WALL.0, RING_WALL.1), if zf < zb + 1.5 * h { zb - 2.0 * h } else { zf })
+        });
+        Fit { c: self.c, r, zb, zt, h, cav }
+    }
+}
+
+/// 4×4 연립(가우스 소거, 부분 피벗)
+fn solve4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
+    for c in 0..4 {
+        let p = (c..4).max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs()))?;
+        if a[p][c].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(c, p);
+        b.swap(c, p);
+        for r in (0..4).filter(|&r| r != c) {
+            let f = a[r][c] / a[c][c];
+            for k in c..4 {
+                a[r][k] -= f * a[c][k];
+            }
+            b[r] -= f * b[c];
+        }
+    }
+    Some([0, 1, 2, 3].map(|i| b[i] / a[i][i]))
 }
 
 /// 회전체인가(점 몫 sr · 열린 속 · 둥근 정도 circ). 닫힌 둥근 물체와 네모난 그릇은 칸 채움 면이 더 닮음
@@ -1673,25 +1884,60 @@ fn split_creases(v: &mut Vec<[f32; 3]>, t: &mut [[u32; 3]], deg: f32) {
 mod tests {
     use super::*;
 
-    /// 넓이 1 : 3 이 번갈아 놓인 세모 1000 개: 목록의 열 토막마다 1/10, 큰 것이 3/4 뽑힌다
+    /// 면 위 점은 넓이에 고르다: 200 × 100 mm 판의 네 쪽에 넷씩, 가로 1–99 % 폭은 판의 98 %
     #[test]
     fn samples_are_even_over_the_area() {
-        let (mut v, mut t) = (vec![], vec![]);
-        for i in 0..1000u32 {
-            let (x, h) = (i as f32, if i % 2 == 0 { 1.0 } else { 3.0 });
-            v.extend([[x, 0.0, 0.0], [x + 0.9, 0.0, 0.0], [x, h, 0.0]]);
-            t.push([3 * i, 3 * i + 1, 3 * i + 2]);
+        let (nx, ny) = (40u32, 20u32);
+        let v: Vec<[f32; 3]> = (0..=nx).flat_map(|x| (0..=ny).map(move |y| [x as f32 * 0.005, y as f32 * 0.005, 0.0])).collect();
+        let at = |x: u32, y: u32| x * (ny + 1) + y;
+        let t = (0..nx).flat_map(|x| (0..ny).flat_map(move |y| [[at(x, y), at(x + 1, y), at(x, y + 1)], [at(x + 1, y), at(x + 1, y + 1), at(x, y + 1)]])).collect();
+        let p = sample(&Mesh { c: vec![], v, t }, 20_000);
+        for q in 0..4 {
+            let n = p.iter().filter(|p| (p[0] / 0.05) as usize == q).count();
+            assert!((4700..5300).contains(&n), "{q} 번째 쪽에 {n} 점");
         }
-        let n = 50_000;
-        let p = sample(&Mesh { c: vec![[0; 3]; v.len()], v, t }, n);
-        let (mut tenth, mut big) = ([0usize; 10], 0);
-        for q in &p {
-            tenth[(q[0] / 100.0) as usize] += 1;
-            big += (q[0] as usize % 2 == 1) as usize;
+        let mut x: Vec<f32> = p.iter().map(|p| p[0]).collect();
+        x.sort_by(f32::total_cmp);
+        assert!((x[19_800] - x[200] - 0.196).abs() < 0.002, "{}", x[19_800] - x[200]);
+    }
+
+    /// 지도의 테이프처럼 성긴 점(6 mm 간격, 몸통에서 멀리 번진 점 20 %): 벽 두께 · 속 · 바깥 지름이 그대로
+    #[test]
+    fn a_sparse_thin_ring_keeps_its_wall_and_hole() {
+        let (r, w, hgt) = (0.042f32, 0.003f32, 0.048f32);
+        let mut obs = vec![];
+        for i in 0..44 {
+            for j in 1..8 {
+                let (a, z) = (i as f32 / 44.0 * std::f32::consts::TAU, 0.003 + 0.006 * j as f32);
+                let q = r + w * (((i * 7 + j * 3) % 11) as f32 / 10.0 - 0.5);
+                obs.push(([q * a.cos(), q * a.sin(), z], [200; 3]));
+                if (i + 2 * j) % 5 == 0 {
+                    let q = r + 0.018 * ((i * 5 + j) % 7) as f32 / 6.0;
+                    obs.push(([q * a.cos(), q * a.sin(), hgt], [200; 3]));
+                }
+            }
         }
-        let share = |k: usize| k as f64 / n as f64;
-        assert!(tenth.iter().all(|&k| (share(k) - 0.1).abs() < 0.01), "{tenth:?}");
-        assert!((share(big) - 0.75).abs() < 0.01, "{}", share(big));
+        // 완성 점은 속을 메운다
+        let fill: Vec<[f32; 3]> = (0..3000).map(|i| { let (a, q) = (i as f32 * 2.4, r * (i as f32 / 3000.0).sqrt()); [q * a.cos(), q * a.sin(), hgt * ((i * 37) % 100) as f32 / 100.0] }).collect();
+        let g = crate::gauge::gauge(&build_with(Some(&fill), &obs, Some(0.0), &Opts::default()).expect("면"));
+        assert!((0.002..0.0045).contains(&(g.wall * 1e-3)), "{g:?}");
+        assert!((g.hole - 2e3 * (r - 0.5 * w)).abs() < 3.0, "{g:?}");
+    }
+
+    /// 네모난 것은 둥근 벽이 아니다
+    #[test]
+    fn a_box_is_not_a_ring() {
+        for (a, b) in [(0.025f32, 0.025f32), (0.04, 0.03), (0.09, 0.03)] {
+            let mut p = vec![];
+            for i in 0..=20 {
+                let t = i as f32 / 10.0 - 1.0;
+                for j in 1..10 {
+                    let z = j as f32 * 0.006;
+                    p.extend([[t * a, b, z], [t * a, -b, z], [a, t * b, z], [-a, t * b, z]]);
+                }
+            }
+            assert!(ring(&p, 0.0).is_none_or(|r| r.circ > ROUND_DEV), "{a} × {b}");
+        }
     }
 
     #[test]

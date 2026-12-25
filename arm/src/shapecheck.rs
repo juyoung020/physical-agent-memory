@@ -116,6 +116,13 @@ pub fn eval(o: &sim::MeshObj, mem: &Path, vo: &serde_json::Value, floor_z: f64) 
         let newp: Vec<f32> = ms.iter().filter(|p| go.nearest(p).is_some_and(|x| x.1 > NEW_M)).map(|p| gg.nearest(p).map_or(0.0, |x| x.1)).collect();
         let acc = if newp.is_empty() { comp } else { mean(&newp) };
         j["hid_mesh_mm"] = serde_json::json!(0.5 * (comp + acc));
+        // 벽 두께 · 속 지름(mm): 두 면을 같은 자로
+        let tris = o.triangles().flatten().map(|p| p.map(|x| x as f32)).collect::<Vec<_>>();
+        let truth = infer::mesh::Mesh { c: vec![], t: (0..tris.len() as u32 / 3).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect(), v: tris };
+        for (k, g) in [("mesh", infer::gauge::gauge(&m)), ("true", infer::gauge::gauge(&truth))] {
+            j[format!("wall_{k}_mm")] = serde_json::json!(g.wall);
+            j[format!("hole_{k}_mm")] = serde_json::json!(g.hole);
+        }
         // 크기(긴 변 · 짧은 변 · 높이, mm): 메시 면 점과 진짜 표면 점을 같은 식으로
         if o.center[2] - o.extent[2] / 2.0 < kin::DESK_Z + 0.01 {
             j["dims_mesh_mm"] = serde_json::json!(dims(&ms));

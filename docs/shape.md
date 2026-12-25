@@ -61,6 +61,32 @@ The 21-object completion bench (`ada-cases`, true partial clouds from the sim vi
 
 Kernel check: with TF32 off in the PyTorch reference, the CUDA output matches it to a max abs error of 1e-5–1e-6. On cases where coarse-score ties change the top-512 order, the outputs match once that order is forced (`ada --rank`).
 
+## Round walls from the measured points
+
+A roll of tape has a wall of a few millimetres. On the map of the real desk its measured points (one mean per 6 mm cell, 230 to 630 points per roll) lie in one narrow round band from the desk up to 10 mm below the rim, 2.7 mm wide (10th to 90th percentile); at the rim depth pixels smear across the edge. `infer::mesh::ring` looks for that band: a cone frustum through the measured points by robust least squares from ten starts, keeping the one with the most points close to it. It counts when at least half of the points are within 6 mm (62 % for a slanted wall), at least 9 of 16 bearings have wall points, also in the upper third, the circle is not wider than 1.1 times the points, and the radius varies by at most 6 % around the axis. Then
+
+- centre, radius and height come from the band, and the sides are upright unless the radius changes by more than 4 mm from bottom to top;
+- the wall is the 10th to 90th percentile width of the side points, 2 to 7 mm. A roll lower than 35 mm shows mostly its top: when the points on it run over at least 14 mm without a gap, that is the wall;
+- the vessel is open when fewer than 30 % of the 6 mm cells inside the wall have a point near the height of the rim: the camera looks down and would have seen a lid. When lower points cover at least 15 % of the cells there is a floor, at their 20th height percentile (nothing can be seen below a floor), else the hole goes through.
+
+Without such a band the shape is built as described above.
+
+What makes the walls thick, each cause measured on the white roll (gripper ticks 1355 to 1357, 1333 when empty, and 0.12 mm per tick give about 2.7 mm; an estimate):
+
+| cause | wall on the map |
+|---|---|
+| the roundness test needs five points in 12 of 16 bearings, more than these sparse maps have, so rolls became cell surfaces, whose wall band is 8 mm wide | 8.3 to 14 mm |
+| the completion fills the hole | 32 mm, or a solid disc |
+| the wall of a revolution is at least 5 mm | 5.0 mm |
+| points stacked a few millimetres apart after the object was moved | 5.4 and 7.0 mm with the ring, still there |
+| the convex pieces for the physics may cover 4 mm of empty space (`PIECE_TOL`) | a 4.1 mm wall acts as 6.0 mm (median), as 4.5 mm with a tolerance of 2 mm (21 pieces instead of 14) |
+
+Rebuilt from the points of 44 maps of the real desk (2026-12-24 and 25), without → with the ring: 37 tall (white) rolls, wall quartiles 5.0 / 6.3 / 8.5 → 5.4 / 6.7 / 7.0 mm, at most 4.5 mm in 0 → 6, hole diameter 72 → 77 mm; 24 low (yellow) rolls, 5.6 / 8.5 / 73.1 → 2.5 / 5.3 / 11.7 mm, at most 4.5 mm in 0 → 10, hole filled in 11 → 5.
+
+Against the true objects (gate scans `desk`, `clutter`, `mix1`, `mix2` with true depth, meshes rebuilt from the same folders, 30 matched objects, `pam-arm check`), without → with: mesh accuracy 7.65 → 7.20 mm, completeness 8.20 → 7.97 mm, F at 5 mm 58.3 → 62.9 %, hidden-part CD 9.21 → 8.87 mm, size error 16.2 → 15.6 mm. Mugs, bowl and flower pot have walls of 4.9 to 6.1 mm (true 5.4 to 7.0) and holes 1 to 11 mm narrower than the true ones instead of 6 to 25 mm off. The 3M roll (true wall 16.9 mm) gets 5.6, 12 and 20 mm. With model depth (`desk`, 8 objects) the points do not form a band and nothing changes.
+
+`mesh-gauge <memory folder>... [--rebuild] [--write]` measures the wall (inward from the side faces to the next face, median), the largest enclosed hole at half height and the size of every mesh; `--rebuild` measures what the current code builds from the folder's points, `--write` puts it into the folder. `pam-arm check` gives the same numbers for the memory and the true object (`wall_mesh_mm`, `wall_true_mm`, `hole_mesh_mm`, `hole_true_mm`).
+
 ## Where the completion goes
 
 | place | uses |
