@@ -424,7 +424,9 @@ fn again(v: &[String], mut on: impl FnMut(&[String]) -> Result<Value, String>, m
     let mut args = v.to_vec();
     loop {
         let mut r = on(&args)?;
-        if !missed(&r) || past.len() + 1 >= n {
+        // 놓기까지 갔다가 시간이 다 된 것은 물체를 든 채다: 다시 집으러 가며 벌리면 높은 데서 떨어진다
+        let holds = r["pick"].is_object() && r["hold"] == true;
+        if !missed(&r) || holds || past.len() + 1 >= n {
             if !past.is_empty() {
                 r["tries"] = json!(past);
             }
@@ -1150,6 +1152,17 @@ mod tests {
         let mut n = 0;
         again(&v, |_| { n += 1; Ok(json!({"ok": false, "moved": false, "why": "the jaws closed on nothing"})) }, |_| unreachable!()).unwrap();
         assert_eq!(n, 1);
+    }
+
+    /// 놓기 정책이 시간 안에 놓지 못하면 물체는 아직 손에 있다: 다시 집으러 가며 떨어뜨리지 않는다. 놓았거나 놓친 뒤면 다시 집는다
+    #[test]
+    fn a_place_out_of_time_does_not_drop_what_it_holds() {
+        let v: Vec<String> = "rl on place O1 --on O2 --go".split(' ').map(String::from).collect();
+        for (hold, calls) in [(true, 1), (false, 3)] {
+            let mut n = 0;
+            let r = again(&v, |_| { n += 1; Ok(json!({"ok": false, "why": "not reached within 6 s", "object": "O1 box", "hold": hold, "pick": {"ok": true}})) }, |_| Ok(json!({"ok": true}))).unwrap();
+            assert_eq!((r["ok"] == false, n), (true, calls));
+        }
     }
 
     /// 60 틱 계단에 실물처럼 답한다(2026-12-23 에 잰 관절마다의 끝 자리): 60 ms 까지 멈춰 있고, 280 ms 뒤 끝 자리 둘레

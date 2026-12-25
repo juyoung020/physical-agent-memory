@@ -369,6 +369,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- `rl on place` that runs out of time with the object in the jaws ends there and keeps holding it; before, it opened the jaws in the air to pick again.
 - `pam-arm rl back` holds the object with full force on the way down, 500 instead of 190 on the load register.
 - `pam-arm seq` no longer fails a list because an object it had placed, seen and then taken elsewhere is not at its first goal any more.
 - `pam-arm seq` checks the way after a `place` in the same motion against the object it just placed; before, that object was left out and the hand could be sent into it.
