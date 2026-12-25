@@ -156,6 +156,81 @@ impl Drop for CachedSeg {
     }
 }
 
+/// 실시간 분할 흉내(`--seg sim:<ms>[:<분할 대역 폴더>]`): 사진마다 그 시간이 걸리고, 폴더에 그 사진이 있으면 남겨 둔 마스크 · 특징을 낸다(없으면 검출 없음).
+/// 사진 고르기 · 지연(`--delay-log`) · 그때의 지도를 GPU 없이 되풀이해 잴 때 쓴다. 폴더는 같은 녹화를 `--no-drop --every N --seg-cache` 로 만들고 같은 N 으로 재생
+pub struct Timed {
+    ms: u64,
+    tx: std::sync::mpsc::Sender<(u64, u64)>,
+    job: Option<TimedJob>,
+    /// 멈출 작업의 표
+    stop: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    out: std::sync::Arc<std::sync::Mutex<Option<SegRaw>>>,
+    scratch: (SegIn, SegRaw),
+}
+/// 흉내 스레드가 쓰는 것: 할 일 줄, 사진 열쇠 → 남긴 정체 특징 파일
+struct TimedJob {
+    rx: std::sync::mpsc::Receiver<(u64, u64)>,
+    dir: Option<PathBuf>,
+    looks: std::collections::HashMap<u64, PathBuf>,
+}
+impl Timed {
+    /// arg = <ms>[:<폴더>]
+    pub fn new(arg: &str) -> Timed {
+        let (ms, dir) = arg.split_once(':').map_or((arg, None), |(a, b)| (a, Some(PathBuf::from(b))));
+        let looks = dir.iter().flat_map(|d| std::fs::read_dir(d).expect("--seg sim: 폴더").flatten()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "look"))
+            .filter_map(|p| Some((u64::from_str_radix(p.file_name()?.to_str()?.get(..16)?, 16).ok()?, p))).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        Timed { ms: ms.parse().expect("--seg sim:<ms>"), tx, job: Some(TimedJob { rx, dir, looks }), stop: Default::default(), out: Default::default(), scratch: Default::default() }
+    }
+}
+impl Segmenter for Timed {
+    fn infer(&mut self, _: &SegIn, _: &mut SegRaw) {
+        unreachable!("--seg sim 은 실시간 입력(--no-drop 없는 --stream)만");
+    }
+    fn scratch(&mut self) -> &mut (SegIn, SegRaw) {
+        &mut self.scratch
+    }
+    fn submit(&mut self, inp: &SegIn, _: &mut SegRaw, tag: u64) -> Option<i32> {
+        self.tx.send((tag, key(&inp.rgb, inp.wh.0, inp.wh.1))).ok().map(|_| tag as i32)
+    }
+    fn stop(&mut self, tag: u64) {
+        self.stop.store(tag, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn set_notify(&mut self, n: crate::seg::Notify) -> bool {
+        let Some(TimedJob { rx, dir, looks }) = self.job.take() else { return true };
+        let (stop, out, ms) = (self.stop.clone(), self.out.clone(), std::time::Duration::from_millis(self.ms));
+        std::thread::spawn(move || {
+            let mut prev: Vec<f32> = vec![]; // 앞에 끝낸 사진의 특징(번호 잇기 표는 앞 사진과 견준 것)
+            for (tag, k) in rx {
+                let c = std::time::Instant::now();
+                // 진짜 실행기처럼 30 ms 쯤마다 멈춤 신호를 봄
+                let halted = |until: std::time::Duration| {
+                    while c.elapsed() < until && stop.load(std::sync::atomic::Ordering::Relaxed) != tag {
+                        std::thread::sleep(std::time::Duration::from_millis(30).min(until.saturating_sub(c.elapsed())));
+                    }
+                    stop.load(std::sync::atomic::Ordering::Relaxed) == tag
+                };
+                let mut raw = SegRaw { stopped: halted(ms / 2), ..Default::default() };
+                if !raw.stopped {
+                    raw.dets = dir.as_ref().and_then(|d| unpack(&std::fs::read(d.join(format!("{k:016x}.seg"))).ok()?)).unwrap_or_default();
+                    raw.look = looks.get(&k).and_then(|p| crate::ident::Feat::unpack(&std::fs::read(p).ok()?)).map(|mut f| {
+                        f.relink(&prev);
+                        prev.clone_from(&f.feat);
+                        f
+                    });
+                    halted(ms);
+                }
+                *out.lock().unwrap() = Some(raw);
+                n(tag);
+            }
+        });
+        true
+    }
+    fn take(&mut self, _: i32, raw: &mut SegRaw) {
+        *raw = self.out.lock().unwrap().take().unwrap_or_default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

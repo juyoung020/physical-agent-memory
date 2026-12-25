@@ -57,8 +57,9 @@ int sam3_segment_feat(sam3_ctx*, const float* feat, int w, int h, int n_prompts,
 int sam3_trunk(sam3_ctx*, const uint8_t* rgb, int w, int h, float* feat);
 /* 글 없이 모두 분할(공식 SAM1 과제 + SAM2AutomaticMaskGenerator 점 격자, 자르기 없음): 등뼈 특징(호스트 f32 [72*72][1024]) →
    점마다 다중 마스크 3 개 → 예측 IoU > pred_iou_thresh · 안정성 >= stability_thresh → 상자 NMS(box_nms_thresh). score = 예측 IoU */
+// stop(없으면 null): 도는 동안 다른 스레드가 1 로 바꾸면 도중에 멈추고 1 을 돌려줌(결과 없음)
 int sam3_everything(sam3_ctx*, const float* feat, int w, int h, int points_per_side, float pred_iou_thresh, float stability_thresh,
-                    float box_nms_thresh, sam3_instance** out, int* n_out);
+                    float box_nms_thresh, const uint8_t* stop, sam3_instance** out, int* n_out);
 
 #ifdef __cplusplus
 }

@@ -6,6 +6,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 ## [Unreleased]
 
 ### Added
+- `ondevice --delay-log` and `delaybench` measure how long after a stop of the arm its picture is on the map, and `--seg sim:<ms>` replays a recording in real time without a GPU (`docs/delay.md`).
 - `pick` in `pam-arm seq` tries the policy and grasps computed from the mesh in the physics while the arm is on its way, and uses the one that works most often: 70 of 95 objects end on the box instead of 42 (twin arm).
 - `pam-arm rl bench --choose` measures that choice against the policy alone.
 - `pam-arm carried <recording> <memory>...` scores the map after every object the arm moved in a recording: place, height, ghosts, id and name, against a reference taken from the recording's own photos and depth (`docs/dynamic_bench.md`).
@@ -184,6 +185,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Changed
 - `rl on pick` and `rl on place` take objects from 12 to 42 cm away and up to 95° to the side, as far as they work in the physics; before they refused beyond 33 cm and 54°.
+- An object taken away in front of the resting camera leaves the map after about 2 s instead of 5 (0.9 s a photo, simulated desk).
+- The live map looks at the photo taken after the arm stops first, and gives up a photo from the motion for it. In replays of the desk nine of ten stops are on the map within 1.3 s, before 1.7 s.
+- While the arm rests and nothing changes, segmentation pauses and leaves the GPU to other work; it starts again as soon as something changes.
+- RADIO takes 0.2 GB less GPU memory.
 - The picture features behind the masks and object identities take about a fifth less time (RADIO, 1089 to 857 ms on a shared RTX 3060); on 12 desk photos all 151 masks stay.
 - Finding the objects in a photo is about 3.5 times as fast in its slowest step (SAM 3 point decoding, 2.3–2.6 s to 0.64–0.74 s on a shared RTX 3060); 634 of 636 masks on 48 desk photos stay the same (`docs/sam3.md`).
 - `pam-arm seq` takes 25 to 40 % less time: one motion from a placed object to the next pick or to rest, no standing still around the policy, planning of a `grab` in 0.1 s instead of 1 s and more. The servo server has to be restarted with this version for all of it.

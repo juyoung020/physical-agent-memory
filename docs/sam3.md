@@ -54,6 +54,8 @@ Timing (RTX 5070 Ti, 640 × 480, 9 prompts): from features 150–330 ms per fram
 
 `ondevice` on the PC segments with C-RADIOv4 → SAM 3 (`pipeline/src/seg.rs`, `RadioSam3`): the RADIO backbone (`gpu::vit::Vit::open_at(…, 1152, 1152)`, the photo stretched like the official SAM 3 processor) gives the `sam3` adaptor output, and `Sam3::everything` runs a 32 × 32 point grid on it in batches of 64 points, with stability ≥ 0.9 instead of 0.95 (`RADIO_SAM3_AMG`). Only SAM 3's tracker neck and mask decoder are loaded (`Opts::everything`, no text prompts).
 
+Which photo is segmented, when a run is given up and when it pauses: [delay.md](delay.md).
+
 Every 20 keyframes and at the end `ondevice` logs the mean time per keyframe of each stage: RADIO (backbone and adaptor heads, GPU time), SAM 3 (image side, point decoding, NMS and the kept masks at photo size), names and identity. `sam3_run` prints the SAM 3 split per frame and `vit_dump` the RADIO split.
 
 Time per photo on an RTX 3060 (640 × 480, 3 photos of `sms2`, 5 runs each, median), measured while the live server segments on the same GPU, which about doubles every number: RADIO 857 ms (backbone 763, adaptor heads 101), SAM 3 715 ms (image side 43, 1024-point decoding 664, NMS and masks 14). Without interruption the GPU work of SAM 3 adds up to about 0.3 s (the shortest run of every kernel, from an `nsys` trace).

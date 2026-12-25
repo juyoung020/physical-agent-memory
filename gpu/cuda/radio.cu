@@ -107,16 +107,23 @@ __global__ void k_ln_gelu(const float* x, int n, half* y, const float* g, const 
     }
 }
 
-// 길이 1 패치 특징을 2 × 2 로 모아 길이 1 로: x [ph·pw][n] → y [ph/2 · pw/2][n]. 블록 하나 = 모은 칸 하나
+// 패치 출력(raw)을 저마다 길이 1 로 해 2 × 2 로 모아 길이 1 로: x [ph·pw][n] → y [ph/2 · pw/2][n]. 블록 하나 = 모은 칸 하나
 __global__ void k_pool2(const float* x, int pw, int n, float* y) {
     __shared__ float sh[32];
     const int p = blockIdx.x, w2 = pw / 2;
     const float* a = x + (int64_t(p / w2) * 2 * pw + p % w2 * 2) * n;
-    const float* b = a + int64_t(pw) * n;
+    const float* q[4] = {a, a + n, a + int64_t(pw) * n, a + int64_t(pw + 1) * n};
     float* o = y + int64_t(p) * n;
+    float g[4];
+    for (int k = 0; k < 4; ++k) {
+        float s = 0.f;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) s += q[k][i] * q[k][i];
+        g[k] = 1.f / fmaxf(sqrtf(block_sum(s, sh)), 1e-12f);
+        __syncthreads();
+    }
     float s = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float v = a[i] + a[n + i] + b[i] + b[n + i];
+        const float v = q[0][i] * g[0] + q[1][i] * g[1] + q[2][i] * g[2] + q[3][i] * g[3];
         o[i] = v, s += v * v;
     }
     const float inv = 1.f / fmaxf(sqrtf(block_sum(s, sh)), 1e-12f);
@@ -244,17 +251,18 @@ struct PamRadio {
     char sel_name[64] = "";  // pam_radio_select 로 고른 선생 이름(빈 = 등뼈)
     uint8_t* rgb;
     half *prow, *ln, *qkv, *att, *hid;
-    float *x, *feat, *ps;
+    float *x, *feat = nullptr, *ps;
     half *feath = nullptr, *ring = nullptr;  // 번호 잇기 특징 · 기준 칸(fp16)
     int* pi;
     float* h_feat = nullptr;
     float *pool = nullptr, *h_pool = nullptr;             // 2 × 2 로 모은 특징
-    bool got_feat = false, got_pool = false, got_h = false;  // 마지막 run 의 h_feat · h_pool · feath 를 만들었는지(부를 때만)
+    bool got_feat = false, got_pool = false, got_h = false, got_unit = false;  // 마지막 run 의 h_feat · h_pool · feath · feat 를 만들었는지(부를 때만)
     float* h_ps = nullptr;
     int* h_pi = nullptr;
     const char* err = "";
     HostT pe;  // 위치 격자(원본, 호스트)
     cudaEvent_t ev[3] = {};    // 단계 시간: 시작 · 등뼈 끝 · 적응 머리 끝
+    cudaEvent_t pace[2] = {};  // 층 묶음 끝(멈출 수 있는 run: GPU 앞에 묶음 둘까지만 올려 둠)
     float ms_bb = 0, ms_ada = 0;  // 마지막 run 의 등뼈 · 적응 머리 GPU 시간
 
     template <class U>
@@ -396,11 +404,7 @@ struct PamRadio {
         qkv = dev<half>(size_t(T) * 3 * C);
         att = dev<half>(size_t(T) * C);
         hid = dev<half>(size_t(T) * MLP);
-        feat = dev<float>(size_t(np) * dim);
-        feath = dev<half>(size_t(np) * dim);
         pool = dev<float>(size_t(np / 4) * dim);
-        ring = dev<half>(size_t(REF) * np * dim);
-        cudaMemsetAsync(ring, 0, size_t(REF) * np * dim * 2, st);
         pi = dev<int>(size_t(np) * TOPK);
         ps = dev<float>(size_t(np) * TOPK);
         if (!ada.empty()) {
@@ -467,7 +471,8 @@ struct PamRadio {
     }
     float* ones = nullptr;  // 잔차 더하기(gamma = 1)
 
-    void forward() {
+    // stop(없으면 null)이 1 이 되면 층 묶음 사이에서 멈추고 false
+    bool forward(const volatile uint8_t* stop = nullptr) {
         if (!ev[0])
             for (auto& e : ev) cudaEventCreate(&e);
         cudaEventRecord(ev[0], st);
@@ -486,7 +491,17 @@ struct PamRadio {
         e.yf = x + int64_t(PRE) * C, e.ldy = C;
         gemm(prow, PK, emb_w, PK, np, C, PK, e, st);
         k_tok<<<nb(int64_t(T) * C), kT, 0, st>>>(x, cls, pos, np);
-        for (int i = 0; i < DEPTH; ++i) layer(blk[i], x, T, hid);
+        constexpr int GROUP = 3;
+        for (int i = 0; i < DEPTH; ++i) {
+            layer(blk[i], x, T, hid);
+            if (!stop || i % GROUP != GROUP - 1) continue;
+            const int g = i / GROUP;
+            cudaEvent_t& e = pace[g & 1];
+            if (!e) cudaEventCreateWithFlags(&e, cudaEventDisableTiming | cudaEventBlockingSync);
+            cudaEventRecord(e, st);
+            if (g > 0) cudaEventSynchronize(pace[(g - 1) & 1]);
+            if (*stop) return false;
+        }
         cudaEventRecord(ev[1], st);
         for (Ada& a : ada) {
             // 요약 머리: 그 선생 cls 토큰 한 행
@@ -507,10 +522,10 @@ struct PamRadio {
                 run_mlp2(a.feat, xh, np, a.fo);
             }
         }
-        k_unit<<<np, 256, 0, st>>>(sel < 0 ? x + int64_t(PRE) * C : ada[sel].fo, dim, feat);
         cudaEventRecord(ev[2], st);
-        got_feat = got_pool = got_h = false;
+        got_feat = got_pool = got_h = got_unit = false;
         for (Ada& a : ada) a.got = false;
+        return true;
     }
     // 장치 값을 호스트로(run 마다 처음 부를 때만): 패치 출력은 수십 MB 라 쓰는 쪽이 있을 때만 옮김
     const float* fetch(bool& got, float* h, const float* d, size_t n) {
@@ -520,7 +535,21 @@ struct PamRadio {
         }
         return h;
     }
+    // 번호 잇기 · 생김새 특징의 바탕(raw)
+    const float* src() const { return sel < 0 ? x + int64_t(PRE) * C : ada[sel].fo; }
+    // 길이 1 로 한 것과 그 fp16 판 · 기준 칸: 처음 쓸 때 자리를 잡음(분할기는 모은 특징만 써서 필요 없음)
+    void unit_feat() {
+        if (!feat) feat = dev<float>(size_t(np) * dim);
+        if (!got_unit) k_unit<<<np, 256, 0, st>>>(src(), dim, feat);
+        got_unit = true;
+    }
     void half_feat() {
+        if (!feath) {
+            feath = dev<half>(size_t(np) * dim);
+            ring = dev<half>(size_t(REF) * np * dim);
+            cudaMemsetAsync(ring, 0, size_t(REF) * np * dim * 2, st);
+        }
+        unit_feat();
         if (!got_h) k_f2h<<<nb(int64_t(np) * dim), kT, 0, st>>>(feat, int64_t(np) * dim, feath);
         got_h = true;
     }
@@ -583,10 +612,12 @@ int pam_radio_ready(PamRadio* m) {
 
 const char* pam_radio_error(PamRadio* m) { return m->err; }
 
-int pam_radio_run(PamRadio* m, const uint8_t* rgb) {
+// stop: 도는 동안 다른 스레드가 1 로 바꾸면 도중에 멈춤(돌려줌 1, 결과는 쓸 수 없음). null 이면 끝까지
+int pam_radio_run(PamRadio* m, const uint8_t* rgb, const uint8_t* stop) {
     cudaMemcpyAsync(m->rgb, rgb, size_t(m->w) * m->h * 3, cudaMemcpyHostToDevice, m->st);
-    m->forward();
+    const bool done = m->forward(stop);
     if (cudaStreamSynchronize(m->st) != cudaSuccess) return fail(m, cudaGetErrorString(cudaGetLastError()));
+    if (!done) return 1;
     cudaEventElapsedTime(&m->ms_bb, m->ev[0], m->ev[1]);
     cudaEventElapsedTime(&m->ms_ada, m->ev[1], m->ev[2]);
     return 0;
@@ -595,12 +626,15 @@ int pam_radio_run(PamRadio* m, const uint8_t* rgb) {
 // 마지막 run 의 단계 GPU 시간(ms): [0] 사진 늘리기 · 패치 · 등뼈 27 층, [1] 적응 머리
 void pam_radio_timing(PamRadio* m, float* ms2) { ms2[0] = m->ms_bb, ms2[1] = m->ms_ada; }
 
-const float* pam_radio_feat(PamRadio* m) { return m->fetch(m->got_feat, m->h_feat, m->feat, size_t(m->np) * m->dim); }
+const float* pam_radio_feat(PamRadio* m) {
+    m->unit_feat();
+    return m->fetch(m->got_feat, m->h_feat, m->feat, size_t(m->np) * m->dim);
+}
 
 // 번호 잇기 · 생김새 특징을 2 × 2 로 모아 길이 1 로 한 것 [ph/2 · pw/2][dim](격자 한 변이 짝수일 때만)
 const float* pam_radio_feat_pool(PamRadio* m) {
     if (m->pw % 2 || m->ph % 2) return nullptr;
-    if (!m->got_pool) k_pool2<<<m->np / 4, 256, 0, m->st>>>(m->feat, m->pw, m->dim, m->pool);
+    if (!m->got_pool) k_pool2<<<m->np / 4, 256, 0, m->st>>>(m->src(), m->pw, m->dim, m->pool);
     return m->fetch(m->got_pool, m->h_pool, m->pool, size_t(m->np / 4) * m->dim);
 }
 
@@ -658,6 +692,8 @@ void pam_radio_destroy(PamRadio* m) {
     cudaStreamSynchronize(m->st);
     for (void* p : m->allocs) cudaFree(p);
     for (auto e : m->ev)
+        if (e) cudaEventDestroy(e);
+    for (auto e : m->pace)
         if (e) cudaEventDestroy(e);
     if (m->h_feat) cudaFreeHost(m->h_feat);
     if (m->h_pool) cudaFreeHost(m->h_pool);

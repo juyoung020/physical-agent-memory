@@ -40,7 +40,8 @@ MAP
   --max-depth m          farthest depth used (default 4.0; desk: 1.2)
 
 MODELS (found in $ONDEVICE_MODELS or the repository's models/; `pam-arm models` lists them)
-  --seg <model>          segmenter: a SAM 3 model folder (default models/sam3, behind RADIO) or none
+  --seg <model>          segmenter: a SAM 3 model folder (default models/sam3, behind RADIO), none, or
+                         sim:<ms>[:<seg-cache dir>] to replay in real time without a GPU (docs/delay.md)
   --embed <radio|off>    object vectors for names and search (default radio)
   --vocab <file>         name vectors (default vocab/siglip2-g/indoor.voc)
   --structural <file>    wall / floor / ceiling vectors (default vocab/siglip2-g/structural.voc)
@@ -52,6 +53,7 @@ THREADS AND TIMING
   --rt <roles>           SCHED_FIFO roles (Linux, needs permission)
   --mlock                lock the loaded memory
   --seg-cache <dir>      keep segmentation results (masks, identity features) per photo, or reuse them without a GPU
+  --delay-log <file>     write when each photo passed each stage (docs/delay.md)
   --no-thermal           turn the CPU thermal guard off (Linux); --thermal-cpu C, --thermal-file F, --thermal-every S
 
 ENVIRONMENT

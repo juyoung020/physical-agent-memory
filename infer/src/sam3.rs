@@ -71,7 +71,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn sam3_trunk(c: *mut RawCtx, rgb: *const u8, w: c_int, h: c_int, feat: *mut f32) -> c_int;
     fn sam3_everything(
-        c: *mut RawCtx, feat: *const f32, w: c_int, h: c_int, pps: c_int, iou: f32, stab: f32, nms: f32, out: *mut *mut RawInstance, n: *mut c_int,
+        c: *mut RawCtx, feat: *const f32, w: c_int, h: c_int, pps: c_int, iou: f32, stab: f32, nms: f32, stop: *const u8, out: *mut *mut RawInstance, n: *mut c_int,
     ) -> c_int;
 }
 
@@ -151,15 +151,20 @@ impl Sam3 {
     /// 글 없이 모두 분할(공식 SAM1 과제 + SAM 2 자동 마스크 생성기의 점 격자): 등뼈 특징([`FEAT`] 개) → 마스크(`score` = 예측 IoU, `prompt` = 0)
     pub fn everything(&mut self, feat: &[f32], w: usize, h: usize, a: &Amg) -> Result<Vec<Instance>, String> {
         assert_eq!(feat.len(), FEAT);
-        self.everything_dev(feat.as_ptr(), w, h, a)
+        Ok(self.everything_dev(feat.as_ptr(), w, h, a, None)?.unwrap_or_default())
     }
-    /// [`Sam3::everything`] 과 같고 특징이 GPU 에 있음(`gpu::vit::Vit::head_dev("sam3")`, [`FEAT`] 개): 호스트를 거치지 않음
-    pub fn everything_dev(&mut self, feat: *const f32, w: usize, h: usize, a: &Amg) -> Result<Vec<Instance>, String> {
+    /// [`Sam3::everything`] 과 같고 특징이 GPU 에 있음(`gpu::vit::Vit::head_dev("sam3")`, [`FEAT`] 개): 호스트를 거치지 않음.
+    /// stop 이 도는 동안 참이 되면 점 묶음 사이에서 멈추고 None
+    pub fn everything_dev(&mut self, feat: *const f32, w: usize, h: usize, a: &Amg, stop: Option<&std::sync::atomic::AtomicBool>) -> Result<Option<Vec<Instance>>, String> {
         let (mut out, mut n) = (std::ptr::null_mut(), 0);
         let r = unsafe {
-            sam3_everything(self.c, feat, w as c_int, h as c_int, a.points_per_side as c_int, a.pred_iou_thresh, a.stability_thresh, a.box_nms_thresh, &mut out, &mut n)
+            sam3_everything(self.c, feat, w as c_int, h as c_int, a.points_per_side as c_int, a.pred_iou_thresh, a.stability_thresh, a.box_nms_thresh,
+                stop.map_or(std::ptr::null(), |s| s.as_ptr() as *const u8), &mut out, &mut n)
         };
-        self.collect(r, out, n)
+        if r == 1 {
+            return Ok(None);
+        }
+        self.collect(r, out, n).map(Some)
     }
     fn err(&self) -> String {
         unsafe { CStr::from_ptr(sam3_error(self.c)) }.to_string_lossy().into_owned()

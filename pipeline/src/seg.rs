@@ -26,6 +26,8 @@ pub struct SegRaw {
     pub dets: Vec<Det>,
     /// 같은 RADIO 한 번에서 낸 물체 정체 특징(dino_v3_7b 머리, 72 × 72, ident::from_vit): 정체 쪽이 RADIO 를 또 돌리지 않게
     pub look: Option<crate::ident::Feat>,
+    /// 도중에 멈춤(`Segmenter::stop`): 결과 없음
+    pub stopped: bool,
 }
 
 /// 전처리 단계: 사진 복사. 추론과 다른 스레드에서 돌려도 된다
@@ -142,6 +144,8 @@ pub trait Segmenter: Send {
     fn submit(&mut self, _inp: &SegIn, _raw: &mut SegRaw, _tag: u64) -> Option<i32> {
         None
     }
+    /// 올린 작업(표 tag)을 도중에 멈춤: 곧 끝 알림이 오고 결과의 `stopped` 가 참. 이미 끝났으면 아무 일도 없음
+    fn stop(&mut self, _tag: u64) {}
     /// 작업 끝 알림을 단다(`submit` 한 작업마다 한 번). 비동기 실행기만 true
     fn set_notify(&mut self, _n: Notify) -> bool {
         false
@@ -165,10 +169,16 @@ struct RadioSam3 {
     ms: [f64; 8],
     /// 물체 정체 번호 잇기 상태(모은 격자의 기준 칸)
     share: crate::ident::Share,
+    /// 참이 되면 도는 사진을 도중에 멈춤
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl RadioSam3 {
-    /// 사진 한 장(RGB, 크기 wh) → raw(마스크 · 정체 특징)
+    /// 사진 한 장(RGB, 크기 wh) → raw(마스크 · 정체 특징). 도중에 멈추면 raw.stopped
     fn run(&mut self, nhwc: &[u8], wh: (usize, usize), raw: &mut SegRaw) {
+        raw.stopped = self.stop.load(std::sync::atomic::Ordering::Relaxed);
+        if raw.stopped {
+            return;
+        }
         let (w, h) = wh;
         if self.vit.as_ref().is_none_or(|v| (v.w, v.h) != wh) {
             let v = gpu::vit::Vit::open_at(&self.radio, w, h, RADIO_SAM3_IN, RADIO_SAM3_IN).unwrap_or_else(|e| panic!("{e}"));
@@ -177,10 +187,16 @@ impl RadioSam3 {
         }
         let vit = self.vit.as_mut().unwrap();
         let c = std::time::Instant::now();
-        vit.run(nhwc).unwrap_or_else(|e| panic!("{e}"));
+        if !vit.run_until(nhwc, &self.stop).unwrap_or_else(|e| panic!("{e}")) {
+            raw.stopped = true;
+            return;
+        }
         let (feat, _) = vit.head_dev("sam3").filter(|f| f.1 * vit.patches() == infer::sam3::FEAT).expect("RADIO 적응 머리 sam3");
         let c2 = std::time::Instant::now();
-        let inst = self.sam.everything_dev(feat, w, h, &self.amg).unwrap_or_else(|e| panic!("{e}"));
+        let Some(inst) = self.sam.everything_dev(feat, w, h, &self.amg, Some(&self.stop)).unwrap_or_else(|e| panic!("{e}")) else {
+            raw.stopped = true;
+            return;
+        };
         let c3 = std::time::Instant::now();
         let dets: Vec<Det> = inst
             .into_iter()
@@ -236,6 +252,9 @@ pub struct PcSeg {
     th: Option<std::thread::JoinHandle<()>>,
     next: i32,
     scratch: (SegIn, SegRaw),
+    /// 마지막으로 올린 작업의 표와 멈춤 신호
+    last: u64,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl PcSeg {
     /// path = SAM 3 모델 폴더(가중치 · 토크나이저). 등뼈는 C-RADIOv4(sam3 적응 머리)
@@ -251,7 +270,8 @@ impl PcSeg {
             .join("+")
             + "#dino_v3_7b";
         common::info!("seg: SAM 3 {path} + RADIO {radio}, SAM 3 GPU {:.0} MB", sam.gpu_bytes() as f64 / 1048576.0);
-        let mut eng = RadioSam3 { sam, radio, vit: None, amg: RADIO_SAM3_AMG, n: 0, ms: [0.0; 8], share: Default::default() };
+        let mut eng = RadioSam3 { sam, radio, vit: None, amg: RADIO_SAM3_AMG, n: 0, ms: [0.0; 8], share: Default::default(), stop: Default::default() };
+        let stop = eng.stop.clone();
         let (tx, rx_in) = std::sync::mpsc::channel::<(i32, u64, Vec<u8>, (usize, usize))>();
         let (tx_out, rx) = std::sync::mpsc::channel::<(i32, SegRaw)>();
         let pool: Pools = Default::default();
@@ -273,7 +293,7 @@ impl PcSeg {
                 }
             }
         }).unwrap();
-        PcSeg { tx: Some(tx), notify, rx: std::sync::Arc::new(std::sync::Mutex::new(rx)), pool, th: Some(th), next: 0, scratch: Default::default() }
+        PcSeg { tx: Some(tx), notify, rx: std::sync::Arc::new(std::sync::Mutex::new(rx)), pool, th: Some(th), next: 0, scratch: Default::default(), last: 0, stop }
     }
 }
 /// 올린 순서대로 결과 하나를 받아 raw 로(바꿔 끼움: 복사 없음, 옛 것은 줄로)
@@ -298,8 +318,16 @@ impl Segmenter for PcSeg {
         f.extend_from_slice(&inp.rgb);
         let id = self.next;
         self.next = self.next.wrapping_add(1);
+        self.last = tag;
+        self.stop.store(false, std::sync::atomic::Ordering::Relaxed);
         self.tx.as_ref().unwrap().send((id, tag, f, inp.wh)).expect("분할 실행 스레드");
         Some(id)
+    }
+    /// 실시간은 한 장씩만 올리므로 마지막에 올린 것이 도는 것
+    fn stop(&mut self, tag: u64) {
+        if tag == self.last {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     fn set_notify(&mut self, n: Notify) -> bool {
         let _ = self.notify.set(n);

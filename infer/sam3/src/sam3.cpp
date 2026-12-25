@@ -108,7 +108,10 @@ void Sam3::warmup() {
   next_id_ = 1;
   S3_CUDA(cudaStreamSynchronize(st_.get()));
 }
-Sam3::~Sam3() = default;
+Sam3::~Sam3() {
+  for (auto e : pace_)
+    if (e) cudaEventDestroy(e);
+}
 
 size_t Sam3::gpu_bytes() const { return net_->weight_bytes() + net_->work().cap() + arena_.cap(); }
 
@@ -580,7 +583,7 @@ void Sam3::segment_feat(const float* feat, int w, int h, const std::vector<const
 
 // SAM2AutomaticMaskGenerator(자르기 0 층, 점 묶음 단위만 다름)와 같은 순서: 점 격자 → 점마다 다중 마스크 3 개(예측 IoU 는 시그모이드 뒤) →
 // IoU > 문턱 → 사진 크기로 키운 로짓에서 안정성 ≥ 문턱 → 마스크(로짓 > 0) 상자 → 상자 NMS(점수 = 예측 IoU)
-void Sam3::everything(const float* feat, int w, int h, const AmgOpts& a, std::vector<Instance>& out) {
+bool Sam3::everything(const float* feat, int w, int h, const AmgOpts& a, std::vector<Instance>& out, const volatile uint8_t* stop) {
   out.clear();
   S3_CHECK(net_->grid() == 72, "everything needs the 72 x 72 grid (1008 input)");
   const double t0 = now_ms();
@@ -628,6 +631,17 @@ void Sam3::everything(const float* feat, int w, int h, const AmgOpts& a, std::ve
       });
     S3_CUDA(cudaMemcpyAsync(amg_iou_ + size_t(p0) * 4, net_->dec_buffers().iou, size_t(b) * 4 * 4, cudaMemcpyDeviceToDevice, st_.get()));
     S3_CUDA(cudaMemcpyAsync(amg_st_ + size_t(p0) * 24, pt_st_, size_t(b) * 24 * 4, cudaMemcpyDeviceToDevice, st_.get()));
+    if (stop) {
+      const int g = p0 / B;
+      cudaEvent_t& e = pace_[g & 1];
+      if (!e) S3_CUDA(cudaEventCreateWithFlags(&e, cudaEventDisableTiming | cudaEventBlockingSync));
+      S3_CUDA(cudaEventRecord(e, st_.get()));
+      if (g > 0) S3_CUDA(cudaEventSynchronize(pace_[(g - 1) & 1]));
+      if (*stop) {
+        S3_CUDA(cudaStreamSynchronize(st_.get()));
+        return false;
+      }
+    }
   }
   std::vector<float> iou(size_t(n_pts) * 4);
   std::vector<int> st(size_t(n_pts) * 24);
@@ -683,6 +697,7 @@ void Sam3::everything(const float* feat, int w, int h, const AmgOpts& a, std::ve
   tm_.nms_ms = tm_.detect_ms - tm_.decode_ms;
   ++frame_;
   tm_.total_ms = float(now_ms() - t0);
+  return true;
 }
 
 void Sam3::trunk(const uint8_t* rgb, int w, int h, float* feat) {

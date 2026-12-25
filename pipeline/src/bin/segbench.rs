@@ -1,6 +1,6 @@
 //! 분할(RADIO → SAM 3 점 격자) 견줌: 녹화 사진을 지도와 같은 설정으로 돌려 마스크 · 시간을 남기고, 두 판의 결과를 견준다.
 //!   segbench run <출력 폴더> <녹화.mmf | 사진 폴더(png · jpg)>... [--every 60] [--max 12] [--reps 1] [--feat] [--from <폴더>]
-//!     녹화마다 every 장에 한 장씩 max 장까지. <출력>/<녹화>_<장면>.seg = 마스크, --feat 면 .sam3(RADIO sam3 머리) · .look(정체 특징) 도.
+//!     녹화마다 every 장에 한 장씩 max 장까지. <출력>/<녹화>_<장면>.seg = 마스크, --feat 면 .sam3(RADIO sam3 머리) · .look(정체 특징) · .pool(그것을 2 × 2 로 모은 것) 도.
 //!     reps = 사진마다 되풀이(시간은 가운데 값). --from = RADIO 대신 그 폴더의 .sam3 를 씀(SAM 3 만 견줌)
 //!   segbench cmp <옛 폴더> <새 폴더> [--iou 0.9]
 //!     점수 큰 순이 아니라 IoU 큰 짝부터 하나씩 짝지어 마스크 IoU · 빠진 것 · 더 나온 것 · 바이트까지 같은 사진 수
@@ -82,7 +82,7 @@ fn run(a: &[String]) {
                 }
                 let c1 = std::time::Instant::now();
                 let inst = match &vit {
-                    Some(v) => sam.everything_dev(v.head_dev("sam3").unwrap().0, w, h, &RADIO_AMG),
+                    Some(v) => sam.everything_dev(v.head_dev("sam3").unwrap().0, w, h, &RADIO_AMG, None).map(Option::unwrap),
                     None => sam.everything(&kept, w, h, &RADIO_AMG),
                 }
                 .unwrap_or_else(|e| panic!("{e}"));
@@ -108,6 +108,7 @@ fn run(a: &[String]) {
                     let le = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
                     std::fs::write(out.join(format!("{name}.sam3")), le(v.head_feat("sam3").unwrap())).unwrap();
                     std::fs::write(out.join(format!("{name}.look")), le(v.last())).unwrap();
+                    std::fs::write(out.join(format!("{name}.pool")), le(v.pooled().unwrap())).unwrap();
                 }
             }
         }

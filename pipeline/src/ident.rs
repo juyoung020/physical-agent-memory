@@ -153,6 +153,37 @@ impl Feat {
     }
 }
 
+impl Feat {
+    /// 번호 잇기 표를 앞 분할 장면의 특징 prev(없으면 빈)와 다시 견줌([`Prop::step`] 과 같은 규칙: 두 기준 칸이 모두 앞 장면): 남겨 둔 특징을 다른 차례로 쓸 때
+    pub fn relink(&mut self, prev: &[f32]) {
+        let (pw, ph, np) = (self.pw as i32, self.ph as i32, self.pw * self.ph);
+        (self.top_i, self.top_s) = (vec![], vec![]);
+        if prev.len() != self.feat.len() || np == 0 {
+            return;
+        }
+        let dim = self.feat.len() / np;
+        let r = PROP_R as i32;
+        let rows: Vec<([i32; TOPK], [f32; TOPK])> = (0..np as i32).into_par_iter().map(|p| {
+            let a = &self.feat[p as usize * dim..(p as usize + 1) * dim];
+            let mut c: Vec<(f32, i32)> = vec![];
+            for (dy, dx) in (-r..=r).flat_map(|y| (-r..=r).map(move |x| (y, x))).filter(|(y, x)| y * y + x * x <= r * r) {
+                let (y, x) = (p / pw + dy, p % pw + dx);
+                if y >= 0 && y < ph && x >= 0 && x < pw {
+                    let q = y * pw + x;
+                    let d = dot(a, &prev[q as usize * dim..(q as usize + 1) * dim]);
+                    c.extend([(d, q), (d, np as i32 + q)]);
+                }
+            }
+            c.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            (std::array::from_fn(|k| c.get(k).map_or(-1, |x| x.1)), std::array::from_fn(|k| c.get(k).map_or(0.0, |x| x.0)))
+        }).collect();
+        for (i, s) in rows {
+            self.top_i.extend(i);
+            self.top_s.extend(s);
+        }
+    }
+}
+
 /// f32 → IEEE 반정밀도(가장 가까운 값, 같으면 짝수)
 fn f32_to_f16(v: f32) -> u16 {
     let b = v.to_bits();

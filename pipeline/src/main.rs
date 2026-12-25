@@ -18,6 +18,7 @@ mod help;
 mod ident;
 mod align;
 mod chunks;
+mod delay;
 mod cut;
 mod kfstore;
 mod laps;
@@ -33,6 +34,7 @@ mod seg;
 mod segsim;
 mod settle;
 mod shape;
+mod still;
 mod stream;
 mod thermal;
 mod timeline;
@@ -822,6 +824,9 @@ fn shown_name(o: &maps::Obj) -> Option<(String, f32)> {
 const NAMELESS: &str = "object";
 
 fn make_seg(path: &str) -> Box<dyn seg::Segmenter + Send> {
+    if let Some(x) = path.strip_prefix("sim:") {
+        return Box::new(segsim::Timed::new(x));
+    }
     if path == "none" {
         return Box::<segsim::NoSeg>::default();
     }
@@ -843,6 +848,16 @@ fn seg_frame(seg: &mut dyn seg::Segmenter, rgb: &[u8], w: usize, h: usize) -> (V
     let (dets, look) = (std::mem::take(&mut raw.dets), raw.look.take());
     *seg.scratch() = (inp, raw);
     (dets, look)
+}
+
+/// 앞 분할 장면과 같은 자리에서 바뀐 것 없이 찍어 분할하지 않은 사진: 빈 자리 판정만 새로 잰 깊이로 한 번 더 한다
+#[derive(Clone, Copy, PartialEq)]
+enum Again {
+    No,
+    /// 그 분할이 도는 동안 온 사진
+    Twin,
+    /// 팔이 쉬어 분할을 쉬는 동안의 사진: 그 장면에서 본 물체를 지금도 본 것으로(last_seen)
+    Rest,
 }
 
 struct Frame {
@@ -868,6 +883,7 @@ struct Frame {
     grasp: Option<slam::stream::Grasp>, // 스트림(팔 입력): 집게가 쥔 물체(물체 틀 → 카메라)
     own: Vec<u8>, // 스트림(팔 입력): 로봇 자기 화소 비트(slam::stream::SELF_MASK, 비면 없음)
     look: Option<ident::Feat>, // 스트림: 물체 정체 특징(분할 단계가 냄, 분할하지 않은 장면은 None)
+    again: Again,
 }
 
 /// 스트림 분할 단계별 걸린 시간 합(초)과 분할 횟수, 분할한 구간의 벽시계 길이(초).
@@ -899,10 +915,27 @@ struct SegJob {
     t_sub: f64,   // 올리기 호출
     t_take: f64,   // 끝 알림 뒤 결과 맞추기
     t_in: Instant, // 루프가 장면을 받은 때(장면 지연 재기)
+    eye: Eye,
+}
+
+/// 실시간 팔 입력에서 이 사진을 언제 분할할지 고르는 데 쓰는 것
+#[derive(Default)]
+struct Eye {
+    /// 줄인 사진(팔 카메라 실시간 입력만)
+    look: Option<still::Look>,
+    /// 팔이 움직이며 찍음
+    moving: bool,
+    /// 바로 앞에 올린 사진과 같은 자리에서 바뀐 것 없이 찍음
+    same: bool,
+    /// 그런 사진을 충분히 분할해 분할을 쉼(REST_N)
+    rest: bool,
 }
 
 /// 분할 단계 3 — 후처리: 집게에 그려진 검출 빼기, 본 스레드에 넘길 장면으로 묶음. 버퍼는 돌려준다.
 fn seg_stage_post(mut j: SegJob, s: &mut SegStages) -> (Frame, (seg::SegIn, seg::SegRaw)) {
+    if j.do_seg {
+        delay::mark("seg_end", j.sf.t);
+    }
     let (w, h, lost, held, gravity, no_map) = (j.sf.w, j.sf.h, j.sf.lost(), j.sf.held(), j.sf.gravity(), j.sf.no_map());
     let held_live = j.sf.held_live();
     let dets = j.do_seg.then(|| {
@@ -917,7 +950,7 @@ fn seg_stage_post(mut j: SegJob, s: &mut SegStages) -> (Frame, (seg::SegIn, seg:
     });
     let mut sf = j.sf;
     let f = Frame { t: sf.t, p: sf.p, r: sf.r, rgb: std::mem::take(&mut sf.rgb), w, h, depth: j.depth, dets, load: j.load, seg: j.t_front + j.t[1] + j.t[2], lost, held, held_live, gravity, no_map, anchor: sf.anchor, graph: j.graph,
-        t_in: Some(j.t_in), t_ready: Some(Instant::now()), grasp: sf.grasp.map(|g| mem_grasp(g, sf.flags)), own: std::mem::take(&mut sf.self_mask), look: j.bufs.1.look.take().filter(|_| j.do_seg) };
+        t_in: Some(j.t_in), t_ready: Some(Instant::now()), grasp: sf.grasp.map(|g| mem_grasp(g, sf.flags)), own: std::mem::take(&mut sf.self_mask), look: j.bufs.1.look.take().filter(|_| j.do_seg), again: if j.eye.rest { Again::Rest } else { Again::No } };
     (f, j.bufs)
 }
 
@@ -1107,7 +1140,27 @@ struct Driver {
     t_got: Instant,
     want: Option<Instant>,
     read_s: f64,
+    /// 팔 카메라 실시간 입력: 사진을 골라 분할([`Eye`])
+    pick: bool,
+    /// 마지막으로 올린 사진과, 그 자리에서 바뀐 것 없이 잇달아 분할한 수 · 올린 때
+    sent: Option<(still::Look, u32, Instant)>,
+    /// 도는 분할이 버려도 되는 것(움직이며 찍었거나 이미 분할한 장면을 다시 봄). 하나를 버렸으면 다음 것은 끝까지 돌림
+    cheap: bool,
+    gave_up: bool,
+    /// 도는 사진 뒤에 온, 그 사진과 같은 사진들(처음 · 마지막): 끝나면 함께 넣음
+    twins: Vec<SegJob>,
+    /// 쉬는 동안 분할 없이 넘긴 마지막 때 · 앞 장면의 카메라 자세
+    idle_t: Option<Instant>,
+    last_cam: Option<(M3, V3)>,
 }
+
+/// 팔이 쉬어 사진이 그대로면 이만큼 분할한 뒤 쉰다. 물체를 화면에 내거나(SHOW_OBS) 없어진 것으로 보는 장 수(maps::LOW_NEED)의 두 배 남짓
+const REST_N: u32 = 12;
+/// 쉬는 동안에도 이 초마다 한 장은 분할하고(견주기가 놓친 작은 바뀜), 분할 없는 장면은 IDLE_S 초마다 하나만 넘김(기억의 시계 · 뒤처리)
+const REST_S: f64 = 10.0;
+const IDLE_S: f64 = 1.0;
+/// 분할 하나에 함께 넣는 같은 사진 수의 상한: 치운 물체는 다섯 장(maps::LOW_NEED) 비어 보여야 지우므로 분할 두 번이면 찬다
+const TWINS: usize = 2;
 
 impl Driver {
     #[allow(clippy::too_many_arguments)]
@@ -1115,6 +1168,7 @@ impl Driver {
         // 함께 올려 둘 수: 실시간은 한 장(더 올리면 장면 지연만 늚). 결과를 늘 같게 하는 재생(--no-drop)은 모든 분할 장면을 어차피 차례대로 하므로
         // 다음 장면도 미리 올려 둬 앞 장면이 끝나는 즉시 이어 돌게 한다(루프가 위치 추적 중이어도 실행기가 쉬지 않음)
         let jobs = if io.seg_async && a.no_drop { 2 } else { 1 };
+        let arm = first.as_ref().is_some_and(|f| !f.joints.is_empty());
         Driver {
             seg_async: io.seg_async,
             seg,
@@ -1147,6 +1201,13 @@ impl Driver {
             t_got: Instant::now(),
             want: None,
             read_s: 0.0,
+            pick: io.seg_async && !a.no_drop && arm,
+            sent: None,
+            cheap: false,
+            gave_up: false,
+            twins: vec![],
+            idle_t: None,
+            last_cam: None,
         }
     }
 
@@ -1203,9 +1264,11 @@ impl Driver {
             let c_st = Instant::now();
             while mq.len() < 2 && self.q.front().is_some_and(|f| matches!(f.1, FlSt::Ready | FlSt::Done(..))) {
                 let (job, st) = self.q.pop_front().unwrap();
-                let f = self.finish(job, st);
-                mq.push_back(f);
                 progress = true;
+                let Some(f) = self.finish(job, st) else { continue };
+                let twins = self.twins_of(&f);
+                mq.push_back(f);
+                mq.extend(twins);
             }
             io.stage[2] += c_st.elapsed().as_secs_f64();
             if !mq.is_empty() && !busy.load(std::sync::atomic::Ordering::Acquire) {
@@ -1255,7 +1318,7 @@ impl Driver {
         }
         if !self.graph.is_empty() {
             let graph = std::mem::take(&mut self.graph);
-            body(Some(Frame { t: 0.0, p: [0.0; 3], r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], rgb: vec![], w: 0, h: 0, depth: Depth::default(), dets: None, load: 0.0, seg: 0.0, lost: true, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph, t_in: None, t_ready: None, grasp: None, own: vec![], look: None }));
+            body(Some(Frame { t: 0.0, p: [0.0; 3], r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], rgb: vec![], w: 0, h: 0, depth: Depth::default(), dets: None, load: 0.0, seg: 0.0, lost: true, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph, t_in: None, t_ready: None, grasp: None, own: vec![], look: None, again: Again::No }));
         }
         let (n, n_corr, n_seg) = (self.n, self.n_corr, self.stats.n); // 분할 수 = 끝난 것(밀려서 버린 장면은 세지 않음)
         common::info!("스트림 끝: 장면 {n} 개 받음, 지도 보정 바뀜 {n_corr} 번, 분할 {n_seg} 번, 집게로 뺀 검출 {}", self.stats.own);
@@ -1270,18 +1333,54 @@ impl Driver {
         self.seg
     }
 
-    /// 분할 차례가 끝난 장면: 결과를 맞추고 후처리해 본 처리에 넘길 장면으로
-    fn finish(&mut self, mut job: SegJob, st: FlSt) -> Frame {
+    /// 분할 차례가 끝난 장면: 결과를 맞추고 후처리해 본 처리에 넘길 장면으로. 도중에 버린 분할이면 None
+    fn finish(&mut self, mut job: SegJob, st: FlSt) -> Option<Frame> {
         if let FlSt::Done(id, c) = st {
             let c2 = Instant::now();
             self.seg.take(id, &mut job.bufs.1);
             job.t_take = c2.elapsed().as_secs_f64();
             job.t[1] = c.elapsed().as_secs_f64();
             self.busy -= 1;
+            if std::mem::take(&mut job.bufs.1.stopped) {
+                // 이 장면 앞에 온 노드는 다음 장면에 붙임
+                let mut graph = std::mem::take(&mut job.graph);
+                match self.q.front_mut() {
+                    Some((j, _)) => {
+                        graph.append(&mut j.graph);
+                        j.graph = graph;
+                    }
+                    None => {
+                        graph.append(&mut self.graph);
+                        self.graph = graph;
+                    }
+                }
+                self.bufs.push(std::mem::take(&mut job.bufs));
+                self.twins.clear();
+                (self.sent, self.gave_up) = (None, true);
+                self.dropped += 1;
+                return None;
+            }
+            self.gave_up = false;
         }
         let (f, b) = seg_stage_post(job, &mut self.stats);
         self.bufs.push(b);
-        f
+        Some(f)
+    }
+
+    /// 방금 분할한 장면과 같은 자리에서 그 뒤에 찍은, 바뀐 것 없는 사진들: 다시 분할하지 않고 새로 잰 깊이만 빈 자리 판정에 넣음([`Frame::again`]).
+    /// 치운 물체를 지우는 데 드는 장 수가 분할 시간에 묶이지 않는다. 물체 관측(SHOW_OBS)에는 세지 않는다: 같은 사진의 마스크는 새 증거가 아니다
+    fn twins_of(&mut self, f: &Frame) -> Vec<Frame> {
+        let twins = std::mem::take(&mut self.twins);
+        if f.dets.is_none() {
+            return vec![];
+        }
+        twins.into_iter().map(|mut j| {
+            j.do_seg = false;
+            let (mut g, b) = seg_stage_post(j, &mut self.stats);
+            self.bufs.push(b);
+            g.again = Again::Twin;
+            g
+        }).collect()
     }
 
     /// 분할 자리가 나는 대로 기다리던 장면을 차례대로 올림
@@ -1299,6 +1398,15 @@ impl Driver {
             let c = Instant::now();
             match self.seg.submit(&job.bufs.0, &mut job.bufs.1, tag) {
                 Some(id) => {
+                    delay::mark("seg", job.sf.t);
+                    if let Some(l) = job.eye.look.take() {
+                        let n = match &self.sent {
+                            Some((_, n, _)) if job.eye.same => n + 1,
+                            _ => 0,
+                        };
+                        self.cheap = job.eye.moving || n > 0;
+                        self.sent = Some((l, n, Instant::now()));
+                    }
                     job.t_sub = c.elapsed().as_secs_f64();
                     self.q[i].1 = FlSt::Run(id, tag, c);
                     self.busy += 1;
@@ -1392,8 +1500,22 @@ impl Driver {
             let (mut old, _) = self.q.pop_back().unwrap();
             old.graph.append(&mut job.graph); // 버린 장면 앞 노드는 이 장면에 붙임(차례 그대로)
             job.graph = std::mem::take(&mut old.graph);
-            self.bufs.push(std::mem::take(&mut old.bufs));
+            if old.eye.same {
+                // 도는 사진과 같은 사진: 끝나면 함께 넣게 처음 것과 마지막 것을 둠
+                if self.twins.len() == TWINS && let Some(mut j) = self.twins.pop() {
+                    self.bufs.push(std::mem::take(&mut j.bufs));
+                }
+                self.twins.push(old);
+            } else {
+                self.bufs.push(std::mem::take(&mut old.bufs));
+            }
             self.dropped += 1;
+        }
+        // 팔이 막 멈췄거나 멈춘 채 장면이 바뀜: 움직이며 찍은 사진 · 이미 분할한 장면을 돌리고 있으면 버리고 이 사진부터
+        if job.eye.look.is_some() && !job.eye.moving && !job.eye.same && self.cheap && !self.gave_up
+            && let Some(FlSt::Run(_, tag, _)) = self.q.iter().map(|f| &f.1).find(|s| matches!(s, FlSt::Run(..)))
+        {
+            self.seg.stop(*tag);
         }
         self.q.push_back((job, FlSt::Wait));
     }
@@ -1425,6 +1547,7 @@ impl Driver {
                 }
             }
         }
+        delay::mark("in", sf.t);
         // 지도 보정이 바뀐 장면(루프 클로저): 이후 장면은 새 보정으로 오고, 지난 장면은 그래프 블록의 노드 위치로 다시 쌓는다
         self.n_corr += (sf.flags & stream::MAP_CORRECTED != 0) as u32;
         self.graph.append(&mut sf.graph);
@@ -1450,6 +1573,22 @@ impl Driver {
         }
         let c1 = Instant::now();
         let lost = sf.lost();
+        let mut eye = Eye::default();
+        if self.pick && !lost && sf.rgb.len() >= sf.w * sf.h * 3 {
+            let l = still::Look::new(&sf.rgb, &sf.depth, sf.w, sf.h, &sf.r, &sf.p);
+            eye.moving = !self.last_cam.replace((sf.r, sf.p)).is_some_and(|(r, p)| still::halted((&r, &p), (&sf.r, &sf.p)));
+            if let Some((s, n, c)) = &self.sent {
+                eye.same = s.unchanged(&l);
+                eye.rest = eye.same && n + 1 >= REST_N && c.elapsed().as_secs_f64() < REST_S;
+            }
+            eye.look = Some(l);
+            if eye.rest {
+                if self.idle_t.is_some_and(|c| c.elapsed().as_secs_f64() < IDLE_S) {
+                    return None;
+                }
+                self.idle_t = Some(Instant::now());
+            }
+        }
         if sf.flags & stream::NEW_MAP != 0 {
             common::info!("스트림 장면 {}: RTAB-Map 새 지도 {}", sf.seq, sf.map_id);
         }
@@ -1467,7 +1606,7 @@ impl Driver {
             }
             None => true,
         };
-        let do_seg = want_seg && !lost && !sf.no_map();
+        let do_seg = want_seg && !lost && !sf.no_map() && !eye.rest;
         if !lost {
             if do_seg {
                 self.last_seg = Some((sf.p, sf.r, 0));
@@ -1484,7 +1623,7 @@ impl Driver {
             t[0] = c.elapsed().as_secs_f64();
             self.c_seg0.get_or_insert(c);
         }
-        Some(SegJob { sf, depth, do_seg, load: self.read_s, graph: std::mem::take(&mut self.graph), bufs, dets: None, t_front: c1.elapsed().as_secs_f64(), t, t_sub: 0.0, t_take: 0.0, t_in: self.t_got })
+        Some(SegJob { sf, depth, do_seg, load: self.read_s, graph: std::mem::take(&mut self.graph), bufs, dets: None, t_front: c1.elapsed().as_secs_f64(), t, t_sub: 0.0, t_take: 0.0, t_in: self.t_got, eye })
     }
 
     /// TUM 입력(--tum, 위치 = 정답): 영상 · 깊이 읽기와 분할을 루프에서 차례로(--live 면 찍은 속도에 맞춤)
@@ -1505,7 +1644,7 @@ impl Driver {
             let (dets, look) = seg_frame(seg_, &rgb, w, h);
             let dets = Some(dets);
             let c2 = Instant::now();
-            Some(Frame { t, p, r, rgb, w, h, depth, dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, grasp: None, own: vec![], look })
+            Some(Frame { t, p, r, rgb, w, h, depth, dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, grasp: None, own: vec![], look, again: Again::No })
         };
         if a.live > 0.0 {
             let (mut t_start, mut w_start) = (None::<f64>, Instant::now());
@@ -1683,6 +1822,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let lag_rate = if rate > 0.0 { rate } else { 1.0 };
     let lag_on = rate > 0.0 || (a.stream.is_some() && drop_late);
     LAG_OFF.store(0f64.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    delay::mark("start", pace_t0);
     let mut est_traj: Vec<(f64, V3, M3)> = vec![]; // 추정 위치(시각, 위치, 자세) → poses_est.txt(TUM 형식)
     // 수평 합의(웹캠·녹화): 처음 장면들의 수평면 법선(세계 좌표)을 모아 다수결로 '위'를 정하면 세계를 한 번 바로 세운다
     let mut grav_obs: Vec<V3> = vec![];
@@ -1733,10 +1873,11 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut hold_n = 0; // 마지막으로 다룬 쥠 번호([`HoldSeen::n`])
     // 물체 정체(분할기의 RADIO 특징 · 트랙)
     let mut ident = ident::Ident::new(a.vit);
+    let mut last_seen: HashSet<u32> = HashSet::new(); // 마지막 분할 장면에서 검출이 들어간 물체
     *HELD_VIEW.lock().unwrap() = None;
     // 장면 하나를 지도 · 물체 기억에(None = 장면 없이 뒤처리만: 뷰 판 밀어 넣기)
     let mut body = |f: Option<Frame>| {
-            let Some(Frame { t, mut p, mut r, rgb, w, h, depth, dets, load, seg: seg_s, lost, held, held_live, gravity, no_map, anchor, graph, t_in, t_ready, grasp, own, look }) = f else {
+            let Some(Frame { t, mut p, mut r, rgb, w, h, depth, dets, load, seg: seg_s, lost, held, held_live, gravity, no_map, anchor, graph, t_in, t_ready, grasp, own, look, again }) = f else {
                 view.tick();
                 return;
             };
@@ -1750,6 +1891,9 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 embed::hold(l.names);
             }
             timeline.frame_in(t, &p, &r);
+            if dets.is_some() {
+                delay::mark("map", t);
+            }
             // 이 장면의 컬러·깊이: 어느 길로 끝나든(놓침·맡김·지도 밖) 다 쓰면 카메라 입력에 돌려줌
             let (mut rgb, mut depth) = (Recycle(rgb), Recycle(depth));
             let c_top = Instant::now();
@@ -2079,6 +2223,18 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             // 특징이 있는 장면은 지도에 안 넣는 장면도 넘김(기준 칸 번호를 같은 규칙으로 이어 가게)
             let looks = if map_ok || look.is_some() { idn.frame(look, &rgb, w, h, &own, dets.as_deref().filter(|_| map_ok)) } else { vec![] };
             let (c3, c4, cover, ids) = map_frame(a, seq.k, t, &r, &pwc, floor_z, &depth, &rgb, &own, w, h, &dets, &looks, map_ok, &mut grid, &mut mem, &mut traj, &mut map_traj);
+            // 앞 분할 장면과 같은 사진: 물체 관측은 새 증거가 아니라 더하지 않고, 물체가 있던 자리가 비었는지만 새로 잰 깊이로 본다.
+            // 손 · 손에 든 것이 보이던 장면은 뺀다
+            if again != Again::No && map_ok && intr_last.1.is_empty() {
+                let hide: Option<Vec<maps::Hide>> = (!own.is_empty()).then(|| (0..w * h).map(|i| if slam::stream::self_px(&own, i) { maps::Hide::Own } else { maps::Hide::No }).collect());
+                mem.check_missing(&last_seen, seq.k, &r, &pwc, &depth, w, h, floor_z, hide.as_deref(), t);
+                if again == Again::Rest {
+                    mem.objs.iter_mut().filter(|o| last_seen.contains(&o.id) && o.carry.is_none() && !o.off_desk()).for_each(|o| o.last_seen = t);
+                }
+            }
+            if had_dets {
+                last_seen = ids.iter().flatten().copied().collect();
+            }
             if std::mem::take(&mut mem.settled) {
                 (write_late, scene_late) = (true, true);
             }
@@ -2116,7 +2272,8 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             if let Some(kf) = &keep {
                 UPS.lock().unwrap().insert(kf.seq, [r[2][0], r[2][1], r[2][2]]); // Rᵀ·ẑ
             }
-            if let (Some(p), true) = (pw.as_mut(), map_ok) {
+            // 같은 사진(again)은 점 지도에 새로 넣을 것이 없다: 점 줄이 밀리면 여기서 기다리게 되므로 넣지 않음
+            if let (Some(p), true) = (pw.as_mut(), map_ok && again == Again::No) {
                 // 깊이·사진은 이 뒤 본 스레드가 쓰지 않으므로 복사 없이 넘김
                 let rgb_pts = std::mem::take(&mut *rgb);
                 p.frame(r, pwc, drop_px(std::mem::take(&mut *depth), person), rgb_pts, w, h, keep, behind, owners.clone(), std::mem::take(&mut mem.owns));
@@ -4540,7 +4697,9 @@ fn view_job(st: &mut ViewSt, j: ViewJob) {
         // 화면에 내기 전(SHOW_OBS)의 물체도 지킨다: 점 · 사진은 바뀔 때만 다시 쓰므로 한 번 지우면 화면에 낸 뒤에도 없고, 다시 켤 때 물체를 잃는다
         let mut ids = j.kept;
         ids.extend(head["objects"].as_array().into_iter().flatten().filter_map(|o| o["id"].as_u64()).map(|x| x as u32));
+        delay::objects(&head["objects"], j.stamp);
         sgview::live::publish(sgview::live::View::live(st.n, head, st.log.clone(), len));
+        delay::mark("view", j.stamp);
         prune_published(st, &ids);
     } else {
         out::write_owned(&dir.join("view.json"), st.log.view_bytes(&head, len));
@@ -4734,6 +4893,9 @@ fn main() {
     }
     limit_malloc_arenas();
     let a = args(&argv);
+    if let Some(p) = argv.get("--delay-log") {
+        delay::open(&p);
+    }
     // --serve 포트를 다른 프로그램이 쓰면 모델을 읽기 전에 알리고 끝냄
     if let Some(m) = a.serve.as_ref().and_then(|c| common::port::busy(&c.bind, c.port)) {
         eprintln!("ondevice: --serve: {m}");

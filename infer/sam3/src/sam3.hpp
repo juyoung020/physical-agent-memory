@@ -69,7 +69,8 @@ class Sam3 {
   void trunk(const uint8_t* rgb_dev, int w, int h, float* feat);
   // 글 없이 모두 분할(공식 SAM1 과제 + 점 격자 자동 마스크): 등뼈 특징(호스트 또는 장치 f32 [72·72][1024]) → 추적기 목 →
   // 점마다 마스크 디코더 다중 마스크 3 개 → 예측 IoU · 안정성 문턱 → 상자 NMS. score = 예측 IoU, prompt = 0
-  void everything(const float* feat, int w, int h, const AmgOpts& a, std::vector<Instance>& out);
+  // stop(없으면 null): 도는 동안 다른 스레드가 1 로 바꾸면 점 묶음 사이에서 멈추고 false
+  bool everything(const float* feat, int w, int h, const AmgOpts& a, std::vector<Instance>& out, const volatile uint8_t* stop = nullptr);
   // 추적기만(일치 확인용): 288 이진 마스크로 씨앗 · 한 프레임 전파(288 로짓)
   void track_seed(const uint8_t* rgb_dev, int w, int h, const std::vector<std::vector<float>>& masks288, std::vector<int>& ids);
   void track_step(const uint8_t* rgb_dev, int w, int h, std::vector<std::vector<float>>& logits288, std::vector<float>& obj);
@@ -141,6 +142,7 @@ class Sam3 {
   __half *grid_tok_ = nullptr, *amg_emb_ = nullptr;  // 격자 점 디코더 토큰 [kAmgPts,8,256] · SAM1 과제 사진 임베딩 [5184,256]
   int grid_side_ = 0;                                // grid_tok_ 를 만든 격자 한 변
   static constexpr int kAmgSide = 64, kAmgPts = kAmgSide * kAmgSide;
+  cudaEvent_t pace_[2] = {};  // 점 묶음 끝(멈출 수 있을 때: GPU 앞에 묶음 둘까지만 올려 둠)
   __half* ptok_ = nullptr;   // 이번 묶음의 점 토큰 [max_objs,8,256]
   int* pt_sel_ = nullptr;    // 묶음 안 IoU 문턱을 넘은 점 [max_objs + 1]
   int* pt_st_ = nullptr;     // 이번 묶음의 후보 판정 [max_objs, 4, 6]

@@ -16,7 +16,7 @@ unsafe extern "C" {
     fn pam_radio_weight(m: *mut Raw, name: *const c_char, nd: i32, dims: *const i64, data: *const f32);
     fn pam_radio_ready(m: *mut Raw) -> i32;
     fn pam_radio_error(m: *mut Raw) -> *const c_char;
-    fn pam_radio_run(m: *mut Raw, rgb: *const u8) -> i32;
+    fn pam_radio_run(m: *mut Raw, rgb: *const u8, stop: *const u8) -> i32;
     fn pam_radio_timing(m: *mut Raw, ms2: *mut f32);
     fn pam_radio_feat(m: *mut Raw) -> *const f32;
     fn pam_radio_feat_pool(m: *mut Raw) -> *const f32;
@@ -109,7 +109,7 @@ struct Api {
     weight: unsafe extern "C" fn(*mut Raw, *const c_char, i32, *const i64, *const f32),
     ready: unsafe extern "C" fn(*mut Raw) -> i32,
     error: unsafe extern "C" fn(*mut Raw) -> *const c_char,
-    run: unsafe extern "C" fn(*mut Raw, *const u8) -> i32,
+    run: unsafe extern "C" fn(*mut Raw, *const u8, *const u8) -> i32,
     feat: unsafe extern "C" fn(*mut Raw) -> *const f32,
     keep: unsafe extern "C" fn(*mut Raw, i32) -> i32,
     prop: unsafe extern "C" fn(*mut Raw, i32, i32) -> i32,
@@ -195,10 +195,20 @@ impl Vit {
     /// 사진(RGB8 w × h) 한 장을 돌린다. 결과는 GPU 에 남고 [`Vit::last`] · [`Vit::pooled`] · [`Vit::head_feat`] 가 부를 때 내려받는다
     pub fn run(&mut self, rgb: &[u8]) -> Result<(), String> {
         assert!(rgb.len() >= self.w * self.h * 3);
-        if unsafe { (self.api.run)(self.raw, rgb.as_ptr()) } != 0 {
+        if unsafe { (self.api.run)(self.raw, rgb.as_ptr(), std::ptr::null()) } != 0 {
             return Err(self.error());
         }
         Ok(())
+    }
+
+    /// [`Vit::run`] 과 같고, 도는 동안 stop 이 참이 되면 층 사이에서 멈춤(false, 결과는 쓸 수 없음)
+    pub fn run_until(&mut self, rgb: &[u8], stop: &std::sync::atomic::AtomicBool) -> Result<bool, String> {
+        assert!(rgb.len() >= self.w * self.h * 3);
+        match unsafe { (self.api.run)(self.raw, rgb.as_ptr(), stop.as_ptr() as *const u8) } {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(self.error()),
+        }
     }
 
     /// 마지막 run 의 번호 잇기 · 생김새 특징을 2 × 2 패치로 모아 길이 1 로 한 것 [ph / 2 · pw / 2][dim](GPU 가 모음, 격자 한 변이 홀수면 None)
