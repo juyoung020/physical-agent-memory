@@ -10,12 +10,12 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub const HELP: &str = "pam-arm live [--arm host:port] [--port 8092] [--bind <addr>] [--out <memory dir>] [--depth cam] [--calib <json>] [--undo-reset] [--shadow] [-- <ondevice options>]
+pub const HELP: &str = "pam-arm live [--arm host:port] [--port 8092] [--bind <addr>] [--out <memory dir>] [--depth cam] [--calib <json>] [--undo-reset] [-- <ondevice options>]
   live desk map from the real arm: reads the servo server (default 127.0.0.1:7755) and the camera server (port + 1),
   builds the memory in data/memory/desk and serves the viewer on http://127.0.0.1:8092/ (docs/setup.md, step 5);
   --undo-reset: put back the memory from before the last Reset, then start (the current one is kept the same way; the last 5 stay);
   the map's output is also written to data/logs/live_ondevice_<unix ms>.log (the newest 20 kept);
-  --shadow: also follow the arm in the physics of the map (off by default)";
+  objects the arm pushes, carries or drops move in the map with the physics (MuJoCo) until the camera sees them again";
 
 /// 점 지도 칸(m): 책상 0.3 m 위 D435 의 화소 간격이 0.5 mm 라 2 mm 칸(시뮬 훑기 scan::VOX)은 본 것을 버린다. 점이 3 배쯤 늘고 결이 산다
 const VOX: f64 = 0.001;
@@ -78,8 +78,6 @@ pub struct Opt {
     pub calib: Option<String>,
     /// 마지막 리셋 앞의 기억을 되돌리고 시작
     pub undo_reset: bool,
-    /// 그림자 물리를 켬(shadow.rs)
-    pub shadow: bool,
     /// `--` 뒤: ondevice 에 더 붙일 인자
     pub extra: Vec<String>,
 }
@@ -89,14 +87,9 @@ pub fn parse(v: &[String]) -> Result<Opt, String> {
         Some(i) => (&v[1..i], v[i + 1..].to_vec()),
         None => (&v[1..], vec![]),
     };
-    let mut o = Opt { arm: crate::source::REAL_ARM.into(), port: 8092, port_set: false, bind: None, out: PathBuf::from("data/memory/desk"), depth: "cam".into(), calib: None, undo_reset: false, shadow: false, extra };
+    let mut o = Opt { arm: crate::source::REAL_ARM.into(), port: 8092, port_set: false, bind: None, out: PathBuf::from("data/memory/desk"), depth: "cam".into(), calib: None, undo_reset: false, extra };
     let mut i = 0;
     while i < own.len() {
-        if own[i] == "--shadow" {
-            o.shadow = true;
-            i += 1;
-            continue;
-        }
         let val = || own.get(i + 1).cloned().ok_or_else(|| format!("{} needs a value\n{HELP}", own[i]));
         match own[i].as_str() {
             "--arm" => o.arm = val()?,
@@ -166,10 +159,7 @@ pub fn run(v: &[String]) -> Result<(), String> {
     }
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut src = Command::new(&me);
-    src.args(["--live", "--arm", &o.arm, "--depth", &o.depth, "--out", "-", "--calib"]).arg(&calib);
-    if o.shadow {
-        src.arg("--memory").arg(&o.out);
-    }
+    src.args(["--live", "--arm", &o.arm, "--depth", &o.depth, "--out", "-", "--calib"]).arg(&calib).arg("--memory").arg(&o.out);
     let mut src = src.stdout(Stdio::piped()).spawn().map_err(|e| format!("pam-arm --live: {e}"))?;
     let pipe = src.stdout.take().ok_or("pam-arm --live: no standard output")?;
     let base_z = {
@@ -248,7 +238,6 @@ mod tests {
         assert!(a.ends_with("--serve 8092"), "{a}");
         let o = parse(&v("live --port 8095 --bind 0.0.0.0 -- --embed none")).unwrap();
         assert!(ondevice_args(&o, 0.0).join(" ").ends_with("--serve 8095 --bind 0.0.0.0 --embed none"));
-        assert!(!o.shadow && parse(&v("live --shadow --port 8095")).unwrap().shadow);
         assert!(parse(&v("live --nope")).is_err());
         let o = parse(&v("live --undo-reset --port 8095")).unwrap();
         assert!(o.undo_reset && o.port == 8095);

@@ -22,6 +22,7 @@
 //! - 동작 기록([`Arm::trace_to`] 폴더가 있으면, `pam-arm sysid` 가 읽는다): 요청마다 `<유닉스 ms>.jsonl`, 답의 "trace". 첫 줄 = 요청(시작 틱 · keys · 레지스터),
 //!   그다음 목표를 걸 때마다 {tc 건 시각 s, cmd 건 틱 6, tr 읽은 시각 s(읽기 가운데), read 틱 6, load 부하 6(0–1000), grip 집게 실행기 상태, volt 집게 서보의 전압 V(실물)}, 정착도 같이, 끝 줄 = 답.
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -221,6 +222,8 @@ pub struct Arm<B: Bus> {
     trace: Mutex<(Option<std::path::PathBuf>, Value)>,
     /// 지금 도는 동작 요청이나 아직 문 채 끝난 요청이 실은 hold_id(쥐려는 · 들고 있는 기억 물체 번호)
     hold_id: Mutex<Option<u64>>,
+    /// 요청이 `"grasps": false`(손끝을 다물어 밀기만 함): 지금 요청 · 지금의 쥠이 시작된 요청. 다물던 턱이 물체 모서리에 걸려도 문 것이 아니다
+    pushes: [AtomicBool; 2],
     /// 지금 미는 세기 · 지난 부하 합(ease_off)
     push: Mutex<(f64, f64)>,
     /// 동작 요청 하나가 도는 동안 잠긴다: 둘이 함께 돌면 목표가 두 길 사이를 오간다
@@ -431,6 +434,7 @@ impl<B: Bus + 'static> Arm<B> {
             grip: Mutex::new((Phase::Free, VecDeque::new())),
             trace: Mutex::new((None, Value::Null)),
             hold_id: Mutex::new(None),
+            pushes: Default::default(),
             push: Mutex::new((1.0, 0.0)),
             busy: Mutex::new(()),
             flow: Mutex::new(None),
@@ -507,6 +511,7 @@ impl<B: Bus + 'static> Arm<B> {
                 if closing && a5 - p > MOVED && still && g5 < p - LAG {
                     st.0 = Phase::Squeeze(p, clock());
                     st.1.clear();
+                    self.pushes[1].store(self.pushes[0].load(Relaxed), Relaxed);
                     drop(st);
                     self.log(&format!("gripper_contact {p5}"));
                 }
@@ -1035,7 +1040,7 @@ impl<B: Bus + 'static> Arm<B> {
             Some(t) => json!({"pos": self.state_at(t)}),
             None => {
                 let (p, load) = self.cur.lock().unwrap().unwrap_or(([2047; 6], [0; 6]));
-                json!({"pos": p, "load": load, "hold": self.holds()})
+                json!({"pos": p, "load": load, "hold": self.holds() && !self.pushes[1].load(Relaxed)})
             }
         };
         ans["age"] = json!(age);
@@ -1081,6 +1086,7 @@ impl<B: Bus + 'static> Arm<B> {
                 }
                 continue;
             }
+            self.pushes[0].store(req["grasps"] == false, Relaxed);
             if req["stream"] == true {
                 let _ = w.set_nodelay(true);
                 // 시간 제한은 읽는 소켓에 건다: Windows 에서는 try_clone 한 쪽에 걸면 듣지 않는다
@@ -1228,6 +1234,23 @@ mod tests {
         a.grip.lock().unwrap().0 = Phase::Free;
         a.carry(None);
         assert_eq!(a.state_answer(&Value::Null), json!({"pos": vec![2047; 6], "load": vec![0; 6], "hold": false, "age": null}));
+    }
+
+    /// 밀려고 다물다 걸린 턱은 물었다고 하지 않고, 벌렸다가 다시 다물면 물었다고 한다
+    #[test]
+    fn jaws_that_only_push_hold_nothing() {
+        let (a, ..) = arm(None, 0.0);
+        let close = || (0..20).for_each(|_| { a.grip_exec(1333.0, 1450, true, 2000.0, STILL); });
+        a.pushes[0].store(true, Relaxed);
+        close();
+        assert!(a.holds() && a.state_answer(&Value::Null)["hold"] == false);
+        // 다음 요청에서도 그 턱 그대로면 같다
+        a.pushes[0].store(false, Relaxed);
+        a.grip_exec(1333.0, 1450, true, 1450.0, STILL);
+        assert!(a.holds() && a.state_answer(&Value::Null)["hold"] == false);
+        a.grip_exec(2000.0, 1450, false, 1450.0, STILL);
+        close();
+        assert_eq!(a.state_answer(&Value::Null)["hold"], true);
     }
 
     /// 서보가 답하지 않는 동안 자세는 옛것이고, 답의 age 가 그것을 말한다. 지나간 시각을 물으면 0

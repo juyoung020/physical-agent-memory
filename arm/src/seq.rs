@@ -1308,6 +1308,9 @@ impl Go<'_> {
         if brisk {
             how["held"] = json!(1.0);
         }
+        if empty && part.iter().any(|x| matches!(x.1, Step::Push(..) | Step::Press(_))) && !part.iter().any(|x| matches!(x.1, Step::Grab(_) | Step::Close)) {
+            how["grasps"] = json!(false);
+        }
         let s = crate::moveto::send_as(&self.arm, Some(&from), &w, &how, in_hand(held.as_ref(), self.run.held.as_ref()))
             // 끝에 못 간 것은 마지막 단계의 일이다. 가다 선 팔은 아직 들고 있을 수 있다
             .map_err(|e| {

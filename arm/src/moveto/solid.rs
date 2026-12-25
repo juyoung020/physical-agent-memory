@@ -7,7 +7,7 @@ use kin::V3;
 /// 두 조각의 틈을 보는 가로 방향 수(반 바퀴가 아니라 한 바퀴)
 const DIRS: usize = 32;
 /// 자르거나 부풀린 조각에 남기는 점: 이만큼의 방향에서 가장 먼 점들
-const KEEP: usize = 96;
+pub(crate) const KEEP: usize = 96;
 
 /// 휘는 것(전선): 팔에 밀리면 비키고 놓으면 돌아온다. 단단한 물체처럼 길을 막지 않고, 물리에도 넣지 않는다
 pub fn bends(o: &Obj) -> bool {
@@ -98,7 +98,7 @@ pub fn slices(o: &Obj, m: &MeshObj) -> Vec<MeshObj> {
 }
 
 /// 여러 방향에서 가장 먼 점만(볼록 껍질은 거의 그대로)
-fn far(p: &[V3], n: usize) -> Vec<V3> {
+pub(crate) fn far(p: &[V3], n: usize) -> Vec<V3> {
     if p.len() <= n {
         return p.to_vec();
     }

@@ -687,7 +687,12 @@ fn main() {
                 if let Some((ts, ticks)) = got.filter(|s| s.0 > sent && s.1.len() >= 6) {
                     sent = ts;
                     let q = kin::ticks_to_rad(&ticks);
-                    if !w.push(OutFrame::arm(ts, stream_joints(&robot, &q))) {
+                    // 물리가 움직인 물체도 팔과 같은 빠르기로: 사진에만 실으면 뷰어에서 끊겨 움직인다
+                    let mut f = OutFrame::arm(ts, stream_joints(&robot, &q));
+                    if let Some(s) = &shade {
+                        s.board(&mut f);
+                    }
+                    if !w.push(f) {
                         break;
                     }
                 }

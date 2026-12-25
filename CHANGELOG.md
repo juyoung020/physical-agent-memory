@@ -16,7 +16,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `ondevice --same-map` uses the object numbers in a recorded stream when `--out` holds the memory it was recorded with.
 - `pam-arm posebench` measures how far the pose the map gives an object is from the true one while the arm grasps, carries and puts it down, in simulated takes that differ from the map as the real desk does (`docs/posebench.md`).
 - Scene files take `ring` lines: a roll of tape without a mesh file.
-- `pam-arm shadow <map> <servo_trace>...` follows recorded joint readings in the physics of the map and prints where the objects end; `pam-arm live --shadow` runs the same next to the live arm (off by default, not yet more accurate than fixing the object to the gripper).
+- `pam-arm shadow <map> <servo_trace>...` follows recorded joint readings in the physics of the map and prints where the objects end; the live map (`pam-arm live`) always does the same, so an object moves in the viewer as the arm pushes, carries or drops it.
 - `pam-arm carried --find` and `--puts` score, on records of the real arm, where a put-down object stands against the camera: fixed to the jaws, replayed in the physics, or any other answer (`docs/dynamic_bench.md`).
 - `pam-arm carried` also gives how far an object jumps on the map after the release, the error along a long object, lost objects and the reasons moves are not scored.
 - `open` in `pam-arm seq` sets a held object down on what is under it instead of dropping it.
@@ -403,6 +403,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- The physics beside the live map no longer hangs when the arm picks a round, smooth object such as a can.
+- Objects the physics moves follow the arm smoothly in the viewer: they are sent with every joint reading, not only with camera photos.
+- An object pushed with closed fingertips no longer jumps into the gripper on the map when the closing jaws catch on its edge.
 - A thin object such as a razor no longer leaves the live map because photos taken while the arm moved past showed its place as empty.
 - A record of which almost everything was seen to be empty leaves the map; it stayed as a ghost with its full shape when too few of its cells were left to judge.
 - What was left in the jaws is recognised by the next `pam-arm seq` also after a refused place, and on every computer.

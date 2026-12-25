@@ -7,6 +7,7 @@
 //! - 후보로 바꿀 때는 [`BLEND`] 동안 이어서 옮긴다.
 use crate::act::Obj;
 use crate::{held, phys, sim};
+use crate::moveto::solid::{KEEP, far};
 use crate::source::Jaw;
 use kin::{M3, Robot, V3};
 use serde_json::{Value, json};
@@ -403,6 +404,7 @@ fn staves(t: &[[V3; 3]], wall: Option<f64>) -> Option<(Vec<Vec<V3>>, f64)> {
 /// 속이 찬 물체를 문 자리만 실제 두께 real 로, TAPER 에 걸쳐 지도의 두께 wide 로 돌아가게. u = 닫는 방향, c = 두께의 가운데(u 위), along = 물체를 따라가는 가로 방향
 fn nipped(parts: &[Vec<V3>], mid: V3, u: V3, along: V3, c: f64, wide: f64, real: f64) -> Vec<Vec<V3>> {
     let at = |p: &V3| kin::dot(kin::sub(*p, mid), along);
+    // 자를 때마다 점을 추린다: 모든 짝을 이으므로 둥근 물체(깡통)는 두 번 자르면 점이 수만 개가 되어 물리가 멈춘다
     let half = |p: &[V3], s: f64, h: f64| -> Vec<V3> {
         let (a, b): (Vec<V3>, Vec<V3>) = p.iter().copied().partition(|q| s * at(q) >= h);
         let mut r = a.clone();
@@ -412,7 +414,7 @@ fn nipped(parts: &[Vec<V3>], mid: V3, u: V3, along: V3, c: f64, wide: f64, real:
                 r.push(kin::add(*x, kin::scale(kin::sub(*y, *x), dx / (dx - dy))));
             }
         }
-        r
+        far(&r, KEEP)
     };
     let (lo, hi) = parts.iter().flatten().map(at).fold((f64::MAX, f64::MIN), |s, x| (s.0.min(x), s.1.max(x)));
     let n = (TAPER / SLAB).round() as i32;
@@ -422,7 +424,7 @@ fn nipped(parts: &[Vec<V3>], mid: V3, u: V3, along: V3, c: f64, wide: f64, real:
     let mut out = vec![];
     for w in e.windows(2) {
         for p in parts {
-            let q = half(&half(p, 1.0, w[0]), -1.0, -w[1]);
+            let q = half(&half(&far(p, KEEP), 1.0, w[0]), -1.0, -w[1]);
             if q.len() < 4 || q.iter().map(at).fold(f64::MIN, f64::max) - q.iter().map(at).fold(f64::MAX, f64::min) < 1e-4 {
                 continue;
             }
@@ -1132,7 +1134,7 @@ impl Live {
             }
         }
         if !e.fresh() {
-            let line = json!({"unix": crate::source::now(), "base_t": w.base_t, "in_world": w.objs.len(), "overlaps": w.model.overlaps, "broken": e.broken, "notes": e.notes, "jaw_lag_ticks": (e.lag[0] * 651.9).round(), "tip_lag_mm": (e.lag[1] * 1e4).round() / 10.0, "left": end.iter().map(|m| json!({"id": m.id, "still": m.still, "t": m.t})).collect::<Vec<_>>()});
+            let line = json!({"unix": crate::source::now(), "base_t": w.base_t, "in_world": w.objs.len(), "overlaps": w.model.overlaps, "broken": e.broken, "notes": e.notes, "jaw_lag_ticks": (e.lag[0] * 651.9).round(), "tip_lag_mm": (e.lag[1] * 1e4).round() / 10.0, "left": end.iter().map(|m| json!({"id": m.id, "still": m.still, "r": m.r, "t": m.t})).collect::<Vec<_>>()});
             let _ = std::fs::create_dir_all(LOG_DIR);
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(Path::new(LOG_DIR).join("shadow.jsonl")) {
                 let _ = std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes());
@@ -1377,6 +1379,17 @@ mod tests {
     }
 
     /// 닫히다 느려지면 누르는 것이고 벌어지면 놓는 것이다. 가만히 있는 집게는 누르지 않는다
+    /// 옆면이 많은 깡통도 토막마다 점이 몇 안 되고, 문 자리만 얇아진다
+    #[test]
+    fn a_can_is_nipped_without_piling_up_points() {
+        let can: Vec<V3> = (0..720).map(|k| { let a = std::f64::consts::TAU * (k / 2) as f64 / 360.0; [0.03 * a.cos(), if k % 2 > 0 { 0.055 } else { -0.055 }, 0.03 * a.sin()] }).collect();
+        let out = nipped(&[can], [0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0, 0.06, 0.05);
+        assert!(out.len() > 6 && out.iter().all(|p| p.len() <= KEEP));
+        let wide = |y: f64| out.iter().flatten().filter(|p| (p[1] - y).abs() < 1e-6).fold((f64::MAX, f64::MIN), |s, p| (s.0.min(p[0]), s.1.max(p[0])));
+        let (mid, end) = (wide(0.0), wide(0.055));
+        assert!((mid.1 - mid.0 - 0.05).abs() < 0.002 && (end.1 - end.0 - 0.06).abs() < 0.002, "{mid:?} {end:?}");
+    }
+
     #[test]
     fn the_jaws_press_when_they_stop_closing() {
         let mut p = Press::default();
