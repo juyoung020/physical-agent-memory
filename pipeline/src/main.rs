@@ -2259,6 +2259,8 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             // 손 · 손에 든 것이 보이던 장면은 뺀다
             if again != Again::No && map_ok && intr_last.1.is_empty() {
                 let hide: Option<Vec<maps::Hide>> = (!own.is_empty()).then(|| (0..w * h).map(|i| if slam::stream::self_px(&own, i) { maps::Hide::Own } else { maps::Hide::No }).collect());
+                // 그 뒤 합쳐지거나 옛 번호를 이어받은 물체는 지금 번호로
+                last_seen = last_seen.iter().map(|&id| mem.id_now(id)).collect();
                 mem.check_missing(&last_seen, seq.k, &r, &pwc, &depth, w, h, floor_z, hide.as_deref(), t);
                 if again == Again::Rest {
                     mem.objs.iter_mut().filter(|o| last_seen.contains(&o.id) && o.carry.is_none() && !o.off_desk()).for_each(|o| o.last_seen = t);
@@ -4305,7 +4307,7 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
         // 이미 받은 기록이면 그 검출(가장 많이 겹친 것)과 마스크가 겹친 몫을 함께 봄
         let to = kept[di].or_else(|| {
             mem.record_of(&item(di)?, &|id| {
-                (0..ds.len()).filter(|&e| e != di && (ids[e] == Some(id) || (e > di && kept[e] == Some(id)))).map(|e| mask_share(d, &ds[e])).max_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1))).map(|(h, n)| (h as u32, n as u32))
+                (0..ds.len()).filter(|&e| e != di && (ids[e].map(|x| mem.id_now(x)) == Some(id) || (e > di && kept[e].map(|x| mem.id_now(x)) == Some(id)))).map(|e| mask_share(d, &ds[e])).max_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1))).map(|(h, n)| (h as u32, n as u32))
             })
         });
         if to.is_none()
@@ -4353,6 +4355,9 @@ fn map_frame(a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, de
     }
     // 한 장면에서 서로 겹친 마스크 짝(작은 쪽 화소의 MASK_NEST 이상이 큰 쪽): 점 격자 분할이 물체 전체와 그 부분(장난감 차의 바퀴 · 지붕)을 함께 낸 것.
     // 그 장면은 두 물체가 '따로 보인' 장면으로 세지 않는다(나란히 놓인 같은 머그 셋의 마스크는 서로 겹치지 않음)
+    // 넣는 동안 합쳐진 물체는 남은 번호로
+    ids.iter_mut().flatten().for_each(|id| *id = mem.id_now(*id));
+    seen = seen.into_iter().map(|id| mem.id_now(id)).collect();
     if let Some(ds) = dets {
         for i in 0..ds.len() {
             for j in i + 1..ds.len() {

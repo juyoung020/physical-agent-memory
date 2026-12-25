@@ -421,6 +421,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Mesh sizes and distances in `pam-arm check` are measured on points spread evenly over the surface; they bunched up on the faces in the middle of the mesh.
 - Rolls of tape on the map get walls near the real 2 to 3 mm and an open hole where their measured points line up; on the latest maps the white roll had 5 to 32 mm (`docs/shape.md`).
 - `pam-arm check` spreads its samples of a mesh evenly over the surface; they had crowded to one side.
+- An object at the edge of the picture, or one the gripper touched, is no longer dropped from the map before its place and its surroundings were looked at.
+- An object merged earlier in the same photo no longer comes back under a new number.
+- An object that was moved while the map was off keeps its number after a restart.
+- White paper above the desk is no longer taken for the desk and dropped.
 - Cables on the map no longer stop `pam-arm rl on pick` and `pam-arm seq`: they bend out of the way, so they are left out of the collision check and of the physics that chooses a grasp.
 - `push` in `pam-arm seq` may touch everything that lies in its way, not only the nearest object, so a tube with a cable over it can be pushed aside.
 - `pam-arm seq` knows how a thin-walled object such as a roll of tape hangs in the jaws even when the map draws its wall too thick, and no longer refuses free places because it would lean.
