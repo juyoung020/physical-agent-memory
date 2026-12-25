@@ -139,3 +139,32 @@ tube: a squeeze tube; a plastic tube of cream
 chopsticks: a pair of chopsticks; chopsticks in a paper wrapper
 eraser: a rubber eraser
 usb stick: a usb flash drive
+razor: a disposable razor; a shaving razor with a plastic handle; a blue plastic shaver
+toothbrush: a toothbrush; a plastic toothbrush
+comb: a plastic hair comb
+hairbrush: a hairbrush
+soap: a bar of soap
+lotion bottle: a bottle of hand lotion; a pump bottle of lotion
+spray bottle: a plastic spray bottle
+lip balm: a stick of lip balm
+nail clipper: a metal nail clipper
+hair dryer: a hair dryer
+tape measure: a retractable tape measure
+utility knife: a box cutter; a retractable utility knife
+wrench: a metal wrench; an adjustable spanner
+flashlight: a small flashlight
+multimeter: a digital multimeter
+caliper: a digital caliper; a vernier caliper
+saw: a hand saw
+clamp: a metal clamp
+power strip: a power strip with sockets; a multi-socket extension cord with lighted switches
+highlighter: a yellow highlighter pen
+binder clip: a black binder clip
+sticky notes: a pad of sticky notes
+pencil sharpener: a small pencil sharpener
+hole punch: a paper hole punch
+card: a plastic card; a credit card; an id card
+coin: a metal coin
+lighter: a cigarette lighter
+earphones: a pair of wired earphones
+fork: a metal fork

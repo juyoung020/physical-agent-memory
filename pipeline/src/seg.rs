@@ -26,7 +26,7 @@ pub struct SegRaw {
     pub dets: Vec<Det>,
     /// 같은 RADIO 한 번에서 낸 물체 정체 특징(dino_v3_7b 머리, 72 × 72, ident::from_vit): 정체 쪽이 RADIO 를 또 돌리지 않게
     pub look: Option<crate::ident::Feat>,
-    /// 도중에 멈춤(`Segmenter::stop`): 결과 없음
+    /// 도중에 멈췄거나(`Segmenter::stop`) 실행에 실패함: 결과 없음, 이 장면은 버린다
     pub stopped: bool,
 }
 
@@ -173,11 +173,10 @@ struct RadioSam3 {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl RadioSam3 {
-    /// 사진 한 장(RGB, 크기 wh) → raw(마스크 · 정체 특징). 도중에 멈추면 raw.stopped
-    fn run(&mut self, nhwc: &[u8], wh: (usize, usize), raw: &mut SegRaw) {
-        raw.stopped = self.stop.load(std::sync::atomic::Ordering::Relaxed);
-        if raw.stopped {
-            return;
+    /// 사진 한 장(RGB, 크기 wh) → raw(마스크 · 정체 특징). 도중에 멈췄으면 false. 모델을 처음 못 실으면 끝내고, 도는 중의 GPU 오류는 돌려준다
+    fn run(&mut self, nhwc: &[u8], wh: (usize, usize), raw: &mut SegRaw) -> Result<bool, String> {
+        if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(false);
         }
         let (w, h) = wh;
         if self.vit.as_ref().is_none_or(|v| (v.w, v.h) != wh) {
@@ -187,15 +186,13 @@ impl RadioSam3 {
         }
         let vit = self.vit.as_mut().unwrap();
         let c = std::time::Instant::now();
-        if !vit.run_until(nhwc, &self.stop).unwrap_or_else(|e| panic!("{e}")) {
-            raw.stopped = true;
-            return;
+        if !vit.run_until(nhwc, &self.stop)? {
+            return Ok(false);
         }
         let (feat, _) = vit.head_dev("sam3").filter(|f| f.1 * vit.patches() == infer::sam3::FEAT).expect("RADIO 적응 머리 sam3");
         let c2 = std::time::Instant::now();
-        let Some(inst) = self.sam.everything_dev(feat, w, h, &self.amg, Some(&self.stop)).unwrap_or_else(|e| panic!("{e}")) else {
-            raw.stopped = true;
-            return;
+        let Some(inst) = self.sam.everything_dev(feat, w, h, &self.amg, Some(&self.stop))? else {
+            return Ok(false);
         };
         let c3 = std::time::Instant::now();
         let dets: Vec<Det> = inst
@@ -216,6 +213,26 @@ impl RadioSam3 {
             self.log();
         }
         raw.dets = dets;
+        Ok(true)
+    }
+}
+
+/// 분할 실행의 끝을 raw 에: 멈췄거나 실패한 장면은 결과를 비우고 stopped(부른 쪽이 그 장면만 버림). fails = 잇달아 실패한 수(1 · 2 · 4 · 8 … 째에 한 줄)
+fn close_run(r: Result<bool, String>, raw: &mut SegRaw, fails: &mut u32) {
+    raw.stopped = !matches!(r, Ok(true));
+    if raw.stopped {
+        raw.dets.clear();
+        raw.look = None;
+    }
+    match r {
+        Ok(true) => *fails = 0,
+        Ok(false) => {}
+        Err(e) => {
+            *fails += 1;
+            if fails.is_power_of_two() {
+                common::info!("seg: photo dropped, the GPU run failed ({fails} in a row): {e}{}", if *fails >= 8 { "; the map no longer changes, restart it" } else { "" });
+            }
+        }
     }
 }
 
@@ -281,9 +298,11 @@ impl PcSeg {
         let th = std::thread::Builder::new().name("seg-gpu".into()).spawn(move || {
             crate::out::thread_role(crate::out::Role::Infer);
             common::prof::track_thread();
+            let mut fails = 0;
             for (id, tag, f, wh) in rx_in {
                 let mut raw = pool_w.lock().unwrap().1.pop().unwrap_or_default();
-                eng.run(&f, wh, &mut raw);
+                let r = eng.run(&f, wh, &mut raw);
+                close_run(r, &mut raw, &mut fails);
                 pool_w.lock().unwrap().0.push(f);
                 if tx_out.send((id, raw)).is_err() {
                     break;
@@ -353,6 +372,22 @@ mod tests {
     /// 상자(x1, y1, x2, y2) 를 꽉 채운 마스크 검출
     fn rect(x1: i32, y1: i32, x2: i32, y2: i32) -> Det {
         Det { cls: 0, score: 0.9, box_: [x1, y1, x2, y2], mask: vec![true; ((x2 - x1) * (y2 - y1)) as usize], id: 0 }
+    }
+
+    /// 실패한 장면은 앞 장면의 결과를 물려받지 않고 버려지며, 되는 장면이 오면 다시 센다
+    #[test]
+    fn a_failed_run_drops_only_its_photo() {
+        let mut raw = SegRaw { dets: vec![rect(0, 0, 2, 2)], ..Default::default() };
+        let mut fails = 0;
+        for n in 1..=3 {
+            close_run(Err("CUDA".into()), &mut raw, &mut fails);
+            assert!(raw.stopped && raw.dets.is_empty() && fails == n);
+        }
+        raw.dets.push(rect(0, 0, 2, 2));
+        close_run(Ok(true), &mut raw, &mut fails);
+        assert!(!raw.stopped && raw.dets.len() == 1 && fails == 0);
+        close_run(Ok(false), &mut raw, &mut fails);
+        assert!(raw.stopped && raw.dets.is_empty() && fails == 0);
     }
 
     #[test]

@@ -98,10 +98,17 @@ class Graph {
     reset();
     cudaGraph_t g;
     PAM_CUDA(cudaStreamBeginCapture(s.get(), cudaStreamCaptureModeThreadLocal));
-    work();
+    try {
+      work();
+    } catch (...) {  // 잡는 채로 두면 이 스트림의 다음 사진들도 모두 실패
+      if (cudaStreamEndCapture(s.get(), &g) == cudaSuccess && g) cudaGraphDestroy(g);
+      throw;
+    }
     PAM_CUDA(cudaStreamEndCapture(s.get(), &g));
-    PAM_CUDA(cudaGraphInstantiate(&exec_, g, 0));
+    const cudaError_t e = cudaGraphInstantiate(&exec_, g, 0);
     cudaGraphDestroy(g);
+    if (e != cudaSuccess) exec_ = nullptr;
+    PAM_CUDA(e);
   }
   void reset();
   cudaGraphExec_t exec_ = nullptr;

@@ -836,16 +836,17 @@ fn make_seg(path: &str, whole: bool) -> Box<dyn seg::Segmenter + Send> {
 /// 장면 하나를 분할: 검출과, 분할기가 함께 낸 물체 정체 특징(RADIO → SAM 3 은 같은 RADIO 의 dino_v3_7b · siglip2-g 머리).
 /// TUM · 장면 표 입력이 쓴다(스트림 입력은 분할 단계 스레드가 같은 일을 함). 특징을 버리면 정체 쪽이 공유 특징만 기다려 생김새 기록이 비고
 /// 옮겨짐 잇기 · 병합이 생김새 없이 돈다
-fn seg_frame(seg: &mut dyn seg::Segmenter, rgb: &[u8], w: usize, h: usize) -> (Vec<seg::Det>, Option<ident::Feat>) {
+fn seg_frame(seg: &mut dyn seg::Segmenter, rgb: &[u8], w: usize, h: usize) -> (Option<Vec<seg::Det>>, Option<ident::Feat>) {
     // 분할 대역(--seg-cache)은 남겨 둔 결과를 바로
     let mut look = None;
     if let Some(dets) = seg.direct(rgb, w, h, &mut look) {
-        return (dets, look);
+        return (Some(dets), look);
     }
     let (mut inp, mut raw) = std::mem::take(seg.scratch());
     seg::seg_pre(rgb, w, h, &mut inp);
     seg.infer(&inp, &mut raw);
-    let (dets, look) = (std::mem::take(&mut raw.dets), raw.look.take());
+    // 실패한 분할(stopped)은 분할하지 않은 장면
+    let (dets, look) = ((!std::mem::take(&mut raw.stopped)).then(|| std::mem::take(&mut raw.dets)), raw.look.take());
     *seg.scratch() = (inp, raw);
     (dets, look)
 }
@@ -1425,6 +1426,8 @@ impl Driver {
         j.dets = seg.direct(&j.sf.rgb, j.sf.w, j.sf.h, &mut j.bufs.1.look);
         if j.dets.is_none() {
             seg.infer(&j.bufs.0, &mut j.bufs.1);
+            // 실패한 분할은 "아무것도 없음"이 아니라 분할하지 않은 장면
+            j.do_seg = !std::mem::take(&mut j.bufs.1.stopped);
         }
         j.t[1] = c.elapsed().as_secs_f64();
     }
@@ -1642,7 +1645,6 @@ impl Driver {
             assert_eq!((dw as usize, dh as usize), (w, h));
             let c1 = Instant::now();
             let (dets, look) = seg_frame(seg_, &rgb, w, h);
-            let dets = Some(dets);
             let c2 = Instant::now();
             Some(Frame { t, p, r, rgb, w, h, depth, dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, grasp: None, own: vec![], look, again: Again::No })
         };
@@ -5471,9 +5473,26 @@ mod seg_frame_tests {
     fn seg_frame_keeps_the_segmenter_features() {
         let mut s = WithLook(Default::default());
         let (dets, look) = super::seg_frame(&mut s, &[0u8; 4 * 4 * 3], 4, 4);
-        assert_eq!(dets.len(), 1);
+        assert_eq!(dets.map(|d| d.len()), Some(1));
         assert!(look.is_some());
         assert!(s.0.1.look.is_none(), "다시 쓰는 버퍼에 특징을 남기지 않음");
+    }
+
+    /// 분할이 실패한 장면은 물체가 없는 장면이 아니라 분할하지 않은 장면이고, 다음 장면은 그대로 된다
+    #[test]
+    fn a_failed_segmentation_is_not_an_empty_scene() {
+        struct Fails(WithLook, bool);
+        impl Segmenter for Fails {
+            fn infer(&mut self, inp: &SegIn, raw: &mut SegRaw) {
+                if std::mem::take(&mut self.1) { raw.stopped = true } else { self.0.infer(inp, raw) }
+            }
+            fn scratch(&mut self) -> &mut (SegIn, SegRaw) {
+                self.0.scratch()
+            }
+        }
+        let mut s = Fails(WithLook(Default::default()), true);
+        let mut run = || super::seg_frame(&mut s, &[0u8; 4 * 4 * 3], 4, 4).0.map(|d| d.len());
+        assert_eq!((run(), run()), (None, Some(1)));
     }
 }
 

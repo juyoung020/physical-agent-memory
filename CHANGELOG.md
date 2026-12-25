@@ -10,6 +10,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - The viewer says when the connection is lost or the camera stopped, and dims the old map.
 - The simulated mass of toothpaste, scissors, pens, markers and five other things follows measured objects (`docs/sim.md`).
 - `pam-arm live --undo-reset` puts back the memory from before the last Reset; the last five are kept next to the memory folder.
+- 29 names for things of a desk, a bathroom and a tool box, among them `razor`: razors were named scissors, screwdriver or pliers (`docs/objects.md`).
 - `--seg sim:<ms>:<store>` also works with `--no-drop`: a recording's kept masks go through the map again on the CPU, with the same result each time (`docs/delay.md`).
 - `ondevice --delay-log` and `delaybench` measure how long after a stop of the arm its picture is on the map, and `--seg sim:<ms>` replays a recording in real time without a GPU (`docs/delay.md`).
 - `pick` in `pam-arm seq` tries the policy and grasps computed from the mesh in the physics while the arm is on its way, and uses the one that works most often: 70 of 95 objects end on the box instead of 42 (twin arm).
@@ -411,6 +412,10 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm rl bench --choose` judges the chosen grasp in worlds that did not take part in the choice (`docs/rl.md`).
 - `delaybench` counts a stop that never reached the map as the slowest one; it was left out, so a slower run could look faster (`docs/delay.md`).
 - `arm/gate.sh` fails a scene that has no baseline; it used to pass (`docs/gate.md`).
+- `pam-arm sweep` also looks at the desk under the resting hand, at a distance where the camera measures depth: a pen there was not on the map. Checked with the arm's geometry only, not on the real arm.
+- A tube of toothpaste no longer changes its name between `tube` and `toothpaste`: both are `toothpaste`.
+- The live map goes on when a photo has more than 256 masks (the best 256 are used) or its GPU run fails (that photo is dropped); it used to end.
+- Mesh sizes and distances in `pam-arm check` are measured on points spread evenly over the surface; they bunched up on the faces in the middle of the mesh.
 - Cables on the map no longer stop `pam-arm rl on pick` and `pam-arm seq`: they bend out of the way, so they are left out of the collision check and of the physics that chooses a grasp.
 - `push` in `pam-arm seq` may touch everything that lies in its way, not only the nearest object, so a tube with a cable over it can be pushed aside.
 - `pam-arm seq` knows how a thin-walled object such as a roll of tape hangs in the jaws even when the map draws its wall too thick, and no longer refuses free places because it would lean.

@@ -54,6 +54,7 @@ static const uint8_t* upload(sam3_ctx* c, const uint8_t* rgb, int w, int h) {
   const size_t n = size_t(w) * h * 3;
   if (n > c->cap) {
     if (c->rgb) cudaFree(c->rgb);
+    c->rgb = nullptr, c->cap = 0;
     S3_CUDA(cudaMalloc(&c->rgb, n));
     c->cap = n;
   }

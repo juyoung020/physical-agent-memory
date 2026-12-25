@@ -1448,9 +1448,12 @@ fn first_clear(robot: &Robot, check: &mut crate::rl::Check, s: &[f64; 6], ways: 
     best.map_or_else(|| (home_ways(), json!({})), |b| b.1)
 }
 
-/// 책상 훑기의 머무는 자세(틱)와 거기서 볼 사진 수: 앞쪽 나무 · 가운데 · 왼쪽 앞 · 왼쪽 끝. 2026-12-22 실물에서 고른 자리.
-/// 시간으로 정하면 GPU 를 나눠 쓸 때(한 장 3.2 초, 혼자면 1.8 초) 한 장씩만 보아 물체를 빠뜨린다(실물 2026-12-23: 8 개 가운데 3 개만). 모두 손목 돌림이 같고 팔 무게가 어깨 앞에 있다(LOOK_AHEAD)
-const SWEEP: [([f64; 5], usize); 4] = [
+/// 책상 훑기의 머무는 자세(틱)와 거기서 볼 사진 수: 팔 밑동 쪽 · 앞쪽 나무 · 가운데 · 왼쪽 앞 · 왼쪽 끝. 2026-12-22 실물에서 고른 자리.
+/// 시간으로 정하면 GPU 를 나눠 쓸 때(한 장 3.2 초, 혼자면 1.8 초) 한 장씩만 보아 물체를 빠뜨린다(실물 2026-12-23: 8 개 가운데 3 개만). 모두 손목 돌림이 같고 팔 무게가 어깨 앞에 있다(LOOK_AHEAD).
+/// 팔 밑동 쪽(x 90–150 mm)은 다른 자리에서 안 보이고 쉬는 자세에서는 깊이가 나오기에 너무 가깝다(실물 2026-12-25: 거기 놓인 펜이 지도에 없었다).
+/// 이 자리에서만 보이므로 지도가 물체를 화면에 내는 사진 수(ondevice SHOW_OBS)를 여기서 다 채운다
+const SWEEP: [([f64; 5], usize); 5] = [
+    ([2000.0, 1500.0, 2300.0, 3050.0, 1004.0], 5),
     ([2150.0, 1550.0, 2100.0, 3000.0, 1004.0], 2),
     ([1783.0, 1703.0, 1921.0, 3108.0, 1004.0], 2),
     ([1565.0, 1982.0, 1706.0, 3002.0, 1004.0], 3),
@@ -1815,8 +1818,28 @@ mod tests {
         for (n, q) in w.iter().filter(|x| x.0 == "stop") {
             assert!(robot.gravity_signed(&model_q(&robot, q), &[])[1] >= LOOK_AHEAD, "{n} {q:?}");
         }
+        // 손목을 더 굽히거나 돌리면 카메라 선이 걸린다
+        assert!(w.iter().all(|(_, q)| q[3] <= 3300.0 && q[4] <= 3300.0));
         let t = timed(&REST, &w).last().unwrap().0;
         assert!(t < 15.0, "{t}");
+    }
+
+    /// 쉬는 집게 밑(실물 2026-12-25 의 펜 자리)이 깊이가 나오는 거리에서 화면 안에 온다. 쉬는 자세에서는 너무 가깝다
+    #[test]
+    fn the_sweep_sees_the_desk_under_the_resting_hand() {
+        let mut robot = kin::load(&crate::calib::real_xml()).unwrap();
+        robot.apply_calib(&crate::calib::default_path()).unwrap();
+        let robot = robot.in_model();
+        let intr = robot.intrinsics(640, 480);
+        let far = |q: &[f64; 6], x: f64, y: f64| {
+            let p = intr.project(&robot.camera(&model_q(&robot, q)), [x, y, kin::DESK_Z + 0.01]);
+            p.filter(|(u, v, _)| (15.0..625.0).contains(u) && (15.0..465.0).contains(v)).map_or(0.0, |p| p.2)
+        };
+        for (x, y) in [(0.122, 0.020), (0.127, -0.015), (0.132, -0.053), (0.10, 0.0), (0.16, 0.0)] {
+            let d = sweep_ways(&REST).iter().filter(|w| w.0 == "stop").map(|w| far(&w.1, x, y)).fold(0.0, f64::max);
+            assert!((0.2..0.45).contains(&d), "({x}, {y}): {d}");
+            assert!(far(&REST, x, y) < 0.18);
+        }
     }
 
     #[test]

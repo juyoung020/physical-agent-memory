@@ -38,6 +38,8 @@ impl CachedSeg {
         let (mut inp, mut raw) = std::mem::take(m.scratch());
         crate::seg::seg_pre(rgb, w, h, &mut inp);
         m.infer(&inp, &mut raw);
+        // 실패한 장면을 "물체 없음"으로 남기면 다음 재생이 모두 그것을 읽는다
+        assert!(!raw.stopped, "--seg-cache: the segmentation of a photo failed, nothing was stored for it");
         let (dets, f) = (std::mem::take(&mut raw.dets), raw.look.take());
         *m.scratch() = (inp, raw);
         (dets, f)

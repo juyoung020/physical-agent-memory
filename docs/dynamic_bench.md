@@ -106,7 +106,7 @@ The same three sequences on the real desk, at desk scale.
 ### Recording
 
 1. Start the servers (`pam-arm servo <port>`, `pam-arm camera`) with a current `arm/calib/so101.json`.
-2. Every lap of every sequence is `target/release/pam-arm sweep --go`: from rest, four fixed places to look from, back to rest
+2. Every lap of every sequence is `target/release/pam-arm sweep --go`: from rest, five fixed places to look from, back to rest
    ([agent-cli.md](agent-cli.md#sweep-the-desk-real-arm)). The recordings made before 2026-12-23 used an older route
    (a 3 × 5 grid there and back, 106 s); compare laps of one route only.
 3. Record the stream of each sequence to a file:

@@ -38,7 +38,7 @@ Shape from points above the desk (more than 4 mm up):
 pam-arm sweep [--mem <memory folder>] [--arm host:port] [--go]
 ```
 
-The arm looks over the desk from four fixed places and goes back to rest with the torque off. Use it after the map was cleared, or when things were moved by hand. **Without `--go` it only checks the way for collisions** against the desk and the objects on the map (on an empty map, against the desk alone).
+The arm looks over the desk from five fixed places and goes back to rest with the torque off. Use it after the map was cleared, or when things were moved by hand. **Without `--go` it only checks the way for collisions** against the desk and the objects on the map (on an empty map, against the desk alone).
 
 ```
 $ pam-arm sweep --go
@@ -46,7 +46,7 @@ $ pam-arm sweep --go
  "objects":[{"object":"O0 toothpaste","place_mm":[274,-60]},{"object":"O7 tube","place_mm":[280,97]}, …]}
 ```
 
-`objects` is the live map after the sweep. The arm stays at each place until the map has taken two or three photos there, so a slow or just started map makes the sweep longer, not poorer (this run had another job on the GPU, 3.2 s a photo; with the GPU to itself a photo takes 1.8 s). An object is on the map only after several photos: far things such as the white tape at (341, 311) can need a second sweep. A failure has `stage`, `why` and `next`, as with `move`. The four places cover the desk within the arm's reach from the wood in front (y −120) to the far left (y 330); what lies outside is not looked at.
+`objects` is the live map after the sweep. The arm stays at each place until the map has taken two to five photos there, so a slow or just started map makes the sweep longer, not poorer (28 s with the GPU to itself, 1.8 s a photo; this run: 42 s with another job on the GPU, 3.2 s a photo). An object is on the map only after several photos: far things such as the white tape at (341, 311) can need a second sweep. A failure has `stage`, `why` and `next`, as with `move`. The first of them looks at the desk under the resting hand, which no other place shows and where the resting camera is too near to measure depth; it takes five photos. The others cover the desk within the arm's reach from the wood in front (y −120) to the far left (y 330); what lies outside is not looked at.
 
 ## Look at one object again (real arm)
 

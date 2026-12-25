@@ -92,6 +92,8 @@ static STRUCT_VOCAB: std::sync::OnceLock<(Vec<String>, Vec<f32>)> = std::sync::O
 static NAMES: Lanes<std::sync::Mutex<Option<std::collections::HashMap<u32, std::sync::Arc<Vec<f32>>>>>> = Lanes([const { std::sync::Mutex::new(None) }; LANES]);
 /// 이름마다 흔한 크기(vocab/sizes.txt): 가장 긴 변 [lo, hi] m, 있으면 높이 / 가로 상한
 static SIZES: std::sync::OnceLock<Vec<Option<Size>>> = std::sync::OnceLock::new();
+/// 이름마다 대신 쓸 이름의 차례(같은 물건의 다른 이름, sizes.txt 의 `<이름> = <이름>`)
+static ALIAS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Size {
@@ -171,11 +173,24 @@ pub fn parse_sizes(text: &str, names: &[String]) -> Vec<Option<Size>> {
     names.iter().map(|n| m.get(n).copied()).collect()
 }
 
-/// 이름마다 흔한 크기 파일(sizes.txt)을 읽어 둔다(없으면 크기 없이 사진만으로)
+/// sizes.txt 의 `<이름> = <이름>` 줄: 앞의 것은 뒤의 것의 다른 이름. 이름표 차례로 그 이름이 쓰일 이름의 차례(줄이 없거나 표에 없으면 자기)
+pub fn parse_alias(text: &str, names: &[String]) -> Vec<usize> {
+    let at = |n: &str| names.iter().position(|x| x == n.trim());
+    let mut a: Vec<usize> = (0..names.len()).collect();
+    for (x, y) in text.lines().filter_map(|l| l.split('#').next()?.split_once('=')) {
+        if let (Some(i), Some(j)) = (at(x), at(y)) {
+            a[i] = a[j];
+        }
+    }
+    a
+}
+
+/// 이름마다 흔한 크기와 같은 물건의 다른 이름 파일(sizes.txt)을 읽어 둔다(없으면 크기 없이 사진만으로)
 pub fn load_sizes(path: &Path) {
     let Some((names, _)) = VOCAB.get() else { return };
-    let s = std::fs::read_to_string(path).map(|t| parse_sizes(&t, names)).unwrap_or_default();
-    let _ = SIZES.set(s);
+    let t = std::fs::read_to_string(path).unwrap_or_default();
+    let _ = SIZES.set(parse_sizes(&t, names));
+    let _ = ALIAS.set(parse_alias(&t, names));
 }
 /// 물체 번호 → 구조물 낱말(벽 · 바닥 · 천장 면이면)
 static STRUCTS: Lanes<std::sync::Mutex<Option<std::collections::HashMap<u32, &'static str>>>> = Lanes([const { std::sync::Mutex::new(None) }; LANES]);
@@ -239,10 +254,10 @@ fn cosines(vecs: &[f32], e: &[f32]) -> Vec<f32> {
 }
 
 /// 가장 닮은 이름과 그 몫: 코사인에서 크기 감점(SIZE_W × ln 배율, sizes 가 있고 ext 가 주어질 때)을 뺀 값으로 고르고, 몫은 이름 전체에 대한
-/// softmax(SCALE · 그 값). 1 등과 2 등의 차가 NAME_MARGIN 보다 작으면(두 이름 사이에서 갈팡질팡) 몫을 0 으로.
+/// softmax(SCALE · 그 값). 같은 물건의 두 이름(alias, [`parse_alias`])은 겨루지 않고 높은 쪽 값으로 한 이름이 된다. 1 등과 2 등의 차가 NAME_MARGIN 보다 작으면(두 이름 사이에서 갈팡질팡) 몫을 0 으로.
 /// was: 지금 붙어 있는 이름(차례)과 바꾸는 데 드는 코사인 차. ext: 잰 상자와 키의 위쪽 한도([`Size::penalty`]). 답: (이름 차례, 몫)
-fn pick_name(cos: &[f32], sizes: &[Option<Size>], ext: Option<(&[f64; 3], f64)>, was: Option<(usize, f32)>) -> Option<(usize, f32)> {
-    let l: Vec<f32> = cos
+fn pick_name(cos: &[f32], sizes: &[Option<Size>], alias: &[usize], ext: Option<(&[f64; 3], f64)>, was: Option<(usize, f32)>) -> Option<(usize, f32)> {
+    let mut l: Vec<f32> = cos
         .iter()
         .enumerate()
         .map(|(i, c)| {
@@ -253,6 +268,9 @@ fn pick_name(cos: &[f32], sizes: &[Option<Size>], ext: Option<(&[f64; 3], f64)>,
             scale() * (c - pen)
         })
         .collect();
+    for (i, &a) in alias.iter().enumerate().take(l.len()).filter(|(i, a)| *i != **a) {
+        l[a] = l[a].max(std::mem::replace(&mut l[i], f32::NEG_INFINITY));
+    }
     let (top, m) = l.iter().cloned().enumerate().max_by(|a, b| a.1.total_cmp(&b.1))?;
     let i = was.filter(|&(w, lead)| w < l.len() && (m - l[w]) / scale() < lead).map_or(top, |w| w.0);
     let second = l.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, x)| *x).fold(f32::NEG_INFINITY, f32::max);
@@ -264,7 +282,7 @@ fn pick_name(cos: &[f32], sizes: &[Option<Size>], ext: Option<(&[f64; 3], f64)>,
 /// 사진 벡터(길이 1)가 가장 닮은 이름과 그 몫(크기 없이)
 #[cfg(test)]
 fn look_name(names: &[String], vecs: &[f32], e: &[f32]) -> Option<(String, f32)> {
-    pick_name(&cosines(vecs, e), &[], None, None).map(|(i, p)| (names[i].clone(), p))
+    pick_name(&cosines(vecs, e), &[], &[], None, None).map(|(i, p)| (names[i].clone(), p))
 }
 
 /// 물체 번호 → 지금 붙어 있는 이름(이름표 차례)
@@ -286,7 +304,7 @@ pub fn name(id: u32, ext: &[f64; 3], top: f64) -> Option<(String, f32)> {
     let n = NCOUNT.lock().unwrap().as_ref().and_then(|c| c.get(&id).copied()).unwrap_or(1).max(1);
     let mut given = GIVEN.lock().unwrap();
     let given = given.get_or_insert_with(Default::default);
-    let (i, p) = pick_name(&cos, SIZES.get().map_or(&[], |v| v.as_slice()), Some((ext, tall)), given.get(&id).map(|&i| (i, VIEW_SD / (n as f32).sqrt())))?;
+    let (i, p) = pick_name(&cos, SIZES.get().map_or(&[], |v| v.as_slice()), ALIAS.get().map_or(&[], |v| v.as_slice()), Some((ext, tall)), given.get(&id).map(|&i| (i, VIEW_SD / (n as f32).sqrt())))?;
     given.insert(id, i);
     Some((names[i].clone(), p))
 }
@@ -878,13 +896,43 @@ mod tests {
         // 머그(12 × 11 × 9 cm): 사진은 양동이 · 그릇 쪽이어도 크기로 컵
         let mug = [0.12, 0.11, 0.09];
         let cos = [0.12, 0.10, 0.115, 0.0, 0.0];
-        assert_eq!(names[pick_name(&cos, &sizes, Some((&mug, 0.0)), None).unwrap().0], "cup");
-        assert_eq!(names[pick_name(&cos, &sizes, None, None).unwrap().0], "bucket");
+        assert_eq!(names[pick_name(&cos, &sizes, &[], Some((&mug, 0.0)), None).unwrap().0], "cup");
+        assert_eq!(names[pick_name(&cos, &sizes, &[], None, None).unwrap().0], "bucket");
         // 긴 변 4 cm 짜리: 봉투(10 cm 이상)가 아니라 상자
         let cos = [0.0, 0.0, 0.0, 0.095, 0.085];
-        assert_eq!(names[pick_name(&cos, &sizes, Some((&[0.03, 0.02, 0.04], 0.0)), None).unwrap().0], "box");
+        assert_eq!(names[pick_name(&cos, &sizes, &[], Some((&[0.03, 0.02, 0.04], 0.0)), None).unwrap().0], "box");
         // 맞는 크기면 감점 없음
         assert_eq!(sizes[1].unwrap().penalty(&[0.1, 0.08, 0.1], 0.0), 0.0);
+    }
+
+    /// 같은 물건의 두 이름은 서로 겨루지 않는다: 거의 같은 두 값이 몫을 0 으로 만들지도, 이름을 번갈아 바꾸지도 않는다(실물 치약: toothpaste 0.119 · tube 0.118)
+    #[test]
+    fn two_names_of_one_thing_do_not_compete() {
+        let names: Vec<String> = ["toothpaste", "tube", "bottle"].iter().map(|s| s.to_string()).collect();
+        let alias = parse_alias("# 주석\ntoothpaste 0.05 0.22\ntube = toothpaste\nnone = bottle\n", &names);
+        assert_eq!(alias, [0, 0, 2]);
+        let ask = |cos: [f32; 3], alias: &[usize]| pick_name(&cos, &[], alias, None, None).unwrap();
+        assert_eq!(ask([0.119, 0.118, 0.038], &[]), (0, 0.0));
+        for cos in [[0.119, 0.118, 0.038], [0.117, 0.119, 0.038]] {
+            let (i, p) = ask(cos, &alias);
+            assert!(i == 0 && p > 0.99, "{i} {p}");
+        }
+        assert_eq!(ask([0.03, 0.04, 0.09], &alias).0, 2);
+    }
+
+    /// 저장소의 크기 표가 이름표와 맞는다: 모든 줄의 이름이 이름표에 있고, 모든 이름에 크기나 대신 쓸 이름이 있고, 글 벡터 파일의 차례가 이름표와 같다
+    #[test]
+    fn the_name_table_and_its_sizes_agree() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vocab");
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+        let names: Vec<String> = read("indoor.txt").lines().filter(|l| !l.trim().is_empty()).map(|l| l.split(':').next().unwrap().trim().to_string()).collect();
+        assert_eq!(read_voc(dir.join("siglip2-g/indoor.voc").to_str().unwrap(), "").0, names);
+        let text = read("sizes.txt");
+        let (sizes, alias) = (parse_sizes(&text, &names), parse_alias(&text, &names));
+        let lines = text.lines().filter(|l| !l.split('#').next().unwrap().trim().is_empty()).count();
+        assert_eq!(sizes.iter().flatten().count() + alias.iter().enumerate().filter(|(i, a)| i != *a).count(), lines, "이름표에 없는 줄");
+        let bare: Vec<&String> = names.iter().enumerate().filter(|(i, _)| sizes[alias[*i]].is_none()).map(|x| x.1).collect();
+        assert!(bare.is_empty(), "크기가 없는 이름 {bare:?}");
     }
 
     #[test]
@@ -895,19 +943,19 @@ mod tests {
         let sizes = parse_sizes("tape 0.04 0.16 h>0.25\npaper 0.03 0.5\n", &names);
         assert_eq!(sizes[0].unwrap().tall, Some(0.25));
         let cos = [0.102, 0.044];
-        assert_eq!(names[pick_name(&cos, &sizes, Some((&[0.058, 0.065, 0.010], 0.0)), None).unwrap().0], "paper");
-        assert_eq!(names[pick_name(&cos, &sizes, Some((&[0.078, 0.079, 0.048], 0.0)), None).unwrap().0], "tape");
-        assert_eq!(names[pick_name(&cos, &sizes, Some((&[0.033, 0.033, 0.008], 0.0)), None).unwrap().0], "tape");
+        assert_eq!(names[pick_name(&cos, &sizes, &[], Some((&[0.058, 0.065, 0.010], 0.0)), None).unwrap().0], "paper");
+        assert_eq!(names[pick_name(&cos, &sizes, &[], Some((&[0.078, 0.079, 0.048], 0.0)), None).unwrap().0], "tape");
+        assert_eq!(names[pick_name(&cos, &sizes, &[], Some((&[0.033, 0.033, 0.008], 0.0)), None).unwrap().0], "tape");
         // 실물 name_1225 O2: 위에서만 본 롤은 본 점이 윗테 1 cm 뿐(60 × 92 × 10)이지만 꼭대기는 책상 위 48 mm. 종이의 꼭대기는 책상 가까이
-        assert_eq!(names[pick_name(&[0.113, 0.033], &sizes, Some((&[0.060, 0.092, 0.010], 0.048)), None).unwrap().0], "tape");
-        assert_eq!(names[pick_name(&cos, &sizes, Some((&[0.058, 0.065, 0.010], 0.011)), None).unwrap().0], "paper");
-        assert_eq!(names[pick_name(&cos, &sizes, Some((&[0.058, 0.065, 0.010], f64::NAN)), None).unwrap().0], "paper");
+        assert_eq!(names[pick_name(&[0.113, 0.033], &sizes, &[], Some((&[0.060, 0.092, 0.010], 0.048)), None).unwrap().0], "tape");
+        assert_eq!(names[pick_name(&cos, &sizes, &[], Some((&[0.058, 0.065, 0.010], 0.011)), None).unwrap().0], "paper");
+        assert_eq!(names[pick_name(&cos, &sizes, &[], Some((&[0.058, 0.065, 0.010], f64::NAN)), None).unwrap().0], "paper");
     }
 
     /// 붙은 이름은 새 이름이 드는 차(사진이 많을수록 작다)보다 앞서야 바뀐다. 뚜렷이 틀렸으면 바로 바뀐다
     #[test]
     fn a_given_name_changes_only_for_a_clear_lead() {
-        let ask = |b: f32, lead: f32| pick_name(&[0.100, b, 0.0], &[], None, Some((0, lead))).unwrap();
+        let ask = |b: f32, lead: f32| pick_name(&[0.100, b, 0.0], &[], &[], None, Some((0, lead))).unwrap();
         assert_eq!(ask(0.102, 0.003), (0, 0.0));
         assert_eq!(ask(0.102, 0.001).0, 1);
         let (i, p) = ask(0.140, 0.011);

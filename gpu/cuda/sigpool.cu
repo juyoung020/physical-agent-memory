@@ -149,12 +149,23 @@ float* up(const float* h, size_t n) {
     cudaMemcpy(d, h, n * 4, cudaMemcpyHostToDevice);
     return d;
 }
+// 장치 자리를 n 바이트로 다시 잡는다. 못 잡으면 비워 둔다(풀린 주소를 들고 있지 않게)
 template <class P>
-void grow(P*& p, int& cap, int need, size_t per) {
-    if (need <= cap) return;
+bool renew(P*& p, size_t n) {
     if (p) cudaFree(p);
-    cudaMalloc(&p, size_t(need) * per);
+    p = nullptr;
+    if (cudaMalloc(&p, n) == cudaSuccess) return true;
+    p = nullptr;
+    return false;
+}
+// 자리가 need 보다 작으면 다시 잡는다(all: 이 자리를 쓰는 버퍼를 모두 renew). 하나라도 못 잡으면 cap = 0 이라 다음 장면이 처음부터 다시 잡는다
+template <class F>
+bool grow(int& cap, int need, F all) {
+    if (need <= cap) return true;
+    cap = 0;
+    if (!all(size_t(need))) return false;
     cap = need;
+    return true;
 }
 int fail(PamSig* s, const char* m) {
     s->err = m;
@@ -184,24 +195,13 @@ const char* pam_sig_error(PamSig* s) { return s->err.c_str(); }
 int pam_sig_run(PamSig* s, const float* x, int np, int M, const int* off, const int* idx, const float* cw, float* out) {
     if (M <= 0) return 0;
     const int ni = off[M];
-    grow(s->L, s->cap_np, np, size_t(NH) * 4);
-    if (M > s->cap_m) {
-        for (float** p : {&s->X, &s->att, &s->o, &s->n, &s->h, &s->y}) {
-            if (*p) cudaFree(*p);
-        }
-        int* o = s->off;
-        if (o) cudaFree(o);
-        cudaMalloc(&s->X, size_t(M) * NH * D * 4), cudaMalloc(&s->att, size_t(M) * D * 4), cudaMalloc(&s->o, size_t(M) * D * 4);
-        cudaMalloc(&s->n, size_t(M) * D * 4), cudaMalloc(&s->h, size_t(M) * FF * 4), cudaMalloc(&s->y, size_t(M) * D * 4);
-        cudaMalloc(&s->off, size_t(M + 1) * 4);
-        s->cap_m = M;
-    }
-    if (ni > s->cap_i) {
-        if (s->idx) cudaFree(s->idx);
-        if (s->cw) cudaFree(s->cw);
-        cudaMalloc(&s->idx, size_t(ni) * 4), cudaMalloc(&s->cw, size_t(ni) * 4);
-        s->cap_i = ni;
-    }
+    const bool room = grow(s->cap_np, np, [&](size_t n) { return renew(s->L, n * NH * 4); }) &&
+        grow(s->cap_m, M, [&](size_t n) {
+            return renew(s->X, n * NH * D * 4) && renew(s->att, n * D * 4) && renew(s->o, n * D * 4) && renew(s->n, n * D * 4) && renew(s->h, n * FF * 4) &&
+                renew(s->y, n * D * 4) && renew(s->off, (n + 1) * 4);
+        }) &&
+        grow(s->cap_i, ni, [&](size_t n) { return renew(s->idx, n * 4) && renew(s->cw, n * 4); });
+    if (!room) return fail(s, "out of GPU memory");
     cudaMemcpyAsync(s->off, off, size_t(M + 1) * 4, cudaMemcpyHostToDevice, s->st);
     cudaMemcpyAsync(s->idx, idx, size_t(ni) * 4, cudaMemcpyHostToDevice, s->st);
     cudaMemcpyAsync(s->cw, cw, size_t(ni) * 4, cudaMemcpyHostToDevice, s->st);

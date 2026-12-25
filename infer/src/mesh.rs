@@ -367,8 +367,9 @@ pub fn sample(m: &Mesh, n: usize) -> Vec<[f32; 3]> {
     }
     (0..n)
         .map(|_| {
-            let i = cum.partition_point(|&c| c < rnd() * s).min(m.t.len() - 1);
-            let t = m.t[i];
+            // 난수는 표본마다 하나: 비교마다 새로 뽑으면 목록 가운데 면으로 몰린다
+            let u = rnd() * s;
+            let t = m.t[cum.partition_point(|&c| c < u).min(m.t.len() - 1)];
             let (r1, r2) = (rnd().sqrt() as f32, rnd() as f32);
             let (a, b, c) = (m.v[t[0] as usize], m.v[t[1] as usize], m.v[t[2] as usize]);
             [0, 1, 2].map(|k| a[k] * (1.0 - r1) + b[k] * (r1 * (1.0 - r2)) + c[k] * (r1 * r2))
@@ -1671,6 +1672,27 @@ fn split_creases(v: &mut Vec<[f32; 3]>, t: &mut [[u32; 3]], deg: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 넓이 1 : 3 이 번갈아 놓인 세모 1000 개: 목록의 열 토막마다 1/10, 큰 것이 3/4 뽑힌다
+    #[test]
+    fn samples_are_even_over_the_area() {
+        let (mut v, mut t) = (vec![], vec![]);
+        for i in 0..1000u32 {
+            let (x, h) = (i as f32, if i % 2 == 0 { 1.0 } else { 3.0 });
+            v.extend([[x, 0.0, 0.0], [x + 0.9, 0.0, 0.0], [x, h, 0.0]]);
+            t.push([3 * i, 3 * i + 1, 3 * i + 2]);
+        }
+        let n = 50_000;
+        let p = sample(&Mesh { c: vec![[0; 3]; v.len()], v, t }, n);
+        let (mut tenth, mut big) = ([0usize; 10], 0);
+        for q in &p {
+            tenth[(q[0] / 100.0) as usize] += 1;
+            big += (q[0] as usize % 2 == 1) as usize;
+        }
+        let share = |k: usize| k as f64 / n as f64;
+        assert!(tenth.iter().all(|&k| (share(k) - 0.1).abs() < 0.01), "{tenth:?}");
+        assert!((share(big) - 0.75).abs() < 0.01, "{}", share(big));
+    }
 
     #[test]
     fn only_round_open_vessels_are_revolved() {

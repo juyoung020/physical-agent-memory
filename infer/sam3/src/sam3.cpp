@@ -673,7 +673,11 @@ bool Sam3::everything(const float* feat, int w, int h, const AmgOpts& a, std::ve
     }
     if (!dup) keep.push_back(&c);
   }
-  S3_CHECK(int(keep.size()) <= max_out_, "everything: %d masks after NMS (max %d)", int(keep.size()), max_out_);
+  // 점수 큰 순이니 자리(lr_)를 넘는 것은 점수가 가장 낮은 것들
+  if (int(keep.size()) > max_out_) {
+    fprintf(stderr, "sam3: %d masks in one photo, the best %d are used\n", int(keep.size()), max_out_);
+    keep.resize(max_out_);
+  }
   // 남은 마스크의 로짓: 남은 점만 다시 디코드(점마다 디코더는 다른 점과 따로 = 같은 값). 후보 로짓을 다 들고 있지 않아도 됨
   for (size_t i0 = 0; i0 < keep.size(); i0 += B) {
     const int b = int(std::min<size_t>(B, keep.size() - i0));

@@ -89,3 +89,34 @@ impl Drop for SigPool {
         unsafe { pam_sig_destroy(self.raw) }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" {
+        fn cudaMalloc(p: *mut *mut f32, n: usize) -> i32;
+        fn cudaMemset(p: *mut f32, v: i32, n: usize) -> i32;
+        fn cudaFree(p: *mut f32) -> i32;
+    }
+
+    /// GPU 메모리가 모자란 장면은 오류로 끝나고 다음 장면은 다시 된다: cargo test -p pam-gpu -- --ignored sigpool
+    #[test]
+    #[ignore]
+    fn a_scene_that_does_not_fit_fails_alone() {
+        let z = |n: usize| vec![0f32; n];
+        let (kq, dd, d, fd, ff) = (z(NH * D), z(D * D), vec![1f32; D], z(FF * D), z(FF));
+        let mut p = SigPool::new(&Weights { kq: &kq, wv: &dd, bv: &d, wo: &dd, bo: &d, lnw: &d, lnb: &d, w1: &fd, b1: &ff, w2: &fd, b2: &d }).unwrap();
+        let mut x = std::ptr::null_mut();
+        unsafe {
+            assert_eq!((cudaMalloc(&mut x, 4 * D * 4), cudaMemset(x, 0, 4 * D * 4)), (0, 0));
+        }
+        let two = vec![vec![(0, 1.0)], vec![(3, 0.5)]];
+        let first = p.run(x, 4, &two).unwrap();
+        // 마스크 30 만 개의 가중 평균은 29 GB
+        assert!(p.run(x, 4, &vec![vec![(1, 1.0)]; 300_000]).unwrap_err().contains("memory"));
+        assert_eq!(p.run(x, 4, &two).unwrap(), first);
+        assert_eq!(first[0].as_ref().unwrap()[0], 2.0);
+        unsafe { cudaFree(x) };
+    }
+}
