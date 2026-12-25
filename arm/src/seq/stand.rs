@@ -14,6 +14,8 @@ use std::sync::Mutex;
 
 /// 되풀이한 집게가 실제와 이만큼(틱) 안이어야 같은 데를 문 것이다
 const SAME_JAW: f64 = 40.0;
+/// 지도는 테이프 벽처럼 얇은 것을 실제보다 두껍게 그린다: 되풀이한 집게가 실제보다 이만큼(틱) 더 벌어져 있어도 같은 데를 문 것이다
+const THICK: f64 = 150.0;
 /// 이만큼(m) 넘게 들려야 든 것이다
 const UP: f64 = 0.02;
 /// 지도의 자리에서 못 들면 물체를 이만큼(m, rad) 옮기고 돌려 가며 다시: 지도는 10 mm 쯤 틀린다
@@ -230,7 +232,7 @@ impl Lab {
         let last = rows.last()?;
         let end = last.t + SETTLE;
         p.to(end);
-        let ok = p.ps.rise(self.who) > UP && p.ps.arm_touch().iter().any(|t| t.0 == self.who) && (p.jaw(&self.zero) - last.read[5]).abs() < SAME_JAW;
+        let ok = p.ps.rise(self.who) > UP && p.ps.arm_touch().iter().any(|t| t.0 == self.who) && (-SAME_JAW..THICK).contains(&(p.jaw(&self.zero) - last.read[5]));
         let (r, t) = p.went(self.who);
         // 옮겨 놓은 것까지가 지도의 자리에서 간 변환
         let (r, t) = match shift {
