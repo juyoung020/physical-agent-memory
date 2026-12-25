@@ -1,0 +1,6 @@
+# 테이프 롤을 5 cm 위에서 놓는다
+ring 0.25 0.08 0.092 0.049 0.008 235 235 230 0 tape
+round tape ring
+lift 80
+take tape 0 -42 38 90 8
+put 260 -90 50 0

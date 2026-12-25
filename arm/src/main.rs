@@ -38,6 +38,7 @@ mod moved;
 mod carried;
 mod objbench;
 mod phys;
+mod posebench;
 mod quality;
 mod look;
 mod rl;
@@ -77,7 +78,7 @@ struct Args {
 }
 
 /// 제 도움말이 따로 있는 명령
-const HELPS: [&str; 10] = ["drive", "move", "rest", "sweep", "touch", "grip-cal", "look", "rl", "seq", "live"];
+const HELPS: [&str; 11] = ["posebench", "drive", "move", "rest", "sweep", "touch", "grip-cal", "look", "rl", "seq", "live"];
 /// 도움말만 물었나: 제 도움말이 없는 명령에 --help 를 붙이면 servo 는 그것을 포트로 받고 camera · scan · view 는 그대로 켜졌다
 fn asks_help(v: &[String]) -> bool {
     v.iter().any(|a| a == "--help" || a == "-h") && !v.first().is_some_and(|c| HELPS.contains(&c.as_str()))
@@ -92,6 +93,7 @@ fn usage() -> ! {
          pam-arm check <장면> <기억 폴더> [--floor-z m] [--dets <검출 기록>]
          pam-arm bench <장면.txt> <기억 폴더> [--floor-z m]   (물체 기억 벤치: IoU · P/R/F1 · mAP · 위치 AP · 크기 %)
          pam-arm movebench <계획.txt> [--map off|on] [--dry]   (팔이 직접 물체를 옮기고 지도를 채점)
+         pam-arm posebench [<장면.txt>...] [--worlds <n>] [--save <폴더>] [--moved <폴더>] [--out <json>]   (집고 옮기고 놓는 동안 지도가 말하는 자세를 정답과 견줌, docs/posebench.md)
          pam-arm moved <대본 장면> <기억 폴더> [<끝 장면>]
          pam-arm carried <녹화.mmf> <기억 폴더>... [--json <파일>]   (팔이 옮긴 물체마다 지도의 자리 · 높이 · 유령 · 번호 · 이름)
          pam-arm depth-bench <폴더>... [--depth <공급자>] [--every N] [--note 글]
@@ -287,6 +289,11 @@ fn main() {
     // pam-arm carried <녹화.mmf> <기억 폴더>...: 팔이 옮긴 물체마다 지도의 자리 · 높이 · 유령 · 번호 · 이름을 녹화의 깊이와 견줌(carried.rs)
     if v.first().map(String::as_str) == Some("carried") {
         carried::run(&v).unwrap_or_else(|e| fail(&e));
+        return;
+    }
+    // pam-arm posebench: 옮긴 물체의 자세를 처음부터 끝까지 정답과 견줌(posebench.rs)
+    if v.first().map(String::as_str) == Some("posebench") {
+        posebench::run(&v).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm movebench <계획.txt> [--map off|on]: 팔이 직접 물체를 옮기고 그 앞뒤 지도를 채점(movebench.rs)

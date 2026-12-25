@@ -14,6 +14,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `mesh-gauge <memory folder>...` measures the wall thickness, hole and size of every object surface on the map, and `pam-arm check` compares the wall and the hole with the true object (`docs/shape.md`).
 - The arm stream can say where a physics engine has moved objects (`moved` in each frame), and the map and the viewer follow it: the object in the hand, one that falls over after the release, and neighbours that are pushed (`docs/objects.md`).
 - `ondevice --same-map` uses the object numbers in a recorded stream when `--out` holds the memory it was recorded with.
+- `pam-arm posebench` measures how far the pose the map gives an object is from the true one while the arm grasps, carries and puts it down, in simulated takes that differ from the map as the real desk does (`docs/posebench.md`).
+- Scene files take `ring` lines: a roll of tape without a mesh file.
 - `--seg sim:<ms>:<store>` also works with `--no-drop`: a recording's kept masks go through the map again on the CPU, with the same result each time (`docs/delay.md`).
 - `ondevice --delay-log` and `delaybench` measure how long after a stop of the arm its picture is on the map, and `--seg sim:<ms>` replays a recording in real time without a GPU (`docs/delay.md`).
 - `pick` in `pam-arm seq` tries the policy and grasps computed from the mesh in the physics while the arm is on its way, and uses the one that works most often: 70 of 95 objects end on the box instead of 42 (twin arm).

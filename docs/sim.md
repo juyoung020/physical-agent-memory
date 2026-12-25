@@ -14,6 +14,7 @@ mesh <folder> x y yaw [scale] [z]
 box x y yaw lx ly lz r g b [z] [name]   a one-colour box (phone, paper, pen), size in m, colour 0–255, name `box` unless given
 cyl x y yaw len w h r g b [z] [name]    a one-colour lying elliptic cylinder (axis along yaw, cross-section w × h), name `cylinder` unless given
 cup x y d h wall r g b [z] [name]       a one-colour upright hollow cylinder open at the top (outer diameter d, wall and bottom `wall` thick): an upturned bottle cap, a cup; name `cup` unless given. Its physics shape is 24 wall pieces and a bottom disc given directly (the 2 mm decomposition grid would fill a thin wall)
+ring x y d h wall r g b [z] [name]      the same without the bottom: a roll of tape; name `ring` unless given
 fixed x y yaw lx ly lz r g b [z] [name] a box that is part of the desk and never moves (a cabinet, a button's base), name `fixed` unless given
 slide x y yaw lx ly lz r g b z name  ax ay az range friction spring
                                a box on a straight slide (a drawer, a button): from where it is drawn it moves along the axis (arm frame) by at
@@ -59,6 +60,7 @@ Frames count from 0 in the first sweep; the stream time of frame k is k × 0.1 s
 | `arm/scenes/drawer_low.txt` · `_mid` · `_high` | a drawer with a handle in a cabinet, friction 0.5 · 1.5 · 3 N ([below](#drawers-and-buttons)) | `grid` |
 | `arm/scenes/drawer_yaw.txt` | `drawer_mid` turned by 25°: it opens along the turned axis | `grid` |
 | `arm/scenes/button_soft.txt` · `_mid` · `_stiff` | a push button, spring 100 · 300 · 800 N/m | `grid` |
+| `arm/scenes/pose_*.txt` | one object to grasp, carry and put down, with what it lands on or next to ([posebench.md](posebench.md)) | none |
 
 The objects are Google Scanned Objects (CC BY 4.0) in `data/sim/gso/<name>/` (`meshes/model.obj` and `materials/textures/texture.png`).
 `pam-arm models fetch` downloads every object the scenes in `arm/scenes/` name, from `https://fuel.gazebosim.org/1.0/GoogleResearch/models/<name>.zip` ([setup.md](setup.md)).

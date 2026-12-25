@@ -238,12 +238,12 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
                 let name = w.get(11).map_or("cylinder", |v| v).to_string();
                 todo.push(Todo::Cyl([num(1)?, num(2)?, num(3)?, num(4)?, num(5)?, num(6)?, z], [c(7)?, c(8)?, c(9)?], name));
             }
-            Some("cup") => {
-                // cup x y 지름 높이 벽 r g b [z] [이름]
+            Some(kind @ ("cup" | "ring")) => {
+                // cup · ring x y 지름 높이 벽 r g b [z] [이름]. ring 은 바닥이 없다(테이프 롤)
                 let c = |i: usize| num(i).map(|v| v.clamp(0.0, 255.0) as u8);
                 let z = if w.len() > 9 { num(9)? } else { 0.0 };
-                let name = w.get(10).map_or("cup", |v| v).to_string();
-                todo.push(Todo::Cup([num(1)?, num(2)?, num(3)?, num(4)?, num(5)?, z], [c(6)?, c(7)?, c(8)?], name));
+                let name = w.get(10).map_or(kind, |v| v).to_string();
+                todo.push(Todo::Cup([num(1)?, num(2)?, num(3)?, num(4)?, num(5)?, z], [c(6)?, c(7)?, c(8)?], name, kind == "cup"));
             }
             Some("box") => {
                 let c = |i: usize| num(i).map(|v| v.clamp(0.0, 255.0) as u8);
@@ -291,7 +291,7 @@ pub fn load_scene(path: &Path) -> Result<Scene, String> {
                     Todo::Box(g, col, name) => Ok(box_mesh(*g, *col, name)),
                     Todo::Boxes(b, name, joint) => Ok(boxes_mesh(b, name, joint)),
                     Todo::Cyl(g, col, name) => Ok(cyl_mesh(*g, *col, name)),
-                    Todo::Cup(g, col, name) => Ok(cup_mesh(*g, *col, name)),
+                    Todo::Cup(g, col, name, floor) => Ok(cup_mesh(*g, *col, name, *floor)),
                 })
             })
             .collect();
@@ -317,12 +317,13 @@ enum Todo {
     /// fixed · slide: 이름이 같은 줄의 상자들
     Boxes(Vec<([f64; 7], [u8; 3])>, String, Joint),
     Cyl([f64; 7], [u8; 3], String),
-    Cup([f64; 6], [u8; 3], String),
+    /// 마지막 = 바닥이 있나(cup), 없으면 고리(ring)
+    Cup([f64; 6], [u8; 3], String, bool),
 }
 
 /// 한 색 선 컵(속 빈 원통, 위가 열림, 바닥 두께 = 벽 두께): 뒤집힌 병뚜껑 · 컵. [x, y, 바깥 지름, 높이, 벽 두께, z].
-/// 물리 모양은 벽 조각 N 개와 바닥판(볼록 조각을 직접 줌): 얇은 벽은 볼록 분해 격자(2 mm)로는 속이 메워진다
-fn cup_mesh([x, y, d, hei, wall, z]: [f64; 6], col: [u8; 3], name: &str) -> MeshObj {
+/// 물리 모양은 벽 조각 N 개와 바닥판(볼록 조각을 직접 줌): 얇은 벽은 볼록 분해 격자(2 mm)로는 속이 메워진다. floor 가 거짓이면 바닥 없는 고리
+fn cup_mesh([x, y, d, hei, wall, z]: [f64; 6], col: [u8; 3], name: &str, floor: bool) -> MeshObj {
     const N: usize = 24;
     let z0 = kin::DESK_Z + z;
     let (ro, ri) = (0.5 * d, (0.5 * d - wall).max(0.0005));
@@ -339,13 +340,20 @@ fn cup_mesh([x, y, d, hei, wall, z]: [f64; 6], col: [u8; 3], name: &str) -> Mesh
     for k in 0..N {
         let k1 = (k + 1) % N;
         quad(at(ro, k, 0.0), at(ro, k1, 0.0), at(ro, k1, hei), at(ro, k, hei));
-        quad(at(ri, k1, wall), at(ri, k, wall), at(ri, k, hei), at(ri, k1, hei));
+        let low = if floor { wall } else { 0.0 };
+        quad(at(ri, k1, low), at(ri, k, low), at(ri, k, hei), at(ri, k1, hei));
         quad(at(ro, k, hei), at(ro, k1, hei), at(ri, k1, hei), at(ri, k, hei));
-        quad(at(ri, k, wall), at(ri, k1, wall), [x, y, z0 + wall], [x, y, z0 + wall]);
-        quad(at(ro, k1, 0.0), at(ro, k, 0.0), [x, y, z0], [x, y, z0]);
+        if floor {
+            quad(at(ri, k, wall), at(ri, k1, wall), [x, y, z0 + wall], [x, y, z0 + wall]);
+            quad(at(ro, k1, 0.0), at(ro, k, 0.0), [x, y, z0], [x, y, z0]);
+        } else {
+            quad(at(ro, k1, 0.0), at(ro, k, 0.0), at(ri, k, 0.0), at(ri, k1, 0.0));
+        }
         parts.push(vec![at(ro, k, 0.0), at(ro, k1, 0.0), at(ri, k, 0.0), at(ri, k1, 0.0), at(ro, k, hei), at(ro, k1, hei), at(ri, k, hei), at(ri, k1, hei)]);
     }
-    parts.push((0..N).flat_map(|k| [at(ri, k, 0.0), at(ri, k, wall)]).collect());
+    if floor {
+        parts.push((0..N).flat_map(|k| [at(ri, k, 0.0), at(ri, k, wall)]).collect());
+    }
     let tex = std::sync::Arc::new(std::sync::OnceLock::new());
     let _ = tex.set(Ok(Texture { w: 1, h: 1, rgb: col.to_vec() }));
     MeshObj { name: name.into(), center: [x, y, z0 + 0.5 * hei], extent: [d, d, hei], dir: PathBuf::new(), scale: 1.0, yaw: 0.0, off: [x, y, z0], tris, tex_path: PathBuf::new(), tex, parts, joint: Joint::Free }
