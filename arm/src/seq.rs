@@ -983,7 +983,7 @@ impl Go<'_> {
                 None => {
                     let from = self.arm.state().map_err(bad)?;
                     let r = self.ready(n, &name, &from).map_err(bad)?;
-                    crate::moveto::send_as(&self.arm, &r.ready.before, &json!({"settle": false}), None).map_err(bad)?;
+                    self.run.at = crate::moveto::send_as(&self.arm, Some(&from), &r.ready.before, &json!({"settle": false}), None).map_err(bad)?.pos;
                     r
                 }
             };
@@ -1054,15 +1054,15 @@ impl Go<'_> {
         let t = Instant::now();
         let end = |why: &str| Ok((json!({"ok": why.is_empty(), "why": why, "s": secs(t.elapsed().as_secs_f64())}), None));
         let (shut, lift) = w.split_at(w.len() - 1);
-        let s = crate::moveto::send_as(&self.arm, shut, &json!({"until_hold": true}), Some(o.id))?;
+        let s = crate::moveto::send_as(&self.arm, Some(&self.run.at), shut, &json!({"until_hold": true}), Some(o.id))?;
         let at = s.pos;
         if crate::held::shut_empty(at[5]) || !crate::rl::in_jaws(&self.arm)? {
             // 온 길로 물러난다
             let open = w[0].1[5];
-            crate::moveto::send_as(&self.arm, &[("open", with5(at, open)), ("back", w[w.len() - 5].1)], &json!({"settle": false}), None)?;
+            crate::moveto::send_as(&self.arm, Some(&at), &[("open", with5(at, open)), ("back", w[w.len() - 5].1)], &json!({"settle": false}), None)?;
             return end("the jaws closed on nothing");
         }
-        let up = crate::moveto::send_as(&self.arm, lift, &json!({"settle": false}), Some(o.id))?;
+        let up = crate::moveto::send_as(&self.arm, Some(&at), lift, &json!({"settle": false}), Some(o.id))?;
         self.took = vec![s.text, up.text];
         if !crate::rl::in_jaws(&self.arm)? {
             return end("the object slipped out after the lift");
@@ -1172,7 +1172,7 @@ impl Go<'_> {
         if brisk {
             how["held"] = json!(1.0);
         }
-        let s = crate::moveto::send_as(&self.arm, &w, &how, in_hand(held.as_ref(), self.run.held.as_ref()))
+        let s = crate::moveto::send_as(&self.arm, Some(&from), &w, &how, in_hand(held.as_ref(), self.run.held.as_ref()))
             // 끝에 못 간 것은 마지막 단계의 일이다
             .map_err(|e| (if e.contains(SHORT_WHY) { n + took - 1 } else { n }, e))?;
         // 놓을 곳에 닿은 물체는 턱에서 밀려 올라가기도 한다: 내리기 전까지만 오므라든 것을 본다
@@ -1233,7 +1233,7 @@ impl Go<'_> {
         self.check.follow(&self.run.robot, &self.run.objs);
         let from = self.arm.state().map_err(e)?;
         let w = crate::moveto::way_home(&self.run.robot, self.xml, &mut self.check, &self.run.objs, &from).map_err(e)?;
-        self.run.at = crate::moveto::send(&self.arm, &w, true, None).map_err(e)?;
+        self.run.at = crate::moveto::send_from(&self.arm, &from, &w, true, None).map_err(e)?;
         self.run.shut = None;
         self.log.push(json!({"step": n + 1, "did": "rest", "s": secs(t.elapsed().as_secs_f64())}));
         Ok(())

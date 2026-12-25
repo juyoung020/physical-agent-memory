@@ -4,7 +4,7 @@
 //! 집게 턱 위의 빈 곳에 오는 자세 가운데 지금에서 가장 조금 움직이는 것으로 곧장 간다. 빈 집게는 벌려 화면을 덜 가린다. 길은 sweep 과 같은 계획기로 물체 메시 · 책상과의 사이를 잰다.
 //! 학습한 focus 정책보다 빠르고 가운데에 더 가깝다(실물 2026-12-23, 물체 여섯: 1.5 초 · 33 화소, 정책 2.2 초 · 60 화소).
 use crate::act::Obj;
-use crate::moveto::{GRIP_CLEAR, HOVER, LIFT, UP, Way, live, send, wait_photos};
+use crate::moveto::{GRIP_CLEAR, HOVER, LIFT, UP, Way, live, send_from, wait_photos};
 use crate::rl::{Check, See, Thing, see, thing, view_json};
 use crate::source::{ArmAddr, REAL_ARM, model_q, ticks};
 use kin::Robot;
@@ -261,7 +261,7 @@ pub(crate) fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     }
     let mut now = start;
     if !w.is_empty() {
-        now = send(&arm, &w, false, None)?;
+        now = send_from(&arm, &start, &w, false, None)?;
         out["moved"] = json!(true);
     }
     let here = crate::source::now() - crate::motion::STILL_S;

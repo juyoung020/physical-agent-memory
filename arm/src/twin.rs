@@ -58,8 +58,9 @@ impl motion::Bus for TwinBus {
         io.goal = kin::model_from_ticks(&self.off, &at.map(|x| x as f64));
         io.on = true;
     }
-    fn disable(&mut self) {
+    fn disable(&mut self) -> Vec<u8> {
         self.io.lock().unwrap().on = false;
+        vec![]
     }
     fn grip_limit(&mut self, frac: f64) {
         self.io.lock().unwrap().grip_frac = frac;

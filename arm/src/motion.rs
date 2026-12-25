@@ -1,18 +1,24 @@
 //! 서보 쪽 동작 실행기 한 곳: 실물 서보 서버(`servo.rs`, 직렬 STS3215)와 쌍둥이 팔(`twin.rs`, 물리)이 같은 코드를 탄다.
 //! 둘이 다른 것은 서보 줄([`Bus`]) 하나뿐이다.
 //!
-//! - 상태 포트(읽기): 요청 한 줄마다 `{"pos":[틱 6], "load":[부하 6], "hold":집게가 무엇에 막혀 물었나}`(부하 0–1000, 빈손으로 끝까지 닫힌 것도 hold). `{"cmd":"state","t":<초>}` 면 그 시각의 보간 틱(카메라가 사진 찍은 시각의 자세).
+//! - 상태 포트(읽기): 요청 한 줄마다 `{"pos":[틱 6], "load":[부하 6], "hold":집게가 무엇에 막혀 물었나, "age":그 값을 읽은 지(s)}`(부하 0–1000, 빈손으로 끝까지 닫힌 것도 hold). `{"cmd":"state","t":<초>}` 면 그 시각의 보간 틱(카메라가 사진 찍은 시각의 자세). 그때의 age 는 마지막 읽기가 t 보다 얼마나 앞선 것인가(뒤에 읽은 것이 있으면 0).
+//!   서보가 답하지 않는 동안(전원이 꺼짐) 자세는 마지막 값 그대로이고 age 만 커진다.
 //!   동작 요청이 `"hold_id"`(쥐려는 · 들고 있는 기억 물체 번호, `pam-arm move`)를 실었으면 그 요청이 도는 동안과 그 뒤 물고 있는 동안 `"hold_id"` 를 함께 준다
 //!   (`--live` 가 쥠 신호에 실어 지도가 그 물체를 든 것으로 잡게).
 //! - 동작 포트: `{"keys":[[t 초, [틱 6]], ...], "torque_off_end": bool}` 한 줄 → 끝나면 `{"ok":..., "pos":[...]}` 한 줄.
 //!   키를 멈추지 않고 이어 지나는 길([`goal_at`])을 50 Hz 마다 목표로 건다. 목표–실제 차이 · 부하가 STOP_ERR · STOP_LOAD(손목 돌림 ROLL_LOAD) 를 STOP_N 번 이어 넘거나 세게 미는데 안 움직이면(JAM_LOAD) 그 자리에 서고 남은 키를 버린다.
+//!   줄이 달린 팔의 회전 관절이 당겨지면(SNAG_LOAD) 그보다 일찍 서서 온 길을 거꾸로 물러나고, 답에 `"pan_limit"`(걸린 틱)을 단다([`Arm::back_off`]).
 //!   집게 실행기는 `pam-arm drive` 와 같은 차례: 닫는 키에서 집게가 막혀 멈추면 23 틱 더 조이고 0.3 s 뒤 토크 상한 70 % 로 쥔다.
 //!   끝에 팔 관절이 0.2 s 동안 3 틱 안으로 멈출 때까지(1.5 s 까지) 기다린다. 마지막 키에 SHORT 넘게 모자란 채 섰으면 그 자리에 서고 `ok: false`.
 //!   torque_off_end 면 그 뒤 토크를 끈다(쉬는 자세에서는 끈다).
 //!   `"settle": false`(키 · 스트림의 `end`) 면 길이 끝나는 대로 답한다. FLOW_S 안에 오는 다음 키 요청은 마지막 목표에서 이어 간다(뒤처진 자리로 당겼다 다시 가지 않게).
+//!   `"from": [틱 6]`(없어도 됨) = 이 길을 검사할 때 팔이 있던 자세. 지금 어느 팔 관절이든 SHORT 넘게 다르면 움직이지 않고 거절한다([`Arm::elsewhere`]).
 //!   `"until_hold": true` 면 집게가 무엇을 물어 쥔 순간(빈손으로 끝까지 닫힌 것도, 들고 시작한 것은 빼고) 남은 시간을 기다리지 않고 답한다.
 //!   스트림: `{"stream": true}` → `{"ok":true,"stream":true}`, 이어서 줄마다 `{"goal":[틱 6]}` → `{"ok":true,"pos":[...],"load":[...],"hold":물었나}`(정책이 50 Hz 로 보낸다, `rl.rs`).
 //!   `{"read": true}` → 지금 관절값만. `{"end": true}` · 연결 끊김 · 0.3 s 동안 목표 없음이면 그 자리에 서고 끝난다. 한 번에 STREAM_STEP 틱보다 멀리 가지 않고 충돌 정지는 키 실행과 같다.
+//!   멈춤: `{"stop": true}`(다른 연결에서) → `{"ok":true,"running":도는 동작이 있었나}`. 도는 키 동작은 길 위에서 HALT_S 에 걸쳐 서고 `ok: false` 로 끝난다(스트림은 그 자리에).
+//!   도는 것이 없으면 HALT_NEXT 안에 오는 다음 동작을 시작하지 않는다. 키를 부른 쪽이 답 전에 떠나도(Ctrl-C) 같게 선다([`Caller`]).
+//!   torque_off_end 인 동작(쉬러 가기)은 부른 쪽이 떠나도 끝까지 가서 토크를 끄고, 앞서 온 멈춤에도 시작한다. 도는 중에 온 stop 에는 선다.
 //! - 동작 기록([`Arm::trace_to`] 폴더가 있으면, `pam-arm sysid` 가 읽는다): 요청마다 `<유닉스 ms>.jsonl`, 답의 "trace". 첫 줄 = 요청(시작 틱 · keys · 레지스터),
 //!   그다음 목표를 걸 때마다 {tc 건 시각 s, cmd 건 틱 6, tr 읽은 시각 s(읽기 가운데), read 틱 6, load 부하 6(0–1000), grip 집게 실행기 상태, volt 집게 서보의 전압 V(실물)}, 정착도 같이, 끝 줄 = 답.
 use serde_json::{Value, json};
@@ -34,6 +40,16 @@ const ROLL_LOAD: u16 = 450;
 /// 이 문턱을 넘고, 15 개는 목표에 80 틱 넘게 못 미친 채 끝났다(실물 2026-12-24: 줄에 걸린 팔꿈치를 부하 1000 으로 몇 초 밀었다)
 const JAM_LOAD: u16 = 650;
 const JAM_MOVE: u16 = 12;
+/// 전선 걸림(줄이 달린 팔의 회전 관절): 이만큼 밀면서 이만큼(틱) 넘게 뒤처진 것이 SNAG_N 번 이어지면 선다. 고무줄처럼 당기는 줄은 조금씩 따라오게 해서
+/// 위의 문턱으로는 전원이 7 V 로 주저앉은 뒤에야 섰다. 기록 4,498 개(2026-12-25)에서 걸림 둘을 0.27 · 0.30 초 먼저(11.5 V) 세우고, 그 밖에 걸리는 다섯은
+/// 위의 막힘 규칙이 이미 세우는 것이다. 다른 관절에 쓰면 된 동작이 6–12 개씩 선다
+const SNAG_LOAD: u16 = 500;
+const SNAG_ERR: u16 = 50;
+const SNAG_N: usize = 5;
+/// 걸린 뒤 물러나기: 회전 부하가 마지막으로 LOOSE 아래였던 데까지, 많아야 BACK 틱, BACK_SPEED 틱/s 로. 거침없이 도는 데 드는 부하는 900 틱/s 에서 332 까지(95 %)다
+const LOOSE: u16 = 350;
+const BACK: f64 = 200.0;
+const BACK_SPEED: f64 = 300.0;
 /// 다 간 키 동작에서 팔 관절이 마지막 목표에 이만큼(틱) 넘게 모자란 채 서 있으면 막혀 못 간 것. 실물 기록 3,703 개에서 막히지 않은 처짐은 43 까지였고,
 /// 넘은 18 개는 모두 부하 450–1000 으로 밀며 서 있었거나(17) 전원이 꺼졌다(1). 되고 있던 것 가운데 새로 실패가 되는 것은 없다
 pub(crate) const SHORT: f64 = 60.0;
@@ -76,6 +92,10 @@ const FLOW_S: f64 = 0.5;
 pub(crate) const STILL_S: f64 = 0.2;
 /// 이어받은 동작 없이 이만큼(s) 지났는데 마지막 목표에 SHORT 넘게 모자란 채 서 있으면 막힌 것이다([`Arm::idle`])
 const IDLE_S: f64 = 1.0;
+/// 멈추라고 하면 가던 길 위에서 이만큼(s)에 걸쳐 고르게 느려져 선다: 900 틱/s 면 90 틱을 더 간다. 선 자리도 검사한 길 위다
+const HALT_S: f64 = 0.2;
+/// 도는 동작이 없을 때 온 멈춤은 이만큼(s) 안에 시작하려는 다음 동작을 세운다: 동작 사이에 셈하고 있던 프로그램이 멈춤을 놓치지 않게
+const HALT_NEXT: f64 = 1.0;
 /// 폴링 · 목표 갱신 주기(50 Hz)
 const POLL: Duration = Duration::from_millis(20);
 
@@ -87,8 +107,8 @@ pub trait Bus: Send {
     fn sync_goal(&mut self, g: &[u16; 6]);
     /// 동작 시작: 속도 상한 없음, 목표 = at, 토크 켬
     fn enable(&mut self, at: &[u16; 6]);
-    /// 모든 서보 토크 끔
-    fn disable(&mut self);
+    /// 모든 서보 토크 끔. 답: 꺼진 것을 확인하지 못한 서보(ID)
+    fn disable(&mut self) -> Vec<u8>;
     /// 집게(6 번) 토크 상한(최대 토크의 몫)
     fn grip_limit(&mut self, frac: f64);
     /// 토크가 켜져 있으면 집게 서보에 지금 걸려 있는 목표(틱). 못 읽으면 Err
@@ -113,6 +133,28 @@ pub(crate) struct Watch {
     /// 마지막으로 읽힌 때([`clock`])
     seen: Option<f64>,
     last: VecDeque<([u16; 6], [u16; 6])>,
+    /// 줄이 달린 팔: 이 동작에서 지나온 (건 틱, 읽은 틱, 부하). 걸리면 이것을 거꾸로 밟는다
+    path: Vec<Step>,
+}
+type Step = ([u16; 6], [u16; 6], [u16; 6]);
+
+/// 회전 관절이 줄에 당겨지고 있나(SNAG_*)
+fn snagged(path: &[Step]) -> bool {
+    path.len() >= SNAG_N && path[path.len() - SNAG_N..].iter().all(|(c, p, l)| l[0] > SNAG_LOAD && c[0].abs_diff(p[0]) > SNAG_ERR)
+}
+
+/// 걸린 데서 물러나는 길(틱, 첫 것이 지금 자리): 걸었던 목표를 거꾸로. 읽은 자리가 아니라 목표를 밟는 까닭: 읽은 자리를 목표로 걸면 처진 만큼 더 낮게 지난다
+fn way_out(path: &[Step]) -> Vec<[f64; 6]> {
+    let Some((c, p, _)) = path.last() else { return vec![] };
+    let pan = |x: &Step| x.0[0] as f64 - p[0] as f64;
+    let side = (c[0] as f64 - p[0] as f64).signum();
+    // 목표가 지금 자리를 아직 지나지 않았던 마지막 때
+    let now = path.iter().rposition(|x| side * pan(x) <= 0.0).unwrap_or(0);
+    let loose = path.iter().rposition(|x| x.2[0] < LOOSE).unwrap_or(0);
+    let far = path[..=now].iter().rposition(|x| pan(x).abs() > BACK).map_or(0, |i| i + 1);
+    // 서보는 목표를 0.08 초(4 칸) 늦게 따른다: 그때 읽은 자리는 네 칸 앞의 목표다
+    let to = loose.saturating_sub(4).max(far).min(now);
+    path[to..=now].iter().rev().map(|x| x.0.map(|t| t as f64)).collect()
 }
 
 impl Watch {
@@ -185,6 +227,10 @@ pub struct Arm<B: Bus> {
     busy: Mutex<()>,
     /// 정착하지 않고 끝난 동작의 (끝난 시각, 마지막 목표)
     flow: Mutex<Option<(f64, [f64; 6])>>,
+    /// 정착하지 않고 끝난 마지막 동작이 답한 (자리, 목표): 답한 뒤에도 팔은 그 목표까지 마저 간다
+    went: Mutex<Option<([u16; 6], [f64; 6])>>,
+    /// (동작이 도는 중인가, `{"stop": true}` 가 온 시각([`clock`]). 도는 동작이 보면 지운다)
+    halt: Mutex<(bool, Option<f64>)>,
 }
 
 /// 키 요청이 끝나는 방법
@@ -223,7 +269,7 @@ fn line(p0: &[f64; 6], keys: &[(f64, [f64; 6])], t: f64) -> [f64; 6] {
     start
 }
 
-/// 키 요청의 시각 t 목표(틱): 곧은 길을 창(1 − cos)으로 섞은 것([`Arm::run_keys`] 가 거는 값)
+/// 키 요청의 시각 t 목표(틱): 곧은 길을 창(1 − cos)으로 섞은 것([`Arm::run_from`] 이 거는 값)
 pub fn goal_at(p0: &[f64; 6], keys: &[(f64, [f64; 6])], t: f64) -> [f64; 6] {
     const N: usize = 16;
     let (mut g, mut all) = ([0.0; 6], 0.0);
@@ -307,6 +353,34 @@ fn say(w: &mut TcpStream, v: &Value) -> std::io::Result<()> {
     w.write_all(format!("{v}\n").as_bytes())
 }
 
+/// 키를 부른 쪽의 연결: 답을 기다리는 동안 떠났나
+struct Caller<'a> {
+    s: &'a TcpStream,
+    /// 상대가 보내기를 닫은 뒤로 본 횟수
+    shut: u32,
+}
+impl Caller<'_> {
+    /// 보내기만 닫고 답을 기다리는 것(`nc -N`)과 아주 떠난 것(Ctrl-C)은 읽어서는 같다. 빈칸 하나를 보내 보면 떠난 쪽만 오류로 답한다
+    /// (답 앞의 빈칸은 JSON 이 건너뛴다)
+    fn left(&mut self) -> bool {
+        let s = self.s;
+        if s.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let gone = match s.peek(&mut [0]) {
+            Ok(0) => {
+                self.shut += 1;
+                let sent = if self.shut % 10 == 1 { { s }.write(b" ").map(drop) } else { Ok(()) };
+                sent.is_err_and(|e| e.kind() != std::io::ErrorKind::WouldBlock) || s.take_error().is_ok_and(|e| e.is_some())
+            }
+            Ok(_) => false,
+            Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
+        };
+        let _ = s.set_nonblocking(false);
+        gone
+    }
+}
+
 /// 카메라 줄이 걸리지 않는 손목 돌림(kin::ROLL)의 양 끝(틱). 도구와 같은 관절 영점(calib::default_path)을 거친다: 영점이 38 틱이라 그것 없이는
 /// 도구가 계획한 아래 끝을 거절하고 위 끝을 38 틱 넘겨 준다
 fn roll_ends() -> (f64, f64) {
@@ -335,6 +409,8 @@ impl<B: Bus + 'static> Arm<B> {
             push: Mutex::new((1.0, 0.0)),
             busy: Mutex::new(()),
             flow: Mutex::new(None),
+            went: Mutex::new(None),
+            halt: Mutex::new((false, None)),
         })
     }
 
@@ -470,14 +546,16 @@ impl<B: Bus + 'static> Arm<B> {
 
     /// 답: 정말 보낸 틱(부하에 따라 당긴 것)
     pub(crate) fn set_goal(&self, g: &[f64; 6]) -> [u16; 6] {
-        // 서보의 힘은 남은 차이에 비례한다: 모든 관절의 차이를 같은 비율로 줄이면 멈추지 않고 덜 세게 민다
+        // 서보의 힘은 남은 차이에 비례한다: 모든 관절의 차이를 같은 비율로 줄이면 멈추지 않고 덜 세게 민다.
+        // 물고 있는 집게는 그대로 둔다: 줄이면 쥔 물체가 빠지고(실물 2026-12-25: 전선에 걸린 팔에서 쥐는 부하 312 → 196), 선 뒤에는 그 힘이 다음 동작까지 남는다
         let c = *self.cur.lock().unwrap();
         let k = {
             let mut k = self.push.lock().unwrap();
             *k = c.map_or((1.0, 0.0), |c| ease_off(*k, &c.1));
             k.0
         };
-        let g = c.map_or(*g, |c| std::array::from_fn(|i| c.0[i] as f64 + k * (g[i] - c.0[i] as f64)));
+        let soft = if self.holds() { 5 } else { 6 };
+        let g = c.map_or(*g, |c| std::array::from_fn(|i| c.0[i] as f64 + if i < soft { k } else { 1.0 } * (g[i] - c.0[i] as f64)));
         let g = goal_ticks(&g);
         self.bus.lock().unwrap().sync_goal(&g);
         g
@@ -505,12 +583,58 @@ impl<B: Bus + 'static> Arm<B> {
             return Some(json!({"ok": false, "why": format!("{why} ({at})"), "pos": self.cur.lock().unwrap().map(|c| c.0)}));
         }
         let (p, l) = r?;
+        if watch.cable {
+            watch.path.push((sent, p, l));
+            if snagged(&watch.path) {
+                return Some(self.back_off(&watch.path, at, tr));
+            }
+        }
         let stop = watch.stop(g, p, l)?;
         self.set_goal(&self.stay(&p).map(|x| x as f64));
         let err: [i32; 6] = std::array::from_fn(|i| (g[i] - p[i] as f64).round() as i32);
         let why = format!("{stop} {at} err {} load {} per-joint err {err:?} load {l:?}", err[..5].iter().map(|e| e.abs()).max().unwrap_or(0), l[..5].iter().max().unwrap_or(&0));
         self.log(&why);
         Some(json!({"ok": false, "why": why, "pos": p}))
+    }
+
+    /// 회전 관절이 줄에 걸렸다: 온 길을 거꾸로 밟아 힘이 풀리는 데로 물러나 선다. 방금 지나온 길이라 다시 검사하지 않는다. 쥔 것은 계속 조인다. 답 JSON
+    fn back_off(&self, path: &[Step], at: &str, tr: &mut Trace) -> Value {
+        let (_, p, l) = path[path.len() - 1];
+        let way = way_out(path);
+        self.log(&format!("pan held back {at} at {} (load {}): backing off over {} goals", p[0], l[0], way.len()));
+        let mut t = 0.0;
+        let keys: Vec<(f64, [f64; 6])> = way.windows(2).map(|w| { t += (0..5).map(|i| (w[1][i] - w[0][i]).abs()).fold(1.0, f64::max) / BACK_SPEED; (t, w[1]) }).collect();
+        let jaw = if self.holds() { kin::GRIP_TICK0 } else { p[5] as f64 };
+        let (mut watch, mut caught) = (self.watch(), "");
+        let t0 = Instant::now();
+        loop {
+            let el = t0.elapsed().as_secs_f64();
+            let mut g = goal_at(&way[0], &keys, el);
+            let p5 = self.cur.lock().unwrap().map_or(p[5], |c| c.0[5]);
+            g[5] = self.grip_exec(jaw, p5, false, p5 as f64, STILL);
+            let tc = tr.t();
+            let sent = self.set_goal(&g);
+            let r = self.read_traced(tr, tc, &sent);
+            if let Some(why) = self.silence(&mut watch.seen, r.map(|r| r.0)) {
+                return json!({"ok": false, "why": format!("{why} (backing off from the camera cable)"), "pos": self.cur.lock().unwrap().map(|c| c.0), "pan_limit": p[0]});
+            }
+            if let Some((p, l)) = r {
+                watch.path.push((sent, p, l));
+                if snagged(&watch.path) || watch.stop(&g, p, l).is_some() {
+                    self.set_goal(&self.stay(&p).map(|x| x as f64));
+                    caught = ", where it was caught again";
+                    break;
+                }
+            }
+            if el >= t + TAIL {
+                break;
+            }
+            std::thread::sleep(POLL);
+        }
+        let end = self.cur.lock().unwrap().map_or(p, |c| c.0);
+        let why = format!("the pan was held back {at} at tick {} (load {}), most likely by the camera cable; the arm backed off the way it came to {}{caught}, with the torque on. Go there another way, or free the cable", p[0], l[0], end[0]);
+        self.log(&why);
+        json!({"ok": false, "why": why, "pos": end, "pan_limit": p[0]})
     }
 
     /// 서보의 침묵을 잰다. 오래 답이 없다가 읽혔으면 그 자리에 토크를 켜고(전원이 꺼지면 토크도 풀린다) 까닭, 아주 답이 없어도 까닭
@@ -533,8 +657,54 @@ impl<B: Bus + 'static> Arm<B> {
         Some(why)
     }
 
-    /// 키 실행(모듈 설명)
+    /// 계획이 시작한다고 본 자세 from 과 지금 자세 p 가 SHORT 넘게 다르면 까닭. 앞 동작이 정착하지 않고 끝났으면 그 답의 자리에서 목표까지 마저
+    /// 간 것은 다른 것이 아니다(실물: 정책이 끝난 뒤 334 틱까지 더 갔다). 집게는 보지 않는다: 문 물체 · 미리 오므림에 따라 다르다
+    fn elsewhere(&self, from: &[f64; 6], p: &[u16; 6]) -> Option<String> {
+        let went = *self.went.lock().unwrap();
+        let (j, d) = (0..5)
+            .filter(|&j| {
+                !went.is_some_and(|(q, g)| {
+                    let q = q[j] as f64;
+                    let on_way = |x: f64| (q.min(g[j]) - SHORT..=q.max(g[j]) + SHORT).contains(&x);
+                    on_way(from[j]) && on_way(p[j] as f64)
+                })
+            })
+            .map(|j| (j, (from[j] - p[j] as f64).abs()))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|x| x.1 > SHORT)?;
+        let why = format!("the arm is not where this motion was planned from: joint {} is {d:.0} ticks away (something else moved it, or it sagged without power); the arm did not move, plan again", j + 1);
+        self.log(&why);
+        Some(why)
+    }
+
+    /// 부른 쪽 연결도 시작 자세도 없는 키 실행(시험)
+    #[cfg(test)]
     pub fn run_keys(&self, keys: &[(f64, [f64; 6])], how: End) -> Value {
+        self.run_from(keys, how, None, &mut || false)
+    }
+
+    /// 멈추라고 했나(한 번 보면 지운다)
+    fn asked(&self) -> bool {
+        self.halt.lock().unwrap().1.take().is_some()
+    }
+
+    /// 도는 동작에 멈춤을 건다. 답: 도는 것이 있었나
+    fn stop(&self) -> bool {
+        let mut h = self.halt.lock().unwrap();
+        h.1 = Some(clock());
+        h.0
+    }
+
+    /// 동작 하나를 시작해도 되나: 방금(HALT_NEXT) 멈추라고 했으면 아니다. 토크를 끄며 끝나는 것(home, 쉬러 가기)은 된다: 멈춘 팔을 내려놓는 길이다
+    fn begin(&self, home: bool) -> bool {
+        let mut h = self.halt.lock().unwrap();
+        h.0 = !h.1.take().is_some_and(|t| clock() - t < HALT_NEXT) || home;
+        h.0
+    }
+
+    /// 키 실행(모듈 설명). from 을 주면 팔이 거기 있을 때만 움직이고, left(부른 쪽이 떠났나)가 참이 되면 멈춘다.
+    /// 토크를 끄며 끝나는 동작은 부른 쪽이 떠나도 끝까지 간다: 도중에 서면 팔이 토크를 켠 채 공중에 남는다
+    fn run_from(&self, keys: &[(f64, [f64; 6])], how: End, from: Option<[f64; 6]>, left: &mut dyn FnMut() -> bool) -> Value {
         // 카메라 줄이 걸리는 데까지 손목을 돌리는 명령은 움직이기 전에 거절한다(어느 도구가 보내든)
         if self.bus.lock().unwrap().has_cable() {
             if let Some((_, q)) = keys.iter().find(|(_, q)| !roll_ok(q[4])) {
@@ -542,6 +712,10 @@ impl<B: Bus + 'static> Arm<B> {
             }
         }
         let Some((p0, _)) = self.read() else { return json!({"ok": false, "why": "read fail"}) };
+        if let Some(why) = from.and_then(|f| self.elsewhere(&f, &p0)) {
+            return json!({"ok": false, "why": why, "pos": p0});
+        }
+        *self.went.lock().unwrap() = None;
         let mut at = self.stay(&p0);
         // 움직이던 팔은 가던 목표에서 이어 간다
         let mut from = p0.map(|x| x as f64);
@@ -558,6 +732,8 @@ impl<B: Bus + 'static> Arm<B> {
         let (mut a5, mut closing) = (from[5], false);
         // 든 채 시작했으면 그것을 놓은 뒤에 문 것만 센다(until_hold)
         let mut free = false;
+        // 멈추기 시작한 시각과 까닭
+        let mut halt: Option<(f64, &str)> = None;
         for (k, (tk, tgt)) in keys.iter().enumerate() {
             // 집게 목표가 앞 키와 같으면 같은 닫기가 이어지는 것: 집게는 키보다 0.1 초쯤 늦게 닿는다(실물 펜, 2026-12-24)
             if !(closing && k > 0 && tgt[5] == keys[k - 1].1[5]) {
@@ -567,7 +743,13 @@ impl<B: Bus + 'static> Arm<B> {
             // 이 키의 몫은 집게가 닿을 때까지(마지막 키는 길이 끝날 때까지)
             let end = tk + if k + 1 == keys.len() && how.settle { TAIL } else { BLEND };
             loop {
-                let el = t0.elapsed().as_secs_f64();
+                let t = t0.elapsed().as_secs_f64();
+                let asked = self.asked();
+                if halt.is_none() {
+                    halt = if asked { Some((t, "stopped by request")) } else if !how.torque_off && left() { Some((t, "the program that asked for this motion is gone")) } else { None };
+                }
+                // 멈추는 동안 길의 시계가 고르게 느려져 선다
+                let el = halt.map_or(t, |(h, _)| { let d = (t - h).min(HALT_S); h + d - d * d / (2.0 * HALT_S) });
                 let mut g = goal_at(&from, keys, el);
                 if let Some(c) = *self.cur.lock().unwrap() {
                     // 든 물체는 여는 키가 올 때까지 같은 힘으로: 키의 집게 목표는 지금 자리에서 천천히 내려오므로 그것을 따르면 옮기는 처음에 힘이 빠진다(실물 270 번: 부하 192 → 20, 되돌아오기까지 0.7 초)
@@ -582,7 +764,12 @@ impl<B: Bus + 'static> Arm<B> {
                 let grip = self.grip.lock().unwrap().0;
                 free |= grip == Phase::Free;
                 if how.until_hold && free && matches!(grip, Phase::Hold(_)) {
-                    return self.finish(Some(tgt.to_owned()), End { settle: false, ..how }, false, tr, watch.seen);
+                    return self.finish(Some(tgt.to_owned()), End { settle: false, ..how }, false, tr, watch.seen, None);
+                }
+                if let Some((h, why)) = halt.filter(|x| t - x.0 >= HALT_S) {
+                    let why = format!("{why} at {h:.1} s; the arm holds on its way, with the torque on");
+                    self.log(&why);
+                    return self.finish(Some(g), End { torque_off: false, settle: true, until_hold: false }, false, tr, watch.seen, Some(why));
                 }
                 if el >= end {
                     break;
@@ -591,7 +778,7 @@ impl<B: Bus + 'static> Arm<B> {
             }
             self.log(&format!("key {k} reached {:?}", self.cur.lock().unwrap().map(|c| c.0)));
         }
-        self.finish(keys.last().map(|k| k.1), how, true, tr, watch.seen)
+        self.finish(keys.last().map(|k| k.1), how, true, tr, watch.seen, None)
     }
 
     /// 스트림 실행(모듈 설명): 줄마다 목표 하나. 답은 정착한 뒤의 것
@@ -618,19 +805,24 @@ impl<B: Bus + 'static> Arm<B> {
     fn run_stream(&self, r: &mut BufReader<TcpStream>, w: &mut TcpStream) -> Value {
         let Some((p0, _)) = self.read() else { return json!({"ok": false, "why": "read fail"}) };
         *self.flow.lock().unwrap() = None;
+        *self.went.lock().unwrap() = None;
         self.bus.lock().unwrap().enable(&self.stay(&p0));
         let mut tr = self.open_trace(json!({"start": p0, "stream": true}));
         let mut how = End { torque_off: false, settle: true, until_hold: false };
         let (mut flow, mut watch) = (Flow::new(&p0), self.watch());
         if say(w, &json!({"ok": true, "stream": true, "pos": p0})).is_err() {
-            return self.finish(Some(flow.g), how, false, tr, watch.seen);
+            return self.finish(Some(flow.g), how, false, tr, watch.seen, Some("stream lost".into()));
         }
-        let mut lost = true;
+        let mut lost = Some("stream lost");
         for line in r.lines() {
             let Ok(line) = line else { break };
+            if self.asked() {
+                lost = Some("stopped by request");
+                break;
+            }
             let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
             if req["end"] == true {
-                (lost, how) = (false, End::of(&req));
+                (lost, how) = (None, End::of(&req));
                 break;
             }
             if req["read"] == true {
@@ -657,25 +849,21 @@ impl<B: Bus + 'static> Arm<B> {
             }
         }
         // 끊긴 것: 목표를 지금 자리로 당겨 바로 선다
-        if lost {
+        if let Some(why) = lost {
             if let Some((p, _)) = self.read() {
                 flow.g = self.stay(&p).map(|x| x as f64);
                 self.set_goal(&flow.g);
             }
-            self.log("stream lost: hold here");
+            self.log(&format!("{why}: hold here"));
         }
-        let mut out = self.finish(Some(flow.g), End { torque_off: false, ..how }, false, tr, watch.seen);
-        if lost {
-            out["ok"] = json!(false);
-            out["why"] = json!("stream lost");
-        }
-        out
+        self.finish(Some(flow.g), End { torque_off: false, ..how }, false, tr, watch.seen, lost.map(String::from))
     }
 
     /// 끝: 정착(팔 관절이 0.2 s 동안 3 틱 안, 1.5 s 까지, 답이 없던 서보는 더; 쥐고 있으면 실행기가 계속 쥔다) · torque_off 면 토크 끔 · 답
     /// settle 이 아니면 기다리지 않고 마지막 목표를 다음 요청에 남긴다
     /// arrive = 정착한 뒤 goal 에 가 있어야 하는 동작(키). 정책의 마지막 목표는 읽은 자리보다 늘 앞에 있어 견주지 않는다
-    fn finish(&self, goal: Option<[f64; 6]>, how: End, arrive: bool, mut tr: Trace, mut seen: Option<f64>) -> Value {
+    /// cut = 끝까지 가지 않고 선 까닭(됨이 아니다)
+    fn finish(&self, goal: Option<[f64; 6]>, how: End, arrive: bool, mut tr: Trace, mut seen: Option<f64>, cut: Option<String>) -> Value {
         let mut out = json!({"ok": true});
         let t1 = Instant::now();
         let (mut last, mut still0): (Option<[u16; 6]>, Option<(Instant, [u16; 6])>) = (None, None);
@@ -729,16 +917,29 @@ impl<B: Bus + 'static> Arm<B> {
             self.log(&why);
             (out["ok"], out["why"]) = (json!(false), json!(why));
         }
-        if how.torque_off && out["ok"] == true {
-            let mut b = self.bus.lock().unwrap();
-            b.disable();
-            b.grip_limit(1.0);
-            drop(b);
-            let mut g = self.grip.lock().unwrap();
-            g.0 = Phase::Free;
-            g.1.clear();
+        if let Some(why) = cut.filter(|_| out["ok"] == true) {
+            (out["ok"], out["why"]) = (json!(false), json!(why));
+            // 서는 동안 되풀이해 온 멈춤은 이것으로 된 것이다
+            self.asked();
         }
-        out["pos"] = json!(self.cur.lock().unwrap().map(|c| c.0));
+        if how.torque_off && out["ok"] == true {
+            let left = self.bus.lock().unwrap().disable();
+            if left.is_empty() {
+                self.bus.lock().unwrap().grip_limit(1.0);
+                let mut g = self.grip.lock().unwrap();
+                g.0 = Phase::Free;
+                g.1.clear();
+            } else {
+                let why = format!("the arm is there, but the torque of servo {left:?} could not be confirmed off; send the motion again");
+                self.log(&why);
+                (out["ok"], out["why"]) = (json!(false), json!(why));
+            }
+        }
+        let pos = self.cur.lock().unwrap().map(|c| c.0);
+        if !how.settle {
+            *self.went.lock().unwrap() = pos.zip(goal);
+        }
+        out["pos"] = json!(pos);
         tr.close(out)
     }
 
@@ -792,15 +993,25 @@ impl<B: Bus + 'static> Arm<B> {
         }
     }
 
+    /// 마지막 읽기가 시각 t(없으면 지금)보다 얼마나 오래됐나(s, 1 ms 로 반올림). t 뒤에 읽은 것이 있으면 0, 읽은 적이 없으면 None
+    fn age(&self, t: Option<f64>) -> Option<f64> {
+        let last = self.ring.lock().unwrap().back()?.0;
+        Some(((t.unwrap_or_else(now) - last).max(0.0) * 1e3).round() / 1e3)
+    }
+
     /// 상태 포트 답 하나
     fn state_answer(&self, req: &Value) -> Value {
-        let mut ans = match req["t"].as_f64() {
+        let t = req["t"].as_f64();
+        // 자세보다 먼저 잰다: 그사이 새로 읽혀도 자세를 실제보다 새것이라고 하지 않는다
+        let age = self.age(t);
+        let mut ans = match t {
             Some(t) => json!({"pos": self.state_at(t)}),
             None => {
                 let (p, load) = self.cur.lock().unwrap().unwrap_or(([2047; 6], [0; 6]));
                 json!({"pos": p, "load": load, "hold": self.holds()})
             }
         };
+        ans["age"] = json!(age);
         if let Some(id) = *self.hold_id.lock().unwrap() {
             ans["hold_id"] = json!(id);
         }
@@ -814,11 +1025,21 @@ impl<B: Bus + 'static> Arm<B> {
         while matches!({ line.clear(); r.read_line(&mut line) }, Ok(n) if n > 0) {
             let req: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
+                // 뒤의 줄은 읽지 않고 끊는다: 이 컴퓨터의 브라우저가 연 웹 페이지가 이 포트로 POST 하면 머리글은 틀린 줄이고 본문은 동작 명령이다
                 Err(e) => {
-                    let _ = say(&mut w, &json!({"ok": false, "why": format!("json: {e}")}));
-                    continue;
+                    self.log(&format!("not json, connection closed: {:?}", line.chars().take(80).collect::<String>()));
+                    let _ = say(&mut w, &json!({"ok": false, "why": format!("json: {e}; the connection is closed")}));
+                    return;
                 }
             };
+            if req["stop"] == true {
+                let running = self.stop();
+                self.log(&format!("stop asked, running: {running}"));
+                if say(&mut w, &json!({"ok": true, "running": running})).is_err() {
+                    return;
+                }
+                continue;
+            }
             // 기다렸다 하지 않는다: 이 요청은 지금 자세에서 계획한 것이다
             let Ok(turn) = self.busy.try_lock() else {
                 if say(&mut w, &json!({"ok": false, "why": "another motion is running; this one was not started"})).is_err() {
@@ -826,6 +1047,13 @@ impl<B: Bus + 'static> Arm<B> {
                 }
                 continue;
             };
+            if !self.begin(req["torque_off_end"] == true) {
+                drop(turn);
+                if say(&mut w, &json!({"ok": false, "why": "stopped by request just before this motion; it was not started"})).is_err() {
+                    return;
+                }
+                continue;
+            }
             if req["stream"] == true {
                 let _ = w.set_nodelay(true);
                 // 시간 제한은 읽는 소켓에 건다: Windows 에서는 try_clone 한 쪽에 걸면 듣지 않는다
@@ -835,26 +1063,32 @@ impl<B: Bus + 'static> Arm<B> {
                 self.carry(None);
                 let _ = r.get_ref().set_read_timeout(None);
                 self.log(&format!("stream {res}"));
+                self.halt.lock().unwrap().0 = false;
                 drop(turn);
                 if say(&mut w, &res).is_err() {
                     return;
                 }
                 continue;
             }
+            let six = |v: &Value| -> Option<[f64; 6]> { v.as_array()?.iter().map(Value::as_f64).collect::<Option<Vec<_>>>()?.try_into().ok() };
             let keys: Option<Vec<(f64, [f64; 6])>> = req["keys"].as_array().map(|ks| {
                 // 하나라도 틀리면 통째로 거절한다: 건너뛰거나 채운 키의 길은 아무도 검사하지 않았다(유한하지 않은 수는 JSON 에서 null 이 된다)
                 ks.iter()
-                    .map(|k| Some((k.get(0)?.as_f64()?, k.get(1)?.as_array()?.iter().map(Value::as_f64).collect::<Option<Vec<_>>>()?.try_into().ok()?)))
+                    .map(|k| Some((k.get(0)?.as_f64()?, six(k.get(1)?)?)))
                     .collect::<Option<_>>()
                     .unwrap_or_default()
             });
+            let from = six(&req["from"]);
             self.carry(req["hold_id"].as_u64());
+            let mut caller = Caller { s: r.get_ref(), shut: 0 };
             let res = match keys {
-                Some(k) if !k.is_empty() => self.run_keys(&k, End::of(&req)),
+                _ if from.is_none() && !req["from"].is_null() => json!({"ok": false, "why": "\"from\" is not six ticks; the arm did not move"}),
+                Some(k) if !k.is_empty() => self.run_from(&k, End::of(&req), from, &mut || caller.left()),
                 _ => json!({"ok": false, "why": "no keys, or a key that is not [seconds, [6 ticks]]; the arm did not move"}),
             };
             self.carry(None);
             self.log(&format!("move {res}"));
+            self.halt.lock().unwrap().0 = false;
             drop(turn);
             if say(&mut w, &res).is_err() {
                 return;
@@ -900,6 +1134,8 @@ mod tests {
         block: f64,
         /// 손목 돌림이 이 틱을 넘으면 줄이 당긴다(부하 600)
         cable: f64,
+        /// 회전 관절이 이 틱 아래로 가면 줄이 고무줄처럼 당긴다: 부하가 1 틱에 6 씩 커지고, 한 번에 6 틱까지만 끌려간다
+        pull: f64,
         /// 이 사이(만든 뒤 s)에는 전원이 꺼져 답이 없고, 토크도 풀린다
         dark: (f64, f64),
         t0: Instant,
@@ -917,11 +1153,12 @@ mod tests {
                     if Some(i) == self.stuck {
                         continue;
                     }
-                    self.pos[i] += (self.goal[i] - self.pos[i]).clamp(-STEP, STEP);
+                    let least = if i == 0 && self.pos[0] < self.pull { -6.0 } else { -STEP };
+                    self.pos[i] += (self.goal[i] - self.pos[i]).clamp(least, STEP);
                 }
                 self.pos[5] = self.pos[5].max(self.block);
             }
-            Some((self.pos.map(|x| x.round() as u16), [0, 0, 0, 0, if self.pos[4] > self.cable { 600 } else { 0 }, 0]))
+            Some((self.pos.map(|x| x.round() as u16), [(100.0 + 6.0 * (self.pull - self.pos[0]).max(0.0)).min(1000.0) as u16 * self.on as u16, 0, 0, 0, if self.pos[4] > self.cable { 600 } else { 0 }, 0]))
         }
         fn sync_goal(&mut self, g: &[u16; 6]) {
             self.goal = g.map(|x| x as f64);
@@ -930,8 +1167,9 @@ mod tests {
             self.goal = at.map(|x| x as f64);
             self.on = true;
         }
-        fn disable(&mut self) {
+        fn disable(&mut self) -> Vec<u8> {
             self.on = false;
+            vec![]
         }
         fn grip_limit(&mut self, frac: f64) {
             self.limits.lock().unwrap().push(frac);
@@ -945,7 +1183,7 @@ mod tests {
         let limits = Arc::new(Mutex::new(vec![]));
         let path = std::env::temp_dir().join(format!("pam_motion_{}_{:?}.log", std::process::id(), std::thread::current().id()));
         let log = std::fs::File::create(&path).unwrap();
-        let fake = Fake { pos: [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0], goal: [0.0; 6], on: false, stuck, block, cable: 2600.0, dark: (0.0, 0.0), t0: Instant::now(), limits: limits.clone() };
+        let fake = Fake { pos: [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0], goal: [0.0; 6], on: false, stuck, block, cable: 2600.0, pull: 0.0, dark: (0.0, 0.0), t0: Instant::now(), limits: limits.clone() };
         (Arm::new(fake, log), limits, path)
     }
 
@@ -959,10 +1197,29 @@ mod tests {
         // 요청이 끝나도 물고 있으면 남고, 놓으면 없어진다
         a.grip.lock().unwrap().0 = Phase::Hold(1400.0);
         a.carry(None);
-        assert_eq!(a.state_answer(&Value::Null), json!({"pos": vec![2047; 6], "load": vec![0; 6], "hold": true, "hold_id": 6}));
+        assert_eq!(a.state_answer(&Value::Null), json!({"pos": vec![2047; 6], "load": vec![0; 6], "hold": true, "hold_id": 6, "age": null}));
         a.grip.lock().unwrap().0 = Phase::Free;
         a.carry(None);
-        assert_eq!(a.state_answer(&Value::Null), json!({"pos": vec![2047; 6], "load": vec![0; 6], "hold": false}));
+        assert_eq!(a.state_answer(&Value::Null), json!({"pos": vec![2047; 6], "load": vec![0; 6], "hold": false, "age": null}));
+    }
+
+    /// 서보가 답하지 않는 동안 자세는 옛것이고, 답의 age 가 그것을 말한다. 지나간 시각을 물으면 0
+    #[test]
+    fn the_state_tells_how_old_it_is() {
+        let (a, ..) = arm(None, 0.0);
+        a.bus().dark = (0.1, 9.0);
+        let t0 = now();
+        while now() - t0 < 0.5 {
+            a.read();
+            std::thread::sleep(POLL);
+        }
+        let last = a.ring.lock().unwrap().back().unwrap().0;
+        let age = |req: Value| a.state_answer(&req)["age"].as_f64().unwrap();
+        assert!((age(json!({"cmd": "state"})) - (now() - last)).abs() < 0.05 && now() - last > 0.3);
+        assert!((age(json!({"t": last + 0.25})) - 0.25).abs() < 0.002 && age(json!({"t": last - 0.01})) == 0.0);
+        a.bus().dark = (0.0, 0.0);
+        a.read();
+        assert!(age(Value::Null) < 0.1);
     }
 
     #[test]
@@ -1053,6 +1310,86 @@ mod tests {
             (0..40u16).find_map(|k| w.stop(&[2100.0, 2000.0, 2000.0, 2000.0, 2047.0, 2400.0], [2000 + step * k, 2000, 2000, 2000, 2047, 2400], [load, 0, 0, 0, 0, 0]))
         };
         assert_eq!((run(800, 0), run(800, 3), run(600, 0)), (Some("collision stop (jammed)"), None, None));
+    }
+
+    /// 실물에서 줄에 걸린 두 동작(2026-12-25, 회전 관절의 건 틱 · 읽은 틱 · 부하): 7 V 로 주저앉아 서던 때보다 먼저 서고, 물러날 데는 당겨지기 전이다
+    #[test]
+    fn the_two_real_snags_stop_early() {
+        #[rustfmt::skip]
+        let first = [(2180, 2234, 336), (2168, 2223, 352), (2156, 2211, 336), (2144, 2198, 324), (2131, 2185, 324), (2119, 2172, 312), (2107, 2161, 332), (2095, 2152, 364), (2083, 2142, 376), (2071, 2131, 380), (2059, 2119, 376), (2047, 2107, 376), (2034, 2096, 388), (2022, 2085, 392), (2010, 2075, 420), (1998, 2064, 432), (1986, 2056, 468), (1974, 2049, 512), (1962, 2043, 576), (1949, 2038, 632), (1937, 2031, 668), (1925, 2023, 700), (1913, 2017, 748), (1901, 2010, 784), (1889, 2003, 820), (1877, 1998, 888), (1865, 1997, 988), (1865, 1997, 1000), (1846, 1997, 1000), (1828, 1997, 1000), (1816, 1997, 1000), (1804, 1997, 1000), (1792, 1997, 1000), (1780, 1997, 1000)];
+        #[rustfmt::skip]
+        let second = [(2013, 2013, 136), (2013, 2013, 0), (2013, 2015, 28), (2013, 2021, 96), (2013, 2023, 100), (2013, 2024, 96), (2013, 2024, 100), (2013, 2024, 96), (2013, 2024, 96), (2013, 2024, 96), (2013, 2024, 96), (2013, 2024, 96), (2013, 2024, 96), (2013, 2024, 96), (2013, 2024, 96), (2013, 2024, 96), (2013, 2024, 96), (2013, 2024, 96), (2012, 2024, 96), (2007, 2024, 108), (1998, 2024, 156), (1986, 2024, 216), (1974, 2024, 332), (1972, 2023, 332), (1960, 2023, 448), (1948, 2020, 508), (1936, 2014, 540), (1924, 2006, 568), (1912, 1998, 608), (1910, 1996, 608), (1897, 1990, 652), (1885, 1981, 672), (1873, 1973, 716), (1861, 1964, 732), (1859, 1963, 732), (1847, 1952, 740), (1835, 1944, 772), (1824, 1939, 848), (1829, 1934, 896), (1813, 1934, 880), (1805, 1934, 872), (1789, 1934, 892), (1826, 1934, 1000), (1826, 1934, 1000), (1812, 1934, 1000), (1802, 1934, 1000)];
+        let run = |rows: &[(u16, u16, u16)]| {
+            let path: Vec<Step> = rows.iter().map(|&(c, p, l)| ([c, 0, 0, 0, 0, 0], [p, 0, 0, 0, 0, 0], [l, 0, 0, 0, 0, 0])).collect();
+            let n = (1..=path.len()).find(|&n| snagged(&path[..n])).unwrap();
+            let way = way_out(&path[..n]);
+            (path[n - 1].1[0], path[n - 1].2[0], way[0][0], way[way.len() - 1][0], path.len() - n)
+        };
+        let (a, b) = (run(&first), run(&second));
+        println!("{a:?} {b:?}");
+        assert_eq!((a.0, a.1, b.0, b.1), (2023, 700, 1996, 608));
+        // 물러날 데: 첫째는 부하 332 이던 2161 둘레, 둘째는 이미 당겨진 채 시작한 2013
+        assert!((a.2 - 2023.0).abs() < 13.0 && (2140.0..2170.0).contains(&a.3) && a.4 >= 10, "{a:?}");
+        assert!((b.2 - 1996.0).abs() < 13.0 && (1998.0..=2013.0).contains(&b.3) && b.4 >= 12, "{b:?}");
+    }
+
+    /// 줄이 당기면 부하 900 전에 서고, 온 길로 물러나 힘이 풀린다. 든 물체는 놓지 않고, 토크는 켜 둔다. 줄이 없는 데서는 그대로 간다
+    #[test]
+    fn a_pulling_cable_sends_the_pan_back() {
+        for block in [0.0, 1600.0] {
+            let k = |x: f64, y: f64, g: f64| [x, y, 2047.0, 2047.0, 2047.0, g];
+            let (a, limits, _) = arm(None, block);
+            let g = if block > 0.0 { 1333.0 } else { 2400.0 };
+            if block > 0.0 {
+                assert!(a.run_keys(&[(0.6, k(2047.0, 2047.0, g)), (1.2, k(2047.0, 2047.0, g))], STAY)["ok"] == true && a.holds());
+            }
+            assert_eq!(a.run_keys(&[(0.5, k(1847.0, 2000.0, g))], STAY)["ok"], true);
+            a.bus().pull = 1750.0;
+            let r = a.run_keys(&[(1.6, k(1047.0, 1800.0, g))], OFF);
+            let (at, end) = (r["pan_limit"].as_f64().unwrap(), r["pos"][0].as_f64().unwrap());
+            println!("{r}");
+            assert!(r["ok"] == false && r["why"].as_str().unwrap().contains("camera cable") && !r["why"].as_str().unwrap().contains("again"), "{r}");
+            assert!(at > 1750.0 - 800.0 / 6.0 && end > 1700.0 && end < 1850.0 && a.bus().on, "{r}");
+            assert!((a.bus().goal[0] - end).abs() < 5.0 && a.read().unwrap().1[0] < LOOSE);
+            if block > 0.0 {
+                assert!(a.holds() && a.bus().goal[5] == 1600.0 - HOLD_STEP && *limits.lock().unwrap() == vec![HOLD_FRAC], "{}", a.bus().goal[5]);
+            }
+            // 물러난 데서 다른 쪽으로 간다
+            assert_eq!(a.run_keys(&[(0.4, k(2047.0, 2000.0, g))], STAY)["ok"], true);
+        }
+    }
+
+    /// 실물 기록 전체에서 줄 걸림 규칙이 무엇을 세우나: `PAM_TRACES=<servo_trace 폴더> cargo test … snags_in_the_traces -- --ignored --nocapture`
+    #[test]
+    #[ignore = "실물 기록(data/servo_trace)이 있어야 한다"]
+    fn snags_in_the_traces() {
+        let six = |v: &Value| -> [u16; 6] { std::array::from_fn(|i| v[i].as_u64().unwrap_or(0) as u16) };
+        let mut files: Vec<_> = std::fs::read_dir(std::env::var("PAM_TRACES").expect("PAM_TRACES")).unwrap().flatten().map(|d| d.path()).filter(|p| p.extension().is_some_and(|e| e == "jsonl")).collect();
+        files.sort();
+        let (mut n, mut new_only) = ([0; 2], vec![]);
+        for f in &files {
+            let (mut path, mut old, mut new, mut ok, mut w) = (Vec::<Step>::new(), None, None, false, Watch { cable: true, ..Default::default() });
+            for v in std::fs::read_to_string(f).unwrap().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+                ok |= v["end"]["ok"] == true;
+                if v["tc"].is_null() {
+                    continue;
+                }
+                let s = (six(&v["cmd"]), six(&v["read"]), six(&v["load"]));
+                path.push(s);
+                let t = v["tr"].as_f64().unwrap();
+                new = new.or(snagged(&path).then(|| (t, s.1[0], s.2[0], way_out(&path).last().map(|q| q[0]))));
+                old = old.or(w.stop(&s.0.map(|x| x as f64), s.1, s.2).map(|_| t));
+            }
+            n[ok as usize] += 1;
+            if let Some(x) = new {
+                println!("{} 됨 {ok} 줄 걸림 {x:?} 앞선 규칙 {old:?}", f.file_stem().unwrap().to_string_lossy());
+                if ok && old.is_none_or(|o| o < x.0) {
+                    new_only.push(f.clone());
+                }
+            }
+        }
+        println!("된 것 {} · 선 것 {}, 새 규칙만 세우는 된 동작 {}", n[1], n[0], new_only.len());
+        assert!(new_only.is_empty(), "{new_only:?}");
     }
 
     /// 줄이 당기기 시작하면 목표를 따라가고 있어도 선다
@@ -1169,6 +1506,36 @@ mod tests {
         let r = a.run_keys(&[(0.5, k(2047.0, 1333.0)), (0.9, k(2047.0, 2100.0)), (1.8, k(2147.0, 1333.0)), (4.0, k(2147.0, 1333.0))], End { until_hold: true, ..STAY });
         assert!(r["ok"] == true && a.holds() && r["pos"][0] == 2147, "{r}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 계획한 자세에 있지 않으면 움직이지 않는다. 정착하지 않고 끝난 동작의 답에서 계획한 것은 팔이 그 목표까지 마저 간 뒤에도 받고, 그 길을 벗어났으면 거절한다
+    #[test]
+    fn a_plan_from_elsewhere_does_not_move_the_arm() {
+        let k = |x: f64| [x, 2047.0, 2047.0, 2047.0, 2047.0, 2400.0];
+        let said = |r: &Value| r["why"].as_str().is_some_and(|w| w.contains("planned from: joint 1 "));
+        let (a, ..) = arm(None, 0.0);
+        let r = a.run_from(&[(0.2, k(2200.0))], STAY, Some(k(1980.0)), &mut || false);
+        assert!(said(&r) && !a.bus().on, "{r}");
+        // 처짐만큼 다른 것과 집게가 다른 것은 같은 자리다
+        assert_eq!(a.run_from(&[(0.2, k(2200.0))], STAY, Some([2100.0, 2047.0, 2047.0, 2047.0, 2047.0, 1400.0]), &mut || false)["ok"], true);
+
+        // 뒤처진 채 끝난 동작: 답은 2247 쯤, 목표는 2600
+        let flow = End { settle: false, ..STAY };
+        for (moved, ok) in [(None, true), (Some(2500.0), true), (Some(2047.0), false)] {
+            let (a, ..) = arm(None, 0.0);
+            *a.went.lock().unwrap() = Some(([2247, 2047, 2047, 2047, 2047, 2400], k(2600.0)));
+            a.bus().pos[0] = moved.unwrap_or(2600.0);
+            let r = a.run_from(&[(0.2, k(2650.0))], flow, Some(k(2247.0)), &mut || false);
+            assert!(r["ok"] == ok && said(&r) != ok, "{moved:?} {r}");
+        }
+        // 바로 이어지는 요청들
+        let (a, ..) = arm(None, 0.0);
+        let mut at = k(2047.0);
+        for i in 1..=5 {
+            let r = a.run_from(&[(0.15, k(2047.0 + 150.0 * i as f64))], flow, Some(at), &mut || false);
+            assert_eq!(r["ok"], true, "{i} {r}");
+            at = std::array::from_fn(|i| r["pos"][i].as_f64().unwrap());
+        }
     }
 
     /// 끝까지 닫지 않는 키는 미리 오므리는 것: 집게가 목표에 못 미쳐 서도 문 것이 아니다
@@ -1298,6 +1665,133 @@ mod tests {
         assert_eq!(go(2047.0)["ok"], true);
     }
 
+    /// 동작 포트를 연 가짜 팔: (팔, 주소)
+    fn served(block: f64) -> (Arc<Arm<Fake>>, std::net::SocketAddr) {
+        let (a, ..) = arm(None, block);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (at, b) = (l.local_addr().unwrap(), a.clone());
+        std::thread::spawn(move || l.incoming().flatten().for_each(|c| { let b = b.clone(); std::thread::spawn(move || b.h_move(c)); }));
+        (a, at)
+    }
+    /// 한 줄 보내고 답 한 줄
+    fn tell(at: std::net::SocketAddr, v: Value) -> Value {
+        let mut c = TcpStream::connect(at).unwrap();
+        writeln!(c, "{v}").unwrap();
+        let mut l = String::new();
+        BufReader::new(c).read_line(&mut l).unwrap();
+        serde_json::from_str(&l).unwrap()
+    }
+    /// 회전 관절이 3 초에 1600 틱을 가는 동작(533 틱/s), 끝나면 토크 끔
+    fn long(g: f64) -> Value {
+        json!({"keys": [[3.0, [3647, 2047, 2047, 2047, 2047, g]]], "torque_off_end": true})
+    }
+
+    /// 멈추라고 하면 길 위에서 부드럽게 서고 토크는 켜 둔다. 쥔 것은 놓지 않는다. 다음 동작은 바로 받는다
+    #[test]
+    fn a_stop_request_ends_the_running_motion() {
+        for block in [0.0, 1600.0] {
+            let (a, at) = served(block);
+            if block > 0.0 {
+                assert_eq!(tell(at, json!({"keys": [[0.6, [2047, 2047, 2047, 2047, 2047, 1333]], [1.2, [2047, 2047, 2047, 2047, 2047, 1333]]]}))["ok"], true);
+            }
+            let run = std::thread::spawn(move || tell(at, long(if block > 0.0 { 1333.0 } else { 2400.0 })));
+            std::thread::sleep(Duration::from_millis(800));
+            let mut seen = vec![];
+            let t = Instant::now();
+            assert_eq!(tell(at, json!({"stop": true})), json!({"ok": true, "running": true}));
+            while !run.is_finished() {
+                seen.push((t.elapsed().as_secs_f64(), a.bus().goal[0]));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let r = run.join().unwrap();
+            assert!(r["ok"] == false && r["why"].as_str().unwrap().starts_with("stopped by request") && a.bus().on, "{r}");
+            assert!(t.elapsed().as_secs_f64() < 1.2, "{:?}", t.elapsed());
+            // 되돌아가거나 튀지 않고 선다: 533 틱/s 에서 0.2 초에 멈추면 53 틱
+            let (first, last) = (seen[0].1, a.bus().goal[0]);
+            assert!(seen.windows(2).all(|w| w[1].1 >= w[0].1) && last - first < 53.0 + 40.0 && last < 2700.0, "{seen:?}");
+            assert!(a.holds() == (block > 0.0) && (block == 0.0 || a.bus().goal[5] == 1600.0 - HOLD_STEP));
+            assert_eq!(tell(at, json!({"keys": [[0.3, [last, 2047, 2047, 2047, 2047, 2400]]]}))["ok"], true);
+        }
+    }
+
+    /// 도는 것이 없을 때 온 멈춤은 곧 오는 동작 하나를 세우고, 그 뒤와 한참 뒤의 것은 그대로 간다
+    #[test]
+    fn a_stop_between_two_motions_catches_the_next() {
+        let (a, at) = served(0.0);
+        let go = || tell(at, json!({"keys": [[0.2, [2100, 2047, 2047, 2047, 2047, 2400]]]}));
+        assert_eq!(tell(at, json!({"stop": true}))["running"], false);
+        assert!(go()["why"].as_str().unwrap().contains("not started") && !a.bus().on);
+        assert_eq!(go()["ok"], true);
+        // 쉬러 가는 것은 멈춤 바로 뒤에도 된다
+        assert_eq!(tell(at, json!({"stop": true}))["running"], false);
+        let r = tell(at, json!({"keys": [[0.3, [2047, 2047, 2047, 2047, 2047, 2400]]], "torque_off_end": true}));
+        assert!(r["ok"] == true && r["pos"][0] == 2047 && !a.bus().on, "{r}");
+        assert_eq!(tell(at, json!({"stop": true}))["running"], false);
+        std::thread::sleep(Duration::from_secs_f64(HALT_NEXT + 0.1));
+        assert_eq!(go()["ok"], true);
+    }
+
+    #[test]
+    fn a_stop_request_ends_a_stream() {
+        let (a, at) = served(0.0);
+        let mut c = TcpStream::connect(at).unwrap();
+        c.set_nodelay(true).unwrap();
+        let mut r = BufReader::new(c.try_clone().unwrap());
+        let mut say = |v: Value| -> Value {
+            c.write_all(format!("{v}\n").as_bytes()).unwrap();
+            let mut l = String::new();
+            r.read_line(&mut l).unwrap();
+            serde_json::from_str(&l).unwrap()
+        };
+        say(json!({"stream": true}));
+        assert_eq!(say(json!({"goal": [2060, 2047, 2047, 2047, 2047, 2400]}))["ok"], true);
+        assert_eq!(tell(at, json!({"stop": true}))["running"], true);
+        let end = say(json!({"goal": [2070, 2047, 2047, 2047, 2047, 2400]}));
+        assert!(end["ok"] == false && end["why"] == "stopped by request" && a.bus().on, "{end}");
+    }
+
+    /// 부른 쪽이 답 전에 떠나면 선다. 보내기만 닫고 기다리는 쪽에는 끝까지 가서 답한다
+    #[test]
+    fn a_motion_ends_when_its_caller_is_gone() {
+        let (a, at) = served(0.0);
+        let mut c = TcpStream::connect(at).unwrap();
+        writeln!(c, "{}", json!({"keys": long(2400.0)["keys"]})).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(a.halt.lock().unwrap().0);
+        drop(c);
+        let t = Instant::now();
+        while a.halt.lock().unwrap().0 {
+            assert!(t.elapsed().as_secs_f64() < 1.5, "아직 돈다");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(a.bus().goal[0] < 2700.0 && a.bus().on, "{}", a.bus().goal[0]);
+
+        let mut c = TcpStream::connect(at).unwrap();
+        writeln!(c, "{}", json!({"keys": [[1.0, [2047, 2047, 2047, 2047, 2047, 2400]]]})).unwrap();
+        c.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut l = String::new();
+        BufReader::new(c).read_line(&mut l).unwrap();
+        let r: Value = serde_json::from_str(&l).unwrap();
+        assert!(r["ok"] == true && r["pos"][0] == 2047, "{l}");
+    }
+
+    /// 쉬러 가는 동작은 부른 쪽이 떠나도 끝까지 가서 토크를 끈다
+    #[test]
+    fn going_to_rest_outlives_its_caller() {
+        let (a, at) = served(0.0);
+        let mut c = TcpStream::connect(at).unwrap();
+        writeln!(c, "{}", json!({"keys": [[1.2, [2447, 2047, 2047, 2047, 2047, 2400]]], "torque_off_end": true})).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(a.halt.lock().unwrap().0 && a.bus().on);
+        drop(c);
+        let t = Instant::now();
+        while a.halt.lock().unwrap().0 {
+            assert!(t.elapsed().as_secs_f64() < 5.0, "아직 돈다");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(a.bus().pos[0] == 2447.0 && !a.bus().on, "{}", a.bus().pos[0]);
+    }
+
     /// 틱 하나가 수가 아니면 그 관절을 가운데로 보내지 않고 거절한다
     #[test]
     fn a_key_with_a_hole_does_not_move_the_arm() {
@@ -1312,6 +1806,25 @@ mod tests {
             let mut l = String::new();
             r.read_line(&mut l).unwrap();
             assert!(l.contains("did not move") && !a.bus().on, "{l}");
+        }
+    }
+
+    /// 웹 페이지가 보낸 HTTP 요청의 본문은 동작 명령으로 읽히지 않는다: 첫 줄에서 끊긴다. 도중의 틀린 줄도 같다
+    #[test]
+    fn a_web_page_cannot_move_the_arm() {
+        let keys = r#"{"keys": [[0.1, [2300, 2047, 2047, 2047, 2047, 2400]]]}"#;
+        let head = |m: &str| format!("{m} / HTTP/1.1\r\nHost: 127.0.0.1:7757\r\nContent-Type: text/plain;charset=UTF-8\r\nContent-Length: {}\r\n\r\n", keys.len());
+        for text in [format!("{}{keys}", head("POST")), format!("{}{keys}\n", head("POST")), format!("{}{keys}\n{keys}\n", head("PUT")), format!("\r\n{keys}\n"), format!("{{\"keys\": 1}}\nhello\n{keys}\n")] {
+            let (a, ..) = arm(None, 0.0);
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (b, s) = (a.clone(), l.accept().unwrap().0);
+            c.write_all(text.as_bytes()).unwrap();
+            // 보내기를 닫지 않아도 서버가 스스로 끊는다
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(b.h_move(s)));
+            rx.recv_timeout(Duration::from_secs(5)).expect("연결을 끊지 않음");
+            assert!(!a.bus().on && a.bus().pos[0] == 2047.0, "{text}");
         }
     }
 
@@ -1344,6 +1857,25 @@ mod tests {
         let row: Value = std::fs::read_to_string(file).unwrap().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|r| r["cmd"].is_array()).unwrap();
         assert!(sent < 2147.0 && row["cmd"][0] == sent as u16, "{sent} {row}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 전원이 약해 팔의 힘을 빼도 쥔 물체는 같은 힘으로 조인다. 그대로 선 뒤에도
+    #[test]
+    fn a_weak_supply_does_not_loosen_the_grip() {
+        let (a, ..) = arm(None, 1600.0);
+        *a.cur.lock().unwrap() = Some(([2047, 2047, 2047, 2047, 2047, 1600], [1000, 1000, 1000, 0, 0, 300]));
+        a.grip.lock().unwrap().0 = Phase::Hold(1600.0);
+        for _ in 0..20 {
+            a.set_goal(&[2247.0, 2047.0, 2047.0, 2047.0, 2047.0, 1600.0 - HOLD_STEP]);
+        }
+        let g = a.bus().goal;
+        assert!(g[0] < 2147.0 && g[5] == 1600.0 - HOLD_STEP, "{g:?}");
+        a.set_goal(&a.stay(&[2047, 2047, 2047, 2047, 2047, 1600]).map(|x| x as f64));
+        assert_eq!(a.bus().goal[5], 1600.0 - HOLD_STEP);
+        // 아직 물지 않은 집게는 팔과 함께 줄인다
+        a.grip.lock().unwrap().0 = Phase::Free;
+        (0..5).for_each(|_| drop(a.set_goal(&[2047.0, 2047.0, 2047.0, 2047.0, 2047.0, 1333.0])));
+        assert!(a.bus().goal[5] > 1400.0, "{}", a.bus().goal[5]);
     }
 
     #[test]

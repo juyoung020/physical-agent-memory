@@ -379,6 +379,13 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- When the camera cable holds the pan back, the real arm stops about 0.3 s earlier, before the supply sags, and backs off the way it came until the cable is loose, without letting go of a held object.
+- A running motion can be stopped with `{"stop": true}` on the motion port, and it stops by itself, smoothly and without letting go, when the program that asked for it is gone (Ctrl-C); a motion to rest goes on and turns the torque off.
+- A motion planned from a pose the arm has left in the meantime (another session moved it, or it sagged without power) is refused instead of driven along a way nobody checked.
+- Every answer of the state port says how old the pose is (`age`), so a pose from before a power dip can be told from the present one.
+- Turning the torque off is read back from every servo and repeated; `pam-arm rest` says so when a joint stays on.
+- A held object stays squeezed as hard when the servo server holds the arm back for a weak power supply.
+- A web page open in a browser on the arm's computer could move the arm by posting to the motion port; the servo server now closes a connection at the first line that is not JSON.
 - Cables on the map no longer stop `pam-arm rl on pick` and `pam-arm seq`: they bend out of the way, so they are left out of the collision check and of the physics that chooses a grasp.
 - `push` in `pam-arm seq` may touch everything that lies in its way, not only the nearest object, so a tube with a cable over it can be pushed aside.
 - `pam-arm seq` knows how a thin-walled object such as a roll of tape hangs in the jaws even when the map draws its wall too thick, and no longer refuses free places because it would lean.

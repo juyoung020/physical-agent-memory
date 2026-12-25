@@ -411,7 +411,7 @@ fn back(v: &[String]) -> Result<Value, String> {
     }).collect();
     let w = way_back(&rows, now[5]).ok_or("the trace has no grasp")?;
     let id = last["object"].as_str().and_then(|o| o.trim_start_matches('O').split(' ').next()?.parse().ok());
-    let at = crate::moveto::send(&arm, &w, false, id)?;
+    let at = crate::moveto::send_from(&arm, &now, &w, false, id)?;
     let r = json!({"ok": true, "policy": "back", "object": last["object"], "on": false, "ticks": at, "at": crate::source::now()});
     put_status(&r);
     Ok(r)
@@ -650,7 +650,7 @@ fn on(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     let mut r = (|| {
         if !before.is_empty() {
             put_status(&json!({"on": true, "policy": name, "object": label, "at": crate::source::now() + 10.0}));
-            crate::moveto::send(&arm, &before, false, None)?;
+            crate::moveto::send_from(&arm, &start, &before, false, None)?;
         }
         let mut r = drive(p.as_mut(), &arm, secs, if onto.is_some() { "pick" } else { name }, &label, id, true)?;
         let Some(on) = onto.filter(|_| r["ok"] == true) else { return Ok(r) };

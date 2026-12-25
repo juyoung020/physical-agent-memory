@@ -19,6 +19,9 @@ const ADDR_ACC_MAX: u8 = 85;
 /// 가장 큰 가속(100 틱/s² 씩, 254 = 끝까지). 나올 때 값 50 은 관절을 5000 틱/s² 로 묶고, 바꾼 값은 41 을 쓴 뒤에야 적용된다(실물 2026-12-25). LeRobot 도 둘 다 254 로 쓴다
 const ACC_MAX: u8 = 254;
 
+/// 토크 끄기를 되읽어 확인하며 쓰는 횟수
+const OFF_TRIES: u32 = 3;
+
 /// 직렬 포트(1 Mbps 8N1, 읽기 제한 20 ms)
 struct Port {
     f: std::fs::File,
@@ -200,10 +203,16 @@ impl motion::Bus for Bus {
             self.write(id, ADDR_TORQUE, &[1]);
         }
     }
-    fn disable(&mut self) {
-        for id in 1..=6u8 {
-            self.write(id, ADDR_TORQUE, &[0]);
-        }
+    fn disable(&mut self) -> Vec<u8> {
+        // 쓰기 꾸러미 하나가 깨지면 그 관절만 켜진 채 남는다: 되읽어 꺼진 것을 보고, 아니면 다시 쓴다
+        (1..=6u8)
+            .filter(|&id| {
+                !(0..OFF_TRIES).any(|_| {
+                    self.write(id, ADDR_TORQUE, &[0]);
+                    self.read(id, ADDR_TORQUE, 1).is_some_and(|v| v[0] == 0)
+                })
+            })
+            .collect()
     }
     fn grip_goal(&mut self) -> Result<Option<u16>, String> {
         // 토크 켬 · 가속 · 목표
@@ -263,6 +272,9 @@ mod tests {
         (unsafe { std::fs::File::from_raw_fd(m) }, Bus { p: Port { f, wait: Duration::from_secs(10) }, volt: None, acc: 0 })
     }
 
+    /// 가짜 서보에서 앞으로 잃을 토크 쓰기의 수를 두는 레지스터
+    #[cfg(target_os = "linux")]
+    const LOSE: usize = 90;
     /// 레지스터를 읽고 쓰는 가짜 서보 여섯. 토크가 켜진 관절은 목표에 바로 가 있고, 집게는 물체(block 틱)에 막힌다
     #[cfg(target_os = "linux")]
     type Regs = std::sync::Arc<std::sync::Mutex<[[u8; 96]; 7]>>;
@@ -290,6 +302,7 @@ mod tests {
             let (id, a) = (h[2] as usize, b[1] as usize);
             match b[0] {
                 2 => { let v = r[id][a..a + b[2] as usize].to_vec(); m.write_all(&answer(id as u8, &v)).unwrap() }
+                3 if a == 40 && r[id][LOSE] > 0 => { r[id][LOSE] -= 1; m.write_all(&answer(id as u8, &[])).unwrap() }
                 3 => { r[id][a..a + b.len() - 3].copy_from_slice(&b[2..b.len() - 1]); m.write_all(&answer(id as u8, &[])).unwrap() }
                 _ => b[3..b.len() - 1].chunks(b[2] as usize + 1).for_each(|c| r[c[0] as usize][a..a + c.len() - 1].copy_from_slice(&c[1..])),
             }
@@ -324,6 +337,24 @@ mod tests {
                 assert!(arm.holds() && u16::from_le_bytes([g[42], g[43]]) < block - 20 && u16::from_le_bytes([g[48], g[49]]) == 700, "{name} {r}");
             }
         }
+    }
+
+    /// 토크 끄는 꾸러미가 한두 번 깨져도 여섯 다 꺼지고, 끝내 안 꺼지면 됨이라고 하지 않는다
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn torque_off_is_read_back() {
+        for (lose, off) in [(0, true), (2, true), (200, false)] {
+            let (regs, bus) = servos(0, 1, 1900);
+            regs.lock().unwrap()[3][LOSE] = lose;
+            let left = motion::Bus::disable(&mut { bus });
+            let on: Vec<u8> = (1..=6).filter(|&id| regs.lock().unwrap()[id as usize][40] == 1).collect();
+            assert!(left == on && left.is_empty() == off, "{lose} {left:?} {on:?}");
+        }
+        let (regs, bus) = servos(0, 1, 1900);
+        let arm = server(bus, "off");
+        regs.lock().unwrap()[3][LOSE] = 200;
+        let r = arm.run_keys(&[(0.2, [2047.0, 2047.0, 2047.0, 2047.0, 2047.0, 1900.0])], motion::End { torque_off: true, settle: true, until_hold: false });
+        assert!(r["ok"] == false && r["why"].as_str().unwrap().contains("servo [3]"), "{r}");
     }
 
     /// 집게 서보가 답하지 않으면 빈손이라고 하지 않는다

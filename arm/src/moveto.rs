@@ -428,7 +428,12 @@ fn pan_push(trace: &str) -> u64 {
 /// 실물로 한 구간. hold: 이 구간에 쥐거나 들고 있는 기억 물체 번호(서보 서버가 상태에 실어 지도가 그 물체를 든 것으로 잡게).
 /// 서보가 서거나 회전 관절 부하가 넘으면 Err
 pub(crate) fn send(arm: &ArmAddr, w: &[Way], off: bool, hold: Option<u64>) -> Result<[f64; 6], String> {
-    send_as(arm, w, &json!({"torque_off_end": off}), hold).map(|x| x.pos)
+    send_as(arm, None, w, &json!({"torque_off_end": off}), hold).map(|x| x.pos)
+}
+
+/// [`send`] 와 같고, from = 이 길을 계획할 때 팔이 있던 자세(틱). 팔이 그사이 다른 데로 갔으면 서보 서버가 움직이지 않고 거절한다
+pub(crate) fn send_from(arm: &ArmAddr, from: &[f64; 6], w: &[Way], off: bool, hold: Option<u64>) -> Result<[f64; 6], String> {
+    send_as(arm, Some(from), w, &json!({"torque_off_end": off}), hold).map(|x| x.pos)
 }
 
 /// 보낸 동작이 끝난 뒤: 관절, 동작 기록(jsonl 글), 경유점마다의 시각(s), 보낸 시각(Unix s)
@@ -439,8 +444,8 @@ pub(crate) struct Sent {
     pub(crate) at: f64,
 }
 
-/// [`send`] 와 같고, 끝나는 방법(motion::End)을 how 로 준다. how 의 held = 턱을 다문 채 갈 때의 배율(기본 [`HELD`])
-pub(crate) fn send_as(arm: &ArmAddr, w: &[Way], how: &Value, hold: Option<u64>) -> Result<Sent, String> {
+/// [`send`] · [`send_from`] 과 같고, 끝나는 방법(motion::End)을 how 로 준다. how 의 held = 턱을 다문 채 갈 때의 배율(기본 [`HELD`])
+pub(crate) fn send_as(arm: &ArmAddr, from: Option<&[f64; 6]>, w: &[Way], how: &Value, hold: Option<u64>) -> Result<Sent, String> {
     let s = arm.state()?;
     let keys = timed_held(&s, w, how["held"].as_f64().unwrap_or(HELD));
     let mut req = how.clone();
@@ -448,6 +453,9 @@ pub(crate) fn send_as(arm: &ArmAddr, w: &[Way], how: &Value, hold: Option<u64>) 
     let at = crate::source::now();
     if let Some(id) = hold {
         req["hold_id"] = json!(id);
+    }
+    if let Some(q) = from {
+        req["from"] = json!(q);
     }
     let v = arm.request(&req)?;
     if v["ok"] != true {
@@ -1056,11 +1064,11 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     let k = |n: &str| w.iter().position(|x| x.0 == n).unwrap();
     let f = full(w);
     record(dir, &start, &objs, o, to, plans[i].1["turn_deg"].as_f64().unwrap_or(0.0), &f);
-    let act = send(&arm, &f[..f.len() - w.len() + k("down") + 1], false, None).map_err(|e| stop("approach", e))?;
+    let act = send_from(&arm, &start, &f[..f.len() - w.len() + k("down") + 1], false, None).map_err(|e| stop("approach", e))?;
     // 처짐을 바로잡은 명령을 닫고 머무는 동안에도 그대로 건다(원래 명령으로 돌아가면 다시 처진다)
     let (down, sag_down) = unsag(&arm, &w[k("down")].1, &act).map_err(|e| stop("approach", e))?;
     let held_at = |n: &'static str, x: &[f64; 6]| -> Way { (n, [x[0], x[1], x[2], x[3], x[4], w[k(n)].1[5]]) };
-    send(&arm, &[held_at("close", &down), held_at("hold", &down)], false, Some(o.id)).map_err(|e| stop("grasp", e))?;
+    let at = send_from(&arm, &sag_down[1], &[held_at("close", &down), held_at("hold", &down)], false, Some(o.id)).map_err(|e| stop("grasp", e))?;
     let (ok, g0, load) = held().map_err(|e| stop("grasp", e))?;
     // 놓침(빈 곳을 쥠 · 들다 미끄러짐): 벌리고 물러나, 더 해 볼 수 있으면 그 자리를 바라보고 아니면 쉬러 간다
     let missed = |at: &str, why: String| -> Value {
@@ -1088,20 +1096,20 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     if !ok {
         return Err(missed("down", format!("the jaws closed on nothing (tick {g0:.0}, load {load:.0})")));
     }
-    send(&arm, &w[k("lift")..=k("lift")], false, Some(o.id)).map_err(|e| stop("carry", e))?;
+    let at = send_from(&arm, &at, &w[k("lift")..=k("lift")], false, Some(o.id)).map_err(|e| stop("carry", e))?;
     // 든 뒤 집게가 빈손 닫힘까지 닫혔으면 미끄러져 놓친 것. 조금 더 닫힌 것은 무른 물체가 눌린 것(튜브: 1358 → 1349 로 쥔 채 들림, 손목 사진)
     let g1 = arm.state().map_err(|e| stop("carry", e))?[5];
     if g1 < g0 - 8.0 && g1 <= crate::held::grip_empty_tick() + crate::held::DROP_OVER_EMPTY {
         return Err(missed("lift", format!("the object slipped while lifting (gripper tick {g0:.0} → {g1:.0})")));
     }
     // 놓을 때는 처짐을 바로잡지 않는다: 물체가 책상에 닿아 있어 나아지지 않았다(실물: 6 → 6, 8 → 11 mm)
-    send(&arm, &w[k("above")..], false, Some(o.id)).map_err(|e| stop("carry", e))?;
+    let at = send_from(&arm, &at, &w[k("above")..], false, Some(o.id)).map_err(|e| stop("carry", e))?;
     out["put_down_unix"] = json!(crate::source::now());
     let turn = plans[i].1["turn_deg"].as_f64().unwrap_or(0.0);
     puts.push(Put { was: o.clone(), now: o.moved(to, turn.to_radians()), t: crate::source::now(), look });
     // 새 자리를 바라보며 머문 뒤 쉬러 감. 다음 작업이 있으면 물러난 그 자리에서 바로 이어 간다
     if !after.stay {
-        send(&arm, &after_ways(look), true, None).map_err(|e| stop("home", e))?;
+        send_from(&arm, &at, &after_ways(look), true, None).map_err(|e| stop("home", e))?;
     }
     out["held"] = json!({"tick": g0, "load": load});
     let tip = |t: &[f64; 6]| robot.tcp(&model_q(&robot, t)).p;
@@ -1378,7 +1386,7 @@ fn rest_arm(v: &[String]) -> Result<([f64; 6], Value), String> {
     let s = arm.state()?;
     // 이미 쉬는 자세 둘레면 위로 돌아가지 않고 바로
     let w = if (0..5).all(|k| (s[k] - REST[k]).abs() < 60.0) { (home_ways()[2..].to_vec(), json!({})) } else { clear_home(&s, &memory(v)) };
-    Ok((send(&arm, &w.0, true, None)?, w.1))
+    Ok((send_from(&arm, &s, &w.0, true, None)?, w.1))
 }
 
 /// 쉬러 가는 길 후보: 늘 가던 길, 바로 위로, 먼저 곧게 든 뒤, 지금 벌림 그대로 가는 것
@@ -1541,13 +1549,13 @@ fn sweep_job(v: &[String], robot_xml: &Path, t0: Instant) -> Result<Value, Value
     let mut r = json!({"ok": true, "plan_ms": r1(t0.elapsed().as_secs_f64() * 1e3), "motion_s": r1(timed(&start, &w).last().unwrap().0), "clearance_mm": r1(s.min_clearance * 1e3), "closest": pl.name(s.who)});
     if go {
         let stopped = |e: String| fail("home", e, "look at the wrist picture in the viewer, then pam-arm rest");
-        let mut from = 0;
+        let (mut from, mut at) = (0, start);
         for (k, (_, n)) in w.iter().enumerate().filter(|x| x.1.0 == "stop").map(|x| x.0).zip(SWEEP) {
-            send(&arm, &w[from..=k], false, None).map_err(stopped)?;
+            at = send_from(&arm, &at, &w[from..=k], false, None).map_err(stopped)?;
             wait_photos(&mem, n);
             from = k + 1;
         }
-        send(&arm, &w[from..], true, None).map_err(stopped)?;
+        send_from(&arm, &at, &w[from..], true, None).map_err(stopped)?;
         let objs = live(&mem).unwrap_or_default();
         // 메시를 미리 나눠 둔다: 바로 이어질 옮기기의 계획이 기다리지 않게
         objs.par_iter().for_each(|o| drop(solid::solid(o, "")));
@@ -1673,7 +1681,7 @@ pub fn touch(v: &[String]) -> Result<(), String> {
     }
     if v.iter().any(|a| a == "--go") {
         let keys: Vec<Value> = timed(&start, &w[1..]).iter().map(|(t, q)| json!([t, q])).collect();
-        let a = arm.request(&json!({"keys": keys, "torque_off_end": true}))?;
+        let a = arm.request(&json!({"keys": keys, "from": start, "torque_off_end": true}))?;
         if a["ok"] != true {
             return Err(format!("the servo server stopped the arm: {}", a["why"]));
         }
