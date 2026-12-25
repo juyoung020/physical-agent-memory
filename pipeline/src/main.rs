@@ -866,6 +866,8 @@ enum Again {
 
 struct Frame {
     t: f64,
+    /// 팔이 움직이며 찍음(팔 카메라 실시간 입력만)
+    moving: bool,
     p: V3,
     r: M3,
     rgb: Vec<u8>,
@@ -954,7 +956,7 @@ fn seg_stage_post(mut j: SegJob, s: &mut SegStages) -> (Frame, (seg::SegIn, seg:
         d
     });
     let mut sf = j.sf;
-    let f = Frame { t: sf.t, p: sf.p, r: sf.r, rgb: std::mem::take(&mut sf.rgb), w, h, depth: j.depth, dets, load: j.load, seg: j.t_front + j.t[1] + j.t[2], lost, held, held_live, gravity, no_map, anchor: sf.anchor, graph: j.graph,
+    let f = Frame { t: sf.t, moving: j.eye.moving, p: sf.p, r: sf.r, rgb: std::mem::take(&mut sf.rgb), w, h, depth: j.depth, dets, load: j.load, seg: j.t_front + j.t[1] + j.t[2], lost, held, held_live, gravity, no_map, anchor: sf.anchor, graph: j.graph,
         t_in: Some(j.t_in), t_ready: Some(Instant::now()), rides: std::mem::take(&mut sf.rides), grasp: sf.grasp.map(|g| mem_grasp(g, sf.flags)), own: std::mem::take(&mut sf.self_mask), look: j.bufs.1.look.take().filter(|_| j.do_seg), again: if j.eye.rest { Again::Rest } else { Again::No } };
     (f, j.bufs)
 }
@@ -1329,7 +1331,7 @@ impl Driver {
         }
         if !self.graph.is_empty() {
             let graph = std::mem::take(&mut self.graph);
-            body(Some(Frame { t: 0.0, p: [0.0; 3], r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], rgb: vec![], w: 0, h: 0, depth: Depth::default(), dets: None, load: 0.0, seg: 0.0, lost: true, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph, t_in: None, t_ready: None, rides: vec![], grasp: None, own: vec![], look: None, again: Again::No }));
+            body(Some(Frame { t: 0.0, moving: false, p: [0.0; 3], r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], rgb: vec![], w: 0, h: 0, depth: Depth::default(), dets: None, load: 0.0, seg: 0.0, lost: true, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph, t_in: None, t_ready: None, rides: vec![], grasp: None, own: vec![], look: None, again: Again::No }));
         }
         let (n, n_corr, n_seg) = (self.n, self.n_corr, self.stats.n); // 분할 수 = 끝난 것(밀려서 버린 장면은 세지 않음)
         common::info!("스트림 끝: 장면 {n} 개 받음, 지도 보정 바뀜 {n_corr} 번, 분할 {n_seg} 번, 집게로 뺀 검출 {}", self.stats.own);
@@ -1666,7 +1668,7 @@ impl Driver {
             let c1 = Instant::now();
             let (dets, look) = seg_frame(seg_, &rgb, w, h);
             let c2 = Instant::now();
-            Some(Frame { t, p, r, rgb, w, h, depth, dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, rides: vec![], grasp: None, own: vec![], look, again: Again::No })
+            Some(Frame { t, moving: false, p, r, rgb, w, h, depth, dets, load: (c1 - c0).as_secs_f64(), seg: (c2 - c1).as_secs_f64(), lost: false, held: false, held_live: false, gravity: false, no_map: false, anchor: 0, graph: vec![], t_in: None, t_ready: None, rides: vec![], grasp: None, own: vec![], look, again: Again::No })
         };
         if a.live > 0.0 {
             let (mut t_start, mut w_start) = (None::<f64>, Instant::now());
@@ -1906,7 +1908,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     *HELD_VIEW.lock().unwrap() = None;
     // 장면 하나를 지도 · 물체 기억에(None = 장면 없이 뒤처리만: 뷰 판 밀어 넣기)
     let mut body = |f: Option<Frame>| {
-            let Some(Frame { t, mut p, mut r, rgb, w, h, depth, dets, load, seg: seg_s, lost, held, held_live, gravity, no_map, anchor, graph, t_in, t_ready, rides, grasp, own, look, again }) = f else {
+            let Some(Frame { t, mut p, mut r, rgb, w, h, depth, dets, load, seg: seg_s, lost, held, held_live, gravity, no_map, anchor, graph, t_in, t_ready, rides, grasp, own, look, again, moving }) = f else {
                 view.tick();
                 return;
             };
@@ -2235,7 +2237,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             };
             // 막 놓았으면 이 장면의 판에 놓은 자리 점까지 담아 바로 낸다(뷰어는 이 판부터 쥔 물체를 따로 그리지 않음)
             let holds = holds_at(t, hold_n, &stream_fix, z0v);
-            mem.clock = t;
+            (mem.clock, mem.moving) = (t, moving);
             let tips = std::mem::take(&mut *TIPS.lock().unwrap());
             if carry.is_none() && grip.is_none() {
                 mem.touched(&tips);

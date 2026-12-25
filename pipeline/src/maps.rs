@@ -1083,6 +1083,8 @@ pub struct Memory {
     pub joined: std::collections::HashMap<u32, u32>,
     /// 마지막 빈 자리 판정 장면 시각(들고 간 물체의 CARRY_S 재기)
     pub now: f64,
+    /// 지금 장면을 팔이 움직이며 찍었나: 이런 장면은 물체가 없다는 증거로 쓰지 않는다
+    pub moving: bool,
     /// 침입체 판정의 배경 깊이(가만히 선 카메라, [`crate::Bg`])
     pub intr_bg: Option<crate::Bg>,
     /// 책상 생김새(길이 1): 점이 다 책상 높이인 큰 마스크의 프로토타입을 지수 평균
@@ -1097,7 +1099,7 @@ pub struct Memory {
 
 impl Memory {
     pub fn new(vox: f64, sup: f64) -> Memory {
-        Memory { objs: vec![], next: 0, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), bare: FastMap::default(), fast_gone: FastSet::default(), floor: 0.0, vacated: vec![], clock: 0.0, settled: false, owns: vec![], joined: Default::default(), now: 0.0, intr_bg: None, desk: None, hold_seq: 0, stacks: vec![], steps: true }
+        Memory { objs: vec![], next: 0, moving: false, vox, sup, merged: 0, n_seg: 0, index: KeyIndex::default(), centers: CenterGrid::default(), at: FastMap::default(), bare: FastMap::default(), fast_gone: FastSet::default(), floor: 0.0, vacated: vec![], clock: 0.0, settled: false, owns: vec![], joined: Default::default(), now: 0.0, intr_bg: None, desk: None, hold_seq: 0, stacks: vec![], steps: true }
     }
 
     /// objs 자리가 바뀐 뒤(지우기) id → 자리 표를 다시
@@ -2751,6 +2753,7 @@ impl Memory {
         let (vox, sup) = (self.vox, self.sup);
         // 센서 깊이(RGB-D): 깊이 모델과 달리 있는 물체를 통째로 책상 깊이로 메우며 깜빡이지 않음
         let sensor = depth.sensor();
+        let moving = self.moving;
         let Memory { objs, index, .. } = self;
         // 이 장면에 검출된 물체 상자(중심 · 크기): 검출이 닿은 자리의 물체는 사라지지 않는다(모델 깊이가 가까이서 물체를 몇 cm 밀어
         // 놓아 검출이 옆 조각에 붙어도, 그 자리에 물체가 보였다)
@@ -2878,6 +2881,11 @@ impl Memory {
                     o.cover_from = t;
                 }
                 o.covered_t = t;
+            }
+            // 팔이 움직이며 찍은 장면은 자리가 몇 mm – 1 cm 어긋나, 폭 1 cm 인 면도기 자루는 있는데도 세 장 만에 비어 보였다(실물 2026-12-25).
+            // 보였다는 증거로만 쓴다
+            if moving && hit * 2 < n.max(1) {
+                continue;
             }
             let is_low = sensor && n < ABSENT_PTS && low >= ABSENT_PTS;
             if touched {
@@ -4702,6 +4710,17 @@ mod tests {
         }).collect();
         assert_eq!(gone(&pen_run([0.3, 0.0, 0.28], &[], Some(&hide), true, true)), None, "둘레를 못 봄");
         assert_eq!(gone(&pen_run([0.3, 0.0, 0.28], &[], Some(&hide), true, false)), Some(LOW_NEED as usize - 1), "건드린 적이 없으면 그 자리만");
+    }
+
+    /// 팔이 움직이며 찍은 장면만으로는 지우지 않는다. 서서 보면 바로
+    #[test]
+    fn a_moving_arm_gives_no_evidence_of_absence() {
+        let run = |moving: bool| {
+            let mut m = mem_with(MUG.0, MUG.1);
+            m.moving = moving;
+            relook(&mut m, [0.27, 0.0, 0.45], &[], 0.001, 12).last().copied().unwrap()
+        };
+        assert_eq!((run(true), run(false)), (false, true));
     }
 
     /// 칸이 거의 다 비어 보여 지워진 물체는 없는 것이다: 옆 물체의 상자가 닿아 있어도, 남은 칸이 판정하기에 모자라도

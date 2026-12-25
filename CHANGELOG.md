@@ -399,6 +399,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- A thin object such as a razor no longer leaves the live map because photos taken while the arm moved past showed its place as empty.
 - A record of which almost everything was seen to be empty leaves the map; it stayed as a ghost with its full shape when too few of its cells were left to judge.
 - What was left in the jaws is recognised by the next `pam-arm seq` also after a refused place, and on every computer.
 - An arm that rests turned aside because something lies in its resting place gets up where it is before it turns, and `sweep` no longer refuses because of that object.
