@@ -299,12 +299,16 @@ const ABSENT_EDGE: f64 = 0.12;
 /// 검출 상자가 물체 상자에 이만큼(m) 안으로 닿으면 그 장면에 물체가 보인 것으로 본다(사라짐 판정)
 const DET_TOUCH: f64 = 0.01;
 /// 놓은 물체가 딛는 면 찾기([`Memory::ground`]): 물체 둘레로 보는 폭(m, 밑은 가려 못 봤을 수 있음) · 칸 한 변 · 바닥에서 위로 볼 폭(잰 관절값 · 점 잡음) ·
-/// 면으로 볼 칸의 몫 · 최소 칸 수
+/// 면으로 볼 칸의 몫 · 최소 칸 수 · 가운데를 지나는 금의 양쪽에 있어야 할 몫과 그 금의 방향 수([`holds_up`])
 const UNDER_M: f64 = 0.012;
 const UNDER_CELL: f64 = 0.006;
 const UNDER_UP: f64 = 0.012;
 const UNDER_SHARE: f64 = 0.15;
 const UNDER_MIN: usize = 10;
+const UNDER_SIDE: f64 = 0.05;
+const UNDER_DIRS: usize = 16;
+/// 한 면으로 볼 높이 폭(m): 깊이 잡음
+const UNDER_FLAT: f64 = 0.004;
 /// 놓을 때 옮긴 모양의 밑을 책상까지 내리는 높이 상한(m)
 const SET_DOWN_DZ: f64 = 0.06;
 /// 맨바닥 칸 크기(m)
@@ -343,6 +347,30 @@ pub const HERE: (crate::geom::M3, V3) = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0
 /// 물체 칸(6 mm)의 키
 pub fn cell_key(p: &V3) -> u64 {
     key(p, 0.006)
+}
+
+/// 물체를 받칠 수 있는 가장 높은 면의 높이: 본 칸들(물체 가운데에서의 자리, 높이) 가운데 그 높이까지 솟은 것이 UNDER_SHARE 이상이고, 가운데를 지나는 어느 금의
+/// 양쪽에도 UNDER_SIDE 이상 있다(그 면에서 UNDER_FLAT 안인 칸들의 가운뎃값을 냄. 무게 가운데가 딛는 칸들 안이라야 선다). 한쪽에만 닿은 옆 물건은 받침이 아니다: 테이프 옆에 붙은 1 cm 종이띠를 딛고
+/// 책상에서 12 mm 떠 있었다(실물 2026-12-25)
+fn holds_up(mut z: Vec<([f64; 2], f64)>) -> Option<f64> {
+    z.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let n = z.len() as f64;
+    let mut side = [0usize; UNDER_DIRS];
+    for (i, (p, h)) in z.iter().enumerate() {
+        for (k, s) in side.iter_mut().enumerate() {
+            let (y, x) = (k as f64 * std::f64::consts::TAU / UNDER_DIRS as f64).sin_cos();
+            *s += (x * p[0] + y * p[1] > 0.0) as usize;
+        }
+        if (i + 1) as f64 > n * UNDER_SHARE && side.iter().all(|&s| s as f64 >= n * UNDER_SIDE) {
+            return middle(z.iter().map(|x| x.1).filter(|x| *x >= h - UNDER_FLAT).collect());
+        }
+    }
+    middle(z.iter().map(|x| x.1).collect())
+}
+/// 가운뎃값
+fn middle(mut v: Vec<f64>) -> Option<f64> {
+    let k = v.len() / 2;
+    (!v.is_empty()).then(|| *v.select_nth_unstable_by(k, f64::total_cmp).1)
 }
 
 /// 놓은 물체가 책상에 선 자세. at: 쥐기 전(책상에 서 있던) 자세. 이미 바로 서 있거나, 넘어갈 만큼 기울었거나, 책상에서 멀면 그 몫은 그대로
@@ -1678,30 +1706,40 @@ impl Memory {
         self.place(i, to);
     }
 
-    /// 물체 id 가 지금 자리에서 딛는 면의 높이: 물체 밑과 둘레(UNDER_M)에 있는 장면 점(scene, 이름 없는 책 · 상자 윗면 포함)과 다른 물체의 칸 가운데
-    /// 물체 바닥 높이 low 에서 올라올 수 있는 만큼(UNDER_UP) 안의 가장 높은 면(칸의 UNDER_SHARE 가 그 높이 위). 그보다 높이 솟은 칸은 받침이 아니라
-    /// 서 있는 것의 옆면이다(집었다 제자리에 놓은 물체가 제 옛 벽을 딛고 놓을 때마다 1 cm 넘게 떠올랐다). 본 면이 없으면 None
+    /// 물체 id 가 지금 자리에서 딛는 면의 높이: 물체 밑(본 칸이 반이 안 되면 둘레 UNDER_M 까지)에 있는 장면 점(scene, 이름 없는 책 · 상자 윗면 포함)과
+    /// 다른 물체의 칸 가운데, 물체를 받칠 수 있는 가장 높은 면([`holds_up`]). 물체 바닥 높이 low 에서 UNDER_UP 넘게 솟은 칸은 받침이 아니라 서 있는
+    /// 것의 옆면이다(집었다 제자리에 놓은 물체가 제 옛 벽을 딛고 놓을 때마다 1 cm 넘게 떠올랐다). 본 면이 없으면 None
     fn surface(&self, id: u32, low: f64, scene: &[V3]) -> Option<f64> {
         let &i = self.at.get(&id)?;
         let cell = |p: &V3| [(p[0] / UNDER_CELL).floor() as i32, (p[1] / UNDER_CELL).floor() as i32];
         let r = (UNDER_M / UNDER_CELL).ceil() as i32;
-        let mut foot: FastMap<[i32; 2], f64> = FastMap::default();
+        // 칸 → (점들의 높이, 물체 바로 밑인가)
+        let mut foot: FastMap<[i32; 2], (Vec<f64>, bool)> = FastMap::default();
         for v in self.objs[i as usize].cells.values().filter(|v| v.n > 0) {
             let c = cell(&mean(v));
-            (-r..=r).for_each(|x| (-r..=r).for_each(|y| { foot.insert([c[0] + x, c[1] + y], f64::MIN); }));
+            (-r..=r).for_each(|x| (-r..=r).for_each(|y| { foot.entry([c[0] + x, c[1] + y]).or_default().1 |= x == 0 && y == 0; }));
         }
         let others = self.objs.iter().filter(|o| o.id != id && o.carry.is_none() && !o.off_desk()).flat_map(|o| o.cells.values()).filter(|v| v.n > 0).map(mean);
         for p in scene.iter().copied().chain(others) {
             if let Some(z) = foot.get_mut(&cell(&p)) {
-                *z = z.max(p[2]);
+                z.0.push(p[2]);
             }
         }
-        let mut z: Vec<f64> = foot.into_values().filter(|z| *z > f64::MIN && *z <= low + UNDER_UP).collect();
-        if z.len() < UNDER_MIN {
-            return None;
-        }
-        z.sort_by(|a, b| b.total_cmp(a));
-        Some(z[(z.len() as f64 * UNDER_SHARE) as usize])
+        // 칸의 높이 = 맨 위 면(가장 높은 점에서 UNDER_FLAT 안)의 가운뎃값: 가장 높은 점은 잡음만큼 떠 있다
+        let foot: Vec<([i32; 2], f64, f64, bool)> = foot.into_iter().filter(|(_, z)| z.1 || !z.0.is_empty()).map(|(c, (z, own))| {
+            let top = z.iter().copied().fold(f64::MIN, f64::max);
+            (c, top, middle(z.into_iter().filter(|h| *h >= top - UNDER_FLAT).collect()).unwrap_or(f64::MIN), own)
+        }).collect();
+        // 물체의 가운데(칸): 바로 밑 칸들의 상자 가운데
+        let own = || foot.iter().filter(|x| x.3).map(|x| x.0);
+        let mid = [0, 1].map(|k| 0.5 * (own().map(|c| c[k]).min().unwrap_or(0) + own().map(|c| c[k]).max().unwrap_or(0)) as f64);
+        let seen = |under: bool| -> Vec<([f64; 2], f64)> {
+            foot.iter().filter(|x| (x.3 || !under) && x.1 > f64::MIN && x.1 <= low + UNDER_UP).map(|x| ([x.0[0] as f64 - mid[0], x.0[1] as f64 - mid[1]], x.2)).collect()
+        };
+        // 바로 밑을 본 적이 있으면(놓기 전에 빈 자리로) 그것만: 옆에 붙어 있는 것은 받침이 아니다
+        let under = seen(true);
+        let z = if under.len() >= UNDER_MIN.max(own().count() / 2) { under } else { seen(false) };
+        if z.len() < UNDER_MIN { None } else { holds_up(z) }
     }
 
     fn ground(&self, id: u32, low: f64, scene: &[V3], floor: f64) -> f64 {

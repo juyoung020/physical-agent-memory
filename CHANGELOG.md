@@ -375,6 +375,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ### Fixed
 - On a desk with many cups or bowls the physics ran out of contacts, and objects fell through the desk.
+- An object put down beside a paper strip or a cable no longer floats about 1 cm above the desk: only a surface that holds its middle counts as what it stands on.
 - The viewer draws the 3D map only when something changed: with the arm at rest it drew the whole map again for every camera frame, which kept 40 to 80 % of the GPU busy that the segmentation needs. An open viewer also loads the new page by itself after the server was updated.
 - `pam-arm drive` no longer takes jaws that are only starting to close for jaws on an object. With the new servo model its `draft` programs pass 25 of 30 trials with the object moved, before 5, and it pours.
 - `--help` after any `pam-arm` command only prints help: `servo`, `camera`, `scan` and `view` started instead.

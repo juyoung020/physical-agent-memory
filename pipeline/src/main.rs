@@ -5649,6 +5649,24 @@ mod grab_tests {
                 assert!((m.objs[0].pos[2] - z0).abs() < 0.003, "{base} {k}: {} {z0}", m.objs[0].pos[2]);
             }
         }
+        // 고리 옆에 붙은 1 cm 높이 종이띠(실물 name_1225: 테이프가 이것을 딛고 12 mm 떠 있었음): 한쪽에만 닿은 것은 받침이 아님. 테이프보다 좁은 판이라도
+        // 가운데 밑까지 들어간 것은 받침
+        for (edge, want) in [(0.040, 0.0), (0.030, 0.0), (-0.012, 0.010)] {
+            let scene: Vec<V3> = plane([0.2, 0.0], [0.5, 0.4], 0.0).into_iter().chain(plane([0.2 + edge + 0.05, 0.0], [0.1, 0.3], 0.010)).collect();
+            let mut m = Memory::new(0.006, 0.02);
+            let ring: Vec<(V3, [u8; 3])> = (0..160).flat_map(|i| (0..12).map(move |z| { let (s, k) = (i as f64 * std::f64::consts::TAU / 160.0).sin_cos(); ([0.1 + 0.044 * k, 0.1 + 0.044 * s, 0.002 + 0.004 * z as f64], [200u8; 3]) })).collect();
+            for t in 0..6 {
+                m.n_seg += 1;
+                m.update(0.9, &ring, 0.3, t as f64, 1, || maps::Crop { w: 1, h: 1, rgb: vec![0; 3].into(), mask: vec![255].into(), depth: vec![0].into() }, None, None);
+            }
+            let (id, z0) = (m.objs[0].id, m.objs[0].pos[2]);
+            assert!(m.hold(id, (i3, [0.1, 0.1, 0.0])));
+            m.stood(id, &scene, 0.0);
+            m.carry_to(id, (i3, [0.2, 0.0, 0.006]));
+            m.release_on(id, &scene, 0.0);
+            let z = m.objs[0].pos[2] - z0;
+            assert!((z - want).abs() < 0.003, "띠가 가운데에서 {edge}: {z}");
+        }
         // 책 옆에 붙여 놓아도 책 높이로 튀어 오르지 않음
         let (_, z) = put([0.2, 0.0], 0.0, [0.2, 0.105], 0.002);
         assert!(z.abs() < 0.003, "책 옆: {z}");
