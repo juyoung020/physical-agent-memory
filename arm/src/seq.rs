@@ -715,7 +715,9 @@ fn plan(run: &mut Run, check: &mut crate::rl::Check, part: &[(usize, &Step)], he
         w.push(("up", run.at));
         of.push(n);
     }
-    let (k, o) = group(run, part)?;
+    let (k, o, put) = group(run, part)?;
+    // 든 것을 놓은 뒤의 첫 자세까지의 경유점 수와 그때의 물체들
+    let put = put.map(|(at, objs)| (w.len() + at, objs));
     w.extend(k);
     of.extend(o);
     let mut full = vec![("start", *from)];
@@ -733,23 +735,40 @@ fn plan(run: &mut Run, check: &mut crate::rl::Check, part: &[(usize, &Step)], he
         _ => None,
     });
     check.target(touch.unwrap_or(u64::MAX));
+    let bad = |r: Value, from: usize| {
+        let at = r["segment"].as_u64().map_or(n, |k| of[(from + k as usize).min(of.len() - 1)]);
+        Err((at, r["why"].as_str().unwrap_or("the way is not clear").to_string()))
+    };
     let r = check.path(&run.robot, &full, json!({"ok": true}));
     if r["ok"] != true {
-        let at = r["segment"].as_u64().map_or(n, |k| of[(k as usize).min(of.len() - 1)]);
-        return Err((at, r["why"].as_str().unwrap_or("the way is not clear").to_string()));
+        return bad(r, 0);
+    }
+    // 위에서는 든 것과 손이 닿는 것을 끝까지 넘긴다: 놓은 뒤의 길은 그것이 놓인 자리와 다시 견준다
+    if let Some((at, objs)) = put.filter(|p| p.0 < w.len()) {
+        check.follow(&run.robot, &objs);
+        check.target(touch.unwrap_or(u64::MAX));
+        let r = check.path(&run.robot, &full[at..], json!({"ok": true}));
+        if r["ok"] != true {
+            return bad(r, at);
+        }
     }
     Ok((w, of))
 }
 
-/// 이어진 손 단계들의 경유점과, 경유점마다 몇째 단계인가
-fn group(run: &mut Run, steps: &[(usize, &Step)]) -> Result<(Vec<Way>, Vec<usize>), (usize, String)> {
-    let (mut w, mut of) = (vec![], vec![]);
+/// 이어진 손 단계들의 경유점과, 경유점마다 몇째 단계인가, 든 채 시작했으면 놓은 단계까지의 경유점 수와 그때의 물체들
+type Group = (Vec<Way>, Vec<usize>, Option<(usize, Vec<Obj>)>);
+fn group(run: &mut Run, steps: &[(usize, &Step)]) -> Result<Group, (usize, String)> {
+    let (mut w, mut of, mut put) = (vec![], vec![], None);
+    let full = run.held.is_some();
     for (n, s) in steps {
         let k = run.keys(s).map_err(|e| (*n, e))?;
         of.extend(std::iter::repeat_n(*n, k.len()));
         w.extend(k);
+        if full && put.is_none() && run.held.is_none() {
+            put = Some((w.len(), run.objs.clone()));
+        }
     }
-    Ok((w, of))
+    Ok((w, of, put))
 }
 
 pub fn run(v: &[String], robot_xml: &Path) -> i32 {
@@ -1607,6 +1626,28 @@ mod tests {
         assert!(w[0].0 == "up" && w[..k].iter().all(|x| x.1[5] == kin::GRIP_TICK0), "{w:?}");
         // 서보 서버는 문 자리에서 37 틱 넘게 벌리는 키에서 놓는다
         assert!(w[k..].iter().all(|x| x.1[5] >= 1700.0 + LET_FREE) && w.len() > k + 1 && !run.full && run.shut.is_none(), "{w:?}");
+    }
+
+    /// 놓은 뒤 이어지는 단계의 길은 방금 놓은 물체와도 견준다
+    #[test]
+    fn the_way_after_a_place_is_checked_against_what_was_placed() {
+        let r = robot();
+        let v = |c: [f64; 2], i: usize| [c[0] + 0.05 * (i & 1) as f64 - 0.025, c[1] + 0.03 * (i >> 1 & 1) as f64 - 0.015, kin::DESK_Z + 0.06 * (i >> 2) as f64];
+        let c = [0.24, 0.05];
+        let f = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+        let block = Obj { len: 0.05, wid: 0.03, tris: f.iter().flat_map(|f| [[v(c, f[0]), v(c, f[1]), v(c, f[2])], [v(c, f[0]), v(c, f[2]), v(c, f[3])]]).collect(), ..cup(1, c) };
+        let mut run = Run::new(r.clone(), vec![block], UP);
+        run.keys(&Step::Grab(vec!["O1".into()])).unwrap();
+        run.keys(&Step::By([0.0, 0.0, 0.06])).unwrap();
+        let held = run.held.clone().unwrap();
+        let mut check = crate::rl::Check::new(&r, &crate::calib::real_xml(), &run.objs).unwrap();
+        for (go, clear) in [("go 240 -100 20", false), ("go 240 -100 130", true)] {
+            let steps = parse(&format!("place 240 -100; {go}")).unwrap();
+            let list: Vec<(usize, &Step)> = steps.iter().enumerate().collect();
+            let from = run.at;
+            let e = plan(&mut run.clone(), &mut check, &list, Some(&held), &from);
+            assert!(if clear { e.is_ok() } else { matches!(&e, Err((1, w)) if w.contains("O1")) }, "{go}: {e:?}");
+        }
     }
 
     /// 밀기와 쥔 채 가기는 손끝이 곧은 길을 간다
