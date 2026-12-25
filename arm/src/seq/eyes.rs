@@ -28,6 +28,8 @@ pub(crate) struct Goal {
     pub(crate) since: f64,
     /// 본 사진마다 (찍힌 시각, 본 자리)
     at: Vec<(f64, [f64; 2])>,
+    /// 다시 쥐거나 밀어 옮겼다: 여기 있던 것은 이미 보았고, 이제 다른 데 있어도 틀린 것이 아니다
+    past: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,10 +41,13 @@ pub(crate) enum Seen {
 
 impl Goal {
     pub(crate) fn new(step: usize, o: &Obj, since: f64) -> Goal {
-        Goal { step, id: o.id, name: o.name.clone(), to: o.c, since, at: vec![] }
+        Goal { step, id: o.id, name: o.name.clone(), to: o.c, since, at: vec![], past: false }
     }
     /// 새로 읽은 지도에서 이 물체를 찾아 적는다. 번호가 없으면 목표 둘레의 같은 이름(지도가 한 물건의 두 기억을 합칠 때)
     pub(crate) fn see(&mut self, objs: &[Obj]) {
+        if self.past {
+            return;
+        }
         let d = |o: &Obj| (o.c[0] - self.to[0]).hypot(o.c[1] - self.to[1]);
         let o = objs.iter().find(|o| o.id == self.id).or_else(|| objs.iter().filter(|o| o.name == self.name && o.last_seen >= self.since && d(o) < SAME).min_by(|a, b| d(a).total_cmp(&d(b))));
         if let Some(o) = o.filter(|o| o.last_seen >= self.since && self.at.last().is_none_or(|l| o.last_seen > l.0)) {
@@ -117,7 +122,9 @@ impl Eyes {
     }
     /// 다시 쥐거나 민 물체는 옛 목표와 견주지 않는다. 이미 본 것은 답에 남긴다
     pub(crate) fn forget(&self, id: u64) {
-        self.0.lock().unwrap().goals.retain(|g| g.id != id || g.seen() == Seen::There);
+        let mut s = self.0.lock().unwrap();
+        s.goals.retain(|g| g.id != id || g.seen() == Seen::There);
+        s.goals.iter_mut().filter(|g| g.id == id).for_each(|g| g.past = true);
     }
     pub(crate) fn goals(&self) -> Vec<Goal> {
         self.0.lock().unwrap().goals.clone()
@@ -179,6 +186,22 @@ mod tests {
         assert_eq!(after(&[&[cup(8, 0.21, 0.10, 101.0), cup(9, 0.28, 0.02, 101.0)]]).seen(), Seen::There);
         // 옛날부터 거기 있던 같은 이름은 아니다
         assert_eq!(after(&[&[cup(8, 0.21, 0.10, 95.0)]]).seen(), Seen::NotYet);
+    }
+
+    /// 놓인 것을 본 물체를 다시 집어 다른 데 둔 뒤에 지도가 거기서 보아도, 앞 단계가 잘못 놓은 것이 되지 않는다
+    #[test]
+    fn a_place_that_was_seen_is_not_judged_after_the_object_is_taken_again() {
+        let mut g = after(&[&[cup(3, 0.20, 0.10, 101.0)]]);
+        assert_eq!(g.seen(), Seen::There);
+        let e = Eyes(Arc::new(Mutex::new(State { goals: vec![g.clone()], ..Default::default() })));
+        e.forget(3);
+        let mut s = e.0.lock().unwrap();
+        let elsewhere = |t| [cup(3, 0.30, -0.10, t)];
+        for t in [105.0, 107.0] {
+            s.goals[0].see(&elsewhere(t));
+            g.see(&elsewhere(t));
+        }
+        assert_eq!((s.goals[0].seen(), g.seen()), (Seen::There, Seen::Off));
     }
 
     /// 지도를 지켜보는 동안 본 것이 팔 쪽에 전해지고, 다시 쥔 물체는 더 보지 않는다

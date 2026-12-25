@@ -369,6 +369,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `PAM_CALIB` and `--lag`: calibration and lag come from the calibration file.
 
 ### Fixed
+- `pam-arm seq` no longer fails a list because an object it had placed, seen and then taken elsewhere is not at its first goal any more.
 - `pam-arm seq` checks the way after a `place` in the same motion against the object it just placed; before, that object was left out and the hand could be sent into it.
 - An object in the jaws at the start of a `pam-arm seq` stays squeezed while the arm rises from a low pose; before, the jaws were sent to where they stood and the grip force went to zero.
 - `pam-arm seq` that starts with an object in the jaws lets it go at `open` also after `go`: a wide object (a 45 mm box on the twin arm) was dragged along to the rest pose and pressed on the desk. The hand then rises off it.
