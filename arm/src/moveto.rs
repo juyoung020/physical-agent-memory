@@ -614,6 +614,8 @@ const OFF_MAX: f64 = 0.03;
 /// 토막 하나에서 검사할 계획 수(하나에 약 1 ms)
 const SLICE_PLANS: usize = 60;
 const OFF_PER_S: f64 = 10.0;
+/// 모든 계획이 막혔을 때 물리에서 해 볼 계획 수
+const PHYSICS_PLANS: usize = 6;
 
 /// 길쭉한 물체를 얼마나 비스듬히(닫는 축과 짧은 쪽 사이 각, 도), 가운데에서 얼마나 떨어져(긴 쪽으로, m) 쥐는가
 pub(crate) fn askew(cand: &Value, o: &Obj) -> (f64, f64) {
@@ -948,6 +950,37 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     laps.lap("shake");
     // 모두 검사했으니 통과한 것 중 가장 좋은 것(plans 는 좋은 차례)
     let chosen = pass.iter().copied().find(|&i| shaken[i] >= 3);
+    let mut physics = None;
+    let chosen = chosen.or_else(|| {
+        // 끝까지 모두 막혔으면 막히기 전까지 가장 멀리 간 것들을 물리에서 해 본다: 지도의 물체는 실제보다 크고 서로 겹쳐,
+        // 닿는다고 나와도 아무것도 밀지 않고 되는 길이 있다
+        if !via_hover || level + 1 < LEVELS.len() {
+            return None;
+        }
+        let far = |i: usize| res[i].as_ref().map_or(-1, |r| if r.ok { i32::MAX } else { r.segment });
+        let mut by: Vec<usize> = (0..plans.len()).collect();
+        by.sort_by_key(|&i| std::cmp::Reverse(far(i)));
+        let mut few: Vec<usize> = vec![];
+        for i in by {
+            // 비슷한 손 자세는 하나만
+            let near = |j: usize| (0..5).all(|a| (1..8).step_by(5).all(|n| (plans[i].2[n].1[a] - plans[j].2[n].1[a]).abs() < 90.0));
+            if few.len() < PHYSICS_PLANS && !few.iter().any(|&j| near(j)) {
+                few.push(i);
+            }
+        }
+        let ways: Vec<Vec<Way>> = few.iter().map(|&i| full(&plans[i].2)).collect();
+        match crate::trial::first_that_carries(&ways, &objs, o.id, &start, to, robot_xml) {
+            Ok(k) => {
+                physics = Some("moved without pushing anything else in at least 3 of 4 tries".to_string());
+                Some(few[k])
+            }
+            Err(e) => {
+                physics = Some(format!("the best {} plans fail there too: {e}", few.len()));
+                None
+            }
+        }
+    });
+    laps.lap("physics");
     let Some(i) = chosen else {
         if !via_hover {
             return job(v, robot_xml, dir, after, puts, true, level);
@@ -974,6 +1007,7 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
         laps.lap("why");
         e["plan_ms"] = json!((t0.elapsed().as_secs_f64() * 1e4).round() / 10.0);
         e["stages_ms"] = Value::Object(laps.ms);
+        e["physics"] = json!(physics);
         if after.ways {
             // 놓을 자리가 빈 것 가운데 가장 덜 부딪히는 것
             let bad = |i: usize| place_ok.get(&(plans[i].1["turn_deg"].as_f64().unwrap_or(0.0) as i64)).is_some_and(Option::is_some);
@@ -1002,6 +1036,9 @@ fn job(v: &[String], robot_xml: &Path, dir: &Path, after: After, puts: &mut Vec<
     let mut out = json!({"ok": true, "object": format!("O{} {}", o.id, o.name), "shape_from": if o.tris.is_empty() { "points" } else { "mesh" }, "from_mm": from.map(|x| (x * 1e3).round()), "to_mm": to.map(|x| (x * 1e3).round()), "grasp": grasp,
         "clearance_mm": (r.min_clearance * 1e4).round() / 10.0, "closest": format!("{} / {} on {}", r.arm_part, pl.name(r.who), paths[i].1.get(r.segment.max(0) as usize).map_or("", |s| s.as_str())), "shaken_ok": format!("{}/4 (geometric)", shaken[i]), "plans_checked": plans.len(), "start_touching": r.start_overlap, "ignored_neighbours": skipped, "room_mm": pad * 1e3,
         "start": start_from, "motion_s": (total * 10.0).round() / 10.0, "plan_s": (plan_ms / 100.0).round() / 10.0, "plan_ms": plan_ms, "stages_ms": Value::Object(laps.ms)});
+    if let Some(p) = physics {
+        out["physics"] = json!(p);
+    }
     if after.ways {
         out["ways"] = json!(full(w));
     }

@@ -123,6 +123,7 @@ Each entry of `tasks` is the answer of one move. `map` is filled in at the end, 
 | `clearance_mm`, `closest` | smallest distance on the path and what it is to |
 | `room_mm` | the room kept to the things around: 10, else 5, or 0 when no path keeps it (the map can be 10 mm off, so at 0 the arm may touch them) |
 | `ignored_neighbours` | things that lie mostly under the object on the map (paper) and were not checked: the arm may push them |
+| `physics` | only when every plan touched something on the map: this one was run in the physics and moved the object without pushing anything else in at least 3 of 4 tries |
 | `tries` | how many grasps it took |
 | `dir` | folder with the scene and the answer |
 
@@ -131,7 +132,7 @@ On failure `ok` is false (exit code 1), `why` says what happened and `next` what
 | `stage` | The arm | Do |
 |---|---|---|
 | `find` | did not move | fix the argument, or start the server that `next` names. `no O…` lists the objects on the map: ids change when the map is cleared |
-| `plan`, "none of … plans passed": … | did not move | `why` names what is in the way and on which part of the path. Another `--to`, farther from that object; or move that object first |
+| `plan`, "none of … plans passed": … | did not move | `why` names what is in the way and on which part of the path, `physics` why the six most promising plans also fail when they are run in the physics. Another `--to`, farther from that object; or move that object first |
 | `plan`, "no grasp reaches both places": … | did not move | `why` counts the grasps out of reach and the rejected ones. `too wide`: the map holds the object wider than it is, so sweep the desk again; else a goal nearer the arm |
 | `grasp`, "closed on nothing" or "slipped while lifting" (after all `tries`) | is back at rest, torque off, object not moved on purpose but maybe pushed | let the camera look over the desk again, then retry. The object is usually a few mm from where the map has it |
 | `check` | is back at rest | the motion ran to its end but the map does not see the object at the goal: it slipped out, or the map is late. `pam-arm sweep --go`, then look where it is |

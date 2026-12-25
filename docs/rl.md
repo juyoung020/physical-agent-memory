@@ -152,7 +152,19 @@ A map folder (one with a `view.json`) instead of a scene file: the meshes of the
 
 The 76 runs outside the distances are spread over the other rows now, and none of them works. Of what `rl on pick` accepts, 65 of 148 worked before and 92 of 176 do now.
 
-What touches on the arm model alone often does not in the physics: objects on the map are larger than they are and overlap, and the model has nothing that stops the arm. So the model's word for a contact while the policy is at work is not enough. `rl on pick` runs the pick from where the arm stands four times in the physics, the object 5 mm off its place to four sides, and goes on when three lift it without moving anything else (`physics` in the answer; the objects it came to in those runs do not stop it on the way). In these runs the wrist camera may touch nothing but the target, and nothing may touch an object that stands more than 15 cm over the desk (a monitor, a lamp), moved or not. A contact on the way up, before the policy, still refuses.
+`move`, 13 of these maps, 101 moves:
+
+| `move` | before | now |
+|---|---|---|
+| refused for a contact | 42 | 38 |
+| of these the least touching plan worked | 2 | 0 |
+| planned | 41 | 45 |
+| of these worked | 17 | 21 |
+| no grasp reaches both places (not tried) | 18 | 18 |
+
+All four moves that are new work.
+
+What touches on the arm model alone often does not in the physics: objects on the map are larger than they are and overlap, and the model has nothing that stops the arm. So neither tool takes the model's word for a contact while the policy or the grasp is at work. `rl on pick` runs the pick from where the arm stands four times in the physics, the object 5 mm off its place to four sides, and goes on when three lift it without moving anything else (`physics` in the answer; the objects it came to in those runs do not stop it on the way). `move` does so with six different plans once every plan has failed the check. In these runs the wrist camera may touch nothing but the target, and nothing may touch an object that stands more than 15 cm over the desk (a monitor, a lamp), moved or not. A contact on the way up, before the policy, still refuses.
 
 The desk rule (a finger pad more than 10 mm inside the desk on the arm model) said no to one object of these maps, a cable that the policy does not lift in the physics either. The bottom of a map mesh 20 to 40 cm away is 5 to 6 mm above the desk (median; more than 10 mm for a quarter of the objects). That does not trigger the rule: the target itself may be touched, and a mesh that floats keeps the hand higher. The physics has one flat desk, so a desk that is lower far away is not in these numbers.
 

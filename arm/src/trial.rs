@@ -235,6 +235,30 @@ pub(crate) fn carry<'a>(m: &phys::Model, sc: &'a sim::Scene, start: &[f64; 6], o
     Ok(Carried { off: d[0].hypot(d[1]), hit: struck(&t.ps, sc, None), stopped: run.err(), holds: t.arm.holds() })
 }
 
+/// 옮기는 길들을 차례로 물리에서 해 본다: 물체를 5 mm 씩 네 쪽으로 옮겨 둔 네 판 가운데 셋에서 아무것도 치지 않고 옮긴 첫 길. 없으면 앞 길이 안 된 까닭
+pub(crate) fn first_that_carries(ways: &[Vec<Way>], objs: &[Obj], id: u64, start: &[f64; 6], to: [f64; 2], robot_xml: &Path) -> Result<usize, String> {
+    use rayon::prelude::*;
+    let mut robot = kin::load(robot_xml)?;
+    robot.apply_calib(&crate::calib::default_path())?;
+    let off = robot.joint_offset;
+    let from = objs.iter().find(|o| o.id == id).ok_or("no such object")?.c;
+    let sc = world(objs, id)?;
+    let model = phys::Model::new(robot_xml, &sc)?;
+    let one = |w: &Vec<Way>, k: usize| -> Result<(), String> {
+        let a = std::f64::consts::FRAC_PI_2 * (k as f64 + 0.5);
+        let r = carry(&model, &sc, start, off, [SHIFT * a.cos(), SHIFT * a.sin()], w, from, to)?;
+        match r.hit {
+            (d, Some(who)) if d > HIT => Err(format!("it pushes {who} by {:.0} mm", d * 1e3)),
+            _ if r.there() => Ok(()),
+            _ => Err(r.stopped.unwrap_or_else(|| format!("the object ends {:.0} mm beside the goal", r.off * 1e3))),
+        }
+    };
+    let runs: Vec<(usize, usize)> = (0..ways.len()).flat_map(|i| (0..TRIES).map(move |k| (i, k))).collect();
+    let got: Vec<Result<(), String>> = runs.par_iter().map(|&(i, k)| one(&ways[i], k)).collect();
+    let ok = got.chunks(TRIES).position(|g| 4 * g.iter().filter(|r| r.is_ok()).count() >= 3 * TRIES);
+    ok.ok_or_else(|| got.into_iter().find_map(Result::err).unwrap_or_default())
+}
+
 /// 가장 많이 움직인 옆 물체(둘 곳은 빼고)의 거리(m)와 이름
 pub(crate) fn struck<'a>(ps: &phys::PhysScene, sc: &'a sim::Scene, onto: Option<usize>) -> (f64, Option<&'a str>) {
     (1..sc.objs.len()).filter(|i| Some(*i) != onto).map(|i| (ps.moved(i), Some(sc.objs[i].name.as_str()))).fold((0.0, None), |a, b| if b.0 > a.0 { b } else { a })
