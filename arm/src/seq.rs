@@ -373,8 +373,10 @@ struct Run {
     /// 팔이 있을(계획하는 동안은 있게 될) 자세
     at: [f64; 6],
     held: Option<Held>,
-    /// `close` 로 닫은 채인가: 무엇을 물었는지는 모르지만 `open` 까지 놓지 않는다. 닫기 전의 집게(틱)
+    /// `close` 로 닫은 채인가: 무엇을 물었는지는 모르지만 `open` 까지 놓지 않는다. 적어도 이만큼(틱) 벌려야 놓인다: 닫기 전의 집게
     shut: Option<f64>,
+    /// 무엇인지 모르는 것을 문 채 시작했다: 놓은 뒤 위로 물러난다
+    full: bool,
     /// grab 의 몇째 방법(손목 돌림)으로 물까 · 놓을 자리의 몇째 것
     way_no: usize,
     /// 마지막으로 푼 grab 의 방법들: 막히면 다음 방법으로 다시 계획할 때 또 풀지 않는다
@@ -387,7 +389,7 @@ type Bites = Result<Vec<([f64; 5], f64)>, String>;
 
 impl Run {
     fn new(robot: Robot, objs: Vec<Obj>, at: [f64; 6]) -> Run {
-        Run { robot, objs, at, held: None, shut: None, way_no: 0, bites: Default::default() }
+        Run { robot, objs, at, held: None, shut: None, full: false, way_no: 0, bites: Default::default() }
     }
 
     fn find(&self, what: &[String]) -> Result<&Obj, String> {
@@ -564,10 +566,11 @@ impl Run {
             }
             Step::Open => {
                 // 닫고 문 것은 얼마나 두꺼운지 모른다: 적어도 닫기 전만큼 벌린다
-                let was = self.shut.take().unwrap_or(0.0);
+                let (was, full) = (self.shut.take().unwrap_or(0.0), std::mem::take(&mut self.full));
                 let open = (self.held.as_ref().map_or(grip, |h| h.jaw) + LET_GO).max(was);
                 let mut w = vec![("open", with5(self.at, open))];
-                if let Some(h) = self.held.take() {
+                let held = self.held.take();
+                if let Some(h) = &held {
                     // 끌어온 것은 지금 손이 있는 데에 있다(손잡이면 서랍도 함께)
                     let foot = h.over(&self.robot, &q0);
                     if let Some(k) = self.objs.iter().position(|o| o.id == h.id) {
@@ -578,8 +581,12 @@ impl Run {
                             *o = o.moved([o.c[0] + d[0], o.c[1] + d[1]], turn);
                         }
                     }
+                }
+                if held.is_some() || full {
                     let p = tip(&self.robot, &q0);
-                    w.extend(self.line(crate::moveto::GLIDE, p, add(p, [0.0, 0.0, OVER + 0.02]), &seed, open)?);
+                    let up = |d: f64| self.line(crate::moveto::GLIDE, p, add(p, [0.0, 0.0, d]), &seed, open);
+                    // 모르는 것을 높이 든 채였으면 오르는 데까지만 오르고라도 놓는다
+                    w.extend(if full { (0..4).find_map(|k| up(OVER + 0.02 - k as f64 * LINE).ok()).unwrap_or_default() } else { up(OVER + 0.02)? });
                 }
                 w
             }
@@ -1217,6 +1224,12 @@ fn merge(mine: &[Obj], new: Vec<Obj>, held: Option<u64>, moved: &HashMap<u64, f6
     new.into_iter().filter(|o| mine.iter().all(|m| m.id != o.id)).chain(mine.iter().cloned()).collect()
 }
 
+/// 시작할 때 관절 start(틱)에서 무엇을 물고 있으면([`Run::shut`], [`Run::full`]): 무엇인지는 모르지만 `open` 까지 놓지 않는다. 놓을 때는 지금 문 자리에서
+/// 벌린다: 앞에 go 가 있으면 집게 목표는 끝까지 닫힌 틱이라 거기서 벌리면 넓은 것은 놓이지 않는다
+fn full_hand(full: bool, start: &[f64; 6]) -> (Option<f64>, bool) {
+    (full.then_some(start[5] + LET_GO), full)
+}
+
 fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
     let t0 = Instant::now();
     let opt = |k: &str| v.iter().position(|a| a == k).and_then(|i| v.get(i + 1));
@@ -1239,8 +1252,7 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         return Err("the jaws already hold an object: put it down first (pam-arm rl back after a pick, or a list that begins with open, or with go steps and then open)".into());
     }
     let mut run = Run::new(robot, crate::rl::map(&mem)?, start);
-    // 무엇인지는 모르지만 `open` 까지 놓지 않는다
-    run.shut = full.then_some(start[5]);
+    (run.shut, run.full) = full_hand(full, &start);
 
     // 움직이기 전: 단계마다 닿는지 끝까지 셈해 본다. 집은 뒤의 손 자세는 물체 위에서 곧게 문 것으로 어림
     let mut dry = Run { at: if low(&run.robot, &start) { UP } else { start }, ..run.clone() };
@@ -1573,6 +1585,27 @@ mod tests {
         assert_eq!(run.keys(&Step::Open).unwrap()[0].1[5], 1950.0);
         run.keys(&Step::Go([0.22, 0.0, 0.10])).unwrap();
         assert_eq!(run.at[5], 1950.0);
+    }
+
+    /// 무엇인지 모르는 것을 문 채 시작한 차례: 여는 단계는 앞에 go 가 있어도 문 자리에서 놓일 만큼 벌리고 위로 물러난다
+    #[test]
+    fn what_the_jaws_hold_at_the_start_is_let_go_where_asked() {
+        let r = robot();
+        let (at, mut seed) = ([0.22, 0.05, kin::DESK_Z + 0.02], arm_q(&model_q(&r, &UP)));
+        seed[0] = pan_to(&r, &at);
+        let q = reach(&r, at, &seed, seed[4]).unwrap();
+        let start = with5(ticks(&r, &with(&q)), 1700.0);
+        assert!(low(&r, &start));
+        let mut run = Run::new(r.clone(), vec![], start);
+        (run.shut, run.full) = full_hand(true, &start);
+        let steps = parse("go by 0 0 -20; open").unwrap();
+        let list: Vec<(usize, &Step)> = steps.iter().enumerate().collect();
+        let mut check = crate::rl::Check::new(&r, &crate::calib::real_xml(), &[]).unwrap();
+        let (w, _) = plan(&mut run, &mut check, &list, None, &start).unwrap();
+        let k = w.iter().position(|x| x.0 == "open").unwrap();
+        assert!(w[0].0 == "up" && w[1..k].iter().all(|x| x.1[5] == kin::GRIP_TICK0), "{w:?}");
+        // 서보 서버는 문 자리에서 37 틱 넘게 벌리는 키에서 놓는다
+        assert!(w[k..].iter().all(|x| x.1[5] >= 1700.0 + LET_FREE) && w.len() > k + 1 && !run.full && run.shut.is_none(), "{w:?}");
     }
 
     /// 밀기와 쥔 채 가기는 손끝이 곧은 길을 간다
