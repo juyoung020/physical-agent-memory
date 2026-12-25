@@ -11,9 +11,10 @@ use serde_json::{Value, json};
 
 /// 학습이 시작한 자세(모델 rad)
 pub(crate) const HOME: [f64; 6] = [0.0, -0.9, 0.6, 1.3, 0.0, 0.6];
-/// 학습이 물체를 둔 자리: 받침대에서 15–30 cm, 앞 ±49°. 이만큼 더 벗어나면 켜지 않는다
-const REACH: (f64, f64) = (0.13, 0.33);
-const SIDE: f64 = 0.95;
+/// 정책이 되는 자리(물리에서 잰 것, 테이프 · 고리 · 상자 90 판씩: 12 cm 45, 20 cm 87, 34 cm 84, 38 cm 73, 42 cm 24, 옆으로 90° 까지는 앞과 같고 105° 부터 반).
+/// 학습은 15–30 cm, 앞 ±49° 에서만 했지만 거기서 끊으면 되는 것을 거절한다(실물 2026-12-25: 331 mm 의 테이프)
+const REACH: (f64, f64) = (0.12, 0.42);
+const SIDE: f64 = 1.66;
 /// 지시문의 유사도: 학습 범위의 가운데 값(집기 · 놓기, 고른 물체, 나머지)
 const COS_ACT: [f64; 2] = [0.94, 0.84];
 const COS: f64 = 0.095;
@@ -44,9 +45,9 @@ const STUCK_N: u32 = 100;
 pub(crate) const PLACE_R: f64 = 0.045;
 const AWAY: f64 = 0.03;
 const AWAY_N: u32 = 15;
-/// 둘 곳을 배운 범위: 받침대에서 15–34 cm, 정면에서 74° 안. 밖이면 정책이 물체를 든 자리에서 놓기도 한다
-const ONTO: (f64, f64) = (0.14, 0.35);
-const ONTO_SIDE: f64 = 1.31;
+/// 둘 곳이 되는 범위(물리에서 잰 것, 든 48 판 가운데 놓인 것: 14 cm 30, 18 cm 43, 38 cm 46, 42 cm 33, 옆으로 95° 까지 47, 110° 29). 배운 것은 15–34 cm, 74° 안
+const ONTO: (f64, f64) = (0.12, 0.42);
+const ONTO_SIDE: f64 = 1.75;
 /// 놓기: 집게가 정말로 이만큼(틱) 벌어져야 놓은 것이다. 서보 서버는 목표가 벌어지면 바로 놓았다고 하는데, 턱은 0.1 s 뒤에야 열리고 그 사이 손은 3 cm 내려간다
 const OPEN: f64 = 8.0;
 /// 쥠 신호는 두 턱이 물체를 문 뒤 2–3칸에 오고 그 사이 손은 이미 물체를 든다. 집게가 그 뒤로 이만큼(틱) 안에서만 움직인 첫 칸을 문 때로 본다
@@ -122,7 +123,7 @@ impl Pick {
         let t = shape(o, COS).ok_or("the map has no mesh of this object yet: look at it once more")?;
         let (r, a) = (t.p[0].hypot(t.p[1]), t.p[1].atan2(t.p[0]));
         if r < REACH.0 || r > REACH.1 || a.abs() > SIDE {
-            return Err(format!("the object is {:.0} mm away at {:.0}°; pick was trained for {:.0} to {:.0} mm within {:.0}°", r * 1e3, a.to_degrees(), REACH.0 * 1e3, REACH.1 * 1e3, SIDE.to_degrees()));
+            return Err(format!("the object is {:.0} mm away at {:.0}°; pick reaches {:.0} to {:.0} mm within {:.0}°", r * 1e3, a.to_degrees(), REACH.0 * 1e3, REACH.1 * 1e3, SIDE.to_degrees()));
         }
         let others = objs.iter().filter(|o| o.id != id).filter_map(|o| shape(o, COS_REST)).collect();
         let tris = o.tris.iter().map(|f| f.map(|v| sub(v, t.p))).collect();
@@ -134,7 +135,7 @@ impl Pick {
         let w = Shape::from_tris(&o.tris, COS_REST).ok_or("the map has no mesh of the object to put it on yet: look at it once more")?;
         let (r, a) = (w.p[0].hypot(w.p[1]), w.p[1].atan2(w.p[0]));
         if r < ONTO.0 || r > ONTO.1 || a.abs() > ONTO_SIDE {
-            return Err(format!("the object to put it on is {:.0} mm away at {:.0}°; place was trained for {:.0} to {:.0} mm within {:.0}°", r * 1e3, a.to_degrees(), ONTO.0 * 1e3, ONTO.1 * 1e3, ONTO_SIDE.to_degrees()));
+            return Err(format!("the object to put it on is {:.0} mm away at {:.0}°; place reaches {:.0} to {:.0} mm within {:.0}°", r * 1e3, a.to_degrees(), ONTO.0 * 1e3, ONTO.1 * 1e3, ONTO_SIDE.to_degrees()));
         }
         let at = self.others.iter().position(|s| s.p == w.p && s.zlo == w.zlo).ok_or("no such object to put it on")?;
         self.onto = Some(Onto { net: Net::read(net)?.into(), at, on: false, away: 0, jaw: 0.0 });
@@ -417,12 +418,12 @@ mod tests {
     /// 집기가 끝난 자리에서 놓기가 이어받는다: 손 안의 자세를 잇고, 놓고 물러난 뒤 가운데에서 어긋난 거리로 끝을 가른다
     #[test]
     fn hands_the_held_object_over_to_place() {
-        let objs = [block(7, [0.25, 0.0], 0.04, 0.06), block(3, [0.22, 0.12], 0.10, 0.02), block(9, [0.22, -0.12], 0.05, 0.05), block(5, [0.0, 0.25], 0.10, 0.02), block(6, [0.40, 0.0], 0.10, 0.02)];
+        let objs = [block(7, [0.25, 0.0], 0.04, 0.06), block(3, [0.22, 0.12], 0.10, 0.02), block(9, [0.22, -0.12], 0.05, 0.05), block(5, [-0.1, 0.22], 0.10, 0.02), block(6, [0.45, 0.0], 0.10, 0.02)];
         let mut p = pick_of(&objs).unwrap();
         assert!(p.hand(true).is_err());
         assert!(p.then_place(&weights("place"), &objs, 7, 7).is_err() && p.then_place(&weights("place"), &objs, 7, 4).is_err());
         for far in [5, 6] {
-            assert!(p.then_place(&weights("place"), &objs, 7, far).unwrap_err().contains("trained for"));
+            assert!(p.then_place(&weights("place"), &objs, 7, far).unwrap_err().contains("reaches"));
         }
         p.then_place(&weights("place"), &objs, 7, 3).unwrap();
         assert!(p.hand(true).is_err() && !p.lets_go());
@@ -479,10 +480,10 @@ mod tests {
     }
 
     #[test]
-    fn refuses_what_it_was_not_trained_for() {
-        assert!(pick([0.25, 0.0]).is_ok());
-        for at in [[0.40, 0.0], [0.10, 0.0], [0.05, 0.25]] {
-            assert!(pick(at).err().unwrap().contains("trained for"));
+    fn refuses_only_what_is_out_of_reach() {
+        assert!([[0.25, 0.0], [0.40, 0.0], [0.05, 0.25]].iter().all(|at| pick(*at).is_ok()));
+        for at in [[0.44, 0.0], [0.10, 0.0], [-0.10, 0.25]] {
+            assert!(pick(at).err().unwrap().contains("reaches"));
         }
     }
 

@@ -122,6 +122,14 @@ Runs the pick policy, the motion code of the servo server and the physics of `pa
 
 Moving every object by 0.001 to 0.003 mm turns 7 to 17 of the 420 picks around (293 to 299 lifted), and so does Linux against Windows (17: 299 against 300): they are the objects the policy only just lifts. A difference of ten picks or less between two policies says nothing; use a larger `--near`.
 
+How far away and how far to the side the present policies work, 30 picks (24 for `--place`) per object and distance, a tape roll, a ring and a block:
+
+| distance from the base | 12 cm | 14 cm | 20 cm | 28 cm | 34 cm | 38 cm | 40 cm | 42 cm |
+|---|---|---|---|---|---|---|---|---|
+| lifted, tape · ring · block | 11 · 12 · 22 | 13 · 20 · 24 | 29 · 30 · 28 | 30 · 30 · 24 | 30 · 30 · 24 | 30 · 28 · 15 | 28 · 16 · 6 | 22 · 2 · 0 |
+
+To the side it stays the same up to 90° (108 of 108) and halves at 105°. A box to put the object on may be 14 to 42 cm away and up to 95° to the side. `rl on` refuses only outside 12 to 42 cm and 95° (100° for the box).
+
 The table adds three policies up, the 2 s row two of them. The same scenes on the twin server, without the changed places, end the same way in 141 of 166 runs.
 
 With the response of the real arm as in [sysid.md](sysid.md#response-of-twin---slow), `pick.bin` lifts 299 of the 420 (median 1.50 s) with the freed acceleration of the arm since 2026-12-25. With the acceleration it had before it lifts 307 (1.96 s): 273 are lifted with both, 26 only now and 34 only then, which is chance. Setting down (`--place`) works in 154 of 248 with the freed arm and in 159 before.
