@@ -48,6 +48,7 @@ mod rlpick;
 mod rscam;
 mod scan;
 mod servo;
+mod shadow;
 mod shapecheck;
 mod sysid;
 mod trial;
@@ -72,6 +73,8 @@ struct Args {
     pick_at: f64,
     robot: PathBuf,
     calib: Option<PathBuf>,
+    /// --memory: 이 지도의 물체로 그림자 물리를 돌린다(--live)
+    memory: Option<PathBuf>,
     depth: String,
     out: String,
     every: usize,
@@ -96,6 +99,7 @@ fn usage() -> ! {
          pam-arm posebench [<장면.txt>...] [--worlds <n>] [--save <폴더>] [--moved <폴더>] [--out <json>]   (집고 옮기고 놓는 동안 지도가 말하는 자세를 정답과 견줌, docs/posebench.md)
          pam-arm moved <대본 장면> <기억 폴더> [<끝 장면>]
          pam-arm carried <녹화.mmf> <기억 폴더>... [--json <파일>]   (팔이 옮긴 물체마다 지도의 자리 · 높이 · 유령 · 번호 · 이름)
+         pam-arm shadow <지도 폴더> <servo_trace>... [--put O<번호> <x mm> <y mm>] [--id <번호>]   (기록의 관절값을 지도의 물리에서 따라가 물체가 놓인 자리를 냄)
          pam-arm depth-bench <폴더>... [--depth <공급자>] [--every N] [--note 글]
          pam-arm sim-export <장면> <폴더>
          pam-arm scan <장면> [--name N] [--depth <제공자>] [--ports 모델,정답] [--vox 칸 m] [--then <장면 B> [--then-part a:b]] [--pass <메쉬> [--pass-part a:b] [--pass-line x0,y0:x1,y1 [--pass-yaw rad]]] [--hold n] [--loops n] [--restart-at 장] [--exit]
@@ -129,6 +133,7 @@ fn args() -> Args {
         pick_at: 0.0,
         robot: kin::robot_xml(),
         calib: None,
+        memory: None,
         depth: "none".into(),
         out: "-".into(),
         every: 1,
@@ -150,6 +155,7 @@ fn args() -> Args {
             "--pick-at" => a.pick_at = next(&mut i).parse::<f64>().unwrap_or_else(|_| usage()),
             "--robot" => a.robot = next(&mut i).into(),
             "--calib" => a.calib = Some(next(&mut i).into()),
+            "--memory" => a.memory = Some(next(&mut i).into()),
             "--depth" => a.depth = next(&mut i),
             "--out" => a.out = next(&mut i),
             "--every" => a.every = next(&mut i).parse::<usize>().unwrap_or_else(|_| usage()).max(1),
@@ -294,6 +300,11 @@ fn main() {
     // pam-arm posebench: 옮긴 물체의 자세를 처음부터 끝까지 정답과 견줌(posebench.rs)
     if v.first().map(String::as_str) == Some("posebench") {
         posebench::run(&v).unwrap_or_else(|e| fail(&e));
+        return;
+    }
+    // pam-arm shadow <지도 폴더> <servo_trace>...: 읽은 관절값을 지도의 물리에서 따라가 물체가 놓인 자리를 냄(shadow.rs)
+    if v.first().map(String::as_str) == Some("shadow") {
+        shadow::run(&v).unwrap_or_else(|e| fail(&e));
         return;
     }
     // pam-arm movebench <계획.txt> [--map off|on]: 팔이 직접 물체를 옮기고 그 앞뒤 지도를 채점(movebench.rs)
@@ -664,6 +675,7 @@ fn main() {
         hold.empty_tick = held::grip_empty_tick();
         eprintln!("grip: empty close at {:.0} ticks", hold.empty_tick);
         let mut empty_read = std::time::Instant::now();
+        let shade = a.memory.as_ref().map(|m| shadow::Live::start(arm.state.clone(), m.clone()));
         let mut last = 0u64;
         let stop = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|sc| {
@@ -709,7 +721,10 @@ fn main() {
                 empty_read = std::time::Instant::now();
             }
             match frame(&robot, grip.as_ref(), &mut hold, &mut dp, seq, t, &jpg, &format!("live/{n}"), &kin::ticks_to_rad(&ticks), *live.jaw.lock().unwrap()) {
-                Ok(f) => {
+                Ok(mut f) => {
+                    if let Some(s) = &shade {
+                        s.board(&mut f);
+                    }
                     if !w.push(f) {
                         break;
                     }

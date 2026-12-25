@@ -273,6 +273,11 @@ fn http_body(b: &[u8]) -> Option<Vec<u8>> {
 
 /// 기억 폴더의 물체들(사라진 것 빼고). floor_z = ondevice `--floor-z`. 실시간 지도가 도는 폴더면 지금 판([`Source`])
 pub fn load(mem: &Path, floor_z: f64) -> Result<Vec<Obj>, String> {
+    Ok(load_at(mem, floor_z)?.0)
+}
+
+/// [`load`] 와 그 판의 시각(view.json 의 stamp, Unix s)
+pub fn load_at(mem: &Path, floor_z: f64) -> Result<(Vec<Obj>, f64), String> {
     use rayon::prelude::*;
     let src = Source::new(mem);
     let v: Value = match src.addr {
@@ -324,7 +329,7 @@ pub fn load(mem: &Path, floor_z: f64) -> Result<Vec<Obj>, String> {
         };
         Some(shape(base, &pts, 30))
     }).collect();
-    Ok(got.into_iter().flatten().collect())
+    Ok((got.into_iter().flatten().collect(), v["stamp"].as_f64().unwrap_or(0.0)))
 }
 
 /// 시뮬 장면의 진짜 물체(메쉬 꼭짓점으로 모양을 잰다). id = 장면 파일의 물체 순서

@@ -198,7 +198,7 @@ pub fn model_q(robot: &kin::Robot, t: &[f64; 6]) -> [f64; 6] {
 
 // ------------------------------------------------------------------ 실시간(읽기만)
 
-/// 서보 서버 7755 읽기 전용 연결. 보낼 수 있는 명령은 `{"cmd":"state"}` 하나뿐(움직임 · 토크 명령을 만들 길이 없음)
+/// 서보 서버 7755 읽기 전용 연결. 보낼 수 있는 명령은 `{"cmd":"state"}` 하나뿐(시각을 붙일 수 있다. 움직임 · 토크 명령을 만들 길이 없음)
 pub struct StateReader {
     r: BufReader<TcpStream>,
     w: TcpStream,
@@ -217,6 +217,18 @@ impl StateReader {
     /// 서보 틱 6 개와 집게 부하(0–1000, 서버가 안 주면 None)
     pub fn state_load(&mut self) -> std::io::Result<(Vec<f64>, Option<f64>)> {
         self.state_hold().map(|x| (x.0, x.1.load))
+    }
+
+    /// 시각 t(Unix s)의 틱: 서버가 앞뒤 읽기 사이를 잇는다
+    pub fn state_at(&mut self, t: f64) -> std::io::Result<Vec<f64>> {
+        writeln!(self.w, "{}", serde_json::json!({"cmd": "state", "t": t}))?;
+        let mut l = String::new();
+        if self.r.read_line(&mut l)? == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "servo server closed"));
+        }
+        let v: Value = serde_json::from_str(&l).map_err(|e| std::io::Error::other(e.to_string()))?;
+        let p = v["pos"].as_array().ok_or_else(|| std::io::Error::other("no pos"))?;
+        Ok(p.iter().filter_map(Value::as_f64).collect())
     }
 
     /// 틱과 집게
@@ -245,8 +257,8 @@ impl StateReader {
 /// 카메라 서버 7756(skillarm `servo/camera.cpp`): `frame\n` → JSON 머리 한 줄 + `bytes` 바이트(기본 640 × 480 MJPEG 그대로).
 /// 머리의 `pos_at_frame`(서보 틱 6 개)은 서버가 사진 찍은 시각(드라이버 캡처 시각)에 맞춰 서보 상태 고리에서 보간한 관절값이다.
 /// 깊이 카메라 서버는 머리에 `depth_bytes` 를 더 싣고 JPEG 뒤에 사진에 맞춘 깊이(u16 mm, 사진과 같은 가로 × 세로, 0 = 모름)를 붙인다.
-/// → (JPEG, 그 관절값, 깊이)
-pub type Grab = (Vec<u8>, Option<Vec<f64>>, Option<Vec<u16>>);
+/// → (JPEG, 그 관절값, 깊이, 찍은 시각(그 관절값이 있을 때))
+pub type Grab = (Vec<u8>, Option<Vec<f64>>, Option<Vec<u16>>, Option<f64>);
 pub fn grab_frame(addr: &str) -> std::io::Result<Grab> {
     let mut c = TcpStream::connect(addr)?;
     c.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -263,7 +275,7 @@ pub fn grab_frame(addr: &str) -> std::io::Result<Grab> {
     let n = h["bytes"].as_u64().ok_or_else(|| std::io::Error::other("no bytes"))? as usize;
     let mut b = vec![0u8; n];
     r.read_exact(&mut b)?;
-    let pos = h["pos_at_frame"].as_array().filter(|a| a.len() >= 6).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect());
+    let pos: Option<Vec<f64>> = h["pos_at_frame"].as_array().filter(|a| a.len() >= 6).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect());
     let depth = match h["depth_bytes"].as_u64() {
         Some(nd) => {
             let mut d = vec![0u8; nd as usize];
@@ -272,7 +284,8 @@ pub fn grab_frame(addr: &str) -> std::io::Result<Grab> {
         }
         None => None,
     };
-    Ok((b, pos, depth))
+    let at = h["t"].as_f64().filter(|_| pos.is_some());
+    Ok((b, pos, depth, at))
 }
 
 /// 서보 서버가 말한 집게(서버가 주지 않은 값은 None)
@@ -290,7 +303,7 @@ pub struct Jaw {
 #[derive(Default)]
 pub struct Live {
     pub states: Mutex<std::collections::VecDeque<(f64, Vec<f64>)>>,
-    /// 가장 새 사진: (받은 시각, JPEG, 번호, 찍은 시각의 관절 틱(서버가 주면), 사진에 맞춘 깊이 mm(깊이 카메라면))
+    /// 가장 새 사진: (찍은 시각(모르면 받은 시각), JPEG, 번호, 찍은 시각의 관절 틱(서버가 주면), 사진에 맞춘 깊이 mm(깊이 카메라면))
     #[allow(clippy::type_complexity)]
     pub frame: Mutex<Option<(f64, Arc<Vec<u8>>, u64, Option<Vec<f64>>, Option<Arc<Vec<u16>>>)>>,
     pub frame_fps: Mutex<f64>,
@@ -368,10 +381,11 @@ pub fn start_live(servo: String, camera: String) -> Arc<Live> {
             loop {
                 let t0 = now();
                 match grab_frame(&camera) {
-                    Ok((b, pos, depth)) => {
+                    Ok((b, pos, depth, at)) => {
                         n += 1;
                         let t = now();
-                        *l.frame.lock().unwrap() = Some((t, Arc::new(b), n, pos, depth.map(Arc::new)));
+                        // 장면의 자세는 찍은 때의 것이라 시각도 찍은 때로
+                        *l.frame.lock().unwrap() = Some((at.unwrap_or(t), Arc::new(b), n, pos, depth.map(Arc::new)));
                         win.push_back(t);
                         while win.len() > 30 {
                             win.pop_front();

@@ -848,8 +848,14 @@ impl Model {
 }
 
 /// 장면 물체마다 물리 껍질(볼록 조각 가운데 · 조각들)과 질량: 모델 만들기에서 가장 오래 걸리는 몫이라 따로(계획과 겹쳐) 만든다
+#[derive(Clone)]
 pub struct Hulls(Vec<(V3, Vec<Vec<V3>>, f64)>);
 impl Hulls {
+    /// 물체 i 의 조각을 parts(세계, m)로 바꾼다. 몸체 원점과 질량은 그대로
+    pub(crate) fn reshape(&mut self, i: usize, parts: &[Vec<V3>]) {
+        let c = self.0[i].0;
+        self.0[i].1 = parts.iter().map(|p| p.iter().map(|q| kin::sub(*q, c)).collect()).collect();
+    }
     /// 물체 i 를 통째로 볼록한 덩어리 하나로: 밖에서 부딪히기만 하는 물체에 쓴다. 조각 수십 개가 저마다 책상과 닿지 않아 빠르다
     pub fn lump(&mut self, i: usize) {
         self.0[i].1 = vec![self.0[i].1.concat()];
@@ -1075,7 +1081,7 @@ impl<'m> PhysScene<'m> {
     }
 
     /// 물체 i 의 지금 자세(위치, 회전 행렬)
-    fn pose(&self, i: usize) -> (V3, kin::M3) {
+    pub(crate) fn pose(&self, i: usize) -> (V3, kin::M3) {
         let (p, q) = self.w.body_pose(self.obj_body[i]);
         (p, kin::quat_mat(q))
     }
@@ -1100,8 +1106,43 @@ impl<'m> PhysScene<'m> {
         kin::norm(kin::sub(self.pose(i).0, self.rest[i].0))
     }
 
+    /// 자유 물체 i 를 자세 (p, r) 와 속도(세계 선속도 3 · 몸체 각속도 3)에 둔다. 자유 물체가 아니면 그대로
+    pub(crate) fn put(&mut self, i: usize, p: V3, r: &kin::M3, vel: &[f64; 6]) {
+        let (Some(a), Joint::Free) = (self.obj_q[i], &self.m.joints[i]) else { return };
+        let (mut q, mut v) = (self.w.qpos(), self.w.qvel());
+        q[a..a + 3].copy_from_slice(&p);
+        q[a + 3..a + 7].copy_from_slice(&kin::mat_quat(r));
+        if let Some(d) = self.w.id(Kind::Joint, &format!("o{i}")).map(|j| self.w.dofadr(j)) {
+            v[d..d + 6].copy_from_slice(vel);
+        }
+        self.w.set_state(Some(&q), Some(&v), None);
+    }
+
+    /// 집게 몸체의 자세(위치, 회전 행렬)
+    pub(crate) fn grip(&self) -> (V3, kin::M3) {
+        let (p, q) = self.w.body_pose(self.grip_body);
+        (p, kin::quat_mat(q))
+    }
+
+    /// 두 턱 패드의 가운데(고정 · 움직이는, 마지막 forward 기준)
+    pub(crate) fn pads_at(&self) -> [V3; 2] {
+        self.pads.map(|g| {
+            let mut p = [0.0; 3];
+            unsafe { pp_world_geom(self.w.raw.cast(), g as c_int, p.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+            p
+        })
+    }
+
+    /// 서로 닿은 물체 쌍
+    pub(crate) fn pairs(&self) -> Vec<(usize, usize)> {
+        let mut v: Vec<(usize, usize)> = self.w.contacts().iter().filter_map(|c| Some((*self.geom_obj.get(&c.geom[0])?, *self.geom_obj.get(&c.geom[1])?))).filter(|(a, b)| a != b).map(|(a, b)| (a.min(b), a.max(b))).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
     /// 집게 틀에서 본 물체 i 의 자세: Rgᵀ(p − pg), Rgᵀ R
-    fn in_grip(&self, i: usize) -> (V3, kin::M3) {
+    pub(crate) fn in_grip(&self, i: usize) -> (V3, kin::M3) {
         let (pg, qg) = self.w.body_pose(self.grip_body);
         let rg = kin::quat_mat(qg);
         let (p, r) = self.pose(i);
