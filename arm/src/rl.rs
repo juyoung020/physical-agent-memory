@@ -24,6 +24,7 @@ pam-arm rl bench <scene.txt | map folder> … [--weights <file>] … [--near <n>
     how often it said no and how often the object was lifted all the same (docs/rl.md, Measuring a policy and its rules)
     a map folder: every object of the map that could be picked, with the map's meshes as the physics. --move: the same for pam-arm move, to two free places per object
     --choose: how often `pam-arm seq` lifts the object the way it chooses, against the policy alone, in --near <n> worlds it did not choose in
+      with --then \"<place step of pam-arm seq>\": how often the object ends up standing there
 
   Turns a learned policy on for one object and answers in one JSON line when it is off again (reached, time over, rl off, or stopped for safety).
   focus: turns the wrist camera to the object and stops with it in the middle of the picture at a distance that fits its size. The jaws do not move.
@@ -65,7 +66,7 @@ fn dir() -> &'static Path {
     DIR.get_or_init(|| "data/rl".into())
 }
 
-fn dir_of(arm: &ArmAddr) -> PathBuf {
+pub(crate) fn dir_of(arm: &ArmAddr) -> PathBuf {
     let port = arm.state.rsplit(':').next().unwrap_or_default();
     if REAL_ARM.ends_with(port) { "data/rl".into() } else { Path::new("data/rl").join(port) }
 }
@@ -837,6 +838,7 @@ pub(crate) fn map(mem: &Path) -> Result<Vec<Obj>, String> {
             o.tris = m.triangles().copied().collect();
         }
     }
+    solid::ground(&mut objs);
     Ok(objs)
 }
 
@@ -849,6 +851,8 @@ pub(crate) struct Check {
     /// 장면에 넣을 때의 물체(가운데, 밑면, 방향)와 지금 자세(옮김, 돌림)
     was: Vec<([f64; 2], f64, f64)>,
     pose: Vec<(V3, f64)>,
+    /// 깔린 종이([`solid::sheet`]): 손에 들렸을 때만 장면에 있다
+    sheet: Vec<bool>,
     /// 정책이 집는 물체(장면 번호): 정책 구간에서는 닿아도 되고 두 턱이 책상을 스쳐도 된다
     touch: Option<i32>,
     /// 이미 쥐고 있어 그 자리에 없는 물체(장면 번호)
@@ -862,20 +866,25 @@ pub(crate) struct Check {
 }
 /// 정책이 움직이는 동안 두 턱 패드가 책상에 들어가도 되는 깊이(m). 팔 모형에는 책상이 막는 힘이 없어 실제보다 깊게 나온다. 실물에서 막히면 정책이 스스로 멈춘다
 const POLICY_DESK: f64 = 0.010;
+/// 놓일 자리를 볼 때 물체를 이만큼(m) 들어 본다: 지도의 밑면은 몇 mm 낮다
+const OVER_DESK: f64 = 0.003;
+/// 장면 밖
+const AWAY: V3 = [10.0, 0.0, 0.0];
 /// 정책이 움직이는 구간의 이름
 pub(crate) const POLICY: &str = "policy";
 impl Check {
     pub(crate) fn new(robot: &Robot, robot_xml: &Path, objs: &[Obj]) -> Result<Check, String> {
         let model = pp::model_file(robot_xml, Path::new("data/cache"))?;
         let mut pl = pp::Planner::open(&model, 1, kin::DESK_Z)?;
-        let (mut ids, mut was) = (vec![], vec![]);
+        let (mut ids, mut was, mut sheet) = (vec![], vec![], vec![]);
         for o in objs.iter().filter(|o| !solid::bends(o)) {
             let Some(m) = solid::solid(o, "other") else { continue };
             pl.add(&format!("O{} {}", o.id, o.name), &m.parts, [0.0; 3], 0.0)?;
             ids.push(o.id);
             was.push((o.c, o.bottom, o.yaw));
+            sheet.push(solid::sheet(o));
         }
-        let mut c = Check { pl, near: -1, pose: vec![([0.0; 3], 0.0); ids.len()], ids, was, touch: None, gone: None, carry: None, under: None, mate: None };
+        let mut c = Check { pl, near: -1, sheet, pose: vec![([0.0; 3], 0.0); ids.len()], ids, was, touch: None, gone: None, carry: None, under: None, mate: None };
         c.follow(robot, objs);
         Ok(c)
     }
@@ -891,6 +900,10 @@ impl Check {
             let (sn, cs) = turn.sin_cos();
             let to = [o.c[0] - cs * c[0] + sn * c[1], o.c[1] - sn * c[0] - cs * c[1], o.bottom - bottom];
             self.pose[k as usize] = (to, turn);
+            if self.sheet[k as usize] {
+                self.pl.set_pose(k, AWAY, 0.0);
+                continue;
+            }
             self.pl.set_pose(k, to, turn);
             let d = (o.c[0] - tip[0]).hypot(o.c[1] - tip[1]) - o.len.max(o.wid) / 2.0;
             if d < near.1 {
@@ -930,8 +943,29 @@ impl Check {
     /// 닿아도 되는 물체들(미는 길에 있는 것)을 장면 밖으로 치운다. 다음 [`follow`](Self::follow) 가 되돌린다
     pub(crate) fn ignore(&mut self, ids: &[u64]) {
         for k in ids.iter().filter_map(|id| self.find(*id)).collect::<Vec<_>>() {
-            self.pl.set_pose(k, [10.0, 0.0, 0.0], 0.0);
+            self.pl.set_pose(k, AWAY, 0.0);
         }
+    }
+    /// 물체 o(같은 번호의 것이 옮겨 간 뒤)가 거기 있으면 겹치는 다른 물체의 번호. on = 그 밑의 받침
+    pub(crate) fn blocked(&mut self, o: &Obj, on: Option<u64>) -> Option<u64> {
+        let k = self.find(o.id)?;
+        let (c, bottom, yaw) = self.was[k as usize];
+        let turn = o.yaw - yaw;
+        let (s, co) = turn.sin_cos();
+        let at = [o.c[0] - co * c[0] + s * c[1], o.c[1] - s * c[0] - co * c[1], o.bottom - bottom + OVER_DESK];
+        // 계획기는 처음 자리에서 겹치던 것을 뺀다: 제자리에서 치워 두고 묻는다
+        self.pl.set_pose(k, AWAY, 0.0);
+        let on = on.and_then(|id| self.find(id)).map(|u| (u, self.pose[u as usize]));
+        if let Some((u, _)) = on {
+            self.pl.set_pose(u, AWAY, 0.0);
+        }
+        let hit = self.pl.place_blocked(k, at, turn);
+        if let Some((u, p)) = on {
+            self.pl.set_pose(u, p.0, p.1);
+        }
+        let own = self.pose[k as usize];
+        self.pl.set_pose(k, own.0, own.1);
+        hit.and_then(|h| self.ids.get(usize::try_from(h).ok()?).copied())
     }
     /// 정책이 집는 물체
     pub(crate) fn target(&mut self, id: u64) {

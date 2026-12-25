@@ -137,6 +137,9 @@ fn rise_line(robot: &Robot, start: &[f64; 6]) -> Vec<[f64; 6]> {
         .unwrap_or_default()
 }
 
+/// 지도의 `pose.flags`: 옮기는 동안의 물리가 말한 자세 · 놓은 뒤의 사진에 맞춘 자세
+pub const BY_PHYSICS: u32 = 2;
+pub const BY_CAMERA: u32 = 4;
 /// 기억 물체 하나(세계 m)
 #[derive(Clone, Debug, Default)]
 pub struct Obj {
@@ -157,6 +160,8 @@ pub struct Obj {
     pub n_pts: usize,
     /// 모양을 물체 메시에서 잼(아니면 관측 점)
     pub from_mesh: bool,
+    /// 지금 자세를 누가 말했나(지도의 `pose.flags`): [`BY_PHYSICS`] · [`BY_CAMERA`], 모르면 0
+    pub by: u32,
     /// 가로 점(가운데 c 에서, m): 닫는 축 방향 폭을 점 투영으로 잰다(둥근 물체를 상자 대각선 폭으로 키우지 않게)
     pub outline: Vec<[f64; 2]>,
     /// 지도의 메시 면(팔 틀, m). 메시가 아직 없으면 빈 것
@@ -324,6 +329,7 @@ pub fn load_at(mem: &Path, floor_z: f64) -> Result<(Vec<Obj>, f64), String> {
             bottom: kin::DESK_Z,
             n_pts: pts.len(),
             from_mesh,
+            by: o["pose"]["flags"].as_u64().unwrap_or(0) as u32,
             outline: vec![],
             tris,
         };
@@ -358,6 +364,7 @@ pub fn load_scene(scene: &sim::Scene) -> Vec<Obj> {
                 bottom: m.center[2] - m.extent[2] / 2.0,
                 n_pts: pts.len(),
                 from_mesh: false,
+                by: 0,
                 outline: vec![],
                 // 서랍 틀 · 서랍 · 손잡이는 속과 사이가 비어 있다: 책상까지 내린 껍질이 아니라 면 그대로
                 tris: if m.joint == sim::Joint::Free { vec![] } else { m.triangles().copied().collect() },

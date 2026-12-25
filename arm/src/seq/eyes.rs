@@ -2,7 +2,7 @@
 //!
 //! 지도가 사진 한 장을 다 볼 때마다 물체들을 새로 읽고, 놓은 뒤에 찍힌 사진으로 그 물체를 본 자리를 목표와 견준다([`Goal::see`]).
 //! 도는 지도가 없으면(시뮬 장면 파일, 저장된 폴더) 눈도 없다.
-use crate::act::Obj;
+use crate::act::{BY_CAMERA, BY_PHYSICS, Obj};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,6 +28,8 @@ pub(crate) struct Goal {
     pub(crate) since: f64,
     /// 본 사진마다 (찍힌 시각, 본 자리)
     at: Vec<(f64, [f64; 2])>,
+    /// 마지막 자리는 지도가 놓은 뒤의 사진에 맞춘 것인가
+    shot: bool,
     /// 다시 쥐거나 밀어 옮겼다: 여기 있던 것은 이미 보았고, 이제 다른 데 있어도 틀린 것이 아니다
     past: bool,
 }
@@ -41,7 +43,7 @@ pub(crate) enum Seen {
 
 impl Goal {
     pub(crate) fn new(step: usize, o: &Obj, since: f64) -> Goal {
-        Goal { step, id: o.id, name: o.name.clone(), to: o.c, since, at: vec![], past: false }
+        Goal { step, id: o.id, name: o.name.clone(), to: o.c, since, at: vec![], shot: false, past: false }
     }
     /// 새로 읽은 지도에서 이 물체를 찾아 적는다. 번호가 없으면 목표 둘레의 같은 이름(지도가 한 물건의 두 기억을 합칠 때)
     pub(crate) fn see(&mut self, objs: &[Obj]) {
@@ -50,6 +52,9 @@ impl Goal {
         }
         let d = |o: &Obj| (o.c[0] - self.to[0]).hypot(o.c[1] - self.to[1]);
         let o = objs.iter().find(|o| o.id == self.id).or_else(|| objs.iter().filter(|o| o.name == self.name && o.last_seen >= self.since && d(o) < SAME).min_by(|a, b| d(a).total_cmp(&d(b))));
+        // 물리가 말한 자리는 본 것이 아니다
+        let o = o.filter(|o| o.by & BY_CAMERA != 0 || o.by & BY_PHYSICS == 0);
+        self.shot |= o.is_some_and(|o| o.by & BY_CAMERA != 0 && o.last_seen >= self.since);
         if let Some(o) = o.filter(|o| o.last_seen >= self.since && self.at.last().is_none_or(|l| o.last_seen > l.0)) {
             self.at.push((o.last_seen, o.c));
         }
@@ -67,6 +72,10 @@ impl Goal {
             Some(_) if self.at.len() >= MISSES && self.at.iter().rev().take(MISSES).all(|l| self.far(l) > NEAR) => Seen::Off,
             _ => Seen::NotYet,
         }
+    }
+    /// 놓은 뒤의 사진에 맞춘 자리가 목표 안인가. 사진에 물체가 있어도 지도가 아직 맞추지 않았으면 집게나 물리가 말한 자리 그대로다
+    pub(crate) fn confirmed(&self) -> bool {
+        self.shot && self.seen() == Seen::There
     }
     pub(crate) fn why(&self) -> String {
         let l = self.at.last().map_or(self.to, |l| l.1);

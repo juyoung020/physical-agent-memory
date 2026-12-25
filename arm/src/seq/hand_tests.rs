@@ -99,7 +99,7 @@ fn what_would_not_slip_is_carried_at_full_speed() {
         run.held.as_mut().unwrap().seen(&run.robot, &hand);
         let check = crate::rl::Check::new(&run.robot, &xml, &run.objs).unwrap();
         let (arm, got) = servo(from);
-        let mut go = Go { run, arm, xml: &xml, mem: PathBuf::new(), check, kit: None, eyes: None, hand: Some(hand), took: vec![], moved: HashMap::new(), log: vec![], steps: vec![] };
+        let mut go = Go { run, arm, xml: &xml, mem: PathBuf::new(), check, kit: None, eyes: None, hand: Some(hand), took: vec![], moved: HashMap::new(), log: vec![], steps: vec![], placed: 0, looked: false };
         go.hand(&[(0, &Step::Place([0.22, -0.10]))], None).unwrap();
         let r = got.lock().unwrap().remove(0);
         (go.log.remove(0)["foreseen"].clone(), r["keys"].as_array().unwrap().last().unwrap()[0].as_f64().unwrap(), r["held"].clone())

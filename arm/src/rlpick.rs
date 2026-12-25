@@ -144,7 +144,7 @@ impl Pick {
         if let Some(why) = far.as_ref().filter(|_| out(WIDE, WIDE_SIDE)) {
             return Err(why.clone());
         }
-        let (others, soft): (Vec<Shape>, Vec<bool>) = objs.iter().filter(|o| o.id != id).filter_map(|o| Some((shape(o, COS_REST)?, crate::moveto::solid::bends(o)))).unzip();
+        let (others, soft): (Vec<Shape>, Vec<bool>) = objs.iter().filter(|o| o.id != id).filter_map(|o| Some((shape(o, COS_REST)?, crate::moveto::solid::bends(o) || crate::moveto::solid::sheet(o)))).unzip();
         let pass = soft.iter().enumerate().filter(|x| *x.1).map(|x| x.0).collect();
         let tris = o.tris.iter().map(|f| f.map(|v| sub(v, t.p))).collect();
         Ok(Pick { net: Net::read(net)?.into(), robot, vol, from: (t.p, t.r), t, tris, slid: [0.0; 3], others, goal: HOME, last: [0.0; 6], rel: None, was: Default::default(), kept: None, up: 0, up_at: 0.0, pinch: None, empty: 0, low_grip: f64::MAX, stuck: [0; 5], skip: vec![], met: vec![], pass, far, onto: None, log: None, told: None })
@@ -410,7 +410,7 @@ mod tests {
         let v = |i: usize| [at[0] + w * ((i & 1) as f64 - 0.5), at[1] + w * ((i >> 1 & 1) as f64 - 0.5), kin::DESK_Z + h * (i >> 2) as f64];
         let faces = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
         let tris = faces.iter().flat_map(|f| [[v(f[0]), v(f[1]), v(f[2])], [v(f[0]), v(f[2]), v(f[3])]]).collect();
-        Obj { id, name: "box".into(), state: String::new(), last_seen: 0.0, n_obs: 0, moved_from: None, c: at, yaw: 0.0, len: w, wid: w, top: kin::DESK_Z + h, bottom: kin::DESK_Z, n_pts: 0, from_mesh: true, outline: vec![], tris }
+        Obj { id, name: "box".into(), state: String::new(), last_seen: 0.0, n_obs: 0, moved_from: None, c: at, yaw: 0.0, len: w, wid: w, top: kin::DESK_Z + h, bottom: kin::DESK_Z, n_pts: 0, from_mesh: true, by: 0, outline: vec![], tris }
     }
     fn weights(name: &str) -> Vec<u8> {
         std::fs::read(kin::find_data(format!("rl/{name}.bin")).unwrap()).unwrap()
@@ -426,7 +426,7 @@ mod tests {
         pick_of(&[block(7, at, 0.04, 0.06)])
     }
 
-    /// 손끝 앞에 있는 것이 전선이면 서지 않는다
+    /// 손끝 앞에 있는 것이 전선이면 서지 않는다. 손끝만큼 높은 것은 이름이 종이여도 선다
     #[test]
     fn a_cable_does_not_stop_the_hand() {
         let tip = Hand::of(&pick([0.25, 0.0]).unwrap().robot, &HOME).tip;
@@ -437,7 +437,7 @@ mod tests {
             p.skip = vec![];
             matches!(p.step(&HOME, &[0.0; 6], false), Step::Stop(w) if w.contains("came to an object"))
         };
-        assert!(stops("box") && !stops("cable"));
+        assert!(stops("box") && !stops("cable") && stops("paper"));
     }
 
     /// 다가가다 옆 물체에 닿으면 서지만, 물려고 닫는 동안 닿은 것은 넘기고 든다

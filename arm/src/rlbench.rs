@@ -1,7 +1,7 @@
 //! `pam-arm rl bench <장면.txt | 지도 폴더> … [--weights <파일>] … [--near <n>] [--place] [--secs s] [--out <jsonl>]`: 집기(`--place` 면 이어서 둘째 물체 위에 놓기까지) 정책과 거절 · 정지 규칙이 맞는지 잰다.
 //!
 //! 정책(rlpick.rs) · 서보 서버의 동작 코드(motion.rs) · 쌍둥이의 물리(twin.rs)를 가상 시계로 한 칸씩 맞물려, 기다리지 않고 여러 장면을 한꺼번에 돌린다.
-//! `--choose`: 정책 대신 `seq` 가 고르는 방법을 잰다([`crate::choose::bench`]).
+//! `--choose`: 정책 대신 `seq` 가 고르는 방법을 잰다([`crate::choose::bench`]). `--then "place 220 60"` 이면 들어서 그 자리에 놓을 때까지.
 //! 지도 폴더(`view.json`)를 주면 지도의 물체 메시가 그대로 물리 장면이 되고, 집을 만한 물체마다 한 장면이다. `--move` 는 정책 대신 `pam-arm move` 를 잰다([`moves`]).
 //! 규칙은 하나도 막지 않고 "막았을 것"이라고 적기만 한다. 끝까지 해 본 뒤 물체가 정말 들려 있는지와 견주어, 규칙마다 막은 판 가운데 실제로는 들린 판을 센다.
 use crate::act::Obj;
@@ -340,7 +340,7 @@ pub fn run(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         if nets.len() > 1 || place.is_some() || has("--move") {
             return Err("--choose takes one --weights and neither --place nor --move".into());
         }
-        return crate::choose::bench(&scenes, &nets[0].1, robot_xml, near.max(1), val("--out").first().copied());
+        return crate::choose::bench(&scenes, &nets[0].1, robot_xml, near.max(1), val("--then").first().map(|s| s.as_str()), val("--out").first().copied());
     }
     let t0 = std::time::Instant::now();
     let all: Vec<Vec<Job>> = scenes.iter().map(|s| jobs(s)).collect::<Result<_, _>>()?;

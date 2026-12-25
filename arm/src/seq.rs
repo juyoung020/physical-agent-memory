@@ -23,7 +23,7 @@ pub(crate) mod stand;
 
 use crate::act::Obj;
 use crate::choose::{Choosing, How};
-use crate::moveto::{UP, Way};
+use crate::moveto::{UP, Way, solid};
 use crate::motion::{SHORT, SHORT_WHY};
 use eyes::{Eyes, Goal, NEAR, Seen};
 use stand::{Hand, Lab, Rest};
@@ -111,10 +111,16 @@ const LINE: f64 = 0.02;
 const PASS: f64 = 0.5;
 /// 놓는 키가 끝난 뒤 이만큼(s)부터 찍힌 사진으로 놓은 자리를 확인한다: 턱은 키보다 늦게 열린다
 const LET_S: f64 = 0.5;
+/// 놓은 물체를 본 사진이 지도에 오르기를 쉬는 자세에 와서 더 기다리는 시간: 사진 한 장을 나누는 데 1 초쯤 걸린다
+const MAPPED: Duration = Duration::from_millis(1200);
 /// 다 빠르게 옮길 때 손 안에서 이만큼(m)까지만 더 미끄러지면 그렇게 간다
 const BRISK: f64 = 0.003;
 /// 집기를 시작할 자세에 와서 고르기를 많아야 이만큼 더 기다린다. 대개 가는 동안 끝나 있고, 다른 일로 바쁜 PC 에서만 기다린다: 헛집고 다시 집는 데는 6 초가 든다
 const CHOOSE: Duration = Duration::from_secs(5);
+/// 무는 방법 · 말로 준 놓을 자리에서 볼 것의 수
+const WAYS: usize = 24;
+/// 빈 자리를 찾을 때 길까지 셈해 보는 자리 수
+const ROOMS: usize = 40;
 /// 한 물체를 집어 보는 횟수
 const TRIES: usize = 3;
 
@@ -193,6 +199,11 @@ fn reach_of(o: &Obj, d: [f64; 2]) -> f64 {
     0.5 * (o.len * (c * d[0] + s * d[1]).abs() + o.wid * (c * d[1] - s * d[0]).abs())
 }
 
+/// 이 물체 위에 놓을 때의 높이. 깔린 종이는 그려진 두께가 아니라 책상
+fn top_of(o: &Obj) -> f64 {
+    if solid::sheet(o) { kin::DESK_Z } else { o.top }
+}
+
 /// 쥔 물체(held)의 바닥 가운데가 갈 자리 후보, 좋은 것부터. 옆과 빈 자리는 책상 위이고, 다른 물체에서 물체의 둘레 + ROOM 만큼 떨어진 곳만
 fn spots(objs: &[Obj], held: u64, s: &Step) -> Result<Vec<V3>, String> {
     let find = |w: &[String]| crate::moveto::find(objs, &w.iter().map(String::as_str).collect::<Vec<_>>());
@@ -200,9 +211,9 @@ fn spots(objs: &[Obj], held: u64, s: &Step) -> Result<Vec<V3>, String> {
     // 손과 함께 돌 수 있으니 둘레는 가장 먼 끝으로
     let round = me.outline.iter().map(|p| p[0].hypot(p[1])).fold(0.0, f64::max);
     let mine = if round > 0.0 { round } else { 0.5 * me.len.hypot(me.wid) };
-    let clear = |x: f64, y: f64| {
+    let clear = |x: f64, y: f64, sheets: bool| {
         objs.iter()
-            .filter(|o| o.id != held && o.top > kin::DESK_Z + 0.004)
+            .filter(|o| o.id != held && o.top > kin::DESK_Z + 0.004 && (sheets || !solid::sheet(o)))
             .map(|o| {
                 let v = [x - o.c[0], y - o.c[1]];
                 let l = v[0].hypot(v[1]).max(1e-6);
@@ -226,16 +237,16 @@ fn spots(objs: &[Obj], held: u64, s: &Step) -> Result<Vec<V3>, String> {
             if o.id == held {
                 return Err("an object cannot be put on itself".into());
             }
-            return Ok(vec![[o.c[0], o.c[1], o.top]]);
+            return Ok(vec![[o.c[0], o.c[1], top_of(o)]]);
         }
         Step::Beside(w, d) => {
             let o = find(w)?;
-            around(d).into_iter().flat_map(|u| [ROOM, 0.03, 0.05].map(|gap| { let l = reach_of(o, u) + mine + gap; [o.c[0] + l * u[0], o.c[1] + l * u[1], kin::DESK_Z] })).filter(|p| clear(p[0], p[1]) > ROOM - 0.003).collect()
+            around(d).into_iter().flat_map(|u| [ROOM, 0.03, 0.05].map(|gap| { let l = reach_of(o, u) + mine + gap; [o.c[0] + l * u[0], o.c[1] + l * u[1], kin::DESK_Z] })).filter(|p| clear(p[0], p[1], false) > ROOM - 0.003).collect()
         }
         Step::Edge(w, d) => {
             let o = find(w)?;
             // 가운데(무게중심)가 윗면 안쪽 EDGE 에 남게
-            around(d).into_iter().map(|u| { let l = (reach_of(o, u) - EDGE).max(0.0); [o.c[0] + l * u[0], o.c[1] + l * u[1], o.top] }).collect()
+            around(d).into_iter().map(|u| { let l = (reach_of(o, u) - EDGE).max(0.0); [o.c[0] + l * u[0], o.c[1] + l * u[1], top_of(o)] }).collect()
         }
         Step::Free => {
             let mut v: Vec<V3> = vec![];
@@ -245,8 +256,10 @@ fn spots(objs: &[Obj], held: u64, s: &Step) -> Result<Vec<V3>, String> {
                     v.push([r * a.cos(), r * a.sin(), kin::DESK_Z]);
                 }
             }
-            v.retain(|p| clear(p[0], p[1]) > 2.0 * ROOM);
-            v
+            v.retain(|p| clear(p[0], p[1], false) > 2.0 * ROOM);
+            // 종이 없는 데가 있으면 거기로
+            let bare: Vec<V3> = v.iter().filter(|p| clear(p[0], p[1], true) > 2.0 * ROOM).copied().collect();
+            if bare.is_empty() { v } else { bare }
         }
         _ => unreachable!(),
     };
@@ -758,6 +771,17 @@ fn word(s: &Step) -> &'static str {
     }
 }
 
+/// 자세 from 에서, 방금 놓은 물체 id 가 손목 화면에 들어오는 자세를 지나 쉬러 가는 길. 볼 자세가 없거나 막혔으면 None
+fn home_past(run: &Run, xml: &Path, check: &mut crate::rl::Check, from: &[f64; 6], id: u64) -> Option<Vec<Way>> {
+    let (o, others): (Vec<&Obj>, Vec<&Obj>) = run.objs.iter().partition(|o| o.id == id);
+    let look = crate::look::from_here(&run.robot, from, o.first()?, &others.into_iter().map(crate::rl::thing).collect::<Vec<_>>())?;
+    // 잠깐 서면 지도가 그 사진을 먼저 본다(docs/delay.md)
+    let w = vec![("see", look), ("seen", look)];
+    let ok = check.path(&run.robot, &[("start", *from), w[0]], json!({"ok": true}))["ok"] == true;
+    let home = ok.then(|| crate::moveto::way_home(&run.robot, xml, check, &run.objs, &look).ok()).flatten()?;
+    Some([w, home].concat())
+}
+
 /// 이어진 손 단계들을 지금 자세 from 에서 계획하고 지도와 견준다. 답: 경유점, 경유점마다 몇째 단계인가
 fn plan(run: &mut Run, check: &mut crate::rl::Check, part: &[(usize, &Step)], held: Option<&Held>, from: &[f64; 6]) -> Result<(Vec<Way>, Vec<usize>), (usize, String)> {
     let n = part[0].0;
@@ -846,6 +870,92 @@ fn plan_high(run: &mut Run, check: &mut crate::rl::Check, part: &[(usize, &Step)
     Err(no.unwrap())
 }
 
+/// [`plan_high`], 막히면 다음 무는 방법 · 다음 놓을 자리로. 시킨 자리에 놓을 수 없을 만큼 옆 물체와 가까우면 놓인 것으로 치는 거리([`NEAR`]) 안의 빈 자리로. most = 고를 것이 많을 때 볼 방법의 수. 답은 첫 까닭
+fn seek(run: &mut Run, check: &mut crate::rl::Check, part: &[(usize, &Step)], held: Option<&Held>, from: &[f64; 6], most: usize) -> Result<(Vec<Way>, Vec<usize>), Stop> {
+    let many = part.iter().any(|x| matches!(x.1, Step::Grab(_) | Step::Beside(..) | Step::Edge(..) | Step::Free));
+    let exact = held.is_some() && part.iter().any(|x| matches!(x.1, Step::Place(_) | Step::PlaceOn(_)));
+    let before = run.clone();
+    let mut no: Option<Stop> = None;
+    for k in 0..if many { most } else if exact { NUDGE.len() + 1 } else { 1 } {
+        if k > 0 && !many {
+            let s = part.iter().find(|x| puts(x.1)).unwrap().1;
+            check.follow(&before.robot, &before.objs);
+            let mut taken = |k| laid(&before, s, k).is_none_or(|(o, on)| check.blocked(&o, on).is_some());
+            // 길만 막힌 것은 자리를 조금 옮겨도 풀리지 않는다
+            let near = |e: &str| e.contains(" would hit O") && [" on lower ", " on open "].iter().any(|s| e.contains(s));
+            if k == 1 && !(no.as_ref().is_some_and(|e| near(&e.1)) || laid(&before, s, 0).is_some() && taken(0)) {
+                break;
+            }
+            if taken(k) {
+                continue;
+            }
+        }
+        let mut next = Run { way_no: k, ..before.clone() };
+        match plan_high(&mut next, check, part, held, from) {
+            Ok(x) => {
+                *run = next;
+                return Ok(x);
+            }
+            Err((_, e)) if no.is_some() && e.starts_with(NO_WAY) => break,
+            Err(e) => no = no.or(Some(e)),
+        }
+    }
+    Err(no.unwrap())
+}
+
+/// 놓는 단계 s 의 k 째 자리에 놓인 물체와 그 받침. 닿지 못하면 None
+fn laid(run: &Run, s: &Step, k: usize) -> Option<(Obj, Option<u64>)> {
+    let id = run.held.as_ref()?.id;
+    let mut r = Run { way_no: k, ..run.clone() };
+    r.keys(s).ok()?;
+    let on = match s {
+        Step::PlaceOn(w) | Step::Edge(w, _) => run.find(w).ok().map(|o| o.id),
+        _ => None,
+    };
+    Some((r.objs.into_iter().find(|o| o.id == id)?, on))
+}
+
+/// 시킨 자리(와 놓인 것으로 치는 거리 안의 모든 자리)에서 든 물체가 다른 물체와 겹치나: 집기 전에도 알 수 있다. 답은 까닭과 가장 가까운 빈 자리
+fn clash(run: &Run, check: &mut crate::rl::Check, s: &Step) -> Option<String> {
+    if !matches!(s, Step::Place(_) | Step::PlaceOn(_)) {
+        return None;
+    }
+    check.follow(&run.robot, &run.objs);
+    let (o, on) = laid(run, s, 0)?;
+    let hit = check.blocked(&o, on)?;
+    if (1..=NUDGE.len()).any(|k| laid(run, s, k).is_some_and(|(o, on)| check.blocked(&o, on).is_none())) {
+        return None;
+    }
+    let name = |id: u64| run.objs.iter().find(|o| o.id == id).map_or(String::new(), |o| format!("O{} {}", o.id, o.name));
+    let free = match room_near(run, check, o.c) {
+        Some(p) => format!("the nearest free place on the desk is ({:.0}, {:.0}) mm", p[0] * 1e3, p[1] * 1e3),
+        None => "there is no free place on the desk within reach".into(),
+    };
+    Some(format!("O{} {} would stand in {} at ({:.0}, {:.0}) mm; {free}", o.id, o.name, name(hit), o.c[0] * 1e3, o.c[1] * 1e3))
+}
+
+/// 든 물체를 책상에 놓을 수 있는, at 에서 가장 가까운 자리(가는 길까지)
+fn room_near(run: &Run, check: &mut crate::rl::Check, at: [f64; 2]) -> Option<[f64; 2]> {
+    let held = run.held.clone()?;
+    let spots = (1..=30).flat_map(|r| (0..16).map(move |k| { let (s, c) = (k as f64 * std::f64::consts::PI / 8.0).sin_cos(); [at[0] + 0.01 * r as f64 * c, at[1] + 0.01 * r as f64 * s] }));
+    let mut plans = 0;
+    for p in spots.filter(|p| (0.12..0.42).contains(&p[0].hypot(p[1])) && p[0] > 0.05) {
+        let s = Step::Place(p);
+        check.follow(&run.robot, &run.objs);
+        if !laid(run, &s, 0).is_some_and(|(o, on)| check.blocked(&o, on).is_none()) {
+            continue;
+        }
+        if plan_high(&mut Run { way_no: 0, ..run.clone() }, check, &[(0, &s)], Some(&held), &run.at).is_ok() {
+            return Some(p);
+        }
+        plans += 1;
+        if plans == ROOMS {
+            break;
+        }
+    }
+    None
+}
+
 /// 이어진 손 단계들의 경유점과, 경유점마다 몇째 단계인가, 든 채 시작했으면 놓은 단계까지의 경유점 수와 그때의 물체들
 type Group = (Vec<Way>, Vec<usize>, Option<(usize, Vec<Obj>)>);
 fn group(run: &mut Run, steps: &[(usize, &Step)]) -> Result<Group, (usize, String)> {
@@ -893,6 +1003,10 @@ struct Go<'a> {
     moved: HashMap<u64, f64>,
     log: Vec<Value>,
     steps: Vec<Step>,
+    /// 놓은 횟수
+    placed: usize,
+    /// 마지막 손 동작이 놓은 물체를 보고 쉬러 갔나
+    looked: bool,
 }
 
 /// 멈춘 단계와 까닭
@@ -920,28 +1034,7 @@ impl Go<'_> {
         }
         self.check.follow(&self.run.robot, &self.run.objs);
         let ready = self.kit.as_ref().unwrap().ready(&self.run.objs, &mut self.check, &o, from)?;
-        let id = o.id;
-        let onto = self.steps.get(n + 1).filter(|s| puts(s)).map_or(vec![], |s| needs(&self.run.objs, s));
-        // 놓는 단계가 이어지면 그렇게 쥐고 놓으러 가는 길이 있는 것만, 그 길로 옮겨 보고
-        let carry = self.steps.get(n + 1).filter(|s| puts(s)).cloned().map(|s| -> crate::choose::Carry {
-            let (robot, objs, xml) = (self.run.robot.clone(), self.run.objs.clone(), self.xml.to_path_buf());
-            let check = std::sync::Mutex::new(None);
-            Box::new(move |bite, end, slid| {
-                let many = !matches!(s, Step::Place(_) | Step::PlaceOn(_));
-                let held = Held::new(&robot, &pulled(&o, slid), model_q(&robot, bite), end[5]);
-                let mut c = check.lock().unwrap();
-                if c.is_none() {
-                    *c = Some(crate::rl::Check::new(&robot, &xml, &objs).ok()?);
-                }
-                (0..if many { 6 } else { 1 }).find_map(|way_no| {
-                    let mut r = Run { held: Some(held.clone()), way_no, ..Run::new(robot.clone(), objs.clone(), *end) };
-                    let (w, _) = plan_high(&mut r, c.as_mut()?, &[(0, &s)], Some(&held), end).ok()?;
-                    let o = r.objs.iter().find(|o| o.id == id)?;
-                    Some((w, [o.c[0], o.c[1], o.bottom]))
-                })
-            })
-        });
-        let choosing = Choosing::start(crate::choose::Ask { from: ready.before.last().map_or(*from, |w| w.1), robot: self.run.robot.clone(), xml: self.xml.into(), objs: self.run.objs.clone(), id, pick: ready.p.as_ref().ok().map(|p| (**p).clone()), onto, carry });
+        let choosing = Choosing::start(ask(&self.run, self.xml, &o, &ready, from, self.steps.get(n + 1)));
         Ok(Pickup { ready, choosing })
     }
 
@@ -976,7 +1069,7 @@ impl Go<'_> {
 
     /// 물체 id 를 집는 동안 뒤에서 지을 물리. 손잡이는 서랍에 달려 있어 물리에서 따로 들 수 없다
     fn lab(&self, id: u64, from: [f64; 6]) -> std::thread::JoinHandle<Option<Lab>> {
-        let (robot, xml, objs) = (self.run.robot.clone(), self.xml.to_path_buf(), self.run.objs.clone());
+        let (robot, xml, objs) = (self.run.robot.clone(), self.xml.to_path_buf(), self.run.objs.iter().filter(|o| o.id == id || !solid::sheet(o)).cloned().collect::<Vec<_>>());
         std::thread::spawn(move || mate(&objs, id).is_none().then(|| Lab::new(&robot, &xml, &objs, id, &from))?)
     }
 
@@ -1119,24 +1212,16 @@ impl Go<'_> {
         let held = self.run.held.clone();
         let from = self.run.at;
         let before: HashMap<u64, [f64; 2]> = self.run.objs.iter().map(|o| (o.id, o.c)).collect();
-        // 무는 방법 · 놓을 자리가 막히면 다음 것으로. 답은 첫 까닭
-        let many = part.iter().any(|x| matches!(x.1, Step::Grab(_) | Step::Beside(..) | Step::Edge(..) | Step::Free));
         let before_run = self.run.clone();
-        let (mut no, mut w, mut of) = (None, vec![], vec![]);
-        for k in 0..if many { 24 } else { 1 } {
-            let mut next = Run { way_no: k, ..self.run.clone() };
-            match plan_high(&mut next, &mut self.check, part, held.as_ref(), &from) {
-                Ok(x) => {
-                    (self.run, w, of, no) = (next, x.0, x.1, None);
-                    break;
-                }
-                Err((_, e)) if no.is_some() && e.starts_with(NO_WAY) => break,
-                Err(e) => no = no.or(Some(e)),
+        let (mut w, mut of) = match seek(&mut self.run, &mut self.check, part, held.as_ref(), &from, WAYS) {
+            Ok(x) => x,
+            Err((k, why)) => {
+                // 든 채 서면, 놓을 수 있는 데를 함께 알린다
+                let at = part.iter().find(|x| x.0 == k && puts(x.1)).filter(|_| why.contains(" would hit ")).and_then(|x| laid(&before_run, x.1, 0));
+                let free = at.and_then(|(o, _)| room_near(&before_run, &mut self.check, o.c));
+                return Err((k, free.map_or(why.clone(), |p| format!("{why}; the nearest free place on the desk is ({:.0}, {:.0}) mm", p[0] * 1e3, p[1] * 1e3))));
             }
-        }
-        if let Some(e) = no {
-            return Err(e);
-        }
+        };
         // 놓은 뒤를 미리 본다. 넘어지면 다른 자리들을 한꺼번에 보고 그 가운데 서는 첫 것으로
         let (mut fate, mut brisk) = (Value::Null, false);
         if let (Some(p), Some(h)) = (part.iter().find(|x| puts(x.1)), &held) {
@@ -1170,8 +1255,9 @@ impl Go<'_> {
                     }
                     let ends: Vec<Option<(Rest, V3)>> = self.fate(h.id, &from, &others.iter().map(|x| (&x.0.objs[..], &x.1[..], false)).collect::<Vec<_>>());
                     // 자리를 하나로 시켰으면 거기서 NEAR 안에 서야 한다
+                    let asked = spots(&before_run.objs, h.id, p.1).map_or(first.1, |v| v[0]);
                     let exact = matches!(p.1, Step::Place(_) | Step::PlaceOn(_));
-                    let mut good: Vec<_> = others.into_iter().zip(ends).filter_map(|(x, e)| e.filter(|e| e.0.stands(e.1) && !(exact && e.0.off(first.1) > NEAR)).map(|e| (x, e))).collect();
+                    let mut good: Vec<_> = others.into_iter().zip(ends).filter_map(|(x, e)| e.filter(|e| e.0.stands(e.1) && !(exact && e.0.off(asked) > NEAR)).map(|e| (x, e))).collect();
                     let clean = good.iter().position(|x| x.1.0.clean(x.1.1));
                     match clean.or((!stands && !good.is_empty()).then_some(0)) {
                         Some(k) => {
@@ -1191,13 +1277,17 @@ impl Go<'_> {
         let grab = matches!(part[part.len() - 1].1, Step::Grab(_));
         let (hand, last) = (w.len(), w[w.len() - 1].1);
         // 다음 단계로 가는 길을 이어 붙인다. 그 길이 막히면 손 단계만 하고, 다음 단계가 제 차례에 까닭을 답한다
-        let (mut took, mut ready, mut how) = (part.len(), None, json!({"until_hold": grab}));
+        let (mut took, mut ready, mut how, mut looked) = (part.len(), None, json!({"until_hold": grab}), false);
         // `close` 가 무엇을 물었는지는 해 봐야 안다
         let empty = self.run.held.is_none() && self.run.shut.is_none();
         match next.map(|x| x.1) {
             Some(Step::Rest) if empty => {
                 self.check.follow(&self.run.robot, &self.run.objs);
-                if let Ok(home) = crate::moveto::way_home(&self.run.robot, self.xml, &mut self.check, &self.run.objs, &last) {
+                // 곧장 가는 길에서는 놓은 물체가 화면에 들어오지 않는다: 도는 지도가 있으면 한 번 보고 간다
+                let put = held.as_ref().filter(|_| self.eyes.is_some() && part.iter().any(|x| puts(x.1))).map(|h| h.id);
+                let past = put.and_then(|id| home_past(&self.run, self.xml, &mut self.check, &last, id));
+                looked = past.is_some();
+                if let Some(home) = past.map_or_else(|| crate::moveto::way_home(&self.run.robot, self.xml, &mut self.check, &self.run.objs, &last).ok(), Some) {
                     w.extend(home);
                     (took, how) = (took + 1, json!({"torque_off_end": true}));
                 }
@@ -1255,11 +1345,22 @@ impl Go<'_> {
         if let (Some(e), Some(h)) = (&self.eyes, &self.run.held) {
             e.forget(h.id);
         }
+        self.looked = looked;
         let mut did: Vec<&str> = part.iter().map(|x| word(x.1)).collect();
+        did.extend(looked.then_some("look"));
         did.extend((took > part.len()).then_some("rest"));
         let mut l = json!({"steps": [n + 1, n + took], "did": did, "s": secs(t.elapsed().as_secs_f64())});
         if part.iter().any(|x| puts(x.1)) {
+            self.placed += 1;
             l["foreseen"] = fate;
+            if let (Some((_, s)), Some(h)) = (part.iter().find(|x| matches!(x.1, Step::Place(_) | Step::PlaceOn(_))), &held) {
+                let asked = spots(&before_run.objs, h.id, s).ok().map(|v| [v[0][0], v[0][1]]);
+                let put = self.run.objs.iter().find(|o| o.id == h.id).map(|o| o.c);
+                if let Some((a, b)) = asked.zip(put).filter(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) > 1e-3) {
+                    let mm = |p: [f64; 2]| p.map(|x| (x * 1e3).round());
+                    (l["asked_mm"], l["put_mm"]) = (json!(mm(a)), json!(mm(b)));
+                }
+            }
         }
         self.log.push(l);
         Ok((took, ready))
@@ -1312,9 +1413,45 @@ impl Go<'_> {
                 }
             }
         }
-        // 마지막 동작 동안 드러난 것까지
+        // 마지막에 본 사진이 지도에 오를 때까지
+        let t = Instant::now();
+        while t.elapsed() < MAPPED && self.looked && self.eyes.as_ref().is_some_and(|e| e.goals().iter().any(|g| g.off().is_none() || g.seen() == Seen::There && !g.confirmed())) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         self.eyes.as_ref().and_then(Eyes::off).map_or(Ok(()), |g| Err((g.step, g.why())))
     }
+}
+
+/// 집은 물체 o 를 놓는 단계 s 의 길로 옮기는 것
+fn carry(robot: &Robot, xml: &Path, objs: &[Obj], o: &Obj, s: Step) -> crate::choose::Carry {
+    let (robot, objs, xml, o) = (robot.clone(), objs.to_vec(), xml.to_path_buf(), o.clone());
+    let check = std::sync::Mutex::new(None);
+    Box::new(move |bite, end, slid| {
+        let held = Held::new(&robot, &pulled(&o, slid), model_q(&robot, bite), end[5]);
+        let mut c = check.lock().unwrap();
+        if c.is_none() {
+            *c = Some(crate::rl::Check::new(&robot, &xml, &objs).ok()?);
+        }
+        let mut r = Run { held: Some(held.clone()), ..Run::new(robot.clone(), objs.clone(), *end) };
+        let (w, _) = seek(&mut r, c.as_mut()?, &[(0, &s)], Some(&held), end, 6).ok()?;
+        let o = r.objs.iter().find(|x| x.id == o.id)?;
+        Some((w, [o.c[0], o.c[1], o.bottom]))
+    })
+}
+
+/// `rl bench --choose --then "<놓는 단계>"`: 첫 물체를 집은 뒤의 길과, 놓는 데 쓰는 물체들
+pub(crate) fn then(text: &str, robot: &Robot, xml: &Path, objs: &[Obj]) -> Result<(crate::choose::Carry, Vec<u64>), String> {
+    let s = parse(text)?.into_iter().next().filter(puts).ok_or("--then takes a place step")?;
+    let onto = needs(objs, &s);
+    Ok((carry(robot, xml, objs, objs.first().ok_or("no object in the scene")?, s), onto))
+}
+
+/// 물체 o 를 어떻게 집을지 물리에 물을 것. next = 이어지는 단계
+fn ask(run: &Run, xml: &Path, o: &Obj, ready: &crate::rl::Ready, from: &[f64; 6], next: Option<&Step>) -> crate::choose::Ask {
+    let next = next.filter(|s| puts(s));
+    let carry = next.map(|s| carry(&run.robot, xml, &run.objs, o, s.clone()));
+    let onto = next.map_or(vec![], |s| needs(&run.objs, s));
+    crate::choose::Ask { from: ready.before.last().map_or(*from, |w| w.1), robot: run.robot.clone(), xml: xml.into(), objs: run.objs.clone(), id: o.id, pick: ready.p.as_ref().ok().map(|p| (**p).clone()), onto, carry }
 }
 
 /// 준비한 집기: 집기를 시작할 자세까지의 길과 정책, 가는 동안 도는 고르기
@@ -1343,6 +1480,11 @@ fn together(list: &[(usize, &Step)], leans: impl Fn(&Step, &Step) -> bool) -> us
 /// 쥔 물체 held 를 놓는 단계 a 뒤의 b 가 그 물체의 자리에 기대나
 fn leans(objs: &[Obj], held: Option<u64>, a: &Step, b: &Step) -> bool {
     puts(a) && held.is_some_and(|h| needs(objs, b).contains(&h))
+}
+
+/// 이 단계 뒤에는 지도의 다른 물체들이 제자리에 없을 수 있나(full = 무엇을 쥔 채)
+fn stirs(s: &Step, full: bool) -> bool {
+    matches!(s, Step::Push(..) | Step::Press(_)) || full && matches!(s, Step::Go(_) | Step::By(_))
 }
 
 fn puts(s: &Step) -> bool {
@@ -1395,15 +1537,32 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
         Err(_) if !go => REST,
         Err(e) => return Err(e),
     };
-    let full = go && crate::rl::in_jaws(&arm)?;
-    if full && !lets_go(&steps) {
-        return Err("the jaws already hold an object: put it down first (pam-arm rl back after a pick, or a list that begins with open, or with go steps and then open)".into());
+    let mem_objs = crate::rl::map(&mem)?;
+    let full = match crate::rl::in_jaws(&arm) {
+        Err(e) if go => return Err(e),
+        r => r.unwrap_or(false),
+    };
+    // 앞의 명령이 든 채 끝났으면 무엇을 어떻게 들었는지 이어 받는다
+    let kept = if full { taken(&crate::rl::dir_of(&arm), &mem, &robot, &mem_objs, &start, ArmAddr::ask(&arm.state, &json!({"cmd": "state"}), 2)?["hold_id"].as_u64()) } else { None };
+    if full && kept.is_none() && !lets_go(&steps) {
+        return Err("the jaws hold something and nothing is written down about what it is: put it down first (pam-arm rl back after a pick, or a list that begins with open, or with go steps and then open)".into());
     }
-    let mut run = Run::new(robot, crate::rl::map(&mem)?, start);
-    (run.shut, run.full) = full_hand(full, &start);
+    let mut run = Run::new(robot, mem_objs, start);
+    match kept {
+        Some((h, o)) => {
+            run.objs.retain(|x| x.id != h.id);
+            run.objs.push(o);
+            run.held = Some(h);
+        }
+        None => (run.shut, run.full) = full_hand(full, &start),
+    }
+    let resumed = run.held.as_ref().and_then(|h| run.objs.iter().find(|o| o.id == h.id)).map(|o| format!("O{} {}", o.id, o.name));
 
-    // 움직이기 전: 단계마다 닿는지 끝까지 셈해 본다. 집은 뒤의 손 자세는 물체 위에서 곧게 문 것으로 어림
+    // 움직이기 전: 단계마다 닿는지, 시킨 자리가 다른 물체와 겹치는지 끝까지 셈해 본다. 집은 뒤의 손 자세는 물체 위에서 곧게 문 것으로 어림
+    let mut check = crate::rl::Check::new(&run.robot, robot_xml, &run.objs)?;
     let mut dry = Run { at: if low(&run.robot, &start) { UP } else { start }, ..run.clone() };
+    // 손이 물체를 밀거나 끌고 나면 옆 물체들이 어디 있을지 미리 알 수 없다: 자리가 비었는지는 그때 지도로 본다
+    let mut stirred = false;
     for (n, s) in steps.iter().enumerate() {
         let e = match s {
             Step::Pick(what) => pick_like(&mut dry, what),
@@ -1411,28 +1570,188 @@ fn job(v: &[String], robot_xml: &Path) -> Result<Value, String> {
                 dry.at = UP;
                 if dry.held.is_some() { Err("rest needs empty jaws: place the object first".into()) } else { Ok(()) }
             }
-            _ => dry.keys(s).map(drop),
+            _ => match clash(&dry, &mut check, s).filter(|_| !stirred) {
+                Some(why) => Err(why),
+                None => dry.keys(s).map(drop),
+            },
         };
         if let Err(why) = e {
             return Ok(json!({"ok": false, "step": n + 1, "did": word(s), "why": why, "moved": false}));
         }
+        stirred |= stirs(s, dry.held.is_some() || dry.shut.is_some());
     }
     if !go {
-        return Ok(json!({"ok": true, "steps": steps.len(), "note": "planned only; add --go to move the arm", "plan_ms": secs(t0.elapsed().as_secs_f64() * 1e3)}));
+        let mut v = preview(run, &mut check, &steps, &arm, robot_xml);
+        v["plan_ms"] = json!((t0.elapsed().as_secs_f64() * 1e3).round());
+        return Ok(v);
     }
 
-    let check = crate::rl::Check::new(&run.robot, robot_xml, &run.objs)?;
-    let mut g = Go { run, arm, xml: robot_xml, eyes: Eyes::open(&mem), hand: None, took: vec![], mem, check, kit: None, moved: HashMap::new(), log: vec![], steps: steps.clone() };
+    let mut g = Go { run, arm, xml: robot_xml, eyes: Eyes::open(&mem), hand: None, took: vec![], mem, check, kit: None, moved: HashMap::new(), log: vec![], steps: steps.clone(), placed: 0, looked: false };
     let r = g.all(&steps);
     let mut out = match r {
         Ok(()) => json!({"ok": true, "holding": g.run.held.is_some()}),
         Err((n, why)) => json!({"ok": false, "step": n + 1, "did": word(&steps[n]), "why": why, "holding": crate::rl::in_jaws(&g.arm).unwrap_or(false)}),
     };
-    if let Some(e) = &g.eyes {
-        out["seen"] = e.goals().iter().map(|g| json!({"step": g.step + 1, "object": format!("O{} {}", g.id, g.name), "off_goal_mm": g.off().map(|d| (d * 1e3).round())})).collect();
+    if let Some(o) = resumed {
+        out["held_before"] = json!(o);
+    }
+    keep(&crate::rl::dir_of(&g.arm), g.run.held.as_ref().filter(|_| out["holding"] == true).and_then(|h| Some((h, g.run.objs.iter().find(|o| o.id == h.id)?))), &g.run.robot);
+    let placed: Vec<Goal> = g.eyes.as_ref().map(Eyes::goals).unwrap_or_default();
+    if g.eyes.is_some() {
+        out["seen"] = placed.iter().map(|g| json!({"step": g.step + 1, "object": format!("O{} {}", g.id, g.name), "off_goal_mm": g.off().map(|d| (d * 1e3).round()), "confirmed": g.confirmed()})).collect();
+    }
+    if let Some((ok, why)) = confirmed(g.placed, &placed, g.eyes.is_some()) {
+        out["confirmed"] = json!(ok);
+        if let Some(why) = why {
+            out["unconfirmed"] = json!(why);
+        }
     }
     (out["done"], out["total_s"]) = (json!(g.log), json!(secs(t0.elapsed().as_secs_f64())));
     Ok(out)
+}
+
+/// 놓은 것들(n 번)이 정말 거기 있는지 지도로 확인되었나, 아니면 그 말. 놓은 것이 없으면 None. ok 는 팔이 할 일을 다 했다는 뜻이지 물체가 거기 있다는 뜻이 아니다
+fn confirmed(n: usize, goals: &[Goal], map: bool) -> Option<(bool, Option<String>)> {
+    if n == 0 {
+        return None;
+    }
+    if !map {
+        return Some((false, Some("no live map is running: where the placed objects ended up was not looked at".into())));
+    }
+    let left: Vec<String> = goals.iter().filter(|g| !g.confirmed()).map(|g| match g.off() {
+        Some(_) if g.seen() == Seen::There => format!("O{} {}: a photo has it, but the map has not fitted its place to that photo yet, pam-arm look O{} --go to be sure", g.id, g.name, g.id),
+        Some(d) => format!("O{} {}: the only photo so far has it {:.0} mm from its goal, pam-arm look O{} --go to be sure", g.id, g.name, d * 1e3, g.id),
+        None => format!("O{} {}: no photo of it since it was put down, pam-arm look O{} --go shows where it is", g.id, g.name, g.id),
+    }).collect();
+    Some((left.is_empty(), (!left.is_empty()).then(|| left.join("; "))))
+}
+
+/// 든 채 끝난 `seq` 가 무엇을 어떻게 들었는지 적어 두는 파일. 다음 `seq` 가 이어 받는다
+const HELD: &str = "held.json";
+/// 적힌 뒤 집게가 이만큼(틱)까지 달라져도 같은 것을 물고 있다: 무른 것은 조금 더 눌린다
+const SAME_BITE: f64 = 60.0;
+
+/// 든 것을 적는다. 빈손이면 지운다
+fn keep(dir: &Path, h: Option<(&Held, &Obj)>, robot: &Robot) {
+    let f = dir.join(HELD);
+    let Some((h, o)) = h else {
+        let _ = std::fs::remove_file(f);
+        return;
+    };
+    let v = json!({"unix": crate::source::now(), "zero": robot.joint_offset, "id": h.id, "foot": h.foot, "grasp": h.grasp, "jaw": h.jaw, "at": h.at, "lean": h.lean, "turn": h.turn, "pts": h.pts,
+        "object": {"name": o.name, "state": o.state, "last_seen": o.last_seen, "n_obs": o.n_obs, "c": o.c, "yaw": o.yaw, "len": o.len, "wid": o.wid, "top": o.top, "bottom": o.bottom, "outline": o.outline, "tris": o.tris}});
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(f, v.to_string());
+}
+
+/// 집게가 지금 물고 있는 것: 마지막 `seq` 가 적은 것([`keep`]), 그 뒤에 `rl on pick` 이 집었으면 그 기록에서. 모르면 None
+/// says = 서보 서버가 문 채라고 하는 물체 번호(없으면 모름)
+fn taken(dir: &Path, mem: &Path, robot: &Robot, objs: &[Obj], now: &[f64; 6], says: Option<u64>) -> Option<(Held, Obj)> {
+    let read = |n: &str| std::fs::read_to_string(dir.join(n)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let (kept, last) = (read(HELD), read("status.json"));
+    let at = |v: &Option<Value>, k: &str| v.as_ref().and_then(|v| v[k].as_f64()).unwrap_or(0.0);
+    // 지도가 적힌 때보다 나중에 책상에서 본 물체는 들고 있는 것이 아니다
+    let down = |id: u64, t: f64| objs.iter().any(|o| o.id == id && o.last_seen > t + LET_S && o.state == "seen");
+    if at(&kept, "unix") >= at(&last, "at") {
+        let v = kept?;
+        let (h, o) = read_held(&v)?;
+        // 그 뒤에 보정이 바뀌었거나, 다른 명령이 다른 것을 물었거나, 지도를 새로 쌓아 번호가 다른 물체의 것이 되었다
+        let same = v["zero"] == json!(robot.joint_offset) && says.is_none_or(|id| id == h.id) && objs.iter().all(|x| x.id != h.id || x.name == o.name);
+        return (same && (h.jaw - now[5]).abs() < SAME_BITE && !down(h.id, v["unix"].as_f64()?)).then_some((h, o));
+    }
+    let v = last?;
+    let id: u64 = v["object"].as_str()?.split_whitespace().next()?.trim_start_matches('O').parse().ok()?;
+    if v["ok"] != true || v["policy"] != "pick" || v["hold"] != true || (v["ticks"][5].as_f64()? - now[5]).abs() > SAME_BITE || says.is_some_and(|x| x != id) || down(id, v["at"].as_f64()?) {
+        return None;
+    }
+    // 도는 지도는 든 물체를 손을 따라 옮겨 놓는다: 지금 손과 지금 자리가 짝이다. 아니면 물던 순간의 손과 집기 전의 자리
+    if let Some(o) = crate::act::source(mem, kin::DESK_Z).ok()?.0.into_iter().find(|o| o.id == id && o.state == "held") {
+        return Some((Held::new(robot, &o, model_q(robot, now), now[5]), o));
+    }
+    let o = objs.iter().find(|o| o.id == id)?.clone();
+    Some((Held::new(robot, &o, model_q(robot, &crate::rl::bite(&v)?), now[5]), o))
+}
+
+fn read_held(v: &Value) -> Option<(Held, Obj)> {
+    fn nums<const N: usize>(v: &Value) -> Option<[f64; N]> {
+        v.as_array()?.iter().map(Value::as_f64).collect::<Option<Vec<_>>>()?.try_into().ok()
+    }
+    let o = &v["object"];
+    let id = v["id"].as_u64()?;
+    let f = |v: &Value, k: &str| v[k].as_f64();
+    let held = Held { id, foot: nums(&v["foot"])?, grasp: nums(&v["grasp"])?, jaw: f(v, "jaw")?, at: nums(&v["at"])?, lean: nums(&v["lean"])?, turn: f(v, "turn")?, pts: v["pts"].as_array()?.iter().map(nums).collect::<Option<_>>()? };
+    let tris = o["tris"].as_array()?.iter().map(|t| t.as_array()?.iter().map(nums).collect::<Option<Vec<V3>>>()?.try_into().ok()).collect::<Option<_>>()?;
+    let obj = Obj { id, name: o["name"].as_str()?.into(), state: o["state"].as_str()?.into(), last_seen: f(o, "last_seen")?, n_obs: o["n_obs"].as_u64()?, c: nums(&o["c"])?, yaw: f(o, "yaw")?, len: f(o, "len")?, wid: f(o, "wid")?, top: f(o, "top")?, bottom: f(o, "bottom")?, outline: o["outline"].as_array()?.iter().map(nums).collect::<Option<_>>()?, from_mesh: true, tris, ..Default::default() };
+    Some((held, obj))
+}
+
+/// `--go` 없이: 팔을 움직일 때와 같은 검사를 끝까지 한다. 정책이 집은 뒤의 손 자세는 집어 봐야 알므로, 거기 달린 단계는 곧게 문 것으로 어림해 보고
+/// 막히면 거절이 아니라 `unsure` 로 답한다
+fn preview(mut run: Run, check: &mut crate::rl::Check, steps: &[Step], arm: &ArmAddr, xml: &Path) -> Value {
+    let list: Vec<(usize, &Step)> = steps.iter().enumerate().collect();
+    let (mut i, mut unsure, mut after, mut out) = (0, vec![], vec![], json!({"ok": true, "steps": steps.len(), "note": "planned only; add --go to move the arm"}));
+    // 어림으로 들고 있나 · 민 뒤라 물체들의 자리를 모르나
+    let (mut guess, mut stirred) = (false, false);
+    while i < list.len() {
+        let (n, s) = list[i];
+        let from = run.at;
+        let mut m = 1;
+        let got: Result<(), Stop> = match s {
+            Step::Pick(what) => (|| {
+                let o = run.find(what)?.clone();
+                check.follow(&run.robot, &run.objs);
+                let ready = crate::rl::Kit::new(&run.robot, xml, arm)?.ready(&run.objs, check, &o, &from)?;
+                // 어떻게 집을지는 첫 집기만 물리에서 해 본다: 다음 것은 앞의 것이 놓인 뒤에 고른다
+                if i == 0 {
+                    let (ways, note) = Choosing::start(ask(&run, xml, &o, &ready, &from, steps.get(n + 1))).wait(CHOOSE);
+                    out["choice"] = note;
+                    if ways.is_empty() {
+                        return Err(ready.p.err().unwrap_or("no way to grasp it was found".into()));
+                    }
+                }
+                guess = true;
+                pick_like(&mut run, what)
+            })()
+            .map_err(|e: String| (n, e)),
+            Step::Rest => {
+                check.follow(&run.robot, &run.objs);
+                let r = crate::moveto::way_home(&run.robot, xml, check, &run.objs, &from).map(|w| run.at = w.last().unwrap().1).map_err(|e| (n, e));
+                run.shut = None;
+                r
+            }
+            _ => {
+                m = together(&list[i..], |_, _| false);
+                let part = &list[i..i + m];
+                let (held, was) = (run.held.clone(), run.clone());
+                if guess && held.is_some() {
+                    after.extend(part.iter().map(|x| x.0 + 1));
+                }
+                let r = seek(&mut run, check, part, held.as_ref(), &from, WAYS).map(drop);
+                match r {
+                    Err((k, why)) if guess && held.is_some() || stirred => {
+                        unsure.push(json!({"step": k + 1, "why": why}));
+                        // 길은 몰라도 끝난 뒤의 자리는 안다
+                        run = was;
+                        part.iter().try_for_each(|x| run.keys(x.1).map(drop).map_err(|e| (x.0, e)))
+                    }
+                    r => r,
+                }
+            }
+        };
+        if let Err((k, why)) = got {
+            return json!({"ok": false, "step": k + 1, "did": word(&steps[k]), "why": why, "moved": false});
+        }
+        guess &= run.held.is_some();
+        stirred |= list[i..i + m].iter().any(|x| stirs(x.1, run.held.is_some() || run.shut.is_some()));
+        i += m;
+    }
+    if !after.is_empty() {
+        out["known_after_the_grasp"] = json!({"steps": after, "why": "how the object sits in the jaws is known only once it is held; these steps were checked as if it were held upright from straight above, and are checked again then"});
+    }
+    if !unsure.is_empty() {
+        out["unsure"] = json!(unsure);
+    }
+    out
 }
 
 /// 동작 기록에서 경유점 goal(시각 t)을 지날 때 가장 가까웠던 관절
@@ -1654,6 +1973,143 @@ mod tests {
         assert!((p[0] - (0.24 + 0.09 - EDGE)).abs() < 1e-9 && p[2] == kin::DESK_Z + 0.03, "{p:?}");
         assert!(at("place free").iter().all(|p| (p[0] - 0.24).abs() > 0.09 + 0.035 || p[1].abs() > 0.06 + 0.035));
         assert_eq!(parse("place beside left").unwrap()[0], Step::Beside(vec!["left".into()], None));
+    }
+
+    /// 깔린 종이(지도에는 두께 15 mm 로 그려진다) 위에는 책상에 놓듯 놓이고, 종이로 읽힌 상자와 납작한 책은 길을 막는다
+    #[test]
+    fn paper_on_the_desk_does_not_stop_a_place() {
+        let put = |name: &str, tall: f64, step: &str| {
+            let objs = vec![slab(1, "block", [0.24, 0.05], 0.05, 0.03, 0.06), slab(2, name, [0.24, -0.10], 0.2, 0.12, tall)];
+            let mut run = holding(objs);
+            let held = run.held.clone().unwrap();
+            let mut check = crate::rl::Check::new(&run.robot, &crate::calib::real_xml(), &run.objs).unwrap();
+            let (steps, from) = (parse(step).unwrap(), run.at);
+            plan(&mut run, &mut check, &[(0, &steps[0])], Some(&held), &from).map(|_| run.objs[0].bottom - kin::DESK_Z)
+        };
+        assert_eq!(put("paper", 0.015, "place 240 -100").unwrap(), 0.0);
+        assert_eq!(put("paper", 0.015, "place on paper").unwrap(), 0.0);
+        assert!((put("book", 0.015, "place on book").unwrap() - 0.015).abs() < 1e-9);
+        assert_eq!(put("paper", 0.025, "place 240 -100").unwrap(), 0.0);
+        for (name, tall) in [("book", 0.015), ("paper", 0.04)] {
+            assert!(put(name, tall, "place 240 -100").unwrap_err().1.contains("O2"), "{name} {tall}");
+        }
+    }
+
+    /// 놓고 쉬러 가는 길에는 놓은 물체가 손목 화면에 한 번도 들어오지 않는다. 볼 자리를 지나 가면 들어오고, 1 초도 더 걸리지 않는다
+    #[test]
+    fn the_placed_object_is_seen_on_the_way_to_rest() {
+        let (r, xml) = (robot(), crate::calib::real_xml());
+        for to in [[0.30, 0.04], [0.24, -0.12], [0.22, 0.13]] {
+            let mut run = Run::new(r.clone(), vec![cup(1, [0.24, 0.05])], UP);
+            pick_like(&mut run, &["O1".into()]).unwrap();
+            let from = run.at;
+            let w = run.keys(&Step::Place(to)).unwrap();
+            let last = w.last().unwrap().1;
+            let (t, open) = (crate::rl::thing(&run.objs[0]), w.iter().position(|x| x.0 == "open").unwrap());
+            let mut check = crate::rl::Check::new(&r, &xml, &run.objs).unwrap();
+            // 보이는 시간과 길 전체의 시간(s)
+            let seen = |home: Vec<Way>| {
+                let keys = crate::moveto::timed(&from, &[w.clone(), home].concat());
+                let (t0, end) = (keys[open].0 + LET_S, keys.last().unwrap().0);
+                let n = (0..((end - t0) / 0.02) as usize).filter(|i| {
+                    let s = crate::rl::see(&r, &model_q(&r, &crate::motion::goal_at(&from, &keys, t0 + 0.02 * *i as f64)), &t, &[]);
+                    s.vis > 0.6 && s.dz + s.want > 0.2
+                });
+                (0.02 * n.count() as f64, end)
+            };
+            let direct = seen(crate::moveto::way_home(&r, &xml, &mut check, &run.objs, &last).unwrap());
+            let by = seen(home_past(&run, &xml, &mut check, &last, 1).unwrap());
+            assert!(direct.0 == 0.0 && by.0 > 0.4 && by.1 < direct.1 + 1.0, "{to:?} {direct:?} {by:?}");
+        }
+    }
+
+    /// 가로 a · 세로 b · 높이 tall 의 상자(면까지)
+    fn slab(id: u64, name: &str, c: [f64; 2], a: f64, b: f64, tall: f64) -> Obj {
+        let v = |i: usize| [c[0] + a * ((i & 1) as f64 - 0.5), c[1] + b * ((i >> 1 & 1) as f64 - 0.5), kin::DESK_Z + tall * (i >> 2) as f64];
+        let f = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+        let outline = vec![[a / 2.0, b / 2.0], [-a / 2.0, b / 2.0], [-a / 2.0, -b / 2.0], [a / 2.0, -b / 2.0]];
+        Obj { name: name.into(), len: a, wid: b, top: kin::DESK_Z + tall, outline, tris: f.iter().flat_map(|f| [[v(f[0]), v(f[1]), v(f[2])], [v(f[0]), v(f[2]), v(f[3])]]).collect(), ..cup(id, c) }
+    }
+    /// 상자 1 을 물고 6 cm 든 채
+    fn holding(objs: Vec<Obj>) -> Run {
+        let mut run = Run::new(robot(), objs, UP);
+        run.keys(&Step::Grab(vec!["O1".into()])).unwrap();
+        run.keys(&Step::By([0.0, 0.0, 0.06])).unwrap();
+        run
+    }
+
+    /// 시킨 자리가 옆 물체와 겹치면 집기 전에 빈 자리와 함께 말하고, 조금만 겹치면 놓인 것으로 치는 거리 안에서 비켜 놓는다. 그 빈 자리에는 정말 놓인다
+    #[test]
+    fn a_taken_place_is_told_before_the_grasp() {
+        let objs = || vec![slab(1, "block", [0.24, 0.08], 0.05, 0.03, 0.06), slab(2, "box", [0.33, -0.05], 0.10, 0.10, 0.05)];
+        let mut run = holding(objs());
+        let mut check = crate::rl::Check::new(&run.robot, &crate::calib::real_xml(), &run.objs).unwrap();
+        let why = clash(&run, &mut check, &Step::Place([0.32, -0.05])).unwrap();
+        assert!(why.contains("O2 box"), "{why}");
+        let p: Vec<f64> = why.rsplit_once('(').unwrap().1.trim_end_matches(") mm").split(", ").map(|x| x.parse::<f64>().unwrap() / 1e3).collect();
+        let (held, from) = (run.held.clone().unwrap(), run.at);
+        let put = |run: &mut Run, check: &mut crate::rl::Check, p: [f64; 2]| seek(run, check, &[(0, &Step::Place(p))], Some(&held), &from, WAYS).map(|_| run.objs[0].c);
+        assert!(put(&mut run.clone(), &mut check, [p[0], p[1]]).is_ok(), "{why}");
+        // 빈 자리는 시킨 그대로, 모서리만 걸치면 비켜서
+        assert_eq!(put(&mut run.clone(), &mut check, [0.22, -0.05]).unwrap(), [0.22, -0.05]);
+        let near = [0.262, -0.05];
+        assert!(clash(&run, &mut check, &Step::Place(near)).is_none());
+        let c = put(&mut run, &mut check, near).unwrap();
+        let off = (c[0] - near[0]).hypot(c[1] - near[1]);
+        assert!(off > 1e-3 && off < NEAR && c[0] < near[0], "{c:?}");
+    }
+
+    /// 찬 자리에 놓으라면 미리보기도 시작 전에 거절하지만, 그 앞에서 물체들을 밀면 자리가 빌지 미리 알 수 없으니 거절하지 않는다
+    #[test]
+    fn a_place_cleared_by_a_push_is_not_refused_before_it() {
+        let scene = std::env::temp_dir().join(format!("pam_cleared_{}.txt", std::process::id()));
+        std::fs::write(&scene, "box 0.22 0.10 0 0.04 0.04 0.05 200 40 40\nbox 0.26 -0.06 0 0.05 0.05 0.05 40 200 40\nbox 0.26 -0.12 0 0.05 0.05 0.05 40 40 200\n").unwrap();
+        let ask = |steps: &str| job(&["seq", steps, "--mem", &scene.to_string_lossy(), "--arm", "127.0.0.1:1"].map(String::from), &crate::calib::real_xml()).unwrap();
+        let no = ask("grab O0; place 260 -90; rest");
+        assert!(no["ok"] == false && no["step"] == 2 && no["why"].as_str().unwrap().contains("nearest free"), "{no}");
+        let yes = ask("push 260 0 20 to 260 -200 20; rest; grab O0; place 260 -90; rest");
+        assert!(yes["ok"] == true, "{yes}");
+        let _ = std::fs::remove_file(scene);
+    }
+
+    /// 든 채 끝난 것을 다음 명령이 같은 자세로 이어 받아 놓고, 집게가 달라졌거나 지도가 나중에 책상에서 본 것은 이어 받지 않는다
+    #[test]
+    fn what_was_left_in_the_jaws_is_known_to_the_next_list() {
+        let run = holding(vec![slab(1, "block", [0.24, 0.05], 0.05, 0.03, 0.06)]);
+        let dir = std::env::temp_dir().join(format!("pam_held_{}", std::process::id()));
+        let mut h = run.held.clone().unwrap();
+        (h.jaw, h.pts) = (1700.0, vec![[0.01, 0.02, 0.03]]);
+        keep(&dir, Some((&h, &run.objs[0])), &run.robot);
+        let now = |jaw: f64| with5(run.at, jaw);
+        let read_as = |jaw: f64, objs: &[Obj], says| taken(&dir, Path::new("none"), &run.robot, objs, &now(jaw), says);
+        let read = |jaw: f64, objs: &[Obj]| read_as(jaw, objs, None);
+        assert!(read_as(1700.0, &[], Some(1)).is_some() && read_as(1700.0, &[], Some(2)).is_none() && read(1700.0, &[slab(1, "cup", [0.3, 0.0], 0.05, 0.05, 0.05)]).is_none());
+        let (g, o) = read(1690.0, &[]).unwrap();
+        let near = |a: &V3, b: &V3| norm(sub(*a, *b)) < 1e-9;
+        assert!(g.id == 1 && near(&g.foot, &h.foot) && near(&g.lean, &h.lean) && g.grasp == h.grasp && g.pts == h.pts && o.name == "block" && o.tris == run.objs[0].tris);
+        let mut next = Run { held: Some(g), objs: vec![o], ..run.clone() };
+        assert!(next.keys(&Step::Place([0.22, -0.08])).is_ok() && next.held.is_none());
+        let desk = Obj { last_seen: crate::source::now() + 5.0, ..run.objs[0].clone() };
+        assert!(read(1500.0, &[]).is_none() && read(1690.0, &[desk]).is_none());
+        keep(&dir, None, &run.robot);
+        assert!(read(1690.0, &[]).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 팔이 할 일을 다 했어도 놓은 것을 보지 못했으면 그렇게 말한다
+    #[test]
+    fn an_unseen_place_is_not_called_confirmed() {
+        let o = cup(3, [0.2, 0.0]);
+        let mut g = Goal::new(1, &o, 10.0);
+        assert!(confirmed(0, &[], true).is_none() && !confirmed(1, &[], false).unwrap().0);
+        let (ok, why) = confirmed(1, std::slice::from_ref(&g), true).unwrap();
+        assert!(!ok && why.unwrap().contains("O3 cup: no photo"));
+        // 물리가 말한 자리, 사진은 있지만 아직 맞추지 않은 자리, 사진에 맞춘 자리
+        for (by, t, ok, says) in [(crate::act::BY_PHYSICS, 11.0, false, "no photo"), (0, 12.0, false, "not fitted"), (crate::act::BY_CAMERA, 12.0, true, "")] {
+            g.see(&[Obj { last_seen: t, by, ..cup(3, [0.21, 0.0]) }]);
+            let (is, why) = confirmed(1, std::slice::from_ref(&g), true).unwrap();
+            assert!(is == ok && why.unwrap_or_default().contains(says), "{by}");
+        }
     }
 
     /// 하나를 놓고 다른 것을 무는 요청은 새로 무는 것의 번호를 싣는다

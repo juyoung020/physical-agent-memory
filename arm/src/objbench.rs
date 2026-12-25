@@ -441,7 +441,7 @@ mod tests {
     use super::*;
 
     fn bx(c: [f64; 2], yaw: f64, len: f64, wid: f64, bottom: f64, top: f64) -> Obj {
-        Obj { id: 0, name: String::new(), state: String::new(), last_seen: 0.0, n_obs: 0, moved_from: None, c, yaw, len, wid, top, bottom, n_pts: 0, from_mesh: false, outline: vec![], tris: vec![] }
+        Obj { id: 0, name: String::new(), state: String::new(), last_seen: 0.0, n_obs: 0, moved_from: None, c, yaw, len, wid, top, bottom, n_pts: 0, from_mesh: false, by: 0, outline: vec![], tris: vec![] }
     }
 
     #[test]

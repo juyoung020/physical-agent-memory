@@ -14,6 +14,42 @@ pub fn bends(o: &Obj) -> bool {
     o.name.split_whitespace().any(|w| w.eq_ignore_ascii_case("cable"))
 }
 
+/// 깔린 종이로 볼 이름과, 책상에서 윗면까지 · 그려진 두께의 한계, 긴 쪽의 하한(m), 두께의 몇 배 넘게 길어야 하나.
+/// 지도 폴더들의 납작한 종이 355 개는 윗면 36 · 두께 25 mm 까지 있다(2026-12-25). 구긴 종이는 38 mm 높이에 길이 46 mm
+const SHEET: [&str; 4] = ["paper", "envelope", "receipt", "sheet"];
+const SHEET_TOP: f64 = 0.037;
+const SHEET_THICK: f64 = 0.027;
+const SHEET_LEN: f64 = 0.06;
+const SHEET_LONG: f64 = 3.0;
+
+/// 책상에 깔린 종이: 지도는 두께 10–25 mm 로 그리지만(깊이의 치우침) 실제로는 1 mm 도 안 된다. 손과 든 물체의 길을 막지 않고, 그 위에 놓는 것은 책상에 놓는 것이다.
+/// 이름과 모양이 다 맞아야 한다: 종이로 읽힌 상자(높이 93 mm) · 구긴 종이와, 납작해도 이름이 책 · 전화기인 것은 단단한 물체로 남는다
+pub fn sheet(o: &Obj) -> bool {
+    let (thick, long) = (o.top - o.bottom, o.len.max(o.wid));
+    o.name.split_whitespace().any(|w| SHEET.iter().any(|s| w.eq_ignore_ascii_case(s))) && o.top - kin::DESK_Z <= SHEET_TOP && thick <= SHEET_THICK && long >= SHEET_LEN.max(SHEET_LONG * thick)
+}
+
+/// 종이 위의 물체는 밑면이 종이의 윗면에서 이만큼(m) 안에 그려져 있다
+const ON_SHEET: f64 = 0.012;
+
+/// 깔린 종이 위에 그려진 물체를 책상까지 늘인다. 지도는 받침의 윗면까지만 그리는데 종이의 두께는 헛것이라, 그대로 두면 물리에서 시작하자마자 떨어진다
+pub fn ground(objs: &mut [Obj]) {
+    let sheets: Vec<Obj> = objs.iter().filter(|o| sheet(o)).cloned().collect();
+    let on = |o: &Obj, s: &Obj| {
+        let ((sn, c), d) = (s.yaw.sin_cos(), [o.c[0] - s.c[0], o.c[1] - s.c[1]]);
+        (c * d[0] + sn * d[1]).abs() < 0.5 * s.len && (c * d[1] - sn * d[0]).abs() < 0.5 * s.wid && (o.bottom - s.top).abs() < ON_SHEET
+    };
+    for o in objs.iter_mut().filter(|o| !matches!(o.state.as_str(), "held" | "carried") && o.bottom > kin::DESK_Z + 0.001 && o.top > o.bottom + 0.001 && !sheet(o)) {
+        if !sheets.iter().any(|s| on(o, s)) {
+            continue;
+        }
+        let k = (o.top - kin::DESK_Z) / (o.top - o.bottom);
+        let top = o.top;
+        o.tris.iter_mut().flatten().for_each(|p| p[2] = if p[2] < top { top - k * (top - p[2]) } else { p[2] });
+        o.bottom = kin::DESK_Z;
+    }
+}
+
 /// 물체의 닫힌 면(팔 틀, m). 책상 아래로 내려간 것은 책상에 맞춘다(지도의 밑면은 몇 mm 낮다)
 pub fn faces(o: &Obj) -> Vec<[V3; 3]> {
     if !o.tris.is_empty() {
@@ -215,5 +251,18 @@ mod tests {
         let s = solid(&pts, "O2 screw").unwrap();
         assert!(s.parts.len() == 1 && s.extent[0] > 0.035 && s.extent[2] > 0.014);
         assert!(solid(&Obj::default(), "nothing").is_none());
+    }
+
+    /// 종이 위에 떠 있게 그려진 물체는 책상까지 늘고 윗면은 그대로다. 책 위의 것은 그대로 둔다
+    #[test]
+    fn what_lies_on_paper_stands_on_the_desk() {
+        let z = kin::DESK_Z;
+        let base = |name: &str| Obj { id: 1, name: name.into(), c: [0.25, 0.0], len: 0.2, wid: 0.15, top: z + 0.018, bottom: z, ..Default::default() };
+        let pen = Obj { id: 2, name: "pen".into(), c: [0.28, 0.02], len: 0.1, wid: 0.01, top: z + 0.028, bottom: z + 0.018, tris: vec![[[0.0, 0.0, z + 0.018], [0.0, 0.0, z + 0.028], [0.0, 0.0, z + 0.023]]], ..Default::default() };
+        for (name, want) in [("paper", [0.0, 0.028, 0.014]), ("book", [0.018, 0.028, 0.023])] {
+            let mut v = [base(name), pen.clone()];
+            ground(&mut v);
+            assert!((v[1].bottom - z - want[0]).abs() < 1e-9 && v[1].top == pen.top && (0..3).all(|k| (v[1].tris[0][k][2] - z - want[k]).abs() < 1e-9), "{name} {:?}", v[1]);
+        }
     }
 }

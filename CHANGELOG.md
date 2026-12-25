@@ -20,6 +20,8 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - `pam-arm carried --find` and `--puts` score, on records of the real arm, where a put-down object stands against the camera: fixed to the jaws, replayed in the physics, or any other answer (`docs/dynamic_bench.md`).
 - `pam-arm carried` also gives how far an object jumps on the map after the release, the error along a long object, lost objects and the reasons moves are not scored.
 - `open` in `pam-arm seq` sets a held object down on what is under it instead of dropping it.
+- `confirmed` in the answer of `pam-arm seq` says whether the map saw the placed objects at their goals, and `unconfirmed` why not; `choice.worlds` says why tries of a grasp failed, how high it lifted and what it pushed.
+- `pam-arm rl bench --choose --then "place 220 60"` measures the chosen grasp up to the object standing at its goal.
 - `--seg sim:<ms>:<store>` also works with `--no-drop`: a recording's kept masks go through the map again on the CPU, with the same result each time (`docs/delay.md`).
 - `ondevice --delay-log` and `delaybench` measure how long after a stop of the arm its picture is on the map, and `--seg sim:<ms>` replays a recording in real time without a GPU (`docs/delay.md`).
 - `pick` in `pam-arm seq` tries the policy and grasps computed from the mesh in the physics while the arm is on its way, and uses the one that works most often: 70 of 95 objects end on the box instead of 42 (twin arm).
@@ -431,6 +433,12 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - An object merged earlier in the same photo no longer comes back under a new number.
 - An object that was moved while the map was off keeps its number after a restart.
 - White paper above the desk is no longer taken for the desk and dropped.
+- `pam-arm seq` without `--go` runs the same checks as with it, and names the steps that can only be judged once the object is held.
+- `pam-arm seq` says before the grasp that a place is taken, with the nearest free one, instead of stopping with the object in the jaws; when a place within 25 mm is free it goes there.
+- `pam-arm seq` goes on with an object that is already in the jaws: `place` and `go` work after a list that stopped while holding.
+- `pam-arm seq` picks a good grasp when the way to the place is blocked: every grasp counted as failed and it waited up to 10 s.
+- `pam-arm seq` looks at the placed object on the way to rest: on the straight way it was never in the picture.
+- `pam-arm seq` sets things down on a sheet of paper that lies on the desk: the map draws it 10 to 20 mm thick, and the place was refused.
 - Cables on the map no longer stop `pam-arm rl on pick` and `pam-arm seq`: they bend out of the way, so they are left out of the collision check and of the physics that chooses a grasp.
 - `push` in `pam-arm seq` may touch everything that lies in its way, not only the nearest object, so a tube with a cable over it can be pushed aside.
 - `pam-arm seq` knows how a thin-walled object such as a roll of tape hangs in the jaws even when the map draws its wall too thick, and no longer refuses free places because it would lean.

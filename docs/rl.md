@@ -180,10 +180,10 @@ The one real miss of `pick3` is not among the five of the twin. With the acceler
 ### The way `pam-arm seq` chooses
 
 ```
-pam-arm rl bench <scene.txt> … --choose [--near N] [--out FILE.jsonl]
+pam-arm rl bench <scene.txt> … --choose [--near N] [--then "place 220 60"] [--out FILE.jsonl]
 ```
 
-Chooses the grasp of the first object as `pick` in [`pam-arm seq`](agent-cli.md#several-things-in-a-row) does (`arm/src/choose.rs`), then lifts and swings it that way and with the policy alone in N other worlds: place up to 8 mm and 5° off, mass × 0.5 to 2, friction × 0.6 to 1.2, gripper force × 0.7 to 1, servos 20 % and joint zeros 0.5° off.
+Chooses the grasp of the first object as `pick` in [`pam-arm seq`](agent-cli.md#several-things-in-a-row) does (`arm/src/choose.rs`), then lifts and swings it that way and with the policy alone in N other worlds: place up to 8 mm and 5° off, mass × 0.5 to 2, friction × 0.6 to 1.2, gripper force × 0.7 to 1, servos 20 % and joint zeros 0.5° off. With `--then` a place step follows, and a try counts when the object ends up standing at its goal.
 
 The judging worlds are drawn apart from the six the choice was made in. 2026-12-25, 28 scenes with one object and a box (two per object), 6 unseen worlds each: the policy alone lifts 109 of 168, the chosen way 128. Judged in the very worlds of the choice the same scenes give 105 and 132: about a third of that gain was luck of the draw. The choice takes 4.8 s (median, on a PC busy with other work).
 
