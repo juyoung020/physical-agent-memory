@@ -483,7 +483,7 @@ pub(crate) struct Kit {
     arm: ArmAddr,
 }
 
-/// 켤 준비가 된 집기: 켜기 전까지 갈 길(`before`)과 정책. 정책이 배운 자리 밖이거나 그 길이 막히면 정책 대신 까닭
+/// 켤 준비가 된 집기: 켜기 전까지 갈 길(`before`)과 정책. 정책이 배운 자리 밖이면 정책 대신 까닭
 pub(crate) struct Ready {
     pub(crate) p: Result<Box<crate::rlpick::Pick>, String>,
     pub(crate) before: Vec<Way>,
@@ -499,26 +499,26 @@ impl Kit {
         let vol = robot.arm_volume(&robot_xml.parent().unwrap_or(Path::new(".")).join("assets"), -0.012, &["base"])?;
         Ok(Kit { net, robot: robot.clone(), vol, arm: arm.clone() })
     }
-    /// 관절 start(틱)에서 물체 o 를 집으러 가는 길을 찾고 정책을 미리 돌려 본다
+    /// 관절 start(틱)에서 물체 o 를 집으러 가는 길을 찾는다
     pub(crate) fn ready(&self, objs: &[Obj], check: &mut Check, o: &Obj, start: &[f64; 6]) -> Result<Ready, String> {
         check.touch = check.find(o.id);
         let tries = to_home(check, &self.robot, start);
-        let mut plan = || {
-            let mut p = Box::new(crate::rlpick::Pick::new(&self.net, self.robot.clone(), self.vol.clone(), objs, o.id)?);
-            let (plan, before) = choose(p.as_mut(), check, tries.clone(), start, SECS, |_, _, _, _| Ok(()))?;
-            if plan["ok"] == true { Ok((p, before)) } else { Err(plan["why"].as_str().unwrap_or("the pick has no clear way").to_string()) }
-        };
-        let (p, before) = match plan() {
-            Ok((p, before)) => (Ok(p), before),
-            Err(why) => {
-                let mut free = |w: &Vec<Way>| {
-                    let r = check.path(&self.robot, &[&[("start", *start)], &w[..]].concat(), json!({"ok": true}));
-                    r["ok"] == true || brushes(&r)
-                };
-                let before = tries.into_iter().find(|w| free(w)).ok_or(why.clone())?;
-                (Err(why), before)
+        let p = crate::rlpick::Pick::new(&self.net, self.robot.clone(), self.vol.clone(), objs, o.id).map(Box::new);
+        // 정책으로 될지는 여기서 보지 않는다: 고르는 물리([`crate::choose`])가 옆 물체까지 넣고 해 본다.
+        // 집기를 시작할 자세 자체가 막히면 옆으로 돌린 자세에서
+        let aside = [0.3, -0.3, 0.6, -0.6].map(|pan| ticks(&self.robot, &std::array::from_fn(|i| crate::rlpick::HOME[i] + if i == 0 { pan } else { 0.0 })));
+        let aside: Vec<Vec<Way>> = tries.iter().flat_map(|w| aside.map(|q| [&w[..w.len() - 1], &[("home", q)]].concat())).collect();
+        let mut why = None;
+        let mut free = |w: &&Vec<Way>| {
+            let r = check.path(&self.robot, &[&[("start", *start)], &w[..]].concat(), json!({"ok": true}));
+            let ok = r["ok"] == true || brushes(&r);
+            if !ok && why.is_none() {
+                why = r["why"].as_str().map(str::to_string);
             }
+            ok
         };
+        let before = tries.iter().chain(&aside).find(&mut free).cloned();
+        let before = before.ok_or_else(|| why.unwrap_or("the pick has no clear way".into()))?;
         Ok(Ready { p, before, id: o.id, label: format!("O{} {}", o.id, o.name) })
     }
     /// 정책을 켜서 집는다. 팔은 `before` 의 끝에 있다. 든 뒤 서기를 기다리지 않는다
@@ -741,17 +741,30 @@ pub(crate) fn climbs(start: &[f64; 6]) -> Vec<Vec<Way>> {
     vec![vec![to(UP)], vec![to(UP), to(HOVER)], vec![straight, to(UP)], vec![shut(*start), shut(straight.1), shut(UP)], vec![shut(*start), shut(fold), shut(UP)]]
 }
 
+/// 턱 바로 앞에 물체가 있어 [`climbs`] 가 모두 막힐 때: 오므린 손을 옆으로 돌리며 든 뒤에 돌아온다
+fn climbs_aside(start: &[f64; 6]) -> Vec<Vec<Way>> {
+    let jaw = start[5].min(kin::GRIP_EMPTY_TICK);
+    let to = |pan: f64, q: [f64; 3]| -> Way { ("up", [start[0] + pan, q[0], q[1], q[2], start[4], jaw]) };
+    [100.0, 200.0, 350.0, 500.0]
+        .into_iter()
+        .flat_map(|d| [d, -d])
+        .flat_map(|d| [[UP[1], UP[2], start[3]], [UP[1], start[2] - 40.0, start[3] - 250.0], [start[1] - 40.0, start[2] - 40.0, start[3]]].map(|q| (d, q)))
+        .map(|(d, q)| vec![to(0.0, [start[1], start[2], start[3]]), to(d, q), to(d, [UP[1], UP[2], UP[3]]), ("up", [UP[0], UP[1], UP[2], UP[3], UP[4], jaw])])
+        .collect()
+}
+
 /// [`climbs`] 를, 쉬는 턱 바로 옆 물체까지 피하는 것부터. 보통 검사는 그 물체를 첫 구간에서 빼는데(지도의 물체는 실제보다 커서 늘 닿는다),
 /// 그렇게 통과한 42 판 가운데 11 판이 물리에서 옆 물체를 13–25 mm 밀었다
 pub(crate) fn climbs_clear(check: &mut Check, robot: &Robot, start: &[f64; 6]) -> Vec<Vec<Way>> {
     let near = std::mem::replace(&mut check.near, -1);
-    let mut all: Vec<(bool, Vec<Way>)> = climbs(start)
-        .into_iter()
-        .map(|w| {
-            let full: Vec<Way> = std::iter::once(("start", *start)).chain(w.iter().copied()).collect();
-            (check.path(robot, &full, json!({"ok": true}))["ok"] != true, w)
-        })
-        .collect();
+    let mut look = |w: Vec<Way>| -> (bool, Vec<Way>) {
+        let full: Vec<Way> = std::iter::once(("start", *start)).chain(w.iter().copied()).collect();
+        (check.path(robot, &full, json!({"ok": true}))["ok"] != true, w)
+    };
+    let mut all: Vec<(bool, Vec<Way>)> = climbs(start).into_iter().map(&mut look).collect();
+    if all.iter().all(|x| x.0) {
+        all.extend(climbs_aside(start).into_iter().map(&mut look).find(|x| !x.0));
+    }
     check.near = near;
     all.sort_by_key(|x| x.0);
     all.into_iter().map(|x| x.1).collect()
@@ -853,6 +866,14 @@ impl Check {
             self.pl.set_pose(k, [b.p[0] + c * d[0] - s * d[1], b.p[1] + s * d[0] + c * d[1], b.p[2] + d[2]], yaw + own);
             Some(k)
         });
+    }
+    /// [`carry`](Self::carry) 뒤에, 쥔 물체가 손 안에서 지도의 것과 다르게 있음을 알 때: 바닥 가운데가 foot 에, 지도에서 turn 만큼 돌아 있다
+    pub(crate) fn hold_at(&mut self, foot: V3, turn: f64) {
+        let Some(k) = self.carry else { return };
+        let (c, bottom, _) = self.was[k as usize];
+        let turn = self.pose[k as usize].1 + turn;
+        let (s, co) = turn.sin_cos();
+        self.pl.set_pose(k, [foot[0] - co * c[0] + s * c[1], foot[1] - s * c[0] - co * c[1], foot[2] - bottom], turn);
     }
     /// 정책이 집는 물체
     pub(crate) fn target(&mut self, id: u64) {

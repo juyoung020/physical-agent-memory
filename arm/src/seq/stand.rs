@@ -34,6 +34,8 @@ const OFF_Z: f64 = 0.012;
 const SLIP: f64 = 0.03;
 /// 빠르게 옮겨도 되는지는 지도의 어림보다 무겁고 미끄러운 물체로 본다: 질량 · 마찰의 배
 const SLICK: (f64, f64) = (1.3, 0.8);
+/// 다른 물체를 이만큼(m) 넘게 밀면 친 것이다. 놓을 물체도 놓으며 몇 mm 밀린다
+const SHOVE: f64 = 0.015;
 /// 명령 간격(s)
 const DT: f64 = 0.02;
 
@@ -90,12 +92,21 @@ pub(super) struct Rest {
     pub(super) foot: V3,
     /// 벌리기 전까지 손 안에서 미끄러진 가장 큰 거리(m)
     pub(super) slid: f64,
+    /// 이 길이 민 다른 물체 가운데 가장 많이 밀린 거리(m)
+    pub(super) shove: f64,
 }
 
 impl Rest {
     /// to 에 놓으려던 것이 거기 서 있나
     pub(super) fn stands(&self, to: V3) -> bool {
         self.lean < LEAN && (self.foot[2] - to[2]).abs() < OFF_Z && self.off(to) < super::NEAR
+    }
+    /// 옆 물체를 치지 않고 서나
+    pub(super) fn clean(&self, to: V3) -> bool {
+        self.stands(to) && !self.shoves()
+    }
+    pub(super) fn shoves(&self) -> bool {
+        self.shove > SHOVE
     }
     pub(super) fn off(&self, to: V3) -> f64 {
         (self.foot[0] - to[0]).hypot(self.foot[1] - to[1])
@@ -262,6 +273,8 @@ impl Hand {
             kin::mtv(&h.r, kin::sub(kin::add(kin::mv(&r, [o.c[0], o.c[1], o.bottom]), t), h.p))
         };
         let (at0, mut slid) = (in_hand(&p), 0.0f64);
+        let moved = |p: &Puppet| -> Vec<f64> { (0..p.ps.objects()).map(|i| if i == self.lab.who { 0.0 } else { p.ps.moved(i) }).collect() };
+        let was = moved(&p);
         for i in 0..((end + AFTER) / DT) as usize {
             let t = i as f64 * DT;
             p.to(t);
@@ -281,6 +294,6 @@ impl Hand {
             p.bus.sync_goal(&g.map(|x| x.round().clamp(0.0, 4095.0) as u16));
         }
         let (r, t) = p.went(self.lab.who);
-        Some(Rest { lean: r[2][2].clamp(-1.0, 1.0).acos(), foot: kin::add(kin::mv(&r, [o.c[0], o.c[1], o.bottom]), t), slid })
+        Some(Rest { lean: r[2][2].clamp(-1.0, 1.0).acos(), foot: kin::add(kin::mv(&r, [o.c[0], o.c[1], o.bottom]), t), slid, shove: moved(&p).iter().zip(&was).map(|(a, b)| a - b).fold(0.0, f64::max) })
     }
 }

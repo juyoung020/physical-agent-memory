@@ -185,6 +185,7 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - Physics grasp planner C ABI (libpamplan.so).
 
 ### Changed
+- `pam-arm seq` works better on a cluttered desk: a grasp is chosen by trying it with the objects around it up to the point where the object stands at its goal, and a blocked way is taken higher or with the arm folded in.
 - `rl on pick` and `rl on place` take objects from 12 to 42 cm away and up to 95° to the side, as far as they work in the physics; before they refused beyond 33 cm and 54°.
 - An object taken away in front of the resting camera leaves the map after about 2 s instead of 5 (0.9 s a photo, simulated desk).
 - The live map looks at the photo taken after the arm stops first, and gives up a photo from the motion for it. In replays of the desk nine of ten stops are on the map within 1.3 s, before 1.7 s.

@@ -824,6 +824,12 @@ impl Model {
 
 /// 장면 물체마다 물리 껍질(볼록 조각 가운데 · 조각들)과 질량: 모델 만들기에서 가장 오래 걸리는 몫이라 따로(계획과 겹쳐) 만든다
 pub struct Hulls(Vec<(V3, Vec<Vec<V3>>, f64)>);
+impl Hulls {
+    /// 물체 i 를 통째로 볼록한 덩어리 하나로: 밖에서 부딪히기만 하는 물체에 쓴다. 조각 수십 개가 저마다 책상과 닿지 않아 빠르다
+    pub fn lump(&mut self, i: usize) {
+        self.0[i].1 = vec![self.0[i].1.concat()];
+    }
+}
 
 pub fn hulls(scene: &Scene) -> Hulls {
     Hulls(
